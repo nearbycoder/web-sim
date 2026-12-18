@@ -1,6 +1,7 @@
 import type { App } from './types'
 
-type Package={app:App,program:ArrayBuffer,assets:Record<string,string>}
+type Assets=Record<string,string>|{images:Record<string,string>,resources:Record<string,string>}
+type Package={app:App,program:ArrayBuffer,assets:Assets}
 function open() {
   return new Promise<IDBDatabase>((resolve,reject)=>{
     const request=indexedDB.open('web-sim-packages',2)
@@ -27,7 +28,7 @@ async function read<T>(name:string,action:(s:IDBObjectStore)=>IDBRequest<T>) {
 export async function packages():Promise<App[]> {
   try {return await read('catalog',s=>s.getAll())} catch {return []}
 }
-export async function localProgram(id:string):Promise<[ArrayBuffer,Record<string,string>]> {
+export async function localProgram(id:string):Promise<[ArrayBuffer,Assets]> {
   const file=await read<Package>('builds',s=>s.get(id))
   if(!file?.program)throw new Error('Reinstall the local development IPA.')
   return [file.program,file.assets]
@@ -46,7 +47,7 @@ export async function installFile(file:File,apps:App[]) {
       worker.postMessage(file)
     })
   } finally {worker.terminate();clearTimeout(timer)}
-  const previous=apps.find(a=>a.engine==='IPA' && a.hashes?.ipa===pack.app.hashes?.ipa && a.hashes?.program===pack.app.hashes?.program)
+  const previous=apps.find(a=>a.engine==='IPA' && a.hashes?.ipa===pack.app.hashes?.ipa && a.hashes?.program===pack.app.hashes?.program && a.hashes?.resources===pack.app.hashes?.resources)
   if(previous)return previous
   const db=await open()
   try {

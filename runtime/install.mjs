@@ -20,7 +20,7 @@ export async function installIPA(path) {
     if(error.code)throw new Error('Cannot read the local IPA ('+error.code+').')
     throw error
   }
-  const {app,binary,icon,images}=await unpackIPA(bytes,await readFile('public/lzfse.wasm'))
+  const {app,binary,icon,images,resources}=await unpackIPA(bytes,await readFile('public/lzfse.wasm'))
   await mkdir(iosRoot,{recursive:true,mode:0o700})
   let id=app.id
   if(reserved.has(id)||id.startsWith('local-ios-'))id='ios-'+id
@@ -34,7 +34,7 @@ export async function installIPA(path) {
   app.files=Object.keys(assets)
   const dir=join(iosRoot,id),temp=await mkdtemp(join(iosRoot,'.import-'))
   try {
-    const files=[['program',binary],['assets',JSON.stringify(assets)],['icon.png',icon],['manifest.json',JSON.stringify(app)]]
+    const files=[['program',binary],['assets',JSON.stringify({images:assets,resources})],['icon.png',icon],['manifest.json',JSON.stringify(app)]]
     for(const [name,data] of files)if(data)await writeFile(join(temp,name),data,{mode:0o600})
     // A new install must not appear in /api/builds before its manifest exists.
     try {await rename(temp,dir)}

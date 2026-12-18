@@ -3,6 +3,7 @@ import { parse } from '@plist/parse'
 import { encode } from 'fast-png'
 import { readAssets } from './assets.mjs'
 import { parseImage } from './image.mjs'
+import { encodedResource, resourcePath } from './resources.mjs'
 
 const MiB=1024*1024
 export const maxArchive=128*MiB
@@ -111,5 +112,19 @@ export async function unpackIPA(bytes,codec) {
     libraries:libraries.length,imports:imports.length,
   }
   const images=await readAssets(files[dir+'Assets.car'],codec)
-  return {app,binary,icon,images}
+  // Keep optional bundle data bounded independently of icons and program
+  // bytes. Skip large resources without breaking otherwise valid installs.
+  let total=0
+  const names=new Set()
+  const data=unzipSync(bytes,{filter:f=>{
+    if(!f.name.startsWith(dir)||f.name===dir+exe||!resourcePath(f.name.slice(dir.length)))return false
+    if(f.originalSize>4*MiB||total+f.originalSize>16*MiB)return false
+    if(names.has(f.name))throw new Error('Duplicate IPA resource.')
+    names.add(f.name)
+    total+=f.originalSize
+    return true
+  }})
+  const resources=Object.fromEntries(Object.entries(data).map(([k,b])=>[k.slice(dir.length),encodedResource(b)]))
+  if(Object.keys(resources).length)app.hashes.resources=await digest(new TextEncoder().encode(JSON.stringify(resources)))
+  return {app,binary,icon,images,resources}
 }

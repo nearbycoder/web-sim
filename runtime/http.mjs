@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises'
+import { once } from 'node:events'
 import { request as http, validateHeaderName, validateHeaderValue } from 'node:http'
 import { request as https } from 'node:https'
 import { isIP } from 'node:net'
@@ -6,7 +7,7 @@ import { networkInterfaces } from 'node:os'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 import ipaddr from 'ipaddr.js'
-import { maxBody, maxPacket, methods, pack, unpack } from './http-protocol.mjs'
+import { maxBody, maxPacket, maxPart, maxParts, methods, pack, partLength, unpack } from './http-protocol.mjs'
 
 const reserved = /^(?:host|connection|content-length|accept-encoding|expect|keep-alive|te|trailer|transfer-encoding|upgrade|forwarded|via|origin|referer)$|^(?:proxy-|sec-|x-forwarded-|x-web-sim-)/i
 const privateRanges = new Set(['private', 'loopback', 'uniqueLocal'])
@@ -78,7 +79,7 @@ function outgoingHeaders(headers, size) {
   return result
 }
 
-async function readBounded(stream, limit, decoder) {
+async function readBounded(stream, limit, decoder, deliver) {
   const chunks = []
   async function* bounded(source) {
     let length = 0
@@ -89,14 +90,17 @@ async function readBounded(stream, limit, decoder) {
     }
   }
   async function collect(source) {
-    for await (const chunk of bounded(source)) chunks.push(chunk)
+    for await (const chunk of bounded(source)) {
+      if (deliver) await deliver(chunk)
+      else chunks.push(chunk)
+    }
   }
   if (decoder) await pipeline(stream, bounded, decoder(), collect)
   else await collect(stream)
   return Buffer.concat(chunks)
 }
 
-async function send({ url: value, method, headers, body }, origins, port, signal) {
+async function send({ url: value, method, headers, body, stream }, origins, port, signal, res) {
   if (typeof value !== 'string' || !methods.has(method)) fail(-1002)
   const url = new URL(value)
   const target = await destination(url, origins, port)
@@ -123,14 +127,37 @@ async function send({ url: value, method, headers, body }, origins, port, signal
     response.destroy()
     fail(-1021)
   }
-  const bytes = await readBounded(response, maxBody, decoder)
   if (decoder) {
     delete fields['content-encoding']
-    fields['content-length'] = String(bytes.length)
+    delete fields['content-length']
   }
   delete fields['transfer-encoding']
   delete fields.connection
   delete fields['keep-alive']
+  if (stream === true) {
+    let count = 0
+    const write = async chunk => {
+      signal.throwIfAborted()
+      if (!res.write(chunk)) await once(res, 'drain', { signal })
+    }
+    try {
+      const head = pack({ status, headers: fields, cookies })
+      res.setHeader('X-Web-Sim-Stream', '1')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      await write(head)
+      await readBounded(response, maxBody, decoder, async chunk => {
+        for (let i = 0; i < chunk.length; i += maxPart) {
+          if (++count > maxParts) fail(-1021)
+          const data = chunk.subarray(i, i + maxPart)
+          await write(partLength(data.length))
+          await write(data)
+        }
+      })
+    } finally { response.destroy() }
+    return partLength(0)
+  }
+  const bytes = await readBounded(response, maxBody, decoder)
+  if (decoder) fields['content-length'] = String(bytes.length)
   return pack({ status, headers: fields, cookies }, bytes)
 }
 
@@ -152,10 +179,10 @@ export function httpGateway({ port, allow = process.env.WEB_SIM_HTTP_ORIGINS ?? 
     const timeout = setTimeout(() => controller.abort(), 120000)
     try {
       const packet = await readBounded(req, maxPacket)
-      res.end(await send(unpack(packet), origins, port, controller.signal))
+      res.end(await send(unpack(packet), origins, port, controller.signal, res))
     } catch (error) {
       // Error messages can contain URLs, header values or other guest data.
-      if (!res.destroyed) res.end(pack({ error: errorCode(error) }))
+      if (!res.destroyed) res.end(res.headersSent ? partLength(errorCode(error)) : pack({ error: errorCode(error) }))
     } finally {
       clearTimeout(timeout)
       pending--

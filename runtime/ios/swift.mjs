@@ -1,4 +1,6 @@
 import { Arm64 } from './cpu.mjs'
+import { visitGuestPointers } from './arena.mjs'
+import { tupleMetadata } from './tuples.mjs'
 import { align, hex } from './image.mjs'
 
 // Swift's value witness tables describe how ARM64 code lays out, copies and
@@ -7,16 +9,17 @@ import { align, hex } from './image.mjs'
 const witnesses = ['buffer','destroy','copy','assign','take','assignTake','getTag','setTag','size','stride','flags','enumTag','project','inject']
 const sizes = {
   Bi8_:1,Bi16_:2,Bi32_:4,Bi64_:8,Bi128_:16,Bo:8,BO:8,Bb:8,yt:0,yyc:16,
-  SS:16,Ss:32,SJ:16,Si:8,Sb:1,Sd:8,Su:8,Sf:4,yp:32,yXl:8,SS8UTF8ViewV:16,
+  SS:16,SSSg:16,Ss:32,SJ:16,SO:8,Si:8,Sb:1,Sd:8,Su:8,Sf:4,yp:32,yXl:8,SS8UTF8ViewV:16,
   String:16,Int8:1,Int16:2,Int32:4,Int64:8,UInt8:1,UInt16:2,UInt32:4,UInt64:8,
-  Bool:1,CGFloat:8,Data:16,Date:8,URL:8,UUID:16,ScenePhase:1,DisplayStyle:1,UserInterfaceSizeClass:1,Color:8,Image:8,Text:32,
+  Bool:1,CGFloat:8,Data:16,Date:8,TimeZone:8,Calendar:8,URL:8,UUID:16,ScenePhase:1,DisplayStyle:1,UserInterfaceSizeClass:1,Color:8,Image:8,Text:32,
+  HTTPCookiePropertyKey:8,NSHTTPCookiePropertyKey:8,NavigationSplitViewVisibility:8,
   EmptyView:0,EmptyAnimatableData:0,Never:0,Circle:0,Rectangle:0,AnyView:8,
   Registrar:8,ObservationRegistrar:8,LazyState:32,Storage:24,UIApplicationDelegateAdaptor:16,
-  Environment:16,Content:16,WindowGroup:64,Binding:32,State:16,AppStorage:16,
+  DismissAction:8,Environment:16,Content:16,WindowGroup:64,Binding:32,State:16,AppStorage:8,
   _TaskModifier2:48,TaskPriority:1,ScP:1,OpacityTransition:1,Alignment:16,
   Optional:8,Array:8,Dictionary:8,Set:8,MainActor:8,Void:0,AnyHashable:40,
   _StringGuts:16,DefaultStringInterpolation:16,_FrameLayout:48,_PaddingLayout:41,
-  _FlexFrameLayout:112,Spacer:16,LinearGradient:40,
+  _FlexFrameLayout:112,Spacer:16,LinearGradient:40,_OffsetEffect:16,_FixedSizeLayout:2,
 }
 function short(symbol) {
   const clean = symbol.replace(/^_\$s/,'').replace(/(M[na]|N|WV)$/,'')
@@ -51,7 +54,8 @@ export class Swift extends Arm64 {
       if(name.startsWith('_$s') && name.endsWith('Tu'))
         this.put32(addr,this.symbol(name.slice(0,-2))-addr,128)
     }
-    this.copies = new Map()
+    this.freshCollections = new Set()
+    this.publishCollection = this.freshCollections.delete.bind(this.freshCollections)
     this.handlers = witnesses.map(k=>this.symbol('witness.'+k))
     for (const [s,addr] of this.symbols) {
       if (s.startsWith('_$s') && s.endsWith('WV')) this.makeVWT(sizes[short(s)]??8,addr)
@@ -117,7 +121,9 @@ export class Swift extends Arm64 {
   frameworkType(key,addr=0,size) {
     if (!addr && this.metadata.has(key)) return this.metadata.get(key)
     const name=key.split(/[<:[ ]/)[0]
-    const p=addr||this.alloc(192)+16
+    // Tuple metadata holds a (type, offset) pair for every element. Large
+    // result builders access entries well beyond the fixed metadata header.
+    const p=addr||this.alloc(key.endsWith('t>') ? 16 * (64+3) : 192)+16
     size ??= sizes[name] ?? 32
     this.put(p-8,this.makeVWT(size),0x200,0)
     if (name==='LazyState') this.put32(p+16,0,24,0,24)
@@ -188,8 +194,13 @@ export class Swift extends Arm64 {
     }
     return {key,parts}
   }
-  genericWrapper(type,argument) {
-    if(!(type?.flags&0x80)||type.kind!==17||!argument)return
+  genericWrapper(type,argument,keyRef) {
+    if(!(type?.flags&0x80)||type.kind!==17)return
+    if(!argument&&keyRef) {
+      const scalar=keyRef.match(/\[\w+\]y(SS|Si|Sb|Sd)G+$/)?.[1]
+      if(scalar)argument={name:scalar,desc:0,meta:this.frameworkType(scalar)}
+    }
+    if(!argument)return
     const fields=this.fields(type)
     if(fields.length!==1||!['x','xSg'].includes(this.typeName(fields[0].type).key))return
     const key=type.name+'<'+argument.name+'@'+hex(argument.desc)+'>'
@@ -197,7 +208,7 @@ export class Swift extends Arm64 {
     const param=this.resolveType(argument)
     const witness=this.conformances.get(argument.desc)?.get('_$sSeMp')
     const optional=this.typeName(fields[0].type).key==='xSg'
-    const size=this.sizeOf(param)+(optional&&!this.u32(this.ptr(param-8)+84)?1:0)
+    const size=this.sizeOf(param)+(optional&&argument.name!=='SS'&&!this.u32(this.ptr(param-8)+84)?1:0)
     const meta=this.frameworkType(key,0,size)
     this.put(meta+16,param,witness?this.witness(witness,param):0)
     this.put32(meta+type.offsets,0)
@@ -208,7 +219,24 @@ export class Swift extends Arm64 {
     if (this.options.mangled) this.options.mangled(key,p)
     if (this.metadata.has(key)) return this.metadata.get(key)
     const first=parts[0]
-    let meta
+    let meta=tupleMetadata(this,p,key,parts,sizes)
+    if(/^\[\w+\]Sg_ABt$/.test(key)){
+      const arg=this.metadata.get(key.slice(0,-4))??this.lookup(p,7)
+      const size=this.sizeOf(arg),mask=this.byte(this.ptr(arg-8)+80)
+      const layout=this.oil.layout([{size,mask},{size,mask}],false)
+      meta=this.frameworkType('Tuple<'+key+'>',0,layout.size)
+      this.put(meta,0x301,2,0,arg,0,arg,layout.offsets[1])
+    }
+    if(/^\[\w+\]Sg_\[ModifiedContent\].+t$/.test(key) && this.descriptors.has(first?.ref)) {
+      const lhs=this.lookup(p,7)
+      const layout=this.oil.layout([{size:this.sizeOf(lhs),mask:7},{size:512,mask:7}],false)
+      meta=this.frameworkType('Tuple<'+key+'>',0,layout.size)
+      this.put(meta,0x301,2,0,lhs,0,0,layout.offsets[1])
+    }
+    if(meta) {
+      this.metadata.set(key,meta)
+      return meta
+    }
     if (!first) {
       const type = key.startsWith('Say')?'Array':key.endsWith('Sg')?'Optional':key
       meta=this.frameworkType(key,0,type==='Array'||key.startsWith('SDy')||key.startsWith('Shy')?8:undefined)
@@ -217,14 +245,25 @@ export class Swift extends Arm64 {
     } else if (key==='['+first.name+']') {
       meta=this.frameworkType(first.name)
     } else {
-      const name=key.startsWith('[')?first.name:key.startsWith('Say')?'Array':'Opaque'
+      const name=key.startsWith('[')?first.name:key.startsWith('Say')?'Array':
+        key.startsWith('SDy')?'Dictionary':key.startsWith('Shy')?'Set':'Opaque'
       const optional=key.endsWith('Sg')
       let size=optional ? (sizes[name]??8) : undefined
       let stateOffset=24
       const inner=this.descriptors.get(parts[1]?.ref)
-      if(['LazyState','Storage','State','Binding'].includes(name)&&inner&&inner.kind!==16&&
-         !(inner.flags&0x80)&&/^\[\w+\]y\[\w+\](Sg)?_?G/.test(key)) {
-        const metadata=this.resolveType(inner)
+      // CollectionOfOne stores its element inline. A fixed-size placeholder
+      // lets Swift copy a large value past its stack allocation on insert.
+      let singletonElement
+      const one=key.match(/^\[CollectionOfOne\]y(\[\w+\]|S[bidfuJSs])G$/)
+      if(one) {
+        if(inner&&!(inner.flags&0x80))singletonElement=this.resolveType(inner)
+        else if(Object.hasOwn(sizes,parts[1]?.name||one[1]))singletonElement=this.frameworkType(parts[1]?.name||one[1])
+        if(singletonElement)size=this.sizeOf(singletonElement)
+      }
+      const platformState=!inner&&['ScrollPosition','PresentationDetent'].includes(parts[1]?.name)
+      if(['LazyState','Storage','State','Binding'].includes(name)&&(platformState||inner&&inner.kind!==16&&
+         !(inner.flags&0x80))&&/^\[\w+\]y\[\w+\](Sg)?_?G/.test(key)) {
+        const metadata=platformState?this.frameworkType(parts[1].name):this.resolveType(inner)
         const bytes=this.sizeOf(metadata)+(key.includes('Sg')&&!this.u32(this.ptr(metadata-8)+84)?1:0)
         stateOffset=Math.max(24,align(bytes+1,8))
         size=name==='Storage'?stateOffset:name==='Binding'?Math.max(32,16+bytes):stateOffset+8
@@ -240,18 +279,141 @@ export class Swift extends Arm64 {
       if(key.startsWith('ScCy'))size=8
       const heading=/^\[ModifiedContent\]y\[\w+\]\[_PaddingLayout\]G_\[Text\].+\[_FixedSizeLayout\].+t$/.test(key)
       if(key.includes('ModifiedContent') || key.includes('ConditionalContent'))size=512
+      // An IDView stores both its content and the Hashable ID inline.
+      // Its two type arguments and two witnesses precede the field vector.
+      // Reserve the same payload in a surrounding conditional or group.
+      let idLayout,identityOffset
+      const identified=key.match(/^(?:\[Storage\]y|(?:\[Group\]y)?\[_ConditionalContent\]y)?\[IDView\]y\[\w+\](S[SOiubdfJ])G/)
+      // Navigation destinations commonly return an IDView containing a
+      // tree of conditional concrete views. The largest case can exceed
+      // the opaque value slot. Its route follows the union at +52 in the
+      // metadata offset vector, even when no SwiftUI constructor is called.
+      if(name==='IDView'&&parts[1]?.name==='_ConditionalContent'&&key.endsWith('G['+parts.at(-1).name+']G')) {
+        const id=this.descriptors.get(parts.at(-1).ref)
+        const children=parts.slice(2,-1).map(p=>this.descriptors.get(p.ref))
+        if(id&&!(id.flags&0x80)&&children.length&&children.every(t=>t&&!(t.flags&0x80)&&this.conformances.get(t.desc)?.has('_$s7SwiftUI4ViewMp'))) {
+          const largest=Math.max(...children.map(t=>this.sizeOf(this.resolveType(t))))
+          const identity=this.resolveType(id)
+          const bytes=align(largest+Math.ceil(Math.log2(children.length)),8)
+          idLayout=this.oil.layout([{size:bytes,mask:7},{size:this.sizeOf(identity),mask:this.byte(this.ptr(identity-8)+80)}],false)
+          size=idLayout.size
+        }
+      }
+      if(identified) {
+        const index=parts.findIndex(part=>part.name==='IDView')
+        const child=this.descriptors.get(parts[index+1]?.ref)
+        if(child&&!(child.flags&0x80)) {
+          const type=this.resolveType(child),id=sizes[identified[1]]
+          const layout=this.oil.layout([{size:this.sizeOf(type),mask:this.byte(this.ptr(type-8)+80)},
+            {size:id,mask:Math.min(8,id)-1}],false)
+          if(name==='IDView') {
+            idLayout=layout
+            size=layout.size
+          } else {
+            size=Math.max(size||0,layout.size+1)
+            if(name==='Storage'&&identified[1]==='SS')identityOffset=layout.offsets[1]
+          }
+        }
+      }
       // Images wrapped in a font, a foreground style and a fixed frame are
       // built inline. Their frozen prefix is a 4-word value plus the frame.
+      const framedImage=4*8+sizes._FrameLayout
       if(name==='ModifiedContent' && key.includes('[Image]') && key.endsWith('[_FrameLayout]G') && parts.length<9)
-        size=80
+        size=framedImage
       if(name==='ModifiedContent'&&parts.length===3&&sizes[parts[1].name]!==undefined&&sizes[parts[2].name]!==undefined) {
         const fields=parts.slice(1).map(p=>({size:sizes[p.name],mask:sizes[p.name]>1?7:0}))
         size=this.oil.layout(fields,false).size
       }
+      if(name==='ModifiedContent'&&parts[1]?.name==='_ShapeView'&&parts.slice(2).every(p=>Object.hasOwn(sizes,p.name))) {
+        const values=parts.slice(2).map(p=>sizes[p.name]).filter(Boolean)
+        size=this.oil.layout(values.map(size=>({size,mask:size>=8?7:0})),false).size
+      }
+      if(key.includes('[ViewThatFits]')&&key.includes('[TupleContent]'))size=Math.max(size||0,2048)
+      let inlineTuple
+      // Rows with a framed image, nested stack and trailing modifier mix
+      // fixed-offset stores with metadata-relative stores. Reserve separate
+      // resilient slots for the stack and trailing value, including when the
+      // caller supplies the storage inside a stack's layout header.
+      const imageStack=key.match(/\[Image\].*?\[_FrameLayout\]G(\[_PaddingLayout\]G)?_\[[HV]Stack\]y/)
+      if(imageStack && key.includes('[TupleContent]') && !key.slice(0,imageStack.index).includes('[ForEach]')) {
+        const prefix=framedImage+(imageStack[1]?sizes._PaddingLayout:0)
+        const tuple=this.oil.layout([prefix,512,512].map(size=>({size,mask:7})),false)
+        if(key.endsWith('t'))inlineTuple=tuple
+        size=tuple.size+(inlineTuple?0:32)
+      }
+      if(key.includes('[ViewThatFits]y[TupleContent]')&&key.includes('[Spacer]')&&key.includes('[ProgressView]')&&key.includes('[_RotationEffect]')){
+        // A frozen multi-choice text stack is initialized inline. Reserve
+        // room for all alternatives, including ones that do not fit.
+        inlineTuple=this.oil.layout([32,1314,16,512,56].map(size=>({size,mask:7})),false)
+        size=inlineTuple.size+32
+      }
+      let modifierOffset,inlineView
+      if(key==='[IndexingIterator]y[Runs]G'){
+        // The iterator keeps both a Runs value and its current index.
+        modifierOffset=32
+        size=64
+      }
+      // Modifiers are written directly into a resilient struct by optimized
+      // callers. Keep the leading V value available across nested wrappers.
+      if(/^\[ModifiedContent\]y(?:AAy)*\[\w+\]\[_(EnvironmentKeyWriting|BackgroundStyle)Modifier\]/.test(key) &&
+          inner && !(inner.flags&0x80) && this.conformances.get(inner.desc)?.has('_$s7SwiftUI4ViewMp')) {
+        inlineView=this.resolveType(inner)
+        modifierOffset=align(this.sizeOf(inlineView),8)
+        size=Math.max(512,modifierOffset+256)
+      }
+      if(name==='ModifiedContent'&&key.includes('[_TagTraitWritingModifier]')) {
+        modifierOffset=sizes[parts[1]?.name]??32
+        size=modifierOffset+32
+      }
+      if(key.endsWith('Qo_')&&/\[(Text|Label)\]/.test(key))size=Math.max(size||0,64)
+      // Swift substitutes the second tagged option with AB or AC, depending
+      // on whether its opaque modifier entered the substitution table.
+      // The tuple needs each option's full stride and its second offset.
+      if(/^\[\w+\]y\[(?:Text|Label)\].+Qo__A[BC]t$/.test(key)) {
+        inlineTuple=this.oil.layout([{size:64,mask:7},{size:64,mask:7}],false)
+        size=inlineTuple.size
+      }
+      const stack=key.match(/^\[(?:Tree|VStack|HStack)\](?:y_\[_[VH]StackLayout\]|y)\[TupleContent\]y\[(\w+)\]Sg_/)
+      if(stack) {
+        const child=parts.find(p=>p.name===stack[1]),t=this.descriptors.get(child?.ref)
+        if(t && !(t.flags&0x80)) {
+          const element=this.resolveType(t)
+          if(/^[A-Z]+QPGG$/.test(key.slice(stack[0].length))) {
+            // A repeated optional is a type substitution. The frozen
+            // stack stores the two values inline after its layout header.
+            const v=this.ptr(element-8)
+            const optional={size:this.sizeOf(element)+(+!this.u32(v+84)),mask:this.byte(v+80)}
+            size=this.oil.layout([{size:24,mask:7},optional,optional],false).size
+          } else size=align(this.sizeOf(element)+1,8)+576
+        }
+      }
+      if(name==='ModifiedContent' && key.match(/^\[ModifiedContent\]y(?:[A-Z]+y)*\[EquatableView\]y\[\w+\]G/)) {
+        const i=parts.findIndex(part=>part.name==='EquatableView')
+        const t=this.descriptors.get(parts[i+1]?.ref)
+        if(t && !(t.flags&0x80)) {
+          let prefix=this.sizeOf(this.resolveType(t))
+          for(const part of parts.slice(i+2)) {
+            modifierOffset=align(prefix,8)
+            prefix=modifierOffset+(sizes[part.name]??192)
+            if(!part.name.startsWith('_')||part.name.endsWith('Modifier'))break
+          }
+          size=prefix
+        }
+      }
       if(heading)size=688
       if(key.match(/^\[(?:DisplayStyle|UserInterfaceSizeClass)\]Sg_.*t$/))size=16
-      const wrapper=key.startsWith('[')?this.genericWrapper(this.descriptors.get(first.ref),this.descriptors.get(parts[1]?.ref)):undefined
+      const wrapper=key.startsWith('[')?this.genericWrapper(this.descriptors.get(first.ref),this.descriptors.get(parts[1]?.ref),key):undefined
       meta=wrapper || this.frameworkType(name+'<'+key+'>',0,size)
+      if(singletonElement) {
+        const witness=this.ptr(singletonElement-8)
+        this.put(meta+16,singletonElement)
+        this.makeVWT(size,this.ptr(meta-8),this.byte(witness+80)+1,this.u32(witness+84))
+      }
+      if(inlineView)this.typesByAddress.get(meta).inlineView=inlineView
+      if(idLayout)this.put32(meta+48,...idLayout.offsets)
+      if(identityOffset!==undefined)this.typesByAddress.get(meta).identityOffset=identityOffset
+      if(inlineTuple)inlineTuple.offsets.forEach((n,i)=>this.put32(meta+32+i*16,n))
+      if(modifierOffset!==undefined)this.put32(meta+36,modifierOffset)
       if(heading) {
         const {offsets}=this.oil.layout([49,32,81,512].map(size=>({size,mask:7})),false)
         offsets.forEach((offset,i)=>this.put32(meta+32+i*16,offset))
@@ -334,8 +496,11 @@ export class Swift extends Arm64 {
     const target=this.x(0),src=this.x(1),meta=this.x(2)
     switch (op) {
       case 'destroy': case 'project':return
-      case 'getTag':return this.ret(this.sizeOf(meta)===1?+(this.byte(target)>2):+(this.ptr(target)===0))
-      case 'setTag': if (src) {
+      case 'getTag':if(this.typesByAddress.get(meta)?.enumTag)return this.ret(this.byte(target+this.sizeOf(meta)))
+        return this.ret(this.sizeOf(meta)===1?+(this.byte(target)>2):+(this.ptr(target)===0))
+      case 'setTag':
+        if(this.typesByAddress.get(this.x(3))?.enumTag)return this.put8(target+this.sizeOf(this.x(3)),src)
+        if (src) {
         if (this.sizeOf(this.x(3))===1) this.put8(target,3)
         else this.put(target,0)
       }
@@ -343,9 +508,14 @@ export class Swift extends Arm64 {
       case 'enumTag':return this.ret(this.byte(target))
       case 'inject':return this.put8(target,src)
       default:{
-        const size=this.sizeOf(meta)
+        let size=this.sizeOf(meta)
+        // Resilient SwiftUI containers reserve scratch space while the actual
+        // emitted primitives live in host objects. Copy only their handle
+        // prefix into inline guest tuples, never the padding of the arena.
+        const ref=this.typesByAddress.get(meta)?.typeref
+        if((size===512 || size>512&&ref?.key.includes('[ViewThatFits]') || size>512&&/^(?:\[Tree\]|\[VStack\]|\[HStack\])/.test(ref?.key)) && (ref?.key.includes('ModifiedContent')||ref?.key.includes('ConditionalContent')))size=24
         if (op==='buffer' && size>24) this.copy(target,src,8)
-        else this.copy(target,src,size)
+        else this.copy(target,src,size,op==='take'||op==='assignTake')
         return this.ret(target)
       }
     }
@@ -354,8 +524,8 @@ export class Swift extends Arm64 {
     if (task.status) return
     task.status='running'
     const frame=this.alloc(Math.max(task.size,32))
-    task.result??=this.alloc(256)
-    this.put(frame,0,this.returnAddress)
+    task.result??=this.alloc(Math.max(256,task.resultSize||0))
+    this.put(frame,0,task.returnAddress??this.returnAddress)
     const parent=this.currentTask
     this.currentTask=task
     this.call(task.address,{0:task.result,8:task.result,20:task.context,21:0,22:frame})
@@ -369,7 +539,33 @@ export class Swift extends Arm64 {
     this.waiters.push({reason,task:this.currentTask,frame:this.x(22),out:this.x(0)})
     this.continuation=this.returnAddress
   }
+  // Native array, set and dictionary buffers start with one owner. A copy
+  // can publish a handle inside a tuple or a packed aggregate without a
+  // separate retain. Scan the bytes already read for that copy. A Swift
+  // take transfers the old owner and creates no new reference.
+  copy(dest,src,size,take=false) {
+    if(dest===src||!size)return
+    if(take||size<8||!this.freshCollections?.size)return super.copy(dest,src,size)
+    const data=this.read(src,size)
+    visitGuestPointers(data,this.arena.base,this.publishCollection)
+    this.write(dest,data)
+  }
+  // After an event boundary, a retain or heap recycling, ownership can
+  // no longer be proved. A release alone never re-enables in-place updates.
+  begin() {
+    this.freshCollections?.clear()
+    super.begin()
+  }
+  collectHeap(force=false) {
+    this.freshCollections.clear()
+    return super.collectHeap(force)
+  }
   dispatch(name) {
+    if(this.freshCollections.size&&(name.startsWith('_swift_retain')||name.startsWith('_swift_bridgeObjectRetain')||
+        name.startsWith('_swift_unknownObjectRetain')||name.startsWith('_objc_retain'))) {
+      const reg=name.indexOf('_x')
+      this.freshCollections.delete(Number(this.reg(reg<0?0:Number(name.slice(reg+2)))&0xffffffffffffn))
+    }
     if (name.startsWith('_objc_retain_x'))return this.ret(this.reg(Number(name.slice(14))))
     if (noop.has(name) || objectRef.test(name)) return
     if (name.startsWith('witness.'))return this.value(name.slice(8))
@@ -386,12 +582,34 @@ export class Swift extends Arm64 {
       if (name==='_$sSqMa') {
         const param=this.x(1)
         const key='Optional<'+this.describe(param)+'>'
-        return this.ret(this.frameworkType(key,0,this.sizeOf(param)),0)
+        // The payload's own case tag belongs to the enum. Its optional
+        // needs a separate nil byte when there are no spare inhabitants,
+        // just as in lookup() for a statically named specialization.
+        const tagged=this.typesByAddress.get(param)?.enumTag&&!this.u32(this.ptr(param-8)+84)
+        return this.ret(this.frameworkType(key,0,this.sizeOf(param)+Number(!!tagged)),0)
       }
       const key=short(name)
       return this.ret(this.frameworkType(key),0)
     }
     switch(name) {
+      case '_swift_isEscapingClosureAtFileLocation':return this.ret(0)
+      case '_swift_stdlib_random':{
+        const size=this.x(1)
+        if(size>0x400000)throw new Error('Random buffer exceeds guest limit')
+        for(let offset=0;offset<size;offset+=65536)
+          this.write(this.x(0)+offset,crypto.getRandomValues(new Uint8Array(Math.min(65536,size-offset))))
+        return
+      }
+      case '_$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF':{
+        const array=this.x(0),s=this.str(1),count=this.ptr(array+16)
+        if(count>65536)throw new Error('Too many static string cases')
+        for(let i=0;i<count;i++) {
+          const p=array+32+i*24
+          const key=this.byte(p+16)&1?String.fromCodePoint(this.u32(p)):this.string(this.ptr(p),this.ptr(p+8))
+          if(key===s)return this.ret(i)
+        }
+        return this.ret(-1n)
+      }
       case '_$sSQ2eeoiySbx_xtFZTj':{
         const a=this.x(0),b=this.x(1),meta=this.x(2)
         const compare=this.tables.get(this.ptr(this.x(3)))?.requirements.get('_$sSQ2eeoiySbx_xtFZTq')
@@ -462,8 +680,12 @@ export class Swift extends Arm64 {
         const size=payload+tag
         this.put(v+64,size,align(size,alignment),BigInt((alignment-1)|0x200000|(size>24?0x20000:0))|(BigInt(Math.max(0,extra-empty))<<32n))
         if(!single)this.put(meta+16,payload)
+        // Resilient enum witnesses initially point to runtime lookup thunks.
+        // Installing the single-payload operations breaks their recursion
+        // when the guest builds an Optional<Enum> (e.g. NavigationLink).
+        this.put(v+48,this.handlers[6],this.handlers[7])
         this.vwt.set(v,size)
-        if(t)t.size=size
+        if(t){t.size=size;t.enumTag=tag}
         return
       }
       case '_swift_continuation_init':{
@@ -486,7 +708,12 @@ export class Swift extends Arm64 {
       }
       case '_swift_continuation_await':{
         const frame=this.x(0),state=this.continuations.get(frame)
-        if(!state?.done)return this.suspend('continuation')
+        if(!state?.done) {
+          this.suspend('continuation')
+          // The continuation has its own async context, distinct from x22.
+          this.waiters.at(-1).frame=frame
+          return
+        }
         this.continuations.delete(frame)
         this.reg(22,frame)
         this.reg(20,state.error||0)
@@ -522,15 +749,22 @@ export class Swift extends Arm64 {
         this.tasks.push(task)
         return
       }
+      case '_$ss15ContiguousArrayV12_endMutationyyFyXl_Ts5':return
+      case '_$ss15ContiguousArrayV36_reserveCapacityAssumingUniqueBuffer8oldCountySi_tFyXl_Ts5':
+        if(this.x(0)<Math.floor(this.ptr(this.ptr(this.x(20))+24)/2))return
+      case '_$ss15ContiguousArrayV15reserveCapacityyySiFyXl_Ts5':
+      case '_$ss15ContiguousArrayV034_makeUniqueAndReserveCapacityIfNotD0yyFyXl_Ts5':
       case '_$sSa034_makeUniqueAndReserveCapacityIfNotB0yyFyXl_Ts5':
       case '_$sSa16_createNewBuffer14bufferIsUnique15minimumCapacity13growForAppendySb_SiSbtFyXl_Ts5':{
         const self=this.x(20),src=this.ptr(self),count=this.ptr(src+16)
-        const cap=Math.max(4,count*2,name.includes('NewBuffer')?this.x(1):count+1)
+        const cap=Math.max(4,count*2,name.includes('NewBuffer')?this.x(1):name.includes('15reserveCapacity')?this.x(0):count+1)
         const array=this.alloc(32+cap*8)
         this.put(array,this.ptr(src),3,count,cap*2+1)
         if(count)this.copy(array+32,src+32,count*8)
+        this.freshCollections.add(array)
         return this.put(self,array)
       }
+      case '_$ss15ContiguousArrayV37_appendElementAssumeUniqueAndCapacity_03newD0ySi_xntFyXl_Ts5':
       case '_$sSa37_appendElementAssumeUniqueAndCapacity_03newB0ySi_xntFyXl_Ts5':{
         const array=this.ptr(this.x(20)),index=this.x(0)
         if(index>=Math.floor(this.ptr(array+24)/2))throw new Error('Array exceeds capacity')
@@ -545,16 +779,18 @@ export class Swift extends Arm64 {
       }
       case '_swift_arrayInitWithCopy':case '_swift_arrayInitWithTakeFrontToBack':
       case '_swift_arrayInitWithTakeBackToFront': case '_swift_arrayAssignWithCopy':
-        if(this.x(2))this.copy(this.x(0),this.x(1),this.x(2)*this.ptr(this.ptr(this.x(3)-8)+72))
+        if(this.x(2))this.copy(this.x(0),this.x(1),this.x(2)*this.ptr(this.ptr(this.x(3)-8)+72),name.includes('WithTake'))
         return
       case '_swift_isUniquelyReferenced_nonNull_native':
+      case '_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject':
       case '_swift_isUniquelyReferenced_nonNull_bridgeObject':
-      case '_swift_isUniquelyReferenced_native':return this.ret(0)
+      case '_swift_isUniquelyReferenced_native':return this.ret(+this.freshCollections.has(this.x(0)))
       case '_$sScT2eeoiySbScTyxq_G_ABtFZ':return this.ret(+(this.reg(0)===this.reg(1)))
-      case '_swift_weakInit':case '_swift_weakAssign':case '_swift_unknownObjectWeakInit':
+      case '_swift_weakInit':case '_swift_weakAssign':case '_swift_unknownObjectWeakInit':case '_swift_unknownObjectWeakAssign':
         return this.put(this.x(0),this.reg(1))
       case '_swift_weakLoadStrong':case '_swift_unknownObjectWeakLoadStrong':
         return this.ret(this.word(this.x(0)))
+      case '_swift_unownedRetainStrong':return this.ret(this.reg(0))
       case '_swift_weakTakeInit':case '_swift_weakTakeAssign':case '_swift_weakCopyInit':case '_swift_weakCopyAssign':
         return this.copy(this.x(0),this.x(1),8)
       case '_swift_storeEnumTagSinglePayloadGeneric':{
@@ -563,14 +799,20 @@ export class Swift extends Arm64 {
         return
       }
       case '_swift_getEnumTagSinglePayloadGeneric':return this.ret(+(this.word(this.x(0))===0n))
+      case '_swift_coroFrameAlloc':
       case '_swift_slowAlloc':case '_malloc':case '_swift_task_alloc':return this.ret(this.alloc(this.x(0)))
       case '_swift_slowDealloc':case '_swift_task_dealloc':return
       case '_$sScTss5NeverORs_rlE5valuexvg':{
-        const handle=this.x(1)
+        const handle=this.x(1),out=this.x(0)
         const task=this.tasks.find(t=>t.handle===handle)
         if (!task) throw new Error('Unknown async task '+hex(handle))
         this.runTask(task)
-        if(task.status==='waiting')return this.suspend('task')
+        if(task.status==='waiting') {
+          this.suspend('task')
+          Object.assign(this.waiters.at(-1),{dependency:task,resultSize:task.resultSize})
+          return
+        }
+        if(task.resultSize)this.copy(out,task.result,task.resultSize)
         this.continuation=this.ptr(this.x(22)+8)
         this.reg(21,0)
         return
@@ -578,6 +820,9 @@ export class Swift extends Arm64 {
       case '_swift_task_create':{
         const handle=this.alloc(96),desc=this.x(3)
         const task={handle,address:this.rel(desc),size:this.u32(desc+4),context:this.x(4),flags:this.reg(0)}
+        // The child writes Success indirectly. Each Task.value caller has
+        // a distinct output buffer, even if the child completed earlier.
+        if(this.typesByAddress.has(this.x(2)))task.resultSize=this.sizeOf(this.x(2))
         this.tasks.push(task)
         this.info('task.scheduled',{address:hex(task.address)})
         return this.ret(handle,0)
@@ -586,6 +831,19 @@ export class Swift extends Arm64 {
       case '_swift_getForeignTypeMetadata':return this.ret(this.reg(1),0)
       case '_swift_getSingletonMetadata': return this.ret(this.singleton(this.x(1)),0)
       case '_swift_checkMetadataState':return this.ret(this.reg(1),0)
+      case '_swift_getTupleTypeLayout':
+      case '_swift_getTupleTypeLayout2':
+      case '_swift_getTupleTypeLayout3':{
+        const variable=name==='_swift_getTupleTypeLayout'
+        const length=variable?this.x(2):Number(name.at(-1))
+        if(length>4096)throw new Error('Invalid Swift tuple arity')
+        const inputs=Array.from({length},(_,i)=>variable?this.ptr(this.x(3)+i*8):this.x(i+1))
+        const layout=this.oil.layout(inputs.map(p=>({size:this.ptr(p),mask:this.byte(p+16)})),false)
+        if(variable&&this.x(1))this.put(this.x(1),...layout.offsets)
+        const flags=inputs.reduce((flags,p)=>flags|(this.u32(p+16)&0x110000),0)
+        this.put(this.x(0),layout.size,Math.max(1,align(layout.size,layout.alignment)),flags|(layout.alignment-1)|(layout.size>24?0x20000:0))
+        return
+      }
       case '_swift_initStructMetadata': return this.initLayout()
       case '_swift_updateClassMetadata2':case '_swift_initClassMetadata2':return this.initLayout(true)
       case '_swift_getWitnessTable': return this.ret(this.witness(this.x(0),this.x(1)))
@@ -596,7 +854,9 @@ export class Swift extends Arm64 {
       case '_swift_getOpaqueTypeMetadata2':return this.ret(this.frameworkType('Opaque:'+hex(this.x(2))),0)
       case '_swift_getOpaqueTypeConformance2':return this.ret(this.witness(this.symbol('opaque.witness.'+hex(this.x(1))),this.x(0)))
       case '_swift_allocObject':{
-        const ptr=this.alloc(Math.max(16,this.x(1)))
+        const type=this.typesByAddress.get(this.x(0))?.name
+        const ptr=this.alloc(Math.max(type==='__DataStorage'?64:16,this.x(1)))
+        if(type==='_ContiguousArrayStorage')this.freshCollections.add(ptr)
         this.put(ptr,this.reg(0),3)
         return this.ret(ptr)
       }
@@ -618,6 +878,22 @@ export class Swift extends Arm64 {
           this.put(path+16,desc)
         }
         return this.ret(this.keypaths.get(desc))
+      }
+      case '_swift_getAtKeyPath':{
+        const path=this.x(1),desc=this.ptr(path+16)
+        if(this.keypaths.get(desc)!==path)throw new Error('Unknown Swift key path')
+        const start=desc+24,end=start+(this.u32(desc+20)&0xffffff)
+        const header=this.u32(start)
+        // An external component carries a property descriptor and relative
+        // substitutions before its local computed-property fallback.
+        const p=(header&0x7000000)===0?start+8+4*(header&0xffffff):start
+        if((end-p!==12 && end-p!==16) || (this.u32(p)&0x7000000)!==0x2000000)
+          throw new Error('Unsupported Swift key path component')
+        const getter=this.rel(p+8),code=this.image.sections.get('__text')
+        if(!code || getter%4 || getter<code.addr || getter>=code.addr+code.size)
+          throw new Error('Invalid Swift key path getter')
+        this.call(getter,{0:this.reg(0),8:this.reg(8),21:0})
+        return
       }
       case '_swift_storeEnumTagMultiPayload':{
         this.payload?.(this.x(0),this.x(1),this.x(2))

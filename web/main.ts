@@ -185,7 +185,10 @@ function fillLibrary() {
     image.src = appIcon(item)
     image.alt = ''
     const label = el('span')
-    label.append(el('b',item.title),el('small', (item.engine === 'Swift' ? 'SwiftUI' : item.engine) + ' · ' + item.version))
+    const engine=item.engine==='Swift'?'SwiftUI · Wasm':item.engine==='Compose'?'Compose · Wasm':
+      item.engine==='Unity'?'Unity · Web':item.engine==='IPA'?'IPA · Wasm':item.engine
+    label.append(el('b',item.title),el('small',engine+' · '+item.version))
+    row.title=item.title+' · '+name+' · '+engine
     row.append(image, label)
     groups.get(name)!.append(row)
   }
@@ -220,6 +223,8 @@ function runtimeText() {
     display.px+' × '+display.py+' px')
 }
 function statusBar() {
+  // Native iOS now paints live indicators into the captured guest canvas.
+  if (runtime() === 'ios') { $('status').replaceChildren();return }
   const icons = el('span',undefined,'status-icons')
   icons.append(icon('Signal'),icon('Wifi'),el('i',undefined,'battery'))
   $('status').replaceChildren(el('span',display.pad ? '9:41 AM     ' + app.title : '9:41'), icons)
@@ -236,7 +241,7 @@ function sizeDevice() {
   const scale = zoom || fitted
   viewport.classList.toggle("fitting",!zoom)
   frame.className = [device.shell, m.landscape ? 'landscape' : '', m.pad ? 'pad':'',
-    m.rotated ? 'rotated':'',m.open ? 'unfolded':'',(runtime() === 'ios'||runtime() === 'swift') ? 'swift-ui':runtime()==='compose'?'swift-ui compose-ui':'',
+    m.rotated ? 'rotated':'',m.open ? 'unfolded':'',runtime() === 'ios' ? 'swift-ui native-ios':runtime() === 'swift' ? 'swift-ui':runtime()==='compose'?'swift-ui compose-ui':'',
     !showing() ? 'system-active' : '', guides ? 'guides' : '',bezel ? '' : 'frameless'].join(' ')
   $('stage').classList.toggle('android', device.os==='android')
   frame.dataset.os = device.os

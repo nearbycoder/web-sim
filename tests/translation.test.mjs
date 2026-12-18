@@ -1,0 +1,129 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import MUnicorn from '@alexaltea/unicorn-js/aarch64'
+import { Arm64 } from '../runtime/ios/cpu.mjs'
+import { loadOil } from '../runtime/ios/oil.mjs'
+import { arm64Fixture } from './arm64-fixture.mjs'
+
+const uc=await MUnicorn(),oil=await loadOil(await readFile('public/ios.wasm'))
+const load=0x3dc00000,store=0x3d800020,pairLoad=0xad400400,pairStore=0xad000420
+const ret=0xd65f03c0,nop=0xd503201f
+
+test('Oil limits vector-heavy copies and leaves short and scalar blocks alone',()=>{
+  const code=new Uint32Array(512)
+  const scan=()=>oil.translationStops(new Uint8Array(code.buffer),0x1000)
+  code.fill(0xf9400000) // ldr x0, [x0]
+  assert.equal(scan().size,0)
+  code.fill(load,0,47)
+  code[47]=ret
+  code.fill(pairLoad,48,71)
+  assert.equal(scan().size,0)
+  code[47]=nop
+  assert.deepEqual([...scan()],[[0x1000,0x1000+49*4]])
+  code[47]=0x94000000 // bl
+  assert.equal(scan().size,0)
+  code[71]=pairStore
+  assert.deepEqual([...scan()],[[0x1000+48*4,0x1000+72*4]])
+})
+
+test('Oil preserves a block across chunk boundaries and resets on the next image',()=>{
+  const size=1024*1024,code=new Uint32Array(size+24)
+  code[size-25]=ret
+  code.fill(load,size-24,size)
+  code.fill(store,size)
+  assert.deepEqual([...oil.translationStops(new Uint8Array(code.buffer),0)],[[4*(size-24),code.byteLength]])
+  assert.equal(oil.translationStops(new Uint8Array(code.buffer,0,16),0).size,0)
+  oil.words[2]=1048577n
+  assert.throws(()=>oil.run(3n),/oversized ARM64 text chunk/)
+})
+
+test('ARM64 vector copies execute across every split without rewriting instructions or registers',t=>{
+  const instructions=[
+    ...Array.from({length:48},()=>[load,store]).flat(),
+    ...Array.from({length:36},()=>[pairLoad,pairStore]).flat(),
+    0xd28004a0,ret, // mov x0, #37; ret
+  ]
+  const binary=arm64Fixture(words=>words(0x200,...instructions))
+  const original=binary.slice(),blocks=[]
+  const guest=new Arm64(uc,binary,{oil,block:address=>blocks.push(address)})
+  t.after(()=>guest.close())
+  const source=guest.alloc(32),dest=guest.alloc(32)
+  const data=Uint8Array.from({length:32},(_,i)=>i*7)
+  guest.write(source,data)
+  assert.equal(guest.call(guest.image.entry,{0:source,1:dest})[0],37n)
+  assert.deepEqual(guest.read(dest,data.length),data)
+  assert.equal(guest.translationStops.size,5)
+  for(const stop of guest.translationStops.values())assert.ok(blocks.includes(stop))
+  assert.deepEqual(guest.read(guest.image.entry,instructions.length*4),original.slice(0x200,0x200+instructions.length*4))
+  assert.deepEqual(binary,original)
+})
+
+test('direct branch targets include signed and cross-chunk entries inside an Oil split',()=>{
+  const n=32768,base=0x100000000,code=new Uint32Array(n+256)
+  const bytes=new Uint8Array(code.buffer)
+  const from=n-16,to=n+32
+  code.fill(load,from,to)
+  code[from-1]=ret
+  const branches=new Map()
+  for(const [pc,op,bits,shift] of [[from-2,0x14000000,26,0],[to+1,0x94000000,26,0],[to+2,0x54000000,19,5],
+    [to+3,0xb5000000,19,5],[to+4,0x36000000,14,5],[to+5,0xb7000000,14,5]]) {
+    const delta=from+3-pc
+    code[pc]=op|((delta&((1<<bits)-1))<<shift)
+    branches.set(base+(pc+1)*4,base+to*4)
+  }
+  code[to+6]=0x17fffffa // Same candidate page, just past the protected range.
+  const stops=oil.translationStops(bytes,base)
+  assert.deepEqual(oil.translationBranches(bytes,base,stops),branches)
+  assert.equal(oil.translationBranches(bytes,base,new Map()).size,0)
+  oil.words[2]=32769n
+  assert.throws(()=>oil.run(4n),/oversized ARM64 text chunk/)
+})
+
+test('a return into a conditional branch uses the original transfer limit, including the untaken path',t=>{
+  // Save the guest caller, call a scalar helper, and TBZ into a SIMD copy
+  // without an intervening framework dispatch. The other path skips it.
+  const words=[
+    0xaa1e03f3,0x94000005,0x360000c2,0xaa1303fe,0xd2800160,ret,
+    ret,nop,...Array.from({length:72},()=>[pairLoad,pairStore]).flat(),0xaa1303fe,0xd28004a0,ret,
+  ]
+  const binary=arm64Fixture(put=>put(0x200,...words))
+  const blocks=[]
+  const guest=new Arm64(uc,binary,{oil,block:address=>blocks.push(address)})
+  t.after(()=>guest.close())
+  const src=guest.alloc(32),dest=guest.alloc(32)
+  const bytes=Uint8Array.from({length:32},(_,i)=>i+2)
+  guest.write(src,bytes)
+  const call=flag=>guest.call(guest.image.entry,{0:src,1:dest,2:flag})[0]
+  assert.equal(call(1),11n)
+  assert.deepEqual(guest.read(dest,32),new Uint8Array(32))
+  const [first]=guest.translationStops.values()
+  assert.ok(!blocks.includes(first))
+  assert.equal(call(0),37n)
+  assert.deepEqual(guest.read(dest,32),bytes)
+  assert.ok(blocks.includes(first))
+  assert.equal(call(1),11n)
+})
+
+test('a helper can dispatch an import before returning directly into a long vector copy',t=>{
+  const binary=arm64Fixture(put=>{
+    // Save LR, BL to a helper at 0x600, then immediately enter the copy.
+    put(0x200,0xaa1e03f3,0x940000ff,...Array.from({length:72},()=>[pairLoad,pairStore]).flat(),
+      0xaa1303fe,0xd28004a0,ret)
+    // mov x20,lr / blr x2 / mov lr,x20 / ret
+    put(0x600,0xaa1e03f4,0xd63f0040,0xaa1403fe,ret)
+  })
+  const blocks=[]
+  const guest=new Arm64(uc,binary,{oil,block:address=>blocks.push(address)})
+  t.after(()=>guest.close())
+  const src=guest.alloc(32),dest=guest.alloc(32),helper=guest.symbol('fixture.witness')
+  const bytes=Uint8Array.from({length:32},(_,i)=>255-i)
+  guest.write(src,bytes)
+  let calls=0
+  guest.dispatch=name=>{assert.equal(name,'fixture.witness');calls++}
+  assert.equal(guest.call(guest.image.entry,[src,dest,helper])[0],37n)
+  assert.equal(calls,1)
+  assert.deepEqual(guest.read(dest,32),bytes)
+  for(const stop of guest.translationStops.values())assert.ok(blocks.includes(stop))
+  assert.equal(guest.returnLimits,undefined)
+})

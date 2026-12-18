@@ -116,6 +116,9 @@ test('CLI and MCP install on the private socket and launch only in the requested
     await assert.rejects(command('open',app.id,'pixel-7'),/requires iOS/)
     const program=await readFile(join(cwd,'.work','ios-apps',app.id,'program'))
     assert.equal(await digest(program),app.hashes.executable)
+    const media=JSON.parse(await readFile(join(cwd,'.work','ios-apps',app.id,'assets'),'utf8'))
+    assert.ok(media.images&&media.resources)
+    assert.equal((await fetch(origin+'/api/ios/'+app.id+'/assets')).status,403)
     assert.equal((await fetch(origin+'/command',{method:'POST'})).status,403)
 
     await client.connect(new StdioClientTransport({command:process.execPath,args:[resolve('agent/mcp.mjs')],cwd,env}))

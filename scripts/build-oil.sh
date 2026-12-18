@@ -24,6 +24,6 @@ cd targets/wasm
 "$out/oil-wasm" --locations "$root/oil/display.oil" -o "$out/display.wasm"
 cp "$out/display.wasm" "$root/public/display.wasm"
 sha256sum "$root/public/display.wasm"
-"$out/oil-wasm" --locations --runtime "$root/oil/runtime.oil" "$root/oil/linker.oil" "$root/oil/swift.oil" -o "$out/ios.wasm"
+"$out/oil-wasm" --locations --runtime "$root/oil/runtime.oil" "$root/oil/linker.oil" "$root/oil/swift.oil" "$root/oil/arm64.oil" -o "$out/ios.wasm"
 cp "$out/ios.wasm" "$root/public/ios.wasm"
 sha256sum "$root/public/ios.wasm"

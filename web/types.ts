@@ -49,7 +49,7 @@ export type Session = {
   text?: (value: string) => void
   inspect?: () => Inspection
   touch: Touch
-  scroll?: (dy:number,dx:number)=>void
+  scroll?: (dy:number,dx:number,at?:Point)=>void
   cancel?: ()=>void
   event?: (type:string, value?:string)=>void
   options?: () => HTMLElement

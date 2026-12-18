@@ -11,12 +11,12 @@ function png(bytes) {
 self.onmessage=async ({data:file})=>{
   try {
     const [archive,codec]=await Promise.all([file.arrayBuffer(),fetch('/lzfse.wasm').then(r=>r.arrayBuffer())])
-    const {app,icon,images,binary}=await unpackIPA(new Uint8Array(archive),codec)
+    const {app,icon,images,binary,resources}=await unpackIPA(new Uint8Array(archive),codec)
     app.id='local-ios-'+app.revision.slice(0,32)
     app.icon=png(icon)||'/mark.svg'
     app.files=Object.keys(images)
     const assets=Object.fromEntries(Object.entries(images).map(([k,b])=>[k,png(b)]))
-    postMessage({app,assets,program:binary.buffer},[binary.buffer])
+    postMessage({app,assets:{images:assets,resources},program:binary.buffer},[binary.buffer])
   } catch(e) {
     postMessage({error:String(e?.message||e).slice(0,256)})
   }

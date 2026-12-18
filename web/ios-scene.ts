@@ -1,36 +1,129 @@
-import {createElement,MessagesSquare,Sparkles,Waypoints,Server,Globe} from 'lucide'
+import type {IOSScroll,Area} from './ios-scroll'
+import {iosSymbol} from './ios-symbols'
+import {createElement,MessageSquareText,HardDrive,CodeXml,FileCode2,FileDiff,ChevronsLeftRight,Mic,ChevronDown,ChevronUp,SquareDashed,Info,Terminal,Minus,File,ArrowUpRight,KeyRound,CircleX,MessageSquare,MessagesSquare,Sparkles,Waypoints,Server,Globe,Bell,SlidersHorizontal,
+  Folder,CheckCircle2,CircleDashed,GitPullRequest,Search,Archive,MailPlus,ChevronRight,ChevronLeft,Check,
+  Cpu,ChevronsUpDown,Activity,Square,SquareCheck,ThumbsUp,ThumbsDown,GitFork,SquarePlus,Camera,Image as ImageIcon,CheckCheck,
+  Inbox,CornerDownRight,FileText,Zap,ArrowUpDown,ArrowUp,Star,Paperclip,User,Users,Settings,Trash2,Pencil,Copy,Share,ExternalLink,LogOut,Clock3,X,MailOpen,ListFilter,Pin,PinOff} from 'lucide'
+import {hasInputBar,iosActionRail,iosContentBar,panelRail} from './ios-content'
+import {iosList} from './ios-list'
+import {iosAlert,iosSheet} from './ios-modal'
+import {iosUIKit} from './ios-uikit'
 import {loadPicture} from './launcher'
 import type {Paint} from './paint'
 
-type Element={
-  kind:string,text?:string,system?:string,name?:string,accessibility?:string,identifier?:string,
-  children?:Element[],color?:string,width?:number,height?:number,font?:{family:string,size:number},
-  style?:string,action?:number,selected?:boolean
+export type TextRun={text:string,strong?:boolean,emphasis?:boolean,code?:boolean,link?:string,strike?:boolean,font?:{family:string,size:number},color?:string}
+export type Element={
+  kind:string,glass?:boolean,text?:string,thumbnail?:string,strikethrough?:boolean,attributed?:boolean,runs?:TextRun[],system?:string,name?:string,accessibility?:string,identifier?:string,
+  children?:Element[],menu?:Element[],leading?:Element[],trailing?:Element[],leadingFullSwipe?:boolean,trailingFullSwipe?:boolean,color?:string,width?:number,height?:number,font?:{family:string,size:number},
+  multiline?:boolean,role?:string,style?:string,action?:number,selected?:boolean,disabled?:boolean,hidden?:boolean,value?:string,placement?:string,
+  bounds?:{x:number,y:number,width:number,height:number},align?:'left'|'center'|'right',background?:string,radius?:number
 }
-export type Scene={tree:{type:string,leading?:string,elements:Element[]}[],colors:string[]}
-type Layout={paint:Paint,scene:Scene,images:Record<string,string>,scroll:number,dark:boolean,pressed?:string,
-  repaint:()=>void,activate:(id:number)=>void}
+export type Scene={canGoBack?:boolean,menu?:Element[],alert?:{kind:string,title:string,message?:string,elements:Element[]},tree:{type:string,direct?:boolean,parent?:number,axis?:number,sheet?:number,detents?:string[],dismissDisabled?:boolean,column?:string,columnWidth?:number,refreshable?:boolean,owner?:number,framework?:string,leading?:string,background?:string,collection?:string,elements:Element[]}[],colors:string[]}
+export type SceneArgs={paint:Paint,scene:Scene,images:Record<string,string>,scroll:number,scrolls?:IOSScroll,panelWidth?:number,sheetOffset?:number,dark:boolean,pressed?:string,
+  repaint:()=>void,activate:(id:number)=>void,focus?:(field:Element)=>void,focused?:number,query?:string,
+  row?:(node:Element)=>void,swipe?:{id:number,offset:number},menu?:Element[],hideMenu?:()=>void,back?:()=>void}
 const icons:Record<string,typeof Server>={
+  'folder.fill':Folder,'text.bubble':MessageSquareText,'bubble.left.fill':MessageSquare,'ellipsis.bubble':MessageSquareText,
+  'externaldrive.badge.icloud':HardDrive,'externaldrive':HardDrive,'internaldrive':HardDrive,
+  'chevron.left.forwardslash.chevron.right':CodeXml,'chevron.left.chevron.right':ChevronsLeftRight,
+  'doc.richtext':FileText,'doc.text.fill':FileText,'doc.fill':File,'doc.plaintext':FileText,'doc.badge.gearshape':FileCode2,
+  'doc.badge.plus':FileDiff,'chevron.up':ChevronUp,'chevron.down':ChevronDown,'mic':Mic,'mic.fill':Mic,
+  'globe':Globe,'bell.badge':Bell,'bell.badge.fill':Bell,'info.circle':Info,'info.circle.fill':Info,terminal:Terminal,'terminal.fill':Terminal,
+  minus:Minus,'xmark.circle':CircleX,'xmark.circle.fill':CircleX,'bubble.left':MessageSquare,
+  doc:File,'arrow.up.right':ArrowUpRight,key:KeyRound,'line.3.horizontal.decrease.circle':ListFilter,
+  cpu:Cpu,'chevron.up.chevron.down':ChevronsUpDown,'checkmark.circle.fill':CheckCircle2,'waveform.path.ecg':Activity,
+  'arrow.triangle.branch':GitFork,'hand.thumbsup':ThumbsUp,'hand.thumbsdown':ThumbsDown,'checkmark.square.fill':SquareCheck,
+  square:Square,'plus.square':SquarePlus,photo:ImageIcon,camera:Camera,'checkmark.checkmark':CheckCheck,
+  'arrow.up':ArrowUp,'stop.fill':Square,'star.fill':Star,'paperclip':Paperclip,
+  'arrow.turn.down.right':CornerDownRight,'doc.text':FileText,'bolt.trianglebadge.exclamationmark':Zap,
+  'arrow.up.arrow.down':ArrowUpDown,'person.2.fill':Users,'person.fill':User,'person.crop.circle':User,
+  pin:Pin,'pin.slash':PinOff,'bell.fill':Bell,
+  folder:Folder,'checkmark.circle':CheckCircle2,'circle.dashed':CircleDashed,'arrow.triangle.pull':GitPullRequest,
+  magnifyingglass:Search,archivebox:Archive,'envelope.badge':MailPlus,'envelope.open':MailOpen,
+  'chevron.right':ChevronRight,'chevron.left':ChevronLeft,checkmark:Check,tray:Inbox,person:User,
+  'person.2':Users,gear:Settings,gearshape:Settings,trash:Trash2,pencil:Pencil,'doc.on.doc':Copy,'square.and.arrow.up':Share,
+  'arrow.up.right.square':ExternalLink,'rectangle.portrait.and.arrow.right':LogOut,clock:Clock3,xmark:X,'slider.horizontal.3':SlidersHorizontal,
   'bubble.left.and.text.bubble.right':MessagesSquare,'sparkles':Sparkles,
   'point.3.filled.connected.trianglepath.dotted':Waypoints,'server.rack':Server,
 }
 const pictures=new Map<string,string>()
-function symbol(p:Paint,name:string,x:number,y:number,size:number,color:string,redraw:()=>void) {
+export function symbol(p:Paint,name:string,x:number,y:number,size:number,color:string,redraw:()=>void) {
+  if(iosSymbol(p,name,x,y,size,color))return
   const key=name+color
   if(!pictures.has(key)){
-    const svg=createElement(icons[name]||Globe,{width:96,height:96,stroke:color,'stroke-width':1.8})
+    const svg=createElement(icons[name]||SquareDashed,{width:96,height:96,stroke:color,'stroke-width':1.8})
     pictures.set(key,'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(svg)))
   }
   const image=loadPicture(pictures.get(key)!,redraw)
   if(image)p.image(image,x,y,size,size)
 }
-function title(node:Element):string {
-  return node.text || node.accessibility || node.children?.map(title).filter(Boolean).join(' ') || ''
+const actionNames:Record<string,string>={
+  'sidebar.left':'Toggle sidebar','sidebar.leading':'Toggle sidebar','sidebar.trailing':'Toggle details','sidebar.right':'Toggle details',
+  'info.circle':'Show details','square.and.pencil':'Compose',ellipsis:'More','line.3.horizontal.decrease':'Filter',xmark:'Close',
+  'doc.on.doc':'Copy','square.and.arrow.up':'Share','hand.thumbsup':'Thumbs up','hand.thumbsdown':'Thumbs down',
+}
+export function title(node:Element):string {
+  return node.text || node.accessibility || node.children?.filter(n=>n.kind!=='image').map(title).filter(Boolean).join(' ') ||
+    (node.kind==='button'&&actionNames[node.children?.find(n=>n.system)?.system||'']) || node.identifier || (node.system||node.children?.find(n=>n.system)?.system||'').replaceAll('.',' ')
 }
 
 // The compact renderer lays out only values emitted by the running guest.
 // Inlined SwiftUI stack spacing, symbol artwork and effects are approximations.
-export function iosScene({paint:p,scene,images,scroll,dark,pressed,repaint,activate}:Layout) {
+export function iosScene(args:SceneArgs) {
+  const {paint:p,scene}=args
+  const depth=scene.tree.reduce((n,v)=>Math.max(n,v.sheet||0),0)
+  const pages=depth?scene.tree.filter(v=>!v.sheet):scene.tree
+  const {scrolls}=args
+  const {m,ctx:c}=p
+  const sidebar=pages.find(v=>v.column==='sidebar'&&v.columnWidth&&v.collection==='list')
+  const detail=pages.find(v=>v.column==='detail'&&v.collection==='list')
+  const extra=pages.find(v=>v.column==='supplementary')
+  const hiddenContent=pages.some(v=>v.column==='detail'&&v.columnWidth===0)
+  const inputBar=hasInputBar(pages)&&!hiddenContent
+  const boundary=m.left+(sidebar?.columnWidth||0)
+  const span=m.width-m.right-boundary
+  const contentWidth=pages.find(v=>v.column==='detail'&&v.columnWidth!=null)?.columnWidth
+  const panelWidth=extra?Math.max(0,Math.min(span,extra.columnWidth??(span-(contentWidth??0)))):0
+  const base={...args,panelWidth,scene:depth?{...scene,tree:pages,canGoBack:false}:scene,row:depth?undefined:args.row}
+  let limit=0
+  function region(area:Area,paint:(scroll:number)=>number) {
+    const current=area===scrolls?.active
+    const scroll=current?args.scroll:scrolls?.position(area)??(depth&&area!=='sheet'?0:args.scroll)
+    const range=paint(scroll)
+    if(current||!scrolls)limit=range
+    scrolls?.limit(area,range)
+  }
+  if(sidebar&&(detail||inputBar||panelWidth)) {
+    region('sidebar',scroll=>iosList({...base,scroll,scene:{...base.scene,tree:pages.filter(v=>v.column==='sidebar')}},sidebar))
+  }
+  if(inputBar||sidebar&&detail) {
+    c.save()
+    c.beginPath();c.rect(boundary,0,m.width-boundary,m.height);c.clip()
+    p.m={...m,left:boundary}
+    try {
+      region('content',scroll=>inputBar?iosContentBar({...base,scroll}):iosList({...base,scroll},detail!))
+    } finally {p.m=m;c.restore()}
+    if(sidebar)p.line(boundary,0,boundary,m.height,args.dark?'#37373a':'#dcdce1')
+  } else if(!panelWidth)region(sidebar?'sidebar':'content',scroll=>iosContent({...base,scroll}))
+  else p.box(boundary,0,m.width-boundary,m.height,0,args.dark?'#121212':'#fcfcfd')
+  if(panelWidth) {
+    const actions=panelRail(base)
+    const pane={x:m.width-m.right-panelWidth,width:panelWidth,rail:actions.length>0}
+    if(!inputBar&&actions.length)iosActionRail(base,actions)
+    region('supplementary',scroll=>iosSheet({...base,scroll},0,pane))
+  }
+  for(let level=1;level<=depth;level++){
+    if(level===depth)region('sheet',scroll=>iosSheet({...args,scroll},level))
+    else iosSheet({...args,scroll:0},level)
+  }
+  if(scene.alert)iosAlert(args)
+  return limit
+}
+function iosContent(args:SceneArgs) {
+  const {paint:p,scene,images,scroll,dark,pressed,repaint,activate}=args
+  if(scene.tree.some(page=>page.framework==='UIKit'))return iosUIKit(args)
+  const listing=scene.tree.findLast(page=>page.collection==='list'&&!page.owner)
+  if(listing)return iosList(args,listing)
   const {ctx:c,m}=p
   const ink=dark?'#f8f8fa':'#1b1b1b',bg=dark?'#161617':'#fcfcfd',line=dark?'#424246':'#e3e3e6'
   const paper=dark?'#242426':'#fff',secondary=dark?'#b0b0b6':'#5b5b5d'

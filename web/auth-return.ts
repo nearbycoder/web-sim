@@ -1,0 +1,14 @@
+import {deliverReturn,returnPath} from './auth-channel.mjs'
+
+// Remove the response from history before any further action. No app,
+// analytics, third-party resources or device tools are loaded on this page.
+const link=location.href
+history.replaceState(null,'',returnPath)
+const message=document.querySelector('p')!
+const title=document.querySelector('h1')!
+deliverReturn(link,location.origin).catch(()=>false).then(received=>{
+  title.textContent=received?'Return delivered':'No matching sign-in'
+  message.textContent=received?'You can close this tab and continue in Web Sim.':
+    'Start again in Web Sim and keep it open in the same browser profile.'
+  if(received)window.close()
+})

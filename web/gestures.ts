@@ -46,7 +46,7 @@ export class Gestures {
     pad.append(this.ring)
     root.append(pad)
     let active:number|undefined
-    const point=(e:PointerEvent)=>{
+    const point=(e:MouseEvent)=>{
       const r=pad.getBoundingClientRect()
       const {display:m}=host.get()
       return {x:project(e.clientX-r.left,r.width,m.px),y:project(e.clientY-r.top,r.height,m.py)}
@@ -76,7 +76,7 @@ export class Gestures {
     pad.oncontextmenu=e=>e.preventDefault()
     pad.onwheel=e=>{
       const {session}=host.get()
-      if (session?.scroll) { e.preventDefault();session.scroll(e.deltaY,e.deltaX) }
+      if (session?.scroll) { e.preventDefault();session.scroll(e.deltaY,e.deltaX,point(e)) }
     }
     window.addEventListener('blur',()=>{if(active!==undefined){this.cancel();active=undefined}this.hide()})
   }

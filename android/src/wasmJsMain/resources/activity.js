@@ -5,6 +5,10 @@
   const host = parent.webSimActivities.get(window)
   let receiver
   const pending = []
+  const requests = new Set()
+  window.addEventListener('pagehide',() => {
+    for (const controller of requests) controller.abort()
+  })
   const send = (type,value='') => receiver ? receiver(type,value) : pending.push([type,value])
   Object.defineProperty(window,'devicePixelRatio',{get:() => host.display().scale})
   function resize() {
@@ -36,6 +40,18 @@
   }
   window.webSim = {
     ...host,
+    http(url,method,fields,body,timeout,done) {
+      const controller = new AbortController()
+      requests.add(controller)
+      host.request({url,method,headers:JSON.parse(fields),body,timeout,signal:controller.signal}).then(reply => {
+        requests.delete(controller)
+        if (controller.signal.aborted) return
+        const bytes = reply.body
+        done(reply.error ?? reply.status,reply.url ?? '',JSON.stringify(reply.headers ?? {}),
+          bytes ? new Int8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength) : new Int8Array())
+      })
+      return controller
+    },
     send(type,value) {
       if (type === 'dark') document.body.style.background = value === 'true' ? '#0b0c10' : '#f4f5f7'
       send(type,value)

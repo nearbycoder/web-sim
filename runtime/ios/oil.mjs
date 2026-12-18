@@ -4,6 +4,7 @@ const encoder = new TextEncoder()
 const errors = [
   '', 'pointer outside its page', 'invalid import ordinal', 'overlapping chained pointer',
   'too many pages or imports', 'too many pointers', 'too many Swift fields', 'invalid Swift field layout',
+  'oversized ARM64 text chunk',
 ]
 
 // One Oil instance per browser worker. Batch whole chains and TypeLayout
@@ -69,6 +70,55 @@ export class Oil {
     this.run(2n)
     this.operations.layout++
     return {size:Number(words[3]),alignment:Number(words[4]),offsets:records.map((_,i)=>Number(words[64+i*2]))}
+  }
+  translationStops(code,address) {
+    // A chunk boundary is not a branch. Preserve the block start and
+    // transfer count in cells 3 and 4 across copies into Oil's workspace.
+    const stops=new Map(),words=this.words,chunk=4*1024*1024
+    words[3]=words[4]=0n
+    for(let start=0;start<code.length;start+=chunk) {
+      const bytes=code.subarray(start,start+chunk)
+      this.bytes.set(bytes,data)
+      words[2]=BigInt(bytes.length>>>2)
+      words[6]=BigInt(start>>>2)
+      this.run(3n)
+      const count=Number(words[5])
+      for(let i=0;i<count;i++)stops.set(address+Number(words[64+i*2])*4,address+Number(words[65+i*2])*4)
+    }
+    return stops
+  }
+  translationBranches(code,address,stops) {
+    const branches=new Map()
+    if(!stops.size)return branches
+    // Oil filters direct branches against 64-instruction pages. Keep the
+    // exact intervals in a sparse index to reject adjacent or aliased PCs.
+    const pages=new Map(),words=this.words
+    words.fill(0n,64,65600)
+    for(const [start,end] of stops) {
+      const first=(start-address)>>>8,last=(end-address-1)>>>8
+      for(let page=first;page<=last;page++) {
+        const ranges=pages.get(page)||[]
+        ranges.push({start,end})
+        pages.set(page,ranges)
+        words[64+(page&65535)]=1n
+      }
+    }
+    const chunk=32768*4
+    for(let offset=0;offset<code.length;offset+=chunk) {
+      const bytes=code.subarray(offset,offset+chunk)
+      this.bytes.set(bytes,data)
+      words[2]=BigInt(bytes.length>>>2)
+      words[3]=BigInt(offset>>>2)
+      this.run(4n)
+      const count=Number(words[5])
+      for(let i=0;i<count;i++){
+        const pair=words[65600+i],target=Number(pair&0xffffffffn)
+        const pc=address+target*4
+        const interval=pages.get(target>>>6)?.find(r=>pc>=r.start&&pc<r.end)
+        if(interval)branches.set(address+Number(pair>>32n)*4,interval.end)
+      }
+    }
+    return branches
   }
   hash(seed,s) {
     const data=encoder.encode(String(s))

@@ -1,4 +1,6 @@
 import type { Device, Display, Inspection, Launch, Session } from './types'
+import { openAppStorage, profileId } from './storage.mjs'
+import { createTransport } from './transport.mjs'
 
 type ActivityWindow = Window & typeof globalThis & {
   webSim?: {
@@ -19,7 +21,21 @@ export function compose(launch: Launch): Session {
   const canvas = () => scene()?.querySelector('canvas')
   const result = document.createElement('canvas')
   const ctx = result.getContext('2d',{alpha:false})!
-  const storageKey = 'web-sim.' + launch.app.id + '.'
+  const profile = profileId()
+  const transport = createTransport({profile, app:launch.app, log:launch.log})
+  const preferences = new Map<string,string>()
+  let store:Awaited<ReturnType<typeof openAppStorage>>|undefined
+  let warned = false
+  function storageError() {
+    if (!disposed && !warned) launch.notice('App preferences could not be saved in this browser.')
+    warned = true
+  }
+  // Kotlin calls read() synchronously during its first composition.
+  const restored = openAppStorage(profile,launch.app).then(async source => {
+    const state = await source.load(['preferences'])
+    for (const [key,value] of state.preferences) preferences.set(key,value)
+    store = source
+  }).catch(storageError)
   let screen = launch.display, disposed = false, ready = false, changed = true, dark = true
   let activePage = ''
   const send = (name:string,value?:string) => page()?.webSim?.send(name,value)
@@ -65,16 +81,20 @@ export function compose(launch: Launch): Session {
     return {text:Array.from(text),controls,description:activePage}
   }
 
-  function start() {
+  async function start() {
     ready = false
-    frame.src = '/builds/'+launch.app.id+'/web/'
+    await restored
+    if (!disposed) frame.src = '/builds/'+launch.app.id+'/web/'
   }
   const host = {
     display:()=>screen,
-    read:(key:string)=>sessionStorage.getItem(storageKey+key) ?? '',
+    request:transport,
+    read:(key:string)=>preferences.get(key) ?? '',
     write:(key:string,value:string)=>{
-      sessionStorage.setItem(storageKey+key,value)
-      launch.log('preferences',{key,value})
+      if (disposed || preferences.get(key) === value) return
+      preferences.set(key,value)
+      store?.save({preferences:[...preferences]}).catch(storageError)
+      launch.log('preferences',{changed:true})
     },
     permission:(name:string,reply:(granted:boolean)=>void)=>launch.request(name,reply),
     post:(name:string)=>launch.post('Thumb Potato','Ready to play '+name+'?',{game:name}),
@@ -129,6 +149,7 @@ export function compose(launch: Launch): Session {
     },
     dispose() {
       disposed = true
+      transport.close()
       activities.delete(page())
       frame.remove()
     },

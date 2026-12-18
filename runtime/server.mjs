@@ -50,6 +50,11 @@ const server = createServer(async (req, res) => {
     if (req.url === '/api/http') return guestHTTP(req, res);
     if (!['GET', 'HEAD'].includes(req.method)) return res.writeHead(403).end();
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (pathname === '/auth/return.html') {
+      res.setHeader('Cache-Control','no-store')
+      res.setHeader('X-Frame-Options','DENY')
+      res.setHeader('Content-Security-Policy',"frame-ancestors 'none'")
+    }
     if (pathname === '/api/builds') {
       const body = await manifest(new URL(req.url,'http://localhost').searchParams.get('reference') === '1');
       return res.writeHead(200, { 'Content-Type': types['.json'], 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
