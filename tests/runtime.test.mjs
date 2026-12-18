@@ -75,6 +75,20 @@ test('an optional local IPA stays byte-identical through import, linking and app
     guest.launch(app.bundle)
     guest.advance()
     assert.ok(guest.tree.some(v=>v.elements.length))
+    if(process.env.WEB_SIM_MATRIX==='1') {
+      let count=0
+      for(const device of devices.filter(d=>d.os==='ios')) {
+        for(const open of device.inner?[false,true]:[false])for(const rotated of [false,true]) {
+          const display=metrics(device,open,rotated)
+          Object.assign(guest.options,{display,tablet:display.pad})
+          guest.begin()
+          guest.refresh()
+          assert.ok(guest.tree.some(v=>v.elements.length),device.id+' has no visible elements')
+          count++
+        }
+      }
+      t.diagnostic('Rendered '+count+' iOS display, fold and orientation combinations')
+    }
     assert.equal(await digest(ipa),hash)
     assert.equal(await digest(binary),app.hashes.executable)
     assert.deepEqual(binary,entry[1])

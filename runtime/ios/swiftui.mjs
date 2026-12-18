@@ -70,6 +70,14 @@ export class SwiftUI extends Foundation {
       if(!key.startsWith('[Environment]y') || !parts[1])continue
       const instance=this.environment.get(parts[1].ref)
       const offset=this.u32(meta+type.offsets+i*4)
+      if(parts[1].name==='UserInterfaceSizeClass') {
+        const {width=393,height=852}=this.options.display||{}
+        const horizontal=!/height|vertical/i.test(fields[i].name)
+        const regular=horizontal?width>=600:height>=500
+        this.put(value+offset,+regular,0)
+        this.put8(value+offset+15,1)
+        continue
+      }
       if(parts[1].name==='ScenePhase') {
         this.put(value+offset,0,0)
         this.put8(value+offset+15,1)
@@ -102,8 +110,13 @@ export class SwiftUI extends Foundation {
     const ref=this.typeAt(meta)?.typeref
     if (!ref?.key.startsWith('[Storage]y'))return
     const candidates=ref.parts.filter(p=>this.conformances.get(p.ref)?.has('_$s7SwiftUI4ViewMp'))
-    if (candidates.length!==2 || !candidates[tag])return
-    const t=this.descriptors.get(candidates[tag].ref)
+    // A nested true branch has already emitted its own storage tag.
+    // On the outer false branch the last concrete child owns the payload.
+    const nested=ref.key.startsWith('[Storage]y[_ConditionalContent]y')
+    const selected=nested && candidates.length===3 ? (tag===1?candidates[2]:null)
+      : candidates.length===2?candidates[tag]:null
+    if(!selected)return
+    const t=this.descriptors.get(selected.ref)
     if (this.views.some(v=>v.type.desc===t.desc)) return
     this.captureView(this.resolveType(t),value)
   }
@@ -151,17 +164,19 @@ export class SwiftUI extends Foundation {
     }
   }
   lazyState(self) {
-    const id=this.ptr(self+24)
+    const container=this.typesByAddress.get(this.x(0))
+    const offset=container?.name==='LazyState' ? this.u32(this.x(0)+20) : 24
+    const id=this.ptr(self+offset)
     let state=this.states.get(id)
     if (!state && !id) {
       const type=this.typesByAddress.get(this.x(0))
       // A stored (non-closure) LazyState can have a nil location before it
       // is installed. Its enum payload starts at offset zero.
       const inner=type?.typeref?.key?.replace(/^\[LazyState\]y/,'').slice(0,-1)||'SSSg'
-      const meta=this.frameworkType(inner,0,inner==='Sb'?1:16)
+      const meta=type?.parameter||this.metadata.get(inner)||this.frameworkType(inner,0,inner==='Sb'?1:16)
       const addr=this.alloc(16)
       state={type:meta,value:self}
-      this.put(self+24,addr)
+      this.put(self+offset,addr)
       this.states.set(addr,state)
       state.id=addr
     }
@@ -177,6 +192,42 @@ export class SwiftUI extends Foundation {
   }
   dispatch(name) {
     switch(name) {
+      case '_$s7SwiftUI4ViewPAAE21navigationDestination3for11destinationQrqd__m_qd_0_qd__ctSHRd__AaBRd_0_r0_lF':{
+        const source=this.x(20)
+        this.modifiers.push({name:'destination',route:this.x(0),content:this.x(1),context:this.x(2),target:this.x(5)})
+        this.captureView(this.x(3),source)
+        return this.put(this.x(8),source)
+      }
+      case '_$s7SwiftUI10FocusStateVACySbGycSbRszrlufC':return this.ret(0,this.alloc(16),0)
+      case '_$s7SwiftUI15NavigationStackV4path4rootACyxq_GAA7BindingVyxG_q_yXEtcSMRzSkRzSmRzSH7ElementSTRpzrlufC':
+      case '_$s7SwiftUI15NavigationStackV4rootACyAA0C4PathVq_Gq_yXE_tcAFRszrlufC':{
+        const withPath=name.includes('4path')
+        const root=this.x(withPath?1:0),context=this.x(withPath?2:1)
+        const value=this.alloc(0x8000)
+        const target=this.x(withPath?4:2)
+        this.call(root,{8:value,20:context,21:0})
+        this.captureView(target,value)
+        return this.put(this.x(8),value)
+      }
+      case '_$s7SwiftUI4ViewPAAE5sheet4item9onDismiss7contentQrAA7BindingVyqd__SgG_yycSgqd_0_qd__cts12IdentifiableRd__AaBRd_0_r0_lF':{
+        const sheet={name:'sheet',binding:this.ptr(this.x(0)+8),item:this.x(0)+16,shown:!!this.ptr(this.x(0)+16),content:this.x(3),context:this.x(4)}
+        this.modifiers.push(sheet)
+        return this.put(this.x(8),this.x(20))
+      }
+      case '_$s7SwiftUI8BindableVAARlzClE13dynamicMemberAA7BindingVyqd__Gs24ReferenceWritableKeyPathCyxqd__G_tcluig':{
+        const desc=this.ptr(this.x(0)+16),dest=this.x(8),self=this.alloc(8)
+        this.put(self,this.ptr(this.x(20)))
+        const getter=this.rel(desc+32),setter=this.rel(desc+36)
+        if((this.u32(desc+24)&0x7000000)!==0x2000000)throw new Error('Unsupported SwiftUI key path component')
+        const ref=this.object('Binding',{get:getter,set:setter,root:self})
+        this.put(dest,0,ref)
+        this.call(getter,{0:self,8:dest+16,21:0})
+        return
+      }
+      case '_$s7SwiftUI8BindableVAARlzC11Observation10ObservableRzlE12wrappedValueACyxGx_tcfC':
+        return this.put(this.x(8),this.x(0))
+      case '_$s7SwiftUI8BindableV12wrappedValuexvg':return this.ret(this.ptr(this.x(20)))
+      case '_$s7SwiftUI8BindableV14projectedValueACyxGvg':return this.put(this.x(8),this.ptr(this.x(20)))
       case '_$s7SwiftUI9LazyStateV14projectedValueAA7BindingVyxGvg':{
         const state=this.lazyState(this.x(20))
         const out=this.x(8)
@@ -223,6 +274,7 @@ export class SwiftUI extends Foundation {
         this.captureView(this.x(1),this.x(20))
         return this.put(this.x(8),this.x(20),this.x(0))
       }
+      case '_$s7SwiftUI4ViewPAAE8onChange2of7initial_Qrqd___SbyyctSQRd__lF':
       case '_$s7SwiftUI4ViewPAAE8onChange2of7initial_Qrqd___Sbyqd___qd__tctSQRd__lF':
       case '_$s7SwiftUI4ViewPAAE17focusedSceneValueyQrs15WritableKeyPathCyAA13FocusedValuesVqd__SgG_qd__tlF':
       case '_$s7SwiftUI4ViewPAAE22onContinueUserActivity_7performQrSS_ySo06NSUserG0CctF':
@@ -273,7 +325,9 @@ export class SwiftUI extends Foundation {
         const p=this.x(8)
         const id=this.alloc(32)
         this.states.set(id,{init:this.x(0),context:this.reg(1),type:this.x(2)})
-        this.put(p,this.reg(0),this.reg(1),0,id)
+        const offset=Math.max(24,Math.ceil((this.sizeOf(this.x(2))+1)/8)*8)
+        this.put(p,this.reg(0),this.reg(1),0)
+        this.put(p+offset,id)
         return
       }
       case '_$s7SwiftUI28UIApplicationDelegateAdaptorVyACyxGxmcfC':{

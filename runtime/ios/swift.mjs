@@ -9,7 +9,7 @@ const sizes = {
   Bi8_:1,Bi16_:2,Bi32_:4,Bi64_:8,Bi128_:16,Bo:8,BO:8,Bb:8,yt:0,yyc:16,
   SS:16,Ss:32,SJ:16,Si:8,Sb:1,Sd:8,Su:8,Sf:4,yp:32,yXl:8,SS8UTF8ViewV:16,
   String:16,Int8:1,Int16:2,Int32:4,Int64:8,UInt8:1,UInt16:2,UInt32:4,UInt64:8,
-  Bool:1,CGFloat:8,Data:16,Date:8,URL:8,UUID:16,ScenePhase:1,DisplayStyle:1,Color:8,Image:8,Text:32,
+  Bool:1,CGFloat:8,Data:16,Date:8,URL:8,UUID:16,ScenePhase:1,DisplayStyle:1,UserInterfaceSizeClass:1,Color:8,Image:8,Text:32,
   EmptyView:0,EmptyAnimatableData:0,Never:0,Circle:0,Rectangle:0,AnyView:8,
   Registrar:8,ObservationRegistrar:8,LazyState:32,Storage:24,UIApplicationDelegateAdaptor:16,
   Environment:16,Content:16,WindowGroup:64,Binding:32,State:16,AppStorage:16,
@@ -56,7 +56,7 @@ export class Swift extends Arm64 {
     for (const [s,addr] of this.symbols) {
       if (s.startsWith('_$s') && s.endsWith('WV')) this.makeVWT(sizes[short(s)]??8,addr)
       else if (s.startsWith('_$s') && s.endsWith('N')) this.frameworkType(short(s),addr)
-      else if (s.startsWith('_$s') && s.endsWith('FWC')) this.put32(addr,s.includes('background')?2:s.includes('inactive')?1:0)
+      else if (s.startsWith('_$s') && s.endsWith('FWC')) this.put32(addr,s.includes('background')?2:s.includes('inactive')||s.includes('regular')?1:0)
     }
     this.index()
   }
@@ -220,7 +220,23 @@ export class Swift extends Arm64 {
       const name=key.startsWith('[')?first.name:key.startsWith('Say')?'Array':'Opaque'
       const optional=key.endsWith('Sg')
       let size=optional ? (sizes[name]??8) : undefined
-      if(name==='Storage' && key.endsWith('_yXlSgt')) size=32
+      let stateOffset=24
+      const inner=this.descriptors.get(parts[1]?.ref)
+      if(['LazyState','Storage','State','Binding'].includes(name)&&inner&&inner.kind!==16&&
+         !(inner.flags&0x80)&&/^\[\w+\]y\[\w+\](Sg)?_?G/.test(key)) {
+        const metadata=this.resolveType(inner)
+        const bytes=this.sizeOf(metadata)+(key.includes('Sg')&&!this.u32(this.ptr(metadata-8)+84)?1:0)
+        stateOffset=Math.max(24,align(bytes+1,8))
+        size=name==='Storage'?stateOffset:name==='Binding'?Math.max(32,16+bytes):stateOffset+8
+      }
+      if(optional&&parts.length===1&&this.descriptors.has(first.ref)&&key==='['+first.name+']Sg') {
+        const t=this.descriptors.get(first.ref)
+        if(t.kind!==16&&!(t.flags&0x80)) {
+          const meta=this.resolveType(t)
+          size=this.sizeOf(meta)+(+!this.u32(this.ptr(meta-8)+84))
+        }
+      }
+      if(name==='Storage' && key.endsWith('_yXlSgt')) size=stateOffset+8
       if(key.startsWith('ScCy'))size=8
       const heading=/^\[ModifiedContent\]y\[\w+\]\[_PaddingLayout\]G_\[Text\].+\[_FixedSizeLayout\].+t$/.test(key)
       if(key.includes('ModifiedContent') || key.includes('ConditionalContent'))size=512
@@ -228,7 +244,12 @@ export class Swift extends Arm64 {
       // built inline. Their frozen prefix is a 4-word value plus the frame.
       if(name==='ModifiedContent' && key.includes('[Image]') && key.endsWith('[_FrameLayout]G') && parts.length<9)
         size=80
+      if(name==='ModifiedContent'&&parts.length===3&&sizes[parts[1].name]!==undefined&&sizes[parts[2].name]!==undefined) {
+        const fields=parts.slice(1).map(p=>({size:sizes[p.name],mask:sizes[p.name]>1?7:0}))
+        size=this.oil.layout(fields,false).size
+      }
       if(heading)size=688
+      if(key.match(/^\[(?:DisplayStyle|UserInterfaceSizeClass)\]Sg_.*t$/))size=16
       const wrapper=key.startsWith('[')?this.genericWrapper(this.descriptors.get(first.ref),this.descriptors.get(parts[1]?.ref)):undefined
       meta=wrapper || this.frameworkType(name+'<'+key+'>',0,size)
       if(heading) {
@@ -236,8 +257,9 @@ export class Swift extends Arm64 {
         offsets.forEach((offset,i)=>this.put32(meta+32+i*16,offset))
       }
       if (key.endsWith('t') && parts[0]?.ref && this.conformances.get(parts[0].ref)?.has('_$s7SwiftUI4ViewMp') && parts[1]?.name==='ProgressView')this.put32(meta+48,8)
-      if(name==='Storage' && key.endsWith('_yXlSgt')) this.put32(meta+48,24)
-      if(key.startsWith('[DisplayStyle]Sg_') && key.endsWith('t'))this.put32(meta+48,8)
+      if(name==='Storage' && key.endsWith('_yXlSgt')) this.put32(meta+48,stateOffset)
+      if(name==='LazyState')this.put32(meta+16,0,stateOffset,0,stateOffset)
+      if(key.match(/^\[(?:DisplayStyle|UserInterfaceSizeClass)\]Sg_.*t$/))this.put32(meta+48,8)
     }
     const entry=this.typesByAddress.get(meta)
     if(entry)entry.typeref={key,parts}
@@ -352,6 +374,15 @@ export class Swift extends Arm64 {
     if (noop.has(name) || objectRef.test(name)) return
     if (name.startsWith('witness.'))return this.value(name.slice(8))
     if (name.startsWith('_$s') && name.endsWith('Ma')) {
+      if (name==='_$s7SwiftUI9LazyStateVMa'||name==='_$s7SwiftUI7BindingVMa') {
+        const param=this.x(1),state=name.includes('LazyState')
+        const offset=Math.max(24,align(this.sizeOf(param)+1,8))
+        const meta=this.frameworkType(short(name)+'<'+hex(param)+'>',0,state?offset+8:Math.max(32,this.sizeOf(param)+16))
+        const info=this.typesByAddress.get(meta)
+        info.parameter=param
+        if(state)this.put32(meta+16,0,offset,0,offset)
+        return this.ret(meta,0)
+      }
       if (name==='_$sSqMa') {
         const param=this.x(1)
         const key='Optional<'+this.describe(param)+'>'
@@ -361,6 +392,48 @@ export class Swift extends Arm64 {
       return this.ret(this.frameworkType(key),0)
     }
     switch(name) {
+      case '_$sSQ2eeoiySbx_xtFZTj':{
+        const a=this.x(0),b=this.x(1),meta=this.x(2)
+        const compare=this.tables.get(this.ptr(this.x(3)))?.requirements.get('_$sSQ2eeoiySbx_xtFZTq')
+        if(compare)return this.ret(this.call(compare,{0:a,1:b,2:meta,3:this.reg(3),20:meta})[0])
+        const size=this.sizeOf(meta),lhs=this.read(a,size),rhs=this.read(b,size)
+        return this.ret(+lhs.every((v,i)=>v===rhs[i]))
+      }
+      case '_swift_allocBox':{
+        const type=this.x(0)
+        const box=this.alloc(16+this.sizeOf(type))
+        this.put(box,type,3)
+        return this.ret(box,box+16)
+      }
+      case '_swift_projectBox':return this.ret(this.x(0)+16)
+      case '_$ss15InstantProtocolP8advanced2byx8DurationQz_tFTj':{
+        const p=this.x(0)
+        const attoseconds=BigInt.asIntN(128,this.word(p)+(this.word(p+8)<<64n))
+        return this.put(this.x(8),this.word(this.x(20))+attoseconds/1000000000n,0)
+      }
+      case '_$ss5ClockPss010ContinuousA0VRszrlE10continuousADvgZ':return this.put8(this.x(8),0)
+      case '_$ss5ClockP3now7InstantQzvgTj':
+      case '_$ss15ContinuousClockV3nowAB7InstantVvgZ':return this.put(this.x(8),BigInt(Math.round(performance.now()*1e6)),0)
+      case '_$ss15ContinuousClockV7InstantV1loiySbAD_ADtFZ':return this.ret(+(this.word(this.x(0))<this.word(this.x(1))))
+      case '_$ss15ContinuousClockV7InstantV8advanced2byADs8DurationV_tF':{
+        const attoseconds=BigInt.asIntN(128,this.reg(0)+(this.reg(1)<<64n))
+        return this.put(this.x(8),this.word(this.x(20))+attoseconds/1000000000n,0)
+      }
+      case '_$ss15ContinuousClockV7InstantV8duration2tos8DurationVAD_tF':{
+        const value=(this.word(this.x(0))-this.word(this.x(20)))*1000000000n
+        return this.ret(value&0xffffffffffffffffn,value>>64n)
+      }
+      case '_$ss8DurationV7secondsyABSdFZ':{
+        const value=BigInt(Math.round(this.double(0)*1e18))
+        return this.ret(value&0xffffffffffffffffn,value>>64n)
+      }
+      case '_$ss8DurationV1loiySbAB_ABtFZ':return this.ret(+(BigInt.asIntN(128,this.reg(0)+(this.reg(1)<<64n))<BigInt.asIntN(128,this.reg(2)+(this.reg(3)<<64n))))
+      case '_$ss5ClockP5sleep5until9tolerancey7InstantQz_8DurationQzSgtYaKFTj':{
+        const until=Number(this.word(this.x(0)))/1e6
+        this.suspend('sleep')
+        this.waiters.at(-1).until=until
+        return
+      }
       case '_$sScTss5NeverORszABRs_rlE11isCancelledSbvgZ':return this.ret(+!!this.currentTask?.cancelled)
       case '_$sScT6cancelyyF':{
         const task=this.tasks.find(t=>t.handle===this.x(0))
@@ -539,7 +612,11 @@ export class Swift extends Arm64 {
       }
       case '_swift_getKeyPath':{
         const desc=this.x(0)
-        if(!this.keypaths.has(desc)) this.keypaths.set(desc,this.alloc(64))
+        if(!this.keypaths.has(desc)) {
+          const path=this.alloc(64)
+          this.keypaths.set(desc,path)
+          this.put(path+16,desc)
+        }
         return this.ret(this.keypaths.get(desc))
       }
       case '_swift_storeEnumTagMultiPayload':{

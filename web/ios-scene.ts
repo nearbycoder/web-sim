@@ -37,8 +37,9 @@ export function iosScene({paint:p,scene,images,scroll,dark,pressed,repaint,activ
   p.box(0,0,m.width,m.height,0,bg)
   const left=m.left+24,right=m.width-m.right-24,w=right-left
   const top=m.top+16,bottom=m.height-m.bottom-14,h=bottom-top
-  const leading=scene.tree.filter(v=>v.leading).flatMap(v=>v.elements)
-  const items=scene.tree.filter(v=>!v.leading).flatMap(v=>v.elements)
+  const mark=(v:Scene['tree'][number])=>!!v.leading||v.elements.length===1&&v.elements[0].kind==='image'&&!!v.elements[0].name
+  const leading=scene.tree.filter(mark).flatMap(v=>v.elements)
+  const items=scene.tree.filter(v=>!mark(v)).flatMap(v=>v.elements)
   const controls=items.filter(n=>n.kind==='picker'||n.kind==='button')
   const content=items.filter(n=>!controls.includes(n))
   const picture=(e:Element,x:number,y:number)=>{
@@ -55,6 +56,8 @@ export function iosScene({paint:p,scene,images,scroll,dark,pressed,repaint,activ
     return 0
   }
   const wide=w>=650&&controls.length>0
+  const subhead=wide?content.findIndex((n,i)=>i>0 && n.kind==='text' && (n.font?.size||0)>=19):-1
+  const intro=subhead>0&&content.slice(subhead).every(n=>n.kind==='text')?content.splice(subhead):[]
   const gap=wide?Math.min(78,w*.07):0
   const a=wide?Math.min((w-gap)*.54,384):Math.min(w,466)
   const b=wide?Math.min(w-gap-a,354):a
@@ -104,7 +107,7 @@ export function iosScene({paint:p,scene,images,scroll,dark,pressed,repaint,activ
   const primary=buttons.filter(n=>n.style?.includes('Prominent'))
   const others=buttons.filter(n=>!primary.includes(n))
   const paired=others.length===2&&b>270
-  const buttonsH=pickers.length*50+primary.length*60+(paired?1:others.length)*60
+  const buttonsH=pickers.length*50+primary.length*60+(paired?1:others.length)*60+intro.length*32
   const total=wide?Math.max(height,buttonsH):height+buttonsH
   const start=top+Math.max(0,(h-total)*.48)-scroll
   let y=wide?start+(total-buttonsH)/2:start+height+Math.max(0,(h-total)*.44)
@@ -114,6 +117,11 @@ export function iosScene({paint:p,scene,images,scroll,dark,pressed,repaint,activ
     if(!e.action||y+height<=m.top||y>=m.height-m.bottom)return
     const min=Math.max(m.top,y),max=Math.min(m.height-m.bottom,y+height)
     p.hit(title(e),x,min,width,max-min,()=>activate(e.action!))
+  }
+  for(const item of intro) {
+    const size=item.font?.size||15
+    p.label(title(item),controlX,y+size/2,size,size>=19?700:400,item.color||ink,'left',b)
+    y+=32
   }
   for(const picker of pickers){
     const children=picker.children||[]
