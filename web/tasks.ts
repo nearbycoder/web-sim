@@ -1,3 +1,4 @@
+import { assertCompatible } from '../runtime/platforms.mjs'
 import { ios } from './ios'
 import { android } from './android'
 import { compose } from './compose'
@@ -55,6 +56,7 @@ export class TaskList {
     this.services.log(task.app.id,foreground?'resume':'pause')
   }
   open(app:App,device:Device,display:Display,engine:Runtime,muted:boolean,force=false) {
+    assertCompatible(app,device)
     let task=this.tasks.get(app.id)
     if (this.current && task!==this.current) {
       this.focus(false,muted)

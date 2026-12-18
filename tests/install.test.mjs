@@ -1,0 +1,158 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { promisify } from 'node:util'
+import { createServer } from 'node:net'
+import { execFile, spawn, spawnSync } from 'node:child_process'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { runInNewContext } from 'node:vm'
+import { buildSync } from 'esbuild'
+import { WebSocket } from 'ws'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { parseCommand } from '../agent/protocol.mjs'
+import { buildUIKit } from '../scripts/build-uikit.mjs'
+import { byId, metrics } from '../runtime/devices.mjs'
+import { digest, unpackIPA } from '../runtime/ios/package.mjs'
+
+test('install requires a development IPA path and an optional boolean launch',()=>{
+  assert.equal(parseCommand('install',{path:'Example.ipa'}).launch,false)
+  assert.throws(()=>parseCommand('install',{path:'Example.apk'}))
+  assert.throws(()=>parseCommand('install',{path:'Example.ipa',launch:'true'}))
+  assert.throws(()=>parseCommand('install',{path:'invalid\0.ipa'}))
+})
+
+// Use the real control bridge in an isolated realm. Emulate only the browser
+// shell so the test cannot open or send commands to a developer's own tabs.
+async function connectTab(origin,behavior='normal') {
+  const {outputFiles}=buildSync({entryPoints:['web/control.ts'],bundle:true,format:'iife',globalName:'bridge',write:false})
+  let socket,stop
+  let active='home',device=byId.get('pixel-7')
+  const get=()=>({app:active,device,display:metrics(device),state:'live',runtime:'system'})
+  const received=[],launches=[],installed=[]
+  const realm={
+    location:new URL(origin),URLSearchParams,document:{hidden:false},
+    sessionStorage:{getItem:()=>null},
+    window:{addEventListener:(_,callback)=>{stop=callback}},
+    WebSocket:class extends WebSocket {
+      constructor(url) {
+        super(url,{origin})
+        socket=this
+        this.on('message',data=>{
+          const message=JSON.parse(data)
+          if(message.id)received.push(message)
+        })
+      }
+    },
+  }
+  runInNewContext(outputFiles[0].text,realm)
+  const session=await new Promise((resolve,reject)=>{
+    realm.bridge.control({
+      phone:{services:{}},gestures:{},get,
+      connected:id=>{if(id)resolve(id)},
+      async install(id) {
+        const {builds}=await fetch(origin+'/api/builds').then(r=>r.json())
+        if(!builds.some(item=>item.id===id))throw new Error('Build not found in catalog')
+        installed.push(id)
+      },
+      select:({app,device:model})=>{
+        launches.push(app)
+        if(behavior==='ignore')return
+        active=app
+        if(behavior!=='wrong-platform')device=byId.get(model||'iphone-18-pro')
+      },
+    })
+    socket.once('error',reject)
+  })
+  return {session,installed,launches,received,get,close:()=>{stop();socket.terminate()}}
+}
+
+const compiler=['clang','ld64.lld'].every(c=>spawnSync(c,['--version']).status===0)
+test('CLI and MCP install on the private socket and launch only in the requested tab',
+  {skip:!compiler,timeout:30000},async t=>{
+    const cwd=await mkdtemp(join(tmpdir(),'web-sim-install-'))
+    const file='My development build.IPA',path=join(cwd,file)
+    const bytes=await buildUIKit(),{app}=await unpackIPA(bytes)
+    await mkdir(join(cwd,'public'))
+    await copyFile('public/lzfse.wasm',join(cwd,'public/lzfse.wasm'))
+    await writeFile(path,bytes)
+
+    const reserve=createServer().listen(0,'127.0.0.1')
+    await once(reserve,'listening')
+    const port=reserve.address().port,origin='http://127.0.0.1:'+port
+    await new Promise(resolve=>reserve.close(resolve))
+    const env={...process.env,PORT:String(port),WEB_SIM_SESSION:''}
+    const server=spawn(process.execPath,[resolve('runtime/server.mjs')],{cwd,env,stdio:['ignore','pipe','inherit']})
+    const client=new Client({name:'install-test',version:'1'})
+    const tabs=[]
+    t.after(async()=>{
+      for(const tab of tabs)tab.close()
+      await client.close()
+      if(server.exitCode===null && server.signalCode===null) {
+        const done=once(server,'exit')
+        server.kill()
+        await done
+      }
+      await rm(cwd,{recursive:true,force:true})
+    })
+    await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw new Error('Fixture server exited')})])
+    const command=async(...args)=>{
+      const {stdout}=await promisify(execFile)(process.execPath,[resolve('agent/cli.mjs'),...args,'--json'],{cwd,env})
+      return JSON.parse(stdout)
+    }
+    await assert.rejects(command('install',file,'--launch'),/No connected tabs/)
+    await assert.rejects(command('install','missing.ipa'),e=>/Cannot read the local IPA/.test(e.stderr) && !e.stderr.includes(cwd))
+    assert.deepEqual((await command('apps')).builds,[])
+    const result=await command('install',file)
+    assert.deepEqual(result,{app:app.id,title:app.title,version:app.version,installed:true,launched:false})
+    assert.equal((await command('apps')).builds[0].id,app.id)
+    assert.deepEqual((await command('apps')).builds[0].platforms,['ios'])
+    assert.deepEqual(await command('devices','--app',app.id,'--os','android'),[])
+    const profiles=await command('devices','--app',app.id)
+    assert.ok(profiles.length>0&&profiles.every(p=>p.os==='ios'))
+    await assert.rejects(command('devices','--app','missing'),/Unknown build/)
+    await assert.rejects(command('open',app.id,'pixel-7'),/requires iOS/)
+    const program=await readFile(join(cwd,'.work','ios-apps',app.id,'program'))
+    assert.equal(await digest(program),app.hashes.executable)
+    assert.equal((await fetch(origin+'/command',{method:'POST'})).status,403)
+
+    await client.connect(new StdioClientTransport({command:process.execPath,args:[resolve('agent/mcp.mjs')],cwd,env}))
+    assert.ok((await client.listTools()).tools.some(tool=>tool.name==='sim_install'))
+    const first=await connectTab(origin)
+    tabs.push(first)
+    const second=await connectTab(origin)
+    tabs.push(second)
+    await assert.rejects(command('install',file),/Specify one of the session IDs/)
+    await command('install',file,'--session',first.session)
+    assert.deepEqual(first.installed,[app.id])
+    assert.deepEqual(first.launches,[])
+    assert.equal(first.get().device.os,'android')
+    assert.equal(first.get().app,'home')
+    const reply=await client.callTool({name:'sim_install',arguments:{path,session:second.session,launch:true}})
+    assert.ok(!reply.isError,reply.content[0].text)
+    assert.deepEqual(JSON.parse(reply.content[0].text),{...result,session:second.session,launched:true})
+    assert.deepEqual(second.installed,[app.id])
+    assert.deepEqual(second.launches,[app.id])
+    assert.equal(second.get().device.os,'ios')
+    const devices=await client.callTool({name:'sim_devices',arguments:{app:app.id,search:'Duo'}})
+    assert.deepEqual(JSON.parse(devices.content[0].text).map(d=>d.id),['iphone-duo'])
+    await assert.rejects(command('launch',app.id,'pixel-7','--session',first.session),/requires iOS/)
+    for(const tab of tabs) {
+      assert.equal(tab.received.length,1)
+      assert.equal(tab.received[0].name,'install')
+      assert.deepEqual(tab.received[0].args,{app:app.id,launch:tab===second})
+    }
+    const launched=await command('launch',app.id,'--session',first.session)
+    assert.equal(launched.app,app.id)
+    assert.equal(launched.device,'iphone-18-pro')
+    for(const behavior of ['ignore','wrong-platform']) {
+      const broken=await connectTab(origin,behavior)
+      tabs.push(broken)
+      await assert.rejects(command('install',file,'--session',broken.session,'--launch'),
+        behavior==='ignore'?/did not confirm/:/requires iOS/)
+    }
+    assert.equal((await command('apps')).builds.length,1)
+    assert.equal(await digest(await readFile(path)),app.hashes.ipa)
+  })

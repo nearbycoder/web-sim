@@ -1,6 +1,7 @@
 import './style.css'
 import './panels.css'
 import { byId, metrics } from '../runtime/devices.mjs'
+import { assertCompatible, defaultDeviceId, supportedPlatforms, supportsPlatform } from '../runtime/platforms.mjs'
 import { $, button, describe, el, help, icon, notice, press, setup, symbol } from './dom'
 import { contentSize, fit, innerPanel, loadDisplay } from './display'
 import { installFile, packages } from './packages'
@@ -41,8 +42,17 @@ const runtime = () => app.engine === 'IPA' ? 'ios' : app.engine === 'Swift' ? 's
   reference && device.os === 'android' && installed.includes(app.id) ? 'android' : 'unity'
 const runtimeLabel = () => ({ios:'ARM64 · Wasm',android:'Android 15 · Reference APK', compose:'Kotlin · Wasm', swift:'Swift · Wasm', unity:'Unity · Web'}[runtime()])
 const appIcon = (item: App) => item.icon || '/builds/' + item.id + '/icon.png'
+const compatible = (item:App) => supportsPlatform(item,device.os)
+const currentApps = () => apps.filter(compatible)
+function preferredDevice(item:App) {
+  if (compatible(item)) return device
+  const os = supportedPlatforms(item)[0]
+  const saved = byId.get(sessionStorage.getItem('web-sim.last.'+os))
+  return saved && supportsPlatform(item,saved.os) ? saved : byId.get(defaultDeviceId(item))
+}
 const phone:Phone = new Phone({
-  get:()=>({device,display,apps,available,app,session,tasks:tasks.recent}),
+  get:()=>({device,display,apps:currentApps(),available:available.filter(compatible),app,
+    session:compatible(app) ? session : undefined,tasks:tasks.recent.filter(compatible)}),
   screen(page) {
     if (page !== 'app') {
       tasks.focus(false,muted)
@@ -73,7 +83,7 @@ const gestures=new Gestures({
   get:()=>({device,display,session:current(),app:showing(),active:phone.active,reduce:phone.services.state.hardware.reduceMotion}),
   go:phone.go,
   cycle(back) {
-    const recent=tasks.recent
+    const recent=tasks.recent.filter(compatible)
     if (recent.length>1) select({app:recent[back ? 1:recent.length-1].id})
   },
   back:()=>{keyEvent('Back');keyEvent('Back',true)},
@@ -87,7 +97,26 @@ function installApp(item:App) {
   phone.services.log(item.id,'install',{version:item.version})
   fillLibrary()
   phone.draw()
-  notice(item.title+' installed')
+  notice(item.title+' installed'+(compatible(item)?'':' in the iOS library'))
+}
+
+async function installFromLibrary(id:string) {
+  const response=await fetch('/api/builds',{cache:'no-store'})
+  if(!response.ok)throw new Error('Cannot refresh the local app library.')
+  const builds:App[]=(await response.json()).builds
+  const item=builds.find(a=>a.id===id && a.engine==='IPA')
+  if(!item)throw new Error('The installed IPA is missing from the local app library.')
+  const previous=available.find(a=>a.id===id)
+  if(!previous)available.push(item)
+  else if(previous.revision!==item.revision) {
+    // A running task owns the previous executable. Retire just that task
+    // before selecting an updated build so a launch cannot resume stale code.
+    if(showing() && app===previous)phone.go('home')
+    tasks.close(previous)
+    Object.assign(previous,item)
+    sync()
+  }
+  installApp(previous||item)
 }
 
 const filePicker=el('input')
@@ -133,7 +162,20 @@ window.addEventListener('drop',e=>{
 })
 function fillLibrary() {
   $('app-count').textContent = String(apps.length)
-  $('apps').replaceChildren(...apps.map(item => {
+  const library=$('apps')
+  library.replaceChildren()
+  const groups = new Map<string,HTMLElement>()
+  for (const item of apps) {
+    const platforms = supportedPlatforms(item)
+    if (!platforms.length) continue
+    const name = platforms.length > 1 ? 'iOS & Android' : platforms[0] === 'ios' ? 'iOS' : 'Android'
+    if (!groups.has(name)) {
+      const group=el('div',undefined,'platform-group')
+      group.setAttribute('role','group')
+      group.setAttribute('aria-label',name)
+      group.append(el('h3',name))
+      groups.set(name,group)
+    }
     const row = button('',() => {
       if (compact.matches) collapse(true)
       select({app:item.id})
@@ -145,11 +187,19 @@ function fillLibrary() {
     const label = el('span')
     label.append(el('b',item.title),el('small', (item.engine === 'Swift' ? 'SwiftUI' : item.engine) + ' · ' + item.version))
     row.append(image, label)
-    return row
-  }))
+    groups.get(name)!.append(row)
+  }
+  for (const name of ['iOS','Android','iOS & Android']) {
+    const group=groups.get(name)
+    if (group) library.append(group)
+  }
+  const limited=showing() && supportedPlatforms(app).length===1
+  const platform=device.os==='ios'?'iOS':'Android'
+  $('device-group').textContent=limited?platform+' devices':'Quick devices'
+  $('device-options').textContent=limited?'All '+platform+' devices':'All devices'
   const pins = ['iphone-18-pro','iphone-duo','ipad-pro-13-m5','pixel-7','pixel-10-pro-fold','pixel-tablet']
   if (!pins.includes(device.id)) pins.unshift(device.id)
-  $('pins').replaceChildren(...pins.map(id => {
+  $('pins').replaceChildren(...pins.filter(id=>!limited||supportsPlatform(app,byId.get(id)?.os)).map(id => {
     const d = byId.get(id)
     const row = button(d.name, () => choose(d), 'nav-row')
     row.prepend(symbol(d))
@@ -209,6 +259,8 @@ function sizeDevice() {
   $<HTMLButtonElement>('plus').disabled = scale >= 3
 }
 function updateDevice() {
+  sessionStorage.setItem('web-sim.last.'+device.os,device.id)
+  if (device.inner) sessionStorage.setItem('web-sim.fold.'+device.id,open?'open':'closed')
   display = metrics(device, open, rotated)
   document.title = title() + ' · ' + device.name + ' — Web Sim'
   const url = new URL(location.href)
@@ -244,18 +296,20 @@ function choose(d: Device) {
 function select(next: Selection) {
   if (next.app==='home') {phone.go('home'); return select({...next,app:undefined})}
   const target = next.app ? apps.find(a=>a.id === next.app) : app
-  const model: Device = next.device ? byId.get(next.device) : next.app && target?.engine==='IPA' && device.os!=='ios' ? byId.get('iphone-18-pro') : device
-  if (!target || !model) throw new Error('Unknown app or device.')
-  if (target.engine==='IPA' && model.os!=='ios' && next.app) throw new Error('Choose an iOS device for an IPA.')
-  if (showing() && !next.app && target.engine==='IPA' && model.os!=='ios') phone.go('home')
-  if (next.fold && !model.inner) throw new Error('Choose a foldable device.')
+  if (!target) throw new Error('Unknown app.')
   const running=!!next.app || showing()
+  const model: Device = next.device ? byId.get(next.device) : next.app ? preferredDevice(target) : device
+  if (!model) throw new Error('Unknown device.')
+  if (running) assertCompatible(target,model)
+  if (next.fold && !model.inner) throw new Error('Choose a foldable device.')
   if (running && target.landscapeOnly && next.orientation === 'portrait') throw new Error('This app requires landscape.')
   const changed = app !== target, same = device.id === model.id
   const prev = runtime()
   device = model
   app = target
-  open = next.fold ? next.fold === 'open' : same && open
+  if (!same) phone.deviceChanged()
+  open = !!model.inner && (next.fold ? next.fold === 'open' :
+    same ? open : !next.device && sessionStorage.getItem('web-sim.fold.'+model.id)==='open')
   if (next.fold || !same) angle = open ? 180 : 0
   const landscape = metrics(device,open,false).landscape
   rotated = running && app.landscapeOnly ? !landscape : next.orientation ? (next.orientation === 'landscape') !== landscape : same && !changed && rotated
@@ -372,7 +426,7 @@ function showDetails() {
   if (sessionId) build.append(describe([['Agent session',sessionId]]))
   build.append(el('p',runtime() === 'android' ?
     'A local Android 15 emulator runs the installed APK at the selected display size and density.' :
-    runtime() === 'ios' ? 'This tab runs the IPA’s ARM64 code through WebAssembly. The SwiftUI renderer and platform services are experimental. Network access is off.' :
+    runtime() === 'ios' ? 'This tab runs the IPA’s ARM64 code through WebAssembly. The SwiftUI renderer and platform services are experimental. App requests use the simulator’s network settings.' :
     runtime() === 'compose' ? 'Kotlin and Compose Multiplatform run in this tab. This build uses local preferences and an offline catalog.' :
     runtime() === 'unity' ? 'The matching Unity web build runs in this viewport with simulated screen insets.' :
     'Compiled Swift source runs in this tab with a subset of SwiftUI.'))
@@ -390,7 +444,7 @@ function settings(open: boolean) {
   $('inspect').classList.toggle('on',open)
   showDetails()
 }
-const picker = catalog(() => device,choose)
+const picker = catalog(() => device,choose,()=>showing()?app:undefined)
 $('inspect').onclick = () => settings(!!panel.hidden)
 $('close-details').onclick = () => settings(false)
 $('picker').onclick = $('all-devices').onclick = picker
@@ -478,13 +532,17 @@ async function boot() {
   installed = info.device?.games || []
   const initial = apps.find(a=>a.id === params.get('app'))
   app = initial || apps[0] || {id:'',title:'Home',engine:'',source:'',version:'',bundle:'',targets:[]}
-  if (initial?.engine==='IPA' && device.os!=='ios') device=byId.get('iphone-18-pro')
+  if (initial && !compatible(initial)) {
+    device=preferredDevice(initial)
+    open=!!device.inner && (params.get('fold')==='open' || (!params.has('fold')&&sessionStorage.getItem('web-sim.fold.'+device.id)==='open'))
+    angle=open?180:0
+  }
   if (initial?.landscapeOnly) rotated = !metrics(device,open,false).landscape
   audio()
   if (initial) start()
   else phone.go('home')
   announce = control({
-    phone,gestures,apps:()=>apps,
+    phone,gestures,apps:currentApps,install:installFromLibrary,
     get:()=>({app:showing()?app.id:'home',device,display,state:visibleState(),runtime:showing()?runtime():'system',angle,session:current(),meter,
       screen:phone.view,
       error:state === 'error' ? $('load-message').textContent || 'Unknown error' : undefined}),

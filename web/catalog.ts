@@ -1,13 +1,20 @@
 import { devices, metrics } from '../runtime/devices.mjs'
 import { $, button, el, icon, press, symbol } from './dom'
-import type { Device } from './types'
+import { supportsPlatform } from '../runtime/platforms.mjs'
+import type { Device, App } from './types'
 
-export function catalog(current: () => Device, select: (d: Device) => void) {
+export function catalog(current: () => Device, select: (d: Device) => void, active: () => App | undefined) {
   const dialog = $<HTMLDialogElement>('catalog')
   const query = $<HTMLInputElement>('query')
-  const filters = ['All','iPhone','iPad','Android']
   let filter = 'All'
   const render = () => {
+    const app = active()
+    const ios = !app || supportsPlatform(app,'ios')
+    const android = !app || supportsPlatform(app,'android')
+    const filters = ios && android ? ['All','iPhone','iPad','Android'] :
+      ios ? ['All','iPhone','iPad'] : ['All','Phones','Tablets']
+    dialog.querySelector('h1')!.textContent = ios && android ? 'Choose a device' :
+      ios ? 'Choose an iOS device' : 'Choose an Android device'
     $('filters').replaceChildren(...filters.map(name => {
       const tab = button(name, () => { filter = name; render() })
       press(tab, name === filter)
@@ -17,7 +24,7 @@ export function catalog(current: () => Device, select: (d: Device) => void) {
     results.replaceChildren()
     const term = query.value.toLowerCase().replace(/[×x\s″"-]/g,'')
     for (const group of ['iPhone','iPad','Phones','Tablets']) {
-      const found = devices.filter(d => d.family === group && (filter === 'All' || filter === group ||
+      const found = devices.filter(d => (!app || supportsPlatform(app,d.os)) && d.family === group && (filter === 'All' || filter === group ||
         (filter === 'Android' && d.os === 'android'))).filter(d => {
           const m = metrics(d)
           const extra = d.inner ? 'fold open closed ' + metrics(d,true).px + metrics(d,true).py : ''

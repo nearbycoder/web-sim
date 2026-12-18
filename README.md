@@ -21,6 +21,19 @@ npm run ipa -- /absolute/path/to/Example.ipa
 
 Refresh the app library after a command-line install. The installer leaves the IPA and the complete executable unchanged. It records SHA-256 hashes and extracts local assets. The loader selects an ARM64 slice and resolves imports only in a separate memory image. Device provisioning profiles are excluded from the install. Use test builds that you trust. Keep local application files out of version control.
 
+## App and device compatibility
+
+The sidebar groups installed builds by platform. Selecting an app keeps a compatible device or restores the last compatible device in this tab. The device picker, quick devices, Home Screen, App Library, notifications, permissions and recent apps follow the same compatibility rules. Go Home to browse the entire device catalog.
+
+| Build | Compatible profiles |
+| --- | --- |
+| ARM64 development IPA or Swift source build | iPhone, iPhone Duo and iPad |
+| Android Compose build | Android phones, foldables and tablets |
+| Unity web build | iOS and Android |
+| Reference APK | Android only, with a local emulator |
+
+A manifest can restrict a portable build with `"platforms": ["android"]` or `["ios"]`. The `targets` field lists available artifacts. An APK bundled alongside a Unity web build does not limit the web version to Android. A link with an incompatible model opens on a compatible one. Agent requests specifying an incompatible pair fail before changing the running app.
+
 ## Execution paths
 
 - **ARM64 · Wasm** runs instructions from a supported iOS executable on the Unicorn WebAssembly CPU in a dedicated worker. Oil/Wasm performs chained fixups, Swift layout calculations and collection hashing. JavaScript supplies framework calls, with an approximate canvas renderer for SwiftUI values. No Apple OS image is included. Supported inputs currently need LC_MAIN, a standard arm64 slice and supported chained fixups. Encrypted binaries, other architectures, arbitrary system frameworks and arbitrary apps are unsupported. A missing framework import is a compatibility error.

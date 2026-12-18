@@ -9,6 +9,7 @@ import type { Decision, Hardware, Payload, Permission } from './services'
 
 export type Selection = { app?:string, device?:string, fold?:'open'|'closed', orientation?:'landscape'|'portrait' }
 type Args = Selection & {
+  launch?:boolean,
   units: 'normalized'|'points'|'px', x:number, y:number, toX:number, toY:number, duration:number,
   maxWidth?:number, code:string, value:string, angle:number, text?:string, label?:string, delay:number,
   timeout:number, width?:number, height?:number, runtime?:string,
@@ -26,6 +27,7 @@ type Bridge = {
   phone:Phone
   gestures:Gestures
   apps:()=>App[]
+  install:(id:string)=>Promise<void>
 }
 
 function capture(surface:HTMLCanvasElement, limit?:number) {
@@ -73,7 +75,7 @@ export function control(host: Bridge) {
     const {services}=phone
     function required() {
       const app=host.apps().find(item=>item.id===a.app)
-      if (!app) throw new Error('App is not installed. Check apps.')
+      if (!app) throw new Error('App is unavailable on this device. Check apps and supported platforms.')
       return app
     }
     switch (name) {
@@ -93,9 +95,18 @@ export function control(host: Bridge) {
         return {app:app.id, permission:a.permission,decision:services.decision(app.id,a.permission),prompt:!!services.prompt}
       }
       case 'push': return services.deliver(required(),a.payload)
-      case 'notifications': return {notifications:services.state.notifications,badges:services.state.badges}
+      case 'notifications': {
+        const apps=new Set(host.apps().map(app=>app.id))
+        const badges=Object.fromEntries(Object.entries(services.state.badges).filter(([id])=>apps.has(id)))
+        return {notifications:phone.notifications,badges}
+      }
       case 'open_notification': phone.openNotification(a.id);return status()
       case 'configure': return services.configure(a.settings)
+      case 'install':
+        if(!a.app)throw new Error('Missing installed build ID.')
+        await host.install(a.app)
+        if(a.launch)host.select({app:a.app})
+        return {app:a.launch ? host.get().app : a.app,device:host.get().device.id,launched:!!a.launch && host.get().app===a.app}
       case 'launch': host.select(a); return status()
       case 'rotate':
         host.select({orientation:a.orientation || (display.landscape ? 'portrait':'landscape')})

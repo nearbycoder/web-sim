@@ -52,6 +52,16 @@ export class Services {
   prompt?: Prompt
   private seq = 0
   private queue:Prompt[] = []
+  active:(app:App)=>boolean = ()=>true
+  updatePrompts() {
+    if (this.prompt && !this.active(this.prompt.app)) {
+      this.queue.unshift(this.prompt)
+      this.prompt=undefined
+    }
+    if (this.prompt) return
+    const next=this.queue.findIndex(prompt=>this.active(prompt.app))
+    if (next>=0) this.prompt=this.queue.splice(next,1)[0]
+  }
   changed:()=>void = ()=>{}
   receive:(item:Notification)=>void = ()=>{}
   constructor(private readonly storage:Storage) {
@@ -76,8 +86,9 @@ export class Services {
     this.log(app.id,'permission.request',{permission:key,decision})
     if (decision !== 'ask') { queueMicrotask(()=>reply(decision === 'granted')); return }
     const prompt = {app,permission:key,reply}
-    if (this.prompt) this.queue.push(prompt)
-    else { this.prompt = prompt; this.changed() }
+    this.queue.push(prompt)
+    this.updatePrompts()
+    this.changed()
   }
   decide(app:App,kind:string,decision:Decision) {
     const key = permission(kind)
@@ -85,7 +96,8 @@ export class Services {
     this.log(app.id,'permission.change',{permission:key,decision})
     if (this.prompt?.app.id === app.id && this.prompt.permission === key && decision !== 'ask') {
       const prompt = this.prompt
-      this.prompt = this.queue.shift()
+      this.prompt = undefined
+      this.updatePrompts()
       queueMicrotask(()=>prompt.reply(decision === 'granted'))
     }
     this.save()
@@ -115,9 +127,9 @@ export class Services {
     this.save()
     return message
   }
-  clear() {
-    this.state.notifications = []
-    this.state.badges = {}
+  clear(visible?:Set<string>) {
+    this.state.notifications = this.state.notifications.filter(item=>visible && !visible.has(item.app))
+    for(const id of Object.keys(this.state.badges)) if(!visible || visible.has(id)) delete this.state.badges[id]
     this.log('system','notifications.cleared')
     this.save()
   }

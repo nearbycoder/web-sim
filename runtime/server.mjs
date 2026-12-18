@@ -6,10 +6,12 @@ import { pipeline } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import { androidSession, closeDevice, deviceInfo } from './android.mjs';
 import { control } from './control.mjs';
+import { installIPA, iosRoot } from './install.mjs';
+import { httpGateway } from './http.mjs';
 
 const root = resolve('public');
-const iosRoot=resolve('.work/ios-apps');
 const port = Number(process.env.PORT || 4173);
+const guestHTTP = httpGateway({port});
 const types = {
   '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8',
   '.css':'text/css; charset=utf-8', '.wasm':'application/wasm',
@@ -44,7 +46,9 @@ const server = createServer(async (req, res) => {
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Cache-Control','no-cache');
   try {
-    if (!local(req) || !['GET', 'HEAD'].includes(req.method)) return res.writeHead(403).end();
+    if (!local(req)) return res.writeHead(403).end();
+    if (req.url === '/api/http') return guestHTTP(req, res);
+    if (!['GET', 'HEAD'].includes(req.method)) return res.writeHead(403).end();
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     if (pathname === '/api/builds') {
       const body = await manifest(new URL(req.url,'http://localhost').searchParams.get('reference') === '1');
@@ -84,7 +88,7 @@ const server = createServer(async (req, res) => {
   }
 });
 
-const agent = control(port, manifest);
+const agent = control(port, manifest, installIPA);
 const ws = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 4096 });
 server.on('upgrade', (req, socket, head) => {
   if (!local(req) || !req.headers.origin) return socket.destroy();

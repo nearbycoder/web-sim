@@ -10,6 +10,7 @@ import { WebSocketServer } from 'ws';
 import { parseCommand } from '../agent/protocol.mjs';
 import { socketPath } from '../agent/client.mjs';
 import { byId, devices, metrics } from './devices.mjs';
+import { assertCompatible, defaultDeviceId, supportedPlatforms, supportsPlatform } from './platforms.mjs';
 
 const uid = () => randomBytes(6).toString('hex');
 
@@ -25,22 +26,24 @@ async function chrome() {
   throw new Error('Install Chrome/Chromium or set WEB_SIM_CHROME before starting Web Sim. Manual tabs also work.');
 }
 
-function catalog({os,search = ''}) {
+function catalog({os,search = ''}, app) {
   const q = search.toLowerCase();
   const dimensions = ({px,py,width,height}) => ({pixels:[px,py],layout:[width,height]});
-  return devices.filter(d => (!os || d.os === os) && [d.name,d.id,d.family].some(s => s.toLowerCase().includes(q))).map(d => ({
+  return devices.filter(d => (!os || d.os === os) && (!app || supportsPlatform(app,d.os)) &&
+    [d.name,d.id,d.family].some(s => s.toLowerCase().includes(q))).map(d => ({
     id:d.id,name:d.name,os:d.os,scale:d.scale,...dimensions(metrics(d)),inner:d.inner ? dimensions(metrics(d,true)) : undefined,
   }));
 }
 
 // Only the owner of this Unix socket may issue commands. The same-origin browser
 // channel can announce its own state and answer a pending request for its own tab.
-export function control(port, manifest) {
+export function control(port, manifest, installIPA) {
   const sessions = new Map();
   const children = new Map();
   const waiting = new Map();
   const web = new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:40*1024*1024});
   let stopping = false;
+  let installing = Promise.resolve();
 
   function connect(client) {
     const session = uid();
@@ -102,9 +105,14 @@ export function control(port, manifest) {
   }
 
   async function open(args) {
-    const app = (await manifest()).builds.find(a => args.app ? a.id === args.app : true);
-    const device = byId.get(args.device || 'iphone-18-pro');
-    if (!app || !device) throw new Error('Unknown build or device. See apps and devices.');
+    const {builds} = await manifest();
+    const requested = byId.get(args.device);
+    if (args.device && !requested) throw new Error('Unknown device. See devices.');
+    const app = builds.find(a => args.app ? a.id === args.app :
+      requested ? supportsPlatform(a,requested.os) : supportedPlatforms(a).length);
+    if (!app) throw new Error(args.app ? 'Unknown build. See apps.' : 'No compatible build available. See apps.');
+    const device = requested || byId.get(defaultDeviceId(app));
+    assertCompatible(app,device);
     if (args.fold && !device.inner) throw new Error('Choose a foldable device.');
     if (app.landscapeOnly && args.orientation === 'portrait') throw new Error('This app requires landscape.');
     const binary = await chrome();
@@ -134,24 +142,80 @@ export function control(port, manifest) {
       waiting.get(token)?.reject(new Error('Headless Chrome exited before connecting.'));
       rm(profile,{recursive:true,force:true,maxRetries:4}).catch(console.warn);
     });
-    try { return await done; }
+    try {
+      const status = await done;
+      if (status.app !== app.id || status.device !== device.id) {
+        child.kill();
+        throw new Error('Chrome did not select the requested app and device.');
+      }
+      return status;
+    }
     finally { clearTimeout(timer); waiting.delete(token); }
+  }
+
+  function selectedTab(session) {
+    if (!sessions.size) throw new Error('No connected tabs. Open http://localhost:' + port + ' or use open.');
+    const tab = session ? sessions.get(session) : sessions.size === 1 && sessions.values().next().value;
+    if (!tab) throw new Error('Specify one of the session IDs from sessions.');
+    return tab;
   }
 
   async function dispatch(name,input) {
     const args = parseCommand(name,input);
     switch (name) {
       case 'sessions': return Array.from(sessions.values(),tab => tab.status);
-      case 'devices': return catalog(args);
+      case 'devices': {
+        const app = args.app && (await manifest()).builds.find(a => a.id === args.app);
+        if (args.app && !app) throw new Error('Unknown build. See apps.');
+        return catalog(args,app);
+      }
       case 'apps': {
         const {device,builds} = await manifest();
-        return {android:device,builds:builds.map(({id,title,version,engine,targets}) => ({id,title,version,engine,targets}))};
+        return {android:device,builds:builds.map(app => {
+          const {id,title,version,engine,targets} = app;
+          return {id,title,version,engine,targets,platforms:supportedPlatforms(app)};
+        })};
+      }
+      case 'install': {
+        // Only a request on the private Unix socket may read local files.
+        // The live tab receives a catalog ID and never sees a host file path.
+        const tab = args.session || args.launch || sessions.size ? selectedTab(args.session) : undefined;
+        const operation = installing.then(async () => {
+          const app = await installIPA(args.path);
+          const {id,title,version} = app;
+          let launched = false;
+          if (tab) {
+            try {
+              // Refresh the iOS library even on an Android tab. The browser
+              // switches platform only when the command requested a launch.
+              const reply = await tab.send('install',{app:id,launch:args.launch});
+              if (reply.app !== id || reply.launched !== args.launch) throw new Error('The tab did not confirm the requested installation.');
+              if (reply.launched) assertCompatible(app,byId.get(reply.device));
+              launched = reply.launched;
+            }
+            catch (error) { throw new Error('Installed ' + id + ' locally, but the tab could not update. ' + error.message); }
+          }
+          return {app:id,title,version,installed:true,launched,session:tab?.session};
+        });
+        installing = operation.catch(() => {});
+        return operation;
       }
       case 'open': return open(args);
     }
-    if (!sessions.size) throw new Error('No connected tabs. Open http://localhost:' + port + ' or use open.');
-    const tab = args.session ? sessions.get(args.session) : sessions.size === 1 && sessions.values().next().value;
-    if (!tab) throw new Error('Specify one of the session IDs from sessions.');
+    const tab = selectedTab(args.session);
+    if (name === 'launch') {
+      const requested = byId.get(args.device);
+      if (args.device && !requested) throw new Error('Unknown device. See devices.');
+      const app = args.app && (await manifest()).builds.find(a => a.id === args.app);
+      // Browser-only imports are known only in the tab. Let its selector
+      // validate those and resolve app-only launches against its current model.
+      if (app && requested) assertCompatible(app,requested);
+      const reply = await tab.send(name,args);
+      if ((args.app && reply.app !== args.app) || (args.device && reply.device !== args.device))
+        throw new Error('The tab did not select the requested app or device.');
+      if (app) assertCompatible(app,byId.get(reply.device));
+      return reply;
+    }
     if (name === 'close') {
       const owner = Array.from(children.values()).find(c => c.session === tab.session);
       if (!owner) throw new Error('Only headless sessions created by open can be closed.');

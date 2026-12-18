@@ -11,6 +11,9 @@ export function socketPath(port = Number(process.env.PORT || 4173)) {
 
 export function run(name, input = {}, { signal } = {}) {
   const args = parseCommand(name, input);
+  // Relative IPA paths belong to the CLI or MCP process, even if the server
+  // was started from another working directory.
+  if (name === 'install') args.path = resolve(args.path);
   return new Promise((done, fail) => {
     const req = request({socketPath:socketPath(), path:'/command', method:'POST', signal, agent:false}, response => {
       response.setEncoding('utf8');

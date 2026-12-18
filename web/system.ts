@@ -1,3 +1,4 @@
+import { supportsPlatform } from '../runtime/platforms.mjs'
 import { appArt, glyph, launcher, pageNames, status, time, type SystemPage } from './launcher'
 import { Paint, inside, wallpaper } from './paint'
 import { Services, type Notification, type Permission } from './services'
@@ -48,9 +49,11 @@ export class Phone {
     c.setAttribute('aria-label','Simulated operating system')
     this.hits.id='system-actions'
     root.append(c,this.hits)
+    this.services.active=app=>supportsPlatform(app,host.get().device.os)
     this.services.changed=()=>{ this.draw(); host.update() }
     this.services.receive=message=>{
       host.receive(message)
+      if (!host.get().apps.some(a=>a.id===message.app)) return
       if (!this.services.state.hardware.quiet && !['lock','notifications'].includes(this.page) && !this.services.prompt) {
         this.banner=message
         clearTimeout(this.timer)
@@ -77,6 +80,16 @@ export class Phone {
         this.search(e.key==='Backspace'?this.query.slice(0,-1):this.query+e.key)
       }
     },true)
+  }
+  get notifications() {
+    const ids=new Set(this.host.get().apps.map(app=>app.id))
+    return this.services.state.notifications.filter(n=>ids.has(n.app))
+  }
+  deviceChanged() {
+    this.services.updatePrompts()
+    if (this.banner && !this.host.get().apps.some(a=>a.id===this.banner?.app)) this.banner=undefined
+    this.taskIndex=0
+    this.scroll=0
   }
   get view():View { return this.services.prompt ? 'permission':this.page }
   get active() { return this.view!=='app' || !!this.banner }
@@ -116,7 +129,7 @@ export class Phone {
     this.host.launch(app,this.services.open(item.id))
   }
   openNotification(id?:string) {
-    const item=this.services.state.notifications.find(n=>!id||n.id===id)
+    const item=this.notifications.find(n=>!id||n.id===id)
     if (!item) throw new Error('Notification not found.')
     this.open(item)
   }
@@ -307,7 +320,7 @@ export class Phone {
     p.label(now.toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}),w/2,y+36,17,520,'white','center',w-38)
     const size=Math.min(h*.135,120,w*.238)
     p.label(time(),w/2,y+53+size*.48,size,apple?650:430,'white','center',w*.88)
-    const notifications=this.services.state.notifications.filter(n=>!n.read)
+    const notifications=this.notifications.filter(n=>!n.read)
     const firstY=Math.max(y+size+80,h-62-88*notifications.length)
     for (const [i,item] of notifications.entries()) {
       if (firstY+88*i+78>h-58) break
@@ -394,11 +407,11 @@ export class Phone {
       }
     }
     if (this.page==='notifications') {
-      const list=this.services.state.notifications
+      const list=this.notifications
       if (!list.length) p.label('No notifications',x,h*.54,17,530,muted,'center')
       else {
         p.label('Clear all',right-4,titleY,15,530,tint,'right')
-        p.hit('Clear all',right-84,titleY-20,88,42,()=>this.services.clear())
+        p.hit('Clear all',right-84,titleY-20,88,42,()=>this.services.clear(new Set(apps.map(app=>app.id))))
       }
       for (const item of list) {
         if (visible(78)) this.message(p,item,y,apple)
@@ -421,8 +434,10 @@ export class Phone {
         section('Available')
         for (const a of more) row(a.title,'Install',()=>this.host.install(a),a,'Install '+a.title)
       }
-      section('Local builds')
-      row('Install app','Choose file',this.host.importBuild)
+      if(apple) {
+        section('Local builds')
+        row('Install app','Choose file',this.host.importBuild)
+      }
     }
     if (this.page==='clock') {
       p.label(new Date().toLocaleDateString('en-US',{dateStyle:'full'}),x,y+30,16,570,ink,'center',width-16)

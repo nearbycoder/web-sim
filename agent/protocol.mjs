@@ -15,14 +15,20 @@ const focused = { session };
 const action = (description, fields, read = false) => ({ description, schema:z.strictObject(fields), read });
 export const commands = {
   sessions: action('List Web Sim tabs, their session IDs, apps and device profiles.', {}, true),
-  apps: action('List available builds and whether the Android emulator is online.', {}, true),
-  devices: action('Find display profiles by name, ID or family. Returns app pixels and logical dimensions.', {
+  apps: action('List library builds, supported device platforms, and Android reference availability.', {}, true),
+  install: action('Add a local ARM64 development IPA to the iOS library. Refresh the selected tab without changing its foreground app, or request launch to switch to a compatible device.', {
+    ...focused,
+    path: z.string().min(1).max(4096).regex(/^[^\0]+\.ipa$/i, 'Supply a local .ipa file path.').describe('Path on this machine. An absolute path works from any working directory.'),
+    launch: z.boolean().default(false).describe('Launch on the selected tab after installation. Use wait before interacting.'),
+  }),
+  devices: action('Find display profiles by build, name, ID or family. Returns app pixels and logical dimensions.', {
+    app: id.optional().describe('Filter to devices compatible with this build ID from apps.'),
     search: z.string().max(120).optional(), os:z.enum(['ios','android']).optional(),
   }, true),
-  open: action('Start an isolated headless Chrome tab with a fresh profile. Use launch to work in an existing tab.', launch),
+  open: action('Start an isolated Chrome tab. Omit device to select a compatible model for the app. Use launch for an existing tab.', launch),
   close: action('Close a headless tab created by open and discard its temporary profile. Cannot close a manually opened tab.', {session:id}),
   status: action('Get the live runtime, frame dimensions, scale, safe insets, performance and readiness of the current app.', focused, true),
-  launch: action('Select a build and/or display in an existing tab. Preserves the app when only display metrics change.', {...focused,...launch}),
+  launch: action('Select an app and/or device in an existing tab. An app-only launch switches models when required. Explicit pairs must be compatible.', {...focused,...launch}),
   rotate: action('Rotate 90° or set the orientation. Respects landscape-only builds.', {...focused, orientation:launch.orientation}),
   fold: action('Set the hinge angle (0–180°) on a foldable. 0 is closed and 180 is open.', {...focused, angle:z.number().int().min(0).max(180)}),
   restart: action('Relaunch the current app without erasing its saved data.', focused),

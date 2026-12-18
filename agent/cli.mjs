@@ -6,7 +6,7 @@ import { commands } from './protocol.mjs';
 import { run } from './client.mjs';
 
 const positional = {
-  touch:['action','x','y'],devices:['search'],open:['app','device'],launch:['app','device'],close:['session'],
+  install:['path'],touch:['action','x','y'],devices:['search'],open:['app','device'],launch:['app','device'],close:['session'],
   tap:['x','y'],swipe:['x','y','toX','toY'],key:['code'],text:['value'],screenshot:['out'],
   rotate:['orientation'],fold:['angle'],wait:['delay'],quality:['mode'],performance:['duration'],run:['file'],
   system:['screen'],permission:['app','permission','decision'],push:['app','payload'],
@@ -18,6 +18,7 @@ const kebab = s => s.replace(/[A-Z]/g, m => '-' + m.toLowerCase());
 const options = Object.fromEntries([...fields,'out'].map(k => [kebab(k),{type:'string'}]));
 options.help = {type:'boolean',short:'h'};
 options.json = {type:'boolean'};
+options.launch = {type:'boolean'};
 options.session.short = 's';
 
 function help(name) {
@@ -29,7 +30,7 @@ function help(name) {
   }
   if (!name || name === 'run') lines.push('  run file.json               Run a checked sequence of commands. Stops on first failure.');
   lines.push('', 'Coordinates use full app pixels by default. --units normalized uses 0–1. Durations use milliseconds.',
-    'Examples: web-sim sessions | web-sim open traffic iphone-duo --fold open | web-sim tap 0.5 0.92 --units normalized | web-sim screenshot screen.png');
+    'Examples: web-sim sessions | web-sim devices --app thumb | web-sim install Example.ipa --launch | web-sim open traffic iphone-duo --fold open | web-sim tap 0.5 0.92 --units normalized | web-sim screenshot screen.png');
   console.log(lines.join('\n'));
 }
 
