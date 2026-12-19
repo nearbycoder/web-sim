@@ -8,12 +8,21 @@ import { Paint } from './paint'
 import { iosScene,Spring,type Scene,type SceneArgs,type Element } from './ios-scene'
 import { IOSScroll } from './ios-scroll'
 import {fixed,points} from './ios-oil'
-import { IOSGestures,type Menu } from './ios-gestures'
+import { IOSGestures,FLING_MIN_VELOCITY,stepDeceleration,type Menu } from './ios-gestures'
 import { iosMenu,iosPull } from './ios-menu'
 import { iosSheet } from './ios-modal'
 import type { Device,Display,Launch,Session } from './types'
 
 const utf8=new TextEncoder()
+const NAV_STACK_LIMIT=4
+function sheetDetentDelta(m:Display):number {
+  const span=m.width-m.left-m.right
+  const wide=span>600&&m.height>520
+  const room=Math.max(0,m.height-m.top-8)
+  const mediumH=Math.min(room,Math.min(Math.max(390,m.height*0.56),820))
+  const diff=Math.max(0,room-mediumH)
+  return wide?diff/2:diff
+}
 async function resource(id:string,part:string) {
   const r=await fetch('/api/ios/'+encodeURIComponent(id)+'/'+part,{headers:{'X-Web-Sim-Runtime':'ios'},cache:'no-store'})
   if(!r.ok)throw new Error('Local iOS build unavailable ('+r.status+'). Install the IPA again.')
@@ -59,26 +68,39 @@ export function ios(launch:Launch):Session {
   let lastAria:string|undefined,lastReport='',resetCanvas:(()=>void)|undefined
   const menuSpring=new Spring(1,520,32),sheetSpring=new Spring(1,380,36)
   const alertSpring=new Spring(1,540,34),navSpring=new Spring(1,360,38)
+  const bounceSpring=new Spring(0,360,38,0.2),sheetOffsetSpring=new Spring(0,380,39,0.25)
   let lastMenu:Menu|undefined,closingMenu:Menu|undefined
   let closingSheet:{scene:Scene,depth:number}|undefined
-  let navCanvas:HTMLCanvasElement|undefined,navDir=0,lastFrameTime=0
+  let navCanvas:HTMLCanvasElement|undefined,popCanvas:HTMLCanvasElement|undefined,edgeOutgoingCanvas:HTMLCanvasElement|undefined
+  const navStack:HTMLCanvasElement[]=[]
+  let navDir=0,lastFrameTime=0,scrollVelocity=0
+  let edgeBackMode:'none'|'drag'|'commit'|'cancel'='none',edgeBackCommittedFrame=false,sheetDismissing=false
   const reduceMotion=()=>!!hardware?.reduceMotion||typeof requestAnimationFrame!=='function'||
     (typeof window!=='undefined'&&!!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
   const maxSheet=(s?:Scene)=>s?s.tree.reduce((d,p)=>Math.max(d,p.sheet||0),0):0
   const navRank=(s:Scene)=>(s.canGoBack?1:0)+s.tree.filter(p=>!p.sheet&&!p.owner&&p.direct).length
+  function stopScrollPhysics() {
+    scrollVelocity=0
+    bounceSpring.snap(0)
+    scrolls.bounce=0
+  }
   function resetTransitions() {
     clearTimeout(spinnerTimer);spinnerTimer=0;lastFrameTime=0
     menuSpring.snap(1);sheetSpring.snap(1);alertSpring.snap(1);navSpring.snap(1)
+    bounceSpring.snap(0);sheetOffsetSpring.snap(0)
+    scrollVelocity=0;scrolls.bounce=0
     closingMenu=closingSheet=undefined;navDir=0
+    edgeBackMode='none';edgeBackCommittedFrame=false;sheetDismissing=false
+    navStack.length=0
   }
-  function snapshotNav():boolean {
-    if(typeof HTMLCanvasElement==='undefined'||!(canvas instanceof HTMLCanvasElement)||!canvas.width||!canvas.height)return false
-    if(!navCanvas)navCanvas=document.createElement('canvas')
-    if(navCanvas.width!==canvas.width||navCanvas.height!==canvas.height){navCanvas.width=canvas.width;navCanvas.height=canvas.height}
-    const nc=navCanvas.getContext('2d')
-    if(!nc)return false
-    nc.setTransform(1,0,0,1,0,0);nc.clearRect(0,0,navCanvas.width,navCanvas.height);nc.drawImage(canvas,0,0)
-    return true
+  function captureCanvas(reuse?:HTMLCanvasElement):HTMLCanvasElement|undefined {
+    if(typeof HTMLCanvasElement==='undefined'||!(canvas instanceof HTMLCanvasElement)||!canvas.width||!canvas.height)return undefined
+    const target=reuse??document.createElement('canvas')
+    if(target.width!==canvas.width||target.height!==canvas.height){target.width=canvas.width;target.height=canvas.height}
+    const nc=target.getContext('2d')
+    if(!nc)return undefined
+    nc.setTransform(1,0,0,1,0,0);nc.clearRect(0,0,target.width,target.height);nc.drawImage(canvas,0,0)
+    return target
   }
   const card=el('section'),input=el('input',undefined,'guest-text-input'),area=el('textarea',undefined,'guest-text-input')
   input.autocomplete=area.autocomplete='off'
@@ -167,9 +189,95 @@ export function ios(launch:Launch):Session {
   }
   const gesture=new IOSGestures({
     controls:()=>ink?.controls||[],scroll:()=>scrolls.position(),repaint,activate,back,
-    pan:n=>{scrolls.pan(n);scheduleScrollGeometry();repaint()},resizeSheet:expanded=>{scrolls.expanded=expanded;repaint()},refresh:id=>post({type:'refresh',id}),
+    pan:(n,options)=>{
+      scrollVelocity=0
+      bounceSpring.snap(0)
+      const allowBounce=!!options?.bounce&&!scene?.alert
+      const allowTopBounce=allowBounce&&gesture.overscroll===0
+      scrolls.pan(n,allowBounce?{bounce:true,dimension:display.height,allowTopBounce}:undefined)
+      scheduleScrollGeometry();repaint()
+    },
+    resizeSheet:expanded=>{scrolls.expanded=expanded;repaint()},refresh:id=>post({type:'refresh',id}),
+    onTouchDown:()=>{
+      scrollVelocity=0
+      if(bounceSpring.active||scrolls.bounce!==0){bounceSpring.snap(0);scrolls.bounce=0}
+      if(sheetOffsetSpring.active)sheetOffsetSpring.snap(0)
+      if(edgeBackMode==='cancel'){edgeBackMode='none';navSpring.snap(1)}
+    },
+    onPanEnd:velocityY=>{
+      const reduced=reduceMotion()
+      if(scrolls.bounce!==0){
+        scrollVelocity=0
+        if(reduced){bounceSpring.snap(0);scrolls.bounce=0}
+        else bounceSpring.to(0,false,scrolls.bounce,360,38)
+        repaint();return
+      }
+      const max=scrolls.max()
+      if(!reduced&&!scene?.alert&&max>0&&Math.abs(velocityY)>FLING_MIN_VELOCITY){
+        const pos=scrolls.position()
+        if((velocityY>0&&pos<max)||(velocityY<0&&pos>0)){
+          scrollVelocity=velocityY
+          repaint()
+        }
+      }
+    },
+    onSheetRelease:(action,offset,velocityY)=>{
+      const reduced=reduceMotion()
+      const clampedVy=Math.max(-2500,Math.min(2500,velocityY))
+      if(action==='dismiss'){
+        sheetOffsetSpring.snap(0)
+        if(reduced){sheetDismissing=false;sheetSpring.snap(1)}
+        else{
+          const travel=Math.max(1,Math.min(480,display.height*0.65))
+          const startProgress=Math.max(0.05,Math.min(1,1-Math.max(0,offset)/travel))
+          sheetDismissing=true
+          sheetSpring.to(0,false,startProgress,420,40)
+          sheetSpring.velocity=-Math.max(0,clampedVy)/travel
+        }
+        repaint();return
+      }
+      sheetDismissing=false
+      if(reduced){sheetOffsetSpring.snap(0);repaint();return}
+      const delta=sheetDetentDelta(display)
+      let from=offset
+      if(action==='expand')from=delta+offset
+      else if(action==='collapse')from=offset-delta
+      if(Math.abs(from)>=0.25||Math.abs(clampedVy)>=10){
+        sheetOffsetSpring.to(0,false,from,380,39)
+        sheetOffsetSpring.velocity=clampedVy
+      }else{
+        sheetOffsetSpring.snap(0)
+      }
+      repaint()
+    },
+    canEdgeBack:()=>!!scene?.canGoBack&&!scene.alert&&maxSheet(scene)===0,
+    viewportWidth:()=>display.width,
+    onEdgeBackStart:()=>{
+      stopScrollPhysics();navDir=0
+      edgeBackMode='drag';edgeBackCommittedFrame=false
+      edgeOutgoingCanvas=captureCanvas(edgeOutgoingCanvas)
+    },
+    onEdgeBackEnd:(commit,progress,velocityX)=>{
+      const reduced=reduceMotion(),W=Math.max(1,display.width)
+      if(commit){
+        if(reduced){
+          edgeBackMode='none';edgeBackCommittedFrame=false
+          navStack.pop();navSpring.snap(1);back();repaint();return
+        }
+        edgeBackMode='commit';edgeBackCommittedFrame=false
+        navSpring.to(1,false,progress,360,38)
+        navSpring.velocity=Math.max(0,velocityX/W)
+        back();repaint()
+      }else{
+        if(reduced){edgeBackMode='none';navSpring.snap(1);repaint();return}
+        edgeBackMode='cancel'
+        navSpring.to(0,false,progress,360,38)
+        navSpring.velocity=velocityX/W
+        repaint()
+      }
+    },
   },scrolls.ui)
-  const clear=()=>{gesture.cancel();repaint()}
+  const clear=()=>{stopScrollPhysics();if(edgeBackMode==='drag'){edgeBackMode='none';edgeBackCommittedFrame=false}gesture.cancel();repaint()}
   function draw() {
     if(anim)cancelAnimationFrame(anim)
     anim=0
@@ -196,25 +304,85 @@ export function ios(launch:Launch):Session {
       else{closingMenu=undefined;menuSpring.snap(1)}
     }
     lastMenu=gesture.menu
-    menuSpring.step(dt);sheetSpring.step(dt);alertSpring.step(dt);navSpring.step(dt)
+    if(scrollVelocity!==0){
+      if(reduced||scene.alert){scrollVelocity=0}
+      else{
+        const step=stepDeceleration(scrollVelocity,dt)
+        const pos=scrolls.position(),max=scrolls.max(),next=pos+step.delta
+        if(next<=0){scrolls.pan(0);scrollVelocity=0;scheduleScrollGeometry()}
+        else if(next>=max){scrolls.pan(max);scrollVelocity=0;scheduleScrollGeometry()}
+        else{
+          scrolls.pan(next)
+          scrollVelocity=step.active?step.velocity:0
+          if(!step.active)scheduleScrollGeometry()
+        }
+      }
+    }
+    if(bounceSpring.active){
+      if(reduced){bounceSpring.snap(0);scrolls.bounce=0}
+      else{bounceSpring.step(dt);scrolls.bounce=bounceSpring.value}
+    }
+    menuSpring.step(dt);sheetSpring.step(dt);alertSpring.step(dt);navSpring.step(dt);sheetOffsetSpring.step(dt)
     if(!menuSpring.active&&closingMenu)closingMenu=undefined
     if(!sheetSpring.active&&closingSheet)closingSheet=undefined
-    if(!navSpring.active)navDir=0
+    if(!sheetSpring.active&&sheetDismissing){sheetDismissing=false;sheetSpring.snap(1)}
+    if(!navSpring.active){
+      navDir=0
+      if(edgeBackMode==='commit'||edgeBackMode==='cancel'){edgeBackMode='none';edgeBackCommittedFrame=false;navSpring.snap(1)}
+    }
     let spinnerActive=false
     const paint=ink,dark=ui.session_dark()
     const sheetDepth=maxSheet(scene)
     const args:SceneArgs={paint,scene,layout,images,dark,pressed:gesture.pressed?.label,repaint,
       animate:()=>{if(!reduced)spinnerActive=true},activate,back,
-      scrolls,scroll:points(ui.frame_scroll(false)),sheetOffset:gesture.sheetOffset,
+      scrolls,scroll:points(ui.frame_scroll(false))+scrolls.bounce,sheetOffset:gesture.sheetOffset||sheetOffsetSpring.value,
       sheetProgress:sheetDepth>0&&!closingSheet?sheetSpring.value:1,
       alertProgress:scene.alert?alertSpring.value:1,swipe:gesture.swipe,
       row:node=>gesture.rows.set(paint.controls.at(-1)!,node),refreshArea:gesture.refreshArea,focus:focusField,focused:focus?.action,query:fieldEl.value}
     const paintCurrentScene=()=>{
       gesture.beginPaint();scrolls.rangeChanged=false
       iosScene(args)
-      if(scrolls.rangeChanged){args.scroll=points(ui.frame_scroll(true));gesture.beginPaint();paint.controls=[];paint.text=[];iosScene(args)}
+      if(scrolls.rangeChanged){args.scroll=points(ui.frame_scroll(true))+scrolls.bounce;gesture.beginPaint();paint.controls=[];paint.text=[];iosScene(args)}
     }
-    if(navDir&&navCanvas&&navSpring.value<0.999){
+    const renderInteractiveBack=(progress:number,popped:boolean)=>{
+      const p=Math.max(0,Math.min(1,progress)),W=display.width,H=display.height,c=paint.ctx
+      const sx=p*W,dimAlpha=(0.16*(1-p)).toFixed(3),shadowAlpha=(0.28*(1-p*0.5)).toFixed(3)
+      if(popped){
+        paint.save()
+        c.translate(-(1-p)*W*0.28,0)
+        paintCurrentScene()
+        paint.box(0,0,W,H,0,'rgba(0,0,0,'+dimAlpha+')')
+        paint.restore()
+        if(edgeOutgoingCanvas){
+          paint.save()
+          c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,'+shadowAlpha+')'
+          c.drawImage(edgeOutgoingCanvas,sx,0,W,H)
+          paint.restore()
+        }
+      }else{
+        const prevSnap=navStack.at(-1)
+        paint.save()
+        c.translate(-(1-p)*W*0.28,0)
+        if(prevSnap)c.drawImage(prevSnap,0,0,W,H)
+        else paint.box(0,0,W,H,0,dark?'#000000':'#f2f2f7')
+        paint.box(0,0,W,H,0,'rgba(0,0,0,'+dimAlpha+')')
+        paint.restore()
+        paint.save()
+        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,'+shadowAlpha+')'
+        paint.box(sx,0,W,H,0,dark?'#121212':'#fcfcfd')
+        paint.restore()
+        paint.save()
+        c.beginPath();c.rect(sx,0,W,H);c.clip()
+        c.translate(sx,0)
+        paintCurrentScene()
+        paint.restore()
+      }
+    }
+    if(gesture.edgeBackActive&&edgeBackMode==='drag'){
+      renderInteractiveBack(gesture.edgeBackProgress,false)
+    }else if(edgeBackMode==='cancel'||edgeBackMode==='commit'){
+      renderInteractiveBack(navSpring.value,edgeBackMode==='commit'&&edgeBackCommittedFrame)
+    }else if(navDir&&navCanvas&&navSpring.value<0.999){
       const t=Math.max(0,Math.min(1,navSpring.value)),W=display.width,H=display.height,c=paint.ctx
       if(navDir>0){
         paint.save()
@@ -261,7 +429,7 @@ export function ios(launch:Launch):Session {
     aria=aria.slice(0,800)
     if(aria!==lastAria){lastAria=aria;canvas.setAttribute('aria-label',aria)}
     launch.frame()
-    const springActive=menuSpring.active||sheetSpring.active||alertSpring.active||navSpring.active
+    const springActive=menuSpring.active||sheetSpring.active||alertSpring.active||navSpring.active||bounceSpring.active||sheetOffsetSpring.active||scrollVelocity!==0
     if(springActive)repaint()
     else if(spinnerActive)spinnerTimer=window.setTimeout(repaint,70)
     else lastFrameTime=0
@@ -330,23 +498,55 @@ export function ios(launch:Launch):Session {
       }
     }
     const previous=scene
-    if(previous&&!reduceMotion()){
+    if(previous){
       const prevDepth=maxSheet(previous),nextDepth=maxSheet(data)
-      if(nextDepth>prevDepth){
-        closingSheet=undefined;sheetSpring.to(1,false,0,380,36)
-      }else if(nextDepth<prevDepth&&prevDepth>0){
-        closingSheet={scene:previous,depth:prevDepth}
-        sheetSpring.to(0,false,Math.max(0.05,sheetSpring.value),420,40)
-      }
-      if(!previous.alert&&data.alert)alertSpring.to(1,false,0,540,34)
-      else if(!data.alert)alertSpring.snap(1)
+      const prevNav=navRank(previous),nextNav=navRank(data)
+      const reduced=reduceMotion()
       if(prevDepth===0&&nextDepth===0&&!previous.alert&&!data.alert&&ink){
-        const prevNav=navRank(previous),nextNav=navRank(data)
-        if(prevNav!==nextNav&&snapshotNav()){
-          navDir=nextNav>prevNav?1:-1
-          navSpring.to(1,false,0,360,38)
+        if(nextNav>prevNav){
+          const snap=captureCanvas()
+          if(snap){
+            navStack.push(snap)
+            if(navStack.length>NAV_STACK_LIMIT)navStack.shift()
+            navCanvas=snap
+          }
+          if(!reduced&&snap){
+            edgeBackMode='none';edgeBackCommittedFrame=false
+            navDir=1;navSpring.to(1,false,0,360,38)
+          }
+        }else if(nextNav<prevNav){
+          if(edgeBackMode==='commit'){
+            navStack.pop()
+            edgeBackCommittedFrame=true
+            if(!navSpring.active){edgeBackMode='none';edgeBackCommittedFrame=false}
+          }else{
+            navStack.pop()
+            const snap=captureCanvas(popCanvas)
+            if(snap){popCanvas=snap;navCanvas=snap}
+            if(!reduced&&snap){
+              edgeBackMode='none';edgeBackCommittedFrame=false
+              navDir=-1;navSpring.to(1,false,0,360,38)
+            }
+          }
         }
       }
+      if(!reduced){
+        if(nextDepth>prevDepth){
+          closingSheet=undefined;sheetDismissing=false
+          sheetOffsetSpring.snap(0)
+          sheetSpring.to(1,false,0,380,36)
+        }else if(nextDepth<prevDepth&&prevDepth>0){
+          closingSheet={scene:previous,depth:prevDepth}
+          sheetOffsetSpring.snap(0)
+          if(sheetDismissing&&sheetSpring.active){sheetDismissing=false}
+          else{sheetDismissing=false;sheetSpring.to(0,false,Math.max(0.05,sheetSpring.value),420,40)}
+        }
+        if(!previous.alert&&data.alert)alertSpring.to(1,false,0,540,34)
+        else if(!data.alert)alertSpring.snap(1)
+      }else{
+        sheetDismissing=false;sheetOffsetSpring.snap(0)
+      }
+      if(prevDepth!==nextDepth||prevNav!==nextNav||!!previous.alert!==!!data.alert)stopScrollPhysics()
     }
     scene=data;layout.clear()
     scrolls.update(scene,display);gesture.frame(scene,previous);restoreFocus(scene)

@@ -7,6 +7,16 @@ export type Area='sidebar'|'content'|'supplementary'|'sheet'
 type AnchorState={anchoredOnce:boolean,pinnedToBottom:boolean,lastMax:number}
 const areaNames:Area[]=['sidebar','content','supplementary','sheet']
 
+// Apple UIScrollView asymptotic rubber-band damping formula:
+// f(x, d) = d * (1 - 1 / (x * 0.55 / d + 1))
+export const RUBBER_BAND_COEFFICIENT=0.55
+export function rubberBand(offset:number,dimension:number,coefficient=RUBBER_BAND_COEFFICIENT):number {
+  if(dimension<=0||offset===0)return 0
+  const sign=offset<0?-1:1
+  const x=Math.abs(offset)
+  return sign*dimension*(1-1/((x*coefficient)/dimension+1))
+}
+
 // Stream the page and label metadata into the device's Oil instance. The
 // pane assignments, presentation state and bounded history all live there.
 export class IOSScroll {
@@ -14,6 +24,7 @@ export class IOSScroll {
   #anchorState=new Map<string,AnchorState>()
   #bottomAnchored:Record<Area,boolean>={sidebar:false,content:false,supplementary:false,sheet:false}
   #paneKey:Record<Area,string>={sidebar:'',content:'',supplementary:'',sheet:''}
+  #bounce=0
   constructor(){this.reset()}
   get active():Area{return this.ui.pane_area()}
   get depth():number{return this.ui.pane_depth()}
@@ -23,6 +34,8 @@ export class IOSScroll {
   get right(){return points(this.ui.pane_right())}
   get rangeChanged():boolean{return this.ui.pane_changed()}
   set rangeChanged(value:boolean){this.ui.pane_change(value)}
+  get bounce():number{return this.#bounce}
+  set bounce(value:number){this.#bounce=Math.abs(value)<0.001?0:value}
   isBottomAnchored(area=this.active):boolean{return this.#bottomAnchored[area]}
   #stateFor(area:Area):AnchorState {
     const key=this.#paneKey[area]||area
@@ -54,7 +67,7 @@ export class IOSScroll {
     if(prev!=='sheet')this.ui.select_pane(fixed(this.#probeX(prev)))
   }
   update(scene:Scene,display:Display) {
-    const ui=this.ui
+    const ui=this.ui,prevActive=this.active
     this.#bottomAnchored={sidebar:false,content:false,supplementary:false,sheet:false}
     const firstType:Record<Area,string>={sidebar:'',content:'',supplementary:'',sheet:''}
     const titles:Record<Area,string>={sidebar:'',content:'',supplementary:'',sheet:''}
@@ -75,13 +88,22 @@ export class IOSScroll {
     }
     for(const name of areaNames)this.#paneKey[name]=`${name}:${firstType[name]}:${titles[name]}`
     ui.pane_finish()
+    if(this.active!==prevActive)this.#bounce=0
   }
-  select(x:number){this.ui.select_pane(fixed(x))}
+  select(x:number){const prev=this.active;this.ui.select_pane(fixed(x));if(this.active!==prev)this.#bounce=0}
   position(area=this.active){return points(this.ui.pane_scroll(area))}
   max(area=this.active){return this.#stateFor(area).lastMax}
-  pan(value:number){
+  pan(value:number,options?:{bounce?:boolean,dimension?:number,allowTopBounce?:boolean}){
     const area=this.active
     this.ui.pane_pan(fixed(value))
+    if(options?.bounce) {
+      const max=this.max(area),dim=options.dimension??600
+      if(value<0)this.#bounce=options.allowTopBounce?rubberBand(value,dim):0
+      else if(value>max)this.#bounce=rubberBand(value-max,dim)
+      else this.#bounce=0
+    } else {
+      this.#bounce=0
+    }
     if(this.#bottomAnchored[area]) {
       const state=this.#stateFor(area)
       state.anchoredOnce=true
@@ -106,6 +128,7 @@ export class IOSScroll {
     this.#anchorState.clear()
     this.#bottomAnchored={sidebar:false,content:false,supplementary:false,sheet:false}
     this.#paneKey={sidebar:'',content:'',supplementary:'',sheet:''}
+    this.#bounce=0
     this.ui.pane_reset()
   }
 }
