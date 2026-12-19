@@ -224,6 +224,101 @@ const faults=['','Random buffer exceeds guest limit','Too many static string cas
 // framework (notably __Block_copy). Promote only a resolved Swift operation,
 // after that guest's normal dispatch chain has declined it. A dynamic view
 // operation that declined this particular value must keep its own entry.
+function fastKeyedDecode(vm, op) {
+  const container = vm.ptr(vm.x(20))
+  const record = vm.objects.get(container)?.value
+  if (!record) throw new Error('Invalid keyed coding container')
+  const source = vm.x((op >> 4) & 3)
+  const key = record.stringKey ? vm.strAt(source)
+    : record.keys[record.keys.length === 1 ? 0 : vm.byte(source)]
+  const input = record.input
+  const kind = op & 7
+  const hasKey = key !== undefined && Object.hasOwn(input, key)
+  if (kind === 7) {
+    vm.ret(hasKey ? 1 : 0)
+    return
+  }
+  const value = hasKey ? input[key] : undefined
+  const absent = value === undefined || value === null
+  const optional = (op & 8) !== 0
+  if (absent && !optional) { vm.decodingError(); return }
+  if (kind === 1) {
+    if (absent) vm.ret(0n, 0n)
+    else if (typeof value === 'string') vm.retPair(value)
+    else vm.decodingError()
+    return
+  }
+  if (kind === 2) {
+    vm.ret(absent ? 2 : (value ? 1 : 0))
+    return
+  }
+  if (kind === 3) {
+    if (absent) vm.ret(0, 1)
+    else if (typeof value === 'number' && Number.isInteger(value)) vm.ret(BigInt.asUintN(64, BigInt(value)), 0)
+    else vm.decodingError()
+    return
+  }
+  if (kind === 4) {
+    vm.double(0, absent ? 0 : Number(value))
+    vm.ret(absent ? 1 : 0)
+    return
+  }
+  if (kind === 6) {
+    vm.decodingContainer(value, !!record.snake, vm.x(0))
+    return
+  }
+  const meta = vm.x(0), out = vm.x(8)
+  if (optional) {
+    const type = vm.typeAt(meta)
+    if (type && type.kind === 17 && (type.flags & 128) === 0) {
+      const size = vm.sizeOf(meta)
+      const witness = vm.ptr(meta - 8)
+      const extra = vm.u32(witness + 84)
+      if (extra === 0) {
+        vm.put8(out + size, absent ? 1 : 0)
+        if (absent) {
+          vm.write(out, vm.clearBuffer && size <= vm.clearBuffer.length ? vm.clearBuffer.subarray(0, size) : new Uint8Array(size))
+          return
+        }
+      } else if (absent) {
+        const store = vm.ptr(witness + 56)
+        if (store && !vm.names.has(store)) {
+          vm.write(out, vm.clearBuffer && size <= vm.clearBuffer.length ? vm.clearBuffer.subarray(0, size) : new Uint8Array(size))
+          vm.call(store, { 0: out, 1: 1, 2: 1, 3: meta })
+          return
+        }
+      }
+    }
+  }
+  if (absent) {
+    const size = vm.sizeOf(meta)
+    vm.write(out, vm.clearBuffer && size <= vm.clearBuffer.length ? vm.clearBuffer.subarray(0, size) : new Uint8Array(size))
+    return
+  }
+  vm.decode(value, meta, vm.x(4), out, !!record.snake)
+}
+
+function fastStorageField(vm, offset) {
+  vm.ret(vm.word(vm.x(20) + offset))
+}
+
+function fastMangledLookup(vm, shift) {
+  const p = vm.x(shift), n = vm.x(shift + 1)
+  const sec = vm.staticTypeNames
+  if (sec && p >= sec.start && p + n <= sec.end && !vm.options.mangled) {
+    const cache = vm._mangledMetaCache ??= new Map()
+    const key = p < 0x1000000000 && n < 65536 ? p * 65536 + n : `${p}:${n}`
+    let meta = cache.get(key)
+    if (meta === undefined) {
+      meta = vm.lookup(p, n)
+      if (meta && cache.size < 16384) cache.set(key, meta)
+    }
+    vm.ret(meta, 0)
+    return
+  }
+  vm.ret(vm.lookup(p, n), 0)
+}
+
 const operations=[
   invokeIntrinsic,
   (vm,key)=>vm.ret(vm.frameworkType(key),0),
@@ -236,8 +331,12 @@ export function applyIntrinsic(vm,name) {
   const cache=vm.swiftOperations??=new Map()
   let entry=cache.get(name)
   if(entry===undefined) {
-    const encoded=swift.bind_intrinsic(name),kind=encoded>>>16
-    entry=encoded?{invoke:operations[kind],op:kind===1?short(name):encoded&65535}:null
+    const encoded=swift.bind_intrinsic(name),kind=encoded>>>16,op=encoded&65535
+    if(!encoded)entry=null
+    else if(kind===5&&op>=256&&op<384&&!(op&64))entry={invoke:fastKeyedDecode,op:op-256}
+    else if(kind===5&&(op===396||op===397||op===398))entry={invoke:fastStorageField,op:op===396?16:op===397?32:40}
+    else if(kind===0&&(op===147||op===148))entry={invoke:fastMangledLookup,op:op===148?1:0}
+    else entry={invoke:operations[kind],op:kind===1?short(name):op}
     cache.set(name,entry)
   }
   if(!entry)return false

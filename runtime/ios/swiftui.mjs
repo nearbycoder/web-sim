@@ -17,7 +17,7 @@ function sameBytes(a, b) {
 }
 function cloneElement(node, origStart, origEnd, baseAction, map) {
   const out = { ...node }
-  map.set(node, out)
+  if (map) map.set(node, out)
   if (out.action > origStart && out.action <= origEnd) out.action = baseAction + (out.action - origStart)
   if (node.children) out.children = node.children.map(c => cloneElement(c, origStart, origEnd, baseAction, map))
   if (node.menu) out.menu = node.menu.map(c => cloneElement(c, origStart, origEnd, baseAction, map))
@@ -31,6 +31,7 @@ function snapshotChild(c) {
     'leading','placement','label','menu','navigationKey','navigationDepth','inlineAppearance','presenter','direct']) {
     if (c[k] !== undefined) out[k] = c[k]
   }
+  if (c.environmentValues) out.environmentValues = new Map(c.environmentValues)
   return out
 }
 
@@ -40,6 +41,7 @@ export class SwiftUI extends Sheets {
   #pureMemoCount = 0
   #subtreeMemoCount = 0
   #obsGen = new Map()
+  #envFieldsByValue = new Map()
   _mutationGen = 0
   #bodyFlags = null
   #lastRecordedSubtree = null
@@ -52,6 +54,7 @@ export class SwiftUI extends Sheets {
     this.clearBuffer=new Uint8Array(65536)
     this.windows=[]
     this.states=new Map()
+    this._slotGen=new Map()
     this.tree=[]
     this.views=[]
     this.environment=new Map()
@@ -60,12 +63,46 @@ export class SwiftUI extends Sheets {
     this.appearanceLayouts=new Map()
   }
   bumpMutation() { this._mutationGen = (this._mutationGen | 0) + 1 }
+  noteStateMutation(id) {
+    if (id !== undefined && this._slotGen) this._slotGen.set(id, (this._slotGen.get(id) || 0) + 1)
+    else this.bumpMutation()
+  }
+  notePrefMutation(key) {
+    if (key !== undefined && this._slotGen) this._slotGen.set('pref:' + key, (this._slotGen.get('pref:' + key) || 0) + 1)
+    else this.bumpMutation()
+  }
   noteObservationMutation(reg) {
     if (reg) this.#obsGen.set(reg, (this.#obsGen.get(reg) || 0) + 1)
+    else this.bumpMutation()
+  }
+  noteStateRead(id) {
+    if (this.#bodyFlags) {
+      this.#bodyFlags.dynamic = true
+      ;(this.#bodyFlags.states ??= new Set()).add(id)
+    }
+  }
+  notePrefRead(key) {
+    if (this.#bodyFlags) {
+      this.#bodyFlags.dynamic = true
+      ;(this.#bodyFlags.states ??= new Set()).add('pref:' + key)
+    }
+  }
+  noteNewState() {
+    if (this.#bodyFlags) {
+      this.#bodyFlags.dynamic = true
+      this.#bodyFlags.newState = true
+    }
+  }
+  noteDarkRead() {
+    if (this.#bodyFlags) this.#bodyFlags.readsDark = true
+  }
+  noteBodyTracked() {
+    if (this.#bodyFlags) this.#bodyFlags.dynamic = true
   }
   noteBodyDynamic(isTime = false) {
     if (this.#bodyFlags) {
       this.#bodyFlags.dynamic = true
+      this.#bodyFlags.opaque = true
       if (isTime) this.#bodyFlags.time = true
     }
   }
@@ -74,6 +111,7 @@ export class SwiftUI extends Sheets {
     this.#subtreeMemo.clear()
     this.#pureMemoCount = 0
     this.#subtreeMemoCount = 0
+    this.#envFieldsByValue.clear()
     this.#zeroOutput = 0
   }
   collectHeap(force = false) {
@@ -87,19 +125,31 @@ export class SwiftUI extends Sheets {
     if (this.environment.size) {
       for (const [k, v] of this.environment) env += ',' + k + '=' + v
     }
-    return `${d.width||393},${d.height||852},${d.top||59},${d.bottom||34},${d.left||0},${d.right||0}|${+!!o.dark}|${+!!o.background}|${+!!o.tablet}|${+!!o.reduceMotion}|${o.locale||''}|${this.sheets.length}|${this.movingPicker?1:0}${env}`
+    return `${d.width||393},${d.height||852},${d.top||59},${d.bottom||34},${d.left||0},${d.right||0}|${+!!o.background}|${+!!o.tablet}|${+!!o.reduceMotion}|${o.fontScale||1}|${o.locale||''}|${this.sheets.length}|${this.movingPicker?1:0}${env}`
   }
   #replayMemo(entry, view, page) {
     if (entry.observed.length) view.observed = new Set(entry.observed)
     else view.observed?.clear()
+    if (this.#bodyFlags) {
+      if (entry.readsDark) this.#bodyFlags.readsDark = true
+      if (entry.opaque) { this.#bodyFlags.dynamic = true; this.#bodyFlags.opaque = true }
+      if (entry.stateSnap?.length) {
+        this.#bodyFlags.dynamic = true
+        const set = this.#bodyFlags.states ??= new Set()
+        for (let i = 0; i < entry.stateSnap.length; i++) set.add(entry.stateSnap[i][0])
+      }
+      if (entry.pinView) this.#bodyFlags.newState = true
+    }
     if (entry.taskSlot !== undefined) view.taskSlot = entry.taskSlot
     if (entry.disappear && !view.disappear) view.disappear = entry.disappear
     for (const [k, v] of entry.pageProps) page[k] = v
     const baseAction = this.actions.size
     for (let i = 0; i < entry.actions.length; i++) {
-      this.actions.set(baseAction + i + 1, { ...entry.actions[i] })
+      const copy = { ...entry.actions[i] }
+      if (copy.owner === entry.origViewIndex) copy.owner = this.activeView
+      this.actions.set(baseAction + i + 1, copy)
     }
-    const elemMap = new Map()
+    const elemMap = entry.hasChildLabel ? new Map() : null
     for (const el of entry.elements) {
       page.elements.push(cloneElement(el, entry.origActionStart, entry.origActionEnd, baseAction, elemMap))
     }
@@ -110,8 +160,9 @@ export class SwiftUI extends Sheets {
     }
     for (const c of entry.children) {
       const child = { ...c }
+      if (c.environmentValues) child.environmentValues = new Map(c.environmentValues)
       if (child.parent !== undefined) child.parent = this.activeView
-      if (c.label) child.label = elemMap.get(c.label) ?? c.label
+      if (c.label) child.label = elemMap?.get(c.label) ?? c.label
       if (c.menu) child.menu = c.menu.map(el => cloneElement(el, entry.origActionStart, entry.origActionEnd, baseAction, elemMap))
       this.views.push(child)
     }
@@ -139,7 +190,12 @@ export class SwiftUI extends Sheets {
     return viewCall(this,views.capture_result,meta,source,child?ref.parts[child]?.ref??0:0)
   }
   inject(item) {
+    if (item.value && !item.environmentFields) {
+      const saved = this.#envFieldsByValue.get(item.value)
+      if (saved) item.environmentFields = saved
+    }
     viewCall({guest:this,item,fields:this.fields(item.type)},views.mount_properties)
+    if (item.value && item.environmentFields) this.#envFieldsByValue.set(item.value, item.environmentFields)
   }
   optionalStorage(meta) {
     const ref=this.typesByAddress.get(meta)?.typeref
@@ -182,7 +238,7 @@ export class SwiftUI extends Sheets {
     const canMemo = !this.splitLayout && !this.readingEnvironment && !this.menu && !this.uiKit &&
       !this.options.element && !this.options.style && !this.options.objc && !this.options.trace && !this.options.block &&
       !view.inlineAppearance
-    let size = 0, bytes = null, hash = 0, envKey = '', ctxKey = ''
+    let size = 0, bytes = null, hash = 0, envKey = '', ctxKey = '', dark = +!!this.options.dark
     if (canMemo && view.value && view.meta) {
       size = this.sizeOf(view.meta)
       if (size > 0 && size <= 8192) {
@@ -191,30 +247,40 @@ export class SwiftUI extends Sheets {
         envKey = this.#envKey()
         ctxKey = `${view.meta}:${view.body}:${page.type}:${view.column||''}:${view.columnWidth??''}:${view.proposedWidth??''}:${view.leading||''}:${view.placement||''}:${view.navigationDepth||0}:${view.route||0}:${view.navigationKey||''}`
         const needsAppear = !view.appeared && this.appearanceLayouts.has(view.meta)
+        const baseKey = ctxKey + '|' + hash
         if (!needsAppear) {
-          const pureKey = ctxKey + '|' + hash
-          const pureList = this.#pureMemo.get(pureKey)
+          const pureList = this.#pureMemo.get(baseKey)
           if (pureList) {
             for (let i = 0; i < pureList.length; i++) {
               const e = pureList[i]
-              if (e.envKey === envKey && sameBytes(e.bytes, bytes)) return this.#replayMemo(e, view, page)
+              if (e.envKey === envKey && (!e.readsDark || e.dark === dark) && sameBytes(e.bytes, bytes)) {
+                return this.#replayMemo(e, view, page)
+              }
             }
           }
         }
-        const subKey = ctxKey + '|' + this.activeView + '|' + hash
-        const subList = this.#subtreeMemo.get(subKey)
+        const subList = this.#subtreeMemo.get(baseKey)
         if (subList) {
           for (let i = 0; i < subList.length; i++) {
             const e = subList[i]
-            if (e.envKey !== envKey || e.mutationGen !== this._mutationGen) continue
+            if (e.envKey !== envKey) continue
+            if (e.readsDark && e.dark !== dark) continue
+            if (e.pinView && e.origViewIndex !== this.activeView) continue
+            if (e.opaque && e.mutationGen !== this._mutationGen) continue
             if (needsAppear && !e.verifiedNoAppear) continue
             if (e.hadAppear && !view.appeared) continue
             if (!sameBytes(e.bytes, bytes)) continue
-            let obsOk = true
-            for (const [reg, gen] of e.obsSnap) {
-              if ((this.#obsGen.get(reg) || 0) !== gen) { obsOk = false; break }
+            let depsOk = true
+            for (let j = 0; j < e.stateSnap.length; j++) {
+              const pair = e.stateSnap[j]
+              if ((this._slotGen.get(pair[0]) || 0) !== pair[1]) { depsOk = false; break }
             }
-            if (!obsOk) continue
+            if (!depsOk) continue
+            for (let j = 0; j < e.obsSnap.length; j++) {
+              const pair = e.obsSnap[j]
+              if ((this.#obsGen.get(pair[0]) || 0) !== pair[1]) { depsOk = false; break }
+            }
+            if (!depsOk) continue
             if (e.navAfter) {
               if (this.navigation) continue
               if (Number(this.word(e.navAfter.array + 16)) !== e.navCount) continue
@@ -236,7 +302,7 @@ export class SwiftUI extends Sheets {
     const workBefore = this.workQueue.length
     const pageKeysBefore = new Set(Object.keys(page))
     const parentFlags = this.#bodyFlags
-    const flags = { dynamic: false, time: false }
+    const flags = { dynamic: false, opaque: false, time: false, newState: false, readsDark: false, states: null }
     this.#bodyFlags = flags
     view.observed?.clear()
     let output
@@ -246,7 +312,14 @@ export class SwiftUI extends Sheets {
       this.#bodyFlags = parentFlags
       if (parentFlags) {
         if (flags.dynamic) parentFlags.dynamic = true
+        if (flags.opaque) parentFlags.opaque = true
         if (flags.time) parentFlags.time = true
+        if (flags.newState) parentFlags.newState = true
+        if (flags.readsDark) parentFlags.readsDark = true
+        if (flags.states) {
+          const ps = parentFlags.states ??= new Set()
+          for (const s of flags.states) ps.add(s)
+        }
       }
     }
     if (bytes && !flags.time && !view.columnEnd && !this.splitLayout && !this.readingEnvironment && !this.uiKit &&
@@ -267,45 +340,85 @@ export class SwiftUI extends Sheets {
       const modifiers = []
       for (let i = modStart; i < modEnd; i++) modifiers.push({ ...this.modifiers[i] })
       const children = []
+      let hasChildLabel = false
       for (let i = childStart; i < childEnd; i++) {
         const c = snapshotChild(this.views[i])
-        if (c.label) c.label = elemMap.get(c.label) ?? c.label
+        if (c.label) { c.label = elemMap.get(c.label) ?? c.label; hasChildLabel = true }
         if (c.menu) c.menu = c.menu.map(el => cloneElement(el, actionStart, actionEnd, actionStart, elemMap))
         children.push(c)
+      }
+      // Scan 8-byte words of view.value for embedded @State/@Binding slot IDs,
+      // because native ARM64 stubs for LazyState/Binding getters bypass JS traps.
+      if (this.states.size && bytes.length >= 8) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        const n = bytes.length - 7
+        for (let off = 0; off < n; off += 8) {
+          const lo = dv.getUint32(off, true), hi = dv.getUint32(off + 4, true)
+          if (hi < 0x200000) {
+            const addr = hi * 4294967296 + lo
+            if (addr && this.states.has(addr)) {
+              flags.dynamic = true
+              ;(flags.states ??= new Set()).add(addr)
+            }
+          }
+        }
       }
       const observed = view.observed ? [...view.observed] : []
       const hasAppearLayout = this.appearanceLayouts.has(view.meta)
       const isPure = !flags.dynamic && observed.length === 0 && actions.length === 0 && modifiers.length === 0 &&
         !view.changes?.size && !view.pendingChanges?.length && !view.appeared && !view.disappear &&
         !hasAppearLayout && this.navigation === navBefore
+      const baseKey = ctxKey + '|' + hash
       if (isPure) {
-        if (this.#pureMemoCount >= 256) { this.#pureMemo.clear(); this.#pureMemoCount = 0 }
-        const pureKey = ctxKey + '|' + hash
+        if (this.#pureMemoCount >= 512) { this.#pureMemo.clear(); this.#pureMemoCount = 0 }
         const entry = {
-          envKey, bytes, observed, pageProps, elements, actions, modifiers, children,
-          origActionStart: actionStart, origActionEnd: actionEnd, origViewIndex: this.activeView,
+          envKey, dark, readsDark: flags.readsDark, bytes, observed, pageProps, elements, actions, modifiers, children,
+          hasChildLabel, origActionStart: actionStart, origActionEnd: actionEnd, origViewIndex: this.activeView,
           taskSlot: undefined, disappear: undefined, navAfter: null, navCount: 0,
+          opaque: false, stateSnap: null, pinView: false,
         }
-        let list = this.#pureMemo.get(pureKey)
-        if (!list) this.#pureMemo.set(pureKey, list = [])
+        let list = this.#pureMemo.get(baseKey)
+        if (!list) this.#pureMemo.set(baseKey, list = [])
         list.push(entry)
         this.#pureMemoCount++
       } else {
-        if (this.#subtreeMemoCount >= 96) { this.#subtreeMemo.clear(); this.#subtreeMemoCount = 0 }
-        const subKey = ctxKey + '|' + this.activeView + '|' + hash
-        const obsSnap = new Map()
-        for (const reg of observed) obsSnap.set(reg, this.#obsGen.get(reg) || 0)
+        if (this.#subtreeMemoCount >= 512) { this.#subtreeMemo.clear(); this.#subtreeMemoCount = 0 }
+        const obsSnap = []
+        for (let i = 0; i < observed.length; i++) obsSnap.push([observed[i], this.#obsGen.get(observed[i]) || 0])
+        const stateSnap = []
+        if (flags.states) {
+          for (const slot of flags.states) stateSnap.push([slot, this._slotGen.get(slot) || 0])
+        }
         const navChanged = this.navigation !== navBefore && this.navigation
+        const pinView = flags.newState || view.taskSlot !== undefined || !!navChanged ||
+          !!view.changes?.size || !!view.pendingChanges?.length || !!view.appeared || !!view.disappear
         const entry = {
-          envKey, bytes, mutationGen: this._mutationGen, observed, obsSnap,
+          envKey, dark, readsDark: flags.readsDark, bytes,
+          opaque: flags.opaque, mutationGen: this._mutationGen,
+          observed, obsSnap, stateSnap, pinView, hasChildLabel,
           hadAppear: !!view.appeared, verifiedNoAppear: false, disappear: view.disappear, taskSlot: view.taskSlot,
           pageProps, elements, actions, modifiers, children,
           origActionStart: actionStart, origActionEnd: actionEnd, origViewIndex: this.activeView,
           navAfter: navChanged ? { ...this.navigation } : null,
           navCount: navChanged ? Number(this.word(this.navigation.array + 16)) : 0,
         }
-        this.#subtreeMemo.set(subKey, [entry])
-        this.#subtreeMemoCount++
+        let list = this.#subtreeMemo.get(baseKey)
+        if (!list) {
+          this.#subtreeMemo.set(baseKey, [entry])
+          this.#subtreeMemoCount++
+        } else {
+          let replaced = false
+          for (let i = 0; i < list.length; i++) {
+            if (list[i].origViewIndex === this.activeView && list[i].dark === dark && list[i].envKey === envKey) {
+              list[i] = entry; replaced = true; break
+            }
+          }
+          if (!replaced) {
+            if (list.length >= 8) list.shift()
+            else this.#subtreeMemoCount++
+            list.push(entry)
+          }
+        }
         this.#lastRecordedSubtree = { view, entry }
       }
     }
@@ -335,7 +448,7 @@ export class SwiftUI extends Sheets {
   sameScalarState(state,source,size) {
     const type=this.typesByAddress.get(state.type)
     const same=viewCall(this,views.same_scalar_value,type?.name||'',type?.desc,state.value,source,size)
-    if(!same)this.bumpMutation()
+    if(!same)this.noteStateMutation(state.id)
     return same
   }
 }

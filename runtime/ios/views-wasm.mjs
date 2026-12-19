@@ -182,7 +182,11 @@ export const views=makeViews({
     finally {guest.measuringWidth=previous}
   },
   follow_url:ref=>guest.options.openURL?.(guest.property(ref)),
-  property_ref:ref=>pin(guest.property(ref)),
+  property_ref:ref=>{
+    const rec=guest.objects?.get(ref)
+    if(rec&&Object.getOwnPropertyDescriptor(rec,'value')?.get)guest.noteDarkRead?.()
+    return pin(rec?rec.value:guest.property(ref))
+  },
   type_record:meta=>pin(guest.typeAt(meta)),
   capture_geometry:(meta,source)=>guest.captureGeometry(meta,source),
   collection_rows:(meta,shift)=>{
@@ -216,8 +220,10 @@ export const views=makeViews({
     const source=guest.objects.get(ref)
     const desc=source&&Object.getOwnPropertyDescriptor(source,'value')
     if(desc?.get) {
+      guest.noteDarkRead?.()
       const a=opacity?guest.double(0):null
       const resolve=()=>{
+        guest.noteDarkRead?.()
         const base=source.value||'primary'
         return a!==null?base.replace(/,[\d.]+\)$/,','+a+')'):base
       }
@@ -259,9 +265,18 @@ export const views=makeViews({
     return view.meta+(view.type.offsets??0)
   },
   invalidate:i=>guest.invalidateView(i),
+  invalidate_state:(i,id)=>guest.invalidateState?guest.invalidateState(i,id):guest.invalidateView(i),
+  invalidate_pref:i=>guest.invalidatePref?guest.invalidatePref(refs[i]):guest.invalidateView(0),
+  note_state_read:id=>guest.noteStateRead?.(id),
+  note_new_state:()=>guest.noteNewState?.(),
+  note_dark_read:()=>guest.noteDarkRead?.(),
+  note_pref_read:i=>guest.notePrefRead?.(refs[i]),
+  note_body_opaque:()=>guest.noteBodyDynamic?.(false),
+  note_mutation:()=>guest.bumpMutation?.(),
   inline_appearance:(meta,source,single)=>guest.captureAppearances(meta,source,single),
   scene_geometry:insets=>{
-    guest.noteBodyDynamic?.()
+    if(guest.measuringWidth!==undefined)guest.noteBodyDynamic?.()
+    else guest.noteBodyTracked?.()
     const {width=393,height=852,top=59,bottom=34,left=0,right=0}=guest.options.display||{}
     const values=insets?[top,left,bottom,right]:
       [guest.measuringWidth??guest.building?.proposedWidth??(width-left-right),height-top-bottom]
@@ -366,19 +381,27 @@ export function splitWidths(layout,room,compose=false) {
 // Resolve each imported name once and share its decoded operation across
 // every SwiftUI superclass. A nested builder always gets its own page scope.
 function opFlags(op) {
-  let dynamic = false, mutates = false
-  if (op >= 512 && op < 768) {
+  let opaque = false, tracked = false, mutates = false
+  if (op === 299) {
+    opaque = true
+  } else if (op >= 512 && op < 768) {
     const f = op - 512
-    if ((f >= 1 && f <= 27) || f === 37 || f === 39 || f === 42 || f === 43 || f === 68) dynamic = true
-    if (f === 5 || f === 6 || f === 19) mutates = true
-  } else if ((op >= 768 && op < 1024) || (op >= 1536 && op < 2048)) {
-    dynamic = true
+    if (f === 8 || f === 9 || f === 11 || f === 13 || f === 16 || f === 20 || f === 21 || f === 22 || f === 27) {
+      tracked = true
+    } else if ((f >= 10 && f <= 17) || (f >= 23 && f <= 26) || f === 68) {
+      opaque = true
+    }
+  } else if (op >= 768 && op < 1024) {
+    const m = op - 768
+    if (m === 22 || m === 23 || m >= 33) opaque = true
+  } else if (op >= 1536 && op < 2048) {
+    opaque = true
   } else if (op >= 1024 && op < 1280) {
     const r = op - 1024
-    if (r === 2 || r === 3 || r === 4 || r === 5 || r === 7) dynamic = true
+    if (r === 2 || r === 3 || r === 4 || r === 5 || r === 7) opaque = true
     if (r === 7) mutates = true
   }
-  return { dynamic, mutates }
+  return { opaque, tracked, mutates }
 }
 export function applyView(vm,name) {
   const cache=vm.viewOperations??=new Map()
@@ -398,7 +421,8 @@ export function applyView(vm,name) {
     entry.invoke(vm,entry.op)
     return true
   }
-  if(entry.dynamic)vm.noteBodyDynamic?.()
+  if(entry.opaque)vm.noteBodyDynamic?.()
+  else if(entry.tracked)vm.noteBodyTracked?.()
   if(entry.mutates)vm.bumpMutation?.()
   const scope={guest:vm,name:entry.name,type:entry.type,value:entry.value}
   try {return viewCall(scope,views.dispatch_view,entry.op)}

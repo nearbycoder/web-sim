@@ -13,20 +13,69 @@ import { recordScope } from './oil.mjs'
 import { hex } from './image.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const unicode={Uppercase:/^\p{Uppercase}/u,L:/^\p{L}/u,N:/^\p{N}/u}
+const strBuf = new Uint8Array(16)
+const strView = new DataView(strBuf.buffer)
+const nonSimpleText = /[^\x00-\x7f]|\r\n/
+
+function graphemeTable(g, cache, s) {
+  let t = cache.get(s)
+  if (t !== undefined) return t
+  if (!nonSimpleText.test(s)) {
+    t = { simple: true, s, len: s.length }
+  } else {
+    g.segmenter ??= new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    const chars = []
+    const offsets = [0]
+    let pos = 0
+    for (const part of g.segmenter.segment(s)) {
+      const ch = part.segment
+      chars.push(ch)
+      for (let j = 0; j < ch.length; j++) {
+        const c = ch.charCodeAt(j)
+        if (c < 128) pos += 1
+        else if (c < 2048) pos += 2
+        else if (c >= 0xd800 && c <= 0xdbff) {
+          const next = ch.charCodeAt(j + 1)
+          pos += (next >= 0xdc00 && next <= 0xdfff) ? 2 : 3
+        } else if (c >= 0xdc00 && c <= 0xdfff && j > 0) {
+          const prev = ch.charCodeAt(j - 1)
+          pos += (prev >= 0xd800 && prev <= 0xdbff) ? 2 : 3
+        } else pos += 3
+      }
+      offsets.push(pos)
+    }
+    t = { simple: false, s, chars, offsets, len: chars.length }
+  }
+  if (cache.size >= 32) cache.clear()
+  cache.set(s, t)
+  return t
+}
+function graphemeIndex(t, raw) {
+  const off = Number(raw >> 16n)
+  if (t.simple) return off
+  const b = t.offsets
+  let lo = 0, hi = b.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (b[mid] < off) lo = mid + 1
+    else hi = mid
+  }
+  return lo < b.length && b[lo] === off ? lo : -1
+}
 
 function foundationRuntime(g) {
   const {refs,pin,get,host,invoke}=recordScope(()=>g)
   const oil=makeFoundation({
     ...host,
     cookie_message:(obj,name,s)=>cookieMessage(g,name,s,g.objects.get(obj)?.value,i=>g.objects.get(g.x(i))?.value)!==false,
-    graphics_message:(obj,name,s,color)=>graphicsMessage(g,name,obj,s,g.objects.get(obj)?.value,color)!==false,
-    interface_style:traits.interface_style,
+    graphics_message:(obj,name,s,color)=>{g.noteDarkRead?.();return graphicsMessage(g,name,obj,s,g.objects.get(obj)?.value,color)!==false},
+    interface_style:dark=>{g.noteDarkRead?.();return traits.interface_style(dark)},
     bind_name:(i,p)=>oil.bind_symbol(get(i),p),virtual_message:superclass=>g.message(superclass),
     result_pair:(a,b)=>g.ret(a,b),
     set_dynamic_color:(p,light,dark)=>{
       const record=g.objects.get(p),lightCss=get(light),darkCss=get(dark)
       if(lightCss===darkCss)record.value=lightCss
-      else Object.defineProperty(record,'value',{configurable:true,enumerable:true,get:()=>g.options.dark?darkCss:lightCss})
+      else Object.defineProperty(record,'value',{configurable:true,enumerable:true,get:()=>{g.noteDarkRead?.();return g.options.dark?darkCss:lightCss}})
     },
     uptime_ms:()=>pin(performance.now()),
     real_le:(a,b)=>get(a)<=get(b),real_max:(a,b)=>pin(Math.max(get(a),get(b))),
@@ -114,8 +163,59 @@ function foundationRuntime(g) {
   })
   oil.run=(name,...args)=>invoke(oil[name],args,false,true)
   oil.value=(name,...args)=>invoke(oil[name],args,true,true)
+  const strCache=new Map()
+  const fastCharAt=(base)=>{
+    const s=g.str(base),t=graphemeTable(g,strCache,s)
+    const i=graphemeIndex(t,g.reg(0))
+    if(i<0||i>=t.len){g.ret(0n,0n);return true}
+    if(t.simple){g.ret(BigInt(s.charCodeAt(i)),0xe100000000000000n);return true}
+    g.ret(...g.pair(t.chars[i]));return true
+  }
+  const fastIndexAfter=(base)=>{
+    const s=g.str(base),t=graphemeTable(g,strCache,s)
+    const i=graphemeIndex(t,g.reg(0))
+    const next=i<0?t.len+1:i+1
+    if(next>t.len){g.ret(0n,1n);return true}
+    const off=t.simple?next:t.offsets[next]
+    g.ret((BigInt(off)<<16n)|(next===0?15n:7n),0n);return true
+  }
+  const fastFoundation=new Map([
+    ['_$s10Foundation11JSONDecoderC6decode_4fromxxm_AA4DataVtKSeRzlFTj',()=>{
+      let parsed
+      try{parsed=JSON.parse(decoder.decode(g.data(g.reg(1),g.reg(2))))}
+      catch{g.decodingError();return true}
+      g.decode(parsed,g.x(0),g.x(4),g.x(8),!!g.objects.get(g.x(20))?.snake)
+      return true
+    }],
+    ['_$ss7DecoderP9container7keyedBys22KeyedDecodingContainerVyqd__Gqd__m_tKs9CodingKeyRd__lFTj',()=>{
+      const dec=g.objects.get(g.ptr(g.x(20)))?.value
+      g.decodingContainer(dec?.input,!!dec?.snake,g.x(0))
+      return true
+    }],
+    ['_$sSe4fromxs7Decoder_p_tKcfCTj',()=>{
+      const dec=g.objects.get(g.ptr(g.x(0)))?.value
+      g.decode(dec?.input,g.x(1),g.x(2),g.x(8),!!dec?.snake)
+      return true
+    }],
+    ['_$sSSySJSS5IndexVcig',()=>fastCharAt(1)],
+    ['_$sSsySJSS5IndexVcig',()=>fastCharAt(3)],
+    ['_$sSS5index5afterSS5IndexVAD_tF',()=>fastIndexAfter(1)],
+    ['_$sSs5index5afterSS5IndexVAD_tF',()=>fastIndexAfter(3)],
+    ['_$sSS5countSivg',()=>{g.ret(graphemeTable(g,strCache,g.str(0)).len);return true}],
+    ['_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ',()=>{
+      const val=g.objects.get(g.x(0))?.value
+      g.ret(...g.pair(val||''))
+      return true
+    }],
+    ['_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF',()=>{
+      g.ret(g.object('NSString',g.str(0)))
+      return true
+    }],
+  ])
   const bindings=new Map()
   oil.dispatch=name=>{
+    const fast=fastFoundation.get(name)
+    if(fast)return fast()
     let status=bindings.get(name)
     if(status===undefined) {
       status=oil.run('foundation_import',name)
@@ -140,21 +240,88 @@ export class Foundation extends Clipboard {
     this.foundation.run('prepare_foundation')
   }
   swiftString(a,b) {
-    const oil=this.foundation,n=oil.unpack_string(a,b)
-    if(n<16)return decoder.decode(oil.bytes.subarray(2880,2880+n))
-    if(n!==16)throw new Error('Unsupported Swift string storage '+hex(BigInt(b)))
-    const ptr=Number(oil.cells[361]),object=this.objects.get(ptr)
-    return object?.name==='NSString'?object.value:this.string(ptr+32,Number(oil.cells[360]))
+    const lo=typeof a==='bigint'?a:BigInt(a),hi=typeof b==='bigint'?b:BigInt(b)
+    if((lo|hi)===0n)return ''
+    const tag=Number((hi>>56n)&0xffn)
+    if((tag&0xa0)===0xa0) {
+      const n=tag&0xf
+      if(n===0)return ''
+      strView.setBigUint64(0,lo,true)
+      strView.setBigUint64(8,hi,true)
+      if(tag&0x40) {
+        let ascii=true,out=''
+        for(let i=0;i<n;i++) {
+          const c=strBuf[i]
+          if(c>=128){ascii=false;break}
+          out+=String.fromCharCode(c)
+        }
+        if(ascii)return out
+      }
+      return decoder.decode(strBuf.subarray(0,n))
+    }
+    const len=Number(lo&0xffffffffffffn),ptr=Number(hi&0xffffffffffffn)
+    if(len>1048576||!ptr)throw new Error('Unsupported Swift string storage '+hex(hi))
+    const object=this.objects.get(ptr)
+    return object?.name==='NSString'?object.value:this.string(ptr+32,len)
   }
   str(i=0) {return this.swiftString(this.reg(i),this.reg(i+1))}
   strAt(p) {return this.swiftString(this.word(p),this.word(p+8))}
   stringProtocol(p,type) {return this.foundation.value('string_protocol',p,type)}
   pair(s) {
     if(s==null)return [0n,0n]
-    const value=String(s),data=encoder.encode(value),oil=this.foundation
-    if(data.length<=15)oil.pack_short(data)
-    else oil.run('pack_large',data,value.length)
+    const value=String(s),len=value.length
+    if(len<=15) {
+      let ascii=true
+      for(let i=0;i<len;i++) {
+        const c=value.charCodeAt(i)
+        if(c>=128){ascii=false;break}
+        strBuf[i]=c
+      }
+      if(ascii) {
+        for(let i=len;i<15;i++)strBuf[i]=0
+        strBuf[15]=224|len
+        return [strView.getBigUint64(0,true),strView.getBigUint64(8,true)]
+      }
+    }
+    const data=encoder.encode(value)
+    if(data.length<=15) {
+      strBuf.fill(0)
+      strBuf.set(data,0)
+      strBuf[15]=160|data.length
+      return [strView.getBigUint64(0,true),strView.getBigUint64(8,true)]
+    }
+    const oil=this.foundation
+    oil.run('pack_large',data,len)
     return [oil.cells[360],oil.cells[361]]
+  }
+  retPair(s) {
+    if(s==null){this.ret(0n,0n);return}
+    const value=String(s),len=value.length
+    if(len<=15) {
+      let ascii=true
+      for(let i=0;i<len;i++) {
+        const c=value.charCodeAt(i)
+        if(c>=128){ascii=false;break}
+        strBuf[i]=c
+      }
+      if(ascii) {
+        for(let i=len;i<15;i++)strBuf[i]=0
+        strBuf[15]=224|len
+        this.ret(strView.getBigUint64(0,true),strView.getBigUint64(8,true))
+        return
+      }
+    }
+    const data=encoder.encode(value)
+    if(data.length<=15) {
+      strBuf.fill(0)
+      strBuf.set(data,0)
+      strBuf[15]=160|data.length
+      this.ret(strView.getBigUint64(0,true),strView.getBigUint64(8,true))
+      return
+    }
+    const oil=this.foundation
+    oil.run('pack_large',data,len)
+    this.ret(oil.cells[360],oil.cells[361])
   }
   stringIndices(s) {
     const t=this.foundation.value('string_indices',{s})
@@ -165,17 +332,83 @@ export class Foundation extends Clipboard {
     t.at??=i=>BigInt(this.foundation.run('grapheme_at',t,i))
     return t
   }
-  object(name,value,cls=0) {return this.foundation.run('store_object',{name,value},cls)}
-  sharedObject(name,value) {return this.foundation.run('shared_record',{name,value})}
-  objName(addr) {return this.foundation.value('object_name',addr)}
+  object(name,value,cls=0) {
+    const addr=this.alloc(256)
+    const isa=cls||this.symbol('_OBJC_CLASS_$_'+name)
+    this.put(addr,isa,3)
+    this.objects.set(addr,{name,value})
+    return addr
+  }
+  sharedObject(name,value) {
+    const existing=this.shared.get(name)
+    if(existing!==undefined)return existing
+    const addr=this.object(name,value)
+    this.shared.set(name,addr)
+    return addr
+  }
+  objName(addr) {
+    const obj=this.objects.get(addr)
+    if(obj?.name)return obj.name
+    const sym=this.names.get(addr)
+    if(sym) {
+      if(sym.startsWith('_OBJC_CLASS_$_'))return sym.slice(14)
+      if(sym.startsWith('_OBJC_METACLASS_$_'))return sym.slice(18)
+      return sym
+    }
+    const type=this.typesByAddress.get(addr)
+    if(type?.name)return type.name
+    if(!addr)return 'nil'
+    return this.foundation.value('object_name',addr)
+  }
   message(superclass=false,obj=superclass?this.ptr(this.x(0)):this.x(0),selector=this.string(this.x(1))) {
     const name=this.objName(obj)
-    if(name!=='UIFontMetrics'&&name!=='UIFont'&&name!=='UIFontDescriptor') {
-      this.noteBodyDynamic?.(name==='NSDate'||name==='NSCalendar'||name==='NSDateFormatter'||name==='NSRelativeDateTimeFormatter')
+    if(name==='NSCache') {
+      if(selector==='objectForKey:') {
+        const keyObj=this.objects.get(this.x(2))?.value??this.x(2)
+        this.noteStateRead?.('cache:'+obj)
+        this.noteStateRead?.('cache:'+obj+':'+keyObj)
+      } else if(selector==='setObject:forKey:'||selector==='setObject:forKey:cost:'||selector==='removeObjectForKey:') {
+        const regIdx=selector==='removeObjectForKey:'?2:3
+        const keyObj=this.objects.get(this.x(regIdx))?.value??this.x(regIdx)
+        this.noteStateMutation?.('cache:'+obj+':'+keyObj)
+        const cache=this.objects.get(obj)
+        if(cache&&(cache.limit||cache.maxCost))this.noteStateMutation?.('cache:'+obj)
+      } else if(selector==='removeAllObjects'||selector==='setCountLimit:'||selector==='setTotalCostLimit:') {
+        this.noteStateMutation?.('cache:'+obj)
+      }
+    } else if(name==='NSDate'||name==='NSCalendar'||name==='NSDateFormatter'||name==='NSRelativeDateTimeFormatter') {
+      this.noteBodyDynamic?.(true)
+    } else if(name==='UIColor'||name==='UITraitCollection') {
+      this.noteDarkRead?.()
+    } else if(name!=='UIFontMetrics'&&name!=='UIFont'&&name!=='UIFontDescriptor'&&
+        name!=='NSString'&&name!=='NSCharacterSet'&&name!=='NSParagraphStyle'&&
+        name!=='NSNumber'&&name!=='NSValue'&&name!=='NSNull'&&
+        name!=='NSURL'&&name!=='NSRegularExpression'&&name!=='NSLock') {
+      this.noteBodyDynamic?.(false)
     }
     const key=name+'.'+selector
     if(this.options.objc)this.options.objc(key,this)
     this.objcCalls.add(key)
+    if(!obj){this.ret(0n,0n);return}
+    if((selector==='lock'||selector==='unlock'||selector==='release'||selector==='dealloc')&&name!=='UIPasteboard')return
+    if(name==='NSJSONSerialization') {
+      if(selector==='dataWithJSONObject:options:error:') {
+        this.ret(this.object('NSData',encoder.encode(JSON.stringify(this.objects.get(this.x(2))?.value))))
+        return
+      }
+      if(selector==='JSONObjectWithData:options:error:') {
+        let json
+        try{json=JSON.parse(decoder.decode(this.objects.get(this.x(2))?.value))}catch{json=undefined}
+        if(json!==undefined) {
+          this.ret(this.object(Array.isArray(json)?'NSArray':'NSDictionary',json))
+        } else {
+          const errOut=this.x(4)
+          if(errOut)this.put(errOut,this.object('NSError',{code:3840}))
+          this.ret(0)
+        }
+        return
+      }
+    }
     if(!this.foundation.run('objc_message',obj,name,selector))throw new Error('Unsupported Objective-C message '+key)
   }
   resume(waiter,registers={}) {
@@ -206,9 +439,22 @@ export class Foundation extends Clipboard {
     return this.oil.hash(seed,value)
   }
   invalidateView(owner=0) {this.bumpMutation?.();this.foundation.run('mark_dirty',owner)}
+  invalidateState(owner=0,id) {
+    if(!this.foundation)return this.invalidateView(owner)
+    if(id!==undefined)this.noteStateMutation?.(id)
+    else this.bumpMutation?.()
+    this.foundation.run('mark_dirty',owner)
+  }
+  invalidatePref(key) {
+    if(!this.foundation)return this.invalidateView(0)
+    if(key!==undefined)this.notePrefMutation?.(key)
+    else this.bumpMutation?.()
+    this.foundation.run('mark_dirty',0)
+  }
   invalidateObservation() {
     const reg=this.x(20)?this.ptr(this.x(20)):0
-    this.noteObservationMutation?.(reg)
+    if(reg)this.noteObservationMutation?.(reg)
+    else this.bumpMutation?.()
     this.foundation.run('mark_dirty',this.foundation.run('observed_owner'))
   }
   dispatch(name) {

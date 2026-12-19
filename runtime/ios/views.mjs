@@ -38,14 +38,18 @@ export class Views extends Pickers {
     super.observeCopy(meta,source,target,take,entry)
   }
   setBinding(id,p,size) {
-    this.bumpMutation()
     viewCall(this,views.write_binding,id,p,size)
   }
   input(id,text) {return this.sendControl(id,true,text)}
   activate(id) {return this.sendControl(id,false)}
   sendControl(id,editing,text) {
-    this.bumpMutation()
-    const scope={guest:this,action:this.actions.get(id),id,text}
+    const action=this.actions.get(id)
+    if(!editing && ((action && !action.input && !action.selection && action.toggle===undefined &&
+        !action.share && !action.copySelection && !action.url && !action.menu) ||
+        (!action && (this.alert || this.uiKit)))) {
+      this.bumpMutation()
+    }
+    const scope={guest:this,action,id,text}
     if(viewCall(scope,views.dispatch_control,id??0,editing))return this.advance()
     return scope.result
   }
@@ -72,7 +76,7 @@ export class Views extends Pickers {
     finally {viewCall(scope,views.finish_menu)}
   }
   closeMenu() {
-    if(this.menu){this.bumpMutation();viewCall(this,views.close_menu)}
+    if(this.menu){viewCall(this,views.close_menu)}
   }
   savedContext(context) {
     // Swift passes nonescaping builders in stack storage. A menu may be
