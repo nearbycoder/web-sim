@@ -121,7 +121,7 @@ async function install() {
   const cookieStore=new GuestCookies(storage.cookies),epoch=policy.launch_id()
   transport=createTransport({profile:settings.profile,app:settings.app,store,cookieStore,
     log:(kind,details)=>{if(policy.current(epoch))emit({kind,...details})}})
-  runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,authenticate,permission,
+  runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,webSocket:transport.webSocket,authenticate,permission,
     post:postNotification,cancelNotification,openURL,timeout:9000})
   state=new IOSState(runtime,store,emit,policy);runtime.launch(settings.bundle)
 }

@@ -2,11 +2,47 @@ import { methods, network, networkCall, networkValue, pack, responseParts, unpac
 import { openAppStorage } from './storage.mjs'
 
 /**
+ * Validate a guest WebSocket target URL. Only ws: and wss: URLs without
+ * embedded credentials are accepted.
+ * @param {string|URL} url
+ * @returns {URL|null}
+ */
+export function validateWebSocketURL(url) {
+  const raw = url instanceof URL ? url.href : String(url ?? '')
+  if (!URL.canParse(raw)) return null
+  const target = new URL(raw)
+  if (target.protocol !== 'ws:' && target.protocol !== 'wss:') return null
+  if (target.username || target.password) return null
+  return target
+}
+
+/**
+ * Create a safe host WebSocket connector for guest NSURLSessionWebSocketTask.
+ * @param {{log?:(kind:string,value:unknown)=>void, WebSocketImpl?:typeof WebSocket}} [options]
+ */
+export function createWebSocket({ log = () => {}, WebSocketImpl = globalThis.WebSocket } = {}) {
+  return function openWebSocket({ url, protocols } = {}) {
+    const target = validateWebSocketURL(url)
+    if (!target) throw Object.assign(new Error('Unsupported WebSocket URL'), { code: -1002 })
+    if (typeof WebSocketImpl !== 'function') throw Object.assign(new Error('WebSocket unavailable'), { code: -1009 })
+    const validProtocols = Array.isArray(protocols)
+      ? protocols.filter(p => typeof p === 'string' && p.length > 0 && p.length <= 256)
+      : []
+    log('websocket.open', { protocol: target.protocol })
+    const socket = validProtocols.length
+      ? new WebSocketImpl(target.href, validProtocols)
+      : new WebSocketImpl(target.href)
+    try { if ('binaryType' in socket) socket.binaryType = 'arraybuffer' } catch {}
+    return socket
+  }
+}
+
+/**
  * The worker and Compose host each own their app's jar. Fetch can only reach
  * the local gateway, without the browser's own cookies or authorization state.
- * @param {{profile:string,app:object,log?:(kind:string,value:unknown)=>void,store?:object,fetcher?:typeof fetch, cookieStore?:import('../runtime/guest-cookies.mjs').GuestCookies}} options
+ * @param {{profile:string,app:object,log?:(kind:string,value:unknown)=>void,store?:object,fetcher?:typeof fetch, cookieStore?:import('../runtime/guest-cookies.mjs').GuestCookies, WebSocketImpl?:typeof WebSocket}} options
  */
-export function createTransport({ profile, app, log = () => {}, store, cookieStore, fetcher = globalThis.fetch }) {
+export function createTransport({ profile, app, log = () => {}, store, cookieStore, fetcher = globalThis.fetch, WebSocketImpl = globalThis.WebSocket }) {
   let storage, loaded, jar = cookieStore, closed = false
   const active = new Set()
 
@@ -110,12 +146,31 @@ export function createTransport({ profile, app, log = () => {}, store, cookieSto
       active.delete(controller)
     }
   }
+  const openSocket = createWebSocket({ log, WebSocketImpl })
+  const sockets = new Set()
+  request.webSocket = options => {
+    if (closed) throw Object.assign(new Error('Transport closed'), { code: -999 })
+    const socket = openSocket(options)
+    sockets.add(socket)
+    const release = () => sockets.delete(socket)
+    if (typeof socket?.addEventListener === 'function') {
+      socket.addEventListener('close', release, { once: true })
+    }
+    return socket
+  }
   request.clear = async () => {
     cancel()
     await (loaded ??= restore())
     jar.clear()
     await save([])
   }
-  request.close = () => { closed = true; cancel() }
+  request.close = () => {
+    closed = true
+    cancel()
+    for (const socket of sockets) {
+      try { socket.close?.(1001, 'closed') } catch {}
+    }
+    sockets.clear()
+  }
   return request
 }
