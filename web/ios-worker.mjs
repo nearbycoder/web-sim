@@ -1,6 +1,7 @@
 import { GuestCookies } from '../runtime/guest-cookies.mjs'
 import { Views } from '../runtime/ios/views.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
+import { loadUnicorn } from '../runtime/ios/unicorn.mjs'
 import { network as protocol } from '../runtime/http-protocol.mjs'
 import { IOSState, savedFields, workerIssue, workerPolicy } from './ios-state.mjs'
 import { openAppStorage, schedule } from './storage.mjs'
@@ -9,7 +10,7 @@ import { createTransport } from './transport.mjs'
 // Each guest gets a worker and an app-scoped store. Guest code can only
 // request platform services through the framework adapters.
 importScripts('/ui/unicorn_aarch64.js')
-const provider=MUnicorn(),core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
+const provider=loadUnicorn(MUnicorn),core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
 const clock=()=>performance.now(),network=Symbol('network reply'),wake=Symbol('short delay'),channel=Symbol('guest worker')
 const timers=new Map(),pending=[],viewIds=new Map(),prompts=new Map()
 let runtime,settings,bytes,elapsed,start,store,transport,state,lastTree,lastPage,active,waiter,candidate,targetId=0,priorCmd
