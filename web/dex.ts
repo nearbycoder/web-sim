@@ -22,28 +22,216 @@ function css(argb:number) {
   const key = argb >>> 0
   let cached = cssCache.get(key)
   if (cached !== undefined) return cached
-  if (cssCache.size >= 4096) cssCache.clear()
-  cached = '#' + dexHost.argb_to_rgba(key).toString(16).padStart(8, '0')
+  if (cssCache.size >= 1024) cssCache.clear()
+  const rgba = (((key & 0xffffff) << 8) | (key >>> 24)) >>> 0
+  cached = '#' + rgba.toString(16).padStart(8, '0')
   cssCache.set(key, cached)
   return cached
 }
-function cacheCanvas(ctx:CanvasRenderingContext2D) {
-  const proto=Object.getPrototypeOf(ctx),props=['font','fillStyle','strokeStyle','textAlign','textBaseline'] as const
-  const descs=proto?props.map(k=>Object.getOwnPropertyDescriptor(proto,k)):[]
-  if(descs.length!==5||descs.some(d=>!d?.get||!d?.set))return ()=>{}
-  const cur:unknown[]=Array(5),stack:unknown[][]=[]
-  props.forEach((k,i)=>{
-    const {get,set}=descs[i]!
-    Object.defineProperty(ctx,k,{configurable:true,
-      get:()=>get!.call(ctx),
-      set(v:unknown){if(v!==cur[i]){set!.call(ctx,v);cur[i]=v}},
-    })
-  })
-  const origSave=ctx.save,origRestore=ctx.restore
-  ctx.save=()=>(stack.push([...cur]),origSave.call(ctx))
-  ctx.restore=()=>{const s=stack.pop();if(s)cur.splice(0,5,...s);else cur.fill(undefined);return origRestore.call(ctx)}
-  return ()=>{cur.fill(undefined);stack.length=0}
+const sharedRadii = { x: 0, y: 0 }
+class CanvasTracker {
+  font:string|undefined
+  fillStyle:string|CanvasGradient|undefined
+  strokeStyle:string|CanvasGradient|undefined
+  lineWidth:number|undefined
+  miterLimit:number|undefined
+  lineCap:CanvasLineCap|undefined
+  lineJoin:CanvasLineJoin|undefined
+  textAlign:CanvasTextAlign|undefined
+  textBaseline:CanvasTextBaseline|undefined
+  direction:CanvasDirection|undefined
+  alpha = 1
+  shadowOn = false
+  appValid = false
+  appA = 1; appB = 0; appC = 0; appD = 1; appE = 0; appF = 0
+  txValid = false
+  txPending = false
+  txA = 1; txB = 0; txC = 0; txD = 1; txE = 0; txF = 0
+  private sp = 0
+  private sNative:boolean[] = []
+  private sFont:(string|undefined)[] = []
+  private sFill:(string|CanvasGradient|undefined)[] = []
+  private sStroke:(string|CanvasGradient|undefined)[] = []
+  private sLw:(number|undefined)[] = []
+  private sMl:(number|undefined)[] = []
+  private sLc:(CanvasLineCap|undefined)[] = []
+  private sLj:(CanvasLineJoin|undefined)[] = []
+  private sTa:(CanvasTextAlign|undefined)[] = []
+  private sTb:(CanvasTextBaseline|undefined)[] = []
+  private sDir:(CanvasDirection|undefined)[] = []
+  private sNAlpha:number[] = []
+  private sVAlpha:number[] = []
+  private sNSh:boolean[] = []
+  private sVSh:boolean[] = []
+  private sAv:boolean[] = []
+  private sAa:number[] = []; private sAb:number[] = []; private sAc:number[] = []
+  private sAd:number[] = []; private sAe:number[] = []; private sAf:number[] = []
+  private sTv:boolean[] = []
+  private sTa2:number[] = []; private sTb2:number[] = []; private sTc2:number[] = []
+  private sTd2:number[] = []; private sTe2:number[] = []; private sTf2:number[] = []
+  constructor(public ctx:CanvasRenderingContext2D) {}
+  reset() {
+    this.font = this.fillStyle = this.strokeStyle = undefined
+    this.lineWidth = this.miterLimit = undefined
+    this.lineCap = this.lineJoin = this.textAlign = this.textBaseline = this.direction = undefined
+    this.alpha = 1
+    this.shadowOn = false
+    this.appValid = this.txValid = this.txPending = false
+    this.sp = 0
+  }
+  private snapshotNative(i:number) {
+    this.sNative[i] = true
+    this.sFont[i] = this.font
+    this.sFill[i] = this.fillStyle
+    this.sStroke[i] = this.strokeStyle
+    this.sLw[i] = this.lineWidth
+    this.sMl[i] = this.miterLimit
+    this.sLc[i] = this.lineCap
+    this.sLj[i] = this.lineJoin
+    this.sTa[i] = this.textAlign
+    this.sTb[i] = this.textBaseline
+    this.sDir[i] = this.direction
+    this.sNAlpha[i] = this.alpha
+    this.sNSh[i] = this.shadowOn
+    this.sAv[i] = this.appValid
+    this.sAa[i] = this.appA; this.sAb[i] = this.appB; this.sAc[i] = this.appC
+    this.sAd[i] = this.appD; this.sAe[i] = this.appE; this.sAf[i] = this.appF
+    this.ctx.save()
+  }
+  // Virtual save: avoids native ctx.save() until clip/blend/untracked transform needs it.
+  save() {
+    const i = this.sp++
+    this.sNative[i] = false
+    this.sVAlpha[i] = this.alpha
+    this.sVSh[i] = this.shadowOn
+    this.sTv[i] = this.txValid
+    this.sTa2[i] = this.txA; this.sTb2[i] = this.txB; this.sTc2[i] = this.txC
+    this.sTd2[i] = this.txD; this.sTe2[i] = this.txE; this.sTf2[i] = this.txF
+  }
+  saveNative() {
+    const i = this.sp++
+    this.sVAlpha[i] = this.alpha
+    this.sVSh[i] = this.shadowOn
+    this.sTv[i] = this.txValid
+    this.sTa2[i] = this.txA; this.sTb2[i] = this.txB; this.sTc2[i] = this.txC
+    this.sTd2[i] = this.txD; this.sTe2[i] = this.txE; this.sTf2[i] = this.txF
+    this.snapshotNative(i)
+  }
+  ensureNativeSave() {
+    if (this.sp > 0 && !this.sNative[this.sp - 1]) {
+      this.snapshotNative(this.sp - 1)
+    }
+  }
+  restore() {
+    if (this.sp > 0) {
+      const i = --this.sp
+      const wasNative = this.sNative[i]
+      if (wasNative) {
+        this.ctx.restore()
+        this.font = this.sFont[i]
+        this.fillStyle = this.sFill[i]
+        this.strokeStyle = this.sStroke[i]
+        this.lineWidth = this.sLw[i]
+        this.miterLimit = this.sMl[i]
+        this.lineCap = this.sLc[i]
+        this.lineJoin = this.sLj[i]
+        this.textAlign = this.sTa[i]
+        this.textBaseline = this.sTb[i]
+        this.direction = this.sDir[i]
+        this.alpha = this.sNAlpha[i]
+        this.shadowOn = this.sNSh[i]
+        this.appValid = this.sAv[i]
+        this.appA = this.sAa[i]; this.appB = this.sAb[i]; this.appC = this.sAc[i]
+        this.appD = this.sAd[i]; this.appE = this.sAe[i]; this.appF = this.sAf[i]
+      }
+      const targetAlpha = this.sVAlpha[i]
+      if (this.alpha !== targetAlpha) {
+        this.ctx.globalAlpha = targetAlpha
+        this.alpha = targetAlpha
+      }
+      if (this.shadowOn && !this.sVSh[i]) {
+        this.ctx.shadowColor = 'transparent'
+        this.ctx.shadowBlur = 0
+        this.shadowOn = false
+      }
+      this.txValid = this.sTv[i]
+      this.txA = this.sTa2[i]; this.txB = this.sTb2[i]; this.txC = this.sTc2[i]
+      this.txD = this.sTd2[i]; this.txE = this.sTe2[i]; this.txF = this.sTf2[i]
+      this.txPending = this.txValid && (!this.appValid ||
+        this.txA !== this.appA || this.txB !== this.appB || this.txC !== this.appC ||
+        this.txD !== this.appD || this.txE !== this.appE || this.txF !== this.appF)
+    } else {
+      this.ctx.restore()
+      this.reset()
+    }
+  }
+  mulAlpha(factor:number) {
+    if (factor !== 1) {
+      this.alpha *= factor
+      this.ctx.globalAlpha = this.alpha
+    }
+  }
+  setAlpha(a:number) {
+    if (this.alpha !== a) {
+      this.alpha = a
+      this.ctx.globalAlpha = a
+    }
+  }
+  deferTransform(a:number,b:number,c:number,d:number,e:number,f:number) {
+    this.txA = a; this.txB = b; this.txC = c; this.txD = d; this.txE = e; this.txF = f
+    this.txValid = true
+    this.txPending = !this.appValid ||
+      a !== this.appA || b !== this.appB || c !== this.appC ||
+      d !== this.appD || e !== this.appE || f !== this.appF
+  }
+  flushTx() {
+    if (this.txPending) {
+      this.ctx.setTransform(this.txA,this.txB,this.txC,this.txD,this.txE,this.txF)
+      this.appA = this.txA; this.appB = this.txB; this.appC = this.txC
+      this.appD = this.txD; this.appE = this.txE; this.appF = this.txF
+      this.appValid = true
+      this.txPending = false
+    }
+  }
+  setTransformImmediate(a:number,b:number,c:number,d:number,e:number,f:number) {
+    this.txA = a; this.txB = b; this.txC = c; this.txD = d; this.txE = e; this.txF = f
+    this.txValid = true
+    if (!this.appValid || a !== this.appA || b !== this.appB || c !== this.appC ||
+        d !== this.appD || e !== this.appE || f !== this.appF) {
+      this.ctx.setTransform(a,b,c,d,e,f)
+      this.appA = a; this.appB = b; this.appC = c; this.appD = d; this.appE = e; this.appF = f
+      this.appValid = true
+    }
+    this.txPending = false
+  }
+  resetTransform() {
+    this.ctx.resetTransform()
+    this.appA = 1; this.appB = 0; this.appC = 0; this.appD = 1; this.appE = 0; this.appF = 0
+    this.appValid = true
+    this.txValid = false
+    this.txPending = false
+  }
+  markTransformUnknown() {
+    this.appValid = this.txValid = this.txPending = false
+  }
+  setFont(v:string) { if (this.font !== v) { this.ctx.font = v; this.font = v } }
+  setFill(v:string|CanvasGradient) { if (this.fillStyle !== v) { this.ctx.fillStyle = v; this.fillStyle = v } }
+  setStroke(v:string|CanvasGradient) { if (this.strokeStyle !== v) { this.ctx.strokeStyle = v; this.strokeStyle = v } }
+  setLineWidth(v:number) { if (this.lineWidth !== v) { this.ctx.lineWidth = v; this.lineWidth = v } }
+  setMiterLimit(v:number) { if (this.miterLimit !== v) { this.ctx.miterLimit = v; this.miterLimit = v } }
+  setLineCap(v:CanvasLineCap) { if (this.lineCap !== v) { this.ctx.lineCap = v; this.lineCap = v } }
+  setLineJoin(v:CanvasLineJoin) { if (this.lineJoin !== v) { this.ctx.lineJoin = v; this.lineJoin = v } }
+  setTextAlign(v:CanvasTextAlign) { if (this.textAlign !== v) { this.ctx.textAlign = v; this.textAlign = v } }
+  setTextBaseline(v:CanvasTextBaseline) { if (this.textBaseline !== v) { this.ctx.textBaseline = v; this.textBaseline = v } }
+  setDirection(v:CanvasDirection) { if (this.direction !== v) { this.ctx.direction = v; this.direction = v } }
 }
+const trackers = new WeakMap<CanvasRenderingContext2D, CanvasTracker>()
+function trackerFor(ctx:CanvasRenderingContext2D) {
+  let t = trackers.get(ctx)
+  if (!t) { t = new CanvasTracker(ctx); trackers.set(ctx, t) }
+  return t
+}
+const cleanCanvases = new WeakSet<HTMLCanvasElement>()
 
 // A task runs its own bounded Oil/Wasm VM. Paint uses logical points,
 // while the Android view hierarchy and the Session API use native pixels.
@@ -60,7 +248,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
   let disposed = false, failed = false, paused = false
   let executing = false, pendingConfiguration:string|undefined
   let paint:Paint
-  let resetCanvas:(()=>void)|undefined
+  let mainState:CanvasTracker
   // Android lays out native pixels from an alphabetic baseline. The
   // visible panel also draws widgets with textBaseline='middle' and a
   // density transform. Never borrow its current paint state for layout.
@@ -148,7 +336,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
   const images = new Map<number,HTMLCanvasElement>()
   const rasterDepth = new Map<number,number>()
   const offscreenPool: HTMLCanvasElement[] = []
-  const layerStack: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, parent: CanvasRenderingContext2D }[] = []
+  const layerStack: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, state: CanvasTracker, parent: CanvasRenderingContext2D, parentState: CanvasTracker, bx: number, by: number, bw: number, bh: number, full: boolean }[] = []
   function releaseImages() {
     for (const layer of images.values()) layer.width = layer.height = 0
     images.clear()
@@ -178,37 +366,77 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     tintColor = color
     return layer
   }
-  let hasShadow = false
   let activeBlend = 0
   let activeGradient: CanvasGradient | undefined
   function runOp(code:number,w:Uint32Array,f:Float32Array,p:number,text:string,target:number) {
     const output = target ? images.get(target) : surface
     if (!output) throw new Error('Android drawing target is unavailable.')
-    const ctx = target ? output.getContext('2d')! : (layerStack.length ? layerStack[layerStack.length - 1].ctx : paint.ctx)
+    const topLayer = !target && layerStack.length ? layerStack[layerStack.length - 1] : undefined
+    const ctx = target ? output.getContext('2d')! : (topLayer ? topLayer.ctx : paint.ctx)
+    const st = target ? trackerFor(ctx) : (topLayer ? topLayer.state : mainState)
     if (!target && code === 28) {
       if (typeof document !== 'undefined') {
+        st.flushTx()
         const lc = offscreenPool.pop() ?? document.createElement('canvas')
+        const resized = lc.width !== surface.width || lc.height !== surface.height
         if (lc.width !== surface.width) lc.width = surface.width
         if (lc.height !== surface.height) lc.height = surface.height
         const lctx = lc.getContext('2d')!
+        const lst = trackerFor(lctx)
+        lst.reset()
+        if (resized) cleanCanvases.add(lc)
+        const m = ctx.getTransform()
+        const lw = f[p], lh = f[p+1], clipped = !!w[p+2]
+        let bx = 0, by = 0, bw = lc.width, bh = lc.height, full = true
+        if (clipped && lw > 0 && lh > 0 && lc.width > 0 && lc.height > 0) {
+          const x0 = m.e, y0 = m.f
+          const x1 = m.a * lw + m.e, y1 = m.b * lw + m.f
+          const x2 = m.c * lh + m.e, y2 = m.d * lh + m.f
+          const x3 = m.a * lw + m.c * lh + m.e, y3 = m.b * lw + m.d * lh + m.f
+          const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)) - 2)
+          const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)) - 2)
+          const maxX = Math.min(lc.width, Math.ceil(Math.max(x0, x1, x2, x3)) + 2)
+          const maxY = Math.min(lc.height, Math.ceil(Math.max(y0, y1, y2, y3)) + 2)
+          bx = minX; by = minY
+          bw = Math.max(0, maxX - minX); bh = Math.max(0, maxY - minY)
+          full = false
+        }
         lctx.setTransform(1,0,0,1,0,0)
         lctx.globalCompositeOperation = 'source-over'
         lctx.globalAlpha = 1
-        lctx.clearRect(0,0,lc.width,lc.height)
-        lctx.save()
-        lctx.setTransform(ctx.getTransform())
-        layerStack.push({ canvas: lc, ctx: lctx, parent: ctx })
+        if (!cleanCanvases.has(lc)) {
+          lctx.clearRect(0,0,lc.width,lc.height)
+          cleanCanvases.add(lc)
+        }
+        lst.saveNative()
+        if (!full) {
+          lctx.beginPath()
+          lctx.rect(bx, by, bw, bh)
+          lctx.clip()
+        }
+        lctx.setTransform(m)
+        lst.markTransformUnknown()
+        layerStack.push({ canvas: lc, ctx: lctx, state: lst, parent: ctx, parentState: st, bx, by, bw, bh, full })
       }
       return
     }
     if (!target && code === 29) {
       const layer = layerStack.pop()
       if (layer) {
-        layer.ctx.restore()
-        layer.parent.save()
-        layer.parent.setTransform(1,0,0,1,0,0)
-        layer.parent.drawImage(layer.canvas,0,0)
-        layer.parent.restore()
+        layer.state.restore()
+        layer.parentState.save()
+        layer.parentState.setTransformImmediate(1,0,0,1,0,0)
+        if (layer.full) {
+          layer.parent.drawImage(layer.canvas,0,0)
+          layer.ctx.setTransform(1,0,0,1,0,0)
+          layer.ctx.clearRect(0,0,layer.canvas.width,layer.canvas.height)
+        } else if (layer.bw > 0 && layer.bh > 0) {
+          layer.parent.drawImage(layer.canvas,layer.bx,layer.by,layer.bw,layer.bh,layer.bx,layer.by,layer.bw,layer.bh)
+          layer.ctx.setTransform(1,0,0,1,0,0)
+          layer.ctx.clearRect(layer.bx,layer.by,layer.bw,layer.bh)
+        }
+        cleanCanvases.add(layer.canvas)
+        layer.parentState.restore()
         offscreenPool.push(layer.canvas)
       }
       return
@@ -234,14 +462,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
       }
       return
     }
-    if (code === 30) { ctx.globalAlpha *= f[p]; return }
-    if (code === 61) { activeBlend = 0; ctx.restore(); return }
+    if (code === 30) { st.mulAlpha(f[p]); return }
+    if (code === 61) { activeBlend = 0; st.restore(); return }
     if (code >= 32 && code < 61) {
       const blend = dexHost.paint_blend(code) as GlobalCompositeOperation | ''
       if (!blend) throw new Error('Unsupported Android paint blend mode.')
-      ctx.save()
+      st.saveNative()
       ctx.globalCompositeOperation = blend
-      if (code === 32) ctx.globalAlpha = 1
+      if (code === 32) st.setAlpha(1)
       activeBlend = code
       return
     }
@@ -250,14 +478,18 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     if (!target && code === 25) {
       const flags = w[p+7]
       if (flags & 1) {
-        ctx.save()
+        st.saveNative()
         scopes++
-        if (parentTransforms.length) ctx.setTransform(parentTransforms[parentTransforms.length-1])
-        else ctx.setTransform(1,0,0,1,0,0)
-      }
+        if (parentTransforms.length) {
+          ctx.setTransform(parentTransforms[parentTransforms.length-1])
+          st.markTransformUnknown()
+        } else st.setTransformImmediate(1,0,0,1,0,0)
+      } else { st.ensureNativeSave(); st.flushTx() }
       ctx.transform(f[p],f[p+1],f[p+2],f[p+3],f[p+4],f[p+5])
-      ctx.globalAlpha *= f[p+6]
+      st.markTransformUnknown()
+      st.mulAlpha(f[p+6])
       if (flags & 4) {
+        st.ensureNativeSave()
         ctx.beginPath()
         ctx.rect(f[p+8],f[p+9],f[p+10]-f[p+8],f[p+11]-f[p+9])
         ctx.clip()
@@ -265,70 +497,79 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
       if (flags & 2) {
         parentTransforms.push(ctx.getTransform())
         ctx.scale(display.px/display.width,display.py/display.height)
+        st.markTransformUnknown()
       }
       return
     }
     if (!target && code === 26) {
       parentTransforms.pop()
-      ctx.restore()
+      st.restore()
       scopes--
       return
     }
     if (code === 0) {
-      ctx.save()
+      st.saveNative()
       scopes++
       originX = w[p] | 0
       originY = w[p+1] | 0
       if (parentTransforms.length) {
         ctx.setTransform(parentTransforms[parentTransforms.length-1])
         ctx.translate(originX,originY)
-      } else ctx.setTransform(1,0,0,1,originX,originY)
+        st.markTransformUnknown()
+      } else st.setTransformImmediate(1,0,0,1,originX,originY)
       ctx.beginPath()
       ctx.rect(0,0,w[p+2],w[p+3])
       ctx.clip()
       return
     }
     if (code === 1 || code === 2 || code === 3) {
-      if (code === 1) ctx.save()
-      else ctx.restore()
+      if (code === 1) { if (target) st.saveNative(); else st.save() }
+      else st.restore()
       const change = code === 1 ? 1 : -1
       if (target) rasterDepth.set(target,(rasterDepth.get(target)??0)+change)
       else if (!layerStack.length) scopes += change
       return
     }
     if (code === 18) {
-      ctx.save()
+      st.flushTx()
+      st.saveNative()
       scopes++
       ctx.beginPath()
       ctx.rect(sx(w[p]),sy(w[p+1]),sx(w[p+2]),sy(w[p+3]))
       ctx.clip()
       return
     }
-    if (code === 19) { ctx.restore(); scopes--; return }
+    if (code === 19) { st.restore(); scopes--; return }
     if (code === 16) {
-      ctx.save()
+      st.flushTx()
+      st.saveNative()
       scopes++
       // Descendant widget coordinates are absolute device pixels.
       ctx.translate((w[p]|0)-originX,(w[p+1]|0)-originY)
       parentTransforms.push(ctx.getTransform())
       ctx.scale(display.px/display.width,display.py/display.height)
-      ctx.textBaseline = 'middle'
+      st.markTransformUnknown()
+      st.setTextBaseline('middle')
+      paint.invalidate()
       return
     }
     if (code === 17) {
-      ctx.restore()
+      st.restore()
       scopes--
       parentTransforms.pop()
       originX = w[p] | 0
       originY = w[p+1] | 0
+      paint.invalidate()
       return
     }
     if (code === 4) {
-      if (target) ctx.setTransform(f[p],f[p+1],f[p+2],f[p+3],f[p+4],f[p+5])
+      if (target) st.deferTransform(f[p],f[p+1],f[p+2],f[p+3],f[p+4],f[p+5])
       else if (parentTransforms.length) {
+        st.ensureNativeSave()
         ctx.setTransform(parentTransforms[parentTransforms.length-1])
         ctx.transform(f[p],f[p+1],f[p+2],f[p+3],f[p+4]+originX,f[p+5]+originY)
-      } else ctx.setTransform(f[p],f[p+1],f[p+2],f[p+3],f[p+4]+originX,f[p+5]+originY)
+        st.markTransformUnknown()
+      } else st.deferTransform(f[p],f[p+1],f[p+2],f[p+3],f[p+4]+originX,f[p+5]+originY)
       return
     }
     if (code === 21) { outline = new Path2D(); return }
@@ -344,28 +585,36 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
       }
       return
     }
-    if (code === 24) { finishPath(ctx,w[p],true,!!w[p+1],0); return }
+    if (code === 24) { st.ensureNativeSave(); st.flushTx(); finishPath(ctx,w[p],true,!!w[p+1],0); return }
     const x=f[p], y=f[p+1], width=f[p+2]-x, height=f[p+3]-y
     if (code === 20) {
       const source = images.get(w[p+8])
       if (!source) throw new Error('Android bitmap is unavailable.')
       if (w[p+13] === 1) return
+      st.flushTx()
       const image = w[p+13] ? tinted(source,w[p+13]-1,w[p+12],w[p+8] <= 256) : source
-      ctx.save()
-      ctx.globalAlpha *= w[p+9] / 255
-      ctx.imageSmoothingEnabled = !!w[p+10]
-      if (hasShadow) ctx.shadowColor = 'transparent'
+      const prevSmooth = ctx.imageSmoothingEnabled
+      const wantSmooth = !!w[p+10]
+      const prevAlpha = st.alpha
+      const a = w[p+9] / 255
+      if (a !== 1) st.mulAlpha(a)
+      if (prevSmooth !== wantSmooth) ctx.imageSmoothingEnabled = wantSmooth
+      if (st.shadowOn) { ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; st.shadowOn = false }
       ctx.drawImage(image,x,y,width,height,f[p+4],f[p+5],f[p+6]-f[p+4],f[p+7]-f[p+5])
-      ctx.restore()
+      if (prevSmooth !== wantSmooth) ctx.imageSmoothingEnabled = prevSmooth
+      if (a !== 1) st.setAlpha(prevAlpha)
       return
     }
     if (code === 5 || code === 14) {
+      st.ensureNativeSave()
+      st.flushTx()
       ctx.beginPath()
       if (code === 14) {
-        ctx.save()
-        ctx.resetTransform()
+        st.saveNative()
+        st.resetTransform()
         ctx.rect(0,0,output.width,output.height)
-        ctx.restore()
+        st.restore()
+        st.flushTx()
       }
       ctx.rect(x,y,width,height)
       ctx.clip('evenodd')
@@ -373,77 +622,97 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     }
     const shadowBlur = f[p+23]
     if (shadowBlur > 0) {
-      hasShadow = true
+      st.shadowOn = true
       ctx.shadowColor = css(w[p+22])
       ctx.shadowBlur = shadowBlur
       ctx.shadowOffsetX = f[p+24]
       ctx.shadowOffsetY = f[p+25]
-    } else if (hasShadow) {
+    } else if (st.shadowOn) {
       ctx.shadowColor = 'transparent'
       ctx.shadowBlur = 0
+      st.shadowOn = false
     }
     const color = css(w[p+8])
     const brush:string|CanvasGradient = activeGradient ?? color
     activeGradient = undefined
     if (code === 6) {
-      ctx.fillStyle = color
-      ctx.save()
-      ctx.resetTransform()
+      st.setFill(color)
+      st.saveNative()
+      st.resetTransform()
       ctx.fillRect(0,0,output.width,output.height)
-      ctx.restore()
+      st.restore()
       return
     }
     const style = w[p+9]
     if (code === 7 && style === 0 && !target) {
       if (width>0 && height>0) {
+        st.flushTx()
         if (activeBlend === 38 || activeBlend === 37 || activeBlend === 39 || activeBlend === 42) {
-          ctx.save()
+          st.saveNative()
           ctx.beginPath()
           ctx.rect(x,y,width,height)
           ctx.clip()
-          ctx.fillStyle = brush
+          st.setFill(brush)
           ctx.fillRect(x,y,width,height)
-          ctx.restore()
+          st.restore()
         } else {
-          ctx.fillStyle = brush
+          st.setFill(brush)
           ctx.fillRect(x,y,width,height)
         }
       }
       return
     }
+    st.flushTx()
     const fills = style !== 1 || code === 13 || (code === 12 && (w[p+19] & 24) !== 0)
     const strokes = style !== 0 || code === 10
-    if (fills) ctx.fillStyle = brush
+    if (fills) st.setFill(brush)
     if (strokes) {
-      ctx.strokeStyle = brush
-      ctx.lineWidth = f[p+10]>0 ? f[p+10] : 1
-      ctx.miterLimit = f[p+11]>0 ? f[p+11] : 1
-      ctx.lineCap = caps[w[p+12]]
-      ctx.lineJoin = joins[w[p+13]]
+      st.setStroke(brush)
+      st.setLineWidth(f[p+10]>0 ? f[p+10] : 1)
+      st.setMiterLimit(f[p+11]>0 ? f[p+11] : 1)
+      st.setLineCap(caps[w[p+12]])
+      st.setLineJoin(joins[w[p+13]])
     }
     if (code === 23) { finishPath(ctx,w[p],false,false,style); return }
     if (code === 12) {
       const fontSize = f[p+14]
       if (!text || !(fontSize>0)) return
       if (!target) paint.text.push(text)
-      ctx.save()
-      ctx.translate(x,y)
-      if (f[p+16] !== 1 || f[p+17] !== 0) ctx.transform(f[p+16],0,f[p+17],1,0,0)
-      ctx.font = fontSpec(fontSize,!!w[p+18],w[p+2])
-      ctx.textAlign = alignments[w[p+15]]
-      if (w[p+3]) ctx.direction = w[p+3] === 2 ? 'rtl' : 'ltr'
-      ctx.textBaseline = 'alphabetic'
-      if (f[p+20] !== 0) ctx.letterSpacing = f[p+20]*fontSize + 'px'
-      if (f[p+21] !== 0) ctx.wordSpacing = f[p+21] + 'px'
-      if (style !== 1) ctx.fillText(text,0,0)
-      if (style !== 0) ctx.strokeText(text,0,0)
-      if (w[p+19] & 24) {
-        const advance = ctx.measureText(text).width
-        const start = -w[p+15]*advance/2
-        if (w[p+19] & 8) ctx.fillRect(start,fontSize/9,advance,Math.max(1,fontSize/16))
-        if (w[p+19] & 16) ctx.fillRect(start,-fontSize*0.32,advance,Math.max(1,fontSize/16))
+      const simple = f[p+16] === 1 && f[p+17] === 0 && f[p+20] === 0 && f[p+21] === 0
+      if (simple) {
+        st.setFont(fontSpec(fontSize,!!w[p+18],w[p+2]))
+        st.setTextAlign(alignments[w[p+15]])
+        if (w[p+3]) st.setDirection(w[p+3] === 2 ? 'rtl' : 'ltr')
+        st.setTextBaseline('alphabetic')
+        if (style !== 1) ctx.fillText(text,x,y)
+        if (style !== 0) ctx.strokeText(text,x,y)
+        if (w[p+19] & 24) {
+          const advance = ctx.measureText(text).width
+          const start = x - w[p+15]*advance/2
+          if (w[p+19] & 8) ctx.fillRect(start,y+fontSize/9,advance,Math.max(1,fontSize/16))
+          if (w[p+19] & 16) ctx.fillRect(start,y-fontSize*0.32,advance,Math.max(1,fontSize/16))
+        }
+      } else {
+        st.saveNative()
+        ctx.translate(x,y)
+        if (f[p+16] !== 1 || f[p+17] !== 0) ctx.transform(f[p+16],0,f[p+17],1,0,0)
+        st.markTransformUnknown()
+        st.setFont(fontSpec(fontSize,!!w[p+18],w[p+2]))
+        st.setTextAlign(alignments[w[p+15]])
+        if (w[p+3]) st.setDirection(w[p+3] === 2 ? 'rtl' : 'ltr')
+        st.setTextBaseline('alphabetic')
+        if (f[p+20] !== 0) ctx.letterSpacing = f[p+20]*fontSize + 'px'
+        if (f[p+21] !== 0) ctx.wordSpacing = f[p+21] + 'px'
+        if (style !== 1) ctx.fillText(text,0,0)
+        if (style !== 0) ctx.strokeText(text,0,0)
+        if (w[p+19] & 24) {
+          const advance = ctx.measureText(text).width
+          const start = -w[p+15]*advance/2
+          if (w[p+19] & 8) ctx.fillRect(start,fontSize/9,advance,Math.max(1,fontSize/16))
+          if (w[p+19] & 16) ctx.fillRect(start,-fontSize*0.32,advance,Math.max(1,fontSize/16))
+        }
+        st.restore()
       }
-      ctx.restore()
       return
     }
     ctx.beginPath()
@@ -466,7 +735,11 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     } else {
       if (!(width>0 && height>0)) return
       if (code === 7) ctx.rect(x,y,width,height)
-      else if (code === 8) ctx.roundRect(x,y,width,height,{x:Math.max(0,f[p+4]),y:Math.max(0,f[p+5])})
+      else if (code === 8) {
+        const rx = f[p+4] > 0 ? f[p+4] : 0, ry = f[p+5] > 0 ? f[p+5] : 0
+        if (rx === ry) ctx.roundRect(x,y,width,height,rx)
+        else { sharedRadii.x = rx; sharedRadii.y = ry; ctx.roundRect(x,y,width,height,sharedRadii) }
+      }
       else if (code === 11) ctx.ellipse(x+width/2,y+height/2,width/2,height/2,0,0,Math.PI*2)
       else if (code === 15) {
         const a = f[p+4]*Math.PI/180, sweep = f[p+5]*Math.PI/180
@@ -536,6 +809,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
         // setBitmap clears the clip and transform, preserving the pixels.
         for (let i=rasterDepth.get(id)??0; i>=0; i--) ctx.restore()
         ctx.save()
+        trackerFor(ctx).reset()
         rasterDepth.set(id,0)
       } else if (action === 4) rgba!.set(ctx.getImageData(x,y,w,h).data)
       else if (action === 5) {
@@ -578,7 +852,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     },
     box(x,y,w,h,r,color) {
       if (!r && paint.ctx.fillRect) {
-        paint.ctx.fillStyle = css(color)
+        paint.setFill(css(color))
         paint.ctx.fillRect(sx(x),sy(y),sx(w),sy(h))
       } else paint.box(sx(x),sy(y),sx(w),sy(h),sx(r),css(color))
     },
@@ -659,9 +933,8 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
   }
   function draw() {
     paint = new Paint(surface,display)
-    if (!resetCanvas) resetCanvas = cacheCanvas(paint.ctx)
-    else resetCanvas()
-    hasShadow = false
+    mainState = trackerFor(paint.ctx)
+    mainState.reset()
     activeBlend = 0
     activeGradient = undefined
     let statusInk:number
@@ -669,11 +942,13 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     finally {
       while (layerStack.length) {
         const layer = layerStack.pop()!
-        layer.ctx.restore()
+        layer.state.restore()
+        cleanCanvases.delete(layer.canvas)
         offscreenPool.push(layer.canvas)
       }
-      while (scopes>0) { paint.ctx.restore(); scopes-- }
+      while (scopes>0) { mainState.restore(); scopes-- }
       parentTransforms.length = 0
+      paint.invalidate()
     }
     virtual = undefined
     inspection = paint.inspect()

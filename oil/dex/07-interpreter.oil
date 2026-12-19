@@ -85,18 +85,160 @@ private fn prepare(f:u64,pc:u64,t:u64) -> bool needs { native } {
     };
     pending == 0
 }
+private fn call_slow(f:u64,pc:u64,m:u64,shared:bool,owner:u64,n:u64) -> unit needs { native } {
+    if shared && platform(owner) == JAVA_CLASS && (api(m,"forName","(Ljava/lang/String;)Ljava/lang/Class;") ||
+        api(m,"forName","(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;")) {
+        if n == 3 { check(arg(2) == 0 || arg(2) == image_loader(),"Unsupported Java class loader",0) };
+        let t = class_lookup(arg(0));
+        if t == VERSION_CLASS { deliver(m,intern_class(t)) } else {
+            if t != WORD && (n == 3 && arg(1) == 0 || prepare(f,pc,t)) { deliver(m,class_for(t)) }
+        }
+    } else {
+    if !shared && platform(owner) == CLASS_LOADER && arg(0) == cell(LOADER_REF) &&
+        api(m,"loadClass","(Ljava/lang/String;)Ljava/lang/Class;") {
+        let t = class_lookup(arg(1));
+        if t != WORD { deliver(m,if t == VERSION_CLASS { intern_class(t) } else { class_for(t) }) }
+    } else {
+    if !shared && kind_of(arg(0)) == JAVA_CTOR &&
+        api(m,"newInstance","([Ljava/lang/Object;)Ljava/lang/Object;") {
+        let args = arg(1);
+        let id = construction_target(arg(0),args);
+        if id != WORD && prepare(f,pc,method_type(id)) { begin_construction(m,id,args) }
+    } else {
+        let access = if !shared && kind_of(arg(0)) == JAVA_FIELD { static_owner(m,arg(0)) } else { WORD };
+        if access == WORD || prepare(f,pc,access) {
+            let result = framework_call(m,shared);
+            if cell(DEPTH) != 0 && frame() == f && cell(EXCEPTION_REF) == 0 { deliver(m,result) }
+        }
+    }}}
+}
 private fn call(f:u64,pc:u64,op:u64,a:u64,requested:u64,registers:u64) -> unit needs { native } {
+    let s_tpc = put_cell(sat_add(f,THROW_PC),pc);
     let kind = sat_sub(op,if op >= 116 { 116 } else { 110 });
     let shared = kind == 3;
-    let m = if shared { resolve_static(requested) } else { requested };
+    let req_ms = METHODS + (requested & 65535)*4;
+    let m = if shared {
+        if requested < cell(HDR_METHODS) && cell(sat_add(req_ms,1)) != 0 { requested }
+        else { resolve_static(requested) }
+    } else { requested };
     let pic = sat_add(934784,wrap_mul(m & 4095,4));
-    let owner = if cell(pic) == sat_add(m,1) { cell(sat_add(pic,1)) & 65535 } else { method_type(m) };
-    if !shared || prepare(f,pc,owner) {
-        let n = collect_args(f,op >= 116,a,registers);
-        validate_call(m,shared,n);
+    let pic_hit = cell(pic) == sat_add(m,1);
+    let meta = if pic_hit { cell(sat_add(pic,1)) } else { 0 };
+    let owner = if pic_hit { meta & 65535 } else { method_type(m) };
+    let ready = if !shared { true } else {
+        let ocs = CLASSES + (owner & 32767)*4;
+        if cell(ocs) == 0 || (cell(sat_add(ocs,3)) & 1) != 0 { true } else { prepare(f,pc,owner) }
+    };
+    if ready {
+        let n = if op < 116 && a < 80 {
+            let cnt = a/16;
+            if cnt > cell(sat_add(f,OUTS)) { stop("Invalid DEX outgoing argument count",cnt) };
+            if cnt != 0 {
+                let rmax = cell(sat_add(f,REGISTERS));
+                let base = sat_add(f,FRAME_HEADER);
+                let r0 = registers & 15;
+                if r0 >= rmax { stop("Invalid DEX register",r0) };
+                let v0 = cell(sat_add(base,r0));
+                if v0 == UNSET { stop("Uninitialized DEX register",r0) };
+                let c0 = put_cell(ARGS,v0);
+                if cnt >= 2 {
+                    let r1 = (registers/16) & 15;
+                    if r1 >= rmax { stop("Invalid DEX register",r1) };
+                    let v1 = cell(sat_add(base,r1));
+                    if v1 == UNSET { stop("Uninitialized DEX register",r1) };
+                    let c1 = put_cell(ARGS+1,v1);
+                    if cnt >= 3 {
+                        let r2 = (registers/256) & 15;
+                        if r2 >= rmax { stop("Invalid DEX register",r2) };
+                        let v2 = cell(sat_add(base,r2));
+                        if v2 == UNSET { stop("Uninitialized DEX register",r2) };
+                        let c2 = put_cell(ARGS+2,v2);
+                        if cnt == 4 {
+                            let r3 = (registers/4096) & 15;
+                            if r3 >= rmax { stop("Invalid DEX register",r3) };
+                            let v3 = cell(sat_add(base,r3));
+                            if v3 == UNSET { stop("Uninitialized DEX register",r3) };
+                            let c3 = put_cell(ARGS+3,v3);
+                        }
+                    }
+                }
+            };
+            cnt
+        } else { collect_args(f,op >= 116,a,registers) };
+        let first = bit(!shared);
+        let rt_rk = if pic_hit {
+            let expected = (meta/65536) & 255;
+            let simple = (meta/16777216) & 1;
+            let pcount = (meta/33554432) & 127;
+            if n != sat_add(expected,first) || n > 255 { stop("Invalid DEX call argument count",m) };
+            let r_info = if shared { WORD } else {
+                let r0 = cell(ARGS);
+                if r0 == 0 { stop("DEX null receiver",m) };
+                if r0 >= OBJECT && r0 < STRING {
+                    let rn = r0 & OBJECT_MASK;
+                    let rslot = if rn < 4096 { OBJECTS + (rn & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(rn,4095),56)) };
+                    if !(rn < cell(NOBJECTS) && cell(sat_add(rslot,HANDLE)) == r0) { stop("Invalid DEX object reference",r0) };
+                    let rt0 = cell(sat_add(rslot,TYPE));
+                    let rk0 = cell(sat_add(rslot,KIND));
+                    if rt0 != owner {
+                        let ocs = CLASSES + (owner & 32767)*4;
+                        let ok = if cell(ocs) == 0 && cell(sat_add(ocs,2)) == 2 { rk0 != UNKNOWN } else {
+                            rt0 != WORD && (cell(sat_add(TYPE_LETTER_CACHE,owner & 32767)) & 255) == 76 &&
+                            cell(sat_add(INHERITS_CACHE,(wrap_mul(rt0,31) ^ owner) & 4095)) == (wrap_mul(wrap_mul(rt0 & 32767,32768) | (owner & 32767),4) | 2)
+                        };
+                        if !ok && !assignable(r0,owner) { stop("Invalid DEX call receiver",m) }
+                    };
+                    rt0 | wrap_mul(rk0,4294967296)
+                } else {
+                    if !assignable(r0,owner) { stop("Invalid DEX call receiver",m) };
+                    WORD | wrap_mul(JAVA_STRING,4294967296)
+                }
+            };
+            if pcount != 0 {
+                if simple != 0 {
+                    if pcount == 1 {
+                        if cell(sat_add(ARGS,first)) > WORD { stop("DEX expected a 32-bit value",cell(sat_add(ARGS,first))) }
+                    } else {
+                        for i in range(pcount) {
+                            if cell(sat_add(ARGS,sat_add(first,i))) > WORD { stop("DEX expected a 32-bit value",cell(sat_add(ARGS,sat_add(first,i)))) }
+                        }
+                    }
+                } else {
+                    if pcount <= 4 {
+                        let types = cell(sat_add(pic,2));
+                        let kinds = cell(sat_add(pic,3));
+                        let k0 = kinds & 15;
+                        if k0 != 1 { check_arg_slot(cell(sat_add(ARGS,first)),k0,types & 65535) };
+                        let idx1 = sat_add(first,if k0 == 1 { 2 } else { 1 });
+                        if pcount >= 2 {
+                            let k1 = (kinds/16) & 15;
+                            if k1 != 1 { check_arg_slot(cell(sat_add(ARGS,idx1)),k1,(types/65536) & 65535) };
+                            let idx2 = sat_add(idx1,if k1 == 1 { 2 } else { 1 });
+                            if pcount >= 3 {
+                                let k2 = (kinds/256) & 15;
+                                if k2 != 1 { check_arg_slot(cell(sat_add(ARGS,idx2)),k2,(types/4294967296) & 65535) };
+                                let idx3 = sat_add(idx2,if k2 == 1 { 2 } else { 1 });
+                                if pcount == 4 {
+                                    let k3 = (kinds/4096) & 15;
+                                    if k3 != 1 { check_arg_slot(cell(sat_add(ARGS,idx3)),k3,(types/281474976710656) & 65535) }
+                                }
+                            }
+                        }
+                    } else { validate_call(m,shared,n) }
+                }
+            };
+            r_info
+        } else {
+            validate_call(m,shared,n);
+            if shared { WORD } else {
+                let r0 = cell(ARGS);
+                if r0 >= STRING || r0 == 0 { WORD | wrap_mul(JAVA_STRING,4294967296) }
+                else { let rs = object_index(r0); cell(sat_add(rs,TYPE)) | wrap_mul(cell(sat_add(rs,KIND)),4294967296) }
+            }
+        };
+        let rt = rt_rk & WORD;
+        let rk = rt_rk/4294967296;
         let target = if kind == 0 || kind == 4 {
-            let r0 = cell(ARGS);
-            let rt = if r0 >= STRING || r0 == 0 { WORD } else { cell(sat_add(object_index(r0),TYPE)) };
             if rt < 65536 && m < 65536 {
                 let ic = sat_add(926592,wrap_mul((m ^ wrap_mul(rt,37)) & 4095,2));
                 let key = rt | wrap_mul(m,65536) | 4294967296;
@@ -117,34 +259,50 @@ private fn call(f:u64,pc:u64,op:u64,a:u64,requested:u64,registers:u64) -> unit n
         if target != 0 {
             enter_method(sat_sub(target,1),n,shared)
         } else {
-        if shared && platform(owner) == JAVA_CLASS && (api(m,"forName","(Ljava/lang/String;)Ljava/lang/Class;") ||
-            api(m,"forName","(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;")) {
-            if n == 3 { check(arg(2) == 0 || arg(2) == image_loader(),"Unsupported Java class loader",0) };
-            let t = class_lookup(arg(0));
-            if t == VERSION_CLASS { deliver(m,intern_class(t)) } else {
-                if t != WORD && (n == 3 && arg(1) == 0 || prepare(f,pc,t)) { deliver(m,class_for(t)) }
-            }
-        } else {
-        if !shared && platform(owner) == CLASS_LOADER && arg(0) == cell(LOADER_REF) &&
-            api(m,"loadClass","(Ljava/lang/String;)Ljava/lang/Class;") {
-            let t = class_lookup(arg(1));
-            if t != WORD { deliver(m,if t == VERSION_CLASS { intern_class(t) } else { class_for(t) }) }
-        } else {
-        if !shared && kind_of(arg(0)) == JAVA_CTOR &&
-            api(m,"newInstance","([Ljava/lang/Object;)Ljava/lang/Object;") {
-            let args = arg(1);
-            let id = construction_target(arg(0),args);
-            if id != WORD && prepare(f,pc,method_type(id)) { begin_construction(m,id,args) }
-        } else {
-            let access = if !shared && kind_of(arg(0)) == JAVA_FIELD { static_owner(m,arg(0)) } else { WORD };
-            if access == WORD || prepare(f,pc,access) {
+            let direct_fw = if shared {
+                let ocs = CLASSES + (owner & 32767)*4;
+                cell(sat_add(ocs,2)) != 0 && cell(sat_add(ocs,2)) != JAVA_CLASS+1
+            } else {
+                rk != CLASS_LOADER && rk != JAVA_CTOR && rk != JAVA_FIELD
+            };
+            if direct_fw {
                 let result = framework_call(m,shared);
-                if cell(DEPTH) != 0 && frame() == f && cell(EXCEPTION_REF) == 0 { deliver(m,result) }
-            }
-        }}}}
+                if cell(DEPTH) != 0 && cell(sat_add(STACK,cell(DEPTH))) == f && cell(EXCEPTION_REF) == 0 {
+                    if pic_hit {
+                        let rinfo = cell(sat_add(pic,3));
+                        let rkind = (rinfo/65536) & 3;
+                        if rkind == 1 {
+                            if result > WORD { stop("DEX expected a 32-bit value",result) }
+                        } else {
+                            if rkind == 2 && result != 0 {
+                                let rtype = (rinfo/1048576) & 65535;
+                                let rok = if result >= OBJECT && result < STRING && (result & OBJECT_MASK) < cell(NOBJECTS) {
+                                    let rs = object_index(result);
+                                    if cell(sat_add(rs,HANDLE)) == result {
+                                        let vt = cell(sat_add(rs,TYPE));
+                                        if vt == rtype { true } else {
+                                            let tcs = CLASSES + (rtype & 32767)*4;
+                                            if cell(tcs) == 0 && cell(sat_add(tcs,2)) == 2 { cell(sat_add(rs,KIND)) != UNKNOWN }
+                                            else {
+                                                vt != WORD && (cell(sat_add(TYPE_LETTER_CACHE,rtype & 32767)) & 255) == 76 &&
+                                                cell(sat_add(INHERITS_CACHE,(wrap_mul(vt,31) ^ rtype) & 4095)) == (wrap_mul(wrap_mul(vt & 32767,32768) | (rtype & 32767),4) | 2)
+                                            }
+                                        }
+                                    } else { false }
+                                } else { false };
+                                if !rok && !assignable(result,rtype) { stop("Invalid DEX reference type",rtype) }
+                            }
+                        };
+                        let sr0 = put_cell(RESULT,result);
+                        let sr1 = put_cell(RESULT_KIND,rkind);
+                    } else { deliver(m,result) }
+                }
+            } else { call_slow(f,pc,m,shared,owner,n) }
+        }
     }
 }
 private fn field(f:u64,pc:u64,op:u64,a:u64,requested:u64) -> unit needs { native } {
+    let s_tpc = put_cell(sat_add(f,THROW_PC),pc);
     let shared = op >= 96;
     let store = op >= 89 && op < 96 || op >= 103;
     let dest = if shared { a } else { a & 15 };
@@ -330,6 +488,7 @@ private fn references(f:u64,pc:u64,op:u64,a:u64,b:u64,c:u64) -> unit needs { nat
     if op == 38 { fill_array(f,pc,reg(f,a),b | wrap_mul(c,65536)) }
 }
 private fn dispatch(f:u64,pc:u64,op:u64,a:u64,b:u64,c:u64) -> unit needs { native } {
+    let s_tpc = put_cell(sat_add(f,THROW_PC),pc);
     let exception = cell(EXCEPTION_REF);
     if exception != 0 { let s = put_cell(EXCEPTION_REF,0); };
     let previous = cell(RESULT_KIND);
@@ -451,167 +610,257 @@ fn run_frames(floor:u64) -> unit needs { native } {
         let pc = cell(sat_add(f,PC));
         if pc >= cell(sat_add(f,UNITS)) { stop("DEX branch or program counter outside method",pc) };
         let width = packed_get(sat_add(cell(sat_add(f,MARKS)),pc));
-        if width < 1 || width > 5 { stop("DEX branch is not an instruction boundary",pc) };
+        if wrap_sub(width,1) > 4 { stop("DEX branch is not an instruction boundary",pc) };
         let at = sat_add(cell(sat_add(f,CODE)),wrap_mul(pc,2));
         let words = packed_word(sat_add(IMAGE,at));
         let first = words & 65535;
         let op = first & 255;
         let a = first/256;
-        let second = if width >= 2 { (words/65536) & 65535 } else { 0 };
-        let third = if width >= 3 { (words/4294967296) & 65535 } else { 0 };
-        let s_tpc = put_cell(sat_add(f,THROW_PC),pc);
+        let second = (words/65536) & 65535;
         let s_pc = put_cell(sat_add(f,PC),sat_add(pc,width));
         if op < 10 || op > 13 {
             if cell(EXCEPTION_REF) != 0 { let s = put_cell(EXCEPTION_REF,0); };
             if cell(RESULT_KIND) != 0 { let s = put_cell(RESULT_KIND,0); };
         };
-        if op >= 82 {
-            if op <= 109 {
-                if op == 82 || op == 84 || op == 85 {
+        if op >= 50 {
+            if op >= 82 {
+                if op <= 109 {
                     let ic = sat_add(918400,wrap_mul(second & 4095,2));
                     let rmax = cell(sat_add(f,REGISTERS));
                     let base = sat_add(f,FRAME_HEADER);
-                    let r_rec = a/16;
-                    let dst = a & 15;
-                    if cell(ic) == sat_add(second,1) && r_rec < rmax && dst < rmax {
+                    if cell(ic) == sat_add(second,1) {
                         let meta = cell(sat_add(ic,1));
+                        let id = meta & 65535;
                         let owner = (meta/65536) & 65535;
+                        let ftype = (meta/4294967296) & 65535;
                         let sk = (meta/281474976710656) & 7;
                         let is_static = (meta/2251799813685248) & 1;
                         let off = meta/4503599627370496;
-                        let receiver = cell(sat_add(base,r_rec));
-                        let rn = receiver & OBJECT_MASK;
-                        let rslot = if rn < 4096 { OBJECTS + (rn & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(rn,4095),56)) };
-                        if sat_sub(op,82) == sk && is_static == 0 && receiver >= OBJECT && receiver < STRING &&
-                            rn < cell(NOBJECTS) && cell(sat_add(rslot,HANDLE)) == receiver && cell(sat_add(rslot,TYPE)) == owner {
-                            let block = cell(sat_add(rslot,INSTANCE_FIELDS));
-                            let val = if block != 0 && off < cell(block) { cell(sat_add(block,sat_add(off,1))) } else { 0 };
-                            let s0 = put_cell(sat_add(base,dst),val);
-                        } else { field(f,pc,op,a,second) }
+                        if op < 96 {
+                            let store = op >= 89;
+                            let op_sk = if store { sat_sub(op,89) } else { sat_sub(op,82) };
+                            let r_rec = a/16;
+                            let dst = a & 15;
+                            let wide = op_sk == 1;
+                            if op_sk == sk && is_static == 0 && r_rec < rmax && (if wide { sat_add(dst,1) < rmax } else { dst < rmax }) {
+                                let receiver = cell(sat_add(base,r_rec));
+                                let rn = receiver & OBJECT_MASK;
+                                let rslot = if rn < 4096 { OBJECTS + (rn & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(rn,4095),56)) };
+                                let valid_rec = receiver >= OBJECT && receiver < STRING && rn < cell(NOBJECTS) && cell(sat_add(rslot,HANDLE)) == receiver;
+                                let rtype = if valid_rec { cell(sat_add(rslot,TYPE)) } else { WORD };
+                                let match_owner = valid_rec && (rtype == owner ||
+                                    (rtype != WORD && (cell(sat_add(TYPE_LETTER_CACHE,owner & 32767)) & 255) == 76 &&
+                                    cell(sat_add(INHERITS_CACHE,(wrap_mul(rtype,31) ^ owner) & 4095)) == (wrap_mul(wrap_mul(rtype & 32767,32768) | (owner & 32767),4) | 2)));
+                                if match_owner {
+                                    let block = cell(sat_add(rslot,INSTANCE_FIELDS));
+                                    if !store {
+                                        let val = if block != 0 && off < cell(block) { cell(sat_add(block,sat_add(off,1))) } else { 0 };
+                                        if wide {
+                                            let s0 = put_cell(sat_add(base,dst),val & WORD);
+                                            let s1 = put_cell(sat_add(base,sat_add(dst,1)),val/4294967296);
+                                        } else {
+                                            let s0 = put_cell(sat_add(base,dst),val);
+                                        }
+                                    } else {
+                                        if block != 0 && off < cell(block) {
+                                            if wide {
+                                                let v0 = cell(sat_add(base,dst));
+                                                let v1 = cell(sat_add(base,sat_add(dst,1)));
+                                                if v0 != UNSET && v1 != UNSET && v0 <= WORD && v1 <= WORD {
+                                                    let s0 = put_cell(sat_add(block,sat_add(off,1)),v0 | wrap_mul(v1,4294967296));
+                                                } else { field(f,pc,op,a,second) }
+                                            } else {
+                                                let raw = cell(sat_add(base,dst));
+                                                if raw == UNSET { stop("Uninitialized DEX register",dst) };
+                                                if sk != 2 {
+                                                    if raw > WORD { stop("DEX expected a 32-bit value",raw) };
+                                                    let s0 = put_cell(sat_add(block,sat_add(off,1)),raw & WORD);
+                                                } else {
+                                                    let ok = if raw == 0 { true } else {
+                                                        if raw >= OBJECT && raw < STRING && (raw & OBJECT_MASK) < cell(NOBJECTS) {
+                                                            let vs = object_index(raw);
+                                                            if cell(sat_add(vs,HANDLE)) == raw {
+                                                                let vt = cell(sat_add(vs,TYPE));
+                                                                if vt == ftype { true } else {
+                                                                    let tcs = CLASSES + (ftype & 32767)*4;
+                                                                    if cell(tcs) == 0 && cell(sat_add(tcs,2)) == 2 { cell(sat_add(vs,KIND)) != UNKNOWN }
+                                                                    else {
+                                                                        vt != WORD && (cell(sat_add(TYPE_LETTER_CACHE,ftype & 32767)) & 255) == 76 &&
+                                                                        cell(sat_add(INHERITS_CACHE,(wrap_mul(vt,31) ^ ftype) & 4095)) == (wrap_mul(wrap_mul(vt & 32767,32768) | (ftype & 32767),4) | 2)
+                                                                    }
+                                                                }
+                                                            } else { false }
+                                                        } else { false }
+                                                    };
+                                                    if ok {
+                                                        let s0 = put_cell(sat_add(block,sat_add(off,1)),raw);
+                                                    } else { field(f,pc,op,a,second) }
+                                                }
+                                            }
+                                        } else { field(f,pc,op,a,second) }
+                                    }
+                                } else { field(f,pc,op,a,second) }
+                            } else { field(f,pc,op,a,second) }
+                        } else {
+                            let store = op >= 103;
+                            let op_sk = if store { sat_sub(op,103) } else { sat_sub(op,96) };
+                            let wide = op_sk == 1;
+                            if op_sk == sk && is_static != 0 && (if wide { sat_add(a,1) < rmax } else { a < rmax }) {
+                                let fslot = sat_add(FIELDS,sat_add(wrap_mul(id & 32767,2),1));
+                                if !store {
+                                    let val = cell(fslot);
+                                    if wide {
+                                        let s0 = put_cell(sat_add(base,a),val & WORD);
+                                        let s1 = put_cell(sat_add(base,sat_add(a,1)),val/4294967296);
+                                    } else {
+                                        let s0 = put_cell(sat_add(base,a),val);
+                                    }
+                                } else {
+                                    if wide {
+                                        let v0 = cell(sat_add(base,a));
+                                        let v1 = cell(sat_add(base,sat_add(a,1)));
+                                        if v0 != UNSET && v1 != UNSET && v0 <= WORD && v1 <= WORD {
+                                            let s0 = put_cell(fslot,v0 | wrap_mul(v1,4294967296));
+                                        } else { field(f,pc,op,a,second) }
+                                    } else {
+                                        let raw = cell(sat_add(base,a));
+                                        if raw == UNSET { stop("Uninitialized DEX register",a) };
+                                        if sk != 2 {
+                                            if raw > WORD { stop("DEX expected a 32-bit value",raw) };
+                                            let s0 = put_cell(fslot,raw & WORD);
+                                        } else {
+                                            let ok = if raw == 0 { true } else {
+                                                if raw >= OBJECT && raw < STRING && (raw & OBJECT_MASK) < cell(NOBJECTS) {
+                                                    let vs = object_index(raw);
+                                                    cell(sat_add(vs,HANDLE)) == raw && cell(sat_add(vs,TYPE)) == ftype
+                                                } else { false }
+                                            };
+                                            if ok { let s0 = put_cell(fslot,raw); } else { field(f,pc,op,a,second) }
+                                        }
+                                    }
+                                }
+                            } else { field(f,pc,op,a,second) }
+                        }
                     } else { field(f,pc,op,a,second) }
                 } else {
-                if op == 96 || op == 98 || op == 99 {
-                    let ic = sat_add(918400,wrap_mul(second & 4095,2));
+                if op <= 120 { call(f,pc,op,a,second,(words/4294967296) & 65535) } else {
+                if op >= 144 {
+                    if op >= 208 {
+                        if op <= 223 && op != 211 && op != 212 && op != 219 && op != 220 {
+                            let rmax = cell(sat_add(f,REGISTERS));
+                            let base = sat_add(f,FRAME_HEADER);
+                            let islit16 = op <= 215;
+                            let dst = if islit16 { a & 15 } else { a };
+                            let r1 = if islit16 { a/16 } else { second & 255 };
+                            if dst >= rmax || r1 >= rmax { stop("Invalid DEX register",r1) };
+                            let x = cell(sat_add(base,r1));
+                            if x == UNSET { stop("Uninitialized DEX register",r1) };
+                            if x > WORD { stop("DEX expected a 32-bit value",x) };
+                            let y = if islit16 { extend(second,32768) } else { extend(second/256,128) };
+                            let res = if op == 208 || op == 216 { wrap_add(x,y) & WORD } else {
+                                if op == 209 || op == 217 { wrap_sub(y,x) & WORD } else {
+                                if op == 210 || op == 218 { wrap_mul(x,y) & WORD } else {
+                                if op == 213 || op == 221 { x & y } else {
+                                if op == 214 || op == 222 { x | y } else { x ^ y } }}}};
+                            let s = put_cell(sat_add(base,dst),res);
+                        } else { dispatch(f,pc,op,a,second,0) }
+                    } else {
+                    if op >= 176 && op <= 183 && op != 179 && op != 180 ||
+                        op >= 198 && op <= 201 ||
+                        op >= 144 && op <= 151 && op != 147 && op != 148 ||
+                        op >= 166 && op <= 169 {
+                        let rmax = cell(sat_add(f,REGISTERS));
+                        let base = sat_add(f,FRAME_HEADER);
+                        let is2 = op >= 176;
+                        let dst = if is2 { a & 15 } else { a };
+                        let r1 = if is2 { dst } else { second & 255 };
+                        let r2 = if is2 { a/16 } else { second/256 };
+                        if dst >= rmax || r1 >= rmax || r2 >= rmax { stop("Invalid DEX register",r1) };
+                        let x = cell(sat_add(base,r1));
+                        let y = cell(sat_add(base,r2));
+                        if x == UNSET || y == UNSET { stop("Uninitialized DEX register",r1) };
+                        if x > WORD || y > WORD { stop("DEX expected a 32-bit value",x) };
+                        let res = if op == 144 || op == 176 { wrap_add(x,y) & WORD } else {
+                            if op == 145 || op == 177 { wrap_sub(x,y) & WORD } else {
+                            if op == 146 || op == 178 { wrap_mul(x,y) & WORD } else {
+                            if op == 149 || op == 181 { x & y } else {
+                            if op == 150 || op == 182 { x | y } else {
+                            if op == 151 || op == 183 { x ^ y } else {
+                            if op == 166 || op == 198 { f32_add_bits(x,y) } else {
+                            if op == 167 || op == 199 { f32_sub_bits(x,y) } else {
+                            if op == 168 || op == 200 { f32_mul_bits(x,y) } else { f32_div_bits(x,y) }
+                            }}}}}}}};
+                        let s = put_cell(sat_add(base,dst),res);
+                    } else {
+                    if op == 155 || op == 156 || op >= 160 && op <= 165 ||
+                        op == 187 || op == 188 || op >= 192 && op <= 197 {
+                        let rmax = cell(sat_add(f,REGISTERS));
+                        let base = sat_add(f,FRAME_HEADER);
+                        let is2 = op >= 187;
+                        let dst = if is2 { a & 15 } else { a };
+                        let r1 = if is2 { dst } else { second & 255 };
+                        let r2 = if is2 { a/16 } else { second/256 };
+                        let sub_op = if is2 { sat_sub(op,187) } else { sat_sub(op,155) };
+                        let is_sh = sub_op >= 8;
+                        if sat_add(dst,1) >= rmax || sat_add(r1,1) >= rmax || (if is_sh { r2 >= rmax } else { sat_add(r2,1) >= rmax }) {
+                            stop("Invalid DEX register",r1)
+                        };
+                        let x0 = cell(sat_add(base,r1));
+                        let x1 = cell(sat_add(base,sat_add(r1,1)));
+                        if x0 == UNSET || x1 == UNSET { stop("Uninitialized DEX register",r1) };
+                        if x0 > WORD || x1 > WORD { stop("DEX expected a 32-bit value",x0) };
+                        let xv = x0 | wrap_mul(x1,4294967296);
+                        let yv = if is_sh {
+                            let s0 = cell(sat_add(base,r2));
+                            if s0 == UNSET { stop("Uninitialized DEX register",r2) };
+                            if s0 > WORD { stop("DEX expected a 32-bit value",s0) };
+                            s0
+                        } else {
+                            let y0 = cell(sat_add(base,r2));
+                            let y1 = cell(sat_add(base,sat_add(r2,1)));
+                            if y0 == UNSET || y1 == UNSET { stop("Uninitialized DEX register",r2) };
+                            if y0 > WORD || y1 > WORD { stop("DEX expected a 32-bit value",y0) };
+                            y0 | wrap_mul(y1,4294967296)
+                        };
+                        let res = if sub_op == 0 { wrap_add(xv,yv) } else {
+                            if sub_op == 1 { wrap_sub(xv,yv) } else {
+                            if sub_op == 5 { xv & yv } else {
+                            if sub_op == 6 { xv | yv } else {
+                            if sub_op == 7 { xv ^ yv } else { wide_binary(sat_add(sub_op,11),xv,yv) }
+                            }}}};
+                        let s0 = put_cell(sat_add(base,dst),res & WORD);
+                        let s1 = put_cell(sat_add(base,sat_add(dst,1)),res/4294967296);
+                    } else { dispatch(f,pc,op,a,second,0) }}}
+                } else {
+                if op == 129 || op == 130 || op == 132 || op == 135 {
                     let rmax = cell(sat_add(f,REGISTERS));
-                    if cell(ic) == sat_add(second,1) && a < rmax {
-                        let meta = cell(sat_add(ic,1));
-                        let id = meta & 65535;
-                        let sk = (meta/281474976710656) & 7;
-                        let is_static = (meta/2251799813685248) & 1;
-                        if sat_sub(op,96) == sk && is_static != 0 {
-                            let val = cell(sat_add(FIELDS,sat_add(wrap_mul(id & 32767,2),1)));
-                            let s0 = put_cell(sat_add(f,sat_add(FRAME_HEADER,a)),val);
-                        } else { field(f,pc,op,a,second) }
-                    } else { field(f,pc,op,a,second) }
-                } else { field(f,pc,op,a,second) }}
+                    let base = sat_add(f,FRAME_HEADER);
+                    let dst = a & 15;
+                    let src = a/16;
+                    if op == 129 {
+                        if sat_add(dst,1) >= rmax || src >= rmax { stop("Invalid DEX register",dst) };
+                        let raw = cell(sat_add(base,src));
+                        if raw == UNSET { stop("Uninitialized DEX register",src) };
+                        if raw > WORD { stop("DEX expected a 32-bit value",raw) };
+                        let s0 = put_cell(sat_add(base,dst),raw);
+                        let s1 = put_cell(sat_add(base,sat_add(dst,1)),if raw >= SIGN { WORD } else { 0 });
+                    } else {
+                    if op == 132 {
+                        if dst >= rmax || sat_add(src,1) >= rmax { stop("Invalid DEX register",src) };
+                        let lo = cell(sat_add(base,src));
+                        let hi = cell(sat_add(base,sat_add(src,1)));
+                        if lo == UNSET || hi == UNSET { stop("Uninitialized DEX register",src) };
+                        if lo > WORD || hi > WORD { stop("DEX expected a 32-bit value",lo) };
+                        let s0 = put_cell(sat_add(base,dst),lo);
+                    } else {
+                        if dst >= rmax || src >= rmax { stop("Invalid DEX register",src) };
+                        let raw = cell(sat_add(base,src));
+                        if raw == UNSET { stop("Uninitialized DEX register",src) };
+                        if raw > WORD { stop("DEX expected a 32-bit value",raw) };
+                        let s0 = put_cell(sat_add(base,dst),if op == 130 { f32_from_i32_bits(raw) } else { i32_trunc_sat_f32_bits(raw) });
+                    }}
+                } else { dispatch(f,pc,op,a,second,0) }}}}
             } else {
-            if op <= 120 { call(f,pc,op,a,second,third) } else {
-            if op == 129 || op == 130 || op == 132 || op == 135 {
-                let rmax = cell(sat_add(f,REGISTERS));
-                let base = sat_add(f,FRAME_HEADER);
-                let dst = a & 15;
-                let src = a/16;
-                if op == 129 {
-                    if sat_add(dst,1) >= rmax || src >= rmax { stop("Invalid DEX register",dst) };
-                    let raw = cell(sat_add(base,src));
-                    if raw == UNSET { stop("Uninitialized DEX register",src) };
-                    if raw > WORD { stop("DEX expected a 32-bit value",raw) };
-                    let s0 = put_cell(sat_add(base,dst),raw);
-                    let s1 = put_cell(sat_add(base,sat_add(dst,1)),if raw >= SIGN { WORD } else { 0 });
-                } else {
-                if op == 132 {
-                    if dst >= rmax || sat_add(src,1) >= rmax { stop("Invalid DEX register",src) };
-                    let lo = cell(sat_add(base,src));
-                    let hi = cell(sat_add(base,sat_add(src,1)));
-                    if lo == UNSET || hi == UNSET { stop("Uninitialized DEX register",src) };
-                    if lo > WORD || hi > WORD { stop("DEX expected a 32-bit value",lo) };
-                    let s0 = put_cell(sat_add(base,dst),lo);
-                } else {
-                    if dst >= rmax || src >= rmax { stop("Invalid DEX register",src) };
-                    let raw = cell(sat_add(base,src));
-                    if raw == UNSET { stop("Uninitialized DEX register",src) };
-                    if raw > WORD { stop("DEX expected a 32-bit value",raw) };
-                    let s0 = put_cell(sat_add(base,dst),if op == 130 { f32_from_i32_bits(raw) } else { i32_trunc_sat_f32_bits(raw) });
-                }}
-            } else {
-            if op >= 144 && op <= 151 && op != 147 && op != 148 ||
-                op >= 166 && op <= 169 ||
-                op >= 176 && op <= 183 && op != 179 && op != 180 ||
-                op >= 198 && op <= 201 ||
-                op >= 208 && op <= 215 && op != 209 && op != 211 && op != 212 ||
-                op >= 216 && op <= 223 && op != 217 && op != 219 && op != 220 {
-                let rmax = cell(sat_add(f,REGISTERS));
-                let base = sat_add(f,FRAME_HEADER);
-                let is2 = op >= 176 && op <= 201;
-                let islit16 = op >= 208 && op <= 215;
-                let islit8 = op >= 216;
-                let dst = if is2 || islit16 { a & 15 } else { a };
-                let r1 = if is2 { a & 15 } else { if islit16 { a/16 } else { second & 255 } };
-                if dst >= rmax || r1 >= rmax { stop("Invalid DEX register",r1) };
-                let x = cell(sat_add(base,r1));
-                if x == UNSET { stop("Uninitialized DEX register",r1) };
-                if x > WORD { stop("DEX expected a 32-bit value",x) };
-                let y = if islit16 { extend(second,32768) } else { if islit8 { extend(second/256,128) } else {
-                    let r2 = if is2 { a/16 } else { second/256 };
-                    if r2 >= rmax { stop("Invalid DEX register",r2) };
-                    let rv = cell(sat_add(base,r2));
-                    if rv == UNSET { stop("Uninitialized DEX register",r2) };
-                    if rv > WORD { stop("DEX expected a 32-bit value",rv) };
-                    rv
-                }};
-                let res = if op == 144 || op == 176 || op == 208 || op == 216 { wrap_add(x,y) & WORD } else {
-                    if op == 145 || op == 177 { wrap_sub(x,y) & WORD } else {
-                    if op == 146 || op == 178 || op == 210 || op == 218 { wrap_mul(x,y) & WORD } else {
-                    if op == 149 || op == 181 || op == 213 || op == 221 { x & y } else {
-                    if op == 150 || op == 182 || op == 214 || op == 222 { x | y } else {
-                    if op == 151 || op == 183 || op == 215 || op == 223 { x ^ y } else {
-                    if op == 166 || op == 198 { f32_add_bits(x,y) } else {
-                    if op == 167 || op == 199 { f32_sub_bits(x,y) } else {
-                    if op == 168 || op == 200 { f32_mul_bits(x,y) } else { f32_div_bits(x,y) }
-                    }}}}}}}};
-                let s = put_cell(sat_add(base,dst),res);
-            } else {
-            if op == 155 || op == 156 || op >= 160 && op <= 165 ||
-                op == 187 || op == 188 || op >= 192 && op <= 197 {
-                let rmax = cell(sat_add(f,REGISTERS));
-                let base = sat_add(f,FRAME_HEADER);
-                let is2 = op >= 187;
-                let dst = if is2 { a & 15 } else { a };
-                let r1 = if is2 { dst } else { second & 255 };
-                let r2 = if is2 { a/16 } else { second/256 };
-                let sub_op = if is2 { sat_sub(op,187) } else { sat_sub(op,155) };
-                let is_sh = sub_op >= 8;
-                if sat_add(dst,1) >= rmax || sat_add(r1,1) >= rmax || (if is_sh { r2 >= rmax } else { sat_add(r2,1) >= rmax }) {
-                    stop("Invalid DEX register",r1)
-                };
-                let x0 = cell(sat_add(base,r1));
-                let x1 = cell(sat_add(base,sat_add(r1,1)));
-                if x0 == UNSET || x1 == UNSET { stop("Uninitialized DEX register",r1) };
-                if x0 > WORD || x1 > WORD { stop("DEX expected a 32-bit value",x0) };
-                let xv = x0 | wrap_mul(x1,4294967296);
-                let yv = if is_sh {
-                    let s0 = cell(sat_add(base,r2));
-                    if s0 == UNSET { stop("Uninitialized DEX register",r2) };
-                    if s0 > WORD { stop("DEX expected a 32-bit value",s0) };
-                    s0
-                } else {
-                    let y0 = cell(sat_add(base,r2));
-                    let y1 = cell(sat_add(base,sat_add(r2,1)));
-                    if y0 == UNSET || y1 == UNSET { stop("Uninitialized DEX register",r2) };
-                    if y0 > WORD || y1 > WORD { stop("DEX expected a 32-bit value",y0) };
-                    y0 | wrap_mul(y1,4294967296)
-                };
-                let res = if sub_op == 0 { wrap_add(xv,yv) } else {
-                    if sub_op == 1 { wrap_sub(xv,yv) } else {
-                    if sub_op == 5 { xv & yv } else {
-                    if sub_op == 6 { xv | yv } else {
-                    if sub_op == 7 { xv ^ yv } else { wide_binary(sat_add(sub_op,11),xv,yv) }
-                    }}}};
-                let s0 = put_cell(sat_add(base,dst),res & WORD);
-                let s1 = put_cell(sat_add(base,sat_add(dst,1)),res/4294967296);
-            } else { dispatch(f,pc,op,a,second,third) }}}}}
-        } else {
-        if op >= 50 {
             if op <= 61 {
                 let rmax = cell(sat_add(f,REGISTERS));
                 let base = sat_add(f,FRAME_HEADER);
@@ -655,12 +904,19 @@ fn run_frames(floor:u64) -> unit needs { native } {
                 let rslot = object_slot(ref);
                 if cell(sat_add(rslot,KIND)) != ARRAY { stop("Expected a DEX array",ref) };
                 if index >= cell(sat_add(rslot,ARRAY_LENGTH)) { stop("DEX array index out of bounds",index) };
-                let elem = type_second_letter(cell(sat_add(rslot,TYPE)));
+                let rt = cell(sat_add(rslot,TYPE));
+                let tlc = cell(sat_add(TYPE_LETTER_CACHE,rt & 32767));
+                let elem = if tlc != 0 { tlc/256 } else { type_second_letter(rt) };
                 let kind = sat_sub(op,68)%7;
                 if kind != storage_kind(elem) { stop("Invalid DEX array instruction",op) };
                 let elem_at = sat_add(cell(sat_add(rslot,ARRAY_START)),index);
                 if op < 75 {
-                    if op == 69 { store_wide(f,a,cell(elem_at)) } else {
+                    if op == 69 {
+                        if sat_add(a,1) >= rmax { stop("Invalid DEX register",a) };
+                        let val = cell(elem_at);
+                        let s0 = put_cell(sat_add(base,a),val & WORD);
+                        let s1 = put_cell(sat_add(base,sat_add(a,1)),val/4294967296);
+                    } else {
                         if a >= rmax { stop("Invalid DEX register",a) };
                         let s = put_cell(sat_add(base,a),cell(elem_at));
                     }
@@ -669,7 +925,12 @@ fn run_frames(floor:u64) -> unit needs { native } {
                         let stored = store_array_item(ref,index,reg(f,a));
                     } else {
                         if op == 76 {
-                            let s = put_cell(elem_at,wide_reg(f,a));
+                            if sat_add(a,1) >= rmax { stop("Invalid DEX register",a) };
+                            let v0 = cell(sat_add(base,a));
+                            let v1 = cell(sat_add(base,sat_add(a,1)));
+                            if v0 == UNSET || v1 == UNSET { stop("Uninitialized DEX register",a) };
+                            if v0 > WORD || v1 > WORD { stop("DEX expected a 32-bit value",v0) };
+                            let s = put_cell(elem_at,v0 | wrap_mul(v1,4294967296));
                         } else {
                             if a >= rmax { stop("Invalid DEX register",a) };
                             let raw = cell(sat_add(base,a));
@@ -683,77 +944,139 @@ fn run_frames(floor:u64) -> unit needs { native } {
                         }
                     }
                 }
-            } else { dispatch(f,pc,op,a,second,third) }}
+            } else { dispatch(f,pc,op,a,second,0) }}}
         } else {
-        if op >= 18 && op <= 26 {
+        if op <= 17 {
+            if op >= 14 {
+                let m = cell(sat_add(f,METHOD));
+                let d = cell(DEPTH);
+                let pic = sat_add(934784,wrap_mul(m & 4095,4));
+                if cell(pic) == sat_add(m,1) && cell(sat_add(CHECK_FRAMES,d)) == 0 {
+                    let actual = if op == 14 { 0 } else { if op == 15 { 1 } else { if op == 16 { 3 } else { 2 } } };
+                    let rinfo = cell(sat_add(pic,3));
+                    if ((rinfo/65536) & 3) != actual { stop("Invalid DEX return instruction",m) };
+                    let rmax = cell(sat_add(f,REGISTERS));
+                    let base = sat_add(f,FRAME_HEADER);
+                    if actual == 0 {
+                        let s0 = put_cell(RESULT,0);
+                        let s1 = put_cell(RESULT_KIND,0);
+                        let s2 = put_cell(DEPTH,sat_sub(d,1));
+                    } else {
+                    if actual == 1 {
+                        if a >= rmax { stop("Invalid DEX register",a) };
+                        let val = cell(sat_add(base,a));
+                        if val == UNSET { stop("Uninitialized DEX register",a) };
+                        if val > WORD { stop("DEX expected a 32-bit value",val) };
+                        let s0 = put_cell(RESULT,val);
+                        let s1 = put_cell(RESULT_KIND,1);
+                        let s2 = put_cell(DEPTH,sat_sub(d,1));
+                    } else {
+                    if actual == 3 {
+                        if sat_add(a,1) >= rmax { stop("Invalid DEX register",a) };
+                        let v0 = cell(sat_add(base,a));
+                        let v1 = cell(sat_add(base,sat_add(a,1)));
+                        if v0 == UNSET || v1 == UNSET { stop("Uninitialized DEX register",a) };
+                        if v0 > WORD || v1 > WORD { stop("DEX expected a 32-bit value",v0) };
+                        let s0 = put_cell(RESULT,v0 | wrap_mul(v1,4294967296));
+                        let s1 = put_cell(RESULT_KIND,3);
+                        let s2 = put_cell(DEPTH,sat_sub(d,1));
+                    } else {
+                        if a >= rmax { stop("Invalid DEX register",a) };
+                        let val = cell(sat_add(base,a));
+                        if val == UNSET { stop("Uninitialized DEX register",a) };
+                        if val != 0 {
+                            let rtype = (rinfo/1048576) & 65535;
+                            let rok = if val >= OBJECT && val < STRING && (val & OBJECT_MASK) < cell(NOBJECTS) {
+                                let vs = object_index(val);
+                                if cell(sat_add(vs,HANDLE)) == val {
+                                    let vt = cell(sat_add(vs,TYPE));
+                                    if vt == rtype { true } else {
+                                        let tcs = CLASSES + (rtype & 32767)*4;
+                                        if cell(tcs) == 0 && cell(sat_add(tcs,2)) == 2 { cell(sat_add(vs,KIND)) != UNKNOWN }
+                                        else {
+                                            vt != WORD && (cell(sat_add(TYPE_LETTER_CACHE,rtype & 32767)) & 255) == 76 &&
+                                            cell(sat_add(INHERITS_CACHE,(wrap_mul(vt,31) ^ rtype) & 4095)) == (wrap_mul(wrap_mul(vt & 32767,32768) | (rtype & 32767),4) | 2)
+                                        }
+                                    }
+                                } else { false }
+                            } else { false };
+                            if !rok && !assignable(val,rtype) { stop("Invalid DEX reference type",rtype) }
+                        };
+                        let s0 = put_cell(RESULT,val);
+                        let s1 = put_cell(RESULT_KIND,2);
+                        let s2 = put_cell(DEPTH,sat_sub(d,1));
+                    }}}
+                } else { leave_method(f,op,a) };
+                let nd = cell(DEPTH);
+                if nd != 0 {
+                    let caller = cell(sat_add(STACK,nd));
+                    if cell(sat_add(caller,PC)) > WORD { finish_accessor(caller,cell(sat_add(caller,PC))) }
+                }
+            } else {
+            if op >= 10 {
+                if op <= 12 {
+                    if cell(EXCEPTION_REF) != 0 { let s = put_cell(EXCEPTION_REF,0); };
+                    let prev = cell(RESULT_KIND);
+                    if prev != 0 { let s = put_cell(RESULT_KIND,0); };
+                    if op == 11 {
+                        if prev != 3 { stop("Invalid DEX move-result-wide",pc) };
+                        if sat_add(a,1) >= cell(sat_add(f,REGISTERS)) { stop("Invalid DEX register",a) };
+                        let res = cell(RESULT);
+                        let base = sat_add(f,FRAME_HEADER);
+                        let s0 = put_cell(sat_add(base,a),res & WORD);
+                        let s1 = put_cell(sat_add(base,sat_add(a,1)),res/4294967296);
+                    } else {
+                        if prev != (if op == 10 { 1 } else { 2 }) { stop("Invalid DEX move-result",pc) };
+                        if a >= cell(sat_add(f,REGISTERS)) { stop("Invalid DEX register",a) };
+                        let s = put_cell(sat_add(f,sat_add(FRAME_HEADER,a)),cell(RESULT));
+                    }
+                } else { dispatch(f,pc,op,a,second,0) }
+            } else {
+            if op == 1 || op == 7 || op == 2 || op == 8 {
+                let rmax = cell(sat_add(f,REGISTERS));
+                let base = sat_add(f,FRAME_HEADER);
+                let dst = if op == 1 || op == 7 { a & 15 } else { a };
+                let src = if op == 1 || op == 7 { a/16 } else { second };
+                if dst >= rmax || src >= rmax { stop("Invalid DEX register",src) };
+                let val = cell(sat_add(base,src));
+                if val == UNSET { stop("Uninitialized DEX register",src) };
+                let s = put_cell(sat_add(base,dst),val);
+            } else {
+            if op == 4 || op == 5 {
+                let rmax = cell(sat_add(f,REGISTERS));
+                let base = sat_add(f,FRAME_HEADER);
+                let dst = if op == 4 { a & 15 } else { a };
+                let src = if op == 4 { a/16 } else { second };
+                if sat_add(dst,1) >= rmax || sat_add(src,1) >= rmax { stop("Invalid DEX register",src) };
+                let v0 = cell(sat_add(base,src));
+                let v1 = cell(sat_add(base,sat_add(src,1)));
+                if v0 == UNSET || v1 == UNSET { stop("Uninitialized DEX register",src) };
+                if v0 > WORD || v1 > WORD { stop("DEX expected a 32-bit value",v0) };
+                let s0 = put_cell(sat_add(base,dst),v0);
+                let s1 = put_cell(sat_add(base,sat_add(dst,1)),v1);
+            } else { dispatch(f,pc,op,a,second,(words/4294967296) & 65535) }}}}
+        } else {
+        if op <= 26 {
             let rmax = cell(sat_add(f,REGISTERS));
             let base = sat_add(f,FRAME_HEADER);
             if op <= 21 {
                 let r = if op == 18 { a & 15 } else { a };
                 if r >= rmax { stop("Invalid DEX register",r) };
                 let val = if op == 18 { extend(a/16,8) } else { if op == 19 { extend(second,32768) } else {
-                    if op == 20 { second | wrap_mul(third,65536) } else { wrap_mul(second,65536) } } };
+                    if op == 20 { second | wrap_mul((words/4294967296) & 65535,65536) } else { wrap_mul(second,65536) } } };
                 let s = put_cell(sat_add(base,r),val);
             } else {
             if op == 26 {
                 if a >= rmax { stop("Invalid DEX register",a) };
                 let s = put_cell(sat_add(base,a),literal(second));
             } else {
-            if op == 24 { dispatch(f,pc,op,a,second,third) } else {
+            if op == 24 { dispatch(f,pc,op,a,second,(words/4294967296) & 65535) } else {
                 if sat_add(a,1) >= rmax { stop("Invalid DEX register",a) };
                 let v = if op == 22 { long_word(extend(second,32768)) } else {
-                    if op == 23 { long_word(second | wrap_mul(third,65536)) } else { wrap_mul(second,281474976710656) } };
+                    if op == 23 { long_word(second | wrap_mul((words/4294967296) & 65535,65536)) } else { wrap_mul(second,281474976710656) } };
                 let s0 = put_cell(sat_add(base,a),v & WORD);
                 let s1 = put_cell(sat_add(base,sat_add(a,1)),v/4294967296);
             }}}
-        } else {
-        if op >= 14 && op <= 17 {
-            leave_method(f,op,a);
-            let nd = cell(DEPTH);
-            if nd != 0 {
-                let caller = cell(sat_add(STACK,nd));
-                if cell(sat_add(caller,PC)) > WORD { finish_accessor(caller,cell(sat_add(caller,PC))) }
-            }
-        } else {
-        if op == 1 || op == 7 || op == 2 || op == 8 {
-            let rmax = cell(sat_add(f,REGISTERS));
-            let base = sat_add(f,FRAME_HEADER);
-            let dst = if op == 1 || op == 7 { a & 15 } else { a };
-            let src = if op == 1 || op == 7 { a/16 } else { second };
-            if dst >= rmax || src >= rmax { stop("Invalid DEX register",src) };
-            let val = cell(sat_add(base,src));
-            if val == UNSET { stop("Uninitialized DEX register",src) };
-            let s = put_cell(sat_add(base,dst),val);
-        } else {
-        if op == 4 || op == 5 {
-            let rmax = cell(sat_add(f,REGISTERS));
-            let base = sat_add(f,FRAME_HEADER);
-            let dst = if op == 4 { a & 15 } else { a };
-            let src = if op == 4 { a/16 } else { second };
-            if sat_add(dst,1) >= rmax || sat_add(src,1) >= rmax { stop("Invalid DEX register",src) };
-            let v0 = cell(sat_add(base,src));
-            let v1 = cell(sat_add(base,sat_add(src,1)));
-            if v0 == UNSET || v1 == UNSET { stop("Uninitialized DEX register",src) };
-            if v0 > WORD || v1 > WORD { stop("DEX expected a 32-bit value",v0) };
-            let s0 = put_cell(sat_add(base,dst),v0);
-            let s1 = put_cell(sat_add(base,sat_add(dst,1)),v1);
-        } else {
-        if op == 10 || op == 11 || op == 12 {
-            if cell(EXCEPTION_REF) != 0 { let s = put_cell(EXCEPTION_REF,0); };
-            let prev = cell(RESULT_KIND);
-            if prev != 0 { let s = put_cell(RESULT_KIND,0); };
-            if op == 11 {
-                if prev != 3 { stop("Invalid DEX move-result-wide",pc) };
-                if sat_add(a,1) >= cell(sat_add(f,REGISTERS)) { stop("Invalid DEX register",a) };
-                let res = cell(RESULT);
-                let base = sat_add(f,FRAME_HEADER);
-                let s0 = put_cell(sat_add(base,a),res & WORD);
-                let s1 = put_cell(sat_add(base,sat_add(a,1)),res/4294967296);
-            } else {
-                if prev != (if op == 10 { 1 } else { 2 }) { stop("Invalid DEX move-result",pc) };
-                if a >= cell(sat_add(f,REGISTERS)) { stop("Invalid DEX register",a) };
-                let s = put_cell(sat_add(f,sat_add(FRAME_HEADER,a)),cell(RESULT));
-            }
         } else {
         if op == 40 || op == 41 {
             let delta = if op == 40 { extend(a,128) } else { extend(second,32768) };
@@ -763,7 +1086,7 @@ fn run_frames(floor:u64) -> unit needs { native } {
             if mk < 1 || mk > 5 { stop("DEX branch is not an instruction boundary",target) };
             let s = put_cell(sat_add(f,PC),target);
         } else {
-        if op == 31 || op == 32 || op == 33 {
+        if op >= 31 && op <= 33 {
             let rmax = cell(sat_add(f,REGISTERS));
             let base = sat_add(f,FRAME_HEADER);
             if op == 31 {
@@ -771,9 +1094,21 @@ fn run_frames(floor:u64) -> unit needs { native } {
                 let obj = cell(sat_add(base,a));
                 if obj == UNSET { stop("Uninitialized DEX register",a) };
                 if obj != 0 {
-                    let exact = obj >= OBJECT && obj < STRING && (obj & OBJECT_MASK) < cell(NOBJECTS) &&
-                        cell(sat_add(object_index(obj),HANDLE)) == obj && cell(sat_add(object_index(obj),TYPE)) == second;
-                    if !exact && !assignable(obj,second) { stop("DEX check-cast failed",second) }
+                    let ok = if second < cell(HDR_TYPES) && obj >= OBJECT && obj < STRING && (obj & OBJECT_MASK) < cell(NOBJECTS) {
+                        let os = object_index(obj);
+                        if cell(sat_add(os,HANDLE)) == obj {
+                            let ot = cell(sat_add(os,TYPE));
+                            if ot == second { true } else {
+                                let tcs = CLASSES + (second & 32767)*4;
+                                if cell(tcs) == 0 && cell(sat_add(tcs,2)) == 2 { cell(sat_add(os,KIND)) != UNKNOWN }
+                                else {
+                                    ot != WORD && (cell(sat_add(TYPE_LETTER_CACHE,second & 32767)) & 255) == 76 &&
+                                    cell(sat_add(INHERITS_CACHE,(wrap_mul(ot,31) ^ second) & 4095)) == (wrap_mul(wrap_mul(ot & 32767,32768) | (second & 32767),4) | 2)
+                                }
+                            }
+                        } else { false }
+                    } else { false };
+                    if !ok && !assignable(obj,second) { stop("DEX check-cast failed",second) }
                 }
             } else {
             let lo = a & 15;
@@ -788,12 +1123,56 @@ fn run_frames(floor:u64) -> unit needs { native } {
                 let s = put_cell(sat_add(base,lo),cell(sat_add(rslot,ARRAY_LENGTH)));
             } else {
                 let matched = obj != 0 && (
-                    (obj >= OBJECT && obj < STRING && (obj & OBJECT_MASK) < cell(NOBJECTS) &&
-                        cell(sat_add(object_index(obj),HANDLE)) == obj && cell(sat_add(object_index(obj),TYPE)) == second) ||
+                    (if second < cell(HDR_TYPES) && obj >= OBJECT && obj < STRING && (obj & OBJECT_MASK) < cell(NOBJECTS) {
+                        let os = object_index(obj);
+                        if cell(sat_add(os,HANDLE)) == obj {
+                            let ot = cell(sat_add(os,TYPE));
+                            ot == second ||
+                            (ot != WORD && (cell(sat_add(TYPE_LETTER_CACHE,second & 32767)) & 255) == 76 &&
+                            cell(sat_add(INHERITS_CACHE,(wrap_mul(ot,31) ^ second) & 4095)) == (wrap_mul(wrap_mul(ot & 32767,32768) | (second & 32767),4) | 2))
+                        } else { false }
+                    } else { false }) ||
                     assignable(obj,second)
                 );
                 let s = put_cell(sat_add(base,lo),bit(matched));
             }}
+        } else {
+        if op == 29 || op == 30 {
+            let rmax = cell(sat_add(f,REGISTERS));
+            let base = sat_add(f,FRAME_HEADER);
+            if a >= rmax { stop("Invalid DEX register",a) };
+            let obj = cell(sat_add(base,a));
+            if obj == UNSET { stop("Uninitialized DEX register",a) };
+            if obj >= OBJECT && obj < STRING && (obj & OBJECT_MASK) < cell(NOBJECTS) {
+                let os = object_index(obj);
+                if cell(sat_add(os,HANDLE)) == obj && cell(sat_add(os,KIND)) != 0 {
+                    let mc = cell(MONITOR_COUNT);
+                    if op == 29 {
+                        if mc >= 64 { stop("DEX monitor depth limit exceeded",mc) };
+                        let sm0 = put_cell(sat_add(MONITORS,mc),obj);
+                        let sm1 = put_cell(MONITOR_COUNT,sat_add(mc,1));
+                    } else {
+                        let last = sat_sub(mc,1);
+                        if mc == 0 || cell(sat_add(MONITORS,last)) != obj { stop("Unbalanced DEX monitor",mc) };
+                        let sm1 = put_cell(MONITOR_COUNT,last);
+                    }
+                } else { dispatch(f,pc,op,a,second,0) }
+            } else { dispatch(f,pc,op,a,second,0) }
+        } else {
+        if op == 34 {
+            let rmax = cell(sat_add(f,REGISTERS));
+            if a >= rmax { stop("Invalid DEX register",a) };
+            if second < cell(HDR_TYPES) {
+                let cs = CLASSES + (second & 32767)*4;
+                let k = sat_sub(cell(sat_add(cs,2)),1);
+                if (cell(cs) == 0 || (cell(sat_add(cs,3)) & 1) != 0) &&
+                    cell(sat_add(cs,2)) != 0 && k != UNKNOWN && k != ARRAY && k != JAVA_STRING &&
+                    k != JAVA_CLASS && k != CHARSET && k != STANDARD_CHARSETS && k != CLASS_LOADER &&
+                    k != JAVA_CTOR && k != JAVA_METHOD && k != JAVA_FIELD && k != ATOMIC_FIELDS &&
+                    !(k >= TRUST_FACTORY && k <= SSL_FACTORY) && !(k >= URL_CONNECTION && k <= AUTO_CLOSEABLE && cell(cs) == 0) {
+                    let s = put_cell(sat_add(f,sat_add(FRAME_HEADER,a)),new_object(k,second));
+                } else { dispatch(f,pc,op,a,second,0) }
+            } else { dispatch(f,pc,op,a,second,0) }
         } else {
         if op == 45 || op == 46 || op == 49 {
             let rmax = cell(sat_add(f,REGISTERS));
@@ -821,7 +1200,7 @@ fn run_frames(floor:u64) -> unit needs { native } {
                 };
                 let s = put_cell(sat_add(base,a),cmp);
             }
-        } else { dispatch(f,pc,op,a,second,third) }}}}}}}}}};
+        } else { dispatch(f,pc,op,a,second,(words/4294967296) & 65535) }}}}}}}};
         if cell(PENDING_CHANGE) != 0 { push_change() }
     }
 }

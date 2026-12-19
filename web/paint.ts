@@ -66,41 +66,115 @@ export class Paint {
   ctx:CanvasRenderingContext2D
   controls:Hit[] = []
   text:string[] = []
-  private font=''
-  private ctxFont=''
+  private _font:string|undefined
+  private _fill:Pen|undefined
+  private _stroke:string|undefined
+  private _lw:number|undefined
+  private _lc:CanvasLineCap|undefined
+  private _ta:CanvasTextAlign|undefined
+  private _alpha:number|undefined
+  private _sp=0
+  private _sFont:(string|undefined)[]=[]
+  private _sFill:(Pen|undefined)[]=[]
+  private _sStroke:(string|undefined)[]=[]
+  private _sLw:(number|undefined)[]=[]
+  private _sLc:(CanvasLineCap|undefined)[]=[]
+  private _sTa:(CanvasTextAlign|undefined)[]=[]
+  private _sAlpha:(number|undefined)[]=[]
   constructor(public canvas:HTMLCanvasElement,public m:Display) {
     if (canvas.width!==m.px || canvas.height!==m.py) { canvas.width=m.px; canvas.height=m.py }
     const c=this.ctx=canvas.getContext('2d')!
     c.setTransform(m.px/m.width,0,0,m.py/m.height,0,0)
     c.clearRect(0,0,m.width,m.height)
     c.textBaseline='middle'
-    c.imageSmoothingQuality='high'
+    if (c.imageSmoothingQuality!=='high') c.imageSmoothingQuality='high'
   }
-  private setFont(spec:string) {
-    if (this.font===spec && this.ctx.font===this.ctxFont) return spec
+  get currentFont():string|undefined { return this._font }
+  save() {
+    const i=this._sp++
+    this._sFont[i]=this._font
+    this._sFill[i]=this._fill
+    this._sStroke[i]=this._stroke
+    this._sLw[i]=this._lw
+    this._sLc[i]=this._lc
+    this._sTa[i]=this._ta
+    this._sAlpha[i]=this._alpha
+    this.ctx.save()
+  }
+  restore() {
+    this.ctx.restore()
+    if (this._sp>0) {
+      const i=--this._sp
+      this._font=this._sFont[i]
+      this._fill=this._sFill[i]
+      this._stroke=this._sStroke[i]
+      this._lw=this._sLw[i]
+      this._lc=this._sLc[i]
+      this._ta=this._sTa[i]
+      this._alpha=this._sAlpha[i]
+    } else this.invalidate()
+  }
+  invalidate() {
+    this._font=this._fill=this._stroke=this._lw=this._lc=this._ta=this._alpha=undefined
+  }
+  setFont(spec:string) {
+    if (this._font===spec) return spec
     this.ctx.font=spec
-    this.font=spec
-    this.ctxFont=this.ctx.font
+    this._font=spec
     return spec
+  }
+  setFill(color:Pen) {
+    if (this._fill===color) return
+    this.ctx.fillStyle=color
+    this._fill=color
+  }
+  setStroke(color:string) {
+    if (this._stroke===color) return
+    this.ctx.strokeStyle=color
+    this._stroke=color
+  }
+  setLineWidth(w:number) {
+    if (this._lw===w) return
+    this.ctx.lineWidth=w
+    this._lw=w
+  }
+  setLineCap(cap:CanvasLineCap) {
+    if (this._lc===cap) return
+    this.ctx.lineCap=cap
+    this._lc=cap
+  }
+  setTextAlign(align:CanvasTextAlign) {
+    if (this._ta===align) return
+    this.ctx.textAlign=align
+    this._ta=align
+  }
+  setAlpha(alpha:number) {
+    if (this._alpha===alpha) return
+    this.ctx.globalAlpha=alpha
+    this._alpha=alpha
   }
   box(x:number,y:number,w:number,h:number,r:number,color:Pen,stroke?:string) {
     if (!brush.can_box(fixed(w),fixed(h))) return
-    const c=this.ctx
-    c.beginPath(); c.roundRect(x,y,w,h,brush.clamp_radius(fixed(r))/1000)
-    c.fillStyle=color; c.fill()
-    if (stroke) { c.strokeStyle=stroke; c.lineWidth=.8; c.stroke() }
+    const c=this.ctx,radius=brush.clamp_radius(fixed(r))/1000
+    if (radius<=0 && !stroke && c.fillRect) {
+      this.setFill(color); c.fillRect(x,y,w,h)
+      return
+    }
+    c.beginPath(); c.roundRect(x,y,w,h,radius)
+    this.setFill(color); c.fill()
+    if (stroke) { this.setStroke(stroke); this.setLineWidth(.8); c.stroke() }
   }
   line(x:number,y:number,x2:number,y2:number,color:string,stroke=1) {
     const c=this.ctx
     c.beginPath(); c.moveTo(x,y); c.lineTo(x2,y2)
-    c.strokeStyle=color; c.lineWidth=stroke; c.lineCap='round'; c.stroke()
+    this.setStroke(color); this.setLineWidth(stroke); this.setLineCap('round'); c.stroke()
   }
   label(value:string,x:number,y:number,size:number,weight:number,ink:string,align:CanvasTextAlign='left',maxWidth=2000,font?:string) {
     const width=fixed(maxWidth)
     if (!brush.can_label(value.length,width)) return
     this.text.push(value)
     const c=this.ctx,spec=this.setFont(font ?? weight+' '+size+'px Inter, sans-serif')
-    c.textAlign=align; c.fillStyle=ink
+    this.setTextAlign(align); this.setFill(ink)
     const line=brush.should_trim(fixed(measure(c,spec,value)),width) ? fit(c,spec,value,width) : value
     c.fillText(line,x,y,maxWidth)
   }
@@ -110,7 +184,7 @@ export class Paint {
   }
   image(img:CanvasImageSource,x:number,y:number,w:number,h:number,r=0) {
     const c=this.ctx
-    c.save(); c.beginPath(); c.roundRect(x,y,w,h,r); c.clip(); c.drawImage(img,x,y,w,h); c.restore()
+    this.save(); c.beginPath(); c.roundRect(x,y,w,h,r); c.clip(); c.drawImage(img,x,y,w,h); this.restore()
   }
   hit(label:string,x:number,y:number,width:number,height:number,perform:()=>void,action?:string) {
     this.controls.push({label,x,y,width,height,perform,action})

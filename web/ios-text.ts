@@ -49,7 +49,7 @@ export function measureText(p:Paint,node:Element,width:number,base=15):Paragraph
 }
 
 export function drawText(p:Paint,node:Element,layout:Paragraph,x:number,y:number,ink:string,dark:boolean) {
-  p.ctx.textAlign='left'
+  if (p.setTextAlign) p.setTextAlign('left'); else p.ctx.textAlign = 'left'
   if(node.text)p.text.push(node.text)
   drawing(p,a=>{
     a.cells.set(layout.geometry,a.text_start())

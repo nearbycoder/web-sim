@@ -29,7 +29,7 @@ function measureCached(ctx:CanvasRenderingContext2D,text:string):number {
   if(measureRev!==textRevision){measureWidths=new WeakMap();measureRev=textRevision}
   let byFont=measureWidths.get(owner)
   if(!byFont)measureWidths.set(owner,byFont=new Map())
-  const font=ctx.font||''
+  const font=pen.currentFont??ctx.font??''
   let map=byFont.get(font)
   if(!map){if(byFont.size>=64)byFont.clear();byFont.set(font,map=new Map())}
   let w=map.get(text)
@@ -73,7 +73,7 @@ export const canvas=makeDraw({
   ctx_measure:(s:number)=>measureCached(pen.ctx,refs[s]||''),
   show_span(id:number,x:number,y:number,w:number,ink:string,custom:boolean,strike:boolean){
     const c=pen.ctx,span=handles.spans![id],color=custom&&span.color||ink
-    c.font=span.font;c.fillStyle=color
+    if(pen.setFont){pen.setFont(span.font);pen.setFill(color)}else{c.font=span.font;c.fillStyle=color}
     c.fillText(span.text,points(x),points(y))
     if(strike)pen.line(points(x),points(y),points(x+w),points(y),color)
   },
@@ -90,6 +90,7 @@ export const canvas=makeDraw({
   },
   icon(id:number,name:string,x:number,y:number,size:number,ink:string){
     iosSymbol(pen,name||(handles.icons?handles.icons[id]:item(id).icon!),points(x),points(y),points(size),ink)
+    pen.invalidate()
   },
   target(id:number,x:number,y:number,w:number,h:number){
     if(handles.target)return handles.target(id,rect(x,y,w,h))
@@ -101,9 +102,9 @@ export const canvas=makeDraw({
     pen.hit(label??text??'',points(x),points(y),points(w),points(h),perform)
     if(row)args.row?.(row)
   },
-  push(){pen.ctx.save()},
-  pop(){pen.ctx.restore()},
-  alpha(v:number){pen.ctx.globalAlpha=points(v)},
+  push(){if(pen.save)pen.save();else pen.ctx.save()},
+  pop(){if(pen.restore)pen.restore();else pen.ctx.restore()},
+  alpha(v:number){const a=points(v);if(pen.setAlpha)pen.setAlpha(a);else pen.ctx.globalAlpha=a},
   shadow(color:string,blur:number,offset:number){
     const c=pen.ctx
     c.shadowBlur=points(blur)*pen.m.scale;c.shadowOffsetY=points(offset)*pen.m.scale;c.shadowColor=color
@@ -112,11 +113,13 @@ export const canvas=makeDraw({
     const c=pen.ctx
     c.beginPath();c.rect(0,0,pen.m.width,pen.m.height)
     if(w>0)c.roundRect(points(x),points(y),points(w),points(h),points(r))
-    c.fillStyle=color;c.fill('evenodd')
+    if(pen.setFill)pen.setFill(color);else c.fillStyle=color
+    c.fill('evenodd')
   },
   clip(x:number,y:number,w:number,h:number,r:number){
     const c=pen.ctx
-    c.save();c.beginPath()
+    if(pen.save)pen.save();else c.save()
+    c.beginPath()
     if(r)c.roundRect(points(x),points(y),points(w),points(h),points(r))
     else c.rect(points(x),points(y),points(w),points(h))
     c.clip()
@@ -133,11 +136,12 @@ export const canvas=makeDraw({
   arc(x:number,y:number,r:number,a:number,b:number,ink:string,weight:number){
     const c=pen.ctx
     c.beginPath();c.arc(points(x),points(y),points(r),a*Math.PI/180000,b*Math.PI/180000)
-    c.lineWidth=points(weight);c.strokeStyle=ink;c.stroke()
+    if(pen.setLineWidth){pen.setLineWidth(points(weight));pen.setStroke(ink)}else{c.lineWidth=points(weight);c.strokeStyle=ink}
+    c.stroke()
   },
   status_text(v:string,level:number,x:number,y:number,size:number,weight:number,ink:string,width:number){
-    const c=pen.ctx
-    c.font=weight+' '+points(size)+'px Inter, sans-serif';c.textAlign='center';c.fillStyle=ink
+    const c=pen.ctx,font=weight+' '+points(size)+'px Inter, sans-serif'
+    if(pen.setFont){pen.setFont(font);pen.setTextAlign('center');pen.setFill(ink)}else{c.font=font;c.textAlign='center';c.fillStyle=ink}
     c.fillText(v||String(level),points(x),points(y),points(width))
   },
   vector(d:string,weight:number){
@@ -145,7 +149,7 @@ export const canvas=makeDraw({
     const c=pen.ctx
     let path=paths.get(d)
     if(!path)paths.set(d,path=new Path2D(d))
-    if(weight){c.lineWidth=points(weight);c.stroke(path)} else c.fill(path,'evenodd')
+    if(weight){if(pen.setLineWidth)pen.setLineWidth(points(weight));else c.lineWidth=points(weight);c.stroke(path)} else c.fill(path,'evenodd')
   },
   gradient(x:number,y:number,w:number,h:number,r:number,a:string,b:string,c:string,edge:string){
     const g=pen.ctx.createLinearGradient?.(points(x),points(y),points(x),points(y+h))
