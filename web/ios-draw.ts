@@ -14,7 +14,7 @@ import type {Menu} from './ios-gestures'
 let pen:Paint
 type Handles={
   frame?:Frame,texts?:string[],colors?:string[],icons?:string[],spans?:Span[],
-  target?:(id:number,rect:Rect)=>void,menu?:Menu
+  target?:(id:number,rect:Rect)=>void,menu?:Menu,animate?:()=>void
 }
 let handles:Handles
 const {refs,pin,call,value,access,methods}=oilRefs()
@@ -38,6 +38,11 @@ function measureCached(ctx:CanvasRenderingContext2D,text:string):number {
 }
 const item=(id:number)=>handles.frame!.plan.items[id]
 const labelText=(id:number)=>handles.texts?handles.texts[id]:item(id).text||''
+const isRedacted=(id:number):boolean=>{
+  if(handles.texts||!handles.frame)return false
+  const entry=handles.frame.plan.items[id] as {node?:{redacted?:boolean},redacted?:boolean}|undefined
+  return !!(entry?.redacted||entry?.node?.redacted)
+}
 export const canvas=makeDraw({
   ...access,...methods,
   ctx_frame:()=>pin(handles.frame),
@@ -47,6 +52,13 @@ export const canvas=makeDraw({
   ref_free(mark:number){refs.length=mark},
   int_val:(i:number)=>Number.isSafeInteger(refs[i])?refs[i]:0,
   fixed_val:(i:number)=>fixed(refs[i]||0),
+  has_number:(i:number)=>typeof refs[i]==='number'&&Number.isFinite(refs[i]),
+  parse_fixed(i:number){
+    const v=refs[i]
+    if(typeof v==='number')return Number.isFinite(v)?fixed(v):0
+    if(typeof v==='string'){const n=Number(v);return Number.isFinite(n)?fixed(n):0}
+    return 0
+  },
   points_ref:(v:number)=>pin(points(v)),
   put_points(i:number,k:string,v:number){refs[i][k]=points(v)},
   item_preview:(id:number)=>handles.frame!.preview(id),
@@ -82,14 +94,40 @@ export const canvas=makeDraw({
     entry.layout=measureText(pen,entry.node!,points(w),points(base))
     return fixed(entry.layout.height)
   },
-  paragraph:(id:number,x:number,y:number,ink:string)=>drawText(pen,item(id).node!,item(id).layout!,points(x),points(y),ink,handles.frame!.args.dark),
+  paragraph(id:number,x:number,y:number,ink:string){
+    const entry=item(id),layout=entry.layout!
+    if(isRedacted(id)){
+      const lx=points(x),ly=points(y),lineH=Math.max(12,layout.leading||18)
+      const count=Math.max(1,Math.round(layout.height/lineH)),ph=Math.max(10,lineH*0.62),r=Math.min(6,ph/2)
+      for(let k=0;k<count;k++){
+        const pw=k===count-1&&count>1?Math.max(36,layout.width*0.65):Math.max(36,layout.width)
+        pen.box(lx,ly+k*lineH+(lineH-ph)/2,pw,ph,r,'rgba(142,142,147,0.28)')
+      }
+      return
+    }
+    drawText(pen,entry.node!,layout,points(x),points(y),ink,handles.frame!.args.dark)
+  },
   bitmap:(id:number,x:number,y:number,w:number,h:number,r:number)=>pen.image(item(id).image!,points(x),points(y),points(w),points(h),points(r)),
   label(id:number,x:number,y:number,size:number,weight:number,color:string,align:number,max:number){
-    pen.label(labelText(id),points(x),points(y),points(size),weight,
+    const txt=labelText(id)
+    if(isRedacted(id)){
+      const lx=points(x),ly=points(y),ls=points(size),lm=points(max)
+      const spec=weight+' '+ls+'px Inter, sans-serif'
+      if(pen.setFont)pen.setFont(spec);else if(pen.ctx)pen.ctx.font=spec
+      const measured=typeof pen.ctx?.measureText==='function'?points(measureCached(pen.ctx,txt)):txt.length*ls*0.54
+      const pw=Math.max(0,Math.min(lm,Math.max(28,measured||64))),ph=Math.max(10,ls*0.82),r=Math.min(6,ph/2)
+      const px=align===1?lx-pw/2:align===2?lx-pw:lx
+      if(pw>0)pen.box(px,ly-ph/2,pw,ph,r,'rgba(142,142,147,0.28)')
+      return
+    }
+    pen.label(txt,points(x),points(y),points(size),weight,
       handles.colors?.[id]||handles.frame?.plan.items[id].color||color,alignments[align],points(max))
   },
   icon(id:number,name:string,x:number,y:number,size:number,ink:string){
-    iosSymbol(pen,name||(handles.icons?handles.icons[id]:item(id).icon!),points(x),points(y),points(size),ink)
+    if(typeof pen.ctx?.translate!=='function'||typeof pen.ctx?.scale!=='function')return
+    const sym=name||(handles.icons?handles.icons[id]:item(id).icon!)
+    if(!sym)return
+    iosSymbol(pen,sym,points(x),points(y),points(size),ink)
     pen.invalidate?.()
   },
   target(id:number,x:number,y:number,w:number,h:number){
@@ -104,10 +142,14 @@ export const canvas=makeDraw({
   },
   push(){if(pen.save)pen.save();else pen.ctx.save()},
   pop(){if(pen.restore)pen.restore();else pen.ctx.restore()},
-  alpha(v:number){const a=points(v);if(pen.setAlpha)pen.setAlpha(a);else pen.ctx.globalAlpha=a},
+  alpha(v:number){const a=points(v);if(pen.setAlpha)pen.setAlpha(a);else if(pen.ctx)pen.ctx.globalAlpha=a},
   shadow(color:string,blur:number,offset:number){
-    const c=pen.ctx
-    c.shadowBlur=points(blur)*pen.m.scale;c.shadowOffsetY=points(offset)*pen.m.scale;c.shadowColor=color
+    const c=pen.ctx,scale=pen.m?.scale??1
+    c.shadowBlur=points(blur)*scale;c.shadowOffsetY=points(offset)*scale;c.shadowColor=color
+  },
+  shadow_ref(color:number,blur:number,offset:number){
+    const c=pen.ctx,col=refs[color]||'rgba(0,0,0,0.22)',scale=pen.m?.scale??1
+    c.shadowBlur=points(blur)*scale;c.shadowOffsetY=points(offset)*scale;c.shadowColor=col
   },
   mask(x:number,y:number,w:number,h:number,r:number,color:string){
     const c=pen.ctx
@@ -120,7 +162,7 @@ export const canvas=makeDraw({
     const c=pen.ctx
     if(pen.save)pen.save();else c.save()
     c.beginPath()
-    if(r)c.roundRect(points(x),points(y),points(w),points(h),points(r))
+    if(r&&typeof c.roundRect==='function')c.roundRect(points(x),points(y),points(w),points(h),points(r))
     else c.rect(points(x),points(y),points(w),points(h))
     c.clip()
   },
@@ -130,11 +172,34 @@ export const canvas=makeDraw({
   fill_ref(x:number,y:number,w:number,h:number,r:number,color:number){
     pen.box(points(x),points(y),points(w),points(h),points(r),refs[color])
   },
+  stroke_ref(x:number,y:number,w:number,h:number,r:number,color:number,weight:number){
+    const c=pen.ctx,col=refs[color]
+    if(!col||w<=0||h<=0||weight<=0)return
+    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=Math.min(points(r),lw/2,lh/2),sw=points(weight)
+    if(typeof c?.stroke==='function'&&(typeof c.roundRect==='function'||typeof c.rect==='function')){
+      c.beginPath()
+      if(lr>0&&typeof c.roundRect==='function')c.roundRect(lx,ly,lw,lh,lr)
+      else c.rect(lx,ly,lw,lh)
+      if(pen.setStroke)pen.setStroke(col);else c.strokeStyle=col
+      if(pen.setLineWidth)pen.setLineWidth(sw);else c.lineWidth=sw
+      c.stroke()
+    }else{
+      pen.box(lx,ly,lw,lh,lr,'rgba(0,0,0,0)',col)
+    }
+  },
   line(x:number,y:number,x2:number,y2:number,color:string,weight:number){
-    pen.line(points(x),points(y),points(x2),points(y2),color,points(weight))
+    if(typeof pen.line==='function')pen.line(points(x),points(y),points(x2),points(y2),color,points(weight))
+    else if(typeof pen.ctx?.moveTo==='function'&&typeof pen.ctx?.lineTo==='function'&&typeof pen.ctx?.stroke==='function'){
+      const c=pen.ctx
+      c.beginPath();c.moveTo(points(x),points(y));c.lineTo(points(x2),points(y2))
+      if(pen.setStroke)pen.setStroke(color);else c.strokeStyle=color
+      if(pen.setLineWidth)pen.setLineWidth(points(weight));else c.lineWidth=points(weight)
+      c.stroke()
+    }
   },
   arc(x:number,y:number,r:number,a:number,b:number,ink:string,weight:number){
     const c=pen.ctx
+    if(typeof c?.arc!=='function'||typeof c?.stroke!=='function')return
     c.beginPath();c.arc(points(x),points(y),points(r),a*Math.PI/180000,b*Math.PI/180000)
     if(pen.setLineWidth){pen.setLineWidth(points(weight));pen.setStroke(ink)}else{c.lineWidth=points(weight);c.strokeStyle=ink}
     c.stroke()
@@ -162,7 +227,10 @@ export const canvas=makeDraw({
     else pen.box(lx,ly,lw,lh,lr,dark?'rgba(34,34,38,0.62)':'rgba(250,250,253,0.72)',dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)')
   },
   clock_ms:()=>typeof performance!=='undefined'?Math.floor(performance.now()):Date.now(),
-  request_animation(){const a=handles.frame?.args;if(a?.animate)a.animate();else a?.repaint?.()},
+  request_animation(){
+    if(handles.animate){handles.animate();return}
+    const a=handles.frame?.args;if(a?.animate)a.animate();else a?.repaint?.()
+  },
 })
 
 export type Drawing=typeof canvas
