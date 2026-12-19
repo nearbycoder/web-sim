@@ -6,6 +6,31 @@ import type { App } from './types'
 export type Permission = 'notifications'|'location'|'camera'|'microphone'|'contacts'
 export type Decision = 'granted'|'denied'|'ask'
 export type Payload = Record<string,unknown>
+export type BiometricKind = 'faceId'|'touchId'
+export type BiometricResult = 'idle'|'matched'|'failed'
+export type BiometricsState = {
+  enrolled:boolean, kind:BiometricKind, lastResult:BiometricResult, lastEventTime:number
+}
+export type BiometricOutcome = {
+  ok:boolean, enrolled:boolean, kind:BiometricKind, result:BiometricResult, app:string, time:number
+}
+export type ShakeEvent = { app:string, source:'ui'|'shortcut'|'agent', time:number }
+export const DYNAMIC_TYPE_PRESETS = [
+  { id:'small', label:'Small', scale:0.85 },
+  { id:'default', label:'Default', scale:1.0 },
+  { id:'large', label:'Large', scale:1.2 },
+  { id:'accessibility', label:'Accessibility', scale:1.5 },
+] as const
+export type DynamicTypePresetId = (typeof DYNAMIC_TYPE_PRESETS)[number]['id']
+export function dynamicTypePresetForScale(scale:number):DynamicTypePresetId {
+  let best: (typeof DYNAMIC_TYPE_PRESETS)[number] = DYNAMIC_TYPE_PRESETS[1]
+  let bestDelta = Infinity
+  for (const preset of DYNAMIC_TYPE_PRESETS) {
+    const delta = Math.abs((Number.isFinite(scale) ? scale : 1) - preset.scale)
+    if (delta < bestDelta) { bestDelta = delta; best = preset }
+  }
+  return best.id
+}
 export type Notification = {
   id:string, app:string, title:string, body:string, time:number, read:boolean,
   data:Payload, badge?:number, protocol:'apns'|'fcm'|'local'
@@ -16,6 +41,7 @@ type EventRecord = {sequence:number, time:number, app:string, type:string, detai
 export type Hardware = {
   battery:number, charging:boolean, online:boolean, dark:boolean, wifi:boolean, airplane:boolean,
   latitude:number, longitude:number, fontScale:number, reduceMotion:boolean, quiet:boolean,
+  biometricsEnrolled?:boolean, biometricsKind?:BiometricKind, biometricsResult?:BiometricResult,
 }
 export type Prompt = {app:App, permission:Permission, reply:(granted:boolean)=>void}
 type Saved = {grants:Record<string,Decision>,hardware:Hardware,notifications:Notification[],badges:Record<string,number>}
@@ -75,9 +101,12 @@ export class Services {
   readonly events:EventRecord[]=[]
   private ids=new Map<string,number>()
   private port=session(this.oil,this,()=>this.save())
+  private lastBiometricTime=0
   active:(app:App)=>boolean=()=>true
   changed:()=>void=()=>{}
   receive:(item:Notification,alert:boolean,token:number)=>void=()=>{}
+  onBiometrics?:(outcome:BiometricOutcome)=>void
+  onShake?:(event:ShakeEvent)=>void
 
   constructor(private readonly storage:Storage) {
     let saved:Saved|undefined
@@ -90,6 +119,53 @@ export class Services {
       this.ids.clear(); this.state.grants={}; this.state.badges={}
       call(this.port.rules.restore,{hardware:saved?.hardware},this.state.hardware)
     }
+    this.restoreBiometrics(saved?.hardware)
+  }
+  private restoreBiometrics(saved?:Partial<Hardware>) {
+    this.state.hardware.biometricsEnrolled = typeof saved?.biometricsEnrolled === 'boolean' ? saved.biometricsEnrolled : true
+    this.state.hardware.biometricsKind = saved?.biometricsKind === 'touchId' ? 'touchId' : 'faceId'
+    this.state.hardware.biometricsResult = 'idle'
+  }
+  get biometrics():BiometricsState {
+    return {
+      enrolled: this.state.hardware.biometricsEnrolled !== false,
+      kind: this.state.hardware.biometricsKind === 'touchId' ? 'touchId' : 'faceId',
+      lastResult: this.state.hardware.biometricsResult ?? 'idle',
+      lastEventTime: this.lastBiometricTime,
+    }
+  }
+  setBiometricsEnrolled(enrolled:boolean, kind?:BiometricKind):BiometricsState {
+    const patch:Partial<Hardware> = {
+      biometricsEnrolled: !!enrolled,
+      biometricsResult: 'idle',
+      ...(kind ? { biometricsKind: kind } : {}),
+    }
+    this.configure(patch)
+    this.log('system', 'biometrics.enrolled', { enrolled: !!enrolled, kind: this.biometrics.kind })
+    return this.biometrics
+  }
+  authenticateBiometrics(matched:boolean, app='system', kind?:BiometricKind):BiometricOutcome {
+    const enrolled = this.state.hardware.biometricsEnrolled !== false
+    const activeKind:BiometricKind = kind ?? (this.state.hardware.biometricsKind === 'touchId' ? 'touchId' : 'faceId')
+    const ok = enrolled && !!matched
+    const result:BiometricResult = ok ? 'matched' : 'failed'
+    const time = Date.now()
+    this.lastBiometricTime = time
+    this.state.hardware.biometricsKind = activeKind
+    this.state.hardware.biometricsResult = result
+    this.log(app, 'biometrics.attempt', {
+      enrolled, matched: ok, kind: activeKind, result, ...(enrolled ? {} : { reason: 'not_enrolled' }),
+    })
+    this.save()
+    const outcome:BiometricOutcome = { ok, enrolled, kind: activeKind, result, app, time }
+    this.onBiometrics?.(outcome)
+    return outcome
+  }
+  shake(app='system', source:ShakeEvent['source']='ui'):ShakeEvent {
+    const event:ShakeEvent = { app, source, time: Date.now() }
+    this.log(app, 'device.shake', { source, time: event.time })
+    this.onShake?.(event)
+    return event
   }
   handle(id:string):number {
     let token=this.ids.get(id)
@@ -121,7 +197,20 @@ export class Services {
   }
   open(id:string):Notification { return value(this.port.rules.open_notice,id) }
   clear(visible?:Set<string>) { call(this.port.rules.clear_visible,visible && [...visible],this.state) }
-  configure(patch:Partial<Hardware>) { call(this.port.rules.configure_device,this.state.hardware,patch); return this.state.hardware }
+  configure(patch:Partial<Hardware>) {
+    if (typeof patch.biometricsEnrolled === 'boolean') {
+      this.state.hardware.biometricsEnrolled = patch.biometricsEnrolled
+      if (!patch.biometricsEnrolled) this.state.hardware.biometricsResult = 'idle'
+    }
+    if (patch.biometricsKind === 'faceId' || patch.biometricsKind === 'touchId') {
+      this.state.hardware.biometricsKind = patch.biometricsKind
+    }
+    if (patch.biometricsResult === 'idle' || patch.biometricsResult === 'matched' || patch.biometricsResult === 'failed') {
+      this.state.hardware.biometricsResult = patch.biometricsResult
+    }
+    call(this.port.rules.configure_device,this.state.hardware,patch)
+    return this.state.hardware
+  }
   describe(app:string):Omit<Hardware,'latitude'|'longitude'> & {
     location:Pick<Hardware,'latitude'|'longitude'>|null,permissions:Record<Permission,Decision>
   } { return value(this.port.rules.describe_device,app,this.state.hardware) }

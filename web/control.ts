@@ -15,6 +15,7 @@ type Args = Selection & {
   timeout:number, width?:number, height?:number, runtime?:string,
   action:'down'|'move'|'up'|'cancel'|AccessibilityAction,hold:number,screen:SystemPage|'unlock',settings:Partial<Hardware>,mode:Quality,
   decision?:Decision|'request',permission:Permission,payload:Payload,id?:string,after:number,limit:number,
+  enrolled?:boolean,match?:boolean,
 }
 type Bridge = {
   get: () => {app:string,device:Device,display:Display,state:string,runtime:string,angle:number,session?:Session,
@@ -24,6 +25,8 @@ type Bridge = {
   fold: (degrees:number) => void
   restart: () => void
   connected: (id:string)=>void
+  shake?: (source?:'ui'|'shortcut'|'agent') => void
+  biometrics?: (args:{ enrolled?:boolean, match?:boolean }) => unknown
   phone:Phone
   gestures:Gestures
   apps:()=>App[]
@@ -44,6 +47,25 @@ export function control(host: Bridge) {
 
   async function execute(name:string, a:Args) {
     const snapshot = {...host.get()}, {display,session,meter} = snapshot
+    if (name === 'shake') {
+      if (host.shake) host.shake('agent')
+      else if (typeof host.phone?.triggerShake === 'function') host.phone.triggerShake('agent')
+      else {
+        host.phone?.services?.log?.(snapshot.app || 'system', 'device.shake', { source:'agent' })
+        session?.event?.('device.shake', JSON.stringify({ source:'agent' }))
+      }
+      return { ok:true, event:'device.shake' }
+    }
+    if (name === 'biometrics') {
+      if (host.biometrics) return host.biometrics({ enrolled:a?.enrolled, match:a?.match })
+      const services = host.phone?.services
+      if (typeof a?.enrolled === 'boolean') services?.setBiometricsEnrolled?.(a.enrolled, host.phone?.biometricKind?.())
+      if (typeof a?.match === 'boolean') {
+        if (typeof host.phone?.triggerBiometrics === 'function') return host.phone.triggerBiometrics(a.match)
+        return services?.authenticateBiometrics?.(a.match, snapshot.app || 'system')
+      }
+      return { ok:true, biometrics:services?.biometrics }
+    }
     const {op,needs,size,canvas} = observations.prepare(name,a,snapshot)
     if (op === 'wait') {
       if (a.delay) await delay(a.delay)

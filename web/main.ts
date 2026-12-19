@@ -3,12 +3,12 @@ import './panels.css'
 import { metrics, profileIndex, deviceRules as oil } from '../runtime/devices.mjs'
 import { appCatalog, attachCompanion } from '../runtime/library.mjs'
 import { supportsPlatform } from '../runtime/platforms.mjs'
-import { $, help, notice, setup } from './dom'
+import { $, help, icon, notice, setup } from './dom'
 import { installFile, packages } from './packages'
 import { shellView, windowView } from './presentation'
 import { catalog } from './catalog'
 import { screenshot, stopRecording, toggleRecord } from './capture'
-import { Phone } from './system'
+import { Phone, SimulatorControls, SoftKeyboard } from './system'
 import { pageNames } from './launcher'
 import { TaskList, type Runtime } from './tasks'
 import { Gestures } from './gestures'
@@ -28,8 +28,8 @@ const params = new URLSearchParams(location.search)
 const initialDevice: Device = appCatalog.initialDevice(sessionStorage, params)
 const viewport = $('viewport'), screen = $('screen')
 const run = (fn: string, ...args: unknown[]) => shellView.call(fn as never, s, ...args)
-const select = (next: Selection) => run('shell_select', next)
-const choose = (d: Device) => run('shell_choose', d)
+const select = (next: Selection) => { run('shell_select', next); syncHostUX?.() }
+const choose = (d: Device) => { run('shell_choose', d); syncHostUX?.() }
 const foldTo = (degrees: number) => run('shell_fold', degrees)
 const restart = () => run('shell_restart')
 const keyEvent = (key: string, up = false) => run('shell_key', key, up)
@@ -64,19 +64,70 @@ const phoneState = {
   get session() { return compatible(s.app) ? s.session : undefined },
   get tasks() { return s.tasks.recent.filter(compatible) },
 }
+let shakeTimer = 0
+let shutterTimer = 0
+let simControls: SimulatorControls | undefined
+let keyboardButton: HTMLButtonElement | undefined
+
+function animateBezelShake() {
+  const frame = $('device')
+  const reduced = !!s.phone?.services.state.hardware.reduceMotion
+  frame.dataset.reducedMotion = reduced ? 'true' : 'false'
+  if (reduced) return
+  clearTimeout(shakeTimer)
+  frame.classList.remove('shaking')
+  void frame.offsetWidth
+  frame.classList.add('shaking')
+  shakeTimer = window.setTimeout(() => frame.classList.remove('shaking'), 480)
+}
+
+function triggerShake(source: 'ui' | 'shortcut' | 'agent' = 'ui') {
+  s.phone.triggerShake(source)
+  notice('Shake gesture sent')
+}
+
+function flashShutter() {
+  if (s.phone.services.state.hardware.reduceMotion) return
+  clearTimeout(shutterTimer)
+  screen.classList.remove('shutter-flash')
+  void screen.offsetWidth
+  screen.classList.add('shutter-flash')
+  shutterTimer = window.setTimeout(() => screen.classList.remove('shutter-flash'), 260)
+}
+
 s.phone = new Phone({
   get: () => phoneState,
-  screen: page => run('shell_screen', page),
+  screen: page => { run('shell_screen', page); syncHostUX() },
   launch(item, message) { select({ app: item.id }); if (message) s.tasks.event(item.id, 'notification', JSON.stringify(message)) },
   install: item => run('shell_install', item),
   close(item) { s.tasks.close(item); sync() },
   preview: id => s.tasks.get(id)?.session?.capture() || null,
   receive: item => s.tasks.event(item.app, 'push', JSON.stringify(item)),
-  update() { syncAppearance(); s.tasks.broadcast(); s.tasks.statusBar(s.display, showing()); s.announce?.() },
+  update() { syncAppearance(); s.tasks.broadcast(); s.tasks.statusBar(s.display, showing()); syncHostUX(); s.announce?.() },
   importBuild: () => $('import').click(),
+  shake(event) {
+    animateBezelShake()
+    window.dispatchEvent(new CustomEvent('websim:shake', { detail: event }))
+  },
 }, screen)
 s.tasks = new TaskList($('surface'), s.phone.services, sync, () => s.phone.go('home'), $('status'))
+const softKeyboard = new SoftKeyboard(screen, {
+  isIOS: () => s.device.os === 'ios',
+  onChange({ visible }) {
+    keyboardButton?.setAttribute('aria-pressed', String(visible))
+    keyboardButton?.classList.toggle('on', visible)
+    simControls?.sync()
+  },
+})
 const syncAppearance = () => windowView.appearance(s.phone.services)
+function syncHostUX() {
+  const reduced = !!s.phone?.services.state.hardware.reduceMotion
+  const isIOS = s.device.os === 'ios'
+  $('device').dataset.reducedMotion = reduced ? 'true' : 'false'
+  softKeyboard?.syncDevice(isIOS, reduced)
+  if (keyboardButton) keyboardButton.hidden = !isIOS
+  simControls?.sync()
+}
 $('appearance').onclick = () => run('shell_toggle_appearance')
 syncAppearance()
 s.gestures = new Gestures({
@@ -137,10 +188,16 @@ $('fold').onclick = () => run('shell_flip')
 $('sound').onclick = () => run('shell_mute')
 windowView.controls(key => { keyEvent(key); keyEvent(key, true) }, delta => run('shell_zoom', delta), picker, help)
 const name = () => shellView.read('shell_capture_name', s, Date.now()) as string
-$('shot').onclick = async () => {
-  try { const player = current(); screenshot(await player?.snapshot?.() ?? player?.capture(), name()) }
-  catch (error) { notice(String(error)) }
+async function captureScreenshot() {
+  try {
+    const player = current()
+    const canvas = await player?.snapshot?.() ?? player?.capture()
+    if (canvas) flashShutter()
+    screenshot(canvas, name())
+  } catch (error) { notice(String(error)) }
 }
+$('shot').title = 'Save screenshot (S / ⌘S)'
+$('shot').onclick = () => { void captureScreenshot() }
 $('record').onclick = () => toggleRecord(() => current()?.capture(), name())
 $('expand').onclick = async () => {
   try {
@@ -148,11 +205,108 @@ $('expand').onclick = async () => {
     else await document.documentElement.requestFullscreen()
   } catch { notice('Full screen is unavailable in this window.') }
 }
+
+function toggleSoftKeyboard() {
+  if (s.device.os !== 'ios') {
+    notice('Software keyboard is available on iOS devices.')
+    return
+  }
+  softKeyboard.toggle()
+}
+
+// Mount Xcode-style toolbar actions (Toggle Keyboard & Shake) alongside Screenshot/Record.
+const toolsBar = document.querySelector<HTMLElement>('header .tools')
+const toolsDivider = typeof toolsBar?.querySelector === 'function' ? toolsBar.querySelector('.divider') : null
+if (toolsBar) {
+  keyboardButton = document.createElement('button')
+  keyboardButton.id = 'toggle-keyboard'
+  keyboardButton.className = 'icon'
+  keyboardButton.title = 'Toggle software keyboard (Ctrl+Shift+K)'
+  keyboardButton.setAttribute('aria-label', 'Toggle software keyboard')
+  keyboardButton.setAttribute('aria-pressed', 'false')
+  keyboardButton.append(icon('Keyboard'))
+  keyboardButton.onclick = toggleSoftKeyboard
+
+  const shakeButton = document.createElement('button')
+  shakeButton.id = 'shake'
+  shakeButton.className = 'icon'
+  shakeButton.title = 'Shake device (Ctrl+Shift+Z)'
+  shakeButton.setAttribute('aria-label', 'Shake device')
+  const shakeSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  shakeSvg.setAttribute('viewBox', '0 0 24 24')
+  shakeSvg.setAttribute('width', '18')
+  shakeSvg.setAttribute('height', '18')
+  shakeSvg.setAttribute('fill', 'none')
+  shakeSvg.setAttribute('stroke', 'currentColor')
+  shakeSvg.setAttribute('stroke-width', '1.8')
+  shakeSvg.setAttribute('stroke-linecap', 'round')
+  shakeSvg.setAttribute('stroke-linejoin', 'round')
+  shakeSvg.setAttribute('aria-hidden', 'true')
+  for (const d of [
+    'M9 4h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z',
+    'M11 17h2',
+    'M4 8l-2 4 2 4',
+    'M20 8l2 4-2 4',
+  ]) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    path.setAttribute('d', d)
+    shakeSvg.append(path)
+  }
+  shakeButton.append(shakeSvg)
+  shakeButton.onclick = () => triggerShake('ui')
+
+  if (typeof toolsBar.insertBefore === 'function') {
+    toolsBar.insertBefore(keyboardButton, toolsDivider)
+    toolsBar.insertBefore(shakeButton, toolsDivider)
+  } else {
+    toolsBar.append?.(keyboardButton, shakeButton)
+  }
+}
+
+simControls = new SimulatorControls($('details'), {
+  services: s.phone.services,
+  getDevice: () => s.device,
+  getApp: () => s.app,
+  biometricKind: () => s.phone.biometricKind(),
+  onScreenshot: () => { void captureScreenshot() },
+  onShake: () => triggerShake('ui'),
+  onToggleKeyboard: toggleSoftKeyboard,
+  isKeyboardVisible: () => softKeyboard.visible,
+  onBiometrics: matched => s.phone.triggerBiometrics(matched),
+  onNotice: notice,
+})
+syncHostUX()
+
 document.onfullscreenchange = windowView.fullscreen
-const keyboard = (e: KeyboardEvent) => run('shell_keyboard', e)
+const keyboard = (e: KeyboardEvent) => {
+  if (e.type === 'keydown' && !e.isComposing && !e.altKey && (e.ctrlKey || e.metaKey)) {
+    const code = e.code
+    const key = e.key.toLowerCase()
+    if (e.shiftKey && (code === 'KeyK' || key === 'k')) {
+      e.preventDefault()
+      toggleSoftKeyboard()
+      return
+    }
+    if (e.shiftKey && (code === 'KeyZ' || key === 'z')) {
+      const target = e.target as HTMLElement | null
+      const inHostForm = !!target?.closest?.('#details, dialog[open]')
+      if (!inHostForm) {
+        e.preventDefault()
+        triggerShake('shortcut')
+        return
+      }
+    }
+    if (!e.shiftKey && (code === 'KeyS' || key === 's') && !document.querySelector('dialog[open]')) {
+      e.preventDefault()
+      void captureScreenshot()
+      return
+    }
+  }
+  run('shell_keyboard', e)
+}
 window.addEventListener('keydown', keyboard)
 window.addEventListener('keyup', keyboard)
-window.addEventListener('pagehide', () => { stopRecording(); s.tasks.shutdown() })
+window.addEventListener('pagehide', () => { stopRecording(); softKeyboard.dispose(); s.tasks.shutdown() })
 new ResizeObserver(() => { if (s.app) sizeDevice() }).observe(viewport)
 
 async function boot() {
@@ -166,6 +320,7 @@ async function boot() {
   run('shell_audio')
   if (initial.launch) start()
   else s.phone.go('home')
+  syncHostUX()
   s.announce = control({
     phone: s.phone, gestures: s.gestures, apps: currentApps, install: installFromLibrary,
     get: () => {
@@ -176,7 +331,15 @@ async function boot() {
         screen: s.phone.view, error: state === 'error' ? $('load-message').textContent || 'Unknown error' : undefined,
       }
     },
-    select, fold: foldTo, restart, key: keyEvent,
+    select: next => { select(next); syncHostUX() },
+    fold: foldTo, restart, key: keyEvent,
+    shake: source => triggerShake(source),
+    biometrics({ enrolled, match }) {
+      if (typeof enrolled === 'boolean') s.phone.services.setBiometricsEnrolled(enrolled, s.phone.biometricKind())
+      if (typeof match === 'boolean') return s.phone.triggerBiometrics(match)
+      syncHostUX()
+      return { ok: true, biometrics: s.phone.services.biometrics }
+    },
     connected(id) { s.sessionId = id; document.documentElement.dataset.session = id; run('shell_show_details', false) },
   })
 }
