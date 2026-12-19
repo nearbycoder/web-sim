@@ -200,7 +200,7 @@ export const swift=makeSwift({
     try {active.write(p,swift.bytes.subarray(offset,offset+n))}
     finally {swift.bytes.fill(0,offset,offset+n)}
   },
-  clear_value:(p,n)=>active.write(p,new Uint8Array(n)),
+  clear_value:(p,n)=>active.zeroBytes(p,n),
   spare_name:(i,cls)=>swift.spare_kind(get(i)||'',cls),
   set_nil_tag:(witness,address,type)=>active.call(witness,{0:address,1:1,2:1,3:type}),
   has_tag:(witness,address,type)=>!!(active.call(witness,{0:address,1:1,2:type})[0]&1n),
@@ -277,13 +277,13 @@ function fastKeyedDecode(vm, op) {
       if (extra === 0) {
         vm.put8(out + size, absent ? 1 : 0)
         if (absent) {
-          vm.write(out, vm.clearBuffer && size <= vm.clearBuffer.length ? vm.clearBuffer.subarray(0, size) : new Uint8Array(size))
+          vm.zeroBytes(out, size)
           return
         }
       } else if (absent) {
         const store = vm.ptr(witness + 56)
         if (store && !vm.names.has(store)) {
-          vm.write(out, vm.clearBuffer && size <= vm.clearBuffer.length ? vm.clearBuffer.subarray(0, size) : new Uint8Array(size))
+          vm.zeroBytes(out, size)
           vm.call(store, { 0: out, 1: 1, 2: 1, 3: meta })
           return
         }
@@ -291,8 +291,7 @@ function fastKeyedDecode(vm, op) {
     }
   }
   if (absent) {
-    const size = vm.sizeOf(meta)
-    vm.write(out, vm.clearBuffer && size <= vm.clearBuffer.length ? vm.clearBuffer.subarray(0, size) : new Uint8Array(size))
+    vm.zeroBytes(out, vm.sizeOf(meta))
     return
   }
   vm.decode(value, meta, vm.x(4), out, !!record.snake)

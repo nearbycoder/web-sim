@@ -85,6 +85,8 @@ export class Arm64 {
   #jit = null
   #jitRegsLive = false
   #jitSyncBuf = 0
+  #jitSavePtr = 0
+  #jitBurstTick = 0
   #jitContexts = []
   #execRanges = []
   #rwImgBase = 0
@@ -175,8 +177,15 @@ export class Arm64 {
     return this.#wasmMem ? this.#dv().getBigUint64(hp, true) : BigInt.asUintN(64, this.#rawUc.getValue(hp, 'i64'))
   }
   #setU64(hp, val) {
-    if (this.#wasmMem) this.#dv().setBigUint64(hp, BigInt.asUintN(64, val), true)
-    else this.#rawUc.setValue(hp, val, 'i64')
+    if (this.#wasmMem) {
+      const dv = this.#dv()
+      if (typeof val === 'number' && val >= 0 && val <= 0x1fffffffffffff) {
+        dv.setUint32(hp, val >>> 0, true)
+        dv.setUint32(hp + 4, (val / 4294967296) >>> 0, true)
+      } else {
+        dv.setBigUint64(hp, BigInt.asUintN(64, BigInt(val)), true)
+      }
+    } else this.#rawUc.setValue(hp, val, 'i64')
   }
   #getI8(hp) {
     return this.#wasmMem ? this.#u8()[hp] : (this.#rawUc.getValue(hp, 'i8') & 0xff)
@@ -202,8 +211,14 @@ export class Arm64 {
     // [0..143]: 36 scalar IDs, [144..287]: 36 scalar ptrs, [288..295]: 8B NZCV scratch
     // [304..431]: 32 SIMD Q IDs, [432..559]: 32 SIMD Q ptrs
     const sb = uc._malloc(576)
-    if (!sb) throw new Error('Could not allocate JIT register sync buffer')
+    const sv = uc._malloc(32 * 800)
+    if (!sb || !sv) {
+      if (sb) uc._free(sb)
+      if (sv) uc._free(sv)
+      throw new Error('Could not allocate JIT register sync buffer')
+    }
     this.#jitSyncBuf = sb
+    this.#jitSavePtr = sv
     const dv = this.#dv(), sp = jit.statePtr
     for (let i = 0; i < 31; i++) {
       dv.setInt32(sb + i * 4, this.regs[i], true)
@@ -296,8 +311,8 @@ export class Arm64 {
     let pc = begin
     const lastSym = BigInt(this.#machine.last_symbol())
     const deadlineUs = this.#machine.deadline()
-    const threshold = this.options.jitThreshold ?? 2
-    // Fast Tier-0 entry: run 1-shot cold __TEXT entries directly in Unicorn (zero compile waste!)
+    const threshold = this.options.jitThreshold ?? 1
+    // Optional Tier-0 entry: run cold __TEXT entries in Unicorn when jitThreshold > 1
     const startNum = Number(pc)
     if (threshold > 1 && Number.isSafeInteger(startNum) && !jit.isCompiled(startNum) &&
         !(this.#stubCodePtr && startNum >= this.#stubLayout.code && startNum < this.#stubLayout.code + this.#stubCursor)) {
@@ -321,10 +336,12 @@ export class Arm64 {
         return 0
       }
       const slice = Math.min(rem + 1, 65536)
-      const { exit, executed, blocks, nextPc } = jit.runBurst(pc, until, lastSym, slice)
-      pc = nextPc
+      const exit = jit.runBurstFast(pc, until, lastSym, slice)
+      const executed = jit.lastExecuted, blocks = jit.lastBlocks
+      pc = jit.lastNextPc
       if (executed > 0 || blocks > 0) {
-        const timedOut = Math.floor(performance.now() * 1000) > deadlineUs
+        const checkTime = deadlineUs <= 0 || exit === EXIT_BUDGET || executed >= 4096 || ((++this.#jitBurstTick & 15) === 0)
+        const timedOut = checkTime && Math.floor(performance.now() * 1000) > deadlineUs
         this.#machine.record_jit(executed, blocks, timedOut)
         if (this.#machine.exhausted()) return 0
       }
@@ -408,7 +425,7 @@ export class Arm64 {
     const freshPtrBase = dataPtr + L.freshPtr
     let splitVal, pageVal, buildingVal, readersVal, customObserve, obsCustom = false
     const updateObsFlag = () => {
-      uc.setValue(flagsPtr, (obsCustom || splitVal || pageVal?.type === 'Picker') ? 1 : 0, 'i8')
+      this.#setI8(flagsPtr, (obsCustom || splitVal || pageVal?.type === 'Picker') ? 1 : 0)
     }
     Object.defineProperty(this, 'splitLayout', {
       configurable: true, enumerable: true,
@@ -425,12 +442,16 @@ export class Arm64 {
       get() { return buildingVal },
       set(v) {
         buildingVal = v
-        uc.setValue(flagsPtr + 3, v ? 1 : 0, 'i8')
+        this.#setI8(flagsPtr + 3, v ? 1 : 0)
         this.#stubObsRegSlot = 0
-        uc.setValue(flagsPtr + 32, 0n, 'i64')
-        uc.setValue(flagsPtr + 40, 0n, 'i64')
-        uc.setValue(flagsPtr + 48, 0n, 'i64')
-        uc.setValue(flagsPtr + 56, 0n, 'i64')
+        if (this.#wasmMem) {
+          this.#u8().fill(0, flagsPtr + 32, flagsPtr + 64)
+        } else {
+          uc.setValue(flagsPtr + 32, 0n, 'i64')
+          uc.setValue(flagsPtr + 40, 0n, 'i64')
+          uc.setValue(flagsPtr + 48, 0n, 'i64')
+          uc.setValue(flagsPtr + 56, 0n, 'i64')
+        }
       },
     })
     Object.defineProperty(this, 'readerSpecializations', {
@@ -438,7 +459,7 @@ export class Arm64 {
       get() { return readersVal },
       set(v) {
         readersVal = v
-        uc.setValue(flagsPtr + 4, v ? 1 : 0, 'i8')
+        this.#setI8(flagsPtr + 4, v ? 1 : 0)
       },
     })
     const protoObserve = Object.getPrototypeOf(this).observeCopy
@@ -598,6 +619,33 @@ export class Arm64 {
   scanGuestFresh(bytes) {
     if (!this.#stubDataPtr || bytes.length < 6) return
     const dataPtr = this.#stubDataPtr, L = this.#stubLayout
+    if (this.#wasmMem) {
+      const u8 = this.#u8()
+      if (u8[dataPtr + L.flags + 1] === 0) return
+      const dv = this.#dv()
+      const freshPtrBase = dataPtr + L.freshPtr
+      const len = bytes.length
+      for (let i = 4; i + 1 < len; i++) {
+        if (bytes[i] === 2 && bytes[i + 1] === 0) {
+          const b0 = bytes[i - 4]
+          if ((b0 & 15) !== 0) continue
+          const off = (b0 | (bytes[i - 3] << 8) | (bytes[i - 2] << 16) | (bytes[i - 1] << 24)) >>> 0
+          if (off < HEAP_SIZE) {
+            const idx = (off >>> 4) & 16383
+            const eOff = freshPtrBase + idx * 8
+            const lo = dv.getUint32(eOff, true), hi = dv.getUint32(eOff + 4, true)
+            if ((lo | hi) === 0) continue
+            if (lo === off && hi === 0x80000002) {
+              dv.setUint32(eOff, 0, true); dv.setUint32(eOff + 4, 0, true)
+              u8[dataPtr + idx] = 0
+            } else if ((lo === off && hi === 2) || (lo === 1 && hi === 0)) {
+              this.arena.collections.syncAlias?.(HEAP_BASE + off)
+            }
+          }
+        }
+      }
+      return
+    }
     if (this.#getI8(dataPtr + L.flags + 1) === 0) return
     const freshPtrBase = dataPtr + L.freshPtr
     for (let i = 4; i + 1 < bytes.length; i++) {
@@ -937,14 +985,15 @@ export class Arm64 {
       }
       return
     }
+    if (!this.#stubConstMaxPc || pc > this.#stubConstMaxPc) return
     const map = this.#stubConstByTrap
-    if (!map || !map.size || pc > this.#stubConstMaxPc) return
     const slot = map.get(pc)
     if (slot === undefined) return
     const val = this.reg(0)
     if (val !== 0n) {
       this.#setU64(this.#stubDataPtr + L.consts + slot * 8, val)
       map.delete(pc)
+      if (!map.size) this.#stubConstMaxPc = 0
     }
   }
   #installGlobalBlockHook() {
@@ -1143,6 +1192,7 @@ export class Arm64 {
       try { cpu.close() } finally {
         if (this.#jit) { this.#jit.close(); this.#jit = null }
         if (this.#jitSyncBuf) { uc._free(this.#jitSyncBuf); this.#jitSyncBuf = 0 }
+        if (this.#jitSavePtr) { uc._free(this.#jitSavePtr); this.#jitSavePtr = 0 }
         if (this.scratch) { uc._free(this.scratch); this.scratch = 0 }
         if (this.#regBuf) { uc._free(this.#regBuf); this.#regBuf = 0 }
         for (const ptr of this.#mappedPtrs) uc._free(ptr)
@@ -1236,7 +1286,15 @@ export class Arm64 {
       if (typeof index === 'number') {
         if (!Number.isInteger(index) || index < 0 || index >= 31) throw new Error('Unknown register '+index)
         const dv = this.#dv(), off = this.#jit.statePtr + OFF_X + index * 8
-        if (value !== undefined) { dv.setBigUint64(off, BigInt.asUintN(64, BigInt(value)), true); return }
+        if (value !== undefined) {
+          if (typeof value === 'number' && value >= 0 && value <= 0x1fffffffffffff) {
+            dv.setUint32(off, value >>> 0, true)
+            dv.setUint32(off + 4, (value / 4294967296) >>> 0, true)
+          } else {
+            dv.setBigUint64(off, BigInt.asUintN(64, BigInt(value)), true)
+          }
+          return
+        }
         return dv.getBigUint64(off, true)
       }
       const entry = JIT_REG_MAP.get(index)
@@ -1283,7 +1341,21 @@ export class Arm64 {
       return BigInt.asUintN(64,uc.getValue(scratch,'i64'))
     }
   }
-  x(i) {return Number(this.reg(i))}
+  x(i) {
+    if (this.#jitRegsLive) {
+      if (typeof i === 'number' && Number.isInteger(i) && i >= 0 && i < 31) {
+        const dv = this.#dv(), off = this.#jit.statePtr + OFF_X + i * 8
+        const lo = dv.getUint32(off, true), hi = dv.getUint32(off + 4, true)
+        return hi < 0x200000 ? lo + hi * 4294967296 : Number(dv.getBigUint64(off, true))
+      }
+      if (i === 'SP') {
+        const dv = this.#dv(), off = this.#jit.statePtr + OFF_SP
+        const lo = dv.getUint32(off, true), hi = dv.getUint32(off + 4, true)
+        return hi < 0x200000 ? lo + hi * 4294967296 : Number(dv.getBigUint64(off, true))
+      }
+    }
+    return Number(this.reg(i))
+  }
   double(i,value) {
     if (this.#jitRegsLive) {
       if (!Number.isInteger(i) || i < 0 || i >= 32) throw new Error('Unknown register D' + i)
@@ -1315,6 +1387,18 @@ export class Arm64 {
     const words = new Int32Array(bytes.buffer,0,length>>>2)
     if(readGuest(this,addr,length,bytes,words,0,true)>=0)throw new Error('Invalid guest read at '+hex(addr)+' length '+length)
     return bytes
+  }
+  zeroBytes(addr, length) {
+    if (!length) return
+    if (length > 0x1000000 || !Number.isSafeInteger(addr)) throw new Error('Invalid guest write')
+    const hp = this.#hostPtr(addr, length)
+    if (hp) {
+      this.#zeroMem(hp, length)
+      const ro = this.#roOffset(addr, length)
+      if (ro >= 0) this.#imageBytes.fill(0, ro, ro + length)
+      return
+    }
+    this.write(addr, length <= zeroBuffer.length ? zeroBuffer.subarray(0, length) : new Uint8Array(length))
   }
   write(addr, data) {
     const len = data.length
@@ -1406,7 +1490,22 @@ export class Arm64 {
     }
     return BigInt.asUintN(64, this.#scalar(addr, 8n, 'i64'))
   }
-  ptr(addr) {return Number(this.word(addr))}
+  ptr(addr) {
+    if (Number.isSafeInteger(addr)) {
+      if (addr >= this.#roStart && addr + 8 <= this.#roEnd) {
+        const off = addr - this.#imgBase, dv = this.#imageView
+        const lo = dv.getUint32(off, true), hi = dv.getUint32(off + 4, true)
+        return hi < 0x200000 ? lo + hi * 4294967296 : Number(dv.getBigUint64(off, true))
+      }
+      const hp = this.#hostPtr(addr, 8)
+      if (hp && this.#wasmMem) {
+        const dv = this.#dv()
+        const lo = dv.getUint32(hp, true), hi = dv.getUint32(hp + 4, true)
+        return hi < 0x200000 ? lo + hi * 4294967296 : Number(dv.getBigUint64(hp, true))
+      }
+    }
+    return Number(this.word(addr))
+  }
   u32(addr) {
     if (Number.isSafeInteger(addr)) {
       if (addr >= this.#roStart && addr + 4 <= this.#roEnd) return this.#imageView.getUint32(addr - this.#imgBase, true)
@@ -1469,7 +1568,15 @@ export class Arm64 {
     if (hp && (this.#wasmMem || (hp & 7) === 0)) {
       if (this.#wasmMem) {
         const dv = this.#dv()
-        for (let i = 0; i < count; i++) dv.setBigUint64(hp + i * 8, BigInt.asUintN(64, BigInt(values[i])), true)
+        for (let i = 0; i < count; i++) {
+          const v = values[i], off = hp + i * 8
+          if (typeof v === 'number' && v >= 0 && v <= 0x1fffffffffffff) {
+            dv.setUint32(off, v >>> 0, true)
+            dv.setUint32(off + 4, (v / 4294967296) >>> 0, true)
+          } else {
+            dv.setBigUint64(off, BigInt.asUintN(64, BigInt(v)), true)
+          }
+        }
       } else {
         const {uc} = this
         for (let i = 0; i < count; i++) uc.setValue(hp + i * 8, BigInt(values[i]), 'i64')
@@ -1565,41 +1672,73 @@ export class Arm64 {
     const depth = this.#machine.enter()
     if (!depth) throw new Error('Too many nested guest callbacks')
     if (this.#jitRegsLive) {
-      const save = this.#jitContexts[depth - 1] ??= new Uint8Array(796)
       const sp = this.#jit.statePtr
+      const useLinearSave = depth <= 32 && this.#jitSavePtr !== 0
+      const saveBase = useLinearSave ? this.#jitSavePtr + (depth - 1) * 800 : 0
+      let save = null
       const u8 = this.#u8()
-      save.set(u8.subarray(sp, sp + 268), 0)
-      save.set(u8.subarray(sp + 320, sp + 336), 268)
-      save.set(u8.subarray(sp + 384, sp + 896), 284)
+      if (useLinearSave) {
+        u8.copyWithin(saveBase, sp, sp + 268)
+        u8.copyWithin(saveBase + 268, sp + 320, sp + 336)
+        u8.copyWithin(saveBase + 284, sp + 384, sp + 896)
+      } else {
+        save = this.#jitContexts[depth - 1] ??= new Uint8Array(796)
+        save.set(u8.subarray(sp, sp + 268), 0)
+        save.set(u8.subarray(sp + 320, sp + 336), 268)
+        save.set(u8.subarray(sp + 384, sp + 896), 284)
+      }
       try {
         const dv = this.#dv()
+        const setX = (n, v) => {
+          const off = sp + OFF_X + n * 8
+          if (typeof v === 'number' && v >= 0 && v <= 0x1fffffffffffff) {
+            dv.setUint32(off, v >>> 0, true)
+            dv.setUint32(off + 4, (v / 4294967296) >>> 0, true)
+          } else {
+            dv.setBigUint64(off, BigInt.asUintN(64, BigInt(v)), true)
+          }
+        }
         if (Array.isArray(registers)) {
           for (let i = 0; i < registers.length; i++) {
             if (i >= 31) throw new Error('Unknown register ' + i)
-            dv.setBigUint64(sp + OFF_X + i * 8, BigInt.asUintN(64, BigInt(registers[i])), true)
+            setX(i, registers[i])
           }
         } else {
           for (const i in registers) {
             const c = i.charCodeAt(0)
             if (c >= 48 && c <= 57) {
-              const n = +i
-              if (Number.isInteger(n) && n >= 0 && n < 31 && String(n) === i) {
-                dv.setBigUint64(sp + OFF_X + n * 8, BigInt.asUintN(64, BigInt(registers[i])), true)
+              const len = i.length
+              if (len === 1) setX(c - 48, registers[i])
+              else if (len === 2 && c >= 49 && c <= 51) {
+                const c2 = i.charCodeAt(1)
+                const n = (c - 48) * 10 + (c2 - 48)
+                if (c2 >= 48 && c2 <= 57 && n < 31) setX(n, registers[i])
+                else throw new Error('Unknown register ' + i)
               } else throw new Error('Unknown register ' + i)
             } else {
               this.reg(i, registers[i])
             }
           }
         }
-        this.#dv().setBigUint64(sp + OFF_X + 30 * 8, BigInt(this.returnAddress), true)
+        const retAddr = this.returnAddress
+        const lrOff = sp + OFF_X + 30 * 8
+        const dv2 = this.#dv()
+        dv2.setUint32(lrOff, retAddr >>> 0, true)
+        dv2.setUint32(lrOff + 4, (retAddr / 4294967296) >>> 0, true)
         return this.run(address)
       } finally {
         this.#machine.leave()
         if (this.#jit) {
           const u8r = this.#u8(), spr = this.#jit.statePtr
-          u8r.set(save.subarray(0, 268), spr)
-          u8r.set(save.subarray(268, 284), spr + 320)
-          u8r.set(save.subarray(284, 796), spr + 384)
+          if (useLinearSave) {
+            u8r.copyWithin(spr, saveBase, saveBase + 268)
+            u8r.copyWithin(spr + 320, saveBase + 268, saveBase + 284)
+            u8r.copyWithin(spr + 384, saveBase + 284, saveBase + 796)
+          } else {
+            u8r.set(save.subarray(0, 268), spr)
+            u8r.set(save.subarray(268, 284), spr + 320)
+            u8r.set(save.subarray(284, 796), spr + 384)
+          }
         }
       }
     }
