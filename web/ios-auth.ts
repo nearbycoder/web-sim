@@ -12,7 +12,12 @@ export function webRequest(app:string,request:WebRequest,reply:(value?:string)=>
   let state:object
   const close=(value?:string)=>authCall(authRules().dialog_close,state,value)
   const ui={
-    el:(tag:keyof HTMLElementTagNameMap,text?:string,cls?:string)=>el(tag,text,cls),
+    el:(tag:keyof HTMLElementTagNameMap,text?:string,cls?:string)=>{
+      const sheet=tag==='dialog'&&cls==='guest-browser'
+      const node=el(tag,text,sheet?cls+' ios-glass-sheet':cls)
+      if(sheet){node.setAttribute('data-ios-sheet',request.type);if(node.dataset)node.dataset.iosSheet=request.type}
+      return node
+    },
     text:(s:string)=>document.createTextNode(s),
     icon:(name:'ExternalLink',size:number)=>icon(name,size),
     open:(href:string)=>window.open(href,'_blank','noopener,noreferrer'),

@@ -4,11 +4,16 @@ import makeUI from '../runtime/wasm/iosui.mjs'
 export type Picker={id:number,kind:'photo'|'file',accept:string[],multiple:boolean,limit:number}
 export type Selection={name:string,type:string,bytes:Uint8Array}
 export function filePrompt(app:string,picker:Picker,reply:(files:Selection[])=>void,ui=makeUI()) {
-  const dialog=el('dialog',undefined,'guest-browser guest-file')
+  const dialog=el('dialog',undefined,'guest-browser guest-file ios-glass-sheet')
+  dialog.setAttribute('data-ios-sheet',picker.kind)
+  if(dialog.dataset) dialog.dataset.iosSheet=picker.kind
   const heading=el('h1',ui.picker_setup(picker.kind,picker.multiple,picker.limit))
   const limit=ui.picker_limit(),accept=picker.accept.join(','),fmt=(s:string)=>s.replace('%n',String(limit))
   heading.id='guest-picker-title'
+  const summary=el('p',app+fmt(ui.picker_summary()))
+  summary.id='guest-picker-summary'
   dialog.setAttribute('aria-labelledby',heading.id)
+  dialog.setAttribute('aria-describedby',summary.id)
   const field=el('input')
   Object.assign(field,{type:'file',multiple:ui.picker_multiple(),accept})
   field.setAttribute('aria-label',heading.textContent!)
@@ -38,7 +43,7 @@ export function filePrompt(app:string,picker:Picker,reply:(files:Selection[])=>v
   dialog.ondrop=dialog.ondragover=e=>e.stopPropagation()
   const buttons=el('footer')
   buttons.append(button('Cancel',()=>close([])),done)
-  dialog.append(icon(ui.picker_icon(),24),heading,el('p',app+fmt(ui.picker_summary())),field,status,buttons)
+  dialog.append(icon(ui.picker_icon(),24),heading,summary,field,status,buttons)
   document.body.append(dialog)
   dialog.showModal()
   return dialog
