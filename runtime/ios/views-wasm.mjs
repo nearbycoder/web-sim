@@ -62,6 +62,12 @@ export const views=makeViews({
     return url&&['https:','http:'].includes(url.protocol)?pin(url.origin):0
   },
   control_effect:command=>{context.result=effects[command]()},
+  custom_control:editing=>!!guest.customControl?.(context.action,editing,context.text),
+  ui_control:op=>guest.uiControl?.(op,context.name),
+  ui_framework:op=>guest.uiFramework?.(op,context.name),
+  nav_path_stack:(source,binding,first,start,output)=>!!guest.navPathStack?.(source,binding,first,start,output),
+  nav_path_change:(nav,route,value)=>!!guest.navPathChange?.(refs[nav],route,value),
+  inject_focus:(address,offset,previous,reuse)=>guest.injectFocus?.(address,offset,previous,reuse),
 
   // Picker presentations and selected file capabilities.
   uniform_type:(i,j)=>pin(fileType(refs[i],refs[j])),
@@ -435,9 +441,9 @@ function opFlags(op) {
     tracked = true
   } else if (op >= 512 && op < 768) {
     const f = op - 512
-    if (f === 8 || f === 9 || f === 11 || f === 13 || f === 16 || f === 20 || f === 21 || f === 22 || f === 27 || f === 70 || f === 71) {
+    if (f === 8 || f === 9 || f === 11 || f === 13 || f === 16 || f === 20 || f === 21 || f === 22 || f === 27 || f === 70 || f === 71 || f === 80 || f === 94 || f === 95) {
       tracked = true
-    } else if ((f >= 10 && f <= 17) || (f >= 23 && f <= 26) || f === 68) {
+    } else if ((f >= 10 && f <= 17) || (f >= 23 && f <= 26) || f === 68 || f === 72) {
       opaque = true
     }
   } else if (op >= 768 && op < 1024) {

@@ -21,6 +21,8 @@ export class Sheets extends Split {
   }
 
   registerSheet(item) {
+    const binding=item?this.ptr(this.x(0)+8):this.x(1)
+    if(binding&&this.states?.has(binding))this.noteStateRead?.(binding)
     viewCall(this,views.register_sheet,item)
   }
 

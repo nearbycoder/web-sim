@@ -46,7 +46,7 @@ export class Views extends Pickers {
   activate(id) {return this.sendControl(id,false)}
   sendControl(id,editing,text) {
     const action=this.actions.get(id)
-    if(!editing && ((action && !action.input && !action.selection && action.toggle===undefined &&
+    if(!editing && ((action && !action.custom && !action.input && !action.selection && action.toggle===undefined &&
         !action.share && !action.copySelection && !action.url && !action.menu) ||
         (!action && (this.alert || this.uiKit)))) {
       this.bumpMutation()
