@@ -1,0 +1,184 @@
+// java.lang.Character stores one unsigned UTF-16 unit, including unpaired
+// surrogates. Only valueOf uses the class-owned ASCII cache. A constructor
+// must keep the distinct object already allocated by new-instance.
+record CharUnits(data:u64,size:u64,kind:u64);
+fn boxed_character(t:u64,code:u64) -> u64 needs { native } {
+    let value = code & 65535;
+    let slot = if t == WORD || value >= 128 { 0 } else { sat_add(boxed_cache(t,128),value) };
+    if slot != 0 && cell(slot) != 0 { cell(slot) } else {
+        let ref = new_object(CHARACTER,t);
+        set(ref,TITLE,value);
+        if slot != 0 { save(slot,ref) };
+        ref
+    }
+}
+fn character_instance(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","(C)V") { set(ref,TITLE,arg(1) & 65535); 0 } else {
+    if api(m,"charValue","()C") { prop(ref,TITLE) } else { reject_method(m); 0 }}
+}
+private fn upper_unit(cp:u64) -> u64 { sat_add(cp/1024,55232) & 65535 }
+private fn lower_unit(cp:u64) -> u64 { 56320 + (cp & 1023) }
+private fn point_label(cp:u64) -> u64 needs { native } {
+    if cp > 1114111 { illegal_argument("Invalid code point") } else {
+    if cp < 65536 { char_string(cp) } else {
+        let value = allocate_text(2);
+        write_unit(address(value),0,upper_unit(cp));
+        write_unit(address(value),1,lower_unit(cp));
+        value
+    }}
+}
+private fn point_chars(m:u64,cp:u64,create:bool) -> u64 needs { native } {
+    if cp > 1114111 { illegal_argument("Invalid code point") } else {
+        let width = if cp >= 65536 { 2 } else { 1 };
+        let dest = if create { array_create(return_type(method_proto(m)),width) } else { arg(1) };
+        let start = if create { 0 } else { arg(2) };
+        if dest == 0 { null_pointer() } else {
+            check(kind_of(dest) == ARRAY && matches(descriptor(type_of(dest)),"[C"),"Expected a Java char[]",dest);
+            if sat_add(start,width) > array_size(dest) { array_index_error() } else {
+                let at = sat_add(prop(dest,ARRAY_START),start);
+                save(at,if width == 1 { cp } else { upper_unit(cp) });
+                if width == 2 { put(at,1,lower_unit(cp)) };
+                if create { dest } else { width }
+            }
+        }
+    }
+}
+
+// String-backed sequences are packed UTF-16, char[] elements are Java
+// array slots. A bounded view avoids copying either during a traversal.
+private fn unit_span(ref:u64) -> CharUnits needs { native } {
+    let k = kind_of(ref);
+    if k == ARRAY {
+        check(matches(descriptor(type_of(ref)),"[C"),"Expected a Java char[]",ref);
+        CharUnits(prop(ref,ARRAY_START),array_size(ref),k)
+    } else {
+    if k == NIO_CHARS {
+        // CharSequence indices on a CharBuffer are relative to the current
+        // position. The backing array can itself be shared with a slice.
+        let base = prop(ref,NIO_BASE);
+        let start = sat_add(prop(ref,NIO_OFFSET),prop(ref,NIO_POS));
+        let n = sat_sub(prop(ref,NIO_LIMIT),prop(ref,NIO_POS));
+        check(sat_add(start,n) <= prop(base,ARRAY_LENGTH),"Invalid CharBuffer backing range",n);
+        CharUnits(sat_add(prop(base,ARRAY_START),start),n,k)
+    } else {
+        let value = sequence_string(ref);
+        CharUnits(address(value),length(value),k)
+    }}
+}
+private fn char_unit(units:CharUnits,i:u64) -> u64 needs { native } {
+    if units.kind == ARRAY || units.kind == NIO_CHARS { get(units.data,i) & 65535 } else { unit_at(units.data,i) }
+}
+private fn bad_unit(k:u64) -> u64 needs { native } {
+    if k == ARRAY { array_index_error() } else {
+    if k == NIO_CHARS { index_error() } else { raise(new_object(STRING_RANGE,WORD)); 0 }}
+}
+private fn read_point(units:CharUnits,start:u64,end:u64,i:u64,back:bool) -> u64 needs { native } {
+    if back && i <= start || !back && i >= end {
+        bad_unit(units.kind)
+    } else {
+        let at = if back { sat_sub(i,1) } else { i };
+        let c = char_unit(units,at);
+        if back && low_surrogate(c) && at > start {
+            let prev = char_unit(units,sat_sub(at,1));
+            if high_surrogate(prev) { scalar(prev,c) } else { c }
+        } else {
+        if !back && high_surrogate(c) && sat_add(at,1) < end {
+            let next = char_unit(units,sat_add(at,1));
+            if low_surrogate(next) { scalar(c,next) } else { c }
+        } else { c }}
+    }
+}
+private fn point_lookup(units:CharUnits,i:u64,bound:u64,back:bool,limited:bool) -> u64 needs { native } {
+    if limited && (if back { i <= bound || bound >= units.size } else { i >= bound || bound > units.size }) {
+        index_error()
+    } else {
+    if back && i > units.size {
+        bad_unit(units.kind)
+    } else {
+        let start = if limited && back { bound } else { 0 };
+        let end = if limited && !back { bound } else { units.size };
+        read_point(units,start,end,i,back)
+    }}
+}
+private fn point_count(units:CharUnits,start:u64,end:u64) -> u64 needs { native } {
+    if start > end || end > units.size { index_error() } else {
+        let n = sat_sub(end,start);
+        charge(n);
+        fold i in range(n) with count = 0 {
+            let at = sat_add(start,i);
+            if i != 0 && low_surrogate(char_unit(units,at)) &&
+                high_surrogate(char_unit(units,sat_sub(at,1))) { count } else { sat_add(count,1) }
+        }
+    }
+}
+private fn point_offset(units:CharUnits,start:u64,end:u64,i:u64,offset:u64) -> u64 needs { native } {
+    let back = negative(offset);
+    let steps = magnitude(offset);
+    let edge = if back { start } else { end };
+    let available = if back { sat_sub(i,start) } else { sat_sub(end,i) };
+    if i < start || i > end || end > units.size || steps > available { index_error() } else {
+        charge(steps);
+        let result = fold j in range(steps) with at = i {
+            if at == WORD || at == edge { WORD } else {
+                let point = read_point(units,start,end,at,back);
+                let width = if point > 65535 { 2 } else { 1 };
+                if back { sat_sub(at,width) } else { sat_add(at,width) }
+            }
+        };
+        if result == WORD { index_error() } else { result }
+    }
+}
+fn character_point(m:u64,ref:u64) -> u64 needs { native } {
+    if ref == 0 { null_pointer() } else {
+        let k = kind_of(ref);
+        if k != JAVA_STRING && k != ARRAY && k != BUILDER && k != NIO_CHARS && !span_sequence(k) { reject_method(m); 0 } else {
+            let units = unit_span(ref);
+            let i = arg(1);
+            let name = method_name(m);
+            if matches(name,"codePointAt") || matches(name,"codePointBefore") {
+                let limited = units.kind == ARRAY && count_types(parameters(method_proto(m))) == 3;
+                point_lookup(units,i,arg(2),matches(name,"codePointBefore"),limited)
+            } else {
+            if matches(name,"codePointCount") {
+                point_count(units,i,if units.kind == ARRAY { sat_add(i,arg(2)) } else { arg(2) })
+            } else {
+                if units.kind == ARRAY { point_offset(units,i,sat_add(i,arg(2)),arg(3),arg(4)) }
+                else { point_offset(units,0,units.size,i,arg(2)) }
+            }}
+        }
+    }
+}
+fn character_point_name(name:u64) -> bool needs { native } {
+    matches(name,"codePointAt") || matches(name,"codePointBefore") ||
+        matches(name,"codePointCount") || matches(name,"offsetByCodePoints")
+}
+fn string_points(m:u64,ref:u64) -> u64 needs { native } {
+    let name = method_name(m);
+    // Keep the common append, substring and indexOf calls on the short path.
+    if length(name) < len("codePointAt") { UNSET } else {
+    if matches(name,"toCharArray") && kind_of(ref) == JAVA_STRING && signature(method_proto(m),"()[C") {
+        let n = length(ref);
+        let chars = array_create(return_type(method_proto(m)),n);
+        let base = prop(chars,ARRAY_START);
+        let at = address(ref);
+        for i in range(n) { put(base,i,unit_at(at,i)) };
+        chars
+    } else {
+    if matches(name,"appendCodePoint") && kind_of(ref) == BUILDER && signature(method_proto(m),"(I)Ljava/lang/StringBuilder;") {
+        let suffix = point_label(arg(1));
+        if suffix == 0 { 0 } else { builder_append(ref,suffix); ref }
+    } else {
+    if character_point_name(name) { character_point(m,ref) } else { UNSET }
+    }}}
+}
+fn character_extra(m:u64,c:u64) -> u64 needs { native } {
+    if api(m,"compare","(CC)I") { wrap_sub(c,arg(1)) & WORD } else {
+    if api(m,"reverseBytes","(C)C") { wrap_mul(c & 255,256) | (c/256) } else {
+    if api(m,"isBmpCodePoint","(I)Z") { bit(c < 65536) } else {
+    if api(m,"highSurrogate","(I)C") { upper_unit(c) } else {
+    if api(m,"lowSurrogate","(I)C") { lower_unit(c) } else {
+    if api(m,"toString","(C)Ljava/lang/String;") || api(m,"toString","(I)Ljava/lang/String;") { point_label(c) } else {
+    if api(m,"toChars","(I)[C") || api(m,"toChars","(I[CI)I") { point_chars(m,c,signature(method_proto(m),"(I)[C")) } else {
+        reject_method(m); 0
+    }}}}}}}
+}

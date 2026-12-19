@@ -1,0 +1,246 @@
+// Reference session lifecycle, scrcpy CLI arguments and activity quoting,
+// WebSocket message dispatch, socket-index routing, and frame delivery.
+record ScidAcc(rem: u64, out: u64);
+
+private fn format_scid(n: u64) -> u64 needs { native } {
+    let hex = text("0123456789abcdef");
+    let state = fold i in range(8) with acc = ScidAcc(n, text("")) {
+        let d = acc.rem & 15;
+        ScidAcc(acc.rem / 16, concat(slice(hex, d, sat_add(d, 1)), acc.out))
+    };
+    state.out
+}
+private fn tell_client(client: u64, msg: u64) -> unit needs { native } {
+    if uint_val(prop(client, "readyState")) == 1 {
+        let sent = invoke1(client, "send", to_json(msg));
+    }
+}
+private fn tell_kind(client: u64, kind: bytes) -> unit needs { native } {
+    let msg = object();
+    put(msg, "type", text(kind));
+    tell_client(client, msg)
+}
+export fn tell_connected(client: u64) -> unit needs { native } { tell_kind(client, "connected") }
+export fn tell_silent(client: u64) -> unit needs { native } { tell_kind(client, "silent") }
+export fn tell_appearance_unavailable(client: u64) -> unit needs { native } {
+    tell_kind(client, "appearance-unavailable")
+}
+export fn tell_app(client: u64, pkg: u64) -> unit needs { native } {
+    let msg = object();
+    put(msg, "type", text("app"));
+    put(msg, "pkg", pkg);
+    tell_client(client, msg)
+}
+export fn tell_profile(client: u64, screen: u64) -> unit needs { native } {
+    let msg = object();
+    put(msg, "type", text("profile"));
+    put(msg, "width", prop(screen, "px"));
+    put(msg, "height", prop(screen, "py"));
+    put(msg, "dpi", prop(screen, "dpi"));
+    tell_client(client, msg)
+}
+export fn session_reason(kind: bytes) -> bytes {
+    if equal(kind, "timeout") { "Android did not start the video stream." } else {
+    if equal(kind, "changed") { "The registered Android build changed. Reconnect to the emulator." } else {
+    if equal(kind, "disconnected") { "Emulator disconnected." } else {
+    if equal(kind, "exited") { "Screen capture ended." } else { "" }}}}
+}
+export fn accept_session(app: u64, client: u64, lease: u64) -> bool needs { native } {
+    let open = uint_val(prop(client, "readyState")) == 1;
+    if app != 0 && open { true } else {
+        release_reference(uint_val(lease));
+        if open {
+            let closed = invoke2(client, "close", integer(1011),
+                text("Install this exact APK on the WebSim emulator first."));
+        };
+        false
+    }
+}
+export fn init_session(app: u64, scid_num: u64, target: u64, lease: u64) -> u64 needs { native } {
+    let pkg = prop(app, "bundle");
+    let raw_activity = prop(app, "activity");
+    let activity = if includes(raw_activity, text("$")) {
+        concat(text("'"), concat(raw_activity, text("'")))
+    } else { raw_activity };
+    let scid = format_scid(uint_val(scid_num));
+    let name = concat(text("localabstract:scrcpy_"), scid);
+    let jar = text("/data/local/tmp/web-sim-5.1.jar");
+    let args = slice(target, 0, size(target));
+    append(args, text("shell"));
+    append(args, concat(text("CLASSPATH="), jar));
+    append(args, text("app_process"));
+    append(args, text("/"));
+    append(args, text("com.genymobile.scrcpy.Server"));
+    append(args, text("5.1"));
+    append(args, concat(text("scid="), scid));
+    append(args, text("log_level=warn"));
+    append(args, text("send_device_meta=false"));
+    append(args, text("clipboard_autosync=false"));
+    append(args, text("cleanup=false"));
+    append(args, text("video_codec=h264"));
+    append(args, text("video_bit_rate=7500000"));
+    append(args, text("max_fps=45"));
+    append(args, text("audio_codec=raw"));
+    append(args, text("video_codec_options=i-frame-interval=1"));
+    let st = object();
+    put_bool(st, "ended", false);
+    put(st, "width", integer(0));
+    put(st, "height", integer(0));
+    put_bool(st, "muted", true);
+    put_bool(st, "dropped", false);
+    put(st, "lease", lease);
+    put(st, "sockets", array());
+    put(st, "pkg", pkg);
+    put(st, "component", concat(pkg, concat(text("/"), activity)));
+    put(st, "name", name);
+    put(st, "jar", jar);
+    put(st, "args", args);
+    st
+}
+export fn end_session(state: u64, client: u64, listener: u64, code: u64, reason: u64, ops: u64) -> unit needs { native } {
+    if !truth(prop(state, "ended")) {
+        put_bool(state, "ended", true);
+        release_reference(uint_val(prop(state, "lease")));
+        let cleared = invoke0(ops, "cleanup");
+        let closed = invoke0(listener, "close");
+        let sockets = prop(state, "sockets");
+        for i in range(size(sockets)) {
+            let dead = invoke0(item(sockets, i), "destroy");
+        };
+        let proc = prop(state, "proc");
+        if proc != 0 { let killed = invoke0(proc, "kill"); };
+        let removed = invoke1(ops, "unreverse", prop(state, "name"));
+        if uint_val(prop(client, "readyState")) == 1 {
+            let fin = invoke2(client, "close", code, reason);
+        }
+    }
+}
+export fn fault_session(state: u64, client: u64, listener: u64, error: u64, ops: u64) -> unit needs { native } {
+    if !truth(prop(state, "ended")) {
+        let code = prop(error, "code");
+        let logged = invoke1(ops, "warn", if truth(code) { code } else { text("") });
+    };
+    end_session(state, client, listener, integer(1011),
+        text("Android video stopped. Reconnect to the emulator."), ops)
+}
+export fn same_reference(a: u64, b: u64) -> bool needs { native } {
+    a != 0 && b != 0 && same_field(a, b, "hash") && same_field(a, b, "activity") && same_field(a, b, "bundle")
+}
+export fn launch_commands(state: u64, restart: u64) -> u64 needs { native } {
+    let list = array();
+    if truth(restart) {
+        let stop = array();
+        append(stop, text("shell")); append(stop, text("am")); append(stop, text("force-stop"));
+        append(stop, prop(state, "pkg"));
+        append(list, stop)
+    };
+    let start = array();
+    append(start, text("shell")); append(start, text("am")); append(start, text("start"));
+    append(start, text("-n")); append(start, prop(state, "component"));
+    append(list, start);
+    list
+}
+export fn client_message(raw: u64, state: u64, ops: u64) -> unit needs { native } {
+    if !truth(prop(state, "ended")) {
+        let msg = parse_json(raw);
+        if is_non_null_object(msg) {
+            let kind = prop(msg, "type");
+            if is_text(kind, "sound") {
+                put_bool(state, "muted", !truth(prop(msg, "enabled")))
+            } else {
+            if is_text(kind, "profile") {
+                let device = device_by_id(prop(msg, "id"));
+                if device != 0 && is_text(prop(device, "os"), "android") {
+                    let resized = invoke3(ops, "resize", device,
+                        boolean_ref(truth(prop(msg, "open"))), boolean_ref(truth(prop(msg, "rotated"))));
+                }
+            } else {
+            if is_text(kind, "appearance") {
+                let dark = prop(msg, "dark");
+                if is_boolean(dark) {
+                    let applied = invoke1(ops, "appearance", text(night_mode(truth(dark))));
+                }
+            } else {
+                let sockets = prop(state, "sockets");
+                let control = if size(sockets) > 2 { item(sockets, 2) } else { 0 };
+                if control != 0 {
+                    if is_text(kind, "tap") {
+                        let n = pack_touch(msg, prop(state, "width"), prop(state, "height"));
+                        if n != 0 { let sent = invoke1(control, "write", wire_bytes(n)); }
+                    } else {
+                    if is_text(kind, "key") {
+                        let n = pack_key(prop(msg, "code"), prop(msg, "up"));
+                        if n != 0 { let sent = invoke1(control, "write", wire_bytes(n)); }
+                    } else {
+                    if is_text(kind, "launch") {
+                        let launched = invoke1(ops, "launch", boolean_ref(truth(prop(msg, "restart"))));
+                    } else {
+                    if is_text(kind, "rotate") {
+                        let sent = invoke1(control, "write", wire_bytes(control_byte(11)));
+                    } else {
+                    if is_text(kind, "refresh") {
+                        let sent = invoke1(control, "write", wire_bytes(control_byte(17)));
+                    }}}}}
+                }
+            }}}
+        }
+    }
+}
+export fn route_socket(state: u64, socket: u64, listener: u64, ops: u64) -> unit needs { native } {
+    let sockets = prop(state, "sockets");
+    if truth(prop(state, "ended")) || size(sockets) >= 3 {
+        let dead = invoke0(socket, "destroy");
+    } else {
+        let nd = invoke1(socket, "setNoDelay", boolean_ref(true));
+        let index = size(sockets);
+        append(sockets, socket);
+        let err_cb = prop(ops, if index == 1 { "silent" } else { "fault" });
+        let on_err = invoke2(socket, "on", text("error"), err_cb);
+        if index != 1 {
+            let on_close = invoke2(socket, "on", text("close"), prop(ops, "disconnected"));
+        };
+        if index == 2 {
+            let closed = invoke0(listener, "close");
+            let resumed = invoke0(socket, "resume");
+        } else {
+            let codec = if index == 0 { 1748121140 } else { 7496055 };
+            let attached = invoke3(ops, "stream", socket, integer(index), integer(codec));
+        }
+    }
+}
+export fn stream_size(index: u64, state: u64, client: u64, w: u64, h: u64) -> unit needs { native } {
+    if uint_val(index) == 0 {
+        put(state, "width", w);
+        put(state, "height", h);
+        let msg = object();
+        put(msg, "type", text("size"));
+        put(msg, "width", w);
+        put(msg, "height", h);
+        tell_client(client, msg)
+    }
+}
+export fn deliver_frame(index: u64, state: u64, client: u64, frame: u64, ops: u64) -> unit needs { native } {
+    let open = uint_val(prop(client, "readyState")) == 1;
+    let buffered = uint_val(prop(client, "bufferedAmount"));
+    if uint_val(index) == 0 {
+        let cleared = invoke0(ops, "clearTimer");
+        if open {
+            let delivery = video_packet(uint_val(item(frame, 0)), buffered, truth(prop(state, "dropped")));
+            put_bool(state, "dropped", (delivery & 2) != 0);
+            if (delivery & 1) != 0 { let sent = invoke1(client, "send", frame); }
+        }
+    } else {
+        if open && audio_packet(buffered, truth(prop(state, "muted"))) {
+            replace(frame, 0, integer(128));
+            let sent = invoke1(client, "send", frame);
+        }
+    }
+}
+export fn stream_error(index: u64, socket: u64, error: u64, state: u64, client: u64, listener: u64, ops: u64) -> unit needs { native } {
+    if uint_val(index) == 1 {
+        tell_silent(client);
+        let dead = invoke0(socket, "destroy");
+    } else {
+        fault_session(state, client, listener, error, ops)
+    }
+}

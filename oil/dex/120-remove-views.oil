@@ -1,0 +1,246 @@
+// A ViewGroup is a singly-linked list. Validate a complete slice before
+// unlinking it so a catchable bad index cannot detach a prefix. Keep all
+// transient cursors separate from focus, touch and attachment traversal.
+record ChildSlice(before:u64,first:u64,after:u64,valid:bool);
+const CHILD_CHANGE:u64 = 504;
+const HIERARCHY_LISTENER:u64 = 82;
+const CHILD_HEAD:u64 = 151918;
+const CHILD_TAIL:u64 = 151919;
+const CHILD_CURSOR:u64 = 151920;
+const CHILD_PRIOR:u64 = 151921;
+const CHILD_OFFSET:u64 = 151922;
+const CHILD_REBASE:u64 = 151923;
+const CHILD_ADDED:u64 = 1;
+const CHILD_REMOVED:u64 = 2;
+
+private fn find_slice(group:u64,target:u64,start:u64,count:u64) -> ChildSlice needs { native } {
+    save(CHILD_PRIOR,0); save(CHILD_CURSOR,prop(group,FIRST)); save(CHILD_OFFSET,0);
+    while cell(CHILD_CURSOR) != 0 && cell(CHILD_CURSOR) != target && cell(CHILD_OFFSET) < start {
+        charge(1);
+        save(CHILD_PRIOR,cell(CHILD_CURSOR));
+        save(CHILD_CURSOR,prop(cell(CHILD_CURSOR),NEXT));
+        bump(CHILD_OFFSET,1)
+    };
+    let first = cell(CHILD_CURSOR);
+    if target != 0 {
+        if first == 0 { ChildSlice(0,0,0,true) }
+        else { ChildSlice(cell(CHILD_PRIOR),first,prop(first,NEXT),true) }
+    } else {
+    if cell(CHILD_OFFSET) != start { ChildSlice(0,0,0,false) } else {
+        save(CHILD_OFFSET,0);
+        while cell(CHILD_CURSOR) != 0 && cell(CHILD_OFFSET) < count {
+            charge(1);
+            save(CHILD_CURSOR,prop(cell(CHILD_CURSOR),NEXT));
+            bump(CHILD_OFFSET,1)
+        };
+        ChildSlice(cell(CHILD_PRIOR),first,cell(CHILD_CURSOR),cell(CHILD_OFFSET) == count)
+    }}
+}
+
+// The layout engine caches absolute panel pixels, whereas Android keeps
+// getLeft/getTop parent-relative. Preserve them between remove and the
+// next layout, including descendants of a moved subtree.
+fn child_origin(root:u64,group:u64,join:bool) -> unit needs { native } {
+    let x = prop(group,X);
+    let y = prop(group,Y);
+    if (x | y) != 0 {
+        let dx = if join { x } else { wrap_sub(0,x) & WORD };
+        let dy = if join { y } else { wrap_sub(0,y) & WORD };
+        save(CHILD_REBASE,root);
+        while cell(CHILD_REBASE) != 0 {
+            charge(1);
+            let node = cell(CHILD_REBASE);
+            set(node,X,wrap_add(prop(node,X),dx) & WORD);
+            set(node,Y,wrap_add(prop(node,Y),dy) & WORD);
+            if prop(node,FIRST) != 0 { save(CHILD_REBASE,prop(node,FIRST)) } else {
+                while cell(CHILD_REBASE) != root && prop(cell(CHILD_REBASE),NEXT) == 0 {
+                    charge(1); save(CHILD_REBASE,prop(cell(CHILD_REBASE),PARENT))
+                };
+                save(CHILD_REBASE,if cell(CHILD_REBASE) == root { 0 } else { prop(cell(CHILD_REBASE),NEXT) })
+            }
+        }
+    }
+}
+
+private fn hierarchy_method(listener:u64,added:bool) -> u64 needs { native } {
+    let name = if added { "onChildViewAdded" } else { "onChildViewRemoved" };
+    let method = named_method(type_of(listener),name,"(Landroid/view/View;Landroid/view/View;)V",true);
+    check(method != 0,"Invalid Android hierarchy change listener",listener);
+    method
+}
+// System-owned content frames also accept registered hierarchy listeners.
+// They have no Java add/remove invocation to suspend.
+fn content_child(group:u64,child:u64,added:bool) -> unit needs { native } {
+    let listener = member_get(group,HIERARCHY_LISTENER,0);
+    if listener != 0 { enqueue_call(listener,hierarchy_method(listener,added),3,group,child,0,group) }
+}
+
+private fn append_change(receiver:u64,method:u64,count:u64,a:u64,b:u64,event:u64) -> unit needs { native } {
+    let step = new_object(CHILD_CHANGE,WORD);
+    set(step,TITLE,receiver); set(step,IDENTIFIER,method); set(step,W,count);
+    set(step,FIRST,a); set(step,LAST,b); set(step,H,event);
+    if cell(CHILD_HEAD) == 0 { save(CHILD_HEAD,step) } else { set(cell(CHILD_TAIL),NEXT,step) };
+    save(CHILD_TAIL,step)
+}
+// connect_tree also serves system lifecycle changes. For a direct Java
+// mutation, take just its newly queued view callbacks into the suspended
+// invoke. Existing Handler work and callbacks of outer mutations stay put.
+private fn child_callbacks(group:u64,child:u64,start:u64,added:bool) -> unit needs { native } {
+    let total = sat_sub(cell(JOB_COUNT),start);
+    save(JOB_COUNT,start);
+    for i in range(total) {
+        let at = sat_add(JOBS,wrap_mul(sat_add(start,i),8));
+        if cell(at) != 0 {
+            let method = get(at,1);
+            let name = method_name(method);
+            let immediate = matches(name,"onAttachedToWindow") || matches(name,"onDetachedFromWindow") ||
+                matches(name,"onViewAttachedToWindow") || matches(name,"onViewDetachedFromWindow") ||
+                matches(name,"onFocusChange") || matches(name,"onTouch") ||
+                matches(name,"onTouchEvent") || matches(name,"dispatchTouchEvent");
+            if get(at,5) == 0 && immediate {
+                append_change(cell(at),sat_add(method,1),get(at,2),get(at,3),get(at,4),0);
+                if get(at,7) != 0 {
+                    set(cell(CHILD_TAIL),DESCRIPTION,get(at,6));
+                    set(cell(CHILD_TAIL),BACKGROUND,get(at,7))
+                }
+            } else {
+                // In particular, DRAG_ENDED must wait until the active
+                // dispatchDragEvent callback returns to its caller.
+                let next = sat_add(JOBS,wrap_mul(cell(JOB_COUNT),8));
+                if at != next { for j in range(8) { put(next,j,get(at,j)) } };
+                bump(JOB_COUNT,1)
+            }
+        }
+    };
+    let event = if added { "onViewAdded" } else { "onViewRemoved" };
+    let own = named_method(type_of(group),event,"(Landroid/view/View;)V",true);
+    if own != 0 || cell(CHILD_HEAD) != 0 || member_get(group,HIERARCHY_LISTENER,0) != 0 {
+        append_change(group,own,2,child,0,if added { CHILD_ADDED } else { CHILD_REMOVED })
+    }
+}
+
+// Each suspended invoke roots its own remaining list. Resolve the listener
+// after onViewAdded/onViewRemoved: the override may replace or clear it.
+// A thrown exception unwinds this invoke through the ordinary DEX handler.
+private fn dispatch_change(m:u64,first:u64) -> bool needs { native } {
+    save(CHILD_CURSOR,first);
+    while cell(CHILD_CURSOR) != 0 {
+        charge(1);
+        let step = cell(CHILD_CURSOR);
+        let method = prop(step,IDENTIFIER);
+        let receiver = prop(step,TITLE);
+        let child = prop(step,FIRST);
+        if method != 0 {
+            set(step,IDENTIFIER,0);
+            save(ARGS+2,prop(step,LAST));
+            let sent = accessor_call(m,step,receiver,method,prop(step,W),child);
+            break
+        };
+        let event = prop(step,H);
+        if event != 0 {
+            set(step,H,0);
+            let listener = member_get(receiver,HIERARCHY_LISTENER,0);
+            if listener != 0 {
+                let id = hierarchy_method(listener,event == CHILD_ADDED);
+                save(ARGS+2,child);
+                let sent = accessor_call(m,step,listener,id,3,receiver);
+                break
+            }
+        };
+        save(CHILD_CURSOR,prop(step,NEXT))
+    };
+    cell(CHILD_CURSOR) != 0
+}
+fn resume_child_change(f:u64,m:u64,step:u64) -> unit needs { native } {
+    let value = if prop(step,H) >= CHILD_DEFAULT { resume_child_params(m,step) } else {
+        finish_touch_cancel(step);
+        let sent = dispatch_change(m,step);
+        bit(matches(method_name(m),"addViewInLayout"))
+    };
+    if cell(DEPTH) != 0 && frame() == f && cell(EXCEPTION_REF) == 0 {
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,value)
+    }
+}
+fn child_inserted(m:u64,group:u64,child:u64,start:u64) -> unit needs { native } {
+    save(CHILD_HEAD,0);
+    child_callbacks(group,child,start,true);
+    if cell(CHILD_HEAD) != 0 { let started = dispatch_change(m,cell(CHILD_HEAD)); }
+}
+
+// removeAllViews notifies from last to first. Ranged removal walks its
+// original forward order. Reversing the detached links takes linear time
+// and does not require a second guest array to hold every child.
+private fn reversed_children(first:u64) -> u64 needs { native } {
+    save(CHILD_CURSOR,first); save(CHILD_PRIOR,0);
+    while cell(CHILD_CURSOR) != 0 {
+        charge(1);
+        let child = cell(CHILD_CURSOR);
+        save(CHILD_CURSOR,prop(child,NEXT));
+        set(child,NEXT,cell(CHILD_PRIOR));
+        save(CHILD_PRIOR,child)
+    };
+    cell(CHILD_PRIOR)
+}
+private fn unlink_children(group:u64,slice:ChildSlice,prevent:bool,reverse:bool,guest:bool) -> unit needs { native } {
+    if slice.first != slice.after {
+        if !prevent { request_geometry(group) };
+        change_children(group,prevent);
+        if slice.before == 0 { set(group,FIRST,slice.after) } else { set(slice.before,NEXT,slice.after) };
+        if slice.after == 0 { set(group,LAST,slice.before) };
+        save(CHILD_CURSOR,if reverse { reversed_children(slice.first) } else { slice.first });
+        while cell(CHILD_CURSOR) != slice.after {
+            charge(1);
+            let child = cell(CHILD_CURSOR);
+            save(CHILD_CURSOR,prop(child,NEXT));
+            let start = cell(JOB_COUNT);
+            focus_detached(child);
+            // The old parent remains available for motion cancellation
+            // and focus loss, including inverse-mapped local coordinates.
+            connect_tree(child,false);
+            set(child,NEXT,0);
+            set(child,PARENT,0);
+            child_origin(child,group,false);
+            if guest { child_callbacks(group,child,start,false) }
+            else { content_child(group,child,false) }
+        }
+    }
+}
+fn detach_all(group:u64) -> unit needs { native } {
+    unlink_children(group,ChildSlice(0,prop(group,FIRST),0,true),false,false,false)
+}
+fn detach_view(group:u64,child:u64) -> unit needs { native } {
+    let slice = find_slice(group,child,WORD,1);
+    if slice.valid { unlink_children(group,slice,false,false,false) }
+}
+private fn remove_slice(m:u64,group:u64,slice:ChildSlice,prevent:bool,reverse:bool) -> u64 needs { native } {
+    if !slice.valid { index_error() } else {
+        save(CHILD_HEAD,0);
+        unlink_children(group,slice,prevent,reverse,true);
+        if cell(CHILD_HEAD) != 0 { let started = dispatch_change(m,cell(CHILD_HEAD)); };
+        0
+    }
+}
+fn child_change_call(m:u64,group:u64) -> u64 needs { native } {
+    let name = method_name(m);
+    if api(m,"setOnHierarchyChangeListener","(Landroid/view/ViewGroup$OnHierarchyChangeListener;)V") {
+        if arg(1) == 0 { member_remove(group,HIERARCHY_LISTENER) } else { member_set(group,HIERARCHY_LISTENER,arg(1)) };
+        0
+    } else {
+    if api(m,"onViewAdded","(Landroid/view/View;)V") || api(m,"onViewRemoved","(Landroid/view/View;)V") { 0 } else {
+    if api(m,"removeView","(Landroid/view/View;)V") || api(m,"removeViewInLayout","(Landroid/view/View;)V") {
+        let child = arg(1);
+        if child == 0 || prop(child,PARENT) != group { 0 }
+        else { remove_slice(m,group,find_slice(group,child,WORD,1),matches(name,"removeViewInLayout"),false) }
+    } else {
+    if api(m,"removeViewAt","(I)V") {
+        remove_slice(m,group,find_slice(group,0,arg(1),1),false,false)
+    } else {
+    if api(m,"removeViews","(II)V") || api(m,"removeViewsInLayout","(II)V") {
+        remove_slice(m,group,find_slice(group,0,arg(1),arg(2)),matches(name,"removeViewsInLayout"),false)
+    } else {
+    if api(m,"removeAllViews","()V") || api(m,"removeAllViewsInLayout","()V") {
+        remove_slice(m,group,ChildSlice(0,prop(group,FIRST),0,true),matches(name,"removeAllViewsInLayout"),true)
+    } else { child_params_call(m,group) }
+    }}}}}
+}

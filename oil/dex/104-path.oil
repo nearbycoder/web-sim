@@ -1,0 +1,425 @@
+// A path owns its verbs in the compacting VALUES heap. The canvas bridge
+// borrows each record synchronously: opcode then up to three xy pairs of
+// binary32 words. The eighth cell and unused pairs always read as zero.
+// W counts allocated commands, ARRAY_LENGTH used commands. The contour
+// index survives heap relocation, unlike a saved address into VALUES.
+const ANDROID_PATH:u64 = 358;
+const PATH_MOVE:u64 = 1;
+const PATH_LINE:u64 = 2;
+const PATH_QUAD:u64 = 3;
+const PATH_CUBIC:u64 = 4;
+const PATH_CLOSE:u64 = 5;
+const PATH_CONTOUR:u64 = MIN_W;
+const PATH_LEFT:u64 = 969944;
+const PATH_TOP:u64 = 969945;
+const PATH_RIGHT:u64 = 969946;
+const PATH_BOTTOM:u64 = 969947;
+const PATH_RADII:u64 = 969948; // four xy pairs in TL TR BR BL order
+const CORNER_HANDLE:u64 = 1055210223; // 1 - 4/3 * (sqrt(2)-1)
+const POLY_START_X:u64 = 969956;
+const POLY_START_Y:u64 = 969957;
+const POLY_X:u64 = 969958;
+const POLY_Y:u64 = 969959;
+const POLY_FIRST_DX:u64 = 969960;
+const POLY_FIRST_DY:u64 = 969961;
+const POLY_DX:u64 = 969962;
+const POLY_DY:u64 = 969963;
+const POLY_EDGES:u64 = 969964;
+const POLY_SIGN:u64 = 969965;
+const POLY_TURNS:u64 = 969966;
+const POLY_FLIPS:u64 = 969967;
+const POLY_RETRACE:u64 = 969968;
+const POLY_BAD:u64 = 969969;
+
+
+private fn path_pairs(op:u64) -> u64 {
+    if op == PATH_CLOSE { 0 } else { max(1,sat_sub(op,1)) }
+}
+fn path_at(ref:u64,i:u64) -> u64 needs { native } {
+    sat_add(prop(ref,ARRAY_START),wrap_mul(i,8))
+}
+private fn path_copy(dst:u64,src:u64,n:u64) -> unit needs { native } {
+    if n != 0 && dst != src {
+        charge(wrap_mul(n,8));
+        let copied = packed_copy(wrap_mul(dst,8),wrap_mul(src,8),wrap_mul(n,64));
+    }
+}
+private fn path_space(ref:u64,size:u64) -> unit needs { native } {
+    let capacity = prop(ref,W);
+    if size > capacity {
+        check(size <= 15000,"Android Path exceeds the values heap",size);
+        let old = prop(ref,ARRAY_START);
+        let tail = capacity != 0 && path_at(ref,capacity) == sat_add(cell(VALUE_BASE),cell(NVALUES));
+        let room = sat_add(if tail { capacity } else { 0 },sat_sub(cell(VALUE_LIMIT),cell(NVALUES))/8);
+        let next = max(size,min(min(room,15000),max(4,wrap_mul(capacity,2))));
+        if tail {
+            let extra = reserve(wrap_mul(sat_sub(next,capacity),8));
+        } else {
+            let start = reserve(wrap_mul(next,8));
+            path_copy(start,old,prop(ref,ARRAY_LENGTH));
+            set(ref,ARRAY_START,start)
+        };
+        set(ref,W,next)
+    }
+}
+fn path_verb(ref:u64,op:u64,x1:u64,y1:u64,x2:u64,y2:u64,x3:u64,y3:u64) -> unit needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    path_space(ref,sat_add(n,1));
+    let p = path_at(ref,n);
+    save(p,op);
+    put(p,1,x1); put(p,2,y1);
+    put(p,3,x2); put(p,4,y2);
+    put(p,5,x3); put(p,6,y3); put(p,7,0);
+    if op == PATH_MOVE { set(ref,PATH_CONTOUR,n) };
+    set(ref,ARRAY_LENGTH,sat_add(n,1))
+}
+fn path_closed(ref:u64,n:u64) -> bool needs { native } {
+    n != 0 && cell(path_at(ref,sat_sub(n,1))) == PATH_CLOSE
+}
+private fn path_close(ref:u64) -> u64 needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    if n != 0 && !path_closed(ref,n) { path_verb(ref,PATH_CLOSE,0,0,0,0,0,0) };
+    0
+}
+// Last *stored* endpoint differs from the current pen after a close.
+fn path_endpoint(ref:u64,i:u64) -> u64 needs { native } {
+    let p = path_at(ref,i);
+    sat_add(p,sat_sub(wrap_mul(path_pairs(cell(p)),2),1))
+}
+fn path_pen(ref:u64) -> MatrixPoint needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    if n == 0 { MatrixPoint(0,0) } else {
+        let index = if path_closed(ref,n) { prop(ref,PATH_CONTOUR) } else { sat_sub(n,1) };
+        let p = path_endpoint(ref,index);
+        MatrixPoint(cell(p),get(p,1))
+    }
+}
+private fn path_last(ref:u64,x:u64,y:u64) -> u64 needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    if n == 0 { path_verb(ref,PATH_MOVE,x,y,0,0,0,0) } else {
+        let at = path_endpoint(ref,sat_sub(n,if path_closed(ref,n) { 2 } else { 1 }));
+        save(at,x); put(at,1,y)
+    };
+    0
+}
+private fn path_command(ref:u64,op:u64,relative:bool) -> u64 needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    let inject = op != PATH_MOVE && (n == 0 || path_closed(ref,n));
+    let current = if inject || relative { path_pen(ref) } else { MatrixPoint(0,0) };
+    if inject { path_verb(ref,PATH_MOVE,current.x,current.y,0,0,0,0) };
+    let x2 = if op >= PATH_QUAD { arg(3) } else { 0 };
+    let y2 = if op >= PATH_QUAD { arg(4) } else { 0 };
+    let x3 = if op == PATH_CUBIC { arg(5) } else { 0 };
+    let y3 = if op == PATH_CUBIC { arg(6) } else { 0 };
+    if !relative { path_verb(ref,op,arg(1),arg(2),x2,y2,x3,y3) } else {
+        path_verb(ref,op,f_plus(current.x,arg(1)),f_plus(current.y,arg(2)),
+            if op >= PATH_QUAD { f_plus(current.x,x2) } else { 0 },
+            if op >= PATH_QUAD { f_plus(current.y,y2) } else { 0 },
+            if op == PATH_CUBIC { f_plus(current.x,x3) } else { 0 },
+            if op == PATH_CUBIC { f_plus(current.y,y3) } else { 0 })
+    };
+    0
+}
+
+fn path_transfer(dst:u64,src:u64,append:bool,map:bool,matrix:Matrix3) -> u64 needs { native } {
+    if dst == 0 || src == 0 { null_pointer() } else {
+        check(kind_of(dst) == ANDROID_PATH && kind_of(src) == ANDROID_PATH,"Expected Android Path",0);
+        let n = prop(src,ARRAY_LENGTH);
+        let index = if append { prop(dst,ARRAY_LENGTH) } else { 0 };
+        let total = sat_add(index,n);
+        let contour = prop(src,PATH_CONTOUR);
+        path_space(dst,total);
+        let start = path_at(dst,index);
+        path_copy(start,prop(src,ARRAY_START),n);
+        if map {
+            charge(wrap_mul(n,8));
+            for i in range(n) {
+                let p = sat_add(start,wrap_mul(i,8));
+                let op = cell(p);
+                check(op < PATH_QUAD || op == PATH_CLOSE || matrix_affine(matrix),
+                    "Perspective curves require conic path support",op);
+                for j in range(path_pairs(op)) {
+                    let pt = sat_add(sat_add(p,1),wrap_mul(j,2));
+                    let mapped = matrix_point(matrix,cell(pt),get(pt,1));
+                    save(pt,mapped.x); put(pt,1,mapped.y)
+                }
+            }
+        };
+        if n != 0 { set(dst,PATH_CONTOUR,sat_add(index,contour)) };
+        if !append { set(dst,INK,prop(src,INK)) };
+        set(dst,ARRAY_LENGTH,total);
+        0
+    }
+}
+
+// computeBounds uses the control polygon, not the curve extrema.
+fn path_bounds(ref:u64) -> BoundsF needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    if n == 0 { BoundsF(0,0,0,0) } else {
+        let p0 = prop(ref,ARRAY_START);
+        save(PATH_LEFT,get(p0,1)); save(PATH_TOP,get(p0,2));
+        save(PATH_RIGHT,get(p0,1)); save(PATH_BOTTOM,get(p0,2));
+        charge(wrap_mul(n,4));
+        for i in range(n) {
+            let p = sat_add(p0,wrap_mul(i,8));
+            for j in range(path_pairs(cell(p))) {
+                let pt = sat_add(sat_add(p,1),wrap_mul(j,2));
+                let x = cell(pt);
+                let y = get(pt,1);
+                save(PATH_LEFT,f_min(cell(PATH_LEFT),x)); save(PATH_TOP,f_min(cell(PATH_TOP),y));
+                save(PATH_RIGHT,f_max(cell(PATH_RIGHT),x)); save(PATH_BOTTOM,f_max(cell(PATH_BOTTOM),y))
+            }
+        };
+        BoundsF(cell(PATH_LEFT),cell(PATH_TOP),cell(PATH_RIGHT),cell(PATH_BOTTOM))
+    }
+}
+
+private fn path_rect(ref:u64,b:BoundsF,dir:u64) -> u64 needs { native } {
+    if dir == 0 { null_pointer() } else { path_add_rect(ref,b,prop(dir,ORDINAL) == 0) }
+}
+fn path_add_rect(ref:u64,b:BoundsF,cw:bool) -> u64 needs { native } {
+    path_verb(ref,PATH_MOVE,b.left,b.top,0,0,0,0);
+    path_verb(ref,PATH_LINE,if cw { b.right } else { b.left },if cw { b.top } else { b.bottom },0,0,0,0);
+    path_verb(ref,PATH_LINE,b.right,b.bottom,0,0,0,0);
+    path_verb(ref,PATH_LINE,if cw { b.left } else { b.right },if cw { b.bottom } else { b.top },0,0,0,0);
+    path_close(ref)
+}
+private fn path_fit(a:u64,b:u64,span:u64) -> u64 needs { native } {
+    let sum = f_plus(get(PATH_RADII,a),get(PATH_RADII,b));
+    if f_lt(span,sum) { float_ratio(span,sum) } else { F_ONE }
+}
+// Clamp each corner pair, then apply one common scale to prevent adjacent
+// arcs overlapping. Shrinking x and y separately changes the aspect ratio.
+private fn path_radii(b:BoundsF,array:u64,rx:u64,ry:u64) -> bool needs { native } {
+    for i in range(4) {
+        let x = wrap_mul(i,2);
+        let y = sat_add(x,1);
+        let dx = if array == 0 { rx } else { cell(array_entry(array,x)) };
+        let dy = if array == 0 { ry } else { cell(array_entry(array,y)) };
+        let valid = f_finite(dx) && f_finite(dy) && f_lt(0,dx) && f_lt(0,dy);
+        put(PATH_RADII,x,if valid { dx } else { 0 });
+        put(PATH_RADII,y,if valid { dy } else { 0 })
+    };
+    let w = f_minus(b.right,b.left);
+    let h = f_minus(b.bottom,b.top);
+    let factor = f_min(f_min(path_fit(0,2,w),path_fit(4,6,w)),f_min(path_fit(1,7,h),path_fit(3,5,h)));
+    fold i in range(8) with curved = false {
+        let r = float_product(get(PATH_RADII,i),factor);
+        put(PATH_RADII,i,r);
+        curved || !f_zero(r)
+    }
+}
+// A quarter ellipse is represented by a tangent-matched cubic. Its endpoints,
+// tangents and bounds are exact. The interior approximates Android's conic.
+private fn path_corner(ref:u64,b:BoundsF,i:u64,cw:bool,start:bool) -> unit needs { native } {
+    let left = i == 0 || i == 3;
+    let top = i < 2;
+    let x = if left { b.left } else { b.right };
+    let y = if top { b.top } else { b.bottom };
+    let off = wrap_mul(i,2);
+    let dx = get(PATH_RADII,off) ^ (if left { 0 } else { SIGN });
+    let dy = get(PATH_RADII,sat_add(off,1)) ^ (if top { 0 } else { SIGN });
+    let horiz = ((i & 1) != 0) == cw;
+    let end_x = if horiz { x } else { f_plus(x,dx) };
+    let end_y = if horiz { f_plus(y,dy) } else { y };
+    if start { path_verb(ref,PATH_MOVE,end_x,end_y,0,0,0,0) } else {
+        let prev = path_pen(ref);
+        let from_x = if horiz { f_plus(x,dx) } else { x };
+        let from_y = if horiz { y } else { f_plus(y,dy) };
+        if !f_eq(from_x,prev.x) || !f_eq(from_y,prev.y) {
+            path_verb(ref,PATH_LINE,from_x,from_y,0,0,0,0)
+        };
+        if !f_zero(dx) && !f_zero(dy) {
+            let cx = f_plus(x,float_product(dx,CORNER_HANDLE));
+            let cy = f_plus(y,float_product(dy,CORNER_HANDLE));
+            path_verb(ref,PATH_CUBIC,if horiz { cx } else { x },if horiz { y } else { cy },
+                if horiz { x } else { cx },if horiz { cy } else { y },end_x,end_y)
+        }
+    }
+}
+private fn path_round(ref:u64,b:BoundsF,array:u64,rx:u64,ry:u64,dir:u64,oval:bool) -> u64 needs { native } {
+    if dir == 0 { null_pointer() } else { path_add_round(ref,b,array,rx,ry,prop(dir,ORDINAL) == 0,oval) }
+}
+fn path_add_round(ref:u64,b:BoundsF,array:u64,rx:u64,ry:u64,cw:bool,oval:bool) -> u64 needs { native } {
+    if array != 0 && array_size(array) < 8 { array_index_error() } else {
+    if rectf_empty(b) { 0 } else {
+    if !path_radii(b,array,rx,ry) { path_add_rect(ref,b,cw) } else {
+        let first = (if cw { 3 } else { 0 }) ^ (if oval { 2 } else { 0 });
+        path_corner(ref,b,first,cw,true);
+        for i in range(4) {
+            let step = sat_add(i,1);
+            path_corner(ref,b,sat_add(first,if cw { step } else { sat_sub(4,step) }) & 3,cw,false)
+        };
+        path_close(ref)
+    }}}
+}
+private fn path_oval(ref:u64,b:BoundsF,dir:u64) -> u64 needs { native } {
+    let rx = float_product(f_minus(b.right,b.left),F_HALF);
+    let ry = float_product(f_minus(b.bottom,b.top),F_HALF);
+    path_round(ref,b,0,rx,ry,dir,true)
+}
+private fn path_shapes(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"addRect","(FFFFLandroid/graphics/Path$Direction;)V") { path_rect(ref,rectf_box(1),arg(5)) } else {
+    if api(m,"addRect","(Landroid/graphics/RectF;Landroid/graphics/Path$Direction;)V") {
+        if arg(1) == 0 { null_pointer() } else { path_rect(ref,rectf_read(arg(1)),arg(2)) }
+    } else {
+    if api(m,"addCircle","(FFFLandroid/graphics/Path$Direction;)V") {
+        let x = arg(1); let y = arg(2); let r = arg(3);
+        if arg(4) == 0 { null_pointer() } else {
+        if !f_lt(0,r) { 0 } else { path_oval(ref,BoundsF(f_minus(x,r),f_minus(y,r),f_plus(x,r),f_plus(y,r)),arg(4)) }}
+    } else {
+    if api(m,"addOval","(FFFFLandroid/graphics/Path$Direction;)V") { path_oval(ref,rectf_box(1),arg(5)) } else {
+    if api(m,"addOval","(Landroid/graphics/RectF;Landroid/graphics/Path$Direction;)V") {
+        if arg(1) == 0 { null_pointer() } else { path_oval(ref,rectf_read(arg(1)),arg(2)) }
+    } else {
+    if api(m,"addRoundRect","(FFFFFFLandroid/graphics/Path$Direction;)V") {
+        path_round(ref,rectf_box(1),0,arg(5),arg(6),arg(7),false)
+    } else {
+    if api(m,"addRoundRect","(FFFF[FLandroid/graphics/Path$Direction;)V") {
+        if arg(5) == 0 { null_pointer() } else { path_round(ref,rectf_box(1),arg(5),0,0,arg(6),false) }
+    } else {
+    if api(m,"addRoundRect","(Landroid/graphics/RectF;FFLandroid/graphics/Path$Direction;)V") {
+        if arg(1) == 0 { null_pointer() } else { path_round(ref,rectf_read(arg(1)),0,arg(2),arg(3),arg(4),false) }
+    } else {
+    if api(m,"addRoundRect","(Landroid/graphics/RectF;[FLandroid/graphics/Path$Direction;)V") {
+        if arg(1) == 0 || arg(2) == 0 { null_pointer() } else { path_round(ref,rectf_read(arg(1)),arg(2),0,0,arg(3),false) }
+    } else { reject_method(m); 0 }}}}}}}}}
+}
+
+// Test the direction of nonzero edges, including the implicitly closed
+// final edge. A consistent turn alone also accepts stars. Count traversals
+// of the two direction half-planes to reject multiple revolutions.
+private fn path_half(x:u64,y:u64) -> bool needs { native } {
+    f_lt(y,0) || f_zero(y) && f_lt(x,0)
+}
+private fn path_turn(x:u64,y:u64) -> unit needs { native } {
+    let dx = cell(POLY_DX);
+    let dy = cell(POLY_DY);
+    let cross = f_minus(float_product(dx,y),float_product(dy,x));
+    if !f_finite(cross) { save(POLY_BAD,1) } else {
+    if f_zero(cross) {
+        if f_lt(f_plus(float_product(dx,x),float_product(dy,y)),0) { save(POLY_RETRACE,1) }
+    } else {
+        if cell(POLY_TURNS) != 0 && cell(POLY_SIGN) != (cross & SIGN) { save(POLY_BAD,1) };
+        save(POLY_SIGN,cross & SIGN);
+        bump(POLY_TURNS,1)
+    }};
+    if path_half(dx,dy) != path_half(x,y) { bump(POLY_FLIPS,1) }
+}
+private fn path_edge(x:u64,y:u64,rect:bool) -> unit needs { native } {
+    let dx = f_minus(x,cell(POLY_X));
+    let dy = f_minus(y,cell(POLY_Y));
+    if !f_zero(dx) || !f_zero(dy) {
+        if !f_finite(dx) || !f_finite(dy) || rect && !f_zero(dx) && !f_zero(dy) { save(POLY_BAD,1) };
+        if cell(POLY_EDGES) == 0 {
+            save(POLY_FIRST_DX,dx); save(POLY_FIRST_DY,dy)
+        } else { path_turn(dx,dy) };
+        bump(POLY_EDGES,1);
+        save(POLY_DX,dx); save(POLY_DY,dy);
+        save(POLY_X,x); save(POLY_Y,y)
+    }
+}
+// Curves contribute their control polygon, as with computeBounds.
+fn path_polygon(ref:u64,rect:bool,out:u64) -> u64 needs { native } {
+    save(POLY_EDGES,0); save(POLY_TURNS,0); save(POLY_FLIPS,0);
+    save(POLY_RETRACE,0); save(POLY_BAD,0);
+    let count = prop(ref,ARRAY_LENGTH);
+    for i in range(count) {
+        let p = path_at(ref,i);
+        let op = cell(p);
+        charge(6);
+        if op == PATH_MOVE {
+            if cell(POLY_EDGES) != 0 { save(POLY_BAD,1) };
+            save(POLY_START_X,get(p,1)); save(POLY_START_Y,get(p,2));
+            save(POLY_X,get(p,1)); save(POLY_Y,get(p,2))
+        } else {
+            if rect && (op == PATH_QUAD || op == PATH_CUBIC) { save(POLY_BAD,1) };
+            for j in range(path_pairs(op)) {
+                let at = sat_add(sat_add(p,1),wrap_mul(j,2));
+                path_edge(cell(at),get(at,1),rect)
+            }
+        };
+        if cell(POLY_BAD) != 0 { break }
+    };
+    if cell(POLY_EDGES) != 0 {
+        path_edge(cell(POLY_START_X),cell(POLY_START_Y),rect);
+        path_turn(cell(POLY_FIRST_DX),cell(POLY_FIRST_DY))
+    };
+    let convex = cell(POLY_BAD) == 0 && (cell(POLY_TURNS) == 0 ||
+        cell(POLY_RETRACE) == 0 && cell(POLY_FLIPS) == 2);
+    let ok = convex && (!rect || cell(POLY_TURNS) == 4);
+    if ok && rect && out != 0 { rectf_write(out,path_bounds(ref)) };
+    bit(ok)
+}
+
+private fn path_transform(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"op","(Landroid/graphics/Path;Landroid/graphics/Path$Op;)Z") ||
+        api(m,"op","(Landroid/graphics/Path;Landroid/graphics/Path;Landroid/graphics/Path$Op;)Z") {
+        let in_place = count_types(parameters(method_proto(m))) == 2;
+        let mode = if in_place { arg(2) } else { arg(3) };
+        if mode == 0 { null_pointer() } else {
+            path_operation(ref,if in_place { ref } else { arg(1) },if in_place { arg(1) } else { arg(2) },prop(mode,ORDINAL))
+        }
+    } else {
+    if api(m,"addPath","(Landroid/graphics/Path;)V") { path_transfer(ref,arg(1),true,false,matrix_identity()) } else {
+    if api(m,"addPath","(Landroid/graphics/Path;FF)V") { path_transfer(ref,arg(1),true,true,matrix_translate(arg(2),arg(3))) } else {
+    if api(m,"addPath","(Landroid/graphics/Path;Landroid/graphics/Matrix;)V") {
+        if arg(2) == 0 { null_pointer() } else { path_transfer(ref,arg(1),true,true,matrix_read(arg(2))) }
+    } else {
+    if api(m,"offset","(FF)V") || api(m,"offset","(FFLandroid/graphics/Path;)V") {
+        let dst = if api(m,"offset","(FF)V") || arg(3) == 0 { ref } else { arg(3) };
+        path_transfer(dst,ref,false,true,matrix_translate(arg(1),arg(2)))
+    } else {
+    if api(m,"transform","(Landroid/graphics/Matrix;)V") || api(m,"transform","(Landroid/graphics/Matrix;Landroid/graphics/Path;)V") {
+        let dst = if api(m,"transform","(Landroid/graphics/Matrix;)V") || arg(2) == 0 { ref } else { arg(2) };
+        if arg(1) == 0 { null_pointer() } else { path_transfer(dst,ref,false,true,matrix_read(arg(1))) }
+    } else { path_shapes(m,ref) }}}}}}
+}
+private fn path_drawing(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"isConvex","()Z") { path_polygon(ref,false,0) } else {
+    if api(m,"isRect","(Landroid/graphics/RectF;)Z") { path_polygon(ref,true,arg(1)) } else {
+    if api(m,"moveTo","(FF)V") { path_command(ref,PATH_MOVE,false) } else {
+    if api(m,"rMoveTo","(FF)V") { path_command(ref,PATH_MOVE,true) } else {
+    if api(m,"lineTo","(FF)V") { path_command(ref,PATH_LINE,false) } else {
+    if api(m,"rLineTo","(FF)V") { path_command(ref,PATH_LINE,true) } else {
+    if api(m,"quadTo","(FFFF)V") { path_command(ref,PATH_QUAD,false) } else {
+    if api(m,"rQuadTo","(FFFF)V") { path_command(ref,PATH_QUAD,true) } else {
+    if api(m,"cubicTo","(FFFFFF)V") { path_command(ref,PATH_CUBIC,false) } else {
+    if api(m,"rCubicTo","(FFFFFF)V") { path_command(ref,PATH_CUBIC,true) } else {
+    if api(m,"setLastPoint","(FF)V") { path_last(ref,arg(1),arg(2)) } else {
+    if api(m,"close","()V") { path_close(ref) } else {
+    if api(m,"computeBounds","(Landroid/graphics/RectF;Z)V") || api(m,"computeBounds","(Landroid/graphics/RectF;)V") {
+        if arg(1) == 0 { null_pointer() } else { rectf_write(arg(1),path_bounds(ref)); 0 }
+    } else { path_transform(m,ref) }}}}}}}}}}}}}
+}
+fn path_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","()V") { 0 } else {
+    if api(m,"<init>","(Landroid/graphics/Path;)V") {
+        if arg(1) == 0 { 0 } else { path_transfer(ref,arg(1),false,false,matrix_identity()) }
+    } else {
+    if api(m,"set","(Landroid/graphics/Path;)V") { path_transfer(ref,arg(1),false,false,matrix_identity()) } else {
+    if api(m,"reset","()V") || api(m,"rewind","()V") {
+        // Android saves and restores fill around reset. Native rewind
+        // restores WINDING. Reuse the allocated command window in both.
+        if matches(method_name(m),"rewind") { set(ref,INK,0) };
+        set(ref,ARRAY_LENGTH,0); set(ref,PATH_CONTOUR,0); 0
+    } else {
+    if api(m,"isEmpty","()Z") { bit(prop(ref,ARRAY_LENGTH) == 0) } else {
+    if api(m,"getFillType","()Landroid/graphics/Path$FillType;") {
+        enum_by_ordinal(return_type(method_proto(m)),prop(ref,INK))
+    } else {
+    if api(m,"setFillType","(Landroid/graphics/Path$FillType;)V") {
+        if arg(1) == 0 { null_pointer() } else { set(ref,INK,prop(arg(1),ORDINAL)); 0 }
+    } else {
+    if api(m,"isInverseFillType","()Z") { bit((prop(ref,INK) & 2) != 0) } else {
+    if api(m,"toggleInverseFillType","()V") { set(ref,INK,prop(ref,INK) ^ 2); 0 } else {
+    if api(m,"incReserve","(I)V") {
+        // This call is only a capacity hint. Ignore hints larger than the
+        // remaining arena, including negative signed values.
+        let requested = sat_add(prop(ref,ARRAY_LENGTH),arg(1));
+        if requested <= min(15000,sat_sub(cell(VALUE_LIMIT),cell(NVALUES))/8) {
+            path_space(ref,requested)
+        };
+        0
+    } else { path_drawing(m,ref) }}}}}}}}}}
+}

@@ -1,0 +1,100 @@
+// Build a compact index of APK resource members on first use. This reads
+// the central directory, never the whole archive or all inflated assets.
+// Android's single-disk ZIP32 form has a 22-byte footer and a comment of
+// at most 65535 bytes. Reject other forms for optional resource loading.
+const DIRECTORY_SIZE:u64 = 54;
+const DIRECTORY_COUNT:u64 = 55;
+const CRC_TABLE:u64 = 4608;
+
+fn directory_offset(tail:u64,length:u64) -> u64 needs { native } {
+    expect(tail >= 22 && tail <= 65557 && tail <= length && length <= 536870912);
+    save(LIMIT,sat_add(BASE,tail));
+    save(CURSOR,sat_sub(cell(LIMIT),22));
+    while cell(CURSOR) > BASE {
+        let p = offset(cell(CURSOR));
+        if u32le(p) == 101010256 && p+22+u16(p+20) == cell(LIMIT) { break };
+        save(CURSOR,sat_sub(p,1))
+    };
+    let p = offset(cell(CURSOR));
+    expect(u32le(p) == 101010256 && p+22+u16(p+20) == cell(LIMIT) && u32le(p+4) == 0);
+    let count = u16(p+10);
+    let size = u32le(p+12);
+    let start = u32le(p+16);
+    expect(count > 0 && count == u16(p+8) && size >= count*46 && size <= 16777216);
+    expect(start+size == sat_add(sat_sub(length,tail),sat_sub(p,BASE)));
+    save(DIRECTORY_SIZE,size);
+    save(DIRECTORY_COUNT,count);
+    start
+}
+fn directory_size() -> u64 needs { native } { cell(DIRECTORY_SIZE) }
+fn directory_entries(entries:u64,n:u64) -> unit needs { native } {
+    expect(n == cell(DIRECTORY_SIZE));
+    let end = sat_add(BASE,n);
+    save(LIMIT,end);
+    save(CURSOR,BASE);
+    for i in range(cell(DIRECTORY_COUNT)) {
+        let p = offset(cell(CURSOR));
+        expect(range_ok(p,46,end) && u32le(p) == 33639248 && u16(p+34) == 0);
+        let size = u16(p+28);
+        let at = p+46;
+        let next = at+size+u16(p+30)+u16(p+32);
+        expect(size <= 4096 && next <= end);
+        if size > 8 && size <= 1024 && u32le(at) == 796091762 {
+            let ascii = fold j in range(size) with ok = true { ok && u8(at+(j & 65535)) < 128 };
+            if ascii {
+                let method = if (u16(p+8) & 1) == 0 { u16(p+10) } else { 65535 };
+                let mark = scope_mark();
+                let name = decode(at,size,false);
+                // A duplicate path is ambiguous even when one copy appears valid.
+                if map_has(entries,name) {
+                    map_set(entries,name,0)
+                } else {
+                    let entry = object();
+                    put_number(entry,"header",u32le(p+42));
+                    put_number(entry,"method",method);
+                    put_number(entry,"packed",u32le(p+20));
+                    put_number(entry,"size",u32le(p+24));
+                    put_number(entry,"crc",u32le(p+16));
+                    map_set(entries,name,entry)
+                };
+                scope_release(mark)
+            }
+        };
+        save(CURSOR,next)
+    };
+    expect(cell(CURSOR) == end)
+}
+// Check that local metadata agrees with the central record before the
+// host passes a bounded slice to DEFLATE. APKs may use data descriptors.
+fn member_start(n:u64,path:u64,format:u64,bound:u64,at:u64,method:u64,packed:u64,raw_size:u64,crc:u64) -> u64 needs { native } {
+    let limit = if format == 1 { 2097152 } else { 8388608 };
+    let path_len = size(path);
+    expect(raw_size != 0 && raw_size <= limit && packed > 0 && packed <= sat_add(limit,65536));
+    let supported = valid_payload(raw_size,packed,method);
+    expect(n == sat_add(30,path_len) && n <= 1054);
+    save(LIMIT,sat_add(BASE,n));
+    expect(u32le(BASE) == 67324752 && u16(BASE+8) == method && (u16(BASE+6) & 1) == 0);
+    expect(u16(BASE+26) == path_len);
+    expect(fold i in range(path_len) with same = true { same && u8(BASE+30+(i & 1023)) == code_unit(path,i) });
+    if (u16(BASE+6) & 8) == 0 {
+        expect(u32le(BASE+14) == crc && u32le(BASE+18) == packed && u32le(BASE+22) == raw_size)
+    };
+    let start = sat_add(sat_add(at,n),u16(BASE+28));
+    expect(sat_add(start,packed) <= bound);
+    save(EXTRACTED,raw_size);
+    start
+}
+fn crc32(n:u64) -> u64 needs { native } {
+    if cell(CRC_TABLE+1) == 0 {
+        for i in range(256) {
+            let bits = fold j in range(8) with value = i {
+                if (value & 1) != 0 { value/2 ^ 3988292384 } else { value/2 }
+            };
+            save(CRC_TABLE+(i & 255),bits)
+        }
+    };
+    let value = fold i in range(n) with crc = NO_INDEX {
+        crc/256 ^ cell(CRC_TABLE+((crc ^ packed_get(BASE+(i & 8388607))) & 255))
+    };
+    value ^ NO_INDEX
+}

@@ -1,0 +1,762 @@
+// Java Pattern subset. Pattern and Matcher objects keep only guest values.
+// Use the inactive GC shadow during a synchronous call. No allocation,
+// callback or suspension can trigger GC inside the matcher. The compiled
+// tape is rebuilt from the immutable string when another match starts.
+// All parsing, matching and backtracking consume the event's work budget.
+const PATTERN:u64 = 156;
+const MATCHER:u64 = 157;
+const RX_SOURCE:u64 = SHADOW;
+const RX_SIZE:u64 = SHADOW+1;
+const RX_POS:u64 = SHADOW+2;
+const RX_FLAGS:u64 = SHADOW+3;
+const RX_NEXT:u64 = SHADOW+4;
+const RX_DEPTH:u64 = SHADOW+5;
+const RX_GROUPS:u64 = SHADOW+6;
+const RX_PC:u64 = SHADOW+7;
+const RX_INPUT:u64 = SHADOW+8;
+const RX_SP:u64 = SHADOW+9;
+const RX_ANCHOR_FIRST:u64 = SHADOW+12;
+const RX_ANCHOR_LAST:u64 = SHADOW+13;
+const RX_INPUT_END:u64 = SHADOW+14;
+const RX_NUMBER:u64 = SHADOW+15;
+const RX_ALTERNATIVES:u64 = SHADOW+16;
+const RX_BRANCHES:u64 = SHADOW+17;
+const RX_LOOK_SP:u64 = SHADOW+18;
+const RX_LOOK_STACK:u64 = SHADOW+20;
+const RX_CAPS:u64 = SHADOW+64;
+const RX_GROUP:u64 = SHADOW+128;
+const RX_LOCKS:u64 = SHADOW+640;
+const RX_TAPE:u64 = SHADOW+1024;
+const RX_STACK:u64 = 1100000;
+
+const RX_ESCAPED:u64 = 1114112;
+const RX_JUMP:u64 = 1;
+const RX_CHOICE:u64 = 2;
+const RX_SAVE:u64 = 3;
+const RX_UNIT:u64 = 4;
+const RX_ANY:u64 = 5;
+const RX_CLASS:u64 = 6;
+const RX_START:u64 = 7;
+const RX_END:u64 = 8;
+const RX_ACCEPT:u64 = 9;
+const RX_MARK:u64 = 10;
+const RX_COMMIT:u64 = 11;
+const RX_LOCK:u64 = 12;
+const RX_BEGIN_COUNT:u64 = 13;
+const RX_COUNT_GREEDY:u64 = 14;
+const RX_COUNT_LAZY:u64 = 15;
+const RX_COUNT_LOCK:u64 = 16;
+const RX_LOOK_BEGIN:u64 = 17;
+const RX_LOOK_END:u64 = 18;
+const RX_NEG_BEGIN:u64 = 19;
+const RX_NEG_END:u64 = 20;
+const RX_BOUNDARY:u64 = 21;
+const RX_INPUT_START:u64 = 22;
+const RX_INPUT_END_OP:u64 = 23;
+const RX_PROP_BASE:u64 = 1114368;
+const RX_UNDO_COUNT:u64 = 16448;
+const RX_UNDO_LOCK:u64 = 32832;
+const RX_UNDO_LOOK:u64 = 49216;
+const RX_GROUP_LOOK:u64 = 1000;
+const RX_GROUP_NEG:u64 = 1001;
+const RX_OPTIONAL_BOUNDS:u64 = 4294967296;
+
+fn pattern_kind(name:u64) -> u64 needs {native} {
+    if matches(name,"Ljava/util/regex/Pattern;") { PATTERN } else {
+        if matches(name,"Ljava/util/regex/Matcher;") { MATCHER } else { collection_kind(name) }
+    }
+}
+// Match code points while reporting offsets in Java UTF-16 units.
+private fn rx_point(src:u64,pos:u64,end:u64) -> u64 needs {native} {
+    if pos >= end { WORD } else {
+        let a = unit_at(src,pos);
+        let next = sat_add(pos,1);
+        if a < 55296 || a > 56319 || next >= end { a } else {
+            let b = unit_at(src,next);
+            if b < 56320 || b > 57343 { a } else {
+                65536 + (a & 1023)*1024 + (b & 1023)
+            }
+        }
+    }
+}
+private fn rx_peek() -> u64 needs {native} {
+    rx_point(cell(RX_SOURCE),cell(RX_POS),cell(RX_SIZE))
+}
+private fn rx_take() -> u64 needs {native} {
+    let c = rx_peek();
+    check(c != WORD,"Incomplete Java pattern",cell(RX_POS));
+    charge(1);
+    bump(RX_POS,if c >= 65536 { 2 } else { 1 });
+    c
+}
+private fn rx_eat(c:u64) -> bool needs {native} {
+    if rx_peek() != c { false } else { bump(RX_POS,1); true }
+}
+private fn rx_letter(c:u64) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+private fn rx_digit(c:u64) -> bool { c >= 48 && c <= 57 }
+private fn rx_word_char(c:u64) -> bool { rx_letter(c) || rx_digit(c) || c == 95 }
+private fn rx_lower(c:u64) -> u64 { if c >= 65 && c <= 90 { sat_add(c,32) } else { c } }
+private fn rx_hex(c:u64) -> u64 {
+    if c >= 48 && c <= 57 { sat_sub(c,48) } else {
+    if c >= 65 && c <= 70 { sat_add(sat_sub(c,65),10) } else {
+    if c >= 97 && c <= 102 { sat_add(sat_sub(c,97),10) } else { WORD }
+    }}
+}
+private fn rx_prop_code(neg:bool) -> u64 needs {native} {
+    check(rx_eat(123),"Expected { after \\p",cell(RX_POS));
+    let start = cell(RX_POS);
+    while rx_peek() != 125 { let ignored = rx_take(); };
+    let end = cell(RX_POS);
+    let close = rx_take();
+    let n = sat_sub(end,start);
+    let src = cell(RX_SOURCE);
+    let c0 = if n > 0 { unit_at(src,start) } else { 0 };
+    let id = if n == 1 && c0 == 77 { 1 } else {
+        if n == 1 && c0 == 76 { 2 } else {
+        if n == 1 && c0 == 78 { 3 } else {
+        if n == 1 && c0 == 80 { 4 } else {
+        if n == 1 && c0 == 83 { 5 } else {
+        if n == 1 && c0 == 90 { 6 } else {
+        if n == 14 && c0 == 106 { 7 } else { 7 }
+        }}}}}};
+    sat_add(RX_PROP_BASE,sat_add(id,if neg { 64 } else { 0 }))
+}
+private fn rx_unit(c:u64) -> u64 needs {native} {
+    if c != 92 { c } else {
+        let e = rx_take();
+        let lower = rx_lower(e);
+        if lower == 100 || lower == 115 || lower == 119 { sat_add(RX_ESCAPED,e) } else {
+        if e == 112 || e == 80 { rx_prop_code(e == 80) } else {
+        if e == 117 {
+            let h1 = rx_hex(rx_take()); let h2 = rx_hex(rx_take());
+            let h3 = rx_hex(rx_take()); let h4 = rx_hex(rx_take());
+            check(h1 != WORD && h2 != WORD && h3 != WORD && h4 != WORD,"Invalid \\u escape",cell(RX_POS));
+            sat_add(sat_add(wrap_mul(h1,4096),wrap_mul(h2,256)),sat_add(wrap_mul(h3,16),h4))
+        } else {
+        if e == 116 { 9 } else { if e == 110 { 10 } else { if e == 114 { 13 } else {
+        if e == 102 { 12 } else {
+            check(!rx_letter(e) && !rx_digit(e),"Unsupported Java pattern escape",e);
+            e
+        }}}}}}}
+    }
+}
+private fn rx_in_range(c:u64,lo:u64,hi:u64) -> bool needs {native} {
+    let upper = if c >= 97 && c <= 122 { sat_sub(c,32) } else { c };
+    lo <= c && c <= hi || (cell(RX_FLAGS) & 2) != 0 &&
+        (lo <= rx_lower(c) && rx_lower(c) <= hi || lo <= upper && upper <= hi)
+}
+private fn rx_prop_match(c:u64,code:u64) -> bool needs {native} {
+    let neg = code >= 64;
+    let id = code & 63;
+    let cat = char_properties(c) & 31;
+    let yes = if id == 1 { cat >= 6 && cat <= 8 } else {
+        if id == 2 { cat >= 1 && cat <= 5 } else {
+        if id == 3 { cat >= 9 && cat <= 11 } else {
+        if id == 4 { cat >= 20 && cat <= 24 || cat == 29 || cat == 30 } else {
+        if id == 5 { cat >= 25 && cat <= 28 } else {
+        if id == 6 { cat >= 12 && cat <= 14 } else { whitespace(c) }
+        }}}}};
+    if neg { !yes } else { yes }
+}
+private fn rx_equal(c:u64,kind:u64) -> bool needs {native} {
+    if kind >= RX_PROP_BASE { rx_prop_match(c,sat_sub(kind,RX_PROP_BASE)) } else {
+    if kind < RX_ESCAPED { rx_in_range(c,kind,kind) } else {
+        let e = kind & 255;
+        let lower = rx_lower(e);
+        let yes = if lower == 100 { rx_digit(c) } else {
+            if lower == 115 { c == 32 || c >= 9 && c <= 13 }
+            else { rx_letter(c) || rx_digit(c) || c == 95 }
+        };
+        if lower == e { yes } else { !yes }
+    }}
+}
+// Character classes are validated even when no input is matched. Java
+// intersections and nested classes are outside this grammar.
+private fn rx_class(start:u64,c:u64) -> bool needs {native} {
+    save(RX_POS,start);
+    let inverse = rx_eat(94);
+    let first = cell(RX_POS);
+    save(SHADOW+10,0);
+    while rx_peek() != 93 || cell(RX_POS) == first {
+        let raw = rx_take();
+        check(raw != 91 && (raw != 38 || rx_peek() != 38),"Unsupported Java pattern class",cell(RX_POS));
+        let lo = rx_unit(raw);
+        // A shorthand denotes a set, never a range's lower endpoint.
+        if lo < RX_ESCAPED && rx_eat(45) {
+            if rx_peek() == 93 {
+                if rx_equal(c,lo) || c == 45 { save(SHADOW+10,1) }
+            } else {
+                let hi = rx_unit(rx_take());
+                check(hi < RX_ESCAPED && lo <= hi,"Invalid Java pattern range",cell(RX_POS));
+                if rx_in_range(c,lo,hi) { save(SHADOW+10,1) }
+            }
+        } else { if rx_equal(c,lo) { save(SHADOW+10,1) } }
+    };
+    let close = rx_take();
+    (cell(SHADOW+10) == 1) != inverse
+}
+
+// A tape instruction holds the opcode, the next instruction and one
+// operand. The alternate target of a choice goes in the operand.
+private fn rx_ins(pc:u64) -> u64 { RX_TAPE + (pc & 16383)*3 }
+private fn rx_emit(op:u64,arg:u64) -> u64 needs {native} {
+    let pc = cell(RX_NEXT);
+    check(pc < 16384,"Java pattern instruction limit",pc);
+    charge(1);
+    let at = rx_ins(pc);
+    save(at,op);
+    save(at+1,sat_add(pc,1));
+    save(at+2,arg);
+    bump(RX_NEXT,1);
+    pc
+}
+private fn rx_choice(at:u64,left:u64,right:u64,reverse:bool) -> unit needs {native} {
+    save(at,RX_CHOICE);
+    put(at,1,if reverse { right } else { left });
+    put(at,2,if reverse { left } else { right })
+}
+// A group holds its entry, capture slot, latest branch, end-link chain,
+// nullability of this branch and previous alternatives, plus the number
+// of choices and captures already emitted when the group was opened.
+private fn rx_frame() -> u64 needs {native} { RX_GROUP + (cell(RX_DEPTH) & 63)*8 }
+private fn rx_open(id:u64) -> unit needs {native} {
+    check(cell(RX_DEPTH) < 63,"Java pattern nesting limit",0);
+    bump(RX_DEPTH,1);
+    let frame = rx_frame();
+    let first = rx_emit(RX_JUMP,0);
+    if id == RX_GROUP_LOOK { let start = rx_emit(RX_LOOK_BEGIN,0); } else {
+    if id == RX_GROUP_NEG { let start = rx_emit(RX_NEG_BEGIN,0); } else {
+    if id != WORD { let start = rx_emit(RX_SAVE,wrap_mul(id,2)); }}};
+    let branch = rx_emit(RX_JUMP,0);
+    save(frame,first);
+    save(frame+1,id);
+    save(frame+2,branch);
+    save(frame+3,0);
+    save(frame+4,1);
+    save(frame+5,0);
+    save(frame+6,cell(RX_BRANCHES));
+    save(frame+7,cell(RX_GROUPS))
+}
+private fn rx_alt() -> unit needs {native} {
+    bump(RX_BRANCHES,1);
+    let frame = rx_frame();
+    let jump = rx_emit(RX_JUMP,cell(frame+3));
+    let fresh = rx_emit(RX_JUMP,0);
+    let branch = cell(frame+2);
+    rx_choice(rx_ins(branch),sat_add(branch,1),fresh,false);
+    save(frame+2,fresh);
+    save(frame+3,jump);
+    save(frame+5,cell(frame+5) | cell(frame+4));
+    save(frame+4,1)
+}
+private fn rx_number() -> u64 needs {native} {
+    check(rx_digit(rx_peek()),"Invalid Java pattern count",cell(RX_POS));
+    save(RX_NUMBER,0);
+    while rx_digit(rx_peek()) {
+        let digit = sat_sub(rx_take(),48);
+        let n = sat_add(wrap_mul(cell(RX_NUMBER),10),digit);
+        check(n <= 2147483647,"Java pattern count overflow",cell(RX_POS));
+        save(RX_NUMBER,n)
+    };
+    cell(RX_NUMBER)
+}
+// The atom's existing prefix points to a single loop instruction. Its
+// operand packs the lower and upper bounds, including Integer.MAX_VALUE
+// for an open upper bound. The body is compiled once, even for nested counts.
+private fn rx_loop(first:u64,low:u64,high:u64,lazy:bool,lock:u64) -> unit needs {native} {
+    let commit = !lazy && lock != WORD && low != high;
+    let tail = if lazy { RX_COUNT_LAZY } else { if commit { RX_COUNT_LOCK } else { RX_COUNT_GREEDY } };
+    let end = rx_emit(tail,low | wrap_mul(high,4294967296));
+    let prefix = rx_ins(first);
+    save(prefix,RX_BEGIN_COUNT);
+    save(prefix+1,end);
+    save(rx_ins(end)+1,sat_add(first,1));
+    if commit { let capture = rx_emit(RX_LOCK,lock); }
+}
+private fn rx_bounds() -> u64 needs {native} {
+    if (cell(RX_FLAGS) & 16) != 0 || !rx_eat(123) { WORD } else {
+        let low = rx_number();
+        let high = if rx_eat(44) {
+            if rx_peek() == 125 { 2147483647 } else { rx_number() }
+        } else { low };
+        check(rx_eat(125),"Unclosed Java pattern count",cell(RX_POS));
+        check(low <= high,"Invalid Java pattern count range",cell(RX_POS));
+        low | wrap_mul(high,4294967296)
+    }
+}
+private fn rx_counted(first:u64,lock:u64,bounds:u64) -> bool needs {native} {
+    let low = bounds & WORD;
+    let high = bounds/4294967296;
+    if low != high { bump(RX_BRANCHES,1) };
+    let lazy = rx_eat(63);
+    check(rx_peek() != 43,"Unsupported possessive Java pattern quantifier",cell(RX_POS));
+    // Java compiles {0,1} as '?', including its capture rollback rules.
+    if bounds == RX_OPTIONAL_BOUNDS {
+        rx_choice(rx_ins(first),sat_add(first,1),cell(RX_NEXT),lazy)
+    } else { rx_loop(first,low,high,lazy,lock) };
+    low != 0
+}
+private fn rx_simple_repeat(first:u64,empty:bool,op:u64,lock:u64) -> bool needs {native} {
+    let star = op == 42;
+    let plus = op == 43;
+    let optional = op == 63;
+    if star || plus || optional {
+        bump(RX_BRANCHES,1);
+        bump(RX_POS,1);
+        let lazy = rx_eat(63);
+        // Repeating an empty match requires Java's zero-width progress
+        // rule. Reject it rather than looping without consuming input.
+        check(optional || !empty,"Unsupported empty Java pattern repeat",cell(RX_POS));
+        if lock != WORD && !optional {
+            rx_loop(first,bit(plus),2147483647,lazy,lock)
+        } else {
+            if star || plus {
+                let back = rx_emit(RX_CHOICE,0);
+                rx_choice(rx_ins(back),sat_add(first,1),cell(RX_NEXT),lazy)
+            };
+            if star || optional { rx_choice(rx_ins(first),sat_add(first,1),cell(RX_NEXT),lazy) }
+        }
+    };
+    !star && !optional
+}
+private fn rx_repeat(first:u64,empty:bool,lock:u64,bounds:u64) -> unit needs {native} {
+    let op = if (cell(RX_FLAGS) & 16) == 0 { rx_peek() } else { WORD };
+    let required = if bounds != WORD { rx_counted(first,lock,bounds) } else { rx_simple_repeat(first,empty,op,lock) };
+    if required && !empty { save(rx_frame()+4,0) }
+}
+private fn rx_close() -> unit needs {native} {
+    let frame = rx_frame();
+    let group = cell(frame+1);
+    while cell(frame+3) != 0 {
+        let at = rx_ins(cell(frame+3));
+        save(frame+3,cell(at+2));
+        save(at+1,cell(RX_NEXT));
+        charge(1)
+    };
+    // Java commits the inner captures of a deterministic counted group
+    // when an iteration completes. Backing off the count restores only
+    // the outer capture. An unfinished iteration still undoes all writes.
+    let quantifier = rx_peek();
+    let bounds = rx_bounds();
+    let stable = cell(frame+6) == cell(RX_BRANCHES);
+    let repeated = quantifier == 123 && bounds != RX_OPTIONAL_BOUNDS || quantifier == 42 || quantifier == 43;
+    if repeated && stable && cell(frame+7) < cell(RX_GROUPS) {
+        let marker = rx_ins(cell(frame+2));
+        save(marker,RX_MARK);
+        let commit = rx_emit(RX_COMMIT,marker+2);
+    };
+    if group == RX_GROUP_LOOK {
+        let finish = rx_emit(RX_LOOK_END,0);
+    } else {
+    if group == RX_GROUP_NEG {
+        let finish = rx_emit(RX_NEG_END,0);
+        save(rx_ins(sat_add(cell(frame),1))+2,cell(RX_NEXT))
+    } else {
+        if group != WORD { let finish = rx_emit(RX_SAVE,sat_add(wrap_mul(group,2),1)); }
+    }};
+    save(RX_DEPTH,sat_sub(cell(RX_DEPTH),1));
+    if cell(RX_DEPTH) != 0 {
+        let lock = if stable && group != WORD && group < RX_GROUP_LOOK && cell(RX_DEPTH) > 1 { wrap_mul(group,2) } else { WORD };
+        let empty = cell(frame+4) != 0 || cell(frame+5) != 0 || group == RX_GROUP_LOOK || group == RX_GROUP_NEG;
+        rx_repeat(cell(frame),empty,lock,bounds)
+    }
+}
+private fn rx_atom(c:u64,literal:bool) -> unit needs {native} {
+    let prefix = rx_emit(RX_JUMP,0);
+    let peek_esc = if !literal && c == 92 { rx_peek() } else { 0 };
+    let is_anchor_esc = peek_esc == 98 || peek_esc == 66 || peek_esc == 65 || peek_esc == 122 || peek_esc == 90;
+    let empty = !literal && (c == 94 || c == 36 || is_anchor_esc);
+    if literal { let unit = rx_emit(RX_UNIT,c); } else {
+    if is_anchor_esc {
+        let e = rx_take();
+        if e == 98 || e == 66 { let a = rx_emit(RX_BOUNDARY,bit(e == 66)); } else {
+        if e == 65 { let a = rx_emit(RX_INPUT_START,0); } else {
+            let a = rx_emit(RX_INPUT_END_OP,bit(e == 90));
+        }}
+    } else {
+    if c == 91 {
+        let start = cell(RX_POS);
+        let checked = rx_class(start,0);
+        let group = rx_emit(RX_CLASS,start);
+    } else {
+    if c == 46 { let any = rx_emit(RX_ANY,0); } else {
+    if empty { let anchor = rx_emit(if c == 94 { RX_START } else { RX_END },0); } else {
+        check(c != 42 && c != 43 && c != 63 && c != 123,"Unsupported Java pattern quantifier",cell(RX_POS));
+        let unit = rx_emit(RX_UNIT,rx_unit(c));
+    }}}}};
+    rx_repeat(prefix,empty,WORD,rx_bounds())
+}
+private fn rx_inline_flags() -> bool needs {native} {
+    save(RX_NUMBER,0);
+    let clearing = 0;
+    let first = rx_peek();
+    if first != 105 && first != 109 && first != 115 && first != 117 && first != 45 { false } else {
+        save(SHADOW+19,0);
+        while rx_peek() != WORD {
+            let ch = rx_peek();
+            if ch == 45 { save(SHADOW+19,1); bump(RX_POS,1) } else {
+            let bit_flag = if ch == 105 { 2 } else { if ch == 109 { 8 } else { if ch == 115 { 32 } else { if ch == 117 { 64 } else { 0 } } } };
+            if bit_flag != 0 {
+                if cell(SHADOW+19) != 0 { save(RX_FLAGS,cell(RX_FLAGS) & (WORD ^ bit_flag)) }
+                else { save(RX_FLAGS,cell(RX_FLAGS) | bit_flag) };
+                bump(RX_POS,1)
+            } else { break }}
+        };
+        if rx_eat(41) { true } else {
+            check(rx_eat(58),"Unsupported Java pattern group",cell(RX_POS));
+            rx_open(WORD);
+            true
+        }
+    }
+}
+private fn rx_compile(source:u64,flags:u64) -> u64 needs {native} {
+    check(length(source) <= 4096,"Java pattern length limit",length(source));
+    check((flags & 122) == flags,"Unsupported Java pattern flags",flags);
+    save(RX_SOURCE,address(source));
+    save(RX_SIZE,length(source));
+    save(RX_FLAGS,flags);
+    save(RX_POS,0);
+    save(RX_DEPTH,0);
+    save(RX_GROUPS,0);
+    save(RX_BRANCHES,0);
+    save(RX_NEXT,0);
+    rx_open(0);
+    while rx_peek() != WORD {
+        let c = rx_take();
+        if (flags & 16) != 0 { rx_atom(c,true) } else {
+        if c == 40 {
+            if rx_eat(63) {
+                if rx_eat(58) { rx_open(WORD) } else {
+                if rx_eat(61) { rx_open(RX_GROUP_LOOK) } else {
+                if rx_eat(33) { rx_open(RX_GROUP_NEG) } else {
+                    check(rx_inline_flags(),"Unsupported Java pattern group",cell(RX_POS))
+                }}}
+            } else {
+                bump(RX_GROUPS,1);
+                check(cell(RX_GROUPS) <= 24,"Java pattern capture limit",0);
+                rx_open(cell(RX_GROUPS))
+            }
+        } else {
+        if c == 41 { check(cell(RX_DEPTH) > 1,"Unmatched Java pattern close",cell(RX_POS)); rx_close() } else {
+        if c == 124 { rx_alt() } else { rx_atom(c,false) }
+        }}}
+    };
+    check(cell(RX_DEPTH) == 1,"Unclosed Java pattern group",0);
+    rx_close();
+    let end = rx_emit(RX_ACCEPT,0);
+    cell(RX_GROUPS)
+}
+
+// A stack item saves a capture (<64), an alternative PC (+64) and input
+// position, a counted loop's previous state (+64+16384), or the index
+// of a deferred capture (+64+16384*2).
+private fn rx_push(key:u64,value:u64) -> unit needs {native} {
+    let n = cell(RX_SP);
+    check(n < 39000,"Java pattern backtracking limit",n);
+    let slot = sat_add(RX_STACK,wrap_mul(n,2));
+    save(slot,key);
+    put(slot,1,value);
+    bump(RX_SP,1)
+}
+private fn rx_alternative(target:u64,pos:u64) -> unit needs {native} {
+    rx_push(sat_add(target,64),pos);
+    bump(RX_ALTERNATIVES,1)
+}
+// Keep the completed count and the previous iteration's UTF-16 start on
+// the prefix. A successful empty iteration still satisfies a required
+// count, but must not start another optional iteration without progress.
+private fn rx_count(op:u64,enter:bool,pos:u64) -> unit needs {native} {
+    let loop = if enter { rx_ins(get(op,1)) } else { op };
+    let bounds = get(loop,2);
+    let body = get(loop,1);
+    let first = sat_sub(body,1);
+    let prefix = rx_ins(first);
+    let end = cell(prefix+1);
+    let old = cell(prefix+2);
+    let count = if enter { 0 } else { sat_add(old & WORD,1) };
+    let required = count < (bounds & WORD);
+    let empty = !enter && old/4294967296 == pos;
+    let skip = cell(loop) == RX_COUNT_LOCK && (count <= (bounds & WORD) || empty);
+    let done = sat_add(end,if skip { 2 } else { 1 });
+    if count >= bounds/4294967296 || (!required && empty) {
+        save(RX_PC,done)
+    } else {
+        // A single atom has no choices inside its body. Restore its state
+        // only across re-entry, e.g. a surrounding repeated group.
+        if cell(RX_ALTERNATIVES) != 0 && (enter || end != sat_add(first,2)) {
+            rx_push(sat_add(RX_UNDO_COUNT,first),old)
+        };
+        save(prefix+2,count | wrap_mul(pos,4294967296));
+        let lazy = !required && cell(loop) == RX_COUNT_LAZY;
+        if !required { rx_alternative(if lazy { body } else { done },pos) };
+        save(RX_PC,if lazy { done } else { body })
+    }
+}
+private fn rx_retry() -> bool needs {native} {
+    save(RX_PC,WORD);
+    while cell(RX_SP) != 0 {
+        let n = sat_sub(cell(RX_SP),1);
+        save(RX_SP,n);
+        charge(1);
+        let slot = sat_add(RX_STACK,wrap_mul(n,2));
+        let key = cell(slot);
+        let value = get(slot,1);
+        if key >= RX_UNDO_LOOK {
+            save(RX_LOOK_SP,value)
+        } else {
+        if key >= RX_UNDO_LOCK {
+            put(RX_LOCKS,sat_sub(key,RX_UNDO_LOCK),0)
+        } else {
+        if key >= RX_UNDO_COUNT {
+            save(rx_ins(sat_sub(key,RX_UNDO_COUNT))+2,value)
+        } else {
+            if key < 64 { put(RX_CAPS,key,value) } else {
+                save(RX_PC,sat_sub(key,64));
+                save(RX_INPUT,value);
+                save(RX_ALTERNATIVES,sat_sub(cell(RX_ALTERNATIVES),1));
+                break
+            }
+        }}}
+    };
+    cell(RX_PC) != WORD
+}
+private fn rx_line(c:u64) -> bool {
+    c == 10 || c == 13 || c == 133 || c == 8232 || c == 8233
+}
+private fn rx_consumes(op:u64,arg:u64,c:u64) -> bool needs {native} {
+    if op == RX_CLASS { rx_class(arg,c) } else {
+        if op == RX_ANY { (cell(RX_FLAGS) & 32) != 0 || !rx_line(c) }
+        else { rx_equal(c,arg) }
+    }
+}
+private fn rx_anchor_end(src:u64,at:u64,end:u64) -> bool needs {native} {
+    at == end || (sat_add(at,1) == end && rx_line(unit_at(src,at)) &&
+        !(at > 0 && unit_at(src,at) == 10 && unit_at(src,sat_sub(at,1)) == 13)) ||
+        (sat_add(at,2) == end && unit_at(src,at) == 13 && unit_at(src,sat_add(at,1)) == 10)
+}
+private fn rx_control(kind:u64,op:u64,operand:u64,pos:u64) -> unit needs {native} {
+    if kind == RX_LOOK_BEGIN {
+        let sp = cell(RX_LOOK_SP);
+        check(sp < 12,"Java pattern lookahead nesting limit",sp);
+        let at = sat_add(RX_LOOK_STACK,wrap_mul(sp,3));
+        save(at,pos); put(at,1,cell(RX_SP)); put(at,2,cell(RX_ALTERNATIVES));
+        rx_push(RX_UNDO_LOOK,sp);
+        save(RX_LOOK_SP,sat_add(sp,1))
+    } else {
+    if kind == RX_LOOK_END {
+        let sp = sat_sub(cell(RX_LOOK_SP),1);
+        save(RX_LOOK_SP,sp);
+        let at = sat_add(RX_LOOK_STACK,wrap_mul(sp,3));
+        save(RX_INPUT,cell(at));
+        save(RX_SP,get(at,1));
+        save(RX_ALTERNATIVES,get(at,2))
+    } else {
+    if kind == RX_NEG_BEGIN {
+        let sp = cell(RX_LOOK_SP);
+        check(sp < 12,"Java pattern lookahead nesting limit",sp);
+        let at = sat_add(RX_LOOK_STACK,wrap_mul(sp,3));
+        save(at,pos); put(at,1,cell(RX_SP)); put(at,2,cell(RX_ALTERNATIVES));
+        rx_push(RX_UNDO_LOOK,sp);
+        rx_alternative(operand,pos);
+        save(RX_LOOK_SP,sat_add(sp,1))
+    } else {
+    if kind == RX_NEG_END {
+        let sp = sat_sub(cell(RX_LOOK_SP),1);
+        save(RX_LOOK_SP,sp);
+        let at = sat_add(RX_LOOK_STACK,wrap_mul(sp,3));
+        save(RX_SP,get(at,1));
+        save(RX_ALTERNATIVES,get(at,2));
+        let failed = rx_retry();
+    } else {
+    if kind >= RX_BEGIN_COUNT { rx_count(op,kind == RX_BEGIN_COUNT,pos) } else {
+    if kind == RX_MARK { put(op,2,cell(RX_SP)) } else {
+    if kind == RX_COMMIT { save(RX_SP,cell(operand)) } else {
+        // In a greedy deterministic group, Java publishes a successful
+        // optional iteration's capture on return from matching the suffix.
+        // In this iterative VM, protect that capture across recursive use of
+        // the same group, and release it if the suffix fails.
+        if get(RX_LOCKS,operand) == 0 {
+            rx_push(sat_add(RX_UNDO_LOCK,operand),0);
+            put(RX_LOCKS,operand,1)
+        }
+    }}}}}}}
+}
+private fn rx_run(src:u64,start:u64,high:u64,full:bool) -> bool needs {native} {
+    save(RX_SP,0);
+    save(RX_LOOK_SP,0);
+    save(RX_ALTERNATIVES,0);
+    save(RX_PC,0);
+    save(RX_INPUT,start);
+    while cell(RX_PC) != WORD {
+        charge(1);
+        let op = rx_ins(cell(RX_PC));
+        let kind = cell(op);
+        let pos = cell(RX_INPUT);
+        let operand = cell(op+2);
+        save(RX_PC,cell(op+1));
+        if kind >= RX_MARK && kind <= RX_NEG_END { rx_control(kind,op,operand,pos) } else {
+        if kind == RX_CHOICE { rx_alternative(operand,pos) } else {
+        if kind == RX_SAVE {
+            // Before any choice, only the initial reset is needed if this
+            // starting candidate fails. Exact repeats can reuse the slot.
+            if get(RX_LOCKS,operand & 62) == 0 {
+                let old = get(RX_CAPS,operand);
+                if old == WORD || cell(RX_ALTERNATIVES) != 0 { rx_push(operand,old) };
+                put(RX_CAPS,operand,pos)
+            }
+        } else {
+        if kind == RX_ACCEPT && (!full || pos == high) { break } else {
+        if kind != RX_JUMP {
+            let zero = kind == RX_START || kind == RX_END || kind >= RX_BOUNDARY;
+            // Java reads the full point before rejecting a match that
+            // would straddle the upper UTF-16 region boundary.
+            let point = if zero { WORD } else { rx_point(src,pos,cell(RX_INPUT_END)) };
+            let width = if point >= 65536 { 2 } else { 1 };
+            let multi = (cell(RX_FLAGS) & 8) != 0;
+            let ok = if zero {
+                if kind == RX_START { pos == cell(RX_ANCHOR_FIRST) || multi && pos > cell(RX_ANCHOR_FIRST) && rx_line(unit_at(src,sat_sub(pos,1))) } else {
+                if kind == RX_END { rx_anchor_end(src,pos,cell(RX_ANCHOR_LAST)) || multi && pos < cell(RX_ANCHOR_LAST) && rx_line(unit_at(src,pos)) } else {
+                if kind == RX_INPUT_START { pos == cell(RX_ANCHOR_FIRST) } else {
+                if kind == RX_INPUT_END_OP { if operand != 0 { rx_anchor_end(src,pos,cell(RX_ANCHOR_LAST)) } else { pos == cell(RX_ANCHOR_LAST) } } else {
+                    let prev_w = pos > cell(RX_ANCHOR_FIRST) && rx_word_char(unit_at(src,sat_sub(pos,1)));
+                    let next_w = pos < cell(RX_ANCHOR_LAST) && rx_word_char(unit_at(src,pos));
+                    (prev_w != next_w) != (operand != 0)
+                }}}}
+            }
+                else { kind != RX_ACCEPT && sat_add(pos,width) <= high && rx_consumes(kind,operand,point) };
+            if ok { if !zero { bump(RX_INPUT,width) } }
+            else { let resumed = rx_retry(); }
+        }}}}}
+    };
+    cell(RX_PC) != WORD
+}
+private fn rx_region(ref:u64,low:u64,high:u64) -> u64 needs {native} {
+    check(low <= high && high <= length(prop(ref,TITLE)),"Invalid Java matcher region",low);
+    set(ref,X,low);
+    set(ref,Y,high);
+    set(ref,W,low);
+    set(ref,H,0);
+    ref
+}
+private fn rx_matcher(pattern:u64,input:u64,t:u64) -> u64 needs {native} {
+    let ref = new_object(MATCHER,t);
+    set(ref,TAG,pattern);
+    set(ref,ENABLED,1);
+    set(ref,TITLE,input);
+    rx_region(ref,0,length(input))
+}
+private fn rx_search(ref:u64,find:bool,full:bool) -> u64 needs {native} {
+    let p = prop(ref,TAG);
+    let src = address(prop(ref,TITLE));
+    let low = prop(ref,X);
+    let high = prop(ref,Y);
+    let count = rx_compile(prop(p,TITLE),prop(p,IDENTIFIER));
+    let anchored = prop(ref,ENABLED) != 0;
+    save(RX_INPUT_END,length(prop(ref,TITLE)));
+    save(RX_ANCHOR_FIRST,if anchored { low } else { 0 });
+    save(RX_ANCHOR_LAST,if anchored { high } else { length(prop(ref,TITLE)) });
+    let slots = wrap_mul(sat_add(count,1),2);
+    for i in range(slots) { put(RX_CAPS,i,WORD); put(RX_LOCKS,i,0) };
+    let first = if find { prop(ref,W) } else { low };
+    set(ref,H,0);
+    save(SHADOW+11,first);
+    while cell(SHADOW+11) <= high {
+        let at = cell(SHADOW+11);
+        if rx_run(src,at,high,full) {
+            for i in range(slots) { member_set(ref,sat_add(i,1),get(RX_CAPS,i)) };
+            set(ref,H,1);
+            let end = get(RX_CAPS,1);
+            set(ref,W,sat_add(end,bit(end == at)));
+            break
+        };
+        if !find { break };
+        bump(SHADOW+11,1)
+    };
+    prop(ref,H)
+}
+private fn rx_capture(ref:u64,i:u64,n:u64) -> u64 needs {native} {
+    check(prop(ref,H) != 0,"No successful Java match",0);
+    check(i <= prop(prop(ref,TAG),FONT),"Invalid Java match group",i);
+    member_get(ref,sat_add(wrap_mul(i,2),n),WORD)
+}
+private fn rx_pattern(t:u64,source:u64,flags:u64) -> u64 needs {native} {
+    let count = rx_compile(source,flags);
+    let p = new_object(PATTERN,t);
+    set(p,TITLE,source);
+    set(p,IDENTIFIER,flags);
+    set(p,FONT,count);
+    p
+}
+
+private fn rx_replace(ref:u64,rep:u64,all:bool) -> u64 needs {native} {
+    if rep == 0 { null_pointer() } else {
+        let ignored = rx_region(ref,0,length(prop(ref,TITLE)));
+        if rx_search(ref,true,false) == 0 { prop(ref,TITLE) } else {
+            let input = prop(ref,TITLE);
+            let total = length(input);
+            let acc = new_object(BUILDER,WORD);
+            save(SHADOW+10,0);
+            for i in range(4096) {
+                let s = rx_capture(ref,0,1);
+                let e = rx_capture(ref,0,2);
+                let cur = cell(SHADOW+10);
+                if s > cur { builder_append(acc,substring(input,cur,s)) };
+                builder_append(acc,rep);
+                save(SHADOW+10,e);
+                if !all || rx_search(ref,true,false) == 0 { break }
+            };
+            let tail = cell(SHADOW+10);
+            if tail < total { builder_append(acc,substring(input,tail,total)) };
+            builder_text(acc)
+        }
+    }
+}
+private fn match_call(m:u64,ref:u64) -> u64 needs {native} {
+    // Transparency matters only for lookaround and boundary constructs
+    // outside this grammar. It does not widen a consuming match.
+    if api(m,"useTransparentBounds","(Z)Ljava/util/regex/Matcher;") { set(ref,BOLD,bit(arg(1)!=0)); ref } else {
+    if api(m,"hasTransparentBounds","()Z") { prop(ref,BOLD) } else {
+    if api(m,"regionStart","()I") { prop(ref,X) } else {
+    if api(m,"regionEnd","()I") { prop(ref,Y) } else {
+    if api(m,"useAnchoringBounds","(Z)Ljava/util/regex/Matcher;") { set(ref,ENABLED,bit(arg(1)!=0)); ref } else {
+    if api(m,"hasAnchoringBounds","()Z") { prop(ref,ENABLED) } else {
+    if api(m,"matches","()Z") { rx_search(ref,false,true) } else {
+    if api(m,"lookingAt","()Z") { rx_search(ref,false,false) } else {
+    if api(m,"find","()Z") { rx_search(ref,true,false) } else {
+    if api(m,"find","(I)Z") { set(ref,W,arg(1)); rx_search(ref,true,false) } else {
+    if api(m,"replaceAll","(Ljava/lang/String;)Ljava/lang/String;") { rx_replace(ref,arg(1),true) } else {
+    if api(m,"replaceFirst","(Ljava/lang/String;)Ljava/lang/String;") { rx_replace(ref,arg(1),false) } else {
+    if api(m,"region","(II)Ljava/util/regex/Matcher;") { rx_region(ref,arg(1),arg(2)) } else {
+    if api(m,"reset","()Ljava/util/regex/Matcher;") { rx_region(ref,0,length(prop(ref,TITLE))) } else {
+    if api(m,"reset","(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;") {
+        let s = stringify(arg(1)); set(ref,TITLE,s); rx_region(ref,0,length(s))
+    } else {
+    if api(m,"groupCount","()I") { prop(prop(ref,TAG),FONT) } else {
+    if api(m,"pattern","()Ljava/util/regex/Pattern;") { prop(ref,TAG) } else {
+        let group = if count_types(parameters(method_proto(m))) == 0 { 0 } else { arg(1) };
+        if api(m,"start","()I") || api(m,"start","(I)I") { rx_capture(ref,group,1) } else {
+        if api(m,"end","()I") || api(m,"end","(I)I") { rx_capture(ref,group,2) } else {
+        if api(m,"group","()Ljava/lang/String;") || api(m,"group","(I)Ljava/lang/String;") {
+            let start = rx_capture(ref,group,1);
+            if start == WORD { 0 } else { substring(prop(ref,TITLE),start,rx_capture(ref,group,2)) }
+        } else { reject_method(m); 0 }
+        }}
+    }}}}}}}}}}}}}
+    }}}}
+}
+fn pattern_call(m:u64,k:u64,shared:bool,ref:u64) -> u64 needs {native} {
+    if shared && k == PATTERN &&
+        (api(m,"compile","(Ljava/lang/String;)Ljava/util/regex/Pattern;") ||
+        api(m,"compile","(Ljava/lang/String;I)Ljava/util/regex/Pattern;")) {
+        let flags = if count_types(parameters(method_proto(m))) == 2 { arg(1) } else { 0 };
+        rx_pattern(method_type(m),arg(0),flags)
+    } else {
+    if shared || kind_of(ref) != k { reject_method(m); 0 } else {
+    if k == MATCHER { match_call(m,ref) } else {
+    if api(m,"matcher","(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;") {
+        rx_matcher(ref,stringify(arg(1)),return_type(method_proto(m)))
+    } else {
+    if api(m,"pattern","()Ljava/lang/String;") || api(m,"toString","()Ljava/lang/String;") { prop(ref,TITLE) } else {
+    if api(m,"flags","()I") { prop(ref,IDENTIFIER) } else { reject_method(m); 0 }
+    }}}}}
+}

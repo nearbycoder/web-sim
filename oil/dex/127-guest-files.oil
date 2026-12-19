@@ -1,0 +1,684 @@
+// A per-VM directory tree. The sole root is the package directory, with
+// synthetic, non-listable ancestors. No host path is ever constructed.
+// Ordinary object links keep the tree and open, unlinked files alive.
+const FILE_NODE:u64 = 560;
+const FILE_INPUT:u64 = 561;
+const FILE_OUTPUT:u64 = 562;
+const FILE_STAT:u64 = 563;
+const FILE_DESCRIPTOR:u64 = 623;
+const FILE_FILTER_JOB:u64 = 655;
+const FS_BLOCK:u64 = 4096;
+const FILE_ROOT:u64 = 151945;
+const FS_SCAN:u64 = 151946;
+const FS_START:u64 = 151947;
+const FS_HERE:u64 = 151948;
+const FS_POS:u64 = 151949;
+const FS_NODE:u64 = 151950;
+const FS_ORD:u64 = 151951;
+const FS_TEMP:u64 = 151952;
+const FS_ID:u64 = 151953;
+const FS_LIMIT:u64 = 512;
+const FS_BYTES:u64 = 262144;
+const FS_CHILDREN:u64 = X;
+const FS_FLAGS:u64 = INK;
+const FS_TIME:u64 = FILL;
+const FS_SEALED:u64 = HAS_FILL;
+const FS_NUMBER:u64 = IDENTIFIER;
+const FS_HASH:u64 = FONT;
+const FS_COUNT:u64 = W;
+const FS_USED:u64 = H;
+const FS_CHANGED:u64 = BOLD;
+const FS_DIR:u64 = 1;
+const FS_READ:u64 = 2;
+const FS_WRITE:u64 = 4;
+const FS_EXEC:u64 = 8;
+const FS_PRIVATE:u64 = 15;
+const FS_REGULAR:u64 = 6;
+const FS_APPEND:u64 = BOLD;
+const FS_DIRTY:u64 = FONT;
+record FileHit(node:u64,parent:u64,name:u64);
+
+fn file_error(k:u64) -> u64 needs { native } {
+    let error = new_object(k,WORD);
+    set(error,TITLE,text(if k == FILE_NOT_FOUND { "File unavailable" } else { "File operation failed" }));
+    raise(error);
+    0
+}
+fn file_mode(node:u64,mask:u64) -> bool needs { native } {
+    node != 0 && (prop(node,FS_FLAGS) & mask) == mask
+}
+private fn attach_file(parent:u64,node:u64) -> unit needs { native } {
+    if parent != 0 {
+        let last = prop(parent,LAST);
+        if last == 0 { set(parent,FIRST,node) } else { set(last,NEXT,node) };
+        set(parent,LAST,node);
+        set(node,PARENT,parent);
+        set(parent,FS_CHILDREN,sat_add(prop(parent,FS_CHILDREN),1))
+    }
+}
+private fn inode(parent:u64,name:u64,mode:u64,sealed:bool) -> u64 needs { native } {
+    let node = new_object(FILE_NODE,WORD);
+    set(node,TITLE,name);
+    set(node,FS_HASH,java_hash(name));
+    set(node,FS_FLAGS,mode);
+    set(node,FS_SEALED,bit(sealed));
+    set(node,FS_TIME,wall_time_ms());
+    attach_file(parent,node);
+    node
+}
+fn file_node(parent:u64,name:u64,mode:u64) -> u64 needs { native } {
+    let root = cell(FILE_ROOT);
+    if prop(root,FS_COUNT) >= FS_LIMIT { 0 } else {
+        set(root,FS_COUNT,sat_add(prop(root,FS_COUNT),1));
+        inode(parent,name,mode,false)
+    }
+}
+fn file_tree(defaults:bool) -> u64 needs { native } {
+    if cell(FILE_ROOT) == 0 {
+        let root = inode(0,text(""),9,true);
+        let data = inode(root,text("data"),9,true);
+        let users = inode(data,text("user"),9,true);
+        let user = inode(users,text("0"),9,true);
+        let app = inode(user,cell(PACKAGE_NAME),FS_PRIVATE,true);
+        set(app,TAG,root);
+        save(FILE_ROOT,app);
+        if defaults {
+            let files = file_node(app,text("files"),FS_PRIVATE);
+            let cache = file_node(app,text("cache"),FS_PRIVATE);
+            let backup = file_node(app,text("no_backup"),FS_PRIVATE);
+            let code = file_node(app,text("code_cache"),FS_PRIVATE);
+        }
+    };
+    cell(FILE_ROOT)
+}
+fn file_changed() -> unit needs { native } {
+    set(cell(FILE_ROOT),FS_CHANGED,1);
+    let accepted = commit_preferences(true);
+}
+fn file_child(node:u64,name:u64) -> u64 needs { native } {
+    let hash = java_hash(name);
+    save(FS_SCAN,prop(node,FIRST));
+    while cell(FS_SCAN) != 0 {
+        charge(1);
+        if hash == prop(cell(FS_SCAN),FS_HASH) && equals(prop(cell(FS_SCAN),TITLE),name) { break };
+        save(FS_SCAN,prop(cell(FS_SCAN),NEXT))
+    };
+    cell(FS_SCAN)
+}
+private fn dot(name:u64) -> bool needs { native } { matches(name,".") || matches(name,"..") }
+fn file_component(name:u64) -> bool needs { native } {
+    let n = length(name);
+    if n == 0 || n > 255 || dot(name) { false } else {
+        let a = address(name);
+        charge(n);
+        let bytes = fold i in range(n) with size = 0 {
+            let c = unit_at(a,i);
+            let count = if c == 0 || c == 47 { 256 } else {
+                if c < 128 { 1 } else { if c < 2048 { 2 } else {
+                    if low_surrogate(c) && i != 0 && high_surrogate(unit_at(a,sat_sub(i,1))) { 1 } else { 3 }
+                }}
+            };
+            sat_add(size,count)
+        };
+        bytes <= 255
+    }
+}
+fn file_path_valid(path:u64) -> bool needs { native } {
+    let a = address(path);
+    charge(length(path));
+    fold i in range(length(path)) with valid = true { valid && unit_at(a,i) != 0 }
+}
+// Canonical paths are lexical because the guest tree has no links.
+// File.exists and open perform a separate component-by-component walk,
+// so a missing or non-directory component in "missing/../x" still fails.
+fn canonical_file_path(path:u64) -> u64 needs { native } {
+    let n = length(path);
+    let a = address(path);
+    let out = allocate_text(sat_add(n,1));
+    let start = address(out);
+    write_unit(start,0,47);
+    save(FS_POS,1);
+    save(FS_START,0);
+    for i in range(sat_add(n,1)) {
+        if i == n || unit_at(a,i) == 47 {
+            let first = cell(FS_START);
+            let size = sat_sub(i,first);
+            let dots = size != 0 && size <= 2 && unit_at(a,first) == 46;
+            if dots && size == 2 && unit_at(a,sat_add(first,1)) == 46 {
+                while cell(FS_POS) > 1 {
+                    save(FS_POS,sat_sub(cell(FS_POS),1));
+                    if unit_at(start,cell(FS_POS)) == 47 { break }
+                }
+            } else {
+                if size != 0 && !(dots && size == 1) {
+                    if cell(FS_POS) > 1 { write_unit(start,cell(FS_POS),47); bump(FS_POS,1) };
+                    let copied = packed_copy(sat_add(start,wrap_mul(cell(FS_POS),2)),
+                        sat_add(a,wrap_mul(first,2)),wrap_mul(size,2));
+                    bump(FS_POS,size)
+                }
+            };
+            save(FS_START,sat_add(i,1))
+        }
+    };
+    substring(out,0,cell(FS_POS))
+}
+private fn writable_dir(node:u64) -> bool needs { native } { file_mode(node,13) }
+private fn make_entry(parent:u64,name:u64,mode:u64) -> u64 needs { native } {
+    if !writable_dir(parent) { 0 } else {
+        let node = file_node(parent,name,mode);
+        if node != 0 { set(parent,FS_TIME,prop(node,FS_TIME)) };
+        node
+    }
+}
+fn file_lookup(path:u64,parents:bool) -> FileHit needs { native } {
+    let root = prop(file_tree(true),TAG);
+    let n = length(path);
+    if n == 0 || !file_path_valid(path) { FileHit(0,0,0) } else {
+        let a = address(path);
+        save(FS_HERE,root);
+        save(FS_START,0);
+        save(FS_NODE,0);
+        save(FS_POS,0);
+        for i in range(sat_add(n,1)) {
+            if i == n || unit_at(a,i) == 47 {
+                if i > cell(FS_START) {
+                    let parent = cell(FS_HERE);
+                    let name = substring(path,cell(FS_START),i);
+                    if !file_mode(parent,9) { save(FS_HERE,0); break };
+                    if dot(name) {
+                        if matches(name,"..") && parent != root { save(FS_HERE,prop(parent,PARENT)) }
+                    } else {
+                        if !file_component(name) { save(FS_HERE,0); break };
+                        let node = file_child(parent,name);
+                        if i == n { save(FS_NODE,parent); save(FS_POS,name) };
+                        let next = if node == 0 && parents && i != n {
+                            make_entry(parent,name,FS_PRIVATE)
+                        } else { node };
+                        save(FS_HERE,next);
+                        if next == 0 { break }
+                    }
+                };
+                save(FS_START,sat_add(i,1))
+            }
+        };
+        FileHit(cell(FS_HERE),cell(FS_NODE),cell(FS_POS))
+    }
+}
+fn make_regular(hit:FileHit) -> u64 needs { native } {
+    if hit.node != 0 { hit.node } else { make_entry(hit.parent,hit.name,FS_REGULAR) }
+}
+fn ensure_directory(path:u64) -> unit needs { native } {
+    let hit = file_lookup(path,false);
+    if hit.node == 0 && make_entry(hit.parent,hit.name,FS_PRIVATE) != 0 { file_changed() }
+}
+private fn detach_file(node:u64,deleted:bool) -> unit needs { native } {
+    let parent = prop(node,PARENT);
+    save(FS_SCAN,prop(parent,FIRST));
+    save(FS_TEMP,0);
+    while cell(FS_SCAN) != node {
+        charge(1);
+        save(FS_TEMP,cell(FS_SCAN));
+        save(FS_SCAN,prop(cell(FS_SCAN),NEXT))
+    };
+    if cell(FS_TEMP) == 0 { set(parent,FIRST,prop(node,NEXT)) } else { set(cell(FS_TEMP),NEXT,prop(node,NEXT)) };
+    if prop(parent,LAST) == node { set(parent,LAST,cell(FS_TEMP)) };
+    set(parent,FS_CHILDREN,sat_sub(prop(parent,FS_CHILDREN),1));
+    set(parent,FS_TIME,wall_time_ms());
+    set(node,PARENT,0);
+    set(node,NEXT,0);
+    if deleted {
+        let root = cell(FILE_ROOT);
+        set(root,FS_COUNT,sat_sub(prop(root,FS_COUNT),1));
+        set(root,FS_USED,sat_sub(prop(root,FS_USED),prop(node,ARRAY_LENGTH)))
+    }
+}
+fn delete_private(hit:FileHit) -> u64 needs { native } {
+    if hit.node == 0 || !writable_dir(hit.parent) || prop(hit.node,FS_SEALED) != 0 ||
+        prop(hit.node,FIRST) != 0 { 0 } else {
+        detach_file(hit.node,true);
+        file_changed();
+        1
+    }
+}
+private fn below_file(parent:u64,node:u64) -> bool needs { native } {
+    save(FS_SCAN,parent);
+    while cell(FS_SCAN) != 0 && cell(FS_SCAN) != node {
+        charge(1);
+        save(FS_SCAN,prop(cell(FS_SCAN),PARENT))
+    };
+    cell(FS_SCAN) != 0
+}
+private fn move_file(src:FileHit,dest:FileHit) -> u64 needs { native } {
+    if src.node == 0 || !writable_dir(src.parent) || !writable_dir(dest.parent) || prop(src.node,FS_SEALED) != 0 ||
+        below_file(dest.parent,src.node) { 0 } else {
+    if src.node == dest.node { 1 } else {
+    if dest.node != 0 && (prop(dest.node,FS_SEALED) != 0 || prop(dest.node,FIRST) != 0 ||
+        file_mode(src.node,FS_DIR) != file_mode(dest.node,FS_DIR)) { 0 } else {
+        if dest.node != 0 { detach_file(dest.node,true) };
+        detach_file(src.node,false);
+        set(src.node,TITLE,dest.name);
+        set(src.node,FS_HASH,java_hash(dest.name));
+        attach_file(dest.parent,src.node);
+        set(dest.parent,FS_TIME,wall_time_ms());
+        file_changed();
+        1
+    }}}
+}
+fn list_private(m:u64,path:u64,node:u64,files:bool) -> u64 needs { native } {
+    if !file_mode(node,3) { 0 } else {
+        let count = prop(node,FS_CHILDREN);
+        let result = array_create(return_type(method_proto(m)),count);
+        let t = if files { type_named(text("Ljava/io/File;")) } else { WORD };
+        save(FS_SCAN,prop(node,FIRST));
+        for i in range(count) {
+            let child = cell(FS_SCAN);
+            let name = prop(child,TITLE);
+            let item = if files { file_object(t,combine_path(path,name)) } else { name };
+            put(prop(result,ARRAY_START),i,item);
+            save(FS_SCAN,prop(child,NEXT))
+        };
+        result
+    }
+}
+private fn next_file_filter(m:u64,job:u64) -> u64 needs { native } {
+    let all = prop(job,FIRST);
+    let idx = prop(job,W);
+    let n = array_size(all);
+    if idx >= n { UNSET } else {
+        let item = cell(array_entry(all,idx));
+        set(job,W,sat_add(idx,1));
+        set(job,TAG,item);
+        accessor_call(m,job,prop(job,PARENT),prop(job,IDENTIFIER),2,item)
+    }
+}
+fn resume_file_filter(f:u64,m:u64,job:u64) -> unit needs { native } {
+    check(cell(RESULT_KIND) == 1,"Invalid FileFilter.accept result",m);
+    let kept = prop(job,LAST);
+    if cell(RESULT) != 0 { append_item(kept,prop(job,TAG)) };
+    if next_file_filter(m,job) == UNSET {
+        let n = prop(kept,ARRAY_LENGTH);
+        let out = array_create(return_type(method_proto(m)),n);
+        for i in range(n) { put(prop(out,ARRAY_START),i,list_value(kept,i)) };
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,out)
+    }
+}
+private fn list_filtered(m:u64,path:u64,node:u64,filter:u64) -> u64 needs { native } {
+    if !file_mode(node,3) { 0 } else {
+        let all = list_private(m,path,node,true);
+        if filter == 0 || array_size(all) == 0 { all } else {
+            let method = named_method(type_of(filter),"accept","(Ljava/io/File;)Z",true);
+            check(method != 0,"Unsupported FileFilter",m);
+            let job = new_object(FILE_FILTER_JOB,WORD);
+            set(job,PARENT,filter);
+            set(job,FIRST,all);
+            set(job,LAST,new_object(LIST,WORD));
+            set(job,IDENTIFIER,method);
+            set(job,W,0);
+            let started = next_file_filter(m,job);
+            0
+        }
+    }
+}
+private fn change_access(node:u64,mask:u64,on:bool) -> u64 needs { native } {
+    if node == 0 || prop(node,FS_SEALED) != 0 && node != cell(FILE_ROOT) { 0 } else {
+        let mode = prop(node,FS_FLAGS);
+        set(node,FS_FLAGS,if on { mode | mask } else { mode & (15 ^ mask) });
+        file_changed();
+        1
+    }
+}
+private fn file_action(m:u64,ref:u64,path:u64,hit:FileHit) -> u64 needs { native } {
+    let node = hit.node;
+    if api(m,"getFreeSpace","()J") || api(m,"getUsableSpace","()J") || api(m,"getTotalSpace","()J") {
+        if node == 0 { 0 } else {
+            if matches(method_name(m),"getTotalSpace") { FS_BYTES } else { wrap_mul(free_file_blocks(),FS_BLOCK) }
+        }
+    } else {
+    if api(m,"exists","()Z") { bit(node != 0) } else {
+    if api(m,"isDirectory","()Z") { bit(file_mode(node,FS_DIR)) } else {
+    if api(m,"isFile","()Z") { bit(node != 0 && !file_mode(node,FS_DIR)) } else {
+    if api(m,"canRead","()Z") { bit(file_mode(node,FS_READ)) } else {
+    if api(m,"canWrite","()Z") { bit(file_mode(node,FS_WRITE)) } else {
+    if api(m,"canExecute","()Z") { bit(file_mode(node,FS_EXEC)) } else {
+    if api(m,"length","()J") { if node == 0 { 0 } else { prop(node,ARRAY_LENGTH) } } else {
+    if api(m,"lastModified","()J") { if node == 0 { 0 } else { prop(node,FS_TIME) } } else {
+    if api(m,"setLastModified","(J)Z") {
+        if negative(arg(2)) { illegal_argument("Negative modification time") } else {
+        if node == 0 || prop(node,FS_SEALED) != 0 && node != cell(FILE_ROOT) { 0 } else {
+            set(node,FS_TIME,pair(arg(1),arg(2))); file_changed(); 1
+        }}
+    } else {
+    if api(m,"setReadOnly","()Z") { change_access(node,FS_WRITE,false) } else {
+    if api(m,"setWritable","(Z)Z") || api(m,"setWritable","(ZZ)Z") { change_access(node,FS_WRITE,arg(1) != 0) } else {
+    if api(m,"setReadable","(Z)Z") || api(m,"setReadable","(ZZ)Z") { change_access(node,FS_READ,arg(1) != 0) } else {
+    if api(m,"setExecutable","(Z)Z") || api(m,"setExecutable","(ZZ)Z") { change_access(node,FS_EXEC,arg(1) != 0) } else {
+    if api(m,"list","()[Ljava/lang/String;") || api(m,"listFiles","()[Ljava/io/File;") {
+        list_private(m,path,node,matches(method_name(m),"listFiles"))
+    } else {
+    if api(m,"listFiles","(Ljava/io/FileFilter;)[Ljava/io/File;") {
+        list_filtered(m,path,node,arg(1))
+    } else {
+    if api(m,"createNewFile","()Z") {
+        if node != 0 { 0 } else {
+        if make_regular(hit) == 0 { file_error(IO_EXCEPTION) } else { file_changed(); 1 }}
+    } else {
+    if api(m,"mkdir","()Z") || api(m,"mkdirs","()Z") {
+        if node != 0 { 0 } else {
+            let before = prop(cell(FILE_ROOT),FS_COUNT);
+            let entry = if matches(method_name(m),"mkdirs") && file_path_valid(path) { file_lookup(canonical_file_path(path),true) } else { hit };
+            let result = entry.node == 0 && make_entry(entry.parent,entry.name,FS_PRIVATE) != 0;
+            if before != prop(cell(FILE_ROOT),FS_COUNT) { file_changed() };
+            bit(result)
+        }
+    } else {
+    if api(m,"delete","()Z") { delete_private(hit) } else {
+    if api(m,"renameTo","(Ljava/io/File;)Z") {
+        if arg(1) == 0 { null_pointer() } else { move_file(hit,file_lookup(prop(arg(1),TITLE),false)) }
+    } else { java_instance(m,ref,JAVA_FILE) }
+    }}}}}}}}}}}}}}}}}}}
+}
+fn file_access(m:u64,ref:u64,path:u64) -> u64 needs { native } {
+    if api(m,"getCanonicalPath","()Ljava/lang/String;") || api(m,"getCanonicalFile","()Ljava/io/File;") {
+        if !file_path_valid(path) { file_error(IO_EXCEPTION) } else {
+            let name = canonical_file_path(path);
+            if matches(method_name(m),"getCanonicalFile") { file_object(type_of(ref),name) } else { name }
+        }
+    } else {
+    if api(m,"isHidden","()Z") {
+        let name = file_leaf(path);
+        bit(length(name) != 0 && unit_at(address(name),0) == 46)
+    } else {
+    if api(m,"compareTo","(Ljava/io/File;)I") || api(m,"compareTo","(Ljava/lang/Object;)I") {
+        if arg(1) == 0 { null_pointer() } else { compare_strings(path,prop(arg(1),TITLE),false) }
+    } else {
+        file_action(m,ref,path,file_lookup(path,false))
+    }}}
+}
+
+// Use the VM's packed, traced stream storage. Every stream holds an
+// inode, so open handles survive a rename, unlink, or heap compaction.
+fn file_data(node:u64) -> u64 needs { native } {
+    let buffer = prop(node,BACKGROUND);
+    if buffer == 0 { 0 } else { wrap_mul(prop(buffer,ARRAY_START),8) }
+}
+fn resize_file(node:u64,n:u64) -> bool needs { native } {
+    let root = cell(FILE_ROOT);
+    let old = prop(node,ARRAY_LENGTH);
+    let linked = prop(node,PARENT) != 0;
+    let used = sat_add(sat_sub(prop(root,FS_USED),old),n);
+    if n > FS_BYTES || linked && used > FS_BYTES { false } else {
+        let prev = prop(node,BACKGROUND);
+        let capacity = if prev == 0 { 0 } else { prop(prev,STREAM_CELLS) };
+        if n > wrap_mul(capacity,8) {
+            let words = max(sat_add(n,7)/8,min(FS_BYTES/8,wrap_mul(capacity,2)));
+            let data = new_object(OUTPUT_STREAM,WORD);
+            let base = reserve(words);
+            set(data,ARRAY_START,base);
+            set(data,STREAM_CELLS,words);
+            if old != 0 {
+                let copied = packed_copy(wrap_mul(base,8),file_data(node),old);
+            };
+            set(node,BACKGROUND,data)
+        };
+        if linked { set(root,FS_USED,used) };
+        set(node,ARRAY_LENGTH,n);
+        true
+    }
+}
+
+fn file_stream(k:u64) -> bool { k == FILE_INPUT || k == FILE_OUTPUT }
+private fn open_private(ref:u64,path:u64,append:bool) -> u64 needs { native } {
+    let writing = kind_of(ref) == FILE_OUTPUT;
+    let hit = file_lookup(path,false);
+    let node = if writing { make_regular(hit) } else { hit.node };
+    if node == 0 || file_mode(node,FS_DIR) || !file_mode(node,if writing { FS_WRITE } else { FS_READ }) {
+        file_error(FILE_NOT_FOUND)
+    } else {
+        if writing && (!append || hit.node == 0) {
+            let resized = resize_file(node,0);
+            set(node,BACKGROUND,0);
+            set(node,FS_TIME,wall_time_ms());
+            set(ref,FS_DIRTY,1);
+            set(cell(FILE_ROOT),FS_CHANGED,1)
+        };
+        set(ref,TAG,node);
+        set(ref,FS_APPEND,bit(append));
+        ref
+    }
+}
+private fn file_stream_init(m:u64,ref:u64) -> u64 needs { native } {
+    let by_file = api(m,"<init>","(Ljava/io/File;)V") || api(m,"<init>","(Ljava/io/File;Z)V");
+    if !by_file && !api(m,"<init>","(Ljava/lang/String;)V") && !api(m,"<init>","(Ljava/lang/String;Z)V") {
+        reject_method(m); 0
+    } else {
+    if arg(1) == 0 { null_pointer() } else {
+        let path = if by_file { prop(arg(1),TITLE) } else { clean_path(arg(1)) };
+        let append = count_types(parameters(method_proto(m))) == 2 && arg(2) != 0;
+        let opened = open_private(ref,path,append);
+        0
+    }}
+}
+private fn write_private(ref:u64,node:u64,src:u64,n:u64) -> u64 needs { native } {
+    let size = prop(node,ARRAY_LENGTH);
+    let at = if prop(ref,FS_APPEND) != 0 { size } else { prop(ref,STREAM_OFFSET) };
+    let end = sat_add(at,n);
+    if n == 0 { 0 } else {
+    if !resize_file(node,max(size,end)) { file_error(IO_EXCEPTION) } else {
+        let base = file_data(node);
+        // A different open descriptor can truncate this inode.
+        charge(sat_add(sat_sub(at,size),n));
+        for i in range(sat_sub(at,size)) {
+            let stored = packed_set(sat_add(base,sat_add(size,i)),0);
+        };
+        for i in range(n) {
+            let value = if src == 0 { arg(1) } else { get(src,i) };
+            let stored = packed_set(sat_add(base,sat_add(at,i)),value & 255);
+        };
+        set(ref,STREAM_OFFSET,end);
+        if prop(node,PARENT) != 0 {
+            set(node,FS_TIME,wall_time_ms());
+            set(ref,FS_DIRTY,1);
+            set(cell(FILE_ROOT),FS_CHANGED,1)
+        };
+        0
+    }}
+}
+private fn read_private(ref:u64,node:u64,dest:u64,n:u64) -> u64 needs { native } {
+    let at = prop(ref,STREAM_OFFSET);
+    let count = min(n,sat_sub(prop(node,ARRAY_LENGTH),at));
+    let pos = sat_add(file_data(node),at);
+    if count == 0 { if n == 0 { 0 } else { WORD } } else {
+        set(ref,STREAM_OFFSET,sat_add(at,count));
+        if dest == 0 { packed_get(pos) } else {
+            charge(count);
+            for i in range(count) { put(dest,i,extend(packed_get(sat_add(pos,i)),128)) };
+            count
+        }
+    }
+}
+private fn transfer_private(m:u64,ref:u64,node:u64,writing:bool) -> u64 needs { native } {
+    if arg(1) == 0 { null_pointer() } else {
+        let size = array_size(arg(1));
+        let all = count_types(parameters(method_proto(m))) == 1;
+        let offset = if all { 0 } else { arg(2) };
+        let n = if all { size } else { arg(3) };
+        if sat_add(offset,n) > size { index_error() } else {
+            let at = sat_add(prop(arg(1),ARRAY_START),offset);
+            if writing { write_private(ref,node,at,n) } else { read_private(ref,node,at,n) }
+        }
+    }
+}
+fn file_stream_call(m:u64,ref:u64) -> u64 needs { native } {
+    let node = prop(ref,TAG);
+    let writing = kind_of(ref) == FILE_OUTPUT;
+    if matches(method_name(m),"<init>") { file_stream_init(m,ref) } else {
+    if api(m,"getFD","()Ljava/io/FileDescriptor;") {
+        let existing = prop(ref,FIRST);
+        if existing != 0 { existing } else {
+            let fd = new_object(FILE_DESCRIPTOR,return_type(method_proto(m)));
+            set(fd,TAG,ref);
+            set(ref,FIRST,fd);
+            fd
+        }
+    } else {
+    if api(m,"close","()V") || writing && api(m,"flush","()V") {
+        if prop(ref,FS_DIRTY) != 0 { file_changed(); set(ref,FS_DIRTY,0) };
+        if matches(method_name(m),"close") { set(ref,TAG,0) };
+        0
+    } else {
+    if node == 0 { file_error(IO_EXCEPTION) } else {
+    if writing && api(m,"write","(I)V") { write_private(ref,node,0,1) } else {
+    if !writing && api(m,"read","()I") { read_private(ref,node,0,1) } else {
+    if writing && (api(m,"write","([B)V") || api(m,"write","([BII)V")) ||
+        !writing && (api(m,"read","([B)I") || api(m,"read","([BII)I")) {
+        transfer_private(m,ref,node,writing)
+    } else {
+    if !writing && api(m,"available","()I") { sat_sub(prop(node,ARRAY_LENGTH),prop(ref,STREAM_OFFSET)) } else {
+    if !writing && api(m,"skip","(J)J") {
+        let offset = prop(ref,STREAM_OFFSET);
+        let n = if negative(arg(2)) { 0 } else { min(sat_sub(prop(node,ARRAY_LENGTH),offset),pair(arg(1),arg(2))) };
+        set(ref,STREAM_OFFSET,sat_add(offset,n));
+        n
+    } else {
+    if !writing && (api(m,"markSupported","()Z") || api(m,"mark","(I)V")) { 0 } else {
+    if !writing && api(m,"reset","()V") { file_error(IO_EXCEPTION) } else { reject_method(m); 0 }
+    }}}}}}}}}}
+}
+fn file_descriptor_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","()V") { 0 } else {
+    let stream = prop(ref,TAG);
+    let open = stream != 0 && prop(stream,TAG) != 0;
+    if api(m,"valid","()Z") { bit(open) } else {
+    if api(m,"sync","()V") {
+        if !open { file_error(IO_EXCEPTION) } else {
+            if prop(stream,FS_DIRTY) != 0 { file_changed(); set(stream,FS_DIRTY,0) };
+            0
+        }
+    } else { reject_method(m); 0 }
+    }}
+}
+fn context_file_method(m:u64) -> bool needs { native } {
+    api(m,"getDir","(Ljava/lang/String;I)Ljava/io/File;") ||
+        api(m,"getDatabasePath","(Ljava/lang/String;)Ljava/io/File;") ||
+        api(m,"getFileStreamPath","(Ljava/lang/String;)Ljava/io/File;") ||
+        api(m,"fileList","()[Ljava/lang/String;") || api(m,"deleteFile","(Ljava/lang/String;)Z") ||
+        api(m,"openFileInput","(Ljava/lang/String;)Ljava/io/FileInputStream;") ||
+        api(m,"openFileOutput","(Ljava/lang/String;I)Ljava/io/FileOutputStream;")
+}
+fn context_file_call(m:u64) -> u64 needs { native } {
+    if matches(method_name(m),"getDir") || matches(method_name(m),"getDatabasePath") {
+        named_private_path(m)
+    } else { files_in_context(m) }
+}
+private fn files_in_context(m:u64) -> u64 needs { native } {
+    let dir = join(app_directory(),text("/files"));
+    ensure_directory(dir);
+    if matches(method_name(m),"fileList") {
+        let hit = file_lookup(dir,false);
+        let result = list_private(m,dir,hit.node,false);
+        if result != 0 { result } else { array_create(return_type(method_proto(m)),0) }
+    } else {
+    if arg(1) == 0 { null_pointer() } else {
+    if find_substring(arg(1),text("/"),0,false) != WORD { illegal_argument("File name contains a separator") } else {
+        let path = combine_path(dir,arg(1));
+        if matches(method_name(m),"deleteFile") { delete_private(file_lookup(path,false)) } else {
+        if matches(method_name(m),"getFileStreamPath") { file_object(return_type(method_proto(m)),path) } else {
+            let write = matches(method_name(m),"openFileOutput");
+            if write && (arg(2) & 4294934527) != 0 { illegal_argument("Unsupported private file mode") } else {
+                let stream = new_object(if write { FILE_OUTPUT } else { FILE_INPUT },return_type(method_proto(m)));
+                open_private(stream,path,write && arg(2) == 32768)
+            }
+        }}
+    }}}
+}
+
+// The volume allocates streams from a shared byte quota. Report whole
+// 4 KiB blocks of remaining capacity, without exposing host disk usage.
+private fn free_file_blocks() -> u64 needs { native } {
+    sat_sub(FS_BYTES,prop(cell(FILE_ROOT),FS_USED))/FS_BLOCK
+}
+fn file_stat_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","(Ljava/lang/String;)V") || api(m,"restat","(Ljava/lang/String;)V") {
+        if arg(1) == 0 { null_pointer() } else {
+            let hit = file_lookup(clean_path(arg(1)),false);
+            if hit.node == 0 { illegal_argument("Invalid path") } else {
+                // A failed restat must leave the previous snapshot intact.
+                set(ref,FS_USED,free_file_blocks());
+                0
+            }
+        }
+    } else {
+    if api(m,"getBlockSize","()I") || api(m,"getBlockSizeLong","()J") { FS_BLOCK } else {
+    if api(m,"getBlockCount","()I") || api(m,"getBlockCountLong","()J") { FS_BYTES/FS_BLOCK } else {
+    if api(m,"getFreeBlocks","()I") || api(m,"getFreeBlocksLong","()J") ||
+        api(m,"getAvailableBlocks","()I") || api(m,"getAvailableBlocksLong","()J") {
+        prop(ref,FS_USED)
+    } else {
+    if api(m,"getFreeBytes","()J") || api(m,"getAvailableBytes","()J") {
+        wrap_mul(prop(ref,FS_USED),FS_BLOCK)
+    } else {
+    if api(m,"getTotalBytes","()J") { FS_BYTES } else { java_instance(m,ref,FILE_STAT) }
+    }}}}}
+}
+
+private fn named_private_path(m:u64) -> u64 needs { native } {
+    let name = arg(1);
+    let database = matches(method_name(m),"getDatabasePath");
+    let t = return_type(method_proto(m));
+    if name == 0 { null_pointer() } else {
+    if database && length(name) != 0 && unit_at(address(name),0) == 47 { file_object(t,clean_path(name)) } else {
+    if find_substring(name,text("/"),0,false) != WORD { illegal_argument("File name contains a separator") } else {
+    if !database && arg(2) != 0 { illegal_argument("Unsupported private directory mode") } else {
+        let dir = if database { join(app_directory(),text("/databases")) } else {
+            join(join(app_directory(),text("/app_")),name)
+        };
+        ensure_directory(dir);
+        file_object(t,if database { combine_path(dir,name) } else { dir })
+    }}}}
+}
+private fn create_temp(m:u64,dir:u64) -> u64 needs { native } {
+    let prefix = arg(0);
+    let suffix = if arg(1) == 0 { text(".tmp") } else { arg(1) };
+    if prefix == 0 { null_pointer() } else {
+    if length(prefix) < 3 { illegal_argument("Prefix is too short") } else {
+        let path = if dir != 0 { prop(dir,TITLE) } else { join(app_directory(),text("/cache")) };
+        if dir == 0 { ensure_directory(path) };
+        let folder = file_lookup(path,false);
+        let stem = file_leaf(clean_path(prefix));
+        if !writable_dir(folder.node) || sat_add(length(stem),length(suffix)) >= 255 {
+            file_error(IO_EXCEPTION)
+        } else {
+            // An incrementing task-local suffix and an exclusive create
+            // prevent collisions with both prior tasks and guest names.
+            save(FS_TEMP,0);
+            for i in range(FS_LIMIT+1) {
+                bump(FS_ID,1);
+                let name = join(join(stem,long_decimal(cell(FS_ID))),suffix);
+                if !file_component(name) || sat_add(length(path),length(name)) >= 4096 { break };
+                if file_child(folder.node,name) == 0 {
+                    save(FS_TEMP,make_entry(folder.node,name,FS_REGULAR));
+                    break
+                }
+            };
+            if cell(FS_TEMP) == 0 { file_error(IO_EXCEPTION) } else {
+                let name = prop(cell(FS_TEMP),TITLE);
+                file_changed();
+                file_object(return_type(method_proto(m)),combine_path(path,name))
+            }
+        }
+    }}
+}
+fn file_static(m:u64) -> u64 needs { native } {
+    if api(m,"createTempFile","(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;") { create_temp(m,0) } else {
+    if api(m,"createTempFile","(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;") {
+        create_temp(m,arg(2))
+    } else {
+    if api(m,"listRoots","()[Ljava/io/File;") {
+        let result = array_create(return_type(method_proto(m)),1);
+        let t = type_named(text("Ljava/io/File;"));
+        put(prop(result,ARRAY_START),0,file_object(t,text("/")));
+        result
+    } else { reject_method(m); 0 }
+    }}
+}

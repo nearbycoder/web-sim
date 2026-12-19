@@ -1,0 +1,183 @@
+// ExecutorService.submit wraps the app's Runnable or Callable. Its result,
+// failure and cancellation live on the Future, never in the host. Worker
+// identity and the traced link survive a suspended HTTP or lock operation.
+const FUTURE_TASK:u64 = 580;
+const TASK_FAILED:u64 = 581;
+const TASK_TIMEOUT:u64 = 582;
+const RUNNING_TASK:u64 = FIRST;
+const WAITING_TASK:u64 = LAST;
+const TASK_DEADLINE:u64 = H;
+const FUTURE_STATE:u64 = ENABLED;
+const FUTURE_THREAD:u64 = FIRST;
+const FUTURE_CALLER:u64 = LAST;
+const FUTURE_POOL:u64 = PARENT;
+const FUTURE_METHOD:u64 = IDENTIFIER;
+const FUTURE_CALLABLE:u64 = BOLD;
+const FUTURE_RUNNING:u64 = 1;
+const FUTURE_DONE:u64 = 2;
+const FUTURE_CANCELLED:u64 = 3;
+const FUTURE_FAILED:u64 = 4;
+
+fn future_task(m:u64,pool:u64) -> u64 needs { native } {
+    let task = new_object(FUTURE_TASK,return_type(method_proto(m)));
+    let callable = api(m,"submit","(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;");
+    let target = arg(1);
+    let method = if callable { named_method(type_of(target),"call","()Ljava/lang/Object;",true) }
+        else { named_method(type_of(target),"run","()V",true) };
+    check(method != 0,"Unsupported Android executor task",m);
+    set(task,FUTURE_POOL,pool);
+    set(task,FUTURE_METHOD,method);
+    set(task,FUTURE_CALLABLE,bit(callable));
+    set(task,TAG,target);
+    if !callable && count_types(parameters(method_proto(m))) == 2 { set(task,TITLE,arg(2)) };
+    task
+}
+fn queue_future(task:u64,worker:u64,owner:u64) -> unit needs { native } {
+    check(prop(worker,RUNNING_TASK) == 0,"Executor worker is busy",0);
+    set(worker,RUNNING_TASK,task);
+    set(task,FUTURE_THREAD,worker);
+    enqueue_call(prop(task,TAG),prop(task,FUTURE_METHOD),1,0,0,worker,owner)
+}
+fn worker_task(thread:u64) -> u64 needs { native } {
+    if thread == 0 { 0 } else { prop(thread,RUNNING_TASK) }
+}
+fn begin_future(task:u64) -> bool needs { native } {
+    if task == 0 { true } else {
+        if prop(task,FUTURE_STATE) == 0 { set(task,FUTURE_STATE,FUTURE_RUNNING); true }
+        else { cell(RESUME_SLOT) != 0 }
+    }
+}
+fn finish_future(task:u64,thread:u64,error:u64) -> unit needs { native } {
+    if prop(task,FUTURE_STATE) != FUTURE_CANCELLED {
+        if error != 0 {
+            set(task,FUTURE_STATE,FUTURE_FAILED);
+            set(task,TITLE,error)
+        } else {
+            set(task,FUTURE_STATE,FUTURE_DONE);
+            if prop(task,FUTURE_CALLABLE) != 0 { set(task,TITLE,cell(RESULT)) }
+        }
+    };
+    set(thread,RUNNING_TASK,0);
+    set(task,TAG,0); set(task,FUTURE_THREAD,0); set(task,FUTURE_POOL,0);
+    if cell(PARK_COUNT) != 0 { save(PARK_READY,1) }
+}
+
+private fn cancel_future(task:u64,interrupt:bool) -> u64 needs { native } {
+    if prop(task,FUTURE_STATE) >= FUTURE_DONE { 0 } else {
+        let worker = prop(task,FUTURE_THREAD);
+        if interrupt && worker != 0 && prop(task,FUTURE_STATE) == FUTURE_RUNNING {
+            set(worker,INTERRUPT_FLAG,1); notify_park(worker)
+        };
+        set(task,FUTURE_STATE,FUTURE_CANCELLED);
+        set(task,TITLE,0);
+        if cell(PARK_COUNT) != 0 { save(PARK_READY,1) };
+        1
+    }
+}
+private fn task_result(task:u64) -> u64 needs { native } {
+    let state = prop(task,FUTURE_STATE);
+    if state == FUTURE_CANCELLED { raise(new_object(CANCELLED_TASK,WORD)); 0 } else {
+    if state == FUTURE_FAILED {
+        let error = new_object(TASK_FAILED,WORD);
+        set(error,TAG,prop(task,TITLE)); set(error,HAS_FILL,1);
+        raise(error); 0
+    } else { prop(task,TITLE) }}
+}
+
+// On the main thread only a queued task can make synchronous progress.
+// Use the normal frame machine, preserving budgets and guest Thread.currentThread.
+// A task parked on a socket or lock cannot be joined synchronously.
+private fn run_pending(m:u64,task:u64) -> u64 needs { native } {
+    let requested = prop(task,FUTURE_THREAD);
+    let pool = prop(task,FUTURE_POOL);
+    let worker = if requested == 0 && pool != 0 { prop(pool,POOL_WORKER) } else { requested };
+    let ready = worker_task(worker);
+    let slot = fold i in range(sat_sub(cell(JOB_COUNT),cell(JOB_INDEX))) with found = 0 {
+        let at = sat_add(JOBS,wrap_mul(sat_add(i,cell(JOB_INDEX)),8));
+        if found == 0 && cell(at) != 0 && get(at,5) == worker { at } else { found }
+    };
+    check(ready != 0 && slot != 0 &&
+        (prop(ready,FUTURE_STATE) == 0 || prop(ready,FUTURE_STATE) == FUTURE_CANCELLED),
+        "Future.get would block the Android main thread",0);
+    let target = cell(slot);
+    save(slot,0);
+    if prop(ready,FUTURE_STATE) == FUTURE_CANCELLED {
+        // A cancelled head still owns its queued worker. Release it so a
+        // synchronous wait can observe the next job, without calling run().
+        finish_future(ready,worker,0);
+        finish_worker(worker,false);
+        put(frame(),PC,get(frame(),THROW_PC));
+        0
+    } else {
+        set(ready,FUTURE_CALLER,cell(CURRENT_THREAD));
+        set(ready,FUTURE_STATE,FUTURE_RUNNING);
+        save(CURRENT_THREAD,worker);
+        invoke_accessor(m,ready,target,prop(ready,FUTURE_METHOD))
+    }
+}
+private fn complete_join(f:u64,task:u64,error:u64) -> unit needs { native } {
+    let worker = cell(CURRENT_THREAD);
+    save(CURRENT_THREAD,prop(task,FUTURE_CALLER));
+    set(task,FUTURE_CALLER,0);
+    finish_future(task,worker,error);
+    finish_worker(worker,false);
+    // Re-check the original get(), including cancellation and a failed cause.
+    put(f,PC,get(f,THROW_PC))
+}
+fn failed_join(f:u64) -> bool needs { native } {
+    let pc = get(f,PC);
+    let ref = pc & (STRING-1);
+    if pc > WORD && pc < CTOR_RETURN && ref >= OBJECT && kind_of(ref) == FUTURE_TASK &&
+        worker_task(cell(CURRENT_THREAD)) == ref {
+        complete_join(f,ref,cell(EXCEPTION_REF));
+        save(EXCEPTION_REF,0);
+        true
+    } else { false }
+}
+fn resume_future(f:u64,m:u64,task:u64) -> unit needs { native } {
+    if matches(method_name(m),"submit") {
+        let pool = prop(task,FUTURE_POOL);
+        check(cell(RESULT_KIND) == 2 && kind_of(cell(RESULT)) == THREAD,"Invalid Java ThreadFactory result",m);
+        if prop(pool,SERIAL_POOL) != 0 { set(pool,POOL_BUSY,1) };
+        begin_worker(pool,cell(RESULT));
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,task)
+    } else { complete_join(f,task,0) }
+}
+fn future_wait(thread:u64) -> bool needs { native } { prop(thread,WAITING_TASK) != 0 }
+fn future_ready(thread:u64) -> bool needs { native } {
+    prop(prop(thread,WAITING_TASK),FUTURE_STATE) >= FUTURE_DONE
+}
+private fn await_task(m:u64,task:u64,timed:bool) -> u64 needs { native } {
+    let thread = current_thread();
+    let waiting = future_wait(thread);
+    let deadline = prop(thread,TASK_DEADLINE);
+    if waiting { set(thread,WAITING_TASK,0); set(thread,TASK_DEADLINE,0) };
+    if timed && arg(3) == 0 { null_pointer() } else {
+    if prop(task,FUTURE_STATE) >= FUTURE_DONE { task_result(task) } else {
+    if prop(thread,INTERRUPT_FLAG) != 0 {
+        set(thread,INTERRUPT_FLAG,0);
+        raise(new_object(EXCEPTION,type_named(text("Ljava/lang/InterruptedException;")))); 0
+    } else {
+        let nanos = if timed { convert_duration(pair(arg(1),arg(2)),prop(arg(3),ORDINAL),0) } else { 0 };
+        let now = if timed { monotonic_ms() } else { 0 };
+        if timed && (nanos == 0 || nanos >= LONG_SIGN || waiting && deadline <= now) {
+            raise(new_object(TASK_TIMEOUT,WORD)); 0
+        } else {
+        if cell(CURRENT_THREAD) == 0 { run_pending(m,task) } else {
+            let due = if waiting || !timed { deadline } else { sat_add(now,sat_add(nanos,999999)/1000000) };
+            set(thread,WAITING_TASK,task); set(thread,TASK_DEADLINE,due);
+            park_frames(thread,task,due,true);
+            0
+        }}
+    }}}
+}
+fn future_call(m:u64,task:u64) -> u64 needs { native } {
+    if api(m,"isDone","()Z") { bit(prop(task,FUTURE_STATE) >= FUTURE_DONE) } else {
+    if api(m,"isCancelled","()Z") { bit(prop(task,FUTURE_STATE) == FUTURE_CANCELLED) } else {
+    if api(m,"cancel","(Z)Z") { cancel_future(task,arg(1) != 0) } else {
+    if api(m,"get","()Ljava/lang/Object;") { await_task(m,task,false) } else {
+    if api(m,"get","(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;") { await_task(m,task,true) }
+    else { reject_method(m); 0 }
+    }}}}
+}

@@ -1,0 +1,276 @@
+// Android Layout callbacks run as normal DEX frames. Each nested layout
+// owns its source, run paints, current mark and receiver. No paint is
+// published to Layout until every style in the requested range succeeds.
+const STYLE_JOB:u64 = 440;
+const STYLE_ITEM:u64 = 441;
+const STYLE_RUN:u64 = 442;
+const SJ_SOURCE:u64 = TITLE;
+const SJ_BASE:u64 = PARENT;
+const SJ_RECEIVER:u64 = TAG;
+const SJ_MARKS:u64 = CLICK;
+const SJ_PENDING:u64 = NEXT;
+const SJ_HINT:u64 = DESCRIPTION;
+const SJ_DRAW:u64 = ENABLED;
+const SJ_HEIGHT:u64 = VISIBILITY;
+const SJ_READY:u64 = CLICKABLE;
+const SJ_START:u64 = X;
+const SJ_END:u64 = Y;
+const SJ_CACHE:u64 = BACKGROUND;
+const SJ_SCAN:u64 = 151840;
+const SJ_STEP:u64 = 151841;
+
+fn style_applies(k:u64,drawing:bool) -> bool {
+    if drawing { k >= CHARACTER_STYLE && k <= URL_SPAN } else { k >= METRIC_SPAN && k <= SUB_SPAN }
+}
+private fn active_style(mark:u64,q:LayoutRequest) -> bool needs { native } {
+    let a = prop(mark,SPAN_START);
+    let b = prop(mark,SPAN_END);
+    a < b && a < q.end && b > q.start && style_applies(kind_of(prop(mark,TITLE)),q.drawing)
+}
+fn style_method(tag:u64,drawing:bool) -> u64 needs { native } {
+    object_override(tag,if drawing { "updateDrawState" } else { "updateMeasureState" },"(Landroid/text/TextPaint;)V")
+}
+private fn has_style_callbacks(q:LayoutRequest) -> bool needs { native } {
+    if q.paint == 0 || !span_sequence(kind_of(q.source)) || q.start >= q.end ||
+        q.end > length(prop(q.source,TITLE)) { false } else {
+        save(SJ_SCAN,prop(q.source,FIRST));
+        while cell(SJ_SCAN) != 0 {
+            charge(1);
+            let mark = cell(SJ_SCAN);
+            if active_style(mark,q) && style_method(prop(mark,TITLE),q.drawing) != 0 { break };
+            save(SJ_SCAN,prop(mark,NEXT))
+        };
+        cell(SJ_SCAN) != 0
+    }
+}
+// Snapshot only active, nonempty styles in Android priority order. A
+// callback can change a builder's spans or perform another layout without
+// corrupting this invocation's iteration or changing its method targets.
+private fn new_style_job(q:LayoutRequest,receiver:u64) -> u64 needs { native } {
+    let job = new_object(STYLE_JOB,WORD);
+    set(job,SJ_SOURCE,q.source);
+    set(job,SJ_BASE,q.paint);
+    set(job,SJ_RECEIVER,receiver);
+    set(job,SJ_DRAW,bit(q.drawing));
+    set(job,SJ_START,q.start); set(job,SJ_END,q.end);
+    save(SJ_SCAN,prop(q.source,FIRST));
+    save(SJ_STEP,sat_add(object_slot(job),SJ_MARKS));
+    while cell(SJ_SCAN) != 0 {
+        charge(1);
+        let mark = cell(SJ_SCAN);
+        if active_style(mark,q) {
+            let item = new_object(STYLE_ITEM,WORD);
+            let tag = prop(mark,TITLE);
+            set(item,TITLE,tag);
+            set(item,SJ_START,prop(mark,SPAN_START));
+            set(item,SJ_END,prop(mark,SPAN_END));
+            set(item,IDENTIFIER,style_method(tag,q.drawing));
+            save(cell(SJ_STEP),item);
+            save(SJ_STEP,sat_add(object_slot(item),NEXT))
+        };
+        save(SJ_SCAN,prop(mark,NEXT))
+    };
+    job
+}
+private fn start_style_run(job:u64,at:u64) -> unit needs { native } {
+    let run = new_object(STYLE_RUN,WORD);
+    let last = prop(job,LAST);
+    set(run,SJ_START,at);
+    set(run,SJ_END,prop(job,SJ_END));
+    set(run,TITLE,prop(job,SJ_BASE));
+    if last == 0 { set(job,FIRST,run) } else { set(last,NEXT,run) };
+    set(job,LAST,run);
+    set(job,SJ_PENDING,prop(job,SJ_MARKS))
+}
+// Compute breaks while applying each style. A color change alone does
+// not split a metric run or invoke the measure callback a second time.
+private fn advance_styles(m:u64,job:u64) -> bool needs { native } {
+    let base = prop(job,SJ_BASE);
+    save(SJ_STEP,0);
+    while cell(SJ_STEP) == 0 {
+        charge(1);
+        let item = prop(job,SJ_PENDING);
+        let run = prop(job,LAST);
+        if item == 0 {
+            let at = if run == 0 { prop(job,SJ_START) } else { prop(run,SJ_END) };
+            if at >= prop(job,SJ_END) { break };
+            start_style_run(job,at)
+        } else {
+            set(job,SJ_PENDING,prop(item,NEXT));
+            let at = prop(run,SJ_START);
+            let from = prop(item,SJ_START);
+            let to = prop(item,SJ_END);
+            if from > at { set(run,SJ_END,min(prop(run,SJ_END),from)) } else {
+            if to > at {
+                set(run,SJ_END,min(prop(run,SJ_END),to));
+                if prop(run,TITLE) == base {
+                    let copy = new_object(TEXT_PAINT,WORD);
+                    let copied = paint_copy(copy,base,true);
+                    set(run,TITLE,copy)
+                };
+                let paint = prop(run,TITLE);
+                let tag = prop(item,TITLE);
+                let method = prop(item,IDENTIFIER);
+                if method == 0 { apply_span(tag,kind_of(tag),paint) } else {
+                    let called = accessor_call(m,job,tag,method,2,paint);
+                    save(SJ_STEP,1)
+                }
+            }}
+        }
+    };
+    cell(SJ_STEP) != 0
+}
+// This pointer is installed only around synchronous layout code, when no
+// DEX frame is entered. During a callback it is absent, including on throw.
+fn prepared_paint(source:u64,at:u64,base:u64,drawing:bool) -> u64 needs { native } {
+    let job = prop(source,SJ_CACHE);
+    if job == 0 || prop(job,SJ_BASE) != base || prop(job,SJ_DRAW) != bit(drawing) ||
+        at < prop(job,SJ_START) || at >= prop(job,SJ_END) { 0 } else {
+        let hint = prop(job,SJ_HINT);
+        save(SJ_SCAN,if hint == 0 || at < prop(hint,SJ_START) { prop(job,FIRST) } else { hint });
+        while cell(SJ_SCAN) != 0 && at >= prop(cell(SJ_SCAN),SJ_END) {
+            charge(1);
+            save(SJ_SCAN,prop(cell(SJ_SCAN),NEXT))
+        };
+        check(cell(SJ_SCAN) != 0,"Incomplete guest text style run",at);
+        set(job,SJ_HINT,cell(SJ_SCAN));
+        prop(cell(SJ_SCAN),TITLE)
+    }
+}
+
+// LineHeightSpan is a paragraph style. A finished line needs all of its
+// measured character runs before chooseHeight can update its actual font
+// metrics. Reposition lines in order so the next callback sees the new y.
+// Snapshot the marks in priority order. Only traced handles cross guest
+// calls, including when a callback starts a nested StaticLayout.
+private fn line_job(layout:u64,result:u64) -> u64 needs { native } {
+    let source = prop(layout,TITLE);
+    save(SJ_SCAN,prop(source,FIRST)); save(SJ_STEP,0);
+    while cell(SJ_SCAN) != 0 {
+        charge(1);
+        let mark = cell(SJ_SCAN);
+        if overlaps(mark,prop(layout,TL_START),prop(layout,TL_END)) {
+            let method = height_method(mark);
+            if method != 0 {
+                if cell(SJ_STEP) == 0 {
+                    let job = new_object(STYLE_JOB,WORD);
+                    set(job,SJ_HEIGHT,1); set(job,SJ_SOURCE,source); set(job,SJ_RECEIVER,layout);
+                    set(job,SJ_BASE,result); set(job,FIRST,prop(layout,FIRST));
+                    set(job,LAST,new_object(PAINT_METRICS_INT,WORD));
+                    save(SJ_STEP,job)
+                };
+                let job = cell(SJ_STEP);
+                let item = new_object(STYLE_ITEM,WORD);
+                set(item,TITLE,prop(mark,TITLE));
+                set(item,SJ_START,prop(mark,SPAN_START)); set(item,SJ_END,prop(mark,SPAN_END));
+                set(item,IDENTIFIER,method);
+                let tail = prop(job,SJ_HINT);
+                if tail == 0 { set(job,SJ_MARKS,item) } else { set(tail,NEXT,item) };
+                set(job,SJ_HINT,item)
+            }
+        };
+        save(SJ_SCAN,prop(mark,NEXT))
+    };
+    cell(SJ_STEP)
+}
+private fn copy_height(dst:u64,src:u64) -> unit needs { native } {
+    for i in range(5) {
+        let slot = sat_add(METRIC_TOP,i);
+        set(dst,slot,prop(src,slot))
+    }
+}
+private fn call_height(m:u64,job:u64,line:u64,item:u64,method:u64) -> unit needs { native } {
+    let layout = prop(job,SJ_RECEIVER);
+    let target = sat_sub(method/2,1);
+    let n = sat_add(7,method & 1);
+    save(ARGS,prop(item,TITLE)); save(ARGS+1,prop(job,SJ_SOURCE));
+    save(ARGS+2,prop(line,TL_START)); save(ARGS+3,prop(line,TL_END));
+    save(ARGS+4,prop(item,H)); save(ARGS+5,prop(layout,H));
+    save(ARGS+6,prop(job,LAST));
+    if n == 8 { save(ARGS+7,prop(layout,TL_PAINT)) };
+    validate_call(target,false,n);
+    put(frame(),PC,wrap_mul(sat_add(m,1),STRING) | job);
+    enter_method(target,n,false)
+}
+private fn advance_heights(m:u64,job:u64) -> bool needs { native } {
+    let layout = prop(job,SJ_RECEIVER);
+    let fm = prop(job,LAST);
+    while prop(job,FIRST) != 0 {
+        charge(2);
+        let line = prop(job,FIRST);
+        if prop(job,SJ_READY) == 0 {
+            copy_height(fm,line);
+            set(job,SJ_PENDING,prop(job,SJ_MARKS));
+            set(job,SJ_READY,1)
+        };
+        let item = prop(job,SJ_PENDING);
+        if item == 0 {
+            copy_height(line,fm);
+            position_line(layout,line);
+            set(job,FIRST,prop(line,NEXT)); set(job,SJ_READY,0)
+        } else {
+            set(job,SJ_PENDING,prop(item,NEXT));
+            let first = prop(line,ROW_PARA_START);
+            let end = prop(line,ROW_PARA_END);
+            if (first != end || first == 0) && overlaps(item,first,end) {
+                if prop(item,SJ_READY) == 0 {
+                    set(item,H,prop(layout,H)); set(item,SJ_READY,1)
+                };
+                let method = prop(item,IDENTIFIER);
+                if method == 1 { let applied = standard_height(prop(item,TITLE),fm); }
+                else { call_height(m,job,line,item,method); break }
+            }
+        }
+    };
+    prop(job,FIRST) != 0
+}
+private fn layout_heights(m:u64,owner:u64,ref:u64,result:u64) -> u64 needs { native } {
+    let create = owner == STATIC_LAYOUT && matches(method_name(m),"<init>");
+    let build = (owner == STATIC_LAYOUT_BUILDER || owner == ANDROID_LAYOUT_BUILDER) && matches(method_name(m),"build");
+    let layout = if create { ref } else { result };
+    if cell(EXCEPTION_REF) != 0 || !create && !build || kind_of(layout) != STATIC_LAYOUT ||
+        !span_sequence(kind_of(prop(layout,TITLE))) || prop(layout,FIRST) == 0 { result } else {
+        let job = line_job(layout,result);
+        if job == 0 { result } else {
+            set(layout,H,0);
+            if advance_heights(m,job) { 0 } else { result }
+        }
+    }
+}
+
+private fn styled_layout(m:u64,owner:u64,job:u64) -> u64 needs { native } {
+    let source = prop(job,SJ_SOURCE);
+    let prior = prop(source,SJ_CACHE);
+    set(source,SJ_CACHE,job);
+    let result = layout_call(m,owner,prop(job,SJ_RECEIVER));
+    set(source,SJ_CACHE,prior);
+    layout_heights(m,owner,prop(job,SJ_RECEIVER),result)
+}
+fn layout_with_styles(m:u64,owner:u64,ref:u64) -> u64 needs { native } {
+    let request = layout_request(m,owner,ref);
+    if !has_style_callbacks(request) { layout_heights(m,owner,ref,layout_call(m,owner,ref)) } else {
+        let job = new_style_job(request,ref);
+        if advance_styles(m,job) { 0 } else { styled_layout(m,owner,job) }
+    }
+}
+fn resume_style(f:u64,m:u64,job:u64) -> unit needs { native } {
+    check(cell(RESULT_KIND) == 0,"Invalid Android text style return",m);
+    if prop(job,SJ_HEIGHT) != 0 {
+        if !advance_heights(m,job) {
+            put(f,PC,sat_add(get(f,THROW_PC),3));
+            deliver(m,prop(job,SJ_BASE))
+        }
+    } else {
+    if !advance_styles(m,job) {
+        // The caller's registers have not changed. Decode the original
+        // invoke or invoke-range again, including any non-reference args.
+        let pc = get(f,THROW_PC);
+        let at = sat_add(get(f,CODE),wrap_mul(pc,2));
+        let op = half(at);
+        let restored = collect_args(f,(op & 255) >= 116,op/256,half(sat_add(at,4)));
+        put(f,PC,sat_add(pc,3));
+        let result = styled_layout(m,platform(method_type(m)),job);
+        if cell(DEPTH) != 0 && frame() == f && cell(EXCEPTION_REF) == 0 { deliver(m,result) }
+    }
+}
+}

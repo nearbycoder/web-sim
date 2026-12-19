@@ -1,0 +1,155 @@
+// Blocking URLConnection calls can yield from a guest Thread, never the
+// browser's main loop. Four private slots hold compact copies of the live
+// frames. A completion requeues the original Runnable through the usual
+// callback path, resuming its invoke instruction without replaying any code.
+const HTTP_SLOTS:u64 = 1036000;
+const HTTP_SLOT_SIZE:u64 = 3072;
+const HTTP_LIMIT:u64 = 4;
+const RESUME_SLOT:u64 = 248;
+const HTTP_WORKER:u64 = 1;
+const HTTP_TARGET:u64 = 2;
+const HTTP_METHOD:u64 = 3;
+const HTTP_DEPTH:u64 = 4;
+const HTTP_STEPS:u64 = 5;
+const HTTP_WORK:u64 = 6;
+const HTTP_WORDS:u64 = 7;
+const HTTP_STACK:u64 = 8;
+
+extern fn request_https(id:u64,url:u64,method:u64,timeout:u64,start:u64,size:u64) -> unit needs { native };
+extern fn cancel_https(id:u64) -> unit needs { native };
+
+fn http_slot(index:u64) -> u64 { sat_add(HTTP_SLOTS,wrap_mul(index,HTTP_SLOT_SIZE)) }
+private fn waiting(id:u64) -> u64 needs { native } {
+    check(id > 0 && id <= HTTP_LIMIT,"Invalid HTTPS request",id);
+    let at = http_slot(sat_sub(id,1));
+    check(cell(at) != 0 && prop(cell(at),IDENTIFIER) == id,"Inactive HTTPS request",id);
+    at
+}
+fn http_worker(thread:u64) -> bool needs { native } {
+    fold i in range(HTTP_LIMIT) with found = false {
+        found || cell(http_slot(i)) != 0 && get(http_slot(i),HTTP_WORKER) == thread
+    }
+}
+fn save_worker_frames(at:u64,retry:bool) -> unit needs { native } {
+    check(cell(MONITOR_COUNT) == 0 && cell(UNCAUGHT) == 0,"Cannot suspend a synchronized or failing Android worker",0);
+    let job = sat_add(JOBS,wrap_mul(sat_sub(cell(JOB_INDEX),1),8));
+    check(cell(CURRENT_THREAD) != 0 && get(job,5) == cell(CURRENT_THREAD) && get(job,2) == 1,
+        "Android HTTPS requires a worker thread",0);
+    let words = stack_words();
+    let total = sat_add(HTTP_STACK,words);
+    check(cell(DEPTH) > 0 && total <= HTTP_SLOT_SIZE,"HTTPS worker stack limit exceeded",total);
+    put(at,HTTP_WORKER,cell(CURRENT_THREAD));
+    put(at,HTTP_TARGET,cell(job));
+    put(at,HTTP_METHOD,get(job,1));
+    put(at,HTTP_DEPTH,cell(DEPTH));
+    put(at,HTTP_STEPS,cell(STEPS));
+    // Save the invoke, not its following move-result. On resumption the
+    // connection already owns its reply or error and cannot send twice.
+    if retry { put(frame(),PC,get(frame(),THROW_PC)) };
+    for i in range(cell(DEPTH)) {
+        let depth = sat_add(i,1);
+        check(get(CHECK_FRAMES,depth) == 0,"Cannot suspend an Android checked-change listener",0);
+        check(get(frame_at(depth),PC) <= WORD,"Cannot suspend a Java framework callback",0)
+    };
+    // Copy the contiguous active stack once. Its index is derived from
+    // the frame headers and is deliberately absent from the snapshot.
+    charge(words);
+    let copied = packed_copy(wrap_mul(sat_add(at,HTTP_STACK),8),FRAME_BASE*8,wrap_mul(words,8));
+    put(at,HTTP_WORDS,total);
+    put(at,HTTP_WORK,cell(WORK));
+    save(DEPTH,0)
+}
+fn restore_frames(m:u64,shared:bool) -> unit needs { native } {
+    let at = cell(RESUME_SLOT);
+    check(!shared && get(at,HTTP_WORKER) == cell(CURRENT_THREAD) && get(at,HTTP_METHOD) == m &&
+        get(at,HTTP_TARGET) == arg(0),"Invalid worker continuation",0);
+    save(RESUME_SLOT,0);
+    // HTTP I/O cannot replenish the paused thread's instruction or work budget.
+    // Long-lived parked workers (such as coroutine dispatchers) use the active event budget.
+    if at < cell(VALUE_BASE) {
+        save(STEPS,min(cell(STEPS),get(at,HTTP_STEPS)));
+        save(WORK,min(cell(WORK),get(at,HTTP_WORK)))
+    };
+    let depth = get(at,HTTP_DEPTH);
+    let total = get(at,HTTP_WORDS);
+    check(depth > 0 && depth <= CALL_LIMIT && total >= HTTP_STACK && total <= HTTP_SLOT_SIZE,
+        "Invalid saved worker stack",total);
+    let words = sat_sub(total,HTTP_STACK);
+    let src = sat_add(at,HTTP_STACK);
+    check(sat_add(FRAME_BASE,words) <= STACK_END,"Invalid saved worker stack",words);
+    charge(words);
+    let used = fold i in range(depth) with offset = 0 {
+        let header = sat_add(offset,FRAME_HEADER);
+        check(header <= words,"Truncated saved worker frame",i);
+        let regs = get(sat_add(src,offset),REGISTERS);
+        let end = sat_add(header,regs);
+        check(regs <= REGISTER_LIMIT && end <= words,"Invalid saved worker frame",i);
+        put(STACK,sat_add(i,1),sat_add(FRAME_BASE,offset));
+        end
+    };
+    check(used == words,"Inconsistent saved worker stack",used);
+    let copied = packed_copy(FRAME_BASE*8,wrap_mul(src,8),wrap_mul(words,8));
+    save(DEPTH,depth);
+    set(cell(CURRENT_THREAD),ENABLED,1);
+    set(cell(at),IDENTIFIER,0);
+    save(at,0)
+}
+fn park_http(ref:u64) -> unit needs { native } {
+    let id = fold i in range(HTTP_LIMIT) with found = 0 {
+        if found == 0 && cell(http_slot(i)) == 0 { sat_add(i,1) } else { found }
+    };
+    check(id != 0,"Too many concurrent HTTPS requests",HTTP_LIMIT);
+    let at = http_slot(sat_sub(id,1));
+    save(at,ref);
+    set(ref,IDENTIFIER,id);
+    save_worker_frames(at,true);
+    // The shared transport has one deadline. Use the tighter nonzero
+    // limit, or leave its normal bounded timeout in place when both are 0.
+    let connect = prop(ref,CONNECT_TIMEOUT);
+    let read = prop(ref,READ_TIMEOUT);
+    let timeout = if connect == 0 || read == 0 { max(connect,read) } else { min(connect,read) };
+    let output = prop(ref,FIRST);
+    if output != 0 { set(output,STREAM_CLOSED,1) };
+    request_https(id,span(prop(prop(ref,TITLE),TITLE)),span(prop(ref,TAG)),timeout,
+        if output == 0 { 0 } else { wrap_mul(prop(output,ARRAY_START),8) },
+        if output == 0 { 0 } else { prop(output,ARRAY_LENGTH) })
+}
+export fn https_field(id:u64,index:u64,value:bool) -> u64 needs { native } {
+    let ref = cell(waiting(id));
+    let field = fold i in range(min(index,32)) with next = prop(ref,MEMBERS) {
+        if next == 0 { 0 } else { cell(next) }
+    };
+    if field == 0 || index >= 32 { 0 } else { span(get(field,if value { 2 } else { 1 })) }
+}
+// Only the host adapter can begin a response. Build the Java objects in
+// one event, then enqueue the saved worker after the last header is copied.
+export fn https_response(id:u64,status:u64,url:bytes,body:bytes) -> unit needs { native } {
+    event_budget();
+    let ref = cell(waiting(id));
+    check(status >= 200 && status <= 599 && len(url) <= 8192 && len(body) <= HTTP_BODY_LIMIT,
+        "Invalid HTTPS response",0);
+    let final_url = new_object(JAVA_URL,WORD);
+    set(final_url,TITLE,manifest_text(url));
+    set(ref,TITLE,final_url);
+    set(ref,HTTP_STATUS,status);
+    set(ref,PARENT,new_object(MAP,WORD));
+    set(ref,LAST,input_stream(body))
+}
+export fn https_header(id:u64,key:bytes,value:bytes) -> unit needs { native } {
+    let map = prop(cell(waiting(id)),PARENT);
+    member_set(map,manifest_text(key),manifest_text(value))
+}
+export fn https_complete(id:u64) -> unit needs { native } {
+    let at = waiting(id);
+    let thread = get(at,HTTP_WORKER);
+    check(cell(DEPTH) == 0 && cell(JOB_COUNT) == 0 && cell(RESUME_SLOT) == 0,"Android HTTPS reentry",0);
+    save(RESUME_SLOT,at);
+    enqueue_call(get(at,HTTP_TARGET),sat_add(get(at,HTTP_METHOD),1),1,0,0,thread,thread);
+    run_callbacks()
+}
+export fn https_failed(id:u64,error:u64) -> unit needs { native } {
+    event_budget();
+    let ref = cell(waiting(id));
+    set(ref,HTTP_ERROR,error);
+    https_complete(id)
+}

@@ -1,0 +1,287 @@
+// PathMeasure keeps a private contour snapshot in a traced Path. Its eighth
+// cell per verb holds cumulative length, so seeking by distance is logarithmic
+// in the number of edges. Store indices, never offsets into the movable heap.
+const PATH_MEASURE:u64 = 379;
+const PM_SOURCE:u64 = TAG;
+const PM_SNAPSHOT:u64 = PARENT;
+const PM_FORCE:u64 = ENABLED;
+const PM_START:u64 = MIN_W;
+const PM_END:u64 = MIN_H;
+const PM_LENGTH:u64 = W;
+const PM_CLOSED:u64 = H;
+const PM_PREV:u64 = 969974;
+const PM_DISTANCE:u64 = 969975;
+const PM_T:u64 = 969976;
+const PM_INDEX:u64 = 969977;
+const PM_SUM:u64 = 969978;
+record PathEdge(op:u64,p:u64,a:u64,b:u64,q:u64);
+
+fn px_low(pt:u64) -> u64 { pt & WORD }
+fn py_high(pt:u64) -> u64 { pt/4294967296 }
+private fn path_point(at:u64) -> u64 needs { native } { pair(cell(at),get(at,1)) }
+private fn path_delta(a:u64,b:u64) -> u64 needs { native } {
+    pair(f_minus(px_low(b),px_low(a)),f_minus(py_high(b),py_high(a)))
+}
+private fn point_plus(p:u64,v:u64,t:u64) -> u64 needs { native } {
+    pair(f_plus(px_low(p),float_product(px_low(v),t)),f_plus(py_high(p),float_product(py_high(v),t)))
+}
+private fn path_lerp(a:u64,b:u64,t:u64) -> u64 needs { native } {
+    if f_zero(t) { a } else { if t == F_ONE { b } else { point_plus(a,path_delta(a,b),t) } }
+}
+private fn path_norm(v:u64) -> u64 needs { native } {
+    let x = px_low(v) & 2147483647;
+    let y = py_high(v) & 2147483647;
+    let high = f_max(x,y);
+    if f_zero(high) { 0 } else {
+        let ratio = float_ratio(f_min(x,y),high);
+        float_product(high,float_op(12,f_plus(F_ONE,float_product(ratio,ratio)),0))
+    }
+}
+// Closing edges are equivalent to a line to the initial move. An implicit
+// closing edge (forceClosed) needs no additional storage in the snapshot.
+fn measure_edge(path:u64,start:u64,i:u64,closing:bool) -> PathEdge needs { native } {
+    let begin = path_point(path_endpoint(path,sat_sub(i,1)));
+    let at = path_at(path,i);
+    let op = if closing { PATH_CLOSE } else { cell(at) };
+    if op == PATH_CLOSE {
+        PathEdge(PATH_LINE,begin,0,0,path_point(path_endpoint(path,start)))
+    } else {
+        let end = path_point(path_endpoint(path,i));
+        PathEdge(op,begin,if op >= PATH_QUAD { path_point(sat_add(at,1)) } else { 0 },
+            if op == PATH_CUBIC { path_point(sat_add(at,3)) } else { 0 },end)
+    }
+}
+fn measure_point(e:PathEdge,t:u64) -> u64 needs { native } {
+    if e.op == PATH_LINE { path_lerp(e.p,e.q,t) } else {
+        let a = path_lerp(e.p,e.a,t);
+        if e.op == PATH_QUAD { path_lerp(a,path_lerp(e.a,e.q,t),t) } else {
+            let b = path_lerp(e.a,e.b,t);
+            let c = path_lerp(e.b,e.q,t);
+            path_lerp(path_lerp(a,b,t),path_lerp(b,c,t),t)
+        }
+    }
+}
+// Derivative divided by degree. Its direction gives the tangent, and
+// scaling by a subinterval gives the exact control handles of a slice.
+private fn measure_velocity(e:PathEdge,t:u64) -> u64 needs { native } {
+    if e.op == PATH_LINE { path_delta(e.p,e.q) } else {
+        let a = path_delta(e.p,e.a);
+        if e.op == PATH_QUAD { path_lerp(a,path_delta(e.a,e.q),t) } else {
+            let b = path_delta(e.a,e.b);
+            let c = path_delta(e.b,e.q);
+            path_lerp(path_lerp(a,b,t),path_lerp(b,c,t),t)
+        }
+    }
+}
+private fn measure_tangent(e:PathEdge,t:u64) -> u64 needs { native } {
+    let v = measure_velocity(e,t);
+    let speed = path_norm(v);
+    if !f_zero(speed) { pair(float_ratio(px_low(v),speed),float_ratio(py_high(v),speed)) } else {
+        let mid = if e.op != PATH_CUBIC { 0 } else {
+            if f_zero(t) { path_delta(e.p,e.b) } else { path_delta(e.a,e.q) }
+        };
+        let choice = if f_zero(path_norm(mid)) { path_delta(e.p,e.q) } else { mid };
+        let n = path_norm(choice);
+        if f_zero(n) { 0 } else { pair(float_ratio(px_low(choice),n),float_ratio(py_high(choice),n)) }
+    }
+}
+// Distance is exact for line segments. Adapt Bézier sampling to the
+// second differences, bounded per command even at extreme input scales.
+fn measure_bend(e:PathEdge) -> u64 needs { native } {
+    let u = path_delta(e.p,e.a);
+    let v = path_delta(e.a,if e.op == PATH_QUAD { e.q } else { e.b });
+    let first = path_norm(path_delta(u,v));
+    if e.op == PATH_QUAD { first } else {
+        f_max(first,path_norm(path_delta(v,path_delta(e.b,e.q))))
+    }
+}
+fn measure_steps(bend:u64) -> u64 needs { native } {
+    let count = as_int(float_op(12,float_product(bend,as_float(16)),0));
+    min(128,max(16,count))
+}
+private fn measure_walk(e:PathEdge,seek:bool,target:u64) -> u64 needs { native } {
+    if e.op == PATH_LINE {
+        let len = path_norm(path_delta(e.p,e.q));
+        if seek { float_ratio(target,len) } else { len }
+    } else {
+        let steps = measure_steps(measure_bend(e));
+        let scale = as_float(steps);
+        charge(wrap_mul(steps,8));
+        save(PM_PREV,e.p); save(PM_DISTANCE,0); save(PM_T,F_ONE);
+        for i in range(steps) {
+            let pt = measure_point(e,float_ratio(as_float(sat_add(i,1)),scale));
+            let add = path_norm(path_delta(cell(PM_PREV),pt));
+            let sum = f_plus(cell(PM_DISTANCE),add);
+            if seek && f_lt(cell(PM_DISTANCE),sum) && f_le(target,sum) {
+                let ratio = float_ratio(f_minus(target,cell(PM_DISTANCE)),add);
+                save(PM_T,float_ratio(f_plus(as_float(i),ratio),scale));
+                break
+            };
+            save(PM_DISTANCE,sum); save(PM_PREV,pt)
+        };
+        if seek { cell(PM_T) } else { cell(PM_DISTANCE) }
+    }
+}
+private fn measure_next(ref:u64) -> u64 needs { native } {
+    let path = prop(ref,PM_SNAPSHOT);
+    let n = if path == 0 { 0 } else { prop(path,ARRAY_LENGTH) };
+    set(ref,PM_LENGTH,0); set(ref,PM_CLOSED,0);
+    save(PM_INDEX,prop(ref,PM_END));
+    while cell(PM_INDEX) < n {
+        let start = cell(PM_INDEX);
+        save(PM_SUM,0); bump(PM_INDEX,1);
+        while cell(PM_INDEX) < n {
+            let i = cell(PM_INDEX);
+            let p = path_at(path,i);
+            if cell(p) == PATH_MOVE { break };
+            charge(4);
+            let edge = measure_edge(path,start,i,false);
+            save(PM_SUM,f_plus(cell(PM_SUM),measure_walk(edge,false,0)));
+            put(p,7,cell(PM_SUM));
+            bump(PM_INDEX,1)
+        };
+        let end = cell(PM_INDEX);
+        let closed = path_closed(path,end);
+        let force = prop(ref,PM_FORCE) != 0;
+        if force && !closed {
+            let line = measure_edge(path,start,end,true);
+            save(PM_SUM,f_plus(cell(PM_SUM),measure_walk(line,false,0)))
+        };
+        if f_lt(0,cell(PM_SUM)) && f_finite(cell(PM_SUM)) {
+            set(ref,PM_START,start);
+            set(ref,PM_CLOSED,bit(force || closed));
+            set(ref,PM_LENGTH,cell(PM_SUM));
+            break
+        }
+    };
+    set(ref,PM_END,cell(PM_INDEX));
+    bit(prop(ref,PM_LENGTH) != 0)
+}
+private fn measure_set(ref:u64,path:u64,force:u64) -> u64 needs { native } {
+    set(ref,PM_SOURCE,path); set(ref,PM_FORCE,force); set(ref,PM_END,0);
+    if path == 0 { set(ref,PM_SNAPSHOT,0) } else {
+        if prop(ref,PM_SNAPSHOT) == 0 { set(ref,PM_SNAPSHOT,new_object(ANDROID_PATH,WORD)) };
+        let copied = path_transfer(prop(ref,PM_SNAPSHOT),path,false,false,matrix_identity());
+    };
+    let selected = measure_next(ref);
+    0
+}
+
+// Cumulative lengths are monotone. Select the left edge at a join and
+// skip collapsed leading edges for a sample at distance zero.
+private fn measure_index(ref:u64,distance:u64) -> u64 needs { native } {
+    let path = prop(ref,PM_SNAPSHOT);
+    let first = sat_add(prop(ref,PM_START),1);
+    let last = prop(ref,PM_END);
+    let bounds = fold i in range(15) with both = pair(first,last) {
+        let lo = both & WORD;
+        let hi = both/4294967296;
+        if lo >= hi { both } else {
+            let mid = sat_add(lo,hi)/2;
+            let stop = get(path_at(path,mid),7);
+            if f_zero(stop) || f_lt(stop,distance) { pair(sat_add(mid,1),hi) } else { pair(lo,mid) }
+        }
+    };
+    bounds & WORD
+}
+private fn measure_stop(ref:u64,i:u64) -> u64 needs { native } {
+    if i <= prop(ref,PM_START) { 0 } else {
+    if i >= prop(ref,PM_END) { prop(ref,PM_LENGTH) } else {
+        get(path_at(prop(ref,PM_SNAPSHOT),i),7)
+    }}
+}
+private fn measure_t(e:PathEdge,d:u64,a:u64,b:u64) -> u64 needs { native } {
+    if f_le(d,a) { 0 } else {
+    if f_le(b,d) { F_ONE } else {
+        f_min(F_ONE,measure_walk(e,true,f_minus(d,a)))
+    }}
+}
+private fn measure_write(ref:u64,pt:u64) -> unit needs { native } {
+    if ref != 0 {
+        save(array_entry(ref,0),px_low(pt));
+        save(array_entry(ref,1),py_high(pt))
+    }
+}
+private fn measure_sample(ref:u64,d:u64,pos:u64,tan:u64,matrix:bool) -> u64 needs { native } {
+    let total = prop(ref,PM_LENGTH);
+    if matrix && pos == 0 { null_pointer() } else {
+    if !matrix && (pos != 0 && array_size(pos) < 2 || tan != 0 && array_size(tan) < 2) { array_index_error() } else {
+    if total == 0 || !f_eq(d,d) { 0 } else {
+        let x = f_min(total,f_max(0,d));
+        let i = measure_index(ref,x);
+        let edge = measure_edge(prop(ref,PM_SNAPSHOT),prop(ref,PM_START),i,i == prop(ref,PM_END));
+        let t = measure_t(edge,x,measure_stop(ref,sat_sub(i,1)),measure_stop(ref,i));
+        let location = measure_point(edge,t);
+        let dir = measure_tangent(edge,t);
+        if matrix {
+            let rot = (tan & 2) != 0;
+            let move = (tan & 1) != 0;
+            let c = if rot { px_low(dir) } else { F_ONE };
+            let s = if rot { py_high(dir) } else { 0 };
+            matrix_write(pos,matrix3(c,s ^ SIGN,if move { px_low(location) } else { 0 },
+                s,c,if move { py_high(location) } else { 0 },0,0,F_ONE))
+        } else {
+            measure_write(pos,location); measure_write(tan,dir)
+        };
+        1
+    }}}
+}
+private fn measure_piece(dst:u64,e:PathEdge,a:u64,b:u64,move:bool) -> unit needs { native } {
+    let p = measure_point(e,a);
+    let q = measure_point(e,b);
+    let delta = f_minus(b,a);
+    if move { path_verb(dst,PATH_MOVE,px_low(p),py_high(p),0,0,0,0) } else {
+        let n = prop(dst,ARRAY_LENGTH);
+        if n == 0 || path_closed(dst,n) {
+            let pen = path_pen(dst);
+            path_verb(dst,PATH_MOVE,pen.x,pen.y,0,0,0,0)
+        }
+    };
+    if e.op == PATH_LINE {
+        path_verb(dst,PATH_LINE,px_low(q),py_high(q),0,0,0,0)
+    } else {
+        let first = if f_zero(a) && b == F_ONE { e.a } else { point_plus(p,measure_velocity(e,a),delta) };
+        if e.op == PATH_QUAD {
+            path_verb(dst,PATH_QUAD,px_low(first),py_high(first),px_low(q),py_high(q),0,0)
+        } else {
+            let last = if f_zero(a) && b == F_ONE { e.b } else { point_plus(q,measure_velocity(e,b),delta ^ SIGN) };
+            path_verb(dst,PATH_CUBIC,px_low(first),py_high(first),px_low(last),py_high(last),px_low(q),py_high(q))
+        }
+    }
+}
+private fn measure_segment(ref:u64,start:u64,stop:u64,dst:u64,move:bool) -> u64 needs { native } {
+    let from = f_max(0,start);
+    let to = f_min(prop(ref,PM_LENGTH),stop);
+    if !f_lt(from,to) { 0 } else {
+    if dst == 0 { null_pointer() } else {
+        check(kind_of(dst) == ANDROID_PATH,"Expected Android Path",0);
+        let first = measure_index(ref,from);
+        let last = measure_index(ref,to);
+        let written = fold j in range(sat_add(sat_sub(last,first),1)) with done = false {
+            charge(6);
+            let i = sat_add(first,j);
+            let a = measure_stop(ref,sat_sub(i,1));
+            let b = measure_stop(ref,i);
+            if !f_lt(a,b) || !f_lt(from,b) || !f_lt(a,to) { done } else {
+                let edge = measure_edge(prop(ref,PM_SNAPSHOT),prop(ref,PM_START),i,i == prop(ref,PM_END));
+                measure_piece(dst,edge,measure_t(edge,from,a,b),measure_t(edge,to,a,b),move && !done);
+                true
+            }
+        };
+        bit(written)
+    }}
+}
+fn path_measure_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","()V") { 0 } else {
+    if api(m,"<init>","(Landroid/graphics/Path;Z)V") || api(m,"setPath","(Landroid/graphics/Path;Z)V") {
+        measure_set(ref,arg(1),arg(2))
+    } else {
+    if api(m,"getLength","()F") { prop(ref,PM_LENGTH) } else {
+    if api(m,"isClosed","()Z") { prop(ref,PM_CLOSED) } else {
+    if api(m,"nextContour","()Z") { measure_next(ref) } else {
+    if api(m,"getPosTan","(F[F[F)Z") { measure_sample(ref,arg(1),arg(2),arg(3),false) } else {
+    if api(m,"getMatrix","(FLandroid/graphics/Matrix;I)Z") { measure_sample(ref,arg(1),arg(2),arg(3),true) } else {
+    if api(m,"getSegment","(FFLandroid/graphics/Path;Z)Z") {
+        measure_segment(ref,arg(1),arg(2),arg(3),arg(4) != 0)
+    } else { reject_method(m); 0 }}}}}}}}
+}

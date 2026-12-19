@@ -1,0 +1,355 @@
+// Android Uri retains the spelling of its input. Separate the components
+// before decoding. No browser URL parser, base URL or network is involved.
+// Cells 19944..19951 hold at most one UTF-8 scalar and four local cursors.
+const URI_BYTES:u64 = 19944;
+const URI_POS:u64 = 19948;
+const URI_COUNT:u64 = 19949;
+const URI_SCAN:u64 = 19950;
+const URI_TOKEN:u64 = 19951;
+const URL_ENCODER:u64 = 680;
+const URL_DECODER:u64 = 681;
+
+// Search a bounded UTF-16 span. The end offset also denotes "not found".
+private fn uri_find(base:u64,from:u64,end:u64,target:u64) -> u64 needs { native } {
+    save(URI_SCAN,from);
+    while cell(URI_SCAN) < end {
+        if unit_at(base,cell(URI_SCAN)) == target { break };
+        bump(URI_SCAN,1)
+    };
+    charge(sat_add(1,sat_sub(cell(URI_SCAN),from)));
+    min(end,cell(URI_SCAN))
+}
+private fn uri_unescape(base:u64,end:u64) -> u64 needs { native } {
+    let pos = cell(URI_POS);
+    let n = fold i in range(4) with count = 0 {
+        let p = sat_add(pos,wrap_mul(i,3));
+        if i == count && sat_add(p,2) < end && unit_at(base,p) == 37 {
+            let hi = hex_value(unit_at(base,sat_add(p,1)));
+            let lo = hex_value(unit_at(base,sat_add(p,2)));
+            if hi < 16 && lo < 16 {
+                put(URI_BYTES,i,wrap_mul(hi,16) | lo);
+                sat_add(count,1)
+            } else { count }
+        } else { count }
+    };
+    if n == 0 {
+        let first = sat_add(pos,1);
+        bump(URI_POS,if first < end && hex_value(unit_at(base,first)) < 16 { 3 } else { 2 });
+        REPLACEMENT
+    } else {
+        let scalar = read_utf8(URI_BYTES,n);
+        bump(URI_POS,wrap_mul(scalar/2097152,3));
+        scalar & 2097151
+    }
+}
+private fn uri_piece(raw:u64,from:u64,end:u64,decode:bool,plus:bool) -> u64 needs { native } {
+    let src = address(raw);
+    if !decode || uri_find(src,from,end,37) == end && (!plus || uri_find(src,from,end,43) == end) {
+        substring(raw,from,end)
+    } else {
+        // Decoding cannot expand a UTF-16 span. As in decoded_string, trim
+        // this one allocation to its final size before returning it.
+        let result = allocate_text(sat_sub(end,from));
+        let dest = address(result);
+        save(URI_POS,from);
+        save(URI_COUNT,0);
+        while cell(URI_POS) < end {
+            let c = unit_at(src,cell(URI_POS));
+            let value = if c == 37 { uri_unescape(src,end) } else {
+                bump(URI_POS,1);
+                if plus && c == 43 { 32 } else { c }
+            };
+            if value > 65535 {
+                write_unit(dest,cell(URI_COUNT),sat_add(55296,sat_sub(value,65536)/1024));
+                bump(URI_COUNT,1)
+            };
+            write_unit(dest,cell(URI_COUNT),if value > 65535 { 56320 | (value & 1023) } else { value });
+            bump(URI_COUNT,1)
+        };
+        let count = cell(URI_COUNT);
+        save(string_slot(result),dest | wrap_mul(count,4294967296));
+        save(NCHARS,sat_add(dest,wrap_mul(count,2)));
+        result
+    }
+}
+
+private fn uri_allowed(c:u64,allow:u64) -> bool needs { native } {
+    c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+        c == 95 || c == 45 || c == 33 || c == 46 || c == 126 || c >= 39 && c <= 42 ||
+        allow != 0 && uri_find(address(allow),0,length(allow),c) < length(allow)
+}
+private fn uri_hex(n:u64) -> u64 { sat_add(if n < 10 { 48 } else { 55 },n) }
+private fn uri_encode_units(raw:u64,allow:u64,dest:u64) -> u64 needs { native } {
+    let src = address(raw);
+    let n = length(raw);
+    charge(n);
+    save(URI_POS,0);
+    save(URI_COUNT,0);
+    while cell(URI_POS) < n {
+        let c = unit_at(src,cell(URI_POS));
+        bump(URI_POS,1);
+        if uri_allowed(c,allow) {
+            if dest != 0 { write_unit(dest,cell(URI_COUNT),c) };
+            bump(URI_COUNT,1)
+        } else {
+            let next = if high_surrogate(c) && cell(URI_POS) < n { unit_at(src,cell(URI_POS)) } else { 0 };
+            let value = if low_surrogate(next) { bump(URI_POS,1); scalar(c,next) } else {
+                if high_surrogate(c) || low_surrogate(c) { 63 } else { c }
+            };
+            save(ENCODE_DEST,URI_BYTES);
+            encoded_utf8(value);
+            let count = sat_sub(cell(ENCODE_DEST),URI_BYTES);
+            if dest == 0 { bump(URI_COUNT,wrap_mul(count,3)) } else {
+                for i in range(count) {
+                    let b = get(URI_BYTES,i) & 255;
+                    let p = cell(URI_COUNT);
+                    write_unit(dest,p,37);
+                    write_unit(dest,sat_add(p,1),uri_hex(b/16));
+                    write_unit(dest,sat_add(p,2),uri_hex(b & 15));
+                    bump(URI_COUNT,3)
+                }
+            }
+        }
+    };
+    cell(URI_COUNT)
+}
+fn uri_encode(raw:u64,allow:u64) -> u64 needs { native } {
+    let n = uri_encode_units(raw,allow,0);
+    if n == length(raw) { raw } else {
+        let result = allocate_text(n);
+        let actual = uri_encode_units(raw,allow,address(result));
+        check(actual == n,"Invalid encoded URI size",actual);
+        result
+    }
+}
+fn uri_static(m:u64) -> u64 needs { native } {
+    if api(m,"parse","(Ljava/lang/String;)Landroid/net/Uri;") ||
+        api(m,"create","(Ljava/lang/String;)Ljava/net/URI;") {
+        if arg(0) == 0 { null_pointer() } else {
+            let ref = new_object(URI,method_type(m));
+            set(ref,TITLE,arg(0));
+            ref
+        }
+    } else {
+    if api(m,"decode","(Ljava/lang/String;)Ljava/lang/String;") {
+        if arg(0) == 0 { 0 } else { uri_piece(arg(0),0,length(arg(0)),true,false) }
+    } else {
+    if api(m,"encode","(Ljava/lang/String;)Ljava/lang/String;") { uri_encode(arg(0),0) } else {
+    if api(m,"encode","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") { uri_encode(arg(0),arg(1)) }
+    else { reject_method(m); 0 }
+    }}}
+}
+private fn uri_port(src:u64,from:u64,end:u64) -> u64 needs { native } {
+    if from >= end { WORD } else {
+        // Only decimal digits were accepted during the suffix scan.
+        fold i in range(sat_sub(end,from)) with port = 0 {
+            let digit = sat_sub(unit_at(src,sat_add(from,i)),48);
+            let value = sat_add(wrap_mul(port,10),digit);
+            if value >= SIGN { WORD } else { value }
+        }
+    }
+}
+private fn uri_server(m:u64,raw:u64,from:u64,end:u64,present:bool) -> u64 needs { native } {
+    let src = address(raw);
+    let host = fold i in range(sat_sub(end,from)) with start = from {
+        let p = sat_add(from,i);
+        if unit_at(src,p) == 64 { sat_add(p,1) } else { start }
+    };
+    // A colon followed by decimal digits separates a port. Scan from
+    // the right to preserve bracketed IPv6 addresses and user info.
+    save(URI_SCAN,end);
+    while cell(URI_SCAN) > host {
+        let c = unit_at(src,sat_sub(cell(URI_SCAN),1));
+        if c < 48 || c > 57 { break };
+        save(URI_SCAN,sat_sub(cell(URI_SCAN),1))
+    };
+    let last = sat_sub(cell(URI_SCAN),1);
+    let colon = if cell(URI_SCAN) > host && unit_at(src,last) == 58 { last } else { end };
+    if api(m,"getPort","()I") { uri_port(src,sat_add(colon,1),end) } else {
+    if api(m,"getHost","()Ljava/lang/String;") {
+        if present { uri_piece(raw,host,colon,true,false) } else { 0 }
+    } else {
+    let info = api(m,"getUserInfo","()Ljava/lang/String;");
+    if info || api(m,"getEncodedUserInfo","()Ljava/lang/String;") {
+        if host == from { 0 } else { uri_piece(raw,from,sat_sub(host,1),info,false) }
+    } else { reject_method(m); 0 }
+    }}
+}
+private fn uri_segments(raw:u64,from:u64,end:u64,last:bool) -> u64 needs { native } {
+    let src = address(raw);
+    if last {
+        save(URI_SCAN,end);
+        while cell(URI_SCAN) > from && unit_at(src,sat_sub(cell(URI_SCAN),1)) == 47 {
+            save(URI_SCAN,sat_sub(cell(URI_SCAN),1))
+        };
+        let finish = cell(URI_SCAN);
+        while cell(URI_SCAN) > from && unit_at(src,sat_sub(cell(URI_SCAN),1)) != 47 {
+            save(URI_SCAN,sat_sub(cell(URI_SCAN),1))
+        };
+        if finish == from { 0 } else { uri_piece(raw,cell(URI_SCAN),finish,true,false) }
+    } else {
+        let list = new_object(LIST,WORD);
+        save(URI_TOKEN,from);
+        while cell(URI_TOKEN) < end {
+            let pos = cell(URI_TOKEN);
+            let next = uri_find(src,pos,end,47);
+            if next > pos { append_item(list,uri_piece(raw,pos,next,true,false)) };
+            save(URI_TOKEN,sat_add(next,1))
+        };
+        set(list,ENABLED,1);
+        list
+    }
+}
+private fn uri_parameter(raw:u64,from:u64,end:u64,key:u64) -> u64 needs { native } {
+    let src = address(raw);
+    let name = uri_encode(key,0);
+    save(URI_TOKEN,from);
+    while cell(URI_TOKEN) <= end {
+        let pos = cell(URI_TOKEN);
+        let next = uri_find(src,pos,end,38);
+        let equal = uri_find(src,pos,next,61);
+        if sat_sub(equal,pos) == length(name) && region(raw,pos,name) { break };
+        save(URI_TOKEN,sat_add(next,1))
+    };
+    if cell(URI_TOKEN) > end { 0 } else {
+        let equal = sat_add(cell(URI_TOKEN),length(name));
+        let next = uri_find(src,equal,end,38);
+        // getQueryParameter uses form-style '+' decoding. getQuery,
+        // getPath and the general Uri.decode API preserve literal plus.
+        uri_piece(raw,min(next,sat_add(equal,1)),next,true,true)
+    }
+}
+private fn uri_query(m:u64,raw:u64,query:u64,frag:u64,hierarchical:bool) -> u64 needs { native } {
+    if !hierarchical {
+        raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/UnsupportedOperationException;"))));
+        0
+    } else {
+    if arg(1) == 0 { null_pointer() } else {
+        let value = uri_parameter(raw,sat_add(query,1),frag,arg(1));
+        if matches(method_name(m),"getQueryParameter") { value } else {
+        if value == 0 { arg(2) } else {
+            let src = address(value);
+            let no = length(value) == 5 && fold i in range(5) with same = true {
+                same && ascii_case(unit_at(src,i),false) == byte_or("false",i,0)
+            };
+            bit(!no && !matches(value,"0"))
+        }}
+    }}
+}
+private fn uri_hierarchical(m:u64,raw:u64,begin:u64,end:u64,hierarchical:bool) -> u64 needs { native } {
+    let src = address(raw);
+    let server = sat_add(begin,2) <= end && unit_at(src,begin) == 47 && unit_at(src,sat_add(begin,1)) == 47;
+    let authority = if server { sat_add(begin,2) } else { begin };
+    save(URI_SCAN,authority);
+    if server {
+        while cell(URI_SCAN) < end {
+            let c = unit_at(src,cell(URI_SCAN));
+            if c == 47 || c == 92 { break };
+            bump(URI_SCAN,1)
+        }
+    };
+    let path = cell(URI_SCAN);
+    let normal = api(m,"getPath","()Ljava/lang/String;");
+    let host = api(m,"getAuthority","()Ljava/lang/String;");
+    let last = api(m,"getLastPathSegment","()Ljava/lang/String;");
+    if normal || api(m,"getEncodedPath","()Ljava/lang/String;") {
+        if hierarchical { uri_piece(raw,path,end,normal,false) } else { 0 }
+    } else {
+    if host || api(m,"getEncodedAuthority","()Ljava/lang/String;") {
+        if server { uri_piece(raw,authority,path,host,false) } else { 0 }
+    } else {
+    if last || api(m,"getPathSegments","()Ljava/util/List;") {
+        uri_segments(raw,if hierarchical { path } else { end },end,last)
+    } else { uri_server(m,raw,authority,path,server) }
+    }}
+}
+private fn uri_parts(m:u64,raw:u64) -> u64 needs { native } {
+    let src = address(raw);
+    let n = length(raw);
+    charge(n);
+    let colon = uri_find(src,0,n,58);
+    let begin = if colon < n { sat_add(colon,1) } else { 0 };
+    let hierarchical = begin == 0 || begin < n && unit_at(src,begin) == 47;
+    if api(m,"isRelative","()Z") { bit(begin == 0) } else {
+    if api(m,"isAbsolute","()Z") { bit(begin != 0) } else {
+    if api(m,"isHierarchical","()Z") { bit(hierarchical) } else {
+    if api(m,"isOpaque","()Z") { bit(!hierarchical) } else {
+    if api(m,"getScheme","()Ljava/lang/String;") { if begin == 0 { 0 } else { substring(raw,0,colon) } } else {
+        let frag = uri_find(src,begin,n,35);
+        let query = uri_find(src,begin,frag,63);
+        let section = api(m,"getSchemeSpecificPart","()Ljava/lang/String;");
+        let suffix = api(m,"getFragment","()Ljava/lang/String;");
+        let params = api(m,"getQuery","()Ljava/lang/String;");
+        if section || api(m,"getEncodedSchemeSpecificPart","()Ljava/lang/String;") {
+            uri_piece(raw,begin,frag,section,false)
+        } else {
+        if suffix || api(m,"getEncodedFragment","()Ljava/lang/String;") {
+            if frag == n { 0 } else { uri_piece(raw,sat_add(frag,1),n,suffix,false) }
+        } else {
+        if params || api(m,"getEncodedQuery","()Ljava/lang/String;") || api(m,"getRawQuery","()Ljava/lang/String;") {
+            if query == frag { 0 } else { uri_piece(raw,sat_add(query,1),frag,params,false) }
+        } else {
+        if api(m,"getQueryParameter","(Ljava/lang/String;)Ljava/lang/String;") ||
+            api(m,"getBooleanQueryParameter","(Ljava/lang/String;Z)Z") {
+            uri_query(m,raw,query,frag,hierarchical)
+        } else { uri_hierarchical(m,raw,begin,query,hierarchical) }
+        }}}
+    }}}}}
+}
+fn uri_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","(Ljava/lang/String;)V") {
+        if arg(1) == 0 { null_pointer() } else { set(ref,TITLE,arg(1)); 0 }
+    } else {
+    let raw = prop(ref,TITLE);
+    if api(m,"toString","()Ljava/lang/String;") { raw } else {
+    if api(m,"hashCode","()I") { java_hash(raw) } else {
+    if api(m,"equals","(Ljava/lang/Object;)Z") { bit(kind_of(arg(1)) == URI && equals(raw,prop(arg(1),TITLE))) }
+    else { uri_parts(m,raw) }
+    }}}
+}
+private fn hex_digit(n:u64) -> u64 { let d = n & 15; if d < 10 { 48 + d } else { 55 + d } }
+private fn url_safe_byte(b:u64) -> bool {
+    b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 45 || b == 95 || b == 46 || b == 42
+}
+private fn url_encode_utf8(s:u64) -> u64 needs { native } {
+    if s == 0 { null_pointer() } else {
+        let slen = length(s);
+        let src = address(s);
+        let n = encode_units(src,slen,UTF8,0);
+        let raw = array_create(type_named(text("[B")),n);
+        let actual = encode_units(src,slen,UTF8,prop(raw,ARRAY_START));
+        let start = prop(raw,ARRAY_START);
+        let out_len = fold i in range(n) with total = 0 {
+            let b = get(start,i) & 255;
+            sat_add(total,if b == 32 || url_safe_byte(b) { 1 } else { 3 })
+        };
+        let out = allocate_text(out_len);
+        let dst = address(out);
+        save(URI_COUNT,0);
+        for i in range(n) {
+            let b = get(start,i) & 255;
+            let pos = cell(URI_COUNT);
+            if b == 32 { write_unit(dst,pos,43); bump(URI_COUNT,1) } else {
+            if url_safe_byte(b) { write_unit(dst,pos,b); bump(URI_COUNT,1) } else {
+                write_unit(dst,pos,37);
+                write_unit(dst,sat_add(pos,1),hex_digit(b / 16));
+                write_unit(dst,sat_add(pos,2),hex_digit(b & 15));
+                bump(URI_COUNT,3)
+            }}
+        };
+        out
+    }
+}
+fn url_codec_call(m:u64,owner:u64) -> u64 needs { native } {
+    if owner == URL_ENCODER && (api(m,"encode","(Ljava/lang/String;)Ljava/lang/String;") ||
+        api(m,"encode","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") ||
+        api(m,"encode","(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;")) {
+        url_encode_utf8(arg(0))
+    } else {
+    if owner == URL_DECODER && (api(m,"decode","(Ljava/lang/String;)Ljava/lang/String;") ||
+        api(m,"decode","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") ||
+        api(m,"decode","(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/lang/String;")) {
+        if arg(0) == 0 { null_pointer() } else { uri_piece(arg(0),0,length(arg(0)),true,true) }
+    } else { reject_method(m); 0 }}
+}
+

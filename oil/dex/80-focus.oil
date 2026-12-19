@@ -1,0 +1,314 @@
+// One focused descendant per tree. Before setContentView, a detached root
+// owns its target through a traced member. The window uses the same FOCUS
+// cell as hardware navigation, Enter and drawing, never a second mirror.
+const FOCUS_DELIVERY:u64 = 256;
+const FOCUS_POLICY:u64 = 30;
+const FOCUS_OPTIONS:u64 = 31;
+const FOCUS_DESCENDANTS:u64 = 32;
+const DETACHED_FOCUS:u64 = 33;
+const FOCUS_LISTENER:u64 = 34;
+const FOCUS_AUTO:u64 = 16;
+const FOCUS_TOUCHABLE:u64 = 1;
+const FOCUS_NO_HIGHLIGHT:u64 = 2;
+const FOCUS_DEFAULT:u64 = 4;
+const FOCUS_NO_REVEAL:u64 = 8;
+const CHILDREN_AFTER:u64 = 131072;
+const CHILDREN_FIRST:u64 = 262144;
+const CHILDREN_BLOCKED:u64 = 393216;
+const TOUCH_MODE:u64 = 968120;
+// Temporary traversal cursors are not live across guest calls or events.
+const FOCUS_ANCESTOR:u64 = 968121;
+const FOCUS_CURSOR:u64 = 968122;
+const FOCUS_EXIT:u64 = 968123;
+const FOCUS_MATCH:u64 = 968124;
+const FOCUS_PREVIOUS:u64 = 968125;
+const FOCUS_SINK:u64 = 968126;
+
+private fn focus_policy(view:u64) -> u64 needs { native } {
+    let k = kind_of(view);
+    member_get(view,FOCUS_POLICY,if k == BUTTON || checkable(k) { 1 } else { FOCUS_AUTO })
+}
+private fn focusable(view:u64) -> bool needs { native } {
+    let policy = focus_policy(view);
+    policy == 1 || policy == FOCUS_AUTO && prop(view,CLICKABLE) != 0
+}
+private fn child_policy(view:u64) -> u64 needs { native } { member_get(view,FOCUS_DESCENDANTS,CHILDREN_AFTER) }
+private fn focus_option(view:u64,mask:u64) -> bool needs { native } {
+    (member_get(view,FOCUS_OPTIONS,0) & mask) != 0
+}
+private fn set_focus_option(view:u64,mask:u64,enable:bool) -> unit needs { native } {
+    let bits = member_get(view,FOCUS_OPTIONS,0);
+    member_set(view,FOCUS_OPTIONS,if enable { bits | mask } else { bits & (WORD ^ mask) })
+}
+// Keep this walk separate from root_view's scratch. attach/detach may be
+// iterating siblings with the ordinary view-tree cursor.
+private fn focus_root(view:u64) -> u64 needs { native } {
+    save(FOCUS_ANCESTOR,view);
+    while prop(cell(FOCUS_ANCESTOR),PARENT) != 0 {
+        charge(1);
+        save(FOCUS_ANCESTOR,prop(cell(FOCUS_ANCESTOR),PARENT))
+    };
+    cell(FOCUS_ANCESTOR)
+}
+private fn focus_branch(view:u64,target:u64) -> u64 needs { native } {
+    save(FOCUS_ANCESTOR,target);
+    while cell(FOCUS_ANCESTOR) != 0 && prop(cell(FOCUS_ANCESTOR),PARENT) != view {
+        charge(1);
+        save(FOCUS_ANCESTOR,prop(cell(FOCUS_ANCESTOR),PARENT))
+    };
+    cell(FOCUS_ANCESTOR)
+}
+private fn focus_visible(view:u64) -> bool needs { native } {
+    save(FOCUS_ANCESTOR,view);
+    while cell(FOCUS_ANCESTOR) != 0 {
+        charge(1);
+        let at = cell(FOCUS_ANCESTOR);
+        if prop(at,VISIBILITY) != 0 || at != view && child_policy(at) == CHILDREN_BLOCKED { break };
+        save(FOCUS_ANCESTOR,prop(at,PARENT))
+    };
+    cell(FOCUS_ANCESTOR) == 0
+}
+private fn focus_target(root:u64) -> u64 needs { native } {
+    if root == cell(CONTENT) { cell(FOCUS) } else { member_get(root,DETACHED_FOCUS,0) }
+}
+private fn within_focus(view:u64) -> u64 needs { native } {
+    let target = focus_target(focus_root(view));
+    if view == target || focus_branch(view,target) != 0 { target } else { 0 }
+}
+private fn focus_callback(listener:u64) -> u64 needs { native } {
+    let method = named_method(type_of(listener),"onFocusChange","(Landroid/view/View;Z)V",true);
+    check(method != 0,"Invalid Android focus listener",0);
+    method
+}
+private fn notify_focus(view:u64,gain:bool) -> unit needs { native } {
+    if view != 0 {
+        let listener = member_get(view,FOCUS_LISTENER,0);
+        if listener != 0 {
+            if cell(FOCUS_SINK) != 0 {
+                if cell(FOCUS_SINK) == 1 { save(FOCUS_SINK,new_object(FOCUS_DELIVERY,WORD)) };
+                set(cell(FOCUS_SINK),if gain { LAST } else { FIRST },view)
+            } else {
+                enqueue_call(listener,focus_callback(listener),3,view,bit(gain),0,view)
+            }
+        }
+    }
+}
+private fn assign_focus(root:u64,target:u64,transferred:bool) -> unit needs { native } {
+    let before = focus_target(root);
+    if before != target {
+        if root == cell(CONTENT) {
+            save(FOCUS,target);
+            tree_focus_changed(root,before,target)
+        } else {
+            if target == 0 { member_remove(root,DETACHED_FOCUS) } else { member_set(root,DETACHED_FOCUS,target) }
+        };
+        notify_focus(before,false);
+        if !transferred { notify_focus(target,true) }
+    }
+}
+private fn accepts_focus(view:u64) -> bool needs { native } {
+    prop(view,ENABLED) != 0 && focusable(view) &&
+        (cell(TOUCH_MODE) == 0 || focus_option(view,FOCUS_TOUCHABLE)) && focus_visible(view)
+}
+fn focus_attached(parent:u64,child:u64) -> unit needs { native } {
+    let target = member_get(child,DETACHED_FOCUS,0);
+    if target != 0 {
+        member_remove(child,DETACHED_FOCUS);
+        if accepts_focus(target) { assign_focus(focus_root(parent),target,true) }
+        else { notify_focus(target,false) }
+    }
+}
+fn focus_detached(child:u64) -> unit needs { native } {
+    if within_focus(child) != 0 { assign_focus(focus_root(child),0,false) }
+}
+fn recheck_focus(ref:u64) -> unit needs { native } {
+    let root = focus_root(ref);
+    let target = focus_target(root);
+    if target != 0 && !accepts_focus(target) { assign_focus(root,0,false) }
+}
+fn current_focus() -> u64 needs { native } { cell(FOCUS) }
+fn focus_highlight(view:u64) -> bool needs { native } {
+    view == cell(FOCUS) && !focus_option(view,FOCUS_NO_HIGHLIGHT)
+}
+fn focus_touch() -> unit needs { native } {
+    touch_mode_changed(true);
+    if cell(FOCUS) != 0 && !focus_option(cell(FOCUS),FOCUS_TOUCHABLE) {
+        assign_focus(cell(CONTENT),0,false)
+    };
+    run_callbacks()
+}
+fn focus_keyboard(view:u64) -> bool needs { native } {
+    prop(view,SHOW) != 0 && prop(view,ENABLED) != 0 && prop(view,W) > 0 && prop(view,H) > 0 &&
+        focusable(view) && focus_visible(view)
+}
+fn focus_keyboard_set(view:u64) -> unit needs { native } {
+    touch_mode_changed(false);
+    if cell(CONTENT) != 0 {
+        assign_focus(cell(CONTENT),view,false);
+        run_callbacks()
+    }
+}
+
+private fn focus_previous(view:u64) -> u64 needs { native } {
+    let parent = prop(view,PARENT);
+    let first = prop(parent,FIRST);
+    if first == view { 0 } else {
+        save(FOCUS_PREVIOUS,first);
+        while cell(FOCUS_PREVIOUS) != 0 && prop(cell(FOCUS_PREVIOUS),NEXT) != view {
+            charge(1);
+            save(FOCUS_PREVIOUS,prop(cell(FOCUS_PREVIOUS),NEXT))
+        };
+        cell(FOCUS_PREVIOUS)
+    }
+}
+// mode 0 requests input focus, 1 queries hasFocusable, 2 requires explicit
+// focusability, and 3 restores a marked default. Walk the actual sibling
+// hierarchy, visiting a group before or after its children as requested.
+private fn focus_pick(root:u64,direction:u64,mode:u64) -> u64 needs { native } {
+    let reverse = (direction & 2) == 0;
+    save(FOCUS_CURSOR,if focus_visible(root) { root } else { 0 });
+    save(FOCUS_MATCH,0);
+    save(FOCUS_EXIT,0);
+    while cell(FOCUS_CURSOR) != 0 {
+        charge(1);
+        let view = cell(FOCUS_CURSOR);
+        let exit = cell(FOCUS_EXIT) != 0;
+        let policy = child_policy(view);
+        let visible = prop(view,VISIBILITY) == 0;
+        if visible && (policy == CHILDREN_FIRST) == exit && prop(view,ENABLED) != 0 && focusable(view) &&
+            (mode != 2 || focus_policy(view) != FOCUS_AUTO) &&
+            (mode != 3 || focus_option(view,FOCUS_DEFAULT)) &&
+            (mode == 1 || mode == 2 || cell(TOUCH_MODE) == 0 || focus_option(view,FOCUS_TOUCHABLE)) {
+            save(FOCUS_MATCH,view); break
+        };
+        if !exit {
+            let child = if !visible || policy == CHILDREN_BLOCKED { 0 } else {
+                prop(view,if reverse { LAST } else { FIRST })
+            };
+            if child == 0 { save(FOCUS_EXIT,1) } else { save(FOCUS_CURSOR,child) }
+        } else {
+            if view == root { break };
+            let next = if reverse { focus_previous(view) } else { prop(view,NEXT) };
+            if next == 0 { save(FOCUS_CURSOR,prop(view,PARENT)) } else {
+                save(FOCUS_EXIT,0); save(FOCUS_CURSOR,next)
+            }
+        }
+    };
+    cell(FOCUS_MATCH)
+}
+private fn ask_focus(ref:u64,direction:u64,restore:bool) -> u64 needs { native } {
+    let marked = if restore { focus_pick(ref,direction,3) } else { 0 };
+    let view = if marked != 0 { marked } else { focus_pick(ref,direction,0) };
+    if view != 0 { assign_focus(focus_root(ref),view,false) };
+    bit(view != 0)
+}
+private fn group_focus(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"getFocusedChild","()Landroid/view/View;") { focus_branch(ref,within_focus(ref)) } else {
+    if api(m,"getDescendantFocusability","()I") { child_policy(ref) } else {
+    if api(m,"setDescendantFocusability","(I)V") {
+        let policy = arg(1);
+        if policy != CHILDREN_FIRST && policy != CHILDREN_AFTER && policy != CHILDREN_BLOCKED {
+            illegal_argument("Invalid Android descendant focusability")
+        } else { member_set(ref,FOCUS_DESCENDANTS,policy); recheck_focus(ref); 0 }
+    } else { UNSET }}}
+}
+private fn focus_settings(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"setFocusable","(Z)V") || api(m,"setFocusable","(I)V") {
+        let value = arg(1) & 17;
+        member_set(ref,FOCUS_POLICY,if (value & FOCUS_AUTO) != 0 { FOCUS_AUTO } else { value });
+        if value != 1 { set_focus_option(ref,FOCUS_TOUCHABLE,false) };
+        recheck_focus(ref); 0
+    } else {
+    if api(m,"setFocusableInTouchMode","(Z)V") {
+        let touch = arg(1) != 0;
+        set_focus_option(ref,FOCUS_TOUCHABLE,touch);
+        if touch { member_set(ref,FOCUS_POLICY,1) };
+        recheck_focus(ref); 0
+    } else {
+    if api(m,"getFocusable","()I") { focus_policy(ref) } else {
+    if api(m,"isFocusable","()Z") { bit(focusable(ref)) } else {
+    if api(m,"isFocusableInTouchMode","()Z") { bit(focus_option(ref,FOCUS_TOUCHABLE)) } else {
+    if api(m,"setDefaultFocusHighlightEnabled","(Z)V") { set_focus_option(ref,FOCUS_NO_HIGHLIGHT,arg(1) == 0); 0 } else {
+    if api(m,"getDefaultFocusHighlightEnabled","()Z") { bit(!focus_option(ref,FOCUS_NO_HIGHLIGHT)) } else {
+    if api(m,"isFocusedByDefault","()Z") { bit(focus_option(ref,FOCUS_DEFAULT)) } else {
+    if api(m,"setFocusedByDefault","(Z)V") { set_focus_option(ref,FOCUS_DEFAULT,arg(1) != 0); 0 } else {
+    if api(m,"getRevealOnFocusHint","()Z") { bit(!focus_option(ref,FOCUS_NO_REVEAL)) } else {
+    if api(m,"setRevealOnFocusHint","(Z)V") { set_focus_option(ref,FOCUS_NO_REVEAL,arg(1) == 0); 0 } else {
+    if api(m,"getOnFocusChangeListener","()Landroid/view/View$OnFocusChangeListener;") { member_get(ref,FOCUS_LISTENER,0) } else {
+    if api(m,"setOnFocusChangeListener","(Landroid/view/View$OnFocusChangeListener;)V") {
+        member_set(ref,FOCUS_LISTENER,arg(1)); 0
+    } else { if group_type(kind_of(ref)) { group_focus(m,ref) } else { UNSET } }
+    }}}}}}}}}}}}
+}
+private fn focus_dispatch(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"isFocused","()Z") { bit(focus_target(focus_root(ref)) == ref) } else {
+    if api(m,"hasFocus","()Z") { bit(within_focus(ref) != 0) } else {
+    if api(m,"hasFocusable","()Z") { bit(focus_pick(ref,2,1) != 0) } else {
+    if api(m,"hasExplicitFocusable","()Z") { bit(focus_pick(ref,2,2) != 0) } else {
+    if api(m,"findFocus","()Landroid/view/View;") { within_focus(ref) } else {
+    if api(m,"getFocusedRect","(Landroid/graphics/Rect;)V") {
+        if arg(1) == 0 { null_pointer() } else { set_edges(arg(1),0,0,prop(ref,W),prop(ref,H)); 0 }
+    } else {
+    if api(m,"hasWindowFocus","()Z") {
+        bit(attached(ref) && cell(PAUSED) == 0 && cell(FINISHED) == 0 && focus_root(ref) == cell(CONTENT) &&
+            member_get(cell(CONTENT),HAS_WINDOW_FOCUS,0) != 0)
+    } else {
+    if api(m,"isInTouchMode","()Z") { cell(TOUCH_MODE) } else {
+    if api(m,"requestFocus","()Z") { ask_focus(ref,130,false) } else {
+    if api(m,"requestFocus","(I)Z") || api(m,"requestFocus","(ILandroid/graphics/Rect;)Z") {
+        ask_focus(ref,arg(1),false)
+    } else {
+    if api(m,"requestFocusFromTouch","()Z") { touch_mode_changed(false); ask_focus(ref,130,false) } else {
+    if api(m,"restoreDefaultFocus","()Z") { ask_focus(ref,130,true) } else {
+    if api(m,"clearFocus","()V") { focus_detached(ref); 0 }
+    else { focus_settings(m,ref) }
+    }}}}}}}}}}}}
+}
+// A Java focus request delivers loss, then gain, before its result is
+// consumed by the caller. Each continuation owns its pending target and
+// result. A listener can re-enter focus dispatch or throw an exception.
+private fn resume_focus_listener(m:u64,job:u64) -> bool needs { native } {
+    let lost = prop(job,FIRST);
+    let gain = lost == 0;
+    let view = if gain { prop(job,LAST) } else { lost };
+    if view == 0 || gain && focus_target(focus_root(view)) != view { false } else {
+        let listener = member_get(view,FOCUS_LISTENER,0);
+        set(job,if gain { LAST } else { FIRST },0);
+        if listener == 0 { false } else {
+            save(ARGS+2,bit(gain));
+            let call = accessor_call(m,job,listener,focus_callback(listener),3,view);
+            true
+        }
+    }
+}
+fn resume_focus(f:u64,m:u64,job:u64) -> unit needs { native } {
+    if !resume_focus_listener(m,job) {
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,prop(job,ENABLED))
+    }
+}
+private fn focus_method(name:u64) -> bool needs { native } {
+    // Skip the full signature checks for the common non-focus methods.
+    let n = length(name);
+    if n < 8 || n > 32 { false } else {
+        let start = address(name);
+        let word = fold i in range(sat_sub(n,4)) with seen = false {
+            seen || unit_at(start,i) == 70
+        };
+        word || matches(name,"isInTouchMode")
+    }
+}
+fn focus_view(m:u64,ref:u64) -> u64 needs { native } {
+    if !focus_method(method_name(m)) { UNSET } else {
+        // 1 arms the call. Only allocate a job if there is a listener.
+        save(FOCUS_SINK,1);
+        let result = focus_dispatch(m,ref);
+        let job = cell(FOCUS_SINK);
+        save(FOCUS_SINK,0);
+        if job != 1 {
+            set(job,ENABLED,result);
+            let pending = resume_focus_listener(m,job);
+        };
+        result
+    }
+}

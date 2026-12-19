@@ -1,0 +1,468 @@
+// View geometry stays in signed Java layout pixels. Only rendering, input
+// and coordinate queries walk the parent path, composing each parent's
+// scroll before its child's local matrix. The receiver's own scroll applies
+// to its content, never to the location or transform of its frame.
+record ViewPoint(x:u64,y:u64,inside:bool);
+const LOCAL_MATRIX:u64 = 74;
+const VIEW_PROPERTIES:u64 = 75;
+const VIEW_TRANSFORM:u64 = 481;
+const VIEW_TRANSFORMED:u64 = 1048576;
+const VT_TX:u64 = 4;
+const VT_TY:u64 = 5;
+const VT_SX:u64 = 6;
+const VT_SY:u64 = 7;
+const VT_ROTATION:u64 = 8;
+const VT_PX:u64 = 9;
+const VT_PY:u64 = 10;
+const VT_ALPHA:u64 = 11;
+const VT_EXPLICIT:u64 = 12;
+const VT_VALID:u64 = 13;
+const VT_INVERTIBLE:u64 = 14;
+const VT_PROJECTED:u64 = 15;
+const VT_CAMERA:u64 = 16;
+const VT_ELEV:u64 = 17;
+const VT_TZ:u64 = 18;
+const VT_ACTIVE:u64 = 151900;
+const VT_CURRENT:u64 = 151901;
+const VT_COUNT:u64 = 151902;
+const VT_MATRIX:u64 = 151903;
+const VT_LEFT:u64 = 151909;
+const VT_TOP:u64 = 151910;
+const VT_RIGHT:u64 = 151911;
+const VT_BOTTOM:u64 = 151912;
+const VT_POINT_X:u64 = 151913;
+const VT_POINT_Y:u64 = 151914;
+const VT_INSIDE:u64 = 151915;
+const VT_RECTANGULAR:u64 = 151916;
+const VT_OPACITY:u64 = 151917;
+const VT_PATH:u64 = 842500;
+
+private fn default_pivot(view:u64,slot:u64) -> u64 needs { native } {
+    float_product(as_float(prop(view,if slot == VT_PX { W } else { H })),F_HALF)
+}
+private fn view_value(view:u64,slot:u64) -> u64 needs { native } {
+    let state = member_get(view,VIEW_PROPERTIES,0);
+    if (slot == VT_PX || slot == VT_PY) && (state == 0 || prop(state,VT_EXPLICIT) == 0) {
+        default_pivot(view,slot)
+    } else {
+    if state != 0 { prop(state,slot) } else {
+        if slot == VT_SX || slot == VT_SY || slot == VT_ALPHA { F_ONE } else { 0 }
+    }}
+}
+fn view_xy(view:u64,axis:u64) -> u64 needs { native } {
+    let position = as_float(local_position(view,axis));
+    if (prop(view,VIEW_FLAGS) & VIEW_TRANSFORMED) == 0 { position }
+    else { f_plus(position,view_value(view,sat_add(VT_TX,axis))) }
+}
+private fn properties(view:u64) -> u64 needs { native } {
+    let existing = member_get(view,VIEW_PROPERTIES,0);
+    if existing != 0 { existing } else {
+        let state = new_object(VIEW_TRANSFORM,WORD);
+        set(state,VT_SX,F_ONE); set(state,VT_SY,F_ONE);
+        set(state,VT_ALPHA,F_ONE);
+        set(state,VT_CAMERA,as_float(wrap_mul(cell(DPI),8)));
+        member_set(view,VIEW_PROPERTIES,state);
+        state
+    }
+}
+private fn update_transform(view:u64,state:u64) -> unit needs { native } {
+    set(state,VT_VALID,0);
+    let active = !f_zero(prop(state,VT_TX)) || !f_zero(prop(state,VT_TY)) ||
+        prop(state,VT_SX) != F_ONE || prop(state,VT_SY) != F_ONE ||
+        !f_zero(prop(state,VT_ROTATION)) || prop(state,VT_ALPHA) != F_ONE;
+    let flagged = view_flag(view,VIEW_TRANSFORMED,active);
+    if active { save(VT_ACTIVE,1) };
+    if cell(CANVAS_ACTIVE) != 0 && attached(view) { save(CANVAS_AGAIN,1) }
+}
+private fn set_view_value(view:u64,slot:u64,value:u64) -> u64 needs { native } {
+    if !f_finite(value) { illegal_argument("View transform must be finite") } else {
+        let pivot = slot == VT_PX || slot == VT_PY;
+        if pivot || !f_eq(value,view_value(view,slot)) {
+            let state = properties(view);
+            if pivot && prop(state,VT_EXPLICIT) == 0 {
+                set(state,VT_PX,default_pivot(view,VT_PX)); set(state,VT_PY,default_pivot(view,VT_PY));
+                set(state,VT_EXPLICIT,1)
+            };
+            if !f_eq(prop(state,slot),value) {
+                set(state,slot,value);
+                update_transform(view,state)
+            }
+        };
+        0
+    }
+}
+private fn compute_local(view:u64,state:u64) -> Matrix3 needs { native } {
+    let auto = prop(state,VT_EXPLICIT) == 0;
+    let x = if auto { default_pivot(view,VT_PX) } else { prop(state,VT_PX) };
+    let y = if auto { default_pivot(view,VT_PY) } else { prop(state,VT_PY) };
+    let scaling = matrix_scale(prop(state,VT_SX),prop(state,VT_SY));
+    let degrees = prop(state,VT_ROTATION);
+    let linear = if f_zero(degrees) { scaling } else { matrix_times(matrix_rotate(degrees),scaling) };
+    let m = matrix_pivot(linear,x,y);
+    matrix3(m.xx,m.xy,f_plus(m.tx,prop(state,VT_TX)),m.yx,m.yy,f_plus(m.ty,prop(state,VT_TY)),0,0,F_ONE)
+}
+// Cache the matrix and inverse until a property or implicit pivot changes.
+// Application code receives a separate Matrix so mutating that return
+// value cannot silently change the View's actual projection.
+private fn view_local(view:u64) -> Matrix3 needs { native } {
+    if (prop(view,VIEW_FLAGS) & VIEW_TRANSFORMED) == 0 { matrix_identity() } else {
+        let state = member_get(view,VIEW_PROPERTIES,0);
+        let w = prop(view,W);
+        let h = prop(view,H);
+        if prop(state,VT_VALID) == 0 || w != prop(state,W) || h != prop(state,H) {
+            if prop(state,TITLE) == 0 {
+                set(state,TITLE,new_object(ANDROID_MATRIX,WORD));
+                set(state,TAG,new_object(ANDROID_MATRIX,WORD))
+            };
+            let m = compute_local(view,state);
+            check(matrix_finite(m),"Android view transform overflow",view);
+            matrix_write(prop(state,TITLE),m);
+            set(state,VT_INVERTIBLE,matrix_invert(m,prop(state,TAG)));
+            set(state,W,w); set(state,H,h);
+            set(state,VT_VALID,1)
+        };
+        matrix_read(prop(state,TITLE))
+    }
+}
+fn transformed_view(view:u64) -> bool needs { native } {
+    if cell(VT_ACTIVE) == 0 { false } else {
+        save(VT_CURRENT,view);
+        while cell(VT_CURRENT) != 0 {
+            charge(1);
+            let current = cell(VT_CURRENT);
+            if (prop(current,VIEW_FLAGS) & VIEW_TRANSFORMED) != 0 { break };
+            save(VT_CURRENT,prop(current,PARENT))
+        };
+        cell(VT_CURRENT) != 0
+    }
+}
+// A scratch path is valid only for one synchronous projection. It is
+// never retained across guest callbacks or a heap collection.
+private fn view_path(view:u64,stop_at:u64) -> u64 needs { native } {
+    save(VT_CURRENT,view); save(VT_COUNT,0);
+    while cell(VT_CURRENT) != stop_at {
+        let node = cell(VT_CURRENT);
+        check(node != 0 && cell(VT_COUNT) < 512,"Invalid Android view transform depth",view);
+        charge(1);
+        put(VT_PATH,cell(VT_COUNT),node);
+        bump(VT_COUNT,1);
+        save(VT_CURRENT,prop(node,PARENT))
+    };
+    cell(VT_COUNT)
+}
+private fn view_origin(view:u64,axis:u64) -> u64 needs { native } {
+    let parent = prop(view,PARENT);
+    let position = local_position(view,axis);
+    as_float(if parent == 0 { position } else { wrap_sub(position,scroll_axis(parent,axis)) & WORD })
+}
+private fn view_step(view:u64) -> Matrix3 needs { native } {
+    let x = view_origin(view,0);
+    let y = view_origin(view,1);
+    if (prop(view,VIEW_FLAGS) & VIEW_TRANSFORMED) == 0 { matrix_translate(x,y) } else {
+        let local = view_local(view);
+        matrix3(local.xx,local.xy,f_plus(local.tx,x),local.yx,local.yy,f_plus(local.ty,y),0,0,F_ONE)
+    }
+}
+private fn keep_affine(m:Matrix3) -> unit needs { native } {
+    check(matrix_finite(m),"Android view transform overflow",0);
+    save(VT_MATRIX,m.xx); save(VT_MATRIX+1,m.xy); save(VT_MATRIX+2,m.tx);
+    save(VT_MATRIX+3,m.yx); save(VT_MATRIX+4,m.yy); save(VT_MATRIX+5,m.ty)
+}
+private fn affine() -> Matrix3 needs { native } {
+    matrix3(cell(VT_MATRIX),cell(VT_MATRIX+1),cell(VT_MATRIX+2),
+        cell(VT_MATRIX+3),cell(VT_MATRIX+4),cell(VT_MATRIX+5),0,0,F_ONE)
+}
+private fn panel_matrix(view:u64) -> Matrix3 needs { native } {
+    if !transformed_view(view) {
+        let area = scroll_frame(view,false);
+        matrix_translate(as_float(area.x),as_float(area.y))
+    } else {
+        let count = view_path(view,0);
+        keep_affine(matrix_identity());
+        for i in range(count) {
+            let node = from_root(count,i);
+            keep_affine(matrix_times(affine(),view_step(node)))
+        };
+        affine()
+    }
+}
+private fn transform_out(view:u64,out:u64,global:bool) -> u64 needs { native } {
+    if out == 0 { null_pointer() } else {
+        let m = panel_matrix(view);
+        let old = matrix_read(out);
+        if global { matrix_write(out,matrix_times(old,m)); 0 } else {
+        if matrix_invert(m,out) == 0 { illegal_argument("Cannot invert a singular View transform") } else {
+            matrix_write(out,matrix_times(matrix_read(out),old)); 0
+        }}
+    }
+}
+fn view_transform(m:u64,ref:u64) -> u64 needs { native } {
+    let name = method_name(m);
+    if api(m,"getMatrix","()Landroid/graphics/Matrix;") {
+        let saved = member_get(ref,LOCAL_MATRIX,0);
+        let out = if saved != 0 { saved } else {
+            let matrix = new_object(ANDROID_MATRIX,return_type(method_proto(m)));
+            member_set(ref,LOCAL_MATRIX,matrix);
+            matrix
+        };
+        matrix_write(out,view_local(ref));
+        out
+    } else {
+    if api(m,"transformMatrixToGlobal","(Landroid/graphics/Matrix;)V") ||
+        api(m,"transformMatrixToLocal","(Landroid/graphics/Matrix;)V") {
+        transform_out(ref,arg(1),matches(name,"transformMatrixToGlobal"))
+    } else {
+    if api(m,"isPivotSet","()Z") {
+        let state = member_get(ref,VIEW_PROPERTIES,0);
+        if state == 0 { 0 } else { prop(state,VT_EXPLICIT) }
+    } else {
+    if api(m,"resetPivot","()V") {
+        let state = member_get(ref,VIEW_PROPERTIES,0);
+        if state != 0 && prop(state,VT_EXPLICIT) != 0 { set(state,VT_EXPLICIT,0); update_transform(ref,state) };
+        0
+    } else {
+    if api(m,"setRotationX","(F)V") || api(m,"setRotationY","(F)V") {
+        check(f_zero(arg(1)),"Unsupported Android 3D View rotation",ref); 0
+    } else {
+    if api(m,"getRotationX","()F") || api(m,"getRotationY","()F") { 0 } else {
+    if api(m,"setCameraDistance","(F)V") {
+        if !f_finite(arg(1)) { illegal_argument("Camera distance must be finite") }
+        else { set(properties(ref),VT_CAMERA,arg(1) & 2147483647); 0 }
+    } else {
+    if api(m,"getCameraDistance","()F") {
+        let state = member_get(ref,VIEW_PROPERTIES,0);
+        if state == 0 { as_float(wrap_mul(cell(DPI),8)) } else { prop(state,VT_CAMERA) }
+    } else {
+    if api(m,"setX","(F)V") || api(m,"setY","(F)V") {
+        let axis = bit(matches(name,"setY"));
+        set_view_value(ref,sat_add(VT_TX,axis),f_minus(arg(1),as_float(local_position(ref,axis))))
+    } else {
+        let write = signature(method_proto(m),"(F)V");
+        if !write && !signature(method_proto(m),"()F") { UNSET } else {
+            let slot = if matches(name,"setTranslationX") || matches(name,"getTranslationX") { VT_TX } else {
+            if matches(name,"setTranslationY") || matches(name,"getTranslationY") { VT_TY } else {
+            if matches(name,"setScaleX") || matches(name,"getScaleX") { VT_SX } else {
+            if matches(name,"setScaleY") || matches(name,"getScaleY") { VT_SY } else {
+            if matches(name,"setRotation") || matches(name,"getRotation") { VT_ROTATION } else {
+            if matches(name,"setPivotX") || matches(name,"getPivotX") { VT_PX } else {
+            if matches(name,"setPivotY") || matches(name,"getPivotY") { VT_PY } else {
+            if matches(name,"setAlpha") || matches(name,"getAlpha") { VT_ALPHA } else {
+            if matches(name,"setElevation") || matches(name,"getElevation") || matches(name,"setZ") || matches(name,"getZ") { VT_ELEV } else {
+            if matches(name,"setTranslationZ") || matches(name,"getTranslationZ") { VT_TZ } else { 0 }
+            }}}}}}}}};
+            if slot == 0 { UNSET } else { if write { set_view_value(ref,slot,arg(1)) } else { view_value(ref,slot) } }
+        }
+    }}}}}}}}}
+}
+
+// Clipping and hit testing use the same per-ancestor viewport. The
+// rectangular SDK queries can only describe an axis-aligned bound. Touch
+// points and the Canvas retain the exact transformed clip at every step.
+fn view_padded(view:u64) -> bool needs { native } {
+    (prop(view,VIEW_FLAGS) & 4) == 0 && (prop(view,PAD_L) | prop(view,PAD_L+1) |
+        prop(view,PAD_R) | prop(view,PAD_R+1)) != 0
+}
+private fn view_bounds(view:u64,padded:bool) -> BoundsF needs { native } {
+    let w = prop(view,W);
+    let h = prop(view,H);
+    if !padded { BoundsF(0,0,as_float(w),as_float(h)) } else {
+        BoundsF(as_float(prop(view,PAD_L)),as_float(prop(view,PAD_L+1)),
+            as_float(sat_sub(w,prop(view,PAD_R))),as_float(sat_sub(h,prop(view,PAD_R+1))))
+    }
+}
+private fn clips_view(node:u64,target:u64,padded:bool) -> bool needs { native } {
+    node == target || padded || (prop(node,VIEW_FLAGS) & 2) == 0
+}
+private fn from_root(count:u64,i:u64) -> u64 needs { native } {
+    get(VT_PATH,sat_sub(count,sat_add(i,1)))
+}
+fn project_view(view:u64) -> ScrollFrame needs { native } {
+    let count = view_path(view,0);
+    keep_affine(matrix_identity());
+    save(VT_LEFT,0); save(VT_TOP,0);
+    save(VT_RECTANGULAR,view); save(VT_OPACITY,F_ONE);
+    save(VT_RIGHT,as_float(cell(WIDTH))); save(VT_BOTTOM,as_float(cell(HEIGHT)));
+    for i in range(count) {
+        let node = from_root(count,i);
+        let frame = matrix_times(affine(),view_step(node));
+        keep_affine(frame);
+        if (prop(node,VIEW_FLAGS) & VIEW_TRANSFORMED) != 0 {
+            let state = member_get(node,VIEW_PROPERTIES,0);
+            if !matrix_diagonal(frame) { save(VT_RECTANGULAR,0) };
+            if prop(state,VT_INVERTIBLE) == 0 {
+                save(VT_RECTANGULAR,0); save(VT_RIGHT,0); save(VT_BOTTOM,0)
+            };
+            let alpha = f_max(0,f_min(F_ONE,prop(state,VT_ALPHA)));
+            save(VT_OPACITY,float_product(cell(VT_OPACITY),alpha))
+        };
+        let padded = node != view && view_padded(node);
+        if clips_view(node,view,padded) {
+            let box = view_bounds(node,padded);
+            if rectf_empty(box) {
+                save(VT_RIGHT,0); save(VT_BOTTOM,0)
+            } else {
+                let bounds = matrix_bounds(frame,box);
+                save(VT_LEFT,f_max(cell(VT_LEFT),bounds.left));
+                save(VT_TOP,f_max(cell(VT_TOP),bounds.top));
+                save(VT_RIGHT,f_min(cell(VT_RIGHT),bounds.right));
+                save(VT_BOTTOM,f_min(cell(VT_BOTTOM),bounds.bottom))
+            }
+        }
+    };
+    let m = affine();
+    // An empty fractional intersection must remain empty even after the
+    // outward integer rounding used by getGlobalVisibleRect.
+    if !f_lt(cell(VT_LEFT),cell(VT_RIGHT)) || !f_lt(cell(VT_TOP),cell(VT_BOTTOM)) {
+        save(VT_RIGHT,0); save(VT_BOTTOM,0); save(VT_RECTANGULAR,0)
+    };
+    ScrollFrame(rounded(m.tx),rounded(m.ty),
+        as_int(f32_floor_bits(cell(VT_LEFT))),as_int(f32_floor_bits(cell(VT_TOP))),
+        as_int(f32_ceil_bits(cell(VT_RIGHT))),as_int(f32_ceil_bits(cell(VT_BOTTOM))),true,true)
+}
+fn projected_hit_rect(view:u64,out:u64) -> u64 needs { native } {
+    let b = matrix_bounds(view_local(view),view_bounds(view,false));
+    let x = local_position(view,0);
+    let y = local_position(view,1);
+    set_edges(out,wrap_add(x,as_int(b.left)) & WORD,wrap_add(y,as_int(b.top)) & WORD,
+        wrap_add(x,as_int(b.right)) & WORD,wrap_add(y,as_int(b.bottom)) & WORD);
+    0
+}
+fn view_center(view:u64) -> MatrixPoint needs { native } {
+    matrix_point(panel_matrix(view),default_pivot(view,VT_PX),default_pivot(view,VT_PY))
+}
+fn inverse_step(view:u64) -> Matrix3 needs { native } {
+    let move = matrix_translate(view_origin(view,0) ^ SIGN,view_origin(view,1) ^ SIGN);
+    if (prop(view,VIEW_FLAGS) & VIEW_TRANSFORMED) == 0 { move } else {
+        matrix_times(inverse_local(view),move)
+    }
+}
+private fn inverse_local(view:u64) -> Matrix3 needs { native } {
+    let cached = view_local(view);
+    let state = member_get(view,VIEW_PROPERTIES,0);
+    if prop(state,VT_INVERTIBLE) == 0 {
+        save(VT_INSIDE,0);
+        matrix_scale(0,0)
+    } else { matrix_read(prop(state,TAG)) }
+}
+// For nested zoom, pan and reflection all viewport intersections remain
+// rectangular. Convert the exact (unrounded) screen clip back to local
+// coordinates once. Keep local canvas clips independent of integer API
+// rounding, especially for subpixel scrolling and animated translations.
+private fn flat_clip(view:u64,m:Matrix3) -> BoundsF needs { native } {
+    let x1 = float_ratio(f_minus(cell(VT_LEFT),m.tx),m.xx);
+    let y1 = float_ratio(f_minus(cell(VT_TOP),m.ty),m.yy);
+    let x2 = float_ratio(f_minus(cell(VT_RIGHT),m.tx),m.xx);
+    let y2 = float_ratio(f_minus(cell(VT_BOTTOM),m.ty),m.yy);
+    BoundsF(f_max(0,f_min(x1,x2)),f_max(0,f_min(y1,y2)),
+        f_min(as_float(prop(view,W)),f_max(x1,x2)),f_min(as_float(prop(view,H)),f_max(y1,y2)))
+}
+fn local_clip(view:u64,area:ScrollFrame) -> BoundsF needs { native } {
+    if !area.projected {
+        BoundsF(as_float(wrap_sub(area.left,area.x) & WORD),as_float(wrap_sub(area.top,area.y) & WORD),
+            as_float(wrap_sub(area.right,area.x) & WORD),as_float(wrap_sub(area.bottom,area.y) & WORD))
+    } else {
+    if cell(VT_RECTANGULAR) == view { flat_clip(view,affine()) } else {
+        let count = view_path(view,0);
+        keep_affine(matrix_identity());
+        for i in range(count) {
+            keep_affine(matrix_times(inverse_step(from_root(count,i)),affine()))
+        };
+        let bounds = matrix_bounds(affine(),BoundsF(as_float(area.left),as_float(area.top),
+            as_float(area.right),as_float(area.bottom)));
+        BoundsF(f_max(0,bounds.left),f_max(0,bounds.top),
+            f_min(as_float(prop(view,W)),bounds.right),f_min(as_float(prop(view,H)),bounds.bottom))
+    }}
+}
+fn projected_visible(view:u64,area:ScrollFrame,out:u64,offset:u64,local:bool) -> u64 needs { native } {
+    let x = scroll_axis(view,0);
+    let y = scroll_axis(view,1);
+    if offset != 0 {
+        let p = matrix_point(panel_matrix(view),as_float(x) ^ SIGN,as_float(y) ^ SIGN);
+        set(offset,X,rounded(p.x)); set(offset,Y,rounded(p.y))
+    };
+    if !scroll_visible(area) { 0 } else {
+        if local {
+            let b = local_clip(view,area);
+            set_edges(out,wrap_add(rounded(b.left),x) & WORD,wrap_add(rounded(b.top),y) & WORD,
+                wrap_add(rounded(b.right),x) & WORD,wrap_add(rounded(b.bottom),y) & WORD)
+        } else { set_edges(out,area.left,area.top,area.right,area.bottom) };
+        1
+    }
+}
+
+// Do not stop on an out-of-bounds point. A captured target still needs
+// accurate local coordinates for moves, up and cancellation after a drag.
+fn view_point(view:u64,x:u64,y:u64) -> ViewPoint needs { native } {
+    if !transformed_view(view) {
+        let area = scroll_frame(view,false);
+        ViewPoint(as_float(wrap_sub(x,area.x) & WORD),as_float(wrap_sub(y,area.y) & WORD),
+            !less(x,area.left) && less(x,area.right) && !less(y,area.top) && less(y,area.bottom))
+    } else {
+        let count = view_path(view,0);
+        save(VT_POINT_X,as_float(x)); save(VT_POINT_Y,as_float(y)); save(VT_INSIDE,1);
+        for i in range(count) {
+            let node = from_root(count,i);
+            let u = f_minus(cell(VT_POINT_X),view_origin(node,0));
+            let v = f_minus(cell(VT_POINT_Y),view_origin(node,1));
+            let pt = if (prop(node,VIEW_FLAGS) & VIEW_TRANSFORMED) == 0 { MatrixPoint(u,v) }
+                else { matrix_point(inverse_local(node),u,v) };
+            save(VT_POINT_X,pt.x); save(VT_POINT_Y,pt.y);
+            let padded = node != view && view_padded(node);
+            if clips_view(node,view,padded) {
+                let b = view_bounds(node,padded);
+                if f_lt(pt.x,b.left) || f_lt(pt.y,b.top) || !f_lt(pt.x,b.right) || !f_lt(pt.y,b.bottom) {
+                    save(VT_INSIDE,0)
+                }
+            }
+        };
+        ViewPoint(cell(VT_POINT_X),cell(VT_POINT_Y),cell(VT_INSIDE) != 0)
+    }
+}
+
+// Panel-only transform scopes, shared by stock widgets and guest Canvas.
+// A caller of super.dispatchDraw already has its own transform active.
+// Descendants start below that anchor so they inherit its live Java
+// Canvas state without applying its translation, scale or alpha twice.
+private fn projection_anchor() -> u64 needs { native } {
+    let count = cell(DRAW_COUNT);
+    if count == 0 { 0 } else {
+        let at = sat_add(DRAW_FRAMES,wrap_mul(sat_sub(count,1),4));
+        if prop(get(at,1),VT_PROJECTED) != 0 { cell(at) } else { 0 }
+    }
+}
+private fn emit_projection(code:u64) -> unit needs { native } {
+    check(cell(CANVAS_COUNT) < DRAW_LIMIT,"Android Canvas command limit exceeded",code);
+    bump(CANVAS_COUNT,1); charge(12);
+    queue_canvas(code,0,0)
+}
+private fn projection_packet(m:Matrix3,alpha:u64,flags:u64,b:BoundsF) -> unit needs { native } {
+    canvas_pair(0,m.xx,m.yx); canvas_pair(1,m.xy,m.yy);
+    canvas_pair(2,m.tx,m.ty); canvas_pair(3,alpha,flags);
+    canvas_pair(4,b.left,b.top); canvas_pair(5,b.right,b.bottom);
+    emit_projection(25)
+}
+private fn project_chain(view:u64,anchor:u64) -> unit needs { native } {
+    let count = view_path(view,anchor);
+    let extra = anchor != 0 && view_padded(anchor);
+    if extra { projection_packet(matrix_identity(),F_ONE,5,view_bounds(anchor,true)) };
+    for i in range(count) {
+        let node = from_root(count,i);
+        let padded = node != view && view_padded(node);
+        let clip = clips_view(node,view,padded);
+        let flags = bit(i == 0 && !extra) | (bit(node == view)*2) | (bit(clip)*4);
+        let alpha = if (prop(node,VIEW_FLAGS) & VIEW_TRANSFORMED) == 0 { F_ONE }
+            else { f_max(0,f_min(F_ONE,view_value(node,VT_ALPHA))) };
+        projection_packet(view_step(node),alpha,flags,view_bounds(node,padded))
+    }
+}
+// Called directly after scroll_frame, before any guest callbacks. Borrow
+// that frame's projection to send a single packet for an axis-aligned
+// chain. Rotations and suspended Canvas scopes retain their actual clips.
+fn begin_view_transform(view:u64) -> unit needs { native } {
+    let anchor = projection_anchor();
+    if anchor == 0 && cell(VT_RECTANGULAR) == view {
+        let m = affine();
+        projection_packet(m,cell(VT_OPACITY),7,flat_clip(view,m))
+    } else { project_chain(view,anchor) }
+}
+fn end_view_transform() -> unit needs { native } { emit_projection(26) }

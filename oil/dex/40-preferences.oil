@@ -1,0 +1,282 @@
+// The Activity and Application see the same named stores. Editor objects
+// never enter a snapshot. Between collections use the collector's 1 MiB
+// scratch, not the DEX image or a new per-guest Wasm memory.
+//
+// Version 1 is a sequence of little-endian words. A file has a name and
+// entry count. Each entry has a key, a stable type tag and either a raw
+// primitive word, a string or a set of strings. Java UTF-16 units are
+// length-prefixed and zero-padded to a full word. No guest reference,
+// uncommitted value or unused scratch byte is exposed to the host.
+const PREF_VERSION:u64 = 1;
+// Version 2 appends a per-package file tree after the unchanged stores.
+// No data is added until the guest first mutates a file or directory.
+const PREF_WITH_FILES:u64 = 2;
+const PREF_INT:u64 = 1;
+const PREF_LONG:u64 = 2;
+const PREF_FLOAT:u64 = 3;
+const PREF_BOOL:u64 = 4;
+const PREF_TEXT:u64 = 5;
+const PREF_SET:u64 = 6;
+const PREF_NULL:u64 = 65536;
+
+// Outside the callback records [18800,19824) and below CLASSES.
+const PREF_ENABLED:u64 = 19824;
+const PREF_CURSOR:u64 = 19825;
+const PREF_END:u64 = 19826;
+const PREF_FILE:u64 = 19827;
+const PREF_ITEM:u64 = 19828;
+extern fn save_preferences(size:u64) -> bool needs { native };
+
+export fn preference_start() -> u64 { SHADOW*8 }
+export fn preference_limit() -> u64 { BOUNDARIES - SHADOW*8 }
+
+private fn string_set(source:u64) -> u64 needs { native } {
+    let items = collection_source(source);
+    check(kind_of(items) == SET,"Invalid preference string set",0);
+    let ref = new_object(SET,WORD);
+    for i in range(prop(items,ARRAY_LENGTH)) {
+        let item = list_value(items,i);
+        check(item == 0 || kind_of(item) == JAVA_STRING,"Expected string set values",0);
+        append_item(ref,item)
+    };
+    ref
+}
+fn copy_preference(value:u64) -> u64 needs { native } {
+    if kind_of(value) == SET { string_set(value) } else { value }
+}
+fn preference_map(store:u64) -> u64 needs { native } {
+    let map = new_object(MAP,WORD);
+    save(PREF_ITEM,prop(store,MEMBERS));
+    while cell(PREF_ITEM) != 0 {
+        let node = cell(PREF_ITEM);
+        member_set(map,get(node,1),copy_preference(get(node,2)));
+        set(map,ARRAY_LENGTH,sat_add(prop(map,ARRAY_LENGTH),1));
+        save(PREF_ITEM,cell(node))
+    };
+    map
+}
+
+private fn output_words(n:u64) -> u64 needs { native } {
+    let start = cell(PREF_CURSOR);
+    let end = sat_add(start,n);
+    save(PREF_CURSOR,end);
+    if end > BOUNDARIES/8 { 0 } else { charge(n); start }
+}
+private fn output_number(n:u64) -> unit needs { native } {
+    let slot = output_words(1);
+    if slot != 0 { save(slot,n) }
+}
+private fn output_text(ref:u64) -> unit needs { native } {
+    if ref == 0 { output_number(PREF_NULL) } else {
+        let count = length(ref);
+        output_number(count);
+        let words = sat_add(count,3)/4;
+        let dest = output_words(words);
+        if dest != 0 && words != 0 {
+            save(sat_sub(sat_add(dest,words),1),0);
+            let copied = packed_copy(wrap_mul(dest,8),address(ref),wrap_mul(count,2));
+        }
+    }
+}
+private fn preference_tag(kind:u64) -> u64 {
+    if kind == INTEGER { PREF_INT } else { if kind == LONG { PREF_LONG } else {
+    if kind == FLOAT { PREF_FLOAT } else { if kind == BOOLEAN { PREF_BOOL } else {
+    if kind == JAVA_STRING { PREF_TEXT } else { if kind == SET { PREF_SET } else { 0 } }
+    }}}}
+}
+private fn output_value(ref:u64) -> unit needs { native } {
+    let tag = preference_tag(kind_of(ref));
+    check(tag != 0,"Invalid Android preference type",0);
+    output_number(tag);
+    if tag == PREF_TEXT { output_text(ref) } else {
+        if tag == PREF_SET {
+            let count = prop(ref,ARRAY_LENGTH);
+            output_number(count);
+            for i in range(count) { output_text(list_value(ref,i)) }
+        } else { output_number(prop(ref,TITLE)) }
+    }
+}
+private fn output_store(store:u64) -> unit needs { native } {
+    let count = output_words(1);
+    if count != 0 {
+        save(count,0);
+        save(PREF_ITEM,prop(store,MEMBERS));
+        while cell(PREF_ITEM) != 0 && cell(PREF_CURSOR) <= BOUNDARIES/8 {
+            let node = cell(PREF_ITEM);
+            output_text(get(node,1));
+            output_value(get(node,2));
+            bump(count,1);
+            save(PREF_ITEM,cell(node))
+        }
+    }
+}
+// A preorder walk encodes parent ordinals, never guest pointers or
+// absolute paths. Padding is cleared even after a truncate or collection.
+private fn output_files() -> unit needs { native } {
+    let root = cell(FILE_ROOT);
+    output_text(cell(PACKAGE_NAME));
+    output_number(prop(root,FS_FLAGS));
+    output_number(prop(root,FS_TIME));
+    output_number(prop(root,FS_COUNT));
+    save(FS_ORD,0);
+    save(FS_NODE,prop(root,FIRST));
+    while cell(FS_NODE) != 0 && cell(PREF_CURSOR) <= BOUNDARIES/8 {
+        charge(1);
+        let node = cell(FS_NODE);
+        bump(FS_ORD,1);
+        set(node,FS_NUMBER,cell(FS_ORD));
+        output_number(prop(prop(node,PARENT),FS_NUMBER));
+        output_text(prop(node,TITLE));
+        output_number(prop(node,FS_FLAGS));
+        output_number(prop(node,FS_TIME));
+        let size = prop(node,ARRAY_LENGTH);
+        output_number(size);
+        let words = sat_add(size,7)/8;
+        let dest = output_words(words);
+        if dest != 0 && size != 0 {
+            save(sat_sub(sat_add(dest,words),1),0);
+            let copied = packed_copy(wrap_mul(dest,8),file_data(node),size);
+        };
+        if prop(node,FIRST) != 0 { save(FS_NODE,prop(node,FIRST)) } else {
+            while cell(FS_NODE) != root && prop(cell(FS_NODE),NEXT) == 0 {
+                charge(1);
+                save(FS_NODE,prop(cell(FS_NODE),PARENT))
+            };
+            save(FS_NODE,prop(cell(FS_NODE),NEXT))
+        }
+    }
+}
+fn commit_preferences(changed:bool) -> u64 needs { native } {
+    if !changed || cell(PREF_ENABLED) == 0 { 1 } else {
+        save(PREF_CURSOR,SHADOW);
+        let with_files = cell(FILE_ROOT) != 0 && prop(cell(FILE_ROOT),FS_CHANGED) != 0;
+        output_number(if with_files { PREF_WITH_FILES } else { PREF_VERSION });
+        output_number(0);
+        save(PREF_FILE,if cell(STORES) == 0 { 0 } else { prop(cell(STORES),MEMBERS) });
+        while cell(PREF_FILE) != 0 && cell(PREF_CURSOR) <= BOUNDARIES/8 {
+            charge(1);
+            let file = cell(PREF_FILE);
+            let store = get(file,2);
+            if prop(store,MEMBERS) != 0 {
+                bump(SHADOW+1,1);
+                output_text(get(file,1));
+                output_store(store)
+            };
+            save(PREF_FILE,cell(file))
+        };
+        if with_files { output_files() };
+        let bytes = wrap_mul(sat_sub(cell(PREF_CURSOR),SHADOW),8);
+        bit(save_preferences(if bytes > preference_limit() { 0 } else { bytes }))
+    }
+}
+
+private fn input_words(count:u64) -> u64 needs { native } {
+    let first = cell(PREF_CURSOR);
+    let end = sat_add(first,count);
+    check(end <= cell(PREF_END),"Truncated Android preferences",0);
+    save(PREF_CURSOR,end);
+    first
+}
+private fn input_number() -> u64 needs { native } { cell(input_words(1)) }
+private fn input_text(nullable:bool) -> u64 needs { native } {
+    let count = input_number();
+    if nullable && count == PREF_NULL { 0 } else {
+        check(count < PREF_NULL,"Invalid Android preference string",0);
+        let start = input_words(sat_add(count,3)/4);
+        let value = allocate_text(count);
+        let copied = packed_copy(address(value),wrap_mul(start,8),wrap_mul(count,2));
+        value
+    }
+}
+private fn input_value() -> u64 needs { native } {
+    let tag = input_number();
+    if tag == PREF_TEXT { input_text(false) } else {
+    if tag == PREF_SET {
+        let count = input_number();
+        check(count <= 4096,"Oversized preference set",0);
+        let items = new_object(SET,WORD);
+        for i in range(count) { append_item(items,input_text(true)) };
+        items
+    } else {
+        let type = if tag == PREF_INT { INTEGER } else { if tag == PREF_LONG { LONG } else {
+            if tag == PREF_FLOAT { FLOAT } else { if tag == PREF_BOOL { BOOLEAN } else { 0 } }
+        }};
+        let value = input_number();
+        check(type != 0 && (type == LONG || value <= WORD) && (type != BOOLEAN || value <= 1),
+            "Invalid Android preference value",0);
+        let ref = new_object(type,WORD);
+        set(ref,TITLE,value);
+        ref
+    }}
+}
+
+private fn input_files() -> unit needs { native } {
+    let package = input_text(false);
+    let mode = input_number();
+    let time = input_number();
+    let count = input_number();
+    check(equals(package,cell(PACKAGE_NAME)) && mode <= 15 && (mode & FS_DIR) != 0 &&
+        time < LONG_SIGN && count <= FS_LIMIT,"Invalid Android file root",0);
+    let root = file_tree(false);
+    set(root,FS_FLAGS,mode);
+    set(root,FS_TIME,time);
+    set(root,FS_CHANGED,1);
+    save(FS_NODE,root);
+    for i in range(count) {
+        let ordinal = input_number();
+        while prop(cell(FS_NODE),FS_NUMBER) > ordinal {
+            charge(1);
+            save(FS_NODE,prop(cell(FS_NODE),PARENT))
+        };
+        let parent = cell(FS_NODE);
+        let name = input_text(false);
+        let flags = input_number();
+        let stamp = input_number();
+        let size = input_number();
+        check(prop(parent,FS_NUMBER) == ordinal && file_mode(parent,FS_DIR) &&
+            file_component(name) && file_child(parent,name) == 0 && flags <= 15 &&
+            stamp < LONG_SIGN && size <= FS_BYTES && (size == 0 || (flags & FS_DIR) == 0),
+            "Invalid Android file entry",0);
+        let data = input_words(sat_add(size,7)/8);
+        let node = file_node(parent,name,flags);
+        check(node != 0 && resize_file(node,size),"Android file storage limit exceeded",0);
+        if size != 0 {
+            let copied = packed_copy(file_data(node),wrap_mul(data,8),size);
+        };
+        set(node,FS_TIME,stamp);
+        set(node,FS_NUMBER,sat_add(i,1));
+        save(FS_NODE,node)
+    }
+}
+
+// Restore before application creation. Only the validated bytes in scratch
+// are interpreted, and all object identities belong to this new VM.
+export fn restore_preferences(bytes:u64) -> unit needs { native } {
+    check(cell(PREF_ENABLED) == 0 && cell(STORES) == 0 && cell(ACTIVITY) == 0 &&
+        cell(PROCESS_APP) == 0 && bytes <= preference_limit() && (bytes & 7) == 0,
+        "Invalid Android preference snapshot",0);
+    save(PREF_ENABLED,1);
+    if bytes != 0 {
+        let previous = cell(WORK);
+        save(WORK,8000000);
+        save(PREF_CURSOR,SHADOW);
+        save(PREF_END,sat_add(SHADOW,bytes/8));
+        let version = input_number();
+        check(version == PREF_VERSION || version == PREF_WITH_FILES,"Unsupported Android preference format",0);
+        let files = input_number();
+        check(files < 4096,"Too many Android preference stores",0);
+        for i in range(files) {
+            let store = preferences(input_text(false));
+            let count = input_number();
+            check(count != 0 && count <= 40000 && prop(store,MEMBERS) == 0,"Invalid Android preference store",0);
+            for j in range(count) {
+                let key = input_text(true);
+                check(member_get(store,key,0) == 0,"Duplicate Android preference",0);
+                member_set(store,key,input_value())
+            }
+        };
+        if version == PREF_WITH_FILES { input_files() };
+        check(cell(PREF_CURSOR) == cell(PREF_END),"Trailing Android preference data",0);
+        save(WORK,previous)
+    }
+}

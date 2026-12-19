@@ -1,0 +1,495 @@
+// Dispatch through the virtual methods on the actual View. A listener
+// may consume before onTouchEvent. A subclass can choose whether to call
+// the base implementation, including from its own dispatchTouchEvent.
+const CANCEL_PENDING:u64 = 536;
+const INPUT_CURSOR:u64 = 151928;
+const TOUCH_CHAIN:u64 = 535;
+const VIEW_DISPATCH:u64 = 83;
+const VIEW_TOUCH:u64 = 84;
+const VIEW_INTERCEPT:u64 = 85;
+const TOUCH_BASE:u64 = 151925;
+const TOUCH_DISALLOW:u64 = 151926;
+const TOUCH_STAGE:u64 = 151927;
+const TOUCH_CUSTOM:u64 = 2097152;
+const ROUTED_GROUPS:u64 = 151929;
+const ROUTE_VIEW:u64 = 151930;
+const ROUTE_ROOT:u64 = 151931;
+const ROUTE_SKIP:u64 = 151932;
+const ROUTE_STEP:u64 = 151933;
+const ROUTE_SCAN:u64 = 151934;
+const ROUTE_WAIT:u64 = 151935;
+const ROUTE_METHOD:u64 = 151936;
+const ROUTE_ARITY:u64 = 151937;
+const ROUTE_CHILD:u64 = 90;
+const ROUTE_DISALLOW:u64 = 91;
+const ROUTE_PARENT:u64 = 92;
+const ROUTE_DIRECT_PRESS:u64 = 93;
+const INPUT_ORIGIN:u64 = MIN_H;
+const VIEW_PERFORM_CLICK:u64 = 94;
+
+// One job per affected branch. A callback can suspend in the same DEX
+// frame as its caller, including when an override calls super.dispatch.
+const INPUT_ENTER:u64 = 1;
+const INPUT_BASE:u64 = 2;
+const INPUT_INTERCEPT:u64 = 3;
+const INPUT_SEARCH:u64 = 4;
+const INPUT_CHILD:u64 = 5;
+const INPUT_LISTENER:u64 = 6;
+const INPUT_BODY:u64 = 7;
+const INPUT_RESULT:u64 = 8;
+const INPUT_CLICK:u64 = 9;
+const INPUT_PERFORM:u64 = 10;
+const INPUT_BLOCK:u64 = 11;
+
+fn init_view_input(view:u64) -> unit needs { native } {
+    let t = type_of(view);
+    if t != WORD && definition(t) != 0 {
+        let click = named_method(t,"performClick","()Z",true);
+        if click != 0 { member_set(view,VIEW_PERFORM_CLICK,click) };
+        let dispatch = named_method(t,"dispatchTouchEvent","(Landroid/view/MotionEvent;)Z",true);
+        let touch = named_method(t,"onTouchEvent","(Landroid/view/MotionEvent;)Z",true);
+        if dispatch != 0 || touch != 0 {
+            let active = view_flag(view,TOUCH_CUSTOM,true);
+            if dispatch != 0 { member_set(view,VIEW_DISPATCH,dispatch) };
+            if touch != 0 { member_set(view,VIEW_TOUCH,touch) }
+        };
+        if group_type(kind_of(view)) {
+            let intercept = named_method(t,"onInterceptTouchEvent","(Landroid/view/MotionEvent;)Z",true);
+            if intercept != 0 { member_set(view,VIEW_INTERCEPT,intercept) };
+            if intercept != 0 || dispatch != 0 {
+                save(ROUTED_GROUPS,1);
+                let active = view_flag(view,TOUCH_CUSTOM,true);
+                member_set(view,ROUTE_PARENT,1)
+            }
+        }
+    }
+}
+fn custom_touch(view:u64) -> bool needs { native } {
+    (prop(view,VIEW_FLAGS) & TOUCH_CUSTOM) != 0
+}
+// For a plain tree the cached reverse paint order still selects the
+// target. If a group owns dispatch, enter at the outermost such group
+// and let the guest choose whether to visit the subtree at all.
+fn motion_root(view:u64) -> u64 needs { native } {
+    if cell(ROUTED_GROUPS) == 0 { view } else {
+        save(ROUTE_VIEW,prop(view,PARENT)); save(ROUTE_ROOT,view);
+        while cell(ROUTE_VIEW) != 0 {
+            charge(1);
+            let parent = cell(ROUTE_VIEW);
+            if custom_touch(parent) && member_get(parent,ROUTE_PARENT,0) != 0 { save(ROUTE_ROOT,parent) };
+            save(ROUTE_VIEW,prop(parent,PARENT))
+        };
+        cell(ROUTE_ROOT)
+    }
+}
+fn clear_motion_route(view:u64) -> unit needs { native } {
+    if view != 0 && cell(ROUTED_GROUPS) != 0 {
+        save(ROUTE_VIEW,view);
+        while cell(ROUTE_VIEW) != 0 {
+            charge(1);
+            let parent = cell(ROUTE_VIEW);
+            if group_type(kind_of(parent)) {
+                if member_get(parent,ROUTE_CHILD,0) != 0 { member_set(parent,ROUTE_CHILD,0) };
+                if member_get(parent,ROUTE_DISALLOW,0) != 0 { member_set(parent,ROUTE_DISALLOW,0) }
+            };
+            save(ROUTE_VIEW,prop(parent,PARENT))
+        }
+    }
+}
+private fn disallow_intercept(m:u64,view:u64,disallow:u64) -> u64 needs { native } {
+    save(TOUCH_DISALLOW,view);
+    while cell(TOUCH_DISALLOW) != 0 {
+        charge(1);
+        let current = cell(TOUCH_DISALLOW);
+        if member_get(current,ROUTE_DISALLOW,0) == disallow { break };
+        member_set(current,ROUTE_DISALLOW,disallow);
+        let parent = prop(current,PARENT);
+        let method = if parent == 0 { 0 } else {
+            named_method(type_of(parent),"requestDisallowInterceptTouchEvent","(Z)V",true)
+        };
+        if method != 0 {
+            let job = new_object(TOUCH_CHAIN,WORD);
+            set(job,IDENTIFIER,INPUT_BLOCK);
+            let called = accessor_call(m,job,parent,method,2,disallow);
+            break
+        };
+        save(TOUCH_DISALLOW,parent)
+    };
+    0
+}
+
+// Copy before offsetting, so a child modifying its event cannot change
+// its siblings' or parent's coordinates. A single inverse step includes
+// both the parent's scroll and the child's complete affine transform.
+private fn local_event(view:u64,source:u64,cancel:bool,hit:bool) -> u64 needs { native } {
+    let inverse = inverse_step(view);
+    let p = matrix_point(inverse,prop(source,MOTION_X),prop(source,MOTION_Y));
+    if hit && (f_lt(p.x,0) || f_lt(p.y,0) || !f_lt(p.x,as_float(prop(view,W))) ||
+        !f_lt(p.y,as_float(prop(view,H))) || f_zero(inverse.xx) && f_zero(inverse.xy)) { 0 } else {
+        let event = motion_copy(source);
+        set(event,INPUT_ORIGIN,prop(source,INPUT_ORIGIN));
+        if cancel { set(event,IDENTIFIER,3) };
+        set(event,MOTION_X,p.x); set(event,MOTION_Y,p.y);
+        set(event,X,rounded(p.x)); set(event,Y,rounded(p.y));
+        let end = fold i in range(prop(event,ME_COUNT)) with point = prop(event,TAG) {
+            let mapped = matrix_point(inverse,prop(point,MOTION_X),prop(point,MOTION_Y));
+            set(point,MOTION_X,mapped.x); set(point,MOTION_Y,mapped.y);
+            prop(point,NEXT)
+        };
+        event
+    }
+}
+private fn motion_step(parent:u64,view:u64,event:u64,stage:u64) -> u64 needs { native } {
+    let job = new_object(TOUCH_CHAIN,WORD);
+    set(job,PARENT,parent); set(job,TAG,view); set(job,TITLE,event); set(job,IDENTIFIER,stage);
+    job
+}
+private fn next_motion(job:u64,stage:u64) -> u64 needs { native } {
+    set(job,IDENTIFIER,stage);
+    job
+}
+private fn motion_return(job:u64,result:u64) -> u64 needs { native } {
+    let parent = prop(job,PARENT);
+    if parent == 0 { result } else {
+        set(parent,ENABLED,result);
+        parent
+    }
+}
+// WORD identifies the host boundary only. Once inside a Java callback
+// all further calls suspend via the interpreter's regular continuation.
+private fn motion_callback(m:u64,job:u64,stage:u64,receiver:u64,method:u64,listener:bool) -> u64 needs { native } {
+    let event = prop(job,TITLE);
+    let count = if listener { 3 } else { 2 };
+    let first = if listener || stage == INPUT_CLICK { prop(job,TAG) } else { event };
+    set(job,IDENTIFIER,stage);
+    if listener { save(ARGS+2,event) };
+    if m != WORD {
+        let called = accessor_call(m,job,receiver,method,count,first);
+        UNSET
+    } else {
+        save(ARGS,receiver); save(ARGS+1,first);
+        save(ROUTE_WAIT,job); save(ROUTE_METHOD,sat_sub(method,1)); save(ROUTE_ARITY,count);
+        UNSET
+    }
+}
+
+// A listener can synthesize an unrelated dispatch while the physical
+// stream is live. Tag only its original event and the child projections.
+private fn browser_motion(event:u64) -> bool needs { native } {
+    cell(TOUCH_STAGE) != 0 && prop(event,INPUT_ORIGIN) == cell(TOUCH_STAGE)
+}
+private fn physical_press(view:u64,action:u64) -> bool needs { native } {
+    let clickable = prop(view,CLICKABLE) != 0 || long_enabled(view);
+    save(TOUCH_BASE,view);
+    if action == 0 && prop(view,ENABLED) != 0 && clickable && cell(TOUCH_TARGET) == view {
+        save(PRESSED,view);
+        if long_enabled(view) { save(HOLD_AT,sat_add(cell(DOWN_TIME),HOLD_MS)) }
+    };
+    clickable
+}
+// The base View owns a press only when the override or passive listener
+// actually reaches it. Java-created MotionEvents use an independent
+// per-view press and never arm or cancel the browser's physical contact.
+private fn base_touch(m:u64,job:u64,view:u64,event:u64) -> u64 needs { native } {
+    if event == 0 { null_pointer() } else {
+        let action = prop(event,IDENTIFIER) & 255;
+        if browser_motion(event) { bit(physical_press(view,action)) } else {
+            let clickable = prop(view,CLICKABLE) != 0 || long_enabled(view);
+            let enabled = prop(view,ENABLED) != 0;
+            let pressed = member_get(view,ROUTE_DIRECT_PRESS,0) != 0;
+            let inside = !negative(prop(event,X)) && !negative(prop(event,Y)) &&
+                prop(event,X) < prop(view,W) && prop(event,Y) < prop(view,H);
+            if action == 0 && enabled && clickable { member_set(view,ROUTE_DIRECT_PRESS,1) }
+            else { if pressed && (action == 1 || action == 3 || action == 2 && !inside) {
+                member_set(view,ROUTE_DIRECT_PRESS,0)
+            }};
+            if action == 1 && pressed && enabled && clickable {
+                let click = member_get(view,VIEW_PERFORM_CLICK,0);
+                if click != 0 {
+                    let step = if job == 0 { motion_step(0,view,event,INPUT_PERFORM) } else { job };
+                    set(step,IDENTIFIER,INPUT_PERFORM);
+                    let started = invoke_accessor(m,step,view,click);
+                    UNSET
+                } else {
+                    if checkable(kind_of(view)) { change_checked(view,prop(view,CHECKED) == 0) };
+                    let listener = prop(view,CLICK);
+                    if listener != 0 {
+                        let step = if job == 0 { motion_step(0,view,event,INPUT_CLICK) } else { job };
+                        let id = named_method(type_of(listener),"onClick","(Landroid/view/View;)V",true);
+                        motion_callback(m,step,INPUT_CLICK,listener,id,false)
+                    } else {
+                        if cell(PENDING_CHANGE) != 0 {
+                            // CompoundButton may have only a checked-state
+                            // listener. Its void return must not hide true.
+                            let step = if job == 0 { motion_step(0,view,event,INPUT_CLICK) } else { job };
+                            set(step,IDENTIFIER,INPUT_CLICK);
+                            put(frame(),PC,wrap_mul(sat_add(m,1),STRING) | step);
+                            UNSET
+                        } else { 1 }
+                    }
+                }
+            } else { bit(clickable) }
+        }
+    }
+}
+// Snapshot only eligible children on DOWN. Reverse their links so the
+// frontmost one gets first refusal. A callback may remove a later child,
+// so always check its parent again immediately before dispatch.
+private fn hit_children(job:u64,view:u64,event:u64) -> u64 needs { native } {
+    save(ROUTE_SCAN,prop(view,FIRST));
+    while cell(ROUTE_SCAN) != 0 {
+        charge(1);
+        let child = cell(ROUTE_SCAN);
+        if prop(child,VISIBILITY) == 0 && (prop(child,FIRST) != 0 || custom_touch(child) ||
+            prop(child,CLICKABLE) != 0 || long_enabled(child) || member_get(child,TOUCH_LISTENER,0) != 0) {
+            let local = local_event(child,event,false,true);
+            if local != 0 {
+                let item = motion_step(job,child,local,INPUT_ENTER);
+                set(item,NEXT,prop(job,FIRST)); set(job,FIRST,item)
+            }
+        };
+        save(ROUTE_SCAN,prop(child,NEXT))
+    };
+    next_motion(job,INPUT_SEARCH)
+}
+private fn try_child(job:u64,view:u64) -> u64 needs { native } {
+    let item = prop(job,FIRST);
+    if item == 0 { next_motion(job,INPUT_LISTENER) } else {
+        set(job,FIRST,prop(item,NEXT));
+        let child = prop(item,TAG);
+        if prop(child,PARENT) != view || prop(child,VISIBILITY) != 0 { job } else {
+        if prop(child,ENABLED) == 0 && prop(child,FIRST) == 0 && !custom_touch(child) {
+            if prop(child,CLICKABLE) == 0 && !long_enabled(child) { job } else {
+                // Disabled controls block lower siblings without receiving
+                // touch listeners, click, long press, or a spurious CANCEL.
+                if browser_motion(prop(job,TITLE)) { release_touch() };
+                motion_return(job,1)
+            }
+        } else {
+            set(job,LAST,child);
+            set(job,IDENTIFIER,INPUT_CHILD);
+            if browser_motion(prop(job,TITLE)) { save(TOUCH_TARGET,child); save(TOUCH_BASE,0) };
+            item
+        }}
+    }
+}
+private fn intercept_motion(m:u64,job:u64,view:u64,event:u64,action:u64) -> u64 needs { native } {
+    if !group_type(kind_of(view)) { next_motion(job,INPUT_LISTENER) } else {
+        if action == 0 {
+            if member_get(view,ROUTE_DISALLOW,0) != 0 { member_set(view,ROUTE_DISALLOW,0) };
+            if member_get(view,ROUTE_CHILD,0) != 0 { member_set(view,ROUTE_CHILD,0) }
+        };
+        let target = member_get(view,ROUTE_CHILD,0);
+        let method = if (action == 0 || target != 0) && action != 3 && member_get(view,ROUTE_DISALLOW,0) == 0 {
+            member_get(view,VIEW_INTERCEPT,0)
+        } else { 0 };
+        set(job,INK,prop(event,IDENTIFIER));
+        if method != 0 { motion_callback(m,job,INPUT_INTERCEPT,view,method,false) } else {
+            set(job,ENABLED,0);
+            next_motion(job,INPUT_INTERCEPT)
+        }
+    }
+}
+private fn route_intercept(job:u64,view:u64,event:u64,action:u64) -> u64 needs { native } {
+    let intercepted = prop(job,ENABLED) != 0;
+    let target = member_get(view,ROUTE_CHILD,0);
+    if action == 0 && !intercepted { hit_children(job,view,event) } else {
+    if action == 0 || target == 0 || prop(target,PARENT) != view { next_motion(job,INPUT_LISTENER) } else {
+        // A mid-stream interception cancels exactly one active branch.
+        // The intercepting group handles following events, not this MOVE.
+        if intercepted || action == 1 || action == 3 { member_set(view,ROUTE_CHILD,0) };
+        if intercepted && browser_motion(event) {
+            if action == 2 && cell(TOUCH_TARGET) != 0 { save(TOUCH_TARGET,view) };
+            save(PRESSED,0); save(HOLD_AT,0)
+        };
+        set(job,IDENTIFIER,INPUT_RESULT);
+        motion_step(job,target,local_event(target,event,intercepted,false),INPUT_ENTER)
+    }}
+}
+private fn after_child(job:u64,view:u64) -> u64 needs { native } {
+    let child = prop(job,LAST);
+    let physical = browser_motion(prop(job,TITLE));
+    if physical && cell(TOUCH_TARGET) == 0 { motion_return(job,1) } else {
+    if prop(job,ENABLED) != 0 && prop(child,PARENT) == view {
+        member_set(view,ROUTE_CHILD,child);
+        motion_return(job,1)
+    } else {
+        if physical {
+            save(TOUCH_TARGET,view); save(TOUCH_BASE,0);
+            save(PRESSED,0); save(HOLD_AT,0)
+        };
+        next_motion(job,INPUT_SEARCH)
+    }}
+}
+private fn motion_body(m:u64,job:u64,view:u64,event:u64) -> u64 needs { native } {
+    let method = member_get(view,VIEW_TOUCH,0);
+    if method != 0 { motion_callback(m,job,INPUT_RESULT,view,method,false) } else {
+        let handled = base_touch(m,job,view,event);
+        if handled == UNSET { UNSET } else { motion_return(job,handled) }
+    }
+}
+private fn step_motion(m:u64,job:u64) -> u64 needs { native } {
+    let view = prop(job,TAG);
+    let event = prop(job,TITLE);
+    let stage = prop(job,IDENTIFIER);
+    let action = prop(event,IDENTIFIER) & 255;
+    if stage == INPUT_ENTER {
+        let method = member_get(view,VIEW_DISPATCH,0);
+        if method == 0 { next_motion(job,INPUT_BASE) }
+        else { motion_callback(m,job,INPUT_RESULT,view,method,false) }
+    } else {
+    if stage == INPUT_BASE { intercept_motion(m,job,view,event,action) } else {
+    if stage == INPUT_INTERCEPT {
+        // Interception observes the original action, even when a guest
+        // handler uses setAction temporarily while consulting a detector.
+        set(event,IDENTIFIER,prop(job,INK));
+        route_intercept(job,view,event,prop(job,INK) & 255)
+    } else {
+    if stage == INPUT_SEARCH { try_child(job,view) } else {
+    if stage == INPUT_CHILD { after_child(job,view) } else {
+    if stage == INPUT_LISTENER {
+        let listener = if prop(view,ENABLED) != 0 || action == 3 { member_get(view,TOUCH_LISTENER,0) } else { 0 };
+        if listener != 0 { motion_callback(m,job,INPUT_BODY,listener,touch_listener_method(listener,false),true) }
+        else { motion_body(m,job,view,event) }
+    } else {
+    if stage == INPUT_BODY && prop(job,ENABLED) == 0 { motion_body(m,job,view,event) } else {
+        motion_return(job,bit(stage == INPUT_CLICK || stage == INPUT_PERFORM || prop(job,ENABLED) != 0))
+    }}}}}}}
+}
+private fn advance_motion(m:u64,first:u64) -> u64 needs { native } {
+    save(ROUTE_STEP,first);
+    while cell(ROUTE_STEP) >= OBJECT && cell(ROUTE_STEP) < STRING {
+        charge(1);
+        let result = step_motion(m,cell(ROUTE_STEP));
+        save(ROUTE_STEP,result)
+    };
+    if cell(ROUTE_STEP) == UNSET { 0 } else { cell(ROUTE_STEP) }
+}
+private fn start_dispatch(m:u64,view:u64,event:u64) -> u64 needs { native } {
+    if event == 0 { null_pointer() }
+    else { advance_motion(m,motion_step(0,view,event,INPUT_BASE)) }
+}
+fn resume_touch_chain(f:u64,m:u64,job:u64) -> unit needs { native } {
+    let stage = prop(job,IDENTIFIER);
+    let handled = if stage == INPUT_BLOCK { 0 } else {
+        check(cell(RESULT_KIND) == (if stage == INPUT_CLICK { 0 } else { 1 }),"Invalid Android touch result",m);
+        set(job,ENABLED,cell(RESULT));
+        advance_motion(m,job)
+    };
+    if cell(DEPTH) != 0 && frame() == f && cell(EXCEPTION_REF) == 0 {
+        put(f,PC,sat_add(get(f,THROW_PC),3)); deliver(m,handled)
+    }
+}
+private fn cancel_pending_base(view:u64) -> unit needs { native } {
+    // Only the delayed press and the click still armed by this stream
+    // belong to the View. Ordinary Handler/View posts are independent.
+    if cell(TOUCH_TARGET) == view { save(HOLD_AT,0) };
+    if cell(PRESSED) == view { save(PRESSED,0) };
+    if member_get(view,ROUTE_DIRECT_PRESS,0) != 0 { member_set(view,ROUTE_DIRECT_PRESS,0) }
+}
+private fn next_cancellation(m:u64,job:u64) -> bool needs { native } {
+    let item = prop(job,FIRST);
+    if item == 0 { false } else {
+        set(job,FIRST,prop(item,NEXT));
+        let called = invoke_accessor(m,job,prop(item,TAG),prop(item,IDENTIFIER));
+        true
+    }
+}
+private fn cancel_pending(m:u64,root:u64) -> u64 needs { native } {
+    let job = new_object(CANCEL_PENDING,WORD);
+    save(INPUT_CURSOR,root);
+    while cell(INPUT_CURSOR) != 0 {
+        charge(1);
+        let view = cell(INPUT_CURSOR);
+        cancel_pending_base(view);
+        let method = named_method(type_of(view),"onCancelPendingInputEvents","()V",true);
+        if method != 0 {
+            let item = new_object(CANCEL_PENDING,WORD);
+            set(item,TAG,view);
+            set(item,IDENTIFIER,method);
+            let tail = prop(job,LAST);
+            if tail == 0 { set(job,FIRST,item) } else { set(tail,NEXT,item) };
+            set(job,LAST,item)
+        };
+        if prop(view,FIRST) != 0 { save(INPUT_CURSOR,prop(view,FIRST)) } else {
+            while cell(INPUT_CURSOR) != root && prop(cell(INPUT_CURSOR),NEXT) == 0 {
+                charge(1); save(INPUT_CURSOR,prop(cell(INPUT_CURSOR),PARENT))
+            };
+            save(INPUT_CURSOR,if cell(INPUT_CURSOR) == root { 0 } else { prop(cell(INPUT_CURSOR),NEXT) })
+        }
+    };
+    let called = next_cancellation(m,job);
+    0
+}
+fn resume_pending_input(f:u64,m:u64,job:u64) -> unit needs { native } {
+    if !next_cancellation(m,job) {
+        put(f,PC,sat_add(get(f,THROW_PC),3)); deliver(m,0)
+    }
+}
+fn view_input_call(m:u64,view:u64) -> u64 needs { native } {
+    if api(m,"cancelPendingInputEvents","()V") { cancel_pending(m,view) } else {
+    if api(m,"onCancelPendingInputEvents","()V") { cancel_pending_base(view); 0 } else {
+    if api(m,"dispatchTouchEvent","(Landroid/view/MotionEvent;)Z") { start_dispatch(m,view,arg(1)) } else {
+    if api(m,"onTouchEvent","(Landroid/view/MotionEvent;)Z") {
+        let handled = base_touch(m,0,view,arg(1));
+        if handled == UNSET { 0 } else { handled }
+    } else {
+    if group_type(kind_of(view)) && api(m,"shouldDelayChildPressedState","()Z") {
+        bit(kind_of(view) == GROUP)
+    } else {
+    if api(m,"onInterceptTouchEvent","(Landroid/view/MotionEvent;)Z") { 0 } else {
+    if api(m,"requestDisallowInterceptTouchEvent","(Z)V") { disallow_intercept(m,view,bit(arg(1) != 0)) }
+    else { UNSET }}}}}}}
+}
+// Ordinary stock controls do not allocate a continuation or a MotionEvent.
+fn deliver_motion(view:u64,listener:u64,action:u64) -> bool needs { native } {
+    let custom = custom_touch(view);
+    let event = if custom || listener != 0 { motion_event(view,action) } else { 0 };
+    if event != 0 { set(event,INPUT_ORIGIN,event) };
+    save(TOUCH_STAGE,event); save(TOUCH_BASE,0);
+    let handled = if custom {
+        save(ROUTE_WAIT,0);
+        let first = advance_motion(WORD,motion_step(0,view,event,INPUT_ENTER));
+        while cell(ROUTE_WAIT) != 0 {
+            let step = cell(ROUTE_WAIT);
+            save(ROUTE_WAIT,0);
+            run_method(cell(ROUTE_METHOD),cell(ROUTE_ARITY),false);
+            check(cell(RESULT_KIND) == 1,"Invalid Android motion return",cell(ROUTE_METHOD));
+            set(step,ENABLED,cell(RESULT));
+            let next = advance_motion(WORD,step);
+        };
+        let result = cell(ROUTE_STEP);
+        run_callbacks(); drain_fragments();
+        result != 0
+    } else {
+        if listener != 0 && notify_touch(view,listener,event) { true }
+        else { physical_press(view,action) }
+    };
+    save(TOUCH_STAGE,0);
+    handled
+}
+// Immediate child removal executes queued callbacks on a suspended Java
+// frame. A passive OnTouchListener still falls through to onTouchEvent
+// before the corresponding detach notification.
+fn finish_touch_cancel(step:u64) -> unit needs { native } {
+    if prop(step,H) == 0 && prop(step,W) == 3 && cell(RESULT_KIND) == 1 && cell(RESULT) == 0 {
+        let event = prop(step,LAST);
+        if event >= OBJECT && event < STRING && kind_of(event) == MOTION_EVENT && prop(event,IDENTIFIER) == 3 {
+            let view = prop(step,FIRST);
+            let method = member_get(view,VIEW_TOUCH,0);
+            if method != 0 {
+                set(step,TITLE,view); set(step,IDENTIFIER,method); set(step,W,2);
+                set(step,FIRST,event); set(step,LAST,0)
+            }
+        }
+    }
+}
+fn enqueue_touch_cancel(view:u64) -> unit needs { native } {
+    let dispatch = member_get(view,VIEW_DISPATCH,0);
+    let listener = member_get(view,TOUCH_LISTENER,0);
+    let touch = member_get(view,VIEW_TOUCH,0);
+    if dispatch != 0 { enqueue_call(view,dispatch,2,motion_event(view,3),0,0,view) } else {
+    if listener != 0 { enqueue_call(listener,touch_listener_method(listener,false),3,view,motion_event(view,3),0,view) } else {
+    if touch != 0 { enqueue_call(view,touch,2,motion_event(view,3),0,0,view) }
+    }}
+}

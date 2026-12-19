@@ -1,0 +1,92 @@
+// The existing per-entry scratch word holds both the default-string
+// alias code (low 33 bits) and the best scalar candidate for this type.
+// Only a better configuration crosses the host boundary.
+const VALUE_BITS:u64 = 8589934592;
+const VALUE_MASK:u64 = VALUE_BITS-1;
+const VALUE_COUNT:u64 = 45;
+const VALUE_BYTES:u64 = 46;
+const TARGET_DPI:u64 = 47;
+const NIGHT_MODE:u64 = 48;
+const SELECTORS:u64 = 56;
+
+// The launch stamp survives transfer to another worker. A package with
+// no day/night or density alternatives can skip all later re-indexing.
+fn configuration(density:u64,dark:bool) -> u64 needs { native } {
+    save(SELECTORS,0);
+    save(TARGET_DPI,if density >= 1 && density < 65534 { density } else { 160 });
+    save(NIGHT_MODE,if dark { 32 } else { 16 });
+    cell(TARGET_DPI) | (if dark { 65536 } else { 0 })
+}
+fn configuration_mask() -> u64 needs { native } { cell(SELECTORS) }
+fn density_at(address:u64) -> u64 needs { native } {
+    let p = offset(address);
+    if u32le(p+20) >= 16 { u16(p+34) } else { 0 }
+}
+private fn positive_dpi(dpi:u64) -> u64[1..=65535] {
+    let n = dpi & 65535;
+    if n == 0 { 160 } else { n }
+}
+private fn density_score(dpi:u64) -> u64 needs { native } {
+    let target = positive_dpi(cell(TARGET_DPI));
+    let source = positive_dpi(dpi);
+    if dpi == 65534 { 254 } else {
+    if dpi == 65535 { 1 } else {
+    if source == target { 253 } else {
+    // Prefer scaling a larger asset down over enlarging a low-density one.
+    if source > target { sat_add(127,wrap_mul(126,target)/source) } else { wrap_mul(253,source)/target }
+    }}}
+}
+// The simulator is API 35. Keep unmatched locale, screen and hardware
+// variants out of the fallback instead of silently using foreign labels.
+fn value_rank(address:u64,density:u64) -> u64 needs { native } {
+    let p = offset(address);
+    let n = u32le(p+20);
+    let sdk = if n >= 26 { u16(p+44) } else { 0 };
+    let night = if n >= 30 { u8(p+49) } else { 0 };
+    let supported = fold i in range(sat_sub(n,4)) with ok = true {
+        let j = sat_add(i,4);
+        ok && (j == 14 || j == 15 || j == 24 || j == 25 || j == 29 || u8(p+24+(i & 65535)) == 0)
+    };
+    if supported && sdk <= 35 {
+        if density != 0 && density < 65534 { save(SELECTORS,cell(SELECTORS) | 65535) };
+        if night == 16 || night == 32 { save(SELECTORS,cell(SELECTORS) | 65536) }
+    };
+    if !supported || sdk > 35 || night != 0 && night != cell(NIGHT_MODE) { 0 } else {
+        sat_add(if night != 0 { 16385 } else { 1 },sat_add(wrap_mul(density_score(density),64),sdk))
+    }
+}
+fn index_value(prefix:u64,id:u64,address:u64,end:u64,rank:u64,density:u64,strings:bool) -> unit needs { native } {
+    let slot = INDEX_BASE+(id & 65535);
+    let old = cell(slot);
+    let tag = old/VALUE_BITS;
+    if rank != 0 && (tag/32768 != prefix || rank > (tag & 32767)) {
+        let value = scalar_at(address,end);
+        if value != 0 {
+            let p = offset(value);
+            let kind = u8(p+3);
+            let data = u32le(p+4);
+            if (kind <= 8 || kind >= 16 && kind <= 31) && (kind != 3 || cell(TABLE_POOL) != 0) {
+                let s = if kind == 3 { string_span(cell(TABLE_POOL),data) } else { Span(0,0,false) };
+                let total = put_cell(VALUE_BYTES,sat_add(cell(VALUE_BYTES),s.size));
+                let count = put_cell(VALUE_COUNT,sat_add(cell(VALUE_COUNT),1));
+                if count > 262144 || total > 16777216 { invalid("Android resource values exceed the browser limit.") };
+                let best = sat_add(wrap_mul(prefix,32768),rank);
+                let code = if !strings { old & VALUE_MASK } else {
+                    if id >= cell(HIGH_ENTRY) { save(HIGH_ENTRY,sat_add(id,1)) };
+                    if kind == 3 { sat_add(data,1) } else {
+                        if kind == 1 || kind == 7 { sat_add(REFERENCE_TAG+1,data) & VALUE_MASK } else { 0 }
+                    }
+                };
+                save(slot,code | wrap_mul(best,VALUE_BITS));
+                let mark = scope_mark();
+                let item = object();
+                put_number(item,"type",kind);
+                put_number(item,"data",data);
+                put_number(item,"density",density);
+                if kind == 3 { put(item,"string",decode(s.at,s.size,s.wide)) };
+                map_set_n(cell(OUT_VALUES),(prefix & 65535)*65536+(id & 65535),item);
+                scope_release(mark)
+            }
+        }
+    }
+}

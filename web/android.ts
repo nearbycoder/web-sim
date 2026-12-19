@@ -1,37 +1,6 @@
 import type { Device, Display, Launch, Session } from './types'
-import { project } from './display'
-
-// Linear PCM from Android's playback capture, 48 kHz interleaved stereo.
-// A short lookahead smooths packet jitter without building an unbounded queue.
-class Speaker {
-  context?: AudioContext
-  next = 0
-  enable() {
-    this.context ??= new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
-    this.context.resume().catch(() => {})
-  }
-  disable() {
-    this.context?.close().catch(() => {})
-    this.context = undefined
-    this.next = 0
-  }
-  play(samples: Int16Array) {
-    const ctx = this.context
-    if (!ctx || ctx.state !== 'running' || samples.length < 2) return
-    const block = ctx.createBuffer(2, samples.length / 2, 48000)
-    const l = block.getChannelData(0), r = block.getChannelData(1)
-    for (let i = 0; i < l.length; i++) {
-      l[i] = samples[i * 2] / 32768
-      r[i] = samples[i * 2 + 1] / 32768
-    }
-    if (this.next < ctx.currentTime || this.next > ctx.currentTime + .3) this.next = ctx.currentTime + .055
-    const node = ctx.createBufferSource()
-    node.buffer = block
-    node.connect(ctx.destination)
-    node.start(this.next)
-    this.next += block.duration
-  }
-}
+import { makeEngine } from '../runtime/engines.mjs'
+import { micros, oilText } from './performance'
 
 export function android(launch: Launch): Session {
   if (!('VideoDecoder' in window)) throw new Error('Android streaming needs WebCodecs. Use a current Chrome, Edge or Safari browser.')
@@ -40,146 +9,120 @@ export function android(launch: Launch): Session {
   surface.setAttribute('aria-label', launch.app.title + ' on Android')
   const ctx = surface.getContext('2d', { alpha: false })!
   launch.mount.append(surface)
-  const ws = new WebSocket('ws://' + location.host + '/android/' + launch.app.id)
+  const oil = makeEngine({
+    emit(action:number,id:number,x:number,y:number) { sendRaw(JSON.stringify({type:'tap',action,id,x:x/1e9,y:y/1e9})) },
+  })
+  const readText = (n=oil.text_len()) => oilText(oil.bytes,oil.text_offset(),n)
+  const ws = new WebSocket(readText(oil.android_ws_url(location.host,launch.app.id)))
   ws.binaryType = 'arraybuffer'
-  const speaker = new Speaker()
-  let closed = false, initialized = false, started = false, muted = launch.muted
-  let config = new Uint8Array()
-  let needKey = true
-  let decoder: VideoDecoder
-  let device = launch.device, display = launch.display
-  let width = 0, height = 0
-  const fingers = new Map<number, { x:number, y:number }>()
-  function send(data: Record<string, unknown>) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data))
+  const sendRaw = (text: string) => { if (text && ws.readyState === WebSocket.OPEN) ws.send(text) }
+  const sendBuf = (n:number) => { if (n) sendRaw(readText(n)) }
+  let audio: AudioContext | undefined
+  const enableAudio = () => { (audio ??= new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })).resume().catch(() => {}) }
+  const disableAudio = () => { audio?.close().catch(() => {}); audio = undefined; oil.reset_audio() }
+  function playAudio(samples: Int16Array) {
+    if (!audio || audio.state !== 'running' || samples.length < 2) return
+    const block = audio.createBuffer(2, samples.length / 2, 48000)
+    const l = block.getChannelData(0), r = block.getChannelData(1)
+    for (let i = 0; i < l.length; i++) { l[i] = samples[i * 2] / 32768; r[i] = samples[i * 2 + 1] / 32768 }
+    const node = audio.createBufferSource()
+    node.buffer = block; node.connect(audio.destination)
+    node.start(oil.audio_time(micros(audio.currentTime), l.length) / 1e6)
   }
+  const ticket = oil.begin_surface()
+  oil.surface_mute(launch.muted)
+  oil.surface_theme(launch.dark)
+  let config = new Uint8Array(), decoder: VideoDecoder
+  let device = launch.device, display = launch.display
   function resize(next: Device, screen: Display) {
-    device = next
-    display = screen
-    if (initialized) send({ type: 'profile', id: next.id, open: screen.open, rotated: screen.rotated })
+    device = next; display = screen
+    sendBuf(oil.android_profile(next.id, !!screen.open, !!screen.rotated))
   }
   function sound(value: boolean) {
-    muted = value
-    if (muted) speaker.disable()
-    else speaker.enable()
-    send({ type: 'sound', enabled: !muted })
+    const n = oil.android_sound(value)
+    if (value) disableAudio(); else enableAudio()
+    sendBuf(n)
   }
-  function release() {
-    fingers.forEach(({ x,y }, id) => send({ type:'tap', id, action:1, x, y }))
-    fingers.clear()
-  }
+  const release = () => oil.cancel_contacts()
   function touch(event: PointerEvent) {
-    if (event.button > 0 || event.type !== 'pointerdown' && !fingers.has(event.pointerId)) return
+    const b = surface.getBoundingClientRect()
+    const state = oil.android_pointer_event(event.type, event.button, event.pointerId,
+      Math.round((event.clientX - b.left) * 1024), Math.round((event.clientY - b.top) * 1024),
+      Math.round(b.width * 1024), Math.round(b.height * 1024))
+    if (!state) return
     event.preventDefault()
-    const id = event.pointerId
-    if (event.type === 'pointerdown') {
-      surface.focus({ preventScroll: true })
-      surface.setPointerCapture(id)
-      if (!muted) speaker.enable()
+    if (state >= 2) {
+      surface.focus({ preventScroll: true }); surface.setPointerCapture(event.pointerId)
+      if (state === 3) enableAudio()
     }
-    const box = surface.getBoundingClientRect()
-    const x = project(event.clientX - box.left, box.width, width) / Math.max(1, width-1)
-    const y = project(event.clientY - box.top, box.height, height) / Math.max(1, height-1)
-    const action = event.type === 'pointerdown' ? 0 : event.type === 'pointermove' ? 2 : 1
-    if (action === 1) fingers.delete(id)
-    else fingers.set(id, { x,y })
-    send({ type:'tap', action, id, x, y })
   }
-  for (const name of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture'] as const) {
+  for (const name of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture'] as const)
     surface.addEventListener(name, touch)
-  }
   surface.oncontextmenu = e => e.preventDefault()
   window.addEventListener('blur', release)
 
   function configure(bytes: Uint8Array) {
+    const id = oil.next_decoder()
     if (decoder && decoder.state !== 'closed') decoder.close()
     decoder = new VideoDecoder({
       output(frame) {
         try {
-          if (surface.width !== width || surface.height !== height) {
-            surface.width = width
-            surface.height = height
-          }
-          ctx.drawImage(frame, 0, 0, width, height)
-          launch.frame()
-          if (!started) { started = true; launch.ready() }
+          const flags = oil.android_frame_output(id, ticket, frame.displayWidth || 0, frame.displayHeight || 0, surface.width || 0, surface.height || 0)
+          if (!flags) return
+          const w = oil.video_width(), h = oil.video_height()
+          if (flags & 2) { surface.width = w; surface.height = h }
+          ctx.drawImage(frame, 0, 0, w, h); launch.frame()
+          if (flags & 4) launch.ready()
         } finally { frame.close() }
       },
-      error(error) {
-        if (!closed) launch.error('Video decode failed. ' + error.message)
-      }
+      error(error) { if (oil.current_decoder(id)) launch.error(readText(oil.android_decode_error(error.message))) },
     })
-    const sps = bytes.findIndex((b, i) => (b & 31) === 7 && bytes[i - 1] === 1)
-    const codec = sps < 0 ? 'avc1.42c032' : 'avc1.' + Array.from(bytes.slice(sps + 1, sps + 4), n => n.toString(16).padStart(2,'0')).join('')
-    decoder.configure({ codec, optimizeForLatency: true })
-    needKey = true
+    decoder.configure({ codec: readText(oil.avc_codec(bytes.subarray(0, 65536))), optimizeForLatency: true })
   }
   ws.onmessage = ({ data }) => {
-    if (closed) return
+    if (oil.disposed()) return
     if (typeof data === 'string') {
       const msg = JSON.parse(data)
-      if (msg.type === 'connected') {
-        initialized = true
-        resize(device,display)
-        sound(muted)
-      } else if (msg.type === 'size') {
-        release()
-        width = msg.width
-        height = msg.height
-      } else if (msg.type === 'silent' && !muted) launch.notice('This emulator did not provide audio.')
+      const action = oil.android_message(msg.type || '', msg.width || 0, msg.height || 0)
+      if (action === 'connected') {
+        const mode = oil.android_connect_messages(device.id, !!display.open, !!display.rotated)
+        if (mode === 1) disableAudio(); else enableAudio()
+        for (const line of readText().split('\n')) sendRaw(line)
+      } else if (action) launch.notice(action)
       return
     }
-    const view = new DataView(data)
-    const flags = view.getUint8(0)
-    if (flags & 0x80) {
-      if (!muted) speaker.play(new Int16Array(data, 12))
-      return
-    }
+    const view = data.byteLength >= 12 ? new DataView(data) : null
+    const type = oil.android_packet(data.byteLength, view ? view.getUint8(0) : 0, decoder?.state === 'configured', decoder?.decodeQueueSize ?? 0)
+    if (type === 'ignore') return
+    if (type === 'audio') return playAudio(new Int16Array(data, 12))
     const packet = new Uint8Array(data, 12)
-    if (flags & 0x40) {
-      config = packet.slice()
-      configure(config)
-      return
-    }
-    if (!decoder || decoder.state !== 'configured') return
+    if (type === 'config') return configure(config = packet)
     launch.source()
-    const sync = Boolean(flags & 0x20)
-    if (decoder.decodeQueueSize > 5) needKey = true
-    if (needKey && !sync) return
-    const bytes = sync ? new Uint8Array(config.length + packet.length) : packet
-    if (sync) {
-      bytes.set(config)
-      bytes.set(packet, config.length)
-      needKey = false
-    }
+    if (type === 'drop') return
+    const sync = type === 'key', bytes = sync ? new Uint8Array(config.length + packet.length) : packet
+    if (sync) { bytes.set(config); bytes.set(packet, config.length) }
     try {
       decoder.decode(new EncodedVideoChunk({
         type: sync ? 'key' : 'delta', data: bytes,
-        timestamp: Number(view.getBigUint64(0) & ((1n << 61n) - 1n))
+        timestamp: Number(view!.getBigUint64(0) & ((1n << 61n) - 1n)),
       }))
     } catch (error) { launch.error(String(error)) }
   }
-  ws.onclose = e => {
-    if (!closed) launch.error(e.reason || 'Android disconnected. Check that WebSim is running.')
-  }
+  ws.onclose = e => { const msg = oil.android_close_reason(e.reason || ''); if (msg) launch.error(msg) }
+  const framebuffer = () => oil.surface_ready() ? surface : null
   return {
-    resize, sound,
-    touch(action, point) {
-      send({type:'tap', action:{down:0,move:2,up:1}[action],id:1000000,
-        x:point.x / Math.max(1,width-1),y:point.y / Math.max(1,height-1)})
+    resize, sound, framebuffer, capture: framebuffer,
+    event(type, value) {
+      const dark = type === 'configuration' && value ? JSON.parse(value).dark : undefined
+      sendBuf(oil.android_event(type, typeof dark === 'boolean', !!dark))
     },
-    capture: () => started ? surface : null,
-    restart: () => send({ type: 'launch', restart:true }),
-    key: (code, up = false) => {
-      if (code === 'Launch') { if (!up) send({ type: 'launch' }) }
-      else send({ type: 'key', code, up })
-    },
+    touch(action, point) { oil.android_agent_touch(action, Math.round(point.x * 1000), Math.round(point.y * 1000), display.px, display.py) },
+    cancel() { oil.android_agent_cancel() },
+    restart: () => sendRaw(oil.android_restart()),
+    key: (code, up = false) => sendBuf(oil.android_key(code, up)),
     dispose() {
-      closed = true
-      window.removeEventListener('blur', release)
-      release()
-      speaker.disable()
-      ws.close()
+      if (!oil.close_surface()) return
+      window.removeEventListener('blur', release); release(); disableAudio(); ws.close()
       if (decoder && decoder.state !== 'closed') decoder.close()
       surface.remove()
     },

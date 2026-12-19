@@ -1,0 +1,226 @@
+// View scroll offsets are signed Java words. Layout remains unscrolled,
+// so child bounds stay parent-relative through scroll, measure and redraw.
+// Project the visible frame only for drawing, location queries and input.
+record ScrollFrame(x:u64,y:u64,left:u64,top:u64,right:u64,bottom:u64,adjusted:bool,projected:bool);
+const SCROLL_X:u64 = 60;
+const SCROLL_Y:u64 = 61;
+const SCROLL_LISTENER:u64 = 62;
+const SCROLL_CHANGED:u64 = 63;
+const SCROLL_TO:u64 = 64;
+const SCROLLED:u64 = 524288;
+// Traversal scratch never crosses a guest call. The first slot protects
+// the common path without any scroll operations in the current guest.
+const SCROLL_ACTIVE:u64 = 968780;
+const SCROLL_CURSOR:u64 = 968781;
+const SCROLL_OFFSET_X:u64 = 968782;
+const SCROLL_OFFSET_Y:u64 = 968783;
+const SCROLL_LEFT:u64 = 968784;
+const SCROLL_TOP:u64 = 968785;
+const SCROLL_RIGHT:u64 = 968786;
+const SCROLL_BOTTOM:u64 = 968787;
+const SCROLL_PROJECTED:u64 = 968788;
+const SCROLL_PAINT_PARENT:u64 = 968789;
+
+fn init_scroll(view:u64,t:u64) -> unit needs { native } {
+    let changed = named_method(t,"onScrollChanged","(IIII)V",true);
+    let target = named_method(t,"scrollTo","(II)V",true);
+    if changed != 0 { member_set(view,SCROLL_CHANGED,changed) };
+    if target != 0 { member_set(view,SCROLL_TO,target) }
+}
+fn scroll_axis(view:u64,axis:u64) -> u64 needs { native } {
+    if (prop(view,VIEW_FLAGS) & SCROLLED) == 0 { 0 }
+    else { member_get(view,sat_add(SCROLL_X,axis),0) }
+}
+
+// Each parent scrolls its contents, not its own frame. Clip the translated
+// child against each parent's viewport before applying the next ancestor.
+private fn scroll_parent(parent:u64) -> unit needs { native } {
+    let flags = prop(parent,VIEW_FLAGS);
+    if (flags & SCROLLED) != 0 {
+        save(SCROLL_PROJECTED,1);
+        let dx = member_get(parent,SCROLL_X,0);
+        let dy = member_get(parent,SCROLL_Y,0);
+        save(SCROLL_OFFSET_X,wrap_sub(cell(SCROLL_OFFSET_X),dx) & WORD);
+        save(SCROLL_OFFSET_Y,wrap_sub(cell(SCROLL_OFFSET_Y),dy) & WORD);
+        if cell(SCROLL_RIGHT) != UNSET {
+            save(SCROLL_LEFT,wrap_sub(cell(SCROLL_LEFT),dx) & WORD);
+            save(SCROLL_RIGHT,wrap_sub(cell(SCROLL_RIGHT),dx) & WORD);
+            save(SCROLL_TOP,wrap_sub(cell(SCROLL_TOP),dy) & WORD);
+            save(SCROLL_BOTTOM,wrap_sub(cell(SCROLL_BOTTOM),dy) & WORD)
+        }
+    };
+    let padded = view_padded(parent);
+    if (flags & 2) == 0 || padded {
+        let x = prop(parent,X);
+        let y = prop(parent,Y);
+        let left = if padded { sat_add(x,prop(parent,PAD_L)) } else { x };
+        let top = if padded { sat_add(y,prop(parent,PAD_L+1)) } else { y };
+        let right = sat_add(x,sat_sub(prop(parent,W),if padded { prop(parent,PAD_R) } else { 0 }));
+        let bottom = sat_add(y,sat_sub(prop(parent,H),if padded { prop(parent,PAD_R+1) } else { 0 }));
+        let unset = cell(SCROLL_RIGHT) == UNSET;
+        if unset || less(cell(SCROLL_LEFT),left) { save(SCROLL_LEFT,left) };
+        if unset || less(cell(SCROLL_TOP),top) { save(SCROLL_TOP,top) };
+        if unset || less(right,cell(SCROLL_RIGHT)) { save(SCROLL_RIGHT,right) };
+        if unset || less(bottom,cell(SCROLL_BOTTOM)) { save(SCROLL_BOTTOM,bottom) }
+    }
+}
+// Stock siblings share the same parent viewport. Invalidate on each render,
+// custom draw, query and input event so guest callbacks always see live values.
+private fn scroll_project(parent:u64,cache:bool) -> unit needs { native } {
+    if !cache || parent == 0 || cell(SCROLL_PAINT_PARENT) != parent {
+        save(SCROLL_CURSOR,parent);
+        save(SCROLL_OFFSET_X,0); save(SCROLL_OFFSET_Y,0);
+        // No finite clip until the first clipping ancestor.
+        save(SCROLL_RIGHT,UNSET);
+        save(SCROLL_PROJECTED,0);
+        while cell(SCROLL_CURSOR) != 0 {
+            charge(1);
+            let group = cell(SCROLL_CURSOR);
+            scroll_parent(group);
+            save(SCROLL_CURSOR,prop(group,PARENT))
+        };
+        save(SCROLL_PAINT_PARENT,if cache { parent } else { 0 })
+    }
+}
+private fn scroll_bounds(view:u64,visible_query:bool,drawing:bool) -> ScrollFrame needs { native } {
+    let raw_x = prop(view,X);
+    let raw_y = prop(view,Y);
+    let w = prop(view,W);
+    let h = prop(view,H);
+    let raw = ScrollFrame(raw_x,raw_y,raw_x,raw_y,sat_add(raw_x,w),sat_add(raw_y,h),false,false);
+    if cell(SCROLL_ACTIVE) == 0 && !visible_query { raw } else {
+        let flags = prop(view,VIEW_FLAGS);
+        scroll_project(prop(view,PARENT),drawing && (flags & VIEW_DRAWING) == 0 && cell(DRAW_COUNT) == 0);
+        if cell(SCROLL_PROJECTED) == 0 && (flags & SCROLLED) == 0 && !visible_query { raw } else {
+            let x = wrap_add(raw_x,cell(SCROLL_OFFSET_X)) & WORD;
+            let y = wrap_add(raw_y,cell(SCROLL_OFFSET_Y)) & WORD;
+            let right = wrap_add(x,w) & WORD;
+            let bottom = wrap_add(y,h) & WORD;
+            let clip = cell(SCROLL_RIGHT) != UNSET;
+            ScrollFrame(x,y,
+                if clip && less(x,cell(SCROLL_LEFT)) { cell(SCROLL_LEFT) } else { x },
+                if clip && less(y,cell(SCROLL_TOP)) { cell(SCROLL_TOP) } else { y },
+                if clip && less(cell(SCROLL_RIGHT),right) { cell(SCROLL_RIGHT) } else { right },
+                if clip && less(cell(SCROLL_BOTTOM),bottom) { cell(SCROLL_BOTTOM) } else { bottom },true,false)
+        }
+    }
+}
+fn scroll_frame(view:u64,visible_query:bool) -> ScrollFrame needs { native } {
+    if transformed_view(view) { project_view(view) } else { scroll_bounds(view,visible_query,false) }
+}
+fn scroll_paint_frame(view:u64) -> ScrollFrame needs { native } {
+    if transformed_view(view) { project_view(view) } else { scroll_bounds(view,false,true) }
+}
+fn scroll_visible(area:ScrollFrame) -> bool {
+    less(area.left,area.right) && less(area.top,area.bottom)
+}
+fn scroll_hit(view:u64,x:u64,y:u64) -> bool needs { native } {
+    if transformed_view(view) { let point = view_point(view,x,y); point.inside } else {
+        let area = scroll_bounds(view,false,false);
+        !less(x,area.left) && less(x,area.right) && !less(y,area.top) && less(y,area.bottom)
+    }
+}
+// An override runs synchronously on the Java stack. Only a call to
+// super.onScrollChanged invokes the registered framework listeners.
+private fn scroll_default(view:u64,x:u64,y:u64,old_x:u64,old_y:u64) -> u64 needs { native } {
+    if attached(view) { tree_scrolled(root_view(view)) };
+    let observer = member_get(view,SCROLL_LISTENER,0);
+    if observer != 0 {
+        let method = named_method(type_of(observer),"onScrollChange","(Landroid/view/View;IIII)V",true);
+        check(method != 0,"Missing Android scroll listener",0);
+        save(ARGS,observer); save(ARGS+1,view);
+        save(ARGS+2,x); save(ARGS+3,y); save(ARGS+4,old_x); save(ARGS+5,old_y);
+        validate_call(sat_sub(method,1),false,6);
+        enter_method(sat_sub(method,1),6,false)
+    };
+    0
+}
+private fn move_scroll(view:u64,x:u64,y:u64,delegate:bool) -> u64 needs { native } {
+    let override = if delegate { member_get(view,SCROLL_TO,0) } else { 0 };
+    let old_x = scroll_axis(view,0);
+    let old_y = scroll_axis(view,1);
+    if override != 0 {
+        save(ARGS,view); save(ARGS+1,x); save(ARGS+2,y);
+        validate_call(sat_sub(override,1),false,3);
+        enter_method(sat_sub(override,1),3,false);
+        0
+    } else {
+    if old_x == x && old_y == y { 0 } else {
+        save(SCROLL_ACTIVE,1);
+        let updated = view_flag(view,SCROLLED,x != 0 || y != 0);
+        if old_x != x { member_set(view,SCROLL_X,x) };
+        if old_y != y { member_set(view,SCROLL_Y,y) };
+        let changed = member_get(view,SCROLL_CHANGED,0);
+        if changed == 0 { scroll_default(view,x,y,old_x,old_y) } else {
+            save(ARGS,view); save(ARGS+1,x); save(ARGS+2,y); save(ARGS+3,old_x); save(ARGS+4,old_y);
+            validate_call(sat_sub(changed,1),false,5);
+            enter_method(sat_sub(changed,1),5,false);
+            0
+        }
+    }}
+}
+
+private fn scroll_location(view:u64,out:u64) -> u64 needs { native } {
+    if out == 0 || array_size(out) < 2 { illegal_argument("Expected two view coordinates") } else {
+        let area = scroll_frame(view,false);
+        let live = attached(view);
+        save(array_entry(out,0),if live { area.x } else { 0 });
+        save(array_entry(out,1),if live { area.y } else { 0 });
+        0
+    }
+}
+private fn visible_rect(view:u64,out:u64,offset:u64,local:bool) -> u64 needs { native } {
+    if out == 0 { null_pointer() } else {
+        let frame_box = scroll_frame(view,true);
+        if frame_box.projected { projected_visible(view,frame_box,out,offset,local) } else {
+            let origin_x = wrap_sub(frame_box.x,scroll_axis(view,0)) & WORD;
+            let origin_y = wrap_sub(frame_box.y,scroll_axis(view,1)) & WORD;
+            if offset != 0 { set(offset,X,origin_x); set(offset,Y,origin_y) };
+            if !scroll_visible(frame_box) { 0 } else {
+                let dx = if local { origin_x } else { 0 };
+                let dy = if local { origin_y } else { 0 };
+                set_edges(out,wrap_sub(frame_box.left,dx) & WORD,wrap_sub(frame_box.top,dy) & WORD,
+                    wrap_sub(frame_box.right,dx) & WORD,wrap_sub(frame_box.bottom,dy) & WORD);
+                1
+            }
+        }
+    }
+}
+fn scroll_view(m:u64,view:u64) -> u64 needs { native } {
+    if api(m,"getScrollX","()I") { scroll_axis(view,0) } else {
+    if api(m,"getScrollY","()I") { scroll_axis(view,1) } else {
+    if api(m,"setScrollX","(I)V") { move_scroll(view,arg(1),scroll_axis(view,1),true) } else {
+    if api(m,"setScrollY","(I)V") { move_scroll(view,scroll_axis(view,0),arg(1),true) } else {
+    if api(m,"scrollTo","(II)V") { move_scroll(view,arg(1),arg(2),false) } else {
+    if api(m,"scrollBy","(II)V") {
+        move_scroll(view,wrap_add(scroll_axis(view,0),arg(1)) & WORD,wrap_add(scroll_axis(view,1),arg(2)) & WORD,true)
+    } else {
+    if api(m,"onScrollChanged","(IIII)V") { scroll_default(view,arg(1),arg(2),arg(3),arg(4)) } else {
+    if api(m,"setOnScrollChangeListener","(Landroid/view/View$OnScrollChangeListener;)V") {
+        if arg(1) == 0 { member_remove(view,SCROLL_LISTENER) } else { member_set(view,SCROLL_LISTENER,arg(1)) };
+        0
+    } else {
+    if api(m,"getLocationOnScreen","([I)V") || api(m,"getLocationInWindow","([I)V") ||
+        api(m,"getLocationInSurface","([I)V") { scroll_location(view,arg(1)) } else {
+    if api(m,"getGlobalVisibleRect","(Landroid/graphics/Rect;Landroid/graphics/Point;)Z") {
+        visible_rect(view,arg(1),arg(2),false)
+    } else {
+    if api(m,"getGlobalVisibleRect","(Landroid/graphics/Rect;)Z") || api(m,"getLocalVisibleRect","(Landroid/graphics/Rect;)Z") {
+        visible_rect(view,arg(1),0,matches(method_name(m),"getLocalVisibleRect"))
+    } else {
+    if api(m,"getWindowVisibleDisplayFrame","(Landroid/graphics/Rect;)V") {
+        if arg(1) == 0 { null_pointer() } else {
+            set_edges(arg(1),0,cell(TOP),cell(WIDTH),sat_sub(cell(HEIGHT),cell(BOTTOM))); 0
+        }
+    } else {
+    if api(m,"getDrawingRect","(Landroid/graphics/Rect;)V") || api(m,"getHitRect","(Landroid/graphics/Rect;)V") {
+        let local = matches(method_name(m),"getDrawingRect");
+        let x = if local { scroll_axis(view,0) } else { local_position(view,0) };
+        let y = if local { scroll_axis(view,1) } else { local_position(view,1) };
+        if arg(1) == 0 { null_pointer() } else {
+        if !local && (prop(view,VIEW_FLAGS) & VIEW_TRANSFORMED) != 0 { projected_hit_rect(view,arg(1)) } else {
+            set_edges(arg(1),x,y,wrap_add(x,prop(view,W)) & WORD,wrap_add(y,prop(view,H)) & WORD); 0
+        }}
+    } else { UNSET }
+    }}}}}}}}}}}}
+}

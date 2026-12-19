@@ -1,0 +1,207 @@
+// Stable binary insertion on a private copy. A guest comparator can itself
+// call the framework or sort another list. Its normal return resumes this
+// work, while an exception leaves the destination unchanged.
+const SORT_JOB:u64 = 159;
+const SORT_LO:u64 = 4;
+const SORT_HI:u64 = 5;
+const SORT_STEP:u64 = 6;
+
+// Return 0 for equal, 1 for less and 2 for greater. A value of 3 means
+// the comparison is implemented by the guest.
+fn natural_order(a:u64,b:u64) -> u64 needs {native} {
+    let k = kind_of(a);
+    if k == JAVA_STRING && b >= STRING {
+        let x = address(a);
+        let y = address(b);
+        let n = min(length(a),length(b));
+        charge(n);
+        let order = fold i in range(n) with state = 0 {
+            let c = unit_at(x,i);
+            let d = unit_at(y,i);
+            if state != 0 || c == d { state } else { if c < d { 1 } else { 2 } }
+        };
+        if order != 0 || length(a) == length(b) { order } else { if length(a) < length(b) { 1 } else { 2 } }
+    } else {
+    if k == kind_of(b) && (k == FLOAT || k == DOUBLE) {
+        let ord = real_order(k,prop(a,TITLE),prop(b,TITLE));
+        if ord == 0 { 0 } else { if negative(ord) { 1 } else { 2 } }
+    } else {
+    if k == kind_of(b) && (k == INTEGER || k == LONG || k == BOOLEAN || k == SHORT || k == BYTE || k == CHARACTER) {
+        let x = prop(a,TITLE);
+        let y = prop(b,TITLE);
+        if x == y { 0 } else {
+            let before = if k == LONG { long_less(x,y) } else { less(x,y) };
+            if before { 1 } else { 2 }
+        }
+    } else { 3 }}}
+}
+private fn sort_decide(job:u64,before:bool) -> unit needs {native} {
+    let mid = sat_add(prop(job,SORT_LO),prop(job,SORT_HI))/2;
+    if before { set(job,SORT_HI,mid) } else { set(job,SORT_LO,sat_add(mid,1)) }
+}
+fn guest_compare(m:u64,job:u64,order:u64,left:u64,right:u64) -> unit needs {native} {
+    let call = order_arguments(order,left,right);
+    let cmp = call.cmp; let a = call.left; let b = call.right;
+    let t = type_of(if cmp == 0 { a } else { cmp });
+    check(t != WORD,"Unsupported natural Java ordering",0);
+    let target = if cmp == 0 { named_method(t,"compareTo","(Ljava/lang/Object;)I",true) }
+        else { named_method(t,"compare","(Ljava/lang/Object;Ljava/lang/Object;)I",true) };
+    if target == 0 { unhandled("ordering",descriptor(t),0) };
+    let method = sat_sub(target,1);
+    let n = if cmp == 0 { 2 } else { 3 };
+    save(ARGS,if cmp == 0 { a } else { cmp });
+    save(ARGS+1,if cmp == 0 { b } else { a });
+    save(ARGS+2,b);
+    validate_call(method,false,n);
+    // A direct Comparator.compare forwards the guest int result unchanged.
+    if job != 0 { put(frame(),PC,wrap_mul(sat_add(m,1),STRING) | job) };
+    enter_method(method,n,false)
+}
+private fn sort_place(job:u64,items:u64,from:u64,to:u64) -> unit needs {native} {
+    if to < from {
+        let value = get(items,from);
+        let src = wrap_mul(sat_add(items,to),8);
+        let n = sat_sub(from,to);
+        charge(n);
+        let moved = packed_copy(sat_add(src,8),src,wrap_mul(n,8));
+        put(items,to,value)
+    };
+    set(job,SORT_STEP,sat_add(from,1));
+    set(job,SORT_LO,0);
+    set(job,SORT_HI,sat_add(from,1))
+}
+private fn advance_sort(m:u64,job:u64) -> bool needs {native} {
+    let dest = prop(job,TITLE);
+    let cmp = prop(job,TAG);
+    let n = prop(job,ARRAY_LENGTH);
+    let items = prop(job,ARRAY_START);
+    let start = prop(job,X);
+    check(kind_of(dest) == ARRAY || prop(dest,ARRAY_LENGTH) == n,"Java list changed during sort",n);
+    while prop(job,SORT_STEP) < n {
+        charge(1);
+        let i = prop(job,SORT_STEP);
+        let lo = prop(job,SORT_LO);
+        let hi = prop(job,SORT_HI);
+        if lo == hi { sort_place(job,items,i,lo) } else {
+            let a = get(items,i);
+            let b = get(items,sat_add(lo,hi)/2);
+            if cmp == 0 && (a == 0 || b == 0) { let failed = null_pointer(); break };
+            let order = sdk_order(cmp,a,b);
+            if cell(EXCEPTION_REF) != 0 { break };
+            if cmp == 0 && order == 3 && (type_of(a) == WORD || definition(type_of(a)) == 0) {
+                raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/ClassCastException;")))); break
+            };
+            if order == 3 { guest_compare(m,job,cmp,a,b); break };
+            sort_decide(job,order == 1)
+        }
+    };
+    let done = prop(job,SORT_STEP) >= n;
+    if done {
+        let array = if kind_of(dest) == ARRAY { dest } else { prop(dest,TAG) };
+        if array == 0 { for i in range(n) { let old = list_replace(dest,i,get(items,i)); } } else {
+            // All items originated in this very array. A comparator only
+            // returns ordering information, never a replacement element.
+            charge(n);
+            let moved = packed_copy(wrap_mul(array_entry(array,start),8),wrap_mul(items,8),wrap_mul(n,8));
+        }
+    };
+    done
+}
+private fn sort_objects(m:u64,dest:u64,start:u64,n:u64,cmp:u64) -> u64 needs {native} {
+    if n > 1 {
+        let items = reserve(n);
+        if kind_of(dest) == ARRAY {
+            let copied = packed_copy(wrap_mul(items,8),wrap_mul(array_entry(dest,start),8),wrap_mul(n,8));
+        } else { for i in range(n) { put(items,i,list_value(dest,i)) } };
+        let job = new_object(SORT_JOB,WORD);
+        set(job,TITLE,dest);
+        set(job,X,start);
+        set(job,TAG,cmp);
+        set(job,ARRAY_START,items);
+        set(job,ARRAY_LENGTH,n);
+        set(job,SORT_HI,1);
+        set(job,SORT_STEP,1);
+        let done = advance_sort(m,job);
+    };
+    0
+}
+fn sort_list(m:u64,list:u64,cmp:u64) -> u64 needs {native} {
+    if list == 0 { null_pointer() } else {
+        check(kind_of(list) == LIST && prop(list,ENABLED) == 0,"Expected mutable Java list",0);
+        let dest = collection_source(list);
+        sort_objects(m,dest,0,prop(dest,ARRAY_LENGTH),cmp)
+    }
+}
+fn resume_sort(f:u64,m:u64,job:u64) -> unit needs {native} {
+    check(cell(RESULT_KIND) == 1,"Invalid Java comparator result",m);
+    sort_decide(job,negative(cell(RESULT)));
+    if advance_sort(m,job) {
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,0)
+    }
+}
+
+// Primitive arrays need no callbacks. A bottom-up merge avoids consuming
+// the guest call stack and bounds work even for reverse-ordered inputs.
+private fn primitive_less(c:u64,x:u64,y:u64) -> bool {
+    if c == 74 { long_less(x,y) } else {
+    if c == 70 || c == 68 { negative(real_order(if c == 70 { FLOAT } else { DOUBLE },x,y)) } else { less(x,y) }}
+}
+private fn sort_primitive(array:u64,start:u64,n:u64) -> u64 needs {native} {
+    if n > 1 {
+        let c = array_element(array);
+        let base = array_entry(array,start);
+        let tmp = reserve(n);
+        let last = fold level in range(15) with width = 1 {
+            if width >= n { width } else {
+                charge(wrap_mul(2,n));
+                let stride = wrap_mul(width,2);
+                let count = if stride != 0 { sat_add(n,sat_sub(stride,1))/stride } else { 0 };
+                for i in range(count) {
+                    let begin = wrap_mul(i,stride);
+                    let mid = min(sat_add(begin,width),n);
+                    let end = min(sat_add(begin,stride),n);
+                    let final_left = fold j in range(sat_sub(end,begin)) with left = begin {
+                        let right = sat_sub(sat_add(mid,j),sat_sub(left,begin));
+                        if right < end && (left >= mid || primitive_less(c,get(base,right),get(base,left))) {
+                            put(tmp,sat_add(begin,j),get(base,right)); left
+                        } else {
+                            put(tmp,sat_add(begin,j),get(base,left)); sat_add(left,1)
+                        }
+                    };
+                };
+                let moved = packed_copy(wrap_mul(base,8),wrap_mul(tmp,8),wrap_mul(n,8));
+                stride
+            }
+        };
+        // No guest code can run during the merge.
+        save(NVALUES,sat_sub(cell(NVALUES),n));
+        save(NEW_VALUES,sat_sub(cell(NEW_VALUES),n))
+    };
+    0
+}
+fn sort_array(m:u64) -> u64 needs {native} {
+    let p = method_proto(m);
+    let array = arg(0);
+    let comparator = signature(p,"([Ljava/lang/Object;Ljava/util/Comparator;)V") ||
+        signature(p,"([Ljava/lang/Object;IILjava/util/Comparator;)V");
+    let objects = comparator || signature(p,"([Ljava/lang/Object;)V") || signature(p,"([Ljava/lang/Object;II)V");
+    let range = count_types(parameters(p)) >= 3;
+    if !objects && !(signature(p,"([I)V") || signature(p,"([III)V") || signature(p,"([J)V") || signature(p,"([JII)V") ||
+        signature(p,"([B)V") || signature(p,"([BII)V") || signature(p,"([C)V") || signature(p,"([CII)V") ||
+        signature(p,"([S)V") || signature(p,"([SII)V") || signature(p,"([F)V") || signature(p,"([FII)V") ||
+        signature(p,"([D)V") || signature(p,"([DII)V")) { reject_method(m); 0 } else {
+    if array == 0 { null_pointer() } else {
+        let n = array_size(array);
+        let start = if range { arg(1) } else { 0 };
+        let end = if range { arg(2) } else { n };
+        if less(end,start) { illegal_argument("fromIndex exceeds toIndex") } else {
+        if negative(start) || end > n { array_index_error() } else {
+            check(objects == (storage_kind(array_element(array)) == 2),"Incompatible sort array",m);
+            if objects {
+                let cmp = if comparator { arg(if range { 3 } else { 1 }) } else { 0 };
+                sort_objects(m,array,start,sat_sub(end,start),cmp)
+            } else { sort_primitive(array,start,sat_sub(end,start)) }
+        }}
+    }}
+}

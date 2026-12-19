@@ -1,0 +1,129 @@
+// One Choreographer per guest main looper. Deadlines use uptime while
+// FrameCallback receives the browser's presentation timestamp in nanos.
+// Extract the ready batch before running any callbacks, so a callback
+// posted by doFrame always waits for another animation frame.
+const CHOREOGRAPHER:u64 = 211;
+const FRAME_EVENT:u64 = 212;
+const ANIMATION_UTILS:u64 = 480;
+const ANIMATION_TIME:u64 = 151870;
+const FRAME_TIME_LOCK:u64 = 151871;
+const FRAME_CLOCK:u64 = 19986;
+const FRAME_ENTRY:u64 = 19987;
+const FRAME_PREVIOUS:u64 = 19988;
+const FRAME_LIMIT:u64 = 64;
+
+private fn frame_clock() -> u64 needs { native } {
+    check(cell(CURRENT_THREAD) == 0,"Android Choreographer requires a main looper",0);
+    if cell(FRAME_CLOCK) == 0 { save(FRAME_CLOCK,new_object(CHOREOGRAPHER,WORD)) };
+    cell(FRAME_CLOCK)
+}
+private fn add_frame(clock:u64,listener:u64,delay:u64) -> u64 needs { native } {
+    if listener == 0 { null_pointer() } else {
+        let count = prop(clock,ARRAY_LENGTH);
+        check(count < FRAME_LIMIT,"Too many pending Android frame callbacks",count);
+        let event = new_object(FRAME_EVENT,WORD);
+        set(event,TAG,listener);
+        if delay != 0 && delay < LONG_SIGN { set(event,IDENTIFIER,sat_add(monotonic_ms(),delay)) };
+        let last = prop(clock,LAST);
+        if last == 0 { set(clock,FIRST,event) } else { set(last,NEXT,event) };
+        set(clock,LAST,event);
+        set(clock,ARRAY_LENGTH,sat_add(count,1));
+        0
+    }
+}
+private fn extract_frames(clock:u64,remove:u64,now:u64,nanos:u64) -> u64 needs { native } {
+    save(FRAME_ENTRY,prop(clock,FIRST));
+    save(FRAME_PREVIOUS,0);
+    let count = prop(clock,ARRAY_LENGTH);
+    while cell(FRAME_ENTRY) != 0 {
+        charge(1);
+        let event = cell(FRAME_ENTRY);
+        let listener = prop(event,TAG);
+        let next = prop(event,NEXT);
+        if (remove == 0 && prop(event,IDENTIFIER) <= now) || remove == listener {
+            let previous = cell(FRAME_PREVIOUS);
+            if previous == 0 { set(clock,FIRST,next) } else { set(previous,NEXT,next) };
+            if next == 0 { set(clock,LAST,previous) };
+            set(clock,ARRAY_LENGTH,sat_sub(prop(clock,ARRAY_LENGTH),1));
+            if remove == 0 {
+                let callback = named_method(type_of(listener),"doFrame","(J)V",true);
+                check(callback != 0,"Missing Android frame callback",0);
+                enqueue_call(listener,callback,3,nanos & WORD,nanos/4294967296,0,clock)
+            }
+        } else { save(FRAME_PREVIOUS,event) };
+        save(FRAME_ENTRY,next)
+    };
+    sat_sub(count,prop(clock,ARRAY_LENGTH))
+}
+fn choreographer_call(m:u64,ref:u64,shared:bool) -> u64 needs { native } {
+    if shared && api(m,"getInstance","()Landroid/view/Choreographer;") { frame_clock() } else {
+    if !shared && api(m,"postFrameCallback","(Landroid/view/Choreographer$FrameCallback;)V") {
+        add_frame(ref,arg(1),0)
+    } else {
+    if !shared && api(m,"postFrameCallbackDelayed","(Landroid/view/Choreographer$FrameCallback;J)V") {
+        add_frame(ref,arg(1),pair(arg(2),arg(3)))
+    } else {
+    if !shared && api(m,"removeFrameCallback","(Landroid/view/Choreographer$FrameCallback;)V") {
+        if arg(1) == 0 { null_pointer() } else { let removed = extract_frames(ref,arg(1),0,0); 0 }
+    } else { reject_method(m); 0 }
+    }}}
+}
+export fn frame_delay() -> u64 needs { native } {
+    earliest(animator_delay(),earliest(choreographer_delay(),post_delay(POST_FRAME)))
+}
+private fn choreographer_delay() -> u64 needs { native } {
+    let clock = cell(FRAME_CLOCK);
+    if cell(PAUSED) != 0 || cell(FINISHED) != 0 { 0 } else {
+    if cell(CANVAS_AGAIN) != 0 { 1 } else {
+    if clock == 0 || prop(clock,FIRST) == 0 { 0 } else {
+        save(FRAME_ENTRY,prop(clock,FIRST));
+        let when = fold i in range(prop(clock,ARRAY_LENGTH)) with first = LONG_SIGN {
+            let event = cell(FRAME_ENTRY);
+            save(FRAME_ENTRY,prop(event,NEXT));
+            min(first,prop(event,IDENTIFIER))
+        };
+        if when == 0 { 1 } else { max(1,min(2147483647,sat_sub(when,monotonic_ms()))) }
+    }}}
+}
+export fn frame_tick(nanos:u64) -> bool needs { native } {
+    let clock = cell(FRAME_CLOCK);
+    let invalid = cell(CANVAS_AGAIN) != 0 && cell(PAUSED) == 0 && cell(FINISHED) == 0;
+    let callbacks = clock != 0 && prop(clock,FIRST) != 0;
+    if !callbacks && cell(ANIMATOR_HEAD) == 0 && cell(POST_FRAME) == 0 || cell(PAUSED) != 0 || cell(FINISHED) != 0 { invalid } else {
+        check(cell(DEPTH) == 0 && cell(JOB_COUNT) == 0,"Android frame reentry",0);
+        event_budget();
+        // A Choreographer batch can recompose an entire activity.
+        // All callbacks fired by this pulse share one bounded budget.
+        save(STEPS,16000000);
+        save(WORK,48000000);
+        save(FRAME_TIME_LOCK,sat_add(nanos/1000000,1));
+        let batch = callbacks && extract_frames(clock,0,monotonic_ms(),nanos) != 0;
+        let animators = if cell(ANIMATOR_HEAD) == 0 { 0 } else { animator_snapshot() };
+        let posted = cell(POST_FRAME) != 0 && run_posts(POST_FRAME);
+        if batch && !posted { run_callbacks(); drain_fragments() };
+        let animated = animators != 0 && animator_tick(animators);
+        if animated { run_callbacks(); drain_fragments() };
+        save(FRAME_TIME_LOCK,0);
+        collect_if_needed();
+        batch || posted || animated || invalid
+    }
+}
+private fn earliest(a:u64,b:u64) -> u64 {
+    if a == 0 || b == 0 { max(a,b) } else { min(a,b) }
+}
+// The host only requests timeouts and animation frames while needed.
+// Paused, disposed and idle tasks do not run a continuous polling loop.
+export fn wake_delay() -> u64 needs { native } {
+    let interval = frame_delay();
+    earliest(earliest(touch_delay(),worker_delay()),earliest(post_delay(POST_TIME),if interval > 1 { interval } else { 0 }))
+}
+
+
+// AnimationUtils uses the delivered frame timestamp across callbacks,
+// retaining uptime monotonicity if a frame was dispatched late.
+fn animation_time() -> u64 needs { native } {
+    let locked = cell(FRAME_TIME_LOCK);
+    let now = if locked == 0 { monotonic_ms() } else { sat_sub(locked,1) };
+    save(ANIMATION_TIME,max(cell(ANIMATION_TIME),now));
+    cell(ANIMATION_TIME)
+}

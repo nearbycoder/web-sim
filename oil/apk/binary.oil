@@ -1,0 +1,119 @@
+record Span(at: u64, size: u64, wide: bool);
+// ResChunk_header and ResStringPool_header are shared by binary Android
+// XML and resources.arsc. The installer copies one input at a time after
+// the workspace header. All positions are absolute byte offsets.
+const BASE: u64 = 65536;
+const LIMIT: u64 = 0;
+const CURSOR: u64 = 1;
+const NO_INDEX: u64 = 4294967295;
+extern fn invalid(reason: bytes) -> unit needs { native };
+
+export fn start_offset() -> u64 { BASE }
+export fn input_limit() -> u64 { 33554424 - BASE }
+
+fn number_field(key: bytes, value: u64) -> unit needs { native } {
+    put_number(cell(FIELDS),key,value)
+}
+fn text_field(key: bytes, start: u64, size: u64, wide: bool) -> unit needs { native } {
+    if size > 8192 { invalid("Oversized Android manifest string.") };
+    let mark = scope_mark();
+    let value = decode(start,size,wide);
+    if equal(key,"permission") { append(cell(PERMISSIONS),value) } else {
+    if equal(key,"widgetProvider") { append(cell(WIDGET_PROVIDERS),value) } else {
+    put(cell(FIELDS),key,value) }};
+    scope_release(mark)
+}
+
+fn save(slot: u64, n: u64) -> unit needs { native } { let wrote = put_cell(slot,n); }
+fn expect(okay: bool) -> unit needs { native } {
+    if !okay { invalid("Malformed Android resource or manifest.") }
+}
+fn range_ok(at: u64, size: u64, end: u64) -> bool {
+    at >= BASE && at <= end && size <= sat_sub(end,at)
+}
+fn u8(p: u64) -> u64[0..=255] needs { native } {
+    expect(p < cell(LIMIT) && p >= BASE);
+    packed_get(p) & 255
+}
+fn u16(p: u64) -> u64[0..=65535] needs { native } {
+    expect(range_ok(p,2,cell(LIMIT)));
+    packed_word(p) & 65535
+}
+fn u32le(p: u64) -> u64[0..=4294967295] needs { native } {
+    expect(range_ok(p,4,cell(LIMIT)));
+    packed_word(p) & 4294967295
+}
+fn offset(n: u64) -> u64[0..=33554431] needs { native } {
+    expect(n < 33554432);
+    n & 33554431
+}
+fn chunk_end(address: u64, limit: u64) -> u64 needs { native } {
+    let p = offset(address);
+    expect(range_ok(p,8,limit));
+    let size = u32le(p+4);
+    let header = u16(p+2);
+    expect(header >= 8 && size >= header && size <= sat_sub(limit,p));
+    p+size
+}
+fn input(n: u64, kind: u64) -> u64 needs { native } {
+    expect(n >= 8 && n <= input_limit());
+    save(LIMIT,BASE+offset(n));
+    expect(u16(BASE) == kind);
+    let end = chunk_end(BASE,cell(LIMIT));
+    save(CURSOR,BASE+u16(BASE+2));
+    end
+}
+
+
+// UTF-8 entries prefix both their UTF-16 unit count and their byte count.
+// UTF-16 entries contain a single one- or two-word count.
+private fn pool_item(address: u64, end: u64, wide: bool) -> Span needs { native } {
+    let p = offset(address);
+    if wide {
+        let prefix = u16(p);
+        let long = (prefix & 32768) != 0;
+        let units = if long { (prefix & 32767)*65536+u16(p+2) } else { prefix };
+        let data = p + (if long { 4 } else { 2 });
+        let size = units*2;
+        expect(range_ok(data,size+2,end) && u16(data+size) == 0);
+        Span(data,size,true)
+    } else {
+        let size_at = p + (if u8(p) >= 128 { 2 } else { 1 });
+        let prefix = u8(size_at);
+        let size = if prefix >= 128 { (prefix & 127)*256+u8(size_at+1) } else { prefix };
+        let data = size_at + (if prefix >= 128 { 2 } else { 1 });
+        expect(range_ok(data,size+1,end) && u8(data+size) == 0);
+        Span(data,size,false)
+    }
+}
+fn string_span(address: u64, index: u64) -> Span needs { native } {
+    let pool = offset(address);
+    expect(pool >= BASE && u16(pool) == 1);
+    let header = u16(pool+2);
+    let end = chunk_end(pool,cell(LIMIT));
+    let count = u32le(pool+8);
+    let data = pool+u32le(pool+20);
+    expect(header >= 28 && index < count && data <= end && range_ok(pool+header,count*4,data));
+    let offset = u32le(pool+header+offset(index)*4);
+    expect(data+offset < end);
+    pool_item(data+offset,end,(u32le(pool+16) & 256) == 0)
+}
+fn emit(key: bytes, pool: u64, index: u64) -> unit needs { native } {
+    if index != NO_INDEX {
+        let s = string_span(pool,index);
+        text_field(key,s.at,s.size,s.wide)
+    }
+}
+fn is_name(pool: u64, index: u64, ascii: bytes) -> bool needs { native } {
+    if index == NO_INDEX { false } else {
+        let s = string_span(pool,index);
+        let step = if s.wide { 2 } else { 1 };
+        if s.size != len(ascii)*step { false } else {
+            fold i in range(len(ascii)) with same = true {
+                let here = offset(s.at)+(i & 65535)*step;
+                same && u8(here) == byte_or(ascii,i,0) && (!s.wide || u8(here+1) == 0)
+            }
+        }
+    }
+}
+

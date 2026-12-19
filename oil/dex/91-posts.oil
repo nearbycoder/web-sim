@@ -1,0 +1,195 @@
+// Main-looper posts stay entirely local to this application. One queue
+// wakes on elapsed uptime, another joins the next eligible animation frame.
+// An unattached View owns its pending posts until its first attachment.
+const POST_EVENT:u64 = 306;
+const POST_TIME:u64 = 968762;
+const POST_FRAME:u64 = 968763;
+const POST_SERIAL:u64 = 968764;
+const POST_COUNT:u64 = 968765;
+const POST_CURRENT:u64 = 968766;
+const POST_PREVIOUS:u64 = 968767;
+const POST_FOUND:u64 = 968768;
+const VIEW_POSTS:u64 = 46;
+const POST_LIMIT:u64 = 128;
+const POST_DUE:u64 = IDENTIFIER;
+const POST_OWNER:u64 = PARENT;
+const POST_ANIMATION:u64 = ENABLED;
+const POST_ORDER:u64 = W;
+
+private fn link_post(event:u64,when:u64) -> unit needs { native } {
+    check(cell(POST_COUNT) < POST_LIMIT,"Too many pending Android callbacks",cell(POST_COUNT));
+    let slot = if prop(event,POST_ANIMATION) == 0 { POST_TIME } else { POST_FRAME };
+    set(event,POST_DUE,when);
+    bump(POST_COUNT,1); bump(POST_SERIAL,1);
+    set(event,POST_ORDER,cell(POST_SERIAL));
+    save(POST_CURRENT,cell(slot)); save(POST_PREVIOUS,0);
+    while cell(POST_CURRENT) != 0 && prop(cell(POST_CURRENT),POST_DUE) <= when {
+        charge(1);
+        save(POST_PREVIOUS,cell(POST_CURRENT));
+        save(POST_CURRENT,prop(cell(POST_CURRENT),NEXT))
+    };
+    set(event,NEXT,cell(POST_CURRENT));
+    if cell(POST_PREVIOUS) == 0 { save(slot,event) } else { set(cell(POST_PREVIOUS),NEXT,event) }
+}
+private fn schedule_post(event:u64,absolute:bool) -> unit needs { native } {
+    let delay = prop(event,POST_DUE);
+    let due = if absolute { delay } else { sat_add(monotonic_ms(),delay) };
+    if prop(event,POST_ANIMATION) == 0 && prop(event,TAG) == 0 && delay == 0 {
+        enqueue_runnable(prop(event,TITLE),0,prop(event,POST_OWNER))
+    } else { link_post(event,due) }
+}
+fn attach_posts(view:u64) -> unit needs { native } {
+    let first = member_get(view,VIEW_POSTS,0);
+    if first != 0 {
+        member_remove(view,VIEW_POSTS);
+        let rest = fold i in range(POST_LIMIT) with current = first {
+            if current == 0 { 0 } else {
+                let next = prop(current,NEXT);
+                schedule_post(current,false);
+                next
+            }
+        };
+        check(rest == 0,"Invalid Android view callbacks",0)
+    }
+}
+fn schedule_executor(pool:u64,job:u64,ms:u64) -> u64 needs { native } {
+    post_task(pool,job,0,ms,false,false,false)
+}
+private fn post_task(owner:u64,job:u64,token:u64,ms:u64,absolute:bool,animation:bool,view:bool) -> u64 needs { native } {
+    if job == 0 { null_pointer() } else {
+        let event = new_object(POST_EVENT,WORD);
+        set(event,POST_OWNER,owner); set(event,TITLE,job); set(event,TAG,token);
+        set(event,POST_DUE,if ms >= LONG_SIGN { 0 } else { ms });
+        set(event,POST_ANIMATION,bit(animation));
+        if view && !attached(owner) {
+            let first = member_get(owner,VIEW_POSTS,0);
+            if first == 0 { member_set(owner,VIEW_POSTS,event) } else {
+                save(POST_CURRENT,first); save(POST_PREVIOUS,1);
+                while prop(cell(POST_CURRENT),NEXT) != 0 {
+                    charge(1); bump(POST_PREVIOUS,1);
+                    save(POST_CURRENT,prop(cell(POST_CURRENT),NEXT))
+                };
+                check(cell(POST_PREVIOUS) < POST_LIMIT,"Too many unattached View posts",0);
+                set(cell(POST_CURRENT),NEXT,event)
+            }
+        } else { schedule_post(event,absolute) };
+        1
+    }
+}
+private fn visit_posts(owner:u64,job:u64,token:u64,slot:u64,cancel:bool) -> unit needs { native } {
+    save(POST_CURRENT,if slot == 0 { member_get(owner,VIEW_POSTS,0) } else { cell(slot) });
+    save(POST_PREVIOUS,0);
+    while cell(POST_CURRENT) != 0 {
+        charge(1);
+        let event = cell(POST_CURRENT);
+        let next = prop(event,NEXT);
+        if prop(event,POST_OWNER) == owner && (job == 0 || prop(event,TITLE) == job) &&
+            (token == 0 || prop(event,TAG) == token) {
+            save(POST_FOUND,1);
+            if !cancel { break };
+            if cell(POST_PREVIOUS) != 0 { set(cell(POST_PREVIOUS),NEXT,next) } else {
+                if slot == 0 { member_set(owner,VIEW_POSTS,next) } else { save(slot,next) }
+            };
+            if slot != 0 { save(POST_COUNT,sat_sub(cell(POST_COUNT),1)) }
+        } else { save(POST_PREVIOUS,event) };
+        save(POST_CURRENT,next)
+    }
+}
+private fn pending_posts(owner:u64,job:u64,token:u64,view:bool,cancel:bool) -> u64 needs { native } {
+    save(POST_FOUND,0);
+    if view { visit_posts(owner,job,token,0,cancel) };
+    visit_posts(owner,job,token,POST_TIME,cancel);
+    visit_posts(owner,job,token,POST_FRAME,cancel);
+    if token == 0 {
+        if cancel { cancel_calls(owner,job) } else {
+            for i in range(sat_sub(cell(JOB_COUNT),cell(JOB_INDEX))) {
+                let at = sat_add(JOBS,wrap_mul(sat_add(cell(JOB_INDEX),i),8));
+                if get(at,6) == owner && cell(at) == job { save(POST_FOUND,1); break }
+            }
+        }
+    };
+    if view && cancel { 1 } else { cell(POST_FOUND) }
+}
+// Insert immediately before pending jobs. The currently executing
+// callback remains in place for nested dispatch and parked workers.
+private fn post_front(owner:u64,job:u64) -> u64 needs { native } {
+    if job == 0 { null_pointer() } else {
+        let first = cell(JOB_INDEX);
+        let count = cell(JOB_COUNT);
+        let begin = sat_add(JOBS,wrap_mul(first,8));
+        let n = sat_sub(count,first);
+        check(count < 128,"Android callback limit exceeded",count);
+        if n != 0 {
+            charge(wrap_mul(n,8));
+            let copied = packed_copy(wrap_mul(sat_add(begin,8),8),wrap_mul(begin,8),wrap_mul(n,64));
+        };
+        save(JOB_COUNT,first);
+        enqueue_runnable(job,0,owner);
+        save(JOB_COUNT,sat_add(count,1));
+        1
+    }
+}
+fn post_call(m:u64,ref:u64,view:bool) -> u64 needs { native } {
+    if view && api(m,"scheduleDrawable","(Landroid/graphics/drawable/Drawable;Ljava/lang/Runnable;J)V") {
+        if arg(1) != 0 && arg(1) == prop(ref,BACKGROUND) {
+            let posted = post_task(ref,arg(2),arg(1),pair(arg(3),arg(4)),true,false,true);
+        };
+        0
+    } else {
+    if view && (api(m,"unscheduleDrawable","(Landroid/graphics/drawable/Drawable;)V") ||
+        api(m,"unscheduleDrawable","(Landroid/graphics/drawable/Drawable;Ljava/lang/Runnable;)V")) {
+        if arg(1) != 0 {
+            let job = if api(m,"unscheduleDrawable","(Landroid/graphics/drawable/Drawable;)V") { 0 } else { arg(2) };
+            let removed = pending_posts(ref,job,arg(1),true,true);
+        };
+        0
+    } else {
+    if !view && api(m,"postAtFrontOfQueue","(Ljava/lang/Runnable;)Z") { post_front(ref,arg(1)) } else {
+    if api(m,"post","(Ljava/lang/Runnable;)Z") { post_task(ref,arg(1),0,0,false,false,view) } else {
+    if api(m,"postDelayed","(Ljava/lang/Runnable;J)Z") { post_task(ref,arg(1),0,pair(arg(2),arg(3)),false,false,view) } else {
+    if view && api(m,"postOnAnimation","(Ljava/lang/Runnable;)V") { post_task(ref,arg(1),0,0,false,true,true) } else {
+    if view && api(m,"postOnAnimationDelayed","(Ljava/lang/Runnable;J)V") { post_task(ref,arg(1),0,pair(arg(2),arg(3)),false,true,true) } else {
+    if !view && api(m,"postAtTime","(Ljava/lang/Runnable;J)Z") { post_task(ref,arg(1),0,pair(arg(2),arg(3)),true,false,false) } else {
+    if !view && (api(m,"postAtTime","(Ljava/lang/Runnable;Ljava/lang/Object;J)Z") ||
+        api(m,"postDelayed","(Ljava/lang/Runnable;Ljava/lang/Object;J)Z")) {
+        post_task(ref,arg(1),arg(2),pair(arg(3),arg(4)),matches(method_name(m),"postAtTime"),false,false)
+    } else {
+    if api(m,"removeCallbacks",if view { "(Ljava/lang/Runnable;)Z" } else { "(Ljava/lang/Runnable;)V" }) {
+        if arg(1) == 0 { bit(view) } else { pending_posts(ref,arg(1),0,view,true) }
+    } else {
+    if !view && api(m,"removeCallbacks","(Ljava/lang/Runnable;Ljava/lang/Object;)V") {
+        if arg(1) == 0 { 0 } else { pending_posts(ref,arg(1),arg(2),false,true) }
+    } else {
+    if !view && api(m,"removeCallbacksAndMessages","(Ljava/lang/Object;)V") { pending_posts(ref,0,arg(1),false,true) } else {
+    if !view && api(m,"hasCallbacks","(Ljava/lang/Runnable;)Z") { pending_posts(ref,arg(1),0,false,false) }
+    else { reject_method(m); 0 }
+    }}}}}}}}}}}}
+}
+fn post_delay(slot:u64) -> u64 needs { native } {
+    if cell(slot) == 0 || cell(PAUSED) != 0 || cell(FINISHED) != 0 { 0 } else {
+        max(1,min(2147483647,sat_sub(prop(cell(slot),POST_DUE),monotonic_ms())))
+    }
+}
+// A runnable can cancel its siblings or post another frame. New records
+// are never drained recursively into the current batch.
+fn run_posts(slot:u64) -> bool needs { native } {
+    let cutoff = cell(POST_SERIAL);
+    let now = monotonic_ms();
+    let first = cell(slot);
+    while cell(slot) != 0 && cell(FINISHED) == 0 {
+        let event = cell(slot);
+        if prop(event,POST_DUE) > now || prop(event,POST_ORDER) > cutoff { break };
+        save(slot,prop(event,NEXT));
+        save(POST_COUNT,sat_sub(cell(POST_COUNT),1));
+        let owner = prop(event,POST_OWNER);
+        let task = prop(event,TITLE);
+        if kind_of(owner) == EXECUTOR {
+            if prop(owner,ENABLED) != 0 && (kind_of(task) != FUTURE_TASK || prop(task,FUTURE_STATE) == 0) {
+                submit_job(owner,task)
+            }
+        } else { enqueue_runnable(task,0,owner) };
+        run_callbacks(); drain_fragments()
+    };
+    first != cell(slot)
+}
+

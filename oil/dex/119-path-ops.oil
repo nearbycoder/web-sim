@@ -1,0 +1,450 @@
+// Path.op runs synchronously without callbacks. Keep both inputs immutable
+// until the last copy, including when the result aliases either operand.
+// Borrow SHADOW for this call only. Segments store two packed float32 points
+// and a cut-list head. All predicates operate on promoted coordinates.
+const PO_MASK:u64 = SHADOW; // occupied regions for outside, A, B, A and B
+const PO_N:u64 = SHADOW+4;
+const PO_START:u64 = SHADOW+5;
+const PO_PREV:u64 = SHADOW+6;
+const PO_SLACK:u64 = SHADOW+7;
+const PO_BAD:u64 = SHADOW+8;
+const PO_COUNT:u64 = SHADOW+9;
+const PO_CONTOUR:u64 = SHADOW+10;
+const PO_CUT_COUNT:u64 = SHADOW+11;
+const PO_LINK:u64 = SHADOW+12;
+const PO_PIECE_COUNT:u64 = SHADOW+13;
+const PO_WINDS:u64 = SHADOW+14; // A/B winding above, then A/B jumps across
+const PO_DUP:u64 = SHADOW+18;
+const PO_KEPT:u64 = SHADOW+19;
+const PO_NEXT:u64 = SHADOW+20;
+const PO_SEGMENTS:u64 = SHADOW+64;
+const PO_CUTS:u64 = SHADOW+2048; // two cells per inserted point
+const PO_PIECES:u64 = SHADOW+4096; // start, end, input index
+const PO_EDGES:u64 = SHADOW+8192; // start, end, visited
+const PO_RESULT:u64 = SHADOW+40000; // up to 10,000 eight-cell verbs
+const PO_LIMIT:u64 = 640;
+const PO_MAX_PIECES:u64 = 768;
+
+private fn op_pay(n:u64) -> bool needs { native } {
+    if sat_add(n,2000) > cell(WORK) { false } else { charge(n); true }
+}
+private fn op_prepare(a:u64,b:u64,mode:u64) -> unit needs { native } {
+    for i in range(4) {
+        let x = ((i & 1) != 0) != ((prop(a,INK) & 2) != 0);
+        let y = ((i & 2) != 0) != ((prop(b,INK) & 2) != 0);
+        let inside = if mode == 0 { x && !y } else {
+            if mode == 1 { x && y } else {
+            if mode == 2 { x || y } else {
+            if mode == 3 { x != y } else { y && !x }}}};
+        put(PO_MASK,i,bit(inside))
+    };
+    save(PO_N,0); save(PO_BAD,0); save(PO_COUNT,0); save(PO_CONTOUR,0)
+}
+// Grow just once and only once the entire output and its size are known.
+private fn op_commit(dst:u64) -> u64 needs { native } {
+    let n = cell(PO_COUNT);
+    let old = prop(dst,W);
+    let tail = old != 0 && path_at(dst,old) == sat_add(cell(VALUE_BASE),cell(NVALUES));
+    let extra = if n <= old { 0 } else { if tail { sat_sub(n,old) } else { n } };
+    let cells = wrap_mul(extra,8);
+    if cell(PO_BAD) != 0 || n > 10000 || cells > sat_sub(cell(VALUE_LIMIT),cell(NVALUES)) ||
+        sat_add(cells,2000) > sat_sub(cell(WORK),wrap_mul(n,8)) { 0 } else {
+        charge(wrap_mul(n,8));
+        if extra != 0 {
+            let start = reserve(cells);
+            if !tail { set(dst,ARRAY_START,start) };
+            set(dst,W,n)
+        };
+        if n != 0 {
+            let copied = packed_copy(wrap_mul(prop(dst,ARRAY_START),8),PO_RESULT*8,wrap_mul(n,64));
+        };
+        set(dst,ARRAY_LENGTH,n); set(dst,PATH_CONTOUR,cell(PO_CONTOUR));
+        set(dst,INK,1 | wrap_mul(cell(PO_MASK),2));
+        1
+    }
+}
+private fn op_x(p:u64) -> u64 { f64_promote_f32_bits(px_low(p)) }
+private fn op_y(p:u64) -> u64 { f64_promote_f32_bits(py_high(p)) }
+private fn op_cross(x:u64,y:u64,u:u64,v:u64) -> u64 {
+    f64_sub_bits(f64_mul_bits(x,v),f64_mul_bits(y,u))
+}
+private fn op_clean(p:u64) -> u64 needs { native } {
+    let x = px_low(p); let y = py_high(p);
+    if !f_finite(x) || !f_finite(y) { save(PO_BAD,1) };
+    pair(if f_zero(x) { 0 } else { x },if f_zero(y) { 0 } else { y })
+}
+private fn op_segment(i:u64) -> u64 { sat_add(PO_SEGMENTS,wrap_mul(i,3)) }
+private fn op_line(p:u64,q:u64) -> unit needs { native } {
+    if p != q {
+        if cell(PO_N) >= PO_LIMIT { save(PO_BAD,1) } else {
+            let s = op_segment(cell(PO_N));
+            save(s,p); put(s,1,q); put(s,2,0);
+            bump(PO_N,1)
+        }
+    }
+}
+private fn op_flatten(path:u64) -> u64 needs { native } {
+    let count = prop(path,ARRAY_LENGTH);
+    save(PO_START,0); save(PO_SLACK,0);
+    for i in range(count) {
+        let at = path_at(path,i);
+        if cell(at) == PATH_MOVE { save(PO_START,i) } else {
+            let e = measure_edge(path,cell(PO_START),i,false);
+            let p = op_clean(e.p);
+            let q = op_clean(e.q);
+            if e.op == PATH_LINE { op_line(p,q) } else {
+                let bend = measure_bend(e);
+                let steps = measure_steps(bend)/2;
+                // A degree <= 3 Bézier departs from its chord by at most
+                // max|B''| / (8*n*n) <= 0.75*bend / (n*n) per interval.
+                let bound = float_ratio(bend,as_float(wrap_mul(steps,steps)));
+                save(PO_SLACK,f_max(cell(PO_SLACK),bound));
+                if !f_finite(bound) || !op_pay(wrap_mul(steps,8)) { save(PO_BAD,1) } else {
+                    save(PO_PREV,p);
+                    for j in range(steps) {
+                        let t = float_ratio(as_float(sat_add(j,1)),as_float(steps));
+                        let pt = op_clean(measure_point(e,t));
+                        op_line(cell(PO_PREV),pt);
+                        save(PO_PREV,pt)
+                    }
+                }
+            }
+        };
+        if cell(at) != PATH_CLOSE && (sat_add(i,1) == count || cell(sat_add(at,8)) == PATH_MOVE) {
+            let line = measure_edge(path,cell(PO_START),sat_add(i,1),true);
+            op_line(op_clean(line.p),op_clean(line.q))
+        };
+        if cell(PO_BAD) != 0 { break }
+    };
+    f64_promote_f32_bits(cell(PO_SLACK))
+}
+
+private fn op_abs(x:u64) -> u64 { x & 9223372036854775807 }
+// A convex curve with convex control polygon contains its chord polygon.
+// Check that every vertex of the inner approximation, including its entire
+// error envelope, lies strictly inside every chord half-plane of the outer.
+private fn op_contains(from:u64,last:u64,begin:u64,end:u64,slack:u64) -> bool needs { native } {
+    let initial = op_segment(from);
+    let a = cell(initial);
+    let b = get(initial,1);
+    let p = cell(op_segment(begin));
+    let sign = op_cross(f64_sub_bits(op_x(b),op_x(a)),f64_sub_bits(op_y(b),op_y(a)),
+        f64_sub_bits(op_x(p),op_x(a)),f64_sub_bits(op_y(p),op_y(a))) & LONG_SIGN;
+    fold i in range(sat_sub(last,from)) with ok = true {
+        if !ok { false } else {
+            let entry = op_segment(sat_add(from,i));
+            let start = cell(entry); let stop = get(entry,1);
+            let x = op_x(start); let y = op_y(start);
+            let dx = f64_sub_bits(op_x(stop),x);
+            let dy = f64_sub_bits(op_y(stop),y);
+            let margin = f64_mul_bits(f64_add_bits(op_abs(dx),op_abs(dy)),slack);
+            fold j in range(sat_sub(end,begin)) with inside = true {
+                let v = cell(op_segment(sat_add(begin,j)));
+                let side = op_cross(dx,dy,f64_sub_bits(op_x(v),x),f64_sub_bits(op_y(v),y));
+                inside && f64_gt_bits(side ^ sign,margin)
+            }
+        }
+    }
+}
+private fn op_convex(ref:u64) -> bool needs { native } {
+    prop(ref,PATH_CONTOUR) == 0 && path_polygon(ref,false,0) == 1 && cell(POLY_TURNS) > 0
+}
+private fn op_copy(ref:u64) -> unit needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    let at = cell(PO_COUNT);
+    let copied = packed_copy(sat_add(PO_RESULT*8,wrap_mul(at,64)),wrap_mul(path_at(ref,0),8),wrap_mul(n,64));
+    save(PO_CONTOUR,at); bump(PO_COUNT,n);
+    if !path_closed(ref,n) {
+        let p = sat_add(PO_RESULT,wrap_mul(cell(PO_COUNT),8));
+        save(p,PATH_CLOSE);
+        for i in range(7) { put(p,sat_add(i,1),0) };
+        bump(PO_COUNT,1)
+    }
+}
+private fn op_equal(a:u64,b:u64) -> bool needs { native } {
+    let n = prop(a,ARRAY_LENGTH);
+    if a == b { true } else { if prop(b,ARRAY_LENGTH) != n { false } else {
+        let x = path_at(a,0);
+        let y = path_at(b,0);
+        fold i in range(wrap_mul(n,8)) with same = true { same && get(x,i) == get(y,i) }
+    }}
+}
+// When the contours cannot intersect, select the original verbs directly.
+// Even-odd output permits a hole regardless of the input directions.
+private fn op_exact(a:u64,b:u64,mid:u64,sa:u64,sb:u64) -> bool needs { native } {
+    let end = cell(PO_N);
+    let zero = cell(PO_MASK);
+    let x = cell(PO_MASK+1);
+    let y = cell(PO_MASK+2);
+    let both = cell(PO_MASK+3);
+    if mid == 0 && end == 0 { true } else {
+    if mid != 0 && !op_convex(a) || mid != end && !op_convex(b) { false } else {
+    if op_equal(a,b) {
+        if both != zero { op_copy(a) };
+        true
+    } else {
+        let r = path_bounds(a);
+        let s = path_bounds(b);
+        if mid == 0 || mid == end || f_lt(r.right,s.left) || f_lt(s.right,r.left) ||
+            f_lt(r.bottom,s.top) || f_lt(s.bottom,r.top) {
+            if mid != 0 && x != zero { op_copy(a) };
+            if mid != end && y != zero { op_copy(b) };
+            true
+        } else {
+            let pairs = wrap_mul(mid,sat_sub(end,mid));
+            if op_pay(pairs) && op_contains(0,mid,mid,end,sb) {
+                if x != zero { op_copy(a) };
+                if both != x { op_copy(b) };
+                true
+            } else {
+            if op_pay(pairs) && op_contains(mid,end,0,mid,sa) {
+                if y != zero { op_copy(b) };
+                if both != y { op_copy(a) };
+                true
+            } else { false }}
+        }
+    }}}
+}
+
+// Split line segments at proper intersections and collinear overlap ends.
+// Each intersection is rounded exactly once, so both edges use the same
+// Android coordinate. Signed zero was canonicalized on the way in.
+private fn op_swap(p:u64,q:u64) -> bool {
+    f64_gt_bits(op_abs(f64_sub_bits(op_y(q),op_y(p))),op_abs(f64_sub_bits(op_x(q),op_x(p))))
+}
+private fn op_axis(p:u64,swap:bool) -> u64 { if swap { op_y(p) } else { op_x(p) } }
+private fn op_cut(s:u64,v:u64) -> unit needs { native } {
+    let p = cell(s); let q = get(s,1);
+    let swap = op_swap(p,q);
+    let x = op_axis(v,swap);
+    let start = op_axis(p,swap);
+    let end = op_axis(q,swap);
+    let inc = f64_lt_bits(start,end);
+    if v != p && v != q && f64_gt_bits(x,f64_min_bits(start,end)) && f64_lt_bits(x,f64_max_bits(start,end)) {
+        save(PO_LINK,sat_add(s,2));
+        while cell(cell(PO_LINK)) != 0 {
+            let entry = cell(cell(PO_LINK));
+            if !op_pay(1) { save(PO_BAD,1); break };
+            let value = op_axis(cell(entry),swap);
+            if f64_eq_bits(x,value) || f64_lt_bits(x,value) == inc { break };
+            save(PO_LINK,sat_add(entry,1))
+        };
+        let link = cell(PO_LINK);
+        let next = cell(link);
+        if next == 0 || cell(next) != v {
+            if sat_add(cell(PO_CUT_COUNT),cell(PO_N)) >= PO_MAX_PIECES ||
+                next != 0 && f64_eq_bits(x,op_axis(cell(next),swap)) { save(PO_BAD,1) } else {
+                let node = sat_add(PO_CUTS,wrap_mul(cell(PO_CUT_COUNT),2));
+                save(node,v); put(node,1,next); save(link,node);
+                bump(PO_CUT_COUNT,1)
+            }
+        }
+    }
+}
+private fn op_intersect(first:u64,second:u64) -> unit needs { native } {
+    let a = cell(first); let b = get(first,1);
+    let c = cell(second); let d = get(second,1);
+    let x = op_x(a); let y = op_y(a);
+    let dx = f64_sub_bits(op_x(b),x);
+    let dy = f64_sub_bits(op_y(b),y);
+    let ux = f64_sub_bits(op_x(d),op_x(c));
+    let uy = f64_sub_bits(op_y(d),op_y(c));
+    let vx = f64_sub_bits(op_x(c),x);
+    let vy = f64_sub_bits(op_y(c),y);
+    let den = op_cross(dx,dy,ux,uy);
+    let s = op_cross(vx,vy,dx,dy);
+    if f64_eq_bits(den,0) {
+        if f64_eq_bits(s,0) {
+            op_cut(first,c); op_cut(first,d); op_cut(second,a); op_cut(second,b)
+        }
+    } else {
+        let t = op_cross(vx,vy,ux,uy);
+        let lo = f64_min_bits(den,0);
+        let hi = f64_max_bits(den,0);
+        if f64_ge_bits(s,lo) && f64_le_bits(s,hi) && f64_ge_bits(t,lo) && f64_le_bits(t,hi) {
+            let v = if f64_eq_bits(t,0) { a } else { if f64_eq_bits(t,den) { b } else {
+                if f64_eq_bits(s,0) { c } else { if f64_eq_bits(s,den) { d } else {
+                    let k = f64_div_bits(t,den);
+                    op_clean(pair(f32_demote_f64_bits(f64_add_bits(x,f64_mul_bits(k,dx))),
+                        f32_demote_f64_bits(f64_add_bits(y,f64_mul_bits(k,dy)))))
+                }}}};
+            op_cut(first,v); op_cut(second,v)
+        }
+    }
+}
+private fn op_piece(i:u64) -> u64 { sat_add(PO_PIECES,wrap_mul(i,3)) }
+private fn op_piece_add(p:u64,q:u64,side:u64) -> unit needs { native } {
+    let at = op_piece(cell(PO_PIECE_COUNT));
+    save(at,p); put(at,1,q); put(at,2,side);
+    bump(PO_PIECE_COUNT,1)
+}
+private fn op_split(mid:u64) -> bool needs { native } {
+    let n = cell(PO_N);
+    save(PO_CUT_COUNT,0); save(PO_PIECE_COUNT,0);
+    if !op_pay(wrap_mul(n,n)/2) { false } else {
+        for i in range(n) {
+            for j in range(i) {
+                op_intersect(op_segment(i),op_segment(j));
+                if cell(PO_BAD) != 0 { break }
+            };
+            if cell(PO_BAD) != 0 { break }
+        };
+        if cell(PO_BAD) != 0 { false } else {
+            for i in range(n) {
+                let s = op_segment(i);
+                let side = bit(i >= mid);
+                save(PO_LINK,get(s,2)); save(PO_PREV,cell(s));
+                while cell(PO_LINK) != 0 {
+                    let node = cell(PO_LINK);
+                    op_piece_add(cell(PO_PREV),cell(node),side);
+                    save(PO_PREV,cell(node)); save(PO_LINK,get(node,1))
+                };
+                op_piece_add(cell(PO_PREV),get(s,1),side)
+            };
+            true
+        }
+    }
+}
+
+// Classify both sides of an atomic edge with one ray, without a fixed
+// epsilon. Pick the axis with the largest span, and shoot in the other
+// positive direction from the midpoint. Half-open intervals count shared
+// vertices once. Coincident edges contribute their signed winding jump
+// together and are emitted by the first copy only.
+private fn op_wind(slot:u64,positive:bool) -> unit needs { native } {
+    save(slot,if positive { wrap_add(cell(slot),1) } else { wrap_sub(cell(slot),1) })
+}
+private fn op_state(a:u64,b:u64,odd:u64) -> u64 needs { native } {
+    let x = if (odd & 1) == 0 { bit(a != 0) } else { a & 1 };
+    let y = if (odd & 2) == 0 { bit(b != 0) } else { b & 1 };
+    get(PO_MASK,sat_add(x,wrap_mul(y,2)))
+}
+private fn op_mid(x:u64,y:u64) -> u64 {
+    f64_mul_bits(f64_add_bits(x,y),4602678819172646912)
+}
+private fn op_selected(i:u64) -> u64 { sat_add(PO_EDGES,wrap_mul(i,3)) }
+private fn op_classify(i:u64,n:u64,odd:u64) -> unit needs { native } {
+    let p = cell(op_piece(i)); let q = get(op_piece(i),1);
+    let swap = op_swap(p,q);
+    let x = op_mid(op_axis(p,swap),op_axis(q,swap));
+    let y = op_mid(op_axis(p,!swap),op_axis(q,!swap));
+    for k in range(5) { put(PO_WINDS,k,0) };
+    for j in range(n) {
+        let s = op_piece(j);
+        let a = cell(s); let b = get(s,1);
+        let u = op_axis(a,swap); let v = op_axis(b,swap);
+        if f64_le_bits(u,x) != f64_le_bits(v,x) {
+            let positive = f64_lt_bits(u,v);
+            let slot = sat_add(PO_WINDS,get(s,2));
+            if a == p && b == q || a == q && b == p {
+                if j < i { save(PO_DUP,1); break };
+                op_wind(sat_add(slot,2),positive)
+            } else {
+                let base = op_axis(a,!swap);
+                let side = op_cross(f64_sub_bits(v,u),f64_sub_bits(op_axis(b,!swap),base),
+                    f64_sub_bits(x,u),f64_sub_bits(y,base));
+                if f64_eq_bits(side,0) { save(PO_BAD,1); break };
+                if f64_lt_bits(side,0) == positive { op_wind(slot,positive) }
+            }
+        }
+    };
+    if cell(PO_DUP) == 0 && cell(PO_BAD) == 0 {
+        let a = cell(PO_WINDS); let b = cell(PO_WINDS+1);
+        let above = op_state(a,b,odd);
+        let below = op_state(wrap_add(a,cell(PO_WINDS+2)),wrap_add(b,cell(PO_WINDS+3)),odd);
+        if above != below {
+            // Direct the edge with filled space on its left. Exchanging
+            // axes reverses handedness, as does an inverse result.
+            let inc = f64_lt_bits(op_axis(p,swap),op_axis(q,swap));
+            let forward = inc == ((above != cell(PO_MASK)) != swap);
+            let at = op_selected(cell(PO_KEPT));
+            save(at,if forward { p } else { q });
+            put(at,1,if forward { q } else { p });
+            put(at,2,0);
+            bump(PO_KEPT,1)
+        }
+    }
+}
+private fn op_classify_all(a:u64,b:u64) -> bool needs { native } {
+    let n = cell(PO_PIECE_COUNT);
+    let odd = (prop(a,INK) & 1) | wrap_mul(prop(b,INK) & 1,2);
+    save(PO_KEPT,0);
+    if !op_pay(wrap_mul(n,n)) { false } else {
+        for i in range(n) {
+            op_classify(i,n,odd);
+            if cell(PO_BAD) != 0 { break }
+        };
+        cell(PO_BAD) == 0
+    }
+}
+
+// At a multi-way vertex follow the leftmost continuation to keep adjacent
+// components in separate contours. Compare turns by half-plane and cross
+// product instead of converting them to angles.
+private fn op_left(prev:u64,v:u64,old:u64,next:u64) -> bool {
+    let x = op_x(v); let y = op_y(v);
+    let dx = f64_sub_bits(x,op_x(prev)); let dy = f64_sub_bits(y,op_y(prev));
+    let ax = f64_sub_bits(op_x(old),x); let ay = f64_sub_bits(op_y(old),y);
+    let bx = f64_sub_bits(op_x(next),x); let by = f64_sub_bits(op_y(next),y);
+    let first = f64_lt_bits(op_cross(dx,dy,ax,ay),0);
+    let second = f64_lt_bits(op_cross(dx,dy,bx,by),0);
+    if first == second { f64_gt_bits(op_cross(ax,ay,bx,by),0) } else { first }
+}
+private fn op_next(prev:u64,v:u64,n:u64) -> u64 needs { native } {
+    fold i in range(n) with best = 0 {
+        let candidate = op_selected(i);
+        if cell(candidate) == v && get(candidate,2) == 0 &&
+            (best == 0 || op_left(prev,v,get(best,1),get(candidate,1))) {
+            candidate
+        } else { best }
+    }
+}
+private fn op_emit(verb:u64,pt:u64) -> unit needs { native } {
+    let index = cell(PO_COUNT);
+    let at = sat_add(PO_RESULT,wrap_mul(index,8));
+    save(at,verb); put(at,1,px_low(pt)); put(at,2,py_high(pt));
+    for i in range(5) { put(at,sat_add(i,3),0) };
+    if verb == PATH_MOVE { save(PO_CONTOUR,index) };
+    bump(PO_COUNT,1)
+}
+private fn op_stitch() -> bool needs { native } {
+    let n = cell(PO_KEPT);
+    if !op_pay(wrap_mul(n,n)) { false } else {
+        for i in range(n) {
+            let start = op_selected(i);
+            if get(start,2) == 0 {
+                let first = cell(start);
+                op_emit(PATH_MOVE,first);
+                save(PO_NEXT,start);
+                while cell(PO_NEXT) != 0 {
+                    let edge = cell(PO_NEXT);
+                    let v = get(edge,1);
+                    put(edge,2,1);
+                    if v == first { op_emit(PATH_CLOSE,0); break };
+                    op_emit(PATH_LINE,v);
+                    save(PO_NEXT,op_next(cell(edge),v,n));
+                    if cell(PO_NEXT) == 0 { save(PO_BAD,1) }
+                };
+                if cell(PO_BAD) != 0 { break }
+            }
+        };
+        cell(PO_BAD) == 0
+    }
+}
+
+fn path_operation(dst:u64,a:u64,b:u64,ordinal:u64) -> u64 needs { native } {
+    if dst == 0 || a == 0 || b == 0 { null_pointer() } else {
+    if kind_of(dst) != ANDROID_PATH || kind_of(a) != ANDROID_PATH || kind_of(b) != ANDROID_PATH { 0 } else {
+        let count = sat_add(prop(a,ARRAY_LENGTH),prop(b,ARRAY_LENGTH));
+        if ordinal > 4 || count > 2048 || !op_pay(wrap_mul(count,10)) { 0 } else {
+            op_prepare(a,b,ordinal);
+            let sa = op_flatten(a);
+            let mid = cell(PO_N);
+            let sb = op_flatten(b);
+            if cell(PO_BAD) != 0 || cell(WORK) < sat_add(2000,wrap_mul(count,12)) { 0 } else {
+            if op_exact(a,b,mid,sa,sb) || op_split(mid) && op_classify_all(a,b) && op_stitch() {
+                op_commit(dst)
+            } else { 0 }}
+        }
+    }}
+}

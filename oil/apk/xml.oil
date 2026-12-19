@@ -1,0 +1,157 @@
+// Binary XML is a sequence of typed chunks, including a string pool and
+// optional resource map. Process it in order. Never invoke an XML engine,
+// open a URI, expand an entity or interpret tag names as JavaScript.
+const XML_NODES:u64 = 50;
+const XML_ATTRS:u64 = 51;
+const XML_SIZE:u64 = 52;
+const XML_NS:u64 = 53;
+const TAG_NAMESPACES:u64 = TAGS+64;
+const XML_SCOPES:u64 = TAGS+128;
+
+private fn check_span(index:u64,name:bool) -> Span needs { native } {
+    if index == NO_INDEX {
+        expect(!name);
+        Span(0,0,false)
+    } else {
+        let s = string_span(cell(XML_POOL),index);
+        expect(!name || s.size > 0 && s.size <= 1024);
+        expect(put_cell(XML_SIZE,sat_add(cell(XML_SIZE),s.size)) <= 4194304);
+        s
+    }
+}
+private fn xml_text_of(index:u64,name:bool) -> u64 needs { native } {
+    if index == NO_INDEX { expect(!name); 0 } else {
+        let s = check_span(index,name);
+        let cached = map_get_n(cell(XML_CACHE),index);
+        if cached != 0 { cached } else {
+            let decoded = decode(s.at,s.size,s.wide);
+            map_set_n(cell(XML_CACHE),index,decoded);
+            decoded
+        }
+    }
+}
+private fn xml_field(attrs:u64,attr_list:u64,address:u64,stride:u64) -> unit needs { native } {
+    let p = offset(address);
+    let name_idx = u32le(p+4);
+    let id = if name_idx < cell(ID_COUNT) { u32le(offset(sat_add(cell(XML_IDS),wrap_mul(name_idx,4)))) } else { 0 };
+    let size = u16(p+12);
+    expect(size >= 8 && size <= sat_sub(stride,12));
+    let kind = u8(p+15);
+    let data = u32le(p+16);
+    let mark = scope_mark();
+    let value = if kind == 3 { xml_text_of(data,false) } else { 0 };
+    let raw = u32le(p+8);
+    let original = if raw == data && kind == 3 { value } else { xml_text_of(raw,false) };
+    let name = xml_text_of(name_idx,true);
+    let ns = xml_text_of(u32le(p),false);
+    let attribute = object();
+    put(attribute,"name",name);
+    put_number(attribute,"type",kind);
+    put_number(attribute,"data",data);
+    if ns != 0 { put(attribute,"namespace",ns) };
+    if id != 0 { put_number(attribute,"resourceId",id) };
+    if value != 0 { put(attribute,"string",value) };
+    if original != 0 { put(attribute,"raw",original) };
+    append(attr_list,attribute);
+    if by_key(attrs,name) == 0 { put_key(attrs,name,attribute) };
+    scope_release(mark)
+}
+private fn xml_open(address:u64,end:u64,line:u64) -> unit needs { native } {
+    let p = offset(address);
+    let depth = cell(DEPTH);
+    expect(depth < 64 && range_ok(p,20,end));
+    expect(put_cell(XML_NODES,sat_add(cell(XML_NODES),1)) <= 4096);
+    if depth == 0 { expect(cell(ROOT) == 0); save(ROOT,1) };
+    let tag = u32le(p+4);
+    let ns = u32le(p);
+    let base = p+u16(p+8);
+    let stride = u16(p+10);
+    let count = u16(p+12);
+    expect(base >= p+20 && stride >= 20 && count <= 256 && range_ok(base,count*stride,end));
+    expect(put_cell(XML_ATTRS,sat_add(cell(XML_ATTRS),count)) <= 16384);
+    let id = u16(p+14);
+    let class_id = u16(p+16);
+    let style = u16(p+18);
+    expect(id <= count && class_id <= count && style <= count);
+    save(TAGS+(depth & 63),tag);
+    save(TAG_NAMESPACES+(depth & 63),ns);
+    let node = object();
+    let attrs = null_object();
+    let attr_list = array();
+    let children = array();
+    put(node,"name",xml_text_of(tag,true));
+    put(node,"attributes",attrs);
+    put(node,"attributeList",attr_list);
+    put(node,"children",children);
+    put_number(node,"line",line);
+    let ns_text = xml_text_of(ns,false);
+    if ns_text != 0 { put(node,"namespace",ns_text) };
+    if id != 0 { put_number(node,"idIndex",id) };
+    if class_id != 0 { put_number(node,"classIndex",class_id) };
+    if style != 0 { put_number(node,"styleIndex",style) };
+    if depth != 0 { append(prop(cell(XML_NODE_REFS+(sat_sub(depth,1) & 63)),"children"),node) };
+    save(XML_NODE_REFS+(depth & 63),node);
+    for i in range(count) { xml_field(attrs,attr_list,base+(i & 255)*stride,stride) };
+    save(DEPTH,sat_add(depth,1))
+}
+private fn xml_event(address:u64,end:u64,kind:u64) -> unit needs { native } {
+    let p = offset(address);
+    let head = u16(p+2);
+    let ext = p+head;
+    expect(cell(XML_POOL) != 0 && head >= 16 && range_ok(ext,8,end));
+    if kind == 256 || kind == 257 {
+        let start = kind == 256;
+        let n = if start { cell(XML_NS) } else { sat_sub(cell(XML_NS),1) };
+        let scope = XML_SCOPES+(n & 63)*3;
+        let prefix = u32le(ext);
+        let ns = u32le(ext+4);
+        if start {
+            expect(n < 64);
+            let prefix_name = check_span(prefix,false);
+            let uri = check_span(ns,true);
+            save(scope,cell(DEPTH)); save(scope+1,prefix); save(scope+2,ns);
+            save(XML_NS,sat_add(n,1))
+        } else {
+            expect(cell(XML_NS) > 0 && cell(scope) == cell(DEPTH) && cell(scope+1) == prefix && cell(scope+2) == ns);
+            save(XML_NS,n)
+        }
+    } else {
+    if kind == 258 { xml_open(ext,end,u32le(p+8)) } else {
+    if kind == 259 {
+        let depth = sat_sub(cell(DEPTH),1) & 63;
+        expect(cell(DEPTH) > 0 && u32le(ext+4) == cell(TAGS+depth) && u32le(ext) == cell(TAG_NAMESPACES+depth));
+        save(DEPTH,depth)
+    } else {
+        expect(kind == 260 && range_ok(ext,12,end) && cell(DEPTH) != 0 && u32le(ext) != NO_INDEX);
+        expect(put_cell(XML_NODES,sat_add(cell(XML_NODES),1)) <= 4096);
+        let mark = scope_mark();
+        let item = object();
+        put(item,"name",text("#text"));
+        put(item,"text",xml_text_of(u32le(ext),false));
+        append(prop(cell(XML_NODE_REFS+(sat_sub(cell(DEPTH),1) & 63)),"children"),item);
+        scope_release(mark)
+    }}}
+}
+fn decode_xml(n:u64) -> u64 needs { native } {
+    expect(n <= 2097152);
+    save(XML_POOL,0); save(ROOT,0); save(DEPTH,0);
+    save(XML_IDS,0); save(ID_COUNT,0);
+    save(XML_NODES,0); save(XML_ATTRS,0); save(XML_SIZE,0); save(XML_NS,0);
+    save(XML_CACHE,new_map());
+    let end = input(n,3);
+    expect(end == cell(LIMIT));
+    while cell(CURSOR) < end {
+        let p = offset(cell(CURSOR));
+        let next = chunk_end(p,end);
+        let kind = u16(p);
+        if kind == 1 { expect(cell(XML_POOL) == 0); save(XML_POOL,p) } else {
+        if kind == 384 {
+            let start = p+u16(p+2);
+            expect(cell(XML_POOL) != 0 && cell(XML_IDS) == 0 && cell(ROOT) == 0 && sat_sub(next,start)%4 == 0);
+            save(XML_IDS,start); save(ID_COUNT,sat_sub(next,start)/4)
+        } else { xml_event(p,next,kind) }};
+        save(CURSOR,next)
+    };
+    expect(cell(ROOT) == 1 && cell(DEPTH) == 0 && cell(XML_NS) == 0);
+    cell(XML_NODE_REFS)
+}

@@ -1,0 +1,139 @@
+// DEX nesting comes from system annotations. A dollar sign in a binary
+// name is legal even on a top-level class and does not establish ownership.
+// Pack the enclosing type + 1 and flags below the optional name reference.
+const NEST_METHOD:u64 = 65536;
+const NEST_INNER:u64 = 131072;
+// String handles use 34 bits. Keep 20 low bits for flags and type IDs.
+const NEST_NAME:u64 = 1048576;
+const NEST_ID:u64 = 1048575;
+
+private fn annotation_index(tag:u64,kind:u64) -> u64 needs { native } {
+    check((tag & 31) == kind && tag < 128,"Invalid DEX annotation value",tag);
+    let at = cell(CURSOR);
+    let n = tag/32+1;
+    bytes_at(at,n);
+    bump(CURSOR,n);
+    packed_word(sat_add(IMAGE,at)) & (if n == 4 { WORD } else { if n == 3 { 16777215 } else { if n == 2 { 65535 } else { 255 } } })
+}
+private fn inner_name() -> u64 needs { native } {
+    check(uleb() == 2 && matches(literal(uleb()),"accessFlags"),"Invalid DEX inner class flags",0);
+    let flags = annotation_index(next_byte(),4);
+    check(matches(literal(uleb()),"name"),"Invalid DEX inner class name",0);
+    let tag = next_byte();
+    if tag == 30 { 0 } else { literal(annotation_index(tag,23)) }
+}
+private fn nesting_entry(at:u64,bits:u64) -> u64 needs { native } {
+    data_at(at,3,1);
+    let visibility = octet(at);
+    check(visibility <= 2,"Invalid DEX annotation visibility",at);
+    if visibility != 2 { bits } else {
+        save(CURSOR,sat_add(at,1));
+        let kind = descriptor(uleb());
+        if matches(kind,"Ldalvik/annotation/InnerClass;") {
+            check((bits & NEST_INNER) == 0,"Duplicate DEX inner class",at);
+            bits | NEST_INNER | wrap_mul(inner_name(),NEST_NAME)
+        } else {
+            let method = matches(kind,"Ldalvik/annotation/EnclosingMethod;");
+            if method || matches(kind,"Ldalvik/annotation/EnclosingClass;") {
+                check((bits & 65535) == 0 && uleb() == 1 && matches(literal(uleb()),"value"),
+                    "Invalid DEX enclosing declaration",at);
+                let tag = next_byte();
+                let owner = if method { method_type(annotation_index(tag,26)) } else { annotation_index(tag,24) };
+                check(owner < 65535 && type_letter(owner) == 76,"Invalid DEX enclosing class",owner);
+                bits | sat_add(owner,1) | (if method { NEST_METHOD } else { 0 })
+            } else { bits }
+        }
+    }
+}
+private fn member_entry(at:u64,t:u64) -> bool needs { native } {
+    data_at(at,3,1);
+    save(CURSOR,sat_add(at,1));
+    if octet(at) != 2 || !matches(descriptor(uleb()),"Ldalvik/annotation/MemberClasses;") { false } else {
+        check(uleb() == 1 && matches(literal(uleb()),"value") && next_byte() == 28,
+            "Invalid DEX member classes",at);
+        let count = uleb();
+        charge(count);
+        check(count <= dword(64),"Invalid DEX member count",count);
+        fold i in range(count) with seen = false {
+            let member = annotation_index(next_byte(),24);
+            let valid = class_slot(member);
+            seen || t == member
+        }
+    }
+}
+private fn class_annotations(t:u64,child:u64) -> u64 needs { native } {
+    let at = definition(t);
+    let directory = if at == 0 { 0 } else { dword(sat_add(at,20)) };
+    if directory == 0 { 0 } else {
+        data_at(directory,16,4);
+        let list = dword(directory);
+        if list == 0 { 0 } else {
+            data_at(list,4,4);
+            let n = dword(list);
+            charge(n);
+            check(n <= 65535,"Invalid DEX class annotations",n);
+            let start = sat_add(list,4);
+            bytes_at(start,wrap_mul(n,4));
+            let saved = cell(CURSOR);
+            let result = fold i in range(n) with acc = 0 {
+                let entry = dword(sat_add(start,wrap_mul(i,4)));
+                if child == WORD { nesting_entry(entry,acc) } else { bit(acc != 0 || member_entry(entry,child)) }
+            };
+            save(CURSOR,saved);
+            result
+        }
+    }
+}
+private fn nesting(t:u64) -> u64 needs { native } {
+    let info = class_annotations(t,WORD);
+    let owner = info & 65535;
+    // Locals in static and instance initializers have EnclosingClass
+    // but are absent from the enclosing class's member list.
+    if owner != 0 && (info & NEST_METHOD) == 0 && info/NEST_NAME != 0 &&
+        definition(sat_sub(owner,1)) != 0 && class_annotations(sat_sub(owner,1),t) == 0 {
+        info | NEST_METHOD
+    } else { info }
+}
+// Build the name from the inner class out, without recursion. No local
+// or anonymous class (or its members) has a canonical name.
+private fn canonical_name(t:u64,first:u64) -> u64 needs { native } {
+    if first == 0 { java_name(t,false) } else {
+        let result = fold i in range(65) with state = sat_add(t,1) {
+            if (state & NEST_ID) == 0 { state } else {
+                let current = sat_sub(state & NEST_ID,1);
+                let info = if i == 0 { first } else { nesting(current) };
+                let owner = info & 65535;
+                let name = info/NEST_NAME;
+                if info != 0 && ((info & NEST_METHOD) != 0 || owner == 0 || name == 0) { 0 } else {
+                    let part = if owner == 0 { java_name(current,false) } else { name };
+                    let suffix = state/NEST_NAME;
+                    let value = if suffix == 0 { part } else { join(part,join(text("."),suffix)) };
+                    wrap_mul(value,NEST_NAME) | owner
+                }
+            }
+        };
+        check((result & NEST_ID) == 0,"Invalid or excessive DEX nesting",t);
+        result/NEST_NAME
+    }
+}
+fn nesting_call(m:u64,t:u64) -> u64 needs { native } {
+    let info = nesting(t);
+    let name = info/NEST_NAME;
+    let owner = info & 65535;
+    let method = (info & NEST_METHOD) != 0;
+    let inner = (info & NEST_INNER) != 0;
+    let anonymous = inner && name == 0;
+    let member = owner != 0 && inner && !method && !anonymous;
+    if api(m,"getCanonicalName","()Ljava/lang/String;") { canonical_name(t,info) } else {
+    if api(m,"getSimpleName","()Ljava/lang/String;") {
+        if anonymous { text("") } else { if name != 0 { name } else { java_name(t,true) } }
+    } else {
+    if api(m,"isAnonymousClass","()Z") { bit(anonymous) } else {
+    if api(m,"isLocalClass","()Z") { bit(method && !anonymous) } else {
+    if api(m,"isMemberClass","()Z") { bit(member) } else {
+    if api(m,"getEnclosingClass","()Ljava/lang/Class;") || api(m,"getDeclaringClass","()Ljava/lang/Class;") {
+        if owner != 0 && (member || matches(method_name(m),"getEnclosingClass")) { class_for(sat_sub(owner,1)) } else { 0 }
+    } else { reject_method(m); 0 }
+    }}}}}
+}
+

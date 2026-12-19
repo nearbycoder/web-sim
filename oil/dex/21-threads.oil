@@ -1,0 +1,451 @@
+// Thread and Looper identities belong to the guest. Runnable work is
+// serialized by the event queue. Workers can park on locks and conditions
+// across events without blocking the host thread.
+const RUNNABLE:u64 = 77;
+const SYNC_QUEUE:u64 = 99;
+const JAVA_RUNTIME:u64 = 82;
+const RUNTIME_ID:u64 = 221;
+const THREAD:u64 = 50;
+const LOOPER:u64 = 51;
+const EXECUTORS:u64 = 52;
+const EXECUTOR:u64 = 53;
+const MAIN_EXECUTOR:u64 = 305;
+const MAIN_EXECUTOR_SLOT:u64 = 968761;
+// Fields private to pools created by Executors. Worker and parent are
+// reference slots, index/count and busy are scalar. Waiting tasks live
+// in the pool's traced member table, including across network suspension.
+const SERIAL_POOL:u64 = IDENTIFIER;
+const POOL_WORKER:u64 = FIRST;
+const WORKER_POOL:u64 = PARENT;
+const POOL_INDEX:u64 = MIN_W;
+const POOL_COUNT:u64 = MIN_H;
+const POOL_BUSY:u64 = VISIBILITY;
+const HANDLER:u64 = 54;
+// A guest thread can select the bootstrap loader (null) or its own
+// immutable image. This flag is inherited at construction.
+const BOOTSTRAP_LOADER:u64 = 6;
+const INTERRUPT_FLAG:u64 = 7;
+const UNCAUGHT_LISTENER:u64 = 196;
+const GUEST_GROUP:u64 = 197;
+const GROUP_HANDLE:u64 = 19938;
+const THREAD_ID:u64 = 186;
+const LOOPER_ID:u64 = 187;
+
+fn thread_kind(name:u64) -> u64 needs { native } {
+    if matches(name,"Ljava/util/concurrent/locks/LockSupport;") { LOCK_SUPPORT } else {
+    if matches(name,"Ljava/lang/Runtime;") { JAVA_RUNTIME } else {
+    if matches(name,"Ljava/lang/Runnable;") { RUNNABLE } else {
+    if matches(name,"Ljava/lang/Thread$UncaughtExceptionHandler;") { UNCAUGHT_LISTENER } else {
+    if matches(name,"Ljava/lang/ThreadGroup;") { GUEST_GROUP } else {
+    if matches(name,"Ljava/lang/ThreadLocal;") { THREAD_LOCAL } else {
+    if matches(name,"Ljava/lang/Thread;") { THREAD } else {
+    if matches(name,"Landroid/os/Looper;") { LOOPER } else {
+    if matches(name,"Ljava/util/concurrent/Future;") || matches(name,"Ljava/util/concurrent/ScheduledFuture;") { FUTURE_TASK } else {
+    if matches(name,"Ljava/util/concurrent/Executors;") { EXECUTORS } else {
+    if matches(name,"Ljava/util/concurrent/SynchronousQueue;") || matches(name,"Ljava/util/concurrent/BlockingQueue;") { SYNC_QUEUE } else {
+    if matches(name,"Ljava/util/concurrent/ThreadPoolExecutor;") || matches(name,"Ljava/util/concurrent/AbstractExecutorService;") ||
+        matches(name,"Ljava/util/concurrent/ScheduledExecutorService;") ||
+        matches(name,"Ljava/util/concurrent/ExecutorService;") ||
+        matches(name,"Ljava/util/concurrent/Executor;") { EXECUTOR } else {
+    if matches(name,"Landroid/os/Handler;") { HANDLER } else {
+        let lock = lock_kind(name);
+        if lock != UNKNOWN { lock } else { service_kind(name) }
+    }
+    }}}}}}}}}}}}
+}
+fn java_runtime() -> u64 needs { native } {
+    if cell(RUNTIME_ID) == 0 { save(RUNTIME_ID,new_object(JAVA_RUNTIME,WORD)) };
+    cell(RUNTIME_ID)
+}
+fn runtime_call(m:u64,shared:bool) -> u64 needs { native } {
+    if shared && api(m,"getRuntime","()Ljava/lang/Runtime;") {
+        java_runtime()
+    } else {
+        // One cooperative guest interpreter, independent of host hardware.
+        if !shared && api(m,"availableProcessors","()I") { 1 } else {
+        if !shared && (api(m,"maxMemory","()J") || api(m,"totalMemory","()J") || api(m,"freeMemory","()J")) {
+            let heap = guest_capacity();
+            if matches(method_name(m),"freeMemory") { sat_sub(heap,guest_used()) } else { heap }
+        } else { reject_method(m); 0 }}
+
+    }
+}
+private fn main_thread() -> u64 needs { native } {
+    if cell(THREAD_ID) == 0 {
+        let ref = new_object(THREAD,WORD);
+        set(ref,TITLE,text("main"));
+        set(ref,IDENTIFIER,1);
+        set(ref,ENABLED,1);
+        save(THREAD_ID,ref)
+    };
+    cell(THREAD_ID)
+}
+fn main_looper() -> u64 needs { native } {
+    if cell(LOOPER_ID) == 0 { save(LOOPER_ID,new_object(LOOPER,WORD)) };
+    cell(LOOPER_ID)
+}
+private fn new_pool(m:u64,size:u64,factory:u64) -> u64 needs { native } {
+    check(size > 0 && size <= 256,"Unsupported Java thread pool size",size);
+    let pool = new_object(EXECUTOR,return_type(method_proto(m)));
+    set(pool,TAG,factory);
+    set(pool,ARRAY_LENGTH,size);
+    set(pool,ARRAY_START,size);
+    set(pool,SERIAL_POOL,bit(size == 1));
+    set(pool,ENABLED,1);
+    pool
+}
+fn thread_static(m:u64,k:u64) -> u64 needs { native } {
+    if k == LOOPER && api(m,"getMainLooper","()Landroid/os/Looper;") { main_looper() } else {
+    if k == LOOPER && api(m,"myLooper","()Landroid/os/Looper;") {
+        current_looper()
+    } else {
+    if k == THREAD && api(m,"interrupted","()Z") {
+        let current = current_thread();
+        let interrupted = prop(current,INTERRUPT_FLAG);
+        set(current,INTERRUPT_FLAG,0);
+        interrupted
+    } else {
+    if k == THREAD && (api(m,"sleep","(J)V") || api(m,"sleep","(JI)V")) {
+        let ms = pair(arg(0),arg(1));
+        let nanos = if count_types(parameters(method_proto(m))) == 2 { arg(2) } else { 0 };
+        if ms >= LONG_SIGN || nanos > 999999 { illegal_argument("Invalid sleep duration") } else {
+            let current = current_thread();
+            if prop(current,INTERRUPT_FLAG) != 0 {
+                set(current,INTERRUPT_FLAG,0);
+                let ex = new_object(EXCEPTION,type_named(text("Ljava/lang/InterruptedException;")));
+                raise(ex); 0
+            } else {
+                let wait = sat_add(ms,bit(nanos != 0));
+                if wait != 0 && cell(CURRENT_THREAD) != 0 {
+                    park_frames(current,0,sat_add(monotonic_ms(),wait),false)
+                };
+                0
+            }
+        }
+    } else {
+    if k == THREAD && api(m,"currentThread","()Ljava/lang/Thread;") {
+        current_thread()
+    } else {
+    if k == THREAD && api(m,"getDefaultUncaughtExceptionHandler","()Ljava/lang/Thread$UncaughtExceptionHandler;") {
+        cell(DEFAULT_HANDLER)
+    } else {
+    if k == THREAD && api(m,"setDefaultUncaughtExceptionHandler","(Ljava/lang/Thread$UncaughtExceptionHandler;)V") {
+        save(DEFAULT_HANDLER,arg(0)); 0
+    } else {
+    if k == EXECUTORS && api(m,"newFixedThreadPool","(ILjava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;") {
+        new_pool(m,arg(0),arg(1))
+    } else {
+    if k == EXECUTORS && api(m,"newFixedThreadPool","(I)Ljava/util/concurrent/ExecutorService;") {
+        new_pool(m,arg(0),0)
+    } else {
+    if k == EXECUTORS && (api(m,"newSingleThreadExecutor","(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;") ||
+        api(m,"newSingleThreadScheduledExecutor","(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ScheduledExecutorService;")) {
+        if arg(0) == 0 { null_pointer() } else { new_pool(m,1,arg(0)) }
+    } else {
+    if k == EXECUTORS && (api(m,"newSingleThreadExecutor","()Ljava/util/concurrent/ExecutorService;") ||
+        api(m,"newSingleThreadScheduledExecutor","()Ljava/util/concurrent/ScheduledExecutorService;")) {
+        new_pool(m,1,0)
+    } else {
+    if k == EXECUTORS && api(m,"newCachedThreadPool","(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;") {
+        if arg(0) == 0 { null_pointer() } else { new_pool(m,64,arg(0)) }
+    } else {
+    if k == EXECUTORS && api(m,"newCachedThreadPool","()Ljava/util/concurrent/ExecutorService;") {
+        new_pool(m,64,0)
+    } else {
+    if k == HANDLER && api(m,"createAsync","(Landroid/os/Looper;)Landroid/os/Handler;") && arg(0) == main_looper() {
+        async_handler(return_type(method_proto(m)),arg(0))
+    } else { reject_method(m); 0 }
+    }}}}}}}}}}}}}
+}
+private fn make_thread(ref:u64,runnable:u64,title:u64) -> unit needs { native } {
+    let n = cell(THREAD_SERIAL);
+    bump(THREAD_SERIAL,1);
+    set(ref,TITLE,if title != 0 { title } else { join(text("Thread-"),decimal(n)) });
+    set(ref,TAG,runnable);
+    set(ref,BOOTSTRAP_LOADER,prop(current_thread(),BOOTSTRAP_LOADER));
+    set(ref,IDENTIFIER,sat_add(n,2))
+}
+fn enqueue_runnable(target:u64,thread:u64,owner:u64) -> unit needs { native } {
+    if kind_of(target) == FUTURE_TASK { queue_future(target,thread,owner) } else {
+        let method = named_method(type_of(target),"run","()V",true);
+        check(method != 0,"Unsupported Android Runnable",0);
+        enqueue_call(target,method,1,0,0,thread,owner)
+    }
+}
+fn start_thread(ref:u64) -> unit needs { native } {
+    check(prop(ref,ENABLED) == 0 && prop(ref,IDENTIFIER) != 0,"Java thread already started or uninitialized",0);
+    set(ref,ENABLED,1);
+    let method = named_method(type_of(ref),"run","()V",true);
+    if method != 0 { enqueue_call(ref,method,1,0,0,ref,ref) } else {
+        let target = prop(ref,TAG);
+        if target != 0 { enqueue_runnable(target,ref,ref) } else { set(ref,ENABLED,2) }
+    }
+}
+fn thread_handler(ref:u64) -> u64 needs { native } {
+    let specific = prop(ref,DESCRIPTION);
+    if specific == 0 { cell(DEFAULT_HANDLER) } else { specific }
+}
+private fn thread_group() -> u64 needs { native } {
+    if cell(GROUP_HANDLE) == 0 { save(GROUP_HANDLE,new_object(GUEST_GROUP,WORD)) };
+    cell(GROUP_HANDLE)
+}
+fn group_handler(m:u64,ref:u64) -> u64 needs { native } {
+    check(ref == cell(GROUP_HANDLE) &&
+        api(m,"uncaughtException","(Ljava/lang/Thread;Ljava/lang/Throwable;)V"),"Invalid Java exception handler",0);
+    let target = cell(DEFAULT_HANDLER);
+    if target == 0 || target == ref {
+        // There is no host ThreadGroup or Java stderr. Surface the unhandled
+        // type to the harness without exporting exception messages.
+        let error = arg(2);
+        if error == 0 { null_pointer() } else {
+            if type_of(error) == WORD { stop("Uncaught guest exception",kind_of(error)) };
+            unhandled("uncaught exception",descriptor(type_of(error)),0); 0
+        }
+    } else {
+        let method = named_method(type_of(target),"uncaughtException","(Ljava/lang/Thread;Ljava/lang/Throwable;)V",true);
+        accessor_call(m,ref,target,method,3,arg(1))
+    }
+}
+private fn thread_instance(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","()V") { make_thread(ref,0,0); 0 } else {
+    if api(m,"<init>","(Ljava/lang/Runnable;)V") { make_thread(ref,arg(1),0); 0 } else {
+    if api(m,"<init>","(Ljava/lang/String;)V") { make_thread(ref,0,arg(1)); 0 } else {
+    if api(m,"<init>","(Ljava/lang/Runnable;Ljava/lang/String;)V") { make_thread(ref,arg(1),arg(2)); 0 } else {
+    if api(m,"setUncaughtExceptionHandler","(Ljava/lang/Thread$UncaughtExceptionHandler;)V") { set(ref,DESCRIPTION,arg(1)); 0 } else {
+    if api(m,"getUncaughtExceptionHandler","()Ljava/lang/Thread$UncaughtExceptionHandler;") {
+        if prop(ref,ENABLED) == 2 { 0 } else {
+            if prop(ref,DESCRIPTION) == 0 { thread_group() } else { prop(ref,DESCRIPTION) }
+        }
+    } else {
+    if api(m,"getThreadGroup","()Ljava/lang/ThreadGroup;") { if prop(ref,ENABLED) == 2 { 0 } else { thread_group() } } else {
+    if api(m,"getContextClassLoader","()Ljava/lang/ClassLoader;") {
+        if prop(ref,BOOTSTRAP_LOADER) == 1 { 0 } else { image_loader() }
+    } else {
+    if api(m,"setContextClassLoader","(Ljava/lang/ClassLoader;)V") {
+        check(arg(1) == 0 || arg(1) == image_loader(),"Unsupported Java class loader",0);
+        set(ref,BOOTSTRAP_LOADER,bit(arg(1) == 0)); 0
+    } else {
+    if api(m,"getName","()Ljava/lang/String;") { prop(ref,TITLE) } else {
+    if api(m,"setName","(Ljava/lang/String;)V") { set(ref,TITLE,arg(1)); 0 } else {
+    if api(m,"getId","()J") { prop(ref,IDENTIFIER) } else {
+    if api(m,"start","()V") { start_thread(ref); 0 } else {
+    if api(m,"setDaemon","(Z)V") && prop(ref,ENABLED) == 0 { set(ref,BOLD,arg(1)); 0 } else {
+    if api(m,"isDaemon","()Z") { prop(ref,BOLD) } else {
+    if api(m,"isInterrupted","()Z") { prop(ref,INTERRUPT_FLAG) } else {
+    if api(m,"interrupt","()V") {
+        if prop(ref,ENABLED) == 1 { set(ref,INTERRUPT_FLAG,1); notify_park(ref) };
+        0
+    } else {
+    if api(m,"isAlive","()Z") { bit(prop(ref,ENABLED) == 1 || http_worker(ref)) }
+    else { reject_method(m); 0 }
+    }}}}}}}}}}}}}}}}}
+}
+fn main_executor(m:u64) -> u64 needs { native } {
+    if cell(MAIN_EXECUTOR_SLOT) == 0 {
+        save(MAIN_EXECUTOR_SLOT,new_object(MAIN_EXECUTOR,return_type(method_proto(m))))
+    };
+    cell(MAIN_EXECUTOR_SLOT)
+}
+fn thread_call(m:u64,k:u64,ref:u64) -> u64 needs { native } {
+    if k == THREAD { thread_instance(m,ref) } else {
+    if k == LOOPER && api(m,"getThread","()Ljava/lang/Thread;") { main_thread() } else {
+    if k == LOOPER && api(m,"isCurrentThread","()Z") { bit(ref == main_looper() && cell(CURRENT_THREAD) == 0) } else {
+    if k == EXECUTOR {
+        if kind_of(ref) != MAIN_EXECUTOR { pool_call(m,ref) } else {
+            if api(m,"execute","(Ljava/lang/Runnable;)V") {
+                if arg(1) == 0 { null_pointer() } else { enqueue_runnable(arg(1),0,ref); 0 }
+            } else { reject_method(m); 0 }
+        }
+    } else {
+    if k == HANDLER && (api(m,"<init>","()V") && cell(CURRENT_THREAD) == 0 ||
+        api(m,"<init>","(Landroid/os/Looper;)V") && arg(1) == main_looper()) { 0 } else {
+    if k == HANDLER && api(m,"getLooper","()Landroid/os/Looper;") { main_looper() } else {
+    if k == HANDLER { post_call(m,ref,false) } else { reject_method(m); 0 }
+    }}}}}}
+}
+
+// JVM properties belong to this guest. Never forward a requested key to
+// process.env, browser storage, JavaScript objects or any host property.
+fn vm_property(m:u64) -> u64 needs { native } {
+    let fallback = if api(m,"getProperty","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") { arg(1) } else {
+        if !api(m,"getProperty","(Ljava/lang/String;)Ljava/lang/String;") { reject_method(m) };
+        0
+    };
+    let key = arg(0);
+    check(key != 0 && length(key) > 0,"Invalid Java property key",0);
+    if matches(key,"java.io.tmpdir") { join(app_directory(),text("/cache")) } else {
+    if matches(key,"http.agent") { text("Dalvik/2.1.0 (Linux; U; Android 15; Web Sim Build/WS.35)") } else {
+    if matches(key,"java.vm.name") { text("Dalvik") } else {
+    if matches(key,"java.vm.version") { text("2.1.0") } else {
+    if matches(key,"os.name") { text("Linux") } else {
+    if matches(key,"os.arch") { text("wasm32") } else {
+    if matches(key,"file.encoding") { text("UTF-8") } else {
+    if matches(key,"file.separator") { text("/") } else {
+    if matches(key,"path.separator") { text(":") } else {
+    if matches(key,"line.separator") { char_string(10) } else { fallback }
+    }}}}}}}}}
+}
+
+fn current_looper() -> u64 needs { native } {
+    if cell(CURRENT_THREAD) == 0 { main_looper() } else { 0 }
+}
+fn current_thread() -> u64 needs { native } {
+    if cell(CURRENT_THREAD) == 0 { main_thread() } else { cell(CURRENT_THREAD) }
+}
+fn async_handler(t:u64,looper:u64) -> u64 needs { native } {
+    check(looper == main_looper(),"Unsupported Handler looper",0);
+    new_object(HANDLER,t)
+}
+
+private fn pool_constructor(m:u64,ref:u64) -> u64 needs { native } {
+    let factory = api(m,"<init>","(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;Ljava/util/concurrent/ThreadFactory;)V");
+    if !factory && !api(m,"<init>","(IIJLjava/util/concurrent/TimeUnit;Ljava/util/concurrent/BlockingQueue;)V") {
+        reject_method(m)
+    };
+    let core = arg(1);
+    let limit = arg(2);
+    check(core <= limit && limit > 0 && !negative(limit) && !negative(arg(4)) && arg(5) != 0 && arg(6) != 0 &&
+        (!factory || arg(7) != 0),"Invalid Java thread pool configuration",m);
+    // These are logical configuration values. The callback budget caps
+    // scheduled jobs independently of a pool's requested maximum.
+    set(ref,ENABLED,1);
+    set(ref,ARRAY_START,core);
+    set(ref,ARRAY_LENGTH,limit);
+    set(ref,DESCRIPTION,arg(6));
+    if factory { set(ref,TAG,arg(7)) };
+    0
+}
+fn begin_worker(pool:u64,thread:u64) -> unit needs { native } {
+    check(kind_of(thread) == THREAD,"Invalid Java ThreadFactory result",0);
+    if prop(pool,SERIAL_POOL) != 0 {
+        set(pool,POOL_WORKER,thread);
+        set(thread,WORKER_POOL,pool)
+    };
+    start_thread(thread)
+}
+private fn factory_method(factory:u64) -> u64 needs { native } {
+    let method = named_method(type_of(factory),"newThread","(Ljava/lang/Runnable;)Ljava/lang/Thread;",true);
+    check(method != 0,"Unsupported Java ThreadFactory",0);
+    method
+}
+fn submit_job(pool:u64,job:u64) -> unit needs { native } {
+    let single = prop(pool,SERIAL_POOL) != 0;
+    if single && prop(pool,POOL_BUSY) != 0 {
+        let waiting = prop(pool,POOL_COUNT);
+        check(waiting < 128,"Android callback limit exceeded",waiting);
+        member_set(pool,sat_add(prop(pool,POOL_INDEX),waiting) & 127,job);
+        set(pool,POOL_COUNT,sat_add(waiting,1))
+    } else {
+        let worker = prop(pool,POOL_WORKER);
+        let factory = prop(pool,TAG);
+        if single { set(pool,POOL_BUSY,1) };
+        if worker != 0 { enqueue_runnable(job,worker,worker) } else {
+            if factory == 0 {
+                let thread = new_object(THREAD,WORD);
+                make_thread(thread,job,0);
+                begin_worker(pool,thread)
+            } else {
+                // Replacing a failed worker no longer has a live execute() frame.
+                enqueue_call(factory,factory_method(factory),2,job,0,0,pool)
+            }
+        }
+    }
+}
+fn finish_worker(thread:u64,failed:bool) -> unit needs { native } {
+    // A reused executor worker starts a new task with a clear flag.
+    set(thread,INTERRUPT_FLAG,0);
+    let pool = prop(thread,WORKER_POOL);
+    if pool == 0 { set(thread,ENABLED,2) } else {
+        let waiting = prop(pool,POOL_COUNT);
+        set(pool,POOL_BUSY,0);
+        set(thread,TAG,0);
+        if failed || waiting == 0 && prop(pool,ENABLED) == 0 {
+            set(thread,ENABLED,2);
+            set(thread,WORKER_POOL,0);
+            set(pool,POOL_WORKER,0)
+        };
+        if waiting != 0 {
+            let head = prop(pool,POOL_INDEX);
+            let next = member_get(pool,head,0);
+            member_remove(pool,head);
+            set(pool,POOL_INDEX,sat_add(head,1) & 127);
+            set(pool,POOL_COUNT,sat_sub(waiting,1));
+            submit_job(pool,next)
+        }
+    }
+}
+private fn pool_call(m:u64,ref:u64) -> u64 needs { native } {
+    if matches(method_name(m),"<init>") { pool_constructor(m,ref) } else {
+    if api(m,"shutdown","()V") {
+        set(ref,ENABLED,0);
+        let worker = prop(ref,POOL_WORKER);
+        if worker != 0 && prop(ref,POOL_BUSY) == 0 { finish_worker(worker,false) };
+        0
+    } else {
+    if api(m,"isShutdown","()Z") { bit(prop(ref,ENABLED) == 0) } else {
+    if api(m,"getCorePoolSize","()I") { prop(ref,ARRAY_START) } else {
+    if api(m,"getMaximumPoolSize","()I") { prop(ref,ARRAY_LENGTH) } else {
+    if api(m,"getQueue","()Ljava/util/concurrent/BlockingQueue;") { prop(ref,DESCRIPTION) } else {
+    if api(m,"setMaximumPoolSize","(I)V") {
+        check(arg(1) >= prop(ref,ARRAY_START) && arg(1) > 0 && !negative(arg(1)),"Invalid Java pool size",m);
+        set(ref,ARRAY_LENGTH,arg(1)); 0
+    } else {
+    if api(m,"setCorePoolSize","(I)V") {
+        check(arg(1) <= prop(ref,ARRAY_LENGTH),"Invalid Java core pool size",m);
+        set(ref,ARRAY_START,arg(1)); 0
+    } else {
+    if api(m,"execute","(Ljava/lang/Runnable;)V") ||
+        api(m,"submit","(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;") ||
+        api(m,"submit","(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;") ||
+        api(m,"submit","(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;") {
+        if arg(1) == 0 { null_pointer() } else {
+            let factory = prop(ref,TAG);
+            if prop(ref,ENABLED) == 0 { raise(new_object(REJECTED_TASK,WORD)); 0 } else {
+                let submit = matches(method_name(m),"submit");
+                let job = if submit { future_task(m,ref) } else { arg(1) };
+                // ThreadFactory runs inside execute(). The caller can catch a
+                // failure, and the pool owns no worker or task until success.
+                if factory != 0 && prop(ref,POOL_WORKER) == 0 && prop(ref,POOL_BUSY) == 0 {
+                    accessor_call(m,if submit { job } else { ref },factory,factory_method(factory),2,job)
+                } else { submit_job(ref,job); if submit { job } else { 0 } }
+            }
+        }
+    } else {
+    if api(m,"schedule","(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;") {
+        if arg(1) == 0 || arg(4) == 0 { null_pointer() } else {
+        if prop(ref,ENABLED) == 0 { raise(new_object(REJECTED_TASK,WORD)); 0 } else {
+            let job = future_task(m,ref);
+            let raw = pair(arg(2),arg(3));
+            let delay = if raw >= LONG_SIGN || raw == 0 { 0 } else { convert_duration(raw,prop(arg(4),ORDINAL),2) };
+            if delay == 0 {
+                let factory = prop(ref,TAG);
+                if factory != 0 && prop(ref,POOL_WORKER) == 0 && prop(ref,POOL_BUSY) == 0 {
+                    accessor_call(m,job,factory,factory_method(factory),2,job)
+                } else { submit_job(ref,job); job }
+            } else {
+                let posted = schedule_executor(ref,job,delay);
+                job
+            }
+        }}
+    } else {
+    if api(m,"shutdownNow","()Ljava/util/List;") {
+        set(ref,ENABLED,0);
+        set(ref,POOL_COUNT,0);
+        let worker = prop(ref,POOL_WORKER);
+        if worker != 0 { set(worker,INTERRUPT_FLAG,1); notify_park(worker) };
+        new_object(LIST,WORD)
+    } else {
+    if api(m,"awaitTermination","(JLjava/util/concurrent/TimeUnit;)Z") {
+        if arg(3) == 0 { null_pointer() } else { bit(prop(ref,ENABLED) == 0 && prop(ref,POOL_BUSY) == 0 && prop(ref,POOL_COUNT) == 0) }
+    } else {
+    if api(m,"isTerminated","()Z") {
+        bit(prop(ref,ENABLED) == 0 && prop(ref,POOL_BUSY) == 0 && prop(ref,POOL_COUNT) == 0)
+    } else { reject_method(m); 0 }}}}}
+    }}}}}}}}
+}
+fn queue_call(m:u64) -> u64 needs { native } {
+    if api(m,"<init>","()V") || api(m,"<init>","(Z)V") || api(m,"size","()I") ||
+        api(m,"poll","()Ljava/lang/Object;") || api(m,"remainingCapacity","()I") { 0 } else {
+    if api(m,"isEmpty","()Z") { 1 } else { reject_method(m); 0 }
+    }
+}

@@ -1,0 +1,167 @@
+// Permission state belongs to one verified APK instance. The manifest is
+// authoritative even if another program has a grant for a similar group.
+// The host only sees a simulated capability name and an opaque reply ticket.
+const DECLARED:u64 = 19832;
+const DECISION:u64 = 19840;
+const REQUEST_COUNT:u64 = 19848;
+const REQUEST_FIRST:u64 = 19849;
+const REQUEST_TICKET:u64 = 19850;
+const REQUEST_BURST:u64 = 19851;
+const PERMISSION_QUEUE:u64 = 19856;
+const PERMISSION_LIMIT:u64 = 16;
+const POST_PERMISSION:u64 = 1;
+const NORMAL_PERMISSION:u64 = 8;
+extern fn prompt_permission(ticket:u64,name:bytes) -> unit needs { native };
+
+private fn android_permission(id:u64) -> bytes {
+    if id == POST_PERMISSION { "android.permission.POST_NOTIFICATIONS" } else {
+    if id == 2 { "android.permission.CAMERA" } else {
+    if id == 3 { "android.permission.RECORD_AUDIO" } else {
+    if id == 4 { "android.permission.READ_CONTACTS" } else {
+    if id == 5 { "android.permission.WRITE_CONTACTS" } else {
+    if id == 6 { "android.permission.ACCESS_COARSE_LOCATION" } else {
+    if id == 7 { "android.permission.ACCESS_FINE_LOCATION" } else {
+    if id == NORMAL_PERMISSION { "android.permission.INTERNET" } else { "" }
+    }}}}}}}
+}
+private fn capability(id:u64) -> bytes {
+    if id == POST_PERMISSION { "notifications" } else {
+    if id == 2 { "camera" } else {
+    if id == 3 { "microphone" } else {
+    if id == 4 || id == 5 { "contacts" } else {
+    if id == 6 || id == 7 { "location" } else { "" }
+    }}}}
+}
+export fn declare_permission(name:bytes) -> unit needs { native } {
+    for i in range(NORMAL_PERMISSION) {
+        if equal(name,android_permission(sat_add(i,1))) {
+            put(DECLARED,i,1);
+            if sat_add(i,1) == NORMAL_PERMISSION { put(DECISION,i,1) }
+        }
+    }
+}
+private fn decide_group(name:bytes,decision:u64) -> unit needs { native } {
+    for i in range(sat_sub(NORMAL_PERMISSION,1)) {
+        if get(DECLARED,i) != 0 && equal(name,capability(sat_add(i,1))) { put(DECISION,i,decision) }
+    }
+}
+export fn permission_state(name:bytes,decision:bytes) -> unit needs { native } {
+    decide_group(name,if equal(decision,"granted") { 1 } else { if equal(decision,"denied") { 2 } else { 0 } })
+}
+private fn declared_permission(name:u64) -> u64 needs { native } {
+    fold i in range(NORMAL_PERMISSION) with id = 0 {
+        let k = sat_add(i,1);
+        if id == 0 && get(DECLARED,i) != 0 && matches(name,android_permission(k)) { k } else { id }
+    }
+}
+private fn permission_decision(id:u64) -> u64 needs { native } {
+    if id == 0 { 2 } else { get(DECISION,sat_sub(id,1)) }
+}
+fn check_permission(name:u64) -> u64 needs { native } {
+    if permission_decision(declared_permission(name)) == 1 { 0 } else { WORD }
+}
+fn notifications_enabled() -> bool needs { native } { permission_decision(POST_PERMISSION) == 1 }
+fn permission_slot(index:u64) -> u64 needs { native } {
+    let relative = sat_add(cell(REQUEST_FIRST),index) % PERMISSION_LIMIT;
+    sat_add(PERMISSION_QUEUE,wrap_mul(relative,4))
+}
+
+// Preserve order and the guest's original spellings, including unknown
+// permissions. Ask once per group. Undeclared names always return denied.
+private fn next_question(slot:u64) -> u64 needs { native } {
+    let names = cell(slot);
+    let first = get(slot,2);
+    fold i in range(sat_sub(array_size(names),first)) with next = 0 {
+        if next != 0 { next } else {
+            let index = sat_add(first,i);
+            let id = declared_permission(cell(array_entry(names,index)));
+            put(slot,2,sat_add(index,1));
+            if permission_decision(id) == 0 { id } else { 0 }
+        }
+    }
+}
+private fn schedule_question(slot:u64,id:u64) -> unit needs { native } {
+    put(slot,3,id);
+    bump(REQUEST_TICKET,1);
+    // An empty capability schedules an asynchronous result with no prompt.
+    prompt_permission(cell(REQUEST_TICKET),capability(id))
+}
+private fn request_permissions(names:u64,code:u64) -> unit needs { native } {
+    let n = array_size(names);
+    check(n <= 64 && !negative(code) && matches(descriptor(type_of(names)),"[Ljava/lang/String;"),
+        "Invalid Android permission request",0);
+    // A callback can itself request a permission. Bound the entire burst
+    // so repeated immediate grants or denials cannot starve the event loop.
+    if cell(REQUEST_COUNT) == 0 { save(REQUEST_BURST,0) };
+    check(cell(REQUEST_BURST) < PERMISSION_LIMIT,"Too many Android permission requests",0);
+    bump(REQUEST_BURST,1);
+    for i in range(n) {
+        let value = cell(array_entry(names,i));
+        check(kind_of(value) == JAVA_STRING && length(value) > 0,"Empty Android permission name",0)
+    };
+    let copy = array_create(type_of(names),n);
+    array_copy(names,0,copy,0,n);
+    let slot = permission_slot(cell(REQUEST_COUNT));
+    save(slot,copy);
+    put(slot,1,code);
+    put(slot,2,0);
+    bump(REQUEST_COUNT,1);
+    if cell(REQUEST_COUNT) == 1 { schedule_question(slot,next_question(slot)) }
+}
+private fn permission_result(slot:u64) -> unit needs { native } {
+    let activity = cell(ACTIVITY);
+    let method = named_method(type_of(activity),"onRequestPermissionsResult","(I[Ljava/lang/String;[I)V",true);
+    if method != 0 {
+        let target = sat_sub(method,1);
+        let parameters_at = parameters(method_proto(target));
+        let names = cell(slot);
+        let n = array_size(names);
+        let results = array_create(type_at(parameters_at,2),n);
+        for i in range(n) {
+            let status = check_permission(cell(array_entry(names,i)));
+            array_set_value(results,i,status)
+        };
+        save(ARGS,activity);
+        save(ARGS+1,get(slot,1));
+        save(ARGS+2,names);
+        save(ARGS+3,results);
+        execute(target,4,false)
+    }
+}
+export fn permission_reply(ticket:u64,granted:bool) -> bool needs { native } {
+    if ticket != cell(REQUEST_TICKET) || cell(REQUEST_COUNT) == 0 || cell(ACTIVITY) == 0 ||
+        cell(PAUSED) != 0 || cell(FINISHED) != 0 { false } else {
+        event_budget();
+        let slot = permission_slot(0);
+        let id = get(slot,3);
+        // A configuration event may have delivered a newer decision.
+        if id != 0 && permission_decision(id) == 0 { decide_group(capability(id),if granted { 1 } else { 2 }) };
+        let next = next_question(slot);
+        if next != 0 { schedule_question(slot,next) } else {
+            permission_result(slot);
+            save(slot,0);
+            save(REQUEST_FIRST,sat_add(cell(REQUEST_FIRST),1) % PERMISSION_LIMIT);
+            save(REQUEST_COUNT,sat_sub(cell(REQUEST_COUNT),1));
+            if cell(REQUEST_COUNT) != 0 {
+                let waiting = permission_slot(0);
+                schedule_question(waiting,next_question(waiting))
+            }
+        };
+        next == 0
+    }
+}
+
+fn permission_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"checkSelfPermission","(Ljava/lang/String;)I") ||
+        api(m,"checkCallingOrSelfPermission","(Ljava/lang/String;)I") { check_permission(arg(1)) } else {
+    if ref == cell(ACTIVITY) && api(m,"requestPermissions","([Ljava/lang/String;I)V") {
+        request_permissions(arg(1),arg(2)); 0
+    } else {
+    if ref == cell(ACTIVITY) && api(m,"shouldShowRequestPermissionRationale","(Ljava/lang/String;)Z") {
+        let id = declared_permission(arg(1));
+        bit(id != 0 && permission_decision(id) == 2)
+    } else {
+    if ref == cell(ACTIVITY) && api(m,"onRequestPermissionsResult","(I[Ljava/lang/String;[I)V") { 0 }
+    else { UNSET }
+    }}}
+}

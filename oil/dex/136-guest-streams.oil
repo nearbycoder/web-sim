@@ -1,0 +1,149 @@
+// Java's base stream methods call virtual read()/write(int). Use normal
+// DEX frames and retain the byte[] itself across nested guest callbacks.
+// The HTTP and private-file stream implementations have their own routes.
+const STREAM_JOB:u64 = 564;
+const SJ_STREAM:u64 = PARENT;
+const SJ_BYTES:u64 = TITLE;
+const SJ_METHOD:u64 = IDENTIFIER;
+const SJ_ACTION:u64 = X;
+const SJ_OFFSET:u64 = Y;
+const SJ_TOTAL:u64 = W;
+const SJ_DONE:u64 = H;
+const SJ_IN_CHUNK:u64 = INK;
+const SJ_READ:u64 = 1;
+const SJ_WRITE:u64 = 2;
+const SJ_BULK:u64 = 3;
+const SJ_SKIP:u64 = 4;
+const SJ_DISCARD:u64 = 5;
+const SKIP_BUFFER:u64 = 2048;
+
+private fn stream_job(ref:u64,method:u64,action:u64,bytes_ref:u64,offset:u64,size:u64) -> u64 needs { native } {
+    let job = new_object(STREAM_JOB,WORD);
+    set(job,SJ_STREAM,ref);
+    set(job,SJ_BYTES,bytes_ref);
+    set(job,SJ_METHOD,method);
+    set(job,SJ_ACTION,action);
+    set(job,SJ_OFFSET,offset);
+    set(job,SJ_TOTAL,size);
+    job
+}
+private fn stream_step(m:u64,job:u64) -> u64 needs { native } {
+    let stream = prop(job,SJ_STREAM);
+    let method = prop(job,SJ_METHOD);
+    let data = prop(job,SJ_BYTES);
+    let action = prop(job,SJ_ACTION);
+    let done = prop(job,SJ_DONE);
+    if action == SJ_BULK || action == SJ_DISCARD {
+        save(ARGS+2,0);
+        save(ARGS+3,min(array_size(data),sat_sub(prop(job,SJ_TOTAL),done)));
+        accessor_call(m,job,stream,method,4,data)
+    } else {
+    if action == SJ_WRITE {
+        // Java promotes the signed byte before calling write(int).
+        let i = sat_add(prop(job,SJ_OFFSET),done);
+        let value = cell(array_entry(data,i)) & 255;
+        accessor_call(m,job,stream,method,2,extend(value,128))
+    } else { invoke_accessor(m,job,stream,method) }}
+}
+private fn stream_complete(f:u64,m:u64,result:u64) -> unit needs { native } {
+    put(f,PC,sat_add(get(f,THROW_PC),3));
+    deliver(m,result)
+}
+fn resume_stream(f:u64,m:u64,job:u64) -> unit needs { native } {
+    let action = prop(job,SJ_ACTION);
+    let write = kind_of(prop(job,SJ_STREAM)) == OUTPUT_STREAM;
+    check(cell(RESULT_KIND) == bit(!write),"Invalid Java stream callback result",m);
+    let result = cell(RESULT);
+    let done = prop(job,SJ_DONE);
+    if action == SJ_BULK { stream_complete(f,m,result) } else {
+    if !write && (result == WORD || action == SJ_DISCARD && result == 0) {
+        stream_complete(f,m,if done == 0 && action == SJ_READ { WORD } else { done })
+    } else {
+        if action == SJ_READ {
+            let index = sat_add(prop(job,SJ_OFFSET),done);
+            save(array_entry(prop(job,SJ_BYTES),index),extend(result & 255,128))
+        };
+        let step = if action == SJ_DISCARD { result } else { 1 };
+        let next = sat_add(done,step);
+        check(next <= prop(job,SJ_TOTAL) && (action != SJ_DISCARD || step <= SKIP_BUFFER),
+            "Invalid Java stream read count",m);
+        if next == prop(job,SJ_TOTAL) { stream_complete(f,m,if write { 0 } else { next }) } else {
+            set(job,SJ_DONE,next);
+            if action == SJ_SKIP {
+                set(job,SJ_IN_CHUNK,sat_add(prop(job,SJ_IN_CHUNK),1)%SKIP_BUFFER)
+            };
+            let entered = stream_step(m,job);
+        }
+    }}
+}
+// InputStream.read(byte[], off, len) propagates the first IOException,
+// but a subsequent one ends the read and returns the successful count.
+// The guest override gets its own catch/finally handlers first.
+fn partial_stream_read(f:u64) -> bool needs { native } {
+    let pc = get(f,PC);
+    let job = pc & (STRING-1);
+    if pc < STRING || pc >= CTOR_RETURN || !io_exception(kind_of(cell(EXCEPTION_REF))) ||
+        kind_of(job) != STREAM_JOB || prop(job,SJ_DONE) == 0 { false } else {
+        let action = prop(job,SJ_ACTION);
+        let m = sat_sub(pc/STRING,1);
+        if action == SJ_READ {
+            save(EXCEPTION_REF,0);
+            stream_complete(f,m,prop(job,SJ_DONE));
+            true
+        } else {
+        if action == SJ_SKIP && prop(job,SJ_IN_CHUNK) != 0 {
+            // skip() repeatedly calls read(buffer, 0, remaining). Finish
+            // this partial chunk and start the next one. An immediate
+            // exception in that chunk must still propagate to the caller.
+            save(EXCEPTION_REF,0);
+            set(job,SJ_IN_CHUNK,0);
+            let started = stream_step(m,job);
+            true
+        } else { false }}
+    }
+}
+private fn stream_bulk(m:u64,ref:u64,writing:bool) -> u64 needs { native } {
+    let data = arg(1);
+    if data == 0 { null_pointer() } else {
+        let all = count_types(parameters(method_proto(m))) == 1;
+        let size = array_size(data);
+        let offset = if all { 0 } else { arg(2) };
+        let n = if all { size } else { arg(3) };
+        let bulk = if !all { 0 } else {
+            if writing { object_override(ref,"write","([BII)V") } else { object_override(ref,"read","([BII)I") }
+        };
+        if bulk != 0 { stream_step(m,stream_job(ref,bulk,SJ_BULK,data,0,n)) } else {
+        if sat_add(offset,n) > size { index_error() } else {
+        if n == 0 { 0 } else {
+            let method = if writing { object_override(ref,"write","(I)V") } else { object_override(ref,"read","()I") };
+            if method == 0 { reject_method(m); 0 } else {
+                stream_step(m,stream_job(ref,method,if writing { SJ_WRITE } else { SJ_READ },data,offset,n))
+            }
+        }}}
+    }
+}
+private fn stream_skip(m:u64,ref:u64) -> u64 needs { native } {
+    let n = pair(arg(1),arg(2));
+    if n == 0 || n >= LONG_SIGN { 0 } else {
+        let bulk = object_override(ref,"read","([BII)I");
+        if bulk != 0 {
+            let data = array_create(type_named(text("[B")),min(n,SKIP_BUFFER));
+            stream_step(m,stream_job(ref,bulk,SJ_DISCARD,data,0,n))
+        } else {
+            let method = object_override(ref,"read","()I");
+            if method == 0 { reject_method(m); 0 } else { stream_step(m,stream_job(ref,method,SJ_SKIP,0,0,n)) }
+        }
+    }
+}
+fn guest_stream_call(m:u64,ref:u64) -> u64 needs { native } {
+    let writing = kind_of(ref) == OUTPUT_STREAM;
+    if api(m,"<init>","()V") || api(m,"close","()V") || writing && api(m,"flush","()V") { 0 } else {
+    if !writing && (api(m,"markSupported","()Z") || api(m,"mark","(I)V") || api(m,"available","()I")) { 0 } else {
+    if !writing && api(m,"reset","()V") { file_error(IO_EXCEPTION) } else {
+    if !writing && api(m,"skip","(J)J") { stream_skip(m,ref) } else {
+    if writing && (api(m,"write","([B)V") || api(m,"write","([BII)V")) ||
+        !writing && (api(m,"read","([B)I") || api(m,"read","([BII)I")) {
+        stream_bulk(m,ref,writing)
+    } else { reject_method(m); 0 }
+    }}}}
+}

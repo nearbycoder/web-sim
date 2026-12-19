@@ -1,0 +1,205 @@
+// A subtree joins a window when its parent is attached. Preserve listeners
+// across moves of that subtree; dropping the Activity detaches it only once.
+// Keys below the Android resource ID range are reserved for framework use.
+const ATTACH_LISTENERS:u64 = 1;
+const ATTACHED:u64 = 128;
+const LAID_OUT:u64 = 256;
+const VISIBILITY_CURSOR:u64 = 19939;
+const VIEW_HANDLER:u64 = 3;
+const SYSTEM_UI_REQUEST:u64 = 52;
+const ATTACH_CURSOR:u64 = 19936;
+const WINDOW_TOKEN:u64 = 191;
+
+fn attached(view:u64) -> bool needs { native } { (prop(view,VIEW_FLAGS) & ATTACHED) != 0 }
+private fn observe_attachment(view:u64,callback:u64,add:bool) -> u64 needs { native } {
+    if callback == 0 { null_pointer() } else {
+        let current = member_get(view,ATTACH_LISTENERS,0);
+        let list = if current == 0 && add {
+            let listeners = new_object(LIST,WORD);
+            member_set(view,ATTACH_LISTENERS,listeners);
+            listeners
+        } else { current };
+        if list != 0 {
+            if add {
+                check(prop(list,ARRAY_LENGTH) < 64,"Excessive Android view listeners",0);
+                append_item(list,callback)
+            } else { remove_identity(list,callback) }
+        };
+        0
+    }
+}
+// Android releases AttachInfo after the final detach callback. The VM
+// unlinks a subtree first, so keep its window root only for the duration
+// of each callback. Direct child mutations can nest and throw.
+private fn departing_root(view:u64) -> u64 needs { native } {
+    let index = cell(JOB_INDEX);
+    let at = sat_add(JOBS,wrap_mul(sat_sub(index,1),8));
+    let queued = if index != 0 && get(at,6) == view { get(at,7) } else { 0 };
+    if queued != 0 { queued } else {
+        fold i in range(sat_sub(cell(DEPTH),1)) with root = 0 {
+            let pc = get(frame_at(sat_sub(cell(DEPTH),sat_add(i,1))),PC);
+            let ref = pc & (STRING-1);
+            if root == 0 && pc >= STRING && ref >= OBJECT && kind_of(ref) == CHILD_CHANGE && prop(ref,DESCRIPTION) == view {
+                prop(ref,BACKGROUND)
+            } else { root }
+        }
+    }
+}
+private fn attachment_root(view:u64) -> u64 needs { native } {
+    if attached(view) { root_view(view) } else { departing_root(view) }
+}
+private fn connection_changed(view:u64,join:bool) -> unit needs { native } {
+    if !join { detach_drag(view); detach_touch(view); focus_detached(view) };
+    let updated = view_flag(view,ATTACHED,join);
+    if !join {
+        let cleared = view_flag(view,LAID_OUT,false);
+        // The frame's cached order may still reference a removed child.
+        set(view,SHOW,0)
+    };
+    connect_observers(view,join);
+    if join { attach_posts(view); save(APPLY_DIRTY,1) };
+    let event = if join { "onAttachedToWindow" } else { "onDetachedFromWindow" };
+    let own = named_method(type_of(view),event,"()V",true);
+    let first = cell(JOB_COUNT);
+    if own != 0 { enqueue_call(view,own,1,0,0,0,view) };
+    let list = member_get(view,ATTACH_LISTENERS,0);
+    if list != 0 {
+        let name = if join { "onViewAttachedToWindow" } else { "onViewDetachedFromWindow" };
+        for i in range(prop(list,ARRAY_LENGTH)) {
+            let observer = member_get(list,i,0);
+            let method = named_method(type_of(observer),name,"(Landroid/view/View;)V",true);
+            check(method != 0,"Invalid Android view attachment listener",0);
+            enqueue_call(observer,method,2,view,0,0,view)
+        }
+    };
+    if !join && cell(JOB_COUNT) > first {
+        let root = root_view(view);
+        for i in range(sat_sub(cell(JOB_COUNT),first)) {
+            put(sat_add(JOBS,wrap_mul(sat_add(first,i),8)),7,root)
+        }
+    }
+}
+fn connect_tree(root:u64,join:bool) -> unit needs { native } {
+    if root != 0 && attached(root) != join {
+        save(ATTACH_CURSOR,root);
+        while cell(ATTACH_CURSOR) != 0 {
+            charge(1);
+            let view = cell(ATTACH_CURSOR);
+            if join { connection_changed(view,true) };
+            let child = prop(view,FIRST);
+            if child != 0 { save(ATTACH_CURSOR,child) } else {
+                if !join { connection_changed(view,false) };
+                while cell(ATTACH_CURSOR) != root && prop(cell(ATTACH_CURSOR),NEXT) == 0 {
+                    charge(1);
+                    save(ATTACH_CURSOR,prop(cell(ATTACH_CURSOR),PARENT));
+                    if !join { connection_changed(cell(ATTACH_CURSOR),false) }
+                };
+                save(ATTACH_CURSOR,if cell(ATTACH_CURSOR) == root { 0 } else { prop(cell(ATTACH_CURSOR),NEXT) })
+            }
+        }
+    }
+}
+fn shown(view:u64) -> bool needs { native } {
+    save(VISIBILITY_CURSOR,view);
+    while cell(VISIBILITY_CURSOR) != 0 && prop(cell(VISIBILITY_CURSOR),VISIBILITY) == 0 {
+        charge(1);
+        save(VISIBILITY_CURSOR,prop(cell(VISIBILITY_CURSOR),PARENT))
+    };
+    attached(view) && cell(VISIBILITY_CURSOR) == 0
+}
+
+// The local request is distinct from the window-wide OR of visible
+// descendants. Walk the current tree even before the first layout.
+private fn window_ui(view:u64) -> u64 needs { native } {
+    if !attached(view) { 0 } else {
+        let root = root_view(view);
+        save(ATTACH_CURSOR,root);
+        let flags = fold i in range(512) with value = 0 {
+            let here = cell(ATTACH_CURSOR);
+            if here == 0 { value } else {
+                charge(1);
+                let visible = prop(here,VISIBILITY) == 0;
+                let first = if visible { prop(here,FIRST) } else { 0 };
+                if first != 0 { save(ATTACH_CURSOR,first) } else {
+                    while cell(ATTACH_CURSOR) != root && prop(cell(ATTACH_CURSOR),NEXT) == 0 {
+                        charge(1); save(ATTACH_CURSOR,prop(cell(ATTACH_CURSOR),PARENT))
+                    };
+                    save(ATTACH_CURSOR,if cell(ATTACH_CURSOR) == root { 0 } else { prop(cell(ATTACH_CURSOR),NEXT) })
+                };
+                if visible { value | member_get(here,SYSTEM_UI_REQUEST,0) } else { value }
+            }
+        };
+        check(cell(ATTACH_CURSOR) == 0,"Android view count exceeds the display limit",0);
+        flags
+    }
+}
+fn view_connection(m:u64,view:u64) -> u64 needs { native } {
+    if api(m,"getWindowSystemUiVisibility","()I") { window_ui(view) } else {
+    if api(m,"getSystemUiVisibility","()I") { member_get(view,SYSTEM_UI_REQUEST,0) } else {
+    if api(m,"setSystemUiVisibility","(I)V") { member_set(view,SYSTEM_UI_REQUEST,arg(1)); 0 } else {
+    if api(m,"addOnAttachStateChangeListener","(Landroid/view/View$OnAttachStateChangeListener;)V") {
+        observe_attachment(view,arg(1),true)
+    } else {
+    if api(m,"removeOnAttachStateChangeListener","(Landroid/view/View$OnAttachStateChangeListener;)V") {
+        observe_attachment(view,arg(1),false)
+    } else {
+    if api(m,"getRootWindowInsets","()Landroid/view/WindowInsets;") { view_insets(view) } else {
+    if api(m,"getHandler","()Landroid/os/Handler;") {
+        let root = attachment_root(view);
+        if root == 0 { 0 } else {
+            let present = member_get(root,VIEW_HANDLER,0);
+            if present != 0 { present } else {
+                let handler = new_object(HANDLER,return_type(method_proto(m)));
+                member_set(root,VIEW_HANDLER,handler);
+                handler
+            }
+        }
+    } else {
+    if api(m,"getViewTreeObserver","()Landroid/view/ViewTreeObserver;") { tree_observer(view) } else {
+    if api(m,"getWindowInsetsController","()Landroid/view/WindowInsetsController;") {
+        let act = cell(ACTIVITY);
+        if act != 0 && attached(view) { insets_controller(activity_window(act)) } else { 0 }
+    } else {
+    if api(m,"isAttachedToWindow","()Z") { bit(attached(view) || departing_root(view) != 0) } else {
+    // A rate is a per-view Android preference. The browser determines
+    // when the panel can present, independent of the requested hint.
+    if api(m,"setRequestedFrameRate","(F)V") { member_set(view,81,arg(1)); 0 } else {
+    if api(m,"getRequestedFrameRate","()F") { member_get(view,81,2143289344) } else {
+    if api(m,"getDrawingTime","()J") { if attached(view) { cell(DRAWING_TIME) } else { 0 } } else {
+    if api(m,"isInEditMode","()Z") || api(m,"isShowingLayoutBounds","()Z") { 0 } else {
+    if api(m,"isHardwareAccelerated","()Z") { bit(attached(view)) } else {
+    if api(m,"isLaidOut","()Z") { bit((prop(view,VIEW_FLAGS) & LAID_OUT) != 0) } else {
+    if api(m,"isShown","()Z") { bit(shown(view)) } else {
+    // Every event presents a new frame. requestLayout additionally makes
+    // the cached hit traversal unusable during the current frame.
+    if group_type(kind_of(view)) && api(m,"onDescendantInvalidated","(Landroid/view/View;Landroid/view/View;)V") ||
+        api(m,"invalidate","()V") || api(m,"invalidate","(IIII)V") || api(m,"postInvalidate","()V") ||
+        api(m,"postInvalidateOnAnimation","()V") || api(m,"postInvalidateOnAnimation","(IIII)V") {
+        if cell(CANVAS_ACTIVE) != 0 && attached(view) { save(CANVAS_AGAIN,1) }; 0
+    } else {
+    if api(m,"requestLayout","()V") { if attached(view) { if cell(ARRANGING) != 0 { save(RELAYOUT,1) } else { save(VIEWS,0) } }; 0 } else {
+    if api(m,"requestRectangleOnScreen","(Landroid/graphics/Rect;)Z") ||
+        api(m,"requestRectangleOnScreen","(Landroid/graphics/Rect;Z)Z") { 0 } else {
+    if api(m,"setSystemGestureExclusionRects","(Ljava/util/List;)V") { 0 } else {
+    if api(m,"getSystemGestureExclusionRects","()Ljava/util/List;") { new_object(LIST,WORD) } else {
+    if api(m,"onAttachedToWindow","()V") || api(m,"onDetachedFromWindow","()V") { 0 } else {
+    if api(m,"getWindowVisibility","()I") { if attached(view) && cell(PAUSED) == 0 { 0 } else { 8 } } else {
+    if api(m,"getWindowToken","()Landroid/os/IBinder;") || api(m,"getApplicationWindowToken","()Landroid/os/IBinder;") {
+        if attached(view) || departing_root(view) != 0 {
+            window_token(activity_window(cell(ACTIVITY)))
+        } else { 0 }
+    } else {
+    if api(m,"findOnBackInvokedDispatcher","()Landroid/window/OnBackInvokedDispatcher;") {
+        if !attached(view) { 0 } else {
+            let act = cell(ACTIVITY);
+            if act == 0 { 0 } else {
+                let existing = prop(act,LAST);
+                if existing != 0 && kind_of(existing) == BACK_DISPATCHER { existing } else {
+                    let d = new_object(BACK_DISPATCHER,return_type(method_proto(m)));
+                    set(act,LAST,d); d
+                }
+            }
+        }
+    } else { view_accessibility(m,view) }}}}}}}
+    }}}}}}}}}}}}}}}}}}}
+}

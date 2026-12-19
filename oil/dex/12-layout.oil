@@ -1,0 +1,347 @@
+// Layout, drawing and pointer coordinates all use Android device pixels.
+// Cache a preorder traversal for painting and hit testing. Its reverse
+// computes child measurements before the parent without host recursion.
+const SHOW:u64 = 48;
+const DRAWING_TIME:u64 = 1048449;
+const FIRST_RENDER:u64 = 968796;
+const CURRENT:u64 = 160;
+const USED:u64 = 161;
+const TOTAL_WEIGHT:u64 = 162;
+const FREE:u64 = 163;
+const POSITION:u64 = 164;
+const TEXT_BUDGET:u64 = 165;
+// Native text extents are optional for headless guests. The host
+// returns IEEE-754 words and zero when its font backend has no metrics.
+extern fn font_metric(size:u64,bold:bool,slot:u64,face:u64) -> u64 needs { native };
+extern fn measure_paint(value:u64,size:u64,bold:bool,face:u64) -> u64 needs { native };
+extern fn measure_text(value:u64,size:u64,bold:bool,caps:bool,face:u64) -> u64 needs { native };
+extern fn draw_box(x:u64,y:u64,w:u64,h:u64,radius:u64,color:u64) -> unit needs { native };
+extern fn draw_text(value:u64,x:u64,y:u64,width:u64,size:u64,bold:bool,caps:bool,color:u64,align:u64,face:u64) -> unit needs { native };
+extern fn draw_control(ref:u64,value:u64,x:u64,y:u64,w:u64,h:u64,disabled:bool) -> unit needs { native };
+
+fn emit_box(x:u64,y:u64,w:u64,h:u64,radius:u64,color:u64) -> unit needs { native } {
+    flush_canvas(); draw_box(x,y,w,h,radius,color)
+}
+fn emit_text(value:u64,x:u64,y:u64,width:u64,size:u64,bold:bool,caps:bool,color:u64,align:u64,face:u64) -> unit needs { native } {
+    flush_canvas(); draw_text(value,x,y,width,size,bold,caps,color,align,face)
+}
+fn emit_control(ref:u64,value:u64,x:u64,y:u64,w:u64,h:u64,disabled:bool) -> unit needs { native } {
+    flush_canvas(); draw_control(ref,value,x,y,w,h,disabled)
+}
+
+fn visit() -> unit needs { native } {
+    save(VIEWS,0);
+    save(CURRENT,cell(CONTENT));
+    save(TEXT_BUDGET,65536);
+    while cell(CURRENT) != 0 {
+        let view = cell(CURRENT);
+        let parent = prop(view,PARENT);
+        check(cell(VIEWS) < 512,"Android view count exceeds the display limit",cell(VIEWS));
+        set(view,SHOW,bit(prop(view,VISIBILITY) == 0 && (parent == 0 || prop(parent,SHOW) != 0)));
+        // A hidden accessibility subtree still paints and accepts direct
+        // coordinates. Only semantic actions are removed from inspection.
+        let inherited = view_flag(view,64,parent != 0 && (prop(parent,VIEW_FLAGS) & 96) != 0);
+        let n = sat_add(length(prop(view,TITLE)),length(prop(view,DESCRIPTION)));
+        check(n <= cell(TEXT_BUDGET),"Android display text limit exceeded",n);
+        save(TEXT_BUDGET,sat_sub(cell(TEXT_BUDGET),n));
+        put(ORDER,cell(VIEWS),view);
+        bump(VIEWS,1);
+        let first = prop(view,FIRST);
+        if first != 0 { save(CURRENT,first) } else {
+            while cell(CURRENT) != 0 && prop(cell(CURRENT),NEXT) == 0 {
+                charge(1);
+                save(CURRENT,prop(cell(CURRENT),PARENT))
+            };
+            if cell(CURRENT) != 0 { save(CURRENT,prop(cell(CURRENT),NEXT)) }
+        }
+    }
+}
+fn padding(ref:u64,axis:u64) -> u64 needs { native } {
+    sat_add(prop(ref,sat_add(PAD_L,axis)),prop(ref,sat_add(PAD_R,axis)))
+}
+fn margins(ref:u64,axis:u64) -> u64 needs { native } {
+    sat_add(dimension(prop(ref,sat_add(MARGIN_L,axis))),dimension(prop(ref,sat_add(MARGIN_R,axis))))
+}
+private fn measured(ref:u64,axis:u64) -> u64 needs { native } { prop(ref,sat_add(MEASURED_W,axis)) & MEASURED_SIZE }
+private fn space(ref:u64,axis:u64) -> u64 needs { native } {
+    sat_sub(prop(ref,sat_add(W,axis)),padding(ref,axis))
+}
+private fn origin(ref:u64,axis:u64) -> u64 needs { native } {
+    sat_add(prop(ref,sat_add(X,axis)),prop(ref,sat_add(PAD_L,axis)))
+}
+private fn requested(ref:u64,axis:u64,available:u64) -> u64 needs { native } {
+    let policy = prop(ref,sat_add(POLICY_W,axis));
+    min(available,if policy == MATCH_PARENT { available } else {
+        if policy == WRAP_CONTENT { measured(ref,axis) } else { dimension(policy) }
+    })
+}
+private fn line_height(view:u64) -> u64 needs { native } { sat_add(wrap_mul(prop(view,FONT),5),3)/4 }
+private fn natural(view:u64,axis:u64) -> u64 needs { native } {
+    let kind = kind_of(view);
+    if text_type(kind) {
+        if axis == 1 { line_height(view) } else {
+            let label = measure_text(span(prop(view,TITLE)),prop(view,FONT),prop(view,BOLD) != 0,prop(view,ALL_CAPS) != 0,face_token(widget_face(view)));
+            sat_add(label,indicator_space(kind))
+        }
+    } else {
+        let sum = kind == LINEAR && prop(view,VERTICAL) == axis;
+        save(USED,0);
+        save(CURRENT,prop(view,FIRST));
+        while cell(CURRENT) != 0 {
+            let child = cell(CURRENT);
+            if prop(child,VISIBILITY) != 8 {
+                let n = sat_add(measured(child,axis),margins(child,axis));
+                if sum { bump(USED,n) } else { save(USED,max(cell(USED),n)) }
+            };
+            save(CURRENT,prop(child,NEXT))
+        };
+        cell(USED)
+    }
+}
+fn measure(view:u64) -> unit needs { native } {
+    for axis in range(2) {
+        let policy = prop(view,sat_add(POLICY_W,axis));
+        let size = if policy == WRAP_CONTENT || policy == MATCH_PARENT {
+            max(prop(view,sat_add(MIN_W,axis)),sat_add(natural(view,axis),padding(view,axis)))
+        } else { dimension(policy) };
+        set(view,sat_add(MEASURED_W,axis),min(size,131072))
+    }
+}
+private fn weight(view:u64) -> u64 needs { native } {
+    let raw = prop(view,WEIGHT);
+    if raw == 0 { 0 } else {
+        let n = rounded(float_product(raw,as_float(1000)));
+        check(n <= 1000000,"Unsupported LinearLayout weight",n);
+        n
+    }
+}
+private fn align(gravity:u64,axis:u64) -> u64 {
+    if axis == 0 { gravity & 7 } else { (gravity/16) & 7 }
+}
+private fn displacement(gravity:u64,axis:u64,extra:u64) -> u64 {
+    let alignment = align(gravity,axis);
+    if alignment == 1 { extra/2 } else { if alignment == 5 { extra } else { 0 } }
+}
+private fn place_axis(child:u64,axis:u64,start:u64,available:u64,gravity:u64) -> unit needs { native } {
+    let margin = prop(child,sat_add(MARGIN_L,axis));
+    let room = sat_sub(available,margins(child,axis));
+    let n = requested(child,axis,room);
+    let offset = displacement(gravity,axis,sat_sub(room,n));
+    set(child,sat_add(X,axis),sat_add(start,sat_add(margin,offset)));
+    set(child,sat_add(W,axis),n)
+}
+private fn fit_children(view:u64,axis:u64,available:u64) -> unit needs { native } {
+    save(USED,0);
+    save(TOTAL_WEIGHT,0);
+    save(CURRENT,prop(view,FIRST));
+    while cell(CURRENT) != 0 {
+        let child = cell(CURRENT);
+        if prop(child,VISIBILITY) != 8 {
+            let margin = margins(child,axis);
+            let n = requested(child,axis,sat_sub(available,margin));
+            set(child,sat_add(W,axis),n);
+            bump(USED,sat_add(n,margin));
+            bump(TOTAL_WEIGHT,weight(child))
+        };
+        save(CURRENT,prop(child,NEXT))
+    }
+}
+private fn linear_child(child:u64,axis:u64,end:u64) -> unit needs { native } {
+    let share = weight(child);
+    let total = cell(TOTAL_WEIGHT);
+    let extra = if total > 0 { wrap_mul(cell(FREE),share)/total } else { 0 };
+    save(FREE,sat_sub(cell(FREE),extra));
+    save(TOTAL_WEIGHT,sat_sub(total,share));
+    let start = sat_add(cell(POSITION),prop(child,sat_add(MARGIN_L,axis)));
+    let size = min(sat_sub(end,start),sat_add(prop(child,sat_add(W,axis)),extra));
+    set(child,sat_add(X,axis),start);
+    set(child,sat_add(W,axis),size);
+    save(POSITION,sat_add(sat_add(start,size),prop(child,sat_add(MARGIN_R,axis))))
+}
+fn layout(view:u64) -> unit needs { native } {
+    let linear = kind_of(view) == LINEAR;
+    let axis = prop(view,VERTICAL);
+    let cross = axis ^ 1;
+    let start = origin(view,axis);
+    let available = space(view,axis);
+    let gravity = prop(view,GRAVITY);
+    if linear {
+        fit_children(view,axis,available);
+        let extra = sat_sub(available,cell(USED));
+        save(FREE,extra);
+        let gap = if cell(TOTAL_WEIGHT) == 0 { displacement(gravity,axis,extra) } else { 0 };
+        save(POSITION,sat_add(start,gap))
+    };
+    save(CURRENT,prop(view,FIRST));
+    while cell(CURRENT) != 0 {
+        let child = cell(CURRENT);
+        if prop(child,VISIBILITY) != 8 {
+            let own = prop(child,CHILD_GRAVITY);
+            let align = if own == WORD { gravity } else { own };
+            if linear { linear_child(child,axis,sat_add(start,available)) }
+            else { place_axis(child,axis,start,available,align) };
+            place_axis(child,cross,origin(view,cross),space(view,cross),align);
+            if (prop(child,VIEW_FLAGS) & CUSTOM_LAYOUT) == 0 { let laid = view_flag(child,LAID_OUT,true); }
+        };
+        save(CURRENT,prop(child,NEXT))
+    }
+}
+private fn draw_label(view:u64,frame_box:ScrollFrame) -> unit needs { native } {
+    let title = prop(view,TITLE);
+    let gravity = prop(view,GRAVITY);
+    let k = kind_of(view);
+    let indicator = indicator_space(k);
+    let room = sat_sub(space(view,0),indicator);
+    let start = if frame_box.adjusted {
+        wrap_sub(wrap_add(frame_box.x,prop(view,PAD_L)),scroll_axis(view,0)) & WORD
+    } else { origin(view,0) };
+    let top = if frame_box.adjusted {
+        wrap_sub(wrap_add(frame_box.y,prop(view,PAD_L+1)),scroll_axis(view,1)) & WORD
+    } else { origin(view,1) };
+    let x = wrap_add(start,if k == SWITCH { 0 } else { indicator }) & WORD;
+    let height = space(view,1);
+    let offset = displacement(gravity,1,sat_sub(height,line_height(view)));
+    let y = wrap_add(top,sat_add(offset,min(height,line_height(view))/2)) & WORD;
+    let color = prop(view,INK);
+    if checkable(k) { draw_indicator(view,start,top,space(view,0),height) };
+    if title != 0 && length(title) > 0 && room > 0 && height > 0 && prop(view,FONT) > 0 {
+        emit_text(span(title),x,y,room,prop(view,FONT),prop(view,BOLD) != 0,
+            prop(view,ALL_CAPS) != 0,if prop(view,ENABLED) != 0 { color } else {
+                (color & 16777215) | 1711276032
+            },align(gravity,0),face_token(widget_face(view)))
+    }
+}
+fn interactive(view:u64) -> bool needs { native } {
+    prop(view,SHOW) != 0 && prop(view,CLICKABLE) != 0 && (prop(view,CLICK) != 0 || checkable(kind_of(view))) &&
+        prop(view,W) > 0 && prop(view,H) > 0
+}
+private fn fill_color(view:u64) -> u64 needs { native } {
+    let drawable = prop(view,BACKGROUND);
+    if drawable == 0 { prop(view,FILL) } else { prop(drawable,FILL) }
+}
+private fn draw(view:u64,skip_fill:bool) -> unit needs { native } {
+    let area = scroll_paint_frame(view);
+    if scroll_visible(area) {
+        let w = prop(view,W);
+        let h = prop(view,H);
+        let drawable = prop(view,BACKGROUND);
+        let radius = prop(if drawable == 0 { view } else { drawable },RADIUS);
+        let fill = !skip_fill && prop(view,HAS_FILL) != 0 && (prop(view,VIEW_FLAGS) & CUSTOM_DRAW) == 0;
+        let pressed = view == cell(PRESSED) || focus_highlight(view);
+        let label = text_type(kind_of(view)) && (prop(view,VIEW_FLAGS) & 1) == 0;
+        let stock = fill || pressed || label;
+        let box = if area.projected { ScrollFrame(0,0,0,0,w,h,true,true) } else { area };
+        let clipped = !area.projected && area.adjusted && stock &&
+            (area.x != area.left || area.y != area.top || sat_sub(area.right,area.left) != w ||
+             sat_sub(area.bottom,area.top) != h || label && (prop(view,VIEW_FLAGS) & SCROLLED) != 0);
+        if area.projected && stock { begin_view_transform(view) };
+        if clipped { clip_widget(area,true) };
+        if fill { emit_box(box.x,box.y,w,h,radius,fill_color(view)) };
+        if pressed { emit_box(box.x,box.y,w,h,radius,if night() { 687865855 } else { 402653184 }) };
+        if label { draw_label(view,box) };
+        if clipped { clip_widget(area,false) };
+        if area.projected && stock { end_view_transform() };
+        if (prop(view,VIEW_FLAGS) & VIEW_DRAWING) != 0 { draw_guest_view(view) };
+        if interactive(view) && (prop(view,VIEW_FLAGS) & 112) == 0 {
+            let description = prop(view,DESCRIPTION);
+            let title = if description != 0 { description } else { prop(view,TITLE) };
+            emit_control(view,span(title),area.left,area.top,sat_sub(area.right,area.left),
+                sat_sub(area.bottom,area.top),prop(view,ENABLED) == 0)
+        }
+    }
+}
+private fn arrange(root:u64,window:u64) -> unit needs { native } {
+    let laid = view_flag(root,LAID_OUT,true);
+    let edge = prop(window,ENABLED) != 0;
+    set(root,X,if edge { 0 } else { cell(LEFT) });
+    set(root,Y,if edge { 0 } else { cell(TOP) });
+    set(root,W,if edge { cell(WIDTH) } else { screen_width() });
+    set(root,H,if edge { cell(HEIGHT) } else { screen_height() });
+    arrange_tree(root)
+}
+private fn ready_to_draw(root:u64,window:u64) -> bool needs { native } {
+    arrange(root,window);
+    window_focus_changed(root,cell(PAUSED) == 0 && cell(FINISHED) == 0);
+    if cell(VIEWS) == 0 { arrange(root,window) };
+    if member_get(root,OBSERVER_KEY,0) == 0 { true } else {
+        let notified = tree_event(root,0);
+        if cell(VIEWS) == 0 { arrange(root,window) };
+        let draw = tree_event(root,1);
+        // A mutation on a permitted frame needs fresh geometry, not a
+        // second callback. A veto gets one retry, never a spin loop.
+        if !draw || cell(VIEWS) == 0 { arrange(root,window) };
+        let ready = draw || tree_event(root,1);
+        if ready && cell(VIEWS) == 0 { arrange(root,window) };
+        ready
+    }
+}
+export fn render() -> u64 needs { native } {
+    event_budget();
+    // Initial measure and draw may construct the view hierarchy lazily.
+    // Only the first render after a new window gets this larger budget.
+    if cell(FIRST_RENDER) != 0 {
+        save(FIRST_RENDER,0);
+        save(STEPS,32000000);
+        save(WORK,80000000)
+    } else {
+        save(STEPS,20000000);
+        save(WORK,60000000)
+    };
+    save(DRAWING_TIME,animation_time());
+    save(MOTION_PAINT,0);
+    save(CANVAS_COUNT,0); save(CANVAS_AGAIN,0); save(955264,0);
+    tick_gestures();
+    tick_touch();
+    let root = cell(CONTENT);
+    if root != 0 {
+        let window = activity_window(cell(ACTIVITY));
+        apply_window(root);
+        if ready_to_draw(root,window) {
+            // Measure callbacks can instantiate a full declarative layout.
+            // Compact after they return, with the tree rooted by CONTENT.
+            if root == cell(CONTENT) { collect_if_needed() };
+            tree_scroll_frame(root);
+            let notified = tree_event(root,2);
+            let content = installed_content();
+            let filled = content != 0 && prop(content,SHOW) != 0 && prop(content,HAS_FILL) != 0 && !transformed_view(content);
+            let color = if filled { fill_color(content) } else { default_paper() };
+            let opaque = color/16777216 == 255;
+            if !opaque { emit_box(0,0,cell(WIDTH),cell(HEIGHT),0,default_paper()) };
+            emit_box(0,0,cell(WIDTH),cell(HEIGHT),0,color);
+            // Suppress a duplicate opaque fill only when neither the
+            // decor nor the content container painted above the paper.
+            let skip = filled && opaque && prop(root,HAS_FILL) == 0 &&
+                prop(prop(content,PARENT),HAS_FILL) == 0 && cell(PRESSED) == 0 && cell(FOCUS) == 0;
+            save(SCROLL_PAINT_PARENT,0);
+            save(DRAW_SIZE,cell(VIEWS));
+            save(DRAW_CURSOR,0);
+            while cell(DRAW_CURSOR) < cell(DRAW_SIZE) || cell(DRAW_COUNT) != 0 {
+                let view = next_draw();
+                if view == 0 { break };
+                let parent = prop(view,PARENT);
+                if parent != 0 && (prop(parent,VIEW_FLAGS) & HIDE_CHILDREN) != 0 {
+                    let hidden = view_flag(view,HIDE_CHILDREN,true);
+                } else {
+                    if (prop(view,VIEW_FLAGS) & HIDE_CHILDREN) != 0 { let reset = view_flag(view,HIDE_CHILDREN,false); };
+                    if prop(view,SHOW) != 0 && prop(view,W) > 0 && prop(view,H) > 0 { draw(view,skip && view == content) }
+                }
+            };
+            flush_canvas()
+        } else {
+            save(VIEWS,0);
+            emit_box(0,0,cell(WIDTH),cell(HEIGHT),0,default_paper())
+        };
+        if prop(window,INK) != 0 && cell(TOP) != 0 {
+            emit_box(0,0,cell(WIDTH),cell(TOP),0,prop(window,INK))
+        };
+        if prop(window,FILL) != 0 && cell(BOTTOM) != 0 {
+            emit_box(0,sat_sub(cell(HEIGHT),cell(BOTTOM)),cell(WIDTH),cell(BOTTOM),0,prop(window,FILL))
+        };
+        flush_canvas();
+        collect_if_needed();
+        if (prop(window,APPEARANCE) & 8) != 0 { 4280295716 } else { 4294309365 }
+    } else {
+        emit_box(0,0,cell(WIDTH),cell(HEIGHT),0,default_paper());
+        default_ink()
+    }
+}

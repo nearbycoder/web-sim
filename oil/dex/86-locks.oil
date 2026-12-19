@@ -1,0 +1,368 @@
+// Locks belong to a single guest heap. Both handles of a read/write lock
+// share ownership and hold counts on their parent, keyed by guest thread.
+const REENTRANT_LOCK:u64 = 271;
+const LOCK_INTERFACE:u64 = 272;
+const READ_WRITE_LOCK:u64 = 273;
+const READ_WRITE_INTERFACE:u64 = 274;
+const READ_LOCK:u64 = 275;
+const WRITE_LOCK:u64 = 276;
+const LOCK_CONDITION:u64 = 277;
+const LOCK_OWNER:u64 = TAG;
+const LOCK_HOLDS:u64 = IDENTIFIER;
+const LOCK_READERS:u64 = VISIBILITY;
+const LOCK_FAIR:u64 = ENABLED;
+const READ_HANDLE:u64 = DESCRIPTION;
+const WRITE_HANDLE:u64 = CLICK;
+
+// Threads already own a traced parked stack. Use the thread as the queue
+// node, so there is no separate root or allocation for a lock waiter.
+const WAITING_LOCK:u64 = BACKGROUND;
+const WAIT_QUEUE:u64 = LAYOUT_PARAMS;
+const WAIT_MODE:u64 = W;
+const WAIT_DUE:u64 = H;
+const WAIT_READ:u64 = 1;
+const WAIT_INTERRUPT:u64 = 2;
+const WAIT_SIGNALED:u64 = 4;
+const WAIT_EXPIRED:u64 = 8;
+const WAIT_INTERRUPTED:u64 = 16;
+const WAIT_PREV:u64 = CLICK;
+const WAIT_STARTED:u64 = MEASURED_W;
+const WAIT_WRITES:u64 = MIN_W;
+const WAIT_READS:u64 = MIN_H;
+
+fn lock_kind(name:u64) -> u64 needs { native } {
+    if matches(name,"Ljava/util/concurrent/locks/ReentrantLock;") { REENTRANT_LOCK } else {
+    if matches(name,"Ljava/util/concurrent/locks/Lock;") { LOCK_INTERFACE } else {
+    if matches(name,"Ljava/util/concurrent/locks/ReentrantReadWriteLock;") { READ_WRITE_LOCK } else {
+    if matches(name,"Ljava/util/concurrent/locks/ReadWriteLock;") { READ_WRITE_INTERFACE } else {
+    if matches(name,"Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;") { READ_LOCK } else {
+    if matches(name,"Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;") { WRITE_LOCK } else {
+    if matches(name,"Ljava/util/concurrent/locks/Condition;") { LOCK_CONDITION } else { UNKNOWN }
+    }}}}}}
+}
+fn lock_assignable(k:u64,target:u64) -> bool {
+    target == LOCK_INTERFACE && (k == REENTRANT_LOCK || k == READ_LOCK || k == WRITE_LOCK) ||
+    target == READ_WRITE_INTERFACE && k == READ_WRITE_LOCK ||
+    target == SERIALIZABLE && (k == REENTRANT_LOCK || k >= READ_LOCK && k <= LOCK_CONDITION || k == READ_WRITE_LOCK)
+}
+private fn lock_error() -> u64 needs { native } {
+    raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/IllegalMonitorStateException;")))); 0
+}
+private fn lock_interrupted(thread:u64) -> u64 needs { native } {
+    set(thread,INTERRUPT_FLAG,0);
+    raise(new_object(EXCEPTION,type_named(text("Ljava/lang/InterruptedException;")))); 0
+}
+private fn lock_handle(lock:u64,read:bool) -> u64 needs { native } {
+    let slot = if read { READ_HANDLE } else { WRITE_HANDLE };
+    if prop(lock,slot) == 0 {
+        let handle = new_object(if read { READ_LOCK } else { WRITE_LOCK },WORD);
+        set(handle,PARENT,lock);
+        set(lock,slot,handle)
+    };
+    prop(lock,slot)
+}
+private fn can_acquire(lock:u64,read:bool,thread:u64) -> bool needs { native } {
+    let owner = prop(lock,LOCK_OWNER);
+    owner == thread || owner == 0 && (read || prop(lock,LOCK_READERS) == 0)
+}
+private fn acquire_lock(lock:u64,read:bool,thread:u64) -> unit needs { native } {
+    if read {
+        let total = prop(lock,LOCK_READERS);
+        check(total < 65535,"Java read lock hold limit exceeded",total);
+        set(lock,LOCK_READERS,sat_add(total,1));
+        member_set(lock,thread,sat_add(member_get(lock,thread,0),1))
+    } else {
+        let count = prop(lock,LOCK_HOLDS);
+        check(count < (if kind_of(lock) == REENTRANT_LOCK { 2147483647 } else { 65535 }),
+            "Java lock hold limit exceeded",count);
+        set(lock,LOCK_OWNER,thread);
+        set(lock,LOCK_HOLDS,sat_add(count,1))
+    }
+}
+private fn release_lock(lock:u64,read:bool,thread:u64) -> u64 needs { native } {
+    if read {
+        let held = member_get(lock,thread,0);
+        if held == 0 { lock_error() } else {
+            if held == 1 { member_remove(lock,thread) } else { member_set(lock,thread,sat_sub(held,1)) };
+            set(lock,LOCK_READERS,sat_sub(prop(lock,LOCK_READERS),1));
+            if prop(lock,FIRST) != 0 { save(PARK_READY,1) };
+            0
+        }
+    } else {
+        if prop(lock,LOCK_OWNER) != thread { lock_error() } else {
+            let rest = sat_sub(prop(lock,LOCK_HOLDS),1);
+            set(lock,LOCK_HOLDS,rest);
+            if rest == 0 {
+                set(lock,LOCK_OWNER,0);
+                if prop(lock,FIRST) != 0 { save(PARK_READY,1) }
+            };
+            0
+        }
+    }
+}
+private fn new_condition(lock:u64,read:bool) -> u64 needs { native } {
+    if read {
+        raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/UnsupportedOperationException;")))); 0
+    } else {
+        let condition = new_object(LOCK_CONDITION,WORD);
+        set(condition,PARENT,lock);
+        condition
+    }
+}
+fn lock_call(m:u64,ref:u64,k:u64) -> u64 needs { native } {
+    let lock = if k == READ_LOCK || k == WRITE_LOCK || k == LOCK_CONDITION { prop(ref,PARENT) } else { ref };
+    let read = k == READ_LOCK;
+    let thread = current_thread();
+    if k == LOCK_CONDITION { condition_call(m,ref,lock,thread) } else {
+    if (k == WRITE_LOCK || k == READ_LOCK) && api(m,"<init>","(Ljava/util/concurrent/locks/ReentrantReadWriteLock;)V") {
+        if arg(1) == 0 { null_pointer() } else { set(ref,PARENT,arg(1)); 0 }
+    } else {
+    if (k == REENTRANT_LOCK || k == READ_WRITE_LOCK) && (api(m,"<init>","()V") || api(m,"<init>","(Z)V")) {
+        set(lock,LOCK_FAIR,bit(api(m,"<init>","(Z)V") && arg(1) != 0)); 0
+    } else {
+    if k == READ_WRITE_LOCK && (api(m,"readLock","()Ljava/util/concurrent/locks/ReentrantReadWriteLock$ReadLock;") ||
+        api(m,"readLock","()Ljava/util/concurrent/locks/Lock;")) { lock_handle(lock,true) } else {
+    if k == READ_WRITE_LOCK && (api(m,"writeLock","()Ljava/util/concurrent/locks/ReentrantReadWriteLock$WriteLock;") ||
+        api(m,"writeLock","()Ljava/util/concurrent/locks/Lock;")) { lock_handle(lock,false) } else {
+    if api(m,"newCondition","()Ljava/util/concurrent/locks/Condition;") { new_condition(lock,read) } else {
+    if api(m,"unlock","()V") { release_lock(lock,read,thread) } else {
+    if api(m,"lock","()V") || api(m,"lockInterruptibly","()V") || api(m,"tryLock","()Z") ||
+        api(m,"tryLock","(JLjava/util/concurrent/TimeUnit;)Z") { enter_lock(m,lock,read,thread) } else {
+    if api(m,"isFair","()Z") { prop(lock,LOCK_FAIR) } else {
+    if api(m,"isLocked","()Z") || api(m,"isWriteLocked","()Z") { bit(prop(lock,LOCK_OWNER) != 0) } else {
+    if api(m,"isHeldByCurrentThread","()Z") || api(m,"isWriteLockedByCurrentThread","()Z") { bit(prop(lock,LOCK_OWNER) == thread) } else {
+    if api(m,"getHoldCount","()I") || api(m,"getWriteHoldCount","()I") {
+        if prop(lock,LOCK_OWNER) == thread { prop(lock,LOCK_HOLDS) } else { 0 }
+    } else {
+    if api(m,"getReadLockCount","()I") { prop(lock,LOCK_READERS) } else {
+    if api(m,"getReadHoldCount","()I") { member_get(lock,thread,0) } else {
+        lock_queries(m,lock,thread)
+    }}}}}}}}}}}}}}
+}
+
+fn lock_waiting(thread:u64) -> bool needs { native } {
+    prop(thread,WAITING_LOCK) != 0
+}
+fn lock_ready(thread:u64,now:u64) -> bool needs { native } {
+    let mode = prop(thread,WAIT_MODE);
+    let lock = prop(thread,WAITING_LOCK);
+    let due = prop(thread,WAIT_DUE);
+    (mode & WAIT_INTERRUPT) != 0 && prop(thread,INTERRUPT_FLAG) != 0 ||
+        due != 0 && due <= now ||
+        prop(thread,WAIT_QUEUE) == lock && prop(lock,FIRST) == thread &&
+            can_acquire(lock,(mode & WAIT_READ) != 0,thread)
+}
+
+// FIRST and LAST on locks contain contenders. Conditions have their own
+// queues. Moving a waiter between them keeps the original guest frames.
+private fn enqueue_waiter(queue:u64,thread:u64) -> unit needs { native } {
+    let tail = prop(queue,LAST);
+    if tail == 0 { set(queue,FIRST,thread) } else { set(tail,NEXT,thread) };
+    set(thread,WAIT_PREV,tail);
+    set(thread,WAIT_QUEUE,queue);
+    set(queue,LAST,thread);
+    set(queue,ARRAY_LENGTH,sat_add(prop(queue,ARRAY_LENGTH),1))
+}
+private fn dequeue_waiter(thread:u64) -> unit needs { native } {
+    let queue = prop(thread,WAIT_QUEUE);
+    let prev = prop(thread,WAIT_PREV);
+    let next = prop(thread,NEXT);
+    if prev == 0 { set(queue,FIRST,next) } else { set(prev,NEXT,next) };
+    if next == 0 { set(queue,LAST,prev) } else { set(next,WAIT_PREV,prev) };
+    set(queue,ARRAY_LENGTH,sat_sub(prop(queue,ARRAY_LENGTH),1));
+    set(thread,WAIT_PREV,0);
+    set(thread,NEXT,0);
+    set(thread,WAIT_QUEUE,0);
+    if next != 0 { save(PARK_READY,1) }
+}
+private fn finish_wait(thread:u64) -> unit needs { native } {
+    dequeue_waiter(thread);
+    set(thread,WAITING_LOCK,0);
+    set(thread,WAIT_DUE,0);
+    set(thread,WAIT_MODE,0)
+}
+private fn wait_nanos() -> u64 needs { native } {
+    convert_duration(pair(arg(1),arg(2)),prop(arg(3),ORDINAL),0)
+}
+private fn wait_deadline(now:u64,nanos:u64) -> u64 {
+    if nanos == 0 { 0 } else { sat_add(now,sat_add(nanos,999999)/1000000) }
+}
+private fn lock_available(lock:u64,thread:u64,read:bool,barge:bool) -> bool needs { native } {
+    let first = prop(lock,FIRST);
+    can_acquire(lock,read,thread) && (barge || first == 0 || first == thread ||
+        prop(lock,LOCK_OWNER) == thread || read && member_get(lock,thread,0) != 0 ||
+        prop(lock,LOCK_FAIR) == 0 && (!read || (prop(first,WAIT_MODE) & WAIT_READ) != 0))
+}
+private fn enter_lock(m:u64,lock:u64,read:bool,thread:u64) -> u64 needs { native } {
+    let timed = api(m,"tryLock","(JLjava/util/concurrent/TimeUnit;)Z");
+    let immediate = api(m,"tryLock","()Z");
+    let interruptible = timed || api(m,"lockInterruptibly","()V");
+    let waiting = lock_waiting(thread);
+    let due = prop(thread,WAIT_DUE);
+    if timed && arg(3) == 0 { null_pointer() } else {
+    if interruptible && prop(thread,INTERRUPT_FLAG) != 0 {
+        if waiting { finish_wait(thread) };
+        lock_interrupted(thread)
+    } else {
+    if waiting && due != 0 && monotonic_ms() >= due { finish_wait(thread); 0 } else {
+    if lock_available(lock,thread,read,immediate) {
+        if waiting { finish_wait(thread) };
+        acquire_lock(lock,read,thread);
+        1
+    } else {
+        let nanos = if timed { wait_nanos() } else { 0 };
+        if immediate || timed && (nanos == 0 || nanos >= LONG_SIGN) { 0 } else {
+            check(cell(CURRENT_THREAD) != 0,"Contended Java lock would block the Android main thread",0);
+            if !waiting {
+                set(thread,WAITING_LOCK,lock);
+                set(thread,WAIT_MODE,bit(read) | (if interruptible { WAIT_INTERRUPT } else { 0 }));
+                if timed { set(thread,WAIT_DUE,wait_deadline(monotonic_ms(),nanos)) };
+                enqueue_waiter(lock,thread)
+            };
+            park_frames(thread,lock,prop(thread,WAIT_DUE),true);
+            0
+        }
+    }}}}
+}
+
+// Only threads currently on the condition queue can be signaled. Once
+// transferred they reacquire in lock order, without a stale timeout or
+// an interrupt that might abort the required reacquisition.
+private fn transfer_waiter(thread:u64,reason:u64) -> unit needs { native } {
+    let lock = prop(thread,WAITING_LOCK);
+    dequeue_waiter(thread);
+    set(thread,WAIT_DUE,0);
+    set(thread,WAIT_MODE,reason);
+    enqueue_waiter(lock,thread);
+    let record = worker_record(thread);
+    if record != 0 {
+        set(record,TAG,lock);
+        set(record,PARK_DEADLINE,0)
+    }
+}
+private fn wait_reason(thread:u64) -> u64 needs { native } {
+    let due = prop(thread,WAIT_DUE);
+    if (prop(thread,WAIT_MODE) & WAIT_INTERRUPT) != 0 && prop(thread,INTERRUPT_FLAG) != 0 {
+        WAIT_INTERRUPTED
+    } else {
+        if due != 0 && due <= monotonic_ms() { WAIT_EXPIRED } else { WAIT_SIGNALED }
+    }
+}
+private fn signal_waiters(condition:u64,all:bool) -> u64 needs { native } {
+    for i in range(PARK_LIMIT) {
+        let thread = prop(condition,FIRST);
+        if thread == 0 { break };
+        let reason = wait_reason(thread);
+        transfer_waiter(thread,reason);
+        if !all && reason == WAIT_SIGNALED { break }
+    };
+    0
+}
+private fn begin_condition_wait(condition:u64,lock:u64,thread:u64,interruptible:bool,nanos:u64) -> u64 needs { native } {
+    check(cell(CURRENT_THREAD) != 0,"Condition.await would block the Android main thread",0);
+    let now = monotonic_ms();
+    let due = wait_deadline(now,nanos);
+    set(thread,WAITING_LOCK,lock);
+    set(thread,WAIT_STARTED,now);
+    set(thread,WAIT_MODE,if interruptible { WAIT_INTERRUPT } else { 0 });
+    set(thread,WAIT_DUE,due);
+    set(thread,WAIT_WRITES,prop(lock,LOCK_HOLDS));
+    set(thread,WAIT_READS,prop(lock,LOCK_READERS));
+    enqueue_waiter(condition,thread);
+    set(lock,LOCK_OWNER,0);
+    set(lock,LOCK_HOLDS,0);
+    if prop(lock,LOCK_READERS) != 0 {
+        set(lock,LOCK_READERS,0);
+        member_remove(lock,thread)
+    };
+    if prop(lock,FIRST) != 0 { save(PARK_READY,1) };
+    park_frames(thread,condition,due,true);
+    0
+}
+private fn resume_condition_wait(lock:u64,thread:u64,nanos_result:bool) -> u64 needs { native } {
+    // An expired or interrupted wait can resume before a signal. Queue the
+    // same worker to acquire, then restore all recursive holds before
+    // returning or throwing InterruptedException inside the guest.
+    if prop(thread,WAIT_QUEUE) != lock { transfer_waiter(thread,wait_reason(thread)) };
+    if prop(lock,FIRST) != thread || !can_acquire(lock,false,thread) {
+        park_frames(thread,lock,0,true);
+        0
+    } else {
+        let reason = prop(thread,WAIT_MODE);
+        finish_wait(thread);
+        set(lock,LOCK_OWNER,thread);
+        set(lock,LOCK_HOLDS,prop(thread,WAIT_WRITES));
+        let reads = prop(thread,WAIT_READS);
+        if reads != 0 {
+            set(lock,LOCK_READERS,reads);
+            member_set(lock,thread,reads)
+        };
+        if reason == WAIT_INTERRUPTED { lock_interrupted(thread) } else {
+            if nanos_result {
+                let elapsed = sat_sub(monotonic_ms(),prop(thread,WAIT_STARTED));
+                wrap_sub(pair(arg(1),arg(2)),wrap_mul(elapsed,1000000))
+            } else { bit(reason == WAIT_SIGNALED) }
+        }
+    }
+}
+private fn condition_call(m:u64,condition:u64,lock:u64,thread:u64) -> u64 needs { native } {
+    if api(m,"signal","()V") || api(m,"signalAll","()V") {
+        if prop(lock,LOCK_OWNER) != thread { lock_error() } else {
+            signal_waiters(condition,api(m,"signalAll","()V"))
+        }
+    } else {
+        let timed = api(m,"await","(JLjava/util/concurrent/TimeUnit;)Z");
+        let remaining = api(m,"awaitNanos","(J)J");
+        let ignore = api(m,"awaitUninterruptibly","()V");
+        if timed && arg(3) == 0 || api(m,"awaitUntil","(Ljava/util/Date;)Z") && arg(1) == 0 {
+            null_pointer()
+        } else {
+        if !timed && !remaining && !ignore && !api(m,"await","()V") { reject_method(m); 0 } else {
+        if lock_waiting(thread) { resume_condition_wait(lock,thread,remaining) } else {
+        if !ignore && prop(thread,INTERRUPT_FLAG) != 0 { lock_interrupted(thread) } else {
+        if prop(lock,LOCK_OWNER) != thread { lock_error() } else {
+            let nanos = if timed { wait_nanos() } else { if remaining { pair(arg(1),arg(2)) } else { 0 } };
+            if (timed || remaining) && (nanos == 0 || nanos >= LONG_SIGN) {
+                if remaining { nanos } else { 0 }
+            } else { begin_condition_wait(condition,lock,thread,!ignore,nanos) }
+        }}}}}
+    }
+}
+// Protected monitoring APIs return detached collections. Clearing a
+// snapshot must never cancel a queued acquisition.
+private fn queued_threads(queue:u64,readers:bool,writers:bool) -> u64 needs { native } {
+    let result = new_object(LIST,WORD);
+    let end = fold i in range(prop(queue,ARRAY_LENGTH)) with thread = prop(queue,FIRST) {
+        let read = (prop(thread,WAIT_MODE) & WAIT_READ) != 0;
+        if read && readers || !read && writers { append_item(result,thread) };
+        prop(thread,NEXT)
+    };
+    result
+}
+private fn lock_queries(m:u64,lock:u64,thread:u64) -> u64 needs { native } {
+    if api(m,"getOwner","()Ljava/lang/Thread;") { prop(lock,LOCK_OWNER) } else {
+    if api(m,"hasQueuedThreads","()Z") { bit(prop(lock,FIRST) != 0) } else {
+    if api(m,"getQueueLength","()I") { prop(lock,ARRAY_LENGTH) } else {
+    if api(m,"hasQueuedThread","(Ljava/lang/Thread;)Z") {
+        if arg(1) == 0 { null_pointer() } else { bit(prop(arg(1),WAIT_QUEUE) == lock) }
+    } else {
+    if api(m,"getQueuedThreads","()Ljava/util/Collection;") ||
+        api(m,"getQueuedReaderThreads","()Ljava/util/Collection;") ||
+        api(m,"getQueuedWriterThreads","()Ljava/util/Collection;") {
+        let name = method_name(m);
+        queued_threads(lock,!matches(name,"getQueuedWriterThreads"),!matches(name,"getQueuedReaderThreads"))
+    } else {
+    if api(m,"hasWaiters","(Ljava/util/concurrent/locks/Condition;)Z") ||
+        api(m,"getWaitingThreads","(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;") ||
+        api(m,"getWaitQueueLength","(Ljava/util/concurrent/locks/Condition;)I") {
+        let condition = arg(1);
+        if condition == 0 { null_pointer() } else {
+        if kind_of(condition) != LOCK_CONDITION || prop(condition,PARENT) != lock { illegal_argument("Condition belongs to another lock") } else {
+        if prop(lock,LOCK_OWNER) != thread { lock_error() } else {
+        if matches(method_name(m),"getWaitingThreads") { queued_threads(condition,true,true) } else {
+            let n = prop(condition,ARRAY_LENGTH);
+            if matches(method_name(m),"hasWaiters") { bit(n != 0) } else { n }
+        }}}}
+    } else { reject_method(m); 0 }
+    }}}}}
+}

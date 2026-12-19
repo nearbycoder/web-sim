@@ -1,0 +1,531 @@
+// A cursor keeps the source list alive. ARRAY_START is the next position,
+// LAST_ITEM stores the last element's one-based index (zero before next).
+const LIST_ITERATOR:u64 = 301;
+const LAST_ITEM:u64 = IDENTIFIER;
+const LIST_BATCH:u64 = 304;
+const LIST_QUERY:u64 = IDENTIFIER;
+const LIST_SEARCH:u64 = 1;
+const LIST_EQUALS:u64 = 2;
+const LIST_HASH:u64 = 3;
+const LIST_FILTER:u64 = 4;
+const FILTER_PREFIX:u64 = W;
+const FILTER_RETAIN:u64 = H;
+const FILTER_CONTAINS:u64 = X;
+const FILTER_EQUALS:u64 = Y;
+const LIST_ROOT:u64 = BACKGROUND;
+const LIST_PARENT:u64 = PARENT;
+const LIST_SIZE_METHOD:u64 = X;
+const LIST_GET_METHOD:u64 = Y;
+// Native List fields. Indexed member locations are valid for one heap
+// epoch and one structure. A set updates the same entry in place.
+const LIST_INDEX:u64 = X;
+const LIST_CAPACITY:u64 = Y;
+const LIST_EPOCH:u64 = W;
+const LIST_INDEXED:u64 = H;
+
+fn collection_error(name:bytes) -> u64 needs { native } {
+    raise(new_object(RUNTIME_EXCEPTION,type_named(text(name)))); 0
+}
+fn immutable_list() -> u64 needs { native } {
+    // Keep the framework invocation for uncaught diagnostics. Both DEX
+    // invoke formats put the method id in the second code unit.
+    let f = frame();
+    let at = sat_add(get(f,CODE),wrap_mul(get(f,THROW_PC),2));
+    let exception = new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/UnsupportedOperationException;")));
+    set(exception,ENABLED,1);
+    set(exception,IDENTIFIER,half(sat_add(at,2)));
+    raise(exception);
+    0
+}
+// A subList stores an absolute range and retains its ancestors. Structural
+// edits update that chain, leaving siblings and old iterators invalid.
+fn list_root(list:u64) -> u64 needs { native } {
+    let root = prop(list,LIST_ROOT);
+    if root == 0 { list } else { root }
+}
+fn list_stale(list:u64) -> bool needs { native } {
+    let root = prop(list,LIST_ROOT);
+    root != 0 && prop(root,MOD_COUNT) != prop(list,MOD_COUNT)
+}
+fn sub_list(list:u64,from:u64,to:u64,readonly:bool) -> u64 needs { native } {
+    if negative(from) || less(prop(list,ARRAY_LENGTH),to) { index_error() } else {
+    if less(to,from) { illegal_argument("fromIndex > toIndex") } else {
+        let slice = new_object(LIST,WORD);
+        set(slice,LIST_ROOT,list_root(list));
+        set(slice,LIST_PARENT,list);
+        set(slice,ARRAY_START,sat_add(prop(list,ARRAY_START),from));
+        set(slice,ARRAY_LENGTH,sat_sub(to,from));
+        set(slice,MOD_COUNT,prop(list,MOD_COUNT));
+        set(slice,ENABLED,bit(readonly));
+        slice
+    }}
+}
+fn indexed_item(root:u64,index:u64) -> u64 needs { native } {
+    let n = prop(root,ARRAY_LENGTH);
+    if n < 32 || index >= n || kind_of(root) != LIST { member_get(root,index,0) } else {
+        // Compaction moves every member and frees the temporary index.
+        // Rebuild lazily. Geometric growth keeps interleaved appends and
+        // reads from repeatedly allocating tables in a single event.
+        let fresh = prop(root,LIST_EPOCH) != cell(EPOCH);
+        if fresh || prop(root,LIST_INDEXED) != n {
+            if fresh || prop(root,LIST_CAPACITY) < n {
+                let cap = if fresh { n } else { max(n,min(4096,wrap_mul(prop(root,LIST_CAPACITY),2))) };
+                set(root,LIST_INDEX,reserve(cap));
+                set(root,LIST_CAPACITY,cap);
+                set(root,LIST_EPOCH,cell(EPOCH))
+            };
+            let table = prop(root,LIST_INDEX);
+            charge(n);
+            for i in range(n) { put(table,i,0) };
+            save(51,prop(root,MEMBERS));
+            while cell(51) != 0 {
+                let entry = cell(51);
+                let key = get(entry,1);
+                if key < n { put(table,key,entry) };
+                save(51,cell(entry))
+            };
+            set(root,LIST_INDEXED,n)
+        };
+        let entry = get(prop(root,LIST_INDEX),index);
+        if entry == 0 { 0 } else { get(entry,2) }
+    }
+}
+fn list_changed(list:u64,count:u64,insert:bool) -> unit needs { native } {
+    let root = list_root(list);
+    set(root,LIST_INDEXED,0);
+    if insert { let grown = list_reserve(root,sat_add(prop(root,ARRAY_LENGTH),count)); };
+    let revision = wrap_add(prop(list,MOD_COUNT),1) & WORD;
+    save(51,list);
+    while cell(51) != 0 {
+        charge(1);
+        let view = cell(51);
+        let n = prop(view,ARRAY_LENGTH);
+        set(view,ARRAY_LENGTH,if insert { sat_add(n,count) } else { sat_sub(n,count) });
+        set(view,MOD_COUNT,revision);
+        save(51,if prop(view,LIST_ROOT) == 0 { 0 } else { prop(view,LIST_PARENT) })
+    }
+}
+fn list_replace(list:u64,index:u64,value:u64) -> u64 needs { native } {
+    if index >= prop(list,ARRAY_LENGTH) { index_error() } else {
+        let root = list_root(list);
+        let pos = sat_add(prop(list,ARRAY_START),index);
+        let prior = list_value(list,index);
+        let array = prop(root,TAG);
+        if array == 0 { member_set(root,pos,value) } else {
+            let t = component_type(type_of(array));
+            if t != WORD && !assignable(value,t) {
+                let failed = collection_error("Ljava/lang/ArrayStoreException;");
+            } else { array_set_value(array,pos,value) }
+        };
+        prior
+    }
+}
+private fn list_class(root:u64) -> u64 needs { native } {
+    let t = type_of(root);
+    if t == WORD || definition(t) == 0 { t } else {
+        fold i in range(32) with parent = t {
+            if parent == WORD || definition(parent) == 0 { parent } else { superclass(parent) }
+        }
+    }
+}
+fn list_iterator(m:u64,list:u64,index:u64,both:bool,readonly:bool) -> u64 needs { native } {
+    let n = prop(list,ARRAY_LENGTH);
+    let root = list_root(list);
+    let t = list_class(root);
+    let custom = t != WORD && matches(descriptor(t),"Ljava/util/AbstractList;");
+    if !custom && index > n { index_error() } else {
+        let cursor = new_object(if both { LIST_ITERATOR } else { ITERATOR },WORD);
+        let snapshot = t != WORD && matches(descriptor(t),"Ljava/util/concurrent/CopyOnWriteArrayList;");
+        if snapshot {
+            let copy = new_object(LIST,WORD);
+            let populated = insert_batch(copy,0,list,false,true);
+            set(cursor,TITLE,copy)
+        } else {
+            set(cursor,TITLE,list);
+            set(cursor,MOD_COUNT,prop(list,MOD_COUNT))
+        };
+        set(cursor,ENABLED,bit(readonly || snapshot));
+        set(cursor,ARRAY_START,index);
+        if custom {
+            let size = named_method(type_of(root),"size","()I",true);
+            let get_item = named_method(type_of(root),"get","(I)Ljava/lang/Object;",true);
+            if size == 0 || get_item == 0 { reject_method(m) };
+            set(cursor,LIST_SIZE_METHOD,size);
+            set(cursor,LIST_GET_METHOD,get_item);
+            if both { invoke_accessor(m,cursor,root,size) } else { cursor }
+        } else { cursor }
+    }
+}
+private fn move_cursor(m:u64,cursor:u64,list:u64,pos:u64,back:bool) -> u64 needs { native } {
+    if prop(cursor,MOD_COUNT) != prop(list,MOD_COUNT) || list_stale(list) {
+        collection_error("Ljava/util/ConcurrentModificationException;")
+    } else {
+        let index = if back { wrap_sub(pos,1) } else { pos };
+        if prop(cursor,LIST_SIZE_METHOD) != 0 {
+            if back {
+                if pos == 0 { collection_error("Ljava/util/NoSuchElementException;") }
+                else { accessor_call(m,cursor,list,prop(cursor,LIST_GET_METHOD),2,index) }
+            } else { invoke_accessor(m,cursor,list,prop(cursor,LIST_SIZE_METHOD)) }
+        } else {
+            if index >= prop(list,ARRAY_LENGTH) { collection_error("Ljava/util/NoSuchElementException;") } else {
+                set(cursor,ARRAY_START,if back { index } else { sat_add(index,1) });
+                set(cursor,LAST_ITEM,sat_add(index,1));
+                list_value(list,index)
+            }
+        }
+    }
+}
+private fn edit_cursor(m:u64,cursor:u64,list:u64,pos:u64) -> u64 needs { native } {
+    let last = prop(cursor,LAST_ITEM);
+    let insert = api(m,"add","(Ljava/lang/Object;)V");
+    let replace = api(m,"set","(Ljava/lang/Object;)V");
+    if !insert && !replace && !api(m,"remove","()V") { reject_method(m); 0 } else {
+    if prop(cursor,ENABLED) != 0 { immutable_list() } else {
+    if !insert && last == 0 { collection_error("Ljava/lang/IllegalStateException;") } else {
+    if prop(cursor,MOD_COUNT) != prop(list,MOD_COUNT) || list_stale(list) { collection_error("Ljava/util/ConcurrentModificationException;") } else {
+    if prop(cursor,LIST_SIZE_METHOD) != 0 {
+        let action = if insert { named_method(type_of(list),"add","(ILjava/lang/Object;)V",true) } else {
+            if replace { named_method(type_of(list),"set","(ILjava/lang/Object;)Ljava/lang/Object;",true) }
+            else { named_method(type_of(list),"remove","(I)Ljava/lang/Object;",true) }
+        };
+        if action == 0 { immutable_list() } else {
+            if insert || replace { save(ARGS+2,arg(1)) };
+            accessor_call(m,cursor,list,action,if insert || replace { 3 } else { 2 },if insert { pos } else { sat_sub(last,1) })
+        }
+    } else {
+    if replace { list_replace(list,sat_sub(last,1),arg(1)) } else {
+    if prop(list_root(list),TAG) != 0 { immutable_list() } else {
+        let index = if insert { pos } else { sat_sub(last,1) };
+        let changed = edit_item(list,index,if insert { arg(1) } else { 0 },insert);
+        set(cursor,LAST_ITEM,0);
+        set(cursor,ARRAY_START,sat_add(index,bit(insert)));
+        set(cursor,MOD_COUNT,prop(list,MOD_COUNT));
+        0
+    }}}}}}}
+}
+fn list_cursor(m:u64,cursor:u64) -> u64 needs { native } {
+    let list = prop(cursor,TITLE);
+    let pos = prop(cursor,ARRAY_START);
+    if api(m,"hasNext","()Z") {
+        let size = prop(cursor,LIST_SIZE_METHOD);
+        if size != 0 { invoke_accessor(m,cursor,list,size) } else { bit(pos != prop(list,ARRAY_LENGTH)) }
+    } else {
+    if api(m,"hasPrevious","()Z") { bit(pos != 0) } else {
+    if api(m,"nextIndex","()I") { pos } else {
+    if api(m,"previousIndex","()I") { wrap_sub(pos,1) & WORD } else {
+    if api(m,"next","()Ljava/lang/Object;") { move_cursor(m,cursor,list,pos,false) } else {
+    if api(m,"previous","()Ljava/lang/Object;") { move_cursor(m,cursor,list,pos,true) } else {
+        edit_cursor(m,cursor,list,pos)
+    }}}}}}
+}
+
+// Copy before shifting keys. A source may be the destination itself or a
+// subList of it. Build the actual member records while reading the source,
+// so indexed bulk insertion costs one scan and no second array.
+fn shift_indices(root:u64,at:u64,count:u64,insert:bool) -> unit needs { native } {
+    save(51,prop(root,MEMBERS));
+    while cell(51) != 0 {
+        charge(1);
+        let entry = cell(51);
+        let key = get(entry,1);
+        if key >= at { put(entry,1,if insert { sat_add(key,count) } else { sat_sub(key,count) }) };
+        save(51,cell(entry))
+    }
+}
+private fn copy_list_values(src:u64,array:bool,base:u64,count:u64) -> unit needs { native } {
+    let root = if kind_of(src) == LIST { list_root(src) } else { src };
+    let offset = if root == src { 0 } else { prop(src,ARRAY_START) };
+    let data = if array { src } else { prop(root,TAG) };
+    if data != 0 {
+        for i in range(count) { put(base,wrap_mul(i,3),cell(array_entry(data,sat_add(offset,i)))) }
+    } else {
+        let deque = kind_of(src) == DEQUE;
+        save(51,prop(root,MEMBERS));
+        while cell(51) != 0 {
+            charge(1);
+            let entry = cell(51);
+            let key = get(entry,1);
+            let index = if deque { wrap_sub(key,prop(root,ARRAY_START)) & 4095 } else { wrap_sub(key,offset) };
+            if index < count { put(base,wrap_mul(index,3),get(entry,2)) };
+            save(51,cell(entry))
+        }
+    }
+}
+fn insert_batch(list:u64,index:u64,src:u64,array:bool,constructor:bool) -> u64 needs { native } {
+    let count = prop(src,ARRAY_LENGTH);
+    let root = list_root(list);
+    let start = sat_add(prop(list,ARRAY_START),index);
+    let n = prop(root,ARRAY_LENGTH);
+    if index > prop(list,ARRAY_LENGTH) { index_error() } else {
+    if list_stale(list) { collection_error("Ljava/util/ConcurrentModificationException;") } else {
+    if prop(root,TAG) != 0 {
+        if count > 0 { immutable_list() } else { 0 }
+    } else {
+        check(sat_add(count,n) <= 4096,"Java collection size limit exceeded",count);
+        if count != 0 {
+            let block = reserve(wrap_mul(count,3));
+            copy_list_values(src,array,sat_add(block,2),count);
+            if start < n { shift_indices(root,start,count,true) };
+            let head = fold i in range(count) with prior = prop(root,MEMBERS) {
+                let entry = sat_add(block,wrap_mul(i,3));
+                save(entry,prior);
+                put(entry,1,sat_add(start,i));
+                entry
+            };
+            set(root,MEMBERS,head)
+        };
+        if constructor { set(root,ARRAY_LENGTH,sat_add(n,count)) }
+        else { list_changed(list,count,true) };
+        bit(count > 0)
+    }}}
+}
+
+// prefix[i] is the number of removals before i. A zero prefix denotes an
+// unconditional clear. Reading all membership decisions before edits also
+// handles overlapping views and list.removeAll(list).
+private fn compact_items(ref:u64,prefix:u64,count:u64) -> u64 needs { native } {
+    let list = kind_of(ref) == LIST;
+    let root = if list { list_root(ref) } else { ref };
+    let start = if root == ref { 0 } else { prop(ref,ARRAY_START) };
+    let n = prop(ref,ARRAY_LENGTH);
+    if list && prop(root,TAG) != 0 && count != 0 { immutable_list() } else {
+        if root == ref && n == count { set(ref,MEMBERS,0) } else {
+            save(51,sat_add(object_slot(root),MEMBERS));
+            while cell(cell(51)) != 0 {
+                charge(1);
+                let entry = cell(cell(51));
+                let key = get(entry,1);
+                let i = sat_sub(key,start);
+                let in_range = key >= start && i < n;
+                if in_range && (prefix == 0 || get(prefix,i) != get(prefix,sat_add(i,1))) {
+                    save(cell(51),cell(entry))
+                } else {
+                    if key >= start {
+                        let delta = if in_range { get(prefix,i) } else { count };
+                        put(entry,1,sat_sub(key,delta))
+                    };
+                    save(51,entry)
+                }
+            }
+        };
+        if list { list_changed(ref,count,false) } else { set(ref,ARRAY_LENGTH,sat_sub(n,count)) };
+        bit(count != 0)
+    }
+}
+fn clear_list(ref:u64) -> u64 needs { native } { compact_items(ref,0,prop(ref,ARRAY_LENGTH)) }
+// containsAll checks each source element against the receiver. For a
+// mutating call we test membership in the opposite direction. The prefix
+// is live only within this event, including synchronous Java overrides.
+private fn record_membership(job:u64,found:bool) -> bool needs { native } {
+    let i = prop(job,ARRAY_START);
+    let prefix = prop(job,FILTER_PREFIX);
+    if prefix == 0 && !found { false } else {
+        let next = sat_add(i,1);
+        if prefix != 0 {
+            let removed = bit(bit(found) != prop(job,FILTER_RETAIN));
+            put(prefix,next,sat_add(get(prefix,i),removed))
+        };
+        set(job,ARRAY_START,next);
+        true
+    }
+}
+private fn filter_next(m:u64,job:u64) -> u64 needs { native } {
+    let source = prop(job,TITLE);
+    let items = prop(job,TAG);
+    let n = prop(source,ARRAY_LENGTH);
+    let contains = prop(job,FILTER_CONTAINS);
+    while prop(job,ARRAY_START) < n {
+        charge(1);
+        let value = list_value(source,prop(job,ARRAY_START));
+        if contains != 0 {
+            let pending = accessor_call(m,job,items,contains,2,value);
+            break
+        };
+        let equal = object_override(value,"equals","(Ljava/lang/Object;)Z");
+        if equal != 0 && prop(items,ARRAY_LENGTH) != 0 {
+            set(job,FILTER_EQUALS,equal);
+            set(job,ARRAY_LENGTH,0);
+            let pending = accessor_call(m,job,value,equal,2,list_value(items,0));
+            break
+        };
+        if !record_membership(job,index_of(items,value) != WORD) { break }
+    };
+    let prefix = prop(job,FILTER_PREFIX);
+    if prop(job,ARRAY_START) < n { 0 } else {
+    if prefix == 0 { 1 } else {
+        let count = get(prefix,n);
+        if count == 0 { 0 } else { compact_items(source,prefix,count) }
+    }}
+}
+private fn resume_filter(m:u64,job:u64,found:bool) -> u64 needs { native } {
+    let index = sat_add(prop(job,ARRAY_LENGTH),1);
+    let items = prop(job,TAG);
+    if !found && prop(job,FILTER_CONTAINS) == 0 && index < prop(items,ARRAY_LENGTH) {
+        set(job,ARRAY_LENGTH,index);
+        let value = list_value(prop(job,TITLE),prop(job,ARRAY_START));
+        accessor_call(m,job,value,prop(job,FILTER_EQUALS),2,list_value(items,index))
+    } else {
+        if record_membership(job,found) { filter_next(m,job) } else { 0 }
+    }
+}
+fn filter_items(m:u64,ref:u64,source:u64) -> u64 needs { native } {
+    if source == 0 { null_pointer() } else {
+        let other = collection_source(source);
+        let k = kind_of(other);
+        let contains = matches(method_name(m),"containsAll");
+        let retain = matches(method_name(m),"retainAll");
+        let items = if contains { ref } else { other };
+        let probe = if contains { other } else { ref };
+        let method = object_override(items,"contains","(Ljava/lang/Object;)Z");
+        if k != LIST && k != SET && k != TREE_SET && k != DEQUE && (contains || method == 0) { reject_method(m); 0 } else {
+        if k == LIST && list_stale(other) { collection_error("Ljava/util/ConcurrentModificationException;") } else {
+        if ref == other {
+            if contains { 1 } else {
+                if retain || prop(ref,ARRAY_LENGTH) == 0 { 0 } else { clear_list(ref) }
+            }
+        } else {
+            let job = query_record(probe,items,LIST_FILTER);
+            set(job,FILTER_CONTAINS,method);
+            if !contains {
+                let prefix = reserve(sat_add(prop(probe,ARRAY_LENGTH),1));
+                save(prefix,0);
+                set(job,FILTER_PREFIX,prefix);
+                set(job,FILTER_RETAIN,bit(retain))
+            };
+            filter_next(m,job)
+        }}}
+    }
+}
+// Comparisons for a guest value run through its virtual methods. Native
+// and boxed values stay on the direct path. A job is allocated only if
+// a call needs to yield to a Java method.
+private fn query_record(list:u64,item:u64,mode:u64) -> u64 needs { native } {
+    let job = new_object(LIST_BATCH,WORD);
+    set(job,TITLE,list);
+    set(job,TAG,item);
+    set(job,LIST_QUERY,mode);
+    set(job,MOD_COUNT,prop(list,MOD_COUNT));
+    job
+}
+private fn lookup_result(m:u64,ref:u64,index:u64) -> u64 needs { native } {
+    let name = method_name(m);
+    if matches(name,"remove") {
+        if index != WORD { let removed = edit_item(ref,index,0,false); };
+        bit(index != WORD)
+    } else { if matches(name,"contains") { bit(index != WORD) } else { index } }
+}
+private fn lookup_next(m:u64,job:u64,step:u64) -> u64 needs { native } {
+    let list = prop(job,TITLE);
+    let n = prop(list,ARRAY_LENGTH);
+    if step >= n { lookup_result(m,list,WORD) } else {
+        let index = if matches(method_name(m),"lastIndexOf") { sat_sub(n,sat_add(step,1)) } else { step };
+        set(job,ARRAY_START,step);
+        set(job,ARRAY_LENGTH,index);
+        accessor_call(m,job,prop(job,TAG),prop(job,LIST_GET_METHOD),2,list_value(list,index))
+    }
+}
+fn list_lookup(m:u64,ref:u64,item:u64) -> u64 needs { native } {
+    let method = object_override(item,"equals","(Ljava/lang/Object;)Z");
+    if method == 0 { lookup_result(m,ref,search_list(ref,item,matches(method_name(m),"lastIndexOf"))) } else {
+        let job = query_record(ref,item,LIST_SEARCH);
+        set(job,LIST_GET_METHOD,method);
+        lookup_next(m,job,0)
+    }
+}
+private fn scan_items(m:u64,list:u64,other:u64,job:u64,start:u64,seed:u64) -> u64 needs { native } {
+    let hash = other == 0;
+    let n = prop(list,ARRAY_LENGTH);
+    // No host state survives a guest callback. Save the partial hash and
+    // position in that invocation's continuation, then return to the VM.
+    save(61,seed);
+    for i in range(sat_sub(n,start)) {
+        let index = sat_add(start,i);
+        let a = list_value(list,index);
+        let b = if hash { 0 } else { list_value(other,index) };
+        if hash || a != b {
+            let method = if hash { object_override(a,"hashCode","()I") }
+                else { object_override(a,"equals","(Ljava/lang/Object;)Z") };
+            if method != 0 {
+                let pending = if job == 0 { query_record(list,other,if hash { LIST_HASH } else { LIST_EQUALS }) } else { job };
+                set(pending,ARRAY_START,index);
+                set(pending,ARRAY_LENGTH,cell(61));
+                let invoked = accessor_call(m,pending,a,method,if hash { 1 } else { 2 },b);
+                break
+            };
+            if hash { save(61,wrap_add(wrap_mul(31,cell(61)),java_hash(a)) & WORD) } else {
+                if !same_value(a,b) { save(61,0); break }
+            }
+        }
+    };
+    cell(61)
+}
+fn list_compare(m:u64,list:u64,other:u64) -> u64 needs { native } {
+    if matches(method_name(m),"hashCode") { scan_items(m,list,0,0,0,1) } else {
+    if kind_of(other) != LIST { 0 } else {
+        let items = collection_source(other);
+        if list_stale(items) { collection_error("Ljava/util/ConcurrentModificationException;") } else {
+        if items == list { 1 } else {
+        if prop(list,ARRAY_LENGTH) != prop(items,ARRAY_LENGTH) { 0 } else {
+            scan_items(m,list,items,0,0,1)
+        }}}
+    }}
+}
+fn resume_query(f:u64,m:u64,job:u64) -> unit needs { native } {
+    let list = prop(job,TITLE);
+    let mode = prop(job,LIST_QUERY);
+    let next = sat_add(prop(job,ARRAY_START),1);
+    let answer = cell(RESULT);
+    let result = if prop(list,MOD_COUNT) != prop(job,MOD_COUNT) || list_stale(list) {
+        collection_error("Ljava/util/ConcurrentModificationException;")
+    } else {
+    if mode == LIST_FILTER { resume_filter(m,job,answer != 0) } else {
+    if mode == LIST_SEARCH {
+        if answer == 0 { lookup_next(m,job,next) } else { lookup_result(m,list,prop(job,ARRAY_LENGTH)) }
+    } else {
+    if mode == LIST_EQUALS && answer == 0 { 0 } else {
+        let hash = if mode == LIST_HASH { wrap_add(wrap_mul(31,prop(job,ARRAY_LENGTH)),answer) & WORD } else { 1 };
+        scan_items(m,list,prop(job,TAG),job,next,hash)
+    }}}};
+    if cell(DEPTH) != 0 && cell(EXCEPTION_REF) == 0 && frame() == f {
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,result)
+    }
+}
+
+// An inherited AbstractList iterator calls the guest's own size/get and
+// mutation overrides. Only successful callbacks advance the cursor. No
+// interpreter recursion, and nested iterator calls use their own frame.
+fn resume_cursor(f:u64,m:u64,cursor:u64) -> unit needs { native } {
+    let list = prop(cursor,TITLE);
+    let pos = prop(cursor,ARRAY_START);
+    let name = method_name(m);
+    let result = cell(RESULT);
+    if matches(name,"next") && cell(RESULT_KIND) == 1 {
+        if pos >= result { let failed = collection_error("Ljava/util/NoSuchElementException;"); } else {
+            let invoked = accessor_call(m,cursor,list,prop(cursor,LIST_GET_METHOD),2,pos);
+        }
+    } else {
+        let value = if matches(name,"listIterator") {
+            if pos > result { index_error() } else { cursor }
+        } else {
+        if matches(name,"hasNext") { bit(pos != result) } else {
+        if matches(name,"previous") || matches(name,"next") {
+            let back = matches(name,"previous");
+            set(cursor,ARRAY_START,if back { sat_sub(pos,1) } else { sat_add(pos,1) });
+            set(cursor,LAST_ITEM,if back { pos } else { sat_add(pos,1) });
+            result
+        } else {
+            if !matches(name,"set") {
+                let next = if matches(name,"add") { sat_add(pos,1) } else { sat_sub(prop(cursor,LAST_ITEM),1) };
+                set(cursor,ARRAY_START,next);
+                set(cursor,LAST_ITEM,0)
+            };
+            set(cursor,MOD_COUNT,prop(list,MOD_COUNT));
+            0
+        }}};
+        if cell(EXCEPTION_REF) == 0 && cell(DEPTH) != 0 && frame() == f {
+            put(f,PC,sat_add(get(f,THROW_PC),3));
+            deliver(m,value)
+        }
+    }
+}

@@ -1,0 +1,478 @@
+// Matrix and RectF retain Java binary32 words in the guest object. The
+// records are Wasm locals, so a destination may alias either input. Matrix
+// uses Android's row order [scaleX,skewX,transX, skewY,scaleY,transY, p0,p1,p2].
+// Oil records carry at most eight fields. Pack the two perspective
+// coefficients into one local, keeping all nine guest memory slots distinct.
+record Matrix3(xx:u64,xy:u64,tx:u64,yx:u64,yy:u64,ty:u64,perspective:u64,pw:u64);
+record MatrixPoint(x:u64,y:u64);
+record BoundsF(left:u64,top:u64,right:u64,bottom:u64);
+const F_ONE:u64 = 1065353216;
+const F_HALF:u64 = 1056964608;
+const DEG_TO_RAD:u64 = 1016003125; // float32(pi / 180)
+
+fn matrix3(xx:u64,xy:u64,tx:u64,yx:u64,yy:u64,ty:u64,px:u64,py:u64,pw:u64) -> Matrix3 {
+    Matrix3(xx,xy,tx,yx,yy,ty,(px & WORD) | wrap_mul(py,4294967296),pw)
+}
+fn matrix_px(m:Matrix3) -> u64 { m.perspective & WORD }
+fn matrix_py(m:Matrix3) -> u64 { m.perspective/4294967296 }
+
+fn f_plus(a:u64,b:u64) -> u64 needs { native } { float_op(3,a,b) }
+fn f_minus(a:u64,b:u64) -> u64 needs { native } { float_op(4,a,b) }
+fn f_min(a:u64,b:u64) -> u64 needs { native } { float_op(11,a,b) }
+fn f_max(a:u64,b:u64) -> u64 needs { native } { float_op(10,a,b) }
+fn f_zero(n:u64) -> bool { (n & 2147483647) == 0 }
+fn f_lt(a:u64,b:u64) -> bool needs { native } { float_op(9,a,b) == WORD }
+fn f_le(a:u64,b:u64) -> bool needs { native } { float_op(9,a,b) != 1 }
+fn f_eq(a:u64,b:u64) -> bool needs { native } { float_op(9,a,b) == 0 }
+
+fn rectf_read(ref:u64) -> BoundsF needs { native } {
+    check(kind_of(ref) == RECT_F,"Expected Android RectF",0);
+    BoundsF(prop(ref,X),prop(ref,Y),prop(ref,W),prop(ref,H))
+}
+fn rectf_write(ref:u64,b:BoundsF) -> unit needs { native } {
+    check(kind_of(ref) == RECT_F,"Expected Android RectF",0);
+    set(ref,X,b.left); set(ref,Y,b.top); set(ref,W,b.right); set(ref,H,b.bottom)
+}
+fn rectf_field(ref:u64,name:u64,store:bool,value:u64) -> u64 needs { native } {
+    let key = if matches(name,"left") { X } else { if matches(name,"top") { Y } else {
+        if matches(name,"right") { W } else { if matches(name,"bottom") { H } else { 0 } } } };
+    if key == 0 || kind_of(ref) != RECT_F { UNSET } else {
+        if store { set(ref,key,word(value)) };
+        prop(ref,key)
+    }
+}
+fn matrix_read(ref:u64) -> Matrix3 needs { native } {
+    check(kind_of(ref) == ANDROID_MATRIX,"Expected Android Matrix",0);
+    matrix_from(sat_add(object_slot(ref),X))
+}
+fn matrix_write(ref:u64,m:Matrix3) -> unit needs { native } {
+    check(kind_of(ref) == ANDROID_MATRIX,"Expected Android Matrix",0);
+    matrix_into(sat_add(object_slot(ref),X),m)
+}
+private fn matrix_from(p:u64) -> Matrix3 needs { native } {
+    matrix3(get(p,0),get(p,1),get(p,2),get(p,3),get(p,4),get(p,5),get(p,6),get(p,7),get(p,8))
+}
+private fn matrix_into(p:u64,m:Matrix3) -> unit needs { native } {
+    put(p,0,m.xx); put(p,1,m.xy); put(p,2,m.tx);
+    put(p,3,m.yx); put(p,4,m.yy); put(p,5,m.ty);
+    put(p,6,matrix_px(m)); put(p,7,matrix_py(m)); put(p,8,m.pw)
+}
+fn matrix_identity() -> Matrix3 { matrix3(F_ONE,0,0,0,F_ONE,0,0,0,F_ONE) }
+fn matrix_translate(x:u64,y:u64) -> Matrix3 { matrix3(F_ONE,0,x,0,F_ONE,y,0,0,F_ONE) }
+fn matrix_scale(x:u64,y:u64) -> Matrix3 { matrix3(x,0,0,0,y,0,0,0,F_ONE) }
+private fn matrix_sincos(s:u64,c:u64) -> Matrix3 { matrix3(c,s ^ SIGN,0,s,c,0,0,0,F_ONE) }
+fn matrix_rotate(degrees:u64) -> Matrix3 needs { native } {
+    // Keep quarter turns exact, including their axis-aligned rectangle flag.
+    let angle = float_op(7,degrees,as_float(360));
+    let n = angle & 2147483647;
+    if n == 0 { matrix_identity() } else {
+    if n == as_float(180) { matrix_sincos(0,F_ONE | SIGN) } else {
+    if n == as_float(90) || n == as_float(270) {
+        matrix_sincos(F_ONE | ((angle & SIGN) ^ (if n == as_float(90) { 0 } else { SIGN })),0)
+    } else {
+        let radians = float_product(angle,DEG_TO_RAD);
+        matrix_sincos(float_op(13,radians,0),float_op(14,radians,0))
+    }}}
+}
+private fn m_pair(x:u64,a:u64,y:u64,b:u64) -> u64 needs { native } {
+    f_plus(float_product(x,a),float_product(y,b))
+}
+private fn m_dot(x:u64,y:u64,z:u64,a:u64,b:u64,c:u64) -> u64 needs { native } {
+    f_plus(m_pair(x,a,y,b),float_product(z,c))
+}
+fn matrix_affine(m:Matrix3) -> bool { f_zero(matrix_px(m)) && f_zero(matrix_py(m)) && m.pw == F_ONE }
+private fn axis_aligned(m:Matrix3) -> bool {
+    matrix_affine(m) && (
+        f_zero(m.xy) && f_zero(m.yx) && !f_zero(m.xx) && !f_zero(m.yy) ||
+        f_zero(m.xx) && f_zero(m.yy) && !f_zero(m.xy) && !f_zero(m.yx))
+}
+fn matrix_times(a:Matrix3,b:Matrix3) -> Matrix3 needs { native } {
+    if matrix_affine(a) && matrix_affine(b) {
+        matrix3(m_pair(a.xx,b.xx,a.xy,b.yx),m_pair(a.xx,b.xy,a.xy,b.yy),f_plus(m_pair(a.xx,b.tx,a.xy,b.ty),a.tx),
+            m_pair(a.yx,b.xx,a.yy,b.yx),m_pair(a.yx,b.xy,a.yy,b.yy),f_plus(m_pair(a.yx,b.tx,a.yy,b.ty),a.ty),0,0,F_ONE)
+    } else {
+        matrix3(m_dot(a.xx,a.xy,a.tx,b.xx,b.yx,matrix_px(b)),m_dot(a.xx,a.xy,a.tx,b.xy,b.yy,matrix_py(b)),m_dot(a.xx,a.xy,a.tx,b.tx,b.ty,b.pw),
+            m_dot(a.yx,a.yy,a.ty,b.xx,b.yx,matrix_px(b)),m_dot(a.yx,a.yy,a.ty,b.xy,b.yy,matrix_py(b)),m_dot(a.yx,a.yy,a.ty,b.tx,b.ty,b.pw),
+            m_dot(matrix_px(a),matrix_py(a),a.pw,b.xx,b.yx,matrix_px(b)),m_dot(matrix_px(a),matrix_py(a),a.pw,b.xy,b.yy,matrix_py(b)),m_dot(matrix_px(a),matrix_py(a),a.pw,b.tx,b.ty,b.pw))
+    }
+}
+// Scales and translations need at most two float operations per axis.
+// Independent axes also avoid multiplying an unrelated NaN by zero.
+fn matrix_diagonal(m:Matrix3) -> bool {
+    matrix_affine(m) && f_zero(m.xy) && f_zero(m.yx)
+}
+private fn matrix_axis(scale:u64,value:u64,offset:u64) -> u64 needs { native } {
+    let n = if scale == F_ONE { value } else { float_product(scale,value) };
+    if f_zero(offset) { n } else { f_plus(n,offset) }
+}
+fn matrix_point(m:Matrix3,x:u64,y:u64) -> MatrixPoint needs { native } {
+    if matrix_diagonal(m) {
+        MatrixPoint(matrix_axis(m.xx,x,m.tx),matrix_axis(m.yy,y,m.ty))
+    } else {
+        let u = f_plus(m_pair(m.xx,x,m.xy,y),m.tx);
+        let v = f_plus(m_pair(m.yx,x,m.yy,y),m.ty);
+        if matrix_affine(m) { MatrixPoint(u,v) } else {
+            let z = f_plus(m_pair(matrix_px(m),x,matrix_py(m),y),m.pw);
+            if f_zero(z) { MatrixPoint(0,0) } else { MatrixPoint(float_ratio(u,z),float_ratio(v,z)) }
+        }
+    }
+}
+fn matrix_bounds(m:Matrix3,r:BoundsF) -> BoundsF needs { native } {
+    let a = matrix_point(m,r.left,r.top);
+    let b = matrix_point(m,r.right,r.bottom);
+    if axis_aligned(m) {
+        BoundsF(f_min(a.x,b.x),f_min(a.y,b.y),f_max(a.x,b.x),f_max(a.y,b.y))
+    } else {
+        let c = matrix_point(m,r.left,r.bottom);
+        let d = matrix_point(m,r.right,r.top);
+        BoundsF(f_min(f_min(a.x,b.x),f_min(c.x,d.x)),f_min(f_min(a.y,b.y),f_min(c.y,d.y)),
+            f_max(f_max(a.x,b.x),f_max(c.x,d.x)),f_max(f_max(a.y,b.y),f_max(c.y,d.y)))
+    }
+}
+
+// The integer Rect bridge uses the same edge order. A failed intersection
+// does not mutate its destination. A point on the right or bottom is outside.
+fn rectf_box(at:u64) -> BoundsF needs { native } {
+    BoundsF(arg(at),arg(sat_add(at,1)),arg(sat_add(at,2)),arg(sat_add(at,3)))
+}
+fn rectf_empty(a:BoundsF) -> bool needs { native } {
+    !f_lt(a.left,a.right) || !f_lt(a.top,a.bottom)
+}
+fn rectf_overlap(a:BoundsF,b:BoundsF) -> bool needs { native } {
+    f_lt(a.left,b.right) && f_lt(b.left,a.right) && f_lt(a.top,b.bottom) && f_lt(b.top,a.bottom)
+}
+private fn rectf_intersect(ref:u64,a:BoundsF,b:BoundsF) -> u64 needs { native } {
+    if !rectf_overlap(a,b) { 0 } else {
+        rectf_write(ref,BoundsF(f_max(a.left,b.left),f_max(a.top,b.top),f_min(a.right,b.right),f_min(a.bottom,b.bottom)));
+        1
+    }
+}
+private fn rectf_union(a:BoundsF,b:BoundsF) -> BoundsF needs { native } {
+    BoundsF(f_min(a.left,b.left),f_min(a.top,b.top),f_max(a.right,b.right),f_max(a.bottom,b.bottom))
+}
+fn rectf_round(ref:u64,a:BoundsF,outward:bool) -> u64 needs { native } {
+    if ref == 0 { null_pointer() } else {
+        check(kind_of(ref) == RECT,"Expected Android Rect",0);
+        if outward {
+            set_edges(ref,as_int(float_op(16,a.left,0)),as_int(float_op(16,a.top,0)),
+                as_int(float_op(15,a.right,0)),as_int(float_op(15,a.bottom,0)))
+        } else {
+            set_edges(ref,rounded(a.left),rounded(a.top),rounded(a.right),rounded(a.bottom))
+        };
+        0
+    }
+}
+private fn rectf_move(m:u64,ref:u64,a:BoundsF) -> u64 needs { native } {
+    let x = arg(1);
+    let y = arg(2);
+    if api(m,"contains","(FF)Z") {
+        bit(f_le(a.left,x) && f_lt(x,a.right) && f_le(a.top,y) && f_lt(y,a.bottom))
+    } else {
+    if api(m,"offsetTo","(FF)V") {
+        rectf_write(ref,BoundsF(x,y,f_plus(a.right,f_minus(x,a.left)),f_plus(a.bottom,f_minus(y,a.top)))); 0
+    } else {
+    if api(m,"offset","(FF)V") || api(m,"inset","(FF)V") {
+        let inset = matches(method_name(m),"inset");
+        rectf_write(ref,BoundsF(f_plus(a.left,x),f_plus(a.top,y),
+            if inset { f_minus(a.right,x) } else { f_plus(a.right,x) },
+            if inset { f_minus(a.bottom,y) } else { f_plus(a.bottom,y) }));
+        0
+    } else {
+    if api(m,"union","(FF)V") { rectf_write(ref,rectf_union(a,BoundsF(x,y,x,y))); 0 }
+    else { reject_method(m); 0 }
+    }}}
+}
+private fn rectf_other(m:u64,ref:u64,a:BoundsF,b:BoundsF) -> u64 needs { native } {
+    if api(m,"<init>","(FFFF)V") || api(m,"<init>","(Landroid/graphics/RectF;)V") ||
+        api(m,"set","(FFFF)V") || api(m,"set","(Landroid/graphics/RectF;)V") {
+        rectf_write(ref,b); 0
+    } else {
+    if api(m,"contains","(FFFF)Z") || api(m,"contains","(Landroid/graphics/RectF;)Z") {
+        bit(!rectf_empty(a) && f_le(a.left,b.left) && f_le(a.top,b.top) &&
+            f_le(b.right,a.right) && f_le(b.bottom,a.bottom))
+    } else {
+    if api(m,"intersect","(FFFF)Z") || api(m,"intersect","(Landroid/graphics/RectF;)Z") {
+        rectf_intersect(ref,a,b)
+    } else {
+    if api(m,"intersects","(FFFF)Z") { bit(rectf_overlap(a,b)) } else {
+    if api(m,"union","(FFFF)V") || api(m,"union","(Landroid/graphics/RectF;)V") {
+        if !rectf_empty(b) { rectf_write(ref,if rectf_empty(a) { b } else { rectf_union(a,b) }) };
+        0
+    } else { reject_method(m); 0 }
+    }}}}
+}
+private fn hash_float(h:u64,bits:u64) -> u64 {
+    let value = if f_zero(bits) { 0 } else { if (bits & 2147483647) > 2139095040 { 2143289344 } else { bits } };
+    wrap_add(wrap_mul(h,31),value) & WORD
+}
+private fn rectf_instance(m:u64,ref:u64,a:BoundsF) -> u64 needs { native } {
+    let proto = method_proto(m);
+    if api(m,"<init>","()V") || api(m,"setEmpty","()V") ||
+        api(m,"<init>","(Landroid/graphics/RectF;)V") && arg(1) == 0 {
+        rectf_write(ref,BoundsF(0,0,0,0)); 0
+    } else {
+    if api(m,"isEmpty","()Z") { bit(rectf_empty(a)) } else {
+    if api(m,"width","()F") { f_minus(a.right,a.left) } else {
+    if api(m,"height","()F") { f_minus(a.bottom,a.top) } else {
+    if api(m,"centerX","()F") { float_product(f_plus(a.left,a.right),F_HALF) } else {
+    if api(m,"centerY","()F") { float_product(f_plus(a.top,a.bottom),F_HALF) } else {
+    if api(m,"sort","()V") {
+        rectf_write(ref,BoundsF(f_min(a.left,a.right),f_min(a.top,a.bottom),f_max(a.left,a.right),f_max(a.top,a.bottom))); 0
+    } else {
+    if api(m,"hashCode","()I") { hash_float(hash_float(hash_float(hash_float(0,a.left),a.top),a.right),a.bottom) } else {
+    if api(m,"equals","(Ljava/lang/Object;)Z") {
+        if ref == arg(1) { 1 } else { if kind_of(arg(1)) != RECT_F { 0 } else {
+            let b = rectf_read(arg(1));
+            bit(f_eq(a.left,b.left) && f_eq(a.right,b.right) && f_eq(a.top,b.top) && f_eq(a.bottom,b.bottom))
+        }}
+    } else {
+    if signature(proto,"(FF)V") || signature(proto,"(FF)Z") { rectf_move(m,ref,a) } else {
+    if signature(proto,"(FFFF)V") || signature(proto,"(FFFF)Z") { rectf_other(m,ref,a,rectf_box(1)) } else {
+    if signature(proto,"(Landroid/graphics/RectF;)Z") || signature(proto,"(Landroid/graphics/RectF;)V") {
+        if arg(1) == 0 { null_pointer() } else { rectf_other(m,ref,a,rectf_read(arg(1))) }
+    } else {
+    if api(m,"setIntersect","(Landroid/graphics/RectF;Landroid/graphics/RectF;)Z") {
+        if arg(1) == 0 || arg(2) == 0 { null_pointer() } else { rectf_intersect(ref,rectf_read(arg(1)),rectf_read(arg(2))) }
+    } else {
+    if api(m,"round","(Landroid/graphics/Rect;)V") || api(m,"roundOut","(Landroid/graphics/Rect;)V") {
+        rectf_round(arg(1),a,matches(method_name(m),"roundOut"))
+    } else {
+    if api(m,"<init>","(Landroid/graphics/Rect;)V") || api(m,"set","(Landroid/graphics/Rect;)V") {
+        let r = arg(1);
+        if r == 0 { null_pointer() } else {
+            check(kind_of(r) == RECT,"Expected Android Rect",0);
+            rectf_write(ref,BoundsF(as_float(edge(r,0)),as_float(edge(r,1)),as_float(edge(r,2)),as_float(edge(r,3)))); 0
+        }
+    } else {
+    if api(m,"describeContents","()I") { 0 } else { reject_method(m); 0 }
+    }}}}}}}}}}}}}}}
+}
+
+private fn matrix_same(a:Matrix3,b:Matrix3) -> bool needs { native } {
+    f_eq(a.xx,b.xx) && f_eq(a.xy,b.xy) && f_eq(a.tx,b.tx) && f_eq(a.yx,b.yx) &&
+        f_eq(a.yy,b.yy) && f_eq(a.ty,b.ty) && f_eq(matrix_px(a),matrix_px(b)) &&
+        f_eq(matrix_py(a),matrix_py(b)) && f_eq(a.pw,b.pw)
+}
+private fn m_minor(a:u64,b:u64,c:u64,d:u64) -> u64 needs { native } {
+    f_minus(float_product(a,d),float_product(b,c))
+}
+fn f_finite(v:u64) -> bool { (v & 2139095040) != 2139095040 }
+fn matrix_finite(m:Matrix3) -> bool {
+    f_finite(m.xx) && f_finite(m.xy) && f_finite(m.tx) && f_finite(m.yx) && f_finite(m.yy) &&
+        f_finite(m.ty) && f_finite(matrix_px(m)) && f_finite(matrix_py(m)) && f_finite(m.pw)
+}
+// Commit a finite result only after reading all the original coefficients.
+// Singular matrices leave the requested inverse unchanged, even in place.
+private fn inverse_result(inverse:Matrix3,dest:u64) -> u64 needs { native } {
+    if !matrix_finite(inverse) { 0 } else {
+        if dest != 0 { matrix_write(dest,inverse) };
+        1
+    }
+}
+fn matrix_invert(m:Matrix3,dest:u64) -> u64 needs { native } {
+    // Do not multiply the two scales into a determinant here. That product
+    // can overflow or underflow even though both reciprocals are finite.
+    if matrix_diagonal(m) {
+        if f_zero(m.xx) || f_zero(m.yy) || !matrix_finite(m) { 0 } else {
+            inverse_result(matrix3(float_ratio(F_ONE,m.xx),0,float_ratio(m.tx ^ SIGN,m.xx),
+                0,float_ratio(F_ONE,m.yy),float_ratio(m.ty ^ SIGN,m.yy),0,0,F_ONE),dest)
+        }
+    } else { matrix_adjugate(m,dest) }
+}
+private fn matrix_adjugate(m:Matrix3,dest:u64) -> u64 needs { native } {
+    let x = matrix_px(m);
+    let y = matrix_py(m);
+    let a = m_minor(m.yy,m.ty,y,m.pw);
+    let d = m_minor(m.ty,m.yx,m.pw,x);
+    let g = m_minor(m.yx,m.yy,x,y);
+    let det = m_dot(m.xx,m.xy,m.tx,a,d,g);
+    if f_zero(det) || !f_finite(det) { 0 } else {
+        let inverse = matrix3(
+            float_ratio(a,det),float_ratio(m_minor(m.tx,m.xy,m.pw,y),det),float_ratio(m_minor(m.xy,m.tx,m.yy,m.ty),det),
+            float_ratio(d,det),float_ratio(m_minor(m.xx,m.tx,x,m.pw),det),float_ratio(m_minor(m.tx,m.xx,m.ty,m.yx),det),
+            float_ratio(g,det),float_ratio(m_minor(m.xy,m.xx,y,x),det),float_ratio(m_minor(m.xx,m.xy,m.yx,m.yy),det));
+        inverse_result(inverse,dest)
+    }
+}
+fn matrix_pivot(m:Matrix3,x:u64,y:u64) -> Matrix3 needs { native } {
+    // The incoming transform is a scale, skew or rotation about the origin.
+    matrix3(m.xx,m.xy,f_minus(x,m_pair(m.xx,x,m.xy,y)),
+        m.yx,m.yy,f_minus(y,m_pair(m.yx,x,m.yy,y)),0,0,F_ONE)
+}
+private fn matrix_apply(ref:u64,op:Matrix3,pre:bool,post:bool) -> u64 needs { native } {
+    // Android preConcat multiplies on the right. postConcat multiplies
+    // on the left. Read both input values before mutating the receiver.
+    let result = if pre { matrix_times(matrix_read(ref),op) } else {
+        if post { matrix_times(op,matrix_read(ref)) } else { op }
+    };
+    matrix_write(ref,result);
+    1
+}
+private fn matrix_change(m:u64,ref:u64) -> u64 needs { native } {
+    let name = method_name(m);
+    let sig = method_proto(m);
+    let pre = matches(name,"preTranslate") || matches(name,"preScale") || matches(name,"preRotate") || matches(name,"preSkew");
+    let post = matches(name,"postTranslate") || matches(name,"postScale") || matches(name,"postRotate") || matches(name,"postSkew");
+    let setter = !pre && !post;
+    let translation = matches(name,"setTranslate") || matches(name,"preTranslate") || matches(name,"postTranslate");
+    let scale = matches(name,"setScale") || matches(name,"preScale") || matches(name,"postScale");
+    let rotate = matches(name,"setRotate") || matches(name,"preRotate") || matches(name,"postRotate");
+    let skew = matches(name,"setSkew") || matches(name,"preSkew") || matches(name,"postSkew");
+    let sincos = matches(name,"setSinCos");
+    let pair = signature(sig,if setter { "(FF)V" } else { "(FF)Z" });
+    let four = signature(sig,if setter { "(FFFF)V" } else { "(FFFF)Z" });
+    let angle = signature(sig,if setter { "(F)V" } else { "(F)Z" });
+    let pivot = signature(sig,if setter { "(FFF)V" } else { "(FFF)Z" });
+    if translation && pair { matrix_apply(ref,matrix_translate(arg(1),arg(2)),pre,post) } else {
+    if rotate && (angle || pivot) || (scale || skew || sincos) && (pair || four) {
+        let base = if rotate { matrix_rotate(arg(1)) } else {
+        if sincos { matrix_sincos(arg(1),arg(2)) } else {
+        if scale { matrix_scale(arg(1),arg(2)) } else { matrix3(F_ONE,arg(1),0,arg(2),F_ONE,0,0,0,F_ONE) }
+        }};
+        let op = if pivot { matrix_pivot(base,arg(2),arg(3)) } else {
+            if four { matrix_pivot(base,arg(3),arg(4)) } else { base }
+        };
+        matrix_apply(ref,op,pre,post)
+    } else { reject_method(m); 0 }
+    }
+}
+
+// setRectToRect maps a source box into the destination. FILL stretches,
+// while START, CENTER and END share the smaller scale on both axes.
+private fn matrix_fit(ref:u64,src:u64,dst:u64,mode:u64) -> u64 needs { native } {
+    if src == 0 || dst == 0 || mode == 0 { null_pointer() } else {
+        check(kind_of(mode) == JAVA_ENUM && matches(descriptor(type_of(mode)),"Landroid/graphics/Matrix$ScaleToFit;"),"Expected ScaleToFit",0);
+        let s = rectf_read(src);
+        let d = rectf_read(dst);
+        if rectf_empty(s) { matrix_write(ref,matrix_identity()); 0 } else {
+        if rectf_empty(d) { matrix_write(ref,matrix_scale(0,0)); 1 } else {
+            let fit = prop(mode,ORDINAL);
+            let sw = f_minus(s.right,s.left);
+            let sh = f_minus(s.bottom,s.top);
+            let dw = f_minus(d.right,d.left);
+            let dh = f_minus(d.bottom,d.top);
+            let sx = float_ratio(dw,sw);
+            let sy = float_ratio(dh,sh);
+            let x = if fit == 0 { sx } else { f_min(sx,sy) };
+            let y = if fit == 0 { sy } else { x };
+            let offset = if fit == 2 { F_HALF } else { if fit == 3 { F_ONE } else { 0 } };
+            let dx = f_plus(f_minus(d.left,float_product(s.left,x)),float_product(f_minus(dw,float_product(sw,x)),offset));
+            let dy = f_plus(f_minus(d.top,float_product(s.top,y)),float_product(f_minus(dh,float_product(sh,y)),offset));
+            matrix_write(ref,matrix3(x,0,dx,0,y,dy,0,0,F_ONE));
+            1
+        }}
+    }
+}
+
+private fn matrix_vector(m:Matrix3,x:u64,y:u64) -> MatrixPoint needs { native } {
+    if matrix_diagonal(m) { MatrixPoint(matrix_axis(m.xx,x,0),matrix_axis(m.yy,y,0)) } else {
+    if matrix_affine(m) { MatrixPoint(m_pair(m.xx,x,m.xy,y),m_pair(m.yx,x,m.yy,y)) } else {
+        let end = matrix_point(m,x,y);
+        let origin = matrix_point(m,0,0);
+        MatrixPoint(f_minus(end.x,origin.x),f_minus(end.y,origin.y))
+    }}
+}
+private fn vector_length(v:MatrixPoint) -> u64 needs { native } {
+    float_op(12,m_pair(v.x,v.x,v.y,v.y),0)
+}
+private fn matrix_values(ref:u64,array:u64,store:bool) -> u64 needs { native } {
+    if array == 0 { null_pointer() } else {
+        check(array_element(array) == 70,"Expected float matrix values",0);
+        if array_size(array) < 9 { array_index_error() } else {
+            let p = prop(array,ARRAY_START);
+            if store { matrix_write(ref,matrix_from(p)) } else { matrix_into(p,matrix_read(ref)) };
+            0
+        }
+    }
+}
+private fn matrix_points(m:Matrix3,dst:u64,offset:u64,src:u64,first:u64,count:u64,vectors:bool) -> u64 needs { native } {
+    if dst == 0 || src == 0 { null_pointer() } else {
+        check(array_element(dst) == 70 && array_element(src) == 70,"Expected float point arrays",0);
+        let width = wrap_mul(count,2);
+        if sat_add(first,width) > array_size(src) || sat_add(offset,width) > array_size(dst) {
+            array_index_error()
+        } else {
+            charge(wrap_mul(count,12));
+            let read = sat_add(prop(src,ARRAY_START),first);
+            let write = sat_add(prop(dst,ARRAY_START),offset);
+            let reverse = src == dst && offset > first && offset < sat_add(first,width);
+            for i in range(count) {
+                let j = wrap_mul(if reverse { sat_sub(count,sat_add(i,1)) } else { i },2);
+                let x = get(read,j);
+                let y = get(read,sat_add(j,1));
+                let p = if vectors { matrix_vector(m,x,y) } else { matrix_point(m,x,y) };
+                put(write,j,p.x); put(write,sat_add(j,1),p.y)
+            };
+            0
+        }
+    }
+}
+private fn matrix_arrays(method:u64,m:Matrix3) -> u64 needs { native } {
+    let sig = method_proto(method);
+    let vectors = matches(method_name(method),"mapVectors");
+    let target = arg(1);
+    if signature(sig,"([FI[FII)V") {
+        matrix_points(m,target,arg(2),arg(3),arg(4),arg(5),vectors)
+    } else {
+    if signature(sig,"([F)V") || signature(sig,"([F[F)V") {
+        let src = if signature(sig,"([F)V") { target } else { arg(2) };
+        if target == 0 || src == 0 { null_pointer() } else {
+        if array_size(target) != array_size(src) { array_index_error() } else {
+            matrix_points(m,target,0,src,0,array_size(src)/2,vectors)
+        }}
+    } else { reject_method(method); 0 }
+    }
+}
+private fn matrix_instance(m:u64,ref:u64,a:Matrix3) -> u64 needs { native } {
+    if api(m,"<init>","()V") || api(m,"reset","()V") { matrix_write(ref,matrix_identity()); 0 } else {
+    if api(m,"<init>","(Landroid/graphics/Matrix;)V") || api(m,"set","(Landroid/graphics/Matrix;)V") {
+        matrix_write(ref,if arg(1) == 0 { matrix_identity() } else { matrix_read(arg(1)) }); 0
+    } else {
+    if api(m,"isIdentity","()Z") { bit(matrix_same(a,matrix_identity())) } else {
+    if api(m,"isAffine","()Z") { bit(matrix_affine(a)) } else {
+    if api(m,"rectStaysRect","()Z") { bit(axis_aligned(a)) } else {
+    if api(m,"equals","(Ljava/lang/Object;)Z") { bit(ref == arg(1) || kind_of(arg(1)) == ANDROID_MATRIX && matrix_same(a,matrix_read(arg(1)))) } else {
+    if api(m,"getValues","([F)V") || api(m,"setValues","([F)V") {
+        matrix_values(ref,arg(1),matches(method_name(m),"setValues"))
+    } else {
+    if api(m,"invert","(Landroid/graphics/Matrix;)Z") { matrix_invert(a,arg(1)) } else {
+    if api(m,"setConcat","(Landroid/graphics/Matrix;Landroid/graphics/Matrix;)Z") {
+        if arg(1) == 0 || arg(2) == 0 { null_pointer() } else {
+            matrix_write(ref,matrix_times(matrix_read(arg(1)),matrix_read(arg(2)))); 1
+        }
+    } else {
+    if api(m,"preConcat","(Landroid/graphics/Matrix;)Z") || api(m,"postConcat","(Landroid/graphics/Matrix;)Z") {
+        if arg(1) == 0 { null_pointer() } else {
+            let pre = matches(method_name(m),"preConcat");
+            matrix_apply(ref,matrix_read(arg(1)),pre,!pre)
+        }
+    } else {
+    if matches(method_name(m),"mapPoints") || matches(method_name(m),"mapVectors") { matrix_arrays(m,a) } else {
+    if api(m,"mapRect","(Landroid/graphics/RectF;)Z") ||
+        api(m,"mapRect","(Landroid/graphics/RectF;Landroid/graphics/RectF;)Z") {
+        let src = if signature(method_proto(m),"(Landroid/graphics/RectF;)Z") { arg(1) } else { arg(2) };
+        if src == 0 || arg(1) == 0 { null_pointer() } else {
+            rectf_write(arg(1),matrix_bounds(a,rectf_read(src))); bit(axis_aligned(a))
+        }
+    } else {
+    if api(m,"mapRadius","(F)F") {
+        let x = vector_length(matrix_vector(a,arg(1),0));
+        let y = vector_length(matrix_vector(a,0,arg(1)));
+        float_op(12,float_product(x,y),0)
+    } else { matrix_change(m,ref) }
+    }}}}}}}}}}}}
+}
+
+fn matrix_call(m:u64,ref:u64,k:u64,shared:bool) -> u64 needs { native } {
+    if shared {
+        if k == RECT_F && api(m,"intersects","(Landroid/graphics/RectF;Landroid/graphics/RectF;)Z") {
+            if arg(0) == 0 || arg(1) == 0 { null_pointer() } else { bit(rectf_overlap(rectf_read(arg(0)),rectf_read(arg(1)))) }
+        } else { reject_method(m); 0 }
+    } else {
+        if k == RECT_F { rectf_instance(m,ref,rectf_read(ref)) } else {
+        if api(m,"setRectToRect","(Landroid/graphics/RectF;Landroid/graphics/RectF;Landroid/graphics/Matrix$ScaleToFit;)Z") {
+            matrix_fit(ref,arg(1),arg(2),arg(3))
+        } else { matrix_instance(m,ref,matrix_read(ref)) }
+        }
+    }
+}

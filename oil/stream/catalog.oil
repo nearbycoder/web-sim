@@ -1,0 +1,329 @@
+// Reference catalog validation, candidate filtering/ordering, ADB stdout
+// parsers, INSTALL_* error extraction, and deviceInfo/digest formatting.
+record LineScan(start: u64, count: u64, found: u64);
+record SlashScan(count: u64, pos: u64);
+record MatchLine(start: u64, matched: bool);
+
+export fn adb_timeout(arg0: u64, arg1: u64) -> u64 needs { native } {
+    if is_text(arg0, "install") { 180000 } else {
+    if is_text(arg1, "sha256sum") { 45000 } else { 8000 }}
+}
+export fn is_websim_avd(stdout: u64) -> bool needs { native } {
+    let n = size(stdout);
+    let nl = fold i in range(n) with pos = n {
+        if pos != n || code_unit(stdout, i) != 10 { pos } else { i }
+    };
+    let end = if nl > 0 && nl < n && code_unit(stdout, sat_sub(nl, 1)) == 13 { sat_sub(nl, 1) } else { nl };
+    is_text(slice(stdout, 0, end), "WebSim")
+}
+export fn digest_key(file: u64) -> u64 needs { native } {
+    let parts = array();
+    append(parts, prop(file, "dev"));
+    append(parts, prop(file, "ino"));
+    append(parts, prop(file, "size"));
+    append(parts, prop(file, "ctimeNs"));
+    append(parts, prop(file, "mtimeNs"));
+    join(parts, "/")
+}
+export fn cached_digest(cache: u64, path: u64, key: u64) -> u64 needs { native } {
+    let cached = map_get(cache, path);
+    if cached != 0 && same(prop(cached, "key"), key) { prop(cached, "hash") } else { 0 }
+}
+export fn save_digest(cache: u64, path: u64, key: u64, hash: u64) -> u64 needs { native } {
+    let entry = object();
+    put(entry, "key", key);
+    put(entry, "hash", hash);
+    map_set(cache, path, entry);
+    hash
+}
+
+fn validate_record(id: u64, app: u64, web: bool) -> u64 needs { native } {
+    if !truth(app) { 0 } else {
+        let hashes = prop(app, "hashes");
+        let hash = prop(hashes, if web { "Android.apk" } else { "apk" });
+        let android = prop(app, "android");
+        let activity = prop(android, "activity");
+        let engine = prop(app, "engine");
+        let bundle = prop(app, "bundle");
+        let platforms = prop(app, "platforms");
+        let base_ok = same(prop(app, "id"), id) &&
+            is_field(id) && is_field(engine) && is_field(hash) && is_field(bundle) &&
+            (android == 0 || is_object(android)) &&
+            (platforms == 0 || is_array(platforms)) &&
+            !truth(prop(android, "requiresSplits")) &&
+            supports_android(app);
+        if !base_ok { 0 } else {
+            let valid = if web {
+                let declared = activity != 0;
+                (!declared || is_field(activity)) &&
+                    allowed_web(id, engine, app) &&
+                    ref_digest_ok(hash) && ref_component_ok(bundle, false) &&
+                    (if declared { ref_component_ok(activity, true) } else { true })
+            } else {
+                let revision = prop(app, "revision");
+                is_field(revision) && is_field(activity) &&
+                    is_text(engine, "APK") && ref_id_ok(id) && ref_digest_ok(hash) &&
+                    same(slice(id, 4, 36), slice(hash, 0, 32)) && same(revision, hash) &&
+                    ref_component_ok(bundle, false) && ref_component_ok(activity, true)
+            };
+            if !valid { 0 } else {
+                let rec = object();
+                put(rec, "id", id);
+                put(rec, "bundle", bundle);
+                put(rec, "activity", activity);
+                put(rec, "hash", hash);
+                rec
+            }
+        }
+    }
+}
+export fn apk_record(id: u64, app: u64) -> u64 needs { native } {
+    validate_record(id, app, false)
+}
+export fn valid_registered_id(root: u64, id: u64) -> bool needs { native } {
+    truth(root) && is_field(id) && ref_id_ok(id)
+}
+// Bit 1: scan web builds. Bit 2: single imported id. Bit 4: readdir root.
+export fn candidate_mode(root: u64, only: u64) -> u64 needs { native } {
+    if only != 0 {
+        if !is_field(only) || !catalog_id(only) { 0 } else {
+        if ref_id_ok(only) { if truth(root) { 2 } else { 0 } } else { 1 }}
+    } else {
+        if truth(root) { 5 } else { 1 }
+    }
+}
+export fn collect_web_candidates(records: u64, apps: u64, only: u64) -> unit needs { native } {
+    for i in range(size(apps)) {
+        let app = item(apps, i);
+        if truth(app) {
+            let id = prop(app, "id");
+            if only == 0 || same(id, only) {
+                let rec = validate_record(id, app, true);
+                if rec != 0 { map_set(records, prop(rec, "id"), rec) }
+            }
+        }
+    }
+}
+export fn filter_apk_dirs(entries: u64) -> u64 needs { native } {
+    let ids = array();
+    for i in range(size(entries)) {
+        let entry = item(entries, i);
+        let name = prop(entry, "name");
+        if truth(invoke0(entry, "isDirectory")) && ref_id_ok(name) { append(ids, name) }
+    };
+    ids
+}
+export fn route_id(url: u64) -> u64 needs { native } {
+    if is_string(url) && has_prefix(url, "/android/") && size(url) > 9 {
+        slice(url, 9, size(url))
+    } else { 0 }
+}
+
+export fn parse_pm_path(stdout: u64) -> u64 needs { native } {
+    let n = size(stdout);
+    let scan = fold i in range(sat_add(n, 1)) with st = LineScan(0, 0, 0) {
+        if i == n || code_unit(stdout, i) == 10 {
+            let end = if i > st.start && i < n && code_unit(stdout, sat_sub(i, 1)) == 13 { sat_sub(i, 1) } else { i };
+            let line = slice(stdout, st.start, end);
+            if has_prefix(line, "package:") {
+                LineScan(sat_add(i, 1), sat_add(st.count, 1), line)
+            } else {
+                LineScan(sat_add(i, 1), st.count, st.found)
+            }
+        } else { st }
+    };
+    if scan.count != 1 { 0 } else {
+        let base = slice(scan.found, 8, size(scan.found));
+        if ref_path_ok(base) { base } else { 0 }
+    }
+}
+export fn parse_sha256sum(stdout: u64) -> u64 needs { native } {
+    let n = size(stdout);
+    if n < 64 || (n > 64 && !is_whitespace(code_unit(stdout, 64))) { 0 } else {
+        let digest = slice(stdout, 0, 64);
+        if ref_digest_ok(digest) { digest } else { 0 }
+    }
+}
+export fn resolve_launcher_args(bundle: u64) -> u64 needs { native } {
+    let args = array();
+    append(args, text("shell"));
+    append(args, text("cmd"));
+    append(args, text("package"));
+    append(args, text("resolve-activity"));
+    append(args, text("--brief"));
+    append(args, text("--user"));
+    append(args, text("current"));
+    append(args, text("-a"));
+    append(args, text("android.intent.action.MAIN"));
+    append(args, text("-c"));
+    append(args, text("android.intent.category.LAUNCHER"));
+    append(args, text("-p"));
+    append(args, bundle);
+    args
+}
+export fn parse_resolved_launcher(bundle: u64, stdout: u64) -> u64 needs { native } {
+    let trimmed = trim_ref(stdout);
+    let n = size(trimmed);
+    let slash_lit = text("/");
+    let scan = fold i in range(sat_add(n, 1)) with st = LineScan(0, 0, 0) {
+        if i == n || code_unit(trimmed, i) == 10 {
+            let end = if i > st.start && i < n && code_unit(trimmed, sat_sub(i, 1)) == 13 { sat_sub(i, 1) } else { i };
+            let line = slice(trimmed, st.start, end);
+            if includes(line, slash_lit) {
+                LineScan(sat_add(i, 1), sat_add(st.count, 1), line)
+            } else {
+                LineScan(sat_add(i, 1), st.count, st.found)
+            }
+        } else { st }
+    };
+    if scan.count != 1 { 0 } else {
+        let line = scan.found;
+        let ln = size(line);
+        let slash = fold i in range(ln) with s = SlashScan(0, 0) {
+            if code_unit(line, i) == 47 { SlashScan(sat_add(s.count, 1), i) } else { s }
+        };
+        if slash.count != 1 { 0 } else {
+            let owner = slice(line, 0, slash.pos);
+            let name = slice(line, sat_add(slash.pos, 1), ln);
+            if !is_field(owner) || !is_field(name) { 0 } else {
+                let activity = if size(name) > 0 && code_unit(name, 0) == 46 {
+                    concat(owner, name)
+                } else { name };
+                if same(bundle, owner) && ref_component_ok(owner, false) && ref_component_ok(activity, true) {
+                    activity
+                } else { 0 }
+            }
+        }
+    }
+}
+export fn installed_candidates(available: u64, stdout: u64) -> u64 needs { native } {
+    let installed = new_map();
+    let n = size(stdout);
+    let done = fold i in range(sat_add(n, 1)) with start = 0 {
+        if i == n || code_unit(stdout, i) == 10 {
+            let end = if i > start && i < n && code_unit(stdout, sat_sub(i, 1)) == 13 { sat_sub(i, 1) } else { i };
+            let line = slice(stdout, start, end);
+            if has_prefix(line, "package:") { map_set(installed, line, line) };
+            sat_add(i, 1)
+        } else { start }
+    };
+    let values = map_values(available);
+    let out = array();
+    for i in range(size(values)) {
+        let app = item(values, i);
+        if map_has(installed, concat(text("package:"), prop(app, "bundle"))) { append(out, app) }
+    };
+    out
+}
+export fn is_imported_id(id: u64) -> bool needs { native } { ref_id_ok(id) }
+export fn record_match(matches: u64, app: u64, launchers: u64) -> unit needs { native } {
+    let declared = prop(app, "activity");
+    let activity = if truth(declared) { declared } else { map_get(launchers, prop(app, "bundle")) };
+    if truth(activity) {
+        let rec = object();
+        let id = prop(app, "id");
+        put(rec, "id", id);
+        put(rec, "bundle", prop(app, "bundle"));
+        put(rec, "activity", activity);
+        put(rec, "hash", prop(app, "hash"));
+        map_set(matches, id, rec)
+    }
+}
+export fn device_info(apps: u64, serial: u64) -> u64 needs { native } {
+    let info = object();
+    put(info, "games", map_keys(apps));
+    put(info, "label", text("Pixel 7"));
+    put(info, "os", text("Android 15"));
+    put(info, "serial", serial);
+    put_bool(info, "occupied", reference_busy());
+    info
+}
+
+export fn check_apk_path(path: u64) -> unit needs { native } {
+    let s = stringify(path);
+    let n = size(s);
+    if n < 4 || !is_text(lower(slice(s, sat_sub(n, 4), n)), ".apk") {
+        fail(text("Supply a local .apk file."))
+    }
+}
+export fn check_websim(ok: u64) -> unit needs { native } {
+    if !truth(ok) { fail(text("The dedicated WebSim AVD is unavailable.")) }
+}
+export fn check_boot_completed(stdout: u64) -> unit needs { native } {
+    if !is_text(trim_ref(stdout), "1") {
+        fail(text("Wait for the WebSim AVD to finish booting."))
+    }
+}
+export fn require_install_record(app: u64) -> u64 needs { native } {
+    let rec = validate_record(prop(app, "id"), app, false);
+    if rec == 0 {
+        fail(text("The APK needs a supported package and a fully qualified launcher activity."));
+        0
+    } else { rec }
+}
+export fn verify_catalog_record(catalog: u64, rec: u64) -> unit needs { native } {
+    let ok = catalog != 0 && same_field(catalog, rec, "hash") &&
+        same_field(catalog, rec, "bundle") && same_field(catalog, rec, "activity");
+    if !ok { fail(text("The Android catalog did not confirm this APK.")) }
+}
+export fn verify_copy_digest(actual: u64, rec: u64) -> unit needs { native } {
+    if !same(actual, prop(rec, "hash")) { fail(text("The registered APK has changed.")) }
+}
+
+private fn is_line_term(c: u64) -> bool {
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+private fn line_is_success(s: u64, start: u64, end: u64) -> bool needs { native } {
+    let n = sat_sub(end, start);
+    if n < 7 || !is_text(slice(s, start, sat_add(start, 7)), "Success") { false } else {
+        fold i in range(sat_sub(n, 7)) with ok = true {
+            ok && is_whitespace(code_unit(s, sat_add(sat_add(start, 7), i)))
+        }
+    }
+}
+export fn install_succeeded(stdout: u64) -> bool needs { native } {
+    let s = stringify(stdout);
+    let n = size(s);
+    let res = fold i in range(sat_add(n, 1)) with st = MatchLine(0, false) {
+        if i == n || is_line_term(code_unit(s, i)) {
+            MatchLine(sat_add(i, 1), st.matched || line_is_success(s, st.start, i))
+        } else { st }
+    };
+    res.matched
+}
+private fn is_install_code_char(c: u64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+private fn extract_install_code(s: u64) -> u64 needs { native } {
+    let n = size(s);
+    let start = fold i in range(n) with found = n {
+        if found != n { found } else {
+            if sat_add(i, 9) <= n && is_text(slice(s, i, sat_add(i, 8)), "INSTALL_") &&
+                is_install_code_char(code_unit(s, sat_add(i, 8))) { i } else { n }
+        }
+    };
+    if start == n { 0 } else {
+        let end = fold i in range(sat_sub(n, start)) with stop = n {
+            if stop != n { stop } else {
+                let pos = sat_add(start, i);
+                if pos >= sat_add(start, 8) && !is_install_code_char(code_unit(s, pos)) { pos } else { n }
+            }
+        };
+        slice(s, start, end)
+    }
+}
+export fn install_failed(error: u64) -> unit needs { native } {
+    let combined = concat(stringify(prop(error, "stdout")), concat(text(" "), stringify(prop(error, "stderr"))));
+    let code = extract_install_code(combined);
+    let msg = if code != 0 {
+        concat(text("Android could not install this APK ("), concat(code, text(").")))
+    } else {
+        text("Android could not install this APK.")
+    };
+    fail(msg)
+}
+export fn verify_installed_app(installed: u64, id: u64) -> unit needs { native } {
+    if !map_has(installed, id) {
+        fail(text("WebSim could not confirm the installed base APK digest."))
+    }
+}
