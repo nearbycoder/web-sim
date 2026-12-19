@@ -1,0 +1,360 @@
+// An escaping builder can synchronously re-enter SwiftUI. Only pass its
+// actual arguments. Inherited registers and the caller's own result buffer
+// stay intact until the specific ABI operation commits a result.
+extern fn invoke_builder(fnptr:u64,input:u64,output:u64,context:u64,mask:u64) -> unit needs {native};
+extern fn load_u32(address:u64) -> u64 needs {native};
+extern fn relative(address:u64,indirect:bool) -> u64 needs {native};
+extern fn capture_pane(meta:u64,value:u64,start:u64,path:bool) -> unit needs {native};
+extern fn add_sheet(item:bool) -> unit needs {native};
+extern fn same_scalar(id:u64,source:u64,size:u64) -> bool needs {native};
+extern fn invalidate(index:u64) -> unit needs {native};
+extern fn inline_appearance(meta:u64,source:u64,single:bool) -> unit needs {native};
+extern fn scene_geometry(insets:bool) -> unit needs {native};
+extern fn app_delegate(type:u64) -> u64 needs {native};
+extern fn describe_word(address:u64) -> unit needs {native};
+extern fn fail(message:bytes) -> unit needs {native};
+extern fn fail_ref(message:u64) -> unit needs {native};
+
+fn capture_environment(meta:u64,source:u64) -> unit needs {native} {
+    if truth(runtime_state(),"splitLayout") { pane_environment(meta,source,0) }
+}
+fn app_refresh() -> unit needs {native} {
+    let data = new_record();
+    set_ref(data,"id",text_ref(0,false));
+    info("background.refresh",data)
+}
+
+fn word32_at(address:u64) -> u64 needs {native} { load_u32(address) }
+fn relative_at(address:u64) -> u64 needs {native} { relative(address,false) }
+fn reject(message:bytes) -> unit needs {native} { fail(message) }
+fn app_requirement(table:u64,requirement:bytes) -> u64 needs {native} {
+    let reqs = get_ref(mapped_number(guest_field("tables"),table),"requirements");
+    if reqs == 0 { 0 } else { as_number(map_get(reqs,text(requirement))) }
+}
+
+// NavigationStack first builds the root, whose modifiers register the
+// destination. For a nonempty path replace only the views just captured and
+// present the top value. Each level inherits its original array identity.
+private fn navigation_stack(path:bool) -> unit needs {native} {
+    let root = arg(if path { 1 } else { 0 });
+    let capture = arg(if path { 2 } else { 1 });
+    let output = allocate(32768);
+    let target = arg(if path { 4 } else { 2 });
+    let start = view_count();
+    let first = modifier_count();
+    invoke_builder(root,0,output,capture,6);
+    let root_captured = capture_view(target,output);
+    if !root_captured && view_count() == start { let inner = capture_modified(target,output); };
+    if path {
+        let source = arg(0);
+        let binding = word_at(sat_add(source,8));
+        let array = word_at(sat_add(source,16));
+        let count = word_at(sat_add(array,16));
+        let meta = arg(3);
+        let dest = stack_destination(first,meta);
+        let route = ref_number(dest,"route");
+        if route != 0 {
+            let stride = word_at(sat_add(word_at(sat_sub(route,8)),72));
+            if count > 512 || stride > 4194304 { reject("Navigation stack exceeds limit") };
+            bind_navigation(binding,array,count,stride,meta,dest);
+            if count != 0 {
+                write_number(guest_field("views"),"length",start);
+                let last = sat_add(sat_add(array,32),wrap_mul(sat_sub(count,1),stride));
+                invoke_builder(ref_number(dest,"content"),last,output,ref_number(dest,"context"),7);
+                let dest_target = ref_number(dest,"target");
+                let destination = capture_view(dest_target,output);
+                if !destination && view_count() == start { let inner = capture_modified(dest_target,output); };
+                for i in range(sat_sub(view_count(),start)) { assign_route(sat_add(start,i),array,count) }
+            }
+        }
+    };
+    capture_pane(target,output,start,path);
+    assign(arg(8),output)
+}
+
+private fn present_view(op:u64) -> unit needs {native} {
+    if op == UI_DESTINATION {
+        let source = arg(20);
+        navigation_destination(arg(0),arg(1),arg(2),arg(5));
+        let captured = capture_view(arg(3),source);
+        assign(arg(8),source)
+    };
+    if op == UI_STACK_PATH || op == UI_STACK_ROOT { navigation_stack(op == UI_STACK_PATH) };
+    if op == UI_SHEET_ITEM { add_sheet(true); assign(arg(8),arg(20)) };
+    if op == UI_SHEET_BOOL {
+        let source = arg(20);
+        let output = arg(8);
+        let meta = arg(7);
+        let geometry = metadata_matches(meta,"GeometryReader");
+        add_sheet(false);
+        if geometry { invoke_builder(word_at(source),allocate(64),output,word_at(sat_add(source,8)),7) }
+        else { copy_inline(output,source,type_size(meta)) }
+    }
+}
+
+private fn preference(op:u64) -> unit needs {native} {
+    if op <= UI_PREF_BOOL {
+        let key = if op == UI_PREF_BOOL { 1 } else { 2 };
+        result_word(0,new_preference(sat_sub(op,UI_PREF_DATA),key))
+    };
+    if op == UI_PREF_GET { get_preference(arg(0),arg(8)) };
+    if op == UI_PREF_SET || op == UI_PREF_WRITE {
+        set_preference(arg(if op == UI_PREF_SET { 1 } else { 20 }),arg(0))
+    };
+    if op == UI_PREF_BIND {
+        let ref = arg(0);
+        let output = arg(8);
+        assign(output,0);
+        assign(sat_add(output,8),projected_preference(ref));
+        get_preference(ref,sat_add(output,16))
+    }
+}
+
+// The key-path component is a computed property with getter and setter
+// displacements. Keep the reference alive independently of the stack slot.
+private fn bind_member() -> unit needs {native} {
+    let desc = word_at(sat_add(arg(0),16));
+    let output = arg(8);
+    let self = allocate(8);
+    assign(self,word_at(arg(20)));
+    let getter = relative_at(sat_add(desc,32));
+    let setter = relative_at(sat_add(desc,36));
+    if (word32_at(sat_add(desc,24)) & 117440512) != 33554432 { reject("Unsupported SwiftUI key path component") };
+    let binding = bind_reference(getter,setter,self);
+    assign(output,0); assign(sat_add(output,8),binding);
+    invoke_builder(getter,self,sat_add(output,16),0,3)
+}
+
+private fn state_owner(self:u64,id:u64) -> u64 needs {native} {
+    let known = state_owner_slot(id);
+    if known != 0 { sat_sub(known,1) } else {
+        let count = view_count();
+        let direct = fold i in range(count) with owner = count {
+            if owner != count { owner } else {
+                let start = view_field(i,0);
+                if self >= start && self < sat_add(start,type_size(view_field(i,1))) { i } else { count }
+            }
+        };
+        if direct != count { direct } else {
+            let indirect = fold i in range(count) with owner = count {
+                if owner == count && owns_state(i,id) { i } else { owner }
+            };
+            if indirect == count { 0 } else { indirect }
+        }
+    }
+}
+
+private fn state_operation(op:u64) -> unit needs {native} {
+    if op == UI_NEW_STATE {
+        let p = arg(8);
+        let id = allocate(32);
+        let type = arg(2);
+        new_state(id,arg(0),type);
+        let offset = larger(24,align_word(sat_add(type_size(type),1)));
+        assign(p,arg(0)); assign(sat_add(p,8),arg(1)); assign(sat_add(p,16),0);
+        assign(sat_add(p,offset),id)
+    } else {
+        let self = arg(20);
+        let id = state_location(self,arg(if op == UI_SET_STATE { 1 } else { 0 }));
+        let value = state_value(id);
+        let size = type_size(state_type(id));
+        if op == UI_SET_STATE {
+            let source = arg(0);
+            if !same_scalar(id,source,size) {
+                copy_inline(value,source,size);
+                invalidate(state_owner(self,id))
+            }
+        } else {
+            let out = arg(8);
+            if op == UI_PROJECT_STATE {
+                assign(out,0); assign(sat_add(out,8),id);
+                copy_inline(sat_add(out,16),value,size)
+            } else { copy_inline(out,value,size) }
+        }
+    }
+}
+
+private fn task_modifier(keyed:bool) -> unit needs {native} {
+    let desc = arg(if keyed { 6 } else { 5 });
+    let capture = arg(if keyed { 7 } else { 6 });
+    ensure_task_slot();
+    let output = arg(8);
+    if keyed {
+        // ID metadata and Equatable witness are the first two stack words.
+        let stack = stack_pointer();
+        let meta = word_at(stack);
+        let witness = word_at(sat_add(stack,8));
+        let size = type_size(meta);
+        let value = allocate(size);
+        copy_inline(value,arg(0),size);
+        add_task(true,arg(30),desc,capture,meta,witness,value,size);
+        assign(output,desc); assign(sat_add(output,8),capture)
+    } else {
+        add_task(false,arg(30),desc,capture,0,0,0,0);
+        assign(output,arg(0)); assign(sat_add(output,8),arg(1));
+        assign(sat_add(output,16),desc); assign(sat_add(output,24),capture)
+    }
+}
+
+private fn change_modifier(pair:bool) -> unit needs {native} {
+    let meta = arg(4);
+    let source = arg(20);
+    capture_tail(meta,source);
+    capture_environment(meta,source);
+    inline_appearance(meta,source,false);
+    let action = arg(2);
+    let parameter = arg(5);
+    if building_view() && action != 0 && parameter != 0 {
+        let size = type_size(parameter);
+        if size <= 65536 {
+            let value = allocate(larger(8,size));
+            copy_inline(value,arg(0),size);
+            on_change(arg(30),action,arg(3),arg(1) != 0,if pair { 2 } else { 0 },parameter,arg(7),value,size)
+        }
+    };
+    assign(arg(8),source)
+}
+
+private fn modifier_operation(op:u64) -> unit needs {native} {
+    if op == UI_APPEAR || op == UI_DISAPPEAR {
+        let action = arg(0);
+        let context = arg(1);
+        if op == UI_DISAPPEAR { inline_appearance(arg(2),arg(20),true) };
+        if action != 0 {
+            if op == UI_DISAPPEAR { on_disappear(action,context) }
+            else { if claim_appear() { invoke_builder(action,0,0,context,4) } }
+        };
+        assign(arg(8),word_at(arg(20)))
+    };
+    if op == UI_ACTIVITY { activity(arg(3),arg(4)); assign(arg(8),word_at(arg(20))) };
+    if op == UI_TASK_ID || op == UI_TASK { task_modifier(op == UI_TASK_ID) };
+    if op == UI_OBSERVE_PAIR || op == UI_OBSERVE { change_modifier(op == UI_OBSERVE_PAIR) };
+    if op == UI_INJECT_ENV {
+        let desc = nominal_descriptor(arg(2));
+        if desc != 0 { store_number(guest_field("environment"),desc,numeric_ref(arg(0))) };
+        let captured = capture_view(arg(1),arg(20));
+        assign(arg(8),arg(20)); assign(sat_add(arg(8),8),arg(0))
+    };
+    if op == UI_SCENE_ACTION { add_scene_action(arg(20)); assign(arg(8),arg(20)) }
+}
+
+private fn app_main() -> unit needs {native} {
+    let meta = arg(0);
+    let table = word_at(arg(1));
+    let init = app_requirement(table,"_$s7SwiftUI3AppPxycfCTq");
+    let body = app_requirement(table,"_$s7SwiftUI3AppP4body4BodyQzvgTq");
+    if init == 0 || body == 0 { reject("The SwiftUI.App entry lacks a supported init or body witness") };
+    let instance = allocate(type_size(meta));
+    set_app(meta,instance,init,body);
+    invoke_builder(init,meta,instance,meta,7);
+    inject_app(meta,instance);
+    let scene = allocate(131072);
+    invoke_builder(body,meta,scene,instance,7);
+    initial_window()
+}
+
+private fn scene_operation(op:u64) -> unit needs {native} {
+    if op == UI_MAIN { app_main() };
+    if op == UI_WINDOW_ITEM || op == UI_WINDOW_TITLE {
+        let item = op == UI_WINDOW_ITEM;
+        let content = arg(if item { 3 } else { 6 });
+        let context = arg(if item { 4 } else { 7 });
+        let type = if item { arg(6) } else { word_at(stack_pointer()) };
+        window_group(content,context,type);
+        assign(arg(8),content); assign(sat_add(arg(8),8),context)
+    };
+    if op == UI_COMMANDS { scene_commands(arg(0),arg(1)); copy_inline(arg(8),arg(20),16) };
+    if op == UI_BACKGROUND {
+        app_refresh();
+        assign(arg(8),arg(0)); assign(sat_add(arg(8),8),arg(1))
+    };
+    if op == UI_APP_DELEGATE {
+        assign(arg(8),app_delegate(arg(1))); assign(sat_add(arg(8),8),arg(1))
+    }
+}
+
+private fn extended_framework(op:u64) -> unit needs {native} {
+    if op == UI_SCENE_PHASE_GET {
+        let reading = guest_field("readingEnvironment");
+        if reading != 0 { write_text(reading,"id","scenePhase") };
+        write_byte(arg(8),if ref_flag(guest_field("options"),"background") { 2 } else { 0 })
+    };
+    if op == UI_COLOR_SCHEME_GET {
+        normalize_color_scheme();
+        let reading = guest_field("readingEnvironment");
+        if reading != 0 { write_text(reading,"id","colorScheme") };
+        write_byte(arg(8),if ref_flag(guest_field("options"),"dark") { 1 } else { 0 })
+    };
+    if op == UI_PASSTHROUGH_VIEW { assign(arg(8),word_at(arg(20))) };
+    if op == UI_CHART_VALUE {
+        if arg(8) != 0 { assign(arg(8),0) } else { result_word(0,0) }
+    };
+    if op == UI_WEBPAGE_CONFIG { assign(arg(8),make_object("WebPageConfiguration",new_record())) };
+    if op == UI_WEBPAGE_PREFS_MOD {
+        result_word(0,symbol_address("Attributed.endAccess"));
+        result_word(1,allocate(32))
+    };
+    if op == UI_WEBPAGE_INIT { result_word(0,make_object("WebPage",new_record())) };
+    if op == UI_WEBPAGE_LOADING { result_word(0,0) };
+    if op == UI_WEBPAGE_PROGRESS { write_double(100) };
+    if op == UI_WEBPAGE_TITLE { return_string(literal_ref("")) };
+    if op == UI_WEBPAGE_URL { assign(arg(8),0); write_byte(sat_add(arg(8),8),1) };
+    if op == UI_WEBPAGE_LOAD { assign(arg(8),0) };
+    if op == UI_WEBVIEW_INIT { assign(arg(8),arg(0)) };
+    if op == UI_WEBVIEW_GESTURES { write_byte(arg(8),1) };
+    if op == UI_ON_SUBMIT {
+        let field = last_node();
+        if ref_named(field,"kind","field") || ref_named(field,"kind","secure") || ref_named(field,"kind","search") {
+            let cmd = mapped_number(guest_field("actions"),ref_number(field,"action"));
+            if cmd != 0 {
+                write_number(cmd,"submit",arg(1));
+                write_number(cmd,"submitContext",retained_capture(arg(2)))
+            }
+        };
+        assign(arg(8),word_at(arg(20)))
+    };
+    if op == UI_RESERVED_REGIONS { result_word(0,empty_array()) };
+    if op == UI_RUNTIME_LOG { result_word(0,make_object("OS_os_log",0)) };
+    if op == UI_GESTURE_STATE_INIT { copy_inline(arg(8),arg(0),type_size(arg(1))) };
+    if op == UI_GESTURE_STATE_GET { copy_inline(arg(8),arg(20),type_size(arg(0))) };
+    if op == UI_GESTURE_STATE_PROJ { assign(arg(8),arg(20)) };
+    if op == UI_MAGNIFY_INIT { result_word(0,double_bits(0)) };
+    if op == UI_MAGNIFY_VALUE { write_double(100) };
+    if op == UI_ENV_INIT { assign(arg(8),make_object("EnvironmentValues",new_record())) };
+    if op == UI_TEXT_CONCAT {
+        let left = embedded_text(arg(0));
+        let right = embedded_text(arg(4));
+        let props = new_record();
+        write_ref(props,"text",concat_text(left,right));
+        text_result(make_element("text",props))
+    };
+    if op == UI_ENV_SUBSCRIPT_GET {
+        let meta = arg(0);
+        let witness = arg(2);
+        let reading = guest_field("readingEnvironment");
+        if reading != 0 { write_number(reading,"id",meta) };
+        let getter = app_requirement(word_at(witness),"_$s7SwiftUI14EnvironmentKeyP12defaultValue0F0QzvgZTq");
+        if getter != 0 { env_default(getter,meta,witness,arg(8)) }
+    };
+    if op == UI_SHARE_PREVIEW { assign(arg(8),0) };
+    if op == UI_SHARE_LINK_PREVIEW { assign(arg(8),0) }
+}
+
+fn apply_framework(op:u64) -> unit needs {native} {
+    if op <= UI_PREF_BIND { preference(op) } else {
+        if op == UI_DESTINATION || op == UI_STACK_PATH || op == UI_STACK_ROOT || op == UI_SHEET_ITEM || op == UI_SHEET_BOOL { present_view(op) };
+        if op == UI_BIND_MEMBER { bind_member() };
+        if op == UI_GET_STATE || op == UI_PROJECT_STATE || op == UI_SET_STATE || op == UI_NEW_STATE { state_operation(op) };
+        if op == UI_FOCUS { result_word(0,0); result_word(1,allocate(16)); result_word(2,0) };
+        if op == UI_GEOMETRY_SIZE || op == UI_GEOMETRY_INSETS { scene_geometry(op == UI_GEOMETRY_INSETS) };
+        if op >= UI_DISAPPEAR && op <= UI_TASK { modifier_operation(op) };
+        if op == UI_PRIORITY_USER { write_byte(arg(8),25) };
+        if op == UI_PRIORITY_RAW { result_word(0,byte_at(arg(20))) };
+        if op == UI_DESCRIBE_WORD { describe_word(arg(20)) };
+        if op == UI_ANY_TRANSITION { result_word(0,make_object("AnyTransition",0)) };
+        if op == UI_ANY_STYLE { result_word(0,make_object("AnyShapeStyle",0)) };
+        if op == UI_ANIMATION_SPRING { result_word(0,animation_value(false)) };
+        if op >= UI_WINDOW_ITEM && op <= UI_WINDOW_TITLE { scene_operation(op) };
+        if op >= UI_SCENE_PHASE_GET { extended_framework(op) }
+    }
+}

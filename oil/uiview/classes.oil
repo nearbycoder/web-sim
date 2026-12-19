@@ -1,0 +1,168 @@
+// UIKit and SwiftUI-hosted Objective-C classes use one per-guest class map.
+// The host retains object/string identities and the CPU's full register set.
+extern fn fail(message:bytes) -> unit needs { native };
+extern fn fail_ref(message:u64) -> unit needs { native };
+extern fn reg(index:u64) -> u64 needs { native };
+extern fn result(word:u64) -> unit needs { native };
+extern fn load_word(address:u64) -> u64 needs { native };
+extern fn load_u32(address:u64) -> u64 needs { native };
+extern fn system_object(cls:u64) -> u64 needs { native };
+extern fn shared(name:bytes) -> u64 needs { native };
+
+fn failure(message:bytes) -> unit needs { native } { fail(message) }
+fn reply(word:u64) -> unit needs { native } { result(word) }
+fn ptr(address:u64) -> u64 needs { native } { load_word(address) }
+fn word32(address:u64) -> u64 needs { native } { load_u32(address) }
+fn known(obj:u64) -> bool needs { native } { record_of(obj)!=0 }
+fn make(name:bytes) -> u64 needs { native } { new_object(name,0) }
+fn property(obj:u64) -> u64 needs { native } { get_ref(record_of(obj),"value") }
+
+fn save(index:u64,value:u64) -> unit needs { native } { let ignored=put_cell(index,value); }
+fn check(ok:bool,message:bytes) -> unit needs { native } {
+    if !ok { failure(message) }
+}
+
+// class_t.data is a tagged pointer to the unregistered class_ro_t.
+export fn class_info(cls:u64) -> u64 needs { native } {
+    let data = ptr(sat_add(cls,32));
+    let ro = sat_sub(data,data%8);
+    check(ro!=0,"Missing Objective-C class metadata");
+    let info=new_record();
+    set_ref(info,"name",c_string(ptr(sat_add(ro,24))));
+    set_number(info,"size",word32(sat_add(ro,8)));
+    set_number(info,"parent",ptr(sat_add(cls,8)));
+    set_ref(info,"methods",new_map());
+    info
+}
+
+fn literal(p:u64) -> unit needs { native } {
+    if p!=0 && !known(p) {
+        let strings=section("__cfstring");
+        let base=number(strings,"addr");
+        let relative=sat_sub(p,base);
+        if base!=0 && p>=base && relative%32==0 && sat_add(relative,32)<=number(strings,"size") {
+            let count=ptr(sat_add(p,24));
+            check(count<=1048576,"Oversized Objective-C string");
+            load_literal(p,ptr(sat_add(p,16)),count,(word32(sat_add(p,8)) & 16)!=0)
+        }
+    }
+}
+
+// A single inheritance walk covers normal sends, sends to super, meta-class
+// methods, responder actions and base-class discovery for new instances.
+fn lookup(cls:u64,selector:bytes) -> u64 needs { native } {
+    let base=len(selector)==0;
+    save(0,cls);
+    for i in range(65) {
+        let current=cell(0);
+        if current==0 || !has_class(current) { break };
+        check(i<64,"Invalid Objective-C class hierarchy");
+        if !base && method_record(current,selector)!=0 { break };
+        save(0,parent(current))
+    };
+    if base || has_class(cell(0)) { cell(0) } else { 0 }
+}
+fn receiver_class(obj:u64) -> u64 needs { native } {
+    let cls=field(obj,"cls");
+    if cls==0 && has_class(obj) { ptr(obj) } else { cls }
+}
+fn invoke(receiver:u64,selector:bytes,n:u64,a:u64,b:u64) -> bool needs { native } {
+    let owner=lookup(receiver_class(receiver),selector);
+    if owner!=0 { let ignored=enter(owner,receiver,selector,n,a,b); };
+    owner!=0
+}
+fn allocate(cls:u64,init:bool) -> u64 needs { native } {
+    if !has_class(cls) { system_object(cls) } else {
+        // App ivars start immediately after isa. A synthetic Swift retain
+        // count here would overwrite the first ivar.
+        let bytes=size(cls);
+        let obj=guest_object(cls,lookup(parent(cls),""),if bytes<8 { 8 } else { bytes });
+        let owner=if init { lookup(cls,"init") } else { 0 };
+        if owner==0 { obj } else { enter(owner,obj,"init",0,0,0) }
+    }
+}
+
+fn method(obj:u64,selector:bytes,superclass:bool) -> bool needs { native } {
+    let cls=if superclass { ptr(sat_add(ptr(sat_add(reg(0),8)),8)) } else { receiver_class(obj) };
+    let owner=lookup(cls,selector);
+    if owner!=0 {
+        // Tail-dispatch. This must leave the stack, vectors, x8 and all
+        // other ABI arguments untouched.
+        let entry=method_record(owner,selector);
+        register(0,obj);
+        set_number(runtime_state(),"continuation",number(entry,"imp"))
+    } else {
+        literal(obj);
+        literal(reg(2));
+        literal(reg(3))
+    };
+    owner!=0
+}
+
+fn view(controller:u64) -> u64 needs { native } {
+    if !flag(controller,"loaded") {
+        set_flag(controller,"loaded",true);
+        if field(controller,"view")==0 { let called=invoke(controller,"loadView",0,0,0); };
+        if field(controller,"view")==0 { store(controller,"view",make("UIView")) };
+        new_view_frame(field(controller,"view"));
+        let called=invoke(controller,"viewDidLoad",0,0,0);
+    };
+    field(controller,"view")
+}
+
+export fn refresh() -> unit needs { native } {
+    let window=view_window();
+    let controller=field(window,"controller");
+    check(controller!=0,"No supported UIKit window and root view controller were presented");
+    let first=number(kit(),"controller")!=controller;
+    set_number(kit(),"controller",controller);
+    new_view_frame(window);
+    let root=view(controller);
+    new_view_frame(root);
+    if first { let called=invoke(controller,"viewWillAppear:",1,0,0); };
+    let will=invoke(controller,"viewWillLayoutSubviews",0,0,0);
+    let layout=invoke(root,"layoutSubviews",0,0,0);
+    let did=invoke(controller,"viewDidLayoutSubviews",0,0,0);
+    if first { let called=invoke(controller,"viewDidAppear:",1,0,0); };
+    collect(controller,root)
+}
+
+fn main_window() -> unit needs { native } {
+    let principal=reg(2);
+    let delegate_name=reg(3);
+    literal(principal);
+    literal(delegate_name);
+    begin_app();
+    let list=section("__objc_classlist");
+    let base=number(list,"addr");
+    let n=number(list,"size");
+    check(base!=0 && n%8==0 && n<=131072,"Unsupported Objective-C class list");
+    for i in range(n/8) {
+        let cls=ptr(sat_add(base,wrap_mul(i,8)));
+        let mark=scope_mark();
+        let meta=ptr(cls);
+        let classes=class_map();
+        let info=class_info(cls);
+        map_set(classes,numeric_ref(cls),info);
+        map_set(classes,numeric_ref(meta),class_info(meta));
+        map_set(get_ref(kit(),"named"),get_ref(info,"name"),numeric_ref(cls));
+        scope_release(mark)
+    };
+    let cls=named_class(delegate_name);
+    check(cls!=0,"UIApplicationMain needs a programmatic application delegate");
+    app_event(cls,true);
+    let type=named_class(principal);
+    let app=if type!=0 { allocate(type,true) } else { shared("UIApplication") };
+    map_set(get_ref(runtime_state(),"shared"),text("UIApplication"),numeric_ref(app));
+    let delegate=allocate(cls,true);
+    install_app(cls,app,delegate);
+    let early=invoke(delegate,"application:willFinishLaunchingWithOptions:",2,app,0);
+    if !invoke(delegate,"application:didFinishLaunchingWithOptions:",2,app,0) {
+        let legacy=invoke(delegate,"applicationDidFinishLaunching:",1,app,0);
+    };
+    app_event(cls,false);
+    refresh();
+    let active=invoke(delegate,"applicationDidBecomeActive:",1,app,0);
+    reply(0)
+}
+

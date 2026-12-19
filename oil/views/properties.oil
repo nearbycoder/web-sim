@@ -1,0 +1,202 @@
+// SwiftUI DynamicProperty storage. A lazy initializer publishes its output
+// address before it enters the guest, so a nested read cannot run it twice.
+extern fn view_fields(index:u64) -> u64 needs {native};
+extern fn select_property(index:u64) -> u64 needs {native};
+extern fn environment_scalar(offset:u64,spelling:bytes) -> u64 needs {native};
+extern fn inject_special(address:u64) -> bool needs {native};
+
+fn property_container(index:u64) -> u64 needs {native} {
+    let hit = as_number(map_get(guest_field("metadata"),get_ref(get_ref(scope_ref(),"ref"),"key")));
+    if hit != 0 { hit } else { field_metadata(index) }
+}
+
+fn normalize_color_scheme() -> unit needs {native} {
+    let g = runtime_state();
+    if !truth(g,"_csNorm") {
+        let sym = as_number(map_get(guest_field("symbols"),text("_$s7SwiftUI11ColorSchemeO4darkyA2CmFWC")));
+        if sym != 0 {
+            set_bool(g,"_csNorm",true);
+            if load_u32(sym) == 0 { put_offset(sym,1) }
+        }
+    }
+}
+fn floor_field(obj:u64,key:bytes,fallback:u64) -> u64 needs {native} {
+    if !present(obj,key) { fallback } else {
+        let v = i64_trunc_sat_f64_bits(real_bits(get_ref(obj,key)));
+        if v < 0 { 0 } else { v }
+    }
+}
+fn environment_builtin(i:u64) -> u64 needs {native} {
+    let name = get_ref(ref_item(get_ref(get_ref(scope_ref(),"ref"),"parts"),1),"name");
+    if text_matches(name,"DismissAction") { sat_add(1,sheet_depth()) }
+    else { if text_matches(name,"ScenePhase") { 1 }
+    else { if text_matches(name,"ColorScheme") {
+        normalize_color_scheme();
+        if truth(guest_field("options"),"dark") { 2 } else { 1 }
+    } else { if text_matches(name,"UserInterfaceSizeClass") {
+        let field = lowercase(get_ref(ref_item(get_ref(scope_ref(),"fields"),i),"name"));
+        let vertical = text_index(field,"height",0) < ref_length(field) ||
+            text_index(field,"vertical",0) < ref_length(field);
+        let disp = get_ref(guest_field("options"),"display");
+        let regular = if vertical { floor_field(disp,"height",852) >= 500 }
+            else { floor_field(disp,"width",393) >= 600 };
+        if regular { 2 } else { 1 }
+    } else { 0 } } } }
+}
+fn environment_object() -> u64 needs {native} {
+    let id = number(ref_item(get_ref(get_ref(scope_ref(),"ref"),"parts"),1),"ref");
+    as_number(mapped_number(guest_field("environment"),id))
+}
+fn missing_state(id:u64) -> unit needs {native} {
+    fail_ref(concat_text(text("Missing LazyState storage "),pointer_text(id)))
+}
+fn bad_environment_offset() -> unit needs {native} {
+    let name = get_ref(get_ref(get_ref(scope_ref(),"item"),"type"),"name");
+    fail_ref(concat_text(text("Invalid environment offset for "),name))
+}
+
+fn state_location(address:u64,meta:u64) -> u64 needs {native} {
+    let offset = if metadata_matches(meta,"LazyState") { word32_at(sat_add(meta,20)) } else { 24 };
+    let slot = sat_add(address,offset);
+    let id = word_at(slot);
+    if id == 0 {
+        // A non-closure-backed property stores its value at offset zero.
+        let fresh = allocate(16);
+        stored_property(fresh,meta,address);
+        assign(slot,fresh);
+        fresh
+    } else {
+        if !has_state(id) { missing_state(id) };
+        if state_value(id) == 0 {
+            let size = type_size(state_type(id));
+            initialize_property(id,allocate(larger(32,size)))
+        };
+        id
+    }
+}
+
+private fn inject_state(i:u64,p:u64,offset:u64,previous:u64,reuse:bool,binding:u64) -> unit needs {native} {
+    let container = property_container(i);
+    let delta = word32_at(sat_add(container,20));
+    let location = sat_add(p,delta);
+    if previous != 0 {
+        let old = word_at(sat_add(previous,sat_add(offset,delta)));
+        if (reuse || old == binding) && has_state(old) { assign(location,old) }
+    };
+    let current = word_at(location);
+    let id = if current == 0 { state_location(p,container) } else { current };
+    if has_state(id) { state_owner_view(id) }
+}
+
+private fn inject_environment(i:u64,p:u64,offset:u64,meta:u64) -> unit needs {native} {
+    if !inject_special(p) {
+        let builtin = environment_builtin(i);
+        if builtin != 0 {
+            assign(p,sat_sub(builtin,1)); assign(sat_add(p,8),0);
+            write_byte(sat_add(p,15),1)
+        } else {
+            let instance = environment_object();
+            if instance != 0 {
+                if sat_add(offset,9) > type_size(meta) { bad_environment_offset() };
+                assign(p,instance); write_byte(sat_add(p,8),1)
+            }
+        }
+    }
+}
+
+// Each reflected field has a 32-bit offset in its declaring metadata.
+// Reuse an old state location only for a mounted route, an active sheet,
+// or the binding still controlling a sheet during a display transition.
+export fn inject_fields(meta:u64,value:u64,vector:u64,count:u64,previous:u64,reuse:bool,binding:u64) -> unit needs {native} {
+    for i in range(count) {
+        let kind = select_property(i);
+        if kind == 0 { continue };
+        let offset = word32_at(sat_add(vector,wrap_mul(i,4)));
+        let p = sat_add(value,offset);
+        if kind == 1 { inject_state(i,p,offset,previous,reuse,binding) }
+        else { if kind == 2 || kind == 3 {
+            let scalar = if kind == 2 { environment_scalar(offset,"Sb") } else { environment_scalar(offset,"[CGFloat]") };
+            assign(p,scalar); write_byte(sat_add(p,8),1)
+        } else { inject_environment(i,p,offset,meta) } }
+    }
+}
+
+// State stored outside its original view can still be traced to a reflected
+// LazyState. A wide payload moves the location past the usual 24-byte slot.
+fn owns_state(index:u64,id:u64) -> bool needs {native} {
+    let vector = view_fields(index);
+    let fields = child_ref(scope_ref(),"fields");
+    let value = view_field(index,0);
+    fold i in range(ref_length(fields)) with found = false {
+        if found || select_property(i) != 1 { found } else {
+            let offset = word32_at(sat_add(vector,wrap_mul(i,4)));
+            let slot = word32_at(sat_add(property_container(i),20));
+            word_at(sat_add(sat_add(value,offset),slot)) == id
+        }
+    }
+}
+
+extern fn synthesized_type(name:u64,size:u64) -> u64 needs {native};
+extern fn initialize_state(state:u64,address:u64) -> unit needs {native};
+extern fn starts_with(text:u64,prefix:bytes) -> bool needs {native};
+
+fn report_state(meta:u64) -> unit needs {native} {
+    let data = new_record();
+    set_ref(data,"type",type_name(meta));
+    info("state.init",data)
+}
+
+fn has_state(id:u64) -> bool needs {native} { has_number(guest_field("states"),id) }
+fn state_at(id:u64) -> u64 needs {native} { mapped_number(guest_field("states"),id) }
+fn state_value(id:u64) -> u64 needs {native} { ref_number(state_at(id),"value") }
+fn state_type(id:u64) -> u64 needs {native} { ref_number(state_at(id),"type") }
+// The first view has index zero. Reserve zero for an unresolved owner.
+fn state_owner_slot(id:u64) -> u64 needs {native} {
+    let state = state_at(id);
+    if present(state,"view") { sat_add(ref_number(state,"view"),1) } else { 0 }
+}
+
+fn new_state(id:u64,initializer:u64,type:u64) -> unit needs {native} {
+    let state = new_record();
+    write_number(state,"init",initializer);
+    write_ref(state,"context",register_ref(1));
+    write_number(state,"type",type);
+    store_number(guest_field("states"),id,state)
+}
+private fn initialize_property(id:u64,address:u64) -> unit needs {native} {
+    let state = state_at(id);
+    write_number(state,"value",address);
+    initialize_state(state,address);
+    write_number(state,"id",id);
+    report_state(ref_number(state,"type"))
+}
+
+// LazyState stores a concrete parameter when available. Older metadata
+// carries only a mangled name with the payload inside its generic wrapper.
+private fn stored_type(entry:u64) -> u64 needs {native} {
+    let parameter = ref_number(entry,"parameter");
+    if parameter != 0 { parameter } else {
+        let key = child_ref(child_ref(entry,"typeref"),"key");
+        let prefix = "[LazyState]y";
+        let start = if key != 0 && starts_with(key,prefix) { len(prefix) } else { 0 };
+        let end = sat_sub(ref_length(key),1);
+        let name = if end > start { substring(key,start,end) } else { literal_ref("SSSg") };
+        let found = mapped_ref(guest_field("metadata"),name);
+        if truthy(found) { number_value(found) } else { synthesized_type(name,if text_matches(name,"Sb") { 1 } else { 16 }) }
+    }
+}
+private fn stored_property(id:u64,meta:u64,value:u64) -> unit needs {native} {
+    let state = new_record();
+    write_number(state,"id",id);
+    write_number(state,"type",stored_type(metadata_record(meta)));
+    write_number(state,"value",value);
+    store_number(guest_field("states"),id,state)
+}
+fn view_field(index:u64,field:u64) -> u64 needs {native} {
+    let view = view_at(index);
+    ref_number(if view != 0 { view } else { guest_field("building") },if field == 0 { "value" } else { "meta" })
+}
+fn building_view() -> bool needs {native} { ref_flag(runtime_ref(),"building") }
+fn state_owner_view(id:u64) -> unit needs {native} {
+    write_ref(state_at(id),"view",guest_field("activeView"))
+}

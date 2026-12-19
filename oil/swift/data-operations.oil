@@ -1,0 +1,161 @@
+// Swift Data operands stay in the active guest. A small value lives in one
+// of three 16-byte scratch pairs (364..369), an indirect value has an ARM64
+// address, and a span with neither source represents zero-filled bytes.
+record DataSpan(address:u64,inline_at:u64,length:u64);
+const DATA_LIMIT:u64 = 16777216;
+const DATA_OLD:u64 = 364;
+const DATA_NEW:u64 = 366;
+const DATA_EXTRA:u64 = 368;
+fn data_storage_object(existing:u64) -> u64 needs {native} {
+    if existing==0 { object_record("__DataStorage",0) } else {
+        let record=new_record();
+        set_text(record,"name","__DataStorage");
+        map_set(guest_state("objects"),numeric_ref(existing),record);
+        existing
+    }
+}
+extern fn mapped_bytes(address:u64,length:u64) -> bool needs {native};
+extern fn copy_bytes(dest:u64,source:u64,length:u64) -> unit needs {native};
+
+fn data_save(slot:u64,word:u64) -> unit needs {native} { let written=put_cell(slot,word); }
+fn data_span(code:u64,slot:u64) -> DataSpan needs {native} {
+    if code==16 {
+        let address=cell(362);
+        let length=cell(363);
+        if length>0 && !mapped_bytes(address,length) { coding_fault("Invalid guest read for Data storage") };
+        DataSpan(address,0,length)
+    } else {
+        if code==0 || code>15 { coding_fault("Unsupported Foundation.Data storage") };
+        data_save(slot,cell(360));
+        data_save(sat_add(slot,1),cell(361));
+        DataSpan(0,wrap_mul(slot,8),sat_sub(code,1))
+    }
+}
+fn data_operand(a:u64,b:u64,slot:u64) -> DataSpan needs {native} {
+    data_span(unpack_data(a,b),slot)
+}
+fn check_data_length(n:u64) -> unit needs {native} {
+    if n>DATA_LIMIT { coding_fault("Foundation.Data exceeds the transfer limit") }
+}
+fn data_allocation(n:u64,capacity:u64,origin:u64) -> DataSpan needs {native} {
+    if n>capacity { coding_fault("Invalid Data storage capacity") };
+    check_data_length(capacity);
+    if sat_add(origin,n)>4294967295 { coding_fault("Invalid Data bounds") };
+    if n<=14 && origin==0 {
+        data_save(DATA_NEW,0);
+        data_save(DATA_NEW+1,wrap_mul(n,281474976710656));
+        DataSpan(0,DATA_NEW*8,n)
+    } else {
+        let p=reserve_bytes(if capacity==0 { 1 } else { capacity });
+        DataSpan(p,0,n)
+    }
+}
+// The host has bytes from a codec, file or network response. Prepare their
+// destination using the same checked representation as a guest mutation.
+export fn prepare_data_storage(n:u64,capacity:u64) -> u64 needs {native} {
+    let span=data_allocation(n,capacity,0);
+    if span.inline_at!=0 { coding_fault("Expected indirect Data payload") };
+    pack_storage(data_storage_object(0),span.address,capacity,n);
+    span.address
+}
+fn data_transfer(dest:DataSpan,offset:u64,source:DataSpan,start:u64,count:u64) -> unit needs {native} {
+    if count>0 && (source.address!=0 || source.inline_at!=0) {
+        if sat_add(offset,count)>dest.length || sat_add(start,count)>source.length {
+            coding_fault("Invalid Data copy bounds")
+        };
+        if dest.inline_at!=0 {
+            let out=sat_add(dest.inline_at,offset);
+            if source.inline_at!=0 {
+                let copied=packed_copy(out,sat_add(source.inline_at,start),count);
+            } else { read_buffer(out,sat_add(source.address,start),count) }
+        } else {
+            let out=sat_add(dest.address,offset);
+            if source.inline_at!=0 { write_buffer(out,sat_add(source.inline_at,start),count) }
+            else { copy_bytes(out,sat_add(source.address,start),count) }
+        }
+    }
+}
+fn publish_data(dest:u64,span:DataSpan,capacity:u64,origin:u64) -> unit needs {native} {
+    if span.inline_at==0 {
+        let object=data_storage_object(0);
+        pack_storage(object,span.address,capacity,span.length);
+        if origin!=0 {
+            store_pointer(sat_add(object,40),origin);
+            data_save(360,wrap_add(origin,wrap_mul(sat_add(origin,span.length),4294967296)))
+        }
+    };
+    let slot=if span.inline_at==0 { 360 } else { DATA_NEW };
+    let a=cell(slot);
+    let b=cell(sat_add(slot,1));
+    if dest==0 { set(0,a); set(1,b) }
+    else { store(dest,a); store(sat_add(dest,8),b) }
+}
+fn data_start(first:u64,second:u64) -> u64 {
+    if second/4611686018427387904==1 { first&4294967295 } else { 0 }
+}
+// Splicing writes only the surviving ranges. Even a source contained in the
+// old value stays valid until the final pair of words replaces its owner.
+fn data_splice(dest:u64,old:DataSpan,origin:u64,start:u64,end:u64,extra:DataSpan,grow:bool) -> unit needs {native} {
+    if start<origin || end<start || end>sat_add(origin,old.length) { coding_fault("Invalid Data replacement") };
+    let head=sat_sub(start,origin);
+    let tail=sat_sub(sat_add(origin,old.length),end);
+    let n=sat_add(sat_add(head,extra.length),tail);
+    let capacity=if grow { data_capacity(old.length,n) } else { n };
+    let out=data_allocation(n,capacity,origin);
+    data_transfer(out,0,old,0,head);
+    data_transfer(out,head,extra,0,extra.length);
+    data_transfer(out,sat_add(head,extra.length),old,sat_sub(end,origin),tail);
+    publish_data(dest,out,capacity,origin)
+}
+fn data_extension(raw:bool) -> DataSpan needs {native} {
+    let a=read_register(0);
+    let b=read_register(1);
+    if raw {
+        if b<a { coding_fault("Invalid Data append range") };
+        let count=sat_sub(b,a);
+        if count!=0 && !mapped_bytes(a,count) { coding_fault("Invalid guest read for Data append") };
+        DataSpan(a,0,count)
+    } else { data_operand(a,b,DATA_EXTRA) }
+}
+fn mutate_data(replace:bool,raw:bool) -> unit needs {native} {
+    let dest=read_register(20);
+    let a=load_word(dest);
+    let b=load_word(sat_add(dest,8));
+    let old=data_operand(a,b,DATA_OLD);
+    let origin=data_start(a,b);
+    if replace {
+        let p=read_register(2);
+        let n=read_register(3);
+        if n>DATA_LIMIT || p!=0 && n!=0 && !mapped_bytes(p,n) { coding_fault("Invalid Data replacement") };
+        data_splice(dest,old,origin,read_register(0),read_register(1),DataSpan(p,0,n),false)
+    } else {
+        let extra=data_extension(raw);
+        let end=sat_add(origin,old.length);
+        check_data_length(sat_add(old.length,extra.length));
+        if extra.length!=0 {
+            let at=append_address(a,b,extra.length);
+            if at!=0 && sat_add(end,extra.length)<=4294967295 {
+                let bounds=cell(360);
+                let length_field=cell(362);
+                let total=cell(363);
+                data_transfer(DataSpan(at,0,extra.length),0,extra,0,extra.length);
+                store_pointer(length_field,total);
+                store(dest,bounds)
+            } else { data_splice(dest,old,origin,end,end,extra,true) }
+        }
+    }
+}
+fn selected_data(slice:bool) -> unit needs {native} {
+    let code=data_range(read_register(2),read_register(3),read_register(0),read_register(1),slice);
+    if code==0 { coding_fault(if slice { "Data slice out of range" } else { "Data range out of bounds" }) };
+    if code==17 {
+        if cell(363)>0 && !mapped_bytes(cell(362),cell(363)) { coding_fault("Invalid guest read for Data slice") };
+        set(0,cell(360));set(1,cell(361))
+    }
+    else {
+        let span=data_span(code,DATA_OLD);
+        let out=data_allocation(span.length,span.length,0);
+        data_transfer(out,0,span,0,span.length);
+        publish_data(0,out,span.length,0)
+    }
+}

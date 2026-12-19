@@ -1,0 +1,127 @@
+export fn target_pages() -> u64 { PAGES }
+export fn candidates() -> u64 { CANDIDATES }
+export fn split_count() -> u64 needs {native} { cell(SPLITS) }
+export fn split_start(i:u64) -> u64 needs {native} {
+    wrap_add(cell(TEXT),cell(sat_add(TABLE,i))/WIDE*4)
+}
+export fn split_limit(i:u64) -> u64 needs {native} {
+    address_of(cell(sat_add(TABLE,i)))
+}
+export fn split_is_back(i:u64) -> bool needs {native} {
+    (cell(sat_add(TABLE,i)) & BACK) != 0
+}
+export fn branch_count() -> u64 needs {native} { cell(BRANCHES) }
+export fn branch_pair(i:u64) -> u64 needs {native} {
+    cell(sat_add(sat_add(TABLE,cell(SPLITS)),i))
+}
+export fn branch_source(i:u64) -> u64 needs {native} {
+    wrap_add(cell(TEXT),(cell(sat_add(sat_add(TABLE,cell(SPLITS)),i))/WIDE)*4)
+}
+private fn table_end() -> u64 needs {native} {
+    sat_add(sat_add(TABLE,cell(SPLITS)),cell(BRANCHES))
+}
+export fn index_text(address:u64) -> unit needs {native} {
+    if cell(SPLITS) != 0 {
+        for i in range(65536) { save(PAGES+i,0); save(LOOKUP+i,0) }
+    };
+    save(TEXT,address);
+    save(SPLITS,0);
+    save(BRANCHES,0)
+}
+private fn mark(key:u64, bits:u64) -> unit needs {native} {
+    let slot = LOOKUP+(key & 65535);
+    save(slot,cell(slot) | bits)
+}
+export fn add_split(start:u64, end:u64, previous:u64) -> bool needs {native} {
+    let n = cell(SPLITS);
+    if start >= end || end > MAX_WORDS || table_end() >= CAPACITY ||
+        (n != 0 && (cell(sat_add(TABLE-1,n)) & 2147483647) > start) { false }
+    else {
+        // BL imm26 or BLR Xn, with the register field masked out.
+        let back = previous/67108864 == 37 || (previous & 4294966303) == 3594452992;
+        let pair = wrap_mul(start,WIDE) | end | if back { BACK } else { 0 };
+        save(table_end(),pair);
+        save(SPLITS,sat_add(n,1));
+        mark(start,if back { SPLIT_KEY | RETURN_KEY } else { SPLIT_KEY });
+        let first = start/64;
+        let last = sat_sub(end,1)/64;
+        for i in range(sat_add(sat_sub(last,first),1)) {
+            save(PAGES+(wrap_add(first,i) & 65535),1)
+        };
+        true
+    }
+}
+
+// Page and key filters may alias. Only a full key or an exact target
+// interval can install a stop. The search always halves a bounded table.
+private fn predecessor(first:u64, count:u64, word:u64) -> u64 needs {native} {
+    let result = fold i in range(23) with bounds = Bounds(0,count) {
+        if bounds.lo == bounds.hi { bounds } else {
+            let mid = sat_add(bounds.lo,bounds.hi)/2;
+            let key = cell(sat_add(first,mid))/WIDE;
+            if key <= word { Bounds(sat_add(mid,1),bounds.hi) } else { Bounds(bounds.lo,mid) }
+        }
+    };
+    if result.lo == 0 { 0 } else { cell(sat_add(first,sat_sub(result.lo,1))) }
+}
+export fn resolve_branches(count:u64) -> bool needs {native} {
+    if count > 32768 { false } else {
+        for i in range(count & 65535) {
+            let candidate = cell(CANDIDATES+i);
+            let target = candidate & 4294967295;
+            let interval = predecessor(TABLE,cell(SPLITS),target);
+            let end = interval & 2147483647;
+            if target < end {
+                if table_end() >= CAPACITY { break };
+                let key = candidate/WIDE;
+                save(table_end(),wrap_mul(key,WIDE) | end);
+                save(BRANCHES,sat_add(cell(BRANCHES),1));
+                mark(key,DIRECT_KEY)
+            }
+        };
+        table_end() < CAPACITY
+    }
+}
+
+private fn exact(first:u64, count:u64, word:u64) -> u64 needs {native} {
+    let pair = predecessor(first,count,word);
+    if pair/WIDE == word { pair & 4294967295 } else { 0 }
+}
+fn address_of(word:u64) -> u64 needs {native} {
+    if word == 0 { 0 } else { wrap_add(cell(TEXT),(word & 2147483647)*4) }
+}
+fn split_stop(pc:u64) -> u64 needs {native} {
+    let offset = wrap_sub(pc,cell(TEXT));
+    let word = offset/4;
+    if (offset & 3) != 0 || (cell(LOOKUP+(word & 65535)) & SPLIT_KEY) == 0 { 0 }
+    else { address_of(exact(TABLE,cell(SPLITS),word)) }
+}
+
+// The stack grows down from the end of the workspace. A nested framework
+// callback cannot see or pop pending returns belonging to its caller.
+fn return_stop(base:u64) -> u64 needs {native} {
+    let top = cell(TOP);
+    if top == cell(sat_add(base,FLOOR)) { 0 } else { cell(top) }
+}
+fn branch_stop(pc:u64) -> u64 needs {native} {
+    let offset = wrap_sub(pc,cell(TEXT));
+    let word = offset/4;
+    let kind = cell(LOOKUP+(word & 65535));
+    if (kind & (RETURN_KEY | DIRECT_KEY)) == 0 || (offset & 3) != 0 { 0 } else {
+        let call = if (kind & RETURN_KEY) == 0 { 0 } else { exact(TABLE,cell(SPLITS),word) };
+        let back = if (call & BACK) == 0 { 0 } else { address_of(call) };
+        if back != 0 && return_stop(frame()) != back {
+            let top = cell(TOP);
+            if top <= table_end() { save(EXHAUSTED,2) }
+            else {
+                let next = sat_sub(top,1);
+                save(next,back);
+                save(TOP,next)
+            }
+        };
+        let direct = if (kind & DIRECT_KEY) == 0 { 0 } else {
+            address_of(exact(sat_add(TABLE,cell(SPLITS)),cell(BRANCHES),word))
+        };
+        if direct != 0 { direct } else { back }
+    }
+}

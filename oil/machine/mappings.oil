@@ -1,0 +1,70 @@
+// Darwin guest virtual addresses are independent of the Unicorn engine's
+// allocation, JS heap and Oil workspace. Mapping writes are kept at most
+// 512 KiB so the provider never has to copy a whole Mach-O in one call.
+const DYLD:u64 = 6442450944;
+const DYLD_SIZE:u64 = 8388608;
+const HEAP:u64 = 8589934592;
+const HEAP_SIZE:u64 = 67108864;
+const STACK:u64 = 12884901888;
+const STACK_SIZE:u64 = 8388608;
+const MAP_CHUNK:u64 = 524288;
+const HEAP_CHUNK:u64 = 1048576;
+const PAGE:u64 = 4096;
+
+extern fn map_pages(addr:u64,size:u64,flags:u64) -> unit needs {native};
+extern fn map_image(addr:u64,size:u64) -> unit needs {native};
+extern fn protect_pages(addr:u64,size:u64,flags:u64) -> unit needs {native};
+extern fn segment_field(index:u64,key:bytes) -> u64 needs {native};
+extern fn segment_named(index:u64,name:bytes) -> bool needs {native};
+
+export fn start_process(fetch_prot:u64) -> u64 needs {native} {
+    configure(DYLD,DYLD_SIZE,fetch_prot)
+}
+export fn heap_base() -> u64 { HEAP }
+export fn heap_capacity() -> u64 { HEAP_SIZE }
+export fn page_size() -> u64 { PAGE }
+export fn initial_sp() -> u64 { STACK+STACK_SIZE-PAGE }
+
+// The Wasm provider can return dirty anonymous pages from a closed guest.
+export fn map_zero_region(base:u64,size:u64) -> unit needs {native} { map_pages(base,size,3) }
+export fn grow_heap(committed:u64,top:u64) -> u64 needs {native} {
+    let end=wrap_mul(sat_add(top,HEAP_CHUNK-1)/HEAP_CHUNK,HEAP_CHUNK);
+    map_zero_region(committed,sat_sub(end,committed));
+    end
+}
+private fn executable(i:u64) -> bool needs {native} { (segment_field(i,"protection") & 4)!=0 }
+
+export fn install_image(base:u64,size:u64,segments:u64) -> unit needs {native} {
+    map_image(base,size);
+    for i in range(segments) {
+        if !segment_named(i,"__PAGEZERO") && executable(i) {
+            let pages=sat_add(segment_field(i,"size"),PAGE-1)/PAGE;
+            protect_pages(segment_field(i,"addr"),wrap_mul(pages,PAGE),5)
+        }
+    };
+    map_zero_region(DYLD,DYLD_SIZE);
+    map_zero_region(STACK,STACK_SIZE);
+    memory_layout(base,size,HEAP,STACK,STACK_SIZE,PAGE)
+}
+
+// A tagged Swift pointer can begin at any byte. Repeat the last five
+// bytes at a window boundary so every six-byte address is visited once.
+extern fn scan_window(addr:u64,length:u64) -> unit needs {native};
+export fn scan_region(base:u64,size:u64) -> unit needs {native} {
+    let step=65531;
+    let windows=sat_add(sat_sub(size,5),step-1)/step;
+    for i in range(windows) {
+        let offset=wrap_mul(i,step);
+        let left=sat_sub(size,offset);
+        scan_window(sat_add(base,offset),if left<65536 { left } else { 65536 })
+    }
+}
+export fn scan_roots(segments:u64) -> unit needs {native} {
+    scan_region(DYLD,DYLD_SIZE);
+    scan_region(STACK,STACK_SIZE);
+    for i in range(segments) {
+        if !segment_named(i,"__PAGEZERO") && !executable(i) {
+            scan_region(segment_field(i,"addr"),segment_field(i,"size"))
+        }
+    }
+}

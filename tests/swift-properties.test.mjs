@@ -34,6 +34,71 @@ function fixture(t) {
   return guest
 }
 
+test('native tuple, struct and class TypeLayout vectors agree with static field layouts', t => {
+  const g = fixture(t)
+  const out = g.alloc(24), vector = g.alloc(4096 * 8), dest = g.alloc(4096 * 8)
+  const shape = g.frameworkType('GeneratedStruct'), object = g.frameworkType('GeneratedClass')
+  const initializers = ['_swift_initStructMetadata', '_swift_initClassMetadata2']
+  const fields = Array.from({ length: 4096 }, (_, i) => {
+    const p = g.alloc(24), size = (i * 53) % 127, mask = (1 << (i % 5)) - 1
+    const flags = mask | (i % 2 ? 0x010000 : 0x100000) | 0x200000
+    g.put(p, size, 0, flags)
+    return { p, size, mask, flags }
+  })
+  g.put(vector, ...fields.map(({p}) => p))
+  const offsets = (n, words) => Array.from({ length: n }, (_, i) => words ? g.ptr(dest + 8 * i) : g.u32(dest + 4 * i))
+  for (const n of [0, 1, 2, 3, 15, 16, 17, 64, 511, 512, 513, 4096]) {
+    const members = fields.slice(0, n)
+    const { size, offsets: expected, alignment } = oil.layout(members, false)
+    const stride = Math.max(1, Math.ceil(size / alignment) * alignment)
+    const inherited = members.reduce((f, m) => f | (m.flags & 0x110000), 0)
+    const flags = (alignment - 1) | (size > 24 ? 0x20000 : 0)
+    const triple = p => [g.ptr(p), g.ptr(p + 8), g.ptr(p + 16)]
+    const tuple = '_swift_getTupleTypeLayout'
+    g.call(g.symbol(tuple), [out, dest, n, vector])
+    assert.deepEqual(offsets(n, true), expected)
+    assert.deepEqual(triple(out), [size, stride, flags | inherited])
+    if (n === 2 || n === 3) {
+      g.put(out, 0, 0, 0)
+      g.call(g.symbol(tuple + n), [out, ...members.map(({p}) => p)])
+      assert.deepEqual(triple(out), [size, stride, flags | inherited])
+    }
+    g.call(g.symbol(initializers[0]), [shape, 0, n, vector, dest])
+    assert.deepEqual(offsets(n, false), expected)
+    assert.deepEqual(triple(g.ptr(shape - 8) + 64), [size, stride, flags])
+    assert.deepEqual(g.typeAt(shape).layout, expected)
+    g.call(g.symbol(initializers[1]), [object, 0, n, vector, dest])
+    const instance = oil.layout(members, true)
+    assert.deepEqual(offsets(n, true), instance.offsets)
+    assert.deepEqual(g.typeAt(object).layout, instance.offsets)
+    assert.equal(g.u32(object + 48), instance.size)
+    assert.equal(g.u32(object + 52), instance.alignment - 1)
+  }
+})
+
+test('native tuple output can alias the vector and malformed layouts do not publish offsets', t => {
+  const g = fixture(t)
+  const out = g.alloc(24), vector = g.alloc(128), field = g.alloc(24)
+  const tuple = g.symbol('_swift_getTupleTypeLayout')
+  g.put(field, 3, 0, 3)
+  g.put(vector, ...Array(16).fill(field))
+  g.call(tuple, [out, vector, 16, vector])
+  assert.deepEqual(Array.from({ length: 16 }, (_, i) => g.ptr(vector + 8 * i)), Array.from({ length: 16 }, (_, i) => i * 4))
+  g.put(out, 33, 44, 55)
+  g.put(vector, ...Array(16).fill(field))
+  assert.throws(() => g.call(tuple, [out, vector, 4097, vector]), /tuple arity/)
+  assert.throws(() => g.call(tuple, [g.heapEnd - 8, vector, 16, vector]), /tuple output/)
+  g.put(g.heapEnd - 8, 77)
+  assert.throws(() => g.call(tuple, [out, g.heapEnd - 8, 16, vector]), /tuple output/)
+  assert.equal(g.ptr(g.heapEnd - 8), 77)
+  g.put(field, 0x400001, 0, 3)
+  assert.throws(() => g.call(tuple, [out, vector, 16, vector]), /field layout/)
+  g.put(field, 3, 0, 6)
+  assert.throws(() => g.call(tuple, [out, vector, 16, vector]), /field layout/)
+  assert.equal(g.ptr(vector), field)
+  assert.deepEqual([g.ptr(out), g.ptr(out + 8), g.ptr(out + 16)], [33, 44, 55])
+})
+
 test('a localized accessibility label returns the original Text and labels only that value', t => {
   const guest = fixture(t)
   guest.page = {type: 'Body', elements: []}

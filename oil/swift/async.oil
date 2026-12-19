@@ -1,0 +1,167 @@
+// ARM64 async imports. JS owns the objects that root tasks across callbacks.
+// The register conventions, continuations, output copies and suspension
+// decisions stay here, including a child's distinct indirect output buffer.
+const OPEN_CONTINUATION:u64 = 107;
+const TYPE_CONTINUATION:u64 = 108;
+const RESUME_VALUE:u64 = 109;
+const RESUME_ERROR:u64 = 110;
+const AWAIT_CONTINUATION:u64 = 111;
+const BEGIN_LET:u64 = 112;
+const CREATE_TASK:u64 = 113;
+const GET_LET:u64 = 114;
+const GET_TASK:u64 = 115;
+extern fn run_task(task:u64) -> unit needs {native};
+extern fn task_scheduled(address:u64) -> unit needs {native};
+extern fn enter_task(address:u64,out:u64,context:u64,frame:u64) -> unit needs {native};
+extern fn milliseconds(nanos:u64) -> u64 needs {native};
+
+fn jump_async(address:u64) -> unit needs {native} { set_number(runtime_state(),"continuation",address) }
+
+// Keep the waiter and its task linked before handing control back to the
+// scheduler. The saved frame may differ from the checked continuation.
+fn suspend_on(reason:bytes) -> u64 needs {native} {
+    let task = guest_state("currentTask");
+    if task == 0 { coding_fault("Suspension outside a task") };
+    set_text(task,"status","waiting");
+    let waiter = new_record();
+    set_text(waiter,"reason",reason);
+    set_ref(waiter,"task",task);
+    set_number(waiter,"frame",read_register(22));
+    set_number(waiter,"out",read_register(0));
+    append(guest_state("waiters"),waiter);
+    jump_async(number(runtime_state(),"returnAddress"));
+    waiter
+}
+
+export fn suspend_guest(reason:bytes) -> unit needs {native} { let waiter = suspend_on(reason); }
+fn sleep_until(nanos:u64) -> unit needs {native} { set_ref(suspend_on("sleep"),"until",milliseconds(nanos)) }
+fn task_cancelled() -> bool needs {native} { truth(guest_state("currentTask"),"cancelled") }
+fn cancel_task(handle:u64) -> unit needs {native} {
+    let task = find_number(guest_state("tasks"),"handle",handle,false);
+    if task != 0 { set_bool(task,"cancelled",true) }
+}
+
+fn async_import(name:bytes) -> u64 {
+    if equal(name,"_swift_continuation_init") { OPEN_CONTINUATION }
+    else { if equal(name,"_$sScC12continuation8functionScCyxq_GSccyxq_G_SStcfC") { TYPE_CONTINUATION }
+    else { if equal(name,"_$sScC6resume9returningyxn_tF") { RESUME_VALUE }
+    else { if equal(name,"_$sScC6resume8throwingyq_n_tF") { RESUME_ERROR }
+    else { if equal(name,"_swift_continuation_await") { AWAIT_CONTINUATION }
+    else { if equal(name,"_swift_asyncLet_begin") { BEGIN_LET }
+    else { if equal(name,"_swift_task_create") { CREATE_TASK }
+    else { if equal(name,"_swift_asyncLet_get") || equal(name,"_swift_asyncLet_get_throwing") || equal(name,"_swift_asyncLet_finish") { GET_LET }
+    else { if equal(name,"_$sScTss5NeverORs_rlE5valuexvg") { GET_TASK }
+    else { group_import(name) } } } } } } } } }
+}
+
+fn remove_continuation(frame:u64) -> u64 needs {native} {
+    let table = guest_state("continuations");
+    let key = numeric_ref(frame);
+    let error = number(map_get(table,key),"error");
+    let removed = map_delete(table,key);
+    error
+}
+
+private fn checked_continuation(op:u64) -> u64 needs {native} {
+    let frame = if op == RESUME_VALUE || op == RESUME_ERROR { load_pointer(read_register(20)) } else { read_register(0) };
+    let state = by_address("continuations",frame);
+    if op == OPEN_CONTINUATION {
+        let entry = new_record();
+        set_number(entry,"out",load_pointer(sat_add(frame,40)));
+        map_set(guest_state("continuations"),numeric_ref(frame),entry);
+        0
+    } else { if op == TYPE_CONTINUATION {
+        if state != 0 { set_number(state,"type",read_register(3)) };
+        store(read_register(8),frame);
+        0
+    } else { if op == AWAIT_CONTINUATION {
+        if !truth(state,"done") { set_number(suspend_on("continuation"),"frame",frame) }
+        else {
+            let error = remove_continuation(frame);
+            set(22,frame); set(20,error);
+            jump_async(load_pointer(sat_add(frame,8)))
+        };
+        0
+    } else { if state == 0 || truth(state,"done") { 6 } else {
+        let output = number(state,"out");
+        if op == RESUME_VALUE && output != 0 {
+            copy_value(output,read_register(0),type_size(number(state,"type")))
+        };
+        set_number(state,"error",if op == RESUME_ERROR { read_register(0) } else { 0 });
+        set_bool(state,"done",true);
+        0
+    } } } }
+}
+
+export fn launch_task(size:u64,out:u64,has_result:bool,width:u64,return_address:u64) -> unit needs {native} {
+    let frame = reserve_bytes(if size < 32 { 32 } else { size });
+    let result = if !has_result { reserve_bytes(if width < 256 { 256 } else { width }) } else { out };
+    store_pointer(frame,0);
+    store_pointer(sat_add(frame,8),return_address);
+    let task = guest_state("currentTask");
+    set_number(task,"result",result);
+    enter_task(number(task,"address"),result,number(task,"context"),frame)
+}
+
+export fn run_current_task() -> unit needs {native} {
+    let task=guest_state("currentTask");
+    let pc=if present(task,"returnAddress") { number(task,"returnAddress") } else { number(runtime_state(),"returnAddress") };
+    launch_task(number(task,"size"),number(task,"result"),present(task,"result"),number(task,"resultSize"),pc)
+}
+
+private fn create_task(direct:bool) -> unit needs {native} {
+    let handle = if direct { read_register(0) } else { reserve_bytes(96) };
+    let desc = read_register(3);
+    let result = if direct { read_register(5) } else { 0 };
+    let size = load_u32(sat_add(desc,4));
+    let type = read_register(2);
+    let task = new_record();
+    let address = relative(desc,false);
+    set_number(task,"handle",handle);
+    set_number(task,"address",address);
+    set_number(task,"size",size);
+    set_number(task,"context",read_register(4));
+    if direct { set_number(task,"result",result) } else {
+        record_register(task,"flags",0);
+        set_number(task,"resultSize",if map_has(guest_state("typesByAddress"),numeric_ref(type)) { type_size(type) } else { 0 })
+    };
+    append(guest_state("tasks"),task);
+    if !direct {
+        task_scheduled(address);
+        if number(guest_state("taskGroups"),"size") != 0 { attach_child(read_register(1),task) };
+        set(0,handle); set(1,0)
+    }
+}
+
+private fn await_task(direct:bool) -> u64 needs {native} {
+    let caller = read_register(0);
+    let handle = if direct { caller } else { read_register(1) };
+    let resume = if direct { read_register(2) } else { 0 };
+    // An async let can reuse a stack slot. Resolve the newest matching
+    // handle. A standard Task has a stable handle for its entire lifetime.
+    let task = find_number(guest_state("tasks"),"handle",handle,direct);
+    if task == 0 { if direct { 7 } else { 8 } }
+    else {
+        run_task(task);
+        if text_matches(get_ref(task,"status"),"waiting") {
+            let waiter = suspend_on("task");
+            set_ref(waiter,"dependency",task);
+            if direct { set_number(waiter,"resume",resume) }
+            else { set_ref(waiter,"resultSize",get_ref(task,"resultSize")) }
+        } else {
+            if direct { set(20,0); jump_async(resume) } else {
+                let width = number(task,"resultSize");
+                if width != 0 { copy_value(caller,number(task,"result"),width) };
+                jump_async(load_pointer(sat_add(read_register(22),8)));
+                set(21,0)
+            }
+        };
+        0
+    }
+}
+
+fn async_operation(op:u64) -> u64 needs {native} {
+    if op <= AWAIT_CONTINUATION { checked_continuation(op) }
+    else { if op == CREATE_TASK || op == BEGIN_LET { create_task(op == BEGIN_LET); 0 }
+    else { if op >= GROUP_BEGIN { group_operation(op); 0 } else { await_task(op == GET_LET) } } }
+}

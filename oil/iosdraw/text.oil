@@ -1,0 +1,243 @@
+record SpanRange(lo:u64,hi:u64);
+// Each coordinate has already been clamped to a signed 31-bit point.
+// Bias both halves into the nonnegative range for exact integer division.
+// One cell holds (y,x), another holds (style,width). The host keeps the
+// packed cells opaque when it snapshots and restores cached paragraphs.
+private fn span_pair(at:u64,high:i64,low:i64) -> unit needs { native } {
+    let packed = (point(high)+1073741824)*2147483648+point(low)+1073741824;
+    let stored = put_cell_i64(at,packed);
+}
+private fn high(packed:i64) -> i64[-1073741823..=1073741823] {
+    point(packed/2147483648-1073741824)
+}
+private fn low(packed:i64) -> i64[-1073741823..=1073741823] {
+    point(packed%2147483648-1073741824)
+}
+
+private fn text_typeface(px:i64,weight:u64,mono:bool,italic:bool) -> bool needs { native } {
+    let font = format(if italic { "italic %1 %2px %3" } else { "%1 %2px %3" },
+        integer(weight),points_ref(px),
+        text(if mono { "Mono, ui-monospace, SFMono-Regular, Consolas, monospace" } else { "Inter, sans-serif" }));
+    save(TEXT_FONT,font);
+    put(prop(ctx_pen(),"ctx"),"font",font);
+    let spans = cell(TEXT_SPANS);
+    let n = size(spans);
+    if n==0 { false } else {
+        let last = item(spans,sat_sub(n,1));
+        let run = cell(TEXT_RUN);
+        same(prop(last,"font"),font) && same_field(last,run,"color") &&
+            same_field(last,run,"strike") && same_field(last,run,"code")
+    }
+}
+private fn text_token_width(kind:u64,index:u64) -> i64 needs { native } {
+    let mark = ref_mark();
+    let tok = item(item(cell(TEXT_TOKENS),kind),index);
+    let w = if is_text(tok,"\n") { -1 } else {
+        let px = point(ctx_measure(tok));
+        if kind==0 && !truth(invoke0(tok,"trim")) { -2-px } else { px }
+    };
+    ref_free(mark);
+    w
+}
+private fn text_segment(kind:u64,index:u64) -> u64 needs { native } {
+    let tokens = cell(TEXT_TOKENS);
+    let parts = split_token(item(item(tokens,kind),index),kind!=0);
+    replace(tokens,sat_add(kind,1),parts);
+    size(parts)
+}
+private fn text_emit_token(kind:u64,index:u64,merge:bool) -> unit needs { native } {
+    let mark = ref_mark();
+    let tok = item(item(cell(TEXT_TOKENS),kind),index);
+    let spans = cell(TEXT_SPANS);
+    if merge {
+        let last = item(spans,sat_sub(size(spans),1));
+        put(last,"text",concat(prop(last,"text"),tok))
+    } else {
+        let run = cell(TEXT_RUN);
+        let span = object();
+        put(span,"text",tok);
+        put(span,"font",cell(TEXT_FONT));
+        put(span,"color",prop(run,"color"));
+        put(span,"code",prop(run,"code"));
+        put(span,"strike",prop(run,"strike"));
+        append(spans,span)
+    };
+    ref_free(mark)
+}
+
+export fn text_begin(width:i64,base:i64) -> unit needs { native } {
+    let size = point(base);
+    set_point(LINE_SIZE,size);
+    set_point(WRAP_WIDTH,width);
+    set_point(LINE_HEIGHT,(size*142+99999)/100000*1000);
+    set_point(LINE_X,0);
+    set_point(LINE_Y,0);
+    set_point(LINE_MAX,0);
+    save(SPAN_COUNT,0)
+}
+private fn text_newline() -> unit needs { native } {
+    set_point(LINE_X,0);
+    set_point(LINE_Y,metric(LINE_Y)+metric(LINE_HEIGHT))
+}
+private fn text_emit(kind:u64,index:u64,width:i64) -> unit needs { native } {
+    let x = metric(LINE_X);
+    let y = metric(LINE_Y);
+    let w = point(width);
+    let next = x+w;
+    let count = cell(SPAN_COUNT)&1048575;
+    let at = SPAN_BASE+2*count;
+    let merge = count>0 && cell(LAST_STYLE)!=0 && high(cell_i64(at-2))==y;
+    if merge {
+        let previous = cell_i64(at-1);
+        span_pair(at-1,high(previous),low(previous)+w);
+        text_emit_token(kind,index,true)
+    } else {
+        if count<SPAN_LIMIT {
+            span_pair(at,y,x);
+            span_pair(at+1,cell_i64(RUN_FLAGS),w);
+            save(SPAN_COUNT,count+1);
+            save(LAST_STYLE,1);
+            text_emit_token(kind,index,false)
+        }
+    };
+    set_point(LINE_X,next);
+    set_point(LINE_MAX,longer(metric(LINE_MAX),next))
+}
+private fn text_break(width:i64) -> bool needs { native } {
+    let x = metric(LINE_X);
+    let wrap = x>0 && x+point(width)>metric(WRAP_WIDTH);
+    if wrap { text_newline() };
+    wrap
+}
+private fn long_word(index:u64) -> unit needs { native } {
+    let count = text_segment(0,index)&16777215;
+    for i in range(count) {
+        let w = text_token_width(1,i);
+        let next = text_break(w);
+        if w<=metric(WRAP_WIDTH) { text_emit(1,i,w) } else {
+            let n = text_segment(1,i)&16777215;
+            for j in range(n) {
+                let size = text_token_width(2,j);
+                let moved = text_break(size);
+                text_emit(2,j,size)
+            }
+        }
+    }
+}
+
+// Flags describe code, strike, mono face, italic, strong, semi-bold,
+// bold family and medium family. Newline is -1, whitespace is -2-width.
+export fn text_run(bits:u64,explicit_size:i64,count:u64) -> unit needs { native } {
+    let size = metric(LINE_SIZE);
+    let code = flag(bits,1);
+    let px = if explicit_size>0 { point(explicit_size) } else { if code { longer(11000,size-2000) } else { size } };
+    let weight = if flag(bits,16) { 680 } else { if flag(bits,32) { 610 } else {
+        if flag(bits,64) { 680 } else { if flag(bits,128) { 510 } else { 410 } }
+    } };
+    let same_face = text_typeface(px,weight,code || flag(bits,4),flag(bits,8));
+    save(LAST_STYLE,if same_face { 1 } else { 0 });
+    save(RUN_FLAGS,bits&255);
+    for i in range(count&16777215) {
+        let size0 = point(text_token_width(0,i));
+        if size0== -1 { text_newline() } else {
+            let space = size0<0;
+            let w = if space { -size0-2 } else { size0 };
+            if w<=metric(WRAP_WIDTH) {
+                let moved = text_break(w);
+                if !moved || !space { text_emit(0,i,w) }
+            } else { long_word(i) }
+        }
+    }
+}
+
+export fn measure_runs(node:u64,width:i64,base:i64,spans:u64) -> unit needs { native } {
+    let tokens = array();
+    append(tokens,array());
+    append(tokens,array());
+    append(tokens,array());
+    save(TEXT_SPANS,spans);
+    save(TEXT_TOKENS,tokens);
+    let nf = prop(node,"font");
+    let node_size = if nf!=0 { fixed_val(prop(nf,"size")) } else { 0 };
+    text_begin(width,if node_size>0 { node_size } else { base });
+    let node_mono = is_monospace(node);
+    let node_fam = if nf!=0 { prop(nf,"family") } else { 0 };
+    let raw_runs = prop(node,"runs");
+    let runs = if size(raw_runs)>0 { raw_runs } else {
+        let single = array();
+        let entry = object();
+        let nt = prop(node,"text");
+        put(entry,"text",if truth(nt) { nt } else { text("") });
+        append(single,entry);
+        single
+    };
+    for i in range(size(runs)&16777215) {
+        let mark = ref_mark();
+        let run = item(runs,i);
+        save(TEXT_RUN,run);
+        let rf = prop(run,"font");
+        let rfam = if rf!=0 { prop(rf,"family") } else { 0 };
+        let name = if truth(rfam) { rfam } else { if truth(node_fam) { node_fam } else { text("") } };
+        let bits = opt(truth(prop(run,"code")),1) |
+            opt(truth(prop(run,"strike")),2) |
+            opt(node_mono || is_monospace(run),4) |
+            opt(truth(prop(run,"emphasis")),8) |
+            opt(truth(prop(run,"strong")),16) |
+            opt(str_has(name,"SemiBold"),32) |
+            opt(str_has(name,"Bold"),64) |
+            opt(str_has(name,"Medium"),128);
+        let toks = tokenize_run(prop(run,"text"));
+        replace(tokens,0,toks);
+        let rsz = if rf!=0 { fixed_val(prop(rf,"size")) } else { 0 };
+        text_run(bits,rsz,size(toks));
+        ref_free(mark)
+    }
+}
+
+export fn text_width() -> i64 needs { native } { (metric(LINE_MAX)+999)/1000*1000 }
+export fn text_height() -> i64 needs { native } { metric(LINE_Y)+metric(LINE_HEIGHT) }
+export fn text_leading() -> i64 needs { native } { metric(LINE_HEIGHT) }
+export fn text_last() -> i64 needs { native } { metric(LINE_X) }
+export fn text_start() -> u64 { SPAN_BASE }
+export fn text_size() -> u64 needs { native } { (cell(SPAN_COUNT)&1048575)*2 }
+
+// Lines only move down when leading is positive. Seek the first visible
+// span in a long paragraph and stop at the bottom of the display.
+private fn first_visible_span(count:u64,top:i64) -> u64 needs { native } {
+    if count<128 || top<=0 { 0 } else {
+        let found = fold step in range(20) with bounds = SpanRange(0,count) {
+            let lo = bounds.lo&1048575;
+            let hi = bounds.hi&1048575;
+            let mid = (lo+hi)/2;
+            if lo==hi { bounds } else {
+                if high(cell_i64(SPAN_BASE+mid*2))<top { SpanRange(mid+1,hi) } else { SpanRange(lo,mid) }
+            }
+        };
+        found.lo
+    }
+}
+
+export fn text_draw(count:u64,x0:i64,y0:i64,leading:i64,screen_h:i64,ink0:bytes,dark:bool,strikethrough:bool) -> unit needs { native } {
+    let h = point(leading);
+    let bottom = point(screen_h)+h;
+    let length = count&1048575;
+    let n = if length>SPAN_LIMIT { SPAN_LIMIT } else { length };
+    let origin = point(y0)+h/2;
+    let start = if h>0 { first_visible_span(n,-h-origin) } else { 0 };
+    for j in range(sat_sub(n,start)) {
+        let i = sat_add(start,j)&1048575;
+        let at = SPAN_BASE+i*2;
+        let position = cell_i64(at);
+        let y = origin+high(position);
+        if h>0 && y>bottom { break };
+        if y>= -h && y<=bottom {
+            let x = point(x0)+low(position);
+            let w = low(cell_i64(at+1));
+            let flags = (cell(at+1)/2147483648)&255;
+            let code = flag(flags,1);
+            let color = if code { theme(dark,"#82b8ff","#0b5ecf") } else { ink0 };
+            if code { fill(x-2000,y-h*45/100,w+4000,h*9/10,4000,theme(dark,"#232d3b","#eaf1fb")) };
+            show_span(i,x,y,w,color,code && !dark,strikethrough || flag(flags,2))
+        }
+    }
+}

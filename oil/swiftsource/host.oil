@@ -1,0 +1,176 @@
+// Host formatting, token packing, text accent splitting, bundle validation,
+// and WASI write-hook policy for the browser Swift source bridge.
+const NEXT_LABEL:u64=33;
+const LAST_NEW_LABEL:u64=34;
+const SCRATCH_NUM:u64=35;
+const TEXT_LEN:u64=37;
+const TEXT_CELL:u64=40;
+const TEXT_CAP:u64=512;
+
+record HostDec(div:u64,rem:u64,started:bool);
+
+export fn text_offset() -> u64 { TEXT_CELL*8 }
+export fn text_len() -> u64 needs { native } { cell(TEXT_LEN) }
+
+private fn buf_reset() -> unit needs { native } { save(TEXT_LEN,0) }
+private fn buf_byte(byte:u64) -> unit needs { native } {
+    let pos=cell(TEXT_LEN);
+    if pos<TEXT_CAP {
+        let idx=pos&511;
+        let c=sat_add(TEXT_CELL,idx/8);
+        let i=idx&7;
+        let b=byte&255;
+        if i==0 { save(c,b) } else {
+            let scale=if i==1 { 256 } else { if i==2 { 65536 } else { if i==3 { 16777216 } else {
+                if i==4 { 4294967296 } else { if i==5 { 1099511627776 } else {
+                    if i==6 { 281474976710656 } else { 72057594037927936 }
+                }}
+            }}};
+            save(c,cell(c)|(b*scale))
+        };
+        save(TEXT_LEN,sat_add(pos,1))
+    }
+}
+private fn buf_str(text:bytes) -> unit needs { native } {
+    for i in range(len(text)) { buf_byte(byte_or(text,i,0)) }
+}
+private fn hex_digit(n:u64) -> u64 {
+    let nib=n&15;
+    if nib<10 { 48+nib } else { 87+nib }
+}
+private fn buf_uint(n:u64) -> unit needs { native } {
+    let done=fold step in range(20) with st=HostDec(10000000000000000000,n,false) {
+        let d=if st.div==0 { 0 } else { st.rem/st.div };
+        let show=st.started || d!=0 || st.div==1;
+        if show { buf_byte(48+(d&15)) };
+        HostDec(st.div/10,if st.div==0 { 0 } else { st.rem%st.div },show)
+    };
+}
+private fn buf_milli(n:u64) -> unit needs { native } {
+    buf_uint(n/1000);
+    let f=n%1000;
+    if f!=0 {
+        buf_byte(46);
+        buf_byte(48+(f/100));
+        let r=f%100;
+        if r!=0 {
+            buf_byte(48+(r/10));
+            let last=r%10;
+            if last!=0 { buf_byte(48+last) }
+        }
+    }
+}
+private fn buf_signed_milli(n:i64) -> unit needs { native } {
+    if n<0 { buf_byte(45) };
+    seti(SCRATCH_NUM,abs_length(n));
+    buf_milli(cell(SCRATCH_NUM))
+}
+
+export fn color_css(n:u64) -> u64 needs { native } {
+    let v=n&4294967295;
+    buf_reset();
+    buf_byte(35);
+    buf_byte(hex_digit(v/268435456));
+    buf_byte(hex_digit(v/16777216));
+    buf_byte(hex_digit(v/1048576));
+    buf_byte(hex_digit(v/65536));
+    buf_byte(hex_digit(v/4096));
+    buf_byte(hex_digit(v/256));
+    buf_byte(hex_digit(v/16));
+    buf_byte(hex_digit(v));
+    cell(TEXT_LEN)
+}
+export fn font_css(size:i64,weight:u64,design:u64) -> u64 needs { native } {
+    buf_reset();
+    if design==2 { buf_str("italic ") };
+    buf_uint(weight);
+    buf_byte(32);
+    buf_signed_milli(size);
+    buf_str(if design==1 { "px Nunito, sans-serif" } else { "px Inter, sans-serif" });
+    cell(TEXT_LEN)
+}
+export fn tracking_css(tracking:i64) -> u64 needs { native } {
+    buf_reset();
+    buf_signed_milli(tracking);
+    buf_str("px");
+    cell(TEXT_LEN)
+}
+export fn grayscale_css(gray:i64) -> u64 needs { native } {
+    buf_reset();
+    buf_str("grayscale(");
+    buf_signed_milli(gray);
+    buf_byte(41);
+    cell(TEXT_LEN)
+}
+export fn icon_stroke(weight:i64) -> i64 { point(1000+point(weight)*1000/600) }
+
+export fn pack_tokens(existing:u64,chars:u64,count:u64,multiline:bool) -> u64 needs { native } {
+    save(LAST_NEW_LABEL,0);
+    let n=count&1048575;
+    if chars>4096 || cell(NEXT_LABEL)>=4294967295 { n } else {
+        let key=if existing!=0 { existing } else {
+            let next=wrap_add(cell(NEXT_LABEL),1);
+            save(NEXT_LABEL,next);
+            save(LAST_NEW_LABEL,next);
+            next
+        };
+        (key&4294967295)*2097152+(if multiline { 0 } else { 1048576 })+n
+    }
+}
+export fn new_label() -> u64 needs { native } { cell(LAST_NEW_LABEL) }
+
+export fn text_split(w:i64,split:i64,offset:i64,length:i64,accent:i64) -> i64 {
+    if length<=0 || w<=0 { -2 } else {
+        let change=point(split)-point(offset);
+        if accent<0 || change>=length { 0 } else {
+            if change<=0 { -1 } else { change }
+        }
+    }
+}
+
+export fn wasi_write_hooks() -> bytes {
+    "fd_write,fd_pwrite,fd_filestat_set_size,path_create_directory,path_unlink_file,path_remove_directory,path_rename"
+}
+export fn wasi_marks_dirty(status:i64,fd:i64) -> bool { status==0 && fd>2 }
+
+private fn is_slug_byte(b:u64) -> bool {
+    (b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==95 || b==45
+}
+export fn valid_app_id(id:bytes) -> bool {
+    let n=len(id);
+    n>0 && (fold i in range(n) with ok=true { ok && is_slug_byte(byte_or(id,i,0)) })
+}
+private fn is_ext(file:bytes,start:u64,ext:bytes) -> bool {
+    let m=len(ext);
+    sat_add(start,m)==len(file) && (fold i in range(m) with ok=true {
+        ok && byte_or(file,sat_add(start,i),0)==byte_or(ext,i,0)
+    })
+}
+export fn bundle_entry_kind(file:bytes) -> u64 {
+    let n=len(file);
+    let dot=fold i in range(n) with at=n {
+        if at<n { at } else { if byte_or(file,i,0)==46 { i } else { at } }
+    };
+    let stem_ok=dot>0 && dot<n && (fold i in range(dot) with ok=true { ok && is_slug_byte(byte_or(file,i,0)) });
+    let ext=sat_add(dot,1);
+    if !stem_ok { 0 } else {
+        if is_ext(file,ext,"wasm") { 1 } else {
+        if is_ext(file,ext,"json") { 2 } else {
+        if is_ext(file,ext,"png") { 3 } else { 0 }}}
+    }
+}
+export fn bundle_path(id:bytes,file:bytes) -> u64 needs { native } {
+    if !valid_app_id(id) || bundle_entry_kind(file)==0 || sat_add(sat_add(len(id),len(file)),9)>TEXT_CAP { 0 } else {
+        buf_reset();
+        buf_str("/builds/");
+        buf_str(id);
+        buf_byte(47);
+        buf_str(file);
+        cell(TEXT_LEN)
+    }
+}
+export fn bundle_asset_kind(file:bytes) -> u64 {
+    if equal(file,"app.wasm") || equal(file,"icon.png") { 0 } else {
+        if bundle_entry_kind(file)==3 { 2 } else { 1 }
+    }
+}

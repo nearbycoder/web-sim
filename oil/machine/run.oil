@@ -1,0 +1,93 @@
+// Unicorn calls this Wasm export directly with the uc_cb_hookcode_t ABI.
+// A branch that needs a different exclusive end first yields without
+// executing. Count and trace its block only on the subsequent entry.
+export fn arm64_block(handle:u32, address:u64, size:u32, userdata:u32) -> unit needs {native} {
+    let next = if cell(SPLITS) == 0 { 0 } else { branch_stop(wrap_add(address,size)) };
+    let base = frame();
+    if next != 0 && next != cell(base+STOP) {
+        save(base+PENDING,next);
+        stop_cpu()
+    } else {
+        let words = sat_add(cell(INSTRUCTIONS),size/4);
+        let count = sat_add(cell(BLOCKS),1);
+        save(INSTRUCTIONS,words);
+        save(BLOCKS,count);
+        if words > cell(LIMIT) || ((count & 2047) == 0 && clock_us() > cell(DEADLINE)) {
+            save(EXHAUSTED,1)
+        };
+        if cell(EXHAUSTED) != 0 { stop_cpu() };
+        if cell(TRACE_BLOCKS) != 0 { trace_block(address,size) }
+    }
+}
+
+// Targeted HOOK_CODE callback used when global block tracing/counting is off.
+// Runs only at exact branch/call instructions that enter or return into a split.
+export fn arm64_branch_hook(handle:u32, address:u64, size:u32, userdata:u32) -> unit needs {native} {
+    let next = branch_stop(wrap_add(address,4));
+    let base = frame();
+    if next != 0 && next != cell(base+STOP) {
+        save(base+PENDING,next);
+        stop_cpu()
+    }
+}
+
+private fn next_stop(base:u64, pc:u64) -> u64 needs {native} {
+    let pending = cell(sat_add(base,PENDING));
+    if pending != 0 { pending } else {
+        let split = if cell(SPLITS) == 0 { 0 } else { split_stop(pc) };
+        if split != 0 { split } else {
+            let back = return_stop(base);
+            if back != 0 { back } else { cell(RETURN_PC) }
+        }
+    }
+}
+
+private fn dispatch(base:u64, pc:u64, from:u64) -> unit needs {native} {
+    record_call(pc,from);
+    framework(pc);
+    if cell(sat_add(base,HAS_RESUME)) != 0 {
+        save(base,cell(sat_add(base,RESUME)));
+        save(sat_add(base,HAS_RESUME),0)
+    } else { save(base,from) }
+}
+
+// Status 0 is success, 1 instruction/time budget, 2 return stack full,
+// 3 framework budget. Other results are 4 + the raw Unicorn status, with
+// 4 itself denoting an unexpected clean halt. Format errors only in JS.
+export fn execute(address:u64, trace:bool) -> u64 needs {native} {
+    save(TRACE_BLOCKS,if trace { 1 } else { 0 });
+    let base = frame();
+    save(base,address);
+    save(base+PENDING,0);
+    let result = base+RESULT;
+    save(result,0);
+    while cell(base) != cell(RETURN_PC) {
+        let pc = cell(base);
+        let ran = !is_symbol(pc);
+        if ran {
+            let stop = next_stop(base,pc);
+            save(base+STOP,stop);
+            save(base+PENDING,0);
+            let next = emulate(base,base+STOP);
+            let status = cell(UC_STATUS);
+            save(base,next);
+            if cell(TOP) < cell(base+FLOOR) && cell(cell(TOP)) == next {
+                save(TOP,sat_add(cell(TOP),1))
+            };
+            if exhausted() { save(result,cell(EXHAUSTED)); break };
+            if next == cell(RETURN_PC) { break };
+            if status == 0 && (next == stop || cell(base+PENDING) != 0) { continue };
+            if !is_symbol(next) || (status != 0 && status != cell(FETCH_PROT)) {
+                save(result,sat_add(status,4));
+                break
+            }
+        };
+        let n = sat_add(cell(CALLS),1);
+        save(CALLS,n);
+        if n > cell(MAX_CALLS) { save(result,3); break };
+        let from = call_site(!ran);
+        if cell(CALL_TIME) > cell(DEADLINE) { save(result,3); break };
+        dispatch(base,cell(base),from)
+    };
+    cell(result)
+}

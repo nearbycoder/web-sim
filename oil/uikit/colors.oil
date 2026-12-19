@@ -1,0 +1,104 @@
+// UIColor stores CSS text so values also work directly in the scene graph.
+// Low 24 bits are little-endian RGB. The upper word is 0 for opaque, 1 for
+// clear, or the start of the alpha decimal. Preserve that spelling until
+// the host has to materialize an IEEE double, including tiny exponents.
+const COMPONENTS:u64 = 16777216;
+const UNIT_DOUBLE:u64 = 4607182418800017408;
+const DOUBLE_SIGN:u64 = 9223372036854775808;
+extern fn named_color(selector:bytes) -> unit needs {native};
+extern fn cg_color() -> unit needs {native};
+extern fn color_register(i:u64) -> u64 needs {native};
+extern fn store_component(p:u64,lo:u64,hi:u64) -> unit needs {native};
+extern fn decimal_alpha(offset:u64) -> u64 needs {native};
+extern fn reply_color(value:u64) -> unit needs {native};
+extern fn context_color(stroke:bool,components:u64) -> unit needs {native};
+extern fn alpha_bits() -> u64 needs {native};
+extern fn adjusted_color(rgb:u64,alpha:u64) -> unit needs {native};
+
+// getRed:green:blue:alpha: accepts a null pointer for each unwanted
+// component. Divide the integer channels in double precision and preserve
+// the original alpha bits even for values smaller than a fixed-point unit.
+private fn write_components(available:bool,packed:u64) -> unit needs {native} {
+    if available {
+        let alpha=packed/COMPONENTS;
+        for i in range(4) {
+            let output=color_register(i+2);
+            if output!=0 {
+                let shift=if i==0 { 1 } else { if i==1 { 256 } else { 65536 } };
+                let bits=if i<3 {
+                    f64_div_bits(f64_from_i32_bits((packed/shift)&255),f64_from_i32_bits(255))
+                } else { if alpha==0 { UNIT_DOUBLE } else { if alpha==1 { 0 } else { decimal_alpha(alpha) } } };
+                store_component(output,bits&4294967295,bits/4294967296)
+            }
+        }
+    };
+    reply_color(if available { 1 } else { 0 })
+}
+
+fn hex_digit(c:u64) -> u64 {
+    let lower=c|32;
+    if c>=48 && c<=57 { sat_sub(c,48) }
+    else { if lower>=97 && lower<=102 { sat_sub(lower,87) } else { 16 } }
+}
+fn hex_pair(value:bytes,index:u64) -> u64 {
+    let hi=hex_digit(byte_or(value,index,0));
+    let lo=hex_digit(byte_or(value,sat_add(index,1),0));
+    if hi>15 || lo>15 { 256 } else { wrap_add(wrap_mul(hi,16),lo) }
+}
+fn skip_space(value:bytes,index:u64) -> u64 {
+    fold i in range(8) with p=index { if byte_or(value,p,0)==32 { sat_add(p,1) } else { p } }
+}
+// A valid component carries the next byte position above its eight bits.
+fn component(value:bytes,index:u64) -> u64 {
+    let start=skip_space(value,index);
+    let field=fold i in range(3) with n=0 {
+        let c=byte_or(value,sat_add(start,i),0);
+        if c>=48 && c<=57 && n/1024==i {
+            wrap_add(wrap_mul(sat_add(i,1),1024),wrap_add(wrap_mul(n%1024,10),sat_sub(c,48)))
+        } else { n }
+    };
+    let last=skip_space(value,sat_add(start,field/1024));
+    if field<1024 || field%1024>255 || byte_or(value,last,0)!=44 { 0 }
+    else { wrap_mul(sat_add(last,1),256) | (field & 255) }
+}
+export fn decode_color(value:bytes) -> u64 {
+    if equal(value,"transparent") { COMPONENTS }
+    else { if len(value)==7 && byte_or(value,0,0)==35 {
+        let r=hex_pair(value,1);
+        let g=hex_pair(value,3);
+        let b=hex_pair(value,5);
+        if (r|g|b)>255 { 0 } else { r | wrap_mul(g,256) | wrap_mul(b,65536) }
+    } else { if len(value)>=13 && len(value)<=96 && byte_or(value,0,0)==114 && byte_or(value,1,0)==103 &&
+        byte_or(value,2,0)==98 && byte_or(value,3,0)==97 && byte_or(value,4,0)==40 &&
+        byte_or(value,sat_sub(len(value),1),0)==41 {
+        let r=component(value,5);
+        let g=component(value,r/256);
+        let b=component(value,g/256);
+        let alpha=skip_space(value,b/256);
+        if r==0 || g==0 || b==0 || sat_add(alpha,1)>=len(value) { 0 }
+        else { (r & 255) | wrap_mul(g & 255,256) | wrap_mul(b & 255,65536) | wrap_mul(alpha,COMPONENTS) }
+    } else { 0 } } }
+}
+
+export fn color_receiver(name:bytes) -> bool {
+    let prefix="UIColor.";
+    equal(name,"UIColor") || fold i in range(len(prefix)) with same=true {
+        same && byte_or(name,i,0)==byte_or(prefix,i,0)
+    }
+}
+export fn color_message(name:bytes,s:bytes,value:bytes,available:bool,dark:bool) -> bool needs {native} {
+    if equal(s,"CGColor") { cg_color(); true }
+    else { if equal(s,"getRed:green:blue:alpha:") {
+        write_components(available,decode_color(value)); true
+    } else { if equal(s,"setFill") || equal(s,"setStroke") {
+        context_color(equal(s,"setStroke"),decode_color(value)); true
+    } else { if equal(s,"colorWithAlphaComponent:") {
+        let bits=alpha_bits();
+        // 2 denotes the original, in-range register. Its bits never pass
+        // through a JS integer, even for subnormal alpha components.
+        let alpha=if bits>=DOUBLE_SIGN { 0 } else { if bits>=UNIT_DOUBLE { 1 } else { 2 } };
+        adjusted_color(decode_color(value)%COMPONENTS,alpha); true
+    } else { if equal(name,"UIColor") && len(color(s,dark))!=0 {
+        named_color(s); true
+    } else { false } } } } }
+}

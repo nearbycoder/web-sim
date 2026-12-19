@@ -1,18 +1,59 @@
+import Oil
 import Foundation
 
-// A view builds zero or more layout items. Groups and ForEach splice their items
-// into the parent, which keeps spacing and grid sizing independent of grouping.
+// The Swift builder only binds source-level types to numeric declarations.
+// All measurements, proposals, placement and clipping live in oil/swiftsource.
+typealias Node = UInt64
+
+func fixed(_ n: CGFloat) -> Int64 { n.isFinite ? Int64((n * 1000).rounded()) : 1_000_000_000 }
+func points(_ n: Int64) -> CGFloat { CGFloat(n) / 1000 }
+func pointSize(_ node: Node) -> CGSize { CGSize(width: points(extent(node, false)), height: points(extent(node, true))) }
+
+// Keep these numeric tags in sync with 00-abi.oil. Color and text span
+// handles are never interpreted as Swift pointers by the layout engine.
+enum Kind: UInt64 {
+    case text = 1, symbol, image, shape, canvas, spacer, horizontal, vertical, depth,
+         grid, fits, scroll, frame, fixedSize, padding, background, overlay, layout,
+         reader, button, effects, row
+}
+enum Field: UInt64 {
+    case font = 1, weight, design, ink, lines, minScale, tracking, leading, alignment,
+         opacity, x, y, scale, angle, grayscale, clip, hidden, disabled, noHit, action,
+         label, inaccessible, detail, shadow, blur, dx, dy, priority, glass, escape, scrollID
+}
+@MainActor struct Item {
+    let node: Node
+    var label: String
+    var button: Node?
+    var payload: Any?
+    init(_ kind: Kind, _ a: Int64 = 0, _ b: Int64 = 0, _ c: Int64 = 0, _ d: Int64 = 0, _ e: Int64 = 0,
+         children: [Item] = [], label: String = "") {
+        node = newNode(kind.rawValue, a, b, c, d, e)
+        for child in children { appendChild(node, child.node) }
+        self.label = label.isEmpty ? children.map(\.label).filter { !$0.isEmpty }.joined(separator: " ") : label
+        switch kind {
+        case .frame, .fixedSize, .effects, .padding: button = children.first?.button
+        default: break
+        }
+    }
+    func set(_ key: Field, _ value: Int64) { attribute(node, key.rawValue, value) }
+    mutating func describe(_ value: String) {
+        label = value
+        attribute(button ?? node, Field.label.rawValue, handle(value))
+    }
+}
+
 @MainActor public protocol View {
     associatedtype Body: View
     @ViewBuilder var body: Body { get }
     func _scene() -> Scene
 }
-public extension View {
-    func _scene() -> Scene { body._scene() }
-}
+public extension View { func _scene() -> Scene { body._scene() } }
 public protocol Primitive: View where Body == EmptyView {}
-public extension Primitive { var body: EmptyView { EmptyView() } }
-public struct EmptyView: Primitive {
+@MainActor public extension Primitive { var body: EmptyView { EmptyView() } }
+public struct EmptyView: View {
+    public typealias Body = EmptyView
+    public var body: EmptyView { return self }
     public init() {}
     public func _scene() -> Scene { Scene([]) }
 }
@@ -26,118 +67,20 @@ public struct EmptyView: Primitive {
     public static func buildArray(_ items: [Scene]) -> Scene { Scene(items.flatMap(\.items)) }
     public static func buildLimitedAvailability(_ content: Scene) -> Scene { content }
 }
-
 public struct Scene: Primitive {
     var items: [Item]
-    var item: Item { items.count == 1 ? items[0] : stack(.vertical, .center, 0, items) }
+    var item: Item { items.count == 1 ? items[0] : Item(.vertical, children: items) }
     init(_ items: [Item]) { self.items = items }
-    init(_ item: Item) { self.items = [item] }
+    init(_ item: Item) { items = [item] }
     public func _scene() -> Scene { self }
 }
-
-@MainActor struct Item {
-    var growX = false
-    var growY = false
-    var spacer = false
-    var priority: Double = 0
-    var label: Scene? = nil
-    var action: (() -> Void)? = nil
-    var place: (CGSize, Style) -> Layer
-
-    func map(_ run: @escaping (CGSize, Style, (CGSize, Style) -> Layer) -> Layer) -> Item {
-        var copy = self
-        copy.place = { size, style in run(size, style, place) }
-        return copy
-    }
-}
-
-struct Style {
-    var font = Font.system(size: 17)
-    var ink = "#263c32"
-    var disabled = false
-    var lines: Int?
-    var minScale: CGFloat = 1
-    var tracking: CGFloat = 0
-    var leading: CGFloat = 0
-    var textAlignment: Alignment = .leading
-}
-
-// Coordinates are logical points. Paint, accessibility and hit testing use the
-// same tree. Optional attributes keep the wire representation small.
-public struct Layer: Encodable {
-    var kind: String
-    var x: CGFloat = 0
-    var y: CGFloat = 0
-    var w: CGFloat
-    var h: CGFloat
-    var children: [Layer]?
-    var color: String?
-    var value: String?
-    var label: String?
-    var detail: String?
-    var size: CGFloat?
-    var weight: Int?
-    var tracking: CGFloat?
-    var alpha: Double?
-    var scale: CGFloat?
-    var grayscale: CGFloat?
-    var clip: CGFloat?
-    var radius: CGFloat?
-    var line: CGFloat?
-    var dash: [CGFloat]?
-    var shadow: Shadow?
-    var action: Int?
-    var disabled: Bool?
-    var hidden: Bool?
-    var id: String?
-    var effect: String?
-
-    var bounds: CGSize { CGSize(width: w, height: h) }
-    init(_ kind: String = "group", _ w: CGFloat = 0, _ h: CGFloat = 0, _ children: [Layer] = []) {
-        self.kind = kind
-        self.w = w.isFinite ? max(0, w) : 0
-        self.h = h.isFinite ? max(0, h) : 0
-        if !children.isEmpty { self.children = children }
-    }
-    func at(_ x: CGFloat, _ y: CGFloat) -> Layer {
-        var copy = self
-        copy.x += x
-        copy.y += y
-        return copy
-    }
-    func aligned(in size: CGSize, _ alignment: Alignment) -> Layer {
-        at((size.width - w) * alignment.x, (size.height - h) * alignment.y)
-    }
-}
-
-struct Shadow: Encodable {
-    var color: String
-    var blur: CGFloat
-    var x: CGFloat
-    var y: CGFloat
-}
-
-public enum Axis { case horizontal, vertical }
-public enum Alignment {
-    case leading, center, trailing, top, bottom, topLeading, topTrailing, bottomTrailing, firstTextBaseline
-    var x: CGFloat {
-        switch self {
-        case .leading, .topLeading: 0
-        case .trailing, .topTrailing, .bottomTrailing: 1
-        default: 0.5
-        }
-    }
-    var y: CGFloat {
-        switch self {
-        case .top, .topLeading, .topTrailing: 0
-        case .bottom, .bottomTrailing, .firstTextBaseline: 1
-        default: 0.5
-        }
-    }
+public enum Axis: Int64 { case horizontal, vertical }
+public enum Alignment: Int64 {
+    case center, leading, trailing, top, bottom, topLeading, topTrailing, bottomTrailing, firstTextBaseline
 }
 public typealias HorizontalAlignment = Alignment
 public typealias VerticalAlignment = Alignment
-public enum Edge { case leading, trailing, top, bottom, horizontal, vertical, all }
+public enum Edge: Int64 { case all, horizontal, vertical, leading, trailing, top, bottom }
 public struct GeometryProxy { public let size: CGSize }
 public struct Angle {
     public var radians: Double
@@ -145,111 +88,99 @@ public struct Angle {
 }
 
 extension View {
-    func mapItem(_ transform: (Item) -> Item) -> Scene { Scene(_scene().items.map(transform)) }
-    func styled(_ change: @escaping (inout Style) -> Void) -> Scene {
-        mapItem { item in
-            item.map { size, style, draw in
-                var style = style
-                change(&style)
-                return draw(size, style)
-            }
-        }
+    func mapItem(_ f: (Item) -> Item) -> Scene { Scene(_scene().items.map(f)) }
+    func set(_ field: Field, _ value: Int64) -> Scene {
+        mapItem { item in item.set(field, value); return item }
     }
-    func painted(_ change: @escaping (inout Layer) -> Void) -> Scene {
-        mapItem { item in
-            item.map { size, style, draw in
-                var layer = draw(size, style)
-                change(&layer)
-                return layer
-            }
+    func effect(_ field: Field, _ value: Int64) -> Scene { wrap(.effects).set(field, value) }
+    func wrap(_ kind: Kind, _ a: Int64 = 0, _ b: Int64 = 0, _ c: Int64 = 0, _ d: Int64 = 0, _ e: Int64 = 0) -> Scene {
+        mapItem { Item(kind, a, b, c, d, e, children: [$0]) }
+    }
+    func observe(_ run: @escaping (Item) -> Void) -> Scene {
+        let scene = _scene()
+        for item in scene.items {
+            Window.afterLayout.append(Window.capture { if present(item.node) { run(item) } })
         }
+        return scene
     }
 }
 public extension View {
     func frame(width: CGFloat? = nil, height: CGFloat? = nil, alignment: Alignment = .center) -> Scene {
-        mapItem { item in
-            var frame = item.map { size, style, draw in
-                let child = draw(CGSize(width: width ?? size.width, height: height ?? size.height), style)
-                let target = CGSize(width: width ?? child.w, height: height ?? child.h)
-                return Layer("group", target.width, target.height, [child.aligned(in: target, alignment)])
-            }
-            if width != nil { frame.growX = false }
-            if height != nil { frame.growY = false }
-            return frame
-        }
+        frame(minWidth: width, maxWidth: width, minHeight: height, maxHeight: height, alignment: alignment)
     }
     func frame(minWidth: CGFloat? = nil, maxWidth: CGFloat? = nil,
                minHeight: CGFloat? = nil, maxHeight: CGFloat? = nil, alignment: Alignment = .center) -> Scene {
-        mapItem { item in
-            var frame = item.map { size, style, draw in
-                let w = max(minWidth ?? 0, min(maxWidth ?? .infinity, size.width))
-                let h = max(minHeight ?? 0, min(maxHeight ?? .infinity, size.height))
-                let child = draw(CGSize(width: w, height: h), style)
-                let target = CGSize(
-                    width: max(minWidth ?? 0, maxWidth == .infinity && w.isFinite ? w : min(maxWidth ?? .infinity, child.w)),
-                    height: max(minHeight ?? 0, maxHeight == .infinity && h.isFinite ? h : min(maxHeight ?? .infinity, child.h))
-                )
-                return Layer("group", target.width, target.height, [child.aligned(in: target, alignment)])
-            }
-            if let maxWidth { frame.growX = maxWidth.isInfinite }
-            if let maxHeight { frame.growY = maxHeight.isInfinite }
-            return frame
-        }
+        wrap(.frame, minWidth.map(fixed) ?? -1, maxWidth.map(fixed) ?? -1,
+             minHeight.map(fixed) ?? -1, maxHeight.map(fixed) ?? -1, alignment.rawValue)
     }
     func padding(_ amount: CGFloat = 16) -> Scene { padding(.all, amount) }
-    func padding(_ edge: Edge, _ amount: CGFloat = 16) -> Scene {
-        let left = [.all, .horizontal, .leading].contains(edge) ? amount : 0
-        let right = [.all, .horizontal, .trailing].contains(edge) ? amount : 0
-        let top = [.all, .vertical, .top].contains(edge) ? amount : 0
-        let bottom = [.all, .vertical, .bottom].contains(edge) ? amount : 0
-        return mapItem { item in
-            item.map { size, style, draw in
-                let inner = CGSize(width: max(0, size.width - left - right), height: max(0, size.height - top - bottom))
-                let child = draw(inner, style)
-                return Layer("group", child.w + left + right, child.h + top + bottom, [child.at(left, top)])
-            }
-        }
-    }
+    func padding(_ edge: Edge, _ amount: CGFloat = 16) -> Scene { wrap(.padding, edge.rawValue, fixed(amount)) }
     func fixedSize(horizontal: Bool = true, vertical: Bool = true) -> Scene {
-        mapItem { item in
-            var fixed = item.map { size, style, draw in
-                draw(CGSize(width: horizontal ? .infinity : size.width, height: vertical ? .infinity : size.height), style)
-            }
-            if horizontal { fixed.growX = false }
-            if vertical { fixed.growY = false }
-            return fixed
-        }
+        wrap(.fixedSize, horizontal ? 1 : 0, vertical ? 1 : 0)
     }
-    func layoutPriority(_ value: Double) -> Scene {
-        mapItem { item in var copy = item; copy.priority = value; return copy }
-    }
-    func onGeometryChange<T: Equatable>(for type: T.Type, of read: @escaping (GeometryProxy) -> T,
-                                         action: @escaping (T) -> Void, file: String = #fileID, line: Int = #line) -> Scene {
-        let state = State<T?>(wrappedValue: nil, file: file, line: line)
-        return painted { layer in
-            let value = read(GeometryProxy(size: layer.bounds))
-            if state.wrappedValue != value {
-                state.wrappedValue = value
-                action(value)
-                Window.changed = true
-            }
-        }
-    }
-    func background<V: View>(_ content: V) -> Scene { decorated(content, behind: true, alignment: .center) }
-    func background(_ color: Color) -> Scene { decorated(color, behind: true, alignment: .center) }
+    func layoutPriority(_ p: Double) -> Scene { set(.priority, fixed(CGFloat(p))) }
+    func background<V: View>(_ content: V) -> Scene { decorated(content, .background, .center) }
+    func background(_ color: Color) -> Scene { decorated(color, .background, .center) }
     func background<V: View>(@ViewBuilder content: () -> V) -> Scene { background(content()) }
-    func overlay<V: View>(_ content: V) -> Scene { decorated(content, behind: false, alignment: .center) }
+    func overlay<V: View>(_ content: V) -> Scene { decorated(content, .overlay, .center) }
     func overlay<V: View>(alignment: Alignment = .center, @ViewBuilder content: () -> V) -> Scene {
-        decorated(content(), behind: false, alignment: alignment)
+        decorated(content(), .overlay, alignment)
     }
-    private func decorated<V: View>(_ view: V, behind: Bool, alignment: Alignment) -> Scene {
-        let other = view._scene().item
-        return mapItem { item in
-            item.map { size, style, draw in
-                let child = draw(size, style)
-                let decor = other.place(child.bounds, style).aligned(in: child.bounds, alignment)
-                return Layer("group", child.w, child.h, behind ? [decor, child] : [child, decor])
-            }
+    private func decorated<V: View>(_ other: V, _ kind: Kind, _ alignment: Alignment) -> Scene {
+        mapItem { child in
+            var item = Item(kind, alignment.rawValue, children: [child, other._scene().item], label: child.label)
+            item.button = child.button
+            return item
         }
     }
+    func id<T: Hashable>(_ value: T) -> Scene { Window.scoped(value) { _scene() } }
+    func onGeometryChange<T: Equatable>(for type: T.Type, of read: @escaping (GeometryProxy) -> T,
+                                         action: @escaping (T) -> Void, file: StaticString = #fileID, line: Int = #line, column: Int = #column) -> Scene {
+        let stored = State<T?>(wrappedValue: nil, file: file, line: line, column: column)
+        let previous = stored.wrappedValue
+        return observe { item in
+            let value = read(GeometryProxy(size: pointSize(item.node)))
+            if previous != value { stored.wrappedValue = value; action(value) }
+        }
+    }
+    func onAppear(perform action: @escaping () -> Void, file: StaticString = #fileID, line: Int = #line, column: Int = #column) -> Scene {
+        let key = Window.slot(file, line, column)
+        return observe { _ in
+            if Window.previous[key] == nil { action() }
+            Window.disappear[key] = {}
+        }
+    }
+    func onDisappear(perform action: @escaping () -> Void, file: StaticString = #fileID, line: Int = #line, column: Int = #column) -> Scene {
+        let key = Window.slot(file, line, column)
+        return observe { _ in Window.disappear[key] = action }
+    }
+    func onChange<T: Equatable>(of value: T, _ action: @escaping (T, T) -> Void,
+                                file: StaticString = #fileID, line: Int = #line, column: Int = #column) -> Scene {
+        let last = State(wrappedValue: value, file: file, line: line, column: column)
+        let old = last.wrappedValue
+        return observe { _ in if old != value { last.wrappedValue = value; action(old, value) } }
+    }
+    func onChange<T: Equatable>(of value: T, _ action: @escaping () -> Void,
+                                file: StaticString = #fileID, line: Int = #line, column: Int = #column) -> Scene {
+        onChange(of: value, { _, _ in action() }, file: file, line: line, column: column)
+    }
+    func environment<T>(_ object: T) -> Scene { Window.provide(object); return _scene() }
+    func environment<T>(_ key: KeyPath<EnvironmentValues, T>, _ value: T) -> Scene { _scene() }
+    func ignoresSafeArea() -> Scene { set(.escape, 1) }
+    func hidden() -> Scene { set(.hidden, 1) }
+    func opacity(_ value: Double) -> Scene { effect(.opacity, fixed(CGFloat(value))) }
+    func offset(x: CGFloat = 0, y: CGFloat = 0) -> Scene { effect(.x, fixed(x)).set(.y, fixed(y)) }
+    func scaleEffect(_ value: CGFloat) -> Scene { effect(.scale, fixed(value)) }
+    func rotationEffect(_ angle: Angle) -> Scene { effect(.angle, fixed(CGFloat(angle.radians))) }
+    func grayscale(_ value: Double) -> Scene { effect(.grayscale, fixed(CGFloat(value))) }
+    func shadow(color: Color, radius: CGFloat, x: CGFloat = 0, y: CGFloat = 0) -> Scene {
+        effect(.shadow, color.value).set(.blur, fixed(radius)).set(.dx, fixed(x)).set(.dy, fixed(y))
+    }
+    func allowsHitTesting(_ value: Bool) -> Scene { set(.noHit, value ? 0 : 1) }
+    func disabled(_ value: Bool) -> Scene { set(.disabled, value ? 1 : 0) }
+    func accessibilityHidden(_ value: Bool) -> Scene { set(.inaccessible, value ? 1 : 0) }
+    func accessibilityLabel(_ value: String) -> Scene {
+        mapItem { item in var result = item; result.describe(value); return result }
+    }
+    func accessibilityValue(_ value: String) -> Scene { set(.detail, handle(value)) }
 }

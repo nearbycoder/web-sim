@@ -1,0 +1,130 @@
+// Foundation.Data is two words. Its top two bits distinguish inline bytes,
+// a slice of __DataStorage, a large representation and the empty value.
+// Keep complete words in Wasm. The host sees only checked, bounded slices.
+private fn storage(b:u64) -> u64 { b & 4611686018427387903 }
+private fn data_tag(b:u64) -> u64 { b/4611686018427387904 }
+export fn pack_inline(value:bytes) -> bool needs {native} {
+    if len(value) > 14 { false } else {
+        let reset = put_cell(360,0);
+        let length = put_cell(361,wrap_mul(len(value),281474976710656));
+        for i in range(len(value)) {
+            let stored = packed_set(sat_add(2880,i),byte_or(value,i,0));
+        };
+        true
+    }
+}
+export fn pack_storage(address:u64,base:u64,capacity:u64,length:u64) -> unit needs {native} {
+    store_pointer(sat_add(address,16),base);
+    store_pointer(sat_add(address,24),capacity);
+    store_pointer(sat_add(address,32),length);
+    store_pointer(sat_add(address,40),0);
+    let start = put_cell(360,wrap_mul(length,4294967296));
+    let tagged = put_cell(361,address | 4611686018427387904);
+}
+
+// Inline results return length + 1. An indirect slice returns 16, with
+// its validated source address and length in cells 362 and 363. A zero
+// result rejects unsupported storage and all out-of-range slices.
+export fn unpack_data(a:u64,b:u64) -> u64 needs {native} {
+    let tag = data_tag(b);
+    if tag == 0 {
+        let length = b/281474976710656 & 255;
+        if length > 14 { 0 } else {
+            let first = put_cell(360,a);
+            let second = put_cell(361,b);
+            length+1
+        }
+    } else { if tag == 3 { 1 }
+    else { if tag != 1 || !is_data_storage(storage(b)) { 0 }
+    else {
+        let object = storage(b);
+        let lower = load_pointer(sat_add(object,40));
+        let start = a & 4294967295;
+        let end = a/4294967296;
+        let size = load_pointer(sat_add(object,32));
+        if start < lower || end < start || sat_sub(end,lower) > size || size > load_pointer(sat_add(object,24)) { 0 }
+        else {
+            let base = load_pointer(sat_add(object,16));
+            let at = put_cell(362,sat_add(base,sat_sub(start,lower)));
+            let length = put_cell(363,sat_sub(end,start));
+            16
+        }
+    } } }
+}
+
+// Data.Iterator stores an index in the original collection, even when the
+// value is a slice. Advance once on a byte and leave an exhausted index
+// unchanged. Codes above 256 denote distinct malformed iterator errors.
+export fn data_next(state:u64) -> u64 needs {native} {
+    let index = load_pointer(sat_add(state,16));
+    let first = load_word(state);
+    let second = load_word(sat_add(state,8));
+    let tag = data_tag(second);
+    let result = if tag == 0 {
+        let count = second/281474976710656 & 255;
+        if count > 14 { 257 } else {
+            if index < count { load_byte(sat_add(state,index)) } else { 256 }
+        }
+    } else { if tag == 1 && index < first/4294967296 {
+        let object = storage(second);
+        if !is_data_storage(object) { 258 } else {
+            let start = load_pointer(sat_add(object,40));
+            let offset = sat_sub(index,start);
+            if index < (first & 4294967295) || index < start || offset >= load_pointer(sat_add(object,32)) { 259 }
+            else { load_byte(sat_add(load_pointer(sat_add(object,16)),offset)) }
+        }
+    } else { 256 } };
+    if result < 256 { store_pointer(sat_add(state,16),sat_add(index,1)) };
+    result
+}
+
+// For an indirect subrange, constructing a view keeps the original indices
+// and storage. A copied subrange reads only its requested bytes via unpack.
+export fn data_range(first:u64,second:u64,start:u64,end:u64,slice:bool) -> u64 needs {native} {
+    let tag = data_tag(second);
+    let source = if tag == 1 { first & 4294967295 } else { 0 };
+    let limit = if tag == 1 { first/4294967296 } else {
+        if tag == 0 { second/281474976710656 & 255 } else { 0 }
+    };
+    if start < source || end < start || end > limit || tag == 2 || tag == 0 && limit > 14 { 0 }
+    else { if tag == 1 {
+        let a = wrap_mul(end,4294967296) | start;
+        let code = unpack_data(a,second);
+        if slice && code == 16 {
+            let bounds = put_cell(360,a);
+            let value = put_cell(361,second);
+            17
+        } else { code }
+    } else {
+        let a = put_cell(360,first);
+        let b = put_cell(361,second);
+        let copied = packed_copy(2880,sat_add(2880,start),sat_sub(end,start));
+        sat_add(copied,1)
+    } }
+}
+
+// A sibling slice may still observe the rest of a storage allocation.
+// Append in place only at the last initialized byte and within capacity.
+// The caller updates the metadata after a successful byte copy.
+export fn append_address(first:u64,second:u64,amount:u64) -> u64 needs {native} {
+    let object = storage(second);
+    if data_tag(second) != 1 || !is_data_storage(object) || amount > 16777216 { 0 }
+    else {
+        let origin = load_pointer(sat_add(object,40));
+        let end = first/4294967296;
+        let length = sat_sub(end,origin);
+        let total = sat_add(length,amount);
+        if end < origin || length != load_pointer(sat_add(object,32)) || total > load_pointer(sat_add(object,24)) { 0 }
+        else {
+            let bounds = put_cell(360,wrap_add(first,wrap_mul(amount,4294967296)));
+            let location = put_cell(362,sat_add(object,32));
+            let update = put_cell(363,total);
+            sat_add(load_pointer(sat_add(object,16)),length)
+        }
+    }
+}
+export fn data_capacity(length:u64,required:u64) -> u64 {
+    let twice = if length > 8388608 { 16777216 } else { sat_add(length,length) };
+    let target = if twice < 64 { 64 } else { twice };
+    if target > required { target } else { required }
+}

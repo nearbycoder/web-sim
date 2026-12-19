@@ -1,0 +1,197 @@
+// Menu controls occupy a separate, monotonic ID range. A late tap can
+// never become a tap on a body action or on the next menu's first item.
+const MENU_BASE:u64 = 4294967296;
+extern fn control_effect(command:bytes) -> unit needs {native};
+fn input_string(address:u64) -> unit needs {native} { write_string(address,get_ref(scope_ref(),"text")) }
+
+export fn menu_origin(previous:u64) -> u64 { larger(previous,MENU_BASE) }
+
+fn action_count() -> u64 needs {native} {
+    sat_add(ref_number(guest_field("actions"),"size"),ref_number(guest_field("menu"),"offset"))
+}
+private fn action_value(key:bytes) -> u64 needs {native} {
+    ref_number(child_ref(scope_ref(),"action"),key)
+}
+
+private fn menu_body(index:u64) -> unit needs {native} {
+    let view = view_at(index);
+    write_ref(runtime_ref(),"building",view);
+    inject_view(view);
+    let label = child_ref(view,"label");
+    let page = if label == 0 { guest_field("menu") } else { page_with("Label",child_ref(label,"children")) };
+    write_ref(runtime_ref(),"page",page);
+    call_body(view,result_buffer())
+}
+
+// A menu builder can either construct controls immediately or return a
+// custom View. Mount its labels and any additional child bodies in order,
+// without appending them to the navigation stack.
+private fn build_menu(first:u64,action:u64,capture:u64,content:u64) -> unit needs {native} {
+    let out = result_buffer();
+    invoke_builder(action,0,out,capture,6);
+    if content != 0 && view_count() == first { let captured = capture_view(content,out); };
+    for i in range(128) {
+        let index = sat_add(first,i);
+        if index >= view_count() { break };
+        menu_body(index)
+    };
+    if sat_sub(view_count(),first) > 128 { reject("Menu nesting limit reached") }
+}
+
+export fn close_menu() -> unit needs {native} {
+    let menu = guest_field("menu");
+    if menu != 0 {
+        retire_actions(ref_number(menu,"start"),ref_number(runtime_ref(),"menuEnd"));
+        write_ref(runtime_ref(),"menu",0)
+    }
+}
+
+// Capture host values, never the numeric handles, on the call scope. A
+// builder can throw or synchronously enter another guest. The matching
+// finally block always restores this frame and retires partial commands.
+private fn menu_context(to:u64,from:u64) -> unit needs {native} {
+    copy_field(to,from,"page");
+    copy_field(to,from,"building");
+    copy_field(to,from,"activeView");
+    copy_field(to,from,"navigation")
+}
+export fn open_menu() -> unit needs {native} {
+    close_menu();
+    let root = runtime_ref();
+    let scope = scope_ref();
+    let first = view_count();
+    menu_context(scope,root);
+    write_number(scope,"first",first);
+    write_number(scope,"modifiers",modifier_count());
+    let menu = page_with("Menu",new_list());
+    let start = menu_origin(ref_number(root,"menuEnd"));
+    write_number(menu,"start",start);
+    write_number(menu,"offset",sat_sub(start,action_count()));
+    write_ref(root,"page",menu);
+    write_ref(root,"menu",menu);
+    let action = child_ref(scope,"action");
+    if present(action,"owner") { write_ref(root,"activeView",child_ref(action,"owner")) };
+    build_menu(first,action_value("action"),action_value("context"),action_value("content"));
+    write_flag(scope,"complete",true)
+}
+export fn finish_menu() -> unit needs {native} {
+    let scope = scope_ref();
+    if present(scope,"first") {
+        write_number(guest_field("views"),"length",ref_number(scope,"first"));
+        write_number(guest_field("modifiers"),"length",ref_number(scope,"modifiers"));
+        menu_context(runtime_ref(),scope);
+        write_number(runtime_ref(),"menuEnd",action_count());
+        if !ref_flag(scope,"complete") { close_menu() }
+    }
+}
+
+// Selection values are borrowed from the builder. Copy through Swift so
+// an in-place mutation sees the option's owner, even for collection tags.
+fn add_option(node:u64,source:u64) -> unit needs {native} {
+    let page = guest_field("page");
+    let binding = child_ref(page,"binding");
+    let meta = ref_number(binding,"type");
+    let id = if present(page,"bindingID") { ref_number(page,"bindingID") } else { ref_number(binding,"id") };
+    if node != 0 && !ref_flag(node,"action") && meta != 0 && id != 0 {
+        let size = type_size(meta);
+        if size <= 256 {
+            let key = sat_add(action_count(),1);
+            let item = allocate(size);
+            copy_inline(item,source,size);
+            write_flag(node,"selected",same_payload(item,ref_number(page,"selection"),size));
+            write_number(node,"action",key);
+            let command = new_record();
+            write_number(command,"selection",id);
+            write_number(command,"size",size);
+            write_number(command,"item",item);
+            register_command(key,command)
+        }
+    }
+}
+export fn picker_option(source:u64) -> unit needs {native} {
+    add_option(child_ref(scope_ref(),"node"),source)
+}
+export fn copy_picker_tag(meta:u64,source:u64,target:u64,offset:u64) -> unit needs {native} {
+    let node = property_ref(pointer_at(source));
+    if node != 0 && list_position(current_nodes(),node,0) != 0 {
+        // A Text carries its tag (including nil). A Label receives its tag
+        // in the destination before the guest moves it.
+        add_option(node,if offset != 0 { sat_add(source,offset) } else { sat_add(target,type_size(meta)) })
+    }
+}
+
+private fn edit_control() -> unit needs {native} {
+    let value = allocate(16);
+    input_string(value);
+    write_binding(action_value("binding"),value,16)
+}
+private fn toggle_control(checked:bool) -> unit needs {native} {
+    let value = allocate(1);
+    write_byte(value,if checked { 0 } else { 1 });
+    write_binding(action_value("binding"),value,1)
+}
+
+private fn invoke_control(selection:bool,toggle:bool,checked:bool) -> unit needs {native} {
+    if selection { write_binding(action_value("selection"),action_value("item"),action_value("size")) }
+    else { if toggle { toggle_control(checked) }
+    else {
+        control_effect("log");
+        invoke_builder(action_value("action"),action_value("item"),allocate(256),action_value("context"),7)
+    } }
+}
+
+// A field inside the current alert may be edited. Other controls must
+// belong to the frontmost sheet or menu and a visible column.
+private fn action_target(root:u64,id:u64,action:u64,editing:bool) -> u64 needs {native} {
+    let alert = child_ref(root,"alert");
+    let sheet = child_ref(root,"activeSheet");
+    let menu = child_ref(root,"menu");
+    let inside = alert != 0 && editing && alert_element(alert,id,false,false) != 0;
+    control_target(ref_flag(root,"activePicker"),!editing && ref_flag(root,"uiKit"),alert != 0,inside,
+        sheet != 0,ref_number(sheet,"actionStart"),id,ref_number(menu,"start"),ref_number(root,"menuEnd"),
+        ref_flag(action,"collapsed"))
+}
+
+// Only guest mutations require the task scheduler to settle again. System
+// presentations, URL handoff and clipboard operations leave the tree live.
+export fn dispatch_control(id:u64,editing:bool) -> bool needs {native} {
+    let root = runtime_ref();
+    let action = child_ref(scope_ref(),"action");
+    let target = action_target(root,id,action,editing);
+    if target != 1 {
+        if target == 2 { control_effect("uikit") };
+        target == 3 && !editing && dismiss_alert(root,id,false)
+    } else {
+        let field = ref_flag(action,"input");
+        if editing && !field { reject("The selected field is no longer active") };
+        if !editing && action == 0 { reject("The selected control is no longer visible") };
+        if !editing && field { false } else {
+            control_effect("begin");
+            let share = child_ref(action,"share") != 0;
+            let url = ref_flag(action,"url");
+            if share || child_ref(action,"copySelection") != 0 {
+                control_effect(if share { "share" } else { "copy" }); false
+            } else { if url || ref_flag(action,"menu") {
+                control_effect(if url { "url" } else { "menu" }); false
+            } else {
+                if editing { edit_control() }
+                else { if ref_flag(action,"direct") { push_direct(action_value("direct"),action_value("value")) }
+                else { if ref_flag(action,"route") { change_path(action_value("route"),action_value("value")) }
+                else { invoke_control(ref_flag(action,"selection"),child_ref(action,"toggle") != 0,ref_flag(action,"toggle")) } } };
+                true
+            } }
+        }
+    }
+}
+
+export fn dispatch_back(target:u64) -> bool needs {native} {
+    if target == 2 { dismiss_alert(runtime_ref(),0,true) } else {
+        if target == 1 { control_effect("cancelPicker") };
+        if target == 3 { control_effect("dismissMenu") };
+        if target >= 4 {
+            control_effect("begin");
+            dismiss_destination(target)
+        };
+        target == 1 || target >= 4
+    }
+}

@@ -1,67 +1,44 @@
 import {button,el,icon} from './dom'
+import makeUI from '../runtime/wasm/iosui.mjs'
 
 export type Picker={id:number,kind:'photo'|'file',accept:string[],multiple:boolean,limit:number}
 export type Selection={name:string,type:string,bytes:Uint8Array}
-const limitBytes=8*1024*1024
-
-export function filePrompt(app:string,picker:Picker,reply:(files:Selection[])=>void) {
+export function filePrompt(app:string,picker:Picker,reply:(files:Selection[])=>void,ui=makeUI()) {
   const dialog=el('dialog',undefined,'guest-browser guest-file')
-  const photo=picker.kind==='photo'
-  const heading=el('h1',photo?'Choose photos':picker.multiple?'Choose files':'Choose a file')
+  const heading=el('h1',ui.picker_setup(picker.kind,picker.multiple,picker.limit))
+  const limit=ui.picker_limit(),accept=picker.accept.join(','),fmt=(s:string)=>s.replace('%n',String(limit))
   heading.id='guest-picker-title'
   dialog.setAttribute('aria-labelledby',heading.id)
-  const info=el('p',app+' will receive only the files you select. You can share '+
-    (picker.multiple?'up to '+picker.limit+' files':'one file')+' with a total size of up to 8 MiB.')
   const field=el('input')
-  field.type='file'
-  field.multiple=picker.multiple
-  field.accept=picker.accept.join(',')
+  Object.assign(field,{type:'file',multiple:ui.picker_multiple(),accept})
   field.setAttribute('aria-label',heading.textContent!)
   const status=el('p',undefined,'return-status')
   status.setAttribute('role','status')
-  const close=(files:Selection[])=>{
-    if(!dialog.open)return
-    field.value=''
-    dialog.close()
-    dialog.remove()
-    reply(files)
-  }
-  const cancel=button('Cancel',()=>close([]))
-  const done=button('Open',async()=>{
-    const selected=files()
-    if(!selected)return
-    done.disabled=field.disabled=true
-    try{
-      const items=await Promise.all(selected.map(async file=>({
-        name:file.name,type:file.type,bytes:new Uint8Array(await file.arrayBuffer()),
-      })))
-      close(items)
-    }catch{
-      field.disabled=false
-      field.setAttribute('aria-invalid','true')
-      status.textContent='The browser could not read this selection. Choose again.'
-    }
-  },'primary')
-  function files() {
+  const close=(files:Selection[])=>{if(!dialog.open)return;field.value='';dialog.close();dialog.remove();reply(files)}
+  const files=(open:boolean)=>{
     const selected=Array.from(field.files||[])
-    const wrong=picker.accept.length&&selected.find(file=>file.type&&!picker.accept.some(mime=>
-      mime.endsWith('/*')?file.type.startsWith(mime.slice(0,-1)):file.type===mime))
-    const error=selected.length>picker.limit?'Choose at most '+picker.limit+' files.':
-      selected.reduce((n,f)=>n+f.size,0)>limitBytes?'Choose files totaling 8 MiB or less.':
-      wrong?'Choose a file type that this app supports.':''
+    ui.selection_begin(selected.length)
+    for(const file of selected)ui.selection_add(file.size,file.type,accept)
+    const result=ui.selection_result(open),error=fmt(ui.picker_error(result))
     status.textContent=error
     field.setAttribute('aria-invalid',String(!!error))
-    done.disabled=!!error||!selected.length
+    done.disabled=result!=='ready'
     if(!done.disabled)return selected
   }
+  const done=button('Open',async()=>{
+    const selected=files(true)
+    if(!selected)return
+    done.disabled=field.disabled=true
+    try{close(await Promise.all(selected.map(async f=>({name:f.name,type:f.type,bytes:new Uint8Array(await f.arrayBuffer())}))))}
+    catch{if(!dialog.open)return;ui.selection_retry();field.disabled=false;field.setAttribute('aria-invalid','true');status.textContent=ui.picker_error('read')}
+  },'primary')
   done.disabled=true
-  field.onchange=files
+  field.onchange=()=>files(false)
   dialog.oncancel=e=>{e.preventDefault();close([])}
-  dialog.ondrop=e=>e.stopPropagation()
-  dialog.ondragover=e=>e.stopPropagation()
+  dialog.ondrop=dialog.ondragover=e=>e.stopPropagation()
   const buttons=el('footer')
-  buttons.append(cancel,done)
-  dialog.append(icon(photo?'Camera':'PlusSquare',24),heading,info,field,status,buttons)
+  buttons.append(button('Cancel',()=>close([])),done)
+  dialog.append(icon(ui.picker_icon(),24),heading,el('p',app+fmt(ui.picker_summary())),field,status,buttons)
   document.body.append(dialog)
   dialog.showModal()
   return dialog

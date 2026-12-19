@@ -51,6 +51,32 @@ test('ARM64 scalar transfers preserve exact bit widths, unaligned reads and both
   assert.throws(() => guest.read(p, 0x1000001), /Invalid guest read/)
 })
 
+test('opaque byte copies handle overlap, scratch boundaries and invalid tails without a partial write',t=>{
+  const guest=fixture(t)
+  const data=Uint8Array.from({length:32769},(_,i)=>(i*37+(i>>>8))&255)
+  const p=guest.alloc(data.length)
+  for(const n of [0,1,4095,4096,4097,13019])for(const [from,to] of [[0,1],[3,0],[7,4096],[4096,4096],[0,16000]]) {
+    guest.write(p,data)
+    guest.copyBytes(p+to,p+from,n)
+    assert.deepEqual(guest.read(p,data.length),data.slice().copyWithin(to,from,from+n))
+  }
+  const end=guest.heapEnd
+  guest.write(p,data)
+  const before=guest.read(end-8192,8192)
+  assert.throws(()=>guest.copyBytes(p,end-8192,8193),/Invalid guest read/)
+  assert.deepEqual(guest.read(p,data.length),data)
+  assert.throws(()=>guest.copyBytes(end-8192,p,8193),/Invalid guest write/)
+  assert.deepEqual(guest.read(end-8192,8192),before)
+  guest.copyBytes(end-8192,p,8192)
+  assert.deepEqual(guest.read(end-8192,8192),data.slice(0,8192))
+  for(const n of [-1,1.25,NaN,0x1000001])assert.throws(()=>guest.copyBytes(p,p,n),/Invalid guest read/)
+  for(const at of [0,-1,NaN,p+0.5,end,2**53]) {
+    assert.throws(()=>guest.copyBytes(p,at,1),/Invalid guest read/)
+    assert.throws(()=>guest.copyBytes(at,p,1),/Invalid guest write/)
+  }
+  guest.copyBytes(0,0,0)
+})
+
 test('nested dyld callbacks restore ARM64 registers and preserve guest memory', t => {
   const guest = fixture(t)
   const { entry } = guest.image
@@ -82,6 +108,8 @@ test('CPU faults and execution limits unwind a callback before reuse', t => {
   const { entry } = guest.image
   guest.reg(0, 99)
   assert.throws(() => guest.call(entry + 16, { 0: entry, 1: 1 }), /Memory access/)
+  assert.throws(() => guest.call(entry + 16, { 0: 0x8000000200000051n, 1: 1 }),
+    /Memory access to 0x8000000200000051 at 0x100000210/)
   assert.throws(() => guest.call(entry + 8, { 0: 0 }), /at 0x0/)
   assert.throws(() => guest.call(entry + 12), /budget reached/)
   assert.equal(guest.depth, 0)
@@ -105,9 +133,9 @@ test('diagnostics retain the latest 48 calls without changing delivered events',
 
 test('collection preserves packed and tagged interior pointers across transfer boundaries', t => {
   const guest = fixture(t)
-  const root = guest.alloc(8192)
+  const root = guest.alloc(131104)
   const live = []
-  for (const offset of [0, 9, 18, 27, 4092, 4112, 8184]) {
+  for (const offset of [0, 9, 18, 27, 4092, 4112, 8184, 65531, 65540, 131065, 131089]) {
     const target = guest.alloc(96)
     guest.put(target, offset + 1)
     guest.put(root + offset, 0x8000000000000000n | BigInt(target + 37))
@@ -178,4 +206,191 @@ test('collection defers to active guest calls and opaque host completions', t =>
   guest.waiters.length = 0
   assert.ok(guest.collectHeap(true))
   assert.equal(guest.allocations.has(target), false)
+})
+
+test('the block hook is a native Wasm function and its Unicorn table slot is released once', t => {
+  const add = t.mock.method(uc, 'addFunction')
+  const remove = t.mock.method(uc, 'removeFunction')
+  const guest = fixture(t)
+  const block = add.mock.calls.find(call => call.arguments[1] === 'vijii')
+  assert.ok(block)
+  // A JS callback or a bound wrapper cannot be inserted in a funcref table.
+  const table = new WebAssembly.Table({ element: 'anyfunc', initial: 1 })
+  table.set(0, block.arguments[0])
+  assert.equal(table.get(0), block.arguments[0])
+  assert.equal(guest.call(guest.image.entry)[0], 42n)
+  guest.close()
+  guest.close()
+  assert.equal(remove.mock.calls.filter(call => call.arguments[0] === block.result).length, 1)
+})
+
+test('failed block hook registration drops the native callback before closing the engine', t => {
+  const add = t.mock.method(uc, 'addFunction')
+  const remove = t.mock.method(uc, 'removeFunction')
+  t.mock.method(uc, '_uc_hook_add', () => uc.ERR_ARG)
+  assert.throws(() => fixture(t), /Cannot install ARM64 block hook/)
+  assert.equal(add.mock.callCount(), 1)
+  assert.equal(remove.mock.callCount(), 1)
+  assert.equal(remove.mock.calls[0].arguments[0], add.mock.calls[0].result)
+})
+
+test('Oil counts whole blocks and enforces inclusive per-event instruction and import budgets', t => {
+  const seen = []
+  const guest = fixture(t, { budget: 2, maxCalls: 1, block: (address, size) => seen.push([address, size]) })
+  const { entry } = guest.image
+  guest.dispatch = () => guest.ret(7)
+  const symbol = guest.symbol('one')
+  assert.equal(guest.call(entry)[0], 42n)
+  assert.equal(guest.instructions, guest.limit)
+  assert.equal(guest.call(symbol)[0], 7n)
+  assert.equal(guest.calls, guest.maxCalls)
+  assert.throws(() => guest.call(symbol), /Framework call budget reached/)
+  assert.equal(guest.calls, 2)
+  assert.equal(guest.trace.length, 1)
+  assert.throws(() => guest.call(entry), /ARM64 execution budget reached at 0x100000200/)
+  assert.equal(guest.exhausted, true)
+  assert.equal(guest.instructions, 4)
+  assert.equal(guest.blocks, 2)
+  assert.deepEqual(seen, [[entry, 8], [entry, 8]])
+  guest.begin()
+  assert.equal(guest.limit, 6)
+  assert.equal(guest.maxCalls, 3)
+  assert.equal(guest.exhausted, false)
+  assert.equal(guest.call(entry)[0], 42n)
+  assert.equal(guest.call(symbol)[0], 7n)
+})
+
+test('an expired clock stops the 2048th block and rejects an import before dispatch', t => {
+  const guest = fixture(t)
+  guest.deadline = 0
+  assert.throws(() => guest.call(guest.image.entry + 12), /ARM64 execution budget reached at 0x10000020c/)
+  assert.equal(guest.blocks, 2048)
+  assert.equal(guest.instructions, 2048)
+  assert.throws(() => guest.call(guest.symbol('expired')), /Framework call budget reached/)
+  assert.deepEqual(guest.trace, [])
+  assert.equal(guest.calls, 1)
+  guest.begin()
+  assert.equal(guest.call(guest.image.entry)[0], 42n)
+})
+
+test('nested imports isolate continuations and restore depth after a thrown host error', t => {
+  const events = []
+  const guest = fixture(t, { trace: frame => events.push(frame) })
+  const outer = guest.symbol('outer'), inner = guest.symbol('inner')
+  guest.dispatch = name => {
+    if (name === 'inner') {
+      assert.equal(guest.depth, 2)
+      assert.equal(guest.continuation, undefined)
+      guest.continuation = 0
+      throw new Error('inner error')
+    }
+    guest.continuation = guest.image.entry
+    assert.throws(() => guest.call(inner), /inner error/)
+    assert.equal(guest.depth, 1)
+    assert.equal(guest.continuation, guest.image.entry)
+  }
+  assert.equal(guest.call(outer)[0], 42n)
+  assert.equal(guest.continuation, undefined)
+  assert.equal(guest.depth, 0)
+  assert.deepEqual(events.map(e => [e.name, e.depth]), [['outer', 1], ['inner', 2]])
+  assert.deepEqual(guest.trace, events)
+  assert.throws(() => guest.call(outer, { 31: 0 }), /Unknown register/)
+  assert.equal(guest.depth, 0)
+})
+
+test('deep callbacks stop at the prior nesting boundary and can reuse saved contexts', t => {
+  const guest = fixture(t)
+  const recurse = guest.symbol('recurse')
+  guest.dispatch = () => guest.call(recurse)
+  assert.throws(() => guest.call(recurse), /Too many nested guest callbacks/)
+  assert.equal(guest.calls, 91)
+  assert.equal(guest.trace.at(-1).depth, 91)
+  assert.equal(guest.depth, 0)
+  assert.equal(guest.call(guest.image.entry)[0], 42n)
+})
+
+test('two live CPUs sharing a linker retain independent hooks, budgets and traces', t => {
+  const first = fixture(t, { budget: 1 }), second = fixture(t)
+  const firstSymbol = first.symbol('first'), secondSymbol = second.symbol('second')
+  assert.equal(firstSymbol, secondSymbol)
+  second.dispatch = () => second.ret(8)
+  first.dispatch = () => {
+    assert.equal(second.call(secondSymbol)[0], 8n)
+    assert.equal(second.call(second.image.entry)[0], 42n)
+    first.ret(9)
+  }
+  assert.equal(first.call(firstSymbol)[0], 9n)
+  assert.equal(first.blocks, 0)
+  assert.equal(first.trace[0].name, 'first')
+  assert.equal(second.trace[0].name, 'second')
+  assert.throws(() => first.call(first.image.entry), /execution budget/)
+  first.close()
+  assert.equal(second.call(second.image.entry)[0], 42n)
+  assert.equal(second.blocks, 2)
+  assert.equal(second.instructions, 4)
+})
+
+test('ordinary blocks poll the host clock only once per 2048 blocks', t => {
+  const binary = arm64Fixture(words => words(0x200, 0xf1000400, 0x54ffffe1, 0xd65f03c0))
+  const guest = new Arm64(uc, binary, { oil })
+  t.after(() => guest.close())
+  guest.call(guest.image.entry, [1]) // Warm up the translator.
+  const now = t.mock.method(performance, 'now')
+  guest.call(guest.image.entry, [20480])
+  assert.equal(now.mock.callCount(), 10)
+  assert.equal(guest.blocks, 20483)
+})
+
+test('a dispatch can change tracing and the next PC without exposing unbound symbol slots', t => {
+  const guest = fixture(t)
+  const { entry } = guest.image
+  const start = guest.symbol('start')
+  const blocks = []
+  guest.dispatch = () => {
+    guest.options.block = (pc, size) => blocks.push([pc, size])
+    guest.continuation = entry
+  }
+  assert.equal(guest.call(start)[0], 42n)
+  assert.deepEqual(blocks, [[entry, 8]])
+  guest.options.block = undefined
+  assert.equal(guest.call(entry)[0], 42n)
+  assert.equal(blocks.length, 1)
+  for (const address of [start + 4, start + 512]) {
+    assert.throws(() => guest.call(address), new RegExp('at 0x' + address.toString(16)))
+  }
+  assert.equal(guest.calls, 1)
+})
+
+test('invalid 64-bit PCs and trace link registers retain every bit through the Oil host ABI', t => {
+  const events = []
+  const guest = fixture(t, { trace: frame => events.push(frame) })
+  const invalid = 0xff12345678901234n
+  assert.throws(() => guest.call(invalid), /at 0xff12345678901234$/)
+  assert.throws(() => guest.call(guest.image.entry + 8, [invalid]), /at 0xff12345678901234$/)
+  guest.reg(30, invalid)
+  guest.dispatch = () => { guest.continuation = guest.returnAddress }
+  guest.run(guest.symbol('trace'))
+  assert.deepEqual(events, [{ name: 'trace', from: '0xff12345678901234', depth: 0 }])
+  assert.deepEqual(guest.trace, events)
+})
+
+test('Oil checks the exact image, symbol, stack and committed heap extents across growth',t=>{
+  const guest=fixture(t)
+  const heap=guest.arena.base,firstEnd=guest.heapEnd
+  for(const [from,to] of [[guest.image.base,guest.image.base+guest.image.image.length],
+      [0x180000000,0x180800000],[0x300000000,0x300800000],[heap,firstEnd]]) {
+    assert.ok(guest.mappedBytes(from,to-from))
+    assert.ok(guest.mappedBytes(to,0))
+    assert.ok(!guest.mappedBytes(from-1,2))
+    assert.ok(!guest.mappedBytes(to-1,2))
+    assert.ok(!guest.mappedBytes(to,1))
+  }
+  for(const n of [-1,Infinity,NaN,Number.MAX_SAFE_INTEGER,0.5]) {
+    assert.equal(guest.mappedBytes(n,8),false)
+    assert.equal(guest.mappedBytes(heap,n),false)
+  }
+  guest.alloc(0x1100000)
+  assert.ok(guest.mappedBytes(firstEnd-1,2))
+  assert.ok(guest.mappedBytes(heap,0x1000000))
+  assert.equal(guest.mappedBytes(heap,0x1000001),false)
 })

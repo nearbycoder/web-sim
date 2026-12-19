@@ -1,0 +1,178 @@
+// Host-selected bytes are retained as opaque references. The guest receives
+// only a sandbox URL or PickerItem and its corresponding Swift ABI payload.
+extern fn store_data(address:u64,bytes:u64) -> unit needs {native};
+extern fn return_data(bytes:u64) -> unit needs {native};
+extern fn return_string(text:u64) -> unit needs {native};
+extern fn selection_url(index:u64,name:u64) -> u64 needs {native};
+extern fn decoded_component(url:u64) -> u64 needs {native};
+extern fn picker_type(name:bytes) -> u64 needs {native};
+extern fn picker_image(image:u64) -> u64 needs {native};
+extern fn picker_getter(start:u64) -> u64 needs {native};
+extern fn extension_type(parent:u64) -> u64 needs {native};
+extern fn same_type(type:u64,parent:u64) -> bool needs {native};
+extern fn deliver_selection(callback:u64,context:u64,result:u64) -> unit needs {native};
+
+private fn file_types(array:u64) -> unit needs {native} {
+    let count = word_at(sat_add(array,16));
+    if count > 128 { reject("Too many file picker types") };
+    let witness = word_at(sat_sub(picker_type("UTType"),8));
+    let stride = word_at(sat_add(witness,72));
+    for i in range(count) {
+        let ref = word_at(sat_add(array,wrap_add(32,wrap_mul(i,stride))));
+        if !accepted_type(ref) { break }
+    }
+}
+
+private fn picker_request(op:u64) -> unit needs {native} {
+    let photo = op == PICK_PHOTO || op == PICK_PHOTOS;
+    let many = op == PICK_FILES || op == PICK_PHOTOS;
+    let shown = (arg(2) & 1) != 0;
+    let moved = picker_record(photo,arg(1),arg(30));
+    if !shown && moved != 0 { write_byte(moved,1) };
+    if shown || moved != 0 {
+        if photo {
+            let selection = if many { arg(4) } else { word_at(sat_add(arg(3),8)) };
+            let limit = picker_limit(many,(arg(7) & 1) != 0,arg(6));
+            picker_publish(many,limit,many,selection,0,0)
+        } else {
+            file_types(arg(3));
+            let multiple = many && (arg(4) & 1) != 0;
+            let slot = if many { 5 } else { 4 };
+            picker_publish(multiple,picker_limit(multiple,true,0),many,0,arg(slot),retained_capture(arg(slot+1)))
+        }
+    };
+    assign(arg(8),word_at(arg(20)))
+}
+
+private fn reference_array(name:bytes,count:u64) -> u64 needs {native} {
+    let array = allocate(sat_add(32,wrap_mul(count,8)));
+    assign(array,picker_type(name)); assign(sat_add(array,8),3);
+    assign(sat_add(array,16),count); assign(sat_add(array,24),wrap_add(wrap_mul(count,2),1));
+    array
+}
+
+export fn selection_result(binding:u64,count:u64,photo:bool,array:bool,selection:u64,callback:u64,capture:u64) -> unit needs {native} {
+    if count > 32 { reject("Invalid picker selection count") };
+    let closed = allocate(8);
+    assign(closed,0); write_binding(binding,closed,1);
+    if count > 0 {
+        let result = allocate(32);
+        let item = if array {
+            let name = if photo { "Array<PickerItem>" } else { "Array<URL>" };
+            let references = reference_array(name,count);
+            for i in range(count) {
+                assign(sat_add(references,wrap_add(32,wrap_mul(i,8))),selection_ref(i,photo))
+            };
+            references
+        } else { selection_ref(0,photo) };
+        assign(result,item); assign(sat_add(result,8),0); assign(sat_add(result,16),0); assign(sat_add(result,24),0);
+        // Array<URL> travels in registers. A resilient URL uses an indirect
+        // Result, while a photo picker writes its bound selection directly.
+        if photo { write_binding(selection,result,8) }
+        else { deliver_selection(callback,capture,if array { item } else { result }) }
+    }
+}
+
+private fn transfer_picker_item() -> unit needs {native} {
+    if !metadata_matches(arg(1),"Data") { reject("Only Data is available for this picker selection") };
+    if !transfer_file(word_at(arg(20)),arg(0)) {
+        assign(arg(0),0); assign(sat_add(arg(0),8),17293822569102704640)
+    };
+    result_word(20,0); result_word(21,0);
+    write_number(runtime_ref(),"continuation",word_at(sat_add(arg(22),8)))
+}
+
+private fn scoped_access(url:u64,open:bool) -> unit needs {native} {
+    let file = object_at(url);
+    let granted = present(file,"selection");
+    if granted {
+        let count = ref_number(file,"accessCount");
+        write_number(file,"accessCount",if open { sat_add(count,1) } else { sat_sub(count,1) })
+    };
+    result_word(0,if granted && open { 1 } else { 0 })
+}
+
+private fn file_operation(op:u64) -> bool needs {native} {
+    if op == PICK_READ || op == PICK_INFO {
+        let data = op == PICK_READ;
+        file_contents(word_at(arg(if data { 0 } else { 20 })),data,arg(8))
+    } else {
+        if op == PICK_OPEN || op == PICK_CLOSE { scoped_access(word_at(arg(20)),op == PICK_OPEN) };
+        if op == PICK_SUFFIX { return_string(file_suffix(decoded_component(word_at(arg(20))),false)) };
+        if op >= PICK_FILE { picker_request(op) };
+        true
+    }
+}
+
+fn apply_picker(op:u64) -> bool needs {native} {
+    if op >= PICK_GETTER {
+        let type = picker_getter(sat_sub(op,PICK_GETTER));
+        if type != 0 { assign(arg(8),type) };
+        type != 0
+    } else { if op >= PICK_OPEN { file_operation(op) } else {
+        let out = arg(8);
+        if op == PICK_IMAGE { result_word(0,picker_image(arg(0))) };
+        if op == PICK_FULL { add_sheet(false); copy_inline(out,arg(20),8) };
+        if op == PICK_FILTER { assign(out,make_object("PHPickerFilter",literal_ref("image/*"))) };
+        if op == PICK_AUTO || op == PICK_DEFAULT { assign(out,0) };
+        if op == PICK_COMPATIBLE { assign(out,1) };
+        if op == PICK_ITEM_TYPE || op == PICK_UT_TYPE {
+            let name = if op == PICK_ITEM_TYPE { "PickerItem" } else { "UTType" };
+            result_word(0,picker_type(name)); result_word(1,0)
+        };
+        if op == PICK_EXTENSION {
+            let type = extension_type(word_at(arg(2)));
+            assign(out,type); write_byte(sat_add(out,8),if type == 0 { 1 } else { 0 })
+        };
+        if op == PICK_BRIDGE { result_word(0,word_at(arg(20))) };
+        if op == PICK_MIME || op == PICK_PREFERENCE { preferred_type(word_at(arg(20)),op == PICK_MIME) };
+        if op == PICK_CONFORMS { result_word(0,if same_type(property_ref(word_at(arg(20))),property_ref(word_at(arg(0)))) { 1 } else { 0 }) };
+        if op == PICK_SUPPORTED {
+            let array = reference_array("Array<UTType>",1);
+            assign(sat_add(array,32),make_object("UTType",child_ref(property_ref(word_at(arg(20))),"type")));
+            result_word(0,array)
+        };
+        if op == PICK_TRANSFER { transfer_picker_item() };
+        true
+    } }
+}
+
+private fn accepted_type(ref:u64) -> bool needs {native} {
+    let mime = child_ref(property_ref(ref),"mime");
+    let accept = child_ref(child_ref(scope_ref(),"picker"),"accept");
+    if !truthy(mime) { write_number(accept,"length",0); false } else {
+        if list_position(accept,mime,0) == 0 { ref_push(accept,mime) };
+        true
+    }
+}
+private fn preferred_type(ref:u64,mime:bool) -> unit needs {native} {
+    return_string(child_ref(property_ref(ref),if mime { "mime" } else { "ext" }))
+}
+private fn transfer_file(item:u64,result:u64) -> bool needs {native} {
+    let file = object_at(item);
+    if !ref_named(file,"name","PickerItem") { false } else {
+        store_data(result,child_ref(child_ref(file,"value"),"bytes"));
+        true
+    }
+}
+private fn file_contents(url:u64,data:bool,out:u64) -> bool needs {native} {
+    let selection = child_ref(object_at(url),"selection");
+    if selection == 0 { false } else {
+        let bytes = child_ref(selection,"bytes");
+        if data { return_data(bytes) } else {
+            let values = new_record();
+            write_number(values,"size",ref_length(bytes));
+            assign(out,make_object("URLResourceValues",values))
+        };
+        true
+    }
+}
+private fn selection_ref(index:u64,photo:bool) -> u64 needs {native} {
+    let file = ref_item(child_ref(scope_ref(),"selected"),index);
+    if photo { make_object("PickerItem",file) } else {
+        let url = selection_url(index,child_ref(file,"name"));
+        let ref = make_object("NSURL",url);
+        write_ref(object_at(ref),"selection",file);
+        ref
+    }
+}

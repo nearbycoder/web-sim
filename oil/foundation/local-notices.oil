@@ -1,0 +1,172 @@
+// Local notices never leave the simulated device. Only the visible text,
+// badge and a private copy of userInfo can cross to the launch's own inbox.
+extern fn post_local(notice:u64,ack:bool) -> u64 needs {native};
+extern fn is_boolean(value:u64) -> bool needs {native};
+extern fn resume_ready() -> unit needs {native};
+extern fn queue_local_reply(block:u64,status:u64) -> unit needs {native};
+extern fn copy_notice_data(data:u64) -> u64 needs {native};
+extern fn cancel_local_notices(identifiers:u64) -> unit needs {native};
+
+fn local_content(obj:u64) -> u64 needs {native} {
+    let held=value_of(obj);
+    if held!=0 { held } else {
+        let value=new_record();
+        set_value(obj,value);
+        value
+    }
+}
+fn content_string(value:u64,key:bytes) -> u64 needs {native} {
+    let s=get_ref(value,key);
+    if is_string(s) { s } else { text("") }
+}
+fn content_property(s:bytes) -> bytes {
+    if equal(s,"setTitle:") { "title" } else {
+    if equal(s,"setSubtitle:") { "subtitle" } else {
+    if equal(s,"setBody:") { "body" } else {
+    if equal(s,"setThreadIdentifier:") { "threadIdentifier" } else {
+    if equal(s,"setCategoryIdentifier:") { "categoryIdentifier" } else { "" }
+    }}}}
+}
+fn notice_content_message(obj:u64,mutable:bool,s:bytes) -> bool needs {native} {
+    if record_of(obj)==0 || equal(s,"alloc") || equal(s,"new") { false } else {
+    let value=local_content(obj);
+    let key=content_property(s);
+    if mutable && len(key)!=0 {
+        set_ref(value,key,arg(2)); true
+    } else { if mutable && equal(s,"setUserInfo:") {
+        let data=copy_notice_data(arg(2));
+        set_ref(value,"data",data);
+        set_bool(value,"invalid",data==0 && reg(2)!=0);
+        true
+    } else { if mutable && equal(s,"setBadge:") {
+        set_ref(value,"badge",arg(2)); true
+    } else { if mutable && equal(s,"setSound:") {
+        // A sound can be attached and read back. The simulated inbox is silent.
+        set_number(value,"sound",reg(2)); true
+    } else { if equal(s,"title") || equal(s,"body") || equal(s,"subtitle") ||
+        equal(s,"threadIdentifier") || equal(s,"categoryIdentifier") {
+        result(make_object("NSString",content_string(value,s))); true
+    } else { if equal(s,"badge") { result(boxed_value(get_ref(value,"badge"))); true }
+    else { if equal(s,"sound") { result(number(value,"sound")); true }
+    else { if equal(s,"userInfo") {
+        let data=get_ref(value,"data");
+        result(make_object("NSDictionary",if data==0 { new_record() } else { data })); true
+    } else { if equal(s,"copy") || equal(s,"mutableCopy") {
+        let cls=if equal(s,"copy") { "UNNotificationContent" } else { "UNMutableNotificationContent" };
+        result(make_object(cls,clone_record(value))); true
+    } else { false } } } } } } } } } }
+}
+fn notice_request_message(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"requestWithIdentifier:content:trigger:") {
+        let request=new_record();
+        let name=get_ref(record_of(reg(3)),"name");
+        if text_matches(name,"UNMutableNotificationContent") || text_matches(name,"UNNotificationContent") {
+            let snapshot=clone_record(local_content(reg(3)));
+            set_number(request,"content",make_object("UNNotificationContent",snapshot))
+        };
+        set_ref(request,"identifier",arg(2));
+        set_number(request,"trigger",reg(4));
+        result(make_object("UNNotificationRequest",request)); true
+    } else { if equal(s,"identifier") { result(boxed_value(get_ref(value_of(obj),s))); true }
+    else { if equal(s,"content") || equal(s,"trigger") { result(number(value_of(obj),s)); true }
+    else { false } } }
+}
+// The OS errors concern authorization and an empty payload. Simulator-only
+// failures are distinguishable without disclosing the attempted content.
+fn notice_error(status:u64) -> u64 needs {native} {
+    if status==0 { 0 } else {
+        let e=new_record();
+        if status<=2 {
+            set_text(e,"domain","UNErrorDomain");
+            set_number(e,"code",if status==1 { 1 } else { 1401 });
+            set_text(e,"description",if status==1 { "Notifications are not allowed." } else { "The notification has no content." })
+        } else {
+            set_text(e,"domain","WebSimNotificationErrorDomain");
+            set_number(e,"code",sat_sub(status,2));
+            set_text(e,"description",if status==3 { "Only immediate local notifications are supported." } else {
+                if status==4 { "The simulated notification center is unavailable." } else { "Unsupported local notification data." }
+            })
+        };
+        make_object("NSError",e)
+    }
+}
+export fn notice_completion(block:u64,status:u64) -> unit needs {native} {
+    if block!=0 {
+        let ignored=call_guest(at(block,16),block,notice_error(status),0,0,0,0,0);
+    }
+}
+export fn notice_acknowledged(block:u64,available:bool,delivered:bool) -> unit needs {native} {
+    notice_completion(block,delivery_status(available,delivered))
+}
+private fn delivery_status(available:bool,delivered:bool) -> u64 {
+    if !available { 4 } else { if delivered { 0 } else { 1 } }
+}
+
+// Retire the block before entering any guest callback. An acknowledgement
+// can run more notifications, but cannot acknowledge the same block twice.
+export fn notification_result(result:u64) -> bool needs {native} {
+    let pending=get_ref(runtime_state(),"pendingNotices");
+    let key=get_ref(result,"id");
+    let block=as_number(map_get(pending,key));
+    if block==0 { false } else {
+        let removed=map_delete(pending,key);
+        begin_guest();
+        let delivered=get_ref(result,"delivered");
+        notice_acknowledged(block,is_boolean(delivered),truthy(delivered));
+        resume_ready();
+        true
+    }
+}
+fn submit_notice() -> unit needs {native} {
+    let request=arg(2);
+    let content=value_of(number(request,"content"));
+    let title=content_string(content,"title");
+    let body=content_string(content,"body");
+    let subtitle=content_string(content,"subtitle");
+    let block=retained_block(reg(3));
+    let status=if notification_status()!=2 { 1 } else {
+        if !text_matches(get_ref(record_of(reg(2)),"name"),"UNNotificationRequest") ||
+            !is_string(get_ref(request,"identifier")) || truth(content,"invalid") { 5 } else {
+        if number(request,"trigger")!=0 { 3 } else {
+        if content==0 || (ref_length(title)==0 && ref_length(subtitle)==0 && ref_length(body)==0 && !present(content,"badge")) { 2 } else {
+        if !truth(options(),"post") { 4 } else { 0 }
+    }}}};
+    if status!=0 {
+        if block!=0 { queue_local_reply(block,status) };
+        let event=new_record();
+        set_number(event,"status",status);
+        info("notification.rejected",event)
+    } else {
+        let notice=new_record();
+        set_ref(notice,"identifier",get_ref(request,"identifier"));
+        set_ref(notice,"title",title);
+        set_ref(notice,"body",if ref_length(subtitle)==0 { body } else {
+            if ref_length(body)==0 { subtitle } else { concat_text(concat_text(subtitle,text("\n")),body) }
+        });
+        set_ref(notice,"data",get_ref(content,"data"));
+        set_ref(notice,"badge",get_ref(content,"badge"));
+        let reply=post_local(notice,block!=0);
+        if block!=0 {
+            if truth(reply,"pending") { map_set(get_ref(runtime_state(),"pendingNotices"),get_ref(reply,"pending"),numeric_ref(block)) }
+            else { queue_local_reply(block,delivery_status(is_boolean(reply),truthy(reply))) }
+        }
+    }
+}
+fn local_notice_message(obj:u64,name:bytes,s:bytes) -> bool needs {native} {
+    if equal(name,"UNMutableNotificationContent") || equal(name,"UNNotificationContent") {
+        notice_content_message(obj,equal(name,"UNMutableNotificationContent"),s)
+    } else { if equal(name,"UNNotificationRequest") { notice_request_message(obj,s) }
+    else { if equal(name,"UNUserNotificationCenter") && equal(s,"addNotificationRequest:withCompletionHandler:") {
+        submit_notice(); true
+    } else { if equal(name,"UNNotificationSound") && equal(s,"defaultSound") {
+        result(shared_object(name)); true
+    } else { if equal(name,"UNTimeIntervalNotificationTrigger") && equal(s,"triggerWithTimeInterval:repeats:") {
+        // Keep a non-nil trigger so add always rejects the unsupported schedule.
+        result(make_object(name,0)); true
+    } else { if equal(name,"NSError") && equal(s,"domain") { result(boxed_value(get_ref(value_of(obj),"domain"))); true }
+    else { if equal(name,"NSError") && equal(s,"code") { result(number(value_of(obj),"code")); true }
+    else { if equal(name,"NSError") && equal(s,"localizedDescription") {
+        let e=value_of(obj);
+        result(make_object("NSString",if truth(e,"description") { get_ref(e,"description") } else { localized_error(e) })); true
+    } else { false } } } } } } } }
+}

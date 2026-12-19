@@ -1,0 +1,107 @@
+// Exact sizes of guest allocations, distinct from aligned free-list spans.
+// 64 MiB at 16-byte alignment gives 2^22 possible object addresses. Store
+// four (size + 1) values per cell. A 65535 marker redirects to the large
+// table. Two such objects cannot start in the same 64 KiB region, since
+// each consumes at least 65536 bytes after alignment.
+const TOP:u64 = 2162784;
+const BLOCK_COUNT:u64 = 2162785;
+const LENGTHS:u64 = 2162816;
+const LARGE:u64 = 3211392;
+const STARTS:u64 = 3212416;
+const EXTENDS:u64 = 3277952;
+const MARKS:u64 = 3343489;
+
+private fn factor(p:u64) -> u64 {
+    let index = p & 48;
+    if index == 0 { 1 } else {
+    if index == 16 { 65536 } else { if index == 32 { 4294967296 } else { 281474976710656 } } }
+}
+fn size_link(p:u64) -> u64 needs {native} {
+    let slot = sat_add(LENGTHS,p/64);
+    let code = (cell(slot)/factor(p)) & 65535;
+    if code == 65535 { cell(sat_add(LARGE,p/65536)) } else { code }
+}
+fn record_length(p:u64,link:u64) -> unit needs {native} {
+    let slot = sat_add(LENGTHS,p/64);
+    let multiple = factor(p);
+    let old = cell(slot);
+    let code = if link >= 65535 { save(sat_add(LARGE,p/65536),link); 65535 } else { link };
+    let clear = old ^ (old & wrap_mul(65535,multiple));
+    save(slot,clear | wrap_mul(code,multiple))
+}
+export fn used() -> u64 needs {native} { cell(TOP) }
+export fn block_count() -> u64 needs {native} { cell(BLOCK_COUNT) }
+export fn allocation(pointer:u64) -> u64 needs {native} {
+    if pointer < cell(BASE) || (pointer & 15) != 0 { 0 } else {
+        let p = sat_sub(pointer,cell(BASE));
+        if p >= used() { 0 } else { size_link(p) }
+    }
+}
+
+// A successful result is a guest address. The ARM64 heap begins above
+// page zero. Reserve 0 for exhaustion and 1 for a bad alignment.
+export fn allocate(bytes:u64,alignment:u64) -> u64 needs {native} {
+    let capacity = sat_sub(cell(LIMIT),cell(BASE));
+    if bytes > capacity { 0 } else {
+    if alignment == 0 || alignment > capacity || (alignment & sat_sub(alignment,1)) != 0 { 1 } else {
+        let free = take(bytes,alignment);
+        let mask = if alignment <= 16 { 15 } else { sat_sub(alignment,1) };
+        let next = sat_add(used(),mask);
+        let start = if free == 0 { next ^ (next & mask) } else { sat_sub(free,1) };
+        let size = if bytes == 0 { 1 } else { bytes };
+        let end = sat_add(start,size);
+        if end > capacity { 0 } else {
+            if end > used() { save(TOP,end) };
+            save(BLOCK_COUNT,sat_add(block_count(),1));
+            record_length(start,sat_add(bytes,1));
+            let word = start/1024;
+            let at = sat_add(STARTS,word);
+            save(at,cell(at) | bit(start));
+            // Record only the block crossing each 1 KiB boundary. A
+            // one-past-end pointer on a boundary is a valid Swift root.
+            for i in range(sat_sub(end/1024,word)) {
+                save(sat_add(EXTENDS+1,sat_add(word,i)),sat_add(start,1))
+            };
+            sat_add(cell(BASE),start)
+        }
+    }}
+}
+
+// In one 1 KiB bucket a 64-bit mask identifies all possible block starts.
+// Pick the latest start at or before the pointer, falling back to the block
+// crossing the bucket boundary. Recheck the exact length on every lookup:
+// a swept or shortened block can leave an obsolete boundary hint behind.
+fn owning_link(p:u64) -> u64 needs {native} {
+    let word = p/1024;
+    let mask = bit(p);
+    let bits = if p == INVALID { 0 } else { cell(sat_add(STARTS,word)) & (mask | sat_sub(mask,1)) };
+    let link = if bits == 0 { cell(sat_add(EXTENDS,word)) } else {
+        sat_add(wrap_mul(word,1024),sat_add(wrap_mul(16,sat_sub(63,leading_zeros(bits))),1))
+    };
+    if link == 0 { 0 } else {
+        let start = sat_sub(link,1);
+        let size = size_link(start);
+        if size == 0 || p >= sat_add(start,size) { 0 } else { link }
+    }
+}
+export fn owner(pointer:u64) -> u64 needs {native} {
+    let p = sat_sub(pointer,cell(BASE));
+    if pointer < cell(BASE) || p > used() { 0 } else {
+        let link = owning_link(p);
+        if link == 0 { 0 } else { sat_add(cell(BASE),sat_sub(link,1)) }
+    }
+}
+export fn mark(pointer:u64) -> u64 needs {native} {
+    let address = owner(pointer);
+    if address == 0 { 0 } else {
+        let p = sat_sub(address,cell(BASE));
+        let at = sat_add(MARKS,p/1024);
+        let bits = cell(at);
+        let mask = bit(p);
+        if bits & mask != 0 { 0 } else {
+            save(at,bits | mask);
+            enqueue(p/1024,mask);
+            address
+        }
+    }
+}

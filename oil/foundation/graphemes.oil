@@ -1,0 +1,153 @@
+// A native Swift index stores a UTF-8 byte offset.
+// The host supplies Unicode grapheme segmentation. For ASCII with no
+// CRLF pairs, the grapheme number equals the byte offset.
+record Bounds(lo:u64,hi:u64);
+extern fn segments(s:u64) -> u64 needs {native};
+
+fn ascii_text(s:u64) -> bool needs {native} {
+    fold i in range(ref_length(s)) with ok=true { ok && code_unit(s,i)<128 }
+}
+
+fn graphemes(s:u64) -> u64 needs {native} {
+    let runtime=runtime_state();
+    let last=get_ref(runtime,"lastString");
+    if last!=0 && same_ref(get_ref(last,"s"),s) { last } else {
+        let record=new_record();
+        let simple=ascii_text(s) && text_index(s,"\r\n",0)==ref_length(s);
+        let chars=if simple { s } else { segments(s) };
+        set_ref(record,"s",s);
+        set_ref(record,"chars",chars);
+        set_ref(record,"offsets",if simple { 0 } else { grapheme_offsets(chars) });
+        set_ref(runtime,"lastString",record);
+        record
+    }
+}
+export fn string_indices(input:u64) -> u64 needs {native} { graphemes(get_ref(input,"s")) }
+
+
+// Segment boundaries are UTF-16 offsets in the platform API. Count a
+// surrogate pair as four UTF-8 bytes. An unmatched surrogate encodes as
+// one three-byte replacement character.
+fn utf8_width(s:u64,j:u64) -> u64 needs {native} {
+    let c=code_unit(s,j);
+    if c<128 { 1 } else { if c<2048 { 2 } else {
+        if c>=55296 && c<=56319 {
+            let next=code_unit(s,sat_add(j,1));
+            if next>=56320 && next<=57343 { 2 } else { 3 }
+        } else { if c>=56320 && c<=57343 && j>0 {
+            let prior=code_unit(s,sat_sub(j,1));
+            if prior>=55296 && prior<=56319 { 2 } else { 3 }
+        } else { 3 } }
+    } }
+}
+export fn grapheme_offsets(chars:u64) -> u64 needs {native} {
+    let offsets=new_array();
+    append_number(offsets,0);
+    let mark=scope_mark();
+    let total=fold i in range(ref_length(chars)) with cursor=0 {
+        let ch=ref_item(chars,i);
+        let end=fold j in range(ref_length(ch)) with pos=cursor { sat_add(pos,utf8_width(ch,j)) };
+        append_number(offsets,end);
+        scope_release(mark);
+        end
+    };
+    offsets
+}
+fn character_count(t:u64) -> u64 needs {native} { ref_length(get_ref(t,"chars")) }
+export fn grapheme_position(t:u64,raw:u64) -> u64 needs {native} {
+    let offset=raw/65536;
+    let boundaries=get_ref(t,"offsets");
+    if boundaries==0 { offset } else {
+        let size=ref_length(boundaries);
+        let bounds=fold i in range(32) with b=Bounds(0,size) {
+            if b.lo==b.hi { b } else {
+                let mid=sat_add(b.lo,b.hi)/2;
+                if number_item(boundaries,mid)<offset { Bounds(sat_add(mid,1),b.hi) }
+                else { Bounds(b.lo,mid) }
+            }
+        };
+        if bounds.lo<size && number_item(boundaries,bounds.lo)==offset { bounds.lo }
+        else { 18446744073709551615 }
+    }
+}
+export fn grapheme_at(t:u64,i:u64) -> u64 needs {native} {
+    let boundaries=get_ref(t,"offsets");
+    let offset=if boundaries==0 { i } else { number_item(boundaries,i) };
+    wrap_mul(offset,65536)|(if i==0 { 15 } else { 7 })
+}
+fn move_index(base:u64,distance:u64,limited:bool) -> unit needs {native} {
+    let t=graphemes(string_reg(base));
+    let i=grapheme_position(t,reg(0));
+    let next=wrap_add(i,distance);
+    let end=if limited { grapheme_position(t,reg(2)) } else { 0 };
+    // Swift offsets are signed. A negative result wraps past the largest
+    // valid position. A limit only constrains motion in its direction.
+    let beyond=if distance<SIGN { end>=i && next>end } else { end<=i && next<end };
+    if next>character_count(t) || limited && beyond { result_pair(0,1) }
+    else { result_pair(grapheme_at(t,next),0) }
+}
+fn distance(first:u64,last:u64) -> unit needs {native} {
+    save(WORDS,wrap_sub(last,first));
+    return_words(WORDS,1)
+}
+fn character_at(base:u64) -> unit needs {native} {
+    let t=graphemes(string_reg(base));
+    let i=grapheme_position(t,reg(0));
+    return_string(if i<character_count(t) { ref_item(get_ref(t,"chars"),i) } else { 0 })
+}
+fn iterate_string(p:u64) -> unit needs {native} {
+    let offset=at(p,16);
+    if offset>=at(p,24) { result_pair(0,0) } else {
+        let t=graphemes(string_at(p));
+        let i=grapheme_position(t,wrap_mul(offset,65536));
+        if i>=character_count(t) { result_pair(0,0) } else {
+            set_at(p,16,grapheme_at(t,sat_add(i,1))/65536);
+            return_string(ref_item(get_ref(t,"chars"),i))
+        }
+    }
+}
+fn character_slice(chars:u64,a:u64,b:u64) -> u64 needs {native} {
+    let part=substring(chars,a,b);
+    if is_string(part) { part } else { join_text(part,"") }
+}
+fn remove_range(p:u64) -> unit needs {native} {
+    let t=graphemes(string_at(p));
+    let chars=get_ref(t,"chars");
+    let n=ref_length(chars);
+    let a=grapheme_position(t,reg(0));
+    let b=grapheme_position(t,reg(1));
+    if b<a || b>n { fail("Invalid Swift string range") };
+    write_string(p,concat_text(character_slice(chars,0,a),character_slice(chars,b,n)))
+}
+fn string_range_import(name:bytes) -> bool needs {native} {
+    if equal(name,"_$sSsySsSnySS5IndexVGcig") || equal(name,"_$sSSySsSnySS5IndexVGcig") {
+        let base=if begins(name,"_$sSs") { 4 } else { 2 };
+        save(WORDS,reg(0)); save(WORDS+1,reg(1));
+        save(WORDS+2,reg(base)); save(WORDS+3,reg(sat_add(base,1))); return_words(WORDS,4); true
+    } else { if equal(name,"_$sSsySsSScfC") {
+        save(WORDS,15); save(WORDS+1,wrap_mul(ref_length(encode_text(string_reg(0))),65536)|7);
+        save(WORDS+2,reg(0)); save(WORDS+3,reg(1)); return_words(WORDS,4); true
+    } else { if equal(name,"_$sSs8UTF8ViewV8distance4from2toSiSS5IndexV_AGtF") {
+        distance(reg(0)/65536,reg(1)/65536); true
+    } else { if equal(name,"_$sSs8distance4from2toSiSS5IndexV_AEtF") || equal(name,"_$sSS8distance4from2toSiSS5IndexV_AEtF") {
+        let t=graphemes(string_reg(if begins(name,"_$sSs") { 4 } else { 2 }));
+        distance(grapheme_position(t,reg(0)),grapheme_position(t,reg(1))); true
+    } else { if equal(name,"_$sSS8IteratorV4nextSJSgyF") { iterate_string(reg(20)); true }
+    else { if equal(name,"_$sSS14removeSubrangeyySnySS5IndexVGF") { remove_range(reg(20)); true }
+    else { if equal(name,"_$sSsySJSS5IndexVcig") { character_at(3); true }
+    else { if equal(name,"_$sSSySJSS5IndexVcig") { character_at(1); true }
+    else { if equal(name,"_$sSS5countSivg") { result(character_count(graphemes(string_reg(0)))); true }
+    else { false } } } } } } } } }
+}
+fn string_index_import(name:bytes) -> bool needs {native} {
+    if equal(name,"_$sSs5index5afterSS5IndexVAD_tF") { move_index(3,1,false); true }
+    else { if equal(name,"_$sSs5index_8offsetBy07limitedC0SS5IndexVSgAE_SiAEtF") { move_index(5,reg(1),true); true }
+    else { if equal(name,"_$sSS5index5afterSS5IndexVAD_tF") { move_index(1,1,false); true }
+    else { if equal(name,"_$sSS5index6beforeSS5IndexVAD_tF") { move_index(1,18446744073709551615,false); true }
+    else { if equal(name,"_$sSS5index_8offsetBySS5IndexVAD_SitF") { move_index(2,reg(1),false); true }
+    else { if equal(name,"_$sSS5index_8offsetBy07limitedC0SS5IndexVSgAE_SiAEtF") { move_index(3,reg(1),true); true }
+    else { if equal(name,"_$sSS14_fromSubstringySSSshFZ") { return_string(substring_reg()); true }
+    else { if equal(name,"_$sSs10lowercasedSSyF") { return_string(lowercase(substring_reg())); true }
+    else { if equal(name,"_$sSs10uppercasedSSyF") { return_string(uppercase(substring_reg())); true }
+    else { false } } } } } } } } }
+}

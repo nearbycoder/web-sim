@@ -1,0 +1,251 @@
+// Diagnostic scanning uses a bounded workspace beyond the event table.
+// Only ASCII syntax matters. Non-ASCII code units are opaque separators,
+// never low-byte aliases for punctuation, schemes or framework names.
+const SAMPLE_LENGTH:u64=15;
+const SAMPLE:u64=4096;
+const CHUNK:u64=16384;
+extern fn read_sample(offset:u64,at:u64,n:u64) -> unit needs { native };
+
+// The public byte-slice scanner can also consume a borrowed page. A
+// zero-length slice sees that page only inside this synchronous sample.
+fn size_of(s:bytes) -> u64 needs { native } {
+    if len(s)==0 { cell(SAMPLE_LENGTH) } else { len(s) }
+}
+fn probe(s:bytes,at:u64,otherwise:u64) -> u64 needs { native } {
+    if len(s)>0 { byte_or(s,at,otherwise) } else { if at>=cell(SAMPLE_LENGTH) { otherwise } else {
+        let data=cell(SAMPLE/8+(at&32767)/8);
+        let pair=if (at&4)!=0 { data/4294967296 } else { data };
+        let single=if (at&2)!=0 { pair/65536 } else { pair };
+        (if (at&1)!=0 { single/256 } else { single })&255
+    } }
+}
+fn sample(offset:u64,n:u64) -> unit needs { native } {
+    read_sample(offset,SAMPLE,n);
+    save(SAMPLE_LENGTH,n)
+}
+fn erase_sample(n:u64) -> unit needs { native } {
+    save(SAMPLE_LENGTH,0);
+    for i in range(((n&131071)+7)/8) { save(SAMPLE/8+i,0) }
+}
+
+fn digit(c:u64) -> bool { c>=48 && c<=57 }
+fn word(c:u64) -> bool { digit(c) || c==95 || ((c|32)>=97 && (c|32)<=122) }
+fn prefix(s:bytes,start:bytes) -> bool needs { native } {
+    size_of(s)>=len(start) && fold i in range(len(start)) with yes=true {
+        yes && probe(s,i,0)==byte_or(start,i,0)
+    }
+}
+fn framework(s:bytes,start:bytes) -> bool needs { native } {
+    prefix(s,start) && !word(probe(s,len(start),0))
+}
+
+// Error messages may include an arbitrarily long, otherwise innocuous
+// response. Scan once, keeping the URL parser state across input chunks.
+// Low bits hold redacted, storage, limit, unsupported and reset in order.
+// The upper bits track a scheme name (32), colon (64), first slash (96).
+fn lower(c:u64) -> u64 {
+    if c>=65 && c<=90 { c|32 } else { c }
+}
+fn matches(s:bytes,at:u64,phrase:bytes,ignore_case:bool) -> bool needs { native } {
+    sat_add(at,len(phrase))<=size_of(s) && fold i in range(len(phrase)) with same=true {
+        let c=probe(s,sat_add(at,i),0);
+        same && (if ignore_case { lower(c) } else { c })==byte_or(phrase,i,0)
+    }
+}
+fn whole(s:bytes,at:u64,phrase:bytes,ignore_case:bool) -> bool needs { native } {
+    matches(s,at,phrase,ignore_case) && !word(probe(s,sat_add(at,len(phrase)),0))
+}
+fn word_flags(s:bytes,at:u64,c:u64) -> u64 needs { native } {
+    if at!=0 && word(probe(s,sat_sub(at,1),0)) { 0 } else {
+        if (lower(c)==97 && whole(s,at,"authorization",true)) ||
+           (lower(c)==98 && whole(s,at,"bearer",true)) ||
+           (lower(c)==99 && whole(s,at,"cookie",true)) { 1 } else {
+            if (c==98 && whole(s,at,"budget reached",false)) ||
+               (c==101 && whole(s,at,"exceeded the heap limit",false)) { 4 } else { 0 }
+        }
+    }
+}
+fn heading(s:bytes) -> u64 needs { native } {
+    if prefix(s,"Guest storage was reset") { 16 } else {
+        if prefix(s,"Unimplemented iOS import") || prefix(s,"Unsupported Objective-C message") ||
+            framework(s,"Unsupported UIKit") || framework(s,"Unsupported SwiftUI") || framework(s,"Unsupported Foundation") {
+            8
+        } else { 0 }
+    }
+}
+fn scan_byte(s:bytes,at:u64,bits:u64) -> u64 needs { native } {
+    let c=probe(s,at,0);
+    let scheme=bits&96;
+    if c==63 || c==38 || c==61 || (scheme==96 && c==47) { 1 } else {
+        let alpha=lower(c)>=97 && lower(c)<=122;
+        let step=if alpha || (scheme==32 && (word(c) || c==43 || c==46 || c==45)) { 32 } else {
+            if scheme==32 && c==58 { 64 } else { if scheme==64 && c==47 { 96 } else { 0 } }
+        };
+        let storage=lower(c)==103 && matches(s,at,"guest storage",true);
+        (bits&31) | step | word_flags(s,at,c) | (if storage { 2 } else { 0 })
+    }
+}
+// A continuation includes one preceding byte for the word boundary and
+// 32 extra bytes at the end for a phrase that straddles the next chunk.
+export fn scan_issue(s:bytes,more:bool,count:u64,prior:u64) -> u64 needs { native } {
+    let start=if more { 1 } else { 0 };
+    let flags=if more { prior } else { heading(s) };
+    fold i in range(count) with state=flags {
+        if (state&1)!=0 { state } else { scan_byte(s,sat_add(start,i),state) }
+    }
+}
+export fn issue_kind(flags:u64,syntax:bool,browser:bool) -> bytes {
+    if syntax || (flags&1)!=0 { "response" } else {
+    if (flags&16)!=0 { "reset" } else {
+    if browser || (flags&2)!=0 { "storage" } else {
+    if (flags&8)!=0 { "unsupported" } else {
+    if (flags&4)!=0 { "limit" } else { "runtime" }
+    }}}}
+}
+export fn issue_reason(kind:bytes) -> bytes {
+    if equal(kind,"response") { "The app could not process a platform response." } else {
+    if equal(kind,"reset") { "App data was cleared. Reopen the app." } else {
+    if equal(kind,"storage") { "The browser could not access saved app data." } else { "" }
+    }}
+}
+export fn issue_category(kind:bytes) -> bytes {
+    if equal(kind,"reset") { "storage" } else { kind }
+}
+export fn issue_cap() -> u64 { 420 }
+
+fn is_method(n:u64) -> bool needs { native } {
+    if n==3 { matches("",0,"GET",false) || matches("",0,"PUT",false) }
+    else { if n==4 { matches("",0,"HEAD",false) || matches("",0,"POST",false) || matches("",0,"COPY",false) || matches("",0,"MOVE",false) || matches("",0,"LOCK",false) }
+    else { if n==5 { matches("",0,"PATCH",false) || matches("",0,"MKCOL",false) }
+    else { if n==6 { matches("",0,"DELETE",false) || matches("",0,"UNLOCK",false) || matches("",0,"REPORT",false) || matches("",0,"SEARCH",false) }
+    else { if n==7 { matches("",0,"OPTIONS",false) }
+    else { if n==8 { matches("",0,"PROPFIND",false) }
+    else { n==9 && matches("",0,"PROPPATCH",false) } } } } } }
+}
+
+// String fields are restricted to HTTP methods, public framework metadata
+// and hexadecimal addresses. Screen every chunk before any truncation.
+export fn field_kind(key:bytes) -> u64 {
+    if equal(key,"method") { 1 } else {
+    if equal(key,"type") || equal(key,"handler") || equal(key,"framework") ||
+        equal(key,"permission") || equal(key,"transport") { 2 } else {
+    if equal(key,"address") || equal(key,"init") || equal(key,"body") ||
+        equal(key,"content") || equal(key,"callback") || equal(key,"result") { 3 } else { 0 }
+    }}
+}
+export fn field_chunk(kind:u64,s:bytes,first:bool) -> bool needs { native } {
+    if kind==2 {
+        fold i in range(size_of(s)) with valid=true {
+            let c=probe(s,i,0);
+            valid && c!=63 && c!=38 && c!=61 && c!=47 && c!=58 && c!=64
+        }
+    } else {
+        kind==3 && (!first || (size_of(s)>2 && probe(s,0,0)==48 && (probe(s,1,0)|32)==120)) &&
+        fold i in range(size_of(s)) with valid=true {
+            let c=probe(s,i,0);
+            valid && ((first && i<2) || digit(c) || ((c|32)>=97 && (c|32)<=102))
+        }
+    }
+}
+export fn safe_window(s:bytes) -> bool needs { native } {
+    size_of(s)>0 && size_of(s)<=80 && fold i in range(size_of(s)) with valid=true {
+        let c=probe(s,i,0);
+        valid && (word(c) || c==46 || c==45)
+    }
+}
+
+// One prior code unit preserves the word boundary. The longest
+// phrase and its delimiter fit in the lookahead. Window and field
+// lengths count the original UTF-16 units used by the host's slice.
+fn read_issue(size:u64) -> u64 needs { native } {
+    let total=size&4294967295;
+    fold block in range((total+CHUNK-1)/CHUNK) with flags=0 {
+        if (flags&1)!=0 { flags } else {
+            let at=(block&262143)*CHUNK;
+            let remaining=sat_sub(total,at);
+            let n=if remaining>CHUNK { CHUNK } else { remaining };
+            let extra=if remaining>CHUNK+32 { CHUNK+32 } else { remaining };
+            let start=sat_sub(at,1);
+            let count=(extra&32767)+(if block>0 { 1 } else { 0 });
+            sample(start,count);
+            let next_flags=scan_issue("",block>0,n,flags);
+            erase_sample(count);
+            next_flags
+        }
+    }
+}
+// A retained length includes a sentinel so the empty label is distinct
+// from a rejected value. Reject the whole label on an unsafe suffix.
+export fn inspect_text(kind:u64,units:u64) -> u64 needs { native } {
+    let total=units&4294967295;
+    if kind==0 { read_issue(total) }
+    else { if kind==1 {
+        if total<3 || total>9 { 0 } else {
+            sample(0,total);
+            let valid=is_method(total);
+            erase_sample(total);
+            if valid { total+1 } else { 0 }
+        }
+    } else { if kind==4 {
+        if total==0 || total>80 { 0 } else {
+            sample(0,total);
+            let valid=safe_window("");
+            erase_sample(total);
+            if valid { total+1 } else { 0 }
+        }
+    } else {
+        let ok=fold i in range((total+CHUNK-1)/CHUNK) with valid=kind==2 || (kind==3 && total>2) {
+            if !valid { false } else {
+                let at=(i&262143)*CHUNK;
+                let left=sat_sub(total,at);
+                let count=if left>CHUNK { CHUNK } else { left };
+                sample(at,count);
+                let accepted=field_chunk(kind,"",i==0);
+                erase_sample(count);
+                accepted
+            }
+        };
+        if !ok { 0 } else { if kind==2 && total>120 { 121 } else { total+1 } }
+    } } }
+}
+export fn inspect_field(key:bytes,units:u64) -> u64 needs { native } {
+    let kind=field_kind(key);
+    if kind==0 { 0 } else { inspect_text(kind,units) }
+}
+
+// View IDs refer to host-interned strings for this batch only. Repeated
+// evaluations of one SwiftUI body should not crowd out framework events.
+export fn record_event(view:u64) -> bool needs { native } {
+    // The diagnostic cap must never suppress a real body invalidation.
+    if view!=0 { save(INVALIDATED,1) };
+    let count=cell(BODIES);
+    let full=cell(EVENTS)>=96;
+    let duplicate=!full && view!=0 && fold i in range(count) with yes=false {
+        yes || cell(sat_add(VIEWS,i))==view
+    };
+    if full || duplicate { false } else {
+        if view!=0 { save(sat_add(VIEWS,count),view); save(BODIES,sat_add(count,1)) };
+        let total=next(EVENTS);
+        true
+    }
+}
+export fn clear_events() -> unit needs { native } {
+    save(EVENTS,0);
+    save(BODIES,0);
+    save(INVALIDATED,0)
+}
+
+// A short timer may only wake another task. Preserve the held contact and
+// avoid transferring a complete scene when it is still the same object.
+export fn publish(background:bool,same_tree:bool,same_page:bool,count:u64,overlay:bool,back:bool) -> bytes needs { native } {
+    let presentation=(if overlay { 1 } else { 0 }) | (if back { 2 } else { 0 });
+    if background && same_tree && same_page && count==cell(PAGE_COUNT) && !overlay &&
+        presentation==cell(PRESENTATION) && cell(INVALIDATED)==0 {
+        if cell(EVENTS)==0 { "" } else { "events" }
+    } else {
+        save(PAGE_COUNT,count);
+        save(PRESENTATION,presentation);
+        "frame"
+    }
+}
+export fn frame_sent() -> unit needs { native } { save(FRAME,1) }

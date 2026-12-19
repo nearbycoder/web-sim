@@ -1,0 +1,52 @@
+// Runtime TypeLayout records live in ARM64 memory. Read each width and
+// flags word once, preserving only the properties inherited by a tuple.
+// The offset vector reuses the 4,096 cells from type_fields. No guest
+// code runs while measuring a layout.
+record AggregateLayout(size:u64,mask:u64,properties:u64);
+const FIELD_OFFSETS:u64 = 196608;
+const TUPLE_INHERITED_FLAGS:u64 = 1114112; // non-POD and non-bitwise-takable
+
+private fn measure_fields(vector:u64,count:u64,registers:bool,object:bool) -> AggregateLayout needs {native} {
+    let initial=if object { AggregateLayout(16,7,0) } else { AggregateLayout(0,0,0) };
+    // Retire each buffered pointer in place as its offset becomes known.
+    let buffered=count>=16;
+    if buffered { read_buffer(FIELD_OFFSETS*8,vector,wrap_mul(count,8)) };
+    fold i in range(count) with result=initial {
+        let slot=sat_add(FIELD_OFFSETS,i);
+        let address=if buffered { cell(slot) } else { if registers { read_register(sat_add(i,1)) }
+            else { load_pointer(sat_add(vector,wrap_mul(i,8))) } };
+        let width=load_word(address);
+        let flags=load_u32(sat_add(address,16));
+        let mask=flags & 255;
+        if width>4194304 || (sat_add(mask,1) & mask)!=0 { coding_fault("Invalid Swift field layout") };
+        let offset=sat_add(result.size,mask) & (18446744073709551615 ^ mask);
+        let saved=put_cell(slot,offset);
+        AggregateLayout(sat_add(offset,width),if mask>result.mask { mask } else { result.mask },
+            result.properties | (flags & TUPLE_INHERITED_FLAGS))
+    }
+}
+
+export fn record_layout(vector:u64,count:u64,object:bool) -> u64 needs {native} {
+    if count>4096 { coding_fault("Invalid field count") };
+    let shape=measure_fields(vector,count,false,object);
+    let alignment=put_cell(374,sat_add(shape.mask,1));
+    shape.size
+}
+
+export fn tuple_layout(fixed:u64) -> unit needs {native} {
+    let count=if fixed!=0 { fixed } else { read_register(2) };
+    if count>4096 || fixed>3 { coding_fault("Invalid Swift tuple arity") };
+    let vector=if fixed==0 { read_register(3) } else { 0 };
+    let output=if fixed==0 { read_register(1) } else { 0 };
+    let dest=read_register(0);
+    let length=wrap_mul(count,8);
+    if !mapped_bytes(dest,24) || output!=0 && count!=0 && !mapped_bytes(output,length) {
+        coding_fault("Invalid Swift tuple output")
+    };
+    let shape=measure_fields(vector,count,fixed!=0,false);
+    let alignment=sat_add(shape.mask,1);
+    if output!=0 && count!=0 { write_buffer(output,FIELD_OFFSETS*8,length) };
+    store_pointer(dest,shape.size);
+    store_pointer(sat_add(dest,8),value_stride(shape.size,alignment));
+    store_pointer(sat_add(dest,16),shape.properties | witness_flags(shape.size,alignment))
+}

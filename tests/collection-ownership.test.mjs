@@ -83,3 +83,95 @@ test('array element copies invalidate aliases across the full element stride',t=
     assert.deepEqual(guest.read(dest,32),guest.read(src,32))
   }
 })
+
+test('large struct witness.copy publishes aligned and packed fresh pointers while skipping non-fresh pointers natively',t=>{
+  const {guest,call,array,unique}=fixture(t)
+  const big=guest.frameworkType('LargePayload',0,256)
+  // Prime S_META_SAFE for LargePayload
+  const warmSrc=guest.alloc(256),warmDst=guest.alloc(256)
+  call('witness.copy',{0:warmDst,1:warmSrc,2:big})
+  const nonFresh=guest.alloc(64)
+  const alignedFresh=array(),packedFresh=array(),other=array()
+  const src=guest.alloc(256),dest=guest.alloc(256)
+  guest.put(src+16,nonFresh,BigInt(nonFresh)|0x8000000000000000n)
+  guest.put(src+80,alignedFresh)
+  guest.put(src+195,BigInt(packedFresh)|0x8000000000000000n)
+  call('witness.copy',{0:dest,1:src,2:big})
+  assert.equal(unique(alignedFresh),0)
+  assert.equal(unique(packedFresh),0)
+  assert.equal(unique(other),1)
+  assert.deepEqual(guest.read(dest,256),guest.read(src,256))
+  // With only non-fresh aligned heap pointers in a 256B struct, witness.copy must not trap even while `other` is fresh.
+  const src2=guest.alloc(256),dest2=guest.alloc(256)
+  for(let off=0;off<256;off+=16)guest.put(src2+off,nonFresh)
+  const trapsBefore=guest.calls
+  call('witness.copy',{0:dest2,1:src2,2:big})
+  assert.equal(guest.calls,trapsBefore)
+  assert.equal(unique(other),1)
+  assert.deepEqual(guest.read(dest2,256),guest.read(src2,256))
+})
+
+test('host-fresh and guest-fresh collections stay synchronized across native in-place retain clears',t=>{
+  const {guest,call,array,unique}=fixture(t)
+  const dict=call('_$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ',{0:16,20:guest.frameworkType('_DictionaryStorage')})
+  assert.equal(unique(dict),1)
+  assert.equal(guest.freshCollections.has(dict),true)
+  const trapsBefore=guest.calls
+  call('_swift_retain_x20',{20:dict})
+  assert.equal(guest.calls,trapsBefore)
+  assert.equal(unique(dict),0)
+  assert.equal(guest.freshCollections.has(dict),false)
+  const arr=array()
+  assert.equal(unique(arr),1)
+  assert.equal(guest.freshCollections.has(arr),true)
+  const traps2=guest.calls
+  call('_swift_bridgeObjectRetain',{0:BigInt(arr)|0x8000000000000000n})
+  assert.equal(guest.calls,traps2)
+  assert.equal(unique(arr),0)
+  assert.equal(guest.freshCollections.has(arr),false)
+})
+
+test('Oil machine stub assembler builds all stub kinds and native string/cast stubs preserve exact semantics',t=>{
+  const {guest,call}=fixture(t)
+  const strAt=p=>guest.swiftString(guest.word(p),guest.word(p+8))
+  // Verify String.append slab pack_large concat (large + small -> pack_large)
+  const dstSlot=guest.alloc(16)
+  const [a0,a1]=guest.pair('https://example.com/org/repo/pull/')
+  const [b0,b1]=guest.pair('562')
+  guest.put(dstSlot,a0,a1)
+  // Prime slab via one slow append, then verify subsequent append runs natively with 0 traps
+  call('_$sSS6appendyySSF',{0:b0,1:b1,20:dstSlot})
+  assert.equal(strAt(dstSlot),'https://example.com/org/repo/pull/562')
+  guest.put(dstSlot,a0,a1)
+  const trapsBefore=guest.calls
+  call('_$sSS6appendyySSF',{0:b0,1:b1,20:dstSlot})
+  assert.equal(guest.calls,trapsBefore)
+  assert.equal(strAt(dstSlot),'https://example.com/org/repo/pull/562')
+  // Verify NSString bridge null + cached hit + GC invalidation
+  const rNull=guest.call(guest.symbol('_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ'),{0:0})
+  assert.equal(guest.swiftString(rNull[0],rNull[1]),'')
+  const ns=guest.object('NSString','UIFontDescriptorFeatureSettingsAttribute')
+  const r1=guest.call(guest.symbol('_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ'),{0:ns})
+  assert.equal(guest.swiftString(r1[0],r1[1]),'UIFontDescriptorFeatureSettingsAttribute')
+  const trapsNs=guest.calls
+  const r2=guest.call(guest.symbol('_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ'),{0:ns})
+  assert.equal(guest.calls,trapsNs)
+  assert.equal(guest.swiftString(r2[0],r2[1]),'UIFontDescriptorFeatureSettingsAttribute')
+  // Verify _swift_dynamicCast Any -> exact Bool match and guaranteed-false Bool -> Dictionary natively
+  const anyMeta=guest.symbol('_$sypN')+8
+  const sbMeta=guest.frameworkType('Sb',0,1)
+  const dictMeta=guest.frameworkType('SDySSypG',0,8)
+  const box=guest.alloc(32),out=guest.alloc(32)
+  guest.put8(box,1); guest.put(box+24,sbMeta)
+  assert.equal(call('_swift_dynamicCast',{0:out,1:box,2:anyMeta,3:sbMeta,4:6}),1)
+  assert.equal(guest.byte(out),1)
+  const trapsCast1=guest.calls
+  guest.put8(out,0)
+  assert.equal(call('_swift_dynamicCast',{0:out,1:box,2:anyMeta,3:sbMeta,4:6}),1)
+  assert.equal(guest.calls,trapsCast1)
+  assert.equal(guest.byte(out),1)
+  assert.equal(call('_swift_dynamicCast',{0:out,1:box,2:anyMeta,3:dictMeta,4:6}),0)
+  const trapsCast2=guest.calls
+  assert.equal(call('_swift_dynamicCast',{0:out,1:box,2:anyMeta,3:dictMeta,4:6}),0)
+  assert.equal(guest.calls,trapsCast2)
+})

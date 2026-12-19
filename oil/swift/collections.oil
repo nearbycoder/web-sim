@@ -1,0 +1,144 @@
+// Mangled Dictionary arguments. Zero denotes an unsupported key, and one
+// denotes the two-String abbreviation (SDyS2SG) with no separate value token.
+export fn dictionary_prefix(spelling:bytes) -> u64 {
+    if !ends(spelling,"G") { 0 }
+    else { if equal(spelling,"SDyS2SG") { 1 }
+    else { if starts(spelling,"SDySS") { 5 }
+    else { if starts(spelling,"SDy[AnyHashable]") && len(spelling) > 17 { 16 }
+    else { if starts(spelling,"SDys11AnyHashableV") && len(spelling) > 19 { 18 }
+    else { if starts(spelling,"SDy[HTTPCookiePropertyKey]") && len(spelling) > 27 { 26 }
+    else { if starts(spelling,"SDy[NSHTTPCookiePropertyKey]") && len(spelling) > 29 { 28 }
+    else { 0 } } } } } } }
+}
+export fn dictionary_key(spelling:bytes) -> bytes {
+    let n = dictionary_prefix(spelling);
+    if n == 16 || n == 18 { "AnyHashable" } else { if n >= 26 { "NSString" } else { "SS" } }
+}
+export fn bridge_key(name:bytes) -> bytes {
+    if equal(name,"SS") || equal(name,"AnyHashable") { name }
+    else { if equal(name,"CFString") || equal(name,"Key") || equal(name,"AttributeName") || equal(name,"HTTPCookiePropertyKey")
+        || equal(name,"NSHTTPCookiePropertyKey") { "NSString" } else { "" } }
+}
+// Match the scalar ABI used by the host codecs. An array of native values
+// has contiguous storage and can be transferred without a read per element.
+export fn element_kind(type:bytes) -> u64 {
+    if equal(type,"SS") || equal(type,"String") { 1 } else {
+    if equal(type,"Si") || equal(type,"Int") { 2 } else {
+    if equal(type,"Sb") || equal(type,"Bool") { 3 } else {
+    if equal(type,"Sd") || equal(type,"Double") || equal(type,"CGFloat") { 4 } else {
+    if equal(type,"s5UInt8V") || equal(type,"UInt8") { 5 } else {
+    if equal(type,"Date") { 6 } else {
+    if equal(type,"Data") { 7 } else {
+    if starts(type,"SDy") || starts(type,"Say") { 8 } else {
+    if equal(type,"yp") { 9 } else { 0 }
+    }}}}}}}}
+}
+export fn element_stride(kind:u64) -> u64 {
+    if kind==9 { 32 } else { if kind==1 || kind==7 { 16 } else {
+    if kind==3 || kind==5 { 1 } else { 8 }
+    }}
+}
+export fn collection_stride(type:bytes) -> u64 { element_stride(element_kind(type)) }
+export fn key_stride(type:bytes) -> u64 {
+    if equal(type,"AnyHashable") { 40 } else { if equal(type,"NSString") { 8 } else { 16 } }
+}
+
+fn power_of_two(n:u64) -> u64 {
+    fold i in range(n & 63) with value = 1 { wrap_mul(value,2) }
+}
+fn table_scale(count:u64) -> u64 {
+    // Smallest power of two at least 1.5 * count, with at least two slots.
+    if count <= 1 { 1 } else {
+        sat_sub(64,leading_zeros(sat_sub(sat_add(count,sat_add(count,1)/2),1)))
+    }
+}
+export fn dictionary_slots(table:u64) -> u64 needs {native} {
+    let scale = load_byte(sat_add(table,32));
+    // A guest allocation for 65,536 entries needs 2^17 buckets at 75% load.
+    if scale > 17 { 0 } else {
+        let slots = power_of_two(scale);
+        if load_pointer(sat_add(table,16)) > slots { 0 } else { slots }
+    }
+}
+// Swift native storage has a 64-byte header, a packed occupancy bitmap,
+// then independent key and value buffers. Cells 336...338 return the two
+// buffers and mask in one call, before any recursive element conversion.
+export fn make_dictionary(metadata:u64, count:u64, key_width:u64, value_width:u64) -> u64 needs {native} {
+    if count == 0 || count > 8192 || key_width == 0 || key_width > 40 || value_width == 0 || value_width > 4194304 { 0 }
+    else {
+        let scale = table_scale(count);
+        let slots = power_of_two(scale) & 32767;
+        let table = reserve_bytes(64+(slots+63)/64*8);
+        let keys = put_cell(336,reserve_bytes(wrap_mul(slots,key_width)));
+        let values = put_cell(337,reserve_bytes(wrap_mul(slots,value_width)));
+        let mask = put_cell(338,sat_sub(slots,1));
+        store_pointer(table,metadata);
+        store_pointer(sat_add(table,8),3);
+        store_pointer(sat_add(table,16),count);
+        store_pointer(sat_add(table,24),slots*3/4);
+        store_pointer(sat_add(table,32),scale);
+        store_pointer(sat_add(table,40),0);
+        store_pointer(sat_add(table,48),keys);
+        store_pointer(sat_add(table,56),values);
+        table
+    }
+}
+
+// Search for the first occupied bucket (0), a free one at or after start
+// (1), or the previous free one (2). A full turn is a hard bound even when
+// the guest hands the runtime a corrupted occupancy bitmap.
+export fn table_search(bitmap:u64, mask:u64, start:u64, mode:u64) -> u64 needs {native} {
+    let missing = sat_add(mask,1);
+    if mask > 1048575 { missing } else {
+        let reset = put_cell(339,missing);
+        for i in range(missing) {
+            let slot = if mode == 2 { wrap_sub(start,wrap_add(i,1)) & mask }
+                else { if mode == 0 { i } else { wrap_add(start,i) & mask } };
+            let b = load_byte(sat_add(bitmap,slot/8));
+            let occupied = (b & power_of_two(slot & 7)) != 0;
+            if occupied == (mode == 0) {
+                let found = put_cell(339,slot);
+                break
+            }
+        };
+        cell(339)
+    }
+}
+export fn claim_bucket(table:u64, mask:u64, hash:u64) -> u64 needs {native} {
+    let bitmap = sat_add(table,64);
+    let slot = table_search(bitmap,mask,hash,1);
+    if slot <= mask {
+        let address = sat_add(bitmap,slot/8);
+        store_byte(address,load_byte(address) | power_of_two(slot & 7))
+    };
+    slot
+}
+
+fn array_capacity(count:u64, minimum:u64) -> u64 {
+    let doubled = sat_add(count,count);
+    let lower = if doubled < 4 { 4 } else { doubled };
+    if minimum > lower { minimum } else { lower }
+}
+fn grow_array(self:u64, minimum:u64) -> u64 needs {native} {
+    let old = load_pointer(self);
+    let count = load_pointer(sat_add(old,16));
+    let cap = array_capacity(count,minimum);
+    if cap > 8388604 { 0 } else {
+        let size = cap & 8388607;
+        let result = reserve_bytes(32+size*8);
+        store_pointer(result,load_pointer(old));
+        store_pointer(sat_add(result,8),3);
+        store_pointer(sat_add(result,16),count);
+        store_pointer(sat_add(result,24),size*2+1);
+        if count > 0 { copy_value(sat_add(result,32),sat_add(old,32),wrap_mul(count,8)) };
+        store_pointer(self,result);
+        result
+    }
+}
+// TimSort's minimum merge run length rounds once after all low bits have
+// been consumed. Do not round independently after each shift.
+export fn minimum_run(count:u64) -> u64 {
+    let shift = sat_sub(58,leading_zeros(count));
+    let scale = power_of_two(shift);
+    if scale == 0 { 0 } else { sat_add(count/scale,if count%scale == 0 { 0 } else { 1 }) }
+}

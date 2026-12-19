@@ -1,0 +1,165 @@
+import makeDraw from '../runtime/wasm/iosdraw.mjs'
+import {oilRefs} from '../runtime/oil-refs.mjs'
+import {fixed,points} from './ios-oil'
+import type {Paint,Rect} from './paint'
+import {titleWords,type Frame} from './ios-handles'
+import {loadPicture} from './launcher'
+import {drawText,measureText,textRevision,type Span} from './ios-text'
+import {paintSurface} from './ios-scene'
+import {iosSymbol} from './ios-symbols'
+import type {Menu} from './ios-gestures'
+
+// Oil invokes only these synchronous Canvas and browser-cache operations.
+// Save the active pen and oilRefs stack across nested drawing calls.
+let pen:Paint
+type Handles={
+  frame?:Frame,texts?:string[],colors?:string[],icons?:string[],spans?:Span[],
+  target?:(id:number,rect:Rect)=>void,menu?:Menu
+}
+let handles:Handles
+const {refs,pin,call,value,access,methods}=oilRefs()
+const alignments:CanvasTextAlign[]=['left','center','right']
+const rect=(x:number,y:number,w:number,h:number)=>({x:points(x),y:points(y),width:points(w),height:points(h)})
+const paths=new Map<string,Path2D>()
+let measureWidths=new WeakMap<object,Map<string,Map<string,number>>>()
+let measureRev=0
+function measureCached(ctx:CanvasRenderingContext2D,text:string):number {
+  const owner=ctx.canvas
+  if(typeof owner!=='object'||!owner)return fixed(ctx.measureText(text).width)
+  if(measureRev!==textRevision){measureWidths=new WeakMap();measureRev=textRevision}
+  let byFont=measureWidths.get(owner)
+  if(!byFont)measureWidths.set(owner,byFont=new Map())
+  const font=ctx.font||''
+  let map=byFont.get(font)
+  if(!map){if(byFont.size>=64)byFont.clear();byFont.set(font,map=new Map())}
+  let w=map.get(text)
+  if(w===undefined){if(map.size>=1024)map.clear();w=fixed(ctx.measureText(text).width);map.set(text,w)}
+  return w
+}
+const item=(id:number)=>handles.frame!.plan.items[id]
+const labelText=(id:number)=>handles.texts?handles.texts[id]:item(id).text||''
+export const canvas=makeDraw({
+  ...access,...methods,
+  ctx_frame:()=>pin(handles.frame),
+  ctx_pen:()=>pin(pen),
+  ctx_handles:()=>pin(handles),
+  ref_mark:()=>refs.length,
+  ref_free(mark:number){refs.length=mark},
+  int_val:(i:number)=>Number.isSafeInteger(refs[i])?refs[i]:0,
+  fixed_val:(i:number)=>fixed(refs[i]||0),
+  points_ref:(v:number)=>pin(points(v)),
+  put_points(i:number,k:string,v:number){refs[i][k]=points(v)},
+  item_preview:(id:number)=>handles.frame!.preview(id),
+  load_picture:(src:number)=>pin(loadPicture(refs[src],handles.frame!.args.repaint)),
+  title_words:(node:number)=>pin(titleWords(refs[node])),
+  focus_action:(node:number)=>{const n=refs[node],a=handles.frame!.args;return pin(()=>a.focus?.(n))},
+  split_space:(s:number)=>pin((refs[s]||'').split(/\s+/)),
+  tokenize_run:(s:number)=>pin((refs[s]||'').replaceAll('\t','    ').match(/\n|[^\S\n]+|[^\s]+/gu)||[]),
+  split_token:(s:number,chars:boolean)=>pin(chars?Array.from(refs[s]):refs[s].split(/(?<=[/‐-])/u)),
+  range_error(){throw new RangeError('iOS view range is too large')},
+  batch_save:(at:number,n:number)=>handles.frame!.plan.batches.push(canvas.cells.slice(at,at+n)),
+  batch_load(i:number,at:number){
+    const batch=handles.frame!.plan.batches[i]
+    if(batch)canvas.cells.set(batch,at)
+    return batch?.length??0
+  },
+  batch_update(index:number,at:number){
+    const batch=handles.frame!.plan.batches[index]
+    batch.set(canvas.cells.subarray(at,at+batch.length))
+  },
+  refresh_area:(id:number,x:number,y:number,w:number,bottom:number)=>handles.frame!.args.refreshArea?.(id,x,y,w,bottom),
+  paint_surface:(kind:number,pane:number,selector:number,x:number,panel:number)=>
+    fixed(paintSurface(handles.frame!,kind,refs[pane],selector,points(x),points(panel))),
+  ctx_measure:(s:number)=>measureCached(pen.ctx,refs[s]||''),
+  show_span(id:number,x:number,y:number,w:number,ink:string,custom:boolean,strike:boolean){
+    const c=pen.ctx,span=handles.spans![id],color=custom&&span.color||ink
+    c.font=span.font;c.fillStyle=color
+    c.fillText(span.text,points(x),points(y))
+    if(strike)pen.line(points(x),points(y),points(x+w),points(y),color)
+  },
+  measure(id:number,w:number,base:number) {
+    const entry=item(id)
+    entry.layout=measureText(pen,entry.node!,points(w),points(base))
+    return fixed(entry.layout.height)
+  },
+  paragraph:(id:number,x:number,y:number,ink:string)=>drawText(pen,item(id).node!,item(id).layout!,points(x),points(y),ink,handles.frame!.args.dark),
+  bitmap:(id:number,x:number,y:number,w:number,h:number,r:number)=>pen.image(item(id).image!,points(x),points(y),points(w),points(h),points(r)),
+  label(id:number,x:number,y:number,size:number,weight:number,color:string,align:number,max:number){
+    pen.label(labelText(id),points(x),points(y),points(size),weight,
+      handles.colors?.[id]||handles.frame?.plan.items[id].color||color,alignments[align],points(max))
+  },
+  icon(id:number,name:string,x:number,y:number,size:number,ink:string){
+    iosSymbol(pen,name||(handles.icons?handles.icons[id]:item(id).icon!),points(x),points(y),points(size),ink)
+  },
+  target(id:number,x:number,y:number,w:number,h:number){
+    if(handles.target)return handles.target(id,rect(x,y,w,h))
+    const {label,text,action,node,row}=item(id),{args}=handles.frame!
+    const perform=typeof action==='function'?action:()=>{
+      const code=action||(node?.kind!=='text'&&node?.action)
+      if(code)args.activate(code)
+    }
+    pen.hit(label??text??'',points(x),points(y),points(w),points(h),perform)
+    if(row)args.row?.(row)
+  },
+  push(){pen.ctx.save()},
+  pop(){pen.ctx.restore()},
+  alpha(v:number){pen.ctx.globalAlpha=points(v)},
+  shadow(color:string,blur:number,offset:number){
+    const c=pen.ctx
+    c.shadowBlur=points(blur)*pen.m.scale;c.shadowOffsetY=points(offset)*pen.m.scale;c.shadowColor=color
+  },
+  mask(x:number,y:number,w:number,h:number,r:number,color:string){
+    const c=pen.ctx
+    c.beginPath();c.rect(0,0,pen.m.width,pen.m.height)
+    if(w>0)c.roundRect(points(x),points(y),points(w),points(h),points(r))
+    c.fillStyle=color;c.fill('evenodd')
+  },
+  clip(x:number,y:number,w:number,h:number,r:number){
+    const c=pen.ctx
+    c.save();c.beginPath()
+    if(r)c.roundRect(points(x),points(y),points(w),points(h),points(r))
+    else c.rect(points(x),points(y),points(w),points(h))
+    c.clip()
+  },
+  box(x:number,y:number,w:number,h:number,r:number,color:string,stroke:string){
+    pen.box(points(x),points(y),points(w),points(h),points(r),color,stroke||undefined)
+  },
+  fill_ref(x:number,y:number,w:number,h:number,r:number,color:number){
+    pen.box(points(x),points(y),points(w),points(h),points(r),refs[color])
+  },
+  line(x:number,y:number,x2:number,y2:number,color:string,weight:number){
+    pen.line(points(x),points(y),points(x2),points(y2),color,points(weight))
+  },
+  arc(x:number,y:number,r:number,a:number,b:number,ink:string,weight:number){
+    const c=pen.ctx
+    c.beginPath();c.arc(points(x),points(y),points(r),a*Math.PI/180000,b*Math.PI/180000)
+    c.lineWidth=points(weight);c.strokeStyle=ink;c.stroke()
+  },
+  status_text(v:string,level:number,x:number,y:number,size:number,weight:number,ink:string,width:number){
+    const c=pen.ctx
+    c.font=weight+' '+points(size)+'px Inter, sans-serif';c.textAlign='center';c.fillStyle=ink
+    c.fillText(v||String(level),points(x),points(y),points(width))
+  },
+  vector(d:string,weight:number){
+    if(typeof Path2D==='undefined')return
+    const c=pen.ctx
+    let path=paths.get(d)
+    if(!path)paths.set(d,path=new Path2D(d))
+    if(weight){c.lineWidth=points(weight);c.stroke(path)} else c.fill(path,'evenodd')
+  },
+  gradient(x:number,y:number,w:number,h:number,r:number,a:string,b:string,c:string,edge:string){
+    const g=pen.ctx.createLinearGradient?.(points(x),points(y),points(x),points(y+h))
+    g?.addColorStop(0,a);g?.addColorStop(.5,b);g?.addColorStop(1,c)
+    pen.box(points(x),points(y),points(w),points(h),points(r),g||b,edge)
+  },
+})
+
+export type Drawing=typeof canvas
+export {call as oilCall,value as oilValue,pin as oilPin}
+export const actionName=(name:string):string=>name&&name.length<128?canvas.action_name(name):''
+export function drawing<T>(paint:Paint,run:(api:typeof canvas)=>T,context?:Handles):T {
+  const previous=pen,outer=handles,mark=refs.length
+  pen=paint
+  if(context)handles=context
+  try{return run(canvas)}finally{refs.length=mark;pen=previous;handles=outer}
+}

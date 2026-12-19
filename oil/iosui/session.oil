@@ -1,0 +1,181 @@
+fn starts(value:bytes,prefix:bytes) -> bool {
+    if len(value)<len(prefix) { false } else {
+        fold i in range(len(prefix)) with match0 = true {
+            match0 && byte_or(value,i,0)==byte_or(prefix,i,0)
+        }
+    }
+}
+export fn local_program(id:bytes) -> bool { starts(id,"local-ios-") }
+export fn session_begin(dark:bool) -> unit needs { native } {
+    for i in range(48) { save(EPOCH+i,0) };
+    save(EPOCH,1);
+    truth(DARK,dark)
+}
+export fn alive() -> bool needs { native } { !flag(DISPOSED) && !flag(FAILED) }
+export fn session_dark() -> bool needs { native } { flag(DARK) }
+export fn session_epoch() -> u64 needs { native } { cell(EPOCH) }
+export fn valid_epoch(epoch:u64) -> bool needs { native } { alive() && cell(EPOCH)==epoch }
+// Workers use monotonically increasing request IDs, including after a
+// restart. A queued post from the previous launch must not enter the inbox.
+fn accept_notice(epoch:u64,id:u64) -> bool needs {native} {
+    if valid_epoch(epoch) && id>cell(LAST_NOTICE) {
+        save(LAST_NOTICE,id);
+        true
+    } else { false }
+}
+// 0 ignored, 1 unsolicited event, 2 worker reply, 3 modal prompt or error.
+// A stale permission or a background notice must not cancel the watchdog
+// for a request that is still running.
+export fn worker_message(kind:bytes,has_epoch:bool,epoch:u64,id:u64) -> u64 needs { native } {
+    if !alive() || (has_epoch && !valid_epoch(epoch)) { 0 } else {
+        if equal(kind,"notification") || equal(kind,"cancelNotification") {
+            if accept_notice(epoch,id) { 1 } else { 0 }
+        } else { if equal(kind,"events") { 1 }
+        else { if equal(kind,"frame") { 2 }
+        else { if equal(kind,"permission") || equal(kind,"authentication") || equal(kind,"external") { 3 }
+        else { if equal(kind,"error") { set_refreshing(false); 3 } else { 0 } } } } }
+    }
+}
+// Detailed message route: 0 ignore, 1 events, 2 cancelNotification, 3 notification,
+// 4 frame, 5 permission, 6 external, 7 authentication, 8 error.
+export fn worker_route(kind:bytes,has_epoch:bool,epoch:u64,id:u64) -> u64 needs { native } {
+    if !alive() || (has_epoch && !valid_epoch(epoch)) { 0 } else {
+        if equal(kind,"cancelNotification") { if accept_notice(epoch,id) { 2 } else { 0 } }
+        else { if equal(kind,"notification") { if accept_notice(epoch,id) { 3 } else { 0 } }
+        else { if equal(kind,"events") { 1 }
+        else { if equal(kind,"frame") { 4 }
+        else { if equal(kind,"permission") { 5 }
+        else { if equal(kind,"external") { 6 }
+        else { if equal(kind,"authentication") { 7 }
+        else { if equal(kind,"error") { set_refreshing(false); 8 } else { 0 } } } } } } } }
+    }
+}
+export fn verified_start(program:bool,resources:bool) -> bytes needs { native } {
+    if !alive() || flag(STARTED) { "ignore" } else {
+        if !program { "The local executable changed. Refresh the library and try again." } else {
+            if !resources { "The local bundle data changed. Refresh the library and try again." } else {
+                save(STARTED,1);
+                "start"
+            }
+        }
+    }
+}
+export fn session_frame(phase:bytes) -> u64 needs { native } {
+    save(HAS_FRAME,1);
+    if !equal(phase,"running") { 0 } else {
+        if flag(READY) { 1 } else { save(READY,1); 2 }
+    }
+}
+export fn session_fail() -> bool needs { native } {
+    if !alive() { false } else { save(FAILED,1); true }
+}
+export fn session_dispose() -> bool needs { native } {
+    if flag(DISPOSED) { false } else { save(DISPOSED,1); true }
+}
+export fn session_reset(clear_data:bool) -> bytes needs { native } {
+    if !alive() || !flag(STARTED) { "" } else {
+        save(EPOCH,wrap_add(cell(EPOCH),1));
+        pane_reset();
+        save(WEB_ACTIVE,0);
+        save(PICKER_SHOWN,0);
+        set_refreshing(false);
+        cancel_finger();
+        if clear_data { "clear" } else { "restart" }
+    }
+}
+export fn session_event(name:bytes,configured:bool,has_dark:bool,dark:bool) -> bytes needs { native } {
+    if !alive() { "" } else {
+        if equal(name,"pause") { save(PAUSED,1); "pause" } else {
+            if equal(name,"resume") { save(PAUSED,0); "repaint" } else {
+                if configured && equal(name,"configuration") {
+                    if has_dark { truth(DARK,dark) };
+                    if flag(STARTED) { "configure" } else { "repaint" }
+                } else { "" }
+            }
+        }
+    }
+}
+export fn request_frame() -> bool needs { native } {
+    let queue = alive() && !flag(PAUSED) && flag(HAS_FRAME) && !flag(REQUESTED);
+    if queue { save(REQUESTED,1) };
+    queue
+}
+export fn begin_frame() -> bool needs { native } {
+    save(REQUESTED,0);
+    alive() && !flag(PAUSED) && flag(HAS_FRAME)
+}
+export fn frame_scroll(retry:bool) -> i64 needs { native } {
+    let offset = point(pane_position(cell(PANE_ACTIVE)));
+    if retry { offset } else { offset-point(overscroll()) }
+}
+export fn status_interval() -> u64 { 60000 }
+export fn worker_timeout() -> u64 needs { native } { if alive() { 15000 } else { 0 } }
+
+export fn record_storage(event:bytes,full:bool) -> bool needs { native } {
+    if equal(event,"storage.saved") { save(STORAGE,0); true } else {
+        if equal(event,"storage.unavailable") { save(STORAGE,1); true } else {
+            if equal(event,"storage.pending") { save(STORAGE,if full { 3 } else { 2 }); true } else { false }
+        }
+    }
+}
+export fn storage_warning() -> bytes needs { native } {
+    let state = cell(STORAGE);
+    if state==0 { "" } else { if state==1 {
+        "Browser storage is unavailable. This session will end when you reload."
+    } else { if state==2 {
+        "App changes are unsaved. Keep this tab open while Web Sim retries."
+    } else { "Browser storage is full. App changes are unsaved. Keep this tab open while Web Sim retries." } } }
+}
+export fn issue_label(category:bytes) -> bytes {
+    if equal(category,"unsupported") { "iOS API unavailable" } else {
+        if equal(category,"limit") { "Execution limit" } else {
+            if equal(category,"response") { "App response" } else {
+                if equal(category,"storage") { "App storage" } else { "Web Sim runtime" }
+            }
+        }
+    }
+}
+
+// A callback may arrive after replacement, restart, or disposal. One
+// outstanding browser sheet can deliver one result for this epoch.
+export fn web_begin(auth:bool) -> u64 needs { native } {
+    let id = wrap_add(cell(WEB_SEQ),1);
+    save(WEB_SEQ,id);
+    save(WEB_ACTIVE,id);
+    truth(WEB_AUTH,auth);
+    id
+}
+export fn web_reply(id:u64,has_url:bool) -> bytes needs { native } {
+    if !alive() || id==0 || cell(WEB_ACTIVE)!=id { "" } else {
+        save(WEB_ACTIVE,0);
+        if !flag(WEB_AUTH) { "external" } else { if has_url { "return" } else { "cancel" } }
+    }
+}
+export fn present_picker(visible:bool,id:u64) -> bytes needs { native } {
+    if visible==flag(PICKER_SHOWN) && (!visible || id==cell(PICKER_ID)) { "" } else {
+        truth(PICKER_SHOWN,visible);
+        save(PICKER_ID,id);
+        save(PICKER_SENT,0);
+        save(READING,0);
+        if visible { "open" } else { "close" }
+    }
+}
+export fn picker_reply(epoch:u64,id:u64) -> bool needs { native } {
+    let send = valid_epoch(epoch) && flag(PICKER_SHOWN) && cell(PICKER_ID)==id && !flag(PICKER_SENT);
+    if send { save(PICKER_SENT,1) };
+    send
+}
+export fn frame_step(has_picker:bool,picker_id:u64,phase:bytes) -> u64 needs { native } {
+    let prompt = present_picker(has_picker,picker_id);
+    let p = if equal(prompt,"open") { 8 } else { if equal(prompt,"close") { 4 } else { 0 } };
+    p | session_frame(phase)
+}
+export fn session_message(key:bytes) -> bytes {
+    if equal(key,"timeout") { "The iOS worker exceeded the execution time limit." } else {
+    if equal(key,"worker") { "The ARM64 worker failed to start." } else {
+    if equal(key,"action") { "The simulator could not complete this action." } else {
+    if equal(key,"saved") { "App changes saved." } else {
+    if equal(key,"tap") { "Tap a text field first" } else {
+    if equal(key,"desc") { "iOS ARM64 guest running in WebAssembly · simulated frameworks" } else { "" }
+    }}}}}
+}

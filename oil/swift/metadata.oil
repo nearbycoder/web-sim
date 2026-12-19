@@ -1,0 +1,196 @@
+const REQUIREMENTS:u64=208896; // 2,048 requirement and target pairs
+record EnumLayout(size:u64, mask:u64);
+
+// Context descriptors in __swift5_types are image-relative pointers. Class
+// and struct descriptors use different field-offset vector positions.
+export fn index_types(section:u64,length:u64,base:u64,extent:u64) -> unit needs {native} {
+    for i in range(length/4) {
+        let p = relative(sat_add(section,wrap_mul(i,4)),false);
+        if p == 0 || p < base || p >= sat_add(base,extent) { continue };
+        let flags = load_u32(sat_add(p,0));
+        let kind = flags & 31;
+        if kind < 16 || kind > 18 { continue };
+        let name = relative(sat_add(p,8),false);
+        let access = relative(sat_add(p,12),false);
+        let fields = relative(sat_add(p,16),false);
+        let offsets = if kind == 18 { 0 } else {
+            let at = if kind == 17 { 24 } else { 40 };
+            wrap_mul(load_u32(sat_add(p,at)),8)
+        };
+        let mark = scope_mark();
+        let type = new_record();
+        let spelling = c_string(name);
+        set_ref(type,"name",spelling);
+        set_number(type,"desc",p);
+        set_number(type,"flags",flags);
+        set_number(type,"kind",kind);
+        set_number(type,"access",access);
+        set_number(type,"fields",fields);
+        set_number(type,"offsets",offsets);
+        map_set(guest_state("descriptors"),numeric_ref(p),type);
+        map_set(guest_state("types"),spelling,type);
+        scope_release(mark)
+    }
+}
+
+export fn index_conformances(section:u64,length:u64) -> unit needs {native} {
+    for i in range(length/4) {
+        let p = relative(sat_add(section,wrap_mul(i,4)),false);
+        if p == 0 { continue };
+        let kind = load_u32(sat_add(p,12))/8 & 7;
+        let target = relative(sat_add(p,4),false);
+        if kind > 1 || target == 0 { continue };
+        let desc = if kind == 1 { load_pointer(target) } else { target };
+        let mark = scope_mark();
+        let name = by_address("names",relative(p,true));
+        let key = numeric_ref(desc);
+        if truthy(name) && map_has(guest_state("descriptors"),key) {
+            let entries = guest_state("conformances");
+            if !map_has(entries,key) { map_set(entries,key,new_map()) };
+            map_set(map_get(entries,key),name,numeric_ref(p))
+        };
+        scope_release(mark)
+    }
+}
+
+// Resolve fields in their declared order. The output pairs are static name
+// and type references, never references into a temporary Swift value.
+export fn type_fields(descriptor:u64) -> u64 needs {native} {
+    let count = load_u32(sat_add(descriptor,12));
+    let stride = load_u32(sat_add(descriptor,8))/65536;
+    if count > 2048 || stride < 12 { 0 } else {
+        for i in range(count) {
+            let field = sat_add(descriptor,sat_add(16,wrap_mul(i,stride)));
+            let slot = sat_add(196608,wrap_mul(i,2));
+            let name = put_cell(slot,relative(sat_add(field,8),false));
+            let type = put_cell(sat_add(slot,1),relative(sat_add(field,4),false));
+        };
+        count
+    }
+}
+
+// Resilient conformance trailers can contain a retroactive context and
+// generic requirements before the requirement/function pairs. A pattern
+// supplied by the image is read-only. Only fill our own synthesized table.
+fn witness_requirements(desc:u64,output:u64) -> u64 needs {native} {
+    let flags = load_u32(sat_add(desc,12));
+    let header = if (flags & 64) == 0 { 16 } else { 20 };
+    let offset = sat_add(header,wrap_mul(flags/256 & 255,12));
+    let entries = sat_add(desc,offset);
+    let count = if (flags & 65536) == 0 { 0 } else { load_u32(entries) };
+    if count > 2048 { count } else {
+        for i in range(count) {
+            let index = wrap_mul(i,8);
+            let record = sat_add(entries,index);
+            let req = relative(sat_add(record,4),true);
+            let target = relative(sat_add(record,8),false);
+            let slot=REQUIREMENTS+wrap_mul(i,2);
+            let key=put_cell(slot,req);
+            let value=put_cell(slot+1,target);
+            if output != 0 && i < 31 { store_pointer(sat_add(output,sat_add(8,index)),target) }
+        };
+        count
+    }
+}
+
+// Parse typeref control bytes before expanding symbolic references. A signed
+// displacement begins one byte after the marker. Even codes up to 12 name
+// indirection slots. Ordinary tokens are copied in runs by the host.
+extern fn read_type_bytes(offset:u64,address:u64,limit:u64) -> u64 needs {native};
+
+private fn packed_rel(base:u64,address:u64) -> u64 needs {native} {
+    let raw = packed_get(base) |
+        wrap_mul(packed_get(sat_add(base,1)),256) |
+        wrap_mul(packed_get(sat_add(base,2)),65536) |
+        wrap_mul(packed_get(sat_add(base,3)),16777216);
+    if raw == 0 { 0 } else {
+        if raw >= 2147483648 { sat_sub(address,sat_sub(4294967296,raw)) } else { sat_add(address,raw) }
+    }
+}
+
+export fn symbolic_type(address:u64,limit:u64) -> u64 needs {native} {
+    let start = put_cell(370,0);
+    let count = put_cell(371,0);
+    let bulk = read_type_bytes(1245184,address,limit);
+    if bulk != 0 {
+        let end = sat_sub(bulk,1);
+        while cell(370) < end {
+            let i = cell(370);
+            let c = packed_get(sat_add(1245184,i));
+            if c == 0 { break };
+            if c <= 31 {
+                let p = sat_add(address,i);
+                let pointer = if sat_add(i,5) <= end { packed_rel(sat_add(1245185,i),sat_add(p,1)) }
+                    else { relative(sat_add(p,1),false) };
+                let ref = if c <= 12 && c%2 == 0 { load_pointer(pointer) } else { pointer };
+                let slot = sat_add(168000,wrap_mul(cell(371),2));
+                let code = put_cell(slot,wrap_add(wrap_mul(i,256),c));
+                let value = put_cell(sat_add(slot,1),ref);
+                let next = put_cell(371,sat_add(cell(371),1));
+                let advance = put_cell(370,sat_add(i,5));
+            } else {
+                let advance = put_cell(370,sat_add(i,1));
+            }
+        }
+    } else {
+        while cell(370) < limit {
+            let i = cell(370);
+            let p = sat_add(address,i);
+            let c = load_byte(p);
+            if c == 0 { break };
+            if c <= 31 {
+                let pointer = relative(sat_add(p,1),false);
+                let ref = if c <= 12 && c%2 == 0 { load_pointer(pointer) } else { pointer };
+                let slot = sat_add(168000,wrap_mul(cell(371),2));
+                let code = put_cell(slot,wrap_add(wrap_mul(i,256),c));
+                let value = put_cell(sat_add(slot,1),ref);
+                let next = put_cell(371,sat_add(cell(371),1));
+                let advance = put_cell(370,sat_add(i,5));
+            } else {
+                let stored = packed_set(sat_add(1245184,i),c & 255);
+                let advance = put_cell(370,sat_add(i,1));
+            }
+        }
+    };
+    cell(370)
+}
+
+// A single payload can consume spare inhabitants before it needs another
+// tag byte. Multiple payloads share the largest payload and alignment.
+export fn enum_layout(layouts:u64,count:u64,single:bool,empty:u64) -> u64 needs {native} {
+    let layout = fold i in range(count) with shape = EnumLayout(0,0) {
+        let p = if single { layouts } else { load_pointer(sat_add(layouts,wrap_mul(i,8))) };
+        let width = load_pointer(p);
+        let alignment = load_byte(sat_add(p,16));
+        if width>4194304 || (sat_add(alignment,1) & alignment)!=0 { coding_fault("Invalid Swift enum layout") };
+        EnumLayout(if width > shape.size { width } else { shape.size },
+            if alignment > shape.mask { alignment } else { shape.mask })
+    };
+    let extra = if single { load_u32(sat_add(layouts,20)) } else { 0 };
+    let tag = if single && extra >= empty { 0 } else { if count <= 254 { 1 } else { 2 } };
+    let size = sat_add(layout.size,tag);
+    if size>4194304 { coding_fault("Invalid Swift enum layout") };
+    let payload = put_cell(374,layout.size);
+    let stride = put_cell(375,sat_add(size,layout.mask) & (18446744073709551615 ^ layout.mask));
+    let flags = witness_flags(size,sat_add(layout.mask,1)) | 2097152;
+    let vwt = put_cell(376,flags | wrap_mul(sat_sub(extra,empty),4294967296));
+    let tail = put_cell(377,tag);
+    size
+}
+
+// Resolve a computed key path. An external component includes its property
+// descriptor and relative substitutions before its direct fallback. Never
+// branch to a value outside the executable __text section.
+export fn key_path_getter(desc:u64,code:u64,size:u64) -> u64 needs {native} {
+    let start = sat_add(desc,24);
+    let length = load_u32(sat_add(desc,20)) & 16777215;
+    let header = load_u32(start);
+    let delta = if (header & 117440512) == 0 { 8+(header & 16777215)*4 } else { 0 };
+    let p = sat_add(start,delta);
+    let remaining = sat_sub(length,delta);
+    if (remaining != 12 && remaining != 16) || (load_u32(p) & 117440512) != 33554432 { 0 }
+    else {
+        let getter = relative(sat_add(p,8),false);
+        if getter%4 != 0 || getter < code || getter >= sat_add(code,size) { 1 } else { getter }
+    }
+}

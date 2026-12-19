@@ -1,0 +1,195 @@
+// A request may move to another sheet depth while a split layout is being
+// rebuilt. It can follow only an unambiguous owner and its live model.
+fn live_allocation(p:u64) -> bool needs {native} { set_has(guest_field("allocations"),p) }
+extern fn selected_name(file:u64) -> bool needs {native};
+extern fn selected_mime(file:u64,filter:u64) -> bool needs {native};
+
+export fn moving_picker() -> unit needs {native} {
+    let root = runtime_ref();
+    let picker = child_ref(root,"activePicker");
+    if picker != 0 && !same_ref(child_ref(picker,"display"),child_ref(child_ref(root,"options"),"display")) {
+        let owner = ref_number(picker,"owner");
+        let count = fold i in range(view_count()) with n = 0 {
+            if n < 2 && view_field(i,1) == owner { sat_add(n,1) } else { n }
+        };
+        if count == 1 { write_ref(root,"movingPicker",picker) }
+    }
+}
+
+fn picker_record(photo:bool,binding:u64,caller:u64) -> u64 needs {native} {
+    let root = runtime_ref();
+    let scope = scope_ref();
+    let previous = child_ref(root,"lastPicker");
+    let picker = new_picker(photo,binding,caller);
+    let owner = ref_number(picker,"owner");
+    let same = ref_flag(previous,"shown") && ref_number(previous,"caller") == caller &&
+        ref_number(previous,"owner") == owner && ref_named(previous,"kind",if photo { "photo" } else { "file" });
+    let model = ref_number(previous,"model");
+    let moved = same && same_ref(previous,child_ref(root,"movingPicker")) &&
+        ref_number(previous,"level") != sheet_depth() && live_allocation(model) &&
+        owner != 0 && model == word_at(ref_number(child_ref(root,"building"),"value"));
+    write_flag(scope,"same",same);
+    write_flag(scope,"moved",moved);
+    if moved {
+        let states = child_ref(root,"states");
+        let current = mapped_number(states,binding);
+        let old = mapped_number(states,ref_number(previous,"binding"));
+        if current != 0 && same_ref(child_ref(current,"view"),child_ref(root,"activeView")) &&
+            same_ref(child_ref(current,"type"),child_ref(old,"type")) { ref_number(current,"value") } else { 0 }
+    } else { 0 }
+}
+
+private fn same_filters(left:u64,right:u64) -> bool needs {native} {
+    let count = ref_length(left);
+    count == ref_length(right) && (fold i in range(count) with ok = true {
+        ok && same_ref(ref_item(left,i),ref_item(right,i))
+    })
+}
+
+fn picker_publish(multiple:bool,limit:u64,array:bool,selection:u64,callback:u64,capture:u64) -> unit needs {native} {
+    let root = runtime_ref();
+    let scope = scope_ref();
+    let previous = child_ref(root,"lastPicker");
+    let picker = child_ref(scope,"picker");
+    let owner = ref_number(picker,"owner");
+    let binding = ref_number(picker,"binding");
+    let setter = binding_info(binding,"set");
+    let model = if owner != 0 && type_size(owner) >= 8 {
+        word_at(ref_number(child_ref(root,"building"),"value"))
+    } else { 0 };
+    write_flag(picker,"multiple",multiple);
+    write_number(picker,"limit",limit);
+    write_number(picker,"setter",setter);
+    write_number(picker,"model",model);
+    if ref_named(picker,"kind","photo") { write_number(picker,"selection",selection) } else {
+        write_flag(picker,"array",array);
+        write_number(picker,"callback",callback);
+        write_number(picker,"context",capture)
+    };
+    let computed = setter != 0 && ref_number(previous,"setter") == setter &&
+        same_ref(child_ref(previous,"route"),child_ref(picker,"route")) && ref_number(previous,"level") == sheet_depth();
+    let options = previous != 0 && ref_flag(previous,"multiple") == multiple && ref_number(previous,"limit") == limit &&
+        same_filters(child_ref(previous,"accept"),child_ref(picker,"accept"));
+    let keep = same_picker(ref_flag(scope,"same"),ref_number(previous,"binding") == binding,
+        ref_flag(scope,"moved"),computed,options);
+    if !keep { write_number(root,"pickerSequence",sat_add(ref_number(root,"pickerSequence"),1)) };
+    write_number(picker,"id",if keep { ref_number(previous,"id") } else { ref_number(root,"pickerSequence") });
+    ref_push(child_ref(root,"modifiers"),picker);
+    write_ref(root,"lastPicker",picker)
+}
+
+// Only a snapshot of the public request reaches the host. Mutating its
+// MIME list must never change validation of a subsequent reply.
+export fn picker_snapshot() -> u64 needs {native} {
+    let active = child_ref(scope_ref(),"picker");
+    let snapshot = new_record();
+    copy_field(snapshot,active,"id");
+    copy_field(snapshot,active,"kind");
+    write_ref(snapshot,"accept",list_slice(child_ref(active,"accept"),0));
+    copy_field(snapshot,active,"multiple");
+    copy_field(snapshot,active,"limit");
+    snapshot
+}
+export fn complete_picker() -> bool needs {native} {
+    let scope = scope_ref();
+    let picker = child_ref(scope,"picker");
+    if picker == 0 || !same_ref(child_ref(picker,"id"),child_ref(scope,"id")) { false }
+    else { apply_selection(scope,picker); true }
+}
+
+// Validate the entire selection before closing the presentation, writing
+// the binding, or exposing even one byte to the guest.
+private fn apply_selection(scope:u64,picker:u64) -> unit needs {native} {
+    let files = child_ref(scope,"files");
+    let count = if is_array(files) { ref_length(files) } else { 0 };
+    if !is_array(files) || count > 32 || count > ref_number(picker,"limit") { reject("Invalid picker selection count") };
+    write_ref(scope,"selected",new_list());
+    let accept = child_ref(picker,"accept");
+    let filters = ref_length(accept);
+    let total = fold i in range(count) with used = 0 {
+        let file = selected_file(i);
+        let bytes = ref_length(child_ref(file,"bytes"));
+        if file == 0 || !picker_bytes(used,bytes) { reject("Selected files exceed the 8 MiB limit") };
+        if ref_length(child_ref(file,"name")) > 255 || !selected_name(file) { reject("Invalid selected filename") };
+        let ok = fold j in range(filters) with matched = false {
+            matched || selected_mime(file,ref_item(accept,j))
+        };
+        if filters != 0 && !ok { reject("This file type is not accepted by the picker") };
+        sat_add(used,bytes)
+    };
+    freeze_selection();
+    begin_guest();
+    write_flag(picker,"shown",false);
+    write_ref(runtime_ref(),"lastPicker",0);
+    let photo = ref_named(picker,"kind","photo");
+    let array = if photo { ref_flag(picker,"multiple") } else { ref_flag(picker,"array") };
+    selection_result(ref_number(picker,"binding"),count,photo,array,ref_number(picker,"selection"),
+        ref_number(picker,"callback"),ref_number(picker,"context"))
+}
+
+private fn new_picker(photo:bool,binding:u64,caller:u64) -> u64 needs {native} {
+    let owner = guest_field("building");
+    let picker = tagged("name","picker");
+    write_number(picker,"binding",binding);
+    write_number(picker,"caller",caller);
+    write_flag(picker,"shown",true);
+    write_text(picker,"kind",if photo { "photo" } else { "file" });
+    write_number(picker,"level",sheet_depth());
+    write_ref(picker,"owner",child_ref(owner,"meta"));
+    copy_field(picker,owner,"route");
+    copy_field(picker,guest_field("options"),"display");
+    write_ref(picker,"accept",if photo { single_item(literal_ref("image/*")) } else { new_list() });
+    write_ref(scope_ref(),"picker",picker);
+    picker
+}
+
+// A host file may have path components. Only its basename and the owned
+// byte snapshot enter the guest. Resolve the extension in lowercase but
+// preserve the original spelling for the guest's URL.
+fn base_name(s:u64) -> u64 needs {native} {
+    if !is_string(s) { text("") } else {
+        let n = ref_length(s);
+        let start = fold i in range(n) with at = 0 {
+            let c = code_unit(s,i);
+            if c == 47 || c == 92 { sat_add(i,1) } else { at }
+        };
+        substring(s,start,n)
+    }
+}
+fn last_dot(s:u64) -> u64 needs {native} {
+    fold i in range(ref_length(s)) with at = 0 {
+        if code_unit(s,i) == 46 { sat_add(i,1) } else { at }
+    }
+}
+extern fn uniform_type(extension:u64,mime:u64) -> u64 needs {native};
+
+fn file_suffix(name:u64,dotfile:bool) -> u64 needs {native} {
+    let first = last_dot(name);
+    if first == 0 || (!dotfile && first == 1) { literal_ref("") }
+    else { substring(name,first,ref_length(name)) }
+}
+private fn selected_file(index:u64) -> u64 needs {native} {
+    let scope = scope_ref();
+    let input = ref_item(child_ref(scope,"files"),index);
+    let bytes = child_ref(input,"bytes");
+    if !is_data(bytes) { 0 } else {
+        let name = base_name(child_ref(input,"name"));
+        let suffix = lowercase(file_suffix(name,true));
+        let file = new_record();
+        write_ref(file,"name",name);
+        write_ref(file,"type",uniform_type(suffix,child_ref(input,"type")));
+        write_ref(file,"bytes",bytes);
+        ref_push(child_ref(scope,"selected"),file);
+        file
+    }
+}
+private fn freeze_selection() -> unit needs {native} {
+    let selected = child_ref(scope_ref(),"selected");
+    for i in range(ref_length(selected)) {
+        let file = ref_item(selected,i);
+        let bytes = child_ref(file,"bytes");
+        let owned = new_bytes(ref_length(bytes));
+        write_bytes(owned,bytes,0);
+        write_ref(file,"bytes",owned)
+    }
+}

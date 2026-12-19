@@ -1,0 +1,119 @@
+// The host holds an in-flight keyed object until the guest's call returns.
+// Keys and values never survive in Wasm scratch space. Resolve the overload
+// once and use its register layout on every item of that encoded type.
+const ENCODING:u64 = 64;
+const KEY_MISSING:u64 = 0;
+const KEY_STRING:u64 = 1;
+const KEY_INTEGER:u64 = 2;
+extern fn return_string() -> unit needs {native};
+extern fn return_double() -> unit needs {native};
+extern fn register_string() -> u64 needs {native};
+extern fn read_payload(meta:u64,table:u64,out:u64) -> unit needs {native};
+extern fn decoding_error() -> unit needs {native};
+extern fn fail(message:bytes) -> unit needs {native};
+fn coding_fault(message:bytes) -> unit needs {native} { fail(message) }
+
+private fn select_key(container:u64,source:u64,encoding:bool) -> bool needs {native} {
+    let record=get_ref(by_address("objects",container),"value");
+    if record==0 { coding_fault("Invalid keyed coding container") };
+    let key=if truth(record,"stringKey") { string_at(source) } else {
+        let keys=get_ref(record,"keys");
+        ref_item(keys,if ref_length(keys)==1 { 0 } else { load_byte(source) })
+    };
+    let context=call_state();
+    set_ref(context,"container",record);
+    set_ref(context,"key",key);
+    if !encoding { set_ref(context,"value",by_key(get_ref(record,"input"),key)) };
+    key!=0
+}
+
+// A missing value and JSON null both decode as nil. contains(_:) still
+// distinguishes an absent key from a key with an explicit null value.
+private fn key_kind() -> u64 needs {native} {
+    let value=call_field("value");
+    if value==0 { KEY_MISSING } else { if is_string(value) { KEY_STRING }
+    else { if is_integer(value) { KEY_INTEGER } else { 3 } } }
+}
+
+private fn concrete_struct(meta:u64) -> bool needs {native} {
+    let type=resolve_type_at(meta);
+    number(type,"kind")==17 && (number(type,"flags") & 128)==0
+}
+
+export fn key_overload(name:bytes) -> u64 {
+    if starts(name,"_$ss22KeyedDecodingContainerV") && (has(name,"decode") || has(name,"contains") || has(name,"nestedC0")) {
+        coding_key(name,false)
+    } else { if starts(name,"_$ss22KeyedEncodingContainerV") && (has(name,"encode") || has(name,"nestedC0")) {
+        ENCODING | coding_key(name,true)
+    } else { 0 } }
+}
+
+private fn write_encoded(value:u64) -> unit needs {native} {
+    set_property(get_ref(call_field("container"),"output"),call_field("key"),value)
+}
+private fn nested_container(meta:u64,encoding:bool) -> unit needs {native} {
+    if encoding {
+        let output=null_object();
+        write_encoded(output);
+        set_ref(call_state(),"value",output)
+    } else {
+        set_bool(call_state(),"snake",truth(call_field("container"),"snake"))
+    };
+    coding_container(meta,encoding)
+}
+
+private fn encode_key(kind:u64,optional:bool) -> unit needs {native} {
+    if kind == 6 { nested_container(read_register(0),true) }
+    else { if kind == 1 {
+        if !optional || read_register(1) != 0 { write_encoded(register_string()) }
+    } else { if kind == 2 {
+        let value = read_register(0);
+        if !optional || value <= 1 { write_encoded(bool_ref(value != 0)) }
+    } else { if kind == 3 {
+        if !optional || read_register(1) == 0 {
+            let stored = put_cell(379,read_register(0));
+            write_encoded(signed_ref(cell_i64(379)));
+            let cleared = put_cell(379,0);
+        }
+    } else {
+        let p = read_register(0);
+        if !optional || load_word(p) != 0 { write_encoded(encoded_member(p,read_register(3),read_register(4))) }
+    } } } }
+}
+
+private fn decode_key(kind:u64,optional:bool) -> unit needs {native} {
+    let input = key_kind();
+    let absent = input == KEY_MISSING;
+    if kind == 7 { set(0,boolean(own_key(get_ref(call_field("container"),"input"),call_field("key")))) }
+    else { if absent && !optional { decoding_error() }
+    else { if kind == 6 { nested_container(read_register(0),false) }
+    else { if kind == 5 {
+        let meta = read_register(0);
+        let out = read_register(8);
+        // A concrete struct with no spare payload representations has a
+        // separate nil byte. A witness can instead inject nil in-place.
+        let handled = optional && concrete_struct(meta) && decode_optional(meta,out,type_size(meta),absent);
+        if !handled {
+            if absent { clear_value(out,type_size(meta)) }
+            else { read_payload(meta,read_register(4),out) }
+        }
+    } else { if kind == 1 {
+        if absent || input == KEY_STRING { return_string() } else { decoding_error() }
+    } else { if kind == 2 { set(0,if absent { 2 } else { boolean(truth(call_state(),"value")) }) }
+    else { if kind == 4 { return_double(); set(0,boolean(absent)) }
+    else { if absent || input == KEY_INTEGER {
+        set(0,number(call_state(),"value")); set(1,boolean(absent))
+    } else { decoding_error() } } } } } } } }
+}
+
+export fn keyed_coding(op:u64) -> unit needs {native} {
+    let encoding = (op & ENCODING) != 0;
+    let source = read_register(op/16 & 3);
+    let exists = select_key(load_pointer(read_register(20)),source,encoding);
+    let kind = op & 7;
+    let optional = (op & 8) != 0;
+    if encoding {
+        if !exists { coding_fault("Unsupported Swift coding key") };
+        encode_key(kind,optional)
+    } else { decode_key(kind,optional) }
+}

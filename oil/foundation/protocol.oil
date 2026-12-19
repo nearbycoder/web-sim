@@ -1,0 +1,127 @@
+// Give app-provided URLProtocol classes the first opportunity to handle a
+// request. The class methods, protocol instance and client all run as guest
+// objects. An absent reply lets the caller use its configured transport.
+const BODY_LIMIT:u64 = 4194304;
+const CHUNK_LIMIT:u64 = 16384;
+extern fn begin_loading(instance:u64,cls:u64,streaming:bool) -> unit needs {native};
+extern fn invoke_work(item:u64) -> bool needs {native};
+extern fn enter_block(pc:u64,block:u64) -> unit needs {native};
+extern fn clone_record(handle:u64) -> u64 needs {native};
+extern fn new_bytes(size:u64) -> u64 needs {native};
+extern fn write_bytes(dest:u64,source:u64,offset:u64) -> unit needs {native};
+extern fn queue_flush(stream:u64) -> unit needs {native};
+
+fn work_count() -> u64 needs {native} { ref_length(get_ref(runtime_state(),"workQueue")) }
+fn run_work(index:u64) -> unit needs {native} {
+    let mark=scope_mark();
+    let item=remove_item(get_ref(runtime_state(),"workQueue"),index);
+    if !invoke_work(item) {
+        let block=as_number(item);
+        enter_block(at(block,16),block)
+    };
+    scope_release(mark)
+}
+
+fn new_stream() -> u64 needs {native} {
+    let stream=new_record();
+    reset_chunks(stream);
+    stream
+}
+fn reset_chunks(stream:u64) -> unit needs {native} {
+    set_ref(stream,"chunks",new_array());
+    set_number(stream,"length",0)
+}
+fn protocol_failure(stream:u64) -> u64 needs {native} {
+    let result=new_record();
+    set_ref(result,"error",get_ref(stream,"error"));
+    result
+}
+fn protocol_reply(stream:u64) -> u64 needs {native} {
+    if truth(stream,"error") { protocol_failure(stream) } else {
+        let reply=clone_record(get_ref(stream,"response"));
+        let body=new_bytes(number(stream,"length"));
+        let chunks=get_ref(stream,"chunks");
+        let size=fold i in range(ref_length(chunks)) with offset=0 {
+            let chunk=ref_item(chunks,i);
+            write_bytes(body,chunk,offset);
+            sat_add(offset,ref_length(chunk))
+        };
+        set_ref(reply,"body",body);
+        reply
+    }
+}
+fn load_protocol(cls:u64,meta:u64,request:u64,streaming:bool) -> u64 needs {native} {
+    let canonical=invoke(cls,meta,"canonicalRequestForRequest:",1,request,0,0);
+    let stream=new_stream();
+    let client=make_object("NSURLProtocolClient",stream);
+    let instance=make_instance(cls);
+    let protocol=invoke(instance,cls,"initWithRequest:cachedResponse:client:",3,canonical,0,client);
+    let start=work_count();
+    begin_loading(protocol,cls,streaming);
+    if streaming {
+        set_number(stream,"client",client);
+        set_number(stream,"protocol",protocol);
+        let reply=new_record();
+        set_ref(reply,"pendingProtocol",stream);
+        reply
+    } else {
+        // A synchronous data(for:) may drain only work queued by startLoading.
+        while work_count()>start && !truth(stream,"done") { run_work(start) };
+        if truth(stream,"error") || truth(stream,"done") { protocol_reply(stream) } else {
+            if !truth(stream,"response") { fail("URLProtocol did not finish loading") };
+            let pending=clone_record(get_ref(stream,"response"));
+            set_ref(pending,"pendingProtocol",stream);
+            pending
+        }
+    }
+}
+export fn protocol_response(request:u64,session:u64,streaming:bool) -> u64 needs {native} {
+    let config=record_of(number(value_of(session),"configuration"));
+    let classes=value_of(number(config,"setProtocolClasses:"));
+    fold i in range(ref_length(classes)) with reply=0 {
+        if reply!=0 { reply } else {
+            let cls=number_item(classes,i);
+            let meta=load_word(cls);
+            let req=make_object("NSURLRequest",request);
+            if invoke(cls,meta,"canInitWithRequest:",1,req,0,0)!=0 {
+                load_protocol(cls,meta,req,streaming)
+            } else { 0 }
+        }
+    }
+}
+fn add_chunk(stream:u64,data:u64,local:bool) -> unit needs {native} {
+    let chunks=get_ref(stream,"chunks");
+    let size=ref_length(data);
+    if local && !is_data(data) { fail("Invalid URLProtocol data") };
+    if !is_data(data) || sat_add(number(stream,"length"),size)>BODY_LIMIT || ref_length(chunks)>=CHUNK_LIMIT {
+        fail(if local { "URLProtocol response too large" } else { "Invalid data task chunk" })
+    };
+    increment_field(stream,"length",size);
+    append(chunks,data)
+}
+fn protocol_event(stream:u64,selector:bytes,ref:u64) -> unit needs {native} {
+    if !truth(stream,"done") {
+        if equal(selector,"URLProtocol:didReceiveResponse:cacheStoragePolicy:") {
+            set_ref(stream,"response",value_of(ref));
+            set_number(stream,"responseRef",ref)
+        } else { if equal(selector,"URLProtocol:didLoadData:") {
+            add_chunk(stream,value_of(ref),true)
+        } else {
+            if equal(selector,"URLProtocol:didFailWithError:") {
+                let error=value_of(ref);
+                if truth(error,"code") { set_ref(stream,"error",get_ref(error,"code")) }
+                else { set_signed(stream,"error",-1) };
+                set_number(stream,"errorRef",ref)
+            };
+            set_bool(stream,"done",true)
+        }};
+        // Never reenter a delegate while its protocol callback is on stack.
+        if truth(stream,"task") && !truth(stream,"queued") {
+            set_bool(stream,"queued",true);
+            queue_flush(stream)
+        }
+    }
+}
+export fn start_loading(instance:u64,cls:u64) -> unit needs {native} {
+    let ignored=invoke(instance,cls,"startLoading",0,0,0,0);
+}

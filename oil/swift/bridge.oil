@@ -1,0 +1,250 @@
+// Swift native collection storage and existential casts. The host owns
+// object identity and Unicode values. Keep the layout and all traversal
+// here so nested dictionaries can reuse the same conversion callbacks.
+extern fn boxed_name(index:u64) -> u64 needs {native};
+extern fn boxed_item(index:u64) -> u64 needs {native};
+extern fn boxed_any(index:u64,p:u64) -> unit needs {native};
+extern fn nested_map(index:u64) -> u64 needs {native};
+extern fn target_kind(spelling:u64) -> u64 needs {native};
+extern fn bridge_fields(value:u64,spelling:u64) -> u64 needs {native};
+extern fn keys(obj:u64) -> u64 needs {native};
+extern fn class_name(meta:u64) -> u64 needs {native};
+extern fn sequence_element(p:u64) -> unit needs {native};
+fn class_is(meta:u64,name:bytes) -> bool needs {native} { text_matches(class_name(meta),name) }
+extern fn scalar_array(kind:u64,p:u64,count:u64,size:u64) -> unit needs {native};
+
+export fn visit_array(p:u64,kind:u64) -> unit needs {native} {
+    let count=load_pointer(sat_add(p,16));
+    if count>65536 { coding_fault("Array exceeds bridge limit") };
+    if count!=0 {
+        let start=sat_add(p,32);
+        let stride=element_stride(kind);
+        let length=wrap_mul(stride,count);
+        if !mapped_bytes(start,length) { coding_fault("Invalid guest read for array payload") };
+        if kind>=1 && kind<=5 { scalar_array(kind,start,count,length) }
+        else {
+            for i in range(count) { object_element(sat_add(start,wrap_mul(stride,i))) }
+        }
+    }
+}
+
+fn put_pair(p:u64,value:u64) -> unit needs {native} {
+    pair_at(ANY_WORDS,value);
+    write_buffer(p,ANY_WORDS*8,16)
+}
+private fn boxed_string(index:u64,p:u64) -> bool needs {native} {
+    let value=boxed_item(index);
+    if !is_string(value) { false } else { put_pair(p,value); true }
+}
+
+private fn mapped_value(i:u64,p:u64,width:u64) -> bool needs {native} {
+    if width == 8 {
+        let table = nested_map(i);
+        if table == 0 { false } else { store_pointer(p,table); true }
+    } else { if width == 16 { boxed_string(i,p) }
+    else { boxed_any(i,p); true } }
+}
+
+export fn bridge_entries(meta:u64,count:u64,key:bytes,member:bytes,string_type:u64,witness:u64) -> u64 needs {native} {
+    let key_width = key_stride(key);
+    let width = collection_stride(member);
+    if count > 8192 { coding_fault("Dictionary item limit reached") };
+    if count == 0 { empty_collection(true) } else {
+        let table = make_dictionary(meta,count,key_width,width);
+        if table == 0 { coding_fault("Invalid Swift dictionary allocation") };
+        let keys = cell(336);
+        let values = cell(337);
+        let mask = cell(338);
+        let ok = fold i in range(count) with success = true {
+            if !success { false } else {
+                let slot = claim_bucket(table,mask,decoded_hash(i));
+                if slot > mask { coding_fault("Hash table has no free slot") };
+                let name = sat_add(keys,wrap_mul(slot,key_width));
+                if key_width == 8 { store_pointer(name,boxed_name(i)) } else {
+                    decoded_name(i,name);
+                    // AnyHashable contains an existential plus its witness.
+                    if key_width == 40 {
+                        store_pointer(sat_add(name,16),0);
+                        store_pointer(sat_add(name,24),string_type);
+                        store_pointer(sat_add(name,32),witness)
+                    }
+                };
+                let mark=scope_mark();
+                let ready=mapped_value(i,sat_add(values,wrap_mul(slot,width)),width);
+                scope_release(mark);
+                ready
+            }
+        };
+        if ok { table } else { 0 }
+    }
+}
+
+// A partially initialized dictionary can have a count greater than its
+// populated slots. Read only occupied keys, never uninitialized storage.
+export fn visit_dictionary(table:u64,key_width:u64,width:u64) -> bool needs {native} {
+    if load_pointer(sat_add(table,16)) == 0 { true } else {
+        let slots = dictionary_slots(table);
+        if slots == 0 || key_width > 40 || width > 4194304 { false } else {
+            let keys = load_pointer(sat_add(table,48));
+            let values = load_pointer(sat_add(table,56));
+            for i in range(sat_add(slots,7)/8) {
+                let bits = load_byte(sat_add(table,sat_add(64,i)));
+                if bits != 0 {
+                    for bit in range(8) {
+                        let slot = wrap_add(wrap_mul(i,8),bit);
+                        if slot < slots && (bits & power_of_two(bit)) != 0 {
+                            mapped_item(sat_add(keys,wrap_mul(slot,key_width)),sat_add(values,wrap_mul(slot,width)))
+                        }
+                    }
+                }
+            };
+            true
+        }
+    }
+}
+
+export fn cast_target(spelling:bytes) -> u64 {
+    if dictionary_prefix(spelling) > 0 { 1 }
+    else { if equal(spelling,"SS") { 2 } else { if equal(spelling,"Si") { 3 }
+    else { if equal(spelling,"Sb") { 4 } else { if equal(spelling,"SayypG") { 5 }
+    else { if equal(spelling,"SaySSG") { 6 } else { if equal(spelling,"yp") { 7 }
+    else { if equal(spelling,"ypSg") || equal(spelling,"Optional<yp>") { 8 }
+    else { if equal(spelling,"AnyHashable") { 9 } else { 0 } } } } } } } } }
+}
+
+private fn cast_array(meta:u64,dest:u64,strings:bool) -> bool needs {native} {
+    let count = ref_length(call_field("value"));
+    let width = if strings { 16 } else { 32 };
+    let array = array_header(meta,count,width);
+    if array == 0 { false } else {
+        let base = sat_add(array,32);
+        let ok = fold i in range(count) with success = true {
+            let mark=scope_mark();
+            let ready=success && mapped_value(i,sat_add(base,wrap_mul(i,width)),width);
+            scope_release(mark);
+            ready
+        };
+        if ok { store_pointer(dest,array) };
+        ok
+    }
+}
+
+// A specialized Dictionary carries the concrete spelling in its typeref.
+// Use the nominal name for other metadata and for unknown native classes.
+private fn cast_spelling(meta:u64) -> u64 needs {native} {
+    let entry=by_address("typesByAddress",meta);
+    let key=get_ref(get_ref(entry,"typeref"),"key");
+    if key!=0 && starts_with(key,"SDy") { key } else { describe_ref(meta) }
+}
+private fn cast_kind(meta:u64) -> u64 needs {native} { target_kind(cast_spelling(meta)) }
+private fn native_fields(meta:u64,p:u64) -> u64 needs {native} {
+    let fields=nested_collection(p,cast_spelling(meta));
+    set_ref(call_state(),"value",fields);
+    if fields==0 { 65537 } else { ref_length(keys(fields)) }
+}
+private fn boxed_value(obj:u64) -> u64 needs {native} {
+    let value=get_ref(obj,"value");
+    set_ref(call_state(),"value",value);
+    if text_matches(get_ref(obj,"name"),"NSDictionary") { 1 }
+    else { if is_string(value) { 2 } else { if is_integer(value) { 3 }
+    else { if is_boolean(value) { 4 } else { if is_array(value) { 5 } else { 0 } } } } }
+}
+
+private fn is_any_meta(meta:u64) -> bool needs {native} {
+    cast_kind(meta) == 7 || text_matches(by_address("names",sat_sub(meta,8)),"_$sypN")
+}
+private fn transfer_cast(dest:u64,src:u64,size:u64,take:bool) -> unit needs {native} {
+    if take { take_value(dest,src,size) } else { copy_value(dest,src,size) }
+}
+private fn box_to_any(dest:u64,src:u64,source:u64,optional:bool,want:u64,take:bool) -> bool needs {native} {
+    if is_any_meta(source) || cast_kind(source) == 9 {
+        transfer_cast(dest,src,32,take)
+    } else {
+        let size = type_size(source);
+        if size <= 24 {
+            if size != 0 { transfer_cast(dest,src,size,take) };
+            if size < 24 { clear_value(sat_add(dest,size),sat_sub(24,size)) };
+            store_pointer(sat_add(dest,24),source)
+        } else {
+            let box = reserve_bytes(sat_add(16,size));
+            store(box,source);
+            store_pointer(sat_add(box,8),3);
+            transfer_cast(sat_add(box,16),src,size,take);
+            store_pointer(dest,box);
+            store_pointer(sat_add(dest,8),0);
+            store_pointer(sat_add(dest,16),0);
+            store_pointer(sat_add(dest,24),source)
+        }
+    };
+    if optional && type_size(want) > 32 { store_byte(sat_add(dest,32),0) };
+    true
+}
+
+// Native Dictionary has a one-word representation. Inspect the fourth word
+// only on an erased source. Failed casts must leave the destination intact.
+export fn dynamic_cast(dest:u64,src:u64,source:u64,want:u64) -> bool needs {native} {
+    let take = (read_register(4) & 2) != 0;
+    let target = cast_kind(want);
+    let want_any = is_any_meta(want);
+    if want == source {
+        let size = if want_any { 32 } else { type_size(want) };
+        transfer_cast(dest,src,size,take);
+        true
+    } else { if want_any || target == 8 {
+        if cast_kind(source) == 8 {
+            let present = load_pointer(sat_add(src,24)) != 0 && (type_size(source) <= 32 || load_byte(sat_add(src,32)) == 0);
+            if present {
+                transfer_cast(dest,src,32,take);
+                if target == 8 && type_size(want) > 32 { store_byte(sat_add(dest,32),0) };
+                true
+            } else { false }
+        } else {
+            box_to_any(dest,src,source,target == 8,want,take)
+        }
+    } else {
+        let erased = is_any_meta(source) || cast_kind(source) == 9 || load_pointer(source) == 771;
+        let from = if erased { load_pointer(sat_add(src,24)) } else { source };
+        if want == from { transfer_cast(dest,src,type_size(want),take); true } else {
+            let reference = load_pointer(src);
+            let obj = by_address("objects",reference);
+            let value = boxed_value(obj);
+            if target == 1 && (value == 1 || cast_kind(from) == 1) {
+                if value != 1 && native_fields(from,reference) != load_pointer(sat_add(reference,16)) { false } else {
+                    let result = bridge_fields(call_field("value"),cast_spelling(want));
+                    if result != 0 { store_pointer(dest,result) };
+                    result != 0
+                }
+            } else { if target == 2 && value == 2 { boxed_string(0,dest) }
+            else { if (target == 3 || target == 4) && value == target { store(dest,as_number(call_field("value"))); true }
+            else { if (target == 5 || target == 6) && value == 5 { cast_array(want,dest,target == 6) }
+            else { if obj!=0 && same_ref(get_ref(obj,"name"),class_name(want)) { store_pointer(dest,reference); true } else { false } } } } }
+        }
+    } }
+}
+
+export fn class_cast(p:u64,want:u64) -> u64 needs {native} {
+    if p == 0 { 0 } else {
+        let cls = load_pointer(p);
+        if cls == want || class_is(want,"NSObject") || (class_is(want,"NSURLResponse") && class_is(cls,"NSHTTPURLResponse")) { p }
+        else { 0 }
+    }
+}
+
+export fn character_sequence(spelling:bytes) -> u64 {
+    let slice = equal(spelling,"[ArraySlice]ySJG") || equal(spelling,"[ArraySlice]y[Character]G");
+    if slice { 2 } else { if equal(spelling,"SaySJG") || equal(spelling,"Say[Character]G") { 1 } else { 0 } }
+}
+fn read_characters(source:u64,kind:u64) -> unit needs {native} {
+    if kind==0 { coding_fault("Unsupported Character sequence") };
+    let slice=kind==2;
+    let array = load_pointer(source);
+    let count = load_pointer(sat_add(array,16));
+    let first = if slice { load_pointer(sat_add(source,16)) } else { 0 };
+    let end = if slice { load_word(sat_add(source,24))/2 } else { count };
+    let length = sat_sub(end,first);
+    if end < first || end > count || length > 1048576 { coding_fault("Invalid Character sequence bounds") };
+    let base = if slice { load_pointer(sat_add(source,8)) } else { sat_add(array,32) };
+    for i in range(length) {
+        sequence_element(sat_add(base,wrap_mul(sat_add(first,i),16)))
+    }
+}

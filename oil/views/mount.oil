@@ -1,0 +1,209 @@
+extern fn collect_views() -> unit needs {native};
+extern fn inject_view(view:u64) -> unit needs {native};
+extern fn evaluate_body(view:u64,page:u64) -> u64 needs {native};
+
+// A repeated type is ambiguous even if just two copies survive a redraw.
+// Retain its key so later duplicates can't become the unique candidate.
+fn remember_range(level:u64,start:u64,end:u64) -> unit needs {native} {
+    let entries = new_map();
+    ref_replace(child_ref(guest_field("redrawing"),"levels"),level,entries);
+    let list = guest_field("views");
+    for i in range(sat_sub(end,start)) {
+        let view = ref_item(list,sat_add(start,i));
+        let meta = ref_number(view,"meta");
+        store_number(entries,meta,if has_number(entries,meta) { 0 } else { view })
+    }
+}
+
+// Only the elements contributed by the old body leave its label. A label
+// can also contain prebuilt children and content from sibling bodies.
+private fn detach_labels(root:u64,start:u64,end:u64) -> unit needs {native} {
+    let list = child_ref(root,"views");
+    let tree = child_ref(root,"tree");
+    for i in range(sat_sub(end,start)) {
+        let index = sat_add(start,i);
+        let label = child_ref(ref_item(list,index),"label");
+        if label != 0 {
+            let old = child_ref(ref_item(tree,index),"elements");
+            if ref_length(old) > 0 {
+                write_ref(label,"children",without_items(child_ref(label,"children"),old))
+            }
+        }
+    }
+}
+
+private fn begin_redraw(root:u64,levels:u64) -> unit needs {native} {
+    let first = ref_item(child_ref(root,"sheets"),0);
+    let redraw = new_record();
+    write_ref(redraw,"levels",levels);
+    if first != 0 {
+        write_ref(redraw,"owner",view_at(ref_number(first,"owner")));
+        copy_field(redraw,first,"binding")
+    };
+    write_ref(root,"redrawing",redraw);
+    write_flag(root,"dirty",false);
+    write_ref(root,"dirtyFrom",0)
+}
+
+// The host restores the parent redraw on exit, including a throwing guest
+// callback. Do not call a disappearance handler until all mounts consumed
+// their matching views, including a sheet created by this same redraw.
+export fn rebuild() -> unit needs {native} {
+    let root = runtime_ref();
+    let active = child_ref(root,"activeSheet");
+    let start = invalidation_start(ref_number(root,"dirtyFrom"),ref_flag(active,"dismissed"),ref_number(active,"owner"));
+    let depth = sheet_depth();
+    let levels = new_list();
+    begin_redraw(root,levels);
+    let first = view_at(start);
+    let pending = if child_ref(first,"pendingEnd") == 0 { sat_add(start,1) } else { ref_number(first,"pendingEnd") };
+    let end = redraw_ranges(start,view_count(),depth,ref_number(first,"columnEnd"),pending);
+    if end > start { detach_labels(root,start,end) };
+    write_number(child_ref(root,"tree"),"length",start);
+    if start == 0 { write_ref(root,"navigation",0) };
+    write_number(child_ref(root,"views"),"length",end);
+    let retained = if start < end { first } else { 0 };
+    write_number(child_ref(root,"modifiers"),"length",ref_number(retained,"modifierStart"));
+    write_flag(root,"tasksChanged",true);
+    retire_actions(ref_number(retained,"actionStart"),action_count());
+    collect_views();
+    render_layer(start);
+    for level in range(sat_add(depth,1)) {
+        let entries = ref_item(levels,level);
+        if entries == 0 { continue };
+        let remaining = map_values(entries);
+        for i in range(ref_length(remaining)) {
+            let item = ref_item(remaining,i);
+            if !ref_flag(item,"appeared") { continue };
+            let handler = child_ref(item,"disappear");
+            let action = ref_number(handler,"action");
+            if action != 0 { invoke_builder(action,0,0,ref_number(handler,"context"),4) }
+        }
+    }
+}
+
+// A compact path can become a split detail with an explicit .id(). Reuse
+// the mounted route across that display change. A different ID on one
+// display owns its own state, appearance callbacks and view tasks.
+private fn select_route(item:u64,old:u64) -> unit needs {native} {
+    let display = child_ref(guest_field("options"),"display");
+    let carry = old != 0 && same_route(!same_ref(child_ref(old,"display"),display),
+        ref_named(old,"column","detail"),ref_named(item,"column","detail"),
+        same_ref(child_ref(old,"navigationKey"),child_ref(item,"navigationKey")));
+    if carry { copy_field(item,old,"route") } else {
+        if !ref_flag(item,"route") { write_number(item,"route",allocate(8)) }
+    };
+    write_ref(item,"display",display)
+}
+private fn inherit_view(item:u64,old:u64) -> unit needs {native} {
+    if !same_ref(item,old) {
+        copy_field(item,old,"changes");
+        copy_field(item,old,"appeared");
+        copy_field(item,old,"appearanceActions");
+        copy_field(item,old,"disappear")
+    }
+}
+export fn mount_properties() -> unit needs {native} {
+    let scope = scope_ref();
+    let item = child_ref(scope,"item");
+    let meta = ref_number(item,"meta");
+    let depth = sheet_depth();
+    let redraw = guest_field("redrawing");
+    let replacing = guest_field("replacing");
+    let level = ref_item(child_ref(redraw,"levels"),depth);
+    let old = if replacing == 0 || depth <= ref_number(replacing,"kept") { mapped_number(level,meta) } else { 0 };
+    if child_ref(item,"navigationKey") != 0 { select_route(item,old) };
+    let reuse = old != 0 && ref_number(item,"route") == ref_number(old,"route");
+    if reuse { drop_number(level,meta); inherit_view(item,old) };
+    let count = ref_length(child_ref(scope,"fields"));
+    if count != 0 {
+        // An unmatched presenter can donate its sheet binding only.
+        let owner = child_ref(redraw,"owner");
+        let prior = if reuse { old } else { if depth == 0 && ref_number(owner,"meta") == meta { owner } else { 0 } };
+        let previous = if same_ref(prior,item) { 0 } else { ref_number(prior,"value") };
+        let vector = sat_add(meta,ref_number(child_ref(item,"type"),"offsets"));
+        inject_fields(meta,ref_number(item,"value"),vector,count,previous,reuse,ref_number(redraw,"binding"))
+    }
+}
+
+private fn copy_command(node:u64) -> unit needs {native} {
+    let index = sat_add(action_count(),1);
+    let action = new_record();
+    write_ref(action,"copySelection",child_ref(node,"text"));
+    store_number(guest_field("actions"),index,action);
+    let label = tagged("kind","label");
+    write_text(label,"text","Copy");
+    write_text(label,"system","doc.on.doc");
+    let button = tagged("kind","button");
+    write_number(button,"action",index);
+    write_ref(button,"children",single_item(label));
+    write_ref(node,"menu",single_item(button))
+}
+
+// An explicit menu, even an empty one, wins over inheritance. Only a
+// selectable element with no commands of its own needs a default Copy.
+private fn finish_elements(view:u64,page:u64) -> unit needs {native} {
+    let elements = child_ref(page,"elements");
+    let menu = child_ref(view,"menu");
+    let placement = child_ref(view,"placement");
+    for i in range(ref_length(elements)) {
+        let node = ref_item(elements,i);
+        if placement != 0 && child_ref(node,"placement") == 0 { write_ref(node,"placement",placement) };
+        if ref_length(menu) > 0 && child_ref(node,"menu") == 0 { write_ref(node,"menu",menu) }
+        else {
+            if ref_flag(node,"selectable") && ref_flag(node,"text") && ref_length(child_ref(node,"menu")) == 0 {
+                copy_command(node)
+            }
+        }
+    };
+    if is_zero(view,"columnWidth") {
+        let first = ref_number(view,"actionStart");
+        let actions = guest_field("actions");
+        for i in range(sat_sub(action_count(),first)) {
+            let action = mapped_number(actions,sat_add(first,sat_add(i,1)));
+            if action != 0 { write_flag(action,"collapsed",true) }
+        }
+    };
+    let label = child_ref(view,"label");
+    if label != 0 {
+        extend_list(child_ref(label,"children"),elements);
+        write_ref(page,"owner",child_ref(label,"action"))
+    }
+}
+
+private fn mount_page(view:u64,index:u64) -> u64 needs {native} {
+    let page = new_record();
+    write_ref(page,"type",child_ref(child_ref(view,"type"),"name"));
+    copy_field(page,view,"leading");
+    write_ref(page,"elements",new_list());
+    if child_ref(view,"parent") != 0 && ref_number(view,"parent") < index { copy_field(page,view,"parent") };
+    if ref_flag(view,"column") { copy_field(page,view,"column") };
+    if ref_flag(view,"navigationDepth") { write_flag(page,"direct",true) };
+    if child_ref(view,"columnWidth") != 0 { copy_field(page,view,"columnWidth") };
+    page
+}
+
+// Mounting snapshots the queue frontier before injection, as a property
+// initializer may itself append work. Keep these references in Wasm locals
+// while evaluation re-enters the interpreter, never in shared scratch.
+export fn mount_view(index:u64) -> unit needs {native} {
+    let root = runtime_ref();
+    let view = view_at(index);
+    write_number(root,"activeView",index);
+    write_number(view,"pendingEnd",view_count());
+    write_number(view,"modifierStart",modifier_count());
+    write_number(view,"actionStart",ref_number(child_ref(root,"actions"),"size"));
+    inject_view(view);
+    let page = mount_page(view,index);
+    write_ref(root,"page",page);
+    ref_push(child_ref(root,"tree"),page);
+    let output = evaluate_body(view,page);
+    let inline = ref_number(view,"inlineAppearance");
+    let modifier = if ref_flag(view,"appeared") { 0 }
+        else { mapped_number(child_ref(root,"appearanceLayouts"),ref_number(view,"meta")) };
+    if inline != 0 || modifier != 0 {
+        let address = if modifier == 0 { 0 } else { number_value(modifier) };
+        mount_appearance(inline,address,output)
+    };
+    finish_elements(view,page)
+}

@@ -1,0 +1,144 @@
+// Collection metadata and allocation. The Swift runtime owns descriptors
+// and the heap. Oil chooses the layout and writes the ARM64 table header.
+fn type_info(meta:u64) -> u64 needs {native} { map_get(get_ref(runtime_state(),"typesByAddress"),numeric_ref(meta)) }
+fn descriptor_at(address:u64) -> u64 needs {native} { map_get(get_ref(runtime_state(),"descriptors"),numeric_ref(address)) }
+extern fn resolve_type(descriptor:u64) -> u64 needs {native};
+extern fn type_name(meta:u64) -> u64 needs {native};
+fn empty_array() -> u64 needs {native} { number(runtime_state(),"emptyArray") }
+fn empty_dictionary() -> u64 needs {native} { number(runtime_state(),"emptyDict") }
+extern fn dictionary_key_type(meta:u64) -> u64 needs {native};
+extern fn dictionary_value(address:u64,strings:bool,key:u64) -> u64 needs {native};
+extern fn bridge_dictionary(value:u64,member:bytes,key:u64) -> u64 needs {native};
+extern fn collection_value(p:u64,type:u64) -> u64 needs {native};
+fn symbol_is(p:u64,name:bytes) -> bool needs {native} {
+    text_matches(map_get(get_ref(runtime_state(),"names"),numeric_ref(p)),name)
+}
+extern fn starts_with(handle:u64,prefix:bytes) -> bool needs {native};
+extern fn ends_with(handle:u64,suffix:bytes) -> bool needs {native};
+
+fn table_stride(ref:u64) -> u64 needs {native} {
+    let parts=get_ref(ref,"parts");
+    fold i in range(sat_sub(ref_length(parts),1)) with size=0 {
+        let part=ref_item(parts,sat_add(i,1));
+        let desc=descriptor_at(number(part,"ref"));
+        if desc==0 || (number(desc,"flags")&128)!=0 || number(desc,"kind")==16 { size } else {
+            let meta=resolve_type(desc);
+            let witnesses=load_word(sat_sub(meta,8));
+            let stride=at(witnesses,72);
+            if stride==0 || stride>4194304 { fail("Invalid Swift collection stride") };
+            larger(size,sat_add(stride,8))
+        }
+    }
+}
+// Only the storage's first generic parameter determines key size. A
+// nested value can itself include "]ySS" even when the outer key is a
+// large struct. A tuple beginning with String needs its full stride too.
+fn string_storage_key(ref:u64,dictionary:bool) -> bool needs {native} {
+    let key=get_ref(ref,"key");
+    if key==0 || !starts_with(key,"[") { false } else {
+        let end=text_index(key,"]",0);
+        let next=sat_add(end,4);
+        if next>=ref_length(key) || text_index(key,"]ySS",0)!=end { false }
+        else { if !dictionary { next==sat_sub(ref_length(key),1) && code_unit(key,next)==71 }
+        else {
+            let c=code_unit(key,next);
+            c!=95 && c!=71 && !(c==83 && code_unit(key,sat_add(next,1))==103)
+        } }
+    }
+}
+export fn allocate_table(dictionary:bool,capacity:u64,original:u64,meta:u64) -> u64 needs {native} {
+    if capacity>65536 { fail("Large collections are unsupported") };
+    // Smallest power of two whose 75% load limit can hold capacity.
+    let minimum=((capacity&131071)*4+2)/3;
+    let scale=if original!=0 { load_byte(sat_add(original,32)) }
+        else { larger(1,sat_sub(64,leading_zeros(sat_sub(minimum,1)))) };
+    if scale>17 { fail("Invalid Swift collection scale") };
+    let buckets=power(2,scale)&262143;
+    if capacity>buckets*3/4 { fail("Invalid Swift collection capacity") };
+    let ref=get_ref(type_info(meta),"typeref");
+    let stride=table_stride(ref);
+    let key_width=if string_storage_key(ref,dictionary) { 16 } else { larger(64,stride) };
+    let table=reserve(64+((buckets+63)/64)*8);
+    let keys=reserve(wrap_mul(buckets,key_width));
+    let values=if dictionary { reserve(wrap_mul(buckets,larger(96,stride))) } else { 0 };
+    write_four(table,meta,3,0,buckets*3/4);
+    write_four(sat_add(table,32),scale,0,keys,values);
+    table
+}
+fn array_to_objects(set:bool) -> unit needs {native} {
+    let p=reg(0);
+    let n=smaller(at(p,16),2048);
+    let strings=text_matches(type_name(reg(1)),"SS");
+    let list=new_array();
+    for i in range(n) {
+        let slot=sat_add(p,sat_add(32,wrap_mul(i,if strings { 16 } else { 8 })));
+        if strings { append(list,string_at(slot)) } else {
+            let ptr=load_word(slot);
+            if record_of(ptr)!=0 { append(list,value_of(ptr)) } else { append_number(list,ptr) }
+        }
+    };
+    result(make_object(if set { "NSSet" } else { "NSArray" },list))
+}
+fn array_from_objects() -> u64 needs {native} {
+    let values=arg(0);
+    let count=ref_length(values);
+    if count==0 { empty_array() } else {
+        if !is_array(values) || count>65536 { fail("Invalid NSArray storage") };
+        let type=type_name(reg(1));
+        let strings=text_matches(type,"SS") || text_matches(type,"String");
+        let stride=if strings { 16 } else { 8 };
+        let array=swift_array(reg(1),count,stride);
+        for i in range(count) {
+            let slot=sat_add(array,sat_add(32,wrap_mul(i,stride)));
+            if strings { write_string(slot,ref_item(values,i)) } else {
+                save(WORDS,number_item(values,i));
+                write_words(slot,WORDS,1)
+            }
+        };
+        array
+    }
+}
+fn dictionary_from_objects() -> u64 needs {native} {
+    let object=record_of(reg(0));
+    let key=dictionary_key_type(reg(1));
+    if !text_matches(get_ref(object,"name"),"NSDictionary") || key==0 { empty_dictionary() } else {
+        let type=type_name(reg(2));
+        let value=get_ref(object,"value");
+        let dict=if text_matches(type,"SS") { bridge_dictionary(value,"SS",key) } else {
+            if text_matches(type,"yp") || symbol_is(sat_sub(reg(2),8),"_$sypN") {
+                bridge_dictionary(value,"yp",key)
+            } else { 0 }
+        };
+        if dict!=0 { dict } else { empty_dictionary() }
+    }
+}
+fn any_to_object() -> u64 needs {native} {
+    let type=type_name(reg(1));
+    let array=starts_with(type,"Say");
+    if array || starts_with(type,"SDy") {
+        make_object(if array { "NSArray" } else { "NSDictionary" },collection_value(load_word(reg(0)),type))
+    } else { if text_matches(type,"SS") { make_object("NSString",string_at(reg(0))) }
+    else { load_word(reg(0)) } }
+}
+fn bridge_import(name:bytes) -> bool needs {native} {
+    if equal(name,"_$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF") {
+        let key=dictionary_key_type(reg(1));
+        let strings=text_matches(type_name(reg(2)),"SS");
+        let dict=if key!=0 { dictionary_value(reg(0),strings,key) } else { null_record() };
+        result(make_object("NSDictionary",dict)); true
+    } else { if equal(name,"_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF") {
+        array_to_objects(false); true
+    } else { if equal(name,"_$sSh10FoundationE19_bridgeToObjectiveCSo5NSSetCyF") {
+        array_to_objects(true); true
+    } else { if equal(name,"_$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ") {
+        result(array_from_objects()); true
+    } else { if equal(name,"_$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ") {
+        result(dictionary_from_objects()); true
+    } else { if equal(name,"_$sSh10FoundationE36_unconditionallyBridgeFromObjectiveCyShyxGSo5NSSetCSgFZ") {
+        result(empty_dictionary()); true
+    } else { if equal(name,"_$ss27_bridgeAnythingToObjectiveCyyXlxlF") {
+        result(any_to_object()); true
+    } else { if equal(name,"_$ss018_bridgeAnyObjectToB0yypyXlSgF") {
+        write_four(reg(8),reg(0),0,0,if reg(0)!=0 { load_word(reg(0)) } else { framework_type("yXl") }); true
+    } else { false } } } } } } } }
+}

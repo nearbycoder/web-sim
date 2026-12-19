@@ -9,13 +9,13 @@ import { byId,metrics } from '../runtime/devices.mjs'
 // and inspection on one logical canvas. No browser, server or network needed.
 const {outputFiles}=buildSync({stdin:{contents:`
   export {IOSGestures} from './web/ios-gestures'
-  export {iosScene} from './web/ios-scene'
+  export {iosScene,title} from './web/ios-scene'
   export {iosMenu,iosPull} from './web/ios-menu'
   export {Paint} from './web/paint'
 `,resolveDir:process.cwd()},bundle:true,format:'iife',globalName:'ui',write:false})
 
 function fixture(scene,display=metrics(byId.get('iphone-15'))) {
-  const timers=new Map(),events=[]
+  const timers=new Map(),events=[],refreshIDs=[]
   const realm={
     performance,clearTimeout:id=>timers.delete(id),
     window:{setTimeout:(fn,delay)=>{timers.set(fn,delay);return fn}},
@@ -30,11 +30,11 @@ function fixture(scene,display=metrics(byId.get('iphone-15'))) {
   let scroll=0
   const activate=id=>events.push(id),repaint=()=>{}
   const g=new IOSGestures({controls:()=>p.controls,scroll:()=>scroll,pan:n=>scroll=Math.max(0,n),activate,
-    repaint,refresh:()=>events.push('refresh'),back:()=>events.push('back')})
+    repaint,refresh:id=>{events.push('refresh');refreshIDs.push(id)},back:()=>events.push('back')})
   function draw(dark=false) {
     p.controls=[];p.text=[]
-    g.rows.clear()
-    const args={paint:p,scene,images:{},scroll:scroll-g.overscroll,activate,repaint,dark,sheetOffset:g.sheetOffset,back:()=>events.push('back'),
+    g.beginPaint()
+    const args={paint:p,scene,images:{},scroll:scroll-g.overscroll,activate,repaint,dark,sheetOffset:g.sheetOffset,refreshArea:g.refreshArea,back:()=>events.push('back'),
       row:node=>g.rows.set(p.controls.at(-1),node),swipe:g.swipe,pressed:g.pressed?.label}
     iosScene(args)
     if(g.overscroll)iosPull(args,g)
@@ -63,7 +63,7 @@ function fixture(scene,display=metrics(byId.get('iphone-15'))) {
   }
   g.frame(scene)
   draw()
-  return {g,p,draw,timers,events,point,at,tap,hold,drag,scroll:()=>scroll}
+  return {g,p,draw,timers,events,refreshIDs,point,at,tap,hold,drag,title:realm.ui.title,scroll:()=>scroll}
 }
 
 const button=(action,text,system)=>({kind:'button',action,children:[{kind:system?'label':'text',text,system}]})
@@ -187,26 +187,66 @@ test('worker menus scroll independently and outside taps dismiss exactly once',(
   assert.deepEqual(events,['back'])
 })
 
+test('a transient worker menu retains its full action ID through rendering and touch',()=>{
+  const id=0x100000000+11
+  const {at,tap,events,p}=fixture({...listing(),menu:[button(id,'Select option')]})
+  assert.deepEqual(Array.from(p.inspect().controls,c=>c.label),['Select option'])
+  tap(at('Select option'))
+  assert.deepEqual(events,[id])
+})
+
 const demo=process.env.WEB_SIM_TEST_DEMO_IPA
-test('an offline guest exposes real context and swipe actions on compact and wide screens',{skip:!demo},async t=>{
+async function openOfflineDemo(t,display) {
   const {Views}=await import('../runtime/ios/views.mjs')
   const {loadOil}=await import('../runtime/ios/oil.mjs')
   const {unpackIPA}=await import('../runtime/ios/package.mjs')
   const {default:MUnicorn}=await import('@alexaltea/unicorn-js/aarch64')
-  const {app,binary}=await unpackIPA(await readFile(demo))
+  const {app,binary,resources}=await unpackIPA(await readFile(demo))
   const oil=await loadOil(await readFile('public/ios.wasm'))
-  const guest=new Views(await MUnicorn(),binary,{oil,bundle:app.bundle,display:metrics(byId.get('iphone-15')),
+  const guest=new Views(await MUnicorn(),binary,{oil,bundle:app.bundle,display,app,resources,
     request:()=>({error:-1009}),permissions:{notifications:'denied'}})
   t.after(()=>guest.close())
   guest.launch(app.bundle)
   guest.advance()
   const demoButton=guest.tree.flatMap(p=>p.elements).find(e=>e.children?.some(n=>/Try demo/i.test(n.text)))
-  guest.activate(demoButton.action)
+  const home=fixture({tree:guest.tree},display)
+  const demoHit=home.p.controls.find(hit=>/Try demo/i.test(hit.label))
+  assert.ok(demoHit?.width>0&&demoHit.height>0)
+  home.tap(home.point(demoHit))
+  assert.deepEqual(home.events,[demoButton.action])
+  guest.activate(home.events[0])
+  return guest
+}
+
+test('an offline toolbar menu delivers the rendered Settings action and Back restores the toolbar',{skip:!demo},async t=>{
+  const display=metrics(byId.get('iphone-15'))
+  const guest=await openOfflineDemo(t,display)
+  const screen=()=>fixture({tree:guest.tree,menu:guest.menu?.elements,canGoBack:guest.canGoBack},display)
+  const root=screen()
+  root.tap(root.at('More'))
+  guest.activate(root.events.at(-1))
+  const menu=screen()
+  const labels=menu.p.inspect().controls.map(c=>c.label)
+  assert.ok(labels.includes('Search everything')&&labels.includes('Connectors')&&labels.includes('Settings'))
+  const settings=guest.menu.elements.find(n=>menu.title(n)==='Settings')
+  menu.tap(menu.at('Settings'))
+  assert.equal(menu.events.at(-1),settings.action)
+  guest.activate(menu.events.at(-1))
+  assert.equal(guest.sheets.length,1)
+  assert.ok(screen().p.inspect().controls.some(c=>c.label==='Done'))
+  guest.back()
+  assert.equal(guest.sheets.length,0)
+  assert.equal(guest.canGoBack,false)
+  assert.ok(screen().p.inspect().controls.some(c=>c.label==='More'))
+})
+
+test('an offline guest exposes real context and swipe actions on compact and wide screens',{skip:!demo},async t=>{
+  const guest=await openOfflineDemo(t,metrics(byId.get('iphone-15')))
   for(const id of ['iphone-15','ipad-air-13','iphone-duo']) {
     const display=metrics(byId.get(id),id==='iphone-duo')
     guest.options.display=display;guest.options.tablet=display.pad
     guest.begin();guest.refresh();guest.advance()
-    const {g,p,point,hold,tap,drag,draw,events}=fixture({tree:guest.tree},display)
+    const {g,p,point,hold,tap,drag,draw,events,refreshIDs}=fixture({tree:guest.tree},display)
     const [hit,first]=[...g.rows.entries()].find(([,node])=>node.menu?.length&&node.leading?.length&&node.trailing?.length)
     const q=point(hit)
     hold(q);g.touch('up',q)
@@ -248,7 +288,56 @@ test('an offline guest exposes real context and swipe actions on compact and wid
     assert.ok(!find())
     drag(point([...g.rows.keys()][0]),0,104)
     assert.equal(events.at(-1),'refresh')
-    guest.pullRefresh()
+    assert.ok(refreshIDs.at(-1)>0)
+    assert.equal(refreshIDs.at(-1),guest.tree.find(p=>p.refreshable).refreshID)
+    guest.pullRefresh(refreshIDs.at(-1))
     assert.ok(guest.tree.some(page=>page.collection==='list'))
   }
+})
+
+test('the guest demo navigates from rendered Duo controls through a reply to a live supplementary pane',{skip:!demo},async t=>{
+  const display=metrics(byId.get('iphone-duo'),true)
+  const guest=await openOfflineDemo(t,display)
+  // The split ancestor supplies a toolbar control before its detail
+  // has content. Collapsing the list must leave that control available.
+  for(const expanded of [true,false]){
+    const split=fixture({tree:guest.tree},display)
+    const side=guest.tree.find(page=>page.column==='sidebar'&&page.columnWidth)
+    assert.equal(!!side,expanded)
+    const toggle=guest.tree.flatMap(p=>p.elements).find(n=>!n.hidden&&n.placement==='topBarLeading'&&
+      n.children?.some(c=>c.system==='sidebar.left'))
+    const control=split.p.controls.find(hit=>hit.label===split.title(toggle))
+    assert.ok(control&&control.x>=display.left+(side?.columnWidth||0))
+    split.tap(split.point(control))
+    assert.equal(split.events.at(-1),toggle.action)
+    guest.activate(toggle.action)
+  }
+  const {g,point,tap,events}=fixture({tree:guest.tree},display)
+  const [hit,first]=[...g.rows].find(([,node])=>node.menu?.length&&node.leading?.length&&node.trailing?.length)
+  // Drive the actual selected row and the guest's trailing sidebar
+  // control using the same rendered bounds as a browser touch.
+  tap(point(hit))
+  assert.equal(events.at(-1),first.action)
+  guest.activate(events.at(-1))
+  const hasReply=()=>guest.tree.some(page=>page.type==='ReplyActionsRow')
+  for(let i=0;i<12&&!hasReply();i++){
+    const timer=guest.waiters.filter(w=>w.reason==='dispatch'&&w.until-performance.now()<1000)
+      .sort((a,b)=>a.until-b.until)[0]
+    if(!timer)break
+    assert.ok(guest.resume(timer))
+    guest.advance()
+  }
+  assert.ok(hasReply())
+  const editor=fixture({tree:guest.tree},display)
+  const button=guest.tree.find(page=>page.type==='ChatScreen').elements
+    .find(e=>e.children?.some(c=>c.system==='sidebar.trailing'))
+  editor.tap(editor.at(editor.title(button)))
+  assert.equal(editor.events.at(-1),button.action)
+  guest.activate(editor.events.at(-1))
+  const panel=fixture({tree:guest.tree},display)
+  const right=guest.tree.find(page=>page.column==='supplementary'&&page.columnWidth)
+  assert.ok(right)
+  const edge=display.width-display.right-right.columnWidth
+  assert.ok(panel.p.controls.some(c=>c.x>=edge&&c.x+c.width<=display.width-display.right+.01))
+  assert.ok(panel.p.controls.some(c=>c.x>=display.width-display.right))
 })

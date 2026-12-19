@@ -1,0 +1,90 @@
+// The JS bridge supplies immutable file bytes and materializes the public
+// records. All positions below are relative to the currently selected slice.
+extern fn read_input(offset:u64, length:u64, dest:u64) -> unit needs {native};
+extern fn select_input(offset:u64, length:u64) -> unit needs {native};
+extern fn reject(message:bytes) -> unit needs {native};
+extern fn segment(name:u64, count:u64, addr:u64, size:u64, offset:u64, length:u64, protection:u64) -> unit needs {native};
+extern fn section(name:u64, count:u64, addr:u64, size:u64, offset:u64, flags:u64, stride:u64) -> unit needs {native};
+extern fn library(name:u64, count:u64) -> unit needs {native};
+extern fn symbol(name:u64, count:u64, addend_slot:u64) -> unit needs {native};
+extern fn chain(offset:u64, start:u64, length:u64, bias:u64) -> unit needs {native};
+extern fn extent(key:bytes, offset:u64, length:u64) -> unit needs {native};
+extern fn version(platform:u64, minimum:u64) -> unit needs {native};
+
+fn save(i:u64, n:u64) -> unit needs {native} { let stored = put_cell(i,n); }
+fn check(valid:bool) -> unit needs {native} {
+    if !valid { reject("Malformed ARM64 Mach-O image") }
+}
+fn within(start:u64, size:u64, end:u64) -> bool {
+    start <= end && size <= sat_sub(end,start)
+}
+fn smaller(a:u64,b:u64) -> u64 { if a < b { a } else { b } }
+
+fn open_input(size:u64) -> unit needs {native} {
+    save(FILE_SIZE,size);
+    save(NUMBERS,0);
+    save(STRINGS,0)
+}
+
+// Two independent 64 KiB windows keep import records and symbol strings
+// resident together. The extra 16 KiB covers names straddling a boundary.
+// Segment metadata ends before byte 131072, even with 4096 segments.
+fn window(pos:u64, slot:u64) -> u64 needs {native} {
+    let block = pos / 65536;
+    let dest = if slot == NUMBERS { 131072 } else { 262144 };
+    if cell(slot) != block + 1 {
+        let offset = block * 65536;
+        read_input(offset,smaller(81920,sat_sub(cell(FILE_SIZE),offset)),dest);
+        save(slot,block + 1)
+    };
+    dest + (pos & 65535)
+}
+fn u16le(p:u64) -> u16 needs {native} { packed_word(window(p,NUMBERS)) & 65535 }
+fn u32le(p:u64) -> u32 needs {native} { packed_word(window(p,NUMBERS)) & 4294967295 }
+fn u64le(p:u64) -> u64 needs {native} { packed_word(window(p,NUMBERS)) }
+fn u32be(p:u64) -> u32 needs {native} {
+    let at = window(p,NUMBERS);
+    let n = (packed_get(at)*16777216) | (packed_get(at+1)*65536) | (packed_get(at+2)*256) | packed_get(at+3);
+    n & 4294967295
+}
+fn u64be(p:u64) -> u64 needs {native} {
+    u32be(p)*4294967296 | u32be(sat_add(p,4))
+}
+fn name_length(p:u64, end:u64) -> u64 needs {native} {
+    check(p < end && end <= cell(FILE_SIZE));
+    let at = window(p,STRINGS);
+    sat_sub(packed_find(at,smaller(sat_sub(end,p),16384),0),at)
+}
+fn named(p:u64, count:u64, expected:bytes) -> bool needs {native} {
+    let at = window(p,STRINGS);
+    count == len(expected) && fold i in range(count) with same = true {
+        same && packed_get(sat_add(at,i)) == byte_or(expected,i,0)
+    }
+}
+
+// FAT_MAGIC and FAT_MAGIC_64 use big-endian offsets. Select only plain
+// ARM64. Leave a thin binary and the complete signed input untouched.
+export fn select_arm64(length:u64) -> unit needs {native} {
+    open_input(length);
+    check(length >= 4);
+    let magic = u32be(0);
+    if magic == 3405691582 || magic == 3405691583 {
+        let wide = magic == 3405691583;
+        let width = if wide { 32 } else { 20 };
+        check(length >= 8);
+        let count = u32be(4);
+        let end = 8 + count*width;
+        check(count <= 64 && end <= length);
+        for i in range(count) {
+            let p = 8 + i*width;
+            if u32be(p) != ARM64 || (u32be(p+4) & 16777215) != 0 { continue };
+            let start = if wide { u64be(p+8) } else { u32be(p+8) };
+            let size = if wide { u64be(p+16) } else { u32be(p+12) };
+            check(start >= end && size > 0 && within(start,size,length));
+            select_input(start,size);
+            open_input(size);
+            break
+        };
+        if cell(FILE_SIZE) == length { reject("This universal binary has no ARM64 slice.") }
+    }
+}

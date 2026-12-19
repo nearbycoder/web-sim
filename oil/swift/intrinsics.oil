@@ -1,0 +1,264 @@
+// Swift ARC thunks may borrow a register other than x0. Track the exact
+// register, and publish aliases of previously unique collection buffers.
+// Except for objc_retain_xN the thunk leaves the result registers alone.
+const LOW_WORD:u64 = 4294967295;
+const WORD_RADIX:u64 = 4294967296;
+const SIGN_BIT:u64 = 9223372036854775808;
+const BILLION:u64 = 1000000000;
+extern fn reg(index:u64) -> u64 needs {native};
+fn read_register(index:u64) -> u64 needs {native} { reg(index) }
+extern fn write_register(index:u64,low:u64,high:u64) -> unit needs {native};
+extern fn write_word(p:u64,low:u64,high:u64) -> unit needs {native};
+extern fn take_value(dest:u64,source:u64,size:u64) -> unit needs {native};
+extern fn trigger_payload(p:u64,type:u64,tag:u64) -> unit needs {native};
+extern fn run_initializer(fnptr:u64) -> unit needs {native};
+extern fn random_bytes(p:u64,length:u64) -> unit needs {native};
+extern fn clock_nanos() -> u64 needs {native};
+extern fn literal_matches(p:u64, length:u64, scalar:bool) -> bool needs {native};
+
+fn allocation_size(p:u64) -> u64 needs {native} { as_number(by_address("allocations",p)) }
+fn share_buffer(p:u64) -> unit needs {native} { set_delete(guest_state("freshCollections"),p) }
+fn fresh_buffer(p:u64) -> unit needs {native} { set_add(guest_state("freshCollections"),p) }
+fn single_owner(p:u64) -> bool needs {native} { set_has(guest_state("freshCollections"),p) }
+fn metadata_is(type:u64,name:bytes) -> bool needs {native} { text_matches(get_ref(by_address("typesByAddress",type),"name"),name) }
+fn known_width(type:u64) -> u64 needs {native} { number(by_address("typesByAddress",type),"size") }
+
+private fn operation_is(name:bytes,n:u64,symbol:bytes) -> bool { n == len(symbol) && starts(name,symbol) }
+
+private fn retain(name:bytes,n:u64) -> bool {
+    operation_is(name,n,"_swift_retain") || operation_is(name,n,"_swift_bridgeObjectRetain") ||
+    operation_is(name,n,"_swift_unknownObjectRetain") || operation_is(name,n,"_objc_retain") ||
+    operation_is(name,n,"_objc_retainAutoreleasedReturnValue") ||
+    operation_is(name,n,"_objc_retainAutoreleaseReturnValue") ||
+    operation_is(name,n,"_objc_retainAutorelease") || equal(name,"_objc_retainBlock")
+}
+
+private fn nonretaining(name:bytes,n:u64) -> bool {
+    operation_is(name,n,"_swift_release") || operation_is(name,n,"_swift_bridgeObjectRelease") ||
+    operation_is(name,n,"_swift_unownedRetain") || operation_is(name,n,"_swift_unownedRelease") ||
+    operation_is(name,n,"_swift_unknownObjectRelease") || operation_is(name,n,"_swift_nonobjc_retain") ||
+    operation_is(name,n,"_swift_nonobjc_release") || operation_is(name,n,"_objc_release") ||
+    operation_is(name,n,"_objc_autoreleaseReturnValue") || operation_is(name,n,"_objc_opt_self") ||
+    operation_is(name,n,"_objc_autorelease") || operation_is(name,n,"__Block_copy") ||
+    operation_is(name,n,"__Block_release")
+}
+
+fn reference_code(name:bytes) -> u64 {
+    if !starts(name,"_swift_") && !starts(name,"_objc_") && !starts(name,"__Block_") { 0 } else {
+        let n = len(name);
+        let unit = byte_or(name,sat_sub(n,1),0);
+        let ten = byte_or(name,sat_sub(n,2),0);
+        let one = is_digit(unit) && at(name,sat_sub(n,3),"_x");
+        let two = is_digit(unit) && is_digit(ten) && at(name,sat_sub(n,4),"_x");
+        let arg = if one { sat_sub(unit,48) } else { if two { wrap_add(wrap_mul(sat_sub(ten,48),10),sat_sub(unit,48)) } else { 0 } };
+        let suffix = if one { 3 } else { if two { 4 } else { if ends(name,"_N") || ends(name,"_n") { 2 } else { 0 } } };
+        let base = sat_sub(n,suffix);
+        if arg > 30 { 0 } else { if retain(name,base) {
+            wrap_add(if (one || two) && operation_is(name,base,"_objc_retain") { 34 } else { 2 },arg)
+        } else { if nonretaining(name,base) { IGNORE } else { 0 } } }
+    }
+}
+
+fn set(index:u64,value:u64) -> unit needs {native} {
+    write_register(index,value & LOW_WORD,value/WORD_RADIX)
+}
+fn store(p:u64,value:u64) -> unit needs {native} {
+    write_word(p,value & LOW_WORD,value/WORD_RADIX)
+}
+fn boolean(result:bool) -> u64 { if result { 1 } else { 0 } }
+
+private fn retain_register(op:u64) -> u64 { sat_sub(op,2) & 31 }
+
+// A simple Swift retain needs only its source register. Resolve that
+// register once, then hand its raw word to the guest's ownership bitmap.
+// Objective-C's register-returning convention still has to write x0.
+export fn direct_retain(op:u64) -> u64 {
+    if op > IGNORE && op < 34 { sat_add(retain_register(op),1) } else { 0 }
+}
+private fn retain_value(op:u64) -> unit needs {native} {
+    let index = retain_register(op);
+    let value = read_register(index);
+    share_buffer(value & 281474976710655);
+    if op >= 34 { set(0,value) }
+}
+
+// Clock instants are in ns, Swift.Duration holds signed 128-bit attoseconds.
+// Divide the magnitude in 32-bit limbs, then truncate toward zero. The
+// instant arithmetic only needs the low 64 bits of the quotient.
+export fn duration_nanos(low:u64,high:u64) -> u64 {
+    let negative = (high & SIGN_BIT) != 0;
+    let lo = if negative { wrap_sub(0,low) } else { low };
+    let hi = if negative { wrap_sub(wrap_sub(0,high),boolean(low != 0)) } else { high };
+    let upper = wrap_add(wrap_mul(hi%BILLION,WORD_RADIX),lo/WORD_RADIX);
+    let lower = wrap_add(wrap_mul(upper%BILLION,WORD_RADIX),lo & LOW_WORD);
+    let nanos = wrap_add(wrap_mul(upper/BILLION,WORD_RADIX),lower/BILLION);
+    if negative { wrap_sub(0,nanos) } else { nanos }
+}
+
+private fn duration_result(start:u64,stop:u64) -> unit needs {native} {
+    let neg = stop < start;
+    let difference = if neg { wrap_sub(start,stop) } else { wrap_sub(stop,start) };
+    let low = wrap_mul(difference & LOW_WORD,BILLION);
+    let high = wrap_add(wrap_mul(difference/WORD_RADIX,BILLION),low/WORD_RADIX);
+    let lo = (low & LOW_WORD) | wrap_mul(high,WORD_RADIX);
+    let hi = high/WORD_RADIX;
+    set(0,if neg { wrap_sub(0,lo) } else { lo });
+    set(1,if neg { wrap_sub(wrap_sub(0,hi),boolean(lo != 0)) } else { hi })
+}
+
+private fn clock_operation(op:u64) -> unit needs {native} {
+    if op == CLOCK { store_byte(read_register(8),0) };
+    if op == NOW {
+        let output = read_register(8);
+        store(output,clock_nanos());
+        store_pointer(sat_add(output,8),0)
+    };
+    if op == ADVANCE || op == ADVANCE_INDIRECT {
+        let parameter = read_register(0);
+        let low = if op == ADVANCE { parameter } else { load_word(parameter) };
+        let high = if op == ADVANCE { read_register(1) } else { load_word(sat_add(parameter,8)) };
+        let time = wrap_add(load_word(read_register(20)),duration_nanos(low,high));
+        let output = read_register(8);
+        store(output,time);
+        store_pointer(sat_add(output,8),0)
+    };
+    if op == INSTANT_LESS { set(0,boolean(load_word(read_register(0)) < load_word(read_register(1)))) };
+    if op == DURATION { duration_result(load_word(read_register(20)),load_word(read_register(0))) };
+    if op == DURATION_LESS {
+        let a = read_register(1) ^ SIGN_BIT;
+        let b = read_register(3) ^ SIGN_BIT;
+        set(0,boolean(a < b || a == b && read_register(0) < read_register(2)))
+    };
+    if op == SLEEP_UNTIL { sleep_until(load_word(read_register(0))) };
+    if op == SLEEP { sleep_until(sat_add(clock_nanos(),read_register(0))) };
+    if op == CANCELLED { set(0,boolean(task_cancelled())) };
+    if op == CANCEL { cancel_task(read_register(0)) };
+    if op == CANCELLATION_HANDLER { set(0,reserve_bytes(16)) }
+}
+
+private fn memory_operation(op:u64) -> u64 needs {native} {
+    let p = read_register(0);
+    if op == NON_ESCAPING { set(0,0) };
+    if op == BOX {
+        let box = reserve_bytes(sat_add(16,type_size(p)));
+        store(box,p); store_pointer(sat_add(box,8),3);
+        set(0,box); set(1,sat_add(box,16))
+    };
+    if op == PROJECT_BOX { set(0,sat_add(p,16)) };
+    if op == MIRROR {
+        let value = reserve_bytes(32);
+        copy_value(value,p,32);
+        store_pointer(read_register(8),value)
+    };
+    if op == ALLOCATION_SIZE { set(0,allocation_size(p)) };
+    if op == MINIMUM_RUN { set(0,minimum_run(p)) };
+    if op == IS_UNIQUE { set(0,boolean(single_owner(p))) };
+    if op == TASKS_EQUAL { set(0,boolean(p == read_register(1))) };
+    if op == WEAK_STORE { store(p,read_register(1)) };
+    if op == LOAD_WORD { set(0,load_word(p)) };
+    if op == WEAK_COPY { copy_value(p,read_register(1),8) };
+    if op == GENERIC_STORE_TAG && read_register(1) != 0 {
+        let bytes = known_width(read_register(3));
+        clear_value(p,if bytes == 0 { 8 } else { bytes })
+    };
+    if op == GENERIC_GET_TAG { set(0,read_tag(p,read_register(2))) };
+    if op == ALLOCATE { set(0,reserve_bytes(p)) };
+    if op == CHECK_TYPE { set(0,read_register(1)); set(1,0) };
+    if op == ALLOC_OBJECT || op == INIT_OBJECT {
+        let arg = read_register(1);
+        let object = if op == ALLOC_OBJECT {
+            let minimum = if metadata_is(p,"__DataStorage") { 64 } else { 16 };
+            reserve_bytes(if arg < minimum { minimum } else { arg })
+        } else { arg };
+        if op == ALLOC_OBJECT && metadata_is(p,"_ContiguousArrayStorage") { fresh_buffer(object) };
+        store(object,p); store_pointer(sat_add(object,8),3);
+        set(0,object)
+    };
+    if op == ONCE && load_word(p) == 0 { store(p,18446744073709551615); run_initializer(read_register(1)) };
+    if op == SET_ENUM {
+        let type = read_register(1);
+        let tag = read_register(2);
+        trigger_payload(p,type,tag);
+        store_byte(sat_sub(sat_add(p,type_size(type)),1),tag & 255)
+    };
+    if op == GET_ENUM { set(0,load_byte(sat_sub(sat_add(p,type_size(read_register(1))),1))) };
+    if op == MEMMOVE { copy_value(p,read_register(1),read_register(2)) };
+    0
+}
+
+private fn array_operation(op:u64) -> u64 needs {native} {
+    if op == COPY_ARRAY || op == TAKE_ARRAY {
+        let count = read_register(2);
+        if count == 0 { 0 } else {
+            let witness = load_pointer(sat_sub(read_register(3),8));
+            let stride = load_pointer(sat_add(witness,72));
+            if stride == 0 { 0 } else { if count > 16777216/stride { 5 }
+            else {
+                let extent = wrap_mul(count,stride);
+                if op == TAKE_ARRAY { take_value(read_register(0),read_register(1),extent) }
+                else { copy_value(read_register(0),read_register(1),extent) };
+                0
+            } }
+        }
+    } else {
+        let location = read_register(20);
+        let array = load_pointer(location);
+        let count = read_register(0);
+        let capacity = if op == APPEND || op == RESERVE_IF_FULL { load_pointer(sat_add(array,24))/2 } else { 0 };
+        if op == APPEND {
+            if count >= capacity { 4 } else {
+                store(sat_add(sat_add(array,32),wrap_mul(count,8)),read_register(1));
+                store_pointer(sat_add(array,16),sat_add(count,1));
+                0
+            }
+        } else { if op == RESERVE_IF_FULL && count < capacity { 0 } else {
+            let minimum = if op == NEW_BUFFER { read_register(1) } else { if op == RESERVE { count } else { 0 } };
+            let fresh = grow_array(location,minimum);
+            if fresh == 0 { 3 } else { fresh_buffer(fresh); 0 }
+        } }
+    }
+}
+
+private fn fill_random() -> u64 needs {native} {
+    let size = read_register(1);
+    if size > 4194304 { 1 } else {
+        let base = read_register(0);
+        for i in range(sat_add(size,65535)/65536) {
+            let offset = wrap_mul(i,65536);
+            let left = sat_sub(size,offset);
+            random_bytes(sat_add(base,offset),if left > 65536 { 65536 } else { left })
+        };
+        0
+    }
+}
+
+private fn switch_case() -> u64 needs {native} {
+    let array = read_register(0);
+    let count = load_pointer(sat_add(array,16));
+    if count > 65536 { 2 } else {
+        let found = fold i in range(count) with selected = count {
+            if selected != count { selected } else {
+                let entry = sat_add(sat_add(array,32),wrap_mul(i,24));
+                let scalar = (load_byte(sat_add(entry,16)) & 1) != 0;
+                let p = if scalar { load_u32(entry) } else { load_pointer(entry) };
+                let n = if scalar { 0 } else { load_pointer(sat_add(entry,8)) };
+                if literal_matches(p,n,scalar) { i } else { count }
+            }
+        };
+        set(0,if found == count { 18446744073709551615 } else { found });
+        0
+    }
+}
+
+export fn apply_intrinsic(op:u64) -> u64 needs {native} {
+    if op <= IGNORE { 0 }
+    else { if op < NON_ESCAPING { retain_value(op); 0 }
+    else { if op == ENTROPY { fill_random() }
+    else { if op == STATIC_SWITCH { switch_case() }
+    else { if op >= ADVANCE_INDIRECT && op <= SLEEP { clock_operation(op); 0 }
+    else { if op >= RESERVE_IF_FULL && op <= APPEND || op == COPY_ARRAY || op == TAKE_ARRAY { array_operation(op) }
+    else { if op >= TABLE_START { collection_operation(op); 0 }
+    else { if op >= INIT_STRUCT { runtime_operation(op); 0 }
+    else { if op >= OPEN_CONTINUATION { async_operation(op) }
+    else { memory_operation(op) } } } } } } } } }
+}

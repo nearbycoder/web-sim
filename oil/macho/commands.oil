@@ -1,0 +1,144 @@
+fn read_segment(p:u64[0..=COMMAND_MASK], bytes:u64, emit:bool) -> unit needs {native} {
+    check(bytes >= 72);
+    let count = u32le(p+64);
+    let addr = u64le(p+24);
+    let size = u64le(p+32);
+    let offset = u64le(p+40);
+    let length = u64le(p+48);
+    check(72 + count*80 <= bytes && within(offset,length,cell(FILE_SIZE)) && size >= length);
+
+    let chars = name_length(p+8,p+24);
+    if named(p+8,chars,"__TEXT") {
+        if offset != 0 || addr != BASE || cell(TEXT_SIZE) != 0 {
+            reject("Expected an iOS LC_MAIN entry point.")
+        };
+        save(TEXT_SIZE,length)
+    };
+    if named(p+8,chars,"__PAGEZERO") {
+        check(length == 0 && count == 0 && within(addr,size,BASE))
+    } else {
+        check(addr >= cell(VM_END) && (addr & 4095) == 0 && within(addr,size,MAX_VM));
+        save(VM_END,sat_add(addr,size))
+    };
+    let index = cell(SEGMENTS) & 4095;
+    save(TABLE+index*2,addr);
+    save(TABLE+index*2+1,length);
+    save(TABLE+8192+index,offset);
+    save(SEGMENTS,index+1);
+    if emit { segment(p+8,chars,addr,size,offset,length,u32le(p+60)) };
+
+    for i in range(count) {
+        let q = p+72+i*80;
+        let start = u64le(q+32);
+        let span = u64le(q+40);
+        let file = u32le(q+48);
+        let flags = u32le(q+64);
+        let kind = flags & 255;
+        check(start >= addr && within(start,span,sat_add(addr,size)));
+        // Regular sections are backed by their own segment. Zero-fill
+        // sections reserve virtual memory and carry no on-disk samples.
+        if span != 0 && kind != 1 && kind != 12 && kind != 18 {
+            check(file >= offset && within(file,span,sat_add(offset,length)))
+        };
+        if emit { section(q,name_length(q,q+16),start,span,file,flags,u32le(q+72)) }
+    }
+}
+
+fn read_command(p:u64[0..=COMMAND_MASK], end:u64, emit:bool) -> unit needs {native} {
+    check(within(p,8,end));
+    let cmd = u32le(p);
+    let size = u32le(p+4);
+    check(size >= 8 && within(p,size,end));
+    if cmd == LC_SEGMENT_64 { read_segment(p,size,emit) };
+    if cmd == LC_MAIN {
+        check(size >= 24);
+        save(MAIN,u64le(p+8))
+    };
+    if cmd == LC_DYLD_CHAINED_FIXUPS {
+        check(size >= 16);
+        save(FIXUPS,u32le(p+8));
+        save(FIXUPS_SIZE,u32le(p+12))
+    };
+    if cmd == LC_CODE_SIGNATURE || cmd == LC_FUNCTION_STARTS {
+        check(size >= 16);
+        let offset = u32le(p+8);
+        let length = u32le(p+12);
+        check(within(offset,length,cell(FILE_SIZE)));
+        if emit { extent(if cmd == LC_CODE_SIGNATURE { "signature" } else { "functions" },offset,length) }
+    };
+    if cmd == LC_ENCRYPTION_INFO_64 || cmd == LC_ENCRYPTION_INFO {
+        check(size >= 20);
+        if u32le(p+16) != 0 { save(ENCRYPTED,1) }
+    };
+    if cmd == LC_BUILD_VERSION {
+        check(size >= 16);
+        let platform = u32le(p+8);
+        if platform != 0 && platform != 2 { save(UNSUPPORTED_PLATFORM,1) };
+        if emit { version(platform,u32le(p+12)) }
+    };
+    if cmd == 12 || cmd == REQUIRED+24 || cmd == REQUIRED+31 || cmd == REQUIRED+35 {
+        check(size >= 24);
+        let name = u32le(p+8);
+        check(name >= 24 && name < size);
+        let chars = name_length(p+name,p+size);
+        save(LIBRARY_COUNT,sat_add(cell(LIBRARY_COUNT),1));
+        if emit { library(p+name,chars) }
+    };
+    save(CURSOR,p+size)
+}
+
+// Only a validated, unencrypted hardware executable with a supported
+// entry point and chained fixups can produce a guest image.
+// An import-only read checks the same ranges but emits no guest records.
+export fn read_image(length:u64, emit:bool) -> u64 needs {native} {
+    select_arm64(length);
+    let size = cell(FILE_SIZE);
+    if size < 32 || u32le(0) != 4277009103 || u32le(4) != ARM64 ||
+        (u32le(8) & 16777215) != 0 || u32le(12) != 2 {
+        reject("This runtime requires an ARM64 iOS executable.")
+    };
+    let count = u32le(16);
+    let end = 32 + u32le(20);
+    check(end <= size && count <= 4096);
+    for i in range(IMPORT_COUNT-SEGMENTS+1) { save(SEGMENTS+i,0) };
+    save(VM_END,BASE);
+    save(CURSOR,32);
+    for i in range(count) { read_command(cell(CURSOR) & COMMAND_MASK,end,emit) };
+    check(cell(CURSOR) == end);
+    if cell(ENCRYPTED) != 0 {
+        reject("Encrypted iOS apps are unsupported. Use an unencrypted development build.")
+    };
+    if cell(UNSUPPORTED_PLATFORM) != 0 {
+        reject("This executable does not target iOS hardware.")
+    };
+    if cell(MAIN) == 0 || cell(MAIN) >= cell(TEXT_SIZE) {
+        reject("Expected an iOS LC_MAIN entry point.")
+    };
+    let fixups = cell(FIXUPS) & 4294967295;
+    let span = cell(FIXUPS_SIZE) & 4294967295;
+    if span < 28 || !within(fixups,span,size) {
+        reject("This build needs a legacy dyld loader. Only chained fixups are supported.")
+    };
+    read_fixups(fixups,fixups+span,emit);
+    (sat_add(sat_sub(cell(VM_END),BASE),4095)/4096)*4096
+}
+export fn image_base() -> u64 { BASE }
+export fn entry_point() -> u64 needs {native} { sat_add(BASE,cell(MAIN)) }
+export fn library_count() -> u64 needs {native} { cell(LIBRARY_COUNT) }
+export fn import_count() -> u64 needs {native} { cell(IMPORT_COUNT) }
+
+// No virtual allocation is made for inspection. Only copy validated file
+// ranges once the complete image, fixups, entry and platform are accepted.
+extern fn new_image(length:u64) -> u64 needs {native};
+extern fn image_input() -> u64 needs {native};
+export fn materialize(length:u64) -> u64 needs {native} {
+    let bytes=read_image(length,true);
+    let image=new_image(bytes);
+    let source=image_input();
+    for i in range(cell(SEGMENTS) & 8191) {
+        let at=TABLE+i*2;
+        let n=cell(at+1);
+        if n!=0 { copy_bytes(image,sat_sub(cell(at),BASE),source,cell(TABLE+8192+i),n) }
+    };
+    image
+}

@@ -115,3 +115,48 @@ test('picker and search actions retain their guest labels and disabled choices h
   hit('Sample').perform()
   assert.deepEqual(events,['focus 24',20,23])
 })
+
+test('sheet grouping keeps source line gutters, diff counts, metadata and separate headings intact',()=>{
+  const mono=s=>({kind:'text',text:s,font:{family:'Mono',size:13}})
+  const tree=[
+    [text('Edited'),text('+1,204'),text('−33')],
+    [image('doc'),text('Document'),text('·'),text('notes/plan.txt'),text('24 KB')],
+    [mono('13'),mono('original()')],
+    [mono('14'),mono('15'),text('+'),mono('inserted()')],
+    [text('Hello',22)],[button(91,'Guest',[text('Guest',22)])],[text('again',22)],
+    [text('•'),text('Welcome')],
+  ].map(elements=>({sheet:1,elements}))
+  const {labels,events,hit}=draw(tree,display,{layout:new Map()})
+  const at=s=>labels.find(n=>n.text===s)
+  assert.equal(at('Edited').y,at('+1,204').y)
+  assert.equal(at('Edited').y,at('−33').y)
+  assert.notEqual(at('+1,204').color,at('−33').color)
+  assert.equal(at('Document').y,at('24 KB').y)
+  assert.ok(at('notes/plan.txt').y>at('Document').y)
+  assert.equal(at('13').y,at('original()').y)
+  assert.equal(at('14').y,at('15').y)
+  assert.equal(at('15').y,at('inserted()').y)
+  assert.ok(at('15').x>at('14').x&&at('+').x>at('15').x)
+  assert.equal(at('Hello').y,at('again').y)
+  assert.equal(at('•').y,at('Welcome').y)
+  hit('Guest').perform()
+  assert.deepEqual(events,[91])
+})
+
+test('a compact presented toolbar shares width across navigation, leading and trailing actions',()=>{
+  const actions=Array.from({length:9},(_,i)=>({...button(20+i,'Action '+i,[image('plus')]),
+    placement:i<3?'topBarLeading':'topBarTrailing'}))
+  for(const direct of [false,true]) {
+    const page={sheet:1,direct,elements:[{kind:'title',text:'Compact'},...actions]}
+    const {p,events}=draw([page],{...display,width:320})
+    const bar=p.controls.filter(hit=>hit.label!=='Dismiss sheet').sort((a,b)=>a.x-b.x)
+    assert.equal(bar.length,actions.length+Number(direct))
+    let end=0
+    for(const item of bar){
+      assert.ok(item.x>=end-.002&&item.width>20)
+      end=item.x+item.width
+      item.perform()
+    }
+    assert.equal(new Set(events).size,bar.length)
+  }
+})

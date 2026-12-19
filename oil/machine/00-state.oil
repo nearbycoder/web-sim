@@ -1,0 +1,162 @@
+const BLOCKS:u64 = 0;
+const INSTRUCTIONS:u64 = 1;
+const CALLS:u64 = 2;
+const LIMIT:u64 = 3;
+const MAX_CALLS:u64 = 4;
+const DEADLINE:u64 = 5;
+const EXHAUSTED:u64 = 6;
+const DEPTH:u64 = 7;
+const TRACE_BLOCKS:u64 = 8;
+const RETURN_PC:u64 = 9;
+const LAST_SYMBOL:u64 = 10;
+const HOST_END:u64 = 11;
+const FETCH_PROT:u64 = 12;
+const TOP:u64 = 13;
+const TRACE_COUNT:u64 = 14;
+const TRACE_HEAD:u64 = 15;
+
+// 92 frames, including depth zero for a direct run(). Each holds its PC,
+// the floor of its return stack, the active and pending translation stops,
+// an optional framework continuation (including zero), and the exit status.
+const FRAMES:u64 = 32;
+const FLOOR:u64 = 1;
+const STOP:u64 = 2;
+const PENDING:u64 = 3;
+const RESUME:u64 = 4;
+const HAS_RESUME:u64 = 5;
+const RESULT:u64 = 6;
+const TRACE:u64 = 704;
+const TRACE_SIZE:u64 = 48;
+const CAPACITY:u64 = 4194304;
+
+// The existing Oil image scanner emits sorted disjoint [start,end) pairs,
+// then candidate (source+1,target) pairs. All indices count ARM64 words.
+// Store each interval or resolved branch in one cell, ordered by its key.
+// The high bit of the exclusive stop marks a BL/BLR return into a split.
+const TEXT:u64 = 16;
+const SPLITS:u64 = 17;
+const BRANCHES:u64 = 18;
+// The host returns one 64-bit register per call. Use the next two cells
+// for the accompanying emulation status and call-site timestamp.
+const UC_STATUS:u64 = 19;
+const CALL_TIME:u64 = 20;
+const LINK_REG:u64 = 29;
+const STUB_LEN:u64 = 860;
+const STUB_PC:u64 = 861;
+const STUB_DYLD:u64 = 862;
+const STUB_FIX_CNT:u64 = 863;
+const STUB_BUF:u64 = 864;
+const STUB_LABELS:u64 = 1376;
+const STUB_FIXUPS:u64 = 1440;
+const PAGES:u64 = 2048;
+const LOOKUP:u64 = PAGES+65536;
+const CANDIDATES:u64 = LOOKUP+65536;
+const TABLE:u64 = CANDIDATES+32768;
+const MAX_WORDS:u64 = 50331648; // 192 MiB, the Mach-O loader limit
+const WIDE:u64 = 4294967296;
+const BACK:u64 = 2147483648;
+const SPLIT_KEY:u64 = 1;
+const RETURN_KEY:u64 = 2;
+const DIRECT_KEY:u64 = 4;
+record Bounds(lo:u64, hi:u64);
+
+// Each Unicorn engine owns one machine instance. The only guest addresses
+// passed to JavaScript are the ones needed by the emulator or the framework
+// adapter. No guest mapping contains a pointer into this workspace.
+extern fn clock_us() -> u64 needs {native};
+// Pass indices so the host can transfer the full PC and stop as BigInts.
+extern fn emulate(pc_slot:u64, stop_slot:u64) -> u64 needs {native};
+extern fn call_site(read_link:bool) -> u64 needs {native};
+extern fn stop_cpu() -> unit needs {native};
+extern fn trace_block(pc:u64, size:u64) -> unit needs {native};
+// A dispatch may change the block observer, including in a nested call.
+extern fn framework(pc:u64) -> unit needs {native};
+
+export fn status_slot() -> u64 { UC_STATUS }
+export fn time_slot() -> u64 { CALL_TIME }
+export fn observer_slot() -> u64 { TRACE_BLOCKS }
+export fn link_slot() -> u64 { LINK_REG }
+
+fn save(slot:u64, value:u64) -> unit needs {native} {
+    let stored = put_cell(slot,value);
+}
+fn frame() -> u64 needs {native} { FRAMES+(cell(DEPTH) & 127)*7 }
+
+export fn configure(host:u64, size:u64, fetch_prot:u64) -> u64 needs {native} {
+    save(HOST_BASE,host);
+    save(RETURN_PC,sat_add(host,64));
+    save(LAST_SYMBOL,host);
+    save(HOST_END,sat_add(host,size));
+    save(FETCH_PROT,fetch_prot);
+    save(TOP,CAPACITY);
+    save(FRAMES+FLOOR,CAPACITY);
+    cell(RETURN_PC)
+}
+export fn new_symbol() -> u64 needs {native} {
+    let address = sat_add(cell(LAST_SYMBOL),512);
+    if sat_add(address,256) >= cell(HOST_END) { 0 } else {
+        save(LAST_SYMBOL,address);
+        address
+    }
+}
+fn is_symbol(pc:u64) -> bool needs {native} {
+    pc > cell(RETURN_PC) && pc <= cell(LAST_SYMBOL) && (pc & 511) == 0
+}
+
+export fn begin(budget:u64, calls:u64, timeout_us:u64) -> unit needs {native} {
+    save(LIMIT,sat_add(cell(INSTRUCTIONS),budget));
+    save(MAX_CALLS,sat_add(cell(CALLS),calls));
+    save(DEADLINE,sat_add(clock_us(),timeout_us));
+    save(EXHAUSTED,0)
+}
+export fn blocks() -> u64 needs {native} { cell(BLOCKS) }
+export fn instructions() -> u64 needs {native} { cell(INSTRUCTIONS) }
+export fn calls() -> u64 needs {native} { cell(CALLS) }
+export fn depth() -> u64 needs {native} { cell(DEPTH) }
+export fn deadline() -> u64 needs {native} { cell(DEADLINE) }
+export fn set_deadline(value:u64) -> unit needs {native} { save(DEADLINE,value) }
+export fn limit() -> u64 needs {native} { cell(LIMIT) }
+export fn max_calls() -> u64 needs {native} { cell(MAX_CALLS) }
+export fn exhausted() -> bool needs {native} { cell(EXHAUSTED) != 0 }
+
+export fn enter() -> u64 needs {native} {
+    let parent = depth();
+    if parent > 90 { 0 } else {
+        save(DEPTH,sat_add(parent,1));
+        let base = frame();
+        save(base+FLOOR,cell(TOP));
+        save(base+PENDING,0);
+        save(base+HAS_RESUME,0);
+        depth()
+    }
+}
+// Also called on host exceptions, including register and context failures.
+export fn leave() -> unit needs {native} {
+    save(TOP,cell(frame()+FLOOR));
+    save(DEPTH,sat_sub(depth(),1))
+}
+export fn set_continuation(pc:u64, active:bool) -> unit needs {native} {
+    let base = frame();
+    save(base+RESUME,pc);
+    save(base+HAS_RESUME,if active { 1 } else { 0 })
+}
+export fn has_continuation() -> bool needs {native} { cell(frame()+HAS_RESUME) != 0 }
+export fn continuation() -> u64 needs {native} { cell(frame()+RESUME) }
+
+// Keep only addresses in the diagnostic ring. Resolve symbols and format
+// hexadecimal callers on demand, or when an observer requests live traces.
+fn record_call(pc:u64, from:u64) -> unit needs {native} {
+    let head = cell(TRACE_HEAD) & 63;
+    let slot = TRACE+head*3;
+    save(slot,pc);
+    save(slot+1,from);
+    save(slot+2,depth());
+    save(TRACE_HEAD,(head+1)%TRACE_SIZE);
+    if cell(TRACE_COUNT) < TRACE_SIZE { save(TRACE_COUNT,sat_add(cell(TRACE_COUNT),1)) }
+}
+export fn trace_count() -> u64 needs {native} { cell(TRACE_COUNT) }
+export fn trace_field(index:u64, field:u64) -> u64 needs {native} {
+    let first = if trace_count() == TRACE_SIZE { cell(TRACE_HEAD) } else { 0 };
+    let i = wrap_add(first,index)%TRACE_SIZE;
+    cell(TRACE+i*3+(field%3))
+}

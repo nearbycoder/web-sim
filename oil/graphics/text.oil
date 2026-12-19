@@ -1,0 +1,114 @@
+// NSString ranges and the PDF replacement rule both count UTF-16 units.
+// Staging these directly also permits 65,536 non-ASCII characters even
+// though the transient ABI string area is only 64 KiB.
+const TEXT_X:u64 = 20;
+const TEXT_Y:u64 = 21;
+const FONT:u64 = 22;
+const WRAP:u64 = 23;
+const REMAINING:u64 = 24;
+const ROW_START:u64 = 25;
+const LINE_START:u64 = 26;
+const WORD_START:u64 = 27;
+const LINE_END:u64 = 28;
+
+fn text_address(index:u64) -> u64 { PAYLOAD*8+2*(index & 131071) }
+fn character(index:u64) -> u64 needs { native } { packed_word(text_address(index)) & 65535 }
+fn whitespace(c:u64) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 ||
+        (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 ||
+        c == 8287 || c == 12288 || c == 65279
+}
+fn font_size(n:i64) -> i64[0..=1024000000] {
+    if n < 0 { 0 } else { if n > 1024000000 { 1024000000 } else { n } }
+}
+fn too_wide(start:u64,end:u64) -> bool needs { native } {
+    let count = sat_sub(end,start) & 131071;
+    let width = metric(WRAP);
+    if width == 0 { false } else {
+        if cell(MODE) == CANVAS { canvas_measure(start,count) > width }
+        else { width < 0 || count*(cell(FONT) & 1073741823)*52 > wrap_mul(unsigned(width),100) }
+    }
+}
+fn emit_line(start:u64,end:u64) -> unit needs { native } {
+    let count = sat_sub(end,start);
+    let size = font_size(cell_i64(FONT));
+    let x = metric(TEXT_X);
+    let y = cell_i64(TEXT_Y);
+    if cell(MODE) == CANVAS { canvas_text(start,count,x,y) } else { pdf_line(start,count,x,y,size) };
+    if y < 100000000000000 { save_signed(TEXT_Y,y+size*6/5) };
+    save(REMAINING,sat_sub(cell(REMAINING),1))
+}
+
+// Only a row that exceeds its bounds collapses whitespace. Compact the
+// words forward in place. A single long word is never split into glyphs.
+fn wrap_row(start:u64,end:u64) -> unit needs { native } {
+    if !too_wide(start,end) { emit_line(start,end) } else {
+        save(LINE_START,start);
+        save(LINE_END,start);
+        save(WORD_START,start);
+        for i in range(sat_add(sat_sub(end,start),1)) {
+            let at = wrap_add(start,i);
+            if at != end && !whitespace(character(at)) { continue };
+            let word = cell(WORD_START);
+            save(WORD_START,wrap_add(at,1));
+            if at == word && at != end { continue };
+            let first = cell(LINE_START);
+            let last = cell(LINE_END);
+            let next = if last == first { last } else {
+                let space = text_address(last);
+                byte(space,32);
+                byte(sat_add(space,1),0);
+                wrap_add(last,1)
+            };
+            let n = sat_sub(at,word);
+            if word != next && n != 0 {
+                let copied = packed_copy(text_address(next),text_address(word),wrap_mul(n,2));
+            };
+            let finish = wrap_add(next,n);
+            if last != first && too_wide(first,finish) {
+                emit_line(first,last);
+                if cell(REMAINING) == 0 { break };
+                save(LINE_START,next)
+            };
+            save(LINE_END,finish)
+        };
+        if cell(REMAINING) > 0 { emit_line(cell(LINE_START),cell(LINE_END)) }
+    }
+}
+fn paragraph(text_ref:u64,n:u64,x:i64,y:i64,w:i64,h:i64,points:i64,rgb:u32) -> unit needs { native } {
+    let mode = cell(MODE);
+    if mode != RASTER {
+        let size = font_size(points);
+        let width = coordinate(w);
+        let height = coordinate(h);
+        let lines = if height < 0 { 0 } else {
+            if height == 0 || size == 0 { 65537 } else {
+                let line_height = unsigned(size*6);
+                if line_height == 0 { 0 } else { unsigned(height*5)/line_height }
+            }
+        };
+        save(REMAINING,lines);
+        save_signed(FONT,size);
+        save_signed(TEXT_X,coordinate(x));
+        save_signed(TEXT_Y,coordinate(y)+(if mode == PDF { size } else { 0 }));
+        save_signed(WRAP,width);
+        if mode == PDF { pdf_color(rgb,false) } else { canvas_font(size) };
+        if lines != 0 {
+            for i in range(n) {
+                let c = code_unit(text_ref,i);
+                let addr = text_address(i);
+                byte(addr,c & 255);
+                byte(sat_add(addr,1),(c / 256) & 255)
+            };
+            save(ROW_START,0);
+            for i in range(sat_add(n,1)) {
+                if i != n && character(i) != 10 { continue };
+                let start = cell(ROW_START);
+                let end = if i != n && i > start && character(sat_sub(i,1)) == 13 { sat_sub(i,1) } else { i };
+                wrap_row(start,end);
+                if cell(REMAINING) == 0 { break };
+                save(ROW_START,wrap_add(i,1))
+            }
+        }
+    }
+}

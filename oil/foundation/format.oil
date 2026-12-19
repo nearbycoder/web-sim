@@ -1,0 +1,154 @@
+// The format is UTF-8 in the packed workspace. It can contain 65,536
+// UTF-16 code units, so passing it through the small span ABI would lose
+// non-ASCII formats near the limit. Field widths count UTF-16 code units.
+const FORMAT:u64 = 65536;
+const CURSOR:u64 = 336;
+const LIMIT:u64 = 337;
+const NEXT_ARG:u64 = 338;
+const TOTAL:u64 = 339;
+const LEFT:u64 = 1;
+const PLUS:u64 = 2;
+const SPACE:u64 = 4;
+const ZERO:u64 = 8;
+const DEFAULT_PRECISION:u64 = 1000;
+record Field(flags:u64,width:u64,precision:u64,mask:u64,kind:u64);
+
+fn peek() -> u64 needs {native} {
+    if cell(CURSOR)>=cell(LIMIT) { 0 } else { packed_get(cell(CURSOR)) }
+}
+fn consume() -> unit needs {native} { save(CURSOR,sat_add(cell(CURSOR),1)) }
+fn read_digits(max:u64) -> u64 needs {native} {
+    fold i in range(max) with n=0 {
+        let c=peek();
+        if digit(c) { consume(); wrap_add(wrap_mul(n,10),sat_sub(c,48)) } else { n }
+    }
+}
+fn argument_index() -> u64 needs {native} {
+    let start=cell(CURSOR);
+    let index=read_digits(4);
+    if cell(CURSOR)!=start && peek()==36 {
+        consume();
+        wrap_sub(index,1)
+    } else {
+        save(CURSOR,start);
+        let i=cell(NEXT_ARG);
+        save(NEXT_ARG,sat_add(i,1));
+        i
+    }
+}
+fn flag(c:u64) -> u64 {
+    if c==45 { LEFT } else { if c==43 { PLUS } else { if c==32 { SPACE } else { if c==48 { ZERO } else { 0 } } } }
+}
+fn word_mask() -> u64 needs {native} {
+    let c=peek();
+    if c==104 {
+        consume();
+        if peek()==104 { consume(); 255 } else { 65535 }
+    } else { if c==108 || c==122 {
+        consume();
+        if c==108 && peek()==108 { consume() };
+        18446744073709551615
+    } else { 4294967295 } }
+}
+fn read_field() -> Field needs {native} {
+    let flags=fold i in range(4) with bits=0 {
+        let value=flag(peek());
+        if value!=0 { consume() };
+        bits|value
+    };
+    let width=read_digits(5);
+    let precision=if peek()==46 {
+        consume();
+        if !digit(peek()) { fail("Unsupported format conversion") };
+        read_digits(3)
+    } else { DEFAULT_PRECISION };
+    let mask=word_mask();
+    let kind=peek();
+    let lower=kind|32;
+    if kind!=100 && kind!=105 && kind!=117 && kind!=111 && lower!=120 && lower!=102 && lower!=101 && lower!=103 && kind!=64 {
+        fail("Unsupported format conversion")
+    };
+    consume();
+    if width>4096 || precision!=DEFAULT_PRECISION && precision>100 { fail("Invalid format argument") };
+    Field(flags,width,precision,mask,kind)
+}
+fn value_sign(negative:bool,flags:u64) -> u64 {
+    if negative { 45 } else { if (flags&PLUS)!=0 { 43 } else { if (flags&SPACE)!=0 { 32 } else { 0 } } }
+}
+fn format_value(p:u64,f:Field) -> u64 needs {native} {
+    let k=f.kind;
+    let type=sat_add(p,24);
+    if k==64 {
+        let count=argument_text(p,argument_type(type,"String","SS"),cell(OUT));
+        save(OUT,sat_add(cell(OUT),count));
+        0
+    } else { if (k|32)==102 || (k|32)==101 || (k|32)==103 {
+        let single=argument_type(type,"Float","Sf");
+        let bits=if single { load_u32(p) } else { load_word(p) };
+        let sign=if single { 2147483648 } else { SIGN };
+        let abs=bits & sat_sub(sign,1);
+        let places=if f.precision==DEFAULT_PRECISION { 6 } else { f.precision };
+        emit_float(abs,single,k,places);
+        value_sign(bits>=sign && abs<=(if single { 2139095040 } else { INFINITY }),f.flags)
+    } else {
+        let signed=k==100 || k==105;
+        let n=load_word(p)&f.mask;
+        let negative=signed && n>f.mask/2;
+        let abs=if negative { wrap_sub(0,n)&f.mask } else { n };
+        let places=if f.precision==DEFAULT_PRECISION { 0 } else { f.precision };
+        emit_number(abs,if k==111 { 8 } else { if (k|32)==120 { 16 } else { 10 } },k==88,places);
+        if signed { value_sign(negative,f.flags) } else { 0 }
+    }}
+}
+fn utf16_length(start:u64,n:u64) -> u64 needs {native} {
+    fold i in range(n) with size=0 {
+        let c=packed_get(sat_add(start,i));
+        sat_add(size,if c>=240 { 2 } else { if (c&192)==128 { 0 } else { 1 } })
+    }
+}
+fn format_field(args:u64,count:u64) -> unit needs {native} {
+    let index=argument_index();
+    let f=read_field();
+    if index>=count { fail("Invalid format argument") };
+    let start=cell(OUT);
+    let p=sat_add(args,sat_add(32,wrap_mul(index,40)));
+    let sign=format_value(p,f);
+    let bytes=sat_sub(cell(OUT),start);
+    let sign_width=if sign!=0 { 1 } else { 0 };
+    let length=sat_add(sign_width,if f.kind==64 { utf16_length(start,bytes) } else { bytes });
+    let padding=sat_sub(f.width,length);
+    let total=sat_add(cell(TOTAL),larger(length,f.width));
+    if total>1048576 { fail("Formatted string exceeds limit") };
+    save(TOTAL,total);
+    let left=(f.flags&LEFT)!=0;
+    let zero=!left && (f.flags&ZERO)!=0;
+    let indent=if left { 0 } else { padding };
+    let dest=sat_add(start,sat_add(indent,sign_width));
+    if dest!=start { let copied=packed_copy(dest,start,bytes); };
+    if sign!=0 { store(if left || zero { start } else { sat_add(start,padding) },sign) };
+    let gap=if left { sat_add(dest,bytes) } else { if zero { sat_add(start,sign_width) } else { start } };
+    for i in range(padding) { store(sat_add(gap,i),if zero { 48 } else { 32 }) };
+    save(OUT,sat_add(cell(OUT),sat_add(padding,sign_width)))
+}
+export fn format_start(units:u64,count:u64) -> u64 needs {native} {
+    if count>1024 || units>65536 { fail("Formatting input exceeds limit") };
+    FORMAT
+}
+export fn output_start() -> u64 { OUTPUT }
+export fn format_string(bytes:u64,args:u64,count:u64) -> u64 needs {native} {
+    save(CURSOR,FORMAT);
+    save(LIMIT,sat_add(FORMAT,bytes));
+    save(OUT,OUTPUT);
+    save(NEXT_ARG,0);
+    save(TOTAL,0);
+    while cell(CURSOR)<cell(LIMIT) {
+        let start=cell(CURSOR);
+        let end=packed_find(start,sat_sub(cell(LIMIT),start),37);
+        let copied=packed_copy(cell(OUT),start,sat_sub(end,start));
+        save(OUT,sat_add(cell(OUT),copied));
+        if end==cell(LIMIT) { break };
+        save(CURSOR,sat_add(end,1));
+        if peek()==37 { emit(37); consume() } else { format_field(args,count) }
+    };
+    sat_sub(cell(OUT),OUTPUT)
+}

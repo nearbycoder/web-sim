@@ -47,6 +47,109 @@ test('NSArray casts to a contiguous Swift String array only when all elements ma
   assert.equal(guest.ptr(dest),pointer)
 })
 
+test('dynamicCast boxes Any and concrete values into Optional<Any> without corrupting trailing stack bytes',t=>{
+  const {guest}=fixture(t)
+  const anyFull=guest.symbol('_$sypN')+8
+  const anyOpt=guest.frameworkType('ypSg')
+  const intMeta=guest.frameworkType('Si')
+  const bigMeta=guest.frameworkType('BigStruct',0,32)
+  assert.equal(guest.sizeOf(anyOpt),32)
+  const src=guest.alloc(40),dest=guest.alloc(40)
+  guest.put(src,5000n,0n,0n,BigInt(intMeta))
+  guest.put(dest,0xdeadn,0xbeefn,0xcafen,0x40n,0x80n)
+  assert.equal(guest.call(guest.symbol('_swift_dynamicCast'),[dest,src,anyFull,anyOpt,7])[0],1n)
+  assert.equal(guest.word(dest),5000n)
+  assert.equal(guest.ptr(dest+24),intMeta)
+  assert.equal(guest.word(dest+32),0x80n)
+  // Concrete inline value -> Optional<Any>
+  guest.put(src,42n)
+  guest.put(dest,0n,0n,0n,0n,0x99n)
+  assert.equal(guest.call(guest.symbol('_swift_dynamicCast'),[dest,src,intMeta,anyOpt,2])[0],1n)
+  assert.equal(guest.word(dest),42n)
+  assert.equal(guest.ptr(dest+24),intMeta)
+  assert.equal(guest.word(dest+32),0x99n)
+  // Concrete out-of-line (>24 bytes) value -> Optional<Any> boxes payload in a heap object
+  guest.put(src,11n,22n,33n,44n)
+  assert.equal(guest.call(guest.symbol('_swift_dynamicCast'),[dest,src,bigMeta,anyOpt,2])[0],1n)
+  const box=guest.ptr(dest)
+  assert.equal(guest.ptr(dest+24),bigMeta)
+  assert.equal(guest.ptr(box),bigMeta)
+  assert.deepEqual([guest.word(box+16),guest.word(box+24),guest.word(box+32),guest.word(box+40)],[11n,22n,33n,44n])
+})
+
+test('Swift array bridges transfer scalar storage once with the native element width',t=>{
+  const {guest:g}=fixture(t)
+  const read=g.read.bind(g)
+  let calls=[]
+  t.mock.method(g,'read',(p,n)=>{calls.push(n);return read(p,n)})
+  for(const [name,raw,expected] of [
+    ['Si',new BigInt64Array([-591n,-1n,0n,1n,9007199254740991n]),[-591,-1,0,1,9007199254740991]],
+    ['Sb',Uint8Array.of(1,0,0,1,1),[true,false,false,true,true]],
+    ['Sd',Float64Array.of(0.125,-22,-0,Infinity,NaN),[0.125,-22,-0,Infinity,NaN]],
+    ['s5UInt8V',Uint8Array.of(0,1,255,72,91),[0,1,255,72,91]],
+  ]) {
+    const array=g.alloc(32+raw.byteLength)
+    g.put(array,0,3,raw.length,raw.length*2+1)
+    g.write(array+32,new Uint8Array(raw.buffer))
+    calls=[]
+    assert.deepEqual(g.collection(array,'Say'+name+'G'),expected)
+    assert.deepEqual(calls,[raw.byteLength])
+  }
+  const malformed=g.heapEnd-32
+  g.put(malformed,0,3,65537,131075)
+  assert.throws(()=>g.collection(malformed,'SaySiG'),/Array exceeds bridge limit/)
+  g.put(malformed+16,1)
+  assert.throws(()=>g.collection(malformed,'SaySbG'),/Invalid guest read/)
+})
+
+test('typed nested Swift collections retain their own metadata and Codable numeric element values',t=>{
+  const {guest:g}=fixture(t)
+  const a=g.alloc(48),b=g.alloc(48),pair=g.alloc(48)
+  g.put(a,0,3,2,5)
+  g.put(b,0,3,2,5)
+  g.write(a+32,new Uint8Array(Float64Array.of(-3.5,0.75).buffer))
+  g.write(b+32,new Uint8Array(Float64Array.of(0,42).buffer))
+  g.put(pair,0,3,2,5,a,b)
+  assert.deepEqual(g.collection(pair,'SaySaySdGG'),[[-3.5,0.75],[0,42]])
+  const dest=g.alloc(8)
+  for(const [type,values] of [['SaySiG',[1,2,3]],['SaySdG',[-13.5,17.9]],['SaySbG',[false,true,true]]]) {
+    const meta=g.frameworkType(type,0,8)
+    g.decode(values,meta,0,dest)
+    assert.deepEqual(g.encodable(dest,meta,0),values)
+  }
+})
+
+test('Decodable transfers primitive arrays once and preserves the element and count checks',t=>{
+  const {guest:g}=fixture(t)
+  const out=g.alloc(8)
+  const write=g.write.bind(g)
+  const writes=[]
+  t.mock.method(g,'write',(p,bytes)=>{writes.push([p,bytes.length]);write(p,bytes)})
+  for(const [name,stride,item] of [
+    ['Si',8,i=>i-1024],['Sd',8,i=>i/7-3.1],['Sb',1,i=>(i&7)===0],
+  ]) {
+    const meta=g.frameworkType('Say'+name+'G',0,8)
+    g.frameworkType(name)
+    const values=Array.from({length:2048},(_,i)=>item(i))
+    writes.length=0
+    g.decode(values,meta,0,out)
+    const array=g.ptr(out)
+    assert.deepEqual(writes,[[array+32,2048*stride]])
+    assert.deepEqual(g.encodable(out,meta,0),values)
+    assert.throws(()=>g.decode([...values,values[0]],meta,0,out),/Decoded array exceeds limit/)
+    assert.equal(g.ptr(out),array)
+    g.decode([],meta,0,out)
+    assert.equal(g.ptr(out),g.emptyArray)
+  }
+  const strings=['','a longer string whose allocation is in the guest','🪻']
+  const meta=g.frameworkType('SaySSG',0,8)
+  g.decode(strings,meta,0,out)
+  assert.deepEqual(g.encodable(out,meta,0),strings)
+  g.frameworkType('Opaque',0,8)
+  const unknown=g.frameworkType('SayOpaqueG',0,8)
+  assert.throws(()=>g.decode([1],unknown,0,out),/Unsupported JSON decoding for Opaque/)
+})
+
 test('ISO dates reflect a time-zone boundary and invalid identifiers return nil',t=>{
   const {guest,send}=fixture(t)
   const out=guest.alloc(16)

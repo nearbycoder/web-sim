@@ -1,0 +1,136 @@
+// The guest's block has already run. Replay each captured command into
+// exactly one target, with the same dimensions and command accounting.
+fn begin(mode:u64,x:i64,y:i64,w:i64,h:i64,scale:i64,pages:u64,dims:u32) -> unit needs { native } {
+    let columns = dims/65536;
+    let rows = dims%65536;
+    save(MODE,mode);
+    save_signed(ORIGIN_X,coordinate(x));
+    save_signed(ORIGIN_Y,coordinate(y));
+    save_signed(WIDTH,coordinate(w));
+    save_signed(HEIGHT,coordinate(h));
+    save_signed(SCALE,scale);
+    save(COLUMNS,columns);
+    save(ROWS,rows);
+    save(BUDGET,16777216);
+    save(COMMANDS,0);
+    if pages > 64 { drawing_error("UIGraphics page limit reached") } else {
+        if mode == PDF { pdf_start(pages) }
+    };
+    if mode == RASTER { clear_surface(columns,rows) }
+}
+
+fn check_points(count:u64) -> unit needs { native } {
+    if count > 8192 { drawing_error("UIBezierPath point limit reached") }
+}
+fn color_rgb(color:u64) -> u32 needs { native } {
+    let r = number_item(color,0) & 255;
+    let g = number_item(color,1) & 255;
+    let b = number_item(color,2) & 255;
+    (r | (g*256) | (b*65536)) & 16777215
+}
+fn item_fixed(list:u64,index:u64) -> i64 needs { native } {
+    fixed(real_bits(ref_item(list,index)))
+}
+fn field_fixed(obj:u64,key:bytes) -> i64 needs { native } {
+    fixed(real_bits(get_ref(obj,key)))
+}
+fn path(points_ref:u64,rgb:u32,alpha:i64,stroke:i64,rect:bool,x:i64,y:i64,w:i64,h:i64,radius:i64,count:u64) -> unit needs { native } {
+    check_points(count);
+    let mode = cell(MODE);
+    let line_width = coordinate(stroke);
+    if mode == CANVAS { canvas_path() } else {
+        if mode == PDF { pdf_color(rgb,line_width != 0) } else {
+            save(INK,rgb);
+            save(ALPHA,opacity(alpha))
+        }
+    };
+    if rect {
+        let left = coordinate(x);
+        let top = coordinate(y);
+        let width = coordinate(w);
+        let height = coordinate(h);
+        if mode == CANVAS { canvas_rect(if radius < 0 { 0 } else { radius }) }
+        else { if mode == PDF { pdf_rect(left,top,width,height) }
+            else { raster_rect(left,top,width,height) }
+        }
+    };
+    if count > 0 && (mode != RASTER || line_width != 0) {
+        for i in range(count) {
+            let mark = scope_mark();
+            let pt = ref_item(points_ref,i);
+            let move = truthy(ref_item(pt,0));
+            let px = coordinate(fixed(real_bits(ref_item(pt,1))));
+            let py = coordinate(fixed(real_bits(ref_item(pt,2))));
+            scope_release(mark);
+            let p = PAYLOAD+3*(i & 8191);
+            save_signed(p+1,px);
+            save_signed(p+2,py);
+            if mode == CANVAS {
+                if move { canvas_move(px,py) } else { canvas_line(px,py) }
+            } else { if mode == PDF { pdf_point(move,px,py) }
+                else { if i > 0 && !move { raster_line(metric(p-2),metric(p-1),px,py,line_width) } }
+            }
+        }
+    };
+    if mode == CANVAS {
+        if line_width != 0 { canvas_stroke(line_width) } else { canvas_fill() }
+    } else { if mode == PDF { pdf_paint(line_width) } }
+}
+
+fn play_op(op:u64) -> unit needs { native } {
+    let mark = scope_mark();
+    let grad = get_ref(op,"gradient");
+    if truthy(grad) {
+        if cell(MODE) == CANVAS { select_command(op) };
+        let line = get_ref(op,"line");
+        gradient(grad,ref_length(grad),item_fixed(line,0),item_fixed(line,1),item_fixed(line,2),item_fixed(line,3))
+    } else {
+        let color = get_ref(op,"color");
+        let rgb = color_rgb(color);
+        if present(op,"text") {
+            let txt = get_ref(op,"text");
+            let n = ref_length(txt);
+            if n > 1 { charge(sat_sub(n,1)) };
+            if cell(MODE) == CANVAS { select_command(op) };
+            paragraph(txt,n,field_fixed(op,"x"),field_fixed(op,"y"),field_fixed(op,"width"),field_fixed(op,"height"),
+                field_fixed(op,"size"),rgb)
+        } else {
+            let rect_ref = get_ref(op,"rect");
+            let pts = get_ref(op,"points");
+            let n = if truthy(pts) { ref_length(pts) } else { 0 };
+            if n > 1 { charge(sat_sub(n,1)) };
+            if cell(MODE) == CANVAS { select_command(op) };
+            let alpha = fixed(real_bits(ref_item(color,3)));
+            let stroke = field_fixed(op,"stroke");
+            let has_rect = truthy(rect_ref);
+            let radius = if has_rect { field_fixed(op,"radius") } else { 0 };
+            let x = if has_rect { item_fixed(rect_ref,0) } else { 0 };
+            let y = if has_rect { item_fixed(rect_ref,1) } else { 0 };
+            let w = if has_rect { item_fixed(rect_ref,2) } else { 0 };
+            let h = if has_rect { item_fixed(rect_ref,3) } else { 0 };
+            path(pts,rgb,alpha,stroke,has_rect,x,y,w,h,radius,n)
+        }
+    };
+    scope_release(mark)
+}
+
+export fn replay_surface(mode:u64,renderer:u64,pages:u64,dims:u32) -> u64 needs { native } {
+    let scale = get_ref(renderer,"scale");
+    let count_pages = ref_length(pages);
+    begin(mode,field_fixed(renderer,"x"),field_fixed(renderer,"y"),field_fixed(renderer,"width"),
+        field_fixed(renderer,"height"),fixed(if truthy(scale) { real_bits(scale) } else { DOUBLE_ONE }),
+        count_pages,dims);
+    for number in range(count_pages) {
+        page(number);
+        let mark = scope_mark();
+        let cmds = ref_item(pages,number);
+        let count = ref_length(cmds);
+        if count != 0 { charge(count) };
+        if count <= 65536 {
+            for i in range(count) { play_op(ref_item(cmds,i)) }
+        };
+        scope_release(mark);
+        end_page()
+    };
+    if mode == PDF { finish_pdf(count_pages) } else { 0 }
+}

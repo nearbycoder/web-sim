@@ -164,6 +164,54 @@ test('a custom menu body is transient and leaves the underlying pages alone',t=>
   assert.equal(guest.page,page)
 })
 
+test('a failed custom menu restores navigation and drops temporary bindings and modifiers',t=>{
+  const {guest,view}=fixture(t)
+  const content=view('Items',8)
+  const page=guest.page,nav=guest.navigation={count:2}
+  const current=guest.building={meta:content}
+  const call=guest.call.bind(guest)
+  guest.call=(fn,registers)=>{
+    if(fn===guest.image.entry&&registers[0]===content) {
+      guest.field('field',7,'Temporary','')
+      guest.modifiers.push({name:'destination'})
+      guest.navigation={count:1}
+      throw new Error('Menu body failed')
+    }
+    return call(fn,registers)
+  }
+  assert.throws(()=>guest.openMenu({action:guest.image.entry,content,owner:12}),/Menu body failed/)
+  assert.equal(guest.page,page)
+  assert.equal(guest.building,current)
+  assert.equal(guest.activeView,0)
+  assert.equal(guest.navigation,nav)
+  assert.equal(guest.menu,undefined)
+  assert.equal(guest.views.length,0)
+  assert.equal(guest.modifiers.length,0)
+  assert.equal(guest.actions.size,0)
+})
+
+test('picker actions own a snapshot and write through the original state or constant binding',t=>{
+  const {guest}=fixture(t)
+  const type=guest.frameworkType('Si'),value=guest.alloc(8),tag=guest.alloc(8)
+  const state=guest.alloc(16),fixed=guest.object('Binding',{constant:true,type,size:8})
+  guest.states.set(state,{type,value,view:0})
+  for(const id of [fixed,state]) {
+    guest.page={type:'Picker',elements:[],bindingID:id,binding:guest.states.get(id)||guest.property(id),selection:value}
+    guest.put(value,17)
+    const shared=guest.alloc(8)
+    guest.put(tag,shared)
+    guest.freshCollections.add(shared)
+    const option=guest.property(guest.element('label',{text:'Other'}))
+    guest.addOption(option,tag)
+    assert.equal(option.selected,false)
+    assert.ok(option.action)
+    assert.equal(guest.freshCollections.has(shared),false)
+    guest.put(tag,41)
+    guest.activate(option.action)
+    assert.equal(guest.ptr(value),id===fixed?17:shared)
+  }
+})
+
 test('an inline control receives its own accessibility label instead of relabeling a sibling',t=>{
   const {guest,view}=fixture(t)
   const meta=view('CustomControl',16,guest.symbol('_$s7SwiftUI7DividerVACycfC'))

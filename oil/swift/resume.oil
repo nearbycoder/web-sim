@@ -1,0 +1,81 @@
+// A checked continuation can complete with an error, an async let supplies
+// an explicit resume PC, and a task group can have several pending children.
+// Check readiness before consuming a child. No second resume may reuse it.
+
+extern fn execute_waiter(waiter:u64,pc:u64,error:u64,bytes:u64,grouped:bool) -> unit needs {native};
+extern fn begin_guest() -> unit needs {native};
+fn index_of(list:u64,item:u64) -> u64 needs {native} {
+    fold i in range(ref_length(list)) with pos=0 {
+        if pos!=0 { pos } else { if same_ref(ref_item(list,i),item) { sat_add(i,1) } else { 0 } }
+    }
+}
+
+// A type witness can re-enter the same guest while supplying a result.
+// Revalidate waiter identity before removing it and entering the CPU.
+private fn resume_entry(index:u64,pc:u64,error:u64,width:u64,grouped:bool) -> bool needs {native} {
+    let waiters=guest_state("waiters");
+    let waiter=call_field("waiter");
+    let position=if same_ref(ref_item(waiters,index),waiter) { sat_add(index,1) } else { index_of(waiters,waiter) };
+    if position==0 { false } else {
+        let removed=remove_item(waiters,sat_sub(position,1));
+        execute_waiter(removed,pc,error,width,grouped);
+        true
+    }
+}
+
+export fn resume_waiter(index:u64,frame:u64,pc:u64,direct:bool,out:u64,width:u64,mode:u64,iterator:u64,throwing:bool) -> bool needs {native} {
+    let reason=pending_reason(index,false,false);
+    if reason==0 { false } else {
+        let grouped=reason==3;
+        if grouped && !group_ready(group_count(),mode==NEXT_CHILD) { false } else {
+            let address=if direct { pc } else { load_pointer(sat_add(frame,8)) };
+            let error=if reason==2 { remove_continuation(frame) }
+                else { if grouped { group_reply(mode,out,iterator,throwing) } else { 0 } };
+            resume_entry(index,address,error,if reason==1 { width } else { 0 },grouped)
+        }
+    }
+}
+
+private fn resume_index(index:u64,waiter:u64) -> bool needs {native} {
+    let context=call_state();
+    set_ref(context,"waiter",waiter);
+    set_ref(context,"group",get_ref(waiter,"group"));
+    resume_waiter(index,number(waiter,"frame"),number(waiter,"resume"),present(waiter,"resume"),
+        number(waiter,"out"),number(waiter,"resultSize"),number(waiter,"mode"),number(waiter,"iterator"),truth(waiter,"throwing"))
+}
+export fn resume_one() -> bool needs {native} {
+    let waiter=call_field("waiter");
+    let slot=index_of(guest_state("waiters"),waiter);
+    slot!=0 && resume_index(sat_sub(slot,1),waiter)
+}
+
+// A user reply starts a fresh CPU budget only for a waiter this guest
+// still owns. Its register overrides belong to that one continuation.
+export fn resume_guest() -> bool needs {native} {
+    let waiter=call_field("waiter");
+    if !truth(waiter,"task") || index_of(guest_state("waiters"),waiter)==0 { false } else {
+        begin_guest();
+        if !resume_one() { false } else {
+            set_ref(call_state(),"registers",0);
+            let resumed=resume_ready();
+            true
+        }
+    }
+}
+
+// Each nested guest callback can enqueue another waiter or finish multiple
+// dependencies. Rescan after each wakeup without growing the host stack.
+export fn resume_ready() -> u64 needs {native} {
+    let waiters=guest_state("waiters");
+    let context=call_state();
+    let groups=truth(runtime_state(),"taskGroups");
+    let mark=scope_mark();
+    while ref_length(waiters)!=0 {
+        let count=ref_length(waiters);
+        let index=next_waiter(count,groups);
+        if index==count || !resume_index(index,ref_item(waiters,index)) { break };
+        set_number(context,"resumed",sat_add(number(context,"resumed"),1));
+        scope_release(mark)
+    };
+    number(context,"resumed")
+}

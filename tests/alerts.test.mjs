@@ -108,3 +108,63 @@ test('text and secure fields honor their actual Swift string bindings',t=>{
     assert.equal(guest.strAt(value),'Edited value')
   }
 })
+
+test('a guest-built menu owns taps and edits until Back or an action, and retires its commands',t=>{
+  const {guest,called,builder}=fixture(t)
+  const page=guest.page,value=guest.alloc(16),binding=guest.alloc(16)
+  guest.put(value,...guest.pair('Visible'))
+  guest.states.set(binding,{type:guest.frameworkType('SS'),value,view:0})
+  const input=guest.property(guest.field('field',binding,'Name','Visible'))
+  guest.actions.set(2,{menu:true,action:guest.image.entry,context:builder})
+  guest.actions.set(3,{action:guest.image.entry+32,context:called})
+  let stale
+  for(let i=0;i<6;i++) {
+    guest.activate(2)
+    const menu=guest.menu,item=menu.elements[0]
+    assert.equal(item.children[0].text,'Test action')
+    assert.equal(guest.page,page)
+    assert.ok(guest.canGoBack)
+    assert.equal(guest.actions.size,4)
+    guest.activate(3)
+    guest.input(input.action,'Behind menu')
+    if(stale)guest.activate(stale)
+    assert.equal(guest.menu,menu)
+    assert.equal(guest.strAt(value),'Visible')
+    assert.equal(guest.ptr(called),0)
+    assert.notEqual(stale,item.action)
+    if(i===5)guest.activate(item.action)
+    else guest.back()
+    assert.equal(guest.ptr(called),+(i===5))
+    assert.equal(guest.menu,undefined)
+    assert.equal(guest.actions.size,3)
+    assert.equal(guest.canGoBack,false)
+    stale=item.action
+    guest.activate(stale)
+    assert.equal(guest.ptr(called),+(i===5))
+  }
+})
+
+test('a background redraw closes a menu before reusing ordinary button numbers',t=>{
+  const {guest,called,builder}=fixture(t)
+  const entry=guest.image.entry
+  guest.fields=()=>[]
+  guest.views.push({type:{name:'Toolbar'},meta:1,body:entry})
+  guest.renderBody=()=>{
+    guest.actions.set(1,{menu:true,action:entry,context:builder})
+    guest.element('button',{action:1,text:'Options'})
+    return 0
+  }
+  guest.render()
+  guest.activate(1)
+  const stale=guest.menu.elements[0].action
+  guest.refresh()
+  assert.equal(guest.menu,undefined)
+  assert.equal(guest.actions.size,1)
+  guest.activate(stale)
+  guest.activate(1)
+  assert.notEqual(guest.menu.elements[0].action,stale)
+  guest.activate(stale)
+  assert.equal(guest.ptr(called),0)
+  guest.activate(guest.menu.elements[0].action)
+  assert.equal(guest.ptr(called),1)
+})

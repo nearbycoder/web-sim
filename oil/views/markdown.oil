@@ -1,0 +1,141 @@
+// Foundation's inline-only parser preserves newlines and emits attributed
+// text runs, never HTML. The seven frames are bounded by the six allowed
+// nested styles. A frame contains cursor, pending text, limit, attributes,
+// link bounds and two cached delimiter positions. Input begins at byte 2 MiB.
+record Token(begin:u64, end:u64, next:u64, style:u64, link:u64, stop:u64);
+const EMPHASIS:u64 = 1;
+const STRONG:u64 = 2;
+const CODE:u64 = 4;
+const ESCAPE:u64 = 16;
+const STRIKE:u64 = 32;
+const LINK:u64 = 64;
+extern fn text_fragment(begin:u64,end:u64) -> u64 needs {native};
+
+private fn text_span(runs:u64,parts:u64,begin:u64,end:u64,style:u64,link:u64,stop:u64) -> unit needs {native} {
+    let text = text_fragment(begin,end);
+    let run = new_record();
+    write_ref(run,"text",text);
+    if (style & EMPHASIS) != 0 { write_flag(run,"emphasis",true) };
+    if (style & STRONG) != 0 { write_flag(run,"strong",true) };
+    if (style & CODE) != 0 { write_flag(run,"code",true) };
+    if (style & STRIKE) != 0 { write_flag(run,"strike",true) };
+    if (style & LINK) != 0 { write_ref(run,"link",text_fragment(link,stop)) };
+    ref_push(parts,text);
+    ref_push(runs,run)
+}
+
+private fn none_mark() -> Token { Token(0,0,0,0,0,0) }
+private fn markdown_byte(i:u64,limit:u64) -> u64 needs {native} {
+    if i < limit { packed_get(i) } else { 0 }
+}
+private fn whitespace(i:u64,end:u64) -> bool needs {native} {
+    let a = markdown_byte(i,end);
+    if a < 128 { a == 32 || a >= 9 && a <= 13 } else {
+        let b = markdown_byte(sat_add(i,1),end);
+        let c = markdown_byte(sat_add(i,2),end);
+        a == 194 && b == 160 || a == 225 && b == 154 && c == 128
+            || a == 226 && b == 128 && (c >= 128 && c <= 138 || c == 168 || c == 169 || c == 175)
+            || a == 226 && b == 129 && c == 159 || a == 227 && b == 128 && c == 128
+            || a == 239 && b == 187 && c == 191
+    }
+}
+private fn escapable(c:u64) -> bool {
+    c == 92 || c == 42 || c == 95 || c == 96 || c == 91 || c == 93 || c == 126
+}
+private fn find_until(start:u64,limit:u64,c:u64) -> u64 needs {native} {
+    if start >= limit { limit } else { packed_find(start,sat_sub(limit,start),c & 255) }
+}
+// Repeated unclosed brackets or emphasis marks must not rescan an entire
+// document. Every search is confined to the current line.
+private fn next_line(frame:u64,i:u64,end:u64) -> u64 needs {native} {
+    let slot = sat_add(frame,6);
+    if i < cell(slot) { cell(slot) } else { put_cell(slot,find_until(i,end,10)) }
+}
+private fn link_mark(frame:u64,begin:u64,end:u64) -> Token needs {native} {
+    let slot = sat_add(frame,7);
+    let close = if begin <= cell(slot) { cell(slot) } else {
+        put_cell(slot,find_until(begin,end,93))
+    };
+    let link = sat_add(close,2);
+    if close <= begin || link >= end || markdown_byte(sat_add(close,1),end) != 40 { none_mark() }
+    else {
+        let stop = find_until(link,end,41);
+        if stop <= link || stop == end { none_mark() }
+        else { Token(begin,close,sat_add(stop,1),LINK,link,stop) }
+    }
+}
+private fn delimited(begin:u64,end:u64,c:u64,pair:bool) -> Token needs {native} {
+    let start = sat_add(begin,1);
+    if start >= end || whitespace(begin,end) { none_mark() }
+    else {
+        let close = if pair {
+            packed_find_pair(start,sat_sub(sat_sub(end,start),1),wrap_mul(c,257) & 65535)
+        } else { find_until(start,end,c) };
+        let width = if pair { 2 } else { 1 };
+        let next = sat_add(close,width);
+        let style = if c == 126 { STRIKE } else { if pair { STRONG } else { EMPHASIS } };
+        if next > end { none_mark() } else { Token(begin,close,next,style,0,0) }
+    }
+}
+private fn next_token(frame:u64,i:u64,end:u64) -> Token needs {native} {
+    let c = packed_get(i);
+    let begin = sat_add(i,1);
+    if c == 92 {
+        if escapable(markdown_byte(begin,end)) { Token(begin,sat_add(begin,1),sat_add(begin,1),ESCAPE,0,0) }
+        else { none_mark() }
+    } else { if c == 96 {
+        let line = next_line(frame,i,end);
+        let close = find_until(begin,line,c);
+        if close > begin && close < line { Token(begin,close,sat_add(close,1),CODE,0,0) }
+        else { none_mark() }
+    } else { if c == 91 { link_mark(frame,begin,next_line(frame,i,end)) }
+    else { if c == 42 || c == 95 || c == 126 {
+        let line = next_line(frame,i,end);
+        let pair = if markdown_byte(begin,line) == c { delimited(sat_add(begin,1),line,c,true) } else { none_mark() };
+        if pair.next != 0 || c == 126 { pair } else { delimited(begin,line,c,false) }
+    } else { none_mark() } } } }
+}
+
+private fn push_text(depth:u64,start:u64,end:u64,style:u64,link:u64,stop:u64) -> unit needs {native} {
+    let frame = sat_add(2304,wrap_mul(depth,8));
+    save(frame,start); save(sat_add(frame,1),start); save(sat_add(frame,2),end);
+    save(sat_add(frame,3),style); save(sat_add(frame,4),link); save(sat_add(frame,5),stop);
+    save(sat_add(frame,6),0); save(sat_add(frame,7),0); save(2303,depth)
+}
+private fn text_step(depth:u64,runs:u64,parts:u64) -> unit needs {native} {
+    let frame = sat_add(2304,wrap_mul(depth,8));
+    let i = cell(frame);
+    let plain = cell(sat_add(frame,1));
+    let end = cell(sat_add(frame,2));
+    let style = cell(sat_add(frame,3));
+    let link = cell(sat_add(frame,4));
+    let stop = cell(sat_add(frame,5));
+    if i >= end || depth == 7 {
+        if plain < end { text_span(runs,parts,plain,end,style,link,stop) };
+        save(2303,sat_sub(depth,1))
+    } else {
+        let token = next_token(frame,i,end);
+        if token.next == 0 { save(frame,sat_add(i,1)) }
+        else {
+            if plain < i { text_span(runs,parts,plain,i,style,link,stop) };
+            save(frame,token.next);
+            save(sat_add(frame,1),token.next);
+            if token.style == ESCAPE || token.style == CODE {
+                text_span(runs,parts,token.begin,token.end,style | (token.style & CODE),link,stop)
+            } else {
+                let url = token.style == LINK;
+                push_text(sat_add(depth,1),token.begin,token.end,style | token.style,
+                    if url { token.link } else { link },if url { token.stop } else { stop })
+            }
+        }
+    }
+}
+export fn inline_markdown(length:u64) -> unit needs {native} {
+    let runs = new_list();
+    let parts = new_list();
+    push_text(1,2097152,sat_add(2097152,length),0,0,0);
+    while cell(2303) > 0 { text_step(cell(2303),runs,parts) };
+    let result = child_ref(scope_ref(),"result");
+    write_ref(result,"text",join_text(parts,""));
+    write_ref(result,"runs",runs)
+}

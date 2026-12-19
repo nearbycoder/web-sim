@@ -1,0 +1,154 @@
+// The software target uses millionths of a pixel until the final clip.
+// Split the product before scaling so even an offscreen guest coordinate
+// at an extreme scale cannot overflow. We only need distances out to
+// twice the maximum possible stroke or path length.
+fn extended_scale(n:i64) -> i64[-35000000000000..=35000000000000] needs { native } {
+    let amount = magnitude(n);
+    let scale = cell(SCALE);
+    let whole = amount/1000000;
+    let part = amount%1000000;
+    let value = if scale == 0 { 0 } else {
+        if whole > 35000000000000/scale { 35000000000000 } else {
+            let fraction = part*(scale/1000000 & 8589934591)+part*(scale%1000000)/1000000;
+            sat_add(wrap_mul(whole,scale),fraction)
+        }
+    };
+    let pixels = signed(value);
+    let distance = if pixels < 0 { 0 } else { if pixels > 35000000000000 { 35000000000000 } else { pixels } };
+    if n < 0 { -distance } else { distance }
+}
+// At ordinary UIKit scales the checked product fits a single signed
+// word, including the sum of a coordinate, extent and renderer offset.
+fn scaled(n:i64[-3000000000000..=3000000000000]) -> i64[-35000000000000..=35000000000000] needs { native } {
+    let factor = cell_i64(SCALE);
+    if factor == 1000000 { n } else {
+        if factor < 0 { 0 } else {
+            if factor <= 3000000 { n*factor/1000000 } else { extended_scale(n) }
+        }
+    }
+}
+fn clip_edge(n:i64,limit:u64) -> u64[0..=16383] needs { native } {
+    if n <= 0 { 0 } else { smaller(sat_add(unsigned(n),500000)/1000000,limit) & 16383 }
+}
+fn byte(at:u64,v:u64) -> unit needs { native } { let written = packed_set(at,v & 255); }
+fn pixel(at:u64,rgba:u32) -> unit needs { native } {
+    byte(at,rgba);
+    byte(sat_add(at,1),rgba/256);
+    byte(sat_add(at,2),rgba/65536);
+    byte(sat_add(at,3),rgba/16777216)
+}
+fn solid_row(start:u64,count:u64,rgba:u32) -> unit needs { native } {
+    let pair = rgba*4294967297;
+    for i in range(count/2) {
+        let stored = packed_put_word(wrap_add(start,wrap_mul(i,8)),pair);
+    };
+    if count%2 != 0 { pixel(wrap_add(start,wrap_mul(count/2,8)),rgba) }
+}
+fn clear_surface(width:u64,height:u64) -> unit needs { native } {
+    solid_row(OUTPUT,wrap_mul(width,height),0)
+}
+
+// Unpremultiplied source-over, keeping source opacity at full precision.
+// Round each channel once after combining both alpha contributions.
+fn blend_row(start:u64,count:u64,rgb:u32,a:u64[1..=1000000]) -> unit needs { native } {
+    let over = a*255;
+    let r = (rgb & 255)*over;
+    let g = (rgb/256 & 255)*over;
+    let b = (rgb/65536 & 255)*over;
+    for i in range(count) {
+        let p = wrap_add(start,wrap_mul(i,4)) & 33554431;
+        let under = packed_get(p+3)*(1000000-a);
+        let alpha = over+under;
+        byte(p,(r+packed_get(p)*under+alpha/2)/alpha);
+        byte(p+1,(g+packed_get(p+1)*under+alpha/2)/alpha);
+        byte(p+2,(b+packed_get(p+2)*under+alpha/2)/alpha);
+        byte(p+3,(alpha+500000)/1000000)
+    }
+}
+fn paint(left:i64,top:i64,right:i64,bottom:i64) -> unit needs { native } {
+    let width = cell(COLUMNS) & 16383;
+    let height = cell(ROWS);
+    let x = clip_edge(left,width);
+    let y = clip_edge(top,height);
+    let w = sat_sub(clip_edge(right,width),x) & 16383;
+    let h = sat_sub(clip_edge(bottom,height),y) & 16383;
+    if w > 0 && h > 0 {
+        spend(w*h,false);
+        let rgb = cell(INK) & 16777215;
+        let a = cell(ALPHA);
+        if a >= 1000000 {
+            for j in range(h) { solid_row(OUTPUT+4*((j+y)*width+x),w,rgb+4278190080) }
+        } else { if a > 0 {
+            for j in range(h) { blend_row(OUTPUT+4*((j+y)*width+x),w,rgb,a) }
+        } }
+    }
+}
+fn raster_rect(x:i64[-1000000000000..=1000000000000],y:i64[-1000000000000..=1000000000000],
+    w:i64[-1000000000000..=1000000000000],h:i64[-1000000000000..=1000000000000]) -> unit needs { native } {
+    let left = x-metric(ORIGIN_X);
+    let top = y-metric(ORIGIN_Y);
+    paint(scaled(left),scaled(top),scaled(left+w),scaled(top+h))
+}
+
+// Sample a square pen once per pixel along the dominant axis. Charge the
+// path before clipping so an enormous invisible stroke can't burn CPU.
+fn step_index(n:u64) -> i64[0..=16777216] needs { native } {
+    let i = signed(n);
+    if i < 0 { 0 } else { if i > 16777216 { 16777216 } else { i } }
+}
+fn stride(delta:i64[-35000000000000..=35000000000000],steps:i64[1..=16777216]) -> i64[-1000000..=1000000] {
+    let amount = delta/steps;
+    if amount < -1000000 { -1000000 } else { if amount > 1000000 { 1000000 } else { amount } }
+}
+fn step_at(whole:i64[-1000000..=1000000],remainder:i64[-16777215..=16777215],
+    index:i64[0..=16777216],steps:i64[1..=16777216]) -> i64[-300000000000000..=300000000000000] {
+    whole*index+(if remainder == 0 { 0 } else { remainder*index/steps })
+}
+// Each step moves at most one pixel on either axis. Skip one step per
+// whole pixel outside the viewport, preserving the original sample phase.
+fn outside(pos:i64[-90000000000000..=90000000000000],size:i64[0..=35000000000000],
+    limit:i64[0..=10000000000]) -> u64 needs { native } {
+    if pos > limit { unsigned((pos-limit)/1000000) } else {
+        if pos+size < 0 { unsigned(-(pos+size)/1000000) } else { 0 }
+    }
+}
+fn viewport_edge(pixels:u64) -> i64[0..=10000000000] needs { native } {
+    let n = signed(pixels);
+    if n < 0 { 0 } else { if n > 8192 { 8192000000 } else { n*1000000 } }
+}
+fn raster_line(u:i64,v:i64,x:i64,y:i64,stroke:i64) -> unit needs { native } {
+    let dx = scaled(coordinate(x)-coordinate(u));
+    let dy = scaled(coordinate(y)-coordinate(v));
+    let extent = larger(magnitude(dx),magnitude(dy));
+    let count = larger(1,sat_add(extent,999999)/1000000);
+    spend(count,true);
+    let size = scaled(coordinate(stroke));
+    let start_x = scaled(coordinate(u)-metric(ORIGIN_X))-size/2;
+    let start_y = scaled(coordinate(v)-metric(ORIGIN_Y))-size/2;
+    let steps = step_index(count);
+    if size > 0 {
+        let end_x = start_x+dx;
+        let end_y = start_y+dy;
+        let width = viewport_edge(cell(COLUMNS));
+        let height = viewport_edge(cell(ROWS));
+        let hidden = (start_x >= width && end_x >= width) || (start_y >= height && end_y >= height) ||
+            (start_x+size <= 0 && end_x+size <= 0) || (start_y+size <= 0 && end_y+size <= 0);
+        if !hidden {
+            let first = larger(outside(start_x,size,width),outside(start_y,size,height));
+            let tail = larger(outside(end_x,size,width),outside(end_y,size,height));
+            let visible = sat_sub(sat_add(count,1),sat_add(first,tail));
+            if steps >= 1 {
+                let sx = stride(dx,steps);
+                let sy = stride(dy,steps);
+                let rx = dx%steps;
+                let ry = dy%steps;
+                for p in range(visible) {
+                    let i = step_index(wrap_add(first,p));
+                    let left = start_x+step_at(sx,rx,i,steps);
+                    let top = start_y+step_at(sy,ry,i,steps);
+                    paint(left,top,left+size,top+size)
+                }
+            }
+        }
+    }
+}

@@ -63,6 +63,11 @@ test('resume restores ARM64 registers and wakes nested Task.value and async let 
   const value=0x8fffffffffffff31n
   assert.equal(guest.resume(first,{0:value,1:7,20:11}),true)
   assert.equal(guest.resume(first),false)
+  // The explicit register overrides belong to the first waiter alone.
+  for(const waiter of [parent,caller,sibling]) {
+    assert.notEqual(guest.word(waiter.frame+16),value)
+    assert.equal(guest.ptr(waiter.frame+32),0)
+  }
   assert.equal(guest.word(first.frame+16),value)
   assert.equal(guest.ptr(first.frame+24),7)
   assert.equal(guest.ptr(first.frame+32),11)
@@ -193,6 +198,18 @@ for(const granted of [true,false])test('notification decision '+granted+' resolv
   assert.equal(guest.continuations.size,0)
 })
 
+test('saved permission decisions resume an asynchronous checked continuation without prompting',t=>{
+  for(const granted of [true,false]) {
+    const guest=fixture(t,{permissions:{notifications:granted?'granted':'denied'},permission:()=>assert.fail('Unexpected prompt')})
+    const {waiter,result}=checked(guest,true)
+    guest.advance()
+    assert.equal(guest.byte(result),+granted)
+    assert.equal(waiter.task.status,'complete')
+    assert.equal(guest.permissionRequests.length,0)
+    assert.equal(guest.continuations.size,0)
+  }
+})
+
 const demo=process.env.WEB_SIM_TEST_DEMO_IPA
 test('a local demo IPA handles both delayed notification responses offline',{skip:!demo},async()=>{
   const bytes=await readFile(demo),{app,binary}=await unpackIPA(bytes)
@@ -211,10 +228,12 @@ test('a local demo IPA handles both delayed notification responses offline',{ski
       const output=guest.continuations.get(waiting.frame).out
       assert.ok(guest.permissionResult('notifications',granted)>0)
       assert.equal(guest.byte(output),+granted)
+      // The application may immediately ask for an asynchronous settings
+      // snapshot. Drain that block in the same turn as the worker does.
+      guest.advance()
       assert.equal(waiting.task.status,'complete')
       assert.ok(!guest.waiters.includes(waiting))
       assert.ok(!guest.continuations.has(waiting.frame))
-      guest.advance()
       assert.ok(guest.tree.some(page=>page.elements.length))
     } finally {guest.close()}
   }

@@ -10,7 +10,11 @@ import { devices, metrics } from '../runtime/devices.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
 import { unpackIPA, digest } from '../runtime/ios/package.mjs'
 import { Views } from '../runtime/ios/views.mjs'
-import { iosUIKit } from '../web/ios-uikit.ts'
+import { buildSync } from 'esbuild'
+import { runInNewContext } from 'node:vm'
+
+const bundle=buildSync({entryPoints:['web/ios-uikit.ts'],bundle:true,format:'iife',globalName:'ui',write:false})
+const {iosUIKit}=runInNewContext(bundle.outputFiles[0].text+';ui')
 
 // Exercise the same positioning, hit registration and callbacks as the browser,
 // substituting only the canvas drawing primitives.
@@ -143,6 +147,20 @@ test('an unmodified UIKit IPA runs its ARM64 launch, layout, preferences and tar
     assert.equal(value(guest),'2')
     assert.equal(guest.prefs.get('total'),2)
     assert.throws(()=>guest.activate(99),/no longer visible/)
+
+    // Tally sets these UIColor objects once in viewDidLoad. A trait change
+    // must update the existing views, preserving state and app-defined jade.
+    for(const dark of [true,false,true,false]) {
+      guest.options.dark=dark
+      guest.begin()
+      guest.refresh()
+      assert.equal(guest.tree[0].background,dark?'#000000':'#ffffff')
+      assert.equal(element(guest,'count').color,dark?'#ffffff':'#000000')
+      assert.equal(element(guest,'reset').color,dark?'#ababaf':'#68686e')
+      assert.equal(guest.tree[0].elements.find(n=>n.style==='Prominent').background,'rgba(5,117,89,1)')
+      assert.equal(value(guest),'2')
+      assert.equal(guest.prefs.get('total'),2)
+    }
 
     let displays=0
     for(const device of devices.filter(d=>d.os==='ios')) {

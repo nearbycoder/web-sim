@@ -1,265 +1,174 @@
 import { GuestCookies } from '../runtime/guest-cookies.mjs'
 import { Views } from '../runtime/ios/views.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
-import { methods } from '../runtime/http-protocol.mjs'
-import { IOSState, savedFields, workerIssue } from './ios-state.mjs'
-import { openAppStorage } from './storage.mjs'
+import { network as protocol } from '../runtime/http-protocol.mjs'
+import { IOSState, savedFields, workerIssue, workerPolicy } from './ios-state.mjs'
+import { openAppStorage, schedule } from './storage.mjs'
 import { createTransport } from './transport.mjs'
 
 // Each guest gets a worker and an app-scoped store. Guest code can only
 // request platform services through the framework adapters.
 importScripts('/ui/unicorn_aarch64.js')
-const provider=MUnicorn()
-const core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
-const clock=()=>performance.now()
-const network=Symbol('network reply')
-const wake=Symbol('short delay')
-const timers=new Map()
-let runtime,settings,bytes,elapsed,start,store,transport,state
-let hasFrame=false,sequence=0,lastTree,lastPage,lastCount
-const pending=[],prompts=new Set()
+const provider=MUnicorn(),core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
+const clock=()=>performance.now(),network=Symbol('network reply'),wake=Symbol('short delay'),channel=Symbol('guest worker')
+const timers=new Map(),pending=[],viewIds=new Map(),prompts=new Map()
+let runtime,settings,bytes,elapsed,start,store,transport,state,lastTree,lastPage,active,waiter,candidate,targetId=0,priorCmd
 
-// Keep guest strings, request URLs, callback values and notification contents
-// out of diagnostics. Framework events carry counts and static names only.
+// The event is available only while the synchronous guest is executing.
+// Oil sequences the framework calls, including refreshes and resumptions.
+const policy=workerPolicy({
+  guest:()=>runtime,shutdown,publish,matchingFields,armDelays,hasAlert:()=>!!runtime.alert,
+  startupTime:()=>{elapsed=Math.round((clock()-start)*10)/10},replaceEpoch:()=>{settings.epoch=active.epoch},
+  start(){settings=active.options;settings.permissions??={};policy.init_theme(!!settings.dark);bytes=new Uint8Array(active.program);events()},
+  activate:()=>runtime.activate(active.id),pullRefresh:()=>runtime.pullRefresh(active.id),
+  edit:()=>edit(active),useCandidate:()=>{targetId=candidate},fallbackSubmit:()=>{targetId=0},
+  applyInput(){priorCmd=runtime.actions.get(targetId);if(!priorCmd?.input)return false;runtime.input(targetId,active.text);targetId=active.id;return true},
+  applySubmit(){
+    const fresh=targetId&&runtime.actions.get(targetId),cmd=fresh?.input&&fresh.submit?fresh:priorCmd
+    if(cmd?.submit){runtime.begin();runtime.closeMenu?.();runtime.call(cmd.submit,{20:cmd.submitContext||0,21:0});runtime.advance()}
+  },
+  sameSheet:(i,front)=>runtime.tree[i].sheet===runtime.tree[front].sheet,
+  hasControls:()=>runtime.tree.some(view=>view.elements.length),
+  network:()=>resume('network'),authentication:()=>resume('authentication'),
+  retireReply:()=>runtime.waiters.splice(runtime.waiters.indexOf(waiter),1),complete:()=>waiter.complete(active.reply),
+  resumeNetwork:()=>runtime.resume(waiter,runtime.responseArgs(active.reply)),
+  resumeAuthentication:()=>runtime.resume(waiter,runtime.authResponse(waiter,active)),
+  notification:()=>runtime.notificationResult(active.id,active.delivered),picker:()=>runtime.pickerResult(active.id,active.files),
+  wake:()=>timers.delete(active.waiter)&&runtime.resume(active.waiter),
+  appearance(){
+    if(active.permissions)runtime.options.permissions=settings.permissions=active.permissions
+    if(!policy.set_theme(active.dark!==undefined,!!active.dark))return false
+    runtime.options.dark=settings.dark=active.dark;return true
+  },
+  display(){runtime.options.display=settings.display=active.display;runtime.options.tablet=settings.tablet=active.display.pad},
+  permission(){prompts.delete(active.permission);runtime.permissionResult(active.permission,!!active.granted);settings.permissions=runtime.options.permissions},
+})
+
+function publicValue(key,value) {
+  if(typeof value==='number'||typeof value==='boolean')return value
+  if(typeof value!=='string'||key.length>16)return
+  const n=policy.inspectField(key,value);if(n)return value.slice(0,n-1)
+}
 function emit({kind,...fields}) {
-  if(pending.length>=96)return
-  if(kind==='view.body'&&pending.some(e=>e.kind===kind&&e.type===fields.type))return
+  const view=kind==='view.body'?(viewIds.get(fields.type)??viewIds.size+1):0
+  if(!policy.record_event(view))return
+  if(view)viewIds.set(fields.type,view)
   const event={kind}
-  for(const [key,value] of Object.entries(fields)) {
-    if(typeof value==='number'||typeof value==='boolean')event[key]=value
-    else if(key==='method'&&methods.has(value))event.method=value
-    else if(['type','handler','framework','permission','transport'].includes(key)&&typeof value==='string'&&
-        !/[?&=/:@]/.test(value))event[key]=value.slice(0,120)
-    else if(['address','init','body','content','callback','result'].includes(key)&&/^0x[\da-f]+$/i.test(value))event[key]=value
-  }
+  for(const [k,v] of Object.entries(fields)){const visible=publicValue(k,v);if(visible!==undefined)event[k]=visible}
   pending.push(event)
 }
+const events=()=>{policy.clear_events();viewIds.clear();return pending.splice(0)}
+const windowName=({id})=>policy.inspect(4,String(id||''))?id:'main'
 async function openStore() {
-  try {
-    return await openAppStorage(settings.profile,settings.app)
-  } catch {
-    // A browser may disable IndexedDB. Keep the session independent in memory.
-    emit({kind:'storage.unavailable',persistent:false})
-    let state={}
-    return {
-      load:async names=>Object.fromEntries((names??savedFields).map(name=>[name,structuredClone(state[name]??[])])),
-      save:async patch=>Object.assign(state,structuredClone(patch)),
-      clear:async()=>{state={}},
-    }
+  try { return await openAppStorage(settings.profile,settings.app) }
+  catch {
+    emit({kind:'storage.unavailable',persistent:false});let mem={}
+    return {load:async names=>Object.fromEntries((names??savedFields).map(n=>[n,structuredClone(mem[n]??[])])),
+      save:async patch=>Object.assign(mem,structuredClone(patch)),clear:async()=>{mem={}}}
   }
 }
 
-async function snapshot(phase,background=false) {
-  if(!runtime.alert&&!runtime.tree.some(view=>view.elements.length))throw new Error('The app produced no supported iOS controls.')
-  if(phase==='running')armDelays()
-  await state.flush()
-  // A timer may only wake another suspended task. Avoid cloning an unchanged
-  // tree, losing a held finger and painting a full-resolution frame in that case.
-  if(background&&lastTree===runtime.tree&&lastPage===runtime.tree.at(-1)&&
-    !runtime.menu&&!runtime.alert&&!runtime.picker&&lastCount===runtime.tree.length&&
-    !pending.some(e=>e.kind==='view.body')) {
-    if(pending.length)postMessage({type:'events',events:pending.splice(0)})
-    return
-  }
-  lastTree=runtime.tree
-  lastPage=runtime.tree.at(-1)
-  lastCount=runtime.tree.length
+function publish(phase,background) {
+  const page=runtime.tree.at(-1),canGoBack=!!runtime.canGoBack
+  const out=policy.publish(background,lastTree===runtime.tree,lastPage===page,runtime.tree.length,
+    !!(runtime.menu||runtime.alert||runtime.picker),canGoBack)
+  if(!out)return
+  if(out==='events')return postMessage({type:'events',events:events()})
+  lastTree=runtime.tree;lastPage=page
   const diagnostics={...runtime.stats(),oil:{...runtime.oil.operations},ms:Math.round((clock()-start)*10)/10,
     startupMs:elapsed,phase,views:[...new Set(runtime.tree.map(v=>v.type))],
-    windows:runtime.windows.map(w=>/^[\w.-]{1,80}$/.test(w.id||'')?w.id:'main'),
-    guest:runtime.app?.type,services:runtime.objcCalls.size}
+    windows:runtime.windows.map(windowName),guest:runtime.app?.type,services:runtime.objcCalls.size}
   postMessage({type:'frame',tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
-    canGoBack:!!runtime.canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,events:pending.splice(0)})
-  hasFrame=true
+    canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,events:events()})
+  policy.frame_sent()
 }
-
-// Debounced controls sleep briefly. Longer waits belong to background jobs
-// and live feeds. Leave those suspended, even after another frame arrives.
 function armDelays() {
-  if(timers.size) {
-    const live=new Set(runtime.waiters)
-    for(const [waiter,timer] of timers)if(!live.has(waiter)) {
-      if(timer!==null)clearTimeout(timer)
-      timers.delete(waiter)
-    }
-  }
-  for(const waiter of runtime.waiters) {
-    if(!['sleep','dispatch'].includes(waiter.reason)||timers.has(waiter))continue
-    const ms=Math.ceil(waiter.until-clock())
-    if(!Number.isFinite(ms)||ms>(waiter.reason==='dispatch'?0x7fffffff:1500)) {
-      timers.set(waiter,null)
-      continue
-    }
-    const timer=setTimeout(()=>{
-      if(timers.has(waiter))enqueue({type:wake,waiter})
-    },Math.max(0,ms))
-    timers.set(waiter,timer)
+  if(timers.size){const live=new Set(runtime.waiters);for(const [w,t] of timers)if(!live.has(w)){if(t!==null)clearTimeout(t);timers.delete(w)}}
+  const epoch=policy.launch_id()
+  for(const w of runtime.waiters) {
+    if(timers.has(w))continue
+    const delay=Math.ceil(w.until-clock()),ms=policy.delay_ms(w.reason||'',Number.isSafeInteger(delay)?delay:Number.MAX_SAFE_INTEGER)
+    if(ms!==-2)timers.set(w,ms<0?null:setTimeout(()=>{if(timers.has(w))enqueue({type:wake,waiter:w,epoch})},ms))
   }
 }
-
 function request(input) {
-  const sender=transport,id=++sequence
-  // Do not hold the guest queue open while an HTTP request is in flight.
-  // A reply from a previous launch can never resume a new guest.
-  const deliver=reply=>{
-    if(sender===transport)return enqueue({type:network,id,reply})
-  }
+  const sender=transport,id=policy.request_id(),epoch=policy.launch_id()
+  const deliver=reply=>{if(policy.current(epoch))return enqueue({type:network,id,reply,epoch})}
   sender(input.stream?{...input,onPart:deliver}:input).then(deliver,()=>deliver({error:-1009}))
   return {pending:id}
 }
 function openURL(value) {
   if(!URL.canParse(value))return
   const url=new URL(value)
-  if((url.protocol==='https:'||url.protocol==='http:')&&!url.username&&!url.password)
-    postMessage({type:'external',url:url.href})
+  if(protocol.valid_target(url.protocol,!!(url.username||url.password)))postMessage({type:'external',url:url.href})
 }
-function authenticate({url,callback,ephemeral}) {
-  const id=++sequence
-  postMessage({type:'authentication',id,url:url.href,callback,ephemeral})
-  return {pending:id}
-}
+const authenticate=({url,callback,ephemeral})=>{const id=policy.request_id();postMessage({type:'authentication',id,url:url.href,callback,ephemeral});return {pending:id}}
 function permission(name) {
-  if(prompts.has(name))return
-  prompts.add(name)
-  postMessage({type:'permission',permission:name})
+  const token=policy.ask(prompts.get(name)??0)
+  if(token){prompts.set(name,token);postMessage({type:'permission',permission:name,epoch:settings.epoch,token})}
 }
+const postNotification=({title,body,data,badge,identifier},reply)=>{const id=policy.request_id();postMessage({type:'notification',id,epoch:settings.epoch,title,body,data,badge,identifier,reply});return {pending:id}}
+const cancelNotification=identifiers=>postMessage({type:'cancelNotification',id:policy.request_id(),epoch:settings.epoch,identifiers})
 function shutdown() {
-  lastPage=lastTree=undefined
-  for(const timer of timers.values())if(timer!==null)clearTimeout(timer)
-  timers.clear()
-  const old=transport
-  transport=undefined
-  old?.close()
-  runtime?.close()
-  state=runtime=undefined
-  prompts.clear()
+  policy.shutdown();lastPage=lastTree=undefined
+  for(const t of timers.values())if(t!==null)clearTimeout(t)
+  timers.clear();const old=transport;transport=undefined;old?.close();runtime?.close();state=runtime=undefined;prompts.clear()
 }
-
-async function launch(quiet=false) {
-  shutdown()
+async function install() {
   elapsed=0
   const [uc,oil,storage]=await Promise.all([provider,core,store.load(savedFields)])
-  const cookieStore=new GuestCookies(storage.cookies)
-  const sender=createTransport({profile:settings.profile,app:settings.app,store,cookieStore,
-    log:(kind,details)=>{if(sender===transport)emit({kind,...details})}})
-  transport=sender
-  runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,authenticate,permission,openURL,timeout:9000})
-  state=new IOSState(runtime,store,emit)
-  runtime.launch(settings.bundle)
-  if(!quiet)await snapshot('initial')
-  runtime.advance()
-  elapsed=Math.round((clock()-start)*10)/10
-  await snapshot('running')
+  const cookieStore=new GuestCookies(storage.cookies),epoch=policy.launch_id()
+  transport=createTransport({profile:settings.profile,app:settings.app,store,cookieStore,
+    log:(kind,details)=>{if(policy.current(epoch))emit({kind,...details})}})
+  runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,authenticate,permission,
+    post:postNotification,cancelNotification,openURL,timeout:9000})
+  state=new IOSState(runtime,store,emit,policy);runtime.launch(settings.bundle)
 }
-
-function resume(data) {
-  const reason=data.type===network?'network':'authentication'
-  const waiter=runtime.waiters.find(w=>w.reason===reason&&w.request===data.id)
-  if(!waiter)return false
-  runtime.begin()
-  if(waiter.complete) {
-    if(!data.reply?.partial)runtime.waiters.splice(runtime.waiters.indexOf(waiter),1)
-    waiter.complete(data.reply)
-    runtime.resumeReady()
-  } else {
-    const registers=reason==='network'?runtime.responseArgs(data.reply):runtime.authResponse(waiter,data)
-    if(!runtime.resume(waiter,registers))return false
+const tasks={install,open:async()=>{store=await openStore()},clear:()=>store.clear(),flush:()=>state.flush()}
+async function run(step){while(step){if(!Object.hasOwn(tasks,step))throw new Error(step);await tasks[step]();step=policy.finish_work()}}
+function resume(reason) {
+  waiter=runtime.waiters.find(w=>w.reason===reason&&w.request===active.id)
+  return policy.complete_reply(reason==='network',waiter,waiter?.complete,active.reply?.partial)
+}
+function matchingFields(page,alert) {
+  const {kind,placeholder,identifier,id}=active;let count=0
+  for(const f of alert?runtime.alert.elements:runtime.tree[page].elements) {
+    if(f.kind!==kind||f.text!==placeholder||identifier&&f.identifier!==identifier)continue
+    if(f.action===id)return 3
+    candidate=f.action;if(count<2)count++
   }
-  runtime.advance()
-  return true
+  return count
 }
-
-function edit({id,kind,placeholder,identifier,text}) {
-  // SwiftUI rebuilds actions after each edit. A second keystroke may already
-  // be queued against the previous list. Rebind only an unambiguous search
-  // control or a uniquely identified plain-text field, never a password.
-  if(kind) {
-    const sheet=runtime.tree.at(-1)?.sheet
-    const visible=runtime.alert?.elements??runtime.tree.filter(v=>v.sheet===sheet).flatMap(v=>v.elements)
-    const fields=visible.filter(e=>e.kind===kind&&e.text===placeholder&&(!identifier||e.identifier===identifier))
-    if(!fields.some(e=>e.action===id)) {
-      if(fields.length!==1||!(kind==='search'||(kind==='field'&&identifier)))return
-      id=fields[0].action
-    }
-  }
-  if(runtime.actions.get(id)?.input)runtime.input(id,text)
+function edit({id,kind,identifier,submit}) {
+  if(kind&&(typeof kind!=='string'||kind.length>32))return
+  targetId=id;priorCmd=undefined
+  policy.run_edit(!!kind,kind||'',!!identifier,!!runtime.alert?.elements,runtime.tree.length,!!submit)
 }
-
-async function handle(data) {
-  start=clock()
+function messageMeta(data) {
+  const internal=data?.type===network?1:data?.type===wake?2:0
+  const kind=!internal&&typeof data?.type==='string'&&data.type.length<=32?data.type:''
+  const fieldKey=kind==='input'&&typeof data.kind==='string'&&data.kind.length<=32
+    ?data.kind+'/'+(typeof data.identifier==='string'?data.identifier.slice(0,64):''):''
+  return {internal,kind,fieldKey,id:Number.isSafeInteger(data?.id)&&data.id>=0?data.id:0,submit:!!data?.submit}
+}
+async function handle(data,ticket,meta,seq) {
+  start=clock();active=data
   try {
-    if(data.type==='start') {
-      shutdown()
-      settings=data.options
-      settings.permissions??={}
-      bytes=new Uint8Array(data.program)
-      hasFrame=false
-      pending.length=0
-      store=await openStore()
-      return await launch()
-    }
-    if(!runtime)return
-    switch(data.type) {
-      case 'restart':return await launch()
-      case 'clear':
-        shutdown()
-        await store.clear()
-        return await launch()
-      case 'configuration':
-        if(data.permissions)runtime.options.permissions=settings.permissions=data.permissions
-        if(data.dark===undefined||data.dark===settings.dark)break
-        runtime.options.dark=settings.dark=data.dark
-        runtime.begin()
-        runtime.refresh()
-        runtime.advance()
-        break
-      case 'resize':
-        runtime.options.display=settings.display=data.display
-        runtime.options.tablet=settings.tablet=data.display.pad
-        runtime.begin()
-        runtime.refresh()
-        runtime.advance()
-        break
-      case 'action':runtime.activate(data.id);break
-      case 'input':edit(data);break
-      case 'back':runtime.back();break
-      case 'refresh':runtime.pullRefresh();break
-      case 'permission':
-        if(!prompts.delete(data.permission))break
-        runtime.permissionResult(data.permission,!!data.granted)
-        settings.permissions=runtime.options.permissions
-        runtime.advance()
-        break
-      case 'picker':
-        if(runtime.pickerResult(data.id,data.files))runtime.advance()
-        break
-      case 'authentication':resume(data);break
-      case network:
-        if(!resume(data))return
-        break
-      case wake:
-        if(!timers.delete(data.waiter)||!runtime.resume(data.waiter))return
-        runtime.advance()
-        break
-      default:return
-    }
-    await snapshot('running',data.type===wake)
+    let step
+    try { step=policy.enter_message(meta.kind,meta.internal,meta.internal?data.epoch:ticket,!!runtime,
+      prompts.get(data?.permission)??0,seq,meta.id,meta.fieldKey,meta.submit) }
+    finally { active=waiter=candidate=priorCmd=undefined;targetId=0 }
+    await run(step)
   } catch(error) {
-    const issue=workerIssue(error)
-    const recoverable=hasFrame&&issue.category!=='storage'&&data.type!=='start'&&data.type!=='clear'
-    postMessage({type:'error',...issue,call:runtime?.trace.at(-1),stats:runtime?.stats(),
-      events:pending.splice(0),recoverable})
-    // Resume from the last saved state after a failed guest callback.
-    if(recoverable) {
-      try {await launch(true)}
-      catch(e){shutdown();postMessage({type:'error',...workerIssue(e),recoverable:false})}
-    } else shutdown()
+    const issue=workerIssue(error,policy),recoverable=policy.recoverable(issue.category,meta.kind)
+    postMessage({type:'error',...issue,call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable})
+    if(recoverable){try{await run(policy.begin_work('recover'))}catch(e){shutdown();postMessage({type:'error',...workerIssue(e,policy),recoverable:false})}}
+    else shutdown()
   }
 }
-
-let queue=Promise.resolve()
 function enqueue(data) {
-  queue=queue.then(()=>handle(data))
-  return queue
+  const ticket=data?.token??prompts.get(data?.permission)??0,meta=messageMeta(data)
+  const seq=policy.queue_push(meta.kind,meta.internal,meta.id,meta.fieldKey,meta.submit)
+  return schedule(channel,()=>handle(data,ticket,meta,seq))
 }
 globalThis.onmessage=({data})=>enqueue(data)

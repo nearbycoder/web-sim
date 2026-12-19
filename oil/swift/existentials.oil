@@ -1,0 +1,161 @@
+// Swift.Any stores three inline words and one metadata pointer. Keep the
+// payload and its dynamic type together through a single guest transfer.
+const ANY_WORDS:u64 = 388;
+extern fn is_date(item:u64) -> bool needs {native};
+extern fn is_number(item:u64) -> bool needs {native};
+extern fn is_boolean(item:u64) -> bool needs {native};
+extern fn is_view(item:u64) -> bool needs {native};
+extern fn bool_ref(value:bool) -> u64 needs {native};
+extern fn date_bits(value:u64) -> u64 needs {native};
+extern fn date_from_bits(slot:u64) -> u64 needs {native};
+extern fn scalar_from_bits(slot:u64) -> u64 needs {native};
+extern fn signed_ref(value:i64) -> u64 needs {native};
+extern fn boxed_object(name:bytes) -> u64 needs {native};
+extern fn object_value(address:u64) -> u64 needs {native};
+extern fn pair_at(slot:u64,value:u64) -> unit needs {native};
+extern fn data_at(p:u64) -> u64 needs {native};
+extern fn nested_collection(p:u64,type:u64) -> u64 needs {native};
+extern fn element_code(type:u64) -> u64 needs {native};
+extern fn null_object() -> u64 needs {native};
+extern fn set_property(target:u64,key:u64,value:u64) -> unit needs {native};
+extern fn read_member(p:u64) -> u64 needs {native};
+extern fn encoded_member(p:u64,meta:u64,witness:u64) -> u64 needs {native};
+
+private fn write_any(p:u64,word:u64,meta:u64) -> unit needs {native} {
+    data_save(ANY_WORDS,word);
+    data_save(ANY_WORDS+1,0);
+    data_save(ANY_WORDS+2,0);
+    data_save(ANY_WORDS+3,meta);
+    write_buffer(p,ANY_WORDS*8,32)
+}
+
+export fn bridge_any(p:u64) -> unit needs {native} {
+    let value=call_field("value");
+    if is_date(value) {
+        let seconds=f64_div_bits(date_bits(value),f64_from_i32_bits(1000));
+        write_any(p,f64_sub_bits(seconds,f64_from_i32_bits(978307200)),builtin_type("Date"))
+    } else { if is_string(value) {
+        let meta=builtin_type("SS");
+        pair_at(ANY_WORDS,value);
+        data_save(ANY_WORDS+2,0);
+        data_save(ANY_WORDS+3,meta);
+        write_buffer(p,ANY_WORDS*8,32)
+    } else { if is_boolean(value) { write_any(p,boolean(truthy(value)),builtin_type("Sb")) }
+    else { if is_integer(value) { write_any(p,as_number(value),builtin_type("Si")) }
+    else {
+        let name=if value==0 { "NSNull" } else { if is_array(value) { "NSArray" }
+            else { if is_number(value) { "NSNumber" } else { "NSDictionary" } } };
+        let obj=boxed_object(name);
+        write_any(p,obj,load_pointer(obj))
+    } } } }
+}
+
+private fn read_scalar(p:u64,kind:u64) -> u64 needs {native} {
+    let word=load_word(p);
+    let bits=if kind==6 {
+        f64_mul_bits(f64_add_bits(word,f64_from_i32_bits(978307200)),f64_from_i32_bits(1000))
+    } else { word };
+    data_save(ANY_WORDS,bits);
+    let value=if kind==2 { signed_ref(cell_i64(ANY_WORDS)) }
+        else { if kind==6 { date_from_bits(ANY_WORDS) } else { scalar_from_bits(ANY_WORDS) } };
+    data_save(ANY_WORDS,0);
+    value
+}
+
+fn element_value(p:u64,kind:u64,type:u64) -> u64 needs {native} {
+    if kind==1 { string_at(p) }
+    else { if kind==3 { bool_ref(load_byte(p)!=0) }
+    else { if kind==5 { numeric_ref(load_byte(p)) }
+    else { if kind==2 || kind==4 || kind==6 { read_scalar(p,kind) }
+    else { if kind==7 { data_at(p) }
+    else { if kind==8 { nested_collection(load_pointer(p),type) }
+    else { object_value(load_pointer(p)) } } } } } }
+}
+
+export fn read_element(p:u64,kind:u64) -> u64 needs {native} {
+    element_value(p,kind,call_field("type"))
+}
+export fn read_any(p:u64,meta:u64) -> u64 needs {native} {
+    let entry=by_address("typesByAddress",meta);
+    let type=if truth(entry,"key") { get_ref(entry,"key") } else { describe_ref(meta) };
+    let kind=if present(entry,"elementKind") { number(entry,"elementKind") } else {
+        let code=element_code(type);
+        if entry!=0 { set_number(entry,"elementKind",code) };
+        code
+    };
+    element_value(p,kind,type)
+}
+
+private fn item_value(p:u64) -> u64 needs {native} {
+    let context=call_state();
+    if truth(context,"read") { read_member(p) }
+    else { if present(context,"encoderMeta") { encoded_member(p,number(context,"encoderMeta"),number(context,"encoderTable")) }
+    else {
+        let kind=number(context,"kind");
+        if kind==9 { read_any(p,load_pointer(sat_add(p,24))) }
+        else { element_value(p,kind,get_ref(context,"member")) }
+    } }
+}
+fn object_element(p:u64) -> unit needs {native} {
+    let mark=scope_mark();
+    append(call_field("output"),item_value(p));
+    scope_release(mark)
+}
+fn mapped_item(key:u64,p:u64) -> unit needs {native} {
+    let mark=scope_mark();
+    let type=call_field("keyType");
+    let name=if text_matches(type,"AnyHashable") { read_any(key,load_pointer(sat_add(key,24))) }
+        else { if text_matches(type,"SS") { string_at(key) } else { object_value(load_pointer(key)) } };
+    if is_string(name) { set_property(call_field("output"),name,item_value(p)) };
+    scope_release(mark)
+}
+
+private fn member_type(type:u64,start:u64) -> u64 needs {native} {
+    if start==1 { text("SS") } else { substring(type,start,sat_sub(ref_length(type),1)) }
+}
+
+private fn fill_dictionary(p:u64,width:u64,key:bytes) -> unit needs {native} {
+    set_text(call_state(),"keyType",key);
+    if !visit_dictionary(p,key_stride(key),width) { coding_fault("Bad dictionary storage") }
+}
+
+export fn read_dictionary(p:u64,width:u64,key:bytes) -> u64 needs {native} {
+    let result=null_object();
+    set_ref(call_state(),"output",result);
+    fill_dictionary(p,width,key);
+    result
+}
+
+export fn read_collection(p:u64,spelling:bytes) -> u64 needs {native} {
+    let array=starts(spelling,"Say");
+    let prefix=if array { 3 } else { dictionary_prefix(spelling) };
+    let member=member_type(call_field("type"),if prefix==0 { 5 } else { prefix });
+    let kind=element_code(member);
+    let context=call_state();
+    let result=if array { new_array() } else { null_object() };
+    set_ref(context,"output",result);
+    set_ref(context,"member",member);
+    set_number(context,"kind",kind);
+    if array { visit_array(p,kind) } else {
+        fill_dictionary(p,element_stride(kind),dictionary_key(spelling))
+    };
+    result
+}
+
+export fn bridge_dictionary(member:bytes,key:bytes) -> u64 needs {native} {
+    let value=call_field("value");
+    let prefix=dictionary_prefix(member);
+    if !is_object(value) || is_array(value) || is_view(value)
+        || (!equal(member,"SS") && !equal(member,"yp") && prefix==0) { 0 } else {
+        let entries=object_entries(value);
+        let context=call_state();
+        set_ref(context,"entries",entries);
+        if prefix!=0 {
+            set_ref(context,"nested",member_type(get_ref(context,"member"),prefix));
+            set_text(context,"nestedKey",dictionary_key(member))
+        };
+        let erased=equal(key,"AnyHashable");
+        bridge_entries(coder_symbol("_$ss18_DictionaryStorageCN"),ref_length(entries),key,member,
+            if erased { builtin_type("SS") } else { 0 },if erased { coder_symbol("_$sSSSHsWP") } else { 0 })
+    }
+}

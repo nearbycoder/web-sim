@@ -1,0 +1,205 @@
+// Point is the position of the decimal point, biased by POINT. Decimal
+// digits are normalized, with no trailing zeroes or implicit leading zero.
+const POINT:u64 = 4096;
+const DIGITS:u64 = 8192;
+const LOW:u64 = 9216;
+const HIGH:u64 = 10240;
+const ROUNDED:u64 = 11264;
+const OUTPUT:u64 = 262144;
+const OUT:u64 = 8;
+record Decimal(start:u64,size:u64,point:u64);
+record Binary(mantissa:u64,exponent:u64,narrow_low:bool);
+
+fn emit(c:u64) -> unit needs {native} {
+    let dest=cell(OUT);
+    store(dest,c);
+    save(OUT,sat_add(dest,1))
+}
+fn emit_literal(s:bytes) -> unit needs {native} {
+    for i in range(len(s)) { emit(byte_or(s,i,0)) }
+}
+fn emit_number(n:u64,base:u64[2..=16],uppercase:bool,minimum:u64) -> unit needs {native} {
+    save(9,n);
+    save(10,0);
+    while cell(9)>0 || cell(10)==0 {
+        let digit=cell(9)%base;
+        let code=if digit<10 { digit+48 } else { digit+(if uppercase { 55 } else { 87 }) };
+        store(sat_add(12544,cell(10)),code);
+        save(9,cell(9)/base);
+        save(10,sat_add(cell(10),1))
+    };
+    let length=cell(10);
+    for i in range(sat_sub(minimum,length)) { emit(48) };
+    for i in range(length) { emit(packed_get(sat_sub(sat_add(12543,length),i))) }
+}
+fn normalize(start:u64,n:u64,point:u64) -> Decimal needs {native} {
+    save(11,n);
+    while cell(11)>0 && packed_get(sat_sub(sat_add(start,cell(11)),1))==0 {
+        save(11,sat_sub(cell(11),1))
+    };
+    if cell(11)==0 { Decimal(start,0,POINT+1) } else { Decimal(start,cell(11),point) }
+}
+fn decimal_digit(d:Decimal,i:u64) -> u64 needs {native} {
+    if i>=d.size { 0 } else { packed_get(sat_add(d.start,i)) }
+}
+
+// Binary exponent is biased by 2048. Multiplying by 5^k and moving
+// the point k places to the left expresses negative powers of two exactly.
+fn decimal(dest:u64,mantissa:u64,exponent:u64) -> Decimal needs {native} {
+    if mantissa==0 { Decimal(dest,0,POINT+1) } else {
+        let fractional=sat_sub(2048,exponent);
+        init_natural(NUM,mantissa);
+        if fractional!=0 { scale_natural(NUM,5,fractional) }
+        else { scale_natural(NUM,2,sat_sub(exponent,2048)) };
+        let length=wrap_mul(cell(NUM),9);
+        for i in range(cell(NUM)) {
+            let offset=sat_sub(sat_add(dest,length),wrap_add(1,wrap_mul(i,9)));
+            let remaining=fold j in range(9) with digits=limb(NUM,i) {
+                store(sat_sub(offset,j),digits%10);
+                digits/10
+            };
+        };
+        save(11,dest);
+        while packed_get(cell(11))==0 { save(11,sat_add(cell(11),1)) };
+        let n=sat_sub(sat_add(dest,length),cell(11));
+        normalize(cell(11),n,sat_sub(sat_add(POINT,n),fractional))
+    }
+}
+fn prefix(d:Decimal,n:u64) -> Decimal needs {native} {
+    normalize(d.start,smaller(n,d.size),d.point)
+}
+fn increment(d:Decimal,n:u64) -> Decimal needs {native} {
+    let copied=packed_copy(ROUNDED,d.start,n);
+    save(11,n);
+    while cell(11)>0 && packed_get(sat_add(ROUNDED-1,cell(11)))==9 {
+        save(11,sat_sub(cell(11),1))
+    };
+    if cell(11)==0 {
+        store(ROUNDED,1);
+        Decimal(ROUNDED,1,sat_add(d.point,1))
+    } else {
+        let pos=sat_add(ROUNDED-1,cell(11));
+        store(pos,packed_get(pos)+1);
+        Decimal(ROUNDED,cell(11),d.point)
+    }
+}
+fn round_half_up(d:Decimal,keep:u64) -> Decimal needs {native} {
+    if keep<POINT { Decimal(ROUNDED,0,POINT+1) } else {
+        let n=sat_sub(keep,POINT);
+        if decimal_digit(d,n)>=5 { increment(d,n) } else { prefix(d,n) }
+    }
+}
+fn less(a:Decimal,b:Decimal,tie:bool) -> bool needs {native} {
+    if a.point!=b.point { a.point<b.point } else {
+        let count=smaller(a.size,b.size);
+        fold i in range(count) with yes=if a.size==b.size { tie } else { a.size<b.size } {
+            let j=sat_sub(sat_sub(count,1),i);
+            let x=decimal_digit(a,j);
+            let y=decimal_digit(b,j);
+            if x==y { yes } else { x<y }
+        }
+    }
+}
+
+// A printed decimal must round back to the original double. Test the two
+// neighboring decimals at each precision against the exact half-ULPs. At
+// powers of two the predecessor is one binade closer (except at min normal).
+fn shortest(d:Decimal,b:Binary) -> Decimal needs {native} {
+    if d.size<2 { d } else {
+        let m=wrap_mul(b.mantissa,4);
+        let e=sat_sub(b.exponent,2);
+        let lower=decimal(LOW,sat_sub(m,if b.narrow_low { 1 } else { 2 }),e);
+        let upper=decimal(HIGH,sat_add(m,2),e);
+        let inclusive=(b.mantissa&1)==0;
+        let limit=smaller(d.size,18);
+        save(12,1);
+        save(13,0);
+        while cell(12)<limit {
+            let n=cell(12);
+            let down=prefix(d,n);
+            let up=increment(d,n);
+            let floor_ok=less(lower,down,inclusive);
+            let ceil_ok=less(up,upper,inclusive);
+            if floor_ok || ceil_ok {
+                let next=decimal_digit(d,n);
+                let above=next>5 || next==5 && (d.size>sat_add(n,1) || (decimal_digit(d,sat_sub(n,1))&1)!=0);
+                if !floor_ok || ceil_ok && above { save(13,1) };
+                break
+            };
+            save(12,sat_add(n,1))
+        };
+        if cell(13)==1 { increment(d,cell(12)) } else { prefix(d,cell(12)) }
+    }
+}
+fn emit_fixed(d:Decimal,places:u64) -> unit needs {native} {
+    let whole=sat_sub(d.point,POINT);
+    if whole==0 { emit(48) };
+    for i in range(whole) { emit(wrap_add(48,decimal_digit(d,i))) };
+    if places>0 {
+        emit(46);
+        for i in range(places) {
+            let index=sat_add(d.point,i);
+            if index<POINT { emit(48) } else { emit(wrap_add(48,decimal_digit(d,sat_sub(index,POINT)))) }
+        }
+    }
+}
+fn emit_exponential(d:Decimal,places:u64,uppercase:bool) -> unit needs {native} {
+    emit(wrap_add(48,decimal_digit(d,0)));
+    if places>0 {
+        emit(46);
+        for i in range(places) { emit(wrap_add(48,decimal_digit(d,sat_add(i,1)))) }
+    };
+    emit(if uppercase { 69 } else { 101 });
+    let negative=d.point<POINT+1;
+    emit(if negative { 45 } else { 43 });
+    let exponent=if negative { sat_sub(POINT+1,d.point) } else { sat_sub(d.point,POINT+1) };
+    emit_number(exponent,10,false,2)
+}
+fn float_parts(abs:u64,single:bool) -> Binary {
+    let unit=if single { 8388608 } else { BIT52 };
+    let exponent=abs/unit;
+    let fraction=abs%unit;
+    let mantissa=if exponent==0 { fraction } else { sat_add(fraction,unit) };
+    Binary(mantissa,sat_add(larger(1,exponent),if single { 1898 } else { 973 }),fraction==0 && exponent>1)
+}
+fn emit_float(abs:u64,single:bool,kind:u64,places:u64) -> unit needs {native} {
+    let infinity=if single { 2139095040 } else { INFINITY };
+    let uppercase=kind==69 || kind==70 || kind==71;
+    if abs>infinity { emit_literal(if uppercase { "NAN" } else { "nan" }) }
+    else { if abs==infinity { emit_literal(if uppercase { "INF" } else { "inf" }) }
+    else {
+        let b=float_parts(abs,single);
+        let d=decimal(DIGITS,b.mantissa,b.exponent);
+        if (kind|32)==101 {
+            emit_exponential(round_half_up(d,sat_add(POINT+1,places)),places,uppercase)
+        } else { if (kind|32)==103 {
+            let sig=larger(1,places);
+            let r=round_half_up(d,sat_add(POINT,sig));
+            if r.size==0 { emit(48) } else {
+                if r.point<POINT-3 || r.point>sat_add(POINT,sig) {
+                    emit_exponential(r,sat_sub(r.size,1),uppercase)
+                } else {
+                    emit_fixed(r,sat_sub(sat_add(POINT,r.size),r.point))
+                }
+            }
+        } else { if kind==0 || d.point>POINT+21 {
+            // A Float promotes to Double before the shortest spelling is
+            // chosen for a fixed conversion of magnitude at least 10^21.
+            let promoted=if single { Binary(wrap_mul(b.mantissa,536870912),sat_sub(b.exponent,29),b.narrow_low) } else { b };
+            let value=shortest(d,promoted);
+            if value.point>POINT+16 || value.point<POINT-3 {
+                emit_exponential(value,sat_sub(value.size,1),uppercase)
+            } else {
+                let fraction=sat_sub(sat_add(POINT,value.size),value.point);
+                emit_fixed(value,larger(1,fraction))
+            }
+        } else { emit_fixed(round_half_up(d,sat_add(d.point,places)),places) } } }
+    }}
+}
+export fn describe_double(bits:u64) -> u64 needs {native} {
+    let abs=bits&(SIGN-1);
+    save(OUT,OUTPUT);
+    if bits>=SIGN && abs<=INFINITY { emit(45) };
+    emit_float(abs,false,0,0);
+    sat_sub(cell(OUT),OUTPUT)
+}

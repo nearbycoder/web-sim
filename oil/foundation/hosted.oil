@@ -1,0 +1,196 @@
+// SwiftUI can instantiate guest UIKit subclasses before UIApplicationMain.
+// Register a chain only after every in-image class and the native base pass
+// validation. Other Objective-C receivers use the ordinary message bridge.
+extern fn view_class(cls:u64) -> bool needs {native};
+extern fn ui_class_info(cls:u64) -> u64 needs {native};
+extern fn register_class(cls:u64,info:u64) -> unit needs {native};
+extern fn set_add(set:u64,p:u64) -> unit needs {native};
+extern fn set_has(set:u64,p:u64) -> bool needs {native};
+extern fn new_set() -> u64 needs {native};
+extern fn float_reg(index:u64) -> u64 needs {native};
+extern fn ui_frame(obj:u64) -> unit needs {native};
+
+fn view_candidates() -> u64 needs {native} { get_ref(runtime_state(),"viewCandidates") }
+fn class_list() -> u64 needs {native} { map_get(get_ref(get_ref(runtime_state(),"image"),"sections"),text("__objc_classlist")) }
+fn init_classes() -> unit needs {native} {
+    let g=runtime_state();
+    set_ref(g,"viewCandidates",new_set());
+    set_ref(g,"hostedClasses",new_map())
+}
+fn has_class(cls:u64) -> bool needs {native} { set_has(get_ref(runtime_state(),"hostedClasses"),cls) }
+fn set_insert(set:u64,p:u64) -> unit needs {native} { set_add(set,p) }
+fn ui_property(id:u64) -> u64 needs {native} { value_of(id) }
+fn guest_objects() -> u64 needs {native} { get_ref(runtime_state(),"objects") }
+fn window_ref() -> u64 needs {native} { number(get_ref(runtime_state(),"uiKit"),"window") }
+
+fn candidates() -> u64 needs {native} {
+    let existing=view_candidates();
+    if existing!=0 { existing } else {
+        let list=class_list();
+        init_classes();
+        let size=number(list,"size");
+        if list==0 || size%8!=0 || size>131072 { 0 } else {
+            let views=view_candidates();
+            let base=number(list,"addr");
+            for i in range(size/8) { set_insert(views,at(base,wrap_mul(i,8))) };
+            views
+        }
+    }
+}
+export fn register_view(cls:u64,base:u64,length:u64) -> bool needs {native} {
+    if cls<base || cls>=sat_add(base,length) { false } else {
+        let views=candidates();
+        if views==0 { false } else { if has_class(cls) { true } else {
+            let chain=new_map();
+            let parent=fold i in range(65) with current=cls {
+                if !set_has(views,current) { current } else {
+                    let address=numeric_ref(current);
+                    if i>=64 || map_get(chain,address)!=0 { fail("Invalid hosted class hierarchy") };
+                    let info=ui_class_info(current);
+                    if number(info,"size")>1048576 { fail("Invalid UIKit instance size") };
+                    map_set(chain,address,info);
+                    number(info,"parent")
+                }
+            };
+            if number(chain,"size")==0 || !view_class(parent) { false } else {
+                let keys=map_keys(chain);
+                for i in range(ref_length(keys)) {
+                    let key=ref_item(keys,i);
+                    register_class(as_number(key),map_get(chain,key))
+                };
+                true
+            }
+        } }
+    }
+}
+fn insert_member(record:u64,field:bytes,member:u64) -> unit needs {native} {
+    if !present(record,field) { set_ref(record,field,new_set()) };
+    set_insert(get_ref(record,field),member)
+}
+fn display_link(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"displayLinkWithTarget:selector:") {
+        let link=new_record();
+        set_number(link,"target",reg(2));
+        set_number(link,"selector",reg(3));
+        result(make_object("CADisplayLink",link)); true
+    } else {
+        let link=value_of(obj);
+        if link==0 { false } else {
+            if equal(s,"addToRunLoop:forMode:") {
+                set_number(link,"runLoop",reg(2)); set_number(link,"mode",reg(3)); true
+            } else { if equal(s,"setPaused:") { set_bool(link,"paused",reg(2)!=0); true }
+            else { if equal(s,"isPaused") { result(found(truth(link,"paused"))); true }
+            else { if equal(s,"invalidate") {
+                set_number(link,"runLoop",0); set_number(link,"target",0); true
+            } else { false } } } }
+        }
+    }
+}
+fn gesture_message(obj:u64,record:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"initWithTarget:action:") {
+        set_number(record,"target",reg(2));
+        set_number(record,"selector",reg(3));
+        result(obj); true
+    } else { if equal(s,"setMinimumPressDuration:") { set_ref(record,"duration",double_reg(0)); true }
+    else { if equal(s,"setNumberOfTapsRequired:") { set_number(record,"taps",reg(2)); true }
+    else { if equal(s,"setNumberOfTouchesRequired:") { set_number(record,"touches",reg(2)); true }
+    else { if equal(s,"requireGestureRecognizerToFail:") {
+        insert_member(record,"requireFailure",reg(2)); true
+    } else { false } } } } }
+}
+fn layer_message(record:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"addSublayer:") { insert_member(record,"layers",reg(2)); true }
+    else { if equal(s,"setOpaque:") { set_bool(record,"opaque",reg(2)!=0); true }
+    else { if equal(s,"setOpacity:") { set_ref(record,"opacity",float_reg(0)); true }
+    else { if equal(s,"setMasksToBounds:") { set_bool(record,"masksToBounds",reg(2)!=0); true }
+    else { if equal(s,"removeAllAnimations") {
+        let animations=get_ref(record,"animations");
+        if animations!=0 { map_clear(animations) };
+        true
+    } else { false } } } } }
+}
+
+fn activate_constraints(items:u64) -> bool needs {native} {
+    if !is_array(items) { false } else {
+        // NSArray can hold boxed values as well as addresses. Only actual
+        // keys in this guest's object map are candidate constraints.
+        let objects=guest_objects();
+        for i in range(ref_length(items)) {
+            let item=map_get(objects,ref_item(items,i));
+            if text_matches(get_ref(item,"name"),"NSLayoutConstraint") { set_bool(item,"active",true) }
+        };
+        true
+    }
+}
+fn constraint(obj:u64,constant:bool) -> unit needs {native} {
+    let value=new_record();
+    set_number(value,"first",obj);
+    set_number(value,"second",if constant { 0 } else { reg(2) });
+    set_ref(value,"constant",if constant { double_reg(0) } else { real_integer(0) });
+    result(make_object("NSLayoutConstraint",value))
+}
+fn anchor(s:bytes) -> bool {
+    equal(s,"widthAnchor") || equal(s,"heightAnchor") || equal(s,"topAnchor") ||
+    equal(s,"bottomAnchor") || equal(s,"leadingAnchor") || equal(s,"trailingAnchor") ||
+    equal(s,"leftAnchor") || equal(s,"rightAnchor") || equal(s,"centerXAnchor") || equal(s,"centerYAnchor")
+}
+fn layout_part(owner:u64,record:u64,key:bytes,kind:bytes) -> unit needs {native} {
+    if !present(record,key) {
+        let value=new_record();
+        set_number(value,"owner",owner);
+        set_text(value,"selector",key);
+        set_number(record,key,make_object(kind,value))
+    };
+    result(number(record,key))
+}
+fn view_layout(obj:u64,record:u64,s:bytes) -> bool needs {native} {
+    if anchor(s) {
+        if !present(record,"anchors") { set_ref(record,"anchors",new_record()) };
+        layout_part(obj,get_ref(record,"anchors"),s,"NSLayoutAnchor"); true
+    } else { if equal(s,"initWithFrame:inputViewStyle:") {
+        set_number(record,"inputStyle",reg(2)); ui_frame(obj); true
+    } else { if equal(s,"frameLayoutGuide") || equal(s,"contentLayoutGuide") || equal(s,"safeAreaLayoutGuide") {
+        layout_part(obj,record,s,"UILayoutGuide"); true
+    } else { if equal(s,"traitCollection") { result(shared_object("UITraitCollection")); true }
+    else { if equal(s,"window") { result(window_ref()); true }
+    else { if equal(s,"isHidden") { result(found(truth(record,"hidden"))); true }
+    else { if equal(s,"isFirstResponder") { result(found(same_ref(get_ref(runtime_state(),"firstResponder"),numeric_ref(obj)))); true }
+    else { if equal(s,"inputAssistantItem") {
+        if !present(record,s) { set_number(record,s,make_object("UITextInputAssistantItem",0)) };
+        result(number(record,s)); true
+    } else { false } } } } } } } }
+}
+fn scroll_message(record:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"setShowsHorizontalScrollIndicator:") { set_bool(record,"horizontalIndicator",reg(2)!=0); true }
+    else { if equal(s,"setShowsVerticalScrollIndicator:") { set_bool(record,"verticalIndicator",reg(2)!=0); true }
+    else { if equal(s,"setIndicatorStyle:") { set_number(record,"indicatorStyle",reg(2)); true }
+    else { if equal(s,"setContentSize:") || equal(s,"setContentOffset:") {
+        let size=equal(s,"setContentSize:");
+        let pair=new_record();
+        set_ref(pair,if size { "width" } else { "x" },double_reg(0));
+        set_ref(pair,if size { "height" } else { "y" },double_reg(1));
+        set_ref(record,if size { "contentSize" } else { "contentOffset" },pair); true
+    } else { if equal(s,"setAllowsSelfSizing:") { set_bool(record,"selfSizing",reg(2)!=0); true }
+    else { if equal(s,"setTranslatesAutoresizingMaskIntoConstraints:") { set_bool(record,"translatesAutoresizing",reg(2)!=0); true }
+    else { if equal(s,"addGestureRecognizer:") { insert_member(record,"gestures",reg(2)); true }
+    else { if equal(s,"setNeedsDisplay") || equal(s,"setNeedsDisplayInRect:") { set_bool(record,"needsDisplay",true); true }
+    else { if equal(s,"sizeToFit") || equal(s,"layoutIfNeeded") { set_bool(record,"needsLayout",false); true }
+    else { false } } } } } } } } }
+}
+export fn hosted_message(obj:u64,name:bytes,s:bytes,view:bool,gesture:bool) -> bool needs {native} {
+    let record=record_of(obj);
+    if equal(name,"NSRunLoop") && (equal(s,"mainRunLoop") || equal(s,"currentRunLoop")) {
+        result(shared_object("NSRunLoop")); true
+    } else { if equal(name,"CADisplayLink") { display_link(obj,s) }
+    else { if equal(name,"NSLayoutConstraint") && equal(s,"activateConstraints:") { activate_constraints(ui_property(reg(2))) }
+    else { if record==0 { false }
+    else { if gesture { gesture_message(obj,record,s) }
+    else { if equal(name,"CALayer") { layer_message(record,s) }
+    else { if equal(name,"NSLayoutAnchor") && (equal(s,"constraintEqualToAnchor:") || equal(s,"constraintEqualToConstant:")) {
+        constraint(obj,equal(s,"constraintEqualToConstant:")); true
+    } else { if equal(name,"NSLayoutConstraint") && equal(s,"setActive:") { set_bool(record,"active",reg(2)!=0); true }
+    else { if equal(name,"UITextInputAssistantItem") && (equal(s,"setLeadingBarButtonGroups:") || equal(s,"setTrailingBarButtonGroups:")) {
+        set_number(record,if equal(s,"setLeadingBarButtonGroups:") { "leading" } else { "trailing" },reg(2)); true
+    } else { (view || truth(record,"hosted") || equal(name,"UILayoutGuide")) && (view_layout(obj,record,s) || scroll_message(record,s)) }
+    } } } } } } } }
+}

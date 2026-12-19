@@ -1,0 +1,236 @@
+// NSURLSessionDataTask transitions. The host maps retain callback objects,
+// guest addresses and opaque buffers for the arena. Oil is the only writer
+// of task state, response disposition and stream membership.
+const RUNNING:u64 = 0;
+const SUSPENDED:u64 = 1;
+const CANCELLING:u64 = 2;
+const COMPLETE:u64 = 3;
+extern fn set_signed(handle:u64,key:bytes,n:i64) -> unit needs {native};
+extern fn active_tasks() -> u64 needs {native};
+extern fn task_active(task:u64,yes:bool) -> unit needs {native};
+fn get_stream(task:u64) -> u64 needs {native} {
+    map_get(get_ref(runtime_state(),"protocolTasks"),numeric_ref(task))
+}
+fn set_stream(task:u64,stream:u64) -> unit needs {native} {
+    let streams=get_ref(runtime_state(),"protocolTasks");
+    let key=numeric_ref(task);
+    if stream!=0 { map_set(streams,key,stream) } else { let removed=map_delete(streams,key); }
+}
+extern fn abort_transport(value:u64) -> unit needs {native};
+extern fn queue_start(task:u64,value:u64) -> unit needs {native};
+extern fn queue_finish(task:u64,value:u64,reply:u64) -> unit needs {native};
+extern fn call_protocol(request:u64,session:u64,streaming:bool) -> u64 needs {native};
+
+extern fn remove_item(list:u64,index:u64) -> u64 needs {native};
+fn waiter_count() -> u64 needs {native} { ref_length(get_ref(runtime_state(),"waiters")) }
+fn waiter_task(index:u64) -> u64 needs {native} {
+    number(ref_item(get_ref(runtime_state(),"waiters"),index),"dataTask")
+}
+fn remove_waiter(index:u64) -> unit needs {native} {
+    let waiter=remove_item(get_ref(runtime_state(),"waiters"),index);
+}
+
+fn delegate_for(task:u64,value:u64) -> u64 needs {native} {
+    let delegate=number(record_of(task),"delegate");
+    if delegate!=0 { delegate } else { number(value_of(number(value,"session")),"delegate") }
+}
+fn notify_delegate(task:u64,value:u64,selector:bytes,argument:u64) -> unit needs {native} {
+    let delegate=delegate_for(task,value);
+    if delegate!=0 {
+        let method=lookup_method(load_word(delegate),selector);
+        if method.sel!=0 {
+            let ignored=call_guest(method.imp,delegate,method.sel,3,number(value,"session"),task,argument,0);
+        }
+    }
+}
+fn cancel_task(task:u64,value:u64) -> unit needs {native} {
+    if number(value,"state")<CANCELLING {
+        set_number(value,"state",CANCELLING);
+        remove_field(value,"responseBlock");
+        remove_field(value,"pendingReply");
+        abort_transport(value);
+        for i in range(waiter_count()) {
+            if waiter_task(i)==task { remove_waiter(i); break }
+        };
+        let stream=get_stream(task);
+        if stream!=0 {
+            set_stream(task,0);
+            set_bool(stream,"done",true);
+            reset_chunks(stream);
+            let protocol=number(stream,"protocol");
+            if protocol!=0 {
+                let method=lookup_method(load_word(protocol),"stopLoading");
+                if method.sel!=0 {
+                    let ignored=call_guest(method.imp,protocol,method.sel,0,0,0,0,0);
+                }
+            }
+        };
+        let reply=new_record();
+        set_signed(reply,"error",-999);
+        queue_finish(task,value,reply)
+    }
+}
+fn invalidate_session(session:u64) -> unit needs {native} {
+    let tasks=active_tasks();
+    for i in range(ref_length(tasks)) {
+        let task=number_item(tasks,i);
+        let value=value_of(task);
+        if number(value,"session")==session { cancel_task(task,value) }
+    }
+}
+
+// A response block may be called immediately by the ARM64 delegate, or
+// after arbitrary later suspensions. Install it before invoking the method,
+// retire it once, and always continue on a fresh work-queue turn.
+fn accept_response(task:u64,value:u64,reply:u64) -> bool needs {native} {
+    if present(value,"disposition") { number(value,"disposition")==1 } else {
+        let delegate=delegate_for(task,value);
+        let method=if delegate==0 { Method(0,0) } else {
+            lookup_method(load_word(delegate),"URLSession:dataTask:didReceiveResponse:completionHandler:")
+        };
+        if method.sel==0 { true } else {
+            set_signed(value,"disposition",-1);
+            if reply!=0 { set_ref(value,"pendingReply",reply) };
+            let block=reserve(40);
+            put_word(block,address_of("__NSConcreteGlobalBlock"));
+            set_at(block,8,268435456);
+            set_at(block,16,address_of("URLSession.disposition"));
+            set_at(block,24,0);
+            set_at(block,32,task);
+            set_number(value,"responseBlock",block);
+            let ignored=call_guest(method.imp,delegate,method.sel,4,number(value,"session"),task,number(value,"response"),block);
+            false
+        }
+    }
+}
+fn response_disposition(block:u64,decision:u64) -> unit needs {native} {
+    let task=at(block,32);
+    let value=value_of(task);
+    if value!=0 && number(value,"responseBlock")==block && number(value,"state")==RUNNING {
+        remove_field(value,"responseBlock");
+        set_number(value,"disposition",decision);
+        let stream=get_stream(task);
+        let reply=get_ref(value,"pendingReply");
+        remove_field(value,"pendingReply");
+        if decision!=1 { cancel_task(task,value) }
+        else { if stream!=0 { queue_flush(stream) }
+        else { if reply!=0 { queue_finish(task,value,reply) } } }
+    }
+}
+fn http_response(reply:u64) -> u64 needs {native} {
+    let headers=clone_record(get_ref(reply,"headers"));
+    let cookies=get_ref(reply,"cookies");
+    if ref_length(cookies)>0 { set_ref(headers,"set-cookie",join_text(cookies,", ")) };
+    let url=get_ref(reply,"url");
+    let response=new_record();
+    set_ref(response,"status",get_ref(reply,"status"));
+    set_ref(response,"headers",headers);
+    set_ref(response,"url",if truth(url,"href") { get_ref(url,"href") } else { url });
+    make_object("NSHTTPURLResponse",response)
+}
+fn network_error(reply:u64) -> u64 needs {native} {
+    let error=new_record();
+    set_text(error,"domain","NSURLErrorDomain");
+    if truth(reply,"error") { set_ref(error,"code",get_ref(reply,"error")) }
+    else { set_signed(error,"code",-1009) };
+    make_object("NSError",error)
+}
+fn finish_task(task:u64,value:u64,reply:u64,error_ref:u64) -> unit needs {native} {
+    let state=number(value,"state");
+    let cancelled=state==CANCELLING && same_ref(get_ref(reply,"error"),real_integer(-999));
+    if state!=COMPLETE && (state!=CANCELLING || cancelled) {
+        let error=if error_ref!=0 { error_ref } else {
+            if reply==0 || truth(reply,"error") { network_error(reply) } else { 0 }
+        };
+        let prior=number(value,"response");
+        let response=if prior!=0 || error!=0 { prior } else { http_response(reply) };
+        set_number(value,"response",response);
+        let completion=number(value,"completion");
+        if completion!=0 || error!=0 || accept_response(task,value,reply) {
+            let data=if error!=0 || !present(reply,"body") { 0 } else { make_object("NSData",get_ref(reply,"body")) };
+            set_number(value,"error",error);
+            set_number(value,"state",COMPLETE);
+            remove_field(value,"controller");
+            task_active(task,false);
+            if completion!=0 {
+                let ignored=call_guest(at(completion,16),completion,data,2,response,error,0,0);
+            } else {
+                if data!=0 { notify_delegate(task,value,"URLSession:dataTask:didReceiveData:",data) };
+                notify_delegate(task,value,"URLSession:task:didCompleteWithError:",error)
+            }
+        }
+    }
+}
+export fn finish_reply(task:u64,value:u64,reply:u64) -> unit needs {native} {
+    finish_task(task,value,reply,0)
+}
+
+fn drain_chunks(task:u64,value:u64,stream:u64) -> unit needs {native} {
+    let chunks=get_ref(stream,"chunks");
+    reset_chunks(stream);
+    for i in range(ref_length(chunks)) {
+        if number(value,"state")!=RUNNING { break };
+        let data=make_object("NSData",ref_item(chunks,i));
+        notify_delegate(task,value,"URLSession:dataTask:didReceiveData:",data)
+    }
+}
+export fn flush_protocol(stream:u64) -> unit needs {native} {
+    let task=number(stream,"task");
+    set_bool(stream,"queued",false);
+    if same_ref(get_stream(task),stream) {
+        let value=value_of(task);
+        let response=number(stream,"responseRef");
+        if response!=0 { set_number(value,"response",response) };
+        let completion=truth(value,"completion");
+        if completion || !truth(value,"response") || accept_response(task,value,0) {
+            if !completion { drain_chunks(task,value,stream) };
+            if truth(stream,"done") && number(value,"state")==RUNNING {
+                set_stream(task,0);
+                let reply=if completion { protocol_reply(stream) } else { protocol_failure(stream) };
+                reset_chunks(stream);
+                finish_task(task,value,reply,number(stream,"errorRef"))
+            }
+        }
+    }
+}
+
+// Buffered fixtures and streaming transports converge on the same response
+// disposition and completion path as app-owned protocols.
+export fn deliver_reply(task:u64,value:u64,reply:u64) -> unit needs {native} {
+    if number(value,"state")==RUNNING {
+        let prior=get_stream(task);
+        let partial=truth(reply,"partial");
+        if prior==0 && !partial { finish_task(task,value,reply,0) } else {
+            let stream=if prior!=0 { prior } else {
+                if !truth(reply,"status") || truth(value,"completion") { fail("Invalid data task response") };
+                let created=new_stream();
+                set_number(created,"task",task);
+                set_number(created,"responseRef",http_response(reply));
+                set_stream(task,created);
+                created
+            };
+            let body=get_ref(reply,"body");
+            if ref_length(body)!=0 { add_chunk(stream,body,false) };
+            if !partial {
+                set_bool(stream,"done",true);
+                set_ref(stream,"error",get_ref(reply,"error"))
+            };
+            flush_protocol(stream)
+        }
+    }
+}
+export fn start_task(task:u64,value:u64) -> unit needs {native} {
+    if number(value,"state")==RUNNING {
+        let request=get_ref(value,"request");
+        let local=call_protocol(request,number(value,"session"),true);
+        let stream=!truth(value,"completion") && delegate_for(task,value)!=0;
+        let reply=transport(value,request,local,stream);
+        let protocol=get_ref(local,"pendingProtocol");
+        if protocol!=0 {
+            set_number(protocol,"task",task);
+            set_stream(task,protocol);
+            flush_protocol(protocol)
+        } else { if present(reply,"pending") { wait_for_reply(task,value,reply) }
+        else { deliver_reply(task,value,reply) } }
+    }
+}

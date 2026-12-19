@@ -1,0 +1,90 @@
+record Ready(index:u64, order:u64);
+record Pending(direct:u64, grouped:u64);
+
+// Public readiness queries pass a child list. During a guest group call,
+// the selected group's children stay in that call's frame.
+private fn active_children() -> u64 needs {native} {
+    let group=call_field("group");
+    if group!=0 { get_ref(group,"children") } else { runtime_state() }
+}
+private fn completion_order(list:u64,i:u64) -> u64 needs {native} {
+    let mark=scope_mark();
+    let child=ref_item(list,i);
+    let order=if !text_matches(get_ref(child,"status"),"complete") { 0 }
+        else { if truth(child,"completion") { number(child,"completion") } else { 9007199254740991 } };
+    scope_release(mark);
+    order
+}
+fn child_error(i:u64) -> u64 needs {native} { number(ref_item(active_children(),i),"error") }
+
+// The first option of kind 1 names a task group. A malformed or cyclic
+// linked list is bounded, just like the other guest metadata walks.
+fn task_group_option(head:u64) -> u64 needs {native} {
+    let cursor = fold i in range(32) with p = head {
+        if p == 0 || load_u32(p) == 1 { p } else { load_pointer(sat_add(p,8)) }
+    };
+    if cursor == 0 || load_u32(cursor) != 1 { 0 } else { load_pointer(sat_add(cursor,16)) }
+}
+
+// next() consumes exactly one result, in completion order. drain() and
+// finish() wait for every child. An empty group always returns immediately.
+export fn group_ready(count:u64, next:bool) -> bool needs {native} {
+    children_ready(active_children(),count,next)
+}
+private fn children_ready(list:u64,count:u64,next:bool) -> bool needs {native} {
+    if count == 0 { true } else {
+        fold i in range(count) with ready = !next {
+            if next { ready || completion_order(list,i) != 0 }
+            else { ready && completion_order(list,i) != 0 }
+        }
+    }
+}
+fn first_completed(count:u64) -> u64 needs {native} {
+    let list=active_children();
+    let child = fold i in range(count) with first = Ready(count,0) {
+        let order = completion_order(list,i);
+        if order != 0 && (first.order == 0 || order < first.order) { Ready(i,order) } else { first }
+    };
+    child.index
+}
+fn group_error(parent:u64, throwing:bool, count:u64) -> u64 needs {native} {
+    if parent != 0 || !throwing { parent } else {
+        fold i in range(count) with error_code = 0 {
+            if error_code != 0 { error_code } else { child_error(i) }
+        }
+    }
+}
+
+// Ready checked continuations and ordinary dependent tasks must resume
+// before group waiters. A resume may mutate the queue or reenter the runtime,
+// so return exactly one index to the CPU host and rescan after each call.
+fn pending_reason(index:u64,automatic:bool,include_groups:bool) -> u64 needs {native} {
+    let waiter = ref_item(guest_state("waiters"),index);
+    if !text_matches(get_ref(get_ref(waiter,"task"),"status"),"waiting") { 0 } else {
+        let reason = get_ref(waiter,"reason");
+        if text_matches(reason,"task") {
+            if text_matches(get_ref(get_ref(waiter,"dependency"),"status"),"complete") { 1 } else { 0 }
+        } else { if text_matches(reason,"continuation") {
+            if truth(by_address("continuations",number(waiter,"frame")),"done") { 2 } else { 0 }
+        } else { if text_matches(reason,"group") {
+            if !automatic || include_groups && group_satisfied(waiter) { 3 } else { 0 }
+        } else { if automatic { 0 } else { 4 } } } }
+    }
+}
+
+private fn group_satisfied(waiter:u64) -> bool needs {native} {
+    let list=get_ref(get_ref(waiter,"group"),"children");
+    list!=0 && children_ready(list,ref_length(list),number(waiter,"mode")==NEXT_CHILD)
+}
+export fn can_resume(index:u64,automatic:bool,include_groups:bool) -> bool needs {native} {
+    pending_reason(index,automatic,include_groups) != 0
+}
+export fn next_waiter(count:u64, include_groups:bool) -> u64 needs {native} {
+    let mark=scope_mark();
+    let ready = fold i in range(count) with next = Pending(count,count) {
+        let reason = if next.direct != count { 0 } else { pending_reason(i,true,include_groups && next.grouped == count) };
+        scope_release(mark);
+        if reason == 0 { next } else { if reason == 3 { Pending(count,i) } else { Pending(i,next.grouped) } }
+    };
+    if ready.direct == count { ready.grouped } else { ready.direct }
+}

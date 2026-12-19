@@ -1,0 +1,111 @@
+// The ZIP adapter calls these selectors before expanding any entry.
+// Account for required files separately from optional bundle data.
+export fn begin_archive(length:u64) -> unit needs {native} {
+    if length > archive_limit() { reject("This IPA exceeds 128 MiB.") };
+    for i in range(11) { save(i,0) }
+}
+fn count_entry() -> unit needs {native} {
+    let n = sat_add(cell(ENTRIES),1);
+    if n > MAX_FILES { reject("Too many entries in the IPA.") };
+    save(ENTRIES,n)
+}
+fn required(counter:u64, limit:u64, size:u64, consistent:bool, duplicate:bool) -> unit needs {native} {
+    if duplicate { reject("Duplicate IPA entry.") };
+    let total = sat_add(cell(counter),size);
+    if !consistent || size == 0 || total > limit { reject("Oversized or empty IPA entry.") };
+    save(counter,total)
+}
+fn main_plist(n:u64) -> bool needs {native} {
+    let prefix = "Payload/";
+    let suffix = ".app/Info.plist";
+    let start = TEXT+len(prefix);
+    let span = sat_sub(n,len(prefix)+len(suffix));
+    n <= 262144 && span > 0 && matches(TEXT,n,prefix,false) && ends(TEXT,n,suffix,false) &&
+        packed_find(start,span,47) == sat_add(start,span)
+}
+export fn select_info(n:u64, size:u64, stored:u64, method:u64, duplicate:bool) -> bytes needs {native} {
+    count_entry();
+    if !main_plist(n) { "" } else {
+        required(INFO_SIZE,2*MIB,size,method != 0 || size == stored,duplicate);
+        let count = packed_copy(DIRECTORY,TEXT,sat_sub(n,len("Info.plist")));
+        save(DIR_LENGTH,count);
+        save(INFO_FILES,sat_add(cell(INFO_FILES),1));
+        "info"
+    }
+}
+export fn finish_info() -> unit needs {native} {
+    if cell(INFO_FILES) != 1 { reject("An IPA must contain one main application.") };
+    save(ENTRIES,0)
+}
+
+export fn set_bundle(n:u64) -> unit needs {native} {
+    let valid = n > 0 && n <= 255 && fold i in range(n) with ok = true {
+        let ch = lower(packed_get(sat_add(TEXT,i)));
+        ok && (alphanumeric(ch) || ch == 45 || ch == 46 || ch == 95)
+    };
+    if !valid { reject("Invalid application metadata.") }
+}
+export fn set_program(n:u64, codec:bool) -> unit needs {native} {
+    if n == 0 || n > TEXT_LIMIT || packed_find(TEXT,n,0) != sat_add(TEXT,n) ||
+        packed_find2(TEXT,n,47 + 92*256) != sat_add(TEXT,n) {
+        reject("Invalid application metadata.")
+    };
+    if n <= 262144 { let copied = packed_copy(EXECUTABLE,TEXT,n); };
+    save(EXE_LENGTH,n);
+    save(HAS_CODEC,if codec { 1 } else { 0 })
+}
+
+// Collapse runs of non-alphanumeric bytes. A separator is emitted only
+// once the next word begins, so trailing punctuation is never retained.
+export fn slug(n:u64) -> u64 needs {native} {
+    let id = fold i in range(n) with state = Identifier(0,false) {
+        let ch = packed_get(sat_add(TEXT,i));
+        if state.count >= 40 { state } else {
+            if !alphanumeric(ch) { Identifier(state.count,state.count > 0) } else {
+                if state.gap { byte(sat_add(SLUG,state.count),45) };
+                let pos = if state.gap { sat_add(state.count,1) } else { state.count };
+                if pos < 40 {
+                    byte(sat_add(SLUG,pos),ch);
+                    Identifier(pos+1,false)
+                } else { Identifier(40,false) }
+            }
+        }
+    };
+    id.count
+}
+
+fn is_icon(at:u64,n:u64) -> bool needs {native} {
+    matches(at,n,"appicon",true) && ends(at,n,".png",true) && packed_find(at,n,47) == sat_add(at,n)
+}
+fn role(at:u64,n:u64) -> bytes needs {native} {
+    if n == cell(EXE_LENGTH) && same(at,EXECUTABLE,n) { "program" } else {
+    if cell(HAS_CODEC) != 0 && n == len("Assets.car") && matches(at,n,"Assets.car",false) { "catalog" } else {
+    if is_icon(at,n) { "icon" } else {
+    if data_path(at,n) { "resource" } else { "" } }}}
+}
+export fn select_file(n:u64, size:u64, stored:u64, method:u64, duplicate:bool) -> bytes needs {native} {
+    count_entry();
+    let dir = cell(DIR_LENGTH);
+    if n > 262144 || n <= dir || !same(TEXT,DIRECTORY,dir) { "" } else {
+        let kind = role(sat_add(TEXT,dir),sat_sub(n,dir));
+        let consistent = method != 0 || size == stored;
+        if equal(kind,"resource") {
+            let total = sat_add(cell(DATA_SIZE),size);
+            if !consistent || size > 4*MIB || total > 16*MIB { "" } else {
+                if duplicate { reject("Duplicate IPA resource.") };
+                save(DATA_SIZE,total);
+                kind
+            }
+        } else {
+            if len(kind) != 0 {
+                required(MAIN_SIZE,192*MIB,size,consistent,duplicate);
+                if equal(kind,"icon") { add_icon(size) };
+                if equal(kind,"program") { save(PROGRAM,1) }
+            };
+            kind
+        }
+    }
+}
+export fn finish_files() -> unit needs {native} {
+    if cell(PROGRAM) == 0 { reject("No main executable in this IPA.") }
+}

@@ -1,0 +1,230 @@
+// Once all recursive type lookups return, the transient metadata vector is
+// written in one contiguous transfer. The offset slots are at words 4,6,...
+// in the record, following the 3-word header and first element metadata.
+const TUPLE_WORDS:u64 = 204800;
+record TupleShape(size:u64,mask:u64,spare:bool);
+extern fn store_cstring(value:u64) -> u64 needs {native};
+
+// Recursive guest lookups can enter another tuple and replace the parser
+// cells. Keep spans, results and labels in this entry's private frame.
+export fn resolve_tuple_items(p:u64,count:u64,optional:bool) -> u64 needs {native} {
+    let context=call_state();
+    let key=get_ref(context,"key");
+    let full=if optional { substring(key,0,sat_sub(ref_length(key),2)) } else { key };
+    set_ref(context,"tupleKey",full);
+    let spans=if present(context,"spans") { get_ref(context,"spans") } else {
+        offset_vector(8,wrap_mul(count,5))
+    };
+    let items=new_array();
+    let labels=new_array();
+    let named=fold i in range(count) with found=false {
+        let at=wrap_mul(i,5);
+        let start=number_item(spans,at);
+        let n=number_item(spans,sat_add(at,1));
+        append_number(items,lookup_ref(sat_add(p,start),n));
+        let label=number_item(spans,sat_add(at,3));
+        let size=number_item(spans,sat_add(at,4));
+        append(labels,substring(key,label,sat_add(label,size)));
+        found || size!=0
+    };
+    set_ref(context,"items",items);
+    if named { store_cstring(concat_text(join_text(labels," "),text(" "))) } else { 0 }
+}
+
+private fn tuple_type(size:u64,optional:bool) -> u64 needs {native} {
+    let key=if present(call_state(),"tupleKey") { call_field("tupleKey") } else { call_field("key") };
+    let noun=if optional { "Optional" } else { "Tuple" };
+    let meta=framework_ref(generic_key(text(noun),key),sat_add(size,1));
+    if !optional { map_set(guest_state("metadata"),key,numeric_ref(meta)) };
+    meta
+}
+
+private fn abbreviated_type(p:u64,abbr:u64) -> u64 needs {native} {
+    let key=call_field("key");
+    let cached=if abbr==1 { map_get(guest_state("metadata"),substring(key,0,sat_sub(ref_length(key),4))) } else { 0 };
+    if cached!=0 { as_number(cached) } else {
+        if abbr==3 { argument_type(0,false) } else { lookup_ref(p,7) }
+    }
+}
+
+// A symbolic type reference is five bytes long in the Mach-O even though
+// the host expands it to [Name] for parsing. Track both positions. A label
+// has a decimal length, and can contain underscores or type abbreviations.
+// Cells 0..6 are a private cursor. Each five-cell result carries the binary
+// start and length, one-based nominal index, and the label's text span.
+private fn save(slot:u64, value:u64) -> unit needs {native} {
+    let stored = put_cell(slot,value);
+}
+private fn move(count:u64) -> unit needs {native} {
+    save(0,sat_add(cell(0),count));
+    save(1,sat_add(cell(1),count))
+}
+private fn nominal(key:bytes) -> unit needs {native} {
+    let open = cell(0);
+    save(0,sat_add(open,1));
+    while is_word(byte_or(key,cell(0),0)) {
+        save(0,sat_add(cell(0),1))
+    };
+    if cell(0) <= sat_add(open,1) || byte_or(key,cell(0),0) != 93 {
+        save(6,1)
+    } else {
+        save(0,sat_add(cell(0),1));
+        save(1,sat_add(cell(1),5));
+        save(2,sat_add(cell(2),1));
+        if cell(3) == 0 { save(4,cell(2)) }
+    }
+}
+private fn scalar_token(b:u64) -> bool {
+    b == 98 || b == 105 || b == 100 || b == 102 || b == 117 || b == 74 || b == 83 || b == 115
+}
+private fn token(key:bytes) -> unit needs {native} {
+    let i = cell(0);
+    let b = byte_or(key,i,0);
+    if b == 91 { nominal(key) }
+    else { if b == 71 && cell(3) != 0 {
+        move(1); save(3,sat_sub(cell(3),1))
+    } else { if at(key,i,"Say") || at(key,i,"Shy") || at(key,i,"SDy") {
+        move(3); save(3,sat_add(cell(3),1))
+    } else { if b == 83 && scalar_token(byte_or(key,sat_add(i,1),0)) || at(key,i,"yp") {
+        move(2)
+    } else { if at(key,i,"yXl") || cell(3) > 0 && at(key,i,"S2S") {
+        move(3)
+    } else { save(6,1) } } } } };
+    if at(key,cell(0),"Sg") { move(2) }
+}
+private fn tuple_label(key:bytes, target:u64) -> unit needs {native} {
+    let mark = byte_or(key,cell(0),0);
+    save(5,0);
+    if mark >= 49 && mark <= 57 {
+        while is_digit(byte_or(key,cell(0),0)) {
+            let digit = sat_sub(byte_or(key,cell(0),0),48);
+            save(5,sat_add(wrap_mul(cell(5),10),digit));
+            if cell(5) > 65535 { save(6,1); break };
+            move(1)
+        }
+    };
+    let count = cell(5);
+    save(target,cell(0));
+    save(sat_add(target,1),count);
+    if cell(6) == 0 {
+        for i in range(count) {
+            if !is_word(byte_or(key,sat_add(cell(0),i),0)) { save(6,1); break }
+        };
+        move(count)
+    }
+}
+private fn parsed_fields(key:bytes, references:u64, optional:bool) -> u64 needs {native} {
+    for i in range(8) { save(i,0) };
+    let end = sat_sub(len(key),if optional { 3 } else { 1 });
+    if byte_or(key,end,0)!=116 || !has(key,"_") { 0 }
+    else {
+        if references == 1 && starts(key,"[") && at(key,sat_sub(end,4),"]_AAt") {
+            nominal(key);
+            let exact = sat_add(cell(0),3) == end && cell(6) == 0;
+            if exact {
+                for i in range(2) {
+                    let target = 8+i*5;
+                    save(target,0); save(target+1,5); save(target+2,1);
+                    save(target+3,0); save(target+4,0)
+                };
+                2
+            } else { 0 }
+        } else {
+            for number in range(64) {
+                let target = 8+number*5;
+                let start = cell(1);
+                save(4,0);
+                token(key);
+                while cell(6) == 0 && cell(3) > 0 { token(key) };
+                if cell(6) != 0 { break };
+                save(target,start);
+                save(target+1,sat_sub(cell(1),start));
+                save(target+2,cell(4));
+                tuple_label(key,target+3);
+                if cell(6) != 0 { break };
+                if number == 0 {
+                    if byte_or(key,cell(0),0) != 95 { break };
+                    move(1)
+                };
+                if cell(0) == end {
+                    if number > 0 && cell(2) == references { save(7,number+1) };
+                    break
+                };
+                if cell(0) > end { break }
+            };
+            cell(7)
+        }
+    }
+}
+
+export fn tuple_fields(key:bytes,references:u64) -> u64 needs {native} {
+    parsed_fields(key,references,false)
+}
+
+private fn concrete_fields(count:u64) -> bool needs {native} {
+    fold i in range(count) with ok=true {
+        let ref=cell(wrap_add(10,wrap_mul(i,5)));
+        if ref==0 || !ok { ok } else {
+            let index=sat_sub(ref,1);
+            let flags=argument_flags(index);
+            if flags==0 { argument_width(index)!=0 } else { (flags & 2)==0 }
+        }
+    }
+}
+
+private fn measure_tuple(count:u64,optional:bool,opaque:bool) -> TupleShape needs {native} {
+    fold i in range(count) with shape=TupleShape(0,0,false) {
+        let position=sat_add(TUPLE_WORDS+3,wrap_mul(i,2));
+        let meta=cell(position);
+        let v=if meta==0 { 0 } else { load_pointer(sat_sub(meta,8)) };
+        let size=if meta==0 { 512 } else { type_size(meta) };
+        let mask=if opaque { 7 } else { load_byte(sat_add(v,80)) };
+        if size>4194304 || (sat_add(mask,1) & mask)!=0 { coding_fault("Invalid Swift tuple element") };
+        let offset=sat_add(shape.size,mask) & (18446744073709551615 ^ mask);
+        save(sat_add(position,1),offset);
+        let kind=if optional && !shape.spare { representation(meta) } else { 0 };
+        let spare=shape.spare || optional && (kind==1 || kind==2 || load_u32(sat_add(v,84))!=0);
+        TupleShape(sat_add(offset,size),if mask>shape.mask { mask } else { shape.mask },spare)
+    }
+}
+
+fn build_tuple(p:u64,key:bytes,refs:u64) -> u64 needs {native} {
+    let optional=ends(key,"tSg");
+    let abbr=tuple_abbreviation(key);
+    let parsed=if abbr==1 { 0 } else { parsed_fields(key,refs,optional) };
+    let concrete=parsed!=0 && concrete_fields(parsed);
+    let opaque_tail=!concrete && !optional && refs>0 && (
+        abbr==2 && argument_flags(0)!=0 ||
+        abbr==3 && (argument_flags(0) & 3)==1
+    );
+    let special=abbr==1 || opaque_tail;
+    let count=if special { 2 } else { parsed };
+    if count==0 || !special && !concrete { 0 } else {
+        // Child metadata accessors may enter a second tuple build. Keep
+        // the parser spans in the call's host scope across those callbacks.
+        let labels=if !special {
+            let result=resolve_tuple_items(p,count,optional);
+            let items=call_field("items");
+            for i in range(count) {
+                save(sat_add(TUPLE_WORDS+3,wrap_mul(i,2)),number_item(items,i))
+            };
+            result
+        } else {
+            let first=abbreviated_type(p,abbr);
+            save(TUPLE_WORDS+3,first);
+            save(TUPLE_WORDS+5,if abbr==1 { first } else { 0 });
+            0
+        };
+        let shape=measure_tuple(count,optional,opaque_tail);
+        layout_counter();
+        let meta=tuple_type(shape.size,false);
+        if !special {
+            let v=make_witness(shape.size,load_pointer(sat_sub(meta,8)),sat_add(shape.mask,1),0);
+        };
+        save(TUPLE_WORDS,769);
+        save(TUPLE_WORDS+1,count);
+        save(TUPLE_WORDS+2,labels);
+        write_buffer(meta,TUPLE_WORDS*8,wrap_add(24,wrap_mul(count,16)));
+        if optional { tuple_type(optional_size(shape.size,boolean(shape.spare)),true) } else { meta }
+    }
+}

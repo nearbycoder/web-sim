@@ -1,68 +1,74 @@
-// These guest maps are mutated synchronously by Foundation. The HTTP jar has
-// its own version because requests and NSHTTPCookieStorage both update it.
-const maps={preferences:'prefs',keychain:'keychain',files:'files'}
-export const savedFields=[...Object.keys(maps),'cookies']
+import makeGuestWorker from '../runtime/wasm/guestworker.mjs'
+
+// Dispatch only names chosen by Oil. The JS guest and the queued message
+// never enter the shared Wasm scratch memory.
+export function workerPolicy(operations) {
+  let source
+  const policy=makeGuestWorker({
+    read_sample(offset,at,n){
+      const buffer=policy.bytes
+      for(let i=0;i<n;i++)buffer[at+i]=Math.min(128,source.charCodeAt(offset+i))
+    },
+    perform:name=>name in operations?operations[name]():operations.guest?.()[name](),
+    publish_guest:(phase,background)=>operations.publish(phase,background),
+    same_sheet:(page,front)=>operations.sameSheet(page,front),
+    matching_fields:(page,alert)=>operations.matchingFields(page,alert),
+  })
+  const sample=(value,fn)=>{const prev=source;source=value;try{return fn()}finally{source=prev}}
+  policy.inspect=(kind,value)=>sample(value,()=>policy.inspect_text(kind,value.length))
+  policy.inspectField=(key,value)=>sample(value,()=>policy.inspect_field(key,value.length))
+  return policy
+}
+
+// These guest maps are mutated synchronously by Foundation. Map construction
+// is a restore, so seed via Map.set before tracking subsequent guest writes.
+const fields=['prefs','keychain','files']
+export const savedFields=['preferences','keychain','files','cookies']
 class GuestMap extends Map {
-  changed=false
-  set(key,value) { this.changed=true;return super.set(key,value) }
-  delete(key) {
-    const removed=super.delete(key)
-    if(removed)this.changed=true
-    return removed
+  #owner;#policy;#index
+  constructor(entries,policy,owner,index) {
+    super()
+    for(const [k,v] of entries??[])super.set(k,v)
+    this.#policy=policy;this.#owner=owner;this.#index=index
   }
-  clear() { this.changed=true;super.clear() }
+  get changed(){return this.#policy.dirty(this.#owner,this.#index)}
+  mark(){this.#policy.edited(this.#owner,this.#index)}
+  set(k,v){this.mark();return super.set(k,v)}
+  delete(k){const r=super.delete(k);if(r)this.mark();return r}
+  clear(){this.mark();super.clear()}
 }
 
 export class IOSState {
-  constructor(guest,store,emit) {
-    this.guest=guest
-    this.store=store
-    this.emit=emit
-    this.cookieVersion=guest.cookies.version
-    for(const field of Object.values(maps))guest[field]=new GuestMap(guest[field])
+  constructor(guest,store,emit,policy=workerPolicy()) {
+    this.guest=guest;this.store=store;this.emit=emit;this.policy=policy
+    this.owner=policy.bind_storage(guest.cookies.version)
+    fields.forEach((field,i)=>{guest[field]=new GuestMap(guest[field],policy,this.owner,i)})
   }
-
-  // Called by the serialized worker queue before publishing a frame. Leave
-  // every dirty flag intact until the complete write has committed.
   async flush() {
-    const runtime=this.guest,patch={}
-    const dirty=[]
-    for(const [name,field] of Object.entries(maps)) {
-      const map=runtime[field]
-      if(!map.changed)continue
-      dirty.push(map)
-      patch[name]=field==='files'?[...map].map(([path,value])=>[path,value,runtime.fileDates.get(path)??null]):[...map]
+    const {guest,policy,owner}=this,version=guest.cookies.version,mask=policy.save_fields(owner,version)
+    if(!mask)return
+    const through=policy.watermark(),patch={}
+    for(const [i,field] of fields.entries()) {
+      if(!(mask&(1<<i)))continue
+      const rows=[...guest[field]]
+      if(field==='files')for(const row of rows)row.push(guest.fileDates.get(row[0])??null)
+      patch[savedFields[i]]=rows
     }
-    const version=runtime.cookies.version
-    if(version!==this.cookieVersion)patch.cookies=runtime.cookies.save()
-    if(!dirty.length&&!patch.cookies)return
-    try {
-      await this.store.save(patch)
-    } catch (e) {
-      // A transient browser write failure must not restart the app and
-      // discard the live session. Retry the dirty state with the next frame.
-      // Never retry stale handles or overwrite a reset from a different tab.
-      if(!['QuotaExceededError','AbortError','UnknownError'].includes(e?.name))throw e
-      if(!this.pending)this.emit({kind:'storage.pending',full:e.name==='QuotaExceededError'})
-      this.pending=true
+    if(mask&8)patch.cookies=guest.cookies.save()
+    try { await this.store.save(patch) }
+    catch(e) {
+      const failure=policy.write_failure(owner,typeof e?.name==='string'?e.name.slice(0,64):'')
+      if(failure==='throw')throw e
+      if(failure)this.emit({kind:'storage.pending',full:failure==='full'})
       return
     }
-    this.cookieVersion=version
-    for(const map of dirty)map.changed=false
-    if(this.pending)this.emit({kind:'storage.saved'})
-    this.pending=false
+    if(policy.committed(owner,through,version))this.emit({kind:'storage.saved'})
   }
 }
 
-export function workerIssue(error) {
-  const message=String(error?.message||error)
-  if(error instanceof SyntaxError||/(?:[a-z][\w+.-]*:\/\/|[?&=]|\b(?:authorization|bearer|cookie)\b)/i.test(message))
-    return {category:'response',reason:'The app could not process a platform response.'}
-  if(/^Guest storage was reset/.test(message))
-    return {category:'storage',reason:'App data was cleared. Reopen the app.'}
-  if(error instanceof DOMException||/guest storage/i.test(message))
-    return {category:'storage',reason:'The browser could not access saved app data.'}
-  const category=/^(?:Unimplemented iOS import|Unsupported Objective-C message|Unsupported (?:UIKit|SwiftUI|Foundation)\b)/.test(message)
-    ?'unsupported':/\b(?:budget reached|exceeded the heap limit)\b/.test(message)?'limit':'runtime'
-  return {category,reason:message.slice(0,420)}
+let diagnostics
+export function workerIssue(error,policy=diagnostics??=workerPolicy()) {
+  const message=String(error?.message||error),syntax=error instanceof SyntaxError
+  const issue=policy.issue_kind(syntax?0:policy.inspect(0,message),syntax,error instanceof DOMException)
+  return {category:policy.issue_category(issue),reason:policy.issue_reason(issue)||message.slice(0,policy.issue_cap())}
 }

@@ -127,3 +127,93 @@ test('a helper can dispatch an import before returning directly into a long vect
   for(const stop of guest.translationStops.values())assert.ok(blocks.includes(stop))
   assert.equal(guest.returnLimits,undefined)
 })
+
+test('a pending BL return survives nested BLR splits, exceptions and reuse of the child frame',t=>{
+  const copy=Array.from({length:72},()=>[pairLoad,pairStore]).flat()
+  const binary=arm64Fixture(put=>{
+    // The outer helper at 0xa00 dispatches before returning directly into
+    // the first copy. The inner copy starts right after a framework BLR.
+    put(0x200,0xaa1e03f3,0x940001ff,...copy,0xaa1303fe,0xd28004a0,ret)
+    put(0x600,0xaa1e03f3,0xd63f0040,...copy,0xaa1303fe,0xd2800160,ret)
+    put(0xa00,0xaa1e03f4,0xd63f0040,0xaa1403fe,ret)
+  })
+  const blocks=[]
+  const guest=new Arm64(uc,binary,{oil,block:(pc,size)=>blocks.push([pc,size])})
+  t.after(()=>guest.close())
+  const {entry}=guest.image,child=entry+0x400
+  const outer=guest.symbol('outer'),inner=guest.symbol('inner')
+  const src=guest.alloc(32),dest=guest.alloc(32),src2=guest.alloc(32),dest2=guest.alloc(32)
+  guest.write(src,new Uint8Array(32).fill(17))
+  guest.write(src2,new Uint8Array(32).fill(33))
+  let fail
+  guest.dispatch=name=>{
+    if(name==='inner') {
+      assert.equal(guest.depth,2)
+      if(fail)throw new Error('interrupted child')
+    } else {
+      assert.equal(name,'outer')
+      fail=true
+      assert.throws(()=>guest.call(child,[src2,dest2,inner]),/interrupted child/)
+      fail=false
+      assert.equal(guest.call(child,[src2,dest2,inner])[0],11n)
+    }
+  }
+  assert.equal(guest.call(entry,[src,dest,outer])[0],37n)
+  assert.deepEqual(guest.read(dest,32),guest.read(src,32))
+  assert.deepEqual(guest.read(dest2,32),guest.read(src2,32))
+  assert.equal(guest.translationStops.size,12)
+  for(const stop of guest.translationStops.values())assert.ok(blocks.some(([pc])=>pc===stop))
+  assert.equal(blocks.filter(([pc])=>pc===entry).length,1)
+  assert.equal(blocks.filter(([pc])=>pc===child).length,2)
+  assert.equal(guest.blocks,blocks.length)
+  assert.equal(guest.instructions,blocks.reduce((sum,[,size])=>sum+size/4,0))
+  assert.deepEqual(guest.trace.map(({name,depth})=>[name,depth]),[['outer',1],['inner',2],['inner',2]])
+  assert.equal(guest.depth,0)
+})
+
+test('aliased split and branch PCs do not cause a premature Unicorn restart',t=>{
+  // The sparse key filter indexes the low 16 bits of a word offset. Place
+  // unrelated one-block functions exactly 65536 instructions farther on.
+  const delta=65536*4
+  const binary=new Uint8Array(delta+4096)
+  binary.set(arm64Fixture(put=>put(0x200,0x14000001,...Array(48).fill(load),ret)))
+  const header=new DataView(binary.buffer)
+  header.setUint32(64,binary.length,true) // __TEXT vmsize
+  header.setUint32(80,binary.length,true) // __TEXT filesize
+  header.setUint32(delta+0x200,ret,true)
+  header.setUint32(delta+0x204,0xd2800540,true)
+  header.setUint32(delta+0x208,ret,true)
+  const guest=new Arm64(uc,binary,{oil})
+  t.after(()=>guest.close())
+  const starts=t.mock.method(uc,'_uc_emu_start')
+  const pc=guest.image.entry+delta
+  assert.equal(guest.call(pc,[7])[0],7n)
+  assert.equal(guest.call(pc+4)[0],42n)
+  assert.equal(starts.mock.callCount(),2)
+  for(const call of starts.mock.calls)assert.equal(call.arguments[2],BigInt(guest.returnAddress))
+})
+
+test('a BL entering one split retains the distinct return limit for the following copy',t=>{
+  const copy=Array.from({length:48},()=>[pairLoad,pairStore]).flat()
+  const binary=arm64Fixture(put=>{
+    // BL jumps into the helper's first split. LR points to the first
+    // instruction of a different long copy in the caller.
+    put(0x200,0xaa1e03f3,0x940000ff,...copy,0xaa1303fe,0xd28004a0,ret)
+    put(0x5fc,ret,...copy,ret)
+  })
+  const starts=t.mock.method(uc,'_uc_emu_start')
+  const guest=new Arm64(uc,binary,{oil})
+  t.after(()=>guest.close())
+  const {entry}=guest.image,helper=entry+0x400
+  const src=guest.alloc(32),dest=guest.alloc(32)
+  guest.write(src,new Uint8Array(32).fill(61))
+  assert.equal(guest.call(entry,[src,dest])[0],37n)
+  assert.deepEqual(guest.read(dest,32),guest.read(src,32))
+  const stops=starts.mock.calls.map(call=>Number(call.arguments[2]))
+  assert.equal(guest.translationStops.size,8)
+  assert.equal(stops[0],guest.returnAddress)
+  assert.equal(stops[1],guest.translationStops.get(helper))
+  assert.ok(stops.indexOf(guest.translationStops.get(entry+8))>1)
+  for(const stop of guest.translationStops.values())assert.ok(stops.includes(stop))
+  assert.equal(guest.instructions,2+copy.length*2+4)
+})

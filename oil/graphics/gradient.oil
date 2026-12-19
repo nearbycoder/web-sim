@@ -1,0 +1,162 @@
+// Each stop holds a position (parts per billion), packed RGB and opacity.
+// A gradient may have equal adjacent offsets, for an abrupt transition.
+const DIVIDEND:u64 = 30;
+const DIVISOR:u64 = 31;
+const DOUBLE_ONE:u64 = 4607182418800017408;
+
+fn stop(index:u64) -> u64 { PAYLOAD+3*(index & 63) }
+export fn gradient_count(n:u64) -> bool { n >= 2 && n <= 64 }
+// Nonnegative finite IEEE doubles are ordered by their unsigned bits.
+// Validate the original locations, including very small descending pairs,
+// before quantizing them for rasterization. Both signs of zero map to 0.
+fn valid_stops(n:u64,limit:u64) -> bool needs { native } {
+    fold i in range(n) with valid = true {
+        let p = stop(i);
+        let t = cell(p);
+        valid && t <= limit && (i == 0 || cell(sat_sub(p,3)) <= t)
+    }
+}
+fn even_offset(index:u64,last:u64) -> u64 {
+    if last == 0 { 0 } else { ((index & 63)*1000000000+(last & 63)/2)/last }
+}
+fn evenly_spaced(n:u64) -> bool needs { native } {
+    let last = sat_sub(n,1);
+    fold i in range(n) with same = true { same && cell(stop(i)) == even_offset(i,last) }
+}
+export fn gradient_stops(n:u64,locations:bool) -> bool needs { native } {
+    if !gradient_count(n) { false } else {
+        if locations { valid_stops(n,DOUBLE_ONE) } else {
+            let last = sat_sub(n,1);
+            for i in range(n) { save(stop(i),even_offset(i,last)) };
+            true
+        }
+    }
+}
+
+// Reduce the direction vector once. Only a sum and a multiply are
+// needed to project each pixel center onto the gradient line.
+fn divisor(dx:i64,dy:i64) -> i64[1..=500000000] needs { native } {
+    save(DIVIDEND,magnitude(dx));
+    save(DIVISOR,magnitude(dy));
+    while cell(DIVISOR) != 0 {
+        let b = cell(DIVISOR);
+        if b > 0 {
+            save(DIVISOR,cell(DIVIDEND)%b);
+            save(DIVIDEND,b)
+        }
+    };
+    let d = cell_i64(DIVIDEND);
+    if d < 1 { 1 } else { if d > 500000000 { 500000000 } else { d } }
+}
+fn precision(extent:u64) -> i64[1..=100000] {
+    if extent <= 500000000 { 1 } else {
+    if extent <= 5000000000 { 10 } else {
+    if extent <= 50000000000 { 100 } else {
+    if extent <= 500000000000 { 1000 } else {
+    if extent <= 5000000000000 { 10000 } else { 100000 }
+    }}}}
+}
+fn component(n:i64,unit:i64[1..=100000]) -> i64[-500000000..=500000000] {
+    let v = n/unit;
+    if v < -500000000 { -500000000 } else { if v > 500000000 { 500000000 } else { v } }
+}
+fn segment(value:u64,last:u64) -> u64 needs { native } {
+    if last == 1 { 0 } else {
+        fold i in range(6) with left = 0 {
+            let step = if i == 0 { 32 } else { if i == 1 { 16 } else {
+                if i == 2 { 8 } else { if i == 3 { 4 } else { if i == 4 { 2 } else { 1 } } }
+            } };
+            let candidate = wrap_add(left,step);
+            if candidate < last && cell(stop(candidate)) < value { candidate } else { left }
+        }
+    }
+}
+fn mix(a:u64,b:u64,x:u64[0..=10000000000],y:u64[0..=10000000000],d:u64[1..=10000000000]) -> u64 {
+    ((a & 255)*x+(b & 255)*y+d/2)/d
+}
+fn interpolate(at:u64,value:u64,last:u64) -> unit needs { native } {
+    let left = stop(segment(value,last)) & 2047;
+    let start = cell(left);
+    let end = cell(left+3);
+    let span = sat_sub(end,start);
+    let d = if span < 1 { 1 } else { if span > 10000000000 { 10000000000 } else { span } };
+    let offset = sat_sub(value,start);
+    let y = if offset > 10000000000 { d } else { if offset > d { d } else { offset } };
+    let x = sat_sub(d,y);
+    let a = cell(left+1);
+    let b = cell(left+4);
+    let alpha = (cell(left+2) & 1048575)*x+(cell(left+5) & 1048575)*y;
+    let start_byte = at & 33554431;
+    byte(start_byte,mix(a,b,x,y,d));
+    byte(start_byte+1,mix(a/256,b/256,x,y,d));
+    byte(start_byte+2,mix(a/65536,b/65536,x,y,d));
+    byte(start_byte+3,(alpha*255+d*500000)/(d*1000000))
+}
+
+fn raster_gradient(n:u64,x:i64,y:i64,u:i64,v:i64) -> unit needs { native } {
+    let width = cell(COLUMNS) & 16383;
+    let height = cell(ROWS) & 16383;
+    spend(width*height,false);
+    let ax = scaled(coordinate(x)-metric(ORIGIN_X));
+    let ay = scaled(coordinate(y)-metric(ORIGIN_Y));
+    let bx = scaled(coordinate(u)-coordinate(x));
+    let by = scaled(coordinate(v)-coordinate(y));
+    let scale = precision(larger(larger(magnitude(ax),magnitude(ay)),larger(magnitude(bx),magnitude(by))));
+    let dx = component(bx,scale);
+    let dy = component(by,scale);
+    let common = divisor(dx,dy);
+    let nx = dx/common;
+    let ny = dy/common;
+    let unit:i64 = 1000000/scale;
+    let initial = unsigned((unit/2-component(ax,scale))*nx+(unit/2-component(ay,scale))*ny);
+    let across = unsigned(unit*nx);
+    let down = unsigned(unit*ny);
+    let length = unsigned(dx*nx+dy*ny);
+    // Scale the stop positions once, preserving exact fractions on
+    // common axes while bounding even the largest channel products.
+    let last = sat_sub(n,1) & 63;
+    // Keep evenly spaced stops as exact ratios i/(n-1). Rounding a
+    // position separately can put a half-channel just below its tie.
+    let uniform = n > 2 && evenly_spaced(n);
+    let factor = if last == 0 { 1 } else { if uniform { last } else { 1 } };
+    let reduction = length/(10000000000/factor)+1;
+    let span = length/reduction & 17179869183;
+    for k in range(n) {
+        let slot = stop(k);
+        let location = cell(slot) & 1073741823;
+        save(sat_add(slot,2),opacity(cell_i64(sat_add(slot,2))));
+        save(slot,if uniform { (k & 63)*span } else { (location*span+500000000)/1000000000 })
+    };
+    for j in range(height) {
+        let row = wrap_add(initial,wrap_mul(j,down));
+        for i in range(width) {
+            let t = wrap_add(row,wrap_mul(i,across));
+            let value = if t >= 9223372036854775808 { 0 } else { if t >= length { span } else { t/reduction } };
+            interpolate(OUTPUT+4*(j*width+i),wrap_mul(value,factor),last)
+        }
+    }
+}
+
+fn gradient(stops_ref:u64,n:u64,x:i64,y:i64,u:i64,v:i64) -> unit needs { native } {
+    if gradient_count(n) {
+        for i in range(n) {
+            let mark = scope_mark();
+            let entry = ref_item(stops_ref,i);
+            let col = get_ref(entry,"color");
+            let p = stop(i);
+            save(p,quantize(real_bits(get_ref(entry,"offset")),1000000000));
+            save(p+1,color_rgb(col));
+            save(p+2,quantize(real_bits(ref_item(col,3)),1000000));
+            scope_release(mark)
+        }
+    };
+    if !gradient_count(n) || !valid_stops(n,1000000000) { drawing_error("Invalid CGGradient stops") }
+    else { if cell(MODE) == CANVAS {
+        canvas_gradient();
+        for i in range(n) { canvas_stop(i,cell(stop(i))) };
+        canvas_shade()
+    } else { if cell(MODE) == PDF {
+        pdf_color(cell(PAYLOAD+1),false);
+        pdf_paint(0)
+    } else { raster_gradient(n,x,y,u,v) } } }
+}

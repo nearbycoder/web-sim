@@ -1,0 +1,186 @@
+// Construct Swift's ARM64 metadata. Host objects index records by address,
+// while Oil decides allocation widths and what the guest should observe.
+// Write every full VWT through a single checked Unicorn transfer.
+const WITNESS_WORDS:u64 = 392;
+private fn track_width(address:u64,width:u64) -> unit needs {native} {
+    map_set(guest_state("vwt"),numeric_ref(address),numeric_ref(width))
+}
+private fn write_witness(address:u64,size:u64,stride:u64,flags:u64,extra:u64) -> unit needs {native} {
+    let handlers=guest_state("handlers");
+    for i in range(8) { data_save(WITNESS_WORDS+i,number_item(handlers,i)) };
+    data_save(WITNESS_WORDS+8,size);
+    data_save(WITNESS_WORDS+9,stride);
+    data_save(WITNESS_WORDS+10,wrap_mul(extra,4294967296)|flags);
+    for i in range(3) { data_save(WITNESS_WORDS+11+i,number_item(handlers,i+11)) };
+    write_buffer(address,WITNESS_WORDS*8,112);
+    track_width(address,size)
+}
+private fn install_tag_handlers(address:u64) -> unit needs {native} {
+    let handlers=guest_state("handlers");
+    data_save(WITNESS_WORDS,number_item(handlers,6));
+    data_save(WITNESS_WORDS+1,number_item(handlers,7));
+    write_buffer(address,WITNESS_WORDS*8,16)
+}
+extern fn new_type_record(meta:u64) -> u64 needs {native};
+extern fn mark_tagged_enum(meta:u64) -> unit needs {native};
+extern fn put_u32(address:u64,value:u64) -> unit needs {native};
+extern fn offset_vector(start:u64,count:u64) -> u64 needs {native};
+extern fn write_offsets(address:u64,layout:u64,object:bool) -> unit needs {native};
+extern fn async_entry(name:bytes,addr:u64,frame:u64) -> unit needs {native};
+
+fn write_u32(address:u64,value:u64) -> unit needs {native} { put_u32(address,value) }
+fn write_header(address:u64,a:u64,b:u64,c:u64) -> unit needs {native} {
+    store_pointer(address,a); store_pointer(sat_add(address,8),b); store_pointer(sat_add(address,16),c)
+}
+fn table_error(proto:u64) -> unit needs {native} {
+    fail_ref(concat_text(text("Unsupported conformance "),by_address("names",proto)))
+}
+
+// Async function pointers must be bound before synthesizing any value
+// witness tables. Defer only the two kinds of globals that need handlers.
+export fn initial_binding(name:bytes,address:u64) -> u64 needs {native} {
+    if !starts(name,"_$s") { 0 }
+    else { if ends(name,"Tu") { async_entry(name,address,128); 0 }
+    else { if ends(name,"WV") { 1 }
+    else { if ends(name,"N") { 2 }
+    else {
+        if ends(name,"FWC") {
+            let tag=if has(name,"background") { 2 } else { if has(name,"inactive") || has(name,"regular") { 1 } else { 0 } };
+            write_u32(address,tag)
+        };
+        0
+    } } } }
+}
+
+export fn native_type(name:bytes,address:u64,kind:u64) -> unit needs {native} {
+    if kind==1 {
+        let size=value_bytes(name);
+        let witness=make_witness(if size==0 { 8 } else { sat_sub(size,1) },address,0,0);
+    } else {
+        let meta=framework_metadata(name,address,false,false,0);
+    }
+}
+
+export fn make_witness(size:u64,address:u64,alignment:u64,extra:u64) -> u64 needs {native} {
+    if size>4194304 { coding_fault("Invalid Swift value size") };
+    let align=if alignment==0 { value_alignment(size) } else { alignment };
+    if align>256 || (align & sat_sub(align,1))!=0 { coding_fault("Invalid Swift value alignment") };
+    let v=if address==0 { reserve_bytes(128) } else { address };
+    write_witness(v,size,value_stride(size,align),witness_flags(size,align),extra);
+    v
+}
+
+fn write_state_offsets(meta:u64,offset:u64) -> unit needs {native} {
+    let pair=wrap_mul(offset,4294967296);
+    store(sat_add(meta,16),pair);
+    store(sat_add(meta,24),pair)
+}
+
+export fn framework_metadata(name:bytes,address:u64,tuple:bool,known:bool,supplied:u64) -> u64 needs {native} {
+    // A tuple contains a header and up to 64 (metadata, offset) pairs.
+    let width=if known { 0 } else { value_bytes(name) };
+    let size=if known { supplied } else { if width==0 { 32 } else { sat_sub(width,1) } };
+    if size>4194304 { coding_fault("Invalid Swift value size") };
+    let p=if address!=0 { address } else { sat_add(reserve_bytes(if tuple { 1072 } else { 192 }),16) };
+    let v=make_witness(size,0,0,0);
+    write_header(sat_sub(p,8),v,512,0);
+    if equal(name,"LazyState") { write_state_offsets(p,24) }
+    else { if equal(name,"UIApplicationDelegateAdaptor") || equal(name,"Environment") || equal(name,"State") {
+        write_state_offsets(p,8)
+    } };
+    let type=new_type_record(p);
+    let key=call_field("key");
+    set_ref(type,"name",call_field("name"));
+    set_ref(type,"key",key);
+    set_number(type,"size",size);
+    map_set(guest_state("typesByAddress"),numeric_ref(p),type);
+    map_set(guest_state("metadata"),key,numeric_ref(p));
+    if size==0 || equal(name,"SS") || equal(name,"String") { mark_tagged_enum(p) };
+    p
+}
+
+// Read indices before writing the offset vector. Swift can place it over the
+// input vector, including for classes whose offsets occupy full-width words.
+fn initialize_record(object:bool) -> unit needs {native} {
+    let p=read_register(0);
+    let count=read_register(2);
+    let dest=read_register(4);
+    let size=record_layout(read_register(3),count,object);
+    let alignment=cell(374);
+    let width=if object { 8 } else { 4 };
+    if count!=0 && !mapped_bytes(dest,wrap_mul(count,width)) { coding_fault("Invalid Swift field output") };
+    let target=if object { sat_add(p,48) } else { sat_add(load_pointer(sat_sub(p,8)),64) };
+    if !mapped_bytes(target,if object { 8 } else { 24 }) { coding_fault("Invalid Swift metadata output") };
+    let layout=offset_vector(FIELD_OFFSETS,count);
+    write_offsets(dest,layout,object);
+    let type=by_address("typesByAddress",p);
+    if type!=0 {
+        set_ref(type,"layout",layout);
+        set_number(type,"size",if object { 8 } else { size });
+        if object { set_number(type,"instanceSize",size) }
+    };
+    if object {
+        store(target,size | wrap_mul(sat_sub(alignment,1),4294967296));
+        update_ivars(p,count)
+    } else {
+        write_header(target,size,value_stride(size,alignment),witness_flags(size,alignment));
+        track_width(sat_sub(target,64),size)
+    };
+    set(0,0); set(1,0)
+}
+
+fn initialize_enum(single:bool) -> unit needs {native} {
+    let meta=read_register(0);
+    let v=load_pointer(sat_sub(meta,8));
+    let count=if single { 1 } else { read_register(2) };
+    if count>2048 { coding_fault("Invalid Swift enum case count") };
+    let type=by_address("typesByAddress",meta);
+    let desc=number(type,"desc");
+    let empty=if single && desc!=0 { load_u32(sat_add(desc,24)) } else { 0 };
+    let size=enum_layout(read_register(if single { 2 } else { 3 }),count,single,empty);
+    if !mapped_bytes(sat_add(v,48),40) || !single && !mapped_bytes(sat_add(meta,16),8) {
+        coding_fault("Invalid Swift enum output")
+    };
+    // Keep every bit of the extra-inhabitant count in guest memory.
+    write_buffer(sat_add(v,72),375*8,16);
+    store_pointer(sat_add(v,64),size);
+    if !single { store_pointer(sat_add(meta,16),cell(374)) };
+    // Replace resilient lookup thunks before Optional<Enum> can recurse.
+    install_tag_handlers(sat_add(v,48));
+    track_width(v,size);
+    if type!=0 {
+        set_number(type,"size",size);
+        set_number(type,"enumTag",cell(377));
+        if cell(377)!=0 { mark_tagged_enum(meta) }
+    }
+}
+
+export fn conformance_table(desc:u64,meta:u64) -> u64 needs {native} {
+    let cached=number(by_address("tables",desc),"addr");
+    if cached!=0 { cached } else {
+        let imported=!guest_function(desc);
+        let proto=if imported { desc } else { relative(desc,true) };
+        let pattern=if imported { 0 } else { relative(sat_add(desc,8),false) };
+        let address=if pattern!=0 { pattern } else { reserve_bytes(256) };
+        if pattern==0 { store_pointer(address,desc) };
+        // No table becomes visible until all resilient records were read.
+        let count=if imported { 0 } else { witness_requirements(desc,if pattern!=0 { 0 } else { address }) };
+        if count>2048 { table_error(proto) };
+        let table=new_record();
+        let requirements=new_map();
+        let names=guest_state("names");
+        for i in range(count) {
+            let slot=sat_add(REQUIREMENTS,wrap_mul(i,2));
+            let req=cell(slot);
+            let name=map_get(names,numeric_ref(req));
+            map_set(requirements,if truthy(name) { name } else { pointer_text(req) },numeric_ref(cell(sat_add(slot,1))))
+        };
+        set_ref(table,"proto",map_get(names,numeric_ref(proto)));
+        set_number(table,"desc",desc);
+        set_number(table,"meta",meta);
+        set_number(table,"addr",address);
+        set_ref(table,"requirements",requirements);
+        map_set(guest_state("tables"),numeric_ref(desc),table);
+        address
+    }
+}

@@ -1,0 +1,159 @@
+// Each modifier slot owns a multiset of task IDs. A keyed task consumes
+// one equal ID from the previous generation. The guest's witness may run
+// arbitrary code, so keep the new map and both snapshots local to the pass.
+extern fn resume_cancelled(waiter:u64) -> unit needs {native};
+
+private fn launch_modifier(modifier:u64,slot:u64) -> unit needs {native} {
+    let desc = ref_number(modifier,"desc");
+    let task = new_record();
+    write_number(task,"handle",allocate(96));
+    write_number(task,"address",relative_at(desc));
+    write_number(task,"size",word32_at(sat_add(desc,4)));
+    copy_field(task,modifier,"context");
+    if slot != 0 {
+        let occurrence = new_record();
+        write_flag(task,"viewTask",true);
+        copy_field(occurrence,modifier,"id");
+        write_ref(occurrence,"task",task);
+        ref_push(slot,occurrence)
+    };
+    ref_push(guest_field("tasks"),task)
+}
+
+private fn visible_refresh(entry:u64,level:u64,id:u64,tree:u64) -> bool needs {native} {
+    let token = ref_number(entry,"refreshID");
+    if !ref_named(entry,"name","refresh") || !present(entry,"owner") || ref_number(entry,"level") != level
+        || token == 0 || (id != 0 && token != id) { false } else {
+        let page = ref_item(tree,ref_number(entry,"owner"));
+        ref_number(page,"refreshID") == token && !is_zero(page,"columnWidth")
+    }
+}
+
+// A gesture targets the refreshable page that owned the hit region. A
+// stale identifier must not run a newly mounted action at the same index.
+// Callers without a target retain the top sheet's last visible action.
+export fn pull_refresh(id:u64,blocked:bool) -> bool needs {native} {
+    if blocked { false } else {
+        let level = sheet_depth();
+        let modifiers = guest_field("modifiers");
+        let tree = guest_field("tree");
+        let count = ref_length(modifiers);
+        let chosen = fold i in range(count) with found = 0 {
+            if found != 0 { found } else {
+                let entry = ref_item(modifiers,sat_sub(count,sat_add(i,1)));
+                if visible_refresh(entry,level,id,tree) { entry } else { 0 }
+            }
+        };
+        if chosen == 0 { false } else {
+            launch_modifier(chosen,0);
+            true
+        }
+    }
+}
+
+private fn matches_task(a:u64,b:u64) -> bool needs {native} {
+    if a == 0 || b == 0 { a == b } else {
+        same_task_id(ref_number(a,"value"),ref_number(b,"value"),ref_number(a,"meta"),ref_number(b,"meta"),
+            ref_number(a,"size"),ref_number(b,"size"),ref_number(b,"witness"))
+    }
+}
+
+private fn mount_task(modifier:u64,previous:u64,active:u64) -> unit needs {native} {
+    let key = child_ref(modifier,"slot");
+    let id = child_ref(modifier,"id");
+    let slot = grouped_list(active,key);
+    // Multiple unkeyed modifiers on the same slot run only once.
+    if id != 0 || ref_length(slot) == 0 {
+        let old = mapped_ref(previous,key);
+        let count = ref_length(old);
+        let match_index = fold j in range(count) with found = count {
+            if found == count && matches_task(child_ref(ref_item(old,j),"id"),id) { j } else { found }
+        };
+        if match_index == count { launch_modifier(modifier,slot) }
+        else { ref_push(slot,remove_item(old,match_index)) }
+    }
+}
+
+private fn retire_slot(entry:u64,active:u64) -> unit needs {native} {
+    let key = ref_item(entry,0);
+    let records = ref_item(entry,1);
+    // A dirty pass can show a placeholder. Only retire a missing subtree
+    // after the rest of the mounted hierarchy has settled.
+    if is_dirty() && mapped_ref(active,key) == 0 { store_ref(active,key,records) } else {
+        for j in range(ref_length(records)) {
+            write_flag(child_ref(ref_item(records,j),"task"),"cancelled",true)
+        }
+    }
+}
+
+export fn bind_tasks() -> unit needs {native} {
+    let root = runtime_ref();
+    let active = new_map();
+    let previous = child_ref(root,"startedModifiers");
+    let prior = map_entries(previous);
+    let waiting = list_slice(child_ref(root,"waiters"),0);
+    let modifiers = child_ref(root,"modifiers");
+    for i in range(ref_length(modifiers)) {
+        let entry = ref_item(modifiers,i);
+        if ref_named(entry,"name","task") { mount_task(entry,previous,active) }
+    };
+    for i in range(ref_length(prior)) { retire_slot(ref_item(prior,i),active) };
+    // Sleeping is a cancellation point. The guest's throwing path runs
+    // defer handlers and releases the suspended frame.
+    for i in range(ref_length(waiting)) {
+        let waiter = ref_item(waiting,i);
+        if !ref_named(waiter,"reason","sleep") { continue };
+        let task = child_ref(waiter,"task");
+        if ref_flag(task,"viewTask") && ref_flag(task,"cancelled") { resume_cancelled(waiter) }
+    };
+    let tasks = child_ref(root,"tasks");
+    let live = new_list();
+    for i in range(ref_length(tasks)) {
+        let task = ref_item(tasks,i);
+        if ref_flag(task,"viewTask") && ref_flag(task,"cancelled") && ref_named(task,"status","complete") { continue };
+        ref_push(live,task)
+    };
+    write_ref(root,"tasks",live);
+    write_ref(root,"startedModifiers",active);
+    write_flag(root,"tasksChanged",false)
+}
+
+// A task's slot is stable across a redraw, even when earlier siblings
+// change. The occurrence ordinal distinguishes equal owner types.
+private fn slot_key(owner:u64,a:u64,b:u64,c:u64) -> u64 needs {native} {
+    let fields = single_item(owner);
+    ref_push(fields,numeric_ref(a));
+    ref_push(fields,numeric_ref(b));
+    ref_push(fields,numeric_ref(c));
+    join_text(fields,"/")
+}
+fn ensure_task_slot() -> unit needs {native} {
+    let owner = guest_field("building");
+    if owner != 0 && !present(owner,"taskSlot") {
+        let active = ref_number(runtime_ref(),"activeView");
+        let type = view_field(active,1);
+        let ordinal = fold i in range(active) with n = 0 {
+            if view_field(i,1) == type { sat_add(n,1) } else { n }
+        };
+        write_ref(owner,"taskSlot",slot_key(child_ref(owner,"meta"),ordinal,sheet_depth(),ref_number(owner,"route")))
+    }
+}
+fn add_task(keyed:bool,site:u64,desc:u64,capture:u64,meta:u64,witness:u64,value:u64,size:u64) -> unit needs {native} {
+    let owner = child_ref(guest_field("building"),"taskSlot");
+    let index = if keyed { 1 } else { 0 };
+    let key = slot_key(if owner != 0 { owner } else { literal_ref("root") },site,desc,index);
+    let item = new_modifier("task",capture);
+    write_ref(item,"task",text_ref(index,false));
+    write_number(item,"desc",desc);
+    write_ref(item,"slot",key);
+    if keyed {
+        let id = new_record();
+        write_number(id,"meta",meta);
+        write_number(id,"witness",witness);
+        write_number(id,"value",value);
+        write_number(id,"size",size);
+        write_ref(item,"id",id)
+    };
+    append_modifier(item);
+    write_flag(runtime_ref(),"tasksChanged",true)
+}
