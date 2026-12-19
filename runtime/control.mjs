@@ -8,236 +8,133 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, dirname } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { parseCommand } from '../agent/protocol.mjs';
+import { agent } from '../agent/rules.mjs';
 import { socketPath } from '../agent/client.mjs';
-import { byId, devices, metrics } from './devices.mjs';
-import { assertCompatible, defaultDeviceId, supportedPlatforms, supportsPlatform } from './platforms.mjs';
+import { observations } from './agent.mjs';
 
 const uid = () => randomBytes(6).toString('hex');
 
 async function chrome() {
   if (process.env.WEB_SIM_CHROME) return process.env.WEB_SIM_CHROME;
-  const paths = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
-  for (const folder of process.env.PATH.split(delimiter)) {
-    for (const name of ['google-chrome-stable','google-chrome','chromium','chromium-browser']) paths.push(join(folder,name));
-  }
-  for (const path of paths) {
+  for (const path of observations.command('chrome_paths', process.env.PATH.split(delimiter), {join}))
     try { await access(path,1); return path; } catch {}
-  }
-  throw new Error('Install Chrome/Chromium or set WEB_SIM_CHROME before starting Web Sim. Manual tabs also work.');
-}
-
-function catalog({os,search = ''}, app) {
-  const q = search.toLowerCase();
-  const dimensions = ({px,py,width,height}) => ({pixels:[px,py],layout:[width,height]});
-  return devices.filter(d => (!os || d.os === os) && (!app || supportsPlatform(app,d.os)) &&
-    [d.name,d.id,d.family].some(s => s.toLowerCase().includes(q))).map(d => ({
-    id:d.id,name:d.name,os:d.os,scale:d.scale,...dimensions(metrics(d)),inner:d.inner ? dimensions(metrics(d,true)) : undefined,
-  }));
+  throw new Error(agent.control_error('chrome_missing'));
 }
 
 // Only the owner of this Unix socket may issue commands. The same-origin browser
 // channel can announce its own state and answer a pending request for its own tab.
-export function control(port, manifest, installIPA) {
-  const sessions = new Map();
-  const children = new Map();
-  const waiting = new Map();
-  const web = new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:40*1024*1024});
-  let stopping = false;
-  let installing = Promise.resolve();
+export function control(port, manifest, installBuild) {
+  const sessions = new Map(), children = new Map(), waiting = new Map();
+  const web = new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:agent.response_bytes()});
+  let stopping = false, installing = Promise.resolve();
 
   function connect(client) {
-    const session = uid();
-    let owner;
-    const pending = new Map();
-    let tail = Promise.resolve();
-    function request(name,args) {
-      return new Promise((resolve,reject) => {
-        if (client.readyState !== 1) return reject(new Error('Tab closed.'));
-        const id = uid();
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error('Tab timed out. Check that the app is responsive.'));
-        }, Math.max(18000,(args.timeout || args.duration || 0) + (args.delay || 0) + (args.hold || 0) + 5000));
-        pending.set(id,{resolve,reject,timer});
-        client.send(JSON.stringify({id,name,args}));
-      });
-    }
+    const session = uid(), pending = new Map();
+    let tail = Promise.resolve(), inputs = tail;
+    const request = (name,args) => new Promise((resolve,reject) => {
+      if (client.readyState !== 1) return reject(new Error(agent.control_error('tab_closed')));
+      const id = uid();
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(agent.control_error('tab_timeout')));
+      }, agent.command_timeout(args.timeout||0,args.duration||0,args.delay||0,args.hold||0));
+      pending.set(id,{resolve,reject,timer});
+      client.send(JSON.stringify({id,name,args}));
+    });
     const tab = {
       session,
       send(name,args) {
-        const result = tail.then(() => request(name,args));
-        tail = result.catch(() => {});
+        // A sample may observe concurrent input. A pending install, launch,
+        // capture or other command still forms an ordering barrier.
+        const lane = agent.command_lane(name);
+        const ready = lane === 'input' ? inputs : Promise.all([tail,inputs]).then(() => {});
+        const result = ready.then(() => request(name,args));
+        const settled = result.then(() => {},() => {});
+        if (lane !== 'input') tail = settled;
+        inputs = lane === 'observe' ? ready : settled;
         return result;
       },
     };
+    const ctx = {sessions,children,waiting,pending,tab,session,clear:clearTimeout,
+      send:m => client.send(JSON.stringify(m)),reject:(p,e) => p.reject(new Error(e))};
     client.on('error', () => client.terminate());
-    client.on('close', () => {
-      sessions.delete(session);
-      for (const p of pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(new Error('The tab disconnected.'));
-      }
-      pending.clear();
-    });
+    client.on('close', () => observations.command('ws_close',ctx));
     client.on('message', data => {
-      let message;
-      try { message = JSON.parse(data); } catch { return; }
-      if (!message || typeof message !== 'object') return;
-      if (message.type === 'status') {
-        if (!sessions.has(session)) {
-          owner = children.get(message.token);
-          if (owner) owner.session = session;
-          sessions.set(session,tab);
-          client.send(JSON.stringify({type:'connected',session}));
-        }
-        const {app,device,state,runtime} = message;
-        tab.status = {session,app,device,state,runtime,managed:!!owner};
-        if (owner && waiting.has(owner.token)) waiting.get(owner.token).resolve(tab.status);
-        return;
-      }
-      const item = pending.get(message.id);
-      if (!item) return;
-      clearTimeout(item.timer);
-      pending.delete(message.id);
-      if (message.error) item.reject(new Error(message.error));
-      else item.resolve({...message.result,session});
+      try { const m = JSON.parse(data); if (m && typeof m === 'object') observations.command('ws_message',ctx,m); } catch {}
     });
+  }
+
+  async function selection(name,args) {
+    const builds = agent.needs_build(name,!!args.app) ? (await manifest()).builds : undefined;
+    return observations.selection(name,args,builds);
   }
 
   async function open(args) {
-    const {builds} = await manifest();
-    const requested = byId.get(args.device);
-    if (args.device && !requested) throw new Error('Unknown device. See devices.');
-    const app = builds.find(a => args.app ? a.id === args.app :
-      requested ? supportsPlatform(a,requested.os) : supportedPlatforms(a).length);
-    if (!app) throw new Error(args.app ? 'Unknown build. See apps.' : 'No compatible build available. See apps.');
-    const device = requested || byId.get(defaultDeviceId(app));
-    assertCompatible(app,device);
-    if (args.fold && !device.inner) throw new Error('Choose a foldable device.');
-    if (app.landscapeOnly && args.orientation === 'portrait') throw new Error('This app requires landscape.');
-    const binary = await chrome();
-    const profile = await mkdtemp(join(tmpdir(),'web-sim-'));
+    const {app,device,query} = await selection('open',args);
+    const binary = await chrome(), profile = await mkdtemp(join(tmpdir(),'web-sim-'));
     const token = randomBytes(16).toString('hex');
-    const query = new URLSearchParams({app:app.id,device:device.id});
-    if (args.fold === 'open') query.set('fold','open');
-    if (args.orientation && (args.orientation === 'landscape') !== metrics(device,args.fold === 'open').landscape) query.set('rotate','1');
-    const gpu = process.env.WEB_SIM_GPU || (process.platform === 'linux' && existsSync('/dev/dri/renderD128') ? 'vulkan' : 'auto');
-    const child = spawn(binary,[
-      '--headless','--no-first-run','--no-default-browser-check','--disable-background-networking',
-      ...(gpu === 'vulkan' ? ['--enable-gpu','--use-angle=vulkan','--use-gl=angle','--enable-features=Vulkan','--disable-vulkan-surface'] : []),
-      ...(process.env.WEB_SIM_BENCHMARK === '1' ? ['--disable-gpu-vsync','--disable-frame-rate-limit'] : []),
-      '--disable-background-timer-throttling','--disable-renderer-backgrounding','--window-size=1280,900',
-      '--user-data-dir=' + profile,'http://127.0.0.1:' + port + '/?' + query + '#agent=' + token,
-    ],{stdio:'ignore'});
-    const owner = {token,child};
-    children.set(token,owner);
+    const vulkan = agent.headless_vulkan(process.env.WEB_SIM_GPU||'',process.platform==='linux',existsSync('/dev/dri/renderD128'));
+    const child = spawn(binary,observations.command('chrome_args',{
+      vulkan,benchmark:process.env.WEB_SIM_BENCHMARK === '1',profile,port,query:'' + new URLSearchParams(query),token,
+    }),{stdio:'ignore'});
+    children.set(token,{token,child});
     const done = new Promise((resolve,reject) => waiting.set(token,{resolve,reject}));
     const timer = setTimeout(() => {
-      waiting.get(token)?.reject(new Error('Chrome did not connect. Check WEB_SIM_CHROME or open a tab manually.'));
+      waiting.get(token)?.reject(new Error(agent.control_error('connect_timeout')));
       child.kill();
-    },25000);
+    },agent.connect_timeout());
     child.once('error', error => waiting.get(token)?.reject(error));
     child.once('close', () => {
       children.delete(token);
-      waiting.get(token)?.reject(new Error('Headless Chrome exited before connecting.'));
+      waiting.get(token)?.reject(new Error(agent.control_error('chrome_exited')));
       rm(profile,{recursive:true,force:true,maxRetries:4}).catch(console.warn);
     });
-    try {
-      const status = await done;
-      if (status.app !== app.id || status.device !== device.id) {
-        child.kill();
-        throw new Error('Chrome did not select the requested app and device.');
-      }
-      return status;
-    }
+    try { return observations.command('verify_open',child,app,device,await done); }
     finally { clearTimeout(timer); waiting.delete(token); }
-  }
-
-  function selectedTab(session) {
-    if (!sessions.size) throw new Error('No connected tabs. Open http://localhost:' + port + ' or use open.');
-    const tab = session ? sessions.get(session) : sessions.size === 1 && sessions.values().next().value;
-    if (!tab) throw new Error('Specify one of the session IDs from sessions.');
-    return tab;
   }
 
   async function dispatch(name,input) {
     const args = parseCommand(name,input);
-    switch (name) {
-      case 'sessions': return Array.from(sessions.values(),tab => tab.status);
-      case 'devices': {
-        const app = args.app && (await manifest()).builds.find(a => a.id === args.app);
-        if (args.app && !app) throw new Error('Unknown build. See apps.');
-        return catalog(args,app);
-      }
-      case 'apps': {
-        const {device,builds} = await manifest();
-        return {android:device,builds:builds.map(app => {
-          const {id,title,version,engine,targets} = app;
-          return {id,title,version,engine,targets,platforms:supportedPlatforms(app)};
-        })};
-      }
-      case 'install': {
-        // Only a request on the private Unix socket may read local files.
-        // The live tab receives a catalog ID and never sees a host file path.
-        const tab = args.session || args.launch || sessions.size ? selectedTab(args.session) : undefined;
-        const operation = installing.then(async () => {
-          const app = await installIPA(args.path);
-          const {id,title,version} = app;
-          let launched = false;
-          if (tab) {
-            try {
-              // Refresh the iOS library even on an Android tab. The browser
-              // switches platform only when the command requested a launch.
-              const reply = await tab.send('install',{app:id,launch:args.launch});
-              if (reply.app !== id || reply.launched !== args.launch) throw new Error('The tab did not confirm the requested installation.');
-              if (reply.launched) assertCompatible(app,byId.get(reply.device));
-              launched = reply.launched;
-            }
-            catch (error) { throw new Error('Installed ' + id + ' locally, but the tab could not update. ' + error.message); }
-          }
-          return {app:id,title,version,installed:true,launched,session:tab?.session};
-        });
-        installing = operation.catch(() => {});
-        return operation;
-      }
-      case 'open': return open(args);
+    const {route,tab,value} = observations.command('server_route',{sessions,children,port},args,name);
+    if (value !== undefined) return value;
+    if (route === 'devices') return observations.devices(args,(await selection(name,args)).app);
+    if (route === 'apps') return observations.apps(await manifest());
+    if (route === 'open') return open(args);
+    if (route === 'publish' || route === 'install') {
+      // Only a request on the private Unix socket may read local files.
+      // The live tab receives a catalog ID and never sees a host file path.
+      const target = route === 'publish' ? tab : undefined;
+      const operation = installing.then(async () => {
+        const app = await installBuild(args.path);
+        let launched = false;
+        if (target) {
+          try { launched = observations.confirm(app,args,await target.send('install',{app:app.id,launch:args.launch})); }
+          catch (error) { throw new Error(agent.control_error('install_tab').replace('%1',app.id) + error.message); }
+        }
+        return observations.receipt(app,launched,target?.session);
+      });
+      installing = operation.catch(() => {});
+      return operation;
     }
-    const tab = selectedTab(args.session);
-    if (name === 'launch') {
-      const requested = byId.get(args.device);
-      if (args.device && !requested) throw new Error('Unknown device. See devices.');
-      const app = args.app && (await manifest()).builds.find(a => a.id === args.app);
-      // Browser-only imports are known only in the tab. Let its selector
-      // validate those and resolve app-only launches against its current model.
-      if (app && requested) assertCompatible(app,requested);
-      const reply = await tab.send(name,args);
-      if ((args.app && reply.app !== args.app) || (args.device && reply.device !== args.device))
-        throw new Error('The tab did not select the requested app or device.');
-      if (app) assertCompatible(app,byId.get(reply.device));
-      return reply;
-    }
-    if (name === 'close') {
-      const owner = Array.from(children.values()).find(c => c.session === tab.session);
-      if (!owner) throw new Error('Only headless sessions created by open can be closed.');
-      owner.child.kill();
-      return {closed:tab.session};
+    if (route === 'launch') {
+      const {app} = await selection(name,args);
+      return observations.command('verify_launch',app,args,await tab.send(name,args));
     }
     return tab.send(name,args);
   }
 
   const local = createServer(async (req,res) => {
     res.setHeader('Content-Type','application/json');
-    if (req.method !== 'POST' || req.url !== '/command') return res.writeHead(404).end();
+    if (!agent.accepts_command(req.method,req.url)) return res.writeHead(404).end();
     try {
-      let raw = '';
+      let raw = '', bytes = 0;
       req.setEncoding('utf8');
       for await (const chunk of req) {
+        if ((bytes += Buffer.byteLength(chunk)) > agent.command_bytes()) throw new Error(agent.control_error('too_large'));
         raw += chunk;
-        if (raw.length > 16384) throw new Error('Command too large.');
       }
       const {name,args} = JSON.parse(raw);
-      const result = await dispatch(name,args);
-      res.end(JSON.stringify({result}));
+      res.end(JSON.stringify({result:await dispatch(name,args)}));
     } catch (error) { res.writeHead(400).end(JSON.stringify({error:error.message})); }
   });
 
@@ -251,10 +148,7 @@ export function control(port, manifest, installIPA) {
       await once(local,'listening');
       await chmod(path,0o600);
     },
-    upgrade(req,socket,head) {
-      if (stopping) return socket.destroy();
-      web.handleUpgrade(req,socket,head,connect);
-    },
+    upgrade(req,socket,head) { if (stopping) socket.destroy(); else web.handleUpgrade(req,socket,head,connect); },
     close() {
       stopping = true;
       for (const child of children.values()) child.child.kill();

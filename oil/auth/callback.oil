@@ -1,0 +1,334 @@
+// Authentication callback validation, link cleaning, route matching and
+// continuation reformatting. A continuation page never replaces a response.
+record WordScan(start:u64, found:bool);
+
+fn space(c:u64) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+    c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+fn alphanumeric(c:u64) -> bool {
+    (c >= 48 && c <= 57) || ((c | 32) >= 97 && (c | 32) <= 122)
+}
+
+fn hex_digit(c:u64) -> bool {
+    (c >= 48 && c <= 57) || ((c | 32) >= 97 && (c | 32) <= 102)
+}
+
+fn trim_ref(s:u64, start:u64, end:u64) -> u64 needs {native} {
+    let n = sat_sub(end, start);
+    let first = fold i in range(n) with pos=end {
+        if pos != end { pos } else { if space(code_unit(s, sat_add(start, i))) { end } else { sat_add(start, i) } }
+    };
+    let last = fold i in range(sat_sub(end, first)) with pos=first {
+        let idx = sat_sub(sat_sub(end, 1), i);
+        if pos != first { pos } else { if space(code_unit(s, idx)) { first } else { sat_add(idx, 1) } }
+    };
+    slice(s, first, last)
+}
+
+fn has_word(s:u64, word:bytes) -> bool needs {native} {
+    if s == 0 { false } else {
+        let n = size(s);
+        let scan = fold i in range(sat_add(n, 1)) with st=WordScan(0, false) {
+            if st.found { st } else {
+                let sep = i == n || space(code_unit(s, i));
+                if !sep { st } else {
+                    let hit = i > st.start && is_text(slice(s, st.start, i), word);
+                    WordScan(sat_add(i, 1), hit)
+                }
+            }
+        };
+        scan.found
+    }
+}
+
+fn put_or_null(obj:u64, key:bytes, val:u64) -> unit needs {native} {
+    if val == 0 { put_null(obj, key) } else { put(obj, key, val) }
+}
+
+export fn auth_expectation(request:u64, callback:u64) -> u64 needs {native} {
+    let url = parse_url(request);
+    let params = prop(url, "searchParams");
+    let out = object();
+    put(out, "callback", callback);
+    put(out, "provider", prop(url, "origin"));
+    put_or_null(out, "redirect", invoke1(params, "get", text("redirect_uri")));
+    put_or_null(out, "state", invoke1(params, "get", text("state")));
+    put_or_null(out, "client", invoke1(params, "get", text("client_id")));
+    put_or_null(out, "challenge", invoke1(params, "get", text("code_challenge")));
+    put_bool(out, "needsCode", has_word(invoke1(params, "get", text("response_type")), "code"));
+    out
+}
+
+export fn return_address(expected:u64) -> u64 needs {native} {
+    let cb = prop(expected, "callback");
+    let redirect = prop(expected, "redirect");
+    let scheme = prop(cb, "scheme");
+    let parsed = if truth(redirect) { parse_url(redirect) } else { 0 };
+    if parsed != 0 && scheme != 0 && same(prop(parsed, "protocol"), concat(lower(scheme), text(":"))) {
+        let host = prop(parsed, "host");
+        let head = concat(prop(parsed, "protocol"), if truth(host) { concat(text("//"), host) } else { text("") });
+        concat(head, prop(parsed, "pathname"))
+    } else {
+        let host = prop(cb, "host");
+        let path = prop(cb, "path");
+        let tail = if truth(host) {
+            concat(concat(text("//"), host), if truth(path) { path } else { text("") })
+        } else { text("") };
+        concat(concat(stringify(scheme), text(":")), tail)
+    }
+}
+
+fn is_web_url(url:u64) -> bool needs {native} {
+    let p = prop(url, "protocol");
+    is_text(p, "https:") || is_text(p, "http:")
+}
+
+fn has_credentials(url:u64) -> bool needs {native} {
+    truth(prop(url, "username")) || truth(prop(url, "password"))
+}
+
+export fn can_open_url(destination:u64, auth:bool, callback:u64) -> bool needs {native} {
+    open_request(is_web_url(destination), has_credentials(destination), auth, truth(prop(callback, "scheme")))
+}
+
+fn encoded_scheme_prefix(s:u64) -> bool needs {native} {
+    let n = size(s);
+    if n < 4 { false } else {
+        let c0 = code_unit(s, 0) | 32;
+        if !(c0 >= 97 && c0 <= 122) { false } else {
+            let pct = text_index(s, "%", 1);
+            if sat_add(pct, 2) >= n { false } else {
+                let ok_chars = fold i in range(sat_sub(pct, 1)) with ok=true {
+                    let c = code_unit(s, sat_add(i, 1));
+                    ok && (alphanumeric(c) || c == 95 || c == 43 || c == 46 || c == 45)
+                };
+                ok_chars && code_unit(s, sat_add(pct, 1)) == 51 && (code_unit(s, sat_add(pct, 2)) | 32) == 97
+            }
+        }
+    }
+}
+
+fn strip_wrappers(value:u64) -> u64 needs {native} {
+    let n = size(value);
+    if n < 3 { value } else {
+        let first = code_unit(value, 0);
+        let last = code_unit(value, sat_sub(n, 1));
+        let angle = first == 60 && last == 62 && fold i in range(sat_sub(n, 2)) with ok=true {
+            let c = code_unit(value, sat_add(i, 1));
+            ok && c != 60 && c != 62
+        };
+        let quote = first == 34 && last == 34 && fold i in range(sat_sub(n, 2)) with ok=true {
+            ok && code_unit(value, sat_add(i, 1)) != 34
+        };
+        if angle || quote { slice(value, 1, sat_sub(n, 1)) } else { value }
+    }
+}
+
+// Chrome appends a fragment directive for "Copy link to highlight". Remove
+// only that directive. A real OAuth fragment or encoded query must survive.
+export fn clean_return_link(input:u64) -> u64 needs {native} {
+    let trimmed = strip_wrappers(trim_ref(input, 0, size(input)));
+    let encoded = encoded_scheme_prefix(trimmed);
+    let decoded = if encoded { decode_uri(trimmed) } else { trimmed };
+    if encoded && decoded == 0 { trimmed } else {
+        let n = size(decoded);
+        let hash = text_index(decoded, "#", 0);
+        if hash >= n { decoded } else {
+            let directive = text_index(decoded, ":~:text=", sat_add(hash, 1));
+            if directive >= n { decoded } else {
+                slice(decoded, 0, if directive == sat_add(hash, 1) { hash } else { directive })
+            }
+        }
+    }
+}
+
+fn valid_formatted_text(s:u64) -> bool needs {native} {
+    let n = size(s);
+    fold i in range(n) with ok=true {
+        if !ok { false } else {
+            let c = code_unit(s, i);
+            if c <= 31 || space(c) { false } else {
+            if c == 37 {
+                sat_add(i, 2) < n && hex_digit(code_unit(s, sat_add(i, 1))) && hex_digit(code_unit(s, sat_add(i, 2)))
+            } else { true }}
+        }
+    }
+}
+
+fn registered_route(redirect:u64, url:u64) -> bool needs {native} {
+    if !truth(redirect) { true } else {
+        let expected = parse_url(redirect);
+        if expected == 0 ||
+           !same(prop(expected, "protocol"), prop(url, "protocol")) ||
+           !same(prop(expected, "host"), prop(url, "host")) ||
+           !same(prop(expected, "pathname"), prop(url, "pathname")) { false } else {
+            let ep = prop(expected, "searchParams");
+            let up = prop(url, "searchParams");
+            let names = param_keys(ep);
+            fold i in range(size(names)) with ok=true {
+                if !ok { false } else {
+                    let name = item(names, i);
+                    let q = invoke1(ep, "getAll", name);
+                    let a = invoke1(up, "getAll", name);
+                    let qn = size(q);
+                    qn == size(a) && fold j in range(qn) with same_all=true {
+                        same_all && same(item(q, j), item(a, j))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn select_url(ctx:u64, url:u64) -> unit needs {native} {
+    put(ctx, "url", url);
+    put(ctx, "fields", if url != 0 { url_fields(url) } else { 0 })
+}
+
+fn field_count(ctx:u64, key:bytes) -> u64 needs {native} {
+    size(invoke1(prop(ctx, "fields"), "getAll", text(key)))
+}
+
+fn field_nonempty(ctx:u64, key:bytes) -> bool needs {native} {
+    let v = invoke1(prop(ctx, "fields"), "get", text(key));
+    v != 0 && size(trim_ref(v, 0, size(v))) != 0
+}
+
+fn field_agrees(ctx:u64, key:bytes, expected_key:bytes) -> bool needs {native} {
+    same(invoke1(prop(ctx, "fields"), "get", text(key)), prop(prop(ctx, "expected"), expected_key))
+}
+
+fn response_field(i:u64) -> bytes {
+    if i == 0 { "code" } else { if i == 1 { "state" } else { if i == 2 { "error" } else {
+    if i == 3 { "error_description" } else { if i == 4 { "error_uri" } else {
+    if i == 5 { "iss" } else { "session_state" } } } } } }
+}
+
+fn response_problem(ctx:u64) -> bytes needs {native} {
+    let expected = prop(ctx, "expected");
+    let states = field_count(ctx, "state");
+    let codes = field_count(ctx, "code");
+    let errors = field_count(ctx, "error");
+    let expects_state = prop(expected, "state") != 0;
+    if states > 1 || codes > 1 || errors > 1 || (codes != 0 && errors != 0) { "ambiguous" }
+    else { if expects_state && states == 0 { "incomplete" }
+    else { if expects_state && !field_agrees(ctx, "state", "state") { "stale" }
+    else { if truth(prop(expected, "needsCode")) && !field_nonempty(ctx, "code") && !field_nonempty(ctx, "error") { "incomplete" }
+    else { "" } } } }
+}
+
+fn matches_route(ctx:u64) -> bool needs {native} {
+    let url = prop(ctx, "url");
+    let expected = prop(ctx, "expected");
+    let cb = prop(expected, "callback");
+    let scheme_ok = same(prop(url, "protocol"), concat(lower(prop(cb, "scheme")), text(":")));
+    let host = prop(cb, "host");
+    let host_ok = !truth(host) || (same(prop(url, "host"), lower(host)) && same(prop(url, "pathname"), prop(cb, "path")));
+    scheme_ok && host_ok && registered_route(prop(expected, "redirect"), url)
+}
+
+fn check_ctx(ctx:u64) -> bytes needs {native} {
+    let url = prop(ctx, "url");
+    let cb = prop(prop(ctx, "expected"), "callback");
+    if !truth(prop(cb, "scheme")) || url == 0 || has_credentials(url) { "format" } else {
+        if is_web_url(url) && field_count(ctx, "code") == 0 && field_count(ctx, "error") == 0 &&
+            (field_count(ctx, "redirect_uri") != 0 || field_count(ctx, "code_challenge") != 0) { "page" }
+        else { if !matches_route(ctx) { "route" }
+        else { response_problem(ctx) } }
+    }
+}
+
+fn repeated(ctx:u64) -> bool needs {native} {
+    field_count(ctx, "redirect_uri") > 1 || field_count(ctx, "client_id") > 1 || field_count(ctx, "code_challenge") > 1 ||
+        (fold i in range(7) with seen=false { seen || field_count(ctx, response_field(i)) > 1 })
+}
+
+fn conflicts(ctx:u64, field:bytes, expected_key:bytes) -> bool needs {native} {
+    field_count(ctx, field) != 0 && !field_agrees(ctx, field, expected_key)
+}
+
+fn select_link(ctx:u64, formatted:bool) -> unit needs {native} {
+    put(ctx, "value", prop(prop(ctx, "url"), "href"));
+    put_bool(ctx, "formatted", formatted)
+}
+
+fn decode_redirect(ctx:u64) -> bytes needs {native} {
+    let has_result = field_count(ctx, "code") != 0 || field_count(ctx, "error") != 0;
+    let page = !has_result && field_count(ctx, "state") != 0;
+    let nested = !field_agrees(ctx, "redirect_uri", "redirect");
+    if nested && has_result { "ambiguous" } else {
+        let redirect_val = invoke1(prop(ctx, "fields"), "get", text("redirect_uri"));
+        let target = if redirect_val != 0 { parse_url(redirect_val) } else { 0 };
+        if target == 0 { if nested { "format" } else { "route" } } else {
+            // A nested result must stand on its own. Nothing, including the
+            // expected state, may be filled in from a different request.
+            if !nested {
+                let target_params = prop(target, "searchParams");
+                let src = prop(ctx, "fields");
+                for i in range(7) {
+                    let field = response_field(i);
+                    if (has_result || equal(field, "state")) && field_count(ctx, field) != 0 {
+                        let ignored = invoke2(target_params, "append", text(field), invoke1(src, "get", text(field)));
+                    }
+                }
+            };
+            select_url(ctx, target);
+            let problem = check_ctx(ctx);
+            if len(problem) == 0 || (!nested && equal(problem, "incomplete")) {
+                select_link(ctx, true);
+                if !nested && page { "page" } else { problem }
+            } else { problem }
+        }
+    }
+}
+
+fn format_ctx(ctx:u64) -> bytes needs {native} {
+    let url = prop(ctx, "url");
+    let expected = prop(ctx, "expected");
+    if url == 0 || has_credentials(url) { "format" }
+    else { if !same(prop(url, "origin"), prop(expected, "provider")) ||
+              !truth(prop(expected, "needsCode")) ||
+              !truth(prop(expected, "redirect")) || !truth(prop(expected, "state")) ||
+              field_count(ctx, "redirect_uri") == 0 || !is_web_url(url) {
+        select_link(ctx, false);
+        check_ctx(ctx)
+    } else { if repeated(ctx) { "ambiguous" }
+    else { if conflicts(ctx, "client_id", "client") { "route" }
+    else { if conflicts(ctx, "state", "state") || conflicts(ctx, "code_challenge", "challenge") { "stale" }
+    else { decode_redirect(ctx) } } } } }
+}
+
+export fn evaluate_return(expected:u64, value:u64, format_mode:bool) -> u64 needs {native} {
+    let ctx = object();
+    put(ctx, "expected", expected);
+    put(ctx, "value", value);
+    put_bool(ctx, "formatted", false);
+    let ok_text = truth(value) && (!format_mode || valid_formatted_text(value));
+    let parsed = if ok_text { parse_url(value) } else { 0 };
+    select_url(ctx, parsed);
+    let problem = if format_mode { format_ctx(ctx) } else { check_ctx(ctx) };
+    let out = object();
+    put(out, "value", prop(ctx, "value"));
+    put(out, "formatted", prop(ctx, "formatted"));
+    put(out, "problem", if len(problem) != 0 { text(problem) } else { 0 });
+    out
+}
+
+export fn matches_callback(expected:u64, value:u64) -> bool needs {native} {
+    let res = evaluate_return(expected, value, false);
+    !truth(prop(res, "problem"))
+}
+
+export fn format_return_link(expected:u64, input:u64) -> u64 needs {native} {
+    evaluate_return(expected, clean_return_link(input), true)
+}
+
+export fn read_auth_return(expected:u64, input:u64) -> u64 needs {native} {
+    let res = format_return_link(expected, input);
+    let problem = prop(res, "problem");
+    let out = object();
+    if truth(problem) { put(out, "problem", problem) } else { put(out, "url", prop(res, "value")) };
+    out
+}

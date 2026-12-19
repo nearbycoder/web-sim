@@ -1,0 +1,154 @@
+// Tab profile reuse, scope identity, field validation, AES-GCM parameters
+// and per-scope FIFO scheduling for encrypted guest storage.
+extern fn reuse_profile(saved:bool, has_opener:bool, navigation:bytes) -> bool needs {native};
+extern fn valid_scope(profile:u64, bundle:u64, revision:u64) -> bool needs {native};
+extern fn enqueue(state:u64) -> u64 needs {native};
+extern fn queued_ticket(state:u64) -> u64 needs {native};
+extern fn complete(state:u64) -> u64 needs {native};
+extern fn first_ticket(state:u64) -> u64 needs {native};
+extern fn code_unit(value:u64, index:u64) -> u64 needs {native};
+extern fn concat(left:u64, right:u64) -> u64 needs {native};
+extern fn same_field(left:u64, right:u64, key:bytes) -> bool needs {native};
+extern fn map_get(table:u64, key:u64) -> u64 needs {native};
+extern fn session_get(key:bytes) -> u64 needs {native};
+extern fn session_set(key:bytes, value:u64) -> unit needs {native};
+extern fn has_opener() -> bool needs {native};
+extern fn navigation_type() -> u64 needs {native};
+extern fn random_uuid() -> u64 needs {native};
+
+private fn valid_field_ref(name:u64) -> bool needs {native} {
+    let n = if is_string(name) { size(name) } else { 0 };
+    n > 0 && n <= 64 && fold i in range(n) with valid = true {
+        let c = code_unit(name, i);
+        valid && ((c >= 97 && c <= 122) ||
+            (i > 0 && ((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95)))
+    }
+}
+private fn check_field(name:u64) -> unit needs {native} {
+    if !valid_field_ref(name) { fail(1, "Invalid guest storage field.") }
+}
+
+export fn profile_id(cached:u64) -> u64 needs {native} {
+    if cached != 0 {
+        cached
+    } else {
+        let saved = session_get("web-sim.profile");
+        let opener = has_opener();
+        let nav = if opener && is_text(navigation_type(), "navigate") { "navigate" } else { "" };
+        if reuse_profile(truth(saved), opener, nav) {
+            saved
+        } else {
+            let id = random_uuid();
+            session_set("web-sim.profile", id);
+            id
+        }
+    }
+}
+
+export fn scope_identity(profile:u64, app:u64) -> u64 needs {native} {
+    let bundle = prop(app, "bundle");
+    let revision = prop(app, "revision");
+    let p = if is_string(profile) { size(profile) } else { 0 };
+    let b = if is_string(bundle) { size(bundle) } else { 0 };
+    let r = if is_string(revision) { size(revision) } else { 0 };
+    if !valid_scope(p, b, r) {
+        fail(1, "Guest storage needs a profile, bundle and build revision.")
+    };
+    let parts = array();
+    append(parts, profile);
+    append(parts, bundle);
+    append(parts, revision);
+    json_text(parts)
+}
+
+export fn default_fields() -> u64 needs {native} {
+    let list = array();
+    append(list, text("preferences"));
+    append(list, text("files"));
+    append(list, text("keychain"));
+    list
+}
+
+export fn validate_fields(names:u64) -> unit needs {native} {
+    let saved = mark();
+    for i in range(size(names)) {
+        reset(saved);
+        check_field(item(names, i))
+    };
+    reset(saved)
+}
+
+export fn prepare_save(patch:u64) -> u64 needs {native} {
+    let rows = object_entries(patch);
+    let updates = array();
+    let saved = mark();
+    for i in range(size(rows)) {
+        reset(saved);
+        let row = item(rows, i);
+        let field = item(row, 0);
+        check_field(field);
+        let bytes = encode(item(row, 1));
+        append(updates, pair(field, bytes))
+    };
+    reset(saved);
+    updates
+}
+
+export fn check_generation(record:u64, active:u64) -> unit needs {native} {
+    if !same_field(record, active, "generation") {
+        fail(0, "Guest storage was reset. Reopen the app.")
+    }
+}
+
+export fn cipher_params(identity:u64, field:u64, iv:u64) -> u64 needs {native} {
+    let params = object();
+    put(params, "name", text("AES-GCM"));
+    put(params, "iv", iv);
+    put(params, "additionalData", utf8_encode(concat(concat(identity, text("/")), field)));
+    params
+}
+
+export fn queue_enter(queues:u64, scope:u64) -> u64 needs {native} {
+    let existing = map_get(queues, scope);
+    let queue = if existing != 0 {
+        existing
+    } else {
+        let created = object();
+        put_number(created, "state", 0);
+        map_set(queues, scope, created);
+        created
+    };
+    let next = enqueue(number(queue, "state"));
+    if next == 0 { fail(2, "Guest storage queue full.") };
+    put_number(queue, "state", next);
+    queued_ticket(next)
+}
+
+export fn queue_wait(queues:u64, scope:u64, ticket:u64, resolve:u64) -> unit needs {native} {
+    let queue = map_get(queues, scope);
+    let existing = prop(queue, "waiting");
+    let waiting = if existing != 0 {
+        existing
+    } else {
+        let created = new_map();
+        put(queue, "waiting", created);
+        created
+    };
+    map_set(waiting, ticket, resolve)
+}
+
+export fn queue_leave(queues:u64, scope:u64) -> u64 needs {native} {
+    let queue = map_get(queues, scope);
+    let next = complete(number(queue, "state"));
+    put_number(queue, "state", next);
+    if next == 0 {
+        map_delete(queues, scope);
+        0
+    } else {
+        let waiting = prop(queue, "waiting");
+        let ticket = integer(first_ticket(next));
+        let wake = map_get(waiting, ticket);
+        map_delete(waiting, ticket);
+        wake
+    }
+}

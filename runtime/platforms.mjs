@@ -1,35 +1,27 @@
-// Targets describe build artifacts (e.g. "web", "arm64", "compose"). Which
-// operating systems a build can run on is a separate property of its runtime.
-const ios = Object.freeze(['ios']);
-const android = Object.freeze(['android']);
-const both = Object.freeze(['ios', 'android']);
-const none = Object.freeze([]);
-const engines = new Map([
-  ['IPA', ios], ['Swift', ios], ['Compose', android], ['APK', android],
-  ['Unity', both],
-]);
+import { byId, deviceRules as r } from './devices.mjs'
 
-export function supportedPlatforms(app) {
-  const allowed = engines.get(app?.engine) ?? none;
-  // A publisher may narrow a portable build, never widen a native one.
-  if (Array.isArray(app?.platforms)) return allowed.filter(os => app.platforms.includes(os));
-  return allowed;
+const sets = [[], ['ios'], ['android'], ['ios', 'android']].map(values => Object.freeze(values))
+export const platformMask = app => {
+  const policy = Array.isArray(app?.platforms) ? app.platforms : null
+  return r.platforms(typeof app?.engine === 'string' ? app.engine : '',
+    !policy || policy.includes('ios'), !policy || policy.includes('android'))
 }
-
-export function supportsPlatform(app, platform) {
-  return supportedPlatforms(app).includes(platform);
-}
-
+export const supportedPlatforms = app => sets[platformMask(app)]
+export const supportsPlatform = (app, platform) => typeof platform === 'string' && r.platform_allowed(platformMask(app), platform)
 export function defaultDeviceId(app) {
-  const first = supportedPlatforms(app)[0];
-  if (!first) throw new Error('No compatible device for this build.');
-  return first === 'ios' ? 'iphone-18-pro' : 'pixel-7';
+  const model = r.default_model(platformMask(app))
+  if (!model) throw new Error(r.missing_device())
+  return model
 }
-
 export function assertCompatible(app, device) {
-  if (supportsPlatform(app, device?.os)) return;
-  const names = supportedPlatforms(app).map(os => os === 'ios' ? 'iOS' : 'Android');
-  const title = app?.title || app?.id || 'This app';
-  if (!names.length) throw new Error(title + ' has no supported simulator runtime.');
-  throw new Error(title + ' requires ' + names.join(' or ') + '. Choose a compatible device.');
+  const issue = r.platform_issue(platformMask(app), typeof device?.os === 'string' ? device.os : '')
+  if (issue) throw new Error((app?.title || app?.id || r.fallback_app()) + issue)
+}
+export function preferredDevice(app, current, storage) {
+  const mask = platformMask(app), os = r.restore_platform(mask, current.os)
+  if (!os) return current
+  const saved = byId.get(storage.getItem(r.last_device_key(os)))
+  const id = r.preferred_model(mask, saved?.id || '', saved?.os || '')
+  if (!id) throw new Error(r.missing_device())
+  return byId.get(id)
 }

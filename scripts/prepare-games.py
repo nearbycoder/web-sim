@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import struct
+import subprocess
 from urllib.request import urlopen
 from zipfile import ZipFile
 
@@ -63,6 +64,14 @@ def prepare(key, repo, prefix, tag, hashes):
         }
     with ZipFile(paths["Android.apk"]) as app:
         assert "lib/arm64-v8a/libil2cpp.so" in app.namelist()
+    # Read the launcher from the verified binary using the same Oil parser
+    # as browser imports. Preparing a web build never starts an emulator.
+    package = json.loads(subprocess.check_output(
+        ["node", "scripts/prepare-apk.mjs", "--describe", paths["Android.apk"]], cwd=ROOT
+    ))
+    if package["bundle"] != manifest["bundle"] or package["revision"] != hashes["Android.apk"]:
+        raise ValueError("The web and Android builds do not match")
+    manifest["android"] = package["android"]
     with ZipFile(paths["Web.zip"]) as app:
         for member in app.namelist():
             if member.endswith("/"):
@@ -101,7 +110,11 @@ window.simSound = muted => {
     host = host.replace('const sharp = () => ', 'const sharp = () => window.simScale || ')
     host = host.replace('createUnityInstance(canvas, { ...build.config,',
                         'createUnityInstance(canvas, { ...build.config, matchWebGLToCanvasSize: false, postMainLoop: () => window.simFrame?.(),')
-    host = host.replace("getContext('webgl2', {", "getContext('webgl2', { preserveDrawingBuffer: true,")
+    # Surface the actual context as soon as the host opens it. This lets
+    # the simulator set an initial rendering budget before Unity loads.
+    context = "const gl = canvas.getContext('webgl2', {"
+    assert host.count(context) == 1
+    host = host.replace(context, "const gl = window.simGL = canvas.getContext('webgl2', { preserveDrawingBuffer: true,")
     host = host.replace('start().catch(failed)', '''
 window.simResize = (scale, padding, width, height) => {
   window.simScale = scale

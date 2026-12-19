@@ -1,0 +1,221 @@
+// One instance per browser tab. Slots below 1 Mi cells hold compact task
+// state. Each active measurement leases 65,535 interval samples from a second
+// region. Its first cell identifies the owner. No frame history outside a run.
+record Interval(low: u64, high: u64);
+const SAMPLE_BASE: u64 = 1048576;
+const SAMPLE_SIZE: u64 = 16491;
+const SAMPLE_SLOTS: u64 = 48;
+// A free slot stores the next free ID (0..65535) in its first cell. A
+// disposed sampler stays leased until its pending timer finishes. This
+// prevents late callbacks from being attributed to a different app.
+const ALLOCATED: u64 = 65536;
+const MEASURING: u64 = 65537;
+const STOPPING: u64 = 65538;
+// For meters (distinct from Unity sizing slots), cell 15 stores whether
+// the task is hidden, if an app draw is waiting for the next browser frame,
+// if the foreground was interrupted, then a count of visible update groups.
+const INACTIVE: u64 = 1;
+const PENDING: u64 = 2;
+const INTERRUPTED: u64 = 4;
+const UPDATE: u64 = 8;
+
+fn slot(id: u64) -> u64[0..=1048560] { (id & 65535) * 16 }
+fn save(at: u64, value: u64) -> unit needs { native } {
+    let saved = put_cell(at, value);
+}
+fn bump(at: u64) -> u64 needs { native } { put_cell(at, sat_add(cell(at), 1)) }
+
+export fn allocate(now: u64) -> u64 needs { native } {
+    let first = cell(1);
+    let id = if first != 0 {
+        save(1, cell(slot(first)));
+        first
+    } else { if cell(2) < 65535 { bump(2) } else { 0 } };
+    if id != 0 {
+        let p = slot(id);
+        for i in range(16) { save(p+i, 0) };
+        save(p, ALLOCATED);
+        save(p+1, now)
+    };
+    id
+}
+
+export fn release(id: u64) -> unit needs { native } {
+    let p = slot(id);
+    if id > 0 && id <= 65535 {
+        if cell(p) == ALLOCATED {
+            save(p, cell(1));
+            save(1, id)
+        };
+        if cell(p) == MEASURING { save(p, STOPPING) }
+    }
+}
+
+// Slots 1..3 are the rolling one-second UI counter. Slots 4..12 hold the
+// interval base, start, rendered, produced, rAF, last, long, max and elapsed.
+// Slots 13 and 14 count extended intervals and track an evicted prefix.
+export fn sample_begin(id: u64, now: u64) -> bool needs { native } {
+    let p = slot(id);
+    if id == 0 || id > 65535 || cell(p) != ALLOCATED || cell(p+4) != 0 { false } else {
+        let list = fold i in range(SAMPLE_SLOTS) with found = 0 {
+            let first = SAMPLE_BASE + i*SAMPLE_SIZE;
+            if found != 0 { found } else { if cell(first) == 0 { first } else { 0 } }
+        };
+        if list == 0 { false } else {
+            save(p, MEASURING);
+            save(list, id);
+            clear_input(list);
+            save(p+4, list);
+            save(p+5, now);
+            for i in range(9) { save(p+6+i, 0) };
+            save(p+15,if (cell(p+15) & INACTIVE) != 0 { INACTIVE | INTERRUPTED } else { 0 });
+            true
+        }
+    }
+}
+export fn sample_end(id: u64) -> unit needs { native } {
+    let p = slot(id);
+    let list = cell(p+4);
+    let pending = cell(p) == STOPPING;
+    if (pending || cell(p) == MEASURING) && list != 0 && cell(list) == id {
+        save(list, 0);
+        save(p+4, 0);
+        save(p, ALLOCATED);
+        if pending { release(id) }
+    }
+}
+
+export fn source_frame(id: u64) -> unit needs { native } {
+    if id != 0 {
+        let p = slot(id);
+        if cell(p+4) != 0 { let count = bump(p+7); }
+    }
+}
+export fn meter_visible(id: u64, active: bool, now: u64) -> unit needs { native } {
+    let p = slot(id);
+    let flags = cell(p+15);
+    if active != ((flags & INACTIVE) == 0) {
+        if sampling(id) { interrupt_input(cell(p+4)) };
+        save(p+1,now);
+        save(p+2,0);
+        save(p+3,0);
+        save(p+15, if active { sat_sub(flags,INACTIVE) } else { (flags/UPDATE)*UPDATE | INACTIVE | INTERRUPTED })
+    }
+}
+export fn sampling(id: u64) -> bool needs { native } { cell(slot(id)) == MEASURING }
+export fn pending_update(id: u64) -> bool needs { native } { (cell(slot(id)+15) & PENDING) != 0 }
+// One opportunity can consume several engine callbacks. Empty rAFs produce
+// no visible updates. This measures a browser opportunity, not panel scanout.
+export fn animation_frame(id: u64, now: u64) -> bool needs { native } {
+    let p = slot(id);
+    if sampling(id) { let count = bump(p+8); };
+    let flags = cell(p+15);
+    if (flags & (PENDING | INACTIVE)) != PENDING { false } else {
+        if sampling(id) { present_after_input(cell(p+4),now) };
+        let count = bump(p+2);
+        save(p+15,sat_add(sat_sub(flags,PENDING),if sampling(id) { UPDATE } else { 0 }));
+        true
+    }
+}
+export fn fps_window_ms() -> u64 { 1000 }
+export fn finish_window(id: u64, now: u64) -> u64 needs { native } {
+    let p = slot(id);
+    let elapsed = sat_sub(now,cell(p+1));
+    let count = cell(p+2) & 4294967295;
+    let fps = if elapsed == 0 { 0 } else { sat_add(count*1000000,elapsed/2)/elapsed };
+    save(p+1,now);
+    save(p+2,0);
+    save(p+3,fps);
+    fps
+}
+export fn rendered_frame(id: u64, now: u64) -> bool needs { native } {
+    if id == 0 { false } else {
+    let p = slot(id);
+    let list = cell(p+4);
+    if list != 0 {
+        draw_after_input(list);
+        let n = bump(p+6);
+        if n > 1 {
+            let dt = sat_sub(now, cell(p+9));
+            append_interval(id, list, sat_sub(n, 1), dt);
+            if dt > 25000 { let long = bump(p+10); };
+            if dt > cell(p+11) { save(p+11, dt) }
+        };
+        save(p+9, now)
+    };
+    let flags = cell(p+15);
+    if (flags & (INACTIVE | PENDING)) != 0 { false } else {
+        if cell(p+2) == 0 && cell(p+3) == 0 { save(p+1, now) };
+        save(p+15, flags | PENDING);
+        true
+    }}
+}
+export fn current_fps(id: u64) -> u64 needs { native } { if id == 0 { 0 } else { cell(slot(id)+3) } }
+export fn meter_hide(id: u64, active: bool, now: u64) -> u64 needs { native } {
+    if id == 0 { 0 } else {
+        meter_visible(id, active, now);
+        if active { 0 } else { if sampling(id) { 1 } else { 3 } }
+    }
+}
+export fn meter_refresh(id: u64, active: bool, now: u64) -> u64 needs { native } {
+    if id == 0 || !active { 0 } else {
+        let fps = finish_window(id, now);
+        let written = fps_badge(fps);
+        sat_add(fps, 1)
+    }
+}
+export fn meter_tick(id: u64, now: u64, has_timer: bool) -> u64 needs { native } {
+    if id == 0 { 0 } else {
+        let timer = if animation_frame(id, now) && !has_timer { 1 } else { 0 };
+        let again = if sampling(id) { 2 } else { 0 };
+        timer | again
+    }
+}
+export fn sample_finish_end(id: u64, alive: bool) -> bool needs { native } {
+    sample_end(id);
+    alive && !pending_update(id)
+}
+
+// A binary order statistic leaves the interval buffer untouched. We only need
+// two ranks. Quantiles cover the most recent retained interval window.
+private fn quantile(id: u64, base: u64, count: u64, discarded: u64, maximum: u64, percent: u64) -> u64 needs { native } {
+    let n = count & 65535;
+    let rank = sat_sub(n, 1) * (percent & 127) / 100;
+    let result = fold bit in range(53) with span = Interval(0, sat_add(maximum, 5)/10) {
+        if span.low >= span.high { span } else {
+            let mid = sat_add(span.low, sat_sub(span.high, span.low) / 2);
+            let before = at_most(id, base, n, discarded, mid);
+            if before > rank { Interval(span.low, mid) } else { Interval(sat_add(mid, 1), span.high) }
+        }
+    };
+    result.low
+}
+private fn rate(n: u64, elapsed: u64) -> u64 {
+    if elapsed == 0 { 0 } else { sat_add((n & 4294967295)*10000000, elapsed/2) / elapsed }
+}
+export fn sample_finish(id: u64, now: u64) -> unit needs { native } {
+    let p = slot(id);
+    save(p+12, sat_sub(now, cell(p+5)))
+}
+export fn sample_value(id: u64, key: bytes) -> u64 needs { native } {
+    let p = slot(id);
+    let frames = cell(p+6);
+    let elapsed = cell(p+12);
+    if equal(key, "frames") { frames } else {
+    if equal(key, "elapsedMs") { sat_add(elapsed, 500) / 1000 } else {
+    if equal(key, "over25ms") { cell(p+10) } else {
+    if equal(key, "deliveredFps") { rate(frames, elapsed) } else {
+    if equal(key, "sourceFps") { rate(cell(p+7), elapsed) } else {
+    if equal(key, "browserRafHz") { rate(cell(p+8), elapsed) } else {
+    if equal(key, "visibleUpdates") { cell(p+15)/UPDATE } else {
+    if equal(key, "estimatedVisibleFps") { rate(cell(p+15)/UPDATE,elapsed) } else {
+    if equal(key, "backgrounded") { (cell(p+15) & INTERRUPTED)/INTERRUPTED } else {
+        let count = sat_sub(frames, 1);
+        let dropped = discarded_intervals(id, count);
+        let n = sat_sub(count, dropped);
+        if equal(key, "discardedIntervals") { dropped } else {
+        if equal(key, "intervals") { n } else {
+            quantile(id, cell(p+4), n, dropped, cell(p+11), if equal(key, "medianFrameMs") { 50 } else { 95 })
+        }}
+    }}}}}}}}}
+}

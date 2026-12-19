@@ -1,0 +1,142 @@
+// One coordinator per tab. The system kernel owns the linked task order,
+// live state and generation tickets. Only the host owns mounts and engines.
+extern fn prop(value:u64, key:bytes) -> u64 needs {native};
+extern fn put(value:u64, key:bytes, field:u64) -> unit needs {native};
+extern fn array() -> u64 needs {native};
+extern fn append(list:u64, value:u64) -> unit needs {native};
+extern fn item(list:u64, index:u64) -> u64 needs {native};
+extern fn size(list:u64) -> u64 needs {native};
+extern fn truth(ref:u64) -> bool needs {native};
+extern fn same(a:u64, b:u64) -> bool needs {native};
+extern fn text(value:bytes) -> u64 needs {native};
+extern fn is_text(value:u64, name:bytes) -> bool needs {native};
+extern fn integer(n:u64) -> u64 needs {native};
+extern fn boolean_ref(value:bool) -> u64 needs {native};
+extern fn object() -> u64 needs {native};
+extern fn map_get(map:u64, key:u64) -> u64 needs {native};
+extern fn map_delete(map:u64, key:u64) -> unit needs {native};
+extern fn map_size(map:u64) -> u64 needs {native};
+extern fn map_values(map:u64) -> u64 needs {native};
+extern fn tasks_map() -> u64 needs {native};
+extern fn services_ref() -> u64 needs {native};
+extern fn app_handle(id:u64) -> u64 needs {native};
+extern fn current_task() -> u64 needs {native};
+extern fn first_task() -> u64 needs {native};
+extern fn older_task(token:u64) -> u64 needs {native};
+extern fn close_task(token:u64) -> unit needs {native};
+extern fn task_focus(token:u64, active:bool) -> bool needs {native};
+extern fn retire_reference(token:u64) -> bool needs {native};
+extern fn replace_task(token:u64, engine:u64, force:bool) -> bool needs {native};
+extern fn open_task(token:u64, engine:u64) -> u64 needs {native};
+extern fn foreground(token:u64) -> bool needs {native};
+extern fn task_matches(token:u64, ticket:u64) -> bool needs {native};
+extern fn finish_loading(token:u64, ticket:u64, success:bool) -> bool needs {native};
+extern fn changed() -> unit needs {native};
+
+fn task(token:u64) -> u64 needs {native} { map_get(tasks_map(),integer(token)) }
+fn log_event(app:u64, name:bytes, fields:u64) -> unit needs {native} {
+    let r = invoke3(services_ref(),"log",prop(app,"id"),text(name),fields);
+}
+private fn dispose(token:u64, entry:u64) -> unit needs {native} {
+    map_delete(tasks_map(),integer(token));
+    let session = prop(entry,"session");
+    if session != 0 { let r = invoke0(session,"dispose"); };
+    let r1 = invoke0(prop(entry,"meter"),"dispose");
+    let r2 = invoke0(prop(entry,"mount"),"remove");
+}
+private fn suspend(entry:u64, active:bool, quiet:bool) -> unit needs {native} {
+    let r1 = invoke1(prop(entry,"meter"),"focus",boolean_ref(active));
+    let mount = prop(entry,"mount");
+    put_bool(mount,"inert",!active);
+    let r2 = invoke2(prop(mount,"classList"),"toggle",text("suspended"),boolean_ref(!active));
+    let session = prop(entry,"session");
+    if session != 0 { let r3 = invoke1(session,"sound",boolean_ref(quiet)); }
+}
+private fn relaunch(entry:u64, device:u64, display:u64) -> unit needs {native} {
+    let session = prop(entry,"session");
+    if session != 0 {
+        let r1 = invoke2(session,"resize",device,display);
+        let r2 = invoke1(session,"key",text("Launch"));
+    }
+}
+
+export fn recent() -> u64 needs {native} {
+    let apps = array();
+    let end = fold i in range(map_size(tasks_map())) with token = first_task() {
+        if token == 0 { 0 } else {
+            append(apps,prop(task(token),"app"));
+            older_task(token)
+        }
+    };
+    apps
+}
+private fn terminate(token:u64) -> unit needs {native} {
+    let entry = task(token);
+    if entry != 0 {
+        let app = prop(entry,"app");
+        close_task(token);
+        dispose(token,entry);
+        let c = invoke1(services_ref(),"cancelPrompts",app);
+        log_event(app,"terminate",0)
+    }
+}
+export fn close(app:u64) -> unit needs {native} { terminate(app_handle(prop(app,"id"))) }
+export fn shutdown() -> unit needs {native} {
+    let apps = recent();
+    for i in range(size(apps)) { close(item(apps,i)) }
+}
+
+export fn focus(active:bool, muted:bool) -> unit needs {native} {
+    let token = current_task();
+    let entry = task(token);
+    if entry != 0 && task_focus(token,active) {
+        let action = if active { "resume" } else { "pause" };
+        suspend(entry,active,!active || muted);
+        if is_text(prop(entry,"state"),"live") { emit(entry,text(action),0) };
+        log_event(prop(entry,"app"),action,0)
+    }
+}
+// Zero means a mounted instance was resumed. Any positive ticket authorizes
+// a new asynchronous mount, valid only until this exact instance is retired.
+export fn select(app:u64, device:u64, display:u64, engine:u64, quiet:u64, force:u64) -> u64 needs {native} {
+    let token = app_handle(prop(app,"id"));
+    let prior = current_task();
+    let muted = truth(quiet);
+    if prior != 0 && prior != token {
+        focus(false,muted);
+        if retire_reference(token) { terminate(prior) }
+    };
+    if replace_task(token,engine,truth(force)) { terminate(token) };
+    let entry = task(token);
+    let ticket = open_task(token,engine);
+    if entry == 0 {
+        let meta = object();
+        put(meta,"engine",engine);
+        put(meta,"device",prop(device,"id"));
+        log_event(app,"launch",meta);
+        ticket
+    } else {
+        focus(true,muted);
+        relaunch(entry,device,display);
+        changed();
+        0
+    }
+}
+export fn settle(token:u64, ticket:u64, error:u64) -> unit needs {native} {
+    if finish_loading(token,ticket,error == 0) {
+        let entry = task(token);
+        let app = prop(entry,"app");
+        if error == 0 {
+            log_event(app,"ready",0);
+            broadcast();
+            drain(entry,token,ticket);
+            if task_matches(token,ticket) && !foreground(token) { emit(entry,text("pause"),0) }
+        } else {
+            put(entry,"message",error);
+            let discarded = take_pending(entry);
+            let c = invoke1(services_ref(),"cancelPrompts",app);
+            log_event(app,"error",error)
+        };
+        if same(entry,task(current_task())) { changed() }
+    }
+}

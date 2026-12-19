@@ -1,0 +1,123 @@
+// Only the IDAT payload crosses the compression bridge. Metadata and
+// profiles are skipped without attempting to inflate them.
+fn png_header(p:u64[0..=266239], icon:bool) -> unit needs {native} {
+    let w = be32(p+8);
+    let h = be32(p+12);
+    if icon {
+        if w == 0 || h == 0 || w > 2048 || h > 2048 { reject("Invalid icon size") }
+    } else { if !valid(w,h) { reject("Invalid image size") } };
+    if packed_get(p+16) != 8 || packed_get(p+18) != 0 || packed_get(p+19) != 0 || packed_get(p+20) != 0 {
+        reject("Unsupported icon format")
+    };
+    let color = packed_get(p+17);
+    let c = if color == 6 { 4 } else { if color == 2 { 3 } else {
+        if color == 4 { 2 } else { if color == 0 { 1 } else { 0 } }
+    } };
+    frame(w,h,c,RAW)
+}
+fn png_chunks(length:u64, icon:bool) -> unit needs {native} {
+    if length < 8 || !png_signature(window(0)) { reject("Missing PNG signature") };
+    save(CURSOR,8);
+    while sat_add(cell(CURSOR),12) <= length {
+        let pos = cell(CURSOR) & 4294967295;
+        let p = window(pos);
+        let size = be32(p);
+        let tag = le32(p+4);
+        if pos+12+size > length { reject("Truncated icon") };
+        if tag == CG_BI { save(OPTIMIZED,1) };
+        if tag == IHDR {
+            if size != 13 || width() != 0 { reject("Unsupported icon format") };
+            png_header(p,icon)
+        };
+        if tag == IDAT && size != 0 && (!icon || cell(OPTIMIZED) != 0) {
+            let n = cell(COMPRESSED);
+            collect_idat(pos+8,size,n);
+            save(COMPRESSED,sat_add(n,size))
+        };
+        save(CURSOR,pos+12+size)
+    }
+}
+
+fn distance(a:u64,b:u64) -> u64 { if a > b { a-b } else { b-a } }
+fn paeth(a:u8,b:u8,c:u8) -> u8 {
+    let da = distance(b,c);
+    let db = distance(a,c);
+    let dc = distance(a+b,c*2);
+    if da <= db && da <= dc { a } else { if db <= dc { b } else { c } }
+}
+
+// Restore rows before expanding grayscale or changing any channel order.
+// The previous scanline must still contain its original decoded samples.
+fn unfilter(stride:u32, h:u16, c:u8) -> unit needs {native} {
+    for y in range(h) {
+        let row = RAW+y*(stride+1);
+        let filter = packed_get(row);
+        if filter == 0 { continue };
+        if filter > 4 { reject("Unknown icon row filter") };
+        for x in range(stride) {
+            let p = row+x+1;
+            let left = if x >= c { packed_get(sat_sub(p,c)) } else { 0 };
+            let above = if y > 0 { packed_get(sat_sub(p,stride+1)) } else { 0 };
+            let delta = if filter == 1 { left } else { if filter == 2 { above } else {
+                if filter == 3 { (left+above)/2 } else {
+                    let corner = if y > 0 && x >= c { packed_get(sat_sub(p,stride+1+c)) } else { 0 };
+                    paeth(left,above,corner)
+                }
+            } };
+            byte(p,packed_get(p)+delta)
+        }
+    }
+}
+
+fn convert_icon(w:u16, h:u16, c:u8) -> unit needs {native} {
+    for y in range(h) {
+        for x in range(w) {
+            let dest = RAW+(y*w+x)*c;
+            let src = dest+y+1;
+            let b = packed_get(src);
+            let g = packed_get(src+1);
+            let r = packed_get(src+2);
+            let a = if c == 4 { packed_get(src+3) } else { 255 };
+            byte(dest,straight(r,a));
+            byte(dest+1,straight(g,a));
+            byte(dest+2,straight(b,a));
+            if c == 4 { byte(dest+3,a) }
+        }
+    }
+}
+fn expand_rgba(w:u16, h:u16, c:u8) -> unit needs {native} {
+    for y in range(h) {
+        for x in range(w) {
+            let pixel = y*w+x;
+            let src = RAW+pixel*c+y+1;
+            let dest = RGBA+pixel*4;
+            let r = packed_get(src);
+            byte(dest,r);
+            byte(dest+1,if c > 2 { packed_get(src+1) } else { r });
+            byte(dest+2,if c > 2 { packed_get(src+2) } else { r });
+            byte(dest+3,if c == 2 || c == 4 { packed_get(src+sat_sub(c,1)) } else { 255 })
+        }
+    };
+    frame(w,h,4,RGBA)
+}
+
+// Ordinary bundle PNGs pass through unchanged. Apple CgBI icons use
+// raw DEFLATE and premultiplied BGRA. ImageIO instead needs straight RGBA.
+export fn decode_png(length:u64, icon:bool) -> bool needs {native} {
+    begin(length);
+    if length > 4294967295 || !icon && length > IMAGE_BYTES { reject("Invalid image size") };
+    png_chunks(length,icon);
+    let optimized = cell(OPTIMIZED) != 0;
+    if icon && !optimized { false } else {
+        let w = width() & 65535;
+        let h = height() & 65535;
+        let c = channels() & 255;
+        let n = cell(COMPRESSED);
+        if c == 0 || n == 0 || optimized != icon || icon && c < 3 { reject("Invalid CgBI icon") };
+        let expected = (w*c+1)*h;
+        if inflate_idat(optimized,n,RAW,expected+1) != expected { reject("Invalid icon data length") };
+        unfilter(w*c,h,c);
+        if icon { convert_icon(w,h,c) } else { expand_rgba(w,h,c) };
+        true
+    }
+}

@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { authExpectation } from '../runtime/auth-return.mjs'
-import { receiveReturn,deliverReturn,returnPath } from '../web/auth-channel.mjs'
+import { receiveReturn } from '../web/auth-channel.mjs'
+import { deliverReturn,returnPath } from '../web/auth-delivery.mjs'
 
 const origin='https://sim.example'
 function attempt(redirect=origin+returnPath) {

@@ -1,0 +1,141 @@
+// Both directions start with a big-endian u32, JSON and an optional raw
+// body. Lengths live here so the gateway and both guest runtimes agree.
+const PREFIX:u64 = 4;
+const METADATA:u64 = 65536;
+const BODY:u64 = 4194304;
+const PART:u64 = 65536;
+const PARTS:u64 = 16384;
+const STRIDE:u64 = BODY + 1;
+
+export fn max_body() -> u64 { BODY }
+export fn max_metadata() -> u64 { METADATA }
+export fn max_packet() -> u64 { PREFIX + METADATA + BODY }
+export fn max_part() -> u64 { PART }
+export fn max_parts() -> u64 { PARTS }
+export fn methods() -> bytes {
+    "GET HEAD POST PUT DELETE PATCH OPTIONS PROPFIND PROPPATCH MKCOL COPY MOVE LOCK UNLOCK REPORT SEARCH"
+}
+
+export fn packet_size(metadata:u64, body:u64) -> u64 {
+    if metadata > METADATA || body > BODY { 0 } else { sat_add(sat_add(PREFIX, metadata), body) }
+}
+
+// A valid body starts at offset 4 or later. Preserve the distinction between
+// truncated data and a complete packet which violates the size limits.
+export fn body_offset(metadata:u32, available:u64) -> u64 {
+    packet_offset(PREFIX + metadata,available)
+}
+private fn packet_offset(start:u64, available:u64) -> u64 {
+    let metadata = sat_sub(start,PREFIX);
+    if start > available { 0 } else {
+    if packet_size(metadata, sat_sub(available, start)) == 0 { 1 } else { start }}
+}
+
+// The stream cursor is an exact JS integer containing count * STRIDE + size.
+// Each async reader/writer holds its own cursor, never shared module state.
+// Zero is the initial state, and as a result signals a rejected data part.
+export fn stream_part(cursor:u64, size:u64) -> u64 {
+    if size == 0 || size > PART || cursor / STRIDE >= PARTS ||
+        sat_add(cursor % STRIDE, size) > BODY { 0 } else {
+        sat_add(sat_add(cursor, STRIDE), size)
+    }
+}
+export fn chunk_length(remaining:u64) -> u64 {
+    if remaining > PART { PART } else { remaining }
+}
+
+// A frame may span arbitrarily many Fetch reads, or one read may contain
+// many complete frames. Contiguous records use a view, fragmented records
+// use one bounded allocation, and the caller can pause after every yield.
+extern fn buffer(n:u64) -> u64 needs {native};
+extern fn view(data:u64, start:u64, end:u64) -> u64 needs {native};
+extern fn write_bytes(buffer:u64, offset:u64, source:u64, count:u64) -> unit needs {native};
+extern fn read_word(data:u64) -> u64 needs {native};
+extern fn write_word(data:u64, value:u64) -> unit needs {native};
+extern fn encode_json(data:u64) -> u64 needs {native};
+extern fn decode_json(data:u64) -> u64 needs {native};
+extern fn reject_packet(message:bytes, limit:bool) -> unit needs {native};
+
+// Retain a single output allocation and validate the body before requesting
+// JSON serialization. Incoming bodies remain views into the original packet,
+// including when a packet itself is a subarray of a larger transfer.
+export fn encode_packet(input:u64, body:u64) -> u64 needs {native} {
+    let bytes = number(body,"byteLength");
+    if bytes > BODY { reject_packet("Request body too large",true) };
+    let header = encode_json(input);
+    let n = size(header);
+    let total = packet_size(n,bytes);
+    if total == 0 { reject_packet("HTTP metadata too large",true) };
+    let data = buffer(total);
+    write_word(data,n);
+    write_bytes(data,PREFIX,header,n);
+    if bytes != 0 { write_bytes(data,sat_add(PREFIX,n),body,bytes) };
+    data
+}
+export fn decode_packet(data:u64) -> u64 needs {native} {
+    let n = size(data);
+    if n < PREFIX { reject_packet("Missing HTTP metadata",false) };
+    let offset = packet_offset(sat_add(PREFIX,read_word(data)),n);
+    if offset == 0 { reject_packet("Truncated HTTP metadata",false) };
+    if offset == 1 { reject_packet("Invalid HTTP packet length",true) };
+    let result = copy(decode_json(view(data,PREFIX,offset)));
+    put(result,"body",view(data,offset,n));
+    result
+}
+fn take(frame:u64, n:u64) -> u64 needs {native} {
+    let source = prop(frame, "pending");
+    let available = size(source);
+    if available == 0 { 0 } else {
+        let used = number(frame, "used");
+        let remaining = sat_sub(n, used);
+        let count = if remaining < available { remaining } else { available };
+        put(frame, "pending", if count == available { 0 } else { view(source, count, available) });
+        if count == n { view(source, 0, n) } else {
+            let piece = if used == 0 { buffer(n) } else { prop(frame, "partial") };
+            write_bytes(piece, used, source, count);
+            if count == remaining {
+                put_number(frame, "used", 0);
+                put(frame, "partial", 0);
+                piece
+            } else {
+                put_number(frame, "used", sat_add(used, count));
+                put(frame, "partial", piece);
+                0
+            }
+        }
+    }
+}
+fn payload(frame:u64, n:u64) -> bytes needs {native} {
+    let part = take(frame, n);
+    if part == 0 {
+        put_number(frame, "need", n);
+        "more"
+    } else {
+        put_number(frame, "need", 0);
+        put(frame, "piece", part);
+        if number(frame, "started") == 0 {
+            put_number(frame, "started", 1);
+            "metadata"
+        } else { "body" }
+    }
+}
+export fn next_record(frame:u64) -> bytes needs {native} {
+    let need = number(frame, "need");
+    if need != 0 { payload(frame, need) } else {
+        let prefix = take(frame, PREFIX);
+        if prefix == 0 { "more" } else {
+            let n = read_word(prefix);
+            if number(frame, "started") == 0 {
+                if n == 0 || n > METADATA { "invalid" } else { payload(frame, n) }
+            } else {
+            if n == 0 { "done" } else {
+            if n >= 2147483648 { put_number(frame, "error", n); "error" } else {
+                let cursor = stream_part(number(frame, "cursor"), n);
+                if cursor == 0 { "overflow" } else {
+                    put_number(frame, "cursor", cursor);
+                    payload(frame, n)
+                }
+            }}}
+        }
+    }
+}

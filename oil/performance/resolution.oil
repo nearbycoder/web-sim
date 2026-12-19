@@ -1,0 +1,238 @@
+// Unity keeps the OS display fixed. Only the offscreen framebuffer changes.
+// Quality slots: 1 software, 2 pixel budget, 3 fixed/adapting/held, 4 warmup deadline,
+// 5 window start, 6 frames, 7 peak rate, 8 rate before previous reduction.
+// 9..12 hold the independent browser cadence probe. 13 and 14 remember a
+// trial's previous budget and screen area for a like-for-like comparison.
+// While held, 13 instead remembers the original full-detail frame rate.
+// 15 records a Unity game-loop callback since the last backbuffer resize.
+private fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+private fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+private fn pixels(w: u64, h: u64) -> u64[0..=16777215] {
+    let area = (w & 65535) * (h & 65535);
+    if area > 16777215 { 16777215 } else { area }
+}
+
+export fn quality_reset(id: u64, now: u64) -> unit needs { native } {
+    let p = slot(id);
+    save(p+4, sat_add(now, 550000));
+    save(p+5, 0);
+    save(p+6, 0);
+    save(p+15, 0)
+}
+fn configure_quality(id: u64, mode: bytes, cpu: bool, now: u64) -> unit needs { native } {
+    let p = slot(id);
+    let budget = if equal(mode, "native") { 0 } else {
+        if equal(mode, "fast") {
+            if cpu { 155000 } else { 570000 }
+        } else { if cpu { 240000 } else { 1650000 } }
+    };
+    save(p+1, if cpu { 1 } else { 0 });
+    save(p+2, budget);
+    save(p+3, if equal(mode, "auto") { 1 } else { 0 });
+    save(p+7,0);
+    save(p+8,0);
+    save(p+13,0);
+    save(p+14,0);
+    quality_reset(id, now)
+}
+fn reset_probe(p:u64) -> unit needs {native} {
+    for i in range(4) { save(sat_add(p,9+i),0) }
+}
+export fn quality_setup(id: u64, mode: bytes, cpu: bool, now: u64) -> unit needs { native } {
+    configure_quality(id, mode, cpu, now);
+    reset_probe(slot(id))
+}
+// The loader can reveal its renderer after the independent rAF probe has
+// already sampled a high-refresh display. Keep that measurement intact.
+export fn quality_renderer(id:u64,mode:bytes,cpu:bool,now:u64) -> bool needs {native} {
+    if (cell(slot(id)+1)!=0)==cpu { false } else {
+        configure_quality(id,mode,cpu,now);
+        true
+    }
+}
+export fn quality_viewport(id:u64,w:u64,h:u64,now:u64) -> unit needs {native} {
+    let p=slot(id);
+    let area=pixels(w,h);
+    if cell(p+14)!=area {
+        // A CPU-bound trial applies only to the framebuffer area we measured.
+        // Do not compare its result with a different device or folded panel.
+        if cell(p+3)>=2 { save(p+3,1) };
+        save(p+7,0);
+        save(p+8,0);
+        save(p+13,0);
+        save(p+14,area)
+    };
+    quality_reset(id,now)
+}
+export fn quality_resume(id:u64,now:u64) -> bool needs {native} {
+    let p=slot(id);
+    // Pause does not invalidate the rendered canvas. Exclude the suspended
+    // interval from active throughput and complete an interrupted probe.
+    save(p+4,sat_add(now,550000));
+    save(p+5,0);
+    save(p+6,0);
+    if cell(p+3)==1 && cell(p+12)==0 { reset_probe(p); true } else { false }
+}
+export fn quality_budget(id: u64) -> u64 needs { native } { cell(slot(id)+2) }
+export fn capture_timeout() -> u64 { 5000 }
+export fn capture_state(id: u64, active: bool, same: bool, expired: bool, width: u64, height: u64, px: u64, py: u64) -> bytes needs { native } {
+    if id == 0 || !active || !same { "Display changed while capturing." } else {
+    if expired { "The game did not draw a frame at the requested size." } else {
+    if width == px && height == py && cell(slot(id)+15) != 0 { "copy" } else { "wait" }
+    }}
+}
+
+// Sample at most four six-frame windows. Use the fastest sustained window
+// to tolerate startup stalls without interpreting a single short callback
+// interval as a fast screen. No timer runs after the probe. Rates are mHz.
+private fn measure_cadence(p: u64[0..=1048560], now: u64) -> bool needs { native } {
+    if cell(p+11) >= 24 { false } else {
+    if cell(p+9) == 0 {
+        save(p+9, sat_add(now, 1));
+        save(p+10, now);
+        true
+    } else {
+        let count = bump(p+11);
+        if count%6 == 0 {
+            let elapsed = sat_sub(now, cell(p+10));
+            if elapsed <= 900000 { if elapsed > 0 {
+                let hz = 6000000000/elapsed;
+                // Quality decisions use 5 Hz buckets. Keep one-Hz precision
+                // for Display.getRefreshRate, including 72 and 144 Hz panels.
+                let rate = if p == 0 { ((hz+500)/1000)*1000 } else { ((hz+2500)/5000)*5000 };
+                save(p+12, larger(cell(p+12), rate))
+            } };
+            save(p+10, now)
+        };
+        // A synchronous engine startup can block the first window. Always
+        // leave a chance for a valid sample within the same 24-frame cap.
+        count < 24 && (cell(p+12)==0 || sat_sub(now, cell(p+9)) < 900000)
+    }}
+}
+export fn quality_refresh(id: u64, now: u64) -> bool needs { native } {
+    let p = slot(id);
+    cell(p+3) != 0 && measure_cadence(p,now)
+}
+// Meter ids start at 1. Cells 9..12 belong to the window's short
+// presentation probe, independent of every app and renderer.
+export fn panel_reset() -> unit needs { native } { reset_probe(0) }
+export fn panel_start(hidden: bool) -> bool needs { native } {
+    if hidden { false } else { panel_reset(); true }
+}
+export fn panel_sample(now:u64) -> bool needs { native } { measure_cadence(0,now) }
+export fn panel_rate() -> u64 needs { native } { cell(12) }
+
+export fn quality_cadence(id: u64) -> u64 needs { native } { cell(slot(id)+12) }
+export fn quality_goal(id: u64) -> u64[60000..=120000] needs { native } {
+    let measured = quality_cadence(id);
+    if measured == 0 { if cell(slot(id)+7) > 70000 { 120000 } else { 60000 } } else {
+        if measured < 60000 { 60000 } else { if measured > 120000 { 120000 } else { measured } }
+    }
+}
+
+// Integer square root produces a scale in millionths. The compositor still
+// receives the full physical resolution when a native screenshot is requested.
+export fn render_scale(width: u64, height: u64, budget: u64) -> u64 {
+    let area = pixels(width, height);
+    if area == 0 { 1000000 } else {
+    if budget >= area { 1000000 } else {
+        let limit = (budget & 16777215) * 1000000000000 / area;
+        let root = fold i in range(20) with state = Interval(0, 1000000) {
+            let mid = ((state.low & 1048575) + (state.high & 1048575) + 1) / 2;
+            if mid * mid <= limit { Interval(mid, state.high) } else { Interval(state.low, sat_sub(mid, 1)) }
+        };
+        root.low
+    }}
+}
+export fn render_edge(px: u64, scale: u64) -> u64 {
+    ((px & 65535) * (scale & 1048575) + 500000) / 1000000
+}
+export fn render_size(px: u64, py: u64, finite: bool, budget: u64) -> u64 needs { native } {
+    let ratio = if !finite { 1000000 } else { render_scale(px, py, budget) };
+    save(RES_W, render_edge(px, ratio));
+    save(RES_H, render_edge(py, ratio));
+    ratio
+}
+export fn render_w() -> u64 needs { native } { cell(RES_W) }
+export fn render_h() -> u64 needs { native } { cell(RES_H) }
+export fn quality_step(id: u64, resume: bool, now: u64) -> bool needs { native } {
+    if resume { quality_resume(id, now) } else { quality_refresh(id, now) }
+}
+
+// A reduction that failed in a menu may help after entering a new scene.
+// Require two successive windows materially outside the old range in the
+// same direction. A fixed engine cap or one long frame cannot cause churn.
+private fn hold_budget(p:u64[0..=1048560],fps:u64[0..=4294967295],goal:u64[60000..=120000]) -> bool needs {native} {
+    let state=cell(p+3);
+    if state<2 { false } else {
+        let reference=cell(p+13)&4294967295;
+        let next=if fps*100<reference*75 { 3 } else { if fps*100>reference*135 { 4 } else { 2 } };
+        if fps*100>=goal*91 || (next!=2 && next==state) {
+            save(p+3,1);
+            false
+        } else {
+            save(p+3,next);
+            true
+        }
+    }
+}
+
+private fn adjust(id: u64, now: u64, elapsed: u64, area: u64) -> bool needs { native } {
+    let p = slot(id);
+    let count = cell(p+6) & 4294967295;
+    let fps = if elapsed == 0 { 0 } else { (count * 1000000000 / elapsed) & 4294967295 };
+    let cpu = cell(p+1) != 0;
+    let peak = larger(cell(p+7), fps);
+    save(p+7, peak);
+    save(p+6, 0);
+    save(p+5, now);
+    let current = smaller(area, cell(p+2)) & 16777215;
+    let goal = quality_goal(id);
+    let next = if fps*100 < goal*91 {
+        let rate = larger(550000, fps*1000000 / goal) & 1048575;
+        smaller(area, larger(if cpu { 150000 } else { 330000 }, current*rate / 1000000))
+    } else {
+        if fps*100 > goal*112 {
+            smaller(area, smaller(if cpu { 420000 } else { 5800000 }, current*118/100))
+        } else { current }
+    };
+    let change = sat_add(sat_sub(next, current), sat_sub(current, next)) & 33554431;
+    let before = cell(p+8) & 4294967295;
+    save(p+8, 0);
+    if hold_budget(p,fps,goal) { false } else {
+    if before > 0 && cell(p+14) == area && fps*100 < goal*91 && fps*100 < before*105 {
+        // A smaller buffer did not improve the app rate. Give the user the
+        // previous detail level back and stop making unsuccessful reductions.
+        save(p+3, 2);
+        save(p+2, cell(p+13));
+        save(p+13,before);
+        quality_reset(id, now);
+        true
+    } else {
+    if current == 0 || change*10 < current { false } else {
+        save(p+8, if next < current { fps } else { 0 });
+        save(p+13, cell(p+2));
+        save(p+14, area);
+        save(p+2, next);
+        quality_reset(id, now);
+        true
+    }}}
+}
+
+export fn quality_frame(id: u64, now: u64, width: u64, height: u64, hidden: bool) -> bool needs { native } {
+    if id == 0 { false } else {
+    let p = slot(id);
+    if cell(p+15) == 0 { save(p+15, 1) };
+    if hidden || cell(p+3) == 0 || now < cell(p+4) { false } else {
+        let start = cell(p+5);
+        let elapsed = sat_sub(now, start);
+        if start == 0 || elapsed > 2400000 {
+            save(p+5, now);
+            save(p+6, 0);
+            false
+        } else {
+            let count = bump(p+6);
+            if elapsed < 900000 { false } else { adjust(id, now, elapsed, pixels(width, height)) }
+        }
+    }}
+}

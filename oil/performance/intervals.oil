@@ -1,0 +1,93 @@
+// A sample holds the owner cell, 16,384 words of four interval values each,
+// then two arrays of 48 full-width long intervals and their sequence numbers.
+// Rounding to public 0.01ms units commutes with taking an order statistic.
+// Rates, duration and the >25ms count still use full microsecond timestamps.
+const INTERVALS: u64 = 65535;
+const LONG_COUNT: u64 = 48;
+const LONG_VALUES: u64 = 16385;
+const LONG_INDEX: u64 = 16433;
+const FLAG: u64 = 65535;
+const LANES: u64 = 281470681808895;
+const CARRY: u64 = 281474976776192;
+
+private fn replace(word: u64, index: u64, input: u64) -> u64 {
+    let i = index & 3;
+    let q = input & 65535;
+    if i == 0 { (word & 18446744073709486080) | q } else {
+    if i == 1 { (word & 18446744069414649855) | (q*65536) } else {
+    if i == 2 { (word & 18446462603027808255) | (q*4294967296) } else {
+        (word & 281474976710655) | (q*281474976710656)
+    }}}
+}
+private fn interval_at(base: u64, index: u64) -> u64 needs { native } {
+    let word = cell(sat_add(base, sat_add(1, index/4)));
+    let i = index & 3;
+    let divisor = if i == 0 { 1 } else { if i == 1 { 65536 } else { if i == 2 { 4294967296 } else { 281474976710656 } } };
+    (word/divisor) & 65535
+}
+
+fn append_interval(id: u64, base: u64, sequence: u64, dt: u64) -> unit needs { native } {
+    let p = slot(id);
+    let index = sat_sub(sequence, 1)%INTERVALS;
+    let target = sat_add(base, 1+index/4);
+    let value = sat_add(dt, 5)/10;
+    let encoded = if value < FLAG { value } else {
+        // At most 45 intervals >=655.345ms fit in a 30s sample. If a browser
+        // suspends us beyond the requested window and 49 such stalls arrive,
+        // discard the oldest prefix through the evicted stall, never alias it.
+        let n = cell(p+13);
+        let i = n%LONG_COUNT;
+        let position = sat_add(base, LONG_INDEX+i);
+        if n >= LONG_COUNT { save(p+14, cell(position)) };
+        save(position, sequence);
+        save(sat_add(base, LONG_VALUES+i), value);
+        let count = bump(p+13);
+        FLAG
+    };
+    save(target, replace(cell(target), index, encoded))
+}
+fn discarded_intervals(id: u64, count: u64) -> u64 needs { native } {
+    let evicted = cell(slot(id)+14);
+    let rolled = sat_sub(count, INTERVALS);
+    if rolled > evicted { rolled } else { evicted }
+}
+
+// In each 32-bit lane, (65536 + bound) - value keeps bit 16 exactly when
+// value <= bound. The low half cannot borrow from the high half. Summing
+// those bits across 16,384 words cannot carry between the two lanes.
+private fn small_count(base: u64, n: u64, bound: u64) -> u64 needs { native } {
+    let limit = n & 65535;
+    let words = limit/4;
+    let bias = (65536 + (bound & 65535))*4294967297;
+    let lanes = fold i in range(words) with sum = 0 {
+        let word = cell(sat_add(base, i+1));
+        let a = sat_sub(bias, word & LANES);
+        let b = sat_sub(bias, (word/65536) & LANES);
+        sat_add(sum, ((a & CARRY)+(b & CARRY))/65536)
+    };
+    let total = (lanes & 4294967295) + lanes/4294967296;
+    fold i in range(limit%4) with count = total {
+        if interval_at(base, words*4+i) <= bound { sat_add(count, 1) } else { count }
+    }
+}
+fn at_most(id: u64, base: u64, count: u64, discarded: u64, bound: u64) -> u64 needs { native } {
+    let n = count & 65535;
+    if bound >= FLAG {
+        let size = cell(slot(id)+13);
+        let valid = if size < LONG_COUNT { size } else { LONG_COUNT };
+        let above = fold i in range(valid) with high = 0 {
+            if cell(sat_add(base, LONG_INDEX+i)) > discarded && cell(sat_add(base, LONG_VALUES+i)) > bound {
+                sat_add(high, 1)
+            } else { high }
+        };
+        sat_sub(n, above)
+    } else {
+    if discarded == 0 || n == INTERVALS { small_count(base, n, bound) } else {
+        // Only reached after a sample was suspended longer than its maximum
+        // requested duration and discarded a prefix of long stalls.
+        let start = discarded%INTERVALS;
+        fold i in range(n) with total = 0 {
+            if interval_at(base, (start+i)%INTERVALS) <= bound { sat_add(total, 1) } else { total }
+        }
+    }}
+}

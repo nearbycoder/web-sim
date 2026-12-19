@@ -1,0 +1,125 @@
+// The payload object is opaque to the kernel and stays in the browser.
+// Each entry holds a message handle, app handle, read bit and flags, newest first.
+const INBOX_COUNT: u64 = 25;
+const NOTICE_ID: u64 = 26;
+const INBOX_MAX: u64 = 50;
+const DROPPED: u64 = 27;
+const LOCAL_ANDROID:u64 = 1;
+const AUTO_CANCEL:u64 = 2;
+const ONGOING:u64 = 4;
+const LOCAL_IOS:u64 = 8;
+fn entry(i: u64) -> u64[256..=508] { 256 + (i & 63)*4 }
+
+export fn notice_flags(android:bool, auto_cancel:bool, ongoing:bool, ios:bool) -> u64 {
+    if !android { if ios { LOCAL_IOS } else { 0 } } else {
+        LOCAL_ANDROID | (if auto_cancel { AUTO_CANCEL } else { 0 }) | (if ongoing { ONGOING } else { 0 })
+    }
+}
+export fn alert_notice(flags:u64, importance:u64, replaced:bool, once:bool) -> bool {
+    flags & LOCAL_ANDROID == 0 || (importance >= 4 && (!replaced || !once))
+}
+
+export fn push_protocol(aps: bool, fcm: bool) -> bytes {
+    if aps { "apns" } else { if fcm { "fcm" } else { "local" } }
+}
+export fn payload_limit() -> u64 { 2000 }
+export fn push_badge(n: i64) -> i64 {
+    if n < 0 { 0 } else { if n > 9999 { 9999 } else { n } }
+}
+export fn badge(app: u64) -> u64 needs { native } { sat_sub(cell(app_slot(app)+6), 1) }
+export fn restore_badge(app: u64, count: u64) -> unit needs { native } {
+    save(app_slot(app)+6, sat_add(count, 1))
+}
+export fn inbox_limit() -> u64 { INBOX_MAX }
+export fn inbox_size() -> u64 needs { native } { cell(INBOX_COUNT) }
+export fn inbox_id(i: u64) -> u64 needs { native } {
+    if i < inbox_size() { cell(entry(i)) } else { 0 }
+}
+export fn evicted_notice() -> u64 needs { native } { cell(DROPPED) }
+
+private fn move_entry(from: u64, to: u64) -> unit needs { native } {
+    let a = entry(from);
+    let b = entry(to);
+    save(b, cell(a));
+    save(b+1, cell(a+1));
+    save(b+2, cell(a+2));
+    save(b+3, cell(a+3))
+}
+
+export fn restore_notice(app: u64, read: bool, flags: u64) -> u64 needs { native } {
+    let n = inbox_size() & 63;
+    let moved = if n < INBOX_MAX { n } else { INBOX_MAX-1 };
+    save(DROPPED, if n == INBOX_MAX { cell(entry(INBOX_MAX-1)) } else { 0 });
+    if n == INBOX_MAX { let dismissed = dismiss_banner(evicted_notice()); };
+    for i in range(moved) {
+        let pos = sat_sub(moved, i);
+        move_entry(sat_sub(pos, 1), pos)
+    };
+    let id = put_cell(NOTICE_ID, sat_add(cell(NOTICE_ID), 1));
+    save(entry(0), id);
+    save(entry(0)+1, app);
+    save(entry(0)+2, if read { 1 } else { 0 });
+    save(entry(0)+3, flags);
+    save(INBOX_COUNT, moved+1);
+    id
+}
+// Mode 0 removes a specific live handle, 1 cancels this app's own
+// locally posted notifications, 2 models Clear All and leaves ongoing work.
+private fn retire_notices(app:u64, id:u64, mode:u64) -> u64 needs {native} {
+    let before = inbox_size() & 63;
+    let count = fold i in range(before) with kept = 0 {
+        let p = entry(i);
+        let flags = cell(p+3);
+        let drop = if mode == 0 { cell(p) == id } else {
+            if mode == 1 { flags & (LOCAL_ANDROID | LOCAL_IOS) != 0 } else { flags & ONGOING == 0 }
+        };
+        if cell(p+1) == app && drop {
+            let dismissed = dismiss_banner(cell(p));
+            if cell(p+2) == 0 { restore_badge(app, sat_sub(badge(app), 1)) };
+            kept
+        } else {
+            if kept != i { move_entry(i, kept) };
+            sat_add(kept, 1)
+        }
+    };
+    save(INBOX_COUNT, count);
+    sat_sub(before, count)
+}
+export fn cancel_notice(app:u64, token:u64, all:bool) -> u64 needs {native} {
+    retire_notices(app, token, if all { 1 } else { 0 })
+}
+export fn receive_notice(app: u64, explicit: bool, value: u64, flags:u64, prior:u64) -> u64 needs { native } {
+    if decision(app, 1) != 1 { 0 } else {
+        if prior != 0 && flags & (LOCAL_ANDROID | LOCAL_IOS) != 0 {
+            let removed = retire_notices(app, prior, 0);
+        };
+        let count = if explicit { value } else { sat_add(badge(app), 1) };
+        restore_badge(app, count);
+        restore_notice(app, false, flags)
+    }
+}
+export fn read_notice(id: u64) -> bool needs { native } {
+    let found = fold i in range(inbox_size() & 63) with matched = 0 {
+        let p = entry(i);
+        if cell(p) == id {
+            let app = cell(p+1);
+            if cell(p+2) == 0 {
+                restore_badge(app, sat_sub(badge(app), 1));
+                save(p+2, 1)
+            };
+            if cell(p+3) & (AUTO_CANCEL | ONGOING) == AUTO_CANCEL { app } else { 65536 }
+        } else { matched }
+    };
+    if found != 0 { let dismissed = dismiss_banner(banner_id()); };
+    if found != 0 && found != 65536 { let removed = retire_notices(found, id, 0); };
+    found != 0
+}
+
+export fn clear_app(app: u64) -> unit needs { native } {
+    let removed = retire_notices(app, 0, 2);
+    let remaining = fold i in range(inbox_size() & 63) with n = 0 {
+        let p = entry(i);
+        if cell(p+1) == app && cell(p+2) == 0 { sat_add(n, 1) } else { n }
+    };
+    restore_badge(app, remaining)
+}

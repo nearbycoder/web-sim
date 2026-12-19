@@ -13,13 +13,16 @@ import { WebSocket } from 'ws'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { parseCommand } from '../agent/protocol.mjs'
+import { publicIssuers } from '../runtime/android/issuers.mjs'
+import { apkFixture } from './apk-fixture.mjs'
 import { buildUIKit } from '../scripts/build-uikit.mjs'
 import { byId, metrics } from '../runtime/devices.mjs'
 import { digest, unpackIPA } from '../runtime/ios/package.mjs'
 
-test('install requires a development IPA path and an optional boolean launch',()=>{
+test('install accepts an IPA or APK path and an optional boolean launch',()=>{
   assert.equal(parseCommand('install',{path:'Example.ipa'}).launch,false)
-  assert.throws(()=>parseCommand('install',{path:'Example.apk'}))
+  assert.equal(parseCommand('install',{path:'Example.APK',launch:true}).launch,true)
+  assert.throws(()=>parseCommand('install',{path:'Example.apk.zip'}))
   assert.throws(()=>parseCommand('install',{path:'Example.ipa',launch:'true'}))
   assert.throws(()=>parseCommand('install',{path:'invalid\0.ipa'}))
 })
@@ -31,7 +34,7 @@ async function connectTab(origin,behavior='normal') {
   let socket,stop
   let active='home',device=byId.get('pixel-7')
   const get=()=>({app:active,device,display:metrics(device),state:'live',runtime:'system'})
-  const received=[],launches=[],installed=[]
+  const received=[],launches=[],installed=[],android=new Set()
   const realm={
     location:new URL(origin),URLSearchParams,document:{hidden:false},
     sessionStorage:{getItem:()=>null},
@@ -54,14 +57,16 @@ async function connectTab(origin,behavior='normal') {
       connected:id=>{if(id)resolve(id)},
       async install(id) {
         const {builds}=await fetch(origin+'/api/builds').then(r=>r.json())
-        if(!builds.some(item=>item.id===id))throw new Error('Build not found in catalog')
+        const build=builds.find(item=>item.id===id)
+        if(!build)throw new Error('Build not found in catalog')
+        if(build.engine==='APK')android.add(id)
         installed.push(id)
       },
       select:({app,device:model})=>{
         launches.push(app)
         if(behavior==='ignore')return
         active=app
-        if(behavior!=='wrong-platform')device=byId.get(model||'iphone-18-pro')
+        if(behavior!=='wrong-platform')device=byId.get(model||(android.has(app)?'pixel-7':'iphone-18-pro'))
       },
     })
     socket.once('error',reject)
@@ -106,7 +111,7 @@ test('CLI and MCP install on the private socket and launch only in the requested
     await assert.rejects(command('install','missing.ipa'),e=>/Cannot read the local IPA/.test(e.stderr) && !e.stderr.includes(cwd))
     assert.deepEqual((await command('apps')).builds,[])
     const result=await command('install',file)
-    assert.deepEqual(result,{app:app.id,title:app.title,version:app.version,installed:true,launched:false})
+    assert.deepEqual(result,{app:app.id,title:app.title,version:app.version,platforms:['ios'],installed:true,launched:false})
     assert.equal((await command('apps')).builds[0].id,app.id)
     assert.deepEqual((await command('apps')).builds[0].platforms,['ios'])
     assert.deepEqual(await command('devices','--app',app.id,'--os','android'),[])
@@ -158,4 +163,36 @@ test('CLI and MCP install on the private socket and launch only in the requested
     }
     assert.equal((await command('apps')).builds.length,1)
     assert.equal(await digest(await readFile(path)),app.hashes.ipa)
+
+    const apk=apkFixture(),fileName='Local.Android.APK',apkPath=join(cwd,fileName)
+    await writeFile(apkPath,apk)
+    const hash=await digest(apk),id='apk-'+hash.slice(0,32)
+    const android=await command('install',fileName,'--session',first.session)
+    assert.deepEqual(android,{app:id,title:'Hello ✓',version:'1.2.3',platforms:['android'],
+      installed:true,launched:false,session:first.session})
+    assert.equal(first.get().app,app.id)
+    assert.equal(first.get().device.os,'ios')
+    const androidReply=await client.callTool({name:'sim_install',arguments:{path:apkPath,session:second.session,launch:true}})
+    assert.ok(!androidReply.isError,androidReply.content[0].text)
+    assert.deepEqual(JSON.parse(androidReply.content[0].text),{...android,session:second.session,launched:true})
+    assert.equal(second.get().device.os,'android')
+    assert.equal(second.get().app,id)
+    assert.deepEqual(second.received.at(-1).args,{app:id,launch:true})
+    assert.deepEqual(await command('devices','--app',id,'--os','ios'),[])
+    await assert.rejects(command('launch',id,'iphone-duo','--session',second.session),/requires Android/)
+    assert.equal((await command('apps')).builds.length,2)
+    assert.equal(await digest(await readFile(join(cwd,'.work','android-apps',id,'program'))),hash)
+    assert.equal(await digest(await readFile(apkPath)),hash)
+    const issuers=origin+'/api/android/public-issuers'
+    assert.equal((await fetch(issuers)).status,403)
+    const ca=await fetch(issuers,{headers:{'Sec-Fetch-Site':'same-origin','X-Web-Sim-Runtime':'android'}})
+    const current=publicIssuers()
+    assert.equal(ca.status,current?200:204)
+    assert.equal(ca.headers.get('cache-control'),'no-store')
+    if(current)assert.deepEqual(await ca.json(),current)
+    const url=origin+'/api/android/'+id+'/program'
+    assert.equal((await fetch(url)).status,403)
+    const resource=await fetch(url,{headers:{'Sec-Fetch-Site':'same-origin','X-Web-Sim-Runtime':'android'}})
+    assert.equal(resource.status,200)
+    assert.equal(await digest(await resource.arrayBuffer()),hash)
   })

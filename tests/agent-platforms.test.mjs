@@ -65,6 +65,16 @@ socket.on('open',()=>socket.send(JSON.stringify({type:'status',token,app,device,
   await assert.rejects(run('open',{app:'reader',device:'invalid'}),/Unknown device/)
   const profiles=await run('devices',{app:'portable',os:'android',search:'fold'})
   assert.ok(profiles.length&&profiles.every(p=>p.inner&&p.os==='android'))
+  const samsung=await run('devices',{search:'Samsung'})
+  assert.ok(samsung.length&&samsung.every(p=>p.brand==='Samsung'))
+  const tri=samsung.find(d=>d.name==='Galaxy Z TriFold')
+  assert.deepEqual([tri.densityDpi,tri.inner.densityDpi],[420,320])
+  for(const search of ['Fold 8','SAMSUNG FOLD-8','Fold8']) {
+    assert.deepEqual((await run('devices',{search})).map(p=>p.name).sort(),['Galaxy Z Fold8','Galaxy Z Fold8 Ultra'])
+  }
+  for(const search of ['2448x1848','1848 × 2448']) {
+    assert.deepEqual((await run('devices',{search})).map(p=>p.name),['Galaxy Z Fold8'])
+  }
   assert.deepEqual((await run('apps')).builds.map(app=>app.platforms),
     [['android'],['ios'],['ios','android'],['android'],['ios']])
 })
