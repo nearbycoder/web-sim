@@ -31,17 +31,27 @@ test('Compose reload sees the last synchronous write and restores only its own t
     })
   }
   const { compose } = await import('../web/compose.ts')
-  async function launch(build = app) {
+  async function launch(build = app, dark = false) {
+    const signals = []
     const { promise, resolve } = Promise.withResolvers()
     const activity = compose({
-      app: build, display: { width: 384, height: 812 },
-      mount: { append(frame) { frame.onStart = () => resolve(window.webSimActivities.get(frame.contentWindow)) } },
+      app: build, dark, display: { width: 384, height: 812 },
+      mount: { append(frame) {
+        frame.contentWindow.webSim = { send: (...args) => signals.push(args), resize() {} }
+        frame.onStart = () => resolve(window.webSimActivities.get(frame.contentWindow))
+      } },
       log: (...args) => events.push(args), notice: message => events.push(message),
     })
-    return { activity, host: await promise }
+    return { activity, host: await promise, signals }
   }
 
-  const first = await launch()
+  const first = await launch(app, true)
+  first.host.register()
+  first.activity.event('configuration', JSON.stringify({dark:true}))
+  first.activity.resize({}, {width:933,height:704,scale:2.625})
+  first.activity.event('configuration', JSON.stringify({dark:false}))
+  first.activity.event('configuration', JSON.stringify({dark:false}))
+  assert.deepEqual(first.signals.filter(([name]) => name === 'dark'), [['dark','true'],['dark','false']])
   assert.equal(first.host.read('choice'), '')
   assert.equal((await first.host.request({ url })).status, 200)
   for (let i = 0; i < 12; i++) first.host.write('choice', 'selection-' + i)

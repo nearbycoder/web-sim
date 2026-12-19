@@ -1,8 +1,6 @@
-import { methods, pack, responseParts, unpack } from '../runtime/http-protocol.mjs'
+import { methods, network, networkCall, networkValue, pack, responseParts, unpack } from '../runtime/http-protocol.mjs'
 import { openAppStorage } from './storage.mjs'
 
-const redirects = new Set([301, 302, 303, 307, 308])
-const publicHeaders = new Set(['accept', 'accept-language', 'user-agent', 'content-type', 'content-encoding', 'content-language'])
 /**
  * The worker and Compose host each own their app's jar. Fetch can only reach
  * the local gateway, without the browser's own cookies or authorization state.
@@ -49,80 +47,64 @@ export function createTransport({ profile, app, log = () => {}, store, cookieSto
     if (!methods.has(method)) return { error: -1002 }
     const start = performance.now()
     const controller = new AbortController()
-    const streaming = stream === true && typeof onPart === 'function'
-    let parts, delivered = 0
+    const state = { method, stream: stream === true && typeof onPart === 'function', shared: !!cookieStore }
+    let parts
     active.add(controller)
-    const deadline = AbortSignal.timeout(Math.ceil(Math.min(timeout > 0 ? timeout : 60, 120) * 1000))
+    const ms = timeout > 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(timeout * 1000)) : 0
+    const deadline = AbortSignal.timeout(network.deadline(ms))
     const stop = AbortSignal.any(signal ? [controller.signal, deadline, signal] : [controller.signal, deadline])
     const finish = reply => {
-      log('network.response', { method, status: reply.status, error: reply.error,
-        bytes: reply.body?.length ?? delivered, ms: Math.round(performance.now() - start) })
+      log('network.response', networkValue(network.response_metrics, state, reply, Math.round(performance.now() - start)))
       return reply
     }
     try {
       if (!URL.canParse(url)) return finish({ error: -1000 })
-      url = new URL(url)
-      headers = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
+      state.url = new URL(url)
+      state.headers = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
       if (typeof body === 'string') body = new TextEncoder().encode(body)
       else if (ArrayBuffer.isView(body)) body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
       else if (body != null) body = new Uint8Array(body)
+      state.body = body ?? undefined
       await (loaded ??= restore())
-      for (let hop = 0; ; hop++) {
+      for (;;) {
         stop.throwIfAborted()
-        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password)
-          return finish({ error: -1002 })
-        url.hash = ''
-        const outgoing = { ...headers }
-        const cookies = jar.header(url)
-        if (cookies && outgoing.cookie == null) outgoing.cookie = cookies
-        const response = await fetcher('/api/http', {
-          method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
-          referrerPolicy: 'origin', cache: 'no-store', signal: stop,
-          headers: { 'Content-Type': 'application/octet-stream', 'X-Web-Sim-Runtime': 'http' },
-          body: pack({ url: url.href, method, headers: outgoing, ...(streaming ? { stream: true } : {}) }, body ?? undefined),
-        })
+        const target = state.url
+        if (!network.valid_target(target.protocol, target.username || target.password)) return finish({ error: -1002 })
+        const packet = networkValue(network.request_packet, state, jar)
+        const init = networkValue(network.fetch_options, stop, pack(packet, state.body))
+        const response = await fetcher(network.gateway_path(), init)
         if (!response.ok) return finish({ error: -1009 })
         // A browser reload can leave an older local gateway running. Only
         // switch protocols after an explicit acknowledgement from the server.
-        parts = streaming && response.headers?.get('x-web-sim-stream') === '1'
+        parts = state.stream && response.headers?.get('x-web-sim-stream') === '1'
           ? responseParts(response.body) : undefined
         const reply = parts ? (await parts.next()).value : unpack(new Uint8Array(await response.arrayBuffer()))
         stop.throwIfAborted()
         if (reply.error) return finish({ error: reply.error })
-        await remember(url, reply.cookies)
+        await remember(target, reply.cookies)
         stop.throwIfAborted()
-        if (!redirects.has(reply.status) || !reply.headers.location) {
-          const head = { status: reply.status, headers: reply.headers, url: url.href,
-            ...(cookieStore && reply.cookies?.length ? { cookies: reply.cookies } : {}) }
+        const action = networkCall(network.follow, state, reply)
+        if (action < 0) return finish({ error: action })
+        if (action === 0) {
+          const head = networkValue(network.response_head, state, reply)
           if (!parts) return finish({ ...head, body: reply.body })
           await onPart({ ...head, partial: true })
+          stop.throwIfAborted()
           for await (const part of parts) {
             stop.throwIfAborted()
             if (part.error) return finish({ error: part.error })
-            delivered += part.body.length
             // Wait for the worker's serialized guest queue before reading
             // another part. Slow delegates cannot grow an unbounded queue.
-            await onPart({ partial: true, body: part.body })
+            await onPart(networkValue(network.data_part, state, part.body))
+            stop.throwIfAborted()
           }
           stop.throwIfAborted()
           return finish(head)
         }
         if (parts) { await parts.return(); parts = undefined }
-        if (hop >= 10) return finish({ error: -1007 })
-        if (!URL.canParse(reply.headers.location, url)) return finish({ error: -1011 })
-        const next = new URL(reply.headers.location, url)
-        if (url.protocol === 'https:' && next.protocol === 'http:') return finish({ error: -1022 })
-        if (next.origin !== url.origin)
-          headers = Object.fromEntries(Object.entries(headers).filter(([name]) => publicHeaders.has(name)))
-        if ((reply.status === 303 && method !== 'HEAD') || ([301, 302].includes(reply.status) && method === 'POST')) {
-          method = 'GET'
-          body = undefined
-          for (const name of Object.keys(headers)) if (name.startsWith('content-')) delete headers[name]
-        }
-        url = next
       }
     } catch (error) {
-      return finish({ error: deadline.aborted ? -1001 : stop.aborted ? -999 : error instanceof RangeError ? -1021 : -1009 })
+      return finish({ error: network.client_error(deadline.aborted, stop.aborted, error instanceof RangeError) })
     } finally {
       if (parts) await parts.return()
       active.delete(controller)

@@ -1,82 +1,74 @@
 import { $, notice } from './dom'
-let active: MediaRecorder | undefined
-let raf = 0, ticker = 0
+import makeCapture from '../runtime/wasm/capture.mjs'
+
+let active: (() => void) | undefined
+const messages = makeCapture(new Proxy({ notice }, { get: (h: Record<string, Function>, k: string) => h[k] ?? (() => {}) }))
 function save(file: Blob, name: string) {
-  const url = URL.createObjectURL(file)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = name
-  a.click()
+  const url = URL.createObjectURL(file), a = document.createElement('a')
+  a.href = url; a.download = name; a.click()
   setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
 export function screenshot(canvas: HTMLCanvasElement | null | undefined, name: string) {
-  if (!canvas) return notice('Wait for the first frame.')
+  if (!canvas) return notice(messages.screenshot_notice(false, false))
   canvas.toBlob(blob => {
-    if (!blob) return notice('Screenshot unavailable.')
-    save(blob,name + '.png')
+    const issue = messages.screenshot_notice(true, !!blob)
+    if (issue || !blob) return notice(issue)
+    save(blob, name + '.png')
     notice('Screenshot saved · ' + canvas.width + ' × ' + canvas.height)
   })
 }
-export function stopRecording() {
-  if (active?.state === 'recording') {
-    active.stop()
-    cancelAnimationFrame(raf)
-    clearInterval(ticker)
-    active.stream.getTracks().forEach(t => t.stop())
-    active = undefined
-    $('record').classList.remove('on')
-    $('record').innerHTML = '<i class="rec-dot"></i>'
-    $('record').title = 'Start recording'
-    $('record').setAttribute('aria-label','Start recording')
-  }
-}
+export function stopRecording() { active?.() }
+
 export function toggleRecord(capture: () => HTMLCanvasElement | null | undefined, name: string) {
   if (active) return stopRecording()
-  const initial = capture()
-  if (!initial) return notice('Wait for the first frame.')
-  if (!window.MediaRecorder) return notice('This browser does not support recording.')
-  const canvas = document.createElement('canvas')
-  canvas.width = initial.width
-  canvas.height = initial.height
-  const ctx = canvas.getContext('2d',{alpha:false})!
-  // Keep the recording dimensions fixed. Rotated devices are letterboxed.
-  const draw = () => {
-    const frame = capture()
-    if (frame) {
-      const ratio = Math.min(canvas.width / frame.width, canvas.height / frame.height)
-      const w = frame.width * ratio, h = frame.height * ratio
-      ctx.fillRect(0,0,canvas.width,canvas.height)
-      ctx.drawImage(frame,(canvas.width-w)/2,(canvas.height-h)/2,w,h)
-    }
-    raf = requestAnimationFrame(draw)
+  let frame: ReturnType<typeof capture>, ctx: CanvasRenderingContext2D
+  let stream: MediaStream | undefined, recorder: MediaRecorder | undefined
+  let raf: number | undefined, ticker: number | undefined
+  const canvas = document.createElement('canvas'), control = $('record'), time = document.createTextNode('0:00'), parts: Blob[] = []
+  function recording(on: boolean) {
+    const title = messages.record_title(on)
+    control.classList.toggle('on', on); control.title = title; control.setAttribute('aria-label', title)
+    on ? control.append(time) : time.remove()
   }
-  draw()
-  const parts: Blob[] = []
+  const policy = makeCapture({
+    notice, now_ms: Date.now,
+    supported: (mime: string) => window.MediaRecorder.isTypeSupported?.(mime),
+    paint: (x: number, y: number, w: number, h: number, d: number) => {
+      ctx.fillRect(0, 0, canvas.width, canvas.height); ctx.drawImage(frame!, x / (2 * d), y / (2 * d), w / d, h / d)
+    },
+    open_video(mime: string, fps: number, videoBitsPerSecond: number, slice: number) {
+      stream = canvas.captureStream(fps)
+      const video = recorder = new window.MediaRecorder(stream, { mimeType: mime || undefined, videoBitsPerSecond })
+      video.ondataavailable = ({ data }) => { if (policy.chunk(data.size)) parts.push(data) }
+      video.onstop = () => {
+        const type = video.mimeType || parts[0]?.type || mime, suffix = policy.finish(parts.length, type)
+        if (suffix) save(new Blob(parts, { type }), name + suffix)
+      }
+      video.onerror = () => policy.failed()
+      video.start(slice)
+    },
+    elapsed: (minutes: number, seconds: number) => { time.textContent = minutes + ':' + String(seconds).padStart(2, '0') },
+    release(stop: boolean) {
+      if (raf !== undefined) cancelAnimationFrame(raf)
+      if (ticker !== undefined) clearInterval(ticker)
+      if (stop && recorder && recorder.state !== 'inactive') { try { recorder.stop() } catch {} }
+      stream?.getTracks().forEach(track => track.stop())
+      if (active === policy.stop) { active = undefined; recording(false) }
+    },
+  })
+  function draw() {
+    if (!policy.live()) return
+    try { frame = capture(); if (policy.frame(frame?.width || 0, frame?.height || 0)) raf = requestAnimationFrame(draw) }
+    catch { policy.failed() }
+  }
   try {
-    const mimeType = ['video/webm;codecs=vp8','video/mp4','video/webm'].find(m => MediaRecorder.isTypeSupported(m))
-    const recorder = new MediaRecorder(canvas.captureStream(30),{mimeType,videoBitsPerSecond:8_000_000})
-    recorder.ondataavailable = event => { if (event.data.size) parts.push(event.data) }
-    recorder.onstop = () => {
-      if (!parts.length) return notice('No video frames were recorded.')
-      save(new Blob(parts,{type:recorder.mimeType}), name + (recorder.mimeType.includes('mp4') ? '.mp4' : '.webm'))
-      notice('Screen recording saved')
-    }
-    recorder.onerror = () => { stopRecording(); notice('Recording failed on this display.') }
-    recorder.start(1000)
-    active = recorder
-    $('record').classList.add('on')
-    $('record').title = 'Stop recording'
-    $('record').setAttribute('aria-label','Stop recording')
-    const time = document.createTextNode('0:00')
-    $('record').append(time)
-    const start = Date.now()
-    ticker = window.setInterval(() => {
-      const elapsed = Math.floor((Date.now()-start)/1000)
-      time.textContent = Math.floor(elapsed/60) + ':' + String(elapsed%60).padStart(2,'0')
-      if (elapsed >= 300) stopRecording()
-    }, 500)
-  } catch {
-    cancelAnimationFrame(raf)
-    notice('Video recording is unavailable for this display.')
-  }
+    frame = capture()
+    const w = frame?.width || 0, h = frame?.height || 0
+    if (w && h && window.MediaRecorder) { canvas.width = w; canvas.height = h; ctx = canvas.getContext('2d', { alpha: false })! }
+    const interval = policy.begin(w, h, !!window.MediaRecorder)
+    if (!interval) return
+    active = policy.stop; recording(true)
+    ticker = window.setInterval(policy.tick, interval)
+    raf = requestAnimationFrame(draw)
+  } catch { policy.failed() }
 }

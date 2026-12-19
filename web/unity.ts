@@ -1,4 +1,6 @@
-import type { Device, Display, Launch, Quality, Session } from './types'
+import { browserInput } from './engine-input.mjs'
+import type { Launch, Quality, Session } from './types'
+import { oilText } from './performance'
 import { resolution, Resolution } from './resolution'
 
 type GameWindow = Window & {
@@ -7,6 +9,7 @@ type GameWindow = Window & {
   simResize?: (scale: number, padding: string, width:number, height:number) => void
   simSave?: () => void
   simFrame?: () => void
+  simGL?: WebGL2RenderingContext
 }
 
 export function unity(launch: Launch): Session {
@@ -14,144 +17,133 @@ export function unity(launch: Launch): Session {
   frame.title = launch.app.title
   frame.setAttribute('allow', 'autoplay; fullscreen; gamepad')
   const page = () => frame.contentWindow as GameWindow | null
-  let screen = launch.display, muted = launch.muted, disposed = false
-  let timer: number | undefined
-  let ready = false, paused = false
-  const sizing=new Resolution()
-  let mode:Quality='auto', renderer='WebGL 2'
-  let fullCapture=false
-  function quality(next?:Quality) {
-    if (next) {
-      mode=next
-      sizing.setup(mode,/swiftshader|llvmpipe|software/i.test(renderer))
-      resize(launch.device,screen)
-    }
-    return {mode,renderer}
-  }
   const canvas = () => frame.contentDocument?.querySelector('canvas') || null
-  function resize(_device: Device, next: Display) {
-    screen = next
-    frame.style.width = next.width + 'px'
-    frame.style.height = next.height + 'px'
-    const r=resolution(next,fullCapture?Infinity:sizing.pixels)
-    page()?.simResize?.(r.scale, [next.top,next.right,next.bottom,next.left].map(n => n + 'px').join(' '),r.w,r.h)
-    const sizeLabel=document.getElementById('buffer-size')
-    if (sizeLabel) sizeLabel.textContent=r.w+' × '+r.h
-    sizing.reset()
+  let screen = launch.display, timer: number | undefined, renderer = 'WebGL 2'
+  const {oil,...input} = browserInput(canvas, () => screen, true)
+  const readText = (n = oil.text_len()) => oilText(oil.bytes, oil.text_offset(), n)
+  const sizing = new Resolution(oil)
+  const metrics = new Float64Array(oil.cells.buffer, oil.cells.byteOffset + oil.unity_metrics() * 8, 5)
+  let captureFrame: ((expired?: boolean) => void) | undefined
+  oil.surface_mute(launch.muted)
+  function quality(next?: Quality) {
+    if (next) { sizing.setup(next); resize() }
+    return { mode: oil.unity_mode() as Quality, renderer, estimatedRafHz: sizing.cadence || undefined, targetFps: oil.unity_is_auto() ? sizing.goal : undefined }
   }
-  function sound(m: boolean) {
-    muted = m
-    page()?.simSound?.(m)
+  function viewport() {
+    const w = screen.width + 'px', h = screen.height + 'px'
+    if (frame.style.width !== w) frame.style.width = w
+    if (frame.style.height !== h) frame.style.height = h
   }
+  function resize(_device = launch.device, next = screen) {
+    const r = resolution(next, oil.unity_capturing() ? Infinity : sizing.pixels)
+    metrics.set([r.scale, next.top, next.right, next.bottom, next.left])
+    const layout = oil.unity_layout(next.px, next.py, r.w, r.h)
+    if (layout === 2) input.cancel()
+    screen = next; viewport()
+    if (layout) {
+      const [padding, label] = readText(oil.unity_resize_strings(String(next.top), String(next.right), String(next.bottom), String(next.left), r.w, r.h)).split('\0')
+      page()?.simResize?.(r.scale, padding, r.w, r.h)
+      const sizeLabel = document.getElementById('buffer-size')
+      if (sizeLabel) sizeLabel.textContent = label
+      sizing.reset(next)
+    }
+    captureFrame?.()
+  }
+  function sound(m: boolean) { oil.surface_mute(m); page()?.simSound?.(m) }
   function start() {
-    ready = false
-    window.clearInterval(timer)
-    frame.src = '/builds/' + launch.app.id + '/web/?scale=' + screen.scale + '&muted=' + Number(muted) + '&w=' + screen.px + '&h=' + screen.py
+    const ticket = oil.unity_begin(screen.px, screen.py)
+    if (!ticket) return
+    input.cancel(); captureFrame?.(); window.clearInterval(timer)
+    sizing.pause(false); sizing.setup(); viewport()
+    const initial = resolution(screen, sizing.pixels)
+    frame.onload = () => loaded(ticket)
+    frame.src = readText(oil.unity_url(launch.app.id, launch.app.companion?.id ?? '', String(initial.scale), initial.w, initial.h))
   }
-  frame.onload = () => {
-    if (disposed) return
+  function loaded(ticket: number) {
+    if (!oil.unity_loaded(ticket)) return
     const host = page()
     if (!host) return launch.error('The WebGL host failed to load.')
-    host.simFrame = () => {
-      launch.source(); launch.frame()
-      if (ready && !fullCapture && sizing.frame(performance.now(),screen)) {
-        queueMicrotask(()=>{ if (!disposed && !paused) resize(launch.device,screen) })
-      }
+    function rendererReady(ready: boolean) {
+      const early = host?.simGL
+      if (!oil.unity_inspect(!!early, ready)) return false
+      const gl = early ?? canvas()?.getContext('webgl2')
+      if (!gl) return false
+      const details = gl.getExtension('WEBGL_debug_renderer_info')
+      if (details) renderer = gl.getParameter(details.UNMASKED_RENDERER_WEBGL) || 'WebGL 2'
+      return sizing.renderer(oil.unity_mode(), oil.unity_renderer(renderer))
     }
-    window.clearInterval(timer)
-    sound(muted)
-    resize(launch.device, screen)
+    host.simFrame = () => {
+      const state = oil.unity_frame(ticket)
+      if (!state) return
+      launch.source(); launch.frame()
+      if (state === 2 && sizing.frame(performance.now(), screen, oil.unity_capturing()))
+        queueMicrotask(() => { if (oil.unity_active(ticket)) resize() })
+      captureFrame?.()
+    }
+    window.clearInterval(timer); sound(oil.surface_muted()); rendererReady(false); resize()
     timer = window.setInterval(() => {
       const error = frame.contentDocument?.querySelector('.failed')
-      if (error) {
-        window.clearInterval(timer)
-        return launch.error(error.textContent?.trim().slice(0,250) || 'WebGL failed to start.')
-      }
-      if (!page()?.game) return
-      ready = true
-      const gl=canvas()?.getContext('webgl2')
-      const details=gl?.getExtension('WEBGL_debug_renderer_info')
-      if (gl && details) renderer=gl.getParameter(details.UNMASKED_RENDERER_WEBGL)
-      quality(mode)
-      launch.ready()
-      window.clearInterval(timer)
+      const ready = !!host.game
+      if (ready && !error && rendererReady(true)) resize()
+      const target = ready ? canvas() : null
+      const state = oil.unity_poll(ticket, !!error, ready, !!target, target?.width ?? 0, target?.height ?? 0)
+      if (state === 1) { window.clearInterval(timer); return launch.error(readText(oil.unity_error(error!.textContent ?? ''))) }
+      if (state < 3) return
+      if (state === 4) resize()
+      launch.ready(); window.clearInterval(timer)
     }, 100)
   }
-  resize(launch.device, screen)
-  start()
-  launch.mount.append(frame)
+  const framebuffer = () => oil.surface_ready() ? canvas() : null
+  start(); launch.mount.append(frame)
   return {
-    resize, sound,quality,
+    resize, sound, quality, framebuffer, capture: framebuffer, ...input,
     async snapshot() {
-      if (!ready || paused || disposed) throw new Error('Wait for the game to be active.')
-      const target=canvas()!
-      if (target.width===screen.px && target.height===screen.py) return target
-      fullCapture=true
-      const before=screen
+      const target = canvas(), before = screen
+      const request = oil.unity_snapshot(!!target, !!target && sizing.capture(screen, target, true, true) === 'copy')
+      if (target && request === 'copy') return target
+      if (!target || request !== 'wait') throw new Error(request)
+      let timeout = 0
       try {
-        resize(launch.device,screen)
-        // Let the engine apply the new backbuffer and redraw, then copy before
-        // returning to the interactive resolution. No image upscaling.
-        for (let i=0;i<3;i++) await new Promise<void>(ok=>requestAnimationFrame(()=>ok()))
-        if (before!==screen || disposed || paused) throw new Error('Display changed while capturing.')
-        const copy=document.createElement('canvas')
-        copy.width=target.width;copy.height=target.height
-        copy.getContext('2d')!.drawImage(target,0,0)
-        return copy
-      } finally {
-        fullCapture=false
-        if (!disposed) resize(launch.device,screen)
-      }
+        return await new Promise<HTMLCanvasElement>((resolve, reject) => {
+          const finish = captureFrame = (expired = false) => {
+            if (captureFrame !== finish) return
+            const state = sizing.capture(screen, target, oil.surface_active(), before === screen, expired)
+            if (state === 'wait') return
+            captureFrame = undefined
+            if (state !== 'copy') return reject(new Error(state))
+            try {
+              const copy = document.createElement('canvas')
+              copy.width = target.width; copy.height = target.height
+              copy.getContext('2d')!.drawImage(target, 0, 0); resolve(copy)
+            } catch (error) { reject(error) }
+          }
+          timeout = window.setTimeout(() => finish(true), sizing.captureTimeout); resize()
+        })
+      } finally { clearTimeout(timeout); captureFrame = undefined; if (oil.unity_captured()) resize() }
     },
     event(name) {
       const engine = page()?.game?.Module
-      if (!engine) return
-      if (name === 'pause' && !paused) {
-        page()?.simSave?.()
-        engine.pauseMainLoop()
-        paused = true
-      } else if (name === 'resume' && paused) {
-        engine.resumeMainLoop()
-        paused = false
-      }
+      const transition = oil.unity_event(!!engine, name)
+      if (transition === 'pause') { input.cancel(); sizing.pause(true); page()?.simSave?.(); engine!.pauseMainLoop(); captureFrame?.() }
+      else if (transition === 'resume') { sizing.pause(false); engine!.resumeMainLoop() }
     },
-    capture: () => ready ? canvas() : null,
-    touch(action, point) {
-      const target = canvas()
-      if (!target) return
-      const box = target.getBoundingClientRect()
-      const init = {view:page(),bubbles:true,cancelable:true,buttons:action === 'up' ? 0 : 1,button:0,
-        clientX:box.left+point.x*box.width/screen.px,clientY:box.top+point.y*box.height/screen.py}
-      if (action === 'down') target.focus({preventScroll:true})
-      target.dispatchEvent(new PointerEvent('pointer'+action,{...init,pointerId:1,pointerType:'mouse',isPrimary:true}))
-      target.dispatchEvent(new MouseEvent('mouse'+action,init))
-      if (action === 'up') target.dispatchEvent(new MouseEvent('click',init))
-    },
-    key(code, up) {
-      if (code === 'Launch') return canvas()?.focus()
-      if (code === 'Back') code = 'Escape'
-      const codes:Record<string,number> = {Enter:13,Escape:27,Space:32,Backspace:8,Tab:9,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40}
-      const key = code === 'Space' ? ' ' : code.replace(/^(Digit|Key)/,'')
-      const keyCode = codes[code] || (key.length === 1 ? key.charCodeAt(0) : 0)
+    key(raw, up) {
+      const keyCode = oil.unity_key(raw, !!up)
+      if (keyCode === 65536) return canvas()?.focus()
       if (!keyCode) throw new Error('Unsupported key in Unity.')
-      canvas()?.dispatchEvent(new KeyboardEvent(up?'keyup':'keydown',{
-        key,code,keyCode,which:keyCode,bubbles:true,cancelable:true,view:page(),
-      }))
+      const [type, key, code] = readText().split('\0')
+      canvas()?.dispatchEvent(new KeyboardEvent(type, { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true, view: page() }))
     },
-    restart() {
-      page()?.simSave?.()
-      start()
-    },
+    restart() { page()?.simSave?.(); start() },
     dispose() {
-      disposed = true
-      window.clearInterval(timer)
-      page()?.simSave?.()
-      page()?.simSound?.(true)
+      const closed = oil.unity_dispose()
+      if (!closed) return
+      input.cancel(); captureFrame?.(); sizing.dispose(); window.clearInterval(timer)
+      page()?.simSave?.(); page()?.simSound?.(true)
       const game = page()?.game
       if (game) {
-        if (paused) game.Module.resumeMainLoop()
-        frame.style.position = 'fixed'
-        frame.style.visibility = 'hidden'
+        if (closed === 2) game.Module.resumeMainLoop()
+        frame.style.position = 'fixed'; frame.style.visibility = 'hidden'
         game.Quit().catch(() => {}).finally(() => frame.remove())
         setTimeout(() => frame.remove(), 1200)
       } else frame.remove()

@@ -1,19 +1,17 @@
-import { AlarmClock, Bell, Boxes, Settings, Wifi, LockKeyhole, CloudDownload, createElement } from 'lucide'
+import {oilRefs} from '../runtime/oil-refs.mjs'
+import makeLauncher from '../runtime/wasm/launcher.mjs'
+import { Bell, Boxes, Settings, Wifi, LockKeyhole, CloudDownload, createElement } from 'lucide'
 import type { App, Display } from './types'
-import { Paint, vertical } from './paint'
+import type { Phone } from './system'
+import { Paint, vertical, wallpaper } from './paint'
 import type { Hardware } from './services'
 
-const glyphs = { clock:AlarmClock, settings:Settings, notifications:Bell, library:Boxes, wifi:Wifi, lock:LockKeyhole, install:CloudDownload }
+const glyphs = { settings:Settings, notifications:Bell, library:Boxes, wifi:Wifi, lock:LockKeyhole, install:CloudDownload }
 type Symbol = keyof typeof glyphs
 const pictures = new Map<string,HTMLImageElement>()
 export function loadPicture(src:string,ready:()=>void) {
   let image = pictures.get(src)
-  if (!image) {
-    image = new Image()
-    pictures.set(src,image)
-    image.onload=ready
-    image.src=src
-  }
+  if (!image) { image = new Image(); pictures.set(src,image); image.onload=ready; image.src=src }
   return image.complete && image.naturalWidth ? image : null
 }
 export function glyph(p:Paint,kind:Symbol,x:number,y:number,size:number,ink:string,ready:()=>void) {
@@ -21,165 +19,168 @@ export function glyph(p:Paint,kind:Symbol,x:number,y:number,size:number,ink:stri
   const image=loadPicture('data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(icon)),ready)
   if (image) p.image(image,x-size/2,y-size/2,size,size)
 }
-export function appArt(p:Paint,app:App,x:number,y:number,size:number,apple:boolean,ready:()=>void) {
-  const image=loadPicture(app.icon || '/builds/'+app.id+'/icon.png',ready)
-  const r=size*(apple?.235:.5)
+function appArt(p:Paint,app:App,x:number,y:number,size:number,apple:boolean,ready:()=>void) {
+  const image=loadPicture(app.icon || '/builds/'+app.id+'/icon.png',ready), r=size*(apple?.235:.5)
   if (image) p.image(image,x,y,size,size,r)
   else p.box(x,y,size,size,r,'#485b98')
 }
-export function time(now=new Date()) {
-  return (now.getHours()%12 || 12)+':'+String(now.getMinutes()).padStart(2,'0')
-}
-export function status(p:Paint,m:Display,apple:boolean,hw:Hardware,ink:string,locked=false) {
-  const {width:w,height:h}=m
-  const y=m.right===84 ? 0 : m.top/2
-  if (y>=10) {
-    const edge = apple && m.top>40 ? Math.round(w*.115) : 22
-    const font=apple && !m.pad && m.top>=40?15:13
-    if (!locked || !apple) p.label(time(),edge,y,font,650,ink)
-    const bx=w-edge-22
-    p.box(bx,y-5,22,10,2.8,'transparent',ink)
-    p.box(bx+1.4,y-3.6,Math.max(1,19.2*hw.battery/100),7.2,1.5,hw.charging?'#46d16a':hw.battery<=15?'#f45246':ink)
-    p.box(bx+23,y-1.75,1.5,3.5,1,ink)
-    let x=bx-14
-    if (hw.wifi && hw.online) {
-      for (const r of [3,6,9]) {
-        const c=p.ctx
-        c.beginPath(); c.arc(x,y+4,r,Math.PI*1.235,Math.PI*1.765); c.lineCap='round'; c.lineWidth=1.65; c.strokeStyle=ink; c.stroke()
-      }
-      x-=19
-    }
-    if (hw.airplane || !hw.online) p.label(hw.airplane?'✈':'×',x,y,14,600,ink,'center')
-    else for(let i=0;i<4;i++) p.box(x-7+i*4,y+2.6-i*2.3,2.7,2.4+i*2.3,.8,ink)
-  } else if (m.right===84) {
-    const ty=m.open ? 30 : 82
-    p.label(time(),w-42,ty,15,660,ink,'center')
-    p.box(w-53,ty+19,22,10,3,'transparent',ink)
-    p.box(w-51,ty+21,18*hw.battery/100,6,1.6,ink)
-  }
-  if (m.bottom>=16) {
-    const width= Math.min(apple?147:122,w*.34)
-    p.box((w-width)/2,h-10,width,apple?5:4,3,ink)
-  }
-}
-function clockFace(p:Paint,x:number,y:number,d:number,now:Date,dark:boolean) {
-  const r=d/2
-  p.box(x-r,y-r,d,d,r,dark?'#16161a':'#fff')
-  const angle=(n:number)=>n*Math.PI*2-Math.PI/2
-  const ink=dark?'#fff':'#131317'
-  for(let i=0;i<60;i++){
-    const a=angle(i/60), len=i%5===0?.891:.937
-    p.line(x+r*len*Math.cos(a),y+r*len*Math.sin(a),x+r*.979*Math.cos(a),y+r*.979*Math.sin(a),i%5===0?ink:'#909097',Math.max(.45,d/150))
-    if(i%5===0 && d>=95) p.label(String(i/5||12),x+r*.738*Math.cos(a),y+r*.738*Math.sin(a),d*.118,530,ink,'center')
-  }
-  const hand=(n:number,len:number,color:string,weight:number)=>{
-    const a=angle(n)
-    p.line(x-r*.09*Math.cos(a),y-r*.09*Math.sin(a),x+r*len*Math.cos(a),y+r*len*Math.sin(a),color,weight)
-  }
-  hand((now.getHours()+now.getMinutes()/60)/12,.46,ink,d*.042)
-  hand(now.getMinutes()/60,.655,ink,d*.03)
-  hand(now.getSeconds()/60,.9,'#ff8d25',Math.max(1,d*.01))
-  p.box(x-d*.021,y-d*.021,d*.042,d*.042,d*.021,'#ff8d25')
-}
 
 export type SystemPage = 'app'|'home'|'recents'|'lock'|'settings'|'notifications'|'library'|'clock'|'quick'
-export const pageNames = {app:'App',home:'Home Screen',recents:'App Switcher',lock:'Lock Screen',settings:'Settings',notifications:'Notifications',library:'Apps',clock:'Clock',quick:'Quick Settings'}
 export type Launcher = {
   apps:App[],apple:boolean, hw:Hardware,badges:Record<string,number>,
   go:(page:SystemPage)=>void, launch:(app:App)=>void, refresh:()=>void,
 }
-export function launcher(p:Paint,model:Launcher,offset:number) {
-  const m=p.m,w=m.width,h=m.height, {apple,hw,apps,go,launch,refresh}=model
-  const now=new Date()
-  const left=m.left, area=w-left-m.right, short=h<540
-  const roomy=area>=640, top=Math.max(14,m.top+10)
-  const columns=roomy ? Math.max(5,Math.min(8,Math.floor(area/116))) : short && m.landscape ? 6 : 4
-  const usable=Math.min(area - (roomy?56:16),columns*(roomy?130:104))
-  const x0=left+(area-usable)/2,cell=usable/columns
-  const icon=Math.min(short?48:roomy?68:apple?61:58,cell*.72)
-  const row=icon+(short?28:roomy?46:35)
-  const dockH=short?62:icon+27
-  const dockY=h-Math.max(apple?18:26,m.bottom*.9)-dockH
-  const maxRows=Math.ceil(apps.length/columns)
-  let start=top
-  const c=p.ctx
-  const lead= Math.max(0,Math.min(180,dockY-start-row*Math.min(2,maxRows)-42))
-  if (apple && lead>=118) {
-    const gap=roomy?30:18
-    const size=Math.min(lead, (usable-gap-22)/2,roomy?175:158)
-    const widgetX=left+(area-2*size-gap)/2
-    const y=start+5,x=widgetX+size+gap
-    p.box(widgetX,y,size,size,size*.155,'#fcfbfaf5','#ffffff60')
-    p.label(now.toLocaleDateString('en-US',{weekday:'long'}).toUpperCase(),widgetX+size*.1,y+size*.16,size*.077,680,'#e44847')
-    p.label(String(now.getDate()),widgetX+size*.085,y+size*.38,size*.299,410,'#22232b')
-    p.label(now.toLocaleDateString('en-US',{month:'long',year:'numeric'}),widgetX+size*.095,y+size*.756,size*.092,620,'#22232b')
-    p.label('Today',widgetX+size*.095,y+size*.878,size*.08,500,'#797980')
-    p.hit('Today',widgetX,y,size,size,()=>go('clock'))
-    p.box(x,y,size,size,size*.155,'#17181de8','#ffffff3d')
-    clockFace(p,x+size/2,y+size/2,size*.92,now,false)
-    p.hit('Show clock',x,y,size,size,()=>go('clock'))
-    start+=size+(short?14:32)
-  } else if (!apple && lead>=70) {
-    const date=now.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'})
-    p.label(date,x0+12,start+27,17,550,'#fff')
-    p.label(hw.charging?'Charging · '+hw.battery+'%':hw.battery+'% battery',x0+12,start+52,13,450,'#d9e9e9')
-    p.hit('At a glance',x0,start,175,68,()=>go('clock'))
-    start+=Math.max(78,lead-5)
-  }
-  const bottom=dockY-(short?8:42)
-  const max=Math.max(0,start+maxRows*row-bottom)
-  const scroll=Math.min(max,offset)
-  c.save()
-  c.beginPath();c.rect(0,start-12,w,bottom-start+12);c.clip()
-  apps.forEach((app,index)=>{
-    const cx=x0+cell*(index%columns+.5), y=start+row*Math.floor(index/columns)-scroll
-    if (y+icon<start-8 || y>bottom) return
-    const x=cx-icon/2
-    c.save()
-    c.shadowColor='rgba(3,10,30,.28)';c.shadowOffsetY=2;c.shadowBlur=8
-    appArt(p,app,x,y,icon,apple,refresh)
-    c.restore()
-    const badge=model.badges[app.id]
-    if (badge) {
-      const radius=apple ? 10.5:5
-      p.box(x+icon-radius-2,y-radius+5,2*radius,2*radius,radius,apple?'#fa403e':'#abf4d3')
-      if (apple) p.label(String(badge),x+icon-2,y+5,12,550,'#fff','center',18)
+
+// Wasm chooses positions, visibility, labels and hit areas. Keep canvas,
+// localization and click callbacks inside this synchronous browser adapter.
+type Panel={
+  apple:boolean,refresh:()=>void,preview:(index:number)=>HTMLCanvasElement|null,
+  icons:Record<string,(index:number)=>App|undefined>,labels:Record<string,(index:number)=>string>,
+  checked:(key:string,index:number)=>boolean,actions:Record<string,(index:number)=>void>,toggle:(key:string)=>void,
+}
+type BoundPanel=Pick<Panel,'apple'|'preview'|'refresh'>&{rows:object,handle:number}
+type LoadPanel=(page:string)=>{rows:object,preview:Panel['preview']}
+type Surface={p:Paint,now:Date,model?:Launcher,panel?:Panel|BoundPanel,go?:Launcher['go'],load?:LoadPanel}
+let current:Surface
+const milli=(value:number)=>Math.round(value*1000), pt=(n:number)=>n/1000
+const dates:Record<string,Intl.DateTimeFormatOptions>={
+  '@weekday':{weekday:'long'}, '@month':{month:'long',year:'numeric'}, '@date':{weekday:'short',month:'short',day:'numeric'},
+  '@lockdate':{weekday:'long',month:'long',day:'numeric'}, '@full':{dateStyle:'full'},
+}
+function label(value:string,index=0):string {
+  const {now,model,panel}=current
+  if (value==='@time') return time(now)
+  if (value==='@day') return String(now.getDate())
+  if (value==='@battery') return read(()=>layout.battery_label(model!.hw.charging,model!.hw.battery))
+  if (dates[value]) { const s=now.toLocaleDateString('en-US',dates[value]); return value==='@weekday'?s.toUpperCase():s }
+  return panel && value.includes('@') ? value.replace(/@([a-z]+)/g,(_,key)=>
+    'rows' in panel ? refs[layout.row_label(panel.handle,key,index)] : panel.labels[key](index)) : value
+}
+function rowAction(model:Panel|BoundPanel,key:string,i:number) {
+  if ('rows' in model) return ()=>call((r:number)=>layout.select_row(r,key,i),model.rows)
+  const perform=model.actions[key]
+  return perform ? ()=>perform(i) : ()=>model.toggle(key)
+}
+// Synchronous shell commands borrow their models. Nested redraws and
+// exceptions retire just the inner handles, without invalidating the caller.
+const {refs,pin,call,value:read,access,methods}=oilRefs()
+export {call as runShell,read as readShell,layout as shell}
+const layout=makeLauncher({
+  ...access,...methods,literal:pin,unsigned_value:(i:number)=>refs[i],
+  signed_value:(i:number)=>refs[i],fixed_field:(i:number,key:string)=>milli(refs[i][key]),
+  prepare_panel(page:string) {
+    const {apple,refresh}=current.model!,{rows,preview}=current.load!(page),handle=pin(rows)
+    current.panel={apple,refresh,rows,preview,handle}
+    return handle
+  },
+  backdrop:(m:number,apple:boolean)=>pin(wallpaper(refs[m],apple)),
+  draw_image:(i:number,x:number,y:number,w:number,h:number,r:number)=>current.p.image(refs[i],pt(x),pt(y),pt(w),pt(h),pt(r)),
+  clip_banner:(height:number)=>{current.p.canvas.style.clipPath='inset(0 0 calc(100% - '+pt(height)+'px) 0)'},
+  monotonic_time:()=>milli(performance.now()),
+  pretty_time:(i:number)=>{const d=new Date(refs[i]);return layout.format_time(d.getHours(),d.getMinutes())},
+  digits:(n:number)=>pin(String(n).padStart(2,'0')),
+  visible_ids:(i:number)=>pin(new Set(refs[i].keys())),
+  fail:(message:string)=>{throw new Error(message)},
+  active_rows:()=>current.panel && 'handle' in current.panel ? current.panel.handle : 0,
+  compose_capture(under:number,over:number) {
+    const a:HTMLCanvasElement=refs[under],b:HTMLCanvasElement=refs[over],out=document.createElement('canvas')
+    out.width=b.width; out.height=b.height
+    const c=out.getContext('2d')!
+    c.drawImage(a,0,0,out.width,out.height); c.drawImage(b,0,0)
+    return pin(out)
+  },
+  draw_caption(value:string,i:number,x:number,y:number,size:number,weight:number,ink:string,align:CanvasTextAlign|'wrap',width:number,app:number) {
+    const {p}=current,title=app ? refs[app].title : label(value,i)
+    if (align==='wrap') p.wrap(title,pt(x),pt(y),pt(width),pt(size),weight,ink)
+    else p.label(title,pt(x),pt(y),pt(size),weight,ink,align,pt(width))
+  },
+  bind_action(key:string,i:number,title:string,x:number,y:number,w:number,h:number,app:number) {
+    const {p}=current,model=current.panel!,name=app ? title.replace(/@[a-z]+/g,()=>refs[app].title) : label(title,i)
+    p.hit(name,pt(x),pt(y),pt(w),pt(h),rowAction(model,key,i),key)
+  },
+  draw_art(source:string,i:number,x:number,y:number,size:number,entry:number) {
+    const model=current.panel!,app=entry ? refs[entry] : 'rows' in model ? refs[layout.row_icon(model.handle,source,i)] : model.icons[source](i)
+    if (app) appArt(current.p,app,pt(x),pt(y),pt(size),model.apple,model.refresh)
+  },
+  checked:(key:string,i:number)=>'rows' in current.panel! ? layout.row_checked(current.panel.handle,key,i) : current.panel!.checked(key,i),
+  preview_image:(i:number)=>pin(current.panel!.preview(i)),
+  box(x:number,y:number,w:number,h:number,r:number,fill:string,stroke:string) {
+    const {p}=current,ink=fill.includes(' ')?vertical(p.ctx,pt(h),fill.split(' '),pt(y)):fill
+    p.box(pt(x),pt(y),pt(w),pt(h),pt(r),ink,stroke||undefined)
+  },
+  line:(x:number,y:number,u:number,v:number,ink:string,weight:number)=>current.p.line(pt(x),pt(y),pt(u),pt(v),ink,pt(weight)),
+  text:(value:string,x:number,y:number,size:number,weight:number,ink:string,center:boolean)=>
+    current.p.label(label(value),pt(x),pt(y),pt(size),weight,ink,center?'center':'left'),
+  symbol:(name:Symbol,x:number,y:number,size:number,ink:string)=>glyph(current.p,name,pt(x),pt(y),pt(size),ink,(current.model||current.panel)!.refresh),
+  local_seconds:()=>{const {now}=current;return now.getHours()*3600+now.getMinutes()*60+now.getSeconds()},
+  radial_line(x:number,y:number,angle:number,start:number,end:number,ink:string,weight:number) {
+    const a=angle*Math.PI/360,dx=Math.sin(a),dy=-Math.cos(a)
+    current.p.line(pt(x+dx*start),pt(y+dy*start),pt(x+dx*end),pt(y+dy*end),ink,pt(weight))
+  },
+  radial_number(x:number,y:number,angle:number,r:number,n:number,size:number,ink:string) {
+    const a=angle*Math.PI/360
+    current.p.label(String(n),pt(x+r*Math.sin(a)),pt(y-r*Math.cos(a)),pt(size),530,ink,'center')
+  },
+  wifi(x:number,y:number,ink:string) {
+    const c=current.p.ctx
+    for (const r of [3,6,9]) {
+      c.beginPath();c.arc(pt(x),pt(y),r,Math.PI*1.235,Math.PI*1.765);c.lineCap='round';c.lineWidth=1.65;c.strokeStyle=ink;c.stroke()
     }
+  },
+  hit(route:SystemPage,title:string,x:number,y:number,w:number,h:number) {
+    const {p,go}=current
+    p.hit(title||layout.page_name(route),pt(x),pt(y),pt(w),pt(h),()=>go!(route))
+  },
+  clip(top:number,bottom:number) {
+    const c=current.p.ctx
+    c.save();c.beginPath();c.rect(0,pt(top),current.p.m.width,pt(bottom-top));c.clip()
+  },
+  restore:()=>current.p.ctx.restore(),
+  icon(index:number,x:number,y:number,size:number) {
+    const {p,model}=current,c=p.ctx,app=model!.apps[index]
+    c.save();c.shadowColor='rgba(3,10,30,.28)';c.shadowOffsetY=2;c.shadowBlur=8
+    appArt(p,app,pt(x),pt(y),pt(size),model!.apple,model!.refresh);c.restore()
+    return !!model!.badges[app.id]
+  },
+  app_text(index:number,badge:boolean,x:number,y:number,size:number,w:number) {
+    const {p,model}=current,c=p.ctx,app=model!.apps[index]
     c.save()
-    c.shadowColor='#0e1432b0';c.shadowBlur=4;c.shadowOffsetY=1
-    const label=app.title.replace('There Was Traffic','Traffic').replace('LiliPad ','')
-    p.label(label,cx,y+icon+13,apple?12:12.6,500,'white','center',cell-5)
+    if (!badge) { c.shadowColor='#0e1432b0';c.shadowBlur=4;c.shadowOffsetY=1 }
+    p.label(badge?String(model!.badges[app.id]):app.title,pt(x),pt(y),pt(size),badge?550:500,'white','center',pt(w))
     c.restore()
-    if (y>=start-8 && y+icon<=bottom+1) p.hit(app.title,cx-cell*.46,y-3,cell*.92,icon+21,()=>launch(app))
-  })
-  c.restore()
-  if (!short) {
-    const center=left+area/2
-    if (apple) {
-      p.box(center-37,dockY-38,74,25,13,'#ffffff38','#ffffff3d')
-      p.label('Search',center+4,dockY-25,11.5,560,'white','center')
-      p.box(center-25,dockY-29,6.8,6.8,4,'transparent','#fff')
-      p.line(center-19,dockY-23,center-17,dockY-21,'#fff',1.2)
-      p.hit('Search apps',center-45,dockY-43,90,34,()=>go('library'))
-    } else {
-      p.line(center-6,dockY-13,center,dockY-18,'#fff',2)
-      p.line(center,dockY-18,center+6,dockY-13,'#fff',2)
-      p.hit('All apps',center-48,dockY-36,96,34,()=>go('library'))
-    }
-  }
-  const width=Math.min(usable,4*(icon+30)+10)
-  const dx=left+(area-width)/2
-  if (apple) p.box(dx,dockY,width,dockH,Math.min(33,dockH*.39),vertical(c,dockH,['#9bb7ffe0','#8e9de786'],dockY),'#ffffff69')
-  const options=['clock','notifications','library','settings'] as const
-  options.forEach((name,i)=>{
-    const cx=dx+(i+.5)*width/4,cy=dockY+dockH/2
-    const d=icon,r=apple?d*.235:d/2
-    const fills=apple?['#111115','#ff4354','#1585f8','#aab2bd']:['#d5e5ff','#c1ecd9','#d6e6fe','#c5ede2']
-    p.box(cx-d/2,cy-d/2,d,d,r,vertical(c,d,[fills[i],['#111115','#ee274b','#014deb','#657080'][i]],cy-d/2))
-    if (!apple) p.box(cx-d/2,cy-d/2,d,d,r,fills[i])
-    if (name==='clock') clockFace(p,cx,cy,d*.91,now,!apple)
-    else glyph(p,name,cx,cy,d*(name==='settings'?.83:.59),apple?'white':'#193e47',refresh)
-    p.hit(pageNames[name],cx-d/2,cy-d/2,d,d,()=>go(name))
-  })
-  return max
+  },
+  app_hit(index:number,x:number,y:number,w:number,h:number) {
+    const {p,model}=current,app=model!.apps[index]
+    p.hit(app.title,pt(x),pt(y),pt(w),pt(h),()=>model!.launch(app))
+  },
+})
+export const pageNames = Object.fromEntries(layout.page_ids().split('|').map((k:SystemPage)=>[k,layout.page_name(k)])) as Record<SystemPage,string>
+export function time(now=new Date()):string { return read(()=>layout.format_time(now.getHours(),now.getMinutes())) }
+function draw<T>(surface:Omit<Surface,'now'>,paint:()=>T):T {
+  const previous=current; current={...surface,now:new Date()}
+  try { return paint() } finally { current=previous }
+}
+export function compose(p:Paint,phone:Phone,cache:object,model:Launcher,load:LoadPanel) {
+  const oil=phone.services.oil
+  draw({p,model,go:model.go,load},()=>call((owner:number,m:number,hw:number,bg:number)=>
+    layout.compose(owner,m,hw,bg,model.apple,model.apps.length,phone.page,oil.overlay(),phone.services.prompt?.permission??'',oil.shell_ink()),
+    phone,p.m,model.hw,cache))
+}
+export function launcher(p:Paint,model:Launcher,offset:number):number {
+  const m=p.m
+  return draw({p,model,go:model.go},()=>layout.home(milli(m.width),milli(m.height),milli(m.left),milli(m.right),milli(m.top),milli(m.bottom),
+    model.apple,model.apps.length,milli(offset))/1000)
+}
+export function status(p:Paint,m:Display,apple:boolean,hw:Hardware,ink:string,page:SystemPage='app',go?:Launcher['go']) {
+  draw({p,go},()=>layout.status(milli(m.width),milli(m.height),milli(m.top),milli(m.bottom),m.pad,m.right===84,m.open,apple,
+    page,hw.battery,hw.charging,hw.online,hw.wifi,hw.airplane,ink))
+}
+type Layout = {
+  page:SystemPage|'permission'|'banner', dark:boolean, scroll:number, apps:number, offers:number, notes:number,
+  tasks:number, focus:number, permission?:string
+}
+export function panel(p:Paint,model:Panel,values:Layout):number {
+  const m=p.m
+  return draw({p,panel:model},()=>layout.panel(values.page,milli(m.width),milli(m.height),milli(m.left),milli(m.right),milli(m.top),milli(m.bottom),
+    model.apple,values.dark,milli(values.scroll),values.apps,values.offers,values.notes,values.tasks,values.focus,values.permission??'')/1000)
 }

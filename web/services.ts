@@ -1,3 +1,6 @@
+import makeSystem from '../runtime/wasm/system.mjs'
+import makeSession from '../runtime/wasm/session.mjs'
+import { oilRefs } from '../runtime/oil-refs.mjs'
 import type { App } from './types'
 
 export type Permission = 'notifications'|'location'|'camera'|'microphone'|'contacts'
@@ -6,145 +9,120 @@ export type Payload = Record<string,unknown>
 export type Notification = {
   id:string, app:string, title:string, body:string, time:number, read:boolean,
   data:Payload, badge?:number, protocol:'apns'|'fcm'|'local'
+  // Set only by a guest post. An injected payload cannot claim this identity.
+  nativeKey?:string, flags?:number
 }
-export type EventRecord = {sequence:number, time:number, app:string, type:string, detail:unknown}
+type EventRecord = {sequence:number, time:number, app:string, type:string, detail:unknown}
 export type Hardware = {
   battery:number, charging:boolean, online:boolean, dark:boolean, wifi:boolean, airplane:boolean,
   latitude:number, longitude:number, fontScale:number, reduceMotion:boolean, quiet:boolean,
 }
-const defaults:Hardware = {battery:87,charging:false,online:true,dark:false,wifi:true,airplane:false,
-  latitude:37.3349,longitude:-122.009,fontScale:1,reduceMotion:false,quiet:false}
-
-function object(value:unknown):Payload {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Payload : {}
-}
-function string(value:unknown, fallback:string) { return typeof value === 'string' ? value.slice(0,2000) : fallback }
-function permission(value:string):Permission {
-  if (value === 'android.permission.POST_NOTIFICATIONS') return 'notifications'
-  if (['notifications','location','camera','microphone','contacts'].includes(value)) return value as Permission
-  throw new Error('Unsupported simulated permission: '+value)
-}
-
-export function notification(app:App, raw:Payload): Notification {
-  const aps = object(raw.aps)
-  const message = object(raw.message)
-  const alert = object(aps.alert ?? message.notification ?? raw.notification)
-  const protocol = raw.aps ? 'apns' : raw.notification || raw.message ? 'fcm' : 'local'
-  const {aps:_aps,...custom} = raw
-  const data = protocol === 'apns' ? custom : object(message.data ?? raw.data)
-  const title = string(alert.title ?? raw.title,app.title)
-  const body = string(typeof aps.alert === 'string' ? aps.alert : alert.body ?? raw.body,'')
-  const badge = aps.badge ?? raw.badge
-  return {
-    id:crypto.randomUUID(),app:app.id,title,body,data,protocol,time:Date.now(),read:false,
-    badge:typeof badge === 'number' ? Math.max(0,Math.min(9999,Math.trunc(badge))) : undefined,
-  }
-}
-
 export type Prompt = {app:App, permission:Permission, reply:(granted:boolean)=>void}
 type Saved = {grants:Record<string,Decision>,hardware:Hardware,notifications:Notification[],badges:Record<string,number>}
+type Kernel=ReturnType<typeof makeSystem>
+class AppTableFull extends Error {}
 
-// One simulated device per tab. Permission answers never call the host OS.
-// A reload restores the local inbox and grants, but never replays a live prompt.
+// Prevent finite JSON values wrapping around the signed Wasm argument before
+// the kernel can clamp them to the simulated hardware or badge range.
+const integer=(n:number)=>Math.min(Number.MAX_SAFE_INTEGER,Math.max(Number.MIN_SAFE_INTEGER,n))
+const {refs,pin,call,value,access,methods}=oilRefs()
+
+// One stateful system kernel per device. Preparation only needs the
+// scalar system rules. Handle maps and callbacks belong to the owning tab.
+function session(oil:Kernel,host?:Services,save=()=>{}) {
+  const fields=oil.hardware_names().split('|'), callbacks=new Map<number,Prompt>()
+  let messages=new Map<number,Notification>()
+  const rules=makeSession({
+    ...oil,...access,...methods, now_ms:Date.now, save,
+    permission_kind:(i:number)=>typeof refs[i]==='string' && refs[i].length<128 ? oil.permission_id(refs[i]) : 0,
+    permission_label:(id:number)=>pin(oil.permission_name(id)),
+    decision_code:(i:number)=>typeof refs[i]==='string' && refs[i].length<16 ? oil.decision_value(refs[i]) : 0,
+    decision_label:(id:number)=>pin(oil.decision_name(id)),
+    is_active:(app:number)=>host!.active(refs[app]),
+    callbacks_map:()=>pin(callbacks), host_state:()=>pin(host!.state), events_list:()=>pin(host!.events),
+    schedule_reply:(i:number,granted:boolean)=>{ const reply=refs[i]; queueMicrotask(()=>reply(granted)) },
+    changed:()=>host!.changed(), hardware_names:()=>pin(fields),
+    scaled:(i:number,unit:number)=>integer(Math.round(refs[i]*unit)),
+    reading:(n:number,unit:number)=>pin(unit?n/unit:!!n),
+    set_key:(i:number,k:number,v:number)=>{refs[i][refs[k]]=refs[v]},
+    fail:(i:number)=>{throw new Error(refs[i])},
+    last_dot:(i:number)=>Math.max(0,refs[i].lastIndexOf('.')),
+    unsigned_value:(i:number)=>refs[i],
+    is_record:(i:number)=>!!refs[i] && typeof refs[i]==='object' && !Array.isArray(refs[i]),
+    is_true:(i:number)=>refs[i]===true, finite:(i:number)=>Number.isFinite(refs[i]),
+    signed_value:(i:number)=>integer(Math.trunc(refs[i])),
+    envelope:(app:number)=>pin({id:crypto.randomUUID(),app:refs[app].id,time:Date.now(),read:false,badge:undefined}),
+    protocol_name:(apns:boolean,fcm:boolean)=>pin(oil.push_protocol(apns,fcm)),
+    json_text:(i:number)=>pin(JSON.stringify(refs[i])),
+    app_handle:(name:number)=>host!.handle(refs[name]),
+    saved_notice:(token:number)=>pin(messages.get(token)),
+    replace_notice:(token:number,i:number)=>messages.set(token,refs[i]),
+    publish_inbox:(i:number)=>{ messages=refs[i]; host!.state.notifications=[...messages.values()] },
+    receive:(i:number,token:number,alert:boolean)=>host!.receive(refs[i],alert,token),
+  })
+  return {rules,callbacks,banner:()=>messages.get(oil.banner_id())}
+}
+let standalone:ReturnType<typeof session> | undefined
+export function notification(app:App,raw:Payload,oil?:Kernel):Notification {
+  return value((oil ? session(oil) : standalone??=session(makeSystem({}))).rules.normalize,app,raw)
+}
+
+// Oil owns hardware, grants, prompt ordering, badge counts and inbox state.
+// JavaScript keeps opaque payloads and callbacks and serializes the snapshots.
 export class Services {
-  state:Saved = {grants:{},hardware:{...defaults},notifications:[],badges:{}}
-  events:EventRecord[] = []
-  prompt?: Prompt
-  private seq = 0
-  private queue:Prompt[] = []
-  active:(app:App)=>boolean = ()=>true
-  updatePrompts() {
-    if (this.prompt && !this.active(this.prompt.app)) {
-      this.queue.unshift(this.prompt)
-      this.prompt=undefined
-    }
-    if (this.prompt) return
-    const next=this.queue.findIndex(prompt=>this.active(prompt.app))
-    if (next>=0) this.prompt=this.queue.splice(next,1)[0]
-  }
-  changed:()=>void = ()=>{}
-  receive:(item:Notification)=>void = ()=>{}
+  readonly oil=makeSystem({})
+  readonly state:Saved={grants:{},hardware:{} as Hardware,notifications:[],badges:{}}
+  readonly events:EventRecord[]=[]
+  private ids=new Map<string,number>()
+  private port=session(this.oil,this,()=>this.save())
+  active:(app:App)=>boolean=()=>true
+  changed:()=>void=()=>{}
+  receive:(item:Notification,alert:boolean,token:number)=>void=()=>{}
+
   constructor(private readonly storage:Storage) {
-    try {
-      const saved = JSON.parse(storage.getItem('web-sim.device.v1') || 'null')
-      if (saved) this.state = {...saved,hardware:{...defaults,...saved.hardware}}
-    } catch {}
+    let saved:Saved|undefined
+    try { saved=JSON.parse(storage.getItem('web-sim.device.v1')||'null') } catch {}
+    try { call(this.port.rules.restore,saved,this.state.hardware) } catch (error) {
+      if (!(error instanceof AppTableFull)) throw error
+      // Partial app handles already occupy the kernel. Keep device settings
+      // and start a fresh app table so the next launch can allocate a slot.
+      this.oil=makeSystem({}); this.port=session(this.oil,this,()=>this.save())
+      this.ids.clear(); this.state.grants={}; this.state.badges={}
+      call(this.port.rules.restore,{hardware:saved?.hardware},this.state.hardware)
+    }
+  }
+  handle(id:string):number {
+    let token=this.ids.get(id)
+    if (!token) {
+      token=this.oil.add_app()
+      if (!token) throw new AppTableFull('Simulated application table is full.')
+      this.ids.set(id,token)
+    }
+    return token
   }
   private save() {
     try { this.storage.setItem('web-sim.device.v1',JSON.stringify(this.state)) } catch {}
     this.changed()
   }
-  log(app:string,type:string,detail:unknown = null) {
-    this.events.push({sequence:++this.seq,time:Date.now(),app,type,detail})
-    if (this.events.length>250) this.events.shift()
+  log(app:string,type:string,detail:unknown=null) { call(this.port.rules.record_event,app,type,detail) }
+  get prompt() { return this.port.callbacks.get(this.oil.prompt_id()) }
+  get banner() { return this.port.banner() }
+  updatePrompts() { call(this.port.rules.refresh_prompts,this.port.callbacks) }
+  decision(id:string,kind:string):Decision { return value(this.port.rules.permission_status,id,kind) }
+  request(app:App,kind:string,reply:(value:boolean)=>void) { call(this.port.rules.ask,app,kind,reply) }
+  cancelPrompts(app:App) { call(this.port.rules.discard_prompts,app) }
+  decide(app:App,kind:string,decision:Decision):{app:string,permission:Permission,decision:Decision} {
+    return value(this.port.rules.answer,app,kind,decision)
   }
-  decision(id:string,kind:string):Decision {
-    return this.state.grants[id+'.'+permission(kind)] || 'ask'
+  cancel(app:App,id?:number|string,tag?:string) { call(this.port.rules.cancel_local,app,id,tag) }
+  deliver(app:App,payload:Payload,nativeAndroid=false,identifier?:string):
+      {delivered:true,id:string,protocol:Notification['protocol']}|{delivered:false,reason:Decision} {
+    return value(this.port.rules.post,app,payload,nativeAndroid,identifier)
   }
-  request(app:App,kind:string,reply:(value:boolean)=>void) {
-    const key = permission(kind), decision = this.decision(app.id,key)
-    this.log(app.id,'permission.request',{permission:key,decision})
-    if (decision !== 'ask') { queueMicrotask(()=>reply(decision === 'granted')); return }
-    const prompt = {app,permission:key,reply}
-    this.queue.push(prompt)
-    this.updatePrompts()
-    this.changed()
-  }
-  decide(app:App,kind:string,decision:Decision) {
-    const key = permission(kind)
-    this.state.grants[app.id+'.'+key] = decision
-    this.log(app.id,'permission.change',{permission:key,decision})
-    if (this.prompt?.app.id === app.id && this.prompt.permission === key && decision !== 'ask') {
-      const prompt = this.prompt
-      this.prompt = undefined
-      this.updatePrompts()
-      queueMicrotask(()=>prompt.reply(decision === 'granted'))
-    }
-    this.save()
-    return {app:app.id,permission:key,decision}
-  }
-  deliver(app:App,payload:Payload) {
-    const message = notification(app,payload)
-    const decision = this.decision(app.id,'notifications')
-    if (decision !== 'granted') {
-      this.log(app.id,'push.blocked',{reason:decision,protocol:message.protocol})
-      return {delivered:false,reason:decision}
-    }
-    this.state.notifications.unshift(message)
-    this.state.notifications.length = Math.min(this.state.notifications.length,50)
-    this.state.badges[app.id] = message.badge ?? ((this.state.badges[app.id]||0)+1)
-    this.log(app.id,'push.received',message)
-    this.save()
-    this.receive(message)
-    return {delivered:true,id:message.id,protocol:message.protocol}
-  }
-  open(id:string) {
-    const message = this.state.notifications.find(n=>n.id === id)
-    if (!message) throw new Error('No notification with ID '+id)
-    if (!message.read) this.state.badges[message.app] = Math.max(0,(this.state.badges[message.app]||1)-1)
-    message.read = true
-    this.log(message.app,'push.opened',message)
-    this.save()
-    return message
-  }
-  clear(visible?:Set<string>) {
-    this.state.notifications = this.state.notifications.filter(item=>visible && !visible.has(item.app))
-    for(const id of Object.keys(this.state.badges)) if(!visible || visible.has(id)) delete this.state.badges[id]
-    this.log('system','notifications.cleared')
-    this.save()
-  }
-  configure(patch:Partial<Hardware>) {
-    Object.assign(this.state.hardware,patch)
-    this.log('system','configuration',patch)
-    this.save()
-    return this.state.hardware
-  }
-  describe(app:string) {
-    const h = this.state.hardware
-    const {latitude,longitude,...common} = h
-    return {...common,online:h.online && (!h.airplane || h.wifi),
-      location:this.decision(app,'location') === 'granted' ? {latitude,longitude} : null,
-      permissions:Object.fromEntries(['notifications','location','camera','microphone','contacts'].map(k=>[k,this.decision(app,k)])),
-    }
-  }
+  open(id:string):Notification { return value(this.port.rules.open_notice,id) }
+  clear(visible?:Set<string>) { call(this.port.rules.clear_visible,visible && [...visible],this.state) }
+  configure(patch:Partial<Hardware>) { call(this.port.rules.configure_device,this.state.hardware,patch); return this.state.hardware }
+  describe(app:string):Omit<Hardware,'latitude'|'longitude'> & {
+    location:Pick<Hardware,'latitude'|'longitude'>|null,permissions:Record<Permission,Decision>
+  } { return value(this.port.rules.describe_device,app,this.state.hardware) }
 }

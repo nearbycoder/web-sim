@@ -1,4 +1,4 @@
-import {deliverReturn,returnPath} from './auth-channel.mjs'
+import {deliverReturn,returnPath} from './auth-delivery.mjs'
 
 // Remove the response from history before any further action. No app,
 // analytics, third-party resources or device tools are loaded on this page.

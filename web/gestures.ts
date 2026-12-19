@@ -1,40 +1,38 @@
 import type { Device, Display, Point, Session, Touch } from './types'
 import type { SystemPage } from './launcher'
 import { project } from './display'
+import { deviceRules as oil } from '../runtime/devices.mjs'
+import makeDevice from '../runtime/wasm/device.mjs'
 
 export type Edge = 'top'|'bottom'|'left'|'right'
 type Mode = 'app'|'home'|'recents'|'next'|'previous'|'back'|'notifications'|'quick'|'cancel'
+const milli = (value:number) => Math.round(value*1000)
+const stamp = (e:PointerEvent) => milli(e.timeStamp||0)
 export function navigationEdge(p:Point,d:Display,apple:boolean,legacy:boolean):Edge|undefined {
-  if (p.y<Math.max(14,Math.min(d.top,26))) return 'top'
-  if (!legacy && p.y>=d.height-Math.max(18,d.bottom*.77)) return 'bottom'
-  if (p.x<Math.max(12,d.left*.5)) return 'left'
-  if (!apple && p.x>d.width-14) return 'right'
+  const b=d.exact
+  return (b
+    ? oil.navigation_edge(milli(p.x*d.px/d.width),milli(p.y*d.py/d.height),milli(d.px),milli(d.py),
+        milli(b.gestureTop),milli(b.gestureBottom),milli(b.gestureSide),apple,legacy,true)
+    : oil.navigation_edge(milli(p.x),milli(p.y),milli(d.width),milli(d.height),milli(d.top),
+        milli(d.bottom),milli(d.left),apple,legacy,false)) || undefined
 }
 export function recognize(edge:Edge,start:Point,end:Point,m:Display,apple:boolean,pauseMs:number):Mode {
-  const dx=end.x-start.x,dy=end.y-start.y
-  if (Math.hypot(dx,dy)<9) return 'app'
-  if (edge==='bottom') {
-    if (Math.abs(dx)>48 && Math.abs(dx)>Math.abs(dy)) return dx>0?'previous':'next'
-    if (dy< -Math.min(62,m.height*.12)) return pauseMs>=245?'recents':'home'
-  } else if (edge==='top' && dy>43 && dy>Math.abs(dx)) {
-    return apple && start.x>m.width*.56?'quick':'notifications'
-  } else if ((edge==='left'?dx:-dx)>49 && Math.abs(dx)>Math.abs(dy)*1.18) return 'back'
-  return 'cancel'
+  return oil.navigation_gesture(edge,milli(start.x),milli(end.x-start.x),milli(end.y-start.y),
+    milli(m.width),milli(m.height),apple,milli(pauseMs))
 }
 
 type Host = {
   get:()=>{device:Device,display:Display,session?:Session,app:boolean,active:boolean,reduce:boolean}
-  go:(mode:SystemPage)=>void
-  cycle:(reverse:boolean)=>void
-  back:()=>void
+  go:(mode:SystemPage)=>void, cycle:(reverse:boolean)=>void, back:()=>void, input?:()=>void
   log:(name:string,value:unknown)=>void
 }
-
-type Finger = {start:Point,last:Point,anchor:Point,lastMove:number,t0:number,edge?:Edge,session:Session,display:Display}
+type Finger = {edge?:Edge,session:Session,display:Display}
 export class Gestures {
   private input=document.createElement('div')
   private ring=document.createElement('div')
   private finger?:Finger
+  private motion=makeDevice({})
+  private preview=new BigInt64Array(this.motion.cells.buffer,this.motion.cells.byteOffset+8*this.motion.motion_output(),3)
   private fade=0
   private surface:HTMLElement
   constructor(private host:Host,root:HTMLElement) {
@@ -45,114 +43,134 @@ export class Gestures {
     this.ring.id='finger'
     pad.append(this.ring)
     root.append(pad)
-    let active:number|undefined
-    const point=(e:MouseEvent)=>{
-      const r=pad.getBoundingClientRect()
-      const {display:m}=host.get()
-      return {x:project(e.clientX-r.left,r.width,m.px),y:project(e.clientY-r.top,r.height,m.py)}
-    }
-    pad.onpointerdown=e=>{
-      if (active!==undefined || e.button!==0) return
-      e.preventDefault()
-      active=e.pointerId
-      pad.setPointerCapture(active)
-      this.cancel()
-      this.touch('down',point(e))
-    }
+    pad.onpointerdown=e=>this.pointer('down',e)
     pad.onpointermove=e=>{
-      if (e.pointerId===active) this.touch('move',point(e))
-      else if (active===undefined && !this.finger && e.pointerType==='mouse') this.show(point(e),false)
+      if (!this.motion.raw.pointer_motion(BigInt(e.pointerId),BigInt(stamp(e)),+!!this.finger,+(e.pointerType==='mouse'),+!!e.buttons,+pad.hidden)) return
+      if (this.finger) this.touch('move',this.position(e))
+      else this.show(this.position(e),false)
     }
-    pad.onpointerup=e=>{
-      if (e.pointerId!==active) return
-      active=undefined
-      this.touch('up',point(e))
-      if (e.pointerType!=='mouse') this.hide()
-    }
-    pad.onlostpointercapture=pad.onpointercancel=e=>{
-      if (e.pointerId===active) { active=undefined;this.cancel() }
-    }
-    pad.onpointerleave=()=>{if (!this.finger)this.hide()}
+    pad.onpointerup=e=>this.pointer('up',e)
+    pad.onlostpointercapture=pad.onpointercancel=e=>this.pointer('cancel',e)
+    pad.onpointerleave=()=>this.pointer('leave')
     pad.oncontextmenu=e=>e.preventDefault()
     pad.onwheel=e=>{
-      const {session}=host.get()
-      if (session?.scroll) { e.preventDefault();session.scroll(e.deltaY,e.deltaX,point(e)) }
+      const {session,active}=host.get()
+      if (!session?.scroll) return
+      e.preventDefault()
+      if (!active) host.input?.()
+      session.scroll(e.deltaY,e.deltaX,this.position(e))
     }
-    window.addEventListener('blur',()=>{if(active!==undefined){this.cancel();active=undefined}this.hide()})
+    window.addEventListener('blur',()=>this.pointer('blur'))
   }
-  enable(value:boolean) { this.input.hidden=!value }
-  get state() { return this.finger ? {x:Math.round(this.finger.last.x),y:Math.round(this.finger.last.y),down:true,edge:this.finger.edge} : undefined }
-  private show(p:Point,down:boolean) {
-    const {display:m}=this.host.get()
+  private position(e:MouseEvent) {
+    const r=this.input.getBoundingClientRect(),{display:m}=this.host.get()
+    return {x:project(e.clientX-r.left,r.width,m.px),y:project(e.clientY-r.top,r.height,m.py)}
+  }
+  private pointer(kind:'down'|'up'|'cancel'|'leave'|'blur'|'disable',e?:PointerEvent) {
+    const action=this.motion.pointer_event(kind,e?.pointerId??0,e?stamp(e):0,e?.button===0,e?.isPrimary!==false,!!this.finger,this.input.hidden)
+    if (action==='hide') return this.hide()
+    if (action==='cancel') return this.cancel()
+    if (!action || !e) return
+    if (action==='down') {
+      e.preventDefault()
+      if (this.finger) this.cancel()
+      if (this.finger) return // Cancellation can synchronously start another contact.
+      this.input.setPointerCapture(e.pointerId)
+      this.motion.capture_pointer(e.pointerId,stamp(e))
+    }
+    this.touch(action,this.position(e))
+    if (action==='up' && !this.finger && e.pointerType!=='mouse') this.hide()
+  }
+  enable(value:boolean) { this.input.hidden=!value; if (!value) this.pointer('disable') }
+  // Opaque identity for canceling only the contact a controller started.
+  get contact():object|undefined { return this.finger }
+  private point(start:boolean) { return {x:this.motion.contact_x(start)/1000,y:this.motion.contact_y(start)/1000} }
+  get state() {
+    if (!this.finger) return
+    const {x,y}=this.point(false)
+    return {x:Math.round(x),y:Math.round(y),down:true,edge:this.finger.edge}
+  }
+  private show(p:Point,down:boolean,m=this.host.get().display) {
     clearTimeout(this.fade)
     this.ring.classList.add('visible')
     this.ring.classList.toggle('pressed',down)
     this.ring.style.transform='translate3d('+p.x*m.width/m.px+'px,'+p.y*m.height/m.py+'px,0)'
     if (!down) this.fade=window.setTimeout(()=>this.hide(),1250)
   }
-  private hide() {this.ring.classList.remove('visible','pressed')}
-  private reset() {
-    this.surface.style.removeProperty('transform')
-    this.surface.style.removeProperty('border-radius')
-    this.surface.style.removeProperty('opacity')
-    this.input.removeAttribute('data-edge')
+  private hide() { this.ring.classList.remove('visible','pressed') }
+  private reset(end=true) {
+    for (const k of ['transform','border-radius','opacity']) this.surface.style.removeProperty(k)
+    if (end) this.input.removeAttribute('data-edge')
+  }
+  private release() {
+    this.reset()
+    if (!this.motion.detach_pointer()) return
+    const id=this.motion.captured_pointer()
+    if (this.input.hasPointerCapture?.(id)) this.input.releasePointerCapture(id)
   }
   cancel() {
     const f=this.finger
     this.finger=undefined
-    if (f && !f.edge) {
-      if (f.session.cancel) f.session.cancel()
-      else f.session.touch('up',f.last)
-    }
-    this.reset()
+    this.release()
     this.hide()
+    if (f && !f.edge) f.session.cancel ? f.session.cancel() : f.session.touch('up',this.point(false))
   }
   touch:Touch=(action,p)=>{
     const {device,display:m,session,app,active,reduce}=this.host.get()
-    if (!session) return
-    const apple=device.os==='ios'
-    const logical=(v:Point)=>({x:v.x*m.width/m.px,y:v.y*m.height/m.py})
-    const now=performance.now()
-    this.show(p,action!=='up')
+    if (!session) return this.cancel()
+    const apple=device.os==='ios',now=milli(performance.now()),px=milli(p.x),py=milli(p.y)
+    const deliver:Touch=(event,point)=>{
+      const owner=this.finger
+      try {
+        if (app && !active) this.host.input?.()
+        if (this.finger===owner) session.touch(event,point)
+      } catch (error) {
+        if (owner && this.finger===owner) this.cancel()
+        throw error
+      }
+    }
     if (action==='down') {
       if (this.finger) throw new Error('A finger is already down. Lift or cancel it first.')
-      const edge=app && !active ? navigationEdge(logical(p),m,apple,device.shell==='home') : undefined
-      this.finger={start:p,last:p,anchor:p,lastMove:now,t0:now,edge,session,display:m}
-      if (!edge) session.touch('down',p)
+      this.show(p,true,m)
+      const b=m.exact,flags=(+apple)|((+(device.shell==='home'))<<1)|((+!!b)<<2)|((+(app && !active))<<3)
+      const edge=(this.motion.start_contact(px,py,now,m.width,m.height,m.px,m.py,milli(m.scale),
+        milli(b?b.gestureTop:m.top),milli(b?b.gestureBottom:m.bottom),milli(b?b.gestureSide:m.left),flags) || undefined) as Edge|undefined
+      this.finger={edge,session,display:m}
+      if (!edge) deliver('down',p)
       else this.input.dataset.edge=edge
       return
     }
     const f=this.finger
     if (!f) return
     if (f.session!==session || f.display!==m) return this.cancel()
-    const start=logical(f.start),end=logical(p)
-    f.last=p
-    if (Math.hypot(p.x-f.anchor.x,p.y-f.anchor.y)>m.scale*4) {
-      f.lastMove=now;f.anchor=p
-    }
+    this.show(p,action!=='up',m)
     if (action==='move') {
-      if (!f.edge) return f.session.touch('move',p)
-      const dist=f.edge==='bottom'?start.y-end.y:f.edge==='top'?end.y-start.y:f.edge==='left'?end.x-start.x:start.x-end.x
-      const factor=Math.min(1, Math.max(0,dist/(m.height*.45)))
-      if (!reduce && factor>0) {
-        const surface=this.surface.style
-        if (f.edge==='bottom') {
-          surface.transform='translateY('+(-factor*26)+'px) scale('+(1-factor*.25)+')'
-          surface.borderRadius=factor*34+'px'
-        } else if (f.edge==='top') surface.opacity=String(1-.45*factor)
-        else surface.transform='translateX('+(f.edge==='left'?1:-1)*factor*60+'px)'
-      }
+      const step=Number(this.motion.raw.move_step(BigInt(px),BigInt(py),BigInt(now),+reduce))
+      if (step===1) return deliver('move',p)
+      if (!step) return this.reset(false)
+      const style=this.surface.style,v=(i:number)=>Number(this.preview[i])/1e6
+      if (step===2) style.opacity=String(v(1))
+      else if (step===3) { style.transform='translateY('+v(0)+'px) scale('+v(1)+')'; style.borderRadius=v(2)+'px' }
+      else style.transform='translateX('+v(0)+'px)'
       return
     }
+    const result:Mode=this.motion.finish_contact(px,py,now,apple),from=this.point(true)
+    const duration=this.motion.contact_duration(now),effect=this.motion.gesture_delivery(result)
+    this.release()
+    if (effect==='tap') {
+      // The guest owns this finger during replay. It may cancel the tap,
+      // switch tasks or start a new contact synchronously from its down.
+      f.edge=undefined
+      deliver('down',from)
+      if (this.finger!==f) return
+      const live=this.host.get()
+      if (live.session!==session || live.display!==m) return this.cancel()
+    }
     this.finger=undefined
-    this.reset()
-    const result=f.edge ? recognize(f.edge,start,end,m,apple,now-f.lastMove) : 'app'
-    if (result==='app') {
-      if(f.edge) f.session.touch('down',f.start)
-      f.session.touch('up',p)
-    } else if (result==='back') this.host.back()
-    else if (result==='next'||result==='previous') this.host.cycle(result==='previous')
-    else if (result!=='cancel') this.host.go(result)
-    this.host.log('gesture',{result,from:f.start,to:p,duration:Math.round(now-f.t0)})
+    if (effect==='tap' || effect==='lift') deliver('up',p)
+    else if (effect==='back') this.host.back()
+    else if (effect==='cycle') this.host.cycle(result==='previous')
+    else if (effect==='go') this.host.go(result as SystemPage)
+    this.host.log('gesture',{result,from,to:p,duration})
   }
 }

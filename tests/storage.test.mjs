@@ -162,3 +162,83 @@ test('stored data is encrypted with fresh IVs and a non-extractable key, bound t
   await store.clear()
   assert.deepEqual(await store.load([probe]), { [probe]: [] })
 })
+
+test('guest records retain depth-first binary order for compound map keys and shared subtrees',async()=>{
+  const store=await fresh()
+  const shared={values:[-0,null,undefined,10n**32n],key:Uint8Array.of(7,8)}
+  const keyed=new Map([[shared,Uint8Array.of(11,12)],[undefined,shared],[null,false]])
+  const record={nested:[keyed,shared],other:shared,holes:[,undefined,,null]}
+  await store.save({preferences:record})
+  const {preferences}=await store.load(['preferences'])
+  assert.deepEqual(preferences,{...record,holes:[null,undefined,null,null]})
+  assert.notEqual(preferences.nested[1],preferences.other)
+  assert.deepEqual([...preferences.nested[0].keys()][0].key,Uint8Array.of(7,8))
+  assert.deepEqual([...preferences.nested[0].values()][0],Uint8Array.of(11,12))
+})
+
+test('guest record traversal handles deep nesting and rejects cycles before scheduling any writes',async()=>{
+  const store=await fresh()
+  let nested='bottom'
+  for(let i=0;i<1800;i++) nested=[nested]
+  await store.save({preferences:nested})
+  const loop=new Map()
+  loop.set('back',loop)
+  await assert.rejects(store.save({preferences:'overwritten',files:[loop]}),/Cyclic/)
+  let {preferences}=await store.load(['preferences'])
+  for(let i=0;i<1800;i++) preferences=preferences[0]
+  assert.equal(preferences,'bottom')
+  await store.save({preferences:true})
+  assert.equal((await store.load(['preferences'])).preferences,true)
+})
+
+test('guest record codec preserves temporal reads and rejects malformed offsets and entries',async()=>{
+  // Expose only the private codec in this test bundle so that malformed
+  // version-1 packets can be supplied directly, without changing the API.
+  const {buildSync}=await import('esbuild')
+  const {readFileSync}=await import('node:fs')
+  const {resolve}=await import('node:path')
+  const source=readFileSync('web/storage.mjs','utf8')+'\nexport {encode,decode}'
+  const {outputFiles:[out]}=buildSync({stdin:{contents:source,resolveDir:resolve('web')},
+    bundle:true,format:'esm',platform:'node',write:false})
+  const {encode,decode}=await import('data:text/javascript;base64,'+Buffer.from(out.contents).toString('base64'))
+  const round=value=>decode(encode(value).buffer)
+  let reads=0
+  const list=[{get stamp(){
+    reads++
+    list[1]='after'
+    return round(new Date(123))
+  }},'before']
+  assert.deepEqual(round(list),[{stamp:new Date(123)},'after'])
+  assert.equal(reads,1)
+  const entries=new Map([[{get key(){entries.set('later',2);return 3}},true],['later',1]])
+  assert.deepEqual([...round(entries)],[[{key:3},true],['later',2]])
+
+  function packet(value) {
+    const header=new TextEncoder().encode(JSON.stringify(value))
+    const bytes=new Uint8Array(4+header.length+2)
+    new DataView(bytes.buffer).setUint32(0,header.length,true)
+    bytes.set(header,4)
+    return bytes.buffer
+  }
+  for(const slice of [['bytes',-1,1],['buffer',0,-1],['bytes',2,1],['bytes',0,3],['buffer',0,0.5]])
+    assert.throws(()=>decode(packet(['array',[slice]])),/Invalid guest storage slice/)
+  for(const invalid of [['map',[[1]]],['object',[[1,2,3]]],['map',[['ok',true],null]]])
+    assert.throws(()=>decode(packet(invalid)),/Invalid guest storage entry/)
+  assert.throws(()=>decode(packet(['array',{}])),/Unknown guest storage format/)
+  assert.throws(()=>decode(new Uint8Array(3).buffer),/Invalid guest storage header/)
+  assert.throws(()=>decode(new Uint8Array(4).buffer),/Invalid guest storage header/)
+  assert.equal(round(undefined),undefined)
+  assert.equal(round(null),null)
+  assert.ok(Object.is(round(-0),-0))
+  assert.ok(Number.isNaN(round(NaN)))
+  const nullProto=Object.assign(Object.create(null),{alpha:1})
+  assert.deepEqual(round(nullProto),{alpha:1})
+  const cyclic={}; cyclic.self=cyclic
+  assert.throws(()=>encode(cyclic),/Cyclic/)
+  assert.deepEqual(round([,undefined,null]),[null,undefined,null])
+
+  const store=await fresh()
+  await assert.rejects(store.load(['BadField']),/Invalid guest storage field/)
+  await assert.rejects(store.load([123]),/Invalid guest storage field/)
+  assert.deepEqual(await store.load(new Set(['preferences'])),{preferences:[]})
+})
