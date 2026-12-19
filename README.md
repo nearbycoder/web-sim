@@ -2,68 +2,74 @@
 
 # Web Sim
 
-Web Sim runs supported mobile apps locally in a browser with a device picker, touch input, simulated system services, a CLI and an MCP server. It is an experimental compatibility runtime. Device surfaces, framework behavior, fonts, layout and hardware are approximations.
+Run supported iOS and Android apps in a browser. Drop in a build, choose a display, then use the simulated finger, CLI or MCP to exercise the app. The default runtimes execute locally without ADB, an emulator or a video stream. Web Sim implements a subset of each platform. Home, system gestures, fonts, hardware and framework behavior are simulations.
 
 ## Run locally
 
-Use Node.js 22.14 or newer on Linux or macOS, npm and a recent Chromium browser.
+Use Node.js 22.14 or newer, npm and a recent Chromium browser on Linux or macOS. The generated WebAssembly modules are included.
 
 ```sh
 npm ci
 npm run dev
 ```
 
-Open [localhost on port 4173](http://localhost:4173). A fresh checkout starts with a simulated Home Screen. Drop an unencrypted ARM64 development IPA into the page or use **Apps +**. Browser imports are stored in that origin’s IndexedDB. You can also install a development build for all tabs of the local server.
+Open [Web Sim](http://127.0.0.1:4173/). Drag one standalone **.apk** or unencrypted ARM64 development **.ipa** onto the page, or click **+** beside **Apps**. Web Sim imports it into this browser's IndexedDB and selects a compatible device. The original file stays unchanged. A successful import confirms the package was read. Use the runtime label and the app's first screen to check execution.
+
+To try a small offline APK, see the [Tally and Local alerts examples](examples/android/README.md). To install a build in the server library, keep the server running and use another terminal. With one tab connected, either command below installs and launches its build.
 
 ```sh
-npm run ipa -- /absolute/path/to/Example.ipa
+node agent/cli.mjs install /absolute/path/to/Example.apk --launch
+node agent/cli.mjs install /absolute/path/to/Example.ipa --launch
 ```
 
-Refresh the app library after a command-line install. The installer leaves the IPA and the complete executable unchanged. It records SHA-256 hashes and extracts local assets. The loader selects an ARM64 slice and resolves imports only in a separate memory image. Device provisioning profiles are excluded from the install. Use test builds that you trust. Keep local application files out of version control.
+Omit `--launch` to install without switching apps. If multiple tabs are connected, run `node agent/cli.mjs sessions` and add `--session ID`. Server installs live in the ignored `.work/` directory. The standalone `npm run ipa -- /absolute/path/to/Example.ipa` installer also works with the server stopped. Refresh the library afterward.
 
-## App and device compatibility
+Use trusted test builds and accounts. Apps can make [supported network requests](docs/transport.md). To restore [saved app data](docs/storage.md), reopen the same build in the same tab and origin. A refresh creates a fresh process. Saved preferences, guest cookies and supported session records can survive, while unsaved UI state can disappear.
 
-The sidebar groups installed builds by platform. Selecting an app keeps a compatible device or restores the last compatible device in this tab. The device picker, quick devices, Home Screen, App Library, notifications, permissions and recent apps follow the same compatibility rules. Go Home to browse the entire device catalog.
+## What runs
 
-| Build | Compatible profiles |
-| --- | --- |
-| ARM64 development IPA or Swift source build | iPhone, iPhone Duo and iPad |
-| Android Compose build | Android phones, foldables and tablets |
-| Unity web build | iOS and Android |
-| Reference APK | Android only, with a local emulator |
+Check the toolbar or `node agent/cli.mjs status` to identify the engine.
 
-A manifest can restrict a portable build with `"platforms": ["android"]` or `["ios"]`. The `targets` field lists available artifacts. An APK bundled alongside a Unity web build does not limit the web version to Android. A link with an incompatible model opens on a compatible one. Agent requests specifying an incompatible pair fail before changing the running app.
+| Runtime | Device profiles | Execution path |
+| --- | --- | --- |
+| `ios` · ARM64 · Wasm | iPhone, iPhone Duo, iPad | The [iOS runtime](docs/ios-runtime.md) runs the IPA's ARM64 instructions on Unicorn/Wasm in a worker with native ARM64 stubs, Oil modules and host adapters for selected SwiftUI, UIKit and Foundation APIs. |
+| `apk` · DEX · Oil/Wasm | Android phones, foldables, tablets | The [Oil DEX interpreter](oil/dex) runs the APK's primary `classes.dex`, including supported Java, Activity, widget, `RenderNode`/batched Canvas2D and service calls. |
+| `swift` · Swift · Wasm | iOS | [Swift source examples](docs/swift-source.md) compile to WASI with a SwiftUI adapter. |
+| `compose` · Kotlin · Wasm | Android | Selected Kotlin source compiles with Compose Multiplatform and browser adapters. |
+| `unity` · Unity · Web | iOS and Android | A published Unity web release runs in the tab. |
+| `android` · Android 15 reference | Android | An [optional dedicated emulator](docs/android-reference.md) runs an explicitly installed APK and streams its screen through ADB and scrcpy. |
 
-## Execution paths
+- **IPA** inputs are limited to 128 MiB and require a supported ARM64 device slice, `LC_MAIN` and chained fixups. Encrypted apps and missing framework imports can block execution. No Apple OS image is included.
+- **APK** inputs are limited to 512 MiB. Use a standalone build with a launcher Activity. Split installs, secondary DEX dependencies, JNI libraries and arbitrary Android frameworks are outside the browser interpreter's scope. A matching package name and APK digest can select an installed Unity or Compose web companion. The APK remains Android-only. Use `npm run android -- /path/to/Example.apk` only for the [reference setup](docs/android-reference.md).
+- **Source and web builds** are optional. Run `npm run games` with Python 3 to fetch and verify the example games. For Thumb Potato, use `python3 scripts/prepare-compose.py`, `gradle -p android wasmJsBrowserDistribution` and `python3 scripts/prepare-compose.py --publish` with a compatible JDK and Gradle. Portable manifests can restrict `platforms` to `["android"]` or `["ios"]`. The `targets` field lists build artifacts.
 
-- **ARM64 · Wasm** runs instructions from a supported iOS executable on the Unicorn WebAssembly CPU in a dedicated worker. Oil/Wasm performs chained fixups, Swift layout calculations and collection hashing. JavaScript supplies framework calls, with an approximate canvas renderer for SwiftUI values. No Apple OS image is included. Supported inputs currently need LC_MAIN, a standard arm64 slice and supported chained fixups. Encrypted binaries, other architectures, arbitrary system frameworks and arbitrary apps are unsupported. A missing framework import is a compatibility error.
-- **Kotlin · Wasm** compiles selected Android sources for Compose Multiplatform. The optional Thumb Potato build uses local API adapters. Run `python3 scripts/prepare-compose.py`, then `gradle -p android wasmJsBrowserDistribution`, then `python3 scripts/prepare-compose.py --publish` with a compatible JDK and Gradle.
-- **Unity · Web** uses the original WebAssembly releases. Run `npm run games` with Python 3 to download and verify the example games. The optional Android emulator reference path is separate. Loading an arbitrary APK in the browser is unsupported.
+## Test a device
 
-The normal browser path requires no emulator or video stream. App binaries, downloaded sources and local device data are excluded from this repository. [Native reference notes](docs/native-runtimes.md) cover platform prerequisites.
+From Home, press **D** to search all [device profiles](docs/devices.md). The catalog includes 79 iOS and 43 Android names across 57 display configurations, including iPhone Duo, iPads, Pixel Fold, Galaxy Z Fold8 and TriFold, and Android tablets. Press **U** to switch panels or **O** to rotate. App selection filters the picker to compatible devices. Explicit incompatible CLI pairs fail before switching apps.
 
-## Drive an app
-
-Start the server, then run commands from this checkout. Use `--session ID` when more than one tab is connected. The local agent communicates over a Unix socket. `open` creates a disposable Chromium profile.
+With a supported app running, inspect its controls, capture its framebuffer and swipe up with a hold. Coordinates default to full-resolution app pixels. Normalized coordinates run from 0 to 1.
 
 ```sh
-node agent/cli.mjs sessions
-node agent/cli.mjs apps
+node agent/cli.mjs wait --screen app
+node agent/cli.mjs status
 node agent/cli.mjs inspect --json
-node agent/cli.mjs tap --label 'Continue'
-node agent/cli.mjs swipe 0.5 0.98 0.5 0.44 --units normalized --hold 320
 node agent/cli.mjs screenshot /tmp/screen.png
-node agent/cli.mjs --help
+node agent/cli.mjs swipe 0.5 0.98 0.5 0.44 --units normalized --hold 320
+node agent/cli.mjs events --limit 20
 ```
 
-For MCP, start `node /absolute/path/to/web-sim/agent/mcp.mjs` as a stdio server. Use the same working directory and port as the local server. Keep MCP access local to trusted clients.
+Use `touch down`, `touch move` and `touch up` for a continuous finger, and `perform <label> <action>` (`sim_perform` over MCP) to invoke accessibility actions reported by `inspect`. Use `permission`, `push`, `notifications` and `open_notification` to exercise the simulated inbox. Supported guest permission requests receive callbacks, and local notifications can be posted, replaced and cancelled. Injected APNs- or FCM-shaped payloads exercise the shell. They do not register a real push token or guarantee a guest notification handler.
+
+For [agent control](docs/agent-platforms.md), start `node /absolute/path/to/web-sim/agent/mcp.mjs` over stdio. CLI and MCP use a private Unix socket in this checkout. Match the server's `PORT` and restrict access to trusted clients. `open` creates a disposable Chromium profile.
 
 ## Verification
 
 ```sh
 npm run check
 npm test
-WEB_SIM_TEST_IPA=/path/to/Example.ipa npm test
+npm run oil:stats
+WEB_SIM_TEST_IPA=/path/to/Example.ipa node --test tests/runtime.test.mjs
+WEB_SIM_TEST_APK=/path/to/Example.apk node --test tests/apk.test.mjs
 ```
 
-The independent ARM64 test uses Clang and ld64.lld when available. The optional IPA test exercises a supported SwiftUI app without publishing it. To rebuild the checked-in Wasm modules use `npm run build:oil` on Linux or `WASI_SYSROOT=/path/to/sdk bash scripts/build-lzfse.sh` for the asset decoder. The CPU bundle comes from `@alexaltea/unicorn-js` under GPL-2.0. See the [LZFSE license](docs/lzfse-license.txt) for the bundled decoder.
+The optional IPA check launches a supported SwiftUI guest. The APK check verifies import and DEX extraction. Independent ARM64 tests use Clang and ld64.lld when available. See [Oil modules, rebuilds and measurement](docs/oil-device.md) for the pinned compiler patch, source inventory and frame measurements. The CPU bundle comes from `@alexaltea/unicorn-js` under GPL-2.0. Rebuild the [LZFSE decoder](docs/lzfse-license.txt) with `WASI_SYSROOT=/path/to/sdk bash scripts/build-lzfse.sh`.

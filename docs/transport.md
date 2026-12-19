@@ -1,71 +1,52 @@
 # Guest networking and browser sign-in
 
-Supported iOS URLSession calls and Android Kotlin/Wasm apps can use public HTTP and HTTPS APIs when Web Sim runs on its local Node server. The browser renders and executes the guest. The server relays individual HTTP requests, including requests to services that do not offer browser CORS access.
+Run `npm run dev` and open `http://127.0.0.1:4173/`. The local Node server relays supported guest requests to public services, including APIs without browser CORS support. Static hosting alone cannot relay these requests.
 
-Start with `npm run dev`. For a private development API, add its exact origin to the server environment before starting the simulator.
+## Which connections work
 
-```sh
-WEB_SIM_HTTP_ORIGINS=http://127.0.0.1:8787,https://api.lan:9443 npm run dev
-```
+| Runtime | Connection path |
+| --- | --- |
+| iOS development IPA | URLSession checks the app's registered URLProtocol handlers first. A guest demo can stay offline. Supported requests that need the network use the gateway. |
+| Kotlin/Wasm source | The suspending [`sim.android.http` adapter](../android/src/wasmJsMain/kotlin/api/Http.kt) returns the status, final URL, headers and bytes. Transport failures throw `HttpFailure`. Coroutine cancellation aborts the request. |
+| Android APK using DEX | A subset of `HttpsURLConnection` uses the gateway under the restrictions below. |
+| Swift source | The WASI runtime has no network imports. |
+| Unity web build or Android reference | These use their own networking paths. Gateway limits apply only to adapter traffic. |
 
-This adds local exceptions for **every guest** on that server. Use dedicated test services. The list accepts comma-separated origins without paths, credentials or wildcards. It does not restrict public destinations. HTTP is unencrypted. Prefer HTTPS and test accounts.
+### Android APK limits
 
-## Request path
+The manifest must declare `android.permission.INTERNET` and omit custom Network Security Config. Use HTTPS on a supported background worker. The runtime can suspend up to four requests at once. It accepts GET, HEAD, POST, PUT, DELETE and OPTIONS. POST and PUT support request bodies. Request and response bodies each have a 32 KiB limit.
 
-- URLSession first checks the app's registered URLProtocol handlers. A request fulfilled by the app stays inside the guest, including a demo implemented by guest code.
-- The browser sends one binary POST per network hop to `/api/http` on the simulator origin. The server requires the local Host, matching Origin, same-origin Fetch Metadata and a runtime-specific header. It continues to bind to loopback. A static file host alone cannot provide this feature.
-- The gateway resolves and checks addresses for every hop, connects to a checked address and preserves the requested hostname for TLS verification. Loopback and private addresses require explicit exceptions. The simulator's own listener, reserved destinations and link-local addresses remain unavailable.
-- Guest headers, status and payload travel inside a binary envelope. The outer fetch omits browser credentials. The server builds upstream headers from the guest's request and supplies its own connection, host, length and compression fields. A guest can send its own Authorization header. On a cross-origin redirect the client drops custom headers, explicit cookies and authorization, then checks the destination's cookie jar. It rejects HTTPS downgrades.
-- The guest cookie jar respects domain, path, expiry, HttpOnly and Secure attributes. It uses [app storage](storage.md) scoped to the browser profile, bundle ID and immutable revision. A reload in the same tab can restore session cookies. Browser cookies stay separate. An unavailable store leaves the jar in memory and emits a storage event.
-- Network events report method, status or numeric error, byte count and timing. They omit URLs, header values, bodies and cookie contents. Browser developer tools on the local machine can still inspect the transport.
+Node checks TLS for connections it opens. The guest can use supported default TLS settings. Public issuer enumeration requires a compatible server trust list matching Node's bundled public roots. Custom trust managers, client certificates, alternate hostname verifiers, raw sockets, certificate pinning and guest-supplied chain checks are unsupported. Apps requiring `X509TrustManagerExtensions` can fail at startup. OkHttp compatibility depends on the APIs used. For native Android networking, see [reference emulator setup](android-reference.md).
 
-The bridge limits each body to 4 MiB, checks both compressed and decoded sizes, allows 64 KiB of envelope metadata and follows up to ten redirects. Requests default to a 60-second timeout, capped at 120 seconds. Standard HTTP methods and common WebDAV methods are supported. The gateway does not provide arbitrary sockets, WebSockets, background downloads, certificate pinning, or a general APK runtime.
+## Private development APIs
 
-## Incremental iOS responses
-
-An iOS URLSession data task with a delegate can receive bytes before the HTTP response ends. The gateway returns response headers first, then at most 16,384 parts of up to 64 KiB each, subject to the same total size and time limits. Compression is decoded incrementally. A part may split a UTF-8 character, a line, or an application message.
-
-The worker serializes each delivery with other guest events. It waits for the delegate's response disposition before passing data to the app. A rejection or cancellation stops the underlying request. The transport waits for one delivery to finish before reading the next part. The guest receives one terminal success or error. Connection errors after partial data retain the data the app has already received.
-
-The browser requests this format only for supported delegate tasks. A previously running gateway can still return a buffered response. Restart the local server to enable incremental delivery after upgrading. Completion handlers, Swift `data(for:)` and the Kotlin adapter continue to receive complete bodies.
-
-## Android source apps
-
-Use the suspending function in [Http.kt](../android/src/wasmJsMain/kotlin/api/Http.kt) from a Kotlin/Wasm coroutine. A response includes the HTTP status, final URL, lowercase header keys and binary body. The HTTP status is available even on a 4xx or 5xx response. A transport failure throws `HttpFailure` with a numeric code. Coroutine cancellation aborts the request.
-
-```kotlin
-import sim.android.http
-
-suspend fun readCatalog(baseUrl: String): String {
-    val reply = http("$baseUrl/catalog", headers = mapOf("Accept" to "application/json"))
-    check(reply.status == 200)
-    return reply.body.decodeToString()
-}
-```
-
-This API is for source builds that opt into the simulator adapter. Existing Android libraries such as OkHttp need a compatible source adapter. The example catalog can still run entirely offline.
-
-## iOS authentication
-
-The SwiftUI WebAuthenticationSession adapter passes the guest's request to the host UI for consent. The guest creates its own authorization URL, random state and PKCE challenge through the imported Foundation, Security and CryptoKit APIs. The simulator does not inject app-specific credentials or change the installed binary.
-
-The host can suspend the guest with `authenticate({url, callback, headers, ephemeral})` returning `{pending: id}`. Keep this data out of agent logs. To cancel, deliver `{error: 1}`. To return a callback, deliver `{url: callbackString}` to the matching waiter.
-
-```js
-const waiter = guest.waiters.find(w => w.reason === 'authentication' && w.request === id)
-if (waiter && guest.resume(waiter, guest.authResponse(waiter, reply))) guest.advance()
-```
-
-The adapter checks the callback scheme, an HTTPS host and path when requested, the original redirect route when present, and a unique matching state when supplied. A matched callback can contain an authorization denial. The guest handles provider errors and any subsequent exchange. The callback itself is never fetched by the gateway. An ordinary browser may hand a custom scheme to an installed native app. Receiving that callback requires a suitable host integration, and live sign-in depends on the provider's redirect configuration.
-
-## Verification
+Allow an exact test origin when starting the server. This example permits a local HTTP service for supported iOS and Compose guests.
 
 ```sh
-node --test tests/transport*.test.mjs tests/url-protocol.test.mjs
-WEB_SIM_AUTH_IPA=/path/to/app.ipa WEB_SIM_AUTH_ACTION=1 node --test tests/transport-auth.test.mjs
-WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa node --test tests/transport-worker.test.mjs
+WEB_SIM_HTTP_ORIGINS=http://127.0.0.1:8787 npm run dev
 ```
 
-The default tests use isolated HTTP fixtures, an optional local TLS fixture with a temporary certificate, and a compiled iOS probe when the toolchain is available. The streaming fixture withholds the final bytes until an ARM64 guest delegate records the first data callback. The optional IPA check expects a PKCE web sign-in control at the chosen action ID. It exercises cancellation, a state mismatch, provider denial and a synthetic callback. The final request is intercepted in memory and receives an offline error. No test performs a live sign-in or uses a personal account.
+Exceptions apply to **every guest using that server**. Supply comma-separated origins without paths, credentials or wildcards. Public destinations remain available. The simulator listener, link-local and reserved addresses stay blocked. HTTPS certificate checks and the DEX runtime's HTTPS requirement still apply.
 
-The optional worker test uses the private development fixture with Sign in and Try demo controls, a notification prompt, a searchable list and a chat editor. It loads the worker with a temporary IndexedDB implementation and intercepts all network activity. Checks cover sign-in cancellation, asynchronous callback handling, permission delivery, short search delays, draft editing, menus, pull-to-refresh, foldable resize, restart and reset. See [local iOS execution](ios-runtime.md) for bundle data, runtime limits and benchmarks.
+## Browser sign-in for iOS
+
+Web Sim opens a regular browser tab. For an isolated test, start Web Sim in a separate browser profile. An app's ephemeral-session preference cannot create a private browser window.
+
+1. In **Sign in with your browser**, check the provider host and choose **Continue**. Keep Web Sim open. Use **Open again** if the browser blocked the new tab.
+2. Finish sign-in with the provider. Automatic return requires a supported authorization flow registered for the simulator's exact origin plus `/auth/return.html`, matching sign-in state and BroadcastChannel access in the same browser storage partition.
+3. If the provider supplies a complete return link, paste or drop it into the masked field. Check for **Return link matches this sign-in**, then choose **Return to app**. Keep links, credentials and session data out of chat, agent commands, screenshots and logs.
+
+| Symptom | What to do |
+| --- | --- |
+| **No matching sign-in** | Check the original tab, browser profile, hostname and port. Cancel stale attempts and start again. |
+| Incomplete or mismatched link | Use the final return link from this attempt. The sign-in page address or selected text cannot finish sign-in. |
+| Browser tries to open a mobile app | Web Sim keeps the app's declared redirect. If the provider offers only a private app link that the browser cannot deliver or copy, cancel. |
+| Signed out after refresh | Check the [build, tab and storage warnings](storage.md). The provider page uses the normal browser session. Guest cookies stay separate. |
+
+## Gateway behavior
+
+The browser posts each hop to same-origin `/api/http` without browser credentials. The gateway checks destinations, rejects HTTPS downgrades and strips sensitive guest headers on cross-origin redirects. Limits are ten redirects, 4 MiB per body before and after decompression, and 64 KiB of metadata. Requests default to 60 seconds and cap at 120 seconds.
+
+Supported iOS data-task delegates receive incremental chunks that may split characters or messages. Completion handlers, Swift `data(for:)` and Kotlin receive buffered responses. The gateway provides no arbitrary sockets or WebSockets.
+
+Transport events omit URLs, headers and bodies. Local developer tools may still expose requests.

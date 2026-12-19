@@ -1,10 +1,39 @@
 # Local iOS execution
 
-Web Sim reads an unencrypted development IPA and runs supported ARM64 code in the browser. It preserves the input archive and its executable. Oil links a private guest-memory image, computes Swift field layouts and scans ARM64 code for long vector-copy blocks. The framework adapters evaluate supported SwiftUI bodies, bindings and actions in that guest. Unsupported framework calls can still prevent an app or an individual screen from running.
+Web Sim runs supported ARM64 code from an unencrypted development IPA inside a browser worker. It requires a device executable with a plain ARM64 slice, `LC_MAIN` and supported chained fixups. Encrypted apps, simulator builds, ARM64e-only builds and legacy dyld loading are unsupported. The separate [Swift source path](swift-source.md) uses a WASI build.
+
+## Install and launch
+
+Run `npm run dev` and open [Web Sim](http://127.0.0.1:4173/). Drop an IPA of up to 128 MiB on the page or choose **+** beside **Apps**. To try a self-contained example, build the [UIKit Tally IPA](uikit.md). For a server installation, run the following commands with one tab connected. Use `--session ID` to select a tab when several are open.
+
+```sh
+node agent/cli.mjs install /absolute/path/to/Example.ipa --launch
+node agent/cli.mjs wait --runtime ios --timeout 30000
+node agent/cli.mjs inspect --json
+node agent/cli.mjs screenshot /tmp/ios.png
+```
+
+The importer hashes the archive and complete executable, extracts supported assets and leaves the original files untouched. The [Oil Mach-O reader](../oil/macho) selects the slice and validates image regions. Linking writes to a separate guest memory image. Unicorn/Wasm runs the app's entry point and guest callbacks. [Oil modules](oil-device.md) and JavaScript adapters implement supported Swift, Objective-C and framework behavior. The browser paints the resulting scene and routes touch and keyboard input.
+
+Choose an iPhone, iPhone Duo or iPad. Rotate with **O** or switch Duo panels with **U**. Layout and safe areas change in the running process. The SwiftUI bridge evaluates supported bodies, bindings, tasks, appearance handlers and navigation closures. [Sheets and pickers](ios-sheets.md) and [programmatic UIKit views](uikit.md) have separate coverage limits. Missing imports, unimplemented views and execution budgets can stop a screen even after launch. Check `status` and `events` for diagnostics.
+
+## Callbacks and saved state
+
+- **Networking.** Supported URLSession tasks consult registered guest URLProtocol handlers first. A data delegate can receive a response, choose a disposition and receive chunks followed by completion. Completion-handler requests and Swift `data(for:)` receive buffered data. Public network requests use the [local gateway](transport.md).
+- **Sign-in.** A supported browser sign-in request opens a confirmation prompt. A matching return link or cancellation resumes the guest callback. Automatic return depends on provider registration, the simulator origin and browser storage partition. Follow the [sign-in instructions](transport.md#browser-sign-in-for-ios) and keep credentials and return links out of agent logs.
+- **Notifications.** Simulated authorization and settings requests invoke guest completion blocks asynchronously. Authorized immediate local requests with a nil trigger can post a title, body, badge and supported user data. The guest receives completion or an error. Reusing an identifier replaces the delivered notice, and removal is scoped to that app. Scheduled triggers, APNs registration, real push tokens and automatic remote delegate delivery are unavailable. The agent's `push` command exercises the simulated inbox.
+- **Reload.** Supported preferences, simulated keychain items, guest files and HTTP cookies can persist in [encrypted browser storage](storage.md) for the same tab profile, bundle and archive revision. Reopen that build on the same origin. Reload starts a new process and discards in-flight callbacks. A service can still expire a session.
+
+```sh
+node --test tests/local-notifications.test.mjs tests/auth-return.test.mjs tests/auth-channel.test.mjs
+WEB_SIM_TEST_IPA=/path/to/Example.ipa WEB_SIM_MATRIX=1 node --test tests/runtime.test.mjs
+```
+
+The optional matrix check uses a supported SwiftUI IPA. It checks for view elements on each iOS model in both orientations and on both Duo panels. It verifies the original archive and executable bytes after execution. Pixel rendering still needs a browser check.
 
 ## Bundle data
 
-The importer stores a separate read-only resource map alongside the decoded image catalog. On a browser import, the package stays in the local browser database. A CLI import places the resources behind the same local, same-origin endpoint as the image catalog. The app list omits data filenames and resource bytes. Reimport an older package to populate the resource map. Existing preferences and credentials keep the same app revision.
+The importer stores a separate read-only resource map alongside the decoded image catalog. Browser imports keep the executable and supported assets in IndexedDB. A CLI import places the resources behind the same local, same-origin endpoint as the image catalog. The app list omits data filenames and resource bytes. Reimport an older package to populate the resource map. Reimporting identical bytes preserves the build revision.
 
 The supported main-bundle file types are JSON, GeoJSON, XML, CSV, plain text, Markdown, strings and stringsdict. The importer skips files over 4 MiB and limits these resources to 16 MiB total. It excludes hidden paths, nested apps, extensions, frameworks and signing folders. Data is read as bytes. No file is executed as browser code.
 
@@ -14,7 +43,7 @@ The supported main-bundle file types are JSON, GeoJSON, XML, CSV, plain text, Ma
 
 Each running iOS app gets its own text pasteboard. A guest can read or replace its own text with `UIPasteboard.general.string`. The clipboard resets when that guest exits. It never reads or writes the computer's clipboard, preferences or app files.
 
-In the local demo, open the first conversation and tap **Copy code** or **Copy response**. Expand the activity summary, tap a step, copy its input or output and use **Done** or Back. The command shown in the sheet is a record of an earlier action. Viewing it does not execute a command on the host.
+The optional conversation tests below require a local development IPA with the matching offline demo protocol. No such app is bundled. In that demo, open the first conversation and tap **Copy code** or **Copy response**. Expand the activity summary, tap a step, copy its input or output and use **Done** or Back. The command shown in the sheet is a record of an earlier action. Viewing it does not execute a command on the host.
 
 Long-press a message with a guest context menu or a selectable code block and choose **Copy**. A SwiftUI `ShareLink` opens a local dialog showing the web origin or text length. **Copy** writes to the guest pasteboard. **Cancel** and Back leave it unchanged. The dialog never invokes a host sharing service.
 
@@ -43,7 +72,7 @@ WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa node --test tests/details.test.mjs
 
 ## Conversation updates
 
-Swift can store a message ID, its text, arrays, an optional date and a sender in one labeled tuple. The guest needs the actual offset of each field when it builds the next row. The [tuple reader](../runtime/ios/tuples.mjs) decodes supported member types and labels, then asks Oil to align the fields. A write to the last field now leaves the original ID intact, so the app can distinguish successive messages.
+Swift can store a message ID, its text, arrays, an optional date and a sender in one labeled tuple. The guest needs the actual offset of each field when it builds the next row. [Oil](../oil/swift/tuples.oil) parses supported fields and labels. The [tuple adapter](../runtime/ios/tuples.mjs) resolves the guest types, requests their aligned layout and installs the resulting metadata.
 
 The offline follow-up test supplies a synthetic prompt to the real guest composer. It verifies that the app's own `URLProtocol` handles the prompt and that both messages and replies remain visible after unfolding and folding. The test refuses host network traffic.
 
@@ -64,13 +93,25 @@ node tests/collection-benchmark.mjs /path/to/demo.ipa 3
 
 The output reports medians after one warmup pair. The timer starts at the Send gesture and stops when both replies are present in the guest view tree. Heap bytes describe the guest heap at that point. The benchmark excludes browser painting, display refresh and network latency.
 
+## Native ARM64 stubs, memoization and text caching
+
+To reduce Unicorn-to-host trap overhead and repeated SwiftUI/canvas work, the iOS runtime layers three fast paths over regular dyld dispatch and painting:
+
+- **Native ARM64 stub page** ([`oil/machine/stubs.oil`](../oil/machine/stubs.oil), [`oil/machine/arm64-asm.oil`](../oil/machine/arm64-asm.oil), [`oil/machine/stub-builders.oil`](../oil/machine/stub-builders.oil), [`oil/machine/stub-strings.oil`](../oil/machine/stub-strings.oil), [`runtime/ios/cpu.mjs`](../runtime/ios/cpu.mjs)). Oil classifies hot dyld and value-witness symbols and assembles their ARM64 machine code directly onto an executable stub page (`S_CODE`, 128 KiB) backed by a stub data region (`S_FILTER`..`S_FRESH_PTR`), falling back to regular trap dispatch on misses or complex cases:
+  - *Bump slab allocator:* 256 KiB guest bump slabs (`SLAB_BYTES`) handle `_swift_allocObject`, `_swift_task_alloc`, `_swift_slowAlloc` and `_swift_coroFrameAlloc` calls up to 8 KiB with a 16-byte magic/size header read directly by `_malloc_size` (falling back to a 2,048-entry `S_MSIZE` cache).
+  - *CoW uniqueness table (`S_FRESH_PTR`):* A 16,384-entry direct-mapped table and byte filter (`S_FILTER`) synchronize guest slab allocations and host fresh-collection tracking so `_swift_isUniquelyReferenced_*` checks and guest/host-fresh retain invalidations stay inside ARM64.
+  - *64-byte SWAR scan and 128-byte unrolled copy:* Value-witness copy stubs skip scanning for provably collection-free types (`no_fresh_scan`), filter non-fresh aligned heap pointers branchlessly in 64-byte SWAR chunks (`S_FILTER`), invalidate nested fresh buffers in place, and copy payloads with 128-byte unrolled `ldp`/`stp` loops shared with `_memcpy` and `_memmove`.
+  - *Direct-mapped stub caches:* Fixed-size tables cache `_swift_getKeyPath` (1,024 entries), `_swift_getOpaqueTypeConformance2` and `_swift_getWitnessTable` (1,024 entries), `_swift_getTypeByMangledNameInContext*`, `_swift_dynamicCast` fast paths, `LazyState`/`Binding` getters, `Font`/`URL`/`Date.FormatStyle` helpers, `NSString` bridging, enum tag/payload safety (`S_ENUMS`, `S_PAY_SAFE`), witness enum inject/tag offsets (`S_INJECT`, 2,048 entries), value-witness and allocation metadata (`S_META_SAFE`, `S_ALLOC`, 2,048 entries each), and a 4-slot recent-registrar fast check for `ObservationRegistrar.access`.
+- **Two-tier SwiftUI memoization** ([`runtime/ios/swiftui.mjs`](../runtime/ios/swiftui.mjs)). `renderBody` hashes a view's raw value bytes (up to 8 KiB) with its layout and environment context into two bounded caches: `#pureMemo` (up to 256 entries) for side-effect-free views with no observed registrars, actions, modifiers, appearance hooks or navigation changes, and `#subtreeMemo` (up to 96 entries) for stateful subtrees keyed additionally by view slot, mutation generation, per-registrar observation generations and navigation stack count.
+- **Canvas-scoped text and paragraph caching** ([`web/ios-draw.ts`](../web/ios-draw.ts), [`web/ios-text.ts`](../web/ios-text.ts)). `measureCached` caches per-font string widths in a `WeakMap` keyed by canvas element (up to 64 fonts × 1,024 strings per canvas), and `measureText` caches laid-out `Paragraph` geometry per element (up to 4 widths) and by text/font key per canvas (up to 512 entries). Both invalidate on `document.fonts` `loadingdone` via `textRevision`.
+
 ## ARM64 translation
 
-Very long straight-line SIMD copies can exhaust the browser CPU translator's workspace during translation. [The Oil scanner](../oil/arm64.oil) counts single and paired 128-bit register transfers in 4 MiB input chunks, preserving each block across chunk boundaries. The [CPU adapter](../runtime/ios/cpu.mjs) uses the resulting stop addresses to split large blocks on entry. Execution continues from the same PC with guest registers intact. No instruction patch or per-instruction callback is required.
+Very long straight-line SIMD copies can exhaust the browser CPU translator's workspace during translation. [The Oil scanner](../oil/arm64.oil) counts single and paired 128-bit register transfers in 4 MiB input chunks, preserving each block across chunk boundaries. A second pass finds direct branches into these blocks. The [Oil scheduler](../oil/machine/run.oil) and [CPU adapter](../runtime/ios/cpu.mjs) use the resulting stop addresses to split large blocks on entry. Execution continues from the same PC with guest registers intact. No instruction patch or per-instruction callback is required.
 
 When an ARM64 `BL` or `BLR` precedes a long copy, a framework call can return directly to that block. The adapter keeps its translation limit across the call and restores the caller's limit after any nested guest execution.
 
-Rebuild the modules using the pinned Oil compiler and run the synthetic tests from the repository root.
+After changing the top-level Oil files, [rebuild with the pinned generator](oil-device.md#build-and-verify) on Linux. The tests also run with the checked-in modules.
 
 ```sh
 npm run build:oil
@@ -85,8 +126,9 @@ node tests/translation-benchmark.mjs .work/ios-apps/APP_ID/program 35
 
 The benchmark checks that the scanners produce identical boundaries, alternates their order and discards three warmups. The Oil timing includes copying the code into Wasm memory and creating the returned JS map. This measures one-time preparation cost. It does not measure display refresh, frame delivery or input latency.
 
-For the private development fixture, the following optional checks run the worker against offline network responses. They exercise local demo navigation, a bundled catalog, a transient menu, queued editor input, a settings sheet and Back without sending a message, selecting a file or changing a model.
+For the optional offline demo fixture, these tests exercise navigation, bundled resources, queued editor input, a settings sheet and Back. The login tests supply synthetic callbacks and responses and check session restoration without a live account.
 
 ```sh
 WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa node --test tests/bundle-resources.test.mjs tests/transport-worker.test.mjs
+WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa node --test tests/ios-login.test.mjs tests/login-worker.test.mjs
 ```

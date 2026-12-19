@@ -1,64 +1,71 @@
-# Choose a device from the CLI or MCP
+# Control Web Sim from the CLI or MCP
 
-Start Web Sim with `npm run dev`. Run the CLI from the checkout, or configure `node /absolute/path/to/web-sim/agent/mcp.mjs` as an MCP stdio server. Set the same `PORT` on both processes if you changed the default port of 4173. The agent uses a private Unix socket. Keep access restricted to trusted clients.
+Run `npm run dev` from the checkout. Open `http://127.0.0.1:4173/` for a visible simulator, or use `open` for headless Chrome. The client needs access to the same checkout and private socket. If you change `PORT`, set it on the server, CLI and MCP process.
 
-## Find compatible profiles
+## Choose a build and device
 
 ```sh
 node agent/cli.mjs apps
-node agent/cli.mjs devices --app thumb
-node agent/cli.mjs devices fold --app thumb --os android
 node agent/cli.mjs devices --os ios
+node agent/cli.mjs devices "Fold 8" --os android
+node agent/cli.mjs devices "2448 × 1848"
+node agent/cli.mjs devices --app thumb
+node agent/cli.mjs sessions
 ```
 
-Use a build ID returned by `apps`. Each build includes a `platforms` array containing the operating systems supported by its runtime. The separate `targets` field describes build artifacts. For example, a Kotlin/Wasm build can have a `compose` target and an `android` platform.
+Replace `thumb` with a server build ID from `apps`. Browser-only imports can be launched by ID in a tab that has them. Use CLI or MCP installation to make them available to `apps`, `open` and `devices --app`.
 
-| Runtime | Supported device profiles |
+Use `platforms` for compatibility. The `targets` field lists build artifacts. Search, `--os` and `--app` filters combine. Results include layout dimensions, render pixels and scale. Foldables (such as `iphone-duo`, `pixel-fold`, `galaxy-z-fold8`, `galaxy-z-fold8-ultra` and `galaxy-z-trifold`) include inner display metrics. Android profiles also report `densityDpi`.
+
+| Build | Compatible profiles |
 | --- | --- |
-| IPA or Swift | iOS phones, foldables and tablets |
-| Compose | Android phones, foldables and tablets |
-| Portable Unity web release | iOS and Android unless the publisher restricts the build |
+| Development IPA or Swift source | iOS phones, foldables and tablets |
+| APK or Compose source | Android phones, foldables and tablets, including APKs with web companions |
+| Standalone Unity web build | Both platforms unless restricted by the publisher |
 
-The optional `--app`, `--os` and search filters intersect. An empty array means no profile matches every filter. The device list includes logical layout size, app render pixels and, on foldables, the unfolded dimensions. An eligible profile still depends on the guest APIs implemented by the runtime.
+## Run a test
 
-## Start a build
+Use the ID from `sessions` or `open`. With multiple tabs, pass `--session ID` or set `WEB_SIM_SESSION` for CLI commands. A page refresh can change the ID.
 
 ```sh
-node agent/cli.mjs open thumb
-node agent/cli.mjs sessions
-node agent/cli.mjs wait --session "$SESSION" --app thumb
-node agent/cli.mjs launch thumb pixel-tablet --session "$SESSION"
-node agent/cli.mjs inspect --session "$SESSION"
+export WEB_SIM_SESSION=your-session-id
+node agent/cli.mjs launch thumb pixel-fold --fold open
+node agent/cli.mjs wait --app thumb --fold open
+node agent/cli.mjs inspect
+node agent/cli.mjs swipe 0.5 0.78 0.5 0.28 --units normalized --duration 450
+node agent/cli.mjs screenshot screen.png
 ```
 
-Replace `thumb` with an installed build and set `SESSION` to the ID returned by `open` or `sessions`. Include the ID when multiple tabs are connected. `open` starts a fresh, disposable Chrome profile. Without a device, it picks a compatible default. `launch` uses the selected tab, preserves its current model when compatible and changes models when needed. An explicit incompatible app and model pair returns an error. Use `wait` after selecting an app to check that its framebuffer is ready.
+- `open thumb` creates a disposable browser profile. Set `WEB_SIM_CHROME` on the server if Chrome is outside its search path. Only `open` sessions support `close`, which discards their [profile](storage.md).
+- `launch thumb` reuses the selected tab and switches device if needed. Explicit incompatible pairs fail. Use `wait` to check for a live framebuffer. Device compatibility alone cannot guarantee API support.
+- `inspect` reports exposed controls. `tap --label` needs one matching enabled control. For canvas games, use a screenshot. Coordinates start at the app's top left in full-resolution pixels. Use normalized coordinates from 0 to 1 for resized images.
+- If `inspect` lists actions on a control, invoke one with its exact label, for example `node agent/cli.mjs perform "Save draft" click` (or `sim_perform` over MCP). Supported action names are `click`, `longClick`, `scrollForward` and `scrollBackward`. Missing, ambiguous and unsupported targets fail without sending a coordinate tap.
+- Use `touch down`, `touch move` and `touch up` for a held finger, or `touch cancel` to release it. Durations and swipe holds use milliseconds. `fold` takes 0–180 degrees on foldables.
+- During `performance 5000`, send input (`tap`, `swipe`, `touch`, `perform`, `key` or `text`) from another process to the same session. Outside active sampling, the browser probes panel refresh cadence briefly on visibility changes (`measurePanel()`) with no idle `requestAnimationFrame` loop. Check [timing fields](oil-device.md#time-interactions-during-a-sample), then verify the result with `wait --text` or a screenshot.
 
-## Add a development IPA
+## Install a local build
 
 ```sh
 node agent/cli.mjs install /path/to/Example.ipa
-node agent/cli.mjs install /path/to/Example.ipa --launch --session "$SESSION"
+node agent/cli.mjs install /path/to/Example.apk --launch --session "$WEB_SIM_SESSION"
 ```
 
-The first command imports the unencrypted ARM64 development build into the local server library. With one connected tab, it refreshes that tab's iOS catalog while leaving its foreground selection alone. With no connected tab, use `open` next. With several tabs, supply a session ID. The second command also selects the build and switches to an iOS profile when necessary. A failed tab update can leave the server library import in place. The error message indicates when this happened.
+Use an unencrypted ARM64 development IPA or a supported APK. Installation refreshes the selected tab's library. Only `--launch` switches to the app. With no tab connected, unset `WEB_SIM_SESSION`, omit `--launch` and use `open` afterward. Check `apps` before retrying a failed tab update. The server import may already have succeeded.
 
-## MCP equivalents
+Installing never starts ADB. Run `status` with the app visible to check the active runtime. An APK can report `apk` for DEX, `compose` or `unity` for a matching web companion, or `android` for the optional [reference emulator](android-reference.md). See [APK networking limits](transport.md#android-apk-limits).
+
+## MCP and local endpoints
+
+Start `node /absolute/path/to/web-sim/agent/mcp.mjs` over **stdio**. Use absolute paths on the MCP machine and pass session IDs explicitly. Tools use the CLI command name prefixed with `sim_`.
 
 | Tool | Example arguments |
 | --- | --- |
-| `sim_apps` | `{}` |
-| `sim_devices` | `{"app":"thumb","os":"android","search":"fold"}` |
+| `sim_sessions`, `sim_apps` | `{}` |
+| `sim_devices` | `{"app":"thumb","search":"fold"}` |
 | `sim_open` | `{"app":"thumb","device":"pixel-fold","fold":"open"}` |
-| `sim_launch` | `{"app":"thumb","session":"abc123"}` |
-| `sim_install` | `{"path":"/path/to/Example.ipa","launch":true,"session":"abc123"}` |
-| `sim_wait` | `{"session":"abc123","app":"thumb"}` |
+| `sim_install` | `{"path":"/path/to/Example.ipa","launch":true,"session":"your-session-id"}` |
+| `sim_wait` | `{"session":"your-session-id","screen":"app"}` |
+| `sim_perform` | `{"session":"your-session-id","label":"Save draft","action":"click"}` |
+| `sim_screenshot` | `{"session":"your-session-id","maxWidth":900}` |
 
-Use the session ID and app ID from the actual responses. Paths for `sim_install` refer to files on the machine running the MCP process. The browser receives the installed app ID, never the local file path.
-
-## Verification
-
-```sh
-node --test tests/agent-platforms.test.mjs tests/install.test.mjs
-```
-
-The first test exercises managed tab selection using a process that echoes its launch parameters over the control socket. With Clang and ld64.lld available, the installation test starts a separate loopback server, imports a locally compiled development IPA, and checks the CLI and MCP against isolated tab fixtures. The tests leave existing browser sessions untouched.
+CLI and MCP send `POST /command` through the private Unix socket `.work/web-sim-4173.sock`. Its filename follows `PORT`. The browser uses the same-origin `/control` WebSocket. The HTTP listener exposes no MCP endpoint. Limit access to trusted clients. Screenshots, accessibility text and notifications can include private content.

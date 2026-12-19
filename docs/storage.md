@@ -1,33 +1,37 @@
-# Guest state across refreshes
+# Keep app state across refreshes
 
-Reopen the same build in the same browser tab to resume its saved state. Changing the device, orientation, fold state or screen size preserves the app's storage. A fresh tab gets a separate simulator profile. Keep the tab open if you want to return to that profile. A browser that restores a closed tab's session may also restore its profile.
+Reopen **the same build in the same tab**. Keep the protocol, hostname and port unchanged. Even `localhost` and `127.0.0.1` are separate origins. Changing models, folding, rotating or restarting the app preserves its saved data.
 
-The simulator stores a random profile ID in `sessionStorage`. A reconnecting CLI or MCP session can get a new connection ID without changing the profile. App state lives in the origin's `web-sim-state` IndexedDB database. Its scope includes the profile, bundle identifier and immutable build revision. IPA imports use the archive digest. The Compose example uses its pinned source revision. Replacing the build starts fresh even when the bundle identifier is unchanged.
+Reloading starts a new app process. It can stay signed in if it saved the session through a supported API and the service still accepts it. Unsaved edits, pending requests and the current screen can disappear.
 
-A session can resume only when the guest app saves its credentials through a supported API and the service still accepts them. The runtime restores guest preferences, files, simulated keychain bytes and the HTTP transport's cookie jar. It does not persist CPU registers, a navigation stack, in-flight requests or the contents of a host browser's cookie jar.
+## What is shared
 
-## Integration
+| Scope | What it holds |
+| --- | --- |
+| Browser origin and storage partition | Browser imports in IndexedDB (`web-sim-packages`). Other tabs in the same partition can see these builds after reloading. |
+| Tab | Simulator profile ID, device settings, permission decisions, notifications, badges and library selections in `sessionStorage`. |
+| Profile, bundle ID and build revision | Guest records in IndexedDB (`web-sim-state`). Changing the IPA or APK archive changes the revision and starts fresh. |
+| Local server | [CLI and MCP installations](agent-platforms.md). These survive clearing browser data. |
 
-Call `profileId()` in the main window. Pass that value, the bundle identifier and the revision to the worker. Keep these details out of agent event logs. The host can open a store as follows.
+Open a new tab manually for a separate simulator profile. A duplicated or restored tab may inherit session data. Private windows and embedded browsers can use different storage partitions.
 
-```js
-import { openAppStorage } from './storage.mjs'
+An agent connection ID can change on refresh. Run `node agent/cli.mjs sessions` to reconnect. Closing a managed `open` session discards its temporary browser profile.
 
-const store = await openAppStorage(profile, { bundle, revision })
-const state = await store.load()
-const preferences = new Map(state.preferences)
-preferences.set('appearance', 'dark')
-await store.save({ preferences: [...preferences] })
-```
+## What each runtime saves
 
-A load returns empty entry arrays for missing fields. Calling `load()` reads preferences, files and keychain data. The transport separately calls `load(['cookies'])`. A save captures the supplied entries at call time and updates those fields together in one transaction. Other fields stay untouched. Values can include ordinary dictionaries, arrays, strings, numbers, BigInts, dates, Maps, ArrayBuffers and Uint8Arrays. Cycles and host objects are unsupported.
+| Runtime | Saved state |
+| --- | --- |
+| iOS development IPA | Preferences, simulated keychain entries, supported guest files and [guest HTTP cookies](transport.md). |
+| Swift source | Files in the virtual `/data` directory. The build supplies `/bundle`. |
+| Compose source or companion | Adapter preferences and guest HTTP cookies. |
+| Android APK using DEX | Named `SharedPreferences` restored before `Application.onCreate()`, [app-private files](android-files.md) under `/data/user/0/<package>` and guest HTTPS cookies. The combined preference and file snapshot limit is 1 MiB. Room, DataStore and Android account services have no restore adapter. |
+| Unity web build | The game's own storage rules apply. Per-tab save isolation depends on the game. |
+| Android reference | The [dedicated emulator](android-reference.md) keeps its own app data. |
 
-Await a save before acknowledging a durable operation or terminating a worker. Compose loads preferences before starting Kotlin, serves synchronous reads from memory and queues writes as they occur. Closing the entire page while a write is still pending can interrupt it. Storage quota, browser policy and site data clearing can also affect persistence.
+Writes are asynchronous. Android `commit()` reports local acceptance before the browser finishes writing. Closing the page can interrupt a save. If the iOS runtime reports unsaved changes, keep the tab open and check available space while it retries. Temporary data can disappear on reload.
 
 ## Reset and privacy
 
-Close the guest and its network transport before calling `await store.clear()` from the host. This removes all fields for that one build and rotates its key. Other open handles for that scope reject later operations until reopened. Clearing the origin's site data also discards other profiles and browser-imported packages. Closing a tab alone leaves encrypted records on disk until removed or evicted.
+For a running IPA, choose **Device settings → WebAssembly → Clear app data**. Confirm to erase this profile's saved data for that build, including cookies, and restart it. The package stays installed.
 
-The store uses Web Crypto AES-GCM with a fresh IV for each field write and binds each record to its scope and field. The browser stores a non-extractable key in IndexedDB. Code running with access to that origin can still use the key. Keep the simulator on a trusted origin and use test accounts. The simulated keychain offers no hardware-backed protection.
-
-Run `node --test tests/storage*.mjs` to check persistence, tab and build isolation, encryption, reset behavior, and Compose and cookie restoration. The tests use Web Crypto, an IndexedDB test double and a synthetic HTTP response. They make no login requests.
+Closing a regular tab can leave records on disk. Clearing site data can erase all profiles and browser imports for that origin and partition. Web Sim encrypts guest fields with Web Crypto AES-GCM. Same-origin code can use the key stored in IndexedDB. Browser packages and tab settings, including notification text, are outside that protection. Use a trusted origin and test accounts.

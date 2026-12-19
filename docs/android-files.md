@@ -1,0 +1,11 @@
+# Android app-private files
+
+Each browser DEX task owns a virtual directory tree under `/data/user/0/<package>`. Its `files`, `cache`, `code_cache` and `no_backup` directories are private to that task. The parent directories exist for path traversal. A guest cannot list them, write outside its package, or open a host file.
+
+The Oil runtime supports `java.io.File` path and canonical name queries, access flags, timestamps, file and directory creation, temporary files, listings without filters, moves and deletion. `Context.getDir` creates named app directories, and `getDatabasePath` resolves the private pathname only. Apps can use `FileInputStream`, `FileOutputStream`, and the corresponding `Context` methods for private and append modes. Open handles continue to refer to their original file after a rename or unlink. Flush or close an output stream before reloading.
+
+When browser storage is available, directory mutations and flushed writes use the same encrypted `dexPreferences` record as committed preferences. Its scope includes the tab profile, package and APK revision. Version 1 remains readable and preference-only changes keep that format. The first file change writes version 2 with a validated directory tree and file bytes after the original preference stores. A malformed snapshot starts a temporary, empty task. Persistence is asynchronous and closing the page can interrupt a pending write.
+
+The tree allows 512 entries including the initial four directories, 256 KiB of linked file contents in total and 255 UTF-8 bytes per name. Guest paths are limited to 4,096 UTF-16 units. The combined snapshot limit stays at 1 MiB. `StatFs` snapshots report the guest quota and remaining complete 4 KiB blocks. Call `restat` to refresh the snapshot or use the live `File` space queries. Cache directories persist alongside other app-private files and have no automatic eviction. External volumes, symbolic links, file descriptors, locking, database engines and host filesystem access are outside this implementation.
+
+Run `node --test tests/dex-files.test.mjs tests/dex-preferences.test.mjs` with JDK and Android SDK 35 installed. The SDK fixtures exercise the real D8 interpreter, simulated reloads, storage boundaries and rejected snapshots.
