@@ -5,11 +5,12 @@ import {filePrompt,type Picker} from './ios-picker'
 import {webRequest,type WebRequest} from './ios-auth'
 import { iosStatus,type StatusHardware } from './ios-status'
 import { Paint } from './paint'
-import { iosScene,type Scene,type SceneArgs,type Element } from './ios-scene'
+import { iosScene,Spring,type Scene,type SceneArgs,type Element } from './ios-scene'
 import { IOSScroll } from './ios-scroll'
 import {fixed,points} from './ios-oil'
-import { IOSGestures } from './ios-gestures'
+import { IOSGestures,type Menu } from './ios-gestures'
 import { iosMenu,iosPull } from './ios-menu'
+import { iosSheet } from './ios-modal'
 import type { Device,Display,Launch,Session } from './types'
 
 const utf8=new TextEncoder()
@@ -52,10 +53,33 @@ export function ios(launch:Launch):Session {
   const scrolls=new IOSScroll(),ui=scrolls.ui,layout=new Map<object|number,unknown>()
   ui.session_begin(launch.dark)
   let display=launch.display,scene:Scene|undefined,ink:Paint|undefined,details:Report|undefined
-  let anim=0,waiting=0,inputTimer=0,issue='',images:Record<string,string>={}
-  let hardware:StatusHardware|undefined,permissions:Record<string,string>=launch.permissions??{}
+  let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone='',issue='',images:Record<string,string>={}
+  let hardware:(StatusHardware & {reduceMotion?:boolean})|undefined,permissions:Record<string,string>=launch.permissions??{}
   let browser:HTMLDialogElement|undefined,picker:HTMLDialogElement|undefined,focus:Element|undefined
   let lastAria:string|undefined,lastReport='',resetCanvas:(()=>void)|undefined
+  const menuSpring=new Spring(1,520,32),sheetSpring=new Spring(1,380,36)
+  const alertSpring=new Spring(1,540,34),navSpring=new Spring(1,360,38)
+  let lastMenu:Menu|undefined,closingMenu:Menu|undefined
+  let closingSheet:{scene:Scene,depth:number}|undefined
+  let navCanvas:HTMLCanvasElement|undefined,navDir=0,lastFrameTime=0
+  const reduceMotion=()=>!!hardware?.reduceMotion||typeof requestAnimationFrame!=='function'||
+    (typeof window!=='undefined'&&!!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+  const maxSheet=(s?:Scene)=>s?s.tree.reduce((d,p)=>Math.max(d,p.sheet||0),0):0
+  const navRank=(s:Scene)=>(s.canGoBack?1:0)+s.tree.filter(p=>!p.sheet&&!p.owner&&p.direct).length
+  function resetTransitions() {
+    clearTimeout(spinnerTimer);spinnerTimer=0;lastFrameTime=0
+    menuSpring.snap(1);sheetSpring.snap(1);alertSpring.snap(1);navSpring.snap(1)
+    closingMenu=closingSheet=undefined;navDir=0
+  }
+  function snapshotNav():boolean {
+    if(typeof HTMLCanvasElement==='undefined'||!(canvas instanceof HTMLCanvasElement)||!canvas.width||!canvas.height)return false
+    if(!navCanvas)navCanvas=document.createElement('canvas')
+    if(navCanvas.width!==canvas.width||navCanvas.height!==canvas.height){navCanvas.width=canvas.width;navCanvas.height=canvas.height}
+    const nc=navCanvas.getContext('2d')
+    if(!nc)return false
+    nc.setTransform(1,0,0,1,0,0);nc.clearRect(0,0,navCanvas.width,navCanvas.height);nc.drawImage(canvas,0,0)
+    return true
+  }
   const card=el('section'),input=el('input',undefined,'guest-text-input'),area=el('textarea',undefined,'guest-text-input')
   input.autocomplete=area.autocomplete='off'
   let fieldEl:HTMLInputElement|HTMLTextAreaElement=input
@@ -124,43 +148,127 @@ export function ios(launch:Launch):Session {
   const repaint=()=>{if(ui.request_frame())anim=requestAnimationFrame(draw)}
   const clock=window.setInterval(repaint,ui.status_interval())
   const activate=(id:number)=>{unfocus();post({type:'action',id})},back=()=>post({type:'back'})
+  function scheduleScrollGeometry() {
+    if(!scene)return
+    const max=scrolls.max()
+    if(max<=0)return
+    clearTimeout(scrollGeoTimer)
+    scrollGeoTimer=window.setTimeout(()=>{
+      scrollGeoTimer=0
+      if(!scene)return
+      const y=scrolls.position(),m=scrolls.max()
+      if(m<=0)return
+      const zone=y<140?'top':m-y<80?'bottom':'mid'
+      if(zone==='mid'&&lastScrollZone==='mid')return
+      lastScrollZone=zone
+      worker.postMessage({type:'scrollGeometry',geometry:{offsetX:0,offsetY:y,contentWidth:display.width,
+        contentHeight:m+display.height,containerWidth:display.width,containerHeight:display.height,phase:'idle'}})
+    },120)
+  }
   const gesture=new IOSGestures({
     controls:()=>ink?.controls||[],scroll:()=>scrolls.position(),repaint,activate,back,
-    pan:n=>{scrolls.pan(n);repaint()},resizeSheet:expanded=>{scrolls.expanded=expanded;repaint()},refresh:id=>post({type:'refresh',id}),
+    pan:n=>{scrolls.pan(n);scheduleScrollGeometry();repaint()},resizeSheet:expanded=>{scrolls.expanded=expanded;repaint()},refresh:id=>post({type:'refresh',id}),
   },scrolls.ui)
   const clear=()=>{gesture.cancel();repaint()}
   function draw() {
     if(anim)cancelAnimationFrame(anim)
     anim=0
+    if(spinnerTimer){clearTimeout(spinnerTimer);spinnerTimer=0}
     if(!ui.begin_frame()||!scene)return
     if(!ink||ink.m!==display){
       resetCanvas?.();ink=new Paint(canvas,display);resetCanvas??=cacheCanvas(ink.ctx)
     }else{
       ink.controls=[];ink.text=[]
+      resetCanvas?.();ink.invalidate()
       const c=ink.ctx
       c.setTransform(display.px/display.width,0,0,display.py/display.height,0,0)
       c.clearRect(0,0,display.width,display.height)
       c.textBaseline='middle';c.globalAlpha=1;c.shadowBlur=0;c.shadowOffsetY=0;c.shadowColor='rgba(0, 0, 0, 0)'
     }
+    const reduced=reduceMotion()
+    const now=typeof performance!=='undefined'?performance.now():Date.now()
+    const dt=lastFrameTime?(now-lastFrameTime)/1000:1/60
+    lastFrameTime=now
+    if(gesture.menu&&!lastMenu){
+      closingMenu=undefined;menuSpring.to(1,reduced,0,520,32)
+    }else if(!gesture.menu&&lastMenu){
+      if(!reduced){closingMenu=lastMenu;menuSpring.to(0,false,Math.max(0.05,menuSpring.value),620,48)}
+      else{closingMenu=undefined;menuSpring.snap(1)}
+    }
+    lastMenu=gesture.menu
+    menuSpring.step(dt);sheetSpring.step(dt);alertSpring.step(dt);navSpring.step(dt)
+    if(!menuSpring.active&&closingMenu)closingMenu=undefined
+    if(!sheetSpring.active&&closingSheet)closingSheet=undefined
+    if(!navSpring.active)navDir=0
+    let spinnerActive=false
     const paint=ink,dark=ui.session_dark()
-    const args:SceneArgs={paint,scene,layout,images,dark,pressed:gesture.pressed?.label,repaint,activate,back,
-      scrolls,scroll:points(ui.frame_scroll(false)),sheetOffset:gesture.sheetOffset,swipe:gesture.swipe,
+    const sheetDepth=maxSheet(scene)
+    const args:SceneArgs={paint,scene,layout,images,dark,pressed:gesture.pressed?.label,repaint,
+      animate:()=>{if(!reduced)spinnerActive=true},activate,back,
+      scrolls,scroll:points(ui.frame_scroll(false)),sheetOffset:gesture.sheetOffset,
+      sheetProgress:sheetDepth>0&&!closingSheet?sheetSpring.value:1,
+      alertProgress:scene.alert?alertSpring.value:1,swipe:gesture.swipe,
       row:node=>gesture.rows.set(paint.controls.at(-1)!,node),refreshArea:gesture.refreshArea,focus:focusField,focused:focus?.action,query:fieldEl.value}
-    gesture.beginPaint();scrolls.rangeChanged=false
-    iosScene(args)
-    if(scrolls.rangeChanged){args.scroll=points(ui.frame_scroll(true));gesture.beginPaint();paint.controls=[];paint.text=[];iosScene(args)}
+    const paintCurrentScene=()=>{
+      gesture.beginPaint();scrolls.rangeChanged=false
+      iosScene(args)
+      if(scrolls.rangeChanged){args.scroll=points(ui.frame_scroll(true));gesture.beginPaint();paint.controls=[];paint.text=[];iosScene(args)}
+    }
+    if(navDir&&navCanvas&&navSpring.value<0.999){
+      const t=Math.max(0,Math.min(1,navSpring.value)),W=display.width,H=display.height,c=paint.ctx
+      if(navDir>0){
+        paint.save()
+        c.translate(-t*W*0.28,0)
+        c.drawImage(navCanvas,0,0,W,H)
+        paint.box(0,0,W,H,0,'rgba(0,0,0,'+(0.16*t).toFixed(3)+')')
+        paint.restore()
+        const sx=(1-t)*W
+        paint.save()
+        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,0.28)'
+        paint.box(sx,0,W,H,0,dark?'#121212':'#fcfcfd')
+        paint.restore()
+        paint.save()
+        c.beginPath();c.rect(sx,0,W,H);c.clip()
+        c.translate(sx,0)
+        paintCurrentScene()
+        paint.restore()
+      }else{
+        paint.save()
+        c.translate(-(1-t)*W*0.28,0)
+        paintCurrentScene()
+        paint.box(0,0,W,H,0,'rgba(0,0,0,'+(0.16*(1-t)).toFixed(3)+')')
+        paint.restore()
+        const sx=t*W
+        paint.save()
+        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,0.28)'
+        c.drawImage(navCanvas,sx,0,W,H)
+        paint.restore()
+      }
+    }else{
+      paintCurrentScene()
+    }
+    if(closingSheet&&sheetSpring.value>0.01){
+      const savedControls=paint.controls.slice(),savedText=paint.text.slice()
+      iosSheet({...args,scene:closingSheet.scene,scroll:0,sheetOffset:0,sheetProgress:sheetSpring.value},closingSheet.depth)
+      paint.controls=savedControls;paint.text=savedText
+    }
     if(gesture.overscroll)iosPull(args,gesture)
-    if(gesture.menu)iosMenu(args,gesture.menu)
+    if(gesture.menu)iosMenu(args,gesture.menu,menuSpring.value,true)
+    else if(closingMenu&&menuSpring.value>0.01)iosMenu(args,closingMenu,menuSpring.value,false)
     iosStatus(paint,dark,hardware)
     let aria=app.title
     for(const t of paint.text){if(aria.length>=800)break;aria+=' · '+t}
     aria=aria.slice(0,800)
     if(aria!==lastAria){lastAria=aria;canvas.setAttribute('aria-label',aria)}
     launch.frame()
+    const springActive=menuSpring.active||sheetSpring.active||alertSpring.active||navSpring.active
+    if(springActive)repaint()
+    else if(spinnerActive)spinnerTimer=window.setTimeout(repaint,70)
+    else lastFrameTime=0
   }
   function stop(){
-    clearInterval(clock);clearTimeout(waiting);clearTimeout(inputTimer);cancelAnimationFrame(anim)
-    gesture.cancel();worker.terminate();input.value=area.value='';closePrompts()
+    clearInterval(clock);clearTimeout(waiting);clearTimeout(inputTimer);clearTimeout(spinnerTimer);clearTimeout(scrollGeoTimer);cancelAnimationFrame(anim)
+    spinnerTimer=scrollGeoTimer=0;gesture.cancel();worker.terminate();input.value=area.value='';closePrompts()
   }
   function failed(reason:string){if(ui.session_fail()){stop();launch.error(reason.slice(0,200))}}
   function post(msg:object,transfer:Transferable[]=[]) {
@@ -177,7 +285,8 @@ export function ios(launch:Launch):Session {
   function reset(clearData=false) {
     const type=ui.session_reset(clearData)
     if(!type)return
-    issue='';unfocus(true);gesture.cancel();closePrompts();post({type,epoch:ui.session_epoch()})
+    clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=''
+    issue='';resetTransitions();unfocus(true);gesture.cancel();lastMenu=undefined;closePrompts();post({type,epoch:ui.session_epoch()})
   }
   worker.onerror=e=>failed(e.message||ui.session_message('worker'))
   worker.onmessage=({data}:MessageEvent<Message>)=>{
@@ -220,7 +329,26 @@ export function ios(launch:Launch):Session {
         picker=filePrompt(app.title,data.picker,files=>{if(ui.picker_reply(epoch,id))post({type:'picker',id,files},files.map(f=>f.bytes.buffer))},ui)
       }
     }
-    const previous=scene;scene=data;layout.clear()
+    const previous=scene
+    if(previous&&!reduceMotion()){
+      const prevDepth=maxSheet(previous),nextDepth=maxSheet(data)
+      if(nextDepth>prevDepth){
+        closingSheet=undefined;sheetSpring.to(1,false,0,380,36)
+      }else if(nextDepth<prevDepth&&prevDepth>0){
+        closingSheet={scene:previous,depth:prevDepth}
+        sheetSpring.to(0,false,Math.max(0.05,sheetSpring.value),420,40)
+      }
+      if(!previous.alert&&data.alert)alertSpring.to(1,false,0,540,34)
+      else if(!data.alert)alertSpring.snap(1)
+      if(prevDepth===0&&nextDepth===0&&!previous.alert&&!data.alert&&ink){
+        const prevNav=navRank(previous),nextNav=navRank(data)
+        if(prevNav!==nextNav&&snapshotNav()){
+          navDir=nextNav>prevNav?1:-1
+          navSpring.to(1,false,0,360,38)
+        }
+      }
+    }
+    scene=data;layout.clear()
     scrolls.update(scene,display);gesture.frame(scene,previous);restoreFocus(scene)
     details=data.diagnostics
     if(step&3)launch.log('ios.frame',details)
@@ -262,7 +390,7 @@ export function ios(launch:Launch):Session {
     resize(_device:Device,next:Display) {
       const mode=geometry(next);display=next
       if(!mode)return
-      layout.clear();if(scene)scrolls.update(scene,next);clear();draw()
+      resetTransitions();layout.clear();if(scene)scrolls.update(scene,next);clear();draw()
       if(mode===2)post({type:'resize',display})
     },
     touch(action,p){gesture.touch(action,{x:points(ui.touch_x(fixed(p.x),action==='down',!!gesture.menu)),y:points(ui.touch_y(fixed(p.y)))})},

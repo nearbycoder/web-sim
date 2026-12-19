@@ -29,7 +29,7 @@ function measureCached(ctx:CanvasRenderingContext2D,text:string):number {
   if(measureRev!==textRevision){measureWidths=new WeakMap();measureRev=textRevision}
   let byFont=measureWidths.get(owner)
   if(!byFont)measureWidths.set(owner,byFont=new Map())
-  const font=pen.currentFont??ctx.font??''
+  const font=ctx.font||pen.currentFont||''
   let map=byFont.get(font)
   if(!map){if(byFont.size>=64)byFont.clear();byFont.set(font,map=new Map())}
   let w=map.get(text)
@@ -90,7 +90,7 @@ export const canvas=makeDraw({
   },
   icon(id:number,name:string,x:number,y:number,size:number,ink:string){
     iosSymbol(pen,name||(handles.icons?handles.icons[id]:item(id).icon!),points(x),points(y),points(size),ink)
-    pen.invalidate()
+    pen.invalidate?.()
   },
   target(id:number,x:number,y:number,w:number,h:number){
     if(handles.target)return handles.target(id,rect(x,y,w,h))
@@ -111,7 +111,7 @@ export const canvas=makeDraw({
   },
   mask(x:number,y:number,w:number,h:number,r:number,color:string){
     const c=pen.ctx
-    c.beginPath();c.rect(0,0,pen.m.width,pen.m.height)
+    c.beginPath();c.rect(-pen.m.width,-pen.m.height,pen.m.width*3,pen.m.height*3)
     if(w>0)c.roundRect(points(x),points(y),points(w),points(h),points(r))
     if(pen.setFill)pen.setFill(color);else c.fillStyle=color
     c.fill('evenodd')
@@ -156,6 +156,13 @@ export const canvas=makeDraw({
     g?.addColorStop(0,a);g?.addColorStop(.5,b);g?.addColorStop(1,c)
     pen.box(points(x),points(y),points(w),points(h),points(r),g||b,edge)
   },
+  glass(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation:number){
+    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=points(r),el=points(elevation)
+    if(pen.glass)pen.glass(lx,ly,lw,lh,lr,dark,el)
+    else pen.box(lx,ly,lw,lh,lr,dark?'rgba(34,34,38,0.62)':'rgba(250,250,253,0.72)',dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)')
+  },
+  clock_ms:()=>typeof performance!=='undefined'?Math.floor(performance.now()):Date.now(),
+  request_animation(){const a=handles.frame?.args;if(a?.animate)a.animate();else a?.repaint?.()},
 })
 
 export type Drawing=typeof canvas

@@ -60,6 +60,19 @@ export function vertical(ctx:CanvasRenderingContext2D, height:number, stops:stri
   return g
 }
 
+let glassScratch:HTMLCanvasElement|undefined
+let glassCtx:CanvasRenderingContext2D|null=null
+function scratchSurface(w:number,h:number):{canvas:HTMLCanvasElement,ctx:CanvasRenderingContext2D}|undefined {
+  if (typeof document==='undefined'||typeof document.createElement!=='function') return
+  if (!glassScratch) {
+    glassScratch=document.createElement('canvas')
+    glassCtx=glassScratch.getContext?.('2d')??null
+  }
+  if (!glassCtx) return
+  if (glassScratch.width<w) glassScratch.width=Math.max(w,glassScratch.width*2,128)
+  if (glassScratch.height<h) glassScratch.height=Math.max(h,glassScratch.height*2,128)
+  return {canvas:glassScratch,ctx:glassCtx}
+}
 // The system draws and hit-tests in logical points. Both screenshots and
 // accessibility coordinates are projected onto the exact app pixel grid.
 export class Paint {
@@ -68,7 +81,7 @@ export class Paint {
   text:string[] = []
   private _font:string|undefined
   private _fill:Pen|undefined
-  private _stroke:string|undefined
+  private _stroke:Pen|undefined
   private _lw:number|undefined
   private _lc:CanvasLineCap|undefined
   private _ta:CanvasTextAlign|undefined
@@ -76,7 +89,7 @@ export class Paint {
   private _sp=0
   private _sFont:(string|undefined)[]=[]
   private _sFill:(Pen|undefined)[]=[]
-  private _sStroke:(string|undefined)[]=[]
+  private _sStroke:(Pen|undefined)[]=[]
   private _sLw:(number|undefined)[]=[]
   private _sLc:(CanvasLineCap|undefined)[]=[]
   private _sTa:(CanvasTextAlign|undefined)[]=[]
@@ -128,7 +141,7 @@ export class Paint {
     this.ctx.fillStyle=color
     this._fill=color
   }
-  setStroke(color:string) {
+  setStroke(color:Pen) {
     if (this._stroke===color) return
     this.ctx.strokeStyle=color
     this._stroke=color
@@ -163,6 +176,100 @@ export class Paint {
     c.beginPath(); c.roundRect(x,y,w,h,radius)
     this.setFill(color); c.fill()
     if (stroke) { this.setStroke(stroke); this.setLineWidth(.8); c.stroke() }
+  }
+  // True iOS 26 Liquid Glass: samples the live backdrop behind the rounded
+  // surface into a pooled half-res scratch buffer, blurs with saturation
+  // boost, layers translucent tinted glass + top specular sheen + diagonal rim.
+  glass(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation=1) {
+    if (!brush.can_box(fixed(w),fixed(h))) return
+    const c=this.ctx,radius=Math.min(brush.clamp_radius(fixed(r))/1000,w/2,h/2)
+    let sampled: {canvas:HTMLCanvasElement,gw:number,gh:number,dx:number,dy:number,dw:number,dh:number}|undefined
+    const realCanvas=typeof HTMLCanvasElement!=='undefined' && this.canvas instanceof HTMLCanvasElement &&
+      this.canvas.width>0 && this.canvas.height>0 && typeof c.drawImage==='function'
+    if (realCanvas) {
+      const t=typeof c.getTransform==='function'?c.getTransform():{a:this.m.px/this.m.width,b:0,c:0,d:this.m.py/this.m.height,e:0,f:0}
+      if (t.a>0 && t.d>0 && t.b===0 && t.c===0) {
+        const bleedX=18*t.a,bleedY=18*t.d
+        const sx=Math.max(0,Math.floor(t.a*x+t.e-bleedX))
+        const sy=Math.max(0,Math.floor(t.d*y+t.f-bleedY))
+        const sx2=Math.min(this.canvas.width,Math.ceil(t.a*(x+w)+t.e+bleedX))
+        const sy2=Math.min(this.canvas.height,Math.ceil(t.d*(y+h)+t.f+bleedY))
+        const sw=sx2-sx,sh=sy2-sy
+        if (sw>0 && sh>0) {
+          const gw=Math.max(1,Math.round(sw*.5)),gh=Math.max(1,Math.round(sh*.5))
+          const buf=scratchSurface(gw,gh)
+          if (buf) {
+            buf.ctx.filter='none'
+            buf.ctx.clearRect(0,0,gw,gh)
+            buf.ctx.drawImage(this.canvas,sx,sy,sw,sh,0,0,gw,gh)
+            sampled={canvas:buf.canvas,gw,gh,dx:(sx-t.e)/t.a,dy:(sy-t.f)/t.d,dw:sw/t.a,dh:sh/t.d}
+          }
+        }
+      }
+    }
+    if (elevation>0) {
+      this.save()
+      const high=elevation>=1.5
+      c.shadowBlur=(high?42:18*elevation)*this.m.scale
+      c.shadowOffsetY=(high?18:7*elevation)*this.m.scale
+      c.shadowColor=dark?(high?'rgba(0,0,0,0.44)':'rgba(0,0,0,0.28)'):(high?'rgba(0,0,0,0.16)':'rgba(0,0,0,0.10)')
+      c.beginPath(); c.roundRect(x,y,w,h,radius)
+      this.setFill(dark?'rgba(24,24,28,0.24)':'rgba(255,255,255,0.34)')
+      c.fill()
+      this.restore()
+    }
+    if (sampled) {
+      this.save()
+      c.beginPath(); c.roundRect(x,y,w,h,radius); c.clip()
+      c.filter=dark?'blur(14px) saturate(185%) brightness(1.06)':'blur(14px) saturate(165%) brightness(1.04)'
+      c.drawImage(sampled.canvas,0,0,sampled.gw,sampled.gh,sampled.dx,sampled.dy,sampled.dw,sampled.dh)
+      c.filter='none'
+      this.restore()
+    }
+    const fillGrad=c.createLinearGradient?.(x,y,x+w*.18,y+h)
+    if (fillGrad) {
+      if (dark) {
+        fillGrad.addColorStop(0,'rgba(44,44,48,0.62)')
+        fillGrad.addColorStop(.5,'rgba(34,34,38,0.58)')
+        fillGrad.addColorStop(1,'rgba(26,26,30,0.56)')
+      } else {
+        fillGrad.addColorStop(0,'rgba(255,255,255,0.72)')
+        fillGrad.addColorStop(.5,'rgba(250,250,253,0.68)')
+        fillGrad.addColorStop(1,'rgba(244,244,248,0.64)')
+      }
+    }
+    c.beginPath(); c.roundRect(x,y,w,h,radius)
+    this.setFill(fillGrad||(dark?'rgba(34,34,38,0.60)':'rgba(250,250,253,0.68)'))
+    c.fill()
+    const sheen=c.createLinearGradient?.(x,y,x,y+Math.min(h,h*.42))
+    if (sheen) {
+      sheen.addColorStop(0,dark?'rgba(255,255,255,0.09)':'rgba(255,255,255,0.42)')
+      sheen.addColorStop(1,'rgba(255,255,255,0)')
+      c.beginPath(); c.roundRect(x,y,w,h,radius)
+      this.setFill(sheen)
+      c.fill()
+    }
+    if (!dark) {
+      c.beginPath(); c.roundRect(x,y,w,h,radius)
+      this.setStroke('rgba(0,0,0,0.08)'); this.setLineWidth(.6); c.stroke()
+    }
+    const rim=c.createLinearGradient?.(x,y,x+w,y+h)
+    if (rim) {
+      if (dark) {
+        rim.addColorStop(0,'rgba(255,255,255,0.36)')
+        rim.addColorStop(.45,'rgba(255,255,255,0.08)')
+        rim.addColorStop(1,'rgba(255,255,255,0.20)')
+      } else {
+        rim.addColorStop(0,'rgba(255,255,255,0.92)')
+        rim.addColorStop(.48,'rgba(255,255,255,0.38)')
+        rim.addColorStop(1,'rgba(0,0,0,0.08)')
+      }
+    }
+    if (w>1 && h>1) {
+      c.beginPath(); c.roundRect(x+.5,y+.5,w-1,h-1,Math.max(0,radius-.5))
+      this.setStroke(rim||(dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)'))
+      this.setLineWidth(1); c.stroke()
+    }
   }
   line(x:number,y:number,x2:number,y2:number,color:string,stroke=1) {
     const c=this.ctx

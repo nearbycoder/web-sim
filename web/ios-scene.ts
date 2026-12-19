@@ -8,6 +8,41 @@ import {fixed,points} from './ios-oil'
 import {canvas,oilValue} from './ios-draw'
 import {type Frame,project} from './ios-handles'
 
+export class Spring {
+  value:number
+  target:number
+  velocity=0
+  active=false
+  constructor(initial=1,public stiffness=420,public damping=34,public precision=0.001) {
+    this.value=this.target=initial
+  }
+  snap(v:number) { this.value=this.target=v; this.velocity=0; this.active=false }
+  to(target:number,instant=false,from?:number,stiffness?:number,damping?:number) {
+    if(stiffness!==undefined)this.stiffness=stiffness
+    if(damping!==undefined)this.damping=damping
+    if(instant){this.snap(target);return}
+    if(from!==undefined){this.value=from;this.velocity=0}
+    this.target=target
+    this.active=Math.abs(this.value-target)>=this.precision||Math.abs(this.velocity)>=this.precision*10
+    if(!this.active){this.value=target;this.velocity=0}
+  }
+  step(dtSeconds:number):number {
+    if(!this.active)return this.value
+    let rem=Math.min(Math.max(dtSeconds,0),0.05)
+    while(rem>0){
+      const h=rem>0.004?0.004:rem
+      const force=-this.stiffness*(this.value-this.target)-this.damping*this.velocity
+      this.velocity+=force*h
+      this.value+=this.velocity*h
+      rem-=h
+    }
+    if(Math.abs(this.value-this.target)<this.precision&&Math.abs(this.velocity)<this.precision*10){
+      this.value=this.target;this.velocity=0;this.active=false
+    }
+    return this.value
+  }
+}
+
 export type TextRun={text:string,strong?:boolean,emphasis?:boolean,code?:boolean,link?:string,strike?:boolean,font?:{family:string,size:number},color?:string}
 export type Element={
   kind:string,glass?:boolean,text?:string,thumbnail?:string,strikethrough?:boolean,attributed?:boolean,runs?:TextRun[],system?:string,name?:string,accessibility?:string,identifier?:string,
@@ -16,8 +51,8 @@ export type Element={
   bounds?:{x:number,y:number,width:number,height:number},align?:'left'|'center'|'right',background?:string,radius?:number
 }
 export type Scene={canGoBack?:boolean,menu?:Element[],alert?:{kind:string,title:string,message?:string,elements:Element[]},tree:{type:string,direct?:boolean,parent?:number,axis?:number,sheet?:number,detents?:string[],dismissDisabled?:boolean,column?:string,columnWidth?:number,refreshable?:boolean,refreshID?:number,owner?:number,framework?:string,leading?:string,background?:string,collection?:string,elements:Element[]}[],colors:string[]}
-export type SceneArgs={paint:Paint,scene:Scene,layout?:Map<object|number,unknown>,images:Record<string,string>,scroll:number,scrolls?:IOSScroll,left?:number,panelWidth?:number,sheetOffset?:number,dark:boolean,pressed?:string,
-  repaint:()=>void,activate:(id:number)=>void,focus?:(field:Element)=>void,focused?:number,query?:string,
+export type SceneArgs={paint:Paint,scene:Scene,layout?:Map<object|number,unknown>,images:Record<string,string>,scroll:number,scrolls?:IOSScroll,left?:number,panelWidth?:number,sheetOffset?:number,sheetProgress?:number,alertProgress?:number,dark:boolean,pressed?:string,
+  repaint:()=>void,animate?:()=>void,activate:(id:number)=>void,focus?:(field:Element)=>void,focused?:number,query?:string,
   refreshArea?:(id:number,left:number,top:number,width:number,bottom:number)=>void,
   row?:(node:Element)=>void,swipe?:{id:number,offset:number},back?:()=>void}
 export const iconFor=(n:Element):string|undefined=>oilValue(canvas.icon_for,n)
