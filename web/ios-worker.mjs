@@ -153,6 +153,18 @@ function messageMeta(data) {
   return {internal,kind,fieldKey,id:Number.isSafeInteger(data?.id)&&data.id>=0?data.id:0,submit:!!data?.submit}
 }
 async function handle(data,ticket,meta,seq) {
+  if(data?.type==='scrollGeometry') {
+    if(!runtime||!data.geometry)return
+    start=clock()
+    try {
+      const hasGeo=runtime.modifiers?.some(m=>m.name==='scrollGeometry'||m.name==='scrollPhase')
+      if(!hasGeo)return
+      runtime.updateScrollGeometry(data.geometry)
+      publish('scroll',false);armDelays()
+      if(state)await state.flush()
+    } catch {}
+    return
+  }
   start=clock();active=data
   try {
     let step

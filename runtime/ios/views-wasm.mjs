@@ -174,7 +174,11 @@ export const views=makeViews({
 
   // Gestures, scroll containers, overlays and toolbars.
   measure_now:i=>{guest.noteBodyDynamic?.();return guest.measureGeometry(refs[i])},
-  record_update:(i,j)=>{guest.noteBodyDynamic?.();return guest.recordChange(refs[i],refs[j])},
+  record_update:(i,j)=>{
+    if(refs[j]?.scrollGeometry)guest.noteBodyTracked?.()
+    else guest.noteBodyDynamic?.()
+    return guest.recordChange(refs[i],refs[j])
+  },
   transform_geometry:(transform,proxy,value,capture)=>{
     const previous=guest.measuringWidth
     guest.measuringWidth=context.width
@@ -198,6 +202,49 @@ export const views=makeViews({
   },
 
   // Primitive view records, text interpolation, frames, fonts and colors.
+  progress_value:(opt,totalPtr,meta)=>{
+    const size=meta?guest.sizeOf(meta):8
+    const readNum=p=>size===4?guest.view(p,4).getFloat32(0,true):guest.view(p,8).getFloat64(0,true)
+    const hasValue=opt&&(guest.byte(opt+size)&1)===0
+    if(hasValue) {
+      const value=readNum(opt)
+      const total=totalPtr?readNum(totalPtr):1
+      return guest.element('progress',{
+        value:Number.isFinite(value)?value:0,
+        total:Number.isFinite(total)&&total>0?total:1,
+      })
+    }
+    return guest.element('progress',{})
+  },
+  scroll_geometry:kind=>{
+    guest.noteBodyTracked?.()
+    const {width=393,height=852,top=59,bottom=34,left=0,right=0}=guest.options.display||{}
+    const containerW=guest.scrollMetrics?.containerWidth??(guest.building?.proposedWidth??(width-left-right))
+    const containerH=guest.scrollMetrics?.containerHeight??Math.max(1,height-top-bottom)
+    const contentW=guest.scrollMetrics?.contentWidth??containerW
+    const contentH=guest.scrollMetrics?.contentHeight??containerH
+    const bottomAnchored=guest.page?.anchor==='bottom'
+    const defaultY=bottomAnchored?Math.max(0,contentH-containerH):0
+    const offsetX=guest.scrollMetrics?.offsetX??0
+    const offsetY=guest.scrollMetrics?.offsetY??defaultY
+    const insets=guest.scrollMetrics?.insets??[top,left,bottom,right]
+    if(kind===0){guest.double(0,offsetX);guest.double(1,offsetY)}
+    else if(kind===1){guest.double(0,contentW);guest.double(1,contentH)}
+    else if(kind===2){guest.double(0,containerW);guest.double(1,containerH)}
+    else if(kind===3){guest.double(0,offsetX);guest.double(1,offsetY);guest.double(2,containerW);guest.double(3,containerH)}
+    else if(kind===4){for(let i=0;i<4;i++)guest.double(i,insets[i]??0)}
+  },
+  view_opacity:selfRef=>{
+    const alpha=guest.double(0)
+    const refObj=selfRef?guest.objects.get(selfRef)?.value:null
+    const node=(refObj&&typeof refObj==='object'&&'kind' in refObj)?refObj:guest.page?.elements?.at(-1)
+    if(node&&typeof node==='object') {
+      if(Number.isFinite(alpha)) {
+        node.opacity=alpha
+        if(alpha<=0.001)node.hidden=true
+      }
+    }
+  },
   float_ref:i=>pin(floatArg(i)),
   report_font:i=>guest.options.style?.('font',refs[i]),
   format_value:(p,wide)=>pin(String(wide?guest.view(p,8).getFloat64(0,true):BigInt.asIntN(64,guest.word(p)))),
@@ -384,9 +431,11 @@ function opFlags(op) {
   let opaque = false, tracked = false, mutates = false
   if (op === 299) {
     opaque = true
+  } else if (op >= 338 && op <= 344) {
+    tracked = true
   } else if (op >= 512 && op < 768) {
     const f = op - 512
-    if (f === 8 || f === 9 || f === 11 || f === 13 || f === 16 || f === 20 || f === 21 || f === 22 || f === 27) {
+    if (f === 8 || f === 9 || f === 11 || f === 13 || f === 16 || f === 20 || f === 21 || f === 22 || f === 27 || f === 70 || f === 71) {
       tracked = true
     } else if ((f >= 10 && f <= 17) || (f >= 23 && f <= 26) || f === 68) {
       opaque = true

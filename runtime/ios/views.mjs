@@ -10,6 +10,8 @@ export class Views extends Pickers {
     super(uc,bytes,options)
     this.colors=[]
     this.actions=new Map()
+    this.scrollMetrics=null
+    this.scrollPhase=0
   }
   element(kind,props={}) {
     const node={kind,...props}
@@ -68,6 +70,41 @@ export class Views extends Pickers {
     if(!Number.isSafeInteger(id)||id<0)return
     this.bumpMutation()
     if(viewCall(this,views.pull_refresh,id,this.alert||this.activePicker||this.menu))this.advance()
+  }
+  updateScrollGeometry(metrics={}) {
+    const phases={idle:0,tracking:1,interacting:2,decelerating:3,animating:4}
+    const {phase,...rest}=metrics
+    this.scrollMetrics={...(this.scrollMetrics||{}),...rest}
+    this._scrollGen=(this._scrollGen|0)+1
+    this.begin()
+    this.bumpMutation()
+    if(phase!==undefined) {
+      const next=typeof phase==='string'?(phases[phase]??0):(phase&255)
+      const prev=this.scrollPhase??0
+      if(next!==prev) {
+        this.scrollPhase=next
+        for(const m of this.modifiers.filter(m=>m.name==='scrollPhase'&&m.action)) {
+          this.call(m.action,{0:prev,1:next,20:m.context||0,21:0})
+        }
+      }
+    }
+    const geoMods=this.modifiers.filter(m=>m.name==='scrollGeometry'&&m.transform&&m.action&&m.type)
+    if(geoMods.length) {
+      const proxy=this.alloc(64)
+      for(const m of geoMods) {
+        const size=m.size||this.sizeOf(m.type)
+        if(!size||size>65536)continue
+        const nextVal=this.alloc(Math.max(8,size))
+        this.call(m.transform,{0:proxy,8:nextVal,20:m.context||0,21:0})
+        const prevVal=m.lastValue||nextVal
+        const prevBytes=this.read(prevVal,size),nextBytes=this.read(nextVal,size)
+        let same=prevVal!==nextVal&&prevBytes.length===nextBytes.length
+        if(same)for(let i=0;i<size;i++)if(prevBytes[i]!==nextBytes[i]){same=false;break}
+        m.lastValue=nextVal
+        if(!same)this.call(m.action,{0:prevVal,1:nextVal,20:m.write||0,21:0})
+      }
+    }
+    return this.advance()
   }
   openMenu(action) {
     this.bumpMutation()

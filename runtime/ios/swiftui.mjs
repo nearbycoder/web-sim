@@ -25,6 +25,14 @@ function cloneElement(node, origStart, origEnd, baseAction, map) {
   if (node.trailing) out.trailing = node.trailing.map(c => cloneElement(c, origStart, origEnd, baseAction, map))
   return out
 }
+function hasProgressNode(nodes) {
+  if (!nodes) return false
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]
+    if (n.kind === 'progress' || hasProgressNode(n.children)) return true
+  }
+  return false
+}
 function snapshotChild(c) {
   const out = {}
   for (const k of ['meta','body','value','type','parent','route','column','columnWidth','proposedWidth',
@@ -43,6 +51,7 @@ export class SwiftUI extends Sheets {
   #obsGen = new Map()
   #envFieldsByValue = new Map()
   _mutationGen = 0
+  _scrollGen = 0
   #bodyFlags = null
   #lastRecordedSubtree = null
   #zeroOutput = 0
@@ -125,7 +134,7 @@ export class SwiftUI extends Sheets {
     if (this.environment.size) {
       for (const [k, v] of this.environment) env += ',' + k + '=' + v
     }
-    return `${d.width||393},${d.height||852},${d.top||59},${d.bottom||34},${d.left||0},${d.right||0}|${+!!o.background}|${+!!o.tablet}|${+!!o.reduceMotion}|${o.fontScale||1}|${o.locale||''}|${this.sheets.length}|${this.movingPicker?1:0}${env}`
+    return `${d.width||393},${d.height||852},${d.top||59},${d.bottom||34},${d.left||0},${d.right||0}|${+!!o.background}|${+!!o.tablet}|${+!!o.reduceMotion}|${o.fontScale||1}|${o.locale||''}|${this.sheets.length}|${this.movingPicker?1:0}|${this._scrollGen|0}${env}`
   }
   #replayMemo(entry, view, page) {
     if (entry.observed.length) view.observed = new Set(entry.observed)
@@ -364,6 +373,7 @@ export class SwiftUI extends Sheets {
         }
       }
       const observed = view.observed ? [...view.observed] : []
+      if (hasProgressNode(elements)) return output
       const hasAppearLayout = this.appearanceLayouts.has(view.meta)
       const isPure = !flags.dynamic && observed.length === 0 && actions.length === 0 && modifiers.length === 0 &&
         !view.changes?.size && !view.pendingChanges?.length && !view.appeared && !view.disappear &&
