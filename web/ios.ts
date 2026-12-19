@@ -11,6 +11,8 @@ import {fixed,points} from './ios-oil'
 import { IOSGestures,FLING_MIN_VELOCITY,stepDeceleration,type Menu } from './ios-gestures'
 import { iosMenu,iosPull } from './ios-menu'
 import { iosSheet } from './ios-modal'
+import { IOSAudioHost, type AudioCommand } from './ios-audio'
+import { IOSWebViewHost, type WebViewDescriptor } from './ios-webview'
 import type { Device,Display,Launch,Session } from './types'
 
 const utf8=new TextEncoder()
@@ -53,8 +55,9 @@ type Report={entry:string,guest:string,translatedInstructions:number,blocks:numb
 type LocalNotice={type:'notification',id:number,epoch:number,title:string,body:string,data?:Record<string,unknown>,
   badge?:number,identifier:string,reply:boolean}|{type:'cancelNotification',id:number,epoch:number,identifiers?:string[]}
 type Message=WebRequest|LocalNotice|{type:'permission',permission:string,epoch?:number,token?:number}|
+  {type:'audio',command:AudioCommand}|{type:'webViewEval',evals:{evalId:number,webViewId:number,script:string}[]}|
   {type:'events',events:{kind:string}[]}|{type:'error',reason?:string,category?:string,events?:{kind:string}[],recoverable?:boolean}|
-  (Scene & {type:'frame',picker?:Picker,diagnostics:Report,events:{kind:string}[]})
+  (Scene & {type:'frame',picker?:Picker,webViews?:WebViewDescriptor[],diagnostics:Report,events:{kind:string}[]})
 
 export function ios(launch:Launch):Session {
   const {app}=launch,canvas=document.createElement('canvas')
@@ -65,6 +68,7 @@ export function ios(launch:Launch):Session {
   let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone='',issue='',images:Record<string,string>={}
   let hardware:(StatusHardware & {reduceMotion?:boolean})|undefined,permissions:Record<string,string>=launch.permissions??{}
   let browser:HTMLDialogElement|undefined,picker:HTMLDialogElement|undefined,focus:Element|undefined
+  let audioHost:IOSAudioHost|undefined,webViewHost:IOSWebViewHost|undefined,lastWebViews:WebViewDescriptor[]=[]
   let lastAria:string|undefined,lastReport='',resetCanvas:(()=>void)|undefined
   const menuSpring=new Spring(1,520,32),sheetSpring=new Spring(1,380,36)
   const alertSpring=new Spring(1,540,34),navSpring=new Spring(1,360,38)
@@ -436,7 +440,8 @@ export function ios(launch:Launch):Session {
   }
   function stop(){
     clearInterval(clock);clearTimeout(waiting);clearTimeout(inputTimer);clearTimeout(spinnerTimer);clearTimeout(scrollGeoTimer);cancelAnimationFrame(anim)
-    spinnerTimer=scrollGeoTimer=0;gesture.cancel();worker.terminate();input.value=area.value='';closePrompts()
+    spinnerTimer=scrollGeoTimer=0;gesture.cancel();void audioHost?.dispose();audioHost=undefined;webViewHost?.dispose();webViewHost=undefined;lastWebViews=[]
+    worker.terminate();input.value=area.value='';closePrompts()
   }
   function failed(reason:string){if(ui.session_fail()){stop();launch.error(reason.slice(0,200))}}
   function post(msg:object,transfer:Transferable[]=[]) {
@@ -458,6 +463,15 @@ export function ios(launch:Launch):Session {
   }
   worker.onerror=e=>failed(e.message||ui.session_message('worker'))
   worker.onmessage=({data}:MessageEvent<Message>)=>{
+    if(data.type==='audio') {
+      audioHost??=new IOSAudioHost({onEnded:(id,success)=>worker.postMessage({type:'audioEnded',id,success})})
+      void audioHost.handle(data.command)
+      return
+    }
+    if(data.type==='webViewEval') {
+      for(const item of data.evals)webViewHost?.evaluateJavaScript(item.webViewId,item.evalId,item.script)
+      return
+    }
     const supplied='epoch' in data?data.epoch:undefined
     const route=ui.worker_route(data.type,supplied!==undefined,supplied??0,'id' in data?data.id??0:0)
     if(!route)return
@@ -550,6 +564,15 @@ export function ios(launch:Launch):Session {
     }
     scene=data;layout.clear()
     scrolls.update(scene,display);gesture.frame(scene,previous);restoreFocus(scene)
+    lastWebViews=data.webViews||[]
+    if(lastWebViews.length||webViewHost) {
+      webViewHost??=new IOSWebViewHost({
+        mount:launch.mount,
+        onScriptMessage:(webViewId,handler,body)=>worker.postMessage({type:'webViewMessage',webViewId,handler,body}),
+        onEvalResult:(evalId,value,error)=>worker.postMessage({type:'webViewEvalResult',evalId,value,error}),
+      })
+      webViewHost.sync(lastWebViews,display)
+    }
     details=data.diagnostics
     if(step&3)launch.log('ios.frame',details)
     launch.source();report();draw()
@@ -584,20 +607,21 @@ export function ios(launch:Launch):Session {
     back,home:()=>launch.home(),wheel:k=>gesture.wheel(ui.wheel_step(k)),
   }
   return {
-    capture,framebuffer:capture,options:()=>card,restart:()=>reset(),cancel:clear,sound(){},
+    capture,framebuffer:capture,options:()=>card,restart:()=>reset(),cancel:clear,sound(on?:boolean){audioHost?.setMuted(on===false)},
     inspect:()=>({...ink?.inspect()||{text:[],controls:[]},description:ui.session_message('desc'),execution:details,issue:issue||undefined}),
     dispose(){if(ui.session_dispose()){stop();canvas.remove();input.remove();area.remove()}},
     resize(_device:Device,next:Display) {
       const mode=geometry(next);display=next
       if(!mode)return
-      resetTransitions();layout.clear();if(scene)scrolls.update(scene,next);clear();draw()
+      resetTransitions();layout.clear();if(scene)scrolls.update(scene,next);if(webViewHost)webViewHost.sync(lastWebViews,next);clear();draw()
       if(mode===2)post({type:'resize',display})
     },
-    touch(action,p){gesture.touch(action,{x:points(ui.touch_x(fixed(p.x),action==='down',!!gesture.menu)),y:points(ui.touch_y(fixed(p.y)))})},
+    touch(action,p){if(action==='down')void audioHost?.unlock();gesture.touch(action,{x:points(ui.touch_x(fixed(p.x),action==='down',!!gesture.menu)),y:points(ui.touch_y(fixed(p.y)))})},
     scroll:(dy,_dx,at)=>{if(at)ui.touch_x(fixed(at.x),true,!!gesture.menu);gesture.wheel(dy)},
     text(value){if(!focus)throw new Error(ui.session_message('tap'));fieldEl.value=value;sendInput(true);repaint()},
     key(key,up){keyActions[ui.bridge_key(key,up,!!gesture.menu,scene?.canGoBack)]?.(key)},
     event(type,value) {
+      if(type==='biometrics'&&value){try{const parsed=JSON.parse(value);worker.postMessage({type:'biometrics',matched:!!parsed.matched})}catch{}return}
       const next=type==='configuration'&&value?JSON.parse(value):undefined
       const route=ui.session_event(type,!!next,next?.dark!=null,next?.dark)
       if(route==='pause'){gesture.cancel();return}

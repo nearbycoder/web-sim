@@ -1,10 +1,19 @@
 import makeUI from '../wasm/foundation-ui.mjs'
+import { animationHostNames } from './animation.mjs'
+import { spriteKitHostNames } from './spritekit.mjs'
+import { audioHostNames } from './audio.mjs'
+import { locationHostNames } from './location.mjs'
+import { storeKitHostNames } from './storekit.mjs'
+import { webViewHostNames } from './webview.mjs'
+import { combineHostNames } from './combine.mjs'
+import { swiftDataHostNames } from './swiftdata.mjs'
 
 export const uiClasses=makeUI()
 
 const extraViewClasses=new Set([
   'UISwitch','UISlider','UISegmentedControl','UIActivityIndicatorView','UIProgressView',
   'UITableView','UITableViewCell','UINavigationBar','UITabBar','UIWindow',
+  'SKView','WKWebView',
 ])
 const extraHostedReceivers=new Set([
   ...extraViewClasses,
@@ -12,6 +21,8 @@ const extraHostedReceivers=new Set([
   'UINavigationItem','UITabBarItem','UIScreen','NSIndexPath','NSArray','NSMutableArray',
   'CAGradientLayer','CAShapeLayer','CATextLayer',
   'UIImpactFeedbackGenerator','UINotificationFeedbackGenerator','UISelectionFeedbackGenerator','UIFeedbackGenerator',
+  ...animationHostNames,...spriteKitHostNames,...audioHostNames,...locationHostNames,
+  ...storeKitHostNames,...webViewHostNames,...combineHostNames,...swiftDataHostNames,
 ])
 
 // UIKit keeps the registered classes and layout objects in the same graph

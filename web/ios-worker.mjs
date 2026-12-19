@@ -1,5 +1,9 @@
 import { GuestCookies } from '../runtime/guest-cookies.mjs'
 import { Views } from '../runtime/ios/views.mjs'
+import { finishPlayback } from '../runtime/ios/audio.mjs'
+import { deliverBiometricsResult } from '../runtime/ios/storekit.mjs'
+import { setSimulatedLocation } from '../runtime/ios/location.mjs'
+import { deliverEvalResult, deliverWebViewMessage, drainWebViewEvals, emitWebViewNodes } from '../runtime/ios/webview.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
 import { loadUnicorn } from '../runtime/ios/unicorn.mjs'
 import { network as protocol } from '../runtime/http-protocol.mjs'
@@ -79,8 +83,12 @@ function publish(phase,background) {
   const diagnostics={...runtime.stats(),oil:{...runtime.oil.operations},ms:Math.round((clock()-start)*10)/10,
     startupMs:elapsed,phase,views:[...new Set(runtime.tree.map(v=>v.type))],
     windows:runtime.windows.map(windowName),guest:runtime.app?.type,services:runtime.objcCalls.size}
+  const webViews=emitWebViewNodes(runtime)
   postMessage({type:'frame',tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
-    canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,events:events()})
+    canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,
+    ...(webViews.length?{webViews}:{}),events:events()})
+  const evals=drainWebViewEvals(runtime)
+  if(evals.length)postMessage({type:'webViewEval',evals})
   policy.frame_sent()
 }
 function armDelays() {
@@ -121,7 +129,8 @@ async function install() {
   const cookieStore=new GuestCookies(storage.cookies),epoch=policy.launch_id()
   transport=createTransport({profile:settings.profile,app:settings.app,store,cookieStore,
     log:(kind,details)=>{if(policy.current(epoch))emit({kind,...details})}})
-  runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,webSocket:transport.webSocket,authenticate,permission,
+  runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,webSocket:transport.webSocket,
+    audio:command=>postMessage({type:'audio',command}),authenticate,permission,
     post:postNotification,cancelNotification,openURL,timeout:9000})
   state=new IOSState(runtime,store,emit,policy);runtime.launch(settings.bundle)
 }
@@ -153,6 +162,26 @@ function messageMeta(data) {
   return {internal,kind,fieldKey,id:Number.isSafeInteger(data?.id)&&data.id>=0?data.id:0,submit:!!data?.submit}
 }
 async function handle(data,ticket,meta,seq) {
+  if(data?.type==='audioEnded') {
+    if(runtime&&data.id!=null){try{finishPlayback(runtime,data.id,data.success!==false);publish('audio',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='webViewMessage') {
+    if(runtime){try{deliverWebViewMessage(runtime,data.webViewId,data.handler,data.body);publish('webview',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='webViewEvalResult') {
+    if(runtime){try{deliverEvalResult(runtime,data.evalId,data.value,data.error);publish('webview',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='biometrics') {
+    if(runtime){try{deliverBiometricsResult(runtime,!!data.matched);publish('biometrics',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='location') {
+    if(runtime&&data.location){try{setSimulatedLocation(runtime,data.location);publish('location',false);armDelays()}catch{}}
+    return
+  }
   if(data?.type==='scrollGeometry') {
     if(!runtime||!data.geometry)return
     start=clock()

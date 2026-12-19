@@ -39,10 +39,11 @@ export class VelocityTracker {
   }
   velocity(t=this.now()):{vx:number,vy:number} {
     this.prune(t)
-    const n=this.samples.length
-    if(n<2)return {vx:0,vy:0}
-    const first=this.samples[0],last=this.samples[n-1]
-    if(t-last.t>this.windowMs)return {vx:0,vy:0}
+    let end=this.samples.length-1
+    while(end>0&&this.samples[end].x===this.samples[end-1].x&&this.samples[end].y===this.samples[end-1].y)end--
+    if(end<1)return {vx:0,vy:0}
+    const first=this.samples[0],last=this.samples[end]
+    if(t-last.t>Math.min(this.windowMs,40))return {vx:0,vy:0}
     const dtMs=last.t-first.t
     if(dtMs<4)return {vx:0,vy:0}
     const dt=dtMs/1000

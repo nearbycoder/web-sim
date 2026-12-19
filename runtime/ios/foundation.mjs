@@ -15,6 +15,14 @@ import { BundleResources,decodedResource } from './resources.mjs'
 import { graphicsMessage,traits } from './graphics.mjs'
 import { recordScope } from './oil.mjs'
 import { hex } from './image.mjs'
+import { animationImport, animationMessage, isAnimationClass, stepDisplayLinks } from './animation.mjs'
+import { isSpriteKitClass, spriteKitImport, spriteKitMessage } from './spritekit.mjs'
+import { audioImport, audioMessage, cleanupAudio, isAudioClass } from './audio.mjs'
+import { isLocationClass, locationImport, locationMessage } from './location.mjs'
+import { isStoreKitClass, storeKitImport, storeKitMessage } from './storekit.mjs'
+import { isWebViewClass, webViewImport, webViewMessage } from './webview.mjs'
+import { combineImport, combineMessage, isCombineClass, resumeCombineWaiter } from './combine.mjs'
+import { isSwiftDataClass, swiftDataImport, swiftDataMessage } from './swiftdata.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const unicode={Uppercase:/^\p{Uppercase}/u,L:/^\p{L}/u,N:/^\p{N}/u}
 const strBuf = new Uint8Array(16)
@@ -1649,7 +1657,7 @@ export class Foundation extends Clipboard {
     if(this.options.objc)this.options.objc(key,this)
     this.objcCalls.add(key)
     if(!obj){this.ret(0n,0n);return}
-    if((selector==='lock'||selector==='unlock'||selector==='release'||selector==='dealloc')&&name!=='UIPasteboard')return
+    if((selector==='lock'||selector==='unlock'||selector==='release'||selector==='dealloc')&&name!=='UIPasteboard'&&name!=='AnyCancellable')return
     if(name==='NSJSONSerialization') {
       if(selector==='dataWithJSONObject:options:error:') {
         this.ret(this.object('NSData',encoder.encode(JSON.stringify(this.objects.get(this.x(2))?.value))))
@@ -1680,6 +1688,14 @@ export class Foundation extends Clipboard {
     if(timerMessage(this,obj,name,selector))return
     if(fileManagerMessage(this,obj,name,selector))return
     if(audioSessionMessage(this,obj,name,selector))return
+    if((isAnimationClass(name)||name==='CALayer')&&animationMessage(this,obj,selector))return
+    if(isSpriteKitClass(name)&&spriteKitMessage(this,obj,selector))return
+    if(isAudioClass(name)&&audioMessage(this,obj,selector))return
+    if(isLocationClass(name)&&locationMessage(this,obj,selector))return
+    if(isStoreKitClass(name)&&storeKitMessage(this,obj,selector))return
+    if(isWebViewClass(name)&&webViewMessage(this,obj,selector))return
+    if(isCombineClass(name)&&combineMessage(this,obj,selector))return
+    if(isSwiftDataClass(name)&&swiftDataMessage(this,obj,selector))return
     if(!this.foundation.run('objc_message',obj,name,selector))throw new Error('Unsupported Objective-C message '+key)
   }
   resume(waiter,registers={}) {
@@ -1695,6 +1711,15 @@ export class Foundation extends Clipboard {
       this.workQueue.push(()=>fireTimerNow(this,timer,true))
       return true
     }
+    if(waiter.kind==='displaylink') {
+      const idx=this.waiters.indexOf(waiter)
+      if(idx>=0)this.waiters.splice(idx,1)
+      stepDisplayLinks(this,(waiter.until??performance.now())/1000)
+      return true
+    }
+    if(waiter.kind==='combine_debounce'||waiter.kind==='combine_timer') {
+      return resumeCombineWaiter(this,waiter)
+    }
     return this.foundation.run('resume_dispatch',waiter)
   }
   permissionResult(permission,granted) {
@@ -1707,6 +1732,7 @@ export class Foundation extends Clipboard {
   }
   close() {
     closeWebSockets(this)
+    cleanupAudio(this)
     if(this._timers) {
       for(const timer of [...this._timers])invalidateTimer(this,timer)
       this._timers.clear()
@@ -1746,6 +1772,10 @@ export class Foundation extends Clipboard {
     this.foundation.run('mark_dirty',this.foundation.run('observed_owner'))
   }
   dispatch(name) {
-    if(!this.foundation.dispatch(name))return super.dispatch(name)
+    if(this.foundation.dispatch(name))return
+    if(animationImport(this,name)||spriteKitImport(this,name)||audioImport(this,name)||
+      locationImport(this,name)||storeKitImport(this,name)||webViewImport(this,name)||
+      combineImport(this,name)||swiftDataImport(this,name))return
+    return super.dispatch(name)
   }
 }
