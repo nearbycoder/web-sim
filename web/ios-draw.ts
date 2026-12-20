@@ -1,7 +1,7 @@
 import makeDraw from '../runtime/wasm/iosdraw.mjs'
 import {oilRefs} from '../runtime/oil-refs.mjs'
 import {fixed,points} from './ios-oil'
-import type {Paint,Rect} from './paint'
+import type {GlassOptions,Paint,Rect} from './paint'
 import {titleWords,type Frame} from './ios-handles'
 import {loadPicture} from './launcher'
 import {drawText,measureText,textRevision,type Span} from './ios-text'
@@ -223,8 +223,34 @@ export const canvas=makeDraw({
   },
   glass(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation:number){
     const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=points(r),el=points(elevation)
-    if(pen.glass)pen.glass(lx,ly,lw,lh,lr,dark,el)
-    else pen.box(lx,ly,lw,lh,lr,dark?'rgba(34,34,38,0.62)':'rgba(250,250,253,0.72)',dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)')
+    if(typeof pen.glass==='function')pen.glass(lx,ly,lw,lh,lr,dark,el)
+    else pen.box?.(lx,ly,lw,lh,lr,dark?'rgba(34,34,38,0.62)':'rgba(250,250,253,0.72)',dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)')
+  },
+  glass_styled(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation:number,style:string,tint:string,pressed:boolean){
+    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=points(r),el=points(elevation)
+    if(style==='identity')return
+    const opts:GlassOptions={
+      style:style==='clear'?'clear':'regular',
+      tint:tint||undefined,
+      interactive:pressed||undefined,
+      pressed:pressed||undefined,
+    }
+    if(typeof pen.glass==='function')pen.glass(lx,ly,lw,lh,lr,dark,el,opts)
+    else pen.box?.(lx,ly,lw,lh,lr,tint||(opts.style==='clear'?(dark?'rgba(34,34,40,0.14)':'rgba(250,250,255,0.22)'):(dark?'rgba(34,34,38,0.62)':'rgba(250,250,253,0.72)')),dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)')
+  },
+  glass_styled_ref(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation:number,style:string,tint:number,interactive:boolean,pressed:boolean){
+    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=points(r),el=points(elevation)
+    if(style==='identity')return
+    const raw=tint?refs[tint]:undefined
+    const tintStr=typeof raw==='string'&&raw?raw:undefined
+    const opts:GlassOptions={
+      style:style==='clear'?'clear':'regular',
+      tint:tintStr,
+      interactive:interactive||pressed||undefined,
+      pressed:pressed||undefined,
+    }
+    if(typeof pen.glass==='function')pen.glass(lx,ly,lw,lh,lr,dark,el,opts)
+    else pen.box?.(lx,ly,lw,lh,lr,tintStr||(opts.style==='clear'?(dark?'rgba(34,34,40,0.14)':'rgba(250,250,255,0.22)'):(dark?'rgba(34,34,38,0.62)':'rgba(250,250,253,0.72)')),dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)')
   },
   clock_ms:()=>typeof performance!=='undefined'?Math.floor(performance.now()):Date.now(),
   request_animation(){

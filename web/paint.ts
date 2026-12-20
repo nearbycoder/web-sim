@@ -5,6 +5,55 @@ import type { Control, Display, Inspection, Point } from './types'
 
 export type Rect = { x:number, y:number, width:number, height:number }
 export type Hit = Control & { perform:()=>void, action?:string }
+export type GlassOptions = {
+  style?: 'regular' | 'clear' | 'identity'
+  tint?: string
+  interactive?: boolean
+  pressed?: boolean
+}
+type RGBA = { r:number, g:number, b:number, a:number }
+const namedColors:Record<string,[number,number,number]> = {
+  blue:[10,132,255],red:[255,69,58],green:[48,209,88],orange:[255,159,10],
+  yellow:[255,214,10],purple:[191,90,242],pink:[255,55,95],teal:[64,200,224],
+  indigo:[94,92,230],mint:[102,212,207],cyan:[100,210,255],brown:[172,142,104],
+  gray:[142,142,147],grey:[142,142,147],white:[255,255,255],black:[0,0,0],
+  accent:[10,132,255],tint:[10,132,255],
+}
+function clampByte(n:number):number { return Math.max(0,Math.min(255,Math.round(n))) }
+function clampAlpha(n:number):number { return Math.max(0,Math.min(1,n)) }
+function rgbaStr(r:number,g:number,b:number,a:number):string {
+  return `rgba(${clampByte(r)},${clampByte(g)},${clampByte(b)},${Number(clampAlpha(a).toFixed(3))})`
+}
+export function parseCssColor(input?:string):RGBA|undefined {
+  if (typeof input!=='string') return
+  const s=input.trim().toLowerCase()
+  if (!s || s==='none' || s==='transparent') return
+  if (s[0]==='#') {
+    const hex=s.slice(1)
+    if (!/^[0-9a-f]+$/.test(hex)) return
+    if (hex.length===3 || hex.length===4) {
+      const r=parseInt(hex[0]+hex[0],16),g=parseInt(hex[1]+hex[1],16),b=parseInt(hex[2]+hex[2],16)
+      const a=hex.length===4?parseInt(hex[3]+hex[3],16)/255:1
+      return {r,g,b,a}
+    }
+    if (hex.length===6 || hex.length===8) {
+      const r=parseInt(hex.slice(0,2),16),g=parseInt(hex.slice(2,4),16),b=parseInt(hex.slice(4,6),16)
+      const a=hex.length===8?parseInt(hex.slice(6,8),16)/255:1
+      return {r,g,b,a}
+    }
+    return
+  }
+  const m=s.match(/^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/)
+  if (m) {
+    const ch=(v:string)=>v.endsWith('%')?parseFloat(v)*2.55:parseFloat(v)
+    const r=ch(m[1]),g=ch(m[2]),b=ch(m[3])
+    const a=m[4]===undefined?1:(m[4].endsWith('%')?parseFloat(m[4])/100:parseFloat(m[4]))
+    if ([r,g,b,a].every(Number.isFinite)) return {r:clampByte(r),g:clampByte(g),b:clampByte(b),a:clampAlpha(a)}
+    return
+  }
+  const named=namedColors[s]
+  if (named) return {r:named[0],g:named[1],b:named[2],a:1}
+}
 const {refs,access,value:resolve}=oilRefs()
 type Draw=(line:string,index:number)=>void
 let run:{ctx:CanvasRenderingContext2D,font:string,parts:string[],draw?:Draw}
@@ -179,15 +228,29 @@ export class Paint {
   }
   // True iOS 26 Liquid Glass: samples the live backdrop behind the rounded
   // surface into a pooled half-res scratch buffer, blurs with saturation
-  // boost, layers translucent tinted glass + top specular sheen + diagonal rim.
-  glass(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation=1) {
+  // boost, layers translucent (regular / clear / tinted) glass + curved top
+  // dome sheen + interactive specular bloom + prismatic diagonal rim.
+  glass(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation=1,opts?:GlassOptions) {
     if (!brush.can_box(fixed(w),fixed(h))) return
-    const c=this.ctx,radius=Math.min(brush.clamp_radius(fixed(r))/1000,w/2,h/2)
+    if (opts?.style==='identity') return
+    const c=this.ctx
+    if (!c || typeof c.beginPath!=='function' || typeof c.fill!=='function') return
+    const clear=opts?.style==='clear'
+    const tint=opts?.tint?parseCssColor(opts.tint):undefined
+    const pressed=Boolean(opts?.pressed)
+    const radius=Math.min(brush.clamp_radius(fixed(r))/1000,w/2,h/2)
+    const scale=this.m?.scale??1
+    const trace=(rx:number,ry:number,rw:number,rh:number,rr:number)=>{
+      c.beginPath()
+      if (typeof c.roundRect==='function') c.roundRect(rx,ry,rw,rh,rr)
+      else if (typeof c.rect==='function') c.rect(rx,ry,rw,rh)
+    }
     let sampled: {canvas:HTMLCanvasElement,gw:number,gh:number,dx:number,dy:number,dw:number,dh:number}|undefined
     const realCanvas=typeof HTMLCanvasElement!=='undefined' && this.canvas instanceof HTMLCanvasElement &&
       this.canvas.width>0 && this.canvas.height>0 && typeof c.drawImage==='function'
     if (realCanvas) {
-      const t=typeof c.getTransform==='function'?c.getTransform():{a:this.m.px/this.m.width,b:0,c:0,d:this.m.py/this.m.height,e:0,f:0}
+      const mW=this.m?.width||1,mH=this.m?.height||1
+      const t=typeof c.getTransform==='function'?c.getTransform():{a:(this.m?.px||mW)/mW,b:0,c:0,d:(this.m?.py||mH)/mH,e:0,f:0}
       if (t.a>0 && t.d>0 && t.b===0 && t.c===0) {
         const bleedX=18*t.a,bleedY=18*t.d
         const sx=Math.max(0,Math.floor(t.a*x+t.e-bleedX))
@@ -210,25 +273,37 @@ export class Paint {
     if (elevation>0) {
       this.save()
       const high=elevation>=1.5
-      c.shadowBlur=(high?42:18*elevation)*this.m.scale
-      c.shadowOffsetY=(high?18:7*elevation)*this.m.scale
+      c.shadowBlur=(high?42:18*elevation)*scale
+      c.shadowOffsetY=(high?18:7*elevation)*scale
       c.shadowColor=dark?(high?'rgba(0,0,0,0.44)':'rgba(0,0,0,0.28)'):(high?'rgba(0,0,0,0.16)':'rgba(0,0,0,0.10)')
-      c.beginPath(); c.roundRect(x,y,w,h,radius)
-      this.setFill(dark?'rgba(24,24,28,0.24)':'rgba(255,255,255,0.34)')
+      trace(x,y,w,h,radius)
+      this.setFill(clear?(dark?'rgba(24,24,28,0.12)':'rgba(255,255,255,0.18)'):(dark?'rgba(24,24,28,0.24)':'rgba(255,255,255,0.34)'))
       c.fill()
       this.restore()
     }
-    if (sampled) {
+    if (sampled && typeof c.clip==='function') {
       this.save()
-      c.beginPath(); c.roundRect(x,y,w,h,radius); c.clip()
-      c.filter=dark?'blur(14px) saturate(185%) brightness(1.06)':'blur(14px) saturate(165%) brightness(1.04)'
+      trace(x,y,w,h,radius); c.clip()
+      c.filter=clear
+        ?'blur(8px) saturate(155%) brightness(1.08)'
+        :(dark?'blur(14px) saturate(185%) brightness(1.06)':'blur(14px) saturate(185%) brightness(1.04)')
       c.drawImage(sampled.canvas,0,0,sampled.gw,sampled.gh,sampled.dx,sampled.dy,sampled.dw,sampled.dh)
       c.filter='none'
       this.restore()
     }
     const fillGrad=c.createLinearGradient?.(x,y,x+w*.18,y+h)
     if (fillGrad) {
-      if (dark) {
+      if (clear) {
+        if (dark) {
+          fillGrad.addColorStop(0,'rgba(44,44,50,0.16)')
+          fillGrad.addColorStop(.5,'rgba(34,34,40,0.14)')
+          fillGrad.addColorStop(1,'rgba(26,26,32,0.12)')
+        } else {
+          fillGrad.addColorStop(0,'rgba(255,255,255,0.26)')
+          fillGrad.addColorStop(.5,'rgba(250,250,255,0.22)')
+          fillGrad.addColorStop(1,'rgba(244,246,252,0.18)')
+        }
+      } else if (dark) {
         fillGrad.addColorStop(0,'rgba(44,44,48,0.62)')
         fillGrad.addColorStop(.5,'rgba(34,34,38,0.58)')
         fillGrad.addColorStop(1,'rgba(26,26,30,0.56)')
@@ -238,37 +313,95 @@ export class Paint {
         fillGrad.addColorStop(1,'rgba(244,244,248,0.64)')
       }
     }
-    c.beginPath(); c.roundRect(x,y,w,h,radius)
-    this.setFill(fillGrad||(dark?'rgba(34,34,38,0.60)':'rgba(250,250,253,0.68)'))
+    trace(x,y,w,h,radius)
+    const fallbackFill=clear
+      ?(dark?'rgba(34,34,40,0.14)':'rgba(250,250,255,0.22)')
+      :(dark?'rgba(34,34,38,0.60)':'rgba(250,250,253,0.68)')
+    this.setFill(fillGrad||fallbackFill)
     c.fill()
-    const sheen=c.createLinearGradient?.(x,y,x,y+Math.min(h,h*.42))
+    if (tint) {
+      const topA=(clear?.28:.36)*tint.a,midA=(clear?.22:.31)*tint.a,botA=(clear?.18:.26)*tint.a
+      const tintGrad=c.createLinearGradient?.(x,y,x+w*.12,y+h)
+      if (tintGrad) {
+        tintGrad.addColorStop(0,rgbaStr(tint.r,tint.g,tint.b,topA))
+        tintGrad.addColorStop(.5,rgbaStr(tint.r,tint.g,tint.b,midA))
+        tintGrad.addColorStop(1,rgbaStr(tint.r,tint.g,tint.b,botA))
+      }
+      trace(x,y,w,h,radius)
+      this.setFill(tintGrad||rgbaStr(tint.r,tint.g,tint.b,midA))
+      c.fill()
+    }
+    const baseSheen=clear?(dark?.20:.52):(dark?.09:.42)
+    const sheenAlpha=clampAlpha(baseSheen+(pressed?.14:0))
+    const sheen=c.createLinearGradient?.(x,y,x,y+Math.min(h,h*(pressed?.56:.42)))
     if (sheen) {
-      sheen.addColorStop(0,dark?'rgba(255,255,255,0.09)':'rgba(255,255,255,0.42)')
+      sheen.addColorStop(0,rgbaStr(255,255,255,sheenAlpha))
+      if (pressed) sheen.addColorStop(.45,rgbaStr(255,255,255,clampAlpha(sheenAlpha*.45)))
       sheen.addColorStop(1,'rgba(255,255,255,0)')
-      c.beginPath(); c.roundRect(x,y,w,h,radius)
+      trace(x,y,w,h,radius)
       this.setFill(sheen)
       c.fill()
     }
-    if (!dark) {
-      c.beginPath(); c.roundRect(x,y,w,h,radius)
-      this.setStroke('rgba(0,0,0,0.08)'); this.setLineWidth(.6); c.stroke()
-    }
-    const rim=c.createLinearGradient?.(x,y,x+w,y+h)
-    if (rim) {
-      if (dark) {
-        rim.addColorStop(0,'rgba(255,255,255,0.36)')
-        rim.addColorStop(.45,'rgba(255,255,255,0.08)')
-        rim.addColorStop(1,'rgba(255,255,255,0.20)')
-      } else {
-        rim.addColorStop(0,'rgba(255,255,255,0.92)')
-        rim.addColorStop(.48,'rgba(255,255,255,0.38)')
-        rim.addColorStop(1,'rgba(0,0,0,0.08)')
+    if (pressed) {
+      const bloomR=Math.max(w,h)*.65
+      const bloom=typeof c.createRadialGradient==='function'
+        ?c.createRadialGradient(x+w*.5,y+h*.36,0,x+w*.5,y+h*.36,bloomR)
+        :c.createLinearGradient?.(x,y,x,y+h)
+      const br=tint?Math.round(tint.r+(255-tint.r)*.65):255
+      const bg=tint?Math.round(tint.g+(255-tint.g)*.65):255
+      const bb=tint?Math.round(tint.b+(255-tint.b)*.65):255
+      if (bloom) {
+        bloom.addColorStop(0,rgbaStr(br,bg,bb,dark?.22:.26))
+        bloom.addColorStop(.55,rgbaStr(br,bg,bb,.14))
+        bloom.addColorStop(1,rgbaStr(br,bg,bb,0))
       }
+      trace(x,y,w,h,radius)
+      this.setFill(bloom||rgbaStr(br,bg,bb,.14))
+      c.fill()
     }
-    if (w>1 && h>1) {
-      c.beginPath(); c.roundRect(x+.5,y+.5,w-1,h-1,Math.max(0,radius-.5))
-      this.setStroke(rim||(dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)'))
-      this.setLineWidth(1); c.stroke()
+    if (typeof c.stroke==='function') {
+      if (!dark && !clear && !tint) {
+        trace(x,y,w,h,radius)
+        this.setStroke('rgba(0,0,0,0.08)'); this.setLineWidth(.6); c.stroke()
+      }
+      const boost=pressed?.16:0
+      const rim=c.createLinearGradient?.(x,y,x+w,y+h)
+      if (rim) {
+        if (tint) {
+          const lr=Math.round(tint.r+(255-tint.r)*.55)
+          const lg=Math.round(tint.g+(255-tint.g)*.55)
+          const lb=Math.round(tint.b+(255-tint.b)*.55)
+          rim.addColorStop(0,rgbaStr(lr,lg,lb,(dark?.72:.88)+boost))
+          rim.addColorStop(.48,rgbaStr(tint.r,tint.g,tint.b,(dark?.32:.38)+boost*.75))
+          rim.addColorStop(1,rgbaStr(lr,lg,lb,(dark?.48:.56)+boost*.85))
+        } else if (clear) {
+          if (dark) {
+            rim.addColorStop(0,rgbaStr(255,255,255,.58+boost))
+            rim.addColorStop(.46,rgbaStr(210,232,255,.22+boost*.5))
+            rim.addColorStop(1,rgbaStr(255,255,255,.38+boost*.75))
+          } else {
+            rim.addColorStop(0,rgbaStr(255,255,255,.98))
+            rim.addColorStop(.48,rgbaStr(220,236,255,.54+boost*.5))
+            rim.addColorStop(1,rgbaStr(255,255,255,.64+boost*.75))
+          }
+        } else if (dark) {
+          rim.addColorStop(0,rgbaStr(255,255,255,.36+boost))
+          rim.addColorStop(.45,rgbaStr(255,255,255,.08+boost*.5))
+          rim.addColorStop(1,rgbaStr(255,255,255,.20+boost*.75))
+        } else {
+          rim.addColorStop(0,rgbaStr(255,255,255,.92+boost))
+          rim.addColorStop(.48,rgbaStr(255,255,255,.38+boost))
+          rim.addColorStop(1,'rgba(0,0,0,0.08)')
+        }
+      }
+      if (w>1 && h>1) {
+        trace(x+.5,y+.5,w-1,h-1,Math.max(0,radius-.5))
+        const fallbackStroke=tint
+          ?rgbaStr(Math.round(tint.r+(255-tint.r)*.5),Math.round(tint.g+(255-tint.g)*.5),Math.round(tint.b+(255-tint.b)*.5),.65+boost)
+          :(clear?'rgba(255,255,255,0.55)':(dark?'rgba(255,255,255,0.22)':'rgba(0,0,0,0.08)'))
+        this.setStroke(rim||fallbackStroke)
+        this.setLineWidth(clear||tint?1.1:1); c.stroke()
+      }
     }
   }
   line(x:number,y:number,x2:number,y2:number,color:string,stroke=1) {
