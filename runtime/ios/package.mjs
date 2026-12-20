@@ -24,15 +24,16 @@ function read(bytes,select) {
 
 const reader={read,parse,decodeIcon,inspectImage}
 
-export async function unpackIPA(bytes,codec) {
+export async function unpackIPA(bytes,codec,kind='IPA') {
   // Finish both ZIP passes before yielding. Concurrent imports never
   // retain archive state in the shared Oil workspace across an await.
-  const {app,binary,icon,catalog,resources}=ipaValue(ipa.open_archive,bytes,!!codec,reader)
+  const deviceZip=kind==='APP'
+  const {app,binary,icon,catalog,resources}=ipaValue(ipa.open_archive,bytes,!!codec,reader,deviceZip)
   const revision=await digest(bytes)
   const executable=await digest(binary)
   if(!app.id)app.id='ios-'+revision.slice(0,8)
   app.revision=revision
-  app.hashes={ipa:revision,executable,program:executable}
+  app.hashes={[deviceZip?'appZip':'ipa']:revision,executable,program:executable}
   if(Object.keys(resources).length)app.hashes.resources=await digest(new TextEncoder().encode(JSON.stringify(resources)))
   const images=await readAssets(catalog,codec)
   return {app,binary,icon,images,resources}

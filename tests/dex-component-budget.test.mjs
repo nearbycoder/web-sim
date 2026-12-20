@@ -90,6 +90,37 @@ class ExcessCallbacks extends RestoreActivity {
 class SpinCallback extends RestoreActivity {
     void restore() { while (true) {} }
 }
+class ParkedApp extends Application {
+    static Thread worker;
+    void restore() { LoadingApp.result = LoadingApp.load(330); }
+    public void onCreate() {
+        super.onCreate();
+        worker = new Thread(() -> { LockSupport.park(); restore(); });
+        worker.start();
+    }
+}
+class SpinningApp extends ParkedApp {
+    void restore() { while (true) {} }
+}
+class OverloadedApp extends ParkedApp {
+    void restore() {
+        super.restore();
+        new Thread(() -> LoadingApp.load(330)).start();
+    }
+}
+class ResumeActivity extends Activity {
+    TextView label;
+    public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        label = new TextView(this);
+        setContentView(label);
+        LockSupport.unpark(ParkedApp.worker);
+    }
+    public void onStart() {
+        super.onStart();
+        label.setText("resumed " + LoadingApp.result);
+    }
+}
 class ExpensiveStart extends RestoreActivity {
     void restore() { LoadingApp.result = 1; }
     public void onStart() { super.onStart(); LoadingApp.load(330); }
@@ -183,6 +214,14 @@ test('an installed Activity can restore state from queued work before onStart', 
   const {guest, draw} = launch('RestoreActivity')
   t.after(guest.close)
   assert.deepEqual(draw(), ['restored 35000'])
+})
+
+test('a parked startup worker and its children share the bounded onCreate callback allowance', sdkTest, t => {
+  const {guest, draw} = launch('ResumeActivity', 'ParkedApp')
+  t.after(guest.close)
+  assert.deepEqual(draw(), ['resumed 35000'])
+  assert.throws(() => launch('ResumeActivity', 'SpinningApp'), /DEX instruction limit exceeded/)
+  assert.throws(() => launch('ResumeActivity', 'OverloadedApp'), /DEX work limit exceeded/)
 })
 
 test('one finite allowance covers the entire post-create queue and stops at onStart', sdkTest, () => {

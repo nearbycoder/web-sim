@@ -2,8 +2,10 @@ import { Foundation } from './foundation.mjs'
 import { createGradient,linearGradient } from './graphics.mjs'
 import { imageFromData,imageRepresentation,imageThumbnail } from './image-codecs.mjs'
 import { hostedMessage,hostedReceiver,registerHostedView } from './hosted.mjs'
+import { pencilKitImport } from './pencilkit.mjs'
 import { photosUIMessage,presentPhotosPicker } from './photosui.mjs'
 import { recordScope } from './oil.mjs'
+import { assetRules } from '../assets.mjs'
 import makeUIKit from '../wasm/uiview.mjs'
 
 const utf16=new TextDecoder('utf-16le')
@@ -50,6 +52,7 @@ function bind(g) {
     color_space:()=>g.sharedObject('CGColorSpace','DeviceRGB'),
     gradient:linear=>linear?linearGradient(g):createGradient(g),
     image_decode:i=>pin(imageFromData(get(i))),
+    local_image_data:p=>pin(g.foundation.value('local_file_data',p,assetRules.max_bytes())),
     image_scale:(i,options)=>pin(imageThumbnail(get(i),get(options)?.kCGImageSourceThumbnailMaxPixelSize)),
     image_encode:(i,png)=>pin(imageRepresentation(get(i),png,g.double(0))),
     register_view:cls=>registerHostedView(g,cls),
@@ -96,6 +99,7 @@ export class UIKit extends Foundation {
     if(!this.ui.message(obj,selector))return false
   }
   dispatch(name) {
+    if(name.startsWith('_$s9PencilKit')&&pencilKitImport(this,name))return
     if(!this.ui.import(name))return super.dispatch(name)
   }
 }

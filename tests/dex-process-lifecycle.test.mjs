@@ -102,3 +102,138 @@ test('unrelated, wrong-process and disabled declarations cannot enable process l
     [''],
   ]) assert.equal(readLaunch(program(),body,options).launch.processLifecycle,false,body)
 })
+
+const workName = 'androidx.work.WorkManagerInitializer'
+const work = metadata.replace(name,workName)
+const components = `
+  <service android:name=".Worker" android:enabled="false"/>
+  <receiver android:name="Reschedule" android:enabled="false"/>
+  <receiver android:name=".Elsewhere" android:process=":other"/>
+`
+let workerImage
+function workerProgram() {
+  return workerImage ??= compileWindowProbe('class Probe {}',{},{
+    [name]:'class ProcessLifecycleInitializer {}',
+    [workName]:'class WorkManagerInitializer {}',
+    'androidx.startup.InitializationProvider':`class InitializationProvider extends android.content.ContentProvider {
+      public boolean onCreate() {
+        android.content.Context app=getContext().getApplicationContext();
+        android.content.pm.PackageManager pm=app.getPackageManager();
+        android.content.ComponentName self=new android.content.ComponentName(app,getClass());
+        try {
+          if (pm.getProviderInfo(self,0).metaData!=null) return false;
+          int flags=android.content.pm.PackageManager.GET_META_DATA;
+          android.content.pm.ProviderInfo info=pm.getProviderInfo(self,flags);
+          if (!info.enabled || !info.name.equals(getClass().getName())) return false;
+          if (!"androidx.startup".equals(info.metaData.getString("${workName}"))) return false;
+          info.metaData.clear();
+          android.os.Bundle data=pm.getProviderInfo(self,flags).metaData;
+          if (data.size()!=2 || !"androidx.startup".equals(data.getString("${name}"))) return false;
+          // The provider and Application each consume enough work to
+          // expose accidental sharing of their initialization budgets.
+          String mode=pm.getApplicationLabel(app.getApplicationInfo()).toString();
+          if (mode.equals("Stuck")) while (true) {}
+          int[] large=new int[4096];
+          int copies=mode.equals("Overloaded") ? 500 : 250;
+          for (int i=0; i<copies; i++) System.arraycopy(large,0,large,0,large.length);
+          android.content.SharedPreferences p=app.getSharedPreferences("trace",0);
+          p.edit().putString("seen",p.getString("seen","")+"provider/").commit();
+          return true;
+        } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+          return false;
+        }
+      }
+      public String getType(android.net.Uri uri){return null;}
+      public android.net.Uri insert(android.net.Uri uri,android.content.ContentValues data){return null;}
+      public int delete(android.net.Uri uri,String filter,String[] args){return 0;}
+      public int update(android.net.Uri uri,android.content.ContentValues data,String filter,String[] args){return 0;}
+      public android.database.Cursor query(android.net.Uri uri,String[] projection,String filter,String[] args,String sort){return null;}
+    }`,
+    'example.process.App':`class App extends android.app.Application {
+      public void onCreate() {
+        super.onCreate();
+        int[] large=new int[4096];
+        for (int i=0; i<250; i++) System.arraycopy(large,0,large,0,large.length);
+        android.content.SharedPreferences p=getSharedPreferences("trace",0);
+        p.edit().putString("seen",p.getString("seen","")+"app").commit();
+      }
+    }`,
+    'example.process.Screen':`class Screen extends android.app.Activity {
+      String inspect() {
+        android.content.pm.PackageManager pm=getPackageManager();
+        android.content.ComponentName service=new android.content.ComponentName(this,"example.process.Worker");
+        android.content.ComponentName receiver=new android.content.ComponentName(this,"example.process.Reschedule");
+        android.content.ComponentName remote=new android.content.ComponentName("external.package","example.process.Worker");
+        int flags=android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS;
+        try {
+          try { pm.getServiceInfo(remote,flags); return "external"; }
+          catch (android.content.pm.PackageManager.NameNotFoundException expected) {}
+          try { pm.setComponentEnabledSetting(remote,1,1); return "external write"; }
+          catch (SecurityException expected) {}
+          try { pm.getReceiverInfo(receiver,0); return "enabled"; }
+          catch (android.content.pm.PackageManager.NameNotFoundException expected) {}
+          android.content.pm.ActivityInfo info=pm.getReceiverInfo(receiver,flags);
+          if (info.enabled || !info.name.equals(receiver.getClassName())) return "receiver";
+          if (pm.getComponentEnabledSetting(service)!=0 || pm.getServiceInfo(service,flags).enabled) return "service";
+          pm.setComponentEnabledSetting(service,1,1);
+          android.content.pm.ComponentInfo enabled=pm.getServiceInfo(service,0);
+          if (!enabled.enabled || !getPackageName().equals(enabled.packageName)) return "disabled";
+          if (startService(new android.content.Intent().setComponent(service))!=null) return "unexpected launch";
+          pm.setComponentEnabledSetting(service,0,1);
+          return "local";
+        } catch (android.content.pm.PackageManager.NameNotFoundException missing) { return "missing"; }
+      }
+      public void onCreate(android.os.Bundle saved) {
+        super.onCreate(saved);
+        android.widget.TextView label=new android.widget.TextView(this);
+        label.setText(getSharedPreferences("trace",0).getString("seen","absent")+"/"+inspect());
+        setContentView(label);
+      }
+    }`,
+  })
+}
+
+test('WorkManager startup uses the installed provider once and exposes only local component metadata',sdkTest,t=>{
+  const {program:dex,launch}=readLaunch(workerProgram(),provider('',metadata+work)+components)
+  assert.equal(launch.workManager,true)
+  assert.deepEqual(launch.services,[])
+  assert.deepEqual(launch.components,[
+    {name:'example.process.Worker',receiver:false,enabled:false},
+    {name:'example.process.Reschedule',receiver:true,enabled:false},
+  ])
+  const labels=[]
+  const guest=openDex(dex,{
+    android:{activity:'example.process.Screen',target:35,...launch},bundle:'example.process',title:'Startup',
+  },{measure:(text,size)=>text.length*size/2,box(){},control(){},label:text=>labels.push(text)})
+  t.after(guest.close)
+  for (const dark of [false,true]){
+    guest.configure(phone,dark)
+    labels.length=0
+    guest.render()
+    assert.deepEqual(labels,['provider/app/local'])
+  }
+})
+
+test('only an unambiguous enabled in-process startup provider can declare WorkManager',sdkTest,()=>{
+  for (const [body,options] of [
+    [provider('',work),'android:enabled="false"'],
+    [provider('android:enabled="false"',work)],
+    [provider('android:process=":other"',work)],
+    [provider('',work.replace('androidx.startup','unrelated'))],
+    [provider('',work+work)],
+    [provider('',work).replace('androidx.startup.InitializationProvider','example.Unrelated')],
+    [provider()+work],
+    [work],
+  ]) assert.equal(readLaunch(workerProgram(),body,options).launch.workManager,false,body)
+})
+
+test('provider startup caps both runaway instructions and excessive array work',sdkTest,t=>{
+  const {program:dex,launch}=readLaunch(workerProgram(),provider('',metadata+work)+components)
+  for (const [title,limit] of [['Stuck',/DEX instruction limit exceeded/],['Overloaded',/DEX work limit exceeded/]]) {
+    const guest=openDex(dex,{
+      android:{activity:'example.process.Screen',target:35,...launch},bundle:'example.process',title,
+    },{measure:()=>0,box(){},control(){},label(){}})
+    t.after(guest.close)
+    assert.throws(()=>guest.configure(phone,false),limit)
+  }
+})

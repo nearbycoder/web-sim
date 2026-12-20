@@ -6,6 +6,7 @@ import {IDBFactory} from 'fake-indexeddb'
 import {digest} from '../runtime/digest.mjs'
 import {metrics,byId} from '../runtime/devices.mjs'
 import makeUI from '../runtime/wasm/iosui.mjs'
+import makePrompt from '../runtime/wasm/fileprompt.mjs'
 
 // No transport, account or real browser dialog is used. The actual app
 // bridge, Oil modules and DOM handlers run against an isolated Worker.
@@ -331,21 +332,22 @@ test('each device owns its own Oil lifecycle and picker workspace',()=>{
   a.session_begin(false);b.session_begin(true)
   assert.equal(a.session_dark(),false)
   assert.equal(b.session_dark(),true)
-  a.picker_setup('file',true,4)
-  b.picker_setup('file',false,8)
-  assert.equal(b.picker_limit(),1)
-  assert.equal(a.picker_limit(),4)
-  a.selection_begin(1);a.selection_file(8*1024*1024,true)
-  assert.equal(a.selection_result(true),'ready')
-  assert.equal(a.selection_result(true),'busy')
-  a.selection_retry()
-  assert.equal(a.selection_result(true),'ready')
-  b.selection_begin(0)
-  assert.equal(b.selection_result(true),'empty')
-  assert.equal(a.accepts_type('image/png','image/*'),true)
-  assert.equal(a.accepts_type('image/png','image/jpg'),false)
-  assert.equal(a.accepts_type('','image/*'),true)
-  assert.equal(a.accepts_type('video/mp4','*/*'),true)
+  const first=makePrompt(),second=makePrompt()
+  first.picker_setup('file',true,4)
+  second.picker_setup('file',false,8)
+  assert.equal(second.picker_limit(),1)
+  assert.equal(first.picker_limit(),4)
+  first.selection_begin(1);first.selection_file(8*1024*1024,true)
+  assert.equal(first.selection_result(true),'ready')
+  assert.equal(first.selection_result(true),'busy')
+  first.selection_retry()
+  assert.equal(first.selection_result(true),'ready')
+  second.selection_begin(0)
+  assert.equal(second.selection_result(true),'empty')
+  assert.equal(first.accepts_type('image/png','image/*'),true)
+  assert.equal(first.accepts_type('image/png','image/jpg'),false)
+  assert.equal(first.accepts_type('','image/*'),true)
+  assert.equal(first.accepts_type('video/mp4','*/*'),true)
   a.session_dispose()
   assert.ok(b.alive())
   assert.ok(!a.alive())

@@ -101,6 +101,49 @@ test('struct offset publication rejects a truncated destination before modifying
   assert.deepEqual([g.u32(vector),g.u32(vector+4)],[0,4])
 })
 
+test('single-protocol existentials preserve a five-word stride and cast the erased value by its concrete type',t=>{
+  const g=fixture(t),cast=g.symbol('_swift_dynamicCast')
+  const resolve=(indirect,flags)=>{
+    const descriptor=g.alloc(24),slot=g.alloc(8),spelling=g.alloc(8)
+    g.put32(descriptor,flags)
+    g.put(slot,descriptor)
+    g.put8(spelling,indirect?2:1)
+    g.put32(spelling+1,(indirect?slot:descriptor)-(spelling+1))
+    g.write(spelling+5,new TextEncoder().encode('_p'))
+    return {descriptor,meta:g.lookup(spelling,7)}
+  }
+  const concrete=g.frameworkType('Concrete',0,24),other=g.frameworkType('Other',0,24)
+  for(const indirect of [false,true]) {
+    const {descriptor,meta}=resolve(indirect,0x10043)
+    assert.equal(g.ptr(meta),0x303)
+    assert.equal(g.u32(meta+8),0x80000001)
+    assert.equal(g.u32(meta+12),1)
+    assert.equal(g.ptr(meta+16),descriptor)
+    assert.equal(g.sizeOf(meta),40)
+    assert.equal(g.ptr(g.ptr(meta-8)+72),40)
+    const input=g.alloc(40),out=g.alloc(32)
+    g.put(input,11,22,33,concrete,g.alloc(8))
+    g.put(out,44,55,66,77)
+    assert.equal(g.call(cast,[out,input,meta,other,0])[0],0n)
+    assert.deepEqual([0,8,16,24].map(i=>g.ptr(out+i)),[44,55,66,77])
+    assert.equal(g.call(cast,[out,input,meta,concrete,6])[0],1n)
+    assert.deepEqual([0,8,16,24].map(i=>g.ptr(out+i)),[11,22,33,77])
+    // Erasing the protocol to Any drops the witness, not the concrete type.
+    const any=g.frameworkType('yp'),wide=g.frameworkType('Wide',0,32),box=g.alloc(48)
+    g.put(box,wide,3,101,102,103,104)
+    g.put(input,box,0,0,wide,g.alloc(8))
+    assert.equal(g.call(cast,[out,input,meta,any,0])[0],1n)
+    assert.deepEqual([0,8,16,24].map(i=>g.ptr(out+i)),[box,0,0,wide])
+    const decoded=g.alloc(32)
+    for(const [p,source] of [[input,meta],[out,any]]) {
+      assert.equal(g.call(cast,[decoded,p,source,wide,0])[0],1n)
+      assert.deepEqual([0,8,16,24].map(i=>g.ptr(decoded+i)),[101,102,103,104])
+    }
+  }
+  // Class-constrained protocols and unrelated nominal descriptors have different layouts.
+  for(const flags of [0x43,0x10051])assert.notEqual(g.ptr(resolve(false,flags).meta),0x303)
+})
+
 test('resilient conformance slots, imported witnesses and failed metadata remain isolated per guest',t=>{
   const g=fixture(t)
   const desc=g.alloc(80),proto=g.alloc(8),fn=g.image.base+0x220
@@ -243,6 +286,52 @@ test('Optional value witnesses handle String empty payload, URL nil pointers, an
   assert.equal(g.byte(slot),1)
   assert.equal(g.call(g.ptr(emptyVwt+48),{0:slot,1:1,2:emptyMeta})[0],1n)
   assert.equal(g.call(genericGetTag,{0:slot,1:1,2:emptyMeta})[0],1n)
+})
+
+test('zero-spare records distinguish an empty inner payload from a missing outer Optional',t=>{
+  const g=fixture(t)
+  const get='_swift_getEnumTagSinglePayloadGeneric',store='_swift_storeEnumTagSinglePayloadGeneric'
+  const initialize=g.symbol('_swift_initStructMetadata'),optional=g.symbol('_$sSqMa')
+  const slot=g.alloc(40),vector=g.alloc(8),layout=g.alloc(24)
+  function record(name,field) {
+    const meta=g.frameworkType(name,0,24)
+    g.put(vector,field)
+    g.call(initialize,[meta,0,1,vector,meta+16])
+    return meta
+  }
+  g.put(layout,24,24,7)
+  const inner=record('InnerValue',layout)
+  const wrapped=Number(g.call(optional,[0,inner])[0])
+  assert.equal(g.sizeOf(wrapped),25)
+  const outer=record('WrapperValue',g.ptr(wrapped-8)+64)
+  assert.equal(g.sizeOf(outer),25)
+  assert.equal(g.sizeOf(Number(g.call(optional,[0,outer])[0])),26)
+  for(const native of [true,false]) {
+    function invoke(symbol,args) {
+      if(native)return g.call(g.symbol(symbol),args)[0]
+      args.forEach((value,i)=>g.reg(i,value))
+      g.dispatch(symbol)
+      return g.reg(0)
+    }
+    g.put(slot,0,0,0,0xabaaffff)
+    invoke(store,[slot,1,1,inner])
+    invoke(store,[slot,0,1,outer])
+    assert.equal(g.byte(slot+24),1)
+    assert.equal(g.byte(slot+25),0)
+    assert.equal(invoke(get,[slot,1,inner]),1n)
+    assert.equal(invoke(get,[slot,1,outer]),0n)
+    invoke(store,[slot,1,1,outer])
+    assert.equal(invoke(get,[slot,1,outer]),1n)
+    assert.equal(g.byte(slot+26),0xaa)
+    assert.equal(g.byte(slot+27),0xab)
+  }
+  g.put(layout,24,24,1n<<32n|7n)
+  const compact=record('CompactValue',layout)
+  assert.equal(g.sizeOf(Number(g.call(optional,[0,compact])[0])),24)
+  g.put(slot,123,0,0,0xa5)
+  g.call(g.symbol(store),[slot,1,1,compact])
+  assert.equal(g.call(g.symbol(get),[slot,1,compact])[0],1n)
+  assert.equal(g.byte(slot+24),0xa5)
 })
 
 test('witness copy stub matches exact metadata addresses and never truncates colliding slots',t=>{

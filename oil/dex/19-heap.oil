@@ -28,6 +28,7 @@ const BANK_SIZE:u64 = 1048576;
 // A large class path uses groups of eight slots. Each directory entry
 // holds the lowest slot address with an odd address for a compact group.
 // IDs below 4096 never use the directory, leaving its first entry free.
+const GROUP_SPACE:u64 = 6291456;
 const OBJECT_GROUPS:u64 = WORKSPACE_CELLS-OBJECT_LIMIT/8;
 const FREE_PLAIN:u64 = OBJECT_GROUPS;
 const PLAIN_CELLS:u64 = 100;
@@ -38,12 +39,16 @@ fn size_heap(size:u64) -> unit needs { native } {
     // Paged paths use 8 MiB each for linker tables, resident code and
     // cache data. Of the remaining ~72 MiB, use two 20 MiB value banks
     // and the rest for objects. Direct paths need room for up to 32 MiB
-    // of code. Single images retain the original 8–12 MiB banks.
+    // of code. For a single DEX with at least 4096 class definitions,
+    // reserve a 48 MiB compact object table and split the remaining space
+    // evenly across the two banks. Smaller programs keep 8–12 MiB banks
+    // and linear addressing, including programs with large data sections.
     let spare = sat_sub(available,8960000);
     let bank = if cell(DEX_FILES) != 0 {
         if cell(LENGTH) > LINK_BYTES+DIRECT_BYTES { 2621440 } else { 1835008 }
     } else {
-        max(BANK_SIZE,min(1572864,spare/2))
+        if dword(96) >= 4096 { sat_sub(available,GROUP_SPACE-1)/2 }
+        else { max(BANK_SIZE,min(1572864,spare/2)) }
     };
     check(available >= sat_add(3600000,wrap_mul(bank,2)),"Insufficient DEX heap space",size);
     save(VALUE_BASE,start);
@@ -51,9 +56,8 @@ fn size_heap(size:u64) -> unit needs { native } {
     save(VALUE_LIMIT,bank);
     save(OBJECT_FLOOR,sat_add(start,wrap_mul(bank,2)))
 }
-// With at least 32 MiB of room, linear indexing keeps the smaller
-// packages on their original fast path, including the full 18-bit ID range.
-fn grouped_heap() -> bool needs { native } { cell(OBJECT_FLOOR) > WORKSPACE_CELLS-4194304 }
+// A compact group can fit eight ordinary records in 100 cells instead of 448.
+fn grouped_heap() -> bool needs { native } { cell(OBJECT_FLOOR) >= WORKSPACE_CELLS-GROUP_SPACE }
 fn object_index(ref:u64) -> u64 needs { native } {
     let n = ref & OBJECT_MASK;
     if n < 4096 { OBJECTS + (n & 4095)*56 } else {
@@ -395,18 +399,17 @@ fn collect_if_needed() -> unit needs { native } {
 // a drawing or finalize a backing store belonging to the live task.
 fn collect_at_boundary(query:u64) -> unit needs { native } {
     let detached = query != 0;
-    // A linked class path can leave fewer than 50k slots. Collect between
-    // Compose events before temporaries from the last screen crowd out the
-    // next one. NOBJECTS is a high-water mark, including recycled slots.
-    let obj_limit = if cell(NOBJECTS) < 4096 { 512 } else {
-        let capacity = object_capacity();
-        // A large direct heap with room for another burst can wait
-        // longer between full scans. Count only unallocated slots as
-        // headroom. Compact groups and detached inspections keep their
-        // original collection thresholds.
-        let span = cell(NOBJECTS);
-        let spare = sat_sub(capacity,span);
-        let burst = if grouped_heap() { 0 } else { min(span,spare)/2 };
+    // A full-slot bound alone undercounts compact heaps. Measure the
+    // unclaimed space below the last group as well as the remaining IDs.
+    // A recycled entry below the high-water mark does not count as spare.
+    let span = cell(NOBJECTS);
+    let capacity = object_capacity();
+    let spare = if grouped_heap() && span > 4096 {
+        let floor = object_index(sat_sub(span,1)) & 4294967294;
+        min(sat_sub(OBJECT_LIMIT,span),sat_sub(floor,cell(OBJECT_FLOOR))/56)
+    } else { sat_sub(capacity,span) };
+    let obj_limit = if span < 4096 { 512 } else {
+        let burst = min(span,spare)/2;
         min(32768,if detached { capacity/12 } else { max(capacity/8,burst) })
     };
     let val_limit = if cell(NOBJECTS) < 4096 { 30000 } else { min(524288,cell(VALUE_LIMIT)/2) };
@@ -416,7 +419,7 @@ fn collect_at_boundary(query:u64) -> unit needs { native } {
     let available = sat_sub(cell(VALUE_LIMIT),cell(NVALUES));
     let pressure = available < min(262144,cell(VALUE_LIMIT)/4) &&
         cell(NEW_VALUES) >= min(32768,max(1,available/8));
-    let tight = pressure || cell(NOBJECTS) > 160000 && cell(NEW_OBJECTS) >= 4096;
+    let tight = pressure || span > 160000 && spare < 16384 && cell(NEW_OBJECTS) >= 4096;
     if tight || cell(NEW_OBJECTS) >= obj_limit || cell(NEW_VALUES) >= val_limit || cell(NEW_STRINGS) >= 4096 ||
         sat_sub(cell(NCHARS),cell(PREVIOUS_CHARS)) >= 524288 {
         check(cell(DEPTH) == 0 && cell(EPOCH) < WORD/OBJECT_LIMIT,"DEX heap generation limit exceeded",cell(EPOCH));

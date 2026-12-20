@@ -36,7 +36,7 @@ self.onmessage=async ({data})=>{
       return postMessage({app,assets:{},program:archive},[archive])
     }
     const [archive,codec]=await Promise.all([data.arrayBuffer(),fetch(library.lzfse_path()).then(r=>r.arrayBuffer())])
-    const {app,icon,images,binary,resources}=await unpackIPA(new Uint8Array(archive),codec)
+    const {app,icon,images,binary,resources}=await unpackIPA(new Uint8Array(archive),codec,kind)
     Object.assign(app,{
       id:library.local_ios_prefix()+app.revision.slice(0,library.local_ios_length()),
       icon:png(icon)||library.default_icon(),files:Object.keys(images),

@@ -4,6 +4,7 @@ const calendar = serviceFamily(services.calendar_registry, services.calendar_mes
 export const calendarMessage = calendar.message
 export const calendarDispatch = calendar.dispatch
 export const calendarInput = (g, text) => serviceValue(g, services.calendar_input, text)
+export const calendarWallValue = (g, milliseconds) => serviceValue(g, services.calendar_wall_value, milliseconds)
 export const calendarNextDay = (g, seconds) => serviceValue(g, services.calendar_next_day, seconds)
 
 // The main Foundation module also uses these scalar, clock and Intl adapters.

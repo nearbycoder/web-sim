@@ -1,5 +1,5 @@
 // A custom NSTextStorage owns its own backing store. Its string, attributes
-// and two mutation primitives are virtual calls. Keep only a text snapshot
+// and two mutation primitives are virtual calls. Snapshot text and inline attachments
 // for the mounted field, never substitute our own backing store for them.
 private fn storage_send(obj:u64,s:bytes) -> u64 needs {native} {
     call_guest(address_of("_objc_msgSend"),obj,selector_literal(s),0,0,0,0,0)
@@ -11,11 +11,36 @@ private fn storage_snapshot(obj:u64) -> u64 needs {native} {
     set_ref(value_of(obj),"text",content);
     string
 }
+// A custom storage's styles live in guest memory. Query its real attribute
+// primitive once per visible marker after the outer editing group settles.
+private fn storage_attachments(obj:u64,content:u64) -> unit needs {native} {
+    let state=value_of(obj);
+    let marker=scalar_text(65532);
+    if !contains_text(content,marker) { remove_field(state,"runs") } else {
+        let positions=marker_offsets(content,marker);
+        let runs=new_array();
+        let send=address_of("_objc_msgSend");
+        let read=selector_literal("attributesAtIndex:effectiveRange:");
+        let bounds=reserve(16);
+        for i in range(smaller(ref_length(positions),128)) {
+            let at=as_number(ref_item(positions,i));
+            let attrs=call_guest(send,obj,read,2,at,bounds,0,0);
+            let run=dictionary_attributes(attrs);
+            if present(get_ref(run,"refs"),"NSAttachmentAttributeName") {
+                set_number(run,"start",at);
+                set_number(run,"end",sat_add(at,1));
+                append(runs,run)
+            }
+        };
+        set_ref(state,"runs",runs)
+    }
+}
 private fn process_storage(obj:u64,record:u64) -> unit needs {native} {
     if number(record,"editDepth")==0 && number(record,"editedMask")!=0 && !truth(record,"processing") {
         set_bool(record,"processing",true);
         let ignored=storage_send(obj,"processEditing");
         let snapshot=storage_snapshot(obj);
+        storage_attachments(obj,value_of(snapshot));
         set_number(record,"editedMask",0);
         set_number(record,"delta",0);
         set_bool(record,"processing",false)
@@ -48,29 +73,52 @@ private fn storage_end(obj:u64,record:u64) -> unit needs {native} {
     set_number(record,"editDepth",sat_sub(depth,1));
     process_storage(obj,record)
 }
-private fn assign_storage(obj:u64,record:u64,source:u64) -> unit needs {native} {
-    if obj!=source {
+// Read the effective ranges before calling either mutation primitive. A
+// replacement can come from the same text storage, or a shared backing store.
+private fn storage_ranges(source:u64,length:u64) -> u64 needs {native} {
+    let send=address_of("_objc_msgSend");
+    let read=selector_literal("attributesAtIndex:effectiveRange:");
+    let bounds=reserve(16);
+    let ranges=new_array();
+    let mark=scope_mark();
+    for i in range(length) {
+        let start=if i==0 { 0 } else { as_number(last_item(ranges)) };
+        if start>=length { break };
+        if i>=65536 { fail("Too many text storage runs") };
+        set_at(bounds,0,0);
+        set_at(bounds,8,0);
+        let attrs=call_guest(send,source,read,2,start,bounds,0,0);
+        let end=smaller(length,sat_add(load_word(bounds),at(bounds,8)));
+        if load_word(bounds)>start || end<=start { fail("Invalid text storage run") };
+        append(ranges,numeric_ref(attrs));
+        append(ranges,numeric_ref(end));
+        scope_release(mark)
+    };
+    ranges
+}
+private fn assign_storage(obj:u64,record:u64,source:u64,loc:u64,n:u64,whole:bool) -> unit needs {native} {
+    if obj!=source || !whole {
         let send=address_of("_objc_msgSend");
-        let previous=storage_send(obj,"string");
-        let next=storage_send(source,"string");
-        let length=ref_length(value_of(next));
-        if length>1048576 { fail("Text storage input exceeds limit") };
+        let total=ref_length(value_of(storage_send(obj,"string")));
+        let removed=if whole { total } else { n };
+        let checked=validate_range(loc,removed,total);
+        let content=value_of(storage_send(source,"string"));
+        let length=ref_length(content);
+        if sat_add(sat_sub(total,removed),length)>1048576 { fail("Text storage input exceeds limit") };
+        let next=make_object("NSString",content);
+        let ranges=storage_ranges(source,length);
         storage_begin(record);
         let replaced=call_guest(send,obj,selector_literal("replaceCharactersInRange:withString:"),3,
-            0,ref_length(value_of(previous)),next,0);
-        let read=selector_literal("attributesAtIndex:effectiveRange:");
+            loc,removed,next,0);
         let write=selector_literal("setAttributes:range:");
-        let bounds=reserve(24);
-        set_at(bounds,16,0);
-        for i in range(length) {
-            let start=at(bounds,16);
-            if start>=length { break };
-            if i>=65536 { fail("Too many text storage runs") };
-            let attrs=call_guest(send,source,read,2,start,bounds,0,0);
-            let end=smaller(length,sat_add(load_word(bounds),at(bounds,8)));
-            if end<=start { fail("Invalid text storage run") };
-            let set=call_guest(send,obj,write,3,attrs,start,sat_sub(end,start),0);
-            set_at(bounds,16,end)
+        let mark=scope_mark();
+        for i in range(ref_length(ranges)/2) {
+            let index=i*2;
+            let start=if index==0 { 0 } else { as_number(ref_item(ranges,sat_sub(index,1))) };
+            let attrs=as_number(ref_item(ranges,index));
+            let end=as_number(ref_item(ranges,sat_add(index,1)));
+            let set=call_guest(send,obj,write,3,attrs,sat_add(loc,start),sat_sub(end,start),0);
+            scope_release(mark)
         };
         storage_end(obj,record)
     }
@@ -83,7 +131,10 @@ fn custom_storage(obj:u64,record:u64,s:bytes) -> bool needs {native} {
         result(obj); true
     } else { if equal(s,"length") { result(ref_length(value_of(storage_snapshot(obj)))); true }
     else { if equal(s,"mutableString") { result(storage_snapshot(obj)); true }
-    else { if equal(s,"setAttributedString:") { assign_storage(obj,record,reg(2)); true }
+    else { if equal(s,"setAttributedString:") { assign_storage(obj,record,reg(2),0,0,true); true }
+    else { if equal(s,"replaceCharactersInRange:withAttributedString:") {
+        assign_storage(obj,record,reg(4),reg(2),reg(3),false); true
+    }
     else { if equal(s,"beginEditing") { storage_begin(record); true }
     else { if equal(s,"endEditing") { storage_end(obj,record); true }
     else { if equal(s,"edited:range:changeInLength:") { storage_changed(obj,record); true }
@@ -105,5 +156,5 @@ fn custom_storage(obj:u64,record:u64,s:bytes) -> bool needs {native} {
         let key=reg(2);
         let attrs=call_guest(send,obj,selector_literal("attributesAtIndex:effectiveRange:"),2,reg(3),reg(4),0,0);
         result(call_guest(send,attrs,selector_literal("objectForKey:"),1,key,0,0,0)); true
-    } else { enumerate_attributes(obj,s) } } } } } } } } } } } }
+    } else { enumerate_attributes(obj,s) } } } } } } } } } } } } }
 }

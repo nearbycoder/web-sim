@@ -11,16 +11,18 @@ import { uttypeHostNames } from './uttype.mjs'
 import { photosUIHostNames } from './photosui.mjs'
 import { cryptoKitHostNames } from './cryptokit.mjs'
 import { networkHostNames } from './network.mjs'
+import { pencilKitMessage } from './pencilkit.mjs'
 
 export const uiClasses=makeUI()
 
 const extraViewClasses=new Set([
   'UISwitch','UISlider','UISegmentedControl','UIActivityIndicatorView','UIProgressView',
   'UITableView','UITableViewCell','UINavigationBar','UITabBar','UIWindow',
-  'SKView','WKWebView',
+  'SKView','WKWebView','PKCanvasView',
 ])
 const extraHostedReceivers=new Set([
   ...extraViewClasses,
+  'PKDrawing','PKToolPicker',
   'UIViewController','UINavigationController','UITabBarController',
   'UINavigationItem','UITabBarItem','UIScreen','NSIndexPath','NSArray','NSMutableArray',
   'CAGradientLayer','CAShapeLayer','CATextLayer',
@@ -74,6 +76,8 @@ export function motionMessage(g,obj,name,selector) {
 }
 export function hostedMessage(g,obj,selector) {
   const name=g.objName(obj)
+  const kind=g.objects.get(obj)?.base??name
+  if((kind==='PKCanvasView'||kind==='PKToolPicker'||kind==='PKDrawing')&&pencilKitMessage(g,obj,kind,selector))return
   if(motionMessage(g,obj,name,selector))return
   if(!g.foundation.run('hosted_message',obj,name,selector,uiClasses.view_class(name)||extraViewClasses.has(name),uiClasses.gesture_class(name)))return false
 }

@@ -418,27 +418,6 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     const [lo,hi]=vm.pair(text)
     vm.ret(lo,hi,0n)
   }],
-  ['_$sSS14_fromCodeUnits_8encoding6repairSS_Sb11repairsMadetSgx_q_mSbtSlRzs16_UnicodeEncodingR_0B4UnitQy_7ElementRtzr0_lFZ',vm=>{
-    const ptr=vm.x(0),encMeta=vm.x(1)
-    const encName=encMeta?(vm.typeAt?.(encMeta)?.name||vm.describe(encMeta)):''
-    const arr=ptr?vm.ptr(ptr):0
-    let text=''
-    if(arr&&vm.allocations?.has(arr)) {
-      const count=Number(vm.word(arr+16))
-      if(count>0&&count<=1048576) {
-        if(encName.includes('UTF16')) {
-          const bytes=vm.read(arr+32,count*2)
-          const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
-          let out=''; for(let i=0;i<count;i++)out+=String.fromCharCode(dv.getUint16(i*2,true))
-          text=out
-        } else {
-          text=utf8Dec.decode(vm.read(arr+32,count))
-        }
-      }
-    }
-    const [lo,hi]=vm.pair(text)
-    vm.ret(lo,hi,0n)
-  }],
   ['_$sSS_5radix9uppercaseSSx_SiSbtcSzRzlufC',vm=>{
     const ptr=vm.x(0),radix=Number(BigInt.asIntN(64,vm.reg(1))),upper=(vm.x(2)&1)!==0,meta=vm.x(3)
     const r=radix>=2&&radix<=36?radix:10

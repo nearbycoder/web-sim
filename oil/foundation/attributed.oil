@@ -1,7 +1,7 @@
 // Every NSRange in the Objective-C interface counts UTF-16 code units.
 // Build edits in a separate array, in order, then publish the result. A
 // string can be its own replacement and copied runs cannot alias later edits.
-private fn validate_range(loc:u64,n:u64,total:u64) -> u64 needs {native} {
+fn validate_range(loc:u64,n:u64,total:u64) -> u64 needs {native} {
     if loc>total || n>sat_sub(total,loc) {
         let left=concat_text(text("NSRange {"),stringify(numeric_ref(loc)));
         let size=concat_text(text(", "),stringify(numeric_ref(n)));
@@ -157,6 +157,69 @@ private fn attributed_substring(state:u64,loc:u64,n:u64) -> u64 needs {native} {
     copy_runs(runs,get_ref(state,"runs"),loc,end,0);
     make_object("NSAttributedString",attributed_state(substring(content,loc,end),runs))
 }
+private fn plain_run(inherit:u64,start:u64,end:u64) -> u64 needs {native} {
+    let run=copy_run(inherit,start,end);
+    if present(get_ref(inherit,"refs"),"NSAttachmentAttributeName") {
+        let key=text("NSAttachmentAttributeName");
+        drop_key(get_ref(run,"attrs"),key);
+        drop_key(get_ref(run,"refs"),key)
+    };
+    run
+}
+
+// Stop after one extra marker rather than splitting an entire untrusted
+// string on every U+FFFC. Only the first 128 attachments can be displayed.
+fn marker_offsets(content:u64,marker:u64) -> u64 needs {native} {
+    let out=new_array();
+    let n=ref_length(content);
+    for i in range(129) {
+        let start=if i==0 { 0 } else { sat_add(as_number(last_item(out)),1) };
+        let offset=item_index(substring(content,start,n),marker);
+        if offset>=sat_sub(n,start) { break };
+        append(out,numeric_ref(sat_add(start,offset)))
+    };
+    out
+}
+
+// A whole-value editor update may change text on both sides of an existing
+// inline image. Preserve the ordered markers within that update only when
+// the count matches and each old marker really carried an attachment.
+fn snapshot_attachments(storage:u64,change:TextRange,next:u64) -> u64 needs {native} {
+    let marker=scalar_text(65532);
+    if change.removed==0 || !contains_text(next,marker) { 0 } else {
+        let state=value_of(storage);
+        let prior=substring(get_ref(state,"text"),change.start,sat_add(change.start,change.removed));
+        let old=marker_offsets(prior,marker);
+        let offsets=marker_offsets(next,marker);
+        let count=ref_length(offsets);
+        let source=get_ref(state,"runs");
+        if count>128 || count!=ref_length(old) || !truthy(source) { 0 } else {
+            // A custom storage snapshots attachments only. Text between those
+            // sparse entries receives no borrowed styles from the next image.
+            let first=ref_item(source,find_run(source,change.start));
+            let inherit=if first!=0 && number(first,"start")<=change.start { first }
+                else { text_run(0,0,new_record(),new_record()) };
+            let runs=new_array();
+            let complete=fold i in range(count) with ok=true {
+                let item=sat_add(change.start,as_number(ref_item(old,i)));
+                let run=ref_item(source,find_run(source,item));
+                if !ok || run==0 || number(run,"start")>item ||
+                    !text_attachment(record_of(number(get_ref(run,"refs"),"NSAttachmentAttributeName"))) { false } else {
+                    let from=if i==0 { 0 } else { sat_add(as_number(ref_item(offsets,sat_sub(i,1))),1) };
+                    let at=as_number(ref_item(offsets,i));
+                    if at>from { merge_run(runs,plain_run(inherit,from,at)) };
+                    merge_run(runs,copy_run(run,at,sat_add(at,1)));
+                    true
+                }
+            };
+            if !complete { 0 } else {
+                let end=sat_add(as_number(last_item(offsets)),1);
+                if end<ref_length(next) { merge_run(runs,plain_run(inherit,end,ref_length(next))) };
+                make_object("NSAttributedString",attributed_state(next,runs))
+            }
+        }
+    }
+}
 private fn replace_attributed(state:u64,loc:u64,n:u64,other:u64,plain:u64) -> unit needs {native} {
     let content=get_ref(state,"text");
     let src=get_ref(state,"runs");
@@ -169,7 +232,7 @@ private fn replace_attributed(state:u64,loc:u64,n:u64,other:u64,plain:u64) -> un
     if other!=0 { copy_runs(runs,get_ref(other,"runs"),0,len,loc) }
     else { if len!=0 {
         let inherit=ref_item(src,find_run(src,smaller(loc,sat_sub(total,1))));
-        merge_run(runs,copy_run(inherit,loc,sat_add(loc,len)))
+        merge_run(runs,plain_run(inherit,loc,sat_add(loc,len)))
     } };
     copy_runs(runs,src,end,total,sat_add(loc,len));
     let suffix=concat_text(inserted,substring(content,end,total));
@@ -257,7 +320,19 @@ private fn edit_string(obj:u64,s:bytes) -> bool needs {native} {
     } else { false } } } }
 }
 private fn string_attributes(obj:u64,s:bytes,mutable:bool) -> bool needs {native} {
-    if equal(s,"init") || equal(s,"initWithString:") || equal(s,"initWithString:attributes:") {
+    if equal(s,"attributedStringWithAttachment:") {
+        let p=reg(2);
+        if p==0 || !text_attachment(record_of(p)) { result(0) } else {
+            let attrs=new_record();
+            let refs=new_record();
+            set_ref(attrs,"NSAttachmentAttributeName",text_attachment_value(p));
+            set_number(refs,"NSAttachmentAttributeName",p);
+            let content=scalar_text(65532);
+            let state=attributed_state(content,initial_runs(content,attrs,refs));
+            result(make_object(if mutable { "NSMutableAttributedString" } else { "NSAttributedString" },state))
+        };
+        true
+    } else { if equal(s,"init") || equal(s,"initWithString:") || equal(s,"initWithString:attributes:") {
         init_attributed(obj,s); true
     } else { if equal(s,"initWithAttributedString:") {
         set_value(obj,clone_attributed(attributed_value(reg(2)))); result(obj); true
@@ -274,7 +349,7 @@ private fn string_attributes(obj:u64,s:bytes,mutable:bool) -> bool needs {native
     } else { if equal(s,"copy") || equal(s,"copyWithZone:") || equal(s,"mutableCopy") || equal(s,"mutableCopyWithZone:") {
         let name=if begins(s,"mutable") { "NSMutableAttributedString" } else { "NSAttributedString" };
         result(make_object(name,clone_attributed(attributed_value(obj)))); true
-    } else { equal(s,"beginEditing") || equal(s,"endEditing") || mutable && edit_string(obj,s) } } } } } } }
+    } else { equal(s,"beginEditing") || equal(s,"endEditing") || mutable && edit_string(obj,s) } } } } } } } }
 }
 export fn attributed_message(obj:u64,name:bytes,s:bytes) -> bool needs {native} {
     if equal(name,"NSParagraphStyle") || equal(name,"NSMutableParagraphStyle") {

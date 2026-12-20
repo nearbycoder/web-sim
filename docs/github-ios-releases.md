@@ -35,32 +35,49 @@ The [release test](../tests/ios-github-releases.test.mjs) gives each unchanged b
 | Dabble | 1.0.0, 1.1.0, 1.2.0 | Open Today, scroll until its title appears, scroll back, return home and use Done to dismiss Settings. |
 | Axolotl | 1.0.0, 1.1.0, 1.2.0, 1.3.0 | Check Appearance in Settings. Tap New Note on iPad and verify the Notes badge changes from 2 to 3 and stays at 3 on the phone. |
 
-## Check editing and persistence
+## Check editing, attachments and reminders
 
-Run these additional Node tests after preparing the default cache. They look in `.work/github-ipas/` and skip cases whose IPA is missing. A custom `--cache` directory applies only to the preparation script and the release test it starts.
+Run these additional Node tests after preparing the default cache. They look in `.work/github-ipas/` and skip cases whose IPA is missing. A custom `--cache` directory applies only to the preparation script and the release test it starts. Use the full set to exercise attachment handling on all four Axolotl versions.
 
 ```sh
 node --test tests/ios-dabble-interactions.test.mjs tests/ios-services-oil-dabble.test.mjs \
-  tests/ios-editable-sheet.test.mjs tests/ios-axolotl-navigation.test.mjs \
+  tests/ios-dabble-worker-reminders.test.mjs tests/ios-editable-sheet.test.mjs
+
+node --test tests/ios-axolotl-navigation.test.mjs tests/ios-axolotl-attachments.test.mjs \
   tests/ios-axolotl-persistence.test.mjs tests/ios-representable-axolotl.test.mjs \
-  tests/ios-split-presentation.test.mjs
+  tests/ios-split-presentation.test.mjs tests/ios-visionkit.test.mjs
 ```
 
-- **Dabble 1.2.0** — [Create, find and edit a to-do](../tests/ios-dabble-interactions.test.mjs), including multiline notes and checklist rows. Complete and undo it, duplicate it, and move just the copy to Trash. On iPad, change tags and dates across launches. A [separate date test](../tests/ios-services-oil-dabble.test.mjs) advances one local day through a 23-hour daylight-saving transition in Los Angeles.
-- **Axolotl 1.3.0** — [Select notes](../tests/ios-axolotl-navigation.test.mjs) in compact and three-column layouts. [Create and edit a note](../tests/ios-axolotl-persistence.test.mjs), fold and unfold the Duo, reopen the note by title, then edit and reopen it again. The test checks note IDs, Unicode text and revision history across two fresh guests.
-- **All four Axolotl versions** — The [worker tests](../tests/ios-representable-axolotl.test.mjs) apply bold and quote formatting to a selected range, dismiss the keyboard, restart the guest and compare the reopened Markdown.
+### Dabble 1.2.0
+
+The [interaction tests](../tests/ios-dabble-interactions.test.mjs) create, find and edit to-dos with multiline notes and checklists. They exercise swipe and context actions after redraws, undo completion, duplicate a task and trash only the edited copy. Further checks move a task under a project heading, rename a nested project, convert a scheduled task to a project and verify the Logbook. On iPad, switching columns commits the project's title and notes. Dates and tags survive a cold launch.
+
+The reminder tests grant or deny simulated notification permission, edit a reminder's time, relaunch the app and complete a task to cancel its pending reminder. With permission denied, the scheduled task remains in Upcoming. Completing a daily task creates its next occurrence through Dabble's own logic. Web Sim schedules [one-time calendar notifications](ios-runtime.md#local-reminders). It rejects repeating triggers.
+
+The [date test](../tests/ios-services-oil-dabble.test.mjs) advances through a 23-hour local day in Los Angeles. The [worker test](../tests/ios-dabble-worker-reminders.test.mjs) moves a simulated clock across that transition, restarts before the reminder is due and suspends the guest through the due time. Dabble restores the task and resubmits the reminder. The worker posts it once on resume, with no external request.
+
+### Axolotl 1.0.0 through 1.3.0
+
+The [worker tests](../tests/ios-representable-axolotl.test.mjs) apply bold and quote formatting to a selected range, dismiss the keyboard, restart the guest and compare the reopened Markdown. The [attachment tests](../tests/ios-axolotl-attachments.test.mjs) use generated PNG, JPEG and text files. They cancel a selection, insert multiple items, edit around inline images and restore a removed photo through Version History. The tests compare attachment links, stored bytes and thumbnails after fresh launches. They also draw a sketch on iPhone and verify the saved image after editing and reopening its note.
+
+On **1.3.0**, the [navigation tests](../tests/ios-axolotl-navigation.test.mjs) reopen a selected note after Back, unfold and refold the Duo, and switch notes in a three-column iPad layout. The [persistence test](../tests/ios-axolotl-persistence.test.mjs) checks note IDs, Unicode text and revisions across two fresh guests. An additional iPad sketch check cancels one drawing, tries an empty insert and saves a larger drawing.
+
+The [Settings and availability tests](../tests/ios-visionkit.test.mjs) check that Appearance, Font and **Keep tags when exporting** survive device changes. The system Shortcuts destination and VisionKit scanning are unavailable. The tests exercise the preference without performing an export.
 
 The persistence checks use encrypted app storage with an isolated IndexedDB implementation in Node. The [sheet tests](../tests/ios-editable-sheet.test.mjs) check field and button bounds, keyboard clearance and scrolling. The [split-view tests](../tests/ios-split-presentation.test.mjs) verify tap targets, selected ranges and scroll positions across columns. Check final pixels and physical input separately in the browser.
 
 ## Try a build in the browser
 
-Preparation leaves the simulator library and browser data alone. To try either latest build, start Web Sim with `npm run dev`, then drag its cached IPA onto the page or use **Apps → +**. To install it in the local server library, run the corresponding command and refresh the tab.
+Preparation leaves the simulator library and browser data alone. To try either latest build, start Web Sim with `npm run dev`, then drag its cached IPA onto the page or use **Apps → +**. This stores the import in the browser's IndexedDB. For a server installation, run the corresponding command and refresh the tab.
 
 ```sh
 npm run ipa -- .work/github-ipas/Dabble-iOS-unsigned.ipa
 npm run ipa -- .work/github-ipas/Axolotl-iOS.ipa
 ```
 
-The server installer can replace the build already installed for that app. Use the isolated test command to compare versions without changing your library.
+The server installer can replace the build already installed for that app. Other tabs connected to the same server can see the install after refreshing. Use the isolated test command to compare versions without changing your library. For other device archives, see [accepted iOS formats and matching web builds](ios-runtime.md#install-and-launch).
 
-For a manual persistence check, reopen the same IPA revision in the same browser profile. In Dabble, leave the editor with **Done** or **Back** to commit local drafts and allow the delayed save to finish. In Axolotl, pause after editing for the app’s autosave, then select the note by its rendered title after reopening.
+For a manual persistence check, use the same build, tab and origin. Allow time for the app's delayed save before refreshing.
+
+- In Dabble, allow simulated notifications, choose **New To-Do**, enter a title and tap the calendar button. Turn on **Add Reminder**, choose a future local date and time, then tap **Done** in the picker and editor. Reopen **Upcoming** after reload. Keep the app running to check delivery in the simulator.
+- In Axolotl, open a note and choose **More → Attach → Photo**, **File** or **Sketch**. For a photo or document, select a small test file and press **Open**. For a sketch, draw a line and tap **Insert**. Edit next to the attachment, wait for autosave, reload and select the note by title. A sketch becomes a static PNG. See [picker and drawing limits](ios-runtime.md#attachments-and-sketches).

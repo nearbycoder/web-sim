@@ -115,6 +115,8 @@ export class IOSGestures {
   get refreshTop():number{return this.ui.refresh_top()}
   get swipe(){const id:number=this.ui.swipe_id();return id?{id,offset:points(this.ui.swipe_offset())}:undefined}
   beginPaint(){this.rows.clear();this.ui.clear_regions()}
+  get sourceOffset(){return points(this.ui.source_offset())}
+  sourceRegion=(r:Rect&{limit:number})=>points(this.ui.source_region(fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height),fixed(r.limit)))
   accessoryRegion=(r:Rect&{limit:number})=>points(this.ui.accessory_region(fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height),fixed(r.limit)))
   editorRegion=(r:Rect&{limit:number,caret:number,leading:number,index:number,initial:number})=>points(
     this.ui.editor_region(fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height),fixed(r.limit),fixed(r.caret),fixed(r.leading),r.index,fixed(r.initial)))
@@ -127,6 +129,8 @@ export class IOSGestures {
   }
 
   frame(scene:Scene,previous?:Scene) {
+    if(this.ui.source_offset()&&!scene.tree.some((p,i)=>p.axis===3&&previous?.tree[i]?.axis===3&&
+      previous.tree[i].type===p.type&&previous.tree[i].sheet===p.sheet))this.ui.source_reset()
     this.sceneCanGoBack=!!scene.canGoBack
     this.sceneBlocked=!!scene.alert||scene.tree.some(p=>(p.sheet||0)>0)
     if(previous&&previous.tree.length===scene.tree.length&&previous.menu?.length===scene.menu?.length&&!!previous.alert===!!scene.alert&&
@@ -151,7 +155,8 @@ export class IOSGestures {
   }
   wheel(dy:number,dx=0,x?:number,y?:number) {
     if(this.menu){this.menu.scroll=points(this.ui.wheel(fixed(this.menu.scroll),fixed(dy),fixed(this.menu.limit)));this.host.repaint()}
-    else if(x!==undefined&&y!==undefined&&(this.ui.accessory_wheel(x,y,fixed(dx),fixed(dy))||this.ui.editor_wheel(x,y,fixed(dy)))){
+    else if(x!==undefined&&y!==undefined&&(this.ui.accessory_wheel(x,y,fixed(dx),fixed(dy))||
+      this.ui.source_wheel(x,y,fixed(dx),fixed(dy))||this.ui.editor_wheel(x,y,fixed(dy)))){
       this.host.onTouchDown?.();this.cancel();this.host.repaint()
     }
     else{this.host.onTouchDown?.();this.cancel();this.host.pan(this.host.scroll()+dy)}

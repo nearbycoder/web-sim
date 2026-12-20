@@ -1,6 +1,7 @@
 import makeViews from '../wasm/views.mjs'
+import { pencilCanvas } from './pencilkit.mjs'
 import { hex } from './image.mjs'
-import { calendarInput, calendarNextDay } from './calendar.mjs'
+import { calendarInput, calendarNextDay, calendarWallValue } from './calendar.mjs'
 import { invokeGuestBlock, retainGuestBlock } from './services.mjs'
 import { doubleBits, recordScope } from './oil.mjs'
 import { swift, swiftCall } from './swift-wasm.mjs'
@@ -130,6 +131,7 @@ export const views=makeViews({
   clock_milliseconds:()=>Date.now(),
   iso_date:i=>pin(new Date(refs[i]).toISOString()),
   number_input:i=>pin(Number(refs[i])),
+  wall_date:i=>pin(calendarWallValue(guest,refs[i])),
   date_input:i=>pin(calendarInput(guest,refs[i])),
   next_day:i=>pin(calendarNextDay(guest,refs[i])),
   blank_input:i=>refs[i].trim()==='',
@@ -188,6 +190,8 @@ export const views=makeViews({
   selected_mime:(i,j)=>views.matches_mime(refs[i].type.mime||'',refs[j]),
   picker_type:name=>guest.frameworkType(name,0,8),
   picker_image:ref=>guest.pickerImage(ref),
+  attachment_preview:(ref,limit)=>pin(guest.pickerThumbnail(ref,limit)),
+  canvas_sync:(p,node,points)=>pencilCanvas(guest,p,refs[node],refs[points]),
   picker_getter:start=>views.named_type(context.name.slice(start,-5),0,true),
   extension_type:parent=>{
     const ext=guest.str().toLowerCase()
@@ -425,10 +429,11 @@ export const views=makeViews({
   // ForEach content and option builders.
   result_buffer:()=>guest.resultBuffer(),
   build_row:(callback,item,buffer,capture)=>{
-    const outer=guest.payloadStart
+    const outer=guest.payloadStart, elements=guest.payloadElements
     guest.payloadStart=guest.views.length
+    guest.payloadElements=guest.page?.elements?.length
     try {guest.call(callback,{0:item,8:buffer,20:capture,21:0})}
-    finally {guest.payloadStart=outer}
+    finally {guest.payloadStart=outer;guest.payloadElements=elements}
   },
   capture_view:(meta,p)=>guest.captureView(meta,p),
 
@@ -510,7 +515,10 @@ export function splitWidths(layout,room,compose=false) {
 // every SwiftUI superclass. A nested builder always gets its own page scope.
 export function viewOperation(scope,fn,op) {
   try {return viewCall(scope,fn,op)}
-  finally {if('outerPage' in scope)scope.guest.page=scope.outerPage}
+  finally {
+    if(scope.buildingRowActions)viewCall(scope,views.abort_row_actions)
+    if('outerPage' in scope)scope.guest.page=scope.outerPage
+  }
 }
 export function applyView(vm,name) {
   const cache=vm.viewOperations??=new Map()

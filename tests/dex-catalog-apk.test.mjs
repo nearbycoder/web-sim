@@ -121,8 +121,15 @@ test('Thumb Potato · dense PS5 catalog, search and encrypted offline restart',{
       await drain()
     }
     async function tap(predicate) {
-      const control = guest.accessibility().find(n=>!n.disabled && n.actions && predicate(n))
-      assert.ok(control)
+      const find = ()=>guest.accessibility().find(n=>!n.disabled && n.actions && predicate(n))
+      let control = find()
+      // Compose can publish Browse's search field a frame after navigation.
+      // Wait for its accessibility node before sending either pointer event.
+      if (!control) {
+        await paint()
+        control = find()
+      }
+      assert.ok(control,'Missing enabled guest control in '+labels.join(' | '))
       for (const phase of [0,1]) assert.ok(guest.pointer(phase,control.x+control.width/2,control.y+control.height/2))
       await paint()
     }

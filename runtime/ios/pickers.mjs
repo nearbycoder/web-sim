@@ -3,6 +3,10 @@ import { Readers } from './readers.mjs'
 import { displayThumbnail } from './image-codecs.mjs'
 import { deliverPhotosSelection } from './photosui.mjs'
 
+// The same immutable UIImage can appear on many successive editor frames.
+// Let each preview disappear with that image, independently of the guest.
+const previews=new WeakMap()
+
 // The picker transports bytes selected by this browser session. It never
 // accepts a host path. Imported URLs refer only to these guest-owned objects.
 export class Pickers extends Readers {
@@ -37,9 +41,18 @@ export class Pickers extends Readers {
     return super.registerSheet(item)
   }
 
-  pickerImage(ref) {
+  pickerThumbnail(ref,limit=96) {
     const object=this.objects.get(ref),image=object?.name==='UIImage'&&object.value
-    const thumbnail=image&&typeof image==='object'&&(image.thumbnail??=displayThumbnail(image))
+    if(!image||typeof image!=='object')return
+    if(limit===96||limit>96&&image.width<=96&&image.height<=96)return image.thumbnail??=displayThumbnail(image)
+    let cached=previews.get(image)
+    if(!cached)previews.set(image,cached=new Map())
+    if(!cached.has(limit))cached.set(limit,displayThumbnail(image,limit))
+    return cached.get(limit)
+  }
+
+  pickerImage(ref) {
+    const thumbnail=this.pickerThumbnail(ref)
     return this.element('image',thumbnail?{thumbnail}:{})
   }
 

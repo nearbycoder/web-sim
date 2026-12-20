@@ -142,7 +142,8 @@ for (const model of ['iphone-18-pro', 'iphone-duo']) {
 
 test('Axolotl changes tagged notes in place across the three iPad columns', fixture, async t => {
   const { expect, tap } = await launch(t, 'ipad-pro-13-m5')
-  expect('wide')
+  // RootView restores the first available note on regular-width launch.
+  expect('wide', welcome)
   for (const title of [welcome, cheatsheet, cheatsheet, welcome]) {
     tap(title)
     expect('wide', title)

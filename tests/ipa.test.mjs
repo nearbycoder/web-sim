@@ -4,6 +4,7 @@ import {strToU8,zipSync} from 'fflate'
 import {encode} from 'fast-png'
 import {arm64Fixture} from './arm64-fixture.mjs'
 import {digest,maxArchive,unpackIPA} from '../runtime/ios/package.mjs'
+import {checkPackage} from '../runtime/library.mjs'
 import {BundleResources,encodedResource,resourcePath,ipaRules as ipa,stageName} from '../runtime/ios/resources.mjs'
 
 const MiB=1024*1024
@@ -26,6 +27,39 @@ function archive(exe='Sample',data=program,extras={}) {
     ...extras,
   },{level:1})
 }
+test('device ZIPs require an explicit app filename and the same 128 MiB bound as IPAs',()=>{
+  for(const name of ['Demo.app.zip','Folder/Démo-IOS-UNSIGNED.ZIP']) {
+    assert.equal(checkPackage(name,maxArchive),'APP')
+    assert.throws(()=>checkPackage(name,maxArchive+1),/128 MiB/)
+  }
+  for(const name of ['Demo.zip','Demo-iOS-Simulator.zip','Demo.apk.zip','Demoapp.zip','Demo.app.zip.tmp','.app.zip']) {
+    assert.throws(()=>checkPackage(name,1),/Select an Android/)
+  }
+})
+test('a zipped device app can have a root or Payload directory, while IPA layout stays strict',async()=>{
+  const metadata=(platform='iphoneos',supported='iPhoneOS')=>strToU8(new TextDecoder().decode(info()).replace('</dict>',`
+    <key>DTPlatformName</key><string>${platform}</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>${supported}</string></array></dict>`))
+  const files=(dir,plist=metadata())=>({[dir+'Info.plist']:plist,[dir+'Sample']:program,[dir+'Help.txt']:strToU8('Hello')})
+  const root='Démo.app/'
+  const open=entries=>unpackIPA(zipSync(entries),undefined,'APP')
+  const [a,b]=await Promise.all([open(files(root)),open(files(directory))])
+  for(const {app,binary,resources} of [a,b]){
+    assert.equal(app.hashes.appZip,app.revision)
+    assert.equal(app.hashes.ipa,undefined)
+    assert.equal(app.bundle,'local.sample')
+    assert.deepEqual(binary,program)
+    assert.deepEqual(resources,{'Help.txt':encodedResource(strToU8('Hello'))})
+  }
+  assert.notEqual(a.app.revision,b.app.revision)
+  await assert.rejects(unpackIPA(zipSync(files(root))),/one main application/)
+  for(const bad of [info(),metadata('iphonesimulator'),metadata('iphoneos','iPhoneSimulator')])
+    await assert.rejects(open(files(root,bad)),/iOS device/)
+  for(const entries of [files('wrap/'+root),files('..\\'+root),{...files(root),...files(directory)}])
+    await assert.rejects(open(entries),/one main application/)
+  assert.equal((await unpackIPA(archive())).app.bundle,'local.sample')
+})
 function universal() {
   const file=new Uint8Array(8192),v=new DataView(file.buffer)
   v.setUint32(0,0xcafebabe)

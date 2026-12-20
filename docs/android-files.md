@@ -15,6 +15,14 @@ To replace a file atomically, create the temporary file on the same volume and r
 
 Names allow 255 UTF-8 bytes and paths allow 4,096 UTF-16 units. `StatFs` reports remaining whole 4 KiB blocks. Call `restat` to refresh its snapshot or use live `File` space queries. SQLite databases retain a 256 KiB limit. `ImageDecoder` accepts private JPEG files up to 1 MiB and PNG files up to 256 KiB. `BitmapFactory.decodeByteArray` accepts encoded slices up to 256 KiB. Images are limited to 4,096 pixels per side and 1,048,576 pixels total. For single-scan, 8-bit baseline JPEGs, `ImageDecoder` can also read up to 5,242,880 source pixels and downsample directly into that output budget. Its header listener receives the original dimensions. Use bounded stream reads for larger files. A Java byte array holds at most 1 MiB and a guest string holds at most 1,048,576 UTF-16 units.
 
+## Select files and media
+
+An app can request documents with `ACTION_OPEN_DOCUMENT` or `ACTION_GET_CONTENT` and photos or videos with `MediaStore.ACTION_PICK_IMAGES`. The [browser prompt](../web/file-picker.ts) shows the requesting app and its limits. Choose files and press **Open** to pass copies to the guest, or **Cancel** to return an empty result. Folder requests are canceled. The app cannot browse the host filesystem or photo library. Use test files because an app can retain or transmit the data you give it.
+
+Each prompt accepts up to 16 items, subject to the app's MIME types, selection count and remaining quota. Each item can be at most 1 MiB. A task can retain up to 4 MiB across all selections and up to 256 temporary read grants. Only one prompt can be pending. A conflicting request is canceled without replacing the first.
+
+The guest receives read-only content URIs, with multiple selections in `ClipData` order. Through [ContentResolver](../oil/dex/224-picker-content.oil) it can query the display name, size and MIME type and open independent input streams. The grants expose no host path. They survive Activity recreation in the same task and expire when the VM closes. Persistable URI permission is unavailable. To keep a selected attachment after a cold launch, the app must save its own copy in durable storage.
+
 ## Saved records
 
 Directory mutations and flushed writes share one encrypted `dexPreferences` record with committed preferences, scoped to the tab profile, package and APK revision. The browser writes the latest commit asynchronously. Closing the page can interrupt a pending write.
@@ -25,4 +33,13 @@ Directory mutations and flushed writes share one encrypted `dexPreferences` reco
 
 A malformed snapshot starts a temporary, empty task and leaves the saved record intact. Guest-local AndroidKeyStore software keys use a separate encrypted `dexKeystore` field. Replacing a key record or disposing of the task clears its previous in-memory key bytes.
 
-Run `node --test tests/dex-{files,cache-files,durable-files,large-reader,preferences,sqlite}.test.mjs` in Bash with a JDK and Android SDK 35 installed. The SDK fixtures exercise compiled Java callers, offline reloads, storage limits and rejected snapshots.
+## Verification
+
+Run the compiled Java fixtures in Bash with a JDK, Android platform 35 and Build Tools 35.0.0. They check offline reloads, storage limits, rejected snapshots, selection order and read grants. The [browser prompt tests](../tests/dex-picker-browser.test.mjs) use a simulated file input to check validation before reading, cancellation during reads and stale replies.
+
+```sh
+node --test tests/dex-{files,cache-files,durable-files,large-reader,preferences,sqlite}.test.mjs
+node --test tests/dex-{picker,picker-browser,text-selection}.test.mjs
+```
+
+For an end-to-end app replay with local file and media selections, see [the optional Slip fixture](github-android-releases.md#other-local-fixtures).

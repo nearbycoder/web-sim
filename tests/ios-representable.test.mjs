@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import MUnicorn from '@alexaltea/unicorn-js/aarch64'
+import { encode } from 'fast-png'
+import { renderPNG } from '../runtime/ios/graphics.mjs'
+import { imageFromData } from '../runtime/ios/image-codecs.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
 import { Views } from '../runtime/ios/views.mjs'
 import { arm64Fixture } from './arm64-fixture.mjs'
@@ -72,6 +75,31 @@ test('Objective-C allocations reserve declared ivars without writing a synthetic
   assert.ok(second>=first+410)
   const ordinary=g.object('NSString','host')
   assert.equal(g.word(ordinary+8),3n)
+})
+
+test('framework classes discovered after startup carry Swift reference metadata on both lookup paths', t=>{
+  const g=fixture(t)
+  const witness=g.symbol('_$sBoWV')
+  // Neither name is imported by this Mach-O. An Objective-C value may be
+  // bridged to Any even when its class was absent from the initial image.
+  for(const [name,cls] of [
+    ['NSTextAttachment',g.ptr(g.object('NSTextAttachment'))],
+    ['NSAttributedString',Number(g.call(g.symbol('_objc_getClass'),[g.cstring('NSAttributedString')])[0])],
+  ]) {
+    assert.equal(cls,g.symbol('_OBJC_CLASS_$_'+name))
+    assert.equal(g.ptr(cls-8),witness)
+    assert.equal(g.vwt.get(witness),8)
+    assert.equal(g.ptr(witness+64),8)
+    assert.equal(g.ptr(witness+72),8)
+    assert.equal(g.typesByAddress.get(cls)?.size,8)
+    assert.equal(g.typesByAddress.get(cls)?.name,name)
+    const source=g.alloc(8),target=g.alloc(16),ref=g.object(name)
+    g.put(source,ref)
+    g.put(target,0,1234)
+    g.call(g.ptr(witness+16),[target,source,cls])
+    assert.equal(g.ptr(target),ref)
+    assert.equal(g.ptr(target+8),1234)
+  }
 })
 
 test('bad class or class_ro_t metadata cannot authorize a guest allocation',t=>{
@@ -188,6 +216,84 @@ test('ARM64 representable thunks make once, update in place and dismantle the sa
   assert.equal(g.ptr(counters+40),textView)
   assert.deepEqual(totals(),[1,1,5,1])
   assert.throws(()=>g.input(1,'stale'),/no longer active/)
+})
+
+test('PencilKit retains the hosted view and calls its guest delegate once per accepted stroke', t=>{
+  const {g,textView:canvas,totals}=lifecycle(t,[
+    ['canvasViewDrawingDidChange:',[str(2,0,16),ldr(9,0,24),...increment(0),ret]],
+  ],(g,cls)=>{
+    const delegate=g.object('Test',undefined,cls)
+    g.put(delegate+24,g.alloc(8))
+    const canvas=send(g,g.object('PKCanvasView'),'init')
+    send(g,canvas,'setDrawingPolicy:',1)
+    send(g,canvas,'setDelegate:',delegate)
+    return canvas
+  })
+  g.render(1)
+  const delegate=send(g,canvas,'delegate')
+  const count=()=>g.ptr(g.ptr(delegate+24))
+  const node=()=>g.tree[1].elements[0]
+  const path=[0,0,15.5,30.25]
+  const action=node().action
+  assert.deepEqual(node(),{kind:'canvas',action:1,strokes:[],lineWidth:3,color:'#111111'})
+  assert.equal(g.canvasStroke(action,path),true)
+  path.fill(900)
+  assert.equal(count(),1)
+  assert.equal(g.ptr(delegate+16),canvas)
+  assert.equal(node().action,action)
+  const first=node().strokes
+  assert.equal(g.canvasStroke(action,[15.5,24.75]),true)
+  assert.equal(count(),2)
+  assert.equal(first.length,1)
+  assert.deepEqual(first[0].points,[0,0,15.5,30.25])
+  assert.throws(()=>g.input(action,'unrelated'),/no longer active/)
+  for (const points of [null,[],[1],[true,'oops'],[-1,0],[0,Infinity],[NaN,0],[0,4097],Array(4098).fill(0)]) {
+    assert.equal(g.canvasStroke(action,points),false)
+  }
+  assert.equal(g.canvasStroke(action+1,[1,1]),false)
+  assert.equal(count(),2)
+  node().strokes[0].points.fill(99)
+  g.collectHeap(true)
+  g.invalidateView(1)
+  g.advance()
+  assert.deepEqual(node().strokes.map(s=>s.points),[[0,0,15.5,30.25],[15.5,24.75]])
+  assert.equal(node().action,action)
+  assert.equal(g.canvasStroke(action,[55,55]),true)
+  assert.equal(count(),3)
+  send(g,canvas,'setDrawingEnabled:',0)
+  assert.equal(g.canvasStroke(action,[50,50]),false)
+  send(g,canvas,'setDrawingEnabled:',1)
+  send(g,canvas,'setDrawingPolicy:',2)
+  assert.equal(g.canvasStroke(action,[50,50]),false)
+  g.invalidateView(1)
+  g.advance()
+  assert.equal(node().disabled,true)
+  assert.equal(node().action,undefined)
+  assert.equal(count(),3)
+  g.invalidateView(0)
+  g.advance()
+  assert.equal(g.canvasStroke(action,[1,2]),false)
+  assert.equal(totals()[3],1)
+})
+
+test('a guest PencilKit delegate can restore the previous drawing during its callback', t=>{
+  const {g,textView:canvas}=lifecycle(t,[
+    // Load setDrawing:, move the canvas from x2 to x0, and tail call
+    // objc_msgSend with the drawing saved by the delegate in x2.
+    ['canvasViewDrawingDidChange:',[ldr(1,0,16),ldr(9,0,32),0xaa0203ea,ldr(2,0,24),0xaa0a03e0,0xd61f0120]],
+  ],(g,cls)=>{
+    const canvas=send(g,g.object('PKCanvasView'),'init')
+    const delegate=g.object('Test',undefined,cls)
+    g.put(delegate+16,g.cstring('setDrawing:'),send(g,canvas,'drawing'),g.symbol('_objc_msgSend'))
+    send(g,canvas,'setDelegate:',delegate)
+    return canvas
+  })
+  g.render(1)
+  const initial=send(g,canvas,'drawing')
+  const node=g.tree[1].elements[0]
+  assert.equal(g.canvasStroke(node.action,[8,10,12,11]),true)
+  assert.equal(send(g,canvas,'drawing'),initial)
+  assert.deepEqual(node.strokes,[])
 })
 
 test('a read-only text view exposes its contents without an editing action',t=>{
@@ -380,9 +486,14 @@ test('a text accessory rejects mismatched fields and invalid UTF-16 selections b
   const [item]=field.inputAccessoryView
   assert.deepEqual(item.menu,[{kind:'button',text:'Action',disabled:true}])
   const tap=(id,location,length)=>g.activate(item.action,{id,selectedRange:{location,length}})
+  assert.equal(g.selectText(field.action,{location:3,length:1}),true)
+  assert.equal(g.selectText(item.action,{location:0,length:1}),false)
+  assert.equal(g.selectText(field.action+5000,{location:0,length:1}),false)
+  assert.deepEqual(message(g,textView,'selectedRange').slice(0,2),[3n,1n])
   assert.throws(()=>tap(field.action+1,0,0),/no longer active/)
   assert.throws(()=>g.activate(field.action,{id:field.action}),/no longer active/)
   for (const [start,length] of [[-1,0],[1,-1],[1.2,1],[1,1],[2,0],[3,2]]) {
+    assert.equal(g.selectText(field.action,{location:start,length}),false)
     assert.throws(()=>tap(field.action,start,length),/Invalid input accessory selection/)
     assert.equal(g.ptr(context),0)
   }
@@ -574,4 +685,195 @@ test('Swift UTF16View.Iterator advances in UTF-8 bytes and buffers a trailing su
     assert.equal(g.byte(iterator+35),0xab)
   }
   assert.deepEqual(g.call(next,{20:iterator}).slice(0,2),[0n,1n])
+})
+
+const inlinePng=(width=192,height=64)=>renderPNG({x:0,y:0,width,height},[
+  {rect:[0,0,width,height],color:[45,167,93,1]},
+])
+
+test('ImageIO snapshots only bounded local guest file URLs, including escaped paths',t=>{
+  const g=fixture(t)
+  const image=Buffer.from(inlinePng())
+  const open=url=>Number(g.call(g.symbol('_CGImageSourceCreateWithURL'),[url,0])[0])
+  const read=url=>open(g.object('NSURL',url))
+  g.files.set('/guest/Documents/field notes.png',image)
+  const path='file:///guest/Documents/field%20notes.png'
+  const source=read(path)
+  assert.ok(source)
+  image.fill(0)
+  g.files.delete('/guest/Documents/field notes.png')
+  assert.deepEqual([...g.property(source).png],[...inlinePng()])
+  const thumbnail=Number(g.call(g.symbol('_CGImageSourceCreateThumbnailAtIndex'),[
+    source,0,g.object('NSDictionary',{kCGImageSourceThumbnailMaxPixelSize:48}),
+  ])[0])
+  assert.equal(g.property(thumbnail).width,48)
+  assert.equal(g.property(thumbnail).height,16)
+  assert.equal(read(path),0)
+  g.files.set(path,inlinePng())
+  assert.equal(open(g.object('NSString',path)),0)
+  for(const url of ['https://invalid.example/image','file://host/share/img.png','/guest/Documents/field.png']){
+    g.files.set(url,inlinePng())
+    assert.equal(read(url),0)
+  }
+  for(const invalid of [null,new Uint8Array(8*1024*1024+1),new Uint8Array([1,2,3])]){
+    g.files.set(path,invalid)
+    assert.equal(read(path),0)
+  }
+})
+
+test('Vision image requests report unavailable recognition without observations or permission changes',t=>{
+  const g=fixture(t)
+  const request=send(g,g.object('VNRecognizeTextRequest'),'init')
+  assert.equal(send(g,request,'usesLanguageCorrection'),1)
+  send(g,request,'setUsesLanguageCorrection:',0)
+  send(g,request,'setRecognitionLevel:',1)
+  assert.equal(send(g,request,'usesLanguageCorrection'),0)
+  assert.equal(send(g,request,'recognitionLevel'),1)
+  const handler=send(g,g.object('VNImageRequestHandler'),'initWithCGImage:options:',
+    g.object('CGImage',imageFromData(inlinePng())),g.object('NSDictionary',{}))
+  const requests=g.object('NSArray',[request]),error=g.alloc(8)
+  assert.equal(send(g,handler,'performRequests:error:',requests,error),0)
+  assert.deepEqual(g.property(g.ptr(error)),{domain:'NSCocoaErrorDomain',code:3328})
+  assert.equal(send(g,handler,'performRequests:error:',requests,0),0)
+  assert.equal(send(g,request,'results'),0)
+  assert.equal(g.waiters.length,0)
+})
+
+test('NSTextAttachment survives attribute dictionary round trips and never leaks onto plain replacements',t=>{
+  const g=fixture(t)
+  const contents=g.object('NSData',inlinePng()),type=g.object('NSString','public.png')
+  const attachment=send(g,g.object('NSTextAttachment'),'initWithData:ofType:',contents,type)
+  assert.equal(send(g,attachment,'contents'),contents)
+  assert.equal(send(g,attachment,'fileType'),type)
+  const key=g.object('NSString','NSAttachmentAttributeName')
+  const make=p=>send(g,g.symbol('_OBJC_CLASS_$_NSMutableAttributedString'),'attributedStringWithAttachment:',p)
+  const attribute=(s,i)=>send(g,s,'attribute:atIndex:effectiveRange:',key,i,0)
+  assert.equal(make(0),0)
+  assert.equal(make(g.object('NSString','invalid')),0)
+  const original=make(attachment),copy=send(g,original,'mutableCopy')
+  const state=g.property(attachment)
+  const apply=value=>send(g,copy,'setAttributes:range:',g.object('NSDictionary',{NSAttachmentAttributeName:value}),0,1)
+  apply(state)
+  assert.equal(attribute(copy,0),attachment)
+  apply({...state})
+  assert.notEqual(attribute(copy,0),attachment)
+  apply(state)
+  send(g,copy,'replaceCharactersInRange:withString:',0,1,g.object('NSString','plain'))
+  assert.equal(attribute(copy,0),0)
+  assert.equal(attribute(original,0),attachment)
+  assert.equal(g.property(send(g,original,'string')),'\uFFFC')
+  assert.equal(g.property(send(g,copy,'string')),'plain')
+})
+
+test('ARM64 text view projects bounded UTF-16 thumbnails and tracks later attachment image changes',t=>{
+  const {g,textView}=lifecycle(t)
+  const attachment=send(g,g.object('NSTextAttachment'),'init')
+  const image=g.object('UIImage',imageFromData(inlinePng(768,256)))
+  send(g,attachment,'setImage:',image)
+  assert.equal(send(g,attachment,'image'),image)
+  const bounds=[-2,4,108.5,36]
+  bounds.forEach((v,i)=>g.double(i,v))
+  send(g,attachment,'setBounds:')
+  const plain=g.object('NSString','📝\uFFFC')
+  const text=send(g,g.object('NSMutableAttributedString'),'initWithString:',plain)
+  const rich=send(g,g.symbol('_OBJC_CLASS_$_NSAttributedString'),'attributedStringWithAttachment:',attachment)
+  send(g,text,'appendAttributedString:',rich)
+  send(g,text,'appendAttributedString:',rich)
+  send(g,textView,'setAttributedText:',text)
+  const field=()=>g.tree[1].elements[0]
+  g.render(1)
+  const first=field().attachments
+  assert.equal(field().value,'📝\uFFFC\uFFFC\uFFFC')
+  assert.deepEqual(first.map(({location,length,width,height})=>[location,length,width,height]),[
+    [3,1,108.5,36],[4,1,108.5,36],
+  ])
+  assert.match(first[0].thumbnail,/^data:image\/png;base64,/)
+  const preview=imageFromData(Buffer.from(first[0].thumbnail.split(',')[1],'base64'))
+  assert.deepEqual([preview.width,preview.height],[384,128])
+  const update=()=>{
+    g.invalidateView(1)
+    g.advance()
+  }
+  send(g,attachment,'setImage:',g.object('UIImage',imageFromData(inlinePng(5,7))))
+  update()
+  assert.notEqual(first[0].thumbnail,field().attachments[0].thumbnail)
+  g.input(field().action,'📝\uFFFC before\uFFFC\uFFFC after')
+  assert.deepEqual(field().attachments.map(a=>a.location),[10,11])
+  g.input(field().action,'📝\uFFFC before\uFFFC after')
+  assert.deepEqual(field().attachments.map(a=>a.location),[10])
+  send(g,attachment,'setImage:',0)
+  update()
+  assert.equal(field().attachments,undefined)
+})
+
+test('attachment projection caps repeated image runs and skips unbacked replacement characters',t=>{
+  const {g,textView}=lifecycle(t)
+  const attachment=send(g,g.object('NSTextAttachment'),'init')
+  let seed=31
+  const data=Uint8Array.from({length:384*384*4},()=>{
+    seed=(Math.imul(1664525,seed)+1013904223)>>>0
+    return seed>>>24
+  })
+  const image=imageFromData(encode({width:384,height:384,channels:4,depth:8,data}))
+  send(g,attachment,'setImage:',g.object('UIImage',image))
+  const key=g.object('NSString','NSAttachmentAttributeName')
+  const text=send(g,g.object('NSMutableAttributedString'),'initWithString:',g.object('NSString','A\uFFFC'.repeat(160)))
+  send(g,text,'addAttribute:value:range:',key,attachment,0,320)
+  send(g,textView,'setAttributedText:',text)
+  g.render(1)
+  const field=g.tree[1].elements[0]
+  assert.equal(field.attachments.length,128)
+  assert.ok(field.attachments.reduce((n,a)=>n+a.thumbnail.length,0)<=1048576)
+  assert.equal(field.attachments.at(-1).location,255)
+  assert.equal(field.value.length,320)
+})
+
+test('Swift code-unit conversion respects native slice offsets, repair policy and physical storage bounds',t=>{
+  const g=fixture(t)
+  const convert=g.symbol('_$sSS14_fromCodeUnits_8encoding6repairSS_Sb11repairsMadetSgx_q_mSbtSlRzs16_UnicodeEncodingR_0B4UnitQy_7ElementRtzr0_lFZ')
+  const array=g.frameworkType('Array'),slice=g.frameworkType('ArraySlice')
+  const utf8=g.frameworkType('UTF8'),utf16=g.frameworkType('UTF16')
+  const source=g.alloc(32)
+  const invoke=(encoding,collection=slice,repair=1)=>{
+    const [lo,hi,changed]=g.call(convert,[source,encoding,repair,collection,encoding])
+    return [hi?g.swiftString(lo,hi):undefined,changed]
+  }
+  function storage(text,encoding) {
+    const data=Buffer.from(text,encoding)
+    const owner=g.alloc(32+data.length),base=owner+32
+    const count=encoding==='utf16le'?data.length/2:data.length
+    g.put(owner,0,0,count,2*count)
+    g.write(base,data)
+    g.put(source,owner,base,0,count*2+1)
+    return {base,owner,count}
+  }
+  const {owner,base,count}=storage('a\uFEFF📝bc','utf16le')
+  assert.deepEqual(invoke(utf16,array),['a\uFEFF📝bc',0n])
+  g.put(source,owner,base,1,4*2+1)
+  assert.deepEqual(invoke(utf16),['\uFEFF📝',0n])
+  g.put(source,owner,base-8,5,8*2+1)
+  assert.deepEqual(invoke(utf16),['\uFEFF📝',0n])
+  g.put(source,owner,base,3,4*2+1)
+  assert.deepEqual(invoke(utf16),['\uFFFD',1n])
+  assert.deepEqual(invoke(utf16,slice,0),[undefined,0n])
+  g.put(source,owner,base,count,count*2+1)
+  assert.deepEqual(invoke(utf16),['',0n])
+  for(const [p,start,taggedEnd] of [[base,2,1],[base,0,2*count+3],[base,1,4],[base-2,0,3],[base+1,0,3]]){
+    g.put(source,owner,p,start,taggedEnd)
+    assert.deepEqual(invoke(utf16),[undefined,0n])
+  }
+  g.put(owner+16,count+1)
+  assert.deepEqual(invoke(utf16,array),[undefined,0n])
+  const bytes=storage('a\uFEFFé📝z','utf8')
+  g.put(source,bytes.owner,bytes.base,1,2*(bytes.count-1)+1)
+  assert.deepEqual(invoke(utf8),['\uFEFFé📝',0n])
+  g.put(source,bytes.owner,bytes.base,4,2*5+1)
+  assert.deepEqual(invoke(utf8),['\uFFFD',1n])
+  assert.deepEqual(invoke(utf8,slice,0),[undefined,0n])
+  const literal='\uFEFFSwift in-memory text 📝'
+  const long=storage(literal,'utf8')
+  assert.deepEqual(invoke(utf8,array),[literal,0n])
+  assert.equal(g.string(long.base,long.count),literal.slice(1))
+  storage(literal,'utf16le')
+  assert.deepEqual(invoke(utf16,array),[literal,0n])
 })

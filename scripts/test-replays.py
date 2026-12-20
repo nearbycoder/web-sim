@@ -55,7 +55,7 @@ def main():
     parser.add_argument("--catalog", type=fixture, metavar="JSON", help="replay the full PS5 catalog with --thumb")
     parser.add_argument("--okhttp", action="store_true", help="compile the SDK probe against --thumb's OkHttp library")
     parser.add_argument("--cosmos-apk", type=fixture, metavar="APK", help="restore the local Cosmos demo")
-    parser.add_argument("--slip", type=fixture, metavar="APK", help="verify Slip through its custom TLS boundary")
+    parser.add_argument("--slip", type=fixture, metavar="APK", help="exercise Slip tabs, drafts, file selection and settings offline")
     parser.add_argument("--auth-ipa", type=fixture, metavar="IPA", help="replay the offline sign-in callback fixture")
     args = parser.parse_args()
     if (args.catalog or args.okhttp) and not args.thumb:
@@ -78,6 +78,7 @@ def main():
         if apps:
             replay("dex-ime-apk", apps)
             replay("dex-okhttp-apk", apps)
+            replay("dex-library-apk", apps)
         if args.catalog:
             replay("dex-catalog-apk", {"WEB_SIM_TEST_THUMB_APK": args.thumb,
                                        "WEB_SIM_TEST_PS5_CATALOG": args.catalog})

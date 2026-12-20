@@ -43,6 +43,13 @@ export class Views extends Pickers {
     viewCall(this,views.write_binding,id,p,size)
   }
   input(id,text) {return this.sendControl(id,true,text)}
+  selectText(id,selectedRange) {
+    return Number.isSafeInteger(id)&&id>0&&!!selectedRange&&viewCall({guest:this,selectedRange},views.select_text,id)
+  }
+  canvasStroke(id,points) {
+    if(!Number.isSafeInteger(id)||id<=0||!Array.isArray(points))return false
+    return viewCall({guest:this,points},views.commit_canvas,id)
+  }
   activate(id,inputAccessory) {return this.sendControl(id,false,undefined,inputAccessory)}
   sendControl(id,editing,text,inputAccessory) {
     const action=this.actions.get(id)

@@ -95,9 +95,10 @@ test('offline session details load the VM, render a diff, and return to the conv
   {skip:!demo,timeout:90000},async t=>{
     const {app,binary,resources}=await unpackIPA(await readFile(demo))
     let network=0,matched=false,capabilities=0,previewCount=0,reported=[]
+    const blocked=()=>{network++;throw Error('External access is disabled in the local demo')}
     const received=new Set(),decoder=new TextDecoder()
     const guest=new Views(uc,binary,{oil,resources,app,bundle:app.bundle,
-      display:metrics(byId.get('iphone-18-pro')),request:()=>{network++;return {error:-1009}}})
+      display:metrics(byId.get('iphone-18-pro')),request:blocked,webSocket:blocked,authenticate:blocked,openURL:blocked})
     t.after(()=>guest.close())
     const respond=guest.protocolResponse.bind(guest)
     guest.protocolResponse=(request,...args)=>{
@@ -158,6 +159,51 @@ test('offline session details load the VM, render a diff, and return to the conv
     assert.ok(lines.length>1)
     assert.ok(lines.some(line=>line.elements.some(e=>e.attributed&&e.text?.length)))
     assert.ok(new Set(lines.map(p=>p.elements.at(-1)?.text)).size>1)
+    const diffAction=id=>tap(items('DiffViewer').find(e=>e.identifier===id))
+    const scrollTo=(id,sequence)=>{
+      diffAction(id)
+      const rows=pages('DiffLineRow')
+      const targets=rows.filter(p=>p.scrollTarget)
+      assert.equal(targets.length,1)
+      assert.deepEqual(targets[0].scrollTarget,{sequence,anchorX:.5,anchorY:0})
+      return rows.indexOf(targets[0])
+    }
+    const first=scrollTo('diff.next',1)
+    assert.ok(scrollTo('diff.next',2)>first)
+    assert.equal(scrollTo('diff.previous',3),first)
+    const options=()=>{
+      tap(items('DiffViewer').find(e=>e.children?.some(c=>c.system==='ellipsis')))
+      const menu=guest.menu.elements
+      const choices=menu.find(e=>e.kind==='picker').children
+      assert.ok(choices.every(e=>e.action))
+      assert.equal(choices.filter(e=>e.selected).length,1)
+      return {selected:choices.find(e=>e.selected).text,choose:name=>tap(choices.find(e=>e.text===name)),
+        wrap:menu.find(e=>e.kind==='toggle')}
+    }
+    const initial=options()
+    assert.equal(initial.selected,'Automatic')
+    assert.equal(guest.tree[lines[0].parent].axis,3)
+    tap(initial.wrap)
+    assert.equal(guest.tree[pages('DiffLineRow')[0].parent].axis,2)
+    const wrapped=options()
+    assert.equal(wrapped.wrap.selected,!initial.wrap.selected)
+    wrapped.choose('Side by side')
+    const pairs=pages('DiffLineRow')
+    assert.ok(pairs.length>1&&pairs.every(p=>p.elements.length===3))
+    assert.ok(pairs.some((p,i)=>p.stackPair===1&&pairs[i+1]?.stackPair===2))
+    assert.ok(pairs.some(p=>p.stackPair===3))
+    assert.ok(scrollTo('diff.next',4)>0)
+    const split=options()
+    assert.equal(split.selected,'Side by side')
+    assert.equal(split.wrap,undefined)
+    split.choose('Unified')
+    assert.equal(pages('DiffLineRow').length,lines.length)
+    assert.ok(pages('DiffLineRow').every(p=>!p.stackPair))
+    const unified=options()
+    assert.equal(unified.selected,'Unified')
+    assert.equal(unified.wrap.selected,wrapped.wrap.selected)
+    unified.choose('Automatic')
+    assert.equal(pages('DiffLineRow').length,lines.length)
     guest.back()
     assert.equal(pages('ChangedFileRow').length,changes.length)
     assert.equal(uses(),1)

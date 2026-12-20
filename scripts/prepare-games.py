@@ -61,6 +61,25 @@ GAMES = [
         "iOS-unsigned.ipa": "c66236132d621f4d2c99413299a9848f8e4a7485276846fc214c947e6e8c15b4",
         "Web.zip": "e48cdb5f87b8d04f82ea3dcb88ead4b295699624c0a6d4f206581121f84221c6",
     }),
+    ("claw", "claw-and-effect", "Claw-And-Effect", "v1.1.1", {
+        "Android.apk": "911c114eff5185bd3d8346b8990da69a2c4700b201a2103adf79331cf2fdf55f",
+        "iOS-unsigned.ipa": "49c063864bd7d109cb1dd0da79dafe4e926b1e74a46f95abfe7268c1ff637824",
+        "Web.zip": "7dad516737b42b71d72f5c4ecd7076094996945fce589bc395631c97070915f2",
+    }),
+    ("windwick", "windwick", "Windwick", "v0.5.1", {
+        "Android.apk": "9d24b2dea541cbe0def1045f04ac963cdbe400b2ae7f2d5e7910a56add7c85c6",
+        "iOS-unsigned.zip": "6bb43d096ff0faeff9112262ef97992667e12c102805835177ba5de79cc03236",
+        "Web.zip": "6b668d2a8f887a53b157f01a82bde9580c20f87b720a2f1868134c0b463f68e7",
+    }),
+    ("fizzlift", "fizzlift", "Fizzlift", "v1.4.0", {
+        "Android.apk": "0cdd24dbbc9df0b4d3290c8e99dc9ae532e954c5ca83a6d0cf7dfe18bc9003f7",
+        "iOS-unsigned.zip": "fd78df4bdcee17bfc292f074e7b9cc276f6d5b12f671d5e48d690f1c24bc4462",
+        "Web.zip": "a48072a5bd7a344e25b3057de1feded32e7443cb6715b02e372c507061f05b4b",
+    }),
+    ("thawline", "thawline", "Thawline", "v1.0.2", {
+        "Android.apk": "21c97c056a2671e2df716dbb23b93db735f142a6556d5a0652a7d1fb7d28c303",
+        "Web.zip": "322192722f5955b78659b98984062a7e82d5dc517e193cbcc1d1e5d4123d2776",
+    }),
 ]
 
 # The GitHub tag can differ from the product version in Unity and the APK.
@@ -70,18 +89,24 @@ RELEASE_NAMES = {
     ("silt", "Android.apk"): "Silt-and-Steel-Android-arm64.apk",
     ("ebbfall", "Android.apk"): "ebbfall-1.0.1-android.apk",
     ("ebbfall", "iOS-unsigned.ipa"): "ebbfall-1.0.1-ios-unsigned.ipa",
+    ("windwick", "Android.apk"): "Windwick-Android-arm64.apk",
+    ("windwick", "Web.zip"): "Windwick-WebGL.zip",
+    ("fizzlift", "Android.apk"): "Fizzlift-Android-arm64.apk",
+    ("fizzlift", "Web.zip"): "Fizzlift-WebGL.zip",
 }
 # These releases publish a complete static player only on gh-pages. Web.zip
-# pins the corresponding codeload archive. Extract only its play/ subtree.
+# pins the corresponding codeload archive. Claw serves the player at the root.
 PAGES_COMMITS = {
     "ebbfall": "38bc65a240273f6abdd84d779b7fa94cabbdc920",
     "hills": "18d132e3c6a2e371501f04ff68113d57115302ba",
+    "claw": "22cbd2bac1d3d0e18c76fdca880ab91271dc439f",
 }
-# These two players pair directly with the APK. Pin their project IDs in
+# These players pair directly with the APK. Pin their project IDs in
 # place of the independent bundle identifier normally read from Info.plist.
 WEB_BUNDLES = {
     "tokens": "com.nearbycoder.onebilliontokens",
     "silt": "com.nearbycoder.siltandsteel",
+    "thawline": "com.nearbycoder.thawline",
 }
 
 # Silt publishes its Web player in docs/play, with shared loading art and
@@ -184,31 +209,30 @@ def _is_safe_zip_path(member):
     return bool(parts) and all(part not in ("", ".", "..", "/") for part in parts)
 
 
-def _find_ios_bundle(app, prefix, is_ipa):
-    expected = f"Payload/{prefix}.app/" if is_ipa else f"{prefix}.app/"
-    if expected + "Info.plist" in app.namelist():
-        return expected
+def _find_ios_bundle(app, prefix, archive_path):
+    # Windwick zips Payload/*.app, while Fizzlift zips the device .app itself.
+    # Ordinary IPAs and simulator archives must still use their usual layout.
+    if archive_path.name.endswith("iOS-unsigned.zip"):
+        roots = {".", "Payload"}
+    else:
+        roots = {"Payload"} if archive_path.suffix.lower() == ".ipa" else {"."}
     matches = []
     for member in app.namelist():
-        if not _is_safe_zip_path(member):
+        if not member.endswith(".app/Info.plist") or not _is_safe_zip_path(member):
             continue
-        parts = PurePosixPath(member).parts
-        if is_ipa:
-            if len(parts) == 3 and parts[0] == "Payload" and parts[1].endswith(".app") and parts[2] == "Info.plist":
-                matches.append(f"Payload/{parts[1]}/")
-        else:
-            if len(parts) == 2 and parts[0].endswith(".app") and parts[1] == "Info.plist":
-                matches.append(f"{parts[0]}/")
+        bundle = PurePosixPath(member).parent
+        if str(bundle.parent) in roots:
+            matches.append(f"{bundle}/")
     if len(matches) != 1:
-        raise ValueError(f"Expected a single iOS .app Info.plist, found {matches!r}")
+        raise ValueError(f"Expected a single iOS .app Info.plist for {prefix}, found {matches!r}")
     return matches[0]
 
 
 def read_ios_metadata(archive_path, prefix, tag):
-    """Verify and extract iOS app metadata from either an .ipa or iOS-Simulator.zip."""
+    """Verify and extract metadata from device and simulator app archives."""
     archive_path = Path(archive_path)
-    is_ipa = archive_path.suffix.lower() == ".ipa"
-    expected_platform = "iphoneos" if is_ipa else "iphonesimulator"
+    device = archive_path.suffix.lower() == ".ipa" or archive_path.name.endswith("iOS-unsigned.zip")
+    expected_platform = "iphoneos" if device else "iphonesimulator"
     expected_version = tag.removeprefix("v")
     with ZipFile(archive_path) as app:
         for zi in app.infolist():
@@ -216,7 +240,7 @@ def read_ios_metadata(archive_path, prefix, tag):
                 raise ValueError(f"Unsafe path in iOS archive: {zi.filename}")
             if stat.S_ISLNK(zi.external_attr >> 16):
                 raise ValueError(f"Symlink not allowed in iOS archive: {zi.filename}")
-        bundle = _find_ios_bundle(app, prefix, is_ipa)
+        bundle = _find_ios_bundle(app, prefix, archive_path)
         info = plistlib.loads(app.read(bundle + "Info.plist"))
         executable = info.get("CFBundleExecutable", "")
         if not isinstance(executable, str) or not _is_safe_zip_path(executable) or "/" in executable:
@@ -249,7 +273,7 @@ def read_ios_metadata(archive_path, prefix, tag):
 def ios_icon(archive_path, prefix):
     """An inline SVG favicon can accompany an actual iOS launcher icon."""
     with ZipFile(archive_path) as app:
-        bundle = _find_ios_bundle(app, prefix, archive_path.suffix.lower() == ".ipa")
+        bundle = _find_ios_bundle(app, prefix, archive_path)
         for name in ("AppIcon76x76@2x~ipad.png", "AppIcon60x60@2x.png"):
             if bundle + name in app.namelist():
                 # Reuse the browser's Oil decoder for Apple's premultiplied CgBI format.
@@ -263,12 +287,12 @@ def ios_icon(archive_path, prefix):
 
 def find_ios_asset(hashes):
     for kind in hashes:
-        if kind == "iOS-Simulator.zip" or kind.lower().endswith(".ipa"):
+        if kind in ("iOS-Simulator.zip", "iOS-unsigned.zip") or kind.lower().endswith(".ipa"):
             return kind
     return None
 
 
-def extract_web_bundle(web_zip, prefix, out_dir, commit=None):
+def extract_web_bundle(web_zip, prefix, out_dir, commit=None, subdir="play/"):
     """Safely extract a Unity WebGL archive strictly inside out_dir/web."""
     out_dir = Path(out_dir)
     web_root = (out_dir / "web").resolve()
@@ -276,9 +300,9 @@ def extract_web_bundle(web_zip, prefix, out_dir, commit=None):
     with ZipFile(web_zip) as app:
         if commit and app.comment != commit.encode("ascii"):
             raise ValueError("Unexpected commit in GitHub Pages archive")
-        source = f"{prefix}-{commit}/play/" if commit else prefix + "-Web/"
+        source = f"{prefix}-{commit}/{subdir}" if commit else prefix + "-Web/"
         if commit and source + "index.html" not in app.namelist():
-            raise ValueError("Missing play/index.html in GitHub Pages archive")
+            raise ValueError(f"Missing {subdir}index.html in GitHub Pages archive")
         for zi in app.infolist():
             member = zi.filename
             if stat.S_ISLNK(zi.external_attr >> 16):
@@ -333,7 +357,7 @@ def web_host(web_root):
     if not index.is_file():
         raise ValueError("Missing required WebGL file: index.html")
     text = index.read_text(encoding="utf-8")
-    script = re.search(r'<script\b[^>]*\bsrc=["\'](?:\./)?((?:runtime|start|boot)\.js)(?:\?[\da-f]+)?["\']', text)
+    script = re.search(r'<script\b[^>]*\bsrc=["\'](?:\./)?((?:runtime|start|boot|arcade)\.js)(?:\?[\da-f]+)?["\']', text)
     if script:
         return web_root / script[1]
     if UNITY_CALL.search(text):
@@ -352,19 +376,24 @@ def web_asset(web_root, name, size=None):
     return asset
 
 
-def verify_gzip(asset, role, raw_size=None):
+def verify_unity_header(stream, name, role):
     expected = {
+        "loader": b"function createUnityInstance(",
         "codeUrl": b"\x00asm", "frameworkUrl": b"var unityFramework",
         "dataUrl": b"UnityWebData1.0\x00", "phoneDataUrl": b"UnityWebData1.0\x00",
         "continuation": b"",
     }[role]
+    header = stream.read(64)
+    if role in ("frameworkUrl", "loader"):
+        header = header.lstrip()
+    if not header.startswith(expected):
+        raise ValueError(f"Invalid Unity WebGL {role} header in {name}")
+
+
+def verify_gzip(asset, role, raw_size=None):
     try:
         with gzip.open(asset) as stream:
-            header = stream.read(64)
-            if role == "frameworkUrl":
-                header = header.lstrip()
-            if not header.startswith(expected):
-                raise ValueError(f"Invalid Unity WebGL {role} header in {asset.name}")
+            verify_unity_header(stream, asset.name, role)
             # Read the trailer to check the CRC and detect truncation.
             while stream.read(1024 * 1024):
                 pass
@@ -411,7 +440,45 @@ def verify_page_assets(web_root, host, version):
     return table
 
 
-def verify_unityweb(web_root, host):
+def verify_arcade_assets(web_root, host, version):
+    """Read the publisher's JSON assignment as data, never as JavaScript."""
+    index = web_asset(web_root, "index.html").read_text(encoding="utf-8")
+    scripts = re.findall(r'<script\s+src="([^"]+)" defer></script>', index)
+    if scripts != ["release.js", "arcade.js"]:
+        raise ValueError("Missing or misordered Claw & Effect scripts")
+    source = web_asset(web_root, "release.js").read_text(encoding="utf-8")
+    match = re.fullmatch(r"\s*window\.clawRelease\s*=\s*(\{.*\});\s*", source, re.DOTALL)
+    if not match or "const release = window.clawRelease;" not in host:
+        raise ValueError("Invalid Claw & Effect release table")
+    release = json.loads(match[1])
+    product = release.get("version")
+    if ("productVersion:release.version" not in host or not isinstance(product, str)
+            or not product or (version is not None and product != version)):
+        raise ValueError("Unexpected Unity product version in release.js")
+    refs = {}
+    for key, suffix in (("loader", "loader.js"), ("dataUrl", "data.unityweb"),
+                        ("frameworkUrl", "framework.js.unityweb"), ("codeUrl", "wasm.unityweb")):
+        field = "loaderUrl" if key == "loader" else key
+        binding = "loader.src = release.loaderUrl;" if key == "loader" else f"{key}: release.{key},"
+        rel = release.get(field, "")
+        pattern = r"Build/([a-f0-9]{14})/Web\." + re.escape(suffix)
+        address = re.fullmatch(pattern, rel) if isinstance(rel, str) else None
+        if binding not in host or not address:
+            raise ValueError(f"Unexpected Unity release reference for {field}")
+        asset = web_asset(web_root, rel)
+        with asset.open("rb") as stream:
+            if hash_stream(stream)[:14] != address[1]:
+                raise ValueError(f"Unexpected Unity asset hash: {rel}")
+            if key == "loader":
+                stream.seek(0)
+                verify_unity_header(stream, rel, key)
+        if key != "loader":
+            verify_gzip(asset, key)
+        refs[key] = rel
+    return refs
+
+
+def verify_unityweb(web_root, host, version=None):
     # Only accept the literal forms used by the release hosts. Never evaluate
     # downloaded JavaScript to discover paths. Unity unwraps the gzip at runtime.
     base = re.search(r'\bconst\s+build\s*=\s*["\']([^"\']+)["\']', host)
@@ -420,7 +487,7 @@ def verify_unityweb(web_root, host):
         prop = r"\.src\s*=" if key == "loader" else rf"\b{key}\s*:"
         match = re.search(prop + r'\s*(build\s*\+\s*)?["\']([^"\']+)["\'](?:\s*\+\s*v)?[ \t]*[,;\n]', host)
         if not match and key == "loader":
-            script = re.search(r'<script\s+src=["\']([^"\']+\.loader\.js)["\']\s*>', host)
+            script = re.search(r'<script\s+src=["\']([^"\']+\.loader\.js(?:\?v=[\d.]+)?)["\']\s*>', host)
             if script:
                 refs[key] = script[1]
                 continue
@@ -429,6 +496,20 @@ def verify_unityweb(web_root, host):
         refs[key] = (base[1] if match[1] else "") + match[2]
     if ".phone.data" in host:
         refs["phoneDataUrl"] = refs["dataUrl"].replace(".data.", ".phone.data.")
+    # Windwick and Fizzlift ship uncompressed builds. All four URLs include
+    # the product version, and only that literal query is valid here.
+    if "?v=" in refs["loader"]:
+        version = version or refs["loader"].partition("?v=")[2]
+        if not re.fullmatch(r"[\w./-]+\.loader\.js\?v=\d+\.\d+\.\d+", refs["loader"]):
+            raise ValueError("Invalid versioned WebGL loader")
+        for key, rel in refs.items():
+            path, _, query = rel.partition("?v=")
+            if query != version:
+                raise ValueError(f"Unexpected Unity asset version: {rel}")
+            with web_asset(web_root, path).open("rb") as stream:
+                verify_unity_header(stream, path, key)
+            refs[key] = path
+        return refs
     for key, rel in refs.items():
         asset = web_asset(web_root, rel)
         if key == "loader":
@@ -447,18 +528,22 @@ def verify_web_build(web_root, product_version=None, product_name=None):
         raise ValueError(f"Missing required WebGL file: {page_js.name}")
     config = web_root / "index.html" if page_js.name == "page.js" else page_js
     html = config.read_text(encoding="utf-8")
+    if product_name is not None:
+        name = re.search(r"""\bproductName\s*:\s*(['"])(.*?)\1""", html)
+        # The arcade player uses Unity's filesystem-safe product name.
+        expected = "Claw _ Effect" if page_js.name == "arcade.js" and product_name == "Claw & Effect" else product_name
+        if not name or name[2] != expected:
+            raise ValueError(f"Expected Unity product name {product_name!r} in {config.name}")
+    if page_js.name == "arcade.js":
+        return verify_arcade_assets(web_root, html, product_version)
     if product_version is not None and "productVersion: all.version" not in html:
         version = re.search(r'\bproductVersion\s*:\s*["\']([^"\']+)["\']', html)
         if not version or version[1] != product_version:
             raise ValueError(f"Expected Unity product version {product_version!r} in {config.name}")
-    if product_name is not None:
-        name = re.search(r"""\bproductName\s*:\s*(['"])(.*?)\1""", html)
-        if not name or name[2] != product_name:
-            raise ValueError(f"Expected Unity product name {product_name!r} in {config.name}")
     if "productVersion: all.version" in html or "var PACK = {" in html:
         return verify_page_assets(web_root, html, product_version)
     if page_js.name != "page.js":
-        return verify_unityweb(web_root, html)
+        return verify_unityweb(web_root, html, product_version)
     icon_path = web_root / "icons/icon-192.png"
     if not icon_path.is_file():
         raise ValueError("Missing required WebGL file: icons/icon-192.png")
@@ -516,6 +601,25 @@ window.simResize(+simOptions.get('scale') || 1, '0', +simOptions.get('w'), +simO
 
 SIM_HANDHELD = """\
     config = { ...config, preRun: [...(config.preRun || []), module => { module.SystemInfo.mobile = true }] }
+"""
+
+SIM_TOUCH = """\
+  if (window.simTouch) {
+""" + SIM_HANDHELD + """\
+  }
+"""
+
+SIM_GAME_VIEW = """
+// A canvas with id="game" would otherwise look like a ready Unity instance.
+window.game = null
+if (window.top !== window) {
+  // The shell maps contacts across the entire device, including on tablets
+  // where the standalone sites normally reserve space for a navigation bar.
+  for (const el of document.querySelectorAll('body > header, main > footer, #leave'))
+    el.style.display = 'none'
+  Object.assign(canvas.parentElement.style, { position: 'fixed', inset: '0' })
+  Object.assign(canvas.style, { width: '100%', height: '100%' })
+}
 """
 
 SIM_MOBILE = """
@@ -596,10 +700,7 @@ document.addEventListener('load', function loaded(event) {
   document.removeEventListener('load', loaded, true)
   const createUnityInstance = window.createUnityInstance
   window.createUnityInstance = async (canvas, config, progress) => {
-  if (window.simTouch) {
-""" + SIM_HANDHELD + """\
-  }
-""" + SIM_START + """\
+""" + SIM_TOUCH + SIM_START + """\
   }
 }, true)
 })()
@@ -608,7 +709,7 @@ document.addEventListener('load', function loaded(event) {
     return html[:at] + bridge + html[at:]
 
 
-def adapt_unityweb_host(host, inline=False, mobile=False):
+def adapt_unityweb_host(host, inline=False, game=None):
     """Keep the publisher's loading UI, texture selection and persistent saves."""
     host, count = UNITY_CALL.subn(r"simCreateUnityInstance(\1,", host)
     if count != 1:
@@ -623,13 +724,30 @@ def adapt_unityweb_host(host, inline=False, mobile=False):
     host = host.replace("const fail = (why, words) => {", "const fail = (why, words) => { note.classList.add('failed');")
     host = host.replace("function fail(msg) {", "function fail(msg) { document.getElementById('error').classList.add('failed');")
     host = host.replace("function problem(info) {", "function problem(info) { stage.classList.add('failed');")
+    if game == "claw":
+        host = host.replace("offlineOption().catch(", "if (window.top === window) offlineOption().catch(")
+        host = host.replace("status.textContent = info;", "status.classList.add('failed'); status.textContent = info;")
+    elif game == "windwick":
+        host = host.replace("}).catch(error=>{", "}).catch(error=>{ document.querySelector('#message').classList.add('failed');")
+    elif game == "fizzlift":
+        host = host.replace("function error(){", "function error(){ loading.querySelector('span').classList.add('failed');")
+    elif game == "thawline":
+        host = host.replace("function fail(text) {", "function fail(text) { err.classList.add('failed');")
+        host = host.replace("function saveNow() {", "window.simSave = saveNow; function saveNow() {")
+    view = touch = ""
+    if game in ("claw", "windwick", "fizzlift"):
+        view, touch = SIM_GAME_VIEW, SIM_TOUCH
+    elif game == "thawline":
+        touch = SIM_TOUCH
+    elif game in ("tokens", "silt"):
+        touch = SIM_MOBILE
     bridge = SIM_PREAMBLE + """
 ;(() => {
 const canvas = document.querySelector('canvas')
-""" + SIM_CONTEXT + SIM_RESIZE + """
+""" + view + SIM_CONTEXT + SIM_RESIZE + """
 })()
 async function simCreateUnityInstance(canvas, config, progress) {
-""" + (SIM_MOBILE if mobile else "") + SIM_START + """\
+""" + touch + SIM_START + """\
 }
 """
     if inline:
@@ -707,7 +825,9 @@ def prepare(key, repo, prefix, tag, hashes):
     ios = read_ios_metadata(paths[ios_kind], prefix, product_tag) if ios_kind else None
     bundle = ios["bundle"] if ios else WEB_BUNDLES.get(key)
     if (package["bundle"] != bundle or package["revision"] != hashes["Android.apk"]
-            or package["version"] != product_tag.removeprefix("v")):
+            or package["version"] != product_tag.removeprefix("v")
+            or not package["android"].get("unity") or package["android"].get("requiresSplits")
+            or (ios and any(ios[field] != package[field] for field in ("title", "landscapeOnly")))):
         raise ValueError("The web and Android builds do not match")
     metadata = ios or package
     manifest = {
@@ -721,9 +841,11 @@ def prepare(key, repo, prefix, tag, hashes):
         manifest["iosMin"] = metadata["iosMin"]
     if product_tag != tag:
         manifest["releaseVersion"] = tag.removeprefix("v")
+    split_player = commit is not None and key != "claw"
     if commit:
-        web_root = extract_web_bundle(paths["Web.zip"], repo, out, commit)
-        manifest["source"] = f"https://github.com/nearbycoder/{repo}/tree/{commit}/play"
+        subdir = "play/" if split_player else ""
+        web_root = extract_web_bundle(paths["Web.zip"], repo, out, commit, subdir)
+        manifest["source"] = f"https://github.com/nearbycoder/{repo}/tree/{commit}/{subdir}".rstrip("/")
         manifest["revision"] = commit
         icon = "icon-192.png" if (web_root / "icon-192.png").is_file() else "TemplateData/app-icon.png"
         shutil.copyfile(web_asset(web_root, icon), out / "icon.png")
@@ -734,7 +856,8 @@ def prepare(key, repo, prefix, tag, hashes):
         manifest["revision"] = SILT_COMMIT
     else:
         web_root = extract_web_bundle(paths["Web.zip"], prefix, out)
-        for icon in ("icons/icon-192.png", "assets/app-192.png", "TemplateData/icon.png"):
+        for icon in ("icons/icon-192.png", "assets/app-192.png", "TemplateData/icon.png",
+                     "TemplateData/icon-192.png", "icon.png"):
             if (web_root / icon).is_file():
                 shutil.copyfile(web_root / icon, out / "icon.png")
                 break
@@ -745,14 +868,14 @@ def prepare(key, repo, prefix, tag, hashes):
     verify_web_build(web_root, manifest["version"], metadata["title"])
     # Adapt only the release's HTML host. Keep the loader, engine, WASM and
     # data intact. The game's own Insets bridge reads the padding on #probe.
-    script = web_root / "index.html" if commit else web_host(web_root)
+    script = web_root / "index.html" if split_player else web_host(web_root)
     host = script.read_text(encoding="utf-8")
-    if commit:
+    if split_player:
         adapted = embed_page_player(host)
     elif script.name == "page.js":
         adapted = adapt_web_host(host)
     else:
-        adapted = adapt_unityweb_host(host, inline=script.name == "index.html", mobile=key in WEB_BUNDLES)
+        adapted = adapt_unityweb_host(host, inline=script.name == "index.html", game=key)
     script.write_text(adapted, encoding="utf-8")
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"{manifest['title']} {tag} verified and prepared")

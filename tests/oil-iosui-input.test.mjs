@@ -5,6 +5,7 @@ import {buildSync} from 'esbuild'
 import {digest} from '../runtime/digest.mjs'
 import {metrics,byId} from '../runtime/devices.mjs'
 import makeUI from '../runtime/wasm/iosui.mjs'
+import makePrompt from '../runtime/wasm/fileprompt.mjs'
 
 const script=buildSync({entryPoints:['web/ios.ts'],bundle:true,format:'iife',globalName:'bridge',write:false}).outputFiles[0].text
 const phone=metrics(byId.get('iphone-15'))
@@ -109,14 +110,15 @@ test('iosui Oil exports cover multiline input routing, picker multi-rules, pane 
   ui.input_blur()
   assert.equal(ui.bridge_key('Enter',false,false,false),'')
 
-  assert.equal(ui.accepts_any('IMAGE/PNG','application/pdf,image/*'),true)
-  assert.equal(ui.accepts_any('text/plain','application/pdf,image/*'),false)
-  assert.equal(ui.accepts_any('text/plain',''),true)
-  ui.picker_setup('file',true,3)
-  assert.match(ui.picker_summary(),/up to %n files/)
-  assert.match(ui.picker_error('count'),/most %n/)
-  assert.match(ui.picker_error('size'),/8 MiB/)
-  assert.match(ui.picker_error('read'),/could not read/)
+  const picker=makePrompt()
+  assert.equal(picker.accepts_any('IMAGE/PNG','application/pdf,image/*'),true)
+  assert.equal(picker.accepts_any('text/plain','application/pdf,image/*'),false)
+  assert.equal(picker.accepts_any('text/plain',''),true)
+  picker.picker_setup('file',true,3)
+  assert.match(picker.picker_summary(),/up to %n files/)
+  assert.match(picker.picker_error('count'),/most %n/)
+  assert.match(picker.picker_error('size'),/8 MiB/)
+  assert.match(picker.picker_error('read'),/could not read/)
 
   ui.pane_begin(800000,0,0)
   const area=ui.pane_page_named(0,'sidebar',240000,false,'Sidebar')

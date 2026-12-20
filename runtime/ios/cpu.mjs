@@ -1099,16 +1099,16 @@ export class Arm64 {
     }
     this.write(addr,Uint8Array.of(value))
   }
-  string(addr,length) {
+  string(addr,length,fixedDecoder=decoder) {
     if (!addr) return ''
     if (length !== undefined) {
       const ro = this.immutableSlice(addr, length)
-      if (ro) return decoder.decode(ro)
+      if (ro) return fixedDecoder.decode(ro)
       if (this.#wasmMem) {
         const hp = this.#hostPtr(addr, length)
-        if (hp) return decoder.decode(this.#u8().subarray(hp, hp + length))
+        if (hp) return fixedDecoder.decode(this.#u8().subarray(hp, hp + length))
       }
-      return decoder.decode(this.read(addr, length))
+      return fixedDecoder.decode(this.read(addr, length))
     }
     if (Number.isSafeInteger(addr) && addr >= this.#roStart && addr < this.#roEnd) {
       const start = addr - this.#imgBase, end = this.#imageBytes.indexOf(0, start)

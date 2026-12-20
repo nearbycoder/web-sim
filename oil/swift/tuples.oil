@@ -3,17 +3,23 @@
 // in the record, following the 3-word header and first element metadata.
 const TUPLE_WORDS:u64 = 204800;
 const FIRST_ARRAY:u64 = 65536;
+const FIRST_OPTIONAL:u64 = 65537;
+const SCALAR_REPEAT:u64 = 65538;
+const EXPANDED:u64 = 328;
 record TupleShape(size:u64,mask:u64,spare:bool);
 extern fn store_cstring(value:u64) -> u64 needs {native};
 
-// In (T, [T]) the second field can be SayAAG. Its AA refers to the
-// tuple's first nominal, so a standalone lookup would lose the element.
-private fn first_array_type() -> u64 needs {native} {
+// AA refers to the tuple's first nominal. A standalone lookup of SayAAG
+// or AASg would lose its argument, so resolve it while the tuple is in scope.
+private fn first_substitution(item:u64,optional:bool) -> u64 needs {native} {
     let first=ref_item(call_field("parts"),0);
-    let key=concat_text(text("Say["),concat_text(get_ref(first,"name"),text("]G")));
+    let name=get_ref(first,"name");
+    let key=if optional { concat_text(text("["),concat_text(name,text("]Sg"))) }
+        else { concat_text(text("Say["),concat_text(name,text("]G"))) };
     let cached=map_get(guest_state("metadata"),key);
     if cached!=0 { as_number(cached) } else {
-        let meta=framework_ref(generic_key(text("Array"),key),9);
+        let width=if optional { optional_size(type_size(item),optional_extra(item)) } else { 8 };
+        let meta=framework_ref(generic_key(if optional { name } else { text("Array") },key),sat_add(width,1));
         let ref=new_record();
         let parts=new_array();
         append(parts,first);
@@ -41,8 +47,9 @@ export fn resolve_tuple_items(p:u64,count:u64,optional:bool) -> u64 needs {nativ
         let at=wrap_mul(i,5);
         let start=number_item(spans,at);
         let n=number_item(spans,sat_add(at,1));
-        let type=if number_item(spans,sat_add(at,2))==FIRST_ARRAY { first_array_type() }
-            else { lookup_ref(sat_add(p,start),n) };
+        let ref=number_item(spans,sat_add(at,2));
+        let type=if ref==FIRST_ARRAY || ref==FIRST_OPTIONAL { first_substitution(number_item(items,0),ref==FIRST_OPTIONAL) }
+            else { if ref>=SCALAR_REPEAT { builtin_scalar(sat_sub(ref,SCALAR_REPEAT)) } else { lookup_ref(sat_add(p,start),n) } };
         append_number(items,type);
         let label=number_item(spans,sat_add(at,3));
         let size=number_item(spans,sat_add(at,4));
@@ -135,49 +142,71 @@ private fn tuple_label(key:bytes, target:u64) -> unit needs {native} {
         move(count)
     }
 }
+// In a tuple S2S or S3i abbreviates a run of identical standard
+// substitutions. Expand the metadata spans without advancing past the
+// following symbolic reference or applying a label to every element.
+private fn repeat_count(key:bytes) -> u64 needs {native} {
+    let start=cell(0);
+    if byte_or(key,start,0)!=83 || !is_digit(byte_or(key,sat_add(start,1),0)) { 0 }
+    else {
+        let first=sat_sub(byte_or(key,sat_add(start,1),0),48);
+        let next=byte_or(key,sat_add(start,2),0);
+        let count=if is_digit(next) { sat_add(wrap_mul(first,10),sat_sub(next,48)) } else { first };
+        let width=if is_digit(next) { 4 } else { 3 };
+        let scalar=byte_or(key,sat_add(start,sat_sub(width,1)),0);
+        if first==0 || count<2 || count>63 || !scalar_token(scalar) { 0 }
+        else { move(width); save(4,sat_add(SCALAR_REPEAT,scalar)); count }
+    }
+}
 private fn parsed_fields(key:bytes, references:u64, optional:bool) -> u64 needs {native} {
     for i in range(8) { save(i,0) };
+    save(EXPANDED,0);
     let end = sat_sub(len(key),if optional { 3 } else { 1 });
     if byte_or(key,end,0)!=116 || !has(key,"_") { 0 }
     else {
-        if references == 1 && starts(key,"[") && at(key,sat_sub(end,4),"]_AAt") {
-            nominal(key);
-            let exact = sat_add(cell(0),3) == end && cell(6) == 0;
-            if exact {
-                for i in range(2) {
-                    let target = 8+i*5;
-                    save(target,0); save(target+1,5); save(target+2,1);
-                    save(target+3,0); save(target+4,0)
+        for number in range(64) {
+            let field = sat_add(number,cell(EXPANDED));
+            if field>=64 { break };
+            let base = sat_add(8,wrap_mul(field,5));
+            let start = cell(1);
+            save(4,0);
+            let first=number>0 && cell(9)==5 && cell(10)==1;
+            let repeated=first && at(key,cell(0),"AA");
+            let run=if number==0 { 0 } else { repeat_count(key) };
+            if run!=0 {
+                if sat_add(field,run)>64 { break };
+                for i in range(sat_sub(run,1)) {
+                    let item=sat_add(base,wrap_mul(i,5));
+                    save(item,start); save(sat_add(item,1),sat_sub(cell(1),start));
+                    save(sat_add(item,2),cell(4)); save(sat_add(item,3),0); save(sat_add(item,4),0)
                 };
-                2
-            } else { 0 }
-        } else {
-            for number in range(64) {
-                let target = 8+number*5;
-                let start = cell(1);
-                save(4,0);
-                if number>0 && cell(9)==5 && cell(10)==1 && at(key,cell(0),"SayAAG") {
-                    move(6); save(4,FIRST_ARRAY)
-                } else { token(key) };
-                while cell(6) == 0 && cell(3) > 0 { token(key) };
-                if cell(6) != 0 { break };
-                save(target,start);
-                save(target+1,sat_sub(cell(1),start));
-                save(target+2,cell(4));
-                tuple_label(key,target+3);
-                if cell(6) != 0 { break };
-                if number == 0 {
-                    if byte_or(key,cell(0),0) != 95 { break };
-                    move(1)
-                };
-                if cell(0) == end {
-                    if number > 0 && cell(2) == references { save(7,number+1) };
-                    break
-                };
-                if cell(0) > end { break }
+                save(EXPANDED,sat_add(cell(EXPANDED),sat_sub(run,1)))
+            } else { if repeated {
+                move(2);
+                if at(key,cell(0),"Sg") { move(2); save(4,FIRST_OPTIONAL) } else { save(4,1) }
+            } else { if first && at(key,cell(0),"SayAAG") {
+                move(6); save(4,FIRST_ARRAY)
+            } else { token(key) } } };
+            while cell(6) == 0 && cell(3) > 0 { token(key) };
+            if cell(6) != 0 { break };
+            let last=sat_add(number,cell(EXPANDED));
+            let target=sat_add(8,wrap_mul(last,5));
+            save(target,if repeated { 0 } else { start });
+            save(sat_add(target,1),if repeated { 5 } else { sat_sub(cell(1),start) });
+            save(sat_add(target,2),cell(4));
+            tuple_label(key,sat_add(target,3));
+            if cell(6) != 0 { break };
+            if number == 0 {
+                if byte_or(key,cell(0),0) != 95 { break };
+                move(1)
             };
-            cell(7)
-        }
+            if cell(0) == end {
+                if number > 0 && cell(2) == references { save(7,sat_add(last,1)) };
+                break
+            };
+            if cell(0) > end { break }
+        };
+        cell(7)
     }
 }
 
@@ -188,7 +217,7 @@ export fn tuple_fields(key:bytes,references:u64) -> u64 needs {native} {
 private fn concrete_fields(count:u64) -> bool needs {native} {
     fold i in range(count) with ok=true {
         let ref=cell(wrap_add(10,wrap_mul(i,5)));
-        if ref==0 || ref==FIRST_ARRAY || !ok { ok } else {
+        if ref==0 || ref>=FIRST_ARRAY || !ok { ok } else {
             let index=sat_sub(ref,1);
             let flags=argument_flags(index);
             if flags==0 { argument_width(index)!=0 } else { (flags & 2)==0 }

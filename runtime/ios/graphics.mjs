@@ -151,7 +151,7 @@ const graphics=makeGraphics({
 })
 const doubles=new Float64Array(graphics.bytes.buffer,graphics.bytes.byteOffset,payload+8192*3)
 
-function replay(renderer,pages,pdf) {
+function replay(renderer,pages,pdf,raw=false) {
   const {x=0,y=0}=renderer,scale=renderer.scale||1
   const canvas=!pdf&&typeof OffscreenCanvas!=='undefined'
   const previous=job,mark=refs.length
@@ -172,11 +172,14 @@ function replay(renderer,pages,pdf) {
     const pixels=job.ctx&&!software?job.ctx.getImageData(0,0,width,height).data:
       graphics.bytes.subarray(output,output+4*width*height)
     const data=new Uint8Array(pixels.buffer,pixels.byteOffset,pixels.byteLength)
+    // The target may outlive the shared Oil workspace and a second draw.
+    if(raw)return data.slice()
     return encode({width,height,channels:4,depth:8,data})
   } finally {job=previous;refs.length=mark}
 }
 
 export const renderPNG=(renderer,commands)=>replay(renderer,[commands],false)
+export const renderRGBA=(renderer,commands)=>replay(renderer,[commands],false,true)
 export const renderPDF=(renderer,pages)=>replay(renderer,pages,true)
 
 export function graphicsMessage(g,name,obj,selector,value,color=traits.color_receiver(name)) {

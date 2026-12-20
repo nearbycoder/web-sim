@@ -46,6 +46,7 @@ const engines=['android','compose','dex','ios','swiftsource','unity'].map(name=>
 function guestCode(input) {
   // ios-oil.ts contains only the fixed-point conversion used by shell drawing.
   if(input==='web/ios-oil.ts')return false
+  if(input==='web/file-picker.ts'||input==='runtime/wasm/fileprompt.mjs')return true
   return engines.includes(input) || /^web\/(?:ios-|dex-|swiftsource-|engine-input|import-worker)/.test(input)
     || /^runtime\/(?:android|ios)\//.test(input)
     || /^runtime\/wasm\/(?:dex|dexhost|engines|iosdraw|iosui|swift|swiftsource|guestworker|machine|uikit|uiview|views|foundation|foundation-ui|graphics|macho|arena)\.mjs$/.test(input)

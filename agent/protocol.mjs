@@ -7,7 +7,8 @@ import { oilRefs } from '../runtime/oil-refs.mjs';
 // discovery. The Oil declaration is shared with server-side validation.
 const builtins = {
   id: z.string().regex(/^[a-z0-9-]{1,64}$/),
-  archive: z.string().min(1).max(4096).regex(/^[^\0]+\.(ipa|apk)$/i, 'Supply a local .ipa or .apk file path.'),
+  archive: z.string().min(1).max(4096).regex(/^[^\0]+(?:\.(?:ipa|apk)|(?:\.app|-ios-unsigned)\.zip)$/i,
+    'Supply a local .ipa, .app.zip, -iOS-unsigned.zip or .apk path.'),
   key: z.string().regex(/^(?:Enter|Escape|Space|Tab|Backspace|Back|Home|Recents|Lock|Notifications|Launch|Arrow(?:Up|Down|Right|Left)|Key[A-Z]|Digit[0-9])$/),
   boolean: z.boolean(),
   coordinate: z.number().nonnegative(),

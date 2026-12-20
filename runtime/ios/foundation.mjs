@@ -29,6 +29,9 @@ import { cryptoKitImport, cryptoKitMessage, isCryptoKitClass } from './cryptokit
 import { cleanupNetwork, isNetworkClass, networkImport, networkMessage } from './network.mjs'
 import { cleanupSqlite, sqlite3Import } from './sqlite3.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
+// A Swift sequence of code units may start with a literal U+FEFF.
+const unitDecoders=['utf-8','utf-16le'].map(encoding=>
+  [true,false].map(fatal=>new TextDecoder(encoding,{fatal,ignoreBOM:true})))
 const unicode={Uppercase:/^\p{Uppercase}/u,L:/^\p{L}/u,N:/^\p{N}/u,Nd:/^\p{Nd}/u}
 const STRING=360 // Swift String transfer cells in the guest's Oil workspace
 const CC_HMAC_HASHES = { 0: sha1, 1: md5, 2: sha256, 3: sha384, 4: sha512, 5: sha224 }
@@ -44,6 +47,7 @@ function foundationRuntime(g) {
     graphics_message:(obj,name,s,color)=>{g.noteDarkRead?.();return graphicsMessage(g,name,obj,s,g.objects.get(obj)?.value,color)!==false},
     interface_style:dark=>{g.noteDarkRead?.();return traits.interface_style(dark)},
     bind_name:(i,p)=>oil.bind_symbol(get(i),p),virtual_message:superclass=>g.message(superclass),
+    make_witness:(size,p)=>g.makeVWT(size,p),
     result_pair:(a,b)=>g.ret(a,b),
     set_dynamic_color:(p,light,dark)=>{
       const record=g.objects.get(p),lightCss=get(light),darkCss=get(dark)
@@ -108,7 +112,12 @@ function foundationRuntime(g) {
     as_text:(start,n)=>pin(decoder.decode(oil.bytes.subarray(start,start+n))),
     encode_text:i=>pin(encoder.encode(get(i))),
     store_data:(p,i)=>g.write(p,get(i)),
-    read_utf8:(p,n)=>pin(g.string(p,n)),decode_utf8:i=>pin(decoder.decode(get(i))),
+    read_utf8:(p,n)=>pin(g.string(p,n,unitDecoders[0][1])),decode_utf8:i=>pin(decoder.decode(get(i))),
+    decode_code_units:(p,n,wide,repair)=>{
+      const bytes=g.read(p,n)
+      try{return pin(unitDecoders[+wide][+repair].decode(bytes))}
+      catch(error){if(error instanceof TypeError)return 0;throw error}
+    },
     scalar_text:cp=>pin(String.fromCodePoint(cp)),
     decode_strict:i=>pin(decodeURIComponent(get(i))),
     resolve_relative:(i,base)=>URL.canParse(get(i),get(base))?pin(new URL(get(i),get(base))):0,
@@ -149,7 +158,7 @@ function foundationRuntime(g) {
     any_value:(p,t)=>pin(g.anyValue(p,t||undefined)),
     bundle_has:i=>!!g.bundleResources.key(get(i)),bundle_contains:i=>g.bundleResources.contains(get(i)),
     null_value:()=>refs.push(null)-1,
-    copy_bytes:i=>pin(get(i).slice()),json_string:i=>pin(JSON.stringify(get(i))),
+    copy_bytes:i=>pin(new Uint8Array(get(i))),json_string:i=>pin(JSON.stringify(get(i))),
     bundle_read:i=>pin(g.bundleResources.read(get(i))),
     bundle_file:(name,ext,folder)=>pin(g.bundleResources.resource(get(name),get(ext),get(folder),g.options.locale)),
     resolve_type:i=>g.resolveType(get(i)),
@@ -228,7 +237,7 @@ export class Foundation extends Clipboard {
     const oil=this.foundation,n=oil.unpack_string(a,b)
     if(n===17)throw new Error('Unsupported Swift string storage '+hex(BigInt(b)))
     if(n===16)return oil.readHeap()
-    return n?decoder.decode(oil.shortBytes[n]):''
+    return n?unitDecoders[0][1].decode(oil.shortBytes[n]):''
   }
   str(i=0) {return this.swiftString(this.reg(i),this.reg(i+1))}
   strAt(p) {return this.swiftString(this.word(p),this.word(p+8))}

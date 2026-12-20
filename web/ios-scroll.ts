@@ -25,8 +25,10 @@ export class IOSScroll {
   #bottomAnchored:Record<Area,boolean>={sidebar:false,content:false,supplementary:false,sheet:false}
   #paneKey:Record<Area,string>={sidebar:'',content:'',supplementary:'',sheet:''}
   #bounce=0
+  #targetSequence=0
   constructor(){this.reset()}
   get active():Area{return this.ui.pane_area()}
+  get targetSequence(){return this.#targetSequence}
   get depth():number{return this.ui.pane_depth()}
   get expanded():boolean{return this.ui.pane_expanded()}
   set expanded(expand:boolean){this.ui.pane_expand(expand)}
@@ -93,6 +95,17 @@ export class IOSScroll {
   select(x:number){const prev=this.active;this.ui.select_pane(fixed(x));if(this.active!==prev)this.#bounce=0}
   position(area=this.active){return points(this.ui.pane_scroll(area))}
   max(area=this.active){return this.#stateFor(area).lastMax}
+  // An immutable scene can paint many times. Consume each scrollTo only
+  // once, after the target pane's latest content range has been installed.
+  revealTarget(area:Area,{sequence,offset}:{sequence:number,offset:number}) {
+    if(!Number.isSafeInteger(sequence)||sequence<=this.#targetSequence||!Number.isFinite(offset))return
+    if((this.depth>0)!==(area==='sheet'))return
+    this.#targetSequence=sequence
+    const before=this.position(area)
+    if(area===this.active)this.pan(offset)
+    else this.#setAreaScroll(area,offset)
+    if(this.position(area)!==before)this.rangeChanged=true
+  }
   pan(value:number,options?:{bounce?:boolean,dimension?:number,allowTopBounce?:boolean}){
     const area=this.active
     this.ui.pane_pan(fixed(value))
@@ -125,6 +138,7 @@ export class IOSScroll {
     state.lastMax=bound
   }
   reset(){
+    this.#targetSequence=0
     this.#anchorState.clear()
     this.#bottomAnchored={sidebar:false,content:false,supplementary:false,sheet:false}
     this.#paneKey={sidebar:'',content:'',supplementary:'',sheet:''}

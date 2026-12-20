@@ -1,26 +1,36 @@
 import {button,el,icon} from './dom'
-import makeUI from '../runtime/wasm/iosui.mjs'
+import makePrompt from '../runtime/wasm/fileprompt.mjs'
 
 export type Picker={id:number,kind:'photo'|'file',accept:string[],multiple:boolean,limit:number}
+type AndroidPicker=Omit<Picker,'kind'>&{kind:'media'|'document',maxBytes:number,maxTotalBytes:number}
 export type Selection={name:string,type:string,bytes:Uint8Array}
-export function filePrompt(app:string,picker:Picker,reply:(files:Selection[])=>void,ui=makeUI()) {
-  const dialog=el('dialog',undefined,'guest-browser guest-file ios-glass-sheet')
-  dialog.setAttribute('data-ios-sheet',picker.kind)
-  if(dialog.dataset) dialog.dataset.iosSheet=picker.kind
+const bytes=(n:number)=>n%1048576===0?n/1048576+' MiB':n%1024===0?n/1024+' KiB':n.toLocaleString()+' bytes'
+
+export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:Selection[])=>void) {
+  const ui=makePrompt(),android='maxBytes' in picker
+  const dialog=el('dialog',undefined,'guest-browser guest-file '+(android?'android-sheet':'ios-glass-sheet'))
+  if(!android){
+    dialog.setAttribute('data-ios-sheet',picker.kind)
+    if(dialog.dataset) dialog.dataset.iosSheet=picker.kind
+  }
   const heading=el('h1',ui.picker_setup(picker.kind,picker.multiple,picker.limit))
-  const limit=ui.picker_limit(),accept=picker.accept.join(','),fmt=(s:string)=>s.replace('%n',String(limit))
+  if(android)ui.android_limits(picker.maxBytes,picker.maxTotalBytes)
+  const limit=ui.picker_limit(),accept=picker.accept.join(',')
+  const perFile=bytes(ui.picker_per_file()),total=bytes(ui.picker_total())
+  const fmt=(s:string)=>s.replace('%n',String(limit)).replace('%s',perFile).replace('%t',total)
   heading.id='guest-picker-title'
   const summary=el('p',app+fmt(ui.picker_summary()))
   summary.id='guest-picker-summary'
   dialog.setAttribute('aria-labelledby',heading.id)
   dialog.setAttribute('aria-describedby',summary.id)
   const field=el('input')
-  Object.assign(field,{type:'file',multiple:ui.picker_multiple(),accept})
+  Object.assign(field,{type:'file',multiple:ui.picker_multiple(),accept:accept==='*/*'?'':accept})
   field.setAttribute('aria-label',heading.textContent!)
   const status=el('p',undefined,'return-status')
   status.setAttribute('role','status')
   const close=(files:Selection[])=>{if(!dialog.open)return;field.value='';dialog.close();dialog.remove();reply(files)}
   const files=(open:boolean)=>{
+    if(!dialog.open||field.disabled)return
     const selected=Array.from(field.files||[])
     ui.selection_begin(selected.length)
     for(const file of selected)ui.selection_add(file.size,file.type,accept)
@@ -34,8 +44,10 @@ export function filePrompt(app:string,picker:Picker,reply:(files:Selection[])=>v
     const selected=files(true)
     if(!selected)return
     done.disabled=field.disabled=true
-    try{close(await Promise.all(selected.map(async f=>({name:f.name,type:f.type,bytes:new Uint8Array(await f.arrayBuffer())}))))}
-    catch{if(!dialog.open)return;ui.selection_retry();field.disabled=false;field.setAttribute('aria-invalid','true');status.textContent=ui.picker_error('read')}
+    let values:Selection[]
+    try{values=await Promise.all(selected.map(async f=>({name:f.name,type:f.type,bytes:new Uint8Array(await f.arrayBuffer())})))}
+    catch{if(!dialog.open)return;ui.selection_retry();field.disabled=false;field.setAttribute('aria-invalid','true');status.textContent=ui.picker_error('read');return}
+    close(values)
   },'primary')
   done.disabled=true
   field.onchange=()=>files(false)

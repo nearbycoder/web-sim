@@ -56,7 +56,6 @@ const catalog=makeCatalog({
   ipa_existing:(engine,same)=>library.ipa_conflict(refs[engine],same)==='existing',
   same_install:(a,b,...flags)=>library.same_install(refs[a],refs[b],...flags),
   companion:(engine,id,bundle,digest)=>library.companion(refs[engine],refs[id],bundle,digest),
-  supports_android:i=>supportsPlatform(refs[i],'android'),
   icon_path:id=>pin('/builds/'+refs[id]+'/icon.png'),
   install_action:(...args)=>pin(library.install_action(...args)),
   retire:(callback,i,leave)=>refs[callback](refs[i],leave),

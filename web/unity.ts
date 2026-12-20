@@ -20,7 +20,7 @@ export function unity(launch: Launch): Session {
   const page = () => frame.contentWindow as GameWindow | null
   const canvas = () => frame.contentDocument?.querySelector('canvas') || null
   let screen = launch.display, timer: number | undefined, renderer = 'WebGL 2'
-  const {oil,...input} = browserInput(canvas, () => screen, true)
+  const {oil,inputFrame,...input} = browserInput(canvas, () => screen, true)
   const readText = (n = oil.text_len()) => oilText(oil.bytes, oil.text_offset(), n)
   const sizing = new Resolution(oil)
   const metrics = new Float64Array(oil.cells.buffer, oil.cells.byteOffset + oil.unity_metrics() * 8, 5)
@@ -77,6 +77,7 @@ export function unity(launch: Launch): Session {
     host.simFrame = () => {
       const state = oil.unity_frame(ticket)
       if (!state) return
+      inputFrame()
       launch.source(); launch.frame()
       if (state === 2 && sizing.frame(performance.now(), screen, oil.unity_capturing()))
         queueMicrotask(() => { if (oil.unity_active(ticket)) resize() })

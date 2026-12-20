@@ -1,0 +1,122 @@
+// One-time calendar triggers run in the guest's worker. The calendar is
+// resolved at registration. Reject repeats, partial date patterns and
+// nonexistent local times during DST gaps.
+private fn notice_calendar_time(parts:u64) -> u64 needs {native} {
+    let year=number(parts,"year");
+    let month=number(parts,"month");
+    let day=number(parts,"day");
+    if year<1 || year>9999 || month<1 || month>12 || day<1 || day>31 ||
+        number(parts,"hour")>23 || number(parts,"minute")>59 || number(parts,"second")>59 ||
+        truth(parts,"nanosecond") || truth(parts,"weekdayOrdinal") || truth(parts,"quarter") ||
+        truth(parts,"weekOfMonth") || truth(parts,"weekOfYear") || truth(parts,"yearForWeekOfYear") ||
+        (present(parts,"era") && number(parts,"era")!=1) { 0 }
+    else {
+        let zone=if truth(parts,"timeZone") { get_ref(parts,"timeZone") } else { local_setting("timeZone") };
+        let when=calendar_from_parts(parts,zone);
+        let observed=calendar_components(0,when,zone);
+        if number(observed,"year")!=year || number(observed,"month")!=month || number(observed,"day")!=day ||
+            number(observed,"hour")!=number(parts,"hour") || number(observed,"minute")!=number(parts,"minute") ||
+            number(observed,"second")!=number(parts,"second") ||
+            (present(parts,"weekday") && number(parts,"weekday")!=number(observed,"weekday")) { 0 }
+        else { when }
+    }
+}
+fn calendar_trigger_message(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"triggerWithDateMatchingComponents:repeats:") {
+        let value=new_record();
+        set_bool(value,"repeats",reg(3)!=0);
+        if text_matches(get_ref(record_of(reg(2)),"name"),"NSDateComponents") && arg(2)!=0 {
+            let parts=clone_record(arg(2));
+            set_ref(value,"dateComponents",parts);
+            if reg(3)==0 { set_ref(value,"when",notice_calendar_time(parts)) }
+        };
+        result(make_object("UNCalendarNotificationTrigger",value)); true
+    } else { if equal(s,"repeats") { result(found(truth(value_of(obj),"repeats"))); true }
+    else { if equal(s,"dateComponents") {
+        let parts=get_ref(value_of(obj),"dateComponents");
+        result(if parts==0 { 0 } else { make_object("NSDateComponents",clone_record(parts)) }); true
+    } else { if equal(s,"nextTriggerDate") {
+        let when=notice_due(obj);
+        result(if when==0 { 0 } else { make_object("NSDate",reference_seconds(when)) }); true
+    } else { false } } } }
+}
+fn notice_due(trigger:u64) -> u64 needs {native} {
+    if !text_matches(get_ref(record_of(trigger),"name"),"UNCalendarNotificationTrigger") { 0 } else {
+        let when=get_ref(value_of(trigger),"when");
+        if when==0 || real_le(when,now_ms()) { 0 } else { when }
+    }
+}
+private fn schedules() -> u64 needs {native} { get_ref(runtime_state(),"scheduledNotices") }
+fn notice_capacity(id:u64) -> bool needs {native} {
+    let pending=schedules();
+    number(pending,"size")<64 || map_has(pending,id)
+}
+fn remove_notice(id:u64) -> unit needs {native} {
+    let pending=schedules();
+    let waiter=map_get(pending,id);
+    if waiter!=0 {
+        let consumed=take_waiter(waiter);
+        let deleted=map_delete(pending,id);
+    }
+}
+fn remove_notices(ids:u64) -> unit needs {native} {
+    let pending=schedules();
+    if pending!=0 && number(pending,"size")!=0 {
+        let list=if ids==0 { map_keys(pending) } else { ids };
+        let mark=scope_mark();
+        for i in range(ref_length(list)) {
+            remove_notice(ref_item(list,i));
+            scope_release(mark)
+        }
+    }
+}
+fn list_pending_requests(block:u64) -> unit needs {native} {
+    if block!=0 {
+        let requests=new_array();
+        let pending=schedules();
+        let keys=map_keys(pending);
+        for i in range(ref_length(keys)) {
+            let entry=map_get(pending,ref_item(keys,i));
+            append(requests,get_ref(entry,"notificationRequest"))
+        };
+        queue_notice_block(retained_block(block),make_object("NSArray",requests))
+    }
+}
+// A long interval is split at the worker's maximum setTimeout delay.
+// Recheck the wall clock on each wake because it may have changed.
+private fn arm_notice(request:u64,notice:u64,when:u64) -> unit needs {native} {
+    let waiter=new_record();
+    let roots=new_array();
+    append_number(roots,request);
+    let value=value_of(request);
+    append_number(roots,number(value,"content"));
+    append_number(roots,number(value,"trigger"));
+    set_ref(waiter,"roots",roots);
+    set_text(waiter,"reason","dispatch");
+    set_text(waiter,"kind","timer");
+    set_number(waiter,"notificationRequest",request);
+    set_ref(waiter,"notice",notice);
+    set_ref(waiter,"when",when);
+    let delay=real_max(real_integer(0),real_min(real_integer(2147483646),real_sub(when,now_ms())));
+    set_ref(waiter,"until",real_add(uptime_ms(),delay));
+    append(get_ref(runtime_state(),"waiters"),waiter);
+    map_set(schedules(),get_ref(notice,"identifier"),waiter)
+}
+fn schedule_notice(request:u64,notice:u64,when:u64,block:u64) -> unit needs {native} {
+    arm_notice(request,notice,when);
+    if block!=0 { queue_local_reply(block,0) }
+}
+fn resume_notice(waiter:u64) -> bool needs {native} {
+    let notice=get_ref(waiter,"notice");
+    let when=get_ref(waiter,"when");
+    let id=get_ref(notice,"identifier");
+    if !same_ref(map_get(schedules(),id),waiter) { false }
+    else {
+        let deleted=map_delete(schedules(),id);
+        if notification_status()==2 && truth(options(),"post") {
+            if real_le(when,now_ms()) { let reply=post_local(notice,false); }
+            else { arm_notice(number(waiter,"notificationRequest"),notice,when) }
+        };
+        true
+    }
+}

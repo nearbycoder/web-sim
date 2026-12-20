@@ -93,7 +93,7 @@ function doubles() {
 
 /**
  * @param {Uint8Array|Uint8Array[]} dex
- * @param {{android?:{activity:string,application?:string,target?:number,applicationFlags?:number,processLifecycle?:boolean,widgetProviders?:string[],services?:{name:string,types:number}[],servicePermissions?:string[],permissions?:string[],internet?:boolean,networkSecurityConfig?:boolean},revision?:string,bundle:string,title:string,version?:string,build?:string}} app
+ * @param {{android?:{activity:string,application?:string,target?:number,applicationFlags?:number,processLifecycle?:boolean,workManager?:boolean,components?:{name:string,receiver:boolean,enabled:boolean}[],widgetProviders?:string[],services?:{name:string,types:number}[],servicePermissions?:string[],permissions?:string[],internet?:boolean,networkSecurityConfig?:boolean},revision?:string,bundle:string,title:string,version?:string,build?:string}} app
  * @param {{
  *   measure:(value:string,size:number,bold:boolean,face?:number)=>number,
  *   fontMetric?:(size:number,bold:boolean,slot:number,face?:number)=>number,
@@ -124,6 +124,7 @@ function doubles() {
  *   request?:(name:string,reply:(granted:boolean)=>void)=>void,
  *   post?:(title:string,body:string,data:Record<string,unknown>)=>boolean|void,
  *   cancelNotification?:(id?:number,tag?:string)=>void,
+ *   pickerUnavailable?:(reason:'directory'|'capacity'|'busy'|'unsupported')=>void,
  *   isActive?:()=>boolean, update?:(action:()=>unknown)=>void, cooperativeIO?:boolean,
  * }} [services]
  */
@@ -174,6 +175,11 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   // A browser owns each Canvas2D backing store. A host without Canvas
   // can still exercise the pixel APIs against an isolated RGBA buffer.
   const rasterIds = new Set(), cpuPixels = new Map()
+  // The picker receives copies of explicit selections, never paths or
+  // browser File handles. Keep them separate from both file volumes.
+  /** @type {Uint8Array[]} */
+  const picked = []
+  let pickerId = 0, pickerNotice = false
   // Byte storage only. Oil owns the two volumes' names, handles, quotas
   // and inode lifetimes. The keys include the VM's object generation.
   const cache = new Map()
@@ -185,6 +191,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   let staged = 0
   function clearCache() {
     cache.clear()
+    picked.length = 0
+    pickerId = 0
     cacheBytes = 0
     files = []
     staged = 0
@@ -200,6 +208,11 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   function readServices(instance) {
     const decode = span => string(span,instance())
     return {
+      picker_read(id, dest, count) {
+        const bytes = picked[id - 1]
+        if (!bytes || count !== bytes.byteLength) throw new Error('Invalid Android document grant.')
+        instance().bytes.set(bytes, dest)
+      },
       cache_read(id, at, dest, count) {
         const data = cache.get(id)
         if (!data || at + count > data.length) throw new Error('Invalid Android file read.')
@@ -489,6 +502,15 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     request_digest: (...args) => keys.requestDigest(...args),
     request_certificate: (...args) => keys.requestCertificate(...args),
     cancel_https: id => https.cancel(id),
+    picker_status(id,reason) {
+      if (!reason) { pickerId = id; return }
+      if (pickerNotice || !services?.pickerUnavailable) return
+      pickerNotice = true
+      queueMicrotask(()=>{
+        pickerNotice = false
+        if (active()) services.pickerUnavailable?.(reason)
+      })
+    },
     prompt_permission(ticket,name) {
       // Never re-enter an executing Activity, even for immediate decisions.
       dispatch(()=>{
@@ -613,6 +635,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   }
   oil.identify(app.bundle, app.title)
   oil.package_version(app.version ?? '', Number(app.build ?? 0), app.android?.target ?? 0, app.android?.applicationFlags ?? 0)
+  if (app.android?.workManager === true) oil.work_startup()
+  for (const {name,receiver,enabled} of app.android?.components ?? []) oil.declare_component(name,receiver === true,enabled === true)
   for (const name of app.android?.widgetProviders ?? []) oil.widget_provider(name)
   for (const {name,types} of app.android?.services ?? []) oil.declare_service(name,types)
   for (const name of app.android?.servicePermissions ?? []) oil.service_permission(name)
@@ -714,6 +738,49 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     keys.close()
     https.close()
   }
+  function pendingPicker() {
+    const id = pickerId && active() && !oil.response_pending() && oil.picker_field(0)
+    if (!id) return undefined
+    const limit = oil.picker_field(2)
+    const accept = []
+    for (let i = 5; ; i++) {
+      const item = oil.picker_field(i)
+      if (!item) break
+      accept.push(string(item,oil,true))
+    }
+    /** @type {'media'|'document'} */
+    const kind = oil.picker_field(1) ? 'media' : 'document'
+    return { id, kind, limit, multiple:limit > 1, accept,
+      maxBytes:oil.picker_field(4), maxTotalBytes:oil.picker_field(3) }
+  }
+  /** @param {number} id
+   * @param {Array<{name:string,type:string,bytes:Uint8Array}>} files */
+  function pickerResult(id, files) {
+    const request = pendingPicker()
+    if (!request || request.id !== id || !Array.isArray(files) || files.length > request.limit) return false
+    const entries = []
+    let total = 0
+    for (let i = 0; i < files.length; i++) {
+      const { name, type, bytes } = files[i] ?? {}
+      if (typeof name !== 'string' || name.length > 255 || /[\\\x00-\x1f\x7f]/.test(name) ||
+          typeof type !== 'string' || type.length > 127 ||
+          type && !/^[a-z0-9!#$&^_+.-]+\/[a-z0-9!#$&^_+.-]+$/i.test(type) ||
+          !(bytes instanceof Uint8Array) || bytes.length > request.maxBytes ||
+          (total += bytes.length) > request.maxTotalBytes) return false
+      let copy
+      try { copy = new Uint8Array(bytes) } catch { return false } // Detached buffer
+      entries.push({ name, type:type.toLowerCase() || 'application/octet-stream', bytes:copy })
+    }
+    if (!active() || !oil.picker_begin(id)) return false
+    for (let i = 0; i < entries.length; i++) {
+      const {name,type,bytes} = entries[i]
+      const uri = 'content://websim.picker/' + crypto.randomUUID()
+      if (!oil.picker_add(id,picked.length + i + 1,uri,name,type,bytes.length)) return false
+    }
+    // onActivityResult can immediately open the returned URI.
+    for (const entry of entries) picked.push(entry.bytes)
+    return oil.picker_finish(id)
+  }
   function close() {
     stopServices()
     dexTail=undefined
@@ -758,6 +825,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       oil.connectivity(online, wifi)
     },
     pointer: (action, x, y) => oil.pointer(action, Math.round(x), Math.round(y)),
+    pendingPicker,
+    pickerResult,
     editor() {
       const id = active() && oil.editor_id()
       if (!id) return undefined

@@ -236,6 +236,33 @@ test('Foundation.UUID JSON uses canonical bytes and rejects a malformed value wi
   assert.equal(g.encodable(first + 16, meta, 0), canonical)
 })
 
+test('a tuple can repeat the leading nominal as a labelled Optional without aliasing its first field', t => {
+  const g = fixture(t), nominal = g.alloc(8), spelling = g.alloc(64)
+  g.names.set(nominal, '_$s10Foundation4UUIDVMn')
+  g.put8(spelling, 1)
+  g.put32(spelling + 1, nominal - (spelling + 1))
+  const tuple = suffix => {
+    g.write(spelling + 5, new TextEncoder().encode(suffix))
+    return g.lookup(spelling, 5 + suffix.length)
+  }
+  const pair = tuple('_AASg4tailt')
+  assert.equal(g.ptr(pair), 0x301)
+  assert.equal(g.string(g.ptr(pair + 16)), ' tail ')
+  assert.equal(g.ptr(pair + 24), g.frameworkType('UUID'))
+  assert.equal(g.ptr(pair + 32), 0)
+  assert.equal(g.ptr(pair + 40), tuple('Sg'))
+  assert.equal(g.ptr(pair + 48), 16)
+  assert.equal(g.sizeOf(pair), 33)
+  const triple = tuple('4head_AASg4tailAAt')
+  assert.equal(g.string(g.ptr(triple + 16)), 'head tail  ')
+  assert.equal(g.ptr(triple + 40), tuple('Sg'))
+  assert.equal(g.ptr(triple + 56), g.frameworkType('UUID'))
+  assert.equal(g.ptr(triple + 64), 40)
+  assert.equal(g.sizeOf(triple), 56)
+  assert.equal(swift.tuple_fields('[T]_AASg6tailt', 1), 0)
+  assert.equal(swift.tuple_fields('[T]_AASg4tailt', 2), 0)
+})
+
 test('a zipped nominal and its array keep distinct tuple offsets and an in-payload optional tag', t => {
   const g = fixture(t), nominal = g.alloc(8), spelling = g.alloc(24)
   g.names.set(nominal, '_$s10Foundation4UUIDVMn')
@@ -275,5 +302,30 @@ test('Swift dictionary storage marks padding occupied for native collision probe
       assert.equal(g.word(table + 64) >> BigInt(slots - 1), expected >> BigInt(slots - 1) | 1n)
       assert.equal(swiftCall(g, swift.claim_bucket, table, slots - 1, BigInt(slots - 1)), 0)
     }
+  }
+})
+
+test('a compressed run of standard substitutions preserves following symbolic references and layout', t => {
+  const g = fixture(t), id = g.alloc(8), date = g.alloc(8), spelling = g.alloc(16)
+  g.names.set(id, '_$s10Foundation4UUIDVMn')
+  g.names.set(date, '_$s10Foundation4DateVMn')
+  g.put8(spelling, 1)
+  g.put32(spelling + 1, id - (spelling + 1))
+  g.write(spelling + 5, new TextEncoder().encode('_S2S'))
+  g.put8(spelling + 9, 1)
+  g.put32(spelling + 10, date - (spelling + 10))
+  g.put8(spelling + 14, 116)
+  const tuple = g.lookup(spelling, 15)
+  assert.equal(g.ptr(tuple), 0x301)
+  assert.equal(g.ptr(tuple + 8), 4)
+  assert.deepEqual([32,48,64,80].map(at => g.ptr(tuple + at)), [0,16,32,48])
+  assert.equal(g.ptr(tuple + 24), g.frameworkType('UUID'))
+  assert.equal(g.ptr(tuple + 40), g.ptr(tuple + 56))
+  assert.equal(g.sizeOf(g.ptr(tuple + 40)), 16)
+  assert.equal(g.ptr(tuple + 72), g.frameworkType('Date'))
+  assert.equal(g.sizeOf(tuple), 56)
+  assert.equal(swift.tuple_fields('[T]_S63St', 1), 64)
+  for (const suffix of ['S64S', 'S1S', 'S02S', 'S2X']) {
+    assert.equal(swift.tuple_fields('[T]_' + suffix + 't', 1), 0)
   }
 })

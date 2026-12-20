@@ -224,7 +224,7 @@ for(const decision of ['ask','denied'])test('immediate posting with permission '
   assert.equal(prompts,0)
 })
 
-test('non-nil triggers stay unscheduled and an optional completion can be omitted',t=>{
+test('unsupported time interval triggers stay unscheduled and an optional completion can be omitted',t=>{
   const posts=[]
   const {guest,run,cls,send,completion}=setup(t,{permissions:{notifications:'granted'},post:n=>{posts.push(n);return true}})
   const trigger=send(cls('UNTimeIntervalNotificationTrigger'),'triggerWithTimeInterval:repeats:',0)
@@ -254,4 +254,124 @@ test('guest-bound replies handle a permission race and are retired on close',t=>
   other.send(other.center,authorize,7,other.completion().p)
   other.guest.close()
   assert.equal(other.guest.permissionResult('notifications',true),0)
+})
+
+function calendar({guest,send,cls},parts,repeats=0) {
+  return send(cls('UNCalendarNotificationTrigger'),'triggerWithDateMatchingComponents:repeats:',
+    guest.object('NSDateComponents',parts),repeats)
+}
+
+test('calendar notices copy their components, recheck long delays and fire only once in the owning guest',t=>{
+  let now=Date.parse('2032-01-01T00:00:00Z')
+  t.mock.method(Date,'now',()=>now)
+  const posts=[]
+  const app=setup(t,{permissions:{notifications:'granted'},timeZone:'America/Los_Angeles',
+    post:(notice,ack)=>{posts.push({notice,ack});return true}})
+  const {guest,send,run,completion,center}=app
+  const parts={year:2032,month:3,day:14,hour:3,minute:30}
+  const trigger=calendar(app,parts)
+  parts.day=25
+  assert.equal(send(trigger,'repeats'),0)
+  const components=send(trigger,'dateComponents')
+  assert.equal(send(components,'day'),14)
+  send(components,'setDay:',9)
+  assert.equal(send(send(trigger,'dateComponents'),'day'),14)
+  const target=Date.parse('2032-03-14T10:30:00Z')
+  assert.equal(guest.objects.get(send(trigger,'nextTriggerDate')).value,target/1000-978307200)
+  const reply=completion()
+  const req=run(reply.p,trigger)
+  reply.reuse()
+  assert.equal(reply.count(),0)
+  guest.advance()
+  assert.equal(reply.count(),1)
+  assert.equal(reply.result(),0)
+  const first=guest.waiters.find(w=>w.notificationRequest===req)
+  assert.equal(first.when,target)
+  assert.ok(first.until>2147483600)
+  assert.deepEqual(posts,[])
+  guest.collectHeap(true)
+  const list=completion()
+  send(center,'getPendingNotificationRequestsWithCompletionHandler:',list.p)
+  list.reuse()
+  guest.advance()
+  assert.equal(list.count(),1)
+  assert.deepEqual(guest.objects.get(list.result()).value,[req])
+  assert.equal(send(req,'trigger'),trigger)
+  assert.equal(guest.property(send(req,'identifier')),'private-id')
+  const other=setup(t,{permissions:{notifications:'granted'},post:()=>assert.fail('foreign post')})
+  assert.equal(other.guest.resume(first),false)
+  now=target-1000
+  assert.ok(guest.resume(first))
+  assert.equal(guest.resume(first),false)
+  assert.deepEqual(posts,[])
+  const second=guest.waiters.find(w=>w.notificationRequest===req)
+  now=target
+  assert.equal(send(trigger,'nextTriggerDate'),0)
+  assert.ok(guest.resume(second))
+  assert.equal(guest.resume(second),false)
+  assert.deepEqual(posts,[{ack:false,notice:{title:'private-title',body:'private-body',badge:3,
+    identifier:'private-id',data:{nested:{screen:'private-destination'},app:'another-app'}}}])
+  assert.equal(guest.scheduledNotices.size,0)
+})
+
+test('invalid, past, partial and repeating dates fail without replacing a pending notice',t=>{
+  t.mock.method(Date,'now',()=>Date.parse('2032-03-01T00:00:00Z'))
+  const app=setup(t,{permissions:{notifications:'granted'},timeZone:'America/Los_Angeles',
+    post:()=>assert.fail('unexpected post')})
+  const {guest,run,completion,send,center}=app
+  const valid={year:2032,month:3,day:14,hour:3}
+  run(0,calendar(app,valid))
+  const first=guest.waiters[0]
+  assert.ok(first.notificationRequest)
+  for(const [parts,repeats] of [[{...valid,hour:2}],[{...valid,minute:60}],[{...valid,day:32}],
+    [{...valid,month:2,day:30}],[{...valid,year:2030}],[{minute:15}],[valid,1]]) {
+    const reply=completion()
+    const trigger=calendar(app,parts,repeats)
+    assert.equal(send(trigger,'nextTriggerDate'),0)
+    run(reply.p,trigger)
+    guest.advance()
+    assert.equal(reply.count(),1)
+    assert.equal(reply.error().domain,'WebSimNotificationErrorDomain')
+    assert.equal(reply.error().code,1)
+    assert.deepEqual(guest.waiters,[first])
+  }
+  run(0,calendar(app,{...valid,hour:4}))
+  assert.equal(guest.resume(first),false)
+  const second=guest.waiters[0]
+  assert.notEqual(second,first)
+  send(center,'removeAllPendingNotificationRequests')
+  assert.equal(guest.resume(second),false)
+  assert.deepEqual(guest.waiters,[])
+  assert.equal(guest.scheduledNotices.size,0)
+})
+
+test('pending notices retain explicit permission checks and bound the number of requests',t=>{
+  let now=Date.parse('2032-03-01T00:00:00Z')
+  t.mock.method(Date,'now',()=>now)
+  const app=setup(t,{permissions:{notifications:'granted'},timeZone:'UTC',post:()=>assert.fail('unexpected post')})
+  const {guest,send,cls,str,center,completion}=app
+  const content=send(cls('UNMutableNotificationContent'),'new')
+  send(content,'setTitle:',str('Test'))
+  const trigger=calendar(app,{year:2032,month:3,day:2})
+  const put=id=>{
+    const reply=completion()
+    const req=send(cls('UNNotificationRequest'),request,str(String(id)),content,trigger)
+    send(center,add,req,reply.p)
+    guest.advance()
+    assert.equal(reply.count(),1)
+    return reply.error()
+  }
+  for(let i=0;i<64;++i)assert.equal(put(i),undefined)
+  assert.equal(put(64).code,4)
+  const first=guest.waiters[0]
+  assert.equal(put(0),undefined)
+  assert.equal(guest.resume(first),false)
+  assert.equal(guest.scheduledNotices.size,64)
+  send(center,'removePendingNotificationRequestsWithIdentifiers:',guest.object('NSArray',['11','12']))
+  assert.equal(guest.scheduledNotices.size,62)
+  guest.options.permissions.notifications='denied'
+  assert.equal(put(64).code,1)
+  now+=86400000
+  for(const waiter of guest.waiters.slice())assert.ok(guest.resume(waiter))
+  assert.equal(guest.scheduledNotices.size,0)
 })

@@ -12,7 +12,7 @@ const bundle = buildSync({
       export { Phone } from './web/system'
       export { Paint } from './web/paint'
       export { drawLiquidGlass, GLASS_SPECS, launcher, panel } from './web/launcher'
-      export { filePrompt } from './web/ios-picker'
+      export { filePrompt } from './web/file-picker'
       export { webRequest } from './web/ios-auth'
     `,
     resolveDir: process.cwd(),

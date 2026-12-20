@@ -23,7 +23,7 @@ const motion=Symbol('media frame')
 const micros=(value,scale=1000)=>Math.min(Number.MAX_SAFE_INTEGER,Math.max(0,Math.round(value*scale)||0))
 const timers=new Map(),pending=[],viewIds=new Map(),prompts=new Map()
 let runtime,settings,bytes,elapsed,start,store,transport,state,lastTree,lastPage,active,waiter,candidate,targetId=0,priorCmd
-let frameTimer,contact,scenes=new Map(),inputAccessoryID
+let frameTimer,contact,scenes=new Map(),inputAccessoryID,strokeAck
 
 // The event is available only while the synchronous guest is executing.
 // Oil sequences the framework calls, including refreshes and resumptions.
@@ -43,8 +43,18 @@ const policy=workerPolicy({
     if(active.inputAccessory)inputAccessoryID=active.id
     return result
   },pullRefresh:()=>runtime.pullRefresh(active.id),
+  stroke(){
+    if(active.epoch!==settings.epoch||runtime.alert||runtime.menu||runtime.picker)return false
+    return runtime.canvasStroke(active.id,active.points)
+  },
   edit:()=>edit(active),useCandidate:()=>{targetId=candidate},fallbackSubmit:()=>{targetId=0},
-  applyInput(){priorCmd=runtime.actions.get(targetId);if(!priorCmd?.input)return false;runtime.input(targetId,active.text);targetId=active.id;return true},
+  applyInput(){
+    priorCmd=runtime.actions.get(targetId)
+    // A date picker owns a custom binding. Only an exact visible picker
+    // match in edit_control can edit it, never a fallback text field.
+    if(!priorCmd?.input&&!(priorCmd?.datePicker&&active.kind==='datepicker'&&typeof active.text==='string'))return false
+    runtime.input(targetId,active.text);targetId=active.id;return true
+  },
   applySubmit(){
     const fresh=targetId&&runtime.actions.get(targetId),cmd=fresh?.input&&fresh.submit?fresh:priorCmd
     if(cmd?.submit){runtime.begin();runtime.closeMenu?.();runtime.call(cmd.submit,{20:cmd.submitContext||0,21:0});runtime.advance()}
@@ -111,6 +121,7 @@ function publish(phase,background) {
   presentSprites(runtime)
   postMessage({type:'frame',epoch:settings.epoch,tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
     ...(inputAccessoryID?{inputAccessoryID}:{}),
+    ...(strokeAck?{strokeAck}:{}),
     canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,
     ...(webViews.length?{webViews}:{}),events:events()})
   const evals=drainWebViewEvals(runtime)
@@ -270,6 +281,11 @@ function messageMeta(data) {
 }
 async function handle(data,ticket,meta,seq) {
   if(runtime)runtime._mediaTimeSec=policy.sample_media(micros(clock()))/1e6
+  if(data?.type==='selection') {
+    if(runtime&&data.epoch===settings.epoch&&!runtime.alert&&!runtime.picker)
+      runtime.selectText(data.id,data.selectedRange)
+    return
+  }
   if(data?.type==='audioEnded') {
     if(runtime&&data.id!=null){try{finishPlayback(runtime,data.id,data.success!==false);publish('audio',false);armDelays()}catch{}}
     return
@@ -303,6 +319,7 @@ async function handle(data,ticket,meta,seq) {
     return
   }
   start=clock();active=data
+  if(meta.kind==='stroke'&&data.epoch===settings?.epoch&&Number.isSafeInteger(data.serial))strokeAck=data.serial
   try {
     let step
     try { step=policy.enter_message(meta.kind,meta.internal,meta.internal?data.epoch:ticket,!!runtime,
@@ -314,7 +331,7 @@ async function handle(data,ticket,meta,seq) {
     postMessage({type:'error',...issue,call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable})
     if(recoverable){try{await run(policy.begin_work('recover'))}catch(e){shutdown();postMessage({type:'error',...workerIssue(e,policy),recoverable:false})}}
     else shutdown()
-  } finally {inputAccessoryID=undefined}
+  } finally {inputAccessoryID=strokeAck=undefined}
 }
 function enqueue(data) {
   const ticket=data?.token??prompts.get(data?.permission)??0,meta=messageMeta(data)

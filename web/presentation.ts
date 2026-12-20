@@ -69,7 +69,7 @@ const browser=makeBrowser({
   model_allowed:(mask:number,d:number)=>deviceRules.platform_allowed(mask,refs[d].os),
   pins:()=>pin(pins), app_groups:()=>pin(groups),
   group:(mask:number)=>pin(library.group(mask)),
-  engine_label:(i:number)=>pin(library.library_label(refs[i].engine,refs[i].companion?.engine||'')),
+  engine_label:(i:number)=>pin(library.library_label(refs[i].engine,refs[i].companion?.engine||'',!!refs[i].hashes?.appZip)),
   app_icon:(i:number)=>pin(appIcon(refs[i])),
   attribute:(i:number,name:string,value:number)=>refs[i].setAttribute(name,refs[value]),
   link:(parent:number,title:string,source:number,size:number)=>{

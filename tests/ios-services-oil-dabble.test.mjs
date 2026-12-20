@@ -7,6 +7,7 @@ import { byId, metrics } from '../runtime/devices.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
 import { digest, unpackIPA } from '../runtime/ios/package.mjs'
 import { loadUnicorn } from '../runtime/ios/unicorn.mjs'
+import { workerPolicy } from '../web/ios-state.mjs'
 import { Views } from '../runtime/ios/views.mjs'
 
 const path = '.work/github-ipas/Dabble-iOS-unsigned.ipa'
@@ -25,7 +26,7 @@ test('Dabble schedules local midnight and advances its live picker across the sp
     oil, app, bundle: app.bundle, resources, images, display, tablet: display.pad,
     locale: 'en-US', timeZone, online: false, airplane: true,
     request: blocked, nwTransport: blocked, webSocket: blocked, openURL: blocked,
-    authenticate: blocked, permission: blocked,
+    permissions: { notifications: 'denied' }, authenticate: blocked, permission: blocked,
   })
   t.after(() => guest.close())
   guest.launch(app.bundle)
@@ -44,10 +45,13 @@ test('Dabble schedules local midnight and advances its live picker across the sp
   }
   tap('HomeView', 'link', 'Inbox')
   tap('HomeView', 'button', 'New To-Do')
-  for (let i = 0; guest.waiters.length; i++) {
+  const policy = workerPolicy()
+  for (let i = 0; ; i++) {
+    const now = performance.now()
+    const [next] = guest.waiters.filter(w => w.reason === 'sleep' &&
+      policy.delay_ms(w.reason, Math.ceil(w.until - now)) >= 0).sort((a, b) => a.until - b.until)
+    if (!next) break
     assert.ok(i < 32, 'Guest did not settle')
-    const [next] = [...guest.waiters].sort((a, b) => a.until - b.until)
-    assert.equal(next.reason, 'sleep')
     if (guest.resume(next)) guest.advance()
   }
   guest.input(find('EditableText', 'field', 'New To-Do').action, 'Spring schedule')

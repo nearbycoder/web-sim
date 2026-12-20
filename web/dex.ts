@@ -1,4 +1,5 @@
 import { dexEditor } from './dex-editor'
+import { dexPicker } from './dex-picker'
 import makeDexHost from '../runtime/wasm/dexhost.mjs'
 import type { apkProgram } from './packages'
 import { readClassResource, readResourceFile, readResourceFont, readResourceXML, refreshResources } from '../runtime/android/package.mjs'
@@ -953,12 +954,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       classResource:path=>resources && readClassResource(resources.source,path),
       resourceXML:id=>resources && readResourceXML(resources.source,resources,id),
       request:launch.request, post:launch.post,
+      pickerUnavailable:(reason:string)=>launch.notice(dexHost.picker_notice(reason)),
       cancelNotification:launch.cancelNotification, update,
       isActive:()=>!disposed && !failed && !paused && (launch.isActive?.() ?? true),
     })
   }
   let guest = open()
   const editor = dexEditor(launch.mount,dexHost,()=>guest,()=>display,update)
+  const picker = dexPicker(launch.app.title,()=>guest,update,()=>launch.notice(dexHost.picker_notice('invalid')))
   let timer:ReturnType<typeof setTimeout>|undefined
   let frame:number|undefined, wakeAt = 0
   let channel:MessageChannel|undefined
@@ -1101,6 +1104,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       }
     } catch (error) {
       failed = true
+      picker.close()
       editor.close()
       guest.close()
       releaseFonts()
@@ -1114,9 +1118,12 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     const changed = action()
     held = guest.responsePending()
     if (held) return
-    if (guest.finished()) { editor.close(); if (!paused) launch.home(); return }
-    if (paused) editor.close()
-    else if (!inputs.length) editor.sync(refocus)
+    if (guest.finished()) { picker.close(); editor.close(); if (!paused) launch.home(); return }
+    if (paused) { picker.close(); editor.close() }
+    else if (!inputs.length) {
+      if (picker.sync()) editor.close()
+      else editor.sync(refocus)
+    }
     else if (refocus) inputs[inputs.length-1].refocus = true
     if (changed !== false) draw()
   }
@@ -1139,6 +1146,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     held = false
     pendingConfiguration = undefined
     inputs.length = replies.length = 0
+    picker.close()
     editor.close()
     if (!failed) {
       try { guest.destroy() }
@@ -1158,6 +1166,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     if (disposed || failed) return
     launch.ready()
     if (guest.finished()) launch.home()
+    else if (!paused && !busy() && picker.sync()) editor.close()
   })
   try {
     configure()
@@ -1167,6 +1176,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     schedule()
   } catch (error) {
     failed = true
+    picker.close()
     editor.close()
     guest.close()
     releaseFonts()
@@ -1200,7 +1210,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     return inspection
   }
   function accessibilityAction(label:string,action:AccessibilityAction) {
-    if (!label || disposed || failed || paused || busy()) return false
+    if (!label || disposed || failed || paused || busy() || picker.visible()) return false
     inspect()
     const mask = guest.actionMask(action)
     const eligible = virtual?.filter(n=>n.label===label && dexHost.node_eligible(n.disabled,n.actions,mask))
@@ -1225,7 +1235,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     text(value) {
       // The external command reports a synchronous result. Never enqueue
       // an edit that the caller will see as rejected and might retry.
-      if (busy() || disposed || failed || paused) throw new Error(dexHost.editor_error(false))
+      if (busy() || disposed || failed || paused || picker.visible()) throw new Error(dexHost.editor_error(false))
       editor.text(value)
     },
     restart,
@@ -1234,7 +1244,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       if (value && audio) { void audio.close().catch(()=>{}); audio=undefined }
     },
     touch(action,point) {
-      if (paused) return
+      if (paused || picker.visible()) return
       const code = deviceRules.touch_action(action)
       const {x,y} = point
       update(()=>{
@@ -1250,13 +1260,17 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       } else if (type === 'pause' || type === 'resume') {
         const value = type === 'pause'
         paused = value
-        if (value) { stopClock(); editor.close() }
+        if (value) { stopClock(); picker.close(); editor.close() }
         if (!value && !busy() && guest.finished()) restart()
         else update(()=>guest.suspend(value))
       }
     },
     key(code,up) {
       if (up || disposed || failed || paused) return
+      if (picker.visible()) {
+        if (dexHost.key_action(code,false)===1) picker.cancel()
+        return
+      }
       if (editor.command(code)) return
       const action = dexHost.key_action(code,!held && guest.finished())
       if (action === 1) update(guest.back)
@@ -1270,6 +1284,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       stopClock()
       pendingConfiguration = undefined
       inputs.length = replies.length = 0
+      picker.close()
       editor.close()
       surface.remove()
       if (audio) { void audio.close().catch(()=>{}); audio=undefined }

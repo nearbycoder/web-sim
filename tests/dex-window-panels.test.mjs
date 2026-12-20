@@ -4,6 +4,7 @@ import { compileJava, phone, runtime, sdkTest } from './dex-helpers.mjs'
 
 const source = `
 import android.app.Activity;
+import android.app.Dialog;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
 import android.view.*;
@@ -85,6 +86,37 @@ class Reattach extends PanelBack {
         getWindowManager().addView(panel,params);
     }
 }
+class DialogBack extends PanelBack {
+    void install() {
+        super.install();
+        Dialog sheet=new Dialog(this);
+        View child=new View(this);
+        sheet.setContentView(child);
+        OnBackInvokedDispatcher dispatch=sheet.getOnBackInvokedDispatcher();
+        dispatch.registerOnBackInvokedCallback(0,()->{
+            status.setText(status.getText().toString()+" dismissed");
+            sheet.dismiss();
+        });
+        sheet.show();
+        if (dispatch!=child.findOnBackInvokedDispatcher() ||
+                dispatch==getOnBackInvokedDispatcher() ||
+                dispatch==panel.findOnBackInvokedDispatcher()) {
+            status.setText("wrong window");
+            return;
+        }
+        child.findOnBackInvokedDispatcher().registerOnBackInvokedCallback(10,new OnBackInvokedCallback() {
+            public void onBackInvoked() {
+                status.setText(status.getText().toString()+" collapsed");
+                sheet.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(this);
+            }
+        });
+        Dialog tooltip=new Dialog(this);
+        tooltip.setContentView(new View(this));
+        tooltip.getWindow().addFlags(LayoutParams.FLAG_NOT_FOCUSABLE);
+        tooltip.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(100,()->status.setText("wrong focus"));
+        tooltip.show();
+    }
+}
 class PassTouch extends PanelInput {
     public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -127,6 +159,12 @@ test('panel Back dispatch honors priorities, replacement, removal and fallback',
   assert.equal(back(),'ready top first')
   assert.equal(back(),'ready top first second')
   assert.equal(back(),'activity back')
+})
+test('Back uses the focused dialog dispatcher until its own callback dismisses it',sdkTest,t=>{
+  const {back}=start(t,'DialogBack')
+  assert.equal(back(),'ready collapsed')
+  assert.equal(back(),'ready collapsed dismissed')
+  assert.equal(back(),'ready collapsed dismissed top')
 })
 for(const screen of ['PassKeys','Reattach'])test(screen+' cannot consume Back using an inactive panel callback',sdkTest,t=>{
   const {back}=start(t,screen)

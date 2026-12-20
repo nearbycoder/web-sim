@@ -17,7 +17,7 @@ import { openDexPreferences } from '../web/dex-preferences.mjs'
 const file = process.env.WEB_SIM_TEST_COSMOS_APK
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
-test('Cosmos · a cold Activity restores the offline demo and opens a conversation', {
+test('Cosmos · navigate a demo sheet, rename a chat and restore a queued message offline', {
   skip: file ? false : 'Set WEB_SIM_TEST_COSMOS_APK to the local APK with Try demo',
   timeout: 60000,
 }, async t => {
@@ -31,8 +31,11 @@ test('Cosmos · a cold Activity restores the offline demo and opens a conversati
   const bytes = new Uint8Array(await readFile(file))
   const revision = digest(bytes)
   const issuers = publicIssuers(rootCertificates).map(value => Buffer.from(value, 'base64'))
+  const original = 'Review chat streaming reconnect path'
+  const renamed = 'Offline demo'
+  const draft = 'Local draft'
   let saved
-  for (const restored of [false, true]) {
+  for (const visit of [0, 1, 2]) {
     // Start with a new program link, resource map, heap and app storage
     // handle. Only the encrypted browser records survive between visits.
     const { app, binary } = await unpackAPK(bytes)
@@ -42,7 +45,7 @@ test('Cosmos · a cold Activity restores the offline demo and opens a conversati
     const { strings, resourceNames, resourceValues, resourceConfiguration, density, dark, ...verified } = resources
     Object.assign(app.android, verified)
     const prefs = await openDexPreferences(app, () => warnings++, profile)
-    if (restored) assert.equal(digest(prefs.snapshot), saved)
+    if (visit) assert.equal(digest(prefs.snapshot), saved)
     else assert.equal(prefs.snapshot, undefined)
     const actions = [], update = fn => actions.push(fn)
     const labels = []
@@ -78,27 +81,135 @@ test('Cosmos · a cold Activity restores the offline demo and opens a conversati
       }
     }
     const find = label => guest.accessibility().find(n => !n.disabled && (n.actions & 16) && n.label?.includes(label))
+    const field = () => guest.accessibility().find(n => n.role === 'android.widget.EditText' &&
+      !n.disabled && (n.actions & 16))
     async function tap(label) {
-      const node = find(label)
-      assert.ok(node, 'Expected a tappable ' + label)
+      const node = typeof label === 'string' ? find(label) : label
+      assert.ok(node, 'Expected a tappable demo control')
       const x = node.x + node.width / 2, y = node.y + node.height / 2
-      guest.pointer(0, x, y)
-      guest.pointer(1, x, y)
+      assert.ok(guest.pointer(0, x, y))
+      clock += 32
+      assert.ok(guest.pointer(1, x, y))
       await advance(24)
+    }
+    // The demo publishes its file list as the simulated stream runs.
+    const changedFile = () => guest.accessibility().find(n => !n.disabled && (n.actions & 16) &&
+      n.width >= display.px * .95 && n.label?.toLowerCase().includes('reconnect'))
+    async function expandChanges() {
+      await tap('Session details')
+      await tap('Changes')
+      assert.ok(find('Overview'))
+      const collapsed = find('Close details').y
+      const x = display.px / 2, y = display.py * .9
+      assert.ok(guest.pointer(0, x, y))
+      for (let i = 1; i <= 12; i++) {
+        clock += 18
+        assert.ok(guest.pointer(2, x, y - display.py * i / 60))
+        await advance(1)
+      }
+      clock += 30
+      assert.ok(guest.pointer(1, x, y - display.py / 5))
+      await advance(24)
+      assert.ok(find('Close details').y < collapsed)
+      return collapsed
+    }
+    async function openDiff() {
+      await tap(changedFile())
+      assert.ok(find('Back'))
+      assert.ok(guest.accessibility().some(n => (n.actions & 16) && n.label?.toLowerCase().includes('diff')))
+      guest.back()
+      await advance(24)
+      assert.ok(changedFile())
     }
     try {
       guest.connectivity(false, false)
       guest.configure(display, false)
       await advance(24)
-      if (!restored) await tap('Try demo')
+      if (!visit) await tap('Try demo')
       assert.equal(find('Try demo'), undefined)
       assert.ok(find('New session'))
       assert.ok(labels.includes('Mine'))
-      assert.ok(find('Review chat streaming reconnect path'))
-      if (restored) {
-        await tap('Review chat streaming reconnect path')
+      if (visit < 2) assert.ok(find(original))
+      if (visit === 1) {
+        await tap(original)
         assert.ok(labels.some(s => s.includes('Offline')))
         assert.ok(labels.some(s => s.includes('chat stream')))
+        const collapsed = await expandChanges()
+        for (let i = 0; i < 32 && !changedFile(); i++) await advance(10)
+        await openDiff()
+        await tap('Files')
+        assert.ok(labels.some(s => s.includes('Workspace')) && labels.some(s => s.includes('Filter')))
+        const workspaceRow = () => {
+          const input = field()
+          return input && guest.accessibility().find(n => !n.disabled && (n.actions & 16) &&
+            n.y >= input.y + input.height && n.width >= display.px * .95)
+        }
+        assert.ok(workspaceRow())
+        await tap(field())
+        const filter = guest.editor()
+        assert.ok(filter && !filter.secure)
+        const absent = 'z_unlisted_entry_5'
+        assert.ok(guest.edit(absent, absent.length, absent.length, filter.id))
+        await advance(24)
+        assert.ok(guest.editor()?.value === absent && !workspaceRow())
+        assert.ok(guest.edit('', 0, 0, filter.id))
+        await advance(24)
+        await tap(workspaceRow())
+        assert.ok(find('Back') && !field())
+        guest.back()
+        await advance(24)
+        assert.ok(workspaceRow())
+        await tap('Changes')
+        // The guest's dialog callback first collapses the sheet, then
+        // dismisses it. Neither Back should leave the conversation.
+        guest.back()
+        await advance(24)
+        assert.equal(find('Close details').y, collapsed)
+        assert.ok(find('Files'))
+        guest.back()
+        await advance(24)
+        assert.ok(!find('Close details'))
+        await tap('Session actions')
+        await tap('Rename')
+        await tap(field())
+        const title = guest.editor()
+        assert.ok(title && !title.secure && title.value.includes('Review chat'))
+        assert.ok(guest.edit(renamed, renamed.length, renamed.length, title.id))
+        await advance(24)
+        await tap('Save')
+        assert.ok(labels.includes(renamed))
+        const composer = field()
+        await tap(composer)
+        const editor = guest.editor()
+        assert.ok(editor?.multiline && !editor.secure && editor.id !== title.id)
+        assert.ok(guest.keyboardHeight(650))
+        await advance(24)
+        assert.ok(field().y < composer.y)
+        assert.ok(guest.edit(draft, draft.length, draft.length, editor.id))
+        await advance(24)
+        assert.ok(guest.editor()?.value === draft && labels.includes(draft))
+        await tap('Queue message')
+      }
+      if (visit === 2) await tap(find(renamed) ?? find(original))
+      if (visit) {
+        // Both before and after a cold launch the draft has left the
+        // editor and is a message awaiting delivery in the guest UI.
+        assert.ok(!guest.editor()?.value)
+        assert.ok(guest.accessibility().some(n => n.role === 'android.widget.TextView' && n.label === draft))
+        assert.ok(labels.some(s => s.includes('Waiting')))
+      }
+      if (visit === 2) {
+        // With the whole demo transcript retained, building a diff after
+        // switching tabs used to exhaust the single-image value bank.
+        await expandChanges()
+        for (let i = 0; i < 64 && !labels.some(s => s.includes('stream_service')); i++) await advance(10)
+        assert.ok(changedFile())
+        for (let i = 0; i < 2; i++) {
+          await tap('Files')
+          await tap('Overview')
+          await tap('Changes')
+          await openDiff()
+        }
       }
       guest.destroy()
       assert.equal(await prefs.flush(), true)

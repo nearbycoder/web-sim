@@ -47,6 +47,54 @@ function fixture(t) {
   return {g, base, desc, type, meta, source, out, bytes, checkOutput}
 }
 
+test('matching inline conditional operands capture their concrete prefix once without reading an opaque tag', t => {
+  const {g, meta, desc, source, out, bytes} = fixture(t)
+  const init = g.symbol('_$s7SwiftUI19_ConditionalContentVA2A4ViewRzAaDR_rlE7storageACyxq_GAC7StorageOyxq__G_tcfC')
+  g.typeAt(meta)
+  const key = '[ModifiedContent]yAAy[Card][_EnvironmentKeyWritingModifier]y[Font]SgGG[_AppearanceActionModifier]G'
+  const wrapper = g.frameworkType(key, 0, 512)
+  const entry = g.typeAt(wrapper)
+  entry.typeref = {key, parts: [{}, {ref: desc, name: 'Card'}, {name: '_EnvironmentKeyWritingModifier'},
+    {name: 'Font'}, {name: '_AppearanceActionModifier'}]}
+  entry.inlineView = meta
+  const other = g.frameworkType('Other', 0, 512)
+  g.typeAt(other).typeref = {key: '[Other]', parts: []}
+  const build = (a, b) => g.call(init, {0: source, 1: a, 2: b, 8: out})
+  g.building = {meta: other}
+  build(wrapper, other)
+  build(other, wrapper)
+  build(other, other)
+  assert.equal(g.views.length, 0)
+  g.building = {meta}
+  build(wrapper, wrapper)
+  assert.equal(g.views.length, 0, 'the builder cannot mount itself')
+  g.building = {meta: other}
+  build(wrapper, wrapper)
+  assert.equal(g.views.length, 1)
+  assert.equal(g.views[0].meta, meta)
+  g.put(source, 0)
+  assert.deepEqual(g.read(g.views[0].value, width), bytes)
+  assert.deepEqual(g.read(out, 24), bytes.slice(0, 24))
+  assert.equal(g.byte(out + 24), 0xa5)
+})
+
+test('a concrete row with a separator survives the first modifier but is captured only once per ForEach iteration', t => {
+  const {g, meta, source, out, bytes} = fixture(t)
+  const separator = g.symbol('_$s7SwiftUI4ViewPAAE16listRowSeparator_5edgesQrAA10VisibilityO_AA12VerticalEdgeO3SetVtF')
+  const apply = () => g.call(separator, {0: 2, 1: 3, 2: meta, 8: out, 20: source})
+  g.payloadStart = 0
+  apply()
+  apply()
+  assert.equal(g.views.length, 1)
+  assert.deepEqual(g.read(g.views[0].value, width), bytes)
+  g.payloadStart = g.views.length
+  g.put(source, 777)
+  apply()
+  assert.equal(g.views.length, 2)
+  assert.equal(g.word(g.views[1].value), 777n)
+  assert.deepEqual(g.read(g.views[0].value, width), bytes)
+})
+
 test('column width discovers an uncached fixed-layout View and keeps all its bytes', t => {
   const {g, meta, source, out, bytes, checkOutput} = fixture(t)
   assert.equal(g.typesByAddress.has(meta), false)

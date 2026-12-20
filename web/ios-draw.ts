@@ -5,8 +5,10 @@ import type {GlassOptions,Paint,Rect} from './paint'
 import {titleWords,type Frame} from './ios-handles'
 import {loadPicture} from './launcher'
 import {drawText,measureText,textRevision,type Span} from './ios-text'
+import {preview} from './ios-content'
 import {paintSurface} from './ios-scene'
 import {iosSymbol} from './ios-symbols'
+import {paintDrawing} from './ios-pencil'
 import type {Menu} from './ios-gestures'
 
 // Oil invokes only these synchronous Canvas and browser-cache operations.
@@ -14,7 +16,7 @@ import type {Menu} from './ios-gestures'
 let pen:Paint
 type Handles={
   frame?:Frame,texts?:string[],colors?:string[],icons?:string[],spans?:Span[],
-  target?:(id:number,rect:Rect)=>void,menu?:Menu,animate?:()=>void
+  target?:(id:number,rect:Rect)=>void,menu?:Menu,animate?:()=>void,repaint?:()=>void
 }
 let handles:Handles
 const {refs,pin,call,value,access,methods}=oilRefs()
@@ -102,6 +104,10 @@ export const canvas=makeDraw({
     c.fillText(span.text,points(x),points(y))
     if(strike)pen.line(points(x),points(y),points(x+w),points(y),color)
   },
+  show_attachment(id:number,x:number,y:number,w:number,h:number){
+    const image=preview(handles.spans![id].attachment!,handles.repaint||(()=>{}))
+    if(image)pen.image(image,points(x),points(y),points(w),points(h))
+  },
   measure(id:number,w:number,base:number) {
     const entry=item(id)
     entry.layout=measureText(pen,entry.node!,points(w),points(base))
@@ -119,7 +125,7 @@ export const canvas=makeDraw({
       }
       return
     }
-    drawText(pen,entry.node!,layout,points(x),points(y),ink,handles.frame!.args.dark)
+    drawText(pen,entry.node!,layout,points(x),points(y),ink,handles.frame!.args.dark,handles.frame!.args.repaint)
   },
   bitmap:(id:number,x:number,y:number,w:number,h:number,r:number)=>pen.image(item(id).image!,points(x),points(y),points(w),points(h),points(r)),
   label(id:number,x:number,y:number,size:number,weight:number,color:string,align:number,max:number){
@@ -143,6 +149,9 @@ export const canvas=makeDraw({
     if(!sym)return
     iosSymbol(pen,sym,points(x),points(y),points(size),ink)
     pen.invalidate?.()
+  },
+  drawing_surface(node:number,x:number,y:number,w:number,h:number,top:number,bottom:number,interactive:boolean){
+    paintDrawing(pen,refs[node],rect(x,y,w,h),points(top),points(bottom),interactive,handles.frame?.args.pencil)
   },
   target(id:number,x:number,y:number,w:number,h:number){
     if(handles.target)return handles.target(id,rect(x,y,w,h))

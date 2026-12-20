@@ -13,6 +13,20 @@ python3 scripts/prepare-android-releases.py --test midnight-scratch one-billion-
 
 The two Unity APKs exercise import and the boundary between Java code and unsupported native code. A Unity web release uses a separate execution path.
 
+## Try a standalone APK in the browser
+
+Run `npm run dev` and open [Web Sim](http://127.0.0.1:4173/). Use a trusted test build with a launcher Activity. A standalone APK can be up to 512 MiB. Split packages and apps that need native libraries can fail at launch.
+
+| Where to install | How to install | Where the build is available |
+| --- | --- | --- |
+| Browser library | Drop the APK onto the page or choose **+** beside **Apps**. | The import worker reads the archive in the browser. Tabs sharing the same origin and storage partition can see the IndexedDB entry after reloading. |
+| Server library | With one tab connected, run `node agent/cli.mjs install /path/to/Example.apk --launch`. | The server reads the local file. Other tabs connected to that server can refresh their libraries to see it. |
+| [Android reference device](android-reference.md) | With the Android SDK and reference tools set up, run `npm run android -- /path/to/Example.apk`. | This command imports the APK into the server library and explicitly installs it on the dedicated emulator. |
+
+Check the runtime label after selecting the app. **DEX · Oil/Wasm** runs the APK's supported bytecode. A prepared Unity or Compose web build can take over when its manifest supports Android, names the same package and records the full APK's SHA-256 under `Android.apk`. The browser then runs that web build, and the APK stays Android-only. Rebuilding or re-signing the APK can change the digest. The browser and CLI install paths leave the emulator untouched.
+
+For a cold restart, let the app finish saving and reload the same tab with the same build. [DEX guest state](storage.md) belongs to the tab profile, package and archive revision. Separate profiles keep independent preferences and [private files](android-files.md) even when they use the same server installation.
+
 ## Build the original Android projects
 
 Thumb Potato, Couch Potato and Dex have pinned Android source trees. This preparation runs their Gradle wrappers and obtains build dependencies. Use JDK 21 and set `ANDROID_HOME` to an Android SDK with the SDK license already accepted. The script also recognizes the local `.work/jdk` and `.work/android-sdk` installations. Allow several GB for an isolated SDK and Gradle cache.
@@ -99,7 +113,18 @@ You can pass either build alone. Cases for an omitted app are marked skipped. Th
 
 On Pixel Tablet the Thumb Potato test adds a game and checks that Tonight and Backlog update in the same VM, then pauses and resumes it. It schedules that game for Saturday at 2 PM on PC with a typed note, checks the displayed session and deletes it. A fresh VM opens the same storage offline, removes the game and verifies both tabs again. A second cold launch confirms the removal.
 
-Room registers its database observers using a Kotlin set. The [collection checks](../tests/dex-guest-collections.test.mjs) compare the guest's inherited Java collection methods with the JDK, including typed arrays, null elements, partially advanced iterators and failures during traversal. The [component budget checks](../tests/dex-component-budget.test.mjs) keep application startup bounded on fresh and restored launches.
+### Edit and restore a library
+
+The same command runs the [library replay](../tests/dex-library-apk.test.mjs) on Pixel Tablet. Each app opens **Details** with fixture responses, saves an item and changes its status. In **Notes** the test long-presses a word, checks the range returned by the guest's `InputConnection` and replaces only that word. It waits for the app's delayed Room write. Two fresh VMs then use the saved records with connectivity disabled and zero transport requests.
+
+- **Thumb Potato** adds a game to Backlog, sets it to Playing on PC, adds an hour and moves the progress slider to 50%. After restart the test searches the cached catalog, checks the edited note and progress, then long-presses the saved row to remove it.
+- **Couch Potato** adds a series to Watchlist, marks progress through the second episode and plans a 75-minute evening with a note. The test marks the plan done, verifies it after restart, deletes it and filters Watchlist by Movies and Series. It removes the series and checks both removals on the last launch. Browse and full show details still need a service response.
+
+The [selection tests](../tests/dex-text-selection.test.mjs) check Unicode blocks and UTF-16 ranges. The simulated Android text classifier preserves the requested range and returns no entities or suggested actions. It uses no host dictionary or clipboard.
+
+Room registers its database observers using a Kotlin set. The [collection checks](../tests/dex-guest-collections.test.mjs) compare the guest's inherited Java collection methods with the JDK, including typed arrays, null elements, partially advanced iterators and failures during traversal.
+
+The [startup tests](../tests/dex-process-lifecycle.test.mjs) check that a single enabled, in-process AndroidX startup provider declaring WorkManager runs once before `Application.onCreate`. Its component queries see only the app's own metadata. The [budget checks](../tests/dex-component-budget.test.mjs) cover fresh and restored launches, including parked workers that resume during startup. Infinite loops and excessive work still stop the launch.
 
 ### Replay a full catalog and restart offline
 
@@ -119,9 +144,15 @@ The runner accepts these additional switches in any combination.
 | Switch | What runs |
 | --- | --- |
 | `--okhttp` with `--thumb` | Compiles the [test Activity](../tests/dex-okhttp/Probe.java) in a temporary directory and links it to the APK's original library in a new VM. This covers cancellation, queueing, response limits and rejected client policies. Install a JDK, Android platform 35 and Build Tools 35.0.0 for this option. |
-| `--cosmos-apk PATH` | Starts [Try demo](../tests/dex-cosmos-apk.test.mjs), saves it, restarts in a fresh VM and opens a conversation. |
+| `--cosmos-apk PATH` | Starts [Try demo](../tests/dex-cosmos-apk.test.mjs), inspects a conversation after restart, edits its title and restores a queued message on a second restart. |
 | `--auth-ipa PATH` | Uses the [offline callback fixture](../tests/transport-auth.test.mjs) with an IPA whose first action starts web authentication. It tests cancellation, a mismatched state, denial and a mock reply. No user account or browser is involved. |
-| `--slip PATH` | Exercises [Slip's four tabs and local identity](../tests/dex-slip-apk.test.mjs) on the pinned debug APK. A pass requires the guest to stop at its unsupported custom TLS configuration without sending any request. It cannot transfer files on this path. |
+| `--slip PATH` | Exercises [Slip's four tabs](../tests/dex-slip-apk.test.mjs) on the pinned debug APK. Edit the alias, add and remove a text draft, cancel a picker, add two test files and a photo, then clear the selection. A cold launch checks the saved alias. No transfer takes place. |
+
+In the conversation replay, drag **Session details → Changes** up to expand it. The app populates its changed files as the simulated stream progresses. Open a diff, go Back and use **Files** to filter the workspace and open a folder. Back first collapses the expanded sheet, then dismisses it. The replay also cycles through **Files**, **Overview** and **Changes** after the second cold launch and reopens the diff.
+
+**Queue message** clears the composer and leaves the item marked **Waiting**, including after restart. This checks the app's own saved queue. It does not establish delivery. Android [job descriptions](../tests/dex-job-info.test.mjs) can carry constraints, but the simulated `JobScheduler.schedule` returns `RESULT_FAILURE` and starts no background service.
+
+Slip can prepare its local identity and report that TLS sockets are unavailable while its other tabs remain usable. [Offline tests](../tests/dex-slip-offline.test.mjs) check that configuring the guest's TLS objects opens no sockets, grants no trust and exposes no host network interfaces. Folder access is unavailable. See [temporary file selections](android-files.md#select-files-and-media) for supported grants.
 
 For example, the following command exercises both Potato apps, the entire local catalog and the OkHttp library. It leaves both APKs unchanged.
 

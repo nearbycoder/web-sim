@@ -34,7 +34,9 @@ test('a queued reply cannot resume a replacement worker guest', () => {
   assert.deepEqual(calls, ['network', 'advance', 'wake', 'advance'])
   assert.equal(policy.delay_ms('sleep', -9), 0)
   assert.equal(policy.delay_ms('sleep', 1500), 1500)
-  assert.equal(policy.delay_ms('sleep', 1501), -1)
+  assert.equal(policy.delay_ms('sleep', 2500), 2500)
+  assert.equal(policy.delay_ms('sleep', 3000), 3000)
+  assert.equal(policy.delay_ms('sleep', 3001), -1)
   assert.equal(policy.delay_ms('dispatch', 2147483647), 2147483647)
   assert.equal(policy.delay_ms('dispatch', 2147483648), -1)
   assert.equal(policy.delay_ms('network', 1), -2)
@@ -147,6 +149,8 @@ test('suspension drains an armed save once and parks the view clock and replacem
       this.waiters.push(
         { id:'clock', reason:'sleep', task:{viewTask:true}, until:now+1000 },
         { id:'save', reason:'sleep', until:now+350 },
+        { id:'settle', reason:'sleep', until:now+2500 },
+        { id:'notice', reason:'dispatch', kind:'timer', until:now+300 },
         { id:'later', reason:'dispatch', until:now+6000 },
         { id:'long', reason:'sleep', until:now+30000 },
       )
@@ -187,7 +191,7 @@ test('suspension drains an armed save once and parks the view clock and replacem
     try {
       const program = arm64Fixture(words => words(0x200,0xd65f03c0))
       await send('start',{program,options})
-      assert.deepEqual(due(),[1350,2000,7000])
+      assert.deepEqual(due(),[1300,1350,2000,3500,7000])
       const stale = [...pending.values()].find(value => value.due === 2000)
       await send('pause')
       assert.deepEqual(due(),[1350])
@@ -200,23 +204,23 @@ test('suspension drains an armed save once and parks the view clock and replacem
       await tick(5000)
       await send('resume')
       await send('resume')
-      assert.deepEqual(due(),[5000,5000,7000])
+      assert.deepEqual(due(),[5000,5000,5000,5000,7000])
       await stale.fn()
       assert.deepEqual(fired,['save'],'a stale browser callback cannot claim a rearmed waiter')
       await tick(5000)
-      assert.deepEqual(fired,['save','clock','next'])
+      assert.deepEqual(fired,['save','clock','settle','notice','next'])
       await send('pause')
       await tick(40000)
       assert.deepEqual(due(),[])
       await send('resume')
       await tick(40000)
-      assert.deepEqual(fired,['save','clock','next','later'])
+      assert.deepEqual(fired,['save','clock','settle','notice','next','later'])
       assert.deepEqual(guest.waiters.map(w=>w.id),['long'])
       await send('stop')
       await send('start',{program,options:{...options,paused:true}})
       assert.deepEqual(due(),[])
       await send('resume')
-      assert.deepEqual(due(),[40350,41000,46000])
+      assert.deepEqual(due(),[40300,40350,41000,42500,46000])
     } finally {
       await send('stop')
     }

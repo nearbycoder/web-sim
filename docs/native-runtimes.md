@@ -4,6 +4,16 @@
 
 ## Android Emulator
 
+### Use Web Sim's local reference device
+
+For a local comparison, follow the [Android reference setup](android-reference.md). With the server running and the required tools installed, run `npm run android -- /path/to/Example.apk` and open the printed path on the local simulator origin. This installs the standalone APK on the dedicated WebSim Android 15 emulator. ADB and scrcpy carry display, audio and input for one reference tab at a time. The emulator has its own app data and Android permission decisions.
+
+Dropping an APK onto the page or installing it through the CLI or MCP adds it to a [browser or server library](github-android-releases.md#try-a-standalone-apk-in-the-browser). Those operations leave the emulator unchanged. For browser execution, check the runtime label to see whether the tab runs DEX bytecode or a matching Unity or Compose web build. Verify the browser path separately, especially for apps that load native libraries.
+
+### Design a separate WebRTC deployment
+
+The following notes describe an alternative deployment for a hosted emulator. Web Sim's local reference device uses the ADB and scrcpy setup above.
+
 - **Use a Linux worker with KVM.** Install the [Android CLI](https://developer.android.com/tools/agents/android-cli), [Emulator, Platform-Tools and a host-compatible system image](https://developer.android.com/studio/intro/update). Check [`emulator -accel-check`](https://developer.android.com/studio/run/emulator-acceleration). [Google’s container demo](https://github.com/google/android-emulator-container-scripts#requirements) passes through `/dev/kvm` and warns that nested virtualization reduces performance.
 - **Boot a compatible device.** [Create an Android Virtual Device](https://developer.android.com/tools/agents/android-cli/commands/emulator_create) with an [API level satisfying `minSdk`](https://developer.android.com/studio/run/managing-avds) and check [native library ABIs](https://developer.android.com/ndk/guides/abis). [`android emulator start --headless <avd>`](https://developer.android.com/tools/agents/android-cli/commands/emulator_start) waits for boot.
 - **Install a [signed APK](https://developer.android.com/build/building-cmdline)** with `adb -s <serial> install app.apk`, then [start the activity](https://developer.android.com/tools/adb#am) with `adb -s <serial> shell am start -n <package>/<activity>`. For an AAB, [bundletool](https://developer.android.com/tools/bundletool) builds an `.apks` archive and installs the device’s matching splits.

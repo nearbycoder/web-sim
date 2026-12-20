@@ -14,8 +14,8 @@ const dirs=requested.length?requested:readdirSync('oil',{withFileTypes:true}).fi
 const budgets=new Map([
   ['iosdraw',208],['guestworker',1],['capture',1],['engines',1],['device',1],['dexhost',1],
   ['swiftdata',1],['combine',1],['iosservices',1],['iosaudio',1],['audiohost',1],['webview',1],['network',1],['cryptokit',1],
-  ['quartz',1],['spritekit',1],['launcher',1],
-  ['uiview',1],['iosui',1],['agent',1],['system',131],['performance',225],['motion',2],['filetypes',1],['sqlite',1],
+  ['quartz',1],['spritekit',1],['pencilkit',1],['launcher',1],
+  ['uiview',1],['iosui',1],['agent',1],['system',131],['performance',225],['motion',2],['filetypes',1],['fileprompt',1],['sqlite',1],
 ])
 // Packed workspaces also permit checked byte loads, scans and moves.
 const packed=new Map([['dex',2048],['arena',434],['ipa',146],['foundation',64],['stream',1],['swift',32],['jit',12]])

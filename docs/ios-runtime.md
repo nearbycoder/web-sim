@@ -1,10 +1,21 @@
 # Local iOS execution
 
-Web Sim runs supported ARM64 code from an unencrypted development IPA inside a browser worker. It requires a device executable with a plain ARM64 slice, `LC_MAIN` and supported chained fixups. Encrypted apps, simulator builds, ARM64e-only builds and legacy dyld loading are unsupported. The separate [Swift source path](swift-source.md) uses a WASI build.
+Web Sim runs supported ARM64 code from an unencrypted iOS development build inside a browser worker. It requires a device executable with a plain ARM64 slice, `LC_MAIN` and supported chained fixups. Encrypted apps, simulator builds, ARM64e-only builds and legacy dyld loading are unsupported. The separate [Swift source path](swift-source.md) uses a WASI build.
 
 ## Install and launch
 
-Run `npm run dev` and open [Web Sim](http://127.0.0.1:4173/). Drop an IPA of up to 128 MiB on the page or choose **+** beside **Apps**. To try a self-contained example, build the [UIKit Tally IPA](uikit.md). For a server installation, run the following commands with one tab connected. Use `--session ID` to select a tab when several are open.
+Run `npm run dev` and open [Web Sim](http://127.0.0.1:4173/). Drop a trusted development archive onto the page or choose **+** beside **Apps**. To try a self-contained example, build the [UIKit Tally IPA](uikit.md).
+
+The [importer](../oil/ipa) accepts archives up to **128 MiB**. Each must contain one main app, its `Info.plist` and the executable named in the plist.
+
+| Filename | Accepted layout |
+| --- | --- |
+| `Example.ipa` | `Payload/Example.app/` |
+| `Example.app.zip` or `Example-iOS-unsigned.zip` | `Example.app/` at the root or `Payload/Example.app/` |
+
+A device ZIP must identify iOS hardware in its plist through `DTPlatformName` (`iphoneos`) or `CFBundleSupportedPlatforms` (only `iPhoneOS`). If both fields are present, they must agree. A declared package type must be `APPL`. Generic ZIPs, additional wrapper directories and archives with two main apps are rejected. Renaming a simulator build cannot change its target platform.
+
+Browser imports stay in IndexedDB for the current origin and storage partition. To install in the **server library**, use `npm run ipa -- /path/to/Example.app.zip` and refresh the tab. The installer accepts all three filename forms and can replace an existing build. CLI and MCP installations also use the server library. To install and launch with the CLI, run the following commands with one tab connected. Use `--session ID` to select a tab when several are open.
 
 ```sh
 node agent/cli.mjs install /absolute/path/to/Example.ipa --launch
@@ -13,7 +24,12 @@ node agent/cli.mjs inspect --json
 node agent/cli.mjs screenshot /tmp/ios.png
 ```
 
-The importer hashes the archive and complete executable, extracts supported assets and leaves the original files untouched. The [Oil Mach-O reader](../oil/macho) selects the slice and validates image regions. Linking writes to a separate guest memory image. The [Oil JIT](../oil/jit) and Unicorn share the guest’s memory and execute the app’s entry point and callbacks. [Oil modules](oil-device.md) and JavaScript adapters implement supported Swift, Objective-C and framework behavior. The browser paints the resulting scene and routes touch and keyboard input.
+The importer hashes the archive and complete executable, extracts supported assets and leaves the original files untouched. The [Oil Mach-O reader](../oil/macho) selects the slice and validates image regions. Check the runtime label to see what runs.
+
+- **ARM64 · Wasm** links a separate guest memory image. The [Oil JIT](../oil/jit) and Unicorn share this memory and execute the app's entry point and callbacks. [Oil modules](oil-device.md) and JavaScript adapters implement supported Swift, Objective-C and framework behavior. The browser paints the scene and routes touch and keyboard input.
+- **Unity · Web** runs a separately prepared web player. Both browser and server imports can select a [matching companion](../oil/catalog/packages.oil). Its manifest must allow iOS, identify a valid Unity build and match the bundle ID and SHA-256 of the complete archive. IPAs match `iOS.ipa` or `iOS-unsigned.ipa`. Device ZIPs match `iOS-unsigned.zip`. A simulator ZIP, version number or executable hash alone cannot select a companion.
+
+Re-signing or repacking can change the archive digest and break the match. The imported app keeps its identity and iOS device restriction. Removing the matching web build returns the import to ARM64 execution on the next catalog refresh. Native Unity libraries can still prevent launch on that path. The CLI example above waits for `ios`. Use `--runtime unity` when testing a companion. The [archive tests](../tests/ipa.test.mjs) and [companion tests](../tests/ipa-unity.test.mjs) cover both formats and mismatched releases.
 
 Choose an iPhone, iPhone Duo or iPad. Rotate with **O** or switch Duo panels with **U**. Layout and safe areas change in the running process. The SwiftUI bridge evaluates supported bodies, bindings, tasks, appearance handlers and navigation closures. [Sheets and pickers](ios-sheets.md) and [programmatic UIKit views](uikit.md) have separate coverage limits. Missing imports, unimplemented views and execution budgets can stop a screen even after launch. Check `status` and `events` for diagnostics.
 
@@ -23,7 +39,7 @@ For repeatable tests with public IPAs, follow the [Dabble and Axolotl release gu
 
 - **Networking.** Supported URLSession tasks consult registered guest URLProtocol handlers first. A data delegate can receive a response, choose a disposition and receive chunks followed by completion. Completion-handler requests and Swift `data(for:)` receive buffered data. Public network requests use the [local gateway](transport.md).
 - **Sign-in.** A supported browser sign-in request opens a confirmation prompt. A matching return link or cancellation resumes the guest callback. Automatic return depends on provider registration, the simulator origin and browser storage partition. Follow the [sign-in instructions](transport.md#browser-sign-in-for-ios) and keep credentials and return links out of agent logs.
-- **Notifications.** Simulated authorization and settings requests invoke guest completion blocks asynchronously. Authorized immediate local requests with a nil trigger can post a title, body, badge and supported user data. The guest receives completion or an error. Reusing an identifier replaces the delivered notice, and removal is scoped to that app. Scheduled triggers, APNs registration, real push tokens and automatic remote delegate delivery are unavailable. The agent's `push` command exercises the simulated inbox.
+- **Notifications.** Simulated authorization and settings requests invoke guest completion blocks asynchronously. Authorized immediate requests with a nil trigger can post a title, body, badge and supported user data to the simulated inbox. Reusing an identifier replaces the delivered notice. Removal is scoped to that app. The agent's `push` command also exercises this inbox. APNs registration, real push tokens and automatic remote delegate delivery are unavailable.
 - **Reload.** The [worker](../web/ios-worker.mjs) restores supported preferences, simulated keychain items, guest files, HTTP cookies and durable model stores from [encrypted browser storage](storage.md) before launching the guest. Reopen the same origin, profile, bundle and archive revision. Reload starts a new process and discards in-flight callbacks. A service can still expire a session.
 
 ```sh
@@ -32,6 +48,12 @@ WEB_SIM_TEST_IPA=/path/to/Example.ipa WEB_SIM_MATRIX=1 node --test tests/runtime
 ```
 
 The optional matrix check uses a supported development IPA. It checks for view elements on each iOS model in both orientations and on both Duo panels. It verifies the original archive and executable bytes after execution. Pixel rendering still needs a browser check.
+
+### Local reminders
+
+With notification permission, a guest can schedule up to 64 pending [one-time calendar requests](../oil/foundation/calendar-notices.oil). A `UNCalendarNotificationTrigger` must include year, month and day and resolve to a future time. Omitted clock fields default to zero. Web Sim uses the supplied time zone or the simulated device's time zone. It rejects invalid dates, nonexistent local times during a daylight-saving jump, partial dates, repeats and time-interval triggers. A valid replacement with the same identifier supersedes the earlier request.
+
+The guest worker checks the clock and permission again at delivery. A reminder that falls due during suspension can appear once when the guest resumes. Closing or restarting the guest discards its pending timers. An app can restore its own saved data and schedule a new request, as [Dabble does after launch](../tests/ios-dabble-worker-reminders.test.mjs). No system service delivers reminders while the simulator is closed.
 
 ### Records and model stores
 
@@ -58,6 +80,19 @@ The supported main-bundle file types are JSON, GeoJSON, XML, CSV, plain text, Ma
 
 `Bundle.main` can resolve a resource by name and extension, including a subdirectory. Lookup tries the exact path, the language directory and then `Base.lproj`. A successful lookup returns a guest path under `/app/` or a corresponding file URL. `Data(contentsOf:)` reads that in-memory resource. Writes and deletes are rejected. The path never resolves on the host filesystem.
 
+## Attachments and sketches
+
+Supported SwiftUI photo and file pickers accept files you explicitly select in the [browser dialog](../web/file-picker.ts). A selection can contain up to 32 items and 8 MiB total, subject to the app's type and count limits. **Cancel** closes the prompt without adding files. The app receives guest-local copies and can save them in its own files. Use test data, especially when the app has network access.
+
+Supported text views can display inline image attachments. Each occupies one UTF-16 position in the editor. A tap on either side places the caret before or after it. The worker generates previews up to 384 pixels per edge, with a combined limit of 1 MiB of encoded previews per field. Axolotl stores the attachment bytes separately and keeps the link in the note's Markdown. The [attachment tests](../tests/ios-axolotl-attachments.test.mjs) check both representations across edits, history restores and fresh launches.
+
+The [PencilKit subset](../oil/pencilkit) accepts taps and drags on a visible guest canvas. It draws a fixed dark three-point pen with rounded ends. Each accepted stroke reaches the guest delegate. A drawing allows up to 256 strokes, 2,048 points per stroke and 16,384 points overall. Raster work is bounded separately. Large crops scale down proportionally to fit 4,096 pixels per edge and 4,194,304 pixels total. In Axolotl, **More → Attach → Sketch → Insert** saves a static PNG. Pressure-sensitive tools, a full native drawing palette and handwriting recognition are outside this path.
+
+```sh
+node --test tests/ios-pencilkit.test.mjs tests/ios-representable.test.mjs \
+  tests/ios-split-presentation.test.mjs
+```
+
 ## Guest clipboard
 
 Each running iOS app gets its own text pasteboard. A guest can read or replace its own text with `UIPasteboard.general.string`. The clipboard resets when that guest exits. It never reads or writes the computer's clipboard, preferences or app files.
@@ -81,11 +116,20 @@ WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa node --test tests/activity.test.mjs
 
 ## Session details
 
-The first demo conversation provides its own workspace data through a guest `URLProtocol`. Opening Details runs the app's appearance handlers. **Preview** shows the supplied preview rows, **Changes** opens a file diff with attributed source lines, and **Terminal → Agent commands** lists recorded processes. Select a process to inspect its output. Back returns to the terminal, then closes Details and runs the guest's disappearance handlers.
+The first conversation in the optional offline demo provides its own workspace data through a guest `URLProtocol`. Opening Details runs the app's appearance handlers.
+
+- **Preview** shows the supplied rows.
+- **Changes** lists files. Open a file and use the ellipsis menu to choose **Automatic**, **Unified** or **Side by side**. **Wrap lines** is available in the unified layout. Its setting survives a switch to the split layout and back. **Next** and **Previous** target changed rows. Back returns to the file list.
+- **Terminal → Agent commands** lists recorded processes. Select a process to inspect its output. Back returns to the terminal, then closes Details and runs the guest's disappearance handlers.
+
+The [guest test](../tests/details.test.mjs) checks attributed source lines, paired and single rows, the selected mode and the destination of each navigation action. [Layout tests](../tests/ios-split-presentation.test.mjs) check that wrapped lines keep their opposite rows aligned, additions or removals leave a blank side and a jump scrolls only the target pane.
+
+SwiftUI [scroll targets](../oil/views/scroll-ids.oil) belong to the current `ScrollViewReader`. They resolve after the rows mount. The supported identifiers are `String`, `UUID`, `Int` and `UInt`, up to 512 distinct IDs per reader.
 
 The UIKit bridge can initialize supported view and scroll view subclasses, track subviews, constraints, display links and gestures, and estimate font metrics. The demo test covers the guest's command history. It does not render a custom terminal canvas, start a shell or send commands to a host.
 
 ```sh
+node --test tests/ios-scroll-targets.test.mjs
 WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa node --test tests/details.test.mjs
 ```
 

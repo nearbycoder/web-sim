@@ -5,8 +5,8 @@ import {fixed} from './ios-oil'
 
 export const contentTraits=(n:Element):number=>oilCall(canvas.content_traits,n)
 
-const thumbnails=new WeakMap<Element,HTMLImageElement>()
-export function preview(item:Element,ready:()=>void) {
+const thumbnails=new WeakMap<Pick<Element,'thumbnail'>,HTMLImageElement>()
+export function preview(item:Pick<Element,'thumbnail'>,ready:()=>void) {
   let value=thumbnails.get(item)
   if(!value&&item.thumbnail?.startsWith('data:image/png;base64,')){
     value=new Image()

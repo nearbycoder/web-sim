@@ -1,6 +1,6 @@
 import jpeg from 'jpeg-js'
 import {encode} from 'fast-png'
-import {assetRules as oil,pixelBuffer} from '../assets.mjs'
+import {assetRules as oil,imageInput,pixelBuffer} from '../assets.mjs'
 import {encodedResource} from './resources.mjs'
 import {doubleBits} from './oil.mjs'
 
@@ -132,18 +132,32 @@ export function tintImage(image,color) {
 }
 
 export function imageThumbnail(image,limit=4096,reencode=false) {
-  if(!valid(image)||!Number.isFinite(limit)||limit<1)return
+  if(!Number.isFinite(limit)||limit<1)return
+  const large=!valid(image)
+  if(large) {
+    // Only the validated display-PNG fallback supplies a large image with
+    // its own preview. Recheck dimensions before re-entering the codec.
+    if(!image?.thumbnail||!(image.png instanceof Uint8Array)||image.png.length>oil.max_bytes())return
+    const {width,height}=imagePixelDimensions({png:image.png})
+    if(!width||!height||width!==image.width||height!==image.height||width>4096||height>4096||width*height>4194304)return
+    if(!reencode&&Math.max(width,height)<=limit)return image
+  }
   const decoded=decodeImage(image)
   if(!decoded)return
   if(!image.png)oil.bytes.set(decoded.data,oil.rgba_offset())
-  if(!oil.thumbnail(image.width,image.height,doubleBits(limit),reencode))return image
+  const scaled=large
+    ?imageInput(decoded.data,oil.display_thumbnail,image.width,image.height,doubleBits(limit),reencode)
+    :oil.thumbnail(image.width,image.height,doubleBits(limit),reencode)
+  if(!scaled)return image
   const pixels=pixelBuffer()
-  return {width:pixels.width,height:pixels.height,png:encode({...pixels,depth:8})}
+  const result={width:pixels.width,height:pixels.height,png:encode({...pixels,depth:8})}
+  if(large&&!valid(result))result.thumbnail=image.thumbnail
+  return result
 }
 
 // Always re-encode display pixels to omit original metadata and EXIF.
-export function displayThumbnail(image) {
-  const thumb=imageThumbnail(image,96,true)
+export function displayThumbnail(image,limit=96) {
+  const thumb=imageThumbnail(image,limit,true)
   if(thumb)return 'data:image/png;base64,'+encodedResource(thumb.png)
 }
 

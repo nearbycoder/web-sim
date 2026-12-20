@@ -12,7 +12,7 @@ import { IOSState, savedFields } from '../web/ios-state.mjs'
 
 const ipaPath = '.work/github-ipas/Dabble-iOS-unsigned.ipa'
 
-async function dabble(t, device) {
+async function dabble(t, device, notices = {}) {
   let bytes
   try { bytes = new Uint8Array(await readFile(ipaPath)) }
   catch (error) {
@@ -44,7 +44,7 @@ async function dabble(t, device) {
     const oil = await loadOil(await readFile('public/ios.wasm'))
     guest = new Views(await loadUnicorn(MUnicorn), binary, {
       oil, app, bundle: app.bundle, resources, images, display, tablet: display.pad,
-      storage, locale: 'en-US', timeZone: 'UTC', online: false, airplane: true,
+      ...notices, storage, locale: 'en-US', timeZone: 'UTC', online: false, airplane: true,
       request: deny, nwTransport: deny, webSocket: deny, openURL: deny, authenticate: deny,
     })
     state = new IOSState(guest, store, event => assert.fail(event.kind))
@@ -56,9 +56,13 @@ async function dabble(t, device) {
   // An edit can cancel a previous autosave and queue another.
   function wakeTimers() {
     let count = 0
-    while (guest.waiters.length) {
-      const [next] = [...guest.waiters].sort((a, b) => a.until - b.until)
-      assert.equal(next.reason, 'sleep')
+    // Leave the app's midnight refresh and periodic sync parked, as the
+    // worker does. Notification timers have their own delivery deadlines.
+    while (true) {
+      const now = performance.now()
+      const [next] = guest.waiters.filter(w => w.reason === 'sleep' &&
+        state.policy.delay_ms(w.reason, Math.ceil(w.until - now)) >= 0).sort((a, b) => a.until - b.until)
+      if (!next) break
       assert.ok(Number.isFinite(next.until))
       assert.ok(++count <= 32, 'Guest did not settle')
       if (guest.resume(next)) guest.advance()
@@ -111,6 +115,13 @@ test('Dabble autosaves, finds, edits and completes a to-do across cold launches 
     })
   }
 
+  // A new installation seeds a task in Inbox. Exercise its real swipe
+  // action before this test verifies the app's empty-Inbox transitions.
+  inbox()
+  const starter = node('ToDoRow', 'text', 'Buy oat milk')
+  tap({ elements: starter.trailing }, 'button', 'Delete')
+  wakeTimers()
+  guest.back()
   tap('HomeView', 'button', 'New To-Do')
   assert.ok(wakeTimers() > 0, 'Expected the initial delayed autosave')
   assert.equal(guest.sheets.length, 1)
@@ -185,6 +196,375 @@ test('Dabble autosaves, finds, edits and completes a to-do across cold launches 
   wakeTimers()
 })
 
+test('Dabble edits project headings and moves an Inbox task to a heading across iPhone restarts', async t => {
+  const app = await dabble(t, 'iphone-18-pro')
+  if (!app) return
+  let { guest } = app
+  const { launch, wakeTimers, node, tap, edit, done, field } = app
+  const headings = () => guest.tree.filter(p => p.type === 'GroupHeaderRow')
+    .map(p => node(p, 'text').text)
+  function menu(name, action) {
+    const { menu } = node('GroupHeaderRow', 'text', name)
+    tap({ elements: menu }, 'button', action)
+  }
+  function prompt(before, after, action) {
+    const input = node(guest.alert, 'field', 'Heading')
+    assert.equal(input.value, before)
+    guest.input(input.action, after)
+    tap(guest.alert, 'button', action)
+    assert.ok(!guest.alert)
+    wakeTimers()
+  }
+  tap('HomeView', 'button', 'New Project')
+  edit('New Project', 'Voyage')
+  for (const name of ['Launch', 'Landing']) {
+    tap('ListScreen', 'button', 'New Heading')
+    assert.equal(guest.alert?.title, 'New Heading')
+    prompt('', name, 'Add')
+  }
+  assert.deepEqual(headings(), ['Launch', 'Landing'])
+  menu('Landing', 'Rename')
+  assert.equal(guest.alert?.title, 'Rename Heading')
+  prompt('Landing', 'Discard', 'Cancel')
+  assert.deepEqual(headings(), ['Launch', 'Landing'])
+  menu('Launch', 'Rename')
+  prompt('Launch', 'Lift-off 🚀', 'Save')
+  guest.back()
+  wakeTimers()
+  tap('HomeView', 'button', 'New To-Do')
+  edit('New To-Do', 'Unpack')
+  tap('ToDoDetailView', 'button', 'arrow.right.circle')
+  tap('PickerRow', 'button', 'Landing')
+  done()
+  wakeTimers()
+  guest = await launch()
+  tap('HomeView', 'link', 'Voyage')
+  assert.deepEqual(headings(), ['Lift-off 🚀', 'Landing'])
+  tap('ToDoRow', 'text', 'Unpack')
+  assert.equal(field('New To-Do').value, 'Unpack')
+  node('ToDoDetailView', 'text', 'Voyage › Landing')
+  done()
+  menu('Lift-off 🚀', 'Delete Heading')
+  wakeTimers()
+  assert.deepEqual(headings(), ['Landing'])
+  guest = await launch()
+  tap('HomeView', 'link', 'Voyage')
+  assert.deepEqual(headings(), ['Landing'])
+  node('ToDoRow', 'text', 'Unpack')
+})
+
+test('Dabble names an area, renames a nested project and logs both the project and its task on iPhone', async t => {
+  const app = await dabble(t, 'iphone-18-pro')
+  if (!app) return
+  let { guest } = app
+  const { launch, wakeTimers, node, tap, field, edit, done, checked } = app
+  tap('HomeView', 'button', 'New Area')
+  edit('New Area', 'Lab')
+  guest.back()
+  wakeTimers()
+  tap('HomeView', 'link', 'Lab')
+  tap('ListScreen', 'button', 'New Project')
+  edit('New Project', 'Orbit')
+  edit('Notes', 'Flight plan')
+  guest.back()
+  wakeTimers()
+  tap('ProjectRow', 'text', 'Orbit')
+  tap('ListScreen', 'button', 'New To-Do')
+  edit('New To-Do', 'Launch')
+  done()
+  wakeTimers()
+  node('ToDoRow', 'text', 'Launch')
+  edit('New Project', 'Lunar')
+  guest.back()
+  wakeTimers()
+  node('ProjectRow', 'text', 'Lunar')
+  node('ProjectRow', 'text', '1')
+  guest = await launch()
+  tap('HomeView', 'link', 'Lab')
+  assert.equal(field('New Area').value, 'Lab')
+  tap('ProjectRow', 'text', 'Lunar')
+  assert.equal(field('New Project').value, 'Lunar')
+  assert.equal(field('Notes').value, 'Flight plan')
+  node('ToDoRow', 'text', 'Launch')
+  assert.equal(checked(), false)
+  tap('CheckBox', 'button')
+  wakeTimers()
+  node('ListScreen', 'button', 'Show 1 logged item')
+  tap('ListScreen', 'button', 'ellipsis.circle')
+  tap(guest.menu, 'button', 'Complete Project')
+  wakeTimers()
+  node('EmptyListView', 'text', 'No projects or to-dos in this area yet.')
+  guest = await launch()
+  tap('HomeView', 'link', 'Logbook')
+  node('ProjectRow', 'text', 'Lunar')
+  node('ProjectRow', 'text', 'Lab')
+  node('ToDoRow', 'text', 'Launch')
+  node('ToDoRow', 'text', 'Lunar')
+  assert.equal(checked(), true)
+})
+
+test('Dabble commits the iPad project title and notes when changing the selected column', async t => {
+  const app = await dabble(t, 'ipad-pro-13-m5')
+  if (!app) return
+  const { launch, wakeTimers, tap, field, edit } = app
+  tap('HomeView', 'button', 'New Project')
+  edit('New Project', 'Ranger')
+  edit('Notes', 'Keep this text')
+  tap('HomeView', 'link', 'Inbox')
+  wakeTimers()
+  tap('HomeView', 'link', 'Ranger')
+  assert.equal(field('New Project').value, 'Ranger')
+  edit('New Project', 'Jupiter')
+  tap('HomeView', 'link', 'Today')
+  wakeTimers()
+  await launch()
+  tap('HomeView', 'link', 'Jupiter')
+  assert.equal(field('New Project').value, 'Jupiter')
+  assert.equal(field('Notes').value, 'Keep this text')
+})
+
+test('Dabble delivers context and swipe commands to the selected Inbox row across redraws', async t => {
+  const app = await dabble(t, 'iphone-18-pro')
+  if (!app) return
+  let { guest } = app
+  const { launch, wakeTimers, node, tap, edit, done } = app
+  const row = name => node('ToDoRow', 'text', name)
+  const select = (name, edge, label) => tap({ elements: row(name)[edge] }, 'button', label)
+  for (const title of ['Post letter', 'Check mail']) {
+    tap('HomeView', 'button', 'New To-Do')
+    edit('New To-Do', title)
+    done()
+    wakeTimers()
+  }
+  tap('HomeView', 'link', 'Inbox')
+  assert.equal(guest.tree.some(p => p.type === 'ItemMenu'), false)
+  const label = button => button.children[0].text
+  for (const title of ['Post letter', 'Check mail']) {
+    const item = row(title)
+    assert.deepEqual(item.leading?.map(label), ['When'])
+    assert.deepEqual(item.trailing?.map(label), ['Delete', 'Move'])
+    assert.equal(item.leadingFullSwipe, true)
+    assert.equal(item.trailingFullSwipe, true)
+    assert.equal(item.trailing[0].role, 'destructive')
+    assert.ok(item.menu.some(n => n.kind === 'button' && label(n) === 'Repeat'))
+  }
+  select('Check mail', 'menu', 'Repeat')
+  node('RepeatPicker', 'picker', 'Frequency')
+  tap('RepeatPicker', 'button', 'Cancel')
+  select('Post letter', 'leading', 'When')
+  node('WhenPicker', 'datepicker', 'Date')
+  tap('WhenPicker', 'button', 'Cancel')
+  select('Check mail', 'trailing', 'Move')
+  tap('MovePicker', 'button', 'Cancel')
+  select('Post letter', 'trailing', 'Delete')
+  wakeTimers()
+  assert.equal(guest.tree.filter(p => p.type === 'ToDoRow').length, 2)
+  row('Buy oat milk')
+  row('Check mail')
+  select('Check mail', 'menu', 'Complete')
+  wakeTimers()
+  guest = await launch()
+  tap('HomeView', 'link', 'Trash')
+  row('Post letter')
+  guest.back()
+  tap('HomeView', 'link', 'Logbook')
+  row('Check mail')
+})
+
+test('Dabble schedules two daily tasks and creates just the next occurrence of the completed one', async t => {
+  const app = await dabble(t, 'iphone-18-pro')
+  if (!app) return
+  let { guest } = app
+  const { launch, wakeTimers, node, tap, edit, done } = app
+  const row = title => node('ToDoRow', 'text', title)
+  const command = (title, name) => tap({ elements: row(title).menu }, 'button', name)
+  for (const title of ['Water plants', 'Feed fish']) {
+    tap('HomeView', 'button', 'New To-Do')
+    edit('New To-Do', title)
+    done()
+    wakeTimers()
+  }
+  tap('HomeView', 'link', 'Inbox')
+  for (const title of ['Water plants', 'Feed fish']) {
+    command(title, 'Repeat')
+    tap({ elements: node('RepeatPicker', 'picker', 'Frequency').children }, 'text', 'Daily')
+    tap('RepeatPicker', 'stepper', 'Every day')
+    const interval = node('RepeatPicker', 'stepper', 'Every 2 days')
+    assert.equal(interval.value, 2)
+    guest.activate(interval.decrementAction)
+    assert.equal(node('RepeatPicker', 'stepper', 'Every day').value, 1)
+    node('RepeatPicker', 'text', 'Every day. Completing one schedules the next.')
+    tap('RepeatPicker', 'button', 'Save')
+    wakeTimers()
+  }
+  guest.back()
+  tap('HomeView', 'link', 'Today')
+  row('Water plants')
+  row('Feed fish')
+  command('Water plants', 'Complete')
+  wakeTimers()
+  row('Feed fish')
+  row('Welcome to Dabble 👋')
+  assert.equal(guest.tree.filter(p => p.type === 'ToDoRow').length, 2)
+  guest = await launch()
+  for (const [list, title] of [['Today', 'Feed fish'], ['Logbook', 'Water plants'], ['Upcoming', 'Water plants']]) {
+    tap('HomeView', 'link', list)
+    assert.equal(guest.tree.filter(p => p.type === 'ToDoRow').length, list === 'Today' ? 2 : 1)
+    row(title)
+    if (list === 'Upcoming') node('GroupHeaderRow', 'text', 'Tomorrow')
+    guest.back()
+  }
+})
+
+test('Dabble restores a swipe-set reminder and converts the scheduled task to a project', async t => {
+  const app = await dabble(t, 'iphone-18-pro')
+  if (!app) return
+  let { guest } = app
+  const { launch, wakeTimers, node, tap, edit, done, field } = app
+  const year = new Date().getUTCFullYear() + 6
+  const date = year + '-03-01'
+  const task = () => node('ToDoRow', 'text', 'Orchard')
+  const swipe = () => tap({ elements: task().leading }, 'button', 'When')
+  tap('HomeView', 'button', 'New To-Do')
+  edit('New To-Do', 'Orchard')
+  edit('Notes', 'Prune the pear trees')
+  done()
+  wakeTimers()
+  tap('HomeView', 'link', 'Inbox')
+  swipe()
+  tap('WhenPicker', 'toggle', 'Add Reminder')
+  guest.input(node('WhenPicker', 'datepicker', 'Date').action, date)
+  guest.input(node('WhenPicker', 'datepicker', 'Time').action, date + 'T11:30:00Z')
+  tap('WhenPicker', 'button', 'Done')
+  wakeTimers()
+  guest = await launch()
+  tap('HomeView', 'link', 'Upcoming')
+  node('ToDoRow', 'image', 'bell.fill')
+  swipe()
+  assert.equal(node('WhenPicker', 'datepicker', 'Date').value, date + 'T00:00:00.000Z')
+  assert.match(node('WhenPicker', 'datepicker', 'Time').value, /T11:30:00\.000Z$/)
+  tap('WhenPicker', 'button', 'Cancel')
+  tap({ elements: task().menu }, 'button', 'Convert to Project')
+  assert.equal(field('New Project').value, 'Orchard')
+  wakeTimers()
+  await launch()
+  tap('HomeView', 'link', 'Orchard')
+  assert.equal(field('Notes').value, 'Prune the pear trees')
+  node('ListTitleHeader', 'button', 'Mar 1, ' + year)
+})
+
+for (const grant of [false, true]) test('Dabble requests local permission and ' +
+  (grant ? 'reschedules, restores, delivers and cancels real calendar reminders' : 'keeps a declined reminder unscheduled'), async t => {
+  // Advance only the simulated calendar clock. All callbacks still enter
+  // the original executable through its Swift tasks and ObjC completions.
+  let now = Date.parse('2032-02-28T12:00:00Z')
+  t.mock.method(Date, 'now', () => now)
+  const prompts = [], posts = [], messages = []
+  const notices = {
+    permissions: { notifications: 'ask' },
+    permission: name => prompts.push(name),
+    post: (notice, ack) => { posts.push({ notice, ack }); return true },
+    objc: name => { if (name.startsWith('UN')) messages.push(name) },
+  }
+  const app = await dabble(t, 'iphone-18-pro', notices)
+  if (!app) return
+  let { guest } = app
+  const { tap, edit, node, done, launch, wakeTimers } = app
+  const pending = () => guest.waiters.filter(w => w.notificationRequest)
+  const row = () => node('ToDoRow', 'text', 'Post the letter')
+  const time = value => guest.input(node('WhenPicker', 'datepicker', 'Time').action, '2032-03-01T' + value + ':00Z')
+  const changeTime = value => {
+    tap({ elements: row().leading }, 'button', 'When')
+    time(value)
+    tap('WhenPicker', 'button', 'Done')
+    wakeTimers()
+  }
+  const request = (at, identifier) => {
+    const items = pending()
+    assert.equal(items.length, 1)
+    const [item] = items
+    assert.equal(item.kind, 'timer')
+    assert.equal(item.reason, 'dispatch')
+    assert.equal(item.when, Date.parse('2032-03-01T' + at + ':00Z'))
+    assert.equal(item.notice.title, 'Post the letter')
+    assert.equal(item.notice.body, 'Reminder')
+    assert.match(item.notice.data.id, /^[0-9A-F-]{36}$/)
+    assert.equal(item.notice.identifier, 'dabble.reminder.' + item.notice.data.id)
+    if (identifier) assert.equal(item.notice.identifier, identifier)
+    return item
+  }
+  assert.deepEqual(prompts, ['notifications'])
+  assert.ok(messages.includes('UNUserNotificationCenter.requestAuthorizationWithOptions:completionHandler:'))
+  assert.equal(guest.permissionResult('notifications', grant), 1)
+  guest.advance()
+  wakeTimers()
+  assert.equal(guest.options.permissions.notifications, grant ? 'granted' : 'denied')
+  assert.equal(guest.continuations.size, 0)
+  tap('HomeView', 'button', 'New To-Do')
+  edit('New To-Do', 'Post the letter')
+  tap('ToDoDetailView', 'button', 'calendar')
+  tap('WhenPicker', 'toggle', 'Add Reminder')
+  guest.input(node('WhenPicker', 'datepicker', 'Date').action, '2032-03-01')
+  time('11:30')
+  tap('WhenPicker', 'button', 'Done')
+  done()
+  wakeTimers()
+  assert.equal(posts.length, 0)
+  const add = 'UNUserNotificationCenter.addNotificationRequest:withCompletionHandler:'
+  if (!grant) {
+    assert.ok(messages.includes('UNNotificationSettings.authorizationStatus'))
+    assert.ok(!messages.includes(add))
+    assert.deepEqual(pending(), [])
+    tap('HomeView', 'link', 'Upcoming')
+    row()
+    return
+  }
+  assert.ok(messages.includes('UNCalendarNotificationTrigger.triggerWithDateMatchingComponents:repeats:'))
+  assert.ok(messages.includes(add))
+  assert.equal(guest.continuations.size, 0)
+  const first = request('11:30')
+  const identifier = first.notice.identifier
+  tap('HomeView', 'link', 'Upcoming')
+  changeTime('10:45')
+  const edited = request('10:45', identifier)
+  assert.notEqual(edited, first)
+  assert.equal(guest.resume(first), false)
+  assert.ok(messages.includes('UNNotificationRequest.identifier'))
+  // The device remembers the decision. The new guest must restore the
+  // saved task and repopulate its own queue after launch.
+  notices.permissions = { ...guest.options.permissions }
+  guest = await launch()
+  assert.deepEqual(prompts, ['notifications'])
+  assert.deepEqual(pending(), [])
+  wakeTimers()
+  const restored = request('10:45', identifier)
+  assert.notEqual(restored, edited)
+  now = Date.parse('2032-03-01T10:44:59Z')
+  assert.ok(guest.resume(restored))
+  guest.advance()
+  assert.equal(posts.length, 0)
+  const due = request('10:45', identifier)
+  now += 1000
+  assert.ok(guest.resume(due))
+  guest.advance()
+  assert.equal(guest.resume(due), false)
+  assert.deepEqual(posts, [{ notice: edited.notice, ack: false }])
+  assert.deepEqual(pending(), [])
+
+  tap('HomeView', 'link', 'Upcoming')
+  changeTime('11:30')
+  const later = request('11:30', identifier)
+  const start = messages.length
+  tap('CheckBox', 'button')
+  wakeTimers()
+  assert.ok(messages.slice(start).includes('UNUserNotificationCenter.removePendingNotificationRequestsWithIdentifiers:'))
+  assert.deepEqual(pending(), [])
+  now = later.when
+  assert.equal(guest.resume(later), false)
+  assert.equal(posts.length, 1)
+  assert.equal(guest.continuations.size, 0)
+})
+
 test('Dabble duplicates a to-do from its menu and moves only the edited copy to Trash', async t => {
   const app = await dabble(t, 'iphone-18-pro')
   if (!app) return
@@ -204,7 +584,8 @@ test('Dabble duplicates a to-do from its menu and moves only the edited copy to 
   tap('ToDoRow', 'text', 'Original')
   menu('Duplicate')
   assert.ok(wakeTimers() > 0)
-  assert.equal(guest.tree.filter(page => page.type === 'ToDoRow').length, 2)
+  assert.equal(guest.tree.filter(page => page.type === 'ToDoRow').length, 3)
+  node('ToDoRow', 'text', 'Buy oat milk')
   assert.equal(field('Notes').value, 'Original notes')
   edit('New To-Do', 'Second copy')
   edit('Notes', 'Only in copy')
@@ -221,7 +602,7 @@ test('Dabble duplicates a to-do from its menu and moves only the edited copy to 
   wakeTimers()
   assert.equal(guest.sheets.length, 0)
   guest = await launch()
-  assert.ok(node('HomeView', 'link', 'Inbox').children.some(c => c.text === '1'))
+  assert.ok(node('HomeView', 'link', 'Inbox').children.some(c => c.text === '2'))
   tap('HomeView', 'link', 'Inbox')
   tap('ToDoRow', 'text', 'Original')
   assert.equal(field('Notes').value, 'Original notes')

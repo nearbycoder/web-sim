@@ -202,6 +202,8 @@ async function runApp(t,{app,binary,resources,images},{hidden=false,allowError=f
   }
   runInNewContext(script,realm)
   const session=realm.bridge.ios({app,display,mount:node(),dark:false,source(){},frame(){},ready(){},
+    // Dabble requests simulated reminders as its root view appears.
+    request(_permission,reply){reply(false)},
     log(){},home(){},notice(){},error:reason=>started.reject(new Error(reason))})
   async function flush(){
     while(tasks.length||inbox.length){

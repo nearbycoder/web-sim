@@ -122,6 +122,44 @@ test('Transient labels and nested tabs unwind both scopes on a throwing guest bu
   ]), { text: 'One two', system: 'sun' })
 })
 
+test('A failing row command builder preserves the previous commands, list state and action IDs', t => {
+  const g = fixture(t)
+  const page = g.page
+  const parent = { type: { name: 'List' } }, row = { type: { name: 'Row' } }
+  const prior = { menu: [{ kind: 'button', text: 'Prior', action: 1 }] }
+  page.collection = 'list'
+  row.rowActions = prior
+  g.views = [parent, row]
+  g.activeView = 0
+  g.building = parent
+  g.payloadStart = 1
+  g.payloadElements = 0
+  g.actions.set(1, { action: 10 })
+  const source = g.alloc(8), out = g.alloc(8), meta = g.frameworkType('Container', 0, 8)
+  g.put(source, 123)
+  registers(g, { 0: 42, 1: 0, 2: meta, 3: 0, 8: out, 20: source })
+  g.call = fn => {
+    assert.equal(fn, 42)
+    assert.equal(g.page.type, 'Menu')
+    g.views.push({ type: { name: 'Nested' } })
+    g.modifiers.push({})
+    g.actions.set(2, { action: 20 })
+    g.page.elements.push({ kind: 'button', text: 'Partial', action: 2 })
+    g.building = row
+    g.activeView = 1
+    throw new Error('interrupted row')
+  }
+  assert.throws(() => g.dispatch('_$s7SwiftUI4ViewPAAE11contextMenu9menuItemsQrqd__yXE_tAaBRd__lF'), /interrupted row/)
+  assert.equal(g.page, page)
+  assert.equal(g.building, parent)
+  assert.equal(g.activeView, 0)
+  assert.deepEqual(g.views, [parent, row])
+  assert.deepEqual(g.modifiers, [])
+  assert.equal(row.rowActions, prior)
+  assert.equal(row.rowActions.menu[0].text, 'Prior')
+  assert.deepEqual([...g.actions.keys()], [1])
+})
+
 test('Float bindings handle fractional steps, signed values, invalid input, and editing callbacks', t => {
   const g = fixture(t)
   const id = g.alloc(8), value = g.alloc(8), p = g.alloc(24)
@@ -141,6 +179,37 @@ test('Float bindings handle fractional steps, signed values, invalid input, and 
   assert.ok(g.customControl(command, true, '999'))
   assert.equal(g.readFloatAt(value, 4), 2.5)
   assert.equal(g.u32(value + 4), 0xfeedfacf)
+})
+
+test('A bound Stepper keeps the label builder separate from onEditingChanged in both argument orders', t => {
+  const g = fixture(t)
+  const id = g.alloc(8), value = g.alloc(8), p = g.alloc(24)
+  const limits = g.alloc(16), stride = g.alloc(8), out = g.alloc(32)
+  const type = g.frameworkType('Si', 0, 8)
+  g.states.set(id, { id, view: 0, type, value })
+  g.put(p, 0, id, 0)
+  g.put(limits, 1, 20)
+  g.put(stride, 3)
+  const calls = []
+  g.call = (fn, regs) => {
+    calls.push([fn, regs[20], regs[0]])
+    if (fn === 23) {
+      assert.ok(regs[8])
+      g.element('text', { text: 'Quantity' })
+    }
+  }
+  for (const editFirst of [true, false]) {
+    g.put(value, 4)
+    const args = editFirst ? [10, 11, 23, 24] : [23, 24, 10, 11]
+    registers(g, [p, limits, stride, ...args, type, out])
+    g.stepperOp('5value2in4step' + (editFirst ? '16onEditingChanged5label' : '5label16onEditingChanged'))
+    const stepper = g.page.elements.at(-1)
+    assert.equal(stepper.text, 'Quantity')
+    assert.equal(stepper.value, 4)
+    assert.ok(g.customControl(g.actions.get(stepper.action), false))
+    assert.equal(g.ptr(value), 7)
+    assert.deepEqual(calls.splice(0), [[23, 24, undefined], [10, 11, 1], [10, 11, 0]])
+  }
 })
 
 test('Section closures preserve explicit roles, captured children, menu boundaries and builder order', t => {
@@ -329,6 +398,7 @@ test('Memo replay detaches menu and label nodes, rebases nested actions and trac
     g.views.push({
       body: 5678, parent: g.activeView, type: { name: 'Child' }, label: g.property(label),
       menu: [{ kind: 'button', action: id }], environmentValues: new Map([[9, 10]]),
+      rowActions: { menu: [nested], leading: [nested], trailing: [nested], leadingFullSwipe: false },
       proposedWidth: 0, columnWidth: 171.5, rowIdentity: 'row:42', listAction: 77,
     })
     g.page.anchor = 'bottom'
@@ -336,6 +406,7 @@ test('Memo replay detaches menu and label nodes, rebases nested actions and trac
   }
   const initial = render()
   initial.elements[0].children[0].children[0].text = 'Mutated'
+  g.views[1].rowActions.menu[0].action = -1
   g.views[1].environmentValues.set(9, 99)
   g.activeView = 2
   const prefix = { kind: 'button', action: 1 }
@@ -352,6 +423,8 @@ test('Memo replay detaches menu and label nodes, rebases nested actions and trac
   assert.equal(child.rowIdentity, 'row:42')
   assert.equal(child.columnWidth, 171.5)
   assert.equal(child.proposedWidth, 0)
+  assert.equal(child.rowActions.leadingFullSwipe, false)
+  assert.deepEqual(['menu', 'leading', 'trailing'].map(key => child.rowActions[key][0].action), [2, 2, 2])
   assert.deepEqual([
     button.action, button.decrementAction, button.menu[0].action, child.menu[0].action,
     button.leading[0].action, button.children[0].action, g.actions.get(2).owner,

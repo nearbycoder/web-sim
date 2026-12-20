@@ -11,6 +11,7 @@ const script = buildSync({stdin:{contents:`
   export {iosScene,title} from './web/ios-scene'
   export {editorIndex} from './web/ios-draw'
   export {IOSGestures} from './web/ios-gestures'
+  export {PencilInput} from './web/ios-pencil'
   export {iosMenu} from './web/ios-menu'
   export {iosSymbol} from './web/ios-symbols'
   export {IOSScroll} from './web/ios-scroll'
@@ -29,11 +30,15 @@ const button = (text,action) => ({kind:'button',text,action})
 
 function draw(scene, display, scrolls=new IOSScroll(), options={}) {
   const {gesture,...settings}=options
-  const actions=[],labels=[],paths=[],rows=[],refresh=[],lines=[],boxes=[]
+  const actions=[],labels=[],paths=[],rows=[],refresh=[],lines=[],boxes=[],images=[],curves=[]
   const ctx=new Proxy({
+    moveTo(x,y){this.curve=[x,y]},
+    lineTo(x,y){this.curve?.push(x,y)},
+    beginPath(){this.curve=null},
     measureText:s=>({width:Array.from(s).length*7}),
     fillText:(text,x,y)=>labels.push({text,x,y}),
-    stroke:p=>{if (p?.path) paths.push(p.path)},
+    drawImage:(image,x,y,width,height)=>images.push({src:image.src,x,y,width,height}),
+    stroke(p){if (p?.path) paths.push(p.path);else if(this.curve)curves.push(this.curve)},
     fill:p=>{if (p?.path) paths.push(p.path)},
   },{get:(o,k)=>o[k]??(()=>{})})
   const paint=new Paint({getContext:()=>ctx},display)
@@ -42,6 +47,7 @@ function draw(scene, display, scrolls=new IOSScroll(), options={}) {
   paint.box=(...args)=>{boxes.push(args);return box(...args)}
   scrolls.update(scene,display)
   gesture?.beginPaint()
+  settings.pencil?.begin()
   const range=iosScene({scene,paint,images:{},scrolls,scroll:scrolls.position(),dark:false,
     activate:id=>actions.push(id),focus:n=>actions.push('focus '+n.action),back:()=>actions.push('back'),
     row:n=>{rows.push(n);gesture?.rows.set(paint.controls.at(-1),n)},accessory:gesture,
@@ -54,8 +60,112 @@ function draw(scene, display, scrolls=new IOSScroll(), options={}) {
     assert.equal(resolved,c,'Occluded '+s)
     resolved.perform()
   }
-  return {actions,paint,paths,labels,rows,refresh,range,hit,tap,lines,boxes}
+  settings.pencil?.end(paint)
+  return {actions,paint,paths,labels,rows,refresh,range,hit,tap,lines,boxes,images,curves}
 }
+
+function sketchFixture(display=phone) {
+  const scrolls=new IOSScroll(),commits=[]
+  const pencil=new realm.ui.PencilInput(scrolls.ui,s=>commits.push(s),()=>{})
+  const canvas={kind:'canvas',action:31,color:'#124466',lineWidth:4,strokes:[]}
+  const sheet={type:'SketchPad',sheet:1,presentation:'fullScreen',elements:[
+    {kind:'title',text:'Sketch'},{...button('Cancel',12),placement:'cancellationAction'},
+    canvas,{...button('Insert',13),placement:'confirmationAction'}]}
+  const scene={tree:[{type:'List',elements:[button('Background',2)]},sheet],colors:[]}
+  const render=()=>draw(scene,display,scrolls,{pencil})
+  const touch=(current,phase,dx,dy)=>{
+    const {x,y}=current.hit('Drawing area')
+    return pencil.touch(current.paint,phase,{x:x+dx,y:y+dy})
+  }
+  return {render,touch,scrolls,pencil,commits,scene,canvas}
+}
+
+test('drawing contacts are local to their sheet and the guest receives one polyline per release',()=>{
+  for(const display of [phone,pad,closed,open]){
+    const {render,touch,pencil,commits,canvas}=sketchFixture(display)
+    let frame=render()
+    const area=frame.hit('Drawing area')
+    assert.ok(area&&area.width>180&&area.height>180)
+    assert.ok(area.width>=span(display)-36,'a full screen cover uses both sides of a tablet')
+    assert.ok(area.height>display.height-display.top-display.bottom-105)
+    assert.ok(area.y>=display.top&&area.y+area.height<=display.height-display.bottom)
+    assert.equal(frame.hit('Dismiss sheet'),undefined)
+    assert.equal(frame.hit('Background'),undefined)
+    assert.equal(frame.range,0)
+    assert.equal(touch(frame,'down',15,-8),false)
+    assert.ok(touch(frame,'down',15.5,24))
+    assert.ok(touch(frame,'move',28,54))
+    assert.ok(touch(frame,'move',28,54))
+    frame=render()
+    assert.ok(frame.curves.some(c=>String(c)==='15.5,24,28,54'))
+    assert.equal(commits.length,0)
+    assert.ok(touch(frame,'up',72,110))
+    assert.equal(commits.length,1)
+    assert.equal(commits[0].id,31)
+    assert.deepEqual([...commits[0].points],[15.5,24,28,54,72,110])
+    const count=()=>render().curves.filter(c=>String(c)===String(commits[0].points)).length
+    assert.equal(count(),1)
+    frame=render()
+    assert.ok(touch(frame,'down',8,27))
+    assert.ok(touch(frame,'up',8,27))
+    assert.deepEqual([...commits[1].points],[8,27])
+    pencil.acknowledge(commits[1].serial)
+    assert.equal(count(),1)
+    pencil.acknowledge(commits[0].serial)
+    assert.equal(count(),0)
+    canvas.strokes.push({points:commits[0].points,color:'#124466',width:4})
+    assert.equal(count(),1)
+    frame.tap('Insert')
+    assert.deepEqual(frame.actions,[13])
+  }
+})
+
+test('drawing keeps a bounded preview while a busy guest receives every completed stroke',()=>{
+  const {render,touch,pencil,commits}=sketchFixture()
+  const frame=render()
+  for(let i=0;i<46;i++){
+    touch(frame,'down',10+i,20)
+    touch(frame,'up',11+i,23)
+  }
+  assert.equal(commits.length,46)
+  const shown=()=>render().curves.filter(Array.isArray).map(String)
+  assert.deepEqual(shown(),commits.slice(-32).map(s=>String(s.points)))
+  for(const msg of commits)pencil.acknowledge(msg.serial)
+  assert.equal(shown().length,0)
+})
+
+test('ordinary touch input never consults the ink buffer outside a drawing',()=>{
+  const pencil=new realm.ui.PencilInput({},assert.fail,assert.fail)
+  for(const action of ['down','move','up'])assert.equal(pencil.touch({},action,{x:1,y:1}),false)
+  pencil.end({})
+  pencil.reset()
+})
+
+test('drawing bounds, long strokes, cancellation and modal replacement cannot retarget a contact',()=>{
+  const {render,touch,scrolls,pencil,commits,canvas,scene}=sketchFixture()
+  let frame=render()
+  const {width,height}=frame.hit('Drawing area')
+  assert.ok(touch(frame,'down',1,2))
+  for(let i=0;i<6500;i++)touch(frame,'move',i%105,(i+10)%98)
+  assert.ok(touch(frame,'up',-20,height+88))
+  const curve=[...commits[0].points]
+  assert.ok(curve.length<=4096)
+  assert.deepEqual(curve.slice(0,2),[1,2])
+  assert.deepEqual(curve.slice(-2),[0,height])
+  assert.deepEqual(curve.filter((v,i)=>v<0||v>(i%2?height:width)),[])
+  touch(frame,'down',45,8)
+  pencil.cancel()
+  assert.equal(touch(frame,'up',32,6),false)
+  touch(frame,'down',30,14)
+  canvas.action++
+  frame=render()
+  assert.equal(touch(frame,'up',10,30),false)
+  touch(frame,'down',23,40)
+  scene.tree.pop()
+  assert.equal(render().hit('Drawing area'),undefined)
+  assert.equal(scrolls.ui.ink_owner(),0)
+  assert.equal(commits.length,1)
+})
 
 const names=['sidebar','detail','supplementary']
 const areas=['sidebar','content','supplementary']
@@ -67,6 +177,124 @@ function split(widths, count=1) {
   }))
   return {canGoBack:widths[0]===0,tree:[{type:'Root',elements:[]},...pages]}
 }
+
+const mono=text=>({kind:'text',text,font:{family:'Mono',size:12}})
+function documentSheet(n) {
+  return {tree:[{type:'Root',elements:[]},{type:'Reader',sheet:1,elements:[]},
+    ...Array.from({length:n},(_,i)=>({type:'Source',sheet:1,parent:1,elements:[mono(String(i+1)),mono('line-'+i)]}))]}
+}
+
+test('scrollTo locates measured commands across batches and consumes a repeated scene only once',()=>{
+  const scrolls=new IOSScroll(),scene=documentSheet(1190)
+  const target=scene.tree[1077]
+  target.scrollTarget={sequence:1,anchorY:0}
+  const layout=new Map()
+  const render=()=>draw(scene,phone,scrolls,{layout})
+  render()
+  assert.equal(scrolls.active,'sheet')
+  assert.equal(scrolls.targetSequence,1)
+  assert.ok(scrolls.position()>20000&&scrolls.position()<scrolls.max())
+  const current=render()
+  assert.ok(current.labels.some(l=>l.text==='line-1075'))
+  assert.ok(!current.labels.some(l=>l.text==='line-1074'))
+  scrolls.pan(0)
+  render()
+  assert.equal(scrolls.position(),0)
+  const next=structuredClone(scene)
+  delete next.tree[1077].scrollTarget
+  next.tree.at(-1).scrollTarget={sequence:2,anchorY:0}
+  draw(next,phone,scrolls)
+  assert.equal(scrolls.position(),scrolls.max())
+  render()
+  assert.equal(scrolls.position(),scrolls.max())
+})
+
+test('a direct primitive scroll target honors its anchor and its own pane',()=>{
+  const scrolls=new IOSScroll(),scene=split([210,260,span(pad)-470],100)
+  scene.tree[3].elements=Array.from({length:120},(_,i)=>mono('item-'+i))
+  draw(scene,pad,scrolls)
+  scrolls.select(300)
+  scrolls.pan(175)
+  assert.equal(scrolls.active,'content')
+  assert.equal(scrolls.position(),175)
+  const next=structuredClone(scene)
+  const sheet=next.tree[3]
+  sheet.scrollChild=86
+  sheet.elements[85].scrollTarget={sequence:1,anchorY:.5}
+  draw(next,pad,scrolls)
+  assert.equal(scrolls.targetSequence,1)
+  assert.ok(scrolls.position('supplementary')>0)
+  assert.equal(scrolls.active,'content')
+  assert.equal(scrolls.position(),175)
+  const at=draw(next,pad,scrolls).labels.find(l=>l.text==='item-85')
+  assert.ok(at&&Math.abs(at.y-pad.height/2)<90)
+})
+
+test('horizontal signed source rows share a height and leave empty sides intact',()=>{
+  const scene=documentSheet(0)
+  const row=(stackPair,sign,number,body)=>({type:'Line',sheet:1,parent:1,stackPair,
+    elements:[mono(String(number)),mono(sign),mono(body)]})
+  scene.tree.push(row(1,'−',1,'before '.repeat(8)),row(2,'+',1,'after'),
+    row(1,' ',2,'left'),row(2,' ',2,'right'),row(3,'+',3,'added'),row(3,'-',4,'removed'))
+  const {labels}=draw(scene,phone)
+  const get=text=>labels.find(l=>l.text===text)
+  const left=get('left'),right=get('right')
+  assert.ok(left.x<phone.width/2&&right.x>phone.width/2)
+  assert.equal(left.y,right.y)
+  assert.ok(left.y-get('after').y>34)
+  assert.equal(get('added').x,right.x)
+  assert.equal(get('removed').x,left.x)
+  assert.ok(get('added').y>right.y&&get('removed').y>get('added').y)
+  delete scene.tree[2].stackPair
+  delete scene.tree[3].stackPair
+  const unpaired=draw(scene,phone).labels
+  assert.ok(unpaired.find(l=>l.text==='after').x<phone.width/2)
+})
+
+test('two-axis source documents pan only their code and release the horizontal gesture when wrapping',()=>{
+  const unwrapped=documentSheet(48),scrolls=new IOSScroll()
+  unwrapped.tree[1].axis=3
+  // The widest line is out of sight. Its width still bounds the first drag.
+  unwrapped.tree.at(-1).elements[1].text='last '.repeat(40)
+  const layout=new Map()
+  let current
+  const gesture=new realm.ui.IOSGestures({
+    controls:()=>current.paint.controls,scroll:()=>scrolls.position(),repaint(){},
+    pan:y=>scrolls.pan(y),onPanEnd:(_,editor)=>scrolls.ui.editor_momentum(editor,220000),
+  },scrolls.ui)
+  function paint(scene) {current=draw(scene,phone,scrolls,{gesture,layout})}
+  const x=text=>current.labels.find(l=>l.text===text)?.x
+  gesture.frame(unwrapped)
+  paint(unwrapped)
+  const range=scrolls.max(),first=x('line-0'),gutter=x('1')
+  const y=current.labels.find(l=>l.text==='line-0').y
+  gesture.touch('down',{x:230,y})
+  gesture.touch('move',{x:188,y:y+2})
+  gesture.touch('up',{x:188,y:y+2})
+  assert.equal(gesture.sourceOffset,42)
+  assert.equal(scrolls.position(),0)
+  assert.equal(scrolls.ui.editor_step(12000,true),2)
+  paint(unwrapped)
+  assert.equal(gutter,x('1'))
+  assert.equal(x('line-0'),first-54)
+  assert.equal(scrolls.ui.editor_step(8000,false),1)
+  gesture.wheel(0,80,185000,Math.round(y*1000))
+  assert.equal(gesture.sourceOffset,142)
+  gesture.wheel(35,2,185000,Math.round(y*1000))
+  assert.equal(gesture.sourceOffset,142)
+  assert.equal(scrolls.position(),35)
+  gesture.wheel(0,50,185000,2000)
+  assert.equal(gesture.sourceOffset,142)
+  const wrapped=structuredClone(unwrapped)
+  wrapped.tree[1].axis=2
+  layout.clear()
+  gesture.frame(wrapped,unwrapped)
+  paint(wrapped)
+  assert.ok(scrolls.max()>range)
+  assert.equal(gesture.sourceOffset,0)
+  gesture.wheel(0,80,185000,Math.round(y*1000))
+  assert.equal(gesture.sourceOffset,0)
+})
 
 test('only the visible split column owns taps, refresh and scroll on compact devices',()=>{
   for (const display of [phone,closed]) {
@@ -380,7 +608,7 @@ test('Dabble hit testing reaches a saved task, completion and Quick Find in the 
   device.perform('Notes','Find this memo')
   const home=device.perform('Done')
   assert.ok(home.hit('Inbox'))
-  assert.ok(home.paint.text.includes('1'))
+  assert.ok(home.paint.text.includes('2'))
   assert.ok(device.perform('Inbox').hit('Rain check'))
   assert.ok(device.perform('Complete').hit('Mark as open'))
   assert.ok(device.perform('Mark as open').hit('Complete'))
@@ -398,7 +626,8 @@ test('Axolotl exposes three distinct columns with tappable note rows and a live 
   assert.ok(first.hit('Notes'))
   assert.ok(first.hit('Welcome to Axolotl'))
   assert.ok(first.hit('Markdown Cheatsheet'))
-  assert.equal(first.paint.controls.filter(h=>h.label==='New Note').length,2)
+  assert.equal(first.paint.controls.filter(h=>h.label==='New Note').length,1)
+  assert.ok(first.hit('Text field').height>1000)
   const editor=device.perform('New Note')
   assert.ok(editor.hit('Untitled'))
   assert.ok(editor.hit('Text field').height>1000)
@@ -637,4 +866,103 @@ test('a focused document scrolls without moving its toolbar, another column or t
   assert.equal(scrolls.ui.editor_step(-100000,true),1)
   assert.equal(scrolls.ui.editor_step(-100000,true),0)
   assert.equal(scrolls.position('sidebar'),150)
+})
+
+test('a list header can edit its title and multiline description without covering navigation or rows',()=>{
+  for (const display of [phone,closed,open,pad]) {
+    const inline=display===open || display===pad
+    const column=inline?{column:'detail',columnWidth:span(display)-260}:{}
+    const title={kind:'field',text:'Untitled',value:'',action:4}
+    const notes={kind:'field',text:'Details',value:'',action:5,multiline:true}
+    const tree=[{elements:[]}]
+    if (inline) tree.push({column:'sidebar',columnWidth:260,collection:'list',elements:[button('Sidebar',8)]})
+    const root=tree.length
+    tree.push(
+      {...column,collection:'list',direct:true,parent:0,elements:[{kind:'title',text:inline?'':'Untitled'},
+        {kind:'button',action:1,children:[label('Add entry')]},
+        {...button('More',2),placement:'topBarTrailing'}]},
+      {...column,parent:root,elements:[{kind:'image',system:'folder'}]},
+      {...column,parent:root,elements:[{kind:'text',text:'Empty'}]},
+      {...column,parent:root+1,elements:[title]},
+      {...column,parent:root+1,elements:[notes]},
+      {...column,parent:root+1,elements:[{...notes,text:'Hidden',hidden:true}]})
+    const scene={tree,canGoBack:!inline}
+    const first=draw(scene,display)
+    first.tap('Untitled')
+    first.tap('Details')
+    first.tap('More')
+    first.tap('Add entry')
+    first.tap(inline?'Sidebar':'Back')
+    assert.deepEqual(first.actions,['focus 4','focus 5',2,1,inline?8:'back'])
+    assert.equal(first.labels.filter(l=>l.text==='Untitled').length,1)
+    assert.ok(first.hit('Untitled').height>=44)
+    assert.ok(first.hit('Details').y+first.hit('Details').height<=first.hit('Add entry').y)
+    assert.equal(first.hit('Hidden'),undefined)
+    const editing=draw(scene,display,undefined,{focused:4,query:'Garden'})
+    assert.ok(editing.labels.some(l=>l.text==='Garden'))
+    assert.ok(!editing.labels.some(l=>l.text==='Untitled'))
+    const active=draw(scene,display,undefined,{focused:5,query:'Line one\nLine two'})
+    for (const line of ['Line one','Line two']) assert.ok(active.labels.some(l=>l.text===line))
+    assert.ok(active.hit('Details').height>first.hit('Details').height)
+    active.tap('Details')
+    assert.deepEqual(active.actions,['focus 5'])
+  }
+})
+
+test('ordinary list fields scroll independently and protected values stay masked',()=>{
+  const scene={tree:[{collection:'list',elements:[{kind:'title',text:'Account'},
+    {kind:'field',text:'Name',value:'Ada',action:1},
+    {kind:'secure',text:'Code',value:'secret',action:2},
+    {kind:'field',text:'Read only',value:'Immutable',action:3,disabled:true}]}]}
+  const frame=draw(scene,phone)
+  frame.tap('Name')
+  frame.tap('Code')
+  assert.deepEqual(frame.actions,['focus 1','focus 2'])
+  assert.equal(frame.hit('Account'),undefined)
+  assert.equal(frame.hit('Read only'),undefined)
+  for (const value of ['Account','Ada','••••••','Immutable']) assert.ok(frame.labels.some(l=>l.text===value))
+  assert.ok(!frame.paint.text.includes('secret'))
+})
+
+test('embedded images reserve editor space and map taps on either side to the original UTF-16 offsets',t=>{
+  const seen=[]
+  realm.Image=class {complete=true;naturalWidth=192;constructor(){seen.push(this)}}
+  t.after(()=>{delete realm.Image})
+  const scene=split([0,0,span(phone)]),layout=new Map()
+  const value='🪴\tA\n\uFFFC\nB\n\uFFFC\nLast'
+  const first=value.indexOf('\uFFFC'),last=value.lastIndexOf('\uFFFC')
+  const photo={location:first,length:1,width:240,height:120,thumbnail:'data:image/png;base64,YQ=='}
+  const tiny={...photo,location:last,width:12,height:16,thumbnail:'data:image/png;base64,Yg=='}
+  const field={kind:'field',text:'Photos',action:101,multiline:true,value,attachments:[photo,tiny]}
+  scene.tree[3].elements=[field]
+  const render=(query=value,selectionStart=first)=>draw(scene,phone,undefined,{layout,focused:101,query,selectionStart})
+  const current=render()
+  assert.equal(current.images.length,2)
+  assert.equal(seen.length,2)
+  assert.ok(current.labels.every(l=>!l.text.includes('\uFFFC')))
+  assert.ok(current.paint.text.includes(value))
+  const [a,b]=current.images
+  assert.deepEqual([a.src,a.width,a.height],[photo.thumbnail,192,96])
+  assert.deepEqual([b.src,b.width,b.height],[tiny.thumbnail,12,16])
+  const after=current.labels.find(l=>l.text==='B')
+  assert.ok(after.y>a.y+a.height&&b.y>after.y)
+  const hit=layout.get(field)
+  const at=(x,y)=>realm.ui.editorIndex(current.paint,hit,x,y)
+  for(const [p,idx] of [[a,first],[b,last]]) {
+    assert.equal(at(p.x+1,p.y+p.height-1),idx)
+    assert.equal(at(p.x+p.width-1,p.y+1),idx+1)
+  }
+  assert.equal(at(a.x+7,after.y),first+3)
+  const caret=render(value,first+1).lines.find(l=>l[5]===1.6)
+  assert.equal(caret[0],a.x+a.width)
+  const afterInsert=render('Hello\n'+value,0)
+  assert.equal(afterInsert.images[0].y,a.y+hit.layout.leading)
+  assert.equal(seen.length,2,'cached decoded images survive ordinary typing')
+  // Until the next guest update there is no way to know which image was deleted.
+  assert.equal(render(value.replace('\uFFFC','')).images.length,0)
+  for (const patch of [{location:1},{length:2},{width:-4},{height:Infinity},{thumbnail:'https://invalid.example/a.png'}]){
+    field.attachments=[{...photo,...patch}]
+    assert.equal(render().images.length,0)
+  }
+  assert.equal(seen.length,2)
 })

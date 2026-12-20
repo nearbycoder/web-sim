@@ -25,6 +25,9 @@ import { digest, unpackIPA } from '../runtime/ios/package.mjs'
 test('install accepts an IPA or APK path and an optional boolean launch',()=>{
   assert.equal(parseCommand('install',{path:'Example.ipa'}).launch,false)
   assert.equal(parseCommand('install',{path:'Example.APK',launch:true}).launch,true)
+  assert.equal(parseCommand('install',{path:'Demo.app.zip'}).launch,false)
+  assert.equal(parseCommand('install',{path:'Example-iOS-unsigned.zip',launch:true}).launch,true)
+  assert.throws(()=>parseCommand('install',{path:'Example-iOS-Simulator.zip'}))
   assert.throws(()=>parseCommand('install',{path:'Example.apk.zip'}))
   assert.throws(()=>parseCommand('install',{path:'Example.ipa',launch:'true'}))
   assert.throws(()=>parseCommand('install',{path:'invalid\0.ipa'}))

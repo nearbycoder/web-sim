@@ -9,6 +9,8 @@ extern fn focus_hosted(view:u64) -> bool needs {native};
 extern fn end_hosted(view:u64) -> unit needs {native};
 extern fn hosted_target(receiver:u64,selector:u64,sender:u64) -> unit needs {native};
 extern fn is_integer(value:u64) -> bool needs {native};
+extern fn attachment_preview(image:u64,limit:u64) -> u64 needs {native};
+extern fn canvas_sync(view:u64,node:u64,points:u64) -> bool needs {native};
 
 fn read_coordinator(context:u64,out:u64) -> unit needs {native} {
     let storage = word_at(context);
@@ -81,7 +83,7 @@ private fn hosted_type(record:u64,kind:bytes) -> bool needs {native} {
 
 // Check live ancestors as well as the control. A container may be disabled
 // or hidden between publishing the tree and receiving a tap.
-private fn accepts_touch(p:u64) -> bool needs {native} {
+fn accepts_touch(p:u64) -> bool needs {native} {
     let cursor = fold i in range(129) with current=TouchAncestor(p,p==0) {
         if current.view==0 || current.blocked { current } else {
             let view=object_at(current.view);
@@ -162,7 +164,8 @@ private fn hosted_controls(root:u64) -> u64 needs {native} {
         set_add(seen,p);
         let record = object_at(p);
         if record==0 || ref_flag(record,"hidden") { continue };
-        if hosted_type(record,"UILabel") || hosted_type(record,"UIButton") || hosted_type(record,"UITextView") {
+        if hosted_type(record,"UILabel") || hosted_type(record,"UIButton") || hosted_type(record,"UITextView") ||
+            hosted_type(record,"PKCanvasView") {
             ref_push(controls,current);
             continue
         };
@@ -188,6 +191,24 @@ private fn accessory_buttons(id:u64,root:u64) -> u64 needs {native} {
     buttons
 }
 
+// UIKit keeps the selection when a menu or picker takes focus. A browser
+// caret move may have changed it without producing a text edit.
+fn set_hosted_range(record:u64,selection:u64) -> bool needs {native} {
+    if !is_integer(child_ref(selection,"location")) || !is_integer(child_ref(selection,"length")) { false } else {
+        let start = ref_number(selection,"location");
+        let length = ref_number(selection,"length");
+        let content = child_ref(property_ref(ref_number(record,"textStorage")),"text");
+        let total = ref_length(content);
+        let end = sat_add(start,length);
+        if end>total || (start>0 && start<total && (code_unit(content,start)&64512)==56320) ||
+            (end>0 && end<total && (code_unit(content,end)&64512)==56320) { false } else {
+            write_number(record,"selection",start);
+            write_number(record,"selectionLength",length);
+            true
+        }
+    }
+}
+
 private fn prepare_accessory(action:u64) -> bool needs {native} {
     let id = ref_number(action,"inputAccessory");
     let field = command_at(id);
@@ -197,22 +218,7 @@ private fn prepare_accessory(action:u64) -> bool needs {native} {
     if !ref_flag(field,"input") || record==0 || ref_flag(record,"readOnly") || !accepts_touch(p) ||
         (request!=0 && !same_ref(child_ref(request,"id"),numeric_ref(id))) { reject("The input accessory is no longer active") };
     let selection = child_ref(request,"selectedRange");
-    if selection!=0 {
-        if !is_integer(child_ref(selection,"location")) || !is_integer(child_ref(selection,"length")) {
-            reject("Invalid input accessory selection")
-        };
-        let start = ref_number(selection,"location");
-        let length = ref_number(selection,"length");
-        let content = child_ref(property_ref(ref_number(record,"textStorage")),"text");
-        let total = ref_length(content);
-        let end = sat_add(start,length);
-        if end>total || (start>0 && start<total && (code_unit(content,start)&64512)==56320) ||
-            (end>0 && end<total && (code_unit(content,end)&64512)==56320) {
-            reject("Invalid input accessory selection")
-        };
-        write_number(record,"selection",start);
-        write_number(record,"selectionLength",length)
-    };
+    if selection!=0 && !set_hosted_range(record,selection) { reject("Invalid input accessory selection") };
     focus_hosted(p)
 }
 fn press_hosted_button(action:u64) -> unit needs {native} {
@@ -233,6 +239,107 @@ fn press_hosted_button(action:u64) -> unit needs {native} {
     invalidate(ref_number(action,"owner"))
 }
 
+private fn attachment_size(dimension:u64,fallback:u64) -> u64 needs {native} {
+    let n=if finite_real(dimension) && less_real(numeric_ref(0),dimension) { dimension } else { fallback };
+    if finite_real(n) && less_real(numeric_ref(0),n) && !less_real(numeric_ref(4096),n) { n } else { numeric_ref(96) }
+}
+
+// Keep the original UTF-16 replacement characters in the editable value.
+// Only metadata-free display PNGs and their placement leave the worker.
+private fn next_attachment_marker(value:u64,start:u64) -> u64 needs {native} {
+    text_index(value,"￼",start) // U+FFFC OBJECT REPLACEMENT CHARACTER
+}
+private fn attachment_positions(storage:u64,value:u64) -> u64 needs {native} {
+    let runs=child_ref(storage,"runs");
+    let positions=new_list();
+    for i in range(ref_length(runs)) {
+        if ref_length(positions)>=128 { break };
+        let run=ref_item(runs,i);
+        let ref=ref_number(child_ref(run,"refs"),"NSAttachmentAttributeName");
+        if ref!=0 && hosted_type(object_at(ref),"NSTextAttachment") {
+            let attachment=property_ref(ref);
+            let start=ref_number(run,"start");
+            let end=smaller(ref_length(value),ref_number(run,"end"));
+            if ref_number(attachment,"imageRef")!=0 && end>start {
+                let segment=substring(value,start,end);
+                for n in range(smaller(sat_sub(end,start),sat_sub(128,ref_length(positions)))) {
+                    let from=if n==0 { 0 } else { sat_sub(sat_add(ref_number(last_ref(positions),"location"),1),start) };
+                    let at=sat_add(start,next_attachment_marker(segment,from));
+                    if at>=end { break };
+                    let position=new_record();
+                    write_number(position,"location",at);
+                    write_ref(position,"attachment",attachment);
+                    append(positions,position)
+                }
+            }
+        }
+    };
+    positions
+}
+
+// Share at most 1 MiB of encoded data across the field. Start at 2x for
+// the editor's 192-point image, then reduce the requested edge as needed.
+// Use the existing 96px preview for sources outside ImageIO's scaler.
+private fn bounded_preview(image:u64,budget:u64) -> u64 needs {native} {
+    fold i in range(5) with best=0 {
+        let edge=fold j in range(i) with size=384 { size/2 };
+        if best!=0 || (edge==384 && budget<65536) || (edge==192 && budget<16384) { best }
+        else {
+            let preview=attachment_preview(image,edge);
+            if is_string(preview) && ref_length(preview)>0 && ref_length(preview)<=budget { preview } else { 0 }
+        }
+    }
+}
+private fn inline_attachments(props:u64,storage:u64,value:u64) -> unit needs {native} {
+    let positions=attachment_positions(storage,value);
+    let count=ref_length(positions);
+    if count>0 {
+        let list=new_list();
+        let remaining=fold i in range(count) with left=1048576 {
+            let position=ref_item(positions,i);
+            let attachment=child_ref(position,"attachment");
+            let image=ref_number(attachment,"imageRef");
+            let slots=sat_sub(count,i);
+            let preview=if slots==0 { 0 } else { bounded_preview(image,left/slots) };
+            if preview==0 { left } else {
+                let bounds=child_ref(attachment,"bounds");
+                let picture=property_ref(image);
+                let item=new_record();
+                write_number(item,"location",ref_number(position,"location"));
+                write_number(item,"length",1);
+                write_ref(item,"thumbnail",preview);
+                write_ref(item,"width",attachment_size(ref_item(bounds,2),child_ref(picture,"width")));
+                write_ref(item,"height",attachment_size(ref_item(bounds,3),child_ref(picture,"height")));
+                append(list,item);
+                sat_sub(left,ref_length(preview))
+            }
+        };
+        if remaining<1048576 { write_ref(props,"attachments",list) }
+    }
+}
+private fn representable_canvas(p:u64) -> unit needs {native} {
+    let props=new_record();
+    let ready=canvas_sync(p,props,0) && accepts_touch(p);
+    let id=sat_add(action_count(),1);
+    if ready { write_number(props,"action",id) } else { write_flag(props,"disabled",true) };
+    let node=make_element("canvas",props);
+    if ready {
+        let command=new_record();
+        write_flag(command,"input",true);
+        write_number(command,"canvasView",p);
+        write_number(command,"canvasNode",node);
+        write_number(command,"owner",ref_number(runtime_ref(),"activeView"));
+        register_command(id,command)
+    }
+}
+fn edit_canvas(action:u64) -> bool needs {native} {
+    let p=ref_number(action,"canvasView");
+    let node=property_ref(ref_number(action,"canvasNode"));
+    if p==0 || node==0 || !accepts_touch(p) { false } else {
+        control_effect("begin");
+        canvas_sync(p,node,child_ref(scope_ref(),"points"))
+    }
+}
 private fn representable_field(p:u64,record:u64) -> unit needs {native} {
     let storage = property_ref(ref_number(record,"textStorage"));
     let raw = child_ref(storage,"text");
@@ -241,6 +348,7 @@ private fn representable_field(p:u64,record:u64) -> unit needs {native} {
     let props = new_record();
     write_ref(props,"text",if is_string(label) { label } else { literal_ref("") });
     write_ref(props,"value",if is_string(value) { value } else { literal_ref("") });
+    if is_string(raw) && next_attachment_marker(raw,0)<ref_length(raw) { inline_attachments(props,storage,raw) };
     write_flag(props,"multiline",true);
     if present(record,"identifier") { copy_field(props,record,"identifier") };
     if ref_flag(record,"readOnly") || !accepts_touch(p) {
@@ -300,7 +408,9 @@ fn mount_representable(item:u64) -> unit needs {native} {
     for i in range(ref_length(controls)) {
         let p=number_item(controls,i);
         let record=object_at(p);
-        if hosted_type(record,"UITextView") {
+        if hosted_type(record,"PKCanvasView") {
+            representable_canvas(p)
+        } else { if hosted_type(record,"UITextView") {
             ref_push(editors,ref_item(controls,i));
             representable_field(p,record)
         } else { if hosted_type(record,"UILabel") {
@@ -311,7 +421,7 @@ fn mount_representable(item:u64) -> unit needs {native} {
         } else {
             let node=hosted_button(0,p);
             if node!=0 { let button=make_element("button",node); }
-        } }
+        } } }
     };
     let previous=child_ref(mounted,"editors");
     let active=child_ref(runtime_ref(),"firstResponder");

@@ -2,6 +2,9 @@ import { makeEngine } from '../runtime/engines.mjs'
 import { deviceRules } from '../runtime/devices.mjs'
 
 const milli=(value)=>Math.round(value*1000)
+// Two fingers sampled every 8 ms fit within the timeout. Also cap bursts
+// when a stalled main loop cannot service its timer.
+const firstFrameLimit=250, sampleLimit=64
 
 // Dispatch in the engine's own DOM realm and keep a press attached to the
 // canvas which received it even if a component remounts before release.
@@ -43,28 +46,75 @@ export function browserInput(canvas,display,game) {
   })
   const multiTouch=()=>oil.browser_multi_touch(game)
   const releaseTarget=()=>{if (!oil.browser_held()) target=undefined}
-  const cancelContact=second=>{
-    oil.cancel_browser_contact(game,second)
-    releaseTarget()
+
+  // Unity can overwrite Began with a move or lift before the game samples
+  // input. Keep each simulated down visible for one game frame on hosts
+  // without touch hardware. Only the outer host reports the real capability.
+  const desktop=game && globalThis.navigator?.maxTouchPoints===0
+  const presses=new Map()
+  let batch
+  const clearBatch=()=>{
+    if (batch) clearTimeout(batch.timer)
+    batch=undefined
   }
-  const send=(action,point,second)=>{
-    if (action==='cancel') return cancelContact(second)
-    if (action==='down' && !target) {
-      if (second && !multiTouch()) return
-      target=canvas()
-      if (game) target?.focus({preventScroll:true})
-    }
-    if (!target) return
+  const deliver=(action,point,second)=>{
+    if (action==='up') presses.delete(second)
     const m=display()
     const b=game?target.getBoundingClientRect():{top:0,left:0,width:m.width,height:m.height}
     oil.browser_input(deviceRules.touch_action(action),game,milli(point.x),milli(point.y),m.px,m.py,
       milli(b.left),milli(b.top),milli(b.width),milli(b.height),second)
     if (action==='up') releaseTarget()
   }
+  const inputFrame=()=>{
+    if (!batch) return
+    const {events}=batch
+    clearBatch()
+    for (const press of presses.values()) press.wait=false
+    for (const {action,point,second,press} of events) {
+      // A listener may cancel or replace either contact during dispatch.
+      if (presses.get(second)===press) deliver(action,point,second)
+    }
+  }
+  const cancelContact=second=>{
+    presses.delete(second)
+    if (!presses.get(!second)?.wait) clearBatch()
+    oil.cancel_browser_contact(game,second)
+    releaseTarget()
+  }
+  const send=(action,point,second)=>{
+    if (action==='cancel') return cancelContact(second)
+    if (action==='down') {
+      // A new gesture must not overlap a lift waiting for its first frame.
+      if (presses.get(second)?.ended || presses.get(!second)?.ended) inputFrame()
+      if (presses.has(second)) return
+      if (!target) {
+        if (second && !multiTouch()) return
+        target=canvas()
+        if (game) target?.focus({preventScroll:true})
+      }
+      if (target && desktop && multiTouch() && oil.surface_active()) {
+        if (!batch) {
+          const next=batch={events:[],deadline:performance.now()+firstFrameLimit}
+          next.timer=setTimeout(()=>{if (batch===next) inputFrame()},firstFrameLimit)
+        }
+        presses.set(second,{wait:true})
+      }
+    } else {
+      const press=presses.get(second)
+      if (press?.wait) {
+        if (press.ended) return
+        press.ended=action==='up'
+        batch.events.push({action,point:{x:point.x,y:point.y},second,press})
+        if (batch.events.length>=sampleLimit || performance.now()>=batch.deadline) inputFrame()
+        return
+      }
+    }
+    if (target) deliver(action,point,second)
+  }
   /** @type {import('./types').Touch} */
   const touch=(action,point)=>send(action,point,false)
   /** @type {(action:'down'|'move'|'up'|'cancel',point:import('./types').Point)=>void} */
   const secondTouch=(action,point)=>send(action,point,true)
-  return {oil,touch,multiTouch,secondTouch,cancelFirst:()=>cancelContact(false),
-    cancel(){oil.cancel_browser_input(game);releaseTarget()}}
+  return {oil,inputFrame,touch,multiTouch,secondTouch,cancelFirst:()=>cancelContact(false),
+    cancel(){clearBatch();presses.clear();oil.cancel_browser_input(game);releaseTarget()}}
 }
