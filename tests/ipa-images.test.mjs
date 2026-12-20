@@ -4,7 +4,7 @@ import test from 'node:test'
 import {crc32} from 'node:zlib'
 import {decode,encode} from 'fast-png'
 import {deflateSync,zlibSync} from 'fflate'
-import {readAssets} from '../runtime/assets.mjs'
+import {bundlePNG,readAssets} from '../runtime/assets.mjs'
 import {decodeIcon} from '../runtime/ios/package.mjs'
 import {imageFromData,imageRepresentation,imageThumbnail} from '../runtime/ios/image-codecs.mjs'
 
@@ -76,7 +76,22 @@ test('CgBI conversion preserves rounding for every 8-bit color and alpha pair',(
   }
   const bytes=png(256,256,4,raw,true),original=Buffer.from(bytes)
   assert.deepEqual(decode(decodeIcon(bytes)).data,expected)
+  assert.equal(bundlePNG(bytes,65535),undefined)
+  const resource=bundlePNG(bytes,65536)
+  assert.equal(resource.pixels,65536)
+  assert.deepEqual(decode(resource.bytes).data,expected)
   assert.deepEqual(bytes,original)
+})
+
+test('a bundle PNG must be a single complete static image before entering the lazy display cache',()=>{
+  const bytes=png(1,1,4,new Uint8Array([0,128,32,64,255]))
+  const frames=Buffer.alloc(8)
+  frames.writeUInt32BE(2)
+  const animation=Buffer.concat([bytes.subarray(0,33),chunk('acTL',frames),bytes.subarray(33)])
+  assert.throws(()=>bundlePNG(animation,1),/Animated PNG/)
+  assert.throws(()=>bundlePNG(bytes.subarray(0,-12),1),/Missing PNG terminator/)
+  assert.throws(()=>bundlePNG(Buffer.concat([bytes,bytes]),1),/Invalid PNG terminator/)
+  assert.equal(bundlePNG(bytes,1).bytes,bytes)
 })
 
 test('thumbnail sampling uses pixel centers and retains the original half-pixel rounding',()=>{

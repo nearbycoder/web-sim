@@ -21,6 +21,7 @@ export const ipaRules=makeIPA({
   inspect:(reader,i)=>pin(refs[reader].inspectImage(refs[i])),
   hex_address:i=>pin('0x'+refs[i].toString(16)),
   decode_icon:(reader,i)=>{try{return pin(refs[reader].decodeIcon(refs[i]))}catch{return 0}},
+  bundle_png:(reader,i,budget)=>{try{return pin(refs[reader].bundlePNG(refs[i],budget))}catch{return 0}},
   encode_resource:i=>pin(encodedResource(refs[i])),
   reject:message=>{throw new Error(message)},
   has_resource:(start,length)=>{
@@ -164,25 +165,29 @@ export class BundleResources {
   constructor(files={}) {
     this.files=files
     this._stringsCache=new Map()
+    this._imageBytes=new Map()
   }
   resource(name,ext,folder='',locale='en',scale=1) {
     if(typeof name!=='string'||!name)return
     const extStr=typeof ext==='string'?ext:''
     const folderStr=typeof folder==='string'?folder:''
+    if(!extStr && /\.png$/i.test(name))return this.resource(name.slice(0,-4),name.slice(-3),folderStr,locale,scale)
     const lowerExt=extStr.toLowerCase()
     const isImage=IMAGE_EXTENSIONS.has(lowerExt)
-    const hasExplicitScale=/@[123]x$/i.test(name)
+    const explicitScale=/@([123])x$/i.exec(name)
 
     // For image resources (or scale > 1 image lookups), check @3x/@2x/1x variants with .lproj fallback.
     if(isImage||(!extStr&&scale>=1)) {
       const basePath=folderStr?folderStr+'/'+name:name
       const prefixes=localePrefixes(locale,false)
-      const variants=isImage&&!hasExplicitScale?scaleOrder(scale):[[1,'']]
+      const variants=isImage&&!explicitScale?scaleOrder(scale):[[Number(explicitScale?.[1]??1),'']]
       for(const prefix of prefixes) {
         for(const [matchedScale,suffix] of variants) {
           const candidate=prefix+basePath+suffix+(extStr?'.'+extStr:'')
           if(isSafeRelativePath(candidate)&&hasAllowedExtension(candidate)&&Object.hasOwn(this.files,candidate)) {
-            return {path:pathRoot+candidate,url:encodeEntryURL(candidate),scale:matchedScale}
+            const file={path:pathRoot+candidate,url:encodeEntryURL(candidate),scale:matchedScale}
+            if(lowerExt==='png')file.bundleTexture=candidate
+            return file
           }
         }
       }
@@ -257,6 +262,14 @@ export class BundleResources {
     const key=this.key(path)
     if(!key)return
     return decodedResource(this.files[key])
+  }
+  // Named images are immutable and can share their encoded bytes. Keep
+  // ordinary NSData reads separate, including reads of the same file.
+  imageBytes(path) {
+    const key=this.key(path)
+    if(!key)return
+    if(!this._imageBytes.has(key))this._imageBytes.set(key,decodedResource(this.files[key]))
+    return this._imageBytes.get(key)
   }
 }
 

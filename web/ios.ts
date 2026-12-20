@@ -7,7 +7,7 @@ import { iosStatus,type StatusHardware } from './ios-status'
 import { Paint } from './paint'
 import { editorIndex } from './ios-draw'
 import { iosScene,Spring,type Scene,type SceneArgs,type Element } from './ios-scene'
-import { spriteTarget } from './ios-uikit'
+import { bundlePictures, spriteTarget } from './ios-uikit'
 import { PencilInput } from './ios-pencil'
 import { IOSScroll } from './ios-scroll'
 import {fixed,points} from './ios-oil'
@@ -72,6 +72,7 @@ export function ios(launch:Launch):Session {
   let display=launch.display,scene:(Scene & {epoch?:number})|undefined,ink:Paint|undefined,details:Report|undefined
   let appPaused=false,suspended=false,started=false,spriteContact:{id:number,point:Point}|undefined
   let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone='',issue='',images:Record<string,string>={}
+  let bundleImage:SceneArgs['bundleImage']
   let hardware:(StatusHardware & {reduceMotion?:boolean})|undefined,permissions:Record<string,string>=launch.permissions??{}
   let browser:HTMLDialogElement|undefined,picker:HTMLDialogElement|undefined,focus:Element|undefined
   let audioHost:IOSAudioHost|undefined,webViewHost:IOSWebViewHost|undefined,lastWebViews:WebViewDescriptor[]=[]
@@ -230,7 +231,9 @@ export function ios(launch:Launch):Session {
     card.append(button('Clear app data',()=>{if(confirm('Remove saved settings, files and sign-in data for '+app.title+' in this tab?'))reset(true)},'secondary'))
   }
   const repaint=()=>{if(ui.request_frame())anim=requestAnimationFrame(draw)}
-  const date=new DatePanel(repaint,(node,text)=>post({type:'input',id:node.action,kind:node.kind,identifier:node.identifier,placeholder:node.text,text}))
+  const date=new DatePanel(repaint,(node,text)=>post({
+    type:'input',id:node.action,kind:node.kind,identifier:node.identifier,placeholder:node.text,text
+  }))
   const clock=window.setInterval(repaint,ui.status_interval())
   const activate=(id:number)=>{
     if(focus?.inputAccessoryView?.some(button=>button.action===id||button.menu?.some(option=>option.action===id))){
@@ -441,7 +444,7 @@ export function ios(launch:Launch):Session {
     const paint=ink,dark=ui.session_dark()
     const sheetDepth=maxSheet(scene)
     let revealScroll:number|undefined
-    const args:SceneArgs={paint,scene,layout,images,dark,pressed:gesture.pressed?.label,repaint,pencil,
+    const args:SceneArgs={paint,scene,layout,images,bundleImage,dark,pressed:gesture.pressed?.label,repaint,pencil,
       keyboardHeight,revealFocus:revealFocus?offset=>{revealScroll=offset}:undefined,
       selectionStart:area.selectionStart,selectionEnd:area.selectionEnd,
       animate:()=>{if(!reduced)spinnerActive=true},activate,back,
@@ -732,6 +735,7 @@ export function ios(launch:Launch):Session {
     if(start==='ignore')return
     if(start!=='start')throw new Error(start)
     images=resources?assets.images:assets
+    bundleImage=resources&&bundlePictures(resources,repaint)
     started=true
     post({type:'start',program,options:{app,profile:profileId(),bundle:app.bundle,resources,display,tablet:display.pad,paused:suspended,
       dark:ui.session_dark(),permissions,epoch:ui.session_epoch()}},[program])
@@ -766,12 +770,18 @@ export function ios(launch:Launch):Session {
     },
     scroll(dy,dx,at){
       const x=at&&ui.touch_x(fixed(at.x),true,!!gesture.menu||date.active),y=at&&ui.touch_y(fixed(at.y))
-      if(date.active){if(!suspended)date.scroll(dy,x,y);return}
+      if(date.active){
+        if(!suspended)date.scroll(dy,x,y)
+        return
+      }
       gesture.wheel(dy,dx,x,y)
     },
     text(value){if(!focus)throw new Error(ui.session_message('tap'));fieldEl.value=value;revealFocus=true;sendInput(true);repaint()},
     key(key,up){
-      if(date.active){if(!suspended)date.key(key,up);return}
+      if(date.active){
+        if(!suspended)date.key(key,up)
+        return
+      }
       keyActions[ui.bridge_key(key,up,!!gesture.menu,scene?.canGoBack)]?.(key)
     },
     event(type,value) {
@@ -782,7 +792,8 @@ export function ios(launch:Launch):Session {
       const route=ui.session_event(type,!!next,next?.dark!=null,next?.dark)
       if(!route)return
       if(next){permissions=next.permissions||permissions;hardware=next}
-      repaint();if(route==='configure'){date.reconfigure();post({type:'configuration',dark:ui.session_dark(),permissions})}
+      repaint()
+      if(route==='configure'){date.reconfigure();post({type:'configuration',dark:ui.session_dark(),permissions})}
     },
   }
 }

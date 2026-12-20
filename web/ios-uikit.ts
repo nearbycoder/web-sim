@@ -9,14 +9,31 @@ export function spriteTarget(scene:Scene,point:Point):number {
   return oilCall(canvas.sprite_target,scene,point)
 }
 
+// Keep lazy decodes scoped to this verified program. A guest supplies only
+// a key into the installed resources, never a fetch URL or host filename.
+export function bundlePictures(resources:Record<string,string>,repaint:()=>void) {
+  const pictures=new Map<string,HTMLImageElement>()
+  return (key:string)=>{
+    let image=pictures.get(key)
+    if(!image) {
+      if(!Object.hasOwn(resources,key)||typeof resources[key]!=='string'||!/\.png$/i.test(key))return
+      image=new Image()
+      pictures.set(key,image)
+      image.onload=repaint
+      image.src='data:image/png;base64,'+resources[key]
+    }
+    if(image.complete&&image.naturalWidth)return image
+  }
+}
+
 // The guest supplies layoutSubviews' window coordinates. Oil clips the
 // visible area before sending the matching label and target to Canvas.
-export function iosUIKit({paint:p,scene,dark,pressed,activate,animate,repaint,images}:SceneArgs):number {
+export function iosUIKit({paint:p,scene,dark,pressed,activate,animate,repaint,images,bundleImage}:SceneArgs):number {
   const texts:string[]=[],labels:string[]=[],colors:string[]=[],actions:number[]=[],icons:string[]=[],targets:{id:number,r:Rect}[]=[]
   const pictures={
-    texture({texture,bounds:b}:{texture:string,bounds:Rect}) {
-      const src=images?.[texture]
-      const image=typeof src==='string'&&loadPicture(src,repaint)
+    texture(node:{texture:string,bounds:Rect,textureBounds?:Rect,bundleImage?:boolean}) {
+      const src=images?.[node.texture],b=node.textureBounds??node.bounds
+      const image=node.bundleImage ? bundleImage?.(node.texture) : typeof src==='string'&&loadPicture(src,repaint)
       if(image)p.image(image,b.x,b.y,b.width,b.height)
     },
   }

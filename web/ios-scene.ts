@@ -59,6 +59,7 @@ export type Element={
 }
 export type Scene={canGoBack?:boolean,menu?:Element[],alert?:{kind:string,title:string,message?:string,elements:Element[]},tree:{type:string,direct?:boolean,parent?:number,axis?:number,sheet?:number,detents?:string[],dismissDisabled?:boolean,column?:string,columnWidth?:number,refreshable?:boolean,refreshID?:number,owner?:number,framework?:string,leading?:string,background?:string,collection?:string,stackPair?:1|2|3,scrollTarget?:ScrollTarget,scrollChild?:number,elements:Element[]}[],colors:string[]}
 export type SceneArgs={paint:Paint,scene:Scene,layout?:Map<object|number,unknown>,images:Record<string,string>,scroll:number,scrolls?:IOSScroll,left?:number,panelWidth?:number,sheetOffset?:number,sheetProgress?:number,alertProgress?:number,dark:boolean,pressed?:string,
+  bundleImage?:(key:string)=>HTMLImageElement|undefined,
   pencil?:import('./ios-pencil').PencilInput,keyboardHeight?:number,revealFocus?:(offset:number)=>void,
   selectionStart?:number|null,selectionEnd?:number|null,
   repaint:()=>void,animate?:()=>void,activate:(id:number)=>void,focus?:(field:Element)=>void,focused?:number,query?:string,

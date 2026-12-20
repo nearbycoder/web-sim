@@ -58,6 +58,11 @@ export function decodeIcon(bytes) {
   return imageInput(bytes,assetRules.decode_png,true)?encode(pixelBuffer()):bytes
 }
 
+export function bundlePNG(bytes,budget) {
+  const kind=imageInput(bytes,assetRules.bundle_png,budget)
+  if(kind)return {pixels:assetRules.width()*assetRules.height(),bytes:kind===2?encode(pixelBuffer()):bytes}
+}
+
 export async function readAssets(catalog,wasm) {
   const result=Object.create(null)
   if(!catalog||!wasm)return result

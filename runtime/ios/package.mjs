@@ -1,7 +1,7 @@
 import {unzipSync} from 'fflate'
 import {parse} from '@plist/parse'
 import {digest} from '../digest.mjs'
-import {decodeIcon,readAssets} from '../assets.mjs'
+import {decodeIcon,readAssets,bundlePNG} from '../assets.mjs'
 import {inspectImage} from './image.mjs'
 import {ipaRules as ipa,ipaValue,stageName} from './resources.mjs'
 
@@ -11,7 +11,7 @@ export const maxArchive=ipa.archive_limit()
 // The ZIP adapter keeps original names for exact duplicate detection.
 // Oil chooses the role and checks inflated sizes before fflate allocates.
 function read(bytes,select) {
-  const names=new Set(),groups={info:[],program:[],catalog:[],icon:[],resource:[]}
+  const names=new Set(),groups={info:[],program:[],catalog:[],icon:[],resource:[],png:[]}
   const files=unzipSync(bytes,{filter:({name,originalSize,size,compression})=>{
     const kind=select(stageName(name),originalSize,size,compression,names.has(name))
     if(!kind)return false
@@ -22,7 +22,7 @@ function read(bytes,select) {
   return {files,...groups}
 }
 
-const reader={read,parse,decodeIcon,inspectImage}
+const reader={read,parse,decodeIcon,inspectImage,bundlePNG}
 
 export async function unpackIPA(bytes,codec,kind='IPA') {
   // Finish both ZIP passes before yielding. Concurrent imports never
