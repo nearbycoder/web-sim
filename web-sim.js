@@ -4,6 +4,7 @@ const nav=one('#nav'), toggle=one('.nav-toggle')
 function menu(open) {
   nav.classList.toggle('open',open)
   toggle.setAttribute('aria-expanded',String(open))
+  if (open) nav.querySelector('a').focus({preventScroll:true})
 }
 toggle.addEventListener('click',()=>menu(!nav.classList.contains('open')))
 document.addEventListener('click',e=>{ if (!toggle.contains(e.target)) menu(false) })
@@ -193,7 +194,12 @@ function run(next) {
   updateLink('app',next)
   return load()
 }
-for (const link of all('[data-try]')) link.onclick=()=>{ run(link.dataset.try) }
+for (const link of all('[data-try]')) link.onclick=e=>{
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+  e.preventDefault()
+  run(link.dataset.try)
+  location.hash='playground'
+}
 for (const button of all('[data-sample]')) button.onclick=()=>{ run(button.dataset.sample) }
 one('nav a[href="#playground"]').addEventListener('click',()=>run(kind))
 trigger.onclick=()=>run(kind)
