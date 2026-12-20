@@ -159,13 +159,16 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
       const started=performance.now()
       let lastPaint=started, frames=sim.frameCount
       const minimum=command==='restart'?500:140
+      // A Compose back transition can keep both destinations in the
+      // accessibility tree for 16 or more paints on a slower device.
+      const limit=command==='back'?1500:650
       do {
         await pause(50)
         check()
         const now=performance.now()
         if(frames!==sim.frameCount){lastPaint=now;frames=sim.frameCount}
         if(now-started>=minimum && now-lastPaint>=100)break
-      } while(performance.now()-started<650)
+      } while(performance.now()-started<limit)
       await waitForChoice()
     }
     check()

@@ -90,6 +90,19 @@ test('Studio lets screen transitions finish while continuously animated apps kee
   assert.ok(busy.time()<=650)
 })
 
+test('Back waits for a moving row to reach its final position before the next tap',async()=>{
+  const h=harness()
+  const label='Bottom row'
+  const bounds=()=>h.time()<800?{y:2164,height:88}:{y:2063,height:189}
+  Object.defineProperty(h.sim,'frameCount',{get:()=>Math.min(16,Math.floor(h.time()/50))})
+  h.sim.inspect=()=>({controls:[{label,...bounds()}],text:[]})
+  const taps=[]
+  h.sim.tap=()=>taps.push(bounds())
+  assert.equal(await h.run('back\nexpect "Bottom row"\ntap "Bottom row"'),'3 steps passed')
+  assert.deepEqual(taps,[{y:2063,height:189}])
+  assert.ok(h.time()<1500,'Stop waiting promptly when frames settle')
+})
+
 // Rehearse the delivered import worker with a real File and a transport
 // that permits only the static iOS codec. No server, upload or app store.
 async function importer(ui) {
