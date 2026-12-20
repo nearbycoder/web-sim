@@ -87,6 +87,26 @@ test('reader targets are resolved after mounting and preserve all 64 bits of a r
   assert.deepEqual(rows[0].scrollTarget, { sequence: 3, anchorX: 0, anchorY: 1 })
 })
 
+test('UUID targets use both words and retain the first duplicate row in document order', t => {
+  const g = fixture(t), r = reader(g), uuid = g.frameworkType('UUID', 0, 16), p = g.alloc(16)
+  const high = 0x8f613fa0bf337f00n
+  const rows = [high, high + 1n, high + 1n].map(suffix => {
+    g.put(p, 0x06132a035ee64d43n, suffix)
+    return r.inline(p, uuid)
+  })
+  r.scroll(p, uuid)
+  g.advance()
+  assert.deepEqual(rows.map(r => r.scrollTarget), [undefined, { sequence: 1 }, undefined])
+  g.put(p, 0x06132a035ee64d42n, high + 1n)
+  r.scroll(p, uuid)
+  g.advance()
+  assert.equal(g.lastScroll.sequence, 1)
+  g.put(p, 0x06132a035ee64d43n, high)
+  r.scroll(p, uuid)
+  g.advance()
+  assert.deepEqual(rows.map(r => r.scrollTarget), [{ sequence: 2 }, undefined, undefined])
+})
+
 test('escaped proxies scope primitive IDs to one reader, ignore invalid anchors and reject replaced owners', t => {
   const g = fixture(t), s = g.frameworkType('SS'), p = g.alloc(16)
   g.put(p, ...g.pair('common'))

@@ -18,6 +18,11 @@ export function viewCall(vm,fn,...args) {
   guest=vm.guest??vm
   context=vm
   try {return fn(...args)}
+  catch(error) {
+    // A throwing body can skip the end-of-settle release in Oil.
+    if((fn===views.rebuild||fn===views.settle)&&guest.adaptivePath)guest.adaptivePath=undefined
+    throw error
+  }
   finally {
     if(refs.length!==mark)refs.length=mark
     guest=previous
@@ -354,9 +359,11 @@ export const views=makeViews({
     const desc=source&&Object.getOwnPropertyDescriptor(source,'value')
     if(desc?.get) {
       guest.noteDarkRead?.()
+      // A color may resolve after viewCall returns, even during heap tracing.
+      const owner=guest
       const a=opacity?guest.double(0):null
       const resolve=()=>{
-        guest.noteDarkRead?.()
+        owner.noteDarkRead?.()
         const base=source.value||'primary'
         return a!==null?base.replace(/,[\d.]+\)$/,','+a+')'):base
       }

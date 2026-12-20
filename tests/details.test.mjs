@@ -193,6 +193,29 @@ test('offline session details load the VM, render a diff, and return to the conv
     assert.ok(pairs.some((p,i)=>p.stackPair===1&&pairs[i+1]?.stackPair===2))
     assert.ok(pairs.some(p=>p.stackPair===3))
     assert.ok(scrollTo('diff.next',4)>0)
+    // The guest moves Details from a sheet into a supplementary column.
+    // It closes the old container one pass before creating the new one.
+    const {binding,array}=guest.navigation
+    const resize=(open,route=true)=>{
+      const display=metrics(byId.get('iphone-duo'),open)
+      Object.assign(guest.options,{display,tablet:display.pad})
+      guest.begin()
+      guest.refresh()
+      guest.collectHeap(true)
+      guest.advance()
+      assert.ok(!guest.adaptivePath)
+      assert.equal(guest.sheets.length,open?0:1)
+      assert.equal(guest.navigation.count,route?1:0)
+      if(!route)return
+      assert.equal(guest.navigation.binding,binding)
+      assert.equal(guest.navigation.array,array)
+      assert.equal(guest.states.get(binding).view,guest.tree.findIndex(p=>p.type==='SessionDetailsView'))
+      assert.equal(pages('DiffLineRow').length,pairs.length)
+    }
+    resize(true)
+    assert.ok(scrollTo('diff.next',5)>0)
+    resize(false)
+    assert.ok(scrollTo('diff.previous',6)>0)
     const split=options()
     assert.equal(split.selected,'Side by side')
     assert.equal(split.wrap,undefined)
@@ -207,6 +230,9 @@ test('offline session details load the VM, render a diff, and return to the conv
     guest.back()
     assert.equal(pages('ChangedFileRow').length,changes.length)
     assert.equal(uses(),1)
+    resize(true,false)
+    resize(false,false)
+    assert.equal(pages('DiffLineRow').length,0)
     tab('Terminal')
     assert.ok(items('ShellView').some(e=>e.kind==='button'))
     const mode=items('TerminalTab').find(e=>e.kind==='picker')

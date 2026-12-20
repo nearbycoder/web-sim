@@ -147,6 +147,71 @@ test('nested callbacks release reference handles on errors before the outer laye
   assert.equal(inner.tree.length,0)
 })
 
+test('an adaptive presentation carries just its live stack binding to the same identified model',t=>{
+  const g=fixture(t)
+  const meta=g.frameworkType('Panel',0,64),root=g.frameworkType('Host',0,8)
+  const wrapper=g.frameworkType('LazyState',0,16),field=g.alloc(4),type=g.frameworkType('Path',0,8)
+  g.put32(wrapper+20,8)
+  g.metadata.set('[LazyState]y[Path]G',wrapper)
+  g.put32(meta+48,8)
+  g.put32(meta+52,24)
+  const nominal=g.typeName.bind(g)
+  g.typeName=p=>p===field?{key:'[LazyState]y[Path]G'}:nominal(p)
+  g.fields=()=>[{type:field},{type:field}]
+  const state=(value,view)=>{
+    const id=g.alloc(8),address=g.alloc(8)
+    g.put(address,value)
+    g.states.set(id,{id,value:address,view,type})
+    return id
+  }
+  g.render=()=>{}
+  for(const mode of ['match','model','key','display','dismissed','empty','changed','duplicate','expired','error']){
+    const model=g.alloc(8),array=g.alloc(32),binding=state(array,1),value=g.alloc(64)
+    const display={width:390}
+    g.options.display=mode==='display'?display:{width:940}
+    g.put(value,model,0,binding,0,state(0,1))
+    const panel={meta,value,display,type:{offsets:48}}
+    g.views=[{meta:root,pendingEnd:1},panel]
+    if(mode==='duplicate')g.views.push({...panel})
+    g.sheets=[{start:1,owner:0,dismissed:mode==='dismissed'}]
+    g.navigation={array,binding,count:mode==='empty'?0:1}
+    if(mode==='error'){
+      g.render=()=>{throw Error('interrupted redraw')}
+      assert.throws(()=>g.refresh(),/interrupted redraw/)
+      g.render=()=>{}
+    }else g.refresh()
+    if(mode==='changed')g.put(g.states.get(binding).value,g.alloc(32))
+    if(mode==='expired')g.advance()
+    const nextModel=mode==='model'?g.alloc(8):model
+    const next={meta,type:panel.type,value:g.alloc(64),column:'supplementary',
+      navigationKey:mode==='key'?g.alloc(8):nextModel}
+    const fresh=state(0,2),local=state(0,2)
+    g.put(next.value,nextModel,0,fresh,0,local)
+    g.sheets=[]
+    g.activeView=2
+    g.redrawing={levels:[new Map()]}
+    g.inject(next)
+    assert.equal(g.ptr(next.value+16),mode==='match'?binding:fresh,mode)
+    assert.equal(g.ptr(next.value+32),local,mode)
+    assert.equal(g.states.get(binding).view,mode==='match'?2:1,mode)
+    g.redrawing=undefined
+    g.advance()
+    assert.ok(!g.adaptivePath)
+  }
+})
+
+test('a deferred platform color resolves on its own guest outside the active view callback',t=>{
+  const g=fixture(t),source=g.color('red')
+  let dark=false
+  Object.defineProperty(g.objects.get(source),'value',{get:()=>dark?'white':'black'})
+  const color=Number(g.call(g.symbol('_$s7SwiftUI5ColorVyACSo7UIColorCcfC'),{0:source})[0])
+  g.tree=[{elements:[{color}]}]
+  assert.equal(g.property(color),'black')
+  dark=true
+  g.collectHeap(true)
+  assert.equal(g.property(color),'white')
+})
+
 test('a copied wide LazyState finds its owner using the reflected slot after the payload',t=>{
   const guest=fixture(t)
   const setter=guest.symbol('_$s7SwiftUI9LazyStateV12wrappedValuexvs')
