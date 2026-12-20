@@ -1820,6 +1820,7 @@ export class SwiftUI extends Sheets {
     const ref = selfAddr ? this.ptr(selfAddr) : 0
     const objVal = ref ? this.objects.get(ref)?.value : null
     const directNode = objVal && typeof objVal === 'object' && 'kind' in objVal ? objVal : null
+    const viewsBefore = this.views.length
     if (!directNode && selfMeta && selfAddr && this.typesByAddress.has(selfMeta)) {
       this.captureView(selfMeta, selfAddr)
     }
@@ -1835,7 +1836,625 @@ export class SwiftUI extends Sheets {
       })
       this.element('quicklook', { text, value: urlOrPath, system, action: actionId })
     }
-    if (this.x(8) && selfAddr) this.copy(this.x(8), selfAddr, 8)
+    if (this.x(8)) {
+      if (this.views.length > viewsBefore) this.put(this.x(8), 0)
+      else if (selfAddr) this.copy(this.x(8), selfAddr, 8)
+    }
+  }
+
+  #passthroughSelfView(selfMeta) {
+    const selfAddr = this.x(20)
+    const ref = selfAddr ? this.ptr(selfAddr) : 0
+    const objVal = ref ? this.objects.get(ref)?.value : null
+    const directNode = objVal && typeof objVal === 'object' && 'kind' in objVal ? objVal : null
+    const viewsBefore = this.views.length
+    if (!directNode && selfMeta && selfAddr && this.typesByAddress.has(selfMeta)) {
+      this.captureView(selfMeta, selfAddr)
+    }
+    if (this.x(8)) {
+      if (this.views.length > viewsBefore) this.put(this.x(8), 0)
+      else if (selfAddr) this.copy(this.x(8), selfAddr, 8)
+    }
+    return this.views.length > viewsBefore
+  }
+
+  fileExporterOp(name) {
+    const binding = this.x(1)
+    if (binding && this.states.has(binding)) this.noteStateRead(binding)
+    const selfMeta = this.param(9)
+    this.#passthroughSelfView(selfMeta)
+  }
+
+  linkTextOp(name) {
+    const isStringProto = name.includes('SyRd__')
+    let text = '', urlArg = 0
+    if (isStringProto) {
+      text = this.readStringProto(this.x(0), this.x(2))
+      urlArg = this.x(1)
+    } else {
+      text = this.str(0)
+      urlArg = this.x(4)
+    }
+    const urlRef = urlArg ? (this.objects.has(urlArg) ? urlArg : this.ptr(urlArg)) : 0
+    const urlObj = urlRef ? this.objects.get(urlRef)?.value : null
+    const url = typeof urlObj === 'string' ? urlObj : (typeof urlObj?.url === 'string' ? urlObj.url : '')
+    const actionId = this.nextActionId()
+    this.actions.set(actionId, { url })
+    const ref = this.element('button', { role: 'link', text, url, action: actionId })
+    if (this.x(8)) this.put(this.x(8), ref)
+  }
+
+  stackInitOp(name) {
+    const isZStack = name.includes('6ZStackV')
+    const fn = isZStack ? this.x(2) : this.x(3)
+    const ctx = isZStack ? this.x(3) : this.x(4)
+    const meta = isZStack ? this.x(4) : this.x(5)
+    const out = this.resultBuffer()
+    const viewsBefore = this.views.length
+    if (fn) this.call(fn, { 8: out, 20: ctx || 0, 21: 0 })
+    if (meta && this.views.length === viewsBefore) this.captureView(meta, out)
+    if (this.x(8)) {
+      if (this.views.length > viewsBefore) this.put(this.x(8), 0)
+      else this.put(this.x(8), this.ptr(out))
+    }
+  }
+
+  tupleViewInitOp() {
+    const src = this.x(0), meta = this.x(1), out = this.x(8)
+    const size = meta && this.typesByAddress.has(meta) ? this.sizeOf(meta) : 0
+    if (out && src && size > 0 && size <= 65536) this.copy(out, src, size)
+    if (!meta || !src) return
+    const kind = Number(this.word(meta))
+    if (kind === 0x301) {
+      const count = Number(this.word(meta + 8))
+      if (count > 0 && count <= 64) {
+        for (let i = 0; i < count; i++) {
+          const elemMeta = this.ptr(meta + 24 + i * 16)
+          const elemOff = Number(this.word(meta + 32 + i * 16))
+          if (elemMeta) this.captureView(elemMeta, src + elemOff)
+        }
+      }
+    } else if (this.typesByAddress.has(meta)) {
+      this.captureView(meta, src)
+    }
+  }
+
+  conditionalContentInitOp() {
+    const src = this.x(0), trueMeta = this.x(1), falseMeta = this.x(2), out = this.x(8)
+    if (!out || !src) return
+    const s1 = trueMeta && this.typesByAddress.has(trueMeta) ? this.sizeOf(trueMeta) : 8
+    const s2 = falseMeta && this.typesByAddress.has(falseMeta) ? this.sizeOf(falseMeta) : 8
+    const width = Math.min(512, Math.max(8, s1, s2) + 1)
+    this.copy(out, src, width)
+  }
+
+  sectionInitOp(name) {
+    const out = this.x(8)
+    const buf = this.resultBuffer()
+    const inMenu = this.page?.type === 'Menu'
+    const markRole = (ref, meta, ptr, role) => {
+      const node = ref ? this.objects.get(ref)?.value : null
+      if (node && typeof node === 'object' && 'kind' in node) {
+        if (!node.role) node.role = role
+      } else if (meta && ptr && this.typesByAddress.has(meta)) {
+        this.captureView(meta, ptr)
+      }
+    }
+    const buildContent = (fn, ctx, meta) => {
+      const before = this.views.length
+      if (fn) this.call(fn, { 8: buf, 20: ctx || 0, 21: 0 })
+      if (meta && this.views.length === before) this.captureView(meta, buf)
+      return this.views.length > before
+    }
+    let captured = false
+    if (name.includes('6header6footer7content')) {
+      markRole(this.ptr(this.x(0)), this.x(4), this.x(0), 'heading')
+      captured = buildContent(this.x(2), this.x(3), this.x(5))
+      markRole(this.ptr(this.x(1)), this.x(6), this.x(1), 'note')
+    } else if (name.includes('6header7content')) {
+      markRole(this.ptr(this.x(0)), this.x(3), this.x(0), 'heading')
+      captured = buildContent(this.x(1), this.x(2), this.x(4))
+    } else if (name.includes('6footer7content')) {
+      captured = buildContent(this.x(1), this.x(2), this.x(3))
+      markRole(this.ptr(this.x(0)), this.x(4), this.x(0), 'note')
+    } else if (name.includes('7content6header6footer')) {
+      const hdrEls = this.evalTempElements(this.x(2), this.x(3))
+      for (const el of hdrEls) { if (!el.role) el.role = 'heading'; this.page?.elements?.push(el) }
+      captured = buildContent(this.x(0), this.x(1), this.x(6))
+      const ftrEls = this.evalTempElements(this.x(4), this.x(5))
+      for (const el of ftrEls) { if (!el.role) el.role = 'note'; this.page?.elements?.push(el) }
+    } else if (name.includes('7content6header')) {
+      const hdrEls = this.evalTempElements(this.x(2), this.x(3))
+      for (const el of hdrEls) { if (!el.role) el.role = 'heading'; this.page?.elements?.push(el) }
+      captured = buildContent(this.x(0), this.x(1), this.x(5))
+    } else if (name.includes('7content6footer')) {
+      captured = buildContent(this.x(0), this.x(1), this.x(4))
+      const ftrEls = this.evalTempElements(this.x(2), this.x(3))
+      for (const el of ftrEls) { if (!el.role) el.role = 'note'; this.page?.elements?.push(el) }
+    } else if (name.includes('_7content') && name.includes('LocalizedStringKey')) {
+      const title = this.str(0)
+      if (title) this.element('text', { text: title, role: 'heading' })
+      captured = buildContent(this.x(4), this.x(5), this.x(6))
+    } else if (name.includes('_7content') && name.includes('SyRd__')) {
+      const title = this.readStringProto(this.x(0), this.x(4))
+      if (title) this.element('text', { text: title, role: 'heading' })
+      captured = buildContent(this.x(1), this.x(2), this.x(3))
+    } else {
+      // Section(content:)
+      captured = buildContent(this.x(0), this.x(1), this.x(2))
+    }
+    if (inMenu && this.page?.elements?.length) {
+      const last = this.page.elements.at(-1)
+      if (last && last.kind !== 'divider') this.element('divider', {})
+    }
+    if (out) this.put(out, captured ? 0 : this.ptr(buf))
+  }
+
+  listSelectionOp(name) {
+    if (this.page) this.page.collection = 'list'
+    const isSet = name.includes('VyShyxGGSg')
+    const fn = isSet ? this.x(3) : this.x(1)
+    const ctx = isSet ? this.x(4) : this.x(2)
+    const contentMeta = isSet ? this.x(6) : this.x(4)
+    const buf = this.resultBuffer()
+    const before = this.views.length
+    if (fn) this.call(fn, { 8: buf, 20: ctx || 0, 21: 0 })
+    if (contentMeta && this.views.length === before) this.captureView(contentMeta, buf)
+    if (this.x(8)) this.put(this.x(8), this.views.length > before ? 0 : this.ptr(buf))
+  }
+
+  splitViewInitOp(name) {
+    const hasVis = name.includes('16columnVisibility')
+    const hasMiddle = name.includes('7content6detail')
+    if (hasVis) {
+      const visPtr = this.x(0)
+      const binding = visPtr ? this.ptr(visPtr + 8) : 0
+      if (binding && this.states.has(binding)) this.noteStateRead(binding)
+    }
+    let c = hasVis ? 1 : 0
+    const sideFn = this.param(c++), sideCtx = this.param(c++)
+    const midFn = hasMiddle ? this.param(c++) : 0
+    const midCtx = hasMiddle ? this.param(c++) : 0
+    const detFn = this.param(c++), detCtx = this.param(c++)
+    const sideMeta = this.param(c++)
+    const midMeta = hasMiddle ? this.param(c++) : 0
+    const detMeta = this.param(c++)
+
+    const display = this.options.display || {}
+    const logicalW = display.width || (this.options.tablet ? 768 : 393)
+    const isWide = !!this.options.tablet || logicalW >= 600
+    const runCol = (fn, ctx, meta, column, width) => {
+      if (!fn) return
+      const buf = this.resultBuffer()
+      const start = this.views.length
+      this.call(fn, { 8: buf, 20: ctx || 0, 21: 0 })
+      if (meta && this.views.length === start) this.captureView(meta, buf)
+      for (let i = start; i < this.views.length; i++) {
+        if (!this.views[i].column) this.views[i].column = column
+        if (width !== undefined && this.views[i].columnWidth === undefined) this.views[i].columnWidth = width
+      }
+    }
+    if (isWide) {
+      if (hasMiddle) {
+        const sideW = Math.round(Math.min(240, Math.max(190, logicalW * 0.27)))
+        const midW = Math.round(Math.min(280, Math.max(220, logicalW * 0.34)))
+        const detW = Math.max(220, Math.round(logicalW - sideW - midW))
+        runCol(sideFn, sideCtx, sideMeta, 'sidebar', sideW)
+        runCol(midFn, midCtx, midMeta, 'detail', midW)
+        runCol(detFn, detCtx, detMeta, 'supplementary', detW)
+      } else {
+        const sideW = Math.round(Math.min(300, Math.max(240, logicalW * 0.36)))
+        runCol(sideFn, sideCtx, sideMeta, 'sidebar', sideW)
+        runCol(detFn, detCtx, detMeta, 'detail')
+      }
+    } else {
+      runCol(sideFn, sideCtx, sideMeta, 'sidebar')
+      if (hasMiddle) runCol(midFn, midCtx, midMeta, 'content', 0)
+      runCol(detFn, detCtx, detMeta, 'detail', 0)
+    }
+    if (this.x(8)) this.put(this.x(8), 0)
+  }
+
+  navLinkTextOp() {
+    const text = this.str(0)
+    const destPtr = this.x(4), destMeta = this.x(5)
+    const size = destMeta && this.typesByAddress.has(destMeta) ? this.sizeOf(destMeta) : 8
+    const copy = this.alloc(Math.max(16, size))
+    if (destPtr && size > 0) this.copy(copy, destPtr, size)
+    const actionId = this.nextActionId()
+    this.actions.set(actionId, { direct: destMeta, value: copy })
+    const ref = this.element('link', { text, action: actionId })
+    if (this.x(8)) this.put(this.x(8), ref)
+  }
+
+  labelBuilderOp() {
+    const titleEls = this.evalTempElements(this.x(0), this.x(1))
+    const iconEls = this.evalTempElements(this.x(2), this.x(3))
+    const text = titleEls.map(e => e.text).filter(Boolean).join(' ')
+    const system = iconEls.find(e => e.system)?.system || ''
+    const props = {}
+    if (text) props.text = text
+    if (system) props.system = system
+    const ref = this.element('label', props)
+    if (this.x(8)) this.put(this.x(8), ref)
+  }
+
+  labeledContentStrOp() {
+    const termText = this.readStringProto(this.x(0), this.x(2))
+    const valText = this.readStringProto(this.x(1), this.x(3))
+    const tRef = this.element('text', { text: termText, role: 'term' })
+    const vRef = this.element('text', { text: valText, role: 'value' })
+    if (this.x(8)) this.put(this.x(8), tRef, vRef)
+  }
+
+  menuExtOp(name) {
+    const out = this.x(8)
+    const actionId = this.nextActionId()
+    if (name.includes('13primaryAction')) {
+      const contentFn = this.x(0), contentCtx = this.savedContext(this.x(1))
+      const labelFn = this.x(2), labelCtx = this.x(3)
+      const labelMeta = this.x(6), contentMeta = this.x(7)
+      this.actions.set(actionId, {
+        menu: true,
+        action: contentFn,
+        context: contentCtx,
+        content: contentMeta,
+        owner: this.activeView ?? 0,
+      })
+      const children = this.evalTempElements(labelFn, labelCtx)
+      const ref = this.element('button', { action: actionId, children })
+      if (out) this.put(out, ref, contentFn, contentCtx)
+    } else {
+      // Menu(_ titleKey: LocalizedStringKey, @ViewBuilder content:)
+      const text = this.str(0)
+      const contentFn = this.x(4), contentCtx = this.savedContext(this.x(5)), contentMeta = this.x(6)
+      this.actions.set(actionId, {
+        menu: true,
+        action: contentFn,
+        context: contentCtx,
+        content: contentMeta,
+        owner: this.activeView ?? 0,
+      })
+      const ref = this.element('button', { text, action: actionId })
+      if (out) this.put(out, ref, contentFn, contentCtx)
+    }
+  }
+
+  outlineGroupOp() {
+    const dataPtr = this.x(0), childrenKeyPath = this.x(1)
+    const fn = this.x(2), ctx = this.x(3), dataMeta = this.x(4), leafMeta = this.x(5)
+    const buf = this.resultBuffer()
+    const elemType = (() => {
+      const ref = dataMeta ? this.typeAt(dataMeta)?.typeref : null
+      const key = ref?.key || ''
+      if (key.startsWith('Say') && key.endsWith('G')) {
+        const inner = key.slice(3, -1)
+        const hit = this.metadata.get(inner)
+        if (hit) return hit
+      }
+      const desc = ref?.parts?.[0]?.ref
+      if (desc && this.descriptors.has(desc)) return this.resolveType(this.descriptors.get(desc))
+      return 0
+    })()
+    const stride = elemType ? (this.ptr(this.ptr(elemType - 8) + 72) || this.sizeOf(elemType)) : 0
+    let emitted = 0
+    const walkArray = (arrHandle, depth) => {
+      if (!arrHandle || depth > 8 || emitted >= 256) return
+      const count = Number(this.word(arrHandle + 16))
+      if (count <= 0 || count > 256 || !stride) return
+      for (let i = 0; i < count && emitted < 256; i++) {
+        emitted++
+        const itemPtr = arrHandle + 32 + i * stride
+        const before = this.views.length
+        if (fn) this.call(fn, { 0: itemPtr, 8: buf, 20: ctx || 0, 21: 0 })
+        if (leafMeta && this.views.length === before) this.captureView(leafMeta, buf)
+        if (childrenKeyPath && this.symbols.has('_swift_getAtKeyPath')) {
+          const optOut = this.alloc(16)
+          try {
+            this.call(this.symbol('_swift_getAtKeyPath'), { 0: itemPtr, 1: childrenKeyPath, 8: optOut, 21: 0 })
+            const childArr = this.ptr(optOut)
+            if (childArr && childArr > 0x1000 && this.allocations.has(childArr)) {
+              walkArray(childArr, depth + 1)
+            }
+          } catch {}
+        }
+      }
+    }
+    if (dataPtr) walkArray(this.ptr(dataPtr), 0)
+    if (this.x(8)) this.put(this.x(8), 0)
+  }
+
+  timelineViewOp(name) {
+    if (name.includes('PeriodicTimelineSchedule')) {
+      if (this.x(8)) {
+        this.writeFloatAt(this.x(8), this.double(0), 8)
+        this.writeFloatAt(this.x(8) + 8, this.double(1), 8)
+      }
+      return
+    }
+    const fn = this.x(1), ctx = this.x(2), contentMeta = this.x(4)
+    const tlCtx = this.alloc(24)
+    const swiftEpochSecs = (Date.now() - 978307200000) / 1000
+    this.writeFloatAt(tlCtx, swiftEpochSecs, 8)
+    this.put(tlCtx + 8, 0) // cadence = .live
+    const buf = this.resultBuffer()
+    const before = this.views.length
+    if (fn) this.call(fn, { 0: tlCtx, 8: buf, 20: ctx || 0, 21: 0 })
+    if (contentMeta && this.views.length === before) this.captureView(contentMeta, buf)
+    if (this.x(8)) this.put(this.x(8), this.views.length > before ? 0 : this.ptr(buf))
+  }
+
+  pasteButtonOp() {
+    const actionId = this.nextActionId()
+    const onPasteFn = this.x(1), onPasteCtx = this.savedContext(this.x(2))
+    this.actions.set(actionId, { custom: true, paste: true, action: onPasteFn, context: onPasteCtx })
+    const ref = this.element('button', { text: 'Paste', system: 'doc.on.clipboard', action: actionId })
+    if (this.x(8)) this.put(this.x(8), ref)
+  }
+
+  inspectorOp() {
+    const binding = this.x(1)
+    let shown = (this.x(2) & 1) !== 0
+    if (binding && this.states.has(binding)) {
+      this.noteStateRead(binding)
+      shown = this.byte(this.states.get(binding).value) !== 0
+    }
+    const contentFn = this.x(3), contentCtx = this.x(4)
+    const selfMeta = this.x(5), contentMeta = this.x(6)
+    this.#passthroughSelfView(selfMeta)
+    if (shown && contentFn) {
+      const buf = this.resultBuffer()
+      const before = this.views.length
+      this.call(contentFn, { 8: buf, 20: contentCtx || 0, 21: 0 })
+      if (contentMeta && this.views.length === before) this.captureView(contentMeta, buf)
+    }
+  }
+
+  pathLayoutOp(name) {
+    if (name.startsWith('_$s7SwiftUI4PathV')) {
+      if (name.endsWith('ACycfC')) {
+        const ref = this.object('Path', { ops: [] })
+        if (this.x(8)) this.put(this.x(8), ref)
+        this.ret(ref)
+        return
+      }
+      const pRef = this.x(20) ? this.ptr(this.x(20)) : 0
+      const ops = this.objects.get(pRef)?.value?.ops
+      if (ops) {
+        if (name.includes('4move2to')) ops.push({ op: 'move', x: this.double(0), y: this.double(1) })
+        else if (name.includes('6addArc')) ops.push({ op: 'arc', cx: this.double(0), cy: this.double(1), r: this.double(2) })
+        else if (name.includes('12closeSubpath')) ops.push({ op: 'close' })
+      }
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI13LayoutSubviewV')) {
+      if (name.includes('12sizeThatFits')) {
+        this.double(0, 44); this.double(1, 44)
+      }
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI14LayoutSubviewsV')) {
+      const ref = this.object('LayoutSubview', { index: this.x(0) })
+      if (this.x(8)) this.put(this.x(8), ref)
+      this.ret(ref)
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI14ViewDimensionsV')) {
+      this.double(0, 0)
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI24ButtonStyleConfigurationV')) {
+      if (name.includes('9isPressed')) { this.ret(0); return }
+      const selfAddr = this.x(20)
+      const val = selfAddr ? this.ptr(selfAddr) : 0
+      if (this.x(8)) this.put(this.x(8), val)
+      this.ret(val)
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI8EditModeO9isEditing')) {
+      const tag = this.x(20) ? this.byte(this.x(20)) : 1
+      this.ret(tag === 0 ? 1 : 0)
+      return
+    }
+    if (name.startsWith('_$sSM7SwiftUIE4move')) {
+      // MutableCollection.move(fromOffsets: IndexSet, toOffset: Int)
+      const selfPtr = this.x(20), indexSet = this.x(0), toOffset = Number(BigInt.asIntN(64, this.reg(1))), meta = this.x(2)
+      const arr = selfPtr ? this.ptr(selfPtr) : 0
+      if (!arr || !this.allocations.has(arr)) return
+      const count = Number(this.word(arr + 16))
+      if (count <= 1 || count > 4096) return
+      const ref = meta ? this.typeAt(meta)?.typeref : null
+      const key = ref?.key || ''
+      let elemMeta = 0
+      if (key.startsWith('Say') && key.endsWith('G')) elemMeta = this.metadata.get(key.slice(3, -1)) || 0
+      if (!elemMeta && ref?.parts?.[0]?.ref && this.descriptors.has(ref.parts[0].ref)) {
+        elemMeta = this.resolveType(this.descriptors.get(ref.parts[0].ref))
+      }
+      const stride = elemMeta ? (this.ptr(this.ptr(elemMeta - 8) + 72) || this.sizeOf(elemMeta)) : 8
+      if (!stride || stride > 4096) return
+      const idxObj = this.objects.get(indexSet)?.value
+      const indices = idxObj instanceof Set ? [...idxObj].filter(i => i >= 0 && i < count).sort((a, b) => a - b)
+        : Array.isArray(idxObj) ? idxObj.filter(i => i >= 0 && i < count).sort((a, b) => a - b) : []
+      if (!indices.length) return
+      const moving = new Set(indices)
+      const kept = [], moved = []
+      let target = Math.max(0, Math.min(count, toOffset))
+      for (const idx of indices) if (idx < target) target--
+      for (let i = 0; i < count; i++) {
+        const chunk = this.read(arr + 32 + i * stride, stride)
+        if (moving.has(i)) moved.push(chunk)
+        else kept.push(chunk)
+      }
+      const reordered = [...kept.slice(0, target), ...moved, ...kept.slice(target)]
+      for (let i = 0; i < reordered.length; i++) this.write(arr + 32 + i * stride, reordered[i])
+    }
+  }
+
+  commandsFocusOp(name) {
+    const out = this.x(8)
+    const validOut = out >= 0x100000
+    if (name.startsWith('_$s7SwiftUI21CommandGroupPlacementV')) {
+      this.ret(0)
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI12FocusedValueV')) {
+      if (name.includes('7content')) {
+        if (validOut) { this.put(out, 0, 0); this.put8(out, 1) }
+      } else if (validOut) {
+        this.put(out, this.x(0), 0)
+      }
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI13FocusedValuesV')) {
+      if (name.endsWith('ig') && validOut) {
+        const meta = this.x(0)
+        const sz = meta && this.typesByAddress.has(meta) ? this.sizeOf(meta) : 8
+        this.zeroBytes(out, sz)
+        this.put8(out + sz, 1) // .none
+      }
+      return
+    }
+    // CommandMenu / CommandGroup / TupleCommandContent
+    if (validOut) this.put(out, 0, 0)
+    this.ret(0)
+  }
+
+  keyframeModOp(name) {
+    if (name.startsWith('_$s7SwiftUI4ViewPAAE16keyframeAnimator')) {
+      this.#passthroughSelfView(this.x(6))
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI4ViewPAAE17searchSuggestions')) {
+      this.#passthroughSelfView(this.x(2))
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI4ViewPAAE015navigationSplitC11ColumnWidth') ||
+        name.startsWith('_$s7SwiftUI4ViewPAAE20inspectorColumnWidth')) {
+      this.#passthroughSelfView(this.x(4))
+      return
+    }
+    if (this.x(8) >= 0x100000) this.put(this.x(8), 0, 0)
+    this.ret(0)
+  }
+
+  extValueOp(name) {
+    if (name.startsWith('_$s7SwiftUI5ColorV_5white7opacity')) {
+      const w = Math.max(0, Math.min(1, this.double(0)))
+      const a = Math.max(0, Math.min(1, this.double(1)))
+      const c = Math.round(w * 255)
+      this.ret(this.color(`rgba(${c},${c},${c},${a})`))
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI4TextV10fontWeight')) {
+      // Optional<Font.Weight> is 2 words (x0, x1); self: Text is 4 words (x2..x5)
+      this.ret(this.reg(2), this.reg(3), this.reg(4), this.reg(5))
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI7BindingV9animation')) {
+      const selfAddr = this.x(20), meta = this.x(1), out = this.x(8)
+      const valSize = meta && this.typesByAddress.has(meta) ? this.sizeOf(meta) : 16
+      const width = 16 + Math.max(16, valSize)
+      if (out && selfAddr) this.copy(out, selfAddr, width)
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI18ListSectionSpacingV6custom')) {
+      if (this.x(8)) this.writeFloatAt(this.x(8), this.double(0), 8)
+      this.ret(this.reg(0))
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI16ProposedViewSizeV11unspecified')) {
+      if (this.x(8)) {
+        this.zeroBytes(this.x(8), 32)
+        this.put8(this.x(8) + 8, 1)
+        this.put8(this.x(8) + 24, 1)
+      }
+      this.ret(0, 1, 0, 1)
+      return
+    }
+    if (name.startsWith('_$s7SwiftUI13KeyEquivalentV6delete')) {
+      if (this.x(8)) this.put(this.x(8), ...this.pair('\x7f'))
+      return
+    }
+  }
+
+  envPropOp(name) {
+    const out = this.x(8)
+    const reading = this.readingEnvironment
+    if (name.includes('9isEnabledSbvg')) {
+      if (reading) reading.id = 'isEnabled'
+      this.ret(1)
+      return
+    }
+    if (name.includes('19horizontalSizeClass')) {
+      if (reading) reading.id = 'horizontalSizeClass'
+      const width = this.options?.display?.width ?? 393
+      const regular = width >= 600 ? 1 : 0
+      if (out) { this.put8(out, regular); this.put8(out + 1, 0) }
+      this.ret(regular)
+      return
+    }
+    if (name.includes('11undoManager')) {
+      this.ret(0)
+      return
+    }
+    if (name.includes('9lineLimitSiSgvg')) {
+      this.ret(0, 1) // Optional<Int>.none
+      return
+    }
+    if (name.includes('15textContentTypeSSSgvg')) {
+      this.ret(0, 0) // Optional<String>.none
+      return
+    }
+    if (name.includes('10imageScale') || name.includes('11controlSize')) {
+      if (out) this.put8(out, 1) // .medium / .regular
+      this.ret(1)
+      return
+    }
+    if (name.includes('22multilineTextAlignment')) {
+      if (out) this.put8(out, 0) // .leading
+      this.ret(0)
+      return
+    }
+    if (name.includes('8editMode')) {
+      if (out) { this.zeroBytes(out, 32); this.put8(out + 32, 1) } // nil Binding<EditMode>?
+      this.ret(0)
+      return
+    }
+    // font / tint / tintColor / contentTransition / listSectionSpacing / symbolRenderingMode -> nil/default
+    if (out) this.zeroBytes(out, 16)
+    this.ret(0, 0)
+  }
+
+  witnessDefaultOp(name) {
+    if (name.includes('11coordinator11CoordinatorQzvg')) {
+      const selfAddr = this.x(20), out = this.x(8)
+      if (out && selfAddr) this.copy(out, selfAddr, 8)
+      this.ret(selfAddr ? this.ptr(selfAddr) : 0)
+      return
+    }
+    if (name.includes('20writableContentTypes')) {
+      this.ret(this.emptyArray())
+      return
+    }
+    if (name.includes('29FileDocumentReadConfigurationV4file')) {
+      this.ret(this.x(20) ? this.ptr(this.x(20)) : 0)
+      return
+    }
+    if (name.includes('12sizeThatFits')) {
+      this.double(0, 44); this.double(1, 44)
+      if (this.x(8)) { this.writeFloatAt(this.x(8), 44, 8); this.writeFloatAt(this.x(8) + 8, 44, 8) }
+      return
+    }
+    if (name.includes('14_viewListCount')) {
+      this.ret(1, 0) // Optional<Int>.some(1)
+      return
+    }
+    if (name.includes('17explicitAlignment')) {
+      this.ret(0, 1) // Optional<CGFloat>.none
+      return
+    }
+    if (this.x(8) >= 0x100000) this.put(this.x(8), 0, 0)
+    this.ret(0, 0)
   }
 
   uiControl(op, name) {
@@ -1862,6 +2481,26 @@ export class SwiftUI extends Sheets {
       case 19: return this.namespaceOp(name)
       case 20: return this.quickLookPreviewOp(name)
       case 21: return this.buttonStyleOp()
+      case 22: return this.fileExporterOp(name)
+      case 23: return this.linkTextOp(name)
+      case 24: return this.stackInitOp(name)
+      case 25: return this.tupleViewInitOp()
+      case 26: return this.conditionalContentInitOp()
+      case 27: return this.sectionInitOp(name)
+      case 28: return this.listSelectionOp(name)
+      case 29: return this.splitViewInitOp(name)
+      case 30: return this.navLinkTextOp()
+      case 31: return this.labelBuilderOp()
+      case 32: return this.labeledContentStrOp()
+      case 33: return this.menuExtOp(name)
+      case 34: return this.outlineGroupOp()
+      case 35: return this.timelineViewOp(name)
+      case 36: return this.pasteButtonOp()
+      case 37: return this.inspectorOp()
+      case 38: return this.pathLayoutOp(name)
+      case 39: return this.commandsFocusOp(name)
+      case 40: return this.keyframeModOp(name)
+      case 41: return this.extValueOp(name)
     }
   }
 
@@ -2222,6 +2861,8 @@ export class SwiftUI extends Sheets {
       case 92: return this.navPathRemoveLast()
       case 93: return this.ret(this.frameworkType('NavigationPath', 0, 8), 0)
       case 95: return this.popoverOp(name)
+      case 101: return this.envPropOp(name)
+      case 102: return this.witnessDefaultOp(name)
     }
   }
 
@@ -2342,7 +2983,7 @@ export class SwiftUI extends Sheets {
   }
   dispatchModernFramework(name) {
     if (name.startsWith('_$s16FoundationModels')) return this.#dispatchFoundationModels(name)
-    if (name.startsWith('_$s10AppIntents')) return this.#dispatchAppIntents(name)
+    if (name.startsWith('_$s10AppIntents') || name.includes('10AppIntents')) return this.#dispatchAppIntents(name)
     if (name.startsWith('_$s6Speech') || name.startsWith('_$sSo18SFSpeechRecognizerC')) return this.#dispatchSpeechSwift(name)
     if (name.startsWith('_$s8EventKit') || name.startsWith('_$sSo12EKEventStoreC')) return this.#dispatchEventKitSwift(name)
     if (name.startsWith('_$s9QuickLook')) return this.#dispatchQuickLookSwift(name)
@@ -2457,7 +3098,7 @@ export class SwiftUI extends Sheets {
       this.ret(this._appDependencyManager)
       return true
     }
-    if (name.includes('14openAppWhenRun')) {
+    if (name.includes('14openAppWhenRun') || name.includes('04openA7WhenRun')) {
       this.ret(0)
       return true
     }
@@ -2465,25 +3106,64 @@ export class SwiftUI extends Sheets {
       this.ret(1)
       return true
     }
-    if (name.includes('11AppShortcutV') && (name.endsWith('cfC') || name.endsWith('ufC'))) {
+    if (name.includes('20persistentIdentifierSSvgZ')) {
+      this.ret(...this.pair(''))
+      return true
+    }
+    if ((name.includes('15IntentParameterC') || name.includes('14EntityPropertyC'))) {
+      if (name.endsWith('cfC') || name.endsWith('ufC')) {
+        const ref = this.object('IntentParameter', { storage: this.alloc(64) })
+        this.reg(21, 0n)
+        this.ret(ref)
+        return true
+      }
+      if (name.includes('14projectedValue')) {
+        this.ret(this.x(20))
+        return true
+      }
+      if (name.includes('12wrappedValuexvg')) {
+        const rec = this.objects.get(this.x(20))?.value
+        const meta = this.x(0), out = this.x(8)
+        const sz = meta && this.typesByAddress.has(meta) ? Math.min(64, this.sizeOf(meta)) : 16
+        if (out) {
+          if (rec?.storage) this.copy(out, rec.storage, sz)
+          else this.zeroBytes(out, sz)
+        }
+        return true
+      }
+      if (name.includes('12wrappedValuexvs')) {
+        const rec = this.objects.get(this.x(20))?.value
+        const meta = this.x(1)
+        const sz = meta && this.typesByAddress.has(meta) ? Math.min(64, this.sizeOf(meta)) : 16
+        if (rec?.storage && this.x(0)) this.copy(rec.storage, this.x(0), sz)
+        return true
+      }
+    }
+    if (name.includes('10buildBlockySay') || name.includes('15buildExpressionySay')) {
+      this.reg(21, 0n)
+      this.ret(this.emptyArray())
+      return true
+    }
+    if ((name.includes('11AppShortcutV') || name.includes('0A8ShortcutV')) && (name.endsWith('cfC') || name.endsWith('ufC'))) {
       this._appIntents.push({ kind: 'AppShortcut' })
-      if (this.x(8)) this.put(this.x(8), 0, 0)
+      if (this.x(8) >= 0x100000) this.put(this.x(8), 0, 0)
       this.reg(21, 0n)
       this.ret(0)
       return true
     }
-    if (name.includes('6result') && name.includes('AppIntent')) {
-      if (this.x(8)) this.put(this.x(8), 0, 0)
+    if (name.includes('6result') && (name.includes('AppIntent') || name.includes('12IntentResultP'))) {
+      if (this.x(8) >= 0x100000) this.put(this.x(8), 0, 0)
       this.reg(21, 0n)
       this.ret(0)
       return true
     }
     if (name.endsWith('cfC') || name.endsWith('ufC')) {
-      if (name.includes('V') && this.x(8)) this.put(this.x(8), 0)
+      if (this.x(8) >= 0x100000) this.put(this.x(8), 0, 0)
       this.reg(21, 0n)
       this.ret(0, 0)
       return true
     }
+    if (this.x(8) >= 0x100000) this.put(this.x(8), 0, 0)
     this.reg(21, 0n)
     this.ret(0, 0)
     return true
