@@ -1,10 +1,17 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<a href="https://nearbycoder.github.io/web-sim/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/art/social-dark.png">
+    <img src="site/art/social.png" width="100%" alt="Web Sim running Daylight on iOS and Focus Dial on Android. Open the live site.">
+  </picture>
+</a>
 
 # Web Sim
 
 Run compatible iOS and Android builds in your browser. Drop in an IPA or APK, switch between phones and foldables, then test by hand, from a terminal or with an MCP client.
 
-[Download Web Sim](https://github.com/nearbycoder/web-sim/releases) · [Desktop guide](docs/desktop.md) · [CLI and MCP](docs/agent-platforms.md) · [Compatibility](#what-runs)
+[Try it live](https://nearbycoder.github.io/web-sim/#playground) · [Downloads](https://nearbycoder.github.io/web-sim/#downloads) · [Desktop guide](docs/desktop.md) · [CLI and MCP](docs/agent-platforms.md) · [Compatibility](#what-runs)
+
+Try [Daylight on iOS](https://nearbycoder.github.io/web-sim/?app=ios#playground) or [Focus Dial on Android](https://nearbycoder.github.io/web-sim/?app=android#playground) in this tab. The [GitHub Pages playground](docs/site.md) runs the two included examples in memory. Use the desktop download to open your own builds.
 
 ## Run the desktop download
 

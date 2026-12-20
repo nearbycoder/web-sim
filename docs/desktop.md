@@ -2,6 +2,8 @@
 
 One executable starts a local simulator, controls it from the terminal and serves a Model Context Protocol (MCP) client over standard I/O. You need a recent Chromium browser. The executable includes its own runtime and web assets. You can leave Node, ADB and Xcode off the machine that runs Web Sim.
 
+You can [try the two sample apps](https://nearbycoder.github.io/web-sim/#playground) before downloading. Use the local executable to open your own builds.
+
 ## Choose a download
 
 | Computer | x64 | ARM64 |
@@ -123,3 +125,5 @@ npm run test:package -- --browser
 `--all` on Linux builds six executables and collects the matching Unicorn.js source. `--examples` creates the separate example ZIP. Add `--offline` after the inputs have been cached. `--out DIR` overrides the default `dist/v<version>/`. The output includes the [license notices and corresponding source](third-party.md), along with one checksum file. No locally installed customer apps, private profiles or optional game downloads belong in a release.
 
 For a new version, use `npm version patch --no-git-tag-version` (or choose another version), review the package files, rerun the checks and commit the changes. The [manual desktop workflow](../.github/workflows/binaries.yml) builds the archives once and runs those files on the six native runner targets. Download the `web-sim-downloads` workflow artifact, verify the checksums and include all its files when publishing a release tagged `v<version>` from the tested commit.
+
+After publishing, [rebuild the GitHub Pages site](site.md) to point the download buttons at the new archives and load that release’s examples.
