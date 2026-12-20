@@ -8,6 +8,7 @@ import { join, resolve, win32 } from 'node:path'
 import test from 'node:test'
 import { controlLocation, localEndpoint, project, socketPath } from '../agent/client.mjs'
 import { agent } from '../agent/rules.mjs'
+import { observations } from '../runtime/agent.mjs'
 import { chromePaths, listenControl } from '../runtime/control.mjs'
 
 const windows = process.platform === 'win32'
@@ -63,7 +64,7 @@ test('private control requests require the current launch credential before disp
     execFileSync(join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
       ['-NoProfile','-NonInteractive','-Command',`
         $ErrorActionPreference='Stop'
-        $acl=Get-Acl -LiteralPath $env:WEB_SIM_TEST_KEY
+        $acl=[System.IO.File]::GetAccessControl($env:WEB_SIM_TEST_KEY)
         $entries=$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
         if (-not $acl.AreAccessRulesProtected -or $entries.Count -ne 1 -or
             $entries[0].IdentityReference.Value -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { exit 1 }
@@ -95,6 +96,17 @@ test('private control requests require the current launch credential before disp
   await writeFile(loc.credentials,'f'.repeat(64))
   await close(second)
   assert.equal(await readFile(loc.credentials,'utf8'),'f'.repeat(64))
+})
+
+test('only disposable macOS browser sessions use an isolated keychain', () => {
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    const args = observations.command('chrome_args', {
+      profile:'/tmp/test profile', port, token:'test', query:'', platform,
+    })
+    assert.equal(args.includes('--use-mock-keychain'),platform==='darwin')
+    assert.ok(args.includes('--user-data-dir=/tmp/test profile'))
+    assert.ok(args.includes('--headless'))
+  }
 })
 
 test('project identity stays independent of the command working directory',() => {

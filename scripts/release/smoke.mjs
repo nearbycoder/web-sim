@@ -201,6 +201,8 @@ async function smoke(root) {
   console.log(archive+' passed CLI, HTTP, MCP and managed shutdown'+(examples.length?' with '+examples.length+' example imports':''))
 }
 
-const root = await mkdtemp(join(tmpdir(),'ws-smoke-'))
+// Chromium creates Unix sockets inside TMPDIR. A second level below
+// macOS's per-user temp directory can exceed the socket path length.
+const root = await mkdtemp(join(process.platform==='darwin'?'/tmp':tmpdir(),'ws-smoke-'))
 try { await smoke(root) }
 finally { await rm(root,{recursive:true,force:true,maxRetries:6,retryDelay:200}) }

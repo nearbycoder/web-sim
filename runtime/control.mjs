@@ -183,7 +183,8 @@ export function control(port, manifest, installBuild) {
     const token = randomBytes(16).toString('hex');
     const vulkan = agent.headless_vulkan(process.env.WEB_SIM_GPU||'',process.platform==='linux',existsSync('/dev/dri/renderD128'));
     const child = spawn(binary,observations.command('chrome_args',{
-      vulkan,benchmark:process.env.WEB_SIM_BENCHMARK === '1',profile,port,query:'' + new URLSearchParams(query),token,
+      vulkan,benchmark:process.env.WEB_SIM_BENCHMARK === '1',platform:process.platform,
+      profile,port,query:'' + new URLSearchParams(query),token,
     }),{stdio:'ignore'});
     children.set(token,{token,child});
     const done = new Promise((resolve,reject) => waiting.set(token,{resolve,reject}));
