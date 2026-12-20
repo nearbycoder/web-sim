@@ -39,6 +39,7 @@ export const OFF_HASH_TABLE = 904     // hashTablePtr (HASH_SLOTS * 16): i32
 export const OFF_EXIT_INFO = 908      // i32
 export const OFF_STUB_DATA_SIZE = 912 // i64
 export const OFF_STUB_CODE_SIZE = 920 // i64
+export const OFF_STRADDLE = 960       // 32-byte staging buffer for 1 MiB chunk-straddling loads/stores (960..991)
 
 // Exit codes returned by run_loop / compiled regions
 export const EXIT_DISPATCH = 0   // continue Wasm dispatch at state.PC
@@ -124,18 +125,19 @@ const WASM_HDR = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
 const TYPES_1 = new Uint8Array([1, 0x60, 2, I32, I32, 1, I32])
 const TYPES_2 = new Uint8Array([2, 0x60, 2, I32, I32, 1, I32, 0x60, 3, I32, I64, I32, 1, I32])
 // Pre-encoded import sections for 4 combinations of (needsR, needsW):
-// 0: mem only; 1: mem + e.r; 2: mem + e.w; 3: mem + e.r + e.w
+// 0: mem only; 1: mem + e.r; 2: mem + e.w + e.f; 3: mem + e.r + e.w + e.f
 const IMP_SECS = [
   new Uint8Array([1, 1, 0x65, 1, 0x6d, 0x02, 0x00, 1]),
   new Uint8Array([2, 1, 0x65, 1, 0x6d, 0x02, 0x00, 1, 1, 0x65, 1, 0x72, 0x00, 1]),
-  new Uint8Array([2, 1, 0x65, 1, 0x6d, 0x02, 0x00, 1, 1, 0x65, 1, 0x77, 0x00, 1]),
-  new Uint8Array([3, 1, 0x65, 1, 0x6d, 0x02, 0x00, 1, 1, 0x65, 1, 0x72, 0x00, 1, 1, 0x65, 1, 0x77, 0x00, 1]),
+  new Uint8Array([3, 1, 0x65, 1, 0x6d, 0x02, 0x00, 1, 1, 0x65, 1, 0x77, 0x00, 1, 1, 0x65, 1, 0x66, 0x00, 1]),
+  new Uint8Array([4, 1, 0x65, 1, 0x6d, 0x02, 0x00, 1, 1, 0x65, 1, 0x72, 0x00, 1, 1, 0x65, 1, 0x77, 0x00, 1, 1, 0x65, 1, 0x66, 0x00, 1]),
 ]
 const FN_SEC_SINGLE = new Uint8Array([1, 0])
 const EXP_SECS = [
   new Uint8Array([1, 1, 0x66, 0x00, 0]),
   new Uint8Array([1, 1, 0x66, 0x00, 1]),
   new Uint8Array([1, 1, 0x66, 0x00, 2]),
+  new Uint8Array([1, 1, 0x66, 0x00, 3]),
 ]
 
 // Fast growable byte buffer for emitting Wasm binary modules
@@ -458,10 +460,10 @@ function imm5Size(imm5) {
 
 // Emit address translation helper function body: (statePtr: i32, va: i64, size: i32) -> i32
 function emitAddrHelper(isWrite) {
-  const b = new WasmBuf(256)
+  const b = new WasmBuf(384)
   b.uleb(2)
-  b.uleb(3); b.u8(I64)
-  b.uleb(2); b.u8(I32)
+  b.uleb(3); b.u8(I64)                // 3: off64, 4: regionSize, 5: size64
+  b.uleb(isWrite ? 3 : 8); b.u8(I32)  // 6: off32, 7: ptr0, 8: inChunk, (read-only: 9: chunkIdx, 10: ptr1, 11: dst, 12: len, 13: idx)
 
   b.get(2); b.u8(OP.I64_EXTEND_I32_U); b.set(5)
 
@@ -484,7 +486,7 @@ function emitAddrHelper(isWrite) {
   // 1. Stack
   checkFixed(STACK_BASE, () => b.i64c(STACK_SIZE), OFF_STACK_PTR)
 
-  // 2. Heap (1 MiB chunked table)
+  // 2. Heap (1 MiB chunked table; cold else handles 1 MiB chunk-straddling reads <= 32B)
   b.get(1); b.i64c(HEAP_BASE); b.u8(OP.I64_SUB); b.tee(3)
   b.get(0); b.mem(OP.I64_LOAD, 3, OFF_HEAP_SIZE); b.tee(4)
   b.u8(OP.I64_LT_U)
@@ -492,15 +494,56 @@ function emitAddrHelper(isWrite) {
     b.get(4); b.get(3); b.u8(OP.I64_SUB); b.get(5); b.u8(OP.I64_GE_U)
     b.u2(OP.IF, VOID)
       b.get(3); b.u8(OP.I32_WRAP_I64); b.tee(6)
-      b.i32c(0xfffff); b.u8(OP.I32_AND); b.get(2); b.u8(OP.I32_ADD)
+      b.i32c(0xfffff); b.u8(OP.I32_AND); b.tee(8)
+      b.get(2); b.u8(OP.I32_ADD)
       b.i32c(0x100000); b.u8(OP.I32_LE_U)
       b.u2(OP.IF, VOID)
         b.get(0); b.mem(OP.I32_LOAD, 2, OFF_HEAP_TABLE)
         b.get(6); b.i32c(20); b.u8(OP.I32_SHR_U); b.i32c(2); b.u8(OP.I32_SHL)
         b.u8(OP.I32_ADD); b.mem(OP.I32_LOAD, 2, 0); b.tee(7)
         b.u2(OP.IF, VOID)
-          b.get(7); b.get(6); b.i32c(0xfffff); b.u8(OP.I32_AND); b.u8(OP.I32_ADD); b.u8(OP.RETURN)
+          b.get(7); b.get(8); b.u8(OP.I32_ADD); b.u8(OP.RETURN)
         b.u8(OP.END)
+      if (!isWrite) {
+        b.u8(OP.ELSE)
+          // Cold path: chunk-straddling read into statePtr + OFF_STRADDLE (up to 32 bytes)
+          b.get(2); b.i32c(32); b.u8(OP.I32_LE_U)
+          b.get(6); b.i32c(20); b.u8(OP.I32_SHR_U); b.tee(9); b.i32c(63); b.u8(OP.I32_LT_U)
+          b.u8(OP.I32_AND)
+          b.u2(OP.IF, VOID)
+            b.get(0); b.mem(OP.I32_LOAD, 2, OFF_HEAP_TABLE)
+            b.get(9); b.i32c(2); b.u8(OP.I32_SHL); b.u8(OP.I32_ADD); b.tee(11)
+            b.mem(OP.I32_LOAD, 2, 0); b.set(7)
+            b.get(11); b.mem(OP.I32_LOAD, 2, 4); b.set(10)
+            b.get(7); b.i32c(0); b.u8(OP.I32_NE)
+            b.get(10); b.i32c(0); b.u8(OP.I32_NE)
+            b.u8(OP.I32_AND)
+            b.u2(OP.IF, VOID)
+              b.get(7); b.get(8); b.u8(OP.I32_ADD); b.set(7)
+              b.get(0); b.i32c(OFF_STRADDLE); b.u8(OP.I32_ADD); b.set(11)
+              b.i32c(0x100000); b.get(8); b.u8(OP.I32_SUB); b.set(12)
+              b.i32c(0); b.set(13)
+              b.u2(OP.LOOP, VOID)
+                b.get(11); b.get(13); b.u8(OP.I32_ADD)
+                b.get(7); b.get(13); b.u8(OP.I32_ADD); b.mem(OP.I32_LOAD8_U, 0, 0)
+                b.mem(OP.I32_STORE8, 0, 0)
+                b.get(13); b.i32c(1); b.u8(OP.I32_ADD); b.tee(13)
+                b.get(12); b.u8(OP.I32_LT_U); b.brIf(0)
+              b.u8(OP.END)
+              b.get(11); b.get(12); b.u8(OP.I32_ADD); b.set(7)
+              b.get(2); b.get(12); b.u8(OP.I32_SUB); b.set(12)
+              b.i32c(0); b.set(13)
+              b.u2(OP.LOOP, VOID)
+                b.get(7); b.get(13); b.u8(OP.I32_ADD)
+                b.get(10); b.get(13); b.u8(OP.I32_ADD); b.mem(OP.I32_LOAD8_U, 0, 0)
+                b.mem(OP.I32_STORE8, 0, 0)
+                b.get(13); b.i32c(1); b.u8(OP.I32_ADD); b.tee(13)
+                b.get(12); b.u8(OP.I32_LT_U); b.brIf(0)
+              b.u8(OP.END)
+              b.get(11); b.u8(OP.RETURN)
+            b.u8(OP.END)
+          b.u8(OP.END)
+      }
       b.u8(OP.END)
     b.u8(OP.END)
     b.i32c(0); b.u8(OP.RETURN)
@@ -548,22 +591,83 @@ function emitAddrHelper(isWrite) {
   return b
 }
 
+// Emit cold write-straddle flush helper: (statePtr: i32, va: i64, size: i32) -> i32 (1=committed, 0=fault)
+// Copies `size` bytes staged at statePtr+OFF_STRADDLE across two adjacent 1 MiB heap chunks.
+function emitWriteFlushHelper() {
+  const b = new WasmBuf(256)
+  b.uleb(2)
+  b.uleb(2); b.u8(I64) // 3: off64, 4: heapSize
+  b.uleb(8); b.u8(I32) // 5: off32, 6: inChunk, 7: chunkIdx, 8: ptr0/dst0, 9: ptr1, 10: src/src1, 11: len, 12: idx
+
+  b.get(1); b.i64c(HEAP_BASE); b.u8(OP.I64_SUB); b.tee(3)
+  b.get(0); b.mem(OP.I64_LOAD, 3, OFF_HEAP_SIZE); b.tee(4)
+  b.u8(OP.I64_LT_U)
+  b.u2(OP.IF, VOID)
+    b.get(4); b.get(3); b.u8(OP.I64_SUB); b.get(2); b.u8(OP.I64_EXTEND_I32_U); b.u8(OP.I64_GE_U)
+    b.u2(OP.IF, VOID)
+      b.get(3); b.u8(OP.I32_WRAP_I64); b.tee(5)
+      b.i32c(0xfffff); b.u8(OP.I32_AND); b.tee(6)
+      b.get(2); b.u8(OP.I32_ADD); b.i32c(0x100000); b.u8(OP.I32_GT_U)
+      b.get(2); b.i32c(32); b.u8(OP.I32_LE_U); b.u8(OP.I32_AND)
+      b.get(5); b.i32c(20); b.u8(OP.I32_SHR_U); b.tee(7); b.i32c(63); b.u8(OP.I32_LT_U); b.u8(OP.I32_AND)
+      b.u2(OP.IF, VOID)
+        b.get(0); b.mem(OP.I32_LOAD, 2, OFF_HEAP_TABLE)
+        b.get(7); b.i32c(2); b.u8(OP.I32_SHL); b.u8(OP.I32_ADD); b.tee(10)
+        b.mem(OP.I32_LOAD, 2, 0); b.set(8)
+        b.get(10); b.mem(OP.I32_LOAD, 2, 4); b.set(9)
+        b.get(8); b.i32c(0); b.u8(OP.I32_NE)
+        b.get(9); b.i32c(0); b.u8(OP.I32_NE)
+        b.u8(OP.I32_AND)
+        b.u2(OP.IF, VOID)
+          b.get(8); b.get(6); b.u8(OP.I32_ADD); b.set(8)
+          b.get(0); b.i32c(OFF_STRADDLE); b.u8(OP.I32_ADD); b.set(10)
+          b.i32c(0x100000); b.get(6); b.u8(OP.I32_SUB); b.set(11)
+          b.i32c(0); b.set(12)
+          b.u2(OP.LOOP, VOID)
+            b.get(8); b.get(12); b.u8(OP.I32_ADD)
+            b.get(10); b.get(12); b.u8(OP.I32_ADD); b.mem(OP.I32_LOAD8_U, 0, 0)
+            b.mem(OP.I32_STORE8, 0, 0)
+            b.get(12); b.i32c(1); b.u8(OP.I32_ADD); b.tee(12)
+            b.get(11); b.u8(OP.I32_LT_U); b.brIf(0)
+          b.u8(OP.END)
+          b.get(10); b.get(11); b.u8(OP.I32_ADD); b.set(10)
+          b.get(2); b.get(11); b.u8(OP.I32_SUB); b.set(11)
+          b.i32c(0); b.set(12)
+          b.u2(OP.LOOP, VOID)
+            b.get(9); b.get(12); b.u8(OP.I32_ADD)
+            b.get(10); b.get(12); b.u8(OP.I32_ADD); b.mem(OP.I32_LOAD8_U, 0, 0)
+            b.mem(OP.I32_STORE8, 0, 0)
+            b.get(12); b.i32c(1); b.u8(OP.I32_ADD); b.tee(12)
+            b.get(11); b.u8(OP.I32_LT_U); b.brIf(0)
+          b.u8(OP.END)
+          b.i32c(1); b.u8(OP.RETURN)
+        b.u8(OP.END)
+      b.u8(OP.END)
+    b.u8(OP.END)
+  b.u8(OP.END)
+  b.i32c(0)
+  b.u8(OP.END)
+  return b
+}
+
 const R_ADDR_BODY = emitAddrHelper(false).slice()
 const W_ADDR_BODY = emitAddrHelper(true).slice()
+const W_FLUSH_BODY = emitWriteFlushHelper().slice()
 
-// Build ONE shared Wasm instance exporting r(statePtr, va, size) and w(statePtr, va, size)
-// so compiled regions never duplicate or recompile the 440B address-translation helpers.
+// Build ONE shared Wasm instance exporting r(statePtr, va, size), w(statePtr, va, size), and
+// f(statePtr, va, size) so compiled regions never duplicate or recompile address-translation helpers.
 function buildAddrHelpersModule(memory) {
-  const mod = new WasmBuf(640)
+  const mod = new WasmBuf(1024)
   mod.bytes(WASM_HDR)
   mod.sectionBytes(1, new Uint8Array([1, 0x60, 3, I32, I64, I32, 1, I32]))
   mod.sectionBytes(2, IMP_SECS[0])
-  mod.sectionBytes(3, new Uint8Array([2, 0, 0]))
-  mod.sectionBytes(7, new Uint8Array([2, 1, 0x72, 0x00, 0, 1, 0x77, 0x00, 1]))
-  const code = new WasmBuf(R_ADDR_BODY.length + W_ADDR_BODY.length + 16)
-  code.uleb(2)
+  mod.sectionBytes(3, new Uint8Array([3, 0, 0, 0]))
+  mod.sectionBytes(7, new Uint8Array([3, 1, 0x72, 0x00, 0, 1, 0x77, 0x00, 1, 1, 0x66, 0x00, 2]))
+  const code = new WasmBuf(R_ADDR_BODY.length + W_ADDR_BODY.length + W_FLUSH_BODY.length + 24)
+  code.uleb(3)
   code.uleb(R_ADDR_BODY.length); code.bytes(R_ADDR_BODY)
   code.uleb(W_ADDR_BODY.length); code.bytes(W_ADDR_BODY)
+  code.uleb(W_FLUSH_BODY.length); code.bytes(W_FLUSH_BODY)
   mod.section(10, code)
   const m = new WebAssembly.Module(mod.slice())
   return new WebAssembly.Instance(m, { e: { m: memory } }).exports
@@ -827,6 +931,7 @@ function analyzeInsn(w, pc) {
         if (rs < 31) { A_READ_MASK |= (1 << rs); A_WRITE_MASK |= (1 << rs) }
         if (rt < 31) A_READ_MASK |= (1 << rt)
         A_NEEDS_W = true
+        if (size > 0) A_NEEDS_R = true
         return true
       }
       return false
@@ -881,6 +986,7 @@ function analyzeInsn(w, pc) {
           if (rs < 31) A_READ_MASK |= (1 << rs)
           if (rt < 31) A_WRITE_MASK |= (1 << rt)
           A_NEEDS_W = true
+          if (size > 0) A_NEEDS_R = true
           return true
         }
         return false
@@ -1379,6 +1485,55 @@ function emitTranslate(b, fnAddr, sz, ipc, ii, depthDone) {
   b.u8(OP.END)
 }
 
+// Store with zero fast-path overhead and cold 1 MiB heap chunk-straddle commit via OFF_STRADDLE + fnWF.
+function emitStoreWithStraddle(b, fnW, fnWF, sz, ipc, ii, depthDone, emitStoreAt) {
+  if (sz <= 1) {
+    emitTranslate(b, fnW, sz, ipc, ii, depthDone)
+    emitStoreAt(L_TI0, 0)
+    return
+  }
+  b.get(L_STATE); b.get(L_T0); b.i32c(sz)
+  b.call(fnW)
+  b.tee(L_TI0)
+  b.u8(OP.I32_EQZ)
+  b.u2(OP.IF, VOID)
+    emitStoreAt(L_STATE, OFF_STRADDLE)
+    b.get(L_STATE); b.get(L_T0); b.i32c(sz)
+    b.call(fnWF)
+    b.u8(OP.I32_EQZ)
+    b.u2(OP.IF, VOID)
+      emitBailAt(b, ipc, ii, depthDone + 2)
+    b.u8(OP.END)
+  b.u8(OP.ELSE)
+    emitStoreAt(L_TI0, 0)
+  b.u8(OP.END)
+}
+
+// RMW atomic with zero fast-path overhead and cold 1 MiB heap chunk-straddle read/modify/commit.
+function emitRmwWithStraddle(b, fnR, fnW, fnWF, sz, ipc, ii, depthDone, emitRmwAt) {
+  if (sz <= 1) {
+    emitTranslate(b, fnW, sz, ipc, ii, depthDone)
+    emitRmwAt(L_TI0, 0, false)
+    return
+  }
+  b.get(L_STATE); b.get(L_T0); b.i32c(sz)
+  b.call(fnW)
+  b.tee(L_TI0)
+  b.u8(OP.I32_EQZ)
+  b.u2(OP.IF, VOID)
+    b.get(L_STATE); b.get(L_T0); b.i32c(sz)
+    b.call(fnR)
+    b.get(L_STATE); b.i32c(OFF_STRADDLE); b.u8(OP.I32_ADD)
+    b.u8(OP.I32_NE)
+    b.u2(OP.IF, VOID)
+      emitBailAt(b, ipc, ii, depthDone + 2)
+    b.u8(OP.END)
+    emitRmwAt(L_STATE, OFF_STRADDLE, true)
+  b.u8(OP.ELSE)
+    emitRmwAt(L_TI0, 0, false)
+  b.u8(OP.END)
+}
+
 function emitGoto(b, targetPc, blkPc, N, depthLoop, depthDone) {
   let tidx = -1
   if (targetPc >= REGION_MIN_PC && targetPc < REGION_MAX_PC && (targetPc & 3) === 0) {
@@ -1589,7 +1744,7 @@ function emitDpImm(b, w, pc) {
   }
 }
 
-function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
+function emitLdSt(b, w, pc, ii, fnR, fnW, fnWF, depthDone) {
   const op1 = (w >>> 28) & 3, V = (w >>> 26) & 1, op2 = (w >>> 24) & 3
 
   if (op1 === 0 && V === 0 && op2 === 0) { // Exclusive / Acquire / Release / Pair Exclusive / LSE CAS
@@ -1597,14 +1752,16 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
     const rs = (w >>> 16) & 31, rt2 = (w >>> 10) & 31, rn = (w >>> 5) & 31, rt = w & 31
     if (o1 === 0) {
       getReg64(b, rn, true); b.set(L_T0)
-      emitTranslate(b, L ? fnR : fnW, 1 << size, pc, ii, depthDone)
       if (L) {
+        emitTranslate(b, fnR, 1 << size, pc, ii, depthDone)
         b.get(L_TI0)
         b.mem(size === 0 ? OP.I64_LOAD8_U : (size === 1 ? OP.I64_LOAD16_U : (size === 2 ? OP.I64_LOAD32_U : OP.I64_LOAD)), 0, 0)
         setReg64(b, rt, false)
       } else {
-        b.get(L_TI0); getReg64(b, rt, false)
-        b.mem(size === 0 ? OP.I64_STORE8 : (size === 1 ? OP.I64_STORE16 : (size === 2 ? OP.I64_STORE32 : OP.I64_STORE)), 0, 0)
+        const stOp = size === 0 ? OP.I64_STORE8 : (size === 1 ? OP.I64_STORE16 : (size === 2 ? OP.I64_STORE32 : OP.I64_STORE))
+        emitStoreWithStraddle(b, fnW, fnWF, 1 << size, pc, ii, depthDone, (base, off) => {
+          b.get(base); getReg64(b, rt, false); b.mem(stOp, 0, off)
+        })
         if (o2 === 0) { b.i32c(0); setReg32(b, rs, false) }
       }
       return
@@ -1612,8 +1769,8 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
     if (o2 === 0) { // LDXP / LDAXP / STXP / STLXP
       const elemBytes = size === 3 ? 8 : 4
       getReg64(b, rn, true); b.set(L_T0)
-      emitTranslate(b, L ? fnR : fnW, elemBytes * 2, pc, ii, depthDone)
       if (L) {
+        emitTranslate(b, fnR, elemBytes * 2, pc, ii, depthDone)
         const ldOp = size === 3 ? OP.I64_LOAD : OP.I64_LOAD32_U
         b.get(L_TI0); b.mem(ldOp, 0, 0); b.set(L_T1)
         b.get(L_TI0); b.mem(ldOp, 0, elemBytes); b.set(L_T2)
@@ -1621,8 +1778,10 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
         b.get(L_T2); setReg64(b, rt2, false)
       } else {
         const stOp = size === 3 ? OP.I64_STORE : OP.I64_STORE32
-        b.get(L_TI0); getReg64(b, rt, false); b.mem(stOp, 0, 0)
-        b.get(L_TI0); getReg64(b, rt2, false); b.mem(stOp, 0, elemBytes)
+        emitStoreWithStraddle(b, fnW, fnWF, elemBytes * 2, pc, ii, depthDone, (base, off) => {
+          b.get(base); getReg64(b, rt, false); b.mem(stOp, 0, off)
+          b.get(base); getReg64(b, rt2, false); b.mem(stOp, 0, off + elemBytes)
+        })
         b.i32c(0); setReg32(b, rs, false)
       }
       return
@@ -1630,17 +1789,20 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
     // LSE CAS / CASA / CASL / CASAL
     const ldOp = size === 0 ? OP.I64_LOAD8_U : (size === 1 ? OP.I64_LOAD16_U : (size === 2 ? OP.I64_LOAD32_U : OP.I64_LOAD))
     const stOp = size === 0 ? OP.I64_STORE8 : (size === 1 ? OP.I64_STORE16 : (size === 2 ? OP.I64_STORE32 : OP.I64_STORE))
+    const sz = 1 << size
     getReg64(b, rn, true); b.set(L_T0)
-    emitTranslate(b, fnW, 1 << size, pc, ii, depthDone)
-    b.get(L_TI0); b.mem(ldOp, 0, 0); b.tee(L_T1)
-    getReg64(b, rs, false)
-    if (size === 0) { b.i64c(0xff); b.u8(OP.I64_AND) }
-    else if (size === 1) { b.i64c(0xffff); b.u8(OP.I64_AND) }
-    else if (size === 2) { b.i64c(0xffffffff); b.u8(OP.I64_AND) }
-    b.u8(OP.I64_EQ)
-    b.u2(OP.IF, VOID)
-      b.get(L_TI0); getReg64(b, rt, false); b.mem(stOp, 0, 0)
-    b.u8(OP.END)
+    emitRmwWithStraddle(b, fnR, fnW, fnWF, sz, pc, ii, depthDone, (base, off, isStraddle) => {
+      b.get(base); b.mem(ldOp, 0, off); b.tee(L_T1)
+      getReg64(b, rs, false)
+      if (size === 0) { b.i64c(0xff); b.u8(OP.I64_AND) }
+      else if (size === 1) { b.i64c(0xffff); b.u8(OP.I64_AND) }
+      else if (size === 2) { b.i64c(0xffffffff); b.u8(OP.I64_AND) }
+      b.u8(OP.I64_EQ)
+      b.u2(OP.IF, VOID)
+        b.get(base); getReg64(b, rt, false); b.mem(stOp, 0, off)
+        if (isStraddle) { b.get(L_STATE); b.get(L_T0); b.i32c(sz); b.call(fnWF); b.u8(OP.DROP) }
+      b.u8(OP.END)
+    })
     b.get(L_T1); setReg64(b, rs, false)
     return
   }
@@ -1698,8 +1860,8 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
     getReg64(b, rn, true)
     if (mode !== 1 && offset !== 0) { b.i64c(offset); b.u8(OP.I64_ADD) }
     b.set(L_T0)
-    emitTranslate(b, L ? fnR : fnW, elemBytes * 2, pc, ii, depthDone)
     if (L) {
+      emitTranslate(b, fnR, elemBytes * 2, pc, ii, depthDone)
       if (!V) {
         const ldOp = opc === 0 ? OP.I64_LOAD32_U : (opc === 1 ? OP.I64_LOAD32_S : OP.I64_LOAD)
         b.get(L_TI0); b.mem(ldOp, 0, 0); b.set(L_T1)
@@ -1734,25 +1896,27 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
         else if (mode === 3) { b.get(L_T0); setReg64(b, rn, true) }
       }
     } else {
-      if (!V) {
-        const stOp = opc === 2 ? OP.I64_STORE : OP.I64_STORE32
-        b.get(L_TI0); getReg64(b, rt, false); b.mem(stOp, 0, 0)
-        b.get(L_TI0); getReg64(b, rt2, false); b.mem(stOp, 0, elemBytes)
-      } else {
-        const v1 = OFF_V + rt * 16, v2 = OFF_V + rt2 * 16
-        if (opc === 0) {
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I32_LOAD, 2, v1); b.mem(OP.I32_STORE, 0, 0)
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I32_LOAD, 2, v2); b.mem(OP.I32_STORE, 0, 4)
-        } else if (opc === 1) {
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v1); b.mem(OP.I64_STORE, 0, 0)
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v2); b.mem(OP.I64_STORE, 0, 8)
+      emitStoreWithStraddle(b, fnW, fnWF, elemBytes * 2, pc, ii, depthDone, (base, off) => {
+        if (!V) {
+          const stOp = opc === 2 ? OP.I64_STORE : OP.I64_STORE32
+          b.get(base); getReg64(b, rt, false); b.mem(stOp, 0, off)
+          b.get(base); getReg64(b, rt2, false); b.mem(stOp, 0, off + elemBytes)
         } else {
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v1); b.mem(OP.I64_STORE, 0, 0)
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v1 + 8); b.mem(OP.I64_STORE, 0, 8)
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v2); b.mem(OP.I64_STORE, 0, 16)
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v2 + 8); b.mem(OP.I64_STORE, 0, 24)
+          const v1 = OFF_V + rt * 16, v2 = OFF_V + rt2 * 16
+          if (opc === 0) {
+            b.get(base); b.get(L_STATE); b.mem(OP.I32_LOAD, 2, v1); b.mem(OP.I32_STORE, 0, off)
+            b.get(base); b.get(L_STATE); b.mem(OP.I32_LOAD, 2, v2); b.mem(OP.I32_STORE, 0, off + 4)
+          } else if (opc === 1) {
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v1); b.mem(OP.I64_STORE, 0, off)
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v2); b.mem(OP.I64_STORE, 0, off + 8)
+          } else {
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v1); b.mem(OP.I64_STORE, 0, off)
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v1 + 8); b.mem(OP.I64_STORE, 0, off + 8)
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v2); b.mem(OP.I64_STORE, 0, off + 16)
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, v2 + 8); b.mem(OP.I64_STORE, 0, off + 24)
+          }
         }
-      }
+      })
       if (mode === 1) { getReg64(b, rn, true); b.i64c(offset); b.u8(OP.I64_ADD); setReg64(b, rn, true) }
       else if (mode === 3) { b.get(L_T0); setReg64(b, rn, true) }
     }
@@ -1767,22 +1931,25 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
       const rs = (w >>> 16) & 31, rn = (w >>> 5) & 31, rt = w & 31
       const ldOp = size === 0 ? OP.I64_LOAD8_U : (size === 1 ? OP.I64_LOAD16_U : (size === 2 ? OP.I64_LOAD32_U : OP.I64_LOAD))
       const stOp = size === 0 ? OP.I64_STORE8 : (size === 1 ? OP.I64_STORE16 : (size === 2 ? OP.I64_STORE32 : OP.I64_STORE))
+      const sz = 1 << size
       getReg64(b, rn, true); b.set(L_T0)
-      emitTranslate(b, fnW, 1 << size, pc, ii, depthDone)
-      b.get(L_TI0); b.mem(ldOp, 0, 0); b.set(L_T1)
-      b.get(L_TI0)
-      if (o3 === 1) {
-        getReg64(b, rs, false)
-      } else if (aopc === 0) {
-        b.get(L_T1); getReg64(b, rs, false); b.u8(OP.I64_ADD)
-      } else if (aopc === 1) {
-        b.get(L_T1); getReg64(b, rs, false); b.i64c(-1); b.u8(OP.I64_XOR); b.u8(OP.I64_AND)
-      } else if (aopc === 2) {
-        b.get(L_T1); getReg64(b, rs, false); b.u8(OP.I64_XOR)
-      } else {
-        b.get(L_T1); getReg64(b, rs, false); b.u8(OP.I64_OR)
-      }
-      b.mem(stOp, 0, 0)
+      emitRmwWithStraddle(b, fnR, fnW, fnWF, sz, pc, ii, depthDone, (base, off, isStraddle) => {
+        b.get(base); b.mem(ldOp, 0, off); b.set(L_T1)
+        b.get(base)
+        if (o3 === 1) {
+          getReg64(b, rs, false)
+        } else if (aopc === 0) {
+          b.get(L_T1); getReg64(b, rs, false); b.u8(OP.I64_ADD)
+        } else if (aopc === 1) {
+          b.get(L_T1); getReg64(b, rs, false); b.i64c(-1); b.u8(OP.I64_XOR); b.u8(OP.I64_AND)
+        } else if (aopc === 2) {
+          b.get(L_T1); getReg64(b, rs, false); b.u8(OP.I64_XOR)
+        } else {
+          b.get(L_T1); getReg64(b, rs, false); b.u8(OP.I64_OR)
+        }
+        b.mem(stOp, 0, off)
+        if (isStraddle) { b.get(L_STATE); b.get(L_T0); b.i32c(sz); b.call(fnWF); b.u8(OP.DROP) }
+      })
       b.get(L_T1); setReg64(b, rt, false)
       return
     }
@@ -1809,9 +1976,8 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
       b.set(L_T0)
     }
 
-    emitTranslate(b, isLoad ? fnR : fnW, 1 << scale, pc, ii, depthDone)
-
     if (isLoad) {
+      emitTranslate(b, fnR, 1 << scale, pc, ii, depthDone)
       if (!V) {
         b.get(L_TI0)
         if (size === 0) {
@@ -1844,19 +2010,21 @@ function emitLdSt(b, w, pc, ii, fnR, fnW, depthDone) {
         else if (wbMode === 3) { b.get(L_T0); setReg64(b, rn, true) }
       }
     } else {
-      if (!V) {
-        b.get(L_TI0); getReg64(b, rt, false)
-        b.mem(size === 0 ? OP.I64_STORE8 : (size === 1 ? OP.I64_STORE16 : (size === 2 ? OP.I64_STORE32 : OP.I64_STORE)), 0, 0)
-      } else {
-        const vOff = OFF_V + rt * 16
-        if (scale === 4) {
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, vOff); b.mem(OP.I64_STORE, 0, 0)
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, vOff + 8); b.mem(OP.I64_STORE, 0, 8)
+      emitStoreWithStraddle(b, fnW, fnWF, 1 << scale, pc, ii, depthDone, (base, off) => {
+        if (!V) {
+          b.get(base); getReg64(b, rt, false)
+          b.mem(size === 0 ? OP.I64_STORE8 : (size === 1 ? OP.I64_STORE16 : (size === 2 ? OP.I64_STORE32 : OP.I64_STORE)), 0, off)
         } else {
-          b.get(L_TI0); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, vOff)
-          b.mem(scale === 0 ? OP.I64_STORE8 : (scale === 1 ? OP.I64_STORE16 : (scale === 2 ? OP.I64_STORE32 : OP.I64_STORE)), 0, 0)
+          const vOff = OFF_V + rt * 16
+          if (scale === 4) {
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, vOff); b.mem(OP.I64_STORE, 0, off)
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, vOff + 8); b.mem(OP.I64_STORE, 0, off + 8)
+          } else {
+            b.get(base); b.get(L_STATE); b.mem(OP.I64_LOAD, 3, vOff)
+            b.mem(scale === 0 ? OP.I64_STORE8 : (scale === 1 ? OP.I64_STORE16 : (scale === 2 ? OP.I64_STORE32 : OP.I64_STORE)), 0, off)
+          }
         }
-      }
+      })
       if (wbMode === 1) { getReg64(b, rn, true); b.i64c(wbImm); b.u8(OP.I64_ADD); setReg64(b, rn, true) }
       else if (wbMode === 3) { b.get(L_T0); setReg64(b, rn, true) }
     }
@@ -2878,10 +3046,10 @@ function emitFpSimd(b, w) {
   }
 }
 
-function emitNonBranchInsn(b, w, pc, ii, fnR, fnW, depthDone) {
+function emitNonBranchInsn(b, w, pc, ii, fnR, fnW, fnWF, depthDone) {
   const op0 = (w >>> 25) & 0xf
   if ((op0 & 0xe) === 0x8) { emitDpImm(b, w, pc); return }
-  if ((op0 & 0x5) === 0x4) { emitLdSt(b, w, pc, ii, fnR, fnW, depthDone); return }
+  if ((op0 & 0x5) === 0x4) { emitLdSt(b, w, pc, ii, fnR, fnW, fnWF, depthDone); return }
   if ((op0 & 0x7) === 0x5) { emitDpReg(b, w); return }
   if ((op0 & 0x7) === 0x7) { emitFpSimd(b, w); return }
   if ((op0 & 0xe) === 0xa && ((w >>> 29) & 7) === 6) {
@@ -2936,9 +3104,9 @@ function tryCaptureLeaf(target, readU32, limitEnd, leafOff) {
   return -1
 }
 
-function emitInlineLeaf(b, leafOff, leafLen, fnR, fnW, depthDone) {
+function emitInlineLeaf(b, leafOff, leafLen, fnR, fnW, fnWF, depthDone) {
   for (let li = 0; li < leafLen; li++) {
-    emitNonBranchInsn(b, LEAF_W[leafOff + li], LEAF_PC[leafOff + li], li, fnR, fnW, depthDone)
+    emitNonBranchInsn(b, LEAF_W[leafOff + li], LEAF_PC[leafOff + li], li, fnR, fnW, fnWF, depthDone)
   }
   emitAccountBlock(b, leafLen + 1, 1)
 }
@@ -3123,9 +3291,9 @@ function compileRegion(startPc, readU32, codeMin, codeMax, imports, compiled, bl
   const needsR = A_NEEDS_R, needsW = A_NEEDS_W
   const usesNzcv = A_READ_NZCV, writesNzcv = A_WRITE_NZCV
   // Imported functions occupy indices 0..(impFnCount-1); region function is at index impFnCount
-  let fnR = -1, fnW = -1, impFnCount = 0
+  let fnR = -1, fnW = -1, fnWF = -1, impFnCount = 0
   if (needsR) fnR = impFnCount++
-  if (needsW) fnW = impFnCount++
+  if (needsW) { fnW = impFnCount++; fnWF = impFnCount++ }
 
   const b = SCRATCH_BODY; b.len = 0
   // Local declarations: 2..9 (8 i32), 10..14 (5 i64), 15..16 (2 f64), 17..18 (2 f32), 19.. (loadedCount i64)
@@ -3185,7 +3353,7 @@ function compileRegion(startPc, readU32, codeMin, codeMax, imports, compiled, bl
               b.get(L_EXITPC); b.i64c(stubTgt); b.u8(OP.I64_EQ)
               b.u2(OP.IF, VOID)
                 emitAccountBlock(b, insnCount + 3, 2)
-                emitInlineLeaf(b, leafOff, leafLen, fnR, fnW, depthDone + 1)
+                emitInlineLeaf(b, leafOff, leafLen, fnR, fnW, fnWF, depthDone + 1)
                 emitGoto(b, pc + 4, blkPc, N, depthLoop + 1, depthDone + 1)
               b.u8(OP.END)
             }
@@ -3194,7 +3362,7 @@ function compileRegion(startPc, readU32, codeMin, codeMax, imports, compiled, bl
           } else if (leafOff >= 0) {
             // Inlined tiny straight-line RET leaf function
             emitAccountBlock(b, insnCount, 1)
-            emitInlineLeaf(b, leafOff, leafLen, fnR, fnW, depthDone)
+            emitInlineLeaf(b, leafOff, leafLen, fnR, fnW, fnWF, depthDone)
             emitGoto(b, pc + 4, blkPc, N, depthLoop, depthDone)
           } else {
             emitAccountBlock(b, insnCount)
@@ -3252,7 +3420,7 @@ function compileRegion(startPc, readU32, codeMin, codeMax, imports, compiled, bl
         }
       }
 
-      emitNonBranchInsn(b, w, pc, ii, fnR, fnW, depthDone)
+      emitNonBranchInsn(b, w, pc, ii, fnR, fnW, fnWF, depthDone)
     }
 
     if (term === TERM_FALL) {
@@ -3328,7 +3496,7 @@ export class Arm64Jit {
     this.nextFnIdx = 1
     this.runLoop = buildDispatcherModule(memory, this.table)
     const helpers = buildAddrHelpersModule(memory)
-    this.regionImports = { e: { m: memory, r: helpers.r, w: helpers.w } }
+    this.regionImports = { e: { m: memory, r: helpers.r, w: helpers.w, f: helpers.f } }
 
     this.compiled = new Map()      // pc -> packed (fnIdx * 65536 + blkIdx)
     this.compiledBloom = new Uint32Array(16384) // 524,288-bit bloom filter for O(1) negative checks
