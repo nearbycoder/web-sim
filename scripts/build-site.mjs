@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import * as icons from 'lucide'
 import { siApple, siAndroid, siGithub, siLinux, siModelcontextprotocol } from 'simple-icons'
 import { devices } from '../runtime/devices.mjs'
+import { buildStudio } from './release/site-studio.mjs'
 import { buildGuest } from './release/site-guest.mjs'
 import { sourceName } from './release/notices-unicorn.mjs'
 
@@ -112,7 +113,7 @@ async function released(downloads,fetchRemote) {
   }
 }
 
-async function buildPages(out,folder) {
+export async function buildPages(out,folder) {
   await mkdir(join(out,'fonts'),{recursive:true})
   await mkdir(join(out,'art'))
   const providers = [
@@ -138,6 +139,7 @@ async function buildPages(out,folder) {
       join(root,'node_modules/@fontsource-variable/'+font+'/files/'+font+'-latin-wght-normal.woff2'),join(out,'fonts',i?'mono.woff2':'inter.woff2'))),
     ...['iphone','dial','duo','ipad'].map(key=>copyFile(join(src,'art',key+'.webp'),join(out,'art',key+'.webp'))),
     buildGuest(join(out,'guest'),join(folder,examples)),
+    buildStudio(join(out,'studio'),join(folder,examples),{icon,version,home}),
   ])
 }
 
