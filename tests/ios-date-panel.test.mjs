@@ -86,6 +86,24 @@ test('WhenPicker edits Date and Time locally, committing exact guest wall string
   assert.deepEqual(posts[1],{type:'input',id:32,kind:'datepicker',identifier:'reminder',placeholder:'Time',text:'2032-03-13T10:45'})
 })
 
+test('opening a date flushes the previous text edit and keeps the selection visible when browsing',async t=>{
+  const field={kind:'field',action:28,text:'Task'}
+  const {session,frame,tap,input,inputs,inspect}=await fixture(t,sheet(field,date))
+  tap('Task')
+  input.value='Draft'
+  input.oninput({isComposing:false})
+  tap('Date')
+  assert.equal(input.focused,false)
+  assert.deepEqual(inputs(),[{type:'input',id:28,kind:'field',identifier:undefined,placeholder:'Task',text:'Draft'}])
+  frame(sheet({...field,value:'Draft'},{...date}))
+  tap('March 15, 2032')
+  tap('Next month')
+  assert.ok(inspect().text.includes('April 2032')&&inspect().text.includes('Mar 15, 2032'))
+  assert.throws(()=>session.text('edited'),/Tap a text field/)
+  tap('Done')
+  assert.equal(inputs()[1].text,'2032-03-15')
+})
+
 test('Gregorian day columns, leap years, partial midnight ranges and month navigation',async t=>{
   const picker={...date,wallValue:'2000-01-31T11:00',minWall:'1999-12-30T16:00',maxWall:'2000-03-01T18:45'}
   const {frame,at,tap,hit,posts}=await fixture(t,[{type:'Root',elements:[picker]}])
@@ -171,6 +189,22 @@ test('the modal owns its gestures, including wheel movement, outside taps, Cance
   assert.deepEqual(posts,[])
 })
 
+test('a wheel drag stops at the last valid minute and reverses from the original contact',async t=>{
+  const limited={...time,wallValue:'2032-03-13T09:02',minWall:'2032-03-13T09:00',maxWall:'2032-03-13T09:05'}
+  const {tap,at,hit,touch,inspect,inputs}=await fixture(t,sheet(limited))
+  tap('Time')
+  const start=at('Next minute'),delta=hit('Next minute').height*8
+  touch('down',start)
+  touch('move',{...start,y:start.y-delta})
+  assert.ok(inspect().text.includes('9:05 AM')&&!hit('Next minute'))
+  touch('move',start)
+  assert.ok(inspect().text.includes('9:02 AM'))
+  touch('up',{...start,y:start.y+delta})
+  assert.ok(inspect().text.includes('9:00 AM')&&!hit('Previous minute'))
+  tap('Done')
+  assert.equal(inputs()[0].text,'2032-03-13T09:00')
+})
+
 test('a draft survives rotation and theme changes, with all active targets inside safe bounds',async t=>{
   const meeting={...date,components:3,text:'Schedule',wallValue:'2032-05-01T23:59'}
   const {session,frame,inspect,tap,draw,inputs}=await fixture(t,sheet(meeting))
@@ -203,6 +237,24 @@ test('a draft survives rotation and theme changes, with all active targets insid
   frame(sheet({...meeting,action:99}))
   frame(sheet({...meeting,action:99}))
   assert.deepEqual(inputs(),[{type:'input',id:99,kind:'datepicker',identifier:undefined,placeholder:'Schedule',text:'2032-05-31T00:00'}])
+})
+
+test('a confirmation waiting for a new binding can still be cancelled',async t=>{
+  const {session,frame,tap,hit,draw,inputs,key}=await fixture(t,sheet(time))
+  for(const dismiss of ['Escape','Cancel',{x:phone.px/2,y:phone.top*phone.scale+10}]){
+    frame(sheet(time))
+    tap('Time')
+    tap('Next hour')
+    session.event('configuration',JSON.stringify({dark:true}))
+    draw()
+    tap('Done')
+    frame(sheet({...time,action:50}),{diagnostics:{phase:'motion'}})
+    assert.ok(hit('Cancel')&&!hit('Done'))
+    if(dismiss==='Escape')key(dismiss);else tap(dismiss)
+    assert.ok(hit('Time'))
+    frame(sheet({...time,action:51}))
+  }
+  assert.deepEqual(inputs(),[])
 })
 
 test('stale, ambiguous or replaced picker targets cannot commit a draft',async t=>{

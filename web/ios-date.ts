@@ -61,11 +61,12 @@ export class DatePanel {
       }})
   }
   touch:Touch=(action,point)=>{
-    if(!this.draft||this.draft.confirmed||!this.paint)return
+    if(!this.draft||!this.paint)return
     const hit=this.paint.target(point)
     if(action==='down')this.contact={hit}
     if(!this.contact)return
-    const route=oilCall((draft:number,contact:number)=>canvas.date_contact(draft,contact,action,fixed(point.x),fixed(point.y)),this.draft,this.contact)
+    const route=oilCall((draft:number,contact:number)=>
+      canvas.date_contact(draft,contact,action,fixed(point.x),fixed(point.y)),this.draft,this.contact)
     const chosen=this.contact.hit
     if(route!==1||hit?.label!==chosen?.label)this.contact.hit=undefined
     if(action==='up'){
@@ -82,7 +83,7 @@ export class DatePanel {
     this.repaint()
   }
   key(key:string,up?:boolean){
-    if(!this.draft||up||this.draft.confirmed)return
+    if(!this.draft||up)return
     this.cancel()
     this.update(oilValue((d:number)=>canvas.date_key(d,key),this.draft))
   }
