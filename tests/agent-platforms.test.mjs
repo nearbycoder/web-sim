@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
 import test from 'node:test'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -16,9 +18,19 @@ test('agent open selects compatible models and verifies the resulting tab', {tim
   await once(server,'listening')
   const dir=await mkdtemp(join(tmpdir(),'web-sim-agent-'))
   const port=server.address().port
-  const previous={PORT:process.env.PORT,WEB_SIM_CHROME:process.env.WEB_SIM_CHROME}
+  const previous={PORT:process.env.PORT,WEB_SIM_CHROME:process.env.WEB_SIM_CHROME,LOCALAPPDATA:process.env.LOCALAPPDATA}
   process.env.PORT=String(port)
   process.env.WEB_SIM_CHROME=join(dir,'echo-tab.mjs')
+  if(process.platform==='win32'){
+    // Windows cannot execute a script's Unix shebang. Use Node as the
+    // interpreter for this single fixture, preserving its argv and options.
+    process.env.LOCALAPPDATA=dir
+    const spawn=childProcess.spawn
+    const wrapped=t.mock.method(childProcess,'spawn',(binary,args,options)=>
+      binary===process.env.WEB_SIM_CHROME ? spawn(process.execPath,[binary,...args],options) : spawn(binary,args,options))
+    syncBuiltinESMExports()
+    t.after(()=>{wrapped.mock.restore();syncBuiltinESMExports()})
+  }
   const builds=[
     {id:'android-app',engine:'Compose'}, {id:'reader',engine:'Swift'},
     {id:'portable',engine:'Unity'}, {id:'restricted',engine:'Unity',platforms:['android']},

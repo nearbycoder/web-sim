@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { socketPath } from '../agent/client.mjs'
 import { WebSocket } from 'ws'
-import { control } from '../runtime/control.mjs'
+import { control, listenControl } from '../runtime/control.mjs'
 import { commands, parseCommand } from '../agent/protocol.mjs'
 import { agent } from '../agent/rules.mjs'
 import { devices } from '../runtime/devices.mjs'
@@ -65,14 +64,26 @@ test('shared agent and browser search covers aliases, screen dimensions, whitesp
   assert.equal(found('q'.repeat(70000)).length,0)
 })
 
-// Real CLI and MCP transports, isolated Unix socket, and a fake response-only
+async function workspace(t) {
+  const cwd=await mkdtemp(join(tmpdir(),'web-sim-agent-test-'))
+  const previous=process.env.LOCALAPPDATA
+  if(process.platform==='win32')process.env.LOCALAPPDATA=cwd
+  t.after(async()=>{
+    if(previous===undefined)delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA=previous
+    await rm(cwd,{recursive:true,force:true})
+  })
+  return cwd
+}
+
+// Real CLI and MCP transports, isolated private endpoint, and a fake response-only
 // session. No physical devices, app state, emulator, or browser are touched.
 test('CLI batches and MCP agree on routing, inherited sessions, typed arguments and image delivery',async t=>{
-  const cwd=await mkdtemp(join(tmpdir(),'web-sim-agent-test-'))
+  const cwd=await workspace(t)
   const token=process.pid*100000+Date.now()%100000
-  const path=socketPath(token), env={...process.env,PORT:String(token),WEB_SIM_SESSION:'existing'}
+  const env={...process.env,PORT:String(token),WEB_SIM_SESSION:'existing'}
   const received=[], png=Buffer.from('stand-in image').toString('base64')
-  const local=createServer(async(req,res)=>{
+  const local=await listenControl(token,async(req,res)=>{
     let raw=''
     for await(const data of req) raw+=data
     const {name,args}=JSON.parse(raw)
@@ -80,10 +91,7 @@ test('CLI batches and MCP agree on routing, inherited sessions, typed arguments 
     const result=name==='open'?{session:'first'}:name==='screenshot'?{width:1,height:1,png}:{ok:true}
     res.end(JSON.stringify({result}))
   })
-  await mkdir(dirname(path),{recursive:true})
-  local.listen(path)
-  await once(local,'listening')
-  t.after(async()=>{local.close();local.closeAllConnections();await rm(cwd,{recursive:true,force:true})})
+  t.after(()=>{local.close();local.closeAllConnections()})
   const cli=async(...args)=>{
     const {stdout}=await promisify(execFile)(process.execPath,[resolve('agent/cli.mjs'),...args,'--json'],{env,cwd})
     return stdout.trim().split('\n').map(line=>JSON.parse(line))
@@ -187,6 +195,7 @@ test('Oil dispatch covers each protocol tool and rejects absent tabs and manual 
 })
 
 test('a live MCP performance sample can observe CLI and MCP inputs without releasing other commands',{timeout:12000},async t=>{
+  if(process.platform==='win32')await workspace(t)
   const server=createServer().listen(0,'127.0.0.1')
   await once(server,'listening')
   const port=server.address().port

@@ -1,27 +1,135 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { access, chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { delimiter, join, dirname } from 'node:path';
+import { access, chmod, lstat, mkdir, mkdtemp, open, rename, rm, stat, unlink } from 'node:fs/promises';
+import { constants, existsSync, lstatSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, posix, win32 } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { parseCommand } from '../agent/protocol.mjs';
 import { agent } from '../agent/rules.mjs';
-import { socketPath } from '../agent/client.mjs';
+import { checkControlDirectory, controlLocation, localEndpoint } from '../agent/client.mjs';
 import { observations } from './agent.mjs';
 
 const uid = () => randomBytes(6).toString('hex');
 
+export function chromePaths(platform=process.platform, env=process.env, home=homedir()) {
+  const windows = platform === 'win32', path = windows ? win32 : posix;
+  // Empty or relative PATH entries would let the current directory pick
+  // an executable. An explicit WEB_SIM_CHROME remains the user's choice.
+  const folders = (env.PATH || env.Path || '').split(path.delimiter)
+    .map(p => windows ? p.replace(/^"(.*)"$/, '$1') : p);
+  const roots = windows ?
+    [env.ProgramW6432,env.ProgramFiles,env['ProgramFiles(x86)'],env.LOCALAPPDATA || path.join(home,'AppData','Local')] :
+    ['/Applications',path.join(home,'Applications')];
+  if (platform === 'linux' && !env.PATH) folders.push('/usr/local/bin','/usr/bin','/snap/bin');
+  const absolute = paths => [...new Set(paths.filter(p => p &&
+    (windows ? /^[a-z]:[\\/]/i.test(p) : path.isAbsolute(p))))];
+  return observations.command('chrome_paths',absolute(folders),{join:path.join,platform,installations:absolute(roots)});
+}
+
 async function chrome() {
   if (process.env.WEB_SIM_CHROME) return process.env.WEB_SIM_CHROME;
-  for (const path of observations.command('chrome_paths', process.env.PATH.split(delimiter), {join}))
-    try { await access(path,1); return path; } catch {}
+  for (const path of chromePaths()) {
+    try {
+      await access(path,constants.X_OK);
+      if ((await stat(path)).isFile()) return path;
+    } catch {}
+  }
   throw new Error(agent.control_error('chrome_missing'));
 }
 
-// Only the owner of this Unix socket may issue commands. The same-origin browser
+// fs.open's mode does not set a Windows ACL. Restrict the staging directory
+// before creating the file, then protect its own ACL across the rename.
+// No shell, account display names, or PATH searches are involved.
+function privateWindowsDirectory(directory) {
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  if (!/^[a-z]:[\\/]/i.test(root)) throw new Error('Invalid Windows system directory.');
+  const system = join(root,'System32');
+  const opts = {windowsHide:true,timeout:10000,encoding:'utf8'};
+  const account = execFileSync(join(system,'whoami.exe'),['/user','/fo','csv','/nh'],opts);
+  const sid = account.match(/"(S-1-\d+(?:-\d+)+)"\s*$/)?.[1];
+  if (!sid) throw new Error('Cannot identify the current Windows user.');
+  const protect = (path,flags) => execFileSync(join(system,'icacls.exe'),
+    [path,'/inheritance:r','/grant:r','*'+sid+':'+flags+'F'],opts);
+  protect(directory,'(OI)(CI)');
+  return path => protect(path,'');
+}
+
+async function publishSecret(path, secret) {
+  const stage = await mkdtemp(path+'.');
+  const temp = join(stage,'key');
+  try {
+    const protect = process.platform === 'win32' && privateWindowsDirectory(stage);
+    const file = await open(temp,'wx',0o600);
+    try {
+      if (protect) protect(temp);
+      await file.writeFile(secret);
+    } finally { await file.close(); }
+    await rename(temp,path);
+  } finally { await rm(stage,{recursive:true,force:true,maxRetries:3}); }
+}
+
+function authorized(req, expected) {
+  if (!expected) return true;
+  const headers = req.headersDistinct.authorization;
+  if (headers?.length !== 1 || Buffer.byteLength(headers[0]) !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(headers[0]),expected);
+}
+
+// A freshly bound local endpoint is published only after its permissions
+// are in place. No HTTP request on the web server enters this handler.
+export async function listenControl(port, handler, location=controlLocation(port)) {
+  const {directory,short,credentials,path} = location;
+  await mkdir(directory,{recursive:true,mode:0o700});
+  checkControlDirectory(location);
+  if (path) {
+    // The unique matching web port is already owned by this process.
+    const old = await lstat(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (old) {
+      if (!old.isSocket() || old.uid !== process.getuid()) throw new Error('Unsafe existing Web Sim socket.');
+      await unlink(path);
+    }
+  }
+
+  const secret = credentials && randomBytes(32).toString('hex');
+  const expected = secret && Buffer.from('Bearer '+secret);
+  const server = createServer((req,res) => {
+    if (!authorized(req,expected)) {
+      res.writeHead(403,{'Content-Type':'application/json',Connection:'close'});
+      return res.end(JSON.stringify({error:'Web Sim control authorization failed.'}));
+    }
+    return handler(req,res);
+  });
+  let ready = false;
+  server.on('connection', socket => { if (!ready) socket.destroy(); });
+  server.once('close', () => {
+    try {
+      // A subsequent launch might already have replaced our credentials.
+      const key = ready && credentials && lstatSync(credentials,{throwIfNoEntry:false});
+      if (key && key.isFile() && key.size === 64 && readFileSync(credentials,'utf8') === secret) unlinkSync(credentials);
+      if (short) rmdirSync(directory);
+    } catch (error) {
+      if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(error.code)) console.warn(error.message);
+    }
+  });
+  try {
+    server.listen({path:localEndpoint(location,secret),exclusive:true});
+    await once(server,'listening');
+    if (path) await chmod(path,0o600);
+    if (credentials) await publishSecret(credentials,secret);
+    ready = true;
+    return server;
+  } catch (error) {
+    server.close();
+    throw error;
+  }
+}
+
+// Only the private local endpoint may issue commands. The same-origin browser
 // channel can announce its own state and answer a pending request for its own tab.
 export function control(port, manifest, installBuild) {
   const sessions = new Map(), children = new Map(), waiting = new Map();
@@ -101,7 +209,7 @@ export function control(port, manifest, installBuild) {
     if (route === 'apps') return observations.apps(await manifest());
     if (route === 'open') return open(args);
     if (route === 'publish' || route === 'install') {
-      // Only a request on the private Unix socket may read local files.
+      // Only a request on the private endpoint may read local files.
       // The live tab receives a catalog ID and never sees a host file path.
       const target = route === 'publish' ? tab : undefined;
       const operation = installing.then(async () => {
@@ -123,7 +231,8 @@ export function control(port, manifest, installBuild) {
     return tab.send(name,args);
   }
 
-  const local = createServer(async (req,res) => {
+  let local;
+  async function handle(req,res) {
     res.setHeader('Content-Type','application/json');
     if (!agent.accepts_command(req.method,req.url)) return res.writeHead(404).end();
     try {
@@ -136,17 +245,12 @@ export function control(port, manifest, installBuild) {
       const {name,args} = JSON.parse(raw);
       res.end(JSON.stringify({result:await dispatch(name,args)}));
     } catch (error) { res.writeHead(400).end(JSON.stringify({error:error.message})); }
-  });
+  }
 
   return {
     async listen() {
-      const path = socketPath(port);
-      await mkdir(dirname(path),{recursive:true,mode:0o700});
-      // Called only after successfully binding the unique corresponding TCP port.
-      await rm(path,{force:true});
-      local.listen(path);
-      await once(local,'listening');
-      await chmod(path,0o600);
+      local = await listenControl(port,handle);
+      if (stopping) local.close();
     },
     upgrade(req,socket,head) { if (stopping) socket.destroy(); else web.handleUpgrade(req,socket,head,connect); },
     close() {
@@ -154,8 +258,8 @@ export function control(port, manifest, installBuild) {
       for (const child of children.values()) child.child.kill();
       for (const client of web.clients) client.terminate();
       web.close();
-      local.close();
-      local.closeAllConnections();
+      local?.close();
+      local?.closeAllConnections();
     },
   };
 }
