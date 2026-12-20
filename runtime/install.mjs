@@ -4,6 +4,7 @@ import { unpackIPA } from './ios/package.mjs'
 import { unpackAPK } from './android/package.mjs'
 import { checkPackage,installedCatalog,ipaDestination,library,staleAPKIcon } from './library.mjs'
 import { platformMask } from './platforms.mjs'
+import { embedded } from './embedded.mjs'
 
 export const iosRoot=resolve(library.store_root('ios'))
 export const androidRoot=resolve(library.store_root('android'))
@@ -97,7 +98,10 @@ export async function installBuild(path) {
     app.apkIconVersion=library.apk_icon_version()
     return publish(androidRoot,app,binary,icon)
   }
-  const {app,binary,icon,images,resources}=await unpackIPA(bytes,await readFile('public'+library.lzfse_path()),kind)
+  const lzfse='public'+library.lzfse_path()
+  const packed=embedded(lzfse)
+  if(packed===null)throw new Error('The Web Sim executable is missing its LZFSE decoder.')
+  const {app,binary,icon,images,resources}=await unpackIPA(bytes,packed?.bytes??await readFile(lzfse),kind)
   const {id,programId}=ipaDestination(app,await installedBuilds()),prefix=library.png_data_prefix()
   const assets=Object.fromEntries(Object.entries(images).map(([k,d])=>[k,prefix+Buffer.from(d).toString('base64')]))
   Object.assign(app,{id:programId,files:Object.keys(assets)})

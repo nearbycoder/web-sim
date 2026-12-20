@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { isSea } from 'node:sea';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
@@ -10,9 +12,11 @@ import { installBuild, installedBuilds, refreshInstalledIcons, iosRoot, androidR
 import { publicIssuers } from './android/issuers.mjs';
 import { httpGateway } from './http.mjs';
 import { network, networkCall, networkValue } from './http-protocol.mjs';
+import { embedded } from './embedded.mjs';
 
 const root = resolve('public'), rootPrefix = root + sep;
 const port = Number(process.env.PORT || 4173);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Choose a port from 1 to 65535.');
 const guestHTTP = httpGateway({port});
 const resolver = { resolve: path => resolve(root, path) };
 async function manifest(reference = false) {
@@ -38,14 +42,16 @@ const server = createServer(async (req, res) => {
       return res.writeHead(200, { 'Content-Type': route.type }).end(req.method === 'HEAD' ? undefined : JSON.stringify(list));
     }
     const file = route.kind === 'app' ? resolve(route.os === 'ios' ? iosRoot : androidRoot, route.id, route.resource) : route.file;
-    const data = await stat(file);
-    if (!data.isFile()) return res.writeHead(404).end();
+    const packed = route.kind === 'app' ? undefined : embedded('public/' + file.slice(rootPrefix.length));
+    if (packed === null) return res.writeHead(404).end();
+    const data = packed ? {size:packed.bytes.length,mtimeMs:packed.revision} : await stat(file);
+    if (!packed && !data.isFile()) return res.writeHead(404).end();
     if (route.kind === 'app') {
       res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': data.size, 'Content-Type': route.type });
     } else if (networkCall((r, s, e) => network.server_static(r, s, e, data.size, Math.floor(data.mtimeMs)), req, res, extname(file)) === 304) {
       return res.writeHead(304).end();
     }
-    if (req.method === 'HEAD') return res.end();
+    if (req.method === 'HEAD' || packed) return res.end(req.method === 'HEAD' ? undefined : packed.bytes);
     pipeline(createReadStream(file), res, () => {});
   } catch (error) {
     const status = network.server_error_status(String(error.code || ''), error instanceof URIError);
@@ -70,11 +76,13 @@ server.on('upgrade', (req, socket, head) => {
     });
   }).catch(abort);
 });
-await refreshInstalledIcons().catch(() => console.warn('Could not refresh Android launcher icons.'));
-server.listen(port, '127.0.0.1', async () => {
+export const shutdown = () => { agent.close(); closeDevice(); server.close(); server.closeAllConnections(); };
+server.listen(port, '127.0.0.1');
+await once(server, 'listening');
+try {
+  await refreshInstalledIcons().catch(() => console.warn('Could not refresh Android launcher icons.'));
   await agent.listen();
-  console.log('Web Sim is listening on http://127.0.0.1:' + port);
-});
-const shutdown = () => { agent.close(); closeDevice(); server.close(); server.closeAllConnections(); };
+} catch (error) { shutdown(); throw error; }
+if (!isSea()) console.log('Web Sim is listening on http://127.0.0.1:' + port);
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

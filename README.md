@@ -2,11 +2,36 @@
 
 # Web Sim
 
-Run supported iOS and Android apps in a browser. Drop in a build, choose a display, then use the simulated finger, CLI or MCP to exercise the app. The default runtimes execute locally without ADB, an emulator or a video stream. Web Sim implements a subset of each platform. Home, system gestures, fonts, hardware and framework behavior are simulations.
+Run compatible iOS and Android builds in your browser. Drop in an IPA or APK, switch between phones and foldables, then test by hand, from a terminal or with an MCP client.
 
-## Run locally
+[Download Web Sim](https://github.com/nearbycoder/web-sim/releases) · [Desktop guide](docs/desktop.md) · [CLI and MCP](docs/agent-platforms.md) · [Compatibility](#what-runs)
 
-Use Node.js 22.14 or newer, npm and a recent Chromium browser on Linux or macOS. The generated WebAssembly modules are included.
+## Run the desktop download
+
+Extract the ZIP for your computer and open a terminal in that folder. Run `./web-sim` on macOS or Linux, or `.\web-sim.exe` in Windows PowerShell. Keep the terminal open. Web Sim opens your browser at [127.0.0.1:4173](http://127.0.0.1:4173/).
+
+Use a recent Chromium browser and trusted test builds. Try **Daylight.ipa** or **FocusDial.apk** from the example pack on the [releases page](https://github.com/nearbycoder/web-sim/releases). You can also pass your own app directly.
+
+```sh
+./web-sim "My App.apk"
+```
+
+In a second terminal, inspect the running tab and save its framebuffer.
+
+```sh
+./web-sim sessions
+./web-sim wait --screen app
+./web-sim inspect
+./web-sim screenshot screen.png
+```
+
+For [MCP](docs/desktop.md#connect-an-mcp-client), configure your client to run the executable by absolute path with arguments `["mcp", "--serve"]`. It can connect to a visible tab or start an isolated Chromium session. For repeatable tests see [new app builds](docs/desktop.md#build-a-new-version-of-your-app) and [building the desktop executables](docs/desktop.md#package-and-test-a-desktop-release).
+
+Web Sim runs guest code locally. Its default engines use WebAssembly and simulated platform APIs. They cover a subset of iOS and Android. Validate hardware behavior, platform integrations and release builds on real devices.
+
+## Run from source
+
+Use Node.js 22.14 or newer, npm and a recent Chromium browser. The generated WebAssembly modules are included.
 
 ```sh
 npm ci
@@ -41,7 +66,7 @@ Check the toolbar or `node agent/cli.mjs status` to identify the engine.
 
 - **IPA** inputs are limited to 128 MiB and require a supported ARM64 device slice, `LC_MAIN` and chained fixups. Encrypted apps and missing framework imports can block execution. No Apple OS image is included.
 - **APK** inputs are limited to 512 MiB. Use a standalone build with a launcher Activity. The browser supports up to 32 consecutive DEX files, 64 MiB each and 128 MiB total after decompression. Split installs, JNI libraries and unsupported framework calls can block execution. An exact package and APK digest match can select an installed Unity or Compose web companion. An APK stays Android-only. For a dedicated emulator, see the [reference setup](docs/android-reference.md).
-- **Source and web builds** are optional. Run `npm run games` with Python 3 to fetch and verify the nine Unity web releases. The [Compose build instructions](android/README.md) cover Thumb Potato and Couch Potato. Portable manifests can restrict `platforms` to `["android"]` or `["ios"]`. The `targets` field lists build artifacts.
+- **Source and web builds** are optional. Run `npm run games` with Python 3 to fetch and verify the 13 Unity web releases. The [Compose build instructions](android/README.md) cover Thumb Potato and Couch Potato. Portable manifests can restrict `platforms` to `["android"]` or `["ios"]`. The `targets` field lists build artifacts.
 
 ## Test a device
 
@@ -60,7 +85,7 @@ node agent/cli.mjs events --limit 20
 
 Use `touch down`, `touch move` and `touch up` for a continuous finger, and `perform <label> <action>` (`sim_perform` over MCP) to invoke accessibility actions reported by `inspect`. Use `permission`, `push`, `notifications` and `open_notification` to exercise the simulated inbox. Supported guest permission requests receive callbacks, and local notifications can be posted, replaced and cancelled. Injected APNs- or FCM-shaped payloads exercise the shell. They do not register a real push token or guarantee a guest notification handler.
 
-For [agent control](docs/agent-platforms.md), start `node /absolute/path/to/web-sim/agent/mcp.mjs` over stdio. CLI and MCP use a private Unix socket in this checkout. Match the server's `PORT` and restrict access to trusted clients. `open` creates a disposable Chromium profile.
+For [agent control](docs/agent-platforms.md), start `node /absolute/path/to/web-sim/agent/mcp.mjs` over stdio. CLI and MCP use a private local control channel in this checkout. Match the server's `PORT` and restrict access to trusted clients. `open` creates a disposable Chromium profile.
 
 ## Verification
 
@@ -75,3 +100,7 @@ WEB_SIM_TEST_APK=/path/to/Example.apk node --test tests/apk.test.mjs
 ```
 
 The optional IPA check launches a supported SwiftUI guest. The APK check verifies import and DEX extraction. Independent ARM64 tests use Clang and ld64.lld when available. See [Oil modules, rebuilds and measurement](docs/oil-device.md) for the pinned compiler patch, source inventory and frame measurements. The CPU bundle comes from `@alexaltea/unicorn-js` under GPL-2.0. Rebuild the [LZFSE decoder](docs/lzfse-license.txt) with `WASI_SYSROOT=/path/to/sdk bash scripts/build-lzfse.sh`.
+
+## License
+
+Web Sim's original code is available under the [MIT license](LICENSE). Included components retain their own licenses. See [third-party notices and corresponding source](docs/third-party.md) for the ARM64 provider, fonts, libraries and build tools. Optional third-party apps and game releases are separate from Web Sim.

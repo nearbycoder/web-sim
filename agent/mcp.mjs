@@ -4,8 +4,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { deliver } from './client.mjs';
 import { agent } from './rules.mjs';
 import { commands } from './protocol.mjs';
+import manifest from '../package.json' with {type:'json'};
 
-const server = new McpServer({name:agent.mcp_name(),version:agent.mcp_version()},{instructions:agent.mcp_instructions()});
+const server = new McpServer({name:agent.mcp_name(),version:manifest.version},{instructions:agent.mcp_instructions()});
 for (const [name, {description,schema,read}] of Object.entries(commands)) {
   server.registerTool(agent.mcp_prefix() + name, {
     description,inputSchema:schema,

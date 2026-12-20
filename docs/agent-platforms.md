@@ -1,6 +1,8 @@
 # Control Web Sim from the CLI or MCP
 
-Run `npm run dev` from the checkout. Open `http://127.0.0.1:4173/` for a visible simulator, or use `open` for headless Chrome. The client needs access to the same checkout and private socket. If you change `PORT`, set it on the server, CLI and MCP process.
+Using a [desktop download](desktop.md)? Start `web-sim` and replace `node agent/cli.mjs` below with the path to that executable. Use `web-sim mcp --serve` as the stdio command for your MCP client.
+
+For a source build, run `npm run dev` from the checkout. Open `http://127.0.0.1:4173/` for a visible simulator, or use `open` for headless Chrome. Use the same checkout for client and server. If you change `PORT`, set it on the server, CLI and MCP process.
 
 ## Choose a build and device
 
@@ -84,4 +86,4 @@ Start `node /absolute/path/to/web-sim/agent/mcp.mjs` over **stdio**. Use absolut
 | `sim_touch` | `{"session":"your-session-id","action":"down","x":0.8,"y":0.62,"units":"normalized","finger":2}` |
 | `sim_screenshot` | `{"session":"your-session-id","maxWidth":900}` |
 
-CLI and MCP send `POST /command` through the private Unix socket `.work/web-sim-4173.sock`. Its filename follows `PORT`. The browser uses the same-origin `/control` WebSocket. The HTTP listener exposes no MCP endpoint. Limit access to trusted clients. Screenshots, accessibility text and notifications can include private content.
+CLI and MCP send `POST /command` through a private Unix socket on Linux and macOS, or a named pipe on Windows. The control endpoint depends on the data directory and port. The browser uses the same-origin `/control` WebSocket. The HTTP listener exposes no MCP endpoint. Limit access to trusted clients. Screenshots, accessibility text and notifications can include private content.
