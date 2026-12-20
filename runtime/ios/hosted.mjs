@@ -7,6 +7,10 @@ import { storeKitHostNames } from './storekit.mjs'
 import { webViewHostNames } from './webview.mjs'
 import { combineHostNames } from './combine.mjs'
 import { swiftDataHostNames } from './swiftdata.mjs'
+import { uttypeHostNames } from './uttype.mjs'
+import { photosUIHostNames } from './photosui.mjs'
+import { cryptoKitHostNames } from './cryptokit.mjs'
+import { networkHostNames } from './network.mjs'
 
 export const uiClasses=makeUI()
 
@@ -23,6 +27,7 @@ const extraHostedReceivers=new Set([
   'UIImpactFeedbackGenerator','UINotificationFeedbackGenerator','UISelectionFeedbackGenerator','UIFeedbackGenerator',
   ...animationHostNames,...spriteKitHostNames,...audioHostNames,...locationHostNames,
   ...storeKitHostNames,...webViewHostNames,...combineHostNames,...swiftDataHostNames,
+  ...uttypeHostNames,...photosUIHostNames,...cryptoKitHostNames,...networkHostNames,
 ])
 
 // UIKit keeps the registered classes and layout objects in the same graph

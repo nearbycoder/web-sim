@@ -23,6 +23,10 @@ import { isStoreKitClass, storeKitImport, storeKitMessage } from './storekit.mjs
 import { isWebViewClass, webViewImport, webViewMessage } from './webview.mjs'
 import { combineImport, combineMessage, isCombineClass, resumeCombineWaiter } from './combine.mjs'
 import { isSwiftDataClass, swiftDataImport, swiftDataMessage } from './swiftdata.mjs'
+import { isUTTypeClass, uttypeImport, uttypeMessage } from './uttype.mjs'
+import { isPhotosUIClass, photosUIImport, photosUIMessage } from './photosui.mjs'
+import { cryptoKitImport, cryptoKitMessage, isCryptoKitClass } from './cryptokit.mjs'
+import { cleanupNetwork, isNetworkClass, networkImport, networkMessage } from './network.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const unicode={Uppercase:/^\p{Uppercase}/u,L:/^\p{L}/u,N:/^\p{N}/u}
 const strBuf = new Uint8Array(16)
@@ -1696,6 +1700,10 @@ export class Foundation extends Clipboard {
     if(isWebViewClass(name)&&webViewMessage(this,obj,selector))return
     if(isCombineClass(name)&&combineMessage(this,obj,selector))return
     if(isSwiftDataClass(name)&&swiftDataMessage(this,obj,selector))return
+    if(isUTTypeClass(name)&&uttypeMessage(this,obj,selector))return
+    if(isPhotosUIClass(name)&&photosUIMessage(this,obj,selector))return
+    if(isCryptoKitClass(name)&&cryptoKitMessage(this,obj,selector))return
+    if(isNetworkClass(name)&&networkMessage(this,obj,selector))return
     if(!this.foundation.run('objc_message',obj,name,selector))throw new Error('Unsupported Objective-C message '+key)
   }
   resume(waiter,registers={}) {
@@ -1733,6 +1741,7 @@ export class Foundation extends Clipboard {
   close() {
     closeWebSockets(this)
     cleanupAudio(this)
+    cleanupNetwork(this)
     if(this._timers) {
       for(const timer of [...this._timers])invalidateTimer(this,timer)
       this._timers.clear()
@@ -1775,7 +1784,8 @@ export class Foundation extends Clipboard {
     if(this.foundation.dispatch(name))return
     if(animationImport(this,name)||spriteKitImport(this,name)||audioImport(this,name)||
       locationImport(this,name)||storeKitImport(this,name)||webViewImport(this,name)||
-      combineImport(this,name)||swiftDataImport(this,name))return
+      combineImport(this,name)||swiftDataImport(this,name)||uttypeImport(this,name)||
+      photosUIImport(this,name)||cryptoKitImport(this,name)||networkImport(this,name))return
     return super.dispatch(name)
   }
 }
