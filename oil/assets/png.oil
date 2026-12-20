@@ -15,12 +15,23 @@ const IDAT_SEEN:u64 = 15;
 const PALETTE:u64 = 256;
 const ALPHAS:u64 = 1024;
 
-fn png_header(p:u64[0..=266239], icon:bool) -> unit needs {native} {
+// Android byte-array attachments may have up to 2 Mi pixels. Filtered
+// rows fit in [1,10) MiB and the separate output in [12,20) MiB. Ordinary
+// resources, ImageDecoder files and the CgBI icon path keep their limits.
+const BITMAP_RGBA:u64 = 12582912;
+const BITMAP_PNG_PIXELS:u64 = 2097152;
+
+fn bitmap_dimensions(w:u64,h:u64) -> bool {
+    w > 0 && h > 0 && w <= 4096 && h <= 4096 && wrap_mul(w,h) <= BITMAP_PNG_PIXELS
+}
+export fn bitmap_png_limit() -> u64 { BITMAP_PNG_PIXELS }
+
+fn png_header(p:u64[0..=266239], icon:bool, bitmap:bool) -> unit needs {native} {
     let w = be32(p+8);
     let h = be32(p+12);
     if icon {
         if w == 0 || h == 0 || w > 2048 || h > 2048 { reject("Invalid icon size") }
-    } else { if !valid(w,h) { reject("Invalid image size") } };
+    } else { if !valid(w,h) && !(bitmap && bitmap_dimensions(w,h)) { reject("Invalid image size") } };
     let depth = packed_get(p+16);
     let color = packed_get(p+17);
     let packed = (color == 0 || color == 3) && (depth == 1 || depth == 2 || depth == 4);
@@ -58,7 +69,7 @@ private fn transparency_chunk(at:u64,n:u64) -> unit needs {native} {
         save(COLOR_KEY,key)
     }
 }
-fn png_chunks(length:u64, icon:bool, bundle:bool) -> unit needs {native} {
+fn png_chunks(length:u64, icon:bool, bundle:bool, bitmap:bool) -> unit needs {native} {
     if length < 8 || !png_signature(window(0)) { reject("Missing PNG signature") };
     save(PALETTE_COUNT,0); save(ALPHA_COUNT,0); save(COLOR_KEY,16777216); save(IDAT_SEEN,0);
     save(CURSOR,8);
@@ -79,7 +90,7 @@ fn png_chunks(length:u64, icon:bool, bundle:bool) -> unit needs {native} {
         if tag == CG_BI { save(OPTIMIZED,1) };
         if tag == IHDR {
             if size != 13 || width() != 0 { reject("Unsupported icon format") };
-            png_header(p,icon && !bundle)
+            png_header(p,icon && !bundle,bitmap)
         };
         if !icon && tag == PLTE { palette_chunk(pos+8,size) };
         if !icon && tag == TRNS { transparency_chunk(pos+8,size) };
@@ -143,13 +154,13 @@ fn convert_icon(w:u16, h:u16, c:u8) -> unit needs {native} {
         }
     }
 }
-fn expand_rgba(w:u16, h:u16, c:u8) -> unit needs {native} {
+fn expand_rgba(w:u16, h:u16, c:u8, out:u64[12582912..=20971520]) -> unit needs {native} {
     let key = cell(COLOR_KEY);
     for y in range(h) {
         for x in range(w) {
             let pixel = y*w+x;
             let src = RAW+pixel*c+y+1;
-            let dest = RGBA+pixel*4;
+            let dest = out+pixel*4;
             let r = packed_get(src);
             let g = if c > 2 { packed_get(src+1) } else { r };
             let b = if c > 2 { packed_get(src+2) } else { r };
@@ -160,12 +171,12 @@ fn expand_rgba(w:u16, h:u16, c:u8) -> unit needs {native} {
             byte(dest+3,if c == 2 || c == 4 { packed_get(src+sat_sub(c,1)) } else { if key == sample { 0 } else { 255 } })
         }
     };
-    frame(w,h,4,RGBA)
+    frame(w,h,4,out)
 }
 
 // Filtering always uses whole bytes, even when two, four or eight pixels
 // share a byte. Unpack most significant sample first and discard row padding.
-private fn expand_indices(w:u16,h:u16,stride:u32,depth:u8) -> unit needs {native} {
+private fn expand_indices(w:u16,h:u16,stride:u32,depth:u8,out:u64[12582912..=20971520]) -> unit needs {native} {
     let palette = cell(PNG_COLOR) == 3;
     let count = cell(PALETTE_COUNT);
     let alphas = cell(ALPHA_COUNT);
@@ -179,7 +190,7 @@ private fn expand_indices(w:u16,h:u16,stride:u32,depth:u8) -> unit needs {native
             let shift = sat_sub(8,(bit%8)+depth);
             let divisor = power(shift);
             let index = if divisor > 0 { (raw/divisor) & mask & 255 } else { 0 };
-            let dest = RGBA+(y*w+x)*4;
+            let dest = out+(y*w+x)*4;
             if palette {
                 if index >= count { reject("Invalid PNG palette index") };
                 let rgb = PALETTE+index*3;
@@ -192,7 +203,7 @@ private fn expand_indices(w:u16,h:u16,stride:u32,depth:u8) -> unit needs {native
             }
         }
     };
-    frame(w,h,4,RGBA)
+    frame(w,h,4,out)
 }
 
 // Ordinary bundle PNGs pass through unchanged. Apple CgBI icons use
@@ -200,8 +211,8 @@ private fn expand_indices(w:u16,h:u16,stride:u32,depth:u8) -> unit needs {native
 export fn decode_png(length:u64, icon:bool) -> bool needs {native} {
     begin(length);
     if length > 4294967295 || !icon && length > IMAGE_BYTES { reject("Invalid image size") };
-    png_chunks(length,icon,false);
-    decode_rows(icon)
+    png_chunks(length,icon,false,false);
+    decode_rows(icon,RGBA)
 }
 
 // Retain ordinary resource bytes. Apple-optimized PNG files are converted
@@ -210,15 +221,22 @@ export fn bundle_png(length:u64,budget:u64) -> u64 needs {native} {
     begin(length);
     if length < 45 || length > IMAGE_BYTES { 0 } else {
         let optimized=le32(window(0)+12)==CG_BI;
-        png_chunks(length,optimized,true);
+        png_chunks(length,optimized,true,false);
         let area=wrap_mul(width(),height());
         if area==0 || area>budget { 0 } else {
-            let decoded=decode_rows(optimized);
+            let decoded=decode_rows(optimized,RGBA);
             if !decoded { 0 } else { if optimized { 2 } else { 1 } }
         }
     }
 }
-private fn decode_rows(icon:bool) -> bool needs {native} {
+export fn decode_bitmap_png(length:u64) -> bool needs {native} {
+    begin(length);
+    if length < 45 || length > ANDROID_PNG_BYTES { false } else {
+        png_chunks(length,false,true,true);
+        decode_rows(false,BITMAP_RGBA)
+    }
+}
+private fn decode_rows(icon:bool,out:u64[12582912..=20971520]) -> bool needs {native} {
     let optimized = cell(OPTIMIZED) != 0;
     if icon && !optimized { false } else {
         let w = width() & 65535;
@@ -232,8 +250,8 @@ private fn decode_rows(icon:bool) -> bool needs {native} {
         if inflate_idat(optimized,n,RAW,expected+1) != expected { reject("Invalid icon data length") };
         unfilter(stride,h,c);
         if icon { convert_icon(w,h,c) } else {
-            if cell(PNG_COLOR) == 3 || depth < 8 { expand_indices(w,h,stride,depth) }
-            else { expand_rgba(w,h,c) }
+            if cell(PNG_COLOR) == 3 || depth < 8 { expand_indices(w,h,stride,depth,out) }
+            else { expand_rgba(w,h,c,out) }
         };
         true
     }

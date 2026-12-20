@@ -406,21 +406,25 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     // ImageDecoder passes only a bounded span of private VM bytes. Probe
     // dimensions first, then decode into an already budgeted raster after
     // the guest's onHeaderDecoded callback has selected its output size.
-    decode_raster(offset,size,id,w,h) {
+    decode_raster(offset,size,id,w,h,bitmap) {
       const bytes = oil.bytes.subarray(offset,offset+size)
       if (bytes.length !== size || !size || size > 1048576) return 0
-      const kind = imageInput(bytes,assetRules.image_decoder_kind)
+      const kind = imageInput(bytes,bitmap ? assetRules.bitmap_factory_kind : assetRules.image_decoder_kind)
       const sampled = kind === 'sampled-jpeg'
-      if (!sampled && kind !== 'jpeg' && kind !== 'png') return 0
+      const largePNG = kind === 'bitmap-png'
+      if (!largePNG && !sampled && kind !== 'jpeg' && kind !== 'png') return 0
       const width = assetRules.width(), height = assetRules.height()
-      const limit = sampled ? assetRules.jpeg_source_limit() : assetRules.max_pixels()
-      const header = dexHost.pack_bitmap_resource(width,height,limit,kind === 'png',bytes[25])
+      const outputLimit = largePNG ? assetRules.bitmap_png_limit() : assetRules.max_pixels()
+      const limit = sampled ? assetRules.jpeg_source_limit() : outputLimit
+      const header = dexHost.pack_bitmap_resource(width,height,limit,largePNG || kind === 'png',bytes[25])
       if (!id || !header) return header
-      if (!rasterIds.has(id) || !w || !h || w*h > assetRules.max_pixels()) return 0
+      if (!rasterIds.has(id) || !w || !h || w*h > outputLimit) return 0
       let decoded
-      if (sampled) {
+      if (sampled || largePNG) {
         try {
-          imageInput(bytes,assetRules.decode_sampled_jpeg,w,h)
+          if (largePNG) {
+            if (!imageInput(bytes,assetRules.decode_bitmap_png)) return 0
+          } else imageInput(bytes,assetRules.decode_sampled_jpeg,w,h)
           decoded = pixelBuffer()
         } catch { return 0 }
       } else decoded = decodeImage({[kind]:bytes,width,height})

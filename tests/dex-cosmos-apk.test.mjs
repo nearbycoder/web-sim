@@ -50,10 +50,21 @@ test('Cosmos · navigate a demo sheet, rename a chat and restore a queued messag
     const actions = [], update = fn => actions.push(fn)
     let prompts = 0
     const labels = []
+    const attachments = new Set()
+    let drewAttachment = false
     const guest = openDex(program, app, {
-      measure: (s, size) => s.length * size / 2, box() {}, label() {}, control() {}, raster() {},
+      measure: (s, size) => s.length * size / 2, box() {}, label() {}, control() {},
+      raster(action, id, x, y, w, h, rgba) {
+        if (action === 2) attachments.delete(id)
+        if (action === 5 && !x && !y && w === 1800 && h === 720 && rgba.length === w * h * 4) {
+          assert.ok(rgba.some(byte => byte !== rgba[0]))
+          attachments.add(id)
+        }
+      },
       operation(code, words, floats, label, target) {
         if (code === 12 && !target) labels.push(label)
+        if (code === 20 && !target && attachments.has(words[8]) &&
+            floats[6] > floats[4] && floats[7] > floats[5]) drewAttachment = true
       },
     }, strings, {
       profile, update, issuers, fetcher: globalThis.fetch,
@@ -146,11 +157,33 @@ test('Cosmos · navigate a demo sheet, rename a chat and restore a queued messag
         assert.equal(prompts, 2)
         assert.equal(attempts, 0)
         await tap('Try demo')
+        await advance(32)
       }
       assert.equal(find('Try demo'), undefined)
       assert.ok(find('New session'))
       assert.ok(labels.includes('Mine'))
       if (visit < 2) assert.ok(find(original))
+      if (!visit) {
+        // Opening this demo builds a 113,521-unit string, then probes,
+        // decodes and draws a PNG larger than a megapixel.
+        await tap('Draft ADR')
+        await advance(72)
+        assert.ok(find('Session details'))
+        assert.ok(labels.some(s => s.includes('ADR-014')))
+        // The preview sits above the newest messages on Pixel 7.
+        const x = display.px / 2, y = display.py * 0.3
+        assert.ok(guest.pointer(0, x, y))
+        for (let i = 1; i <= 10; i++) {
+          clock += 18
+          assert.ok(guest.pointer(2, x, y + display.py * i / 25))
+          await advance(1)
+        }
+        assert.ok(guest.pointer(1, x, y + display.py * 0.4))
+        await advance(24)
+        assert.ok(drewAttachment)
+        await tap('Back')
+        assert.ok(find(original))
+      }
       if (visit === 1) {
         await tap(original)
         assert.ok(labels.some(s => s.includes('Offline')))
