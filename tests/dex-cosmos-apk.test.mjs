@@ -48,6 +48,7 @@ test('Cosmos · navigate a demo sheet, rename a chat and restore a queued messag
     if (visit) assert.equal(digest(prefs.snapshot), saved)
     else assert.equal(prefs.snapshot, undefined)
     const actions = [], update = fn => actions.push(fn)
+    let prompts = 0
     const labels = []
     const guest = openDex(program, app, {
       measure: (s, size) => s.length * size / 2, box() {}, label() {}, control() {}, raster() {},
@@ -60,6 +61,19 @@ test('Cosmos · navigate a demo sheet, rename a chat and restore a queued messag
       store: { async load() { return { cookies: [] } }, async save() {} },
     }, prefs, {
       update, cooperativeIO: true, resourceNames, resourceValues,
+      offerURL(request, reply) {
+        // Observe the real handoff without opening a page, using credentials
+        // or printing the URL. Cancel, then simulate a provider denial.
+        const url = new URL(request.url)
+        assert.equal(request.type, 'authentication')
+        assert.equal(url.protocol, 'https:')
+        assert.equal(url.searchParams.get('code_challenge_method'), 'S256')
+        assert.equal(url.searchParams.get('code_challenge')?.length, 43)
+        const state = url.searchParams.get('state')
+        assert.ok(state && request.callback)
+        if (++prompts === 1) reply()
+        else reply(url.searchParams.get('redirect_uri') + '?error=access_denied&state=' + encodeURIComponent(state))
+      },
       request: (_name, reply) => reply(false),
       classResource: path => readClassResource(binary, path),
       resourceXML: id => readResourceXML(binary, resources, id),
@@ -125,7 +139,14 @@ test('Cosmos · navigate a demo sheet, rename a chat and restore a queued messag
       guest.connectivity(false, false)
       guest.configure(display, false)
       await advance(24)
-      if (!visit) await tap('Try demo')
+      if (!visit) {
+        await tap('Sign in with Augment')
+        assert.equal(prompts, 1)
+        await tap('Sign in with Augment')
+        assert.equal(prompts, 2)
+        assert.equal(attempts, 0)
+        await tap('Try demo')
+      }
       assert.equal(find('Try demo'), undefined)
       assert.ok(find('New session'))
       assert.ok(labels.includes('Mine'))

@@ -3,6 +3,7 @@
 import makeDex from '../wasm/dex.mjs'
 import makeDexHost from '../wasm/dexhost.mjs'
 import { androidHttps } from './https.mjs'
+import { browserIntent } from './browser.mjs'
 import { androidKeys } from './keys.mjs'
 import { androidKeyStore } from './keystore.mjs'
 import { androidSQLite } from './sqlite.mjs'
@@ -93,7 +94,7 @@ function doubles() {
 
 /**
  * @param {Uint8Array|Uint8Array[]} dex
- * @param {{android?:{activity:string,application?:string,target?:number,applicationFlags?:number,processLifecycle?:boolean,workManager?:boolean,components?:{name:string,receiver:boolean,enabled:boolean}[],widgetProviders?:string[],services?:{name:string,types:number}[],servicePermissions?:string[],permissions?:string[],internet?:boolean,networkSecurityConfig?:boolean},revision?:string,bundle:string,title:string,version?:string,build?:string}} app
+ * @param {{android?:{activity:string,browserReturns?:{activity:string,scheme:string,host:string,path?:string}[],application?:string,target?:number,applicationFlags?:number,processLifecycle?:boolean,workManager?:boolean,components?:{name:string,receiver:boolean,enabled:boolean}[],widgetProviders?:string[],services?:{name:string,types:number}[],servicePermissions?:string[],permissions?:string[],internet?:boolean,networkSecurityConfig?:boolean},revision?:string,bundle:string,title:string,version?:string,build?:string}} app
  * @param {{
  *   measure:(value:string,size:number,bold:boolean,face?:number)=>number,
  *   fontMetric?:(size:number,bold:boolean,slot:number,face?:number)=>number,
@@ -124,6 +125,7 @@ function doubles() {
  *   request?:(name:string,reply:(granted:boolean)=>void)=>void,
  *   post?:(title:string,body:string,data:Record<string,unknown>)=>boolean|void,
  *   cancelNotification?:(id?:number,tag?:string)=>void,
+ *   offerURL?:(request:{type:"external"|"authentication",url:string,callback?:{scheme:string,host:string,path:string}},reply:(value?:string)=>void)=>void,
  *   pickerUnavailable?:(reason:'directory'|'capacity'|'busy'|'unsupported')=>void,
  *   isActive?:()=>boolean, update?:(action:()=>unknown)=>void, cooperativeIO?:boolean,
  * }} [services]
@@ -151,7 +153,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   }
   const symbol = span => string(span).slice(0, 128).replace(/[\x00-\x1f\x7f]/g, '')
   const displayText = (span, caps) => caps ? string(span).toUpperCase() : string(span)
-  let closed=false, paused=false
+  let closed=false, paused=false, pendingURL
+
   const deferred=[]
   const active = () => !closed && !paused && !oil.finished() && (services?.isActive?.() ?? true)
   // Permission replies and independent guest workers can finish while
@@ -511,6 +514,23 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         if (active()) services.pickerUnavailable?.(reason)
       })
     },
+    offer_url(spec) {
+      if (!services?.offerURL || pendingURL || !active() || Math.floor(spec/0x100000000) > 8192) return false
+      const link = browserIntent(string(spec,oil,true), app.android?.browserReturns)
+      if (!link) return false
+      pendingURL = link
+      dispatch(()=>{
+        if (pendingURL !== link) return false
+        services.offerURL(link.request, value=>{
+          if (pendingURL !== link || closed) return
+          pendingURL = undefined
+          const result = link.accept?.(value)
+          if (result) dispatch(()=>oil.browser_return(result.activity,result.url))
+        })
+        return false
+      })
+      return true
+    },
     prompt_permission(ticket,name) {
       // Never re-enter an executing Activity, even for immediate decisions.
       dispatch(()=>{
@@ -734,6 +754,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   function stopServices() {
     inspector=undefined
     closed=true
+    pendingURL=undefined
     deferred.length=0
     keys.close()
     https.close()

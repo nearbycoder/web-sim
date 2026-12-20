@@ -3,13 +3,15 @@ import type { App } from './types'
 
 type Assets=Record<string,string>|{images:Record<string,string>,resources:Record<string,string>}
 type CatalogApp=App & {apkIconVersion?:number}
-type Package={app:CatalogApp,program:ArrayBuffer,assets:Assets}
-type IconSource=Pick<App,'id'|'bundle'|'revision'|'icon'>
+export type Package={app:CatalogApp,program:ArrayBuffer,assets:Assets}
 type DexResult={dex:Uint8Array|Uint8Array[],archive:ArrayBuffer,resourceConfiguration?:{key:number,mask:number},strings:Map<number,string>,
   resourceNames:Map<number,[string,string]>,resourceValues:Map<number,{type:number,data:number,string?:string,density?:number}>,
+  browserReturns?:NonNullable<App['android']>['browserReturns'],
   application?:string,applicationFlags:number,processLifecycle:boolean,widgetProviders:string[],needsIssuers:boolean,
   services:{name:string,types:number}[],servicePermissions:string[],
   internet:boolean,networkSecurityConfig:boolean,verifiedBaseConfig:boolean,localHttp:number,permissions:string[]}
+
+type IconSource=Pick<App,'id'|'bundle'|'revision'|'icon'>
 const androidHeaders={[library.runtime_header()]:'android'}
 const done=<T>(req:IDBRequest<T>)=>new Promise<T>((resolve,reject)=>{
   req.onsuccess=()=>resolve(req.result)
@@ -94,6 +96,8 @@ export async function refreshPackageIcons(apps:CatalogApp[],changed:(app:App,ico
   }
 }
 
+// Share the archive policy, worker and DEX verification between the persistent
+// desktop library and the browser-only Studio's short-lived launch buffer.
 async function decode<T>(name:string,input:unknown,transfer:Transferable[]=[],signal?:AbortSignal):Promise<T> {
   signal?.throwIfAborted()
   const worker=new Worker('/ui/import-worker.js',{name})
@@ -112,6 +116,18 @@ async function decode<T>(name:string,input:unknown,transfer:Transferable[]=[],si
     worker.terminate()
     clearTimeout(timer)
   }
+}
+
+export async function unpackFile(file:File,signal?:AbortSignal) {
+  const kind=checkPackage(file.name,file.size)
+  return decode<Package>(library.worker_task(kind),file,[],signal)
+}
+
+export async function unpackDex(app:App,archive:ArrayBuffer,signal:AbortSignal,density:number,dark:boolean) {
+  const {needsIssuers,verifiedBaseConfig,localHttp,archive:source,resourceConfiguration,strings,resourceNames,resourceValues,...program}=await decode<DexResult>(
+    library.worker_task('dex'),{archive,sha256:app.hashes?.apk,density,dark},[archive],signal)
+  const resources={source:new Uint8Array(source),resourceConfiguration,strings,resourceNames,resourceValues,verifiedBaseConfig,localHttp}
+  return {...program,resources,needsIssuers}
 }
 
 // Only public CA metadata from the same server as the guest HTTPS client.
@@ -135,17 +151,15 @@ export async function apkProgram(app:App,signal:AbortSignal,density:number,dark:
     if(!res.ok)throw new Error(library.package_error('read_apk'))
     archive=await res.arrayBuffer()
   }
-  const {needsIssuers,verifiedBaseConfig,localHttp,archive:source,resourceConfiguration,strings,resourceNames,resourceValues,...program}=await decode<DexResult>(
-    library.worker_task('dex'),{archive,sha256:app.hashes?.apk,density,dark},[archive],signal)
-  const resources={source:new Uint8Array(source),resourceConfiguration,strings,resourceNames,resourceValues,verifiedBaseConfig,localHttp}
-  return {...program,resources,issuers:needsIssuers?await publicIssuers(signal):undefined}
+  const {needsIssuers,...program}=await unpackDex(app,archive,signal,density,dark)
+  return {...program,issuers:needsIssuers?await publicIssuers(signal):undefined}
 }
 
 export async function installFile(file:File,apps:App[]) {
-  const kind=checkPackage(file.name,file.size),pack=await decode<Package>(library.worker_task(kind),file)
+  const pack=await unpackFile(file)
   const previous=apps.find(a=>samePackage(pack.app,a))
   if(previous)return previous
-  if(kind==='APK')pack.app.apkIconVersion=apkIconVersion
+  if(pack.app.engine==='APK')pack.app.apkIconVersion=apkIconVersion
   const db=await open()
   try {
     await new Promise<void>((resolve,reject)=>{

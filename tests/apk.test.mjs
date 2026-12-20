@@ -87,8 +87,9 @@ test('only a verified companion with the same bundle and release digest can repl
   assert.equal(library.runtime_for('APK','Unity',true),'android')
   attachCompanion(app,[])
   assert.equal(runtime(),'apk')
-  assert.equal(library.can_offer_reference('apk',true),true)
-  assert.equal(library.can_offer_reference('apk',false),false)
+  assert.equal(library.can_offer_reference('apk',true,false),false)
+  assert.equal(library.can_offer_reference('apk',true,true),true)
+  assert.equal(library.can_offer_reference('apk',false,true),false)
 })
 
 test('browser install worker keeps the whole APK, checks the digest and never requests the iOS codec',async t=>{

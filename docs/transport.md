@@ -33,7 +33,9 @@ WEB_SIM_HTTP_ORIGINS=http://127.0.0.1:8787 npm run dev
 
 Exceptions apply to **every guest using that server**. Supply comma-separated origins without paths, credentials or wildcards. Public destinations remain available. The simulator listener, link-local and reserved addresses stay blocked. HTTPS certificate checks and the DEX runtime's HTTPS requirement still apply.
 
-## Browser sign-in for iOS
+## Browser sign-in
+
+On desktop, compatible iOS apps and Android APKs can ask to open a sign-in page. Android browser requests use an implicit HTTPS VIEW intent. Web Sim supports an authorization code return using S256 PKCE and a matching state when the APK declares one eligible, exported VIEW activity with DEFAULT and BROWSABLE categories and a literal private scheme and host. The original launcher can receive a new intent, or a short-lived callback activity can process the return and finish. Web Sim does not register a scheme with your operating system. Providers that only open a native app may require testing on a real device.
 
 Web Sim opens a regular browser tab. For an isolated test, start Web Sim in a separate browser profile. An app's ephemeral-session preference cannot create a private browser window.
 

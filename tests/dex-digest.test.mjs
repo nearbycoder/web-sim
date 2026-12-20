@@ -41,6 +41,20 @@ class Checks {
         return digest.getDigestLength() + "/" + accept + "/" + encoded(digest.digest())
             + "/" + encoded(MessageDigest.getInstance("sHa1").digest(sample));
     }
+    static String mainThread() throws Exception {
+        byte[] value = "A local café 🌗".getBytes("UTF-8");
+        MessageDigest d = MessageDigest.getInstance("SHA-256");
+        d.update((byte)42);
+        d.reset();
+        d.update(value, 0, 2);
+        d.update(value, 2, value.length - 2);
+        byte[] first = d.digest();
+        byte[] empty = d.digest();
+        byte[] next = d.digest(value);
+        first[0] = 0;
+        return d.getDigestLength() + "/" + encoded(next) + "/" + encoded(empty)
+            + "/" + encoded(MessageDigest.getInstance("sHa256").digest(value));
+    }
 }`
 const android = `
 class DigestWorker extends Activity implements Runnable {
@@ -61,7 +75,7 @@ let fixture
 function launch(t, activity) {
   fixture ??= javaFixture({
     imports:'import java.security.*; import java.util.Base64;',
-    checks, android, names:['cacheKey','lookup','websocket'], minApi:26,
+    checks, android, names:['cacheKey','lookup','websocket','mainThread'], minApi:26,
   })
   const updates = [], labels = []
   const guest = openDex(fixture.dex, {android:{activity,target:35},bundle:'example.probe',title:'Probe'},
@@ -91,5 +105,11 @@ test('WebSocket accept digest and SHA-1 reset match the JDK with no transport', 
   const {draw,updates} = launch(t, 'Checkwebsocket')
   assert.equal(draw(),fixture.expected[2])
   assert.match(draw(),/^20\/s3pPLMBiTxaQ9kYGzzhZRbK\+xOo=\//)
+  assert.deepEqual(updates,[])
+})
+
+test('SHA-256 completes synchronously in Activity.onCreate, with no worker or network', sdkTest, t => {
+  const {draw,updates} = launch(t, 'CheckmainThread')
+  assert.equal(draw(),fixture.expected[3])
   assert.deepEqual(updates,[])
 })

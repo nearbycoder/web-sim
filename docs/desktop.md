@@ -32,6 +32,8 @@ web-sim "/path/to/My App.apk"
 
 Use trusted test builds and test accounts. A supported app can issue [network requests](transport.md). A successful import confirms that Web Sim read the package. Some builds will still stop at an unsupported framework call. [Check compatibility](../README.md#what-runs) before depending on an app for automated testing.
 
+**APK execution is built in.** A normal desktop launch needs no Android SDK, emulator or second process. If an app stops, Web Sim keeps its original error visible and offers **Retry**. Only an explicitly configured, matching [reference device](android-reference.md) offers a separate launch target. [Browser sign-in](transport.md#browser-sign-in) asks for confirmation before opening a provider.
+
 ## Repeat a test from the terminal
 
 Start with one simulator tab and drop **Tally.ipa** onto it. In a second terminal use the label that the app exposes, including the full-width plus sign.

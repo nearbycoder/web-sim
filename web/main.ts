@@ -186,7 +186,7 @@ referenceButton.onclick = async () => {
   const selected = s.app
   referenceButton.disabled = true
   try { run('shell_reference', selected, (await (await fetch('/api/builds?reference=1', { cache: 'no-store' })).json()).device) }
-  catch { if (s.app === selected) $('load-message').textContent = 'Could not reach the Android emulator.' }
+  catch { if (s.app === selected) notice('Could not reach the reference device.') }
   finally { referenceButton.disabled = false }
 }
 function toggleAudio() {

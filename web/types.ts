@@ -16,6 +16,7 @@ export type App = {
   programId?: string
   companion?: {id:string,engine:string}
   android?: {
+    browserReturns?:{activity:string,scheme:string,host:string,path?:string}[]
     activity:string,application?:string,applicationFlags?:number,processLifecycle?:boolean,widgetProviders?:string[],permissions:string[],internet?:boolean,networkSecurityConfig?:boolean,target:number,dexCount:number,nativeLibraries:number,
     compose:boolean,unity:boolean,requiresSplits:boolean,
   }

@@ -2,6 +2,7 @@
 // and all private-key operations. No host credentials, trusted issuers or
 // shared key cache are accessible from this task.
 import { md5, sha1 } from '@noble/hashes/legacy.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 
 const rsa = {name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'}
 export function androidKeys(oil, dispatch) {
@@ -84,11 +85,16 @@ export function androidKeys(oil, dispatch) {
       const result = bits ? generate(bits) : sign(keyAt,keyLength,at,length)
       result.then(bytes=>deliver(id,bytes),()=>deliver(id,[new Uint8Array(),new Uint8Array()]))
     },
-    requestDigest(id,at,length,arrayType,useSha1=false) {
+    requestDigest(id,at,length,arrayType,width) {
       if (!subtle || pending.has(id)) throw new Error('Invalid Android digest request.')
-      // Cache keys and WebSocket handshakes require no I/O slot.
-      // The VM checks the destination type and copies into a fresh byte[].
-      if (id === 0) return oil.import_der(arrayType,(useSha1 ? sha1 : md5)(digestInput(at,length)))
+      // Main-looper digests return a fresh byte[] before Java resumes.
+      // SHA-256 on worker threads still uses asynchronous Web Crypto.
+      if (id === 0) {
+        const hash = width === 16 ? md5 : width === 20 ? sha1 : width === 32 ? sha256 : undefined
+        if (!hash) throw new Error('Invalid Android digest size.')
+        return oil.import_der(arrayType,hash(digestInput(at,length)))
+      }
+      if (width !== 32) throw new Error('Invalid Android worker digest size.')
       pending.set(id,[])
       digest(at,length).then(bytes=>deliver(id,bytes),()=>deliver(id,[new Uint8Array(),new Uint8Array()]))
       return 0

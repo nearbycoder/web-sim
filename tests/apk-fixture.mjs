@@ -12,7 +12,7 @@ export function chunk(type,header,...data) {
   return Buffer.concat([words(type|header<<16,8+body.length),body])
 }
 export function androidXML({packageName='example.folds',application,wide=false,launch=true,split=false,required=false,enabled=true,
-  internet,permissionTag='uses-permission',networkConfig=false,renamed=false,namespace=true,appAttributes={},widgets=[],targetSdkVersion=35}={}) {
+  internet,permissionTag='uses-permission',networkConfig=false,renamed=false,namespace=true,appAttributes={},activities=[],widgets=[],targetSdkVersion=35}={}) {
   const strings=[],chunks=[],ids=[]
   function ref(value) {
     let i=strings.indexOf(value)
@@ -22,7 +22,7 @@ export function androidXML({packageName='example.folds',application,wide=false,l
   function tag(name,attributes={},children=()=>{}) {
     const list=Object.entries(attributes).map(([key,value])=>{
       const string=typeof value==='string',type=string?3:key==='networkSecurityConfig'||key==='resource'?1:16
-      const android=namespace&&(['name','enabled','maxSdkVersion','networkSecurityConfig','resource'].includes(key)||Object.hasOwn(appAttributes,key))
+      const android=namespace&&(['name','enabled','exported','scheme','host','path','process','permission','maxSdkVersion','networkSecurityConfig','resource'].includes(key)||Object.hasOwn(appAttributes,key))
       const name=ref(renamed&&key==='networkSecurityConfig'?'resource_attribute':key)
       if((renamed||networkConfig==='android')&&key==='networkSecurityConfig')ids[name]=16844071
       return words(android?ref('http://schemas.android.com/apk/res/android'):-1,name,
@@ -47,6 +47,11 @@ export function androidXML({packageName='example.folds',application,wide=false,l
           if(metadata)tag('meta-data',{name:'android.appwidget.provider',resource})
         })
       }
+      for(const {attrs,filters} of activities) tag('activity',attrs,()=>{
+        for(const filter of filters) tag('intent-filter',{},()=>{
+          for(const [key,data] of filter) tag(key,data)
+        })
+      })
       // Two disjoint intent filters must never combine to form a launcher.
       tag('activity',{name:'.Detail'},()=>{
         tag('intent-filter',{},main)
