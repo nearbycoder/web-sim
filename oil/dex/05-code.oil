@@ -1,6 +1,10 @@
-// A code item is decoded once, before entering it. A byte at each code
-// unit marks an instruction start (its width), a payload (255), or data
-// (zero). Distinct methods cannot donate branch targets to each other.
+// Decode a code item once before entering it. A nibble at each code unit
+// marks an instruction start (its width), a payload (15), or data (zero).
+// Fill low nibbles first, then high nibbles in the same byte range. This
+// keeps reads on one predictable branch for an entire bank, including
+// when a method straddles the boundary. No marks share a logical index.
+const MARK_BANK:u64 = MARK_END-BOUNDARIES;
+const PAYLOAD_MARK:u64 = 15;
 const PC:u64 = 0;
 const CODE:u64 = 1;
 const UNITS:u64 = 2;
@@ -19,6 +23,18 @@ const STACK_END:u64 = 17672;
 const FRAME_HEADER:u64 = 8;
 const REGISTER_LIMIT:u64 = 256;
 
+fn code_mark(index:u64) -> u64 needs { native } {
+    if index < MARK_END { packed_get(index) & 15 }
+    else { packed_get(wrap_sub(index,MARK_BANK))/16 }
+}
+private fn write_mark(index:u64,value:u64) -> unit needs { native } {
+    if index < MARK_END {
+        let stored = packed_set(index,value);
+    } else {
+        let addr = wrap_sub(index,MARK_BANK);
+        let stored = packed_set(addr,(packed_get(addr) & 15) | wrap_mul(value,16));
+    }
+}
 private fn instruction_width(op:u64) -> u64 needs { native } {
     // 10x, 11x, 12x, 11n, 10t and /2addr.
     if op == 0 || op == 1 || op == 4 || op == 7 || op >= 10 && op <= 18 || op == 29 || op == 30 ||
@@ -50,7 +66,7 @@ private fn verify_code(m:u64,at:u64,n:u64) -> u64 needs { native } {
     let key = method_slot(m)+3;
     if cell(key) == 0 {
         let start = sat_add(BOUNDARIES,cell(NCODE));
-        check(n > 0 && n <= 65536 && sat_add(start,n) <= CHARS,"DEX code limit exceeded",n);
+        check(n > 0 && n <= 65536 && sat_add(start,n) <= MARK_END+MARK_BANK,"DEX code limit exceeded",n);
         charge(n);
         bump(NCODE,n);
         save(52,0);
@@ -60,7 +76,7 @@ private fn verify_code(m:u64,at:u64,n:u64) -> u64 needs { native } {
             let code = half(pos);
             let data = code != 0 && (code & 255) == 0;
             let width = if data { payload_width(pos,code/256) } else { instruction_width(code & 255) };
-            let mark = packed_set(sat_add(start,pc),if data { 255 } else { width & 255 });
+            write_mark(sat_add(start,pc),if data { PAYLOAD_MARK } else { width });
             bump(52,width)
         };
         check(cell(52) == n,"Truncated DEX instruction or payload",m);
@@ -70,25 +86,25 @@ private fn verify_code(m:u64,at:u64,n:u64) -> u64 needs { native } {
 }
 fn mark_at(f:u64,pc:u64) -> u64 needs { native } {
     if pc >= cell(sat_add(f,UNITS)) { stop("DEX branch or program counter outside method",pc) };
-    packed_get(sat_add(cell(sat_add(f,MARKS)),pc))
+    code_mark(sat_add(cell(sat_add(f,MARKS)),pc))
 }
 fn width_at(f:u64,pc:u64) -> u64 needs { native } {
     if pc >= cell(sat_add(f,UNITS)) { stop("DEX branch or program counter outside method",pc) };
-    let mark = packed_get(sat_add(cell(sat_add(f,MARKS)),pc));
+    let mark = code_mark(sat_add(cell(sat_add(f,MARKS)),pc));
     if mark < 1 || mark > 5 { stop("DEX branch is not an instruction boundary",pc) };
     mark
 }
 fn jump(f:u64,pc:u64,delta:u64) -> unit needs { native } {
     let target = wrap_add(pc,delta) & WORD;
     if target >= cell(sat_add(f,UNITS)) { stop("DEX branch or program counter outside method",target) };
-    let mark = packed_get(sat_add(cell(sat_add(f,MARKS)),target));
+    let mark = code_mark(sat_add(cell(sat_add(f,MARKS)),target));
     if mark < 1 || mark > 5 { stop("DEX branch is not an instruction boundary",target) };
     let stored = put_cell(sat_add(f,PC),target);
 }
 fn payload_at(f:u64,pc:u64,delta:u64,tag:u64) -> u64 needs { native } {
     let target = wrap_add(pc,delta) & WORD;
     let at = sat_add(cell(sat_add(f,CODE)),target*2);
-    check(mark_at(f,target) == 255 && half(at) == wrap_mul(tag,256),"Invalid DEX payload reference",target);
+    check(mark_at(f,target) == PAYLOAD_MARK && half(at) == wrap_mul(tag,256),"Invalid DEX payload reference",target);
     at
 }
 fn reg_at(f:u64,index:u64) -> u64 needs { native } {
@@ -241,7 +257,7 @@ fn validate_call(m:u64,shared:bool,n:u64) -> unit needs { native } {
             } else {
                 let s0 = put_cell(62,first);
                 for i in range(pcount) {
-                    let t = half(sat_add(params,sat_add(4,wrap_mul(2,i))));
+                    let t = type_at(params,i);
                     let index = cell(62);
                     if index >= n { stop("Missing DEX argument",m) };
                     if wide_type(t) {

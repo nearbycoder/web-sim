@@ -1,0 +1,107 @@
+// Validate top-level sources for sqlite3_prepare and expose column names
+// before the first step. Execution resolves view and CTE definitions later.
+extern fn nested_columns(db:u64, query:u64) -> u64 needs {native};
+
+fn require_table(store:u64, name:u64) -> u64 needs {native} {
+    let table = map_get(prop(store, "tables"), lower(name));
+    if table == 0 { sql_error("no such table: ", name) };
+    table
+}
+
+private fn cte_columns(stmt:u64) -> u64 needs {native} {
+    let entries = prop(stmt, "ctes");
+    let result = new_map();
+    for i in range(size(entries)) {
+        let cte = item(entries, i);
+        let names = prop(cte, "cols");
+        map_set(result, lower(prop(cte, "name")), if names == 0 { array() } else { names })
+    };
+    result
+}
+
+private fn validate_source(store:u64, source:u64, ctes:u64) -> unit needs {native} {
+    if is_text(prop(source, "kind"), "TABLE") {
+        let name = prop(source, "name");
+        let key = lower(name);
+        if !schema_table(key) && !map_has(ctes, key) && !map_has(prop(store, "tables"), key)
+            && !map_has(prop(store, "views"), key) { sql_error("no such table: ", name) }
+    }
+}
+
+private fn validate_from(store:u64, query:u64, ctes:u64) -> unit needs {native} {
+    let from = prop(query, "from");
+    if from != 0 {
+        validate_source(store, prop(from, "base"), ctes);
+        let joins = prop(from, "joins");
+        for i in range(size(joins)) { validate_source(store, prop(item(joins, i), "right"), ctes) }
+    }
+}
+
+fn row_change(kind:u64) -> bool needs {native} {
+    is_text(kind, "INSERT") || is_text(kind, "UPDATE") || is_text(kind, "DELETE")
+}
+
+export fn validate_statement(db:u64, stmt:u64) -> unit needs {native} {
+    let kind = prop(stmt, "kind");
+    let store = db_store(db);
+    if row_change(kind) { let table = require_table(store, prop(stmt, "tableName")); };
+    if is_text(kind, "SELECT") { validate_from(store, stmt, new_map()) };
+    if is_text(kind, "COMPOUND_SELECT") {
+        let ctes = cte_columns(stmt);
+        validate_from(store, prop(stmt, "left"), ctes);
+        let branches = prop(stmt, "compounds");
+        for i in range(size(branches)) { validate_from(store, prop(item(branches, i), "right"), ctes) }
+    }
+}
+
+fn column_source(alias:u64, columns:u64) -> u64 needs {native} {
+    let meta = object();
+    put(meta, "alias", alias);
+    put(meta, "columns", columns);
+    meta
+}
+
+private fn add_source(db:u64, store:u64, sources:u64, source:u64, ctes:u64) -> unit needs {native} {
+    let alias = prop(source, "alias");
+    if is_text(prop(source, "kind"), "TABLE") {
+        let name = prop(source, "name");
+        let key = lower(name);
+        let table = map_get(prop(store, "tables"), key);
+        let names = if schema_table(key) { schema_columns() } else {
+            if table != 0 { column_names(table) } else { map_get(ctes, key) }
+        };
+        if names != 0 { append(sources, column_source(if truth(alias) { alias } else { name }, names)) }
+    } else {
+        append(sources, column_source(or_else(alias, text("")), nested_columns(db, prop(source, "subquery"))))
+    }
+}
+
+private fn select_columns(db:u64, stmt:u64, ctes:u64) -> u64 needs {native} {
+    let sources = array();
+    let from = prop(stmt, "from");
+    if from != 0 {
+        let store = db_store(db);
+        add_source(db, store, sources, prop(from, "base"), ctes);
+        let joins = prop(from, "joins");
+        for i in range(size(joins)) { add_source(db, store, sources, prop(item(joins, i), "right"), ctes) }
+    };
+    expand_columns(prop(stmt, "items"), sources)
+}
+
+export fn infer_columns(db:u64, stmt:u64) -> u64 needs {native} {
+    let kind = prop(stmt, "kind");
+    if is_text(kind, "PRAGMA") { pragma_columns(stmt) } else {
+    if is_text(kind, "SELECT") { select_columns(db, stmt, new_map()) } else {
+    if is_text(kind, "COMPOUND_SELECT") {
+        let left = prop(stmt, "left");
+        if is_text(prop(left, "kind"), "SELECT") { select_columns(db, left, cte_columns(stmt)) }
+        else { value_columns(item(prop(left, "rows"), 0)) }
+    } else {
+    if row_change(kind) && prop(stmt, "returning") != 0 {
+        let table = map_get(prop(db_store(db), "tables"), lower(prop(stmt, "tableName")));
+        let sources = if table == 0 { array() } else {
+            single(column_source(table_alias(stmt, table), column_names(table)))
+        };
+        expand_columns(prop(stmt, "returning"), sources)
+    } else { array() }}}}
+}

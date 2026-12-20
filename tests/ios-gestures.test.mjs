@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { runInNewContext } from 'node:vm'
 import { buildSync } from 'esbuild'
@@ -14,10 +15,10 @@ const {outputFiles}=buildSync({stdin:{contents:`
   export {Paint} from './web/paint'
 `,resolveDir:process.cwd()},bundle:true,format:'iife',globalName:'ui',write:false})
 
-function fixture(scene,display=metrics(byId.get('iphone-15'))) {
+function fixture(scene,display=metrics(byId.get('iphone-15')),clock=performance) {
   const timers=new Map(),events=[],refreshIDs=[]
   const realm={
-    performance,clearTimeout:id=>timers.delete(id),
+    performance:clock,clearTimeout:id=>timers.delete(id),
     window:{setTimeout:(fn,delay)=>{timers.set(fn,delay);return fn}},
     document:{createElementNS:()=>({setAttribute(){},appendChild(){}})},
     XMLSerializer:class {serializeToString(){return '<svg/>'}},
@@ -77,7 +78,10 @@ test('a sheet grabber follows the finger and never refreshes the list behind it'
   const scene=listing()
   const modal={sheet:1,elements:[button(30,'Child')]}
   scene.tree.push(modal)
-  const {g,p,draw,events,at,drag}=fixture(scene)
+  // This test isolates distance thresholds. Rendering time under load can
+  // turn the same scripted 46-point drag into a velocity-driven dismissal.
+  let ms=0
+  const {g,p,draw,events,at,drag}=fixture(scene,undefined,{now:()=>ms+=120})
   const start=at('Dismiss sheet')
   g.touch('down',start)
   g.touch('move',{...start,y:start.y+46})
@@ -193,6 +197,48 @@ test('a transient worker menu retains its full action ID through rendering and t
   assert.deepEqual(Array.from(p.inspect().controls,c=>c.label),['Select option'])
   tap(at('Select option'))
   assert.deepEqual(events,[id])
+})
+
+const axolotl='.work/github-ipas/Axolotl-iOS.ipa'
+test('Axolotl settings retain the tapped row as the font menu anchor and dispatch real option actions',{
+  skip:!existsSync(axolotl)&&'Axolotl development IPA is unavailable',
+},async t=>{
+  const {Views}=await import('../runtime/ios/views.mjs')
+  const {loadOil}=await import('../runtime/ios/oil.mjs')
+  const {loadUnicorn}=await import('../runtime/ios/unicorn.mjs')
+  const {unpackIPA}=await import('../runtime/ios/package.mjs')
+  const {default:MUnicorn}=await import('@alexaltea/unicorn-js/aarch64')
+  const {app,binary,resources,images}=await unpackIPA(await readFile(axolotl))
+  const oil=await loadOil(await readFile('public/ios.wasm'))
+  const display=metrics(byId.get('iphone-duo'))
+  const blocked=()=>assert.fail('Unexpected external request')
+  const guest=new Views(await loadUnicorn(MUnicorn),binary,{oil,bundle:app.bundle,display,app,resources,images,
+    request:blocked,webSocket:blocked,authenticate:blocked,openURL:blocked})
+  t.after(()=>guest.close())
+  guest.launch(app.bundle)
+  const frame=()=>({tree:guest.tree,menu:guest.menu?.elements,canGoBack:guest.canGoBack})
+  const scene=frame()
+  const {g,p,events,tap,point,draw}=fixture(scene,display)
+  const selection=title=>guest.tree.find(page=>page.type==='AppearanceSettings')?.elements
+    .find(e=>e.kind==='picker'&&e.text===title)?.children.find(e=>e.selected)?.text
+  for(const label of ['Settings','Dark','Font','New York','Light','Font','Menlo']){
+    const row=p.controls.find(hit=>hit.label===label)
+    assert.ok(row,label)
+    tap(point(row))
+    assert.equal(events.length,1,label)
+    guest.activate(events.pop())
+    Object.assign(scene,frame())
+    g.frame(scene)
+    draw()
+    if(label==='Font'){
+      assert.equal(g.menu.items.length,9)
+      for(const field of ['x','y','width','height'])assert.equal(g.menu.anchor[field],row[field])
+      assert.ok(!p.controls.some(hit=>hit.label==='Font'))
+    }else if(label!=='Settings'){
+      assert.equal(g.menu,undefined)
+      assert.equal(selection(['Dark','Light'].includes(label)?'Appearance':'Font'),label)
+    }
+  }
 })
 
 const demo=process.env.WEB_SIM_TEST_DEMO_IPA

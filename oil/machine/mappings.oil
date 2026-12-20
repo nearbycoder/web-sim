@@ -10,12 +10,15 @@ const STACK_SIZE:u64 = 8388608;
 const MAP_CHUNK:u64 = 524288;
 const HEAP_CHUNK:u64 = 1048576;
 const PAGE:u64 = 4096;
+const WRITABLE_START:u64 = 30;
+const WRITABLE_END:u64 = 31;
 
 extern fn map_pages(addr:u64,size:u64,flags:u64) -> unit needs {native};
 extern fn map_image(addr:u64,size:u64) -> unit needs {native};
 extern fn protect_pages(addr:u64,size:u64,flags:u64) -> unit needs {native};
 extern fn segment_field(index:u64,key:bytes) -> u64 needs {native};
 extern fn segment_named(index:u64,name:bytes) -> bool needs {native};
+extern fn image_range(start:u64,end:u64,immutable:bool,code:bool) -> unit needs {native};
 
 export fn start_process(fetch_prot:u64) -> u64 needs {native} {
     configure(DYLD,DYLD_SIZE,fetch_prot)
@@ -34,12 +37,43 @@ export fn grow_heap(committed:u64,top:u64) -> u64 needs {native} {
 }
 private fn executable(i:u64) -> bool needs {native} { (segment_field(i,"protection") & 4)!=0 }
 
+// The JIT may store directly into a single writable data segment. Clip
+// it to the mapped image and disable the shortcut on any immutable overlap.
+export fn writable_start() -> u64 needs {native} { cell(WRITABLE_START) }
+export fn writable_size() -> u64 needs {native} { sat_sub(cell(WRITABLE_END),writable_start()) }
+private fn writable_range(lo:u64,hi:u64) -> unit needs {native} {
+    save(WRITABLE_START,lo);
+    save(WRITABLE_END,hi)
+}
+private fn clipped_segment(i:u64,base:u64,end:u64) -> Bounds needs {native} {
+    let start=segment_field(i,"addr");
+    let limit=sat_add(start,segment_field(i,"size"));
+    Bounds(if start<base { base } else { start },if limit>end { end } else { limit })
+}
 export fn install_image(base:u64,size:u64,segments:u64) -> unit needs {native} {
     map_image(base,size);
+    let end=sat_add(base,size);
+    writable_range(0,0);
     for i in range(segments) {
-        if !segment_named(i,"__PAGEZERO") && executable(i) {
-            let pages=sat_add(segment_field(i,"size"),PAGE-1)/PAGE;
-            protect_pages(segment_field(i,"addr"),wrap_mul(pages,PAGE),5)
+        if !segment_named(i,"__PAGEZERO") && (segment_field(i,"protection") & 6)==2 {
+            let span=clipped_segment(i,base,end);
+            if sat_sub(span.hi,span.lo)>writable_size() { writable_range(span.lo,span.hi) }
+        }
+    };
+    for i in range(segments) {
+        if !segment_named(i,"__PAGEZERO") {
+            let flags=segment_field(i,"protection");
+            let code=(flags & 4)!=0;
+            let immutable=(flags & 2)==0;
+            let span=clipped_segment(i,base,end);
+            if span.hi>span.lo {
+                if immutable && span.lo<cell(WRITABLE_END) && span.hi>writable_start() { writable_range(0,0) };
+                image_range(span.lo,span.hi,immutable,code)
+            };
+            if code {
+                let pages=sat_add(segment_field(i,"size"),PAGE-1)/PAGE;
+                protect_pages(segment_field(i,"addr"),wrap_mul(pages,PAGE),5)
+            }
         }
     };
     map_zero_region(DYLD,DYLD_SIZE);

@@ -48,12 +48,16 @@ export type Element={
   kind:string,glass?:boolean,text?:string,thumbnail?:string,strikethrough?:boolean,attributed?:boolean,runs?:TextRun[],system?:string,name?:string,accessibility?:string,identifier?:string,
   children?:Element[],menu?:Element[],leading?:Element[],trailing?:Element[],leadingFullSwipe?:boolean,trailingFullSwipe?:boolean,color?:string,width?:number,height?:number,font?:{family:string,size:number},
   multiline?:boolean,role?:string,style?:string,action?:number,selected?:boolean,disabled?:boolean,hidden?:boolean,value?:string,placement?:string,
+  inputAccessoryView?:Element[],selectedRange?:{location:number,length:number},resignedFirstResponder?:boolean,
   bounds?:{x:number,y:number,width:number,height:number},align?:'left'|'center'|'right',background?:string,radius?:number
 }
 export type Scene={canGoBack?:boolean,menu?:Element[],alert?:{kind:string,title:string,message?:string,elements:Element[]},tree:{type:string,direct?:boolean,parent?:number,axis?:number,sheet?:number,detents?:string[],dismissDisabled?:boolean,column?:string,columnWidth?:number,refreshable?:boolean,refreshID?:number,owner?:number,framework?:string,leading?:string,background?:string,collection?:string,elements:Element[]}[],colors:string[]}
 export type SceneArgs={paint:Paint,scene:Scene,layout?:Map<object|number,unknown>,images:Record<string,string>,scroll:number,scrolls?:IOSScroll,left?:number,panelWidth?:number,sheetOffset?:number,sheetProgress?:number,alertProgress?:number,dark:boolean,pressed?:string,
+  keyboardHeight?:number,revealFocus?:(offset:number)=>void,
+  selectionStart?:number|null,selectionEnd?:number|null,
   repaint:()=>void,animate?:()=>void,activate:(id:number)=>void,focus?:(field:Element)=>void,focused?:number,query?:string,
   refreshArea?:(id:number,left:number,top:number,width:number,bottom:number)=>void,
+  accessory?:Pick<import('./ios-gestures').IOSGestures,'accessoryRegion'|'editorRegion'>,
   row?:(node:Element)=>void,swipe?:{id:number,offset:number},back?:()=>void}
 export const iconFor=(n:Element):string|undefined=>oilValue(canvas.icon_for,n)
 export function title(node:Element):string {return oilValue(canvas.view_title,node)}

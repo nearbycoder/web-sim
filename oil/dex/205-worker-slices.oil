@@ -1,0 +1,118 @@
+// Dispatchers can hand one large read to several other Runnables or
+// coalesce several replies into a single decoder. Charge actual input
+// once, and let only those callback batches consume the shared reserve.
+// Event budgets remain unchanged for ordinary jobs and the UI thread.
+const PARK_SLICE:u64 = 10;
+const SLICE_ACTIVE:u64 = 18712;
+const SLICE_COUNT:u64 = 18713;
+const SLICE_YIELDED:u64 = 18714;
+const SLICE_CURSOR:u64 = 18715;
+const SLICE_INPUT:u64 = 18728;
+const SLICE_STEPS:u64 = 18729;
+const SLICE_WORK:u64 = 18730;
+const SLICE_BATCH:u64 = 18731;
+const SLICE_QUANTUM:u64 = 131072;
+const SLICE_LIMIT:u64 = 8388608;
+const OKHTTP_RESPONSE_LIMIT:u64 = 1048576;
+
+fn start_worker_event() -> unit needs { native } {
+    save(SLICE_ACTIVE,0);
+    save(SLICE_YIELDED,0);
+    if cell(SLICE_COUNT) == 0 && cell(SLICE_BATCH) == 0 {
+        save(SLICE_INPUT,0); save(SLICE_STEPS,0); save(SLICE_WORK,0)
+    }
+}
+// Each validated network response can replenish spent credit. Limit
+// outstanding work across all decoders, even during overlapping GETs.
+fn credit_transfer(n:u64) -> unit needs { native } {
+    save(SLICE_STEPS,min(SLICE_LIMIT*44,sat_add(cell(SLICE_STEPS),wrap_mul(n,44))));
+    save(SLICE_WORK,min(SLICE_LIMIT*64,sat_add(cell(SLICE_WORK),wrap_mul(n,64))))
+}
+// Re-reading the same file must not extend a single event indefinitely.
+fn large_transfer(n:u64) -> unit needs { native } {
+    let credit = min(n,sat_sub(SLICE_LIMIT,cell(SLICE_INPUT)));
+    if credit != 0 {
+        bump(SLICE_INPUT,credit);
+        if cell(SLICE_INPUT) > HTTP_BODY_LIMIT { save(SLICE_ACTIVE,1) };
+        credit_transfer(credit)
+    }
+}
+fn can_checkpoint() -> bool needs { native } {
+    cell(RESULT_KIND) == 0 && cell(EXCEPTION_REF) == 0 && cell(UNCAUGHT) == 0 &&
+    cell(MONITOR_COUNT) == 0 && cell(PARK_COUNT) < PARK_LIMIT &&
+    get(sat_add(JOBS,wrap_mul(sat_sub(cell(JOB_INDEX),1),8)),2) == 1 &&
+    sat_add(HTTP_STACK,stack_words()) <= HTTP_SLOT_SIZE &&
+    fold i in range(cell(DEPTH)) with valid = true {
+        let d = sat_add(i,1);
+        valid && get(CHECK_FRAMES,d) == 0 && get(frame_at(d),PC) <= WORD
+    }
+}
+fn yield_worker() -> unit needs { native } {
+    park_stack(current_thread(),0,1,false,PARK_SLICE);
+    bump(SLICE_COUNT,1);
+    save(SLICE_YIELDED,1)
+}
+// A yielded decoder is still subject to the event budget. All decoders
+// in the same wave spend the same finite input credit. Never copy a
+// worker's starting allowance into every saved stack.
+fn is_slice(at:u64) -> bool needs { native } {
+    at != 0 && at >= cell(VALUE_BASE) && prop(cell(at),PARK_MODE) == PARK_SLICE
+}
+fn claim_slice() -> unit needs { native } {
+    save(SLICE_COUNT,sat_sub(cell(SLICE_COUNT),1));
+    save(SLICE_ACTIVE,1);
+    save(STEPS,min(cell(STEPS),cell(SLICE_STEPS)));
+    save(WORK,min(cell(WORK),cell(SLICE_WORK)))
+}
+fn settle_slice(event_steps:u64,event_work:u64,steps:u64,work:u64) -> unit needs { native } {
+    let used = sat_sub(steps,cell(STEPS));
+    let cost = sat_sub(work,cell(WORK));
+    save(SLICE_STEPS,sat_sub(cell(SLICE_STEPS),used));
+    save(SLICE_WORK,sat_sub(cell(SLICE_WORK),cost));
+    save(STEPS,sat_sub(event_steps,used));
+    save(WORK,sat_sub(event_work,cost))
+}
+
+// A single decode can post several expensive UI callbacks. Each one is
+// synchronous, but the browser can run between them. Preserve queue slots
+// and the remaining event budget across ticks, including cancelled jobs.
+// PARK_RECORD traces all values and moves its payload with the heap.
+fn defer_batch() -> unit needs { native } {
+    let first = cell(JOB_INDEX);
+    let count = sat_sub(cell(JOB_COUNT),first);
+    let words = sat_add(4,wrap_mul(count,8));
+    let batch = new_object(PARK_RECORD,WORD);
+    let at = reserve(words);
+    set(batch,ARRAY_START,at);
+    set(batch,ARRAY_LENGTH,words);
+    save(at,first); put(at,1,count);
+    put(at,2,cell(STEPS)); put(at,3,cell(WORK));
+    let src = sat_add(JOBS,wrap_mul(first,8));
+    let copied = packed_copy(wrap_mul(sat_add(at,4),8),wrap_mul(src,8),wrap_mul(count,64));
+    save(SLICE_BATCH,batch)
+}
+fn resume_timer_batch() -> unit needs { native } {
+    let at = prop(cell(SLICE_BATCH),ARRAY_START);
+    let first = cell(at);
+    let count = get(at,1);
+    save(STEPS,min(cell(STEPS),get(at,2)));
+    save(WORK,min(cell(WORK),get(at,3)));
+    save(JOB_INDEX,first);
+    save(JOB_COUNT,sat_add(first,count));
+    let dest = sat_add(JOBS,wrap_mul(first,8));
+    let copied = packed_copy(wrap_mul(dest,8),wrap_mul(sat_add(at,4),8),wrap_mul(count,64));
+    save(SLICE_BATCH,0);
+    save(SLICE_ACTIVE,1)
+}
+fn deferred_callbacks(owner:u64,target:u64,cancel:bool) -> bool needs { native } {
+    let at = prop(cell(SLICE_BATCH),ARRAY_START);
+    fold i in range(get(at,1)) with found = false {
+        let record = sat_add(sat_add(at,4),wrap_mul(i,8));
+        let matched = get(record,6) == owner && cell(record) != 0 && (target == 0 || cell(record) == target);
+        if matched && cancel { save(record,0) };
+        found || matched
+    }
+}
+export fn sliced_work() -> bool needs { native } {
+    (cell(SLICE_COUNT) != 0 || cell(SLICE_BATCH) != 0) && cell(PAUSED) == 0 && cell(FINISHED) == 0
+}

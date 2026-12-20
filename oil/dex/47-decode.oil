@@ -1,5 +1,4 @@
-// Decode standard Java byte-array constructors locally. DEX stores
-// sign-extended primitive bytes in individual cells. The high bits of a
+// All source positions are packed byte addresses. The high bits of a
 // decoded scalar hold the number of bytes consumed, including for malformed
 // prefixes. Java replaces each malformed subsequence with one U+FFFD.
 const REPLACEMENT:u64 = 65533;
@@ -7,7 +6,7 @@ const DECODE_CURSOR:u64 = 19926;
 const DECODE_COUNT:u64 = 19927;
 
 private fn octets(n:u64,code:u64) -> u64 { wrap_mul(n,2097152) | code }
-private fn byte_value(p:u64) -> u64 needs { native } { cell(p) & 255 }
+private fn byte_value(p:u64) -> u64 needs { native } { packed_get(p) }
 fn read_utf8(p:u64,left:u64) -> u64 needs { native } {
     let a = byte_value(p);
     if a < 128 { octets(1,a) } else {
@@ -69,11 +68,26 @@ fn malformed_piece(p:u64,item:u64,id:u64,little:bool) -> bool needs { native } {
         item/2097152 != 2 || read_pair(p,little) != REPLACEMENT
     }}}
 }
-fn decoded_string(first:u64,n:u64,id:u64) -> u64 needs { native } {
-    // At most one UTF-16 unit per input byte. This is the sole allocation
-    // during the loop, so truncate to the exact span before publishing it.
-    let ref = allocate_text(n);
-    let start = address(ref);
+// Unpack four ASCII bytes into the low byte of each UTF-16 unit.
+// First spread the pairs by 16 bits, then spread their bytes by 8.
+private fn widen_ascii(bytes4:u64) -> u64 {
+    let pairs = (bytes4 | wrap_mul(bytes4,65536)) & 281470681808895;
+    (pairs | wrap_mul(pairs,256)) & 71777214294589695
+}
+private fn decode_ascii_run(src:u64,start:u64) -> bool needs { native } {
+    let block = packed_word(src);
+    if (block & 9259542123273814144) != 0 { false } else {
+        if start != 0 {
+            let dest = sat_add(start,wrap_mul(cell(DECODE_COUNT),2));
+            let lo = packed_put_word(dest,widen_ascii(block & WORD));
+            let hi = packed_put_word(sat_add(dest,8),widen_ascii(block/4294967296));
+        };
+        true
+    }
+}
+// A zero destination measures the exact length when reserving one
+// UTF-16 unit per byte would exceed the remaining character arena.
+private fn decode_units(first:u64,n:u64,id:u64,start:u64) -> u64 needs { native } {
     let bom = decode_bom(first,n,id);
     let little = id == UTF16_LE || bom == 65534;
     save(DECODE_CURSOR,if bom == 65534 || bom == 65279 { 2 } else { 0 });
@@ -81,19 +95,38 @@ fn decoded_string(first:u64,n:u64,id:u64) -> u64 needs { native } {
     while cell(DECODE_CURSOR) < n {
         let p = sat_add(first,cell(DECODE_CURSOR));
         let left = sat_sub(n,cell(DECODE_CURSOR));
-        let item = decode_piece(p,left,id,little);
-        bump(DECODE_CURSOR,item/2097152);
-        let code = item & 2097151;
-        if code > 65535 {
-            write_unit(start,cell(DECODE_COUNT),sat_add(55296,sat_sub(code,65536)/1024));
+        if id == UTF8 && left >= 8 && decode_ascii_run(p,start) {
+            bump(DECODE_CURSOR,8);
+            bump(DECODE_COUNT,8)
+        } else {
+            let item = decode_piece(p,left,id,little);
+            bump(DECODE_CURSOR,item/2097152);
+            let code = item & 2097151;
+            if code > 65535 {
+                if start != 0 { write_unit(start,cell(DECODE_COUNT),sat_add(55296,sat_sub(code,65536)/1024)) };
+                bump(DECODE_COUNT,1)
+            };
+            if start != 0 { write_unit(start,cell(DECODE_COUNT),if code > 65535 { 56320 | (code & 1023) } else { code }) };
             bump(DECODE_COUNT,1)
-        };
-        write_unit(start,cell(DECODE_COUNT),if code > 65535 { 56320 | (code & 1023) } else { code });
-        bump(DECODE_COUNT,1)
+        }
     };
-    let count = cell(DECODE_COUNT);
-    save(string_slot(ref),start | wrap_mul(count,4294967296));
-    save(NCHARS,sat_add(start,wrap_mul(count,2)));
+    cell(DECODE_COUNT)
+}
+fn decoded_string(first:u64,n:u64,id:u64) -> u64 needs { native } {
+    check(n <= BYTE_ARRAY_LIMIT,"DEX string heap limit exceeded",n);
+    let available = sat_sub(next_text_ceiling(),sat_add(cell(NCHARS),4))/2;
+    let capacity = if n <= available { n } else {
+        charge(n);
+        decode_units(first,n,id,0)
+    };
+    // This is the only allocation during conversion. Shrink the span
+    // and its physical extent together before exposing it to collection.
+    let ref = allocate_java_text(capacity);
+    let start = address(ref);
+    let count = decode_units(first,n,id,start);
+    if count != capacity {
+        save(string_slot(ref),start | wrap_mul(count,4294967296));
+        save(NCHARS,sat_add(start,wrap_mul(count,2)))
+    };
     ref
 }
-

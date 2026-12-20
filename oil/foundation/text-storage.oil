@@ -1,0 +1,109 @@
+// A custom NSTextStorage owns its own backing store. Its string, attributes
+// and two mutation primitives are virtual calls. Keep only a text snapshot
+// for the mounted field, never substitute our own backing store for them.
+private fn storage_send(obj:u64,s:bytes) -> u64 needs {native} {
+    call_guest(address_of("_objc_msgSend"),obj,selector_literal(s),0,0,0,0,0)
+}
+private fn storage_snapshot(obj:u64) -> u64 needs {native} {
+    let string=storage_send(obj,"string");
+    let content=value_of(string);
+    if !is_string(content) { fail("Invalid text storage string") };
+    set_ref(value_of(obj),"text",content);
+    string
+}
+private fn process_storage(obj:u64,record:u64) -> unit needs {native} {
+    if number(record,"editDepth")==0 && number(record,"editedMask")!=0 && !truth(record,"processing") {
+        set_bool(record,"processing",true);
+        let ignored=storage_send(obj,"processEditing");
+        let snapshot=storage_snapshot(obj);
+        set_number(record,"editedMask",0);
+        set_number(record,"delta",0);
+        set_bool(record,"processing",false)
+    }
+}
+// TextKit receives the pre-edit NSRange and the signed change in length.
+// Later edits in a group can move the end of an earlier modified region.
+private fn storage_changed(obj:u64,record:u64) -> unit needs {native} {
+    let mask=number(record,"editedMask");
+    let start=reg(3);
+    let end=sat_add(start,reg(4));
+    let delta=reg(5);
+    if end>1048576 || wrap_add(reg(4),delta)>1048576 { fail("Invalid text storage edit") };
+    let left=if mask==0 { start } else { smaller(start,number(record,"editStart")) };
+    let right=if mask==0 { end } else { larger(end,number(record,"editEnd")) };
+    set_number(record,"editedMask",mask|(reg(2)&3));
+    set_number(record,"editStart",left);
+    set_number(record,"editEnd",wrap_add(right,delta));
+    save(WORDS,wrap_add(number(record,"delta"),delta));
+    set_signed(record,"delta",cell_i64(WORDS));
+    process_storage(obj,record)
+}
+private fn storage_begin(record:u64) -> unit needs {native} {
+    if number(record,"editDepth")>=1024 { fail("Too many nested text storage edits") };
+    increment_field(record,"editDepth",1)
+}
+private fn storage_end(obj:u64,record:u64) -> unit needs {native} {
+    let depth=number(record,"editDepth");
+    if depth==0 { fail("Unbalanced text storage edit") };
+    set_number(record,"editDepth",sat_sub(depth,1));
+    process_storage(obj,record)
+}
+private fn assign_storage(obj:u64,record:u64,source:u64) -> unit needs {native} {
+    if obj!=source {
+        let send=address_of("_objc_msgSend");
+        let previous=storage_send(obj,"string");
+        let next=storage_send(source,"string");
+        let length=ref_length(value_of(next));
+        if length>1048576 { fail("Text storage input exceeds limit") };
+        storage_begin(record);
+        let replaced=call_guest(send,obj,selector_literal("replaceCharactersInRange:withString:"),3,
+            0,ref_length(value_of(previous)),next,0);
+        let read=selector_literal("attributesAtIndex:effectiveRange:");
+        let write=selector_literal("setAttributes:range:");
+        let bounds=reserve(24);
+        set_at(bounds,16,0);
+        for i in range(length) {
+            let start=at(bounds,16);
+            if start>=length { break };
+            if i>=65536 { fail("Too many text storage runs") };
+            let attrs=call_guest(send,source,read,2,start,bounds,0,0);
+            let end=smaller(length,sat_add(load_word(bounds),at(bounds,8)));
+            if end<=start { fail("Invalid text storage run") };
+            let set=call_guest(send,obj,write,3,attrs,start,sat_sub(end,start),0);
+            set_at(bounds,16,end)
+        };
+        storage_end(obj,record)
+    }
+}
+fn custom_storage(obj:u64,record:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"init") {
+        let snapshot=new_record();
+        set_text(snapshot,"text","");
+        set_ref(record,"value",snapshot);
+        result(obj); true
+    } else { if equal(s,"length") { result(ref_length(value_of(storage_snapshot(obj)))); true }
+    else { if equal(s,"mutableString") { result(storage_snapshot(obj)); true }
+    else { if equal(s,"setAttributedString:") { assign_storage(obj,record,reg(2)); true }
+    else { if equal(s,"beginEditing") { storage_begin(record); true }
+    else { if equal(s,"endEditing") { storage_end(obj,record); true }
+    else { if equal(s,"edited:range:changeInLength:") { storage_changed(obj,record); true }
+    else { if equal(s,"editedRange") {
+        let start=number(record,"editStart");
+        result_pair(start,sat_sub(number(record,"editEnd"),start)); true
+    } else { if equal(s,"editedMask") { result(number(record,"editedMask")); true }
+    else { if equal(s,"changeInLength") { save(WORDS,number(record,"delta")); return_words(WORDS,1); true }
+    else { if equal(s,"processEditing") {
+        let string=storage_snapshot(obj);
+        let start=number(record,"editStart");
+        let count=sat_sub(number(record,"editEnd"),start);
+        let change=TextRange(start,wrap_sub(count,number(record,"delta")),count);
+        storage_event(obj,"textStorage:willProcessEditing:range:changeInLength:",change);
+        storage_event(obj,"textStorage:didProcessEditing:range:changeInLength:",change);
+        true
+    } else { if equal(s,"attribute:atIndex:effectiveRange:") {
+        let send=address_of("_objc_msgSend");
+        let key=reg(2);
+        let attrs=call_guest(send,obj,selector_literal("attributesAtIndex:effectiveRange:"),2,reg(3),reg(4),0,0);
+        result(call_guest(send,attrs,selector_literal("objectForKey:"),1,key,0,0,0)); true
+    } else { enumerate_attributes(obj,s) } } } } } } } } } } } }
+}

@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import { androidSession, closeDevice, deviceInfo, referenceRoute } from './android.mjs';
 import { control } from './control.mjs';
-import { installBuild, installedBuilds, iosRoot, androidRoot } from './install.mjs';
+import { installBuild, installedBuilds, refreshInstalledIcons, iosRoot, androidRoot } from './install.mjs';
 import { publicIssuers } from './android/issuers.mjs';
 import { httpGateway } from './http.mjs';
 import { network, networkCall, networkValue } from './http-protocol.mjs';
@@ -70,6 +70,7 @@ server.on('upgrade', (req, socket, head) => {
     });
   }).catch(abort);
 });
+await refreshInstalledIcons().catch(() => console.warn('Could not refresh Android launcher icons.'));
 server.listen(port, '127.0.0.1', async () => {
   await agent.listen();
   console.log('Web Sim is listening on http://127.0.0.1:' + port);

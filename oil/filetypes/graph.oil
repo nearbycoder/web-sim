@@ -1,0 +1,179 @@
+extern fn freeze(value:u64) -> u64 needs {native};
+extern fn publish(entry:u64, swift:u64, constant:u64) -> u64 needs {native};
+extern fn ordinal(id:u64) -> u64 needs {native};
+extern fn catalog_entry(index:u64) -> u64 needs {native};
+extern fn registry(dynamic:bool) -> u64 needs {native};
+
+// Construct each catalog, declared and dynamic value through the same path.
+// Freeze the nested tag arrays before publishing the immutable entry.
+private fn make_type(id:u64, parents:u64, extensions:u64, mimes:u64, description:u64,
+                     public_type:bool, dynamic:bool) -> u64 needs {native} {
+    let entry = object();
+    put(entry,"identifier",id);
+    put(entry,"supertypes",freeze(parents));
+    put(entry,"extensions",freeze(extensions));
+    put(entry,"mimeTypes",freeze(mimes));
+    optional(entry,"preferredFilenameExtension",item(extensions,0));
+    optional(entry,"preferredMIMEType",item(mimes,0));
+    optional(entry,"localizedDescription",description);
+    put_bool(entry,"isPublic",public_type);
+    put_bool(entry,"isDeclared",!dynamic);
+    put_bool(entry,"isDynamic",dynamic);
+    freeze(entry)
+}
+
+// Each of the 255 possible builtin ordinals has four words of ancestor
+// bits, including itself. Cell 0..63 maps bit positions to masks.
+fn init_graph() -> unit needs {native} {
+    let next = fold i in range(64) with mask = 1 {
+        let saved = put_cell(i, mask);
+        wrap_mul(mask, 2)
+    };
+}
+private fn row(n:u64) -> u64[64..=1084] { 64 + (n & 255) * 4 }
+private fn address(n:u64, target:u64) -> u64 { row(n) + (target & 255) / 64 }
+export fn builtin_conforms(n:u64, target:u64) -> bool needs {native} {
+    (cell(address(n, target)) & cell(target & 63)) != 0
+}
+private fn fields(list:bytes) -> u64 needs {native} {
+    if len(list) == 0 { array() } else { split(text(list), " ") }
+}
+fn builtin(id:bytes, parents:bytes, extensions:bytes, mimes:bytes, description:bytes,
+           swift:bytes, constant:bytes) -> unit needs {native} {
+    let saved = mark();
+    let key = text(id);
+    let supers = fields(parents);
+    let exts = fields(extensions);
+    let types = fields(mimes);
+    let entry = make_type(key, supers, exts, types, text(description), has_prefix(key,"public."), false);
+    let getter = if len(swift) == 0 { 0 } else {
+        format("_$s22UniformTypeIdentifiers6UTTypeV%1%2ACvgZ",integer(len(swift)),text(swift),0)
+    };
+    let symbol = if len(constant) == 0 { 0 } else { concat(text("_UTType"),text(constant)) };
+    let n = publish(entry,getter,symbol);
+    if n > 255 { fail("File type catalog exceeds the conformance table") };
+    let self = put_cell(address(n,n), cell(n & 63));
+    for i in range(size(supers)) {
+        let parent = ordinal(item(supers,i));
+        if parent == 0 || parent >= n { fail("File type parent must precede its child") };
+        for j in range(4) {
+            let at = row(n) + j;
+            let stored = put_cell(at, cell(at) | cell(row(parent) + j));
+        }
+    };
+    index_tags(n, exts, false);
+    index_tags(n, types, true);
+    reset(saved)
+}
+
+private fn lookup(id:u64) -> u64 needs {native} {
+    let n = ordinal(id);
+    if n != 0 { catalog_entry(n) } else {
+        let declared = map_get(registry(false),id);
+        if declared != 0 { declared } else { map_get(registry(true),id) }
+    }
+}
+
+fn parent_or_data(parent:u64) -> u64 needs {native} {
+    if truth(parent) { parent } else { text("public.data") }
+}
+
+fn dynamic_type(id:u64, parent:u64, ext:u64, mime:u64) -> u64 needs {native} {
+    let table = registry(true);
+    let previous = map_get(table,id);
+    if previous != 0 { previous } else {
+        let exts = if ext != 0 { singleton(ext) } else { array() };
+        let mimes = if mime != 0 { singleton(mime) } else { array() };
+        let entry = make_type(id,singleton(parent),exts,mimes,0,false,true);
+        map_set(table,id,entry);
+        entry
+    }
+}
+
+export fn resolve_id(id:u64) -> u64 needs {native} {
+    let entry = lookup(id);
+    if entry == 0 && has_prefix(id,"dyn.") {
+        dynamic_type(id,text("public.data"),0,0)
+    } else { entry }
+}
+
+fn declare_type(id:u64, parent:u64) -> u64 needs {native} {
+    if !truth(id) { 0 } else {
+        let n = ordinal(id);
+        if n != 0 { catalog_entry(n) } else {
+            let table = registry(false);
+            let previous = map_get(table,id);
+            if previous != 0 && (!truth(parent) || includes(prop(previous,"supertypes"),parent)) {
+                previous
+            } else {
+                let entry = make_type(id,singleton(parent_or_data(parent)),array(),array(),0,has_prefix(id,"public."),false);
+                map_set(table,id,entry);
+                entry
+            }
+        }
+    }
+}
+
+// Breadth-first traversal preserves NSSet enumeration order through diamonds.
+// Runtime declarations can be replaced and can refer to undeclared parents,
+// so always walk their current edges and mark identifiers on enqueue.
+private fn visit(pending:u64, seen:u64, id:u64, target:u64, result:u64) -> bool needs {native} {
+    let n = ordinal(id);
+    if n != 0 && target != 0 {
+        let ancestor = ordinal(target);
+        ancestor != 0 && builtin_conforms(n,ancestor)
+    } else {
+        let current = lookup(id);
+        let parents = if current == 0 && has_prefix(id,"dyn.") {
+            singleton(text("public.data"))
+        } else { prop(current,"supertypes") };
+        fold i in range(size(parents)) with found = false {
+            let parent = item(parents,i);
+            if !map_has(seen,parent) {
+                map_set(seen,parent,parent);
+                append(pending,parent);
+                if result != 0 {
+                    let entry = lookup(parent);
+                    if entry != 0 { append(result,entry) }
+                }
+            };
+            found || same(parent,target)
+        }
+    }
+}
+private fn walk(id:u64, target:u64, result:u64) -> bool needs {native} {
+    let pending = singleton(id);
+    let seen = new_map();
+    map_set(seen,id,id);
+    let cursor = object();
+    let saved = mark();
+    while number(cursor,"index") < size(pending) {
+        let index = number(cursor,"index");
+        if visit(pending,seen,item(pending,index),target,result) { break };
+        put_number(cursor,"index",sat_add(index,1));
+        reset(saved)
+    };
+    reset(saved);
+    number(cursor,"index") < size(pending)
+}
+
+fn supertypes(id:u64) -> u64 needs {native} {
+    let result = array();
+    if truth(id) { let found = walk(id,0,result); };
+    result
+}
+export fn conforms(id:u64, target:u64) -> bool needs {native} {
+    if !truth(id) || !truth(target) { false } else { if same(id,target) { true } else {
+        let n = ordinal(id);
+        if n != 0 {
+            let ancestor = ordinal(target);
+            ancestor != 0 && builtin_conforms(n,ancestor)
+        } else { walk(id,target,0) }
+    } }
+}
+
+fn identifier_hash(id:u64) -> u64 needs {native} {
+    fold i in range(size(id)) with h = 2166136261 {
+        wrap_mul(h ^ code_unit(id,i),16777619) & 4294967295
+    }
+}

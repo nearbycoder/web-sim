@@ -1,0 +1,134 @@
+// A literal has no affinity. A declared BLOB column does have affinity,
+// even though a write to it leaves the storage class unchanged.
+record ColumnInfo(affinity:u64, collation:u64, explicit:bool);
+
+extern fn lower(ref:u64) -> u64 needs {native};
+
+fn column_info(definition:u64) -> ColumnInfo needs {native} {
+    ColumnInfo(prop(definition, "affinity"), prop(definition, "collate"), false)
+}
+
+private fn wrapped_info(expr:u64, ctx:u64) -> ColumnInfo needs {native} {
+    let state = object();
+    put(state, "inner", expr);
+    while true {
+        let current = prop(state, "inner");
+        let kind = prop(current, "type");
+        if is_text(kind, "CAST") || (is_text(kind, "UNARY") && is_text(prop(current, "op"), "+")) {
+            // Unary + suppresses affinity but preserves a column's collation.
+            if !truth(prop(state, "converted")) {
+                put_bool(state, "converted", true);
+                if is_text(kind, "CAST") { put(state, "affinity", declared_affinity(prop(current, "targetType"))) }
+            }
+        } else { if !is_text(kind, "COLLATE") { break } };
+        put(state, "inner", prop(current, "expr"))
+    };
+    let inner = prop(state, "inner");
+    let definition = if is_text(prop(inner, "type"), "COL") { column_definition(ctx, inner) } else { 0 };
+    let affinity = if truth(prop(state, "converted")) { prop(state, "affinity") } else { prop(definition, "affinity") };
+    let collation = prop(expr, "collation");
+    ColumnInfo(affinity, if collation != 0 { collation } else { prop(definition, "collate") }, collation != 0)
+}
+
+fn expression_info(expr:u64, ctx:u64) -> ColumnInfo needs {native} {
+    let kind = prop(expr, "type");
+    if is_text(kind, "COL") { column_info(column_definition(ctx, expr)) } else {
+    if is_text(kind, "COLLATE") || is_text(kind, "CAST") || is_text(kind, "UNARY") {
+        wrapped_info(expr, ctx)
+    } else {
+        let collation = prop(expr, "collation");
+        ColumnInfo(0, collation, collation != 0)
+    }}
+}
+
+export fn expression_collation(expr:u64, ctx:u64) -> u64 needs {native} {
+    let info = expression_info(expr, ctx);
+    info.collation
+}
+
+// Projected columns carry affinity and default collation into a view, CTE,
+// subquery or IN (SELECT ...). An explicit COLLATE is local to its expression.
+export fn project_columns(items:u64, sources:u64, outer:u64) -> u64 needs {native} {
+    let ctx = object();
+    put(ctx, "sources", sources);
+    put(ctx, "outerCtx", outer);
+    let result = array();
+    let saved = mark();
+    for i in range(size(items)) {
+        reset(saved);
+        let field = item(items, i);
+        if truth(prop(field, "star")) {
+            let table = prop(field, "table");
+            for j in range(size(sources)) {
+                let src = item(sources, j);
+                if table == 0 || same(lower(table), prop(src, "lowerAlias")) {
+                    let defs = prop(src, "definitions");
+                    for k in range(size(prop(src, "columns"))) {
+                        append(result, if defs == 0 { 0 } else { item(defs, k) })
+                    }
+                }
+            }
+        } else {
+            let info = expression_info(prop(field, "expr"), ctx);
+            let definition = object();
+            put(definition, "affinity", info.affinity);
+            put(definition, "collate", info.collation);
+            append(result, definition)
+        }
+    };
+    result
+}
+
+private fn numeric_affinity(affinity:u64) -> bool needs {native} {
+    affinity != 0 && !is_text(affinity, "BLOB") && !is_text(affinity, "TEXT")
+}
+
+fn coerce(value:u64, own:u64, other:u64) -> u64 needs {native} {
+    if numeric_affinity(other) && !numeric_affinity(own) {
+        apply_affinity(value, text("NUMERIC"))
+    } else {
+    if own == 0 && is_text(other, "TEXT") { apply_affinity(value, other) } else { value }}
+}
+
+fn compare_columns(a:u64, left:ColumnInfo, b:u64, right:ColumnInfo, null_safe:bool) -> u64 needs {native} {
+    if a == 0 || b == 0 {
+        if null_safe { compare_values(a, b, 0) } else { UNKNOWN }
+    } else {
+        let collation = if left.explicit || (!right.explicit && left.collation != 0) { left.collation }
+            else { right.collation };
+        compare_values(coerce(a, left.affinity, right.affinity), coerce(b, right.affinity, left.affinity), collation)
+    }
+}
+
+export fn join_equal(a:u64, left:u64, b:u64, right:u64) -> bool needs {native} {
+    compare_columns(a, column_info(left), b, column_info(right), false) == EQUAL
+}
+
+private fn right_info(term:u64, ctx:u64, list:bool, definitions:u64, index:u64) -> ColumnInfo needs {native} {
+    if definitions != 0 { column_info(item(definitions, index)) } else {
+        let info = expression_info(term, ctx);
+        // An IN-list is equivalent to comparisons against unary + terms.
+        if list { ColumnInfo(0, info.collation, info.explicit) } else { info }
+    }
+}
+
+// Row equality may be provably false after a NULL field. Ordering stops at
+// the first unknown or unequal field. NULL-safe IS compares field by field.
+fn compare_terms(a:u64, left:u64, b:u64, right:u64, ctx:u64, null_safe:bool,
+                 equality:bool, list:bool, definitions:u64) -> u64 needs {native} {
+    if !is_array(a) && !is_array(b) {
+        compare_columns(a, expression_info(left, ctx), b, right_info(right, ctx, list, definitions, 0), null_safe)
+    } else {
+        if !is_array(a) || !is_array(b) || size(a) != size(b) { sql_error("row value misused", 0) };
+        let first = prop(left, "items");
+        let second = prop(right, "items");
+        fold i in range(size(a)) with cmp = EQUAL {
+            if cmp != EQUAL && !(equality && cmp == UNKNOWN) { cmp } else {
+                let lhs = expression_info(if first == 0 { 0 } else { item(first, i) }, ctx);
+                let rhs = right_info(if second == 0 { 0 } else { item(second, i) }, ctx, list, definitions, i);
+                let next = compare_columns(item(a, i), lhs, item(b, i), rhs, null_safe);
+                if next == EQUAL { cmp } else { next }
+            }
+        }
+    }
+}

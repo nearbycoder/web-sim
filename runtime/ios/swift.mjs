@@ -186,26 +186,6 @@ function encodeStrIdx(byteOff) {
 function decodeStrIdx(raw) {
   return Number(BigInt.asUintN(64,raw)>>16n)
 }
-function utf8ToUtf16Offset(str,byteOff) {
-  if(byteOff<=0)return 0
-  let bytes=0
-  for(let i=0;i<str.length;i++) {
-    if(bytes>=byteOff)return i
-    const c=str.charCodeAt(i)
-    if(c<0x80)bytes+=1
-    else if(c<0x800)bytes+=2
-    else if(c>=0xd800&&c<=0xdbff&&i+1<str.length) {
-      const next=str.charCodeAt(i+1)
-      if(next>=0xdc00&&next<=0xdfff){bytes+=4;i++;continue}
-      bytes+=3
-    } else bytes+=3
-  }
-  return str.length
-}
-function utf16ToUtf8Offset(str,u16Off) {
-  const clamped=Math.max(0,Math.min(str.length,u16Off))
-  return utf8Enc.encode(str.slice(0,clamped)).length
-}
 function readSubstringAt(vm,ptr) {
   const full=vm.strAt(ptr)
   const rawLo=vm.word(ptr+16),rawHi=vm.word(ptr+24)
@@ -235,6 +215,11 @@ function singleValueObj(vm,selfPtr) {
   if(!selfPtr)return null
   const handle=vm.ptr(selfPtr)
   return vm.objects?.get(handle)?.value||null
+}
+function singleValueEncoder(vm,slot) {
+  const encoder=vm.objects?.get(vm.ptr(slot))
+  if(encoder)encoder.single=true
+  return encoder?.value
 }
 function decodePrimitiveInteger(vm,ptr,meta) {
   const name=meta?(vm.typeAt?.(meta)?.name||vm.describe(meta)):''
@@ -504,30 +489,6 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     const idx=decodeStrIdx(vm.reg(0)),bytes=utf8Enc.encode(vm.str(1))
     vm.ret(idx>=0&&idx<bytes.length?bytes[idx]:0)
   }],
-  ['_$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF',vm=>{
-    const idx=decodeStrIdx(vm.reg(0)),delta=Number(BigInt.asIntN(64,vm.reg(1))),s=vm.str(2)
-    const u16=utf8ToUtf16Offset(s,idx)+delta
-    vm.ret(encodeStrIdx(utf16ToUtf8Offset(s,u16)))
-  }],
-  ['_$sSS9UTF16ViewV8distance4from2toSiSS5IndexV_AGtF',vm=>{
-    const s=vm.str(2)
-    const a=utf8ToUtf16Offset(s,decodeStrIdx(vm.reg(0)))
-    const b=utf8ToUtf16Offset(s,decodeStrIdx(vm.reg(1)))
-    vm.ret(BigInt.asUintN(64,BigInt(b-a)))
-  }],
-  ['_$sSS9UTF16ViewV8IteratorV4nexts6UInt16VSgyF',vm=>{
-    const p=vm.x(20)
-    const s=vm.strAt(p)
-    const cur=Number(vm.word(p+16))
-    if(cur>=s.length){vm.ret(0,1);return}
-    const cu=s.charCodeAt(cur)
-    vm.put(p+16,cur+1)
-    vm.ret(cu,0)
-  }],
-  ['_$sSS5IndexV12samePosition2inABSgSS9UTF16ViewV_tF',vm=>{
-    const idx=vm.reg(20)||vm.reg(0)
-    vm.ret(idx,0n)
-  }],
   ['_$ss11_StringGutsV8copyUTF84intoSiSgSrys5UInt8VG_tF',vm=>{
     const dest=vm.x(0),cap=Number(BigInt.asIntN(64,vm.reg(1)))
     const bytes=utf8Enc.encode(vm.str(2))
@@ -590,7 +551,7 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     vm.reg(21,0n)
   }],
   ['_$ss7EncoderP20singleValueContainers06Singlec8EncodingD0_pyFTj',vm=>{
-    const enc=vm.objects?.get(vm.ptr(vm.x(20)))?.value
+    const enc=singleValueEncoder(vm,vm.x(20))
     const ref=vm.object('SingleValueEncodingContainer',{encoder:enc})
     const meta=vm.frameworkType('SingleValueEncodingContainer',0,8)
     writeExistential(vm,vm.x(8),ref,meta,0)
@@ -654,7 +615,7 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
   ['_$ss22KeyedDecodingContainerV7allKeysSayxGvg',vm=>vm.ret(vm.emptyArray())],
   ['_$sSYsSERzSS8RawValueSYRtzrlE6encode2toys7Encoder_p_tKF',vm=>{
     const encPtr=vm.x(0),meta=vm.x(1),rawWitness=vm.x(3),self=vm.x(20)
-    const enc=vm.objects?.get(vm.ptr(encPtr))?.value
+    const enc=singleValueEncoder(vm,encPtr)
     const getter=reqFromTable(vm,rawWitness,'_$sSY8rawValue03RawB0QzvgTq')
     let raw=''
     if(getter) {

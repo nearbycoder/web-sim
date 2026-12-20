@@ -1,0 +1,172 @@
+private fn player_settings(wav:u64) -> u64 needs {native} {
+    let settings = object();
+    if wav != 0 {
+        put(settings,"AVSampleRateKey",prop(wav,"sampleRate"));
+        put(settings,"AVNumberOfChannelsKey",prop(wav,"numChannels"));
+        put(settings,"AVLinearPCMBitDepthKey",prop(wav,"bitsPerSample"))
+    };
+    settings
+}
+private fn new_player(obj:u64,url:u64,data:u64) -> bool needs {native} {
+    let st = audio_state();
+    let wav = wav_header(data);
+    let player = instance(st,obj);
+    put(player,"url",url);
+    put(player,"data",data);
+    put_bool(player,"prepared",false);
+    put_bool(player,"playing",false);
+    put_number(player,"volume",1);
+    put_number(player,"pan",0);
+    put_number(player,"rate",1);
+    put_bool(player,"enableRate",false);
+    put_number(player,"numberOfLoops",0);
+    put_number(player,"currentTime",0);
+    put(player,"duration",fallback(prop(wav,"duration"),integer(0)));
+    put(player,"numberOfChannels",fallback(prop(wav,"numChannels"),integer(2)));
+    put_number(player,"delegate",0);
+    put(player,"settings",player_settings(wav));
+    assign(obj,player);
+    map_set(prop(st,"players"),prop(player,"id"),player);
+    let log = details(player);
+    put(log,"url",url);
+    put_number(log,"bytes",size(data));
+    put(log,"duration",prop(player,"duration"));
+    put(log,"channels",prop(player,"numberOfChannels"));
+    info("audio.player.init",log);
+    ret(obj)
+}
+private fn open_player(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"initWithContentsOfURL:error:") || equal(s,"initWithContentsOfURL:fileTypeHint:error:") {
+        let url = url_string(reg_ref(2));
+        let data = read_file(url);
+        if data == 0 { missing_file(if equal(s,"initWithContentsOfURL:error:") { 3 } else { 4 }) }
+        else { new_player(obj,url,data) }
+    } else {
+    if equal(s,"initWithData:error:") || equal(s,"initWithData:fileTypeHint:error:") {
+        let data = argument(2);
+        if !is_bytes(data) || size(data) == 0 {
+            let error = reg(if equal(s,"initWithData:error:") { 3 } else { 4 });
+            failure(error,"NSOSStatusErrorDomain",-50,"Invalid audio data")
+        } else { new_player(obj,text(""),duplicate(data)) }
+    } else { false }}
+}
+export fn finish(id:u64,success:u64) -> bool needs {native} {
+    let players = prop(prop(guest(),"_audio"),"players");
+    let player = if players == 0 { 0 } else { map_get(players,id) };
+    if player == 0 { false } else {
+        put_bool(player,"playing",false);
+        put_number(player,"currentTime",0);
+        let log = details(player);
+        put_bool(log,"success",truth(success));
+        info("audio.player.finish",log);
+        let delegate = number(player,"delegate");
+        if delegate != 0 {
+            notify(delegate,"audioPlayerDidFinishPlaying:successfully:",number(player,"obj"),
+                if truth(success) { 1 } else { 0 },false)
+        };
+        true
+    }
+}
+// Pass independent snapshots to the audio worker. A transferred command buffer
+// may be detached immediately, while later calls still need the original data.
+fn media_command(kind:bytes,player:u64,media:u64,prefix:bytes,key:u64) -> u64 needs {native} {
+    let cmd = player_command(kind,player);
+    let url = prop(media,"url");
+    put(cmd,"url",nonempty(url,0));
+    put(cmd,"data",duplicate(prop(media,"data")));
+    put(cmd,"cacheKey",if truth(url) { url } else { concat(text(prefix),stringify(key)) });
+    cmd
+}
+private fn start(player:u64,s:bytes) -> bool needs {native} {
+    let play = !equal(s,"prepareToPlay");
+    let timed = equal(s,"playAtTime:");
+    let at_time = if timed { boxed(time_arg(0)) } else { 0 };
+    put_bool(player,"prepared",true);
+    if play { put_bool(player,"playing",true) };
+    let cmd = media_command(if play { "play" } else { "prepare" },player,player,"player:",prop(player,"id"));
+    let rate = if flag(player,"enableRate") { prop(player,"rate") } else { integer(1) };
+    if play {
+        put(cmd,"volume",prop(player,"volume"));
+        put(cmd,"pan",prop(player,"pan"));
+        put(cmd,"rate",rate);
+        put(cmd,"loops",prop(player,"numberOfLoops"));
+        put(cmd,"offset",prop(player,"currentTime"));
+        if timed { put(cmd,"atTime",at_time) };
+        put(cmd,"duration",prop(player,"duration"))
+    };
+    emit(cmd);
+    let log = details(player);
+    if timed { put(log,"atTime",at_time) } else {
+        if play {
+            put(log,"volume",prop(player,"volume"));
+            put(log,"rate",rate);
+            put(log,"loops",prop(player,"numberOfLoops"))
+        }
+    };
+    info(if play { "audio.player.play" } else { "audio.player.prepare" },log);
+    ret(1)
+}
+fn player_parameter(player:u64,s:bytes,node:bool) -> bool needs {native} {
+    let is_rate = !node && equal(s,"setRate:");
+    let pan = equal(s,"setPan:");
+    let fade = !node && equal(s,"setVolume:fadeDuration:");
+    if equal(s,"volume") || equal(s,"pan") || !node && equal(s,"rate") {
+        ret_single(prop(player,s))
+    } else { if is_rate || pan || fade || equal(s,"setVolume:") {
+        let key = if is_rate { "rate" } else { if pan { "pan" } else { "volume" }};
+        let value = if is_rate { parameter(HALF,TWO) } else { parameter(if pan { f64_neg_bits(ONE) } else { 0 },ONE) };
+        put(player,key,value);
+        let duration = if fade { boxed(time_arg(1)) } else { 0 };
+        let cmd = player_command(key,player);
+        put(cmd,key,value);
+        if fade { put(cmd,"fadeDuration",duration) };
+        emit(cmd);
+        if !node {
+            let log = details(player);
+            put(log,key,prop(player,key));
+            if fade { put(log,"fadeDuration",duration) };
+            info(if pan { "audio.player.pan" } else {
+                if is_rate { "audio.player.rate" } else { "audio.player.volume" }},log)
+        };
+        true
+    } else { false }}
+}
+private fn transport(player:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"prepareToPlay") || equal(s,"play") || equal(s,"playAtTime:") { start(player,s) } else {
+    if equal(s,"pause") || equal(s,"stop") {
+        let stop = equal(s,"stop");
+        put_bool(player,"playing",false);
+        if stop { put_bool(player,"prepared",false) };
+        emit(player_command(s,player));
+        info(if stop { "audio.player.stop" } else { "audio.player.pause" },details(player));
+        true
+    } else {
+    if equal(s,"isPlaying") { ret_flag(flag(player,"playing")) } else {
+    if equal(s,"enableRate") { ret_flag(flag(player,"enableRate")) } else {
+    if equal(s,"setEnableRate:") { set_flag(player,"enableRate") } else {
+    if equal(s,"numberOfLoops") { ret_word(as_number(prop(player,"numberOfLoops"))) } else {
+    if equal(s,"setNumberOfLoops:") { put(player,"numberOfLoops",signed_reg(2)); true } else {
+    if equal(s,"currentTime") || equal(s,"duration") { ret_double(prop(player,s)) } else {
+    if equal(s,"setCurrentTime:") {
+        let next = time_arg(0);
+        let duration = float_bits(prop(player,"duration"));
+        put(player,"currentTime",boxed(if f64_gt_bits(duration,0) { f64_min_bits(duration,next) } else { next }));
+        true
+    } else { false }}}}}}}}}
+}
+private fn metadata(player:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"numberOfChannels") { ret(number(player,"numberOfChannels")) } else {
+    if equal(s,"url") { ret_url(prop(player,"url")) } else {
+    if equal(s,"data") {
+        let data = prop(player,"data");
+        if truth(data) { ret_object("NSData",duplicate(data)) } else { ret(0) }
+    } else {
+    if equal(s,"settings") { ret_object("NSDictionary",copy(prop(player,"settings"))) }
+    else { delegate_access(player,s) }}}}
+}
+fn player_message(obj:u64,s:bytes) -> bool needs {native} {
+    if open_player(obj,s) { true } else {
+        let player = value_of(obj);
+        is_object(player) && (transport(player,s) || player_parameter(player,s,false) || metadata(player,s))
+    }
+}

@@ -1,0 +1,135 @@
+// Network.framework is process-local. Identity maps, queues, byte views and
+// callbacks survive suspension as guest values. The synchronous Oil reference
+// stack is released on each exit, including exceptions and reentrant calls.
+extern fn put_null(value:u64,name:bytes) -> unit needs {native};
+extern fn map_get(map:u64,key:u64) -> u64 needs {native};
+extern fn map_delete(map:u64,key:u64) -> unit needs {native};
+extern fn map_clear(map:u64) -> unit needs {native};
+extern fn map_values(map:u64) -> u64 needs {native};
+extern fn same_field(a:u64,b:u64,key:bytes) -> bool needs {native};
+
+fn nw_guest(h:u64) -> u64 needs {native} { prop(h,"guest") }
+fn nw_options(h:u64) -> u64 needs {native} { prop(nw_guest(h),"options") }
+fn nw_objects(h:u64) -> u64 needs {native} { prop(nw_guest(h),"objects") }
+fn nw_value(h:u64,id:u64) -> u64 needs {native} {
+    if truth(id) { prop(map_get(nw_objects(h),id),"value") } else { 0 }
+}
+fn nw_wrap(h:u64,kind:bytes,v:u64) -> u64 needs {native} { invoke(h,"wrap",text(kind),v) }
+fn nw_reg(h:u64,i:u64) -> u64 needs {native} { invoke(h,"reg",integer(i),0) }
+fn nw_u32(h:u64,i:u64) -> u64 needs {native} { invoke(h,"reg32",integer(i),0) }
+fn nw_cstr(h:u64,i:u64) -> u64 needs {native} { invoke(h,"cstring",nw_reg(h,i),0) }
+fn nw_or(ref:u64,fallback:u64) -> u64 { if ref == 0 { fallback } else { ref } }
+fn nw_nonempty(ref:u64,fallback:u64) -> u64 needs {native} { if truth(ref) { ref } else { fallback } }
+fn nw_flag(ref:u64,key:bytes) -> bool needs {native} { truth(prop(ref,key)) }
+fn nw_optional(ref:u64,key:bytes,v:u64) -> unit needs {native} {
+    if v == 0 { put_null(ref,key) } else { put(ref,key,v) }
+}
+fn nw_list(v:u64) -> u64 needs {native} { let list = array(); append(list,v); list }
+fn nw_pair(a:u64,b:u64) -> u64 needs {native} { let list = nw_list(a); append(list,b); list }
+fn nw_number(v:u64) -> u64 needs {native} { number(nw_list(v),"0") }
+fn nw_add(set:u64,v:u64) -> unit needs {native} { let ignored = invoke(set,"add",v,0); }
+fn nw_set(h:u64) -> u64 needs {native} { invoke(h,"newSet",0,0) }
+fn nw_state(h:u64) -> u64 needs {native} {
+    let guest = nw_guest(h);
+    let old = prop(guest,"_network");
+    if old != 0 { old } else {
+        let state = object();
+        put_number(state,"nextId",1);
+        put_number(state,"nextEphemeralPort",49152);
+        put(state,"monitors",nw_set(h));
+        put(state,"connections",nw_set(h));
+        put(state,"listeners",nw_set(h));
+        put(state,"listenersByPort",new_map());
+        put(state,"browsers",nw_set(h));
+        put(state,"advertisedServices",new_map());
+        put_null(state,"pathOverride");
+        put(guest,"_network",state);
+        state
+    }
+}
+fn nw_record(kind:bytes) -> u64 needs {native} {
+    let r = object();
+    put(r,"kind",text(kind));
+    r
+}
+fn nw_source(h:u64,kind:bytes) -> u64 needs {native} {
+    let state = nw_state(h);
+    let id = number(state,"nextId");
+    put_number(state,"nextId",sat_add(id,1));
+    let r = nw_record(kind);
+    put_number(r,"id",id);
+    put_number(r,"queue",0);
+    r
+}
+fn nw_publish(h:u64,name:bytes,r:u64) -> u64 needs {native} {
+    let id = nw_wrap(h,name,r);
+    put(r,"obj",id);
+    id
+}
+fn nw_error(h:u64,code:u64,description:u64) -> u64 needs {native} {
+    let err = nw_record("nwError");
+    put_number(err,"domain",1);
+    put(err,"code",code);
+    put(err,"description",if truth(description) { description } else { concat(text("POSIX error "),stringify(code)) });
+    nw_wrap(h,"NWError",err)
+}
+
+// Save the handler itself at enqueue time. A guarded callback checks the
+// owner's lifecycle again when the guest work queue actually runs it.
+fn nw_schedule(h:u64,handler:u64,args:u64,owner:u64) -> unit needs {native} {
+    if truth(handler) {
+        let job = object();
+        put(job,"handler",handler);
+        put(job,"args",args);
+        if owner != 0 { put(job,"owner",owner) };
+        let ignored = invoke(h,"enqueue",job,0);
+    }
+}
+export fn nw_run(h:u64,job:u64) -> unit needs {native} {
+    let owner = prop(job,"owner");
+    let kind = prop(owner,"kind");
+    let deliver = if is_text(kind,"nwBrowser") { number(owner,"state") == BROWSER_READY } else {
+        if is_text(kind,"nwListener") { number(owner,"state") != LISTENER_CANCELLED } else {
+            !nw_flag(owner,"cancelled")
+        }
+    };
+    if deliver {
+        let ignored = invoke(h,"call",prop(job,"handler"),prop(job,"args"));
+    }
+}
+
+export fn nw_cleanup(h:u64) -> unit needs {native} {
+    let st = prop(nw_guest(h),"_network");
+    if st != 0 {
+        let monitors = map_values(prop(st,"monitors"));
+        for i in range(size(monitors)) {
+            let m = item(monitors,i);
+            put_bool(m,"cancelled",true);
+            put_bool(m,"started",false)
+        };
+        map_clear(prop(st,"monitors"));
+        let connections = map_values(prop(st,"connections"));
+        for i in range(size(connections)) {
+            let c = item(connections,i);
+            put_number(c,"state",CONN_CANCELLED);
+            nw_cancel_transport(h,c);
+            put_number(prop(c,"pendingReceives"),"length",0);
+            put_number(prop(c,"incomingQueue"),"length",0);
+            put_null(c,"peer")
+        };
+        map_clear(prop(st,"connections"));
+        let listeners = map_values(prop(st,"listeners"));
+        for i in range(size(listeners)) { put_number(item(listeners,i),"state",LISTENER_CANCELLED) };
+        map_clear(prop(st,"listeners"));
+        map_clear(prop(st,"listenersByPort"));
+        let browsers = map_values(prop(st,"browsers"));
+        for i in range(size(browsers)) {
+            let b = item(browsers,i);
+            put_number(b,"state",BROWSER_CANCELLED);
+            map_clear(prop(b,"results"))
+        };
+        map_clear(prop(st,"browsers"));
+        map_clear(prop(st,"advertisedServices"));
+        put_null(st,"pathOverride")
+    }
+}

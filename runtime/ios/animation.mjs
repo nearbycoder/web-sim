@@ -1,32 +1,9 @@
-// CoreAnimation (QuartzCore) & CADisplayLink runtime for iOS guest execution.
-// Self-contained module designed for clean hook-in from uikit.mjs / foundation.mjs.
-
-const f32 = new Float32Array(1)
-const u32 = new Uint32Array(f32.buffer)
-const f64 = new Float64Array(1)
-const u64 = new BigUint64Array(f64.buffer)
-
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
-
-function readFloat(g, i) {
-  if (typeof g.float === 'function') return g.float(i)
-  u32[0] = g.x('S' + i) >>> 0
-  return f32[0]
-}
-
-function writeFloat(g, i, v) {
-  if (typeof g.float === 'function') {
-    g.float(i, Number(v ?? 0))
-    return
-  }
-  f32[0] = Number(v ?? 0)
-  g.reg('S' + i, u32[0])
-}
-
-function signedInt(v) {
-  const b = typeof v === 'bigint' ? v : BigInt(v)
-  return Number(BigInt.asIntN(64, b))
-}
+// QuartzCore and SpriteKit share the same Objective-C calling convention.
+// Each Oil entry holds temporary references until its last synchronous
+// callback returns. No VM, guest object or register is retained by Wasm.
+import createMotion from '../wasm/motion.mjs'
+import createQuartz from '../wasm/quartz.mjs'
+import { doubleBits, recordScope } from './oil.mjs'
 
 function readString(g, ptr) {
   if (!ptr) return ''
@@ -39,26 +16,6 @@ function readString(g, ptr) {
     return ''
   }
 }
-
-function readArray(g, ptr) {
-  if (!ptr) return []
-  if (Array.isArray(ptr)) return ptr
-  const val = g.objects?.get(ptr)?.value
-  return Array.isArray(val) ? val : []
-}
-
-function safeCString(g, ptr) {
-  if (!ptr) return ''
-  if (typeof ptr === 'string') return ptr
-  const rec = g.objects?.get(ptr)
-  if (rec && typeof rec.value === 'string') return rec.value
-  try {
-    return typeof g.string === 'function' ? g.string(ptr) : ''
-  } catch {
-    return ''
-  }
-}
-
 function retainBlock(g, block) {
   if (!block) return 0
   if (typeof block === 'function') return block
@@ -76,7 +33,6 @@ function retainBlock(g, block) {
   }
   return block
 }
-
 function invokeBlock(g, block, ...args) {
   if (!block) return 0n
   if (typeof block === 'function') return block(...args)
@@ -88,7 +44,6 @@ function invokeBlock(g, block, ...args) {
   const res = g.call(imp, regs)
   return Array.isArray(res) ? res[0] : (res ?? 0n)
 }
-
 function lookupGuestMethod(g, receiver, selector) {
   if (!receiver || !selector) return null
   const classes = g.uiKit?.classes || g.hostedClasses
@@ -118,1510 +73,368 @@ function lookupGuestMethod(g, receiver, selector) {
   return null
 }
 
-function invokeTargetSelector(g, target, selectorOrPtr, ...args) {
-  if (!target || !selectorOrPtr) return false
-  const selName = safeCString(g, selectorOrPtr)
-  if (!selName) return false
-  const method = lookupGuestMethod(g, target, selName)
+function send(g, target, selector, args, d0) {
+  const name = readString(g, selector)
+  if (!target || !name) return false
+  const method = lookupGuestMethod(g, target, name)
   if (method?.imp && typeof g.call === 'function') {
-    const regs = { 0: target, 1: method.sel || (typeof selectorOrPtr === 'number' ? selectorOrPtr : 0), 21: 0 }
+    const regs = { 0: target, 1: method.sel || (typeof selector === 'number' ? selector : 0), 21: 0 }
+    if (d0 !== undefined) regs.D0 = doubleBits(d0)
     for (let i = 0; i < args.length; i++) regs[i + 2] = args[i]
     g.call(method.imp, regs)
     return true
   }
-  if (typeof g.invokeSelector === 'function') {
-    return Boolean(g.invokeSelector(target, selName, ...args))
-  }
-  return false
+  if (!g.invokeSelector) return false
+  const result = d0 === undefined ? g.invokeSelector(target, name, ...args) : g.invokeSelector(target, name, d0, ...args)
+  return result !== undefined && result !== false
 }
 
-export const animationHostNames = new Set([
-  'CADisplayLink',
-  'CAAnimation',
-  'CAPropertyAnimation',
-  'CABasicAnimation',
-  'CASpringAnimation',
-  'CAKeyframeAnimation',
-  'CAAnimationGroup',
-  'CATransition',
-  'CAMediaTimingFunction',
-  'CATransaction',
-])
-
-const LAYER_CLASS_NAMES = new Set([
-  'CALayer',
-  'CAGradientLayer',
-  'CAShapeLayer',
-  'CATextLayer',
-])
-
-export function isAnimationClass(name) {
-  return animationHostNames.has(name)
-}
-
-function resolveClassName(g, obj) {
+function resolveClass(g, obj, names) {
   const rec = g.objects?.get(obj)
-  if (rec?.base && animationHostNames.has(rec.base)) return rec.base
-  if (rec?.name && animationHostNames.has(rec.name)) return rec.name
-  const direct = typeof g.objName === 'function' ? g.objName(obj) : ''
-  if (animationHostNames.has(direct)) return direct
+  if (names.has(rec?.skKind)) return rec.skKind
+  if (names.has(rec?.base)) return rec.base
+  if (names.has(rec?.name)) return rec.name
+  const direct = g.objName?.(obj) || ''
+  if (names.has(direct)) return direct
   const classes = g.uiKit?.classes || g.hostedClasses
   let cls = rec?.cls || (classes?.has(obj) ? obj : 0)
   for (let i = 0; i < 64 && cls && classes?.has(cls); i++) {
     const info = classes.get(cls)
-    if (animationHostNames.has(info.name)) return info.name
+    if (names.has(info.name)) return info.name
     cls = info.parent
   }
-  if (cls && typeof g.objName === 'function') {
-    const pn = g.objName(cls)
-    if (animationHostNames.has(pn)) return pn
+  if (cls) {
+    const name = g.objName?.(cls)
+    if (names.has(name)) return name
   }
   return rec?.base || rec?.name || direct
 }
 
-// --- Monotonic Media Time ---
-function currentMediaTime(g) {
-  if (typeof g._mediaTimeSec === 'number' && Number.isFinite(g._mediaTimeSec)) {
-    return g._mediaTimeSec
-  }
-  return performance.now() / 1000
+function doubles(api) {
+  return new Float64Array(api.cells.buffer, api.cells.byteOffset, api.cells.length)
 }
 
-// --- C Function Imports ---
-export function animationImport(g, name) {
-  switch (name) {
-    case '_CACurrentMediaTime': {
-      g.double(0, currentMediaTime(g))
+// Both one-page frameworks reserve their final double for direct record
+// transfers, avoiding a temporary reference and BigInt for every field.
+const REAL_IO = 8191
+
+export function motionBridge(create, adapters) {
+  let guest, cells, engine, workspace
+  const current = () => guest
+  const { refs, get, pin, host } = recordScope(current)
+  const motion = () => {
+    if (!engine) {
+      engine = createMotion()
+      workspace = doubles(engine)
+    }
+    return engine
+  }
+  const api = create({
+    ...host,
+    record_of: p => pin(guest.objects?.get(p)),
+    class_of: p => pin(resolveClass(guest, p, names)),
+    guest_string: i => pin(readString(guest, get(i))),
+    input_ref: i => pin(guest.x(i)),
+    result_ref: i => guest.ret(get(i) || 0),
+    x: i => guest.x(i),
+    reg: i => guest.reg?.(i) ?? guest.x(i),
+    retain: i => pin(retainBlock(guest, get(i))),
+    block: i => { invokeBlock(guest, get(i)) },
+    take_last: a => pin(get(a).pop()),
+    snapshot: a => pin([...get(a)]),
+    map_size: a => get(a)?.size ?? 0,
+    remove_ref: (a, i) => {
+      const list = get(a), index = list?.indexOf(get(i)) ?? -1
+      if (index >= 0) list.splice(index, 1)
+    },
+    double_in: i => doubleBits(guest.double(i)),
+    read_real: (h, key) => {
+      const value = get(h)?.[key]
+      if (value == null) return false
+      cells[REAL_IO] = value
       return true
-    }
-    case '_CAFrameRateRangeMake': {
-      const min = readFloat(g, 0)
-      const max = readFloat(g, 1)
-      const pref = readFloat(g, 2)
-      writeFloat(g, 0, min)
-      writeFloat(g, 1, max)
-      writeFloat(g, 2, pref)
-      return true
-    }
-    case '_CAFrameRateRangeIsEqualToRange': {
-      const a0 = readFloat(g, 0), a1 = readFloat(g, 1), a2 = readFloat(g, 2)
-      const b0 = readFloat(g, 3), b1 = readFloat(g, 4), b2 = readFloat(g, 5)
-      g.ret(a0 === b0 && a1 === b1 && a2 === b2 ? 1 : 0)
-      return true
-    }
-    default:
-      return false
-  }
-}
-
-// --- CAMediaTimingFunction ---
-const NAMED_TIMING_CURVES = {
-  linear: [0, 0, 1, 1],
-  kCAMediaTimingFunctionLinear: [0, 0, 1, 1],
-  easeIn: [0.42, 0, 1, 1],
-  kCAMediaTimingFunctionEaseIn: [0.42, 0, 1, 1],
-  easeOut: [0, 0, 0.58, 1],
-  kCAMediaTimingFunctionEaseOut: [0, 0, 0.58, 1],
-  easeInEaseOut: [0.42, 0, 0.58, 1],
-  kCAMediaTimingFunctionEaseInEaseOut: [0.42, 0, 0.58, 1],
-  default: [0.25, 0.1, 0.25, 1],
-  kCAMediaTimingFunctionDefault: [0.25, 0.1, 0.25, 1],
-}
-
-function cubicBezier(p1, p2, u) {
-  const mu = 1 - u
-  return 3 * mu * mu * u * p1 + 3 * mu * u * u * p2 + u * u * u
-}
-
-function cubicBezierDeriv(p1, p2, u) {
-  const mu = 1 - u
-  return 3 * mu * mu * p1 + 6 * mu * u * (p2 - p1) + 3 * u * u * (1 - p2)
-}
-
-function evalTimingFunction(fn, t) {
-  const x = clamp(t, 0, 1)
-  if (!fn || (fn.c1x === 0 && fn.c1y === 0 && fn.c2x === 1 && fn.c2y === 1)) return x
-  if (x <= 0) return 0
-  if (x >= 1) return 1
-  const { c1x, c1y, c2x, c2y } = fn
-  // Solve x(u) = x via Newton-Raphson with bisection fallback
-  let u = x
-  for (let i = 0; i < 8; i++) {
-    const err = cubicBezier(c1x, c2x, u) - x
-    if (Math.abs(err) < 1e-6) break
-    const d = cubicBezierDeriv(c1x, c2x, u)
-    if (Math.abs(d) < 1e-6) break
-    u = clamp(u - err / d, 0, 1)
-  }
-  if (Math.abs(cubicBezier(c1x, c2x, u) - x) >= 1e-5) {
-    let lo = 0, hi = 1
-    u = x
-    for (let i = 0; i < 16; i++) {
-      const val = cubicBezier(c1x, c2x, u)
-      if (val < x) lo = u
-      else hi = u
-      u = (lo + hi) * 0.5
+    },
+    write_real: (h, key) => { get(h)[key] = cells[REAL_IO] },
+    box_cell: () => pin(cells[0]),
+    write_double: i => guest.double(i, cells[0]),
+    ...adapters({ get, pin, current, send, invokeBlock, motion, values: () => workspace, cells: () => cells }),
+  })
+  cells = doubles(api)
+  const names = new Set(api.class_names().split(' '))
+  function run(g, name, args, objects, unbox = false) {
+    const prev = guest, mark = refs.length
+    guest = g
+    try {
+      const result = objects ? api[name](...args, ...objects.map(pin)) : api[name](...args)
+      return unbox ? get(result) : result
+    } finally {
+      refs.length = mark
+      guest = prev
     }
   }
-  return cubicBezier(c1y, c2y, u)
+  function message(g, obj, selector) {
+    if (!obj || typeof selector !== 'string' || !selector || selector.length > 128) return false
+    const cls = resolveClass(g, obj, names)
+    return typeof cls === 'string' && cls.length <= 128 && run(g, 'message', [obj, cls, selector])
+  }
+  const imported = (g, name) => typeof name === 'string' && name.length <= 128 && run(g, 'dispatch', [name])
+  return { names, run, message, imported }
 }
 
-// --- Spring Physics (CASpringAnimation) ---
-function computeSpringSettlingDuration(mass, stiffness, damping, initialVelocity = 0) {
-  const m = Math.max(1e-4, Number(mass) || 1)
-  const k = Math.max(1e-4, Number(stiffness) || 100)
-  const c = Math.max(0, Number(damping) || 10)
-  const omega0 = Math.sqrt(k / m)
-  const zeta = c / (2 * Math.sqrt(k * m))
-  const eps = 0.001
-  if (zeta <= 0) return 10.0
-  let t
-  if (zeta < 1) {
-    const decay = zeta * omega0
-    const vBoost = Math.abs(initialVelocity) > 0 ? Math.log1p(Math.abs(initialVelocity) / omega0) / decay : 0
-    t = (-Math.log(eps) / decay) + vBoost
-  } else if (Math.abs(zeta - 1) < 1e-5) {
-    // Critically damped: (1 + (omega0 - v0)*t) * exp(-omega0*t) ~ eps
-    t = -Math.log(eps) / omega0 * 1.45
-  } else {
-    const r1 = omega0 * (zeta - Math.sqrt(zeta * zeta - 1))
-    t = -Math.log(eps) / Math.max(1e-4, r1)
-  }
-  return clamp(Number.isFinite(t) ? t : 1.0, 0.05, 10.0)
+const f32 = new Float32Array(1)
+const u32 = new Uint32Array(f32.buffer)
+
+function readFloat(g, i) {
+  if (typeof g.float === 'function') return g.float(i)
+  u32[0] = g.x('S' + i) >>> 0
+  return f32[0]
 }
 
-// Evaluates normalized displacement from 0 -> 1 at elapsed time `t` seconds.
-function evalSpringNormalized(t, mass, stiffness, damping, initialVelocity = 0) {
-  if (t <= 0) return 0
-  const m = Math.max(1e-4, Number(mass) || 1)
-  const k = Math.max(1e-4, Number(stiffness) || 100)
-  const c = Math.max(0, Number(damping) || 10)
-  const omega0 = Math.sqrt(k / m)
-  const zeta = c / (2 * Math.sqrt(k * m))
-  // Initial displacement from target y(0) = -1, velocity y'(0) = initialVelocity
-  const y0 = -1
-  const v0 = Number(initialVelocity) || 0
-  let y
-  if (zeta < 1 - 1e-6) {
-    const wd = omega0 * Math.sqrt(1 - zeta * zeta)
-    const env = Math.exp(-zeta * omega0 * t)
-    const A = y0
-    const B = (v0 + zeta * omega0 * y0) / wd
-    y = env * (A * Math.cos(wd * t) + B * Math.sin(wd * t))
-  } else if (Math.abs(zeta - 1) <= 1e-6) {
-    const env = Math.exp(-omega0 * t)
-    const A = y0
-    const B = v0 + omega0 * y0
-    y = env * (A + B * t)
-  } else {
-    const sq = Math.sqrt(zeta * zeta - 1)
-    const r1 = -omega0 * (zeta - sq)
-    const r2 = -omega0 * (zeta + sq)
-    const A = (v0 - r2 * y0) / (r1 - r2)
-    const B = y0 - A
-    y = A * Math.exp(r1 * t) + B * Math.exp(r2 * t)
-  }
-  return 1 + y
-}
-
-// --- CADisplayLink Management ---
-function effectiveDisplayLinkFps(link) {
-  if (link.preferredFrameRateRange && link.preferredFrameRateRange.preferred > 0) {
-    return clamp(link.preferredFrameRateRange.preferred, 1, 240)
-  }
-  if (link.preferredFramesPerSecond > 0) {
-    if (link.preferredFramesPerSecond >= 120) return 120
-    return clamp(link.preferredFramesPerSecond, 1, 240)
-  }
-  if (link.frameInterval > 1) {
-    return clamp(60 / link.frameInterval, 1, 60)
-  }
-  return 60
-}
-
-function removeDisplayLinkWaiter(g, link) {
-  if (!link.waiter) return
-  if (Array.isArray(g.waiters)) {
-    const idx = g.waiters.indexOf(link.waiter)
-    if (idx >= 0) g.waiters.splice(idx, 1)
-  }
-  link.waiter = null
-}
-
-function syncDisplayLinkWaiter(g, link, baseSec) {
-  if (link.invalidated || link.paused || !link.scheduled) {
-    removeDisplayLinkWaiter(g, link)
+function writeFloat(g, i, v) {
+  if (typeof g.float === 'function') {
+    g.float(i, Number(v ?? 0))
     return
   }
-  const fps = effectiveDisplayLinkFps(link)
-  const dt = 1 / fps
-  link.duration = dt
-  const refSec = baseSec !== undefined ? baseSec : (link.lastFireSec ?? currentMediaTime(g))
-  const nextSec = link.lastFireSec === null ? refSec : refSec + dt
-  link.targetTimestamp = nextSec
-  g.waiters ??= []
-  if (!link.waiter) {
-    link.waiter = {
-      reason: 'dispatch',
-      kind: 'displaylink',
-      displayLink: link.obj,
-      fps,
-      intervalMs: dt * 1000,
-      until: nextSec * 1000,
-      roots: [link.obj, ...(link.target ? [link.target] : [])],
-    }
-    g.waiters.push(link.waiter)
-  } else {
-    link.waiter.fps = fps
-    link.waiter.intervalMs = dt * 1000
-    link.waiter.until = nextSec * 1000
-    link.waiter.roots = [link.obj, ...(link.target ? [link.target] : [])]
-    if (!g.waiters.includes(link.waiter)) g.waiters.push(link.waiter)
+  f32[0] = Number(v ?? 0)
+  g.reg('S' + i, u32[0])
+}
+
+// Track layout is shared with oil/motion/tracks.oil. One six-cell row
+// represents a key time, a type and up to four components, for all paths.
+const trackKinds = { basic: 1, keyframe: 2, spring: 3, group: 4 }
+const valueKinds = { number: 1, point: 2, size: 3, rect: 4, color: 5 }
+
+function packValue(buffer, p, wrapped) {
+  const { kind, value } = wrapped
+  buffer[p + 1] = valueKinds[kind] || 0
+  if (kind === 'number') buffer[p + 2] = value
+  if (kind === 'point' || kind === 'rect') {
+    buffer[p + 2] = value.x
+    buffer[p + 3] = value.y
+  }
+  if (kind === 'size' || kind === 'rect') {
+    const at = kind === 'rect' ? p + 4 : p + 2
+    buffer[at] = value.width
+    buffer[at + 1] = value.height
+  }
+  if (kind === 'color') {
+    for (let i = 0; i < 4; i++) buffer[p + 2 + i] = value[i]
   }
 }
 
-function invalidateDisplayLink(g, link) {
-  if (!link) return
-  link.invalidated = true
-  link.scheduled = false
-  link.runLoops.clear()
-  removeDisplayLinkWaiter(g, link)
-  link.target = 0
-  g._displayLinks?.delete(link)
+function unpackValue(wrapped, v, p) {
+  switch (wrapped.kind) {
+    case 'number': return v[p]
+    case 'point': return { x: v[p], y: v[p + 1] }
+    case 'size': return { width: v[p], height: v[p + 1] }
+    case 'rect': return { x: v[p], y: v[p + 1], width: v[p + 2], height: v[p + 3] }
+    case 'color': return [v[p], v[p + 1], v[p + 2], v[p + 3]]
+    default: return wrapped.value
+  }
 }
 
-export function stepDisplayLinks(g, nowSec) {
-  const t = (typeof nowSec === 'number' && Number.isFinite(nowSec)) ? nowSec : currentMediaTime(g)
-  g._mediaTimeSec = t
-  if (!g._displayLinks?.size) return 0
-  const snapshot = [...g._displayLinks]
-  let fired = 0
-  for (const link of snapshot) {
-    if (link.invalidated || link.paused || !link.scheduled) {
-      removeDisplayLinkWaiter(g, link)
-      continue
+const channel = Symbol('channel')
+
+function prepareTrack(motion, v, entry, relative, spring, path) {
+  const { anim, fromResolved, toResolved, keyframeValues, keyframeTimes } = entry
+  const rows = keyframeValues || (fromResolved && toResolved ? [fromResolved, toResolved] : [])
+  const track = new Float64Array(16 + 6 * rows.length)
+  track[0] = relative ? 1 : 0
+  track[1] = entry.startTime
+  track[2] = entry.duration
+  track[3] = anim.speed ?? 1
+  track[4] = anim.timeOffset || 0
+  track[5] = anim.repeatCount || 0
+  track[6] = anim.repeatDuration || 0
+  track[7] = anim.autoreverses ? 1 : 0
+  track[8] = trackKinds[anim.kind] || 0
+  if (spring) track.set(v.subarray(10, 15), 10)
+  else track[12] = track[13] = 1
+  track[15] = rows.length
+  for (let i = 0, p = 16; i < rows.length; i++, p += 6) {
+    track[p] = keyframeTimes ? keyframeTimes[i] : i
+    packValue(track, p, rows[i])
+  }
+  const head = track.subarray(0, 28)
+  v.set(head)
+  const fill = anim.fillMode
+  motion.prepare_track(typeof fill === 'string' && fill.length <= 32 ? fill : '')
+  head.set(v.subarray(0, head.length))
+  if (relative && fromResolved.kind === toResolved.kind) {
+    entry.toResolved = { kind: toResolved.kind, value: unpackValue(toResolved, track, 24) }
+  }
+  if (path) Object.defineProperty(track, channel, { value: path })
+  entry.track = track
+}
+
+// A track larger than the engine's two pages is read through overlapping
+// windows. No host callback can interleave an upload and its result.
+function upload(g, motion, v, entry, now) {
+  const { anim, track } = entry
+  v.set(track.length <= v.length ? track : track.subarray(0, v.length))
+  v[0] = now
+  if (anim.timingFunction && anim.kind !== 'spring') {
+    const tf = g.objects?.get(anim.timingFunction)?.value
+    if (tf) {
+      v[10] = tf.c1x
+      v[11] = tf.c1y
+      v[12] = tf.c2x
+      v[13] = tf.c2y
     }
-    const fps = effectiveDisplayLinkFps(link)
-    const dt = 1 / fps
-    link.duration = dt
-    const shouldFire = link.lastFireSec === null || (t - link.lastFireSec) >= (dt - 1e-6)
-    if (!shouldFire) {
-      syncDisplayLinkWaiter(g, link, link.lastFireSec)
-      continue
+  }
+  motion.sample_track()
+  return v[0]
+}
+
+function sampleTrack(g, motion, v, entry, cells, pin) {
+  const { track, keyframeValues } = entry
+  const flags = upload(g, motion, v, entry, cells[0])
+  cells[4] = cells[5] = 0
+  if (!(flags & 2) || !track[15]) return flags
+  if (track[15] === 1) {
+    cells[4] = pin(keyframeValues[0].kind)
+    cells[5] = pin(keyframeValues[0].value)
+    return flags
+  }
+  if (flags & 4) {
+    // Wasm has no exp/sin/cos opcodes. Return these as a single vector.
+    v[6] = Math.exp(v[6])
+    if (v[10] === 0) {
+      v[8] = Math.cos(v[7])
+      v[7] = Math.sin(v[7])
+    } else if (v[10] === 2) v[7] = Math.exp(v[7])
+    motion.spring_result()
+  }
+  let offset = 0
+  while (v[1] < 0) {
+    offset += (v.length - 16) / 6 - 1
+    const start = 16 + offset * 6
+    v.set(track.subarray(start, start + v.length - 16), 16)
+    v[15] = track[15] - offset
+    motion.keyframes()
+  }
+  const source = keyframeValues ? keyframeValues[offset + v[1]] : (v[1] ? entry.toResolved : entry.fromResolved)
+  cells[4] = pin(source.kind)
+  cells[5] = pin(unpackValue(source, v, 2))
+  return flags
+}
+
+// A scalar row carries the channel, guest handles, sampled value and
+// optional frame/position inputs. Oil writes the model value in slot 4.
+// Stop before reading an owner's frame. An earlier write may change it.
+function stageScalars(g, m, v, c, pin, list, start, count) {
+  for (let i = 0, at = 16; i < count; i++, at += 12) {
+    const layer = g.objects?.get(list[start + i])
+    const entries = layer?.animations
+    if (entries?.size !== 1) return i
+    const entry = entries.values().next().value
+    const tag = entry?.track?.[channel]
+    if (!tag || entry.completed) return i
+    if (tag > 4) {
+      const owner = layer.ownerView && g.objects.get(layer.ownerView)
+      if (owner && (!layer.frame || owner.animations?.size)) return i
+      c[at + 10] = owner ? pin(owner) : 0
     }
-    link.timestamp = t
-    link.targetTimestamp = t + dt
-    link.lastFireSec = t
-    fired++
-    const target = link.target
-    const sel = link.selectorName || link.selector
-    if (target && sel) {
-      invokeTargetSelector(g, target, sel, link.obj)
+    if (upload(g, m, v, entry, c[0]) !== 2) return i
+    c[at] = tag
+    c[at + 1] = pin(layer)
+    c[at + 2] = pin(entry.anim.keyPath)
+    c[at + 3] = v[2]
+    if (tag > 4) {
+      const frame = layer.frame
+      const other = tag === 5 ? 'y' : 'x'
+      c[at + 5] = frame?.width || 0
+      c[at + 6] = frame?.height || 0
+      c[at + 7] = frame?.[other] || 0
+      c[at + 8] = layer.position?.[other]
+      c[at + 9] = layer.position?.[other] != null
     }
-    // Re-check state in case callback paused or invalidated the link
-    if (!link.invalidated && !link.paused && link.scheduled) {
-      syncDisplayLinkWaiter(g, link, t)
+  }
+  return count
+}
+function publishScalars(c, get, count) {
+  for (let i = 0, at = 16; i < count; i++, at += 12) {
+    const tag = c[at], layer = get(c[at + 1]), key = get(c[at + 2])
+    const value = c[at + 3], model = c[at + 4]
+    layer.presentationValues ??= Object.create(null)
+    layer.presentationValues[key] = value
+    if (tag <= 4) {
+      layer[key] = model
+      if (tag === 3) layer.radius = model
     } else {
-      removeDisplayLinkWaiter(g, link)
-    }
-  }
-  return fired
-}
-
-// --- CATransaction Management ---
-function ensureTransactionStack(g) {
-  g._caTransactions ??= []
-  return g._caTransactions
-}
-
-function currentTransaction(g) {
-  const stack = ensureTransactionStack(g)
-  if (stack.length > 0) return stack[stack.length - 1]
-  g._caImplicitTransaction ??= {
-    animationDuration: 0.25,
-    disableActions: false,
-    completionBlock: 0,
-    timingFunction: 0,
-    tracker: null,
-  }
-  return g._caImplicitTransaction
-}
-
-function createCompletionTracker(block) {
-  return {
-    block,
-    pending: 0,
-    committed: false,
-    fired: false,
-  }
-}
-
-function finishTransactionTrackerItem(g, tracker) {
-  if (!tracker || tracker.fired) return
-  tracker.pending = Math.max(0, tracker.pending - 1)
-  if (tracker.committed && tracker.pending === 0 && tracker.block) {
-    tracker.fired = true
-    const block = tracker.block
-    tracker.block = 0
-    invokeBlock(g, block)
-  }
-}
-
-// --- Value Unwrapping & Interpolation Helpers ---
-function parseCssColor(str) {
-  if (typeof str !== 'string') return null
-  const s = str.trim()
-  if (s.startsWith('#')) {
-    const hex = s.slice(1)
-    if (hex.length === 6) {
-      return [
-        parseInt(hex.slice(0, 2), 16),
-        parseInt(hex.slice(2, 4), 16),
-        parseInt(hex.slice(4, 6), 16),
-        1,
-      ]
-    }
-    if (hex.length === 8) {
-      return [
-        parseInt(hex.slice(0, 2), 16),
-        parseInt(hex.slice(2, 4), 16),
-        parseInt(hex.slice(4, 6), 16),
-        parseInt(hex.slice(6, 8), 16) / 255,
-      ]
-    }
-  }
-  const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s)
-  if (m) {
-    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]
-  }
-  return null
-}
-
-function formatCssColor(rgba) {
-  const r = Math.round(clamp(rgba[0], 0, 255))
-  const g = Math.round(clamp(rgba[1], 0, 255))
-  const b = Math.round(clamp(rgba[2], 0, 255))
-  const a = clamp(rgba[3], 0, 1)
-  return `rgba(${r},${g},${b},${Number(a.toFixed(4))})`
-}
-
-function unwrapAnimValue(g, ref) {
-  if (ref === null || ref === undefined || ref === 0) return null
-  if (typeof ref === 'number') {
-    const rec = g.objects?.get(ref)
-    if (!rec) return null
-    const v = rec.value
-    if (typeof v === 'number') return { kind: 'number', value: v }
-    if (typeof v === 'string') {
-      const c = parseCssColor(v)
-      if (c) return { kind: 'color', value: c }
-      const n = Number(v)
-      if (Number.isFinite(n)) return { kind: 'number', value: n }
-      return null
-    }
-    if (v && typeof v === 'object') {
-      if ('x' in v && 'y' in v && 'width' in v && 'height' in v) {
-        return { kind: 'rect', value: { x: v.x, y: v.y, width: v.width, height: v.height } }
-      }
-      if ('x' in v && 'y' in v) {
-        return { kind: 'point', value: { x: v.x, y: v.y } }
-      }
-      if ('width' in v && 'height' in v) {
-        return { kind: 'size', value: { width: v.width, height: v.height } }
-      }
-    }
-    return null
-  }
-  if (typeof ref === 'object') {
-    if ('kind' in ref && 'value' in ref) return ref
-    if ('x' in ref && 'y' in ref && 'width' in ref && 'height' in ref) return { kind: 'rect', value: { ...ref } }
-    if ('x' in ref && 'y' in ref) return { kind: 'point', value: { ...ref } }
-    if ('width' in ref && 'height' in ref) return { kind: 'size', value: { ...ref } }
-  }
-  return null
-}
-
-function addAnimValues(a, b) {
-  if (!a || !b || a.kind !== b.kind) return b || a
-  if (a.kind === 'number') return { kind: 'number', value: a.value + b.value }
-  if (a.kind === 'point') return { kind: 'point', value: { x: a.value.x + b.value.x, y: a.value.y + b.value.y } }
-  if (a.kind === 'size') return { kind: 'size', value: { width: a.value.width + b.value.width, height: a.value.height + b.value.height } }
-  if (a.kind === 'rect') {
-    return {
-      kind: 'rect',
-      value: {
-        x: a.value.x + b.value.x,
-        y: a.value.y + b.value.y,
-        width: a.value.width + b.value.width,
-        height: a.value.height + b.value.height,
-      },
-    }
-  }
-  if (a.kind === 'color') {
-    return { kind: 'color', value: a.value.map((c, i) => c + b.value[i]) }
-  }
-  return b
-}
-
-function lerpAnimValues(a, b, t) {
-  if (!a && !b) return null
-  if (!a) return b
-  if (!b) return a
-  if (a.kind !== b.kind) return t < 0.5 ? a : b
-  if (a.kind === 'number') {
-    return { kind: 'number', value: a.value + (b.value - a.value) * t }
-  }
-  if (a.kind === 'point') {
-    return {
-      kind: 'point',
-      value: {
-        x: a.value.x + (b.value.x - a.value.x) * t,
-        y: a.value.y + (b.value.y - a.value.y) * t,
-      },
-    }
-  }
-  if (a.kind === 'size') {
-    return {
-      kind: 'size',
-      value: {
-        width: a.value.width + (b.value.width - a.value.width) * t,
-        height: a.value.height + (b.value.height - a.value.height) * t,
-      },
-    }
-  }
-  if (a.kind === 'rect') {
-    return {
-      kind: 'rect',
-      value: {
-        x: a.value.x + (b.value.x - a.value.x) * t,
-        y: a.value.y + (b.value.y - a.value.y) * t,
-        width: a.value.width + (b.value.width - a.value.width) * t,
-        height: a.value.height + (b.value.height - a.value.height) * t,
-      },
-    }
-  }
-  if (a.kind === 'color') {
-    return {
-      kind: 'color',
-      value: [
-        a.value[0] + (b.value[0] - a.value[0]) * t,
-        a.value[1] + (b.value[1] - a.value[1]) * t,
-        a.value[2] + (b.value[2] - a.value[2]) * t,
-        a.value[3] + (b.value[3] - a.value[3]) * t,
-      ],
-    }
-  }
-  return b
-}
-
-function readLayerKeyPath(g, layer, keyPath) {
-  if (!layer || !keyPath) return null
-  switch (keyPath) {
-    case 'opacity': return { kind: 'number', value: layer.opacity ?? 1 }
-    case 'cornerRadius': return { kind: 'number', value: layer.cornerRadius ?? layer.radius ?? 0 }
-    case 'borderWidth': return { kind: 'number', value: layer.borderWidth ?? 0 }
-    case 'shadowOpacity': return { kind: 'number', value: layer.shadowOpacity ?? 0 }
-    case 'shadowRadius': return { kind: 'number', value: layer.shadowRadius ?? 3 }
-    case 'zPosition': return { kind: 'number', value: layer.zPosition ?? 0 }
-    case 'position': {
-      const f = layer.frame || g.objects?.get(layer.ownerView)?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      const p = layer.position || { x: (f.x || 0) + (f.width || 0) / 2, y: (f.y || 0) + (f.height || 0) / 2 }
-      return { kind: 'point', value: { x: p.x || 0, y: p.y || 0 } }
-    }
-    case 'position.x': {
-      const f = layer.frame || g.objects?.get(layer.ownerView)?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      const x = layer.position?.x ?? ((f.x || 0) + (f.width || 0) / 2)
-      return { kind: 'number', value: x }
-    }
-    case 'position.y': {
-      const f = layer.frame || g.objects?.get(layer.ownerView)?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      const y = layer.position?.y ?? ((f.y || 0) + (f.height || 0) / 2)
-      return { kind: 'number', value: y }
-    }
-    case 'bounds': {
-      const f = layer.bounds || layer.frame || g.objects?.get(layer.ownerView)?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      return { kind: 'rect', value: { x: f.x || 0, y: f.y || 0, width: f.width || 0, height: f.height || 0 } }
-    }
-    case 'bounds.size': {
-      const f = layer.bounds || layer.frame || g.objects?.get(layer.ownerView)?.frame || { width: 0, height: 0 }
-      return { kind: 'size', value: { width: f.width || 0, height: f.height || 0 } }
-    }
-    case 'bounds.size.width': {
-      const f = layer.bounds || layer.frame || g.objects?.get(layer.ownerView)?.frame || { width: 0 }
-      return { kind: 'number', value: f.width || 0 }
-    }
-    case 'bounds.size.height': {
-      const f = layer.bounds || layer.frame || g.objects?.get(layer.ownerView)?.frame || { height: 0 }
-      return { kind: 'number', value: f.height || 0 }
-    }
-    case 'backgroundColor':
-    case 'borderColor':
-    case 'shadowColor': {
-      const ref = layer[keyPath]
-      const css = typeof ref === 'number' ? g.objects?.get(ref)?.value : ref
-      const rgba = parseCssColor(css)
-      return rgba ? { kind: 'color', value: rgba } : null
-    }
-    case 'transform.scale':
-    case 'transform.scale.x':
-    case 'transform.scale.y':
-      return { kind: 'number', value: layer.transformProps?.[keyPath] ?? 1 }
-    case 'transform.rotation':
-    case 'transform.rotation.z':
-    case 'transform.translation.x':
-    case 'transform.translation.y':
-      return { kind: 'number', value: layer.transformProps?.[keyPath] ?? 0 }
-    default: {
-      const cur = layer[keyPath]
-      if (typeof cur === 'number') return { kind: 'number', value: cur }
-      return { kind: 'number', value: 0 }
-    }
-  }
-}
-
-function writeLayerKeyPath(g, layer, keyPath, wrapped) {
-  if (!layer || !keyPath || !wrapped) return
-  layer.presentationValues ??= Object.create(null)
-  layer.presentationValues[keyPath] = wrapped.kind === 'color' ? formatCssColor(wrapped.value) : wrapped.value
-  const owner = layer.ownerView ? g.objects?.get(layer.ownerView) : null
-  switch (keyPath) {
-    case 'opacity': {
-      const v = clamp(wrapped.value, 0, 1)
-      layer.opacity = v
-      break
-    }
-    case 'cornerRadius': {
-      const v = Math.max(0, wrapped.value)
-      layer.cornerRadius = v
-      layer.radius = v
-      break
-    }
-    case 'borderWidth':
-      layer.borderWidth = Math.max(0, wrapped.value)
-      break
-    case 'shadowOpacity':
-      layer.shadowOpacity = clamp(wrapped.value, 0, 1)
-      break
-    case 'shadowRadius':
-      layer.shadowRadius = Math.max(0, wrapped.value)
-      break
-    case 'zPosition':
-      layer.zPosition = wrapped.value
-      break
-    case 'position': {
-      const { x, y } = wrapped.value
-      layer.position = { x, y }
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      const nextFrame = { x: x - (f.width || 0) / 2, y: y - (f.height || 0) / 2, width: f.width || 0, height: f.height || 0 }
-      layer.frame = nextFrame
-      if (owner) owner.frame = { ...nextFrame }
-      break
-    }
-    case 'position.x': {
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      const curY = layer.position?.y ?? ((f.y || 0) + (f.height || 0) / 2)
-      layer.position = { x: wrapped.value, y: curY }
-      const nextFrame = { ...f, x: wrapped.value - (f.width || 0) / 2 }
-      layer.frame = nextFrame
-      if (owner) owner.frame = { ...nextFrame }
-      break
-    }
-    case 'position.y': {
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      const curX = layer.position?.x ?? ((f.x || 0) + (f.width || 0) / 2)
-      layer.position = { x: curX, y: wrapped.value }
-      const nextFrame = { ...f, y: wrapped.value - (f.height || 0) / 2 }
-      layer.frame = nextFrame
-      if (owner) owner.frame = { ...nextFrame }
-      break
-    }
-    case 'bounds': {
-      layer.bounds = { ...wrapped.value }
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      layer.frame = { ...f, width: wrapped.value.width, height: wrapped.value.height }
+      const frame = layer.frame ?? { x: 0, y: 0, width: 0, height: 0 }
+      const other = c[at + 8]
+      layer.position = tag === 5 ? { x: value, y: other } : { x: other, y: value }
+      layer.frame = tag === 5 ? { ...frame, x: model } : { ...frame, y: model }
+      const owner = get(c[at + 10])
       if (owner) owner.frame = { ...layer.frame }
-      break
-    }
-    case 'bounds.size': {
-      const b = layer.bounds || { x: 0, y: 0, width: 0, height: 0 }
-      layer.bounds = { ...b, width: wrapped.value.width, height: wrapped.value.height }
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      layer.frame = { ...f, width: wrapped.value.width, height: wrapped.value.height }
-      if (owner) owner.frame = { ...layer.frame }
-      break
-    }
-    case 'bounds.size.width': {
-      const b = layer.bounds || { x: 0, y: 0, width: 0, height: 0 }
-      layer.bounds = { ...b, width: wrapped.value }
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      layer.frame = { ...f, width: wrapped.value }
-      if (owner) owner.frame = { ...layer.frame }
-      break
-    }
-    case 'bounds.size.height': {
-      const b = layer.bounds || { x: 0, y: 0, width: 0, height: 0 }
-      layer.bounds = { ...b, height: wrapped.value }
-      const f = layer.frame || owner?.frame || { x: 0, y: 0, width: 0, height: 0 }
-      layer.frame = { ...f, height: wrapped.value }
-      if (owner) owner.frame = { ...layer.frame }
-      break
-    }
-    case 'backgroundColor':
-    case 'borderColor':
-    case 'shadowColor': {
-      const css = formatCssColor(wrapped.value)
-      const colorRef = g.object('CGColor', css)
-      layer[keyPath] = colorRef
-      if (keyPath === 'backgroundColor' && owner) {
-        owner.backgroundRef = colorRef
-        owner.background = g.objects.get(colorRef)
-      }
-      break
-    }
-    case 'transform.scale':
-    case 'transform.scale.x':
-    case 'transform.scale.y':
-    case 'transform.rotation':
-    case 'transform.rotation.z':
-    case 'transform.translation.x':
-    case 'transform.translation.y': {
-      layer.transformProps ??= Object.create(null)
-      layer.transformProps[keyPath] = wrapped.value
-      if (keyPath === 'transform.scale') {
-        layer.transformProps['transform.scale.x'] = wrapped.value
-        layer.transformProps['transform.scale.y'] = wrapped.value
-      }
-      break
-    }
-    default: {
-      layer[keyPath] = wrapped.value
-      break
     }
   }
 }
 
-// --- CAAnimation Creation & Cloning ---
-function defaultAnimState(kind, keyPath = '') {
-  return {
-    kind,
-    keyPath,
-    duration: 0.25,
-    explicitDuration: false,
-    beginTime: 0,
-    speed: 1,
-    timeOffset: 0,
-    repeatCount: 0,
-    repeatDuration: 0,
-    autoreverses: false,
-    fillMode: 'removed',
-    removedOnCompletion: true,
-    timingFunction: 0,
-    delegate: 0,
-    fromValue: 0,
-    toValue: 0,
-    byValue: 0,
-    mass: 1.0,
-    stiffness: 100.0,
-    damping: 10.0,
-    initialVelocity: 0.0,
-    values: null,
-    keyTimes: null,
-    calculationMode: 'linear',
-    animations: null,
-  }
-}
+const quartz = motionBridge(createQuartz, ({ get, pin, current, send, motion, values, cells }) => ({
+  clock_seconds: () => doubleBits(performance.now() / 1000),
+  float_in: i => doubleBits(readFloat(current(), i)),
+  write_float: i => writeFloat(current(), i, cells()[0]),
+  dictionary: () => pin(Object.create(null)),
+  add_ref: (s, h) => get(s).add(get(h)),
+  delete_ref: (s, h) => get(s)?.delete(get(h)),
+  first_value: m => pin(get(m).values().next().value),
+  numeric_string: h => pin(Number(get(h))),
+  hex_number: h => pin(parseInt(get(h), 16)),
+  trim: h => pin(get(h).trim()),
+  color_channels: h => {
+    const rgba = get(h), c = cells()
+    for (let i = 0; i < 4; i++) c[i + 1] = rgba[i]
+  },
+  rgba_text: () => {
+    const c = cells()
+    return pin(`rgba(${c[1]},${c[2]},${c[3]},${Number(c[4].toFixed(4))})`)
+  },
+  start_callback: (target, sel, p) => send(current(), target, sel, [p]),
+  stop_callback: (target, sel, p, done) => send(current(), target, sel, [p, Number(done)]),
+  fire_link: (target, sel, p) => send(current(), target, get(sel), [p]),
+  cadence: h => {
+    const m = motion(), v = values(), c = cells(), link = get(h)
+    v[0] = link.preferredFrameRateRange?.preferred ?? 0
+    v[1] = link.preferredFramesPerSecond
+    v[2] = link.frameInterval
+    v[3] = c[0]
+    v[4] = link.lastFireSec
+    const due = m.display_link(link.lastFireSec === null)
+    c[1] = v[1]
+    c[2] = v[2]
+    c[3] = v[0]
+    return due
+  },
+  curve: h => {
+    const name = get(h)
+    motion().timing_curve(name.length <= 48 ? name : '')
+    cells().set(values().subarray(0, 4), 1)
+  },
+  spring_roots: () => {
+    const m = motion(), v = values(), c = cells()
+    v[10] = c[1]
+    v[11] = c[2]
+    v[12] = c[3]
+    v[13] = v[12] ? Math.log1p(Math.abs(v[12]) / v[10]) : 0
+    v[14] = 0
+    m.spring_parameters()
+    return m.cells[0]
+  },
+  pack_track: (e, relative, spring, path) => prepareTrack(motion(), values(), get(e), relative, spring, path),
+  stage_scalars: (a, i, n) => stageScalars(current(), motion(), values(), cells(), pin, get(a), i, n),
+  publish_scalars: n => publishScalars(cells(), get, n),
+  sample: e => sampleTrack(current(), motion(), values(), get(e), cells(), pin),
+}))
 
-function animKindForClass(clsName) {
-  switch (clsName) {
-    case 'CABasicAnimation': return 'basic'
-    case 'CASpringAnimation': return 'spring'
-    case 'CAKeyframeAnimation': return 'keyframe'
-    case 'CAAnimationGroup': return 'group'
-    case 'CATransition': return 'transition'
-    default: return 'base'
-  }
-}
-
-function cloneAnimState(src) {
-  return {
-    ...src,
-    values: src.values ? [...src.values] : null,
-    keyTimes: src.keyTimes ? [...src.keyTimes] : null,
-    animations: src.animations ? [...src.animations] : null,
-  }
-}
-
-function buildActiveEntry(g, layer, animPtr, animState, key, nowSec, inheritedDuration, parentStartTime) {
-  const anim = cloneAnimState(animState)
-  let duration = anim.explicitDuration ? anim.duration : inheritedDuration
-  if (anim.kind === 'spring' && !anim.explicitDuration) {
-    duration = computeSpringSettlingDuration(anim.mass, anim.stiffness, anim.damping, anim.initialVelocity)
-  }
-  if (!Number.isFinite(duration) || duration < 0) duration = 0.25
-  const startTime = parentStartTime !== undefined
-    ? parentStartTime + (anim.beginTime || 0)
-    : (anim.beginTime > 0 ? anim.beginTime : nowSec)
-
-  const entry = {
-    key,
-    animPtr,
-    anim,
-    duration,
-    startTime,
-    completed: false,
-    tracker: null,
-    fromResolved: null,
-    toResolved: null,
-    keyframeValues: null,
-    keyframeTimes: null,
-    children: null,
-  }
-
-  if (anim.kind === 'group') {
-    const childRefs = Array.isArray(anim.animations) ? anim.animations : readArray(g, anim.animations)
-    entry.children = []
-    for (const childPtr of childRefs) {
-      const childState = g.objects?.get(childPtr)?.value
-      if (!childState) continue
-      entry.children.push(buildActiveEntry(g, layer, childPtr, childState, key, nowSec, duration, startTime))
-    }
-  } else if (anim.kind === 'keyframe') {
-    const rawVals = Array.isArray(anim.values) ? anim.values : readArray(g, anim.values)
-    entry.keyframeValues = rawVals.map(r => unwrapAnimValue(g, r)).filter(Boolean)
-    const rawTimes = Array.isArray(anim.keyTimes) ? anim.keyTimes : readArray(g, anim.keyTimes)
-    if (rawTimes.length === entry.keyframeValues.length && rawTimes.length >= 2) {
-      entry.keyframeTimes = rawTimes.map(r => {
-        const w = unwrapAnimValue(g, r)
-        return w?.kind === 'number' ? clamp(w.value, 0, 1) : 0
-      })
-    } else if (entry.keyframeValues.length >= 2) {
-      const n = entry.keyframeValues.length - 1
-      entry.keyframeTimes = entry.keyframeValues.map((_, i) => i / n)
-    } else {
-      entry.keyframeTimes = [0, 1]
-    }
-  } else if (anim.kind === 'basic' || anim.kind === 'spring') {
-    const current = readLayerKeyPath(g, layer, anim.keyPath)
-    const fromW = unwrapAnimValue(g, anim.fromValue)
-    const toW = unwrapAnimValue(g, anim.toValue)
-    const byW = unwrapAnimValue(g, anim.byValue)
-    if (fromW && toW) {
-      entry.fromResolved = fromW
-      entry.toResolved = toW
-    } else if (fromW && byW) {
-      entry.fromResolved = fromW
-      entry.toResolved = addAnimValues(fromW, byW)
-    } else if (byW && toW) {
-      entry.fromResolved = current || toW
-      entry.toResolved = toW
-    } else if (fromW) {
-      entry.fromResolved = fromW
-      entry.toResolved = current || fromW
-    } else if (toW) {
-      entry.fromResolved = current || toW
-      entry.toResolved = toW
-    } else if (byW) {
-      entry.fromResolved = current || { kind: 'number', value: 0 }
-      entry.toResolved = addAnimValues(entry.fromResolved, byW)
-    }
-  }
-
-  return entry
-}
-
-// --- Layer Animation Attachment Helpers ---
-export function addLayerAnimation(g, layerPtr, animPtr, key) {
-  const layer = g.objects?.get(layerPtr)
-  const animRec = g.objects?.get(animPtr)
-  if (!layer || !animRec?.value) return false
-  const tx = currentTransaction(g)
-  const resolvedKey = (key === 0 || key === null || key === undefined || key === '')
-    ? '__ca_anim_' + ((g._caAnonSeq = (g._caAnonSeq || 0) + 1))
-    : (typeof key === 'string' ? key : readString(g, key))
-
-  layer.animations ??= new Map()
-  if (layer.animations.has(resolvedKey)) {
-    removeLayerAnimation(g, layerPtr, resolvedKey)
-  }
-
-  const nowSec = currentMediaTime(g)
-  const inheritedDuration = tx.disableActions ? 0 : (tx.animationDuration ?? 0.25)
-  const entry = buildActiveEntry(g, layer, animPtr, animRec.value, resolvedKey, nowSec, inheritedDuration)
-
-  if (tx.tracker && !tx.disableActions) {
-    tx.tracker.pending++
-    entry.tracker = tx.tracker
-  }
-
-  layer.animations.set(resolvedKey, entry)
-  g._animatedLayers ??= new Set()
-  g._animatedLayers.add(layerPtr)
-  g.dirty = true
-
-  if (entry.anim.delegate) {
-    invokeTargetSelector(g, entry.anim.delegate, 'animationDidStart:', animPtr)
-  }
-  return true
-}
-
-export function removeLayerAnimation(g, layerPtr, key) {
-  const layer = g.objects?.get(layerPtr)
-  if (!layer?.animations?.size) return false
-  const resolvedKey = typeof key === 'string' ? key : readString(g, key)
-  const entry = layer.animations.get(resolvedKey)
-  if (!entry) return false
-  layer.animations.delete(resolvedKey)
-  if (layer.animations.size === 0) g._animatedLayers?.delete(layerPtr)
-  if (!entry.completed) {
-    entry.completed = true
-    if (entry.anim.delegate) {
-      invokeTargetSelector(g, entry.anim.delegate, 'animationDidStop:finished:', entry.animPtr, 0)
-    }
-    if (entry.tracker) finishTransactionTrackerItem(g, entry.tracker)
-  }
-  g.dirty = true
-  return true
-}
-
-export function removeAllLayerAnimations(g, layerPtr) {
-  const layer = g.objects?.get(layerPtr)
-  if (!layer?.animations?.size) return false
-  const entries = [...layer.animations.values()]
-  layer.animations.clear()
-  g._animatedLayers?.delete(layerPtr)
-  for (const entry of entries) {
-    if (!entry.completed) {
-      entry.completed = true
-      if (entry.anim.delegate) {
-        invokeTargetSelector(g, entry.anim.delegate, 'animationDidStop:finished:', entry.animPtr, 0)
-      }
-      if (entry.tracker) finishTransactionTrackerItem(g, entry.tracker)
-    }
-  }
-  g.dirty = true
-  return true
-}
-
-export function layerAnimationKeys(g, layerPtr) {
-  const layer = g.objects?.get(layerPtr)
-  if (!layer?.animations?.size) return []
-  return [...layer.animations.keys()]
-}
-
-function evaluateEntryAt(g, layer, entry, nowSec) {
-  const anim = entry.anim
-  if (anim.kind === 'group') {
-    const dur = Math.max(0, entry.duration)
-    const elapsed = (nowSec - entry.startTime) * (anim.speed ?? 1) + (anim.timeOffset || 0)
-    if (elapsed < 0) return false
-    for (const child of (entry.children || [])) {
-      evaluateEntryAt(g, layer, child, nowSec)
-    }
-    const repeats = anim.repeatCount > 0 ? anim.repeatCount : 1
-    const cycleSpan = anim.autoreverses ? dur * 2 : dur
-    const total = anim.repeatDuration > 0
-      ? anim.repeatDuration
-      : (Number.isFinite(repeats) && repeats < 1e20 ? cycleSpan * repeats : Infinity)
-    return elapsed >= total - 1e-9
-  }
-
-  const dur = Math.max(0, entry.duration)
-  const speed = anim.speed ?? 1
-  const elapsed = (nowSec - entry.startTime) * speed + (anim.timeOffset || 0)
-  const fillMode = anim.fillMode || 'removed'
-  const fillBackwards = fillMode === 'backwards' || fillMode === 'both' || fillMode === 'kCAFillModeBackwards' || fillMode === 'kCAFillModeBoth'
-
-  if (elapsed < 0) {
-    if (fillBackwards) applyAnimationProgress(g, layer, entry, 0, 0)
-    return false
-  }
-
-  const repeats = anim.repeatCount > 0 ? anim.repeatCount : 1
-  const infinite = !Number.isFinite(repeats) || repeats >= 1e20
-  const cycleSpan = anim.autoreverses ? dur * 2 : dur
-  const total = anim.repeatDuration > 0
-    ? anim.repeatDuration
-    : (infinite ? Infinity : cycleSpan * repeats)
-
-  const finished = dur === 0 || elapsed >= total - 1e-9
-  let localT
-  let localElapsed
-  if (dur <= 0) {
-    localT = 1
-    localElapsed = 0
-  } else if (finished) {
-    localT = anim.autoreverses ? 0 : 1
-    localElapsed = dur
-  } else {
-    const cyclePos = cycleSpan > 0 ? (elapsed % cycleSpan) : 0
-    if (anim.autoreverses && cyclePos > dur) {
-      localElapsed = dur - (cyclePos - dur)
-    } else {
-      localElapsed = cyclePos
-    }
-    localT = clamp(localElapsed / dur, 0, 1)
-  }
-
-  applyAnimationProgress(g, layer, entry, localT, localElapsed)
-  return finished
-}
-
-function applyAnimationProgress(g, layer, entry, localT, localElapsed) {
-  const anim = entry.anim
-  if (anim.kind === 'keyframe') {
-    const vals = entry.keyframeValues
-    const times = entry.keyframeTimes
-    if (!vals?.length) return
-    if (vals.length === 1) {
-      writeLayerKeyPath(g, layer, anim.keyPath, vals[0])
-      return
-    }
-    const tf = anim.timingFunction ? g.objects?.get(anim.timingFunction)?.value : null
-    const p = evalTimingFunction(tf, localT)
-    let seg = 0
-    while (seg < times.length - 2 && p > times[seg + 1]) seg++
-    const t0 = times[seg], t1 = times[seg + 1]
-    const segT = t1 > t0 ? clamp((p - t0) / (t1 - t0), 0, 1) : 1
-    const interp = lerpAnimValues(vals[seg], vals[seg + 1], segT)
-    writeLayerKeyPath(g, layer, anim.keyPath, interp)
-    return
-  }
-
-  if (anim.kind === 'spring') {
-    const progress = localT >= 1
-      ? 1
-      : evalSpringNormalized(localElapsed, anim.mass, anim.stiffness, anim.damping, anim.initialVelocity)
-    const interp = lerpAnimValues(entry.fromResolved, entry.toResolved, progress)
-    writeLayerKeyPath(g, layer, anim.keyPath, interp)
-    return
-  }
-
-  if (anim.kind === 'basic') {
-    const tf = anim.timingFunction ? g.objects?.get(anim.timingFunction)?.value : null
-    const eased = evalTimingFunction(tf, localT)
-    const interp = lerpAnimValues(entry.fromResolved, entry.toResolved, eased)
-    writeLayerKeyPath(g, layer, anim.keyPath, interp)
-  }
-}
-
-export function stepAnimations(g, nowSec) {
-  const t = (typeof nowSec === 'number' && Number.isFinite(nowSec)) ? nowSec : currentMediaTime(g)
-  g._mediaTimeSec = t
-  if (!g._animatedLayers?.size) return 0
-  let stepped = 0
-  const layerPtrs = [...g._animatedLayers]
-  for (const layerPtr of layerPtrs) {
-    const layer = g.objects?.get(layerPtr)
-    if (!layer?.animations?.size) {
-      g._animatedLayers.delete(layerPtr)
-      continue
-    }
-    const entries = [...layer.animations.entries()]
-    for (const [key, entry] of entries) {
-      if (entry.completed) continue
-      stepped++
-      const done = evaluateEntryAt(g, layer, entry, t)
-      g.dirty = true
-      if (done) {
-        entry.completed = true
-        if (entry.anim.removedOnCompletion !== false) {
-          layer.animations.delete(key)
-        }
-        if (entry.anim.delegate) {
-          invokeTargetSelector(g, entry.anim.delegate, 'animationDidStop:finished:', entry.animPtr, 1)
-        }
-        if (entry.tracker) {
-          finishTransactionTrackerItem(g, entry.tracker)
-        }
-      }
-    }
-    if (layer.animations.size === 0) {
-      g._animatedLayers.delete(layerPtr)
-    }
-  }
-  return stepped
-}
-
-// --- Objective-C Message Dispatch ---
-function handleDisplayLinkMessage(g, obj, rec, selector) {
-  if (selector === 'displayLinkWithTarget:selector:') {
-    const target = g.x(2)
-    const selPtr = g.x(3)
-    const selName = safeCString(g, selPtr)
-    const link = {
-      obj: 0,
-      target,
-      selector: selPtr,
-      selectorName: selName,
-      paused: false,
-      invalidated: false,
-      preferredFramesPerSecond: 0,
-      preferredFrameRateRange: { minimum: 0, maximum: 0, preferred: 0 },
-      frameInterval: 1,
-      runLoops: new Set(),
-      scheduled: false,
-      timestamp: 0,
-      targetTimestamp: 0,
-      duration: 1 / 60,
-      lastFireSec: null,
-      waiter: null,
-    }
-    const ptr = g.object('CADisplayLink', link)
-    link.obj = ptr
-    g._displayLinks ??= new Set()
-    g._displayLinks.add(link)
-    g.ret(ptr)
-    return true
-  }
-
-  const link = rec?.value
-  if (!link) return false
-
-  switch (selector) {
-    case 'addToRunLoop:forMode:': {
-      if (!link.invalidated) {
-        const runLoop = g.x(2)
-        const mode = readString(g, g.x(3)) || 'NSDefaultRunLoopMode'
-        link.runLoops.add(runLoop + ':' + mode)
-        link.scheduled = true
-        syncDisplayLinkWaiter(g, link)
-      }
-      return true
-    }
-    case 'removeFromRunLoop:forMode:': {
-      const runLoop = g.x(2)
-      const mode = readString(g, g.x(3)) || 'NSDefaultRunLoopMode'
-      link.runLoops.delete(runLoop + ':' + mode)
-      if (link.runLoops.size === 0) {
-        link.scheduled = false
-        removeDisplayLinkWaiter(g, link)
-      }
-      return true
-    }
-    case 'invalidate': {
-      invalidateDisplayLink(g, link)
-      return true
-    }
-    case 'isPaused':
-    case 'paused':
-      g.ret(link.paused ? 1 : 0)
-      return true
-    case 'setPaused:': {
-      link.paused = g.x(2) !== 0
-      if (link.paused) {
-        removeDisplayLinkWaiter(g, link)
-      } else if (link.scheduled && !link.invalidated) {
-        syncDisplayLinkWaiter(g, link)
-      }
-      return true
-    }
-    case 'preferredFramesPerSecond':
-      g.ret(link.preferredFramesPerSecond ?? 0)
-      return true
-    case 'setPreferredFramesPerSecond:': {
-      link.preferredFramesPerSecond = Math.max(0, signedInt(g.reg(2)))
-      link.duration = 1 / effectiveDisplayLinkFps(link)
-      if (link.scheduled && !link.paused && !link.invalidated) {
-        syncDisplayLinkWaiter(g, link)
-      }
-      return true
-    }
-    case 'frameInterval':
-      g.ret(link.frameInterval ?? 1)
-      return true
-    case 'setFrameInterval:': {
-      link.frameInterval = Math.max(1, signedInt(g.reg(2)))
-      link.duration = 1 / effectiveDisplayLinkFps(link)
-      if (link.scheduled && !link.paused && !link.invalidated) {
-        syncDisplayLinkWaiter(g, link)
-      }
-      return true
-    }
-    case 'preferredFrameRateRange': {
-      const r = link.preferredFrameRateRange || { minimum: 0, maximum: 0, preferred: 0 }
-      writeFloat(g, 0, r.minimum)
-      writeFloat(g, 1, r.maximum)
-      writeFloat(g, 2, r.preferred)
-      return true
-    }
-    case 'setPreferredFrameRateRange:': {
-      const minimum = readFloat(g, 0)
-      const maximum = readFloat(g, 1)
-      const preferred = readFloat(g, 2)
-      link.preferredFrameRateRange = { minimum, maximum, preferred }
-      link.duration = 1 / effectiveDisplayLinkFps(link)
-      if (link.scheduled && !link.paused && !link.invalidated) {
-        syncDisplayLinkWaiter(g, link)
-      }
-      return true
-    }
-    case 'timestamp':
-      g.double(0, link.timestamp)
-      return true
-    case 'targetTimestamp':
-      g.double(0, link.targetTimestamp || (link.timestamp + link.duration))
-      return true
-    case 'duration':
-      g.double(0, link.duration)
-      return true
-    default:
-      return false
-  }
-}
-
-function handleTimingFunctionMessage(g, obj, rec, selector) {
-  switch (selector) {
-    case 'functionWithName:': {
-      const name = readString(g, g.x(2)) || 'default'
-      const pts = NAMED_TIMING_CURVES[name] || NAMED_TIMING_CURVES.default
-      const ptr = g.object('CAMediaTimingFunction', {
-        name,
-        c1x: pts[0],
-        c1y: pts[1],
-        c2x: pts[2],
-        c2y: pts[3],
-      })
-      g.ret(ptr)
-      return true
-    }
-    case 'functionWithControlPoints::::': {
-      const c1x = readFloat(g, 0), c1y = readFloat(g, 1)
-      const c2x = readFloat(g, 2), c2y = readFloat(g, 3)
-      g.ret(g.object('CAMediaTimingFunction', { name: 'custom', c1x, c1y, c2x, c2y }))
-      return true
-    }
-    case 'initWithControlPoints::::': {
-      if (rec) {
-        rec.value = {
-          name: 'custom',
-          c1x: readFloat(g, 0),
-          c1y: readFloat(g, 1),
-          c2x: readFloat(g, 2),
-          c2y: readFloat(g, 3),
-        }
-      }
-      g.ret(obj)
-      return true
-    }
-    default:
-      return false
-  }
-}
-
-function handleTransactionMessage(g, selector) {
-  const stack = ensureTransactionStack(g)
-  switch (selector) {
-    case 'begin': {
-      const parent = stack.length ? stack[stack.length - 1] : null
-      stack.push({
-        animationDuration: parent ? parent.animationDuration : 0.25,
-        disableActions: parent ? parent.disableActions : false,
-        completionBlock: 0,
-        timingFunction: parent ? parent.timingFunction : 0,
-        tracker: null,
-      })
-      return true
-    }
-    case 'commit': {
-      const tx = stack.pop()
-      if (tx?.tracker) {
-        tx.tracker.committed = true
-        if (tx.tracker.pending === 0 && !tx.tracker.fired && tx.tracker.block) {
-          tx.tracker.fired = true
-          const block = tx.tracker.block
-          tx.tracker.block = 0
-          invokeBlock(g, block)
-        }
-      } else if (tx?.completionBlock) {
-        const block = tx.completionBlock
-        tx.completionBlock = 0
-        invokeBlock(g, block)
-      }
-      g.dirty = true
-      return true
-    }
-    case 'flush': {
-      g.dirty = true
-      return true
-    }
-    case 'animationDuration': {
-      g.double(0, currentTransaction(g).animationDuration ?? 0.25)
-      return true
-    }
-    case 'setAnimationDuration:': {
-      currentTransaction(g).animationDuration = Math.max(0, g.double(0) || 0)
-      return true
-    }
-    case 'disableActions': {
-      g.ret(currentTransaction(g).disableActions ? 1 : 0)
-      return true
-    }
-    case 'setDisableActions:': {
-      currentTransaction(g).disableActions = g.x(2) !== 0
-      return true
-    }
-    case 'completionBlock': {
-      g.ret(currentTransaction(g).completionBlock || 0)
-      return true
-    }
-    case 'setCompletionBlock:': {
-      const tx = currentTransaction(g)
-      const block = retainBlock(g, g.x(2))
-      tx.completionBlock = block
-      tx.tracker = block ? createCompletionTracker(block) : null
-      return true
-    }
-    case 'animationTimingFunction': {
-      g.ret(currentTransaction(g).timingFunction || 0)
-      return true
-    }
-    case 'setAnimationTimingFunction:': {
-      currentTransaction(g).timingFunction = g.x(2)
-      return true
-    }
-    default:
-      return false
-  }
-}
-
-function handleCAAnimationMessage(g, obj, rec, clsName, selector) {
-  // Class factory methods
-  if (selector === 'alloc') {
-    const ptr = g.object(clsName, defaultAnimState(animKindForClass(clsName)))
-    g.ret(ptr)
-    return true
-  }
-  if (selector === 'animation') {
-    const ptr = g.object(clsName, defaultAnimState(animKindForClass(clsName)))
-    g.ret(ptr)
-    return true
-  }
-  if (selector === 'animationWithKeyPath:') {
-    const keyPath = readString(g, g.x(2))
-    const ptr = g.object(clsName, defaultAnimState(animKindForClass(clsName), keyPath))
-    g.ret(ptr)
-    return true
-  }
-
-  if (!rec) return false
-  if (!rec.value || typeof rec.value !== 'object') {
-    rec.value = defaultAnimState(animKindForClass(clsName))
-  }
-  const anim = rec.value
-
-  switch (selector) {
-    case 'init':
-      g.ret(obj)
-      return true
-    case 'copy':
-    case 'copyWithZone:': {
-      const copyPtr = g.object(clsName, cloneAnimState(anim))
-      g.ret(copyPtr)
-      return true
-    }
-    // CAPropertyAnimation
-    case 'keyPath':
-      g.ret(anim.keyPath ? g.object('NSString', anim.keyPath) : 0)
-      return true
-    case 'setKeyPath:':
-      anim.keyPath = readString(g, g.x(2))
-      return true
-    // CAMediaTiming / CAAnimation common properties
-    case 'duration':
-      g.double(0, anim.duration ?? 0.25)
-      return true
-    case 'setDuration:':
-      anim.duration = Math.max(0, g.double(0) || 0)
-      anim.explicitDuration = true
-      return true
-    case 'beginTime':
-      g.double(0, anim.beginTime ?? 0)
-      return true
-    case 'setBeginTime:':
-      anim.beginTime = g.double(0) || 0
-      return true
-    case 'speed':
-      writeFloat(g, 0, anim.speed ?? 1)
-      return true
-    case 'setSpeed:':
-      anim.speed = readFloat(g, 0)
-      return true
-    case 'timeOffset':
-      g.double(0, anim.timeOffset ?? 0)
-      return true
-    case 'setTimeOffset:':
-      anim.timeOffset = g.double(0) || 0
-      return true
-    case 'repeatCount':
-      writeFloat(g, 0, anim.repeatCount ?? 0)
-      return true
-    case 'setRepeatCount:':
-      anim.repeatCount = readFloat(g, 0)
-      return true
-    case 'repeatDuration':
-      g.double(0, anim.repeatDuration ?? 0)
-      return true
-    case 'setRepeatDuration:':
-      anim.repeatDuration = Math.max(0, g.double(0) || 0)
-      return true
-    case 'autoreverses':
-      g.ret(anim.autoreverses ? 1 : 0)
-      return true
-    case 'setAutoreverses:':
-      anim.autoreverses = g.x(2) !== 0
-      return true
-    case 'fillMode':
-      g.ret(g.object('NSString', anim.fillMode || 'removed'))
-      return true
-    case 'setFillMode:':
-      anim.fillMode = readString(g, g.x(2)) || 'removed'
-      return true
-    case 'isRemovedOnCompletion':
-    case 'removedOnCompletion':
-      g.ret(anim.removedOnCompletion !== false ? 1 : 0)
-      return true
-    case 'setRemovedOnCompletion:':
-      anim.removedOnCompletion = g.x(2) !== 0
-      return true
-    case 'timingFunction':
-      g.ret(anim.timingFunction || 0)
-      return true
-    case 'setTimingFunction:':
-      anim.timingFunction = g.x(2)
-      return true
-    case 'delegate':
-      g.ret(anim.delegate || 0)
-      return true
-    case 'setDelegate:':
-      anim.delegate = g.x(2)
-      return true
-    // CABasicAnimation
-    case 'fromValue':
-      g.ret(anim.fromValue || 0)
-      return true
-    case 'setFromValue:':
-      anim.fromValue = g.x(2)
-      return true
-    case 'toValue':
-      g.ret(anim.toValue || 0)
-      return true
-    case 'setToValue:':
-      anim.toValue = g.x(2)
-      return true
-    case 'byValue':
-      g.ret(anim.byValue || 0)
-      return true
-    case 'setByValue:':
-      anim.byValue = g.x(2)
-      return true
-    // CASpringAnimation
-    case 'mass':
-      g.double(0, anim.mass ?? 1)
-      return true
-    case 'setMass:':
-      anim.mass = Math.max(1e-4, g.double(0) || 1)
-      return true
-    case 'stiffness':
-      g.double(0, anim.stiffness ?? 100)
-      return true
-    case 'setStiffness:':
-      anim.stiffness = Math.max(1e-4, g.double(0) || 100)
-      return true
-    case 'damping':
-      g.double(0, anim.damping ?? 10)
-      return true
-    case 'setDamping:':
-      anim.damping = Math.max(0, g.double(0) || 0)
-      return true
-    case 'initialVelocity':
-      g.double(0, anim.initialVelocity ?? 0)
-      return true
-    case 'setInitialVelocity:':
-      anim.initialVelocity = g.double(0) || 0
-      return true
-    case 'settlingDuration':
-      g.double(0, computeSpringSettlingDuration(anim.mass, anim.stiffness, anim.damping, anim.initialVelocity))
-      return true
-    // CAKeyframeAnimation
-    case 'values':
-      g.ret(anim.values ? g.object('NSArray', [...anim.values]) : 0)
-      return true
-    case 'setValues:':
-      anim.values = readArray(g, g.x(2)).slice()
-      return true
-    case 'keyTimes':
-      g.ret(anim.keyTimes ? g.object('NSArray', [...anim.keyTimes]) : 0)
-      return true
-    case 'setKeyTimes:':
-      anim.keyTimes = readArray(g, g.x(2)).slice()
-      return true
-    case 'calculationMode':
-      g.ret(g.object('NSString', anim.calculationMode || 'linear'))
-      return true
-    case 'setCalculationMode:':
-      anim.calculationMode = readString(g, g.x(2)) || 'linear'
-      return true
-    // CAAnimationGroup
-    case 'animations':
-      g.ret(anim.animations ? g.object('NSArray', [...anim.animations]) : 0)
-      return true
-    case 'setAnimations:':
-      anim.animations = readArray(g, g.x(2)).slice()
-      return true
-    default:
-      return false
-  }
-}
-
-export function animationMessage(g, obj, selector) {
-  if (!obj || !selector) return false
-  const rec = g.objects?.get(obj)
-  const clsName = resolveClassName(g, obj)
-
-  if (clsName === 'CADisplayLink') {
-    return handleDisplayLinkMessage(g, obj, rec, selector)
-  }
-  if (clsName === 'CAMediaTimingFunction') {
-    return handleTimingFunctionMessage(g, obj, rec, selector)
-  }
-  if (clsName === 'CATransaction') {
-    return handleTransactionMessage(g, selector)
-  }
-  if (animationHostNames.has(clsName)) {
-    return handleCAAnimationMessage(g, obj, rec, clsName, selector)
-  }
-
-  // Layer animation attachment selectors if routed here for a CALayer
-  if (LAYER_CLASS_NAMES.has(clsName) && rec) {
-    switch (selector) {
-      case 'addAnimation:forKey:':
-        addLayerAnimation(g, obj, g.x(2), g.x(3))
-        return true
-      case 'removeAnimationForKey:':
-        removeLayerAnimation(g, obj, g.x(2))
-        return true
-      case 'removeAllAnimations':
-        removeAllLayerAnimations(g, obj)
-        return true
-      case 'animationForKey:': {
-        const key = readString(g, g.x(2))
-        const entry = rec.animations?.get(key)
-        g.ret(entry ? entry.animPtr : 0)
-        return true
-      }
-      case 'animationKeys': {
-        const keys = layerAnimationKeys(g, obj).map(k => g.object('NSString', k))
-        g.ret(keys.length ? g.object('NSArray', keys) : 0)
-        return true
-      }
-      case 'presentationLayer':
-      case 'modelLayer':
-        g.ret(obj)
-        return true
-      default:
-        return false
-    }
-  }
-
-  return false
-}
+export const animationHostNames = quartz.names
+export const isAnimationClass = name => animationHostNames.has(name)
+export const animationMessage = quartz.message
+export const animationImport = quartz.imported
+export const stepDisplayLinks = (g, now) => quartz.run(g, 'step_links', [], [now])
+export const stepAnimations = (g, now) => quartz.run(g, 'step_layers', [], [now])
+export const addLayerAnimation = (g, layer, anim, key) => quartz.run(g, 'add', [layer ?? 0, anim ?? 0], [key])
+export const removeLayerAnimation = (g, layer, key) => quartz.run(g, 'remove', [layer ?? 0], [key])
+export const removeAllLayerAnimations = (g, layer) => quartz.run(g, 'remove_all', [layer ?? 0])
+export const layerAnimationKeys = (g, layer) => quartz.run(g, 'keys_for_layer', [layer ?? 0], [], true)

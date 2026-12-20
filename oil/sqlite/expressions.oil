@@ -1,0 +1,238 @@
+// Keep the current row and binding scope local to the evaluation. Subqueries
+// and nested SQL expressions may synchronously re-enter this module.
+record Scope(db:u64, ctx:u64, bindings:u64, ctes:u64);
+
+extern fn eval_nested(db:u64, expr:u64, ctx:u64, bindings:u64, ctes:u64) -> u64 needs {native};
+extern fn run_select(db:u64, query:u64, bindings:u64, ctes:u64, ctx:u64) -> u64 needs {native};
+extern fn concat(a:u64, b:u64) -> u64 needs {native};
+extern fn negate(value:u64) -> u64 needs {native};
+extern fn is_nan(value:u64) -> bool needs {native};
+extern fn fits_int64(value:u64) -> bool needs {native};
+
+private fn evaluate_term(scope:Scope, expr:u64) -> u64 needs {native} {
+    eval_node(scope.db, expr, scope.ctx, scope.bindings, scope.ctes)
+}
+
+private fn subquery(scope:Scope, expr:u64) -> u64 needs {native} {
+    run_select(scope.db, prop(expr, "subquery"), scope.bindings, scope.ctes, scope.ctx)
+}
+
+private fn unary(op:u64, term:u64, value:u64) -> u64 needs {native} {
+    if value == 0 || is_text(op, "+") { value } else {
+    if is_text(op, "NOT") { sql_boolean(!sql_true(value)) } else {
+    if is_text(op, "~") { signed_integer(invert_bits(index_arg(value))) } else {
+        let n = as_numeric(value);
+        let literal = is_text(prop(term, "type"), "LIT") && !is_string(value) && !is_bytes(value);
+        let result = if literal || is_integer64(n) { negate(n) } else { subtract_numbers(integer(0), n) };
+        if is_integer64(result) && !fits_int64(result) { as_real(result) } else { result }
+    }}}
+}
+
+// INTEGER overflow promotes arithmetic to REAL. Remainder truncates both
+// arguments to integers but keeps REAL result type when either input is REAL.
+private fn arithmetic(op:u64, a:u64, b:u64) -> u64 needs {native} {
+    let x = as_numeric(a);
+    let y = as_numeric(b);
+    let both_int = is_integer64(x) && is_integer64(y);
+    if is_text(op, "%") {
+        // The numeric conversions determine the storage class. Take the
+        // integer prefix directly from TEXT/BLOB before any REAL rounding.
+        let divisor = as_integer(b);
+        if !truth(divisor) { 0 } else {
+            let remainder = remainder_integers(as_integer(a), divisor);
+            if both_int { remainder } else { as_real(remainder) }
+        }
+    } else {
+    if is_text(op, "/") && !truth(y) { 0 } else {
+        let exact = if both_int { integer_operation(op, x, y) } else { 0 };
+        if both_int && fits_int64(exact) { exact } else {
+            real_operation(op, x, y)
+        }
+    }}
+}
+
+fn comparison_matches(op:u64, order:u64) -> bool needs {native} {
+    if is_text(op, "=") || is_text(op, "IS") { order == EQUAL } else {
+    if is_text(op, "!=") || is_text(op, "IS NOT") { order != EQUAL } else {
+    if is_text(op, "<") { order == LESS } else {
+    if is_text(op, ">") { order == GREATER } else {
+    if is_text(op, "<=") { order != GREATER } else { order != LESS }}}}}
+}
+
+private fn comparison_result(op:u64, order:u64) -> u64 needs {native} {
+    if order == UNKNOWN { 0 } else { sql_boolean(comparison_matches(op, order)) }
+}
+
+private fn boolean_literal(expr:u64) -> bool needs {native} {
+    if is_text(prop(expr, "type"), "COLLATE") { truth(prop(prop(expr, "expr"), "boolean")) }
+    else { truth(prop(expr, "boolean")) }
+}
+
+private fn binary(scope:Scope, expr:u64) -> u64 needs {native} {
+    let op = prop(expr, "op");
+    let left = prop(expr, "left");
+    let right = prop(expr, "right");
+    let a = evaluate_term(scope, left);
+    let either = is_text(op, "OR");
+    if either || is_text(op, "AND") {
+        // TRUE decides OR and FALSE decides AND. A NULL needs the other arm.
+        if a != 0 && sql_true(a) == either { sql_boolean(either) } else {
+            let other = evaluate_term(scope, right);
+            if other != 0 && sql_true(other) == either { sql_boolean(either) } else {
+            if a == 0 || other == 0 { 0 } else { sql_boolean(!either) }}
+        }
+    } else {
+        let b = evaluate_term(scope, right);
+        let safe = is_text(op, "IS") || is_text(op, "IS NOT");
+        let eq = safe || is_text(op, "=") || is_text(op, "!=");
+        if safe && boolean_literal(right) {
+            sql_boolean((a != 0 && sql_true(a) == sql_true(b)) != is_text(op, "IS NOT"))
+        } else {
+        if eq || is_text(op, "<") || is_text(op, ">") || is_text(op, "<=") || is_text(op, ">=") {
+            comparison_result(op, compare_terms(a, left, b, right, scope.ctx, safe, eq, false, 0))
+        } else {
+        if a == 0 || b == 0 { 0 } else {
+        if is_text(op, "||") { concat(as_text(a), as_text(b)) } else {
+        if is_text(op, "&") || is_text(op, "|") || is_text(op, "<<") || is_text(op, ">>") {
+            bitwise(op, a, b)
+        } else { arithmetic(op, a, b) }}}}}
+    }
+}
+
+private fn between(scope:Scope, expr:u64, negative:bool) -> u64 needs {native} {
+    let term = prop(expr, "expr");
+    let value = evaluate_term(scope, term);
+    let low = prop(expr, "low");
+    let high = prop(expr, "high");
+    let lower_order = compare_terms(value, term, evaluate_term(scope, low), low, scope.ctx, false, false, false, 0);
+    let upper_order = compare_terms(value, term, evaluate_term(scope, high), high, scope.ctx, false, false, false, 0);
+    if lower_order == LESS || upper_order == GREATER { sql_boolean(negative) } else {
+    if lower_order == UNKNOWN || upper_order == UNKNOWN { 0 } else { sql_boolean(!negative) }}
+}
+
+private fn membership(scope:Scope, expr:u64, query:bool, negative:bool) -> u64 needs {native} {
+    let result = if query { subquery(scope, expr) } else { 0 };
+    let list = if query { prop(result, "rows") } else { prop(expr, "list") };
+    let left = prop(expr, "expr");
+    let row = is_text(prop(left, "type"), "ROW_VALUE");
+    let count = if row { size(prop(left, "items")) } else { 1 };
+    if query && size(prop(result, "columns")) != count { sql_error("wrong number of columns in IN subquery", 0) };
+    if size(list) == 0 { sql_boolean(negative) } else {
+        let value = evaluate_term(scope, left);
+        let definitions = prop(result, "definitions");
+        let saved = mark();
+        let match_state = fold i in range(size(list)) with found = LESS {
+            if found == EQUAL { found } else {
+                reset(saved);
+                let next = item(list, i);
+                let v = if query { if row { next } else { item(next, 0) } } else { evaluate_term(scope, next) };
+                let right = if query || size(list) > 1 && !row { 0 } else { next };
+                let cmp = compare_terms(value, left, v, right, scope.ctx, false, true, !query, definitions);
+                if cmp == EQUAL || cmp == UNKNOWN { cmp } else { found }
+            }
+        };
+        if match_state == UNKNOWN { 0 } else { sql_boolean((match_state == EQUAL) != negative) }
+    }
+}
+
+private fn case_result(scope:Scope, expr:u64) -> u64 needs {native} {
+    let base = prop(expr, "base");
+    let value = if base == 0 { 0 } else { evaluate_term(scope, base) };
+    let clauses = prop(expr, "whens");
+    let selected = fold i in range(size(clauses)) with chosen = 0 {
+        if chosen != 0 { chosen } else {
+            let clause = item(clauses, i);
+            let cond = prop(clause, "cond");
+            let v = evaluate_term(scope, cond);
+            let matches = if base == 0 { sql_true(v) } else {
+                compare_terms(value, base, v, cond, scope.ctx, false, true, false, 0) == EQUAL
+            };
+            if matches { prop(clause, "result") } else { 0 }
+        }
+    };
+    evaluate_term(scope, if selected == 0 { prop(expr, "elseExpr") } else { selected })
+}
+
+private fn lazy_call(scope:Scope, expr:u64) -> u64 needs {native} {
+    let args = prop(expr, "args");
+    let name = prop(expr, "name");
+    if is_text(name, "IIF") {
+        if size(args) != 3 { sql_error("wrong number of arguments to function ", name) };
+        let choose = sql_true(evaluate_term(scope, item(args, 0)));
+        evaluate_term(scope, item(args, if choose { 1 } else { 2 }))
+    } else {
+        if size(args) < 2 || (is_text(name, "IFNULL") && size(args) != 2) {
+            sql_error("wrong number of arguments to function ", name)
+        };
+        fold i in range(size(args)) with value = 0 {
+            if value != 0 { value } else { evaluate_term(scope, item(args, i)) }
+        }
+    }
+}
+
+fn evaluate_list(scope:Scope, list:u64) -> u64 needs {native} {
+    let result = array();
+    let saved = mark();
+    for i in range(size(list)) {
+        reset(saved);
+        append(result, evaluate_term(scope, item(list, i)))
+    };
+    reset(saved);
+    result
+}
+
+private fn call_result(scope:Scope, expr:u64) -> u64 needs {native} {
+    let name = prop(expr, "name");
+    if aggregate_call(expr) { aggregate_result(scope, expr) } else {
+    if is_text(name, "IIF") || is_text(name, "IFNULL") || is_text(name, "COALESCE") {
+        lazy_call(scope, expr)
+    } else { scalar_value(name, evaluate_list(scope, prop(expr, "args")), scope.db) }}
+}
+
+export fn evaluate(db:u64, expr:u64, ctx:u64, bindings:u64, ctes:u64) -> u64 needs {native} {
+    let scope = Scope(db, ctx, bindings, ctes);
+    let kind = prop(expr, "type");
+    let negative = truth(prop(expr, "not"));
+    if is_text(kind, "BIN") { binary(scope, expr) } else {
+    if is_text(kind, "UNARY") { unary(prop(expr, "op"), prop(expr, "expr"), evaluate_term(scope, prop(expr, "expr"))) } else {
+    if is_text(kind, "IS_NULL") { sql_boolean((evaluate_term(scope, prop(expr, "expr")) == 0) != negative) } else {
+    if is_text(kind, "BETWEEN") { between(scope, expr, negative) } else {
+    if is_text(kind, "IN_LIST") || is_text(kind, "IN_SUBQUERY") {
+        membership(scope, expr, is_text(kind, "IN_SUBQUERY"), negative)
+    } else {
+    if is_text(kind, "LIKE") || is_text(kind, "GLOB") {
+        let value = evaluate_term(scope, prop(expr, "expr"));
+        let pattern = evaluate_term(scope, prop(expr, "pattern"));
+        let escape = prop(expr, "escape");
+        let esc = if escape == 0 { 0 } else { evaluate_term(scope, escape) };
+        pattern_result(value, pattern, esc, escape != 0, is_text(kind, "GLOB"), negative, prop(db, "settings"))
+    } else {
+    if is_text(kind, "CASE") { case_result(scope, expr) } else {
+    if is_text(kind, "CAST") { cast_value(evaluate_term(scope, prop(expr, "expr")), prop(expr, "targetType")) } else {
+    if is_text(kind, "CALL") { call_result(scope, expr) } else {
+    if is_text(kind, "COLLATE") { evaluate_term(scope, prop(expr, "expr")) } else {
+    if is_text(kind, "ROW_VALUE") { evaluate_list(scope, prop(expr, "items")) } else {
+    if is_text(kind, "SPECIAL") { scalar_value(prop(expr, "name"), array(), db) } else {
+    if is_text(kind, "SUBQUERY") || is_text(kind, "EXISTS") {
+        let rows = prop(subquery(scope, expr), "rows");
+        if is_text(kind, "EXISTS") { sql_boolean(size(rows) != 0) } else {
+        if size(rows) == 0 { 0 } else { item(item(rows, 0), 0) }}
+    } else { sql_error("unsupported expression type: ", kind); 0 }
+    }}}}}}}}}}}}
+}
+
+fn copy_scalar(value:u64) -> u64 needs {native} {
+    if is_bytes(value) { buffer_copy(value) } else { value }
+}
+
+// Read leaves directly. A non-leaf may contain another operator or SELECT,
+// which re-enters the exported evaluator through a synchronous host thunk.
+export fn eval_node(db:u64, expr:u64, ctx:u64, bindings:u64, ctes:u64) -> u64 needs {native} {
+    let kind = prop(expr, "type");
+    if expr == 0 { 0 } else {
+    if is_text(kind, "COL") { column_value(ctx, expr) } else {
+    if is_text(kind, "LIT") { copy_scalar(prop(expr, "value")) } else {
+    if is_text(kind, "PARAM") { copy_scalar(map_get(bindings, prop(expr, "index"))) } else {
+        eval_nested(db, expr, ctx, bindings, ctes)
+    }}}}
+}

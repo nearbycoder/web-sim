@@ -394,3 +394,55 @@ test('framebuffer metadata and refresh IDs track the rendered pane and the front
   assert.deepEqual(refreshes(),[71,72,73,81])
   session.dispose()
 })
+
+test('input accessory actions flush drafts, preserve UTF-16 selection, ignore stale replies and honor guest dismissal',async()=>{
+  const {session,frame,last,tap,input,fire,posts,paint,errors}=await browser()
+  const area=input.parent.querySelector('textarea')
+  area.setSelectionRange=(start,end)=>{area.selectionStart=start;area.selectionEnd=end}
+  const editor=(value,opts={})=>[{type:'Editor',sheet:1,elements:[{
+    kind:'field',action:41,identifier:'editor',text:'Compose',multiline:true,value,
+    inputAccessoryView:[{kind:'button',system:'bold',accessibility:'Bold',action:43},
+      {kind:'button',system:'keyboard.chevron.compact.down',accessibility:'Hide keyboard',action:45}],
+    ...opts
+  }]}]
+  const hasTool=()=>session.inspect().controls.some(c=>c.label==='Bold')
+  frame(editor(''))
+  assert.equal(hasTool(),false)
+  tap('Compose');paint()
+  assert.ok(area.focused&&hasTool())
+  area.value='🪴Draft'
+  area.setSelectionRange(2,7)
+  area.oninput({isComposing:false})
+  tap('Bold')
+  const flushed=posts.at(-2).data
+  assert.equal(flushed.type,'input')
+  assert.equal(flushed.text,area.value)
+  assert.equal(fire(110),false)
+  assert.equal(last().type,'action')
+  assert.equal(last().id,43)
+  assert.deepEqual(structuredClone(last().inputAccessory),{id:41,selectedRange:{location:2,length:5}})
+  frame(editor('🪴Draft',{selectedRange:{location:0,length:0}}))
+  assert.deepEqual([area.selectionStart,area.selectionEnd],[2,7])
+  frame(editor('🪴**Draft**',{selectedRange:{location:4,length:5}}),{inputAccessoryID:43})
+  assert.ok(area.focused&&hasTool())
+  assert.equal(area.value,'🪴**Draft**')
+  assert.deepEqual([area.selectionStart,area.selectionEnd],[4,9])
+  tap('Bold')
+  area.value='More recent text'
+  area.oninput({isComposing:false})
+  frame(editor('🪴Draft'),{inputAccessoryID:43})
+  assert.equal(area.value,'More recent text')
+  paint()
+  const textBox=session.inspect().controls.find(c=>c.label==='Compose')
+  const target={x:textBox.x+phone.scale*(16+4*7),y:textBox.y+phone.scale*20}
+  session.touch('down',target);session.touch('up',target)
+  assert.equal(area.value,'More recent text')
+  assert.deepEqual([area.selectionStart,area.selectionEnd],[4,4])
+  tap('Hide keyboard')
+  assert.equal(last().inputAccessory.id,41)
+  assert.equal(last().inputAccessory.selectedRange.location,4)
+  frame(editor(area.value,{resignedFirstResponder:true}),{inputAccessoryID:45})
+  assert.ok(!area.focused&&!hasTool())
+  assert.deepEqual(errors,[])
+  session.dispose()
+})

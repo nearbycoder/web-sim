@@ -1,0 +1,129 @@
+const RIFF:u64 = 1179011410;
+const WAVE:u64 = 1163280727;
+const FMT:u64 = 544501094;
+const DATA:u64 = 1635017060;
+const OFFSET:u64 = 1;
+const FORMAT_POS:u64 = 2;
+const DATA_SIZE:u64 = 3;
+
+// Resolve guest filesystem aliases before looking in the app bundle. Preserve
+// the caller's URL for cache keys, and snapshot the bytes at open time.
+private fn add_path(paths:u64,path:u64) -> unit needs {native} {
+    if !includes(paths,path) { append(paths,path) };
+    let n = size(path);
+    if n > 1 && code_unit(path,sat_sub(n,1)) == 47 {
+        let trimmed = slice(path,0,sat_sub(n,1));
+        if !includes(paths,trimmed) { append(paths,trimmed) }
+    }
+}
+private fn aliases(url:u64) -> u64 needs {native} {
+    let paths = array();
+    add_path(paths,url);
+    if has_prefix(url,"file://") {
+        let path = slice(url,7,size(url));
+        add_path(paths,path);
+        if has_prefix(path,"/") { add_path(paths,slice(path,1,size(path))) }
+    } else {
+        if has_prefix(url,"/") {
+            add_path(paths,concat(text("file://"),url));
+            add_path(paths,slice(url,1,size(url)))
+        }
+    };
+    paths
+}
+private fn find_data(files:u64,paths:u64,bundle:bool) -> u64 needs {native} {
+    if files == 0 { 0 } else {
+        fold i in range(size(paths)) with found = 0 {
+            if found != 0 { found } else {
+                let path = item(paths,i);
+                let data = if bundle {
+                    if truth(invoke1(files,"contains",path)) || truth(invoke1(files,"key",path)) {
+                        invoke1(files,"read",path)
+                    } else { 0 }
+                } else { if map_has(files,path) { map_get(files,path) } else { 0 } };
+                if is_bytes(data) { data } else { 0 }
+            }
+        }
+    }
+}
+fn url_string(arg:u64) -> u64 needs {native} {
+    let v = if is_string(arg) || !truth(arg) { arg } else { value_of(as_number(arg)) };
+    if is_string(v) { v } else { text("") }
+}
+fn read_file(url:u64) -> u64 needs {native} {
+    if !truth(url) { 0 } else {
+        let paths = aliases(url);
+        let file = find_data(prop(guest(),"files"),paths,false);
+        let data = if file != 0 { file } else { find_data(prop(guest(),"bundleResources"),paths,true) };
+        if data == 0 { 0 } else { duplicate(data) }
+    }
+}
+fn missing_file(index:u64) -> bool needs {native} {
+    failure(reg(index),"NSOSStatusErrorDomain",-43,"Audio file not found")
+}
+
+// Traverse the original byte view. Only read chunk headers and the fixed fmt
+// payload, even for audio files much larger than a Wasm page.
+extern fn data_view(data:u64) -> u64 needs {native};
+extern fn le16(view:u64,at:u64) -> u64 needs {native};
+extern fn le32(view:u64,at:u64) -> u64 needs {native};
+
+private fn wav_chunks(view:u64,n:u64) -> unit needs {native} {
+    save(OFFSET,12);
+    save(FORMAT_POS,0);
+    save(DATA_SIZE,sat_sub(n,44));
+    while sat_add(cell(OFFSET),8) <= n {
+        let start = cell(OFFSET);
+        let id = le32(view,start);
+        let count = le32(view,sat_add(start,4)) & U32;
+        let payload = sat_add(start,8);
+        let available = sat_sub(n,payload);
+        if id == FMT && count >= 16 && available >= 16 {
+            save(FORMAT_POS,payload)
+        } else {
+            if id == DATA {
+                let bytes = if count == 0 { available } else {
+                    if available == 0 { count } else { smaller(available,count) }};
+                save(DATA_SIZE,bytes);
+                if cell(FORMAT_POS) != 0 { break }
+            }
+        };
+        if count == 0 { break };
+        save(OFFSET,sat_add(payload,count+(count & 1)))
+    }
+}
+private fn wav_format(view:u64,pos:u64,length:u64) -> u64 needs {native} {
+    let channels = le16(view,sat_add(pos,2)) & 65535;
+    let sample_rate = le32(view,sat_add(pos,4)) & U32;
+    if channels == 0 || sample_rate == 0 { 0 } else {
+        let rate = le32(view,sat_add(pos,8)) & U32;
+        let alignment = le16(view,sat_add(pos,12)) & 65535;
+        let depth = le16(view,sat_add(pos,14)) & 65535;
+        let bits = if depth != 0 { depth } else { 16 };
+        let width = if bits < 8 { 1 } else { bits/8 };
+        let bytes = if alignment == 0 { channels * width } else { alignment };
+        let block = if bytes == 0 { 1 } else { bytes };
+        let byte_rate = if rate == 0 { sample_rate * block } else { rate };
+        let out = object();
+        put_number(out,"audioFormat",le16(view,pos));
+        put_number(out,"numChannels",channels);
+        put_number(out,"sampleRate",sample_rate);
+        put_number(out,"byteRate",byte_rate);
+        put_number(out,"blockAlign",block);
+        put_number(out,"bitsPerSample",bits);
+        put_number(out,"dataSize",length);
+        put_number(out,"frameLength",length/block);
+        put(out,"duration",boxed(ratio(length,byte_rate)));
+        out
+    }
+}
+export fn wav_header(data:u64) -> u64 needs {native} {
+    if !is_bytes(data) || size(data) < 44 { 0 } else {
+        let view = data_view(data);
+        if le32(view,0) != RIFF || le32(view,8) != WAVE { 0 } else {
+            wav_chunks(view,size(data));
+            let pos = cell(FORMAT_POS);
+            if pos == 0 { 0 } else { wav_format(view,pos,cell(DATA_SIZE)) }
+        }
+    }
+}

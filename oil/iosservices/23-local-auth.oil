@@ -1,0 +1,149 @@
+// LocalAuthentication simulation. Results come from guest options or the
+// simulator's FIFO of pending prompts. A context owns only its own replies.
+const LA_SUCCESS:u64 = 0;
+const LA_FAILED:u64 = 1;
+const LA_UNAVAILABLE:u64 = 6;
+const LA_NOT_ENROLLED:u64 = 7;
+const LA_CANCELLED:u64 = 9;
+const LA_INVALID:u64 = 10;
+const LA_NOT_INTERACTIVE:u64 = 1004;
+
+private fn auth_error(reason:u64) -> u64 needs {native} {
+    if reason == LA_SUCCESS { 0 } else {
+        let message = if reason == LA_INVALID { "Context has been invalidated." } else {
+            if reason == LA_UNAVAILABLE { "Biometry is unavailable." } else {
+            if reason == LA_NOT_INTERACTIVE { "User interaction is not allowed." } else {
+            if reason == LA_NOT_ENROLLED { "Biometry is not enrolled." } else {
+            if reason == LA_CANCELLED { "Authentication canceled by application." } else { "Authentication failed." }}}}};
+        error_object("LAErrorDomain",signed(wrap_sub(0,reason)),message)
+    }
+}
+private fn biometry_type() -> u64 needs {native} {
+    if !enabled("biometricsEnrolled") { 0 } else {
+        let kind = lower(trim(stringify(or_else(option("biometricsKind"),text("faceid")))));
+        if is_text(kind,"none") { 0 } else {
+        if is_text(kind,"touchid") || is_text(kind,"touch_id") { 1 } else {
+        if is_text(kind,"opticid") || is_text(kind,"optic_id") { 4 } else { 2 }}}
+    }
+}
+private fn context(obj:u64) -> u64 needs {native} {
+    let current = value_of(obj);
+    if flag(current,"_la") { current } else {
+        let ctx = object();
+        put_bool(ctx,"_la",true);
+        put_number(ctx,"obj",obj);
+        put_bool(ctx,"invalidated",false);
+        put_null(ctx,"localizedFallbackTitle");
+        put_null(ctx,"localizedCancelTitle");
+        put(ctx,"localizedReason",text(""));
+        put_bool(ctx,"interactionNotAllowed",false);
+        assign(obj,ctx);
+        ctx
+    }
+}
+private fn policy_error(ctx:u64) -> u64 needs {native} {
+    if flag(ctx,"invalidated") { LA_INVALID } else {
+        if !enabled("biometricsEnrolled") { LA_NOT_ENROLLED } else {
+            if biometry_type() == 0 { LA_UNAVAILABLE } else { LA_SUCCESS }
+        }
+    }
+}
+private fn reply(block:u64,reason:u64) -> unit needs {native} {
+    if block != 0 { invoke_block(block,if reason == LA_SUCCESS { 1 } else { 0 },auth_error(reason)) }
+}
+export fn auth_reply(job:u64) -> unit needs {native} {
+    let ctx = prop(job,"context");
+    let code = if ctx != 0 && flag(ctx,"invalidated") { LA_CANCELLED } else { number(job,"reason") };
+    reply(number(job,"block"),code)
+}
+private fn schedule_reply(block:u64,code:u64,ctx:u64) -> unit needs {native} {
+    if block != 0 {
+        let job = object();
+        put_number(job,"block",block);
+        put_number(job,"reason",code);
+        put(job,"context",ctx);
+        enqueue("auth_reply",job)
+    }
+}
+private fn result_code(ok:bool) -> u64 { if ok { LA_SUCCESS } else { LA_FAILED } }
+export fn biometrics_result(matched:u64) -> bool needs {native} {
+    let pending = prop(guest(),"_pendingBiometrics");
+    if size(pending) == 0 { false } else {
+        let entry = shift(pending);
+        let ok = truth(matched);
+        let event = object();
+        put_bool(event,"matched",ok);
+        put(event,"policy",prop(entry,"policy"));
+        info("biometrics.result",event);
+        reply(number(entry,"block"),result_code(ok));
+        true
+    }
+}
+private fn evaluate_policy(ctx:u64) -> bool needs {native} {
+    let block = retain_block(reg(4));
+    let error = policy_error(ctx);
+    let code = if error == LA_SUCCESS && flag(ctx,"interactionNotAllowed") { LA_NOT_INTERACTIVE } else { error };
+    if code != LA_SUCCESS { schedule_reply(block,code,0) } else {
+        let policy = reg(2);
+        let reason = string_or_empty(argument(3));
+        let event = object();
+        put_number(event,"policy",policy);
+        put_number(event,"biometryType",biometry_type());
+        put(event,"reason",reason);
+        let auto = option("biometricsAutoMatch");
+        if is_boolean(auto) { schedule_reply(block,result_code(truth(auto)),ctx) } else {
+            let g = guest();
+            let pending = or_else(prop(g,"_pendingBiometrics"),array());
+            let entry = object();
+            put_number(entry,"ctxObj",number(ctx,"obj"));
+            put_number(entry,"block",block);
+            put_number(entry,"policy",policy);
+            put(entry,"reason",reason);
+            append(pending,entry);
+            put(g,"_pendingBiometrics",pending)
+        };
+        info("biometrics.prompt",event)
+    };
+    true
+}
+private fn invalidate(ctx:u64) -> bool needs {native} {
+    put_bool(ctx,"invalidated",true);
+    let g = guest();
+    let pending = prop(g,"_pendingBiometrics");
+    if size(pending) != 0 {
+        let remaining = array();
+        for i in range(size(pending)) {
+            let entry = item(pending,i);
+            if number(entry,"ctxObj") == number(ctx,"obj") {
+                schedule_reply(number(entry,"block"),LA_CANCELLED,0)
+            } else { append(remaining,entry) }
+        };
+        put(g,"_pendingBiometrics",remaining)
+    };
+    true
+}
+private fn context_properties(ctx:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"biometryType") { ret(biometry_type()) } else {
+    if equal(s,"localizedFallbackTitle") || equal(s,"localizedCancelTitle") || equal(s,"localizedReason") { ret_string(prop(ctx,s)) } else {
+    if equal(s,"setLocalizedFallbackTitle:") || equal(s,"setLocalizedCancelTitle:") {
+        let key = if equal(s,"setLocalizedFallbackTitle:") { "localizedFallbackTitle" } else { "localizedCancelTitle" };
+        optional_field(ctx,key,as_string(argument(2)));
+        true
+    } else { if equal(s,"setLocalizedReason:") { put(ctx,"localizedReason",string_or_empty(argument(2))); true } else {
+    if equal(s,"interactionNotAllowed") { ret_flag(flag(ctx,"interactionNotAllowed")) } else {
+    if equal(s,"setInteractionNotAllowed:") { set_flag(ctx,"interactionNotAllowed") } else {
+    if equal(s,"evaluatedPolicyDomainState") {
+        ret_optional("NSData",if biometry_type() != 0 { utf8("SIMLA001") } else { 0 })
+    } else { false }}}}}}}
+}
+fn auth_message(obj:u64,s:bytes) -> bool needs {native} {
+    let inst = if equal(s,"new") { make_object("LAContext",0,obj) } else { obj };
+    let ctx = context(inst);
+    if equal(s,"init") || equal(s,"new") { ret(inst) } else {
+    if equal(s,"canEvaluatePolicy:error:") {
+        let code = policy_error(ctx);
+        if code != LA_SUCCESS && reg(3) != 0 { write_word(reg(3),auth_error(code)) };
+        ret_flag(code == LA_SUCCESS)
+    } else { if equal(s,"evaluatePolicy:localizedReason:reply:") { evaluate_policy(ctx) } else {
+    if equal(s,"invalidate") { invalidate(ctx) } else { context_properties(ctx,s) }}}}
+}

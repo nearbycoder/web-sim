@@ -1,0 +1,341 @@
+record TouchAncestor(view:u64,blocked:bool);
+
+// Witness thunks take Self by address in x20, generic metadata and the
+// conformance after explicit arguments, and indirect results in x8.
+extern fn call_representable(fnptr:u64,self:u64,out:u64,a:u64,b:u64,c:u64,d:u64) -> u64 needs {native};
+extern fn associated_type(ref:u64) -> u64 needs {native};
+extern fn edit_hosted(view:u64) -> bool needs {native};
+extern fn focus_hosted(view:u64) -> bool needs {native};
+extern fn end_hosted(view:u64) -> unit needs {native};
+extern fn hosted_target(receiver:u64,selector:u64,sender:u64) -> unit needs {native};
+extern fn is_integer(value:u64) -> bool needs {native};
+
+fn read_coordinator(context:u64,out:u64) -> unit needs {native} {
+    let storage = word_at(context);
+    let width = word_at(sat_add(context,8));
+    if width > 65536 { reject("Invalid UIViewRepresentable coordinator size") };
+    if storage != 0 && width != 0 { copy_inline(out,storage,width) }
+}
+
+// Resilient witnesses carry a mangled type reference with its low bit set.
+// Void has no payload. Avoid assuming every coordinator is a class pointer.
+private fn coordinator_size(table:u64) -> u64 needs {native} {
+    let ref = app_requirement(table,"_$s11Coordinator7SwiftUI19UIViewRepresentablePTl");
+    if ref == 0 { 0 } else {
+        if (ref & 1) == 0 { reject("Unsupported UIViewRepresentable coordinator metadata accessor") };
+        let address = sat_sub(ref,1);
+        let width = if byte_at(address) == 121 && byte_at(ref) == 116 && byte_at(sat_add(ref,1)) == 0 {
+            0
+        } else { type_size(associated_type(address)) };
+        if width > 65536 { reject("Oversized UIViewRepresentable coordinator") };
+        width
+    }
+}
+
+private fn make_representable(item:u64,table:u64,meta:u64,witness:u64) -> u64 needs {native} {
+    let coordinator = app_requirement(table,"_$s7SwiftUI19UIViewRepresentableP15makeCoordinator0F0QzyFTq");
+    let self = ref_number(item,"value");
+    let context = allocate(16);
+    let width = coordinator_size(table);
+    let storage = allocate(larger(width,8));
+    assign(context,storage);
+    assign(sat_add(context,8),width);
+    if coordinator != 0 { let ignored = call_representable(coordinator,self,storage,meta,witness,0,0); };
+    let ui = call_representable(ref_number(item,"body"),self,0,context,meta,witness,0);
+    if ui == 0 { reject("UIViewRepresentable.makeUIView returned nil") };
+    let mounted = new_record();
+    write_number(mounted,"context",context);
+    write_number(mounted,"view",ui);
+    write_ref(item,"uiView",mounted);
+    mounted
+}
+
+// Keep the real UIAction and closure context in the command table. The
+// renderer only sees an action ID and the guest's title, image and label.
+private fn button_targets(button:u64) -> u64 needs {native} {
+    let entries = child_ref(button,"targets");
+    let targets = if ref_length(entries)==0 { 0 } else { new_list() };
+    if ref_length(entries)>256 { reject("Too many button targets") };
+    for i in range(ref_length(entries)) {
+        let entry = ref_item(entries,i);
+        // touchUpInside and primaryActionTriggered. Ignore unrelated events.
+        if (ref_number(entry,"events")&8256)!=0 && ref_flag(entry,"target") && ref_flag(entry,"selector") {
+            ref_push(targets,entry)
+        }
+    };
+    targets
+}
+private fn control_label(record:u64,node:u64) -> unit needs {native} {
+    if present(record,"accessibility") { copy_field(node,record,"accessibility") };
+    if present(record,"identifier") { copy_field(node,record,"identifier") };
+    if present(record,"align") { copy_field(node,record,"align") };
+    let color=child_ref(child_ref(record,"color"),"value");
+    if is_string(color) { write_ref(node,"color",color) };
+    let label=object_at(ref_number(record,"titleLabel"));
+    if present(label,"font") { copy_field(node,label,"font") }
+    else { if present(record,"font") { copy_field(node,record,"font") } }
+}
+private fn hosted_type(record:u64,kind:bytes) -> bool needs {native} {
+    ref_named(record,"base",kind) || ref_named(record,"name",kind)
+}
+
+// Check live ancestors as well as the control. A container may be disabled
+// or hidden between publishing the tree and receiving a tap.
+private fn accepts_touch(p:u64) -> bool needs {native} {
+    let cursor = fold i in range(129) with current=TouchAncestor(p,p==0) {
+        if current.view==0 || current.blocked { current } else {
+            let view=object_at(current.view);
+            TouchAncestor(ref_number(view,"parent"),
+                view==0 || ref_flag(view,"hidden") || ref_flag(view,"disabled") || ref_flag(view,"ignoresTouches"))
+        }
+    };
+    cursor.view==0 && !cursor.blocked
+}
+
+private fn hosted_action(field:u64,sender:u64,action:u64,option:bool,active:bool) -> u64 needs {native} {
+    let button = if option { 0 } else { object_at(sender) };
+    let config = property_ref(action);
+    let flags = ref_number(config,"attributes");
+    let title = if ref_flag(button,"title") { child_ref(button,"title") } else { child_ref(config,"title") };
+    let image = if ref_flag(button,"image") { ref_number(button,"image") } else { ref_number(config,"image") };
+    let picture = property_ref(image);
+    let node = tagged("kind","button");
+    if is_string(title) && ref_length(title)>0 { write_ref(node,"text",title) };
+    if present(picture,"symbol") { write_ref(node,"system",child_ref(picture,"symbol")) };
+    if (flags&4)!=0 { write_text(node,"role","destructive") };
+    if ref_number(config,"state")==1 { write_flag(node,"selected",true) };
+    if !option { control_label(button,node) };
+    let handler = ref_number(config,"handler");
+    let targets = button_targets(button);
+    if (flags&2)!=0 { 0 } else {
+        if !active || (flags&1)!=0 { write_flag(node,"disabled",true) }
+        else { if handler!=0 || ref_length(targets)>0 {
+            let id = sat_add(action_count(),1);
+            let command = action_props(handler);
+            write_number(command,"context",ref_number(config,"context"));
+            write_number(command,"item",action);
+            write_flag(command,"hostedButton",true);
+            write_number(command,"sender",sender);
+            if targets!=0 { write_ref(command,"targets",targets) };
+            write_number(command,"owner",ref_number(runtime_ref(),"activeView"));
+            if field!=0 { write_number(command,"inputAccessory",field) };
+            register_command(id,command);
+            write_number(node,"action",id)
+        } else { if option { write_flag(node,"disabled",true) } } };
+        node
+    }
+}
+
+private fn hosted_button(field:u64,p:u64) -> u64 needs {native} {
+    let record=object_at(p);
+    let node=hosted_action(field,p,ref_number(record,"primaryAction"),false,accepts_touch(p));
+    if node!=0 && !ref_flag(node,"disabled") {
+        let choices=child_ref(property_ref(ref_number(record,"menu")),"children");
+        if ref_length(choices)>0 {
+            if ref_length(choices)>128 { reject("Oversized UIKit button menu") };
+            let menu=new_list();
+            for i in range(ref_length(choices)) {
+                let child=number_item(choices,i);
+                if !ref_named(object_at(child),"name","UIAction") { continue };
+                let option=hosted_action(field,p,child,true,true);
+                if option!=0 { ref_push(menu,option) }
+            };
+            if ref_length(menu)>0 { write_ref(node,"menu",menu) }
+        };
+        if !ref_flag(node,"action") && !ref_flag(node,"menu") { write_flag(node,"disabled",true) }
+    };
+    node
+}
+
+// Walk ordinary UIView, scroll and stack wrappers in document order. Return
+// terminal view identities so editors and their toolbars share one traversal
+// without recursively descending into an input accessory.
+private fn hosted_controls(root:u64) -> u64 needs {native} {
+    let controls = new_list();
+    let stack = single_item(numeric_ref(root));
+    let seen = new_set();
+    for i in range(512) {
+        if ref_length(stack)==0 { break };
+        let current = ref_pop(stack);
+        let p = number_value(current);
+        if set_has(seen,p) { continue };
+        set_add(seen,p);
+        let record = object_at(p);
+        if record==0 || ref_flag(record,"hidden") { continue };
+        if hosted_type(record,"UILabel") || hosted_type(record,"UIButton") || hosted_type(record,"UITextView") {
+            ref_push(controls,current);
+            continue
+        };
+        let children = if present(record,"arrangedSubviews") { child_ref(record,"arrangedSubviews") }
+            else { child_ref(record,"children") };
+        let count = ref_length(children);
+        if sat_add(ref_length(stack),count)>512 { reject("Oversized representable hierarchy") };
+        for j in range(count) { ref_push(stack,ref_item(children,sat_sub(count,sat_add(j,1)))) }
+    };
+    if ref_length(stack)!=0 { reject("Oversized representable hierarchy") };
+    controls
+}
+private fn accessory_buttons(id:u64,root:u64) -> u64 needs {native} {
+    let items=hosted_controls(root);
+    let buttons=new_list();
+    for i in range(ref_length(items)) {
+        let p=number_item(items,i);
+        if hosted_type(object_at(p),"UIButton") {
+            let node=hosted_button(id,p);
+            if node!=0 { ref_push(buttons,node) }
+        }
+    };
+    buttons
+}
+
+private fn prepare_accessory(action:u64) -> bool needs {native} {
+    let id = ref_number(action,"inputAccessory");
+    let field = command_at(id);
+    let p = ref_number(field,"textView");
+    let record = object_at(p);
+    let request = child_ref(scope_ref(),"inputAccessory");
+    if !ref_flag(field,"input") || record==0 || ref_flag(record,"readOnly") || !accepts_touch(p) ||
+        (request!=0 && !same_ref(child_ref(request,"id"),numeric_ref(id))) { reject("The input accessory is no longer active") };
+    let selection = child_ref(request,"selectedRange");
+    if selection!=0 {
+        if !is_integer(child_ref(selection,"location")) || !is_integer(child_ref(selection,"length")) {
+            reject("Invalid input accessory selection")
+        };
+        let start = ref_number(selection,"location");
+        let length = ref_number(selection,"length");
+        let content = child_ref(property_ref(ref_number(record,"textStorage")),"text");
+        let total = ref_length(content);
+        let end = sat_add(start,length);
+        if end>total || (start>0 && start<total && (code_unit(content,start)&64512)==56320) ||
+            (end>0 && end<total && (code_unit(content,end)&64512)==56320) {
+            reject("Invalid input accessory selection")
+        };
+        write_number(record,"selection",start);
+        write_number(record,"selectionLength",length)
+    };
+    focus_hosted(p)
+}
+fn press_hosted_button(action:u64) -> unit needs {native} {
+    let sender = ref_number(action,"sender");
+    if !accepts_touch(sender) {
+        reject("The represented control is no longer active")
+    };
+    if !ref_flag(action,"inputAccessory") || prepare_accessory(action) {
+        if ref_flag(action,"action") {
+            invoke_builder(ref_number(action,"action"),ref_number(action,"item"),0,ref_number(action,"context"),5)
+        };
+        let targets = child_ref(action,"targets");
+        for i in range(ref_length(targets)) {
+            let target = ref_item(targets,i);
+            hosted_target(ref_number(target,"target"),child_ref(target,"selector"),sender)
+        }
+    };
+    invalidate(ref_number(action,"owner"))
+}
+
+private fn representable_field(p:u64,record:u64) -> unit needs {native} {
+    let storage = property_ref(ref_number(record,"textStorage"));
+    let raw = child_ref(storage,"text");
+    let value = if is_string(raw) { raw } else { child_ref(record,"text") };
+    let label = child_ref(record,"accessibility");
+    let props = new_record();
+    write_ref(props,"text",if is_string(label) { label } else { literal_ref("") });
+    write_ref(props,"value",if is_string(value) { value } else { literal_ref("") });
+    write_flag(props,"multiline",true);
+    if present(record,"identifier") { copy_field(props,record,"identifier") };
+    if ref_flag(record,"readOnly") || !accepts_touch(p) {
+        write_flag(props,"disabled",true)
+    } else {
+        let id = sat_add(action_count(),1);
+        let command = new_record();
+        write_flag(command,"input",true);
+        write_number(command,"textView",p);
+        write_number(command,"owner",ref_number(runtime_ref(),"activeView"));
+        register_command(id,command);
+        write_number(props,"action",id);
+        if ref_flag(record,"inputAccessoryView") {
+            let buttons = accessory_buttons(id,ref_number(record,"inputAccessoryView"));
+            if ref_length(buttons)>0 {
+                write_ref(props,"inputAccessoryView",buttons);
+                let selection = new_record();
+                write_number(selection,"location",ref_number(record,"selection"));
+                write_number(selection,"length",ref_number(record,"selectionLength"));
+                write_ref(props,"selectedRange",selection);
+                if ref_flag(record,"resignedFirstResponder") { write_flag(props,"resignedFirstResponder",true) }
+            }
+        }
+    };
+    let element = make_element("field",props);
+}
+fn edit_representable(action:u64) -> unit needs {native} {
+    let p=ref_number(action,"textView");
+    if accepts_touch(p) && edit_hosted(p) { invalidate(ref_number(action,"owner")) }
+}
+
+// A duplicate SwiftUI mount key deliberately loses its reuse candidate.
+// Track pending teardown by the actual mounted object instead, so even
+// indistinguishable siblings each end editing and dismantle exactly once.
+fn remember_representable(item:u64) -> unit needs {native} {
+    let pending=ensure_map(guest_field("redrawing"),"pendingUIViews");
+    map_set(pending,child_ref(item,"uiView"),item)
+}
+
+fn mount_representable(item:u64) -> unit needs {native} {
+    let table = ref_number(item,"representable");
+    let meta = ref_number(item,"meta");
+    let witness = ref_number(item,"witness");
+    let old = child_ref(item,"uiView");
+    if old!=0 {
+        let pending=child_ref(guest_field("redrawing"),"pendingUIViews");
+        if pending!=0 { map_delete(pending,old) }
+    };
+    let mounted = if old != 0 { old } else { make_representable(item,table,meta,witness) };
+    let update = app_requirement(table,"_$s7SwiftUI19UIViewRepresentableP06updateC0_7contexty0C4TypeQz_AA0cD7ContextVyxGtFTq");
+    if update != 0 {
+        let ignored = call_representable(update,ref_number(item,"value"),0,
+            ref_number(mounted,"view"),ref_number(mounted,"context"),meta,witness);
+    };
+    let controls=hosted_controls(ref_number(mounted,"view"));
+    let editors=new_list();
+    for i in range(ref_length(controls)) {
+        let p=number_item(controls,i);
+        let record=object_at(p);
+        if hosted_type(record,"UITextView") {
+            ref_push(editors,ref_item(controls,i));
+            representable_field(p,record)
+        } else { if hosted_type(record,"UILabel") {
+            let props=new_record();
+            control_label(record,props);
+            write_ref(props,"text",if ref_flag(record,"text") { child_ref(record,"text") } else { text("") });
+            let label=make_element("text",props);
+        } else {
+            let node=hosted_button(0,p);
+            if node!=0 { let button=make_element("button",node); }
+        } }
+    };
+    let previous=child_ref(mounted,"editors");
+    let active=child_ref(runtime_ref(),"firstResponder");
+    if active!=0 && list_position(previous,active,0)!=0 && list_position(editors,active,0)==0 { end_hosted(number_value(active)) };
+    write_ref(mounted,"editors",editors)
+}
+
+private fn dismantle_representable(item:u64) -> unit needs {native} {
+    let mounted = child_ref(item,"uiView");
+    write_ref(item,"uiView",0);
+    let active=child_ref(runtime_ref(),"firstResponder");
+    if active!=0 && list_position(child_ref(mounted,"editors"),active,0)!=0 { end_hosted(number_value(active)) };
+    let stop = app_requirement(ref_number(item,"representable"),"_$s7SwiftUI19UIViewRepresentableP09dismantleC0_11coordinatory0C4TypeQz_11CoordinatorQztFZTq");
+    let meta = ref_number(item,"meta");
+    if stop != 0 {
+        let ignored = call_representable(stop,meta,0,ref_number(mounted,"view"),
+            word_at(ref_number(mounted,"context")),meta,ref_number(item,"witness"));
+    }
+}
+
+fn dismantle_unmounted_views() -> unit needs {native} {
+    let pending=child_ref(guest_field("redrawing"),"pendingUIViews");
+    if pending!=0 {
+        let items=map_values(pending);
+        for i in range(ref_length(items)) { dismantle_representable(ref_item(items,i)) }
+    }
+}

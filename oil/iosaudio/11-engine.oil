@@ -1,0 +1,138 @@
+private fn owned_node(name:bytes,engine:u64,mixer:bool) -> u64 needs {native} {
+    let v = object();
+    put_number(v,"engine",engine);
+    if mixer { put_number(v,"outputVolume",1) };
+    make_object(name,v)
+}
+private fn connection(source:u64,target:u64,format:u64) -> u64 needs {native} {
+    let edge = object();
+    put_number(edge,"from",source);
+    put_number(edge,"to",target);
+    put_number(edge,"format",format);
+    edge
+}
+private fn ensure_engine(obj:u64) -> u64 needs {native} {
+    let rec = guest_record(obj);
+    let prior = prop(rec,"value");
+    if rec == 0 { 0 } else { if is_object(prior) { prior } else {
+        let st = audio_state();
+        let engine = instance(st,obj);
+        let mixer = owned_node("AVAudioMixerNode",obj,true);
+        let output = owned_node("AVAudioOutputNode",obj,false);
+        let input = owned_node("AVAudioInputNode",obj,false);
+        put_number(engine,"mainMixerNode",mixer);
+        put_number(engine,"outputNode",output);
+        put_number(engine,"inputNode",input);
+        let nodes = new_set();
+        set_add(nodes,integer(mixer));
+        set_add(nodes,integer(output));
+        put(engine,"nodes",nodes);
+        let connections = array();
+        append(connections,connection(mixer,output,0));
+        put(engine,"connections",connections);
+        put_bool(engine,"prepared",false);
+        put_bool(engine,"running",false);
+        track(st,"engines",engine)
+    }}
+}
+private fn remove_edges(engine:u64,node:u64,input:bool,output:bool) -> unit needs {native} {
+    let edges = prop(engine,"connections");
+    let kept = array();
+    for i in range(size(edges)) {
+        let saved = mark();
+        let edge = item(edges,i);
+        if !(input && number(edge,"to") == node || output && number(edge,"from") == node) {
+            append(kept,edge)
+        };
+        reset(saved)
+    };
+    put(engine,"connections",kept)
+}
+private fn attach(engine:u64,node:u64) -> unit needs {native} {
+    set_add(prop(engine,"nodes"),integer(node));
+    let name = class_name(node);
+    if is_text(name,"AVAudioPlayerNode") { let initialized = ensure_player_node(node); };
+    if guest_record(node) != 0 {
+        let current = value_of(node);
+        let v = if is_object(current) { current } else { let fresh = object(); assign(node,fresh); fresh };
+        put(v,"engine",prop(engine,"obj"))
+    };
+    let log = fields(engine,"engineId");
+    put(log,"node",name);
+    info("audio.engine.attach",log)
+}
+private fn detach(engine:u64,node:u64) -> unit needs {native} {
+    map_delete(prop(engine,"nodes"),integer(node));
+    remove_edges(engine,node,true,true);
+    let v = value_of(node);
+    if is_object(v) { put_number(v,"engine",0) };
+    info("audio.engine.detach",fields(engine,"engineId"))
+}
+private fn edit_graph(engine:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"attachNode:") || equal(s,"detachNode:") {
+        let node = reg(2);
+        if node != 0 {
+            if equal(s,"attachNode:") { attach(engine,node) } else { detach(engine,node) }
+        };
+        true
+    } else {
+    if equal(s,"connect:to:format:") || equal(s,"connect:to:fromBus:toBus:format:") {
+        let source = reg(2);
+        let target = reg(3);
+        let format = reg(if equal(s,"connect:to:format:") { 4 } else { 6 });
+        if source != 0 && target != 0 {
+            append(prop(engine,"connections"),connection(source,target,format));
+            let log = fields(engine,"engineId");
+            put(log,"from",class_name(source));
+            put(log,"to",class_name(target));
+            info("audio.engine.connect",log)
+        };
+        true
+    } else {
+        let input = equal(s,"disconnectNodeInput:") || equal(s,"disconnectNodeInput:bus:");
+        let output = equal(s,"disconnectNodeOutput:") || equal(s,"disconnectNodeOutput:bus:");
+        if input || output { remove_edges(engine,reg(2),input,output) };
+        input || output
+    }}
+}
+// Reset cancels queued work without stopping the player nodes. Both paths
+// deliver the retained completion handlers in their original scheduling order.
+private fn cancel_queues(engine:u64,stop:bool) -> unit needs {native} {
+    let nodes = map_values(prop(engine,"nodes"));
+    for i in range(size(nodes)) {
+        let saved = mark();
+        let node = value_of(as_number(item(nodes,i)));
+        if is_object(node) && is_array(prop(node,"scheduled")) {
+            if stop { put_bool(node,"playing",false) };
+            flush(node,true)
+        };
+        reset(saved)
+    }
+}
+private fn run_engine(engine:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"prepare") { put_bool(engine,"prepared",true); true } else {
+    if equal(s,"startAndReturnError:") {
+        put_bool(engine,"prepared",true);
+        put_bool(engine,"running",true);
+        emit(identified("engineStart","engineId",engine));
+        info("audio.engine.start",fields(engine,"engineId"));
+        ret(1)
+    } else {
+    if equal(s,"pause") || equal(s,"stop") {
+        let stop = equal(s,"stop");
+        put_bool(engine,"running",false);
+        if stop { cancel_queues(engine,true) };
+        emit(identified(if stop { "engineStop" } else { "enginePause" },"engineId",engine));
+        info(if stop { "audio.engine.stop" } else { "audio.engine.pause" },fields(engine,"engineId"));
+        true
+    } else {
+    if equal(s,"reset") { cancel_queues(engine,false); true } else {
+    if equal(s,"isRunning") { ret_flag(flag(engine,"running")) } else { false }}}}}
+}
+fn engine_message(obj:u64,s:bytes) -> bool needs {native} {
+    let engine = ensure_engine(obj);
+    if equal(s,"init") { ret(obj) } else {
+    if engine == 0 { false } else {
+    if equal(s,"mainMixerNode") || equal(s,"outputNode") || equal(s,"inputNode") { ret(number(engine,s)) }
+    else { edit_graph(engine,s) || run_engine(engine,s) }}}
+}

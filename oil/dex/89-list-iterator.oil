@@ -61,38 +61,47 @@ fn sub_list(list:u64,from:u64,to:u64,readonly:bool) -> u64 needs { native } {
     }}
 }
 fn indexed_item(root:u64,index:u64) -> u64 needs { native } {
+    let entry = indexed_entry(root,index);
+    if entry == 0 { member_get(root,index,0) } else { get(entry,2) }
+}
+private fn indexed_entry(root:u64,index:u64) -> u64 needs { native } {
     let n = prop(root,ARRAY_LENGTH);
-    if n < 32 || index >= n || kind_of(root) != LIST { member_get(root,index,0) } else {
+    let k = kind_of(root);
+    if n < 32 || index >= n || (k != LIST && k != SET && k != ITERATOR) { 0 } else {
         // Compaction moves every member and frees the temporary index.
         // Rebuild lazily. Geometric growth keeps interleaved appends and
         // reads from repeatedly allocating tables in a single event.
-        let fresh = prop(root,LIST_EPOCH) != cell(EPOCH);
-        if fresh || prop(root,LIST_INDEXED) != n {
-            if fresh || prop(root,LIST_CAPACITY) < n {
-                let cap = if fresh { n } else { max(n,min(4096,wrap_mul(prop(root,LIST_CAPACITY),2))) };
+        let fresh = prop(root,LIST_EPOCH) != cell(EPOCH) || prop(root,LIST_INDEX) == 0;
+        let count = prop(root,LIST_INDEXED);
+        if fresh || count != n {
+            let grow = fresh || prop(root,LIST_CAPACITY) < n;
+            if grow {
+                let cap = if fresh { n } else { max(n,min(COLLECTION_LIMIT,wrap_mul(prop(root,LIST_CAPACITY),2))) };
                 set(root,LIST_INDEX,reserve(cap));
                 set(root,LIST_CAPACITY,cap);
                 set(root,LIST_EPOCH,cell(EPOCH))
             };
             let table = prop(root,LIST_INDEX);
-            charge(n);
-            for i in range(n) { put(table,i,0) };
-            save(51,prop(root,MEMBERS));
-            while cell(51) != 0 {
-                let entry = cell(51);
-                let key = get(entry,1);
-                if key < n { put(table,key,entry) };
-                save(51,cell(entry))
+            // Appends prepend consecutive entries. Renumbering or
+            // compacting the chain invalidates the whole prefix.
+            let start = if grow || count > n { 0 } else { count };
+            let added = sat_sub(n,start);
+            charge(added);
+            for i in range(added) { put(table,sat_add(start,i),0) };
+            let tail = fold i in range(added) with entry = prop(root,MEMBERS) {
+                if entry == 0 { 0 } else {
+                    let key = get(entry,1);
+                    if key < n { put(table,key,entry) };
+                    cell(entry)
+                }
             };
             set(root,LIST_INDEXED,n)
         };
-        let entry = get(prop(root,LIST_INDEX),index);
-        if entry == 0 { 0 } else { get(entry,2) }
+        get(prop(root,LIST_INDEX),index)
     }
 }
 fn list_changed(list:u64,count:u64,insert:bool) -> unit needs { native } {
     let root = list_root(list);
-    set(root,LIST_INDEXED,0);
     if insert { let grown = list_reserve(root,sat_add(prop(root,ARRAY_LENGTH),count)); };
     let revision = wrap_add(prop(list,MOD_COUNT),1) & WORD;
     save(51,list);
@@ -109,18 +118,29 @@ fn list_replace(list:u64,index:u64,value:u64) -> u64 needs { native } {
     if index >= prop(list,ARRAY_LENGTH) { index_error() } else {
         let root = list_root(list);
         let pos = sat_add(prop(list,ARRAY_START),index);
-        let prior = list_value(list,index);
         let array = prop(root,TAG);
-        if array == 0 { member_set(root,pos,value) } else {
+        if array == 0 {
+            let entry = indexed_entry(root,pos);
+            if entry == 0 {
+                let prior = member_get(root,pos,0);
+                member_set(root,pos,value);
+                prior
+            } else {
+                let prior = get(entry,2);
+                put(entry,2,value);
+                prior
+            }
+        } else {
+            let prior = list_value(list,index);
             let t = component_type(type_of(array));
             if t != WORD && !assignable(value,t) {
                 let failed = collection_error("Ljava/lang/ArrayStoreException;");
-            } else { array_set_value(array,pos,value) }
-        };
-        prior
+            } else { array_set_value(array,pos,value) };
+            prior
+        }
     }
 }
-private fn list_class(root:u64) -> u64 needs { native } {
+fn collection_base_class(root:u64) -> u64 needs { native } {
     let t = type_of(root);
     if t == WORD || definition(t) == 0 { t } else {
         fold i in range(32) with parent = t {
@@ -131,7 +151,7 @@ private fn list_class(root:u64) -> u64 needs { native } {
 fn list_iterator(m:u64,list:u64,index:u64,both:bool,readonly:bool) -> u64 needs { native } {
     let n = prop(list,ARRAY_LENGTH);
     let root = list_root(list);
-    let t = list_class(root);
+    let t = collection_base_class(root);
     let custom = t != WORD && matches(descriptor(t),"Ljava/util/AbstractList;");
     if !custom && index > n { index_error() } else {
         let cursor = new_object(if both { LIST_ITERATOR } else { ITERATOR },WORD);
@@ -223,6 +243,7 @@ fn list_cursor(m:u64,cursor:u64) -> u64 needs { native } {
 // subList of it. Build the actual member records while reading the source,
 // so indexed bulk insertion costs one scan and no second array.
 fn shift_indices(root:u64,at:u64,count:u64,insert:bool) -> unit needs { native } {
+    if kind_of(root) == LIST || kind_of(root) == SET { set(root,LIST_INDEXED,0) };
     save(51,prop(root,MEMBERS));
     while cell(51) != 0 {
         charge(1);
@@ -261,7 +282,7 @@ fn insert_batch(list:u64,index:u64,src:u64,array:bool,constructor:bool) -> u64 n
     if prop(root,TAG) != 0 {
         if count > 0 { immutable_list() } else { 0 }
     } else {
-        check(sat_add(count,n) <= 4096,"Java collection size limit exceeded",count);
+        check(sat_add(count,n) <= COLLECTION_LIMIT,"Java collection size limit exceeded",count);
         if count != 0 {
             let block = reserve(wrap_mul(count,3));
             copy_list_values(src,array,sat_add(block,2),count);
@@ -289,6 +310,7 @@ private fn compact_items(ref:u64,prefix:u64,count:u64) -> u64 needs { native } {
     let start = if root == ref { 0 } else { prop(ref,ARRAY_START) };
     let n = prop(ref,ARRAY_LENGTH);
     if list && prop(root,TAG) != 0 && count != 0 { immutable_list() } else {
+        if list || kind_of(root) == SET { set(root,LIST_INDEXED,0) };
         if root == ref && n == count { set(ref,MEMBERS,0) } else {
             save(51,sat_add(object_slot(root),MEMBERS));
             while cell(cell(51)) != 0 {

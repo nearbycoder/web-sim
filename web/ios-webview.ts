@@ -1,3 +1,6 @@
+import { oilRefs } from '../runtime/oil-refs.mjs'
+import makeWebView from '../runtime/wasm/webview.mjs'
+
 export type WebViewUserScript = {
   source: string
   injectionTime: number
@@ -41,17 +44,16 @@ export type IOSWebViewHostOptions = {
   targetDocument?: Document
 }
 
-type FrameEntry = {
-  id: number
-  iframe: HTMLIFrameElement
-  nonce: string
-  mode: 'srcdoc' | 'remote'
-  contentKey: string
-  handlers: Set<string>
-  lastPos: string
-}
-
-const SANDBOX_ATTR = 'allow-scripts allow-forms'
+const { refs, pin, access, methods, call, value } = oilRefs()
+const wk = makeWebView({
+  ...access, ...methods,
+  is_object: (i: number) => refs[i] != null && typeof refs[i] === 'object',
+  is_number: (i: number) => typeof refs[i] === 'number',
+  as_number: (i: number) => Number.isSafeInteger(refs[i]) ? refs[i] : 0,
+  float_bits: (i: number) => { floats[0] = Number(refs[i]); return wk.cells[0] },
+  float_ref: () => pin(floats[0]),
+})
+const floats = new Float64Array(wk.cells.buffer, wk.cells.byteOffset, 1)
 
 function generateNonce(): string {
   const bytes = new Uint8Array(16)
@@ -63,36 +65,8 @@ function generateNonce(): string {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
 
-function escapeScriptTag(source: string): string {
-  return source.replace(/<\//g, '<\\/')
-}
-
-function escapeHtmlAttr(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-}
-
-function sanitizeRemoteUrl(raw: string | null | undefined): string {
-  if (!raw) return 'about:blank'
-  const trimmed = raw.trim()
-  if (trimmed === 'about:blank') return 'about:blank'
-  try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href
-    }
-  } catch {
-    // Reject invalid URLs
-  }
-  return 'about:blank'
-}
-
-function buildBridgeScript(webViewId: number, nonce: string, handlers: string[]): string {
-  const safeHandlers = escapeScriptTag(JSON.stringify(handlers))
-  const safeNonce = escapeScriptTag(JSON.stringify(nonce))
+// Runs inside the sandboxed iframe. Oil supplies script-tag-safe JSON.
+function buildBridgeScript(webViewId: number, safeNonce: string, safeHandlers: string): string {
   return `(function(){` +
     `var ID=${Number(webViewId)},NONCE=${safeNonce},NAMES=${safeHandlers};` +
     `var mh=Object.create(null);` +
@@ -121,6 +95,15 @@ function buildBridgeScript(webViewId: number, nonce: string, handlers: string[])
   `})();`
 }
 
+const documentHost = {
+  parseURL(raw: string) {
+    try { return new URL(raw.trim()) } catch { return undefined }
+  },
+  json: (input: unknown) => JSON.stringify(input),
+  match: (html: string, pattern: string) => html.match(new RegExp(pattern, 'i')),
+  bridgeScript: buildBridgeScript,
+}
+
 export function injectWebViewBridge(
   html: string,
   options: {
@@ -131,71 +114,7 @@ export function injectWebViewBridge(
     handlers?: string[]
   },
 ): string {
-  const scripts = options.userScripts ?? []
-  const handlers = options.handlers ?? []
-  const startScripts = scripts.filter(s => s.injectionTime === 0)
-  const endScripts = scripts.filter(s => s.injectionTime !== 0)
-
-  let baseTag = ''
-  if (options.baseURL && !/<base[\s>]/i.test(html)) {
-    const safeBase = sanitizeRemoteUrl(options.baseURL)
-    if (safeBase !== 'about:blank') {
-      baseTag = `<base href="${escapeHtmlAttr(safeBase)}">`
-    }
-  }
-
-  const headInjection =
-    baseTag +
-    `<script>${buildBridgeScript(options.webViewId, options.nonce, handlers)}</script>` +
-    startScripts.map(s => `<script>${escapeScriptTag(s.source)}</script>`).join('')
-
-  const endInjection = endScripts
-    .map(s => `<script>${escapeScriptTag(s.source)}</script>`)
-    .join('')
-
-  let doc = html
-  const headMatch = doc.match(/<head(?:\s[^>]*)?>/i)
-  if (headMatch && headMatch.index !== undefined) {
-    const pos = headMatch.index + headMatch[0].length
-    doc = doc.slice(0, pos) + headInjection + doc.slice(pos)
-  } else {
-    const htmlMatch = doc.match(/<html(?:\s[^>]*)?>/i)
-    if (htmlMatch && htmlMatch.index !== undefined) {
-      const pos = htmlMatch.index + htmlMatch[0].length
-      doc = doc.slice(0, pos) + `<head>${headInjection}</head>` + doc.slice(pos)
-    } else {
-      doc = headInjection + doc
-    }
-  }
-
-  if (endInjection) {
-    const bodyCloseMatch = doc.match(/<\/body>/i)
-    if (bodyCloseMatch && bodyCloseMatch.index !== undefined) {
-      doc = doc.slice(0, bodyCloseMatch.index) + endInjection + doc.slice(bodyCloseMatch.index)
-    } else {
-      doc = doc + endInjection
-    }
-  }
-
-  return doc
-}
-
-function computeContentKey(node: WebViewDescriptor): string {
-  if (node.html !== null) {
-    return JSON.stringify([
-      'srcdoc',
-      node.html,
-      node.baseURL ?? '',
-      node.userScripts ?? [],
-      node.handlers ?? [],
-    ])
-  }
-  return JSON.stringify(['remote', node.url ?? ''])
-}
-
-function formatPercent(value: number, total: number): string {
-  if (!Number.isFinite(value) || !Number.isFinite(total) || total <= 0) return '0%'
-  return `${(value / total) * 100}%`
+  return value(wk.wk_inject, documentHost, html, options)
 }
 
 function removeElement(el: HTMLElement): void {
@@ -206,209 +125,77 @@ function removeElement(el: HTMLElement): void {
   }
 }
 
+type FrameEntry = { iframe: HTMLIFrameElement }
+type ScriptMessage = { webViewId: number; handler: string; body: unknown }
+type EvalResult = { evalId: number; value: unknown }
+
+// DOM access stays on the UI thread. The Wasm module receives a fresh
+// synchronous reference frame for each render, event and eval request.
+function createHost(options: IOSWebViewHostOptions) {
+  const { mount, onScriptMessage, onNavigation, onEvalResult } = options
+  const target = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined)
+  const doc = options.targetDocument ?? mount.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined)
+  const listener = (event: Event) => { call(wk.wk_dom_message, host, event) }
+  const host = {
+    ...documentHost,
+    frames: new Map<number, FrameEntry>(),
+    disposed: false,
+    available: () => typeof doc?.createElement === 'function',
+    nonce: generateNonce,
+    isNull: (record: Record<string, unknown>, key: string) => record[key] === null,
+    handlerSet: (names?: string[]) => new Set(names),
+    createFrame(id: number) {
+      const iframe = doc!.createElement('iframe')
+      iframe.setAttribute('data-webview-id', String(id))
+      iframe.className = 'ios-webview-frame'
+      Object.assign(iframe.style, {
+        position: 'absolute', border: '0', background: '#ffffff', boxSizing: 'border-box', zIndex: '2',
+      })
+      return iframe
+    },
+    mount(iframe: HTMLIFrameElement) {
+      if (typeof mount.appendChild === 'function') mount.appendChild(iframe)
+      else mount.append?.(iframe)
+    },
+    remove: removeElement,
+    setDocument(iframe: HTMLIFrameElement, html: string) {
+      iframe.removeAttribute?.('src')
+      iframe.srcdoc = html
+    },
+    setURL(iframe: HTMLIFrameElement, url: string) {
+      iframe.removeAttribute?.('srcdoc')
+      iframe.src = url
+    },
+    canPost: (win: Window) => typeof win.postMessage === 'function',
+    post: (win: Window, packet: unknown) => win.postMessage(packet, '*'),
+    scriptMessage: (d: ScriptMessage) => onScriptMessage?.(d.webViewId, d.handler, d.body),
+    evalResult: (d: EvalResult, error?: string) => onEvalResult?.(d.evalId, d.value, error),
+    unavailable: (evalId: number, error: string) => onEvalResult?.(evalId, undefined, error),
+    navigation: (id: number, event: WebViewNavigationEvent) => onNavigation?.(id, event),
+    unlisten: () => target?.removeEventListener?.('message', listener),
+  }
+  target?.addEventListener?.('message', listener)
+  return host
+}
+
 export class IOSWebViewHost {
-  private readonly mount: HTMLElement
-  private readonly onScriptMessage?: (webViewId: number, handlerName: string, body: unknown) => void
-  private readonly onNavigation?: (webViewId: number, event: WebViewNavigationEvent) => void
-  private readonly onEvalResult?: (evalId: number, value: unknown, error?: string) => void
-  private readonly targetWindow?: EventTarget
-  private readonly targetDocument?: Document
-  private readonly frames = new Map<number, FrameEntry>()
-  private readonly handleMessageBound: (event: Event) => void
-  private disposed = false
+  private readonly host: ReturnType<typeof createHost>
 
-  constructor(options: IOSWebViewHostOptions) {
-    this.mount = options.mount
-    this.onScriptMessage = options.onScriptMessage
-    this.onNavigation = options.onNavigation
-    this.onEvalResult = options.onEvalResult
-    this.targetWindow = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined)
-    this.targetDocument = options.targetDocument ?? options.mount.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined)
+  constructor(options: IOSWebViewHostOptions) { this.host = createHost(options) }
 
-    this.handleMessageBound = (event: Event) => {
-      this.handleMessage(event as MessageEvent)
-    }
-    this.targetWindow?.addEventListener?.('message', this.handleMessageBound)
-  }
-
-  get count(): number {
-    return this.frames.size
-  }
+  get count(): number { return this.host.frames.size }
 
   getIframe(webViewId: number): HTMLIFrameElement | undefined {
-    return this.frames.get(webViewId)?.iframe
-  }
-
-  private handleMessage(event: MessageEvent): void {
-    if (this.disposed) return
-    const data = event?.data as Record<string, unknown> | null | undefined
-    if (!data || typeof data !== 'object' || data.__webSimWebView !== true) return
-    if (typeof data.webViewId !== 'number' || typeof data.nonce !== 'string') return
-
-    const entry = this.frames.get(data.webViewId)
-    if (!entry) return
-
-    // Per-instance cryptographic nonce check prevents spoofing.
-    if (data.nonce !== entry.nonce) return
-
-    // Verify event.source matches the managed iframe when available.
-    const win = entry.iframe.contentWindow
-    if (win && event.source && event.source !== win) return
-
-    if (data.kind === 'scriptMessage') {
-      if (typeof data.handler !== 'string' || !data.handler) return
-      if (entry.handlers.size > 0 && !entry.handlers.has(data.handler)) return
-      this.onScriptMessage?.(entry.id, data.handler, data.body)
-      return
-    }
-
-    if (data.kind === 'evalResult') {
-      if (typeof data.evalId !== 'number') return
-      const err = typeof data.error === 'string' ? data.error : undefined
-      this.onEvalResult?.(data.evalId, data.value, err)
-      return
-    }
-
-    if (data.kind === 'navigation') {
-      const eventType = data.eventType
-      if (
-        eventType === 'start' ||
-        eventType === 'commit' ||
-        eventType === 'finish' ||
-        eventType === 'fail' ||
-        eventType === 'navigate' ||
-        eventType === 'title' ||
-        eventType === 'progress'
-      ) {
-        const navEvent: WebViewNavigationEvent = { type: eventType }
-        if (typeof data.url === 'string') navEvent.url = data.url
-        if (typeof data.title === 'string') navEvent.title = data.title
-        if (typeof data.message === 'string') navEvent.message = data.message
-        this.onNavigation?.(entry.id, navEvent)
-      }
-    }
+    return this.host.frames.get(webViewId)?.iframe
   }
 
   sync(nodes: readonly WebViewDescriptor[], display: WebViewDisplay): void {
-    if (this.disposed) return
-    const doc = this.targetDocument
-    if (!doc || typeof doc.createElement !== 'function') return
-
-    const seen = new Set<number>()
-    for (const node of nodes) {
-      if (!node || node.kind !== 'webview') continue
-      seen.add(node.id)
-      const contentKey = computeContentKey(node)
-      let entry = this.frames.get(node.id)
-
-      if (!entry) {
-        const iframe = doc.createElement('iframe')
-        iframe.setAttribute('sandbox', SANDBOX_ATTR)
-        iframe.setAttribute('referrerpolicy', 'no-referrer')
-        iframe.setAttribute('data-webview-id', String(node.id))
-        iframe.className = 'ios-webview-frame'
-        iframe.style.position = 'absolute'
-        iframe.style.border = '0'
-        iframe.style.background = '#ffffff'
-        iframe.style.boxSizing = 'border-box'
-        iframe.style.zIndex = '2'
-
-        entry = {
-          id: node.id,
-          iframe,
-          nonce: generateNonce(),
-          mode: node.html !== null ? 'srcdoc' : 'remote',
-          contentKey: '',
-          handlers: new Set(node.handlers ?? []),
-          lastPos: '',
-        }
-        this.frames.set(node.id, entry)
-        if (typeof this.mount.appendChild === 'function') {
-          this.mount.appendChild(iframe)
-        } else if (typeof this.mount.append === 'function') {
-          this.mount.append(iframe)
-        }
-      }
-
-      entry.handlers = new Set(node.handlers ?? [])
-
-      // Position via percentage coordinates over the logical display screen.
-      const left = formatPercent(node.bounds.x, display.width)
-      const top = formatPercent(node.bounds.y, display.height)
-      const width = formatPercent(node.bounds.width, display.width)
-      const height = formatPercent(node.bounds.height, display.height)
-      const posKey = `${left}|${top}|${width}|${height}`
-      if (entry.lastPos !== posKey) {
-        entry.iframe.style.left = left
-        entry.iframe.style.top = top
-        entry.iframe.style.width = width
-        entry.iframe.style.height = height
-        entry.lastPos = posKey
-      }
-
-      // Only reload when HTML/URL/scripts/handlers actually changed.
-      if (entry.contentKey !== contentKey) {
-        entry.iframe.setAttribute('sandbox', SANDBOX_ATTR)
-        if (node.html !== null) {
-          entry.mode = 'srcdoc'
-          if (typeof entry.iframe.removeAttribute === 'function') {
-            entry.iframe.removeAttribute('src')
-          }
-          entry.iframe.srcdoc = injectWebViewBridge(node.html, {
-            webViewId: node.id,
-            nonce: entry.nonce,
-            baseURL: node.baseURL,
-            userScripts: node.userScripts,
-            handlers: node.handlers,
-          })
-        } else {
-          entry.mode = 'remote'
-          if (typeof entry.iframe.removeAttribute === 'function') {
-            entry.iframe.removeAttribute('srcdoc')
-          }
-          entry.iframe.src = sanitizeRemoteUrl(node.url)
-        }
-        entry.contentKey = contentKey
-      }
-    }
-
-    // Remove iframes for unmounted or hidden WebViews.
-    for (const [id, entry] of this.frames.entries()) {
-      if (!seen.has(id)) {
-        removeElement(entry.iframe)
-        this.frames.delete(id)
-      }
-    }
+    call(wk.wk_sync, this.host, nodes, display)
   }
 
   evaluateJavaScript(webViewId: number, evalId: number, script: string): boolean {
-    if (this.disposed) return false
-    const entry = this.frames.get(webViewId)
-    const target = entry?.iframe.contentWindow
-    if (!entry || !target || typeof target.postMessage !== 'function') {
-      this.onEvalResult?.(evalId, undefined, 'WebView is not mounted or unavailable')
-      return false
-    }
-    target.postMessage(
-      {
-        __webSimWebViewEval: true,
-        webViewId,
-        nonce: entry.nonce,
-        evalId,
-        script,
-      },
-      '*',
-    )
-    return true
+    return call(wk.wk_dom_eval, this.host, webViewId, evalId, script)
   }
 
-  dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
-    this.targetWindow?.removeEventListener?.('message', this.handleMessageBound)
-    for (const entry of this.frames.values()) {
-      removeElement(entry.iframe)
-    }
-    this.frames.clear()
-  }
+  dispose(): void { call(wk.wk_dispose, this.host) }
 }

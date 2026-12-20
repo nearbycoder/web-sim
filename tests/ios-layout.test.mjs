@@ -309,6 +309,30 @@ test('warm list scrolling measures only visible labels and invalidates breaks on
   assert.ok(wide.range<changed.range)
 })
 
+test('a warm list rebinds pressed rows and actions after a cancelled paint',()=>{
+  const elements=Array.from({length:50},(_,i)=>({kind:'link',action:i+1,text:'Entry '+i}))
+  const scene={tree:[{collection:'list',elements}],colors:[]},layout=new Map()
+  function draw(scroll,pressed,row){
+    const f=canvas(phone,[],{scene,layout,scroll,pressed,row})
+    const fills=new Map()
+    f.paint.ctx.fillRect=(_x,y)=>fills.set(y,f.paint.ctx.fillStyle)
+    iosScene(f.args)
+    return {...f,color:name=>fills.get(f.hit(name).y)}
+  }
+  const first=draw(0,'Entry 5')
+  const idle=first.color('Entry 6'),held=first.color('Entry 5')
+  assert.ok(idle&&held&&idle!==held)
+  const step=first.hit('Entry 6').y-first.hit('Entry 5').y
+  assert.throws(()=>draw(step,'Entry 3',()=>{throw Error('cancelled')}),/cancelled/)
+  const next=draw(step,'Entry 6')
+  assert.equal(next.hit('Entry 6').y,first.hit('Entry 5').y)
+  assert.equal(next.color('Entry 5'),idle)
+  assert.equal(next.color('Entry 6'),held)
+  next.hit('Entry 6').perform()
+  assert.deepEqual(next.events,[7])
+  assert.deepEqual(first.events,[])
+})
+
 test('delayed children stay beside their parents and deeply nested view trees render without recursion',()=>{
   const tree=[{type:'Composer',elements:[{kind:'field',action:1,placement:'bottomBar',text:'Input'}]},
     {type:'Group',elements:[text('Parent')]},

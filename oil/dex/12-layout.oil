@@ -36,6 +36,12 @@ fn visit() -> unit needs { native } {
     while cell(CURRENT) != 0 {
         let view = cell(CURRENT);
         let parent = prop(view,PARENT);
+        if parent == cell(CONTENT) {
+            let p = overlay_params(view);
+            if p != 0 {
+                set(view,POLICY_W,prop(p,POLICY_W)); set(view,POLICY_H,prop(p,POLICY_H))
+            }
+        };
         check(cell(VIEWS) < 512,"Android view count exceeds the display limit",cell(VIEWS));
         set(view,SHOW,bit(prop(view,VISIBILITY) == 0 && (parent == 0 || prop(parent,SHOW) != 0)));
         // A hidden accessibility subtree still paints and accepts direct
@@ -158,6 +164,22 @@ private fn linear_child(child:u64,axis:u64,end:u64) -> unit needs { native } {
     set(child,sat_add(W,axis),size);
     save(POSITION,sat_add(sat_add(start,size),prop(child,sat_add(MARGIN_R,axis))))
 }
+// Gravity places the window within the physical display. Android
+// interprets x/y as signed offsets inward from the aligned edge.
+private fn place_window(view:u64,p:u64) -> unit needs { native } {
+    let gravity = prop(p,GRAVITY);
+    for axis in range(2) {
+        let frame = overlay_frame(view,p,axis);
+        let size = requested(view,axis,frame.length);
+        let room = sat_sub(frame.length,size);
+        let start = displacement(gravity,axis,room);
+        let delta = prop(p,if axis == 0 { PAD_L } else { PAD_R });
+        let value = if align(gravity,axis) == 5 { wrap_sub(start,delta) } else { wrap_add(start,delta) };
+        let offset = if negative(value & WORD) { 0 } else { min(room,value & WORD) };
+        set(view,sat_add(X,axis),sat_add(frame.start,offset));
+        set(view,sat_add(W,axis),size)
+    }
+}
 fn layout(view:u64) -> unit needs { native } {
     let linear = kind_of(view) == LINEAR;
     let axis = prop(view,VERTICAL);
@@ -178,9 +200,12 @@ fn layout(view:u64) -> unit needs { native } {
         if prop(child,VISIBILITY) != 8 {
             let own = prop(child,CHILD_GRAVITY);
             let align = if own == WORD { gravity } else { own };
-            if linear { linear_child(child,axis,sat_add(start,available)) }
-            else { place_axis(child,axis,start,available,align) };
-            place_axis(child,cross,origin(view,cross),space(view,cross),align);
+            let p = if view == cell(CONTENT) { overlay_params(child) } else { 0 };
+            if p != 0 { place_window(child,p) } else {
+                if linear { linear_child(child,axis,sat_add(start,available)) }
+                else { place_axis(child,axis,start,available,align) };
+                place_axis(child,cross,origin(view,cross),space(view,cross),align)
+            };
             if (prop(child,VIEW_FLAGS) & CUSTOM_LAYOUT) == 0 { let laid = view_flag(child,LAID_OUT,true); }
         };
         save(CURRENT,prop(child,NEXT))
@@ -219,15 +244,19 @@ private fn fill_color(view:u64) -> u64 needs { native } {
     let drawable = prop(view,BACKGROUND);
     if drawable == 0 { prop(view,FILL) } else { prop(drawable,FILL) }
 }
-private fn draw(view:u64,skip_fill:bool) -> unit needs { native } {
+private fn draw(view:u64,skip_fill:bool,front:bool) -> unit needs { native } {
     let area = scroll_paint_frame(view);
     if scroll_visible(area) {
         let w = prop(view,W);
         let h = prop(view,H);
+        // ORDER is back-to-front. Flush prior guest draws before applying
+        // each window's dim layer, then paint that window above the layer.
+        let params = overlay_params(view);
+        if params != 0 { dim_window(params) };
         let drawable = prop(view,BACKGROUND);
         let radius = prop(if drawable == 0 { view } else { drawable },RADIUS);
         let fill = !skip_fill && prop(view,HAS_FILL) != 0 && (prop(view,VIEW_FLAGS) & CUSTOM_DRAW) == 0;
-        let pressed = view == cell(PRESSED) || focus_highlight(view);
+        let pressed = view == cell(PRESSED) || front && focus_highlight(view);
         let label = text_type(kind_of(view)) && (prop(view,VIEW_FLAGS) & 1) == 0;
         let stock = fill || pressed || label;
         let box = if area.projected { ScrollFrame(0,0,0,0,w,h,true,true) } else { area };
@@ -242,7 +271,7 @@ private fn draw(view:u64,skip_fill:bool) -> unit needs { native } {
         if clipped { clip_widget(area,false) };
         if area.projected && stock { end_view_transform() };
         if (prop(view,VIEW_FLAGS) & VIEW_DRAWING) != 0 { draw_guest_view(view) };
-        if interactive(view) && (prop(view,VIEW_FLAGS) & 112) == 0 {
+        if front && interactive(view) && (prop(view,VIEW_FLAGS) & 112) == 0 {
             let description = prop(view,DESCRIPTION);
             let title = if description != 0 { description } else { prop(view,TITLE) };
             emit_control(view,span(title),area.left,area.top,sat_sub(area.right,area.left),
@@ -313,6 +342,9 @@ export fn render() -> u64 needs { native } {
             let skip = filled && opaque && prop(root,HAS_FILL) == 0 &&
                 prop(prop(content,PARENT),HAS_FILL) == 0 && cell(PRESSED) == 0 && cell(FOCUS) == 0;
             save(SCROLL_PAINT_PARENT,0);
+            // Paint each window, but only advertise controls a host
+            // activation can reach. next_draw advances the ORDER cursor.
+            let active = key_window();
             save(DRAW_SIZE,cell(VIEWS));
             save(DRAW_CURSOR,0);
             while cell(DRAW_CURSOR) < cell(DRAW_SIZE) || cell(DRAW_COUNT) != 0 {
@@ -323,7 +355,10 @@ export fn render() -> u64 needs { native } {
                     let hidden = view_flag(view,HIDE_CHILDREN,true);
                 } else {
                     if (prop(view,VIEW_FLAGS) & HIDE_CHILDREN) != 0 { let reset = view_flag(view,HIDE_CHILDREN,false); };
-                    if prop(view,SHOW) != 0 && prop(view,W) > 0 && prop(view,H) > 0 { draw(view,skip && view == content) }
+                    if prop(view,SHOW) != 0 && prop(view,W) > 0 && prop(view,H) > 0 {
+                        let index = sat_sub(cell(DRAW_CURSOR),1);
+                        draw(view,skip && view == content,index >= active.first && index < active.end)
+                    }
                 }
             };
             flush_canvas()

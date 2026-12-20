@@ -50,43 +50,75 @@ const LAYOUT_PARAMS:u64 = 44;
 const TAG:u64 = 45;
 const ARRAY_START:u64 = 46;
 const ARRAY_LENGTH:u64 = 47;
+const BYTE_ARRAY_LIMIT:u64 = 1048576;
 const MATCH_PARENT:u64 = 4294967295;
 const WRAP_CONTENT:u64 = 4294967294;
 
+// Arrays need only their payload location and length beyond the common
+// header. In compact groups these fit directly in the two remaining
+// low-band cells at +4 and +5. Translate only ARRAY_START / ARRAY_LENGTH.
+fn array_header(slot:u64) -> u64 {
+    if (slot & 1) != 0 { sat_sub(slot,ARRAY_START-4) } else { slot }
+}
 fn object_slot(ref:u64) -> u64 needs { native } {
     let n = ref & OBJECT_MASK;
-    let slot = if n < 4096 { OBJECTS + (n & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(n,4095),56)) };
+    let slot = object_index(n);
     if !(ref >= OBJECT && ref < STRING && n < cell(NOBJECTS) && cell(sat_add(slot,HANDLE)) == ref) { stop("Invalid DEX object reference",ref) };
     slot
 }
 fn prop(ref:u64,key:u64) -> u64 needs { native } {
     let n = ref & OBJECT_MASK;
-    let slot = if n < 4096 { OBJECTS + (n & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(n,4095),56)) };
+    let slot = object_index(n);
     if !(ref >= OBJECT && ref < STRING && n < cell(NOBJECTS) && cell(sat_add(slot,HANDLE)) == ref) { stop("Invalid DEX object reference",ref) };
-    cell(sat_add(slot,key))
+    if (slot & 1) != 0 && key >= 4 && key < LIVE {
+        if cell(slot) == ARRAY {
+            if key == ARRAY_START || key == ARRAY_LENGTH { get(array_header(slot),key) } else { 0 }
+        } else {
+            let extra = get(slot,4);
+            if extra == 0 { 0 } else { get(extra,key) }
+        }
+    } else { cell(sat_add(slot,key)) }
 }
 fn set(ref:u64,key:u64,value:u64) -> unit needs { native } {
     let n = ref & OBJECT_MASK;
-    let slot = if n < 4096 { OBJECTS + (n & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(n,4095),56)) };
+    let slot = object_index(n);
     if !(ref >= OBJECT && ref < STRING && n < cell(NOBJECTS) && cell(sat_add(slot,HANDLE)) == ref) { stop("Invalid DEX object reference",ref) };
-    let stored = put_cell(sat_add(slot,key),value);
+    if (slot & 1) != 0 && key >= 4 && key < LIVE {
+        if cell(slot) == ARRAY {
+            check(key == ARRAY_START || key == ARRAY_LENGTH,"Invalid DEX array property",key);
+            put(array_header(slot),key,value)
+        } else {
+            if get(slot,4) == 0 {
+                // Bias the extension so the same key offsets work when marking.
+                let extra = sat_sub(reserve(EXTENT),4);
+                for i in range(EXTENT) { put(extra,i+4,0) };
+                put(slot,4,extra)
+            };
+            put(get(slot,4),key,value)
+        }
+    } else { let stored = put_cell(sat_add(slot,key),value); }
 }
 fn new_object(kind:u64,t:u64) -> u64 needs { native } {
-    let free = cell(FREE_OBJECTS);
+    let grouped = cell(NOBJECTS) >= 4096 && grouped_heap();
+    let small = grouped && (kind == ARRAY || kind == JAVA_OBJECT && t != WORD && definition(t) != 0 ||
+        numeric(kind) || kind == BOOLEAN || kind == CHARACTER || kind >= ATOMIC_REF && kind <= ATOMIC_BOOL || kind == ATOMIC_LONG);
+    let pool = if small { FREE_PLAIN } else { FREE_OBJECTS };
+    if grouped && cell(pool) == 0 { add_slots(pool,small) };
+    let free = cell(pool);
     let n = if free != 0 { sat_sub(free,1) } else { cell(NOBJECTS) };
-    check(n < OBJECT_LIMIT && (n < 4096 ||
-        object_index(n) >= cell(OBJECT_FLOOR)),"DEX object limit exceeded",n);
+    let slot = object_index(n);
+    check(n < OBJECT_LIMIT && (n < 4096 || slot >= cell(OBJECT_FLOOR)),"DEX object limit exceeded",n);
     charge(56);
     if free != 0 {
-        save(FREE_OBJECTS,get(object_index(n),FREE_LINK));
-        put(object_index(n),INSTANCE_FIELDS,0)
+        save(pool,get(slot,FREE_LINK));
+        put(slot,INSTANCE_FIELDS,0)
     }
     else { bump(NOBJECTS,1) };
     bump(NEW_OBJECTS,1);
     let ref = sat_add(OBJECT,sat_add(wrap_mul(cell(EPOCH),OBJECT_LIMIT),n));
-    put(object_index(n),HANDLE,ref);
-    set(ref,KIND,kind);
-    set(ref,TYPE,t);
+    put(slot,HANDLE,ref);
+    put(slot,KIND,kind);
+    put(slot,TYPE,t);
     ref
 }
 fn kind_of(ref:u64) -> u64 needs { native } {
@@ -122,13 +154,16 @@ fn assignable(ref:u64,t:u64) -> bool needs { native } {
                 if definition(t) == 0 && platform(t) != ARRAY {
                     let k = cell(sat_add(slot,KIND));
                     if k == PARAMS && platform(t) == PARAMS { params_assignable(ref,t) } else {
+                    if k == SET && prop(ref,ENUM_ELEMENT) != 0 && platform(t) == SET {
+                        matches(descriptor(t),"Ljava/util/Set;") || matches(descriptor(t),"Ljava/util/AbstractSet;")
+                    } else {
                     if k == IDENTITY_MAP && platform(t) == MAP {
                         // MAP also covers HashMap and concurrent implementations.
                         matches(descriptor(t),"Ljava/util/Map;") || matches(descriptor(t),"Ljava/util/AbstractMap;")
                     } else {
                     if throwable(k) && throwable(platform(t)) { exception_parent(k,t) }
                     else { framework_is(k,platform(t)) }
-                    }}
+                    }}}
                 } else { false }}
             }
         }}
@@ -256,15 +291,21 @@ fn instance_set(ref:u64,id:u64,value:u64) -> unit needs { native } {
     };
     put(block,sat_add(off,1),value)
 }
+// ARRAY_START stays a cell index for the collector. Only [B payloads
+// are packed. Public lengths, offsets and Java indices stay in elements.
+fn byte_cells(n:u64) -> u64 { sat_add(n,7)/8 }
 fn array_create(t:u64,n:u64) -> u64 needs { native } {
-    check(type_letter(t) == 91 && n <= 32768,"Invalid or oversized DEX array",n);
+    check(type_letter(t) == 91,"Invalid or oversized DEX array",n);
     let name = descriptor(t);
     check(length(name) >= 2,"Unsupported DEX array type",t);
     let kind = storage_kind(unit_at(address(name),1));
     check(kind == 2 || length(name) == 2,"Invalid primitive DEX array descriptor",t);
+    let bytes = type_second_letter(t) == 66;
+    check(n <= (if bytes { BYTE_ARRAY_LIMIT } else { 32768 }),"Invalid or oversized DEX array",n);
     let ref = new_object(ARRAY,t);
-    let start = reserve(n);
-    for i in range(n) { put(start,i,0) };
+    let cells = if bytes { byte_cells(n) } else { n };
+    let start = reserve(cells);
+    for i in range(cells) { put(start,i,0) };
     set(ref,ARRAY_START,start);
     set(ref,ARRAY_LENGTH,n);
     ref
@@ -273,32 +314,53 @@ fn array_size(ref:u64) -> u64 needs { native } {
     check(kind_of(ref) == ARRAY,"Expected a DEX array",ref);
     prop(ref,ARRAY_LENGTH)
 }
+fn array_byte_address(ref:u64,offset:u64,n:u64) -> u64 needs { native } {
+    check(array_element(ref) == 66 && sat_add(offset,n) <= array_size(ref),"Invalid stream byte range",n);
+    sat_add(wrap_mul(prop(ref,ARRAY_START),8),offset)
+}
+// Direct cell addresses are valid for ordinary arrays only. Check this
+// even when the caller expects a particular framework method signature.
 fn array_entry(ref:u64,i:u64) -> u64 needs { native } {
     check(i < array_size(ref),"DEX array index out of bounds",i);
+    // Collection transfers can borrow an untyped range of object handles.
+    let t = type_of(ref);
+    check(t == WORD || type_second_letter(t) != 66,"Expected an unpacked DEX array",ref);
     sat_add(prop(ref,ARRAY_START),i)
 }
+fn array_value(ref:u64,i:u64) -> u64 needs { native } {
+    check(i < array_size(ref),"DEX array index out of bounds",i);
+    let base = prop(ref,ARRAY_START);
+    if type_second_letter(type_of(ref)) == 66 {
+        extend(packed_get(sat_add(wrap_mul(base,8),i)),128)
+    } else { get(base,i) }
+}
 fn array_set_value(ref:u64,i:u64,value:u64) -> unit needs { native } {
-    let at = array_entry(ref,i);
+    check(i < array_size(ref),"DEX array index out of bounds",i);
+    let base = prop(ref,ARRAY_START);
+    let at = sat_add(base,i);
     let c = type_second_letter(type_of(ref));
     if c == 68 || c == 74 { save(at,value) } else {
     if c == 76 || c == 91 {
         if value != 0 {
             let component = component_type(type_of(ref));
             if component == WORD {
-                // D8 may reference TrustManager[] and X509TrustManager
-                // without a type ID for TrustManager itself. Only the
-                // backend's own manager has a known type in that case.
-                check(value == cell(DEFAULT_TRUST) &&
-                    matches(descriptor(type_of(ref)),"[Ljavax/net/ssl/TrustManager;"),
+                // D8 may omit a framework interface's standalone ID.
+                // Demand a concrete implementation proven by the VM.
+                let array = descriptor(type_of(ref));
+                check(value == cell(DEFAULT_TRUST) && matches(array,"[Ljavax/net/ssl/TrustManager;") ||
+                    matches(array,"[Ljava/nio/file/CopyOption;") && standard_copy_option(value),
                     "Unresolved DEX array component type",type_of(ref))
             } else { check(assignable(value,component),"Incompatible Java array element",component) }
         };
         save(at,value)
     } else {
         let v = word(value);
-        save(at,if c == 66 { extend(v & 255,128) } else {
-            if c == 83 { extend(v & 65535,32768) } else {
-            if c == 67 { v & 65535 } else { if c == 90 { v & 1 } else { v } } } })
+        if c == 66 {
+            let stored = packed_set(sat_add(wrap_mul(base,8),i),v & 255);
+        } else {
+            save(at,if c == 83 { extend(v & 65535,32768) } else {
+                if c == 67 { v & 65535 } else { if c == 90 { v & 1 } else { v } } })
+        }
     }
     }
 }

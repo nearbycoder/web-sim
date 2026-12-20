@@ -70,8 +70,8 @@ export class Codable extends Collections {
   decode(value,meta,witness,out,snake=false) {
     const type = this.typeAt(meta)
     const identity = type?.typeref ?? type
-    let kind = 0
-    if (identity) {
+    let kind = type?.codingKind ?? 0
+    if (!kind && identity) {
       if (identity.decodingKind !== undefined) kind = identity.decodingKind
       else kind = identity.decodingKind = swift.decoding_kind(type.name ?? '', identity.key ?? '')
     }

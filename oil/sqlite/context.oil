@@ -1,0 +1,119 @@
+record Field(source:u64, row:u64, index:u64);
+
+// A source describes the schema once. Each row context supplies a tuple of
+// row references in that same order. The outer link is for correlated queries.
+fn joined_context(sources:u64, tuple:u64, outer:u64) -> u64 needs {native} {
+    let ctx = object();
+    put(ctx, "sources", sources);
+    put(ctx, "tuple", tuple);
+    put(ctx, "outerCtx", outer);
+    ctx
+}
+
+fn table_source(table:u64, alias:u64) -> u64 needs {native} {
+    let source = object();
+    put(source, "alias", alias);
+    put(source, "lowerAlias", lower(alias));
+    put(source, "colIndex", prop(table, "colIndex"));
+    put(source, "definitions", prop(table, "columns"));
+    put(source, "rows", prop(table, "rows"));
+    source
+}
+
+fn write_source(table:u64, alias:u64) -> u64 needs {native} {
+    let source = table_source(table, alias);
+    put(source, "tableLower", prop(table, "lower"));
+    source
+}
+
+fn single_row(table:u64, alias:u64, row:u64) -> u64 needs {native} {
+    joined_context(single(write_source(table, alias)), single(row), 0)
+}
+
+fn upsert_context(table:u64, alias:u64, existing:u64, excluded:u64) -> u64 needs {native} {
+    let ctx = single_row(table, alias, existing);
+    let source = table_source(table, text("excluded"));
+    put_bool(source, "qualifiedOnly", true);
+    append(prop(ctx, "sources"), source);
+    append(prop(ctx, "tuple"), excluded);
+    ctx
+}
+
+fn rowid_name(name:u64) -> bool needs {native} {
+    is_text(name, "rowid") || is_text(name, "oid") || is_text(name, "_rowid_")
+}
+
+private fn in_scope(ctx:u64, table:u64, name:u64) -> Field needs {native} {
+    let sources = prop(ctx, "sources");
+    let tuple = prop(ctx, "tuple");
+    let rowid = rowid_name(name);
+    // A real column named rowid takes precedence over an unqualified
+    // implicit alias, even if it appears later in the join.
+    fold i in range(size(sources)) with found = Field(0, 0, 0) {
+        if found.index != 0 || (found.source != 0 && table != 0) { found } else {
+            let source = item(sources, i);
+            let visible = if table == 0 { !truth(prop(source, "qualifiedOnly")) } else {
+                same(prop(source, "lowerAlias"), table) || same(prop(source, "tableLower"), table)
+            };
+            if !visible { found } else {
+                let index = map_get(prop(source, "colIndex"), name);
+                if index == 0 && (!rowid || found.source != 0) { found } else {
+                    let row = if tuple == 0 { prop(source, "row") } else { item(tuple, i) };
+                    Field(source, row, index)
+                }
+            }
+        }
+    }
+}
+
+fn resolve_field(ctx:u64, expr:u64) -> Field needs {native} {
+    let alias = prop(expr, "table");
+    let table = if truth(alias) { lower(alias) } else { 0 };
+    let name = lower(prop(expr, "name"));
+    let field = in_scope(ctx, table, name);
+    let outer = prop(ctx, "outerCtx");
+    if field.source != 0 || outer == 0 { field } else {
+        let cursor = object();
+        put(cursor, "scope", outer);
+        while true {
+            let parent = prop(cursor, "scope");
+            let next = in_scope(parent, table, name);
+            if next.source != 0 {
+                put(cursor, "source", next.source);
+                put(cursor, "row", next.row);
+                put(cursor, "index", next.index);
+                break
+            };
+            let more = prop(parent, "outerCtx");
+            if more == 0 { break };
+            put(cursor, "scope", more)
+        };
+        Field(prop(cursor, "source"), prop(cursor, "row"), prop(cursor, "index"))
+    }
+}
+
+fn column_definition(ctx:u64, term:u64) -> u64 needs {native} {
+    let field = resolve_field(ctx, term);
+    if field.source == 0 { 0 } else {
+    if field.index == 0 {
+        let def = object();
+        put(def, "affinity", text("INTEGER"));
+        def
+    } else {
+        let defs = prop(field.source, "definitions");
+        if defs == 0 { 0 } else { by_key(defs, field.index) }
+    }}
+}
+
+fn column_value(ctx:u64, expr:u64) -> u64 needs {native} {
+    let field = resolve_field(ctx, expr);
+    if field.source == 0 {
+        let name = prop(expr, "name");
+        let table = prop(expr, "table");
+        if !truth(table) && is_text(prop(expr, "quoted"), "\"") { name } else {
+            sql_error("no such column: ", if truth(table) { format2("%1.%2", table, name) } else { name });
+            0
+        }
+    } else {
+    if field.index == 0 { prop(field.row, "_rowid") } else { by_key(prop(field.row, "vals"), field.index) }}
+}

@@ -924,3 +924,285 @@ test('SpriteKit centered anchorPoint, AspectFit projection, interactive child to
   g.msg(spriteKitMessage, b2, 'velocity')
   assert.ok(g.double(0) > 40, `expected b2 bounced right, vx=${g.double(0)}`)
 })
+
+function motionScene(g = createMockGuest()) {
+  const sk = (obj, sel, d = [], x = []) => g.msg(spriteKitMessage, obj, sel, { d, x })
+  const view = sk(g.cls('SKView'), 'alloc')
+  const scene = sk(g.cls('SKScene'), 'sceneWithSize:', [320, 240])
+  sk(view, 'presentScene:', [], [scene])
+  const world = sk(scene, 'physicsWorld')
+  sk(world, 'setGravity:', [0, 0])
+  function addBody(x, y, shape = 'circle', parent = scene) {
+    const node = sk(g.cls('SKNode'), 'node')
+    sk(node, 'setPosition:', [x, y])
+    const body = shape === 'circle'
+      ? sk(g.cls('SKPhysicsBody'), 'bodyWithCircleOfRadius:', [5])
+      : sk(g.cls('SKPhysicsBody'), 'bodyWithRectangleOfSize:', [10, 10])
+    sk(body, 'setLinearDamping:', [0])
+    sk(node, 'setPhysicsBody:', [], [body])
+    sk(parent, 'addChild:', [], [node])
+    return { node, body, record: g.objects.get(node), value: g.objects.get(body).value }
+  }
+  return { g, sk, view, scene, world, addBody }
+}
+
+test('filtered SpriteKit steps snapshot the selected views and preserve node identity after renaming', () => {
+  const { g, sk, view, scene } = motionScene()
+  const second = motionScene(g)
+  const initialViews = g._skViews
+  const selected = new Set([view])
+  g.defineMethod(g.cls('SKScene'), 'update:', () => { selected.add(second.view) })
+  assert.equal(stepSpriteKit(g, 0.25, selected), 1)
+  assert.equal(stepSpriteKit(g, 0.1, [second.view]), 1)
+  assert.equal(stepSpriteKit(g, 0.01, []), 0)
+  assert.equal(g._skViews, initialViews)
+  assert.deepEqual([...g._skViews], [view, second.view])
+  assert.equal(g.objects.get(scene).currentTime, 0.25)
+  assert.equal(g.objects.get(second.scene).currentTime, 0.1)
+  assert.equal(stepSpriteKit(g, 0.5), 2)
+
+  const sprite = sk(g.cls('SKSpriteNode'), 'spriteNodeWithColor:size:', [7, 8], [g.uiColor('#abcdef')])
+  sk(scene, 'addChild:', [], [sprite])
+  for (const name of ['SKAction', 'actor']) {
+    sk(sprite, 'setName:', [], [g.nsString(name)])
+    sk(sprite, 'size')
+    assert.deepEqual([g.double(0), g.double(1)], [7, 8])
+    assert.equal(sk(scene, 'childNodeWithName:', [], [g.nsString(name)]), sprite)
+  }
+})
+
+test('timed action factories select both axes, shortest arcs and easing, with no cross-node state', () => {
+  const { g, sk, scene } = motionScene()
+  const turns = 1e100 % (2 * Math.PI)
+  const cases = [
+    ['moveTo:duration:', [8, 16, 1], 'position', { x: 2, y: 4 }],
+    ['moveToX:duration:', [8, 1], 'position', { x: 2, y: 0 }],
+    ['moveToY:duration:', [8, 1], 'position', { x: 0, y: 2 }],
+    ['moveBy:duration:', [12, -4, 1], 'position', { x: 3, y: -1 }],
+    ['scaleXTo:y:duration:', [5, -3, 1], 'yScale', 0],
+    ['scaleXTo:duration:', [5, 1], 'xScale', 2],
+    ['scaleYTo:duration:', [5, 1], 'yScale', 2],
+    ['scaleBy:duration:', [5, 1], 'yScale', 2],
+    ['scaleXBy:y:duration:', [3, 5, 1], 'xScale', 1.5],
+    ['rotateToAngle:duration:', [1.5 * Math.PI, 1], 'zRotation', 0.375 * Math.PI],
+    ['rotateToAngle:duration:shortestUnitArc:', [1.5 * Math.PI, 1], 'zRotation', -Math.PI / 8],
+    ['rotateToAngle:duration:shortestUnitArc:', [1e100, 1], 'zRotation', (turns > Math.PI ? turns - 2 * Math.PI : turns) / 4],
+    ['fadeOutWithDuration:', [1], 'alpha', 0.75],
+    ['fadeAlphaBy:duration:', [-1.5, 1], 'alpha', 0.625],
+  ]
+  const nodes = cases.map(([selector, args]) => {
+    const node = sk(g.cls('SKNode'), 'node')
+    sk(scene, 'addChild:', [], [node])
+    const action = sk(g.cls('SKAction'), selector, args, [1])
+    sk(action, 'setTimingMode:', [], [1])
+    sk(node, 'runAction:', [], [action])
+    return g.objects.get(node)
+  })
+  stepSpriteKit(g, 0.5)
+  for (const [i, [selector, , key, expected]] of cases.entries()) assert.deepEqual(nodes[i][key], expected, selector)
+})
+
+test('sequences consume speed-adjusted leftovers and capture starts after guest callbacks', () => {
+  const { g, sk, scene } = motionScene()
+  const action = g.cls('SKAction')
+  const node = sk(g.cls('SKNode'), 'node')
+  sk(scene, 'addChild:', [], [node])
+  const wait = sk(action, 'waitForDuration:withRange:', [0.5, 0.1])
+  sk(wait, 'setSpeed:', [2])
+  const move = sk(action, 'moveToX:duration:', [12, 1])
+  sk(move, 'setTimingMode:', [], [2])
+  const callback = g.makeBlock(() => {
+    sk(node, 'setPosition:', [4, 5])
+    // Force another motion call before the next child captures its start.
+    sk(action, 'fadeOutWithDuration:', [1])
+  })
+  const run = sk(action, 'runBlock:', [], [callback])
+  const sequence = sk(action, 'sequence:', [], [g.nsArray([wait, run, move])])
+  sk(node, 'runAction:', [], [sequence])
+  stepSpriteKit(g, 0.75)
+  assert.deepEqual(g.objects.get(node).position, { x: 10, y: 5 })
+  stepSpriteKit(g, 0.5)
+  assert.deepEqual(g.objects.get(node).position, { x: 12, y: 5 })
+  assert.equal(sk(node, 'hasActions'), 0)
+})
+
+test('collision impulses include friction and use the live parent transform for later pairs', () => {
+  const { g, sk, world, addBody } = motionScene()
+  const a = addBody(0, 0)
+  const b = addBody(9, 0.5, 'box')
+  const child = addBody(-10, 0, 'circle', a.node)
+  const sensor = addBody(-20.5, 0.5)
+  sk(a.body, 'setMass:', [2])
+  sk(a.body, 'setVelocity:', [4, 2])
+  sk(a.body, 'setRestitution:', [0.5])
+  sk(a.body, 'setFriction:', [0.25])
+  sk(b.body, 'setFriction:', [0.25])
+  sk(b.body, 'setDynamic:', [], [0])
+  for (const { body } of [child, sensor]) {
+    sk(body, 'setDynamic:', [], [0])
+    sk(body, 'setCollisionBitMask:', [], [0])
+  }
+  sk(child.body, 'setCategoryBitMask:', [], [0x80000000])
+  sk(sensor.body, 'setContactTestBitMask:', [], [0x80000000])
+  sk(a.body, 'setContactTestBitMask:', [], [1])
+  const contacts = []
+  const listener = g.object('Listener', {})
+  g.defineMethod(g.cls('Listener'), 'didBeginContact:', regs => {
+    contacts.push(g.objects.get(regs[2]).value)
+  })
+  sk(world, 'setContactDelegate:', [], [listener])
+  stepSpriteKit(g, 0.25)
+  assert.deepEqual(a.record.position, { x: -1, y: 0.5 })
+  assert.deepEqual(a.value.velocity, { dx: -2, dy: 0.5 })
+  assert.deepEqual(contacts[0], {
+    bodyA: a.body, bodyB: b.body, contactPoint: { x: 4, y: 0.5 },
+    contactNormal: { dx: 1, dy: 0 }, collisionImpulse: 12,
+  })
+  assert.deepEqual(contacts.map(c => [c.bodyA, c.bodyB]), [[a.body, b.body], [child.body, sensor.body]])
+})
+
+test('edge loops, angular damping and pinned bodies clear only consumed forces', () => {
+  const { g, sk, scene, addBody } = motionScene()
+  const loop = sk(g.cls('SKPhysicsBody'), 'bodyWithEdgeLoopFromRect:', [0, 0, 100, 80])
+  sk(loop, 'setRestitution:', [0.5])
+  sk(scene, 'setPhysicsBody:', [], [loop])
+  const ball = addBody(94, 6)
+  sk(ball.body, 'setVelocity:', [8, -12])
+  sk(ball.body, 'setAngularDamping:', [0.5])
+  sk(ball.body, 'applyTorque:', [8])
+  const pinned = addBody(50, 20)
+  sk(pinned.body, 'setPinned:', [], [1])
+  sk(pinned.body, 'applyForce:', [20, 40])
+  sk(pinned.body, 'applyTorque:', [4])
+  stepSpriteKit(g, 0.5)
+  assert.deepEqual(ball.record.position, { x: 95, y: 5 })
+  assert.deepEqual(ball.value.velocity, { dx: -4, dy: 6 })
+  assert.equal(ball.record.zRotation, 1.5)
+  assert.equal(ball.value.angularVelocity, 3)
+  assert.equal(ball.value.torque, 0)
+  assert.deepEqual(pinned.record.position, { x: 50, y: 20 })
+  assert.deepEqual(pinned.value.force, { dx: 0, dy: 0 })
+  assert.equal(pinned.value.torque, 0)
+})
+
+test('dense contacts resume without losing pairs and deliver begin/end callbacks just once', () => {
+  const { g, sk, world, addBody } = motionScene()
+  const listener = g.object('Listener', {})
+  const events = []
+  for (const selector of ['didBeginContact:', 'didEndContact:']) {
+    g.defineMethod(g.cls('Listener'), selector, regs => {
+      const c = g.objects.get(regs[2]).value
+      events.push([selector, c.bodyA, c.bodyB])
+    })
+  }
+  sk(world, 'setContactDelegate:', [], [listener])
+  const ids = Array.from({ length: 34 }, () => {
+    const { body } = addBody(0, 0)
+    sk(body, 'setDynamic:', [], [0])
+    sk(body, 'setContactTestBitMask:', [], [1])
+    return body
+  })
+  const pairs = ids.flatMap((a, i) => ids.slice(i + 1).map(b => [a, b]))
+  stepSpriteKit(g, 1 / 60)
+  stepSpriteKit(g, 1 / 60)
+  for (const id of ids) sk(id, 'setContactTestBitMask:', [], [0])
+  stepSpriteKit(g, 1 / 60)
+  assert.deepEqual(events, ['didBeginContact:', 'didEndContact:'].flatMap(sel => pairs.map(pair => [sel, ...pair])))
+})
+
+test('a begin callback can reenter the solver before the same frame delivers ended contacts', () => {
+  const { g, sk, world, addBody } = motionScene()
+  const [a, b, c] = [0, 2, 24].map(x => addBody(x, 0))
+  for (const { body } of [a, b, c]) {
+    sk(body, 'setDynamic:', [], [0])
+    sk(body, 'setContactTestBitMask:', [], [1])
+  }
+  const events = []
+  for (const selector of ['didBeginContact:', 'didEndContact:']) {
+    g.defineMethod(g.cls('Listener'), selector, regs => {
+      const { bodyA, bodyB } = g.objects.get(regs[2]).value
+      events.push([selector, bodyA, bodyB])
+      if (events.length === 2) stepSpriteKit(g, 1 / 60)
+    })
+  }
+  sk(world, 'setContactDelegate:', [], [g.object('Listener', {})])
+  stepSpriteKit(g, 1 / 60)
+  sk(a.node, 'setPosition:', [23, 0])
+  stepSpriteKit(g, 1 / 60)
+  assert.deepEqual(events, [
+    ['didBeginContact:', a.body, b.body],
+    ['didBeginContact:', a.body, c.body],
+    ['didEndContact:', a.body, b.body],
+  ])
+})
+
+test('body batches preserve cross-boundary collision order without double stepping', () => {
+  const { g, sk, addBody } = motionScene()
+  const first = addBody(0, 0)
+  for (let i = 1; i <= 511; i++) addBody(50 * i, 0)
+  const last = addBody(9, 0)
+  sk(first.body, 'setRestitution:', [1])
+  sk(first.body, 'setVelocity:', [4, 0])
+  stepSpriteKit(g, 0.25)
+  assert.equal(first.record.position.x, 0)
+  assert.equal(last.record.position.x, 10)
+  assert.equal(first.value.velocity.dx, 0)
+  assert.equal(last.value.velocity.dx, 4)
+})
+
+test('timed repeats carry unused time into the next action and bound zero-duration loops', () => {
+  const { g, sk, scene } = motionScene()
+  const action = g.cls('SKAction')
+  const node = sk(g.cls('SKNode'), 'node')
+  sk(scene, 'addChild:', [], [node])
+  const hop = sk(action, 'moveByX:y:duration:', [3, 1, 0.25])
+  sk(hop, 'setSpeed:', [2])
+  const triple = sk(action, 'repeatAction:count:', [], [hop, 3])
+  sk(triple, 'setSpeed:', [0.5])
+  const scale = sk(action, 'scaleTo:duration:', [3, 0.5])
+  const sequence = sk(action, 'sequence:', [], [g.nsArray([triple, scale])])
+  sk(node, 'runAction:', [], [sequence])
+  stepSpriteKit(g, 1)
+  const rec = g.objects.get(node)
+  assert.deepEqual(rec.position, { x: 9, y: 3 })
+  assert.equal(rec.xScale, 2)
+  stepSpriteKit(g, 0.25)
+  assert.equal(rec.yScale, 3)
+  assert.equal(sk(node, 'hasActions'), 0)
+
+  const jump = sk(action, 'moveBy:duration:', [1, 0, 0])
+  const many = sk(action, 'repeatAction:count:', [], [jump, 1025])
+  const forever = sk(action, 'repeatActionForever:', [], [jump])
+  sk(node, 'runAction:', [], [many])
+  sk(node, 'runAction:', [], [forever])
+  stepSpriteKit(g, 0.5)
+  assert.equal(rec.position.x, 9 + 1024 + 1)
+  stepSpriteKit(g, 0.5)
+  assert.equal(rec.position.x, 9 + 1025 + 2)
+  assert.equal(rec.actions.length, 1)
+})
+
+test('a display-link callback can change cadence and invalidate during the next frame', () => {
+  const g = createMockGuest()
+  g._mediaTimeSec = 0
+  const send = (obj, selector, args) => g.msg(animationMessage, obj, selector, args)
+  const target = g.object('Target', {})
+  const times = []
+  const { sel } = g.defineMethod(g.cls('Target'), 'tick:', regs => {
+    const link = regs[2]
+    send(link, 'targetTimestamp')
+    times.push(g.double(0))
+    if (times.length === 1) send(link, 'setPreferredFrameRateRange:', { s: [10, 300, 300] })
+    else send(link, 'invalidate')
+  })
+  const link = send(g.cls('CADisplayLink'), 'displayLinkWithTarget:selector:', { x: [target, sel] })
+  send(link, 'setFrameInterval:', { x: [3] })
+  send(link, 'addToRunLoop:forMode:', { x: [1, 0] })
+  assert.equal(stepDisplayLinks(g, 0), 1)
+  assert.equal(g.waiters[0].fps, 240)
+  assert.equal(stepDisplayLinks(g, 1 / 480), 0)
+  assert.equal(stepDisplayLinks(g, 1 / 240), 1)
+  assert.deepEqual(times, [1 / 20, 1 / 120])
+  assert.equal(g.waiters.length, 0)
+  assert.equal(g._displayLinks.size, 0)
+})

@@ -1,0 +1,219 @@
+// Per-image class IDs, never Java object handles.
+const OKHTTP_CONNECT:u64 = 151996;
+const OKHTTP_BRIDGE:u64 = 151997;
+const OKHTTP_CALL:u64 = 151998;
+const OKHTTP_REPLY:u64 = 820;
+fn bind_okhttp() -> unit needs { native } {
+    save(OKHTTP_CONNECT,type_named(text("Lokhttp3/internal/connection/ConnectInterceptor;")));
+    save(OKHTTP_BRIDGE,type_named(text("Lokhttp3/internal/http/BridgeInterceptor;")));
+    save(OKHTTP_CALL,type_named(text("Lokhttp3/internal/connection/RealCall;")))
+}
+
+// The gateway owns host, connection and transfer controls. OkHttp's
+// BridgeInterceptor adds three of them itself. Verify the application
+// request first so explicit controls are never mistaken for those defaults.
+private fn ok_headers(request:u64) -> u64 needs { native } {
+    let headers = ok_field(request,"headers","Lokhttp3/Headers;");
+    check(ok_exact(headers,"Lokhttp3/Headers;"),"Invalid OkHttp headers",0);
+    let items = ok_field(headers,"namesAndValues","[Ljava/lang/String;");
+    check((array_size(items) & 1) == 0,"Invalid OkHttp header pairs",0);
+    items
+}
+private fn ok_copy_headers(ref:u64,source:u64,request:u64,url:u64) -> unit needs { native } {
+    let original = ok_headers(source);
+    check(array_size(original) <= 64,"Android HTTPS header count exceeded",0);
+    for i in range(array_size(original)/2) {
+        let name = header_key(cell(array_entry(original,wrap_mul(i,2))));
+        check(!matches(name,"host") && !matches(name,"connection") && !matches(name,"accept-encoding"),
+            "Unsupported Android HTTPS request header",0)
+    };
+    let fields = ok_headers(request);
+    check(array_size(fields) <= 70,"Android HTTPS header count exceeded",0);
+    let mask = fold i in range(array_size(fields)/2) with seen = 0 {
+        let pos = wrap_mul(i,2);
+        let name = header_key(cell(array_entry(fields,pos)));
+        let value = cell(array_entry(fields,sat_add(pos,1)));
+        if matches(name,"host") {
+            let end = sat_add(8,length(value));
+            check((seen & 1) == 0 && length(value) != 0 && end < length(url) &&
+                region(url,8,value) && unit_at(address(url),end) == 47,"Unsupported OkHttp Host",0);
+            seen | 1
+        } else {
+        if matches(name,"connection") {
+            check((seen & 2) == 0 && matches(value,"Keep-Alive"),"Unsupported OkHttp Connection",0);
+            seen | 2
+        } else {
+        if matches(name,"accept-encoding") {
+            check((seen & 4) == 0 && matches(value,"gzip"),"Unsupported OkHttp content coding",0);
+            seen | 4
+        } else {
+            let added = request_property(ref,true,name,value);
+            seen
+        }}}
+    };
+    check((mask & 3) == 3,"Missing OkHttp bridge headers",0)
+}
+private fn ok_url(source:u64,request:u64) -> u64 needs { native } {
+    check(ok_exact(source,"Lokhttp3/Request;") && type_of(request) == type_of(source) &&
+        matches(ok_field(source,"method","Ljava/lang/String;"),"GET") &&
+        matches(ok_field(request,"method","Ljava/lang/String;"),"GET") &&
+        ok_field(source,"body","Lokhttp3/RequestBody;") == 0 && ok_field(request,"body","Lokhttp3/RequestBody;") == 0,
+        "Only ordinary OkHttp GET requests are supported",0);
+    let url = ok_field(request,"url","Lokhttp3/HttpUrl;");
+    check(url == ok_field(source,"url","Lokhttp3/HttpUrl;") && ok_exact(url,"Lokhttp3/HttpUrl;"),
+        "Unsupported OkHttp request URL override",0);
+    let spec = ok_field(url,"url","Ljava/lang/String;");
+    if !matches(ok_field(url,"scheme","Ljava/lang/String;"),"https") ||
+        !matches(ok_field(url,"username","Ljava/lang/String;"),"") ||
+        !matches(ok_field(url,"password","Ljava/lang/String;"),"") { 0 } else {
+        https_url(span(spec),0)
+    }
+}
+// Okio arms the call's AsyncTimeout before entering the interceptor
+// chain. Carry its remaining deadline into the shared transport, including
+// time spent in guest interceptors. Zero connect/read limits retain the
+// Android transport's own upper bound.
+private fn ok_deadline(call:u64) -> u64 needs { native } {
+    let timeout = ok_field(call,"timeout","Lokhttp3/internal/connection/RealCall$timeout$1;");
+    check(ok_exact(timeout,"Lokhttp3/internal/connection/RealCall$timeout$1;"),"Unsupported OkHttp timeout",0);
+    let timer = ok_type("Lokio/AsyncTimeout;");
+    let state = ok_read(timeout,timer,"state","I");
+    if state == 0 {
+        let base = ok_type("Lokio/Timeout;");
+        check(ok_read(timeout,base,"timeoutNanos","J") == 0 && ok_read(timeout,base,"hasDeadline","Z") == 0,
+            "Unsupported OkHttp call timeout override",0);
+        0
+    } else {
+        check(state == 1 || state == 2,"Unsupported OkHttp timeout state",state);
+        let at = ok_read(timeout,timer,"timeoutAt","J")/1000000;
+        if state == 2 || at <= monotonic_ms() { WORD } else { at }
+    }
+}
+// Active requests receive an asynchronous transport completion. Workers
+// still waiting for a slot need a callback turn on this connectivity change.
+fn okhttp_offline() -> bool needs { native } {
+    for i in range(HTTP_LIMIT) {
+        let ref = cell(http_slot(i));
+        if kind_of(ref) == HTTPS_CONNECTION && prop(ref,CLICK) != 0 { set(ref,DISCONNECTED,1) }
+    };
+    cell(PARK_COUNT) != 0 && (fold i in range(PARK_LIMIT) with cancelled = false {
+        let record = get(PARK_TABLE,i);
+        if record != 0 && prop(record,PARK_MODE) == PARK_IO && kind_of(prop(record,TAG)) == HTTPS_CONNECTION {
+            set(prop(record,TAG),DISCONNECTED,1);
+            save(PARK_READY,1);
+            true
+        } else { cancelled }
+    })
+}
+private fn ok_wait(ref:u64,chain:u64,call:u64,deadline:u64) -> unit needs { native } {
+    if !io_queue_room() { let failed = io_error(1009); } else {
+        check(cell(MONITOR_COUNT) == 0,"Cannot suspend a synchronized Android HTTPS worker",0);
+        set(ref,ENABLED,1);
+        set(ref,CLICK,chain);
+        set(call,DESCRIPTION,ref);
+        wait_io_slot(ref,deadline)
+    }
+}
+private fn ok_begin(ref:u64,chain:u64,call:u64,request:u64) -> unit needs { native } {
+    ok_policy(call,chain);
+    let source = prop(call,NEXT);
+    let url = ok_url(source,request);
+    let deadline = ok_deadline(call);
+    if url == 0 { let failed = io_error(1000); } else {
+    if cell(CURRENT_THREAD) == 0 { let failed = io_error(1); } else {
+    if cell(CONNECTION) == 0 { let failed = io_error(1009); } else {
+    if ok_field(call,"canceled","Z") != 0 { let failed = io_error(999); } else {
+    if deadline == WORD { let failed = io_error(1001); } else {
+    if !io_slot_ready() { ok_wait(ref,chain,call,deadline) } else {
+        let target = new_object(JAVA_URL,WORD);
+        set(target,TITLE,url);
+        set(ref,TITLE,target);
+        set(ref,TAG,text("GET"));
+        set(ref,DO_INPUT,1);
+        set(ref,DESCRIPTION,ok_field(chain,"sslSocketFactoryOrNull","Ljavax/net/ssl/SSLSocketFactory;"));
+        ok_copy_headers(ref,source,request,url);
+        let connect = ok_field(chain,"connectTimeoutMillis","I");
+        let read = ok_field(chain,"readTimeoutMillis","I");
+        check(!negative(connect) && !negative(read),"Invalid OkHttp timeout",0);
+        let now = monotonic_ms();
+        if deadline != 0 && deadline <= now { let failed = io_error(1001); } else {
+            let remaining = sat_sub(deadline,now);
+            set(ref,CONNECT_TIMEOUT,if deadline == 0 { connect } else {
+                min(if connect == 0 { WORD } else { connect },remaining)
+            });
+            set(ref,READ_TIMEOUT,read);
+            set(ref,X,wall_time_ms());
+            set(ref,Y,deadline);
+            set(ref,NEXT,substring(url,0,min(length(url),find_substring(url,text("#"),0,false))));
+            set(ref,CLICK,chain);
+            set(call,DESCRIPTION,ref);
+            park_http(ref)
+        }
+    }}}}}}
+}
+private fn ok_finish(f:u64,m:u64,ref:u64,chain:u64,call:u64,request:u64) -> unit needs { native } {
+    check(kind_of(ref) == HTTPS_CONNECTION && prop(ref,CLICK) == chain && prop(ref,IDENTIFIER) == 0,
+        "Invalid OkHttp continuation",0);
+    set(call,DESCRIPTION,0);
+    set(call,NEXT,0);
+    let status = prop(ref,HTTP_STATUS);
+    if prop(ref,DISCONNECTED) != 0 || ok_field(call,"canceled","Z") != 0 { let failed = io_error(999); } else {
+    if prop(ref,HTTP_ERROR) != 0 { let failed = io_error(prop(ref,HTTP_ERROR)); } else {
+    if prop(ref,Y) != 0 && prop(ref,Y) <= monotonic_ms() { let failed = io_error(1001); } else {
+    // Match CallServerInterceptor's prohibition on non-empty 204 and 205 replies.
+    if (status == 204 || status == 205) && prop(prop(ref,LAST),ARRAY_LENGTH) != 0 { let failed = io_error(1009); } else {
+    // The gateway follows redirects itself. A changed URL cannot safely
+    // be attributed to the original Request or written to its cache key.
+    if !equals(prop(ref,NEXT),prop(prop(ref,TITLE),TITLE)) { let failed = io_error(1009); } else {
+        ok_reply(f,m,ref,request)
+    }}}}}
+}
+private fn ok_connect(f:u64,m:u64,chain:u64,call:u64) -> unit needs { native } {
+    let ref = prop(call,DESCRIPTION);
+    let request = ok_field(chain,"request","Lokhttp3/Request;");
+    if ref != 0 && prop(ref,ENABLED) == 0 { ok_finish(f,m,ref,chain,call,request) } else {
+        if ref != 0 {
+            check(kind_of(ref) == HTTPS_CONNECTION && prop(ref,CLICK) == chain,"Invalid queued OkHttp call",0);
+            set(call,DESCRIPTION,0)
+        };
+        if ref != 0 && (prop(ref,DISCONNECTED) != 0 || prop(cell(CURRENT_THREAD),INTERRUPT_FLAG) != 0) {
+            set(call,NEXT,0);
+            let failed = io_error(999);
+        } else {
+            if ok_reply_ready(f) { ok_begin(new_object(HTTPS_CONNECTION,WORD),chain,call,request) }
+        }
+    }
+}
+// Only the library's internal connection interceptor is substituted.
+// The original application and bridge interceptors, cache, call dispatcher,
+// synchronous return, cancellation logic and enqueue callbacks all run in DEX.
+fn okhttp_invoke(f:u64,m:u64,rt:u64,target:u64,kind:u64) -> bool needs { native } {
+    if rt == cell(OKHTTP_CALL) {
+        if api(target,"cancel","()V") {
+            let ref = prop(arg(0),DESCRIPTION);
+            if ref != 0 && kind_of(ref) == HTTPS_CONNECTION {
+                set(ref,DISCONNECTED,1);
+                if prop(ref,IDENTIFIER) != 0 { cancel_https(prop(ref,IDENTIFIER)) } else { save(PARK_READY,1) }
+            }
+        };
+        false
+    } else {
+    if kind == 4 && method_type(target) == rt && matches(descriptor(method_type(m)),"Lokhttp3/Interceptor;") &&
+        api(target,"intercept","(Lokhttp3/Interceptor$Chain;)Lokhttp3/Response;") &&
+        ok_exact(arg(1),"Lokhttp3/internal/http/RealInterceptorChain;") {
+        let chain = arg(1);
+        let call = ok_field(chain,"call","Lokhttp3/internal/connection/RealCall;");
+        check(type_of(call) == cell(OKHTTP_CALL) && call != 0,"Invalid OkHttp call",0);
+        if rt == cell(OKHTTP_BRIDGE) {
+            set(call,NEXT,ok_field(chain,"request","Lokhttp3/Request;"));
+            false
+        } else {
+            check(arg(0) == ok_static("Lokhttp3/internal/connection/ConnectInterceptor;","INSTANCE") &&
+                method_type(get(f,METHOD)) == type_of(chain) &&
+                api(get(f,METHOD),"proceed","(Lokhttp3/Request;)Lokhttp3/Response;"),"Invalid OkHttp dispatch",0);
+            check(ok_exchange_path(target,type_of(chain)),"Unsupported OkHttp connection interceptor",0);
+            ok_connect(f,m,chain,call);
+            true
+        }
+    } else { false }}
+}

@@ -25,6 +25,7 @@ ${code}
 
 function makeHostSandbox(adaptedJs, { hasProbe = true, search = '?scale=1.5&w=640&h=360&muted=1' } = {}) {
   const calls = { createArgs: null, glAttrs: null, insetsCount: 0, saveCount: 0, suspended: 0, resumed: 0, frames: 0 }
+  const listeners = new Map()
   const probe = hasProbe ? { style: { padding: '' } } : null
   const gl = { kind: 'webgl2' }
   const canvas = {
@@ -57,12 +58,15 @@ function makeHostSandbox(adaptedJs, { hasProbe = true, search = '?scale=1.5&w=64
   }
   const elements = {
     canvas,
+    'unity-canvas': canvas,
+    claim: canvas,
     probe,
     boot: noopEl,
     road: noopEl,
     ball: noopEl,
     message: noopEl,
     retry: noopEl,
+    go: { hidden: false, textContent: 'Set sail', click() { calls.started = true } },
   }
   class FakeAudioContext {
     constructor() { this.state = 'running' }
@@ -70,6 +74,9 @@ function makeHostSandbox(adaptedJs, { hasProbe = true, search = '?scale=1.5&w=64
     resume() { this.state = 'running'; calls.resumed++; return Promise.resolve() }
   }
   const win = {
+    matchMedia: query => ({ matches: query === 'all' }),
+    Touch: class { constructor(init) { Object.assign(this, init) } },
+    TouchEvent: class { constructor(type, init) { Object.assign(this, init, { type }) } },
     AudioContext: FakeAudioContext,
     WebAssembly: {},
     WebGL2RenderingContext: function WebGL2RenderingContext() {},
@@ -93,7 +100,7 @@ function makeHostSandbox(adaptedJs, { hasProbe = true, search = '?scale=1.5&w=64
     addEventListener() {},
     console: { info() {}, warn() {}, error(e) { throw e instanceof Error ? e : new Error(String(e)) } },
     Element: { prototype: {} },
-    navigator: {},
+    navigator: { maxTouchPoints: 0 },
     build: {
       loader: 'Build/web.loader.js',
       size: 100,
@@ -101,38 +108,43 @@ function makeHostSandbox(adaptedJs, { hasProbe = true, search = '?scale=1.5&w=64
       config: { dataUrl: 'Build/web.data', frameworkUrl: 'Build/web.framework.js', codeUrl: 'Build/web.wasm' },
     },
     document: {
+      documentElement: { requestFullscreen() {} },
       activeElement: null,
       hidden: false,
       fullscreenElement: null,
       pointerLockElement: null,
       getElementById: id => elements[id] ?? null,
+      querySelector: selector => selector === 'canvas' ? canvas : null,
+      querySelectorAll: () => [],
       createElement: () => ({}),
       body: {
         append(script) {
           queueMicrotask(() => script.onload?.())
         },
       },
-      addEventListener() {},
+      addEventListener(name, listener) { listeners.set(name, listener) },
+      removeEventListener(name, listener) { if (listeners.get(name) === listener) listeners.delete(name) },
     },
     createUnityInstance: async (targetCanvas, config) => {
       calls.createArgs = config
       if (!win.simGL) targetCanvas.getContext('webgl2', config.webglContextAttributes)
       const instance = {
-        Module: { devicePixelRatio: config.devicePixelRatio },
+        Module: { devicePixelRatio: config.devicePixelRatio, SystemInfo: { mobile: false } },
         SendMessage(obj, method) {
           if (method === 'Insets') calls.insetsCount++
           if (method === 'Write') calls.saveCount++
         },
       }
+      for (const hook of config.preRun ?? []) hook(instance.Module)
       return instance
     },
   }
   runInNewContext(adaptedJs, ctx)
-  return { win, canvas, probe, gl, calls }
+  return { win, canvas, probe, gl, calls, listeners, ctx }
 }
 
-test('prepare-games.py declares valid pinned GitHub Unity game entries including IPA-backed Big Tangle', () => {
-  const games = runPy(`
+test('prepare-games.py pins the Unity releases and their mobile companion versions', () => {
+  const { games, commit, files, pages } = runPy(`
 rows = []
 for key, repo, prefix, tag, hashes in mod.GAMES:
     rows.append({
@@ -140,22 +152,24 @@ for key, repo, prefix, tag, hashes in mod.GAMES:
         "repo": repo,
         "prefix": prefix,
         "tag": tag,
+        "product": mod.PRODUCT_TAGS.get((repo, tag), tag),
         "hashes": hashes,
         "iosAsset": mod.find_ios_asset(hashes),
     })
-print(json.dumps(rows))
+print(json.dumps(dict(games=rows, commit=mod.SILT_COMMIT, files=mod.SILT_FILES, pages=mod.PAGES_COMMITS)))
 `)
-  assert.ok(games.length >= 3)
   const byKey = new Map(games.map(g => [g.key, g]))
-  for (const key of ['traffic', 'mitts', 'tangle']) {
+  assert.equal(byKey.size, games.length)
+  for (const key of ['traffic', 'mitts', 'tangle', 'bumbershooter', 'tabby', 'tokens', 'silt', 'ebbfall', 'hills']) {
     assert.ok(byKey.has(key), `missing expected game entry ${key}`)
   }
   for (const g of games) {
     assert.match(g.key, /^[a-z0-9-]+$/)
     assert.match(g.tag, /^v\d+\.\d+\.\d+$/)
     assert.ok(g.hashes['Android.apk'], `${g.key} must pin Android.apk`)
-    assert.ok(g.hashes['Web.zip'], `${g.key} must pin Web.zip`)
-    assert.ok(g.iosAsset === 'iOS-Simulator.zip' || g.iosAsset.endsWith('.ipa'))
+    if (g.key !== 'silt') assert.ok(g.hashes['Web.zip'], `${g.key} must pin Web.zip`)
+    if (['tokens', 'silt'].includes(g.key)) assert.equal(g.iosAsset, null)
+    else assert.ok(g.iosAsset === 'iOS-Simulator.zip' || g.iosAsset.endsWith('.ipa'))
     for (const [asset, digest] of Object.entries(g.hashes)) {
       assert.match(digest, /^[0-9a-f]{64}$/, `${g.key} ${asset} digest must be 64-hex SHA-256`)
     }
@@ -167,6 +181,43 @@ print(json.dumps(rows))
   assert.equal(byKey.get('tangle').repo, 'big-tangle')
   assert.equal(byKey.get('tangle').tag, 'v1.1.0')
   assert.equal(byKey.get('tangle').iosAsset, 'iOS-unsigned.ipa')
+  for (const [key, prefix, tag] of [
+    ['bumbershooter', 'Bumbershooter', 'v1.0.0'],
+    ['tabby', 'GizmosNightShift', 'v1.0.1'],
+  ]) {
+    const game = byKey.get(key)
+    assert.equal(game.repo, key)
+    assert.equal(game.prefix, prefix)
+    assert.equal(game.tag, tag)
+    assert.equal(game.product, 'v1.0.0')
+    assert.equal(game.iosAsset, 'iOS-unsigned.ipa')
+  }
+  const tokens = byKey.get('tokens'), silt = byKey.get('silt')
+  assert.equal(tokens.repo, 'one-billion-tokens')
+  assert.equal(tokens.tag, 'v0.1.0')
+  assert.equal(tokens.product, 'v1.0')
+  assert.equal(tokens.hashes['Web.zip'], 'd16f7c7422179f0282fa095ed86e0c876e218d6dd7d3576843cbfd4db4801691')
+  assert.equal(tokens.hashes['Android.apk'], '5eafe30dea96fcacba2f528f6ebaff8adda219895aa7849e5084294a290201a1')
+  assert.equal(silt.repo, 'silt-and-steel')
+  assert.equal(silt.tag, 'v0.9.0')
+  assert.equal(silt.hashes['Android.apk'], 'db10f31d53df429ffab1880d4f50138abc5a0811875ebe80b2309d3b69c85b12')
+  assert.equal(pages.ebbfall, '38bc65a240273f6abdd84d779b7fa94cabbdc920')
+  assert.equal(pages.hills, '18d132e3c6a2e371501f04ff68113d57115302ba')
+  for (const [key, repo] of [['ebbfall', 'ebbfall'], ['hills', 'the-hills-are-snoring']]) {
+    assert.equal(byKey.get(key).repo, repo)
+    assert.equal(byKey.get(key).tag, 'v1.0.1')
+    assert.equal(byKey.get(key).iosAsset, 'iOS-unsigned.ipa')
+  }
+  assert.match(commit, /^[0-9a-f]{40}$/)
+  for (const file of [
+    'Game/Assets/Icon.png', 'docs/play/index.html', 'docs/play/start.js', 'docs/play/yard.css',
+    'docs/play/Build/Web.loader.js', 'docs/play/Build/Web.framework.js.unityweb',
+    'docs/play/Build/Web.data.unityweb', 'docs/play/Build/Web.wasm.unityweb', 'docs/play/StreamingAssets/Notices.txt',
+    'docs/media/mark.svg', 'docs/media/Wordmark.webp', 'docs/media/Machine.webp', 'docs/media/Ochre.webp',
+    'docs/media/Contours.webp', 'docs/fonts/Anton-Regular.ttf', 'docs/fonts/IBMPlexMono-Medium.ttf',
+    'docs/fonts/IBMPlexSansCondensed-Medium.ttf', 'docs/fonts/anton-OFL.txt',
+    'docs/fonts/ibmplexmono-OFL.txt', 'docs/fonts/ibmplexsanscondensed-OFL.txt',
+  ]) assert.match(files[file], /^[0-9a-f]{64}$/, file)
 })
 
 test('read_ios_metadata extracts Info.plist from both iOS-Simulator.zip and unsigned .ipa archives', async t => {
@@ -557,4 +608,502 @@ print(json.dumps({
   assert.equal(modern.canvas.width, 1024)
   assert.equal(modern.canvas.height, 576)
   assert.equal(modern.win.game.Module.devicePixelRatio, 2.25)
+})
+
+test('compressed Unity archives validate both host layouts, phone textures and gzip contents', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'web-sim-unityweb-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const result = runPy(`
+from pathlib import Path
+import gzip
+root = Path(payload['work'])
+assets = root / 'Build'
+assets.mkdir()
+(assets / 'Web.loader.js').write_text('// loader')
+wasm = assets / 'Web.wasm.unityweb'
+wasm.write_bytes(gzip.compress(b'\\x00asm\\x01\\x00\\x00\\x00'))
+(assets / 'Web.framework.js.unityweb').write_bytes(gzip.compress(b'\\nvar unityFramework = () => {}'))
+data = gzip.compress(b'UnityWebData1.0\\x00data')
+(assets / 'Web.data.unityweb').write_bytes(data)
+index = root / 'index.html'
+index.write_text('''<script>
+  const build = 'Build/', v = '?v=1.0.0', config = {
+    productVersion: '1.0.0',
+    dataUrl: build + 'Web.data.unityweb' + v,
+    frameworkUrl: build + 'Web.framework.js.unityweb' + v,
+    codeUrl: build + 'Web.wasm.unityweb' + v,
+  }
+  config.dataUrl = config.dataUrl.replace('.data', '.phone.data')
+  s.src = build + 'Web.loader.js' + v;
+  createUnityInstance(canvas, config)
+</script>''')
+def check_error(version=None):
+    try:
+        mod.verify_web_build(root, version)
+    except ValueError as err:
+        return str(err)
+    return 'ACCEPTED'
+errors = {'missing_phone': check_error()}
+(assets / 'Web.phone.data.unityweb').write_bytes(data)
+inline = mod.verify_web_build(root, '1.0.0')
+index.write_text('<script src="./runtime.js" defer></script>')
+runtime = root / 'runtime.js'
+host = """loader.src = './Build/Web.loader.js'
+createUnityInstance(canvas, {
+    productVersion:'1.0.0',
+    dataUrl:'./Build/Web.data.unityweb',
+    frameworkUrl:'./Build/Web.framework.js.unityweb',
+    codeUrl:'./Build/Web.wasm.unityweb',
+})"""
+runtime.write_text(host)
+external = mod.verify_web_build(root, '1.0.0')
+errors['mismatch'] = check_error('1.0.1')
+runtime.write_text(host.replace('./Build/', '../Build/'))
+errors['escape'] = check_error()
+runtime.write_text(host.replace("'./Build/Web.loader.js'", "dynamicLoader()"))
+errors['dynamic'] = check_error()
+runtime.write_text(host)
+wasm.write_bytes(gzip.compress(b'\\x00asm' + b'x' * 65536)[:-1])
+errors['truncated'] = check_error()
+wasm.write_bytes(gzip.compress(b'not a WebAssembly module'))
+errors['bad_wasm'] = check_error()
+print(json.dumps(dict(inline=inline, external=external, errors=errors)))
+`, { work })
+
+  assert.equal(result.inline.loader, 'Build/Web.loader.js')
+  assert.equal(result.inline.phoneDataUrl, 'Build/Web.phone.data.unityweb')
+  assert.equal(result.external.codeUrl, './Build/Web.wasm.unityweb')
+  assert.match(result.errors.missing_phone, /Missing WebGL artifact.*phone/)
+  assert.match(result.errors.mismatch, /Expected Unity product version/)
+  assert.match(result.errors.escape, /Unsafe WebGL asset/)
+  assert.match(result.errors.dynamic, /Missing Unity WebGL reference/)
+  assert.match(result.errors.truncated, /gzip/)
+  assert.match(result.errors.bad_wasm, /codeUrl/)
+})
+
+test('Tokens and Silt prepare verified Web companions with touch and mouse input', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'web-sim-companions-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const { tokens, silt, errors } = runPy(String.raw`
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import BytesIO, StringIO
+from pathlib import Path
+from zipfile import ZipFile
+import gzip
+
+mod.CACHE = Path(payload["work"]) / "cache"
+mod.BUILDS = Path(payload["work"]) / "builds"
+def digest(data):
+    return sha256(data).hexdigest()
+def archive(entries):
+    buf = BytesIO()
+    with ZipFile(buf, "w") as out:
+        for path, data in entries.items():
+            out.writestr(path, data)
+    return buf.getvalue()
+
+engine = {
+    "Build/Web.loader.js": b"// loader",
+    "Build/Web.data.unityweb": gzip.compress(b"UnityWebData1.0\x00data"),
+    "Build/Web.framework.js.unityweb": gzip.compress(b"var unityFramework = () => {}"),
+    "Build/Web.wasm.unityweb": gzip.compress(b"\x00asm\x01\x00\x00\x00"),
+}
+config = """{
+  dataUrl:'Build/Web.data.unityweb', frameworkUrl:'Build/Web.framework.js.unityweb',
+  codeUrl:'Build/Web.wasm.unityweb', productName:'NAME', productVersion:'VERSION',
+  preRun:[module => { module.started = true }], autoSyncPersistentDataPath:true
+}"""
+token_page = """<script src="Build/Web.loader.js"></script><script>
+createUnityInstance(document.getElementById('unity-canvas'), CONFIG)
+</script>""".replace("CONFIG", config.replace("NAME", "One Billion Tokens").replace("VERSION", "1.0"))
+silt_script = """const canvas = document.getElementById('claim')
+const script = document.createElement('script')
+script.src='Build/Web.loader.js';
+script.onload = async () => { await createUnityInstance(canvas, CONFIG) }
+document.body.append(script)
+""".replace("CONFIG", config.replace("NAME", "Silt & Steel").replace("VERSION", "0.9.0"))
+icon = b"\x89PNG\r\n\x1a\n"
+tree = {
+    "Game/Assets/Icon.png": icon,
+    "docs/play/index.html": b'<script defer src="start.js"></script>',
+    "docs/play/start.js": silt_script.encode(),
+    "docs/play/yard.css": b'body{background:url(../media/Machine.webp)}',
+    "docs/play/StreamingAssets/Notices.txt": b'Notices',
+    "docs/media/Machine.webp": b'art',
+    "docs/fonts/Anton-Regular.ttf": b'font',
+    **{f"docs/play/{path}": data for path, data in engine.items()},
+}
+mod.SILT_FILES = {path: digest(data) for path, data in tree.items()}
+base = "https://raw.githubusercontent.com/nearbycoder/silt-and-steel/" + mod.SILT_COMMIT
+downloads = {f"{base}/{path}": data for path, data in tree.items()}
+apk = archive({"lib/arm64-v8a/libil2cpp.so": b"fixture"})
+web = archive({**engine, "TemplateData/icon.png": icon, "index.html": token_page})
+release = "https://github.com/nearbycoder/one-billion-tokens/releases/download/v0.1.0"
+downloads[release + "/web.zip"] = web
+downloads[release + "/OneBillionTokens-Android.apk"] = apk
+downloads["https://github.com/nearbycoder/silt-and-steel/releases/download/v0.9.0/Silt-and-Steel-Android-arm64.apk"] = apk
+mod.urlopen = lambda url, timeout: BytesIO(downloads[url])
+
+def describe(cmd, cwd):
+    assert cmd[:3] == ["node", "scripts/prepare-apk.mjs", "--describe"]
+    assert cmd[3].read_bytes() == apk
+    tokens = cmd[3].name.startswith("OneBillionTokens")
+    return json.dumps(dict(title="One Billion Tokens" if tokens else "Silt & Steel",
+        version="1.0" if tokens else "0.9.0", revision=digest(apk), landscapeOnly=True,
+        bundle="com.nearbycoder." + ("onebilliontokens" if tokens else "siltandsteel"), android={"unity": True}))
+mod.subprocess.check_output = describe
+result = {}
+specs = {}
+for key, repo, prefix, tag, _ in mod.GAMES:
+    if key not in ("tokens", "silt"):
+        continue
+    hashes = {"Android.apk": digest(apk)}
+    if key == "tokens":
+        hashes["Web.zip"] = digest(web)
+    specs[key] = (key, repo, prefix, tag, hashes)
+    with redirect_stdout(StringIO()):
+        mod.prepare(*specs[key])
+    build = mod.BUILDS / key
+    assert (build / "icon.png").read_bytes() == icon
+    for name, data in engine.items():
+        assert (build / "web" / name).read_bytes() == data
+    host = mod.web_host(build / "web").read_text()
+    result[key] = dict(manifest=json.loads((build / "manifest.json").read_text()), host=host)
+
+assert (mod.CACHE / "one-billion-tokens/web.zip").read_bytes() == web
+build = mod.BUILDS / "silt"
+cached = mod.CACHE / "silt-and-steel" / mod.SILT_COMMIT
+assert (cached / "docs/play/start.js").read_text() == silt_script
+for path in ("media/Machine.webp", "fonts/Anton-Regular.ttf", "play/StreamingAssets/Notices.txt"):
+    assert (build / path.replace("play/", "web/")).read_bytes() == tree["docs/" + path]
+(cached / "docs/media/Machine.webp").write_bytes(b"wrong art")
+mod.subprocess.check_output = lambda cmd, cwd: describe(cmd, cwd).replace("com.nearbycoder.", "com.other.")
+errors = {}
+for name, check in [
+    ("bundle", lambda: mod.prepare(*specs["tokens"])),
+    ("tampered", lambda: mod.fetch_silt_web(mod.CACHE / "silt-and-steel", build)),
+    ("name", lambda: mod.verify_web_build(build / "web", "0.9.0", "Other")),
+    ("escape", lambda: mod.verify_unityweb(build / "web", token_page.replace('src="Build/', 'src="../'))),
+    ("duplicate", lambda: mod.adapt_unityweb_host(token_page + token_page, inline=True)),
+]:
+    try:
+        check()
+        errors[name] = "ACCEPTED"
+    except (ValueError, RuntimeError) as err:
+        errors[name] = str(err)
+assert (build / "web/start.js").read_text() == result["silt"]["host"]
+assert (build / "media/Machine.webp").read_bytes() == b"art"
+print(json.dumps(dict(**result, errors=errors)))
+`, { work })
+
+  assert.equal(tokens.manifest.title, '1 Billion Tokens')
+  assert.equal(tokens.manifest.source, 'https://github.com/nearbycoder/one-billion-tokens/releases/tag/v0.1.0')
+  assert.equal(tokens.manifest.version, '1.0')
+  assert.equal(tokens.manifest.releaseVersion, '0.1.0')
+  assert.equal(silt.manifest.title, 'Silt & Steel')
+  assert.equal(silt.manifest.version, '0.9.0')
+  assert.ok(silt.manifest.source.endsWith('/tree/' + silt.manifest.revision + '/docs/play'))
+  assert.match(silt.manifest.hashes['docs/play/start.js'], /^[a-f0-9]{64}$/)
+  assert.match(errors.bundle, /web and Android builds do not match/)
+  assert.match(errors.tampered, /Unexpected cached file.*Machine\.webp/)
+  assert.match(errors.name, /product name/)
+  assert.match(errors.escape, /Unsafe WebGL asset/)
+  assert.match(errors.duplicate, /Expected one Unity WebGL launcher/)
+  for (const { manifest, host } of [tokens, silt]) {
+    assert.equal(manifest.landscapeOnly, true)
+    assert.equal(manifest.android.unity, true)
+    assert.equal(manifest.iosMin, undefined)
+    const source = manifest.id === 'tokens' ? host.split('<script>')[1].split('</script>')[0] : host
+    for (const touch of [0, 1]) {
+      const { win, canvas, calls } = makeHostSandbox(source, { search: '?w=800&h=360&scale=2&touch=' + touch })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(!!win.simTouch, !!touch)
+      assert.equal(win.game.Module.SystemInfo.mobile, !!touch)
+      assert.equal(win.game.Module.started, true)
+      assert.equal(calls.createArgs.autoSyncPersistentDataPath, true)
+      assert.equal(calls.createArgs.matchWebGLToCanvasSize, false)
+      assert.equal(calls.glAttrs.preserveDrawingBuffer, true)
+      assert.equal(canvas.width, 800)
+      assert.equal(canvas.height, 360)
+      calls.createArgs.postMainLoop()
+      assert.equal(calls.frames, 1)
+    }
+  }
+})
+
+test('compressed hosts expose the Unity instance and retain the game’s rendering choices', async () => {
+  const direct = `
+const canvas = document.querySelector('canvas')
+const nav = {}, ready = true
+nav.hidden = !ready
+if (!nav.hidden) throw new Error('embedded player displayed site navigation')
+const gl = canvas.getContext('webgl2', { depth: false, stencil: false })
+async function launch() {
+  await createUnityInstance(canvas, {
+    dataUrl: './Build/Web.data.unityweb', devicePixelRatio: 1, autoSyncPersistentDataPath: true
+  })
+}
+launch()
+`
+  const inline = `<canvas id="unity-canvas"></canvas><script>
+const canvas = document.querySelector('canvas')
+const config = { dataUrl: 'Build/Web.phone.data.unityweb?v=1.0.0', arguments: ['-quality', '0'] }
+createUnityInstance(canvas, config, () => {}).then(u => { window.game = u })
+</script>`
+  const hosts = runPy(`
+print(json.dumps([
+    mod.adapt_unityweb_host(payload["direct"]),
+    mod.adapt_unityweb_host(payload["inline"], inline=True),
+]))
+`, { direct, inline })
+  assert.ok(hosts[1].startsWith('<canvas id="unity-canvas"></canvas><script>'))
+  for (const [i, source] of hosts.entries()) {
+    const player = makeHostSandbox(i ? source.split('<script>')[1].split('</script>')[0] : source, { hasProbe: false })
+    const { canvas, win, gl, calls } = player
+    assert.equal(canvas.width, 640)
+    assert.equal(canvas.height, 360)
+    win.simResize(1.75, '0', 1050, 600)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(win.game.Module.devicePixelRatio, 1.75)
+    assert.equal(win.simGL, gl)
+    assert.equal(calls.glAttrs.preserveDrawingBuffer, true)
+    assert.equal(calls.createArgs.matchWebGLToCanvasSize, false)
+    assert.equal(calls.createArgs.devicePixelRatio, 1.5)
+    if (i === 0) {
+      assert.equal(calls.glAttrs.depth, false)
+      assert.equal(calls.glAttrs.stencil, false)
+      assert.equal(calls.createArgs.autoSyncPersistentDataPath, true)
+    } else {
+      assert.equal(calls.createArgs.dataUrl, 'Build/Web.phone.data.unityweb?v=1.0.0')
+      assert.deepEqual([...calls.createArgs.arguments], ['-quality', '0'])
+    }
+    assert.equal(canvas.width, 1050)
+    assert.equal(canvas.height, 600)
+    calls.createArgs.postMainLoop()
+    assert.equal(calls.frames, 1)
+    win.simResize(2, '0', 720, 1280)
+    assert.equal(canvas.width, 720)
+    assert.equal(canvas.height, 1280)
+    assert.equal(win.game.Module.devicePixelRatio, 2)
+    const audio = new win.AudioContext()
+    assert.equal(audio.state, 'suspended')
+    win.simSound(false)
+    assert.equal(audio.state, 'running')
+  }
+})
+
+test('Unity touch detection is opt-in, frame-local and requires working event constructors', () => {
+  const preamble = runPy('print(json.dumps(mod.SIM_PREAMBLE))')
+  const document = { documentElement: {} }
+  class Touch {
+    constructor(init) {
+      assert.equal(init.target, document.documentElement)
+      Object.assign(this, init)
+    }
+  }
+  class TouchEvent {
+    constructor(name, init) {
+      assert.equal(name, 'touchstart')
+      assert.ok(init.touches[0] instanceof Touch)
+      assert.equal(init.touches[0], init.targetTouches[0])
+      assert.equal(init.touches[0], init.changedTouches[0])
+      Object.assign(this, init)
+    }
+  }
+  const hardware = { maxTouchPoints: 0, userAgent: 'Browser' }
+  function probe({ search = '?touch=1', frame = true, navigator = Object.create(hardware), overrides } = {}) {
+    const window = { navigator, Touch, TouchEvent, ...overrides }
+    window.top = frame ? { navigator: hardware } : window
+    runInNewContext(preamble, { window, document, navigator, location: { search }, URLSearchParams })
+    assert.equal(navigator.userAgent, 'Browser')
+    assert.equal(hardware.maxTouchPoints, 0)
+    return [window.simTouch, navigator.maxTouchPoints]
+  }
+  assert.deepEqual(probe(), [true, 2])
+  assert.deepEqual(probe({ navigator: { ...hardware, maxTouchPoints: 1 } }), [true, 2])
+  assert.deepEqual(probe({ navigator: { ...hardware, maxTouchPoints: 5 } }), [true, 5])
+  assert.deepEqual(probe({ frame: false }), [undefined, 0])
+  assert.deepEqual(probe({ search: '?touch=0' }), [undefined, 0])
+  assert.deepEqual(probe({ search: '' }), [undefined, 0])
+  assert.deepEqual(probe({ navigator: Object.freeze({ ...hardware }) }), [undefined, 0])
+  for (const overrides of [
+    { Touch: undefined }, { TouchEvent: undefined },
+    { Touch: class { constructor() { throw new Error('Unavailable') } } },
+    { TouchEvent: class { constructor() { throw new Error('Unavailable') } } },
+    { TouchEvent: class { touches = []; changedTouches = [] } },
+  ]) assert.deepEqual(probe({ overrides }), [undefined, 0])
+})
+
+test('GitHub Pages players retain both texture sets and reject invalid archives or missing chunks', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'web-sim-pages-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const result = runPy(String.raw`
+import gzip
+from hashlib import sha256
+from pathlib import Path
+from zipfile import ZipFile
+
+work = Path(payload['work'])
+commit = "a" * 40
+prefix = "game-" + commit + "/"
+data = b"UnityWebData1.0\x00"
+code = b"\x00asm\x01\x00\x00\x00"
+def chunk(raw):
+    blob = gzip.compress(raw, mtime=0)
+    name = sha256(blob).hexdigest()[:16] + ".gzp"
+    z.writestr(prefix + "play/Build/" + name, blob)
+    return [name, len(blob), len(raw)]
+with ZipFile(work / "source.zip", "w") as z:
+    z.comment = commit.encode()
+    z.writestr(prefix + "index.html", "unrelated site")
+    table = dict(data=[chunk(data + b"desktop"), chunk(b"part two")],
+                 phone=[chunk(data + b"phone")], code=[chunk(code)])
+    scripts = []
+    for name in ("framework", "loader"):
+        content = name.encode()
+        path = "Build/web." + name + ".js"
+        z.writestr(prefix + "play/" + path, content)
+        scripts.append('"' + path + "?" + sha256(content).hexdigest()[:8] + '"')
+    page = '<canvas></canvas><script>var PACK = ' + json.dumps(table) + ';\n'
+    page += ','.join(scripts) + ';createUnityInstance(canvas, {productVersion: "1.0.1", productName: "Game"})</script>'
+    z.writestr(prefix + "play/index.html", page)
+def rejected(action):
+    try:
+        action()
+    except ValueError as error:
+        return str(error)
+    return "ACCEPTED"
+errors = {}
+errors['commit'] = rejected(lambda: mod.extract_web_bundle(work / "source.zip", "game", work / "bad", "b" * 40))
+root = mod.extract_web_bundle(work / "source.zip", "game", work / "ok", commit)
+assert mod.verify_web_build(root, "1.0.1", "Game") == table
+assert (root / "index.html").read_text() == page
+assert not (root / prefix).exists()
+part = root / "Build" / table["phone"][0][0]
+part.write_bytes(b"!" * part.stat().st_size)
+errors['hash'] = rejected(lambda: mod.verify_web_build(root))
+table["data"][1][2] += 1
+errors['raw'] = rejected(lambda: mod.verify_page_assets(root, "var PACK = " + json.dumps(table) + ";", None))
+
+(root / "index.html").write_text('<canvas></canvas><script src="boot.js?a123"></script>')
+(root / "boot.js").write_text("createUnityInstance(canvas, {productName: 'Game', productVersion: all.version})")
+(root / "audio").mkdir()
+(root / "audio/index.json").write_text("{}")
+catalog = dict(version="1.0.1", audio="audio/", builds={})
+for variant in ("phone", "desktop"):
+    (root / variant).mkdir()
+    files = catalog["builds"][variant] = {}
+    for name, blob in dict(code=code, data=data, framework=b"var unityFramework = 1", loader=b"loader").items():
+        rel = variant + "/" + name
+        packed = blob if name == "loader" else gzip.compress(blob)
+        (root / rel).write_bytes(packed)
+        files[name] = [rel, len(packed)]
+(root / "builds.json").write_text(json.dumps(catalog))
+assert mod.verify_web_build(root, "1.0.1", "Game") == catalog["builds"]
+errors['version'] = rejected(lambda: mod.verify_web_build(root, "2.0.0"))
+(root / "phone/code").unlink()
+errors['missing'] = rejected(lambda: mod.verify_web_build(root))
+catalog["builds"]["phone"]["code"][0] = "../code"
+(root / "builds.json").write_text(json.dumps(catalog))
+errors['unsafe'] = rejected(lambda: mod.verify_web_build(root))
+print(json.dumps(errors))
+`, { work })
+  assert.match(result.commit, /Unexpected commit/)
+  assert.match(result.hash, /chunk hash/)
+  assert.match(result.raw, /unpacked size/)
+  assert.match(result.version, /product version/)
+  assert.match(result.missing, /Missing WebGL artifact/)
+  assert.match(result.unsafe, /Unsafe WebGL asset/)
+})
+
+test('large release downloads are verified in bounded chunks before entering the local cache', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'web-sim-release-cache-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const result = runPy(`
+from pathlib import Path
+from io import BytesIO
+from hashlib import sha256
+root = Path(payload["work"])
+archive = b"z" * 2200000
+class Download(BytesIO):
+    def read(self, n=-1):
+        assert 0 < n <= 1024 * 1024
+        return super().read(n)
+mod.urlopen = lambda url, timeout: Download(archive)
+try:
+    mod.fetch(root, "https://example.org/codeload/rev", "0" * 64, "rev.zip")
+    raise AssertionError("Bad digest accepted")
+except RuntimeError:
+    assert not list(root.iterdir())
+digest = sha256(archive).hexdigest()
+file = mod.fetch(root, "https://example.org/codeload/rev", digest, "rev.zip")
+mod.urlopen = None
+assert mod.fetch(root, "https://example.org/codeload/rev", digest, "rev.zip") == file
+print(json.dumps([file.name, file.stat().st_size]))
+`, { work })
+  assert.deepEqual(result, ['rev.zip', 2200000])
+})
+
+test('the iframe bridge preserves publisher scripts, dynamic loader timing and pointer detection', async () => {
+  const source = '<canvas id="game"></canvas><script src="boot.js"></script><script>launch()</script>'
+  const html = runPy('print(json.dumps(mod.embed_page_player(payload["source"])))', { source })
+  const injected = html.match(/<script>([^]*?)<\/script>\n/)
+  assert.equal(html.replace(injected[0], ''), source)
+  for (const touch of [false, true]) {
+    const { win, ctx, canvas, calls, listeners } = makeHostSandbox(injected[1], {
+      search: '?w=900&h=390&scale=2&touch=' + Number(touch),
+    })
+    assert.equal(win.game, null)
+    assert.equal(win.matchMedia('(pointer: coarse)').matches, touch)
+    assert.equal(win.matchMedia('(any-hover: hover)').matches, false)
+    assert.equal(ctx.document.documentElement.requestFullscreen, undefined)
+    listeners.get('DOMContentLoaded')()
+    assert.equal(calls.started, true)
+    assert.equal(win.matchMedia('(pointer: coarse)').matches, false)
+    listeners.get('load')({ target: { tagName: 'IMG' } })
+    assert.equal(win.createUnityInstance, undefined)
+    win.createUnityInstance = ctx.createUnityInstance
+    listeners.get('load')({ target: { tagName: 'SCRIPT' } })
+    assert.equal(listeners.has('load'), false)
+    const config = { dataUrl: 'blob:chosen-by-player', preRun: [module => { module.started = true }] }
+    const game = await win.createUnityInstance(canvas, config)
+    assert.equal(win.game, game)
+    assert.equal(game.Module.SystemInfo.mobile, touch)
+    assert.equal(game.Module.started, true)
+    assert.equal(calls.createArgs.dataUrl, config.dataUrl)
+    assert.equal(config.preRun.length, 1)
+    assert.equal(canvas.width, 900)
+    assert.equal(canvas.height, 390)
+    assert.equal(calls.glAttrs.preserveDrawingBuffer, true)
+    calls.createArgs.postMainLoop()
+    assert.equal(calls.frames, 1)
+  }
+})
+
+test('a second tab holding the save or a failed pack download surfaces the publisher error', () => {
+  const source = '<canvas></canvas><script>launch()</script>'
+  const html = runPy('print(json.dumps(mod.embed_page_player(payload["source"])))', { source })
+  const bridge = html.match(/<script>([^]*?)<\/script>\n/)[1]
+  for (const kind of ['lock', 'download']) {
+    const { ctx, listeners } = makeHostSandbox(bridge, { search: '?touch=1' })
+    let error, check, stopped
+    const message = { textContent: '', classList: { add: name => { error = name } } }
+    const start = { textContent: 'Set sail', hidden: false, click() { this.onclick() },
+      onclick() { this.hidden = true; message.textContent = '36 MB to come' } }
+    const elements = kind === 'lock' ? { oopsText: message } : { go: start, more: message }
+    ctx.document.getElementById = id => elements[id]
+    ctx.MutationObserver = class {
+      constructor(fn) { check = fn }
+      observe(node) { assert.equal(node, kind === 'lock' ? message : start) }
+      disconnect() { stopped = true }
+    }
+    listeners.get('DOMContentLoaded')()
+    assert.equal(error, undefined)
+    if (kind === 'download') { start.hidden = false; start.textContent = 'Try again' }
+    message.textContent = kind === 'lock' ? 'Already open' : 'Download failed'
+    check()
+    assert.equal(error, 'failed')
+    assert.equal(stopped, true)
+  }
 })

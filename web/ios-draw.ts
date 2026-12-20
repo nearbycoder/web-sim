@@ -45,6 +45,19 @@ const isRedacted=(id:number):boolean=>{
 }
 export const canvas=makeDraw({
   ...access,...methods,
+  // Resolve through the current frame, including nested panes. Repeated
+  // lookups avoid a chain of Wasm calls and temporary JS references.
+  plan:()=>pin(handles.frame?.plan),
+  frame_args:()=>pin(handles.frame?.args),
+  ref_at:(id:number)=>pin(handles.frame!.plan.refs[id]),
+  item_at:(id:number)=>pin(item(id)),
+  put_item:(entry:number)=>handles.frame!.plan.items.push(refs[entry])-1,
+  item_flags(id:number){
+    const flags=item(id)?.flags
+    return Number.isSafeInteger(flags)?flags:0
+  },
+  item_has_node:(id:number)=>!!item(id)?.node,
+  item_label_matches_press:(id:number)=>(item(id)?.label??undefined)===(handles.frame!.args.pressed??undefined),
   ctx_frame:()=>pin(handles.frame),
   ctx_pen:()=>pin(pen),
   ctx_handles:()=>pin(handles),
@@ -92,6 +105,7 @@ export const canvas=makeDraw({
   measure(id:number,w:number,base:number) {
     const entry=item(id)
     entry.layout=measureText(pen,entry.node!,points(w),points(base))
+    if(entry.node?.multiline)canvas.cells.set(entry.layout.geometry,canvas.text_start())
     return fixed(entry.layout.height)
   },
   paragraph(id:number,x:number,y:number,ink:string){
@@ -260,6 +274,12 @@ export const canvas=makeDraw({
 })
 
 export type Drawing=typeof canvas
+export function editorIndex(p:Paint,entry:unknown,x:number,y:number):number {
+  return drawing(p,a=>{
+    a.cells.set((entry as {layout:{geometry:BigUint64Array}}).layout.geometry,a.text_start())
+    return a.editor_index(pin(entry),fixed(x),fixed(y))
+  })
+}
 export {call as oilCall,value as oilValue,pin as oilPin}
 export const actionName=(name:string):string=>name&&name.length<128?canvas.action_name(name):''
 export function drawing<T>(paint:Paint,run:(api:typeof canvas)=>T,context?:Handles):T {

@@ -1,0 +1,163 @@
+// Status overrides have precedence over connectivity. A monitor's required
+// and prohibited interfaces then narrow a satisfied path independently.
+private fn interface_type(raw:u64) -> u64 needs {native} {
+    if is_integer(raw) { raw } else {
+        let s = if is_string(raw) { lower(raw) } else { 0 };
+        integer(if is_text(s,"cellular") || is_text(s,"cell") || is_text(s,"5g") || is_text(s,"lte") { IFACE_CELLULAR } else {
+        if is_text(s,"wired") || is_text(s,"ethernet") { IFACE_WIRED } else {
+        if is_text(s,"loopback") || is_text(s,"lo") { IFACE_LOOPBACK } else { IFACE_WIFI }}})
+    }
+}
+private fn available(v:u64) -> bool needs {native} { !is_boolean(v) || truth(v) }
+private fn status_for(options:u64,override:u64) -> u64 needs {native} {
+    let forced = prop(override,"status");
+    if forced != 0 { forced } else {
+        let online = prop(override,"online");
+        let connected = if online != 0 { truth(online) } else { available(prop(options,"online")) };
+        let airplane = truth(nw_or(prop(override,"airplane"),prop(options,"airplane")));
+        integer(if connected && !airplane { PATH_SATISFIED } else { PATH_UNSATISFIED })
+    }
+}
+private fn interface_info(active:u64) -> u64 needs {native} {
+    let iface = object();
+    put(iface,"type",active);
+    put(iface,"name",text(if same(active,integer(IFACE_CELLULAR)) { "pdp_ip0" } else {
+        if same(active,integer(IFACE_WIRED)) { "en1" } else { "en0" }
+    }));
+    put_number(iface,"index",1);
+    iface
+}
+private fn feature(options:u64,override:u64,key:bytes) -> bool needs {native} {
+    available(nw_or(prop(override,key),prop(options,key)))
+}
+fn nw_path(h:u64,monitor:u64) -> u64 needs {native} {
+    let opt = nw_options(h);
+    let override = prop(nw_state(h),"pathOverride");
+    let active = interface_type(nw_or(prop(override,"interfaceType"),nw_or(prop(opt,"interfaceType"),prop(opt,"networkType"))));
+    let status = status_for(opt,override);
+    let required = prop(monitor,"requiredInterfaceType");
+    let prohibited = prop(monitor,"prohibitedInterfaceTypes");
+    let filtered = required != 0 && !same(required,active) || prohibited != 0 && map_has(prohibited,active);
+    let satisfied = same(status,integer(PATH_SATISFIED));
+    let ok = satisfied && !filtered;
+    let expensive = nw_or(prop(override,"expensive"),prop(opt,"expensive"));
+    let cellular_cost = expensive == 0 && same(active,integer(IFACE_CELLULAR)) &&
+        !truth(invoke(h,"isNull",opt,text("expensive")));
+    let constrained = nw_or(prop(override,"constrained"),nw_or(prop(opt,"constrained"),prop(opt,"lowDataMode")));
+    let path = nw_record("nwPath");
+    put(path,"status",if satisfied && filtered { integer(PATH_UNSATISFIED) } else { status });
+    put_bool(path,"isExpensive",ok && (cellular_cost || truth(expensive)));
+    put_bool(path,"isConstrained",ok && truth(constrained));
+    put(path,"activeInterface",if ok { active } else { integer(IFACE_OTHER) });
+    put(path,"interfaces",if ok { nw_list(interface_info(active)) } else { array() });
+    put_bool(path,"supportsIPv4",ok && feature(opt,override,"ipv4"));
+    put_bool(path,"supportsIPv6",ok && feature(opt,override,"ipv6"));
+    put_bool(path,"supportsDNS",ok && feature(opt,override,"dns"));
+    path
+}
+fn nw_make_path(h:u64,m:u64) -> u64 needs {native} { nw_wrap(h,"NWPath",nw_path(h,m)) }
+fn nw_monitor(h:u64,required:u64) -> u64 needs {native} {
+    let m = nw_source(h,"nwPathMonitor");
+    nw_optional(m,"requiredInterfaceType",required);
+    put(m,"prohibitedInterfaceTypes",nw_set(h));
+    put_null(m,"updateHandler");
+    put_null(m,"cancelHandler");
+    put_bool(m,"started",false);
+    put_bool(m,"cancelled",false);
+    let id = nw_publish(h,"NWPathMonitor",m);
+    put(m,"currentPath",nw_make_path(h,m));
+    id
+}
+private fn update_path(h:u64,m:u64) -> unit needs {native} {
+    let path = nw_make_path(h,m);
+    put(m,"currentPath",path);
+    nw_schedule(h,prop(m,"updateHandler"),nw_list(path),m)
+}
+fn nw_monitor_action(h:u64,m:u64,start:bool) -> unit needs {native} {
+    if !nw_flag(m,"cancelled") {
+        let live = prop(nw_state(h),"monitors");
+        put_bool(m,"started",start);
+        if start {
+            nw_add(live,m);
+            update_path(h,m)
+        } else {
+            put_bool(m,"cancelled",true);
+            map_delete(live,m);
+            nw_schedule(h,prop(m,"cancelHandler"),array(),0)
+        }
+    }
+}
+private fn transfer(h:u64,target:u64,src:u64,key:bytes) -> unit needs {native} {
+    let v = prop(src,key);
+    if v != 0 { put(target,key,v) } else {
+        if truth(invoke(h,"isNull",src,text(key))) { put_null(target,key) }
+    }
+}
+private fn override_status(state:u64,value:u64,merge:bool) -> unit needs {native} {
+    let ov = if merge { copy(prop(state,"pathOverride")) } else { object() };
+    put(ov,"status",value);
+    put(state,"pathOverride",ov)
+}
+private fn configure_path(h:u64,state:u64,v:u64) -> unit needs {native} {
+    let old = nw_options(h);
+    let opt = if truth(invoke(h,"isObject",old,0)) { old } else { object() };
+    if !same(old,opt) { put(nw_guest(h),"options",opt) };
+    if is_boolean(v) {
+        put(opt,"online",v);
+        put_null(state,"pathOverride")
+    } else { if is_integer(v) {
+        override_status(state,v,true);
+        put_bool(opt,"online",same(v,integer(PATH_SATISFIED)))
+    } else { if is_string(v) {
+        let s = lower(v);
+        if is_text(s,"online") || is_text(s,"satisfied") {
+            put_bool(opt,"online",true);
+            put_bool(opt,"airplane",false);
+            put_null(state,"pathOverride")
+        } else { if is_text(s,"offline") || is_text(s,"unsatisfied") {
+            put_bool(opt,"online",false);
+            put_null(state,"pathOverride")
+        } else { if is_text(s,"airplane") {
+            put_bool(opt,"airplane",true);
+            put_null(state,"pathOverride")
+        }}}
+    } else { if truth(invoke(h,"isObject",v,0)) {
+        transfer(h,opt,v,"online");
+        transfer(h,opt,v,"airplane");
+        transfer(h,opt,v,"interfaceType");
+        transfer(h,opt,v,"expensive");
+        transfer(h,opt,v,"constrained");
+        transfer(h,opt,v,"ipv4");
+        transfer(h,opt,v,"ipv6");
+        transfer(h,opt,v,"dns");
+        let status = prop(v,"status");
+        if status == 0 { put_null(state,"pathOverride") } else { override_status(state,status,false) }
+    }}}}
+}
+export fn nw_notify(h:u64,status:u64) -> u64 needs {native} {
+    let state = nw_state(h);
+    if status != 0 { configure_path(h,state,status) };
+    let live = map_values(prop(state,"monitors"));
+    fold i in range(size(live)) with count=0 {
+        let m = item(live,i);
+        if nw_flag(m,"cancelled") || !nw_flag(m,"started") { count } else {
+            update_path(h,m);
+            sat_add(count,1)
+        }
+    }
+}
+fn nw_path_equal(a:u64,b:u64) -> bool needs {native} {
+    a != 0 && b != 0 && same_field(a,b,"status") && same_field(a,b,"isExpensive") &&
+        same_field(a,b,"isConstrained") && same_field(a,b,"activeInterface")
+}
+fn nw_enumerate(h:u64,path:u64,handler:u64) -> unit needs {native} {
+    let list = prop(path,"interfaces");
+    if truth(handler) {
+        for i in range(size(list)) {
+            let iface = copy(item(list,i));
+            put_number(iface,"nameCStr",0);
+            let id = nw_wrap(h,"NWInterface",iface);
+            if !truth(invoke(h,"call",handler,nw_list(id))) { break }
+        }
+    }
+}

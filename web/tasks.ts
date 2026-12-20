@@ -35,6 +35,8 @@ const engines:Record<Runtime,(app:App,signal:AbortSignal,launch:Launch,rules:Rul
     // The digest and manifest must match before opening a build's sandbox.
     signal.throwIfAborted()
     const preferences=await openDexPreferences(app,notice)
+    if(signal.aborted)void preferences.dispose()
+    else signal.addEventListener('abort',()=>void preferences.dispose(),{once:true})
     signal.throwIfAborted()
     return launch=>{
       call(rules.prepare_apk,app,launch,verified,issuers)

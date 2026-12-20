@@ -43,22 +43,22 @@ export class Views extends Pickers {
     viewCall(this,views.write_binding,id,p,size)
   }
   input(id,text) {return this.sendControl(id,true,text)}
-  activate(id) {return this.sendControl(id,false)}
-  sendControl(id,editing,text) {
+  activate(id,inputAccessory) {return this.sendControl(id,false,undefined,inputAccessory)}
+  sendControl(id,editing,text,inputAccessory) {
     const action=this.actions.get(id)
     if(!editing && ((action && !action.custom && !action.input && !action.selection && action.toggle===undefined &&
         !action.share && !action.copySelection && !action.url && !action.menu) ||
         (!action && (this.alert || this.uiKit)))) {
       this.bumpMutation()
     }
-    const scope={guest:this,action,id,text}
+    const scope={guest:this,action,id,text,inputAccessory}
     if(viewCall(scope,views.dispatch_control,id??0,editing))return this.advance()
     return scope.result
   }
   get backTarget() {
     const sheet=this.activeSheet
     return views.back_target(this.activePicker,this.alert,this.menu,this.directDestination,this.presentedDestination,
-      this.navigation?.count,sheet&&!sheet.dismissDisabled)
+      this.navigation?.count,sheet&&!sheet.dismissDisabled,!sheet&&this.splitBack)
   }
   get canGoBack() {return !!this.backTarget}
   back() {

@@ -1,0 +1,203 @@
+// Shortest round-trip binary64 rendering. R / S is the exact magnitude.
+// Track the distance to both rounding boundaries as decimal digits are
+// extracted. The largest scaled intermediate fits in forty 32-bit limbs.
+// Limbs are least significant first, with the used count in word zero.
+const D64_WIDTH:u64 = 41;
+const D64_INPUT_WIDTH:u64 = 430;
+
+private fn d64_init(p:u64,x:u64) -> unit needs { native } {
+    save(p,if x > WORD { 2 } else { 1 });
+    put(p,1,x & WORD);
+    put(p,2,x/4294967296)
+}
+private fn d64_mul_add(p:u64,by:u64,add:u64,limit:u64) -> unit needs { native } {
+    let n = cell(p);
+    charge(n);
+    let carry = fold i in range(n) with a = add {
+        let j = sat_add(i,1);
+        let x = wrap_add(wrap_mul(get(p,j),by),a);
+        put(p,j,x & WORD);
+        x/4294967296
+    };
+    if carry != 0 {
+        check(sat_add(n,1) < limit,"Double conversion overflow",0);
+        bump(p,1); put(p,cell(p),carry)
+    }
+}
+private fn d64_mul(p:u64,by:u64) -> unit needs { native } {
+    d64_mul_add(p,by,0,D64_WIDTH)
+}
+private fn d64_scale(p:u64,bits:u64,limit:u64) -> unit needs { native } {
+    for i in range(bits/30) { d64_mul_add(p,1073741824,0,limit) };
+    if bits%30 != 0 {
+        let k = fold i in range(bits%30) with n = 1 { wrap_mul(n,2) };
+        d64_mul_add(p,k,0,limit)
+    }
+}
+private fn d64_shift(p:u64,bits:u64) -> unit needs { native } { d64_scale(p,bits,D64_WIDTH) }
+// Compare and subtract unsigned limbs. The caller proves a >= b.
+private fn d64_order(a:u64,b:u64) -> u64 needs { native } {
+    if cell(a) != cell(b) { if cell(a) > cell(b) { 2 } else { 0 } } else {
+        let n = cell(a);
+        charge(n);
+        fold i in range(n) with order = 1 {
+            let j = sat_sub(n,i);
+            let x = get(a,j); let y = get(b,j);
+            if order != 1 || x == y { order } else { if x > y { 2 } else { 0 } }
+        }
+    }
+}
+private fn d64_sub(out:u64,a:u64,b:u64) -> unit needs { native } {
+    let n = cell(a);
+    charge(n);
+    save(out,1);
+    let borrow = fold i in range(n) with carry = 0 {
+        let j = sat_add(i,1);
+        let x = get(a,j);
+        let y = sat_add(if j <= cell(b) { get(b,j) } else { 0 },carry);
+        let value = wrap_sub(x,y) & WORD;
+        put(out,j,value);
+        if value != 0 { save(out,j) };
+        bit(x < y)
+    };
+    check(borrow == 0,"Invalid double conversion",0)
+}
+private fn d64_digits(abs:u64) -> u64 needs { native } {
+    let exp = abs/4503599627370496;
+    let mantissa = abs%4503599627370496;
+    let sig = if exp == 0 { mantissa } else { sat_add(mantissa,4503599627370496) };
+    let even = (sig & 1) == 0;
+    // Reserve temporary cells only. No allocation, callback or collection
+    // occurs until these five integers have been released.
+    let start = cell(NVALUES);
+    let r = reserve(D64_WIDTH*5);
+    let s = sat_add(r,D64_WIDTH);
+    let lo = sat_add(s,D64_WIDTH);
+    let hi = sat_add(lo,D64_WIDTH);
+    let rest = sat_add(hi,D64_WIDTH);
+    d64_init(r,wrap_mul(sig,4)); d64_init(s,4);
+    d64_init(lo,if exp > 1 && mantissa == 0 { 1 } else { 2 }); d64_init(hi,2);
+    if exp < 1075 { d64_shift(s,sat_sub(1075,max(1,exp))) } else {
+        let bits = sat_sub(exp,1075);
+        d64_shift(r,bits); d64_shift(lo,bits); d64_shift(hi,bits)
+    };
+    save(DEC_POINT,DEC_BIAS);
+    for i in range(310) {
+        if d64_order(r,s) == 0 { break };
+        d64_mul(s,10); bump(DEC_POINT,1)
+    };
+    save(DEC_VALUE,0);
+    save(DEC_POWER,1);
+    for i in range(343) {
+        d64_mul(r,10); d64_mul(lo,10); d64_mul(hi,10);
+        let digit = fold j in range(9) with value = 0 {
+            if j != value || d64_order(r,s) == 0 { value } else {
+                d64_sub(r,r,s); sat_add(value,1)
+            }
+        };
+        if digit == 0 && cell(DEC_VALUE) == 0 {
+            save(DEC_POINT,sat_sub(cell(DEC_POINT),1));
+            continue
+        };
+        save(DEC_VALUE,sat_add(wrap_mul(cell(DEC_VALUE),10),digit));
+        save(DEC_POWER,wrap_mul(cell(DEC_POWER),10));
+        if cell(DEC_POWER) >= 100 {
+            d64_sub(rest,s,r);
+            let lower = d64_order(r,lo) <= bit(even);
+            let upper = d64_order(rest,hi) <= bit(even);
+            if lower || upper {
+                let cmp = d64_order(r,rest);
+                if upper && (!lower || cmp == 2 || cmp == 1 && digit%2 == 1) {
+                    bump(DEC_VALUE,1);
+                    if cell(DEC_VALUE) == cell(DEC_POWER) { bump(DEC_POINT,1) }
+                };
+                break
+            };
+            check(cell(DEC_POWER) < 100000000000000000,"Double rounding failed",0)
+        }
+    };
+    save(NVALUES,start);
+    check(cell(DEC_VALUE) != 0,"Double normalization failed",0);
+    while cell(DEC_VALUE)%10 == 0 { save(DEC_VALUE,cell(DEC_VALUE)/10) };
+    decimal_point(long_decimal(cell(DEC_VALUE)),cell(DEC_POINT))
+}
+fn double_text(bits:u64) -> u64 needs { native } {
+    let abs = bits & 9223372036854775807;
+    if abs > 9218868437227405312 { text("NaN") } else {
+        let body = if abs == 0 { text("0.0") } else {
+            if abs == 9218868437227405312 { text("Infinity") } else { d64_digits(abs) }
+        };
+        if bits >= LONG_SIGN { join(text("-"),body) } else { body }
+    }
+}
+
+// Decimal input can have up to 4096 significant digits. Group nine at
+// a time, retaining the entire integer for precise halfway decisions.
+fn d64_coefficient(digits:u64,base:u64,limit:u64) -> unit needs { native } {
+    let n = length(digits);
+    let source = address(digits);
+    charge(n);
+    d64_init(base,0);
+    for i in range(sat_add(n,8)/9) {
+        let first = wrap_mul(i,9);
+        let count = min(sat_sub(n,first),9);
+        let group = fold j in range(count) with v = 0 {
+            sat_add(wrap_mul(v,10),sat_sub(unit_at(source,sat_add(first,j)),48))
+        };
+        let scale = fold j in range(count) with v = 1 { wrap_mul(v,10) };
+        d64_mul_add(base,scale,group,limit)
+    }
+}
+private fn d64_pow10(p:u64,n:u64) -> unit needs { native } {
+    for i in range(n/9) { d64_mul_add(p,1000000000,0,D64_INPUT_WIDTH) };
+    if n%9 != 0 {
+        let factor = fold i in range(n%9) with v = 1 { wrap_mul(v,10) };
+        d64_mul_add(p,factor,0,D64_INPUT_WIDTH)
+    }
+}
+private fn d64_bit_length(p:u64) -> u64 needs { native } {
+    let n = cell(p);
+    sat_sub(wrap_mul(n,32),sat_sub(leading_zeros(get(p,n)),32))
+}
+// Normalize a positive ratio into [1,2) and extract its significant bits.
+// Each step leaves twice the remainder, so the final comparison against
+// the denominator distinguishes below, exactly at and above halfway.
+private fn d64_quotient(r:u64,s:u64) -> u64 needs { native } {
+    let a = d64_bit_length(r);
+    let b = d64_bit_length(s);
+    if a < b { d64_scale(r,sat_sub(b,a),D64_INPUT_WIDTH) } else { d64_scale(s,sat_sub(a,b),D64_INPUT_WIDTH) };
+    let below = d64_order(r,s) == 0;
+    if below { d64_mul_add(r,2,0,D64_INPUT_WIDTH) };
+    // Offset the exponent by 1075. Subnormals contribute fewer than
+    // 53 bits, with zero bits at half the smallest representable value.
+    let power = sat_add(a,1075);
+    let divisor = sat_add(b,bit(below));
+    let exponent = sat_sub(power,divisor);
+    if power < divisor { 0 } else {
+    if exponent > 2098 { 9218868437227405312 } else {
+        let sig = fold i in range(min(53,exponent)) with v = 0 {
+            let digit = d64_order(r,s) != 0;
+            if digit { d64_sub(r,r,s) };
+            d64_mul_add(r,2,0,D64_INPUT_WIDTH);
+            sat_add(wrap_mul(v,2),bit(digit))
+        };
+        let cmp = d64_order(r,s);
+        let value = sat_add(sig,bit(cmp == 2 || cmp == 1 && sig%2 == 1));
+        sat_add(wrap_mul(sat_sub(exponent,53),4503599627370496),value)
+    }}
+}
+fn decimal_binary64(digits:u64,scale:u64) -> u64 needs { native } {
+    let position = wrap_sub(sat_add(DEC_BIAS,length(digits)),scale) & WORD;
+    if matches(digits,"0") || position < DEC_BIAS-323 { 0 } else {
+    if position > DEC_BIAS+309 { 9218868437227405312 } else {
+        let start = cell(NVALUES);
+        let r = reserve(D64_INPUT_WIDTH*2);
+        let s = sat_add(r,D64_INPUT_WIDTH);
+        d64_coefficient(digits,r,D64_INPUT_WIDTH);
+        d64_init(s,1);
+        d64_pow10(if negative(scale) { r } else { s },magnitude(scale));
+        let result = d64_quotient(r,s);
+        save(NVALUES,start);
+        result
+    }}
+}

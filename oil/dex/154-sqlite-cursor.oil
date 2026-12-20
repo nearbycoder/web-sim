@@ -1,0 +1,234 @@
+// Cursor contents are regular traced DEX values. SQLite owns conversion
+// between its storage classes, including exact int64 and text lengths.
+// A statement is reset before returning to guest code or yielding a frame.
+private fn sql_cursor_text(conn:u64,i:u64,op:bytes) -> u64 needs { native } {
+    let room = cell(SQL_CURSOR_SPACE);
+    let value = sqlite_column(conn,i,op,0,min(SQL_MAX_TEXT,room/2));
+    if value == 0 { save(SQL_RC,18) } else {
+        save(SQL_CURSOR_SPACE,sat_sub(room,wrap_mul(length(value),2)))
+    };
+    value
+}
+private fn sql_cell(conn:u64,i:u64) -> u64 needs { native } {
+    let k = sqlite_column(conn,i,"type",0,0);
+    if k == 5 { 0 } else {
+        let value = new_object(JAVA_OBJECT,WORD);
+        set(value,IDENTIFIER,k);
+        if k == 4 {
+            let limit = min(SQL_MAX_BLOB,cell(SQL_CURSOR_SPACE));
+            let n = sqlite_column(conn,i,"blob",SHADOW*8,limit);
+            if n > limit { save(SQL_RC,18) } else {
+                save(SQL_CURSOR_SPACE,sat_sub(cell(SQL_CURSOR_SPACE),n));
+                let data = new_object(OUTPUT_STREAM,WORD);
+                let words = sat_add(n,7)/8;
+                let base = reserve(words);
+                set(data,STREAM_CELLS,words); set(data,ARRAY_START,base); set(data,ARRAY_LENGTH,n);
+                let copied = packed_copy(wrap_mul(base,8),SHADOW*8,n);
+                set(value,TAG,data)
+            }
+        } else {
+            set(value,W,sqlite_column(conn,i,"int64",0,0));
+            set(value,H,sqlite_column(conn,i,"double",0,0));
+            set(value,TITLE,sql_cursor_text(conn,i,"text"))
+        };
+        value
+    }
+}
+fn sql_collect_cursor(conn:u64,cursor:u64) -> u64 needs { native } {
+    // SQLite may recompile a cached statement on its first step after a
+    // schema change. Only then are the column count and names current.
+    // This also executes assigning PRAGMAs with no result columns.
+    let first = sqlite_control(conn,"step",0,0);
+    if first != 100 && first != 101 { first } else {
+        let columns = sqlite_control(conn,"columns",0,0);
+        if columns > SQL_MAX_COLUMNS { 18 } else { sql_window(conn,cursor,columns,first) }
+    }
+}
+private fn sql_window(conn:u64,cursor:u64,columns:u64,first:u64) -> u64 needs { native } {
+    let names = sql_vector(columns);
+    set(cursor,BACKGROUND,names);
+    set(cursor,IDENTIFIER,WORD);
+    set(cursor,FIRST,0); set(cursor,LAST,0); set(cursor,TAG,0);
+    save(SQL_ROWS,0); save(SQL_RC,0);
+    save(SQL_CURSOR_SPACE,SQL_MAX_CURSOR_BYTES);
+    for i in range(columns) {
+        let name = sql_cursor_text(conn,i,"name");
+        if name == 0 { break };
+        save(sql_at(names,i),name)
+    };
+    while first == 100 && cell(SQL_RC) == 0 {
+        charge(1);
+        let rc = if cell(SQL_ROWS) == 0 { first } else { sqlite_control(conn,"step",0,0) };
+        if rc == 101 { break };
+        if rc != 100 { save(SQL_RC,rc); break };
+        if wrap_mul(sat_add(cell(SQL_ROWS),1),columns) > SQL_MAX_CELLS || columns == 0 { save(SQL_RC,18); break };
+        let row = sql_vector(columns);
+        let last = prop(cursor,LAST);
+        if last == 0 { set(cursor,FIRST,row) } else { set(last,NEXT,row); set(row,PARENT,last) };
+        set(cursor,LAST,row);
+        for i in range(columns) {
+            save(sql_at(row,i),sql_cell(conn,i));
+            if cell(SQL_RC) != 0 { break }
+        };
+        bump(SQL_ROWS,1)
+    };
+    set(cursor,ARRAY_LENGTH,cell(SQL_ROWS));
+    cell(SQL_RC)
+}
+private fn sql_load_cursor(cursor:u64,query:u64) -> u64 needs { native } {
+    if query == 0 || prop(query,PARENT) == 0 { sql_state("Query is closed") } else {
+        set(cursor,PARENT,query);
+        set(cursor,ENABLED,1);
+        sql_execute(prop(query,PARENT),prop(query,TITLE),prop(query,TAG),SQL_CURSOR,cursor,false)
+    }
+}
+fn sql_query(m:u64,db:u64,requested:u64,sql:u64,values:u64,edit:u64,signal:u64) -> u64 needs { native } {
+    if signal != 0 && prop(signal,ENABLED) != 0 { sql_error(9,text("Operation canceled")) } else {
+        let factory = if requested != 0 { requested } else { prop(db,FIRST) };
+        let query = sql_program(db,sql,values,SQLITE_QUERY,type_named(text("Landroid/database/sqlite/SQLiteQuery;")));
+        if query == 0 { 0 } else {
+        if factory == 0 {
+            let t = type_named(text("Landroid/database/sqlite/SQLiteCursor;"));
+            let cursor = new_object(SQLITE_CURSOR,if t == WORD { return_type(method_proto(m)) } else { t });
+            let loaded = sql_load_cursor(cursor,query);
+            cursor
+        } else {
+            let method = object_override(factory,"newCursor","(Landroid/database/sqlite/SQLiteDatabase;Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)Landroid/database/Cursor;");
+            check(method != 0,"Missing SQLite CursorFactory.newCursor",m);
+            let driver = new_object(SQLITE_DRIVER,type_named(text("Landroid/database/sqlite/SQLiteCursorDriver;")));
+            set(driver,TAG,query);
+            let job = new_object(SQLITE_JOB,WORD);
+            set(job,IDENTIFIER,SQL_FACTORY);
+            set(job,TAG,query);
+            save(ARGS+2,driver); save(ARGS+3,edit); save(ARGS+4,query);
+            accessor_call(m,job,factory,method,5,db)
+        }}
+    }
+}
+private fn sql_move(cursor:u64,pos:u64) -> u64 needs { native } {
+    let n = prop(cursor,ARRAY_LENGTH);
+    if negative(pos) || pos >= n {
+        set(cursor,IDENTIFIER,if negative(pos) { WORD } else { n });
+        set(cursor,TAG,0); 0
+    } else {
+        let current = prop(cursor,IDENTIFIER);
+        let distance = magnitude(wrap_sub(current,pos) & WORD);
+        let from_current = prop(cursor,TAG) != 0 && distance <= min(pos,sat_sub(n,pos));
+        let back = if from_current { current > pos } else { pos > n/2 };
+        let steps = if from_current { distance } else { if back { sat_sub(n,sat_add(pos,1)) } else { pos } };
+        let first = prop(cursor,if from_current { TAG } else { if back { LAST } else { FIRST } });
+        charge(steps);
+        let row = fold i in range(steps) with at = first { prop(at,if back { PARENT } else { NEXT }) };
+        set(cursor,IDENTIFIER,pos); set(cursor,TAG,row); 1
+    }
+}
+private fn sql_column_index(cursor:u64,name:u64,required:bool) -> u64 needs { native } {
+    if name == 0 { null_pointer() } else {
+        let dot = find_substring(name,text("."),length(name),true);
+        let key = if dot == WORD { name } else { substring(name,sat_add(dot,1),length(name)) };
+        let names = prop(cursor,BACKGROUND);
+        let index = fold i in range(prop(names,ARRAY_LENGTH)) with found = WORD {
+            if found == WORD && compare_strings(cell(sql_at(names,i)),key,true) == 0 { i } else { found }
+        };
+        if required && index == WORD { illegal_argument("Unknown cursor column") } else { index }
+    }
+}
+private fn sql_range_error() -> u64 needs { native } {
+    sql_throw(CURSOR_RANGE,"Landroid/database/CursorIndexOutOfBoundsException;",text("Cursor index out of bounds"))
+}
+private fn sql_blob(m:u64,value:u64) -> u64 needs { native } {
+    let t = return_type(method_proto(m));
+    if value == 0 { 0 } else {
+    if prop(value,IDENTIFIER) == 4 {
+        let data = prop(value,TAG);
+        let n = prop(data,ARRAY_LENGTH);
+        let bytes = array_create(t,n);
+        let base = wrap_mul(prop(data,ARRAY_START),8);
+        let copied = packed_copy(array_byte_address(bytes,0,n),base,n);
+        bytes
+    } else {
+    if prop(value,IDENTIFIER) == 3 {
+        let str = prop(value,TITLE);
+        let n = encode_units(address(str),length(str),UTF8,0);
+        if n > SQL_MAX_BLOB { sql_error(18,text("Blob exceeds array limit")) } else {
+            let bytes = array_create(t,n);
+            let copied = encode_units(address(str),length(str),UTF8,array_byte_address(bytes,0,n));
+            bytes
+        }
+    } else { sql_error(1,text("Cannot convert numeric column to blob")) }}}
+}
+private fn sql_get(m:u64,cursor:u64) -> u64 needs { native } {
+    let index = arg(1);
+    let row = prop(cursor,TAG);
+    if row == 0 || index >= prop(row,ARRAY_LENGTH) { sql_range_error() } else {
+        let value = cell(sql_at(row,index));
+        let k = if value == 0 { 0 } else { prop(value,IDENTIFIER) };
+        if api(m,"isNull","(I)Z") { bit(k == 0) } else {
+        if api(m,"getType","(I)I") { k } else {
+        if api(m,"getBlob","(I)[B") { sql_blob(m,value) } else {
+        if k == 4 { sql_error(1,text("Cannot convert blob column")) } else {
+        if api(m,"getString","(I)Ljava/lang/String;") { if value == 0 { 0 } else { prop(value,TITLE) } } else {
+            let num = if value == 0 { 0 } else { prop(value,W) };
+            let real = if value == 0 { 0 } else { prop(value,H) };
+            if api(m,"getLong","(I)J") { num } else {
+            if api(m,"getInt","(I)I") { num & WORD } else {
+            if api(m,"getShort","(I)S") { extend(num & 65535,32768) } else {
+            if api(m,"getFloat","(I)F") { f32_demote_f64_bits(real) } else {
+            if api(m,"getDouble","(I)D") { real } else { reject_method(m); 0 }}}}}
+        }}}}}
+    }
+}
+fn sql_cursor_call(m:u64,ref:u64) -> u64 needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    let pos = prop(ref,IDENTIFIER);
+    if api(m,"<init>","(Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)V") {
+        sql_load_cursor(ref,arg(3))
+    } else {
+    if api(m,"<init>","(Landroid/database/sqlite/SQLiteDatabase;Landroid/database/sqlite/SQLiteCursorDriver;Ljava/lang/String;Landroid/database/sqlite/SQLiteQuery;)V") {
+        sql_load_cursor(ref,arg(4))
+    } else {
+    if api(m,"isClosed","()Z") { bit(prop(ref,ENABLED) == 0) } else {
+    if api(m,"close","()V") {
+        let query = prop(ref,PARENT);
+        if query != 0 { set(query,PARENT,0); set(query,TAG,0) };
+        set(ref,FIRST,0); set(ref,LAST,0); set(ref,TAG,0); set(ref,PARENT,0); set(ref,ENABLED,0); 0
+    } else {
+    if prop(ref,ENABLED) == 0 { sql_state("Cursor is closed") } else {
+    if api(m,"getCount","()I") { n } else {
+    if api(m,"getPosition","()I") { pos } else {
+    if api(m,"moveToFirst","()Z") { sql_move(ref,0) } else {
+    if api(m,"moveToLast","()Z") { sql_move(ref,wrap_sub(n,1) & WORD) } else {
+    if api(m,"moveToNext","()Z") { sql_move(ref,wrap_add(pos,1) & WORD) } else {
+    if api(m,"moveToPrevious","()Z") { sql_move(ref,wrap_sub(pos,1) & WORD) } else {
+    if api(m,"moveToPosition","(I)Z") { sql_move(ref,arg(1)) } else {
+    if api(m,"move","(I)Z") { sql_move(ref,wrap_add(pos,arg(1)) & WORD) } else {
+    if api(m,"isFirst","()Z") { bit(n != 0 && pos == 0) } else {
+    if api(m,"isLast","()Z") { bit(n != 0 && pos == sat_sub(n,1)) } else {
+    if api(m,"isAfterLast","()Z") { bit(n == 0 || pos == n) } else {
+    if api(m,"isBeforeFirst","()Z") { bit(n == 0 || pos == WORD) } else {
+    if api(m,"getColumnIndex","(Ljava/lang/String;)I") || api(m,"getColumnIndexOrThrow","(Ljava/lang/String;)I") {
+        sql_column_index(ref,arg(1),matches(method_name(m),"getColumnIndexOrThrow"))
+    } else {
+    if api(m,"getColumnCount","()I") { prop(prop(ref,BACKGROUND),ARRAY_LENGTH) } else {
+    if api(m,"getColumnName","(I)Ljava/lang/String;") {
+        let names = prop(ref,BACKGROUND);
+        if arg(1) >= prop(names,ARRAY_LENGTH) { sql_range_error() } else { cell(sql_at(names,arg(1))) }
+    } else {
+    if api(m,"getColumnNames","()[Ljava/lang/String;") {
+        let names = prop(ref,BACKGROUND);
+        let count = prop(names,ARRAY_LENGTH);
+        let out = array_create(return_type(method_proto(m)),count);
+        for i in range(count) { put(prop(out,ARRAY_START),i,cell(sql_at(names,i))) };
+        out
+    } else {
+    if api(m,"requery","()Z") {
+        let loaded = sql_load_cursor(ref,prop(ref,PARENT));
+        bit(cell(EXCEPTION_REF) == 0)
+    } else {
+    if api(m,"getDatabase","()Landroid/database/sqlite/SQLiteDatabase;") { prop(prop(ref,PARENT),PARENT) } else {
+    if api(m,"isNull","(I)Z") || api(m,"getType","(I)I") || api(m,"getBlob","(I)[B") ||
+        api(m,"getString","(I)Ljava/lang/String;") || api(m,"getLong","(I)J") || api(m,"getInt","(I)I") ||
+        api(m,"getShort","(I)S") || api(m,"getFloat","(I)F") || api(m,"getDouble","(I)D") {
+        sql_get(m,ref)
+    } else { java_instance(m,ref,SQLITE_CURSOR) }}}}}}}}}}}}}}}}}}}}}}}}
+}

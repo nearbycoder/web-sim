@@ -1,0 +1,263 @@
+private fn add_sub(x:bool, sub:bool) -> unit needs {native} {
+    if sub { int_op(x,I32_SUB,I64_SUB) } else { int_op(x,I32_ADD,I64_ADD) }
+}
+private fn add(w:u64, kind:u64) -> unit needs {native} {
+    let x = wide(w);
+    let sp = kind != ADD_SHIFT;
+    let flags = sets_flags(w);
+    let temp = first_temp(x);
+    let dest = w & 31;
+    gp_get(x,rn(w),sp);
+    if flags { tee(temp) };
+    let imm = w/1024 & 4095;
+    // ADD #0, without flags, is also the architectural MOV SP alias.
+    if kind != ADD_IMM || imm != 0 || flags {
+        if kind == ADD_IMM {
+            iconst(x,if (w & 4194304) == 0 { imm } else { imm*4096 })
+        } else { if kind == ADD_SHIFT {
+            gp_get(x,rm(w),false); shifted(x,w/4194304 & 3,w/1024 & 63)
+        } else {
+            extended(x,rm(w),w/8192 & 7,w/1024 & 7)
+        }};
+        if flags { tee(temp+1) };
+        add_sub(x,subtract(w))
+    };
+    if flags { tee(temp+2) };
+    gp_set(x,dest,sp && !flags);
+    if flags { arithmetic_flags(x,subtract(w),false) }
+}
+private fn logical(w:u64, immediate:bool) -> unit needs {native} {
+    let x = wide(w);
+    let opc = w/536870912 & 3;
+    let dest = w & 31;
+    // ORR Rd, ZR, Rm is by far the most common register copy.
+    let move = opc == 1 && rn(w) == 31;
+    if !move { gp_get(x,rn(w),false) };
+    if immediate {
+        let s = w/1024 & 63;
+        let size = mask_width(w/4194304 & 1,s,true,x);
+        let mask = masks(size,s,w/65536 & 63,x);
+        iconst(x,mask.w)
+    } else {
+        gp_get(x,rm(w),false);
+        shifted(x,w/4194304 & 3,w/1024 & 63);
+        if (w & 2097152) != 0 { iconst(x,ALL); int_op(x,I32_XOR,I64_XOR) }
+    };
+    if !move {
+        if opc == 1 { int_op(x,I32_OR,I64_OR) } else {
+        if opc == 2 { int_op(x,I32_XOR,I64_XOR) } else { int_op(x,I32_AND,I64_AND) }}
+    };
+    if opc == 3 {
+        tee(first_temp(x)+2); gp_set(x,dest,false); nz(x); set(L_NZCV)
+    } else { gp_set(x,dest,immediate) }
+}
+private fn move_immediate(w:u64, dest:u64) -> unit needs {native} {
+    let opc = w/536870912 & 3;
+    let scale = pow2((w/2097152 & 3)*16);
+    let value = wrap_mul(w/32 & 65535,scale);
+    let limit = if wide(w) { ALL } else { WORD };
+    if opc == 3 {
+        x_get(dest); i64c(limit ^ wrap_mul(65535,scale)); op(I64_AND);
+        if value != 0 { i64c(value); op(I64_OR) }
+    } else { i64c(if opc == 0 { value ^ limit } else { value }) };
+    x_set(dest)
+}
+private fn bitfield(w:u64, dest:u64) -> unit needs {native} {
+    let x = wide(w);
+    let code = w/536870912 & 3;
+    let r = w/65536 & 63;
+    let s = w/1024 & 63;
+    let last = if x { 63 } else { 31 };
+    gp_get(x,rn(w),false);
+    if code != 1 && s == last {
+        shifted(x,if code == 0 { 2 } else { 1 },r)
+    } else { if code == 2 && s+1 == r {
+        shifted(x,0,wrap_sub(last+1,r))
+    } else { if code == 2 && s >= r {
+        shifted(x,1,r); iconst(x,low_bits(wrap_sub(s+1,r))); int_op(x,I32_AND,I64_AND)
+    } else { if code == 0 && r == 0 && (s == 7 || s == 15 || (x && s == 31)) {
+        if s == 7 { int_op(x,I32_EXTEND8_S,I64_EXTEND8_S) } else {
+        if s == 15 { int_op(x,I32_EXTEND16_S,I64_EXTEND16_S) } else { op(I64_EXTEND32_S) }}
+    } else {
+        // The two architectural masks combine into one write mask for
+        // BFM/UBFM. SBFM fills above tmask with the original source sign.
+        let mask = masks(last+1,s,r,x);
+        let write = mask.w & mask.t;
+        if code == 0 { tee(first_temp(x)) };
+        shifted(x,3,r); iconst(x,write); int_op(x,I32_AND,I64_AND);
+        if code == 1 {
+            gp_get(x,dest,false); iconst(x,ALL ^ write); int_op(x,I32_AND,I64_AND); int_op(x,I32_OR,I64_OR)
+        } else { if code == 0 {
+            get(first_temp(x)); shifted(x,0,wrap_sub(last,s)); shifted(x,2,last);
+            iconst(x,ALL ^ mask.t); int_op(x,I32_AND,I64_AND); int_op(x,I32_OR,I64_OR)
+        }}
+    }}}};
+    gp_set(x,dest,false)
+}
+private fn extract(w:u64, dest:u64) -> unit needs {native} {
+    let x = wide(w);
+    let shift = w/1024 & 63;
+    gp_get(x,rm(w),false);
+    if rn(w) == rm(w) { shifted(x,3,shift) } else { if shift != 0 {
+        shifted(x,1,shift);
+        gp_get(x,rn(w),false); shifted(x,0,wrap_sub(if x { 64 } else { 32 },shift));
+        int_op(x,I32_OR,I64_OR)
+    }};
+    gp_set(x,dest,false)
+}
+private fn with_carry(w:u64) -> unit needs {native} {
+    let x = wide(w);
+    let sub = subtract(w);
+    let temp = first_temp(x);
+    carry_in(); set(L_TI2);
+    gp_get(x,rn(w),false); tee(temp);
+    gp_get(x,rm(w),false); tee(temp+1);
+    if sub { iconst(x,ALL); int_op(x,I32_XOR,I64_XOR) };
+    int_op(x,I32_ADD,I64_ADD);
+    get(L_TI2); if x { op(I64_EXTEND_I32_U) };
+    int_op(x,I32_ADD,I64_ADD); tee(temp+2);
+    gp_set(x,w & 31,false);
+    if sets_flags(w) { arithmetic_flags(x,sub,true) }
+}
+private fn conditional_compare(w:u64) -> unit needs {native} {
+    let x = wide(w);
+    let temp = first_temp(x);
+    condition(w/4096 & 15);
+    pair(IF,VOID);
+        gp_get(x,rn(w),false); tee(temp);
+        if (w & 2048) != 0 { iconst(x,rm(w)) } else { gp_get(x,rm(w),false) };
+        tee(temp+1); add_sub(x,subtract(w)); set(temp+2);
+        arithmetic_flags(x,subtract(w),false);
+    op(ELSE);
+        i32c((w & 15)*268435456); set(L_NZCV);
+    op(END)
+}
+private fn conditional_select(w:u64, dest:u64) -> unit needs {native} {
+    let x = wide(w);
+    gp_get(x,rn(w),false); gp_get(x,rm(w),false);
+    if subtract(w) { iconst(x,ALL); int_op(x,I32_XOR,I64_XOR) };
+    if (w & 1024) != 0 { iconst(x,1); int_op(x,I32_ADD,I64_ADD) };
+    condition(w/4096 & 15); op(SELECT); gp_set(x,dest,false)
+}
+private fn divide_or_shift(w:u64, dest:u64) -> unit needs {native} {
+    let x = wide(w);
+    let code = w/1024 & 63;
+    if code >= 8 {
+        gp_get(x,rn(w),false); gp_get(x,rm(w),false);
+        shift_op(x,code & 3)
+    } else {
+        // ARM defines both cases that trap in Wasm: /0 and MIN / -1.
+        let temp = first_temp(x);
+        let result = if x { I64 } else { I32 };
+        let minimum = if x { SIGN } else { SIGN32 };
+        gp_get(x,rm(w),false); tee(temp+1); int_op(x,I32_EQZ,I64_EQZ);
+        pair(IF,result); iconst(x,0);
+        op(ELSE);
+            gp_get(x,rn(w),false);
+            if code == 2 { get(temp+1); int_op(x,I32_DIV_U,I64_DIV_U) } else {
+                tee(temp); iconst(x,minimum); int_op(x,I32_EQ,I64_EQ);
+                get(temp+1); iconst(x,ALL); int_op(x,I32_EQ,I64_EQ); op(I32_AND);
+                pair(IF,result); iconst(x,minimum);
+                op(ELSE); get(temp); get(temp+1); int_op(x,I32_DIV_S,I64_DIV_S);
+                op(END)
+            };
+        op(END)
+    };
+    gp_set(x,dest,false)
+}
+private fn swap_groups(x:bool, mask:u64, amount:u64) -> unit needs {native} {
+    let temp = first_temp(x);
+    tee(temp); iconst(x,mask); int_op(x,I32_AND,I64_AND); shifted(x,0,amount);
+    get(temp); shifted(x,1,amount); iconst(x,mask); int_op(x,I32_AND,I64_AND);
+    int_op(x,I32_OR,I64_OR)
+}
+private fn unary(w:u64, dest:u64) -> unit needs {native} {
+    let x = wide(w);
+    let code = w/1024 & 63;
+    gp_get(x,rn(w),false);
+    if code >= 4 {
+        if code == 5 {
+            tee(first_temp(x)); get(first_temp(x));
+            shifted(x,2,if x { 63 } else { 31 }); int_op(x,I32_XOR,I64_XOR)
+        };
+        int_op(x,I32_CLZ,I64_CLZ);
+        if code == 5 { iconst(x,1); int_op(x,I32_SUB,I64_SUB) }
+    } else {
+        if code == 0 { // RBIT starts with three sub-byte permutations.
+            swap_groups(x,6148914691236517205,1);
+            swap_groups(x,3689348814741910323,2);
+            swap_groups(x,1085102592571150095,4)
+        };
+        swap_groups(x,71777214294589695,8);
+        if code != 1 {
+            if x { swap_groups(true,281470681808895,16) };
+            if !x || code != 2 { shifted(x,3,if x { 32 } else { 16 }) }
+        }
+    };
+    gp_set(x,dest,false)
+}
+// SMULH and UMULH use four 32-bit products. Propagate the carries from
+// the lower half before applying the two signed correction terms.
+private fn high_product(w:u64, signed:bool) -> unit needs {native} {
+    x_get(rn(w)); set(L_T0); x_get(rm(w)); set(L_T1);
+    get(L_T0); i64c(WORD); op(I64_AND);
+    get(L_T1); i64c(32); op(I64_SHR_U); op(I64_MUL); set(L_T2);
+    get(L_T0); i64c(32); op(I64_SHR_U);
+    get(L_T1); i64c(WORD); op(I64_AND); op(I64_MUL); set(L_T3);
+    get(L_T0); i64c(32); op(I64_SHR_U);
+    get(L_T1); i64c(32); op(I64_SHR_U); op(I64_MUL);
+    get(L_T2); i64c(32); op(I64_SHR_U); op(I64_ADD);
+    get(L_T3); i64c(32); op(I64_SHR_U); op(I64_ADD);
+    get(L_T0); i64c(WORD); op(I64_AND);
+    get(L_T1); i64c(WORD); op(I64_AND); op(I64_MUL); i64c(32); op(I64_SHR_U);
+    get(L_T2); i64c(WORD); op(I64_AND); op(I64_ADD);
+    get(L_T3); i64c(WORD); op(I64_AND); op(I64_ADD);
+    i64c(32); op(I64_SHR_U); op(I64_ADD);
+    if signed {
+        get(L_T1); i64c(0); get(L_T0); i64c(0); op(I64_LT_S); op(SELECT); op(I64_SUB);
+        get(L_T0); i64c(0); get(L_T1); i64c(0); op(I64_LT_S); op(SELECT); op(I64_SUB)
+    }
+}
+private fn multiply(w:u64, dest:u64) -> unit needs {native} {
+    let x = wide(w);
+    let code = w/2097152 & 7;
+    let sub = (w & 32768) != 0;
+    if code == 2 || code == 6 {
+        high_product(w,code == 2)
+    } else {
+        let acc = sub || ra(w) != 31;
+        if acc { gp_get(x,ra(w),false) };
+        if code == 0 {
+            gp_get(x,rn(w),false); gp_get(x,rm(w),false)
+        } else {
+            let ext = if code == 1 { I64_EXTEND_I32_S } else { I64_EXTEND_I32_U };
+            w_get(rn(w)); op(ext); w_get(rm(w)); op(ext)
+        };
+        int_op(x,I32_MUL,I64_MUL);
+        if acc { add_sub(x,sub) }
+    };
+    gp_set(x,dest,false)
+}
+
+fn emit_integer(kind:u64, w:u64, pc:u64) -> unit needs {native} {
+    let dest = w & 31;
+    if kind == ADD_IMM || kind == ADD_SHIFT || kind == ADD_EXTEND { add(w,kind) } else {
+    if kind == LOG_IMM || kind == LOG_REG { logical(w,kind == LOG_IMM) } else {
+    if kind == CARRY { with_carry(w) } else {
+    if kind == CCMP { conditional_compare(w) } else {
+    if kind == WRITE_TPIDR { get(L_STATE); x_get(dest); mem(I64_STORE,3,OFF_TPIDR) } else {
+    if dest != 31 {
+        if kind == ADR { i64c(pc_relative(w,pc)); x_set(dest) } else {
+        if kind == MOVE_IMM { move_immediate(w,dest) } else {
+        if kind == BITFIELD { bitfield(w,dest) } else {
+        if kind == EXTRACT { extract(w,dest) } else {
+        if kind == CSEL { conditional_select(w,dest) } else {
+        if kind == DIV_SHIFT { divide_or_shift(w,dest) } else {
+        if kind == UNARY { unary(w,dest) } else {
+        if kind == MULTIPLY { multiply(w,dest) } else {
+        if kind == READ_TPIDRRO || kind == READ_TPIDR {
+            get(L_STATE); mem(I64_LOAD,3,if kind == READ_TPIDR { OFF_TPIDR } else { OFF_TPIDRRO });
+            x_set(dest)
+        }}}}}}}}}
+    }}}}}}
+}

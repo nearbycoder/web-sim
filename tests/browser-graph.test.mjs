@@ -90,6 +90,14 @@ test('deployed home loads only shell code across static chunks and can fetch eac
     if(!eager.has(file))deferred.add(outputs[file].entryPoint)
   }
   for(const source of engines)assert.ok(deferred.has(source),`Missing lazy entry for ${source}`)
+  // The pinned SQLite engine belongs to the lazy DEX graph alone. A
+  // second copy or a shared static edge would charge unrelated launches.
+  const sqlite=Object.keys(outputs).filter(file=>Object.entries(outputs[file].inputs)
+    .some(([input,info])=>input.endsWith('/@sqlite.org/sqlite-wasm/dist/sqlite3.wasm')&&info.bytesInOutput))
+  assert.equal(sqlite.length,1)
+  for(const [file,{entryPoint}] of Object.entries(outputs)) {
+    if(entryPoint)assert.equal(reachable(outputs,file,false).has(sqlite[0]),entryPoint==='web/dex.ts',entryPoint)
+  }
   // Worker URLs are literals rather than esbuild import edges.
   const urls=[...all].flatMap(file=>[...files.get(file).text.matchAll(/new Worker\(["']([^"']+)["']/g)].map(m=>'public'+m[1]))
   assert.deepEqual(urls.sort(),workers.entryPoints.map(p=>workers.outdir+'/'+basename(p,extname(p))+'.js').sort())

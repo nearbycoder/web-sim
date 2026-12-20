@@ -1,0 +1,167 @@
+// Resolve each record's sort keys once. The host supplies stable Array.sort
+// and platform locale comparisons. Oil decides null order, key priority,
+// direction and the selector-specific treatment of values.
+const PLAIN:u64 = 0;
+const CASELESS:u64 = 1;
+const LOCALIZED:u64 = 2;
+const NATURAL:u64 = 3;
+extern fn locale_order(a:u64, b:u64, numeric_order:bool) -> u64 needs {native};
+extern fn stable_sort(g:u64, rows:u64, terms:u64) -> unit needs {native};
+extern fn float_column(length:u64) -> u64 needs {native};
+extern fn replace(list:u64, i:u64, value:u64) -> unit needs {native};
+
+fn sort_descriptor(key:u64, asc:bool, selector:u64) -> u64 needs {native} {
+    let s = state("sortDescriptor");
+    put(s,"key",key);
+    put_bool(s,"ascending",asc);
+    put(s,"selector",selector);
+    s
+}
+fn new_sort(g:u64, key:u64, asc:bool, selector:u64) -> u64 needs {native} {
+    let desc = sort_descriptor(fallback(key,null_ref()),asc,fallback(selector,null_ref()));
+    guest_object(g,"NSSortDescriptor",desc)
+}
+private fn selector_kind(s:u64) -> u64 needs {native} {
+    if is_text(s,"caseInsensitiveCompare:") || is_text(s,"localizedCaseInsensitiveCompare:") { CASELESS } else {
+    if is_text(s,"localizedStandardCompare:") { NATURAL } else {
+    if is_text(s,"localizedCompare:") { LOCALIZED } else { PLAIN }}}
+}
+private fn key_order(a:u64, b:u64, selector:u64) -> u64 needs {native} {
+    if is_number(a) && is_number(b) { order(a,b) } else {
+    if is_nil(a) { if is_nil(b) { EQUAL } else { LESS } } else {
+    if is_nil(b) { GREATER } else {
+    if is_string(a) && is_string(b) {
+        if selector == CASELESS { order(lower(a),lower(b)) } else {
+        if selector == LOCALIZED || selector == NATURAL { locale_order(a,b,selector == NATURAL) }
+        else { order(a,b) }}
+    } else {
+        let left = scalar(a);
+        let right = scalar(b);
+        if is_number(left) && is_number(right) { order(left,right) }
+        else { order(stringify(a),stringify(b)) }
+    }}}}
+}
+private fn sort_key(g:u64, v:u64, key:u64) -> u64 needs {native} {
+    if truth(key) { path(g,v,key) } else { v }
+}
+fn compare_descriptor(g:u64, a:u64, b:u64, desc:u64) -> u64 needs {native} {
+    let key = prop(desc,"key");
+    let left = sort_key(g,a,key);
+    let right = sort_key(g,b,key);
+    let cmp = key_order(left,right,selector_kind(prop(desc,"selector")));
+    if enabled(desc,"ascending") { cmp } else { sat_sub(4,cmp) }
+}
+private fn terms_for(g:u64, descriptors:u64) -> u64 needs {native} {
+    let terms = array();
+    let saved = mark();
+    for i in range(size(descriptors)) {
+        reset(saved);
+        let desc = resolved(g,item(descriptors,i));
+        if is_object(desc) {
+            let term = object();
+            put(term,"key",prop(desc,"key"));
+            put_bool(term,"ascending",enabled(desc,"ascending"));
+            put_number(term,"selector",selector_kind(prop(desc,"selector")));
+            put_number(term,"index",sat_add(size(terms),1));
+            append(terms,term)
+        }
+    };
+    reset(saved);
+    terms
+}
+// A secondary key may have a getter. Access it only when the previous
+// keys compare equal. Row zero is the original value, keys start at one.
+private fn row_key(g:u64, row:u64, i:u64, term:u64) -> u64 needs {native} {
+    if i == 1 || i < size(row) { item(row,i) } else {
+        let v = sort_key(g,item(row,0),prop(term,"key"));
+        append(row,v);
+        v
+    }
+}
+export fn compare_rows(g:u32, a:u32, b:u32, terms:u32) -> u64 needs {native} {
+    fold i in range(size(terms)) with cmp = EQUAL {
+        if cmp != EQUAL { cmp } else {
+            let term = item(terms,i);
+            let index = number(term,"index");
+            let result = key_order(row_key(g,a,index,term),row_key(g,b,index,term),number(term,"selector"));
+            if flag(term,"ascending") { result } else { sat_sub(4,result) }
+        }
+    }
+}
+// Large numeric sorts otherwise cross the host boundary on every pair.
+// Keep stable buckets in input order and sort the distinct keys with the
+// native Float64Array intrinsic. Mixed columns and NaNs still use the
+// general descriptor comparator. No extra getters run if we fall back.
+private fn group_number(groups:u64, column:u64, row:u64) -> bool needs {native} {
+    let key = scalar(item(row,1));
+    if !is_number(key) || !same(key,key) { false } else {
+        let bucket = map_get(groups,key);
+        if bucket == 0 {
+            replace(column,map_size(groups),key);
+            map_set(groups,key,single(row))
+        } else { append(bucket,row) };
+        true
+    }
+}
+private fn emit_groups(g:u64, out:u64, groups:u64, column:u64, terms:u64) -> unit needs {native} {
+    let n = map_size(groups);
+    let ascending = flag(item(terms,0),"ascending");
+    let trailing = slice(terms,1,size(terms));
+    let more = size(trailing) != 0;
+    let keys_in_order = invoke0(invoke2(column,"subarray",integer(0),integer(n)),"sort");
+    let saved = mark();
+    let written = fold i in range(n) with start = 0 {
+        reset(saved);
+        let ix = if ascending { i } else { sat_sub(n,sat_add(i,1)) };
+        let rows = map_get(groups,item(keys_in_order,ix));
+        let count = size(rows);
+        if more && count > 1 { stable_sort(g,rows,trailing) };
+        let group = mark();
+        for j in range(count) {
+            reset(group);
+            replace(out,sat_add(start,j),item(item(rows,j),0))
+        };
+        sat_add(start,count)
+    };
+    reset(saved)
+}
+private fn decorate(g:u64, out:u64, first:u64, groups:u64, column:u64) -> bool needs {native} {
+    let saved = mark();
+    let numeric = fold i in range(size(out)) with suitable = column != 0 {
+        reset(saved);
+        let raw = item(out,i);
+        if raw == 0 { false } else {
+            let row = single(raw);
+            append(row,sort_key(g,raw,first));
+            replace(out,i,row);
+            suitable && group_number(groups,column,row)
+        }
+    };
+    reset(saved);
+    numeric
+}
+fn sort_list(g:u64, out:u64, descriptors:u64) -> unit needs {native} {
+    if size(out) > 1 && is_array(descriptors) && size(descriptors) != 0 {
+        let terms = terms_for(g,descriptors);
+        if size(terms) != 0 {
+            let first = prop(item(terms,0),"key");
+            let groups = if size(out) >= 64 { new_map() } else { 0 };
+            let column = if groups != 0 { float_column(size(out)) } else { 0 };
+            if decorate(g,out,first,groups,column) { emit_groups(g,out,groups,column,terms) } else {
+                stable_sort(g,out,terms);
+                let saved = mark();
+                for i in range(size(out)) {
+                    reset(saved);
+                    let row = item(out,i);
+                    if row != 0 { replace(out,i,item(row,0)) }
+                };
+                reset(saved)
+            }
+        }
+    }
+}
+export fn sort_records(g:u64, records:u64, descriptors:u64) -> u64 needs {native} {
+    let out = copy_array(records);
+    sort_list(g,out,descriptors);
+    out
+}

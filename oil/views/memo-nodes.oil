@@ -1,0 +1,158 @@
+// A recorded page and every replay own their element objects. Only action
+// IDs allocated by the body move when a page reappears later in the queue.
+record NodeCopy(first:u64,end:u64,base:u64,labels:u64);
+extern fn append_all(target:u64,items:u64) -> unit needs {native};
+extern fn store_copies(target:u64,first:u64,items:u64) -> unit needs {native};
+extern fn copy_records(source:u64,labels:u64,pending:u64,fields:bytes) -> u64 needs {native};
+extern fn project_record(owner:u64,fields:bytes) -> u64 needs {native};
+extern fn map_from(source:u64) -> u64 needs {native};
+extern fn key_set(owner:u64) -> u64 needs {native};
+extern fn other_entries(owner:u64,excluded:u64) -> u64 needs {native};
+extern fn apply_pair(owner:u64,pair:u64) -> unit needs {native};
+
+fn transient_progress(nodes:u64) -> bool needs {native} {
+    let pending = single_item(nodes);
+    let found = new_record();
+    while ref_length(pending) != 0 && !ref_flag(found,"progress") {
+        let group = ref_pop(pending);
+        for i in range(ref_length(group)) {
+            let item = ref_item(group,i);
+            if ref_named(item,"kind","progress") { write_flag(found,"progress",true); break };
+            let children = child_ref(item,"children");
+            if ref_length(children) != 0 { ref_push(pending,children) }
+        }
+    };
+    ref_flag(found,"progress")
+}
+private fn rebase_action(item:u64,key:bytes,copy:NodeCopy) -> unit needs {native} {
+    let id = ref_number(item,key);
+    if id > copy.first && id <= copy.end { write_number(item,key,sat_add(copy.base,sat_sub(id,copy.first))) }
+}
+// Batch one shallow level at a time. Finish nested copies and action
+// rebasing before exposing any cloned nodes to the destination page.
+private fn clone_level(nodes:u64,copy:NodeCopy,pending:u64) -> u64 needs {native} {
+    let output = copy_records(nodes,copy.labels,pending,"children menu leading trailing");
+    if copy.base != copy.first && copy.first < copy.end {
+        for i in range(ref_length(output)) {
+            let node = ref_item(output,i);
+            rebase_action(node,"action",copy);
+            rebase_action(node,"decrementAction",copy)
+        }
+    };
+    output
+}
+private fn clone_branch(node:u64,key:bytes,copy:NodeCopy,pending:u64) -> unit needs {native} {
+    let items = child_ref(node,key);
+    if items != 0 && truthy(items) { write_ref(node,key,clone_level(items,copy,pending)) }
+}
+private fn clone_nodes(nodes:u64,copy:NodeCopy) -> u64 needs {native} {
+    let pending = new_list();
+    let output = clone_level(nodes,copy,pending);
+    while ref_length(pending) != 0 {
+        let node = ref_pop(pending);
+        clone_branch(node,"children",copy,pending);
+        clone_branch(node,"menu",copy,pending);
+        clone_branch(node,"leading",copy,pending);
+        clone_branch(node,"trailing",copy,pending)
+    };
+    output
+}
+private fn copy_child(source:u64,copy:NodeCopy,replay:bool) -> u64 needs {native} {
+    // Leave mounting state behind. Width, row identity and the selected
+    // route belong to the captured value and must survive a cache hit.
+    let child = if replay { copy_record(source) } else {
+        let result = project_record(source,"meta body value type parent route column columnWidth proposedWidth leading placement label menu navigationKey navigationDepth inlineAppearance modifierSite rowIdentity rowModifier listAction splitNavigation splitSlot presenter direct glassContainer glassGroupId representable witness");
+        if ref_flag(source,"glassProps") { write_ref(result,"glassProps",copy_record(child_ref(source,"glassProps"))) };
+        if ref_flag(source,"buttonGlassStyle") { write_ref(result,"buttonGlassStyle",copy_record(child_ref(source,"buttonGlassStyle"))) };
+        result
+    };
+    if replay && present(child,"parent") { write_number(child,"parent",active_index()) };
+    if ref_flag(source,"environmentValues") { write_ref(child,"environmentValues",map_from(child_ref(source,"environmentValues"))) };
+    let label = child_ref(source,"label");
+    if label != 0 && copy.labels != 0 { write_ref(child,"label",supplied(map_get(copy.labels,label),label)) };
+    if ref_flag(source,"menu") { write_ref(child,"menu",clone_nodes(child_ref(source,"menu"),copy)) };
+    child
+}
+fn page_keys(page:u64) -> u64 needs {native} {
+    // Elements have their own deep copy, even if the body adds the field.
+    let names = key_set(page);
+    set_member(names,text("elements"));
+    names
+}
+fn record_nodes(entry:u64,page:u64,start:u64) -> unit needs {native} {
+    let actions = guest_field("actions");
+    let first = ref_number(start,"actions");
+    let end = ref_number(actions,"size");
+    let v = ref_number(start,"views");
+    let count = sat_sub(view_count(),v);
+    let copy = NodeCopy(first,end,first,if count > 0 { new_map() } else { 0 });
+    write_number(entry,"first",first);
+    write_number(entry,"end",end);
+    write_number(entry,"index",active_index());
+    write_ref(entry,"properties",other_entries(page,child_ref(start,"pageKeys")));
+    write_ref(entry,"elements",clone_nodes(child_ref(page,"elements"),copy));
+    if end > first {
+        let commands = ensure_list(entry,"actions");
+        for i in range(sat_sub(end,first)) {
+            ref_push(commands,copy_record(mapped_number(actions,sat_add(first,sat_add(i,1)))))
+        }
+    };
+    let m = ref_number(start,"modifiers");
+    let mods = sat_sub(modifier_count(),m);
+    if mods != 0 {
+        let modifiers = ensure_list(entry,"modifiers");
+        let all = guest_field("modifiers");
+        for i in range(mods) {
+            ref_push(modifiers,copy_record(ref_item(all,sat_add(m,i))))
+        }
+    };
+    if count != 0 {
+        let children = ensure_list(entry,"children");
+        let views = guest_field("views");
+        for i in range(count) {
+            let child = copy_child(ref_item(views,sat_add(v,i)),copy,false);
+            if ref_flag(child,"label") { write_flag(entry,"hasLabels",true) };
+            ref_push(children,child)
+        }
+    }
+}
+private fn owned_copy(source:u64,index:u64) -> u64 needs {native} {
+    let copy = copy_record(source);
+    if present(copy,"owner") && ref_number(copy,"owner") == index { write_number(copy,"owner",active_index()) };
+    copy
+}
+private fn replay_captures(entry:u64,page:u64) -> unit needs {native} {
+    let actions = guest_field("actions");
+    let base = ref_number(actions,"size");
+    let index = ref_number(entry,"index");
+    let commands = child_ref(entry,"actions");
+    if commands != 0 {
+        let first = sat_add(base,1);
+        // An unchanged owner still needs fresh command objects. The action
+        // IDs can move independently when earlier views add controls.
+        if index == active_index() { store_copies(actions,first,commands) }
+        else {
+            for i in range(ref_length(commands)) {
+                store_number(actions,sat_add(first,i),owned_copy(ref_item(commands,i),index))
+            }
+        }
+    };
+    let labels = if ref_flag(entry,"hasLabels") { new_map() } else { 0 };
+    let copy = NodeCopy(ref_number(entry,"first"),ref_number(entry,"end"),base,labels);
+    append_all(child_ref(page,"elements"),clone_nodes(child_ref(entry,"elements"),copy));
+    let modifiers = child_ref(entry,"modifiers");
+    for i in range(ref_length(modifiers)) {
+        ref_push(guest_field("modifiers"),owned_copy(ref_item(modifiers,i),index))
+    };
+    let children = child_ref(entry,"children");
+    for i in range(ref_length(children)) {
+        ref_push(guest_field("views"),copy_child(ref_item(children,i),copy,true))
+    }
+}
+fn replay_nodes(entry:u64,page:u64) -> unit needs {native} {
+    let properties = child_ref(entry,"properties");
+    for i in range(ref_length(properties)) { apply_pair(page,ref_item(properties,i)) };
+    // Empty capture lists are absent. Plain elements need no owner or action map.
+    if any_field(entry,"actions modifiers children") { replay_captures(entry,page) }
+    else { append_all(child_ref(page,"elements"),clone_nodes(child_ref(entry,"elements"),NodeCopy(0,0,0,0))) }
+}

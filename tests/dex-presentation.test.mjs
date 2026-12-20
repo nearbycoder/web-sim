@@ -8,7 +8,7 @@ import { runInNewContext } from 'node:vm'
 import { buildSync } from 'esbuild'
 import { primaryDex, unpackAPK } from '../runtime/android/package.mjs'
 import { byId, metrics } from '../runtime/devices.mjs'
-import { sdkTest } from './dex-helpers.mjs'
+import { compileJava, sdkTest } from './dex-helpers.mjs'
 
 function touchLab() {
   if (existsSync('.work/TouchLab.apk')) return readFileSync('.work/TouchLab.apk')
@@ -22,11 +22,11 @@ function touchLab() {
 
 // Timeouts can expire while the compositor is idle. Advancing the monotonic
 // clock and letting the browser run its next rAF are separate operations.
-function clock() {
-  let now = 10000, next = 0
+function clock(tickOnRead) {
+  let now = 10000, next = 0, reads = 0
   const timers = new Map(), frames = new Map()
   const host = {
-    performance:{now:()=>now},
+    performance:{now(){ if (++reads === tickOnRead) now++; return now }},
     requestAnimationFrame(fn) { frames.set(++next,fn); return next },
     cancelAnimationFrame(id) { frames.delete(id) },
     setTimeout(fn,delay) { timers.set(++next,{fn,due:now+delay}); return next },
@@ -46,11 +46,11 @@ function clock() {
   function present() {
     for (const [id,fn] of [...frames]) if (frames.delete(id)) fn(now)
   }
-  return {host,timers,frames,advance,present}
+  return {host,timers,frames,advance,present,reads:()=>reads}
 }
 
 let fixture
-async function launch(t) {
+async function launch(t, activity, tickOnRead) {
   if (!fixture) {
     const bytes = touchLab()
     const {app} = await unpackAPK(bytes)
@@ -58,9 +58,9 @@ async function launch(t) {
     const bundle = buildSync({entryPoints:['web/dex.ts'],bundle:true,format:'iife',globalName:'ui',write:false})
     fixture = {app,dex:primaryDex(bytes),code:bundle.outputFiles[0].text+';ui'}
   }
-  const {app,dex,code} = fixture
+  const {app,dex,code} = {...fixture,...activity}
   const device = byId.get('galaxy-z-fold8'), display = metrics(device,true)
-  const tick = clock()
+  const tick = clock(tickOnRead)
   const text = [], errors = []
   let draws = 0, sources = 0
   const ctx = {
@@ -86,7 +86,6 @@ async function launch(t) {
     assert.ok(view,label)
     return {x:Math.round(view.x+view.width/2),y:Math.round(view.y+view.height/2)}
   }
-  const pad = point('Gesture pad'), key = point('Tap or hold')
   const report = ()=>({draws,sources})
   function idle() {
     assert.equal(tick.frames.size,0)
@@ -96,9 +95,83 @@ async function launch(t) {
     tick.present()
     assert.deepEqual(report(),before)
   }
+  if (activity) return {...tick,session,surface,text,report,idle}
+  const pad = point('Gesture pad'), key = point('Tap or hold')
   idle()
   return {...tick,session,pad,key,surface,text,report,idle}
 }
+
+const probe = body => ({
+  app:{android:{activity:'Probe',target:35},bundle:'example.probe',title:'Probe'},
+  dex:compileJava(`
+    import android.app.Activity;
+    import android.os.Bundle;
+    import android.view.Choreographer;
+    import android.widget.TextView;
+    class Probe extends Activity {
+      public void onCreate(Bundle b) {
+        super.onCreate(b);
+        TextView label = new TextView(this);
+        setContentView(label);
+        label.setText("waiting");
+        Choreographer clock = Choreographer.getInstance();
+        ${body}
+      }
+    }
+  `),
+})
+
+test('the first delayed frame stays scheduled when its deadline crosses during scheduling',sdkTest,async t=>{
+  const sample = probe('clock.postFrameCallbackDelayed(nanos -> label.setText("ran"), 2);')
+  // Move time by 1 ms at every possible clock read during launch.
+  let count = 0
+  for (let index=0; index<=count; index++) {
+    const {text,reads,advance,present,idle,session} = await launch(t,sample,index)
+    if (!index) count = reads()
+    assert.ok(text.includes('waiting'))
+    advance(5)
+    present()
+    assert.ok(text.includes('ran'),'missed delayed frame at clock read '+index)
+    idle()
+    session.dispose()
+  }
+})
+
+test('timer work during a pending frame runs on time and presents both changes together',sdkTest,async t=>{
+  const sample = probe(`
+    new android.os.Handler(getMainLooper()).postDelayed(() -> label.setText("timer"), 5);
+    clock.postFrameCallback(nanos -> label.setText(label.getText() + " frame"));
+  `)
+  const {advance,present,report,text,idle,frames} = await launch(t,sample)
+  const initial = report()
+  advance(8)
+  assert.deepEqual(report(),initial)
+  assert.equal(frames.size,1)
+  present()
+  assert.ok(text.includes('timer frame'))
+  assert.equal(report().draws,initial.draws+1)
+  idle()
+})
+
+test('removing the last frame from a timer still paints its changes once',sdkTest,async t=>{
+  const sample = probe(`
+    Choreographer.FrameCallback frame = nanos -> label.setText("cancelled frame ran");
+    clock.postFrameCallback(frame);
+    new android.os.Handler(getMainLooper()).postDelayed(() -> {
+      clock.removeFrameCallback(frame);
+      label.setText("updated");
+    }, 5);
+  `)
+  const {advance,present,report,text,idle,frames} = await launch(t,sample)
+  const initial = report()
+  advance(8)
+  assert.equal(frames.size,1)
+  present()
+  assert.ok(text.includes('updated'))
+  assert.ok(!text.includes('cancelled frame ran'))
+  assert.equal(report().draws,initial.draws+1)
+  idle()
+})
 
 test('Touch Lab receives every MOVE while the Android bridge paints one frame per burst',sdkTest,async t=>{
   const {session,pad,frames,present,advance,report,text,idle} = await launch(t)

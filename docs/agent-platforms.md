@@ -43,6 +43,21 @@ node agent/cli.mjs screenshot screen.png
 - Use `touch down`, `touch move` and `touch up` for a held finger, or `touch cancel` to release it. Durations and swipe holds use milliseconds. `fold` takes 0–180 degrees on foldables.
 - During `performance 5000`, send input (`tap`, `swipe`, `touch`, `perform`, `key` or `text`) from another process to the same session. Outside active sampling, the browser probes panel refresh cadence briefly on visibility changes (`measurePanel()`) with no idle `requestAnimationFrame` loop. Check [timing fields](oil-device.md#time-interactions-during-a-sample), then verify the result with `wait --text` or a screenshot.
 
+### Use two fingers in a Unity game
+
+In a touch-enabled Unity game, hold one finger on a control and move the other independently. Set `WEB_SIM_SESSION` to the active session ID. This example holds a left-side control, drags on the right, then lifts each contact separately.
+
+```sh
+node agent/cli.mjs touch down .2 .84 --units normalized
+node agent/cli.mjs touch down .8 .62 --units normalized --finger 2
+node agent/cli.mjs touch move .65 .52 --units normalized --finger 2
+node agent/cli.mjs status
+node agent/cli.mjs touch up
+node agent/cli.mjs touch up --finger 2
+```
+
+`touch` defaults to finger 1. `status` includes `secondTouch` while the second contact is down. Use `touch cancel --finger 2` to cancel just that contact. Taps and swipes use finger 1. Other engines accept a single contact.
+
 ## Install a local build
 
 ```sh
@@ -66,6 +81,7 @@ Start `node /absolute/path/to/web-sim/agent/mcp.mjs` over **stdio**. Use absolut
 | `sim_install` | `{"path":"/path/to/Example.ipa","launch":true,"session":"your-session-id"}` |
 | `sim_wait` | `{"session":"your-session-id","screen":"app"}` |
 | `sim_perform` | `{"session":"your-session-id","label":"Save draft","action":"click"}` |
+| `sim_touch` | `{"session":"your-session-id","action":"down","x":0.8,"y":0.62,"units":"normalized","finger":2}` |
 | `sim_screenshot` | `{"session":"your-session-id","maxWidth":900}` |
 
 CLI and MCP send `POST /command` through the private Unix socket `.work/web-sim-4173.sock`. Its filename follows `PORT`. The browser uses the same-origin `/control` WebSocket. The HTTP listener exposes no MCP endpoint. Limit access to trusted clients. Screenshots, accessibility text and notifications can include private content.

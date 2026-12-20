@@ -1,0 +1,211 @@
+// An emitted access carries an exact instruction restart point. If the
+// address helper returns zero the epilogue commits only earlier work.
+record Restart(pc:u64, completed:u64, depth:u64);
+record Edge(pc:u64, index:u64, count:u64, depth:u64, local_loop:bool);
+private fn account(count:u64, blocks:u64) -> unit needs {native} {
+    if count != 0 {
+        get(L_EXEC); i32c(count); op(I32_ADD); set(L_EXEC);
+        get(L_BLKS); i32c(blocks); op(I32_ADD); set(L_BLKS)
+    }
+}
+private fn leave(pc:u64, code:u64, depth:u64) -> unit needs {native} {
+    i64c(pc); set(L_EXITPC);
+    // EXIT_DISPATCH is zero, the initial value of this local. Every path
+    // setting a nonzero exit goes directly to the epilogue.
+    if code != EXIT_DISPATCH { i32c(code); set(L_EXIT) };
+    br(depth)
+}
+fn bailout(point:Restart, nested:u64) -> unit needs {native} {
+    account(point.completed,1);
+    leave(point.pc,EXIT_BAILOUT,wrap_add(point.depth,nested))
+}
+fn address_call(index:u64, width:u64) -> unit needs {native} {
+    get(L_STATE); get(L_T0); i32c(width); call(index)
+}
+fn translate(index:u64, width:u64, point:Restart) -> unit needs {native} {
+    address_call(index,width); tee(L_TI0); op(I32_EQZ);
+    pair(IF,VOID); bailout(point,1); op(END)
+}
+private fn instruction(encoded:u64, point:Restart) -> unit needs {native} {
+    let kind = encoded/4294967296;
+    let w = encoded & WORD;
+    if kind < SINGLE { emit_integer(kind,w,point.pc) } else {
+    if kind < SCALAR_FROM_INT { emit_memory(kind,w,point) }
+    else { if kind < FP_MULTIPLY_ADD { emit_vector(kind,w) } else { emit_float(kind,w) }}}
+}
+
+private fn prologue(count:u64, live:u64, effects:u64) -> unit needs {native} {
+    // Locals 0 and 1 are the state pointer and entry block arguments.
+    let loaded = count_ones(live);
+    let float = (effects & FLOAT_LOCALS) != 0;
+    op(if float { 4 } else { 2 });
+    four(8,I32,5+loaded,I64);
+    if float { four(2,F64,2,F32) };
+    get(L_STATE); mem(I32_LOAD,2,OFF_BUDGET); set(L_BUDGET);
+    if (effects & (READ_FLAGS | WRITE_FLAGS)) != 0 {
+        get(L_STATE); mem(I32_LOAD,2,OFF_NZCV); set(L_NZCV)
+    };
+    for r in range(32) {
+        let mask = pow2(r);
+        if (live & mask) != 0 {
+            let local = FIRST_GPR+count_ones(live & wrap_sub(mask,1));
+            save(LOCAL+r,local);
+            get(L_STATE); mem(I64_LOAD,3,r*8); set(local)
+        }
+    };
+    pair(BLOCK,VOID); // shared epilogue
+    pair(LOOP,VOID);  // dispatch backwards edges and secondary entries
+    if count > 1 {
+        for i in range(count) { pair(BLOCK,VOID) };
+        get(L_BB); op(BR_TABLE); op(count);
+        for i in range(count) { op(i) };
+        op(0)
+    }
+}
+private fn epilogue(written:u64, flags:bool) -> unit needs {native} {
+    pair(END,END);
+    get(L_STATE); get(L_EXITPC); mem(I64_STORE,3,OFF_PC);
+    for r in range(32) {
+        if (written & pow2(r)) != 0 {
+            get(L_STATE); get(local_for(r)); mem(I64_STORE,3,r*8)
+        }
+    };
+    if flags { get(L_STATE); get(L_NZCV); mem(I32_STORE,2,OFF_NZCV) };
+    get(L_STATE); get(L_BUDGET); get(L_EXEC); op(I32_SUB); mem(I32_STORE,2,OFF_BUDGET);
+    get(L_STATE); get(L_STATE); mem(I32_LOAD,2,OFF_BLOCKS);
+    get(L_BLKS); op(I32_ADD); mem(I32_STORE,2,OFF_BLOCKS);
+    get(L_EXIT); op(END)
+}
+
+private fn destination(target:u64) -> u64 needs {native} {
+    if !in_region(target) { MAX_REGION_BLOCKS } else {
+        let b = block_for(target);
+        if b == 0 { MAX_REGION_BLOCKS } else { cell(b+ORDINAL) }
+    }
+}
+private fn go(target:u64, edge:Edge, nested:u64) -> unit needs {native} {
+    let to = destination(target);
+    let done = wrap_add(edge.depth,nested);
+    if to >= edge.count { leave(target,EXIT_DISPATCH,done) } else {
+        if target <= edge.pc {
+            get(L_EXEC); get(L_BUDGET); op(I32_GE_S);
+            pair(IF,VOID); leave(target,EXIT_BUDGET,wrap_add(done,1)); op(END)
+        };
+        if to == edge.index {
+            // Either the local loop or the single-block dispatch loop.
+            br(nested)
+        } else { if to > edge.index {
+            // The target's block label is still in scope. Jump directly
+            // to it instead of returning to the region's br_table.
+            br(wrap_add(wrap_sub(wrap_sub(to,edge.index),1),wrap_add(nested,bit(edge.local_loop))))
+        } else {
+            if edge.count > 1 { i32c(to); set(L_BB) };
+            br(wrap_sub(done,1))
+        }}
+    }
+}
+private fn inline_leaf(b:u64, pc:u64, depth:u64) -> unit needs {native} {
+    let count = cell(wrap_add(b,LEAF_COUNT)) & 3;
+    let first = cell(wrap_add(b,LEAF_AT));
+    for i in range(count) {
+        instruction(cell(wrap_add(first,i)),Restart(wrap_add(pc,i*4),i,depth))
+    };
+    account(count+1,1) // RET
+}
+private fn direct_branch(b:u64, kind:u64, length:u64, edge:Edge) -> unit needs {native} {
+    let target = cell(wrap_add(b,TARGET));
+    let follow = cell(wrap_add(b,FOLLOW));
+    let got = cell(wrap_add(b,GOT));
+    let leaf = cell(wrap_add(b,LEAF_PC));
+    if kind == LINK { i64c(follow); x_set(30) };
+    if got != 0 {
+        i64c(got); set(L_T0);
+        translate(0,8,Restart(target,length,edge.depth));
+        get(L_TI0); mem(I64_LOAD,0,0); tee(L_EXITPC); x_set(16);
+        if leaf != 0 {
+            get(L_EXITPC); i64c(leaf); op(I64_EQ);
+            pair(IF,VOID);
+                account(wrap_add(length,3),2);
+                inline_leaf(b,leaf,wrap_add(edge.depth,1));
+                go(follow,edge,1);
+            op(END)
+        };
+        account(wrap_add(length,3),2); br(edge.depth)
+    } else {
+        account(length,1);
+        if leaf != 0 {
+            inline_leaf(b,leaf,edge.depth); go(follow,edge,0)
+        } else { if kind == LINK { leave(target,EXIT_DISPATCH,edge.depth) }
+        else { go(target,edge,0) }}
+    }
+}
+private fn branch_test(kind:u64, w:u64) -> unit needs {native} {
+    if kind == CONDITIONAL { condition(w & 15) } else {
+        let nonzero = (w & 16777216) != 0;
+        if kind == TEST_BRANCH {
+            let shift = bit(wide(w))*32+(w/524288 & 31);
+            if shift == 63 {
+                x_get(w & 31); i64c(0); op(if nonzero { I64_LT_S } else { I64_GE_S })
+            } else { if shift < 32 {
+                w_get(w & 31); i32c(pow2(shift)); op(I32_AND);
+                if !nonzero { op(I32_EQZ) }
+            } else {
+                x_get(w & 31); i64c(pow2(shift)); op(I64_AND); op(I64_EQZ);
+                if nonzero { op(I32_EQZ) }
+            }}
+        } else {
+            gp_get(wide(w),w & 31,false);
+            if wide(w) { op(I64_EQZ); if nonzero { op(I32_EQZ) } }
+            else { if !nonzero { op(I32_EQZ) } }
+        }
+    }
+}
+private fn emit_block(index:u64, count:u64) -> unit needs {native} {
+    if count > 1 { op(END) };
+    let b = cell(ORDER+(index & 63)) & 1023;
+    let pc = cell(b);
+    let kind = cell(b+TERM);
+    let length = cell(b+LENGTH) & 511;
+    let first = WORDS+(cell(b+OFFSET) & 511);
+    let follow = cell(b+FOLLOW);
+    // A count-down loop often follows a setup block. Branching to its
+    // own label avoids a br_table lookup for each trip around the loop.
+    let local_loop = count > 1 && kind >= JUMP && kind <= CONDITIONAL && cell(b+TARGET) == pc;
+    if local_loop { pair(LOOP,VOID) };
+    let depth = wrap_add(wrap_sub(count,index),bit(local_loop));
+    let edge = Edge(pc,index,count,depth,local_loop);
+    let body = if kind == FALL || kind == BAIL { length } else { sat_sub(length,1) };
+    for i in range(body) {
+        instruction(cell(first+i),Restart(wrap_add(pc,i*4),i,depth))
+    };
+    if kind == BAIL { bailout(Restart(follow,length,depth),0) } else {
+    if kind == FALL { account(length,1); go(follow,edge,0) } else {
+    if kind == LINK || kind == JUMP { direct_branch(b,kind,length,edge) } else {
+        let w = cell(first+body) & WORD;
+        if kind == INDIRECT || kind == INDIRECT_LINK {
+            // BLR X30 reads the old link before replacing it.
+            x_get(rn(w)); set(L_EXITPC);
+            if kind == INDIRECT_LINK { i64c(follow); x_set(30) };
+            account(length,1); br(depth)
+        } else {
+            account(length,1);
+            branch_test(kind,w);
+            pair(IF,VOID); go(cell(b+TARGET),edge,1); op(END);
+            go(follow,edge,0)
+        }
+    }}};
+    if local_loop { op(END) }
+}
+export fn compile_region(pc:u64, lo:u64, hi:u64) -> u64 needs {native} {
+    let count = plan(pc,lo,hi);
+    if count == 0 { 0 } else {
+        let regs = cell(REGISTERS);
+        let effects = cell(EFFECTS);
+        save(CURSOR,BODY);
+        prologue(count,regs & WORD,effects);
+        for i in range(count) { emit_block(i,count) };
+        epilogue(regs/4294967296,(effects & WRITE_FLAGS) != 0);
+        let n = wrap_sub(cell(CURSOR),BODY);
+        region_module(n,(effects & READ_MEMORY) != 0,(effects & WRITE_MEMORY) != 0)
+    }
+}

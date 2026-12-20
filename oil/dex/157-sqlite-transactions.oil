@@ -1,0 +1,122 @@
+// Android nests logical transactions on a single connection. Any child
+// that ends without success poisons its parent. Only the outermost level
+// touches the SQLite transaction or publishes a committed file.
+fn sql_clear_transaction(conn:u64) -> unit needs { native } {
+    set(conn,FIRST,0); set(conn,LAST,0); set(conn,TAG,0); set(conn,INK,0)
+}
+fn sql_begin(db:u64,exclusive:bool,readonly:bool) -> u64 needs { native } {
+    if !sql_can_use(db) { 0 } else {
+        let conn = prop(db,TAG);
+        let parent = prop(conn,FIRST);
+        if parent != 0 && (prop(parent,ENABLED) != 0 || prop(parent,IDENTIFIER) != 0) {
+            sql_state("Cannot nest transaction during completion")
+        } else {
+        if parent != 0 && prop(parent,FILL) != 0 && !readonly {
+            sql_state("Cannot start a write transaction in a read-only transaction")
+        } else {
+            if parent == 0 {
+                let sql = if readonly { "BEGIN DEFERRED" } else {
+                    if exclusive { "BEGIN EXCLUSIVE" } else { "BEGIN IMMEDIATE" }
+                };
+                let begin = sql_run(db,text(sql),SQL_EXEC);
+            };
+            if cell(EXCEPTION_REF) == 0 {
+                let tx = new_object(JAVA_OBJECT,WORD);
+                set(tx,PARENT,parent); set(tx,FILL,bit(readonly));
+                set(conn,FIRST,tx);
+                set(conn,LAST,db);
+                set(conn,TAG,current_thread())
+            };
+            0
+        }}
+    }
+}
+fn sql_success(db:u64) -> u64 needs { native } {
+    if !sql_can_use(db) { 0 } else {
+        let tx = prop(prop(db,TAG),FIRST);
+        if tx == 0 { sql_state("No transaction is active") } else {
+        if prop(tx,ENABLED) != 0 { sql_state("Transaction was already marked successful") } else {
+            set(tx,ENABLED,1); 0
+        }}
+    }
+}
+fn sql_end(db:u64) -> u64 needs { native } {
+    if !sql_can_use(db) { 0 } else {
+        let conn = prop(db,TAG);
+        let tx = prop(conn,FIRST);
+        if tx == 0 { sql_state("No transaction is active") } else {
+            let parent = prop(tx,PARENT);
+            let success = sql_tx_successful(tx);
+            set(conn,FIRST,parent);
+            if parent != 0 {
+                if !success { set(parent,BOLD,1) }
+            } else {
+                if sqlite_control(conn,"autocommit",0,0) == 0 {
+                    if !success { set(conn,INK,0) };
+                    let result = sql_run(db,text(if success { "COMMIT" } else { "ROLLBACK" }),SQL_EXEC);
+                    // Raising a callback failure may already have closed
+                    // this helper's handle while unwinding its guest frame.
+                    if prop(db,TAG) != 0 { sql_rollback(conn) }
+                } else {
+                    if success { let failed = sql_error(4,text("Transaction was rolled back")); }
+                };
+                sql_clear_transaction(conn)
+            };
+            0
+        }
+    }
+}
+fn sql_readonly(conn:u64) -> bool needs { native } {
+    let tx = prop(conn,FIRST);
+    tx != 0 && prop(tx,FILL) != 0
+}
+private fn sql_tx_successful(tx:u64) -> bool needs { native } {
+    prop(tx,ENABLED) != 0 && prop(tx,BOLD) == 0
+}
+// A listener runs before the corresponding commit or rollback. Use the
+// same interpreter continuation as helper overrides, preserving the
+// original invoke and its catch handler if a callback throws.
+private fn sql_tx_callback(m:u64,db:u64,tx:u64,phase:u64) -> u64 needs { native } {
+    let listener = prop(tx,TAG);
+    let name = if phase == SQL_TX_BEGIN { "onBegin" } else {
+        if sql_tx_successful(tx) { "onCommit" } else { "onRollback" }
+    };
+    let method = object_override(listener,name,"()V");
+    check(method != 0,"Missing transaction listener callback",m);
+    let job = new_object(SQLITE_JOB,WORD);
+    set(job,IDENTIFIER,phase); set(job,PARENT,db); set(job,TAG,tx);
+    set(tx,IDENTIFIER,phase);
+    invoke_accessor(m,job,listener,method)
+}
+fn sql_begin_listening(m:u64,db:u64,exclusive:bool,readonly:bool,listener:u64) -> u64 needs { native } {
+    let started = sql_begin(db,exclusive,readonly);
+    if listener == 0 || cell(EXCEPTION_REF) != 0 { 0 } else {
+        let tx = prop(prop(db,TAG),FIRST);
+        set(tx,TAG,listener);
+        sql_tx_callback(m,db,tx,SQL_TX_BEGIN)
+    }
+}
+fn sql_end_listening(m:u64,db:u64) -> u64 needs { native } {
+    let tx = prop(prop(db,TAG),FIRST);
+    if tx == 0 || prop(tx,TAG) == 0 { sql_end(db) } else {
+    if prop(tx,IDENTIFIER) != 0 { sql_state("Recursive transaction listener") } else {
+        sql_tx_callback(m,db,tx,SQL_TX_END)
+    }}
+}
+fn sql_resume_tx(job:u64) -> u64 needs { native } {
+    let db = prop(job,PARENT);
+    let tx = prop(job,TAG);
+    set(tx,IDENTIFIER,0);
+    if prop(job,IDENTIFIER) == SQL_TX_END { sql_end(db) } else { 0 }
+}
+fn sql_abort_tx(job:u64) -> unit needs { native } {
+    let conn = prop(prop(job,PARENT),TAG);
+    let tx = prop(job,TAG);
+    if conn != 0 && prop(conn,FIRST) == tx {
+        let parent = prop(tx,PARENT);
+        if parent == 0 { sql_rollback(conn); sql_clear_transaction(conn) } else {
+            set(conn,FIRST,parent);
+            if prop(job,IDENTIFIER) == SQL_TX_END { set(parent,BOLD,1) }
+        }
+    }
+}

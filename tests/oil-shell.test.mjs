@@ -386,10 +386,40 @@ test('agent paths use the simulated finger, honor a final hold and leave replace
   assert.match((await perform('touch',{action:'cancel'})).error,/manual touch/)
   gestures.cancel()
   assert.match((await perform('tap',{...normal,x:1e308,duration:1})).error,/outside screen/)
+  const second={...normal,x:.7,action:'down',finger:2}
+  assert.match((await perform('touch',second)).error,/second finger/)
+  state.session.multiTouch=()=>true
+  state.session.secondTouch=(action,p)=>calls.push([action+'2',p.x,p.y])
+  state.session.cancelFirst=()=>calls.push('cancel1')
+  assert.ok((await perform('touch',second)).result.touch.down)
+  assert.match((await perform('touch',second)).error,/already down/)
+  assert.ok((await perform('tap',{...normal,duration:55})).result)
+  assert.equal(gestures.state,undefined)
+  assert.equal(gestures.secondState.x,Math.round(display.px*.7))
+  const rightOnly=(await perform('status',{})).result
+  assert.equal(rightOnly.touch,undefined)
+  assert.deepEqual(rightOnly.secondTouch,{...gestures.secondState})
   assert.ok((await perform('touch',{...normal,action:'down'})).result.touch.down)
+  const together=(await perform('inspect',{})).result
+  assert.equal(together.touch.down,true)
+  assert.equal(together.secondTouch.x,rightOnly.secondTouch.x)
+  assert.equal((await perform('touch',{action:'cancel'})).result.touch,null)
+  assert.equal(calls.at(-1),'cancel1')
+  const moved=(await perform('touch',{...second,action:'move',x:.81})).result.touch
+  assert.ok(moved.down)
+  assert.equal(moved.x,Math.round((display.px-1)*.81))
+  assert.equal((await perform('touch',{action:'up',finger:2})).result.touch,null)
+  assert.equal(Object.hasOwn((await perform('status',{})).result,'secondTouch'),false)
+  assert.deepEqual(calls.at(-1),['up2',moved.x,moved.y])
+  gestures.touch('down',{x:100,y:500})
+  assert.match((await perform('touch',second)).error,/manual touch/)
+  gestures.cancel()
+  assert.ok((await perform('touch',{...normal,action:'down'})).result.touch.down)
+  assert.ok((await perform('touch',second)).result.touch.down)
   assert.ok((await perform('touch',{...normal,action:'move',x:.1})).result.touch.down)
   pagehide()
-  assert.equal(calls.at(-1),'cancel')
+  assert.deepEqual(calls.slice(-2).map(v=>typeof v==='string'?v:v[0]),['cancel2','cancel'])
+  assert.equal(gestures.secondState,undefined)
   assert.equal(gestures.state,undefined)
 })
 
@@ -574,6 +604,10 @@ test('Unity screenshots wait for a game frame at native dimensions and abort cle
   await Promise.resolve()
   assert.equal(finished,false)
   target.width++
+  target.last=41
+  gamePage.simFrame()
+  await Promise.resolve()
+  assert.equal(finished,false)
   target.last=42
   gamePage.simFrame()
   const copy=await shot
@@ -597,6 +631,7 @@ test('Unity screenshots wait for a game frame at native dimensions and abort cle
   await assert.rejects(stuck,/did not draw a frame/)
   assert.equal(timers.size,0)
   session.quality('native')
+  gamePage.simFrame()
   gamePage.simFrame()
   assert.equal(await session.snapshot(),target)
   session.quality('auto')
@@ -862,6 +897,7 @@ test('live FPS and samples distinguish engine bursts, idle rAFs, background work
   assert.equal(result.backgrounded,false)
   assert.deepEqual({...result.inputToVisibleUpdate},
     {events:2,groups:1,coalescedEvents:1,unobservedEvents:0,minMs:12,meanMs:12,maxMs:12})
+  assert.deepEqual({...result.inputToDraw},{groups:1,minMs:12,meanMs:12,maxMs:12})
   assert.equal(raf.size,0)
   until(1017)
   assert.equal(meter.fps,60)
@@ -878,6 +914,7 @@ test('live FPS and samples distinguish engine bursts, idle rAFs, background work
   assert.equal(quiet.estimatedVisibleFps,0)
   assert.equal(quiet.frames,0)
   assert.equal(quiet.inputToVisibleUpdate.meanMs,null)
+  assert.deepEqual({...quiet.inputToDraw},{groups:0,minMs:null,meanMs:null,maxMs:null})
   assert.equal(quiet.p95FrameMs,null)
   const switched=meter.sample(500)
   meter.frame()

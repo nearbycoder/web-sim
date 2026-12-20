@@ -2,8 +2,28 @@
 // written in one contiguous transfer. The offset slots are at words 4,6,...
 // in the record, following the 3-word header and first element metadata.
 const TUPLE_WORDS:u64 = 204800;
+const FIRST_ARRAY:u64 = 65536;
 record TupleShape(size:u64,mask:u64,spare:bool);
 extern fn store_cstring(value:u64) -> u64 needs {native};
+
+// In (T, [T]) the second field can be SayAAG. Its AA refers to the
+// tuple's first nominal, so a standalone lookup would lose the element.
+private fn first_array_type() -> u64 needs {native} {
+    let first=ref_item(call_field("parts"),0);
+    let key=concat_text(text("Say["),concat_text(get_ref(first,"name"),text("]G")));
+    let cached=map_get(guest_state("metadata"),key);
+    if cached!=0 { as_number(cached) } else {
+        let meta=framework_ref(generic_key(text("Array"),key),9);
+        let ref=new_record();
+        let parts=new_array();
+        append(parts,first);
+        set_ref(ref,"key",key);
+        set_ref(ref,"parts",parts);
+        set_ref(by_address("typesByAddress",meta),"typeref",ref);
+        map_set(guest_state("metadata"),key,numeric_ref(meta));
+        meta
+    }
+}
 
 // Recursive guest lookups can enter another tuple and replace the parser
 // cells. Keep spans, results and labels in this entry's private frame.
@@ -21,7 +41,9 @@ export fn resolve_tuple_items(p:u64,count:u64,optional:bool) -> u64 needs {nativ
         let at=wrap_mul(i,5);
         let start=number_item(spans,at);
         let n=number_item(spans,sat_add(at,1));
-        append_number(items,lookup_ref(sat_add(p,start),n));
+        let type=if number_item(spans,sat_add(at,2))==FIRST_ARRAY { first_array_type() }
+            else { lookup_ref(sat_add(p,start),n) };
+        append_number(items,type);
         let label=number_item(spans,sat_add(at,3));
         let size=number_item(spans,sat_add(at,4));
         append(labels,substring(key,label,sat_add(label,size)));
@@ -134,7 +156,9 @@ private fn parsed_fields(key:bytes, references:u64, optional:bool) -> u64 needs 
                 let target = 8+number*5;
                 let start = cell(1);
                 save(4,0);
-                token(key);
+                if number>0 && cell(9)==5 && cell(10)==1 && at(key,cell(0),"SayAAG") {
+                    move(6); save(4,FIRST_ARRAY)
+                } else { token(key) };
                 while cell(6) == 0 && cell(3) > 0 { token(key) };
                 if cell(6) != 0 { break };
                 save(target,start);
@@ -164,7 +188,7 @@ export fn tuple_fields(key:bytes,references:u64) -> u64 needs {native} {
 private fn concrete_fields(count:u64) -> bool needs {native} {
     fold i in range(count) with ok=true {
         let ref=cell(wrap_add(10,wrap_mul(i,5)));
-        if ref==0 || !ok { ok } else {
+        if ref==0 || ref==FIRST_ARRAY || !ok { ok } else {
             let index=sat_sub(ref,1);
             let flags=argument_flags(index);
             if flags==0 { argument_width(index)!=0 } else { (flags & 2)==0 }
@@ -183,7 +207,7 @@ private fn measure_tuple(count:u64,optional:bool,opaque:bool) -> TupleShape need
         let offset=sat_add(shape.size,mask) & (18446744073709551615 ^ mask);
         save(sat_add(position,1),offset);
         let kind=if optional && !shape.spare { representation(meta) } else { 0 };
-        let spare=shape.spare || optional && (kind==1 || kind==2 || load_u32(sat_add(v,84))!=0);
+        let spare=shape.spare || optional && (kind!=0 || load_u32(sat_add(v,84))!=0);
         TupleShape(sat_add(offset,size),if mask>shape.mask { mask } else { shape.mask },spare)
     }
 }
@@ -225,6 +249,12 @@ fn build_tuple(p:u64,key:bytes,refs:u64) -> u64 needs {native} {
         save(TUPLE_WORDS+1,count);
         save(TUPLE_WORDS+2,labels);
         write_buffer(meta,TUPLE_WORDS*8,wrap_add(24,wrap_mul(count,16)));
+        // The native fast path tests the first word only. A tuple may use
+        // a later element's spare inhabitants for Optional.none.
+        if optional {
+            set_bool(by_address("typesByAddress",meta),"tupleTag",true);
+            mark_tagged_enum(meta)
+        };
         if optional { tuple_type(optional_size(shape.size,boolean(shape.spare)),true) } else { meta }
     }
 }

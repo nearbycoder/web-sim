@@ -121,6 +121,25 @@ cases.UnsignedWidening = `
       result += Integer.toUnsignedLong(i) + ";";
     return result;`
 
+cases.FloorDivisionAndModulo = `
+    StringBuilder out = new StringBuilder();
+    for (long x : new long[]{Long.MIN_VALUE,Long.MAX_VALUE,Integer.MIN_VALUE,-86400001L,-1L,0L,1L,86400001L}) {
+        for (int y : new int[]{Integer.MIN_VALUE,-7,-1,1,7,86400000}) {
+            out.append(Math.floorDiv(x,y)).append(':').append(Math.floorMod(x,y)).append('/');
+            out.append(Math.floorDiv((int)x,y)).append(':').append(Math.floorMod((int)x,y)).append('/');
+        }
+        for (long y : new long[]{Long.MIN_VALUE,-1L,86400000L,Long.MAX_VALUE}) {
+            out.append(Math.floorDiv(x,y)).append(':').append(Math.floorMod(x,y)).append('/');
+        }
+    }
+    try { Math.floorDiv(1,0); } catch (ArithmeticException e) { out.append('a'); }
+    try { Math.floorDiv(1L,0); } catch (ArithmeticException e) { out.append('b'); }
+    try { Math.floorDiv(1L,0L); } catch (ArithmeticException e) { out.append('c'); }
+    try { Math.floorMod(1,0); } catch (ArithmeticException e) { out.append('d'); }
+    try { Math.floorMod(1L,0); } catch (ArithmeticException e) { out.append('e'); }
+    try { Math.floorMod(1L,0L); } catch (ArithmeticException e) { out.append('f'); }
+    return out.toString();`
+
 cases.LiteralDivision = `
     int x = Integer.parseInt("-123456");
     String result = "";

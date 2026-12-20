@@ -1,0 +1,159 @@
+const DIFF_COUNT:u64 = 2;
+const DIFF_MS:u64 = 3;
+
+fn unit_delta(unit:u64,n:u64) -> u64 needs {native} {
+    let delta = object();
+    put(delta,unit_key(unit),signed_number(n));
+    delta
+}
+private fn component(c:u64,key:bytes,default_value:u64) -> u64 needs {native} {
+    if prop(c,key) == 0 { default_value } else { number(c,key) }
+}
+private fn subday_ms(c:u64) -> u64 needs {native} {
+    let ns = prop(c,"nanosecond");
+    let fract = if is_number(ns) { round_int(divide(float_bits(ns),real(1000000))) } else { 0 };
+    if magnitude(number(c,"hour")) > 2400000000 || magnitude(number(c,"minute")) > 144000000000 ||
+       magnitude(number(c,"second")) > 8640000000000 || magnitude(fract) > MAX_DATE_MS { INVALID_TIME }
+    else { wrap_add(clock_ms(c),fract) }
+}
+fn components_date(c:u64,cal:u64,zone:u64) -> u64 needs {native} {
+    let zone_value = prop(c,"timeZone");
+    let tz = if truth(zone_value) { effective_zone(zone_value) } else { zone };
+    let year = component(c,"year",2001);
+    let days = if prop(c,"day") == 0 && prop(c,"weekOfYear") != 0 {
+        let first = first_weekday(cal);
+        let start = first_week(component(c,"yearForWeekOfYear",year),first,minimum_days(cal));
+        let offset = sat_sub(sat_add(component(c,"weekday",first),7),first)%7;
+        wrap_add(start,wrap_add(wrap_mul(wrap_sub(number(c,"weekOfYear"),1),7),offset))
+    } else {
+        leap_adjusted_date(year,component(c,"month",1),component(c,"day",1),false)
+    };
+    from_local(local_ms(days,subday_ms(c)),tz)
+}
+
+private fn add_days(f:u64,years:u64,months:u64,days:u64) -> u64 needs {native} {
+    let y = wrap_add(number(f,"year"),years);
+    let m = wrap_add(number(f,"month"),months);
+    let calendar_day = leap_adjusted_date(y,m,number(f,"day"),true);
+    if !valid_time(calendar_day) || magnitude(days) > 200000000 { INVALID_TIME } else { wrap_add(calendar_day,days) }
+}
+
+// Day, week, month and year components move in the local calendar. Hours,
+// minutes and seconds are elapsed intervals even on 23- and 25-hour days.
+fn calendar_add(c:u64,ms:u64,zone:u64) -> u64 needs {native} {
+    let years = number(c,"year");
+    let months = wrap_add(number(c,"month"),wrap_mul(number(c,"quarter"),3));
+    let weeks = wrap_add(number(c,"weekOfYear"),number(c,"weekOfMonth"));
+    let days = wrap_add(wrap_add(number(c,"day"),number(c,"weekday")),wrap_mul(weeks,7));
+    let subday = subday_ms(c);
+    if !valid_time(ms) || !valid_time(subday) { INVALID_TIME } else {
+        let base = if years == 0 && months == 0 && days == 0 { ms } else {
+            let f = zoned(ms,zone);
+            from_local(local_ms(add_days(f,years,months,days),clock_ms(f)),zone)
+        };
+        if valid_time(base) { wrap_add(base,subday) } else { INVALID_TIME }
+    }
+}
+
+private fn estimate(unit:u64,a:u64,b:u64) -> u64 needs {native} {
+    let years = wrap_sub(number(b,"year"),number(a,"year"));
+    if unit == YEAR { years } else {
+    if unit == MONTH {
+        wrap_add(wrap_mul(years,12),wrap_sub(number(b,"month"),number(a,"month")))
+    } else {
+        let days = wrap_sub(day_number(b),day_number(a));
+        if unit == DAY { days } else { trunc_div(days,7) }
+    }}
+}
+private fn past(ms:u64,end:u64,backward:bool) -> bool needs {native} {
+    !valid_time(ms) || (if backward { signed(ms) < signed(end) } else { signed(ms) > signed(end) })
+}
+private fn step(unit:u64,value:u64,start:u64,zone:u64) -> u64 needs {native} {
+    if value == 0 { start } else { calendar_add(unit_delta(unit,value),start,zone) }
+}
+private fn take_units(out:u64,unit:u64,start:u64,end:u64,zone:u64,end_fields:u64) -> u64 needs {native} {
+    let backward = signed(end) < signed(start);
+    let sign = if backward { wrap_sub(0,1) } else { 1 };
+    let guess = estimate(unit,zoned(start,zone),end_fields);
+    // A civil estimate can overshoot by one unit at a month-end, a clock
+    // change or a partial day. Bound corrections even at the TimeClip edge.
+    let initial = if (guess >= SIGN) == backward { guess } else { 0 };
+    save(DIFF_COUNT,initial);
+    save(DIFF_MS,step(unit,initial,start,zone));
+    for i in range(3) {
+        let count = cell(DIFF_COUNT);
+        if count != 0 && past(cell(DIFF_MS),end,backward) {
+            let prior = wrap_sub(count,sign);
+            save(DIFF_COUNT,prior);
+            save(DIFF_MS,step(unit,prior,start,zone))
+        } else {
+            let next = wrap_add(count,sign);
+            let ms = step(unit,next,start,zone);
+            if past(ms,end,backward) { break };
+            save(DIFF_COUNT,next);
+            save(DIFF_MS,ms)
+        }
+    };
+    put(out,unit_key(unit),signed_number(cell(DIFF_COUNT)));
+    cell(DIFF_MS)
+}
+private fn take_interval(out:u64,unit:u64,ms:u64,scale:u64) -> u64 needs {native} {
+    let count = f64_trunc_bits(divide(ms,real(scale)));
+    put(out,unit_key(unit),boxed(count));
+    minus(ms,times(count,real(scale)))
+}
+fn calendar_diff(mask:u64,from_date:u64,to_date:u64,zone:u64) -> u64 needs {native} {
+    let a = date_ms(from_date);
+    let b = date_ms(to_date);
+    let out = object();
+    if valid_time(a) && valid_time(b) {
+        let civil = (mask & (YEAR | MONTH | WEEK_OF_YEAR | WEEK_OF_MONTH | DAY)) != 0;
+        let end_fields = if civil { zoned(b,zone) } else { 0 };
+        let current = fold i in range(5) with from = a {
+            let unit = if i == 0 { YEAR } else { if i == 1 { MONTH } else {
+                if i == 2 { WEEK_OF_YEAR } else { if i == 3 { WEEK_OF_MONTH } else { DAY }}}};
+            if (mask & unit) != 0 { take_units(out,unit,from,b,zone,end_fields) } else { from }
+        };
+        // Only field extraction clips to milliseconds. Keep the fractional
+        // remainder when a caller asks for second or nanosecond precision.
+        let rest = if civil { minus(unix_ms(to_date),real(current)) }
+                   else { times(minus(float_bits(to_date),float_bits(from_date)),real(1000)) };
+        let after_h = if (mask & HOUR) != 0 { take_interval(out,HOUR,rest,3600000) } else { rest };
+        let after_m = if (mask & MINUTE) != 0 { take_interval(out,MINUTE,after_h,60000) } else { after_h };
+        let after_s = if (mask & SECOND) != 0 { take_interval(out,SECOND,after_m,1000) } else { after_m };
+        if (mask & NANOSECOND) != 0 { put(out,"nanosecond",boxed(rounded(times(after_s,real(1000000))))) }
+    };
+    out
+}
+
+fn same_day(a:u64,b:u64,zone:u64) -> bool needs {native} {
+    valid_time(a) && valid_time(b) && day_number(zoned(a,zone)) == day_number(zoned(b,zone))
+}
+fn relative_day(ms:u64,zone:u64,delta:u64) -> bool needs {native} {
+    valid_time(ms) && day_number(zoned(ms,zone)) == wrap_add(day_number(zoned(now_ms(),zone)),delta)
+}
+fn weekend(ms:u64,zone:u64,cal:u64) -> bool needs {native} {
+    let day = number(zoned(ms,zone),"weekday");
+    let days = prop(locale_week(locale_of(cal)),"weekend");
+    if is_array(days) {
+        // Intl uses Monday = 1, while Calendar starts its numbering at Sunday.
+        let index = if day == 1 { 7 } else { sat_sub(day,1) };
+        contains_value(days,integer(index))
+    } else { day == 1 || day == 7 }
+}
+fn compare_dates(a:u64,b:u64,unit:u64,zone:u64) -> u64 needs {native} {
+    let left = zoned(a,zone);
+    let right = zoned(b,zone);
+    let cmp = fold i in range(7) with result = 0 {
+        if result != 0 { result } else {
+            let part = if i == 6 { NANOSECOND } else { fold j in range(i) with u = YEAR { wrap_mul(u,2) } };
+            let key = if part == NANOSECOND { "ms" } else { unit_key(part) };
+            let x = number(left,key);
+            let y = number(right,key);
+            if x != y { if signed(x) < signed(y) { wrap_sub(0,1) } else { 1 } } else {
+                if part == unit { 2 } else { 0 }
+            }
+        }
+    };
+    if left == 0 || right == 0 || cmp == 2 { 0 } else { cmp }
+}

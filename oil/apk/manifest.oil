@@ -23,6 +23,11 @@ const WIDGET_NAME: u64 = 100;
 const WIDGET_UPDATE: u64 = 101;
 const WIDGET_METADATA: u64 = 102;
 const WIDGET_COUNT: u64 = 103;
+const ROUND_ICON_REF: u64 = 104;
+const ACTIVITY_ICON: u64 = 105;
+const LAUNCHER_ICON: u64 = 106;
+const STARTUP_PROVIDER:u64 = 116;
+const STARTUP_LIFECYCLE:u64 = 117;
 const TAGS: u64 = 128;
 // android.R.attr from the same API 35 platform as the guest's SDK_INT.
 const NAME_ID: u64 = 16842755;
@@ -101,12 +106,20 @@ private fn permission(ext:u64) -> unit needs {native} {
     let name=restricted_attr(ext,"name",NAME_ID);
     let value=attr_string(name);
     emit("permission",cell(XML_POOL),value);
-    if name!=0 && named(value,"android.permission.INTERNET") {
+    if name!=0 && value!=NO_INDEX {
         let android=attribute_id(name)==NAME_ID ||
             named(u32le(name),"http://schemas.android.com/apk/res/android");
         let maximum=restricted_attr(ext,"maxSdkVersion",MAX_SDK_ID);
         if android && u8(offset(name)+15)==3 &&
-           (maximum==0 || attr_number(maximum,0)>=35) { save(INTERNET,1) }
+           (maximum==0 || attr_number(maximum,0)>=35) {
+            if named(value,"android.permission.INTERNET") { save(INTERNET,1) };
+            // Keep the installed permission names separate from the
+            // display list, which includes permissions for older SDKs.
+            let mark=scope_mark();
+            emit("servicePermission",cell(XML_POOL),value);
+            append(cell(SERVICE_PERMISSIONS),prop(cell(FIELDS),"servicePermission"));
+            scope_release(mark)
+        }
     }
 }
 private fn resource_attr(p: u64, slot: u64, field: bytes) -> unit needs { native } {
@@ -114,6 +127,13 @@ private fn resource_attr(p: u64, slot: u64, field: bytes) -> unit needs { native
         let at = offset(p);
         if u8(at+15) == 1 { save(slot,u32le(at+16)) }
         else { emit(field,cell(XML_POOL),attr_string(at)) }
+    }
+}
+private fn icon_ref(p:u64) -> u64 needs { native } {
+    if p == 0 { 0 } else {
+        let at = offset(p);
+        let kind = u8(at+15);
+        if kind == 1 || kind == 7 { u32le(at+16) } else { 0 }
     }
 }
 private fn root_tag(ext: u64, tag: u64) -> unit needs { native } {
@@ -132,9 +152,18 @@ private fn application_tag(ext: u64, tag: u64) -> unit needs { native } {
         emit("application",cell(XML_POOL),attr_string(attr(ext,"name")));
         let config=restricted_attr(ext,"networkSecurityConfig",NETWORK_CONFIG_ID);
         number_field("networkSecurityConfig",if config==0 { 0 } else { 1 });
+        // Seeing an attribute by name OR ID restricts transport. Only an
+        // unambiguous, typed Android reference can qualify for inspection.
+        if config != 0 && attribute_id(config) == NETWORK_CONFIG_ID &&
+            named(u32le(config),"http://schemas.android.com/apk/res/android") &&
+            named(u32le(offset(config)+4),"networkSecurityConfig") &&
+            u32le(offset(config)+8) == NO_INDEX && u32le(offset(config)+12) == 16777224 {
+            save(POLICY_ID,u32le(offset(config)+16))
+        };
         number_field("requiresSplits",if attr_number(attr(ext,"isSplitRequired"),0) == 0 { 0 } else { 1 });
         resource_attr(attr(ext,"label"),LABEL_REF,"title");
-        resource_attr(attr(ext,"icon"),ICON_REF,"icon")
+        save(ICON_REF,icon_ref(attr(ext,"icon")));
+        save(ROUND_ICON_REF,icon_ref(attr(ext,"roundIcon")))
     };
     if named(tag,"uses-permission") || named(tag,"uses-permission-sdk-23") {
         permission(ext)
@@ -145,6 +174,51 @@ private fn application_tag(ext: u64, tag: u64) -> unit needs { native } {
         number_field("minimum",cell(MANIFEST_MINIMUM));
         number_field("target",cell(MANIFEST_TARGET))
     }
+}
+// Only local, enabled, non-isolated services are reachable by this VM.
+// A name on another process, a component alias or an implicit intent
+// cannot cause an external service to be launched.
+private fn service_tag(ext:u64) -> unit needs { native } {
+    let field=framework_attr(ext,"name",NAME_ID);
+    let name=attr_string(field);
+    let enabled=framework_attr(ext,"enabled",16842766);
+    let isolated=framework_attr(ext,"isolatedProcess",16843689);
+    let external=framework_attr(ext,"externalService",16844046);
+    // A resource-valued restriction may be device-specific. Only expose
+    // services whose local, enabled state can be determined here.
+    if field!=0 && u8(offset(field)+15)==3 && name!=NO_INDEX &&
+        (enabled==0 || attr_number(enabled,0)!=0) && framework_attr(ext,"process",16842769)==0 &&
+        (isolated==0 || attr_number(isolated,1)==0) && (external==0 || attr_number(external,1)==0) {
+        expect(size(cell(SERVICE_DECLARATIONS))<128);
+        let mark=scope_mark();
+        emit("serviceName",cell(XML_POOL),name);
+        let service=object();
+        put(service,"name",class_name(prop(cell(FIELDS),"bundle"),prop(cell(FIELDS),"serviceName")));
+        put_number(service,"types",attr_number(framework_attr(ext,"foregroundServiceType",16844185),0));
+        append(cell(SERVICE_DECLARATIONS),service);
+        scope_release(mark)
+    }
+}
+// AndroidX startup metadata is local to a provider in this process.
+// Only literal Android attributes are eligible. Unresolved resources and
+// ambiguous declarations cannot enable an initializer.
+private fn startup_text(ext:u64,key:bytes,id:u64) -> u64 needs { native } {
+    let at=framework_attr(ext,key,id);
+    if at!=0 && u8(offset(at)+15)==3 && named(u32le(offset(at)+4),key) &&
+        named(u32le(offset(at)),"http://schemas.android.com/apk/res/android") &&
+        (attribute_id(at)==id || attribute_id(at)==0) { attr_string(at) } else { NO_INDEX }
+}
+private fn startup_enabled(ext:u64) -> bool needs { native } {
+    let at=restricted_attr(ext,"enabled",16842766);
+    at==0 || named(u32le(offset(at)),"http://schemas.android.com/apk/res/android") &&
+        named(u32le(offset(at)+4),"enabled") && attr_number(at,0)!=0
+}
+private fn process_provider(ext:u64) -> bool needs { native } {
+    let authority=startup_text(ext,"authorities",16842776);
+    u32le(offset(ext))==NO_INDEX && authority!=NO_INDEX && !named(authority,"") &&
+        named(startup_text(ext,"name",NAME_ID),"androidx.startup.InitializationProvider") &&
+        restricted_attr(ext,"process",16842769)==0 &&
+        startup_enabled(cell(APPLICATION_EXT)) && startup_enabled(ext)
 }
 private fn opening(node: u64, end: u64) -> unit needs { native } {
     let p = offset(node);
@@ -162,6 +236,10 @@ private fn opening(node: u64, end: u64) -> unit needs { native } {
     if depth == 0 { root_tag(ext,tag) };
     if depth == 1 { application_tag(ext,tag) };
     if depth == 2 && named(cell(TAGS+1),"application") {
+        if named(tag,"provider") {
+            save(STARTUP_PROVIDER,if process_provider(ext) { 1 } else { 0 })
+        };
+        if named(tag,"service") { service_tag(ext) };
         if named(tag,"receiver") && attr_number(framework_attr(ext,"enabled",16842766),1)!=0 {
             save(WIDGET_NAME,attr_string(framework_attr(ext,"name",NAME_ID)));
             save(WIDGET_UPDATE,0);save(WIDGET_METADATA,0)
@@ -170,8 +248,16 @@ private fn opening(node: u64, end: u64) -> unit needs { native } {
         if (alias || named(tag,"activity")) && attr_number(attr(ext,"enabled"),1) != 0 {
             let field = if alias { "targetActivity" } else { "name" };
             save(ACTIVITY,attr_string(attr(ext,field)));
+            let icon = icon_ref(attr(ext,"icon"));
+            save(ACTIVITY_ICON,if icon != 0 { icon } else { icon_ref(attr(ext,"roundIcon")) });
             save(ORIENTATION,attr_number(attr(ext,"screenOrientation"),NO_INDEX))
         }
+    };
+    if depth==3 && cell(STARTUP_PROVIDER)==1 && named(tag,"meta-data") && u32le(ext)==NO_INDEX &&
+        named(startup_text(ext,"name",NAME_ID),"androidx.lifecycle.ProcessLifecycleInitializer") {
+        let enabled=cell(STARTUP_LIFECYCLE)==0 && restricted_attr(ext,"resource",16842789)==0 &&
+            named(startup_text(ext,"value",16842788),"androidx.startup");
+        save(STARTUP_LIFECYCLE,if enabled { 1 } else { 2 })
     };
     if cell(WIDGET_NAME)!=NO_INDEX {
         if depth==3 && named(tag,"meta-data") &&
@@ -202,6 +288,7 @@ private fn closing(node: u64, end: u64) -> unit needs { native } {
     if depth == 3 && cell(FILTER) == 1 {
         if cell(MAIN) == 1 && cell(CATEGORY) == 1 && cell(LAUNCHER) == 0 {
             emit("activity",cell(XML_POOL),cell(ACTIVITY));
+            save(LAUNCHER_ICON,cell(ACTIVITY_ICON));
             let o = cell(ORIENTATION);
             number_field("landscape",if o == 0 || o == 6 || o == 8 || o == 11 { 1 } else { 0 });
             save(LAUNCHER,1)
@@ -214,14 +301,18 @@ private fn closing(node: u64, end: u64) -> unit needs { native } {
             emit("widgetProvider",cell(XML_POOL),cell(WIDGET_NAME));
             save(WIDGET_COUNT,sat_add(cell(WIDGET_COUNT),1))
         };
+        save(STARTUP_PROVIDER,0);
         save(WIDGET_NAME,NO_INDEX); save(ACTIVITY,NO_INDEX)
     }
 }
 
 fn manifest(n: u64) -> bool needs { native } {
     for i in range(32) { save(i,0) };
+    save(POLICY_ID,0); save(POLICY_VARIANTS,0);
     save(ACTIVITY,NO_INDEX);
+    save(ROUND_ICON_REF,0); save(ACTIVITY_ICON,0); save(LAUNCHER_ICON,0);
     save(WIDGET_NAME,NO_INDEX); save(WIDGET_COUNT,0);
+    save(STARTUP_PROVIDER,0); save(STARTUP_LIFECYCLE,0);
     let end = input(n,3);
     while cell(CURSOR) < end {
         let p = offset(cell(CURSOR));
@@ -242,9 +333,10 @@ fn manifest(n: u64) -> bool needs { native } {
         save(CURSOR,next)
     };
     expect(cell(ROOT) == 1 && cell(DEPTH) == 0);
+    if end != cell(LIMIT) || cell(MANIFEST_TARGET) < 28 { save(POLICY_ID,0) };
     if cell(APP) != 1 { invalid("This APK does not contain an Android application.") };
     number_field("internet",cell(INTERNET));
     number_field("applicationFlags",application_flags());
-    cell(LABEL_REF) != 0 || cell(ICON_REF) != 0 || cell(VERSION_REF) != 0
+    cell(LABEL_REF) != 0 || cell(VERSION_REF) != 0 || has_launcher_icon()
 }
 

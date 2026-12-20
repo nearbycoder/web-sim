@@ -1,0 +1,156 @@
+record Upsert(clause:u64, conflict:u64);
+
+private fn insert_positions(write:Mutation) -> u64 needs {native} {
+    let names = prop(write.stmt, "columns");
+    let columns = prop(write.table, "columns");
+    let positions = array();
+    if names != 0 {
+        for i in range(size(names)) {
+            let name = item(names, i);
+            let index = map_get(prop(write.table, "colIndex"), lower(name));
+            if index == 0 { sql_error("", format2("table %1 has no column named %2", prop(write.table, "name"), name)) };
+            append(positions, index)
+        }
+    } else {
+        if !truth(prop(write.stmt, "defaultValues")) {
+            for i in range(size(columns)) { append(positions, integer(i)) }
+        }
+    };
+    positions
+}
+
+// Materialize SELECT and VALUES before the first insert, including when the
+// SELECT reads its own target table. No partial statement becomes visible.
+private fn insert_input(write:Mutation, width:u64) -> u64 needs {native} {
+    if truth(prop(write.stmt, "defaultValues")) { single(array()) } else {
+        let values = prop(write.stmt, "values");
+        let input = if values != 0 { values } else {
+            prop(query_ast(write.db, prop(write.stmt, "select"), write.bindings, 0, 0), "rows")
+        };
+        let result = array();
+        let scope = Scope(write.db, 0, write.bindings, 0);
+        let saved = mark();
+        for i in range(size(input)) {
+            reset(saved);
+            let row = item(input, i);
+            if size(row) != width {
+                sql_error("", format2("%1 values for %2 columns", integer(size(row)), integer(width)))
+            };
+            append(result, if values == 0 { row } else { evaluate_list(scope, row) })
+        };
+        reset(saved);
+        result
+    }
+}
+
+private fn assigned_rowid(write:Mutation, values:u64) -> u64 needs {native} {
+    if negative_int(write.rowid_index) { next_rowid(write.table) } else {
+        let value = item(values, write.rowid_index);
+        let rowid = if value == 0 { next_rowid(write.table) } else {
+            let id = as_integer(value);
+            if !less_than(id, prop(write.table, "nextRowid")) {
+                put(write.table, "nextRowid", add_numbers(id, int_value(1)))
+            };
+            id
+        };
+        replace(values, write.rowid_index, rowid);
+        rowid
+    }
+}
+
+private fn insert_candidate(write:Mutation, positions:u64, specified:u64, input:u64) -> u64 needs {native} {
+    let columns = prop(write.table, "columns");
+    let values = array();
+    for i in range(size(positions)) { assign_value(write.table, values, item(positions, i), item(input, i)) };
+    for i in range(size(columns)) {
+        if element_at(specified, i) == 0 {
+            replace(values, i, default_value(write.db, item(columns, i), write.bindings))
+        }
+    };
+    let rowid = assigned_rowid(write, values);
+    let ignore = is_text(prop(write.stmt, "conflictAction"), "IGNORE");
+    if valid_values(write.table, values, ignore) { row_record(rowid, values) } else { 0 }
+}
+
+private fn matching_constraint(target:u64, columns:u64) -> bool needs {native} {
+    if target == 0 { true } else {
+    if size(columns) != size(target) { false } else {
+        fold i in range(size(columns)) with matches = true {
+            matches && includes(target, item(columns, i))
+        }
+    }}
+}
+
+private fn upsert_clause(clauses:u64, conflicts:u64) -> Upsert needs {native} {
+    fold i in range(size(clauses)) with selected = Upsert(0, 0) {
+        if selected.clause != 0 { selected } else {
+            let clause = item(clauses, i);
+            let names = prop(clause, "targetCols");
+            let target = if names == 0 { 0 } else { array() };
+            for j in range(size(names)) { append(target, lower(item(names, j))) };
+            fold k in range(size(conflicts)) with found = selected {
+                let conflict = item(conflicts, k);
+                if found.clause == 0 && matching_constraint(target, prop(conflict, "cols")) {
+                    Upsert(clause, conflict)
+                } else { found }
+            }
+        }
+    }
+}
+
+private fn update_existing(write:Mutation, candidate:u64, upsert:Upsert) -> u64 needs {native} {
+    let clause = upsert.clause;
+    if is_text(prop(clause, "action"), "NOTHING") { 0 } else {
+        let existing = writable_row(write, number(upsert.conflict, "rowIdx"));
+        let ctx = upsert_context(write.table, write.alias, existing, candidate);
+        let predicate = prop(clause, "where");
+        if predicate != 0 && !sql_true(eval_node(write.db, predicate, ctx, write.bindings, 0)) { 0 } else {
+            let updated = update_row(write, existing, ctx, prop(clause, "sets"), 0);
+            existing
+        }
+    }
+}
+
+private fn append_candidate(write:Mutation, candidate:u64) -> u64 needs {native} {
+    append(prop(write.table, "rows"), candidate);
+    if write.owned != 0 { map_set(write.owned, candidate, candidate) };
+    put(write.db, "lastInsertRowid", prop(candidate, "_rowid"));
+    candidate
+}
+
+private fn insert_one(write:Mutation, candidate:u64) -> u64 needs {native} {
+    let conflicts = conflicting_rows(write.db, write.table, write.indexes, candidate, 0, 0);
+    if size(conflicts) == 0 { append_candidate(write, candidate) } else {
+        let upsert = upsert_clause(prop(write.stmt, "upserts"), conflicts);
+        let action = prop(write.stmt, "conflictAction");
+        if upsert.clause != 0 { update_existing(write, candidate, upsert) } else {
+        if is_text(action, "IGNORE") { 0 } else {
+        if is_text(action, "REPLACE") {
+            let removed = new_map();
+            mark_conflicts(write.table, removed, conflicts);
+            remove_rows(write.table, removed);
+            append_candidate(write, candidate)
+        } else {
+            constraint_error(write.table, item(conflicts, 0), true);
+            0
+        }}}
+    }
+}
+
+fn insert_rows(write:Mutation) -> u64 needs {native} {
+    let positions = insert_positions(write);
+    let input = insert_input(write, size(positions));
+    let specified = byte_buffer(size(prop(write.table, "columns")));
+    for i in range(size(positions)) { set_element(specified, index_arg(item(positions, i)), 1) };
+    let changed = array();
+    let saved = mark();
+    for i in range(size(input)) {
+        reset(saved);
+        let candidate = insert_candidate(write, positions, specified, item(input, i));
+        if candidate == 0 { continue };
+        let result = insert_one(write, candidate);
+        if result != 0 { append(changed, result) }
+    };
+    reset(saved);
+    changed
+}

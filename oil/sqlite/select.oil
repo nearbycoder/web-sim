@@ -1,0 +1,114 @@
+// Keep only a SELECT's result and, when needed, the contexts for ORDER BY.
+// Per-row temporary handles are retired after use, including filtered rows.
+fn order_entry(row:u64, ctx:u64) -> u64 needs {native} {
+    let entry = object();
+    put(entry, "row", row);
+    put(entry, "ctx", ctx);
+    entry
+}
+
+private fn group_definitions(keys:u64, sources:u64, outer:u64) -> u64 needs {native} {
+    let terms = array();
+    for i in range(size(keys)) {
+        let field = object();
+        put(field, "expr", item(keys, i));
+        append(terms, field)
+    };
+    project_columns(terms, sources, outer)
+}
+
+private fn passes(scope:Scope, predicate:u64, ctx:u64) -> bool needs {native} {
+    predicate == 0 || sql_true(eval_node(scope.db, predicate, ctx, scope.bindings, scope.ctes))
+}
+
+private fn select_groups(scope:Scope, stmt:u64, sources:u64, input:SourceRows) -> u64 needs {native} {
+    let keys = prop(stmt, "groupBy");
+    let definitions = if keys != 0 { group_definitions(keys, sources, scope.ctx) } else { 0 };
+    let tuples = input.tuples;
+    let predicate = input.predicate;
+    // An ungrouped aggregate yields a single group even when it is empty.
+    let groups = if keys == 0 { single(array()) } else { array() };
+    let lookup = new_map();
+    let saved = mark();
+    for i in range(size(tuples)) {
+        reset(saved);
+        let tuple = item(tuples, i);
+        let ctx = if predicate != 0 || keys != 0 { joined_context(sources, tuple, scope.ctx) } else { 0 };
+        if !passes(scope, predicate, ctx) { continue };
+        if keys == 0 { append(item(groups, 0), tuple) } else {
+            let values = evaluate_list(Scope(ctx:ctx, ..scope), keys);
+            let key = tuple_key(values, definitions);
+            let group = map_get(lookup, key);
+            if group != 0 { append(group, tuple) } else {
+                let first = single(tuple);
+                map_set(lookup, key, first);
+                append(groups, first)
+            }
+        }
+    };
+    reset(saved);
+    groups
+}
+
+private fn group_context(sources:u64, group:u64, outer:u64) -> u64 needs {native} {
+    let tuple = if size(group) == 0 { null_tuple(sources, size(sources)) } else { item(group, 0) };
+    let ctx = joined_context(sources, tuple, outer);
+    put(ctx, "groupRows", group);
+    put(ctx, "sourceMetas", sources);
+    ctx
+}
+
+fn select_rows(scope:Scope, stmt:u64) -> u64 needs {native} {
+    let sources = array();
+    let source = source_tuples(scope, sources, prop(stmt, "from"), prop(stmt, "where"));
+    let fields = prop(stmt, "items");
+    let columns = expand_columns(fields, sources);
+    let definitions = project_columns(fields, sources, scope.ctx);
+    let grouped = aggregate_query(stmt);
+    let input = if grouped { select_groups(scope, stmt, sources, source) } else { source.tuples };
+    let predicate = if grouped { prop(stmt, "having") } else { source.predicate };
+    let seen = if truth(prop(stmt, "distinct")) { new_map() } else { 0 };
+    let order = prop(stmt, "orderBy");
+    let positions = if !grouped && size(sources) == 1 && size(input) >= 4 {
+        projection_positions(fields, sources)
+    } else { 0 };
+    let needs_context = positions == 0 || predicate != 0 || order != 0;
+    let projected = array();
+    let saved = mark();
+    for i in range(size(input)) {
+        reset(saved);
+        let current = item(input, i);
+        let ctx = if grouped { group_context(sources, current, scope.ctx) } else {
+            if needs_context { joined_context(sources, current, scope.ctx) } else { 0 }
+        };
+        if !passes(scope, predicate, ctx) { continue };
+        let row = if positions != 0 { project_positions(positions, current) }
+            else { project_row(fields, Scope(ctx:ctx, ..scope), false) };
+        if seen != 0 {
+            let key = tuple_key(row, definitions);
+            if map_has(seen, key) { continue };
+            map_set(seen, key, key)
+        };
+        append(projected, if order == 0 { row } else { order_entry(row, ctx) })
+    };
+    reset(saved);
+    let rows = if order == 0 { projected } else {
+        selected_rows(scope.db, projected, order, columns, definitions, scope.bindings, scope.ctes)
+    };
+    result_set(columns, apply_limit(rows, prop(stmt, "limit"), scope), definitions)
+}
+
+fn values_result(scope:Scope, stmt:u64) -> u64 needs {native} {
+    let lists = prop(stmt, "rows");
+    let rows = array();
+    let saved = mark();
+    for i in range(size(lists)) {
+        reset(saved);
+        let values = evaluate_list(scope, item(lists, i));
+        let row = array();
+        append_values(row, values);
+        append(rows, row)
+    };
+    reset(saved);
+    result_set(value_columns(item(rows, 0)), rows, 0)
+}

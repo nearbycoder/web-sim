@@ -5,7 +5,7 @@ import { SwiftUI } from './swiftui.mjs'
 // during the modifier call, before their temporary stack captures disappear.
 export class Alerts extends SwiftUI {
   get activeAlert() {
-    return this.pendingShare||this.modifiers.findLast(m=>m.alert&&m.shown&&m.level===this.sheets.length)
+    return this.pendingNotice||this.pendingShare||this.modifiers.findLast(m=>m.alert&&m.shown&&m.level===this.sheets.length)
   }
   get alert() {return this.activeAlert?.alert}
 

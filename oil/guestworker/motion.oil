@@ -1,0 +1,151 @@
+// Media time advances only in the foreground. Absolute CA start times,
+// display-link deadlines and SKScene deltas share this microsecond clock.
+// The browser owns one cancellable wake, never a repeating interval.
+const WALL_US:u64=136;
+const MEDIA_US:u64=137;
+const SUSPENDED:u64=138;
+const NEXT_US:u64=139;
+const LINK_US:u64=140;
+const LAYER_US:u64=141;
+const LAST_LAYER_US:u64=142;
+const TOUCH_VIEW:u64=143;
+const TOUCH_SCENE:u64=144;
+
+fn stop_media() -> unit needs {native} {
+    save(SUSPENDED,1);
+    scan_frames();
+    save(LAST_LAYER_US,0);
+    release_touch()
+}
+// Startup can spend significant time loading a guest before its first
+// frame. Start ticking the guest's initial timestamp once it is visible.
+export fn start_media(wall:u64,media:u64,paused:bool) -> unit needs {native} {
+    stop_media();
+    save(WALL_US,wall);
+    save(MEDIA_US,media);
+    save(SUSPENDED,if paused { 1 } else { 0 })
+}
+export fn sample_media(now:u64) -> u64 needs {native} {
+    if now>cell(WALL_US) {
+        if cell(SUSPENDED)==0 {
+            save(MEDIA_US,sat_add(cell(MEDIA_US),sat_sub(now,cell(WALL_US))))
+        };
+        save(WALL_US,now)
+    };
+    cell(MEDIA_US)
+}
+fn earlier(old:u64,due:u64) -> u64 {
+    if old==0 || (due!=0 && due<old) { due } else { old }
+}
+fn request_frame(due:u64) -> unit needs {native} {
+    save(NEXT_US,earlier(cell(NEXT_US),due))
+}
+fn period(fps:u64) -> u64 {
+    let rate=if fps<1 { 60 } else { if fps>120 { 120 } else { fps } };
+    1000000/rate
+}
+// Keep the original cadence through timer jitter. Missing several slots
+// costs a single update, and 30 Hz scenes share 60 Hz layer wakes.
+fn latest_slot(now:u64,due:u64,interval:u64) -> u64 {
+    let span=if interval<1 { 1 } else { interval };
+    if due==0 { now } else { sat_sub(now,sat_sub(now,due)%span) }
+}
+export fn scan_frames() -> unit needs {native} {
+    save(NEXT_US,0);
+    save(LINK_US,0);
+    save(LAYER_US,0)
+}
+export fn scene_deadline(last:u64,previous:u64,fps:u64) -> u64 needs {native} {
+    let interval=period(fps);
+    let due=if previous>last { previous } else { sat_add(latest_slot(last,previous,interval),interval) };
+    request_frame(due);
+    due
+}
+export fn display_deadline(due:u64) -> unit needs {native} {
+    save(LINK_US,earlier(cell(LINK_US),if due==0 { 1 } else { due }));
+    request_frame(cell(LINK_US))
+}
+export fn layer_deadline(start:u64,completed:bool,frozen:bool) -> unit needs {native} {
+    if !completed && !frozen {
+        let last=if cell(LAST_LAYER_US)==0 { cell(MEDIA_US) } else { cell(LAST_LAYER_US) };
+        let next=sat_add(last,period(60));
+        let due=if start>next { start } else { next };
+        save(LAYER_US,earlier(cell(LAYER_US),due));
+        request_frame(due)
+    }
+}
+export fn frame_deadline() -> u64 needs {native} {
+    if cell(LAYER_US)==0 { save(LAST_LAYER_US,0) }
+    else { if cell(LAST_LAYER_US)==0 { save(LAST_LAYER_US,cell(MEDIA_US)) } };
+    if cell(SUSPENDED)!=0 { 0 } else { cell(NEXT_US) }
+}
+export fn frame_delay(due:u64) -> u64 needs {native} {
+    let ms=sat_add(sat_sub(due,cell(MEDIA_US)),999)/1000;
+    if ms>2147483647 { 2147483647 } else { if ms==0 { 1 } else { ms } }
+}
+fn ready(due:u64) -> bool needs {native} {
+    due!=0 && due<=cell(MEDIA_US) && cell(SUSPENDED)==0
+}
+export fn scene_delta(last:u64,due:u64) -> u64 needs {native} {
+    if !ready(due) { 0 } else {
+        let elapsed=sat_sub(cell(MEDIA_US),last);
+        // Bound a long foreground stall, but allow the scene's own cadence.
+        let interval=sat_sub(due,last);
+        let cap=if interval>100000 { interval } else { 100000 };
+        if elapsed>cap { cap } else { elapsed }
+    }
+}
+fn advance_motion() -> unit needs {native} {
+    invoke("presentMotion");
+    invoke("advance")
+}
+fn step_motion() -> bool needs {native} {
+    if !perform("takeFrame") { false } else {
+        if !ready(cell(NEXT_US)) { invoke("armDelays"); false } else {
+            invoke("begin");
+            if ready(cell(LINK_US)) { invoke("stepLinks") };
+            if ready(cell(LAYER_US)) {
+                save(LAST_LAYER_US,latest_slot(cell(MEDIA_US),cell(LAYER_US),period(60)));
+                invoke("stepLayers")
+            };
+            invoke("stepScenes");
+            advance_motion();
+            true
+        }
+    }
+}
+
+// A contact stays with its original view and scene, including drags
+// outside the bounds. An ended or cancelled contact can never be reused.
+fn release_touch() -> unit needs {native} {
+    save(TOUCH_VIEW,0);
+    save(TOUCH_SCENE,0)
+}
+export fn touch_phase(action:bytes,view:u64,scene:u64,interactive:bool,inside:bool) -> bytes needs {native} {
+    let live=cell(SUSPENDED)==0 && view!=0 && scene!=0 && interactive;
+    if equal(action,"down") {
+        if live && inside && cell(TOUCH_VIEW)==0 {
+            save(TOUCH_VIEW,view);
+            save(TOUCH_SCENE,scene);
+            "began"
+        } else { "" }
+    } else { if view==0 || view!=cell(TOUCH_VIEW) { "" }
+    else { if !live || scene!=cell(TOUCH_SCENE) { release_touch(); "" }
+    else { if equal(action,"move") { "moved" }
+    else { if equal(action,"up") || equal(action,"cancel") {
+        release_touch();
+        if equal(action,"up") { "ended" } else { "cancelled" }
+    } else { "" } } } } }
+}
+fn foreground(paused:bool) -> bytes needs {native} {
+    // Mark the worker paused before calling guest code. A failed cancel
+    // callback must also carry the suspended state through recovery.
+    if paused { invoke("pauseMedia") };
+    let cancel=paused && cell(TOUCH_VIEW)!=0 && perform("cancelContact");
+    if cancel { advance_motion() };
+    if paused { release_touch() };
+    save(SUSPENDED,if paused { 1 } else { 0 });
+    if !paused { invoke("resumeMedia") };
+    invoke("armDelays");
+    if cancel { "motion" } else { "" }
+}

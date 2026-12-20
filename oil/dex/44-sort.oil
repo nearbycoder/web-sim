@@ -1,10 +1,20 @@
-// Stable binary insertion on a private copy. A guest comparator can itself
+// Stable natural merge on a private copy. A guest comparator can itself
 // call the framework or sort another list. Its normal return resumes this
 // work, while an exception leaves the destination unchanged.
 const SORT_JOB:u64 = 159;
-const SORT_LO:u64 = 4;
-const SORT_HI:u64 = 5;
-const SORT_STEP:u64 = 6;
+const SORT_WIDTH:u64 = 4;
+const SORT_BASE:u64 = 5;
+const SORT_LEFT:u64 = 6;
+const SORT_RIGHT:u64 = 7;
+// Untraced cells 8..22 hold at most 15 pending run starts. A 32,768
+// element object array has at most 32,767 runs before its final run.
+const SORT_STACK:u64 = 8;
+const SORT_DEPTH:u64 = 23;
+const SORT_SCAN:u64 = VISIBILITY;
+const SORT_RUNS:u64 = IDENTIFIER;
+const SORT_CARRY:u64 = ALL_CAPS;
+const SORT_END:u64 = Y;
+const SORT_TARGET:u64 = W;
 
 // Return 0 for equal, 1 for less and 2 for greater. A value of 3 means
 // the comparison is implemented by the guest.
@@ -35,17 +45,20 @@ fn natural_order(a:u64,b:u64) -> u64 needs {native} {
         }
     } else { 3 }}}
 }
-private fn sort_decide(job:u64,before:bool) -> unit needs {native} {
-    let mid = sat_add(prop(job,SORT_LO),prop(job,SORT_HI))/2;
-    if before { set(job,SORT_HI,mid) } else { set(job,SORT_LO,sat_add(mid,1)) }
-}
 fn guest_compare(m:u64,job:u64,order:u64,left:u64,right:u64) -> unit needs {native} {
     let call = order_arguments(order,left,right);
     let cmp = call.cmp; let a = call.left; let b = call.right;
     let t = type_of(if cmp == 0 { a } else { cmp });
     check(t != WORD,"Unsupported natural Java ordering",0);
-    let target = if cmp == 0 { named_method(t,"compareTo","(Ljava/lang/Object;)I",true) }
-        else { named_method(t,"compare","(Ljava/lang/Object;Ljava/lang/Object;)I",true) };
+    // Only the comparator has a fixed receiver. Comparable.compareTo
+    // can dispatch to a different class on the next comparison.
+    let fixed = cmp != 0 && job != 0 && kind_of(job) == SORT_JOB;
+    let cached = if fixed { prop(job,SORT_TARGET) } else { 0 };
+    let target = if cached != 0 { cached } else {
+        if cmp == 0 { named_method(t,"compareTo","(Ljava/lang/Object;)I",true) }
+        else { named_method(t,"compare","(Ljava/lang/Object;Ljava/lang/Object;)I",true) }
+    };
+    if fixed && cached == 0 { set(job,SORT_TARGET,target) };
     if target == 0 { unhandled("ordering",descriptor(t),0) };
     let method = sat_sub(target,1);
     let n = if cmp == 0 { 2 } else { 3 };
@@ -57,18 +70,89 @@ fn guest_compare(m:u64,job:u64,order:u64,left:u64,right:u64) -> unit needs {nati
     if job != 0 { put(frame(),PC,wrap_mul(sat_add(m,1),STRING) | job) };
     enter_method(method,n,false)
 }
-private fn sort_place(job:u64,items:u64,from:u64,to:u64) -> unit needs {native} {
-    if to < from {
-        let value = get(items,from);
-        let src = wrap_mul(sat_add(items,to),8);
-        let n = sat_sub(from,to);
-        charge(n);
-        let moved = packed_copy(sat_add(src,8),src,wrap_mul(n,8));
-        put(items,to,value)
+// Keep the left run in another traced payload. A comparator can enter
+// Java, sort a second collection or suspend across compaction. Only
+// logical indices and the scratch object's handle survive a callback.
+private fn sort_buffer(job:u64) -> u64 needs {native} {
+    if prop(job,FIRST) == 0 {
+        let buffer = new_object(SORT_JOB,WORD);
+        let n = prop(job,ARRAY_LENGTH);
+        let data = reserve(n);
+        fill_bytes(wrap_mul(data,8),wrap_mul(n,8),0);
+        set(buffer,ARRAY_START,data);
+        set(buffer,ARRAY_LENGTH,n);
+        set(job,FIRST,buffer)
     };
-    set(job,SORT_STEP,sat_add(from,1));
-    set(job,SORT_LO,0);
-    set(job,SORT_HI,sat_add(from,1))
+    prop(prop(job,FIRST),ARRAY_START)
+}
+// Adjacent items reveal maximal nondecreasing runs. Merge two runs of
+// the same rank as each new run arrives (binary carry). The last run
+// consumes the pending stack. A sorted input takes n-1 comparisons.
+private fn sort_run(job:u64) -> unit needs {native} {
+    let base = prop(job,SORT_BASE);
+    let end = prop(job,SORT_END);
+    let last = end == prop(job,ARRAY_LENGTH);
+    let depth = prop(job,SORT_DEPTH);
+    let carry = prop(job,SORT_CARRY);
+    if depth != 0 && (last || (carry & 1) == 0) {
+        let top = sat_sub(depth,1);
+        let start = prop(job,sat_add(SORT_STACK,top));
+        let width = sat_sub(base,start);
+        let source = sat_add(prop(job,ARRAY_START),start);
+        charge(width);
+        let copied = packed_copy(wrap_mul(sort_buffer(job),8),wrap_mul(source,8),wrap_mul(width,8));
+        set(job,SORT_DEPTH,top);
+        set(job,SORT_CARRY,carry/2);
+        set(job,SORT_BASE,start);
+        set(job,SORT_WIDTH,width);
+        set(job,SORT_LEFT,0);
+        set(job,SORT_RIGHT,base)
+    } else {
+        if !last {
+            check(depth < 15,"Invalid Java sort run stack",depth);
+            set(job,sat_add(SORT_STACK,depth),base);
+            set(job,SORT_DEPTH,sat_add(depth,1))
+        };
+        set(job,SORT_BASE,end);
+        set(job,SORT_RIGHT,0)
+    }
+}
+private fn sort_decide(job:u64,before:bool) -> unit needs {native} {
+    let right = prop(job,SORT_RIGHT);
+    if right == 0 {
+        let scan = prop(job,SORT_SCAN);
+        set(job,SORT_SCAN,sat_add(scan,1));
+        if before {
+            let runs = sat_add(prop(job,SORT_RUNS),1);
+            set(job,SORT_RUNS,runs);
+            set(job,SORT_CARRY,runs);
+            set(job,SORT_END,scan);
+            sort_run(job)
+        }
+    } else {
+        let items = prop(job,ARRAY_START);
+        let width = prop(job,SORT_WIDTH);
+        let end = prop(job,SORT_END);
+        let left = prop(job,SORT_LEFT);
+        let remaining = sat_sub(width,left);
+        let out = sat_sub(right,remaining);
+        let buffer = sort_buffer(job);
+        // Compare right against left. Equal keys keep the left element
+        // first, and once the left run is empty the rest is in place.
+        if before {
+            put(items,out,get(items,right));
+            if sat_add(right,1) == end {
+                charge(remaining);
+                let dest = sat_add(items,sat_add(out,1));
+                let copied = packed_copy(wrap_mul(dest,8),wrap_mul(sat_add(buffer,left),8),wrap_mul(remaining,8));
+                sort_run(job)
+            } else { set(job,SORT_RIGHT,sat_add(right,1)) }
+        } else {
+            put(items,out,get(buffer,left));
+            if remaining == 1 { sort_run(job) }
+            else { set(job,SORT_LEFT,sat_add(left,1)) }
+        }
+    }
 }
 private fn advance_sort(m:u64,job:u64) -> bool needs {native} {
     let dest = prop(job,TITLE);
@@ -77,14 +161,18 @@ private fn advance_sort(m:u64,job:u64) -> bool needs {native} {
     let items = prop(job,ARRAY_START);
     let start = prop(job,X);
     check(kind_of(dest) == ARRAY || prop(dest,ARRAY_LENGTH) == n,"Java list changed during sort",n);
-    while prop(job,SORT_STEP) < n {
+    while prop(job,SORT_BASE) < n {
         charge(1);
-        let i = prop(job,SORT_STEP);
-        let lo = prop(job,SORT_LO);
-        let hi = prop(job,SORT_HI);
-        if lo == hi { sort_place(job,items,i,lo) } else {
-            let a = get(items,i);
-            let b = get(items,sat_add(lo,hi)/2);
+        let right = prop(job,SORT_RIGHT);
+        let scan = prop(job,SORT_SCAN);
+        if right == 0 && scan == n {
+            set(job,SORT_END,n);
+            sort_run(job)
+        } else {
+            let a = get(items,if right == 0 { scan } else { right });
+            let b = if right == 0 { get(items,sat_sub(scan,1)) } else {
+                get(sort_buffer(job),prop(job,SORT_LEFT))
+            };
             if cmp == 0 && (a == 0 || b == 0) { let failed = null_pointer(); break };
             let order = sdk_order(cmp,a,b);
             if cell(EXCEPTION_REF) != 0 { break };
@@ -95,7 +183,7 @@ private fn advance_sort(m:u64,job:u64) -> bool needs {native} {
             sort_decide(job,order == 1)
         }
     };
-    let done = prop(job,SORT_STEP) >= n;
+    let done = prop(job,SORT_BASE) == n;
     if done {
         let array = if kind_of(dest) == ARRAY { dest } else { prop(dest,TAG) };
         if array == 0 { for i in range(n) { let old = list_replace(dest,i,get(items,i)); } } else {
@@ -119,8 +207,7 @@ private fn sort_objects(m:u64,dest:u64,start:u64,n:u64,cmp:u64) -> u64 needs {na
         set(job,TAG,cmp);
         set(job,ARRAY_START,items);
         set(job,ARRAY_LENGTH,n);
-        set(job,SORT_HI,1);
-        set(job,SORT_STEP,1);
+        set(job,SORT_SCAN,1);
         let done = advance_sort(m,job);
     };
     0
@@ -146,6 +233,22 @@ fn resume_sort(f:u64,m:u64,job:u64) -> unit needs {native} {
 private fn primitive_less(c:u64,x:u64,y:u64) -> bool {
     if c == 74 { long_less(x,y) } else {
     if c == 70 || c == 68 { negative(real_order(if c == 70 { FLOAT } else { DOUBLE },x,y)) } else { less(x,y) }}
+}
+// Java bytes sort in signed order. Counting avoids expanding a large
+// packed byte array into a second array of full-width cells.
+private fn sort_bytes(array:u64,start:u64,n:u64) -> unit needs { native } {
+    let base = array_byte_address(array,start,n);
+    let counts = reserve(256);
+    charge(n);
+    for i in range(256) { put(counts,i,0) };
+    for i in range(n) { bump(sat_add(counts,packed_get(sat_add(base,i)) ^ 128),1) };
+    let end = fold i in range(256) with at = base {
+        let count = get(counts,i);
+        fill_bytes(at,count,i ^ 128);
+        sat_add(at,count)
+    };
+    save(NVALUES,sat_sub(cell(NVALUES),256));
+    save(NEW_VALUES,sat_sub(cell(NEW_VALUES),256))
 }
 private fn sort_primitive(array:u64,start:u64,n:u64) -> u64 needs {native} {
     if n > 1 {
@@ -201,7 +304,11 @@ fn sort_array(m:u64) -> u64 needs {native} {
             if objects {
                 let cmp = if comparator { arg(if range { 3 } else { 1 }) } else { 0 };
                 sort_objects(m,array,start,sat_sub(end,start),cmp)
-            } else { sort_primitive(array,start,sat_sub(end,start)) }
+            } else {
+                let count = sat_sub(end,start);
+                if array_element(array) == 66 { sort_bytes(array,start,count); 0 }
+                else { sort_primitive(array,start,count) }
+            }
         }}
     }}
 }

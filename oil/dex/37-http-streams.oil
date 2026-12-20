@@ -7,6 +7,7 @@ const BAD_URL:u64 = 123;
 const SSL_EXCEPTION:u64 = 124;
 const INTERRUPTED_IO:u64 = 125;
 const SOCKET_TIMEOUT:u64 = 126;
+const EOF_EXCEPTION:u64 = 801;
 const MAIN_NETWORK:u64 = 127;
 const BYTE_INPUT:u64 = 627;
 const BYTE_OUTPUT:u64 = 628;
@@ -16,9 +17,11 @@ const HTTP_BODY_LIMIT:u64 = 32768;
 const STREAM_CLOSED:u64 = 4;
 const STREAM_OFFSET:u64 = 5;
 const STREAM_CELLS:u64 = 6;
+const STREAM_REWIND:u64 = 7;
 
 fn io_exception_kind(name:u64) -> u64 needs { native } {
     if matches(name,"Ljava/io/IOException;") { IO_EXCEPTION } else {
+    if matches(name,"Ljava/io/EOFException;") { EOF_EXCEPTION } else {
     if matches(name,"Ljava/io/FileNotFoundException;") { FILE_NOT_FOUND } else {
     if matches(name,"Ljava/net/UnknownHostException;") { UNKNOWN_HOST } else {
     if matches(name,"Ljava/net/MalformedURLException;") { BAD_URL } else {
@@ -27,9 +30,12 @@ fn io_exception_kind(name:u64) -> u64 needs { native } {
     if matches(name,"Ljava/net/SocketTimeoutException;") { SOCKET_TIMEOUT } else {
     if matches(name,"Landroid/os/NetworkOnMainThreadException;") { MAIN_NETWORK }
     else { UNKNOWN }
-    }}}}}}}
+    }}}}}}}}
 }
-fn io_exception(k:u64) -> bool { k >= IO_EXCEPTION && k <= SOCKET_TIMEOUT || k == MISSING_ENCODING }
+fn io_exception(k:u64) -> bool {
+    k >= IO_EXCEPTION && k <= SOCKET_TIMEOUT || k == EOF_EXCEPTION || k == MISSING_ENCODING ||
+        k >= FILE_SYSTEM_ERROR && k <= NIO_NOT_EMPTY
+}
 private fn raise_io(k:u64,message:bytes) -> u64 needs { native } {
     let error = new_object(k,WORD);
     set(error,TITLE,text(message));
@@ -103,7 +109,7 @@ fn byte_stream_call(m:u64,ref:u64) -> u64 needs { native } {
         if api(m,"read","()I") {
             if rem == 0 { WORD } else {
                 set(ref,STREAM_OFFSET,sat_add(pos,1));
-                get(prop(src,ARRAY_START),pos) & 255
+                array_value(src,pos) & 255
             }
         } else {
         if api(m,"read","([B)I") || api(m,"read","([BII)I") {
@@ -112,9 +118,9 @@ fn byte_stream_call(m:u64,ref:u64) -> u64 needs { native } {
                 let n = if all { array_size(arg(1)) } else { arg(3) };
                 let out = buffer_range(arg(1),if all { 0 } else { arg(2) },n);
                 let count = min(n,rem);
-                let from = sat_add(prop(src,ARRAY_START),pos);
+                let from = buffer_range(src,pos,count);
                 charge(count);
-                for i in range(count) { put(out,i,get(from,i)) };
+                let copied = packed_copy(out,from,count);
                 set(ref,STREAM_OFFSET,sat_add(pos,count));
                 if n != 0 && rem == 0 { WORD } else { count }
             }
@@ -146,17 +152,17 @@ fn byte_stream_call(m:u64,ref:u64) -> u64 needs { native } {
                 ensure_byte_out(ref,sat_add(size,n));
                 let base = sat_add(wrap_mul(prop(ref,ARRAY_START),8),size);
                 charge(n);
-                for i in range(n) { let stored = packed_set(sat_add(base,i),get(src,i) & 255); };
+                let copied = packed_copy(base,src,n);
                 set(ref,ARRAY_LENGTH,sat_add(size,n));
                 0
             }
         } else {
         if api(m,"toByteArray","()[B") {
             let out = array_create(return_type(method_proto(m)),size);
-            let dst = prop(out,ARRAY_START);
+            let dst = buffer_range(out,0,size);
             let base = wrap_mul(prop(ref,ARRAY_START),8);
             charge(size);
-            for i in range(size) { put(dst,i,extend(packed_get(sat_add(base,i)),128)) };
+            let copied = packed_copy(dst,base,size);
             out
         } else { reject_method(m); 0 }}}}}}}
     }
@@ -168,30 +174,47 @@ private fn stream(k:u64,size:u64) -> u64 needs { native } {
     set(ref,ARRAY_START,reserve(cells));
     ref
 }
-fn input_stream(body:bytes) -> u64 needs { native } {
-    let ref = stream(INPUT_STREAM,len(body));
-    let start = wrap_mul(prop(ref,ARRAY_START),8);
-    charge(len(body));
-    for i in range(len(body)) {
-        let stored = packed_set(sat_add(start,i),byte_or(body,i,0));
-    };
-    set(ref,ARRAY_LENGTH,len(body));
+// The host copies directly into the reserved packed stream. No host
+// buffer survives this synchronous delivery, even for multi-page replies.
+fn input_stream(size:u64) -> u64 needs { native } {
+    // stream() reserves and charges each packed cell once. The host
+    // initializes this range directly, without a second VM buffer.
+    let ref = stream(INPUT_STREAM,size);
+    set(ref,ARRAY_LENGTH,size);
     ref
 }
 fn output_stream() -> u64 needs { native } { stream(OUTPUT_STREAM,HTTP_BODY_LIMIT) }
 fn buffer_range(ref:u64,offset:u64,n:u64) -> u64 needs { native } {
-    check(array_element(ref) == 66 && sat_add(offset,n) <= array_size(ref),"Invalid stream byte range",n);
-    sat_add(prop(ref,ARRAY_START),offset)
+    array_byte_address(ref,offset,n)
+}
+// A synchronous read owns its source until the copy completes. After
+// the final byte, a forward-only input is equivalent to an empty stream.
+// Clear the whole span so the next collection cannot retain its storage
+// and a new wrapper cannot rewind into a subsequently recycled bank.
+// Buffered wrappers that already own the source can reset to an earlier
+// offset, so retain their backing bytes for as long as the input is live.
+fn retain_input(src:u64) -> unit needs { native } {
+    if src != 0 && kind_of(src) == INPUT_STREAM && type_of(src) == WORD { set(src,STREAM_REWIND,1) }
+}
+fn advance_input(ref:u64,offset:u64,end:u64) -> unit needs { native } {
+    if offset == end && prop(ref,STREAM_REWIND) == 0 {
+        set(ref,STREAM_OFFSET,0);
+        set(ref,ARRAY_LENGTH,0);
+        set(ref,STREAM_CELLS,0);
+        set(ref,ARRAY_START,0)
+    } else { set(ref,STREAM_OFFSET,offset) }
 }
 private fn read_stream(m:u64,ref:u64,base:u64) -> u64 needs { native } {
     let offset = prop(ref,STREAM_OFFSET);
-    let remaining = sat_sub(prop(ref,ARRAY_LENGTH),offset);
+    let end = prop(ref,ARRAY_LENGTH);
+    let remaining = sat_sub(end,offset);
     let at = sat_add(base,offset);
     if api(m,"available","()I") { remaining } else {
     if api(m,"read","()I") {
         if remaining == 0 { WORD } else {
-            set(ref,STREAM_OFFSET,sat_add(offset,1));
-            packed_get(at)
+            let value = packed_get(at);
+            advance_input(ref,sat_add(offset,1),end);
+            value
         }
     } else {
     if api(m,"read","([B)I") || api(m,"read","([BII)I") {
@@ -199,14 +222,16 @@ private fn read_stream(m:u64,ref:u64,base:u64) -> u64 needs { native } {
         let n = if all { array_size(arg(1)) } else { arg(3) };
         let out = buffer_range(arg(1),if all { 0 } else { arg(2) },n);
         let size = min(n,remaining);
-        charge(size);
-        for i in range(size) { put(out,i,extend(packed_get(sat_add(at,i)),128)) };
-        set(ref,STREAM_OFFSET,sat_add(offset,size));
+        charge(byte_cells(size));
+        if size != 0 {
+            let copied = packed_copy(out,at,size);
+            advance_input(ref,sat_add(offset,size),end)
+        };
         if n != 0 && remaining == 0 { WORD } else { size }
     } else {
     if api(m,"skip","(J)J") {
         let n = if negative(arg(2)) { 0 } else { min(remaining,pair(arg(1),arg(2))) };
-        set(ref,STREAM_OFFSET,sat_add(offset,n));
+        if n != 0 { advance_input(ref,sat_add(offset,n),end) };
         n
     } else { reject_method(m); 0 }
     }}}
@@ -227,9 +252,7 @@ private fn write_stream(m:u64,ref:u64,base:u64) -> u64 needs { native } {
         let src = buffer_range(arg(1),if all { 0 } else { arg(2) },n);
         check(sat_add(size,n) <= HTTP_BODY_LIMIT,"HTTPS request body limit exceeded",0);
         charge(n);
-        for i in range(n) {
-            let stored = packed_set(sat_add(at,i),get(src,i) & 255);
-        };
+        let copied = packed_copy(at,src,n);
         set(ref,ARRAY_LENGTH,sat_add(size,n));
         0
     } else { reject_method(m); 0 }

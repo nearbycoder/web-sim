@@ -1,3 +1,8 @@
+record InputWindow(first:u64,end:u64,root:u64);
+const NOT_FOCUSABLE:u64 = 8;
+const NOT_TOUCHABLE:u64 = 16;
+const NOT_TOUCH_MODAL:u64 = 32;
+const DISPATCH_MOVE:u64 = 18732;
 private fn inside_view(view:u64,x:u64,y:u64) -> bool needs { native } {
     scroll_hit(view,x,y)
 }
@@ -21,17 +26,48 @@ private fn begin_touch(view:u64,listener:u64,x:u64,y:u64) -> bool needs { native
         true
     }}}
 }
+// Choose the window before traversing its views. ORDER is a preorder
+// walk, so a direct sibling ends the current window even if the sibling
+// is an overlay that forwards touches. A modal owns its empty space.
+// Keyboard traversal targets the front focusable window independently
+// of which window would handle a pointer at a particular coordinate.
+private fn input_window(x:u64,y:u64,keyboard:bool) -> InputWindow needs { native } {
+    let root = cell(CONTENT);
+    let count = cell(VIEWS);
+    if root == 0 || prop(root,FIRST) == prop(root,LAST) { InputWindow(0,count,0) } else {
+        fold i in range(count) with span = InputWindow(0,count,0) {
+            let view = get(ORDER,i);
+            let p = if prop(view,PARENT) == root { overlay_params(view) } else { 0 };
+            if p == 0 { span } else {
+                let flags = prop(p,WINDOW_FLAGS);
+                let modal = (flags & (NOT_TOUCH_MODAL | NOT_FOCUSABLE)) == 0;
+                let accepts = if keyboard { (flags & NOT_FOCUSABLE) == 0 }
+                    else { (flags & NOT_TOUCHABLE) == 0 && (modal || inside_view(view,x,y)) };
+                if prop(view,SHOW) != 0 && accepts { InputWindow(i,count,view) }
+                else { InputWindow(span.first,min(span.end,i),span.root) }
+            }
+        }
+    }
+}
+fn key_window() -> InputWindow needs { native } {
+    input_window(0,0,true)
+}
 private fn down(x:u64,y:u64) -> bool needs { native } {
     focus_touch();
     save(TOUCH_PHASE,0); save(ROUTE_SKIP,0);
-    for i in range(cell(VIEWS)) {
+    let span = input_window(x,y,false);
+    for i in range(sat_sub(span.end,span.first)) {
         // Guest callbacks can replace the entire tree or request layout.
         if cell(VIEWS) == 0 { break };
-        let hit = get(ORDER,sat_sub(cell(VIEWS),sat_add(i,1)));
+        let hit = get(ORDER,sat_sub(span.end,sat_add(i,1)));
         if cell(ROUTE_SKIP) != 0 {
             if hit == cell(ROUTE_SKIP) { save(ROUTE_SKIP,0) }
         } else {
-        if prop(hit,SHOW) != 0 && inside_view(hit,x,y) {
+        // A modal panel owns the stream even when DOWN is outside its
+        // bounds. Its guest listener decides whether that closes it.
+        let panel = hit == span.root && member_get(hit,WINDOW_OWNER,0) == 0 &&
+            (custom_touch(hit) || member_get(hit,TOUCH_LISTENER,0) != 0);
+        if prop(hit,SHOW) != 0 && (panel || inside_view(hit,x,y)) {
             let view = motion_root(hit);
             if view != hit { save(ROUTE_SKIP,view) };
             let listener = member_get(view,TOUCH_LISTENER,0);
@@ -43,7 +79,13 @@ private fn down(x:u64,y:u64) -> bool needs { native } {
             }
         }}
     };
-    cell(TOUCH_PHASE) != 0
+    if span.root != 0 && cell(VIEWS) != 0 && cell(TOUCH_TARGET) == 0 && member_get(span.root,WINDOW_OWNER,0) != 0 {
+        save(TOUCH_TARGET,span.root); save(TOUCH_PHASE,DIALOG_GESTURE);
+        save(DOWN_TIME,monotonic_ms()); save(DOWN_X,x); save(DOWN_Y,y);
+        save(RAW_X,x); save(RAW_Y,y);
+        dispatch_dialog_motion(span.root,0)
+    };
+    cell(TOUCH_PHASE) != 0 || span.root != 0
 }
 private fn moved_far(x:u64,y:u64) -> bool needs { native } {
     let dx = magnitude(wrap_sub(x,cell(DOWN_X)) & WORD);
@@ -63,7 +105,12 @@ private fn continue_touch(view:u64,action:u64,x:u64,y:u64) -> bool needs { nativ
     if drag_pointer(action,x,y) || cell(TOUCH_TARGET) != view { true } else {
         let root = motion_root(view);
         let listener = member_get(root,TOUCH_LISTENER,0);
-        let observed = listener != 0 || custom_touch(root);
+        let custom = custom_touch(root);
+        let observed = listener != 0 || custom;
+        // A custom view can synchronously measure and place an entire
+        // lazy row when it comes into view during MOVE. Give that dispatch
+        // the same instruction bound as DOWN, keeping the MOVE work limit.
+        if custom && action == 2 { bump(STEPS,2000000) };
         // Keep the group-to-child links through UP dispatch but retire
         // physical capture before a callback can detach the target.
         if action == 1 { save(TOUCH_TARGET,0); save(HOLD_AT,0) };
@@ -86,15 +133,18 @@ private fn continue_touch(view:u64,action:u64,x:u64,y:u64) -> bool needs { nativ
 // the host to present a frame, including changes made by a passive listener.
 export fn pointer(action:u64,x:u64,y:u64) -> bool needs { native } {
     event_budget();
-    // A release can commit settings and start a new composition. Keep
-    // the smaller per-event budget for high-frequency motion samples.
-    if action <= 1 { save(STEPS,6000000); save(WORK,18000000) }
-    else { save(STEPS,4000000); save(WORK,12000000) };
+    // A release can replace a whole Compose calendar grid in one
+    // callback (7.26M instructions). Keep DOWN and motion samples smaller.
+    if action <= 1 {
+        save(STEPS,if action == 1 { 8000000 } else { 6000000 });
+        save(WORK,18000000)
+    } else { save(STEPS,4000000); save(WORK,12000000) };
     let target = cell(TOUCH_TARGET);
     let pressed = cell(PRESSED);
     let focused = cell(FOCUS);
     let active = cell(PAUSED) == 0 && cell(FINISHED) == 0;
     if active && action != 3 { tick_gestures() };
+    save(DISPATCH_MOVE,bit(action == 2));
     let changed = if drag_pointer(action,x,y) { true } else { if action == 0 && active {
         cancel_touch();
         let received = down(x,y);
@@ -106,9 +156,15 @@ export fn pointer(action:u64,x:u64,y:u64) -> bool needs { native } {
                 cancel_touch();
                 true
             }
-            else { continue_touch(target,action,x,y) }
+            else { if cell(TOUCH_PHASE) == DIALOG_GESTURE {
+                save(RAW_X,x); save(RAW_Y,y);
+                if action == 1 { release_touch() };
+                dispatch_dialog_motion(target,action);
+                true
+            } else { continue_touch(target,action,x,y) } }
         }
     }};
+    save(DISPATCH_MOVE,0);
     let redraw = changed || cell(PRESSED) != pressed || cell(FOCUS) != focused;
     collect_if_needed();
     if action == 2 {
@@ -122,10 +178,11 @@ export fn motion_pending() -> bool needs { native } { cell(MOTION_PAINT) != 0 }
 export fn focus_next(reverse:bool) -> bool needs { native } {
     event_budget();
     let before = cell(FOCUS);
+    let span = key_window();
     save(55,0);
     save(56,bit(before == 0));
-    for i in range(cell(VIEWS)) {
-        let index = if reverse { sat_sub(cell(VIEWS),sat_add(i,1)) } else { i };
+    for i in range(sat_sub(span.end,span.first)) {
+        let index = if reverse { sat_sub(span.end,sat_add(i,1)) } else { sat_add(span.first,i) };
         let view = get(ORDER,index);
         if focus_keyboard(view) {
             if cell(55) == 0 { save(55,view) };
@@ -139,7 +196,10 @@ export fn focus_next(reverse:bool) -> bool needs { native } {
 export fn activate(view:u64) -> bool needs { native } {
     event_budget();
     let target = if view == 0 { cell(FOCUS) } else { view };
-    let found = fold i in range(cell(VIEWS)) with yes = false { yes || get(ORDER,i) == target };
+    let span = key_window();
+    let found = fold i in range(sat_sub(span.end,span.first)) with yes = false {
+        yes || get(ORDER,sat_add(span.first,i)) == target
+    };
     let valid = found && interactive(target) && prop(target,ENABLED) != 0 && cell(PAUSED) == 0;
     if valid { perform_click(target) };
     valid

@@ -32,7 +32,8 @@ def scope(path):
 
 def guest_adapter(path):
     return ((path.startswith("ios/LiliPad/") and path.endswith(".swift"))
-            or (path.startswith("android/src/wasmJsMain/kotlin/thumb/") and path.endswith(".kt")))
+            or (path.startswith(("android/src/wasmJsMain/kotlin/thumb/",
+                                 "android/src/wasmJsMain/kotlin/couch/")) and path.endswith(".kt")))
 
 
 revision = git("rev-parse", "--verify", opts.revision + "^{commit}").strip() if opts.revision else None

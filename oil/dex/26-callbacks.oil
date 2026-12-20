@@ -4,6 +4,7 @@
 // Entries have a target, method ID, argument count, up to two parameters,
 // optional guest thread, and the owning Handler for cancellation.
 const JOBS:u64 = 18800;
+const HELD_JOB:u64 = JOBS-8;
 const JOB_COUNT:u64 = 210;
 const JOB_INDEX:u64 = 211;
 const CURRENT_THREAD:u64 = 212;
@@ -27,47 +28,189 @@ fn enqueue_call(ref:u64,method:u64,count:u64,a:u64,b:u64,thread:u64,owner:u64) -
     bump(JOB_COUNT,1)
 }
 fn cancel_calls(owner:u64,target:u64) -> unit needs { native } {
+    if cell(SLICE_BATCH) != 0 { let ignored = deferred_callbacks(owner,target,true); };
     let first = cell(JOB_INDEX);
     for i in range(sat_sub(cell(JOB_COUNT),first)) {
         let at = sat_add(JOBS,wrap_mul(sat_add(first,i),8));
         if get(at,6) == owner && (target == 0 || cell(at) == target) { save(at,0) }
     }
 }
-fn run_callbacks() -> unit needs { native } {
+private fn worker_method(m:u64,n:u64) -> unit needs { native } {
+    let resume = cell(RESUME_SLOT);
+    let sliced = is_slice(resume);
+    let event_steps = cell(STEPS);
+    let event_work = cell(WORK);
+    // Clamp only this continuation. Carrying its private remainder into
+    // unrelated callbacks can starve every subsequent worker in the queue.
+    if sliced { claim_slice() } else {
+        if resume != 0 && (resume < cell(VALUE_BASE) || prop(cell(resume),PARK_MODE) == PARK_IO) {
+            limit_io_worker(resume)
+        }
+    };
+    let steps = cell(STEPS);
+    let work = cell(WORK);
+    begin_method(m,n,false);
+    run_slice(0);
+    if cell(DEPTH) != 0 && cell(DRAW_REQUEST) == 0 { yield_worker() };
+    if sliced { settle_slice(event_steps,event_work,steps,work) } else {
+        if resume != 0 {
+            bump(STEPS,sat_sub(event_steps,steps));
+            bump(WORK,sat_sub(event_work,work))
+        }
+    };
+    check(cell(DEPTH) == 0,"Android worker cannot suspend a draw traversal",0);
+    check(cell(MONITOR_COUNT) == 0,"Unbalanced DEX monitor",cell(MONITOR_COUNT))
+}
+private fn dispatch_worker(at:u64) -> unit needs { native } {
+    let thread = get(at,5);
+    save(CURRENT_THREAD,thread);
+    save(ARGS,cell(at));
+    let task = worker_task(thread);
+    if begin_future(task) { worker_method(get(at,1),get(at,2)) };
+    let completed = !http_worker(thread) && !parked(thread);
+    if task != 0 && completed {
+        finish_future(task,thread,cell(UNCAUGHT));
+        save(UNCAUGHT,0)
+    };
+    let failed = cell(UNCAUGHT) != 0;
+    if failed {
+        let handler = thread_handler(thread);
+        let method = named_method(type_of(handler),"uncaughtException","(Ljava/lang/Thread;Ljava/lang/Throwable;)V",true);
+        check(method != 0,"Unsupported Java uncaught exception handler",0);
+        save(ARGS,handler);
+        save(ARGS+1,thread);
+        save(ARGS+2,cell(UNCAUGHT));
+        worker_method(sat_sub(method,1),3);
+        save(UNCAUGHT,0)
+    };
+    if completed { finish_worker(thread,failed) };
+    save(CURRENT_THREAD,0)
+}
+// Main-looper callbacks cannot run while their own thread is blocked.
+// Move the first runnable worker to the cursor without reordering the
+// skipped UI jobs. Its slot remains stable for re-parks and front posts.
+fn run_waiting_worker() -> unit needs { native } {
+    let first = sat_add(JOBS,wrap_mul(cell(JOB_INDEX),8));
+    let pending = sat_sub(cell(JOB_COUNT),cell(JOB_INDEX));
+    let queued = fold i in range(pending) with found = 0 {
+        let at = sat_add(first,wrap_mul(i,8));
+        if found == 0 && cell(at) != 0 && get(at,5) != 0 { at } else { found }
+    };
+    let next = if queued != 0 { queued } else {
+        if queue_parked(true) { sat_add(first,wrap_mul(pending,8)) } else { due_worker(0) }
+    };
+    check(next != 0,"Cannot park the Android main thread: no runnable worker can wake it",0);
+    if next != first {
+        let words = sat_sub(next,first);
+        charge(sat_add(words,8));
+        let held = packed_copy(HELD_JOB*8,wrap_mul(next,8),64);
+        let shifted = packed_copy(wrap_mul(sat_add(first,8),8),wrap_mul(first,8),wrap_mul(words,8));
+        let taken = packed_copy(wrap_mul(first,8),HELD_JOB*8,64);
+    };
+    bump(JOB_INDEX,1);
+    dispatch_worker(first)
+}
+private fn finish_callback(at:u64) -> unit needs { native } {
+    if get(at,6) != 0 && executor_pool(kind_of(get(at,6))) {
+        begin_worker(get(at,6),cell(RESULT))
+    }
+}
+private fn advance_looper() -> unit needs { native } {
+    run_frames(0);
+    check(cell(DRAW_REQUEST) == 0,"Android callback cannot suspend a draw traversal",0);
+    if cell(DEPTH) == 0 {
+        check(cell(MONITOR_COUNT) == 0,"Unbalanced DEX monitor",cell(MONITOR_COUNT));
+        let at = cell(IO_JOB);
+        save(IO_JOB,0);
+        finish_callback(at)
+    }
+}
+private fn dispatch_callbacks(cutoff:u64) -> unit needs { native } {
     while cell(JOB_INDEX) < cell(JOB_COUNT) || queue_parked(false) {
         let at = sat_add(JOBS,wrap_mul(cell(JOB_INDEX),8));
         bump(JOB_INDEX,1);
         let ref = cell(at);
         if ref != 0 {
-            let thread = get(at,5);
-            save(CURRENT_THREAD,thread);
-            save(ARGS,ref);
-            save(ARGS+1,get(at,3));
-            save(ARGS+2,get(at,4));
-            let task = worker_task(thread);
-            if begin_future(task) { run_method(get(at,1),get(at,2),false) };
-            let completed = thread != 0 && !http_worker(thread) && !parked(thread);
-            if task != 0 && completed {
-                finish_future(task,thread,cell(UNCAUGHT));
-                save(UNCAUGHT,0)
-            };
-            if get(at,6) != 0 && kind_of(get(at,6)) == EXECUTOR {
-                begin_worker(get(at,6),cell(RESULT))
-            };
-            let failed = cell(UNCAUGHT) != 0;
-            if failed {
-                let handler = thread_handler(thread);
-                let method = named_method(type_of(handler),"uncaughtException","(Ljava/lang/Thread;Ljava/lang/Throwable;)V",true);
-                check(method != 0,"Unsupported Java uncaught exception handler",0);
-                save(ARGS,handler);
-                save(ARGS+1,thread);
-                save(ARGS+2,cell(UNCAUGHT));
-                run_method(sat_sub(method,1),3,false);
-                save(UNCAUGHT,0)
-            };
-            if completed { finish_worker(thread,failed) };
-            save(CURRENT_THREAD,0)
+            if get(at,5) != 0 { dispatch_worker(at) } else {
+                save(ARGS,ref);
+                save(ARGS+1,get(at,3));
+                save(ARGS+2,get(at,4));
+                if cell(IO_RUNNING) != 0 && cell(IO_COOPERATIVE) != 0 {
+                    save(IO_JOB,at);
+                    begin_method(get(at,1),get(at,2),false);
+                    advance_looper();
+                    if cell(IO_JOB) != 0 { break }
+                } else {
+                    run_method(get(at,1),get(at,2),false);
+                    finish_callback(at)
+                }
+            }
+        };
+        if cell(JOB_INDEX) >= cutoff { break }
+    }
+}
+fn run_timer_callbacks() -> unit needs { native } {
+    let steps = cell(STEPS);
+    let work = cell(WORK);
+    while cell(IO_JOB) != 0 || cell(JOB_INDEX) < cell(JOB_COUNT) || queue_parked(false) {
+        let resumed = cell(IO_JOB) != 0;
+        if resumed { advance_looper() } else {
+            let at = sat_add(JOBS,wrap_mul(cell(JOB_INDEX),8));
+            if cell(SLICE_ACTIVE) != 0 && get(at,5) == 0 { begin_response(TIMER_REPLY) };
+            dispatch_callbacks(sat_add(cell(JOB_INDEX),1))
+        };
+        if cell(IO_JOB) != 0 { break };
+        let spent = if cell(IO_RUNNING) == TIMER_REPLY {
+            let long = sat_sub(sat_add(cell(IO_BASE_STEPS),cell(IO_EXTRA_STEPS)),cell(STEPS)) >= SLICE_QUANTUM ||
+                sat_sub(sat_add(cell(IO_BASE_WORK),cell(IO_EXTRA_WORK)),cell(WORK)) >= SLICE_QUANTUM*4;
+            settle_response();
+            long
+        } else { false };
+        if cell(SLICE_ACTIVE) != 0 && cell(JOB_INDEX) < cell(JOB_COUNT) &&
+           (spent || sat_sub(steps,cell(STEPS)) >= SLICE_QUANTUM || sat_sub(work,cell(WORK)) >= SLICE_QUANTUM*4) {
+            defer_batch();
+            break
         }
+    };
+    if cell(IO_JOB) == 0 { save(JOB_INDEX,0); save(JOB_COUNT,0) }
+}
+fn finish_timer_callbacks() -> bool needs { native } {
+    if cell(IO_JOB) != 0 { false } else {
+        if cell(SLICE_BATCH) == 0 { drain_fragments() };
+        collect_if_needed();
+        cell(SLICE_YIELDED) == 0 && cell(SLICE_BATCH) == 0
+    }
+}
+fn run_callbacks() -> unit needs { native } {
+    dispatch_callbacks(WORD);
+    save(JOB_INDEX,0);
+    save(JOB_COUNT,0)
+}
+// The main looper owns all guest state across a cooperative browser yield.
+// Keep the cursor and the live stack in place, including a pending result,
+// exception handler, monitor or accessor which a worker cannot checkpoint.
+fn run_response_callbacks() -> unit needs { native } {
+    if cell(IO_JOB) != 0 { advance_looper() };
+    if cell(IO_JOB) == 0 { dispatch_callbacks(WORD) };
+    if cell(IO_JOB) == 0 {
+        save(JOB_INDEX,0);
+        save(JOB_COUNT,0);
+        settle_response()
+    }
+}
+// A new window can launch a burst of workers with interleaved UI
+// continuations. Reuse 64 completed slots between batches.
+// At most 128 jobs can be queued and at most 256 can run. A nested
+// synchronous wait keeps its original slot and cannot recycle its queue.
+fn run_window_callbacks() -> unit needs { native } {
+    for i in range(3) {
+        dispatch_callbacks(if i == 2 { WORD } else { 64 });
+        if i == 2 || cell(JOB_INDEX) < 64 { break };
+        let left = sat_sub(cell(JOB_COUNT),64);
+        charge(wrap_mul(left,8));
+        let copied = packed_copy(JOBS*8,(JOBS+64*8)*8,wrap_mul(left,64));
+        save(JOB_COUNT,left);
+        save(JOB_INDEX,sat_sub(cell(JOB_INDEX),64))
     };
     save(JOB_INDEX,0);
     save(JOB_COUNT,0)

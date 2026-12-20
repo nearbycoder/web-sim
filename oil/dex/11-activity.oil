@@ -5,19 +5,39 @@ const RETAINED_STATE:u64 = LAST;
 const CHANGING_CONFIG:u64 = HAS_FILL;
 const APPLICATION_TYPE:u64 = 205;
 const ACTIVITY_STATE:u64 = 244;
+const STARTUP_STEPS:u64 = 200000;
 extern fn select_resources(dpi:u64,dark:bool) -> bool needs { native };
 
-private fn invoke(ref:u64,name:bytes,sig:bytes,count:u64,parameter:u64,required:bool) -> bool needs { native } {
+private fn callback_method(ref:u64,name:bytes,sig:bytes,parameter:u64,required:bool) -> u64 needs { native } {
     let t = type_of(ref);
     let method = named_method(t,name,sig,true);
     if method != 0 {
         save(ARGS,ref);
-        save(ARGS+1,parameter);
-        execute(sat_sub(method,1),count,false)
+        save(ARGS+1,parameter)
     } else {
         if required { unhandled("callback",descriptor(t),text(name)) }
     };
+    method
+}
+fn invoke(ref:u64,name:bytes,sig:bytes,count:u64,parameter:u64,required:bool) -> bool needs { native } {
+    let method = callback_method(ref,name,sig,parameter,required);
+    if method != 0 { execute(sat_sub(method,1),count,false) };
     method != 0
+}
+private fn initial_activity(name:bytes) -> bool needs { native } {
+    let method = callback_method(cell(ACTIVITY),name,"(Landroid/os/Bundle;)V",0,true);
+    run_method(sat_sub(method,1),2,false);
+    // Restoring a session can enqueue database and coroutine work after
+    // setContentView. Only the initial onCreate returning to the host opens
+    // this allowance. All queued jobs, including their children, share it.
+    let pending = cell(CONTENT) != 0 && cell(FINISHED) == 0 && cell(JOB_INDEX) < cell(JOB_COUNT);
+    let steps = cell(STEPS);
+    let work = cell(WORK);
+    if pending { save(STEPS,260000); save(WORK,2000000) };
+    run_callbacks();
+    if pending { save(STEPS,steps); save(WORK,work) };
+    drain_fragments();
+    true
 }
 private fn lifecycle(name:bytes) -> unit needs { native } {
     let called = invoke(cell(ACTIVITY),name,"()V",1,0,false);
@@ -28,9 +48,10 @@ private fn transition(name:bytes,event:u64,bundle:u64) -> unit needs { native } 
     if event == PAUSED_EVENT { fragment_phase(3) };
     if event == STOPPED { fragment_phase(2) };
     if event == DESTROYED { fragment_phase(0) };
-    let called = if event == CREATED || event == SAVING {
+    let called = if event == CREATED && bundle == 0 { initial_activity(name) }
+    else { if event == CREATED || event == SAVING {
         invoke(cell(ACTIVITY),name,"(Landroid/os/Bundle;)V",2,bundle,event == CREATED)
-    } else { invoke(cell(ACTIVITY),name,"()V",1,0,false) };
+    } else { invoke(cell(ACTIVITY),name,"()V",1,0,false) } };
     if !called { notify_lifecycle(event,1,bundle) };
     if event == CREATED { fragment_phase(2) };
     if event == STARTED { fragment_phase(3) };
@@ -45,6 +66,7 @@ private fn transition(name:bytes,event:u64,bundle:u64) -> unit needs { native } 
     }
 }
 private fn pause_activity() -> unit needs { native } {
+    ime_disconnect();
     clear_gestures();
     window_focus_changed(cell(CONTENT),false);
     if cell(ACTIVITY_STATE) == 2 { transition("onPause",PAUSED_EVENT,0) };
@@ -74,17 +96,22 @@ private fn start_activity(saved:u64,fresh:bool) -> unit needs { native } {
                 event_budget();
                 // First composition initializes the view toolkit and app
                 // state in the same dispatch. Bound it separately from input.
-                save(STEPS,8000000); save(WORK,24000000);
-                save(FIRST_RENDER,1)
+                save(STEPS,14000000); save(WORK,24000000);
+                save(FIRST_RENDER,1);
+                // Let newly connected guest sockets resume at window attach.
+                // Synchronous main-thread waits can still run them earlier.
+                if cell(PARK_COUNT) != 0 && cell(FACTORY_ID) != 0 && prop(cell(FACTORY_ID),TAG) != 0 {
+                    save(PARK_READY,1)
+                }
             };
             connect_tree(cell(CONTENT),true);
-            run_callbacks();
+            if fresh { run_window_callbacks() } else { run_callbacks() };
             drain_fragments()
         }
     };
     if cell(PAUSED) != 0 { pause_activity() }
 }
-private fn construct(t:u64,kind:u64) -> u64 needs { native } {
+fn construct(t:u64,kind:u64) -> u64 needs { native } {
     for i in range(32) {
         let init = initializer(t);
         if init == 0 { break };
@@ -92,7 +119,7 @@ private fn construct(t:u64,kind:u64) -> u64 needs { native } {
     };
     let ref = new_object(kind,t);
     if kind == APP { save(ACTIVITY,ref); set(ref,TITLE,cell(APP_TITLE)) }
-    else { save(PROCESS_APP,ref) };
+    else { if kind == APPLICATION { save(PROCESS_APP,ref) } };
     let constructor = named_method(t,"<init>","()V",false);
     check(constructor != 0,"Android component needs a no-argument constructor",t);
     save(ARGS,ref);
@@ -113,15 +140,38 @@ private fn retain_activity() -> u64 needs { native } {
         retained
     }
 }
-private fn create(saved:u64,retained:u64) -> unit needs { native } {
+private fn create(saved:u64,retained:u64,observe:bool) -> unit needs { native } {
     let t = cell(LAUNCHER);
     if platform(t) != APP { unhandled("activity superclass",descriptor(superclass(t)),0) };
-    if cell(APPLICATION_TYPE) != 0 {
+    if cell(APPLICATION_TYPE) != 0 || observe {
         if cell(PROCESS_APP) == 0 {
-            let app = construct(sat_sub(cell(APPLICATION_TYPE),1),APPLICATION);
-            let started = invoke(app,"onCreate","()V",1,0,false);
+            // Opening settings and local databases runs before any
+            // Activity exists. All application workers share this cap.
+            // A launch with restored data can parse and decrypt saved files.
+            // Sample once before app code runs. Creating files or scheduling
+            // more work during startup cannot replenish this shared budget.
+            let restored = cell(FILE_ROOT) != 0 && prop(cell(FILE_ROOT),FS_USED) != 0;
+            // Initial database observers can install triggers and publish
+            // their first Flow values before the Activity exists.
+            save(STEPS,if restored { 240000 } else { 220000 });
+            save(WORK,if restored { 4000000 } else { 1760000 });
+            if restored { set(cell(FILE_ROOT),FS_INIT_REMAINING,32768) };
+            save(STARTUP_RESOURCE_BYTES,32768);
+            let custom = cell(APPLICATION_TYPE) != 0;
+            let app = if custom { construct(sat_sub(cell(APPLICATION_TYPE),1),APPLICATION) } else { application() };
+            if observe { process_lifecycle_init(app) };
+            if custom { let started = invoke(app,"onCreate","()V",1,0,false); };
+            save(STARTUP_RESOURCE_BYTES,0);
+            if restored { set(cell(FILE_ROOT),FS_INIT_REMAINING,0) };
+            // This boundary occurs once, after the Application and its
+            // synchronous work have returned. The first Activity gets
+            // the same bounded launch budget as a standalone Activity.
+            event_budget();
+            save(STEPS,STARTUP_STEPS)
         } else {
-            let changed = invoke(application(),"onConfigurationChanged","(Landroid/content/res/Configuration;)V",2,cell(CONFIGURATION),false);
+            if cell(APPLICATION_TYPE) != 0 {
+                let changed = invoke(application(),"onConfigurationChanged","(Landroid/content/res/Configuration;)V",2,cell(CONFIGURATION),false);
+            };
         }
     };
     if saved != 0 && cell(PROCESS_APP) != 0 { component_changed(cell(PROCESS_APP)) };
@@ -145,18 +195,16 @@ export fn application_type(name:bytes) -> unit needs { native } {
     check(cell(PROCESS_APP) == 0,"Application already started",0);
     let target = manifest_text(name);
     if !matches(target,"Landroid/app/Application;") {
-        for t in range(dword(64)) {
-            if equals(descriptor(t),target) && definition(t) != 0 {
-                if platform(t) != APPLICATION { unhandled("application superclass",descriptor(t),0) };
-                save(APPLICATION_TYPE,sat_add(t,1));
-                break
-            }
+        let t = type_named(target);
+        if t != WORD && definition(t) != 0 {
+            if platform(t) != APPLICATION { unhandled("application superclass",descriptor(t),0) };
+            save(APPLICATION_TYPE,sat_add(t,1))
         };
         check(cell(APPLICATION_TYPE) != 0,"Manifest application is missing from classes.dex",0)
     }
 }
 export fn configure(width:u64,height:u64,density_dpi:u64,left:u64,top:u64,right:u64,bottom:u64,
-                    dark:bool,font_scale:u64) -> bool needs { native } {
+                    dark:bool,font_scale:u64,observe:bool) -> bool needs { native } {
     let changed = cell(ACTIVITY) == 0 || cell(WIDTH) != width || cell(HEIGHT) != height ||
         cell(DPI) != density_dpi || cell(LEFT) != left || cell(TOP) != top || cell(RIGHT) != right ||
         cell(BOTTOM) != bottom || cell(DARK) != bit(dark) || cell(FONT_SCALE) != font_scale;
@@ -169,7 +217,7 @@ export fn configure(width:u64,height:u64,density_dpi:u64,left:u64,top:u64,right:
         // Saving the hierarchy and disposing a composition runs the
         // guest's entire cancellation tree. Budget that work separately
         // from construction of the replacement window.
-        if cell(ACTIVITY) == 0 { save(STEPS,200000) } else {
+        if cell(ACTIVITY) == 0 { save(STEPS,STARTUP_STEPS) } else {
             save(STEPS,20000000); save(WORK,60000000)
         };
         save(PRESSED,0);
@@ -215,7 +263,7 @@ export fn configure(width:u64,height:u64,density_dpi:u64,left:u64,top:u64,right:
             set(cell(RESOURCES),FIRST,0); set(cell(RESOURCES),LAST,0)
         };
         refresh_display_metadata();
-        create(saved,retained)
+        create(saved,retained,observe)
     };
     sidecar_changed(changed) || changed
 }
@@ -238,15 +286,31 @@ export fn destroy() -> unit needs { native } {
     clear_gestures();
     if cell(PAUSED) == 0 { pause_activity() };
     transition("onDestroy",DESTROYED,0);
+    destroy_services();
     save(ACTIVITY,0);
     save(FOCUS,0);
     save(VIEWS,0);
     save(CONTENT,0)
 }
+private fn panel_back() -> bool needs { native } {
+    let span = key_window();
+    let dispatcher = if span.root == 0 { 0 } else { member_get(span.root,PANEL_BACK,0) };
+    let list = if dispatcher == 0 { 0 } else { prop(dispatcher,FIRST) };
+    let n = if list == 0 { 0 } else { prop(list,ARRAY_LENGTH) };
+    if n == 0 { false } else {
+        // Highest priority wins. At equal priority Android calls the
+        // most recently registered callback, which may remove itself.
+        let callback = fold i in range(n) with winner = 0 {
+            let value = member_get(list,i,0);
+            if winner == 0 || member_get(dispatcher,value,0) >= member_get(dispatcher,winner,0) { value } else { winner }
+        };
+        invoke(callback,"onBackInvoked","()V",1,0,true)
+    }
+}
 export fn back() -> unit needs { native } {
     event_budget();
     save(STEPS,4000000); save(WORK,12000000);
-    if !invoke(cell(ACTIVITY),"onBackPressed","()V",1,0,false) { save(FINISHED,1) }
+    if !panel_back() && !invoke(cell(ACTIVITY),"onBackPressed","()V",1,0,false) { save(FINISHED,1) }
 }
 export fn finished() -> bool needs { native } { cell(FINISHED) != 0 }
 fn perform_click(view:u64) -> unit needs { native } {

@@ -1,0 +1,161 @@
+// Keep the catalog layout stable. All metadata here is plain data that the
+// existing records codec can round-trip, including Maps, BigInts and blobs.
+const CONSTRAINT:u64 = 19;
+extern fn raise(code:u64, message:u64) -> unit needs {native};
+
+fn require_column(table:u64, name:u64) -> u64 needs {native} {
+    let index = map_get(prop(table, "colIndex"), lower(name));
+    if index == 0 { sql_error("no such column: ", name) };
+    index
+}
+
+fn missing_index() -> u64 needs {native} { negate(integer(1)) }
+
+fn column_positions(table:u64, names:u64) -> u64 needs {native} {
+    let positions = array();
+    for i in range(size(names)) { append(positions, require_column(table, item(names, i))) };
+    positions
+}
+
+private fn unique_group(table:u64, names:u64) -> unit needs {native} {
+    let group = object();
+    put(group, "cols", names);
+    put(group, "idxs", column_positions(table, names));
+    append(prop(table, "uniqueSets"), group)
+}
+
+fn check_column_name(table:u64, name:u64) -> u64 needs {native} {
+    let key = lower(name);
+    if map_has(prop(table, "colIndex"), key) { sql_error("duplicate column name: ", name) };
+    key
+}
+
+fn add_column(table:u64, definition:u64) -> u64 needs {native} {
+    let col = copy(definition);
+    let cols = prop(table, "columns");
+    let name = prop(col, "name");
+    let key = check_column_name(table, name);
+    put(col, "lower", key);
+    map_set(prop(table, "colIndex"), key, integer(size(cols)));
+    append(cols, col);
+    if truth(prop(col, "unique")) { unique_group(table, single(name)) };
+    col
+}
+
+private fn table_keys(table:u64, constraints:u64) -> unit needs {native} {
+    for i in range(size(constraints)) {
+        let constraint = item(constraints, i);
+        let kind = prop(constraint, "type");
+        let names = prop(constraint, "cols");
+        if is_text(kind, "PRIMARY_KEY") { put(table, "pkCols", slice(names, 0, size(names))) };
+        if is_text(kind, "UNIQUE") { unique_group(table, slice(names, 0, size(names))) }
+    };
+    let pk = column_positions(table, prop(table, "pkCols"));
+    put(table, "pkIdx", pk);
+    // Only the exact declared type INTEGER aliases the rowid.
+    if !truth(prop(table, "withoutRowid")) && size(pk) == 1 {
+        let index = item(pk, 0);
+        let field = by_key(prop(table, "columns"), index);
+        if is_text(upper(prop(field, "type")), "INTEGER") { put(table, "rowidAliasIdx", index) }
+    }
+}
+
+fn next_rowid(table:u64) -> u64 needs {native} {
+    let id = prop(table, "nextRowid");
+    put(table, "nextRowid", add_numbers(id, int_value(1)));
+    id
+}
+
+private fn table_definition(stmt:u64, columns:u64, derived:bool) -> u64 needs {native} {
+    let table = object();
+    let name = prop(stmt, "name");
+    put(table, "name", name);
+    put(table, "lower", lower(name));
+    put(table, "columns", array());
+    put(table, "colIndex", new_map());
+    put(table, "pkCols", array());
+    put(table, "pkIdx", array());
+    put(table, "rowidAliasIdx", missing_index());
+    put(table, "uniqueSets", array());
+    put_bool(table, "withoutRowid", truth(prop(stmt, "withoutRowid")));
+    put_bool(table, "strict", truth(prop(stmt, "strict")));
+    put(table, "nextRowid", int_value(1));
+    put(table, "rows", array());
+    put(table, "sql", prop(stmt, "sql"));
+    put(table, "temp", prop(stmt, "temp"));
+    let saved = mark();
+    for i in range(size(columns)) {
+        reset(saved);
+        let source = item(columns, i);
+        let col = add_column(table, if derived { blank_column(source, text("")) } else { source });
+        if truth(prop(col, "primaryKey")) { append(prop(table, "pkCols"), prop(col, "name")) }
+    };
+    reset(saved);
+    table_keys(table, prop(stmt, "tableConstraints"));
+    table
+}
+
+fn create_table(db:u64, stmt:u64, bindings:u64) -> u64 needs {native} {
+    let select = prop(stmt, "select");
+    if select == 0 { table_definition(stmt, prop(stmt, "columns"), false) } else {
+        let source = query_ast(db, select, bindings, 0, 0);
+        let table = table_definition(stmt, prop(source, "columns"), true);
+        let rows = prop(table, "rows");
+        let values = prop(source, "rows");
+        let saved = mark();
+        for i in range(size(values)) {
+            reset(saved);
+            let copy = array();
+            append_values(copy, item(values, i));
+            append(rows, row_record(next_rowid(table), copy))
+        };
+        reset(saved);
+        table
+    }
+}
+
+fn create_view(stmt:u64) -> u64 needs {native} {
+    let view = object();
+    put(view, "temp", prop(stmt, "temp"));
+    put(view, "name", prop(stmt, "name"));
+    put(view, "select", prop(stmt, "select"));
+    put(view, "sql", prop(stmt, "sql"));
+    view
+}
+
+private fn check_unique_index(db:u64, table:u64, index:u64) -> unit needs {native} {
+    let rows = prop(table, "rows");
+    let seen = new_map();
+    let saved = mark();
+    for i in range(size(rows)) {
+        reset(saved);
+        let key = index_key(db, table, index, item(rows, i));
+        if key != 0 {
+            if map_has(seen, key) { raise(CONSTRAINT, concat(text("UNIQUE constraint failed: "), prop(index, "name"))) };
+            map_set(seen, key, key)
+        }
+    };
+    reset(saved)
+}
+
+fn create_index_definition(db:u64, stmt:u64, table:u64) -> u64 needs {native} {
+    let terms = prop(stmt, "cols");
+    let columns = array();
+    for i in range(size(terms)) {
+        let name = prop(item(terms, i), "colName");
+        append(columns, if truth(name) { require_column(table, name) } else { missing_index() })
+    };
+    let index = object();
+    put_bool(index, "temp", truth(prop(stmt, "temp")) || truth(prop(table, "temp")));
+    put(index, "name", prop(stmt, "name"));
+    put(index, "lower", lower(prop(stmt, "name")));
+    put(index, "tableName", prop(table, "name"));
+    put(index, "tableLower", prop(table, "lower"));
+    put(index, "unique", prop(stmt, "unique"));
+    put(index, "cols", terms);
+    put(index, "colIdxs", columns);
+    put_optional(index, "where", prop(stmt, "where"));
+    put(index, "sql", prop(stmt, "sql"));
+    if truth(prop(stmt, "unique")) { check_unique_index(db, table, index) };
+    index
+}

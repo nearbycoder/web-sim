@@ -1,15 +1,22 @@
-// Cooperative worker parking. A park yields only the guest's current
-// worker. The UI thread remains runnable and the host never blocks.
+// A worker can park across events. A synchronous main-thread park can
+// only yield to guest workers that can already run in the same event.
 // The same frame format also backs URLConnection suspension. Parked
 // stacks live in compactable guest storage, outside the four HTTP slots.
 const LOCK_SUPPORT:u64 = 208;
 const PARK_RECORD:u64 = 209;
 const PARK_TABLE:u64 = 916000;
 const PARK_LIMIT:u64 = 64;
+const MAIN_PARK:u64 = PARK_TABLE+PARK_LIMIT;
 const PARK_COUNT:u64 = 19984;
 const PARK_READY:u64 = 19985;
 const THREAD_PERMIT:u64 = 8;
 const PARK_DEADLINE:u64 = X;
+const PARK_MODE:u64 = ENABLED;
+const PARK_ENTER:u64 = 1;
+const PARK_WAIT:u64 = 2;
+const PARK_SLEEP:u64 = 3;
+const PARK_IO:u64 = 4;
+const PARK_REENTER:u64 = Y;
 
 fn worker_record(thread:u64) -> u64 needs { native } {
     if cell(PARK_COUNT) == 0 { 0 } else {
@@ -33,10 +40,26 @@ private fn entry_slot() -> u64 needs { native } {
 // Queue waits can retry the blocking invocation. LockSupport parks
 // resume at the next instruction after consuming their permit.
 fn park_frames(thread:u64,blocker:u64,deadline:u64,retry:bool) -> unit needs { native } {
-    check(cell(CURRENT_THREAD) != 0,"Cannot park the Android main thread",0);
+    park_stack(thread,blocker,deadline,retry,0)
+}
+fn await_monitor(ref:u64) -> unit needs { native } {
+    park_stack(current_thread(),ref,0,true,PARK_ENTER)
+}
+fn park_blocking(m:u64,ref:u64,deadline:u64) -> unit needs { native } {
+    let thread = current_thread();
+    park_stack(thread,ref,deadline,true,PARK_BLOCKING);
+    set(worker_record(thread),IDENTIFIER,m)
+}
+fn park_local(ref:u64,deadline:u64) -> unit needs { native } {
+    park_stack(current_thread(),ref,deadline,true,PARK_LOCAL)
+}
+fn wait_io_slot(ref:u64,deadline:u64) -> unit needs { native } {
+    park_stack(current_thread(),ref,deadline,true,PARK_IO)
+}
+fn park_stack(thread:u64,blocker:u64,deadline:u64,retry:bool,mode:u64) -> unit needs { native } {
     let index = entry_slot();
     let record = new_object(PARK_RECORD,WORD);
-    let words = sat_add(HTTP_STACK,stack_words());
+    let words = sat_add(sat_add(HTTP_STACK,stack_words()),cell(MONITOR_COUNT));
     check(words <= HTTP_SLOT_SIZE,"Parked worker stack limit exceeded",words);
     let at = reserve(words);
     set(record,ARRAY_START,at);
@@ -44,10 +67,16 @@ fn park_frames(thread:u64,blocker:u64,deadline:u64,retry:bool) -> unit needs { n
     set(record,FIRST,thread);
     set(record,TAG,blocker);
     set(record,PARK_DEADLINE,deadline);
+    set(record,PARK_MODE,mode);
     put(PARK_TABLE,index,record);
     bump(PARK_COUNT,1);
     save(at,record);
-    save_worker_frames(at,retry)
+    if cell(CURRENT_THREAD) == 0 {
+        check(cell(MAIN_PARK) == 0 && cell(RESUME_SLOT) == 0,"Android main thread reentry",0);
+        save(MAIN_PARK,sat_add(PARK_TABLE,index));
+        save_stack(at,retry,true)
+    } else { save_worker_frames(at,retry,true) };
+    if mode == PARK_WAIT { save(PARK_READY,1) }
 }
 private fn park_worker(blocker:u64,deadline:u64) -> u64 needs { native } {
     let thread = current_thread();
@@ -71,34 +100,72 @@ private fn park_until(blocker:u64,time:u64) -> u64 needs { native } {
         park_worker(blocker,sat_add(monotonic_ms(),sat_sub(time,now)))
     }
 }
+private fn owns_monitor(monitor:u64) -> bool needs { native } {
+    fold i in range(cell(MONITOR_COUNT)) with held = false { held || get(MONITORS,i) == monitor }
+}
+private fn monitor_error() -> u64 needs { native } {
+    raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/IllegalMonitorStateException;")))); 0
+}
+// Notification transfers a waiter to the monitor's entry queue. It
+// neither grants a LockSupport permit nor wakes an unrelated blocker.
 fn monitor_notify(monitor:u64,all:bool) -> u64 needs { native } {
-    if cell(PARK_COUNT) != 0 {
-        save(52,0);
-        for i in range(PARK_LIMIT) {
-            let record = get(PARK_TABLE,i);
-            if record != 0 && prop(record,TAG) == monitor {
-                let worker = prop(record,FIRST);
-                set(worker,THREAD_PERMIT,1);
-                save(PARK_READY,1);
-                if !all { break }
+    if !owns_monitor(monitor) { monitor_error() } else {
+        if cell(PARK_COUNT) != 0 {
+            for i in range(PARK_LIMIT) {
+                let record = get(PARK_TABLE,i);
+                if record != 0 && prop(record,PARK_MODE) == PARK_WAIT && prop(record,TAG) == monitor &&
+                    prop(record,PARK_REENTER) == 0 && prop(prop(record,FIRST),INTERRUPT_FLAG) == 0 {
+                    set(record,PARK_REENTER,1);
+                    set(record,PARK_DEADLINE,0);
+                    save(PARK_READY,1);
+                    if !all { break }
+                }
             }
+        };
+        0
+    }
+}
+private fn interrupted_wait(thread:u64) -> u64 needs { native } {
+    set(thread,INTERRUPT_FLAG,0);
+    raise(new_object(EXCEPTION,type_named(text("Ljava/lang/InterruptedException;")))); 0
+}
+// The original invoke is still in THROW_PC. Deliver interruption only
+// after the saved stack, including any reentrant monitors, is restored.
+fn resume_wait(record:u64) -> unit needs { native } {
+    if kind_of(record) == PARK_RECORD && prop(record,PARK_MODE) == PARK_BLOCKING {
+        if !blocking_ready(prop(record,TAG)) && prop(prop(record,FIRST),INTERRUPT_FLAG) == 0 {
+            // Timed poll or await expired. A ready or interrupted worker retries
+            // the original invocation and consumes a value at most once.
+            put(frame(),PC,sat_add(get(frame(),THROW_PC),3));
+            deliver(prop(record,IDENTIFIER),0)
         }
     };
-    0
+    if kind_of(record) == PARK_RECORD && prop(record,PARK_MODE) == PARK_LOCAL { local_resume(record) };
+    if kind_of(record) == PARK_RECORD && (prop(record,PARK_MODE) == PARK_WAIT || prop(record,PARK_MODE) == PARK_SLEEP) {
+        let thread = prop(record,FIRST);
+        if prop(thread,INTERRUPT_FLAG) != 0 && prop(record,PARK_REENTER) == 0 { let ignored = interrupted_wait(thread); }
+    }
 }
-fn monitor_wait(monitor:u64,ms:u64,nanos:u64,timed:bool) -> u64 needs { native } {
-    if timed && (ms >= LONG_SIGN || nanos > 999999) { illegal_argument("Invalid wait timeout") } else {
+fn sleep_thread(ms:u64,nanos:u64) -> u64 needs { native } {
+    if ms >= LONG_SIGN || nanos > 999999 { illegal_argument("Invalid sleep duration") } else {
         let thread = current_thread();
-        if prop(thread,INTERRUPT_FLAG) != 0 {
-            set(thread,INTERRUPT_FLAG,0);
-            let ex = new_object(EXCEPTION,type_named(text("Ljava/lang/InterruptedException;")));
-            raise(ex); 0
-        } else {
-            let due = if !timed || ms == 0 && nanos == 0 { 0 } else { sat_add(monotonic_ms(),sat_add(ms,bit(nanos != 0))) };
-            if cell(CURRENT_THREAD) != 0 { park_frames(thread,monitor,due,false) };
+        if prop(thread,INTERRUPT_FLAG) != 0 { interrupted_wait(thread) } else {
+            let wait = sat_add(ms,bit(nanos != 0));
+            if wait != 0 { park_stack(thread,0,sat_add(monotonic_ms(),wait),false,PARK_SLEEP) };
             0
         }
     }
+}
+fn monitor_wait(monitor:u64,ms:u64,nanos:u64,timed:bool) -> u64 needs { native } {
+    if timed && (ms >= LONG_SIGN || nanos > 999999) { illegal_argument("Invalid wait timeout") } else {
+    if !owns_monitor(monitor) { monitor_error() } else {
+        let thread = current_thread();
+        if prop(thread,INTERRUPT_FLAG) != 0 { interrupted_wait(thread) } else {
+            let due = if !timed || ms == 0 && nanos == 0 { 0 } else { sat_add(monotonic_ms(),sat_add(ms,bit(nanos != 0))) };
+            park_stack(thread,monitor,due,false,PARK_WAIT);
+            0
+        }
+    }}
 }
 fn lock_support(m:u64) -> u64 needs { native } {
     if api(m,"parkNanos","(J)V") { park_nanos(0,pair(arg(0),arg(1))) } else {
@@ -118,39 +185,89 @@ fn lock_support(m:u64) -> u64 needs { native } {
     if api(m,"getBlocker","(Ljava/lang/Thread;)Ljava/lang/Object;") {
         if arg(0) == 0 { null_pointer() } else {
             let record = worker_record(arg(0));
-            if record == 0 { 0 } else { prop(record,TAG) }
+            if record == 0 || prop(record,PARK_MODE) != 0 { 0 } else { prop(record,TAG) }
         }
     } else { reject_method(m); 0 }
     }}}}}}}
 }
 
-// Only called with an empty runnable queue. Releasing the park slot just
+private fn park_ready(record:u64,now:u64) -> bool needs { native } {
+    let thread = prop(record,FIRST);
+    let mode = prop(record,PARK_MODE);
+    let due = prop(record,PARK_DEADLINE);
+    let wake = prop(thread,INTERRUPT_FLAG) != 0 || due != 0 && due <= now;
+    if mode == PARK_ENTER { !suspended_monitor(prop(record,TAG)) } else {
+    if mode == PARK_WAIT {
+        // After a wakeup only monitor release can make progress. Retire
+        // the timer even when the original owner cannot reenter yet.
+        if wake && due != 0 {
+            set(record,PARK_DEADLINE,0);
+            if prop(thread,INTERRUPT_FLAG) == 0 { set(record,PARK_REENTER,1) }
+        };
+        (wake || prop(record,PARK_REENTER) != 0) && !suspended_monitor(prop(record,TAG))
+    } else {
+    if mode == PARK_BLOCKING { wake || blocking_ready(prop(record,TAG)) } else {
+    if mode == PARK_SLEEP || mode == PARK_LOCAL { wake || mode == PARK_LOCAL &&
+        (cell(MAIN_PARK) != 0 || cell(FIRST_RENDER) == 0 || cell(ACTIVITY_STATE) == 2) && local_ready(prop(record,TAG)) } else {
+    if mode == PARK_IO {
+        let ref = prop(record,TAG);
+        wake || io_slot_ready() || kind_of(ref) == HTTPS_CONNECTION && prop(ref,DISCONNECTED) != 0
+    } else {
+    if lock_waiting(thread) { lock_ready(thread,now) } else {
+        let ready = if future_wait(thread) { future_ready(thread) } else {
+            if reference_waiting(thread) { reference_ready(record) } else { prop(thread,THREAD_PERMIT) != 0 }
+        };
+        ready || wake
+    }}}}}}
+}
+private fn release_park(slot:u64) -> u64 needs { native } {
+    let record = cell(slot);
+    let thread = prop(record,FIRST);
+    if prop(record,PARK_MODE) == 0 && !future_wait(thread) && !reference_waiting(thread) && !lock_waiting(thread) { set(thread,THREAD_PERMIT,0) };
+    save(slot,0);
+    save(PARK_COUNT,sat_sub(cell(PARK_COUNT),1));
+    if cell(PARK_COUNT) == 0 { save(PARK_READY,0) };
+    prop(record,ARRAY_START)
+}
+fn resume_main() -> bool needs { native } {
+    let slot = cell(MAIN_PARK);
+    let record = cell(slot);
+    let now = if prop(record,PARK_DEADLINE) != 0 { monotonic_ms() } else { 0 };
+    if !park_ready(record,now) { false } else {
+        check(cell(CURRENT_THREAD) == 0 && cell(DEPTH) == 0 && cell(RESUME_SLOT) == 0,"Android main thread reentry",0);
+        save(MAIN_PARK,0);
+        save(RESULT_KIND,0);
+        restore_stack(release_park(slot));
+        true
+    }
+}
+
+// Only called with no runnable workers. Releasing the park slot just
 // before dispatch leaves no collection point between lookup and restore.
 fn queue_parked(timed:bool) -> bool needs { native } {
     if cell(PARK_COUNT) == 0 || !timed && cell(PARK_READY) == 0 { false } else {
         let now = if timed { monotonic_ms() } else { 0 };
-        let index = fold i in range(PARK_LIMIT) with chosen = PARK_LIMIT {
+        let direct = fold i in range(PARK_LIMIT) with chosen = PARK_LIMIT {
             let record = get(PARK_TABLE,i);
-            if chosen != PARK_LIMIT || record == 0 { chosen } else {
-                let worker = prop(record,FIRST);
-                let due = prop(record,PARK_DEADLINE);
-                let ready = if future_wait(worker) { future_ready(worker) } else {
-                    if reference_waiting(worker) { reference_ready(record) } else { prop(worker,THREAD_PERMIT) != 0 }
-                };
-                let wake = if lock_waiting(worker) { lock_ready(worker,now) } else {
-                    ready || prop(worker,INTERRUPT_FLAG) != 0 || due != 0 && due <= now
-                };
-                if wake { i } else { chosen }
+            if chosen == PARK_LIMIT && record != 0 && sat_add(PARK_TABLE,i) != cell(MAIN_PARK) &&
+                prop(record,PARK_MODE) != PARK_SLICE && park_ready(record,now) { i } else { chosen }
+        };
+        // Slices are lower priority than ordinary ready jobs, and only
+        // one may resume per timer tick. Rotate among active consumers.
+        let index = if direct != PARK_LIMIT || !timed || cell(SLICE_COUNT) == 0 { direct } else {
+            fold j in range(PARK_LIMIT) with selected = PARK_LIMIT {
+                let slot = sat_add(cell(SLICE_CURSOR),j) % PARK_LIMIT;
+                let saved = get(PARK_TABLE,slot);
+                if selected == PARK_LIMIT && saved != 0 && prop(saved,PARK_MODE) == PARK_SLICE {
+                    slot
+                } else { selected }
             }
         };
         if index == PARK_LIMIT { save(PARK_READY,0); false } else {
             check(cell(DEPTH) == 0 && cell(RESUME_SLOT) == 0,"Android worker reentry",0);
-            let record = get(PARK_TABLE,index);
-            let at = prop(record,ARRAY_START);
-            let thread = prop(record,FIRST);
-            if !future_wait(thread) && !reference_waiting(thread) && !lock_waiting(thread) { set(thread,THREAD_PERMIT,0) };
-            put(PARK_TABLE,index,0);
-            save(PARK_COUNT,sat_sub(cell(PARK_COUNT),1));
+            if direct == PARK_LIMIT { save(SLICE_CURSOR,sat_add(index,1) % PARK_LIMIT) };
+            let at = release_park(sat_add(PARK_TABLE,index));
+            let thread = get(at,HTTP_WORKER);
             save(RESUME_SLOT,at);
             enqueue_call(get(at,HTTP_TARGET),sat_add(get(at,HTTP_METHOD),1),1,0,0,thread,thread);
             true
@@ -158,6 +275,7 @@ fn queue_parked(timed:bool) -> bool needs { native } {
     }
 }
 export fn worker_delay() -> u64 needs { native } {
+    if cell(SLICE_BATCH) != 0 && sliced_work() { 1 } else {
     if cell(PARK_COUNT) == 0 || cell(PAUSED) != 0 || cell(FINISHED) != 0 { 0 } else {
         let when = fold i in range(PARK_LIMIT) with first = 0 {
             let record = get(PARK_TABLE,i);
@@ -168,16 +286,25 @@ export fn worker_delay() -> u64 needs { native } {
         };
         if when == 0 { 0 } else { max(1,min(2147483647,sat_sub(when,monotonic_ms()))) }
     }
-}
+}}
 export fn wake() -> bool needs { native } {
-    if cell(PARK_COUNT) == 0 && cell(POST_TIME) == 0 || cell(PAUSED) != 0 || cell(FINISHED) != 0 { false } else {
+    if cell(SLICE_BATCH) == 0 && cell(PARK_COUNT) == 0 && cell(POST_TIME) == 0 && service_delay() == 0 || cell(PAUSED) != 0 || cell(FINISHED) != 0 { false } else {
         check(cell(JOB_COUNT) == 0 && cell(DEPTH) == 0,"Android worker queue is busy",0);
         event_budget();
         save(STEPS,12000000); save(WORK,36000000);
-        let posted = cell(POST_TIME) != 0 && run_posts(POST_TIME);
-        let ran = if queue_parked(true) { run_callbacks(); drain_fragments(); true } else { posted };
-        collect_if_needed();
-        ran
+        let pending = cell(SLICE_BATCH) != 0;
+        let posted = !pending && cell(POST_TIME) != 0 && run_posts(POST_TIME);
+        let dispatched = !pending && dispatch_services();
+        if pending { resume_timer_batch() };
+        let ran = pending || queue_parked(true);
+        let changed = if ran {
+            run_timer_callbacks();
+            finish_timer_callbacks()
+        } else {
+            collect_if_needed();
+            false
+        };
+        posted || dispatched || changed
     }
 }
 

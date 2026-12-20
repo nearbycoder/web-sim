@@ -1,0 +1,189 @@
+export fn has_changes(ctx:u64) -> bool needs {native} {
+    map_size(prop(ctx,"inserted")) != 0 || map_size(prop(ctx,"updated")) != 0 || map_size(prop(ctx,"deleted")) != 0
+}
+fn is_managed(ctx:u64) -> bool needs {native} { is_text(prop(ctx,"kind"),"managedObjectContext") }
+fn remember(ctx:u64, obj:u64) -> unit needs {native} {
+    let key = record_key(prop(obj,"entityName"),prop(obj,"id"));
+    map_set(prop(ctx,"registered"),key,obj)
+}
+
+fn insert_object(ctx:u64, obj:u64) -> unit needs {native} {
+    if truth(ctx) && truth(obj) {
+        let core = is_managed(ctx);
+        put(obj,"context",ctx);
+        if core { put(obj,"contextRef",prop(ctx,"ref")) };
+        put_bool(obj,"isDeleted",false);
+        map_delete(prop(ctx,"deleted"),obj);
+        if flag(obj,"temporary") || (!core && is_nil(prop(obj,"id"))) {
+            if !core {
+                if is_nil(prop(obj,"id")) { put(obj,"id",next_id(ctx,"nextTempId")) };
+                put_bool(obj,"temporary",true)
+            };
+            put_bool(obj,"isInserted",true);
+            set_add(prop(ctx,"inserted"),obj)
+        } else { remember(ctx,obj) }
+    }
+}
+export fn insert(g:u64, ctx:u64, raw:u64) -> u64 needs {native} {
+    let obj = resolve_model(g,raw);
+    if obj == 0 { null_ref() } else { insert_object(ctx,obj); obj }
+}
+fn delete_object(ctx:u64, obj:u64) -> unit needs {native} {
+    if truth(ctx) && truth(obj) {
+        put_bool(obj,"isDeleted",true);
+        put_bool(obj,"isUpdated",false);
+        let inserted = prop(ctx,"inserted");
+        if map_has(inserted,obj) {
+            map_delete(inserted,obj);
+            put_bool(obj,"isInserted",false)
+        } else {
+            map_delete(prop(ctx,"updated"),obj);
+            set_add(prop(ctx,"deleted"),obj)
+        }
+    }
+}
+export fn delete_model(g:u64, ctx:u64, raw:u64) -> unit needs {native} {
+    delete_object(ctx,resolve_model(g,raw))
+}
+fn changed(obj:u64) -> unit needs {native} {
+    let ctx = prop(obj,"context");
+    if truth(ctx) && !flag(obj,"isInserted") && !flag(obj,"isDeleted") {
+        put_bool(obj,"isUpdated",true);
+        set_add(prop(ctx,"updated"),obj)
+    }
+}
+export fn set_field(obj:u64, key:u64, value:u64) -> unit needs {native} {
+    set_key(prop(obj,"fields"),key,value);
+    changed(obj)
+}
+
+// Permanent identities must exist before copying any relationship fields.
+// Phase two updates existing rows only. A stale object in another context
+// must not recreate a row that has already been deleted.
+private fn identify(g:u64, ctx:u64, store:u64, list:u64) -> unit needs {native} {
+    let core = is_managed(ctx);
+    let saved = mark();
+    for i in range(size(list)) {
+        reset(saved);
+        let obj = item(list,i);
+        let id = next_id(store,"nextId");
+        put(obj,"id",id);
+        put_bool(obj,"temporary",false);
+        put_bool(obj,"isInserted",false);
+        put_bool(obj,"isUpdated",false);
+        if core {
+            put(obj,"objectIDRef",object_id(g,prop(store,"name"),prop(obj,"entityName"),id,false))
+        };
+        remember(ctx,obj)
+    };
+    reset(saved)
+}
+private fn persist(store:u64, list:u64, updating:bool) -> unit needs {native} {
+    let saved = mark();
+    for i in range(size(list)) {
+        reset(saved);
+        let obj = item(list,i);
+        let entity = prop(obj,"entityName");
+        let id = prop(obj,"id");
+        let table = ensure_table(store,entity);
+        if !updating || map_has(table,id) {
+            map_set(table,id,row(id,entity,committed_fields(prop(obj,"fields"))))
+        };
+        if updating { put_bool(obj,"isUpdated",false) }
+    };
+    reset(saved)
+}
+private fn erase_rows(ctx:u64, store:u64) -> unit needs {native} {
+    let deleted = prop(ctx,"deleted");
+    let list = map_values(deleted);
+    let registered = prop(ctx,"registered");
+    let saved = mark();
+    for i in range(size(list)) {
+        reset(saved);
+        let obj = item(list,i);
+        let entity = prop(obj,"entityName");
+        let id = prop(obj,"id");
+        map_delete(ensure_table(store,entity),id);
+        map_delete(registered,record_key(entity,id))
+    };
+    reset(saved);
+    map_clear(deleted)
+}
+export fn save(g:u64, ctx:u64) -> bool needs {native} {
+    let store = context_store(ctx);
+    let writable = if is_managed(ctx) { !flag(prop(ctx,"coordinator"),"readOnly") } else { flag(ctx,"allowsSave") };
+    if !truth(store) { true } else {
+    if !writable { false } else {
+        let durable = method(g,"_swiftDataDidSave") && !flag(store,"inMemoryOnly") && has_changes(ctx);
+        let inserted = prop(ctx,"inserted");
+        let list = map_values(inserted);
+        identify(g,ctx,store,list);
+        persist(store,list,false);
+        map_clear(inserted);
+        let updated = prop(ctx,"updated");
+        persist(store,map_values(updated),true);
+        map_clear(updated);
+        erase_rows(ctx,store);
+        if durable { let notified = invoke0(g,"_swiftDataDidSave"); };
+        if method(g,"bumpMutation") { let ignored = invoke0(g,"bumpMutation"); };
+        true
+    }}
+}
+
+private fn detach(obj:u64, core:bool) -> unit needs {native} {
+    put(obj,"context",null_ref());
+    if core { put_number(obj,"contextRef",0) }
+}
+export fn rollback(ctx:u64) -> unit needs {native} {
+    let inserted = prop(ctx,"inserted");
+    let updated = prop(ctx,"updated");
+    let deleted = prop(ctx,"deleted");
+    let core = is_managed(ctx);
+    let pending = map_values(inserted);
+    let saved = mark();
+    for i in range(size(pending)) {
+        reset(saved);
+        let obj = item(pending,i);
+        put_bool(obj,"isInserted",false);
+        put_bool(obj,"isUpdated",false);
+        put_bool(obj,"isDeleted",false);
+        detach(obj,core)
+    };
+    map_clear(inserted);
+    let modified = map_values(updated);
+    let inner = mark();
+    for i in range(size(modified)) {
+        reset(inner);
+        let obj = item(modified,i);
+        let rec = stored_record(ctx,prop(obj,"entityName"),prop(obj,"id"));
+        if rec != 0 { put(obj,"fields",copy_fields(prop(rec,"fields"))) };
+        put_bool(obj,"isUpdated",false)
+    };
+    map_clear(updated);
+    let removed = map_values(deleted);
+    let outer = mark();
+    for i in range(size(removed)) {
+        reset(outer);
+        put_bool(item(removed,i),"isDeleted",false)
+    };
+    map_clear(deleted)
+}
+
+fn reset_context(ctx:u64) -> unit needs {native} {
+    let registered = prop(ctx,"registered");
+    let inserted = prop(ctx,"inserted");
+    let objects = map_values(registered);
+    let pending = map_values(inserted);
+    let saved = mark();
+    for i in range(size(objects)) { reset(saved); detach(item(objects,i),true) };
+    for i in range(size(pending)) {
+        reset(saved);
+        let obj = item(pending,i);
+        detach(obj,true);
+        put_bool(obj,"isInserted",false)
+    };
+    map_clear(registered);
+    map_clear(inserted);
+    map_clear(prop(ctx,"updated"));
+    map_clear(prop(ctx,"deleted"))
+}

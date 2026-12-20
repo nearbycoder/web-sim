@@ -1,0 +1,155 @@
+// A body may be called while another one is evaluating. Only immutable
+// snapshots escape the call. In-progress values live on its scope, so the
+// host can unwind the tracking flags if a nested guest callback throws.
+private fn match_body(memo:u64,list:u64,identity:BodyIdentity,view:u64,appearance:bool,pure:bool) -> u64 needs {native} {
+    fold i in range(ref_length(list)) with hit = 0 {
+        if hit != 0 { hit } else {
+            let entry = ref_item(list,i);
+            if same_ref(child_ref(entry,"environment"),identity.environment) &&
+                (!ref_flag(entry,"readsDark") || ref_flag(entry,"dark") == identity.dark) &&
+                same_data(child_ref(entry,"bytes"),identity.data) &&
+                (pure || dependencies_current(memo,entry,view,appearance)) { entry }
+            else { 0 }
+        }
+    }
+}
+private fn appearance_needed(view:u64) -> bool needs {native} {
+    !ref_flag(view,"appeared") && has_number(guest_field("appearanceLayouts"),ref_number(view,"meta"))
+}
+private fn find_body(memo:u64,identity:BodyIdentity,view:u64,appearance:bool) -> u64 needs {native} {
+    let key = identity.key;
+    let pure = if appearance { 0 } else { map_get(child_ref(memo,"pure"),key) };
+    let hit = match_body(memo,pure,identity,view,appearance,true);
+    if hit != 0 { hit } else {
+        match_body(memo,map_get(child_ref(memo,"tracked"),key),identity,view,appearance,false)
+    }
+}
+private fn replay_body(memo:u64,entry:u64,view:u64,page:u64,scope:u64,appearance:bool) -> u64 needs {native} {
+    replay_dependencies(entry,view,child_ref(scope,"parent"));
+    replay_nodes(entry,page);
+    if ref_flag(entry,"navigation") { write_ref(runtime_ref(),"navigation",copy_record(child_ref(entry,"navigation"))) };
+    if appearance {
+        if !ref_flag(memo,"zeroOutput") { write_number(memo,"zeroOutput",allocate(8192)) };
+        ref_number(memo,"zeroOutput")
+    } else { 0 }
+}
+private fn body_start(page:u64) -> u64 needs {native} {
+    let root = runtime_ref();
+    let start = new_record();
+    write_number(start,"actions",ref_number(child_ref(root,"actions"),"size"));
+    write_number(start,"modifiers",modifier_count());
+    write_number(start,"views",view_count());
+    write_number(start,"environmentSize",ref_number(child_ref(root,"environment"),"size"));
+    write_number(start,"sheets",sheet_depth());
+    write_ref(start,"alert",child_ref(root,"alert"));
+    write_ref(start,"menu",child_ref(root,"menu"));
+    write_number(start,"tasks",task_count());
+    write_number(start,"work",ref_length(child_ref(root,"workQueue")));
+    write_ref(start,"pageKeys",page_keys(page));
+    start
+}
+export fn prepare_body() -> bool needs {native} {
+    let scope = scope_ref();
+    let view = child_ref(scope,"view");
+    let page = child_ref(scope,"page");
+    let memo = child_ref(scope,"memo");
+    if ref_flag(memo,"lastView") {
+        write_ref(memo,"lastView",0);
+        write_ref(memo,"lastEntry",0)
+    };
+    let identity = memo_identity(memo,view,page);
+    let appearance = identity.data != 0 && appearance_needed(view);
+    let hit = if identity.data != 0 { find_body(memo,identity,view,appearance) } else { 0 };
+    if hit != 0 {
+        write_number(scope,"output",replay_body(memo,hit,view,page,scope,appearance));
+        true
+    } else {
+        if identity.data != 0 {
+            let entry = new_record();
+            write_ref(entry,"bytes",identity.data);
+            write_ref(entry,"key",identity.key);
+            write_ref(entry,"environment",identity.environment);
+            write_flag(entry,"dark",identity.dark);
+            write_ref(scope,"entry",entry);
+            write_ref(scope,"start",body_start(page))
+        };
+        write_ref(scope,"flags",new_record());
+        if ref_flag(view,"observed") { clear_refs(child_ref(view,"observed")) };
+        false
+    }
+}
+
+private fn stable_body(view:u64,flags:u64,start:u64) -> bool needs {native} {
+    !ref_flag(flags,"time") && !any_field(view,"splitState columnEnd") &&
+        cacheable_context(runtime_ref()) && !is_dirty() && ref_number(start,"environmentSize") == ref_number(guest_field("environment"),"size") &&
+        ref_number(start,"sheets") == sheet_depth() && same_ref(child_ref(start,"alert"),guest_field("alert")) &&
+        same_ref(child_ref(start,"menu"),guest_field("menu")) && ref_number(start,"tasks") == task_count() &&
+        ref_number(start,"work") == ref_length(guest_field("workQueue"))
+}
+private fn pure_body(entry:u64,scope:u64,view:u64,flags:u64) -> bool needs {native} {
+    !ref_flag(flags,"dynamic") && ref_length(child_ref(entry,"observed")) == 0 &&
+        ref_length(child_ref(entry,"actions")) == 0 && ref_length(child_ref(entry,"modifiers")) == 0 &&
+        !stateful_view(view) && !appearance_needed(view) && same_ref(guest_field("navigation"),child_ref(scope,"navigation"))
+}
+private fn prior_version(list:u64,entry:u64) -> u64 needs {native} {
+    let count = ref_length(list);
+    fold i in range(count) with position = count {
+        let previous = ref_item(list,i);
+        if position == count && ref_number(previous,"index") == ref_number(entry,"index") &&
+            ref_flag(previous,"dark") == ref_flag(entry,"dark") &&
+            same_ref(child_ref(previous,"environment"),child_ref(entry,"environment")) { i }
+        else { position }
+    }
+}
+private fn cache_body(memo:u64,entry:u64,pure:bool) -> unit needs {native} {
+    let cache = child_ref(memo,if pure { "pure" } else { "tracked" });
+    let counter = if pure { "pureCount" } else { "trackedCount" };
+    let size = ref_number(memo,counter);
+    let count = if size >= 512 { clear_refs(cache); 0 } else { size };
+    let list = grouped_list(cache,child_ref(entry,"key"));
+    let length = ref_length(list);
+    let index = if pure { length } else { prior_version(list,entry) };
+    if index < length { ref_replace(list,index,entry) }
+    else {
+        if !pure && length >= 8 { let oldest = remove_item(list,0); }
+        else { write_number(memo,counter,sat_add(count,1)) };
+        ref_push(list,entry)
+    }
+}
+export fn record_body() -> unit needs {native} {
+    let scope = scope_ref();
+    let entry = child_ref(scope,"entry");
+    let start = child_ref(scope,"start");
+    let view = child_ref(scope,"view");
+    let flags = child_ref(scope,"flags");
+    let page = child_ref(scope,"page");
+    if stable_body(view,flags,start) && !transient_progress(child_ref(page,"elements")) {
+        record_nodes(entry,page,start);
+        scan_state_slots(flags,child_ref(entry,"bytes"));
+        let observed = child_ref(view,"observed");
+        write_ref(entry,"observed",if observed == 0 { new_list() } else { map_values(observed) });
+        write_flag(entry,"readsDark",ref_flag(flags,"readsDark"));
+        let pure = pure_body(entry,scope,view,flags);
+        if !pure { record_dependencies(entry,scope,view,flags) };
+        cache_body(child_ref(scope,"memo"),entry,pure)
+    }
+}
+fn verify_appearance(view:u64) -> unit needs {native} {
+    let memo = child_ref(scope_ref(),"memo");
+    if memo != 0 && same_ref(view,child_ref(memo,"lastView")) {
+        let entry = child_ref(memo,"lastEntry");
+        write_flag(entry,if ref_flag(view,"appeared") { "appeared" } else { "verifiedNoAppear" },true);
+        write_ref(memo,"lastView",0);
+        write_ref(memo,"lastEntry",0)
+    }
+}
+export fn reset_memo() -> unit needs {native} {
+    let memo = child_ref(scope_ref(),"memo");
+    clear_refs(child_ref(memo,"pure"));
+    clear_refs(child_ref(memo,"tracked"));
+    clear_refs(child_ref(memo,"fields"));
+    write_ref(memo,"screen",0);
+    write_number(memo,"pureCount",0);
+    write_number(memo,"trackedCount",0);
+    write_number(memo,"zeroOutput",0)
+}

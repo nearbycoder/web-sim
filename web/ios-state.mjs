@@ -1,4 +1,5 @@
 import makeGuestWorker from '../runtime/wasm/guestworker.mjs'
+import { restoreSwiftData, snapshotSwiftData } from '../runtime/ios/swiftdata.mjs'
 
 // Dispatch only names chosen by Oil. The JS guest and the queued message
 // never enter the shared Wasm scratch memory.
@@ -23,7 +24,7 @@ export function workerPolicy(operations) {
 // These guest maps are mutated synchronously by Foundation. Map construction
 // is a restore, so seed via Map.set before tracking subsequent guest writes.
 const fields=['prefs','keychain','files']
-export const savedFields=['preferences','keychain','files','cookies']
+export const savedFields=['preferences','keychain','files','cookies','swiftData']
 class GuestMap extends Map {
   #owner;#policy;#index
   constructor(entries,policy,owner,index) {
@@ -39,10 +40,13 @@ class GuestMap extends Map {
 }
 
 export class IOSState {
-  constructor(guest,store,emit,policy=workerPolicy()) {
+  #modelSnapshot
+  constructor(guest,store,emit,policy=workerPolicy(),models=guest.options?.storage?.swiftData) {
     this.guest=guest;this.store=store;this.emit=emit;this.policy=policy
     this.owner=policy.bind_storage(guest.cookies.version)
     fields.forEach((field,i)=>{guest[field]=new GuestMap(guest[field],policy,this.owner,i)})
+    if(models?.version===1)restoreSwiftData(guest,models)
+    guest._swiftDataDidSave=()=>{policy.edited(this.owner,4);this.#modelSnapshot=undefined}
   }
   async flush() {
     const {guest,policy,owner}=this,version=guest.cookies.version,mask=policy.save_fields(owner,version)
@@ -55,6 +59,12 @@ export class IOSState {
       patch[savedFields[i]]=rows
     }
     if(mask&8)patch.cookies=guest.cookies.save()
+    // Retain the detached value across transient failures. Only a newer
+    // durable commit invalidates it while encryption is in progress.
+    if(mask&16) {
+      this.#modelSnapshot??=snapshotSwiftData(guest)
+      patch.swiftData=this.#modelSnapshot
+    }
     try { await this.store.save(patch) }
     catch(e) {
       const failure=policy.write_failure(owner,typeof e?.name==='string'?e.name.slice(0,64):'')
@@ -62,7 +72,9 @@ export class IOSState {
       if(failure)this.emit({kind:'storage.pending',full:failure==='full'})
       return
     }
-    if(policy.committed(owner,through,version))this.emit({kind:'storage.saved'})
+    const recovered=policy.committed(owner,through,version)
+    if((mask&16)&&this.#modelSnapshot===patch.swiftData)this.#modelSnapshot=undefined
+    if(recovered)this.emit({kind:'storage.saved'})
   }
 }
 

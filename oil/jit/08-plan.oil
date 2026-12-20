@@ -1,0 +1,269 @@
+// A CPU owns one planner. The queue and block records share an index, so
+// each new target gets exactly one slot even when discovered backwards.
+// Cells 0..3 and 64..128 belong to the binary writer and mask decoder.
+// Block records hold guest PCs and word offsets, never guest pointers.
+// ORDER contains only entries with at least one validated instruction.
+const EPOCH:u64 = 4;
+const LOW:u64 = 5;
+const HIGH:u64 = 6;
+const CODE_MIN:u64 = 7;
+const CODE_MAX:u64 = 8;
+const STUB_END:u64 = 9;
+const IMAGE_BASE:u64 = 10;
+const IMAGE_PTR:u64 = 11;
+const IMAGE_SIZE:u64 = 12;
+const QUEUED:u64 = 13;
+const TOTAL:u64 = 14;
+const BLOCK_COUNT:u64 = 15;
+const REGISTERS:u64 = 16; // low 32 bits live, high 32 bits written
+const EFFECTS:u64 = 17;
+const LOCAL:u64 = 160;
+const ORDER:u64 = 192;
+const BLOCKS:u64 = 256;
+const STRIDE:u64 = 11;
+const OFFSET:u64 = 1;
+const LENGTH:u64 = 2;
+const TERM:u64 = 3;
+const TARGET:u64 = 4;
+const FOLLOW:u64 = 5;
+const GOT:u64 = 6;
+const LEAF_PC:u64 = 7;
+const LEAF_COUNT:u64 = 8;
+const LEAF_AT:u64 = 9;
+const ORDINAL:u64 = 10;
+const WORDS:u64 = 1024;       // up to 320 decoded instructions
+const LEAVES:u64 = 1408;      // 4 instructions per candidate block
+const SLOTS:u64 = 2048;       // epoch | 6-bit block index, one cell per word over 16 KiB
+const RET_LR:u64 = 3596551104;
+
+record Probe(status:u64, count:u64, regs:u64, effects:u64);
+extern fn read_instruction(pc:u64) -> u64 needs {native};
+extern fn read_got(pointer:u64) -> u64 needs {native};
+extern fn has_entry(pc:u64) -> bool needs {native};
+extern fn publish_entry(pc:u64, index:u64) -> unit needs {native};
+
+export fn layout(base:u64, size:u64, pointer:u32, stub_size:u64) -> unit needs {native} {
+    save(IMAGE_BASE,base); save(IMAGE_SIZE,size); save(IMAGE_PTR,pointer);
+    save(STUB_END,sat_add(S_CODE_BASE,stub_size))
+}
+export fn bump_hot(pc:u32) -> u64 needs {native} {
+    // Preserve the original Number multiplication before truncation.
+    // Large PCs can round across a bucket boundary.
+    let product = f64_mul_bits(f64_from_i64_bits(pc/4),f64_from_i64_bits(HASH_MULTIPLIER));
+    let index = (i64_trunc_sat_f64_bits(product) & WORD)/65536;
+    let address = HOT+index;
+    let n = packed_get(address);
+    if n < 255 { let stored = packed_set(address,n+1); };
+    n+1
+}
+private fn bloom_slot(pc:u64) -> u64 { BLOOM/8+(pc/256 & 8191) }
+private fn bloom_bit(pc:u64) -> u64 needs {native} { pow2(pc/4 & 63) }
+export fn is_compiled(pc:u64) -> bool needs {native} {
+    (cell(bloom_slot(pc)) & bloom_bit(pc)) != 0 && has_entry(pc)
+}
+export fn publish() -> u64 needs {native} {
+    let count = cell(BLOCK_COUNT) & 127;
+    for i in range(count) {
+        let pc = cell(cell(ORDER+i));
+        let slot = bloom_slot(pc);
+        save(slot,cell(slot) | bloom_bit(pc));
+        publish_entry(pc,i)
+    };
+    count
+}
+
+fn in_region(pc:u64) -> bool needs {native} {
+    pc >= cell(LOW) && pc < cell(HIGH) && (pc & 3) == 0
+}
+private fn block_at(index:u64) -> u64 { BLOCKS+(index & 63)*STRIDE }
+private fn slot(pc:u64) -> u64 needs {native} { SLOTS+(wrap_sub(pc,cell(LOW))/4 & 4095) }
+fn block_for(pc:u64) -> u64 needs {native} {
+    let tag = cell(slot(pc));
+    if tag >= cell(EPOCH) { block_at(tag) } else { 0 }
+}
+private fn enqueue(pc:u64) -> unit needs {native} {
+    let index = cell(QUEUED);
+    if index < MAX_REGION_BLOCKS && in_region(pc) && block_for(pc) == 0 && !is_compiled(pc) {
+        let b = block_at(index);
+        save(slot(pc),cell(EPOCH) | index);
+        save(b,pc); save(b+TERM,INVALID); save(b+ORDINAL,MAX_REGION_BLOCKS);
+        save(QUEUED,wrap_add(index,1))
+    }
+}
+private fn read_code(pc:u64) -> u64 needs {native} { read_instruction(pc) & WORD }
+private fn planned(w:u64, d:Decoded) -> u64 { w | wrap_mul(d.kind,4294967296) }
+private fn live(d:Decoded) -> u64 {
+    d.reads | d.writes | wrap_mul(d.writes,4294967296)
+}
+private fn accumulate(regs:u64, effects:u64) -> unit needs {native} {
+    save(REGISTERS,cell(REGISTERS) | regs);
+    if effects != 0 { save(EFFECTS,cell(EFFECTS) | effects) }
+}
+private fn branch_target(kind:u64, w:u64, pc:u64) -> u64 {
+    if kind == JUMP || kind == LINK {
+        wrap_add(pc,wrap_mul(sext(w & 67108863,33554432),4))
+    } else { if kind == TEST_BRANCH {
+        wrap_add(pc,wrap_mul(sext(w/32 & 16383,8192),4))
+    } else { if kind == CONDITIONAL || kind == COMPARE_BRANCH {
+        literal_address(w,pc)
+    } else { 0 }}}
+}
+
+// Mach-O __stubs consists of ADRP X16, LDR X16, BR X16. Keep the GOT
+// address, never a constant callee. Emission checks the live pointer.
+private fn stub_got(target:u64) -> u64 needs {native} {
+    if target < cell(CODE_MIN) || sat_add(target,12) > cell(CODE_MAX) || (target & 3) != 0 { 0 }
+    else {
+        let page = read_code(target);
+        if (page & 2667577375) != 2415919120 { 0 } else {
+            let load = read_code(wrap_add(target,4));
+            if (load & 4290774015) != 4181721616 || read_code(wrap_add(target,8)) != 3592356352 { 0 }
+            else { wrap_add(pc_relative(page,target),(load/1024 & 4095)*8) }
+        }
+    }
+}
+private fn got_target(address:u64) -> u64 needs {native} {
+    let base = cell(IMAGE_BASE);
+    let offset = wrap_sub(address,base);
+    if cell(IMAGE_PTR) == 0 || address < base || sat_add(offset,8) > cell(IMAGE_SIZE) { 0 }
+    else { read_got(wrap_add(cell(IMAGE_PTR),offset)) }
+}
+
+// Only commit liveness once RET X30 is seen. A branch, an unsupported
+// instruction, or any write to X30 disqualifies the whole candidate.
+private fn capture_leaf(b:u64, target:u64, limit:u64, at:u64) -> unit needs {native} {
+    let leaf = fold i in range(MAX_LEAF_INLINE) with p = Probe(0,0,0,0) {
+        let pc = wrap_add(target,i*4);
+        if p.status != 0 { p } else { if sat_add(pc,4) > limit { Probe(2,0,0,0) } else {
+            let w = read_code(pc);
+            if w == RET_LR { Probe(1,i,p.regs,p.effects) } else {
+                let d = decode(w);
+                if d.kind == INVALID || d.kind >= JUMP || (d.writes & LINK_BIT) != 0 { Probe(2,0,0,0) }
+                else {
+                    save(wrap_add(at,i),planned(w,d));
+                    Probe(0,0,p.regs | live(d),p.effects | d.effects)
+                }
+            }
+        }}
+    };
+    if leaf.status == 1 {
+        save(wrap_add(b,LEAF_PC),target); save(wrap_add(b,LEAF_COUNT),leaf.count);
+        save(wrap_add(b,LEAF_AT),at);
+        accumulate(leaf.regs,leaf.effects)
+    }
+}
+private fn plan_call(index:u64, kind:u64, target:u64, follow:u64) -> unit needs {native} {
+    let b = block_at(index);
+    let got = stub_got(target);
+    let at = LEAVES+(index & 63)*MAX_LEAF_INLINE;
+    if got != 0 {
+        save(b+GOT,got);
+        accumulate(65536 | 281474976710656,READ_MEMORY); // X16
+        if kind == LINK && cell(STUB_END) > S_CODE_BASE {
+            let value = got_target(got);
+            if value >= S_CODE_BASE && value < cell(STUB_END) && (value & 3) == 0 {
+                capture_leaf(b,value,cell(STUB_END),at)
+            }
+        }
+    } else {
+        if kind == LINK && target >= cell(CODE_MIN) && target < cell(CODE_MAX) &&
+           target != follow && (target & 3) == 0 {
+            capture_leaf(b,target,cell(CODE_MAX),at)
+        }
+    }
+}
+private fn discover(index:u64) -> unit needs {native} {
+    let b = block_at(index);
+    let start = cell(b);
+    let first = cell(TOTAL) & 511;
+    save(b+OFFSET,first); save(b+TERM,FALL); save(b+TARGET,0);
+    save(b+GOT,0); save(b+LEAF_PC,0);
+    for i in range(sat_sub(MAX_REGION_INSNS,first)) {
+        let pc = wrap_add(start,wrap_mul(i,4));
+        if pc >= cell(HIGH) || (i != 0 && (block_for(pc) != 0 || is_compiled(pc))) { break };
+        let w = read_code(pc);
+        let d = decode(w);
+        if d.kind == INVALID { save(b+TERM,BAIL); break };
+        accumulate(live(d),d.effects);
+        save(wrap_add(WORDS+first,i),planned(w,d));
+        save(TOTAL,wrap_add(first+1,i));
+        if d.kind >= JUMP {
+            save(b+TERM,d.kind); save(b+TARGET,branch_target(d.kind,w,pc));
+            break
+        }
+    };
+    let length = wrap_sub(cell(TOTAL),first);
+    let follow = wrap_add(start,wrap_mul(length,4));
+    save(b+LENGTH,length); save(b+FOLLOW,follow);
+    let kind = cell(b+TERM);
+    let target = cell(b+TARGET);
+    if kind == LINK || (kind == JUMP && !in_region(target)) { plan_call(index,kind,target,follow) };
+    let conditional = kind >= COMPARE_BRANCH && kind <= CONDITIONAL;
+    if (kind == JUMP || conditional) && cell(b+GOT) == 0 { enqueue(target) };
+    if conditional || kind == FALL || kind == LINK || kind == INDIRECT_LINK { enqueue(follow) }
+}
+
+// A backwards edge can land inside a block that was scanned before the
+// edge was known. Split it at the queued start. If the instruction limit
+// stopped traversal, reuse the already validated suffix without reading
+// guest code again. No new entries are allocated during this pass.
+private fn split(index:u64) -> unit needs {native} {
+    let b = block_at(index);
+    if cell(b+TERM) != INVALID {
+        let start = cell(b);
+        let length = cell(b+LENGTH) & 511;
+        let last = fold j in range(sat_sub(length,1)) with current = b {
+            if current == 0 { 0 } else {
+                let pc = wrap_add(start,wrap_mul(wrap_add(j,1),4));
+                let next = block_for(pc);
+                if next == 0 { current } else {
+                    let delta = wrap_sub(pc,cell(current))/4;
+                    let copy = cell(next+TERM) == INVALID;
+                    if copy {
+                        save(next+OFFSET,wrap_add(cell(wrap_add(current,OFFSET)),delta));
+                        save(next+LENGTH,wrap_sub(cell(wrap_add(current,LENGTH)),delta));
+                        for field in range(LEAF_AT-TERM+1) {
+                            save(next+TERM+field,cell(wrap_add(current,TERM+field)))
+                        }
+                    };
+                    save(wrap_add(current,LENGTH),delta); save(wrap_add(current,TERM),FALL);
+                    save(wrap_add(current,FOLLOW),pc);
+                    save(wrap_add(current,TARGET),0); save(wrap_add(current,GOT),0);
+                    save(wrap_add(current,LEAF_PC),0);
+                    if copy { next } else { 0 }
+                }
+            }
+        };
+    }
+}
+private fn order_blocks() -> u64 needs {native} {
+    let count = cell(QUEUED) & 127;
+    for i in range(count) { split(i) };
+    let used = fold i in range(count) with n = 0 {
+        let b = block_at(i);
+        if cell(b+TERM) == INVALID || cell(b+LENGTH) == 0 { n } else {
+            save(ORDER+(n & 63),b); save(b+ORDINAL,n);
+            wrap_add(n,1)
+        }
+    };
+    save(BLOCK_COUNT,used);
+    used
+}
+fn plan(pc:u64, lo:u64, hi:u64) -> u64 needs {native} {
+    let epoch = wrap_add(cell(EPOCH),64);
+    if epoch == 0 { for i in range(4096) { save(SLOTS+i,0) } };
+    save(EPOCH,if epoch == 0 { 64 } else { epoch });
+    save(CODE_MIN,lo); save(CODE_MAX,hi);
+    let lower = sat_sub(pc,MAX_REGION_SPAN);
+    let upper = sat_add(pc,MAX_REGION_SPAN);
+    let end = sat_sub(hi,3); // only complete 32-bit words
+    save(LOW,if lo > lower { lo } else { lower });
+    save(HIGH,if end < upper { end } else { upper });
+    save(QUEUED,0); save(TOTAL,0); save(REGISTERS,0); save(EFFECTS,0); save(BLOCK_COUNT,0);
+    enqueue(pc);
+    for i in range(MAX_REGION_BLOCKS) {
+        if i >= cell(QUEUED) || cell(TOTAL) >= MAX_REGION_INSNS { break };
+        discover(i)
+    };
+    if cell(TOTAL) == 0 { 0 } else { order_blocks() }
+}

@@ -1,0 +1,205 @@
+// NSPredicate uses UTF-16 offsets, including in diagnostics. Only primitive
+// string operations touch the scanner cursor. No guest callback runs here.
+const CURSOR:u64 = 1;
+const SEGMENT:u64 = 2;
+const ARG_NUMBER:u64 = 3;
+const END_CODE:u64 = 65536;
+
+extern fn code_at(s:u64, i:u64) -> u64 needs {native};
+extern fn index_from(s:u64, literal:bytes, start:u64) -> u64 needs {native};
+extern fn upper(s:u64) -> u64 needs {native};
+extern fn lower(s:u64) -> u64 needs {native};
+extern fn raise_error(message:u64) -> unit needs {native};
+
+fn write_cell(index:u64, v:u64) -> unit needs {native} { let saved = put_cell(index,v); }
+fn token(kind:bytes) -> u64 needs {native} {
+    let s = object();
+    put(s,"type",text(kind));
+    s
+}
+fn predicate_error(fmt:u64, reason:bytes) -> unit needs {native} {
+    raise_error(format("%1 in NSPredicate: %2",text(reason),fmt,0))
+}
+private fn literal(value:u64) -> u64 needs {native} {
+    let t = token("LITERAL");
+    put(t,"value",value);
+    t
+}
+private fn advance(n:u64) -> unit needs {native} { write_cell(CURSOR,sat_add(cell(CURSOR),n)) }
+private fn current(s:u64) -> u64 needs {native} { code_at(s,cell(CURSOR)) }
+private fn lookahead(s:u64) -> u64 needs {native} { code_at(s,sat_add(cell(CURSOR),1)) }
+private fn digit(c:u64) -> bool { c >= 48 && c <= 57 }
+private fn name_start(c:u64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 36 || c == 64 || c == 95
+}
+private fn sign_allowed(tokens:u64) -> bool needs {native} {
+    let prev = prop(top(tokens),"type");
+    size(tokens) == 0 || is_text(prev,"OP") || is_text(prev,"LPAREN") || is_text(prev,"LBRACE") ||
+        is_text(prev,"LBRACK") || is_text(prev,"COMMA") || is_text(prev,"AND") ||
+        is_text(prev,"OR") || is_text(prev,"NOT")
+}
+private fn scan_number(s:u64) -> u64 needs {native} {
+    let start = cell(CURSOR);
+    if current(s) == 45 { advance(1) };
+    while digit(current(s)) { advance(1) };
+    if current(s) == 46 && digit(lookahead(s)) {
+        advance(1);
+        while digit(current(s)) { advance(1) }
+    };
+    if current(s) == 69 || current(s) == 101 {
+        let sign = lookahead(s) == 43 || lookahead(s) == 45;
+        let first = sat_add(cell(CURSOR),if sign { 2 } else { 1 });
+        if digit(code_at(s,first)) {
+            write_cell(CURSOR,first);
+            while digit(current(s)) { advance(1) }
+        }
+    };
+    literal(numeric(slice(s,start,cell(CURSOR))))
+}
+private fn quoted(s:u64, quote:u64) -> u64 needs {native} {
+    advance(1);
+    write_cell(SEGMENT,cell(CURSOR));
+    let pieces = array();
+    let saved = mark();
+    while current(s) != quote {
+        let c = current(s);
+        if c == END_CODE { predicate_error(s,"Unterminated string literal"); break };
+        if c == 92 && lookahead(s) != END_CODE {
+            reset(saved);
+            append(pieces,slice(s,cell(SEGMENT),cell(CURSOR)));
+            advance(1);
+            let escape = current(s);
+            let ch = if escape == 110 { text("\n") } else {
+                if escape == 114 { text("\r") } else {
+                if escape == 116 { text("\t") } else { item(s,cell(CURSOR)) }}
+            };
+            append(pieces,ch);
+            write_cell(SEGMENT,sat_add(cell(CURSOR),1))
+        };
+        advance(1)
+    };
+    reset(saved);
+    append(pieces,slice(s,cell(SEGMENT),cell(CURSOR)));
+    advance(1);
+    literal(join(pieces,""))
+}
+
+// Shared with ARM64 variadic argument decoding. Starts on the '%' and
+// returns the width of the specifier only (not the introducer).
+fn spec_width(s:u64, offset:u64) -> u64 needs {native} {
+    let c = code_at(s,sat_add(offset,1));
+    if c == 108 {
+        let next = code_at(s,sat_add(offset,2));
+        let last = code_at(s,sat_add(offset,3));
+        if next == 108 && (last == 100 || last == 117) { 3 } else {
+        if next == 100 || next == 117 || next == 102 || next == 105 { 2 } else { 0 }}
+    } else {
+    if c == 64 || c == 75 || c == 100 || c == 105 || c == 117 || c == 102 ||
+       c == 103 || c == 115 || c == 99 || c == 112 { 1 } else { 0 }}
+}
+private fn placeholder(s:u64) -> u64 needs {native} {
+    let start = cell(CURSOR);
+    if lookahead(s) == 37 { advance(2); literal(text("%")) } else {
+        let width = spec_width(s,start);
+        if width == 0 {
+            raise_error(format("Unsupported placeholder in NSPredicate at index %1: %2",integer(start),s,0))
+        };
+        advance(sat_add(width,1));
+        let t = token("PLACEHOLDER");
+        put(t,"spec",slice(s,sat_add(start,1),cell(CURSOR)));
+        put_number(t,"index",cell(ARG_NUMBER));
+        write_cell(ARG_NUMBER,sat_add(cell(ARG_NUMBER),1));
+        t
+    }
+}
+
+private fn operator_token(s:u64, op:u64) -> u64 needs {native} {
+    let t = token("OP");
+    put(t,"op",op);
+    let start = cell(CURSOR);
+    let end = if current(s) == 91 { index_from(s,"]",start) } else { size(s) };
+    if end < size(s) {
+        put(t,"flags",lower(slice(s,sat_add(start,1),end)));
+        write_cell(CURSOR,sat_add(end,1))
+    } else { put(t,"flags",text("")) };
+    t
+}
+private fn symbolic(s:u64, c:u64, next:u64) -> u64 needs {native} {
+    let op = if (c == 33 && next == 61) || (c == 60 && next == 62) { advance(2); "!=" } else {
+    if (c == 60 && next == 61) || (c == 61 && next == 60) { advance(2); "<=" } else {
+    if (c == 62 && next == 61) || (c == 61 && next == 62) { advance(2); ">=" } else {
+    if c == 61 { advance(if next == 61 { 2 } else { 1 }); "==" } else {
+        advance(1);
+        if c == 60 { "<" } else { ">" }
+    }}}};
+    operator_token(s,text(op))
+}
+private fn operator_word(word:u64) -> bool needs {native} {
+    is_text(word,"CONTAINS") || is_text(word,"BEGINSWITH") || is_text(word,"ENDSWITH") ||
+    is_text(word,"LIKE") || is_text(word,"MATCHES") || is_text(word,"IN") || is_text(word,"BETWEEN")
+}
+private fn identifier(s:u64) -> u64 needs {native} {
+    let start = cell(CURSOR);
+    while name_start(current(s)) || digit(current(s)) || current(s) == 46 { advance(1) };
+    let raw = slice(s,start,cell(CURSOR));
+    let word = upper(raw);
+    if is_text(word,"AND") { token("AND") } else {
+    if is_text(word,"OR") { token("OR") } else {
+    if is_text(word,"NOT") { token("NOT") } else {
+    if is_text(word,"TRUEPREDICATE") || is_text(word,"FALSEPREDICATE") {
+        let t = token("CONST_BOOL");
+        put_bool(t,"value",is_text(word,"TRUEPREDICATE"));
+        t
+    } else {
+    if is_text(word,"TRUE") || is_text(word,"YES") { literal(boolean_ref(true)) } else {
+    if is_text(word,"FALSE") || is_text(word,"NO") { literal(boolean_ref(false)) } else {
+    if is_text(word,"NIL") || is_text(word,"NULL") { literal(null_ref()) } else {
+    if is_text(word,"ANY") || is_text(word,"SOME") || is_text(word,"ALL") || is_text(word,"NONE") {
+        let t = token("QUANTIFIER");
+        put(t,"quantifier",word);
+        t
+    } else {
+    if operator_word(word) { operator_token(s,word) } else {
+        let t = token("KEYPATH");
+        put(t,"path",raw);
+        t
+    }}}}}}}}}
+}
+private fn scan_token(s:u64, c:u64, tokens:u64) -> u64 needs {native} {
+    let next = lookahead(s);
+    if c == 39 || c == 34 { quoted(s,c) } else {
+    if c == 37 { placeholder(s) } else {
+    if digit(c) || (c == 45 && digit(next) && sign_allowed(tokens)) { scan_number(s) } else {
+    if name_start(c) { identifier(s) } else {
+    if c == 60 || c == 61 || c == 62 || (c == 33 && next == 61) { symbolic(s,c,next) } else {
+    if c == 38 && next == 38 { advance(2); token("AND") } else {
+    if c == 124 && next == 124 { advance(2); token("OR") } else {
+        advance(1);
+        if c == 33 { token("NOT") } else {
+        if c == 40 { token("LPAREN") } else {
+        if c == 41 { token("RPAREN") } else {
+        if c == 123 { token("LBRACE") } else {
+        if c == 125 { token("RBRACE") } else {
+        if c == 91 { token("LBRACK") } else {
+        if c == 93 { token("RBRACK") } else {
+        if c == 44 { token("COMMA") } else {
+            let ch = item(s,sat_sub(cell(CURSOR),1));
+            raise_error(format("Unexpected character '%1' in NSPredicate: %2",ch,s,0));
+            0
+        }}}}}}}}
+    }}}}}}}
+}
+fn tokenize(s:u64) -> u64 needs {native} {
+    let tokens = array();
+    let saved = mark();
+    write_cell(CURSOR,0);
+    write_cell(ARG_NUMBER,0);
+    while cell(CURSOR) < size(s) {
+        reset(saved);
+        let c = current(s);
+        if c == 32 || c == 9 || c == 10 || c == 13 { advance(1); continue };
+        append(tokens,scan_token(s,c,tokens))
+    };
+    reset(saved);
+    tokens
+}

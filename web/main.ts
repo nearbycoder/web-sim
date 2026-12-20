@@ -4,7 +4,7 @@ import { metrics, profileIndex, deviceRules as oil } from '../runtime/devices.mj
 import { appCatalog, attachCompanion } from '../runtime/library.mjs'
 import { supportsPlatform } from '../runtime/platforms.mjs'
 import { $, help, icon, notice, setup } from './dom'
-import { installFile, packages } from './packages'
+import { installFile, packages, refreshPackageIcons } from './packages'
 import { shellView, windowView } from './presentation'
 import { catalog } from './catalog'
 import { screenshot, stopRecording, toggleRecord } from './capture'
@@ -117,6 +117,7 @@ s.tasks = new TaskList($('surface'), s.phone.services, sync, () => s.phone.go('h
 const softKeyboard = new SoftKeyboard(screen, {
   isIOS: () => s.device.os === 'ios',
   onChange({ visible }) {
+    if (keyboardButton) keyboardButton.hidden = s.device.os !== 'ios' && !softKeyboard.androidFocused
     keyboardButton?.setAttribute('aria-pressed', String(visible))
     keyboardButton?.classList.toggle('on', visible)
     simControls?.sync()
@@ -131,7 +132,7 @@ function syncHostUX() {
   const isIOS = s.device.os === 'ios'
   $('device').dataset.reducedMotion = reduced ? 'true' : 'false'
   softKeyboard?.syncDevice(isIOS, reduced)
-  if (keyboardButton) keyboardButton.hidden = !isIOS
+  if (keyboardButton) keyboardButton.hidden = !isIOS && !softKeyboard.androidFocused
   simControls?.sync()
 }
 $('appearance').onclick = () => run('shell_toggle_appearance')
@@ -217,8 +218,8 @@ $('expand').onclick = async () => {
 }
 
 function toggleSoftKeyboard() {
-  if (s.device.os !== 'ios') {
-    notice('Software keyboard is available on iOS devices.')
+  if (s.device.os !== 'ios' && !softKeyboard.androidFocused) {
+    notice('Focus an Android text field to use the software keyboard.')
     return
   }
   softKeyboard.toggle()
@@ -235,6 +236,7 @@ if (toolsBar) {
   keyboardButton.setAttribute('aria-label', 'Toggle software keyboard')
   keyboardButton.setAttribute('aria-pressed', 'false')
   keyboardButton.append(icon('Keyboard'))
+  keyboardButton.onpointerdown = event=>event.preventDefault()
   keyboardButton.onclick = toggleSoftKeyboard
 
   const shakeButton = document.createElement('button')
@@ -336,6 +338,12 @@ async function boot() {
   if (initial.launch) start()
   else s.phone.go('home')
   syncHostUX()
+  void refreshPackageIcons(s.available, (app, src) => {
+    const image = s.appRows.get(app.id)?.querySelector('img')
+    if (image) image.src = src
+    if (s.app === app) $<HTMLImageElement>('launch-icon').src = src
+    if (s.phone.active && compatible(app)) s.phone.refresh()
+  })
   s.announce = control({
     phone: s.phone, gestures: s.gestures, apps: currentApps, install: installFromLibrary,
     get: () => {

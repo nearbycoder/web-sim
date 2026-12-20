@@ -1,0 +1,79 @@
+// The JIT and Unicorn share registers in the provider's WebAssembly.Memory.
+// Schedule bursts here alongside the interpreter's instruction and time
+// limits. The three input cells preserve every PC bit in either direction.
+// Exit codes match oil/jit's dispatcher.
+const BURST:u64 = 1725;
+const BURST_WORDS:u64 = BURST+3;
+const BURST_BLOCKS:u64 = BURST+4;
+const BURST_TICK:u64 = BURST+5;
+const EXIT_STOP:u64 = 1;
+const EXIT_SYMBOL:u64 = 2;
+const EXIT_UNCOMPILED:u64 = 3;
+const EXIT_BUDGET:u64 = 4;
+
+extern fn jit_burst(slot:u64,slice:u64) -> u64 needs {native};
+extern fn jit_compile(pc:u64) -> bool needs {native};
+extern fn jit_step(slot:u64) -> u64 needs {native};
+extern fn jit_halt(slot:u64) -> unit needs {native};
+
+// Poll every 16 short bursts and at each large or depleted slice. A zero
+// deadline is checked even for a previously compiled single instruction.
+private fn check_time(exit:u64,words:u64,deadline_us:u64) -> bool needs {native} {
+    if deadline_us==0 || exit==EXIT_BUDGET || words>=4096 { true } else {
+        let tick=sat_add(cell(BURST_TICK),1) & 15;
+        save(BURST_TICK,tick);
+        tick==0
+    }
+}
+private fn charge(exit:u64,deadline_us:u64) -> unit needs {native} {
+    let words=cell(BURST_WORDS);
+    let count=cell(BURST_BLOCKS);
+    if words!=0 || count!=0 {
+        let overdue=check_time(exit,words,deadline_us) && clock_us()>deadline_us;
+        record_jit(words,count,overdue)
+    }
+}
+
+export fn run_bursts(begin_pc:u64,hooked:bool) -> u64 needs {native} {
+    let deadline_us=deadline();
+    save(BURST,begin_pc);
+    save(BURST+1,cell(RETURN_PC));
+    save(BURST+2,cell(LAST_SYMBOL));
+    save(UC_STATUS,0);
+    while true {
+        let used=instructions();
+        let bound=limit();
+        if used>bound {
+            jit_halt(BURST);
+            record_jit(0,0,true);
+            break
+        };
+        // An inclusive budget permits exactly 'bound' instructions.
+        // Execute one more only to diagnose a guest exceeding that limit.
+        let remaining=sat_sub(bound,used);
+        let slice=if remaining>=65535 { 65536 } else { sat_add(remaining,1) };
+        let exit=jit_burst(BURST,slice);
+        charge(exit,deadline_us);
+        if exhausted() || exit==EXIT_STOP { break };
+        if exit==EXIT_SYMBOL { save(UC_STATUS,cell(FETCH_PROT)); break };
+        if exit==EXIT_BUDGET {
+            if clock_us()>deadline_us { record_jit(0,0,true); break };
+            continue
+        };
+        let pc=cell(BURST);
+        if exit==EXIT_UNCOMPILED && pc<=9007199254740991 && (pc & 3)==0 && jit_compile(pc) { continue };
+        // Execute one unsupported instruction with Unicorn. Its block hook
+        // can already account for the step or trip a translation limit.
+        let status=jit_step(BURST);
+        if status!=0 { save(UC_STATUS,status); break };
+        if exhausted() { break };
+        if !hooked {
+            record_jit(1,1,clock_us()>deadline_us);
+            if exhausted() { break }
+        };
+        let next=cell(BURST);
+        if next==cell(RETURN_PC) { break };
+        if is_symbol(next) { save(UC_STATUS,cell(FETCH_PROT)); break }
+    };
+    cell(UC_STATUS)
+}

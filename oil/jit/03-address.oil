@@ -1,0 +1,123 @@
+// One generated instance per CPU. Regions import only the helpers they use.
+// r(state, address, bytes) -> readable pointer or 0
+// w(state, address, bytes) -> directly writable pointer or 0
+// f(state, address, bytes) -> 1 if a staged cross-chunk write was committed
+// All three access the Unicorn memory directly, including the 32-byte
+// scratch area. Guest addresses never index the Oil workspace.
+const CHUNK:u64 = 1048576;
+
+private fn region_guard() -> unit needs {native} {
+    // Stack: unsigned (address - base), mapped size. Checking the remaining
+    // length after the offset comparison avoids end-address wraparound.
+    tee(4); op(I64_LT_U); pair(IF,VOID);
+    get(4); get(3); op(I64_SUB); get(5); op(I64_GE_U); pair(IF,VOID)
+}
+private fn fixed_mapping(base:u64, length:u64, size_at:u64, pointer_at:u64) -> unit needs {native} {
+    get(1); i64c(base); op(I64_SUB); tee(3);
+    if length != 0 { i64c(length) } else { get(0); mem(I64_LOAD,3,size_at) };
+    region_guard();
+        get(0); mem(I32_LOAD,2,pointer_at); tee(7);
+        pair(IF,VOID);
+            get(7); get(3); op(I32_WRAP_I64); op(I32_ADD); op(RETURN);
+        op(END);
+    pair(END,END)
+}
+private fn image_mapping(write:bool) -> unit needs {native} {
+    get(1); get(0); mem(I64_LOAD,3,if write { OFF_RW_BASE } else { OFF_IMG_BASE });
+    op(I64_SUB); tee(3);
+    get(0); mem(I64_LOAD,3,if write { OFF_RW_SIZE } else { OFF_IMG_SIZE });
+    region_guard();
+        get(0); mem(I32_LOAD,2,OFF_IMG_PTR);
+        if write {
+            // The writable interval starts inside the image allocation.
+            get(1); get(0); mem(I64_LOAD,3,OFF_IMG_BASE); op(I64_SUB)
+        } else { get(3) };
+        op(I32_WRAP_I64); op(I32_ADD); op(RETURN);
+    pair(END,END)
+}
+private fn copy_bytes() -> unit needs {native} { four(PREFIX_FC,10,0,0) }
+
+private fn cross_chunk(flush:bool) -> unit needs {native} {
+    get(2); i32c(32); op(I32_LE_U);
+    get(6); i32c(20); op(I32_SHR_U); tee(9); i32c(63); op(I32_LT_U); op(I32_AND);
+    pair(IF,VOID);
+        get(0); mem(I32_LOAD,2,OFF_HEAP_TABLE);
+        get(9); i32c(2); op(I32_SHL); op(I32_ADD); tee(11);
+        mem(I32_LOAD,2,0); set(7);
+        get(11); mem(I32_LOAD,2,4); set(10);
+        // Both chunks must be present before writing a single byte.
+        get(7); i32c(0); op(I32_NE);
+        get(10); i32c(0); op(I32_NE); op(I32_AND);
+        pair(IF,VOID);
+            get(7); get(8); op(I32_ADD); set(7);
+            get(0); i32c(OFF_STRADDLE); op(I32_ADD); set(11);
+            i32c(CHUNK); get(8); op(I32_SUB); set(12);
+            if flush { get(7); get(11) } else { get(11); get(7) };
+            get(12); copy_bytes();
+            if flush { get(10) };
+            get(11); get(12); op(I32_ADD);
+            if !flush { get(10) };
+            get(2); get(12); op(I32_SUB); copy_bytes();
+            if flush { i32c(1) } else { get(11) };
+            op(RETURN);
+        op(END);
+    op(END)
+}
+private fn heap_mapping(write:bool, flush:bool) -> unit needs {native} {
+    get(1); i64c(HEAP_BASE); op(I64_SUB); tee(3);
+    get(0); mem(I64_LOAD,3,OFF_HEAP_SIZE);
+    region_guard();
+        get(3); op(I32_WRAP_I64); tee(6);
+        i32c(CHUNK-1); op(I32_AND); tee(8);
+        get(2); op(I32_ADD); i32c(CHUNK);
+        if flush {
+            op(I32_GT_U); pair(IF,VOID); cross_chunk(true)
+        } else {
+            op(I32_LE_U); pair(IF,VOID);
+                get(0); mem(I32_LOAD,2,OFF_HEAP_TABLE);
+                get(6); i32c(20); op(I32_SHR_U); i32c(2); op(I32_SHL);
+                op(I32_ADD); mem(I32_LOAD,2,0); tee(7);
+                pair(IF,VOID);
+                    get(7); get(8); op(I32_ADD); op(RETURN);
+                op(END);
+            if !write { op(ELSE); cross_chunk(false) }
+        };
+        op(END);
+    op(END);
+    i32c(0); op(RETURN);
+    op(END)
+}
+private fn address_body(write:bool, flush:bool) -> unit needs {native} {
+    let at = begin_function();
+    // i64 locals 3..5 hold offset, mapping size and access width.
+    // i32 locals 6..12 hold offset, pointer, chunk offset, chunk number,
+    // second pointer, staging pointer and length in the first chunk.
+    op(2); pair(3,I64); pair(if write && !flush { 3 } else { 7 },I32);
+    get(2); op(I64_EXTEND_I32_U); set(5);
+    if !flush { fixed_mapping(STACK_BASE,STACK_SIZE,0,OFF_STACK_PTR) };
+    heap_mapping(write,flush);
+    if !flush {
+        fixed_mapping(S_DATA_BASE,0,OFF_STUB_DATA_SIZE,OFF_STUB_DATA_PTR);
+        image_mapping(write);
+        fixed_mapping(DYLD_BASE,DYLD_SIZE,0,OFF_DYLD_PTR);
+        if !write { fixed_mapping(S_CODE_BASE,0,OFF_STUB_CODE_SIZE,OFF_STUB_CODE_PTR) }
+    };
+    i32c(0);
+    end_function(at)
+}
+
+export fn address_helpers() -> u64 needs {native} {
+    save(CURSOR,BODY);
+    address_body(false,false);
+    address_body(true,false);
+    address_body(true,true);
+    let n = wrap_sub(cell(CURSOR),BODY);
+    start_header();
+    triple(1,8,1); address_type();
+    triple(2,8,1); import_memory();
+    triple(3,4,3); triple(0,0,0);
+    triple(7,13,3);
+    export_function(114,0); export_function(119,1); export_function(102,2);
+    op(10); uleb(wrap_add(n,1)); op(3);
+    finish_module(n)
+}

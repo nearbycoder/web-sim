@@ -1,0 +1,141 @@
+// An aggregate belongs to its own SELECT. Walk only expression children,
+// never a subquery, so a correlated inner COUNT cannot group an outer row.
+extern fn invoke0(owner:u64, method:bytes) -> u64 needs {native};
+extern fn invoke1(owner:u64, method:bytes, arg:u64) -> u64 needs {native};
+
+fn aggregate_call(expr:u64) -> bool needs {native} {
+    let name = prop(expr, "name");
+    is_text(name, "COUNT") || is_text(name, "SUM") || is_text(name, "TOTAL") || is_text(name, "AVG")
+    || is_text(name, "GROUP_CONCAT") || ((is_text(name, "MIN") || is_text(name, "MAX")) && size(prop(expr, "args")) == 1)
+}
+
+private fn enqueue(stack:u64, expr:u64) -> unit needs {native} {
+    if expr != 0 { append(stack, expr) }
+}
+
+private fn enqueue_fields(stack:u64, fields:u64) -> unit needs {native} {
+    for i in range(size(fields)) { enqueue(stack, prop(item(fields, i), "expr")) }
+}
+
+private fn more_terms(stack:u64, expr:u64, kind:u64) -> unit needs {native} {
+    enqueue(stack, prop(expr, "expr"));
+    if is_text(kind, "BIN") {
+        enqueue(stack, prop(expr, "left"));
+        enqueue(stack, prop(expr, "right"))
+    };
+    if is_text(kind, "CALL") || is_text(kind, "IN_LIST") {
+        let list = if is_text(kind, "CALL") { prop(expr, "args") } else { prop(expr, "list") };
+        for i in range(size(list)) { append(stack, item(list, i)) }
+    };
+    if is_text(kind, "CASE") {
+        enqueue(stack, prop(expr, "base"));
+        enqueue(stack, prop(expr, "elseExpr"));
+        let whens = prop(expr, "whens");
+        for i in range(size(whens)) {
+            let arm = item(whens, i);
+            enqueue(stack, prop(arm, "cond"));
+            enqueue(stack, prop(arm, "result"))
+        }
+    };
+    if is_text(kind, "BETWEEN") {
+        enqueue(stack, prop(expr, "low"));
+        enqueue(stack, prop(expr, "high"))
+    };
+    if is_text(kind, "LIKE") || is_text(kind, "GLOB") {
+        enqueue(stack, prop(expr, "pattern"));
+        enqueue(stack, prop(expr, "escape"))
+    }
+}
+
+export fn aggregate_query(stmt:u64) -> bool needs {native} {
+    if prop(stmt, "groupBy") != 0 { true } else {
+        let stack = array();
+        enqueue(stack, prop(stmt, "having"));
+        enqueue_fields(stack, prop(stmt, "items"));
+        enqueue_fields(stack, prop(stmt, "orderBy"));
+        let saved = mark();
+        while size(stack) != 0 {
+            reset(saved);
+            let expr = item(stack, sat_sub(size(stack), 1));
+            let kind = prop(expr, "type");
+            if is_text(kind, "CALL") && aggregate_call(expr) { break };
+            let removed = invoke0(stack, "pop");
+            more_terms(stack, expr, kind)
+        };
+        reset(saved);
+        size(stack) != 0
+    }
+}
+
+fn int_value(n:u64) -> u64 needs {native} { bigint_value(integer(n)) }
+
+fn preferred(name:u64, value:u64, best:u64, collation:u64) -> u64 needs {native} {
+    let order = if is_text(name, "MIN") { LESS } else { GREATER };
+    if best == 0 || compare_values(value, best, collation) == order { value } else { best }
+}
+
+private fn sum_value(name:u64, prior:u64, value:u64) -> u64 needs {native} {
+    let n = if is_text(name, "AVG") { as_real(value) } else { as_numeric(value) };
+    if is_integer64(prior) && is_integer64(n) { add_numbers(prior, n) }
+    else { add_numbers(as_real(prior), as_real(n)) }
+}
+
+private fn aggregate_input(scope:Scope, expr:u64, tuple:u64, state:u64, seen:u64, collation:u64) -> unit needs {native} {
+    let ctx = joined_context(prop(scope.ctx, "sourceMetas"), tuple, prop(scope.ctx, "outerCtx"));
+    let filter = prop(expr, "filter");
+    if filter == 0 || sql_true(eval_node(scope.db, filter, ctx, scope.bindings, scope.ctes)) {
+        let args = prop(expr, "args");
+        let star = truth(prop(expr, "star"));
+        let value = if star { sql_boolean(true) } else { eval_node(scope.db, item(args, 0), ctx, scope.bindings, scope.ctes) };
+        if value != 0 {
+            let name = prop(expr, "name");
+            let group_concat = is_text(name, "GROUP_CONCAT");
+            let separator = if group_concat && size(args) >= 2 {
+                as_text(eval_node(scope.db, item(args, 1), ctx, scope.bindings, scope.ctes))
+            } else { 0 };
+            let key = if seen != 0 { value_key(value, collation) } else { 0 };
+            if seen == 0 || !map_has(seen, key) {
+                if seen != 0 { map_set(seen, key, key) };
+                let count = number(state, "count");
+                put_number(state, "count", sat_add(count, 1));
+                if !is_text(name, "COUNT") {
+                    let result = prop(state, "result");
+                    if group_concat {
+                        if count != 0 { append(result, or_else(separator, text(","))) };
+                        append(result, as_text(value))
+                    } else {
+                    if is_text(name, "MIN") || is_text(name, "MAX") {
+                        put(state, "result", preferred(name, value, result, collation))
+                    } else { put(state, "result", sum_value(name, result, value)) }}
+                }
+            }
+        }
+    }
+}
+
+fn aggregate_result(scope:Scope, expr:u64) -> u64 needs {native} {
+    let name = prop(expr, "name");
+    let group = prop(scope.ctx, "groupRows");
+    if is_text(name, "COUNT") && truth(prop(expr, "star")) && prop(expr, "filter") == 0 {
+        int_value(size(group))
+    } else {
+        let collation = expression_collation(item(prop(expr, "args"), 0), scope.ctx);
+        let seen = if truth(prop(expr, "distinct")) && !truth(prop(expr, "star")) { new_map() } else { 0 };
+        let state = object();
+        if is_text(name, "GROUP_CONCAT") { put(state, "result", array()) };
+        if is_text(name, "SUM") { put(state, "result", sql_boolean(false)) };
+        if is_text(name, "AVG") || is_text(name, "TOTAL") { put_number(state, "result", 0) };
+        let saved = mark();
+        for i in range(size(group)) {
+            reset(saved);
+            aggregate_input(scope, expr, item(group, i), state, seen, collation)
+        };
+        reset(saved);
+        let count = number(state, "count");
+        let result = prop(state, "result");
+        if is_text(name, "COUNT") { int_value(count) } else {
+        if count == 0 && !is_text(name, "TOTAL") { 0 } else {
+        if is_text(name, "GROUP_CONCAT") { join(result, "") } else {
+        if is_text(name, "AVG") { real_number(f64_div_bits(float_bits(result), f64_from_i64_bits(count))) } else { result }}}}
+    }
+}

@@ -11,21 +11,15 @@ import {
   UTTYPE_CATALOG,
   UT_TAG_CLASS_FILENAME_EXTENSION,
   UT_TAG_CLASS_MIME_TYPE,
-  isUTTypeClass,
   resolveUTType,
   uttypeConforms,
   uttypeHostNames,
-  uttypeImport,
-  uttypeMessage,
 } from '../runtime/ios/uttype.mjs'
 import {
   createPhotosPickerItem,
   deliverPhotosSelection,
   filterToAccept,
-  isPhotosUIClass,
   photosUIHostNames,
-  photosUIImport,
-  photosUIMessage,
   presentPhotosPicker,
 } from '../runtime/ios/photosui.mjs'
 import { arm64Fixture } from './arm64-fixture.mjs'
@@ -37,48 +31,7 @@ const samplePNG = renderPNG({ x: 0, y: 0, width: 6, height: 4 }, [
   { rect: [0, 0, 6, 4], color: [32, 128, 240, 1] },
 ])
 
-// Subclass Foundation with the exact exported integration hooks from uttype.mjs & photosui.mjs.
-class UTTypePhotosGuest extends Foundation {
-  message(superclass = false, obj = superclass ? this.ptr(this.x(0)) : this.x(0), selector = this.string(this.x(1))) {
-    const name = this.objName(obj)
-    if (obj && isUTTypeClass(name) && uttypeMessage(this, obj, selector)) {
-      this.objcCalls.add(name + '.' + selector)
-      return
-    }
-    if (obj && isPhotosUIClass(name) && photosUIMessage(this, obj, selector)) {
-      this.objcCalls.add(name + '.' + selector)
-      return
-    }
-    return super.message(superclass, obj, selector)
-  }
-  dispatch(name) {
-    if (uttypeHostNames.has(name) && uttypeImport(this, name)) return
-    if (photosUIHostNames.has(name) && photosUIImport(this, name)) return
-    return super.dispatch(name)
-  }
-}
-
-class UTTypePhotosViewsGuest extends Views {
-  message(superclass = false, obj = superclass ? this.ptr(this.x(0)) : this.x(0), selector = this.string(this.x(1))) {
-    const name = this.objName(obj)
-    if (obj && isUTTypeClass(name) && uttypeMessage(this, obj, selector)) {
-      this.objcCalls.add(name + '.' + selector)
-      return
-    }
-    if (obj && isPhotosUIClass(name) && photosUIMessage(this, obj, selector)) {
-      this.objcCalls.add(name + '.' + selector)
-      return
-    }
-    return super.message(superclass, obj, selector)
-  }
-  dispatch(name) {
-    if (uttypeHostNames.has(name) && uttypeImport(this, name)) return
-    if (photosUIHostNames.has(name) && photosUIImport(this, name)) return
-    return super.dispatch(name)
-  }
-}
-
-function fixture(t, GuestClass = UTTypePhotosGuest) {
+function fixture(t, GuestClass = Foundation) {
   const events = []
   const image = arm64Fixture(put => {
     // 0x200: ObjC block trampoline — records [count, x1, x2] into buf at [x0, #32]
@@ -367,6 +320,51 @@ test('ObjC UTType factory and instance selectors', t => {
   assert.equal(val(send(plistXml, 'identifier')), 'com.apple.xml-property-list')
 })
 
+test('guest plural tag queries filter in catalog order and never invent a declaration', t => {
+  const { cls, send, str, val } = fixture(t)
+  const type = cls('UTType')
+  const get = id => send(type, 'typeWithIdentifier:', str(id))
+  const ids = refs => val(refs).map(ref => val(ref).identifier)
+  const matches = (tag, tagClass, parent = 0) => ids(send(type,
+    'typesWithTag:tagClass:conformingToType:', str(tag), str(tagClass), parent))
+  assert.deepEqual(matches(' .TXT ', UT_TAG_CLASS_FILENAME_EXTENSION), ['public.plain-text', 'public.utf8-plain-text'])
+  assert.deepEqual(matches('TEXT/PLAIN; charset=utf-8', UT_TAG_CLASS_MIME_TYPE, get('public.utf8-plain-text')), ['public.utf8-plain-text'])
+  assert.deepEqual(matches('plist', UT_TAG_CLASS_FILENAME_EXTENSION, get('public.xml')), ['com.apple.xml-property-list'])
+  assert.deepEqual(matches('png', UT_TAG_CLASS_FILENAME_EXTENSION, get('public.text')), [])
+  assert.deepEqual(matches('new-extension', UT_TAG_CLASS_FILENAME_EXTENSION), [])
+  assert.deepEqual(matches('png', 'org.example.unknown'), [])
+  const svg = get('public.svg-image')
+  assert.deepEqual(ids(send(svg, 'supertypes')), [
+    'public.image', 'public.xml', 'public.data', 'public.content', 'public.text', 'public.item',
+  ])
+  assert.equal(send(svg, 'hash'), 3996437020)
+})
+
+test('runtime declarations resolve new parents and cycles without altering the immutable catalog', t => {
+  const { cls, send, str, val } = fixture(t)
+  const type = cls('UTType')
+  const declare = (name, parent = 0) => send(type, 'exportedTypeWithIdentifier:conformingToType:', str(name), parent)
+  const first = 'org.example.canvas'
+  const second = 'org.example.drawing'
+  const child = resolveUTType({ ext: 'brush-set', conformingTo: first })
+  assert.ok(uttypeConforms(child, first))
+  assert.equal(uttypeConforms(child, 'public.item'), false)
+  const a = declare(first)
+  const b = declare(second, a)
+  assert.ok(uttypeConforms(child, 'public.item'))
+  declare(first, b)
+  assert.deepEqual(val(send(a, 'supertypes')).map(ref => val(ref).identifier), [second])
+  assert.equal(uttypeConforms(child, 'public.data'), false)
+  assert.ok(uttypeConforms(child, second))
+  const image = send(type, 'typeWithIdentifier:', str('public.image'))
+  declare(second, image)
+  assert.ok(uttypeConforms(child, 'public.content'))
+  assert.ok(uttypeConforms(first, 'public.image'))
+  assert.equal(declare('public.image', a), image)
+  assert.equal(uttypeConforms('public.image', first), false)
+  assert.equal(send(declare('org.example.🏔.α'), 'hash'), 1664653328)
+})
+
 // ============================================================================
 // 3. Swift Mangled UTType Symbols & C Constants
 // ============================================================================
@@ -487,6 +485,7 @@ test('PHPickerFilter combinators convert cleanly into browser file picker accept
   assert.deepEqual(filterToAccept(val(notImages)), ['video/*'])
 
   // Swift mangled PHPickerFilter getters & combinators
+  assert.ok(photosUIHostNames.has('_$s8PhotosUI14PHPickerFilterV6imagesACvgZ'))
   const swImg = Number(guest.call(guest.symbol('_$s8PhotosUI14PHPickerFilterV6imagesACvgZ'), {})[0])
   const swVid = Number(guest.call(guest.symbol('_$s8PhotosUI14PHPickerFilterV6videosACvgZ'), {})[0])
   assert.deepEqual(filterToAccept(val(swImg)), ['image/*'])
@@ -591,7 +590,8 @@ test('PHPickerConfiguration & PHPickerViewController end-to-end selection with N
   assert.equal(dataBlock.arg2(), 0)
   assert.deepEqual(val(dataBlock.arg1()), samplePNG)
 
-  // Requesting JPEG transcodes PNG -> JPEG
+  // A possible conversion does not advertise the destination as registered.
+  assert.equal(send(provider, 'hasItemConformingToTypeIdentifier:', str('public.jpeg')), 0)
   const jpegBlock = makeBlock(false)
   send(provider, 'loadDataRepresentationForTypeIdentifier:completionHandler:', str('public.jpeg'), jpegBlock.block)
   drainWork()
@@ -623,7 +623,7 @@ test('PHPickerConfiguration & PHPickerViewController end-to-end selection with N
 })
 
 test('PHPickerViewController presentation works cleanly on Views (Pickers prototype getter)', t => {
-  const { guest, cls, send, makeDelegate } = fixture(t, UTTypePhotosViewsGuest)
+  const { guest, cls, send, makeBlock, makeDelegate } = fixture(t, Views)
   const PHPickerConfiguration = cls('PHPickerConfiguration')
   const PHPickerViewController = cls('PHPickerViewController')
 
@@ -633,15 +633,25 @@ test('PHPickerViewController presentation works cleanly on Views (Pickers protot
   const delegate = makeDelegate(['picker:didFinishPicking:'])
   send(pickerVC, 'setDelegate:', delegate.target)
 
-  const desc = presentPhotosPicker(guest, pickerVC)
+  const presenter = send(cls('UIViewController'), 'new')
+  const shown = makeBlock()
+  send(presenter, 'presentViewController:animated:completion:', pickerVC, 1, shown.block)
+  const desc = guest.picker
+  assert.ok(desc)
+  assert.equal(shown.count(), 1)
+  send(pickerVC, 'viewWillAppear:', 1)
+  send(pickerVC, 'viewDidAppear:', 1)
   assert.equal(guest.picker.id, desc.id)
+  assert.equal(send(pickerVC, 'delegate'), delegate.target)
+  assert.equal(shown.count(), 1)
   assert.equal(guest.picker.kind, 'photo')
   assert.equal(guest.picker.multiple, true)
   assert.equal(guest.picker.limit, 0)
   assert.deepEqual(guest.picker.accept, ['image/*', 'video/*'])
 
   // User cancels (empty selection)
-  assert.equal(deliverPhotosSelection(guest, desc.id, []), true)
+  assert.equal(guest.pickerResult(desc.id, []), true)
+  assert.equal(deliverPhotosSelection(guest, desc.id, []), false)
   assert.equal(guest.picker, undefined)
   assert.equal(delegate.count(), 1)
   assert.deepEqual(guest.objects.get(delegate.lastArg1()).value, [])
@@ -649,16 +659,59 @@ test('PHPickerViewController presentation works cleanly on Views (Pickers protot
   // Dismiss clears active picker and invokes completion block
   const desc2 = presentPhotosPicker(guest, pickerVC)
   assert.equal(guest.picker.id, desc2.id)
-  const dismissBuf = guest.alloc(32)
-  guest.put(dismissBuf, 0, 0, 0)
-  const dismissBlock = guest.alloc(40)
-  const dismissDesc = guest.alloc(16)
-  guest.put(dismissDesc, 0, 40)
-  guest.put(dismissBlock, guest.symbol('__NSConcreteGlobalBlock'), 0, guest.image.base + 0x200, dismissDesc, dismissBuf)
-  send(pickerVC, 'dismissViewControllerAnimated:completion:', 1, dismissBlock)
+  assert.ok(desc2.id > desc.id)
+  const dismissed = makeBlock()
+  send(pickerVC, 'dismissViewControllerAnimated:completion:', 1, dismissed.block)
   assert.equal(guest.picker, undefined)
-  assert.equal(Number(guest.word(dismissBuf)), 1)
+  assert.equal(dismissed.count(), 1)
   assert.equal(deliverPhotosSelection(guest, desc2.id, []), false)
+  assert.equal(delegate.count(), 1)
+})
+
+test('photo delivery honors explicit type, MIME, filename and signature precedence and owns the selected bytes', t => {
+  const { guest, cls, send, str, val, makeBlock, makeDelegate, drainWork } = fixture(t, Views)
+  const config = send(cls('PHPickerConfiguration'), 'new')
+  send(config, 'setSelectionLimit:', -3n)
+  assert.equal(send(config, 'selectionLimit'), 0)
+  const picker = send(send(cls('PHPickerViewController'), 'alloc'), 'initWithConfiguration:', config)
+  const delegate = makeDelegate(['picker:didFinishPicking:'])
+  send(picker, 'setDelegate:', delegate.target)
+  send(picker, 'viewDidAppear:', 1)
+  const { id } = guest.picker
+  const raw = Uint8Array.of(0, 0x47, 0x49, 0x46, 0x38, 0)
+  const gif = new DataView(raw.buffer, 1, 4)
+  const files = [
+    { uti: 'public.movie', type: 'text/plain', name: 'clip.png', bytes: samplePNG },
+    { name: 'C:\\fake\\drawing.final.jpg', type: ' IMAGE/PNG; x=1', bytes: gif },
+    { name: 'dir.with.dot/note.TXT', type: 'bad', bytes: gif },
+    { name: '.hidden', bytes: gif },
+    { name: 'no-suffix.', bytes: Uint8Array.of(0xff, 0xd8, 0xff, 0xe0) },
+    { bytes: 'RIFF0000WEBP' },
+    { bytes: '%PDF', suggestedName: 'contract' },
+    { bytes: [0x89, 0x50, 0x4e, 0x47] },
+    { name: 'dir.png/', bytes: [0xff, 0xd8, 0xff] },
+    { name: 'image.png', type: 'application/x-custom', bytes: samplePNG },
+  ]
+  assert.equal(guest.pickerResult(id, files), true)
+  raw.fill(0)
+  assert.equal(delegate.count(), 1)
+  const providers = val(delegate.lastArg1()).map(result => send(result, 'itemProvider'))
+  const identifiers = providers.map(p => val(val(send(p, 'registeredTypeIdentifiers'))[0]))
+  assert.deepEqual(identifiers, [
+    'public.movie', 'public.png', 'public.plain-text', 'com.compuserve.gif', 'public.jpeg',
+    'org.webmproject.webp', 'com.adobe.pdf', 'public.png', 'public.data',
+    resolveUTType({ mime: 'application/x-custom' }).identifier,
+  ])
+  assert.deepEqual(providers.map(p => val(send(p, 'suggestedName')) ?? null), [
+    'clip', 'drawing.final', 'note', '.hidden', 'no-suffix', null, 'contract', null, null, 'image',
+  ])
+  const block = makeBlock()
+  send(providers[3], 'loadDataRepresentationForTypeIdentifier:completionHandler:', str('public.image'), block.block)
+  drainWork()
+  assert.equal(block.count(), 1)
+  assert.deepEqual(val(block.arg1()), Uint8Array.of(0x47, 0x49, 0x46, 0x38))
+  assert.equal(deliverPhotosSelection(guest, id, []), false)
+  assert.equal(delegate.count(), 1)
 })
 
 // ============================================================================
@@ -777,4 +830,58 @@ test('SwiftUI PhotosPickerItem exposes itemIdentifier, supportedContentTypes & l
   assert.equal(compBlock.count(), 1)
   assert.equal(compBlock.arg2(), 0)
   assert.deepEqual(val(compBlock.arg1()), samplePNG)
+})
+
+test('a provider prioritizes exact types, keeps registration order and replaces a duplicate in place', t => {
+  const { cls, str, val, send, makeBlock, drainWork } = fixture(t)
+  const provider = send(cls('NSItemProvider'), 'new')
+  const register = (name, text) => send(provider, 'initWithItem:typeIdentifier:', str(text), str(name))
+  const load = target => {
+    const block = makeBlock()
+    send(provider, 'loadDataRepresentationForTypeIdentifier:completionHandler:', str(target), block.block)
+    drainWork()
+    assert.equal(block.count(), 1)
+    assert.equal(block.arg2(), 0)
+    return new TextDecoder().decode(val(block.arg1()))
+  }
+  register('public.plain-text', 'first')
+  register('public.text', 'exact')
+  assert.equal(load('public.text'), 'exact')
+  assert.equal(load('public.content'), 'first')
+  register('public.plain-text', 'replacement')
+  assert.equal(load('public.content'), 'replacement')
+  assert.deepEqual(val(send(provider, 'registeredTypeIdentifiers')).map(val), ['public.plain-text', 'public.text'])
+  assert.equal(send(provider, 'canLoadObjectOfClass:', cls('NSMutableString')), 1)
+  assert.equal(send(provider, 'canLoadObjectOfClass:', cls('NSURL')), 0)
+})
+
+test('PhotosPickerItem transfers strings by value or boxed completion and preserves explicit content type order', t => {
+  const { guest, str, val, send, callSym, makeBlock, drainWork } = fixture(t)
+  const text = 'Café 🌅'
+  const item = createPhotosPickerItem(guest, {
+    bytes: text,
+    name: 'metadata.png',
+    type: 'image/png',
+    contentType: 'public.png',
+    contentTypes: [resolveUTType('public.utf8-plain-text'), 'public.text', 'public.data'],
+  })
+  const types = val(send(item, 'supportedContentTypes')).map(ref => val(ref).identifier)
+  assert.deepEqual(types, ['public.utf8-plain-text', 'public.text', 'public.data'])
+  const provider = send(item, 'itemProvider')
+  assert.deepEqual(val(send(provider, 'registeredTypeIdentifiers')).map(val), ['public.utf8-plain-text'])
+
+  const [lo, hi] = callSym('_$s8PhotosUI0A10PickerItemV16loadTransferable4typexSgxm_tYaK16CoreTransferable0G0RzlF', {
+    0: str('String'), 20: item, 8: guest.alloc(16),
+  })
+  assert.equal(guest.swiftString(lo, hi), text)
+  const block = makeBlock(true)
+  const progress = send(item, 'loadTransferableForType:completionHandler:', str('String'), block.block)
+  block.wipe()
+  assert.equal(block.count(), 0)
+  drainWork()
+  assert.equal(block.count(), 1)
+  assert.equal(block.arg2(), 0)
+  assert.equal(guest.objName(block.arg1()), 'NSString')
+  assert.equal(val(block.arg1()), text)
+  assert.equal(send(progress, 'isFinished'), 1)
 })

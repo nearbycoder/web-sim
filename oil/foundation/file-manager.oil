@@ -1,0 +1,165 @@
+// A move retains the guest data and its timestamp. A copy takes a separate
+// byte snapshot. Plan the tree before modifying keys so nested destinations
+// cannot get traversed a second time.
+private fn modified(key:u64,now:u64) -> u64 needs {native} {
+    let stamp=map_get(guest_dates(),key);
+    if stamp!=0 { stamp } else { now }
+}
+private fn relocate_file(plan:u64,src:u64,dst:u64,value:u64,move:bool,now:u64) -> unit needs {native} {
+    let item=new_record();
+    set_ref(item,"from",src);
+    set_ref(item,"to",dst);
+    set_ref(item,"data",if !move && is_data(value) { copy_bytes(value) } else { value });
+    set_ref(item,"time",if move { modified(src,now) } else { now });
+    append(plan,item)
+}
+private fn relocate_tree(entry:FileEntry,dst:u64,move:bool) -> unit needs {native} {
+    let now=now_ms();
+    let files=guest_files();
+    let plan=new_array();
+    let mark=scope_mark();
+    if !entry.directory {
+        relocate_file(plan,entry.key,dst,if move || is_data(entry.value) { entry.value } else { null_value() },move,now)
+    } else {
+        let src_dir=with_slash(entry.key);
+        let dst_dir=with_slash(dst);
+        if map_has(files,entry.key) {
+            if move { relocate_file(plan,entry.key,dst,entry.value,true,now) }
+            else { map_set(files,dst,null_value()); map_set(guest_dates(),dst,now) }
+        };
+        let keys=map_keys(files);
+        let base=scope_mark();
+        for i in range(ref_length(keys)) {
+            let key=ref_item(keys,i);
+            if starts_with_ref(key,src_dir) && ref_length(key)>ref_length(src_dir) {
+                let target=concat_text(dst_dir,substring(key,ref_length(src_dir),ref_length(key)));
+                relocate_file(plan,key,target,stored_file(files,key),move,now)
+            };
+            scope_release(base)
+        }
+    };
+    scope_release(mark);
+    if move {
+        for i in range(ref_length(plan)) {
+            let removed=forget_file(get_ref(ref_item(plan,i),"from"));
+            scope_release(mark)
+        }
+    };
+    for i in range(ref_length(plan)) {
+        let item=ref_item(plan,i);
+        let key=get_ref(item,"to");
+        let data=get_ref(item,"data");
+        map_set(files,key,if data==0 { null_value() } else { data });
+        map_set(guest_dates(),key,get_ref(item,"time"));
+        scope_release(mark)
+    }
+}
+private fn transfer_item(src:u64,dst:u64,err:u64,move:bool) -> unit needs {native} {
+    if !valid_path(src) || !valid_path(dst) { file_error(err,513) } else {
+        let entry=resolve_file(src);
+        if entry.key==0 { file_error(err,260) }
+        else { if move && entry.bundle { file_error(err,513) }
+        else { if resolve_file(dst).key!=0 && !standard_directory(dst) { file_error(err,516) }
+        else { relocate_tree(entry,dst,move); result(1) } } }
+    }
+}
+private fn remove_file(path:u64,err:u64) -> unit needs {native} {
+    let entry=resolve_file(path);
+    if entry.key==0 || entry.bundle { file_error(err,if entry.bundle { 513 } else { 260 }) }
+    else {
+        let removed=forget_file(entry.key);
+        let deleted=if !entry.directory { removed } else {
+            let prefix=with_slash(entry.key);
+            let keys=map_keys(guest_files());
+            let mark=scope_mark();
+            fold i in range(ref_length(keys)) with changed=removed {
+                let key=ref_item(keys,i);
+                let erased=starts_with_ref(key,prefix) && forget_file(key);
+                scope_release(mark);
+                erased || changed
+            }
+        };
+        if deleted { result(1) } else { file_error(err,260) }
+    }
+}
+private fn replace_file(dst:u64,src:u64,out:u64,err:u64) -> unit needs {native} {
+    let entry=resolve_file(src);
+    if entry.key==0 || !valid_path(dst) { file_error(err,260) }
+    else {
+        let stamp=modified(entry.key,now_ms());
+        if !entry.bundle { let removed=forget_file(entry.key); };
+        map_set(guest_files(),dst,if is_data(entry.value) { copy_bytes(entry.value) } else { entry.value });
+        map_set(guest_dates(),dst,stamp);
+        if out!=0 { put_word(out,make_object("NSURL",dst)) };
+        result(1)
+    }
+}
+private fn ensure_directory(path:u64) -> unit needs {native} {
+    if !map_has(guest_files(),path) { store_file(path,null_value()) }
+}
+private fn file_locations(s:bytes) -> bool needs {native} {
+    if equal(s,"URLForDirectory:inDomain:appropriateForURL:create:error:") {
+        let url=search_directory(reg(2));
+        let path=if url!=0 { url } else { search_directory(9) };
+        if reg(5)!=0 { ensure_directory(path) };
+        if reg(6)!=0 { put_word(reg(6),0) };
+        result(make_object("NSURL",path)); true
+    } else { if equal(s,"containerURLForSecurityApplicationGroupIdentifier:") {
+        let group=arg(2);
+        let id=if valid_path(group) { encoded_segment(group) } else { text("default") };
+        let url=with_slash(concat_text(text("file:///guest/Library/GroupContainers/"),id));
+        ensure_directory(url); result(make_object("NSURL",url)); true
+    } else { if equal(s,"URLForUbiquityContainerIdentifier:") || equal(s,"ubiquityIdentityToken") { result(0); true }
+    else { false } } }
+}
+private fn file_attributes(entry:FileEntry,err:u64) -> unit needs {native} {
+    if entry.key==0 { file_error(err,260) } else {
+        let attrs=new_record();
+        set_number(attrs,"NSFileSize",file_length(entry));
+        set_text(attrs,"NSFileType",if entry.directory { "NSFileTypeDirectory" } else { "NSFileTypeRegular" });
+        let stamp=map_get(guest_dates(),entry.key);
+        set_ref(attrs,"NSFileModificationDate",date_value(if is_number(stamp) { stamp } else { numeric_ref(0) }));
+        result(make_object("NSDictionary",attrs))
+    }
+}
+private fn list_files(urls:bool) -> unit needs {native} {
+    let err=if urls { reg(5) } else { reg(3) };
+    let entries=directory_contents(arg(2),urls,urls && (reg(4)&4)!=0);
+    if entries!=0 { result(make_object("NSArray",entries)) }
+    else { if urls && err==0 { result(make_object("NSArray",new_array())) } else { file_error(err,260) } }
+}
+private fn read_file_message(s:bytes) -> bool needs {native} {
+    if equal(s,"isReadableFileAtPath:") || equal(s,"isWritableFileAtPath:") ||
+        equal(s,"fileExistsAtPath:") || equal(s,"fileExistsAtPath:isDirectory:") {
+        let entry=resolve_file(arg(2));
+        if ends(s,"isDirectory:") && reg(3)!=0 { put_byte(reg(3),found(entry.directory)) };
+        result(found(entry.key!=0 && (!entry.bundle || !begins(s,"isWritable")))); true
+    } else { if equal(s,"contentsOfDirectoryAtPath:error:") ||
+        equal(s,"contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:") {
+        list_files(includes(s,"AtURL")); true
+    } else { if equal(s,"attributesOfItemAtPath:error:") { file_attributes(resolve_file(arg(2)),reg(3)); true }
+    else { if equal(s,"setAttributes:ofItemAtPath:error:") {
+        if resolve_file(arg(3)).key==0 { file_error(reg(4),260) } else { result(1) }; true
+    } else { if equal(s,"contentsAtPath:") {
+        let entry=resolve_file(arg(2));
+        result(if valid_file(entry) { make_object("NSData",copy_bytes(entry.value)) } else { 0 }); true
+    } else { false } } } } }
+}
+fn file_manager_message(s:bytes) -> bool needs {native} {
+    if equal(s,"removeItemAtPath:error:") || equal(s,"removeItemAtURL:error:") {
+        remove_file(arg(2),reg(3)); true
+    } else { if equal(s,"createFileAtPath:contents:attributes:") ||
+        equal(s,"createDirectoryAtPath:withIntermediateDirectories:attributes:error:") ||
+        equal(s,"createDirectoryAtURL:withIntermediateDirectories:attributes:error:") {
+        let directory=begins(s,"createDirectory");
+        let path=arg(2);
+        if !valid_path(path) || bundle_contains(path) { file_error(if directory { reg(5) } else { 0 },513) }
+        else { store_file(path,if directory { null_value() } else { file_bytes(arg(3)) }); result(1) };
+        true
+    } else { if equal(s,"copyItemAtPath:toPath:error:") || equal(s,"copyItemAtURL:toURL:error:") ||
+        equal(s,"moveItemAtPath:toPath:error:") || equal(s,"moveItemAtURL:toURL:error:") {
+        transfer_item(arg(2),arg(3),reg(4),begins(s,"move")); true
+    } else { if equal(s,"replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:") {
+        replace_file(arg(2),arg(3),reg(6),reg(7)); true
+    } else { file_locations(s) || read_file_message(s) } } } }
+}

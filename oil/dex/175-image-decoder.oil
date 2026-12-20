@@ -1,0 +1,187 @@
+// Decode from an app-private File. A header listener can run arbitrary DEX
+// (including file operations), so snapshot the encoded bytes before calling
+// it and keep the snapshot in the traced heap until the callback returns.
+const BITMAP_FACTORY:u64 = 894;
+const IMAGE_DECODER:u64 = 825;
+const IMAGE_SOURCE:u64 = 826;
+const IMAGE_INFO:u64 = 827;
+const BITMAP_INPUT_LIMIT:u64 = 262144;
+const IMAGE_FILE_LIMIT:u64 = 1048576;
+const IMAGE_PIXELS_LIMIT:u64 = 1048576;
+const JPEG_SOURCE_PIXELS:u64 = 5242880;
+
+extern fn decode_raster(offset:u64,size:u64,id:u64,w:u64,h:u64) -> u64 needs { native };
+
+fn graphics_effect_kind(name:u64) -> u64 needs { native } {
+    if matches(name,"Landroid/graphics/BitmapFactory;") { BITMAP_FACTORY } else {
+    if matches(name,"Landroid/graphics/RenderEffect;") { RENDER_EFFECT } else {
+    if matches(name,"Landroid/graphics/ImageDecoder;") { IMAGE_DECODER } else {
+    if matches(name,"Landroid/graphics/ImageDecoder$Source;") { IMAGE_SOURCE } else {
+    if matches(name,"Landroid/graphics/ImageDecoder$ImageInfo;") { IMAGE_INFO }
+    else { UNKNOWN }}}}}
+}
+private fn bad_image() -> u64 needs { native } {
+    let error = new_object(IO_EXCEPTION,WORD);
+    set(error,TITLE,text("Invalid or unsupported Android image"));
+    raise(error); 0
+}
+private fn decode_target(decoder:u64,bytes:u64,w:u64,h:u64,source_area:u64) -> u64 needs { native } {
+    let area = wrap_mul(w,h);
+    if w == 0 || h == 0 || w > RASTER_SIDE || h > RASTER_SIDE || area > IMAGE_PIXELS_LIMIT {
+        bad_image()
+    } else {
+        charge(sat_add(area,source_area));
+        let bitmap = new_raster(w,h,cell(DPI),prop(decoder,HAS_FILL) != 0,false);
+        set(bitmap,BITMAP_HARDWARE,bit(prop(decoder,IDENTIFIER) == 3));
+        let pixels = prop(bitmap,TAG);
+        let image = decode_raster(wrap_mul(prop(bytes,ARRAY_START),8),prop(bytes,ARRAY_LENGTH),prop(pixels,IDENTIFIER),w,h);
+        if image == 0 { release_raster(pixels); bad_image() } else { bitmap }
+    }
+}
+private fn decoded_bitmap(decoder:u64) -> u64 needs { native } {
+    let bytes = prop(decoder,TAG);
+    set(decoder,TAG,0);
+    let w = prop(decoder,W);
+    let h = prop(decoder,H);
+    let sw = prop(decoder,X);
+    let sh = prop(decoder,Y);
+    let source = wrap_mul(sw,sh);
+    let requested = wrap_mul(w,h);
+    // A large baseline JPEG is sampled directly into its destination. The
+    // listener sees the original dimensions. Fit a larger requested size
+    // (including the natural size) inside the existing output pixel budget.
+    if source > IMAGE_PIXELS_LIMIT && (w > sw || h > sh) { bad_image() } else {
+    if source > IMAGE_PIXELS_LIMIT && requested > IMAGE_PIXELS_LIMIT {
+        let factor = f32_sqrt_bits(float_ratio(as_float(IMAGE_PIXELS_LIMIT),as_float(requested)));
+        let width = as_int(float_product(as_float(w),factor));
+        let height = as_int(float_product(as_float(h),factor));
+        decode_target(decoder,bytes,width,height,source)
+    } else { decode_target(decoder,bytes,w,h,source) }}
+}
+fn resume_decoder(f:u64,m:u64,decoder:u64) -> unit needs { native } {
+    check(cell(RESULT_KIND) == 0,"Invalid ImageDecoder header callback",m);
+    put(f,PC,sat_add(get(f,THROW_PC),3));
+    let bitmap = decoded_bitmap(decoder);
+    if bitmap != 0 { deliver(m,bitmap) }
+}
+private fn image_header(m:u64,source:u64,listener:u64,node:u64) -> u64 needs { native } {
+    let n = prop(node,ARRAY_LENGTH);
+    let count = byte_cells(n);
+    charge(n);
+    // The 1 MiB scratch ends at instruction boundaries. Probe there before
+    // reserving heap space and copy only verified frames across guest calls.
+    cache_read(node,0,SHADOW*8,n);
+    let header = decode_raster(SHADOW*8,n,0,0,0);
+    let w = header & 65535;
+    let h = header/65536 & 65535;
+    let channels = header/4294967296;
+    let limit = if channels == 2 { JPEG_SOURCE_PIXELS } else { IMAGE_PIXELS_LIMIT };
+    if w == 0 || h == 0 || w > RASTER_SIDE || h > RASTER_SIDE || wrap_mul(w,h) > limit ||
+        count > sat_sub(cell(VALUE_LIMIT),cell(NVALUES)) {
+        bad_image()
+    } else {
+        let data = new_object(INPUT_STREAM,WORD);
+        set(data,ARRAY_LENGTH,n); set(data,STREAM_CELLS,count); set(data,ARRAY_START,reserve(count));
+        let copied = packed_copy(wrap_mul(prop(data,ARRAY_START),8),SHADOW*8,n);
+        let decoder = new_object(IMAGE_DECODER,method_type(m));
+        set(decoder,TAG,data);
+        set(decoder,X,w); set(decoder,Y,h);
+        set(decoder,W,w); set(decoder,H,h);
+        set(decoder,HAS_FILL,bit(channels == 4 || channels == 6));
+        if listener == 0 { decoded_bitmap(decoder) } else {
+            let target = named_method(type_of(listener),"onHeaderDecoded",
+                "(Landroid/graphics/ImageDecoder;Landroid/graphics/ImageDecoder$ImageInfo;Landroid/graphics/ImageDecoder$Source;)V",true);
+            check(target != 0,"Missing Android ImageDecoder header listener",m);
+            let info = new_object(IMAGE_INFO,type_named(text("Landroid/graphics/ImageDecoder$ImageInfo;")));
+            set(info,W,w); set(info,H,h);
+            save(ARGS,listener); save(ARGS+1,decoder); save(ARGS+2,info); save(ARGS+3,source);
+            validate_call(sat_sub(target,1),false,4);
+            put(frame(),PC,wrap_mul(sat_add(m,1),STRING) | decoder);
+            enter_method(sat_sub(target,1),4,false);
+            0
+        }
+    }
+}
+private fn image_decode(m:u64,source:u64,listener:u64) -> u64 needs { native } {
+    if source == 0 { null_pointer() } else {
+        check(kind_of(source) == IMAGE_SOURCE,"Invalid Android ImageDecoder source",0);
+        let hit = file_lookup(prop(source,TITLE),false);
+        let node = hit.node;
+        if node == 0 || file_mode(node,FS_DIR) || !file_mode(node,FS_READ) { file_error(FILE_NOT_FOUND) } else {
+        let size = prop(node,ARRAY_LENGTH);
+        if size < 24 || size > min(IMAGE_FILE_LIMIT,BOUNDARIES-SHADOW*8) { bad_image() }
+        else { image_header(m,source,listener,node) }}
+    }
+}
+private fn image_decoder_static(m:u64) -> u64 needs { native } {
+    if api(m,"createSource","(Ljava/io/File;)Landroid/graphics/ImageDecoder$Source;") {
+        if arg(0) == 0 { null_pointer() } else {
+            let source = new_object(IMAGE_SOURCE,return_type(method_proto(m)));
+            set(source,TITLE,prop(arg(0),TITLE));
+            source
+        }
+    } else {
+    if api(m,"decodeBitmap","(Landroid/graphics/ImageDecoder$Source;)Landroid/graphics/Bitmap;") {
+        image_decode(m,arg(0),0)
+    } else {
+    if api(m,"decodeBitmap","(Landroid/graphics/ImageDecoder$Source;Landroid/graphics/ImageDecoder$OnHeaderDecodedListener;)Landroid/graphics/Bitmap;") {
+        if arg(1) == 0 { null_pointer() } else { image_decode(m,arg(0),arg(1)) }
+    } else { reject_method(m); 0 }}}
+}
+fn image_decoder_call(m:u64,owner:u64,ref:u64,shared:bool) -> u64 needs { native } {
+    if owner == IMAGE_DECODER && shared { image_decoder_static(m) } else {
+    if owner == IMAGE_INFO && !shared && api(m,"getSize","()Landroid/util/Size;") {
+        let size = new_object(ANDROID_SIZE,return_type(method_proto(m)));
+        set_edges(size,prop(ref,W),prop(ref,H),0,0);
+        size
+    } else {
+    if owner == IMAGE_DECODER && !shared && prop(ref,TAG) != 0 {
+        if api(m,"setTargetSize","(II)V") {
+            if arg(1) == 0 || arg(2) == 0 || negative(arg(1)) || negative(arg(2)) {
+                illegal_argument("Invalid ImageDecoder target size")
+            } else { set(ref,W,arg(1)); set(ref,H,arg(2)); 0 }
+        } else {
+        if api(m,"setAllocator","(I)V") {
+            check(arg(1) <= 1 || arg(1) == 3,"Unsupported Android image allocator",arg(1));
+            set(ref,IDENTIFIER,arg(1)); 0
+        } else {
+        if api(m,"setMemorySizePolicy","(I)V") && arg(1) <= 1 { 0 } else {
+        if api(m,"setOnPartialImageListener","(Landroid/graphics/ImageDecoder$OnPartialImageListener;)V") {
+            // The codec only accepts complete images. Never publish partial pixels.
+            set(ref,CLICK,arg(1)); 0
+        } else {
+        if api(m,"setTargetColorSpace","(Landroid/graphics/ColorSpace;)V") && arg(1) == srgb() { 0 } else {
+        if api(m,"setUnpremultipliedRequired","(Z)V") && arg(1) == 0 { 0 } else { reject_method(m); 0 }
+        }}}}}
+    } else { reject_method(m); 0 }}}
+}
+
+// A byte array cannot change between these synchronous calls. Validate
+// the exact byte range and raster budget before decoding into a bitmap.
+fn decode_byte_array(m:u64) -> u64 needs { native } {
+    let data = arg(0);
+    let off = arg(1);
+    let len = arg(2);
+    if !api(m,"decodeByteArray","([BII)Landroid/graphics/Bitmap;") &&
+        !(api(m,"decodeByteArray","([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;") && arg(3) == 0) {
+        reject_method(m)
+    };
+    if data == 0 { null_pointer() } else {
+    if sat_add(off,len) > array_size(data) { array_index_error() } else {
+    if len < 24 || len > BITMAP_INPUT_LIMIT { 0 } else {
+        let start = array_byte_address(data,off,len);
+        charge(len);
+        let header = decode_raster(start,len,0,0,0);
+        let w = header & 65535;
+        let h = header/65536 & 65535;
+        let channels = header/4294967296;
+        let size = wrap_mul(w,h);
+        if w == 0 || h == 0 || w > RASTER_SIDE || h > RASTER_SIDE || size > IMAGE_PIXELS_LIMIT { 0 } else {
+            charge(wrap_mul(size,2));
+            let bitmap = new_raster(w,h,cell(DPI),channels == 4 || channels == 6,false);
+            let pixels = prop(bitmap,TAG);
+            let decoded = decode_raster(start,len,prop(pixels,IDENTIFIER),w,h);
+            if decoded == 0 { release_raster(pixels); 0 } else { bitmap }
+        }
+    }}}
+}

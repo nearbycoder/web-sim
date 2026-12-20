@@ -1,0 +1,256 @@
+// Parse query scopes and result lists in original SQL order. Source spans
+// are character offsets until the ARM64 prepare bridge needs a UTF-8 tail.
+fn expression(parser:u64) -> u64 needs {native} { parse_expression(parser, OR_LEVEL) }
+
+fn expression_list(parser:u64) -> u64 needs {native} {
+    let result = single(expression(parser));
+    while accept_token(parser, ",") { append(result, expression(parser)) };
+    result
+}
+
+fn where_clause(parser:u64) -> u64 needs {native} {
+    if accept(parser, "WHERE") { expression(parser) } else { 0 }
+}
+
+fn descending(parser:u64) -> bool needs {native} {
+    if accept(parser, "DESC") { true } else { let ascending = accept(parser, "ASC"); false }
+}
+
+private fn order_by(parser:u64) -> u64 needs {native} {
+    if !accept(parser, "ORDER") { 0 } else {
+        require_keyword(parser, "BY");
+        let terms = array();
+        while true {
+            let term = object();
+            put(term, "expr", expression(parser));
+            put_bool(term, "desc", descending(parser));
+            if accept(parser, "NULLS") {
+                let first = accept(parser, "FIRST");
+                if !first { require_keyword(parser, "LAST") };
+                put_bool(term, "nullsFirst", first)
+            } else { put_null(term, "nullsFirst") };
+            append(terms, term);
+            if !accept_token(parser, ",") { break }
+        };
+        terms
+    }
+}
+
+private fn parse_limit(parser:u64) -> u64 needs {native} {
+    if !accept(parser, "LIMIT") { 0 } else {
+        let limit = object();
+        let first = expression(parser);
+        let comma = accept_token(parser, ",");
+        put(limit, "count", if comma { expression(parser) } else { first });
+        put_optional(limit, "offset", if comma { first } else {
+            if accept(parser, "OFFSET") { expression(parser) } else { 0 }
+        });
+        limit
+    }
+}
+
+fn parse_order_limit(parser:u64, stmt:u64) -> unit needs {native} {
+    put_optional(stmt, "orderBy", order_by(parser));
+    put_optional(stmt, "limit", parse_limit(parser))
+}
+
+fn parse_values(parser:u64, allow_empty:bool) -> u64 needs {native} {
+    let rows = array();
+    let saved = mark();
+    while true {
+        reset(saved);
+        require_token(parser, "(");
+        let row = if allow_empty && is_text(token_type(parser), ")") { array() } else { expression_list(parser) };
+        require_token(parser, ")");
+        append(rows, row);
+        if !accept_token(parser, ",") { break }
+    };
+    reset(saved);
+    rows
+}
+
+private fn compound_operator(word:u64) -> bool needs {native} {
+    is_text(word, "UNION") || is_text(word, "INTERSECT") || is_text(word, "EXCEPT")
+}
+
+private fn join_start(word:u64) -> bool needs {native} {
+    is_text(word, "JOIN") || is_text(word, "INNER") || is_text(word, "LEFT") ||
+    is_text(word, "RIGHT") || is_text(word, "CROSS") || is_text(word, "NATURAL")
+}
+
+private fn alias_stop(word:u64, table:bool) -> bool needs {native} {
+    compound_operator(word) || join_start(word) || is_text(word, "WHERE") || is_text(word, "GROUP")
+    || is_text(word, "HAVING") || is_text(word, "ORDER") || is_text(word, "LIMIT") || is_text(word, "OFFSET")
+    || is_text(word, "SET") || is_text(word, "VALUES") || is_text(word, "ON")
+    || (table && is_text(word, "USING"))
+    || (!table && (is_text(word, "FROM") || is_text(word, "INTO") || is_text(word, "RETURNING")))
+}
+
+private fn parse_alias(parser:u64, table:bool) -> u64 needs {native} {
+    if accept(parser, "AS") || (is_identifier(token_type(parser)) && !alias_stop(keyword(parser), table)) {
+        identifier(parser)
+    } else { 0 }
+}
+
+private fn qualified_star(parser:u64) -> bool needs {native} {
+    is_identifier(token_type(parser)) && is_text(prop(peek_token(parser, 1), "type"), ".")
+    && is_text(prop(peek_token(parser, 2), "type"), "OP") && is_text(prop(peek_token(parser, 2), "value"), "*")
+}
+
+fn select_list(parser:u64) -> u64 needs {native} {
+    let fields = array();
+    let saved = mark();
+    while true {
+        reset(saved);
+        let field = object();
+        if accept_op(parser, "*") {
+            put_bool(field, "star", true);
+            put_null(field, "table")
+        } else {
+        if qualified_star(parser) {
+            put_bool(field, "star", true);
+            put(field, "table", identifier(parser));
+            consume();
+            consume()
+        } else {
+            let start = source_position(parser);
+            put_bool(field, "star", false);
+            put(field, "expr", expression(parser));
+            let raw = source_text(parser, start);
+            put_optional(field, "alias", parse_alias(parser, false));
+            put(field, "rawText", raw)
+        }};
+        append(fields, field);
+        if !accept_token(parser, ",") { break }
+    };
+    reset(saved);
+    fields
+}
+
+private fn parse_source(parser:u64) -> u64 needs {native} {
+    let source = if accept_token(parser, "(") {
+        let nested = named("SUBQUERY");
+        put(nested, "subquery", nested_query(parser));
+        require_token(parser, ")");
+        nested
+    } else {
+        let name = qualified_name(parser);
+        let table = named("TABLE");
+        put_optional(table, "schema", prop(name, "schema"));
+        put(table, "name", prop(name, "name"));
+        table
+    };
+    put_optional(source, "alias", parse_alias(parser, true));
+    source
+}
+
+private fn parse_join_type(parser:u64) -> u64 needs {native} {
+    if accept_token(parser, ",") { text("CROSS") } else {
+        let word = keyword(parser);
+        if accept(parser, "JOIN") { text("INNER") } else {
+            consume();
+            let kind = if is_text(word, "NATURAL") {
+                if accept(parser, "LEFT") {
+                    let outer = accept(parser, "OUTER");
+                    text("NATURAL_LEFT")
+                } else {
+                    let inner = accept(parser, "INNER");
+                    text("NATURAL_INNER")
+                }
+            } else {
+                if is_text(word, "LEFT") || is_text(word, "RIGHT") { let outer = accept(parser, "OUTER"); };
+                word
+            };
+            require_keyword(parser, "JOIN");
+            kind
+        }
+    }
+}
+
+private fn from_clause(parser:u64) -> u64 needs {native} {
+    let source = object();
+    put(source, "base", parse_source(parser));
+    let joins = array();
+    while is_text(token_type(parser), ",") || join_start(keyword(parser)) {
+        let term = object();
+        put(term, "joinType", parse_join_type(parser));
+        put(term, "right", parse_source(parser));
+        let on = accept(parser, "ON");
+        put_optional(term, "on", if on { expression(parser) } else { 0 });
+        if !on && accept(parser, "USING") {
+            require_token(parser, "(");
+            put(term, "using", identifiers(parser))
+        } else { put_null(term, "using") };
+        append(joins, term)
+    };
+    put(source, "joins", joins);
+    source
+}
+
+private fn select_core(parser:u64) -> u64 needs {native} {
+    if accept(parser, "VALUES") {
+        let result = named("VALUES");
+        put(result, "rows", parse_values(parser, false));
+        result
+    } else {
+        require_keyword(parser, "SELECT");
+        let result = named("SELECT");
+        let distinct = accept(parser, "DISTINCT");
+        if !distinct { let all_rows = accept(parser, "ALL"); };
+        put_bool(result, "distinct", distinct);
+        put(result, "items", select_list(parser));
+        put_optional(result, "from", if accept(parser, "FROM") { from_clause(parser) } else { 0 });
+        put_optional(result, "where", where_clause(parser));
+        let grouped = accept(parser, "GROUP");
+        if grouped { require_keyword(parser, "BY") };
+        put_optional(result, "groupBy", if grouped { expression_list(parser) } else { 0 });
+        put_optional(result, "having", if grouped && accept(parser, "HAVING") { expression(parser) } else { 0 });
+        put_null(result, "orderBy");
+        put_null(result, "limit");
+        result
+    }
+}
+
+private fn common_tables(parser:u64) -> u64 needs {native} {
+    if !accept(parser, "WITH") { 0 } else {
+        let recursive = accept(parser, "RECURSIVE");
+        let tables = array();
+        while true {
+            let entry = object();
+            put(entry, "name", identifier(parser));
+            put_optional(entry, "cols", if accept_token(parser, "(") { identifiers(parser) } else { 0 });
+            require_keyword(parser, "AS");
+            if accept(parser, "NOT") { require_keyword(parser, "MATERIALIZED") }
+            else { let materialized = accept(parser, "MATERIALIZED"); };
+            require_token(parser, "(");
+            put(entry, "query", nested_query(parser));
+            require_token(parser, ")");
+            append(tables, entry);
+            if !accept_token(parser, ",") { break }
+        };
+        tables
+    }
+}
+
+export fn parse_query(parser:u64) -> u64 needs {native} {
+    let ctes = common_tables(parser);
+    let left = select_core(parser);
+    let compounds = array();
+    while compound_operator(keyword(parser)) {
+        let op = keyword(parser);
+        consume();
+        let branch = object();
+        put(branch, "op", if is_text(op, "UNION") && accept(parser, "ALL") { text("UNION ALL") } else { op });
+        put(branch, "right", select_core(parser));
+        append(compounds, branch)
+    };
+    let result = if ctes == 0 && size(compounds) == 0 { left } else {
+        let compound = named("COMPOUND_SELECT");
+        put_optional(compound, "ctes", ctes);
+        put(compound, "left", left);
+        put(compound, "compounds", compounds);
+        compound
+    };
+    parse_order_limit(parser, result);
+    result
+}

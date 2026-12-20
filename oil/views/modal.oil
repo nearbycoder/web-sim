@@ -35,6 +35,7 @@ fn modal_import(name:bytes) -> u64 {
         MODAL_INPUT | if has(name,"AA18LocalizedStringKey") { 1 } else { 0 }
             | if has(name,"SecureField") { 2 } else { 0 }
             | if has(name,"6prompt4axis") { 4 } else { 0 }
+            | if has(name,"_4text4axis") { 8 } else { 0 }
     } else { if equal(name,"_$s7SwiftUI6ButtonV4role6action5labelACyxGAA0C4RoleVSg_yycxyXEtcfC") { MODAL_ROLE }
     else { form_import(name) } } } }
 }
@@ -65,7 +66,11 @@ private fn input_field(op:u64) -> unit needs {native} {
     // Axis are then passed on the caller's stack.
     let stack = if localized && (op & 4) != 0 { stack_pointer() } else { 0 };
     let prompt = if stack != 0 { word_at(stack) } else { 0 };
-    let multiline = stack != 0 && byte_at(sat_add(stack,32)) == 1;
+    // Without a prompt the axis follows the four-word Binding directly.
+    // That is x5 for an indirect StringProtocol title or the first stack
+    // argument for a LocalizedStringKey. Only the low byte is the enum.
+    let multiline = if (op & 8) != 0 { (parameter(cursor+4) & 255) == 1 }
+        else { stack != 0 && byte_at(sat_add(stack,32)) == 1 };
     assign(arg(8),input_node(kind,arg(cursor+1),localized,cursor+2,prompt,multiline))
 }
 
@@ -84,6 +89,10 @@ private fn alert_operation(op:u64) -> unit needs {native} {
     let item = if visible && presenting { parameter(start) } else { 0 };
     let shown = visible && (!presenting || presented_item(item,parameter(trailing+if message { 3 } else { 0 })));
     let hidden = !shown || dialog && parameter(base+3) == 2;
+    if building_view() {
+        let self = parameter(cursor+if message { 4 } else { 2 });
+        apply_inline_modifier(inline_modifier(self,arg(20)))
+    };
     let mod = presentation(if dialog { "dialog" } else { "alert" },binding);
     write_flag(mod,"shown",shown);
     let title = if hidden { literal_ref("") } else { title_value(localized) };
@@ -159,7 +168,10 @@ fn dismiss_alert(root:u64,id:u64,back:bool) -> bool needs {native} {
     let presentation = child_ref(root,"activeAlert");
     let button = alert_element(child_ref(presentation,"alert"),id,back,true);
     if presentation == 0 || (!back && button == 0) || ref_flag(button,"disabled") { false }
-    else { if same_ref(presentation,child_ref(root,"pendingShare")) {
+    else { if same_ref(presentation,child_ref(root,"pendingNotice")) {
+        write_ref(root,"pendingNotice",0);
+        false
+    } else { if same_ref(presentation,child_ref(root,"pendingShare")) {
         write_ref(root,"pendingShare",0);
         if !back && id == ref_number(presentation,"copy") { copy_shared(presentation) };
         false
@@ -170,7 +182,7 @@ fn dismiss_alert(root:u64,id:u64,back:bool) -> bool needs {native} {
         write_flag(presentation,"shown",false);
         redraw_from(root,ref_number(presentation,"owner"));
         true
-    } }
+    } } }
 }
 
 // A modifier records the identity of its presenter even when its binding
@@ -212,6 +224,22 @@ private fn dialog_record(title:u64,message:u64,elements:u64,dialog:bool) -> u64 
     write_ref(alert,"elements",elements);
     alert
 }
+// Share and notice controls share a monotonic ID range. A stale system
+// tap cannot become a command on another presentation.
+private fn system_action_ids(count:u64) -> u64 needs {native} {
+    let root = runtime_ref();
+    let id = larger(1073741824,ref_number(root,"nextSystemAction"));
+    write_number(root,"nextSystemAction",sat_add(id,count));
+    id
+}
+fn system_notice(title:bytes,message:bytes) -> unit needs {native} {
+    let root = runtime_ref();
+    let id = system_action_ids(1);
+    let notice = new_record();
+    let nodes = single_item(default_button("OK",id));
+    write_ref(notice,"alert",dialog_record(literal_ref(title),literal_ref(message),nodes,false));
+    write_ref(root,"pendingNotice",notice)
+}
 private fn alert_message(nodes:u64) -> u64 needs {native} {
     let lines = new_list();
     for i in range(ref_length(nodes)) {
@@ -252,15 +280,12 @@ private fn share_description(value:u64,link:bool) -> u64 needs {native} {
     }
 }
 
-// Share commands occupy a disjoint monotonic range so stale system taps
-// cannot trigger a fresh guest action, even after a complete tree rebuild.
 export fn present_share() -> unit needs {native} {
     let root = runtime_ref();
     let action = child_ref(scope_ref(),"action");
     let value = stringify(child_ref(action,"share"));
     let message = share_description(value,ref_flag(action,"link"));
-    let copy = larger(1073741824,ref_number(root,"nextShareAction"));
-    write_number(root,"nextShareAction",sat_add(copy,2));
+    let copy = system_action_ids(2);
     let nodes = single_item(default_button("Copy",copy));
     ref_push(nodes,default_button("Cancel",sat_add(copy,1)));
     let share = new_record();
@@ -268,4 +293,30 @@ export fn present_share() -> unit needs {native} {
     write_number(share,"copy",copy);
     write_ref(share,"alert",dialog_record(literal_ref("Share"),message,nodes,true));
     write_ref(root,"pendingShare",share)
+}
+
+// A popover may include an attachment anchor, an arrow edge, both or
+// neither. The content closure follows those values in the ARM64 arguments.
+fn register_popover() -> unit needs {native} {
+    let item = import_contains("4item");
+    let binding = if item { pointer_at(sat_add(arg(0),8)) } else { arg(1) };
+    let tracked = read_state(binding);
+    let base = if item { 1 } else { 3 };
+    let offset = base + (if import_contains("16attachmentAnchor") { 1 } else { 0 })
+        + (if import_contains("9arrowEdge") { 1 } else { 0 });
+    let content = parameter(offset);
+    let context = parameter(offset+1);
+    let target = parameter(offset+(if item { 4 } else { 3 }));
+    let meta = if item { parameter(offset+3) } else { 0 };
+    let source = sat_add(arg(0),16);
+    let shown = if item { presented_item(source,meta) } else { (arg(2) & 1) != 0 };
+    let payload = if item && shown {
+        let size = type_size(meta);
+        let copy = allocate(larger(16,size));
+        copy_inline(copy,source,size);
+        copy
+    } else { 0 };
+    record_sheet(binding,0,content,target,meta,shown,payload,if shown { retained_capture(context) } else { 0 },0);
+    write_text(last_ref(guest_field("modifiers")),"presentation","popover");
+    optional_output(arg(8),arg(20))
 }

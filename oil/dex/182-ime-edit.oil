@@ -1,0 +1,129 @@
+record ImeEdit(first:u64,last:u64,insert:u64,caret:u64);
+// All mutations target the exact session that supplied the host snapshot.
+// No host-owned editing buffer is substituted for a guest callback.
+fn ime_current(id:u64) -> u64 needs { native } {
+    let manager = cell(IMM_SLOT);
+    if manager == 0 || cell(DEPTH) != 0 || id == 0 || id != prop(manager,IME_TOKEN) ||
+        !ime_focused(prop(manager,TAG)) { 0 } else { prop(manager,IME_CONNECTION) }
+}
+private fn ime_command(connection:u64,name:bytes,sig:bytes,n:u64,a:u64,b:u64) -> bool needs { native } {
+    let method = ime_callback(connection,name,sig);
+    method != 0 && ime_invoke(method,n,a,b) != 0
+}
+private fn ime_select(connection:u64,start:u64,end:u64) -> bool needs { native } {
+    ime_command(connection,"setSelection","(II)Z",3,start,end)
+}
+private fn ime_inside_pair(base:u64,n:u64,at:u64) -> bool needs { native } {
+    at > 0 && at < n && high_surrogate(unit_at(base,sat_sub(at,1))) && low_surrogate(unit_at(base,at))
+}
+// A formatted editor may reject its own display punctuation as input.
+// Keep the unchanged prefix and suffix in the guest, and commit only the
+// replacement. Android and the host both count UTF-16 code units.
+private fn ime_difference(current:u64,value:u64,start:u64,end:u64) -> ImeEdit needs { native } {
+    let a = address(current); let b = address(value);
+    let n = length(current); let m = length(value);
+    let size = min(n,m);
+    charge(wrap_mul(size,2));
+    // A collapsed cursor marks the end of the insertion. Match the
+    // suffix there first so repeated characters stay at the typed offset
+    // and a paste can leave cursor mapping to the guest's input filter.
+    let limit = if start == end { min(size,sat_sub(m,start)) } else { size };
+    let tail = fold i in range(limit) with count = 0 {
+        let offset = sat_add(i,1);
+        if i == count && unit_at(a,sat_sub(n,offset)) == unit_at(b,sat_sub(m,offset)) { offset } else { count }
+    };
+    let right = sat_sub(tail,bit(ime_inside_pair(a,n,sat_sub(n,tail)) || ime_inside_pair(b,m,sat_sub(m,tail))));
+    let head = fold i in range(sat_sub(size,right)) with count = 0 {
+        if i == count && unit_at(a,i) == unit_at(b,i) { sat_add(count,1) } else { count }
+    };
+    let first = sat_sub(head,bit(ime_inside_pair(a,n,head) || ime_inside_pair(b,m,head)));
+    let next = sat_sub(m,right);
+    ImeEdit(first,sat_sub(n,right),substring(value,first,next),next)
+}
+private fn ime_replace(id:u64,connection:u64,value:u64,start:u64,end:u64) -> bool needs { native } {
+    let manager = cell(IMM_SLOT);
+    let secure = ime_password(prop(manager,IME_INPUT_TYPE));
+    let current = prop(manager,TITLE);
+    if !secure && equals(current,value) {
+        start == prop(manager,IME_START) && end == prop(manager,IME_END) || ime_select(connection,start,end)
+    } else {
+        let commit = ime_callback(connection,"commitText","(Ljava/lang/CharSequence;I)Z");
+        // Null means the connection did not supply a whole document.
+        // An empty Java String represents a known zero-length document.
+        if commit == 0 || !secure && current == 0 { false } else {
+            let previous_start = prop(manager,IME_START);
+            let previous_end = prop(manager,IME_END);
+            let edit = if secure { ImeEdit(0,0,value,length(value)) } else { ime_difference(current,value,start,end) };
+            let begin = ime_callback(connection,"beginBatchEdit","()Z");
+            let finish = ime_callback(connection,"endBatchEdit","()Z");
+            let batch = begin != 0 && finish != 0 && ime_invoke(begin,1,0,0) != 0;
+            let composed = ime_current(id) == connection && ime_command(connection,"finishComposingText","()Z",1,0,0);
+            let selected = ime_current(id) == connection && (if secure {
+                // Delete around the selection. The commit replaces the
+                // remaining selected text without extracting any password.
+                ime_command(connection,"deleteSurroundingText","(II)Z",3,65535,65535)
+            } else {
+                length(current) == 0 || edit.first == prop(manager,IME_START) && edit.last == prop(manager,IME_END) ||
+                    ime_select(connection,edit.first,edit.last)
+            });
+            let changed = selected && ime_current(id) == connection && ime_invoke(commit,3,edit.insert,1) != 0;
+            if selected && !changed && !secure && length(current) != 0 &&
+                previous_start <= length(current) && previous_end <= length(current) && ime_current(id) == connection {
+                let restored = ime_select(connection,previous_start,previous_end);
+            };
+            // Respect the cursor chosen by a filter or visual transformation.
+            let accepted = changed && (start == edit.caret && end == start ||
+                ime_current(id) == connection && ime_select(connection,start,end));
+            if batch { let done = ime_invoke(finish,1,0,0); };
+            accepted
+        }
+    }
+}
+// The bridge copies exact UTF-16 units directly into the allocated Java
+// string. There is no collection or other guest event between these calls.
+export fn prepare_edit(id:u64,count:u64,start:u64,end:u64) -> u64 needs { native } {
+    if count > 65535 || start > count || end > count || ime_current(id) == 0 { 0 } else {
+        ime_event();
+        allocate_text(count)
+    }
+}
+// A guest can filter a commit or clear the field on submission while
+// retaining focus. Fetch its result once for the still-live session.
+private fn ime_after_edit(id:u64,connection:u64) -> unit needs { native } {
+    run_callbacks(); drain_fragments();
+    let manager = cell(IMM_SLOT);
+    if ime_current(id) == connection && !ime_password(prop(manager,IME_INPUT_TYPE)) {
+        set(manager,IME_REFRESH,0);
+        let read = ime_read(manager,connection);
+        run_callbacks(); drain_fragments()
+    }
+}
+export fn edit_editor(id:u64,value:u64,start:u64,end:u64) -> bool needs { native } {
+    let connection = ime_current(id);
+    if connection == 0 || start > length(value) || end > length(value) { false } else {
+        let accepted = ime_replace(id,connection,value,start,end);
+        ime_after_edit(id,connection);
+        accepted
+    }
+}
+export fn submit_editor(id:u64) -> bool needs { native } {
+    let connection = ime_current(id);
+    if connection == 0 { false } else {
+        ime_event();
+        let action = prop(cell(IMM_SLOT),IME_OPTIONS) & 255;
+        let composed = ime_command(connection,"finishComposingText","()Z",1,0,0);
+        let accepted = ime_current(id) == connection && ime_command(connection,"performEditorAction","(I)Z",2,action,0);
+        ime_after_edit(id,connection);
+        accepted
+    }
+}
+export fn hide_editor(id:u64) -> bool needs { native } {
+    let connection = ime_current(id);
+    if connection == 0 { false } else {
+        ime_event();
+        let composed = ime_command(connection,"finishComposingText","()Z",1,0,0);
+        if ime_current(id) == connection { ime_disconnect() };
+        run_callbacks(); drain_fragments();
+        true
+    }
+}

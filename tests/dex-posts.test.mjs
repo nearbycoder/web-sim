@@ -31,6 +31,17 @@ abstract class Screen extends Activity {
     }
     abstract void start();
 }
+class MovePost extends Screen {
+    void start() {
+        view.setOnTouchListener((target,event) -> {
+            if (event.getActionMasked() == 2) {
+                note("M");
+                target.post(() -> note("P"));
+            }
+            return true;
+        });
+    }
+}
 class Ordered extends Screen {
     void start() {
         Executor executor = getMainExecutor();
@@ -156,6 +167,18 @@ test('View and Handler deadlines agree with uptime, attachment, cancellation and
   advance(40)
   assert.equal(guest.wake(),true)
   assert.deepEqual(draw(),['ABCDEFZ'])
+  assert.equal(guest.wakeDelay(),0)
+})
+
+test('View.post from a motion sample runs on the next turn with a separate callback budget',sdkTest,t=>{
+  const {guest,draw}=open(t,'MovePost')
+  assert.deepEqual(draw(),['pending'])
+  assert.equal(guest.pointer(0,50,300),true)
+  assert.equal(guest.pointer(2,55,300),true)
+  assert.deepEqual(draw(),['M'])
+  assert.equal(guest.wakeDelay(),1)
+  assert.equal(guest.wake(),true)
+  assert.deepEqual(draw(),['MP'])
   assert.equal(guest.wakeDelay(),0)
 })
 

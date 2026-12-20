@@ -1,0 +1,192 @@
+// A single interleaved baseline JPEG scan can be decoded one block at a
+// time. The 1 MiB input lives at RAW. Tables and the current block use the
+// PNG scanline arena. Only output pixels are materialized at RGBA.
+const JPEG_FILE_LIMIT:u64 = 1048576;
+const JPEG_SOURCE_LIMIT:u64 = 5242880;
+const J_END:u64 = 32;
+const J_WIDTH:u64 = 33;
+const J_HEIGHT:u64 = 34;
+const J_COMPONENTS:u64 = 35;
+const J_H:u64 = 36;
+const J_V:u64 = 37;
+const J_INTERVAL:u64 = 38;
+
+const J_RESTART:u64 = 40;
+const J_BITS:u64 = 41;
+const J_WORD:u64 = 42;
+const J_INDEX:u64 = 43;
+const J_COUNT:u64 = 44;
+const J_DC:u64 = 48;
+const J_AC:u64 = 52;
+const J_Q:u64 = 56;
+const J_PREDICT:u64 = 60;
+const J_TABLES:u64 = 64;
+const J_QUANT:u64 = 80;
+const J_POWER:u64 = 96;
+const J_ZIG:u64 = 128;
+const J_COS:u64 = 192;
+const J_RUN:u64 = 256;
+const J_AMPLITUDE:u64 = 320;
+const J_TEMP:u64 = 384;
+const J_QUANT_DATA:u64 = 512;
+const J_X:u64 = 1024;
+const J_Y:u64 = 5120;
+const J_HUFF:u64 = 524288; // 8 tables, 65536 cells each, bytes 4..8 MiB
+
+export fn jpeg_source_limit() -> u64 { JPEG_SOURCE_LIMIT }
+fn sampled_frame(w:u64,h:u64) -> bool {
+    w > 0 && h > 0 && w <= 4096 && h <= 4096 &&
+        wrap_mul(w,h) > IMAGE_PIXELS && wrap_mul(w,h) <= JPEG_SOURCE_LIMIT
+}
+fn jpeg_require(ok:bool) -> unit needs {native} {
+    if !ok { reject("Invalid or unsupported JPEG") }
+}
+fn jpeg_marker() -> u64 needs {native} {
+    let end = cell(J_END);
+    jpeg_require(cell(CURSOR) < end && packed_get(cell(CURSOR)) == 255);
+    while cell(CURSOR) < end && packed_get(cell(CURSOR)) == 255 {
+        save(CURSOR,sat_add(cell(CURSOR),1))
+    };
+    let pos = cell(CURSOR);
+    jpeg_require(pos < end);
+    save(CURSOR,sat_add(pos,1));
+    packed_get(pos)
+}
+private fn jpeg_quantizers(end:u64) -> unit needs {native} {
+    while cell(CURSOR) < end {
+        let p = cell(CURSOR) & 2097151;
+        jpeg_require(p+65 <= end);
+        let id = packed_get(p);
+        jpeg_require(id < 4 && cell(J_QUANT+id) == 0);
+        let base = J_QUANT_DATA+id*64;
+        for i in range(64) {
+            let q = packed_get(p+1+i);
+            jpeg_require(q != 0);
+            save(base+i,q)
+        };
+        save(J_QUANT+id,base);
+        save(CURSOR,p+65)
+    }
+}
+
+// Expand canonical codes to a 16-bit prefix lookup. Each table can be
+// defined just once, bounding setup even for a file full of short codes.
+// A zero entry is an invalid prefix, including the forbidden all-ones code.
+private fn jpeg_huffman(end:u64) -> unit needs {native} {
+    while cell(CURSOR) < end {
+        let p = cell(CURSOR) & 2097151;
+        jpeg_require(p+17 <= end);
+        let mode = packed_get(p);
+        let id = (mode & 3)+(mode & 16)/4;
+        jpeg_require((mode & 236) == 0 && cell(J_TABLES+id) == 0);
+        let base = J_HUFF+id*65536;
+        save(CURSOR,p+17);
+        save(J_INDEX,0);
+        for i in range(16) {
+            let stride = power(15-i);
+            let count = packed_get(p+i+1);
+            let at = cell(CURSOR) & 2097151;
+            jpeg_require(at+count <= end && at+count <= p+273);
+            for k in range(count) {
+                let symbol = packed_get(at+k);
+                jpeg_require(if mode < 16 { symbol <= 11 } else {
+                    symbol == 0 || symbol == 240 || (symbol & 15) >= 1 && (symbol & 15) <= 10
+                });
+                let next = sat_add(cell(J_INDEX),stride);
+                jpeg_require(next < 65536);
+                let entry = symbol*32+i+1;
+                let start = sat_add(base,cell(J_INDEX));
+                for offset in range(stride) { save(sat_add(start,offset),entry) };
+                save(J_INDEX,next)
+            };
+            save(CURSOR,at+count)
+        };
+        let used = cell(J_INDEX) & 65535;
+        jpeg_require(used != 0);
+        for k in range(65536-used) { save(base+used+k,0) };
+        save(J_TABLES+id,base)
+    }
+}
+private fn jpeg_dimensions(p:u64[0..=2097151],end:u64) -> unit needs {native} {
+    jpeg_require(cell(J_COMPONENTS) == 0 && p+6 <= end && packed_get(p) == 8);
+    let w = be16(p+3);
+    let h = be16(p+1);
+    let channels = packed_get(p+5);
+    jpeg_require(sampled_frame(w,h) && (channels == 1 || channels == 3) && p+6+3*channels == end);
+    save(J_WIDTH,w); save(J_HEIGHT,h); save(J_COMPONENTS,channels);
+    for i in range(channels) {
+        let at = p+6+i*3;
+        let sampling = packed_get(at+1);
+        let q = packed_get(at+2);
+        // Gray or YCbCr. Y may use 4:4:4, 4:2:2, 4:4:0, or 4:2:0.
+        jpeg_require(packed_get(at) == i+1 && q < 4);
+        if i == 0 {
+            jpeg_require(sampling == 17 || channels == 3 && (sampling == 33 || sampling == 18 || sampling == 34));
+            save(J_H,sampling/16); save(J_V,sampling & 15)
+        } else { jpeg_require(sampling == 17) };
+        save(J_Q+i,q)
+    }
+}
+private fn jpeg_select(p:u64[0..=2097151],end:u64) -> unit needs {native} {
+    let n = cell(J_COMPONENTS) & 3;
+    jpeg_require(n != 0 && p+4+2*n == end && packed_get(p) == n);
+    for i in range(n) {
+        let at = p+1+i*2;
+        let code = packed_get(at+1);
+        jpeg_require(packed_get(at) == i+1 && (code & 204) == 0);
+        let dc = cell(J_TABLES+code/16);
+        let ac = cell(J_TABLES+4+(code & 15));
+        let quant = cell(sat_add(J_QUANT,cell(J_Q+i)));
+        jpeg_require(dc != 0 && ac != 0 && quant != 0);
+        save(J_DC+i,dc); save(J_AC+i,ac); save(J_Q+i,quant)
+    };
+    let tail = p+1+2*n;
+    jpeg_require(packed_get(tail) == 0 && packed_get(tail+1) == 63 && packed_get(tail+2) == 0)
+}
+private fn jpeg_tables() -> unit needs {native} {
+    for i in range(8) { save(J_TABLES+i,0) };
+    for i in range(4) { save(J_QUANT+i,0) };
+    save(J_COMPONENTS,0); save(J_INTERVAL,0);
+    save(CURSOR,RAW);
+    jpeg_require(jpeg_marker() == 216);
+    // The segment count also bounds work on pathological metadata.
+    for index in range(256) {
+        let marker = jpeg_marker();
+        jpeg_require(sat_add(cell(CURSOR),2) <= cell(J_END));
+        let pos = cell(CURSOR) & 2097151;
+        let size = be16(pos);
+        let end = pos+size;
+        let metadata = marker == 254 || marker >= 224 && marker <= 239;
+        jpeg_require((size > 2 || metadata && size == 2) && end+3 <= cell(J_END));
+        save(CURSOR,pos+2);
+        let p = (pos+2) & 2097151;
+        if marker == 218 { jpeg_select(p,end); save(CURSOR,end); break };
+        if marker == 192 { jpeg_dimensions(p,end) } else {
+        if marker == 219 { jpeg_quantizers(end) } else {
+        if marker == 196 { jpeg_huffman(end) } else {
+        if marker == 221 {
+            jpeg_require(size == 4);
+            save(J_INTERVAL,be16(p))
+        } else {
+            jpeg_require(metadata);
+            // An Adobe APP14 transform other than YCbCr needs a different
+            // color conversion, even when the frame has three components.
+            if marker == 238 && size >= 14 && be32(p) == 1097101154 && packed_get(p+4) == 101 {
+                jpeg_require(packed_get(p+11) == 1)
+            }
+        }}}};
+        save(CURSOR,end);
+        jpeg_require(index < 255)
+    }
+}
+
+export fn decode_sampled_jpeg(length:u64,w:u64,h:u64) -> unit needs {native} {
+    begin(length);
+    jpeg_require(length >= 24 && length <= JPEG_FILE_LIMIT && valid(w,h));
+    read_input(0,length,RAW);
+    save(J_END,sat_add(RAW,length));
+    jpeg_tables();
+    jpeg_require(w <= cell(J_WIDTH) && h <= cell(J_HEIGHT));
+    jpeg_scan(w & 8191,h & 8191);
+    frame(w,h,4,RGBA)
+}

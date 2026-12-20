@@ -11,8 +11,10 @@ import {compileJava, phone, runtime, sdkTest} from './dex-helpers.mjs'
 const source = `
 import android.app.Activity;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Bitmap.Config;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.ColorSpace;
 import android.graphics.Paint;
 import android.graphics.Matrix;
@@ -40,6 +42,30 @@ abstract class Probe extends Activity {
         setContentView(title);
         check();
         title.setText(failures.equals("") ? "ok" : failures);
+    }
+}
+class Encoded extends Probe {
+    void check() {
+        byte[] png=java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4XmN4yir4n/US138AEFID2zRCkNQAAAAASUVORK5CYII=");
+        byte[] value=new byte[png.length+8];
+        System.arraycopy(png,0,value,3,png.length);
+        Bitmap b=BitmapFactory.decodeByteArray(value,3,png.length);
+        expect(b!=null && b.getWidth()==2 && b.getHeight()==1 && !b.isMutable(),"dimensions");
+        expect(b.getPixel(0,0)==Color.parseColor("#E50511") &&
+            b.getPixel(1,0)==Color.parseColor("#ff05d20a"),"pixels");
+        expect(Color.parseColor("DarkGrey")==0xff444444 && Color.parseColor("aquA")==0xff00ffff,"named");
+        try { Color.parseColor("#rgb"); failures+="color"; } catch(IllegalArgumentException expected) {}
+        try { Color.parseColor("#GFFFFF"); failures+="hex"; } catch(IllegalArgumentException expected) {}
+        try { Color.parseColor("nonsense"); failures+="name"; } catch(IllegalArgumentException expected) {}
+        Bitmap copy=BitmapFactory.decodeByteArray(png,0,png.length,null);
+        expect(copy!=b && copy.getPixel(0,0)==b.getPixel(0,0),"copy");
+        java.util.Arrays.fill(png,(byte)0);
+        expect(BitmapFactory.decodeByteArray(png,0,png.length)==null,"invalid");
+        expect(BitmapFactory.decodeByteArray(value,3,8)==null,"short");
+        try { BitmapFactory.decodeByteArray(null,0,0); failures+="null"; } catch(NullPointerException expected) {}
+        try { BitmapFactory.decodeByteArray(value,-1,1); failures+="negative"; } catch(ArrayIndexOutOfBoundsException expected) {}
+        try { BitmapFactory.decodeByteArray(value,1,Integer.MAX_VALUE); failures+="limit"; } catch(ArrayIndexOutOfBoundsException expected) {}
+        expect(copy.getPixel(0,0)==0xffe50511,"independent");
     }
 }
 class Properties extends Probe {
@@ -241,6 +267,9 @@ function launch(t,activity) {
 }
 const empty = {measure:()=>0,box(){},control(){},label(){}}
 
+test('BitmapFactory decodes bounded byte array slices and Android color names and hex values',sdkTest,t=>{
+  assert.deepEqual(launch(t,'Encoded').draw(),['ok'])
+})
 test('mutable ARGB bitmaps expose selected density, color space, size and Canvas rebinding',sdkTest,t=>{
   assert.deepEqual(launch(t,'Properties').draw(),['ok'])
 })

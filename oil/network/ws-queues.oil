@@ -1,0 +1,141 @@
+// Payloads, retained blocks and outstanding pings belong to the guest's
+// traced task record. The network module never keeps handles across turns.
+fn ws_make_error(h:u64,code:u64) -> u64 needs {native} {
+    let err = object();
+    put(err,"domain",text("NSURLErrorDomain"));
+    put(err,"code",code);
+    nw_wrap(h,"NSError",err)
+}
+fn ws_task_error(h:u64,task:u64,code:u64) -> u64 needs {native} {
+    if !nw_flag(task,"error") { put(task,"error",ws_make_error(h,code)) };
+    prop(task,"error")
+}
+fn ws_message_value(payload:u64) -> u64 needs {native} {
+    let msg = object();
+    let string = is_string(payload);
+    put_number(msg,"type",if string { 1 } else { 0 });
+    nw_optional(msg,"string",if string { payload } else { 0 });
+    nw_optional(msg,"data",if string { 0 } else { payload });
+    msg
+}
+private fn shift(list:u64) -> u64 needs {native} { invoke(list,"shift",0,0) }
+private fn enqueue(h:u64,block:u64,args:u64) -> unit needs {native} {
+    if truth(block) { let queued = invoke(h,"enqueue",block,args); }
+}
+private fn complete(h:u64,block:u64,error:u64,receive:bool) -> unit needs {native} {
+    if truth(block) {
+        let args = if receive { nw_pair(integer(0),error) } else { nw_list(error) };
+        enqueue(h,block,args)
+    }
+}
+private fn after_close(h:u64,task:u64,block:u64,receive:bool) -> unit needs {native} {
+    if truth(block) {
+        let error = prop(task,"error");
+        complete(h,block,if truth(error) { error } else { ws_make_error(h,signed_ref(-999)) },receive)
+    }
+}
+private fn deliver(h:u64,block:u64,msg:u64) -> unit needs {native} {
+    if truth(block) { let queued = invoke(h,"enqueueMessage",block,msg); }
+}
+export fn ws_incoming(h:u64,task:u64,payload:u64) -> unit needs {native} {
+    if number(task,"state") == WS_RUNNING {
+        let msg = ws_message_value(payload);
+        let reads = prop(task,"pendingReceives");
+        if size(reads) != 0 { deliver(h,shift(reads),msg) } else {
+            append(prop(task,"incomingQueue"),msg)
+        }
+    }
+}
+fn ws_receive(h:u64,task:u64,block:u64) -> unit needs {native} {
+    // Already received frames can still be read after a peer close.
+    let frames = prop(task,"incomingQueue");
+    if size(frames) != 0 { deliver(h,block,shift(frames)) } else {
+    if number(task,"state") >= WS_CANCELLING { after_close(h,task,block,true) } else {
+        append(prop(task,"pendingReceives"),block)
+    }}
+}
+
+private fn ready(task:u64) -> bool needs {native} {
+    number(task,"state") == WS_RUNNING && number(prop(task,"socket"),"readyState") == 1
+}
+private fn send_now(h:u64,task:u64,payload:u64,block:u64) -> unit needs {native} {
+    let ok = invoke(h,"send",prop(task,"socket"),payload);
+    complete(h,block,if truth(ok) { integer(0) } else { ws_make_error(h,signed_ref(-1005)) },false)
+}
+fn ws_send(h:u64,task:u64,msg:u64,block:u64) -> unit needs {native} {
+    let kind = prop(msg,"type");
+    let payload = if same(kind,integer(1)) && is_string(prop(msg,"string")) { prop(msg,"string") } else {
+        if same(kind,integer(0)) { invoke(h,"copyData",prop(msg,"data"),0) } else { 0 }
+    };
+    if payload == 0 {
+        if truth(block) { complete(h,block,ws_make_error(h,signed_ref(-1000)),false) }
+    } else { if number(task,"state") >= WS_CANCELLING { after_close(h,task,block,false) } else {
+    if ready(task) { send_now(h,task,payload,block) } else {
+        let send = object();
+        put(send,"payload",payload);
+        put(send,"block",block);
+        append(prop(task,"pendingSends"),send)
+    }}}
+}
+
+// Some transports return a promise and also invoke their completion.
+// Retire the ticket before dispatch, including on cancellation or teardown.
+export fn ws_pong(h:u64,ticket:u64,failed:u64,code:u64) -> unit needs {native} {
+    let active = prop(ticket,"active");
+    if active != 0 && map_has(active,ticket) {
+        map_delete(active,ticket);
+        let error = if truth(failed) { ws_make_error(h,nw_or(code,signed_ref(-1005))) } else { integer(0) };
+        complete(h,prop(ticket,"block"),error,false)
+    }
+}
+private fn ping_now(h:u64,task:u64,block:u64) -> unit needs {native} {
+    let ticket = object();
+    if truth(block) {
+        let active = prop(task,"activePings");
+        put(ticket,"active",active);
+        put(ticket,"block",block);
+        nw_add(active,ticket)
+    };
+    let sent = invoke(h,"ping",prop(task,"socket"),ticket);
+}
+fn ws_ping(h:u64,task:u64,block:u64) -> unit needs {native} {
+    if number(task,"state") >= WS_CANCELLING { after_close(h,task,block,false) } else {
+    if ready(task) { ping_now(h,task,block) } else { append(prop(task,"pendingPings"),block) }}
+}
+fn ws_flush(h:u64,task:u64) -> unit needs {native} {
+    let sends = prop(task,"pendingSends");
+    let pings = prop(task,"pendingPings");
+    while size(sends) != 0 && number(task,"state") == WS_RUNNING {
+        let send = shift(sends);
+        send_now(h,task,prop(send,"payload"),prop(send,"block"))
+    };
+    while size(pings) != 0 && number(task,"state") == WS_RUNNING {
+        ping_now(h,task,shift(pings))
+    }
+}
+fn ws_fail_pending(h:u64,task:u64,code:u64) -> unit needs {native} {
+    let err = ws_task_error(h,task,code);
+    let reads = prop(task,"pendingReceives");
+    let sends = prop(task,"pendingSends");
+    let pings = prop(task,"pendingPings");
+    let active = prop(task,"activePings");
+    // No guest code runs during this drain. Traverse each FIFO once and
+    // share its immutable callback arguments across queued completions.
+    if size(reads) != 0 {
+        let queued = invoke(h,"enqueueBlocks",reads,nw_pair(integer(0),err));
+    };
+    let tickets = map_values(active);
+    if size(sends) != 0 || size(pings) != 0 || size(tickets) != 0 {
+        let args = nw_list(err);
+        for i in range(size(sends)) { enqueue(h,prop(item(sends,i),"block"),args) };
+        if size(pings) != 0 { let queued = invoke(h,"enqueueBlocks",pings,args); };
+        for i in range(size(tickets)) { enqueue(h,prop(item(tickets,i),"block"),args) }
+    };
+    ws_clear_pending(task)
+}
+fn ws_clear_pending(task:u64) -> unit needs {native} {
+    put_number(prop(task,"pendingReceives"),"length",0);
+    put_number(prop(task,"pendingSends"),"length",0);
+    put_number(prop(task,"pendingPings"),"length",0);
+    map_clear(prop(task,"activePings"))
+}

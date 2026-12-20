@@ -27,7 +27,7 @@ private fn uri_unescape(base:u64,end:u64) -> u64 needs { native } {
             let hi = hex_value(unit_at(base,sat_add(p,1)));
             let lo = hex_value(unit_at(base,sat_add(p,2)));
             if hi < 16 && lo < 16 {
-                put(URI_BYTES,i,wrap_mul(hi,16) | lo);
+                let stored = packed_set(sat_add(URI_BYTES*8,i),wrap_mul(hi,16) | lo);
                 sat_add(count,1)
             } else { count }
         } else { count }
@@ -37,7 +37,7 @@ private fn uri_unescape(base:u64,end:u64) -> u64 needs { native } {
         bump(URI_POS,if first < end && hex_value(unit_at(base,first)) < 16 { 3 } else { 2 });
         REPLACEMENT
     } else {
-        let scalar = read_utf8(URI_BYTES,n);
+        let scalar = read_utf8(URI_BYTES*8,n);
         bump(URI_POS,wrap_mul(scalar/2097152,3));
         scalar & 2097151
     }
@@ -96,12 +96,12 @@ private fn uri_encode_units(raw:u64,allow:u64,dest:u64) -> u64 needs { native } 
             let value = if low_surrogate(next) { bump(URI_POS,1); scalar(c,next) } else {
                 if high_surrogate(c) || low_surrogate(c) { 63 } else { c }
             };
-            save(ENCODE_DEST,URI_BYTES);
+            save(ENCODE_DEST,URI_BYTES*8);
             encoded_utf8(value);
-            let count = sat_sub(cell(ENCODE_DEST),URI_BYTES);
+            let count = sat_sub(cell(ENCODE_DEST),URI_BYTES*8);
             if dest == 0 { bump(URI_COUNT,wrap_mul(count,3)) } else {
                 for i in range(count) {
-                    let b = get(URI_BYTES,i) & 255;
+                    let b = packed_get(sat_add(URI_BYTES*8,i));
                     let p = cell(URI_COUNT);
                     write_unit(dest,p,37);
                     write_unit(dest,sat_add(p,1),uri_hex(b/16));
@@ -219,12 +219,42 @@ private fn uri_parameter(raw:u64,from:u64,end:u64,key:u64) -> u64 needs { native
         uri_piece(raw,min(next,sat_add(equal,1)),next,true,true)
     }
 }
+// Split the encoded query first. Names retain first occurrence order,
+// while repeated values remain distinct. Unlike getQueryParameter, the
+// plural API decodes percent escapes without translating literal pluses.
+private fn uri_parameters(raw:u64,from:u64,end:u64,names:bool) -> u64 needs { native } {
+    let result = new_object(if names { SET } else { LIST },WORD);
+    if from <= end {
+        let src = address(raw);
+        let key = if names { 0 } else { url_encode_utf8(arg(1)) };
+        save(URI_TOKEN,from);
+        while cell(URI_TOKEN) <= end {
+            let pos = cell(URI_TOKEN);
+            let next = uri_find(src,pos,end,38);
+            let equal = uri_find(src,pos,next,61);
+            if names {
+                let name = uri_piece(raw,pos,equal,true,false);
+                if index_of(result,name) == WORD { append_item(result,name) }
+            } else {
+                if sat_sub(equal,pos) == length(key) && region(raw,pos,key) {
+                    append_item(result,uri_piece(raw,min(next,sat_add(equal,1)),next,true,false))
+                }
+            };
+            save(URI_TOKEN,sat_add(next,1));
+            if names && cell(URI_TOKEN) == end { break }
+        }
+    };
+    set(result,ENABLED,1);
+    result
+}
 private fn uri_query(m:u64,raw:u64,query:u64,frag:u64,hierarchical:bool) -> u64 needs { native } {
     if !hierarchical {
         raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/UnsupportedOperationException;"))));
         0
     } else {
+    if matches(method_name(m),"getQueryParameterNames") { uri_parameters(raw,sat_add(query,1),frag,true) } else {
     if arg(1) == 0 { null_pointer() } else {
+    if matches(method_name(m),"getQueryParameters") { uri_parameters(raw,sat_add(query,1),frag,false) } else {
         let value = uri_parameter(raw,sat_add(query,1),frag,arg(1));
         if matches(method_name(m),"getQueryParameter") { value } else {
         if value == 0 { arg(2) } else {
@@ -234,7 +264,7 @@ private fn uri_query(m:u64,raw:u64,query:u64,frag:u64,hierarchical:bool) -> u64 
             };
             bit(!no && !matches(value,"0"))
         }}
-    }}
+    }}}}
 }
 private fn uri_hierarchical(m:u64,raw:u64,begin:u64,end:u64,hierarchical:bool) -> u64 needs { native } {
     let src = address(raw);
@@ -290,6 +320,8 @@ private fn uri_parts(m:u64,raw:u64) -> u64 needs { native } {
             if query == frag { 0 } else { uri_piece(raw,sat_add(query,1),frag,params,false) }
         } else {
         if api(m,"getQueryParameter","(Ljava/lang/String;)Ljava/lang/String;") ||
+            api(m,"getQueryParameterNames","()Ljava/util/Set;") ||
+            api(m,"getQueryParameters","(Ljava/lang/String;)Ljava/util/List;") ||
             api(m,"getBooleanQueryParameter","(Ljava/lang/String;Z)Z") {
             uri_query(m,raw,query,frag,hierarchical)
         } else { uri_hierarchical(m,raw,begin,query,hierarchical) }
@@ -316,18 +348,19 @@ private fn url_encode_utf8(s:u64) -> u64 needs { native } {
         let slen = length(s);
         let src = address(s);
         let n = encode_units(src,slen,UTF8,0);
-        let raw = array_create(type_named(text("[B")),n);
-        let actual = encode_units(src,slen,UTF8,prop(raw,ARRAY_START));
-        let start = prop(raw,ARRAY_START);
+        // Temporary bytes need no guest [B class reference.
+        check(n <= 32768,"Oversized URL encoding",n);
+        let start = wrap_mul(reserve(byte_cells(n)),8);
+        let actual = encode_units(src,slen,UTF8,start);
         let out_len = fold i in range(n) with total = 0 {
-            let b = get(start,i) & 255;
+            let b = packed_get(sat_add(start,i));
             sat_add(total,if b == 32 || url_safe_byte(b) { 1 } else { 3 })
         };
         let out = allocate_text(out_len);
         let dst = address(out);
         save(URI_COUNT,0);
         for i in range(n) {
-            let b = get(start,i) & 255;
+            let b = packed_get(sat_add(start,i));
             let pos = cell(URI_COUNT);
             if b == 32 { write_unit(dst,pos,43); bump(URI_COUNT,1) } else {
             if url_safe_byte(b) { write_unit(dst,pos,b); bump(URI_COUNT,1) } else {

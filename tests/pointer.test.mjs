@@ -51,6 +51,93 @@ test('cancel detaches capture before the guest starts a replacement contact',()=
   assert.deepEqual(events,[['down',321,456],'cancel',['down',660,900]])
 })
 
+function gamePad(){
+  const g=setup()
+  g.session.multiTouch=()=>true
+  g.session.secondTouch=(phase,p)=>g.events.push([phase+'2',p.x,p.y])
+  g.session.cancelFirst=()=>g.events.push('cancel1')
+  const extra=(id,x,options={})=>g.event(id,{isPrimary:false,clientX:x,...options})
+  return {...g,extra}
+}
+
+test('two physical fingers operate independent game controls and may lift in either order',()=>{
+  const {pad,event,extra,events,gestures,captured}=gamePad()
+  pad.onpointerdown(event(0))
+  const right=extra(5,810)
+  pad.onpointerdown(right)
+  assert.ok(right.prevented)
+  const left=gestures.contact, second=gestures.secondContact
+  assert.ok(left && second && left!==second)
+  assert.deepEqual([...captured],[0,5])
+  pad.onpointerdown(extra(9,812))
+  pad.onpointermove(extra(9,850))
+  pad.onpointermove(extra(5,820))
+  pad.onpointermove(right) // Old packet.
+  pad.onpointermove(event(0,{clientX:350}))
+  assert.equal(gestures.secondState.x,820)
+  assert.equal(gestures.state.x,350)
+  pad.onpointerup(event(0,{clientX:355}))
+  assert.equal(gestures.contact,undefined)
+  assert.equal(gestures.secondContact,second)
+  assert.deepEqual([...captured],[5])
+  // Browsers keep isPrimary false until all fingers leave the surface.
+  pad.onpointerdown(extra(7,320))
+  pad.onpointermove(extra(5,833))
+  pad.onpointerup(extra(5,834))
+  assert.deepEqual([...captured],[7])
+  pad.onpointerup(extra(7,353))
+  assert.equal(gestures.secondState,undefined)
+  assert.equal(captured.size,0)
+  assert.deepEqual(events,[
+    ['down',321,456],['down2',810,456],['move2',820,456],['move',350,456],
+    ['up',355,456],['down',320,456],['move2',833,456],['up2',834,456],['up',353,456],
+  ])
+})
+
+test('a second pointer cannot steal a system edge, a controller press or an occupied slot',()=>{
+  const {pad,event,extra,events,gestures,captured,display}=gamePad()
+  const other=extra(42,720)
+  pad.onpointerdown(event(1,{clientY:display.py-1}))
+  assert.ok(gestures.state.edge)
+  pad.onpointerdown(other)
+  assert.equal(captured.size,1)
+  assert.equal(events.length,0)
+  gestures.cancel()
+  gestures.touch('down',{x:321,y:456})
+  pad.onpointerdown(extra(2,801))
+  assert.equal(gestures.secondContact,undefined)
+  gestures.cancel()
+  pad.onpointerdown(event(2))
+  pad.onpointerdown(extra(2,806))
+  pad.onpointerdown(extra(3,807,{pointerType:'pen'}))
+  pad.onpointerdown(extra(4,808,{button:2}))
+  assert.deepEqual([...captured],[2])
+  assert.deepEqual(events,[['down',321,456],'cancel',['down',321,456]])
+})
+
+test('a lost game pointer releases only its own contact and blur releases all remaining captures',()=>{
+  const {pad,event,extra,events,gestures,captured,blur}=gamePad()
+  pad.onpointerdown(event(12))
+  pad.onpointerdown(extra(13,808))
+  const primary=gestures.contact
+  pad.onpointercancel(extra(13,804))
+  assert.equal(gestures.contact,primary)
+  assert.deepEqual([...captured],[12])
+  assert.equal(events.at(-1)[0],'cancel2')
+  const stale=extra(13,807)
+  pad.onpointerdown(extra(13,810))
+  pad.onlostpointercapture(stale)
+  assert.equal(gestures.secondState.x,810)
+  pad.onlostpointercapture(event(12))
+  assert.equal(events.at(-1),'cancel1')
+  assert.equal(gestures.secondState.x,810)
+  blur()
+  assert.equal(captured.size,0)
+  assert.equal(gestures.secondContact,undefined)
+  pad.onpointermove(extra(13,820))
+  assert.equal(events.filter(e=>e[0]==='move2').length,0)
+})
+
 test('changing the active session or display discards the rest of a captured sequence',()=>{
   for(const change of ['display','session']) {
     const {gestures,pad,event,state,events,captured}=setup()

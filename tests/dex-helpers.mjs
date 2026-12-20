@@ -40,7 +40,7 @@ export function compileJava(source,minApi=23) {
     writeFileSync(path,source)
     execFileSync('javac',['-encoding','UTF-8','-Xlint:-options','-g:none','-source','8','-target','8',
       '-bootclasspath',join(tools,'core-lambda-stubs.jar')+':'+jar,'-d',dir,path],{env})
-    const classes = readdirSync(dir).filter(p=>p.endsWith('.class')).map(p=>join(dir,p))
+    const classes = readdirSync(dir,{recursive:true}).filter(p=>p.endsWith('.class')).map(p=>join(dir,p))
     execFileSync(join(tools,'d8'),['--release','--min-api',String(minApi),'--lib',jar,'--output',dir,...classes],{env})
     return new Uint8Array(readFileSync(join(dir,'classes.dex')))
   })
@@ -86,7 +86,7 @@ export function javaFixture({imports,checks,names,android='',javaOptions=[],minA
 }
 
 export const phone = metrics(byId.get('pixel-7'))
-export function runtime(dex, activity = 'Probe', {application,title = 'Probe',strings,resourceNames,resourceValues,resourceXML,resourceFile} = {}) {
+export function runtime(dex, activity = 'Probe', {application,title = 'Probe',strings,resourceNames,resourceValues,resourceXML,resourceFile,classResource,cooperativeIO} = {}) {
   const labels = [], controls = [], boxes = []
   const guest = openDex(dex, {
     android:{activity,application,target:35},bundle:'example.probe',title,version:'2.3',build:'7',
@@ -95,7 +95,7 @@ export function runtime(dex, activity = 'Probe', {application,title = 'Probe',st
     box:(x,y,w,h,radius,color)=>boxes.push({x,y,w,h,radius,color}),
     label:(text,x,y,w,size,bold,color,align)=>labels.push({text,x,y,w,size,bold,color,align}),
     control:(id,label,x,y,w,h,disabled)=>controls.push({id,label,x,y,w,h,disabled}),
-  },strings,undefined,undefined,{resourceNames,resourceValues,resourceXML,resourceFile})
+  },strings,undefined,undefined,{resourceNames,resourceValues,resourceXML,resourceFile,classResource,cooperativeIO})
   function draw() {
     labels.length = controls.length = boxes.length = 0
     guest.render()

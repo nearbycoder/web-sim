@@ -1,8 +1,8 @@
-import { readFile,readdir,writeFile,mkdir,stat,rename,rm,mkdtemp } from 'node:fs/promises'
+import { readFile,readdir,writeFile,mkdir,stat,lstat,rename,rm,mkdtemp } from 'node:fs/promises'
 import { join,resolve } from 'node:path'
 import { unpackIPA } from './ios/package.mjs'
 import { unpackAPK } from './android/package.mjs'
-import { checkPackage,installedCatalog,ipaDestination,library } from './library.mjs'
+import { checkPackage,installedCatalog,ipaDestination,library,staleAPKIcon } from './library.mjs'
 import { platformMask } from './platforms.mjs'
 
 export const iosRoot=resolve(library.store_root('ios'))
@@ -29,6 +29,39 @@ async function directory(root,store) {
 export const webBuilds=()=>directory(webRoot,'web')
 export async function installedBuilds() {
   return installedCatalog(...await Promise.all([webBuilds(),directory(iosRoot,'ios'),directory(androidRoot,'android')]))
+}
+
+// Run once on server startup, before the control socket accepts installs.
+// Leave the original program and any custom icon alone. Publish the icon
+// before its manifest so a crash can only cause another scan.
+export async function refreshInstalledIcons() {
+  const apps=await directory(androidRoot,'android')
+  for(const app of apps) {
+    if(!staleAPKIcon(app))continue
+    const path=library.publish_icon('APK',true).replace('%1',app.id)
+    if(app.icon && app.icon!==library.default_icon() && app.icon!==path)continue
+    const dir=join(androidRoot,app.id),program=join(dir,'program'),manifest=join(dir,library.manifest_file())
+    try {
+      const info=await lstat(program)
+      if(!info.isFile() || library.archive_error('APK',info.size))continue
+      const {app:source,icon}=await unpackAPK(await readFile(program))
+      if(source.id!==app.id || source.bundle!==app.bundle || source.revision!==app.revision)continue
+      const current=JSON.parse(await readFile(manifest,'utf8'))
+      if(!staleAPKIcon(current) || current.id!==app.id || current.bundle!==app.bundle ||
+         current.revision!==app.revision || current.icon!==app.icon)continue
+      const tmp=await mkdtemp(join(androidRoot,library.import_prefix()))
+      try {
+        if(icon) {
+          await writeFile(join(tmp,'icon.png'),icon,{mode:0o600})
+          await rename(join(tmp,'icon.png'),join(dir,'icon.png'))
+          current.icon=path
+        }
+        current.apkIconVersion=library.apk_icon_version()
+        await writeFile(join(tmp,'manifest.json'),JSON.stringify(current),{mode:0o600})
+        await rename(join(tmp,'manifest.json'),manifest)
+      } finally {await rm(tmp,{recursive:true,force:true})}
+    } catch { /* Keep a missing, unreadable or replaced archive eligible for a later attempt. */ }
+  }
 }
 
 // Only the private control socket and local build scripts accept host paths.
@@ -59,7 +92,11 @@ export async function installBuild(path) {
     checkPackage(path,info.size)
     bytes=await readFile(path)
   } catch(e) {throw e.code?new Error(library.install_error(kind,true).replace('%1',e.code)):e}
-  if(kind==='APK') {const {app,binary,icon}=await unpackAPK(bytes);return publish(androidRoot,app,binary,icon)}
+  if(kind==='APK') {
+    const {app,binary,icon}=await unpackAPK(bytes)
+    app.apkIconVersion=library.apk_icon_version()
+    return publish(androidRoot,app,binary,icon)
+  }
   const {app,binary,icon,images,resources}=await unpackIPA(bytes,await readFile('public'+library.lzfse_path()))
   const {id,programId}=ipaDestination(app,await installedBuilds()),prefix=library.png_data_prefix()
   const assets=Object.fromEntries(Object.entries(images).map(([k,d])=>[k,prefix+Buffer.from(d).toString('base64')]))

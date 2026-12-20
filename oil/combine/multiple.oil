@@ -1,0 +1,126 @@
+// Source lists can be passed separately or in a single array. Resolve each
+// publisher once, leaving out missing pointers just as a single subscription
+// with no upstream produces no events.
+export fn multiple(g:u64, name:u64, sources:u64) -> u64 needs {native} {
+    let inputs = invoke0(sources,"flat");
+    let upstreams = array();
+    let saved = mark();
+    for i in range(size(inputs)) {
+        reset(saved);
+        let pub = publisher(g,item(inputs,i));
+        if pub != 0 { append(upstreams,pub) }
+    };
+    let plan = state("operator");
+    put(plan,"upstreams",upstreams);
+    let mode = if is_text(name,"merge") { MERGE } else { if is_text(name,"zip") { ZIP } else { LATEST } };
+    operator_publisher(g,name,plan,mode)
+}
+fn pair(g:u64, op:bytes, a:u64, b:u64) -> u64 needs {native} {
+    let values = single(a);
+    append(values,b);
+    multiple(g,text(op),values)
+}
+
+export fn cancel_many(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    let slots = prop(link,"slots");
+    let saved = mark();
+    for i in range(size(slots)) {
+        reset(saved);
+        let slot = item(slots,i);
+        put_bool(slot,"cancelled",true);
+        stop(slot)
+    }
+}
+private fn end_many(g:u64, link:u64, c:u64) -> unit needs {native} {
+    cancel_many(g,link);
+    finish(prop(link,"down"),c)
+}
+
+fn subscribe_many(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let upstreams = prop(plan,"upstreams");
+    let n = size(upstreams);
+    if n == 0 { finish(down,finished()); inactive(g) } else {
+        let link = link_state(plan,down);
+        let slots = array();
+        let latest = number(plan,"mode") == LATEST;
+        let zip = number(plan,"mode") == ZIP;
+        put(link,"slots",slots);
+        put_number(link,"open",n);
+        put_number(link,"missing",n);
+        if latest { put(link,"latest",array()) };
+        let saved = mark();
+        for i in range(n) {
+            reset(saved);
+            if !active(link) { break };
+            let slot = object();
+            append(slots,slot);
+            if zip { put(slot,"queue",array()) };
+            if latest { put_number(slot,"index",i) };
+            start(item(upstreams,i),receiver(g,link,slot,true),slot)
+        };
+        callback(g,"cancel_many",link,0)
+    }
+}
+
+private fn ready(link:u64) -> bool needs {native} {
+    let missing = sat_sub(number(link,"missing"),1);
+    put_number(link,"missing",missing);
+    missing == 0
+}
+private fn latest_value(link:u64, slot:u64, v:u64) -> unit needs {native} {
+    let values = prop(link,"latest");
+    replace(values,number(slot,"index"),v);
+    let available = if flag(slot,"hasValue") { number(link,"missing") == 0 } else {
+        put_bool(slot,"hasValue",true);
+        ready(link)
+    };
+    if available { deliver(prop(link,"down"),copy_list(values)) }
+}
+
+// At most one new tuple is possible on each send. Update every slot and the
+// missing count before invoking downstream, which may synchronously re-enter.
+private fn zip_value(g:u64, link:u64, slot:u64, v:u64) -> unit needs {native} {
+    let queue = prop(slot,"queue");
+    append(queue,v);
+    if size(queue) == 1 && ready(link) {
+        let tuple = array();
+        let slots = prop(link,"slots");
+        let saved = mark();
+        for i in range(size(slots)) {
+            reset(saved);
+            let src = item(slots,i);
+            let q = prop(src,"queue");
+            append(tuple,invoke0(q,"shift"));
+            if size(q) == 0 {
+                put_number(link,"missing",sat_add(number(link,"missing"),1));
+                if flag(src,"finished") { put_bool(link,"exhausted",true) }
+            }
+        };
+        deliver(prop(link,"down"),tuple)
+    };
+    if active(link) && flag(link,"exhausted") { end_many(g,link,finished()) }
+}
+export fn many_value(g:u32, link:u32, slot:u32, v:u32) -> unit needs {native} {
+    if active(link) {
+        let mode = number(prop(link,"plan"),"mode");
+        if mode == MERGE { deliver(prop(link,"down"),v) } else {
+        if mode == LATEST { latest_value(link,slot,v) } else { zip_value(g,link,slot,v) }}
+    }
+}
+
+export fn many_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) {
+        if failed(c) { end_many(g,link,c) } else {
+            let mode = number(prop(link,"plan"),"mode");
+            if !flag(slot,"finished") {
+                put_bool(slot,"finished",true);
+                put_number(link,"open",sat_sub(number(link,"open"),1))
+            };
+            let done = if mode == ZIP { size(prop(slot,"queue")) == 0 } else {
+                (mode == LATEST && !flag(slot,"hasValue")) || number(link,"open") == 0
+            };
+            if done { end_many(g,link,finished()) }
+        }
+    }
+}

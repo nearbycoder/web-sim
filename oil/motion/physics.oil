@@ -1,0 +1,316 @@
+// Integrate up to 512 bodies, then solve in scene traversal order. Both
+// passes use the same first four fields, local x/y and velocity dx/dy.
+// Indices are local to one batch. Guest pointers never enter the heap.
+record Hit(nx:u64,ny:u64,depth:u64,x:u64,y:u64);
+const BODIES:u64 = 16;
+const BODY_SIZE:u64 = 25;
+const CONTACTS:u64 = BODIES+512*BODY_SIZE;
+const CIRCLE:u64 = 1;
+const EDGE:u64 = 2;
+const MOVABLE:u64 = 4;
+
+fn get(p:u64,i:u64) -> u64 needs { native } { cell(wrap_add(p,i)) }
+fn put(p:u64,i:u64,v:u64) -> unit needs { native } { let written = put_cell(wrap_add(p,i),v); }
+fn damp(c:u64,dt:u64) -> u64 { f64_max_bits(0,minus(ONE,times(c,dt))) }
+fn mass(v:u64) -> u64 { f64_max_bits(MIN_MASS,v) }
+fn body_count(v:u64) -> u64[0..=512] {
+    let n = i32_trunc_sat_f64_bits(v);
+    if n > 512 { 0 } else { n }
+}
+
+// Header: dt, gravity dx/dy, count. Each integration record continues
+// with rotation, angular velocity, force xy, torque, mass, linear and
+// angular damping and flags (movable, gravity, rotation).
+export fn integrate() -> unit needs { native } {
+    let dt = cell(0);
+    let count = body_count(cell(3));
+    for i in range(count) {
+        let p = BODIES+16*(i & 511);
+        let flags = i32_trunc_sat_f64_bits(cell(p+12));
+        if (flags & 1) == 0 {
+            save(p+6,0); save(p+7,0); save(p+8,0);
+            continue
+        };
+        let m = mass(cell(p+9));
+        let gravity = (flags & 2) != 0;
+        let forced = f64_ne_bits(cell(p+6),0) || f64_ne_bits(cell(p+7),0);
+        let linear = damp(cell(p+10),dt);
+        for axis in range(2) {
+            let q = p+axis;
+            let v = cell(q+2);
+            let falling = if gravity { plus(v,times(cell(1+axis),dt)) } else { v };
+            let speed = times(linear,if forced { plus(falling,times(ratio(cell(q+6),m),dt)) } else { falling });
+            save(q+2,speed);
+            save(q,plus(cell(q),times(speed,dt)));
+            if forced { save(q+6,0) }
+        };
+        if (flags & 4) != 0 {
+            let torque = cell(p+8);
+            let omega = if f64_eq_bits(torque,0) { cell(p+5) } else {
+                save(p+8,0);
+                plus(cell(p+5),times(ratio(torque,m),dt))
+            };
+            let speed = times(omega,damp(cell(p+11),dt));
+            save(p+5,speed);
+            save(p+4,plus(cell(p+4),times(speed,dt)))
+        }
+    }
+}
+
+// Collision record after x/y and dx/dy: mass, restitution, friction,
+// category, collision and contact masks, shape/flags, parent x/y, parent
+// scale xy, cos/sin, world scale xy, shape origin xy, dimensions xy,
+// cached world center xy. Recompute centers only for displaced bodies.
+fn body(i:u64) -> u64 { BODIES+BODY_SIZE*(i & 511) }
+fn shape(p:u64) -> u64 needs { native } { get(p,10) & 3 }
+fn movable(p:u64) -> bool needs { native } { (get(p,10) & MOVABLE) != 0 }
+fn coordinate(v:u64) -> u64 { if f64_abs_bits(v) == 0 || f64_ne_bits(v,v) { 0 } else { v } }
+fn center(p:u64) -> unit needs { native } {
+    let x = times(coordinate(cell(p)),get(p,13));
+    let y = times(coordinate(get(p,1)),get(p,14));
+    let c = get(p,15);
+    let s = get(p,16);
+    // Bits 3..12 encode the parent slot plus one. Once shape dimensions
+    // are scaled, slots 17/18 hold the origin before the center offset.
+    let link = (get(p,10)/8) & 1023;
+    let parent = body(sat_sub(link,1));
+    let ox = if link == 0 { get(p,11) } else { get(parent,17) };
+    let oy = if link == 0 { get(p,12) } else { get(parent,18) };
+    let wx = plus(ox,minus(times(x,c),times(y,s)));
+    let wy = plus(oy,plus(times(x,s),times(y,c)));
+    put(p,17,wx); put(p,18,wy);
+    put(p,23,plus(wx,get(p,19)));
+    put(p,24,plus(wy,get(p,20)))
+}
+fn moved(p:u64) -> unit needs { native } {
+    center(p);
+    // The high nine bits count descendants in depth-first order. Only
+    // translations change during collision resolution, never the axes.
+    let descendants = (get(p,10)/8192) & 511;
+    for k in range(descendants) { center(wrap_add(p,BODY_SIZE*(k+1))) }
+}
+fn prepare_body(p:u64) -> unit needs { native } {
+    for k in range(4) { put(p,k+7,i64_trunc_sat_f64_bits(get(p,k+7))) };
+    put(p,4,if movable(p) { ratio(ONE,mass(get(p,4))) } else { 0 });
+    let sx = get(p,17);
+    let sy = get(p,18);
+    let x = get(p,19);
+    let y = get(p,20);
+    let w = get(p,21);
+    let h = get(p,22);
+    if shape(p) == EDGE {
+        put(p,19,0); put(p,20,0);
+        center(p);
+        let wx = get(p,23);
+        let wy = get(p,24);
+        put(p,19,plus(wx,times(x,sx)));
+        put(p,20,plus(wy,times(y,sy)));
+        put(p,21,plus(wx,times(plus(x,w),sx)));
+        put(p,22,plus(wy,times(plus(y,h),sy)))
+    } else {
+        put(p,19,times(x,sx));
+        put(p,20,times(y,sy));
+        if shape(p) == CIRCLE {
+            let radius = times(w,f64_max_bits(f64_abs_bits(sx),f64_abs_bits(sy)));
+            put(p,21,radius); put(p,22,radius)
+        } else {
+            put(p,21,times(times(w,f64_abs_bits(sx)),HALF));
+            put(p,22,times(times(h,f64_abs_bits(sy)),HALF))
+        };
+        center(p)
+    }
+}
+fn masks(a:u64,b:u64,k:u64) -> bool needs { native } {
+    (get(a,7) & get(b,k)) != 0 || (get(b,7) & get(a,k)) != 0
+}
+fn contain(loop_body:u64,p:u64) -> unit needs { native } {
+    if movable(p) && shape(p) != EDGE && masks(loop_body,p,8) {
+        let bounce = f64_max_bits(get(loop_body,5),get(p,5));
+        for axis in range(2) {
+            let c = get(p,23+axis);
+            let r = get(p,21+axis);
+            let lo = get(loop_body,19+axis);
+            let hi = get(loop_body,21+axis);
+            let v = get(p,2+axis);
+            if f64_lt_bits(minus(c,r),lo) {
+                put(p,axis,plus(get(p,axis),minus(lo,minus(c,r))));
+                if f64_lt_bits(v,0) { put(p,2+axis,times(neg(v),bounce)) }
+            } else { if f64_gt_bits(plus(c,r),hi) {
+                put(p,axis,minus(get(p,axis),minus(plus(c,r),hi)));
+                if f64_gt_bits(v,0) { put(p,2+axis,times(neg(v),bounce)) }
+            }}
+        };
+        moved(p)
+    }
+}
+
+fn miss() -> Hit { Hit(0,0,0,0,0) }
+fn direction(x:u64) -> u64 { if f64_ge_bits(x,0) { ONE } else { neg(ONE) } }
+fn circle_hit(a:u64,b:u64,dx:u64,dy:u64) -> Hit needs { native } {
+    let distance2 = plus(square(dx),square(dy));
+    let r = get(a,21);
+    let radii = plus(r,get(b,21));
+    if f64_ge_bits(distance2,square(radii)) { miss() } else {
+        let d = f64_sqrt_bits(distance2);
+        let nx = if f64_gt_bits(d,EPSILON) { ratio(dx,d) } else { ONE };
+        let ny = if f64_gt_bits(d,EPSILON) { ratio(dy,d) } else { 0 };
+        Hit(nx,ny,minus(radii,d),plus(get(a,23),times(nx,r)),plus(get(a,24),times(ny,r)))
+    }
+}
+fn box_hit(a:u64,b:u64,dx:u64,dy:u64) -> Hit needs { native } {
+    let ox = minus(plus(get(a,21),get(b,21)),f64_abs_bits(dx));
+    let oy = minus(plus(get(a,22),get(b,22)),f64_abs_bits(dy));
+    if f64_le_bits(ox,0) || f64_le_bits(oy,0) { miss() } else {
+        if f64_lt_bits(ox,oy) {
+            let nx = direction(dx);
+            Hit(nx,0,ox,plus(get(a,23),times(nx,get(a,21))),times(plus(get(a,24),get(b,24)),HALF))
+        } else {
+            let ny = direction(dy);
+            Hit(0,ny,oy,times(plus(get(a,23),get(b,23)),HALF),plus(get(a,24),times(ny,get(a,22))))
+        }
+    }
+}
+fn mixed_hit(c:u64,r:u64) -> Hit needs { native } {
+    let x = get(c,23);
+    let y = get(c,24);
+    let radius = get(c,21);
+    let left = minus(get(r,23),get(r,21));
+    let right = plus(get(r,23),get(r,21));
+    let bottom = minus(get(r,24),get(r,22));
+    let top = plus(get(r,24),get(r,22));
+    let px = limit(x,left,right);
+    let py = limit(y,bottom,top);
+    let dx = minus(px,x);
+    let dy = minus(py,y);
+    let distance2 = plus(square(dx),square(dy));
+    if f64_ge_bits(distance2,square(radius)) { miss() } else {
+        let d = f64_sqrt_bits(distance2);
+        if f64_gt_bits(d,EPSILON) { Hit(ratio(dx,d),ratio(dy,d),minus(radius,d),px,py) } else {
+            // Inside a box, nearest face wins with left/right/bottom/top tie order.
+            let l = plus(minus(x,left),radius);
+            let h = plus(minus(right,x),radius);
+            let b = plus(minus(y,bottom),radius);
+            let t = plus(minus(top,y),radius);
+            let depth = f64_min_bits(f64_min_bits(l,h),f64_min_bits(b,t));
+            if f64_eq_bits(depth,l) { Hit(ONE,0,l,px,py) } else {
+            if f64_eq_bits(depth,h) { Hit(neg(ONE),0,h,px,py) } else {
+            if f64_eq_bits(depth,b) { Hit(0,ONE,b,px,py) } else { Hit(0,neg(ONE),t,px,py) }}}
+        }
+    }
+}
+fn overlap(a:u64,b:u64) -> Hit needs { native } {
+    let dx = minus(get(b,23),get(a,23));
+    let dy = minus(get(b,24),get(a,24));
+    if shape(a) == shape(b) {
+        if shape(a) == CIRCLE { circle_hit(a,b,dx,dy) } else { box_hit(a,b,dx,dy) }
+    } else {
+        if shape(a) == CIRCLE { mixed_hit(a,b) } else {
+            let h = mixed_hit(b,a);
+            Hit(neg(h.nx),neg(h.ny),h.depth,h.x,h.y)
+        }
+    }
+}
+
+fn separate(p:u64,nx:u64,ny:u64,depth:u64,sum:u64) -> unit needs { native } {
+    if movable(p) {
+        let distance = times(depth,ratio(get(p,4),sum));
+        put(p,0,plus(cell(p),times(nx,distance)));
+        put(p,1,plus(get(p,1),times(ny,distance)));
+        moved(p)
+    }
+}
+fn impulse(p:u64,j:u64,x:u64,y:u64) -> unit needs { native } {
+    if movable(p) {
+        let speed = times(j,get(p,4));
+        put(p,2,plus(get(p,2),times(speed,x)));
+        put(p,3,plus(get(p,3),times(speed,y)))
+    }
+}
+fn resolve(a:u64,b:u64,h:Hit) -> u64 needs { native } {
+    let sum = plus(get(a,4),get(b,4));
+    if !f64_gt_bits(sum,0) { 0 } else {
+        separate(a,neg(h.nx),neg(h.ny),h.depth,sum);
+        separate(b,h.nx,h.ny,h.depth,sum);
+        let vx = minus(get(b,2),get(a,2));
+        let vy = minus(get(b,3),get(a,3));
+        let vn = plus(times(vx,h.nx),times(vy,h.ny));
+        if !f64_lt_bits(vn,0) { 0 } else {
+            let restitution = f64_max_bits(get(a,5),get(b,5));
+            let j = ratio(times(neg(plus(ONE,restitution)),vn),sum);
+            impulse(a,neg(j),h.nx,h.ny);
+            impulse(b,j,h.nx,h.ny);
+            // Friction is limited by the normal impulse.
+            let vt = plus(times(vx,neg(h.ny)),times(vy,h.nx));
+            let mu = f64_sqrt_bits(f64_max_bits(0,times(get(a,6),get(b,6))));
+            let bound = times(j,mu);
+            let friction = limit(ratio(neg(vt),sum),neg(bound),bound);
+            impulse(a,neg(friction),neg(h.ny),h.nx);
+            impulse(b,friction,neg(h.ny),h.nx);
+            f64_abs_bits(j)
+        }
+    }
+}
+fn test_pair(i:u64,j:u64,a:u64,b:u64) -> unit needs { native } {
+    let notify = masks(a,b,9);
+    let collide = (movable(a) || movable(b)) && masks(a,b,8);
+    if notify || collide {
+        let h = overlap(a,b);
+        if f64_ne_bits(h.nx,0) || f64_ne_bits(h.ny,0) {
+            let magnitude = if collide { resolve(a,b,h) } else { 0 };
+            if notify {
+                let n = cell(5) & 511;
+                let p = CONTACTS+6*n;
+                save(p,value(512*(i & 511)+(j & 511)));
+                save(p+1,h.x); save(p+2,h.y);
+                save(p+3,h.nx); save(p+4,h.ny);
+                save(p+5,magnitude);
+                save(5,n+1)
+            }
+        }
+    }
+}
+
+// Mode 0 processes a whole scene. Modes 1 (loop) and 2 (pairs) stream
+// one row at a time for larger scenes. If the contact buffer fills,
+// resume at the exact next pair, without integrating or bouncing again.
+export fn contacts(resume:bool) -> bool needs { native } {
+    let count = body_count(cell(0));
+    let mode = cell(1);
+    let rows = if mode == 0 { count } else { 1 };
+    if !resume {
+        for i in range(count) { prepare_body(body(i)) };
+        if mode != TWO {
+            for i in range(rows) {
+                let a = body(i);
+                if shape(a) == EDGE {
+                    for j in range(count) { contain(a,body(j)) }
+                }
+            }
+        };
+        save(3,0);
+        save(4,1)
+    };
+    save(5,0);
+    if mode != ONE {
+        let start = cell(3);
+        for row in range(sat_sub(rows,start)) {
+            let i = wrap_add(start,row);
+            let a = body(i);
+            if shape(a) == EDGE { continue };
+            let first = if row == 0 { cell(4) } else { wrap_add(i,1) };
+            for col in range(sat_sub(count,first)) {
+                let j = wrap_add(first,col);
+                let b = body(j);
+                if shape(b) == EDGE { continue };
+                test_pair(i,j,a,b);
+                if cell(5) == 512 {
+                    save(3,i); save(4,wrap_add(j,1));
+                    break
+                }
+            };
+            if cell(5) == 512 { break }
+        }
+    };
+    save(2,value(cell(5)));
+    cell(5) == 512
+}

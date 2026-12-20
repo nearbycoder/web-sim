@@ -1,0 +1,160 @@
+// The public predicate object still exposes an AST. Use operand and operator
+// stacks here so deep parentheses and long AND/OR chains do not consume the
+// JS or Wasm call stack. Only successfully parsed formats enter the cache.
+const TOKEN_POS:u64 = 4;
+extern fn predicate_cache() -> u64 needs {native};
+
+private fn peek(tokens:u64) -> u64 needs {native} { item(tokens,cell(TOKEN_POS)) }
+private fn kind(tokens:u64) -> u64 needs {native} { prop(peek(tokens),"type") }
+private fn consume(tokens:u64) -> u64 needs {native} {
+    let t = peek(tokens);
+    write_cell(TOKEN_POS,sat_add(cell(TOKEN_POS),1));
+    t
+}
+private fn accept(tokens:u64, name:bytes) -> bool needs {native} {
+    if is_text(kind(tokens),name) { let t = consume(tokens); true } else { false }
+}
+private fn value_node(t:u64, name:u64, fmt:u64) -> u64 needs {native} {
+    if is_text(name,"LITERAL") || is_text(name,"KEYPATH") || is_text(name,"PLACEHOLDER") {
+        put(t,"type",lower(name));
+        t
+    } else {
+    if is_text(name,"LBRACE") || is_text(name,"LBRACK") {
+        let node = token("collection");
+        put(node,"items",array());
+        node
+    } else {
+        if t == 0 { predicate_error(fmt,"Expected value") }
+        else { raise_error(format("Unexpected token '%1' in NSPredicate: %2",name,fmt,0)) };
+        0
+    }}
+}
+private fn parse_value(tokens:u64, fmt:u64) -> u64 needs {native} {
+    let head = consume(tokens);
+    let name = prop(head,"type");
+    let value = value_node(head,name,fmt);
+    if is_text(name,"LBRACE") || is_text(name,"LBRACK") {
+        let lists = single(prop(value,"items"));
+        let closers = single(text(if is_text(name,"LBRACE") { "RBRACE" } else { "RBRACK" }));
+        let saved = mark();
+        while size(lists) != 0 {
+            reset(saved);
+            if same(kind(tokens),top(closers)) {
+                let end = consume(tokens);
+                let close = pop(closers);
+                let items = pop(lists);
+            } else {
+                let t = consume(tokens);
+                let next = prop(t,"type");
+                let child = value_node(t,next,fmt);
+                append(top(lists),child);
+                if is_text(next,"LBRACE") || is_text(next,"LBRACK") {
+                    append(closers,text(if is_text(next,"LBRACE") { "RBRACE" } else { "RBRACK" }));
+                    append(lists,prop(child,"items"));
+                    continue
+                }
+            };
+            if size(lists) != 0 && !accept(tokens,"COMMA") && !same(kind(tokens),top(closers)) {
+                predicate_error(fmt,"Unterminated collection literal")
+            }
+        };
+        reset(saved)
+    };
+    value
+}
+private fn primary(tokens:u64, fmt:u64) -> u64 needs {native} {
+    let t = peek(tokens);
+    if t == 0 { raise_error(format("Unexpected end of NSPredicate: %1",fmt,0,0)) };
+    if accept(tokens,"CONST_BOOL") {
+        put(t,"type",text("const"));
+        t
+    } else {
+        let quantifier = if accept(tokens,"QUANTIFIER") { prop(t,"quantifier") } else { null_ref() };
+        let left = parse_value(tokens,fmt);
+        let op = peek(tokens);
+        if accept(tokens,"OP") {
+            let node = token("compare");
+            put(node,"op",prop(op,"op"));
+            put(node,"flags",prop(op,"flags"));
+            put(node,"lhs",left);
+            put(node,"rhs",parse_value(tokens,fmt));
+            put(node,"quantifier",quantifier);
+            node
+        } else {
+            if truth(quantifier) {
+                raise_error(format("Expected comparison operator after %1 in NSPredicate: %2",quantifier,fmt,0))
+            };
+            let node = token("truthy");
+            put(node,"expr",left);
+            node
+        }
+    }
+}
+private fn reduce_op(values:u64, ops:u64) -> unit needs {native} {
+    let op = pop(ops);
+    let rhs = pop(values);
+    let node = object();
+    put(node,"type",lower(op));
+    if is_text(op,"NOT") { put(node,"expr",rhs) } else {
+        put(node,"left",pop(values));
+        put(node,"right",rhs)
+    };
+    append(values,node)
+}
+private fn trailing(fmt:u64, name:u64) -> unit needs {native} {
+    raise_error(format("Unexpected trailing token '%1' in NSPredicate: %2",name,fmt,0))
+}
+private fn reduce_before(values:u64, ops:u64, incoming:u64) -> unit needs {native} {
+    let saved = mark();
+    while size(ops) != 0 {
+        reset(saved);
+        let prev = top(ops);
+        if is_text(prev,"LPAREN") || (is_text(prev,"OR") && is_text(incoming,"AND")) { break };
+        reduce_op(values,ops)
+    };
+    reset(saved)
+}
+private fn parse(fmt:u64) -> u64 needs {native} {
+    let tokens = tokenize(fmt);
+    let values = array();
+    let ops = array();
+    let saved = mark();
+    write_cell(TOKEN_POS,0);
+    while true {
+        reset(saved);
+        while is_text(kind(tokens),"LPAREN") || is_text(kind(tokens),"NOT") {
+            reset(saved);
+            append(ops,prop(consume(tokens),"type"))
+        };
+        append(values,primary(tokens,fmt));
+        while accept(tokens,"RPAREN") {
+            reset(saved);
+            reduce_before(values,ops,0);
+            if size(ops) == 0 { trailing(fmt,text("RPAREN")) };
+            let paren = pop(ops);
+        };
+        let incoming = kind(tokens);
+        reduce_before(values,ops,incoming);
+        if is_text(incoming,"AND") || is_text(incoming,"OR") {
+            append(ops,incoming);
+            let op = consume(tokens);
+            continue
+        };
+        if size(ops) != 0 { predicate_error(fmt,"Missing ')'") };
+        if incoming != 0 { trailing(fmt,incoming) };
+        break
+    };
+    reset(saved);
+    top(values)
+}
+fn parsed(format_ref:u64) -> u64 needs {native} {
+    let fmt = stringify(format_ref);
+    let cache = predicate_cache();
+    let found = map_get(cache,fmt);
+    if found != 0 { found } else {
+        let ast = parse(fmt);
+        if map_size(cache) >= 256 { map_clear(cache) };
+        map_set(cache,fmt,ast);
+        ast
+    }
+}

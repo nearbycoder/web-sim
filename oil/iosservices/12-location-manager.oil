@@ -1,0 +1,256 @@
+const NOT_DETERMINED:u64 = 0;
+const RESTRICTED:u64 = 1;
+const DENIED:u64 = 2;
+const ALWAYS:u64 = 3;
+const WHEN_IN_USE:u64 = 4;
+const UNCONFIGURED:u64 = 5;
+
+extern fn permission(key:bytes) -> unit needs {native};
+
+private fn permission_value() -> u64 needs {native} { prop(option("permissions"),"location") }
+private fn configured_status() -> u64 needs {native} {
+    let value = permission_value();
+    if value == 0 { UNCONFIGURED } else {
+    if is_integer(value) && as_number(value) <= WHEN_IN_USE { as_number(value) } else {
+        let s = lower(trim(stringify(value)));
+        if is_text(s,"granted") || is_text(s,"wheninuse") || is_text(s,"authorizedwheninuse") { WHEN_IN_USE } else {
+        if is_text(s,"always") || is_text(s,"authorizedalways") { ALWAYS } else {
+        if is_text(s,"denied") { DENIED } else { if is_text(s,"restricted") { RESTRICTED } else {
+        if is_text(s,"notdetermined") || is_text(s,"ask") { NOT_DETERMINED } else { UNCONFIGURED }}}}}
+    }}
+}
+private fn location_state() -> u64 needs {native} {
+    let g = guest();
+    let previous = prop(g,"_locationState");
+    if previous != 0 { previous } else {
+        let state = object();
+        let input = or_else(option("location"),prop(location_presets_ref(),"cupertino"));
+        let status = configured_status();
+        put(state,"current",normalize_location(input));
+        put(state,"heading",new_heading());
+        put(state,"managers",new_set(0));
+        put_number(state,"authStatus",if status == UNCONFIGURED { NOT_DETERMINED } else { status });
+        put_null(state,"requestedStatus");
+        put(state,"accuracyAuthorization",or_else(option("locationAccuracyAuthorization"),integer(0)));
+        put(g,"_locationState",state);
+        state
+    }
+}
+private fn denied(status:u64) -> bool { status == DENIED || status == RESTRICTED }
+private fn authorization(state:u64) -> u64 needs {native} {
+    let configured = configured_status();
+    let requested = prop(state,"requestedStatus");
+    if denied(configured) { configured } else {
+    if requested != 0 && (!denied(as_number(requested)) || configured == UNCONFIGURED) { as_number(requested) } else {
+    if configured != UNCONFIGURED { configured } else { number(state,"authStatus") }}}
+}
+private fn unavailable(status:u64) -> bool needs {native} {
+    denied(status) || !enabled("locationServicesEnabled")
+}
+private fn can_deliver(status:u64) -> bool needs {native} {
+    !unavailable(status) && (status != NOT_DETERMINED || configured_status() == UNCONFIGURED)
+}
+
+private fn remove_manager(obj:u64) -> unit needs {native} {
+    let manager = value_of(obj);
+    let state = prop(guest(),"_locationState");
+    if is_object(manager) && state != 0 {
+        set_delete(prop(state,"managers"),manager);
+        drop_key(guest_record(obj),text("locationUpdates"));
+        drop_key(guest_record(obj),text("headingUpdate"));
+        put_number(manager,"delegate",0)
+    }
+}
+private fn init_manager(obj:u64,state:u64) -> u64 needs {native} {
+    remove_manager(obj);
+    let mgr = object();
+    put_number(mgr,"obj",obj);
+    put_number(mgr,"delegate",0);
+    put(mgr,"desiredAccuracy",signed_ref(-1));
+    put(mgr,"distanceFilter",signed_ref(-1));
+    put_number(mgr,"headingFilter",1);
+    put_bool(mgr,"allowsBackgroundLocationUpdates",false);
+    put_bool(mgr,"pausesLocationUpdatesAutomatically",true);
+    put_bool(mgr,"updatingLocation",false);
+    put_bool(mgr,"updatingHeading",false);
+    put_null(mgr,"lastDelivered");
+    assign(obj,mgr);
+    set_add(prop(state,"managers"),mgr);
+    mgr
+}
+private fn manager(obj:u64,state:u64) -> u64 needs {native} {
+    let mgr = value_of(obj);
+    if is_object(mgr) && number(mgr,"obj") == obj { mgr } else { init_manager(obj,state) }
+}
+
+// Keep registration tokens on the guest record, outside the location data.
+// A stop/start pair must not revive an old fix, even with the same delegate.
+private fn manager_record(mgr:u64) -> u64 needs {native} {
+    guest_record(number(mgr,"obj"))
+}
+private fn location_job(mgr:u64,continuous:bool) -> u64 needs {native} {
+    let job = object();
+    put(job,"manager",mgr);
+    if continuous { put(job,"session",prop(manager_record(mgr),"locationUpdates")) };
+    job
+}
+private fn current_job(job:u64,mgr:u64) -> bool needs {native} {
+    let session = prop(job,"session");
+    session == 0 || same(session,prop(manager_record(mgr),"locationUpdates"))
+}
+private fn queue_fix(mgr:u64,loc:u64,continuous:bool) -> unit needs {native} {
+    if number(mgr,"delegate") != 0 {
+        let job = location_job(mgr,continuous);
+        put(job,"fix",copy(loc));
+        put(mgr,"lastDelivered",coordinates(prop(loc,"latitude"),prop(loc,"longitude")));
+        enqueue("deliver_fix",job)
+    }
+}
+export fn deliver_fix(job:u64) -> unit needs {native} {
+    let mgr = prop(job,"manager");
+    let delegate = number(mgr,"delegate");
+    if delegate != 0 && current_job(job,mgr) && can_deliver(authorization(location_state())) {
+        let locations = one_item(integer(new_location(prop(job,"fix"))));
+        notify_two(delegate,"locationManager:didUpdateLocations:",number(mgr,"obj"),new_obj("NSArray",locations))
+    }
+}
+export fn deliver_heading(job:u64) -> unit needs {native} {
+    let mgr = prop(job,"manager");
+    let delegate = number(mgr,"delegate");
+    let record = manager_record(mgr);
+    if same(prop(record,"headingUpdate"),job) {
+        drop_key(record,text("headingUpdate"));
+        let heading = new_obj("CLHeading",copy(prop(location_state(),"heading")));
+        notify_two(delegate,"locationManager:didUpdateHeading:",number(mgr,"obj"),heading)
+    }
+}
+export fn deliver_location_error(job:u64) -> unit needs {native} {
+    let mgr = prop(job,"manager");
+    let delegate = number(mgr,"delegate");
+    if delegate != 0 && current_job(job,mgr) {
+        let error = error_object("kCLErrorDomain",1,"Location services denied.");
+        notify_two(delegate,"locationManager:didFailWithError:",number(mgr,"obj"),error)
+    }
+}
+export fn deliver_authorization(job:u64) -> unit needs {native} {
+    let mgr = prop(job,"manager");
+    let obj = number(mgr,"obj");
+    notify_one(number(mgr,"delegate"),"locationManagerDidChangeAuthorization:",obj);
+    notify_two(number(mgr,"delegate"),"locationManager:didChangeAuthorizationStatus:",obj,number(job,"status"))
+}
+
+private fn request_authorization(state:u64,mgr:u64,target:u64) -> bool needs {native} {
+    let configured = configured_status();
+    if is_text(permission_value(),"ask") && is_function(option("permission")) {
+        permission("location")
+    } else {
+        let status = if denied(configured) { configured } else { target };
+        put_number(state,"authStatus",status);
+        put_number(state,"requestedStatus",status);
+        if !denied(status) {
+            let event = object();
+            put_number(event,"status",status);
+            info("location.authorization",event)
+        };
+        if number(mgr,"delegate") != 0 {
+            let job = object();
+            put(job,"manager",mgr);
+            put_number(job,"status",status);
+            enqueue("deliver_authorization",job)
+        };
+        if flag(mgr,"updatingLocation") && !unavailable(status) { queue_fix(mgr,prop(state,"current"),true) }
+    };
+    true
+}
+private fn update_location(state:u64,mgr:u64,continuous:bool) -> bool needs {native} {
+    if continuous {
+        put_bool(mgr,"updatingLocation",true);
+        put(manager_record(mgr),"locationUpdates",object())
+    };
+    let status = authorization(state);
+    if unavailable(status) {
+        if flag(mgr,"delegate") { enqueue("deliver_location_error",location_job(mgr,continuous)) }
+    } else {
+        if can_deliver(status) && (!continuous || status != NOT_DETERMINED) {
+            queue_fix(mgr,prop(state,"current"),continuous)
+        }
+    };
+    true
+}
+private fn moved_far_enough(mgr:u64,loc:u64) -> bool needs {native} {
+    let filter = float_bits(prop(mgr,"distanceFilter"));
+    let last = prop(mgr,"lastDelivered");
+    last == 0 || !f64_gt_bits(filter,0) || !f64_lt_bits(float_bits(location_distance(last,loc)),filter)
+}
+export fn set_location(input:u64) -> u64 needs {native} {
+    let state = location_state();
+    let next = normalize_location(input);
+    put(state,"current",next);
+    info("location.update",coordinates(prop(next,"latitude"),prop(next,"longitude")));
+    if can_deliver(authorization(state)) {
+        let managers = set_values(prop(state,"managers"));
+        let saved = mark();
+        for i in range(size(managers)) {
+            let mgr = item(managers,i);
+            if flag(mgr,"updatingLocation") && moved_far_enough(mgr,next) { queue_fix(mgr,next,true) };
+            reset(saved)
+        }
+    };
+    next
+}
+
+private fn manager_properties(mgr:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"delegate") { ret(number(mgr,"delegate")) } else {
+    if equal(s,"setDelegate:") { set_reg(mgr,"delegate") } else {
+    if equal(s,"desiredAccuracy") || equal(s,"distanceFilter") || equal(s,"headingFilter") { ret_double(prop(mgr,s)) } else {
+    if equal(s,"setDesiredAccuracy:") { set_real(mgr,"desiredAccuracy") } else {
+    if equal(s,"setDistanceFilter:") { set_real(mgr,"distanceFilter") } else {
+    if equal(s,"setHeadingFilter:") { set_real(mgr,"headingFilter") } else {
+    if equal(s,"allowsBackgroundLocationUpdates") || equal(s,"pausesLocationUpdatesAutomatically") { ret_flag(flag(mgr,s)) } else {
+    if equal(s,"setAllowsBackgroundLocationUpdates:") { set_flag(mgr,"allowsBackgroundLocationUpdates") } else {
+    if equal(s,"setPausesLocationUpdatesAutomatically:") { set_flag(mgr,"pausesLocationUpdatesAutomatically") } else {
+        false
+    }}}}}}}}}
+}
+private fn manager_actions(mgr:u64,state:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"accuracyAuthorization") { ret(number(state,"accuracyAuthorization")) } else {
+    if equal(s,"requestWhenInUseAuthorization") { request_authorization(state,mgr,WHEN_IN_USE) } else {
+    if equal(s,"requestAlwaysAuthorization") { request_authorization(state,mgr,ALWAYS) } else {
+    if equal(s,"requestLocation") || equal(s,"startUpdatingLocation") { update_location(state,mgr,equal(s,"startUpdatingLocation")) } else {
+    if equal(s,"stopUpdatingLocation") {
+        put_bool(mgr,"updatingLocation",false);
+        drop_key(manager_record(mgr),text("locationUpdates"));
+        true
+    } else {
+    if equal(s,"location") {
+        ret(if can_deliver(authorization(state)) { new_location(prop(state,"current")) } else { 0 })
+    } else { if equal(s,"startUpdatingHeading") {
+        put_bool(mgr,"updatingHeading",true);
+        if flag(mgr,"delegate") {
+            let job = location_job(mgr,false);
+            put(manager_record(mgr),"headingUpdate",job);
+            enqueue("deliver_heading",job)
+        };
+        true
+    } else { if equal(s,"stopUpdatingHeading") {
+        put_bool(mgr,"updatingHeading",false);
+        drop_key(manager_record(mgr),text("headingUpdate"));
+        true
+    } else {
+    if equal(s,"heading") { ret_object("CLHeading",copy(prop(state,"heading"))) } else { false }}}}}}}}}
+}
+fn manager_message(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"locationServicesEnabled") { ret_flag(enabled("locationServicesEnabled")) } else {
+    if equal(s,"headingAvailable") || equal(s,"significantLocationChangeMonitoringAvailable") { ret(1) } else {
+    if equal(s,"dealloc") { remove_manager(obj); true } else {
+        let state = location_state();
+        if equal(s,"new") || equal(s,"init") {
+            let inst = if equal(s,"new") { make_object("CLLocationManager",0,obj) } else { obj };
+            let mgr = init_manager(inst,state);
+            ret(inst)
+        } else { if equal(s,"authorizationStatus") { ret(authorization(state)) } else {
+            let mgr = manager(obj,state);
+            manager_properties(mgr,s) || manager_actions(mgr,state,s)
+        }}
+    }}}
+}

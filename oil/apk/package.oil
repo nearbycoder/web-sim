@@ -10,6 +10,8 @@ const OUT_VALUES:u64 = 64;
 const PREV_TYPE_AT:u64 = 65;
 const PREV_TYPE_REF:u64 = 66;
 const XML_CACHE:u64 = 67;
+const SERVICE_DECLARATIONS:u64 = 68;
+const SERVICE_PERMISSIONS:u64 = 69;
 const XML_NODE_REFS:u64 = 4864;
 const MAX_ARCHIVE:u64 = 536870912;
 
@@ -52,8 +54,8 @@ extern fn u32_prop(obj:u64,key:bytes) -> u64 needs { native };
 extern fn as_int(value:u64) -> u64 needs { native };
 extern fn stage_bytes(buf:u64) -> u64 needs { native };
 extern fn stage_slice(buf:u64,start:u64,end:u64) -> u64 needs { native };
-extern fn extract_entry(bytes:u64,kind:u64,path:u64) -> u64 needs { native };
-extern fn inflate_slice(bytes:u64,start:u64,packed:u64,method:u64,raw_size:u64) -> u64 needs { native };
+extern fn extract_entry(bytes:u64,kind:u64) -> u64 needs { native };
+extern fn inflate_slice(bytes:u64,start:u64,packed:u64,method:u64,raw_size:u64,exact:bool) -> u64 needs { native };
 extern fn dir_get(archive:u64) -> u64 needs { native };
 extern fn dir_set(archive:u64,index:u64) -> unit needs { native };
 
@@ -71,7 +73,7 @@ private fn valid_package(name:u64) -> bool needs { native } {
     }
 }
 
-private fn class_name(bundle:u64,name:u64) -> u64 needs { native } {
+fn class_name(bundle:u64,name:u64) -> u64 needs { native } {
     let n = if name == 0 { 0 } else { size(name) };
     if n == 0 { text("") } else {
         let qualified = fold i in range(n) with full = false { full || code_unit(name,i) == 46 };
@@ -89,11 +91,13 @@ private fn begin_fields() -> u64 needs { native } {
     save(FIELDS,fields);
     save(PERMISSIONS,perms);
     save(WIDGET_PROVIDERS,widgets);
+    save(SERVICE_DECLARATIONS,array());
+    save(SERVICE_PERMISSIONS,array());
     fields
 }
 
-private fn load_table(bytes:u64,output:u64,key:u64) -> bool needs { native } {
-    let file = extract_entry(bytes,1,0);
+private fn load_table(bytes:u64,output:u64,key:u64) -> u64 needs { native } {
+    let file = extract_entry(bytes,1);
     if file != 0 {
         save(OUT_STRINGS,prop(output,"strings"));
         save(OUT_NAMES,prop(output,"resourceNames"));
@@ -104,7 +108,7 @@ private fn load_table(bytes:u64,output:u64,key:u64) -> bool needs { native } {
     put_number(config,"key",key);
     put_number(config,"mask",configuration_mask());
     put(output,"resourceConfiguration",config);
-    file != 0
+    file
 }
 
 private fn replace_map(launch:u64,next:u64,field:bytes) -> unit needs { native } {
@@ -125,13 +129,13 @@ private fn replace_map(launch:u64,next:u64,field:bytes) -> unit needs { native }
     }
 }
 
-private fn build_directory(bytes:u64) -> u64 needs { native } {
+fn build_directory(bytes:u64) -> u64 needs { native } {
     let total = size(bytes);
     let tail_len = stage_slice(bytes,sat_sub(total,65557),total);
     let start = directory_offset(tail_len,total);
     let entries = new_map();
     let dir_len = stage_slice(bytes,start,sat_add(start,directory_size()));
-    directory_entries(entries,dir_len);
+    directory_entries(entries,dir_len,false);
     let index = object();
     put_number(index,"start",start);
     put(index,"entries",entries);
@@ -142,18 +146,16 @@ export fn unpack_apk(bytes:u64) -> u64 needs { native } {
     if size(bytes) > MAX_ARCHIVE { invalid("This APK exceeds 512 MiB.") };
     let fields = begin_fields();
     reset_scan();
-    let xml = extract_entry(bytes,0,0);
+    let xml = extract_entry(bytes,0);
     if xml == 0 { invalid("No AndroidManifest.xml in this APK. Choose a standalone Android APK.") };
     let needs_table = manifest(stage_bytes(xml));
     metadata();
     let bundle = prop(fields,"bundle");
     if !valid_package(bundle) { invalid("Invalid Android application ID.") };
-    if needs_table {
-        let table = extract_entry(bytes,1,0);
-        if table != 0 {
-            save(READ_STRINGS,0);
-            resources(stage_bytes(table))
-        }
+    let table = if needs_table { extract_entry(bytes,1) } else { 0 };
+    if table != 0 && (cell(LABEL_REF) != 0 || cell(VERSION_REF) != 0) {
+        save(READ_STRINGS,0);
+        resources(stage_bytes(table))
     };
     let title = prop(fields,"title");
     let version = prop(fields,"version");
@@ -186,15 +188,14 @@ export fn unpack_apk(bytes:u64) -> u64 needs { native } {
     put(app,"source",text(""));
     put_bool(app,"landscapeOnly",number(fields,"landscape") != 0);
     put(app,"android",android);
-    let icon_path = prop(fields,"icon");
-    let icon = if truth(icon_path) { extract_entry(bytes,2,icon_path) } else { icon_path };
     let result = object();
     put(result,"app",app);
-    put(result,"icon",icon);
+    if table != 0 && has_launcher_icon() { put(result,"icon",optional_icon(bytes,table)) };
     result
 }
 
-export fn primary_dex(bytes:u64,launch:u64) -> u64 needs { native } {
+private fn dex_images(bytes:u64,launch:u64) -> u64 needs { native } {
+    if size(bytes) > MAX_ARCHIVE { invalid("This APK exceeds 512 MiB.") };
     if truth(launch) {
         let existing = prop(launch,"strings");
         let strings = if existing != 0 { existing } else {
@@ -206,12 +207,11 @@ export fn primary_dex(bytes:u64,launch:u64) -> u64 needs { native } {
         put(launch,"resourceNames",new_map());
         put(launch,"resourceValues",new_map())
     };
-    let dex = extract_entry(bytes,3,0);
-    if dex == 0 { invalid("The APK does not contain a primary classes.dex.") };
+    let images = extract_dex_files(bytes);
     if truth(launch) {
         let fields = begin_fields();
         reset_scan();
-        let xml = extract_entry(bytes,0,0);
+        let xml = extract_entry(bytes,0);
         if xml == 0 { invalid("No AndroidManifest.xml in this APK.") };
         let ignored = manifest(stage_bytes(xml));
         let bundle = prop(fields,"bundle");
@@ -225,16 +225,52 @@ export fn primary_dex(bytes:u64,launch:u64) -> u64 needs { native } {
             scope_release(mark)
         };
         put(launch,"widgetProviders",widgets);
+        put_bool(launch,"processLifecycle",cell(STARTUP_LIFECYCLE)==1);
+        put(launch,"services",cell(SERVICE_DECLARATIONS));
+        put(launch,"servicePermissions",cell(SERVICE_PERMISSIONS));
         put_number(launch,"applicationFlags",number(fields,"applicationFlags"));
         put(launch,"permissions",cell(PERMISSIONS));
         let internet = number(fields,"internet") == 1;
         let nsc = number(fields,"networkSecurityConfig") != 0;
         put_bool(launch,"internet",internet);
         put_bool(launch,"networkSecurityConfig",nsc);
-        put_bool(launch,"needsIssuers",internet && !nsc && size(dex) <= input_limit() && needs_issuers(stage_bytes(dex)));
-        let loaded = load_table(bytes,launch,configuration(u32_prop(launch,"density"),truth(prop(launch,"dark"))));
+        let table = load_table(bytes,launch,configuration(u32_prop(launch,"density"),truth(prop(launch,"dark"))));
+        save(LOCAL_RULES,0);
+        let standard = internet && nsc && table != 0 && cell(POLICY_ID) != 0 &&
+            cell(POLICY_VARIANTS) == 1 && optional_policy(bytes,xml,table,launch);
+        save(POLICY_ID,0);
+        put_bool(launch,"verifiedBaseConfig",standard);
+        put_number(launch,"localHttp",if standard { cell(LOCAL_RULES) } else { 0 });
+        let issuers = internet && (!nsc || standard) && (fold i in range(size(images)) with found = false {
+            let dex = item(images,i);
+            found || needs_issuers(dex)
+        });
+        put_bool(launch,"needsIssuers",issuers);
     };
-    dex
+    images
+}
+
+export fn primary_dex(bytes:u64,launch:u64) -> u64 needs { native } {
+    item(dex_images(bytes,launch),0)
+}
+
+// Match the eager reader's fixed tables in dex/02-reader.oil. A compact
+// image can still contain more IDs than fit there. The linker resolves
+// only referenced members and validates each file with its own limits.
+private fn eager_image(dex:u64) -> bool needs { native } {
+    let n = size(dex);
+    if n > 16777208 { false } else {
+    if n < 112 { true } else {
+        save(LIMIT,sat_add(BASE,stage_slice(dex,0,112)));
+        u32le(BASE+56) <= 65536 && u32le(BASE+64) <= 32768 &&
+            u32le(BASE+80) <= 32768 && u32le(BASE+96) <= 8192
+    }}
+}
+
+export fn dex_program(bytes:u64,launch:u64) -> u64 needs { native } {
+    let images = dex_images(bytes,launch);
+    let first = item(images,0);
+    if size(images) == 1 && eager_image(first) { first } else { images }
 }
 
 export fn refresh_resources(bytes:u64,launch:u64,density:u64,dark:bool) -> bool needs { native } {
@@ -250,7 +286,7 @@ export fn refresh_resources(bytes:u64,launch:u64,density:u64,dark:bool) -> bool 
             put(next,"strings",new_map());
             put(next,"resourceNames",new_map());
             put(next,"resourceValues",new_map());
-            if !load_table(bytes,next,key) { false } else {
+            if load_table(bytes,next,key) == 0 { false } else {
                 replace_map(launch,next,"strings");
                 replace_map(launch,next,"resourceNames");
                 replace_map(launch,next,"resourceValues");
@@ -277,7 +313,7 @@ private fn load_member(archive:u64,bytes:u64,path:u64,format:u64,xml:bool,font:b
         let crc = number(entry,"crc");
         let local_len = stage_slice(bytes,header,sat_add(sat_add(header,30),size(path)));
         let start = member_start(local_len,path,format,number(index,"start"),header,method,packed,file_size,crc);
-        let file = inflate_slice(bytes,start,packed,method,file_size);
+        let file = inflate_slice(bytes,start,packed,method,file_size,format == CLASS_FILE);
         let info = file_info(stage_bytes(file),format,crc,ttc);
         if info == 0 { 0 } else {
         if font {
@@ -288,6 +324,12 @@ private fn load_member(archive:u64,bytes:u64,path:u64,format:u64,xml:bool,font:b
             face
         } else {
         if !xml { file } else { decode_xml(size(file)) }}}
+    }
+}
+
+export fn read_class_resource(archive:u64,bytes:u64,path:u64) -> u64 needs { native } {
+    if bytes == 0 || size(bytes) > MAX_ARCHIVE || !class_path(path) { 0 } else {
+        load_member(archive,bytes,path,CLASS_FILE,false,false,0)
     }
 }
 

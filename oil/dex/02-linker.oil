@@ -1,0 +1,553 @@
+// Multidex linkage without rewriting the APK or its instructions. An
+// instruction's indexes belong to the file containing its code_item.
+// Intern type descriptors, prototypes, and (owner, type, name) triples
+// into bounded canonical ID spaces. Local indexes remain 16-bit, while
+// the union of the methods used by the task can exceed a single DEX.
+//
+// The linked path uses an 8 MiB prefix at IMAGE, followed by each
+// original file in numeric order, then the ordinary guarded heap. Cell
+// offsets below are relative to this prefix, never supplied by the guest.
+const LINK:u64 = IMAGE/8;
+const LINK_SEALED:u64 = LINK;
+const LINK_TYPE_COUNT:u64 = LINK+1;
+const LINK_NAMES_COUNT:u64 = LINK+2;
+const LINK_LAST_FILE:u64 = LINK+3;
+const LINK_SEARCH:u64 = LINK+4;
+const LINK_PROTO_SEARCH:u64 = LINK+5;
+const LINK_MEMBER_SEARCH:u64 = LINK+6;
+const LINK_CLASS_MEMBER:u64 = LINK+7;
+const LINK_PREVIOUS_ID:u64 = LINK+8;
+const LINK_PLAN:u64 = LINK+9;          // expected virtual length, incl. tables
+const LINK_FILE:u64 = LINK+64;          // 32 records of 4 cells
+const LINK_NAMES:u64 = LINK+1024;       // 131072 (hash/ID, descriptor/def)
+const LINK_LOCAL:u64 = LINK+263168;     // 131072 file-local type references
+const LINK_TYPES:u64 = LINK+394240;     // 32768 active descriptor IDs, packed
+const LINK_METHOD_LIMIT:u64 = 81920;
+const LINK_METHODS:u64 = LINK+410624;   // 81920 canonical method IDs
+const LINK_FIELDS:u64 = LINK+492544;    // 32768 canonical field IDs
+const LINK_PROTOS:u64 = LINK+525312;    // 65536 prototypes at 12 bytes each
+const LINK_MEMBERS:u64 = LINK+640000;   // 131072 packed 32-bit hash buckets
+const LINK_EXTRA_METHODS:u64 = LINK+705536; // 16384 more four-cell method records
+const LINK_SIGNATURES:u64 = LINK+771072; // 65536 prototype hash buckets
+const LINK_TEXT:u64 = LINK+836608;      // 131072 interned Java strings
+const LINK_CACHE:u64 = LINK+967680;     // 65536 address-to-ID entries
+
+// Validate the declared total before the host allocates the backing
+// buffer. A direct reserve_dex caller is limited to the unpaged capacity.
+export fn plan_dex(total:u64,files:u64) -> u64 needs { native } {
+    check(cell(LENGTH)==0 && cell(LINK_PLAN)==0,"DEX image already loaded",0);
+    check(files>0,"Invalid DEX class path",files);
+    check(files<=32,"Invalid or oversized DEX file count",files);
+    check(total<=134217728,"DEX class path exceeds 128 MiB",total);
+    save(LINK_PLAN,sat_add(LINK_BYTES,total));
+    if total>DIRECT_BYTES { RESIDENT_BYTES } else { total }
+}
+
+// Each allocation is checked before the host copies the next file. An
+// error or a second attempt to link cannot extend a running class path.
+export fn reserve_dex(size:u64) -> u64 needs { native } {
+    let count = cell(DEX_FILES);
+    check((cell(LENGTH) == 0 || count != 0) && cell(LINK_SEALED) == 0,"DEX image already loaded",0);
+    check(count < 32 && size >= 112 && (size & 3) == 0 && size <= 67108864,"Invalid or oversized DEX file",size);
+    let at = if count == 0 { LINK_BYTES } else { cell(LENGTH) };
+    let end = sat_add(at,size);
+    let limit = if cell(LINK_PLAN) != 0 { cell(LINK_PLAN) } else { LINK_BYTES+DIRECT_BYTES };
+    check(end <= limit,"DEX class path exceeds reserved size",size);
+    let file = LINK_FILE+(count & 31)*4;
+    save(file,at);
+    save(file+1,end);
+    save(LENGTH,end);
+    bump(DEX_FILES,1);
+    sat_add(IMAGE,at)
+}
+
+private fn find_dex_file(at:u64) -> u64 needs { native } {
+    check(at >= LINK_BYTES && at < cell(LENGTH),"Invalid DEX file offset",at);
+    // No more than 32 files. A cached hit covers sequential reads.
+    for i in range(cell(DEX_FILES)) {
+        let file = LINK_FILE+(i & 31)*4;
+        if at < cell(file+1) { save(LINK_LAST_FILE,file); break }
+    };
+    cell(LINK_LAST_FILE)
+}
+fn dex_file(at:u64) -> u64 needs { native } {
+    let last = cell(LINK_LAST_FILE);
+    if last != 0 && at >= cell(last) && at < get(last,1) { last } else { find_dex_file(at) }
+}
+private fn file_word(file:u64,offset:u64) -> u64[0..=4294967295] needs { native } {
+    dword(sat_add(cell(file),offset))
+}
+private fn dex_data(file:u64,offset:u64,count:u64,alignment:u64) -> u64 needs { native } {
+    let at = sat_add(cell(file),offset);
+    check(offset >= file_word(file,108) && (offset & sat_sub(alignment,1)) == 0 &&
+        sat_add(at,count) <= get(file,1),"Invalid DEX data offset",offset);
+    at
+}
+// The encoded offsets in class definitions and annotation directories
+// are relative to their own file. Preserve zero as the absent sentinel.
+fn referenced_data(pos:u64) -> u64 needs { native } {
+    let offset = dword(pos);
+    if offset == 0 || cell(DEX_FILES) == 0 { offset } else {
+        dex_data(dex_file(pos),offset,1,1)
+    }
+}
+private fn local_entry(file:u64,header:u64,index:u64,stride:u64) -> u64 needs { native } {
+    let base = cell(file);
+    let at = sat_add(base,header);
+    // A local pool's count and offset are consecutive 32-bit words. Read
+    // them together only when both loads would touch the same page. At a
+    // boundary keep both checked reads and their normal fault accounting.
+    if (at & 4095) <= 4088 && sat_add(at,8) <= cell(LENGTH) {
+        let pair = packed_word(image_address(at));
+        check(index < (pair & WORD),"Invalid file-local DEX index",index);
+        sat_add(base,sat_add(pair/4294967296,wrap_mul(index,stride)))
+    } else {
+        let n = file_word(file,header);
+        check(index < n,"Invalid file-local DEX index",index);
+        sat_add(cell(file),sat_add(file_word(file,sat_add(header,4)),wrap_mul(index,stride)))
+    }
+}
+private fn text_at(file:u64,index:u64) -> u64 needs { native } {
+    dex_data(file,dword(local_entry(file,56,index,4)),2,1)
+}
+private fn write_id(offset:u64,id:u64) -> unit needs { native } {
+    write_unit(sat_add(IMAGE,offset),0,id);
+    write_unit(sat_add(IMAGE,offset),1,id/65536)
+}
+private fn cache_slot(at:u64) -> u64 {
+    LINK_CACHE+((at ^ (at/8) ^ (at/65536)) & 65535)
+}
+
+// Temporarily decoded descriptors do not enter the Java heap. Restore
+// both the append cursor and free-list head on a duplicate string.
+private fn discard_text(previous:u64,head:u64) -> unit needs { native } {
+    save(NCHARS,previous);
+    save(NEW_STRINGS,sat_sub(cell(NEW_STRINGS),1));
+    if head != 0 {
+        save(string_index(sat_sub(head,1)),cell(FREE_STRINGS));
+        save(FREE_STRINGS,head)
+    } else {
+        save(NSTRINGS,sat_sub(cell(NSTRINGS),1));
+        save(string_index(cell(NSTRINGS)),0)
+    }
+}
+private fn read_link_text(at:u64) -> u64 needs { native } {
+    let cursor = cell(CURSOR);
+    let limit = cell(CURSOR_LIMIT);
+    let id = if cell(FREE_STRINGS) == 0 { cell(NSTRINGS) } else { sat_sub(cell(FREE_STRINGS),1) };
+    decode_text(at);
+    save(CURSOR,cursor);
+    save(CURSOR_LIMIT,limit);
+    sat_add(STRING,id)
+}
+private fn text_matches_offset(name:u64,at:u64) -> bool needs { native } {
+    let previous = cell(NCHARS);
+    let head = cell(FREE_STRINGS);
+    let equal = equals(name,read_link_text(at));
+    discard_text(previous,head);
+    equal
+}
+private fn intern_dex_text(at:u64) -> u64 needs { native } {
+    let cache = cache_slot(at);
+    let hit = cell(cache);
+    if hit/4294967296 == at { sat_add(STRING,sat_sub(hit & WORD,1)) } else {
+        let previous = cell(NCHARS);
+        let head = cell(FREE_STRINGS);
+        let ref = read_link_text(at);
+        let hash = hash_units(ref);
+        save(LINK_SEARCH,hash);
+        while true {
+            charge(1);
+            let slot = LINK_TEXT+(cell(LINK_SEARCH) & 131071);
+            let entry = cell(slot);
+            if entry == 0 {
+                save(slot,wrap_mul(hash,4294967296) | sat_add(sat_sub(ref,STRING),1));
+                break
+            };
+            if entry/4294967296 == hash && equals(ref,sat_add(STRING,sat_sub(entry & WORD,1))) {
+                discard_text(previous,head);
+                break
+            };
+            bump(LINK_SEARCH,1);
+            check(sat_sub(cell(LINK_SEARCH),hash) < 131072,"DEX literal table full",0)
+        };
+        let found = cell(LINK_TEXT+(cell(LINK_SEARCH) & 131071)) & WORD;
+        save(cache,wrap_mul(at,4294967296) | found);
+        sat_add(STRING,sat_sub(found,1))
+    }
+}
+fn referenced_text(position:u64,index:u64) -> u64 needs { native } {
+    if cell(DEX_FILES) == 0 { literal(index) } else {
+        intern_dex_text(text_at(dex_file(position),index))
+    }
+}
+
+private fn descriptor_bucket(name:u64,hash:u64) -> u64 needs { native } {
+    save(LINK_SEARCH,hash);
+    while true {
+        charge(1);
+        let slot = LINK_NAMES+(cell(LINK_SEARCH) & 131071)*2;
+        let pair = cell(slot+1);
+        if pair == 0 || cell(slot)/4294967296 == hash && text_matches_offset(name,pair & WORD) { break };
+        bump(LINK_SEARCH,1)
+    };
+    LINK_NAMES+(cell(LINK_SEARCH) & 131071)*2
+}
+private fn catalog_type(file:u64,id:u64) -> unit needs { native } {
+    let at = text_at(file,dword(local_entry(file,64,id,4)));
+    let previous = cell(NCHARS);
+    let name = read_link_text(at);
+    verify_descriptor(id,name);
+    let hash = hash_units(name);
+    let slot = descriptor_bucket(name,hash);
+    if get(slot,1) == 0 {
+        check(cell(LINK_NAMES_COUNT) < 98304,"Too many distinct DEX types",id);
+        bump(LINK_NAMES_COUNT,1);
+        save(slot,wrap_mul(hash,4294967296));
+        put(slot,1,at)
+    };
+    // Also retain the first UTF-16 unit for class-definition validation.
+    put(get(file,2),id,slot | wrap_mul(unit_at(address(name),0),4294967296));
+    discard_text(previous,0)
+}
+private fn type_record(file:u64,id:u64) -> u64 needs { native } {
+    if id >= file_word(file,64) { stop("Invalid DEX type index",id) };
+    get(get(file,2),id)
+}
+private fn activate_type(slot:u64) -> u64 needs { native } {
+    let item = cell(slot);
+    if (item & WORD) != 0 { sat_sub(item & WORD,1) } else {
+        let t = cell(HDR_TYPES);
+        check(t < 32768,"Active DEX type limit exceeded",t);
+        let pair = get(slot,1);
+        let label = intern_dex_text(pair & WORD);
+        write_id(sat_add(cell(HDR_TYPE_OFF),wrap_mul(t,4)),sat_sub(label,STRING));
+        bump(HDR_TYPES,1);
+        save(slot,item | sat_add(t,1));
+        let def = pair/4294967296;
+        if def != 0 {
+            save(class_slot(t),def | 4294967296);
+            bind_boot_class(t)
+        };
+        t
+    }
+}
+private fn local_type(file:u64,id:u64) -> u64 needs { native } {
+    activate_type(type_record(file,id) & WORD)
+}
+fn referenced_type(position:u64,id:u64) -> u64 needs { native } {
+    if cell(DEX_FILES) == 0 { id } else { local_type(dex_file(position),id) }
+}
+fn linked_type_named(name:u64) -> u64 needs { native } {
+    let slot = descriptor_bucket(name,hash_units(name));
+    if get(slot,1) == 0 { WORD } else { activate_type(slot) }
+}
+
+// DEX prototypes are local IDs too. Compare every parameter, including
+// the return type, before sharing a prototype across two source files.
+private fn same_prototype(p:u64,result:u64,list:u64) -> bool needs { native } {
+    let params = parameters(p);
+    let n = count_types(list);
+    charge(n);
+    return_type(p) == result && count_types(params) == n && (fold i in range(n) with same = true {
+        same && type_at(params,i) == type_at(list,i)
+    })
+}
+private fn link_prototype(file:u64,index:u64) -> u64 needs { native } {
+    let at = local_entry(file,72,index,12);
+    let cache = cache_slot(at);
+    let hit = cell(cache);
+    if hit/4294967296 == at { sat_sub(hit & WORD,1) } else {
+        let result = local_type(file,dword(sat_add(at,4)));
+        let list = referenced_data(sat_add(at,8));
+        let n = count_types(list);
+        charge(n);
+        let hash = fold i in range(n) with h = result {
+            wrap_add(wrap_mul(h,16777619),type_at(list,i)) & WORD
+        };
+        save(LINK_PROTO_SEARCH,hash);
+        while true {
+            charge(1);
+            let slot = LINK_SIGNATURES+(cell(LINK_PROTO_SEARCH) & 65535);
+            let prior = cell(slot);
+            if prior == 0 {
+                let p = cell(HDR_PROTOS);
+                check(p < 65535,"Active DEX prototype limit exceeded",p);
+                bump(HDR_PROTOS,1);
+                let dest = proto_at(p);
+                write_id(dest+4,result);
+                write_id(dest+8,list);
+                save(slot,wrap_mul(hash,4294967296) | sat_add(p,1));
+                break
+            };
+            if prior/4294967296 == hash && same_prototype(sat_sub(prior & WORD,1),result,list) { break };
+            bump(LINK_PROTO_SEARCH,1)
+        };
+        let found = cell(LINK_SIGNATURES+(cell(LINK_PROTO_SEARCH) & 65535)) & WORD;
+        save(cache,wrap_mul(at,4294967296) | found);
+        sat_sub(found,1)
+    }
+}
+// Each hash bucket stores a linker cell index, which fits in 32
+// bits. Buckets are filled once and never removed. Their disjoint method
+// and field ranges distinguish identical owner/name/type keys.
+private fn member_entry_at(bucket:u64) -> u64 needs { native } {
+    let pair = cell(LINK_MEMBERS+((bucket/2) & 65535));
+    if (bucket & 1) == 0 { pair & WORD } else { pair/4294967296 }
+}
+private fn resolve_linked_member(file:u64,at:u64,method:bool,cache:u64) -> u64 needs { native } {
+    let owner = local_type(file,half(at));
+    let other = half(sat_add(at,2));
+    let kind = if method { link_prototype(file,other) } else { local_type(file,other) };
+    let name = intern_dex_text(text_at(file,dword(sat_add(at,4))));
+    let key = owner | wrap_mul(kind,65536) | wrap_mul(sat_sub(name,STRING),4294967296);
+    let base = if method { LINK_METHODS } else { LINK_FIELDS };
+    let hash = wrap_mul(owner,2654435761) ^ wrap_mul(kind,16777619) ^ wrap_mul(name,65537) ^ bit(method);
+    save(LINK_MEMBER_SEARCH,hash);
+    while true {
+        charge(1);
+        let bucket = cell(LINK_MEMBER_SEARCH);
+        let entry = member_entry_at(bucket);
+        if entry == 0 {
+            let counter = if method { HDR_METHODS } else { HDR_FIELDS };
+            let next = cell(counter);
+            check(next < (if method { LINK_METHOD_LIMIT } else { 32768 }),"Active DEX member limit exceeded",next);
+            let slot = LINK_MEMBERS+((bucket/2) & 65535);
+            let index = sat_add(base,next);
+            save(slot,cell(slot) | (if (bucket & 1) == 0 { index } else { wrap_mul(index,4294967296) }));
+            put(base,next,key);
+            bump(counter,1);
+            break
+        };
+        if (entry < LINK_FIELDS) == method && cell(entry) == key { break };
+        bump(LINK_MEMBER_SEARCH,1)
+    };
+    let entry = member_entry_at(cell(LINK_MEMBER_SEARCH));
+    let found = sat_sub(entry,base);
+    save(cache,wrap_mul(at,4294967296) | sat_add(found,1));
+    found
+}
+private fn member_id(file:u64,id:u64,method:bool) -> u64 needs { native } {
+    let at = local_entry(file,if method { 88 } else { 80 },id,8);
+    let cache = cache_slot(at);
+    let hit = cell(cache);
+    if hit/4294967296 == at { sat_sub(hit & WORD,1) } else { resolve_linked_member(file,at,method,cache) }
+}
+fn referenced_member(position:u64,id:u64,method:bool) -> u64 needs { native } {
+    if cell(DEX_FILES) == 0 { id } else {
+        let active = member_id(dex_file(position),id,method);
+        let owner = if method { method_type(active) } else { half(field_at(active)) };
+        let loaded = definition(owner);
+        active
+    }
+}
+// Translate only operands that reference a local pool. Branch displacements,
+// registers, literals, and payload data retain their exact bytecode values.
+fn linked_operand(at:u64,op:u64,id:u64) -> u64 needs { native } {
+    if op >= 82 && op <= 120 { referenced_member(at,id,op >= 110) } else {
+    if op == 28 || op == 31 || op == 32 || op >= 34 && op <= 37 { referenced_type(at,id) }
+    else { id }}
+}
+
+private fn install_member(file:u64,owner:u64,local:u64,flags:u64,code:u64,method:bool) -> unit needs { native } {
+    let id = member_id(file,local,method);
+    if method {
+        let slot = method_slot(id);
+        let head = class_slot(owner)+1;
+        check(cell(slot+1) == 0,"Duplicate DEX method",local);
+        save(slot,code);
+        save(slot+1,sat_add(flags,1));
+        save(slot+2,cell(head));
+        save(head,sat_add(id,1))
+    } else {
+        let slot = field_slot(id);
+        let shared = (flags & 8) != 0;
+        check(cell(slot) == 0,"Duplicate DEX field",local);
+        save(slot,if shared { 2 } else { 1 });
+        if shared && object_type(half(field_at(id)+2)) {
+            let n = cell(STATIC_REF_COUNT);
+            if n < 8192 { put(STATIC_REFS,n,slot+1) };
+            bump(STATIC_REF_COUNT,1)
+        };
+        put(FIELD_LINK,id,get(CLASS_FIELDS,owner) | wrap_mul(flags,65536));
+        put(CLASS_FIELDS,owner,sat_add(id,1))
+    }
+}
+// Walk every declaration before allowing execution, including inactive
+// classes and fallback definitions shadowed by the simulated boot library.
+// The second pass populates the interpreter only when the class is used.
+private fn declaration_group(file:u64,owner:u64,active:u64,n:u64,method:bool,shared:bool) -> unit needs { native } {
+    let header = if method { 88 } else { 80 };
+    check(n <= file_word(file,header),"Invalid DEX declaration count",n);
+    charge(n);
+    save(LINK_CLASS_MEMBER,0);
+    for i in range(n) {
+        let delta = uleb();
+        check(i == 0 || delta != 0,"Repeated DEX declaration",i);
+        bump(LINK_CLASS_MEMBER,delta);
+        let id = cell(LINK_CLASS_MEMBER);
+        let flags = uleb();
+        let entry = local_entry(file,header,id,8);
+        check(half(entry) == owner,"Invalid DEX declaration owner",id);
+        let code = if method {
+            let off = uleb();
+            check((off == 0) == ((flags & 1280) != 0),"Invalid DEX method code",id);
+            if off == 0 { 0 } else {
+                let start = dex_data(file,off,16,4);
+                dex_data(file,off,16+dword(sat_add(start,12))*2,4)
+            }
+        } else {
+            check(((flags & 8) != 0) == shared,"Invalid static or instance DEX field",id);
+            0
+        };
+        if active != WORD { install_member(file,active,id,flags,code,method) } else {
+            // Preflight precedes all cache lookups. Tag each declared ID
+            // by file and kind so it cannot reappear in the other group.
+            // The upper word stays zero, never a valid source address.
+            let slot=LINK_CACHE+(id & 65535);
+            let tag=wrap_mul(file,4);
+            let prior=if (cell(slot) & 4294967292)==tag { cell(slot) } else { tag };
+            let flag=if method { 2 } else { 1 };
+            check((prior & flag)==0,"Repeated DEX declaration",id);
+            save(slot,prior | flag)
+        }
+    }
+}
+fn link_declarations(active:u64,def:u64) -> unit needs { native } {
+    let data = referenced_data(sat_add(def,24));
+    if data != 0 {
+        let saved = cell(CURSOR);
+        let limit = cell(CURSOR_LIMIT);
+        let file = dex_file(def);
+        let local = dword(def);
+        begin_cursor(data);
+        let statics = uleb();
+        let instances = uleb();
+        let direct = uleb();
+        let virtual = uleb();
+        declaration_group(file,local,active,statics,false,true);
+        declaration_group(file,local,active,instances,false,false);
+        declaration_group(file,local,active,direct,true,true);
+        declaration_group(file,local,active,virtual,true,false);
+        save(CURSOR,saved);
+        save(CURSOR_LIMIT,limit)
+    }
+}
+private fn check_local_list(file:u64,offset:u64) -> unit needs { native } {
+    if offset != 0 {
+        let at = dex_data(file,offset,4,4);
+        let count = dword(at);
+        check(count <= 256,"DEX type list exceeds the supported limit",count);
+        let valid = dex_data(file,offset,4+count*2,4);
+        charge(count);
+        for i in range(count) {
+            let t = type_record(file,half(sat_add(at,sat_add(4,wrap_mul(i,2)))));
+        }
+    }
+}
+private fn catalog_file(file:u64) -> unit needs { native } {
+    let base = cell(file);
+    validate_header(base,sat_sub(get(file,1),base),true);
+    let strings = file_word(file,56);
+    let types = file_word(file,64);
+    let protos = file_word(file,72);
+    let total = cell(LINK_TYPE_COUNT);
+    check(sat_add(total,types) <= 131072,"Too many DEX type references",types);
+    put(file,2,sat_add(LINK_LOCAL,total));
+    bump(LINK_TYPE_COUNT,types);
+    for i in range(strings) { verify_text(text_at(file,i)) };
+    for i in range(types) {
+        let id=dword(local_entry(file,64,i,4));
+        check(i==0 || id>cell(LINK_PREVIOUS_ID),"Unsorted or duplicate DEX type ID",i);
+        save(LINK_PREVIOUS_ID,id);
+        catalog_type(file,i)
+    };
+    for i in range(protos) {
+        let at = local_entry(file,72,i,12);
+        check(dword(at) < strings && dword(sat_add(at,4)) < types,"Invalid DEX prototype",i);
+        check_local_list(file,dword(sat_add(at,8)))
+    };
+    for h in range(2) {
+        let header = 80+(h & 1)*8;
+        let bound = if h == 0 { types } else { protos };
+        for i in range(file_word(file,header)) {
+            let at = local_entry(file,header,i,8);
+            let owner=half(at);
+            let kind=half(sat_add(at,2));
+            let name=dword(sat_add(at,4));
+            check(owner < types && kind < bound && name < strings,"Invalid DEX member reference",i);
+            // Both field_ids and method_ids sort by class, then name,
+            // then their respective type or prototype.
+            let key=wrap_mul(owner,281474976710656) | wrap_mul(name,65536) | kind;
+            check(i==0 || key>cell(LINK_PREVIOUS_ID),"Unsorted or duplicate DEX member ID",i);
+            save(LINK_PREVIOUS_ID,key)
+        }
+    };
+    for i in range(file_word(file,96)) {
+        let def = local_entry(file,96,i,32);
+        let t = dword(def);
+        let record = type_record(file,t);
+        let slot = (record & WORD)+1;
+        let original = cell(slot);
+        check(record/4294967296 == 76,"Invalid DEX class definition",t);
+        check(original <= WORD,"Duplicate class in DEX class path",t);
+        save(slot,original | wrap_mul(def,4294967296));
+        let parent = dword(sat_add(def,8));
+        check(parent == WORD || parent < types && parent != t,"Invalid DEX superclass",parent);
+        check_local_list(file,dword(sat_add(def,12)));
+        let annotations = referenced_data(sat_add(def,20));
+        let values = referenced_data(sat_add(def,28));
+        link_declarations(WORD,def)
+    }
+}
+export fn link_dex(launcher:bytes) -> unit needs { native } {
+    check(cell(DEX_FILES) != 0 && cell(LINK_SEALED) == 0,"Invalid DEX class path",0);
+    check(cell(LINK_PLAN)==0 || cell(LINK_PLAN)==cell(LENGTH),"Incomplete DEX class path",0);
+    save(LINK_SEALED,1);
+    size_heap(physical_image_size());
+    save(WORK,125829120);
+    save(NCHARS,CHARS);
+    save(HDR_TYPE_OFF,(LINK_TYPES-LINK)*8);
+    save(HDR_METHOD_OFF,(LINK_METHODS-LINK)*8);
+    save(HDR_FIELD_OFF,(LINK_FIELDS-LINK)*8);
+    save(HDR_PROTO_OFF,(LINK_PROTOS-LINK)*8);
+    for i in range(cell(DEX_FILES)) { catalog_file(LINK_FILE+(i & 31)*4) };
+    save(LITERAL_END,CHARS);
+    save(PREVIOUS_CHARS,CHARS);
+    save(WORK,8000000);
+    let t = linked_type_named(manifest_text(launcher));
+    check(t != WORD && definition(t) != 0,"Launcher activity is missing from the DEX class path",0);
+    save(LAUNCHER,t)
+}
+
+// Optional SDK reflection may ask about methods not yet called. Scan the
+// original sorted method-ID runs and expose the same signatures that the
+// single-file lookup can see, without linking unrelated guest classes.
+fn link_sdk_methods(t:u64) -> unit needs { native } {
+    for i in range(cell(DEX_FILES)) {
+        let file = LINK_FILE+(i & 31)*4;
+        let types = file_word(file,64);
+        let methods = file_word(file,88);
+        charge(types);
+        for j in range(types) {
+            let record = type_record(file,j) & WORD;
+            if (cell(record) & WORD) != sat_add(t,1) { continue };
+            save(LOOKUP_LO,0);
+            save(LOOKUP_HI,methods);
+            while cell(LOOKUP_LO) < cell(LOOKUP_HI) {
+                let mid = sat_add(cell(LOOKUP_LO),cell(LOOKUP_HI))/2;
+                if half(local_entry(file,88,mid,8)) < j {
+                    save(LOOKUP_LO,sat_add(mid,1))
+                } else { save(LOOKUP_HI,mid) }
+            };
+            while cell(LOOKUP_LO) < methods {
+                charge(1);
+                let id = cell(LOOKUP_LO);
+                if half(local_entry(file,88,id,8)) != j { break };
+                let m = member_id(file,id,true);
+                bump(LOOKUP_LO,1)
+            };
+            break
+        }
+    }
+}

@@ -1,7 +1,8 @@
 import { unpackIPA } from '../runtime/ios/package.mjs'
-import { unpackAPK,primaryDex } from '../runtime/android/package.mjs'
+import { unpackAPK,dexProgram } from '../runtime/android/package.mjs'
 import { digest } from '../runtime/digest.mjs'
 import { checkPackage,library } from '../runtime/library.mjs'
+import { localProgram } from './packages.ts'
 
 // ZIP and image decoding never block device input. Archives never leave
 // this browser. Only iOS assets need the additional LZFSE codec.
@@ -13,12 +14,20 @@ function png(bytes) {
 }
 self.onmessage=async ({data})=>{
   try {
+    if('iconFor' in data) {
+      // Read the original inside this worker. The shell only receives the
+      // artwork and identity computed from the archive by the import path.
+      const [archive]=await localProgram(data.iconFor)
+      const {app:{id,bundle,revision},icon}=await unpackAPK(new Uint8Array(archive))
+      return postMessage({id,bundle,revision,icon:png(icon)})
+    }
     if(data.archive) {
       if(await digest(data.archive)!==data.sha256)throw new Error(library.package_error('changed_apk'))
       const launch={strings:new Map(),density:data.density,dark:data.dark}
-      const dex=primaryDex(new Uint8Array(data.archive),launch)
+      const dex=dexProgram(new Uint8Array(data.archive),launch)
       const {density,dark,...program}=launch
-      return postMessage({dex,...program,archive:data.archive},[dex.buffer,data.archive])
+      const buffers=Array.isArray(dex)?dex.map(image=>image.buffer):[dex.buffer]
+      return postMessage({dex,...program,archive:data.archive},[...buffers,data.archive])
     }
     const kind=checkPackage(data.name ?? library.blob_name(data.type||''),data.size)
     if(kind==='APK') {

@@ -1,0 +1,148 @@
+// Only a guest-local active request may receive a browser delivery. Keep
+// presentation, dismissal and delegate re-entry in this single state machine.
+private fn ensure_controller(g:u64, obj:u64) -> u64 needs {native} {
+    let record = record_of(g,obj);
+    let old = prop(record,"value");
+    if truth(prop(old,"_phPickerVC")) { old } else {
+        let v = object();
+        put_bool(v,"_phPickerVC",true);
+        put(v,"obj",obj);
+        put_number(v,"configurationRef",0);
+        put_number(v,"delegate",0);
+        put_number(v,"activePickerId",0);
+        if record != 0 { put(record,"value",v) };
+        v
+    }
+}
+private fn report(g:u64, topic:bytes, payload:u64) -> unit needs {native} {
+    if truth(prop(g,"bumpMutation")) { let ignored = invoke0(g,"bumpMutation"); };
+    if truth(prop(g,"info")) { let ignored = invoke2(g,"info",text(topic),payload); }
+}
+private fn active_controller(g:u64, obj:u64) -> bool needs {native} {
+    same(prop(prop(g,"_activePhotosPicker"),"pickerObj"),obj)
+}
+private fn show(h:u64, g:u64, obj:u64, vc:u64) -> u64 needs {native} {
+    let cfg_ref = prop(vc,"configurationRef");
+    let cfg = if truth(cfg_ref) { ensure_configuration(g,cfg_ref) } else {
+        let defaults = object();
+        put_number(defaults,"selectionLimit",1);
+        put_number(defaults,"filter",0);
+        defaults
+    };
+    let descriptor = picker_descriptor(g,prop(cfg,"selectionLimit"),guest_value(g,prop(cfg,"filter")));
+    let id = prop(descriptor,"id");
+    let active = object();
+    put(active,"id",id);
+    put(active,"pickerObj",obj);
+    put(active,"descriptor",descriptor);
+    put(active,"config",cfg);
+    put(vc,"activePickerId",id);
+    put(g,"_activePhotosPicker",active);
+    let published = invoke2(h,"publishPicker",g,descriptor);
+    put_bool(g,"dirty",true);
+    report(g,"photos.picker.present",descriptor);
+    descriptor
+}
+export fn present_picker(h:u64, g:u64, obj:u64) -> u64 needs {native} {
+    show(h,g,obj,ensure_controller(g,obj))
+}
+private fn retire(h:u64, g:u64) -> unit needs {native} {
+    put_null(g,"_activePhotosPicker");
+    let ignored = invoke2(h,"publishPicker",g,0);
+}
+private fn dismiss(h:u64, g:u64, obj:u64, vc:u64) -> bool needs {native} {
+    if active_controller(g,obj) { retire(h,g) };
+    put_number(vc,"activePickerId",0);
+    let block = invoke2(h,"retainBlock",g,reg(g,3));
+    if truth(block) { let ignored = invoke2(h,"invokeBlock",g,block); };
+    put_bool(g,"dirty",true);
+    true
+}
+private fn make_result(h:u64, g:u64, file:u64) -> u64 needs {native} {
+    let bytes = invoke1(h,"byteView",prop(file,"bytes"));
+    let uti = prop(file,"uti");
+    let type_hint = if is_object(uti) { fallback(prop(resolve_spec(uti),"identifier"),uti) } else { uti };
+    let mime = prop(file,"type");
+    let info = file_metadata(type_hint,mime,prop(file,"name"),bytes,0,0);
+    let suggested = fallback(prop(file,"suggestedName"),prop(info,"suggestedName"));
+    let provider = bytes_provider(h,g,bytes,info,mime,suggested);
+    let id = prop(file,"assetIdentifier");
+    let result = object();
+    put_bool(result,"_phPickerResult",true);
+    put(result,"itemProvider",provider);
+    put(result,"assetIdentifier",if id != 0 { id } else { asset_identifier(g) });
+    guest_object(g,"PHPickerResult",result)
+}
+export fn deliver_selection(h:u64, g:u64, id:u64, files:u64) -> bool needs {native} {
+    let active = prop(g,"_activePhotosPicker");
+    let list = selected_files(active,id,files);
+    if list == 0 { false } else {
+        let obj = prop(active,"pickerObj");
+        // Validate first. Retire before allocating results or calling guest
+        // code so a nested presentation cannot be consumed by this delivery.
+        retire(h,g);
+        let vc = ensure_controller(g,obj);
+        put_number(vc,"activePickerId",0);
+        let results = array();
+        let saved = mark();
+        for i in range(size(list)) {
+            append(results,make_result(h,g,item(list,i)));
+            reset(saved)
+        };
+        let refs = guest_object(g,"NSArray",results);
+        let event = object();
+        put(event,"id",id);
+        put_number(event,"count",size(results));
+        report(g,"photos.picker.finish",event);
+        let delegate = prop(vc,"delegate");
+        if truth(delegate) {
+            let args = singleton(obj);
+            append(args,refs);
+            let method = object();
+            put(method,"target",delegate);
+            put(method,"selector",text("picker:didFinishPicking:"));
+            let ignored = invoke3(h,"notifyDelegate",g,method,args);
+        };
+        true
+    }
+}
+private fn controller_action(h:u64, g:u64, obj:u64, vc:u64, s:bytes) -> bool needs {native} {
+    let explicit = equal(s,"present") || equal(s,"presentPicker");
+    if explicit || equal(s,"viewWillAppear:") || equal(s,"viewDidAppear:") {
+        if explicit || !active_controller(g,obj) { let shown = show(h,g,obj,vc); };
+        ret(g,obj)
+    } else {
+    if equal(s,"dismissViewControllerAnimated:completion:") { dismiss(h,g,obj,vc) } else {
+    if equal(s,"updatePickerUsingConfiguration:") {
+        let cfg = reg(g,2);
+        if truth(cfg) { put(vc,"configurationRef",copy_configuration(g,cfg)) };
+        true
+    } else { equal(s,"deselectAssetsWithIdentifiers:") || equal(s,"moveAssetWithIdentifier:afterAssetWithIdentifier:") } } }
+}
+fn controller_message(h:u64, g:u64, obj:u64, s:bytes) -> bool needs {native} {
+    if equal(s,"alloc") {
+        let ptr = new_guest(g,"PHPickerViewController",0,obj);
+        let initialized = ensure_controller(g,ptr);
+        ret(g,ptr)
+    } else {
+        let vc = ensure_controller(g,obj);
+        if equal(s,"initWithConfiguration:") { put(vc,"configurationRef",copy_configuration(g,reg(g,2))); ret(g,obj) } else {
+        if equal(s,"configuration") {
+            if !truth(prop(vc,"configurationRef")) { put(vc,"configurationRef",copy_configuration(g,0)) };
+            ret(g,prop(vc,"configurationRef"))
+        } else {
+        if equal(s,"delegate") { ret(g,prop(vc,"delegate")) } else {
+        if equal(s,"setDelegate:") { put(vc,"delegate",reg(g,2)); true } else { controller_action(h,g,obj,vc,s) }
+        } } }
+    }
+}
+fn result_message(g:u64, obj:u64, s:bytes) -> bool needs {native} {
+    let result = guest_value(g,obj);
+    if equal(s,"itemProvider") { ret(g,prop(result,s)) } else {
+    if equal(s,"assetIdentifier") { ret_string(g,prop(result,s)) } else {
+    if equal(s,"isEqual:") {
+        let other = guest_value(g,reg(g,2));
+        ret_flag(g,truth(result) && truth(other) && same(prop(result,"itemProvider"),prop(other,"itemProvider")) &&
+            same(prop(result,"assetIdentifier"),prop(other,"assetIdentifier")))
+    } else { false } } }
+}

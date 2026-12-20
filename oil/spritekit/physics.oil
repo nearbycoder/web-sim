@@ -1,0 +1,238 @@
+// Solver planning happens against the live guest graph. The two-page
+// motion kernel receives numeric records only, with sequential impulse
+// order preserved across batches and parent transforms refreshed on demand.
+extern fn stage_bodies(entries:u64,list:u64,start:u64,n:u64) -> u64 needs {native};
+extern fn integrate(entries:u64,world:u64,batch_size:u64) -> unit needs {native};
+extern fn upload_bodies(batch:u64,start:u64,end:u64) -> u64 needs {native};
+extern fn contacts_page(batch:u64,mode:u64,more:bool) -> bool needs {native};
+extern fn contact_row(batch:u64,index:u64) -> u64 needs {native};
+extern fn commit_bodies(batch:u64) -> unit needs {native};
+extern fn add_ref(s:u64,h:u64) -> unit needs {native};
+extern fn has_ref(s:u64,h:u64) -> bool needs {native};
+extern fn format(pattern:bytes,a:u64,b:u64) -> u64 needs {native};
+extern fn parse_address(h:u64) -> u64 needs {native};
+
+// Slots 10..13 are body count (excluding edge loops), shared bodies,
+// indirect descendants, and the first index after all moving parents.
+private fn track_body(entries:u64,row:u64,parent:u64,depth:u64) -> u64 needs {native} {
+    let slot=tag_at(row,1);
+    if slot==0 { parent } else {
+        let ptr=at_cell(row,7);
+        let owner=at_cell(row,3);
+        let edge=at_cell(row,4)!=0;
+        let count=cell(10);
+        if owner!=0 && owner!=ptr { save(11,1) };
+        if parent!=0 {
+            let prev=item(entries,sat_sub(parent,1));
+            if i64_trunc_sat_f64_bits(at_cell(row,2))!=number(prev,"ptr") || edge || depth>=256 { save(12,1) };
+            let e=item(entries,sat_sub(slot,1));
+            put_number(e,"links",wrap_mul(parent,8));
+            put_number(prev,"end",sat_add(count,1));
+            let through=sat_add(number(prev,"index"),1);
+            if through>cell(13) { save(13,through) }
+        };
+        if !edge { save(10,sat_add(count,1)) };
+        let moving=parent!=0 || (at_cell(row,5)!=0 && at_cell(row,6)==0);
+        if at_cell(row,0)!=0 && !edge && moving {
+            put_number(item(entries,sat_sub(slot,1)),"index",count);
+            slot
+        } else { parent }
+    }
+}
+private fn end_branch(entries:u64,slot:u64) -> unit needs {native} {
+    let e=item(entries,sat_sub(slot,1));
+    if number(e,"end")!=0 {
+        put_number(e,"end",cell(10));
+        let descendants=sat_sub(size(entries),slot);
+        put_number(e,"links",number(e,"links") | wrap_mul(descendants,8192))
+    }
+}
+private fn schedule(stack:u64,list:u64,start:u64,parent:u64,depth:u64) -> unit needs {native} {
+    append_number(stack,depth);
+    append_number(stack,parent);
+    append_number(stack,start);
+    append(stack,list)
+}
+private fn scan_branch(entries:u64,stack:u64,list:u64) -> unit needs {native} {
+    let start=take_number(stack);
+    let parent=take_number(stack);
+    let depth=take_number(stack);
+    let remaining=sat_sub(size(list),start);
+    let n=stage_bodies(entries,list,start,if remaining>512 { 512 } else { remaining });
+    if n<remaining { schedule(stack,list,sat_add(start,n),parent,depth) };
+    for i in range(n) {
+        let row=64+8*(i & 511);
+        let moving=track_body(entries,row,parent,depth);
+        if cell(row)!=0 {
+            let slot=tag_at(row,1);
+            if slot!=0 { append_number(stack,slot); append(stack,0) };
+            let node=record_of(i64_trunc_sat_f64_bits(cell(row+7)));
+            schedule(stack,prop(node,"children"),0,moving,sat_add(depth,1))
+        }
+    }
+}
+private fn scan_bodies(root:u64) -> u64 needs {native} {
+    let entries=array();
+    let stack=array();
+    let first=array();
+    append_number(first,root);
+    schedule(stack,first,0,0,0);
+    save(10,0); save(11,0); save(12,0); save(13,0);
+    let mark=scope_mark();
+    while size(stack)>0 {
+        let list=take_last(stack);
+        if list==0 { end_branch(entries,take_number(stack)) }
+        else { scan_branch(entries,stack,list) };
+        scope_release(mark)
+    };
+    entries
+}
+
+private fn parent_transform(e:u64) -> Transform needs {native} {
+    world_transform(number(prop(e,"node"),"parent"),255)
+}
+private fn upload(batch:u64,start:u64,end:u64,xf:Transform) -> u64 needs {native} {
+    let phase=trig(xf.angle);
+    save(16,xf.x); save(17,xf.y); save(18,xf.sx); save(19,xf.sy);
+    save(20,phase.x); save(21,phase.y);
+    upload_bodies(batch,start,end)
+}
+private fn collect_page(batch:u64,world:u64,contacts:u64,began:u64) -> unit needs {native} {
+    let n=i32_trunc_sat_f64_bits(cell(8));
+    if n>0 {
+        let notify=truth(world,"contactDelegate");
+        let previous=prop(world,"activeContacts");
+        let mark=scope_mark();
+        for i in range(n) {
+            let row=64+2*(i & 1023);
+            let a=i64_trunc_sat_f64_bits(cell(row));
+            let b=i64_trunc_sat_f64_bits(cell(row+1));
+            let key=if a<b { format("%1:%2",integer(a),integer(b)) } else { format("%1:%2",integer(b),integer(a)) };
+            add_ref(contacts,key);
+            if notify && !has_ref(previous,key) { append(began,contact_row(batch,i)) };
+            scope_release(mark)
+        }
+    }
+}
+private fn solve(batch:u64,mode:u64,world:u64,contacts:u64,began:u64) -> unit needs {native} {
+    let count=size(batch);
+    save(8,0);
+    if mode==1 { save(8,upload(batch,0,1,load_transform(24))) };
+    while cell(8)<count {
+        let start=cell(8);
+        let xf=parent_transform(item(batch,start));
+        save(8,upload(batch,start,count,xf))
+    };
+    save(9,0);
+    while true {
+        let more=contacts_page(batch,mode,cell(9)!=0);
+        collect_page(batch,world,contacts,began);
+        if !more { break };
+        save(9,1)
+    };
+    commit_bodies(batch)
+}
+private fn row(first:u64,bodies:u64,start:u64,mode:u64,world:u64,contacts:u64,began:u64,shared:bool) -> unit needs {native} {
+    if mode==1 { save_transform(24,parent_transform(first)) };
+    save(10,start);
+    let n=size(bodies);
+    let mark=scope_mark();
+    while cell(10)<n {
+        let batch=array();
+        append(batch,first);
+        let width=if shared || cell(10)<number(first,"end") { 1 } else { BODY_LIMIT-1 };
+        let stop=sat_add(cell(10),width);
+        while cell(10)<stop && cell(10)<n {
+            let e=item(bodies,cell(10));
+            append(batch,e);
+            save(10,sat_add(cell(10),1));
+            // The following descendant needs the parent's committed pose.
+            if number(e,"end")!=0 { break }
+        };
+        solve(batch,mode,world,contacts,began);
+        scope_release(mark)
+    }
+}
+private fn paged(entries:u64,world:u64,contacts:u64,began:u64,shared:bool,after_parents:u64) -> unit needs {native} {
+    let bodies=array();
+    let edges=array();
+    let mark=scope_mark();
+    for i in range(size(entries)) {
+        let e=item(entries,i);
+        put_number(e,"links",0);
+        if is_text(prop(prop(e,"body"),"shape"),"edgeLoop") { append(edges,e) } else { append(bodies,e) };
+        scope_release(mark)
+    };
+    for i in range(size(edges)) {
+        row(item(edges,i),bodies,0,1,world,contacts,began,shared);
+        scope_release(mark)
+    };
+    let n=size(bodies);
+    let split=sat_sub(n,BODY_LIMIT);
+    let tail=if shared { n } else { if after_parents>split { after_parents } else { split }};
+    for i in range(tail) {
+        row(item(bodies,i),bodies,sat_add(i,1),2,world,contacts,began,shared);
+        scope_release(mark)
+    };
+    if sat_add(tail,1)<n { solve(slice(bodies,tail,n),0,world,contacts,began) }
+}
+private fn ended_contact(key:u64) -> u64 needs {native} {
+    let fields=split_text(key,text(":"));
+    let c=object();
+    put_number(c,"bodyA",parse_address(item(fields,0)));
+    put_number(c,"bodyB",parse_address(item(fields,1)));
+    put(c,"contactPoint",point(0,0));
+    put(c,"contactNormal",vector(0,0));
+    put_number(c,"collisionImpulse",0);
+    new_object("SKPhysicsContact",c)
+}
+private fn notify_contacts(world:u64,contacts:u64,began:u64) -> unit needs {native} {
+    let previous=prop(world,"activeContacts");
+    put(world,"activeContacts",contacts);
+    let delegate=number(world,"contactDelegate");
+    if delegate!=0 {
+        // A begin callback can reenter the solver. Capture all ended
+        // contacts now, but construct their guest objects after the begins.
+        let ended=array();
+        let keys=snapshot(previous);
+        let mark=scope_mark();
+        for i in range(size(keys)) {
+            let key=item(keys,i);
+            if !has_ref(contacts,key) { append(ended,key) };
+            scope_release(mark)
+        };
+        for i in range(size(began)) {
+            invoke1_guest(delegate,"didBeginContact:",new_object("SKPhysicsContact",item(began,i)));
+            scope_release(mark)
+        };
+        for i in range(size(ended)) {
+            invoke1_guest(delegate,"didEndContact:",ended_contact(item(ended,i)));
+            scope_release(mark)
+        }
+    }
+}
+fn simulate(scene:u64,r:u64,seconds:u64) -> unit needs {native} {
+    let ptr=number(r,"physicsWorld");
+    let world=if ptr==0 { 0 } else { value(ptr) };
+    if world!=0 {
+        let dt=times(seconds,field(world,"speed",ONE));
+        if !f64_le_bits(dt,0) {
+            let entries=scan_bodies(scene);
+            let n=size(entries);
+            let shared=cell(11)!=0;
+            let indirect=cell(12)!=0;
+            let after_parents=cell(13);
+            if n>0 {
+                save(0,dt);
+                integrate(entries,world,if shared { 1 } else { BODY_LIMIT });
+                let contacts=new_set();
+                let began=array();
+                if n>1 {
+                    if n<=BODY_LIMIT && !shared && !indirect { solve(entries,0,world,contacts,began) }
+                    else { paged(entries,world,contacts,began,shared,after_parents) }
+                };
+                notify_contacts(world,contacts,began)
+            }
+        }
+    }
+}

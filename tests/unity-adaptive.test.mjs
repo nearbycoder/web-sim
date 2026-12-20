@@ -218,6 +218,33 @@ test('Unity renderer classification preserves software and hardware budgets acro
   }
 })
 
+test('a reduced Unity screenshot never resizes the game even if its limit exceeds the current buffer',async t=>{
+  const f=fixture(t)
+  f.loaded();f.ready()
+  const target=f.session.framebuffer(), changes=f.sizes.length
+  f.advance(60,2,true)
+  assert.ok(target.width+1<display.px)
+  for(const width of [64,target.width-1,target.width,target.width+1,display.px-1]) {
+    const next=f.session.snapshot(width)
+    assert.equal(f.sizes.length,changes)
+    assert.equal(await next,target)
+  }
+  assert.equal(f.sizes.length,changes)
+  assert.equal(f.timers.size,0)
+  const large=f.session.snapshot(display.px)
+  await assert.rejects(f.session.snapshot(64),/already in progress/)
+  f.advance(60,1,true)
+  // The game can finish rendering the world before relaying the new
+  // backbuffer size to its menu canvases. Browser ticks don't paint them.
+  f.advance(60,5)
+  await Promise.resolve()
+  assert.equal(f.timers.size,1)
+  f.advance(60,1,true)
+  assert.equal((await large).width,display.px)
+  assert.equal(f.timers.size,0)
+  f.session.dispose()
+})
+
 test('a stale Unity capture cannot resize a replacement game or time out its next shot',async t=>{
   const f=fixture(t)
   f.loaded();f.ready()
@@ -232,9 +259,9 @@ test('a stale Unity capture cannot resize a replacement game or time out its nex
   f.loaded();f.ready()
   const next=f.session.snapshot()
   expired()
-  f.advance(60,1,true)
+  f.advance(60,2,true)
   const copy=await next
   assert.deepEqual([copy.width,copy.height],[display.px,display.py])
   assert.equal(f.timers.size,0)
-  assert.deepEqual(f.counts,{source:1,frame:1,ready:2})
+  assert.deepEqual(f.counts,{source:2,frame:2,ready:2})
 })

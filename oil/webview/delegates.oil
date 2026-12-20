@@ -1,0 +1,151 @@
+// Resolve hosted class overrides first. Native lookup and guest register
+// marshaling remain on the host. The cache belongs to the owning class.
+private fn hosted_method(h:u64,receiver:u64,sel:u64,classes:u64) -> u64 needs {native} {
+    if classes == 0 || map_size(classes) == 0 { 0 } else {
+        let rec = record_of(h,receiver);
+        let cls = prop(rec,"cls");
+        let search = object();
+        if truth(cls) { put(search,"class",cls) } else {
+            if map_has(classes,receiver) { put(search,"class",invoke1(h,"word",receiver)) }
+        };
+        for i in range(64) {
+            let current = prop(search,"class");
+            if !truth(current) || !map_has(classes,current) { break };
+            let info = map_get(classes,current);
+            let cache = prop(info,"methods");
+            if !map_has(cache,sel) { map_set(cache,sel,invoke2(guest(h),"method",current,sel)) };
+            let entry = map_get(cache,sel);
+            if flag(entry,"imp") {
+                put(search,"found",entry);
+                break
+            };
+            put(search,"class",prop(info,"parent"))
+        };
+        prop(search,"found")
+    }
+}
+fn lookup(h:u64,receiver:u64,selector:bytes) -> u64 needs {native} {
+    if !truth(receiver) { 0 } else {
+        let g = guest(h);
+        let classes = or_else(prop(prop(g,"uiKit"),"classes"),prop(g,"hostedClasses"));
+        let sel = text(selector);
+        let hosted = hosted_method(h,receiver,sel,classes);
+        if hosted != 0 { hosted } else {
+            let entry = invoke2(h,"method",receiver,sel);
+            if flag(entry,"imp") { entry } else { 0 }
+        }
+    }
+}
+fn call(h:u64,receiver:u64,method:u64,args:u64) -> unit needs {native} {
+    let ignored = invoke3(h,"call",receiver,method,args);
+}
+fn notify(h:u64,receiver:u64,selector:bytes,args:u64) -> bool needs {native} {
+    let method = lookup(h,receiver,selector);
+    if method != 0 { call(h,receiver,method,args) };
+    method != 0
+}
+
+fn error_object(h:u64,error:u64,domain:bytes,code:i64) -> u64 needs {native} {
+    if is_number(error) && map_has(objects(h),error) { error } else {
+        let err = object();
+        let name = prop(error,"domain");
+        let n = prop(error,"code");
+        let description = prop(error,"message");
+        put(err,"domain",if is_string(name) { name } else { text(domain) });
+        put(err,"code",if is_number(n) { n } else { signed_ref(code) });
+        put(err,"localizedDescription",if is_string(description) { description } else { stringify(or_else(error,text("Error"))) });
+        new_object(h,"NSError",err)
+    }
+}
+fn fail(h:u64,delegate:u64,id:u64,nav:u64,error:u64,provisional:bool) -> unit needs {native} {
+    let selector = if provisional { "webView:didFailProvisionalNavigation:withError:" } else { "webView:didFailNavigation:withError:" };
+    let sent = notify(h,delegate,selector,triple(id,nav,error));
+}
+fn make_request(h:u64,url:u64) -> u64 needs {native} {
+    let request = object();
+    put(request,"url",new_object(h,"NSURL",nonempty(url,text("about:blank"))));
+    put(request,"headers",invoke0(h,"dictionary"));
+    new_object(h,"NSURLRequest",request)
+}
+fn make_frame_info(h:u64,id:u64,request:u64) -> u64 needs {native} {
+    let frame = object();
+    put_bool(frame,"isMainFrame",true);
+    put(frame,"request",request);
+    put(frame,"webView",id);
+    new_object(h,"WKFrameInfo",frame)
+}
+fn controller_ptr(h:u64,v:u64) -> u64 needs {native} {
+    prop(value_of(h,prop(v,"configuration")),"userContentController")
+}
+// Message bodies and evaluation results share WebKit's Foundation
+// projection. A missing return value is nil, while explicit null is NSNull.
+private fn bridge_value(h:u64,payload:u64) -> u64 needs {native} {
+    let v = prop(payload,"value");
+    if v == 0 {
+        if truth(invoke2(h,"isNull",payload,text("value"))) { invoke1(h,"wrapNull",text("NSNull")) } else { integer(0) }
+    } else { if is_number(v) { new_object(h,"NSNumber",v) } else {
+    if is_boolean(v) { new_object(h,"NSNumber",integer(if truth(v) { 1 } else { 0 })) } else {
+    if is_object(v) {
+        new_object(h,if is_array(v) { "NSArray" } else { "NSDictionary" },invoke1(h,"clonePlain",v))
+    } else { new_object(h,"NSString",stringify(v)) }}}}
+}
+export fn wk_deliver_message(h:u64,key:u64,name:u64,payload:u64) -> bool needs {native} {
+    let v = find_view(h,key);
+    if v == 0 || !is_string(name) || !truth(name) { false } else {
+        let id = prop(v,"ptr");
+        let controller = controller_ptr(h,v);
+        let handlers = prop(value_of(h,controller),"handlers");
+        let handler = if handlers != 0 { map_get(handlers,name) } else { 0 };
+        if !truth(handler) { false } else {
+            let body = bridge_value(h,payload);
+            let frame = make_frame_info(h,id,make_request(h,prop(v,"url")));
+            let message = object();
+            put(message,"name",name);
+            put(message,"body",body);
+            put(message,"webView",id);
+            put(message,"frameInfo",frame);
+            let ptr = new_object(h,"WKScriptMessage",message);
+            notify(h,handler,"userContentController:didReceiveScriptMessage:",pair(controller,ptr))
+        }
+    }
+}
+
+fn evaluate(h:u64,v:u64) -> bool needs {native} {
+    let script = str_arg(h,2);
+    let block = invoke1(h,"retainBlock",reg(h,3));
+    let r = registry(h);
+    let id = take_id(r,"nextEvalId");
+    let job = object();
+    put(job,"evalId",id);
+    put(job,"webViewId",prop(v,"id"));
+    put(job,"script",script);
+    let pending = copy(job);
+    put(pending,"webView",prop(v,"ptr"));
+    put(pending,"block",block);
+    map_set(prop(r,"pendingEvals"),id,pending);
+    if truth(invoke1(h,"isFunction",prop(options(h),"webViewEval"))) {
+        optional(job,"url",prop(v,"url"));
+        optional(job,"html",prop(v,"html"));
+        let ignored = invoke1(h,"evaluate",job);
+    } else { append(prop(r,"evalQueue"),job) };
+    true
+}
+export fn wk_eval_result(h:u64,id:u64,payload:u64,error:u64) -> bool needs {native} {
+    let pending = prop(existing(h),"pendingEvals");
+    let entry = if pending == 0 { 0 } else { map_get(pending,id) };
+    if entry == 0 { false } else {
+        // Retire before calling a completion that may itself re-enter WebKit.
+        map_delete(pending,id);
+        let block = prop(entry,"block");
+        if truth(block) {
+            let result = if error != 0 { integer(0) } else { bridge_value(h,payload) };
+            let err = if error != 0 { error_object(h,error,"WKErrorDomain",4) } else { integer(0) };
+            let ignored = invoke3(h,"invokeBlock",block,result,err);
+        };
+        true
+    }
+}
+export fn wk_drain(h:u64) -> u64 needs {native} {
+    let queue = prop(existing(h),"evalQueue");
+    if size(queue) == 0 { array() } else { invoke2(queue,"splice",integer(0),integer(size(queue))) }
+}

@@ -9,6 +9,14 @@ import { compileJava, runtime, sdkTest } from './dex-helpers.mjs'
 // The same small Java methods run in OpenJDK and in actual D8 activities.
 // Keep the oracle independent of browser regex syntax and UTF-16 behavior.
 const examples = {
+  ReplaceClasses: `
+    Matcher tags = Pattern.compile("<[^>]+>").matcher("<p>Alpha</p> and <i>beta</i>!");
+    Matcher digits = Pattern.compile("[0-9]+").matcher("A12:34:56z");
+    return tags.replaceAll("") + "/" + digits.replaceAll("#") + "/" + digits.replaceFirst("first");`,
+  ReplaceBoundaries: `
+    Matcher empty = Pattern.compile("[a]*").matcher("aab");
+    Matcher faces = Pattern.compile("[📝]").matcher("x📝📝y📝");
+    return empty.replaceAll("!") + "/" + faces.replaceAll("/") + "/" + faces.reset("untouched").replaceAll("");`,
   Scan: String.raw`return scan("([A-Za-z]+)(?:-(\\d+))?", "A-12, south, z-7");`,
   Bounds: `
     Matcher m = Pattern.compile("ab").matcher("abXab");
@@ -46,6 +54,37 @@ const examples = {
   Star: `return scan("(a*)a","aaaa") + scan("(a*?)a","aaaa");`,
   Plus: `return scan("(a+)a","aaaa") + scan("(a+?)a","aaaa");`,
   Optional: `return scan("(a?)a","aaaa") + scan("(a??)a","aaaa");`,
+  Possessive: `
+    return scan("a*+a", "aaab") + scan("a++a", "aaa") + scan("a?+a", "aaa")
+        + scan("a{1,3}+a", "aaa aaaa") + scan("(?:(?:ab|a)++b|a)", "ab aab aaab");`,
+  PossessiveGroups: `
+    return scan("(ab|a)++b","ab abb aabbb") + scan("(a){1,2}+a|b", "aaa ab aaaa")
+        + scan("(?:(?!z)[bc])++a","bca bba") + scan("(?:a{1,2}+b)++c","ababc aabc");`,
+  PossessiveSuffix: String.raw`
+    return scan("^[a-z]+(?:\\.[a-z](?:[a-z-]{0,6}[a-z])?)*+$","one.xy.a-b")
+        + scan("^[a-z]+(?:\\.[a-z](?:[a-z-]{0,6}[a-z])?)*+$","one.a-");`,
+  Behind: `
+    return scan("(?<=abc)d", "d abcd abcd") + scan("(?<![0-9_])a", "a0a_a a")
+        + scan("(?<=^|[.!?][)]?) +(?=[A-Z])", " A. B!) C? d");`,
+  BehindCount: `
+    return scan("(?<=(?:^|[ ])[-]{0,3}(?:[ab]|cd))!", "a! --cd! --b! z-b! ----a!")
+        + scan("(?<!ab|c{1,3})!", "ab! ac! !")
+        + scan("(?<=a{0,2})b", "b ab aab");`,
+  BehindUnicode: String.raw`
+    return scan("(?<=🙂)x", "🙂x x") + scan("(?<=[🙂])x", "🙂x")
+        + scan("(?<![\\p{L}\\p{N}_])\\p{Lu}\\p{Ll}+", "Æon 1Az Élan")
+        + scan("(?<=\\p{Cs})x", "🙂x ax");`,
+  BehindRegion: `
+    Matcher m=Pattern.compile("(?<=ab)c").matcher("abc").region(1,3);
+    return m.find()+"/"+m.useAnchoringBounds(false).region(1,3).find()+"/"
+        +m.useTransparentBounds(true).region(1,3).find()+"/"+m.start();`,
+  BehindRetry: `
+    return scan("a(?:(?<=x)b|(?<!z)b)","ab") + scan("(?:(?!x)(?<!y)a)+", "aaaaaaaaaaaaaaaaaaaa")
+        + scan("(?!b(?<!ab))b","ab bb") + scan("(?<=a{64})b", "a".repeat(64)+"b");`,
+  Backrefs: String.raw`
+    return scan("(a|bb)\\1", "aabbbbaa") + scan("(a)?b\\1", "b aba")
+        + scan("(ab|a)\\1b", "aab ababb") + scan("()(.)\\2\\1", "🙂🙂aa")
+        + scan("(__|_)([a-z]+?)\\1|(~~)([a-z]+?)\\3", "__abc__ ~~def~~ _g_");`,
   CountExact: String.raw`return scan("([a-z]{2})(\\d{3})","xy123z ab007 bc01") + scan("a{002}?","aaaaa");`,
   CountRange: `return scan("([a-z]{2,4})([a-z]{1,2})","abcdefg ab abcde");`,
   CountOpen: `return scan("(ab){2,}a","abababa aba ababa") + scan("(x{0,})y","xxy y");`,
@@ -110,8 +149,12 @@ const rejected = [
   ['BadClass', 'Pattern.compile("[abc")', /Incomplete Java pattern/],
   ['BadRange', 'Pattern.compile("[z-a]")', /Invalid Java pattern range/],
   ['ClassEndpoint', String.raw`Pattern.compile("[a-\\d]")`, /Invalid Java pattern range/],
-  ['Backref', String.raw`Pattern.compile("(a)\\1")`, /Unsupported Java pattern escape/],
-  ['Lookbehind', 'Pattern.compile("(?<=abc)")', /Unsupported Java pattern group/],
+  ['Backref', String.raw`Pattern.compile("(a)\\2")`, /Unsupported Java pattern escape/],
+  ['LookbehindLong', 'Pattern.compile("(?<=x{65})")', /Java pattern lookbehind length limit/],
+  ['LookbehindOpen', 'Pattern.compile("(?<!ab+)")', /Java pattern lookbehind length limit/],
+  ['LookbehindCapture', 'Pattern.compile("(?<=(abc))")', /Unsupported Java pattern lookbehind capture/],
+  ['LookbehindNested', 'Pattern.compile("(?<=(?<!abc))")', /Nested Java pattern lookbehind/],
+  ['LookbehindBudget', 'Pattern.compile("(?<=(?:a|a){19}z)x").matcher("aaaaaaaaaaaaaaaaaaaax").find()', /DEX work limit exceeded/],
   ['NoCount', 'Pattern.compile("a{}")', /Invalid Java pattern count/],
   ['MissingMin', 'Pattern.compile("a{,2}")', /Invalid Java pattern count/],
   ['NegativeCount', 'Pattern.compile("a{-2}")', /Invalid Java pattern count/],
@@ -120,7 +163,8 @@ const rejected = [
   ['ReverseCount', 'Pattern.compile("a{7,2}")', /Invalid Java pattern count range/],
   ['CountOverflow', 'Pattern.compile("a{2147483648}")', /Java pattern count overflow/],
   ['MaxOverflow', 'Pattern.compile("a{1,9999999999999999999}")', /Java pattern count overflow/],
-  ['Possessive', 'Pattern.compile("a{1,3}+")', /Unsupported possessive Java pattern quantifier/],
+  ['Possessive', 'Pattern.compile("a{1,3}++")', /Unsupported Java pattern quantifier/],
+  ['PossessiveBudget', 'Pattern.compile("(?:a|a){22}+z").matcher("aaaaaaaaaaaaaaaaaaaa").matches()', /DEX work limit exceeded/],
   ['NoAtom', 'Pattern.compile("{2}a")', /Unsupported Java pattern quantifier/],
   ['DoubleCount', 'Pattern.compile("a{2}{3}")', /Unsupported Java pattern quantifier/],
   ['NullableOuter', 'Pattern.compile("(?:a{0,2})*")', /Unsupported empty Java pattern repeat/],
@@ -198,7 +242,7 @@ function oracle() {
   } finally {rmSync(path,{recursive:true,force:true})}
 }
 
-test('DEX Pattern and Matcher agree with the JDK on counted repetitions, captures, UTF-16 ranges and cursor state',sdkTest,()=>{
+test('DEX Pattern and Matcher agree with the JDK on repeats, lookbehind, backreferences and UTF-16 positions',sdkTest,()=>{
   const expected=oracle()
   const names=Object.keys(examples)
   assert.equal(expected.length,names.length)

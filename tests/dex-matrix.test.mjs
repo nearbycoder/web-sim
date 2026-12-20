@@ -48,6 +48,18 @@ const cases = [
     m.set(copy); copy.set(null);
     if (!copy.isIdentity() || m.isIdentity() || m.isAffine() || m.rectStaysRect()) return "set";
   `],
+  ['RoundedPair','Matrix multiplication rounds each binary32 product before adding',`
+    Matrix a = new Matrix(), b = new Matrix(), c = new Matrix();
+    // (1 + 2^-23) * (1 - 2^-23) rounds to 1 before subtracting 1.
+    a.setValues(new float[]{0x1.000002p0f,-1,0, -0f,-0f,0, 0,0,1});
+    b.setValues(new float[]{0x1.fffffcp-1f,Float.POSITIVE_INFINITY,0, 1,1,0, 0,0,1});
+    if (!c.setConcat(a,b)) return "concat";
+    float[] out = new float[9];
+    c.getValues(out);
+    if (Float.floatToRawIntBits(out[0]) != 0) return "rounding";
+    if (Float.floatToRawIntBits(out[3]) != 0x80000000) return "negative zero";
+    if (out[1] != Float.POSITIVE_INFINITY || !Float.isNaN(out[4])) return "nonfinite";
+  `],
   ['Order','Matrix concatenation order, vectors, radii and aliased destinations',`
     Matrix shift = new Matrix(), scale = new Matrix();
     shift.setTranslate(10,20); scale.setScale(2,3);

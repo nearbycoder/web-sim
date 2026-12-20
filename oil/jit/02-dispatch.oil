@@ -1,0 +1,117 @@
+// Emit both sides of the two-way PC cache from the same hash definition.
+// Keys are always full 64-bit guest PCs. A collision only evicts a fast
+// lookup, never the controller's permanent WebAssembly.Table entry.
+private fn hash_slot() -> unit needs {native} {
+    get(1); i64c(2); op(I64_SHR_U); op(I32_WRAP_I64);
+    i32c(HASH_MULTIPLIER); op(I32_MUL);
+    i32c(32-HASH_BITS); op(I32_SHR_U);
+    i32c(4294967294); op(I32_AND);
+    i32c(4); op(I32_SHL); op(I32_ADD)
+}
+private fn other_key(offset:u64) -> unit needs {native} {
+    get(4); mem(I64_LOAD,3,offset); tee(5); op(I64_EQZ); op(I32_EQZ);
+    get(5); get(1); op(I64_NE); op(I32_AND)
+}
+
+// link(state, pc, function index, basic block index)
+private fn link_body() -> unit needs {native} {
+    let at = begin_function();
+    op(3); pair(1,I32); pair(1,I64); pair(1,I32); // slot, key, eviction way
+    get(0); mem(I32_LOAD,2,OFF_HASH_TABLE); hash_slot(); set(4);
+    other_key(0);
+    pair(IF,VOID);
+        other_key(16);
+        pair(IF,VOID);
+            get(0); get(0); mem(I32_LOAD,2,OFF_EVICT);
+            i32c(16); op(I32_XOR); tee(6); mem(I32_STORE,2,OFF_EVICT);
+            get(4); get(6); op(I32_ADD); set(4);
+        op(ELSE);
+            get(4); i32c(16); op(I32_ADD); set(4);
+        op(END);
+    op(END);
+    get(4); get(1); mem(I64_STORE,3,0);
+    get(4); get(2); mem(I32_STORE,2,8);
+    get(4); get(3); mem(I32_STORE,2,12);
+    end_function(at)
+}
+private fn exit_if(code:u64) -> unit needs {native} {
+    pair(IF,VOID); i32c(code); op(RETURN); op(END)
+}
+private fn check_budget() -> unit needs {native} {
+    get(0); mem(I32_LOAD,2,OFF_BUDGET); i32c(0); op(I32_LE_S);
+    exit_if(EXIT_BUDGET)
+}
+
+// run(state) -> exit. No host transition between compiled regions.
+private fn run_body() -> unit needs {native} {
+    let at = begin_function();
+    // i64 locals 1..4 are PC, return, stop and last dyld symbol.
+    // i32 locals 5..8 are table, slot, exit status and custom stop.
+    op(2); pair(4,I64); pair(4,I32);
+    get(0); mem(I64_LOAD,3,OFF_RETURN_PC); set(2);
+    get(0); mem(I64_LOAD,3,OFF_STOP_PC); tee(3);
+    get(2); op(I64_NE); set(8);
+    get(0); mem(I64_LOAD,3,OFF_LAST_SYMBOL); set(4);
+    get(0); mem(I32_LOAD,2,OFF_HASH_TABLE); set(5);
+    pair(LOOP,VOID);
+        get(0); mem(I64_LOAD,3,OFF_PC); tee(1); op(I64_EQZ); exit_if(EXIT_BAILOUT);
+        get(8); pair(IF,VOID);
+            get(1); get(3); op(I64_EQ); exit_if(EXIT_STOP);
+        op(END);
+        get(5); hash_slot(); tee(6); mem(I64_LOAD,3,0); get(1); op(I64_NE);
+        pair(IF,VOID);
+            get(6); i32c(16); op(I32_ADD); tee(6);
+            mem(I64_LOAD,3,0); get(1); op(I64_NE);
+            pair(IF,VOID);
+                // Return and dyld PCs have no cache entry.
+                get(1); get(2); op(I64_EQ); exit_if(EXIT_STOP);
+                get(1); get(2); op(I64_GT_U);
+                get(1); get(4); op(I64_LE_U); op(I32_AND);
+                get(1); i64c(511); op(I64_AND); op(I64_EQZ); op(I32_AND);
+                exit_if(EXIT_SYMBOL);
+                check_budget();
+                i32c(EXIT_UNCOMPILED); op(RETURN);
+            op(END);
+        op(END);
+        check_budget();
+        get(0); get(6); mem(I32_LOAD,2,12); get(6); mem(I32_LOAD,2,8);
+        triple(CALL_INDIRECT,0,0); tee(7); op(I32_EQZ); br_if(0);
+        get(7); op(RETURN);
+    op(END);
+    i32c(EXIT_BAILOUT);
+    end_function(at)
+}
+
+// The normal host entry writes the entire burst in Wasm. Keep run(state)
+// available for callers that have already populated the state buffer.
+private fn burst_body() -> unit needs {native} {
+    let at = begin_function();
+    op(0);
+    get(0); get(1); mem(I64_STORE,3,OFF_PC);
+    get(0); get(2); mem(I64_STORE,3,OFF_STOP_PC);
+    get(0); get(3); mem(I64_STORE,3,OFF_LAST_SYMBOL);
+    get(0); get(4); mem(I32_STORE,2,OFF_BUDGET);
+    get(0); i32c(0); mem(I32_STORE,2,OFF_BLOCKS);
+    get(0); call(0);
+    end_function(at)
+}
+
+export fn dispatcher() -> u64 needs {native} {
+    save(CURSOR,BODY);
+    run_body(); link_body(); burst_body();
+    let n = wrap_sub(cell(CURSOR),BODY);
+    start_header();
+    triple(1,28,4); region_type();
+    four(96,1,I32,1); op(I32);
+    four(96,4,I32,I64); triple(I32,I32,0);
+    four(96,5,I32,I64); four(I64,I64,I32,1); op(I32);
+    triple(2,16,2); import_memory();
+    four(1,101,1,116); four(1,112,0,1); // e.t, funcref table
+    triple(3,4,3); triple(1,2,3);
+    triple(7,22,3);
+    four(3,114,117,110); pair(0,0); // run
+    four(4,108,105,110); triple(107,0,1); // link
+    four(5,98,117,114); four(115,116,0,2); // burst
+    op(10); uleb(wrap_add(n,1)); op(3);
+    finish_module(n)
+}

@@ -1,0 +1,162 @@
+const SQL_CONFIGURED:u64 = 1;
+const SQL_MIGRATED:u64 = 2;
+const SQL_OPENED:u64 = 3;
+const SQL_FACTORY:u64 = 4;
+const SQL_READY:u64 = 5;
+const SQL_CORRUPT:u64 = 6;
+
+const SQL_TX_BEGIN:u64 = 7;
+const SQL_TX_END:u64 = 8;
+
+// Preserve the initiating invoke and guest handler chain while calling
+// each override. The guest implements the migration, including any Room
+// schema and identity checks. No schema is inferred by the simulator.
+fn sql_abort_job(job:u64) -> unit needs { native } {
+    let phase = prop(job,IDENTIFIER);
+    if phase == SQL_TX_BEGIN || phase == SQL_TX_END { sql_abort_tx(job) } else {
+    if phase != SQL_FACTORY {
+        let helper = prop(job,PARENT);
+        if helper != 0 { set(helper,ENABLED,0) };
+        sql_close_database(prop(job,TAG))
+    }}
+}
+private fn sql_advance(m:u64,job:u64) -> u64 needs { native } {
+    let helper = prop(job,PARENT);
+    let db = prop(job,TAG);
+    let target = prop(helper,W);
+    if prop(job,IDENTIFIER) == 0 {
+        set(job,IDENTIFIER,SQL_CONFIGURED);
+        let config = object_override(helper,"onConfigure","(Landroid/database/sqlite/SQLiteDatabase;)V");
+        if config != 0 { let called = accessor_call(m,job,helper,config,2,db); }
+    };
+    let original = prop(job,H);
+    if original == cell(DEPTH) && prop(job,IDENTIFIER) == SQL_CONFIGURED && cell(EXCEPTION_REF) == 0 {
+        let old = sql_version(db);
+        if cell(EXCEPTION_REF) == 0 {
+            if old == target { set(job,IDENTIFIER,SQL_OPENED) } else {
+                if prop(db,BOLD) != 0 {
+                    let failed = sql_error(8,text("Cannot change the version of a read-only database"));
+                } else {
+                    let create = old == 0;
+                    let downgrade = !create && less(target,old);
+                    let method = if create { object_override(helper,"onCreate","(Landroid/database/sqlite/SQLiteDatabase;)V") }
+                        else { object_override(helper,if downgrade { "onDowngrade" } else { "onUpgrade" },
+                            "(Landroid/database/sqlite/SQLiteDatabase;II)V") };
+                    if method == 0 {
+                        if !downgrade { reject_method(m) };
+                        let failed = sql_error(1,text("Cannot downgrade database"));
+                    } else {
+                        let started = sql_begin(db,true,false);
+                        if cell(EXCEPTION_REF) == 0 {
+                            set(job,IDENTIFIER,SQL_MIGRATED);
+                            save(ARGS+2,old); save(ARGS+3,target);
+                            let called = accessor_call(m,job,helper,method,if create { 2 } else { 4 },db);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if original == cell(DEPTH) && prop(job,IDENTIFIER) == SQL_MIGRATED && cell(EXCEPTION_REF) == 0 {
+        let saved = sql_set_version(db,target);
+        if cell(EXCEPTION_REF) == 0 { let marked = sql_success(db); };
+        if cell(EXCEPTION_REF) == 0 { let ended = sql_end(db); };
+        if cell(EXCEPTION_REF) == 0 { set(job,IDENTIFIER,SQL_OPENED) }
+    };
+    if original == cell(DEPTH) && prop(job,IDENTIFIER) == SQL_OPENED && cell(EXCEPTION_REF) == 0 {
+        let open = object_override(helper,"onOpen","(Landroid/database/sqlite/SQLiteDatabase;)V");
+        set(job,IDENTIFIER,SQL_READY);
+        if open != 0 { let called = accessor_call(m,job,helper,open,2,db); }
+    };
+    if cell(EXCEPTION_REF) != 0 { sql_abort_job(job); 0 } else {
+    if original != cell(DEPTH) { 0 } else {
+        set(helper,ENABLED,0); set(helper,TAG,db); db
+    }}
+}
+// On a corrupt file, hand the closed handle to the guest error handler.
+// Retry the same open exactly once, validating the replacement as usual.
+fn sql_open_request(m:u64,path:u64,factory:u64,flags:u64,readable:bool,handler:u64,helper:u64) -> u64 needs { native } {
+    let db = sql_open(path,factory,flags,readable,handler != 0);
+    if db == 0 { 0 } else {
+    if helper == 0 && prop(db,TAG) != 0 { db } else {
+        let job = new_object(SQLITE_JOB,WORD);
+        set(job,PARENT,helper); set(job,TAG,db); set(job,H,cell(DEPTH));
+        if helper != 0 {
+            let prior = prop(helper,TAG);
+            if prior != 0 { sql_close_database(prior) };
+            set(helper,ENABLED,1)
+        };
+        if prop(db,TAG) != 0 { sql_advance(m,job) } else {
+            let method = object_override(handler,"onCorruption","(Landroid/database/sqlite/SQLiteDatabase;)V");
+            check(method != 0,"Missing DatabaseErrorHandler.onCorruption",m);
+            set(job,IDENTIFIER,SQL_CORRUPT); set(job,W,flags); set(job,BOLD,bit(readable));
+            accessor_call(m,job,handler,method,2,db)
+        }
+    }}
+}
+private fn sql_retry_open(m:u64,job:u64) -> u64 needs { native } {
+    let prior = prop(job,TAG);
+    let db = sql_open(prop(prior,TITLE),prop(prior,FIRST),prop(job,W),prop(job,BOLD) != 0,false);
+    if db == 0 || prop(job,PARENT) == 0 { db } else {
+        set(job,TAG,db); set(job,IDENTIFIER,0);
+        sql_advance(m,job)
+    }
+}
+fn resume_sqlite(f:u64,m:u64,job:u64) -> unit needs { native } {
+    let factory = prop(job,IDENTIFIER) == SQL_FACTORY;
+    check(cell(RESULT_KIND) == (if factory { 2 } else { 0 }),"Invalid SQLite callback result",m);
+    let phase = prop(job,IDENTIFIER);
+    let result = if factory { cell(RESULT) } else {
+    if phase == SQL_TX_BEGIN || phase == SQL_TX_END { sql_resume_tx(job) } else {
+    if phase == SQL_CORRUPT { sql_retry_open(m,job) } else { sql_advance(m,job) }
+    }};
+    if cell(EXCEPTION_REF) == 0 && cell(DEPTH) != 0 && frame() == f {
+        put(f,PC,sat_add(get(f,THROW_PC),3));
+        deliver(m,result)
+    }
+}
+private fn sql_helper_open(m:u64,helper:u64,readable:bool) -> u64 needs { native } {
+    let prior = prop(helper,TAG);
+    if prop(helper,ENABLED) != 0 { sql_state("getDatabase called recursively") } else {
+    if prior != 0 && prop(prior,TAG) != 0 && (readable || prop(prior,BOLD) == 0) { prior } else {
+        let name = prop(helper,TITLE);
+        let path = if name == 0 { text(":memory:") } else { sql_path(name) };
+        if path == 0 { 0 } else {
+            let flags = SQL_CREATE | (if prop(helper,FILL) != 0 { SQL_WAL } else { 0 });
+            sql_open_request(m,path,prop(helper,FIRST),flags,readable,prop(helper,LAST),helper)
+        }
+    }}
+}
+fn sql_helper_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"<init>","(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;I)V") ||
+        api(m,"<init>","(Landroid/content/Context;Ljava/lang/String;Landroid/database/sqlite/SQLiteDatabase$CursorFactory;ILandroid/database/DatabaseErrorHandler;)V") {
+        if arg(1) == 0 { null_pointer() } else {
+        if arg(4) == 0 || negative(arg(4)) { illegal_argument("Database version must be positive") } else {
+            set(ref,PARENT,arg(1)); set(ref,TITLE,arg(2)); set(ref,FIRST,arg(3)); set(ref,W,arg(4));
+            if count_types(parameters(method_proto(m))) == 5 { set(ref,LAST,arg(5)) };
+            0
+        }}
+    } else {
+    if api(m,"getDatabaseName","()Ljava/lang/String;") { prop(ref,TITLE) } else {
+    if api(m,"getWritableDatabase","()Landroid/database/sqlite/SQLiteDatabase;") ||
+        api(m,"getReadableDatabase","()Landroid/database/sqlite/SQLiteDatabase;") {
+        sql_helper_open(m,ref,matches(method_name(m),"getReadableDatabase"))
+    } else {
+    if api(m,"close","()V") {
+        if prop(ref,ENABLED) != 0 { sql_state("Cannot close database during initialization") } else {
+            if prop(ref,TAG) != 0 { sql_close_database(prop(ref,TAG)); set(ref,TAG,0) };
+            0
+        }
+    } else {
+    if api(m,"setWriteAheadLoggingEnabled","(Z)V") {
+        let db = prop(ref,TAG);
+        if db != 0 && prop(db,TAG) != 0 { let result = sql_logging(db,arg(1) != 0); };
+        if cell(EXCEPTION_REF) == 0 { set(ref,FILL,bit(arg(1) != 0)) };
+        0
+    } else {
+    if api(m,"onConfigure","(Landroid/database/sqlite/SQLiteDatabase;)V") ||
+        api(m,"onOpen","(Landroid/database/sqlite/SQLiteDatabase;)V") { 0 } else {
+    if api(m,"onDowngrade","(Landroid/database/sqlite/SQLiteDatabase;II)V") {
+        sql_error(1,text("Cannot downgrade database"))
+    } else { java_instance(m,ref,SQLITE_HELPER) }}}}}}}
+}

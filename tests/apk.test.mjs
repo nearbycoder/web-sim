@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {readFile} from 'node:fs/promises'
 import {zipSync} from 'fflate'
 import {apkFixture,androidXML,primary,stringTable} from './apk-fixture.mjs'
-import {unpackAPK,primaryDex} from '../runtime/android/package.mjs'
+import {unpackAPK,primaryDex,dexProgram} from '../runtime/android/package.mjs'
 import {digest} from '../runtime/digest.mjs'
 import {checkPackage,attachCompanion,library} from '../runtime/library.mjs'
 import {supportedPlatforms} from '../runtime/platforms.mjs'
@@ -245,7 +245,8 @@ test('launch rechecks Internet permission at SDK 35 and custom network configura
 
 // Only the DEX header, string_ids and string_data_items are used for this
 // optional hint. Short ASCII names encode their UTF-16 length in one byte.
-function dexNames(...names) {
+function dexNames(...names) { return dexTable(names) }
+function dexTable(names) {
   const header=Buffer.alloc(112+names.length*4)
   header.set(primary)
   header.writeUInt32LE(names.length,56)
@@ -279,10 +280,33 @@ test('the optional issuer hint requires the exact sorted DEX name and an eligibl
   assert.equal(issuerHint(dexNames(goal),{internet:{},networkConfig:true}),false)
 })
 
+test('issuer metadata searches jumbo DEX string IDs beyond the 16-bit boundary',()=>{
+  const names=Array.from({length:65827},(_,i)=>'a'+String(i).padStart(5,'0'))
+  names.push('getAcceptedIssuers')
+  const data=dexTable(names)
+  assert.equal(issuerHint(data),true)
+  data[data.length-2]++
+  assert.equal(issuerHint(data),false)
+})
+
+test('a single image uses the linker when its ID tables exceed the eager reader',()=>{
+  for(const [at,limit] of [[56,65536],[64,32768],[80,32768],[96,8192]]) {
+    const data=dexNames('name')
+    data.writeUInt32LE(limit,at)
+    assert.deepEqual(dexProgram(apkFixture({}, {'classes.dex':data})),new Uint8Array(data))
+    data.writeUInt32LE(limit+1,at)
+    const archive=apkFixture({}, {'classes.dex':data})
+    assert.deepEqual(dexProgram(archive),[new Uint8Array(data)])
+    assert.deepEqual(primaryDex(archive),new Uint8Array(data))
+  }
+})
+
 test('malformed DEX string tables disable the issuer hint without blocking extraction',()=>{
   for(const damage of [
     data=>data.writeUInt32LE(0,0),
     data=>data.writeUInt32LE(65537,56),
+    data=>data.writeUInt32LE(0xffffffff,56),
+    data=>data.writeUInt32LE(113,112),
     data=>data.writeUInt32LE(0xffffffff,60),
     data=>data.writeUInt32LE(0xffffffff,112),
     data=>data.writeUInt32LE(data.length-1,112),

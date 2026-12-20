@@ -1,0 +1,166 @@
+// ARM scalar S/D registers occupy the low bits of a Q register. Transfers
+// use integer loads for exact NaN payloads. Arithmetic writes clear every
+// unused bit, including bits 63:32 of a single-precision result.
+fn fp_op(d:bool, s_op:u64, d_op:u64) -> unit needs {native} {
+    op(if d { d_op } else { s_op })
+}
+fn fp_load(d:bool, at:u64) -> unit needs {native} {
+    get(L_STATE); mem(if d { F64_LOAD } else { F32_LOAD },2+bit(d),at)
+}
+private fn raw_load(d:bool, at:u64) -> unit needs {native} {
+    get(L_STATE); mem(if d { I64_LOAD } else { I64_LOAD32_U },2+bit(d),at)
+}
+fn fp_store(d:bool, at:u64) -> unit needs {native} {
+    if d { mem(F64_STORE,3,at) } else {
+        pair(I32_REINTERPRET_F32,I64_EXTEND_I32_U); mem(I64_STORE,3,at)
+    };
+    clear_high(at)
+}
+private fn fp_type(d:bool) -> u64 { if d { F64 } else { F32 } }
+private fn fp_temp(d:bool) -> u64 needs {native} {
+    FIRST_GPR+count_ones(cell(REGISTERS) & WORD)+if d { 0 } else { 2 }
+}
+private fn fp_constant(d:bool, s_bits:u64, d_bits:u64) -> unit needs {native} {
+    if d { op(F64_CONST); append(d_bits,8) } else { op(F32_CONST); append(s_bits,4) }
+}
+private fn round_away(d:bool) -> unit needs {native} {
+    // Compare the fractional part against exactly 0.5 before adding 1
+    // to the integer part. Adding 0.5 first can round a near-tie twice.
+    let a = fp_temp(d);
+    let b = a+1;
+    tee(a); fp_op(d,F32_ABS,F64_ABS); fp_op(d,F32_TRUNC,F64_TRUNC); set(b);
+    get(a); fp_op(d,F32_ABS,F64_ABS); get(b); fp_op(d,F32_SUB,F64_SUB);
+    fp_constant(d,1056964608,4602678819172646912); fp_op(d,F32_GE,F64_GE);
+    pair(IF,fp_type(d)); get(b); fp_constant(d,1065353216,4607182418800017408);
+    fp_op(d,F32_ADD,F64_ADD);
+    op(ELSE); get(b); op(END);
+    get(a); fp_op(d,F32_COPYSIGN,F64_COPYSIGN)
+}
+private fn fp_compare(d:bool, n:u64, m:u64, zero:bool) -> unit needs {native} {
+    let a = fp_temp(d);
+    let b = a+1;
+    fp_load(d,n); set(a);
+    if zero { fp_constant(d,0,0) } else { fp_load(d,m) };
+    set(b);
+    get(a); get(b); fp_op(d,F32_EQ,F64_EQ);
+    pair(IF,I32); i32c(1610612736);
+    op(ELSE);
+        get(a); get(b); fp_op(d,F32_LT,F64_LT);
+        pair(IF,I32); i32c(2147483648);
+        op(ELSE);
+            get(a); get(b); fp_op(d,F32_GT,F64_GT);
+            pair(IF,I32); i32c(536870912);
+            op(ELSE); i32c(805306368); // unordered
+            op(END);
+        op(END);
+    op(END); set(L_NZCV)
+}
+fn from_integer(d:bool, x:bool, unsigned:bool) -> unit needs {native} {
+    if x {
+        if unsigned { fp_op(d,F32_CONVERT_I64_U,F64_CONVERT_I64_U) }
+        else { fp_op(d,F32_CONVERT_I64_S,F64_CONVERT_I64_S) }
+    } else {
+        if unsigned { fp_op(d,F32_CONVERT_I32_U,F64_CONVERT_I32_U) }
+        else { fp_op(d,F32_CONVERT_I32_S,F64_CONVERT_I32_S) }
+    }
+}
+fn saturate(d:bool, x:bool, unsigned:bool) -> unit needs {native} {
+    pair(PREFIX_FC,bit(x)*4+bit(d)*2+bit(unsigned))
+}
+
+private fn convert(w:u64, d:bool, src:u64, dst:u64) -> unit needs {native} {
+    let x = wide(w);
+    let code = rm(w) & 7;
+    let mode = w/524288 & 3;
+    if code == 2 || code == 3 {
+        get(L_STATE); gp_get(x,rn(w),false); from_integer(d,x,code == 3); fp_store(d,dst)
+    } else { if code == 6 {
+        raw_load(d,src); x_set(w & 31)
+    } else { if code == 7 {
+        get(L_STATE); gp_get(d,rn(w),false);
+        if !d { op(I64_EXTEND_I32_U) };
+        mem(I64_STORE,3,dst); clear_high(dst)
+    } else {
+        fp_load(d,src);
+        if code == 4 || code == 5 { round_away(d) }
+        else { if mode == 0 { fp_op(d,F32_NEAREST,F64_NEAREST) }
+        else { if mode == 1 { fp_op(d,F32_CEIL,F64_CEIL) }
+        else { if mode == 2 { fp_op(d,F32_FLOOR,F64_FLOOR) }}}};
+        saturate(d,x,(code & 1) != 0); gp_set(x,w & 31,false)
+    }}}
+}
+private fn unary(code:u64, d:bool, src:u64, dst:u64) -> unit needs {native} {
+    get(L_STATE);
+    if code == 0 {
+        raw_load(d,src); mem(I64_STORE,3,dst); clear_high(dst)
+    } else {
+        fp_load(d,src);
+        if code == 4 { op(F32_DEMOTE_F64); fp_store(false,dst) } else {
+        if code == 5 { op(F64_PROMOTE_F32); fp_store(true,dst) } else {
+            if code == 1 { fp_op(d,F32_ABS,F64_ABS) } else {
+            if code == 2 { fp_op(d,F32_NEG,F64_NEG) } else {
+            if code == 3 { fp_op(d,F32_SQRT,F64_SQRT) } else {
+            if code == 9 { fp_op(d,F32_CEIL,F64_CEIL) } else {
+            if code == 10 { fp_op(d,F32_FLOOR,F64_FLOOR) } else {
+            if code == 11 { fp_op(d,F32_TRUNC,F64_TRUNC) } else {
+            if code == 12 { round_away(d) }
+            else { fp_op(d,F32_NEAREST,F64_NEAREST) }}}}}}};
+            fp_store(d,dst)
+        }}
+    }
+}
+private fn min_max(maximum:bool, d:bool) -> unit needs {native} {
+    if maximum { fp_op(d,F32_MAX,F64_MAX) } else { fp_op(d,F32_MIN,F64_MIN) }
+}
+private fn binary(code:u64, d:bool) -> unit needs {native} {
+    if code == 6 || code == 7 {
+        // FMAXNM / FMINNM prefer a number over an unordered operand.
+        let a = fp_temp(d);
+        let b = a+1;
+        set(b); set(a);
+        get(a); get(a); fp_op(d,F32_NE,F64_NE);
+        pair(IF,fp_type(d)); get(b);
+        op(ELSE);
+            get(b); get(b); fp_op(d,F32_NE,F64_NE);
+            pair(IF,fp_type(d)); get(a);
+            op(ELSE); get(a); get(b); min_max(code == 6,d);
+            op(END);
+        op(END)
+    } else { if code == 0 || code == 8 {
+        fp_op(d,F32_MUL,F64_MUL);
+        if code == 8 { fp_op(d,F32_NEG,F64_NEG) }
+    } else { if code == 1 { fp_op(d,F32_DIV,F64_DIV) } else {
+    if code == 2 { fp_op(d,F32_ADD,F64_ADD) } else {
+    if code == 3 { fp_op(d,F32_SUB,F64_SUB) } else { min_max(code == 4,d) }}}}}
+}
+fn emit_float(kind:u64, w:u64) -> unit needs {native} {
+    let d = (w & 4194304) != 0;
+    let n = vector_at(rn(w));
+    let m = vector_at(rm(w));
+    let dest = vector_at(w & 31);
+    let code = w/4096 & 15;
+    if kind == FP_CONVERT { convert(w,d,n,dest) } else {
+    if kind == FP_UNARY { unary(w/32768 & 63,d,n,dest) } else {
+    if kind == FP_IMM {
+        get(L_STATE); i64c(fp_pattern(w/8192 & 255,d)); mem(I64_STORE,3,dest); clear_high(dest)
+    } else { if kind == FP_COMPARE { fp_compare(d,n,m,(w & 8) != 0) } else {
+    if kind == FP_CCMP {
+        condition(code); pair(IF,VOID); fp_compare(d,n,m,false);
+        op(ELSE); i32c((w & 15)*268435456); set(L_NZCV); op(END)
+    } else { if kind == FP_SELECT {
+        get(L_STATE); raw_load(d,n); raw_load(d,m); condition(code); op(SELECT);
+        mem(I64_STORE,3,dest); clear_high(dest)
+    } else {
+        get(L_STATE);
+        if kind == FP_MULTIPLY_ADD {
+            // Preserve the original Wasm lowering (two rounding steps).
+            let negate = (w & 2097152) != 0;
+            fp_load(d,vector_at(ra(w)));
+            if negate { fp_op(d,F32_NEG,F64_NEG) };
+            fp_load(d,n); fp_load(d,m); fp_op(d,F32_MUL,F64_MUL);
+            if negate != ((w & 32768) != 0) { fp_op(d,F32_SUB,F64_SUB) }
+            else { fp_op(d,F32_ADD,F64_ADD) }
+        } else { fp_load(d,n); fp_load(d,m); binary(code,d) };
+        fp_store(d,dest)
+    }}}}}}
+}

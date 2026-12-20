@@ -1,0 +1,230 @@
+// Started services share the guest process, class path and permission
+// state with the Activity. Dispatch on the next main-loop turn so neither
+// Context.startService nor Service.stopSelf re-enters the interpreter.
+// No external components, binding, process restarts or host workers.
+const STARTED_SERVICE:u64 = 699;
+const SECURITY_ERROR:u64 = 700;
+const SERVICE_TABLE:u64 = 151072; // 128 triples of (name, declared types, live service)
+const SERVICE_COMMANDS:u64 = 151456; // 64 pairs of (service slot and foreground bit, copied Intent)
+const SERVICE_COUNT:u64 = 151972;
+const SERVICE_PENDING:u64 = 151973;
+const SERVICE_GRANTS:u64 = 151974;
+const SERVICE_START_ID:u64 = IDENTIFIER;
+const SERVICE_TYPE:u64 = FILL;
+const SERVICE_NOTICE:u64 = INK;
+const SERVICE_DEADLINE:u64 = RADIUS;
+const SERVICE_ENTRY:u64 = FONT;
+const REQUIRE_FOREGROUND:u64 = 1048576;
+// Connected-device prerequisite permissions have distinct bits. A grant
+// for one must never satisfy a direct permission check for another.
+const DEVICE_PERMISSIONS:u64 = 4 | 8 | 64 | 128 | 256;
+
+fn service_slot_at(i:u64) -> u64 { sat_add(SERVICE_TABLE,wrap_mul(i,3)) }
+fn command_at(i:u64) -> u64 { sat_add(SERVICE_COMMANDS,wrap_mul(i,2)) }
+private fn registered_service(name:u64) -> u64 needs { native } {
+    fold i in range(cell(SERVICE_COUNT)) with found=0 {
+        let at=service_slot_at(i);
+        if found==0 && equals(name,cell(at)) { at } else { found }
+    }
+}
+export fn declare_service(name:bytes,types:u64) -> unit needs { native } {
+    let n=cell(SERVICE_COUNT);
+    check(n<128 && len(name)>0 && len(name)<=4096,"Invalid Android service declaration",n);
+    let label=manifest_text(name);
+    check(registered_service(label)==0,"Duplicate Android service declaration",n);
+    let at=service_slot_at(n);
+    save(at,label);
+    put(at,1,word(types));
+    bump(SERVICE_COUNT,1)
+}
+private fn service_grant_name(i:u64) -> bytes {
+    if i==0 { "android.permission.FOREGROUND_SERVICE_DATA_SYNC" } else {
+    if i==1 { "android.permission.FOREGROUND_SERVICE" } else {
+    if i==2 { "android.permission.CHANGE_NETWORK_STATE" } else {
+    if i==3 { "android.permission.CHANGE_WIFI_MULTICAST_STATE" } else {
+    if i==4 { "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" } else {
+    if i==5 { "android.permission.ACCESS_WIFI_STATE" } else {
+    if i==6 { "android.permission.CHANGE_WIFI_STATE" } else {
+    if i==7 { "android.permission.NFC" } else { "android.permission.TRANSMIT_IR" }
+    }}}}}}}
+}
+private fn service_grant_bit(i:u64) -> u64 {
+    fold j in range(i) with flag=1 { wrap_mul(flag,2) }
+}
+export fn service_permission(name:bytes) -> unit needs { native } {
+    // Retain only capabilities needed to validate local promotion. None
+    // of these flags changes connectivity, notification grants or host I/O.
+    let grants=fold i in range(9) with state=cell(SERVICE_GRANTS) {
+        if equal(name,service_grant_name(i)) { state | service_grant_bit(i) } else { state }
+    };
+    save(SERVICE_GRANTS,grants)
+}
+fn service_permission_granted(name:u64) -> bool needs { native } {
+    let grants=cell(SERVICE_GRANTS);
+    grants!=0 && (fold i in range(9) with granted=false {
+        granted || (grants & service_grant_bit(i))!=0 && matches(name,service_grant_name(i))
+    })
+}
+fn service_security(message:bytes) -> u64 needs { native } {
+    let error=new_object(SECURITY_ERROR,WORD);
+    set(error,TITLE,text(message));
+    raise(error);
+    0
+}
+private fn enqueue_service(at:u64,intent:u64,foreground:bool) -> unit needs { native } {
+    let n=cell(SERVICE_PENDING);
+    check(n<64,"Android service queue limit exceeded",n);
+    let slot=command_at(n);
+    save(slot,at | (if foreground { REQUIRE_FOREGROUND } else { 0 }));
+    put(slot,1,intent_copy(intent));
+    bump(SERVICE_PENDING,1)
+}
+fn service_request(m:u64) -> u64 needs { native } {
+    let intent=arg(1);
+    let stop_request=matches(method_name(m),"stopService");
+    if intent==0 { null_pointer() } else {
+        let component=prop(intent,TAG);
+        if component==0 { illegal_argument("Service Intent must be explicit") } else {
+            let at=if equals(prop(component,TAG),cell(PACKAGE_NAME)) {
+                registered_service(prop(component,TITLE))
+            } else { 0 };
+            if at==0 { 0 } else {
+                let active=fold i in range(cell(SERVICE_PENDING)) with live=(get(at,2)!=0) {
+                    let slot=command_at(i);
+                    if cell(slot)%REQUIRE_FOREGROUND==at { get(slot,1)!=0 } else { live }
+                };
+                if stop_request {
+                    if active { enqueue_service(at,0,false) };
+                    bit(active)
+                } else {
+                    enqueue_service(at,intent,matches(method_name(m),"startForegroundService"));
+                    component
+                }
+            }
+        }
+    }
+}
+private fn stop_foreground(ref:u64,flags:u64) -> unit needs { native } {
+    let notice=prop(ref,SERVICE_NOTICE);
+    if notice!=0 && (flags & 1)!=0 { cancel_notification(false,notice,0) };
+    if (flags & 3)!=0 { set(ref,SERVICE_NOTICE,0) };
+    set(ref,SERVICE_TYPE,0)
+}
+private fn promote_service(ref:u64,id:u64,notice:u64,requested:u64) -> u64 needs { native } {
+    let slot=prop(ref,SERVICE_ENTRY);
+    let declared=if slot==0 { 0 } else { get(slot,1) };
+    let types=if requested==WORD { declared } else { requested };
+    let target=cell(TARGET_SDK);
+    let grants=cell(SERVICE_GRANTS);
+    if slot==0 || id==0 || notice==0 || (types & declared)!=types || target>=34 && types==0 {
+        illegal_argument("Invalid foreground service notification or type")
+    } else {
+    if target>=28 && (grants & 2)==0 || target>=34 &&
+        ((types & 17)!=types || (types & grants)!=types || (types & 16)!=0 && (grants & DEVICE_PERMISSIONS)==0) {
+        service_security("Missing foreground service permission")
+    } else {
+        check(kind_of(notice)==NOTICE,"Invalid foreground service notification",0);
+        if prop(ref,SERVICE_NOTICE)!=id { stop_foreground(ref,1) };
+        set(ref,SERVICE_TYPE,types);
+        set(ref,SERVICE_NOTICE,id);
+        set(ref,SERVICE_DEADLINE,0);
+        if cell(CHANNEL_STORE)!=0 { post_notice(cell(CHANNEL_STORE),0,id,notice) };
+        0
+    }}
+}
+fn started_service_call(m:u64,ref:u64) -> u64 needs { native } {
+    if api(m,"onCreate","()V") || api(m,"onDestroy","()V") || api(m,"onStart","(Landroid/content/Intent;I)V") { 0 } else {
+    if api(m,"onStartCommand","(Landroid/content/Intent;II)I") {
+        let method=named_method(type_of(ref),"onStart","(Landroid/content/Intent;I)V",true);
+        if method!=0 { enqueue_call(ref,method,3,arg(1),arg(3),0,0) };
+        bit(cell(TARGET_SDK)>=5)
+    } else {
+    if api(m,"getForegroundServiceType","()I") { prop(ref,SERVICE_TYPE) } else {
+    if api(m,"startForeground","(ILandroid/app/Notification;)V") { promote_service(ref,arg(1),arg(2),WORD) } else {
+    if api(m,"startForeground","(ILandroid/app/Notification;I)V") { promote_service(ref,arg(1),arg(2),arg(3)) } else {
+    if api(m,"stopForeground","(Z)V") || api(m,"stopForeground","(I)V") { stop_foreground(ref,arg(1)); 0 } else {
+    if api(m,"stopSelf","()V") || api(m,"stopSelf","(I)V") || api(m,"stopSelfResult","(I)Z") {
+        let slot=prop(ref,SERVICE_ENTRY);
+        let latest=slot!=0 && (api(m,"stopSelf","()V") || arg(1)==WORD || arg(1)==prop(ref,SERVICE_START_ID));
+        if latest { enqueue_service(slot,0,false) };
+        bit(latest)
+    } else { activity_call(m,ref) }}}}}}}
+}
+
+private fn destroy_service(at:u64) -> unit needs { native } {
+    let ref=get(at,2);
+    if ref!=0 {
+        put(at,2,0);
+        set(ref,SERVICE_ENTRY,0);
+        let called=invoke(ref,"onDestroy","()V",1,0,false);
+        stop_foreground(ref,1)
+    }
+}
+fn destroy_services() -> unit needs { native } {
+    for i in range(cell(SERVICE_COUNT)) { destroy_service(service_slot_at(i)) };
+    save(SERVICE_PENDING,0)
+}
+private fn start_service(at:u64,intent:u64,foreground:bool) -> unit needs { native } {
+    let fresh=get(at,2)==0;
+    let ref=if fresh {
+        let t=find_class(cell(at));
+        check(t!=WORD && definition(t)!=0 && platform(t)==STARTED_SERVICE,"Invalid Android service class",t);
+        let instance=construct(t,STARTED_SERVICE);
+        put(at,2,instance);
+        set(instance,SERVICE_ENTRY,at);
+        instance
+    } else { get(at,2) };
+    if foreground && prop(ref,SERVICE_NOTICE)==0 && prop(ref,SERVICE_DEADLINE)==0 {
+        set(ref,SERVICE_DEADLINE,sat_add(monotonic_ms(),5000))
+    };
+    if fresh { let created=invoke(ref,"onCreate","()V",1,0,false); };
+    let id=sat_add(prop(ref,SERVICE_START_ID),1);
+    set(ref,SERVICE_START_ID,id);
+    let method=named_method(type_of(ref),"onStartCommand","(Landroid/content/Intent;II)I",true);
+    let target=if method!=0 { method } else { named_method(type_of(ref),"onStart","(Landroid/content/Intent;I)V",true) };
+    if target!=0 {
+        save(ARGS,ref);
+        save(ARGS+1,intent);
+        save(ARGS+2,if method!=0 { 0 } else { id });
+        save(ARGS+3,id);
+        execute(sat_sub(target,1),if method!=0 { 4 } else { 3 },false)
+    }
+}
+private fn promotion_deadline() -> u64 needs { native } {
+    fold i in range(cell(SERVICE_COUNT)) with first=0 {
+        let ref=get(service_slot_at(i),2);
+        let due=if ref==0 { 0 } else { prop(ref,SERVICE_DEADLINE) };
+        if due!=0 && (first==0 || first>due) { due } else { first }
+    }
+}
+fn service_delay() -> u64 needs { native } {
+    if cell(PAUSED)!=0 || cell(FINISHED)!=0 { 0 } else {
+    if cell(SERVICE_PENDING)!=0 { 1 } else {
+        let due=promotion_deadline();
+        if due==0 { 0 } else { max(1,sat_sub(due,monotonic_ms())) }
+    }}
+}
+fn dispatch_services() -> bool needs { native } {
+    let n=cell(SERVICE_PENDING);
+    for i in range(n) {
+        let command=command_at(i);
+        let at=cell(command)%REQUIRE_FOREGROUND;
+        let intent=get(command,1);
+        if intent==0 { destroy_service(at) } else {
+            start_service(at,intent,(cell(command) & REQUIRE_FOREGROUND)!=0)
+        }
+    };
+    // Commands generated by a callback belong to the next event.
+    if n!=0 {
+        let remaining=sat_sub(cell(SERVICE_PENDING),n);
+        for i in range(remaining) {
+            let dst=command_at(i);
+            let src=command_at(sat_add(n,i));
+            save(dst,cell(src)); put(dst,1,get(src,1))
+        };
+        save(SERVICE_PENDING,remaining)
+    };
+    let due=promotion_deadline();
+    check(due==0 || due>monotonic_ms(),"Android service did not enter the foreground in time",0);
+    n!=0
+}

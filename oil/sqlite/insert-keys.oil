@@ -1,0 +1,71 @@
+// Repeated INSERTs into a large table should not compare every new key with
+// every preceding row. Cache single-column constraints by the identity of
+// the row list, outside the persisted record. Updates, deletes, ALTER, and
+// replacement rows all get new lists. An in-place UPSERT invalidates its list.
+extern fn new_weak_map() -> u64 needs {native};
+
+fn transfer_keys(db:u64, prior:u64, staged:u64) -> unit needs {native} {
+    let cache = prop(db, "constraintKeys");
+    let keys = map_get(cache, prior);
+    if keys != 0 {
+        // Move, never share. Rollback can rebuild the old version, but it
+        // must never see a key added to the abandoned statement or savepoint.
+        map_delete(cache, prior);
+        map_set(cache, staged, keys)
+    }
+}
+
+fn insert_keys(db:u64, rows:u64, exclude:u64) -> u64 needs {native} {
+    if exclude != 0 || size(rows) < 32 { 0 } else {
+        let cache = prop(db, "constraintKeys");
+        let current = map_get(cache, rows);
+        if current != 0 { current } else {
+            let indexes = new_map();
+            map_set(cache, rows, indexes);
+            indexes
+        }
+    }
+}
+
+private fn constraint_map(indexes:u64, fields:u64) -> u64 needs {native} {
+    let current = map_get(indexes, fields);
+    if current != 0 { current } else {
+        let index = object();
+        put(index, "keys", new_map());
+        map_set(indexes, fields, index);
+        index
+    }
+}
+
+// Return zero to use the general comparison. NOCASE stops on an embedded
+// NUL, while value_key normally includes all bytes of a string.
+fn indexed_matches(indexes:u64, fields:u64, column:u64, rows:u64, candidate:u64) -> u64 needs {native} {
+    let collation = prop(column, "collate");
+    if is_nan(candidate) || (is_text(collation, "NOCASE") && is_string(candidate) && includes(candidate, nul_string())) {
+        0
+    } else {
+        let index = constraint_map(indexes, fields);
+        let lookup = prop(index, "keys");
+        let position = item(fields, 0);
+        let start = number(index, "count");
+        let saved = mark();
+        // The prefix is already indexed. Extend it with rows successfully
+        // appended by earlier values in this INSERT or earlier statements.
+        for i in range(sat_sub(size(rows), start)) {
+            reset(saved);
+            let j = sat_add(start, i);
+            let value = by_key(prop(item(rows, j), "vals"), position);
+            if value == 0 { continue };
+            if is_nan(value) { put_bool(index, "unusable", true); break };
+            let key = value_key(value, collation);
+            let matches = map_get(lookup, key);
+            if matches == 0 { map_set(lookup, key, single(integer(j))) } else { append(matches, integer(j)) }
+        };
+        reset(saved);
+        put_number(index, "count", size(rows));
+        if truth(prop(index, "unusable")) { 0 } else {
+            let matches = map_get(lookup, value_key(candidate, collation));
+            if matches == 0 { array() } else { matches }
+        }
+    }
+}

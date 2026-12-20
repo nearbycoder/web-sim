@@ -241,7 +241,19 @@ class Draw extends Screen {
             c.setMatrix(null); c.drawRect(2,3,5,8,p);
             Bitmap icon = Bitmap.createBitmap(16,16,Bitmap.Config.ARGB_8888);
             Canvas off = new Canvas(icon);
-            off.translate(2,3);
+            // Interleave absolute matrix runs on the two canvases. The
+            // bitmap must keep its own transform across panel operations.
+            off.translate(7,5);
+            off.translate(-3,-3);
+            c.translate(1,1);
+            c.translate(-1,-1);
+            off.translate(-2,1);
+            off.drawRect(1,1,3,4,p);
+            off.save();
+            off.translate(3,4);
+            off.translate(5,3);
+            off.drawRect(1,1,3,4,p);
+            off.restore();
             off.drawRect(1,1,3,4,p);
         }
     }
@@ -425,7 +437,9 @@ test('browser Canvas composes nested dispatchDraw once, restores siblings and is
     ['#345678ff',.5,124,148,8,6],     // resumed parent
     ['#456789ff',1,0,800,1000,180],   // untransformed sibling
   ])
-  assert.deepEqual(image.fills,[['#234567ff',1,3,4,2,3]])
+  assert.deepEqual(image.fills,[
+    ['#234567ff',1,3,4,2,3],['#234567ff',1,11,11,2,3],['#234567ff',1,3,4,2,3],
+  ])
 })
 
 test('nested axis-aligned transforms use one exact clip packet and keep API rectangles outward-rounded',sdkTest,t=>{

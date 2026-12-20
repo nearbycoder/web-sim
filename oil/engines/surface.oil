@@ -1,14 +1,34 @@
 // Convert app pixels into the engine's CSS viewport. Motion state belongs to
-// the active canvas instance. Compose receives a touch pointer. Unity also
-// needs compatibility mouse events and a click for a stationary release.
-const ACTIVE: u64 = 16;
-const DRAGGED: u64 = 17;
-const DOWN_X: u64 = 18;
-const DOWN_Y: u64 = 19;
-const LAST_X: u64 = 20;
-const LAST_Y: u64 = 21;
+// the active canvas instance. Compose receives a touch pointer. Game hosts
+// can also accept a DOM TouchEvent, or use the desktop mouse fallback.
+// Each contact stores its active identifier (zero when lifted) and the
+// last CSS coordinates. Neither slot is renumbered when the other lifts.
+const FIRST_CONTACT: u64 = 16;
+const SECOND_CONTACT: u64 = 19;
+const GAME_TOUCH: u64 = 22;
+const DRAGGED: u64 = 23;
 const RECT: u64 = 24;
-extern fn dispatch(event: bytes, pointer_type: bytes, pointer_id: u64, x: i64, y: i64, button: i64, buttons: u64) -> unit needs { native };
+const DOWN_X: u64 = 44;
+const DOWN_Y: u64 = 45;
+const FIRST_PRESS: u64 = 46;
+const SECOND_PRESS: u64 = 47;
+extern fn dispatch(event: bytes, pointer_type: bytes, pointer_id: u64, x: i64, y: i64, button: i64, buttons: u64,
+                   dx:i64, dy:i64, primary:bool) -> unit needs { native };
+extern fn dispatch_touch(event:bytes, id:u64, x:i64, y:i64, pressed:bool,
+                         other:u64, other_x:i64, other_y:i64) -> unit needs {native};
+
+private fn browser_contact(second:bool) -> u64[16..=19] {
+    if second { SECOND_CONTACT } else { FIRST_CONTACT }
+}
+export fn browser_held() -> bool needs {native} {
+    cell(FIRST_CONTACT) != 0 || cell(SECOND_CONTACT) != 0
+}
+export fn browser_multi_touch(game:bool) -> bool needs {native} {
+    game && cell(GAME_TOUCH) != 0
+}
+export fn game_touch(available:bool) -> unit needs {native} {
+    if !browser_held() { bit(GAME_TOUCH,available) }
+}
 
 private fn valid_size(value: i64) -> i64[1..=65535] {
     if value < 1 { 1 } else { if value > 65535 { 65535 } else { value } }
@@ -25,45 +45,78 @@ private fn exceeded(start: i64, finish: i64) -> bool {
     let b = signed(finish/1000);
     a-b > 4000 || b-a > 4000
 }
-private fn send_input(action: u64, mouse: bool, x: i64, y: i64) -> unit needs { native } {
+// Compute movement from integer CSS positions, so rounding errors do not
+// swallow slow drags. Start a new gesture with no previous movement.
+private fn movement(now:i64, last:u64) -> i64 needs {native} {
+    signed(now/1000000)-signed(cell_i64(last)/1000000)
+}
+private fn send_input(action: u64, game: bool, second: bool, x: i64, y: i64) -> unit needs { native } {
     let down = action == 0;
     let moving = action == 2;
+    let finger = browser_multi_touch(game);
+    let mouse = game && !finger;
+    let id = if mouse { 1 } else { if second { 43 } else { 42 } };
+    let slot = browser_contact(second);
+    let press = if second { SECOND_PRESS } else { FIRST_PRESS };
+    if down { put(press,sat_add(cell(press),1)) };
+    let ticket = cell(press);
+    let dx = if moving { movement(x,slot+1) } else { 0 };
+    let dy = if moving { movement(y,slot+2) } else { 0 };
+    let active = if down || moving { id } else { 0 };
+    put(slot, active);
+    store(slot+1, x);
+    store(slot+2, y);
     let pointer = if down { "pointerdown" } else {
         if moving { "pointermove" } else { if action == 3 { "pointercancel" } else { "pointerup" } }
     };
     let buttons = if down || moving { 1 } else { 0 };
-    dispatch(pointer, if mouse { "mouse" } else { "touch" }, if mouse { 1 } else { 42 },
-        x, y, if moving { -1 } else { 0 }, buttons);
+    dispatch(pointer, if mouse { "mouse" } else { "touch" }, id,
+        x, y, if moving { -1 } else { 0 }, buttons, dx, dy, !second);
+    // A pointer listener can synchronously cancel or replace this press.
+    // Do not send the old touch event into the replacement gesture.
+    if finger && cell(press) == ticket && cell(slot) == active {
+        let event = if down { "touchstart" } else {
+            if moving { "touchmove" } else { if action == 3 { "touchcancel" } else { "touchend" } }
+        };
+        let other = browser_contact(!second);
+        dispatch_touch(event,id,x,y,down || moving,cell(other),cell_i64(other+1),cell_i64(other+2))
+    };
     if mouse {
         let kind = if down { "mousedown" } else { if moving { "mousemove" } else { "mouseup" } };
-        dispatch(kind, "", 0, x, y, 0, buttons);
-        if action == 1 && cell(DRAGGED) == 0 { dispatch("click", "", 0, x, y, 0, 0) }
+        dispatch(kind, "", 0, x, y, 0, buttons, dx, dy, true);
+        if action == 1 && cell(DRAGGED) == 0 { dispatch("click", "", 0, x, y, 0, 0, 0, 0, true) }
     }
 }
-export fn browser_input(action: u64, mouse: bool, px: i64, py: i64, width: i64, height: i64,
-                        left: i64, top: i64, span: i64, tall: i64) -> unit needs { native } {
-    if action <= 2 && (action == 0 || cell(ACTIVE) != 0) {
+export fn browser_input(action: u64, game: bool, px: i64, py: i64, width: i64, height: i64,
+                        left: i64, top: i64, span: i64, tall: i64, second:bool) -> unit needs { native } {
+    let held = cell(browser_contact(second)) != 0;
+    let valid = if action == 0 { !held } else { held && action <= 2 };
+    if valid && (!second || browser_multi_touch(game)) {
         let x = css_position(px, width, left, span);
         let y = css_position(py, height, top, tall);
-        if action == 0 {
-            put(ACTIVE, 1);
-            put(DRAGGED, 0);
-            store(DOWN_X, x);
-            store(DOWN_Y, y)
-        } else {
-            if action == 1 { put(ACTIVE, 0) };
-            if exceeded(cell_i64(DOWN_X), x) || exceeded(cell_i64(DOWN_Y), y) { put(DRAGGED, 1) }
+        if game && !browser_multi_touch(game) {
+            if action == 0 {
+                put(DRAGGED, 0);
+                store(DOWN_X, x);
+                store(DOWN_Y, y)
+            } else {
+                if exceeded(cell_i64(DOWN_X), x) || exceeded(cell_i64(DOWN_Y), y) { put(DRAGGED, 1) }
+            }
         };
-        store(LAST_X, x);
-        store(LAST_Y, y);
-        send_input(action, mouse, x, y)
+        send_input(action, game, second, x, y)
     }
 }
-export fn cancel_browser_input(mouse: bool) -> unit needs { native } {
-    if cell(ACTIVE) != 0 {
-        put(ACTIVE, 0);
-        send_input(3, mouse, cell_i64(LAST_X), cell_i64(LAST_Y))
+export fn cancel_browser_contact(game: bool, second: bool) -> unit needs { native } {
+    let slot = browser_contact(second);
+    if cell(slot) != 0 {
+        send_input(3, game, second, cell_i64(slot+1), cell_i64(slot+2))
     }
+}
+export fn cancel_browser_input(game: bool) -> unit needs { native } {
+    // Cancel only the contacts held when this call began.
+    let ticket = cell(SECOND_PRESS);
+    cancel_browser_contact(game,false);
+    if cell(SECOND_PRESS) == ticket { cancel_browser_contact(game,true) }
 }
 
 private fn boundary(value: i64, points: i64, pixels: i64) -> i64[0..=65535000] {

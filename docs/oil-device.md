@@ -1,6 +1,6 @@
 # Oil device and interaction runtime
 
-Web Sim shares 39 compiled [Oil modules](../oil) across the browser, guest workers, CLI and server. Each directory builds to one generated module in `runtime/wasm/`. Four top-level Oil files also build a separate iOS helper, `public/ios.wasm`. A normal checkout includes both forms and can start without the compiler.
+Web Sim shares 52 compiled [Oil modules](../oil) across the browser, guest workers, CLI and server. Each directory builds to one generated module in `runtime/wasm/`. Four top-level Oil files also build a separate iOS helper, `public/ios.wasm`. A normal checkout includes both forms and can start without the compiler.
 
 ## Where the work runs
 
@@ -11,9 +11,13 @@ Web Sim shares 39 compiled [Oil modules](../oil) across the browser, guest worke
 | `session`, `tasks` | Permission prompts, hardware settings, notification delivery, task order, loading, focus and queued events |
 | `library`, `catalog`, `apk`, `ipa`, `assets`, `macho` | Package limits, build selection and aliases, local imports, Android binary XML and resources, iOS bundle selection, asset catalog metadata and ARM64 image validation |
 | `dex`, `dexhost` | Android bytecode interpreter (`RenderNode` display-list caching and offscreen compositing layers, batched Canvas2D flushing, multi-stop `Shader` gradients and `EdgeEffect` support, inline caches, guest heap and [app-private files](android-files.md), Java operations, Activity and Fragment callbacks, resource lookup, widget layout, preferences, notifications and supported HTTPS calls) and zero-import host helpers for Canvas2D styling, scheduling, accessibility and bridge packing |
-| `machine`, `arena`, `swift`, `foundation`, `views`, `guestworker` | ARM64 scheduling, stub classification, ARM64 assembler and native stub builders, guest allocation, Swift metadata and collections, supported Foundation and SwiftUI imports, task dispatch and save policy |
+| `machine`, `jit`, `arena`, `swift`, `foundation`, `views`, `guestworker` | ARM64 scheduling, instruction decoding and Wasm region generation, stub classification, ARM64 assembler and native stub builders, guest allocation, Swift metadata and collections, supported Foundation and SwiftUI imports, task dispatch and save policy |
 | `foundation-ui`, `uikit`, `uiview`, `graphics`, `iosdraw`, `iosui`, `swiftsource` | iOS view and graphics operations, scene layout, draw commands, controls, gestures and the [Swift source](swift-source.md) layout engine |
-| `storage`, `records`, `auth`, `network` | [Saved records](storage.md), typed values, queue order, sign-in callback checks, cookie and request rules, transport framing and limits |
+| `combine`, `swiftdata`, `sqlite` | Publisher delivery, model queries and snapshots, iOS SQLite statements and typed records |
+| `filetypes`, `iosservices`, `webview` | Type resolution, picker filtering, calendars, simulated platform services and WebKit navigation |
+| `quartz`, `spritekit`, `motion`, `iosaudio`, `audiohost` | Scene traversal, display links, animation tracks, physics, guest audio and playback coordination |
+| `cryptokit` | Guest CryptoKit type and symbol dispatch, argument conversion and result layout. The [host adapter](../runtime/ios/cryptokit.mjs) calls the cryptographic libraries. |
+| `storage`, `records`, `auth`, `network` | [Saved records](storage.md), typed values, queue order, sign-in callback checks, cookie and request rules, WebSocket task state, transport framing and limits |
 | `engines`, `performance`, `stream` | Renderer lifecycle and input, panel refresh-rate probing, frame sampling, Unity quality, and the optional [Android reference](android-reference.md) lease, packet framing and input |
 | `agent`, `protocol`, `observations` | [CLI and MCP](agent-platforms.md) schemas, device search, argument parsing, command routing, wait conditions, accessibility actions and scripted gestures |
 
@@ -31,9 +35,14 @@ For example, a guest can report readiness while its mount function is still runn
 
 ## DEX interpreter runtime
 
-`oil/dex/` runs inside a 128 MiB packed Wasm workspace (`--workspace-pages=2048`, 16,777,216 `u64` cells) compiled with `--wide-literals` and 38 host imports. The workspace holds interpreter state, packed UTF-16 strings, the read-only DEX image (up to 16 MiB), two compacting value banks and extra object slots growing down from the top. The companion [`oil/dexhost/`](../oil/dexhost) module has zero host imports and provides Canvas2D style, font, blend-mode and path-rule mappings, session scheduling, keyboard and accessibility filtering, and compact bridge header packing.
+The [APK reader](../oil/apk/dex.oil) accepts up to 32 consecutively numbered DEX files, with a 64 MiB limit per file and 128 MiB in total. It validates archive entries and checks their CRCs before execution.
 
-- **Inline caches and fast opcodes.** Direct-mapped caches inside the DEX workspace accelerate field access (4,096 entries), virtual and interface calls (4,096 entries), method metadata/prototypes (4,096 entries), type inheritance (4,096 entries) and hot framework calls (4,096 packed single-cell entries caching both 102 fast-path tags and owner-dispatch misses). The `run_frames()` balanced binary dispatch tree inlines hot ALU, conversion, conditional branch, `iget`/`iput`/`sget`/`sput`, array, `return`, `new-instance`, `check-cast`, `instance-of` and constant opcodes, and computes 32-bit bit shifts in O(1) using five conditional scaling steps.
+The interpreter uses a fixed 128 MiB Wasm workspace (`--workspace-pages=2048`, 16,777,216 `u64` cells). It shares that space between stack frames, instruction boundaries, packed UTF-16 strings, object slots, two compacting value banks and the resident DEX image. For class paths over 32 MiB, the [pager](../oil/dex/00-paging.oil) keeps 8 MiB of image data beside the 8 MiB linker region. It reads the remaining immutable bytes through 2,048 tagged 4 KiB pages. The host also retains the nonresident bytes, so the workspace size alone cannot predict total browser memory.
+
+The companion [`oil/dexhost/`](../oil/dexhost) module has zero host imports and provides Canvas2D style, font, blend-mode and path-rule mappings, session scheduling, keyboard and accessibility filtering, and compact bridge header packing.
+
+- **Instruction dispatch** uses direct-mapped caches for field access, virtual and interface calls, method prototypes, type inheritance and framework calls. The [interpreter loop](../oil/dex/07-interpreter.oil) checks instruction boundaries and charges the guest for each opcode.
+- **Scheduling** allows [workers](../oil/dex/205-worker-slices.oil) and [response callbacks](../oil/dex/216-response-callbacks.oil) to yield to the browser while processing large inputs. A suspended worker retains its frames, monitors and live values. Main-looper response callbacks use 65,536-instruction slices. Resuming a job does not replenish its remaining work allowance.
 - **Display lists, batching and graphics.** `RenderNode` and `RecordingCanvas` cache recorded draw commands and child `RenderNode` references in the traced heap so child transforms or re-recordings replay without rebuilding parent display lists, and `RenderNode.setUseCompositingLayer` routes through bounded-AABB pooled offscreen Canvas2D layers so `BlendMode` masks (such as `DstOut` edge fades) composite accurately in both light and dark modes without clearing full-screen buffers. Canvas operations queue into a 9,600-cell buffer, flush in a single batched call (`canvas_op(255, ...)`), and execute through a zero-allocation `CanvasTracker` with lazy virtual `save`/`restore` and deferred `setTransform` coalescing. Supported Android graphics primitives include multi-stop Canvas2D `Shader` gradients (`LinearGradient`, `RadialGradient`, `SweepGradient`, `BitmapShader`, `ComposeShader`) and `EdgeEffect`.
 
 ## Measure Oil coverage
@@ -46,11 +55,11 @@ npm run oil:stats -- --revision HEAD
 npm run --silent oil:stats -- --json --files
 ```
 
-The core count includes Oil plus handwritten JavaScript and TypeScript in `web/`, `runtime/`, `agent/` and the Android activity adapter (Oil currently accounts for ~88% of core source lines). A second count adds the SwiftUI and Kotlin API adapters. Example-specific guest adapters are reported separately. Generated Wasm bindings, dependencies, build scripts and tests are outside the totals. Blank lines and lines starting with `//` after whitespace are skipped. `--files` ranks the remaining JS and TS files by size. These figures measure source lines. Use frame and interaction samples below to assess runtime performance.
+The core count includes Oil plus handwritten JavaScript and TypeScript in `web/`, `runtime/`, `agent/` and the Android activity adapter. A second count adds the SwiftUI and Kotlin API adapters. Example-specific guest adapters are reported separately. Generated Wasm bindings, dependencies, build scripts and tests are outside the totals. Blank lines and lines starting with `//` after whitespace are skipped. `--files` ranks the remaining JS and TS files by size. Use the inventory for the current share of source lines and the frame and interaction samples below to assess runtime performance.
 
 ## Build and verify
 
-Oil rebuilds require Linux x86-64 or ARM64, Bash, Git, `patch`, `sha256sum` and Node. The [bootstrap script](../scripts/oil/compiler.sh) fetches Oil v0.4.2 on first use, checks the pinned revision and source hashes, then applies the [local generator patch](../scripts/oil/host-abi.patch) to a temporary copy. The patch adds typed host imports, native exports, the ABI table, checked workspace sizes up to 2,048 64-KiB pages, packed memory operations, a 1 MiB default runtime source limit (2,048 source functions plus their Wasm adapters), and `--wide-literals` mode. For `dex`, `scripts/compile-oil.mjs` passes `--workspace-pages=2048` and `--wide-literals`, which raises the frontend to a 2 MiB source limit, 524,288 tokens, 4,096 source functions plus adapters, and up to four 64 KiB pages (256 KiB) of interned decoded string literals. Each individual literal must still fit one 64 KiB page and hash collisions compare every byte. The resulting compiler is `.work/sim-oil-wasm`. The upstream checkout stays untouched.
+Oil rebuilds require Linux x86-64 or ARM64, Bash, Git, `patch`, `sha256sum` and Node. The [bootstrap script](../scripts/oil/compiler.sh) fetches Oil v0.4.2 on first use, checks the pinned revision and source hashes, then applies the [local generator patch](../scripts/oil/host-abi.patch) to a temporary copy. The patch adds typed host imports, native exports, the ABI table, checked workspace sizes up to 2,048 64-KiB pages, packed memory operations, a 1 MiB default runtime source limit (2,048 source functions plus their Wasm adapters), and `--wide-literals` mode. For `dex`, `scripts/compile-oil.mjs` passes `--workspace-pages=2048` and `--wide-literals`, which raises the frontend to a 3 MiB source limit, 917,504 tokens, 4,096 source functions plus adapters, and up to four 64 KiB pages (256 KiB) of interned decoded string literals. Each individual literal must still fit one 64 KiB page and hash collisions compare every byte. `views` and `foundation` use `--intern-literals` within their existing literal page. The resulting compiler is `.work/sim-oil-wasm`. The upstream checkout stays untouched.
 
 Regenerate only the directories you changed. Use `--check` to compare the generated output with the checked-in modules. Either command can bootstrap the local compiler if missing or stale.
 
@@ -95,15 +104,26 @@ The median, p95 and count over 25 ms describe intervals between delivered frames
 
 Unity auto quality estimates browser cadence from up to 24 early animation intervals, independently of game callbacks. The quality object reports this as `estimatedRafHz`. The controller sets `targetFps` between 60 and 120. It can reduce the interactive pixel budget if the app is below target. If a reduction improves throughput by less than five percent and the game remains below target, the controller restores the previous budget and stops reducing it. The estimate, target and measurements have different meanings. A 120 FPS target cannot make a 60 Hz display present 120 frames per second.
 
-The Unity screenshot path requests a full-size game backbuffer. Exclude screenshots and device changes from a steady-state timing sample. Adaptive sizing affects the game render buffer while the simulated OS metrics and agent coordinate space stay fixed.
+Full-size Unity screenshots request a native game backbuffer. A reduced preview with `maxWidth` below panel width can reuse the current ready framebuffer without resizing the game. Exclude screenshots and device changes from a steady-state timing sample. Adaptive sizing affects the game render buffer while the simulated OS metrics and agent coordinate space stay fixed.
 
 ## Time interactions during a sample
 
 Start `performance` in one terminal. While it runs, use the simulated finger or send input from a second terminal or MCP client to the same session. Taps, swipes, individual touch events, `perform` actions, physical app keys and text entry can overlap an observation. Inputs are ordered. Other commands wait for both the observation and preceding input to finish. A `run` file intentionally waits for each command, so use a separate caller for overlapping input.
 
-The `inputToVisibleUpdate` result measures the interval from dispatch to the first visible browser callback following a later engine draw. The next draw can come from an unrelated animation. To verify that the app handled the input, follow the sample with `wait`, `inspect` or a screenshot assertion.
+For the same completed input groups, `inputToDraw` measures dispatch to the first subsequent engine draw. `inputToVisibleUpdate` measures dispatch to the first visible browser callback after that draw. The next draw can come from an unrelated animation. To verify that the app handled the input, follow the sample with `wait`, `inspect` or a screenshot assertion.
 
 - `events` counts foreground app input events. A normal tap has a down and an up. A text command counts once regardless of its length. Hover, shell interactions and edge gestures consumed by the operating system are excluded.
 - `groups` counts visible updates with at least one input followed by a draw. When several events share one update, its timing starts at the oldest event. `coalescedEvents` counts the other events in those groups.
 - `unobservedEvents` counts events still waiting for a draw or a visible callback when the sample ended or visibility changed. A callback for an earlier draw cannot satisfy a later input.
 - `minMs`, `meanMs` and `maxMs` cover completed groups. Each is `null` when no group completed. No text, coordinates or payloads are stored in the timing record.
+
+
+## Compare scrolling
+
+Open a scrollable list and let it settle. Set `WEB_SIM_SESSION` to the foreground session ID. The [scroll runner](../scripts/measure-scroll.mjs) sends real drags, so it can change the app's scroll position. Choose an x coordinate clear of buttons and system gestures.
+
+```sh
+node scripts/measure-scroll.mjs --session "$WEB_SIM_SESSION" --samples 4 --duration 3600 --rate 120 --x .53 --from .715 --to .31
+```
+
+Coordinates are normalized. Duration is in milliseconds and rate sets the requested maximum number of moves per second. The runner emits one JSON record per sample. Compare visible updates with the browser callback rate and check p95 intervals for stalls. A 60 Hz browser can only demonstrate up to 60 distinct visible updates per second, even when the game or interpreter reports more draws.

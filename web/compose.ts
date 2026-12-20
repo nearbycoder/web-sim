@@ -18,8 +18,8 @@ export function compose(launch: Launch): Session {
   const canvas = () => scene()?.querySelector('canvas')
   let screen = launch.display
   const {oil,...input} = browserInput(canvas, () => screen, false)
-  const text = (n = oil.text_len(), at = oil.text_offset()) =>
-    decodeURIComponent(Array.from(oil.bytes.subarray(at, at + n) as Uint8Array, b => '%' + b.toString(16).padStart(2, '0')).join(''))
+  const decoder = new TextDecoder()
+  const text = (n = oil.text_len(), at = oil.text_offset()) => decoder.decode(oil.bytes.subarray(at, at + n))
   const bounds = oil.cells.subarray(oil.control_rect(), oil.control_rect() + 4)
   const content = oil.cells.subarray(oil.content_rect(), oil.content_rect() + 4)
   oil.surface_theme(launch.dark)
@@ -57,17 +57,33 @@ export function compose(launch: Launch): Session {
   function inspect(): Inspection {
     const controls: Inspection['controls'] = [], labels = new Set<string>()
     const controlSel = oil.compose_control_selector(), disabledSel = oil.compose_disabled_selector()
-    for (const node of scene()!.querySelectorAll<HTMLElement>(oil.compose_inspect_selector())) {
-      const box = node.getBoundingClientRect()
+    const hidden = oil.compose_hidden_selector(), group: string = oil.compose_group_selector(), clip = oil.compose_clip_selector()
+    const clips = new Map<Element, DOMRect>()
+    function include(element: Element, first: boolean) {
+      let box = clips.get(element)
+      if (!box) {
+        box = element.getBoundingClientRect()
+        if (!first) clips.set(element, box)
+      }
+      return oil.compose_clip(milli(box.left), milli(box.top), milli(box.right), milli(box.bottom), first)
+    }
+    const root = scene()
+    if (!root) return { text: [], controls }
+    nodes: for (const node of root.querySelectorAll<HTMLElement>(oil.compose_inspect_selector())) {
+      if (node.closest(hidden) || !include(node, true)) continue
+      for (let parent = node.parentElement?.closest(clip); parent; parent = parent.parentElement?.closest(clip))
+        if (!include(parent, false)) continue nodes
+      // Bound DOM input before crossing the 64 KiB Oil span ABI.
       const kind = oil.compose_inspect_node(
-        node.getAttribute('aria-label') ?? '', node.getAttribute('placeholder') ?? '', node.innerText ?? '',
-        node.getAttribute('aria-hidden') ?? '', node.matches(controlSel), node.matches(disabledSel),
-        milli(box.left), milli(box.top), milli(box.right), milli(box.bottom), screen.width, screen.height, screen.px, screen.py)
+        node.getAttribute('aria-label')?.slice(0,4096) ?? '', node.getAttribute('placeholder')?.slice(0,4096) ?? '',
+        node.matches(group) ? '' : node.innerText?.slice(0,4096) ?? '', node.matches(controlSel), !!node.closest(disabledSel),
+        screen.width, screen.height, screen.px, screen.py)
       if (!kind) continue
       const label = text()
       labels.add(label)
       if (kind >= 2) controls.push({
-        label, x: Number(bounds[0]), y: Number(bounds[1]), width: Number(bounds[2]), height: Number(bounds[3]), disabled: kind === 3,
+        label, role: node.getAttribute('role') ?? undefined,
+        x: Number(bounds[0]), y: Number(bounds[1]), width: Number(bounds[2]), height: Number(bounds[3]), disabled: kind === 3,
       })
     }
     return { text: Array.from(labels), controls, description: text(oil.compose_page_len(), oil.compose_page_offset()) }
@@ -83,7 +99,7 @@ export function compose(launch: Launch): Session {
     display: () => screen, request: transport,
     read: (key: string) => preferences.get(key) ?? '',
     write(key: string, value: string) {
-      if (!oil.compose_write_pref(ticket, preferences.has(key), preferences.get(key) ?? '', value)) return
+      if (!oil.compose_write_pref(ticket, preferences.get(key) === value)) return
       preferences.set(key, value); store?.save({ preferences: [...preferences] }).catch(storageError)
       launch.log('preferences', { changed: true })
     },

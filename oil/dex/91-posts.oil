@@ -52,8 +52,9 @@ fn attach_posts(view:u64) -> unit needs { native } {
         check(rest == 0,"Invalid Android view callbacks",0)
     }
 }
-fn schedule_executor(pool:u64,job:u64,ms:u64) -> u64 needs { native } {
-    post_task(pool,job,0,ms,false,false,false)
+fn schedule_executor(pool:u64,job:u64) -> unit needs { native } {
+    let posted = post_task(pool,job,0,prop(job,TIMER_DUE),true,false,false);
+    set(pool,POOL_DELAYED,sat_add(prop(pool,POOL_DELAYED),1))
 }
 private fn post_task(owner:u64,job:u64,token:u64,ms:u64,absolute:bool,animation:bool,view:bool) -> u64 needs { native } {
     if job == 0 { null_pointer() } else {
@@ -72,11 +73,18 @@ private fn post_task(owner:u64,job:u64,token:u64,ms:u64,absolute:bool,animation:
                 check(cell(POST_PREVIOUS) < POST_LIMIT,"Too many unattached View posts",0);
                 set(cell(POST_CURRENT),NEXT,event)
             }
-        } else { schedule_post(event,absolute) };
+        } else {
+            // A View.post during drag dispatch belongs to the next looper
+            // turn. Layout prefetch can otherwise occupy the entire motion
+            // sample and prevent the next screen position from arriving.
+            if view && !animation && ms == 0 && cell(DISPATCH_MOVE) != 0 {
+                link_post(event,monotonic_ms())
+            } else { schedule_post(event,absolute) }
+        };
         1
     }
 }
-private fn visit_posts(owner:u64,job:u64,token:u64,slot:u64,cancel:bool) -> unit needs { native } {
+private fn visit_posts(owner:u64,job:u64,token:u64,slot:u64,cancel:bool,drained:u64) -> unit needs { native } {
     save(POST_CURRENT,if slot == 0 { member_get(owner,VIEW_POSTS,0) } else { cell(slot) });
     save(POST_PREVIOUS,0);
     while cell(POST_CURRENT) != 0 {
@@ -87,6 +95,11 @@ private fn visit_posts(owner:u64,job:u64,token:u64,slot:u64,cancel:bool) -> unit
             (token == 0 || prop(event,TAG) == token) {
             save(POST_FOUND,1);
             if !cancel { break };
+            if drained != 0 {
+                let task = prop(event,TITLE);
+                set(task,TIMER_DUE,0); set(task,TIMER_THREAD,0);
+                append_item(drained,task)
+            };
             if cell(POST_PREVIOUS) != 0 { set(cell(POST_PREVIOUS),NEXT,next) } else {
                 if slot == 0 { member_set(owner,VIEW_POSTS,next) } else { save(slot,next) }
             };
@@ -95,13 +108,36 @@ private fn visit_posts(owner:u64,job:u64,token:u64,slot:u64,cancel:bool) -> unit
         save(POST_CURRENT,next)
     }
 }
+// A cancelled Future normally remains in the delay queue until its
+// deadline. The remove-on-cancel policy unlinks just its own timer.
+private fn retire_timer(pool:u64,task:u64) -> unit needs { native } {
+    set(task,TIMER_DUE,0); set(task,TIMER_THREAD,0);
+    set(task,FUTURE_POOL,0); set(task,TAG,0);
+    let worker = prop(pool,POOL_WORKER);
+    if worker != 0 && prop(pool,ENABLED) == 0 && prop(pool,POOL_BUSY) == 0 && prop(pool,POOL_DELAYED) == 0 {
+        finish_worker(worker,false)
+    }
+}
+fn remove_scheduled(pool:u64,task:u64) -> unit needs { native } {
+    save(POST_FOUND,0);
+    visit_posts(pool,task,0,POST_TIME,true,0);
+    if cell(POST_FOUND) != 0 {
+        set(pool,POOL_DELAYED,sat_sub(prop(pool,POOL_DELAYED),1));
+        retire_timer(pool,task)
+    }
+}
+fn drain_scheduled(pool:u64,drained:u64) -> unit needs { native } {
+    visit_posts(pool,0,0,POST_TIME,true,drained);
+    set(pool,POOL_DELAYED,0)
+}
 private fn pending_posts(owner:u64,job:u64,token:u64,view:bool,cancel:bool) -> u64 needs { native } {
     save(POST_FOUND,0);
-    if view { visit_posts(owner,job,token,0,cancel) };
-    visit_posts(owner,job,token,POST_TIME,cancel);
-    visit_posts(owner,job,token,POST_FRAME,cancel);
+    if view { visit_posts(owner,job,token,0,cancel,0) };
+    visit_posts(owner,job,token,POST_TIME,cancel,0);
+    visit_posts(owner,job,token,POST_FRAME,cancel,0);
     if token == 0 {
         if cancel { cancel_calls(owner,job) } else {
+            if cell(SLICE_BATCH) != 0 && deferred_callbacks(owner,job,false) { save(POST_FOUND,1) };
             for i in range(sat_sub(cell(JOB_COUNT),cell(JOB_INDEX))) {
                 let at = sat_add(JOBS,wrap_mul(sat_add(cell(JOB_INDEX),i),8));
                 if get(at,6) == owner && cell(at) == job { save(POST_FOUND,1); break }
@@ -170,6 +206,47 @@ fn post_delay(slot:u64) -> u64 needs { native } {
         max(1,min(2147483647,sat_sub(prop(cell(slot),POST_DUE),monotonic_ms())))
     }
 }
+private fn dispatch_scheduled(pool:u64,task:u64) -> unit needs { native } {
+    // Graceful shutdown still runs accepted delays. shutdownNow has
+    // already removed its delayed tasks from this list.
+    set(pool,POOL_DELAYED,sat_sub(prop(pool,POOL_DELAYED),1));
+    if prop(task,FUTURE_STATE) == 0 {
+        let worker = prop(task,TIMER_THREAD);
+        set(task,TIMER_DUE,0); set(task,TIMER_THREAD,0);
+        if worker == 0 || prop(pool,POOL_WORKER) != 0 || prop(pool,POOL_BUSY) != 0 { submit_job(pool,task) } else {
+            if prop(pool,SERIAL_POOL) != 0 { set(pool,POOL_BUSY,1) };
+            begin_worker(pool,worker)
+        }
+    } else { retire_timer(pool,task) }
+}
+// A blocked main thread cannot run the looper. Only take already due
+// executor timers. A normal park takes the first runnable worker. A
+// Future.get only promotes tasks through that future in its own pool.
+fn due_worker(target:u64) -> u64 needs { native } {
+    let now = monotonic_ms();
+    let owner = if target == 0 { 0 } else { prop(target,FUTURE_POOL) };
+    save(POST_CURRENT,cell(POST_TIME)); save(POST_PREVIOUS,0);
+    save(POST_FOUND,0);
+    while cell(POST_CURRENT) != 0 {
+        charge(1);
+        let event = cell(POST_CURRENT);
+        if prop(event,POST_DUE) > now { break };
+        let next = prop(event,NEXT);
+        let pool = prop(event,POST_OWNER);
+        if executor_pool(kind_of(pool)) && (target == 0 || owner == pool) {
+            if cell(POST_PREVIOUS) == 0 { save(POST_TIME,next) } else { set(cell(POST_PREVIOUS),NEXT,next) };
+            save(POST_COUNT,sat_sub(cell(POST_COUNT),1));
+            let before = cell(JOB_COUNT);
+            let task = prop(event,TITLE);
+            dispatch_scheduled(pool,task);
+            if task == target { break };
+            let at = sat_add(JOBS,wrap_mul(before,8));
+            if target == 0 && cell(JOB_COUNT) > before && get(at,5) != 0 { save(POST_FOUND,at); break }
+        } else { save(POST_PREVIOUS,event) };
+        save(POST_CURRENT,next)
+    };
+    cell(POST_FOUND)
+}
 // A runnable can cancel its siblings or post another frame. New records
 // are never drained recursively into the current batch.
 fn run_posts(slot:u64) -> bool needs { native } {
@@ -183,11 +260,7 @@ fn run_posts(slot:u64) -> bool needs { native } {
         save(POST_COUNT,sat_sub(cell(POST_COUNT),1));
         let owner = prop(event,POST_OWNER);
         let task = prop(event,TITLE);
-        if kind_of(owner) == EXECUTOR {
-            if prop(owner,ENABLED) != 0 && (kind_of(task) != FUTURE_TASK || prop(task,FUTURE_STATE) == 0) {
-                submit_job(owner,task)
-            }
-        } else { enqueue_runnable(task,0,owner) };
+        if executor_pool(kind_of(owner)) { dispatch_scheduled(owner,task) } else { enqueue_runnable(task,0,owner) };
         run_callbacks(); drain_fragments()
     };
     first != cell(slot)

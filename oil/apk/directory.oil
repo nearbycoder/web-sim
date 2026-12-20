@@ -5,6 +5,9 @@
 const DIRECTORY_SIZE:u64 = 54;
 const DIRECTORY_COUNT:u64 = 55;
 const CRC_TABLE:u64 = 4608;
+// Seven additional 256-cell slicing tables in the unused header space
+// after the XML node stack. They stay below BASE and outlive input slices.
+const CRC_EXTRA:u64 = 4928;
 
 fn directory_offset(tail:u64,length:u64) -> u64 needs { native } {
     expect(tail >= 22 && tail <= 65557 && tail <= length && length <= 536870912);
@@ -27,7 +30,7 @@ fn directory_offset(tail:u64,length:u64) -> u64 needs { native } {
     start
 }
 fn directory_size() -> u64 needs { native } { cell(DIRECTORY_SIZE) }
-fn directory_entries(entries:u64,n:u64) -> unit needs { native } {
+fn directory_entries(entries:u64,n:u64,dex_only:bool) -> unit needs { native } {
     expect(n == cell(DIRECTORY_SIZE));
     let end = sat_add(BASE,n);
     save(LIMIT,end);
@@ -39,7 +42,10 @@ fn directory_entries(entries:u64,n:u64) -> unit needs { native } {
         let at = p+46;
         let next = at+size+u16(p+30)+u16(p+32);
         expect(size <= 4096 && next <= end);
-        if size > 8 && size <= 1024 && u32le(at) == 796091762 {
+        if dex_only { index_dex_entry(entries,p) } else {
+        // Class.getResourceAsStream also reads application resources
+        // stored at the classpath root, outside Android's res/ tree.
+        if size > 0 && size <= 1024 {
             let ascii = fold j in range(size) with ok = true { ok && u8(at+(j & 65535)) < 128 };
             if ascii {
                 let method = if (u16(p+8) & 1) == 0 { u16(p+10) } else { 65535 };
@@ -51,6 +57,7 @@ fn directory_entries(entries:u64,n:u64) -> unit needs { native } {
                 } else {
                     let entry = object();
                     put_number(entry,"header",u32le(p+42));
+                    put_number(entry,"flags",u16(p+8));
                     put_number(entry,"method",method);
                     put_number(entry,"packed",u32le(p+20));
                     put_number(entry,"size",u32le(p+24));
@@ -59,7 +66,7 @@ fn directory_entries(entries:u64,n:u64) -> unit needs { native } {
                 };
                 scope_release(mark)
             }
-        };
+        }};
         save(CURSOR,next)
     };
     expect(cell(CURSOR) == end)
@@ -67,9 +74,11 @@ fn directory_entries(entries:u64,n:u64) -> unit needs { native } {
 // Check that local metadata agrees with the central record before the
 // host passes a bounded slice to DEFLATE. APKs may use data descriptors.
 fn member_start(n:u64,path:u64,format:u64,bound:u64,at:u64,method:u64,packed:u64,raw_size:u64,crc:u64) -> u64 needs { native } {
-    let limit = if format == 1 { 2097152 } else { 8388608 };
+    let limit = if format == TABLE_FILE { input_limit() } else { if format == DEX_FILE { 67108864 } else {
+        if format == CLASS_FILE { 262144 } else { if format == 1 { 2097152 } else { 8388608 } }
+    }};
     let path_len = size(path);
-    expect(raw_size != 0 && raw_size <= limit && packed > 0 && packed <= sat_add(limit,65536));
+    expect((raw_size != 0 || format == CLASS_FILE) && raw_size <= limit && packed <= sat_add(limit,65536));
     let supported = valid_payload(raw_size,packed,method);
     expect(n == sat_add(30,path_len) && n <= 1054);
     save(LIMIT,sat_add(BASE,n));
@@ -84,7 +93,8 @@ fn member_start(n:u64,path:u64,format:u64,bound:u64,at:u64,method:u64,packed:u64
     save(EXTRACTED,raw_size);
     start
 }
-fn crc32(n:u64) -> u64 needs { native } {
+fn crc32(n:u64) -> u64 needs { native } { crc32_part(n,0) }
+fn crc32_part(n:u64,previous:u64) -> u64 needs { native } {
     if cell(CRC_TABLE+1) == 0 {
         for i in range(256) {
             let bits = fold j in range(8) with value = i {
@@ -93,8 +103,27 @@ fn crc32(n:u64) -> u64 needs { native } {
             save(CRC_TABLE+(i & 255),bits)
         }
     };
-    let value = fold i in range(n) with crc = NO_INDEX {
-        crc/256 ^ cell(CRC_TABLE+((crc ^ packed_get(BASE+(i & 8388607))) & 255))
+    // ZIP CRC-32, eight bytes at a time. Each slice begins at BASE,
+    // which is cell aligned. The tail never reads beyond the staged bytes.
+    if cell(CRC_EXTRA+1)==0 {
+        for i in range(256) {
+            let index=i & 255;
+            let last=fold table in range(7) with prior=cell(CRC_TABLE+index) {
+                let next=prior/256 ^ cell(CRC_TABLE+(prior & 255));
+                save(CRC_EXTRA+(table & 7)*256+index,next);
+                next
+            };
+        }
+    };
+    let words=fold i in range(n/8) with crc=previous ^ NO_INDEX {
+        let v=cell(BASE/8+(i & 1048575)) ^ crc;
+        cell(CRC_EXTRA+1536+(v & 255)) ^ cell(CRC_EXTRA+1280+((v/256) & 255)) ^
+        cell(CRC_EXTRA+1024+((v/65536) & 255)) ^ cell(CRC_EXTRA+768+((v/16777216) & 255)) ^
+        cell(CRC_EXTRA+512+((v/4294967296) & 255)) ^ cell(CRC_EXTRA+256+((v/1099511627776) & 255)) ^
+        cell(CRC_EXTRA+((v/281474976710656) & 255)) ^ cell(CRC_TABLE+((v/72057594037927936) & 255))
+    };
+    let value=fold i in range(n%8) with crc=words {
+        crc/256 ^ cell(CRC_TABLE+((crc ^ packed_get(BASE+(n & 8388600)+(i & 7))) & 255))
     };
     value ^ NO_INDEX
 }

@@ -1,0 +1,225 @@
+// Local listeners and Bonjour discovery share a registry owned by this
+// guest only. A seeded service can appear in results but cannot open a
+// connection unless an actual guest listener is advertising it.
+const EPHEMERAL_FIRST:u64 = 49152;
+const EPHEMERAL_COUNT:u64 = 16384;
+
+fn nw_matching_listener(h:u64,endpoint:u64) -> u64 needs {native} {
+    let st = nw_state(h);
+    let kind = number(endpoint,"type");
+    if (kind == ENDPOINT_HOST || kind == ENDPOINT_URL) &&
+        nw_local(prop(endpoint,"hostname")) && number(endpoint,"portNumber") > 0 {
+        let listener = map_get(prop(st,"listenersByPort"),prop(endpoint,"portNumber"));
+        if number(listener,"state") == LISTENER_READY { listener } else { 0 }
+    } else { if kind == ENDPOINT_BONJOUR_SERVICE {
+        let services = map_values(prop(st,"advertisedServices"));
+        fold i in range(size(services)) with match_id=0 {
+            let svc = item(services,i);
+            let listener = prop(svc,"listener");
+            if match_id == 0 && number(listener,"state") == LISTENER_READY &&
+                same_field(svc,endpoint,"name") && same(prop(svc,"type"),prop(endpoint,"serviceType")) {
+                listener
+            } else { match_id }
+        }
+    } else { 0 }}
+}
+
+private fn service_key(svc:u64) -> u64 needs {native} {
+    format("%1|%2|%3",prop(svc,"type"),nw_domain(prop(svc,"domain")),prop(svc,"name"))
+}
+private fn domain_name(svc:u64) -> u64 needs {native} {
+    let raw = nw_domain(prop(svc,"domain"));
+    if ends_ref(raw,".") { slice(raw,0,sat_sub(size(raw),1)) } else { raw }
+}
+private fn matches(d:u64,svc:u64) -> bool needs {native} {
+    if d == 0 || svc == 0 || (nw_flag(d,"type") && !same_field(d,svc,"type")) { false } else {
+        let a = domain_name(d);
+        let b = domain_name(svc);
+        !truth(a) || !truth(b) || same(a,b)
+    }
+}
+private fn result(h:u64,svc:u64) -> u64 needs {native} {
+    let ep = nw_bonjour(h,prop(svc,"name"),prop(svc,"type"),prop(svc,"domain"));
+    let r = nw_record("nwBrowseResult");
+    put(r,"endpointObj",ep);
+    put(r,"service",copy(svc));
+    nw_optional(r,"txtRecord",if nw_flag(svc,"txtRecord") { copy(prop(svc,"txtRecord")) } else { 0 });
+    nw_wrap(h,"NWBrowseResult",r)
+}
+private fn change(h:u64,b:u64,svc:u64,added:bool,last:bool) -> unit needs {native} {
+    let key = service_key(svc);
+    let results = prop(b,"results");
+    let old = if added { integer(0) } else { map_get(results,key) };
+    if added || truth(old) {
+        let next = if added { result(h,svc) } else { integer(0) };
+        if added { map_set(results,key,next) } else { map_delete(results,key) };
+        let args = nw_pair(old,next);
+        append(args,integer(if last { 1 } else { 0 }));
+        nw_schedule(h,prop(b,"resultsChangedHandler"),args,b)
+    }
+}
+private fn advertise(h:u64,listener:u64,ad:u64,added:bool) -> unit needs {native} {
+    if ad != 0 {
+        let st = nw_state(h);
+        let svc = object();
+        let fallback = concat(text("service-"),stringify(prop(listener,"id")));
+        put(svc,"name",nw_nonempty(prop(ad,"name"),fallback));
+        put(svc,"type",prop(ad,"type"));
+        put(svc,"domain",nw_domain(prop(ad,"domain")));
+        put(svc,"port",prop(listener,"port"));
+        put(svc,"listener",listener);
+        nw_optional(svc,"txtRecord",nw_nonempty(prop(ad,"txtRecord"),0));
+        let key = service_key(svc);
+        let live = prop(st,"advertisedServices");
+        if added || same(prop(map_get(live,key),"listener"),listener) {
+            if added { map_set(live,key,svc) } else { map_delete(live,key) };
+            let browsers = map_values(prop(st,"browsers"));
+            for i in range(size(browsers)) {
+                // A browser callback can synchronously replace or remove
+                // this service before another browser has seen it.
+                if added && !same(map_get(live,key),svc) || !added && map_has(live,key) { break };
+                let b = item(browsers,i);
+                if number(b,"state") == BROWSER_READY && matches(prop(b,"descriptor"),svc) {
+                    change(h,b,svc,added,true)
+                }
+            }
+        }
+    }
+}
+fn nw_set_service(h:u64,l:u64,id:u64) -> unit needs {native} {
+    if l != 0 {
+        let old = prop(l,"advertiseDescriptor");
+        let ad = nw_value(h,id);
+        if !same(old,ad) {
+            nw_optional(l,"advertiseDescriptor",ad);
+            put(l,"serviceObj",if ad != 0 { id } else { integer(0) });
+            if number(l,"state") == LISTENER_READY {
+                advertise(h,l,old,false);
+                if number(l,"state") == LISTENER_READY && same(prop(l,"advertiseDescriptor"),ad) {
+                    advertise(h,l,ad,true)
+                }
+            }
+        }
+    }
+}
+fn nw_listener(h:u64,params:u64,port:u64) -> u64 needs {native} {
+    let l = nw_source(h,"nwListener");
+    put(l,"parametersObj",nw_nonempty(params,integer(0)));
+    put(l,"requestedPort",nw_nonempty(port,integer(0)));
+    put_number(l,"port",0);
+    put_number(l,"state",LISTENER_INVALID);
+    put_null(l,"stateChangedHandler");
+    put_null(l,"newConnectionHandler");
+    put_null(l,"advertiseDescriptor");
+    nw_publish(h,"NWListener",l)
+}
+
+// Give up after one full turn. Exhaustion reports EADDRINUSE like a
+// requested port collision and never spins the guest work queue.
+private fn next_port(port:u64) -> u64 { if port >= 65535 { EPHEMERAL_FIRST } else { sat_add(port,1) } }
+private fn reserve(st:u64,l:u64) -> u64 needs {native} {
+    let ports = prop(st,"listenersByPort");
+    let requested = number(l,"requestedPort");
+    if requested > 0 && requested < 9223372036854775808 {
+        let old = map_get(ports,integer(requested));
+        if old == 0 || same(old,l) { requested } else { 0 }
+    } else {
+        let current = number(st,"nextEphemeralPort");
+        let first = if current < EPHEMERAL_FIRST || current > 65535 { EPHEMERAL_FIRST } else { current };
+        let search = object();
+        put_number(search,"port",first);
+        for i in range(EPHEMERAL_COUNT) {
+            let candidate = number(search,"port");
+            if !map_has(ports,integer(candidate)) { break };
+            put_number(search,"port",next_port(candidate))
+        };
+        let port = number(search,"port");
+        if map_has(ports,integer(port)) { 0 } else {
+            put_number(st,"nextEphemeralPort",next_port(port));
+            port
+        }
+    }
+}
+fn nw_start_listener(h:u64,l:u64) -> unit needs {native} {
+    if number(l,"state") != LISTENER_CANCELLED && number(l,"state") != LISTENER_READY {
+        let st = nw_state(h);
+        let port = reserve(st,l);
+        let handler = prop(l,"stateChangedHandler");
+        if port == 0 {
+            put_number(l,"state",LISTENER_FAILED);
+            if truth(handler) {
+                let error = nw_error(h,integer(48),text("Address already in use"));
+                nw_schedule(h,handler,nw_pair(integer(LISTENER_FAILED),error),0)
+            }
+        } else {
+            put_number(l,"port",port);
+            put_number(l,"state",LISTENER_READY);
+            nw_add(prop(st,"listeners"),l);
+            map_set(prop(st,"listenersByPort"),integer(port),l);
+            let ad = prop(l,"advertiseDescriptor");
+            nw_schedule(h,handler,nw_pair(integer(LISTENER_READY),integer(0)),l);
+            if number(l,"state") == LISTENER_READY && same(prop(l,"advertiseDescriptor"),ad) {
+                advertise(h,l,ad,true)
+            }
+        }
+    }
+}
+fn nw_cancel_listener(h:u64,l:u64) -> unit needs {native} {
+    if number(l,"state") != LISTENER_CANCELLED {
+        let st = nw_state(h);
+        put_number(l,"state",LISTENER_CANCELLED);
+        map_delete(prop(st,"listeners"),l);
+        let ports = prop(st,"listenersByPort");
+        let port = prop(l,"port");
+        if truth(port) && same(map_get(ports,port),l) { map_delete(ports,port) };
+        advertise(h,l,prop(l,"advertiseDescriptor"),false);
+        nw_schedule(h,prop(l,"stateChangedHandler"),nw_pair(integer(LISTENER_CANCELLED),integer(0)),0)
+    }
+}
+fn nw_browser(h:u64,descriptor:u64,params:u64) -> u64 needs {native} {
+    let b = nw_source(h,"nwBrowser");
+    let desc = nw_value(h,descriptor);
+    put(b,"descriptorObj",nw_nonempty(descriptor,integer(0)));
+    if desc != 0 { put(b,"descriptor",desc) } else {
+        let d = object();
+        put(d,"type",text(""));
+        put(d,"domain",text("local."));
+        put_bool(d,"includeTxtRecord",false);
+        put(b,"descriptor",d)
+    };
+    put(b,"parametersObj",nw_nonempty(params,integer(0)));
+    put_number(b,"state",BROWSER_INVALID);
+    put_null(b,"stateChangedHandler");
+    put_null(b,"resultsChangedHandler");
+    put(b,"results",new_map());
+    nw_publish(h,"NWBrowser",b)
+}
+private fn collect(out:u64,d:u64,services:u64,known:u64) -> unit needs {native} {
+    if is_array(services) {
+        for i in range(size(services)) {
+            let svc = item(services,i);
+            if matches(d,svc) && (known == 0 || !map_has(known,service_key(svc))) { append(out,svc) }
+        }
+    }
+}
+fn nw_browser_action(h:u64,b:u64,start:bool) -> unit needs {native} {
+    if number(b,"state") != BROWSER_CANCELLED {
+        let st = nw_state(h);
+        let browsers = prop(st,"browsers");
+        let next = if start { BROWSER_READY } else { BROWSER_CANCELLED };
+        put_number(b,"state",next);
+        if start { nw_add(browsers,b) } else { map_delete(browsers,b) };
+        nw_schedule(h,prop(b,"stateChangedHandler"),nw_pair(integer(next),integer(0)),if start { b } else { 0 });
+        if start && number(b,"state") == BROWSER_READY {
+            let found = array();
+            let desc = prop(b,"descriptor");
+            let live = prop(st,"advertisedServices");
+            collect(found,desc,map_values(live),0);
+            collect(found,desc,prop(nw_options(h),"bonjourServices"),live);
+            for i in range(size(found)) {
+                if number(b,"state") != BROWSER_READY { break };
+                change(h,b,item(found,i),true,sat_add(i,1) == size(found))
+            }
+        }
+    }
+}

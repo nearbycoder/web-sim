@@ -1,0 +1,185 @@
+// A browser accept list may contain literal file extensions and MIME types
+// as well as wildcards. A narrow image exclusion still permits other photos.
+extern fn publish_filter(kind:bytes, positive:u64, negative:u64, objc:u64, swift:u64) -> unit needs {native};
+extern fn filter_kind(s:bytes) -> u64 needs {native};
+extern fn filter_list(kind:u64, negative:bool) -> u64 needs {native};
+extern fn pop(list:u64) -> u64 needs {native};
+
+private fn media(images:bool, videos:bool) -> u64 needs {native} {
+    let items = array();
+    if images { append(items,text("image/*")) };
+    if videos { append(items,text("video/*")) };
+    items
+}
+private fn add_filter(kind:bytes, positive:u64, negative:u64, swift:bool) -> unit needs {native} {
+    let symbol = if swift {
+        format("_$s8PhotosUI14PHPickerFilterV%1%2ACvgZ",integer(len(kind)),text(kind),0)
+    } else { 0 };
+    publish_filter(kind,positive,negative,concat(text(kind),text("Filter")),symbol)
+}
+export fn load_filters() -> unit needs {native} {
+    let images = media(true,false);
+    let videos = media(false,true);
+    let both = media(true,true);
+    add_filter("images",images,videos,true);
+    add_filter("livePhotos",images,both,true);
+    add_filter("screenshots",images,both,true);
+    add_filter("bursts",images,both,false);
+    add_filter("panoramas",images,both,false);
+    add_filter("videos",videos,images,true);
+    add_filter("cinematicVideos",videos,images,false);
+    add_filter("slomoVideos",videos,images,false);
+    add_filter("timelapseVideos",videos,images,false)
+}
+
+// A result is either a list of tokens or zero while a nested predicate is
+// still pending. Evaluate one-level filters without allocating a work stack.
+private fn leaf(node:u64) -> u64 needs {native} {
+    if !truth(node) { media(true,true) }
+    else { if is_string(node) { singleton(node) }
+    else { filter_list(prop(node,"kind"),false) } }
+}
+
+private fn child_result(node:u64, values:u64) -> u64 needs {native} {
+    if values == 0 { leaf(node) } else { map_get(values,node) }
+}
+private fn combine(children:u64, values:u64, any:bool) -> u64 needs {native} {
+    let count = size(children);
+    let seen = new_map();
+    let ordered = array();
+    // For all(), a token survives only if it appeared in every list so far.
+    // Keep the first list's ordering. For any(), retain first occurrence.
+    let saved = mark();
+    let complete = fold i in range(count) with ready = true {
+        if !ready { false } else {
+            reset(saved);
+            let list = child_result(item(children,i),values);
+            let step = integer(i);
+            let next = integer(sat_add(i,1));
+            for j in range(size(list)) {
+                let token = item(list,j);
+                let first = !map_has(seen,token);
+                if first && (any || i == 0) { append(ordered,token) };
+                if any || i == 0 || same(map_get(seen,token),step) { map_set(seen,token,next) }
+            };
+            list != 0
+        }
+    };
+    reset(saved);
+    if !complete { 0 } else { if any { ordered } else {
+        let result = array();
+        let required = integer(count);
+        for i in range(size(ordered)) {
+            let key = item(ordered,i);
+            if same(map_get(seen,key),required) { append(result,key) }
+        };
+        if size(result) == 0 { media(true,false) } else { result }
+    } }
+}
+
+private fn complement(sub:u64, values:u64) -> u64 needs {native} {
+    let kind = prop(sub,"kind");
+    let negative = filter_list(kind,true);
+    if negative != 0 { negative } else {
+        if is_text(kind,"not") { child_result(prop(sub,"subfilter"),values) } else {
+            let excluded = child_result(sub,values);
+            if excluded == 0 { 0 } else {
+                let images = includes(excluded,text("image/*"));
+                let videos = includes(excluded,text("video/*"));
+                if images && videos { media(true,true) } else { media(!images,!videos) }
+            }
+        }
+    }
+}
+
+private fn resolve_filter(node:u64, values:u64) -> u64 needs {native} {
+    let simple = leaf(node);
+    if simple != 0 { simple } else {
+        let kind = prop(node,"kind");
+        if is_text(kind,"not") { complement(prop(node,"subfilter"),values) } else {
+            let any = is_text(kind,"any");
+            let children = prop(node,"subfilters");
+            if (any || is_text(kind,"all")) && is_array(children) && size(children) > 0 {
+                combine(children,values,any)
+            } else { media(true,true) }
+        }
+    }
+}
+private fn queue_children(node:u64, stack:u64) -> unit needs {native} {
+    let kind = prop(node,"kind");
+    if is_text(kind,"not") {
+        let child = prop(node,"subfilter");
+        if is_text(prop(child,"kind"),"not") { append(stack,prop(child,"subfilter")) }
+        else { append(stack,child) }
+    } else {
+        let children = prop(node,"subfilters");
+        if (is_text(kind,"any") || is_text(kind,"all")) && is_array(children) {
+            for i in range(size(children)) { append(stack,item(children,i)) }
+        }
+    }
+}
+
+// An explicit postorder walk deduplicates shared subtrees. A pending node
+// encountered a second time on its own path represents a cycle.
+export fn accept_list(filter:u64) -> u64 needs {native} {
+    let direct = resolve_filter(filter,0);
+    if direct != 0 { direct } else {
+        let stack = singleton(filter);
+        let finish = object();
+        let values = new_map();
+        let saved = mark();
+        while size(stack) != 0 {
+            let node = pop(stack);
+            if same(node,finish) {
+                let parent = pop(stack);
+                map_set(values,parent,resolve_filter(parent,values))
+            } else { if map_has(values,node) {
+                if map_get(values,node) == 0 { range_error(text("Cyclic photo picker filter")) }
+            } else {
+                let result = leaf(node);
+                map_set(values,node,result);
+                if result == 0 {
+                    append(stack,node);
+                    append(stack,finish);
+                    queue_children(node,stack)
+                }
+            } };
+            reset(saved)
+        };
+        map_get(values,filter)
+    }
+}
+
+fn make_filter(g:u64, kind:u64, operand:u64) -> u64 needs {native} {
+    let filter = object();
+    put_bool(filter,"_phPickerFilter",true);
+    put(filter,"kind",kind);
+    if is_text(kind,"any") || is_text(kind,"all") {
+        let source = array_at(g,operand);
+        let children = array();
+        let saved = mark();
+        for i in range(size(source)) {
+            let v = item(source,i);
+            let child = if is_number(v) { guest_value(g,v) } else { v };
+            if truth(child) { append(children,child) };
+            reset(saved)
+        };
+        put(filter,"subfilters",children)
+    };
+    if is_text(kind,"not") {
+        if truth(operand) { put(filter,"subfilter",guest_value(g,operand)) } else { put_null(filter,"subfilter") }
+    };
+    guest_object(g,"PHPickerFilter",filter)
+}
+fn filter_message(h:u64, g:u64, obj:u64, s:bytes) -> bool needs {native} {
+    let kind = if equal(s,"anyFilterMatchingSubfilters:") { text("any") }
+        else { if equal(s,"allFilterMatchingSubfilters:") { text("all") }
+        else { if equal(s,"notFilterOfSubfilter:") { text("not") } else { filter_kind(s) } } };
+    if kind != 0 { ret(g,make_filter(g,kind,reg(g,2))) } else {
+    if copying(s) { ret(g,obj) } else {
+    if equal(s,"isEqual:") {
+        let a = invoke1(h,"json",guest_value(g,obj));
+        let b = invoke1(h,"json",guest_value(g,reg(g,2)));
+        ret_flag(g,same(a,b))
+    } else { false } } }
+}

@@ -1,4 +1,4 @@
-// An instance owns one DEX image. Only the loader copies bytes to IMAGE.
+// A task owns an immutable DEX class path. Only the loader copies its files.
 // The interpreter's values are 32-bit words, tagged object handles or
 // tagged string handles. No guest value is ever a workspace address.
 //
@@ -6,6 +6,11 @@
 //       776..17671      packed frames with up to 256 registers each
 //       17672..17735    current view tree listener snapshot
 //       17800..18711    exception, monitor and interface state
+//       18712..18715    large-response worker scheduling
+//       18716           transient collection lookup cursor
+//       18728..18731    large-transfer credit and deferred callbacks
+//       18732           active movement sample
+//       18733..18741    bounded transfer callback execution and looper position
 //       18800..19823    at most 128 cooperative guest callbacks
 //       19824..19828    preference snapshot cursors
 //       19832..19919    simulated grants and permission request queue
@@ -26,11 +31,12 @@
 //       19990..19991    display configuration and locale
 //       19992..19999    window inset constants and panel measurements
 //       20000..151071   indexed classes (4 words per type)
+//       151072..151583  local service declarations and start / stop commands
 //       151584..151839  interned Class hash buckets
 //       151840..151999  Android framework services, caches and dispatch state
 //       152000..414143  methods (4 words each)
 //       415000..480535  fields (2 words each)
-//       481000..612071  string spans
+//       481000..612071  first bank of string spans
 //       613000..842375  objects (56 words each)
 //       842500..843011  ancestor projection for transformed views
 //       843012..843491  packed register stack index, depth 1..480
@@ -76,10 +82,11 @@
 //       1048288..1048449 display-list playback and drawing time
 // Bytes 8..9 MiB        collector scratch, shared with preference snapshots and pattern matching
 //       9..10 MiB       instruction boundaries, separate for every method
-//       10..16 MiB      packed UTF-16 characters
-//       16..32 MiB      read-only DEX and 8 guarded bytes for word loads
-//                       followed by two 4 MiB compacting value banks.
-//                       Extra object slots grow down from 48 MiB above them.
+//       10..32 MiB      packed UTF-16 grows up, overflow string spans
+//                       grow down from 32 MiB by up to 1 MiB
+//       32 MiB onward   one DEX or the linker tables and ordered DEX files,
+//                       8 guarded bytes for word loads, then two value banks.
+//                       Extra object slots grow down from 128 MiB.
 const TOUCH_TARGET:u64 = 19960;
 const STACK:u64 = 916100;
 const CLASSES:u64 = 20000;
@@ -98,10 +105,12 @@ const FIELD_LINK:u64 = 970000;
 const CLASS_FIELDS:u64 = 1003000;
 const SHADOW:u64 = 1048576;
 const BOUNDARIES:u64 = 9437184;
-const CHARS:u64 = 10485760;
-const IMAGE:u64 = 16777216;
+const MARK_END:u64 = 10485760;
+const STRING_BANK:u64 = 131072;
+const STRING_LIMIT:u64 = STRING_BANK*2;
+const CHARS:u64 = MARK_END;
+const IMAGE:u64 = 33554432;
 const HDR_STRINGS:u64 = 853200;
-const HDR_STRING_OFF:u64 = 853201;
 const HDR_TYPES:u64 = 853202;
 const HDR_TYPE_OFF:u64 = 853203;
 const HDR_PROTOS:u64 = 853204;
@@ -110,8 +119,8 @@ const HDR_FIELDS:u64 = 853206;
 const HDR_FIELD_OFF:u64 = 853207;
 const HDR_METHODS:u64 = 853208;
 const HDR_METHOD_OFF:u64 = 853209;
-const HDR_CLASSES:u64 = 853210;
-const HDR_DATA_OFF:u64 = 853211;
+const DEX_FILES:u64 = 853213;
+const CURSOR_LIMIT:u64 = 853214;
 const STATIC_REF_COUNT:u64 = 853216;
 const STATIC_REFS:u64 = 853217;
 const INHERITS_CACHE:u64 = 862000;
@@ -175,6 +184,7 @@ fn charge(n:u64) -> unit needs { native } {
 }
 fn event_budget() -> unit needs { native } {
     save(FEEDBACK_COUNT,0);
+    start_worker_event();
     save(WORK,8000000);
     collect_if_needed();
     save(WORK,1000000);
@@ -194,25 +204,32 @@ fn negative(n:u64) -> bool { (n & SIGN) != 0 }
 fn magnitude(n:u64) -> u64 { if negative(n) { wrap_sub(0,n) & WORD } else { n } }
 fn less(a:u64,b:u64) -> bool { (a ^ SIGN) < (b ^ SIGN) }
 fn bytes_at(offset:u64,count:u64) -> unit needs { native } {
-    check(sat_add(offset,count) <= cell(LENGTH),"Invalid DEX offset or truncated data",offset)
+    let limit = if cell(DEX_FILES) == 0 { cell(LENGTH) } else { get(dex_file(offset),1) };
+    check(sat_add(offset,count) <= limit,"Invalid DEX offset or truncated data",offset)
 }
 fn octet(offset:u64) -> u64[0..=255] needs { native } {
     if sat_add(offset,1) > cell(LENGTH) { stop("Invalid DEX offset or truncated data",offset) };
-    packed_get(sat_add(IMAGE,offset)) & 255
+    packed_get(image_address(offset)) & 255
 }
 fn half(offset:u64) -> u64[0..=65535] needs { native } {
     if sat_add(offset,2) > cell(LENGTH) { stop("Invalid DEX offset or truncated data",offset) };
-    packed_word(sat_add(IMAGE,offset)) & 65535
+    packed_word(image_address(offset)) & 65535
 }
 fn dword(offset:u64) -> u64[0..=4294967295] needs { native } {
     if sat_add(offset,4) > cell(LENGTH) { stop("Invalid DEX offset or truncated data",offset) };
-    packed_word(sat_add(IMAGE,offset)) & WORD
+    packed_word(image_address(offset)) & WORD
 }
 fn data_at(offset:u64,count:u64,alignment:u64) -> unit needs { native } {
-    check(offset >= dword(108) && (offset & sat_sub(alignment,1)) == 0,"Invalid DEX data offset",offset);
+    let base = if cell(DEX_FILES) == 0 { 0 } else { cell(dex_file(offset)) };
+    check(offset >= sat_add(base,dword(sat_add(base,108))) && (offset & sat_sub(alignment,1)) == 0,"Invalid DEX data offset",offset);
     bytes_at(offset,count)
 }
+fn begin_cursor(at:u64) -> unit needs { native } {
+    if cell(DEX_FILES) != 0 { save(CURSOR_LIMIT,get(dex_file(at),1)) };
+    save(CURSOR,at)
+}
 fn next_byte() -> u64[0..=255] needs { native } {
+    if cell(DEX_FILES) != 0 && cell(CURSOR) >= cell(CURSOR_LIMIT) { stop("Truncated DEX data",cell(CURSOR)) };
     let n = octet(cell(CURSOR));
     bump(CURSOR,1);
     n
@@ -239,4 +256,4 @@ fn uleb() -> u64 needs { native } {
     }
 }
 export fn image_start() -> u64 { IMAGE }
-export fn image_limit() -> u64 { IMAGE - 8 }
+export fn image_limit() -> u64 { 16777216 - 8 }

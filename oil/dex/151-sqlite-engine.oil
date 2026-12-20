@@ -1,0 +1,347 @@
+// A connection belongs to one inode or to a single anonymous database.
+// Handles for the same linked file see the same transaction state. Open
+// unlinked files and anonymous databases never reappear in a snapshot.
+const SQL_NODE_CONNECTION:u64 = MEASURED_W;
+const SQL_DATA_VERSION:u64 = FONT;
+const SQL_VOLUME:u64 = X;
+const SQL_REQUESTED:u64 = Y;
+const SQL_NO_ROOM:u64 = HAS_FILL;
+const SQL_CREATE:u64 = 268435456;
+const SQL_READONLY:u64 = 1;
+const SQL_WAL:u64 = 536870912;
+const SQL_EXEC:u64 = 1;
+const SQL_INSERT:u64 = 2;
+const SQL_UPDATE:u64 = 3;
+const SQL_LONG:u64 = 4;
+const SQL_STRING:u64 = 5;
+const SQL_CURSOR:u64 = 6;
+const SQL_COMPILE:u64 = 7;
+const SQL_PRAGMA:u64 = 8;
+
+fn sql_directory() -> u64 needs { native } {
+    let dir = join(app_directory(),text("/databases"));
+    ensure_directory(dir);
+    dir
+}
+fn sql_path(name:u64) -> u64 needs { native } {
+    if name == 0 { null_pointer() } else {
+    if length(name) != 0 && unit_at(address(name),0) == 47 { clean_path(name) } else {
+    if !file_component(name) { illegal_argument("Invalid database name") } else {
+        combine_path(sql_directory(),name)
+    }}}
+}
+fn sql_limit(conn:u64,kind:u64,limit:u64) -> unit needs { native } {
+    let previous = sqlite_control(conn,"limit",kind,limit);
+}
+private fn sql_connection(node:u64) -> u64 needs { native } {
+    let existing = if node == 0 { 0 } else { prop(node,SQL_NODE_CONNECTION) };
+    if existing != 0 { existing } else {
+    if cell(SQL_CONNECTIONS) >= SQL_MAX_OPEN { sql_error(14,text("Too many open databases")) } else {
+        let conn = new_object(JAVA_OBJECT,WORD);
+        let size = if node == 0 { 0 } else { prop(node,ARRAY_LENGTH) };
+        let start = if size == 0 { 0 } else { file_data(node) };
+        charge(sat_add(128,size/8));
+        let rc = sqlite_open(conn,start,size,FS_BYTES,SQL_ENGINE_PAGES,SQL_INTERVAL);
+        if rc != 0 { sql_error(rc,text("Cannot open database")) } else {
+            bump(SQL_CONNECTIONS,1);
+            set(conn,PARENT,node);
+            set(conn,H,25);
+            set(conn,SQL_REQUESTED,FS_BYTES);
+            if node != 0 { set(node,SQL_NODE_CONNECTION,conn) };
+            // sqlite3_limit: bytes, SQL bytes, columns, expression depth,
+            // compound SELECTs, VM opcodes, function arguments, attachments,
+            // LIKE bytes, bind index, trigger depth and worker count.
+            sql_limit(conn,0,FS_BYTES); sql_limit(conn,1,FS_BYTES);
+            sql_limit(conn,2,SQL_MAX_COLUMNS); sql_limit(conn,3,100);
+            sql_limit(conn,4,64); sql_limit(conn,5,32768);
+            sql_limit(conn,6,127); sql_limit(conn,7,0);
+            sql_limit(conn,8,4096); sql_limit(conn,9,SQL_MAX_BINDINGS);
+            sql_limit(conn,10,32); sql_limit(conn,11,0);
+            conn
+        }
+    }}
+}
+// COMMIT can fail with an active transaction. Always roll it back before
+// delivering the error, without overwriting the original guest exception.
+fn sql_rollback(conn:u64) -> unit needs { native } {
+    if sqlite_control(conn,"autocommit",0,0) == 0 {
+        let sql = text("ROLLBACK");
+        save(SQL_PROGRESS,256);
+        if sqlite_prepare(conn,address(sql),length(sql)) == 0 {
+            let rollback = sqlite_control(conn,"step",0,0);
+            let released = sqlite_control(conn,"finish",prop(conn,H),0);
+        }
+    }
+}
+// Called before dead objects are reclaimed. Never raise a new exception
+// or run guest code here, even when unwinding a failed helper callback.
+fn sql_close_database(db:u64) -> unit needs { native } {
+    let conn = prop(db,TAG);
+    if conn != 0 {
+        let node = prop(conn,PARENT);
+        set(db,TAG,0);
+        set(conn,W,sat_sub(prop(conn,W),1));
+        if prop(conn,W) == 0 {
+            if node != 0 { set(node,SQL_NODE_CONNECTION,0) };
+            let closed = sqlite_control(conn,"close",0,0);
+            save(SQL_CONNECTIONS,sat_sub(cell(SQL_CONNECTIONS),1))
+        } else {
+            if prop(conn,LAST) == db {
+                sql_rollback(conn);
+                sql_clear_transaction(conn)
+            }
+        }
+    }
+}
+fn sql_can_use(db:u64) -> bool needs { native } {
+    let conn = prop(db,TAG);
+    if conn == 0 || prop(conn,ENABLED) != 0 {
+        let failed = sql_state("Database is closed"); false
+    } else {
+    if prop(conn,LAST) != 0 && (prop(conn,LAST) != db || prop(conn,TAG) != current_thread()) {
+        let failed = sql_error(5,text("Database is locked")); false
+    } else { true }}
+}
+private fn sql_capacity(conn:u64) -> u64 needs { native } {
+    let node = prop(conn,PARENT);
+    if node == 0 || prop(node,PARENT) == 0 { FS_BYTES } else {
+        min(FS_BYTES,sat_add(file_available(node),prop(node,ARRAY_LENGTH)))
+    }
+}
+// Give SQLite the volume's current page budget so SQLITE_FULL can roll
+// back the failing statement. Recompute when another guest file changes.
+fn sql_resize_limit(db:u64) -> u64 needs { native } {
+    let conn = prop(db,TAG);
+    let space = sql_capacity(conn);
+    set(conn,SQL_VOLUME,sat_add(space,1));
+    let page = sql_statement(db,text("PRAGMA page_size"),0,SQL_LONG,0,false);
+    if page == 0 { 0 } else {
+        let requested = sat_add(prop(conn,SQL_REQUESTED),sat_sub(page,1))/page;
+        let available = space/page;
+        set(conn,SQL_NO_ROOM,bit(available == 0));
+        let pages = max(1,min(requested,available));
+        let actual = sql_statement(db,join(text("PRAGMA max_page_count="),decimal(pages)),0,SQL_LONG,0,false);
+        if cell(EXCEPTION_REF) != 0 { 0 } else {
+        if actual > max(1,available) {
+            // Another file consumed space during an uncommitted write.
+            // SQLite cannot lower max_page_count below its current size.
+            sql_rollback(conn);
+            set(conn,SQL_VOLUME,LONG_BITS);
+            sql_error(13,text("Database or disk is full"))
+        } else { wrap_mul(actual,page) }}
+    }
+}
+private fn sql_publish(conn:u64) -> u64 needs { native } {
+    let node = prop(conn,PARENT);
+    set(conn,INK,0);
+    if node == 0 || prop(node,PARENT) == 0 { 0 } else {
+        let version = sqlite_control(conn,"data_version",0,0);
+        // TEMP schema writes and no-op statements leave main unchanged.
+        if version != 0 && version == prop(conn,SQL_DATA_VERSION) { 0 } else {
+            let size = sqlite_control(conn,"serialize",0,0);
+            charge(sat_add(1,size/8));
+            if size > FS_BYTES || !resize_file(node,size) {
+                // The private tree may have grown since the transaction
+                // began. Do not expose a commit the volume cannot retain.
+                set(conn,ENABLED,1);
+                sql_error(13,text("Database or disk is full"))
+            } else {
+                if size != 0 {
+                    let dest = SHADOW*8;
+                    let copied = sqlite_control(conn,"serialize",dest,size);
+                    check(copied == size,"Invalid SQLite snapshot size",size);
+                    write_file_span(node,0,dest,size)
+                };
+                set(conn,SQL_DATA_VERSION,version);
+                set(node,FS_TIME,wall_time_ms());
+                file_changed(node); 0
+            }
+        }
+    }
+}
+private fn sql_bind_value(conn:u64,index:u64,value:u64) -> u64 needs { native } {
+    let k = kind_of(value);
+    if value == 0 { sqlite_bind(conn,index,5,0,0) } else {
+    if k == ARRAY && type_second_letter(type_of(value)) == 66 {
+        let size = array_size(value);
+        charge(size);
+        if size > SQL_MAX_BLOB { 18 } else { sqlite_bind(conn,index,4,array_byte_address(value,0,size),size) }
+    } else {
+    if numeric(k) || k == BOOLEAN {
+        let raw = prop(value,TITLE);
+        let real = k == DOUBLE || k == FLOAT;
+        let bits = if k == FLOAT { f64_promote_f32_bits(raw) } else {
+            if k == DOUBLE || k == LONG { raw } else { long_word(raw) }
+        };
+        sqlite_bind(conn,index,if real { 2 } else { 1 },bits & WORD,bits/4294967296)
+    } else {
+        let str = stringify(value);
+        charge(length(str));
+        sqlite_bind(conn,index,3,address(str),length(str))
+    }}}
+}
+private fn sql_bind_values(conn:u64,values:u64,n:u64) -> u64 needs { native } {
+    if values == 0 { 0 } else {
+        let count = prop(values,ARRAY_LENGTH);
+        if count > n { 25 } else {
+            fold i in range(count) with rc = 0 {
+                if rc != 0 { rc } else {
+                    let v = if kind_of(values) == ARRAY { cell(array_entry(values,i)) } else { cell(sql_at(values,i)) };
+                    sql_bind_value(conn,sat_add(i,1),v)
+                }
+            }
+        }
+    }
+}
+private fn sql_step(conn:u64,mode:u64,cursor:u64) -> u64 needs { native } {
+    save(SQL_RESULT,0);
+    if mode == SQL_COMPILE { save(SQL_RESULT,sqlite_control(conn,"parameters",0,0)); 0 } else {
+    if mode == SQL_CURSOR { sql_collect_cursor(conn,cursor) } else {
+        let rc = sqlite_control(conn,"step",0,0);
+        if mode == SQL_LONG || mode == SQL_STRING {
+            if rc != 100 { rc } else {
+                if mode == SQL_LONG { save(SQL_RESULT,sqlite_column(conn,0,"int64",0,0)) } else {
+                    save(SQL_RESULT,sqlite_column(conn,0,"text",0,SQL_MAX_TEXT))
+                };
+                if mode == SQL_STRING && cell(SQL_RESULT) == 0 && sqlite_column(conn,0,"type",0,0) != 5 { 18 } else { 0 }
+            }
+        } else {
+        if rc == 100 && mode == SQL_PRAGMA { 0 } else {
+        if rc != 101 { if rc == 100 { 1 } else { rc } } else {
+            if mode == SQL_INSERT || mode == SQL_UPDATE {
+                let changed = sqlite_control(conn,"changes",0,0);
+                save(SQL_RESULT,if mode == SQL_UPDATE { changed } else {
+                    if changed == 0 { LONG_BITS } else { sqlite_control(conn,"rowid",0,0) }
+                })
+            };
+            0
+        }}}
+    }}
+}
+private fn sql_failed(rc:u64,quiet:bool,message:u64) -> u64 needs { native } {
+    if quiet { save(SQL_RC,rc); LONG_BITS } else {
+        let detail = if message == 0 || matches(message,"not an error") {
+            if rc == 25 { text("Bind index out of range") } else { text("SQLite statement failed") }
+        } else { message };
+        sql_error(rc,detail)
+    }
+}
+fn sql_execute(db:u64,sql:u64,values:u64,mode:u64,cursor:u64,quiet:bool) -> u64 needs { native } {
+    if sql == 0 { null_pointer() } else {
+    if !sql_can_use(db) { 0 } else {
+        let conn = prop(db,TAG);
+        let volume = prop(conn,SQL_VOLUME);
+        if volume != 0 && volume != sat_add(sql_capacity(conn),1) {
+            let adjusted = sql_resize_limit(db);
+        };
+        if cell(EXCEPTION_REF) != 0 { 0 } else { sql_statement(db,sql,values,mode,cursor,quiet) }
+    }}
+}
+private fn sql_statement(db:u64,sql:u64,values:u64,mode:u64,cursor:u64,quiet:bool) -> u64 needs { native } {
+    let conn = prop(db,TAG);
+    charge(sat_add(16,length(sql)));
+    save(SQL_PROGRESS,2048);
+    let prepare = sqlite_prepare(conn,address(sql),length(sql));
+    if prepare != 0 { sql_failed(prepare,quiet,sqlite_column(conn,0,"error",0,4096)) } else {
+        let readonly = sqlite_control(conn,"readonly",0,0) != 0;
+        let count = sqlite_control(conn,"parameters",0,0);
+        let status = if (prop(db,BOLD) != 0 || sql_readonly(conn)) && !readonly && mode != SQL_COMPILE { 8 } else {
+        if prop(conn,SQL_NO_ROOM) != 0 && !readonly && mode != SQL_COMPILE { 13 } else {
+            if count > SQL_MAX_BINDINGS { 18 } else { sql_bind_values(conn,values,count) }
+        }};
+        let rc = if status != 0 { status } else { sql_step(conn,mode,cursor) };
+        let result = cell(SQL_RESULT);
+        let cache = mode == SQL_COMPILE || mode == SQL_CURSOR || mode == SQL_INSERT || mode == SQL_UPDATE;
+        let done = sqlite_control(conn,"finish",prop(conn,H),bit(cache));
+        let code = if rc == 0 { done } else { rc };
+        let message = if code == 0 || quiet { 0 } else { sqlite_column(conn,0,"error",0,4096) };
+        // OR FAIL can commit changes made before the constraint error.
+        // Ask SQLite whether the main database changed even on failure.
+        if status == 0 && mode != SQL_COMPILE {
+            let auto = sqlite_control(conn,"autocommit",0,0) != 0;
+            // Guest SQL can open a transaction with BEGIN or SAVEPOINT
+            // directly. Keep the same ownership checks as the Java APIs.
+            if !auto && prop(conn,LAST) == 0 {
+                set(conn,LAST,db); set(conn,TAG,current_thread())
+            };
+            if auto && prop(conn,FIRST) == 0 && prop(conn,LAST) != 0 {
+                set(conn,LAST,0); set(conn,TAG,0)
+            };
+            if !readonly { set(conn,INK,1) };
+            if prop(conn,INK) != 0 && auto {
+                let saved = sql_publish(conn);
+            }
+        };
+        if code != 0 && cell(EXCEPTION_REF) == 0 { sql_failed(code,quiet,message) } else { result }
+    }
+}
+fn sql_run(db:u64,sql:u64,mode:u64) -> u64 needs { native } {
+    sql_execute(db,sql,0,mode,0,false)
+}
+fn sql_version(db:u64) -> u64 needs { native } { sql_run(db,text("PRAGMA user_version"),SQL_LONG) & WORD }
+fn sql_set_version(db:u64,version:u64) -> u64 needs { native } {
+    sql_run(db,join(text("PRAGMA user_version = "),decimal(version)),SQL_EXEC)
+}
+fn sql_logging(db:u64,enable:bool) -> u64 needs { native } {
+    if !sql_can_use(db) { 0 } else {
+        let conn = prop(db,TAG);
+        if prop(conn,FIRST) != 0 { sql_state("Cannot change journal mode in a transaction") } else {
+        if prop(db,BOLD) != 0 || prop(conn,PARENT) == 0 { 0 } else {
+            let mode = sql_run(db,text(if enable { "PRAGMA journal_mode=WAL" } else { "PRAGMA journal_mode=DELETE" }),SQL_STRING);
+            let wal = mode != 0 && ascii_matches(mode,"WAL");
+            set(conn,BOLD,bit(wal)); bit(wal)
+        }}
+    }
+}
+private fn sql_open_node(node:u64,path:u64,factory:u64,flags:u64,fallback:bool,recover:bool) -> u64 needs { native } {
+    let ro = (flags & SQL_READONLY) != 0 || fallback && node != 0 && !file_mode(node,FS_WRITE);
+    if node != 0 && (file_mode(node,FS_DIR) || !file_mode(node,FS_READ) || !ro && !file_mode(node,FS_WRITE)) {
+        sql_error(14,text("Cannot open database file"))
+    } else {
+        let conn = sql_connection(node);
+        if conn == 0 { 0 } else {
+            let db = new_object(SQLITE_DB,type_named(text("Landroid/database/sqlite/SQLiteDatabase;")));
+            set(db,TAG,conn); set(db,TITLE,path); set(db,FIRST,factory); set(db,BOLD,bit(ro));
+            set(conn,W,sat_add(prop(conn,W),1));
+            if prop(conn,W) == 1 {
+                if !ro && (node == 0 || prop(node,ARRAY_LENGTH) == 0) {
+                    let page = sql_run(db,text("PRAGMA page_size=4096"),SQL_PRAGMA);
+                };
+                if cell(EXCEPTION_REF) == 0 {
+                    let temp = sql_run(db,text("PRAGMA temp_store=MEMORY"),SQL_PRAGMA);
+                };
+                if cell(EXCEPTION_REF) == 0 && node != 0 && prop(node,ARRAY_LENGTH) != 0 {
+                    // Let SQLite parse the saved file header. Only a real
+                    // corruption result is routed to DatabaseErrorHandler.
+                    save(SQL_RC,0);
+                    let version = sql_statement(db,text("PRAGMA user_version"),0,SQL_LONG,0,recover);
+                    if recover && cell(SQL_RC) != 0 {
+                        let rc = cell(SQL_RC) & 255;
+                        if rc == 11 || rc == 26 { sql_close_database(db) } else {
+                            let failed = sql_failed(rc,false,sqlite_column(conn,0,"error",0,4096));
+                        }
+                    }
+                };
+                if cell(EXCEPTION_REF) == 0 && prop(db,TAG) != 0 {
+                    let limit = sql_resize_limit(db);
+                    set(conn,SQL_DATA_VERSION,sqlite_control(conn,"data_version",0,0))
+                }
+            };
+            if cell(EXCEPTION_REF) == 0 && prop(db,TAG) != 0 && (flags & SQL_WAL) != 0 {
+                let logging = sql_logging(db,true);
+            };
+            if cell(EXCEPTION_REF) != 0 { sql_close_database(db); 0 } else { db }
+        }
+    }
+}
+fn sql_open(path:u64,factory:u64,flags:u64,fallback:bool,recover:bool) -> u64 needs { native } {
+    if path == 0 { null_pointer() } else {
+    if matches(path,":memory:") { sql_open_node(0,path,factory,flags,false,false) } else {
+        let hit = file_lookup(path,false);
+        let node = if (flags & SQL_CREATE) != 0 && (flags & SQL_READONLY) == 0 { make_regular(hit) } else { hit.node };
+        if node == 0 || prop(node,ARRAY_LENGTH) > FS_BYTES { sql_error(14,text("Cannot open database file")) } else {
+            if hit.node == 0 { file_changed(node) };
+            sql_open_node(node,path,factory,flags,fallback,recover)
+        }
+    }}
+}

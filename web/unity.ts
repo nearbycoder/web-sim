@@ -10,6 +10,7 @@ type GameWindow = Window & {
   simSave?: () => void
   simFrame?: () => void
   simGL?: WebGL2RenderingContext
+  simTouch?: boolean
 }
 
 export function unity(launch: Launch): Session {
@@ -63,6 +64,7 @@ export function unity(launch: Launch): Session {
     if (!oil.unity_loaded(ticket)) return
     const host = page()
     if (!host) return launch.error('The WebGL host failed to load.')
+    oil.game_touch(!!host.simTouch)
     function rendererReady(ready: boolean) {
       const early = host?.simGL
       if (!oil.unity_inspect(!!early, ready)) return false
@@ -97,9 +99,10 @@ export function unity(launch: Launch): Session {
   start(); launch.mount.append(frame)
   return {
     resize, sound, quality, framebuffer, capture: framebuffer, ...input,
-    async snapshot() {
+    async snapshot(maxWidth = 0) {
       const target = canvas(), before = screen
-      const request = oil.unity_snapshot(!!target, !!target && sizing.capture(screen, target, true, true) === 'copy')
+      const request = oil.unity_snapshot(!!target, !!target && sizing.capture(screen, target, true, true) === 'copy',
+        target?.width ?? 0, target?.height ?? 0, maxWidth)
       if (target && request === 'copy') return target
       if (!target || request !== 'wait') throw new Error(request)
       let timeout = 0

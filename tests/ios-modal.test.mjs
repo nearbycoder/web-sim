@@ -8,6 +8,7 @@ import { byId,metrics } from '../runtime/devices.mjs'
 // or native font dependency. Measure in logical points, like the recognizer.
 const script=buildSync({stdin:{contents:`
   export {iosSheet} from './web/ios-modal'
+  export {iosMenu} from './web/ios-menu'
   export {Paint} from './web/paint'
 `,resolveDir:process.cwd()},bundle:true,format:'iife',globalName:'ui',write:false}).outputFiles[0].text
 const realm={
@@ -16,7 +17,7 @@ const realm={
   Image:class {complete=true;naturalWidth=96},
 }
 runInNewContext(script,realm)
-const {Paint,iosSheet}=realm.ui
+const {Paint,iosSheet,iosMenu}=realm.ui
 const display=metrics(byId.get('iphone-15'))
 function draw(tree,m=display,options={}) {
   const events=[],labels=[],boxes=[]
@@ -36,7 +37,7 @@ function draw(tree,m=display,options={}) {
     assert.ok(hit.x>=m.left&&hit.x+hit.width<=m.width-m.right+.01,hit.label+' exceeds horizontal safe area')
     assert.ok(hit.y>=m.top&&hit.y+hit.height<=m.height-m.bottom+.01,hit.label+' exceeds vertical safe area')
   }
-  return {p,labels,boxes,maxScroll,events,hit:label=>p.controls.find(n=>n.label===label)}
+  return {p,labels,boxes,maxScroll,events,hit:label=>p.controls.find(n=>n.label===label),menu:m=>iosMenu(args,m)}
 }
 const text=(text,size=15)=>({kind:'text',text,font:{family:'Medium',size}})
 const image=system=>({kind:'image',system})
@@ -114,6 +115,45 @@ test('picker and search actions retain their guest labels and disabled choices h
   hit('First').perform()
   hit('Sample').perform()
   assert.deepEqual(events,['focus 24',20,23])
+})
+
+test('menu pickers show one current value and retain a full row target beside compact pickers',()=>{
+  const children=['System','New York','SF Rounded','Avenir Next','Georgia','Charter','Helvetica Neue','SF Mono','Menlo']
+    .map((name,i)=>({...text(name),action:10+i,selected:i===6}))
+  const font={kind:'picker',text:'Font',action:20,style:'menu',children}
+  const compact={kind:'picker',children:['Auto','Dark','Light'].map((name,i)=>({...text(name),action:21+i,selected:i===0}))}
+  const page={sheet:1,collection:'form',elements:[compact,font]}
+  const screens=[...byId.values()].filter(d=>d.os==='ios').flatMap(d=>
+    (d.inner?[false,true]:[false]).flatMap(open=>[false,true].map(rotated=>metrics(d,open,rotated))))
+  for(const m of screens){
+    const {hit,labels,events,menu}=draw([page],m,{dark:m.pad})
+    const row=hit('Font')
+    assert.ok(row?.height>=44&&row.width>=hit('Auto').width*2)
+    assert.ok(row.y>=hit('Auto').y+hit('Auto').height)
+    const title=labels.find(n=>n.text==='Font'),value=labels.find(n=>n.text==='Helvetica Neue')
+    assert.equal(title.y,value.y)
+    assert.ok(title.x<value.x)
+    for(const c of children){
+      assert.ok(!hit(c.text))
+      if(!c.selected)assert.ok(!labels.some(n=>n.text===c.text))
+    }
+    hit('Dark').perform()
+    row.perform()
+    const popover={items:children,anchor:row,worker:true,scroll:0,limit:0}
+    menu(popover)
+    assert.ok(!hit('Font')&&!hit('Dark'))
+    assert.equal(hit('System')?.height,44)
+    if(popover.limit){popover.scroll=popover.limit;menu(popover)}
+    assert.equal(hit('Menlo')?.height,44)
+    hit('Menlo').perform()
+    assert.deepEqual(events,[22,20,18])
+  }
+  const disabled=draw([{...page,elements:[{...font,disabled:true}]}])
+  assert.ok(!disabled.hit('Font'))
+  const hidden=draw([{...page,elements:[{...font,text:'',accessibility:'Font'}]}])
+  assert.ok(hidden.hit('Font'))
+  assert.ok(!hidden.labels.some(n=>n.text==='Font'))
+  assert.equal(hidden.labels.filter(n=>n.text==='Helvetica Neue').length,1)
 })
 
 test('sheet grouping keeps source line gutters, diff counts, metadata and separate headings intact',()=>{

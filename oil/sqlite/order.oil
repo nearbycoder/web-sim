@@ -1,0 +1,200 @@
+// Resolve ORDER BY positions, aliases and collations once. Keep the computed
+// keys on temporary entries, leaving the original rows and statement intact.
+const SORT_BASE:u64 = 1460;
+const SORT_ROWS:u64 = 3366;
+record MergeCursor(left:u64, right:u64);
+record SortKey(values:u64, collation:u64, desc:bool, first:bool);
+record SortPlan(values:u64, collation:u64, desc:bool, first:bool, terms:u64, extra:u64, buffer:u64);
+extern fn word_buffer(length:u64) -> u64 needs {native};
+
+private fn order_terms(order:u64, columns:u64, definitions:u64, ctx:u64) -> u64 needs {native} {
+    let names = new_map();
+    for i in range(size(columns)) {
+        let name = lower(item(columns, i));
+        if !map_has(names, name) { map_set(names, name, integer(i)) }
+    };
+    let terms = array();
+    for j in range(size(order)) {
+        let clause = item(order, j);
+        let term = object();
+        let expr = prop(clause, "expr");
+        let info = expression_info(expr, ctx);
+        put(term, "expr", expr);
+        while is_text(prop(prop(term, "expr"), "type"), "COLLATE") {
+            put(term, "expr", prop(prop(term, "expr"), "expr"))
+        };
+        let inner = prop(term, "expr");
+        let kind = prop(inner, "type");
+        let index = if columns != 0 && is_text(kind, "LIT") && is_integer64(prop(inner, "value")) {
+            let position = integer_bits(prop(inner, "value"));
+            if position == 0 || position > size(columns) { sql_error("ORDER BY term out of range", 0) };
+            integer(sat_sub(position, 1))
+        } else {
+        if is_text(kind, "COL") && prop(inner, "table") == 0 { map_get(names, lower(prop(inner, "name"))) }
+        else { 0 }};
+        let collation = if info.explicit || index == 0 || definitions == 0 { info.collation }
+            else { prop(by_key(definitions, index), "collate") };
+        let desc = truth(prop(clause, "desc"));
+        let first = prop(clause, "nullsFirst");
+        put(term, "index", index);
+        put(term, "values", array());
+        put(term, "collation", collation);
+        put_bool(term, "desc", desc);
+        put_bool(term, "nullsFirst", if first == 0 { !desc } else { truth(first) });
+        append(terms, term)
+    };
+    terms
+}
+
+private fn sort_key(term:u64) -> SortKey needs {native} {
+    SortKey(prop(term, "values"), prop(term, "collation"), truth(prop(term, "desc")), truth(prop(term, "nullsFirst")))
+}
+
+private fn compare_key(key:SortKey, a:u64, b:u64) -> u64 needs {native} {
+    let av = item(key.values, a);
+    let bv = item(key.values, b);
+    if same(av, bv) { EQUAL } else {
+    if av == 0 || bv == 0 {
+        if (av == 0) == key.first { LESS } else { GREATER }
+    } else {
+        if key.desc { compare_values(bv, av, key.collation) } else { compare_values(av, bv, key.collation) }
+    }}
+}
+
+private fn compare_positions(plan:SortPlan, a:u64, b:u64) -> u64 needs {native} {
+    let cmp = compare_key(SortKey(plan.values, plan.collation, plan.desc, plan.first), a, b);
+    if cmp != EQUAL || plan.extra == 0 { cmp } else {
+        fold i in range(plan.extra) with order = EQUAL {
+            if order != EQUAL { order } else {
+                compare_key(sort_key(item(plan.terms, sat_add(i, 1))), a, b)
+            }
+        }
+    }
+}
+
+// The scratch area holds only row positions, never values or host handles.
+// Large result sets spill to a temporary typed array without limiting SQL.
+private fn position_at(buffer:u64, offset:u64) -> u64 needs {native} {
+    if buffer == 0 { cell(sat_add(SORT_BASE, offset)) } else { element_at(buffer, offset) }
+}
+
+private fn set_position(buffer:u64, offset:u64, row:u64) -> unit needs {native} {
+    if buffer == 0 { save(sat_add(SORT_BASE, offset), row) } else { set_element(buffer, offset, row) }
+}
+
+// Merge adjacent runs. Equal keys, including equal NULLs, always take the
+// earlier input row. Only unboxed positions move between the two buffers.
+private fn merge_run(plan:SortPlan, input:u64, target:u64, start:u64, mid:u64, end:u64) -> unit needs {native} {
+    let saved = mark();
+    let done = fold i in range(sat_sub(end, start)) with pos = MergeCursor(start, mid) {
+        reset(saved);
+        let a = if pos.left < mid { position_at(plan.buffer, sat_add(input, pos.left)) } else { 0 };
+        let b = if pos.right < end { position_at(plan.buffer, sat_add(input, pos.right)) } else { 0 };
+        let out = sat_add(target, sat_add(start, i));
+        if pos.right == end || (pos.left < mid && compare_positions(plan, a, b) != GREATER) {
+            set_position(plan.buffer, out, a);
+            MergeCursor(sat_add(pos.left, 1), pos.right)
+        } else {
+            set_position(plan.buffer, out, b);
+            MergeCursor(pos.left, sat_add(pos.right, 1))
+        }
+    };
+    reset(saved)
+}
+
+private fn monotone(plan:SortPlan, count:u64) -> u64 needs {native} {
+    let saved = mark();
+    let direction = fold i in range(sat_sub(count, 1)) with order = EQUAL {
+        if order == UNKNOWN { order } else {
+            reset(saved);
+            let cmp = compare_positions(plan, i, sat_add(i, 1));
+            let dir = if cmp == GREATER { GREATER } else { LESS };
+            if order == EQUAL || dir == order { dir } else { UNKNOWN }
+        }
+    };
+    reset(saved);
+    direction
+}
+
+private fn sort_positions(plan:SortPlan, n:u64) -> u64 needs {native} {
+    for i in range(n) { set_position(plan.buffer, i, i) };
+    let passes = sat_sub(64, leading_zeros(sat_sub(n, 1)));
+    fold step in range(passes) with input = 0 {
+        let target = if input == 0 { n } else { 0 };
+        let width = power_of_two(step);
+        let span = sat_add(width, width);
+        let runs = if span == 0 { 0 } else { sat_add(1, sat_sub(n, 1) / span) };
+        for j in range(runs) {
+            let start = wrap_mul(span, j);
+            let last = sat_add(start, span);
+            let end = if last < n { last } else { n };
+            let middle = sat_add(start, width);
+            merge_run(plan, input, target, start, if middle < end { middle } else { end }, end)
+        };
+        target
+    }
+}
+
+private fn sorted_rows(entries:u64, terms:u64) -> u64 needs {native} {
+    let n = size(entries);
+    let buffer = if n > SORT_ROWS { word_buffer(sat_add(n, n)) } else { 0 };
+    let key = sort_key(item(terms, 0));
+    let plan = SortPlan(key.values, key.collation, key.desc, key.first, terms, sat_sub(size(terms), 1), buffer);
+    let direction = monotone(plan, n);
+    let offset = if direction == UNKNOWN { sort_positions(plan, n) } else { 0 };
+    let rows = array();
+    let saved = mark();
+    for i in range(n) {
+        reset(saved);
+        let position = if direction == UNKNOWN { position_at(buffer, sat_add(offset, i)) } else {
+            if direction == GREATER { sat_sub(n, sat_add(i, 1)) } else { i }
+        };
+        append(rows, prop(item(entries, position), "row"))
+    };
+    reset(saved);
+    rows
+}
+
+fn selected_rows(db:u64, entries:u64, order:u64, columns:u64, definitions:u64,
+                 bindings:u64, ctes:u64) -> u64 needs {native} {
+    let ctx = if size(entries) == 0 { 0 } else { prop(item(entries, 0), "ctx") };
+    let terms = order_terms(order, columns, definitions, ctx);
+    let saved = mark();
+    for i in range(size(entries)) {
+        reset(saved);
+        let entry = item(entries, i);
+        for j in range(size(terms)) {
+            let term = item(terms, j);
+            let index = prop(term, "index");
+            let key = if index == 0 {
+                eval_node(db, prop(term, "expr"), prop(entry, "ctx"), bindings, ctes)
+            } else { by_key(prop(entry, "row"), index) };
+            append(prop(term, "values"), key)
+        }
+    };
+    reset(saved);
+    sorted_rows(entries, terms)
+}
+
+// UPDATE and DELETE choose the same candidate indices before mutating rows.
+export fn write_indices(db:u64, table:u64, alias:u64, stmt:u64, bindings:u64) -> u64 needs {native} {
+    let rows = prop(table, "rows");
+    let entries = array();
+    let predicate = prop(stmt, "where");
+    let order = prop(stmt, "orderBy");
+    let source = write_source(table, alias);
+    let sources = single(source);
+    let filter = row_filter(source, predicate, bindings);
+    let evaluate = predicate != 0 && filter.op == 0;
+    let saved = mark();
+    for i in range(size(rows)) {
+        reset(saved);
+        let row = item(rows, i);
+        if filter.op != 0 && !keep_row(filter, row) { continue };
+        let ctx = if evaluate || order != 0 { joined_context(sources, single(row), 0) } else { 0 };
+        if evaluate && !sql_true(eval_node(db, predicate, ctx, bindings, 0)) { continue };
+        append(entries, if order == 0 { integer(i) } else { order_entry(integer(i), ctx) })
+    };
+    reset(saved);
+    if order == 0 { entries } else { selected_rows(db, entries, order, 0, 0, bindings, 0) }
+}

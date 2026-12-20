@@ -1,0 +1,139 @@
+// Cancellation is synchronous and can re-enter the same bag, subscription
+// or subject. Always detach the action before calling out to the guest.
+export fn cancel(g:u64, s:u64, captured:u64) -> unit needs {native} {
+    if !flag(s,"cancelled") {
+        put_bool(s,"cancelled",true);
+        let action = prop(captured,"action");
+        put(captured,"action",0);
+        if action != 0 { cancel_callback(g,action) }
+    }
+}
+
+export fn cancellable(g:u64, action:u64) -> u64 needs {native} {
+    let s = object();
+    put_bool(s,"cancelled",false);
+    put_number(s,"retainCount",1);
+    put_number(s,"ref",0);
+    let cb = if is_function(action) || is_number(action) || is_text(prop(action,"kind"),"swift") {
+        capture_if_set(g,action)
+    } else { 0 };
+    let captured = object();
+    put(captured,"action",cb);
+    bind(g,s,"cancel","cancel",captured);
+    let ref = guest_object(g,"AnyCancellable",s);
+    put(s,"ref",ref);
+    ref
+}
+
+// Swift inout storage addresses have no Foundation container. A guest-local
+// map owns their sets, independently of the JS or Objective-C bags.
+export fn store(g:u64, token:u64, bag:u64) -> unit needs {native} {
+    let ref = if is_number(token) { token } else { prop(token,"ref") };
+    let resolved = if is_nil(ref) { token } else { ref };
+    if is_set(bag) { set_add(bag,resolved) } else {
+    if is_array(bag) { append(bag,resolved) } else {
+    if is_number(bag) && truth(bag) {
+        let rec = guest_record(g,bag);
+        let values = prop(rec,"value");
+        if is_array(values) {
+            let name = prop(rec,"name");
+            let unique = is_text(name,"NSSet") || is_text(name,"NSMutableSet");
+            if !unique || !includes(values,ref) { append(values,ref) }
+        } else {
+            if is_nil(prop(g,"_cancellableBags")) { put(g,"_cancellableBags",new_map()) };
+            let bags = prop(g,"_cancellableBags");
+            if map_get(bags,bag) == 0 { map_set(bags,bag,new_set()) };
+            set_add(map_get(bags,bag),ref)
+        }
+    }}}
+}
+
+private fn take_set(bag:u64) -> u64 needs {native} {
+    let values = map_values(bag);
+    map_clear(bag);
+    values
+}
+private fn take_bag(g:u64, bag:u64) -> u64 needs {native} {
+    if is_set(bag) { take_set(bag) } else {
+    if is_array(bag) { drain(bag) } else {
+    if is_number(bag) && truth(bag) {
+        let values = guest_value(g,bag);
+        if is_array(values) { drain(values) } else {
+            let bags = prop(g,"_cancellableBags");
+            let group = if is_nil(bags) { 0 } else { map_get(bags,bag) };
+            if group == 0 { 0 } else {
+                map_delete(bags,bag);
+                take_set(group)
+            }
+        }
+    } else { 0 }}}
+}
+export fn cancel_bag(g:u64, bag:u64) -> unit needs {native} {
+    let values = take_bag(g,bag);
+    let saved = mark();
+    for i in range(size(values)) {
+        reset(saved);
+        cancel_if_set(cancel_state(g,item(values,i)))
+    }
+}
+
+fn stop(link:u64) -> unit needs {native} {
+    let action = prop(link,"unsubscribe");
+    put(link,"unsubscribe",0);
+    if truth(action) { call0(action) }
+}
+fn start(pub:u64, sub:u64, link:u64) -> unit needs {native} {
+    // A current value, a synchronous failure or a prefix can finish
+    // before subscribe() has returned its cleanup function.
+    let unsub = invoke1(pub,"subscribe",sub);
+    put(link,"unsubscribe",unsub);
+    if flag(link,"cancelled") { stop(link) }
+}
+export fn cancel_sink(g:u64, sub:u64) -> unit needs {native} {
+    put_bool(sub,"cancelled",true);
+    stop(sub)
+}
+export fn complete_sink(g:u64, sub:u64, cb:u64, c:u64) -> unit needs {native} {
+    if !flag(sub,"cancelled") {
+        put_bool(sub,"cancelled",true);
+        put(sub,"unsubscribe",0);
+        send_completion(g,cb,c)
+    }
+}
+export fn receive_sink(g:u32, sub:u32, cb:u32, v:u32) -> unit needs {native} {
+    if !flag(sub,"cancelled") { send_value(g,cb,v) }
+}
+export fn sink(g:u64, source:u64, on_value:u64, on_completion:u64) -> u64 needs {native} {
+    let pub = publisher(g,source);
+    if pub == 0 { cancellable(g,0) } else {
+        let sub = object();
+        put_bool(sub,"cancelled",false);
+        bind(g,sub,"receiveValue","receive_sink",capture_if_set(g,on_value));
+        bind(g,sub,"receiveCompletion","complete_sink",capture_if_set(g,on_completion));
+        let token = cancellable(g,callback(g,"cancel_sink",sub,0));
+        start(pub,sub,sub);
+        token
+    }
+}
+
+export fn assign_value(g:u64, target:u64, key:u64, v:u64) -> unit needs {native} {
+    if truth(key) && truth(target) && !is_text(key,"__proto__") {
+        if is_number(target) {
+            let obj = guest_value(g,target);
+            let fields = prop(obj,"fields");
+            if is_object(obj) { set_key(if is_object(fields) { fields } else { obj },key,v) }
+        } else { if is_object(target) {
+            let path = split(stringify(key),".");
+            let last = sat_sub(size(path),1);
+            let owner = fold i in range(last) with cur = target {
+                let part = item(path,i);
+                if is_object(cur) && !is_text(part,"__proto__") { by_key(cur,part) } else { 0 }
+            };
+            let field = item(path,last);
+            if is_object(owner) && !is_text(field,"__proto__") { set_key(owner,field,v) }
+        }}
+    }
+}
+export fn assign(g:u64, source:u64, key:u64, target:u64) -> u64 needs {native} {
+    sink(g,source,callback(g,"assign_value",target,unwrap(g,key)),0)
+}

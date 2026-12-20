@@ -1,0 +1,164 @@
+// A scheduled timer contributes exactly one waiter. The timer, retained
+// block, target and payload stay visible to the arena while waiting.
+extern fn queue_timer(timer:u64) -> unit needs {native};
+extern fn set_add_ref(set:u64,value:u64) -> unit needs {native};
+extern fn set_delete_ref(set:u64,value:u64) -> unit needs {native};
+extern fn items_array(collection:u64) -> u64 needs {native};
+extern fn number_ref(value:u64) -> u64 needs {native};
+
+private fn timers() -> u64 needs {native} {
+    let state=runtime_state();
+    if !present(state,"_timers") { set_ref(state,"_timers",new_set()) };
+    get_ref(state,"_timers")
+}
+private fn unschedule_timer(timer:u64) -> unit needs {native} {
+    let waiter=get_ref(timer,"waiter");
+    if waiter!=0 {
+        let removed=take_waiter(waiter);
+        set_ref(timer,"waiter",null_value())
+    }
+}
+private fn timer_deadline(seconds:u64) -> u64 needs {native} {
+    real_add(uptime_ms(),real_max(real_integer(0),real_scale(seconds,1000,1)))
+}
+private fn schedule_timer(timer:u64) -> unit needs {native} {
+    if truth(timer,"valid") {
+        unschedule_timer(timer);
+        let waiter=new_record();
+        set_text(waiter,"reason","dispatch");
+        set_text(waiter,"kind","timer");
+        set_number(waiter,"timer",number(timer,"obj"));
+        set_ref(waiter,"until",timer_deadline(get_ref(timer,"interval")));
+        let roots=new_array();
+        append_number(roots,number(timer,"obj"));
+        if truth(timer,"block") { append_number(roots,number(timer,"block")) };
+        if truth(timer,"target") { append_number(roots,number(timer,"target")) };
+        if truth(timer,"userInfo") { append_number(roots,number(timer,"userInfo")) };
+        set_ref(waiter,"roots",roots);
+        set_ref(timer,"waiter",waiter);
+        set_bool(timer,"scheduled",true);
+        append(get_ref(runtime_state(),"waiters"),waiter)
+    }
+}
+private fn retire_timer(timer:u64) -> unit needs {native} {
+    set_bool(timer,"valid",false);
+    unschedule_timer(timer);
+    set_delete_ref(timers(),timer)
+}
+private fn invalidate_timer(timer:u64) -> unit needs {native} {
+    if timer!=0 {
+        retire_timer(timer);
+        set_number(timer,"block",0);
+        set_number(timer,"target",0);
+        set_number(timer,"userInfo",0)
+    }
+}
+export fn clear_timers() -> unit needs {native} {
+    let active=get_ref(runtime_state(),"_timers");
+    if active!=0 {
+        let snapshot=items_array(active);
+        let mark=scope_mark();
+        for i in range(ref_length(snapshot)) {
+            invalidate_timer(ref_item(snapshot,i));
+            scope_release(mark)
+        }
+    }
+}
+// Queue the timer object itself, not a transient Oil handle. A subsequent
+// invalidate, even from another observer, cancels a pending callback.
+fn resume_timer(waiter:u64) -> bool needs {native} {
+    let timer=value_of(number(waiter,"timer"));
+    if !truth(timer,"valid") || !same_ref(get_ref(timer,"waiter"),waiter) { false } else {
+        set_ref(timer,"waiter",null_value());
+        queue_timer(timer);
+        true
+    }
+}
+export fn fire_timer(timer:u64,resumed:bool) -> unit needs {native} {
+    if truth(timer,"valid") {
+        let block=number(timer,"block");
+        let obj=number(timer,"obj");
+        let repeats=truth(timer,"repeats");
+        if !repeats { retire_timer(timer) } else {
+            set_ref(timer,"fireDate",real_add(reference_seconds(now_ms()),get_ref(timer,"interval")))
+        };
+        if block!=0 { call_block_one(block,obj) }
+        else { call_target(number(timer,"target"),number(timer,"selector"),obj) };
+        if !repeats {
+            set_number(timer,"block",0);
+            set_number(timer,"target",0)
+        } else { if resumed || truth(timer,"scheduled") { schedule_timer(timer) } }
+    }
+}
+
+private fn create_timer(obj:u64,s:bytes,block:bool) -> u64 needs {native} {
+    let initial=begins(s,"init");
+    let slot=if initial { 3 } else { 2 };
+    let repeats=reg(if block { slot } else { sat_add(slot,3) })!=0;
+    let interval=double_reg(0);
+    let bits=real_bits(interval);
+    let clean=if bits>0 && bits<INFINITY { interval } else {
+        if repeats { real_scale(real_integer(1),1,10000) } else { real_integer(0) }
+    };
+    let timer=new_record();
+    set_ref(timer,"interval",clean);
+    set_bool(timer,"repeats",repeats);
+    set_number(timer,"block",if block { retained_block(reg(sat_add(slot,1))) } else { 0 });
+    set_number(timer,"target",if block { 0 } else { reg(slot) });
+    set_number(timer,"selector",if block { 0 } else { reg(sat_add(slot,1)) });
+    set_number(timer,"userInfo",if block { 0 } else { reg(sat_add(slot,2)) });
+    set_bool(timer,"valid",true);
+    set_number(timer,"tolerance",0);
+    let now=reference_seconds(now_ms());
+    let date=if initial { if arg(2)!=0 { number_ref(arg(2)) } else { now } } else { real_add(now,clean) };
+    set_ref(timer,"fireDate",date);
+    set_bool(timer,"scheduled",false);
+    set_ref(timer,"waiter",null_value());
+    let address=if initial { set_value(obj,timer); obj } else { make_object("NSTimer",timer) };
+    set_number(timer,"obj",address);
+    set_add_ref(timers(),timer);
+    if begins(s,"scheduled") { schedule_timer(timer) };
+    address
+}
+private fn timer_property(timer:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"invalidate") { invalidate_timer(timer); true }
+    else { if equal(s,"isValid") { result(found(truth(timer,"valid"))); true }
+    else { if equal(s,"fire") { fire_timer(timer,false); true }
+    else { if equal(s,"fireDate") {
+        let date=get_ref(timer,s);
+        result(make_object("NSDate",if date!=0 { date } else { reference_seconds(now_ms()) })); true
+    } else { if equal(s,"setFireDate:") {
+        let date=number_ref(arg(2));
+        if timer!=0 && f64_abs_bits(real_bits(date))<INFINITY {
+            set_ref(timer,"fireDate",date);
+            let waiter=get_ref(timer,"waiter");
+            if waiter!=0 { set_ref(waiter,"until",timer_deadline(real_sub(date,reference_seconds(now_ms())))) }
+        };
+        true
+    } else { if equal(s,"timeInterval") || equal(s,"tolerance") {
+        return_double(get_ref(timer,if equal(s,"timeInterval") { "interval" } else { "tolerance" })); true
+    } else { if equal(s,"userInfo") { result(number(timer,s)); true }
+    else { if equal(s,"setTolerance:") {
+        let n=double_reg(0);
+        if timer!=0 { set_ref(timer,"tolerance",if truthy(n) { real_max(real_integer(0),n) } else { real_integer(0) }) };
+        true
+    } else { false } } } } } } } }
+}
+fn timer_message(obj:u64,name:bytes,s:bytes) -> bool needs {native} {
+    if equal(name,"NSRunLoop") {
+        if equal(s,"mainRunLoop") || equal(s,"currentRunLoop") { result(shared_object("NSRunLoop")); true }
+        else { if equal(s,"addTimer:forMode:") {
+            let timer=arg(2);
+            if !present(timer,"waiter") { schedule_timer(timer) };
+            true
+        } else { false } }
+    } else { if !equal(name,"NSTimer") { false }
+    else { if equal(s,"scheduledTimerWithTimeInterval:repeats:block:") || equal(s,"timerWithTimeInterval:repeats:block:") ||
+        equal(s,"initWithFireDate:interval:repeats:block:") {
+        result(create_timer(obj,s,true)); true
+    } else { if equal(s,"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:") ||
+        equal(s,"timerWithTimeInterval:target:selector:userInfo:repeats:") ||
+        equal(s,"initWithFireDate:interval:target:selector:userInfo:repeats:") {
+        result(create_timer(obj,s,false)); true
+    } else { timer_property(value_of(obj),s) } } } }
+}

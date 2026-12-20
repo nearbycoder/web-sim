@@ -65,6 +65,8 @@ test('all task records and concurrent measurement slots remain independently add
   assert.equal(p.allocate(0),0)
   p.quality_setup(65535,'native',false,0)
   p.quality_frame(65535,1,100,200,false)
+  assert.equal(p.capture_state(65535,true,true,false,100,200,100,200),'wait')
+  p.quality_frame(65535,2,100,200,false)
   assert.equal(p.capture_state(65535,true,true,false,100,200,100,200),'copy')
   for(let id=1;id<=48;id++) {
     assert.ok(p.sample_begin(id,0))
@@ -118,15 +120,18 @@ test('input waits for a subsequent draw and visible update and survives bulk coa
   p.animation_frame(id,300)
   assert.equal(input('groups'),0)
   p.rendered_frame(id,400)
+  assert.equal(input('drawMean'),0)
   p.record_input(id,500)
   p.animation_frame(id,1000)
   assert.equal(input('groups'),1)
   assert.equal(input('unobservedEvents'),1)
   assert.equal(input('min'),800)
+  assert.equal(input('drawMin'),200)
   p.rendered_frame(id,1100)
   p.animation_frame(id,2500)
   assert.equal(input('groups'),2)
   assert.equal(input('mean'),1400)
+  assert.equal(input('drawMean'),400)
   for(let i=0;i<150000;i++)p.record_input(id,3000+i)
   p.rendered_frame(id,160000)
   p.record_input(id,162000)
@@ -136,6 +141,10 @@ test('input waits for a subsequent draw and visible update and survives bulk coa
   assert.equal(input('groups'),3)
   assert.equal(input('coalescedEvents'),150000)
   assert.equal(input('max'),177000)
+  // Multiple draws in one visible group use the first draw that
+  // followed the oldest input, even if more input has since arrived.
+  assert.equal(input('drawMax'),157000)
+  assert.equal(input('drawMean'),Math.round((200+600+157000)/3))
   assert.equal(input('mean'),Math.round((800+2000+177000)/3))
   p.record_input(id,200000)
   p.rendered_frame(id,201000)
@@ -151,9 +160,10 @@ test('input waits for a subsequent draw and visible update and survives bulk coa
   assert.equal(input('events'),150006)
   assert.equal(input('groups'),3)
   assert.equal(input('unobservedEvents'),3)
+  assert.equal(input('drawMean'),Math.round((200+600+157000)/3))
   p.sample_end(id)
   assert.ok(p.sample_begin(id,305000))
-  for(const key of ['events','groups','mean','min','max','unobservedEvents','coalescedEvents']) assert.equal(input(key),0)
+  for(const key of ['events','groups','mean','min','max','unobservedEvents','coalescedEvents','drawMin','drawMean','drawMax']) assert.equal(input(key),0)
 })
 
 test('all 48 active input records remain independent through the full sample capacity',()=>{
@@ -162,11 +172,13 @@ test('all 48 active input records remain independent through the full sample cap
     const id=p.allocate(0)
     assert.ok(p.sample_begin(id,0))
     p.record_input(id,1000)
-    p.rendered_frame(id,1002)
+    p.rendered_frame(id,1002+i)
     p.animation_frame(id,2000+i)
   }
   for(let i=1;i<=48;i++){
+    p.sample_report(i,4000,true)
     assert.equal(p.input_result(i,'max'),1000+i)
+    assert.equal(p.input_result(i,'drawMax'),2+i)
     assert.equal(p.input_result(i,'groups'),1)
   }
 })

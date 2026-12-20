@@ -1,0 +1,163 @@
+// Every dyld address advances by 512 bytes in an 8 MiB arena. A trap
+// entry is private to the machine. Guest writes to stub data can never
+// change which operation, arguments or constant slot a trap selects.
+const STUB_COMMITTED:u64 = 1712;
+const STUB_CONSTANTS:u64 = 1713;
+const STUB_BINDING:u64 = 1714;
+const STUB_ARGUMENTS:u64 = 1715;
+const STUB_RESULT:u64 = 1718;
+const STUB_OBSERVED:u64 = 1722;
+const STUB_CONST_LIMIT:u64 = (S_FLAGS-S_CONSTS)/8;
+const PTR_MASK:u64 = 281474976710655;
+const TAG_SCALE:u64 = 281474976710656;
+const SAFE_NUMBER:u64 = 9007199254740991;
+
+const HAS_A:u64 = 256;
+const HAS_B:u64 = 512;
+const HAS_C:u64 = 1024;
+const RAW_A:u64 = 2048;
+const RAW_B:u64 = 4096;
+const RAW_C:u64 = 8192;
+
+extern fn stub_reg(index:u64) -> u64 needs {native};
+extern fn stub_double(index:u64) -> u64 needs {native};
+extern fn stub_word(address:u64) -> u64 needs {native};
+extern fn stub_byte(address:u64) -> u64 needs {native};
+extern fn stub_u32(address:u64) -> u64 needs {native};
+extern fn cache_read(offset:u64) -> u64 needs {native};
+extern fn cache_write(offset:u64,first:u64,count:u64) -> unit needs {native};
+extern fn cache_byte(offset:u64,value:u64) -> unit needs {native};
+extern fn cache_flag(offset:u64) -> u64 needs {native};
+extern fn cache_clear(offset:u64,length:u64) -> unit needs {native};
+
+fn cache_word(address:u64,value:u64) -> unit needs {native} {
+    save(STUB_RESULT,value);
+    cache_write(sat_sub(address,S_FILTER),STUB_RESULT,1)
+}
+fn cache_row(address:u64,a:u64,b:u64,c:u64,d:u64,count:u64) -> unit needs {native} {
+    save(STUB_RESULT,a);
+    save(STUB_RESULT+1,b);
+    save(STUB_RESULT+2,c);
+    save(STUB_RESULT+3,d);
+    cache_write(sat_sub(address,S_FILTER),STUB_RESULT,count)
+}
+fn read_cache(address:u64) -> u64 needs {native} { cache_read(sat_sub(address,S_FILTER)) }
+fn clear_cache(address:u64,count:u64) -> unit needs {native} { cache_clear(sat_sub(address,S_FILTER),count) }
+fn write_flag(address:u64,value:u64) -> unit needs {native} { cache_byte(sat_sub(address,S_FILTER),value) }
+fn read_flag(address:u64) -> u64 needs {native} { cache_flag(sat_sub(address,S_FILTER)) }
+
+private fn trap_slot(pc:u64) -> u64 { STUB_TRAPS+((pc/512) & 16383) }
+private fn trap(pc:u64) -> u64 needs {native} {
+    if is_symbol(pc) { cell(trap_slot(pc)) } else { 0 }
+}
+private fn tracks_result(kind:u64) -> bool {
+    kind==9 || (kind>=23 && kind<=31) || kind==34 || kind==35 ||
+    (kind>=40 && kind<=43) || kind==48 || (kind>=50 && kind<=57) ||
+    kind==59 || (kind>=61 && kind<=63) || (kind>=128 && kind<=132)
+}
+
+// The host copies packed words only after the full instruction sequence
+// fits. A full code page falls back to the ordinary dyld address. A failed
+// constant stub must not consume a slot or become a cacheable trap.
+private fn assemble(kind:u64,dyld:u64,extra:u64) -> u64 needs {native} {
+    let used=cell(STUB_COMMITTED);
+    let pc=sat_add(S_CODE,used);
+    let count=build_stub(kind,pc,dyld,extra);
+    let end=sat_add(used,wrap_mul(count,4));
+    if count==0 || count>512 || end>S_CODE_SIZE { dyld } else {
+        if tracks_result(kind) {
+            save(trap_slot(dyld),kind | wrap_mul(extra,256));
+            if kind==30 || kind==31 { save(STUB_CONSTANTS,sat_add(extra,1)) }
+        };
+        save(STUB_BINDING,dyld);
+        save(STUB_COMMITTED,end);
+        // Compact the assembler's u64 instructions into a contiguous
+        // little-endian u32 stream for one write to the provider.
+        for i in range(sat_add(count,1)/2) {
+            let src=sat_add(STUB_BUF,wrap_mul(i,2));
+            save(sat_add(STUB_BUF,i),cell(src) | wrap_mul(cell(sat_add(src,1)),WIDE))
+        };
+        pc
+    }
+}
+export fn allocate_stub(name:bytes,style:bool,mangled:bool) -> u64 needs {native} {
+    let kind=classify_stub(name);
+    let constant=kind==30 || kind==31;
+    if kind==0 || (style && (kind==7 || kind==54)) || (mangled && (kind==42 || kind==43))
+        || (constant && cell(STUB_CONSTANTS)>=STUB_CONST_LIMIT) { 0 } else {
+        let direct=kind<=7 || kind==10 || kind==39;
+        let dyld=if direct { 0 } else { new_symbol() };
+        let extra=if constant { cell(STUB_CONSTANTS) } else { if kind==53 { stub_insn(0) } else { 0 } };
+        if !direct && dyld==0 { scan_error("Too many framework symbols"); 0 }
+        else { assemble(kind,dyld,extra) }
+    }
+}
+export fn stub_binding() -> u64 needs {native} { cell(STUB_BINDING) }
+export fn stub_cursor() -> u64 needs {native} { cell(STUB_COMMITTED) }
+
+// The public before-dispatch hook returns a per-call object. Its scalar
+// fields retain their existing Number or BigInt types. These transfer cells
+// are consumed before running the framework, which may reenter the guest.
+export fn stub_arguments() -> u64 { STUB_ARGUMENTS }
+private fn capture(kind:u64,shape:u64,a:u64,b:u64,c:u64) -> u64 needs {native} {
+    save(STUB_ARGUMENTS,a);
+    save(STUB_ARGUMENTS+1,b);
+    save(STUB_ARGUMENTS+2,c);
+    kind | shape
+}
+private fn referenced(reg:u64,offset:u64) -> u64 needs {native} {
+    let p=stub_reg(reg);
+    if p==0 { 0 } else { stub_word(sat_add(p,offset)) }
+}
+private fn capture_value(kind:u64,extra:u64) -> u64 needs {native} {
+    if kind==52 { capture(kind,HAS_A,stub_reg(8),0,0) } else {
+    if kind==53 { capture(kind,HAS_A|HAS_B|HAS_C,referenced(20,0),stub_reg(8),extra) } else {
+    if kind==54 { capture(kind,HAS_A|HAS_B|HAS_C|RAW_A|RAW_B|RAW_C,stub_reg(0),stub_reg(1),stub_double(0)) } else {
+    if kind==55 { capture(kind,HAS_C|RAW_C,0,0,stub_double(0)) } else {
+    if kind==57 { capture(kind,HAS_A|HAS_B,referenced(20,0),stub_reg(8),0) } else {
+    if kind==61 { capture(kind,HAS_A|HAS_B|HAS_C|RAW_A|RAW_B,stub_reg(0),stub_reg(1),stub_reg(8)) } else {
+    if kind==62 { capture(kind,HAS_A,referenced(20,0),0,0) } else {
+    if kind==63 || kind==131 { capture(63,HAS_A|HAS_B,stub_reg(0),stub_reg(20),0) } else {
+    if kind==128 { capture(kind,HAS_A|HAS_B|HAS_C,referenced(1,24),stub_reg(2),stub_reg(3)) } else {
+    if kind==132 { capture(kind,HAS_A,referenced(20,8),0,0) } else { kind }
+    }}}}}}}}}
+}
+private fn capture_inputs(raw:u64) -> u64 needs {native} {
+    let kind=raw & 255;
+    if kind==0 || kind==30 || kind==31 { 0 } else {
+    if kind==42 { capture(42,HAS_A|HAS_B,stub_reg(0),stub_reg(1),0) } else {
+    if kind==43 || kind==27 { capture(if kind==43 { 42 } else { 27 },HAS_A|HAS_B,stub_reg(1),stub_reg(2),0) } else {
+    if (kind>=23 && kind<=25) || kind==41 || kind==129 { capture(kind,HAS_A,stub_reg(0),0,0) } else {
+    if kind==26 || kind==29 { capture(kind,HAS_A,stub_reg(1),0,0) } else {
+    if kind==28 || kind==130 { capture(kind,HAS_A,stub_reg(2),0,0) } else {
+    if kind==35 { capture(kind,HAS_A,stub_reg(20),0,0) } else {
+    if kind==59 { 34 } else { capture_value(kind,raw/256) }
+    }}}}}}}
+}
+export fn capture_stub(pc:u64) -> u64 needs {native} { capture_inputs(trap(pc)) }
+export fn cache_constant(pc:u64) -> unit needs {native} {
+    let raw=trap(pc);
+    let kind=raw & 255;
+    if kind==30 || kind==31 {
+        let val=stub_reg(0);
+        if val!=0 {
+            cache_word(S_CONSTS+((raw/256) & 511)*8,val);
+            save(trap_slot(pc),0)
+        }
+    }
+}
+
+// The common path keeps the arguments in Wasm locals across the call.
+// Nested guest entries can reuse the transfer cells without changing an
+// outer key. Only an explicitly overridden hook needs a JS input object.
+fn dispatch_stub(pc:u64) -> unit needs {native} {
+    let raw=trap(pc);
+    if raw==0 { framework(pc,false) } else {
+        let kind=capture_inputs(raw) & 255;
+        let a=cell(STUB_ARGUMENTS);
+        let b=cell(STUB_ARGUMENTS+1);
+        let c=cell(STUB_ARGUMENTS+2);
+        framework(pc,false);
+        if kind==0 { cache_constant(pc) } else { cache_stub_result(kind,a,b,c) }
+    }
+}

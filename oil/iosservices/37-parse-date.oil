@@ -1,0 +1,245 @@
+// A failed token returns INVALID_TIME, never a usable input offset. Scan
+// left-to-right rather than constructing a regular expression from guest data.
+private fn starts_at(input:u64,pos:u64,value:u64) -> bool needs {native} {
+    let end = sat_add(pos,size(value));
+    end <= size(input) && same(lower(slice(input,pos,end)),lower(value))
+}
+private fn match_name(input:u64,pos:u64,name:u64) -> u64 needs {native} {
+    if starts_at(input,pos,name) { size(name) } else {
+        let last = sat_sub(size(name),1);
+        if char_at(name,last) == 46 && starts_at(input,pos,slice(name,0,last)) { last } else { 0 }
+    }
+}
+private fn parse_name(input:u64,pos:u64,fields:u64,locale:u64,month:bool,width:u64,dot_follows:bool) -> u64 needs {native} {
+    let count = if month { 12 } else { 7 };
+    let len = fold i in range(count) with longest = 0 {
+        let index = sat_add(i,1);
+        let name = localized_name(locale,month,index,width);
+        let matched = match_name(input,pos,name);
+        if matched > longest {
+            if month { put_number(fields,"month",index) };
+            matched
+        } else { longest }
+    };
+    if len == 0 { INVALID_TIME } else {
+        let end = sat_add(pos,len);
+        if width == 3 && !dot_follows && char_at(input,end) == 46 { sat_add(end,1) } else { end }
+    }
+}
+private fn parse_meridiem(input:u64,pos:u64,fields:u64,locale:u64) -> u64 needs {native} {
+    let am = day_period(locale,false);
+    let pm = day_period(locale,true);
+    let is_pm = starts_at(input,pos,pm);
+    let is_am = starts_at(input,pos,am);
+    if is_pm || is_am {
+        put_bool(fields,"pm",is_pm);
+        sat_add(pos,size(if is_pm { pm } else { am }))
+    } else {
+        let part = upper(slice(input,pos,sat_add(pos,2)));
+        if is_text(part,"AM") || is_text(part,"PM") {
+            put_bool(fields,"pm",is_text(part,"PM"));
+            sat_add(pos,2)
+        } else { INVALID_TIME }
+    }
+}
+private fn parse_numeric(input:u64,pos:u64,c:u64,width:u64,fields:u64) -> u64 needs {native} {
+    let year = year_symbol(c);
+    let limit = if year && width != 2 { 4 } else { 2 };
+    let length = digits_until(input,pos,limit);
+    let v = decimal_digits(input,pos,length);
+    if v == INVALID_TIME || (width >= 2 && length < 2 && (!year || width == 2)) { INVALID_TIME } else {
+        if year {
+            put_number(fields,"year",if width == 2 { sat_add(v,if v >= 70 { 1900 } else { 2000 }) } else { v })
+        } else { if month_symbol(c) { put_number(fields,"month",v) } else {
+        if c == FIELD_DAY { put_number(fields,"day",v) } else {
+            put_number(fields,clock_key(c),v);
+            if hour_symbol(c) { put_number(fields,"cycle",c) }
+        }}};
+        sat_add(pos,length)
+    }
+}
+private fn parse_fraction(input:u64,pos:u64,fields:u64) -> u64 needs {native} {
+    let length = digits_until(input,pos,9);
+    if length == 0 { INVALID_TIME } else {
+        let n = decimal_digits(input,pos,smaller(length,3));
+        let scaled = if length == 1 { wrap_mul(n,100) } else { if length == 2 { wrap_mul(n,10) } else { n }};
+        let up = length >= 4 && char_at(input,sat_add(pos,3)) >= 53;
+        put_number(fields,"ms",if up { sat_add(scaled,1) } else { scaled });
+        sat_add(pos,length)
+    }
+}
+private fn parse_offset(input:u64,pos:u64,fields:u64) -> u64 needs {native} {
+    let c = char_at(input,pos);
+    if c == 90 || c == 122 {
+        put_number(fields,"offset",0);
+        sat_add(pos,1)
+    } else {
+        let prefix = upper(slice(input,pos,sat_add(pos,3)));
+        let start = if is_text(prefix,"GMT") || is_text(prefix,"UTC") { sat_add(pos,3) } else { pos };
+        let after_h = sat_add(start,3);
+        let sep = char_at(input,after_h);
+        let end = if sep == 58 { sat_add(after_h,3) } else { if digit(sep) { sat_add(after_h,2) } else { after_h }};
+        let seconds = offset_seconds(slice(input,start,end),0);
+        if end > size(input) || seconds == INVALID_TIME { INVALID_TIME } else {
+            put(fields,"offset",signed_number(seconds));
+            end
+        }
+    }
+}
+private fn zone_character(c:u64) -> bool {
+    letter(c) || digit(c) || c == 47 || c == 95 || c == 43 || c == 45 || c == 58
+}
+private fn zone_id(input:u64,pos:u64,fields:u64) -> u64 needs {native} {
+    save(SCAN,pos);
+    while cell(SCAN) < size(input) && zone_character(code_unit(input,cell(SCAN))) {
+        save(SCAN,sat_add(cell(SCAN),1))
+    };
+    let end = cell(SCAN);
+    let label = slice(input,pos,end);
+    let zone = zone_spec(if size(label) <= 3 { upper(label) } else { label });
+    if zone == 0 { INVALID_TIME } else { put(fields,"parsedZone",zone); end }
+}
+private fn parse_zone(input:u64,pos:u64,fields:u64,zone:u64,locale:u64,width:u64) -> u64 needs {native} {
+    // Match the formatter's localized display name first. The same zone
+    // may have a different name and offset on either side of a fall-back.
+    let ms = parsed_time(copy(fields),zone);
+    let matched = if valid_time(ms) {
+        let name = time_zone_name(ms,zone,locale,width);
+        let end = sat_add(pos,size(name));
+        if starts_at(input,pos,name) && !zone_character(char_at(input,end)) { end } else {
+            let next = wrap_add(ms,DAY_MS);
+            let offset = zone_offset(next,zone);
+            let change = wrap_sub(zone_offset(ms,zone),offset);
+            let later = wrap_add(ms,wrap_mul(change,1000));
+            if change > 0 && change < SIGN && valid_time(later) && zone_offset(later,zone) == offset {
+                let other = time_zone_name(later,zone,locale,width);
+                let after = sat_add(pos,size(other));
+                if starts_at(input,pos,other) && !zone_character(char_at(input,after)) {
+                    put(fields,"offset",signed_number(offset));
+                    after
+                } else { 0 }
+            } else { 0 }
+        }
+    } else { 0 };
+    if matched != 0 { matched } else { zone_id(input,pos,fields) }
+}
+private fn parse_token(input:u64,pos:u64,pattern:u64,start:u64,end:u64,fields:u64,locale:u64,zone:u64) -> u64 needs {native} {
+    let c = code_unit(pattern,start);
+    let width = sat_sub(end,start);
+    if month_symbol(c) && width >= 3 || weekday_symbol(c) {
+        parse_name(input,pos,fields,locale,month_symbol(c),width,char_at(pattern,end) == 46)
+    } else { if year_symbol(c) || month_symbol(c) || c == FIELD_DAY || hour_symbol(c) || c == FIELD_MINUTE || c == FIELD_SECOND {
+        parse_numeric(input,pos,c,width,fields)
+    } else { if c == FIELD_MERIDIEM { parse_meridiem(input,pos,fields,locale) } else {
+    if c == FIELD_FRACTION { parse_fraction(input,pos,fields) } else {
+    if offset_symbol(c) { parse_offset(input,pos,fields) } else {
+    if c == FIELD_ZONE { parse_zone(input,pos,fields,zone,locale,width) } else {
+        let value = literal(pattern,start,end);
+        if starts_at(input,pos,value) { sat_add(pos,size(value)) } else { INVALID_TIME }
+    }}}}}}
+}
+private fn normalize_hour(f:u64) -> bool needs {native} {
+    let h = number(f,"hour");
+    let cycle = number(f,"cycle");
+    if cycle == FIELD_HOUR24 {
+        if h == 24 { put_number(f,"hour",0) };
+        h > 0 && h <= 24
+    } else { if cycle == FIELD_HOUR12 || cycle == FIELD_HOUR0 {
+        if prop(f,"pm") != 0 {
+            put_number(f,"hour",sat_add(h%12,if flag(f,"pm") { 12 } else { 0 }))
+        };
+        if cycle == FIELD_HOUR12 { h > 0 && h <= 12 } else { h < 12 }
+    } else { h < 24 }}
+}
+private fn parsed_time(f:u64,zone:u64) -> u64 needs {native} {
+    let y = number(f,"year");
+    let m = number(f,"month");
+    let d = number(f,"day");
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y,m) || !normalize_hour(f) ||
+       number(f,"minute") > 59 || number(f,"second") > 59 { INVALID_TIME } else {
+        let target = local_ms(civil_days(y,m,d),clock_ms(f));
+        if prop(f,"offset") != 0 { wrap_sub(target,wrap_mul(number(f,"offset"),1000)) }
+        else { from_local(target,or_else(prop(f,"parsedZone"),zone)) }
+    }
+}
+fn parse_pattern(input:u64,pattern:u64,locale:u64,zone:u64) -> u64 needs {native} {
+    if !is_string(input) || size(input) == 0 { INVALID_TIME } else {
+        let fields = object();
+        put_number(fields,"year",2000);
+        put_number(fields,"month",1);
+        put_number(fields,"day",1);
+        let state = object();
+        let saved = mark();
+        let consumed = fold i in range(size(pattern)) with pos = 0 {
+            if pos == INVALID_TIME || i < number(state,"next") { pos } else {
+                let next = pattern_end(pattern,i,code_unit(pattern,i));
+                put_number(state,"next",next);
+                let end = parse_token(input,pos,pattern,i,next,fields,locale,zone);
+                reset(saved);
+                end
+            }
+        };
+        if consumed != size(input) { INVALID_TIME } else { parsed_time(fields,zone) }
+    }
+}
+
+// Convert an ordinal or week date to a basic Gregorian prefix and keep the
+// clock/offset suffix intact. ISO weeks start on Monday and contain Jan 4.
+private fn iso_civil_prefix(input:u64) -> u64 needs {native} {
+    let year = decimal_digits(input,0,4);
+    let extended = char_at(input,4) == 45;
+    let pos = if extended { 5 } else { 4 };
+    let marker = char_at(input,pos);
+    let week_date = marker == 87 || marker == 119;
+    if year == INVALID_TIME { 0 } else {
+    if !week_date && digits_until(input,pos,4) != 3 { input } else {
+        let after = sat_add(pos,3);
+        let has_day = week_date && (if extended { char_at(input,after) == 45 } else { digit(char_at(input,after)) });
+        let end = if has_day { sat_add(after,if extended { 2 } else { 1 }) } else { after };
+        let day = if has_day { decimal_digits(input,sat_sub(end,1),1) } else { 1 };
+        let index = if week_date { decimal_digits(input,sat_add(pos,1),2) } else { decimal_digits(input,pos,3) };
+        let start = if week_date { first_week(year,2,4) } else { civil_days(year,1,1) };
+        let next = if week_date { first_week(sat_add(year,1),2,4) } else { civil_days(sat_add(year,1),1,1) };
+        let scale = if week_date { 7 } else { 1 };
+        if index == 0 || index > wrap_sub(next,start)/scale || day == 0 || day > 7 { 0 } else {
+            let days = wrap_add(start,sat_add(wrap_mul(sat_sub(index,1),scale),sat_sub(day,1)));
+            let f = civil_date(days);
+            if number(f,"year") > 9999 { 0 } else {
+                let prefix = format("%1%2%3",padded(number(f,"year"),4),padded(number(f,"month"),2),padded(number(f,"day"),2));
+                concat(prefix,slice(input,end,size(input)))
+            }
+        }
+    }}
+}
+
+// Basic and extended ISO-8601 forms share field validation with TR35. A
+// missing offset follows the formatter's zone, independent of the browser.
+fn parse_iso(raw:u64,zone:u64) -> u64 needs {native} {
+    if !is_string(raw) { INVALID_TIME } else {
+        let input = iso_civil_prefix(trim(raw));
+        let extended = char_at(input,4) == 45;
+        let date_end = if extended { 10 } else { 8 };
+        let date = text(if extended { "yyyy-MM-dd" } else { "yyyyMMdd" });
+        let sep = char_at(input,date_end);
+        let has_time = sep == 84 || sep == 116 || sep == 32;
+        let parts = one_item(date);
+        let clock_end = if has_time {
+            append(parts,text(if sep == 32 { " " } else { "'T'" }));
+            let colon = char_at(input,sat_add(date_end,3)) == 58;
+            let minutes = sat_add(date_end,if colon { 6 } else { 5 });
+            let has_seconds = if colon { char_at(input,minutes) == 58 } else { digit(char_at(input,minutes)) };
+            append(parts,text(if colon { "HH:mm" } else { "HHmm" }));
+            if has_seconds {
+                append(parts,text(if colon { ":ss" } else { "ss" }));
+                sat_add(minutes,if colon { 3 } else { 2 })
+            } else { minutes }
+        } else { date_end };
+        let end = if has_time && char_at(input,clock_end) == 46 {
+            append(parts,text(".SSS"));
+            let start = sat_add(clock_end,1);
+            sat_add(start,digits_until(input,start,9))
+        } else { clock_end };
+        if end < size(input) { append(parts,text("X")) };
+        if input == 0 { INVALID_TIME } else { parse_pattern(input,join(parts,""),0,zone) }
+    }
+}

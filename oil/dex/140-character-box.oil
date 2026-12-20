@@ -1,6 +1,24 @@
 // java.lang.Character stores one unsigned UTF-16 unit, including unpaired
 // surrogates. Only valueOf uses the class-owned ASCII cache. A constructor
 // must keep the distinct object already allocated by new-instance.
+const CHARACTER_READ:u64 = 812;
+const UNIT_MODE:u64 = HAS_FILL;
+const UNIT_REVERSE:u64 = BOLD;
+const UNIT_AT:u64 = IDENTIFIER;
+const UNIT_INDEX:u64 = X;
+const UNIT_LIMIT:u64 = Y;
+const UNIT_COUNT:u64 = W;
+const UNIT_STEPS:u64 = H;
+const UNIT_PHASE:u64 = GRAVITY;
+const UNIT_PRIOR:u64 = MIN_W;
+const CHAR_READ_LOOKUP:u64 = 0;
+const CHAR_READ_COUNT:u64 = 1;
+const CHAR_READ_OFFSET:u64 = 2;
+const CHAR_READ_EQUAL:u64 = 3;
+const CHAR_READ_LENGTH:u64 = 0;
+const CHAR_READ_FIRST:u64 = 1;
+const CHAR_READ_LIMIT:u64 = 2;
+const CHAR_READ_SECOND:u64 = 3;
 record CharUnits(data:u64,size:u64,kind:u64);
 fn boxed_character(t:u64,code:u64) -> u64 needs { native } {
     let value = code & 65535;
@@ -52,6 +70,10 @@ private fn unit_span(ref:u64) -> CharUnits needs { native } {
         check(matches(descriptor(type_of(ref)),"[C"),"Expected a Java char[]",ref);
         CharUnits(prop(ref,ARRAY_START),array_size(ref),k)
     } else {
+    if k == BUILDER {
+        let n = builder_len(ref);
+        CharUnits(if n == 0 { 0 } else { address(prop(ref,TITLE)) },n,k)
+    } else {
     if k == NIO_CHARS {
         // CharSequence indices on a CharBuffer are relative to the current
         // position. The backing array can itself be shared with a slice.
@@ -63,7 +85,7 @@ private fn unit_span(ref:u64) -> CharUnits needs { native } {
     } else {
         let value = sequence_string(ref);
         CharUnits(address(value),length(value),k)
-    }}
+    }}}
 }
 private fn char_unit(units:CharUnits,i:u64) -> u64 needs { native } {
     if units.kind == ARRAY || units.kind == NIO_CHARS { get(units.data,i) & 65535 } else { unit_at(units.data,i) }
@@ -128,10 +150,140 @@ private fn point_offset(units:CharUnits,start:u64,end:u64,i:u64,offset:u64) -> u
         if result == WORD { index_error() } else { result }
     }
 }
+// A CharSequence implemented in bytecode may expose a view, throw or
+// call Character again. Read through its methods on normal DEX frames,
+// preserving the caller's exception site and the shared instruction budget.
+private fn unit_access(m:u64,job:u64,phase:u64) -> u64 needs { native } {
+    let source = prop(job,TAG);
+    set(job,UNIT_PHASE,phase);
+    if phase == CHAR_READ_LENGTH || phase == CHAR_READ_LIMIT {
+        invoke_accessor(m,job,source,named_method(type_of(source),"length","()I",true))
+    } else {
+        let i = prop(job,UNIT_INDEX);
+        let extra = bit(phase == CHAR_READ_SECOND);
+        let at = if prop(job,UNIT_REVERSE) != 0 { wrap_sub(i,sat_add(1,extra)) } else { wrap_add(i,extra) };
+        accessor_call(m,job,source,prop(job,UNIT_AT),2,at & WORD)
+    }
+}
+private fn guest_point(m:u64,ref:u64) -> u64 needs { native } {
+    let method = named_method(type_of(ref),"charAt","(I)C",true);
+    if method == 0 { reject_method(m); 0 } else {
+        let job = new_object(CHARACTER_READ,WORD);
+        let name = method_name(m);
+        let mode = if matches(name,"codePointCount") { CHAR_READ_COUNT } else {
+            if matches(name,"offsetByCodePoints") { CHAR_READ_OFFSET } else { CHAR_READ_LOOKUP }
+        };
+        set(job,TAG,ref); set(job,UNIT_AT,method);
+        set(job,UNIT_INDEX,arg(1)); set(job,UNIT_MODE,mode);
+        set(job,UNIT_REVERSE,bit(matches(name,"codePointBefore") || mode == CHAR_READ_OFFSET && negative(arg(2))));
+        if mode == CHAR_READ_COUNT { set(job,UNIT_LIMIT,arg(2)) };
+        if mode == CHAR_READ_OFFSET { set(job,UNIT_STEPS,magnitude(arg(2))) };
+        unit_access(m,job,if mode == CHAR_READ_LOOKUP { CHAR_READ_FIRST } else { CHAR_READ_LENGTH })
+    }
+}
+private fn end_point(f:u64,m:u64,value:u64) -> unit needs { native } {
+    put(f,PC,sat_add(get(f,THROW_PC),3));
+    deliver(m,value)
+}
+// String.contentEquals compares UTF-16 units, including unmatched
+// surrogates. A guest sequence is allowed to implement toString differently.
+fn string_content_equals(m:u64,s:u64,other:u64) -> u64 needs { native } {
+    if other == 0 { null_pointer() } else {
+        let k = kind_of(other);
+        if k == JAVA_STRING { bit(equals(s,other)) } else {
+        if k == BUILDER || k == NIO_CHARS || span_sequence(k) {
+            let units = unit_span(other);
+            if length(s) != units.size { 0 } else {
+                let src = address(s);
+                charge(units.size);
+                bit(fold i in range(units.size) with same = true {
+                    same && unit_at(src,i) == char_unit(units,i)
+                })
+            }
+        } else {
+            let method = named_method(type_of(other),"charAt","(I)C",true);
+            if method == 0 { reject_method(m); 0 } else {
+                let job = new_object(CHARACTER_READ,WORD);
+                set(job,TAG,other); set(job,TITLE,s); set(job,UNIT_AT,method);
+                set(job,UNIT_MODE,CHAR_READ_EQUAL);
+                unit_access(m,job,CHAR_READ_LENGTH)
+            }
+        }}
+    }
+}
+private fn compare_unit(f:u64,m:u64,job:u64,value:u64) -> unit needs { native } {
+    let s = prop(job,TITLE);
+    let n = length(s);
+    let i = prop(job,UNIT_INDEX);
+    let first = prop(job,UNIT_PHASE) == CHAR_READ_LENGTH;
+    let same = if first { value == n } else { unit_at(address(s),i) == (value & 65535) };
+    let next = if first { 0 } else { sat_add(i,1) };
+    if !same || next == n { end_point(f,m,bit(same)) } else {
+        set(job,UNIT_INDEX,next);
+        let call = unit_access(m,job,CHAR_READ_FIRST);
+    }
+}
+private fn next_point(f:u64,m:u64,job:u64) -> unit needs { native } {
+    let i = prop(job,UNIT_INDEX);
+    let end = prop(job,UNIT_LIMIT);
+    if prop(job,UNIT_MODE) == CHAR_READ_COUNT && i == end { end_point(f,m,prop(job,UNIT_COUNT)) } else {
+    if prop(job,UNIT_MODE) == CHAR_READ_OFFSET && prop(job,UNIT_STEPS) == 0 { end_point(f,m,i) } else {
+    if i == (if prop(job,UNIT_REVERSE) != 0 { 0 } else { end }) {
+        let failed = index_error();
+    } else {
+        let call = unit_access(m,job,CHAR_READ_FIRST);
+    }}}
+}
+private fn consume_point(f:u64,m:u64,job:u64,point:u64) -> unit needs { native } {
+    if prop(job,UNIT_MODE) == CHAR_READ_LOOKUP { end_point(f,m,point) } else {
+        let i = prop(job,UNIT_INDEX);
+        let width = if point > 65535 { 2 } else { 1 };
+        set(job,UNIT_INDEX,if prop(job,UNIT_REVERSE) != 0 { sat_sub(i,width) } else { sat_add(i,width) });
+        if prop(job,UNIT_MODE) == CHAR_READ_COUNT { set(job,UNIT_COUNT,sat_add(prop(job,UNIT_COUNT),1)) }
+        else { set(job,UNIT_STEPS,sat_sub(prop(job,UNIT_STEPS),1)) };
+        next_point(f,m,job)
+    }
+}
+fn resume_character(f:u64,m:u64,job:u64) -> unit needs { native } {
+    check(cell(RESULT_KIND) == 1,"Invalid CharSequence callback result",m);
+    let phase = prop(job,UNIT_PHASE);
+    let back = prop(job,UNIT_REVERSE) != 0;
+    let i = prop(job,UNIT_INDEX);
+    let value = cell(RESULT);
+    let c = value & 65535;
+    if prop(job,UNIT_MODE) == CHAR_READ_EQUAL { compare_unit(f,m,job,value) } else {
+    if phase == CHAR_READ_LENGTH {
+        let limit = if prop(job,UNIT_MODE) == CHAR_READ_COUNT { prop(job,UNIT_LIMIT) } else { value };
+        if negative(value) || i > limit || limit > value { let failed = index_error(); } else {
+            set(job,UNIT_LIMIT,limit);
+            next_point(f,m,job)
+        }
+    } else {
+    if phase == CHAR_READ_LIMIT {
+        if !negative(value) && sat_add(i,1) < value { let call = unit_access(m,job,CHAR_READ_SECOND); }
+        else { end_point(f,m,prop(job,UNIT_PRIOR)) }
+    } else {
+    if phase == CHAR_READ_SECOND {
+        let first = prop(job,UNIT_PRIOR);
+        let pair = if back { if high_surrogate(c) { scalar(c,first) } else { first } } else {
+            if low_surrogate(c) { scalar(first,c) } else { first }
+        };
+        consume_point(f,m,job,pair)
+    } else {
+        // codePointAt asks for length only after reading a high surrogate.
+        // The other traversals already know their boundary.
+        let lookup = prop(job,UNIT_MODE) == CHAR_READ_LOOKUP;
+        if back && low_surrogate(c) && i > 1 && !negative(i) ||
+            !back && high_surrogate(c) && (lookup || sat_add(i,1) < prop(job,UNIT_LIMIT)) {
+            set(job,UNIT_PRIOR,c);
+            let call = unit_access(m,job,if !back && lookup { CHAR_READ_LIMIT } else { CHAR_READ_SECOND });
+        } else { consume_point(f,m,job,c) }
+    }}}}
+}
 fn character_point(m:u64,ref:u64) -> u64 needs { native } {
     if ref == 0 { null_pointer() } else {
         let k = kind_of(ref);
-        if k != JAVA_STRING && k != ARRAY && k != BUILDER && k != NIO_CHARS && !span_sequence(k) { reject_method(m); 0 } else {
+        if k != JAVA_STRING && k != ARRAY && k != BUILDER && k != NIO_CHARS && !span_sequence(k) { guest_point(m,ref) } else {
             let units = unit_span(ref);
             let i = arg(1);
             let name = method_name(m);

@@ -269,15 +269,18 @@ function bufferImage(){
     class Capacity extends Activity {
       public void onCreate(Bundle state) {
         super.onCreate(state);
-        ByteBuffer b=ByteBuffer.allocate(32768);
-        b.putLong(32760,-17L);
+        ByteBuffer b=ByteBuffer.allocate(1048576);
+        b.putLong(1048568,-17L);
         TextView label=new TextView(this);
-        if(b.getLong(32760)==-17L && b.getInt(0)==0) label.setText("full");
+        if(b.getLong(1048568)==-17L && b.getInt(0)==0) label.setText("full");
         setContentView(label);
       }
     }
     class Oversize extends Activity {
-      public void onCreate(Bundle state) { super.onCreate(state); ByteBuffer.allocate(32769); }
+      public void onCreate(Bundle state) { super.onCreate(state); ByteBuffer.allocate(1048577); }
+    }
+    class TooManyChars extends Activity {
+      public void onCreate(Bundle state) { super.onCreate(state); CharBuffer.allocate(32769); }
     }
     class Direct extends Activity {
       public void onCreate(Bundle state) { super.onCreate(state); ByteBuffer.allocateDirect(8); }
@@ -310,6 +313,7 @@ test('Buffer capacity follows the guest array bound and direct or incremental AP
   t.after(()=>guest.close())
   assert.deepEqual(draw(),['full'])
   assert.throws(()=>runtime(dex,'Oversize'),/capacity exceeds the guest array limit/)
+  assert.throws(()=>runtime(dex,'TooManyChars'),/capacity exceeds the guest array limit/)
   assert.throws(()=>runtime(dex,'Direct'),/ByteBuffer.*allocateDirect/)
   assert.throws(()=>runtime(dex,'Incremental'),/CharsetDecoder.*decode/)
 })

@@ -1,0 +1,175 @@
+record SourceRows(tuples:u64, predicate:u64);
+record JoinBuckets(lookup:u64, source:u64, position:u64, left:u64, right:u64, collation:u64);
+
+// USING and NATURAL joins compare the declared affinities and collations of
+// the two source columns. Resolve their positions once per join, not per pair.
+fn null_row(source:u64) -> u64 needs {native} {
+    let values = array();
+    for i in range(size(prop(source, "columns"))) { append(values, 0) };
+    row_record(0, values)
+}
+
+fn null_tuple(sources:u64, count:u64) -> u64 needs {native} {
+    let tuple = array();
+    for i in range(count) { append(tuple, null_row(item(sources, i))) };
+    tuple
+}
+
+private fn field_definition(source:u64, index:u64) -> u64 needs {native} {
+    let defs = prop(source, "definitions");
+    if defs == 0 || index == 0 { 0 } else { by_key(defs, index) }
+}
+
+private fn using_terms(sources:u64, right:u64, clause:u64, natural:bool) -> u64 needs {native} {
+    let names = if natural { prop(right, "columns") } else { prop(clause, "using") };
+    let terms = array();
+    for i in range(size(names)) {
+        let key = lower(item(names, i));
+        let source = fold j in range(size(sources)) with last = 0 {
+            if map_has(prop(item(sources, j), "colIndex"), key) { sat_add(j, 1) } else { last }
+        };
+        if source == 0 && natural { continue };
+        let term = object();
+        if source != 0 {
+            let j = sat_sub(source, 1);
+            let left = item(sources, j);
+            let a = map_get(prop(left, "colIndex"), key);
+            let b = map_get(prop(right, "colIndex"), key);
+            put_number(term, "source", j);
+            put(term, "a", a);
+            put(term, "b", b);
+            put(term, "left", field_definition(left, a));
+            put(term, "right", field_definition(right, b))
+        };
+        append(terms, term)
+    };
+    terms
+}
+
+private fn using_match(terms:u64, left:u64, right:u64) -> bool needs {native} {
+    fold i in range(size(terms)) with matches = true {
+        if !matches { false } else {
+            let term = item(terms, i);
+            let a = prop(term, "a");
+            let b = prop(term, "b");
+            if a == 0 || b == 0 { false } else {
+                let row = item(left, number(term, "source"));
+                join_equal(by_key(prop(row, "vals"), a), prop(term, "left"),
+                           by_key(prop(right, "vals"), b), prop(term, "right"))
+            }
+        }
+    }
+}
+
+// An equijoin on one USING column can probe the matching right-hand rows
+// directly. Keep duplicates in source order. Other joins use the ordered
+// pairwise comparison, including NOCASE's embedded-NUL behavior.
+private fn bucket_key(row:u64, index:u64, own:u64, other:u64, collation:u64) -> u64 needs {native} {
+    let value = by_key(prop(row, "vals"), index);
+    if value == 0 { 0 } else { value_key(coerce(value, own, other), collation) }
+}
+
+private fn join_buckets(terms:u64, tuples:u64, rows:u64, outer:bool) -> JoinBuckets needs {native} {
+    let none = JoinBuckets(0, 0, 0, 0, 0, 0);
+    if outer || size(terms) != 1 || size(tuples) < 4 || size(rows) < 4 { none } else {
+        let term = item(terms, 0);
+        let a = prop(term, "a");
+        let b = prop(term, "b");
+        let left = column_info(prop(term, "left"));
+        let right = column_info(prop(term, "right"));
+        let collation = or_else(left.collation, right.collation);
+        if a == 0 || b == 0 || is_text(collation, "NOCASE") { none } else {
+            let lookup = new_map();
+            let saved = mark();
+            for i in range(size(rows)) {
+                reset(saved);
+                let row = item(rows, i);
+                let key = bucket_key(row, b, right.affinity, left.affinity, collation);
+                if key == 0 { continue };
+                let bucket = map_get(lookup, key);
+                if bucket == 0 { map_set(lookup, key, single(row)) } else { append(bucket, row) }
+            };
+            reset(saved);
+            JoinBuckets(lookup, number(term, "source"), a, left.affinity, right.affinity, collation)
+        }
+    }
+}
+
+private fn matching_rows(plan:JoinBuckets, tuple:u64) -> u64 needs {native} {
+    let key = bucket_key(item(tuple, plan.source), plan.position, plan.left, plan.right, plan.collation);
+    if key == 0 { 0 } else { map_get(plan.lookup, key) }
+}
+
+private fn extend_tuple(tuple:u64, row:u64) -> u64 needs {native} {
+    let result = slice(tuple, 0, size(tuple));
+    append(result, row);
+    result
+}
+
+private fn join_rows(scope:Scope, sources:u64, tuples:u64, clause:u64) -> u64 needs {native} {
+    let right = resolve_source(scope, prop(clause, "right"));
+    let rows = prop(right, "rows");
+    let kind = prop(clause, "joinType");
+    let left_outer = is_text(kind, "LEFT") || is_text(kind, "NATURAL_LEFT");
+    let right_outer = is_text(kind, "RIGHT");
+    let natural = is_text(kind, "NATURAL_LEFT") || is_text(kind, "NATURAL_INNER");
+    let terms = using_terms(sources, right, clause, natural);
+    let on = if size(terms) == 0 { prop(clause, "on") } else { 0 };
+    let missing_left = if right_outer { null_tuple(sources, size(sources)) } else { 0 };
+    let missing_right = if left_outer { null_row(right) } else { 0 };
+    let plan = join_buckets(terms, tuples, rows, right_outer);
+    let matched = if right_outer { byte_buffer(size(rows)) } else { 0 };
+    let result = array();
+    append(sources, right);
+    let saved = mark();
+    for i in range(size(tuples)) {
+        reset(saved);
+        let left = item(tuples, i);
+        let before = size(result);
+        let candidates = if plan.lookup == 0 { rows } else { matching_rows(plan, left) };
+        let inner = mark();
+        for j in range(size(candidates)) {
+            reset(inner);
+            let row = item(candidates, j);
+            if plan.lookup == 0 && !using_match(terms, left, row) { continue };
+            let tuple = extend_tuple(left, row);
+            if on != 0 {
+                let ctx = joined_context(sources, tuple, scope.ctx);
+                if !sql_true(eval_node(scope.db, on, ctx, scope.bindings, scope.ctes)) { continue }
+            };
+            if right_outer { set_element(matched, j, 1) };
+            append(result, tuple)
+        };
+        if left_outer && size(result) == before { append(result, extend_tuple(left, missing_right)) }
+    };
+    if right_outer {
+        for i in range(size(rows)) {
+            reset(saved);
+            if element_at(matched, i) == 0 { append(result, extend_tuple(missing_left, item(rows, i))) }
+        }
+    };
+    reset(saved);
+    result
+}
+
+fn source_tuples(scope:Scope, sources:u64, from:u64, predicate:u64) -> SourceRows needs {native} {
+    if from == 0 { SourceRows(single(array()), predicate) } else {
+        let base = resolve_source(scope, prop(from, "base"));
+        append(sources, base);
+        let rows = prop(base, "rows");
+        let tuples = array();
+        let joins = prop(from, "joins");
+        let filter = if size(joins) == 0 { row_filter(base, predicate, scope.bindings) } else { no_filter() };
+        let saved = mark();
+        for i in range(size(rows)) {
+            reset(saved);
+            let row = item(rows, i);
+            if filter.op == 0 || keep_row(filter, row) { append(tuples, single(row)) }
+        };
+        reset(saved);
+        let joined = fold i in range(size(joins)) with current = tuples {
+            release_to(saved, join_rows(scope, sources, current, item(joins, i)))
+        };
+        SourceRows(joined, if filter.op == 0 { predicate } else { 0 })
+    }
+}

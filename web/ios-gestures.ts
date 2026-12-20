@@ -87,7 +87,7 @@ export type Menu={items:Element[],anchor?:Rect,bounds?:Rect,worker:boolean,scrol
 type Host={
   controls:()=>Hit[],scroll:()=>number,pan:(offset:number,options?:{bounce?:boolean})=>void,repaint:()=>void,
   activate:(id:number)=>void,refresh:(id:number)=>void,back:()=>void,resizeSheet?:(expanded:boolean)=>void,
-  onTouchDown?:()=>void,onPanEnd?:(velocityY:number)=>void,
+  onTouchDown?:()=>void,onPanEnd?:(velocity:number,editor?:boolean)=>void,
   onSheetRelease?:(action:SheetReleaseAction,offset:number,velocityY:number)=>void,
   canEdgeBack?:()=>boolean,viewportWidth?:()=>number,
   onEdgeBackStart?:()=>void,onEdgeBackEnd?:(commit:boolean,progress:number,velocityX:number)=>void,
@@ -97,7 +97,7 @@ type Host={
 // gestures and returns the operations to perform on the current scene.
 export class IOSGestures {
   readonly rows=new Map<Hit,Element>()
-  menu?:Menu; pressed?:Hit; private timer?:number; private anchor?:Rect
+  menu?:Menu; pressed?:Hit; tapPoint?:Point; private timer?:number; private anchor?:Rect
   private tracker=new VelocityTracker()
   private edgeArmed=false; private edgeStartX=0; private edgeStartY=0
   private touchStartX=0; private touchStartY=0
@@ -115,6 +115,9 @@ export class IOSGestures {
   get refreshTop():number{return this.ui.refresh_top()}
   get swipe(){const id:number=this.ui.swipe_id();return id?{id,offset:points(this.ui.swipe_offset())}:undefined}
   beginPaint(){this.rows.clear();this.ui.clear_regions()}
+  accessoryRegion=(r:Rect&{limit:number})=>points(this.ui.accessory_region(fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height),fixed(r.limit)))
+  editorRegion=(r:Rect&{limit:number,caret:number,leading:number,index:number,initial:number})=>points(
+    this.ui.editor_region(fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height),fixed(r.limit),fixed(r.caret),fixed(r.leading),r.index,fixed(r.initial)))
   refreshArea=(id:number,x:number,y:number,w:number,bottom:number)=>this.ui.list_region(id,x,y,w,bottom)
   private inRect(x:number,y:number,r:Rect){return this.ui.in_rect(x,y,fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height))}
   private hit(p:Point){const x=fixed(p.x),y=fixed(p.y);return this.host.controls().find(c=>!c.disabled&&this.inRect(x,y,c))}
@@ -146,8 +149,11 @@ export class IOSGestures {
     this.cancel();if(route===2)this.host.back();this.host.repaint()
     return true
   }
-  wheel(dy:number) {
+  wheel(dy:number,dx=0,x?:number,y?:number) {
     if(this.menu){this.menu.scroll=points(this.ui.wheel(fixed(this.menu.scroll),fixed(dy),fixed(this.menu.limit)));this.host.repaint()}
+    else if(x!==undefined&&y!==undefined&&(this.ui.accessory_wheel(x,y,fixed(dx),fixed(dy))||this.ui.editor_wheel(x,y,fixed(dy)))){
+      this.host.onTouchDown?.();this.cancel();this.host.repaint()
+    }
     else{this.host.onTouchDown?.();this.cancel();this.host.pan(this.host.scroll()+dy)}
   }
   private down(start:Point) {
@@ -156,9 +162,9 @@ export class IOSGestures {
     this.tracker.reset();this.tracker.add(start.x,start.y)
     this.touchStartX=start.x;this.touchStartY=start.y
     this.edgeBackActive=false;this.edgeBackProgress=0
-    this.edgeArmed=start.x<=EDGE_BACK_WIDTH&&this.allowEdgeBack()
     this.edgeStartX=start.x;this.edgeStartY=start.y
     const ui=this.ui,hit=this.hit(start),row=hit&&this.rows.get(hit),x=fixed(start.x),y=fixed(start.y),id=ui.swipe_id()
+    this.edgeArmed=start.x<=EDGE_BACK_WIDTH&&this.allowEdgeBack()&&!ui.over_accessory(x,y)
     this.sheetAdjustable=row?.kind==='grabber'&&row?.style==='adjustable'&&!!this.host.resizeSheet
     this.sheetExpanded=!!row?.selected
     let over=false
@@ -217,6 +223,10 @@ export class IOSGestures {
     if(ui.dragged()){clearTimeout(this.timer);this.pressed=event===3&&this.menu?.bounds?this.hit(p):undefined}
     if(event===4&&this.menu)this.menu.scroll=points(ui.scroll_target())
     else if(event===6)this.host.activate(ui.swipe_action())
+    else if((event===13||event===14)&&up){
+      const {vx,vy}=this.tracker.velocity()
+      this.host.onPanEnd?.(event===13?-vx:-vy,true)
+    }
     else if(event===7||event===8){
       this.host.pan(points(ui.scroll_target()),{bounce:true})
       if(event===8)this.host.refresh(ui.refresh_id())
@@ -239,7 +249,9 @@ export class IOSGestures {
       const chosen=this.pressed
       clearTimeout(this.timer);this.pressed=undefined
       if(ui.finish_contact(!!(chosen&&this.inRect(x,y,chosen)),!!this.menu?.limit)&&chosen){
-        this.cancel();this.anchor={x:chosen.x,y:chosen.y,width:chosen.width,height:chosen.height};chosen.perform()
+        this.cancel();this.anchor={x:chosen.x,y:chosen.y,width:chosen.width,height:chosen.height}
+        this.tapPoint=p
+        try{chosen.perform()}finally{this.tapPoint=undefined}
       }
     }
     this.host.repaint()

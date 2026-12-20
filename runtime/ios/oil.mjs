@@ -133,12 +133,48 @@ export const zeroBuffer=new Uint8Array(512*1024)
 const decoder=new TextDecoder()
 // One scheduler per Unicorn engine. The host provides emulator I/O,
 // framework dispatch, the monotonic clock and optional trace observers.
-export function arm64Machine(guest) {
+export function arm64Machine(guest,io) {
   const micros=()=>Math.floor(performance.now()*1000)
   // Each synchronous operation returns one full-width register. Deliver its
   // second scalar in a machine-owned slot after any nested calls finish.
   let scanner,intervals
   const machine=makeMachine({
+    // Only addresses relative to the mapped data page cross this bridge.
+    // Each complete row is copied before any further guest work can run.
+    cache_read:off=>io.word(off),
+    cache_write:(off,first,n)=>io.write(off,cells,first,n),
+    cache_byte:(off,v)=>io.putByte(off,v),
+    cache_flag:off=>io.byte(off),
+    cache_clear:(off,n)=>io.clear(off,n),
+    cache_bucket:(index,owner)=>io.bucket(index,owner),
+    jit_burst:(slot,slice)=>io.burst(cells,slot,slice),
+    jit_compile:pc=>io.compile(pc),
+    jit_step:slot=>io.step(cells,slot),
+    jit_halt:slot=>io.halt(cells[slot]),
+    stub_reg:i=>guest.reg(i),stub_double:i=>guest.reg('D'+i),
+    stub_word:p=>guest.word(p),stub_u32:p=>guest.u32(p),stub_byte:p=>guest.byte(p),
+    stub_field:key=>guest[key]??0,stub_present:key=>!!guest[key],
+    stub_named:(table,p,name)=>guest[table]?.get(p)?.name===name,
+    stub_symbol:(p,name)=>guest.names.get(p)===name,
+    stub_metadata:key=>guest.metadata?.get(key)??0,
+    stub_description:(p,name,prefix)=>{
+      const desc=guest.describe?.(p)
+      return prefix?!!desc?.startsWith(name):desc===name
+    },
+    stub_size:p=>guest.sizeOf?.(p)??0,stub_optional:p=>!!guest.optionalStorage?.(p),
+    stub_type_field:(p,key)=>!!guest.typesByAddress?.get(p)?.[key],
+    stub_type_prefix:(p,prefix)=>!!guest.typesByAddress?.get(p)?.typeref?.key?.startsWith(prefix),
+    stub_choice_zero:(p,tag)=>guest.typesByAddress?.get(p)?.typeref?.payloadChoices?.get(tag)===0,
+    stub_readers:()=>!!guest.readerSpecializations?.size,
+    stub_state_field:(id,key)=>guest.states?.get(id)?.[key]??0,
+    stub_observed:p=>!!guest.building?.observed?.has(p),
+    stub_heap_used:()=>guest.arena.heap.used(),
+    stub_try_alloc:n=>{try{return guest.alloc(n)}catch{return 0}},
+    arena_acquire:p=>guest.arena.heap.acquired(p),
+    arena_publish:p=>guest.arena.heap.publish(p),
+    arena_unique:p=>guest.arena.heap.unique(p),
+    arena_count:()=>guest.arena.heap.fresh_count(),
+    arena_clear:()=>guest.arena.heap.clear_ownership(),
     scan_error:message=>{throw new Error(message)},
     instruction_at:offset=>scanner.view.getUint32(offset,true),
     emit_interval:(start,end)=>intervals.set(start,end),
@@ -157,6 +193,9 @@ export function arm64Machine(guest) {
     clock_us:micros,
     map_pages:(p,n,flags)=>guest.mapZero(p,n,flags),
     map_image:(p,n)=>guest.mapImage(p,n),
+    image_range:(lo,hi,immutable,code)=>io?.imageRange(lo,hi,immutable,code),
+    map_trampolines:(p,n)=>io.mapTrampolines(p,n),
+    patch_split:(off,slot,forward,back)=>io.patchSplit(off,slot,forward,back),
     protect_pages:(p,n,flags)=>guest.cpu.mem_protect(p,n,flags),
     segment_field:(i,key)=>guest.image.segments[i][key],
     segment_named:(i,name)=>guest.image.segments[i].name===name,
@@ -192,13 +231,15 @@ export function arm64Machine(guest) {
     },
     stop_cpu:()=>guest.cpu.emu_stop(),
     trace_block:(address,size)=>guest.options.block?.(address,size),
-    framework:pc=>{
+    framework:(pc,hostHooks)=>{
       guest.fault=null
       const name=guest.names.get(pc)
       if(guest.options.trace)guest.options.trace({name,from:hex(cells[linkSlot]),depth:guest.depth},guest)
-      const pre=guest.beforeStubDispatch?.(pc)
-      guest.dispatch(name)
-      guest.cacheStubResult?.(pc,pre)
+      if(hostHooks) {
+        const pre=guest.beforeStubDispatch?.(pc)
+        guest.dispatch(name)
+        guest.cacheStubResult?.(pc,pre)
+      } else guest.dispatch(name)
       const tracing=!!guest.options.block
       if(tracing)guest.ensureBlockHook?.()
       cells[observerSlot]=tracing?1n:0n

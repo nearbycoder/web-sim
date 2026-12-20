@@ -16,7 +16,7 @@ export type App = {
   programId?: string
   companion?: {id:string,engine:string}
   android?: {
-    activity:string,application?:string,applicationFlags?:number,widgetProviders?:string[],permissions:string[],internet?:boolean,networkSecurityConfig?:boolean,target:number,dexCount:number,nativeLibraries:number,
+    activity:string,application?:string,applicationFlags?:number,processLifecycle?:boolean,widgetProviders?:string[],permissions:string[],internet?:boolean,networkSecurityConfig?:boolean,target:number,dexCount:number,nativeLibraries:number,
     compose:boolean,unity:boolean,requiresSplits:boolean,
   }
   revision?: string
@@ -63,7 +63,7 @@ export type Session = {
   /** Frame dimensions without compositing, pixel copies or a GPU readback. */
   framebuffer?: () => {width:number,height:number} | null
   capture: () => HTMLCanvasElement | null
-  snapshot?: () => Promise<HTMLCanvasElement>
+  snapshot?: (maxWidth?:number) => Promise<HTMLCanvasElement>
   quality?: (mode?:Quality)=>{mode:Quality,renderer:string}
   restart: () => void
   key: (code: string, up?: boolean) => void
@@ -71,6 +71,9 @@ export type Session = {
   inspect?: () => Inspection
   accessibilityAction?: (label:string, action:AccessibilityAction) => boolean
   touch: Touch
+  multiTouch?: () => boolean
+  secondTouch?: (action:'down'|'move'|'up'|'cancel',point:Point) => void
+  cancelFirst?: () => void
   scroll?: (dy:number,dx:number,at?:Point)=>void
   cancel?: ()=>void
   event?: (type:string, value?:string)=>void

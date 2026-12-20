@@ -1,0 +1,261 @@
+// Precedence climbing over the tokenizer's original tokens. Positions stay
+// in JavaScript character offsets so sqlite3_prepare_v2 can return a byte tail.
+// A nested operand re-enters parse_expression with its own local left side.
+// Parsing is synchronous. Nested SELECTs share this cursor and the token
+// array. The parser finishes before a guest can start another statement.
+const TOKEN_INDEX:u64 = 56;
+const OR_LEVEL:u64 = 1;
+const AND_LEVEL:u64 = 2;
+const NOT_LEVEL:u64 = 3;
+const EQUALITY:u64 = 4;
+const RELATION:u64 = 5;
+const ESCAPE_LEVEL:u64 = 6;
+const BITWISE:u64 = 7;
+const ADDITION:u64 = 8;
+const PRODUCT:u64 = 9;
+const CONCAT_LEVEL:u64 = 10;
+const COLLATION:u64 = 11;
+const PREFIX:u64 = 12;
+
+// The Oil compiler checks an acyclic call graph. These two back edges
+// re-enter the corresponding Wasm exports with the current parser handle.
+extern fn nested_expression(parser:u64, minimum:u64) -> u64 needs {native};
+extern fn nested_query(parser:u64) -> u64 needs {native};
+extern fn integer(n:u64) -> u64 needs {native};
+extern fn array() -> u64 needs {native};
+extern fn upper(ref:u64) -> u64 needs {native};
+
+fn peek_token(parser:u64, offset:u64) -> u64 needs {native} {
+    item(parser, sat_add(cell(TOKEN_INDEX), offset))
+}
+
+fn consume() -> unit needs {native} {
+    save(TOKEN_INDEX, sat_add(cell(TOKEN_INDEX), 1))
+}
+
+fn accept(parser:u64, name:bytes) -> bool needs {native} {
+    if is_text(prop(peek_token(parser, 0), "upper"), name) { consume(); true }
+    else { false }
+}
+
+fn require_keyword(parser:u64, name:bytes) -> unit needs {native} {
+    if !accept(parser, name) { parse_error(parser, concat(text("expected "), text(name))) }
+}
+
+fn require_token(parser:u64, name:bytes) -> unit needs {native} {
+    if !accept_token(parser, name) { syntax_error(parser) }
+}
+
+fn operand(parser:u64, minimum:u64) -> u64 needs {native} {
+    nested_expression(parser, minimum)
+}
+
+private fn operator_token(token:u64) -> u64 needs {native} {
+    if is_text(prop(token, "type"), "OP") { prop(token, "value") }
+    else { prop(token, "upper") }
+}
+
+private fn predicate_operator(op:u64) -> bool needs {native} {
+    is_text(op, "IN") || is_text(op, "BETWEEN") || is_text(op, "LIKE") || is_text(op, "GLOB")
+}
+
+private fn precedence(op:u64) -> u64 needs {native} {
+    if op == 0 { 0 } else {
+    if is_text(op, "OR") { OR_LEVEL } else {
+    if is_text(op, "AND") { AND_LEVEL } else {
+    if is_text(op, "=") || is_text(op, "==") || is_text(op, "!=") || is_text(op, "<>")
+        || is_text(op, "IS") || is_text(op, "ISNULL") || is_text(op, "NOTNULL")
+        || predicate_operator(op) { EQUALITY } else {
+    if is_text(op, "<") || is_text(op, ">") || is_text(op, "<=") || is_text(op, ">=") { RELATION } else {
+    if is_text(op, "&") || is_text(op, "|") || is_text(op, "<<") || is_text(op, ">>") { BITWISE } else {
+    if is_text(op, "+") || is_text(op, "-") { ADDITION } else {
+    if is_text(op, "*") || is_text(op, "/") || is_text(op, "%") { PRODUCT } else {
+    if is_text(op, "||") { CONCAT_LEVEL } else {
+    if is_text(op, "COLLATE") { COLLATION } else { 0 }
+    }}}}}}}}}
+}
+
+fn node(kind:bytes) -> u64 needs {native} {
+    let result = object();
+    put(result, "type", text(kind));
+    result
+}
+
+// The leftmost explicit COLLATE in an operand takes precedence, even inside
+// an unselected CASE arm or function argument. Subqueries are separate scopes.
+private fn inherit_collation(expr:u64, child:u64) -> unit needs {native} {
+    let collation = prop(child, "collation");
+    if collation != 0 && prop(expr, "collation") == 0 { put(expr, "collation", collation) }
+}
+
+private fn inherit_list(expr:u64, list:u64) -> unit needs {native} {
+    for i in range(size(list)) {
+        if prop(expr, "collation") != 0 { break };
+        inherit_collation(expr, item(list, i))
+    }
+}
+
+private fn parse_case(parser:u64) -> u64 needs {native} {
+    let result = node("CASE");
+    let clauses = array();
+    if !is_text(prop(peek_token(parser, 0), "upper"), "WHEN") {
+        put(result, "base", operand(parser, OR_LEVEL));
+        inherit_collation(result, prop(result, "base"))
+    };
+    while accept(parser, "WHEN") {
+        let clause = object();
+        put(clause, "cond", operand(parser, OR_LEVEL));
+        require_keyword(parser, "THEN");
+        put(clause, "result", operand(parser, OR_LEVEL));
+        inherit_collation(result, prop(clause, "cond"));
+        inherit_collation(result, prop(clause, "result"));
+        append(clauses, clause)
+    };
+    if size(clauses) == 0 { sql_error("expected WHEN in CASE", 0) };
+    put(result, "whens", clauses);
+    if accept(parser, "ELSE") {
+        put(result, "elseExpr", operand(parser, OR_LEVEL));
+        inherit_collation(result, prop(result, "elseExpr"))
+    };
+    require_keyword(parser, "END");
+    result
+}
+
+private fn prefix_expression(parser:u64) -> u64 needs {native} {
+    let op = operator_token(peek_token(parser, 0));
+    if is_text(op, "CASE") { consume(); parse_case(parser) } else {
+    if is_text(op, "NOT") || is_text(op, "-") || is_text(op, "+") || is_text(op, "~") {
+        consume();
+        // The magnitude of INT64_MIN alone would be a REAL literal.
+        let negative = prop(peek_token(parser, 0), "negative");
+        if is_text(op, "-") && negative != 0 {
+            consume();
+            let literal = node("LIT");
+            put(literal, "value", negative);
+            literal
+        } else {
+            let term = operand(parser, if is_text(op, "NOT") { NOT_LEVEL } else { PREFIX });
+            // A leading + on a literal is transparent to a preceding sign.
+            if is_text(op, "+") && is_text(prop(term, "type"), "LIT") && !truth(prop(term, "boolean")) { term }
+            else {
+                let result = node("UNARY");
+                put(result, "op", op);
+                put(result, "expr", term);
+                inherit_collation(result, term);
+                result
+            }
+        }
+    } else {
+        let result = parse_primary(parser);
+        let kind = prop(result, "type");
+        if is_text(kind, "CALL") { inherit_list(result, prop(result, "args")) };
+        if is_text(kind, "CAST") { inherit_collation(result, prop(result, "expr")) };
+        result
+    }}
+}
+
+private fn in_expression(parser:u64) -> u64 needs {native} {
+    require_token(parser, "(");
+    let word = prop(peek_token(parser, 0), "upper");
+    let query = is_text(word, "SELECT") || is_text(word, "WITH") || is_text(word, "VALUES");
+    let result = if query { node("IN_SUBQUERY") } else { node("IN_LIST") };
+    if query {
+        put(result, "subquery", nested_query(parser))
+    } else {
+        let list = array();
+        if !is_text(prop(peek_token(parser, 0), "type"), ")") {
+            append(list, operand(parser, OR_LEVEL));
+            while is_text(prop(peek_token(parser, 0), "type"), ",") {
+                consume();
+                append(list, operand(parser, OR_LEVEL))
+            }
+        };
+        put(result, "list", list)
+    };
+    require_token(parser, ")");
+    result
+}
+
+private fn predicate_node(parser:u64, op:u64) -> u64 needs {native} {
+    if is_text(op, "IN") { in_expression(parser) } else {
+    if is_text(op, "BETWEEN") {
+        let result = node("BETWEEN");
+        // AND delimits the lower bound. The upper bound associates like =.
+        put(result, "low", operand(parser, NOT_LEVEL));
+        require_keyword(parser, "AND");
+        put(result, "high", operand(parser, RELATION));
+        result
+    } else {
+    if is_text(op, "LIKE") || is_text(op, "GLOB") {
+        let result = object();
+        put(result, "type", op);
+        put(result, "pattern", operand(parser, RELATION));
+        if is_text(op, "LIKE") && accept(parser, "ESCAPE") {
+            put(result, "escape", operand(parser, sat_add(ESCAPE_LEVEL, 1)))
+        };
+        result
+    } else { node("IS_NULL") }}}
+}
+
+private fn binary_operator(parser:u64, op:u64) -> u64 needs {native} {
+    if is_text(op, "IS") {
+        let negated = accept(parser, "NOT");
+        let distinct = accept(parser, "DISTINCT");
+        if distinct { require_keyword(parser, "FROM") };
+        if negated != distinct { text("IS NOT") } else { op }
+    } else {
+    if is_text(op, "==") { text("=") } else {
+    if is_text(op, "<>") { text("!=") } else { op }}}
+}
+
+private fn infix_expression(parser:u64, left:u64, op:u64, level:u64, negated:bool) -> u64 needs {native} {
+    if level == COLLATION {
+        let result = node("COLLATE");
+        put(result, "expr", left);
+        put(result, "collation", upper(identifier(parser)));
+        result
+    } else {
+    if predicate_operator(op) || is_text(op, "ISNULL") || is_text(op, "NOTNULL") || is_text(op, "NULL") {
+        let result = predicate_node(parser, op);
+        put(result, "expr", left);
+        put_bool(result, "not", negated || is_text(op, "NOTNULL"));
+        inherit_collation(result, left);
+        if is_text(op, "IN") { inherit_list(result, prop(result, "list")) };
+        if is_text(op, "BETWEEN") {
+            inherit_collation(result, prop(result, "low"));
+            inherit_collation(result, prop(result, "high"))
+        };
+        if is_text(op, "LIKE") || is_text(op, "GLOB") {
+            inherit_collation(result, prop(result, "pattern"));
+            inherit_collation(result, prop(result, "escape"))
+        };
+        result
+    } else {
+        let result = node("BIN");
+        put(result, "op", binary_operator(parser, op));
+        put(result, "left", left);
+        put(result, "right", operand(parser, sat_add(level, 1)));
+        inherit_collation(result, left);
+        inherit_collation(result, prop(result, "right"));
+        result
+    }}
+}
+
+export fn parse_expression(parser:u64, minimum:u64) -> u64 needs {native} {
+    let state = object();
+    put(state, "left", prefix_expression(parser));
+    let saved = mark();
+    while true {
+        reset(saved);
+        let current = operator_token(peek_token(parser, 0));
+        let negated = is_text(current, "NOT");
+        let op = if negated { operator_token(peek_token(parser, 1)) } else { current };
+        if negated && !predicate_operator(op) && !is_text(op, "NULL") { break };
+        let level = if negated { EQUALITY } else { precedence(op) };
+        if level < minimum { break };
+        if negated { consume() };
+        consume();
+        put(state, "left", infix_expression(parser, prop(state, "left"), op, level, negated))
+    };
+    prop(state, "left")
+}

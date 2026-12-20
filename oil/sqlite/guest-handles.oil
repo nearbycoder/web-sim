@@ -1,0 +1,131 @@
+extern fn database_object() -> u64 needs {native};
+extern fn new_set() -> u64 needs {native};
+
+fn guest_state(guest:u64) -> u64 needs {native} {
+    let current = prop(guest, "_sqlite");
+    if current != 0 { current } else {
+        let state = object();
+        put(state, "pathStores", new_map());
+        put(state, "dbs", new_map());
+        put(state, "stmts", new_map());
+        put_number(state, "libversionPtr", 0);
+        put(state, "errstrPtrs", new_map());
+        put_number(state, "emptyErrPtr", 0);
+        put(guest, "_sqlite", state);
+        state
+    }
+}
+
+export fn cleanup(guest:u64) -> unit needs {native} {
+    let state = prop(guest, "_sqlite");
+    if state != 0 {
+        let entries = map_values(prop(state, "dbs"));
+        for i in range(size(entries)) { close(prop(item(entries, i), "db")) };
+        map_clear(prop(state, "dbs"));
+        map_clear(prop(state, "stmts"));
+        map_clear(prop(state, "pathStores"));
+        map_clear(prop(state, "errstrPtrs"));
+        put_null(guest, "_sqlite")
+    }
+}
+
+// A failed open also returns a handle for sqlite3_errmsg and sqlite3_close.
+fn install_database(guest:u64, state:u64, opened:u64, error:u64) -> u64 needs {native} {
+    let db = database_object();
+    init_database(db, prop(opened, "store"), truth(prop(opened, "readOnly")));
+    if error != 0 {
+        put(db, "openError", error);
+        set_error(db, number(error, "code"), prop(error, "message"))
+    };
+    let ptr = vm_alloc(guest, 32);
+    let entry = object();
+    put(entry, "db", db);
+    put(entry, "stmts", new_set());
+    let cache = object();
+    put_null(cache, "msg");
+    put_number(cache, "ptr", 0);
+    put(entry, "errmsgCache", cache);
+    map_set(prop(state, "dbs"), integer(ptr), entry);
+    store_pointer(guest, vm_pointer(guest, 1), ptr);
+    number(db, "lastErrcode")
+}
+
+fn guest_open(guest:u64, state:u64, op:u64) -> u64 needs {native} {
+    let filename = vm_string(guest, vm_pointer(guest, 0));
+    let location = database_location(filename);
+    let key = database_key(guest, location.path);
+    let flags = if op == API_OPEN { OPEN_CREATE_RW } else { vm_word(guest, 2) };
+    let opened = open_database(guest, prop(state, "pathStores"), location.path, key, location.mode, flags);
+    install_database(guest, state, opened, 0)
+}
+
+fn guest_close(state:u64, key:u64) -> unit needs {native} {
+    let connections = prop(state, "dbs");
+    let entry = map_get(connections, key);
+    if entry != 0 {
+        let statements = prop(state, "stmts");
+        let owned = prop(entry, "stmts");
+        let handles = map_values(owned);
+        for i in range(size(handles)) {
+            let handle = item(handles, i);
+            let stmt = prop(map_get(statements, handle), "stmt");
+            if stmt != 0 { finalize(stmt) };
+            map_delete(statements, handle)
+        };
+        map_clear(owned);
+        close(prop(entry, "db"));
+        map_delete(connections, key)
+    }
+}
+
+fn guest_finalize(state:u64, key:u64, entry:u64) -> unit needs {native} {
+    if entry != 0 {
+        finalize(prop(entry, "stmt"));
+        let owner = map_get(prop(state, "dbs"), prop(entry, "dbPtr"));
+        if owner != 0 { map_delete(prop(owner, "stmts"), key) };
+        map_delete(prop(state, "stmts"), key)
+    }
+}
+
+// prepare_v3 inserts prepFlags before ppStmt. Character positions in the
+// parsed AST must be translated to byte offsets in the original UTF-8 buffer.
+fn guest_prepare(guest:u64, state:u64, key:u64, op:u64) -> u64 needs {native} {
+    let out = vm_pointer(guest, if op == API_PREPARE_V3 { 4 } else { 3 });
+    let tail = vm_pointer(guest, if op == API_PREPARE_V3 { 5 } else { 4 });
+    store_pointer(guest, out, 0);
+    let owner = map_get(prop(state, "dbs"), key);
+    let db = prop(owner, "db");
+    let error = prop(db, "openError");
+    if db == 0 { MISUSE } else {
+    if error != 0 { number(error, "code") } else {
+        let ptr = vm_pointer(guest, 1);
+        let sql = guest_text(guest, ptr, vm_word(guest, 2), true);
+        if tail != 0 { vm_put(guest, tail, sat_add(ptr, utf8_size(sql))) };
+        let stmt = prepare(db, sql, true);
+        if stmt != 0 {
+            let handle = vm_alloc(guest, 32);
+            let entry = object();
+            put(entry, "stmt", stmt);
+            put(entry, "dbPtr", key);
+            map_set(prop(state, "stmts"), integer(handle), entry);
+            let inserted = invoke1(prop(owner, "stmts"), "add", integer(handle));
+            store_pointer(guest, out, handle);
+            if tail != 0 && ptr != 0 {
+                let consumed = slice(sql, 0, number(stmt, "endCharPos"));
+                vm_put(guest, tail, sat_add(ptr, utf8_size(consumed)))
+            }
+        };
+        clear_error(db);
+        OK
+    }}
+}
+
+fn guest_exec(guest:u64, state:u64, key:u64) -> u64 needs {native} {
+    store_pointer(guest, vm_pointer(guest, 4), 0);
+    let db = prop(map_get(prop(state, "dbs"), key), "db");
+    if db == 0 { MISUSE } else {
+        let sql = vm_string(guest, vm_pointer(guest, 1));
+        exec_batch(db, sql, vm_pointer(guest, 2), guest, vm_pointer(guest, 3));
+        OK
+    }
+}

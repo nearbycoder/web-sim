@@ -1,0 +1,262 @@
+// Populate the native fast paths only after a successful framework call.
+// Store complete words in Oil cells so signed tags, NaNs and string bits
+// survive the host transfer without a conversion to JavaScript numbers.
+const SLAB_BYTES:u64 = 262144;
+const SLAB_RESERVE:u64 = 2097152;
+const SMALL_STRING:u64 = 11529215046068469760;
+const FULL_WORD:u64 = 18446744073709551615;
+
+extern fn stub_field(key:bytes) -> u64 needs {native};
+extern fn stub_present(key:bytes) -> bool needs {native};
+extern fn stub_named(table:bytes,address:u64,name:bytes) -> bool needs {native};
+extern fn stub_symbol(address:u64,name:bytes) -> bool needs {native};
+extern fn stub_metadata(key:bytes) -> u64 needs {native};
+extern fn stub_description(address:u64,name:bytes,prefix:bool) -> bool needs {native};
+extern fn stub_size(meta:u64) -> u64 needs {native};
+extern fn stub_optional(meta:u64) -> bool needs {native};
+extern fn stub_type_field(meta:u64,key:bytes) -> bool needs {native};
+extern fn stub_type_prefix(meta:u64,prefix:bytes) -> bool needs {native};
+extern fn stub_choice_zero(meta:u64,tag:u64) -> bool needs {native};
+extern fn stub_readers() -> bool needs {native};
+extern fn stub_state_field(id:u64,key:bytes) -> u64 needs {native};
+extern fn stub_observed(address:u64) -> bool needs {native};
+extern fn stub_heap_used() -> u64 needs {native};
+extern fn stub_try_alloc(bytes:u64) -> u64 needs {native};
+
+private fn valid(p:u64) -> bool { p!=0 && p<=SAFE_NUMBER }
+private fn loaded(p:u64) -> u64 needs {native} { if p==0 { 0 } else { stub_word(p) } }
+private fn nonzero(address:u64,value:u64) -> unit needs {native} {
+    if value!=0 { cache_word(address,value) }
+}
+private fn pack(meta:u64,tag:u64) -> u64 { meta | wrap_mul(tag,TAG_SCALE) }
+private fn keyed(table:u64,meta:u64) -> u64 { sat_add(table,((meta/16) & 2047)*8) }
+private fn copy_slot(meta:u64) -> u64 { S_META_SAFE+(((meta/16) ^ (meta/32768)) & 2047)*8 }
+
+export fn mark_tagged_enum(meta:u64) -> unit needs {native} {
+    let slot=keyed(S_ENUMS,meta);
+    let prev=read_cache(slot);
+    let size=stub_size(meta);
+    let safe=stub_type_field(meta,"enumTag") && size>0 && size<65536 &&
+        (prev==0 || (prev & PTR_MASK)==meta);
+    cache_word(slot,if safe { pack(meta,size) } else { 1 })
+}
+export fn mark_copy(meta:u64,width:u64,key:bytes,fallback:bytes) -> unit needs {native} {
+    if width<=2048 {
+        let skip=no_fresh_scan(key) || no_fresh_scan(fallback);
+        cache_word(copy_slot(meta),pack(meta,width | if skip { 32768 } else { 0 }))
+    }
+}
+export fn invalidate_meta(meta:u64,payload:bool) -> unit needs {native} {
+    cache_word(copy_slot(meta),0);
+    if payload { cache_word(keyed(S_PAY_SAFE,meta),0) }
+}
+export fn invalidate_heap_cache() -> unit needs {native} {
+    clear_cache(S_FLAGS+16,16);
+    clear_cache(S_FLAGS+72,2232);
+    clear_cache(S_META_SAFE,S_CACHE_SIZE)
+}
+export fn observe_building(active:bool) -> unit needs {native} {
+    write_flag(S_FLAGS+3,if active { 1 } else { 0 });
+    save(STUB_OBSERVED,0);
+    clear_cache(S_FLAGS+32,32)
+}
+export fn observe_copy(custom:bool,split:bool,picker:bool) -> unit needs {native} {
+    write_flag(S_FLAGS,if custom || split || picker { 1 } else { 0 })
+}
+export fn observe_readers(active:bool) -> unit needs {native} {
+    write_flag(S_FLAGS+4,if active { 1 } else { 0 })
+}
+
+// Native allocators reserve the first 16 bytes for a magic pair and the
+// requested length. Use length+1 so zero-byte allocations remain distinct.
+export fn slab_length(p:u64,heap_end:u64) -> u64 needs {native} {
+    if p<HEAP+16 || p>=heap_end || (p & 15)!=0 ||
+       stub_word(sat_sub(p,8))!=SLAB_MAGIC_HI*WIDE+SLAB_MAGIC_LO { 0 } else {
+        let header=stub_word(sat_sub(p,16));
+        if header/WIDE==SLAB_MAGIC_HI { (header & 4294967295)+1 } else { 0 }
+    }
+}
+private fn refill_slab() -> unit needs {native} {
+    let next=read_cache(S_FLAGS+16);
+    let end=read_cache(S_FLAGS+24);
+    if (next==0 || sat_sub(end,next)<16384) && stub_heap_used()<HEAP_SIZE-SLAB_RESERVE {
+        let slab=stub_try_alloc(SLAB_BYTES);
+        if slab!=0 { cache_row(S_FLAGS+16,slab,sat_add(slab,SLAB_BYTES),0,0,2) }
+    }
+}
+private fn cache_allocator(meta:u64) -> unit needs {native} {
+    if valid(meta) && !stub_named("typesByAddress",meta,"__DataStorage") {
+        let array=stub_named("typesByAddress",meta,"_ContiguousArrayStorage");
+        cache_word(keyed(S_ALLOC,meta),pack(meta,if array { 2 } else { 1 }))
+    };
+    refill_slab()
+}
+
+private fn cache_lookup(kind:u64,a:u64,b:u64) -> unit needs {native} {
+    let result=stub_reg(0);
+    if result!=0 && valid(a) {
+        if kind==42 {
+            if b<=SAFE_NUMBER {
+                let slot=S_MANGLED+(((a/4) ^ b) & 1023)*32;
+                cache_row(slot,a,b,result,0,3)
+            }
+        } else {
+            if kind==25 {
+                cache_row(S_KEYPATH+((a/4) & 1023)*16,a,result,0,0,2)
+            } else {
+                if kind==24 {
+                    if a>=HEAP && a<stub_field("heapEnd") && (a & 15)==0 {
+                        cache_row(S_MSIZE+((a/16) & 2047)*16,a,result,0,0,2)
+                    }
+                } else {
+                    let offset=(((a/16) ^ (a/16384)) & 1023)*16;
+                    let base=if kind==26 { S_OPAQUE } else { S_WITNESS };
+                    cache_row(sat_add(base,offset),a,result,0,0,2)
+                }
+            }
+        }
+    }
+}
+private fn cache_payload(meta:u64,tag:u64) -> unit needs {native} {
+    if valid(meta) && tag<15 {
+        let size=stub_size(meta);
+        let witness=if size>0 { stub_word(wrap_sub(meta,8)) } else { 0 };
+        if witness!=0 && stub_word(sat_add(witness,64))==size {
+            let slot=keyed(S_PAY_SAFE,meta);
+            if !stub_type_prefix(meta,"[Storage]y") {
+                cache_word(slot,pack(meta,32768))
+            } else {
+                if !stub_present("splitLayout") && !stub_readers() &&
+                   !(tag==0 && stub_type_field(meta,"inlineHead")) && stub_choice_zero(meta,tag) {
+                    let prev=read_cache(slot);
+                    let mask=if (prev & PTR_MASK)==meta { prev/TAG_SCALE } else { 0 };
+                    let bit=fold i in range(tag) with n=1 { wrap_mul(n,2) };
+                    cache_word(slot,pack(meta,mask | bit))
+                }
+            }
+        }
+    }
+}
+private fn cache_injection(meta:u64) -> unit needs {native} {
+    if valid(meta) {
+        let offset=if stub_optional(meta) { sat_sub(stub_size(meta),1) } else { 0 };
+        if offset<65534 { cache_word(keyed(S_INJECT,meta),pack(meta,sat_add(offset,1))) }
+    }
+}
+private fn cache_observation(p:u64) -> unit needs {native} {
+    if stub_present("building") && p!=0 {
+        let reg=stub_word(p);
+        if reg!=0 && stub_observed(reg) {
+            let index=cell(STUB_OBSERVED) & 3;
+            save(STUB_OBSERVED,(index+1) & 3);
+            cache_word(S_FLAGS+32+index*8,reg)
+        }
+    }
+}
+private fn cache_date(key:u64,out:u64,modifier:u64) -> unit needs {native} {
+    let result=loaded(out);
+    if result!=0 && key!=0 {
+        let slot=S_DATE_MOD+(((key/16) ^ modifier) & 255)*32;
+        cache_row(slot,key,modifier,result,0,3)
+    }
+}
+private fn immutable_string(word:u64) -> bool {
+    (word & SMALL_STRING)==SMALL_STRING || ((word/WIDE) & 65535)==1
+}
+private fn cache_font(custom:bool,a:u64,b:u64,size:u64) -> unit needs {native} {
+    let result=stub_reg(0);
+    if result!=0 && (!custom || immutable_string(b)) {
+        let hash=if custom { (a/16) ^ (b/16) ^ (size/17592186044416) }
+            else { wrap_add((size/TAG_SCALE) ^ (size/WIDE),1) };
+        let slot=S_FONT+(hash & 511)*32;
+        cache_row(slot,if custom { a } else { 0 },if custom { b } else { 1 },size,result,4)
+    }
+}
+private fn cache_mirror(box:u64,out:u64) -> unit needs {native} {
+    if box!=0 && out!=0 {
+        let meta=stub_word(sat_add(box,24));
+        if meta!=0 {
+            cache_word(keyed(S_MIRROR,meta),pack(meta,sat_add(stub_byte(out),1)))
+        }
+    }
+}
+private fn cache_url(a:u64,b:u64,out:u64) -> unit needs {native} {
+    let result=loaded(out);
+    if result!=0 {
+        let p=b & PTR_MASK;
+        if immutable_string(b) || (p>=HEAP && sat_add(p,16)<=stub_field("heapEnd") &&
+           stub_word(p)==0 && stub_word(sat_add(p,8))==FULL_WORD) {
+            let slot=S_URL+(((a/8) ^ (b/16)) & 511)*32;
+            cache_row(slot,a,b,result,0,3)
+        }
+    }
+}
+private fn cache_string(key:u64,slot:u64) -> unit needs {native} {
+    let low=stub_reg(0);
+    let high=stub_reg(1);
+    if key!=0 && (low | high)!=0 { cache_row(slot,key,low,high,0,3) }
+}
+private fn cache_state(id:u64) -> unit needs {native} {
+    if id!=0 {
+        let value=stub_state_field(id,"value");
+        if value!=0 {
+            let size=stub_size(stub_state_field(id,"type"));
+            if size==1 || size==8 || size==16 {
+                cache_row(S_STATE+((id/16) & 1023)*16,id,pack(value,size),0,0,2)
+            }
+        }
+    }
+}
+private fn cache_lazy_state(meta:u64,storage:u64) -> unit needs {native} {
+    if meta!=0 && storage!=0 {
+        let field=if stub_named("typesByAddress",meta,"LazyState") { stub_u32(sat_add(meta,20)) } else { 0 };
+        let offset=if field==0 { 24 } else { field };
+        if offset<=1024 && (offset & 7)==0 { cache_state(stub_word(sat_add(storage,offset))) }
+    }
+}
+private fn cache_cast(box:u64,source:u64,target:u64) -> unit needs {native} {
+    if source!=0 && stub_symbol(sat_sub(source,8),"_$sypN") {
+        cache_word(S_FLAGS+96,source);
+        if box!=0 {
+            let offset=if stub_description(box,"Sb",false) { 104 } else {
+                if stub_description(box,"Si",false) { 112 } else {
+                if stub_description(box,"SS",false) { 88 } else { 0 } }
+            };
+            if offset!=0 {
+                cache_word(sat_add(S_FLAGS,offset),box);
+                if stub_reg(0)==0 && target!=0 && stub_description(target,"SDy",true) {
+                    cache_word(S_FLAGS+192+((target/16) & 7)*8,target)
+                }
+            }
+        }
+    }
+}
+
+export fn cache_stub_result(kind:u64,a:u64,b:u64,c:u64) -> unit needs {native} {
+    if kind==42 || kind==41 || (kind>=24 && kind<=26) { cache_lookup(kind,a,b) };
+    if kind==23 { cache_allocator(a) };
+    if kind==9 { nonzero(S_FLAGS+88,stub_metadata("SS")) };
+    if kind==40 || kind==48 || kind==56 { refill_slab() };
+    if kind==27 { cache_payload(a,b) };
+    if kind==28 || kind==29 { cache_injection(a) };
+    if kind==34 { nonzero(S_FLAGS+8,stub_field("emptyArray")) };
+    if kind==35 { cache_observation(a) };
+    if kind==50 { nonzero(S_FLAGS+64,stub_field("emptyDict")) };
+    if kind==51 { nonzero(S_FLAGS+72,stub_reg(0)) };
+    if kind==52 { nonzero(S_FLAGS+80,loaded(a)) };
+    if kind==53 { cache_date(a,b,c) };
+    if kind==54 || kind==55 { cache_font(kind==54,a,b,c) };
+    if kind==57 { cache_mirror(a,b) };
+    if kind==61 { cache_url(a,b,c) };
+    if kind==62 { cache_string(a,S_URL_PATH+((a/16) & 511)*32) };
+    if kind==63 { cache_lazy_state(a,b) };
+    if kind==128 { cache_cast(a,b,c) };
+    if kind==129 && a!=0 && stub_named("objects",a,"NSString") {
+        cache_string(a,S_FLAGS+256+((a/16) & 63)*32)
+    };
+    if kind==130 {
+        if a!=0 && stub_description(a,"ArraySlice<[ArraySlice]ySsG>",false) { cache_word(S_FLAGS+120,a) };
+        refill_slab()
+    };
+    if kind==132 { cache_state(a) }
+}

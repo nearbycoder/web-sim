@@ -1,0 +1,168 @@
+// Engines without Wasm SIMD128 can execute the same ARM instructions
+// using integer lanes. Loads happen before aliased destination writes.
+private fn bitwise(kind:u64, w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    let code = bit_operation(w);
+    for i in range(1+bit(q_bit(w))) {
+        let a = wrap_add(n,i*8);
+        let b = wrap_add(m,i*8);
+        let d = wrap_add(dest,i*8);
+        get(L_STATE);
+        if kind == VECTOR_NOT { read_half(a); i64c(ALL); op(I64_XOR) } else {
+        if code <= 4 {
+            read_half(a); read_half(b);
+            if code == 1 || code == 3 { i64c(ALL); op(I64_XOR) };
+            op(if code <= 1 { I64_AND } else { if code <= 3 { I64_OR } else { I64_XOR } })
+        } else {
+            // bitselect(x,y,mask) = ((x ^ y) & mask) ^ y
+            read_half(if code == 5 { b } else { if code == 6 { d } else { a } }); tee(L_T0);
+            read_half(if code == 7 { d } else { a }); op(I64_XOR);
+            read_half(if code == 5 { d } else { b }); op(I64_AND); get(L_T0); op(I64_XOR)
+        }};
+        mem(I64_STORE,3,d)
+    }
+}
+// EXT selects a contiguous slice of the concatenated vectors. Snapshot
+// the two or three source words that intersect the slice before writing.
+private fn extract_bytes(w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    let start = w/2048 & 15;
+    let shift = (start & 7)*8;
+    let full = q_bit(w);
+    read_half(wrap_add(n,start & 8)); set(L_T0);
+    if full || shift != 0 {
+        read_half(if full && start < 8 { wrap_add(n,8) } else { m }); set(L_T1)
+    };
+    if full && shift != 0 { read_half(wrap_add(m,start & 8)); set(L_T2) };
+    for i in range(1+bit(full)) {
+        get(L_STATE); get(L_T0+i);
+        if shift != 0 {
+            shifted(true,1,shift);
+            get(L_T0+i+1); shifted(true,0,64-shift); op(I64_OR)
+        };
+        mem(I64_STORE,3,wrap_add(dest,i*8))
+    }
+}
+private fn shuffle(w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    let scale = w/4194304 & 3;
+    let bytes = lane_bytes(scale);
+    read_half(n); set(L_T0); read_half(m); set(L_T2);
+    if q_bit(w) {
+        read_half(wrap_add(n,8)); set(L_T1);
+        read_half(wrap_add(m,8)); set(L_T3)
+    };
+    for i in range(vector_bytes(w)/bytes) {
+        let offset = i*bytes;
+        let source = shuffle_byte(w,false,offset);
+        get(L_STATE); get(L_T0+source/8);
+        shifted(true,1,(source & 7)*8);
+        mem(narrow_store(scale),0,wrap_add(dest,offset))
+    }
+}
+private fn widen_lanes(w:u64, n:u64, dest:u64) -> unit needs {native} {
+    let plan = shift_plan(w,true);
+    let scale = plan.scale & 3;
+    let bytes = lane_bytes(scale);
+    read_half(wrap_add(n,bit(q_bit(w))*8)); set(L_T0);
+    for i in range(8/bytes) {
+        get(L_STATE); get(L_T0); shifted(true,1,i*bytes*8);
+        if u_bit(w) { i64c(low_bits(bytes*8)); op(I64_AND) } else {
+            op(if scale == 0 { I64_EXTEND8_S } else { if scale == 1 { I64_EXTEND16_S } else { I64_EXTEND32_S } })
+        };
+        shifted(true,0,plan.amount);
+        mem(narrow_store(scale+1),0,wrap_add(dest,i*bytes*2))
+    }
+}
+private fn shift_lanes(w:u64, n:u64, dest:u64) -> unit needs {native} {
+    let plan = shift_plan(w,false);
+    let scale = plan.scale & 3;
+    let bytes = lane_bytes(scale);
+    if plan.zero {
+        get(L_STATE); i64c(0); mem(I64_STORE,3,dest);
+        if q_bit(w) { clear_high(dest) }
+    } else { if scale <= 1 && plan.kind != 2 {
+        // A logical shift of an entire word needs only a repeated mask
+        // to discard the bits shifted into adjacent lanes.
+        let low = low_bits(wrap_sub(bytes*8,plan.amount));
+        let lane = if plan.kind == 0 { wrap_mul(low,pow2(plan.amount)) } else { low };
+        let mask = wrap_mul(lane,if scale == 0 { REPEAT_BYTE } else { REPEAT_HALF });
+        for i in range(1+bit(q_bit(w))) {
+            get(L_STATE); read_half(wrap_add(n,i*8)); shifted(true,plan.kind,plan.amount);
+            if mask != ALL { i64c(mask); op(I64_AND) };
+            mem(I64_STORE,3,wrap_add(dest,i*8))
+        }
+    } else {
+        shift_elements(plan,n,dest,scale,bytes,vector_bytes(w)/bytes)
+    }}
+}
+private fn shift_elements(plan:LaneShift, n:u64, dest:u64, scale:u64, bytes:u64, count:u64) -> unit needs {native} {
+    let load = if plan.kind != 2 { unsigned_load(scale) } else {
+        if scale == 0 { I64_LOAD8_S } else { if scale == 1 { I64_LOAD16_S } else {
+        if scale == 2 { I64_LOAD32_S } else { I64_LOAD }}}
+    };
+    for i in range(count & 31) {
+        let offset = wrap_mul(i,bytes);
+        get(L_STATE); get(L_STATE); mem(load,scale,wrap_add(n,offset));
+        shifted(true,plan.kind,plan.amount);
+        mem(narrow_store(scale),scale,wrap_add(dest,offset))
+    }
+}
+// For byte and halfword lanes, reserve one high bit per lane so carry or
+// borrow cannot escape. Restore each high bit from the original operands.
+private fn packed_arithmetic(kind:u64, w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    let byte = (w & 4194304) == 0;
+    let shift = if byte { 7 } else { 15 };
+    let low = wrap_mul(low_bits(shift),if byte { REPEAT_BYTE } else { REPEAT_HALF });
+    let high = low ^ ALL;
+    for i in range(1+bit(q_bit(w))) {
+        get(L_STATE); read_half(wrap_add(n,i*8));
+        if kind == VECTOR_ADD {
+            let sub = u_bit(w);
+            tee(L_T0); i64c(if sub { high } else { low }); op(if sub { I64_OR } else { I64_AND });
+            read_half(wrap_add(m,i*8)); tee(L_T1); i64c(low); op(I64_AND);
+            op(if sub { I64_SUB } else { I64_ADD });
+            get(L_T0); get(L_T1); op(I64_XOR);
+            if sub { i64c(ALL); op(I64_XOR) };
+            i64c(high); op(I64_AND); op(I64_XOR)
+        } else {
+            // Adding low sets the lane sign bit for a nonzero low part.
+            // Include the original sign and expand the resulting bit.
+            let test = kind == VECTOR_TEST && !u_bit(w);
+            if kind != VECTOR_ZERO {
+                read_half(wrap_add(m,i*8)); op(if test { I64_AND } else { I64_XOR })
+            };
+            tee(L_T0); i64c(low); tee(L_T1); op(I64_AND);
+            get(L_T1); op(I64_ADD); get(L_T0); op(I64_OR);
+            if !test { i64c(ALL); op(I64_XOR) };
+            i64c(high); op(I64_AND); shifted(true,1,shift);
+            i64c(low_bits(shift+1)); op(I64_MUL)
+        };
+        mem(I64_STORE,3,wrap_add(dest,i*8))
+    }
+}
+private fn arithmetic(kind:u64, w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    let scale = w/4194304 & 3;
+    let bytes = lane_bytes(scale);
+    let load = unsigned_load(scale);
+    for i in range(vector_bytes(w)/bytes) {
+        let offset = i*bytes;
+        get(L_STATE);
+        if kind != VECTOR_ADD { i64c(ALL); i64c(0) };
+        get(L_STATE); mem(load,scale,wrap_add(n,offset));
+        if kind == VECTOR_ZERO { op(I64_EQZ) } else {
+            get(L_STATE); mem(load,scale,wrap_add(m,offset));
+            if kind == VECTOR_ADD { op(if u_bit(w) { I64_SUB } else { I64_ADD }) }
+            else { if u_bit(w) { op(I64_EQ) } else { op(I64_AND); i64c(0); op(I64_NE) } }
+        };
+        if kind != VECTOR_ADD { op(SELECT) };
+        mem(narrow_store(scale),scale,wrap_add(dest,offset))
+    }
+}
+fn scalar_vector(kind:u64, w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    if kind == VECTOR_BITS || kind == VECTOR_NOT { bitwise(kind,w,n,m,dest) } else {
+    if kind == VECTOR_EXT { extract_bytes(w,n,m,dest) } else {
+    if kind == PERMUTE { shuffle(w,n,m,dest) } else {
+    if kind == WIDEN { widen_lanes(w,n,dest) } else {
+    if kind == VECTOR_SHIFT { shift_lanes(w,n,dest) } else {
+    if (w & 8388608) == 0 { packed_arithmetic(kind,w,n,m,dest) }
+    else { arithmetic(kind,w,n,m,dest) }}}}}};
+    if !q_bit(w) && kind != WIDEN { clear_high(dest) }
+}

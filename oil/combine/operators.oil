@@ -1,0 +1,229 @@
+// Operator plans are shared by subscribers. Progress, accumulated values and
+// the upstream disposer live on a fresh link for every subscription.
+const MAP:u64 = 1;
+const COMPACT:u64 = 2;
+const FILTER:u64 = 3;
+const UNIQUE:u64 = 4;
+const DROP:u64 = 5;
+const PREFIX:u64 = 6;
+const FIRST:u64 = 7;
+const SCAN:u64 = 8;
+const DEBOUNCE:u64 = 9;
+const RECEIVE:u64 = 10;
+const LATEST:u64 = 11;
+const MERGE:u64 = 12;
+const ZIP:u64 = 13;
+record Output(value:u64, present:bool);
+
+extern fn count_arg(v:u64) -> u64 needs {native};
+extern fn observe_cancel(g:u64, sub:u64, link:u64, downstream:u64) -> unit needs {native};
+
+private fn operation(name:u64) -> u64 needs {native} {
+    if is_text(name,"map") { MAP } else {
+    if is_text(name,"compactMap") { COMPACT } else {
+    if is_text(name,"filter") { FILTER } else {
+    if is_text(name,"removeDuplicates") { UNIQUE } else {
+    if is_text(name,"dropFirst") { DROP } else {
+    if is_text(name,"prefix") { PREFIX } else {
+    if is_text(name,"firstWhere") { FIRST } else {
+    if is_text(name,"scan") { SCAN } else {
+    if is_text(name,"debounce") { DEBOUNCE } else { RECEIVE }}}}}}}}}
+}
+fn operator_publisher(g:u64, name:u64, plan:u64, mode:u64) -> u64 needs {native} {
+    let s = state("operator");
+    put(s,"operator",name);
+    put_number(plan,"mode",mode);
+    register_publisher(g,"CombinePublisher",s,plan)
+}
+export fn operate(g:u64, source:u64, name:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    let mode = operation(name);
+    if mode == PREFIX || mode == DROP {
+        put_number(plan,"count",count_arg(arg))
+    } else { if mode == SCAN {
+        put(plan,"seed",arg);
+        put(plan,"fn",capture(g,extra))
+    } else { if mode == RECEIVE {
+        put_bool(plan,"immediate",is_text(arg,"sync") || is_text(arg,"immediate") ||
+            (is_object(arg) && same(prop(arg,"immediate"),boolean_ref(true))))
+    } else { if mode == DEBOUNCE {
+        put(plan,"delay",delay_ms(arg));
+        put(plan,"scheduler",extra)
+    } else {
+        put(plan,"fn",if mode == UNIQUE { capture_if_set(g,arg) } else { capture(g,arg) })
+    }}}};
+    operator_publisher(g,name,plan,mode)
+}
+export fn first(g:u64, source:u64, predicate:u64) -> u64 needs {native} {
+    if truth(predicate) { operate(g,source,text("firstWhere"),predicate,0) }
+    else { operate(g,source,text("prefix"),integer(1),0) }
+}
+
+fn link_state(plan:u64, down:u64) -> u64 needs {native} {
+    let link = object();
+    put(link,"plan",plan);
+    put(link,"down",down);
+    put_bool(link,"cancelled",false);
+    link
+}
+fn receiver(g:u64, link:u64, slot:u64, multiple:bool) -> u64 needs {native} {
+    let sub = object();
+    observe_cancel(g,sub,link,prop(link,"down"));
+    let receive = if multiple { "many_value" } else {
+        if slot != 0 { "pipeline_value" } else { "operator_value" }
+    };
+    put(sub,"receiveValue",callback(g,receive,link,slot));
+    put(sub,"receiveCompletion",callback(g,if multiple { "many_completion" } else { "operator_completion" },link,slot));
+    sub
+}
+fn active(link:u64) -> bool needs {native} {
+    !flag(link,"cancelled") && !flag(prop(link,"down"),"cancelled")
+}
+fn cancel_link(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    if number(prop(link,"plan"),"mode") == DEBOUNCE { clear_pending(g,link) }
+}
+export fn change_cancelled(g:u64, link:u64, v:u64) -> unit needs {native} {
+    let mode = number(prop(link,"plan"),"mode");
+    if mode >= LATEST { if truth(v) { cancel_many(g,link) } } else {
+        if truth(v) && (mode == PREFIX || mode == FIRST || mode == DEBOUNCE || mode == RECEIVE) {
+            cancel_link(g,link)
+        };
+        if mode != DEBOUNCE && mode != RECEIVE { put(prop(link,"down"),"cancelled",v) }
+    }
+}
+export fn stop_operator(g:u64, link:u64) -> unit needs {native} {
+    cancel_link(g,link);
+    stop(link)
+}
+
+// Synchronous, nonterminating operators share a single upstream receiver.
+// Copy the plans with per-subscriber counters and accumulators. A plain
+// map function is already a complete stateless stage.
+// Stop at custom subscriptions, another guest, a scheduler, a terminating
+// operator or a join. Each of those owns its own cancellation boundary.
+private fn synchronous(mode:u64) -> bool {
+    (mode >= MAP && mode <= DROP) || mode == SCAN
+}
+private fn stage(plan:u64) -> u64 needs {native} {
+    let mode = number(plan,"mode");
+    if mode == MAP && is_function(prop(plan,"fn")) { prop(plan,"fn") } else {
+    if mode == SCAN {
+        let s = copy(plan);
+        put(s,"acc",prop(plan,"seed"));
+        s
+    } else { if mode == DROP || mode == UNIQUE { copy(plan) } else { plan } }}
+}
+private fn subscribe_pipeline(g:u64, plan:u64, link:u64) -> u64 needs {native} {
+    let current = single(plan);
+    let steps = array();
+    let saved = mark();
+    while true {
+        reset(saved);
+        let step = item(current,0);
+        append(steps,stage(step));
+        let next = subscription_plan(g,prop(step,"upstream"));
+        if next == 0 || !synchronous(number(next,"mode")) { break };
+        replace(current,0,next)
+    };
+    reset(saved);
+    let source = prop(item(current,0),"upstream");
+    if source == 0 { inactive(g) } else { invoke1(source,"subscribe",receiver(g,link,steps,false)) }
+}
+
+fn subscribe_operator(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let mode = number(plan,"mode");
+    let source = prop(plan,"upstream");
+    if mode >= LATEST { subscribe_many(g,plan,down) } else {
+    if source == 0 { inactive(g) } else {
+    if mode == PREFIX && number(plan,"count") == 0 {
+        finish(down,finished());
+        inactive(g)
+    } else {
+        let link = link_state(plan,down);
+        if synchronous(mode) { subscribe_pipeline(g,plan,link) } else {
+            start(source,receiver(g,link,0,false),link);
+            callback(g,"stop_operator",link,0)
+        }
+    }}}
+}
+
+private fn take_first(g:u64, link:u64, down:u64, cb:u64, v:u64) -> unit needs {native} {
+    if truth(unary(g,cb,v,true,false)) {
+        stop_operator(g,link);
+        emit(down,v);
+        finish(down,finished())
+    }
+}
+private fn prefix_value(g:u64, link:u64, down:u64, plan:u64, v:u64) -> unit needs {native} {
+    put_number(link,"seen",sat_add(number(link,"seen"),1));
+    deliver(down,v);
+    if number(link,"seen") >= number(plan,"count") && !flag(link,"cancelled") {
+        stop_operator(g,link);
+        finish(down,finished())
+    }
+}
+
+private fn step_value(g:u64, s:u64, v:u64) -> Output needs {native} {
+    let mode = number(s,"mode");
+    let cb = prop(s,"fn");
+    if mode == MAP { Output(unary(g,cb,v,false,false),true) } else {
+    if mode == COMPACT {
+        let mapped = unary(g,cb,v,false,true);
+        Output(mapped,!is_nil(mapped))
+    } else {
+    if mode == FILTER { Output(v,truth(unary(g,cb,v,true,false))) } else {
+    if mode == UNIQUE {
+        let prev = prop(s,"prev");
+        let duplicate = flag(s,"hasPrev") && (if cb == 0 { values_equal(prev,v) } else { truth(binary(g,cb,prev,v,true)) });
+        if !duplicate { put_bool(s,"hasPrev",true); put(s,"prev",v) };
+        Output(v,!duplicate)
+    } else {
+    if mode == DROP {
+        let seen = number(s,"seen");
+        let drop = seen < number(s,"count");
+        if drop { put_number(s,"seen",sat_add(seen,1)) };
+        Output(v,!drop)
+    } else {
+        let acc = binary(g,cb,prop(s,"acc"),v,false);
+        put(s,"acc",acc);
+        Output(acc,true)
+    }}}}}
+}
+
+export fn pipeline_value(g:u32, link:u32, steps:u32, v:u32) -> unit needs {native} {
+    let down = prop(link,"down");
+    let n = size(steps);
+    let result = fold i in range(n) with cur = Output(v,true) {
+        if !cur.present || flag(down,"cancelled") { Output(0,false) }
+        else {
+            let step = item(steps,sat_sub(n,sat_add(i,1)));
+            if is_function(step) { Output(call1(step,cur.value),true) } else { step_value(g,step,cur.value) }
+        }
+    };
+    if result.present { emit(down,result.value) }
+}
+export fn operator_value(g:u32, link:u32, slot:u32, v:u32) -> unit needs {native} {
+    if active(link) {
+        let plan = prop(link,"plan");
+        let mode = number(plan,"mode");
+        let down = prop(link,"down");
+        if mode == RECEIVE { schedule(g,link,v,false) } else {
+        if mode == DEBOUNCE { debounce(g,link,v) } else {
+        if mode == PREFIX { prefix_value(g,link,down,plan,v) }
+        else { take_first(g,link,down,prop(plan,"fn"),v) }}}
+    }
+}
+export fn operator_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) {
+        let mode = number(prop(link,"plan"),"mode");
+        if mode == RECEIVE { schedule(g,link,c,true) } else {
+            if mode == DEBOUNCE || mode == FIRST || mode == PREFIX {
+                cancel_link(g,link);
+                put(link,"unsubscribe",0)
+            };
+            notify(prop(link,"down"),"receiveCompletion",c)
+        }
+    }
+}

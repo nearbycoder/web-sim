@@ -1,0 +1,109 @@
+// The top 64 bits of each power of ten, rounded down, suffice to scale a
+// binary64 significand before SQLite's final decimal rounding. Build both
+// directions once in the existing one-page workspace. These cells contain
+// only arithmetic constants, never handles or data from a database.
+//
+// 16..55      temporary unsigned integer in little-endian base 2^32
+// 64..755     normalized coefficients, indexed by decimal power + 350
+// 768..1459   corresponding binary exponents biased by 1152
+const LIMBS:u64 = 16;
+const COEFFICIENT:u64 = 64;
+const SCALE_EXPONENT:u64 = 768;
+const RADIX:u64 = 4294967296;
+const LOW_WORD:u64 = 4294967295;
+const DECIMAL_BIAS:u64 = 350;
+const IMPLICIT_BIT:u64 = 4503599627370496;
+const READY:u64 = 15;
+
+record DecimalDigits(value:u64, scale:u64);
+
+fn power_of_two(n:u64) -> u64 {
+    fold i in range(n & 63) with value = 1 { wrap_mul(value, 2) }
+}
+
+private fn limb(i:u64) -> u64 needs {native} { cell(sat_add(LIMBS, i)) & LOW_WORD }
+
+private fn powers_entry(slot:u64, count:u64, bias:u64) -> unit needs {native} {
+    let hi = limb(sat_sub(count, 1));
+    let mid = if count >= 2 { limb(sat_sub(count, 2)) } else { 0 };
+    let lo = if count >= 3 { limb(sat_sub(count, 3)) } else { 0 };
+    let shift = sat_sub(leading_zeros(hi), 32) & 31;
+    let top = wrap_mul(hi * RADIX | mid, power_of_two(shift));
+    let tail = (lo * (power_of_two(shift) & LOW_WORD)) / RADIX;
+    save(sat_add(COEFFICIENT, slot), top | tail);
+    let exponent = sat_sub(wrap_mul(count, 32), sat_add(shift, 1));
+    save(sat_add(SCALE_EXPONENT, slot), sat_add(exponent, bias))
+}
+
+private fn positive_powers() -> unit needs {native} {
+    save(LIMBS, 1);
+    let width = fold p in range(342) with count = 1 {
+        powers_entry(sat_add(DECIMAL_BIAS, p), count, 1152);
+        let high = fold i in range(count) with carry = 0 {
+            let product = sat_add(limb(i) * 10, carry);
+            save(sat_add(LIMBS, i), product & LOW_WORD);
+            product / RADIX
+        };
+        if high == 0 { count } else {
+            save(sat_add(LIMBS, count), high);
+            sat_add(count, 1)
+        }
+    };
+}
+
+// Repeated integer division gives floor(2^1152 / 10^p) exactly. At p=290
+// the quotient still has over 180 bits, enough to read its leading 64.
+private fn negative_powers() -> unit needs {native} {
+    for i in range(36) { save(sat_add(LIMBS, i), 0) };
+    save(sat_add(LIMBS, 36), 1);
+    let width = fold p in range(290) with count = 37 {
+        let remainder = fold i in range(count) with carry = 0 {
+            let j = sat_sub(count, sat_add(i, 1));
+            let n = (carry & 15) * RADIX | limb(j);
+            save(sat_add(LIMBS, j), n / 10);
+            n % 10
+        };
+        let next = if limb(sat_sub(count, 1)) == 0 { sat_sub(count, 1) } else { count };
+        powers_entry(sat_sub(349, p), next, 0);
+        next
+    };
+}
+
+// Multiply 53 by 64 bits without losing the high word. The selected scale
+// always discards 1..63 bits. The highest discarded bit rounds half up.
+private fn rounded_product(a:u64, b:u64, discard:u64) -> u64 {
+    let a0 = a & LOW_WORD;
+    let a1 = a / RADIX;
+    let b0 = b & LOW_WORD;
+    let b1 = b / RADIX;
+    let left = wrap_add(a1 * b0, (a0 * b0) / RADIX);
+    let right = wrap_add(a0 * b1, left & LOW_WORD);
+    let hi = wrap_add(wrap_add(a1 * b1, left / RADIX), right / RADIX);
+    let lo = wrap_mul(a, b);
+    let divisor = power_of_two(discard);
+    let upper = wrap_mul(hi, power_of_two(sat_sub(64, discard)));
+    let lower = if divisor != 0 { lo / divisor } else { 0 };
+    let round = if (lo & (divisor / 2)) != 0 { 1 } else { 0 };
+    wrap_add(upper | lower, round)
+}
+
+fn scaled_digits(bits:u64) -> DecimalDigits needs {native} {
+    if cell(READY) == 0 { positive_powers(); negative_powers(); save(READY, 1) };
+    let biased = bits / IMPLICIT_BIT;
+    let mantissa = (bits % IMPLICIT_BIT) | if biased != 0 { IMPLICIT_BIT } else { 0 };
+    // q + 1074 is the unbiased exponent of the top nonzero bit.
+    let exponent = if biased != 0 { sat_add(biased, 51) } else { sat_sub(63, leading_zeros(mantissa)) };
+    // 17 - floor(q * log10(2)) + DECIMAL_BIAS. This rational bound
+    // gives the exact floor throughout the binary64 exponent range.
+    let scale = if exponent >= 1074 {
+        sat_sub(367, wrap_mul(sat_sub(exponent, 1074), 30102999566) / 100000000000)
+    } else {
+        let n = wrap_mul(sat_sub(1074, exponent), 30102999566);
+        sat_add(367, sat_add(n, 99999999999) / 100000000000)
+    };
+    let effective = if biased == 0 { 52 } else { exponent };
+    let binary = cell(sat_add(SCALE_EXPONENT, scale));
+    let discard = sat_sub(2341, sat_add(effective, binary));
+    let coefficient = cell(sat_add(COEFFICIENT, scale));
+    DecimalDigits(rounded_product(mantissa, coefficient, discard), scale)
+}

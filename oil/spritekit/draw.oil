@@ -1,0 +1,134 @@
+// Visit siblings in contiguous runs ending at the first branch. The stack
+// holds the remaining siblings and their parent transform, so traversal
+// order is stable at equal z even when a run crosses a page boundary.
+// Each row uses 32 cells. Rows 128..3967 leave the world chain untouched.
+extern fn push_branch(stack:u64,list:u64,start:u64,depth:u64) -> unit needs {native};
+extern fn pop_branch(stack:u64) -> u64 needs {native};
+extern fn stage_nodes(list:u64,start:u64,count:u64) -> u64 needs {native};
+extern fn flush_nodes(out:u64,n:u64,testing:bool) -> unit needs {native};
+extern fn sorted_nodes(list:u64,testing:bool) -> u64 needs {native};
+extern fn color_ref(ref:u64) -> u64 needs {native};
+
+private fn branch(stack:u64,list:u64,start:u64,depth:u64,parent:Transform) -> unit needs {native} {
+    if start<size(list) {
+        save_transform(48,parent);
+        push_branch(stack,list,start,depth)
+    }
+}
+private fn scene_projection(q:Projection,f:Rect) -> unit needs {native} {
+    save(16,plus(f.x,q.x)); save(17,plus(f.y,q.y));
+    save(18,q.w); save(19,q.h);
+    save(20,q.sx); save(21,q.sy);
+    save(22,q.ax); save(23,q.ay)
+}
+private fn projected_bounds(xf:Transform,b:Rect) -> Rect needs {native} {
+    let sx=f64_abs_bits(xf.sx);
+    let sy=f64_abs_bits(xf.sy);
+    let left=plus(xf.x,times(b.x,sx));
+    let top=plus(plus(xf.y,times(b.y,sy)),times(b.h,sy));
+    let x0=plus(cell(16),times(plus(left,cell(22)),cell(20)));
+    let y0=plus(cell(17),times(minus(cell(19),plus(top,cell(23))),cell(21)));
+    Rect(x0,y0,times(times(b.w,sx),cell(20)),times(times(b.h,sy),cell(21)))
+}
+private fn draw_style(row:u64,kind:u64,xf:Transform,b:Rect) -> unit needs {native} {
+    let sx=times(f64_abs_bits(xf.sx),cell(20));
+    let sy=times(f64_abs_bits(xf.sy),cell(21));
+    if kind==2 {
+        let font=or_real(at_cell(row,15),real(32));
+        write_cell(row,29,times(times(font,f64_abs_bits(xf.sy)),cell(21)));
+        let align=at_cell(row,17);
+        write_cell(row,30,if align==ONE || align==real(2) { align } else { 0 })
+    };
+    if kind==3 {
+        let circle=at_cell(row,23)!=0;
+        let radius=at_cell(row,20);
+        let rounded=circle || f64_gt_bits(radius,0);
+        write_cell(row,31,if rounded { ONE } else { 0 });
+        if rounded {
+            let corner=if circle { times(f64_min_bits(b.w,b.h),HALF) } else { times(radius,f64_min_bits(sx,sy)) };
+            write_cell(row,29,corner)
+        }
+    }
+}
+private fn draw(row:u64,xf:Transform) -> unit needs {native} {
+    let kind=tag_at(row,8);
+    if kind>0 && kind<=3 {
+        let b=projected_bounds(xf,local_rect(wrap_add(row,8)));
+        write_cell(row,8,unit_interval(xf.alpha));
+        write_cell(row,24,real(kind));
+        write_cell(row,25,b.x); write_cell(row,26,b.y);
+        write_cell(row,27,b.w); write_cell(row,28,b.h);
+        if kind!=1 { draw_style(row,kind,xf,b) }
+    }
+}
+private fn row_for(i:u64) -> u64 { 128+32*(i & 127) }
+private fn visit_one(row:u64,parent:Transform,testing:bool,depth:u64,pt:Point) -> unit needs {native} {
+    let xf=compose(parent,row);
+    write_cell(row,24,0);
+    if xf.hidden || (!testing && f64_le_bits(xf.alpha,0)) { write_cell(row,21,0) } else {
+        save_transform(row,xf);
+        if testing {
+            let world=if depth>=256 { world_transform(i64_trunc_sat_f64_bits(at_cell(row,22)),256) } else { xf };
+            let radius=if tag_at(row,8)==3 && at_cell(row,23)!=0 { at_cell(row,19) } else { 0 };
+            if hit(world,local_rect(wrap_add(row,8)),pt,radius) { write_cell(row,24,ONE) }
+        } else { draw(row,xf) }
+    }
+}
+private fn visit(list:u64,parent:Transform,depth:u64,testing:bool,pt:Point) -> u64 needs {native} {
+    let stack=array();
+    let out=array();
+    branch(stack,list,0,depth,parent);
+    let mark=scope_mark();
+    while size(stack)>0 {
+        let siblings=pop_branch(stack);
+        let xf=load_transform(48);
+        let start=i32_trunc_sat_f64_bits(cell(56));
+        let level=i32_trunc_sat_f64_bits(cell(57));
+        let remaining=sat_sub(size(siblings),start);
+        let n=stage_nodes(siblings,start,if remaining>120 { 120 } else { remaining });
+        for i in range(n) { visit_one(row_for(i),xf,testing,level,pt) };
+        flush_nodes(out,n,testing);
+        if n<remaining { branch(stack,siblings,sat_add(start,n),level,xf) };
+        let last=row_for(sat_sub(n,1));
+        if at_cell(last,21)!=0 {
+            let child=record_of(i64_trunc_sat_f64_bits(at_cell(last,22)));
+            branch(stack,prop(child,"children"),0,sat_add(level,1),load_transform(last))
+        };
+        scope_release(mark)
+    };
+    sorted_nodes(out,testing)
+}
+fn hits(root:u64,pt:Point) -> u64 needs {native} {
+    let parent=world_transform(number(record_of(root),"parent"),255);
+    let depth=cell(4);
+    let list=array();
+    append_number(list,root);
+    visit(list,parent,depth,true,pt)
+}
+
+private fn background(scene:u64,f:Rect,alpha:u64) -> u64 needs {native} {
+    let r=object();
+    set_text(r,"kind","uikit");
+    set_text(r,"nodeKind","scene");
+    put(r,"bounds",rect(f.x,f.y,f.w,f.h));
+    put(r,"background",color_ref(prop(scene,"backgroundColorRef")));
+    set_real(r,"opacity",alpha);
+    if truth(scene,"name") { put(r,"name",prop(scene,"name")) };
+    r
+}
+extern fn prepend(list:u64,h:u64) -> unit needs {native};
+export fn emit(p:u64) -> u64 needs {native} {
+    let view=record_of(p);
+    let scene=record_of(number(view,"scene"));
+    if scene==0 || truth(scene,"hidden") { array() } else {
+        let f=view_bounds(view,scene);
+        scene_projection(project(f,scene),f);
+        let alpha=unit_interval(field(scene,"alpha",ONE));
+        let root=Transform(0,0,ONE,ONE,0,alpha,field(scene,"zPosition",0),false);
+        let elements=visit(prop(scene,"children"),root,0,false,Point(0,0));
+        if f64_gt_bits(alpha,0) && truthy(color_ref(prop(scene,"backgroundColorRef"))) {
+            prepend(elements,background(scene,f,alpha))
+        };
+        elements
+    }
+}

@@ -1,0 +1,197 @@
+const PERM:u64 = 3;
+const MISUSE:u64 = 21;
+const OPEN_READONLY:u64 = 1;
+const OPEN_READWRITE:u64 = 2;
+const OPEN_CREATE_RW:u64 = 6;
+const OPEN_MEMORY:u64 = 128;
+const CANTOPEN:u64 = 14;
+const NOTADB:u64 = 26;
+const READONLY:u64 = 8;
+const CORRUPT:u64 = 11;
+
+// A database belongs to the guest file map. Its versioned record contains
+// schema and typed values, never host references, locks or open statements.
+extern fn prop(ref:u64, key:bytes) -> u64 needs {native};
+extern fn put(ref:u64, key:bytes, value:u64) -> unit needs {native};
+extern fn put_number(ref:u64, key:bytes, value:u64) -> unit needs {native};
+extern fn number(ref:u64, key:bytes) -> u64 needs {native};
+extern fn truth(ref:u64) -> bool needs {native};
+extern fn same(left:u64, right:u64) -> bool needs {native};
+extern fn is_text(ref:u64, key:bytes) -> bool needs {native};
+extern fn has_prefix(ref:u64, prefix:bytes) -> bool needs {native};
+extern fn text(value:bytes) -> u64 needs {native};
+extern fn object() -> u64 needs {native};
+extern fn new_map() -> u64 needs {native};
+extern fn map_get(map:u64, key:u64) -> u64 needs {native};
+extern fn map_set(map:u64, key:u64, value:u64) -> unit needs {native};
+extern fn map_keys(map:u64) -> u64 needs {native};
+extern fn map_has(map:u64, key:u64) -> bool needs {native};
+extern fn map_size(map:u64) -> u64 needs {native};
+extern fn item(list:u64, i:u64) -> u64 needs {native};
+extern fn size(list:u64) -> u64 needs {native};
+extern fn is_array(ref:u64) -> bool needs {native};
+extern fn is_map(ref:u64) -> bool needs {native};
+extern fn is_bytes(ref:u64) -> bool needs {native};
+extern fn is_integer64(ref:u64) -> bool needs {native};
+extern fn mark() -> u64 needs {native};
+extern fn reset(pos:u64) -> unit needs {native};
+extern fn encode_record(data:u64) -> u64 needs {native};
+extern fn decode_record(data:u64) -> u64 needs {native};
+extern fn modified_at() -> u64 needs {native};
+extern fn fail(code:u64) -> unit needs {native};
+
+private fn schema_entries(entries:u64, temporary:bool) -> u64 needs {native} {
+    let result = new_map();
+    let keys = map_keys(entries);
+    let saved = mark();
+    for i in range(size(keys)) {
+        reset(saved);
+        let key = item(keys, i);
+        let value = map_get(entries, key);
+        if truth(prop(value, "temp")) == temporary { map_set(result, key, value) }
+    };
+    reset(saved);
+    result
+}
+
+export fn schema_part(store:u64, temporary:bool) -> u64 needs {native} {
+    let part = object();
+    put(part, "tables", schema_entries(prop(store, "tables"), temporary));
+    put(part, "indexes", schema_entries(prop(store, "indexes"), temporary));
+    put(part, "views", schema_entries(prop(store, "views"), temporary));
+    if !temporary { put(part, "pragmas", prop(store, "pragmas")) };
+    part
+}
+
+private fn snapshot(store:u64) -> u64 needs {native} {
+    let data = store_view(store);
+    put(data, "format", text("web-sim.sqlite/1"));
+    encode_record(data)
+}
+
+private fn restore_file(store:u64, bytes:u64) -> unit needs {native} {
+    let data = decode_record(bytes);
+    if !is_text(prop(data, "format"), "web-sim.sqlite/1") { fail(NOTADB) };
+    let tables = prop(data, "tables");
+    let indexes = prop(data, "indexes");
+    let views = prop(data, "views");
+    let pragmas = prop(data, "pragmas");
+    if !is_map(tables) || !is_map(indexes) || !is_map(views)
+        || !is_integer64(prop(pragmas, "user_version")) { fail(CORRUPT) };
+    let keys = map_keys(tables);
+    let saved = mark();
+    for i in range(size(keys)) {
+        reset(saved);
+        let key = item(keys, i);
+        let table = map_get(tables, key);
+        let rows = prop(table, "rows");
+        let columns = prop(table, "columns");
+        let lookup = prop(table, "colIndex");
+        if !same(prop(table, "lower"), key) || !is_array(rows) || !is_array(columns)
+            || !is_integer64(prop(table, "nextRowid")) || !is_map(lookup)
+            || map_size(lookup) != size(columns) || !is_array(prop(table, "pkIdx"))
+            || !is_array(prop(table, "uniqueSets")) { fail(CORRUPT) };
+        let inner = mark();
+        for j in range(size(rows)) {
+            reset(inner);
+            let row = item(rows, j);
+            let values = prop(row, "vals");
+            if !is_integer64(prop(row, "_rowid")) || !is_array(values) || size(values) != size(columns) { fail(CORRUPT) }
+        }
+    };
+    reset(saved);
+    put(store, "tables", tables);
+    put(store, "indexes", indexes);
+    put(store, "views", views);
+    put(store, "pragmas", pragmas)
+}
+
+// Never resurrect a file removed or replaced through FileManager while
+// another connection still holds the old database.
+fn check_file(file:u64) -> unit needs {native} {
+    if file != 0 && !same(map_get(prop(file, "files"), prop(file, "key")), prop(file, "bytes")) {
+        fail(READONLY)
+    }
+}
+private fn write_file(file:u64, bytes:u64) -> unit needs {native} {
+    let key = prop(file, "key");
+    map_set(prop(file, "files"), key, bytes);
+    map_set(prop(file, "dates"), key, modified_at());
+    put(file, "bytes", bytes)
+}
+
+private fn publish(shared:u64, store:u64) -> unit needs {native} {
+    let file = prop(shared, "file");
+    if file != 0 {
+        check_file(file);
+        write_file(file, snapshot(store))
+    };
+    put(shared, "tables", prop(store, "tables"));
+    put(shared, "indexes", prop(store, "indexes"));
+    put(shared, "views", prop(store, "views"));
+    put(shared, "pragmas", prop(store, "pragmas"));
+    put_number(shared, "generation", sat_add(number(shared, "generation"), 1))
+}
+
+fn publish_changes(db:u64, main_changed:bool, temp_changed:bool) -> unit needs {native} {
+    let store = prop(db, "working");
+    let split = temp_changed || prop(db, "temp") != 0;
+    let temp = if temp_changed { schema_part(store, true) } else { 0 };
+    if main_changed {
+        let main = if split { schema_part(store, false) } else { store };
+        publish(prop(db, "shared"), main)
+    };
+    if temp_changed {
+        put(db, "temp", if schema_count(temp) == 0 { 0 } else { temp })
+    }
+}
+
+private fn open_store(guest:u64, stores:u64, path:u64, key:u64, create:bool) -> u64 needs {native} {
+    if path == 0 { new_store() } else {
+        let files = prop(guest, "files");
+        let temporary = has_prefix(path, "/tmp/") || has_prefix(path, "/guest/tmp/") || files == 0;
+        let existing = map_get(stores, path);
+        let file = prop(existing, "file");
+        let bytes = if temporary { 0 } else { map_get(files, key) };
+        if existing != 0 && (temporary || (same(prop(file, "key"), key) && same(prop(file, "bytes"), bytes))) {
+            existing
+        } else {
+            if !create && bytes == 0 { fail(CANTOPEN) };
+            if is_text(path, "/") || is_text(path, "/guest") || is_text(path, "/app") || has_prefix(path, "/app/") { fail(CANTOPEN) };
+            let store = new_store();
+            if !temporary {
+                let target = object();
+                put(target, "files", files);
+                put(target, "dates", prop(guest, "fileDates"));
+                put(target, "key", key);
+                if map_has(files, key) {
+                    if !is_bytes(bytes) { fail(CANTOPEN) };
+                    if size(bytes) != 0 { restore_file(store, bytes) };
+                    put(target, "bytes", bytes)
+                } else { write_file(target, byte_buffer(0)) };
+                put(store, "file", target)
+            };
+            map_set(stores, path, store);
+            store
+        }
+    }
+}
+
+// URI modes may narrow caller access. In particular, mode=rw never creates
+// a missing file, even if sqlite3_open_v2 supplied SQLITE_OPEN_CREATE.
+export fn open_database(guest:u64, stores:u64, path:u64, key:u64, mode:u64, flags:u64) -> u64 needs {native} {
+    let access = flags & 7;
+    if access != OPEN_READONLY && access != OPEN_READWRITE && access != OPEN_CREATE_RW { fail(MISUSE) };
+    let ro = is_text(mode, "ro");
+    let rw = is_text(mode, "rw");
+    let rwc = is_text(mode, "rwc");
+    let memory = is_text(mode, "memory");
+    if mode != 0 && !ro && !rw && !rwc && !memory { sql_error("no such access mode: ", mode) };
+    if (rw && access == OPEN_READONLY) || (rwc && access != OPEN_CREATE_RW) { fail(PERM) };
+    let create = access == OPEN_CREATE_RW && !ro && !rw;
+    let target = if memory || (flags & OPEN_MEMORY) != 0 { 0 } else { path };
+    let result = object();
+    put(result, "store", open_store(guest, stores, target, key, create));
+    put_bool(result, "readOnly", ro || access == OPEN_READONLY);
+    result
+}

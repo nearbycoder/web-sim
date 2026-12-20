@@ -37,16 +37,18 @@ fn nio_kind(name:u64) -> u64 needs { native } {
     if matches(name,"Ljava/nio/InvalidMarkException;") { NIO_INVALID_MARK } else {
     if matches(name,"Ljava/nio/CharBuffer;") { NIO_CHARS } else {
     if matches(name,"Ljava/nio/charset/CharsetDecoder;") { NIO_DECODER } else {
+    if matches(name,"Ljava/nio/charset/CharsetEncoder;") { NIO_ENCODER } else {
+    if matches(name,"Ljava/nio/charset/CoderResult;") { NIO_RESULT } else {
     if matches(name,"Ljava/nio/charset/CodingErrorAction;") { NIO_ACTION } else {
     if matches(name,"Ljava/nio/charset/CharacterCodingException;") { NIO_CODING_ERROR } else {
     if matches(name,"Ljava/nio/charset/MalformedInputException;") { NIO_MALFORMED } else {
-    if matches(name,"Ljava/nio/charset/UnmappableCharacterException;") { NIO_UNMAPPABLE } else { UNKNOWN }
-    }}}}}}}}}}}}
+    if matches(name,"Ljava/nio/charset/UnmappableCharacterException;") { NIO_UNMAPPABLE } else { file_nio_kind(name) }
+    }}}}}}}}}}}}}}
 }
 fn nio_error_kind(k:u64) -> bool {
     k == NIO_UNDERFLOW || k == NIO_OVERFLOW || k == NIO_READ_ONLY || k == NIO_INVALID_MARK
 }
-private fn nio_error(k:u64) -> u64 needs { native } {
+fn nio_error(k:u64) -> u64 needs { native } {
     let name = if k == NIO_UNDERFLOW { text("Ljava/nio/BufferUnderflowException;") } else {
         if k == NIO_OVERFLOW { text("Ljava/nio/BufferOverflowException;") } else {
             if k == NIO_INVALID_MARK { text("Ljava/nio/InvalidMarkException;") }
@@ -70,19 +72,23 @@ fn nio_order_field(t:u64,name:u64) -> u64 needs { native } {
     }
 }
 private fn nio_range(offset:u64,count:u64,bound:u64) -> bool { sat_add(offset,count) <= bound }
-private fn nio_view(t:u64,data:u64,offset:u64,cap:u64,pos:u64,limit:u64) -> u64 needs { native } {
+fn nio_view(t:u64,data:u64,offset:u64,cap:u64,pos:u64,limit:u64) -> u64 needs { native } {
     let ref = new_object(platform(t),t);
     set(ref,NIO_BASE,data); set(ref,NIO_OFFSET,offset); set(ref,NIO_CAP,cap);
     set(ref,NIO_POS,pos); set(ref,NIO_LIMIT,limit); ref
 }
-private fn nio_allocate(n:u64,chars:bool) -> u64 needs { native } {
+fn nio_allocate(n:u64,chars:bool) -> u64 needs { native } {
+    check(n <= (if chars { 32768 } else { BYTE_ARRAY_LIMIT }),"Buffer capacity exceeds the guest array limit",n);
     let t = type_named(if chars { text("[C") } else { text("[B") });
     if t != WORD { array_create(t,n) } else {
         // D8 may omit [B or [C when the image never refers to the array
         // type. Retain a GC-relocatable private range in that case.
         let data = new_object(NIO_STORAGE,WORD);
-        let base = reserve(n);
-        for i in range(n) { put(base,i,0) };
+        let cells = if chars { n } else { byte_cells(n) };
+        let base = reserve(cells);
+        for i in range(cells) { put(base,i,0) };
+        set(data,STREAM_CELLS,cells);
+        set(data,INK,bit(!chars));
         set(data,ARRAY_START,base); set(data,ARRAY_LENGTH,n); data
     }
 }
@@ -93,7 +99,6 @@ private fn nio_static(m:u64,owner:u64) -> u64 needs { native } {
         owner == NIO_CHARS && api(m,"allocate","(I)Ljava/nio/CharBuffer;") {
         let n = arg(0);
         if negative(n) { illegal_argument("Negative buffer capacity") } else {
-            check(n <= 32768,"Buffer capacity exceeds the guest array limit",n);
             nio_view(t,nio_allocate(n,owner == NIO_CHARS),0,n,0,n)
         }
     } else {
@@ -124,7 +129,7 @@ private fn nio_limit(ref:u64,limit:u64) -> u64 needs { native } {
         nio_position(ref,min(limit,prop(ref,NIO_POS)))
     }
 }
-private fn nio_remaining(ref:u64) -> u64 needs { native } {
+fn nio_remaining(ref:u64) -> u64 needs { native } {
     sat_sub(prop(ref,NIO_LIMIT),prop(ref,NIO_POS))
 }
 private fn nio_slice(ref:u64,index:u64,len:u64) -> u64 needs { native } {
@@ -138,16 +143,30 @@ private fn nio_duplicate(ref:u64,locked:bool) -> u64 needs { native } {
     set(next,NIO_LOCKED,if locked { 1 } else { prop(ref,NIO_LOCKED) });
     set(next,NIO_MARK,prop(ref,NIO_MARK)); next
 }
-private fn nio_address(ref:u64,index:u64) -> u64 needs { native } {
-    sat_add(prop(prop(ref,NIO_BASE),ARRAY_START),sat_add(prop(ref,NIO_OFFSET),index))
+private fn nio_packed(data:u64) -> bool needs { native } {
+    if kind_of(data) == NIO_STORAGE { prop(data,INK) != 0 } else { array_element(data) == 66 }
+}
+// ByteBuffer uses byte addresses, CharBuffer uses full UTF-16 cells.
+// A slice and its parent share the same underlying, movable storage.
+fn nio_address(ref:u64,index:u64) -> u64 needs { native } {
+    let data = prop(ref,NIO_BASE);
+    let base = prop(data,ARRAY_START);
+    let offset = sat_add(prop(ref,NIO_OFFSET),index);
+    let bytes = nio_packed(data);
+    check(bytes == (kind_of(ref) == NIO_BYTES) && offset <= prop(data,ARRAY_LENGTH),"Invalid NIO backing storage",offset);
+    sat_add(if bytes { wrap_mul(base,8) } else { base },offset)
 }
 private fn nio_move(data:u64,from:u64,dest:u64,to:u64,n:u64) -> unit needs { native } {
     check(nio_range(from,n,prop(data,ARRAY_LENGTH)) && nio_range(to,n,prop(dest,ARRAY_LENGTH)),
         "Invalid ByteBuffer backing range",n);
-    charge(n);
-    let src = sat_add(prop(data,ARRAY_START),from);
-    let dst = sat_add(prop(dest,ARRAY_START),to);
-    let moved = packed_copy(wrap_mul(dst,8),wrap_mul(src,8),wrap_mul(n,8));
+    let bytes = nio_packed(data);
+    check(bytes == nio_packed(dest),"Incompatible NIO backing storage",n);
+    let stride = if bytes { 1 } else { 8 };
+    let src = sat_add(wrap_mul(prop(data,ARRAY_START),8),wrap_mul(from,stride));
+    let dst = sat_add(wrap_mul(prop(dest,ARRAY_START),8),wrap_mul(to,stride));
+    let size = wrap_mul(n,stride);
+    charge(byte_cells(size));
+    let moved = packed_copy(dst,src,size);
 }
 private fn nio_compact(ref:u64) -> u64 needs { native } {
     if prop(ref,NIO_LOCKED) != 0 { nio_error(NIO_READ_ONLY) } else {
@@ -193,14 +212,14 @@ private fn nio_element(m:u64,ref:u64,n:u64) -> u64 needs { native } {
             let bits = if n == 8 { pair(arg(slot),arg(sat_add(slot,1))) } else { arg(slot) };
             let unused = fold i in range(n) with rest = bits {
                 let offset = if little { i } else { sat_sub(n,sat_add(i,1)) };
-                put(base,offset,extend(rest & 255,128));
+                let stored = packed_set(sat_add(base,offset),rest & 255);
                 rest/256
             };
             ref
         } else {
             let bits = fold i in range(n) with value = 0 {
                 let offset = if little { sat_sub(n,sat_add(i,1)) } else { i };
-                wrap_mul(value,256) | (get(base,offset) & 255)
+                wrap_mul(value,256) | packed_get(sat_add(base,offset))
             };
             if n == 1 { extend(bits,128) } else {
                 if n == 2 && type_letter(return_type(p)) == 83 { extend(bits,32768) } else { bits }
@@ -325,21 +344,23 @@ private fn nio_instance(m:u64,ref:u64) -> u64 needs { native } {
     }}}}}}}}}}}}}}}}}}}}}
 }
 fn nio_call(m:u64,owner:u64,ref:u64,shared:bool) -> u64 needs { native } {
+    if owner == NIO_RESULT { nio_result_call(m,ref,shared) } else {
     if shared { nio_static(m,owner) } else {
+    if owner == NIO_ENCODER { nio_encoder_call(m,ref) } else {
     if owner == NIO_ORDER && api(m,"toString","()Ljava/lang/String;") {
         if prop(ref,NIO_LITTLE) == 0 { text("BIG_ENDIAN") } else { text("LITTLE_ENDIAN") }
     } else {
     if owner == NIO_DECODER { nio_decoder_call(m,ref) } else {
     if owner == NIO_ACTION && api(m,"toString","()Ljava/lang/String;") { prop(ref,TITLE) } else {
     if kind_of(ref) == NIO_BYTES || kind_of(ref) == NIO_CHARS { nio_instance(m,ref) } else { reject_method(m); 0 }
-    }}}}
+    }}}}}}
 }
 
 // One-shot CharsetDecoder.decode uses the same six charset readers as
 // String(byte[]). Unlike a String constructor it reports malformed input
 // by default, positioning the input at the first unconsumed byte.
 fn coding_error(k:u64) -> bool { k >= NIO_CODING_ERROR && k <= NIO_UNMAPPABLE }
-private fn nio_action(t:u64,action:u64) -> u64 needs { native } {
+fn nio_action(t:u64,action:u64) -> u64 needs { native } {
     let owner = class_for(t);
     let cached = member_get(owner,action,0);
     if cached != 0 { cached } else {
@@ -361,8 +382,10 @@ fn nio_decoder(charset:u64,t:u64) -> u64 needs { native } {
     let ref = new_object(NIO_DECODER,t);
     set(ref,TAG,charset); set(ref,TITLE,char_string(REPLACEMENT)); ref
 }
-private fn malformed_error(n:u64) -> unit needs { native } {
-    let ref = new_object(NIO_MALFORMED,type_named(text("Ljava/nio/charset/MalformedInputException;")));
+fn nio_coding_error(status:u64,n:u64) -> unit needs { native } {
+    let name = if status == NIO_MALFORMED { text("Ljava/nio/charset/MalformedInputException;") }
+        else { text("Ljava/nio/charset/UnmappableCharacterException;") };
+    let ref = new_object(status,type_named(name));
     set(ref,IDENTIFIER,n); set(ref,TITLE,join(text("Input length = "),decimal(n)));
     raise(ref)
 }
@@ -387,7 +410,7 @@ fn nio_decode(m:u64,charset:u64,source:u64,action:u64,replacement:u64) -> u64 ne
             let bytes = item/2097152;
             if bad && action == NIO_REPORT {
                 set(source,NIO_POS,sat_add(initial,cell(DECODE_CURSOR)));
-                malformed_error(bytes);
+                nio_coding_error(NIO_MALFORMED,bytes);
                 break
             };
             bump(DECODE_CURSOR,bytes);

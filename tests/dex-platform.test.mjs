@@ -38,6 +38,13 @@ abstract class Screen extends Activity {
     abstract String probe() throws ReflectiveOperationException;
 }
 
+class Recognition extends Screen {
+    String probe() {
+        return android.speech.SpeechRecognizer.isRecognitionAvailable(this) + "/"
+            + android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(this);
+    }
+}
+
 @SuppressWarnings("deprecation")
 class Release extends Screen {
     String probe() {
@@ -214,6 +221,7 @@ function start(t,activity) {
 }
 
 for (const [activity,title,expected] of [
+  ['Recognition','SpeechRecognizer reports the absence of both general and on-device services','false/false'],
   ['Release','Build.VERSION exposes the simulated Android 15 release','35/35/15/REL/0/15/15/0'],
   ['ReflectedRelease','public release fields expose metadata, boxed and primitive values, and catchable misses','SDK_INT/35/35/15/type/missing/absent/base'],
   ['InheritedField','public lookup walks superclasses while declared lookup stops at the named class','count/12/declared/public/41/7'],

@@ -1,0 +1,135 @@
+// Version 1 encodes only dates, bytes and relationship identities with a
+// type tag. Live models remain shared identities during context copies.
+const COPY:u64 = 1;
+const ENCODE:u64 = 2;
+const DECODE:u64 = 3;
+record Converted(value:u64, nested:bool);
+
+extern fn new_date(ms:u64) -> u64 needs {native};
+extern fn byte_list(bytes_ref:u64) -> u64 needs {native};
+extern fn new_bytes(list:u64) -> u64 needs {native};
+extern fn new_array(length:u64) -> u64 needs {native};
+extern fn range_error(message:bytes) -> unit needs {native};
+extern fn is_scalar(value:u64) -> bool needs {native};
+extern fn copy_dictionary(fields:u64) -> u64 needs {native};
+extern fn copy(fields:u64) -> u64 needs {native};
+extern fn remember_columns(fields:u64, columns:u64) -> unit needs {native};
+extern fn known_columns(fields:u64) -> u64 needs {native};
+
+private fn tagged(tag:bytes) -> u64 needs {native} {
+    let s = object();
+    put(s,"__sdType",text(tag));
+    s
+}
+private fn relationship(entity:u64, id:u64) -> u64 needs {native} {
+    let ref = tagged("Ref");
+    put(ref,"entity",entity);
+    put(ref,"id",id);
+    ref
+}
+private fn decode_tag(v:u64) -> Converted needs {native} {
+    let tag = prop(v,"__sdType");
+    if is_text(tag,"Date") && is_number(prop(v,"ms")) { Converted(new_date(prop(v,"ms")),false) } else {
+    if is_text(tag,"Bytes") && is_array(prop(v,"data")) { Converted(new_bytes(prop(v,"data")),false) } else {
+    if is_text(tag,"Ref") && is_string(prop(v,"entity")) {
+        Converted(relationship(prop(v,"entity"),prop(v,"id")),false)
+    } else { Converted(dictionary(),true) }}}
+}
+private fn convert(v:u64, mode:u64) -> Converted needs {native} {
+    if !is_object(v) {
+        let valid = mode != ENCODE || is_scalar(v);
+        Converted(if valid { v } else { null_ref() },false)
+    } else {
+    if is_array(v) { Converted(new_array(size(v)),true) } else {
+    if mode == DECODE { decode_tag(v) } else {
+    if is_date(v) {
+        let ms = invoke0(v,"getTime");
+        if mode == COPY { Converted(new_date(ms),false) } else {
+            let result = tagged("Date");
+            put(result,"ms",ms);
+            Converted(result,false)
+        }
+    } else {
+    if is_bytes(v) {
+        if mode == COPY { Converted(copy_list(v),false) } else {
+            let result = tagged("Bytes");
+            put(result,"data",byte_list(v));
+            Converted(result,false)
+        }
+    } else {
+    if model_like(v) {
+        let result = if mode == COPY { v } else { relationship(prop(v,"entityName"),prop(v,"id")) };
+        Converted(result,false)
+    } else { Converted(if mode == COPY { dictionary() } else { object() },true) }}}}}}
+}
+
+// Store child objects, not handles, in the pending work list. This keeps
+// temporary references bounded for large tables and avoids host recursion
+// for arbitrarily nested arrays or dictionaries.
+private fn copy_members(src:u64, out:u64, mode:u64, stack:u64, known:u64, indexed:u64) -> unit needs {native} {
+    let list = is_array(out);
+    let fields = if known != 0 { known } else { if list { src } else { keys(src) } };
+    let saved = mark();
+    for i in range(size(fields)) {
+        if (i & 31) == 31 { reset(saved) };
+        let key = if list { integer(i) } else { item(fields,i) };
+        if list { if !own(src,key) { continue } } else { if known == 0 && !safe_key(key) { continue } };
+        let input = by_key(src,key);
+        let result = convert(input,mode);
+        set_key(out,key,result.value);
+        if indexed != 0 && !is_scalar(result.value) { append(indexed,key) };
+        if result.nested { append(stack,input); append(stack,result.value) }
+    };
+    reset(saved)
+}
+
+private fn copy_tree(src:u64, out:u64, mode:u64, known:u64, indexed:u64) -> u64 needs {native} {
+    let stack = array();
+    copy_members(src,out,mode,stack,known,indexed);
+    if size(stack) != 0 {
+        let active = new_set();
+        set_add(active,src);
+        let saved = mark();
+        while size(stack) != 0 {
+            reset(saved);
+            let target = pop(stack);
+            let input = pop(stack);
+            if target == 0 { map_delete(active,input); continue };
+            if map_has(active,input) { range_error("Cyclic SwiftData field value") };
+            set_add(active,input);
+            append(stack,input);
+            append(stack,0);
+            copy_members(input,target,mode,stack,0,0)
+        };
+        reset(saved)
+    };
+    if indexed != 0 { remember_columns(out,indexed) };
+    out
+}
+
+// Stored rows are replaced wholesale on save. Index the fields that need
+// conversion when publishing a row, never on a mutable model. A new shallow
+// copy isolates scalar edits. Rebuild nested objects, dates, byte arrays and
+// relationship tags from their current values on every read.
+fn committed_fields(src:u64) -> u64 needs {native} {
+    if !is_object(src) { dictionary() } else { copy_tree(src,dictionary(),COPY,0,array()) }
+}
+private fn copy_indexed(src:u64, mode:u64, known:u64) -> u64 needs {native} {
+    let out = if mode == COPY { copy_dictionary(src) } else { copy(src) };
+    if size(known) == 0 { out } else { copy_tree(src,out,mode,known,0) }
+}
+fn copy_fields(fields:u64) -> u64 needs {native} {
+    let known = known_columns(fields);
+    if known != 0 { copy_indexed(fields,COPY,known) } else {
+    if !is_object(fields) { dictionary() } else { copy_tree(fields,dictionary(),COPY,0,0) }}
+}
+fn stored_fields(raw:u64, mode:u64) -> u64 needs {native} {
+    let known = if mode == ENCODE { known_columns(raw) } else { 0 };
+    if known != 0 { copy_indexed(raw,mode,known) } else {
+        let result = convert(raw,mode);
+        if !result.nested { result.value } else {
+            let indexed = if mode == DECODE && !is_array(raw) { array() } else { 0 };
+            copy_tree(raw,result.value,mode,0,indexed)
+        }
+    }
+}

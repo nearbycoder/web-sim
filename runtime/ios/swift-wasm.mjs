@@ -117,6 +117,7 @@ export const swift=makeSwift({
   decoded_float:()=>doubleBits(Number(scope.value)),
   dictionary_start:i=>swift.dictionary_prefix(get(i)??''),
   exact_item:(i,j)=>pinExact(get(i)[j]),
+  exact_value:i=>pinExact(get(i).value),
   coder_input:()=>pinExact(scope.value),
   coder_type:name=>active.frameworkType(name,0,8),
   call_codec:(pc,box,meta,table,p,encoder)=>active.call(pc,encoder?
@@ -138,7 +139,7 @@ export const swift=makeSwift({
   },
   decoded_item:(i,dictionary,meta,table,p)=>{
     active.decode(dictionary?scope.entries[i][1]:scope.value[i],meta,table,p,scope.snake)
-    return !dictionary||!active.reg(21)
+    return !active.reg(21)
   },
 
   // Register words, collection ownership and value witnesses.
@@ -239,8 +240,8 @@ function fastKeyedDecode(vm, op) {
     return
   }
   const value = hasKey ? input[key] : undefined
-  const absent = value === undefined || value === null
   const optional = (op & 8) !== 0
+  const absent = value === undefined || (value === null && (optional || kind !== 5))
   if (absent && !optional) { vm.decodingError(); return }
   if (kind === 1) {
     if (absent) vm.ret(0n, 0n)

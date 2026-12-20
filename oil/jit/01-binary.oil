@@ -1,0 +1,171 @@
+// The first 64 KiB page holds the planner (cell addresses). Two packed
+// pages hold the negative lookup filter and the saturating hot counters.
+// The rest is one reusable binary buffer, independent of the guest heap.
+const CURSOR:u64 = 0;
+const MODULE_AT:u64 = 1;
+const POWERS:u64 = 64;
+const BLOOM:u64 = 65536;
+const HOT:u64 = 131072;
+const HEADER:u64 = 196608;
+const BODY:u64 = HEADER+128;
+const ALL:u64 = 18446744073709551615;
+const WORD:u64 = 4294967295;
+const SIGN:u64 = 9223372036854775808;
+const SIGN32:u64 = 2147483648;
+
+fn save(at:u64, value:u64) -> unit needs {native} { let stored = put_cell(at,value); }
+fn bit(value:bool) -> u64 { if value { 1 } else { 0 } }
+fn pow2(n:u64) -> u64 needs {native} { cell(POWERS+(n & 127)) }
+fn low_bits(n:u64) -> u64 needs {native} { wrap_sub(pow2(n),1) }
+fn sext(value:u64, sign:u64) -> u64 { wrap_sub(value ^ sign,sign) }
+
+export fn initialize() -> unit needs {native} {
+    // The final zero at index 64 makes low_bits(64) exact.
+    let next = fold i in range(64) with value = 1 {
+        save(POWERS+i,value);
+        wrap_mul(value,2)
+    };
+    save(POWERS+64,next)
+}
+export fn bloom_offset() -> u64 { BLOOM }
+export fn hot_offset() -> u64 { HOT }
+export fn module_offset() -> u64 needs {native} { cell(MODULE_AT) }
+
+// Each append may write up to seven trailing bytes. They are overwritten
+// by the next append and never included in the returned module. A packed
+// store uses the compiler's full-width workspace bounds check.
+fn append(bits:u64, count:u64) -> unit needs {native} {
+    let at = cell(CURSOR);
+    let stored = packed_put_word(at,bits);
+    save(CURSOR,wrap_add(at,count))
+}
+fn op(code:u64) -> unit needs {native} {
+    let at = cell(CURSOR);
+    let stored = packed_set(at,code & 255);
+    save(CURSOR,wrap_add(at,1))
+}
+fn pair(a:u64, b:u64) -> unit needs {native} { append(a | wrap_mul(b,256),2) }
+fn triple(a:u64, b:u64, c:u64) -> unit needs {native} {
+    append(a | wrap_mul(b,256) | wrap_mul(c,65536),3)
+}
+fn four(a:u64, b:u64, c:u64, d:u64) -> unit needs {native} {
+    append(a | wrap_mul(b,256) | wrap_mul(c,65536) | wrap_mul(d,16777216),4)
+}
+
+// Region counts, helpers, section and body lengths all fit in 21 bits.
+fn width(n:u64) -> u64 { if n < 128 { 1 } else { if n < 16384 { 2 } else { 3 } } }
+fn uleb(n:u64) -> unit needs {native} {
+    if n < 128 { op(n) } else {
+        if n < 16384 { pair(128 | (n & 127),n/128) } else {
+            triple(128 | (n & 127),128 | ((n/128) & 127),n/16384)
+        }
+    }
+}
+
+// Signed LEB128 ends as soon as the remaining magnitude fits in six bits.
+// For negative values, encode the complemented magnitude and flip the
+// seven payload bits of each byte. This includes the final sign padding.
+fn constant(code:u64, value:u64) -> unit needs {native} {
+    if wrap_add(value,64) < 128 { pair(code,value & 127) } else {
+        let negative = value >= SIGN;
+        let m = if negative { value ^ ALL } else { value };
+        let flip = if negative { 127 } else { 0 };
+        let prefix = if negative { 255 } else { 128 };
+        let a = (m & 127) ^ prefix;
+        let b = m/128;
+        if b < 64 { triple(code,a,b ^ flip) } else {
+            let c = m/16384;
+            if c < 64 { four(code,a,(b & 127) ^ prefix,c ^ flip) } else {
+                four(code,a,(b & 127) ^ prefix,(c & 127) ^ prefix);
+                let d = m/2097152;
+                if d < 64 { op(d ^ flip) } else {
+                    let e = m/268435456;
+                    if e < 64 { pair((d & 127) ^ prefix,e ^ flip) } else {
+                        pair((d & 127) ^ prefix,(e & 127) ^ prefix);
+                        let f = m/34359738368;
+                        if f < 64 { op(f ^ flip) } else {
+                            let g = m/4398046511104;
+                            if g < 64 { pair((f & 127) ^ prefix,g ^ flip) } else {
+                                pair((f & 127) ^ prefix,(g & 127) ^ prefix);
+                                let h = m/562949953421312;
+                                if h < 64 { op(h ^ flip) } else {
+                                    let i = m/72057594037927936;
+                                    if i < 64 { pair((h & 127) ^ prefix,i ^ flip) } else {
+                                        triple((h & 127) ^ prefix,i ^ prefix,flip)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+fn i32c(value:u64) -> unit needs {native} { constant(I32_CONST,sext(value & WORD,SIGN32)) }
+fn i64c(value:u64) -> unit needs {native} { constant(I64_CONST,value) }
+fn get(local:u64) -> unit needs {native} { pair(LOCAL_GET,local) }
+fn set(local:u64) -> unit needs {native} { pair(LOCAL_SET,local) }
+fn tee(local:u64) -> unit needs {native} { pair(LOCAL_TEE,local) }
+fn br(depth:u64) -> unit needs {native} { pair(BR,depth) }
+fn br_if(depth:u64) -> unit needs {native} { pair(BR_IF,depth) }
+fn call(index:u64) -> unit needs {native} { pair(CALL,index) }
+fn mem(code:u64, align:u64, offset:u64) -> unit needs {native} {
+    // All static displacements are offsets into the CPU state or a single
+    // translated guest access. Only the guest address itself is dynamic.
+    if offset < 128 { triple(code,align,offset) }
+    else { four(code,align,(offset & 127) | 128,offset/128) }
+}
+
+fn start_header() -> unit needs {native} {
+    save(CURSOR,HEADER);
+    four(0,97,115,109); four(1,0,0,0)
+}
+fn import_memory() -> unit needs {native} {
+    four(1,101,1,109); triple(2,0,1) // e.m, minimum one page
+}
+fn import_function(name:u64) -> unit needs {native} {
+    four(1,101,1,name); pair(0,1)
+}
+fn export_function(name:u64, index:u64) -> unit needs {native} {
+    four(1,name,0,index)
+}
+fn region_type() -> unit needs {native} { four(96,2,I32,I32); pair(1,I32) }
+fn address_type() -> unit needs {native} { four(96,3,I32,I64); triple(I32,1,I32) }
+
+// Body bytes stay in place. Only the small prefix containing lengths is
+// moved into its final position, directly before the first instruction.
+fn finish_module(body_bytes:u64) -> u64 needs {native} {
+    let prefix = wrap_sub(cell(CURSOR),HEADER);
+    let start = wrap_sub(BODY,prefix);
+    let moved = packed_copy(start,HEADER,prefix);
+    save(MODULE_AT,start);
+    wrap_add(moved,body_bytes)
+}
+fn region_module(body_bytes:u64, read:bool, write:bool) -> u64 needs {native} {
+    start_header();
+    let functions = bit(read)+2*bit(write);
+    if functions == 0 { triple(1,7,1); region_type() }
+    else { triple(1,14,2); region_type(); address_type() };
+    triple(2,8+functions*6,1+functions); import_memory();
+    if read { import_function(114) }; // e.r
+    if write { import_function(119); import_function(102) }; // e.w and e.f
+    four(3,2,1,0);
+    triple(7,5,1); export_function(102,functions);
+    op(10); uleb(wrap_add(body_bytes,1+width(body_bytes))); op(1); uleb(body_bytes);
+    finish_module(body_bytes)
+}
+
+// Shared helper bodies have a two-byte size field. Backpatching is safe
+// here because the code cannot vary with guest instructions.
+fn begin_function() -> u64 needs {native} {
+    let at = cell(CURSOR);
+    pair(0,0);
+    at
+}
+fn end_function(at:u64) -> unit needs {native} {
+    op(END);
+    let n = wrap_sub(cell(CURSOR),wrap_add(at,2));
+    let lo = packed_set(at,128 | (n & 127));
+    let hi = packed_set(wrap_add(at,1),n/128);
+}

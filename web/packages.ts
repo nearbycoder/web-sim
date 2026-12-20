@@ -1,12 +1,15 @@
-import { checkPackage, library, samePackage } from '../runtime/library.mjs'
+import { checkPackage, library, samePackage, staleAPKIcon } from '../runtime/library.mjs'
 import type { App } from './types'
 
 type Assets=Record<string,string>|{images:Record<string,string>,resources:Record<string,string>}
-type Package={app:App,program:ArrayBuffer,assets:Assets}
-type DexResult={dex:Uint8Array,archive:ArrayBuffer,resourceConfiguration?:{key:number,mask:number},strings:Map<number,string>,
+type CatalogApp=App & {apkIconVersion?:number}
+type Package={app:CatalogApp,program:ArrayBuffer,assets:Assets}
+type IconSource=Pick<App,'id'|'bundle'|'revision'|'icon'>
+type DexResult={dex:Uint8Array|Uint8Array[],archive:ArrayBuffer,resourceConfiguration?:{key:number,mask:number},strings:Map<number,string>,
   resourceNames:Map<number,[string,string]>,resourceValues:Map<number,{type:number,data:number,string?:string,density?:number}>,
-  application?:string,applicationFlags:number,widgetProviders:string[],needsIssuers:boolean,
-  internet:boolean,networkSecurityConfig:boolean,permissions:string[]}
+  application?:string,applicationFlags:number,processLifecycle:boolean,widgetProviders:string[],needsIssuers:boolean,
+  services:{name:string,types:number}[],servicePermissions:string[],
+  internet:boolean,networkSecurityConfig:boolean,verifiedBaseConfig:boolean,localHttp:number,permissions:string[]}
 const androidHeaders={[library.runtime_header()]:'android'}
 const done=<T>(req:IDBRequest<T>)=>new Promise<T>((resolve,reject)=>{
   req.onsuccess=()=>resolve(req.result)
@@ -31,6 +34,66 @@ export async function localProgram(id:string):Promise<[ArrayBuffer,Assets]> {
   if(!file?.program)throw new Error(library.package_error('reinstall'))
   return [file.program,file.assets]
 }
+
+const apkIconVersion=library.apk_icon_version()
+function needsIcon(app:CatalogApp) {
+  return app?.local===true && staleAPKIcon(app) &&
+    (!app.icon || app.icon===library.default_icon() || typeof app.icon==='string' && app.icon.startsWith(library.png_data_prefix()))
+}
+function sameSource(app:CatalogApp,source:IconSource) {
+  return needsIcon(app) && app.id===source.id && app.bundle===source.bundle &&
+    app.revision===source.revision && app.icon===source.icon
+}
+
+async function refreshIcon(source:IconSource) {
+  const next=await decode<IconSource>(library.worker_task('APK'),{iconFor:source.id})
+  if(next.id!==source.id || next.bundle!==source.bundle || next.revision!==source.revision)return
+  const db=await open()
+  try {
+    // A delete or reimport may have won while the worker was running. Read
+    // and patch only the live catalog row in one transaction, never builds.
+    return await new Promise<string|undefined>((resolve,reject)=>{
+      const tx=db.transaction('catalog','readwrite'),store=tx.objectStore('catalog')
+      const req=store.get(source.id)
+      let saved:string|undefined
+      tx.oncomplete=()=>resolve(saved)
+      tx.onabort=()=>reject(tx.error)
+      req.onsuccess=()=>{
+        const current:CatalogApp=req.result
+        if(!sameSource(current,source))return
+        // A verified APK may have no supported artwork. Keep its old image
+        // and remember the completed scan just as we would for a new import.
+        saved=next.icon||current.icon||library.default_icon()
+        current.icon=saved
+        current.apkIconVersion=apkIconVersion
+        store.put(current,current.id)
+      }
+    })
+  } finally {db.close()}
+}
+
+// Keep catalog startup metadata-only. Decode one stale original at a time
+// in the background, sharing work across concurrent readers of the same row.
+const refreshing=new Map<string,{source:IconSource,pending:Promise<string|undefined>}>()
+export async function refreshPackageIcons(apps:CatalogApp[],changed:(app:App,icon:string)=>void) {
+  for(const app of apps) {
+    if(!needsIcon(app))continue
+    let job=refreshing.get(app.id)
+    if(!job) {
+      const {id,bundle,revision,icon}=app,source={id,bundle,revision,icon}
+      // An unavailable worker, bad archive or failed write leaves this row
+      // eligible to retry without blocking the rest of the catalog.
+      const pending=refreshIcon(source).catch(()=>undefined).finally(()=>refreshing.delete(id))
+      job={source,pending}
+      refreshing.set(id,job)
+    }
+    const saved=await job.pending
+    if(!saved || !apps.includes(app) || !sameSource(app,job.source))continue
+    app.apkIconVersion=apkIconVersion
+    if(saved!==app.icon) { app.icon=saved; changed(app,saved) }
+  }
+}
+
 async function decode<T>(name:string,input:unknown,transfer:Transferable[]=[],signal?:AbortSignal):Promise<T> {
   signal?.throwIfAborted()
   const worker=new Worker('/ui/import-worker.js',{name})
@@ -72,9 +135,9 @@ export async function apkProgram(app:App,signal:AbortSignal,density:number,dark:
     if(!res.ok)throw new Error(library.package_error('read_apk'))
     archive=await res.arrayBuffer()
   }
-  const {needsIssuers,archive:source,resourceConfiguration,strings,resourceNames,resourceValues,...program}=await decode<DexResult>(
+  const {needsIssuers,verifiedBaseConfig,localHttp,archive:source,resourceConfiguration,strings,resourceNames,resourceValues,...program}=await decode<DexResult>(
     library.worker_task('dex'),{archive,sha256:app.hashes?.apk,density,dark},[archive],signal)
-  const resources={source:new Uint8Array(source),resourceConfiguration,strings,resourceNames,resourceValues}
+  const resources={source:new Uint8Array(source),resourceConfiguration,strings,resourceNames,resourceValues,verifiedBaseConfig,localHttp}
   return {...program,resources,issuers:needsIssuers?await publicIssuers(signal):undefined}
 }
 
@@ -82,6 +145,7 @@ export async function installFile(file:File,apps:App[]) {
   const kind=checkPackage(file.name,file.size),pack=await decode<Package>(library.worker_task(kind),file)
   const previous=apps.find(a=>samePackage(pack.app,a))
   if(previous)return previous
+  if(kind==='APK')pack.app.apkIconVersion=apkIconVersion
   const db=await open()
   try {
     await new Promise<void>((resolve,reject)=>{

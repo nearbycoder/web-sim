@@ -8,15 +8,20 @@ Run `npm run dev` and open `http://127.0.0.1:4173/`. The local Node server relay
 | --- | --- |
 | iOS development IPA | URLSession checks the app's registered URLProtocol handlers first. A guest demo can stay offline. Supported requests that need the network use the gateway. |
 | Kotlin/Wasm source | The suspending [`sim.android.http` adapter](../android/src/wasmJsMain/kotlin/api/Http.kt) returns the status, final URL, headers and bytes. Transport failures throw `HttpFailure`. Coroutine cancellation aborts the request. |
-| Android APK using DEX | A subset of `HttpsURLConnection` uses the gateway under the restrictions below. |
+| Android APK using DEX | Supported `HttpsURLConnection` calls and default OkHttp HTTPS GETs use the gateway under the restrictions below. |
 | Swift source | The WASI runtime has no network imports. |
 | Unity web build or Android reference | These use their own networking paths. Gateway limits apply only to adapter traffic. |
 
 ### Android APK limits
 
-The manifest must declare `android.permission.INTERNET` and omit custom Network Security Config. Use HTTPS on a supported background worker. The runtime can suspend up to four requests at once. It accepts GET, HEAD, POST, PUT, DELETE and OPTIONS. POST and PUT support request bodies. Request and response bodies each have a 32 KiB limit.
+The manifest must declare `android.permission.INTERNET`. If it declares Network Security Config, the import worker must verify a supported default-trust policy in the current APK. For targets at API 28 or later, the [policy reader](../oil/apk/network-policy.oil) recognizes a simple base policy that disables cleartext or narrowly scoped local development exceptions. These exceptions never grant access to the host machine. The [guest socket implementation](../oil/dex/193-local-socket.oil) connects endpoints within the same VM only.
 
-Node checks TLS for connections it opens. The guest can use supported default TLS settings. Public issuer enumeration requires a compatible server trust list matching Node's bundled public roots. Custom trust managers, client certificates, alternate hostname verifiers, raw sockets, certificate pinning and guest-supplied chain checks are unsupported. Apps requiring `X509TrustManagerExtensions` can fail at startup. OkHttp compatibility depends on the APIs used. For native Android networking, see [reference emulator setup](android-reference.md).
+The two supported HTTPS paths share up to four active request slots. Guest connectivity must be enabled.
+
+- `HttpsURLConnection` supports GET, HEAD, POST, PUT, DELETE and OPTIONS on a background worker. POST and PUT can send bodies. Each request and response body is limited to 32 KiB.
+- The [OkHttp adapter](../oil/dex/171-okhttp-policy.oil) supports ordinary HTTPS GET requests with the tested OkHttp 5.5.0 client layout. Replies can contain up to 1 MiB. Application interceptors, the guest cache and callbacks still execute in the APK. The default `NO_COOKIES` client cannot read or update the URLConnection cookie jar. Queued requests can be canceled while waiting for a slot.
+
+Node checks TLS for connections it opens. Public issuer enumeration requires a compatible server trust list matching Node's bundled public roots. Custom trust managers, client certificates, alternate hostname verifiers, certificate pinning and guest-supplied chain checks are unsupported. The OkHttp path also rejects custom DNS, proxies, socket factories and network interceptors. Apps requiring `X509TrustManagerExtensions` can fail at startup. The [Slip replay](../tests/dex-slip-apk.test.mjs) exercises local identity creation and stops at the app's custom TLS setup, before any transfer. For native Android networking, see [reference emulator setup](android-reference.md).
 
 ## Private development APIs
 

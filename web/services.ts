@@ -24,18 +24,9 @@ export const SIMULATOR_LOCATIONS:Readonly<Record<SimulatorLocationPresetId, Read
   london: Object.freeze({ preset:'london', name:'London', latitude:51.5074, longitude:-0.1278 }),
   tokyo: Object.freeze({ preset:'tokyo', name:'Tokyo', latitude:35.6762, longitude:139.6503 }),
 })
-function clampCoordinate(value:number, min:number, max:number):number {
-  const clamped = Math.min(max, Math.max(min, value))
-  return Math.round(clamped * 1e7) / 1e7
-}
-export function matchLocationPreset(latitude:number, longitude:number):Readonly<SimulatedLocation>|undefined {
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return undefined
-  for (const preset of Object.values(SIMULATOR_LOCATIONS)) {
-    if (Math.abs(latitude - preset.latitude) < 5e-4 && Math.abs(longitude - preset.longitude) < 5e-4) {
-      return preset
-    }
-  }
-  return undefined
+const locations=Object.values(SIMULATOR_LOCATIONS)
+export function matchLocationPreset(latitude:number,longitude:number):Readonly<SimulatedLocation>|undefined {
+  return value(defaultRules().match_location,latitude,longitude)
 }
 export const DYNAMIC_TYPE_PRESETS = [
   { id:'small', label:'Small', scale:0.85 },
@@ -45,13 +36,7 @@ export const DYNAMIC_TYPE_PRESETS = [
 ] as const
 export type DynamicTypePresetId = (typeof DYNAMIC_TYPE_PRESETS)[number]['id']
 export function dynamicTypePresetForScale(scale:number):DynamicTypePresetId {
-  let best: (typeof DYNAMIC_TYPE_PRESETS)[number] = DYNAMIC_TYPE_PRESETS[1]
-  let bestDelta = Infinity
-  for (const preset of DYNAMIC_TYPE_PRESETS) {
-    const delta = Math.abs((Number.isFinite(scale) ? scale : 1) - preset.scale)
-    if (delta < bestDelta) { bestDelta = delta; best = preset }
-  }
-  return best.id
+  return value(defaultRules().dynamic_type,scale).id
 }
 export type Notification = {
   id:string, app:string, title:string, body:string, time:number, read:boolean,
@@ -77,6 +62,7 @@ class AppTableFull extends Error {}
 // the kernel can clamp them to the simulated hardware or badge range.
 const integer=(n:number)=>Math.min(Number.MAX_SAFE_INTEGER,Math.max(Number.MIN_SAFE_INTEGER,n))
 const {refs,pin,call,value,access,methods}=oilRefs()
+const floats=new Float64Array(1),words=new BigUint64Array(floats.buffer)
 
 // One stateful system kernel per device. Preparation only needs the
 // scalar system rules. Handle maps and callbacks belong to the owning tab.
@@ -84,7 +70,9 @@ function session(oil:Kernel,host?:Services,save=()=>{}) {
   const fields=oil.hardware_names().split('|'), callbacks=new Map<number,Prompt>()
   let messages=new Map<number,Notification>()
   const rules=makeSession({
-    ...oil,...access,...methods, now_ms:Date.now, save,
+    ...oil,...access,...methods, now_ms:()=>Date.now(), save,
+    float_bits:(i:number)=>{floats[0]=refs[i];return words[0]},
+    location_presets:()=>pin(locations),type_presets:()=>pin(DYNAMIC_TYPE_PRESETS),
     permission_kind:(i:number)=>typeof refs[i]==='string' && refs[i].length<128 ? oil.permission_id(refs[i]) : 0,
     permission_label:(id:number)=>pin(oil.permission_name(id)),
     decision_code:(i:number)=>typeof refs[i]==='string' && refs[i].length<16 ? oil.decision_value(refs[i]) : 0,
@@ -114,8 +102,9 @@ function session(oil:Kernel,host?:Services,save=()=>{}) {
   return {rules,callbacks,banner:()=>messages.get(oil.banner_id())}
 }
 let standalone:ReturnType<typeof session> | undefined
+function defaultRules() {return (standalone??=session(makeSystem())).rules}
 export function notification(app:App,raw:Payload,oil?:Kernel):Notification {
-  return value((oil ? session(oil) : standalone??=session(makeSystem({}))).rules.normalize,app,raw)
+  return value((oil ? session(oil).rules : defaultRules()).normalize,app,raw)
 }
 
 // Oil owns hardware, grants, prompt ordering, badge counts and inbox state.
@@ -126,7 +115,6 @@ export class Services {
   readonly events:EventRecord[]=[]
   private ids=new Map<string,number>()
   private port=session(this.oil,this,()=>this.save())
-  private lastBiometricTime=0
   active:(app:App)=>boolean=()=>true
   changed:()=>void=()=>{}
   receive:(item:Notification,alert:boolean,token:number)=>void=()=>{}
@@ -143,142 +131,28 @@ export class Services {
       // and start a fresh app table so the next launch can allocate a slot.
       this.oil=makeSystem({}); this.port=session(this.oil,this,()=>this.save())
       this.ids.clear(); this.state.grants={}; this.state.badges={}
-      call(this.port.rules.restore,{hardware:saved?.hardware},this.state.hardware)
-    }
-    this.restoreBiometrics(saved?.hardware)
-    this.restoreLocation(saved?.location)
-  }
-  private restoreBiometrics(saved?:Partial<Hardware>) {
-    this.state.hardware.biometricsEnrolled = typeof saved?.biometricsEnrolled === 'boolean' ? saved.biometricsEnrolled : true
-    this.state.hardware.biometricsKind = saved?.biometricsKind === 'touchId' ? 'touchId' : 'faceId'
-    this.state.hardware.biometricsResult = 'idle'
-  }
-  private restoreLocation(saved?:Partial<SimulatedLocation>) {
-    if (saved && typeof saved === 'object' && Number.isFinite(saved.latitude) && Number.isFinite(saved.longitude)) {
-      const latitude = clampCoordinate(saved.latitude!, -90, 90)
-      const longitude = clampCoordinate(saved.longitude!, -180, 180)
-      const presetKey = typeof saved.preset === 'string' && saved.preset.trim() ? saved.preset.trim() : undefined
-      const known = presetKey && presetKey in SIMULATOR_LOCATIONS
-        ? SIMULATOR_LOCATIONS[presetKey as SimulatorLocationPresetId]
-        : undefined
-      const matched = known ?? matchLocationPreset(latitude, longitude)
-      const preset = presetKey ?? matched?.preset ?? 'custom'
-      const name = typeof saved.name === 'string' && saved.name.trim()
-        ? saved.name.trim()
-        : (known?.name ?? (preset !== 'custom' && matched ? matched.name : 'Custom'))
-      this.state.location = { preset, latitude, longitude, name }
-      return
-    }
-    this.syncLocationFromHardware()
-  }
-  private syncLocationFromHardware(latOverride?:number, lonOverride?:number) {
-    const latitude = Number.isFinite(latOverride)
-      ? clampCoordinate(latOverride!, -90, 90)
-      : Number.isFinite(this.state.hardware.latitude)
-        ? this.state.hardware.latitude
-        : SIMULATOR_LOCATIONS.cupertino.latitude
-    const longitude = Number.isFinite(lonOverride)
-      ? clampCoordinate(lonOverride!, -180, 180)
-      : Number.isFinite(this.state.hardware.longitude)
-        ? this.state.hardware.longitude
-        : SIMULATOR_LOCATIONS.cupertino.longitude
-    const matched = matchLocationPreset(latitude, longitude)
-    this.state.location = matched
-      ? { preset: matched.preset, name: matched.name, latitude, longitude }
-      : { preset: 'custom', name: 'Custom', latitude, longitude }
-  }
-  get location():SimulatedLocation {
-    if (!this.state.location) this.syncLocationFromHardware()
-    return { ...this.state.location! }
-  }
-  setLocation(input:Partial<SimulatedLocation>|string, app='system'):SimulatedLocation {
-    let resolved:SimulatedLocation
-    if (typeof input === 'string') {
-      const key = input.trim().toLowerCase() as SimulatorLocationPresetId
-      const preset = SIMULATOR_LOCATIONS[key]
-      if (!preset) {
-        const current = this.location
-        resolved = { ...current, preset: 'custom', name: input.trim() || 'Custom' }
-      } else {
-        resolved = { ...preset }
-      }
-    } else {
-      const key = typeof input.preset === 'string' ? input.preset.trim() : ''
-      const known = key && key in SIMULATOR_LOCATIONS
-        ? SIMULATOR_LOCATIONS[key as SimulatorLocationPresetId]
-        : undefined
-      const hasCoords = Number.isFinite(input.latitude) || Number.isFinite(input.longitude)
-      const rawLat = Number.isFinite(input.latitude)
-        ? input.latitude!
-        : (known && !hasCoords ? known.latitude : this.location.latitude)
-      const rawLon = Number.isFinite(input.longitude)
-        ? input.longitude!
-        : (known && !hasCoords ? known.longitude : this.location.longitude)
-      const latitude = clampCoordinate(rawLat, -90, 90)
-      const longitude = clampCoordinate(rawLon, -180, 180)
-      const matched = matchLocationPreset(latitude, longitude)
-      const preset = key
-        ? (known && hasCoords && (!matched || matched.preset !== known.preset) ? 'custom' : key)
-        : (matched?.preset ?? 'custom')
-      const name = typeof input.name === 'string' && input.name.trim()
-        ? input.name.trim()
-        : (preset !== 'custom' && preset in SIMULATOR_LOCATIONS
-          ? SIMULATOR_LOCATIONS[preset as SimulatorLocationPresetId].name
-          : 'Custom')
-      resolved = { preset, latitude, longitude, name }
-    }
-    this.state.location = { ...resolved }
-    call(this.port.rules.configure_device, this.state.hardware, {
-      latitude: resolved.latitude,
-      longitude: resolved.longitude,
-    })
-    this.state.location.latitude = this.state.hardware.latitude
-    this.state.location.longitude = this.state.hardware.longitude
-    const finalLoc:SimulatedLocation = { ...this.state.location }
-    this.log(app, 'device.location', { ...finalLoc })
-    this.onLocation?.({ ...finalLoc })
-    return finalLoc
-  }
-  get biometrics():BiometricsState {
-    return {
-      enrolled: this.state.hardware.biometricsEnrolled !== false,
-      kind: this.state.hardware.biometricsKind === 'touchId' ? 'touchId' : 'faceId',
-      lastResult: this.state.hardware.biometricsResult ?? 'idle',
-      lastEventTime: this.lastBiometricTime,
+      call(this.port.rules.restore,{hardware:saved?.hardware,location:saved?.location},this.state.hardware)
     }
   }
-  setBiometricsEnrolled(enrolled:boolean, kind?:BiometricKind):BiometricsState {
-    const patch:Partial<Hardware> = {
-      biometricsEnrolled: !!enrolled,
-      biometricsResult: 'idle',
-      ...(kind ? { biometricsKind: kind } : {}),
-    }
-    this.configure(patch)
-    this.log('system', 'biometrics.enrolled', { enrolled: !!enrolled, kind: this.biometrics.kind })
-    return this.biometrics
+  get location():SimulatedLocation { return value(this.port.rules.current_location) }
+  matchLocation(latitude:number,longitude:number):Readonly<SimulatedLocation>|undefined {
+    return value(this.port.rules.match_location,latitude,longitude)
   }
-  authenticateBiometrics(matched:boolean, app='system', kind?:BiometricKind):BiometricOutcome {
-    const enrolled = this.state.hardware.biometricsEnrolled !== false
-    const activeKind:BiometricKind = kind ?? (this.state.hardware.biometricsKind === 'touchId' ? 'touchId' : 'faceId')
-    const ok = enrolled && !!matched
-    const result:BiometricResult = ok ? 'matched' : 'failed'
-    const time = Date.now()
-    this.lastBiometricTime = time
-    this.state.hardware.biometricsKind = activeKind
-    this.state.hardware.biometricsResult = result
-    this.log(app, 'biometrics.attempt', {
-      enrolled, matched: ok, kind: activeKind, result, ...(enrolled ? {} : { reason: 'not_enrolled' }),
-    })
-    this.save()
-    const outcome:BiometricOutcome = { ok, enrolled, kind: activeKind, result, app, time }
-    this.onBiometrics?.(outcome)
-    return outcome
+  get dynamicType():(typeof DYNAMIC_TYPE_PRESETS)[number] {
+    return value(this.port.rules.dynamic_type,this.state.hardware.fontScale)
   }
-  shake(app='system', source:ShakeEvent['source']='ui'):ShakeEvent {
-    const event:ShakeEvent = { app, source, time: Date.now() }
-    this.log(app, 'device.shake', { source, time: event.time })
-    this.onShake?.(event)
-    return event
+  setLocation(input:Partial<SimulatedLocation>|string,app='system'):SimulatedLocation {
+    return value(this.port.rules.set_location,this,input,app)
+  }
+  get biometrics():BiometricsState {return value(this.port.rules.biometrics)}
+  setBiometricsEnrolled(enrolled:boolean,kind?:BiometricKind):BiometricsState {
+    return value(this.port.rules.set_enrollment,enrolled,kind)
+  }
+  authenticateBiometrics(matched:boolean,app='system',kind?:BiometricKind):BiometricOutcome {
+    return value(this.port.rules.authenticate,this,matched,app,kind)
+  }
+  shake(app='system',source:ShakeEvent['source']='ui'):ShakeEvent {
+    return value(this.port.rules.shake_device,this,app,source)
   }
   handle(id:string):number {
     let token=this.ids.get(id)
@@ -311,24 +185,7 @@ export class Services {
   open(id:string):Notification { return value(this.port.rules.open_notice,id) }
   clear(visible?:Set<string>) { call(this.port.rules.clear_visible,visible && [...visible],this.state) }
   configure(patch:Partial<Hardware>) {
-    if (typeof patch.biometricsEnrolled === 'boolean') {
-      this.state.hardware.biometricsEnrolled = patch.biometricsEnrolled
-      if (!patch.biometricsEnrolled) this.state.hardware.biometricsResult = 'idle'
-    }
-    if (patch.biometricsKind === 'faceId' || patch.biometricsKind === 'touchId') {
-      this.state.hardware.biometricsKind = patch.biometricsKind
-    }
-    if (patch.biometricsResult === 'idle' || patch.biometricsResult === 'matched' || patch.biometricsResult === 'failed') {
-      this.state.hardware.biometricsResult = patch.biometricsResult
-    }
-    if (Number.isFinite(patch.latitude) || Number.isFinite(patch.longitude)) {
-      this.syncLocationFromHardware(patch.latitude, patch.longitude)
-    }
     call(this.port.rules.configure_device,this.state.hardware,patch)
-    if (this.state.location && (Number.isFinite(patch.latitude) || Number.isFinite(patch.longitude))) {
-      this.state.location.latitude = this.state.hardware.latitude
-      this.state.location.longitude = this.state.hardware.longitude
-    }
     return this.state.hardware
   }
   describe(app:string):Omit<Hardware,'latitude'|'longitude'> & {

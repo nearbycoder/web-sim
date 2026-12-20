@@ -1,6 +1,7 @@
+import { dexEditor } from './dex-editor'
 import makeDexHost from '../runtime/wasm/dexhost.mjs'
 import type { apkProgram } from './packages'
-import { readResourceFile, readResourceFont, readResourceXML, refreshResources } from '../runtime/android/package.mjs'
+import { readClassResource, readResourceFile, readResourceFont, readResourceXML, refreshResources } from '../runtime/android/package.mjs'
 import { openDex } from '../runtime/android/dex.mjs'
 import { deviceRules } from '../runtime/devices.mjs'
 import { status } from './launcher'
@@ -235,8 +236,8 @@ const cleanCanvases = new WeakSet<HTMLCanvasElement>()
 
 // A task runs its own bounded Oil/Wasm VM. Paint uses logical points,
 // while the Android view hierarchy and the Session API use native pixels.
-export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<ReturnType<typeof apkProgram>>['resources'],
-  preferences?:Parameters<typeof openDex>[5]): Session {
+export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resources?:Awaited<ReturnType<typeof apkProgram>>['resources'],
+  preferences?:Parameters<typeof openDex>[5] & {dispose?:()=>Promise<void>}): Session {
   const surface = document.createElement('canvas')
   surface.setAttribute('aria-label', launch.app.title + ' on Android')
   let display = launch.display
@@ -246,7 +247,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     fontScale:1, reduceMotion:false, quiet:false, latitude:0, longitude:0,
   }
   let disposed = false, failed = false, paused = false
-  let executing = false, pendingConfiguration:string|undefined
+  let executing = false
   let paint:Paint
   let mainState:CanvasTracker
   // Android lays out native pixels from an alphabetic baseline. The
@@ -336,8 +337,40 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
   const images = new Map<number,HTMLCanvasElement>()
   const rasterDepth = new Map<number,number>()
   const offscreenPool: HTMLCanvasElement[] = []
-  const layerStack: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, state: CanvasTracker, parent: CanvasRenderingContext2D, parentState: CanvasTracker, bx: number, by: number, bw: number, bh: number, full: boolean }[] = []
+  const layerStack: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, state: CanvasTracker, parent: CanvasRenderingContext2D, parentState: CanvasTracker, bx: number, by: number, bw: number, bh: number, full: boolean, sigma: number, clamp: boolean }[] = []
+  let blurSource:HTMLCanvasElement | undefined
+  let blurPixels = 0
+  // CSS blur takes a standard deviation in panel pixels. For CLAMP, extend
+  // the four edge strips and corners before filtering the composed subtree.
+  // DECAL leaves out-of-bounds samples transparent.
+  function drawBlur(layer:typeof layerStack[number]) {
+    const {parent,canvas,bx,by,bw,bh,sigma,clamp} = layer
+    if (!bw || !bh) return
+    const pad = clamp ? Math.ceil(sigma * 3) : 0
+    const width = bw + pad * 2, height = bh + pad * 2
+    blurPixels += width * height
+    if (blurPixels > 16_777_216) throw new Error('Android blur pixel budget exceeded.')
+    if (!('filter' in parent)) throw new Error('Android blur requires Canvas filter support.')
+    parent.filter = `blur(${sigma}px)`
+    if (!pad) {
+      parent.drawImage(canvas,bx,by,bw,bh,bx,by,bw,bh)
+      return
+    }
+    const tmp = blurSource ??= document.createElement('canvas')
+    if (tmp.width !== width) tmp.width = width
+    if (tmp.height !== height) tmp.height = height
+    const ctx = tmp.getContext('2d')!
+    ctx.clearRect(0,0,width,height)
+    ctx.imageSmoothingEnabled = false
+    for (const [sx,sw,x,w] of [[bx,1,0,pad],[bx,bw,pad,bw],[bx+bw-1,1,pad+bw,pad]]) {
+      ctx.drawImage(canvas,sx,by,sw,1,x,0,w,pad)
+      ctx.drawImage(canvas,sx,by,sw,bh,x,pad,w,bh)
+      ctx.drawImage(canvas,sx,by+bh-1,sw,1,x,pad+bh,w,pad)
+    }
+    parent.drawImage(tmp,bx-pad,by-pad)
+  }
   function releaseImages() {
+    if (blurSource) { blurSource.width = blurSource.height = 0; blurSource = undefined }
     for (const layer of images.values()) layer.width = layer.height = 0
     images.clear()
     rasterDepth.clear()
@@ -386,17 +419,22 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
         lst.reset()
         if (resized) cleanCanvases.add(lc)
         const m = ctx.getTransform()
-        const lw = f[p], lh = f[p+1], clipped = !!w[p+2]
+        const lw = f[p], lh = f[p+1], clipped = !!(w[p+2]&1), clamp = !!(w[p+2]&2)
+        const radius = f[p+3]
+        const scale = Math.max(Math.hypot(m.a,m.b),Math.hypot(m.c,m.d))
+        const sigma = radius > 0 ? (radius / Math.sqrt(3) + 0.5) * scale : 0
+        if (!Number.isFinite(sigma) || sigma > 192) throw new Error('Unsupported Android blur transform.')
         let bx = 0, by = 0, bw = lc.width, bh = lc.height, full = true
-        if (clipped && lw > 0 && lh > 0 && lc.width > 0 && lc.height > 0) {
+        if ((clipped || clamp) && lw > 0 && lh > 0 && lc.width > 0 && lc.height > 0) {
           const x0 = m.e, y0 = m.f
           const x1 = m.a * lw + m.e, y1 = m.b * lw + m.f
           const x2 = m.c * lh + m.e, y2 = m.d * lh + m.f
           const x3 = m.a * lw + m.c * lh + m.e, y3 = m.b * lw + m.d * lh + m.f
-          const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)) - 2)
-          const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)) - 2)
-          const maxX = Math.min(lc.width, Math.ceil(Math.max(x0, x1, x2, x3)) + 2)
-          const maxY = Math.min(lc.height, Math.ceil(Math.max(y0, y1, y2, y3)) + 2)
+          const margin = clamp ? 0 : 2
+          const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)) - margin)
+          const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)) - margin)
+          const maxX = Math.min(lc.width, Math.ceil(Math.max(x0, x1, x2, x3)) + margin)
+          const maxY = Math.min(lc.height, Math.ceil(Math.max(y0, y1, y2, y3)) + margin)
           bx = minX; by = minY
           bw = Math.max(0, maxX - minX); bh = Math.max(0, maxY - minY)
           full = false
@@ -416,7 +454,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
         }
         lctx.setTransform(m)
         lst.markTransformUnknown()
-        layerStack.push({ canvas: lc, ctx: lctx, state: lst, parent: ctx, parentState: st, bx, by, bw, bh, full })
+        layerStack.push({ canvas: lc, ctx: lctx, state: lst, parent: ctx, parentState: st, bx, by, bw, bh, full, sigma, clamp })
       }
       return
     }
@@ -424,20 +462,22 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
       const layer = layerStack.pop()
       if (layer) {
         layer.state.restore()
-        layer.parentState.save()
-        layer.parentState.setTransformImmediate(1,0,0,1,0,0)
-        if (layer.full) {
-          layer.parent.drawImage(layer.canvas,0,0)
-          layer.ctx.setTransform(1,0,0,1,0,0)
-          layer.ctx.clearRect(0,0,layer.canvas.width,layer.canvas.height)
-        } else if (layer.bw > 0 && layer.bh > 0) {
-          layer.parent.drawImage(layer.canvas,layer.bx,layer.by,layer.bw,layer.bh,layer.bx,layer.by,layer.bw,layer.bh)
+        if (layer.sigma) layer.parentState.saveNative()
+        else layer.parentState.save()
+        try {
+          layer.parentState.setTransformImmediate(1,0,0,1,0,0)
+          if (layer.sigma) drawBlur(layer)
+          else if (layer.full) layer.parent.drawImage(layer.canvas,0,0)
+          else if (layer.bw > 0 && layer.bh > 0) {
+            layer.parent.drawImage(layer.canvas,layer.bx,layer.by,layer.bw,layer.bh,layer.bx,layer.by,layer.bw,layer.bh)
+          }
+        } finally {
           layer.ctx.setTransform(1,0,0,1,0,0)
           layer.ctx.clearRect(layer.bx,layer.by,layer.bw,layer.bh)
+          cleanCanvases.add(layer.canvas)
+          layer.parentState.restore()
+          offscreenPool.push(layer.canvas)
         }
-        cleanCanvases.add(layer.canvas)
-        layer.parentState.restore()
-        offscreenPool.push(layer.canvas)
       }
       return
     }
@@ -823,6 +863,13 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
         const h0 = w[i], target = w[i + 1]
         const code = h0 & 255, cells = (h0 >>> 8) & 255
         const next = i + 2 + cells * 2
+        // Each code 4 replaces the local matrix. Inside dispatchDraw it
+        // starts from the saved parent, independent of the previous matrix.
+        if (code === 4 && next < end && (w[next] & 255) === 4 &&
+            w[next+1] === target) {
+          i = next
+          continue
+        }
         if (code === 12) runOp(12,w,f,i + 4,read(w[i + 2],w[i + 3]),target)
         else runOp(code,w,f,i + 2,'',target)
         i = next
@@ -889,17 +936,21 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     } catch { return false }
   }
   function open() {
-    const network = launch.app.android?.internet === true && launch.app.android.networkSecurityConfig === false &&
-      typeof fetch === 'function' ? { profile:profileId(), log:launch.log, update, issuers:launch.androidIssuers } : undefined
+    // Oil applies the verified manifest and transport policy in one place.
+    const network = typeof fetch === 'function' ? {
+      profile:profileId(), log:launch.log, update:deliver, issuers:launch.androidIssuers,
+      verifiedBaseConfig:resources?.verifiedBaseConfig, localHttp:resources?.localHttp,
+    } : undefined
     releaseImages()
     tintLayer = tintedSource = undefined
     releaseFonts()
     return openDex(dex,launch.app,canvas,resources?.strings,network,preferences,{
-      feedback, refreshRate:performanceRules.panel_rate,
+      feedback, refreshRate:performanceRules.panel_rate, cooperativeIO:true,
       permissions, resourceNames:resources?.resourceNames, resourceValues:resources?.resourceValues,
       selectResources:(dpi,dark)=>resources ? refreshResources(resources.source,resources,dpi,dark) : false,
       resourceFont:(id,index)=>resources && readResourceFont(resources.source,resources,id,index),
       resourceFile:id=>resources && readResourceFile(resources.source,resources,id),
+      classResource:path=>resources && readClassResource(resources.source,path),
       resourceXML:id=>resources && readResourceXML(resources.source,resources,id),
       request:launch.request, post:launch.post,
       cancelNotification:launch.cancelNotification, update,
@@ -907,31 +958,89 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     })
   }
   let guest = open()
+  const editor = dexEditor(launch.mount,dexHost,()=>guest,()=>display,update)
   let timer:ReturnType<typeof setTimeout>|undefined
   let frame:number|undefined, wakeAt = 0
-  function stopClock() {
+  let channel:MessageChannel|undefined
+  let queued = false
+  let held = false
+  let pendingConfiguration:string|undefined
+  // Only one callback can own Android's main looper. Its register file
+  // stays live across browser turns. Queue user events in order and give
+  // them priority over the next ready network response.
+  type Event = { action:()=>unknown, refocus:boolean }
+  const inputs:Event[] = []
+  const replies:(()=>unknown)[] = []
+  const busy = () => held || executing || inputs.length > 0
+  function deliver(action:()=>unknown) {
+    if (disposed || failed) return
+    // Finish decoding one response before bringing another into the
+    // moving heap. The host still has at most four requests in flight.
+    if (busy() || paused || replies.length || guest.slicedWork()) {
+      replies.push(action)
+      if (!executing) schedule()
+    } else update(action)
+  }
+  function releaseChannel() {
+    channel?.port1.close()
+    channel?.port2.close()
+    channel = undefined
+    queued = false
+  }
+  function cancelWake() {
     if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+    releaseChannel()
+  }
+  function stopClock() {
+    cancelWake()
     if (frame !== undefined) cancelAnimationFrame(frame)
-    timer = frame = undefined
+    frame = undefined
+  }
+  function wake() {
+    timer = undefined
+    queued = false
+    if (paused || disposed || failed) return
+    if (held) {
+      held = false
+      execute(guest.continueResponse)
+    } else if (inputs.length) {
+      const next = inputs.shift()!
+      execute(next.action,next.refocus)
+    } else if (replies.length && !guest.slicedWork()) execute(replies.shift()!)
+    else execute(()=>guest.displayWake(frame !== undefined))
+    if (!queued && channel) releaseChannel()
   }
   // Oil owns the work queue and all deadlines. Keep one browser wakeup
   // and one pending animation frame, and no active loop in an idle app.
   function schedule() {
-    const active = !paused && !disposed && !failed && !guest.finished()
-    const ready = active && (guest.motionPending() || guest.frameDelay() === 1)
-    const delay = active ? guest.wakeDelay() : 0
+    const active = !paused && !disposed && !failed && (held || !guest.finished())
+    const immediate = held || inputs.length > 0 || replies.length > 0
+    const clock = active && !busy() ? guest.displayClock() : 0
+    const ready = (clock & 1) !== 0
+    const delay = active && immediate ? 1 : clock >>> 1
     const due = delay ? performance.now()+delay : 0
-    const plan = dexHost.schedule_plan(active,ready,frame!==undefined,delay,timer!==undefined,due < wakeAt - 1)
+    const plan = dexHost.schedule_plan(active,ready,frame!==undefined,delay,queued || timer!==undefined,due < wakeAt - 1)
     if (plan & 1) { stopClock(); return }
     if (plan & 2) frame = requestAnimationFrame(ms=>{ frame = undefined; update(()=>guest.frame(ms) || guest.motionPending()) })
     if (plan & 4) { cancelAnimationFrame(frame!); frame = undefined }
-    if (plan & 8) { clearTimeout(timer); timer = undefined }
+    if (plan & 8) cancelWake()
     if (plan & 16) {
       wakeAt = due
-      timer = setTimeout(()=>{ timer = undefined; update(()=>guest.wake() || guest.touchDelay() === 1) },delay)
+      // Runnable work needs a browser task boundary between slices. A
+      // chain of nested timers adds a 4 ms wait to each small slice.
+      if (delay === 1 && (immediate || guest.slicedWork()) && typeof MessageChannel !== 'undefined') {
+        if (!channel) {
+          const pair = channel = new MessageChannel()
+          pair.port1.onmessage = () => { if (queued && channel === pair) wake() }
+        }
+        queued = true
+        channel.port2.postMessage(0)
+      } else timer = setTimeout(wake,delay)
     }
   }
   function draw() {
+    blurPixels = 0
     paint = new Paint(surface,display)
     mainState = trackerFor(paint.ctx)
     mainState.reset()
@@ -962,45 +1071,75 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     guest.connectivity(hardware.online && !hardware.airplane,hardware.wifi)
     guest.configure(display,hardware.dark,hardware.fontScale)
   }
-  function update(action:()=>unknown) {
+  function update(action:()=>unknown,refocus=false) {
     if (disposed || failed) return
+    if (busy()) {
+      // Retain every movement sample. A drag can reverse direction
+      // before the guest even returns from the current callback.
+      inputs.push({action,refocus})
+      if (!executing) schedule()
+      return
+    }
+    execute(action,refocus)
+  }
+  function execute(action:()=>unknown,refocus=false) {
     executing = true
     try {
-      if (action() === false) return
-      if (guest.finished()) { if (!paused) launch.home(); return }
-      draw()
+      dispatch(action,refocus)
+      // The shell broadcasts its latest configuration synchronously when
+      // Java changes the inbox. Finish the Java call before applying it.
+      if (pendingConfiguration && !held && !disposed && !guest.finished()) {
+        const value = pendingConfiguration
+        pendingConfiguration = undefined
+        dispatch(()=>applyConfiguration(value),false)
+        // A second broadcast during the repaint needs a fresh turn.
+        if (pendingConfiguration && !held && !disposed && !guest.finished()) {
+          const next = pendingConfiguration
+          pendingConfiguration = undefined
+          inputs.unshift({action:()=>applyConfiguration(next),refocus:false})
+        }
+      }
     } catch (error) {
       failed = true
+      editor.close()
       guest.close()
       releaseFonts()
       launch.error(error instanceof Error ? error.message : String(error))
     } finally {
       executing = false
       schedule()
-      if (pendingConfiguration) {
-        const value = pendingConfiguration
-        pendingConfiguration = undefined
-        configuration(value)
-      }
     }
   }
+  function dispatch(action:()=>unknown,refocus:boolean) {
+    const changed = action()
+    held = guest.responsePending()
+    if (held) return
+    if (guest.finished()) { editor.close(); if (!paused) launch.home(); return }
+    if (paused) editor.close()
+    else if (!inputs.length) editor.sync(refocus)
+    else if (refocus) inputs[inputs.length-1].refocus = true
+    if (changed !== false) draw()
+  }
   function configuration(value:string) {
-    // Posting or cancelling can synchronously broadcast a device update.
-    // Never render or collect the guest heap while Java frames are live.
-    if (executing) { pendingConfiguration = value; return }
-    update(()=>{
-      const next = JSON.parse(value)
-      if (next.permissions) {
-        permissions = next.permissions
-        guest.permissions(permissions)
-      }
-      hardware = {...hardware,...next}
-      configure()
-    })
+    if (executing && !inputs.length) { pendingConfiguration = value; return }
+    update(()=>applyConfiguration(value))
+  }
+  function applyConfiguration(value:string) {
+    const next = JSON.parse(value)
+    if (next.permissions) {
+      permissions = next.permissions
+      guest.permissions(permissions)
+    }
+    hardware = {...hardware,...next}
+    configure()
   }
   function restart() {
     if (disposed) return
     stopClock()
+    held = false
+    pendingConfiguration = undefined
+    inputs.length = replies.length = 0
+    editor.close()
     if (!failed) {
       try { guest.destroy() }
       catch (error) { launch.log('activity.destroy',String(error)) }
@@ -1024,22 +1163,24 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     configure()
     draw()
     launch.mount.append(surface)
+    editor.sync()
     schedule()
   } catch (error) {
     failed = true
+    editor.close()
     guest.close()
     releaseFonts()
     throw error
   }
   const framebuffer = () => disposed || failed ? null : surface
   function flushMotion() {
-    if (!disposed && !failed && !executing && guest.motionPending()) update(()=>true)
+    if (!disposed && !failed && !busy() && guest.motionPending()) update(()=>true)
   }
   // Query virtual nodes at most once per rendered frame, solely on demand.
   // Passive inspection runs in a detached VM. Actions run on the live app.
   function inspect() {
     flushMotion()
-    if (virtual || disposed || failed || paused || executing) return inspection
+    if (virtual || disposed || failed || paused || busy()) return inspection
     try {
       virtual = guest.accessibility()
       if (virtual.length) {
@@ -1059,7 +1200,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     return inspection
   }
   function accessibilityAction(label:string,action:AccessibilityAction) {
-    if (!label || disposed || failed || paused || executing) return false
+    if (!label || disposed || failed || paused || busy()) return false
     inspect()
     const mask = guest.actionMask(action)
     const eligible = virtual?.filter(n=>n.label===label && dexHost.node_eligible(n.disabled,n.actions,mask))
@@ -1081,32 +1222,43 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
     capture() { flushMotion(); return framebuffer() },
     framebuffer,
     inspect, accessibilityAction,
+    text(value) {
+      // The external command reports a synchronous result. Never enqueue
+      // an edit that the caller will see as rejected and might retry.
+      if (busy() || disposed || failed || paused) throw new Error(dexHost.editor_error(false))
+      editor.text(value)
+    },
     restart,
     sound(value) {
       muted=value
       if (value && audio) { void audio.close().catch(()=>{}); audio=undefined }
     },
     touch(action,point) {
+      if (paused) return
+      const code = deviceRules.touch_action(action)
+      const {x,y} = point
       update(()=>{
-        const code = deviceRules.touch_action(action)
-        const changed = guest.pointer(code,point.x,point.y)
+        const changed = guest.pointer(code,x,y)
         if (code === 2 && typeof requestAnimationFrame === 'function' && !guest.finished()) return false
         return changed || guest.motionPending()
-      })
+      },code === 1)
     },
     cancel() { update(()=>guest.pointer(3,0,0)) },
     event(type,value) {
       if (type === 'configuration' && value) {
         configuration(value)
       } else if (type === 'pause' || type === 'resume') {
-        paused = type === 'pause'
-        if (!paused && guest.finished()) restart()
-        else update(()=>guest.suspend(paused))
+        const value = type === 'pause'
+        paused = value
+        if (value) { stopClock(); editor.close() }
+        if (!value && !busy() && guest.finished()) restart()
+        else update(()=>guest.suspend(value))
       }
     },
     key(code,up) {
-      if (up || disposed || failed) return
-      const action = dexHost.key_action(code,guest.finished())
+      if (up || disposed || failed || paused) return
+      if (editor.command(code)) return
+      const action = dexHost.key_action(code,!held && guest.finished())
       if (action === 1) update(guest.back)
       else if (action === 2) update(()=>guest.activate(0))
       else if (action === 3 || action === 4) update(()=>guest.focusNext(action === 4))
@@ -1116,6 +1268,9 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
       if (disposed) return
       disposed = true
       stopClock()
+      pendingConfiguration = undefined
+      inputs.length = replies.length = 0
+      editor.close()
       surface.remove()
       if (audio) { void audio.close().catch(()=>{}); audio=undefined }
       if (measureContext?.canvas && measureContext.canvas !== surface) {
@@ -1130,6 +1285,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array, resources?:Awaited<Re
         try { guest.destroy() }
         catch (error) { launch.log('activity.destroy',String(error)) }
       }
+      void preferences?.dispose?.()
     },
   }
 }

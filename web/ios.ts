@@ -5,7 +5,9 @@ import {filePrompt,type Picker} from './ios-picker'
 import {webRequest,type WebRequest} from './ios-auth'
 import { iosStatus,type StatusHardware } from './ios-status'
 import { Paint } from './paint'
+import { editorIndex } from './ios-draw'
 import { iosScene,Spring,type Scene,type SceneArgs,type Element } from './ios-scene'
+import { spriteTarget } from './ios-uikit'
 import { IOSScroll } from './ios-scroll'
 import {fixed,points} from './ios-oil'
 import { IOSGestures,FLING_MIN_VELOCITY,stepDeceleration,type Menu } from './ios-gestures'
@@ -13,17 +15,18 @@ import { iosMenu,iosPull } from './ios-menu'
 import { iosSheet } from './ios-modal'
 import { IOSAudioHost, type AudioCommand } from './ios-audio'
 import { IOSWebViewHost, type WebViewDescriptor } from './ios-webview'
-import type { Device,Display,Launch,Session } from './types'
+import type { Device,Display,Launch,Point,Session } from './types'
 
 const utf8=new TextEncoder()
 const NAV_STACK_LIMIT=4
-function sheetDetentDelta(m:Display):number {
+function sheetDetentDelta(m:Display,keyboardHeight:number):number {
   const span=m.width-m.left-m.right
   const wide=span>600&&m.height>520
   const room=Math.max(0,m.height-m.top-8)
   const mediumH=Math.min(room,Math.min(Math.max(390,m.height*0.56),820))
   const diff=Math.max(0,room-mediumH)
-  return wide?diff/2:diff
+  // A phone's medium sheet has already moved up to clear the keyboard.
+  return wide?diff/2:Math.max(0,diff-Math.max(0,keyboardHeight-m.bottom))
 }
 async function resource(id:string,part:string) {
   const r=await fetch('/api/ios/'+encodeURIComponent(id)+'/'+part,{headers:{'X-Web-Sim-Runtime':'ios'},cache:'no-store'})
@@ -57,14 +60,15 @@ type LocalNotice={type:'notification',id:number,epoch:number,title:string,body:s
 type Message=WebRequest|LocalNotice|{type:'permission',permission:string,epoch?:number,token?:number}|
   {type:'audio',command:AudioCommand}|{type:'webViewEval',evals:{evalId:number,webViewId:number,script:string}[]}|
   {type:'events',events:{kind:string}[]}|{type:'error',reason?:string,category?:string,events?:{kind:string}[],recoverable?:boolean}|
-  (Scene & {type:'frame',picker?:Picker,webViews?:WebViewDescriptor[],diagnostics:Report,events:{kind:string}[]})
+  (Scene & {type:'frame',epoch?:number,inputAccessoryID?:number,picker?:Picker,webViews?:WebViewDescriptor[],diagnostics:Report,events:{kind:string}[]})
 
 export function ios(launch:Launch):Session {
   const {app}=launch,canvas=document.createElement('canvas')
   const worker=new Worker('/ui/ios-worker.js',{name:app.title+' · ARM64'})
   const scrolls=new IOSScroll(),ui=scrolls.ui,layout=new Map<object|number,unknown>()
   ui.session_begin(launch.dark)
-  let display=launch.display,scene:Scene|undefined,ink:Paint|undefined,details:Report|undefined
+  let display=launch.display,scene:(Scene & {epoch?:number})|undefined,ink:Paint|undefined,details:Report|undefined
+  let appPaused=false,suspended=false,started=false,spriteContact:{id:number,point:Point}|undefined
   let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone='',issue='',images:Record<string,string>={}
   let hardware:(StatusHardware & {reduceMotion?:boolean})|undefined,permissions:Record<string,string>=launch.permissions??{}
   let browser:HTMLDialogElement|undefined,picker:HTMLDialogElement|undefined,focus:Element|undefined
@@ -109,22 +113,56 @@ export function ios(launch:Launch):Session {
   const card=el('section'),input=el('input',undefined,'guest-text-input'),area=el('textarea',undefined,'guest-text-input')
   input.autocomplete=area.autocomplete='off'
   let fieldEl:HTMLInputElement|HTMLTextAreaElement=input
+  let accessoryDraft:string|undefined
+  let keyboardObserver:ResizeObserver|undefined,keyboardHeight=0,revealFocus=false
   launch.mount.append(canvas,input,area)
   const closePrompts=()=>{browser?.close();browser?.remove();browser=undefined;picker?.close();picker?.remove();picker=undefined}
   const geometry=(m:Display)=>ui.display_update(fixed(m.px),fixed(m.py),fixed(m.width),fixed(m.height),fixed(m.left),
     fixed(m.top),fixed(m.right),fixed(m.bottom),fixed(m.scale),fixed(m.radius),+!!m.pad|+!!m.landscape<<1|+!!m.open<<2|+!!m.rotated<<3)
   geometry(display)
 
-  function focusField(node:Element) {
-    sendInput();focus=node
-    const mode=ui.input_mode(node.kind,!!node.identifier,!!scene?.alert,!!node.multiline)
-    const next=mode==='textarea'?area:input
-    if(fieldEl!==next){fieldEl.value='';fieldEl.blur();fieldEl=next}
-    if(mode!=='textarea')input.type=mode
-    fieldEl.setAttribute('aria-label',node.text||'Text')
-    fieldEl.value=node.value||''
-    fieldEl.focus({preventScroll:true});repaint()
+  // The shell and the canvas use the same logical points before device
+  // zoom. Only observe a live input, never read layout in the draw loop.
+  function stopKeyboardObservation(){
+    keyboardObserver?.disconnect()
+    keyboardObserver=undefined
+    keyboardHeight=0
+    revealFocus=false
   }
+  function observeKeyboard(){
+    if(!focus||suspended||keyboardObserver||typeof ResizeObserver==='undefined')return
+    const keyboard=document.getElementById?.('ios-soft-keyboard')
+    if(!keyboard)return
+    const observer=new ResizeObserver(([entry])=>{
+      if(!entry||keyboardObserver!==observer)return
+      const height=keyboard.hidden?0:(entry.borderBoxSize?.[0]?.blockSize??keyboard.offsetHeight)
+      if(height===keyboardHeight)return
+      keyboardHeight=height
+      revealFocus=height>0
+      repaint()
+    })
+    keyboardObserver=observer
+    observer.observe(keyboard,{box:'border-box'})
+  }
+  function focusField(node:Element) {
+    if(!node.action||focus?.action!==node.action){
+      sendInput();focus=node;accessoryDraft=undefined
+      const mode=ui.input_mode(node.kind,!!node.identifier,!!scene?.alert,!!node.multiline)
+      const next=mode==='textarea'?area:input
+      if(fieldEl!==next){fieldEl.value='';fieldEl.blur();fieldEl=next}
+      if(mode!=='textarea')input.type=mode
+      fieldEl.setAttribute('aria-label',node.text||'Text')
+      fieldEl.value=node.value||''
+    }
+    const tap=gesture.tapPoint,editor=layout.get(node)
+    if(tap&&editor&&ink&&fieldEl===area&&area.setSelectionRange){
+      const index=editorIndex(ink,editor,tap.x,tap.y)
+      area.setSelectionRange(index,index)
+    }
+    revealFocus=true
+    fieldEl.focus({preventScroll:true});observeKeyboard();repaint()
+  }
+  area.addEventListener('selectionchange',()=>{if(focus&&fieldEl===area)repaint()})
   function sendInput(explicit=false,submit=false) {
     clearTimeout(inputTimer)
     if(ui.input_flush(explicit||submit)&&focus)
@@ -132,9 +170,10 @@ export function ios(launch:Launch):Session {
   }
   function unfocus(discard=false){
     if(discard)clearTimeout(inputTimer);else sendInput()
-    ui.input_blur();focus=undefined;fieldEl.value='';fieldEl.blur();repaint()
+    stopKeyboardObservation()
+    ui.input_blur();focus=undefined;accessoryDraft=undefined;fieldEl.value='';fieldEl.blur();repaint()
   }
-  function restoreFocus(next:Scene) {
+  function restoreFocus(next:Scene,inputAccessoryID?:number) {
     const current=focus
     if(!current)return
     if(!ui.input_scope(!!next.alert))return unfocus(true)
@@ -142,11 +181,20 @@ export function ios(launch:Launch):Session {
     const consider=(n:Element)=>{if(ui.input_candidate(n.kind===current.kind,n.identifier===current.identifier,n.text===current.text,
       n.action===current.action,!!n.action,n.hidden,n.disabled))field=n}
     if(next.alert)next.alert.elements.forEach(consider)
-    else for(const p of next.tree)if(ui.input_page(p.sheet||0,!!p.owner))p.elements.forEach(consider)
-    if(ui.input_chosen())focus=field;else unfocus(true)
+    else for(const p of next.tree)if(ui.input_page(p.sheet||0,!!p.owner||p.columnWidth===0))p.elements.forEach(consider)
+    if(!ui.input_chosen()||!field)return unfocus(true)
+    focus=field
+    const reply=ui.accessory_response(inputAccessoryID||0,accessoryDraft===fieldEl.value,!!field.resignedFirstResponder)
+    if(!reply)return
+    if(reply===2)return unfocus(true)
+    fieldEl.value=field.value||''
+    const range=field.selectedRange
+    if(range)fieldEl.setSelectionRange(range.location,range.location+range.length)
+    fieldEl.focus({preventScroll:true});accessoryDraft=undefined
   }
   input.oninput=area.oninput=e=>{
     clearTimeout(inputTimer)
+    if(fieldEl===area)revealFocus=true
     const delay=ui.input_delay((e as InputEvent).isComposing)
     if(delay){inputTimer=window.setTimeout(sendInput,delay);repaint()}
   }
@@ -173,7 +221,14 @@ export function ios(launch:Launch):Session {
   }
   const repaint=()=>{if(ui.request_frame())anim=requestAnimationFrame(draw)}
   const clock=window.setInterval(repaint,ui.status_interval())
-  const activate=(id:number)=>{unfocus();post({type:'action',id})},back=()=>post({type:'back'})
+  const activate=(id:number)=>{
+    if(focus?.inputAccessoryView?.some(button=>button.action===id||button.menu?.some(option=>option.action===id))){
+      sendInput()
+      const location=fieldEl.selectionStart??fieldEl.value.length,length=(fieldEl.selectionEnd??location)-location
+      accessoryDraft=fieldEl.value;ui.accessory_request(id)
+      post({type:'action',id,inputAccessory:{id:focus.action,selectedRange:{location,length}}})
+    }else{unfocus();post({type:'action',id})}
+  },back=()=>post({type:'back'})
   function scheduleScrollGeometry() {
     if(!scene)return
     const max=scrolls.max()
@@ -201,14 +256,14 @@ export function ios(launch:Launch):Session {
       scrolls.pan(n,allowBounce?{bounce:true,dimension:display.height,allowTopBounce}:undefined)
       scheduleScrollGeometry();repaint()
     },
-    resizeSheet:expanded=>{scrolls.expanded=expanded;repaint()},refresh:id=>post({type:'refresh',id}),
+    resizeSheet:expanded=>{scrolls.expanded=expanded;revealFocus=!!focus;repaint()},refresh:id=>post({type:'refresh',id}),
     onTouchDown:()=>{
       scrollVelocity=0
       if(bounceSpring.active||scrolls.bounce!==0){bounceSpring.snap(0);scrolls.bounce=0}
       if(sheetOffsetSpring.active)sheetOffsetSpring.snap(0)
       if(edgeBackMode==='cancel'){edgeBackMode='none';navSpring.snap(1)}
     },
-    onPanEnd:velocityY=>{
+    onPanEnd:(velocityY,editor=false)=>{
       const reduced=reduceMotion()
       if(scrolls.bounce!==0){
         scrollVelocity=0
@@ -216,8 +271,10 @@ export function ios(launch:Launch):Session {
         else bounceSpring.to(0,false,scrolls.bounce,360,38)
         repaint();return
       }
+      const fling=!reduced&&!scene?.alert&&Math.abs(velocityY)>FLING_MIN_VELOCITY
+      if(ui.editor_momentum(editor&&fling,fixed(velocityY))){scrollVelocity=velocityY;repaint();return}
       const max=scrolls.max()
-      if(!reduced&&!scene?.alert&&max>0&&Math.abs(velocityY)>FLING_MIN_VELOCITY){
+      if(fling&&!editor&&max>0){
         const pos=scrolls.position()
         if((velocityY>0&&pos<max)||(velocityY<0&&pos>0)){
           scrollVelocity=velocityY
@@ -242,7 +299,7 @@ export function ios(launch:Launch):Session {
       }
       sheetDismissing=false
       if(reduced){sheetOffsetSpring.snap(0);repaint();return}
-      const delta=sheetDetentDelta(display)
+      const delta=sheetDetentDelta(display,keyboardHeight)
       let from=offset
       if(action==='expand')from=delta+offset
       else if(action==='collapse')from=offset-delta
@@ -281,7 +338,38 @@ export function ios(launch:Launch):Session {
       }
     },
   },scrolls.ui)
-  const clear=()=>{stopScrollPhysics();if(edgeBackMode==='drag'){edgeBackMode='none';edgeBackCommittedFrame=false}gesture.cancel();repaint()}
+  function sendSpriteTouch(action:'down'|'move'|'up'|'cancel',point:Point) {
+    if(action==='down') {
+      if(spriteContact)sendSpriteTouch('cancel',spriteContact.point)
+      if(!scene||gesture.menu||scene.tree.at(-1)?.framework!=='UIKit'||scene.epoch!==ui.session_epoch())return false
+      const id=spriteTarget(scene,point)
+      if(!id)return false
+      gesture.cancel()
+      spriteContact={id,point}
+    }
+    if(!spriteContact)return false
+    spriteContact.point=point
+    worker.postMessage({type:'touch',id:spriteContact.id,action,...point,epoch:ui.session_epoch()})
+    if(action==='up'||action==='cancel')spriteContact=undefined
+    return true
+  }
+  function visibility() {
+    const pause=appPaused||!!document.hidden
+    if(!ui.alive()||pause===suspended)return
+    suspended=pause
+    const type=pause?'pause':'resume'
+    ui.session_event(type,false,false,false)
+    if(pause){gesture.cancel();spriteContact=undefined;stopKeyboardObservation()}
+    else observeKeyboard()
+    if(started)worker.postMessage({type})
+    if(!pause)repaint()
+  }
+  document.addEventListener?.('visibilitychange',visibility)
+  visibility()
+  const clear=()=>{
+    if(spriteContact)sendSpriteTouch('cancel',spriteContact.point)
+    stopScrollPhysics();if(edgeBackMode==='drag'){edgeBackMode='none';edgeBackCommittedFrame=false}gesture.cancel();repaint()
+  }
   function draw() {
     if(anim)cancelAnimationFrame(anim)
     anim=0
@@ -312,8 +400,10 @@ export function ios(launch:Launch):Session {
       if(reduced||scene.alert){scrollVelocity=0}
       else{
         const step=stepDeceleration(scrollVelocity,dt)
+        const editor=ui.editor_step(fixed(step.delta),step.active)
         const pos=scrolls.position(),max=scrolls.max(),next=pos+step.delta
-        if(next<=0){scrolls.pan(0);scrollVelocity=0;scheduleScrollGeometry()}
+        if(editor)scrollVelocity=editor===2?step.velocity:0
+        else if(next<=0){scrolls.pan(0);scrollVelocity=0;scheduleScrollGeometry()}
         else if(next>=max){scrolls.pan(max);scrollVelocity=0;scheduleScrollGeometry()}
         else{
           scrolls.pan(next)
@@ -337,15 +427,23 @@ export function ios(launch:Launch):Session {
     let spinnerActive=false
     const paint=ink,dark=ui.session_dark()
     const sheetDepth=maxSheet(scene)
+    let revealScroll:number|undefined
     const args:SceneArgs={paint,scene,layout,images,dark,pressed:gesture.pressed?.label,repaint,
+      keyboardHeight,revealFocus:revealFocus?offset=>{revealScroll=offset}:undefined,
+      selectionStart:area.selectionStart,selectionEnd:area.selectionEnd,
       animate:()=>{if(!reduced)spinnerActive=true},activate,back,
       scrolls,scroll:points(ui.frame_scroll(false))+scrolls.bounce,sheetOffset:gesture.sheetOffset||sheetOffsetSpring.value,
       sheetProgress:sheetDepth>0&&!closingSheet?sheetSpring.value:1,
       alertProgress:scene.alert?alertSpring.value:1,swipe:gesture.swipe,
-      row:node=>gesture.rows.set(paint.controls.at(-1)!,node),refreshArea:gesture.refreshArea,focus:focusField,focused:focus?.action,query:fieldEl.value}
+      row:node=>gesture.rows.set(paint.controls.at(-1)!,node),refreshArea:gesture.refreshArea,accessory:gesture,focus:focusField,focused:focus?.action,query:fieldEl.value}
     const paintCurrentScene=()=>{
       gesture.beginPaint();scrolls.rangeChanged=false
       iosScene(args)
+      // The first pass installs the new scroll limits. Reveal only on an
+      // input or geometry change, leaving subsequent user scrolling alone.
+      revealFocus=false
+      args.revealFocus=undefined
+      if(revealScroll!==undefined){scrolls.pan(revealScroll);scrolls.rangeChanged=true}
       if(scrolls.rangeChanged){args.scroll=points(ui.frame_scroll(true))+scrolls.bounce;gesture.beginPaint();paint.controls=[];paint.text=[];iosScene(args)}
     }
     const renderInteractiveBack=(progress:number,popped:boolean)=>{
@@ -439,6 +537,9 @@ export function ios(launch:Launch):Session {
     else lastFrameTime=0
   }
   function stop(){
+    document.removeEventListener?.('visibilitychange',visibility)
+    stopKeyboardObservation()
+    started=false;spriteContact=undefined
     clearInterval(clock);clearTimeout(waiting);clearTimeout(inputTimer);clearTimeout(spinnerTimer);clearTimeout(scrollGeoTimer);cancelAnimationFrame(anim)
     spinnerTimer=scrollGeoTimer=0;gesture.cancel();void audioHost?.dispose();audioHost=undefined;webViewHost?.dispose();webViewHost=undefined;lastWebViews=[]
     worker.terminate();input.value=area.value='';closePrompts()
@@ -458,7 +559,7 @@ export function ios(launch:Launch):Session {
   function reset(clearData=false) {
     const type=ui.session_reset(clearData)
     if(!type)return
-    clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=''
+    spriteContact=undefined;clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=''
     issue='';resetTransitions();unfocus(true);gesture.cancel();lastMenu=undefined;closePrompts();post({type,epoch:ui.session_epoch()})
   }
   worker.onerror=e=>failed(e.message||ui.session_message('worker'))
@@ -475,7 +576,8 @@ export function ios(launch:Launch):Session {
     const supplied='epoch' in data?data.epoch:undefined
     const route=ui.worker_route(data.type,supplied!==undefined,supplied??0,'id' in data?data.id??0:0)
     if(!route)return
-    if(route>=4)clearTimeout(waiting)
+    const motion=data.type==='frame'&&data.diagnostics.phase==='motion'
+    if(route>=4&&!motion)clearTimeout(waiting)
     if(route>=5)clear()
     if('events' in data)for(const event of data.events||[])eventMessage(event)
     if(route===2&&data.type==='cancelNotification'){if(data.identifiers)for(const id of data.identifiers)launch.cancelNotification?.(id);else launch.cancelNotification?.();return}
@@ -563,7 +665,16 @@ export function ios(launch:Launch):Session {
       if(prevDepth!==nextDepth||prevNav!==nextNav||!!previous.alert!==!!data.alert)stopScrollPhysics()
     }
     scene=data;layout.clear()
-    scrolls.update(scene,display);gesture.frame(scene,previous);restoreFocus(scene)
+    scrolls.update(scene,display)
+    // A moving sprite behind a pressed UIKit button must not cancel its
+    // native contact. A replaced control or modal still ends the gesture.
+    const held=gesture.pressed
+    const control=(s:Scene)=>s.tree.at(-1)?.elements.findLast(n=>n.action&&!n.disabled&&n.bounds&&
+      n.bounds.x===held?.x&&n.bounds.y===held.y&&n.bounds.width===held.width&&n.bounds.height===held.height)?.action
+    const keep=motion&&held&&previous&&scene.tree.at(-1)?.framework==='UIKit'&&!scene.alert&&!scene.menu&&
+      !previous.alert&&!previous.menu&&control(previous)
+    if(!keep||keep!==control(scene))gesture.frame(scene,previous)
+    restoreFocus(scene,data.inputAccessoryID)
     lastWebViews=data.webViews||[]
     if(lastWebViews.length||webViewHost) {
       webViewHost??=new IOSWebViewHost({
@@ -575,7 +686,7 @@ export function ios(launch:Launch):Session {
     }
     details=data.diagnostics
     if(step&3)launch.log('ios.frame',details)
-    launch.source();report();draw()
+    launch.source();if(!motion)report();draw()
     if((step&3)===2)launch.ready()
   }
   async function load() {
@@ -597,7 +708,8 @@ export function ios(launch:Launch):Session {
     if(start==='ignore')return
     if(start!=='start')throw new Error(start)
     images=resources?assets.images:assets
-    post({type:'start',program,options:{app,profile:profileId(),bundle:app.bundle,resources,display,tablet:display.pad,
+    started=true
+    post({type:'start',program,options:{app,profile:profileId(),bundle:app.bundle,resources,display,tablet:display.pad,paused:suspended,
       dark:ui.session_dark(),permissions,epoch:ui.session_epoch()}},[program])
   }
   load().catch(e=>failed(String(e)))
@@ -613,19 +725,25 @@ export function ios(launch:Launch):Session {
     resize(_device:Device,next:Display) {
       const mode=geometry(next);display=next
       if(!mode)return
+      revealFocus=!!focus
       resetTransitions();layout.clear();if(scene)scrolls.update(scene,next);if(webViewHost)webViewHost.sync(lastWebViews,next);clear();draw()
       if(mode===2)post({type:'resize',display})
     },
-    touch(action,p){if(action==='down')void audioHost?.unlock();gesture.touch(action,{x:points(ui.touch_x(fixed(p.x),action==='down',!!gesture.menu)),y:points(ui.touch_y(fixed(p.y)))})},
-    scroll:(dy,_dx,at)=>{if(at)ui.touch_x(fixed(at.x),true,!!gesture.menu);gesture.wheel(dy)},
-    text(value){if(!focus)throw new Error(ui.session_message('tap'));fieldEl.value=value;sendInput(true);repaint()},
+    touch(action,p){
+      if(suspended||!ui.alive())return
+      if(action==='down')void audioHost?.unlock()
+      const point={x:points(ui.touch_x(fixed(p.x),action==='down',!!gesture.menu)),y:points(ui.touch_y(fixed(p.y)))}
+      if(!sendSpriteTouch(action,point))gesture.touch(action,point)
+    },
+    scroll:(dy,dx,at)=>gesture.wheel(dy,dx,at&&ui.touch_x(fixed(at.x),true,!!gesture.menu),at&&ui.touch_y(fixed(at.y))),
+    text(value){if(!focus)throw new Error(ui.session_message('tap'));fieldEl.value=value;revealFocus=true;sendInput(true);repaint()},
     key(key,up){keyActions[ui.bridge_key(key,up,!!gesture.menu,scene?.canGoBack)]?.(key)},
     event(type,value) {
+      if(type==='pause'||type==='resume'){appPaused=type==='pause';visibility();return}
       if(type==='biometrics'&&value){try{const parsed=JSON.parse(value);worker.postMessage({type:'biometrics',matched:!!parsed.matched})}catch{}return}
       if(type==='location'&&value){try{worker.postMessage({type:'location',location:JSON.parse(value)})}catch{}return}
       const next=type==='configuration'&&value?JSON.parse(value):undefined
       const route=ui.session_event(type,!!next,next?.dark!=null,next?.dark)
-      if(route==='pause'){gesture.cancel();return}
       if(!route)return
       if(next){permissions=next.permissions||permissions;hardware=next}
       repaint();if(route==='configure')post({type:'configuration',dark:ui.session_dark(),permissions})

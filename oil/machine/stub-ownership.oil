@@ -1,0 +1,120 @@
+// A bucket in the guest-visible cache holds either a host allocation,
+// a high-bit tagged native slab allocation, or 1 for a collision. A
+// collision always consults the arena's exact bitmap. Keep that sentinel
+// until the next clear, since an unaligned copy can repeat the same alias.
+// Track a single host owner until another address has touched the filter.
+// A final publish can then discard just that bucket without clearing both
+// 128 KiB tables. Mixed or guest-owned filters always use the full reset.
+const FRESH_DIRTY:u64 = 1723;
+const MIXED_OWNERS:u64 = 1;
+const FRESH_CURSOR:u64 = 1724;
+const GUEST_OWNER:u64 = 9223372036854775808;
+const FRESH_COUNT:u64 = S_CONSTS-S_FILTER;
+extern fn arena_acquire(p:u64) -> unit needs {native};
+extern fn arena_publish(p:u64) -> bool needs {native};
+extern fn arena_unique(p:u64) -> bool needs {native};
+extern fn arena_count() -> u64 needs {native};
+extern fn arena_clear() -> unit needs {native};
+extern fn cache_bucket(index:u64,owner:u64) -> unit needs {native};
+
+private fn possible_owner(p:u64) -> bool { p>=HEAP && p<HEAP+HEAP_SIZE && (p & 15)==0 }
+private fn bucket(p:u64) -> u64 { (p/16) & 16383 }
+private fn pointer_slot(i:u64) -> u64 { S_FRESH_PTR+(i & 16383)*8 }
+private fn reset_bucket(i:u64) -> unit needs {native} {
+    save(sat_add(FRESH_BUCKETS,i),0);
+    cache_bucket(i,0)
+}
+// A native retain or witness can clear a single-owner slot without
+// trapping. It may even be reclaimed by a slab allocation before the
+// next host access. Reconcile the old owner's arena bit in either case.
+private fn sync_bucket(i:u64) -> u64 needs {native} {
+    let at=sat_add(FRESH_BUCKETS,i);
+    let tracked=cell(at);
+    let value=read_cache(pointer_slot(i));
+    if tracked!=0 && tracked!=value {
+        let removed=arena_publish(tracked);
+        save(at,0)
+    };
+    value
+}
+export fn has_guest_fresh() -> bool needs {native} { read_flag(S_FLAGS+2)!=0 }
+export fn has_fresh_filter() -> bool needs {native} { read_flag(S_FLAGS+1)!=0 }
+export fn clear_fresh() -> unit needs {native} {
+    arena_clear();
+    let dirty=cell(FRESH_DIRTY)!=0;
+    if dirty || has_guest_fresh() {
+        clear_cache(S_FILTER,FRESH_COUNT);
+        clear_cache(S_FRESH_PTR,FRESH_COUNT*8)
+    };
+    if dirty {
+        let reset=packed_copy(FRESH_BUCKETS*8,ZERO_SOURCE,FRESH_COUNT*8);
+        save(FRESH_DIRTY,0)
+    };
+    clear_cache(S_FLAGS+1,2)
+}
+export fn acquire_fresh(p:u64) -> unit needs {native} {
+    if possible_owner(p) {
+        let i=bucket(p);
+        let previous=sync_bucket(i);
+        arena_acquire(p);
+        if previous==0 || previous==p {
+            save(sat_add(FRESH_BUCKETS,i),p);
+            if previous==0 { cache_bucket(i,p) }
+        } else {
+            if (previous & GUEST_OWNER)!=0 { arena_acquire(previous & PTR_MASK) };
+            save(sat_add(FRESH_BUCKETS,i),0);
+            if previous!=1 { cache_bucket(i,1) }
+        };
+        let dirty=cell(FRESH_DIRTY);
+        if dirty==0 {
+            write_flag(S_FLAGS+1,1);
+            save(FRESH_DIRTY,if previous==0 { p } else { MIXED_OWNERS })
+        } else { if dirty!=p && dirty!=MIXED_OWNERS { save(FRESH_DIRTY,MIXED_OWNERS) } }
+    }
+}
+export fn unique_fresh(p:u64) -> bool needs {native} {
+    possible_owner(p) && (sync_bucket(bucket(p))==(p | GUEST_OWNER) || arena_unique(p))
+}
+export fn publish_fresh(raw:u64) -> bool needs {native} {
+    let p=raw & PTR_MASK;
+    if !possible_owner(p) { false } else {
+        let i=bucket(p);
+        let previous=sync_bucket(i);
+        if arena_publish(p) {
+            if arena_count()==0 && !has_guest_fresh() {
+                if previous==p && cell(FRESH_DIRTY)==p {
+                    reset_bucket(i);
+                    write_flag(S_FLAGS+1,0);
+                    save(FRESH_DIRTY,0)
+                } else { clear_fresh() }
+            } else { if previous==p { reset_bucket(i) } };
+            true
+        } else {
+            if previous==(p | GUEST_OWNER) { reset_bucket(i); true } else { false }
+        }
+    }
+}
+// The arena has already scanned the copy and published every matching
+// host address. Only the native slab entries and direct hits remain.
+export fn sync_alias(p:u64) -> unit needs {native} {
+    if possible_owner(p) {
+        let i=bucket(p);
+        let value=read_cache(pointer_slot(i));
+        if value==p || value==(p | GUEST_OWNER) { reset_bucket(i) }
+    }
+}
+export fn fresh_input() -> u64 { FRESH_INPUT }
+export fn scan_fresh(length:u64) -> unit needs {native} {
+    if length>=6 && length<=65536 {
+        let end=sat_add(FRESH_INPUT,sat_sub(length,1));
+        save(FRESH_CURSOR,FRESH_INPUT+4);
+        while cell(FRESH_CURSOR)<end {
+            let cursor=cell(FRESH_CURSOR);
+            let found=packed_find_pair(cursor,sat_sub(end,cursor),2);
+            if found>=end { break };
+            let off=packed_word(sat_sub(found,4)) & 4294967295;
+            sync_alias(HEAP+off);
+            save(FRESH_CURSOR,sat_add(found,2))
+        }
+    }
+}

@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { createServer } from 'node:net'
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runInNewContext } from 'node:vm'
@@ -15,6 +15,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { parseCommand } from '../agent/protocol.mjs'
 import { publicIssuers } from '../runtime/android/issuers.mjs'
 import { apkFixture } from './apk-fixture.mjs'
+import { adaptive, argb, fixture, mipmap } from './apk-icon-fixture.mjs'
+import { unpackAPK } from '../runtime/android/package.mjs'
+import { library } from '../runtime/library.mjs'
 import { buildUIKit } from '../scripts/build-uikit.mjs'
 import { byId, metrics } from '../runtime/devices.mjs'
 import { digest, unpackIPA } from '../runtime/ios/package.mjs'
@@ -25,6 +28,45 @@ test('install accepts an IPA or APK path and an optional boolean launch',()=>{
   assert.throws(()=>parseCommand('install',{path:'Example.apk.zip'}))
   assert.throws(()=>parseCommand('install',{path:'Example.ipa',launch:'true'}))
   assert.throws(()=>parseCommand('install',{path:'invalid\0.ipa'}))
+})
+
+test('the private APK catalog refreshes old icons once without replacing programs, custom art or unrelated metadata',async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'web-sim-icons-'))
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  const root=join(cwd,library.store_root('android'))
+  const script=new URL('../runtime/install.mjs',import.meta.url).href
+  const refresh=()=>promisify(execFile)(process.execPath,['--input-type=module','-e',
+    `import {refreshInstalledIcons} from ${JSON.stringify(script)}; await refreshInstalledIcons()`],{cwd})
+  async function legacy(color,custom={}) {
+    const bytes=fixture([[mipmap,'res/i.xml',65534,26]],{
+      'res/i.xml':adaptive(argb(0xff0000ff),argb(color)),
+    })
+    const {app,icon}=await unpackAPK(bytes)
+    const path=join(root,app.id),program=join(path,'program'),metadata=join(path,'manifest.json')
+    const value=JSON.stringify({...app,title:'My local copy',icon:library.default_icon(),...custom})
+    await mkdir(path,{recursive:true})
+    await writeFile(program,bytes)
+    await writeFile(metadata,value)
+    return {path,initial:JSON.parse(value),icon,program,metadata,read:async()=>JSON.parse(await readFile(metadata,'utf8'))}
+  }
+  const old=await legacy(0x80ff0000)
+  const other=await legacy(0xff00bb44,{icon:'/mine.png'})
+  const replaced=await legacy(0xff447722)
+  const missing=await legacy(0xff44ff44)
+  await copyFile(old.program,replaced.program)
+  await rm(missing.program)
+  const before=await stat(old.program)
+  await refresh()
+  assert.deepEqual(await old.read(),{...old.initial,apkIconVersion:library.apk_icon_version(),
+    icon:'/api/android/'+old.initial.id+'/icon.png'})
+  const art=join(old.path,'icon.png')
+  assert.deepEqual(await readFile(art),Buffer.from(old.icon))
+  assert.equal(await digest(await readFile(old.program)),old.initial.revision)
+  assert.equal((await stat(old.program)).ino,before.ino)
+  const after=await stat(old.metadata)
+  await refresh()
+  assert.equal((await stat(old.metadata)).ino,after.ino)
+  for(const skipped of [other,replaced,missing])assert.deepEqual(await skipped.read(),skipped.initial)
 })
 
 // Use the real control bridge in an isolated realm. Emulate only the browser

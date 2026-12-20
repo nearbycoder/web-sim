@@ -1,0 +1,171 @@
+// Timers and debounce use the guest dispatcher clock. Timer output is a
+// Foundation date, independent of that monotonic clock.
+extern fn now_ms(g:u64) -> u64 needs {native};
+extern fn date_now() -> u64 needs {native};
+extern fn positive_finite(v:u64) -> bool needs {native};
+extern fn milliseconds(seconds:u64) -> u64 needs {native};
+extern fn add(a:u64, b:u64) -> u64 needs {native};
+extern fn le(a:u64, b:u64) -> bool needs {native};
+extern fn timer_methods(g:u64, s:u64) -> unit needs {native};
+
+fn delay_ms(arg:u64) -> u64 needs {native} {
+    let ms = milliseconds(arg);
+    if le(integer(0),ms) { ms } else { integer(0) }
+}
+private fn remove_waiter(g:u64, waiter:u64) -> unit needs {native} {
+    let list = prop(g,"waiters");
+    if truth(waiter) && is_array(list) { remove(list,waiter) }
+}
+private fn combine_waiter(w:u64) -> bool needs {native} {
+    let kind = prop(w,"kind");
+    is_text(kind,"combine_timer") || is_text(kind,"combine_debounce")
+}
+export fn resume(g:u64, w:u64) -> bool needs {native} {
+    if !combine_waiter(w) { false } else {
+        remove_waiter(g,w);
+        if method(w,"complete") { let ignored = invoke0(w,"complete"); true } else { false }
+    }
+}
+export fn flush(g:u64, target:u64) -> u64 needs {native} {
+    let list = prop(g,"waiters");
+    if !is_array(list) { 0 } else {
+        // Do not let a repeating timer or newly scheduled work enter this pass.
+        let cutoff = if target == 0 { now_ms(g) } else { target };
+        let ready = array();
+        let saved = mark();
+        for i in range(size(list)) {
+            reset(saved);
+            let w = item(list,i);
+            if combine_waiter(w) && le(prop(w,"until"),cutoff) { append(ready,w) }
+        };
+        fold i in range(size(ready)) with fired = 0 {
+            reset(saved);
+            let w = item(ready,i);
+            if includes(prop(g,"waiters"),w) && resume(g,w) { sat_add(fired,1) } else { fired }
+        }
+    }
+}
+
+private fn install_waiter(g:u64, owner:u64, w:u64, delay:u64, roots:u64, method_name:bytes) -> unit needs {native} {
+    put(w,"reason",text("dispatch"));
+    put(w,"until",add(now_ms(g),delay));
+    put(w,"roots",roots);
+    bind(g,w,"complete",method_name,owner);
+    put(owner,"waiter",w);
+    let list = prop(g,"waiters");
+    if !is_nil(list) { append(list,w) }
+}
+fn clear_pending(g:u64, link:u64) -> unit needs {native} {
+    remove_waiter(g,prop(link,"waiter"));
+    put(link,"waiter",null_ref());
+    put(link,"pending",0)
+}
+fn debounce(g:u64, link:u64, v:u64) -> unit needs {native} {
+    remove_waiter(g,prop(link,"waiter"));
+    let plan = prop(link,"plan");
+    put(link,"pending",v);
+    let w = state("combine_debounce");
+    put(w,"scheduler",prop(plan,"scheduler"));
+    install_waiter(g,link,w,prop(plan,"delay"),array(),"receive_debounce")
+}
+export fn receive_debounce(g:u64, w:u64, link:u64) -> unit needs {native} {
+    if same(prop(link,"waiter"),w) {
+        put(link,"waiter",null_ref());
+        if active(link) {
+            let v = prop(link,"pending");
+            put(link,"pending",0);
+            deliver(prop(link,"down"),v)
+        }
+    }
+}
+export fn deliver_queued(g:u64, link:u64, event:u64) -> unit needs {native} {
+    if active(link) {
+        let method_name = if flag(event,"completion") { "receiveCompletion" } else { "receiveValue" };
+        notify(prop(link,"down"),method_name,prop(event,"value"))
+    }
+}
+fn schedule(g:u64, link:u64, v:u64, done:bool) -> unit needs {native} {
+    let queue = prop(g,"workQueue");
+    if flag(prop(link,"plan"),"immediate") || !is_array(queue) {
+        if active(link) { notify(prop(link,"down"),if done { "receiveCompletion" } else { "receiveValue" },v) }
+    } else {
+        let event = object();
+        put_bool(event,"completion",done);
+        put(event,"value",v);
+        append(queue,callback(g,"deliver_queued",link,event))
+    }
+}
+
+export fn timer(g:u64, interval:u64, tolerance:u64) -> u64 needs {native} {
+    let s = state("timer");
+    let seconds = if positive_finite(interval) { interval } else { fallback_interval() };
+    put(s,"interval",seconds);
+    put(s,"tolerance",if is_nil(tolerance) { integer(0) } else { tolerance });
+    put_bool(s,"connected",false);
+    put_bool(s,"autoconnected",false);
+    put(s,"subscribers",array());
+    put(s,"waiter",null_ref());
+    bind(g,s,"scheduleNext","schedule_timer",milliseconds(seconds));
+    bind(g,s,"fire","fire_timer",0);
+    timer_methods(g,s);
+    register_publisher(g,"TimerPublisher",s,s)
+}
+extern fn ratio(a:u64, b:u64) -> u64 needs {native};
+private fn fallback_interval() -> u64 needs {native} { ratio(1,1000) }
+export fn schedule_timer(g:u64, s:u64, delay:u64) -> unit needs {native} {
+    if flag(s,"connected") {
+        remove_waiter(g,prop(s,"waiter"));
+        let w = state("combine_timer");
+        let ref = prop(s,"ref");
+        put(w,"publisher",ref);
+        install_waiter(g,s,w,delay,if truth(ref) { single(ref) } else { array() },"receive_timer")
+    }
+}
+export fn fire_timer(g:u64, s:u64, unused:u64, v:u64) -> unit needs {native} {
+    broadcast(s,if v == 0 { date_now() } else { v })
+}
+export fn receive_timer(g:u64, w:u64, s:u64) -> unit needs {native} {
+    if same(prop(s,"waiter"),w) { put(s,"waiter",null_ref()) };
+    if flag(s,"connected") {
+        let fired = invoke0(s,"fire");
+        if flag(s,"connected") { let scheduled = invoke0(s,"scheduleNext"); }
+    }
+}
+export fn disconnect(g:u64, s:u64) -> unit needs {native} {
+    put_bool(s,"connected",false);
+    remove_waiter(g,prop(s,"waiter"));
+    put(s,"waiter",null_ref())
+}
+export fn connect(g:u64, s:u64) -> u64 needs {native} {
+    if !flag(s,"connected") {
+        put_bool(s,"connected",true);
+        let scheduled = invoke0(s,"scheduleNext");
+    };
+    cancellable(g,callback(g,"disconnect",s,0))
+}
+export fn autoconnect(g:u64, source:u64) -> u64 needs {native} {
+    let s = state("autoconnect");
+    put(s,"upstream",source);
+    put_number(s,"activeCount",0);
+    put(s,"connection",null_ref());
+    register_publisher(g,"AutoconnectPublisher",s,s)
+}
+fn subscribe_auto(g:u64, s:u64, sub:u64) -> u64 needs {native} {
+    put_number(s,"activeCount",sat_add(number(s,"activeCount"),1));
+    let source = prop(s,"upstream");
+    let unsub = invoke1(source,"subscribe",sub);
+    if number(s,"activeCount") == 1 && !flag(s,"connection") {
+        put(s,"connection",invoke0(source,"connect"))
+    };
+    callback(g,"unsubscribe_auto",s,unsub)
+}
+export fn unsubscribe_auto(g:u64, s:u64, unsub:u64) -> unit needs {native} {
+    call0(unsub);
+    let count = sat_sub(number(s,"activeCount"),1);
+    put_number(s,"activeCount",count);
+    if count == 0 && flag(s,"connection") {
+        let token = cancel_state(g,prop(s,"connection"));
+        put(s,"connection",null_ref());
+        cancel_if_set(token)
+    }
+}

@@ -1,173 +1,112 @@
-# Web Sim iOS Simulator Compatibility Matrix
+# Web Sim iOS compatibility matrix
 
-This document records Web Sim's measured iOS Simulator compatibility across runtime subsystems, Wave-3 native frameworks, live unmodified IPA stress tests, and a read-only dependency audit of 11 real native Swift iOS apps (plus Unity-for-iOS games).
+This guide separates behavior exercised by an unchanged IPA from API checks in small ARM64 fixtures. The [runtime guide](ios-runtime.md) explains the supported executable format, installation and execution limits. Resolving an import alone gives no guarantee that every method or screen works.
 
-## 1. Live Unmodified IPA Stress Results
+## Unmodified IPA checks
 
-Verified via [`tests/ios-real-app-stress.test.mjs`](../tests/ios-real-app-stress.test.mjs) against two real unmodified ARM64 IPAs (byte-identical SHA-256 verified before and after execution, 0 host network requests, 0 unhandled symbol traps, 0 crashes).
+For the public builds, run `python3 scripts/prepare-ios-releases.py --test` from the project root. Add `--offline` to require the existing cache. The [release guide](github-ios-releases.md) also gives the separate editing, persistence and keyboard test commands.
+
+| Guest | Checks |
+| --- | --- |
+| Dabble 1.0.0 through 1.2.0 | All three versions open Today, reveal and hide its title on scroll and keep Settings open while unfolding the Duo and switching to a landscape iPad. The [1.2.0 tests](../tests/ios-dabble-interactions.test.mjs) create, search, edit, complete, reopen, duplicate and trash tasks. They verify checklist state, tags and scheduling across cold launches. A [date test](../tests/ios-services-oil-dabble.test.mjs) follows local midnight across a daylight-saving change. |
+| Axolotl 1.0.0 through 1.3.0 | All four versions change the Notes badge from 2 to 3 and retain it after resizing. The [worker tests](../tests/ios-representable-axolotl.test.mjs) send selected text through the actual formatting actions and reopen saved Markdown. The [1.3.0 persistence test](../tests/ios-axolotl-persistence.test.mjs) checks two edits, the original note ID and matching revisions after folding and two encrypted restarts. |
+| Cosmos development demo | Open a session, load older messages, check that the progress indicator disappears, inspect the Workers menu, switch between Preview, Changes and Terminal, send a follow-up, switch appearance and unfold the Duo. The app’s own `URLProtocol` supplies the demo. |
+| Tally development IPA | Tap Add one 20 times, check the label and preference at each step, reset, save five increments and launch a fresh guest. Check count, colors and viewport bounds on iPhone, both Duo panels and iPad in both appearances. |
+
+Cosmos and [Tally](uikit.md) use optional local fixtures. Set the paths to the matching development builds before running the [stress checks](../tests/ios-real-app-stress.test.mjs) and [JIT comparisons](../tests/ios-jit-zero-bailout.test.mjs).
 
 ```sh
-WEB_SIM_TEST_IPA=.work/Tally.ipa \
-WEB_SIM_TEST_DEMO_IPA=.work/side-render/demo.ipa \
-  node --test tests/ios-real-app-stress.test.mjs
+WEB_SIM_TEST_IPA=/path/to/Tally.ipa \
+WEB_SIM_TEST_DEMO_IPA=/path/to/demo.ipa \
+  node --test tests/ios-real-app-stress.test.mjs tests/ios-jit-zero-bailout.test.mjs
 ```
 
-### Cosmos iOS (`demo.ipa` — Complex SwiftUI + Observation + URLProtocol + Sheets + Split View)
+The stress checks report guest timings and verify archive and executable hashes. The JIT tests require zero fallbacks along specific paths. Other inputs can take a Unicorn step or reach an unsupported API. Node checks use simulated browser services, including IndexedDB for encrypted restarts. Measure [browser frame delivery and input latency](oil-device.md#time-interactions-during-a-sample) separately.
 
-| Stress Phase | Measured Time | Verification |
-| --- | ---: | --- |
-| Cold boot (`iphone-18-pro`) | **120.3 ms** | Initial SwiftUI tree rendered, **0 JIT bailouts**, `Try demo` exposed |
-| Tap `Try demo` | **517.2 ms** | 48 `SessionRow` items rendered, 0 opcode bailouts |
-| Open session | **270.6 ms** | `ChatTranscript` reports `defaultScrollAnchor: 'bottom'`, `scrollGeometry` (≥3) & `scrollPhase` (≥1) registered |
-| `ScrollGeometry` pagination | **15.6 ms** | Scrolling to top fires `GetMessages(beforeTimestamp:)`, clears top `ProgressView` |
-| `•••` Toolbar menu | **6.8 ms** | Leads with `Workers` section heading, normalized dividers (no leading/trailing/duplicate), `Archive` (`archivebox`) present, clean dismiss |
-| `Details` sheet + tabs + dismiss | **344.6 ms** | Sheet presented, switched `Preview` → `Changes` → `Terminal`, dismissed cleanly back to conversation |
-| Composer typing + follow-up send | **1,141.5 ms** | Typed prompt reflected in composer field, sent via `arrow.up`, rendered as `UserBubble` |
-| Dark ↔ Light mode (4 toggles) | **23.2 ms** | ~5.8 ms/toggle via differential SwiftUI memoization |
-| Device switching (4 layouts) | **269.9 ms** | `iPhone 18 Pro` ↔ `iPhone Duo` Open (split sidebar column) ↔ `iPhone Duo` Cover ↔ `iPhone 18 Pro` |
-| **Total stress flow** | **2,957.1 ms** | **57,147,743 ARM64 instructions**, **15,186,556 blocks**, **5,027 regions**, **420.8 ms JIT compile**, **0 opcode bailouts**, **0 chunk-boundary fallbacks** (**100.000000% JIT coverage**), **34.0 MiB** live heap |
+## Runtime and UI coverage
 
-### Dabble iOS (`Dabble-iOS-unsigned.ipa` v1.2.0 — Things-Style Task Manager, 69 Swift files, iOS 18)
+The module links point to handwritten code. The [build guide](oil-device.md#build-and-verify) explains how to regenerate the corresponding Wasm bindings.
 
-| Stress Phase | Measured Result | Verification |
-| --- | ---: | --- |
-| Cold boot (`iphone-18-pro`) | **122.1 ms** | `HomeView` mounted (`Inbox`, `Today`, `Upcoming`, `Anytime`, `Someday`, `Logbook`, `Trash`, `Quick Find`, `New To-Do`, `New Project`, `New Area`), **0 JIT bailouts (100.000000% JIT)**, 56,084 instructions |
-| Navigation & Settings sheet | **Verified live** | Tap `Today` → `ListScreen`, `Back` → `HomeView`, tap `Settings` gear → `SettingsView` sheet (10+ controls), iPad/Duo `NavigationSplitView` (sidebar + detail) |
-| Symbol coverage | **100%** | 424/424 SwiftUI symbols, 100% Foundation/URL/File I/O, `CryptoKit`, `Network`, `UniformTypeIdentifiers`, `AppIntents` |
+When you switch apps, the [worker](../oil/guestworker/00-session.oil) pauses display updates, view tasks and timers. A short sleep or dispatch already scheduled outside a view can finish once, allowing a pending save to complete. New waits stay parked until the app returns to the foreground. The worker resumes eligible overdue waits once and ignores stale browser callbacks. See the [pause and autosave tests](../tests/guestworker.test.mjs).
 
-### Axolotl iOS (`Axolotl-iOS.ipa` v1.3.0 — SQLite3 + Markdown Notes, 36 Swift files, iOS 17)
+| Subsystem | Implementation | Exercised behavior and limits |
+| --- | --- | --- |
+| Mach-O and ARM64 | [Loader](../oil/macho), [JIT](../oil/jit), [machine](../oil/machine), [CPU adapter](../runtime/ios/cpu.mjs) | Plain ARM64 device slices with `LC_MAIN` and supported chained fixups. [Differential tests](../tests/ios-jit-oil-differential.test.mjs) compare guest registers and memory with Unicorn. [Budget tests](../tests/ios-cpu-oil.test.mjs) include a branch to itself. |
+| Swift | [Swift runtime](../oil/swift), [adapter](../runtime/ios/swift.mjs), [Codable](../runtime/ios/codable.mjs) | Metadata, value witnesses, tuples, collections, JSON containers, continuations and task groups. [Runtime regressions](../tests/ios-dabble-interactions-runtime.test.mjs) cover optionals, dictionary collisions and delayed captures. |
+| SwiftUI and Observation | [Views](../oil/views), [body replay](../oil/views/memo.oil), [adapter](../runtime/ios/swiftui.mjs) | State, bindings, environment, focus, observation, navigation, lists, tasks, sheets, menus and controls. [Replay tests](../tests/ios-swiftui-oil.test.mjs) check dependency invalidation, action identity and cancellation. |
+| UIKit and text input | [UIKit](../oil/uikit), [view messages](../oil/uiview), [representables](../oil/views/representable.oil), [Canvas adapter](../web/ios-uikit.ts) | Guest controllers, common controls, constraints and gestures. SwiftUI can host supported `UIViewRepresentable` text views. [Editor tests](../tests/ios-split-presentation.test.mjs) use UTF-16 ranges for caret placement, selection and accessory taps. |
+| Layout and presentation | [Drawing](../oil/iosdraw), [input](../oil/iosui), [glass modifiers](../oil/views/glass.oil), [paint](../web/paint.ts) | Split columns, scroll ownership, edge gestures, [keyboard-aware sheets](../tests/ios-editable-sheet.test.mjs), menu sections and simulated glass effects. Some [presentation modifiers](../tests/ios26-swiftui-glass.test.mjs) preserve their content without reproducing the native effect. |
+| Core Graphics and text | [Graphics](../oil/graphics), [attributed strings](../oil/foundation), [text layout](../web/ios-text.ts) | Paths, transforms, clipping, rendering, image codecs and [attributed text edits](../tests/ios-foundation-oil.test.mjs). The browser supplies fonts and text metrics. |
+| Core Animation and SpriteKit | [QuartzCore](../oil/quartz), [SpriteKit](../oil/spritekit), [motion](../oil/motion), [worker clock](../oil/guestworker/motion.oil) | Layer interpolation, display links, visible scene updates, action groups, physics and projected touches. [ARM64 worker tests](../tests/ios-motion-integration.test.mjs) cover scene replacement, pause and idle behavior. |
+| Audio and haptics | [Guest audio](../oil/iosaudio), [host policy](../oil/audiohost), [browser adapter](../web/ios-audio.ts) | Player and node state, completion callbacks, speech synthesis and haptic requests. [Host tests](../tests/ios-audio-oil-host.test.mjs) use substitutes for Web Audio and optional browser feedback. |
 
-| Stress Phase | Measured Result | Verification |
-| --- | ---: | --- |
-| Cold boot (`iphone-18-pro` & `iphone-duo`) | **229.4 ms** | `RootView` → `SidebarView` (`Notes`, `Todo`, `Today`, `Locked`, `Tags`, `Untagged`, `Archive`, `Trash`), `NoteListView` (`Search notes`, `New Note`, `Sort`), `NoteDetailView` (`No Note Selected`), **0 JIT bailouts (100.000000% JIT)**, 884,231 instructions |
-| Embedded SQLite3 database | **Verified live** | Pure-JS browser-safe `runtime/ios/sqlite3.mjs` creates and queries all 6 real Axolotl tables (`notes`, `note_tags`, `note_links`, `todos`, `attachments`, `schema_meta`) with live sidebar badge counts |
-| Symbol coverage | **100%** | 354/354 SwiftUI symbols, 100% Foundation/`NSRegularExpression`, `SQLite3`, `CryptoKit`, `LocalAuthentication`, `UniformTypeIdentifiers`, `QuickLook` |
+## Frameworks and storage
 
-### Big Tangle (`nearbycoder/big-tangle` v1.1.0 — 3D Unity WebGL Game)
+| Subsystem | Implementation | Exercised behavior and limits |
+| --- | --- | --- |
+| Foundation | [Foundation](../oil/foundation), [calendar and numbers](../oil/iosservices), [host bridge](../runtime/ios/foundation.mjs) | Guest files, URLs, preferences, Unicode, notifications, timers, simulated keychain, Gregorian calendar arithmetic and localized formatting. [DatePicker](../tests/ios-swiftui-oil-calendar.test.mjs) uses the guest time zone for date-only input. |
+| SQLite C API | [SQL engine](../oil/sqlite), [guest adapter](../runtime/ios/sqlite3.mjs) | Prepared statements, binds, predicates, joins, ordering, aggregates, transactions and savepoints. [Persistence tests](../tests/ios-sqlite-oil.test.mjs) cover rollback and stable version 1 records. SQL is a subset. Native SQLite disk images are unsupported. |
+| Combine, SwiftData and Core Data | [Combine](../oil/combine), [model stores](../oil/swiftdata), [worker state](../web/ios-state.mjs) | [ARM64 fixtures](../tests/ios-data-oil-guest.test.mjs) exercise publishers, operators, predicates, fetches and cross-context saves. [Worker tests](../tests/ios-data-oil-persistence.test.mjs) check restoration before launch, read-only handling, in-memory isolation and retries. The seven public IPAs exercise other persistence paths. |
+| File types and photo selection | [File types](../oil/filetypes), [browser picker](../web/ios-picker.ts) | Type conformance and tags, filters, provider callbacks, cancellation and [byte ownership](../tests/ios-filetypes-oil-guest.test.mjs). The picker only returns files the user supplies. |
+| Network | [Network](../oil/network), [transport](transport.md) | URLSession can use guest URLProtocol handlers or the gateway. [WebSocket tests](../tests/ios-services-websocket.test.mjs) cover message order and cancellation. [Network.framework](../tests/ios-network-oil.test.mjs) supports path changes, guest-local Bonjour, listeners and connections or an explicitly supplied transport. |
+| CryptoKit | [Oil dispatch](../oil/cryptokit), [host adapter](../runtime/ios/cryptokit.mjs) | Selected Swift and Objective-C calls use the Noble libraries for hashes, HMAC, HKDF, AES-GCM, ChaCha20-Poly1305, Ed25519 and X25519. [Provider tests](../tests/ios-cryptokit-provider.test.mjs) check interoperability and byte ownership. Random bytes require a secure platform source. |
+| WebKit and SafariServices | [WebView](../oil/webview), [iframe adapter](../web/ios-webview.ts) | Navigation policy, history, script messages and callbacks. [ARM64 checks](../tests/ios-webview-oil-guest.test.mjs) cover retained objects. [Frame tests](../tests/ios-webview-oil.test.mjs) use DOM substitutes. |
+| Location, StoreKit and device services | [Service modules](../oil/iosservices) | [Tests](../tests/ios-services-oil.test.mjs) cover simulated location fixes, geocoding, motion samples, sandbox transactions, local authentication prompts and GameKit callbacks. No physical sensors, biometrics or purchases are required. |
+| AppIntents, Speech, EventKit, Quick Look and availability | [Views](../oil/views), [framework tests](../tests/ios26-swiftui-glass.test.mjs), [capability tests](../tests/ios-visionkit.test.mjs) | Supported intent metadata and registration, a guest-local calendar and a preview of the current item. The system Shortcuts destination, speech recognition, Foundation Models inference and VisionKit scanning report unavailable. |
 
-| Verification | Measured Result | Verification |
-| --- | ---: | --- |
-| Browser WebGL launch (`iphone-18-pro`) | **Ready (`2622×1206`)** | Packaged via `python3 scripts/prepare-games.py` (`id: tangle`); full 3D Unity scene renders natively inside Web Sim's Unity host |
+## Historical framework audit
 
-### Tally iOS (`Tally.ipa` — Programmatic UIKit + Auto Layout + Dynamic Colors + UserDefaults)
+A source audit counted imports across 11 native Swift apps. The counts describe the repositories at the time of the audit and do not track subsequent releases. Use them to prioritize API tests. The table below lists the public apps from that sample. The original target versions and file counts are retained for context.
 
-| Stress Phase | Measured Time | Verification |
-| --- | ---: | --- |
-| Cold boot (`iphone-18-pro`) | **8.8 ms** | `TallyController` UIKit tree rendered (`count=0`), **0 bailouts (100.0% JIT)**, 3.2 ms compile |
-| Rapid 20-tap `+ Add one` burst (`0 → 20`) | **6.4 ms** | **0.32 ms/tap**, exact counter & `prefs.get('total')` verified on every tap `1..20` |
-| Tap `Reset` (`20 → 0`) | **0.3 ms** | Counter & preference reset to `0` |
-| 5 taps + encrypted `IOSState` flush + fresh relaunch | **4.6 ms** | Encrypted `openAppStorage` persists `total=5`; fresh guest restores `'5'` and increments to `'6'`, **0 bailouts (100.0% JIT)** |
-| 8-state Device × Theme matrix | **1.8 ms** | `iPhone 18 Pro`, `iPhone Duo` Cover/Open, `iPad Air 13` × Light (`#ffffff`/`#000000`) & Dark (`#000000`/`#ffffff`), centered 360pt column on wide displays, valid viewport bounds, **0 bailouts (100.0% JIT)** |
+| Public repository | Minimum iOS | Swift files | What to check |
+| --- | :---: | ---: | --- |
+| `shattter` | 26.0 | 20 | Exercise the UIKit scene, audio and motion input together on a release build. |
+| `dabble` | 18.0 | 69 | Repeat the offline task flows above. Check synchronization separately. |
+| `slip` | 17.0 | 36 | Verify the SwiftNIO socket requirements. Guest-local Network.framework listeners alone cannot demonstrate peer transfers. |
+| `axolotl` | 17.0 | 36 | Repeat the Markdown flows above. Check attachments, scanning and sync separately. |
+| `couch-potato` | 26.0 | 39 | Check a native SwiftData store and fallback behavior when CloudKit or Spotlight is unavailable. |
+| `thumb-potato` | 26.0 | 33 | Check the native SwiftData model, calendar permissions and cloud fallback. |
+| `jarvis` | 26.0 | 91 | Check background execution, Accelerate and on-device inference requirements. |
 
----
+The [Android guide](github-android-releases.md) covers separate APK builds of Thumb Potato and Couch Potato. Native Swift builds have different runtime dependencies. Unity games such as `big-tangle`, `moonwick`, `silt-and-steel` and `ebbfall` use their [Web exports](../scripts/prepare-games.py) in the [Unity host](../web/unity.ts). Running those exports provides no evidence of native `UnityFramework` or Metal support.
 
-## 2. Web Sim iOS Subsystem Compatibility Matrix
+### Import frequency across all 11 apps
 
-Status key: **Supported** (verified in unit + real-IPA tests) · **Wave 3** (implemented in Wave-3 parallel framework modules) · **Partial** (core APIs covered; advanced subsets remain) · **Not Yet Supported** (tracked in Section 4).
-
-| Subsystem | Primary Modules | Status | Verified Coverage |
-| --- | --- | --- | --- |
-| **ARM64-to-Wasm JIT & Mach-O Loader** | `runtime/ios/arm64-jit.mjs`, `cpu.mjs`, `unicorn.mjs`, `oil/macho`, `oil/machine/stubs.oil` | **Supported** | Unencrypted ARM64 device IPAs (`LC_MAIN`, chained fixups), zero-copy Unicorn linear memory, 131,072-slot 2-way Wasm JIT dispatch, SIMD/FP/atomic instruction coverage (**0 opcode bailouts** across 57M Cosmos instructions), 128 KiB native ARM64 stub page (bump slab allocator, CoW uniqueness filter, SWAR copy, witness/metadata caches), automatic cross-1 MiB chunk fallback. |
-| **Swift Runtime & Concurrency** | `runtime/ios/swift.mjs`, `swift-wasm.mjs`, `collections.mjs`, `continuations.mjs`, `task-groups.mjs`, `tuples.mjs`, `codable.mjs` | **Supported** | Value witness tables, generic metadata & protocol conformances, existential boxes, labeled tuples, CoW fresh-collection ownership tracking, `async`/`await` tasks, continuations, `TaskGroup`, fast `Codable` (`KeyedDecodingContainer`/`EncodingContainer`). |
-| **SwiftUI & Observation** | `runtime/ios/swiftui.mjs`, `views.mjs`, `views-wasm.mjs`, `pickers.mjs`, `sheets.mjs`, `split.mjs`, `environment.mjs`, `alerts.mjs`, `changes.mjs` | **Supported** | `@State`, `@Binding`, `@AppStorage`, `@SceneStorage`, `@FocusState`, `@Environment`, `ObservationRegistrar` (`@Observable`, `withObservationTracking`), `NavigationStack` / `NavigationPath`, `NavigationSplitView`, `TabView` / iOS 18 `Tab`, `List` / `Form` / `ScrollView` (`defaultScrollAnchor`, `ScrollGeometry`, `ScrollPhase`, pull-to-refresh, swipe & context menus), `sheet` / `fullScreenCover` / `popover` / `confirmationDialog` / `alert`, `Menu` (section & divider normalization, `ButtonRole.destructive`), `Toggle`, `Slider`, `Stepper`, `Picker` (segmented/menu/wheel), `DatePicker`, `ColorPicker`, `DisclosureGroup`, `Gauge`, `ProgressView`, `ContentUnavailableView`, `Grid`, `onChange`, `task` (v1 & v2), `opacity`, `hidden`, `redacted`, `badge`, differential pure/subtree memoization. |
-| **UIKit & CALayer** | `runtime/ios/uikit.mjs`, `hosted.mjs`, `web/ios-uikit.ts` | **Supported** | Hosted `UIView` / `UIViewController` / `UIScrollView` subclasses with guest ivars & ObjC msgSend, `CALayer` visual properties & sublayers (`cornerRadius`, `borderWidth`, `shadow*`, `opacity`, `masksToBounds`, `backgroundColor`), `UIStackView`, `UINavigationController`, `UITabBarController`, `UITableView` & `NSIndexPath`, `UIButton`, `UILabel`, `UITextField`, `UISwitch`, `UISlider`, `UISegmentedControl`, `UIProgressView`, `UIActivityIndicatorView`, Auto Layout constraints, `UIView.animate`, `UITapGestureRecognizer`, `UIImpactFeedbackGenerator` / `UISelectionFeedbackGenerator` / `UINotificationFeedbackGenerator`, dynamic `UIColor`. |
-| **CoreGraphics, ImageIO & Text** | `runtime/ios/graphics.mjs`, `image-codecs.mjs`, `image.mjs`, `attributed.mjs`, `web/ios-text.ts` | **Supported** | `CGContext` GState stack, affine CTM transforms, clipping, nonzero/even-odd paths, shadows, alpha, `UIGraphicsImageRenderer`, `UIImage` (`pngData`, `jpegData`, `renderingMode`, `tintColor`, `capInsets`, `CGImage` cropping), PNG/JPEG codecs, `NSAttributedString` / `NSMutableAttributedString`, Markdown rendering, canvas-scoped text/paragraph caching. |
-| **Foundation, Security, CommonCrypto & Networking** | `runtime/ios/foundation.mjs`, `services.mjs`, `calendar.mjs`, `numbers.mjs`, `resources.mjs`, `clipboard.mjs`, `activity.mjs`, `cookies.mjs`, `auth.mjs`, `web/storage.mjs` | **Supported** | `UserDefaults`, encrypted browser storage (`IOSState` + `openAppStorage`), `FileManager` sandbox, `Bundle.main` resources & `.lproj`/`.strings`, `DateFormatter` / `ISO8601DateFormatter` / `RelativeDateTimeFormatter` / `Calendar`, `NumberFormatter` / `ByteCountFormatter`, `NotificationCenter`, `Timer`, `UIPasteboard`, `UIActivityViewController` / `NSUserActivity`, `OSLog` / `NSLog`, Keychain Services (`SecItem*`), CommonCrypto (SHA/HMAC/PBKDF2), `URLSession` (`URLProtocol`, data/stream tasks, `NSURLSessionWebSocketTask`), `ASWebAuthenticationSession`, local `UNUserNotificationCenter`. |
-| **iOS 26 Liquid Glass, Physics & Simulator Host** | `web/ios-draw.ts`, `ios-gestures.ts`, `ios-scroll.ts`, `ios-menu.ts`, `ios-modal.ts`, `system.ts`, `style.css` | **Supported** | iOS 26 Liquid Glass chrome (floating pill TabBar, menus with leading icons & 28pt radius, SpringBoard/Dock/App Switcher, software keyboard, Face ID / Touch ID overlay), `UIScrollView` momentum deceleration & rubber-band overscroll, interactive left-edge swipe-back, velocity-driven sheet detents, Reduce Motion, Dynamic Type presets, Shake gesture, Quick Push Tester, 74+ iOS profiles (`iPhone 18 Pro`, `iPhone Duo` Cover/Open, `iPad Pro 13″ M5`, `iPad Air 13″`). |
-| **CoreAnimation (QuartzCore) & CADisplayLink** | `runtime/ios/animation.mjs` | **Wave 3** | `CABasicAnimation`, `CAKeyframeAnimation`, `CASpringAnimation`, `CAAnimationGroup`, `CATransition`, `CAMediaTimingFunction`, `CATransform3D`, `CALayer` animation keys & presentation interpolation, `CADisplayLink` frame loop. |
-| **AVFoundation & CoreHaptics** | `runtime/ios/audio.mjs`, `web/ios-audio.ts` | **Wave 3** | `AVAudioSession`, `AVAudioPlayer`, `AVAudioEngine`, `AVAudioNode` / `AVAudioPlayerNode` / `AVAudioMixerNode` / `AVAudioPCMBuffer` / `AVAudioFormat` / `AVAudioFile`, `AVSpeechSynthesizer` / `AVSpeechUtterance` / `AVSpeechSynthesisVoice`, `CHHapticEngine` / `CHHapticPattern` / `CHHapticEvent` bridged to Web Audio & browser feedback. |
-| **CoreLocation** | `runtime/ios/location.mjs` | **Wave 3** | `CLLocationManager`, `CLLocation`, `CLGeocoder`, `CLPlacemark`, `CLHeading`, `CLRegion` / `CLCircularRegion`, `MKPlacemark`, simulated presets (Cupertino, etc.) and authorization states. |
-| **StoreKit, LocalAuthentication, CoreMotion & GameKit** | `runtime/ios/storekit.mjs` | **Wave 3** | `SKPaymentQueue`, `SKProductsRequest`, `SKProduct`, `SKPaymentTransaction`, `SKStoreReviewController`, `LAContext` (Face ID / Touch ID / Optic ID simulation), `CMMotionManager` (`CMAccelerometerData`, `CMGyroData`, `CMDeviceMotion`, `CMAttitude`, `CMMagnetometerData`), `GameKit` error/auth scaffolding. |
-| **WebKit & SafariServices** | `runtime/ios/webview.mjs`, `web/ios-webview.ts` | **Wave 3** | `WKWebView`, `WKWebViewConfiguration`, `WKPreferences`, `WKUserContentController`, `WKUserScript`, `WKScriptMessage`, `WKNavigationDelegate` policy decisions, `WKBackForwardList`, `SFSafariViewController`. |
-| **UniformTypeIdentifiers & PhotosUI** | `runtime/ios/uttype.mjs`, `photosui.mjs` | **Wave 4** | 75-type `UTType` conformance DAG, extension/MIME lookups, `PhotosPicker` / `PhotosPickerItem` / `PHPickerViewController` wired to browser picker. |
-| **CryptoKit & Network.framework** | `runtime/ios/cryptokit.mjs`, `network.mjs` | **Wave 4** | Pure-JS browser-safe AES-GCM, ChaChaPoly, HKDF, Curve25519 (X25519/Ed25519), SHA-256/384/512, HMAC, plus `NWPathMonitor`, `NWBrowser`, `NWListener`, `NWConnection`. |
-| **iOS 26 Liquid Glass & Modern Fallbacks** | `runtime/ios/swiftui.mjs`, `oil/iosdraw/glass.oil`, `oil/views/*` | **Wave 4** | `.glassEffect(_:in:)`, `GlassEffectContainer`, `.glassEffectID`, `.buttonStyle(.glass/.glassProminent)`, tinted/clear Liquid Glass, plus `FoundationModels`, `Speech`, `AppIntents`, `EventKit`, `QuickLook`. |
-| **Browser-Safe SQLite3 & Foundation URL/File I/O** | `runtime/ios/sqlite3.mjs`, `runtime/ios/foundation.mjs`, `oil/foundation/*` | **Wave 5** | Zero-`node:*` pure-JS `libsqlite3.dylib` C-API engine (DDL, DML, JOINs, `GROUP BY`, `ORDER BY`, `LIKE`, transactions, aggregates) plus complete `Foundation.URL`, `NSRegularExpression`, `CharacterSet`, `Date.FormatStyle`, `NSUndoManager`, and `@frozen SwiftUI.State<T>` + 2/3-column `NavigationSplitView`. |
-
----
-
-## 3. Audit of Real GitHub iOS Apps & Games
-
-A read-only audit of `nearbycoder`'s GitHub repositories identified **11 native Swift iOS apps** (360+ scanned `.swift` source files) plus multiple cross-platform **Unity-for-iOS games** (`big-tangle`, `moonwick`, `midnight-scratch`, `silt-and-steel`, `ebbfall`, etc.).
-
-### Per-App Inventory & Framework Profile
-
-| Repository | Visibility | Min iOS | Swift Files | Core Apple Frameworks Imported | Info.plist / Capabilities | Web Sim Readiness |
-| --- | --- | :---: | ---: | --- | --- | --- |
-| **`shattter`** | Public | 26.0 | 20 | `UIKit`, `Foundation`, `CoreGraphics`, `SwiftUI`, `AVFoundation`, `CoreHaptics`, `CoreMotion` | `UIApplicationSceneManifest` | **Ready with Wave 3** — 100% of imported iOS frameworks are covered by Core + Wave 3 (`audio.mjs` + `storekit.mjs` CoreMotion). |
-| **`LiliPad-Reading`** | Private | 18.0 | 25 | `SwiftUI`, `Foundation`, `AVFoundation`, `Observation`, `UIKit`, `Speech`, `PhotosUI` | Audio/Speech | **Near-ready** — needs `Speech` recognizer stub/Web Speech bridge & `PhotosUI`. |
-| **`LiliPad-Math`** | Private | 18.0 | 23 | `SwiftUI`, `Foundation`, `Observation`, `AVFoundation`, `UIKit`, `Speech`, `PhotosUI` | Audio/Speech | **Near-ready** — same two gaps (`Speech`, `PhotosUI`) as `LiliPad-Reading`. |
-| **`dabble`** | Public | 18.0 | 69 | `SwiftUI`, `Foundation`, `Observation`, `CryptoKit`, `Network`, `UniformTypeIdentifiers`, `AppIntents`, `UserNotifications`, `UIKit` | Local Network | **Near-ready (offline UI)** — needs `UniformTypeIdentifiers`, `CryptoKit`, `Network` (Bonjour/P2P), `AppIntents`. |
-| **`slip`** | Public | 17.0 | 36 | `SwiftUI`, `Foundation`, `UIKit`, `Observation`, `UniformTypeIdentifiers`, `QuickLook`, `QuickLookThumbnailing`, `PhotosUI`, `UserNotifications`, `Network`, SwiftNIO/Crypto | Local Network | **Partial** — needs `UniformTypeIdentifiers`, `Network`, `PhotosUI`, `QuickLook`, POSIX sockets for SwiftNIO. |
-| **`axolotl`** | Public | 17.0 | 36 | `Foundation`, `SwiftUI`, `UIKit`, `UniformTypeIdentifiers`, `AppIntents`, `CryptoKit`, `LocalAuthentication`, `Security`, `CommonCrypto`, `ImageIO`, `CoreGraphics`, `Observation`, `PhotosUI`, `QuickLook`, `CoreImage`, `PencilKit`, `Vision`, `VisionKit`, `Network`, `SQLite3` | Camera, Face ID, Local Network | **Partial** — core editor/auth/crypto covered (`LocalAuthentication`, `Security`, `CommonCrypto`), needs `SQLite3`, `CryptoKit`, `UniformTypeIdentifiers`, `PencilKit`/`Vision`/`CoreImage` stubs. |
-| **`couch-potato`** | Public | 26.0 | 39 | `SwiftUI`, `Foundation`, `SwiftData`, `Observation`, `AppIntents`, `CoreSpotlight`, `FoundationModels`, `UIKit`, `UniformTypeIdentifiers`, `ImageIO`, `UserNotifications`, `EventKit`, `CloudKit`, `CoreData`, `Security` | Calendars, Background Modes, URL Schemes | **Partial** — Wave-3 SwiftData/CoreData unblocks data layer; needs `UniformTypeIdentifiers`, `EventKit`, `CloudKit`, `AppIntents`, `CoreSpotlight`, `FoundationModels` fallback. |
-| **`thumb-potato`** | Public | 26.0 | 33 | `SwiftUI`, `SwiftData`, `Foundation`, `Observation`, `UIKit`, `UniformTypeIdentifiers`, `ImageIO`, `UserNotifications`, `EventKit`, `CloudKit`, `CoreData`, `Security` | Calendars, Background Modes, URL Schemes | **Partial** — shares the exact same framework stack as `couch-potato`. |
-| **`ColorMagic`** | Private | 26.0 | 27 | `CoreGraphics`, `SwiftUI`, `UIKit`, `Foundation`, `SwiftData`, `Observation`, `UniformTypeIdentifiers`, `ImageIO`, `CoreTransferable`, `FoundationModels`, `AVFoundation`, `Speech` | — | **Partial** — CoreGraphics + Wave-3 SwiftData/AVFoundation cover drawing/state; needs `UniformTypeIdentifiers`, `CoreTransferable`, `Speech`, `FoundationModels`. |
-| **`jarvis`** | Public | 26.0 | 91 | `Foundation`, `SwiftData`, `SwiftUI`, `UIKit`, `Observation`, `AVFoundation`, `Accelerate`, `OSLog`, `WebKit`, `UniformTypeIdentifiers`, `CryptoKit`, `AuthenticationServices`, `SafariServices`, `Security`, `Network`, `UserNotifications`, `BackgroundTasks`, `ExecuTorch`, `WhisperKit` | Microphone, Background Modes | **Partial** — Wave-3 `SwiftData` + `WebKit` + `SafariServices` + `AVFoundation` cover UI/data/web; needs `CryptoKit`, `UniformTypeIdentifiers`, `Accelerate`, `BackgroundTasks`, `Network`, on-device ML stubs. |
-| **`music-starr`** | Private | 27.0 | 53 | `Foundation`, `SwiftUI`, `QuartzCore`, `Observation`, `AVFoundation`, `simd`, `UIKit`, `UniformTypeIdentifiers`, `Accelerate`, `MusicUnderstanding`, `CoreHaptics`, `CoreMotion`, `Metal`, `MetalKit`, `CoreGraphics`, `ImageIO` | Background Modes | **Blocked on Metal** — Wave-3 `QuartzCore`/`AVFoundation`/`CoreHaptics`/`CoreMotion` cover gameplay/audio; requires `Metal` / `MetalKit` GPU pipeline. |
-| **Unity iOS Games** (`big-tangle`, `moonwick`, etc.) | Public | — | — | Unity C# / IL2CPP + `UnityFramework` + `Metal` + `AVFoundation` + `GameController` | — | **Use WebGL build path** — Web Sim's dedicated Unity host (`web/unity.ts`) runs browser/WebGL exports directly rather than emulating `UnityFramework` + Metal ARM64 binaries. |
-
-### Aggregated Framework Coverage Across All 11 Native Swift iOS Apps
-
-| Apple Framework | Apps Importing (of 11) | Total Swift Files Importing | Web Sim Status |
-| --- | :---: | :---: | --- |
-| `Foundation` | **11 / 11** | 205 | **Supported** |
-| `SwiftUI` | **11 / 11** | 198 | **Supported** |
-| `UIKit` | **11 / 11** | 42 | **Supported** |
-| `Observation` | **10 / 11** | 46 | **Supported** |
-| `UniformTypeIdentifiers` | **8 / 11** | 20 | **Wave 4** (`runtime/ios/uttype.mjs`) |
-| `AVFoundation` | **6 / 11** | 24 | **Wave 3** (`runtime/ios/audio.mjs`) |
-| `UserNotifications` | **5 / 11** | 5 | **Supported** (immediate local + simulated inbox) |
-| `ImageIO` | **5 / 11** | 7 | **Supported** (`runtime/ios/image-codecs.mjs`) |
-| `SwiftData` | **4 / 11** | 64 | **Wave 3** (`runtime/ios/combine.mjs`) |
-| `CoreGraphics` | **4 / 11** | 16 | **Supported** (`runtime/ios/graphics.mjs`) |
-| `Security` | **4 / 11** | 4 | **Supported** (Keychain Services `SecItem*`) |
-| `Network` | **4 / 11** | 6 | **Wave 4** (`runtime/ios/network.mjs`) |
-| `PhotosUI` | **4 / 11** | 4 | **Wave 4** (`runtime/ios/photosui.mjs`) |
-| `CryptoKit` / `Crypto` | **4 / 11** | 12 | **Wave 4** (`runtime/ios/cryptokit.mjs`) |
-| `Speech` | **3 / 11** | 4 | **Wave 4** (`runtime/ios/swiftui.mjs` fallback) |
-| `AppIntents` | **3 / 11** | 7 | **Wave 4–5** (`runtime/ios/swiftui.mjs`) |
-| `CoreHaptics` | **2 / 11** | 2 | **Wave 3** (`runtime/ios/audio.mjs`) |
-| `CoreMotion` | **2 / 11** | 2 | **Wave 3** (`runtime/ios/storekit.mjs`) |
-| `CoreData` | **2 / 11** | 2 | **Wave 3** (`runtime/ios/combine.mjs`) |
-| `OSLog` / `os` | **2 / 11** | 6 | **Supported** (`runtime/ios/foundation.mjs`) |
-| `QuickLook` / `QuickLookThumbnailing` | **2 / 11** | 4 | **Wave 4–5** (`runtime/ios/swiftui.mjs` + `oil/iosdraw`) |
-| `EventKit` | **2 / 11** | 2 | **Wave 4** (`runtime/ios/swiftui.mjs`) |
-| `CloudKit` | **2 / 11** | 2 | **Not Yet Supported** *(Remaining gap)* |
-| `Accelerate` | **2 / 11** | 6 | **Not Yet Supported** *(Remaining gap)* |
-| `FoundationModels` | **2 / 11** | 3 | **Wave 4** (`runtime/ios/swiftui.mjs` graceful `.unavailable`) |
-| `QuartzCore` (`CALayer`/CA) | **1 / 11** | 8 | **Wave 3** (`runtime/ios/animation.mjs`) |
-| `WebKit` & `SafariServices` | **1 / 11** | 4 | **Wave 3** (`runtime/ios/webview.mjs`) |
-| `LocalAuthentication` | **1 / 11** | 1 | **Wave 3** (`runtime/ios/storekit.mjs`) |
-| `AuthenticationServices` | **1 / 11** | 2 | **Supported** (`runtime/ios/auth.mjs`) |
-| `CommonCrypto` | **1 / 11** | 1 | **Supported** (`runtime/ios/services.mjs`) |
-| `SQLite3` | **1 / 11** | 1 | **Wave 5** (`runtime/ios/sqlite3.mjs`) |
-| `BackgroundTasks` | **1 / 11** | 1 | **Not Yet Supported** *(Priority 2 gap)* |
-| `CoreSpotlight` | **1 / 11** | 2 | **Not Yet Supported** *(Priority 2 gap)* |
-| `CoreTransferable` | **1 / 11** | 1 | **Not Yet Supported** *(Priority 2 gap)* |
-| `Metal` / `MetalKit` | **1 / 11** | 2 | **Not Yet Supported** *(Priority 3 gap)* |
-| `Vision` / `VisionKit` / `PencilKit` / `CoreImage` | **1 / 11** | 4 | **Not Yet Supported** *(Priority 3 gap)* |
-
----
-
-## 4. Concrete Next Compatibility Gaps (Prioritized)
-
-### Priority 1 — Highest App Unblock Leverage
-1. **`UniformTypeIdentifiers` (`UTType`)** *(used by 8/11 apps)*: Lightweight value type (`identifier`, `preferredFilenameExtension`, `conforms(to:)`, standard constants `.plainText`, `.json`, `.png`, `.jpeg`, `.pdf`, `.markdown`, `.folder`, `.item`, `.data`). Very small surface area; implementing it prevents immediate missing-import failures across almost every modern SwiftUI app.
-2. **`CryptoKit` Swift wrappers** *(used by 4/11 apps)*: `SHA256`, `SHA384`, `SHA512`, `HMAC`, `SymmetricKey`, `AES.GCM`, `ChaChaPoly`, and `Curve25519`. Web Sim already has NIST-verified `CommonCrypto` + WebCrypto; exposing Swift `CryptoKit` mangled entry points unlocks encrypted sync (`axolotl`, `dabble`, `jarvis`, `slip`).
-3. **`Network.framework` (`NWPathMonitor`, `NWBrowser`, `NWListener`, `NWConnection`)** *(used by 4/11 apps)*: `NWPathMonitor` online/offline simulation (wired to simulator network controls) plus safe local/loopback stubs for Bonjour discovery prevent P2P sync apps (`dabble`, `axolotl`, `slip`) from stalling at boot.
-4. **`PhotosUI` (`PhotosPicker`, `PhotosPickerItem`, `PHPickerViewController`)** *(used by 4/11 apps)*: Wire to Web Sim's existing browser file picker pipeline so image-picking flows in `LiliPad-Reading`, `LiliPad-Math`, `axolotl`, and `slip` work interactively.
-5. **iOS 26 SwiftUI Liquid Glass Symbol Coverage**: Six of the user's repos target `iOS 26.0+` (and `music-starr` targets `27.0`). Ensuring `.glassEffect(_:in:)`, `GlassEffectContainer`, and iOS 26 `Tab` / `TabSection` mangled symbols map cleanly onto Web Sim's Liquid Glass renderer prevents boot-time unimplemented-import traps on iOS 26 IPAs.
-
-### Priority 2 — Broad Feature Completeness
-6. **`Speech` (`SFSpeechRecognizer`, `SFSpeechRecognitionRequest`)** *(3/11 apps)*: Simulated recognition callback / Web Speech API adapter to unblock `LiliPad-Reading`, `LiliPad-Math`, and `ColorMagic`.
-7. **`AppIntents` (`AppIntent`, `AppEntity`, `AppShortcutsProvider`)** *(3/11 apps)*: Safe no-op registration / invocation stubs so apps declaring Siri Shortcuts (`dabble`, `axolotl`, `couch-potato`) link and boot cleanly.
-8. **`EventKit` & `CloudKit`** *(2/11 apps)*: In-memory `EKEventStore` and local-container `CKContainer`/`CKDatabase` stubs for `couch-potato` and `thumb-potato`.
-9. **`SQLite3`, `Accelerate` (`vDSP`), `QuickLook`, `BackgroundTasks`, `CoreSpotlight`, `CoreTransferable`**: Standard C/ObjC shims (e.g., Wasm `sqlite3` for `libsqlite3.dylib`, JS `Float32Array`/`Float64Array` implementations for `vDSP_*`, safe registration stubs for `BGTaskScheduler` and `CSSearchableIndex`).
-
-### Priority 3 — Specialized GPU & On-Device ML
-10. **`Metal` / `MetalKit`** (`music-starr`, native Unity/Godot ARM64 IPAs): Requires a Metal-to-WebGPU/WebGL2 command-buffer translator and AIR/MSL shader transpilation.
-11. **On-Device ML & Vision (`FoundationModels`, `Vision`, `VisionKit`, `PencilKit`, `CoreImage`, `WhisperKit`, `ExecuTorch`)**: Return graceful availability flags (`SystemLanguageModel.default.availability == .unavailable(...)`) so apps fall back cleanly to offline/cloud modes instead of trapping on missing symbols.
-
-### JIT Coverage Milestone (Wave 4–5)
-- **100.000000% zero-bailout ARM64-to-Wasm JIT** across all 4 live unmodified IPAs: **Cosmos** (57.1M insns, 0 opcode bailouts, 0 cross-chunk fallbacks), **Tally** (10.7K insns, 0 bailouts), **Dabble** (56.1K insns, 0 bailouts), and **Axolotl** (884.2K insns, 0 bailouts).
+| Framework | Apps | Swift files | Current scope |
+| --- | ---: | ---: | --- |
+| `Foundation` | 11 | 205 | Selected Foundation symbols and classes |
+| `SwiftUI` | 11 | 198 | Body evaluation, layout and controls |
+| `UIKit` | 11 | 42 | Programmatic views and controllers |
+| `Observation` | 10 | 46 | Tracked reads and invalidation |
+| `UniformTypeIdentifiers` | 8 | 20 | Type lookup, conformance and tag resolution |
+| `AVFoundation` | 6 | 24 | Selected playback and audio engine calls |
+| `UserNotifications` | 5 | 5 | Simulated inbox and immediate local notifications |
+| `ImageIO` | 5 | 7 | Supported image decoders |
+| `SwiftData` | 4 | 64 | Local models and durable saves |
+| `CoreGraphics` | 4 | 16 | Paths, bitmap contexts and drawing |
+| `Security` | 4 | 4 | Simulated keychain operations |
+| `Network` | 4 | 6 | Simulated paths, peer discovery and local connections |
+| `PhotosUI` | 4 | 4 | Picker filters and item providers |
+| `CryptoKit` / `Crypto` | 4 | 12 | Selected CryptoKit primitives |
+| `Speech` | 3 | 4 | Simulated authorization and an unavailable recognizer |
+| `AppIntents` | 3 | 7 | Metadata, registration and local callbacks |
+| `CoreHaptics` | 2 | 2 | Optional browser feedback |
+| `CoreMotion` | 2 | 2 | Synthetic sensor samples |
+| `CoreData` | 2 | 2 | Local contexts, fetches and store descriptions |
+| `OSLog` / `os` | 2 | 6 | Guest logging |
+| `QuickLook` / `QuickLookThumbnailing` | 2 | 4 | Current preview item and dismissal |
+| `EventKit` | 2 | 2 | Per-guest calendars and events |
+| `CloudKit` | 2 | 2 | Cloud sync unavailable |
+| `Accelerate` | 2 | 6 | No general vector or DSP implementation |
+| `FoundationModels` | 2 | 3 | Model reports unavailable |
+| `QuartzCore` (`CALayer`/CA) | 1 | 8 | Layer animation and display links |
+| `WebKit` & `SafariServices` | 1 | 4 | Navigation delegates and iframe state |
+| `LocalAuthentication` | 1 | 1 | Simulated authentication prompts |
+| `AuthenticationServices` | 1 | 2 | Browser sign-in with confirmation |
+| `CommonCrypto` | 1 | 1 | Selected hash, HMAC and key derivation functions |
+| `SQLite3` | 1 | 1 | SQL subset and typed records |
+| `BackgroundTasks` | 1 | 1 | No system background scheduler |
+| `CoreSpotlight` | 1 | 2 | No system search index |
+| `CoreTransferable` | 1 | 1 | Selected picker transfers only |
+| `Metal` / `MetalKit` | 1 | 2 | No native Metal pipeline |
+| `Vision` / `VisionKit` / `PencilKit` / `CoreImage` | 1 | 4 | VisionKit support probes return false. No full scanning or drawing stack. |

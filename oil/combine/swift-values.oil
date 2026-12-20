@@ -1,0 +1,137 @@
+// A Materialized value points into guest memory. Its size is the number of
+// bytes in a packed tuple, which can be smaller than its allocation.
+record Materialized(ptr:u64, length:u64);
+
+extern fn metadata_size(g:u64, meta:u64) -> u64 needs {native};
+extern fn try_read(g:u64, ptr:u64, count:u64) -> u64 needs {native};
+extern fn allocate(g:u64, count:u64) -> u64 needs {native};
+extern fn write_bytes(g:u64, ptr:u64, bytes_ref:u64) -> unit needs {native};
+extern fn write_word(g:u64, ptr:u64, value:u64) -> unit needs {native};
+extern fn write_double(g:u64, ptr:u64, value:u64) -> unit needs {native};
+extern fn is_bigint(v:u64) -> bool needs {native};
+extern fn integral(v:u64) -> bool needs {native};
+extern fn invoke_swift(g:u64, cb:u64, arg:u64, second:u64, result:u64) -> u64 needs {native};
+extern fn tuple_member(g:u64, value:u64) -> u64 needs {native};
+
+private fn swift_size(g:u64, meta:u64) -> u64 needs {native} {
+    let n = if truth(meta) { metadata_size(g,meta) } else { 0 };
+    if n > 0 && n <= 65536 { n } else { 8 }
+}
+private fn at_least_word(n:u64) -> u64 { if n < 8 { 8 } else { n } }
+private fn wrapped_bytes(raw:u64, meta:u64) -> u64 needs {native} {
+    let result = object();
+    put_bool(result,"__combineSwiftValue",true);
+    put(result,"bytes",copy_list(raw));
+    put(result,"meta",or_zero(meta));
+    result
+}
+fn swift_arg(g:u64, ptr:u64, meta:u64) -> u64 needs {native} {
+    if !truth(ptr) { 0 } else {
+        let raw = try_read(g,ptr,swift_size(g,meta));
+        if raw == 0 { ptr } else { wrapped_bytes(raw,meta) }
+    }
+}
+
+private fn scalar_buffer(g:u64, value:u64) -> Materialized needs {native} {
+    if flag(value,"__combineSwiftValue") && is_bytes(prop(value,"bytes")) {
+        let raw = prop(value,"bytes");
+        let n = size(raw);
+        let buf = allocate(g,at_least_word(n));
+        write_bytes(g,buf,raw);
+        Materialized(buf,n)
+    } else {
+        let buf = allocate(g,16);
+        if integral(value) || is_bigint(value) {
+            write_word(g,buf,value);
+            Materialized(buf,8)
+        } else {
+        if is_number(value) {
+            write_double(g,buf,value);
+            Materialized(buf,8)
+        } else {
+        if is_boolean(value) {
+            let stored = invoke2(g,if method(g,"put8") { "put8" } else { "put" },buf,integer(bit(truth(value))));
+            Materialized(buf,1)
+        } else {
+        if is_string(value) && method(g,"pair") {
+            let words = invoke1(g,"pair",value);
+            let stored = invoke3(g,"put",buf,item(words,0),item(words,1));
+            Materialized(buf,16)
+        } else {
+            let stored = invoke2(g,"put",buf,integer(0));
+            Materialized(buf,8)
+        }}}}
+    }
+}
+
+// Tuples from zip and combineLatest are packed in source order without
+// alignment gaps. Nested tuples can re-enter with their own local buffers.
+private fn tuple_buffer(g:u64, values:u64) -> Materialized needs {native} {
+    let parts = array();
+    let saved = mark();
+    let total = fold i in range(size(values)) with n = 0 {
+        reset(saved);
+        let v = item(values,i);
+        let part = if is_array(v) {
+            let nested = tuple_member(g,v);
+            Materialized(prop(nested,"ptr"),number(nested,"length"))
+        } else { scalar_buffer(g,v) };
+        append(parts,part.ptr);
+        append(parts,integer(part.length));
+        sat_add(n,part.length)
+    };
+    reset(saved);
+    let out = allocate(g,at_least_word(total));
+    let inner = mark();
+    let copied = fold i in range(size(values)) with offset = 0 {
+        reset(inner);
+        let at = wrap_mul(i,2);
+        let ptr = item(parts,at);
+        let n = item(parts,sat_add(at,1));
+        let raw = invoke2(g,"read",ptr,n);
+        write_bytes(g,add(out,integer(offset)),raw);
+        sat_add(offset,size(raw))
+    };
+    reset(inner);
+    Materialized(out,total)
+}
+export fn nested_tuple(g:u32, values:u32) -> u64 needs {native} {
+    let part = tuple_buffer(g,values);
+    let result = object();
+    put(result,"ptr",part.ptr);
+    put_number(result,"length",part.length);
+    result
+}
+private fn materialize(g:u64, value:u64) -> Materialized needs {native} {
+    if is_array(value) { tuple_buffer(g,value) } else { scalar_buffer(g,value) }
+}
+fn swift_result(g:u64, ptr:u64, value:u64) -> unit needs {native} {
+    if truth(ptr) {
+        let out = materialize(g,value);
+        if method(g,"read") && method(g,"write") {
+            write_bytes(g,ptr,invoke2(g,"read",out.ptr,integer(out.length)))
+        }
+    }
+}
+fn swift_cancel(g:u64, cb:u64) -> unit needs {native} {
+    let called = invoke_swift(g,cb,0,0,0);
+}
+fn swift_value(g:u64, cb:u64, value:u64) -> unit needs {native} {
+    let arg = materialize(g,value);
+    let called = invoke_swift(g,cb,arg.ptr,0,0);
+}
+fn swift_complete(g:u64, cb:u64, err:u64, failure:bool) -> unit needs {native} {
+    let called = invoke_swift(g,cb,err,integer(bit(failure)),0);
+}
+fn swift_transform(g:u64, cb:u64, a:u64, b:u64, binary:bool, test:bool, optional:bool) -> u64 needs {native} {
+    let arg = materialize(g,a);
+    let second = if binary { let part = materialize(g,b); part.ptr } else { 0 };
+    if test { boolean_ref(low_bit(invoke_swift(g,cb,arg.ptr,second,0))) } else {
+        let meta = prop(cb,"outMeta");
+        let n = swift_size(g,meta);
+        let out = allocate(g,if optional { sat_add(n,8) } else { at_least_word(n) });
+        let called = invoke_swift(g,cb,arg.ptr,second,out);
+        if optional && low_bit(invoke1(g,"byte",add(out,integer(n)))) { null_ref() }
+        else { wrapped_bytes(invoke2(g,"read",out,integer(n)),meta) }
+    }
+}

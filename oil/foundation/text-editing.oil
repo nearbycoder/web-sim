@@ -1,0 +1,162 @@
+// UITextView receives snapshots from the browser. Work out the contiguous
+// UTF-16 replacement before asking the guest delegate for permission. Keep
+// unchanged attributed runs on either side of the edit.
+record TextRange(start:u64,removed:u64,inserted:u64);
+record MatchBounds(lo:u64,hi:u64);
+extern fn selector_literal(name:bytes) -> u64 needs {native};
+extern fn call_method(pc:u64,target:u64,selector:u64,count:u64,a:u64,b:u64,c:u64,d:u64,delta:i64) -> u64 needs {native};
+
+private fn text_edge(a:u64,b:u64,limit:u64,end:bool) -> u64 needs {native} {
+    let n=ref_length(a);
+    let m=ref_length(b);
+    let bounds=fold i in range(21) with range=MatchBounds(0,limit) {
+        if range.lo==range.hi { range } else {
+            let mid=sat_add(sat_add(range.lo,range.hi),1)/2;
+            let x=if end { substring(a,sat_sub(n,mid),n) } else { substring(a,0,mid) };
+            let y=if end { substring(b,sat_sub(m,mid),m) } else { substring(b,0,mid) };
+            if same_ref(x,y) { MatchBounds(mid,range.hi) } else { MatchBounds(range.lo,sat_sub(mid,1)) }
+        }
+    };
+    let edge=if end { sat_sub(n,bounds.lo) } else { bounds.lo };
+    if edge>0 && edge<n && (code_unit(a,edge)&64512)==56320 && (code_unit(a,sat_sub(edge,1))&64512)==55296 {
+        sat_sub(bounds.lo,1)
+    } else { bounds.lo }
+}
+private fn edit_range(old:u64,next:u64) -> TextRange needs {native} {
+    let n=ref_length(old);
+    let m=ref_length(next);
+    if larger(n,m)>1048576 { fail("UITextView content exceeds the input limit") };
+    let common=smaller(n,m);
+    let start=text_edge(old,next,common,false);
+    let end=text_edge(old,next,sat_sub(common,start),true);
+    let unchanged=sat_add(start,end);
+    TextRange(start,sat_sub(n,unchanged),sat_sub(m,unchanged))
+}
+
+private fn view_event(view:u64,selector:bytes) -> bool needs {native} {
+    let delegate=number(record_of(view),"delegate");
+    let method=instance_method(delegate,selector);
+    method.imp==0 || (call_guest(method.imp,delegate,method.sel,1,view,0,0,0)&1)!=0
+}
+export fn end_text_editing(view:u64) -> unit needs {native} {
+    let state=runtime_state();
+    if view!=0 && view==number(state,"firstResponder") {
+        set_number(state,"firstResponder",0);
+        let ignored=view_event(view,"textViewDidEndEditing:");
+    }
+}
+// A normal responder change can be vetoed. SwiftUI's removal of the view
+// still ends editing so an unmounted editor cannot retain keyboard focus.
+fn resign_text_view(view:u64) -> bool needs {native} {
+    if view!=number(runtime_state(),"firstResponder") { true } else {
+        if !view_event(view,"textViewShouldEndEditing:") { false }
+        else {
+            set_bool(record_of(view),"resignedFirstResponder",true);
+            end_text_editing(view);
+            true
+        }
+    }
+}
+export fn focus_text_view(view:u64) -> bool needs {native} {
+    let state=runtime_state();
+    let old=number(state,"firstResponder");
+    if old==view { true } else {
+        if !view_event(view,"textViewShouldBeginEditing:") || (old!=0 && !resign_text_view(old)) { false } else {
+            set_number(state,"firstResponder",view);
+            set_bool(record_of(view),"resignedFirstResponder",false);
+            let ignored=view_event(view,"textViewDidBeginEditing:");
+            true
+        }
+    }
+}
+fn storage_event(storage:u64,selector:bytes,change:TextRange) -> unit needs {native} {
+    let delegate=number(record_of(storage),"delegate");
+    let handler=instance_method(delegate,selector);
+    if handler.imp!=0 {
+        save(WORDS,wrap_sub(change.inserted,change.removed));
+        let mask=number(record_of(storage),"editedMask");
+        let ignored=call_method(handler.imp,delegate,handler.sel,5,storage,if mask==0 { 2 } else { mask },change.start,change.inserted,cell_i64(WORDS));
+    }
+}
+private fn accept_replacement(view:u64,p:u64,change:TextRange) -> bool needs {native} {
+    let delegate=number(record_of(view),"delegate");
+    let handler=instance_method(delegate,"textView:shouldChangeTextInRange:replacementText:");
+    handler.imp==0 || (call_guest(handler.imp,delegate,handler.sel,4,view,change.start,change.removed,p)&1)!=0
+}
+// UITextInput and user edits share the same storage, replacement and
+// invalidation. Programmatic replacement must not recursively re-enter
+// shouldChangeTextInRange: when invoked from inside that delegate.
+fn replace_text(view:u64,p:u64,change:TextRange) -> unit needs {native} {
+    let record=record_of(view);
+    let storage=number(record,"textStorage");
+    let replace=selector_literal("replaceCharactersInRange:withString:");
+    let ignored=call_guest(address_of("_objc_msgSend"),storage,replace,3,change.start,change.removed,p,0);
+    set_ref(record,"text",get_ref(value_of(storage),"text"));
+    set_number(record,"selection",sat_add(change.start,change.inserted));
+    set_number(record,"selectionLength",0);
+    if !text_matches(get_ref(record_of(storage),"base"),"NSTextStorage") {
+        storage_event(storage,"textStorage:willProcessEditing:range:changeInLength:",change);
+        storage_event(storage,"textStorage:didProcessEditing:range:changeInLength:",change)
+    }
+}
+export fn edit_text_view(view:u64,input:u64) -> bool needs {native} {
+    let record=record_of(view);
+    let next=get_ref(input,"text");
+    if !is_string(next) || record==0 || truth(record,"readOnly") || truth(record,"disabled") ||
+        truth(record,"hidden") || truth(record,"ignoresTouches") || !focus_text_view(view) { false }
+    else {
+        if !present(record,"textStorage") { setup_text_view(view,record,0) };
+        let storage=number(record,"textStorage");
+        let old=get_ref(value_of(storage),"text");
+        if same_ref(old,next) { false } else {
+            let change=edit_range(old,next);
+            let caret=sat_add(change.start,change.inserted);
+            let p=make_object("NSString",substring(next,change.start,caret));
+            if !accept_replacement(view,p,change) { false } else {
+                replace_text(view,p,change);
+                let changed=view_event(view,"textViewDidChange:");
+                let selection=view_event(view,"textViewDidChangeSelection:");
+                true
+            }
+        }
+    }
+}
+
+// Query the ordinary attributed-string implementation for its effective
+// range and object boxing. A block may change attributes or set *stop.
+fn enumerate_attributes(obj:u64,s:bytes) -> bool needs {native} {
+    let single=equal(s,"enumerateAttribute:inRange:options:usingBlock:");
+    if !single && !equal(s,"enumerateAttributesInRange:options:usingBlock:") { false } else {
+        let slot=if single { 3 } else { 2 };
+        let start=reg(slot);
+        let length=reg(sat_add(slot,1));
+        let end=sat_add(start,length);
+        let reverse=(reg(sat_add(slot,2))&2)!=0;
+        let block=reg(sat_add(slot,3));
+        let key=if single { reg(2) } else { 0 };
+        let total=ref_length(get_ref(value_of(obj),"text"));
+        if end>total || block==0 { fail("Invalid attributed text enumeration") };
+        let pc=at(block,16);
+        let send=address_of("_objc_msgSend");
+        let attr=selector_literal(if single { "attribute:atIndex:effectiveRange:" } else { "attributesAtIndex:effectiveRange:" });
+        let range=reserve(32);
+        let stop=sat_add(range,16);
+        let cursor=sat_add(range,24);
+        put_byte(stop,0);
+        put_word(cursor,if reverse { end } else { start });
+        for i in range(length) {
+            let current=load_word(cursor);
+            if load_byte(stop)!=0 || (if reverse { current<=start } else { current>=end }) { break };
+            if i>=65536 { fail("Too many attributed text runs") };
+            let index=if reverse { sat_sub(current,1) } else { current };
+            let value=if single { call_guest(send,obj,attr,3,key,index,range,0) }
+                else { call_guest(send,obj,attr,2,index,range,0,0) };
+            let lo=if reverse { larger(start,load_word(range)) } else { current };
+            let hi=if reverse { current } else { smaller(end,sat_add(load_word(range),at(range,8))) };
+            if hi<=lo { fail("Invalid attributed text range") };
+            put_word(cursor,if reverse { lo } else { hi });
+            let ignored=call_guest(pc,block,value,3,lo,sat_sub(hi,lo),stop,0);
+        };
+        true
+    }
+}

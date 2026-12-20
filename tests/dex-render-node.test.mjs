@@ -111,6 +111,40 @@ class Nested extends Screen {
     }
 }
 
+@SuppressWarnings("deprecation")
+class RepeatedTransforms extends Screen {
+    void prepare() {
+        child.setPosition(3,4,23,24);
+        RecordingCanvas leaf = child.beginRecording();
+        leaf.translate(4,5);
+        leaf.translate(0,0);
+        leaf.drawText("child",1,8,pen);
+        child.endRecording();
+        Matrix m = new Matrix();
+        m.setTranslate(2,3);
+        RecordingCanvas p = root.beginRecording();
+        // End the first chunk with a child, then span a Canvas batch flush.
+        for (int i=0;i<7;i++) p.setMatrix(m);
+        p.drawRenderNode(child);
+        for (int i=0;i<2403;i++) p.setMatrix(m);
+        m.setScale(2,1); p.setMatrix(m);
+        m.setScale(2,3); p.setMatrix(m);
+        m.postTranslate(6,7); p.setMatrix(m);
+        p.drawText("tail",1,17,pen);
+        root.endRecording();
+    }
+    void paint(Canvas c) {
+        root.setTranslationX(frame*10);
+        c.drawRenderNode(root);
+    }
+}
+
+class RepeatedLimit extends RepeatedTransforms {
+    void paint(Canvas c) {
+        for (int i=0;i<14;i++) c.drawRenderNode(root);
+    }
+}
+
 class NewChild extends Screen {
     void prepare() {
         RecordingCanvas p = root.beginRecording();
@@ -310,6 +344,27 @@ test('nested display lists compose live transforms, clips and alpha while preser
   assert.deepEqual(geometry(frame,5,4),[[0,0,120,100],[0,0,20,20],[1,2,15,17]])
   assert.ok(frame.some(c=>c.code===24),'rounded outline was not applied')
   assert.deepEqual(frame.filter(c=>c.code===12).map(c=>c.w[8]),[0xff214b5a,0xff214b5a,0xffabc123,0xffabc123])
+})
+
+test('repeated transforms rebase across child lists, Canvas batch flushes and later draws',sdkTest,t=>{
+  const {draw}=open(t,'RepeatedTransforms')
+  for (const dx of [0,10]) {
+    const frame=draw()
+    assert.deepEqual(labels(frame),['child','tail'])
+    const transforms=geometry(frame,4,6)
+    const shifted=(x,y)=>[1,0,0,1,dx+x,y]
+    assert.deepEqual(transforms.slice(0,11),[
+      shifted(0,0),...Array(7).fill(shifted(2,3)),shifted(5,7),shifted(9,12),shifted(9,12),
+    ])
+    assert.equal(transforms.length,11+2403+3)
+    for (const m of transforms.slice(11,-3)) assert.deepEqual(m,shifted(2,3))
+    assert.deepEqual(transforms.slice(-3),[[2,0,0,1,dx,0],[2,0,0,3,dx,0],[2,0,0,3,dx+6,7]])
+  }
+})
+
+test('repeated display-list transforms still count toward the Canvas command limit',sdkTest,t=>{
+  const {draw}=open(t,'RepeatedLimit')
+  assert.throws(draw,/Android Canvas command limit exceeded/)
 })
 
 test('an unchanged parent observes child publication, live translation, re-recording and discard',sdkTest,t=>{

@@ -175,16 +175,28 @@ class Removed extends Probe {
         return fileList().length==0 && getSharedPreferences("test",MODE_PRIVATE).getInt("previous",-1)==4?"ok":"removed";
     }
 }
-class Limit extends Probe {
+class Limit extends Activity {
+    // Filling the volume is an interactive-size transfer. Run it after
+    // startup under the ordinary initial window attachment budget.
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        setContentView(new TextView(this) {
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                try { setText(Limit.this.run(getFilesDir())); }
+                catch(IOException e) { setText("unexpected I/O failure"); }
+            }
+        });
+    }
     String run(File files) throws IOException {
         File full=new File(files,"max");
         byte[] block=new byte[32768];
         block[32767]=-1;
         FileOutputStream out=new FileOutputStream(full);
-        for(int i=0;i<8;i++) out.write(block);
+        for(int i=0;i<256;i++) out.write(block);
         try { out.write(1); return "over"; } catch(IOException expected){}
         out.close();
-        if(full.length()!=262144L) return "limit";
+        if(full.length()!=8388608L) return "limit";
         FileOutputStream other=openFileOutput("other",MODE_PRIVATE);
         try { other.write(7); return "total"; } catch(IOException expected){}
         if(!full.delete()) return "release";
@@ -234,7 +246,7 @@ class Stats extends Probe {
     String run(File files) throws IOException {
         android.os.StatFs stat=new android.os.StatFs(files.getPath());
         long cap=files.getTotalSpace(), block=stat.getBlockSizeLong();
-        if(block!=4096L || stat.getBlockSize()!=block || cap!=262144L || stat.getTotalBytes()!=cap ||
+        if(block!=4096L || stat.getBlockSize()!=block || cap!=8388608L || stat.getTotalBytes()!=cap ||
            stat.getBlockCountLong()*block!=cap || stat.getBlockCount()!=stat.getBlockCountLong() ||
            stat.getFreeBlocks()!=stat.getFreeBlocksLong() || stat.getFreeBytes()!=files.getFreeSpace() ||
            stat.getAvailableBlocks()!=stat.getAvailableBlocksLong() || stat.getAvailableBytes()!=files.getUsableSpace()) return "initial";
@@ -252,7 +264,8 @@ class Stats extends Probe {
         try { stat.restat(file.getPath()); return "no failure"; } catch(IllegalArgumentException expected){}
         if(stat.getAvailableBytes()!=cap-block*2) return "changed";
         stat.restat(getCacheDir().getPath()+"///");
-        if(stat.getFreeBytes()!=cap || files.getFreeSpace()!=cap) return "release";
+        if(stat.getFreeBytes()!=getCacheDir().getTotalSpace() || stat.getTotalBytes()<=cap ||
+           files.getFreeSpace()!=cap) return "release";
         return "ok";
     }
 }
@@ -264,6 +277,15 @@ class EntryLimit extends Probe {
         try { extra.createNewFile(); return "create"; } catch(IOException expected){}
         if(!new File(files,"f0").delete() || !extra.createNewFile()) return "release";
         return "ok";
+    }
+}
+class LegacyCache extends Probe {
+    String run(File files) throws IOException {
+        File cache=getCacheDir();
+        if(!cache.isDirectory() || !cache.canWrite() || cache.list().length!=0) return "cache";
+        if(new File(files,"ordinary").length()!=8 || new File(getDataDir(),"other").length()!=16) return "files";
+        if(files.getFreeSpace()!=8388608L-4096L) return "quota";
+        return getSharedPreferences("test",MODE_PRIVATE).edit().putInt("n",1).commit()?"ok":"commit";
     }
 }
 class Named extends Probe {
@@ -419,6 +441,21 @@ test('The entry limit permits reuse only after a linked name is deleted',sdkTest
   assert.equal(launch(t,'EntryLimit',full),'ok')
   assert.equal(full.invalidated,false)
   const over=memory(fileRecord([...entries,[1,'extra']]))
+  assert.equal(launch(t,'Initial',over),'ok')
+  assert.equal(over.invalidated,true)
+})
+test('v2 migration drops only the old cache after validating every entry against the original quota',sdkTest,t=>{
+  const entries=[
+    [0,'files',15],[1,'ordinary',6,8],[0,'cache',9],[3,'old',15],
+    [4,'stale',6,262120],[3,'empty'],[0,'other',6,16],
+  ]
+  const valid=memory(fileRecord(entries))
+  assert.equal(launch(t,'LegacyCache',valid),'ok')
+  assert.equal(valid.invalidated,false)
+  assert.equal(valid.snapshot[0],2)
+  assert.ok(valid.snapshot.length<1024)
+  assert.equal(launch(t,'LegacyCache',valid),'ok')
+  const over=memory(fileRecord([...entries,[0,'overflow',6,1]]))
   assert.equal(launch(t,'Initial',over),'ok')
   assert.equal(over.invalidated,true)
 })

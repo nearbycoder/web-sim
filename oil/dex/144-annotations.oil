@@ -1,0 +1,245 @@
+// Runtime annotation offsets belong to their declaring DEX file. DEX
+// system annotations (including nesting information) and CLASS-retention
+// metadata are not visible through java.lang.reflect.AnnotatedElement.
+const JAVA_ANNOTATION:u64 = 701;
+const ANNOTATION_DATA:u64 = IDENTIFIER;
+
+fn annotation_api(m:u64) -> bool needs { native } {
+    api(m,"getAnnotations","()[Ljava/lang/annotation/Annotation;") ||
+    api(m,"getDeclaredAnnotations","()[Ljava/lang/annotation/Annotation;") ||
+    api(m,"getAnnotation","(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;") ||
+    api(m,"getDeclaredAnnotation","(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;") ||
+    api(m,"isAnnotationPresent","(Ljava/lang/Class;)Z")
+}
+private fn class_annotation_list(t:u64) -> u64 needs { native } {
+    let def=definition(t);
+    let directory=if def==0 { 0 } else { referenced_data(sat_add(def,20)) };
+    if directory==0 { 0 } else { data_at(directory,16,4); referenced_data(directory) }
+}
+
+private fn annotation_list(id:u64) -> u64 needs { native } {
+    let owner=method_type(id);
+    let def=definition(owner);
+    let directory=if def==0 { 0 } else { referenced_data(sat_add(def,20)) };
+    if directory==0 { 0 } else {
+        data_at(directory,16,4);
+        let fields=dword(sat_add(directory,4));
+        let methods=dword(sat_add(directory,8));
+        check(fields<=65536 && methods<=65536,"Invalid DEX annotation directory",directory);
+        data_at(directory,sat_add(16,wrap_mul(sat_add(fields,methods),8)),4);
+        let start=sat_add(sat_add(directory,16),wrap_mul(fields,8));
+        charge(methods);
+        fold i in range(methods) with found=0 {
+            let at=sat_add(start,wrap_mul(i,8));
+            let candidate=referenced_member(at,dword(at),true);
+            check(method_type(candidate)==owner,"Invalid DEX method annotation owner",candidate);
+            if candidate==id {
+                check(found==0,"Duplicate DEX method annotation set",id);
+                referenced_data(sat_add(at,4))
+            } else { found }
+        }
+    }
+}
+private fn annotation_at(list:u64,index:u64) -> u64 needs { native } {
+    let at=referenced_data(sat_add(sat_add(list,4),wrap_mul(index,4)));
+    data_at(at,3,1);
+    check(octet(at)<=2,"Invalid DEX annotation visibility",at);
+    at
+}
+private fn annotation_type(at:u64) -> u64 needs { native } {
+    begin_cursor(sat_add(at,1));
+    let t=referenced_type(at,uleb());
+    check(type_letter(t)==76 && (definition(t)==0 || (dword(sat_add(definition(t),4)) & 8192)!=0),
+        "Invalid DEX annotation type",t);
+    t
+}
+private fn annotation_count(list:u64) -> u64 needs { native } {
+    let n=if list==0 { 0 } else { data_at(list,4,4); dword(list) };
+    check(n<=65535,"Invalid DEX annotation count",n);
+    if list!=0 { data_at(list,sat_add(4,wrap_mul(n,4)),4) };
+    charge(n);
+    n
+}
+private fn annotation_object(t:u64,encoded:u64) -> u64 needs { native } {
+    let ref=new_object(JAVA_ANNOTATION,t);
+    set(ref,ANNOTATION_DATA,encoded);
+    ref
+}
+private fn inheritable(t:u64) -> bool needs { native } {
+    let list=class_annotation_list(t);
+    fold i in range(annotation_count(list)) with found=false {
+        let at=annotation_at(list,i);
+        found || octet(at)==1 && matches(descriptor(annotation_type(at)),"Ljava/lang/annotation/Inherited;")
+    }
+}
+// Accumulate at most one annotation of each type. Only classes inherit
+// annotations, and a nearer declaration shadows a more distant one.
+private fn collect_annotations(result:u64,list:u64,wanted:u64,parent:bool) -> unit needs { native } {
+    for i in range(annotation_count(list)) {
+        let at=annotation_at(list,i);
+        if octet(at)==1 {
+            let t=annotation_type(at);
+            if (wanted==WORD || wanted==t) && member_get(result,t,0)==0 && (!parent || inheritable(t)) {
+                member_set(result,t,annotation_object(t,sat_add(at,1)));
+                set(result,ARRAY_LENGTH,sat_add(prop(result,ARRAY_LENGTH),1));
+                if wanted!=WORD { break }
+            }
+        }
+    }
+}
+private fn annotation_result(m:u64,list:u64,owner:u64) -> u64 needs { native } {
+    let all=count_types(parameters(method_proto(m)))==0;
+    if !all && arg(1)==0 { null_pointer() } else {
+        let wanted=if all { WORD } else { prop(arg(1),REPRESENTED) };
+        let saved=cell(CURSOR);
+        let limit=cell(CURSOR_LIMIT);
+        let result=new_object(MAP,WORD);
+        collect_annotations(result,list,wanted,false);
+        if owner!=WORD && !matches(method_name(m),"getDeclaredAnnotations") &&
+            !matches(method_name(m),"getDeclaredAnnotation") && (all || prop(result,ARRAY_LENGTH)==0) {
+            let end=fold i in range(32) with current=owner {
+                if current==WORD || !all && prop(result,ARRAY_LENGTH)!=0 { WORD } else {
+                    let parent=superclass(current);
+                    if parent!=WORD { collect_annotations(result,class_annotation_list(parent),wanted,true) };
+                    parent
+                }
+            };
+            check(end==WORD,"DEX annotation hierarchy is cyclic or too deep",owner)
+        };
+        save(CURSOR,saved); save(CURSOR_LIMIT,limit);
+        if all {
+            let count=prop(result,ARRAY_LENGTH);
+            let array=array_create(return_type(method_proto(m)),count);
+            let rest=fold i in range(count) with entry=prop(result,MEMBERS) {
+                save(array_entry(array,sat_sub(count,sat_add(i,1))),get(entry,2));
+                cell(entry)
+            };
+            array
+        } else {
+            let value=member_get(result,wanted,0);
+            if matches(method_name(m),"isAnnotationPresent") { bit(value!=0) } else { value }
+        }
+    }
+}
+fn runtime_class_annotations(m:u64,t:u64) -> u64 needs { native } {
+    annotation_result(m,class_annotation_list(t),t)
+}
+fn method_annotations(m:u64,id:u64) -> u64 needs { native } {
+    annotation_result(m,annotation_list(id),WORD)
+}
+
+// A member can follow unrelated arrays or nested annotations. The input
+// cursor never leaves its original DEX file. Cap nesting independently of
+// the work charged for each entry.
+private fn skip_scalar(tag:u64) -> unit needs { native } {
+    let kind=tag & 31;
+    let arg=tag/32;
+    if kind==30 || kind==31 {
+        check(arg<=bit(kind==31),"Invalid DEX annotation constant",tag)
+    } else {
+        check(kind==0 && arg==0 || (kind==2 || kind==3) && arg<=1 ||
+            (kind==4 || kind==16 || kind>=21 && kind<=27) && arg<=3 || kind==6 || kind==17,
+            "Invalid DEX annotation value",tag);
+        for i in range(arg+1) { let ignored=next_byte(); }
+    }
+}
+private fn push_annotation_values(stack:u64,tag:u64) -> unit needs { native } {
+    check(cell(stack)<32,"DEX annotation nesting limit exceeded",0);
+    if tag==29 { let t=referenced_type(cell(CURSOR),uleb()); let valid=class_slot(t); };
+    let n=uleb();
+    check(n<=65535,"Invalid DEX annotation element count",n);
+    charge(n);
+    bump(stack,1);
+    put(stack,cell(stack),wrap_mul(n,2) | bit(tag==29))
+}
+private fn skip_annotation_value() -> unit needs { native } {
+    let tag=next_byte();
+    if tag==28 || tag==29 {
+        let stack=reserve(33);
+        save(stack,0);
+        push_annotation_values(stack,tag);
+        while cell(stack)!=0 {
+            let depth=cell(stack);
+            let pending=get(stack,depth);
+            if pending<2 { save(stack,sat_sub(depth,1)) } else {
+                put(stack,depth,sat_sub(pending,2));
+                if (pending & 1)!=0 { let name=referenced_text(cell(CURSOR),uleb()); };
+                let item=next_byte();
+                if item==28 || item==29 { push_annotation_values(stack,item) } else { skip_scalar(item) }
+            }
+        }
+    } else { skip_scalar(tag) }
+}
+private fn annotation_position(encoded:u64,t:u64,name:u64) -> u64 needs { native } {
+    begin_cursor(encoded);
+    check(referenced_type(encoded,uleb())==t,"Invalid DEX annotation owner",t);
+    let n=uleb();
+    check(n<=65535,"Invalid DEX annotation element count",n);
+    charge(n);
+    fold i in range(n) with found=0 {
+        if found!=0 { found } else {
+            let key=referenced_text(encoded,uleb());
+            if equals(key,name) { cell(CURSOR) } else { skip_annotation_value(); 0 }
+        }
+    }
+}
+// Default values live in the system AnnotationDefault on the annotation
+// interface, as one nested encoded_annotation for all its members.
+private fn annotation_default(t:u64,name:u64) -> u64 needs { native } {
+    let list=class_annotation_list(t);
+    fold i in range(annotation_count(list)) with found=0 {
+        let at=annotation_at(list,i);
+        if found==0 && octet(at)==2 &&
+            matches(descriptor(annotation_type(at)),"Ldalvik/annotation/AnnotationDefault;") {
+            check(uleb()==1 && matches(referenced_text(at,uleb()),"value") && next_byte()==29,
+                "Invalid DEX annotation defaults",at);
+            annotation_position(cell(CURSOR),t,name)
+        } else { found }
+    }
+}
+private fn annotation_scalar(t:u64) -> u64 needs { native } {
+    let at=cell(CURSOR);
+    let tag=octet(at);
+    if (tag & 31)==24 {
+        check(matches(descriptor(t),"Ljava/lang/Class;"),"Invalid DEX annotation Class",t);
+        class_for(referenced_type(at,annotation_index(next_byte(),24)))
+    } else {
+    if tag==29 {
+        skip_annotation_value();
+        let end=cell(CURSOR);
+        let encoded=sat_add(at,1);
+        begin_cursor(encoded);
+        check(referenced_type(encoded,uleb())==t,"Invalid nested DEX annotation",t);
+        save(CURSOR,end);
+        annotation_object(t,encoded)
+    } else {
+        check(tag!=30,"Invalid null DEX annotation element",at);
+        encoded_value(t)
+    }}
+}
+fn annotation_element(m:u64,ref:u64) -> u64 needs { native } {
+    let t=type_of(ref);
+    if api(m,"annotationType","()Ljava/lang/Class;") { class_for(t) } else {
+        let proto=method_proto(m);
+        check(count_types(parameters(proto))==0,"Invalid DEX annotation method",m);
+        let saved=cell(CURSOR);
+        let limit=cell(CURSOR_LIMIT);
+        let key=method_name(m);
+        let explicit=annotation_position(prop(ref,ANNOTATION_DATA),t,key);
+        let at=if explicit!=0 { explicit } else { annotation_default(t,key) };
+        check(at!=0,"Missing DEX annotation element",m);
+        begin_cursor(at);
+        let result=return_type(proto);
+        let value=if type_letter(result)==91 {
+            check(next_byte()==28,"Invalid DEX annotation array",m);
+            let n=uleb();
+            let array=array_create(result,n);
+            let component=component_type(result);
+            check(component!=WORD,"Unresolved DEX annotation component",m);
+            for i in range(n) { array_set_value(array,i,annotation_scalar(component)) };
+            array
+        } else { annotation_scalar(result) };
+        save(CURSOR,saved); save(CURSOR_LIMIT,limit);
+        value
+    }
+}

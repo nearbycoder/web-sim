@@ -1,0 +1,176 @@
+// A result owns its projected rows. Keep schema metadata separate from
+// SQL values so a nullable column can retain its affinity and collation.
+extern fn map_values(map:u64) -> u64 needs {native};
+extern fn map_clear(map:u64) -> unit needs {native};
+extern fn map_delete(map:u64, key:u64) -> unit needs {native};
+
+fn result_set(columns:u64, rows:u64, definitions:u64) -> u64 needs {native} {
+    let result = object();
+    put(result, "columns", columns);
+    put(result, "rows", rows);
+    if definitions != 0 { put(result, "definitions", definitions) };
+    result
+}
+
+fn empty_result() -> u64 needs {native} { result_set(array(), array(), 0) }
+
+fn row_record(rowid:u64, values:u64) -> u64 needs {native} {
+    let row = object();
+    put_optional(row, "_rowid", rowid);
+    put(row, "vals", values);
+    row
+}
+
+fn value_columns(first:u64) -> u64 needs {native} {
+    let names = array();
+    for i in range(size(first)) { append(names, concat(text("column"), stringify(integer(sat_add(i, 1))))) };
+    names
+}
+
+fn column_names(table:u64) -> u64 needs {native} {
+    let names = array();
+    let cols = prop(table, "columns");
+    for i in range(size(cols)) { append(names, prop(item(cols, i), "name")) };
+    names
+}
+
+fn named_columns(list:bytes) -> u64 needs {native} {
+    invoke1(text(list), "split", text(","))
+}
+
+fn schema_table(name:u64) -> bool needs {native} {
+    is_text(name, "sqlite_master") || is_text(name, "sqlite_schema")
+    || is_text(name, "sqlite_temp_master") || is_text(name, "sqlite_temp_schema")
+}
+
+fn schema_columns() -> u64 needs {native} { named_columns("type,name,tbl_name,rootpage,sql") }
+
+fn column_index(names:u64, first:bool) -> u64 needs {native} {
+    let index = new_map();
+    for i in range(size(names)) {
+        let key = lower(item(names, i));
+        if !first || !map_has(index, key) { map_set(index, key, integer(i)) }
+    };
+    index
+}
+
+fn table_alias(stmt:u64, table:u64) -> u64 needs {native} {
+    let alias = prop(stmt, "alias");
+    if truth(alias) { alias } else { prop(table, "name") }
+}
+
+fn expand_columns(fields:u64, sources:u64) -> u64 needs {native} {
+    let result = array();
+    let saved = mark();
+    for i in range(size(fields)) {
+        reset(saved);
+        let field = item(fields, i);
+        if truth(prop(field, "star")) {
+            let table = prop(field, "table");
+            let target = if truth(table) { lower(table) } else { 0 };
+            for j in range(size(sources)) {
+                let source = item(sources, j);
+                if target == 0 || same(lower(prop(source, "alias")), target) {
+                    let names = prop(source, "columns");
+                    for k in range(size(names)) { append(result, item(names, k)) };
+                    if target != 0 { break }
+                }
+            }
+        } else {
+            let alias = prop(field, "alias");
+            let expr = prop(field, "expr");
+            let raw = prop(field, "rawText");
+            let name = if truth(alias) { alias } else {
+                if is_text(prop(expr, "type"), "COL") { prop(expr, "name") } else {
+                if truth(raw) { raw } else { text("?") }}
+            };
+            append(result, name)
+        }
+    };
+    reset(saved);
+    result
+}
+
+fn apply_limit(rows:u64, limit:u64, scope:Scope) -> u64 needs {native} {
+    if limit == 0 { rows } else {
+        let value = eval_node(scope.db, prop(limit, "count"), 0, scope.bindings, 0);
+        let count = index_arg(value);
+        let skip = index_arg(eval_node(scope.db, prop(limit, "offset"), 0, scope.bindings, 0));
+        let start = if negative_int(skip) { 0 } else { skip };
+        let unlimited = value == 0 || negative_int(count);
+        if start == 0 && unlimited { rows } else {
+            slice(rows, start, if unlimited { size(rows) } else { sat_add(start, count) })
+        }
+    }
+}
+
+fn append_values(result:u64, values:u64) -> unit needs {native} {
+    for i in range(size(values)) { append(result, copy_scalar(item(values, i))) }
+}
+
+// Resolve column-only projections once for a scan. Unknown or correlated
+// references must still go through the usual per-row evaluator. An absent
+// position in a successfully resolved list denotes the implicit rowid.
+fn projection_positions(fields:u64, sources:u64) -> u64 needs {native} {
+    let source = item(sources, 0);
+    let ctx = joined_context(sources, 0, 0);
+    let positions = array();
+    let complete = fold i in range(size(fields)) with valid = true {
+        if !valid { false } else {
+            let field = item(fields, i);
+            if truth(prop(field, "star")) {
+                let table = prop(field, "table");
+                if !truth(table) || same(lower(table), prop(source, "lowerAlias")) {
+                    for j in range(size(prop(source, "columns"))) { append(positions, integer(j)) }
+                };
+                true
+            } else {
+                let expr = prop(field, "expr");
+                if !is_text(prop(expr, "type"), "COL") { false } else {
+                    let column = resolve_field(ctx, expr);
+                    append(positions, column.index);
+                    column.source != 0
+                }
+            }
+        }
+    };
+    if complete { positions } else { 0 }
+}
+
+fn project_positions(positions:u64, tuple:u64) -> u64 needs {native} {
+    let source = item(tuple, 0);
+    let input = prop(source, "vals");
+    let output = array();
+    for i in range(size(positions)) {
+        let index = item(positions, i);
+        let value = if index == 0 { prop(source, "_rowid") } else { by_key(input, index) };
+        append(output, copy_scalar(value))
+    };
+    output
+}
+
+fn project_row(fields:u64, scope:Scope, returning:bool) -> u64 needs {native} {
+    let values = array();
+    let sources = prop(scope.ctx, "sources");
+    let tuple = prop(scope.ctx, "tuple");
+    let saved = mark();
+    for i in range(size(fields)) {
+        reset(saved);
+        let field = item(fields, i);
+        if truth(prop(field, "star")) {
+            let table = prop(field, "table");
+            let target = if !returning && truth(table) { lower(table) } else { 0 };
+            for j in range(size(sources)) {
+                if target == 0 || same(prop(item(sources, j), "lowerAlias"), target) {
+                    append_values(values, prop(item(tuple, j), "vals"));
+                    if target != 0 { break }
+                }
+            }
+        } else {
+            let value = eval_node(scope.db, prop(field, "expr"), scope.ctx, scope.bindings, scope.ctes);
+            append(values, copy_scalar(value))
+        }
+    };
+    reset(saved);
+    values
+}

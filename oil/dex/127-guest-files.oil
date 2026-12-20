@@ -18,6 +18,7 @@ const FS_ORD:u64 = 151951;
 const FS_TEMP:u64 = 151952;
 const FS_ID:u64 = 151953;
 const FS_LIMIT:u64 = 512;
+// Limit for legacy v2 payloads and individual SQLite and image snapshots.
 const FS_BYTES:u64 = 262144;
 const FS_CHILDREN:u64 = X;
 const FS_FLAGS:u64 = INK;
@@ -67,11 +68,18 @@ private fn inode(parent:u64,name:u64,mode:u64,sealed:bool) -> u64 needs { native
     node
 }
 fn file_node(parent:u64,name:u64,mode:u64) -> u64 needs { native } {
-    let root = cell(FILE_ROOT);
-    if prop(root,FS_COUNT) >= FS_LIMIT { 0 } else {
+    let root = file_volume(parent);
+    reap_files(root);
+    if sat_add(prop(root,FS_COUNT),prop(root,FS_HELD_COUNT)) >= FS_LIMIT { 0 } else {
         set(root,FS_COUNT,sat_add(prop(root,FS_COUNT),1));
-        inode(parent,name,mode,false)
+        let node = inode(parent,name,mode,false);
+        set(node,FS_VOLUME,prop(parent,FS_VOLUME));
+        node
     }
+}
+private fn mount_cache(app:u64) -> unit needs { native } {
+    let cache = inode(app,text("cache"),FS_PRIVATE,true);
+    set(cache,FS_VOLUME,cache)
 }
 fn file_tree(defaults:bool) -> u64 needs { native } {
     if cell(FILE_ROOT) == 0 {
@@ -84,16 +92,18 @@ fn file_tree(defaults:bool) -> u64 needs { native } {
         save(FILE_ROOT,app);
         if defaults {
             let files = file_node(app,text("files"),FS_PRIVATE);
-            let cache = file_node(app,text("cache"),FS_PRIVATE);
+            mount_cache(app);
             let backup = file_node(app,text("no_backup"),FS_PRIVATE);
             let code = file_node(app,text("code_cache"),FS_PRIVATE);
         }
     };
     cell(FILE_ROOT)
 }
-fn file_changed() -> unit needs { native } {
-    set(cell(FILE_ROOT),FS_CHANGED,1);
-    let accepted = commit_preferences(true);
+fn file_changed(node:u64) -> unit needs { native } {
+    if !cached_file(node) {
+        set(cell(FILE_ROOT),FS_CHANGED,1);
+        let accepted = commit_preferences(true);
+    }
 }
 fn file_child(node:u64,name:u64) -> u64 needs { native } {
     let hash = java_hash(name);
@@ -209,7 +219,7 @@ fn make_regular(hit:FileHit) -> u64 needs { native } {
 }
 fn ensure_directory(path:u64) -> unit needs { native } {
     let hit = file_lookup(path,false);
-    if hit.node == 0 && make_entry(hit.parent,hit.name,FS_PRIVATE) != 0 { file_changed() }
+    if hit.node == 0 && make_entry(hit.parent,hit.name,FS_PRIVATE) != 0 { file_changed(hit.parent) }
 }
 private fn detach_file(node:u64,deleted:bool) -> unit needs { native } {
     let parent = prop(node,PARENT);
@@ -226,17 +236,32 @@ private fn detach_file(node:u64,deleted:bool) -> unit needs { native } {
     set(parent,FS_TIME,wall_time_ms());
     set(node,PARENT,0);
     set(node,NEXT,0);
-    if deleted {
-        let root = cell(FILE_ROOT);
-        set(root,FS_COUNT,sat_sub(prop(root,FS_COUNT),1));
-        set(root,FS_USED,sat_sub(prop(root,FS_USED),prop(node,ARRAY_LENGTH)))
-    }
+    if deleted { unlink_file(node) }
+}
+// Old v2 snapshots used the ordinary volume for cache files. Validate all
+// original entries and quotas first, then discard just that subtree before
+// mounting the empty cache. Keep the persisted package timestamp intact.
+fn restore_cache() -> unit needs { native } {
+    let root = cell(FILE_ROOT);
+    let stamp = prop(root,FS_TIME);
+    save(FS_NODE,file_child(root,text("cache")));
+    while cell(FS_NODE) != 0 {
+        charge(1);
+        let node = cell(FS_NODE);
+        if prop(node,FIRST) != 0 { save(FS_NODE,prop(node,FIRST)) } else {
+            let parent = prop(node,PARENT);
+            detach_file(node,true);
+            save(FS_NODE,if parent == root { 0 } else { parent })
+        }
+    };
+    set(root,FS_TIME,stamp);
+    mount_cache(root)
 }
 fn delete_private(hit:FileHit) -> u64 needs { native } {
     if hit.node == 0 || !writable_dir(hit.parent) || prop(hit.node,FS_SEALED) != 0 ||
         prop(hit.node,FIRST) != 0 { 0 } else {
         detach_file(hit.node,true);
-        file_changed();
+        file_changed(hit.node);
         1
     }
 }
@@ -250,7 +275,7 @@ private fn below_file(parent:u64,node:u64) -> bool needs { native } {
 }
 private fn move_file(src:FileHit,dest:FileHit) -> u64 needs { native } {
     if src.node == 0 || !writable_dir(src.parent) || !writable_dir(dest.parent) || prop(src.node,FS_SEALED) != 0 ||
-        below_file(dest.parent,src.node) { 0 } else {
+        file_volume(src.node) != file_volume(dest.parent) || below_file(dest.parent,src.node) { 0 } else {
     if src.node == dest.node { 1 } else {
     if dest.node != 0 && (prop(dest.node,FS_SEALED) != 0 || prop(dest.node,FIRST) != 0 ||
         file_mode(src.node,FS_DIR) != file_mode(dest.node,FS_DIR)) { 0 } else {
@@ -260,7 +285,7 @@ private fn move_file(src:FileHit,dest:FileHit) -> u64 needs { native } {
         set(src.node,FS_HASH,java_hash(dest.name));
         attach_file(dest.parent,src.node);
         set(dest.parent,FS_TIME,wall_time_ms());
-        file_changed();
+        file_changed(src.node);
         1
     }}}
 }
@@ -321,10 +346,10 @@ private fn list_filtered(m:u64,path:u64,node:u64,filter:u64) -> u64 needs { nati
     }
 }
 private fn change_access(node:u64,mask:u64,on:bool) -> u64 needs { native } {
-    if node == 0 || prop(node,FS_SEALED) != 0 && node != cell(FILE_ROOT) { 0 } else {
+    if node == 0 || prop(node,FS_SEALED) != 0 && node != cell(FILE_ROOT) && !cached_file(node) { 0 } else {
         let mode = prop(node,FS_FLAGS);
         set(node,FS_FLAGS,if on { mode | mask } else { mode & (15 ^ mask) });
-        file_changed();
+        file_changed(node);
         1
     }
 }
@@ -332,7 +357,7 @@ private fn file_action(m:u64,ref:u64,path:u64,hit:FileHit) -> u64 needs { native
     let node = hit.node;
     if api(m,"getFreeSpace","()J") || api(m,"getUsableSpace","()J") || api(m,"getTotalSpace","()J") {
         if node == 0 { 0 } else {
-            if matches(method_name(m),"getTotalSpace") { FS_BYTES } else { wrap_mul(free_file_blocks(),FS_BLOCK) }
+            if matches(method_name(m),"getTotalSpace") { file_capacity(node) } else { wrap_mul(free_file_blocks(node),FS_BLOCK) }
         }
     } else {
     if api(m,"exists","()Z") { bit(node != 0) } else {
@@ -345,8 +370,8 @@ private fn file_action(m:u64,ref:u64,path:u64,hit:FileHit) -> u64 needs { native
     if api(m,"lastModified","()J") { if node == 0 { 0 } else { prop(node,FS_TIME) } } else {
     if api(m,"setLastModified","(J)Z") {
         if negative(arg(2)) { illegal_argument("Negative modification time") } else {
-        if node == 0 || prop(node,FS_SEALED) != 0 && node != cell(FILE_ROOT) { 0 } else {
-            set(node,FS_TIME,pair(arg(1),arg(2))); file_changed(); 1
+        if node == 0 || prop(node,FS_SEALED) != 0 && node != cell(FILE_ROOT) && !cached_file(node) { 0 } else {
+            set(node,FS_TIME,pair(arg(1),arg(2))); file_changed(node); 1
         }}
     } else {
     if api(m,"setReadOnly","()Z") { change_access(node,FS_WRITE,false) } else {
@@ -361,14 +386,14 @@ private fn file_action(m:u64,ref:u64,path:u64,hit:FileHit) -> u64 needs { native
     } else {
     if api(m,"createNewFile","()Z") {
         if node != 0 { 0 } else {
-        if make_regular(hit) == 0 { file_error(IO_EXCEPTION) } else { file_changed(); 1 }}
+        if make_regular(hit) == 0 { file_error(IO_EXCEPTION) } else { file_changed(hit.parent); 1 }}
     } else {
     if api(m,"mkdir","()Z") || api(m,"mkdirs","()Z") {
         if node != 0 { 0 } else {
             let before = prop(cell(FILE_ROOT),FS_COUNT);
             let entry = if matches(method_name(m),"mkdirs") && file_path_valid(path) { file_lookup(canonical_file_path(path),true) } else { hit };
             let result = entry.node == 0 && make_entry(entry.parent,entry.name,FS_PRIVATE) != 0;
-            if before != prop(cell(FILE_ROOT),FS_COUNT) { file_changed() };
+            if before != prop(cell(FILE_ROOT),FS_COUNT) { file_changed(cell(FILE_ROOT)) };
             bit(result)
         }
     } else {
@@ -396,38 +421,17 @@ fn file_access(m:u64,ref:u64,path:u64) -> u64 needs { native } {
     }}}
 }
 
-// Use the VM's packed, traced stream storage. Every stream holds an
-// inode, so open handles survive a rename, unlink, or heap compaction.
-fn file_data(node:u64) -> u64 needs { native } {
-    let buffer = prop(node,BACKGROUND);
-    if buffer == 0 { 0 } else { wrap_mul(prop(buffer,ARRAY_START),8) }
-}
-fn resize_file(node:u64,n:u64) -> bool needs { native } {
-    let root = cell(FILE_ROOT);
-    let old = prop(node,ARRAY_LENGTH);
-    let linked = prop(node,PARENT) != 0;
-    let used = sat_add(sat_sub(prop(root,FS_USED),old),n);
-    if n > FS_BYTES || linked && used > FS_BYTES { false } else {
-        let prev = prop(node,BACKGROUND);
-        let capacity = if prev == 0 { 0 } else { prop(prev,STREAM_CELLS) };
-        if n > wrap_mul(capacity,8) {
-            let words = max(sat_add(n,7)/8,min(FS_BYTES/8,wrap_mul(capacity,2)));
-            let data = new_object(OUTPUT_STREAM,WORD);
-            let base = reserve(words);
-            set(data,ARRAY_START,base);
-            set(data,STREAM_CELLS,words);
-            if old != 0 {
-                let copied = packed_copy(wrap_mul(base,8),file_data(node),old);
-            };
-            set(node,BACKGROUND,data)
-        };
-        if linked { set(root,FS_USED,used) };
-        set(node,ARRAY_LENGTH,n);
-        true
+// Streams hold the inode through rename, unlink and heap compaction.
+fn file_stream(k:u64) -> bool { k == FILE_INPUT || k == FILE_OUTPUT }
+private fn touch_file(ref:u64,node:u64) -> unit needs { native } {
+    if prop(node,PARENT) != 0 {
+        set(node,FS_TIME,wall_time_ms());
+        if !cached_file(node) {
+            set(ref,FS_DIRTY,1);
+            set(cell(FILE_ROOT),FS_CHANGED,1)
+        }
     }
 }
-
-fn file_stream(k:u64) -> bool { k == FILE_INPUT || k == FILE_OUTPUT }
 private fn open_private(ref:u64,path:u64,append:bool) -> u64 needs { native } {
     let writing = kind_of(ref) == FILE_OUTPUT;
     let hit = file_lookup(path,false);
@@ -437,11 +441,10 @@ private fn open_private(ref:u64,path:u64,append:bool) -> u64 needs { native } {
     } else {
         if writing && (!append || hit.node == 0) {
             let resized = resize_file(node,0);
-            set(node,BACKGROUND,0);
-            set(node,FS_TIME,wall_time_ms());
-            set(ref,FS_DIRTY,1);
-            set(cell(FILE_ROOT),FS_CHANGED,1)
+            touch_file(ref,node)
         };
+        set(node,FS_OPENS,sat_add(prop(node,FS_OPENS),1));
+        if append { set(ref,STREAM_OFFSET,prop(node,ARRAY_LENGTH)) };
         set(ref,TAG,node);
         set(ref,FS_APPEND,bit(append));
         ref
@@ -465,46 +468,39 @@ private fn write_private(ref:u64,node:u64,src:u64,n:u64) -> u64 needs { native }
     let end = sat_add(at,n);
     if n == 0 { 0 } else {
     if !resize_file(node,max(size,end)) { file_error(IO_EXCEPTION) } else {
-        let base = file_data(node);
-        // A different open descriptor can truncate this inode.
-        charge(sat_add(sat_sub(at,size),n));
-        for i in range(sat_sub(at,size)) {
-            let stored = packed_set(sat_add(base,sat_add(size,i)),0);
-        };
-        for i in range(n) {
-            let value = if src == 0 { arg(1) } else { get(src,i) };
-            let stored = packed_set(sat_add(base,sat_add(at,i)),value & 255);
-        };
+        charge(byte_cells(n));
+        write_file_span(node,at,src,n);
         set(ref,STREAM_OFFSET,end);
-        if prop(node,PARENT) != 0 {
-            set(node,FS_TIME,wall_time_ms());
-            set(ref,FS_DIRTY,1);
-            set(cell(FILE_ROOT),FS_CHANGED,1)
-        };
+        touch_file(ref,node);
         0
     }}
 }
-private fn read_private(ref:u64,node:u64,dest:u64,n:u64) -> u64 needs { native } {
+fn write_file_byte(ref:u64,node:u64,value:u64) -> u64 needs { native } {
+    let stored = packed_set(FS_TEMP*8,value & 255);
+    write_private(ref,node,FS_TEMP*8,1)
+}
+fn read_private(ref:u64,node:u64,dest:u64,n:u64) -> u64 needs { native } {
     let at = prop(ref,STREAM_OFFSET);
     let count = min(n,sat_sub(prop(node,ARRAY_LENGTH),at));
-    let pos = sat_add(file_data(node),at);
     if count == 0 { if n == 0 { 0 } else { WORD } } else {
         set(ref,STREAM_OFFSET,sat_add(at,count));
-        if dest == 0 { packed_get(pos) } else {
-            charge(count);
-            for i in range(count) { put(dest,i,extend(packed_get(sat_add(pos,i)),128)) };
+        let result = if dest == 0 { file_byte(node,at) } else {
+            charge(byte_cells(count));
+            cache_read(node,at,dest,count);
             count
-        }
+        };
+        startup_file_read(node,at,if dest == 0 { 1 } else { count });
+        result
     }
 }
-private fn transfer_private(m:u64,ref:u64,node:u64,writing:bool) -> u64 needs { native } {
+fn transfer_private(m:u64,ref:u64,node:u64,writing:bool) -> u64 needs { native } {
     if arg(1) == 0 { null_pointer() } else {
         let size = array_size(arg(1));
         let all = count_types(parameters(method_proto(m))) == 1;
         let offset = if all { 0 } else { arg(2) };
         let n = if all { size } else { arg(3) };
         if sat_add(offset,n) > size { index_error() } else {
-            let at = sat_add(prop(arg(1),ARRAY_START),offset);
+            let at = array_byte_address(arg(1),offset,n);
             if writing { write_private(ref,node,at,n) } else { read_private(ref,node,at,n) }
         }
     }
@@ -523,12 +519,16 @@ fn file_stream_call(m:u64,ref:u64) -> u64 needs { native } {
         }
     } else {
     if api(m,"close","()V") || writing && api(m,"flush","()V") {
-        if prop(ref,FS_DIRTY) != 0 { file_changed(); set(ref,FS_DIRTY,0) };
-        if matches(method_name(m),"close") { set(ref,TAG,0) };
+        if prop(ref,FS_DIRTY) != 0 { file_changed(node); set(ref,FS_DIRTY,0) };
+        if matches(method_name(m),"close") {
+            release_file_channel(ref);
+            if node != 0 { close_file(node) };
+            set(ref,TAG,0)
+        };
         0
     } else {
     if node == 0 { file_error(IO_EXCEPTION) } else {
-    if writing && api(m,"write","(I)V") { write_private(ref,node,0,1) } else {
+    if writing && api(m,"write","(I)V") { write_file_byte(ref,node,arg(1)) } else {
     if !writing && api(m,"read","()I") { read_private(ref,node,0,1) } else {
     if writing && (api(m,"write","([B)V") || api(m,"write","([BII)V")) ||
         !writing && (api(m,"read","([B)I") || api(m,"read","([BII)I")) {
@@ -552,7 +552,7 @@ fn file_descriptor_call(m:u64,ref:u64) -> u64 needs { native } {
     if api(m,"valid","()Z") { bit(open) } else {
     if api(m,"sync","()V") {
         if !open { file_error(IO_EXCEPTION) } else {
-            if prop(stream,FS_DIRTY) != 0 { file_changed(); set(stream,FS_DIRTY,0) };
+            if prop(stream,FS_DIRTY) != 0 { file_changed(prop(stream,TAG)); set(stream,FS_DIRTY,0) };
             0
         }
     } else { reject_method(m); 0 }
@@ -593,10 +593,9 @@ private fn files_in_context(m:u64) -> u64 needs { native } {
     }}}
 }
 
-// The volume allocates streams from a shared byte quota. Report whole
-// 4 KiB blocks of remaining capacity, without exposing host disk usage.
-private fn free_file_blocks() -> u64 needs { native } {
-    sat_sub(FS_BYTES,prop(cell(FILE_ROOT),FS_USED))/FS_BLOCK
+// Report each volume in whole guest blocks, never host disk usage.
+private fn free_file_blocks(node:u64) -> u64 needs { native } {
+    file_available(node)/FS_BLOCK
 }
 fn file_stat_call(m:u64,ref:u64) -> u64 needs { native } {
     if api(m,"<init>","(Ljava/lang/String;)V") || api(m,"restat","(Ljava/lang/String;)V") {
@@ -604,13 +603,14 @@ fn file_stat_call(m:u64,ref:u64) -> u64 needs { native } {
             let hit = file_lookup(clean_path(arg(1)),false);
             if hit.node == 0 { illegal_argument("Invalid path") } else {
                 // A failed restat must leave the previous snapshot intact.
-                set(ref,FS_USED,free_file_blocks());
+                set(ref,FS_COUNT,file_capacity(hit.node)/FS_BLOCK);
+                set(ref,FS_USED,free_file_blocks(hit.node));
                 0
             }
         }
     } else {
     if api(m,"getBlockSize","()I") || api(m,"getBlockSizeLong","()J") { FS_BLOCK } else {
-    if api(m,"getBlockCount","()I") || api(m,"getBlockCountLong","()J") { FS_BYTES/FS_BLOCK } else {
+    if api(m,"getBlockCount","()I") || api(m,"getBlockCountLong","()J") { prop(ref,FS_COUNT) } else {
     if api(m,"getFreeBlocks","()I") || api(m,"getFreeBlocksLong","()J") ||
         api(m,"getAvailableBlocks","()I") || api(m,"getAvailableBlocksLong","()J") {
         prop(ref,FS_USED)
@@ -618,7 +618,7 @@ fn file_stat_call(m:u64,ref:u64) -> u64 needs { native } {
     if api(m,"getFreeBytes","()J") || api(m,"getAvailableBytes","()J") {
         wrap_mul(prop(ref,FS_USED),FS_BLOCK)
     } else {
-    if api(m,"getTotalBytes","()J") { FS_BYTES } else { java_instance(m,ref,FILE_STAT) }
+    if api(m,"getTotalBytes","()J") { wrap_mul(prop(ref,FS_COUNT),FS_BLOCK) } else { java_instance(m,ref,FILE_STAT) }
     }}}}}
 }
 
@@ -663,7 +663,7 @@ private fn create_temp(m:u64,dir:u64) -> u64 needs { native } {
             };
             if cell(FS_TEMP) == 0 { file_error(IO_EXCEPTION) } else {
                 let name = prop(cell(FS_TEMP),TITLE);
-                file_changed();
+                file_changed(folder.node);
                 file_object(return_type(method_proto(m)),combine_path(path,name))
             }
         }
@@ -680,5 +680,44 @@ fn file_static(m:u64) -> u64 needs { native } {
         put(prop(result,ARRAY_START),0,file_object(t,text("/")));
         result
     } else { reject_method(m); 0 }
+    }}
+}
+
+// NIO moves and File.renameTo share the inode table. Validation finishes
+// before detach_file so a failed replacement leaves both names intact.
+private fn move_private(src:FileHit,dest:FileHit,replace:bool,target:u64) -> u64 needs { native } {
+    if src.node==0 || dest.parent==0 && dest.node==0 { file_error(NIO_NO_FILE) } else {
+    if src.node==dest.node { target } else {
+    if dest.node!=0 && !replace { file_error(NIO_FILE_EXISTS) } else {
+    if dest.node!=0 && prop(dest.node,FIRST)!=0 { file_error(NIO_NOT_EMPTY) } else {
+    if move_file(src,dest)!=0 { target } else { file_error(NIO_ACCESS_DENIED) }
+    }}}}
+}
+fn standard_copy_option(ref:u64) -> bool needs { native } {
+    kind_of(ref)==JAVA_ENUM && type_of(ref)!=WORD &&
+        matches(descriptor(type_of(ref)),"Ljava/nio/file/StandardCopyOption;")
+}
+fn file_move_call(m:u64) -> u64 needs { native } {
+    if !api(m,"move","(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;") {
+        reject_method(m); 0
+    } else {
+    let options=arg(2);
+    if arg(0)==0 || arg(1)==0 || options==0 { null_pointer() } else {
+        let n=array_size(options);
+        charge(n);
+        let flags=fold i in range(n) with mask=0 {
+            let ref=cell(array_entry(options,i));
+            if ref==0 { mask | 2 } else {
+                if !standard_copy_option(ref) || prop(ref,ORDINAL)==1 { mask | 4 } else { mask | 1 }
+            }
+        };
+        if (flags & 2)!=0 { null_pointer() } else {
+        if (flags & 4)!=0 {
+            raise(new_object(RUNTIME_EXCEPTION,type_named(text("Ljava/lang/UnsupportedOperationException;")))); 0
+        } else {
+            let src=file_lookup(prop(arg(0),TITLE),false);
+            let dest=file_lookup(prop(arg(1),TITLE),false);
+            move_private(src,dest,(flags & 1)!=0,arg(1))
+        }}
     }}
 }

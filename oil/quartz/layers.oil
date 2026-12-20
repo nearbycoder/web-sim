@@ -1,0 +1,182 @@
+extern fn new_map() -> u64 needs {native};
+extern fn map_get(m:u64,k:u64) -> u64 needs {native};
+extern fn map_set(m:u64,k:u64,v:u64) -> unit needs {native};
+extern fn map_delete(m:u64,k:u64) -> unit needs {native};
+extern fn map_keys(m:u64) -> u64 needs {native};
+extern fn map_values(m:u64) -> u64 needs {native};
+extern fn stage_scalars(list:u64,start:u64,count:u64) -> u64 needs {native};
+extern fn publish_scalars(count:u64) -> unit needs {native};
+extern fn first_value(m:u64) -> u64 needs {native};
+extern fn start_callback(receiver:u64,s:bytes,animation:u64) -> unit needs {native};
+extern fn stop_callback(receiver:u64,s:bytes,animation:u64,finished:bool) -> unit needs {native};
+
+// Publish the removal before calling back. Starting another animation with
+// the same key in a stop delegate must leave the new animation alive.
+private fn complete(entry:u64,finished:bool) -> unit needs {native} {
+    if !truth(entry,"completed") {
+        put_bool(entry,"completed",true);
+        let delegate=number(prop(entry,"anim"),"delegate");
+        if delegate!=0 {
+            stop_callback(delegate,"animationDidStop:finished:",number(entry,"animPtr"),finished)
+        };
+        finish_item(prop(entry,"tracker"))
+    }
+}
+private fn forget(p:u64) -> unit needs {native} {
+    let layers=prop(runtime_state(),"_animatedLayers");
+    if layers!=0 { set_delete(layers,p) }
+}
+private fn cancel(p:u64,m:u64,key:u64) -> bool needs {native} {
+    let entry=map_get(m,key);
+    if entry==0 { false } else {
+        map_delete(m,key);
+        if map_size(m)==0 { forget(p) };
+        complete(entry,false);
+        dirty(); true
+    }
+}
+export fn remove(p:u64,raw:u64) -> bool needs {native} {
+    let m=prop(record_of(p),"animations");
+    map_size(m)!=0 && cancel(p,m,guest_string(raw))
+}
+export fn remove_all(p:u64) -> bool needs {native} {
+    let m=prop(record_of(p),"animations");
+    if map_size(m)==0 { false } else {
+        let entries=map_values(m);
+        map_clear(m);
+        forget(p);
+        for i in range(size(entries)) { complete(item(entries,i),false) };
+        dirty(); true
+    }
+}
+export fn keys_for_layer(p:u64) -> u64 needs {native} {
+    let m=prop(record_of(p),"animations");
+    if map_size(m)==0 { array() } else { map_keys(m) }
+}
+private fn animation_key(raw:u64) -> u64 needs {native} {
+    if truthy(raw) { guest_string(raw) } else {
+        let g=runtime_state();
+        let n=sat_add(number(g,"_caAnonSeq"),1);
+        put_number(g,"_caAnonSeq",n);
+        format("__ca_anim_%1",integer(n),0)
+    }
+}
+export fn add(p:u64,anim:u64,raw:u64) -> bool needs {native} {
+    let layer=record_of(p);
+    let source=record_of(anim);
+    if layer==0 || !truth(source,"value") { false } else {
+        let tx=current_transaction();
+        let key=animation_key(raw);
+        if !present(layer,"animations") { put(layer,"animations",new_map()) };
+        let m=prop(layer,"animations");
+        let replaced=cancel(p,m,key);
+        let disabled=truth(tx,"disableActions");
+        let duration=if disabled { 0 } else { field(tx,"animationDuration",QUARTER) };
+        let entry=build_track(layer,anim,prop(source,"value"),key,media_time(),duration);
+        let tracker=prop(tx,"tracker");
+        if tracker!=0 && !disabled {
+            put_number(tracker,"pending",sat_add(number(tracker,"pending"),1));
+            put(entry,"tracker",tracker)
+        };
+        map_set(prop(layer,"animations"),key,entry);
+        set_add(ensure_set(runtime_state(),"_animatedLayers"),p);
+        dirty();
+        let delegate=number(prop(entry,"anim"),"delegate");
+        if delegate!=0 { start_callback(delegate,"animationDidStart:",anim) };
+        true
+    }
+}
+private fn step_entry(layer:u64,entry:u64,t:u64) -> u64 needs {native} {
+    if truth(entry,"completed") { 0 } else {
+        let done=evaluate(layer,entry,t);
+        dirty();
+        if done {
+            if removes_on_stop(prop(entry,"anim")) {
+                map_delete(prop(layer,"animations"),prop(entry,"key"))
+            };
+            complete(entry,true)
+        };
+        1
+    }
+}
+private fn step_layer(p:u64,t:u64) -> u64 needs {native} {
+    let layer=record_of(p);
+    let m=prop(layer,"animations");
+    let count=map_size(m);
+    let total=if count==1 { step_entry(layer,first_value(m),t) } else {
+    if count==0 { 0 } else {
+        // A delegate can delete other entries or replace them in place.
+        let entries=map_values(m);
+        let mark=scope_mark();
+        fold i in range(count) with n=0 {
+            scope_release(mark);
+            sat_add(n,step_entry(layer,item(entries,i),t))
+        }
+    }};
+    if map_size(prop(layer,"animations"))==0 { forget(p) };
+    total
+}
+// Batch independent, single-channel samples. The adapter stops at a
+// completion, a group, or any entry that requires a callback. The general
+// path below consumes that entry before we read any later guest record.
+private fn scalars(list:u64,start:u64,n:u64,t:u64) -> u64 needs {native} {
+    save(0,t);
+    let count=stage_scalars(list,start,if n>512 { 512 } else { n });
+    if count!=0 {
+        for j in range(count) {
+            let row=16+12*(j & 511);
+            let channel=i32_trunc_sat_f64_bits(cell(row));
+            let v=cell(row+3);
+            if channel<=4 { save(row+4,model_scalar(channel,v)) } else {
+                // A single-axis update preserves the other center. Existing
+                // frames may have additional fields supplied by UIKit.
+                let width=cell(row+5);
+                let height=cell(row+6);
+                let x_only=channel==5;
+                let other=if cell(row+9)!=0 { cell(row+8) } else {
+                    plus(cell(row+7),times(HALF,if x_only { height } else { width }))
+                };
+                save(row+4,minus(v,times(HALF,if x_only { width } else { height })));
+                save(row+8,other)
+            }
+        };
+        publish_scalars(count);
+        dirty()
+    };
+    count
+}
+export fn step_layers(request:u64) -> u64 needs {native} {
+    let t=set_time(request);
+    let live=prop(runtime_state(),"_animatedLayers");
+    if map_size(live)==0 { 0 } else {
+        let layers=snapshot(live);
+        let mark=scope_mark();
+        let count=size(layers);
+        let progress=fold i in range(count) with state=LayerProgress(0,0) {
+            if i<state.next { state } else {
+                scope_release(mark);
+                let staged=scalars(layers,i,sat_sub(count,i),t);
+                if staged!=0 { LayerProgress(sat_add(i,staged),sat_add(state.total,staged)) } else {
+                    LayerProgress(sat_add(i,1),sat_add(state.total,step_layer(number_item(layers,i),t)))
+                }
+            }
+        };
+        progress.total
+    }
+}
+fn layer_message(p:u64,r:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"addAnimation:forKey:") { let added=add(p,x(2),input_ref(3)); true } else {
+    if equal(s,"removeAnimationForKey:") { let removed=remove(p,input_ref(2)); true } else {
+    if equal(s,"removeAllAnimations") { let cleared=remove_all(p); true } else {
+    if equal(s,"animationForKey:") {
+        let entry=map_get(prop(r,"animations"),string_arg(2));
+        reply(number(entry,"animPtr"))
+    } else {
+    if equal(s,"animationKeys") {
+        let keys=keys_for_layer(p);
+        let list=array();
+        for i in range(size(keys)) { append_number(list,new_object("NSString",item(keys,i))) };
+        reply(if size(list)>0 { new_object("NSArray",list) } else { 0 })
+    } else {
+    if equal(s,"presentationLayer") || equal(s,"modelLayer") { reply(p) } else { false }}}}}}
+}

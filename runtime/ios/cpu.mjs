@@ -2,7 +2,7 @@ import { hex, parseImage } from './image.mjs'
 import { GuestArena } from './arena.mjs'
 import { arm64Machine, readGuest, zeroBuffer } from './oil.mjs'
 import {
-  Arm64Jit, EXIT_STOP, EXIT_SYMBOL, EXIT_UNCOMPILED, EXIT_BUDGET,
+  Arm64Jit,
   OFF_X, OFF_SP, OFF_PC, OFF_NZCV, OFF_TPIDRRO, OFF_TPIDR, OFF_V,
 } from './arm64-jit.mjs'
 
@@ -29,25 +29,20 @@ for (let i = 0; i < 32; i++) {
 // executable) dyld symbol arena yields to the host, including indirect calls
 // through value witnesses. Guest code never receives a host function pointer.
 const decoder = new TextDecoder(), encoder = new TextEncoder()
+// Two strings share one 64 KiB Oil transfer. A longer type name cannot
+// match any primitive copy exemption, even in the shortest UTF-8 form.
+const copyName = key => key?.length <= 8192 ? key : ''
 const quota = n => Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.trunc(n)))
 
 const DYLD_BASE = 0x180000000, DYLD_SIZE = 0x800000
 const HEAP_BASE = 0x200000000, HEAP_SIZE = 0x4000000
 const STACK_BASE = 0x300000000, STACK_SIZE = 0x800000
-const STUB_FILTER_SIZE = 16384, STUB_CONSTS_MAX = 512, STUB_FRESH_PTR_SIZE = 131072
-const SLAB_BYTES = 262144
-const SLAB_MAGIC_HI = 0x534c4142, SLAB_MAGIC_LO = 0x4d414749
-const SLAB_MAGIC_2 = (BigInt(SLAB_MAGIC_HI) << 32n) | BigInt(SLAB_MAGIC_LO)
-const LAYOUT_KEYS = [
-  'code','codeSize','filter','dataSize','consts','flags','enums','metaSafe',
-  'keypath','opaque','payloadSafe','inject','alloc','mallocSize','witness',
-  'mangled','font','mirror','url','urlPath','dateMod','state','freshPtr','cacheSize',
-]
-
 export class Arm64 {
   #machine
   #stubLayout = null
-  #stubBufSlot = 0
+  #stubInstructions
+  #stubArguments = 0
+  #freshInput
   #translationStops
   #regBuf = 0
   #mappedPtrs = []
@@ -66,17 +61,8 @@ export class Arm64 {
   #stubCodePtr = 0
   #stubDataPtr = 0
   #stubCursor = 0
-  #stubConstCount = 0
-  #stubConstByTrap = null
-  #stubConstMaxPc = 0
-  #stubTrapKind = null
-  #stubTrapMaxPc = 0
-  #stubObsRegSlot = 0
   #metaSafePoisoned = null
   #hasGlobalBlockHook = false
-  #unhookedRuns = 0
-  #branchCallback = 0
-  #branchHookHandles = []
   #rawUc = null
   #wasmMem = null
   #memBuf = null
@@ -86,11 +72,8 @@ export class Arm64 {
   #jitRegsLive = false
   #jitSyncBuf = 0
   #jitSavePtr = 0
-  #jitBurstTick = 0
   #jitContexts = []
   #execRanges = []
-  #rwImgBase = 0
-  #rwImgSize = 0
   #readCodeU32 = null
   constructor(uc, input, options={}) {
     this.image = parseImage(input)
@@ -106,7 +89,7 @@ export class Arm64 {
     this.hooks = []
     this.contexts = []
     try {
-      this.#machine = arm64Machine(this)
+      this.#machine = arm64Machine(this, this.#machineTransfers())
       this.returnAddress = this.#machine.start_process(uc.ERR_FETCH_PROT)
       this.arena = new GuestArena(this.#machine.heap_base(),this.#machine.heap_capacity())
       this.allocations = this.arena.allocations
@@ -126,33 +109,26 @@ export class Arm64 {
       const data = image.link(name=>this.symbol(name),this.oil)
       this.#imageBytes = data
       this.#imageView = new DataView(data.buffer,data.byteOffset,data.byteLength)
-      for (const seg of image.segments) {
-        if (seg.name === '__PAGEZERO') continue
-        const s = Math.max(seg.addr, image.base), e = Math.min(seg.addr + seg.size, image.base + data.length)
-        if (e <= s) continue
-        if (!(seg.protection & 2)) this.#roRanges.push(s, e)
-        if (seg.protection & 4) this.#execRanges.push(s, e)
-        else if ((seg.protection & 2) && (e - s) > this.#rwImgSize) {
-          this.#rwImgBase = s
-          this.#rwImgSize = e - s
-        }
-      }
-      if (this.#roRanges.length) { this.#roStart = this.#roRanges[0]; this.#roEnd = this.#roRanges[1] }
       const text=image.sections.get('__text')
       const start=(text?.addr??image.entry)-image.base
       const limit=text?start+text.size:image.segments.find(s=>s.name==='__TEXT').length
       const code=data.subarray(start,limit)
-      const useGlobalBlock = new.target === Arm64 || !!this.options.block
+      // Every unrestricted Unicorn run needs Oil's block counter. An
+      // instruction at a self-branch can otherwise loop forever between
+      // framework traps, including the optional cold tier of the JIT.
+      const useJit = !!this.#wasmMem && this.options.jit !== false
+      const useGlobalBlock = !useJit || new.target === Arm64 || !!this.options.block || this.options.jitThreshold > 1
       this.oil.indexTranslations(this.#machine,code,image.base+start,undefined,useGlobalBlock)
       this.#machine.install_image(image.base,data.length,image.segments.length)
       this.heapEnd = this.arena.base
       this.reg('SP',this.#machine.initial_sp())
       this.reg('FP',0)
       this.reg('TPIDRRO_EL0',this.alloc(this.scratchBytes))
-      if (useGlobalBlock) {
+      if (useGlobalBlock || !this.#machine.install_trampolines()) {
+        // A very large image can exceed the range of an immediate B.
+        // Include its direct branch targets before enabling split stops.
+        if (!useGlobalBlock) this.oil.indexTranslations(this.#machine,code,image.base+start)
         this.#installGlobalBlockHook()
-      } else {
-        this.#installSplitTrampolines()
       }
       this.hooks.push(cpu.hook_add(uc.HOOK_MEM_READ_UNMAPPED | uc.HOOK_MEM_WRITE_UNMAPPED | uc.HOOK_MEM_WRITE_PROT,(_,kind,address,size)=>{
         // The Wasm callback carries a signed i64. Print the original ARM64
@@ -160,7 +136,7 @@ export class Arm64 {
         this.fault = {kind,address:hex(BigInt.asUintN(64,BigInt(address))),size}
         return false
       }))
-      if (this.#wasmMem && this.options.jit !== false) this.#initJit()
+      if (useJit) this.#initJit()
     } catch (e) { this.close(); throw e }
   }
   #u8() {
@@ -173,26 +149,99 @@ export class Arm64 {
     if (buf !== this.#memBuf) { this.#memBuf = buf; this.#memU8 = new Uint8Array(buf); this.#memDV = new DataView(buf) }
     return this.#memDV
   }
-  #getU64(hp) {
-    return this.#wasmMem ? this.#dv().getBigUint64(hp, true) : BigInt.asUintN(64, this.#rawUc.getValue(hp, 'i64'))
-  }
-  #setU64(hp, val) {
-    if (this.#wasmMem) {
-      const dv = this.#dv()
-      if (typeof val === 'number' && val >= 0 && val <= 0x1fffffffffffff) {
-        dv.setUint32(hp, val >>> 0, true)
-        dv.setUint32(hp + 4, (val / 4294967296) >>> 0, true)
-      } else {
-        dv.setBigUint64(hp, BigInt.asUintN(64, BigInt(val)), true)
+  #machineTransfers() {
+    // Oil supplies byte offsets into the RW stub mapping. Host pointers
+    // never enter an Oil table or an ARM64 register.
+    const address = (off, size) => {
+      if (!this.#stubDataPtr || off < 0 || off + size > this.#stubLayout.dataSize) {
+        throw new Error('Invalid ARM64 stub data transfer')
       }
-    } else this.#rawUc.setValue(hp, val, 'i64')
-  }
-  #getI8(hp) {
-    return this.#wasmMem ? this.#u8()[hp] : (this.#rawUc.getValue(hp, 'i8') & 0xff)
-  }
-  #setI8(hp, val) {
-    if (this.#wasmMem) this.#u8()[hp] = val & 0xff
-    else this.#rawUc.setValue(hp, val & 0xff, 'i8')
+      return this.#stubDataPtr + off
+    }
+    const uc = this.#rawUc
+    let trampolines = 0, capacity = 0
+    return {
+      imageRange: (lo, hi, immutable, code) => {
+        if (immutable) {
+          if (!this.#roRanges.length) { this.#roStart = lo; this.#roEnd = hi }
+          this.#roRanges.push(lo, hi)
+        }
+        if (code) this.#execRanges.push(lo, hi)
+      },
+      mapTrampolines: (base, size) => {
+        trampolines = this.#mapZero(base, size, 5)
+        capacity = size
+      },
+      patchSplit: (off, slot, forward, back) => {
+        if (!trampolines || slot + 8 > capacity) throw new Error('Invalid ARM64 split trampoline')
+        // Patch only the Unicorn mapping. The JIT reads the original image.
+        const original = this.#imageView.getUint32(off, true)
+        uc.setValue(trampolines + slot, original | 0, 'i32')
+        uc.setValue(trampolines + slot + 4, back | 0, 'i32')
+        uc.setValue(this.#imgPtr + off, forward | 0, 'i32')
+      },
+      word: off => {
+        const p = address(off, 8)
+        return this.#wasmMem ? this.#dv().getBigUint64(p, true) : uc.getValue(p, 'i64')
+      },
+      write: (off, cells, first, n) => {
+        const p = address(off, n * 8)
+        if (this.#wasmMem) {
+          const dv = this.#dv()
+          for (let i = 0; i < n; i++) dv.setBigUint64(p + i * 8, cells[first + i], true)
+        } else {
+          for (let i = 0; i < n; i++) uc.setValue(p + i * 8, cells[first + i], 'i64')
+        }
+      },
+      byte: off => {
+        const p = address(off, 1)
+        return this.#wasmMem ? this.#u8()[p] : uc.getValue(p, 'i8') & 255
+      },
+      putByte: (off, value) => {
+        const p = address(off, 1)
+        if (this.#wasmMem) this.#u8()[p] = value
+        else uc.setValue(p, value, 'i8')
+      },
+      clear: (off, n) => this.#zeroMem(address(off, n), n),
+      bucket: (i, owner) => {
+        // Publish the byte filter and corresponding pointer together.
+        if (!this.#stubDataPtr || i >= this.#stubLayout.filterSize) throw new Error('Invalid ARM64 ownership bucket')
+        const flag = this.#stubDataPtr + i, p = this.#stubDataPtr + this.#stubLayout.freshPtr + i * 8
+        if (this.#wasmMem) {
+          const dv = this.#dv()
+          dv.setUint8(flag, owner ? 1 : 0)
+          dv.setUint32(p, owner, true)
+          dv.setUint32(p + 4, owner / 4294967296, true)
+        } else {
+          uc.setValue(flag, owner ? 1 : 0, 'i8')
+          uc.setValue(p, BigInt(owner), 'i64')
+        }
+      },
+      burst: (cells, slot, slice) => {
+        const jit = this.#jit
+        const exit = jit.runBurstFast(cells[slot], cells[slot + 1], cells[slot + 2], slice)
+        cells[slot] = jit.lastNextPc
+        cells[slot + 3] = BigInt(jit.lastExecuted)
+        cells[slot + 4] = BigInt(jit.lastBlocks)
+        return exit
+      },
+      compile: pc => {
+        const bounds = this.#codeBounds(pc)
+        return !!bounds && this.#jit.ensureCompiled(pc, this.#readCodeU32, bounds[0], bounds[1])
+      },
+      step: (cells, slot) => {
+        // Limit the translator itself to one instruction even at the
+        // beginning of a very long straight-line SIMD transfer.
+        const pc = cells[slot]
+        this.#jit.stats.bailouts++
+        this.#syncToUnicorn()
+        const status = uc._uc_emu_start(this.handle, pc, pc + 4n, 0n, 1)
+        this.#syncFromUnicorn()
+        cells[slot] = this.#dv().getBigUint64(this.#jit.statePtr + OFF_PC, true)
+        return status
+      },
+      halt: pc => this.#dv().setBigUint64(this.#jit.statePtr + OFF_PC, pc, true),
+    }
   }
   #zeroMem(hp, len) {
     if (this.#wasmMem) this.#u8().fill(0, hp, hp + len)
@@ -239,14 +288,9 @@ export class Arm64 {
       dv.setInt32(sb + 304 + i * 4, uc['ARM64_REG_Q' + i], true)
       dv.setInt32(sb + 432 + i * 4, sp + OFF_V + i * 16, true)
     }
-    // Check that rwImgBase..rwImgBase+rwImgSize does not overlap any RO range
-    let rwBase = this.#rwImgBase, rwSize = this.#rwImgSize
-    for (let i = 0; i < this.#roRanges.length; i += 2) {
-      if (rwBase < this.#roRanges[i + 1] && rwBase + rwSize > this.#roRanges[i]) { rwBase = 0; rwSize = 0; break }
-    }
     jit.setLayout({
       imgBase: this.#imgBase, imgSize: this.#imgEnd - this.#imgBase, imgPtr: this.#imgPtr,
-      rwBase, rwSize,
+      rwBase: this.#machine.writable_start(), rwSize: this.#machine.writable_size(),
       stackPtr: this.#stackPtr, dyldPtr: this.#dyldPtr,
       stubDataPtr: this.#stubDataPtr, stubDataSize: this.#stubLayout?.dataSize ?? 0,
       stubCodePtr: this.#stubCodePtr, stubCodeSize: this.#stubLayout?.codeSize ?? 0,
@@ -303,81 +347,29 @@ export class Arm64 {
     const retPc = BigInt(this.returnAddress)
     // Fall back to Unicorn directly when block hook tracing, translation splits, or explicit step count are active
     if (!jit || this.options.block || count !== 0 || until !== retPc) {
+      if (!count || this.options.block) this.ensureBlockHook()
       if (this.#jitRegsLive) this.#syncToUnicorn()
       const st = uc._uc_emu_start(this.handle, begin, until, timeout, count)
       if (this.#jitRegsLive) this.#syncFromUnicorn()
       return st
     }
-    let pc = begin
-    const lastSym = BigInt(this.#machine.last_symbol())
-    const deadlineUs = this.#machine.deadline()
     const threshold = this.options.jitThreshold ?? 1
     // Optional Tier-0 entry: run cold __TEXT entries in Unicorn when jitThreshold > 1
-    const startNum = Number(pc)
+    const startNum = Number(begin)
     if (threshold > 1 && Number.isSafeInteger(startNum) && !jit.isCompiled(startNum) &&
         !(this.#stubCodePtr && startNum >= this.#stubLayout.code && startNum < this.#stubLayout.code + this.#stubCursor)) {
       const bounds = (startNum & 3) === 0 ? this.#codeBounds(startNum) : null
       if (bounds && !jit.blacklisted.has(startNum) && jit.bumpHot(startNum) < threshold) {
         jit.stats.tier0Runs++
+        // The threshold can change between guest events.
+        this.ensureBlockHook()
         this.#syncToUnicorn()
-        const st = uc._uc_emu_start(this.handle, pc, until, 0n, 0)
+        const st = uc._uc_emu_start(this.handle, begin, until, 0n, 0)
         this.#syncFromUnicorn()
-        if (!this.#hasGlobalBlockHook) this.#unhookedRuns++
         return st
       }
     }
-    for (;;) {
-      const used = this.#machine.instructions()
-      const limit = this.#machine.limit()
-      const rem = limit - used
-      if (rem < 0) {
-        this.#dv().setBigUint64(jit.statePtr + OFF_PC, pc, true)
-        this.#machine.record_jit(0, 0, true)
-        return 0
-      }
-      const slice = Math.min(rem + 1, 65536)
-      const exit = jit.runBurstFast(pc, until, lastSym, slice)
-      const executed = jit.lastExecuted, blocks = jit.lastBlocks
-      pc = jit.lastNextPc
-      if (executed > 0 || blocks > 0) {
-        const checkTime = deadlineUs <= 0 || exit === EXIT_BUDGET || executed >= 4096 || ((++this.#jitBurstTick & 15) === 0)
-        const timedOut = checkTime && Math.floor(performance.now() * 1000) > deadlineUs
-        this.#machine.record_jit(executed, blocks, timedOut)
-        if (this.#machine.exhausted()) return 0
-      }
-      if (exit === EXIT_STOP) return 0
-      if (exit === EXIT_SYMBOL) return uc.ERR_FETCH_PROT
-      if (exit === EXIT_BUDGET) {
-        if (Math.floor(performance.now() * 1000) > deadlineUs) {
-          this.#machine.record_jit(0, 0, true)
-          return 0
-        }
-        continue
-      }
-      if (exit === EXIT_UNCOMPILED) {
-        const pcNum = Number(pc)
-        const bounds = Number.isSafeInteger(pcNum) && (pcNum & 3) === 0 ? this.#codeBounds(pcNum) : null
-        if (bounds && jit.ensureCompiled(pcNum, this.#readCodeU32, bounds[0], bounds[1])) {
-          continue
-        }
-      }
-      // Single-step bailout to Unicorn (100% sound for faults, unsupported insns, cross-chunk accesses).
-      // Pass pc + 4n as until so Unicorn's TCG translator never translates past this single instruction
-      // (preventing TCG buffer overflow if a bailout lands mid-block inside a large straight-line SIMD copy).
-      jit.stats.bailouts++
-      this.#syncToUnicorn()
-      const st = uc._uc_emu_start(this.handle, pc, pc + 4n, 0n, 1)
-      this.#syncFromUnicorn()
-      if (st !== 0) return st
-      if (this.#machine.exhausted()) return 0
-      if (!this.#hasGlobalBlockHook) {
-        this.#machine.record_jit(1, 1, Math.floor(performance.now() * 1000) > deadlineUs)
-        if (this.#machine.exhausted()) return 0
-      }
-      pc = this.#dv().getBigUint64(jit.statePtr + OFF_PC, true)
-      if (pc === retPc || pc === until) return 0
-      if (pc > retPc && pc <= lastSym && (pc & 511n) === 0n) return uc.ERR_FETCH_PROT
-    }
+    return this.#machine.run_bursts(begin, this.#hasGlobalBlockHook)
   }
   #initRegBatches() {
     const {uc} = this, b = this.#regBuf
@@ -397,10 +389,14 @@ export class Arm64 {
   }
   #initStubs() {
     const {uc} = this, m = this.#machine
-    const L = {}
-    for (let i = 0; i < LAYOUT_KEYS.length; i++) L[LAYOUT_KEYS[i]] = m.stub_layout(i)
-    this.#stubLayout = L
-    this.#stubBufSlot = m.stub_buf()
+    const L = this.#stubLayout = {
+      code: m.stub_layout(0), codeSize: m.stub_layout(1),
+      filter: m.stub_layout(2), dataSize: m.stub_layout(3),
+      filterSize: m.stub_layout(4), freshPtr: m.stub_layout(22),
+    }
+    this.#stubInstructions = m.bytes.subarray(m.stub_buf() * 8)
+    this.#stubArguments = m.stub_arguments()
+    this.#freshInput = m.bytes.subarray(m.fresh_input(), m.fresh_input() + 65536)
     const codePtr = uc._malloc(L.codeSize)
     const dataPtr = uc._malloc(L.dataSize)
     if (!codePtr || !dataPtr) {
@@ -412,8 +408,6 @@ export class Arm64 {
     this.#mappedPtrs.push(codePtr, dataPtr)
     this.#stubCodePtr = codePtr
     this.#stubDataPtr = dataPtr
-    this.#stubConstByTrap = new Map()
-    this.#stubTrapKind = new Map()
     this.#metaSafePoisoned = new Set()
     uc.writeArrayToMemory(zeroBuffer.subarray(0, L.codeSize), codePtr)
     uc.writeArrayToMemory(zeroBuffer.subarray(0, L.dataSize), dataPtr)
@@ -421,12 +415,8 @@ export class Arm64 {
     const s2 = uc._uc_mem_map_ptr(this.handle, BigInt(L.filter), BigInt(L.dataSize), 3, dataPtr)
     if (s1 || s2) throw new Error('Cannot map ARM64 stub pages')
     // Intercept splitLayout, page, building, readerSpecializations, and custom observeCopy so native stubs stay 100% sound.
-    const flagsPtr = dataPtr + L.flags
-    const freshPtrBase = dataPtr + L.freshPtr
     let splitVal, pageVal, buildingVal, readersVal, customObserve, obsCustom = false
-    const updateObsFlag = () => {
-      this.#setI8(flagsPtr, (obsCustom || splitVal || pageVal?.type === 'Picker') ? 1 : 0)
-    }
+    const updateObsFlag = () => m.observe_copy(obsCustom, !!splitVal, pageVal?.type === 'Picker')
     Object.defineProperty(this, 'splitLayout', {
       configurable: true, enumerable: true,
       get() { return splitVal },
@@ -442,16 +432,7 @@ export class Arm64 {
       get() { return buildingVal },
       set(v) {
         buildingVal = v
-        this.#setI8(flagsPtr + 3, v ? 1 : 0)
-        this.#stubObsRegSlot = 0
-        if (this.#wasmMem) {
-          this.#u8().fill(0, flagsPtr + 32, flagsPtr + 64)
-        } else {
-          uc.setValue(flagsPtr + 32, 0n, 'i64')
-          uc.setValue(flagsPtr + 40, 0n, 'i64')
-          uc.setValue(flagsPtr + 48, 0n, 'i64')
-          uc.setValue(flagsPtr + 56, 0n, 'i64')
-        }
+        m.observe_building(!!v)
       },
     })
     Object.defineProperty(this, 'readerSpecializations', {
@@ -459,7 +440,7 @@ export class Arm64 {
       get() { return readersVal },
       set(v) {
         readersVal = v
-        this.#setI8(flagsPtr + 4, v ? 1 : 0)
+        m.observe_readers(!!v)
       },
     })
     const protoObserve = Object.getPrototypeOf(this).observeCopy
@@ -468,533 +449,88 @@ export class Arm64 {
       get() { return customObserve ?? protoObserve },
       set(fn) { customObserve = fn; obsCustom = true; updateObsFlag() },
     })
-    // Wrap allocations to also resolve slab-allocated objects via their 16B header.
     const baseAllocs = this.arena.allocations
-    const slabSizeOf = p => {
-      if (!Number.isSafeInteger(p) || p < HEAP_BASE + 16 || p >= this.heapEnd || (p & 15) !== 0) return undefined
-      const hp = this.#hostPtr(p - 16, 16)
-      if (!hp || (hp & 7) !== 0) return undefined
-      if (this.#getU64(hp + 8) !== SLAB_MAGIC_2) return undefined
-      const w0 = this.#getU64(hp)
-      if (Number(w0 >> 32n) !== SLAB_MAGIC_HI) return undefined
-      return Number(w0 & 0xffffffffn)
-    }
+    const slabLink = p => Number.isSafeInteger(p) ? m.slab_length(p, this.heapEnd) : 0
     this.allocations = {
-      get: p => baseAllocs.get(p) ?? slabSizeOf(p),
-      has: p => baseAllocs.has(p) || slabSizeOf(p) !== undefined,
+      get: p => {
+        const size = baseAllocs.get(p)
+        if (size !== undefined) return size
+        const link = slabLink(p)
+        return link ? link - 1 : undefined
+      },
+      has: p => baseAllocs.has(p) || slabLink(p) !== 0,
       get size() { return baseAllocs.size },
     }
-    // Keep STUB_FILTER, STUB_FRESH_PTR, and STUB_FRESH_FLAG synchronized with freshCollections (host + guest slab).
     const cols = this.arena.collections
-    const filterCounts = new Uint16Array(STUB_FILTER_SIZE)
-    const bucketPtr = new Float64Array(STUB_FILTER_SIZE)
-    let filterDirty = false
-    const heapBase = this.arena.base, heapLimit = heapBase + this.arena.capacity
-    const syncBucket = idx => {
-      if (filterCounts[idx] === 1 && this.#getU64(freshPtrBase + idx * 8) === 0n) {
-        cols.delete(bucketPtr[idx])
-        filterCounts[idx] = 0
-        bucketPtr[idx] = 0
-      }
-    }
-    const guestDirtyFlag = () => this.#getI8(flagsPtr + 2)
-    const clearFilter = () => {
-      const guestDirty = guestDirtyFlag() !== 0
-      this.#setI8(flagsPtr + 1, 0)
-      this.#setI8(flagsPtr + 2, 0)
-      if (filterDirty || guestDirty) {
-        if (filterDirty) { filterCounts.fill(0); bucketPtr.fill(0) }
-        this.#zeroMem(dataPtr, STUB_FILTER_SIZE)
-        this.#zeroMem(freshPtrBase, STUB_FRESH_PTR_SIZE)
-        filterDirty = false
-      }
-    }
     this.arena.collections = {
-      add: p => {
-        if (p >= heapBase && p < heapLimit && (p & 15) === 0) {
-          const idx = ((p - heapBase) >>> 4) & 16383
-          syncBucket(idx)
-          cols.add(p)
-          const prev = this.#getU64(freshPtrBase + idx * 8)
-          if (prev >= 0x8000000000000000n) {
-            const guestPtr = Number(prev & 0xffffffffffffn)
-            cols.add(guestPtr)
-            filterCounts[idx]++
-          }
-          const c = ++filterCounts[idx]
-          if (c === 1) {
-            bucketPtr[idx] = p
-            this.#setI8(dataPtr + idx, 1)
-            this.#setU64(freshPtrBase + idx * 8, BigInt(p))
-            if (!filterDirty) { this.#setI8(flagsPtr + 1, 1); filterDirty = true }
-          } else {
-            bucketPtr[idx] = 0
-            this.#setU64(freshPtrBase + idx * 8, 1n)
-          }
-        } else cols.add(p)
-      },
-      has: p => {
-        if (p >= heapBase && p < heapLimit && (p & 15) === 0) {
-          const idx = ((p - heapBase) >>> 4) & 16383
-          syncBucket(idx)
-          if (cols.has(p)) return true
-          const cur = this.#getU64(freshPtrBase + idx * 8)
-          return cur === (BigInt(p) | 0x8000000000000000n)
-        }
-        return cols.has(p)
-      },
-      delete: p => {
-        if (p >= heapBase && p < heapLimit && (p & 15) === 0) {
-          const idx = ((p - heapBase) >>> 4) & 16383
-          syncBucket(idx)
-          const removed = cols.delete(p)
-          if (removed) {
-            if (cols.size === 0 && this.#getI8(flagsPtr + 2) === 0) clearFilter()
-            else if (filterCounts[idx] > 0 && --filterCounts[idx] === 0) {
-              bucketPtr[idx] = 0
-              this.#setI8(dataPtr + idx, 0)
-              this.#setU64(freshPtrBase + idx * 8, 0n)
-            }
-            return true
-          }
-          const cur = this.#getU64(freshPtrBase + idx * 8)
-          if (cur === (BigInt(p) | 0x8000000000000000n)) {
-            this.#setI8(dataPtr + idx, 0)
-            this.#setU64(freshPtrBase + idx * 8, 0n)
-            return true
-          }
-          return false
-        }
-        return cols.delete(p)
-      },
-      retain: raw => {
-        const p = Number(BigInt(raw) & 0xffffffffffffn)
-        if (p >= heapBase && p < heapLimit && (p & 15) === 0) {
-          const idx = ((p - heapBase) >>> 4) & 16383
-          syncBucket(idx)
-          const removed = cols.retain(raw)
-          if (removed) {
-            if (cols.size === 0 && this.#getI8(flagsPtr + 2) === 0) clearFilter()
-            else if (filterCounts[idx] > 0 && --filterCounts[idx] === 0) {
-              bucketPtr[idx] = 0
-              this.#setI8(dataPtr + idx, 0)
-              this.#setU64(freshPtrBase + idx * 8, 0n)
-            }
-            return true
-          }
-          const cur = this.#getU64(freshPtrBase + idx * 8)
-          if (cur === (BigInt(p) | 0x8000000000000000n)) {
-            this.#setI8(dataPtr + idx, 0)
-            this.#setU64(freshPtrBase + idx * 8, 0n)
-            return true
-          }
-          return false
-        }
-        return cols.retain(raw)
-      },
-      clear: () => { cols.clear(); clearFilter() },
-      syncAlias: p => {
-        if (p >= heapBase && p < heapLimit && (p & 15) === 0) {
-          const idx = ((p - heapBase) >>> 4) & 16383
-          syncBucket(idx)
-          if (filterCounts[idx] > 0 && --filterCounts[idx] === 0) {
-            bucketPtr[idx] = 0
-            this.#setI8(dataPtr + idx, 0)
-            this.#setU64(freshPtrBase + idx * 8, 0n)
-          } else {
-            const cur = this.#getU64(freshPtrBase + idx * 8)
-            if ((cur & 0xffffffffffffn) === BigInt(p)) {
-              this.#setI8(dataPtr + idx, 0)
-              this.#setU64(freshPtrBase + idx * 8, 0n)
-            }
-          }
-        }
-      },
-      get size() { return cols.size + (guestDirtyFlag() !== 0 ? 1 : 0) },
+      add: m.acquire_fresh, has: m.unique_fresh,
+      delete: m.publish_fresh, retain: m.publish_fresh,
+      clear: m.clear_fresh, syncAlias: m.sync_alias,
+      get size() { return cols.size + Number(m.has_guest_fresh()) },
     }
   }
   hasGuestFresh() {
-    return this.#stubDataPtr !== 0 && this.#getI8(this.#stubDataPtr + this.#stubLayout.flags + 2) !== 0
+    return !!this.#stubDataPtr && this.#machine.has_guest_fresh()
   }
   scanGuestFresh(bytes) {
-    if (!this.#stubDataPtr || bytes.length < 6) return
-    const dataPtr = this.#stubDataPtr, L = this.#stubLayout
-    if (this.#wasmMem) {
-      const u8 = this.#u8()
-      if (u8[dataPtr + L.flags + 1] === 0) return
-      const dv = this.#dv()
-      const freshPtrBase = dataPtr + L.freshPtr
-      const len = bytes.length
-      for (let i = 4; i + 1 < len; i++) {
-        if (bytes[i] === 2 && bytes[i + 1] === 0) {
-          const b0 = bytes[i - 4]
-          if ((b0 & 15) !== 0) continue
-          const off = (b0 | (bytes[i - 3] << 8) | (bytes[i - 2] << 16) | (bytes[i - 1] << 24)) >>> 0
-          if (off < HEAP_SIZE) {
-            const idx = (off >>> 4) & 16383
-            const eOff = freshPtrBase + idx * 8
-            const lo = dv.getUint32(eOff, true), hi = dv.getUint32(eOff + 4, true)
-            if ((lo | hi) === 0) continue
-            if (lo === off && hi === 0x80000002) {
-              dv.setUint32(eOff, 0, true); dv.setUint32(eOff + 4, 0, true)
-              u8[dataPtr + idx] = 0
-            } else if ((lo === off && hi === 2) || (lo === 1 && hi === 0)) {
-              this.arena.collections.syncAlias?.(HEAP_BASE + off)
-            }
-          }
-        }
+    if (!this.#stubDataPtr || bytes.length < 6 || !this.#machine.has_fresh_filter()) return
+    // Five bytes of overlap cover every unaligned six-byte heap pointer.
+    const buf = this.#freshInput
+    try {
+      for (let i = 0; i + 6 <= bytes.length; i += buf.length - 5) {
+        const part = bytes.length <= buf.length ? bytes : bytes.subarray(i, i + buf.length)
+        buf.set(part)
+        this.#machine.scan_fresh(part.length)
       }
-      return
-    }
-    if (this.#getI8(dataPtr + L.flags + 1) === 0) return
-    const freshPtrBase = dataPtr + L.freshPtr
-    for (let i = 4; i + 1 < bytes.length; i++) {
-      if (bytes[i] === 2 && bytes[i + 1] === 0) {
-        const b0 = bytes[i - 4]
-        if ((b0 & 15) !== 0) continue
-        const off = (b0 | (bytes[i - 3] << 8) | (bytes[i - 2] << 16) | (bytes[i - 1] << 24)) >>> 0
-        if (off < HEAP_SIZE) {
-          const idx = (off >>> 4) & 16383
-          const cur = this.#getU64(freshPtrBase + idx * 8)
-          const raw = BigInt(HEAP_BASE + off)
-          if (cur === (raw | 0x8000000000000000n)) {
-            this.#setU64(freshPtrBase + idx * 8, 0n)
-            this.#setI8(dataPtr + idx, 0)
-          } else if (cur === raw || cur === 1n) {
-            this.arena.collections.syncAlias?.(HEAP_BASE + off)
-          }
-        }
-      }
-    }
-  }
-  #commitStub(count) {
-    const L = this.#stubLayout, bytes = count * 4
-    if (!count || this.#stubCursor + bytes > L.codeSize) return 0
-    const off = this.#stubCursor
-    this.#stubCursor += bytes
-    const base = this.#stubCodePtr + off
-    const cells = this.#machine.cells, start = this.#stubBufSlot
-    if (this.#wasmMem) {
-      const dv = this.#dv()
-      for (let i = 0; i < count; i++) dv.setInt32(base + i * 4, Number(cells[start + i]) | 0, true)
-    } else {
-      const uc = this.#rawUc
-      for (let i = 0; i < count; i++) uc.setValue(base + i * 4, Number(cells[start + i]) | 0, 'i32')
-    }
-    return L.code + off
+    } finally { buf.fill(0, 0, Math.min(buf.length, bytes.length)) }
   }
   #allocateStub(name) {
-    const m = this.#machine, kind = m.classify_stub(name)
-    if (!kind) return 0
-    if ((kind === 7 || kind === 54) && this.options.style) return 0
-    if ((kind === 42 || kind === 43) && this.options.mangled) return 0
-    const L = this.#stubLayout, pc = L.code + this.#stubCursor
-    if (kind <= 7 || kind === 10 || kind === 39) {
-      return this.#commitStub(m.build_stub(kind, pc, 0, 0))
-    }
-    if (kind === 30 || kind === 31) {
-      if (this.#stubConstCount >= STUB_CONSTS_MAX) return 0
-      const dyld = m.new_symbol()
-      if (!dyld) throw new Error('Too many framework symbols')
-      const slot = this.#stubConstCount
-      const addr = this.#commitStub(m.build_stub(kind, pc, dyld, slot))
-      if (!addr) return dyld
-      this.#stubConstCount++
-      this.names.set(dyld, name)
-      this.#stubConstByTrap.set(dyld, slot)
-      if (dyld > this.#stubConstMaxPc) this.#stubConstMaxPc = dyld
-      return addr
-    }
-    const extra = kind === 53 ? m.stub_insn(0) : 0
-    const dyld = m.new_symbol()
-    if (!dyld) throw new Error('Too many framework symbols')
-    const addr = this.#commitStub(m.build_stub(kind, pc, dyld, extra))
-    if (!addr) return dyld
-    this.names.set(dyld, name)
-    if (kind === 9 || (kind >= 23 && kind <= 29) || kind === 34 || kind === 35 ||
-        (kind >= 40 && kind <= 43) || kind === 48 || (kind >= 50 && kind <= 57) ||
-        kind === 59 || (kind >= 61 && kind <= 63) || kind >= 128) {
-      this.#stubTrapKind.set(dyld, kind === 53 ? (53 | (extra << 8)) : kind)
-      if (dyld > this.#stubTrapMaxPc) this.#stubTrapMaxPc = dyld
-    }
-    return addr
+    const m = this.#machine
+    const pc = m.allocate_stub(name, !!this.options.style, !!this.options.mangled)
+    if (pc < this.#stubLayout.code) return pc
+    const end = m.stub_cursor(), dyld = m.stub_binding()
+    const code = this.#stubInstructions.subarray(0, end - this.#stubCursor)
+    const dest = this.#stubCodePtr + this.#stubCursor
+    if (this.#wasmMem) this.#u8().set(code, dest)
+    else this.#rawUc.writeArrayToMemory(code, dest)
+    this.#stubCursor = end
+    if (dyld) this.names.set(dyld, name)
+    return pc
   }
   markTaggedEnum(meta) {
-    if (this.#stubDataPtr && Number.isSafeInteger(meta)) {
-      const idx = (meta >>> 4) & 2047, off = this.#stubDataPtr + this.#stubLayout.enums + idx * 8
-      const prev = this.#getU64(off)
-      const info = this.typesByAddress?.get(meta)
-      const size = this.sizeOf?.(meta) ?? 0
-      const entry = (info?.enumTag && size > 0 && size < 65536 && (prev === 0n || (prev & 0xffffffffffffn) === BigInt(meta)))
-        ? ((BigInt(size) << 48n) | BigInt(meta)) : 1n
-      this.#setU64(off, entry)
-    }
+    if (this.#stubDataPtr && Number.isSafeInteger(meta)) this.#machine.mark_tagged_enum(meta)
   }
   markMetaSafe(meta, resilientWidth = 0) {
-    if (this.#stubDataPtr && Number.isSafeInteger(meta) && !this.#metaSafePoisoned.has(meta)) {
-      const w = resilientWidth || (this.sizeOf?.(meta) ?? 0)
-      if (w >= 0 && w <= 2048) {
-        const entry = this.typesByAddress?.get(meta)
-        const noScan = entry && ((entry.key && this.#machine.no_fresh_scan(entry.key)) || (!entry.typeref && entry.name && this.#machine.no_fresh_scan(entry.name))) ? 0x8000n : 0n
-        const idx = ((meta >>> 4) ^ (meta >>> 15)) & 2047
-        const packed = ((BigInt(w) | noScan) << 48n) | BigInt(meta)
-        this.#setU64(this.#stubDataPtr + this.#stubLayout.metaSafe + idx * 8, packed)
-      }
-    }
+    if (!this.#stubDataPtr || !Number.isSafeInteger(meta) || this.#metaSafePoisoned.has(meta)) return
+    const width = resilientWidth || (this.sizeOf?.(meta) ?? 0)
+    if (!Number.isSafeInteger(width)) return
+    const entry = this.typesByAddress?.get(meta)
+    this.#machine.mark_copy(meta, width, copyName(entry?.key), entry?.typeref ? '' : copyName(entry?.name))
   }
   clearMetaSafe(meta) {
-    if (this.#stubDataPtr && Number.isSafeInteger(meta)) {
-      const idx = ((meta >>> 4) ^ (meta >>> 15)) & 2047, L = this.#stubLayout
-      this.#setU64(this.#stubDataPtr + L.metaSafe + idx * 8, 0n)
-      this.#setU64(this.#stubDataPtr + L.payloadSafe + ((meta >>> 4) & 2047) * 8, 0n)
-    }
+    if (this.#stubDataPtr && Number.isSafeInteger(meta)) this.#machine.invalidate_meta(meta, true)
   }
   poisonMetaSafe(meta) {
     if (this.#stubDataPtr && Number.isSafeInteger(meta)) {
       this.#metaSafePoisoned.add(meta)
-      const idx = ((meta >>> 4) ^ (meta >>> 15)) & 2047
-      this.#setU64(this.#stubDataPtr + this.#stubLayout.metaSafe + idx * 8, 0n)
+      this.#machine.invalidate_meta(meta, false)
     }
   }
   beforeStubDispatch(pc) {
-    if (!this.#stubDataPtr || pc > this.#stubTrapMaxPc) return null
-    const raw = this.#stubTrapKind.get(pc)
-    if (!raw) return null
-    const kind = raw & 255
-    if (kind === 23 || kind === 24 || kind === 25 || kind === 41) return { kind, a: this.x(0) }
-    if (kind === 26 || kind === 29) return { kind, a: this.x(1) }
-    if (kind === 27) return { kind, a: this.x(1), b: this.x(2) }
-    if (kind === 28) return { kind, a: this.x(2) }
-    if (kind === 34 || kind === 59) return { kind: 34 }
-    if (kind === 35) return { kind, a: this.x(20) }
-    if (kind === 9 || kind === 40 || kind === 48 || kind === 50 || kind === 51 || kind === 56) return { kind }
-    if (kind === 42) return { kind, a: this.x(0), b: this.x(1) }
-    if (kind === 43) return { kind: 42, a: this.x(1), b: this.x(2) }
-    if (kind === 52) return { kind, a: this.x(8) }
-    if (kind === 53) { const s = this.x(20); return { kind, a: s ? this.ptr(s) : 0, b: this.x(8), c: raw >>> 8 } }
-    if (kind === 54) return { kind, a: this.reg(0), b: this.reg(1), c: this.reg('D0') }
-    if (kind === 55) return { kind, c: this.reg('D0') }
-    if (kind === 57) { const s = this.x(20); return { kind, a: s ? this.ptr(s) : 0, b: this.x(8) } }
-    if (kind === 61) return { kind, a: this.reg(0), b: this.reg(1), c: this.x(8) }
-    if (kind === 62) { const s = this.x(20); return { kind, a: s ? this.ptr(s) : 0 } }
-    if (kind === 63 || kind === 131) return { kind: 63, a: this.x(0), b: this.x(20) }
-    if (kind === 128) { const src = this.x(1); return { kind, a: src ? this.ptr(src + 24) : 0, b: this.x(2), c: this.x(3) } }
-    if (kind === 129) return { kind, a: this.x(0) }
-    if (kind === 130) return { kind, a: this.x(2) }
-    if (kind === 132) { const s = this.x(20); return { kind, a: s ? this.ptr(s + 8) : 0 } }
-    return null
-  }
-  #refillSlab() {
-    const flagsPtr = this.#stubDataPtr + this.#stubLayout.flags
-    const cur = this.#getU64(flagsPtr + 16)
-    const end = this.#getU64(flagsPtr + 24)
-    if (cur === 0n || end - cur < 16384n) {
-      if (this.arena.capacity - this.arena.heap.used() > 2097152) {
-        try {
-          const slab = this.alloc(SLAB_BYTES)
-          this.#setU64(flagsPtr + 16, BigInt(slab))
-          this.#setU64(flagsPtr + 24, BigInt(slab + SLAB_BYTES))
-        } catch {}
-      }
-    }
+    if (!this.#stubDataPtr) return null
+    const fields = this.#machine.capture_stub(pc)
+    if (!fields) return null
+    const cells = this.#machine.cells, base = this.#stubArguments
+    const pre = { kind: fields & 255 }
+    if (fields & 256) pre.a = fields & 2048 ? cells[base] : Number(cells[base])
+    if (fields & 512) pre.b = fields & 4096 ? cells[base + 1] : Number(cells[base + 1])
+    if (fields & 1024) pre.c = fields & 8192 ? cells[base + 2] : Number(cells[base + 2])
+    return pre
   }
   cacheStubResult(pc, pre) {
-    const L = this.#stubLayout
-    if (pre) {
-      const dataPtr = this.#stubDataPtr
-      const {kind, a, b, c} = pre
-      if (kind === 23) {
-        if (Number.isSafeInteger(a) && a > 0) {
-          const entry = this.typesByAddress?.get(a)
-          if (entry?.name !== '__DataStorage') {
-            const allocKind = entry?.name === '_ContiguousArrayStorage' ? 2n : 1n
-            this.#setU64(dataPtr + L.alloc + ((a >>> 4) & 2047) * 8, (allocKind << 48n) | BigInt(a))
-          }
-        }
-        this.#refillSlab()
-      } else if (kind === 9) {
-        const ss = this.metadata?.get('SS')
-        if (ss) this.#setU64(dataPtr + L.flags + 88, BigInt(ss))
-      } else if (kind === 40 || kind === 48 || kind === 56) {
-        this.#refillSlab()
-      } else if (kind === 24) {
-        const size = this.reg(0)
-        if (size > 0n && Number.isSafeInteger(a) && a >= HEAP_BASE && a < this.heapEnd && (a & 15) === 0) {
-          const off = dataPtr + L.mallocSize + ((a >>> 4) & 2047) * 16
-          this.#setU64(off, BigInt(a)); this.#setU64(off + 8, size)
-        }
-      } else if (kind === 25) {
-        const path = this.reg(0)
-        if (path !== 0n && Number.isSafeInteger(a) && a > 0) {
-          const off = dataPtr + L.keypath + ((a >>> 2) & 1023) * 16
-          this.#setU64(off, BigInt(a)); this.#setU64(off + 8, path)
-        }
-      } else if (kind === 26 || kind === 41) {
-        const res = this.reg(0)
-        if (res !== 0n && Number.isSafeInteger(a) && a > 0) {
-          const off = dataPtr + (kind === 26 ? L.opaque : L.witness) + (((a >>> 4) ^ (a >>> 14)) & 1023) * 16
-          this.#setU64(off, BigInt(a)); this.#setU64(off + 8, res)
-        }
-      } else if (kind === 42) {
-        const res = this.reg(0)
-        if (res !== 0n && Number.isSafeInteger(a) && a > 0 && Number.isSafeInteger(b) && b >= 0) {
-          const off = dataPtr + L.mangled + (((a >>> 2) ^ b) & 1023) * 32
-          this.#setU64(off, BigInt(a)); this.#setU64(off + 8, BigInt(b)); this.#setU64(off + 16, res)
-        }
-      } else if (kind === 27) {
-        if (Number.isSafeInteger(a) && a > 0 && b >= 0 && b < 15) {
-          const entry = this.typesByAddress?.get(a)
-          const size = this.sizeOf?.(a)
-          const vwt = size > 0 ? this.ptr(a - 8) : 0
-          if (vwt && this.ptr(vwt + 64) === size) {
-            const key = entry?.typeref?.key
-            const off = dataPtr + L.payloadSafe + ((a >>> 4) & 2047) * 8
-            if (!key || !key.startsWith('[Storage]y')) {
-              this.#setU64(off, (0x8000n << 48n) | BigInt(a))
-            } else if (!this.splitLayout && !this.readerSpecializations?.size &&
-              !(b === 0 && entry.inlineHead) && entry.typeref.payloadChoices?.get(b) === 0) {
-              const prev = this.#getU64(off)
-              const prevMask = (prev & 0xffffffffffffn) === BigInt(a) ? Number(prev >> 48n) : 0
-              this.#setU64(off, (BigInt(prevMask | (1 << b)) << 48n) | BigInt(a))
-            }
-          }
-        }
-      } else if (kind === 28 || kind === 29) {
-        if (Number.isSafeInteger(a) && a > 0) {
-          const offset = this.optionalStorage?.(a) ? Math.max(0, (this.sizeOf?.(a) ?? 1) - 1) : 0
-          if (offset < 65534) {
-            this.#setU64(dataPtr + L.inject + ((a >>> 4) & 2047) * 8, (BigInt(offset + 1) << 48n) | BigInt(a))
-          }
-        }
-      } else if (kind === 34) {
-        if (this.emptyArray) this.#setU64(dataPtr + L.flags + 8, BigInt(this.emptyArray))
-      } else if (kind === 35) {
-        if (this.building && a) {
-          const reg = this.ptr(a)
-          if (reg && this.building.observed?.has(reg)) {
-            const slot = this.#stubObsRegSlot & 3
-            this.#stubObsRegSlot++
-            this.#setU64(dataPtr + L.flags + 32 + slot * 8, BigInt(reg))
-          }
-        }
-      } else if (kind === 50) {
-        if (this.emptyDict) this.#setU64(dataPtr + L.flags + 64, BigInt(this.emptyDict))
-      } else if (kind === 51) {
-        const res = this.reg(0)
-        if (res !== 0n) this.#setU64(dataPtr + L.flags + 72, res)
-      } else if (kind === 52) {
-        const res = a ? this.word(a) : 0n
-        if (res !== 0n) this.#setU64(dataPtr + L.flags + 80, res)
-      } else if (kind === 53) {
-        const res = b ? this.word(b) : 0n
-        if (res !== 0n && a > 0) {
-          const off = dataPtr + L.dateMod + (((a >>> 4) ^ c) & 255) * 32
-          this.#setU64(off, BigInt(a)); this.#setU64(off + 8, BigInt(c)); this.#setU64(off + 16, res)
-        }
-      } else if (kind === 54) {
-        const res = this.reg(0)
-        if (res !== 0n && ((((b >> 56n) & 0xa0n) === 0xa0n) || (((b >> 32n) & 0xffffn) === 1n))) {
-          const off = dataPtr + L.font + Number(((a >> 4n) ^ (b >> 4n) ^ (c >> 44n)) & 511n) * 32
-          this.#setU64(off, a); this.#setU64(off + 8, b)
-          this.#setU64(off + 16, c); this.#setU64(off + 24, res)
-        }
-      } else if (kind === 55) {
-        const res = this.reg(0)
-        if (res !== 0n) {
-          const off = dataPtr + L.font + Number((((c >> 48n) ^ (c >> 32n)) + 1n) & 511n) * 32
-          this.#setU64(off, 0n); this.#setU64(off + 8, 1n)
-          this.#setU64(off + 16, c); this.#setU64(off + 24, res)
-        }
-      } else if (kind === 57) {
-        if (a > 0 && b > 0) {
-          const meta = this.ptr(a + 24)
-          if (meta > 0) {
-            const style = this.byte(b)
-            this.#setU64(dataPtr + L.mirror + ((meta >>> 4) & 2047) * 8, (BigInt(style + 1) << 48n) | BigInt(meta))
-          }
-        }
-      } else if (kind === 61) {
-        const res = c ? this.word(c) : 0n
-        if (res !== 0n) {
-          const isSmol = ((b >> 56n) & 0xa0n) === 0xa0n
-          const isRo = ((b >> 32n) & 0xffffn) === 1n
-          let ok = isSmol || isRo
-          if (!ok) {
-            const p = Number(b & 0xffffffffffffn)
-            ok = p >= HEAP_BASE && p + 16 <= this.heapEnd && this.word(p) === 0n && this.word(p + 8) === 0xffffffffffffffffn
-          }
-          if (ok) {
-            const off = dataPtr + L.url + Number(((a >> 3n) ^ (b >> 4n)) & 511n) * 32
-            this.#setU64(off, a); this.#setU64(off + 8, b); this.#setU64(off + 16, res)
-          }
-        }
-      } else if (kind === 62) {
-        const w0 = this.reg(0), w1 = this.reg(1)
-        if ((w0 | w1) !== 0n && a > 0) {
-          const off = dataPtr + L.urlPath + ((a >>> 4) & 511) * 32
-          this.#setU64(off, BigInt(a)); this.#setU64(off + 8, w0); this.#setU64(off + 16, w1)
-        }
-      } else if (kind === 63) {
-        if (a > 0 && b > 0) {
-          const entry = this.typesByAddress?.get(a)
-          const offset = (entry?.name === 'LazyState' ? this.u32(a + 20) : 24) || 24
-          if (offset <= 1024 && (offset & 7) === 0) {
-            const id = this.ptr(b + offset), st = id ? this.states?.get(id) : null
-            const sz = st?.value ? this.sizeOf?.(st.type) : 0
-            if (sz === 1 || sz === 8 || sz === 16) {
-              const off = dataPtr + L.state + ((id >>> 4) & 1023) * 16
-              this.#setU64(off, BigInt(id))
-              this.#setU64(off + 8, (BigInt(sz) << 48n) | BigInt(st.value))
-            }
-          }
-        }
-      } else if (kind === 128) {
-        const flagsPtr = dataPtr + L.flags
-        if (b > 0 && this.names?.get(b - 8) === '_$sypN') {
-          this.#setU64(flagsPtr + 96, BigInt(b))
-          const boxDesc = a > 0 ? this.describe?.(a) : ''
-          if (boxDesc === 'Sb') this.#setU64(flagsPtr + 104, BigInt(a))
-          else if (boxDesc === 'Si') this.#setU64(flagsPtr + 112, BigInt(a))
-          else if (boxDesc === 'SS') this.#setU64(flagsPtr + 88, BigInt(a))
-          if (this.reg(0) === 0n && (boxDesc === 'Sb' || boxDesc === 'Si' || boxDesc === 'SS') && c > 0) {
-            const dstDesc = this.describe?.(c) || ''
-            if (dstDesc.startsWith('SDy')) this.#setU64(flagsPtr + 192 + ((c >>> 4) & 7) * 8, BigInt(c))
-          }
-        }
-      } else if (kind === 129) {
-        if (a > 0 && this.objects?.get(a)?.name === 'NSString') {
-          const w0 = this.reg(0), w1 = this.reg(1)
-          if ((w0 | w1) !== 0n) {
-            const off = dataPtr + L.flags + 256 + ((a >>> 4) & 63) * 32
-            this.#setU64(off, BigInt(a)); this.#setU64(off + 8, w0); this.#setU64(off + 16, w1)
-          }
-        }
-      } else if (kind === 130) {
-        if (a > 0 && this.describe?.(a) === 'ArraySlice<[ArraySlice]ySsG>') {
-          this.#setU64(dataPtr + L.flags + 120, BigInt(a))
-        }
-        this.#refillSlab()
-      } else if (kind === 132) {
-        const st = a > 0 ? this.states?.get(a) : null
-        const sz = st?.value ? this.sizeOf?.(st.type) : 0
-        if (sz === 1 || sz === 8 || sz === 16) {
-          const off = dataPtr + L.state + ((a >>> 4) & 1023) * 16
-          this.#setU64(off, BigInt(a))
-          this.#setU64(off + 8, (BigInt(sz) << 48n) | BigInt(st.value))
-        }
-      }
-      return
-    }
-    if (!this.#stubConstMaxPc || pc > this.#stubConstMaxPc) return
-    const map = this.#stubConstByTrap
-    const slot = map.get(pc)
-    if (slot === undefined) return
-    const val = this.reg(0)
-    if (val !== 0n) {
-      this.#setU64(this.#stubDataPtr + L.consts + slot * 8, val)
-      map.delete(pc)
-      if (!map.size) this.#stubConstMaxPc = 0
-    }
+    if (!this.#stubDataPtr) return
+    if (pre) this.#machine.cache_stub_result(pre.kind, pre.a ?? 0, pre.b ?? 0, pre.c ?? 0)
+    else this.#machine.cache_constant(pc)
   }
   #installGlobalBlockHook() {
     if (this.#hasGlobalBlockHook) return
@@ -1012,64 +548,6 @@ export class Arm64 {
       this.#hasGlobalBlockHook = true
     } catch(error) { uc.removeFunction(callback);throw error }
   }
-  #installSplitTrampolines() {
-    const splits = this.#machine.split_count()
-    if (!splits) return
-    const {uc} = this
-    // Place an RX trampoline page right after the Mach-O image (within +/-128 MiB for ARM64 B).
-    const trampBytes = Math.ceil((splits * 8) / 4096) * 4096
-    const trampBase = Math.ceil((this.#imgEnd + 0x10000) / 0x10000) * 0x10000
-    if (trampBase + trampBytes >= DYLD_BASE) {
-      // Fallback for huge images: install targeted hooks instead.
-      this.#installBranchHooks()
-      return
-    }
-    const trampPtr = uc._malloc(trampBytes)
-    if (!trampPtr) throw new Error('Could not allocate split trampoline page')
-    this.#mappedPtrs.push(trampPtr)
-    uc.writeArrayToMemory(zeroBuffer.subarray(0, Math.min(trampBytes, zeroBuffer.length)), trampPtr)
-    const status = uc._uc_mem_map_ptr(this.handle, BigInt(trampBase), BigInt(trampBytes), 5, trampPtr)
-    if (status) throw new Error('Cannot map split trampoline page: ' + uc.strerror(status))
-    for (let i = 0; i < splits; i++) {
-      const end = this.#machine.split_limit(i)
-      const site = end - 4
-      const off = site - this.#imgBase
-      const origInsn = this.#imageView.getUint32(off, true)
-      const trampAddr = trampBase + i * 8
-      const toTramp = (trampAddr - site) / 4
-      const backToEnd = (end - (trampAddr + 4)) / 4
-      if (toTramp < -0x2000000 || toTramp >= 0x2000000 || backToEnd < -0x2000000 || backToEnd >= 0x2000000) {
-        this.#installBranchHooks()
-        return
-      }
-      // Patch only Unicorn's mapped copy (keep #imageBytes unmodified for host reads).
-      uc.setValue(this.#imgPtr + off, this.#machine.encode_b(toTramp >>> 0) | 0, 'i32')
-      uc.setValue(trampPtr + i * 8, origInsn | 0, 'i32')
-      uc.setValue(trampPtr + i * 8 + 4, this.#machine.encode_b(backToEnd >>> 0) | 0, 'i32')
-    }
-    // Splits are now bounded structurally in code; clear SPLITS in machine so execute() never restarts for them.
-    this.#machine.index_text(0)
-  }
-  #installBranchHooks() {
-    const splits = this.#machine.split_count(), branches = this.#machine.branch_count()
-    if (!splits && !branches) return
-    const pcs = new Set()
-    for (let i = 0; i < splits; i++) {
-      if (this.#machine.split_is_back(i)) pcs.add(this.#machine.split_start(i) - 4)
-    }
-    for (let i = 0; i < branches; i++) pcs.add(this.#machine.branch_source(i) - 4)
-    if (!pcs.size) return
-    const {uc} = this
-    const callback = uc.addFunction(this.#machine.raw.arm64_branch_hook, 'vijii')
-    this.#branchCallback = callback
-    uc.setValue(this.scratch + 8, 0, 'i32')
-    for (const pc of pcs) {
-      const b = BigInt(pc)
-      const status = uc._uc_hook_add(this.handle, this.scratch, uc.HOOK_CODE, callback, 0, b, b, this.scratch + 8)
-      if (status) throw new Error('Cannot install ARM64 branch hook: ' + uc.strerror(status))
-      this.#branchHookHandles.push(uc.getValue(this.scratch, '*'))
-    }
-  }
   ensureBlockHook() {
     if (!this.#hasGlobalBlockHook) this.#installGlobalBlockHook()
   }
@@ -1086,7 +564,8 @@ export class Arm64 {
     const status = uc._uc_mem_map_ptr(this.handle, BigInt(base), BigInt(size), 3, ptr)
     if (status) throw new Error('Cannot map guest image: ' + uc.strerror(status))
   }
-  mapZero(base, size, flags) {
+  mapZero(base, size, flags) { this.#mapZero(base, size, flags) }
+  #mapZero(base, size, flags) {
     const uc = this.#rawUc
     const ptr = uc._malloc(size)
     if (!ptr) throw new Error('Could not allocate guest memory')
@@ -1104,6 +583,7 @@ export class Arm64 {
         this.#jit?.setHeapChunk(first + i, chunkPtr)
       }
     }
+    return ptr
   }
   #roOffset(addr, size) {
     if (addr >= this.#roStart && addr + size <= this.#roEnd) return addr - this.#imgBase
@@ -1114,6 +594,7 @@ export class Arm64 {
     return -1
   }
   immutableSlice(addr, length) {
+    if (!Number.isSafeInteger(addr) || !Number.isSafeInteger(length) || length < 0) return null
     const off = this.#roOffset(addr, length)
     return off >= 0 ? this.#imageBytes.subarray(off, off + length) : null
   }
@@ -1133,7 +614,9 @@ export class Arm64 {
   }
   hostPtr(addr, size) { return this.#hostPtr(addr, size) }
   #hostPtr(addr, size) {
-    if (!Number.isSafeInteger(addr)) return 0
+    // Typed array slice and copy operations interpret a negative end
+    // relative to the entire provider memory. Reject it at the boundary.
+    if (!Number.isSafeInteger(addr) || !Number.isSafeInteger(size) || size < 0) return 0
     if (addr >= HEAP_BASE && addr < this.heapEnd) {
       const off = addr - HEAP_BASE, inChunk = off & 0xfffff
       if (inChunk + size <= 0x100000) {
@@ -1153,7 +636,6 @@ export class Arm64 {
       cells[linkSlot] = dv.getBigUint64(sp + OFF_X + 30 * 8, true)
       return dv.getBigUint64(sp + OFF_PC, true)
     }
-    if (!this.#hasGlobalBlockHook) this.#unhookedRuns++
     const uc = this.#rawUc, handle = this.handle, b = this.#regBuf
     if (uc._uc_reg_read_batch(handle, b, b + 8, 2)) throw new Error('Cannot read PC and LR')
     cells[linkSlot] = BigInt.asUintN(64, uc.getValue(b + 24, 'i64'))
@@ -1164,8 +646,8 @@ export class Arm64 {
   get translationStops() {return this.#translationStops??=this.#machine.translations()}
   get depth() { return this.#machine.depth() }
   get calls() { return this.#machine.calls() }
-  get blocks() { return this.#machine.blocks() + this.#unhookedRuns }
-  get instructions() { return this.#machine.instructions() + this.#unhookedRuns }
+  get blocks() { return this.#machine.blocks() }
+  get instructions() { return this.#machine.instructions() }
   get limit() { return this.#machine.limit() }
   get maxCalls() { return this.#machine.max_calls() }
   get exhausted() { return this.#machine.exhausted() }
@@ -1184,9 +666,6 @@ export class Arm64 {
     this.#jitRegsLive = false
     try {
       for (const hook of this.hooks) cpu.hook_del(hook)
-      for (const hh of this.#branchHookHandles) uc._uc_hook_del(handle, hh)
-      this.#branchHookHandles.length = 0
-      if (this.#branchCallback) { uc.removeFunction(this.#branchCallback); this.#branchCallback = 0 }
       for (const context of this.contexts) cpu.context_free(context)
     } finally {
       try { cpu.close() } finally {
@@ -1198,6 +677,8 @@ export class Arm64 {
         for (const ptr of this.#mappedPtrs) uc._free(ptr)
         this.#mappedPtrs.length = 0
         this.#imgPtr = this.#dyldPtr = this.#stackPtr = 0
+        this.#stubsEnabled = false
+        this.#stubDataPtr = this.#stubCodePtr = 0
         this.#heapPtrs.fill(0)
       }
     }
@@ -1230,12 +711,8 @@ export class Arm64 {
   collectHeap(force=false) {
     const collected = this.arena.collect(this,undefined,force)
     if (collected && this.#stubDataPtr) {
-      const dataPtr = this.#stubDataPtr, L = this.#stubLayout
       for (const m of this.#metaSafePoisoned) if (m >= HEAP_BASE) this.#metaSafePoisoned.delete(m)
-      this.#setU64(dataPtr + L.flags + 16, 0n)
-      this.#setU64(dataPtr + L.flags + 24, 0n)
-      this.#zeroMem(dataPtr + L.flags + 72, 2232)
-      this.#zeroMem(dataPtr + L.metaSafe, L.cacheSize)
+      this.#machine.invalidate_heap_cache()
     }
     return collected
   }
@@ -1390,7 +867,7 @@ export class Arm64 {
   }
   zeroBytes(addr, length) {
     if (!length) return
-    if (length > 0x1000000 || !Number.isSafeInteger(addr)) throw new Error('Invalid guest write')
+    if (!Number.isSafeInteger(length) || length < 0 || length > 0x1000000 || !Number.isSafeInteger(addr)) throw new Error('Invalid guest write')
     const hp = this.#hostPtr(addr, length)
     if (hp) {
       this.#zeroMem(hp, length)
@@ -1798,7 +1275,9 @@ export class Arm64 {
   }
   run(address) {
     this.fault = null
-    const status = this.#machine.execute(address,!!this.options.block)
+    const direct = !this.options.trace && this.beforeStubDispatch === beforeStubDispatch &&
+      this.cacheStubResult === cacheStubResult
+    const status = this.#machine.execute(address, !!this.options.block, direct)
     if (status===3) throw new Error('Framework call budget reached')
     if (status) {
       let reason
@@ -1849,3 +1328,7 @@ export class Arm64 {
       ...(this.arena.stats.collections ? {heapCollection:{...this.arena.stats}} : {}) }
   }
 }
+
+// Tools may instrument either a single guest or the shared prototype.
+// Both forms must receive the same captured arguments on a cache miss.
+const { beforeStubDispatch, cacheStubResult } = Arm64.prototype

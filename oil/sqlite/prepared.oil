@@ -1,0 +1,191 @@
+// Prepared statements are normal host objects for API compatibility. All
+// transitions, binding indices and cache invalidation are owned by Oil.
+extern fn statement_object() -> u64 needs {native};
+extern fn is_object(value:u64) -> bool needs {native};
+extern fn keys(value:u64) -> u64 needs {native};
+
+export fn init_statement(handle:u64, db:u64, sql:u64, parsed:u64) -> unit needs {native} {
+    put(handle, "db", db);
+    put(handle, "sql", sql);
+    let stmt = prop(parsed, "stmt");
+    put(handle, "stmt", stmt);
+    put(handle, "endCharPos", prop(parsed, "endCharPos"));
+    put(handle, "paramCount", prop(parsed, "paramCount"));
+    put(handle, "namedParams", prop(parsed, "namedParams"));
+    put(handle, "paramNames", prop(parsed, "paramNames"));
+    put(handle, "bindings", new_map());
+    put(handle, "columns", infer_columns(db, stmt));
+    // A SELECT without a source or row clauses has one implicit input
+    // tuple. Reuse the prepared column names and the empty scope on reset.
+    if is_text(prop(stmt, "kind"), "SELECT") && prop(stmt, "from") == 0 && prop(stmt, "where") == 0
+        && prop(stmt, "groupBy") == 0 && prop(stmt, "having") == 0 && prop(stmt, "orderBy") == 0
+        && prop(stmt, "limit") == 0 {
+        let sources = array();
+        let tuple = array();
+        let ctx = joined_context(sources, tuple, 0);
+        put(ctx, "sourceMetas", sources);
+        put(ctx, "groupRows", single(tuple));
+        put(handle, "implicitRow", ctx)
+    };
+    put_null(handle, "rows");
+    put(handle, "rowIdx", missing_index());
+    put(handle, "state", text("ready"));
+    put_number(handle, "lastErr", OK);
+    put_bool(handle, "finalized", false);
+    put(handle, "_colCache", new_map());
+    put(handle, "_colNamePtrs", new_map())
+}
+
+export fn prepare(db:u64, sql:u64, validate:bool) -> u64 needs {native} {
+    let parsed = parse_statement(sql, 0);
+    if parsed == 0 { 0 } else {
+        if validate { validate_statement(db, prop(parsed, "stmt")) };
+        let handle = statement_object();
+        init_statement(handle, db, sql, parsed);
+        handle
+    }
+}
+
+export fn bind(handle:u64, key:u64, value:u64) -> unit needs {native} {
+    let names = prop(handle, "namedParams");
+    let index = if is_string(key) {
+        let existing = map_get(names, key);
+        if existing != 0 { existing } else { map_get(names, concat(text(":"), key)) }
+    } else { key };
+    if !is_integer(index) || less_than(index, integer(1)) || less_than(prop(handle, "paramCount"), index) {
+        fail(RANGE)
+    };
+    map_set(prop(handle, "bindings"), index, normalize(value))
+}
+
+export fn bind_all(handle:u64, params:u64) -> unit needs {native} {
+    if is_array(params) {
+        let saved = mark();
+        for i in range(size(params)) {
+            reset(saved);
+            bind(handle, integer(sat_add(i, 1)), item(params, i))
+        };
+        reset(saved)
+    } else {
+        if is_object(params) {
+            let names = keys(params);
+            let saved = mark();
+            for i in range(size(names)) {
+                reset(saved);
+                let key = item(names, i);
+                bind(handle, key, by_key(params, key))
+            };
+            reset(saved)
+        }
+    }
+}
+
+export fn prepare_bound(db:u64, sql:u64, params:u64) -> u64 needs {native} {
+    let stmt = prepare(db, sql, false);
+    if stmt != 0 { bind_all(stmt, params) };
+    stmt
+}
+
+export fn clear_bindings(handle:u64) -> unit needs {native} { map_clear(prop(handle, "bindings")) }
+
+export fn reset_statement(handle:u64) -> u64 needs {native} {
+    let error = number(handle, "lastErr");
+    put_number(handle, "lastErr", OK);
+    put(handle, "state", text("ready"));
+    put_null(handle, "rows");
+    put(handle, "rowIdx", missing_index());
+    map_clear(prop(handle, "_colCache"));
+    error
+}
+
+export fn finalize(handle:u64) -> unit needs {native} {
+    put_bool(handle, "finalized", true);
+    map_clear(prop(handle, "_colCache"));
+    map_clear(prop(handle, "_colNamePtrs"))
+}
+
+export fn current_row(handle:u64) -> u64 needs {native} {
+    if !is_text(prop(handle, "state"), "row") { 0 } else {
+        let rows = prop(handle, "rows");
+        let pos = number(handle, "rowIdx");
+        if pos >= size(rows) { 0 } else { item(rows, pos) }
+    }
+}
+
+// Host exceptions cross the Wasm boundary before entering this recovery
+// path. A constraint, failed RETURNING or failed serialization never commits.
+export fn step_error(handle:u64, error:u64) -> u64 needs {native} {
+    if truth(prop(handle, "finalized")) { rethrow(error) };
+    let db = prop(handle, "db");
+    abort_statement(db);
+    let code = number(error, "code");
+    set_error(db, code, prop(error, "message"));
+    put_number(handle, "lastErr", code);
+    put(handle, "state", text("error"));
+    code
+}
+
+export fn step_statement(handle:u64) -> u64 needs {native} {
+    if truth(prop(handle, "finalized")) { raise(MISUSE, text("statement finalized")) };
+    map_clear(prop(handle, "_colCache"));
+    let state = prop(handle, "state");
+    if is_text(state, "ready") {
+        let db = prop(handle, "db");
+        let stmt = prop(handle, "stmt");
+        let bindings = prop(handle, "bindings");
+        let implicit = prop(handle, "implicitRow");
+        let rows = if implicit != 0 {
+            single(project_row(prop(stmt, "items"), Scope(db, implicit, bindings, 0), false))
+        } else {
+            let result = execute_ast(db, stmt, bindings, 0, 0);
+            put(handle, "columns", prop(result, "columns"));
+            prop(result, "rows")
+        };
+        put(handle, "rows", rows);
+        clear_error(db);
+        if size(rows) == 0 { put(handle, "state", text("done")); DONE } else {
+            put_number(handle, "rowIdx", 0);
+            put(handle, "state", text("row"));
+            ROW
+        }
+    } else {
+    if is_text(state, "row") {
+        let next = sat_add(number(handle, "rowIdx"), 1);
+        put_number(handle, "rowIdx", next);
+        if next < size(prop(handle, "rows")) { ROW } else {
+            put(handle, "state", text("done"));
+            DONE
+        }
+    } else { DONE }}
+}
+
+export fn all_rows(handle:u64) -> u64 needs {native} {
+    let previous = reset_statement(handle);
+    let result = array();
+    // The first step materializes the complete result set. Consume it here
+    // without advancing the public cursor once per projected field or row.
+    if step_statement(handle) == ROW {
+        let names = prop(handle, "columns");
+        let rows = prop(handle, "rows");
+        let saved = mark();
+        for i in range(size(rows)) {
+            reset(saved);
+            let row = item(rows, i);
+            let record = object();
+            for j in range(size(names)) { set_key(record, item(names, j), item(row, j)) };
+            append(result, record)
+        };
+        reset(saved);
+        put_number(handle, "rowIdx", size(rows));
+        put(handle, "state", text("done"))
+    };
+    result
+}
+
+export fn run_result(db:u64, handle:u64, code:u64) -> u64 needs {native} {
+    if code != DONE && code != ROW { raise(code, prop(db, "lastErrmsg")) };
+    let result = object();
+    put_number(result, "changes", if handle == 0 { 0 } else { number(db, "changes") });
+    put(result, "lastInsertRowid", prop(db, "lastInsertRowid"));
+    result
+}

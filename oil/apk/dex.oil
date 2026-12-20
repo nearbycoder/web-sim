@@ -1,0 +1,126 @@
+// Inspect the ZIP32 directory once, retaining only the (at most 32)
+// class-path members. Validate the complete index before any allocation
+// of large output buffers. Local headers and descriptors must agree.
+const DEX_FILE:u64 = 9;
+const DEX_CRC_CHUNK:u64 = 1048576;
+
+private fn dex_ordinal(start:u64,n:u64) -> u64 needs { native } {
+    // Literal "classes" and ".dex" in the central directory. A resource
+    // in a subdirectory, even with the same basename, is not executable.
+    let at=offset(start);
+    if n<11 || u32le(at)!=1935764579 || u32le(at+3)!=1936028531 ||
+        u32le(sat_add(at,sat_sub(n,4)))!=2019910702 { 0 } else {
+    let digits=sat_sub(n,11);
+    let numeric=fold i in range(digits) with ok=true {
+        let c=u8(at+7+(i&4095));
+        ok && c>=48 && c<=57
+    };
+    if !numeric { 0 } else {
+    if digits==0 { 1 } else {
+        if digits>2 || u8(at+7)==48 { invalid("Invalid or excessive APK DEX numbering.") };
+        let index=fold i in range(digits) with value=0 {
+            sat_add(wrap_mul(value,10),sat_sub(u8(at+7+(i&4095)),48))
+        };
+        if index<2 || index>32 { invalid("Invalid or excessive APK DEX numbering.") };
+        index
+    }}}
+}
+fn index_dex_entry(entries:u64,header:u64) -> unit needs { native } {
+    let p=offset(header);
+    let ordinal=dex_ordinal(p+46,u16(p+28));
+    if ordinal!=0 {
+        if map_get_n(entries,ordinal)!=0 { invalid("Duplicate DEX file in the APK.") };
+        let size=u32le(p+24);
+        let packed=u32le(p+20);
+        let method=u16(p+10);
+        let flags=u16(p+8);
+        let total=sat_add(cell(EXTRACTED),size);
+        if size==0 || size>67108864 || total>134217728 {
+            invalid("APK DEX data exceeds the browser limit (64 MiB per file, 128 MiB total).")
+        };
+        let supported=valid_payload(size,packed,method);
+        // Only UTF-8 names, data descriptors and DEFLATE options.
+        expect((flags & 63473)==0 && (method==8 || (flags & 6)==0));
+        let entry=object();
+        put(entry,"path",decode(p+46,u16(p+28),false));
+        put_number(entry,"header",u32le(p+42));
+        put_number(entry,"method",method);
+        put_number(entry,"packed",packed);
+        put_number(entry,"size",size);
+        put_number(entry,"flags",flags);
+        put_number(entry,"crc",u32le(p+16));
+        map_set_n(entries,ordinal,entry);
+        save(EXTRACTED,total);
+        if ordinal>cell(COUNT_DEX) { save(COUNT_DEX,ordinal) }
+    }
+}
+private fn descriptor_end(bytes:u64,start:u64,bound:u64,packed:u64,raw:u64,crc:u64) -> u64 needs { native } {
+    let n=stage_slice(bytes,start,sat_add(start,16));
+    expect(n>=12);
+    save(LIMIT,sat_add(BASE,n));
+    let at=if u32le(BASE)==134695760 && n==16 && u32le(BASE+4)==crc { BASE+4 } else { BASE };
+    expect(u32le(at)==crc && u32le(at+4)==packed && u32le(at+8)==raw);
+    let end=sat_add(start,sat_sub(at+12,BASE));
+    expect(end<=bound);
+    end
+}
+fn locate_member(bytes:u64,path:u64,entry:u64,bound:u64,format:u64) -> unit needs { native } {
+    let header=number(entry,"header");
+    let flags=number(entry,"flags");
+    let method=number(entry,"method");
+    let packed=number(entry,"packed");
+    let raw=number(entry,"size");
+    let crc=number(entry,"crc");
+    let n=stage_slice(bytes,header,sat_add(sat_add(header,30),size(path)));
+    expect((flags & 63473)==0 && (method==8 || (flags & 6)==0));
+    let start=member_start(n,path,format,bound,header,method,packed,raw,crc);
+    expect(u16(BASE+6)==flags);
+    let end=sat_add(start,packed);
+    let stop=if (flags&8)==0 { end } else {
+        expect((u32le(BASE+14)==0 || u32le(BASE+14)==crc) && (u32le(BASE+18)==0 || u32le(BASE+18)==packed) &&
+            (u32le(BASE+22)==0 || u32le(BASE+22)==raw));
+        descriptor_end(bytes,end,bound,packed,raw,crc)
+    };
+    put_number(entry,"start",start);
+    put_number(entry,"end",stop)
+}
+fn archive_crc(image:u64,n:u64) -> u64 needs { native } {
+    fold i in range(sat_add(n,DEX_CRC_CHUNK-1)/DEX_CRC_CHUNK) with value=0 {
+        let at=wrap_mul(i,DEX_CRC_CHUNK);
+        let count=stage_slice(image,at,sat_add(at,DEX_CRC_CHUNK));
+        crc32_part(count,value)
+    }
+}
+fn extract_dex_files(bytes:u64) -> u64 needs { native } {
+    pass(); save(COUNT_DEX,0);
+    let total=size(bytes);
+    let tail=stage_slice(bytes,sat_sub(total,65557),total);
+    let start=directory_offset(tail,total);
+    let entries=new_map();
+    let n=stage_slice(bytes,start,sat_add(start,directory_size()));
+    directory_entries(entries,n,true);
+    if map_get_n(entries,1)==0 { invalid("The APK does not contain a primary classes.dex.") };
+    let count=cell(COUNT_DEX);
+    for i in range(count) {
+        let entry=map_get_n(entries,sat_add(i,1));
+        if entry==0 { invalid("Missing intermediate DEX file in the APK.") };
+        locate_member(bytes,prop(entry,"path"),entry,start,DEX_FILE);
+        for j in range(i) {
+            let other=map_get_n(entries,sat_add(j,1));
+            if number(entry,"header")<number(other,"end") && number(other,"header")<number(entry,"end") {
+                invalid("Overlapping APK DEX members.")
+            }
+        }
+    };
+    let images=array();
+    for i in range(count) {
+        let entry=map_get_n(entries,sat_add(i,1));
+        let raw=number(entry,"size");
+        let image=inflate_slice(bytes,number(entry,"start"),number(entry,"packed"),number(entry,"method"),raw,true);
+        if size(image)!=raw || archive_crc(image,raw)!=number(entry,"crc") {
+            invalid("Inconsistent APK DEX size or CRC.")
+        };
+        append(images,image)
+    };
+    images
+}

@@ -1,6 +1,6 @@
 # ARM64 guest memory
 
-Every simulated iOS process has a 64 MiB virtual heap. The [Oil arena](../oil/arena) owns its allocation index, free lists, mark bits, reuse decisions and collection threshold. The [CPU adapter](../runtime/ios/cpu.mjs) maps guest pages into Unicorn in 1 MiB increments and zeroes new memory, and also allocates 128 KiB bump slabs for the [native ARM64 `_swift_allocObject` stub](ios-runtime.md#native-arm64-stubs-memoization-and-text-caching) (each slab entry carries a 16-byte magic/size header recognized by `_malloc_size` and the arena adapter). The index and the pending objects share a 434-page Wasm workspace outside guest memory.
+Every simulated iOS process has a 64 MiB virtual heap. The [Oil arena](../oil/arena) owns its allocation index, free lists, mark bits, reuse decisions and collection threshold. The [CPU adapter](../runtime/ios/cpu.mjs) maps guest pages into Unicorn in 1 MiB increments and zeroes new memory, and also allocates [256 KiB bump slabs](../oil/machine/stub-results.oil) for the [native ARM64 `_swift_allocObject` stub](ios-runtime.md#native-arm64-stubs-memoization-and-text-caching) (each slab entry carries a 16-byte magic/size header recognized by `_malloc_size` and the arena adapter). The index and the pending objects share a 434-page Wasm workspace outside guest memory.
 
 ## Address lookup
 

@@ -251,6 +251,13 @@ test('Oil selects a concrete payload and leaves primitive trailing branches unto
   }
   assert.equal(child('[Storage]y[First][Second]_G',0),'First')
   assert.equal(child('[Storage]y[First][Second]_G',1),'Second')
+  const tagged='[Storage]y[IDView]y[First]SSG[ContentUnavailableView]y[Text][Image][Button]GG_G'
+  assert.equal(child(tagged,0),'First')
+  assert.equal(child(tagged,1),undefined)
+  assert.equal(child('[Storage]y[IDView]y[Text][First]G[Second]_G',0),undefined)
+  assert.equal(child('[Storage]y[IDView]y[ModifiedContent]y[First][_PaddingLayout]GSSG[Text]_G',0),'First')
+  assert.equal(child('[Storage]y[IDView]y[First]y[Text]GSSG[Text]_G',0),undefined)
+  assert.equal(child('[Storage]y[IDView]y[First]',3),undefined)
   const nested='[Storage]y[_ConditionalContent]y[First][Second]G[Third]'
   assert.equal(child(nested+'[Text]_G',1),undefined)
   assert.equal(child(nested+'[_PaddingLayout]_G',1),'Third')

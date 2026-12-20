@@ -2,17 +2,17 @@ import { zipSync } from 'fflate'
 
 // Small compiled XML fixture independent of the SDK. The manifest is a
 // string pool and typed node chunks, just like the output of aapt2.
-function words(...values) {
+export function words(...values) {
   const data=Buffer.alloc(4*values.length)
   values.forEach((n,i)=>data.writeUInt32LE(n>>>0,4*i))
   return data
 }
-function chunk(type,header,...data) {
+export function chunk(type,header,...data) {
   const body=Buffer.concat(data)
   return Buffer.concat([words(type|header<<16,8+body.length),body])
 }
 export function androidXML({packageName='example.folds',application,wide=false,launch=true,split=false,required=false,enabled=true,
-  internet,permissionTag='uses-permission',networkConfig=false,renamed=false,namespace=true,appAttributes={},widgets=[]}={}) {
+  internet,permissionTag='uses-permission',networkConfig=false,renamed=false,namespace=true,appAttributes={},widgets=[],targetSdkVersion=35}={}) {
   const strings=[],chunks=[],ids=[]
   function ref(value) {
     let i=strings.indexOf(value)
@@ -24,7 +24,7 @@ export function androidXML({packageName='example.folds',application,wide=false,l
       const string=typeof value==='string',type=string?3:key==='networkSecurityConfig'||key==='resource'?1:16
       const android=namespace&&(['name','enabled','maxSdkVersion','networkSecurityConfig','resource'].includes(key)||Object.hasOwn(appAttributes,key))
       const name=ref(renamed&&key==='networkSecurityConfig'?'resource_attribute':key)
-      if(renamed&&key==='networkSecurityConfig')ids[name]=16844071
+      if((renamed||networkConfig==='android')&&key==='networkSecurityConfig')ids[name]=16844071
       return words(android?ref('http://schemas.android.com/apk/res/android'):-1,name,
         string?ref(value):-1,8|type<<24,string?ref(value):value)
     })
@@ -36,7 +36,7 @@ export function androidXML({packageName='example.folds',application,wide=false,l
   const main=()=>tag('action',{name:'android.intent.action.MAIN'})
   const launcher=()=>tag('category',{name:'android.intent.category.LAUNCHER'})
   tag('manifest',{package:packageName,versionName:'1.2.3',versionCode:10,...(split?{split:'config.en'}:{})},()=>{
-    tag('uses-sdk',{minSdkVersion:23,targetSdkVersion:35})
+    tag('uses-sdk',{minSdkVersion:23,targetSdkVersion})
     tag('uses-permission',{name:'android.permission.POST_NOTIFICATIONS'})
     if(internet)tag(permissionTag,{name:'android.permission.INTERNET',...internet})
     tag('application',{label:'Hello ✓',...appAttributes,isSplitRequired:+required,...(application?{name:application}:{}),
@@ -60,7 +60,7 @@ export function androidXML({packageName='example.folds',application,wide=false,l
   return chunk(3,8,stringPool(strings,wide),...(ids.length?[chunk(384,8,words(...ids))]:[]),...chunks)
 }
 
-function stringPool(strings,wide) {
+export function stringPool(strings,wide) {
   let size=0
   const offsets=[]
   const bytes=strings.map(text=>{

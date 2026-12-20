@@ -6,6 +6,14 @@ import { byId, deviceRules, profileIndex } from './devices.mjs'
 
 export const library=makeLibrary()
 
+export function staleAPKIcon(app) {
+  const version=app?.apkIconVersion??0
+  return app?.engine==='APK' && !app.companion && typeof app.bundle==='string' && !!app.bundle &&
+    typeof app.id==='string' && app.id.length===36 && typeof app.revision==='string' && app.revision.length===64 &&
+    app.hashes?.apk===app.revision && Number.isSafeInteger(version) && version>=0 &&
+    library.apk_icon_source(app.id,app.revision,version)
+}
+
 export function checkPackage(path,bytes) {
   const kind=library.package_kind(path)
   const error=library.archive_error(kind,bytes)

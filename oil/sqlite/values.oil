@@ -1,0 +1,129 @@
+// SQL values live in host references so INTEGER keeps all 64 bits and REAL
+// keeps its IEEE representation. Reference zero is SQL NULL, never integer 0.
+const LESS:u64 = 0;
+const EQUAL:u64 = 1;
+const GREATER:u64 = 2;
+const UNKNOWN:u64 = 3;
+const SCAN_POS:u64 = 0;
+const SCAN_END:u64 = 1;
+const SCAN_ORDER:u64 = 2;
+
+extern fn includes(ref:u64, term:u64) -> bool needs {native};
+extern fn is_string(ref:u64) -> bool needs {native};
+extern fn is_integer(ref:u64) -> bool needs {native};
+extern fn bigint_value(ref:u64) -> u64 needs {native};
+extern fn less_than(a:u64, b:u64) -> bool needs {native};
+extern fn element_at(ref:u64, index:u64) -> u64 needs {native};
+extern fn code_point(ref:u64, index:u64) -> u64 needs {native};
+
+fn save(slot:u64, value:u64) -> unit needs {native} { let stored = put_cell(slot, value); }
+
+export fn declared_affinity(declared:u64) -> u64 needs {native} {
+    if size(declared) == 0 { text("BLOB") } else {
+        let name = upper(declared);
+        if includes(name, text("INT")) { text("INTEGER") } else {
+        if includes(name, text("CHAR")) || includes(name, text("CLOB")) || includes(name, text("TEXT")) {
+            text("TEXT")
+        } else {
+        if includes(name, text("BLOB")) { text("BLOB") } else {
+        if includes(name, text("REAL")) || includes(name, text("FLOA")) || includes(name, text("DOUB")) {
+            text("REAL")
+        } else { text("NUMERIC") }}}}
+    }
+}
+
+// Storage affinity is lossless. CAST also accepts a numeric prefix and
+// converts non-numeric strings to zero, unlike a comparison or an INSERT.
+export fn apply_affinity(value:u64, affinity:u64) -> u64 needs {native} {
+    if value == 0 || affinity == 0 || is_text(affinity, "BLOB") || is_bytes(value) { value } else {
+    if is_text(affinity, "TEXT") { as_text(value) } else {
+        let n = if is_string(value) { numeric_string(value) } else { value };
+        if n == 0 { value } else {
+        if is_text(affinity, "REAL") { as_real(n) } else {
+        if is_integer(n) { bigint_value(n) } else { n }}}
+    }}
+}
+
+// A decimal/exponent text CAST to NUMERIC may become an exact signed
+// 51-bit integer. An existing REAL keeps its storage class.
+private fn numeric_cast(value:u64) -> u64 needs {native} {
+    let n = as_numeric(value);
+    if (is_string(value) || is_bytes(value)) && is_integer(n) {
+        let limit = integer(2251799813685248);
+        if !less_than(n, negate(limit)) && less_than(n, limit) { bigint_value(n) } else { n }
+    } else { n }
+}
+
+fn cast_value(value:u64, declared:u64) -> u64 needs {native} {
+    if value == 0 { 0 } else {
+        let affinity = declared_affinity(declared);
+        if is_text(affinity, "INTEGER") { as_integer(value) } else {
+        if is_text(affinity, "REAL") { as_real(value) } else {
+        if is_text(affinity, "TEXT") { as_text(value) } else {
+        if is_text(affinity, "BLOB") { as_blob(value) } else { numeric_cast(value) }}}}
+    }
+}
+
+export fn sql_true(value:u64) -> bool needs {native} {
+    if is_string(value) || is_bytes(value) { truth(as_real(value)) } else { truth(value) }
+}
+
+fn ascii_fold(c:u64) -> u64 {
+    if c >= 65 && c <= 90 { sat_add(c, 32) } else { c }
+}
+
+fn next_char(i:u64, c:u64) -> u64 {
+    sat_add(i, if c > 65535 { 2 } else { 1 })
+}
+
+private fn storage_rank(v:u64) -> u64 needs {native} {
+    if v == 0 { 0 } else {
+    if is_string(v) { 2 } else {
+    if is_bytes(v) { 3 } else { 1 }}}
+}
+
+private fn compare_unsigned(a:u64, b:u64) -> u64 {
+    if a == b { EQUAL } else { if a < b { LESS } else { GREATER } }
+}
+
+fn trim_spaces(value:u64) -> u64 needs {native} {
+    save(SCAN_END, size(value));
+    while cell(SCAN_END) != 0 {
+        let i = sat_sub(cell(SCAN_END), 1);
+        if code_point(value, i) != 32 { break };
+        save(SCAN_END, i)
+    };
+    cell(SCAN_END)
+}
+
+// UTF-8 binary order follows Unicode scalar order, not UTF-16 code units.
+// Only primitive string/byte reads occur while the scan cells are live.
+private fn compare_sequences(a:u64, b:u64, blob:bool, collation:u64) -> u64 needs {native} {
+    let trim = !blob && is_text(collation, "RTRIM");
+    let nocase = !blob && is_text(collation, "NOCASE");
+    let length_a = if trim { trim_spaces(a) } else { size(a) };
+    let length_b = if trim { trim_spaces(b) } else { size(b) };
+    save(SCAN_POS, 0);
+    save(SCAN_ORDER, compare_unsigned(length_a, length_b));
+    while cell(SCAN_POS) < length_a && cell(SCAN_POS) < length_b {
+        let i = cell(SCAN_POS);
+        let ca = if blob { element_at(a, i) } else { code_point(a, i) };
+        let cb = if blob { element_at(b, i) } else { code_point(b, i) };
+        let cmp = if nocase { compare_unsigned(ascii_fold(ca), ascii_fold(cb)) } else { compare_unsigned(ca, cb) };
+        if cmp != EQUAL { save(SCAN_ORDER, cmp); break };
+        if nocase && ca == 0 { break };
+        save(SCAN_POS, next_char(i, ca))
+    };
+    cell(SCAN_ORDER)
+}
+
+export fn compare_values(a:u64, b:u64, collation:u64) -> u64 needs {native} {
+    if same(a, b) { EQUAL } else {
+        let ra = storage_rank(a);
+        let rb = storage_rank(b);
+        if ra != rb { compare_unsigned(ra, rb) } else {
+        if ra == 1 {
+            if less_than(a, b) { LESS } else { if less_than(b, a) { GREATER } else { EQUAL } }
+        } else { compare_sequences(a, b, ra == 3, collation) }}
+    }
+}

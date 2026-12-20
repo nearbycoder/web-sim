@@ -1,0 +1,233 @@
+// Event stores within one guest share a private collection. Calendar and
+// event identifiers are allocated from that store's sequence.
+private fn event_identifier(prefix:bytes) -> u64 needs {native} {
+    let store = guest_field("_eventKit");
+    let id = ref_number(store,"nextId");
+    write_number(store,"nextId",sat_add(id,1));
+    concat_text(text(prefix),numeric_ref(id))
+}
+private fn make_calendar(identifier:u64) -> u64 needs {native} {
+    let cal = new_record();
+    write_ref(cal,"calendarIdentifier",identifier);
+    write_text(cal,"title","Calendar");
+    write_number(cal,"type",0);
+    write_flag(cal,"allowsContentModifications",true);
+    write_flag(cal,"immutable",false);
+    make_object("EKCalendar",cal)
+}
+private fn default_calendar() -> u64 needs {native} {
+    let store = guest_field("_eventKit");
+    if !ref_flag(store,"calendars") {
+        let cal = make_calendar(text("default-calendar"));
+        write_ref(store,"calendars",single_item(numeric_ref(cal)))
+    };
+    number_value(ref_item(child_ref(store,"calendars"),0))
+}
+private fn event_record() -> u64 needs {native} {
+    let event = new_record();
+    put_null(event,"eventIdentifier");
+    write_text(event,"title","");
+    write_text(event,"notes","");
+    write_text(event,"location","");
+    put_null(event,"startDate");
+    put_null(event,"endDate");
+    write_flag(event,"allDay",false);
+    write_number(event,"calendar",default_calendar());
+    put_null(event,"url");
+    write_ref(event,"alarms",new_list());
+    write_ref(event,"recurrenceRules",new_list());
+    write_number(event,"availability",0);
+    event
+}
+private fn set_date(value:u64,key:bytes,source:u64) -> unit needs {native} {
+    if is_number(source) { write_ref(value,key,source) } else { put_null(value,key) }
+}
+private fn event_predicate() -> u64 needs {native} {
+    let pred = tagged("kind","EKEventPredicate");
+    set_date(pred,"startDate",value_at(arg(2)));
+    set_date(pred,"endDate",value_at(arg(3)));
+    let calendars = value_at(arg(4));
+    if is_array(calendars) { write_ref(pred,"calendars",list_slice(calendars,0)) }
+    else { put_null(pred,"calendars") };
+    pred
+}
+private fn calendar_set(pred:u64) -> u64 needs {native} {
+    let calendars = child_ref(pred,"calendars");
+    if !is_array(calendars) || ref_length(calendars) == 0 { 0 } else {
+        let filter = new_set();
+        for i in range(ref_length(calendars)) { set_member(filter,ref_item(calendars,i)) };
+        filter
+    }
+}
+// Include boundary dates and treat a missing event end as an instant.
+private fn event_matches(event:u64,filter:u64,low:u64,high:u64) -> bool needs {native} {
+    let cal = child_ref(event,"calendar");
+    if event == 0 || (filter != 0 && truthy(cal) && !map_has(filter,cal)) { false }
+    else {
+        let start = child_ref(event,"startDate");
+        let end = child_ref(event,"endDate");
+        !is_number(start) || (
+            (high == 0 || !f64_gt_bits(real_bits(start),real_bits(high))) &&
+            (low == 0 || !f64_lt_bits(real_bits(if is_number(end) { end } else { start }),real_bits(low))))
+    }
+}
+private fn matching_events(pred:u64) -> u64 needs {native} {
+    note_body_opaque();
+    let events = child_ref(guest_field("_eventKit"),"events");
+    let matched = new_list();
+    let filter = calendar_set(pred);
+    let low = child_ref(pred,"startDate");
+    let high = child_ref(pred,"endDate");
+    for i in range(ref_length(events)) {
+        let item = ref_item(events,i);
+        if event_matches(value_at(number_value(item)),filter,low,high) { ref_push(matched,item) }
+    };
+    matched
+}
+private fn event_position(events:u64,handle:u64,id:u64) -> u64 needs {native} {
+    let count = ref_length(events);
+    fold i in range(count) with index = count {
+        let candidate = number_item(events,i);
+        if index != count { index }
+        else { if candidate == handle || (truthy(id) && same_ref(child_ref(value_at(candidate),"eventIdentifier"),id)) { i } else { count } }
+    }
+}
+private fn save_event(events:u64,handle:u64,event:u64) -> unit needs {native} {
+    if !ref_flag(event,"eventIdentifier") { write_ref(event,"eventIdentifier",event_identifier("ek-event-")) };
+    if !ref_flag(event,"calendar") { write_number(event,"calendar",default_calendar()) };
+    if list_position(events,numeric_ref(handle),0) == 0 {
+        let index = event_position(events,0,child_ref(event,"eventIdentifier"));
+        ref_replace(events,index,numeric_ref(handle))
+    }
+}
+private fn change_event(sel:bytes,save:bool) -> bool needs {native} {
+    let handle = arg(2);
+    let out = arg(if has(sel,"commit:") { 5 } else { 4 });
+    if save && !ref_named(object_at(handle),"name","EKEvent") {
+        if out != 0 { assign(out,sdk_error("EKErrorDomain",1,"Invalid event")) };
+        reply(0)
+    } else {
+        let event = value_at(handle);
+        let events = child_ref(guest_field("_eventKit"),"events");
+        if save { save_event(events,handle,event) }
+        else {
+            let index = event_position(events,handle,child_ref(event,"eventIdentifier"));
+            if index < ref_length(events) { let removed = remove_item(events,index); }
+        };
+        optional_output(out,0);
+        note_mutation();
+        reply(1)
+    }
+}
+private fn query_store(sel:bytes) -> bool needs {native} {
+    if equal(sel,"predicateForEventsWithStartDate:endDate:calendars:") { reply_object("NSPredicate",event_predicate()) }
+    else { if equal(sel,"eventsMatchingPredicate:") { reply_object("NSArray",matching_events(value_at(arg(2)))) }
+    else { if equal(sel,"eventWithIdentifier:") {
+        let events = child_ref(guest_field("_eventKit"),"events");
+        let index = event_position(events,0,value_at(arg(2)));
+        reply(number_value(ref_item(events,index)))
+    } else { if equal(sel,"defaultCalendarForNewEvents") || equal(sel,"defaultCalendarForNewReminders") { reply(default_calendar()) }
+    else { if equal(sel,"calendarsForEntityType:") || equal(sel,"calendars") {
+        let cal = default_calendar();
+        reply_object("NSArray",list_slice(child_ref(guest_field("_eventKit"),"calendars"),0))
+    } else { false } } } } }
+}
+private fn request_event_access(reminders:bool,write_only:bool,block:u64) -> bool needs {native} {
+    write_number(guest_field("_eventKit"),if reminders { "reminderAuth" } else { "eventAuth" },if write_only { 4 } else { 3 });
+    send_block(block,2,1,0);
+    true
+}
+private fn event_permissions(sel:bytes) -> bool needs {native} {
+    if equal(sel,"authorizationStatusForEntityType:") { note_body_opaque(); reply(event_authorization(arg(2))) }
+    else { if equal(sel,"requestAccessToEntityType:completion:") { request_event_access(arg(2) == 1,false,arg(3)) }
+    else { if equal(sel,"requestFullAccessToEventsWithCompletion:") { request_event_access(false,false,arg(2)) }
+    else { if equal(sel,"requestFullAccessToRemindersWithCompletion:") { request_event_access(true,false,arg(2)) }
+    else { equal(sel,"requestWriteOnlyAccessToEventsWithCompletion:") && request_event_access(false,true,arg(2)) } } } }
+}
+private fn store_message(sel:bytes) -> bool needs {native} {
+    if allocating(sel) {
+        let value = new_record();
+        write_ref(value,"store",guest_field("_eventKit"));
+        reply_object("EKEventStore",value)
+    } else { if equal(sel,"saveEvent:span:error:") || equal(sel,"saveEvent:span:commit:error:") { change_event(sel,true) }
+    else { if equal(sel,"removeEvent:span:error:") || equal(sel,"removeEvent:span:commit:error:") { change_event(sel,false) }
+    else { if equal(sel,"commit:") { optional_output(arg(2),0); reply(1) }
+    else { equal(sel,"reset") || event_permissions(sel) || query_store(sel) } } } }
+}
+private fn event_text(value:u64,key:bytes,optional:bool) -> bool needs {native} {
+    let field = child_ref(value,key);
+    if optional && !truthy(field) { reply(0) } else { reply_object("NSString",value_or(field,text(""))) }
+}
+private fn set_event_text(value:u64,key:bytes) -> bool needs {native} {
+    let field = value_at(arg(2));
+    write_ref(value,key,if field == 0 { text("") } else { field });
+    true
+}
+private fn event_string(value:u64,sel:bytes) -> bool needs {native} {
+    if equal(sel,"eventIdentifier") { event_text(value,"eventIdentifier",true) }
+    else { if equal(sel,"title") { event_text(value,"title",false) }
+    else { if equal(sel,"notes") { event_text(value,"notes",true) }
+    else { if equal(sel,"location") { event_text(value,"location",true) }
+    else { if equal(sel,"setTitle:") { set_event_text(value,"title") }
+    else { if equal(sel,"setNotes:") { set_event_text(value,"notes") }
+    else { equal(sel,"setLocation:") && set_event_text(value,"location") } } } } } }
+}
+private fn event_time(value:u64,sel:bytes) -> bool needs {native} {
+    if equal(sel,"startDate") || equal(sel,"endDate") {
+        let date = child_ref(value,if equal(sel,"startDate") { "startDate" } else { "endDate" });
+        if is_number(date) { reply_object("NSDate",date) } else { reply(0) }
+    } else { if equal(sel,"setStartDate:") || equal(sel,"setEndDate:") {
+        set_date(value,if equal(sel,"setStartDate:") { "startDate" } else { "endDate" },value_at(arg(2)));
+        true
+    } else { if equal(sel,"isAllDay") { reply_flag(ref_flag(value,"allDay")) }
+    else { if equal(sel,"setAllDay:") { write_flag(value,"allDay",arg(2) != 0); true }
+    else { if equal(sel,"calendar") { reply(if ref_flag(value,"calendar") { ref_number(value,"calendar") } else { default_calendar() }) }
+    else { if equal(sel,"setCalendar:") { write_number(value,"calendar",arg(2)); true } else { false } } } } } }
+}
+private fn event_lists(value:u64,sel:bytes) -> bool needs {native} {
+    if equal(sel,"alarms") || equal(sel,"recurrenceRules") {
+        let list = child_ref(value,if equal(sel,"alarms") { "alarms" } else { "recurrenceRules" });
+        reply_object("NSArray",if list != 0 { list } else { new_list() })
+    } else { if equal(sel,"setAlarms:") || equal(sel,"setRecurrenceRules:") {
+        let list = value_at(arg(2));
+        write_ref(value,if equal(sel,"setAlarms:") { "alarms" } else { "recurrenceRules" },
+            if is_array(list) { list_slice(list,0) } else { new_list() });
+        true
+    } else { if equal(sel,"addAlarm:") || equal(sel,"addRecurrenceRule:") {
+        ref_push(ensure_list(value,if equal(sel,"addAlarm:") { "alarms" } else { "recurrenceRules" }),numeric_ref(arg(2)));
+        true
+    } else { false } } }
+}
+private fn event_message(obj:u64,sel:bytes) -> bool needs {native} {
+    if allocating(sel) || equal(sel,"eventWithEventStore:") { reply_object("EKEvent",event_record()) }
+    else {
+        let previous = value_at(obj);
+        let value = if is_object(previous) { previous } else { attach_object(obj,new_record()) };
+        if equal(sel,"URL") {
+            if ref_flag(value,"url") { reply_object("NSURL",child_ref(value,"url")) } else { reply(0) }
+        } else { if equal(sel,"setURL:") {
+            let url = value_at(arg(2));
+            if url == 0 { put_null(value,"url") } else { write_ref(value,"url",url) };
+            true
+        } else { if equal(sel,"availability") { reply(ref_number(value,"availability")) }
+        else { if equal(sel,"setAvailability:") { write_number(value,"availability",arg(2)); true }
+        else { if equal(sel,"status") { reply(0) }
+        else { event_string(value,sel) || event_time(value,sel) || event_lists(value,sel) } } } } }
+    }
+}
+private fn calendar_message(value:u64,sel:bytes) -> bool needs {native} {
+    if allocating(sel) || equal(sel,"calendarForEntityType:eventStore:") { reply(make_calendar(event_identifier("ek-cal-"))) }
+    else { if equal(sel,"calendarIdentifier") { reply_object("NSString",value_or(child_ref(value,"calendarIdentifier"),text("default-calendar"))) }
+    else { if equal(sel,"title") { reply_object("NSString",value_or(child_ref(value,"title"),text("Calendar"))) }
+    else { if equal(sel,"setTitle:") { set_event_text(if value == 0 { new_record() } else { value },"title") }
+    else { if equal(sel,"type") { reply(ref_number(value,"type")) }
+    else { if equal(sel,"allowsContentModifications") { reply_flag(!same_ref(child_ref(value,"allowsContentModifications"),bool_ref(false))) }
+    else { equal(sel,"isImmutable") && reply_flag(ref_flag(value,"immutable")) } } } } } }
+}
+fn event_message_dispatch(obj:u64,name:bytes,sel:bytes) -> bool needs {native} {
+    if equal(sel,"init") { reply(obj) }
+    else { if equal(name,"EKEventStore") { store_message(sel) }
+    else { if equal(name,"EKEvent") { event_message(obj,sel) }
+    else { if equal(name,"EKCalendar") { calendar_message(value_at(obj),sel) }
+    else { (allocating(sel) || equal(sel,"reminderWithEventStore:") || equal(sel,"alarmWithRelativeOffset:")) && reply_object(name,new_record()) } } } }
+}

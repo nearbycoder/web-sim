@@ -1,9 +1,20 @@
 // Java strings are sequences of UTF-16 units. Decode modified UTF-8 once,
 // including embedded NULs and surrogate pairs. The host receives only
 // checked spans, never offsets supplied by the guest program.
+fn string_index(id:u64) -> u64 {
+    if id < STRING_BANK { sat_add(STRINGS,id) } else { sat_sub(IMAGE/8-1,sat_sub(id,STRING_BANK)) }
+}
+// Free-list links occupy their old slots. Count the high-water mark,
+// including the next span only if it needs a new slot.
+fn text_ceiling(count:u64) -> u64 {
+    sat_sub(IMAGE,wrap_mul(sat_sub(count,STRING_BANK),8))
+}
+fn next_text_ceiling() -> u64 needs { native } {
+    text_ceiling(if cell(FREE_STRINGS) == 0 { sat_add(cell(NSTRINGS),1) } else { cell(NSTRINGS) })
+}
 fn string_slot(ref:u64) -> u64 needs { native } {
     check(ref >= STRING && sat_sub(ref,STRING) < cell(NSTRINGS),"Invalid Java string reference",ref);
-    let slot = sat_add(STRINGS,sat_sub(ref,STRING));
+    let slot = string_index(sat_sub(ref,STRING));
     check((cell(slot) & WORD) >= CHARS,"Retired Java string reference",ref);
     slot
 }
@@ -12,18 +23,23 @@ fn span(ref:u64) -> u64 needs { native } {
 }
 fn length(ref:u64) -> u64 needs { native } { span(ref)/4294967296 }
 fn address(ref:u64) -> u64 needs { native } { span(ref) & WORD }
-fn allocate_text(count:u64) -> u64 needs { native } {
+// Keep DEX literals, host imports and framework scratch at their original
+// limit. Guest strings can hold one UTF-16 unit per byte of a full byte[].
+// Both paths share the same character arena, handles and work budget.
+fn allocate_text(count:u64) -> u64 needs { native } { allocate_units(count,65535) }
+fn allocate_java_text(count:u64) -> u64 needs { native } { allocate_units(count,BYTE_ARRAY_LIMIT) }
+private fn allocate_units(count:u64,limit:u64) -> u64 needs { native } {
     let free = cell(FREE_STRINGS);
     let id = if free != 0 { sat_sub(free,1) } else { cell(NSTRINGS) };
     let prefix = cell(NCHARS);
     let start = sat_add(prefix,4);
     let end = sat_add(start,wrap_mul(count,2));
-    check(id < 131072 && count <= 65535 && end <= IMAGE,"DEX string heap limit exceeded",count);
+    check(id < STRING_LIMIT && count <= limit && end <= next_text_ceiling(),"DEX string heap limit exceeded",count);
     charge(sat_add(1,count));
-    if free != 0 { save(FREE_STRINGS,get(STRINGS,id)) } else { bump(NSTRINGS,1) };
+    if free != 0 { save(FREE_STRINGS,cell(string_index(id))) } else { bump(NSTRINGS,1) };
     write_unit(prefix,0,id);
     write_unit(prefix,1,id/65536);
-    put(STRINGS,id,start | wrap_mul(count,4294967296));
+    save(string_index(id),start | wrap_mul(count,4294967296));
     bump(NEW_STRINGS,1);
     save(NCHARS,end);
     sat_add(STRING,id)
@@ -41,31 +57,55 @@ private fn continuation() -> u64[0..=63] needs { native } {
     check((b & 192) == 128,"Invalid DEX modified UTF-8",cell(CURSOR));
     b & 63
 }
+private fn decode_unit(offset:u64) -> u64 needs { native } {
+    let a = next_byte();
+    check(a != 0 && a < 240,"Invalid DEX modified UTF-8",offset);
+    if a < 128 { a } else {
+        if a < 224 {
+            let v = (a & 31)*64 + continuation();
+            check(a >= 192 && (v == 0 || v >= 128),"Invalid DEX modified UTF-8",offset);
+            v
+        } else {
+            let v = (a & 15)*4096 + continuation()*64 + continuation();
+            check(v >= 2048,"Invalid DEX modified UTF-8",offset);
+            v
+        }
+    }
+}
 fn decode_text(offset:u64) -> unit needs { native } {
     data_at(offset,2,1);
-    save(CURSOR,offset);
+    begin_cursor(offset);
     let n = uleb();
     let start = address(allocate_text(n));
-    for i in range(n) {
-        let a = next_byte();
-        check(a != 0 && a < 240,"Invalid DEX modified UTF-8",offset);
-        let c = if a < 128 { a } else {
-            if a < 224 {
-                let v = (a & 31)*64 + continuation();
-                check(a >= 192 && (v == 0 || v >= 128),"Invalid DEX modified UTF-8",offset);
-                v
-            } else {
-                let v = (a & 15)*4096 + continuation()*64 + continuation();
-                check(v >= 2048,"Invalid DEX modified UTF-8",offset);
-                v
-            }
-        };
-        write_unit(start,i,c)
+    for i in range(n) { write_unit(start,i,decode_unit(offset)) };
+    check(next_byte() == 0,"Invalid DEX string length",offset)
+}
+// A debug build can contain megabytes of compiler metadata in strings
+// never referenced at run time. Validate each entry without retaining it.
+// The word fast path accepts eight nonzero ASCII units or falls back to
+// the same modified UTF-8 decoder used to materialize a Java string.
+fn verify_text(offset:u64) -> unit needs { native } {
+    data_at(offset,2,1);
+    begin_cursor(offset);
+    let n = uleb();
+    charge(sat_add(n,1));
+    check(sat_add(cell(CURSOR),n) < cell(CURSOR_LIMIT),"Invalid DEX string length",offset);
+    save(40,n);
+    while cell(40) >= 8 {
+        let chunk = packed_word(image_address(cell(CURSOR)));
+        if ((chunk | wrap_sub(chunk,72340172838076673)) & 9259542123273814144) == 0 {
+            bump(CURSOR,8);
+            save(40,sat_sub(cell(40),8))
+        } else {
+            let valid = decode_unit(offset);
+            save(40,sat_sub(cell(40),1))
+        }
     };
+    for i in range(cell(40)) { let valid = decode_unit(offset); };
     check(next_byte() == 0,"Invalid DEX string length",offset)
 }
 fn literal(id:u64) -> u64 needs { native } {
-    check(id < cell(HDR_STRINGS),"Invalid DEX string index",id);
+    check(id < (if cell(DEX_FILES) == 0 { cell(HDR_STRINGS) } else { cell(NSTRINGS) }),"Invalid DEX string index",id);
     sat_add(STRING,id)
 }
 fn matches_at(ref:u64,other:bytes,offset:u64) -> bool needs { native } {
@@ -158,7 +198,7 @@ fn manifest_text(value:bytes) -> u64 needs { native } {
 fn join(a:u64,b:u64) -> u64 needs { native } {
     let n = length(a);
     let m = length(b);
-    let ref = allocate_text(sat_add(n,m));
+    let ref = allocate_java_text(sat_add(n,m));
     let start = address(ref);
     let x = packed_copy(start,address(a),wrap_mul(n,2));
     let y = packed_copy(sat_add(start,wrap_mul(n,2)),address(b),wrap_mul(m,2));

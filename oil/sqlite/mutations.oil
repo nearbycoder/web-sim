@@ -1,0 +1,134 @@
+record Mutation(db:u64, table:u64, stmt:u64, bindings:u64, indexes:u64, alias:u64, rowid_index:u64, owned:u64);
+
+// A staged table shares all unmodified rows with its previous version.
+// Multiple UPSERT clauses may update one row repeatedly. Keep its identity
+// within this statement so subsequent reads and RETURNING see those edits.
+fn writable_row(write:Mutation, index:u64) -> u64 needs {native} {
+    let rows = prop(write.table, "rows");
+    let row = item(rows, index);
+    // UPSERT can replace an indexed value without changing the list length.
+    if write.owned != 0 { map_delete(prop(write.db, "constraintKeys"), rows) };
+    if write.owned != 0 && map_has(write.owned, row) { row } else {
+        let detached = copy(row);
+        replace(rows, index, detached);
+        if write.owned != 0 { map_set(write.owned, detached, detached) };
+        detached
+    }
+}
+
+fn assign_value(table:u64, values:u64, position:u64, value:u64) -> unit needs {native} {
+    let column = by_key(prop(table, "columns"), position);
+    let stored = apply_affinity(copy_scalar(value), prop(column, "affinity"));
+    replace(values, index_arg(position), stored)
+}
+
+// Evaluate every RHS against the old tuple, then install all assignments
+// together. A row-value assignment can supply several adjacent targets.
+private fn update_values(write:Mutation, sets:u64, row:u64, ctx:u64) -> u64 needs {native} {
+    let values = array();
+    append_values(values, prop(row, "vals"));
+    for i in range(size(sets)) {
+        let assignment = item(sets, i);
+        let names = prop(assignment, "cols");
+        let expr = prop(assignment, "expr");
+        if names == 0 {
+            let idx = require_column(write.table, prop(assignment, "col"));
+            assign_value(write.table, values, idx, eval_node(write.db, expr, ctx, write.bindings, 0))
+        } else {
+            let rhs = eval_node(write.db, expr, ctx, write.bindings, 0);
+            let items = if is_array(rhs) { rhs } else { single(rhs) };
+            for j in range(size(names)) {
+                let idx = require_column(write.table, item(names, j));
+                assign_value(write.table, values, idx, item(items, j))
+            }
+        }
+    };
+    values
+}
+
+fn update_row(write:Mutation, row:u64, ctx:u64, sets:u64, removed:u64) -> bool needs {native} {
+    let upsert = removed == 0;
+    let action = if upsert { 0 } else { prop(write.stmt, "conflictAction") };
+    let ignore = is_text(action, "IGNORE");
+    let values = update_values(write, sets, row, ctx);
+    if !valid_values(write.table, values, ignore) { false } else {
+        let id = if negative_int(write.rowid_index) { prop(row, "_rowid") } else {
+            as_integer(item(values, write.rowid_index))
+        };
+        let candidate = row_record(id, values);
+        let conflicts = conflicting_rows(write.db, write.table, write.indexes, candidate, row, removed);
+        if size(conflicts) != 0 && ignore { false } else {
+            if size(conflicts) != 0 {
+                if upsert { raise(CONSTRAINT, concat(text("UNIQUE constraint failed: "), prop(write.table, "name"))) };
+                if is_text(action, "REPLACE") { mark_conflicts(write.table, removed, conflicts) }
+                else { constraint_error(write.table, item(conflicts, 0), false) }
+            };
+            put(row, "_rowid", id);
+            put(row, "vals", values);
+            true
+        }
+    }
+}
+
+private fn mutate_rows(write:Mutation, deleting:bool) -> u64 needs {native} {
+    let rows = prop(write.table, "rows");
+    let indices = write_indices(write.db, write.table, write.alias, write.stmt, write.bindings);
+    let limit = prop(write.stmt, "limit");
+    let selected = apply_limit(indices, limit, Scope(write.db, 0, write.bindings, 0));
+    let changed = array();
+    let removed = new_map();
+    let sets = prop(write.stmt, "sets");
+    let sources = single(write_source(write.table, write.alias));
+    let saved = mark();
+    for i in range(size(selected)) {
+        reset(saved);
+        let index = index_arg(item(selected, i));
+        let row = item(rows, index);
+        if deleting {
+            map_set(removed, row, row);
+            append(changed, row)
+        } else {
+            if map_has(removed, row) { continue };
+            let target = writable_row(write, index);
+            let ctx = joined_context(sources, single(target), 0);
+            if update_row(write, target, ctx, sets, removed) { append(changed, target) }
+        }
+    };
+    reset(saved);
+    remove_rows(write.table, removed);
+    changed
+}
+
+private fn write_result(write:Mutation, changed:u64) -> u64 needs {native} {
+    put_number(write.db, "changes", size(changed));
+    put_number(write.db, "totalChanges", sat_add(number(write.db, "totalChanges"), size(changed)));
+    let fields = prop(write.stmt, "returning");
+    if fields == 0 { empty_result() } else {
+        let meta = write_source(write.table, write.alias);
+        put(meta, "columns", column_names(write.table));
+        let sources = single(meta);
+        let columns = expand_columns(fields, sources);
+        let rows = array();
+        let saved = mark();
+        for i in range(size(changed)) {
+            reset(saved);
+            let ctx = joined_context(sources, single(item(changed, i)), 0);
+            append(rows, project_row(fields, Scope(write.db, ctx, write.bindings, 0), true))
+        };
+        reset(saved);
+        result_set(columns, rows, 0)
+    }
+}
+
+fn change_rows(db:u64, store:u64, stmt:u64, kind:u64, bindings:u64) -> u64 needs {native} {
+    let table = require_table(store, prop(stmt, "tableName"));
+    let alias = table_alias(stmt, table);
+    let rowid = index_arg(prop(table, "rowidAliasIdx"));
+    let owned = if size(prop(stmt, "upserts")) != 0 { new_map() } else { 0 };
+    let write = Mutation(db, table, stmt, bindings, unique_indexes(store, table), alias, rowid, owned);
+    let changed = if is_text(kind, "INSERT") { insert_rows(write) }
+        else { mutate_rows(write, is_text(kind, "DELETE")) };
+    // Evaluate RETURNING before publishing. If projection raises, the caller
+    // unwinds the staged rows and restores all pre-statement counters.
+    write_result(write, changed)
+}

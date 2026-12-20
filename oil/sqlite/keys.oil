@@ -1,0 +1,116 @@
+// GROUP BY, DISTINCT and UNIQUE indexes must agree with scalar comparisons.
+// A length prefix makes arbitrary text unambiguous inside a compound key.
+extern fn stringify(ref:u64) -> u64 needs {native};
+extern fn hex_bytes(ref:u64) -> u64 needs {native};
+extern fn ascii_lower(ref:u64) -> u64 needs {native};
+extern fn is_whole(ref:u64) -> bool needs {native};
+extern fn slice(ref:u64, start:u64, end:u64) -> u64 needs {native};
+extern fn join(ref:u64, separator:bytes) -> u64 needs {native};
+
+export fn value_key(value:u64, collation:u64) -> u64 needs {native} {
+    if value == 0 { text("N") } else {
+    if is_bytes(value) { concat(text("B"), hex_bytes(value)) } else {
+    if is_string(value) {
+        let s = if is_text(collation, "NOCASE") { ascii_lower(value) } else {
+            if is_text(collation, "RTRIM") { slice(value, 0, trim_spaces(value)) } else { value }
+        };
+        concat(concat(text("S"), stringify(integer(size(s)))), concat(text(":"), s))
+    } else {
+    if is_integer64(value) || is_whole(value) { concat(text("I"), stringify(bigint_value(value))) }
+    else { concat(text("F"), stringify(value)) }}}}
+}
+
+export fn tuple_key(values:u64, definitions:u64) -> u64 needs {native} {
+    let keys = array();
+    for i in range(size(values)) {
+        let collation = if definitions == 0 { 0 } else { prop(item(definitions, i), "collate") };
+        append(keys, value_key(item(values, i), collation))
+    };
+    join(keys, "|")
+}
+
+// A NULL field or false partial-index predicate excludes a row from the
+// uniqueness check. Index expressions use the same evaluator as SELECT.
+export fn index_key(db:u64, table:u64, index:u64, row:u64) -> u64 needs {native} {
+    let ctx = single_row(table, prop(table, "name"), row);
+    let bindings = new_map();
+    let condition = prop(index, "where");
+    if condition != 0 && !sql_true(eval_node(db, condition, ctx, bindings, 0)) { 0 } else {
+        let terms = prop(index, "cols");
+        let keys = array();
+        for i in range(size(terms)) {
+            let expr = prop(item(terms, i), "expr");
+            let value = eval_node(db, expr, ctx, bindings, 0);
+            if value == 0 { break };
+            append(keys, value_key(value, expression_collation(expr, ctx)))
+        };
+        if size(keys) == size(terms) { join(keys, "|") } else { 0 }
+    }
+}
+
+private fn key_matches(a:u64, b:u64, column:u64) -> bool needs {native} {
+    if a == 0 || b == 0 { false } else {
+    if same(a, b) { true } else {
+        let collation = prop(column, "collate");
+        if collation == 0 && is_string(a) && is_string(b) { false } else {
+            compare_values(a, b, collation) == EQUAL
+        }
+    }}
+}
+
+private fn record_conflict(conflicts:u64, fields:u64, columns:u64, primary:bool, position:u64) -> unit needs {native} {
+    let names = array();
+    for i in range(size(fields)) { append(names, prop(by_key(columns, item(fields, i)), "lower")) };
+    let conflict = object();
+    put_number(conflict, "rowIdx", position);
+    put(conflict, "kind", if primary { text("PK") } else { text("UNIQUE") });
+    put(conflict, "cols", names);
+    append(conflicts, conflict)
+}
+
+private fn find_key(rows:u64, columns:u64, fields:u64, values:u64, exclude:u64,
+                    conflicts:u64, primary:bool, indexes:u64) -> unit needs {native} {
+    if size(fields) != 0 {
+        let first = item(fields, 0);
+        let value = by_key(values, first);
+        let matches = if value == 0 { array() } else {
+            if indexes != 0 && size(fields) == 1 { indexed_matches(indexes, fields, by_key(columns, first), rows, value) }
+            else { 0 }
+        };
+        let saved = mark();
+        if matches != 0 {
+            for i in range(size(matches)) {
+                record_conflict(conflicts, fields, columns, primary, index_arg(item(matches, i)))
+            }
+        } else {
+            for j in range(size(rows)) {
+                reset(saved);
+                let row = item(rows, j);
+                if same(row, exclude) { continue };
+                let other = prop(row, "vals");
+                let duplicate = fold k in range(size(fields)) with equal = true {
+                    if !equal { false } else {
+                        let at = item(fields, k);
+                        key_matches(by_key(values, at), by_key(other, at), by_key(columns, at))
+                    }
+                };
+                if duplicate { record_conflict(conflicts, fields, columns, primary, j) }
+            }
+        };
+        reset(saved)
+    }
+}
+
+fn column_conflicts(db:u64, table:u64, candidate:u64, exclude:u64) -> u64 needs {native} {
+    let rows = prop(table, "rows");
+    let columns = prop(table, "columns");
+    let values = prop(candidate, "vals");
+    let conflicts = array();
+    let indexes = insert_keys(db, rows, exclude);
+    find_key(rows, columns, prop(table, "pkIdx"), values, exclude, conflicts, true, indexes);
+    let unique = prop(table, "uniqueSets");
+    for i in range(size(unique)) {
+        find_key(rows, columns, prop(item(unique, i), "idxs"), values, exclude, conflicts, false, indexes)
+    };
+    conflicts
+}

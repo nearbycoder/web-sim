@@ -1,0 +1,189 @@
+// Compile Android's typed vector attributes to affine path commands. Keep
+// each clip in the group where it was declared. AAPT lifts nested gradient
+// paints into ordinary compiled XML resources with generated names.
+const VECTOR_DEPTH:u64 = 7010;
+const STROKE_POINTS:u64 = 7014;
+const CLIP_POINTS:u64 = 7015;
+const VECTOR_FRAMES:u64 = 7020;
+private fn scalar(node:u64,key:bytes,fallback:u64) -> u64 needs { native } {
+    let attr = icon_attr(node,key);
+    if attr == 0 { fallback } else {
+        let kind = number(attr,"type");
+        let data = u32_prop(attr,"data");
+        let result = if kind == 4 { f64_promote_f32_bits(data & NO_INDEX) } else {
+            expect(kind == 16 || kind == 17);
+            icon_num(if data >= 2147483648 { wrap_sub(data,4294967296) } else { data })
+        };
+        expect(f64_le_bits(f64_abs_bits(result),icon_num(1000000)));
+        result
+    }
+}
+private fn opacity(node:u64,key:bytes) -> u64 needs { native } {
+    let a = scalar(node,key,ICON_ONE);
+    expect(f64_ge_bits(a,0) && f64_le_bits(a,ICON_ONE));
+    a
+}
+private fn group_matrix(m:IconMatrix,node:u64) -> IconMatrix needs { native } {
+    let angle = icon_real(radians(scalar(node,"rotation",0)));
+    let c = icon_cos(angle); let s = icon_sin(angle);
+    let sx = scalar(node,"scaleX",ICON_ONE); let sy = scalar(node,"scaleY",ICON_ONE);
+    let a = times(sx,dot(m.a,m.c,c,s)); let b = times(sx,dot(m.b,m.d,c,s));
+    let h = times(sy,minus(times(m.c,c),times(m.a,s)));
+    let d = times(sy,minus(times(m.d,c),times(m.b,s)));
+    let x = scalar(node,"pivotX",0); let y = scalar(node,"pivotY",0);
+    let q = project(m,plus(x,scalar(node,"translateX",0)),plus(y,scalar(node,"translateY",0)));
+    IconMatrix(a,b,h,d,minus(q.x,dot(a,h,x,y)),minus(q.y,dot(b,d,x,y)))
+}
+private fn matrix_values(m:IconMatrix) -> u64 needs { native } {
+    let out = array();
+    add_pair(out,m.a,m.b); add_pair(out,m.c,m.d); add_pair(out,m.tx,m.ty);
+    out
+}
+private fn gradient_stop(list:u64,attr:u64,position:u64) -> unit needs { native } {
+    let stop = object();
+    put(stop,"color",icon_color(icon_value(attr)));
+    put(stop,"offset",icon_real(position));
+    append(list,stop)
+}
+private fn gradient(cmd:u64,value:u64) -> unit needs { native } {
+    expect(number(value,"format") == 1);
+    let node = icon_file(value);
+    expect(icon_named(node,"gradient") && scalar(node,"tileMode",0) == 0);
+    let type = scalar(node,"type",0);
+    let line = array();
+    if type == 0 {
+        add_pair(line,scalar(node,"startX",0),scalar(node,"startY",0));
+        add_pair(line,scalar(node,"endX",0),scalar(node,"endY",0));
+        put(cmd,"line",line)
+    } else {
+        let x = scalar(node,"centerX",0); let y = scalar(node,"centerY",0);
+        let r = scalar(node,"gradientRadius",0);
+        expect(type == ICON_ONE && f64_gt_bits(r,0));
+        add_pair(line,x,y); append(line,integer(0));
+        add_pair(line,x,y); append(line,icon_real(r));
+        put(cmd,"radial",line)
+    };
+    let list = array();
+    let children = prop(node,"children");
+    let count = size(children);
+    if count == 0 {
+        gradient_stop(list,icon_attr(node,"startColor"),0);
+        let center = icon_attr(node,"centerColor");
+        if center != 0 { gradient_stop(list,center,divide(ICON_ONE,icon_num(2))) };
+        gradient_stop(list,icon_attr(node,"endColor"),ICON_ONE)
+    } else {
+        expect(count > 1 && count <= 64);
+        let last = fold i in range(count) with prev = 0 {
+            let stop = item(children,i);
+            expect(icon_named(stop,"item") && icon_attr(stop,"offset") != 0);
+            let pos = opacity(stop,"offset");
+            expect(f64_ge_bits(pos,prev));
+            gradient_stop(list,icon_attr(stop,"color"),pos);
+            pos
+        };
+    };
+    put(cmd,"gradient",list)
+}
+private fn path_mask(path:IconPath,rule:u64,points:u64) -> u64 needs { native } {
+    let mask = object();
+    put_number(mask,"cost",points);
+    put(mask,"polygons",path.polygons);
+    put(mask,"fillRule",rule);
+    mask
+}
+private fn paint(m:IconMatrix,clips:u64,alpha:u64) -> u64 needs { native } {
+    let cmd = icon_command();
+    put(cmd,"ctm",matrix_values(m)); put(cmd,"alpha",icon_real(alpha));
+    // Clips replay with every subsequent paint in their group.
+    if size(clips) != 0 {
+        let cost = fold i in range(size(clips)) with sum = cell(CLIP_POINTS) {
+            sat_add(sum,number(item(clips,i),"cost"))
+        };
+        expect(put_cell(CLIP_POINTS,cost) <= 16384);
+        put(cmd,"clipPaths",slice(clips,0,size(clips)))
+    };
+    cmd
+}
+private fn vector_path(m:IconMatrix,node:u64,clips:u64,alpha:u64) -> unit needs { native } {
+    let clip = icon_named(node,"clip-path");
+    expect(clip || icon_named(node,"path"));
+    let data = prop(icon_attr(node,"pathData"),"string");
+    let even = scalar(node,"fillType",0) == ICON_ONE;
+    let rule = text(if even { "evenodd" } else { "nonzero" });
+    let fill = icon_value(icon_attr(node,"fillColor"));
+    let stroke = icon_value(icon_attr(node,"strokeColor"));
+    let width = scalar(node,"strokeWidth",0);
+    let shaded = number(fill,"type") == 3;
+    let outline = stroke != 0 && f64_gt_bits(width,0);
+    let before = cell(ICON_POINTS);
+    let path = icon_path(data,m,!clip && (!shaded || outline),clip || shaded);
+    let points = sat_sub(cell(ICON_POINTS),before);
+    if clip {
+        expect(size(clips) < 8);
+        append(clips,path_mask(path,rule,points))
+    } else {
+        expect(scalar(node,"trimPathStart",0) == 0 && scalar(node,"trimPathEnd",ICON_ONE) == ICON_ONE);
+        if fill != 0 {
+            let a = times(alpha,opacity(node,"fillAlpha"));
+            if shaded {
+                let masks = slice(clips,0,size(clips));
+                append(masks,path_mask(path,rule,points));
+                gradient(paint(m,masks,a),fill)
+            } else {
+                let color = icon_color(fill);
+                if u32_prop(fill,"data") >= 16777216 {
+                    let cmd = paint(m,clips,a);
+                    put(cmd,"segments",path.segments); put(cmd,"fillRule",rule);
+                    put(cmd,"color",color)
+                }
+            }
+        };
+        if outline {
+            expect(put_cell(STROKE_POINTS,sat_add(cell(STROKE_POINTS),points)) <= 1024);
+            let cmd = paint(m,clips,times(alpha,opacity(node,"strokeAlpha")));
+            put(cmd,"segments",path.segments);
+            put(cmd,"stroke",icon_real(width)); put(cmd,"strokeColor",icon_color(stroke))
+        }
+    }
+}
+// Each frame owns a transform, an ordered list of children and a snapshot
+// of its inherited clips. Pop all temporary host handles with the frame.
+private fn push_group(m:IconMatrix,node:u64,clips:u64,mark:u64) -> unit needs { native } {
+    let depth = cell(VECTOR_DEPTH);
+    expect(depth < 16);
+    let base = VECTOR_FRAMES+(depth & 15)*10;
+    save(base,prop(node,"children")); save(base+1,0);
+    save(base+2,slice(clips,0,size(clips))); save(base+3,mark);
+    save(base+4,m.a); save(base+5,m.b); save(base+6,m.c);
+    save(base+7,m.d); save(base+8,m.tx); save(base+9,m.ty);
+    save(VECTOR_DEPTH,sat_add(depth,1))
+}
+private fn vector_children(m:IconMatrix,node:u64,alpha:u64) -> unit needs { native } {
+    save(VECTOR_DEPTH,0);
+    push_group(m,node,array(),scope_mark());
+    while cell(VECTOR_DEPTH) > 0 {
+        let depth = sat_sub(cell(VECTOR_DEPTH),1);
+        let base = VECTOR_FRAMES+(depth & 15)*10;
+        let children = cell(base); let i = cell(base+1);
+        if i >= size(children) {
+            scope_release(cell(base+3));
+            save(VECTOR_DEPTH,depth)
+        } else {
+            save(base+1,sat_add(i,1));
+            let mark = scope_mark();
+            let child = item(children,i);
+            let ctm = IconMatrix(cell(base+4),cell(base+5),cell(base+6),cell(base+7),cell(base+8),cell(base+9));
+            let clips = cell(base+2);
+            if icon_named(child,"group") { push_group(group_matrix(ctm,child),child,clips,mark) }
+            else { vector_path(ctm,child,clips,alpha); scope_release(mark) }
+        }
+    }
+}
+fn draw_vector(node:u64) -> unit needs { native } {
+    let w = scalar(node,"viewportWidth",0); let h = scalar(node,"viewportHeight",0);
+    expect(f64_gt_bits(w,0) && f64_gt_bits(h,0) && icon_attr(node,"tint") == 0);
+    let m = IconMatrix(divide(icon_num(108),w),0,0,divide(icon_num(108),h),0,0);
+    let before = size(cell(ICON_COMMANDS));
+    vector_children(m,node,opacity(node,"alpha"));
+    expect(size(cell(ICON_COMMANDS)) > before)
+}

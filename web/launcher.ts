@@ -14,9 +14,16 @@ export function loadPicture(src:string,ready:()=>void) {
   if (!image) { image = new Image(); pictures.set(src,image); image.onload=ready; image.src=src }
   return image.complete && image.naturalWidth ? image : null
 }
+const glyphSources=new Map<string,string>()
 export function glyph(p:Paint,kind:Symbol,x:number,y:number,size:number,ink:string,ready:()=>void) {
-  const icon=createElement(glyphs[kind],{width:120,height:120,stroke:ink,'stroke-width':kind==='settings'?2.25:1.8})
-  const image=loadPicture('data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(icon)),ready)
+  const key=kind+' '+ink
+  let src=glyphSources.get(key)
+  if (!src) {
+    const icon=createElement(glyphs[kind],{width:120,height:120,stroke:ink,'stroke-width':kind==='settings'?2.25:1.8})
+    src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(icon))
+    glyphSources.set(key,src)
+  }
+  const image=loadPicture(src,ready)
   if (image) p.image(image,x-size/2,y-size/2,size,size)
 }
 function appArt(p:Paint,app:App,x:number,y:number,size:number,apple:boolean,ready:()=>void) {
@@ -41,193 +48,6 @@ type GlassSpec = {
   sheen?:[string,string], sheenRatio?:number,
   outer?:string,
   rim?:[number,string][], rimFallback?:string, rimWidth?:number,
-}
-
-export const GLASS_SPECS:Record<GlassStyle,GlassSpec>={
-  dock:{
-    blur:'blur(18px) saturate(190%) brightness(1.08)',bleed:18,
-    shadow:{color:'rgba(8,14,38,0.24)',blur:22,y:8,base:'rgba(255,255,255,0.18)'},
-    fill:[[0,'rgba(255,255,255,0.34)'],[.5,'rgba(226,236,255,0.24)'],[1,'rgba(202,216,255,0.20)']],
-    fillFallback:'rgba(232,240,255,0.26)',
-    sheen:['rgba(255,255,255,0.30)','rgba(255,255,255,0)'],sheenRatio:.42,
-    outer:'rgba(255,255,255,0.16)',
-    rim:[[0,'rgba(255,255,255,0.78)'],[.46,'rgba(255,255,255,0.20)'],[1,'rgba(255,255,255,0.52)']],
-    rimFallback:'rgba(255,255,255,0.55)',rimWidth:1.1,
-  },
-  pill:{
-    blur:'blur(14px) saturate(180%) brightness(1.08)',bleed:14,
-    shadow:{color:'rgba(8,14,38,0.18)',blur:14,y:4,base:'rgba(255,255,255,0.14)'},
-    fill:[[0,'rgba(255,255,255,0.30)'],[1,'rgba(230,238,255,0.20)']],
-    fillFallback:'rgba(240,244,255,0.24)',
-    sheen:['rgba(255,255,255,0.26)','rgba(255,255,255,0)'],sheenRatio:.48,
-    rim:[[0,'rgba(255,255,255,0.72)'],[.48,'rgba(255,255,255,0.18)'],[1,'rgba(255,255,255,0.44)']],
-    rimFallback:'rgba(255,255,255,0.48)',rimWidth:1,
-  },
-  'widget-light':{
-    blur:'blur(16px) saturate(165%) brightness(1.05)',bleed:16,
-    shadow:{color:'rgba(10,14,32,0.20)',blur:22,y:8,base:'rgba(255,255,255,0.38)'},
-    fill:[[0,'rgba(255,255,255,0.88)'],[.55,'rgba(250,251,255,0.82)'],[1,'rgba(244,246,252,0.78)']],
-    fillFallback:'rgba(250,251,255,0.84)',
-    sheen:['rgba(255,255,255,0.45)','rgba(255,255,255,0)'],sheenRatio:.38,
-    outer:'rgba(16,20,40,0.08)',
-    rim:[[0,'rgba(255,255,255,0.96)'],[.48,'rgba(255,255,255,0.44)'],[1,'rgba(255,255,255,0.70)']],
-    rimFallback:'rgba(255,255,255,0.72)',rimWidth:1,
-  },
-  'widget-dark':{
-    blur:'blur(16px) saturate(175%) brightness(0.95)',bleed:16,
-    shadow:{color:'rgba(4,6,18,0.34)',blur:24,y:8,base:'rgba(20,22,30,0.36)'},
-    fill:[[0,'rgba(30,32,40,0.80)'],[.55,'rgba(22,24,31,0.76)'],[1,'rgba(16,18,24,0.72)']],
-    fillFallback:'rgba(22,24,31,0.76)',
-    sheen:['rgba(255,255,255,0.14)','rgba(255,255,255,0)'],sheenRatio:.36,
-    rim:[[0,'rgba(255,255,255,0.44)'],[.46,'rgba(255,255,255,0.10)'],[1,'rgba(255,255,255,0.26)']],
-    rimFallback:'rgba(255,255,255,0.28)',rimWidth:1,
-  },
-  notice:{
-    blur:'blur(18px) saturate(180%) brightness(1.06)',bleed:16,
-    shadow:{color:'rgba(10,14,32,0.16)',blur:20,y:7,base:'rgba(255,255,255,0.34)'},
-    fill:[[0,'rgba(255,255,255,0.86)'],[.55,'rgba(249,250,254,0.80)'],[1,'rgba(242,245,252,0.75)']],
-    fillFallback:'rgba(250,251,255,0.82)',
-    sheen:['rgba(255,255,255,0.42)','rgba(255,255,255,0)'],sheenRatio:.40,
-    outer:'rgba(14,18,36,0.08)',
-    rim:[[0,'rgba(255,255,255,0.94)'],[.48,'rgba(255,255,255,0.38)'],[1,'rgba(255,255,255,0.68)']],
-    rimFallback:'rgba(255,255,255,0.68)',rimWidth:1,
-  },
-  'notice-read':{
-    blur:'blur(16px) saturate(165%) brightness(1.03)',bleed:14,
-    shadow:{color:'rgba(10,14,32,0.11)',blur:14,y:5,base:'rgba(235,239,248,0.26)'},
-    fill:[[0,'rgba(238,242,250,0.76)'],[1,'rgba(226,232,244,0.68)']],
-    fillFallback:'rgba(232,237,247,0.72)',
-    sheen:['rgba(255,255,255,0.30)','rgba(255,255,255,0)'],sheenRatio:.36,
-    outer:'rgba(14,18,36,0.07)',
-    rim:[[0,'rgba(255,255,255,0.82)'],[.5,'rgba(255,255,255,0.28)'],[1,'rgba(255,255,255,0.52)']],
-    rimFallback:'rgba(255,255,255,0.54)',rimWidth:.9,
-  },
-  'notice-dark':{
-    blur:'blur(18px) saturate(185%) brightness(1.02)',bleed:16,
-    shadow:{color:'rgba(0,0,0,0.36)',blur:22,y:8,base:'rgba(32,34,42,0.34)'},
-    fill:[[0,'rgba(50,52,62,0.80)'],[.55,'rgba(38,40,48,0.76)'],[1,'rgba(28,30,38,0.72)']],
-    fillFallback:'rgba(38,40,48,0.76)',
-    sheen:['rgba(255,255,255,0.12)','rgba(255,255,255,0)'],sheenRatio:.38,
-    rim:[[0,'rgba(255,255,255,0.38)'],[.46,'rgba(255,255,255,0.10)'],[1,'rgba(255,255,255,0.22)']],
-    rimFallback:'rgba(255,255,255,0.24)',rimWidth:1,
-  },
-  'notice-read-dark':{
-    blur:'blur(16px) saturate(170%) brightness(0.98)',bleed:14,
-    shadow:{color:'rgba(0,0,0,0.26)',blur:16,y:5,base:'rgba(24,26,33,0.28)'},
-    fill:[[0,'rgba(38,40,48,0.68)'],[1,'rgba(26,28,35,0.62)']],
-    fillFallback:'rgba(32,34,42,0.65)',
-    sheen:['rgba(255,255,255,0.08)','rgba(255,255,255,0)'],sheenRatio:.34,
-    rim:[[0,'rgba(255,255,255,0.28)'],[.5,'rgba(255,255,255,0.07)'],[1,'rgba(255,255,255,0.16)']],
-    rimFallback:'rgba(255,255,255,0.18)',rimWidth:.9,
-  },
-  'alert-light':{
-    blur:'blur(20px) saturate(185%) brightness(1.06)',bleed:20,
-    shadow:{color:'rgba(8,10,24,0.24)',blur:34,y:14,base:'rgba(255,255,255,0.40)'},
-    fill:[[0,'rgba(255,255,255,0.90)'],[.55,'rgba(248,250,254,0.85)'],[1,'rgba(242,245,252,0.82)']],
-    fillFallback:'rgba(250,251,255,0.86)',
-    sheen:['rgba(255,255,255,0.48)','rgba(255,255,255,0)'],sheenRatio:.36,
-    outer:'rgba(14,18,36,0.09)',
-    rim:[[0,'rgba(255,255,255,0.98)'],[.46,'rgba(255,255,255,0.45)'],[1,'rgba(255,255,255,0.74)']],
-    rimFallback:'rgba(255,255,255,0.76)',rimWidth:1.1,
-  },
-  'alert-dark':{
-    blur:'blur(20px) saturate(190%) brightness(1.02)',bleed:20,
-    shadow:{color:'rgba(0,0,0,0.50)',blur:38,y:16,base:'rgba(28,30,38,0.40)'},
-    fill:[[0,'rgba(48,50,60,0.86)'],[.55,'rgba(36,38,46,0.82)'],[1,'rgba(28,30,37,0.80)']],
-    fillFallback:'rgba(36,38,46,0.84)',
-    sheen:['rgba(255,255,255,0.14)','rgba(255,255,255,0)'],sheenRatio:.34,
-    rim:[[0,'rgba(255,255,255,0.42)'],[.46,'rgba(255,255,255,0.11)'],[1,'rgba(255,255,255,0.26)']],
-    rimFallback:'rgba(255,255,255,0.28)',rimWidth:1.1,
-  },
-  'control-light':{
-    shadow:{color:'rgba(12,14,32,0.08)',blur:10,y:3,base:'rgba(255,255,255,0.34)'},
-    fill:[[0,'rgba(255,255,255,0.82)'],[1,'rgba(238,242,250,0.72)']],
-    fillFallback:'rgba(244,247,252,0.78)',
-    sheen:['rgba(255,255,255,0.42)','rgba(255,255,255,0)'],sheenRatio:.46,
-    outer:'rgba(14,18,36,0.08)',
-    rim:[[0,'rgba(255,255,255,0.94)'],[.5,'rgba(255,255,255,0.38)'],[1,'rgba(120,126,148,0.18)']],
-    rimFallback:'rgba(255,255,255,0.65)',rimWidth:.9,
-  },
-  'control-dark':{
-    shadow:{color:'rgba(0,0,0,0.28)',blur:12,y:4,base:'rgba(38,40,50,0.30)'},
-    fill:[[0,'rgba(56,58,70,0.78)'],[1,'rgba(40,42,52,0.70)']],
-    fillFallback:'rgba(48,50,60,0.74)',
-    sheen:['rgba(255,255,255,0.12)','rgba(255,255,255,0)'],sheenRatio:.44,
-    rim:[[0,'rgba(255,255,255,0.34)'],[.5,'rgba(255,255,255,0.10)'],[1,'rgba(255,255,255,0.20)']],
-    rimFallback:'rgba(255,255,255,0.22)',rimWidth:.9,
-  },
-  'row-light':{
-    shadow:{color:'rgba(14,18,36,0.05)',blur:8,y:2,base:'rgba(255,255,255,0.50)'},
-    fill:[[0,'rgba(255,255,255,0.96)'],[1,'rgba(251,252,255,0.92)']],
-    fillFallback:'rgba(255,255,255,0.95)',
-    sheen:['rgba(255,255,255,0.50)','rgba(255,255,255,0)'],sheenRatio:.32,
-    outer:'rgba(14,18,36,0.06)',
-    rim:[[0,'rgba(255,255,255,0.95)'],[1,'rgba(14,18,36,0.05)']],
-    rimFallback:'rgba(255,255,255,0.70)',rimWidth:.8,
-  },
-  'row-dark':{
-    shadow:{color:'rgba(0,0,0,0.22)',blur:10,y:2,base:'rgba(34,35,44,0.34)'},
-    fill:[[0,'rgba(42,43,52,0.90)'],[1,'rgba(34,35,43,0.86)']],
-    fillFallback:'rgba(38,39,48,0.88)',
-    sheen:['rgba(255,255,255,0.07)','rgba(255,255,255,0)'],sheenRatio:.30,
-    rim:[[0,'rgba(255,255,255,0.20)'],[.5,'rgba(255,255,255,0.06)'],[1,'rgba(255,255,255,0.12)']],
-    rimFallback:'rgba(255,255,255,0.14)',rimWidth:.8,
-  },
-  'card-focus':{
-    blur:'blur(16px) saturate(180%) brightness(1.06)',bleed:16,
-    shadow:{color:'rgba(4,6,20,0.44)',blur:34,y:14,base:'rgba(255,255,255,0.14)'},
-    fill:[[0,'rgba(255,255,255,0.24)'],[.5,'rgba(220,232,255,0.14)'],[1,'rgba(200,215,255,0.10)']],
-    fillFallback:'rgba(230,238,255,0.16)',
-    rim:[[0,'rgba(255,255,255,0.74)'],[.46,'rgba(255,255,255,0.18)'],[1,'rgba(255,255,255,0.46)']],
-    rimFallback:'rgba(255,255,255,0.48)',rimWidth:1.2,
-  },
-  card:{
-    blur:'blur(12px) saturate(160%) brightness(1.02)',bleed:12,
-    shadow:{color:'rgba(4,6,20,0.26)',blur:18,y:6,base:'rgba(255,255,255,0.08)'},
-    fill:[[0,'rgba(255,255,255,0.14)'],[1,'rgba(200,215,255,0.06)']],
-    fillFallback:'rgba(220,230,255,0.10)',
-    rim:[[0,'rgba(255,255,255,0.38)'],[.5,'rgba(255,255,255,0.09)'],[1,'rgba(255,255,255,0.22)']],
-    rimFallback:'rgba(255,255,255,0.24)',rimWidth:1,
-  },
-  'rim-focus':{
-    sheen:['rgba(255,255,255,0.14)','rgba(255,255,255,0)'],sheenRatio:.14,
-    rim:[[0,'rgba(255,255,255,0.72)'],[.42,'rgba(255,255,255,0.14)'],[1,'rgba(255,255,255,0.42)']],
-    rimFallback:'rgba(255,255,255,0.44)',rimWidth:1.15,
-  },
-  rim:{
-    rim:[[0,'rgba(255,255,255,0.36)'],[.46,'rgba(255,255,255,0.08)'],[1,'rgba(255,255,255,0.20)']],
-    rimFallback:'rgba(255,255,255,0.22)',rimWidth:.9,
-  },
-  'header-focus':{
-    blur:'blur(14px) saturate(180%) brightness(1.06)',bleed:12,
-    shadow:{color:'rgba(4,6,20,0.24)',blur:14,y:4,base:'rgba(255,255,255,0.10)'},
-    fill:[[0,'rgba(255,255,255,0.24)'],[1,'rgba(220,230,255,0.13)']],
-    fillFallback:'rgba(235,242,255,0.18)',
-    sheen:['rgba(255,255,255,0.20)','rgba(255,255,255,0)'],sheenRatio:.46,
-    rim:[[0,'rgba(255,255,255,0.64)'],[.48,'rgba(255,255,255,0.16)'],[1,'rgba(255,255,255,0.36)']],
-    rimFallback:'rgba(255,255,255,0.38)',rimWidth:1,
-  },
-  header:{
-    blur:'blur(12px) saturate(165%) brightness(1.02)',bleed:10,
-    fill:[[0,'rgba(255,255,255,0.14)'],[1,'rgba(220,230,255,0.07)']],
-    fillFallback:'rgba(230,238,255,0.10)',
-    rim:[[0,'rgba(255,255,255,0.34)'],[.5,'rgba(255,255,255,0.08)'],[1,'rgba(255,255,255,0.18)']],
-    rimFallback:'rgba(255,255,255,0.20)',rimWidth:.9,
-  },
-  close:{
-    blur:'blur(14px) saturate(180%) brightness(1.06)',bleed:12,
-    shadow:{color:'rgba(4,6,20,0.24)',blur:12,y:4,base:'rgba(255,255,255,0.12)'},
-    fill:[[0,'rgba(255,255,255,0.26)'],[1,'rgba(230,238,255,0.14)']],
-    fillFallback:'rgba(240,244,255,0.20)',
-    sheen:['rgba(255,255,255,0.22)','rgba(255,255,255,0)'],sheenRatio:.5,
-    rim:[[0,'rgba(255,255,255,0.68)'],[.48,'rgba(255,255,255,0.18)'],[1,'rgba(255,255,255,0.40)']],
-    rimFallback:'rgba(255,255,255,0.42)',rimWidth:1,
-  },
-  'scrim-blur':{
-    blur:'blur(12px) saturate(150%) brightness(0.92)',bleed:0,
-    fill:[[0,'rgba(12,16,34,0.58)'],[1,'rgba(8,11,26,0.66)']],
-    fillFallback:'rgba(10,14,30,0.62)',
-  },
 }
 
 let shellGlassScratch:HTMLCanvasElement|undefined
@@ -263,21 +83,21 @@ function sampleBackdrop(p:Paint,x:number,y:number,w:number,h:number,bleed:number
   const scaleX=p.m?.width ? p.m.px/p.m.width : 1, scaleY=p.m?.height ? p.m.py/p.m.height : 1
   const t=typeof c.getTransform==='function' ? c.getTransform() : {a:scaleX,b:0,c:0,d:scaleY,e:0,f:0}
   if (!(t.a>0 && t.d>0 && t.b===0 && t.c===0)) return
-  const bx=bleed*t.a,by=bleed*t.d
-  const sx=Math.max(0,Math.floor(t.a*x+t.e-bx))
-  const sy=Math.max(0,Math.floor(t.d*y+t.f-by))
-  const sx2=Math.min(p.canvas.width,Math.ceil(t.a*(x+w)+t.e+bx))
-  const sy2=Math.min(p.canvas.height,Math.ceil(t.d*(y+h)+t.f+by))
-  const sw=sx2-sx,sh=sy2-sy
-  if (sw<=0 || sh<=0) return
-  const gw=Math.max(1,Math.round(sw*.5)),gh=Math.max(1,Math.round(sh*.5))
+  const area=backdropArea
+  area[0]=t.a;area[1]=t.d;area[2]=t.e;area[3]=t.f
+  area[4]=x;area[5]=y;area[6]=w;area[7]=h
+  area[8]=p.canvas.width;area[9]=p.canvas.height;area[10]=bleed
+  if (!layout.backdrop_region()) return
+  // Copy the output before any canvas callbacks can request a nested sample.
+  const sx=area[0],sy=area[1],sw=area[2],sh=area[3],gw=area[4],gh=area[5]
+  const dx=area[6],dy=area[7],dw=area[8],dh=area[9]
   const buf=glassScratch(gw,gh)
   if (!buf) return
   try {
     buf.ctx.filter='none'
     buf.ctx.clearRect(0,0,gw,gh)
     buf.ctx.drawImage(p.canvas,sx,sy,sw,sh,0,0,gw,gh)
-    return {canvas:buf.canvas,gw,gh,dx:(sx-t.e)/t.a,dy:(sy-t.f)/t.d,dw:sw/t.a,dh:sh/t.d}
+    return {canvas:buf.canvas,gw,gh,dx,dy,dw,dh}
   } catch { return }
 }
 // iOS 26 Liquid Glass renderer for SpringBoard, Dock, App Switcher and
@@ -294,23 +114,27 @@ export function drawLiquidGlass(p:Paint,x:number,y:number,w:number,h:number,r:nu
   try {
     if (spec.shadow) {
       save()
-      c.shadowColor=spec.shadow.color
-      c.shadowBlur=spec.shadow.blur*scale
-      c.shadowOffsetX=0
-      c.shadowOffsetY=spec.shadow.y*scale
-      glassPath(c,x,y,w,h,rad)
-      c.fillStyle=spec.shadow.base
-      c.fill()
-      restore()
+      try {
+        c.shadowColor=spec.shadow.color
+        c.shadowBlur=spec.shadow.blur*scale
+        c.shadowOffsetX=0
+        c.shadowOffsetY=spec.shadow.y*scale
+        glassPath(c,x,y,w,h,rad)
+        c.fillStyle=spec.shadow.base
+        c.fill()
+      } finally { restore() }
     }
     if (sampled && spec.blur) {
       save()
-      glassPath(c,x,y,w,h,rad)
-      c.clip()
-      c.filter=spec.blur
-      c.drawImage(sampled.canvas,0,0,sampled.gw,sampled.gh,sampled.dx,sampled.dy,sampled.dw,sampled.dh)
-      c.filter='none'
-      restore()
+      try {
+        glassPath(c,x,y,w,h,rad)
+        c.clip()
+        c.filter=spec.blur
+        c.drawImage(sampled.canvas,0,0,sampled.gw,sampled.gh,sampled.dx,sampled.dy,sampled.dw,sampled.dh)
+      } finally {
+        c.filter='none'
+        restore()
+      }
     }
     if (spec.fill) {
       glassPath(c,x,y,w,h,rad)
@@ -355,6 +179,7 @@ type LoadPanel=(page:string)=>{rows:object,preview:Panel['preview']}
 type Surface={p:Paint,now:Date,model?:Launcher,panel?:Panel|BoundPanel,go?:Launcher['go'],load?:LoadPanel}
 let current:Surface
 const milli=(value:number)=>Math.round(value*1000), pt=(n:number)=>n/1000
+const dateFormatters:Record<string,Intl.DateTimeFormat>={}
 const dates:Record<string,Intl.DateTimeFormatOptions>={
   '@weekday':{weekday:'long'}, '@month':{month:'long',year:'numeric'}, '@date':{weekday:'short',month:'short',day:'numeric'},
   '@lockdate':{weekday:'long',month:'long',day:'numeric'}, '@full':{dateStyle:'full'},
@@ -364,7 +189,11 @@ function label(value:string,index=0):string {
   if (value==='@time') return time(now)
   if (value==='@day') return String(now.getDate())
   if (value==='@battery') return read(()=>layout.battery_label(model!.hw.charging,model!.hw.battery))
-  if (dates[value]) { const s=now.toLocaleDateString('en-US',dates[value]); return value==='@weekday'?s.toUpperCase():s }
+  if (dates[value]) {
+    const format=dateFormatters[value]??=new Intl.DateTimeFormat('en-US',dates[value])
+    const s=format.format(now)
+    return value==='@weekday'?s.toUpperCase():s
+  }
   return panel && value.includes('@') ? value.replace(/@([a-z]+)/g,(_,key)=>
     'rows' in panel ? refs[layout.row_label(panel.handle,key,index)] : panel.labels[key](index)) : value
 }
@@ -377,7 +206,29 @@ function rowAction(model:Panel|BoundPanel,key:string,i:number) {
 // exceptions retire just the inner handles, without invalidating the caller.
 const {refs,pin,call,value:read,access,methods}=oilRefs()
 export {call as runShell,read as readShell,layout as shell}
-const layout=makeLauncher({
+const floats=new Float64Array(1),words=new BigUint64Array(floats.buffer)
+const launcherHost={
+  now_ms:()=>Date.now(),
+  create_node(parent:number,tag:string,css:string,label:string) {
+    const node=document.createElement(tag)
+    if (css) node.className=css
+    if (label) node.textContent=label
+    if (parent) refs[parent].append(node)
+    return pin(node)
+  },
+  bind_control(view:number,field:number,event:string,command:string) {
+    const owner=refs[view],node=refs[field]
+    node[event]=(e:Event)=>call((v:number,n:number,ev:number)=>layout.control_event(v,n,ev,command),owner,node,e)
+  },
+  attribute:(i:number,name:string,value:string)=>refs[i].setAttribute(name,value),
+  active_element:()=>pin(document.activeElement),
+  set_active:(i:number,on:boolean)=>refs[i].classList?.toggle?.('active',on),
+  numeric:(i:number)=>pin(Number(refs[i])),is_finite:(i:number)=>Number.isFinite(refs[i]),
+  json_text:(i:number)=>pin(JSON.stringify(refs[i])),
+  fraction:(n:number)=>pin(pt(n)),
+  float_bits:(i:number)=>{floats[0]=refs[i];return words[0]},
+  fixed_text:(i:number,places:number)=>pin(refs[i].toFixed(places)),
+  rounded_text:(i:number)=>pin(String(Math.round(refs[i]))),
   ...access,...methods,literal:pin,unsigned_value:(i:number)=>refs[i],
   signed_value:(i:number)=>refs[i],fixed_field:(i:number,key:string)=>milli(refs[i][key]),
   prepare_panel(page:string) {
@@ -484,7 +335,13 @@ const layout=makeLauncher({
     const {p,model}=current,app=model!.apps[index]
     p.hit(app.title,pt(x),pt(y),pt(w),pt(h),()=>model!.launch(app))
   },
-})
+}
+// Stateful controls get independent Wasm cells but reuse the compiled module
+// and synchronous host bindings. No active component is kept in a global.
+export const newShell=()=>makeLauncher(launcherHost)
+const layout=newShell()
+const backdropArea=new Float64Array(layout.cells.buffer,layout.cells.byteOffset+64*8,11)
+export const GLASS_SPECS:Record<GlassStyle,GlassSpec>=read(layout.glass_materials)
 export const pageNames = Object.fromEntries(layout.page_ids().split('|').map((k:SystemPage)=>[k,layout.page_name(k)])) as Record<SystemPage,string>
 export function time(now=new Date()):string { return read(()=>layout.format_time(now.getHours(),now.getMinutes())) }
 function draw<T>(surface:Omit<Surface,'now'>,paint:()=>T):T {

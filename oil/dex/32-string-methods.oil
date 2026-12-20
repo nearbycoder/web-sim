@@ -1,38 +1,108 @@
-// Java indices count UTF-16 units. Comparing a region charges the full
-// region, so even an adversarial repeated-prefix search stays bounded.
+// Java search offsets are UTF-16 units. These synchronous routines use
+// three spare cells before the regex captures. No allocation or guest
+// dispatch can intervene while a scan is in progress.
+const UNIT_HIT:u64 = SHADOW+60;
+const UNIT_SKIP:u64 = SHADOW+61;
+const UNITS_SAME:u64 = SHADOW+62;
+
+// XOR each unit with the needle. Add 0x7fff to the low 15 bits of each
+// lane (no cross-lane carries). Its high bit now indicates a nonzero
+// difference once the original high bit is ORed back in.
+private fn matching_units(chunk:u64,repeated:u64) -> u64 {
+    let low = 9223231297218904063;
+    let high = 9223512776490647552;
+    let diff = chunk ^ repeated;
+    high & (high ^ (wrap_add(diff & low,low) | diff))
+}
+private fn hit_lane(bits:u64,reverse:bool) -> u64 {
+    if reverse {
+        if bits >= 9223372036854775808 { 3 } else {
+        if bits >= 140737488355328 { 2 } else { bit(bits >= 2147483648) }}
+    } else {
+        if (bits & 32768) != 0 { 0 } else {
+        if (bits & 2147483648) != 0 { 1 } else {
+        if (bits & 140737488355328) != 0 { 2 } else { 3 }}}
+    }
+}
+fn find_unit(src:u64,low:u64,high:u64,c:u64,reverse:bool) -> u64 needs { native } {
+    let n = sat_sub(high,low);
+    let repeated = wrap_mul(c,281479271743489);
+    save(UNIT_HIT,WORD);
+    for block in range(n/4) {
+        let step = wrap_mul(block,4);
+        let pos = if reverse { sat_sub(sat_sub(high,4),step) } else { sat_add(low,step) };
+        charge(4);
+        let hits = matching_units(packed_word(sat_add(src,wrap_mul(pos,2))),repeated);
+        if hits != 0 { save(UNIT_HIT,sat_add(pos,hit_lane(hits,reverse))); break }
+    };
+    if cell(UNIT_HIT) == WORD {
+        let tail = n & 3;
+        for i in range(tail) {
+            let pos = if reverse { sat_add(low,sat_sub(sat_sub(tail,1),i)) } else { sat_add(sat_sub(high,tail),i) };
+            charge(1);
+            if unit_at(src,pos) == c { save(UNIT_HIT,pos); break }
+        }
+    };
+    cell(UNIT_HIT)
+}
+// Charge every unit compared, including all four in a packed comparison.
+// A mismatch stops immediately, even on an adversarial repeated prefix.
+private fn equal_units(a:u64,b:u64,n:u64) -> bool needs { native } {
+    save(UNITS_SAME,1);
+    for i in range(n/4) {
+        let off = wrap_mul(i,8);
+        charge(4);
+        if packed_word(sat_add(a,off)) != packed_word(sat_add(b,off)) { save(UNITS_SAME,0); break }
+    };
+    if cell(UNITS_SAME) != 0 {
+        for i in range(n & 3) {
+            let pos = sat_add(wrap_mul(n/4,4),i);
+            charge(1);
+            if unit_at(a,pos) != unit_at(b,pos) { save(UNITS_SAME,0); break }
+        }
+    };
+    cell(UNITS_SAME) != 0
+}
 fn region(source:u64,start:u64,query:u64) -> bool needs { native } {
     let n = length(query);
     if sat_add(start,n) > length(source) { false } else {
-        let a = address(source);
-        let b = address(query);
-        charge(sat_add(1,n));
-        fold i in range(n) with same = true {
-            same && unit_at(a,sat_add(start,i)) == unit_at(b,i)
-        }
+        charge(1);
+        equal_units(sat_add(address(source),wrap_mul(start,2)),address(query),n)
     }
 }
 fn substring(source:u64,start:u64,end:u64) -> u64 needs { native } {
     check(start <= end && end <= length(source),"Invalid Java substring range",start);
     if start == 0 && end == length(source) { source } else {
         let n = sat_sub(end,start);
-        let result = allocate_text(n);
+        let result = allocate_java_text(n);
         let copied = packed_copy(address(result),sat_add(address(source),wrap_mul(start,2)),wrap_mul(n,2));
         result
     }
 }
 fn find_substring(source:u64,query:u64,start:u64,reverse:bool) -> u64 needs { native } {
     let n = length(source);
-    if length(query) > n || reverse && negative(start) { WORD } else {
-        let end = sat_sub(n,length(query));
+    let size = length(query);
+    if size > n || reverse && negative(start) { WORD } else {
+        let end = sat_sub(n,size);
         let first = if reverse { min(start,end) } else { if negative(start) { 0 } else { start } };
-        if length(query) == 0 { min(first,n) } else {
-            let size = if reverse { sat_add(first,1) } else { sat_sub(sat_add(end,1),first) };
-            save(232,WORD);
-            for i in range(size) {
-                let index = if reverse { sat_sub(first,i) } else { sat_add(first,i) };
-                if region(source,index,query) { save(232,index); break }
+        if size == 0 { min(first,n) } else {
+            let base = address(source);
+            let needle = address(query);
+            let c = unit_at(needle,0);
+            let high = sat_add(if reverse { first } else { end },1);
+            charge(1);
+            save(UNIT_SKIP,if reverse { high } else { first });
+            save(UNIT_HIT,WORD);
+            while if reverse { cell(UNIT_SKIP) != 0 } else { cell(UNIT_SKIP) < high } {
+                let pos = if reverse { find_unit(base,0,cell(UNIT_SKIP),c,true) } else {
+                    find_unit(base,cell(UNIT_SKIP),high,c,false)
+                };
+                if pos == WORD || size == 1 ||
+                    equal_units(sat_add(base,wrap_mul(sat_add(pos,1),2)),sat_add(needle,2),sat_sub(size,1)) { break };
+                save(UNIT_HIT,WORD);
+                save(UNIT_SKIP,if reverse { pos } else { sat_add(pos,1) })
             };
-            cell(232)
+            cell(UNIT_HIT)
         }
     }
 }
@@ -44,17 +114,24 @@ private fn string_find(m:u64,ref:u64,reverse:bool) -> u64 needs { native } {
     };
     let start = if count_types(parameters(p)) == 2 { arg(2) } else { if reverse { length(ref) } else { 0 } };
     let x = arg(1);
+    if !character && x == 0 { null_pointer() } else {
     if character && x > 1114111 { WORD } else {
+    if character && x <= 65535 {
+        let n = length(ref);
+        if reverse && negative(start) { WORD } else {
+            let low = if reverse || negative(start) { 0 } else { start };
+            let high = if reverse { min(n,sat_add(start,1)) } else { n };
+            find_unit(address(ref),low,high,x,reverse)
+        }
+    } else {
         let query = if !character { x } else {
-            if x < 65536 { char_string(x) } else {
-                let pair = allocate_text(2);
-                write_unit(address(pair),0,sat_add(55296,sat_sub(x,65536)/1024));
-                write_unit(address(pair),1,56320 + (x & 1023));
-                pair
-            }
+            let pair = allocate_text(2);
+            write_unit(address(pair),0,sat_add(55296,sat_sub(x,65536)/1024));
+            write_unit(address(pair),1,56320 + (x & 1023));
+            pair
         };
         find_substring(ref,query,start,reverse)
-    }
+    }}}
 }
 private fn region_fits(offset:u64,n:u64,total:u64) -> bool {
     if negative(n) { offset <= sat_add(total,magnitude(n)) } else { sat_add(offset,n) <= total }
@@ -79,26 +156,35 @@ fn string_call(m:u64,ref:u64) -> u64 needs { native } {
     if api(m,"equalsIgnoreCase","(Ljava/lang/String;)Z") {
         bit(value != 0 && n == length(value) && region_matches(ref,0,value,0,n,true))
     } else {
+    if api(m,"contentEquals","(Ljava/lang/CharSequence;)Z") || api(m,"contentEquals","(Ljava/lang/StringBuffer;)Z") {
+        string_content_equals(m,ref,value)
+    } else {
     if api(m,"substring","(I)Ljava/lang/String;") { substring(ref,value,n) } else {
     if api(m,"substring","(II)Ljava/lang/String;") || api(m,"subSequence","(II)Ljava/lang/CharSequence;") {
         substring(ref,value,arg(2))
     } else {
-    if api(m,"startsWith","(Ljava/lang/String;)Z") { bit(region(ref,0,value)) } else {
-    if api(m,"startsWith","(Ljava/lang/String;I)Z") { bit(region(ref,arg(2),value)) } else {
-    if api(m,"endsWith","(Ljava/lang/String;)Z") { bit(region(ref,sat_sub(n,length(value)),value)) } else {
-    if api(m,"contains","(Ljava/lang/CharSequence;)Z") { bit(find_substring(ref,stringify(value),0,false) != WORD) } else {
+    if api(m,"startsWith","(Ljava/lang/String;)Z") { if value == 0 { null_pointer() } else { bit(region(ref,0,value)) } } else {
+    if api(m,"startsWith","(Ljava/lang/String;I)Z") { if value == 0 { null_pointer() } else { bit(region(ref,arg(2),value)) } } else {
+    if api(m,"endsWith","(Ljava/lang/String;)Z") { if value == 0 { null_pointer() } else { bit(region(ref,sat_sub(n,length(value)),value)) } } else {
+    if api(m,"contains","(Ljava/lang/CharSequence;)Z") { if value == 0 { null_pointer() } else { bit(find_substring(ref,stringify(value),0,false) != WORD) } } else {
     if matches(method_name(m),"indexOf") || matches(method_name(m),"lastIndexOf") {
         string_find(m,ref,matches(method_name(m),"lastIndexOf"))
     } else {
     if api(m,"replace","(CC)Ljava/lang/String;") {
         let source = address(ref);
-        let result = allocate_text(n);
-        let dest = address(result);
-        for i in range(n) {
-            let c = unit_at(source,i);
-            write_unit(dest,i,if c == value { arg(2) } else { c })
-        };
-        result
+        let replacement = arg(2);
+        let first = if value == replacement { WORD } else { find_unit(source,0,n,value,false) };
+        if first == WORD { ref } else {
+            let result = allocate_java_text(n);
+            let dest = address(result);
+            let copied = packed_copy(dest,source,wrap_mul(first,2));
+            for i in range(sat_sub(n,first)) {
+                let pos = sat_add(first,i);
+                let c = unit_at(source,pos);
+                write_unit(dest,pos,if c == value { replacement } else { c })
+            };
+            result
+        }
     } else {
     if matches(method_name(m),"toLowerCase") || matches(method_name(m),"toUpperCase") { case_string(m,ref) } else {
     if api(m,"trim","()Ljava/lang/String;") {
@@ -112,5 +198,5 @@ fn string_call(m:u64,ref:u64) -> u64 needs { native } {
         };
         substring(ref,cell(232),cell(233))
     } else { reject_method(m); 0 }
-    }}}}}}}}}}}}}}
+    }}}}}}}}}}}}}}}
 }

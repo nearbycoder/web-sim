@@ -1,0 +1,149 @@
+extern fn raw_string(g:u64, address:u64) -> u64 needs {native};
+extern fn load_completion(g:u64, block:u64, description:u64) -> unit needs {native};
+
+fn string_arg(g:u64, index:u64) -> u64 needs {native} {
+    let ptr = reg(g,index);
+    if !truth(ptr) { text("") } else {
+        let direct = guest_value(g,ptr);
+        if is_string(direct) { direct } else { raw_string(g,ptr) }
+    }
+}
+fn value_arg(g:u64, index:u64) -> u64 needs {native} { guest_value(g,reg(g,index)) }
+fn init_existing(g:u64, obj:u64, s:u64) -> bool needs {native} {
+    put(guest_record(g,obj),"value",s);
+    reply(g,obj)
+}
+fn adopt(g:u64, obj:u64, created:u64) -> bool needs {native} {
+    let s = guest_value(g,created);
+    put(s,"ref",obj);
+    init_existing(g,obj,s)
+}
+private fn description(url:u64) -> u64 needs {native} {
+    let desc = state("storeDescription");
+    put(desc,"url",url);
+    put(desc,"type",text("SQLite"));
+    put_bool(desc,"readOnly",false);
+    desc
+}
+private fn new_description(g:u64, url:u64) -> u64 needs {native} {
+    let desc = description(fallback(url,text("file:///guest/Library/Application Support/default.sqlite")));
+    put_bool(desc,"shouldAddStoreAsynchronously",false);
+    guest_object(g,"NSPersistentStoreDescription",desc)
+}
+fn description_message(g:u64, obj:u64, sel:u64) -> bool needs {native} {
+    let desc = guest_value(g,obj);
+    if is_text(sel,"persistentStoreDescriptionWithURL:") { reply(g,new_description(g,string_arg(g,2))) } else {
+    if is_text(sel,"initWithURL:") { init_existing(g,obj,description(string_arg(g,2))) } else {
+    if is_text(sel,"URL") { reply(g,guest_object(g,"NSURL",fallback(prop(desc,"url"),text("")))) } else {
+    if is_text(sel,"type") { reply_text(g,fallback(prop(desc,"type"),text("SQLite"))) } else {
+    if is_text(sel,"isReadOnly") { reply_bool(g,flag(desc,"readOnly")) } else {
+    if is_text(sel,"setReadOnly:") { if truth(desc) { put_bool(desc,"readOnly",truth(reg(g,2))) }; true } else {
+    if is_text(sel,"setURL:") || is_text(sel,"setType:") {
+        if truth(desc) { put(desc,if is_text(sel,"setURL:") { "url" } else { "type" },string_arg(g,2)) };
+        true
+    } else { false }}}}}}}
+}
+fn persistent_container(g:u64, raw:u64, existing:u64) -> u64 needs {native} {
+    let name = stringify(default_name(raw));
+    let s = state("persistentContainer");
+    put(s,"name",name);
+    put_number(s,"viewContextRef",0);
+    put(s,"descriptions",single(new_description(g,store_url(name,false))));
+    let model = state("managedObjectModel");
+    put(model,"name",name);
+    put(s,"modelRef",guest_object(g,"NSManagedObjectModel",model));
+    let coordinator = state("persistentStoreCoordinator");
+    put(s,"coordinatorRef",guest_object(g,"NSPersistentStoreCoordinator",coordinator));
+    register(g,"NSPersistentContainer",s,existing)
+}
+// The app can change the description after constructing its container.
+// Resolve the first store on load, or on first use for apps that skip load.
+// Contexts obtained before load follow their coordinator's final selection.
+private fn select_store(g:u64, s:u64, loading:bool) -> u64 needs {native} {
+    let coordinator = guest_value(g,prop(s,"coordinatorRef"));
+    let previous = prop(coordinator,"store");
+    if previous != 0 && !loading { previous } else {
+        let desc = guest_value(g,item(prop(s,"descriptions"),0));
+        let kind = prop(desc,"type");
+        let url = prop(desc,"url");
+        let memory = is_text(kind,"InMemory") || is_text(kind,"NSInMemoryStoreType") ||
+                     is_text(url,"/dev/null") || is_text(url,"file:///dev/null");
+        let name = prop(s,"name");
+        put_bool(coordinator,"readOnly",flag(desc,"readOnly"));
+        if !loading && !memory {
+            // Obtaining a context alone must not create an empty persistent
+            // entry for a store later configured to be in memory.
+            defer_store(g,coordinator,name);
+            0
+        } else {
+            let store = if previous != 0 && flag(previous,"inMemoryOnly") == memory { previous } else {
+                if memory { make_store(name,true,true) } else { named_store(g,name) }
+            };
+            put(s,"store",store);
+            put(coordinator,"pending",0);
+            put(coordinator,"store",store);
+            store
+        }
+    }
+}
+private fn new_context(g:u64, s:u64, main:bool) -> u64 needs {native} {
+    if !truth(s) { integer(0) } else {
+    if main && flag(s,"viewContextRef") { prop(s,"viewContextRef") } else {
+        let ctx = managed_context(g,select_store(g,s,false),integer(if main { 2 } else { 1 }),0);
+        put(ctx,"coordinatorRef",prop(s,"coordinatorRef"));
+        put(ctx,"coordinator",guest_value(g,prop(s,"coordinatorRef")));
+        let ref = prop(ctx,"ref");
+        if main { put(s,"viewContextRef",ref) };
+        ref
+    }}
+}
+private fn load_stores(g:u64, s:u64, block:u64) -> unit needs {native} {
+    if truth(s) { put_bool(select_store(g,s,true),"loaded",true) };
+    let descriptions = prop(s,"descriptions");
+    let first = if size(descriptions) != 0 { item(descriptions,0) } else { 0 };
+    let ref = if truth(first) { first } else { new_description(g,0) };
+    if truth(block) { load_completion(g,block,ref) }
+}
+fn persistent_message(g:u64, obj:u64, sel:u64) -> bool needs {native} {
+    let c = guest_value(g,obj);
+    if is_text(sel,"persistentContainerWithName:") { reply(g,persistent_container(g,string_arg(g,2),0)) } else {
+    if is_text(sel,"initWithName:") || is_text(sel,"initWithName:managedObjectModel:") {
+        reply(g,persistent_container(g,string_arg(g,2),obj))
+    } else {
+    if is_text(sel,"name") { reply_text(g,fallback(prop(c,"name"),text(""))) } else {
+    if is_text(sel,"viewContext") || is_text(sel,"newBackgroundContext") {
+        reply(g,new_context(g,c,is_text(sel,"viewContext")))
+    } else {
+    if is_text(sel,"loadPersistentStoresWithCompletionHandler:") { load_stores(g,c,reg(g,2)); true } else {
+    if is_text(sel,"persistentStoreDescriptions") { reply(g,guest_object(g,"NSArray",copy_array(prop(c,"descriptions")))) } else {
+    if is_text(sel,"setPersistentStoreDescriptions:") {
+        let arr = value_arg(g,2);
+        if truth(c) && is_array(arr) { put(c,"descriptions",copy_list(arr)) };
+        true
+    } else {
+    if is_text(sel,"managedObjectModel") { reply(g,or_zero(prop(c,"modelRef"))) } else {
+    if is_text(sel,"persistentStoreCoordinator") {
+        if truth(c) { let store = select_store(g,c,false); };
+        reply(g,or_zero(prop(c,"coordinatorRef")))
+    }
+    else { false }}}}}}}}}
+}
+fn configuration_message(g:u64, obj:u64, sel:u64) -> bool needs {native} {
+    let cfg = guest_value(g,obj);
+    if is_text(sel,"initWithName:isStoredInMemoryOnly:allowsSave:") {
+        adopt(g,obj,new_config(g,string_arg(g,2),truth(reg(g,3)),truth(reg(g,4))))
+    } else {
+    if is_text(sel,"name") { reply_text(g,default_name(prop(cfg,"name"))) } else {
+    if is_text(sel,"isStoredInMemoryOnly") { reply_bool(g,flag(cfg,"isStoredInMemoryOnly")) } else {
+    if is_text(sel,"allowsSave") { reply_bool(g,enabled(cfg,"allowsSave")) } else { false }}}}
+}
+fn container_message(g:u64, obj:u64, sel:u64) -> bool needs {native} {
+    let c = guest_value(g,obj);
+    if is_text(sel,"containerWithName:") || is_text(sel,"initWithName:") {
+        let ref = container(g,default_name(string_arg(g,2)));
+        if is_text(sel,"initWithName:") { adopt(g,obj,ref) } else { reply(g,ref) }
+    } else {
+    if is_text(sel,"containerWithConfiguration:") { reply(g,with_config(g,reg(g,2))) } else {
+    if is_text(sel,"mainContext") { reply(g,or_zero(prop(c,"mainContextRef"))) } else {
+    if is_text(sel,"name") { reply_text(g,default_name(prop(c,"name"))) } else { false }}}}
+}

@@ -102,13 +102,22 @@ private fn same_package(a:u64,b:u64) -> bool needs { native } {
         same && unit_at(address(x),i) == unit_at(address(y),i)
     })
 }
-private fn constructor_access(id:u64,owner:u64,flags:u64) -> bool needs { native } {
+fn reflection_access(id:u64,owner:u64,flags:u64) -> bool needs { native } {
+    reflection_permitted(method_flags(id),owner,flags)
+}
+fn reflection_permitted(access:u64,owner:u64,flags:u64) -> bool needs { native } {
     let caller = method_type(get(frame(),METHOD));
-    let access = method_flags(id);
     caller == owner || (access & 2) == 0 && (same_package(caller,owner) ||
         (flags & 1) != 0 && ((access & 1) != 0 || (access & 4) != 0 && inherits(caller,owner)))
 }
-private fn compatible_box(k:u64,c:u64) -> bool {
+fn field_permitted(access:u64,owner:u64,flags:u64,receiver:u64) -> bool needs { native } {
+    // A protected instance field reached across packages must also
+    // belong to the calling subclass or one of its descendants.
+    let caller = method_type(get(frame(),METHOD));
+    reflection_permitted(access,owner,flags) && ((access & 12) != 4 ||
+        same_package(caller,owner) || assignable(receiver,caller))
+}
+fn compatible_box(k:u64,c:u64) -> bool {
     if k == CHARACTER { c == 67 || c == 73 || c == 74 || c == 70 || c == 68 } else {
     if c == 90 { k == BOOLEAN } else {
     if c == 66 { k == BYTE } else {
@@ -118,7 +127,7 @@ private fn compatible_box(k:u64,c:u64) -> bool {
     if c == 70 { numeric(k) && k != DOUBLE } else { c == 68 && numeric(k) }
     }}}}}}
 }
-private fn constructor_args(id:u64,args:u64) -> bool needs { native } {
+fn reflection_args(id:u64,args:u64) -> bool needs { native } {
     let given = if args == 0 { 0 } else { array_size(args) };
     let params = parameters(method_proto(id));
     given == count_types(params) && (fold i in range(given) with valid = true {
@@ -131,20 +140,23 @@ fn construction_target(ref:u64,args:u64) -> u64 needs { native } {
     let id = prop(ref,REPRESENTED);
     let owner = method_type(id);
     let flags = dword(sat_add(definition(owner),4));
-    if prop(ref,ENABLED) == 0 && !constructor_access(id,owner,flags) {
+    if prop(ref,ENABLED) == 0 && !reflection_access(id,owner,flags) {
         raise(new_object(ILLEGAL_ACCESS,type_named(text("Ljava/lang/IllegalAccessException;")))); WORD
     } else {
     if (flags & 1536) != 0 {
         raise(new_object(NOT_INSTANTIABLE,type_named(text("Ljava/lang/InstantiationException;")))); WORD
     } else {
-    if (flags & 16384) != 0 || !constructor_args(id,args) {
+    if (flags & 16384) != 0 || !reflection_args(id,args) {
         let rejected = illegal_argument("Invalid Java constructor arguments"); WORD
     } else { id }
     }}
 }
 private fn unbox_parameter(ref:u64,c:u64) -> u64 needs { native } {
-    let k = kind_of(ref);
-    let value = prop(ref,TITLE);
+    widen_primitive(kind_of(ref),prop(ref,TITLE),c)
+}
+// The caller has already checked the conversion with compatible_box.
+// Primitive widening is shared by constructors, methods and fields.
+fn widen_primitive(k:u64,value:u64,c:u64) -> u64 needs { native } {
     if c == 74 && k != LONG { long_word(value) } else {
     if c == 70 && k != FLOAT { if k == LONG { long_float(value) } else { as_float(value) } } else {
     if c == 68 && k != DOUBLE {
@@ -153,20 +165,26 @@ private fn unbox_parameter(ref:u64,c:u64) -> u64 needs { native } {
     }}
 }
 fn begin_construction(m:u64,id:u64,args:u64) -> unit needs { native } {
-    let params = parameters(method_proto(id));
     let ref = allocate_instance(method_type(id));
-    save(ARGS,ref);
-    let n = fold i in range(count_types(params)) with next = 1 {
+    enter_reflection(m,id,args,ref,ref,false)
+}
+// A reflected call reuses the ordinary guest frame and exception unwinder.
+// On return the continuation identifies either the newly constructed
+// object or the Method whose primitive result must be boxed.
+fn enter_reflection(m:u64,id:u64,args:u64,receiver:u64,handle:u64,shared:bool) -> unit needs { native } {
+    let params = parameters(method_proto(id));
+    if !shared { save(ARGS,receiver) };
+    let n = fold i in range(count_types(params)) with next = bit(!shared) {
         let type = type_at(params,i);
         let value = cell(array_entry(args,i));
         let raw = if object_type(type) { value } else { unbox_parameter(value,type_letter(type)) };
         let wide = wide_type(type);
-        check(next < 255 && (!wide || next < 254),"Excessive constructor arguments",id);
+        check(next < 255 && (!wide || next < 254),"Excessive reflective arguments",id);
         put(ARGS,next,if wide { raw & WORD } else { raw });
         if wide { put(ARGS,sat_add(next,1),raw/4294967296) };
         sat_add(next,if wide { 2 } else { 1 })
     };
-    validate_call(id,false,n);
-    put(frame(),PC,CTOR_RETURN | wrap_mul(sat_add(m,1),STRING) | ref);
-    enter_method(id,n,false)
+    validate_call(id,shared,n);
+    put(frame(),PC,CTOR_RETURN | wrap_mul(sat_add(m,1),STRING) | handle);
+    enter_method(id,n,shared)
 }

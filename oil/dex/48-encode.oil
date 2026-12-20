@@ -2,8 +2,10 @@
 // Count the encoded bytes, then emit directly into primitive array storage.
 const ENCODE_POS:u64 = 19928;
 const ENCODE_DEST:u64 = 19929;
+// Encoder and decoder loops are synchronous and never call each other.
+const ENCODE_STATUS:u64 = DECODE_COUNT;
 private fn encoded_byte(value:u64) -> unit needs { native } {
-    save(cell(ENCODE_DEST),extend(value & 255,128));
+    let stored = packed_set(cell(ENCODE_DEST),value & 255);
     bump(ENCODE_DEST,1)
 }
 private fn encoded_pair(unit:u64,little:bool) -> unit needs { native } {
@@ -22,37 +24,63 @@ fn encoded_utf8(code:u64) -> unit needs { native } {
         encoded_byte(128 | (code & 63))
     }
 }
+fn utf16_encoding(id:u64) -> bool { id == UTF16 || id == UTF16_BE || id == UTF16_LE }
+fn encoded_width(id:u64,point:u64) -> u64 {
+    if utf16_encoding(id) { if point < 65536 { 2 } else { 4 } } else {
+        if id != UTF8 || point < 128 { 1 } else {
+            if point < 2048 { 2 } else { if point < 65536 { 3 } else { 4 } }
+        }
+    }
+}
+fn encode_scalar(id:u64,point:u64) -> unit needs { native } {
+    if id == UTF8 { encoded_utf8(point) } else {
+        if utf16_encoding(id) {
+            let little = id == UTF16_LE;
+            if point < 65536 { encoded_pair(point,little) } else {
+                encoded_pair(sat_add(55296,sat_sub(point,65536)/1024),little);
+                encoded_pair(56320 | (point & 1023),little)
+            }
+        } else { encoded_byte(if point > 255 || id == ASCII && point > 127 { 63 } else { point }) }
+    }
+}
+// Invert widen_ascii for two complete words. No byte of a non-ASCII
+// unit, including an isolated surrogate, enters this path.
+private fn narrow_ascii(units:u64) -> u64 {
+    let pairs = (units | units/256) & 281470681808895;
+    (pairs | pairs/65536) & WORD
+}
+private fn encode_ascii_run(src:u64,emit:bool) -> bool needs { native } {
+    let first = packed_word(src);
+    let last = packed_word(sat_add(src,8));
+    if ((first | last) & 18410996206198128512) != 0 { false } else {
+        if emit {
+            let block = narrow_ascii(first) | wrap_mul(narrow_ascii(last),4294967296);
+            let stored = packed_put_word(cell(ENCODE_DEST),block);
+        };
+        true
+    }
+}
 fn encode_units(src:u64,n:u64,id:u64,dest:u64) -> u64 needs { native } {
-    let wide = id == UTF16 || id == UTF16_BE || id == UTF16_LE;
-    let little = id == UTF16_LE;
-    let invalid = if wide { REPLACEMENT } else { 63 };
+    charge(n);
+    let invalid = if utf16_encoding(id) { REPLACEMENT } else { 63 };
     save(ENCODE_POS,0);
     save(ENCODE_DEST,dest);
     if id == UTF16 && n != 0 {
         if dest == 0 { bump(ENCODE_DEST,2) } else { encoded_pair(65279,false) }
     };
     while cell(ENCODE_POS) < n {
-        let a = unit_at(src,cell(ENCODE_POS));
-        bump(ENCODE_POS,1);
-        let b = if high_surrogate(a) && cell(ENCODE_POS) < n { unit_at(src,cell(ENCODE_POS)) } else { 0 };
-        let pair = low_surrogate(b);
-        if pair { bump(ENCODE_POS,1) };
-        let value = if pair { scalar(a,b) } else {
-            if high_surrogate(a) || low_surrogate(a) { invalid } else { a }
-        };
-        if dest == 0 {
-            let width = if wide { if pair { 4 } else { 2 } } else {
-                if id != UTF8 || value < 128 { 1 } else { if value < 2048 { 2 } else { if pair { 4 } else { 3 } } }
-            };
-            bump(ENCODE_DEST,width)
+        let i = cell(ENCODE_POS);
+        if id == UTF8 && sat_sub(n,i) >= 8 && encode_ascii_run(sat_add(src,wrap_mul(i,2)),dest != 0) {
+            bump(ENCODE_POS,8);
+            bump(ENCODE_DEST,8)
         } else {
-            if wide {
-                if pair { encoded_pair(a,little); encoded_pair(b,little) } else { encoded_pair(value,little) }
-            } else {
-                if id == UTF8 { encoded_utf8(value) } else {
-                    encoded_byte(if value > 255 || id == ASCII && value > 127 { 63 } else { value })
-                }
-            }
+            let a = unit_at(src,i);
+            bump(ENCODE_POS,1);
+            let b = if high_surrogate(a) && cell(ENCODE_POS) < n { unit_at(src,cell(ENCODE_POS)) } else { 0 };
+            let value = if low_surrogate(b) { bump(ENCODE_POS,1); scalar(a,b) } else {
+                if high_surrogate(a) || low_surrogate(a) { invalid } else { a }
+            };
+            if dest == 0 { bump(ENCODE_DEST,encoded_width(id,value)) } else { encode_scalar(id,value) }
         }
     };
     sat_sub(cell(ENCODE_DEST),dest)
@@ -66,10 +94,9 @@ fn string_bytes(m:u64,ref:u64) -> u64 needs { native } {
     if id == 0 { 0 } else {
         let n = length(ref);
         let src = address(ref);
-        charge(wrap_mul(n,2));
         let count = encode_units(src,n,id,0);
         let output = array_create(return_type(method_proto(m)),count);
-        let actual = encode_units(src,n,id,prop(output,ARRAY_START));
+        let actual = encode_units(src,n,id,array_byte_address(output,0,count));
         check(actual == count,"Invalid Java byte array length",count);
         output
     }

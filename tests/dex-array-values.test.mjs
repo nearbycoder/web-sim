@@ -11,6 +11,73 @@ import java.security.*;
 import java.io.IOException;
 `
 const cases={
+  PackedEdges:`
+    int sum=0;
+    for (int n : new int[]{0,1,2,7,8,9,15,16,17,58,79}) {
+        byte[] a=new byte[n+11];
+        for(int i=0;i<a.length;i++)a[i]=(byte)(i*41-128);
+        System.arraycopy(a,3,a,5,n);
+        System.arraycopy(a,5,a,1,n);
+        Arrays.fill(a,4,n+4,(byte)-127);
+        byte[] b=Arrays.copyOfRange(a,2,2+n);
+        byte[] c=b.clone();
+        if(!Arrays.equals(b,c))return "clone";
+        if(n>0){
+            c[n-1]++;
+            if(Arrays.equals(b,c))return "alias";
+        }
+        sum=sum*31+Arrays.hashCode(a);
+        sum=sum*31+Arrays.hashCode(b);
+        sum=sum*31+Arrays.hashCode(c);
+    }
+    return ""+sum;`,
+  PackedLarge:`
+    byte[] a=new byte[70001];
+    Arrays.fill(a,3,a.length-1,(byte)-1);
+    a[29999]=127;
+    a[69997]=-128;
+    Arrays.sort(a,1,a.length-1);
+    byte[] b=Arrays.copyOf(a,a.length+11);
+    java.nio.ByteBuffer.wrap(b).putLong(69999,0x89abcdef12345678L);
+    return a[1]+"/"+a[69999]+"/"+Arrays.hashCode(a)+"/"+Arrays.hashCode(b);`,
+  Base64Edges:`
+    int hash=1;
+    for(int size:new int[]{0,1,2,3,55,56,57,58,113,114,115,240}){
+        byte[] raw=new byte[size];
+        for(int i=0;i<size;i++)raw[i]=(byte)(i*149-1);
+        for(int mode=0;mode<3;mode++){
+            Base64.Encoder encoder=mode==0 ? Base64.getEncoder() : mode==1 ? Base64.getUrlEncoder() : Base64.getMimeEncoder();
+            Base64.Decoder decoder=mode==0 ? Base64.getDecoder() : mode==1 ? Base64.getUrlDecoder() : Base64.getMimeDecoder();
+            for(int pad=0;pad<2;pad++){
+                if(pad==1)encoder=encoder.withoutPadding();
+                byte[] text=encoder.encode(raw);
+                String str=encoder.encodeToString(raw);
+                if(!Arrays.equals(raw,decoder.decode(text)) || !Arrays.equals(raw,decoder.decode(str)))return "roundtrip";
+                if(!Arrays.equals(text,str.getBytes("US-ASCII")))return "text";
+                hash=hash*31+Arrays.hashCode(text);
+            }
+        }
+    }
+    return ""+hash;`,
+  Base64Malformed:`
+    int hash=1;
+    for(String sample:new String[]{"","a","=","Ab c","YQ=","YQ==","YQ==!!!","YQ!=","YU!\\nI=","YQ= =","YWJj=",
+            "A+B_","??","==","é","AA=A","YWJj","-_==","YQ===","YQ==x","AB","Zm8","=AA","AA=+","..="}){
+        for(Base64.Decoder decoder:new Base64.Decoder[]{Base64.getDecoder(),Base64.getUrlDecoder(),Base64.getMimeDecoder()}){
+            try { hash=hash*31+Arrays.hashCode(decoder.decode(sample)); }
+            catch(IllegalArgumentException invalid){ hash=hash*31-5; }
+            try { hash=hash*31+Arrays.hashCode(decoder.decode(sample.getBytes("ISO-8859-1"))); }
+            catch(IllegalArgumentException invalid){ hash=hash*31-5; }
+        }
+    }
+    return ""+hash;`,
+  Base64Large:`
+    byte[] raw=new byte[65540];
+    Arrays.fill(raw,3,65539,(byte)-79);
+    String text=Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+    byte[] encoded=Base64.getEncoder().encode(raw);
+    return text.length()+"/"+Arrays.hashCode(encoded)+"/"+Arrays.equals(raw,Base64.getUrlDecoder().decode(text))+
+           "/"+Arrays.equals(raw,Base64.getDecoder().decode(encoded));`,
   Primitives:`
     int[] a={-1,2,4};
     boolean[] b={true,false,false};

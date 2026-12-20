@@ -132,6 +132,97 @@ test('a worker batches safe metadata, keeps private completions internal and ski
     assert.equal(messages.at(-1).diagnostics.phase, 'running')
   })
 
+test('suspension drains an armed save once and parks the view clock and replacement timers until resume',
+  { timeout: 10000 }, async t => {
+    const app = { bundle:'test.worker.delay', revision:'1' }
+    const options = { app, bundle:app.bundle, profile:crypto.randomUUID() }
+    const pending = new Map(), fired = [], errors = []
+    let now = 1000, id = 0, guest
+    t.mock.method(performance, 'now', () => now)
+    t.mock.method(Views.prototype, 'launch', function () {
+      guest = this
+      this.begin()
+      this.tree.push({ type:'Delayed', elements:[{kind:'text',text:'Local draft'}] })
+      this.advance = () => {}
+      this.waiters.push(
+        { id:'clock', reason:'sleep', task:{viewTask:true}, until:now+1000 },
+        { id:'save', reason:'sleep', until:now+350 },
+        { id:'later', reason:'dispatch', until:now+6000 },
+        { id:'long', reason:'sleep', until:now+30000 },
+      )
+      this.resume = waiter => {
+        assert.ok(this.waiters.includes(waiter))
+        this.waiters.splice(this.waiters.indexOf(waiter),1)
+        fired.push(waiter.id)
+        if (waiter.id === 'save') {
+          this.prefs.set('draft','persisted')
+          this.waiters.push({ id:'next', reason:'sleep', until:now+1000 })
+        }
+        return true
+      }
+    })
+    const globals = {
+      MUnicorn, importScripts(){}, onmessage:undefined,
+      async fetch(path) {
+        assert.equal(path,'/ios.wasm')
+        return new Response(await readFile('public/ios.wasm'))
+      },
+      postMessage(value) { if (value.type === 'error') errors.push(value.reason) },
+      setTimeout(fn,ms) { pending.set(++id,{fn,due:now+ms}); return id },
+      clearTimeout(token) { pending.delete(token) },
+    }
+    for (const [key,value] of Object.entries(globals)) {
+      const prior = Object.getOwnPropertyDescriptor(globalThis,key)
+      Object.defineProperty(globalThis,key,{value,configurable:true,writable:true})
+      t.after(() => prior ? Object.defineProperty(globalThis,key,prior) : Reflect.deleteProperty(globalThis,key))
+    }
+    await import('../web/ios-worker.mjs?delays')
+    const send = (type,args) => globalThis.onmessage({data:{type,...args}})
+    const due = () => [...pending.values()].map(value => value.due).sort((a,b) => a-b)
+    const tick = async time => {
+      now = time
+      for (const [key,item] of [...pending]) if (item.due <= time && pending.delete(key)) await item.fn()
+      assert.deepEqual(errors,[])
+    }
+    try {
+      const program = arm64Fixture(words => words(0x200,0xd65f03c0))
+      await send('start',{program,options})
+      assert.deepEqual(due(),[1350,2000,7000])
+      const stale = [...pending.values()].find(value => value.due === 2000)
+      await send('pause')
+      assert.deepEqual(due(),[1350])
+      await tick(1350)
+      assert.deepEqual(fired,['save'])
+      assert.deepEqual(due(),[])
+      const {openAppStorage} = await import('../web/storage.mjs')
+      const store = await openAppStorage(options.profile,app)
+      assert.equal(new Map((await store.load(['preferences'])).preferences).get('draft'),'persisted')
+      await tick(5000)
+      await send('resume')
+      await send('resume')
+      assert.deepEqual(due(),[5000,5000,7000])
+      await stale.fn()
+      assert.deepEqual(fired,['save'],'a stale browser callback cannot claim a rearmed waiter')
+      await tick(5000)
+      assert.deepEqual(fired,['save','clock','next'])
+      await send('pause')
+      await tick(40000)
+      assert.deepEqual(due(),[])
+      await send('resume')
+      await tick(40000)
+      assert.deepEqual(fired,['save','clock','next','later'])
+      assert.deepEqual(guest.waiters.map(w=>w.id),['long'])
+      await send('stop')
+      await send('start',{program,options:{...options,paused:true}})
+      assert.deepEqual(due(),[])
+      await send('resume')
+      assert.deepEqual(due(),[40350,41000,46000])
+    } finally {
+      await send('stop')
+    }
+    assert.deepEqual(due(),[])
+  })
+
 test('an unchanged tree repaints when an overlay closes, Back changes or a capped batch hides a view body', () => {
   const policy = workerPolicy()
   const wake = (overlay = false, back = false) => policy.publish(true, true, true, 1, overlay, back)

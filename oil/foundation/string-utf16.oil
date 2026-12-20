@@ -1,0 +1,117 @@
+// String.Index in a native Swift string stores its UTF-8 byte position in
+// bits 16 and up. The low surrogate reuses the scalar's byte position and
+// carries a transcoded offset in bits 14...15. NSString offsets count both
+// UTF-16 units of that scalar. Keep a sparse index for repeated range edits.
+const UNIT_STRIDE:u64=64;
+const MISSING_UNIT:u64=18446744073709551615;
+
+private fn unit_blocks(s:u64) -> u64 needs {native} {
+    let runtime=runtime_state();
+    let prior=get_ref(runtime,"lastUTF16");
+    if prior!=0 && same_ref(get_ref(prior,"s"),s) { get_ref(prior,"blocks") }
+    else {
+        let record=new_record();
+        set_ref(record,"s",s);
+        let n=ref_length(s);
+        if n!=ref_length(encode_text(s)) {
+            let blocks=new_array();
+            append_number(blocks,0);
+            let last=fold i in range(n) with bytes=0 {
+                let next=sat_add(bytes,utf8_width(s,i));
+                if sat_add(i,1)%UNIT_STRIDE==0 { append_number(blocks,next) };
+                next
+            };
+            set_ref(record,"blocks",blocks)
+        };
+        set_ref(runtime,"lastUTF16",record);
+        get_ref(record,"blocks")
+    }
+}
+fn low_surrogate(s:u64,i:u64) -> bool needs {native} {
+    i>0 && i<ref_length(s) && (code_unit(s,i)&64512)==56320 &&
+        (code_unit(s,sat_sub(i,1))&64512)==55296
+}
+private fn utf16_offset(s:u64,blocks:u64,index:u64) -> u64 needs {native} {
+    let byte=index/65536;
+    let half=(index/16384)&3;
+    let n=ref_length(s);
+    if blocks==0 { if byte<=n && half==0 { byte } else { MISSING_UNIT } }
+    else { if half>1 { MISSING_UNIT } else {
+        // utf8_width assigns two bytes to each half for counting only.
+        let target=sat_add(byte,wrap_mul(half,2));
+        let bounds=fold i in range(16) with b=Bounds(0,ref_length(blocks)) {
+            if sat_add(b.lo,1)>=b.hi { b } else {
+                let mid=sat_add(b.lo,b.hi)/2;
+                if number_item(blocks,mid)>target { Bounds(b.lo,mid) } else { Bounds(mid,b.hi) }
+            }
+        };
+        let start=wrap_mul(bounds.lo,UNIT_STRIDE);
+        let limit=smaller(sat_sub(n,start),UNIT_STRIDE);
+        let result=fold i in range(limit) with b=Bounds(start,number_item(blocks,bounds.lo)) {
+            if b.hi>=target { b }
+            else { Bounds(sat_add(b.lo,1),sat_add(b.hi,utf8_width(s,b.lo))) }
+        };
+        if result.hi==target && low_surrogate(s,result.lo)==(half==1) { result.lo }
+        else { MISSING_UNIT }
+    } }
+}
+private fn utf16_index(s:u64,blocks:u64,unit:u64) -> u64 needs {native} {
+    if unit>ref_length(s) { fail("Invalid UTF-16 string offset") };
+    if blocks==0 { wrap_mul(unit,65536)|13 } else {
+        let slot=unit/UNIT_STRIDE;
+        let start=wrap_mul(slot,UNIT_STRIDE);
+        let byte=fold i in range(unit%UNIT_STRIDE) with off=number_item(blocks,slot) {
+            sat_add(off,utf8_width(s,sat_add(start,i)))
+        };
+        if low_surrogate(s,unit) { wrap_mul(sat_sub(byte,2),65536)|16388 }
+        else { wrap_mul(byte,65536)|(if unit==0 { 15 } else { 5 }) }
+    }
+}
+// A frozen UTF16View.Iterator holds the UTF-8 iterator (32 bytes) and a
+// buffered optional UInt16. The UTF-8 cursor advances on the high surrogate.
+private fn next_unit(p:u64) -> unit needs {native} {
+    let buffer=sat_add(p,32);
+    let tag=sat_add(p,34);
+    let cursor=at(p,16);
+    if load_byte(tag)==0 {
+        let value=load_byte(buffer)|wrap_mul(load_byte(sat_add(buffer,1)),256);
+        put_byte(buffer,0); put_byte(sat_add(buffer,1),0); put_byte(tag,1);
+        result_pair(value,0)
+    } else { if cursor>=at(p,24) { result_pair(0,1) } else {
+        let s=string_at(p);
+        let unit=utf16_offset(s,unit_blocks(s),wrap_mul(cursor,65536));
+        if unit>=ref_length(s) { fail("Invalid UTF-16 iterator position") };
+        let pair=low_surrogate(s,sat_add(unit,1));
+        if pair {
+            let low=code_unit(s,sat_add(unit,1));
+            put_byte(buffer,low&255); put_byte(sat_add(buffer,1),low/256); put_byte(tag,0)
+        };
+        set_at(p,16,sat_add(cursor,if pair { 4 } else { utf8_width(s,unit) }));
+        result_pair(code_unit(s,unit),0)
+    } }
+}
+fn string_utf16_import(name:bytes) -> bool needs {native} {
+    if equal(name,"_$sSS5IndexV12samePosition2inABSgSS9UTF16ViewV_tF") {
+        // The two-word view is x0/x1 and the value-type index is x2.
+        let s=string_reg(0);
+        let index=reg(2);
+        if utf16_offset(s,unit_blocks(s),index)==MISSING_UNIT { result_pair(0,1) }
+        else { result_pair(index,0) };
+        true
+    } else { if equal(name,"_$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF") {
+        let s=string_reg(2);
+        let blocks=unit_blocks(s);
+        let base=utf16_offset(s,blocks,reg(0));
+        if base==MISSING_UNIT { fail("Invalid UTF-16 string index") };
+        result(utf16_index(s,blocks,wrap_add(base,reg(1)))); true
+    } else { if equal(name,"_$sSS9UTF16ViewV8distance4from2toSiSS5IndexV_AGtF") {
+        let s=string_reg(2);
+        let blocks=unit_blocks(s);
+        let start=utf16_offset(s,blocks,reg(0));
+        let end=utf16_offset(s,blocks,reg(1));
+        if start==MISSING_UNIT || end==MISSING_UNIT { fail("Invalid UTF-16 string distance") };
+        distance(start,end); true
+    } else { if equal(name,"_$sSS9UTF16ViewV8IteratorV4nexts6UInt16VSgyF") {
+        next_unit(reg(20)); true
+    } else { false } } } }
+}

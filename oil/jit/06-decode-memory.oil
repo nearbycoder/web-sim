@@ -1,0 +1,72 @@
+// All memory instructions read an address register including SP. Data
+// register 31 is XZR. SIMD registers stay in the CPU buffer throughout.
+private fn transfer(kind:u64, load:bool, base:u64, data:u64, writeback:u64) -> Decoded {
+    if load { Decoded(kind,base,writeback | data,READ_MEMORY) }
+    else { Decoded(kind,base | data,writeback,WRITE_MEMORY) }
+}
+private fn atomic_transfer(kind:u64, size:u64, inputs:u64, dest:u64) -> Decoded {
+    // Byte operations cannot cross a chunk. Wider atomics also import r
+    // for the staged read-modify-write path.
+    Decoded(kind,inputs,dest,WRITE_MEMORY | (if size == 0 { 0 } else { READ_MEMORY }))
+}
+private fn decode_exclusive(w:u64, size:u64, base:u64, data:u64) -> Decoded needs {native} {
+    let acquire = (w & 8388608) != 0;
+    let load = (w & 4194304) != 0;
+    let rs = register(rm(w));
+    if (w & 2097152) == 0 {
+        if acquire && (w & 32768) == 0 { simple(INVALID) }
+        else { transfer(EXCLUSIVE,load,base,data,if !load && !acquire { rs } else { 0 }) }
+    } else { if !acquire && size >= 2 {
+        transfer(EXCLUSIVE_PAIR,load,base,data | register(ra(w)),if load { 0 } else { rs })
+    } else { if acquire && ra(w) == 31 {
+        atomic_transfer(CAS,size,base | rs | data,rs)
+    } else { simple(INVALID) }}}
+}
+private fn decode_single(w:u64, size:u64, vector:bool, base:u64, data:u64) -> Decoded needs {native} {
+    let opc = w/4194304 & 3;
+    let unsigned_offset = (w & 16777216) != 0;
+    let indexed = (w & 2097152) != 0;
+    let mode = w/1024 & 3;
+    if !vector && !unsigned_offset && indexed && mode == 0 {
+        let atomic_op = w/4096 & 15;
+        if atomic_op <= 3 || atomic_op == 8 {
+            atomic_transfer(ATOMIC,size,base | register(rm(w)),data)
+        } else { simple(INVALID) }
+    } else { if (vector && opc >= 2 && size != 0) || (!vector && size == 2 && opc == 3) {
+        simple(INVALID)
+    } else { if !vector && size == 3 && opc >= 2 {
+        accepted(opc == 2,IGNORE) // PRFM
+    } else {
+        let load = if vector { (opc & 1) != 0 } else { opc != 0 };
+        if unsigned_offset { transfer(SINGLE,load,base,data,0) } else {
+        if indexed && mode == 2 && (w & 16384) != 0 {
+            transfer(SINGLE,load,base | register(rm(w)),data,0)
+        } else { if !indexed && mode != 2 {
+            transfer(SINGLE,load,base,data,if mode == 0 { 0 } else { base })
+        } else { simple(INVALID) }}}
+    }}}
+}
+fn decode_memory(w:u64) -> Decoded needs {native} {
+    let group = w/268435456 & 3;
+    let vector = (w & 67108864) != 0;
+    let sub = w/16777216 & 3;
+    let size = w/1073741824 & 3;
+    let base = pow2(rn(w));
+    let data = if vector { 0 } else { register(w & 31) };
+    if group == 0 && !vector && sub == 0 {
+        decode_exclusive(w,size,base,data)
+    } else { if group == 0 && vector && sub == 1 {
+        if (w & 3221224448) == 222331904 { Decoded(LD1,base,0,READ_MEMORY) }
+        else { if (w & 3221221376) == 222347264 { Decoded(LD1R,base,0,READ_MEMORY) }
+        else { simple(INVALID) }}
+    } else { if group == 1 && sub == 0 {
+        if size == 3 { accepted(!vector,IGNORE) } else { Decoded(LITERAL,0,data,READ_MEMORY) }
+    } else { if group == 2 {
+        let load = (w & 4194304) != 0;
+        if size == 3 || (!vector && size == 1 && !load) { simple(INVALID) } else {
+            let both = if vector { 0 } else { data | register(ra(w)) };
+            transfer(PAIR,load,base,both,if (w & 8388608) != 0 { base } else { 0 })
+        }
+    } else { if group == 3 { decode_single(w,size,vector,base,data) }
+    else { simple(INVALID) }}}}}
+}

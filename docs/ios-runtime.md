@@ -13,23 +13,42 @@ node agent/cli.mjs inspect --json
 node agent/cli.mjs screenshot /tmp/ios.png
 ```
 
-The importer hashes the archive and complete executable, extracts supported assets and leaves the original files untouched. The [Oil Mach-O reader](../oil/macho) selects the slice and validates image regions. Linking writes to a separate guest memory image. Unicorn/Wasm runs the app's entry point and guest callbacks. [Oil modules](oil-device.md) and JavaScript adapters implement supported Swift, Objective-C and framework behavior. The browser paints the resulting scene and routes touch and keyboard input.
+The importer hashes the archive and complete executable, extracts supported assets and leaves the original files untouched. The [Oil Mach-O reader](../oil/macho) selects the slice and validates image regions. Linking writes to a separate guest memory image. The [Oil JIT](../oil/jit) and Unicorn share the guest’s memory and execute the app’s entry point and callbacks. [Oil modules](oil-device.md) and JavaScript adapters implement supported Swift, Objective-C and framework behavior. The browser paints the resulting scene and routes touch and keyboard input.
 
 Choose an iPhone, iPhone Duo or iPad. Rotate with **O** or switch Duo panels with **U**. Layout and safe areas change in the running process. The SwiftUI bridge evaluates supported bodies, bindings, tasks, appearance handlers and navigation closures. [Sheets and pickers](ios-sheets.md) and [programmatic UIKit views](uikit.md) have separate coverage limits. Missing imports, unimplemented views and execution budgets can stop a screen even after launch. Check `status` and `events` for diagnostics.
+
+For repeatable tests with public IPAs, follow the [Dabble and Axolotl release guide](github-ios-releases.md). The [compatibility matrix](ios-compatibility.md) links each subsystem to its implementation and describes the limits of the tested paths.
 
 ## Callbacks and saved state
 
 - **Networking.** Supported URLSession tasks consult registered guest URLProtocol handlers first. A data delegate can receive a response, choose a disposition and receive chunks followed by completion. Completion-handler requests and Swift `data(for:)` receive buffered data. Public network requests use the [local gateway](transport.md).
 - **Sign-in.** A supported browser sign-in request opens a confirmation prompt. A matching return link or cancellation resumes the guest callback. Automatic return depends on provider registration, the simulator origin and browser storage partition. Follow the [sign-in instructions](transport.md#browser-sign-in-for-ios) and keep credentials and return links out of agent logs.
 - **Notifications.** Simulated authorization and settings requests invoke guest completion blocks asynchronously. Authorized immediate local requests with a nil trigger can post a title, body, badge and supported user data. The guest receives completion or an error. Reusing an identifier replaces the delivered notice, and removal is scoped to that app. Scheduled triggers, APNs registration, real push tokens and automatic remote delegate delivery are unavailable. The agent's `push` command exercises the simulated inbox.
-- **Reload.** Supported preferences, simulated keychain items, guest files and HTTP cookies can persist in [encrypted browser storage](storage.md) for the same tab profile, bundle and archive revision. Reopen that build on the same origin. Reload starts a new process and discards in-flight callbacks. A service can still expire a session.
+- **Reload.** The [worker](../web/ios-worker.mjs) restores supported preferences, simulated keychain items, guest files, HTTP cookies and durable model stores from [encrypted browser storage](storage.md) before launching the guest. Reopen the same origin, profile, bundle and archive revision. Reload starts a new process and discards in-flight callbacks. A service can still expire a session.
 
 ```sh
 node --test tests/local-notifications.test.mjs tests/auth-return.test.mjs tests/auth-channel.test.mjs
 WEB_SIM_TEST_IPA=/path/to/Example.ipa WEB_SIM_MATRIX=1 node --test tests/runtime.test.mjs
 ```
 
-The optional matrix check uses a supported SwiftUI IPA. It checks for view elements on each iOS model in both orientations and on both Duo panels. It verifies the original archive and executable bytes after execution. Pixel rendering still needs a browser check.
+The optional matrix check uses a supported development IPA. It checks for view elements on each iOS model in both orientations and on both Duo panels. It verifies the original archive and executable bytes after execution. Pixel rendering still needs a browser check.
+
+### Records and model stores
+
+The [iOS SQL engine](../oil/sqlite) implements a subset of SQLite’s C API and SQL dialect. Durable databases live in the guest file map as versioned typed records. The format cannot open or export native SQLite disk images. Axolotl exercises this path when it saves Markdown and revision history.
+
+[SwiftData and Core Data](../oil/swiftdata) use a separate version 1 snapshot in the `swiftData` field. A successful durable save marks the field for the next flush. [IOSState](../web/ios-state.mjs) reuses a pending snapshot on retry and skips unchanged stores on idle frames. A changed field still requires a full model snapshot. In-memory stores stay local to the process. The [worker persistence tests](../tests/ios-data-oil-persistence.test.mjs) cover restarts, failed writes and isolation between profiles and revisions.
+
+### Animation and touch
+
+[Core Animation](../oil/quartz), `CADisplayLink` and [SpriteKit](../oil/spritekit) share a [foreground clock](../oil/guestworker/motion.oil). The worker schedules a single wake for the next media deadline. It skips missed updates after stalls and pauses media time while suspended. The [motion module](../oil/motion) handles interpolation, timed actions and physics. Visible SpriteKit scenes receive projected touches unless a UIKit control takes the contact first. Detaching a scene cancels its contact.
+
+The [integration tests](../tests/ios-motion-integration.test.mjs) exercise the worker, session and drawing adapters with browser I/O substitutes. The compiled ARM64 fixtures need `clang` and `ld64.lld`. The SwiftUI interaction case needs the cached Dabble IPA.
+
+```sh
+node --test tests/ios-motion-integration.test.mjs tests/ios-data-oil-persistence.test.mjs \
+  tests/ios-sqlite-oil.test.mjs
+```
 
 ## Bundle data
 
@@ -93,24 +112,30 @@ node tests/collection-benchmark.mjs /path/to/demo.ipa 3
 
 The output reports medians after one warmup pair. The timer starts at the Send gesture and stops when both replies are present in the guest view tree. Heap bytes describe the guest heap at that point. The benchmark excludes browser painting, display refresh and network latency.
 
-## ARM64-to-WebAssembly JIT, native stubs, differential memoization and text caching
+## ARM64-to-WebAssembly JIT
 
-To eliminate Unicorn-to-host trap overhead, TCG emulation bottlenecks, and redundant SwiftUI/canvas work, the iOS runtime layers four fast paths over regular dyld dispatch and painting:
+[`loadUnicorn`](../runtime/ios/unicorn.mjs) captures the provider’s live `WebAssembly.Memory`. When that memory is available and the JIT is enabled, [Oil](../oil/jit) decodes ARM64 instructions, plans regions, emits Wasm and generates the dispatcher and address helpers. The [JIT adapter](../runtime/ios/arm64-jit.mjs) allocates CPU state, instantiates modules and maps program counters to Wasm table entries. Compiled regions share guest memory and use a 131,072-slot, two-way dispatch table. Both scalar and SIMD lowerings are available. Floating-point multiply-add still rounds twice, which can differ from a fused device instruction.
 
-- **ARM64-to-WebAssembly dynamic JIT & zero-copy memory** ([`runtime/ios/unicorn.mjs`](../runtime/ios/unicorn.mjs), [`runtime/ios/arm64-jit.mjs`](../runtime/ios/arm64-jit.mjs), [`runtime/ios/cpu.mjs`](../runtime/ios/cpu.mjs)). `loadUnicorn` captures Unicorn's live `WebAssembly.Memory` during initialization so `Arm64` reads/writes guest memory directly via `Uint8Array`/`DataView` without `_uc_mem_read`/`_uc_mem_write` copies, and compiles hot Mach-O `__text` and `S_CODE` ARM64 regions directly into pure WebAssembly binary modules (no `eval`/`new Function`) sharing that same linear memory via a persistent Wasm `run_loop` and 131,072-slot 2-way dispatch hash table. Any unsupported instruction, RO write, unmapped/cross-chunk access, dyld trap, or budget exhaustion writes exact registers back to the shared state buffer and falls back seamlessly to a single-instruction (`pc + 4n`) Unicorn step.
-- **Native ARM64 stub page** ([`oil/machine/stubs.oil`](../oil/machine/stubs.oil), [`oil/machine/arm64-asm.oil`](../oil/machine/arm64-asm.oil), [`oil/machine/stub-builders.oil`](../oil/machine/stub-builders.oil), [`oil/machine/stub-strings.oil`](../oil/machine/stub-strings.oil), [`runtime/ios/cpu.mjs`](../runtime/ios/cpu.mjs)). Oil classifies hot dyld and value-witness symbols and assembles their ARM64 machine code directly onto an executable stub page (`S_CODE`, 128 KiB) backed by a stub data region (`S_FILTER`..`S_FRESH_PTR`), falling back to regular trap dispatch on misses or complex cases:
-  - *Bump slab allocator:* 256 KiB guest bump slabs (`SLAB_BYTES`) handle `_swift_allocObject`, `_swift_task_alloc`, `_swift_slowAlloc` and `_swift_coroFrameAlloc` calls up to 8 KiB with a 16-byte magic/size header read directly by `_malloc_size` (falling back to a 2,048-entry `S_MSIZE` cache).
-  - *CoW uniqueness table (`S_FRESH_PTR`):* A 16,384-entry direct-mapped table and byte filter (`S_FILTER`) synchronize guest slab allocations and host fresh-collection tracking so `_swift_isUniquelyReferenced_*` checks and guest/host-fresh retain invalidations stay inside ARM64.
-  - *64-byte SWAR scan and 128-byte unrolled copy:* Value-witness copy stubs skip scanning for provably collection-free types (`no_fresh_scan`), filter non-fresh aligned heap pointers branchlessly in 64-byte SWAR chunks (`S_FILTER`), invalidate nested fresh buffers in place, and copy payloads with 128-byte unrolled `ldp`/`stp` loops shared with `_memcpy` and `_memmove`.
-  - *Direct-mapped stub caches:* Fixed-size tables cache `_swift_getKeyPath` (1,024 entries), `_swift_getOpaqueTypeConformance2` and `_swift_getWitnessTable` (1,024 entries), `_swift_getTypeByMangledNameInContext*`, `_swift_dynamicCast` fast paths, `LazyState`/`Binding` getters, `Font`/`URL`/`Date.FormatStyle` helpers, `NSString` bridging, enum tag/payload safety (`S_ENUMS`, `S_PAY_SAFE`), witness enum inject/tag offsets (`S_INJECT`, 2,048 entries), value-witness and allocation metadata (`S_META_SAFE`, `S_ALLOC`, 2,048 entries each), and a 4-slot recent-registrar fast check for `ObservationRegistrar.access`.
-- **Differential SwiftUI memoization & fast Codable paths** ([`runtime/ios/swiftui.mjs`](../runtime/ios/swiftui.mjs), [`runtime/ios/codable.mjs`](../runtime/ios/codable.mjs)). `renderBody` tracks per-`@State`/`@Binding`/`@AppStorage`/`NSCache` slot generations, per-registrar observation generations, and dark-mode reads alongside raw view bytes (up to 8 KiB) across `#pureMemo` and `#subtreeMemo` (up to 512 entries each), so typing in a composer or toggling dark mode only re-evaluates views whose read dependencies actually changed. `KeyedDecodingContainer` scalar decode/contains calls use direct JS fast paths bypassing Wasm boundary overhead.
-- **Canvas-scoped text, paragraph and state shadowing** ([`web/paint.ts`](../web/paint.ts), [`web/ios-draw.ts`](../web/ios-draw.ts), [`web/ios-text.ts`](../web/ios-text.ts)). `Paint` shadows `font`, `fillStyle`, `strokeStyle`, `lineWidth`, `lineCap`, `textAlign`, and `globalAlpha` across flat save/restore stacks to eliminate redundant CSS font parsing and reads. `measureCached` caches per-font string widths in a `WeakMap` keyed by canvas element (up to 64 fonts × 1,024 strings per canvas), and `measureText` caches laid-out `Paragraph` geometry per element (up to 4 widths) and by text/font key per canvas (up to 512 entries). Both invalidate on `document.fonts` `loadingdone` via `textRevision`.
+The [Oil scheduler](../oil/machine/bursts.oil) charges instructions and checks deadlines across compiled regions. An unsupported instruction can run as a single Unicorn step. Framework traps return control to the guest runtime. Invalid memory accesses and exhausted budgets can end the operation. Unrestricted Unicorn execution also uses a block counter so a branch to itself cannot run forever between framework calls.
+
+The [SwiftUI adapter](../runtime/ios/swiftui.mjs) defaults to 30 million instructions and 1.5 million framework calls per execution budget. The browser worker also supplies a nine-second timeout. Tests cover both default and caller-supplied limits and verify that a later render can recover from cancellation.
+
+```sh
+node --test tests/ios-cpu-oil.test.mjs tests/ios-jit-oil.test.mjs \
+  tests/ios-jit-oil-differential.test.mjs tests/ios-swiftui-oil.test.mjs
+```
+
+## Native ARM64 stubs, memoization and text caching
+
+- **Framework calls.** [Oil](../oil/machine/stubs.oil) classifies common dyld and value-witness symbols and [assembles](../oil/machine/arm64-asm.oil) a 128 KiB ARM64 stub page. Small allocations use [256 KiB slabs](../oil/machine/stub-results.oil). A [fresh pointer table](../oil/machine/stub-ownership.oil) tracks collection ownership across guest and host calls. [Copy and retain stubs](../oil/machine/stub-builders.oil) invalidate nested buffers when they gain another owner. Lookup tables cache metadata, key paths, witnesses and allocation sizes. Misses return to ordinary trap dispatch.
+- **SwiftUI bodies.** [Oil](../oil/views/memo.oil) caches pure and dependency-tracked results separately, up to 512 entries in each cache. For eligible view values up to 8 KiB, it checks the bytes, environment and recorded reads before replaying nodes and rebasing action IDs. Changes to display metrics, locale, observed state and appearance can invalidate a result. The [JavaScript adapter](../runtime/ios/swiftui.mjs) retains the maps and clears them after heap collection.
+- **Canvas text.** [Paint](../web/paint.ts) tracks drawing state across saves and restores. It caches measured widths for up to 64 fonts and 512 strings per font. [Paragraph layout](../web/ios-text.ts) caches up to four width and base-size combinations per element and up to 512 simple paragraphs per canvas. Both caches reset when browser fonts finish loading.
 
 ## ARM64 translation
 
-Very long straight-line SIMD copies can exhaust the browser CPU translator's workspace during translation. [The Oil scanner](../oil/arm64.oil) counts single and paired 128-bit register transfers in 4 MiB input chunks, preserving each block across chunk boundaries. A second pass finds direct branches into these blocks. The [Oil scheduler](../oil/machine/run.oil) and [CPU adapter](../runtime/ios/cpu.mjs) use the resulting stop addresses to split large blocks on entry. Execution continues from the same PC with guest registers intact. No instruction patch or per-instruction callback is required.
+A long block of vector transfers can exhaust Unicorn’s translation workspace. [The Oil scanner](../oil/arm64.oil) counts single and paired 128-bit transfers, carrying block state across [1 MiB input chunks](../oil/machine/scanner.oil). The default JIT path checks that all [split trampolines](../oil/machine/translation.oil) are in branch range before changing the mapped guest image. Each trampoline runs the displaced transfer and branches back. The input IPA and executable bytes remain unchanged.
 
-When an ARM64 `BL` or `BLR` precedes a long copy, a framework call can return directly to that block. The adapter keeps its translation limit across the call and restores the caller's limit after any nested guest execution.
+When a trampoline is out of range or Unicorn requires a global block hook, a second scan identifies direct branches into long blocks. The [Oil scheduler](../oil/machine/run.oil) and [CPU adapter](../runtime/ios/cpu.mjs) split translation at the recorded stop addresses. A framework call can return directly to a split block after a `BL` or `BLR` instruction. The adapter preserves the caller’s translation limit across nested guest calls.
 
 After changing the top-level Oil files, [rebuild with the pinned generator](oil-device.md#build-and-verify) on Linux. The tests also run with the checked-in modules.
 

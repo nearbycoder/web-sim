@@ -1,0 +1,315 @@
+// CharsetEncoder owns its charset, replacement byte array and coding state.
+// Each call resolves fresh backing addresses so buffers survive compaction.
+const NIO_ENCODER:u64 = 870;
+const NIO_RESULT:u64 = 871;
+const ENCODER_STATE:u64 = W;
+const ENCODER_BOM:u64 = H;
+const ENCODER_RESET:u64 = 0;
+const ENCODER_OPEN:u64 = 1;
+const ENCODER_END:u64 = 2;
+const ENCODER_FLUSHED:u64 = 3;
+
+private fn encoder_limit(id:u64) -> u64 {
+    if id == UTF8 { 3 } else { if id == UTF16 { 4 } else { if utf16_encoding(id) { 2 } else { 1 } } }
+}
+fn nio_encoder(charset:u64,t:u64) -> u64 needs { native } {
+    let ref = new_object(NIO_ENCODER,t);
+    let id = prop(charset,IDENTIFIER);
+    let replacement = nio_allocate(if utf16_encoding(id) { 2 } else { 1 },false);
+    save(ENCODE_DEST,wrap_mul(prop(replacement,ARRAY_START),8));
+    encode_scalar(id,if utf16_encoding(id) { REPLACEMENT } else { 63 });
+    set(ref,TAG,charset);
+    set(ref,TITLE,replacement);
+    ref
+}
+private fn encoder_reset(ref:u64) -> u64 needs { native } {
+    set(ref,ENCODER_STATE,ENCODER_RESET);
+    set(ref,ENCODER_BOM,0);
+    ref
+}
+private fn encoder_state_error() -> u64 needs { native } {
+    collection_error("Ljava/lang/IllegalStateException;")
+}
+// Only the two public constants and the common one- and two-unit errors
+// are cached. Arbitrary error lengths must not grow the Class member list.
+private fn coder_result(t:u64,status:u64,n:u64) -> u64 needs { native } {
+    let owner = if n <= 2 { class_for(t) } else { 0 };
+    let key = sat_add(wrap_mul(status,4),n);
+    let prior = if owner != 0 { member_get(owner,key,0) } else { 0 };
+    if prior != 0 { prior } else {
+        let result = new_object(NIO_RESULT,t);
+        set(result,IDENTIFIER,status);
+        set(result,W,n);
+        if owner != 0 { member_set(owner,key,result) };
+        result
+    }
+}
+fn nio_result_field(t:u64,name:u64) -> u64 needs { native } {
+    if matches(name,"UNDERFLOW") { coder_result(t,NIO_UNDERFLOW,0) } else {
+    if matches(name,"OVERFLOW") { coder_result(t,NIO_OVERFLOW,0) } else { UNSET }}
+}
+private fn coder_exception(status:u64,n:u64) -> u64 needs { native } {
+    if status == NIO_UNDERFLOW || status == NIO_OVERFLOW { nio_error(status) } else {
+        nio_coding_error(status,n); 0
+    }
+}
+fn nio_result_call(m:u64,ref:u64,shared:bool) -> u64 needs { native } {
+    if shared {
+        let malformed = api(m,"malformedForLength","(I)Ljava/nio/charset/CoderResult;");
+        if !malformed && !api(m,"unmappableForLength","(I)Ljava/nio/charset/CoderResult;") { reject_method(m); 0 } else {
+            if arg(0) == 0 || negative(arg(0)) { illegal_argument("Non-positive length") } else {
+                coder_result(method_type(m),if malformed { NIO_MALFORMED } else { NIO_UNMAPPABLE },arg(0))
+            }
+        }
+    } else {
+        check(kind_of(ref) == NIO_RESULT,"Invalid coder result",ref);
+        let status = prop(ref,IDENTIFIER);
+        let n = prop(ref,W);
+        if api(m,"isUnderflow","()Z") { bit(status == NIO_UNDERFLOW) } else {
+        if api(m,"isOverflow","()Z") { bit(status == NIO_OVERFLOW) } else {
+        if api(m,"isError","()Z") { bit(n != 0) } else {
+        if api(m,"isMalformed","()Z") { bit(status == NIO_MALFORMED) } else {
+        if api(m,"isUnmappable","()Z") { bit(status == NIO_UNMAPPABLE) } else {
+        if api(m,"length","()I") {
+            if n != 0 { n } else { collection_error("Ljava/lang/UnsupportedOperationException;") }
+        } else {
+        if api(m,"throwException","()V") { coder_exception(status,n) } else {
+        if api(m,"toString","()Ljava/lang/String;") {
+            if n == 0 { if status == NIO_UNDERFLOW { text("UNDERFLOW") } else { text("OVERFLOW") } } else {
+                let prefix = if status == NIO_MALFORMED { text("MALFORMED[") } else { text("UNMAPPABLE[") };
+                join(join(prefix,decimal(n)),text("]"))
+            }
+        } else { java_instance(m,ref,NIO_RESULT) }
+        }}}}}}}
+    }
+}
+
+private fn legal_replacement(id:u64,bytes:u64) -> bool needs { native } {
+    let size = array_size(bytes);
+    let first = array_byte_address(bytes,0,size);
+    charge(size);
+    let bom = decode_bom(first,size,id);
+    let little = id == UTF16_LE || bom == 65534;
+    save(DECODE_CURSOR,if bom == 65534 || bom == 65279 { 2 } else { 0 });
+    while cell(DECODE_CURSOR) < size {
+        let at = sat_add(first,cell(DECODE_CURSOR));
+        let item = decode_piece(at,sat_sub(size,cell(DECODE_CURSOR)),id,little);
+        if malformed_piece(at,item,id,little) { break };
+        bump(DECODE_CURSOR,item/2097152)
+    };
+    cell(DECODE_CURSOR) == size
+}
+private fn encoder_replace(ref:u64,id:u64,data:u64) -> u64 needs { native } {
+    if data == 0 || array_size(data) == 0 || array_size(data) > encoder_limit(id) ||
+        !legal_replacement(id,data) { illegal_argument("Invalid replacement") } else {
+        let n = array_size(data);
+        let copy = array_create(type_of(data),n);
+        array_copy(data,0,copy,0,n);
+        set(ref,TITLE,copy); ref
+    }
+}
+
+// An incomplete high surrogate remains in the input until endOfInput.
+// Inspect the whole scalar (or replacement) before committing any bytes.
+// A zero destination measures a one-shot result without changing state.
+private fn encode_chars(ref:u64,src:u64,n:u64,dest:u64,capacity:u64,end:bool) -> u64 needs { native } {
+    let id = prop(prop(ref,TAG),IDENTIFIER);
+    let malformed = prop(ref,X);
+    let unmappable = prop(ref,Y);
+    let replacement = prop(ref,TITLE);
+    let repl = wrap_mul(prop(replacement,ARRAY_START),8);
+    let size = prop(replacement,ARRAY_LENGTH);
+    let limit = sat_add(dest,capacity);
+    save(ENCODE_POS,0);
+    save(ENCODE_DEST,dest);
+    let bom = id == UTF16 && n != 0 && prop(ref,ENCODER_BOM) == 0;
+    if bom && capacity < 2 { NIO_OVERFLOW } else {
+        if bom {
+            if dest == 0 { bump(ENCODE_DEST,2) } else {
+                encode_scalar(id,65279);
+                set(ref,ENCODER_BOM,1)
+            }
+        };
+        // A small output buffer may require many retries. Charge only the
+        // units inspected on this step and stop on the first blocked scalar.
+        save(ENCODE_STATUS,NIO_UNDERFLOW);
+        while cell(ENCODE_POS) < n {
+            let i = cell(ENCODE_POS);
+            let a = get(src,i) & 65535;
+            let next = sat_add(i,1);
+            let high = high_surrogate(a);
+            charge(sat_add(1,bit(high && next < n)));
+            if high && next == n && !end { break };
+            let b = if high && next < n { get(src,next) & 65535 } else { 0 };
+            let pair = low_surrogate(b);
+            let point = if pair { scalar(a,b) } else { a };
+            let bad = !pair && (high || low_surrogate(a));
+            let missing = id == ASCII && point > 127 || id == LATIN1 && point > 255;
+            let action = if bad { malformed } else { unmappable };
+            if (bad || missing) && action == NIO_REPORT {
+                save(ENCODE_STATUS,if bad { NIO_MALFORMED } else { NIO_UNMAPPABLE });
+                break
+            };
+            let width = if bad || missing { if action == NIO_IGNORE { 0 } else { size } }
+                else { encoded_width(id,point) };
+            if sat_add(cell(ENCODE_DEST),width) > limit {
+                save(ENCODE_STATUS,NIO_OVERFLOW);
+                break
+            };
+            if dest == 0 { bump(ENCODE_DEST,width) } else {
+                if bad || missing {
+                    if width != 0 {
+                        let copied = packed_copy(cell(ENCODE_DEST),repl,width);
+                        bump(ENCODE_DEST,width)
+                    }
+                } else { encode_scalar(id,point) }
+            };
+            save(ENCODE_POS,sat_add(next,bit(pair)))
+        };
+        cell(ENCODE_STATUS)
+    }
+}
+private fn coder_length(status:u64,src:u64) -> u64 needs { native } {
+    if status == NIO_UNMAPPABLE {
+        if high_surrogate(get(src,cell(ENCODE_POS))) { 2 } else { 1 }
+    } else { bit(status == NIO_MALFORMED) }
+}
+private fn encode_step(t:u64,ref:u64,inbuf:u64,outbuf:u64,end:bool) -> u64 needs { native } {
+    let state = prop(ref,ENCODER_STATE);
+    if state == ENCODER_FLUSHED || state == ENCODER_END && !end { encoder_state_error() } else {
+    if inbuf == 0 || outbuf == 0 { null_pointer() } else {
+        check(kind_of(inbuf) == NIO_CHARS && kind_of(outbuf) == NIO_BYTES,"Invalid charset encoder buffers",ref);
+        set(ref,ENCODER_STATE,if end { ENCODER_END } else { ENCODER_OPEN });
+        if prop(outbuf,NIO_LOCKED) != 0 { nio_error(NIO_READ_ONLY) } else {
+            let from = prop(inbuf,NIO_POS);
+            let src = nio_address(inbuf,from);
+            let to = prop(outbuf,NIO_POS);
+            let dst = nio_address(outbuf,to);
+            let status = encode_chars(ref,src,nio_remaining(inbuf),dst,nio_remaining(outbuf),end);
+            set(inbuf,NIO_POS,sat_add(from,cell(ENCODE_POS)));
+            set(outbuf,NIO_POS,sat_add(to,sat_sub(cell(ENCODE_DEST),dst)));
+            coder_result(t,status,coder_length(status,src))
+        }
+    }}
+}
+private fn encoder_flush(t:u64,ref:u64) -> u64 needs { native } {
+    if prop(ref,ENCODER_STATE) < ENCODER_END { encoder_state_error() } else {
+        set(ref,ENCODER_STATE,ENCODER_FLUSHED);
+        coder_result(t,NIO_UNDERFLOW,0)
+    }
+}
+// The convenience overload resets the encoder, processes all remaining
+// characters and returns a flipped buffer, or throws at the failing unit.
+private fn nio_encode(t:u64,ref:u64,input:u64) -> u64 needs { native } {
+    if input == 0 { null_pointer() } else {
+        check(kind_of(input) == NIO_CHARS,"Invalid charset encoder input",input);
+        let from = prop(input,NIO_POS);
+        let n = nio_remaining(input);
+        let src = nio_address(input,from);
+        let reset = encoder_reset(ref);
+        set(ref,ENCODER_STATE,ENCODER_END);
+        let status = encode_chars(ref,src,n,0,BYTE_ARRAY_LIMIT,true);
+        let count = cell(ENCODE_DEST);
+        set(input,NIO_POS,sat_add(from,cell(ENCODE_POS)));
+        if status != NIO_UNDERFLOW { coder_exception(status,coder_length(status,src)) } else {
+            let data = nio_allocate(count,false);
+            let base = wrap_mul(prop(data,ARRAY_START),8);
+            let result = encode_chars(ref,src,n,base,count,true);
+            check(result == NIO_UNDERFLOW && sat_sub(cell(ENCODE_DEST),base) == count,"Invalid NIO encoded length",count);
+            set(ref,ENCODER_STATE,ENCODER_FLUSHED);
+            nio_view(t,data,0,count,0,count)
+        }
+    }
+}
+// Charset.encode uses replacement for both errors. Use the packed String
+// codec directly so a large String never needs an intermediate char[].
+fn charset_encode(t:u64,charset:u64,input:u64) -> u64 needs { native } {
+    if input == 0 { null_pointer() } else {
+    if kind_of(input) == JAVA_STRING {
+        let n = length(input);
+        let src = address(input);
+        let id = prop(charset,IDENTIFIER);
+        let count = encode_units(src,n,id,0);
+        let data = nio_allocate(count,false);
+        let written = encode_units(src,n,id,wrap_mul(prop(data,ARRAY_START),8));
+        check(written == count,"Invalid NIO encoded length",count);
+        nio_view(t,data,0,count,0,count)
+    } else {
+        let enc = nio_encoder(charset,WORD);
+        set(enc,X,NIO_REPLACE); set(enc,Y,NIO_REPLACE);
+        nio_encode(t,enc,input)
+    }}
+}
+private fn max_unit(id:u64) -> u64 {
+    if id == ASCII { 127 } else { if id == LATIN1 { 255 } else { 65535 } }
+}
+// canEncode(CharSequence) always reports errors, leaves the input position
+// alone and resets a flushed encoder. A single char uses no coding state.
+private fn can_encode_sequence(m:u64,ref:u64,id:u64,input:u64) -> u64 needs { native } {
+    let state = prop(ref,ENCODER_STATE);
+    let k = kind_of(input);
+    if input == 0 { null_pointer() } else {
+    if state == ENCODER_OPEN || state == ENCODER_END { encoder_state_error() } else {
+    if k != JAVA_STRING && k != NIO_CHARS && k != BUILDER && !span_sequence(k) { reject_method(m); 0 } else {
+        let reset = encoder_reset(ref);
+        let buffer = k == NIO_CHARS;
+        let value = if buffer { 0 } else { sequence_string(input) };
+        let src = if buffer { nio_address(input,prop(input,NIO_POS)) } else { address(value) };
+        let n = if buffer { nio_remaining(input) } else { length(value) };
+        let limit = max_unit(id);
+        charge(n);
+        // 0 is complete, 1 expects a low surrogate, 2 is a permanent error.
+        let result = fold i in range(n) with pending = 0 {
+            let c = if buffer { get(src,i) & 65535 } else { unit_at(src,i) };
+            if pending == 2 || c > limit || low_surrogate(c) != (pending == 1) { 2 }
+            else { bit(high_surrogate(c)) }
+        };
+        bit(result == 0)
+    }}}
+}
+fn nio_encoder_call(m:u64,ref:u64) -> u64 needs { native } {
+    check(kind_of(ref) == NIO_ENCODER,"Invalid charset encoder",ref);
+    let t = return_type(method_proto(m));
+    let charset = prop(ref,TAG);
+    let id = prop(charset,IDENTIFIER);
+    if api(m,"encode","(Ljava/nio/CharBuffer;Ljava/nio/ByteBuffer;Z)Ljava/nio/charset/CoderResult;") {
+        encode_step(t,ref,arg(1),arg(2),arg(3) != 0)
+    } else {
+    if api(m,"encode","(Ljava/nio/CharBuffer;)Ljava/nio/ByteBuffer;") { nio_encode(t,ref,arg(1)) } else {
+    if api(m,"flush","(Ljava/nio/ByteBuffer;)Ljava/nio/charset/CoderResult;") { encoder_flush(t,ref) } else {
+    if api(m,"canEncode","(C)Z") {
+        let c = arg(1) & 65535;
+        bit(c <= max_unit(id) && !high_surrogate(c) && !low_surrogate(c))
+    } else {
+    if api(m,"canEncode","(Ljava/lang/CharSequence;)Z") { can_encode_sequence(m,ref,id,arg(1)) } else {
+    if api(m,"reset","()Ljava/nio/charset/CharsetEncoder;") { encoder_reset(ref) } else {
+    if api(m,"charset","()Ljava/nio/charset/Charset;") { charset } else {
+    if api(m,"maxBytesPerChar","()F") { as_float(encoder_limit(id)) } else {
+    if api(m,"averageBytesPerChar","()F") {
+        // The standard UTF-8 encoder uses a 1.1f average.
+        if id == UTF8 { 1066192077 } else { as_float(if utf16_encoding(id) { 2 } else { 1 }) }
+    } else {
+    if api(m,"onMalformedInput","(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;") ||
+        api(m,"onUnmappableCharacter","(Ljava/nio/charset/CodingErrorAction;)Ljava/nio/charset/CharsetEncoder;") {
+        if arg(1) == 0 { illegal_argument("Missing coding error action") } else {
+            check(kind_of(arg(1)) == NIO_ACTION,"Invalid coding error action",arg(1));
+            set(ref,if matches(method_name(m),"onMalformedInput") { X } else { Y },prop(arg(1),IDENTIFIER)); ref
+        }
+    } else {
+    if api(m,"malformedInputAction","()Ljava/nio/charset/CodingErrorAction;") ||
+        api(m,"unmappableCharacterAction","()Ljava/nio/charset/CodingErrorAction;") {
+        nio_action(t,prop(ref,if matches(method_name(m),"malformedInputAction") { X } else { Y }))
+    } else {
+    if api(m,"replacement","()[B") {
+        let src = prop(ref,TITLE);
+        let n = prop(src,ARRAY_LENGTH);
+        let copy = array_create(t,n);
+        let moved = packed_copy(array_byte_address(copy,0,n),wrap_mul(prop(src,ARRAY_START),8),n);
+        copy
+    } else {
+    if api(m,"replaceWith","([B)Ljava/nio/charset/CharsetEncoder;") { encoder_replace(ref,id,arg(1)) } else {
+    if api(m,"isLegalReplacement","([B)Z") {
+        if arg(1) == 0 { null_pointer() } else { bit(legal_replacement(id,arg(1))) }
+    } else { java_instance(m,ref,NIO_ENCODER) }
+    }}}}}}}}}}}}}
+}

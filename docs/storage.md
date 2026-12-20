@@ -21,14 +21,18 @@ An agent connection ID can change on refresh. Run `node agent/cli.mjs sessions` 
 
 | Runtime | Saved state |
 | --- | --- |
-| iOS development IPA | Preferences, simulated keychain entries, supported guest files and [guest HTTP cookies](transport.md). |
+| iOS development IPA | Preferences, simulated keychain entries, supported guest files, saved SwiftData and Core Data models, and [guest HTTP cookies](transport.md). |
 | Swift source | Files in the virtual `/data` directory. The build supplies `/bundle`. |
 | Compose source or companion | Adapter preferences and guest HTTP cookies. |
-| Android APK using DEX | Named `SharedPreferences` restored before `Application.onCreate()`, [app-private files](android-files.md) under `/data/user/0/<package>` and guest HTTPS cookies. The combined preference and file snapshot limit is 1 MiB. Room, DataStore and Android account services have no restore adapter. |
+| Android APK using DEX | Named `SharedPreferences` and [app-private files](android-files.md) restored before `Application.onCreate()`, guest HTTPS cookies and guest-local software keys. A saved volume allows 8 MiB of file contents plus 1 MiB of preferences and metadata. The separate 16 MiB `getCacheDir()` volume starts empty on cold launch. |
 | Unity web build | The game's own storage rules apply. Per-tab save isolation depends on the game. |
 | Android reference | The [dedicated emulator](android-reference.md) keeps its own app data. |
 
 Writes are asynchronous. Android `commit()` reports local acceptance before the browser finishes writing. Closing the page can interrupt a save. If the iOS runtime reports unsaved changes, keep the tab open and check available space while it retries. Temporary data can disappear on reload.
+
+The [iOS worker](../web/ios-state.mjs) restores durable model stores before guest launch. It takes one version 1 snapshot per pending model revision, reuses it on retries and skips in-memory stores. An older record without a `swiftData` field opens with no saved models. The iOS SQLite adapter stores typed simulator records in the guest file tree. Native SQLite tools cannot read these records as database images.
+
+The Android file tree and preferences share a single encrypted `dexPreferences` record. The software AndroidKeyStore uses an independent encrypted `dexKeystore` field. Its previous in-memory key bytes are wiped on record replacement or task disposal.
 
 ## Reset and privacy
 

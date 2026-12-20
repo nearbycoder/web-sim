@@ -1,5 +1,8 @@
 import { GuestCookies } from '../runtime/guest-cookies.mjs'
 import { Views } from '../runtime/ios/views.mjs'
+import { stepAnimations, stepDisplayLinks } from '../runtime/ios/animation.mjs'
+import { dispatchSpriteKitTouch, stepSpriteKit } from '../runtime/ios/spritekit.mjs'
+import { presentSprites } from '../runtime/ios/hosted.mjs'
 import { finishPlayback } from '../runtime/ios/audio.mjs'
 import { deliverBiometricsResult } from '../runtime/ios/storekit.mjs'
 import { setSimulatedLocation } from '../runtime/ios/location.mjs'
@@ -16,16 +19,30 @@ import { createTransport } from './transport.mjs'
 importScripts('/ui/unicorn_aarch64.js')
 const provider=loadUnicorn(MUnicorn),core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
 const clock=()=>performance.now(),network=Symbol('network reply'),wake=Symbol('short delay'),channel=Symbol('guest worker')
+const motion=Symbol('media frame')
+const micros=(value,scale=1000)=>Math.min(Number.MAX_SAFE_INTEGER,Math.max(0,Math.round(value*scale)||0))
 const timers=new Map(),pending=[],viewIds=new Map(),prompts=new Map()
 let runtime,settings,bytes,elapsed,start,store,transport,state,lastTree,lastPage,active,waiter,candidate,targetId=0,priorCmd
+let frameTimer,contact,scenes=new Map(),inputAccessoryID
 
 // The event is available only while the synchronous guest is executing.
 // Oil sequences the framework calls, including refreshes and resumptions.
 const policy=workerPolicy({
   guest:()=>runtime,shutdown,publish,matchingFields,armDelays,hasAlert:()=>!!runtime.alert,
-  startupTime:()=>{elapsed=Math.round((clock()-start)*10)/10},replaceEpoch:()=>{settings.epoch=active.epoch},
+  startupTime(){
+    const now=clock()
+    elapsed=Math.round((now-start)*10)/10
+    policy.start_media(micros(now),micros(runtime._mediaTimeSec,1e6),!!settings.paused)
+  },
+  replaceEpoch:()=>{settings.epoch=active.epoch},
   start(){settings=active.options;settings.permissions??={};policy.init_theme(!!settings.dark);bytes=new Uint8Array(active.program);events()},
-  activate:()=>runtime.activate(active.id),pullRefresh:()=>runtime.pullRefresh(active.id),
+  activate(){
+    const result=runtime.activate(active.id,active.inputAccessory)
+    // The input packet is released before storage flushes. Only the
+    // button ID needs to survive until this turn's frame is published.
+    if(active.inputAccessory)inputAccessoryID=active.id
+    return result
+  },pullRefresh:()=>runtime.pullRefresh(active.id),
   edit:()=>edit(active),useCandidate:()=>{targetId=candidate},fallbackSubmit:()=>{targetId=0},
   applyInput(){priorCmd=runtime.actions.get(targetId);if(!priorCmd?.input)return false;runtime.input(targetId,active.text);targetId=active.id;return true},
   applySubmit(){
@@ -33,13 +50,20 @@ const policy=workerPolicy({
     if(cmd?.submit){runtime.begin();runtime.closeMenu?.();runtime.call(cmd.submit,{20:cmd.submitContext||0,21:0});runtime.advance()}
   },
   sameSheet:(i,front)=>runtime.tree[i].sheet===runtime.tree[front].sheet,
-  hasControls:()=>runtime.tree.some(view=>view.elements.length),
+  // Removing the last SKView leaves a legitimate, empty UIKit page.
+  hasControls:()=>runtime.tree.some(view=>view.elements.length)||!!(lastTree&&runtime.uiKit?.nextSurface),
   network:()=>resume('network'),authentication:()=>resume('authentication'),
   retireReply:()=>runtime.waiters.splice(runtime.waiters.indexOf(waiter),1),complete:()=>waiter.complete(active.reply),
   resumeNetwork:()=>runtime.resume(waiter,runtime.responseArgs(active.reply)),
   resumeAuthentication:()=>runtime.resume(waiter,runtime.authResponse(waiter,active)),
   notification:()=>runtime.notificationResult(active.id,active.delivered),picker:()=>runtime.pickerResult(active.id,active.files),
-  wake:()=>timers.delete(active.waiter)&&runtime.resume(active.waiter),
+  wake:()=>timers.get(active.waiter)===active.timer&&timers.delete(active.waiter)&&runtime.resume(active.waiter),
+  takeFrame(){if(active.frame!==frameTimer)return false;frameTimer=undefined;return true},
+  stepLayers:()=>stepAnimations(runtime,runtime._mediaTimeSec),
+  stepLinks(){if(stepDisplayLinks(runtime,runtime._mediaTimeSec)&&runtime.uiKit)runtime.dirty=true},
+  stepScenes,presentMotion,touch:()=>touch(active),cancelContact:()=>contact&&touch({...contact,action:'cancel'}),
+  pauseMedia(){settings.paused=true;cancelFrame()},
+  resumeMedia(){settings.paused=false},
   appearance(){
     if(active.permissions)runtime.options.permissions=settings.permissions=active.permissions
     if(!policy.set_theme(active.dark!==undefined,!!active.dark))return false
@@ -84,20 +108,98 @@ function publish(phase,background) {
     startupMs:elapsed,phase,views:[...new Set(runtime.tree.map(v=>v.type))],
     windows:runtime.windows.map(windowName),guest:runtime.app?.type,services:runtime.objcCalls.size}
   const webViews=emitWebViewNodes(runtime)
-  postMessage({type:'frame',tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
+  presentSprites(runtime)
+  postMessage({type:'frame',epoch:settings.epoch,tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
+    ...(inputAccessoryID?{inputAccessoryID}:{}),
     canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,
     ...(webViews.length?{webViews}:{}),events:events()})
   const evals=drainWebViewEvals(runtime)
   if(evals.length)postMessage({type:'webViewEval',evals})
   policy.frame_sent()
 }
+function cancelFrame() {
+  if(frameTimer)clearTimeout(frameTimer.timer)
+  frameTimer=undefined
+}
+// Arm the earliest live source once. A fired timer stays claimed until
+// its FIFO turn, so slow storage cannot queue an unbounded frame backlog.
+function armFrames() {
+  const sprites=runtime.uiKit?.sprites
+  if(settings.paused||(!frameTimer&&!scenes.size&&!sprites?.size&&!runtime._animatedLayers?.size&&!runtime._displayLinks?.size))return
+  policy.scan_frames()
+  const next=new Map(),now=micros(runtime._mediaTimeSec,1e6)
+  for(const {view,scene,fps} of sprites?.values()??[]) {
+    if(!fps)continue
+    const prev=scenes.get(view)
+    const last=prev?.scene===scene?prev.last:now
+    const due=policy.scene_deadline(last,prev?.scene===scene&&prev.fps===fps?prev.due:0,fps)
+    next.set(view,{scene,last,due,fps})
+  }
+  scenes=next
+  for(const ptr of runtime._animatedLayers??[]) {
+    const entries=runtime.objects.get(ptr)?.animations
+    if(entries)for(const entry of entries.values())
+      policy.layer_deadline(micros(entry.startTime,1e6),entry.completed,entry.anim.speed===0)
+  }
+  for(const link of runtime._displayLinks??[])if(link.waiter)policy.display_deadline(micros(link.waiter.until))
+  const due=policy.frame_deadline()
+  if(frameTimer?.due===due)return
+  cancelFrame()
+  if(!due)return
+  policy.sample_media(micros(clock()))
+  const epoch=policy.launch_id(),frame=frameTimer={due}
+  frame.timer=setTimeout(()=>{if(frameTimer===frame)return enqueue({type:motion,frame,epoch})},policy.frame_delay(due))
+}
+function stepScenes() {
+  for(const [view,source] of scenes) {
+    const delta=policy.scene_delta(source.last,source.due)
+    if(!delta||runtime.objects.get(view)?.scene!==source.scene)continue
+    source.last=micros(runtime._mediaTimeSec,1e6)
+    stepSpriteKit(runtime,delta/1e6,[view])
+  }
+}
+function presentMotion() {
+  if(runtime.uiKit&&runtime.dirty)runtime.ui.refresh(true)
+}
+function touch({id,action,x,y,epoch}) {
+  if(epoch!==settings.epoch||!Number.isSafeInteger(id)||id<=0||typeof action!=='string'||action.length>8||
+      !Number.isFinite(x)||!Number.isFinite(y))return false
+  const source=runtime.uiKit?.sprites?.get(id)
+  const b=source?.surface.bounds
+  const live=source?.surface.interactive&&!runtime.alert&&!runtime.menu&&!runtime.picker
+  const inside=b&&x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height
+  // Keep the original view ID even if it has just been unmounted. Oil
+  // can then release this contact without retargeting it to a sibling.
+  const phase=policy.touch_phase(action,id,source?.scene??0,live,inside)
+  if(!live&&contact?.id===id)contact=undefined
+  if(!phase)return false
+  contact=action==='up'||action==='cancel'?undefined:{id,x,y,epoch}
+  runtime.begin()
+  runtime.bumpMutation()
+  return !!dispatchSpriteKitTouch(runtime,source.view,phase,x-b.x,y-b.y)
+}
 function armDelays() {
-  if(timers.size){const live=new Set(runtime.waiters);for(const [w,t] of timers)if(!live.has(w)){if(t!==null)clearTimeout(t);timers.delete(w)}}
-  const epoch=policy.launch_id()
+  armFrames()
+  if(timers.size){
+    const live=new Set(runtime.waiters)
+    for(const [w,t] of timers)if(!live.has(w)){if(t)clearTimeout(t.id);timers.delete(w)}
+  }
+  const epoch=policy.launch_id(),now=clock()
   for(const w of runtime.waiters) {
-    if(timers.has(w))continue
-    const delay=Math.ceil(w.until-clock()),ms=policy.delay_ms(w.reason||'',Number.isSafeInteger(delay)?delay:Number.MAX_SAFE_INTEGER)
-    if(ms!==-2)timers.set(w,ms<0?null:setTimeout(()=>{if(timers.has(w))enqueue({type:wake,waiter:w,epoch})},ms))
+    const current=timers.get(w)
+    if(w.kind==='displaylink'||current===null||current&&!settings.paused)continue
+    const delay=Math.ceil(w.until-now)
+    const ms=policy.schedule_delay(w.reason||'',w.kind||'',Number.isSafeInteger(delay)?delay:Number.MAX_SAFE_INTEGER,!!current,!!w.task?.viewTask)
+    if(ms===-2){
+      if(current){clearTimeout(current.id);timers.delete(w)}
+      continue
+    }
+    if(current)continue
+    if(ms<0){timers.set(w,null);continue}
+    // An old callback can still be queued when the same waiter is rearmed.
+    const timer={id:0}
+    timer.id=setTimeout(()=>{if(timers.get(w)===timer)return enqueue({type:wake,waiter:w,timer,epoch})},ms)
+    timers.set(w,timer)
   }
 }
 function request(input) {
@@ -120,19 +222,24 @@ const postNotification=({title,body,data,badge,identifier},reply)=>{const id=pol
 const cancelNotification=identifiers=>postMessage({type:'cancelNotification',id:policy.request_id(),epoch:settings.epoch,identifiers})
 function shutdown() {
   policy.shutdown();lastPage=lastTree=undefined
-  for(const t of timers.values())if(t!==null)clearTimeout(t)
+  cancelFrame();scenes.clear();contact=undefined
+  for(const t of timers.values())if(t)clearTimeout(t.id)
   timers.clear();const old=transport;transport=undefined;old?.close();runtime?.close();state=runtime=undefined;prompts.clear()
 }
 async function install() {
   elapsed=0
-  const [uc,oil,storage]=await Promise.all([provider,core,store.load(savedFields)])
+  const [uc,oil,{swiftData,...storage}]=await Promise.all([provider,core,store.load(savedFields)])
   const cookieStore=new GuestCookies(storage.cookies),epoch=policy.launch_id()
   transport=createTransport({profile:settings.profile,app:settings.app,store,cookieStore,
     log:(kind,details)=>{if(policy.current(epoch))emit({kind,...details})}})
   runtime=new Views(uc,bytes,{...settings,oil,storage,cookieStore,event:emit,request,webSocket:transport.webSocket,
     audio:command=>postMessage({type:'audio',command}),authenticate,permission,
     post:postNotification,cancelNotification,openURL,timeout:9000})
-  state=new IOSState(runtime,store,emit,policy);runtime.launch(settings.bundle)
+  state=new IOSState(runtime,store,emit,policy,swiftData)
+  runtime._mediaTimeSec=micros(clock())/1e6
+  runtime.launch(settings.bundle)
+  // Show the layer's starting value in both launch frames.
+  if(runtime.uiKit&&runtime._animatedLayers?.size&&stepAnimations(runtime,runtime._mediaTimeSec))presentMotion()
 }
 const tasks={install,open:async()=>{store=await openStore()},clear:()=>store.clear(),flush:()=>state.flush()}
 async function run(step){while(step){if(!Object.hasOwn(tasks,step))throw new Error(step);await tasks[step]();step=policy.finish_work()}}
@@ -155,13 +262,14 @@ function edit({id,kind,identifier,submit}) {
   policy.run_edit(!!kind,kind||'',!!identifier,!!runtime.alert?.elements,runtime.tree.length,!!submit)
 }
 function messageMeta(data) {
-  const internal=data?.type===network?1:data?.type===wake?2:0
-  const kind=!internal&&typeof data?.type==='string'&&data.type.length<=32?data.type:''
+  const internal=data?.type===network?1:data?.type===wake?2:data?.type===motion?3:0
+  const kind=internal===3?'motion':!internal&&typeof data?.type==='string'&&data.type.length<=32?data.type:''
   const fieldKey=kind==='input'&&typeof data.kind==='string'&&data.kind.length<=32
     ?data.kind+'/'+(typeof data.identifier==='string'?data.identifier.slice(0,64):''):''
   return {internal,kind,fieldKey,id:Number.isSafeInteger(data?.id)&&data.id>=0?data.id:0,submit:!!data?.submit}
 }
 async function handle(data,ticket,meta,seq) {
+  if(runtime)runtime._mediaTimeSec=policy.sample_media(micros(clock()))/1e6
   if(data?.type==='audioEnded') {
     if(runtime&&data.id!=null){try{finishPlayback(runtime,data.id,data.success!==false);publish('audio',false);armDelays()}catch{}}
     return
@@ -206,7 +314,7 @@ async function handle(data,ticket,meta,seq) {
     postMessage({type:'error',...issue,call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable})
     if(recoverable){try{await run(policy.begin_work('recover'))}catch(e){shutdown();postMessage({type:'error',...workerIssue(e,policy),recoverable:false})}}
     else shutdown()
-  }
+  } finally {inputAccessoryID=undefined}
 }
 function enqueue(data) {
   const ticket=data?.token??prompts.get(data?.permission)??0,meta=messageMeta(data)

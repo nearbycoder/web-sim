@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import MUnicorn from '@alexaltea/unicorn-js/aarch64'
+import { byId, metrics } from '../runtime/devices.mjs'
 import { Environment } from '../runtime/ios/environment.mjs'
 import { Swift } from '../runtime/ios/swift.mjs'
-import { loadOil } from '../runtime/ios/oil.mjs'
+import { doubleBits, loadOil } from '../runtime/ios/oil.mjs'
 import { Views } from '../runtime/ios/views.mjs'
 import { viewCall, views } from '../runtime/ios/views-wasm.mjs'
 import { arm64Fixture } from './arm64-fixture.mjs'
@@ -74,6 +75,8 @@ function guestFixture(t) {
     words(0x220, 0x58000109, 0xf9000109, 0xd65f03c0)
     words(0x240, 0x54442d18, 0x400921fb)
     words(0x260, 0x52800029, 0x39000109, 0xd65f03c0)
+    // Call a Swift CGFloat getter through x0 and return its d0 bits in x0.
+    words(0x280, 0xa9bf7bfd, 0xd63f0000, 0x9e660000, 0xa8c17bfd, 0xd65f03c0)
     words(0x408, 0x501 - 0x408, 0x511 - 0x40c, 0, 0x8000000c, 0x02000002, 0, 0x220 - 0x420)
     words(0x448, 0x501 - 0x448, 0x521 - 0x44c, 0, 0x8000000c, 0x02000002, 0, 0x260 - 0x460)
     words(0x500, 1 | ((0x580 - 0x501) << 8), 0)
@@ -168,4 +171,61 @@ test('a custom EnvironmentKey resolves its default witness by metadata identity'
     { 0: meta, 2: witness, 8: output })
   assert.equal(key.id, meta)
   assert.equal(guest.byte(output), 1)
+})
+
+test('displayScale returns the live profile CGFloat for direct calls and mounted key paths', t => {
+  const { guest } = guestFixture(t)
+  const name = '_$s7SwiftUI17EnvironmentValuesV12displayScale12CoreGraphics7CGFloatVvg'
+  const getter = guest.symbol(name)
+  const direct = () => guest.call(guest.image.base + 0x280, { 0: getter })[0]
+  const key = guest.readingEnvironment = { fallback: 0n }
+  assert.equal(direct(), doubleBits(1))
+  assert.equal(key.id, 'displayScale')
+  guest.readingEnvironment = undefined
+  const view = { environmentFields: new Map([[0, key]]) }
+  const mounted = () => guest.environmentScalar(view, 0, '[CGFloat]')
+  for (const display of [
+    metrics(byId.get('iphone-18-pro')), metrics(byId.get('ipad-pro-13-m5')),
+    metrics(byId.get('iphone-duo'), true), { scale: 2.1250000000000004 },
+  ]) {
+    guest.options.display = display
+    assert.equal(direct(), doubleBits(display.scale))
+    assert.equal(mounted(), doubleBits(display.scale))
+  }
+  guest.options.scale = 1.5
+  for (const scale of [undefined, 0, -1, NaN, Infinity]) {
+    guest.options.display = { scale }
+    assert.equal(direct(), doubleBits(1.5))
+    assert.equal(mounted(), doubleBits(1.5))
+  }
+  view.environmentValues = new Map([[key.id, doubleBits(4)]])
+  assert.equal(mounted(), doubleBits(4))
+})
+
+test('SwiftUI redraws a cached body when only the screen density changes', t => {
+  const { guest } = guestFixture(t)
+  const getter = guest.symbol('_$s7SwiftUI17EnvironmentValuesV12displayScale12CoreGraphics7CGFloatVvg')
+  const first = metrics(byId.get('iphone-3gs')), retina = metrics(byId.get('iphone-4'))
+  assert.equal(first.width, retina.width)
+  assert.equal(first.height, retina.height)
+  assert.notEqual(first.scale, retina.scale)
+  guest.options.display = first
+  const body = 0x1000, call = guest.call.bind(guest)
+  let renders = 0
+  guest.views = [{ meta: guest.frameworkType('ScaleRead', 0, 8), type: { name: 'ScaleRead' }, body, value: guest.alloc(8) }]
+  t.mock.method(guest, 'call', (fn, ...args) => {
+    if (fn !== body) return call(fn, ...args)
+    renders++
+    const [bits] = call(guest.image.base + 0x280, { 0: getter })
+    guest.element('text', { text: bits.toString() })
+  })
+  guest.render()
+  for (const display of [first, retina, retina, first]) {
+    guest.options.display = display
+    guest.dirtyFrom = 0
+    guest.dirty = true
+    guest.refresh()
+    assert.equal(guest.tree[0].elements[0].text, doubleBits(display.scale).toString())
+  }
+  assert.equal(renders, 2)
 })

@@ -28,13 +28,13 @@ function rejected(input,reason,files) {
   assert.match(result.stderr.toString(),reason)
 }
 
-test('wide source accepts 2 MiB including separators and diagnoses the original file',optional,t=>{
+test('wide source accepts 3 MiB including separators and diagnoses the original file',optional,t=>{
   const dir=mkdtempSync(join(tmpdir(),'oil-size-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
   const files=['first','empty','last'].map(name=>join(dir,name+'.oil'))
   const last='private fn same()->u64{42}\nexport fn answer()->u64{same()}\nexport fn text()->bytes{"🎲"}'
   const head='private fn same()->u64{1}//'
-  writeFileSync(files[0],head.padEnd(2097152-2-Buffer.byteLength(last),'x'))
+  writeFileSync(files[0],head.padEnd(3145728-2-Buffer.byteLength(last),'x'))
   writeFileSync(files[1],'')
   writeFileSync(files[2],last)
   const bytes=accepted('',files)
@@ -43,9 +43,9 @@ test('wide source accepts 2 MiB including separators and diagnoses the original 
   assert.equal(api.text(),'🎲')
   writeFileSync(files[0],head)
   assert.deepEqual(accepted('',files),bytes)
-  writeFileSync(files[0],head.padEnd(2097152-2-Buffer.byteLength(last),'x'))
+  writeFileSync(files[0],head.padEnd(3145728-2-Buffer.byteLength(last),'x'))
   writeFileSync(files[2],last+' ')
-  rejected('',/input 3:1:\d+: source too large 2097152/,files)
+  rejected('',/input 3:1:\d+: source too large 3145728/,files)
   writeFileSync(files[2],'\n\n\0')
   rejected('',/input 3:3:1: zero byte in source/,files)
   writeFileSync(files[2],'\n\nfn ?')
@@ -53,7 +53,7 @@ test('wide source accepts 2 MiB including separators and diagnoses the original 
 })
 
 test('wide tokens keep late integer, call, literal and array update indices distinct from constants',optional,()=>{
-  const limit=524288
+  const limit=917504
   const head='const BASE:u64=40; fn tick()->unit{} export fn high()->u64{'
   const tail='let a=[3,4,5]; array_with(a,1,wrap_add(BASE,len("ok")))[1]}'
   // tick(); is four tokens. if true {}; is five. The final brace uses
@@ -64,7 +64,16 @@ test('wide tokens keep late integer, call, literal and array update indices dist
   const wasm=accepted(input)
   assert.equal(oilModule(wasm.toString('base64'))().high(),42)
   for(const extra of ['+','""'])rejected(input+extra,/too many source tokens/)
-  rejected('+'.repeat(limit+1),/too many source tokens 524288/)
+  rejected('+'.repeat(limit+1),/too many source tokens 917504/)
+})
+
+test('4096 named constants resolve across the old limit and reject one extra declaration',optional,()=>{
+  const rows=Array.from({length:4096},(_,i)=>`const ITEM_${i}:u64=${i?'ITEM_'+(i-1)+'+1':'0'};\n`).join('')
+  const body='export fn answer()->u64{ITEM_0+ITEM_2047+ITEM_2048+ITEM_4095}'
+  const module=oilModule(accepted(rows+body).toString('base64'))()
+  assert.equal(module.answer(),8190)
+  rejected(rows+'const EXTRA:u64=4096;'+body,/too many constants/)
+  rejected(rows+'const ITEM_2048:u64=4096;'+body,/duplicate constant/)
 })
 
 test('wide source functions keep 4096 adapters, bounds, imports and forward calls independent',optional,()=>{
@@ -79,14 +88,15 @@ test('wide source functions keep 4096 adapters, bounds, imports and forward call
   assert.equal(mixed.answer(3),8192)
 })
 
-test('wide function bodies fit exactly one MiB and fail before writing a partial module',optional,()=>{
+test('wide function bodies fit exactly 1,920 KiB and fail before writing a partial module',optional,()=>{
   // Each large i64.const + direct call takes 13 bytes. The two ends and
-  // result use four bytes. The final call takes five or six bytes.
-  const head='fn f(n:u64)->unit{} export fn body()->u64{'+'f(9223372036854775807);'.repeat(80659)
-  const bytes=accepted(head+'f(64);7}')
-  assert.ok(bytes.length>1048576)
+  // result use four bytes. Two small calls take eight bytes. A named
+  // constant keeps the source itself within the three MiB frontend.
+  const head='const N:u64=9223372036854775807; fn f(n:u64)->unit{} export fn body()->u64{'+'f(N);'.repeat(151236)+'f(0);'
+  const bytes=accepted(head+'f(0);7}')
+  assert.ok(bytes.length>1966080)
   assert.equal(new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.body(),7n)
-  rejected(head+'f(8192);7}',/Wasm output too large \(function bodies\)/)
+  rejected(head+'f(64);7}',/Wasm output too large \(function bodies\)/)
 })
 
 test('packed code patches preserve nested blocks, record local updates and interpolation',optional,()=>{
@@ -104,4 +114,14 @@ test('packed code patches preserve nested blocks, record local updates and inter
   assert.equal(instance.exports.local(),8n)
   instance.exports.main()
   assert.equal(Buffer.from(output).toString().trim(),'answer 42')
+})
+
+test('wide source crosses the packed input boundary inside a literal and a private declaration',optional,()=>{
+  const split=2*1024*1024
+  const body='private fn tag()->bytes{"a🎲b"} export fn read()->bytes{tag()}'
+  const expected=accepted(body)
+  for(const distance of [1,11,24,27,31,44,57]) {
+    const input='//'.padEnd(split-1-distance,' ')+'\n'+body
+    assert.deepEqual(accepted(input),expected)
+  }
 })

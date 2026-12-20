@@ -8,32 +8,63 @@ const milli=(value)=>Math.round(value*1000)
 /**
  * @param {() => HTMLCanvasElement | null | undefined} canvas
  * @param {() => import('./types').Display} display
- * @param {boolean} mouse
+ * @param {boolean} game
  */
-export function browserInput(canvas,display,mouse) {
+export function browserInput(canvas,display,game) {
   /** @type {HTMLCanvasElement | null | undefined} */
   let target
   const oil=makeEngine({
-    dispatch(name,pointerType,pointerId,x,y,button,buttons) {
+    dispatch(name,pointerType,pointerId,x,y,button,buttons,movementX,movementY,isPrimary) {
       const view=target?.ownerDocument.defaultView
       if (!target || !view) return
-      const init={view,bubbles:true,cancelable:true,button,buttons,clientX:x/1e6,clientY:y/1e6}
-      target.dispatchEvent(pointerType ? new view.PointerEvent(name,{...init,pointerType,pointerId,isPrimary:true}) :
+      const init={view,bubbles:true,cancelable:true,button,buttons,clientX:x/1e6,clientY:y/1e6,movementX,movementY}
+      target.dispatchEvent(pointerType ? new view.PointerEvent(name,{...init,pointerType,pointerId,isPrimary}) :
         new view.MouseEvent(name,init))
     },
+    dispatch_touch(name,identifier,x,y,pressed,other,otherX,otherY) {
+      const view=target?.ownerDocument.defaultView
+      if (!target || !view) return
+      const contact=(identifier,x,y,held)=>{
+        const clientX=x/1e6,clientY=y/1e6
+        return new view.Touch({identifier,target,clientX,clientY,pageX:clientX+view.scrollX,pageY:clientY+view.scrollY,
+          screenX:clientX+view.screenX,screenY:clientY+view.screenY,radiusX:8,radiusY:8,force:held?0.5:0})
+      }
+      const finger=contact(identifier,x,y,pressed)
+      const touches=pressed?[finger]:[]
+      // Keep the list in slot order even when only the second stick moves.
+      if (other) {
+        const held=contact(other,otherX,otherY,true)
+        if (other<identifier) touches.unshift(held)
+        else touches.push(held)
+      }
+      target.dispatchEvent(new view.TouchEvent(name,{view,bubbles:true,cancelable:true,
+        touches,targetTouches:touches,changedTouches:[finger]}))
+    },
   })
-  /** @type {import('./types').Touch} */
-  const touch=(action,point)=>{
-    if (action==='down') {
+  const multiTouch=()=>oil.browser_multi_touch(game)
+  const releaseTarget=()=>{if (!oil.browser_held()) target=undefined}
+  const cancelContact=second=>{
+    oil.cancel_browser_contact(game,second)
+    releaseTarget()
+  }
+  const send=(action,point,second)=>{
+    if (action==='cancel') return cancelContact(second)
+    if (action==='down' && !target) {
+      if (second && !multiTouch()) return
       target=canvas()
-      if (mouse) target?.focus({preventScroll:true})
+      if (game) target?.focus({preventScroll:true})
     }
     if (!target) return
     const m=display()
-    const b=mouse?target.getBoundingClientRect():{top:0,left:0,width:m.width,height:m.height}
-    oil.browser_input(deviceRules.touch_action(action),mouse,milli(point.x),milli(point.y),m.px,m.py,
-      milli(b.left),milli(b.top),milli(b.width),milli(b.height))
-    if (action==='up') target=undefined
+    const b=game?target.getBoundingClientRect():{top:0,left:0,width:m.width,height:m.height}
+    oil.browser_input(deviceRules.touch_action(action),game,milli(point.x),milli(point.y),m.px,m.py,
+      milli(b.left),milli(b.top),milli(b.width),milli(b.height),second)
+    if (action==='up') releaseTarget()
   }
-  return {oil,touch,cancel(){oil.cancel_browser_input(mouse);target=undefined}}
+  /** @type {import('./types').Touch} */
+  const touch=(action,point)=>send(action,point,false)
+  /** @type {(action:'down'|'move'|'up'|'cancel',point:import('./types').Point)=>void} */
+  const secondTouch=(action,point)=>send(action,point,true)
+  return {oil,touch,multiTouch,secondTouch,cancelFirst:()=>cancelContact(false),
+    cancel(){oil.cancel_browser_input(game);releaseTarget()}}
 }

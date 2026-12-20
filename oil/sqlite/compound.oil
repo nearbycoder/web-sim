@@ -1,0 +1,100 @@
+private fn nested_result(scope:Scope, stmt:u64) -> u64 needs {native} {
+    run_select(scope.db, stmt, scope.bindings, scope.ctes, scope.ctx)
+}
+
+private fn common_results(scope:Scope, ctes:u64) -> unit needs {native} {
+    let saved = mark();
+    for i in range(size(ctes)) {
+        reset(saved);
+        let cte = item(ctes, i);
+        let result = nested_result(scope, prop(cte, "query"));
+        let override = prop(cte, "cols");
+        if override != 0 { put(result, "columns", override) };
+        map_set(scope.ctes, lower(prop(cte, "name")), result)
+    };
+    reset(saved)
+}
+
+private fn set_operation(left:u64, right:u64, op:u64, defs:u64) -> u64 needs {native} {
+    let all_rows = is_text(op, "UNION ALL");
+    let union = all_rows || is_text(op, "UNION");
+    let intersection = is_text(op, "INTERSECT");
+    let rows = if union { invoke1(left, "concat", right) } else { left };
+    if all_rows { rows } else {
+        let keys = new_map();
+        let seen = new_map();
+        let result = array();
+        let saved = mark();
+        if !union {
+            for i in range(size(right)) {
+                reset(saved);
+                let key = tuple_key(item(right, i), defs);
+                map_set(keys, key, key)
+            }
+        };
+        for i in range(size(rows)) {
+            reset(saved);
+            let row = item(rows, i);
+            let key = tuple_key(row, defs);
+            if !map_has(seen, key) && (union || map_has(keys, key) == intersection) {
+                map_set(seen, key, key);
+                append(result, row)
+            }
+        };
+        reset(saved);
+        result
+    }
+}
+
+private fn compound_order(scope:Scope, rows:u64, columns:u64, defs:u64, order:u64) -> u64 needs {native} {
+    let source = column_source(text(""), columns);
+    put(source, "lowerAlias", text(""));
+    put(source, "colIndex", column_index(columns, false));
+    put(source, "definitions", defs);
+    let sources = single(source);
+    let entries = array();
+    let saved = mark();
+    for i in range(size(rows)) {
+        reset(saved);
+        let row = item(rows, i);
+        let ctx = joined_context(sources, single(row_record(int_value(0), row)), scope.ctx);
+        append(entries, order_entry(row, ctx))
+    };
+    reset(saved);
+    selected_rows(scope.db, entries, order, columns, defs, scope.bindings, scope.ctes)
+}
+
+private fn compound_result(outer:Scope, stmt:u64) -> u64 needs {native} {
+    let scope = Scope(ctes:copy_map(outer.ctes), ..outer);
+    common_results(scope, prop(stmt, "ctes"));
+    let left = nested_result(scope, prop(stmt, "left"));
+    let columns = prop(left, "columns");
+    let defs = prop(left, "definitions");
+    let branches = prop(stmt, "compounds");
+    let saved = mark();
+    let combined = fold i in range(size(branches)) with rows = prop(left, "rows") {
+        let branch = item(branches, i);
+        let right = nested_result(scope, prop(branch, "right"));
+        if size(prop(right, "columns")) != size(columns) {
+            sql_error("SELECTs to the left and right of compound operator do not have the same number of result columns", 0)
+        };
+        release_to(saved, set_operation(rows, prop(right, "rows"), prop(branch, "op"), defs))
+    };
+    let order = prop(stmt, "orderBy");
+    let rows = if order == 0 { combined } else { compound_order(scope, combined, columns, defs, order) };
+    result_set(columns, apply_limit(rows, prop(stmt, "limit"), scope), defs)
+}
+
+fn reads_rows(kind:u64) -> bool needs {native} {
+    is_text(kind, "SELECT") || is_text(kind, "COMPOUND_SELECT") || is_text(kind, "VALUES")
+}
+
+export fn query_ast(db:u64, stmt:u64, bindings:u64, ctes:u64, outer:u64) -> u64 needs {native} {
+    let saved = mark();
+    let scope = Scope(db, outer, bindings, ctes);
+    let kind = prop(stmt, "kind");
+    let result = if is_text(kind, "SELECT") { select_rows(scope, stmt) } else {
+        if is_text(kind, "VALUES") { values_result(scope, stmt) } else { compound_result(scope, stmt) }
+    };
+    release_to(saved, result)
+}

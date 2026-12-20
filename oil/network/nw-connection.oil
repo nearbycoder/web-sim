@@ -1,0 +1,203 @@
+// Paired connections are entirely in-process. Only an explicitly supplied
+// transport can do external work. It re-enters through nw_incoming or
+// nw_transport_state with plain values, never retained Oil handles.
+fn nw_connection(h:u64,endpoint:u64,params:u64) -> u64 needs {native} {
+    let c = nw_source(h,"nwConnection");
+    put(c,"endpointObj",nw_nonempty(endpoint,integer(0)));
+    put(c,"parametersObj",nw_nonempty(params,integer(0)));
+    put_number(c,"state",CONN_INVALID);
+    put_null(c,"stateChangedHandler");
+    put_null(c,"viabilityChangedHandler");
+    put_null(c,"betterPathAvailableHandler");
+    put_null(c,"peer");
+    put_null(c,"transport");
+    put(c,"incomingQueue",array());
+    put(c,"pendingReceives",array());
+    put(c,"sentChunks",array());
+    put_bool(c,"eofReceived",false);
+    nw_publish(h,"NWConnection",c)
+}
+
+private fn transition(h:u64,c:u64,state:u64,error:u64) -> unit needs {native} {
+    if number(c,"state") != CONN_CANCELLED || same(state,integer(CONN_CANCELLED)) {
+        put(c,"state",state);
+        nw_schedule(h,prop(c,"stateChangedHandler"),nw_pair(state,error),0);
+        if same(state,integer(CONN_READY)) {
+            nw_schedule(h,prop(c,"viabilityChangedHandler"),nw_list(integer(1)),0)
+        }
+    }
+}
+private fn advance(h:u64,c:u64,state:u64) -> unit needs {native} {
+    transition(h,c,integer(state),integer(0))
+}
+export fn nw_transport_state(h:u64,c:u64,next:u64,code:u64,description:u64) -> unit needs {native} {
+    let error = if truth(code) || next == 0 { nw_error(h,code,description) } else { integer(0) };
+    transition(h,c,nw_or(next,integer(CONN_FAILED)),error)
+}
+fn nw_cancel_transport(h:u64,c:u64) -> unit needs {native} {
+    let transport = prop(c,"transport");
+    if transport != 0 { let ignored = invoke(h,"cancel",transport,0); }
+}
+private fn cancel_error(h:u64) -> u64 needs {native} {
+    nw_error(h,integer(89),text("Operation canceled"))
+}
+private fn received(h:u64,completion:u64,bytes:u64,complete:bool,cancelled:bool) -> unit needs {native} {
+    let data = if size(bytes) > 0 || !complete { nw_data(h,bytes) } else { integer(0) };
+    let context = if cancelled { integer(0) } else {
+        nw_context(h,text(if complete { "final" } else { "default" }),complete)
+    };
+    let args = nw_pair(data,context);
+    append(args,integer(if complete { 1 } else { 0 }));
+    append(args,if cancelled { cancel_error(h) } else { integer(0) });
+    nw_schedule(h,completion,args,0)
+}
+private fn shift(list:u64) -> u64 needs {native} { invoke(list,"shift",0,0) }
+
+// Pending reads and incoming payloads share one FIFO drain. A short read
+// leaves a view at the front, with the completion bit on its final slice.
+// Materialize fresh dispatch_data before running any guest completion.
+private fn drain(h:u64,c:u64) -> unit needs {native} {
+    let reads = prop(c,"pendingReceives");
+    let data = prop(c,"incomingQueue");
+    while size(reads) != 0 && number(c,"state") != CONN_CANCELLED {
+        if size(data) == 0 && !nw_flag(c,"eofReceived") { break };
+        let request = shift(reads);
+        let callback = prop(request,"completion");
+        if size(data) == 0 { received(h,callback,0,true,false) } else {
+            let chunk = item(data,0);
+            let bytes = prop(chunk,"bytes");
+            let limit = number(request,"maxLen");
+            if !nw_flag(request,"messageMode") && limit > 0 && limit < size(bytes) {
+                put(chunk,"bytes",view(bytes,limit,size(bytes)));
+                received(h,callback,view(bytes,0,limit),false,false)
+            } else {
+                let removed = shift(data);
+                received(h,callback,bytes,nw_flag(removed,"isComplete"),false)
+            }
+        }
+    }
+}
+private fn incoming(h:u64,c:u64,bytes:u64,complete:bool) -> unit needs {native} {
+    if number(c,"state") != CONN_CANCELLED {
+        if complete { put_bool(c,"eofReceived",true) };
+        let chunk = object();
+        put(chunk,"bytes",nw_copy(bytes));
+        put_bool(chunk,"isComplete",complete);
+        append(prop(c,"incomingQueue"),chunk);
+        drain(h,c)
+    }
+}
+export fn nw_incoming(h:u64,c:u64,bytes:u64,complete:u64) -> unit needs {native} {
+    incoming(h,c,bytes,truth(complete))
+}
+fn nw_receive(h:u64,c:u64,min:u64,max:u64,completion:u64,message:bool) -> unit needs {native} {
+    if c != 0 && truth(completion) {
+        if number(c,"state") == CONN_CANCELLED {
+            received(h,completion,0,true,true)
+        } else {
+            let request = object();
+            put(request,"minLen",min);
+            put(request,"maxLen",max);
+            put(request,"completion",completion);
+            put_bool(request,"messageMode",message);
+            append(prop(c,"pendingReceives"),request);
+            drain(h,c)
+        }
+    }
+}
+private fn send_error(h:u64,c:u64,data:u64,complete:bool,final:bool) -> u64 needs {native} {
+    let peer = prop(c,"peer");
+    let transport = prop(c,"transport");
+    if peer != 0 {
+        incoming(h,peer,data,final);
+        integer(0)
+    } else { if transport != 0 {
+        let request = object();
+        put(request,"bytes",nw_copy(data));
+        put_bool(request,"isComplete",complete);
+        put_bool(request,"isFinal",final);
+        let error = invoke(h,"send",transport,request);
+        if error == 0 { integer(0) } else { nw_error(h,integer(54),nw_nonempty(error,text("Send failed"))) }
+    } else { integer(0) }}
+}
+fn nw_send(h:u64,c:u64,content:u64,context:u64,complete:bool,completion:u64) -> unit needs {native} {
+    if c != 0 {
+        let state = number(c,"state");
+        if state == CONN_CANCELLED || state == CONN_FAILED {
+            if truth(completion) { nw_schedule(h,completion,nw_list(cancel_error(h)),0) }
+        } else {
+            let data = nw_bytes(h,content);
+            let final = complete && nw_flag(nw_value(h,context),"isFinal");
+            append(prop(c,"sentChunks"),nw_copy(data));
+            let error = send_error(h,c,data,complete,final);
+            nw_schedule(h,completion,nw_list(error),0)
+        }
+    }
+}
+private fn pair(h:u64,c:u64,listener:u64) -> unit needs {native} {
+    let endpoint = nw_host(h,text("127.0.0.1"),prop(listener,"port"));
+    let id = nw_connection(h,endpoint,prop(listener,"parametersObj"));
+    let peer = nw_value(h,id);
+    put(c,"peer",peer);
+    put(peer,"peer",c);
+    nw_add(prop(nw_state(h),"connections"),peer);
+    nw_schedule(h,prop(listener,"newConnectionHandler"),nw_list(id),listener);
+    advance(h,c,CONN_READY)
+}
+private fn connect(h:u64,c:u64,ep:u64,params:u64) -> unit needs {native} {
+    let listener = nw_matching_listener(h,ep);
+    let transport = prop(nw_options(h),"nwTransport");
+    if listener != 0 { pair(h,c,listener) } else {
+    if truth(transport) {
+        let api = object();
+        nw_optional(api,"endpoint",ep);
+        nw_optional(api,"parameters",params);
+        put(api,"connection",c);
+        let handle = invoke(h,"connect",transport,api);
+        // The factory may synchronously re-enter the guest and cancel or
+        // tear down this connection before returning its handle.
+        if number(c,"state") == CONN_CANCELLED {
+            if truth(handle) { let ignored = invoke(h,"cancel",handle,0); }
+        } else {
+            nw_optional(c,"transport",nw_nonempty(handle,0));
+            if number(c,"state") == CONN_PREPARING && !nw_flag(handle,"manualState") { advance(h,c,CONN_READY) }
+        }
+    } else {
+        if number(nw_path(h,0),"status") != PATH_SATISFIED && !nw_local(prop(ep,"hostname")) {
+            transition(h,c,integer(CONN_WAITING),nw_error(h,integer(50),text("Network is down")))
+        } else { advance(h,c,CONN_READY) }
+    }}
+}
+fn nw_start_connection(h:u64,c:u64) -> unit needs {native} {
+    if number(c,"state") != CONN_CANCELLED {
+        nw_add(prop(nw_state(h),"connections"),c);
+        let paired = nw_flag(c,"peer");
+        let endpoint = nw_value(h,prop(c,"endpointObj"));
+        let params = nw_value(h,prop(c,"parametersObj"));
+        advance(h,c,CONN_PREPARING);
+        if number(c,"state") != CONN_CANCELLED {
+            if paired {
+                advance(h,c,CONN_READY);
+                drain(h,c)
+            } else { connect(h,c,endpoint,params) }
+        }
+    }
+}
+fn nw_cancel_connection(h:u64,c:u64) -> unit needs {native} {
+    if number(c,"state") != CONN_CANCELLED {
+        map_delete(prop(nw_state(h),"connections"),c);
+        put_number(c,"state",CONN_CANCELLED);
+        nw_cancel_transport(h,c);
+        let reads = prop(c,"pendingReceives");
+        while size(reads) != 0 {
+            received(h,prop(shift(reads),"completion"),0,true,true)
+        };
+        let peer = prop(c,"peer");
+        if peer != 0 && number(peer,"state") != CONN_CANCELLED {
+            put_null(c,"peer");
+            put_null(peer,"peer");
+            incoming(h,peer,buffer(0),true)
+        };
+        nw_schedule(h,prop(c,"stateChangedHandler"),nw_pair(integer(CONN_CANCELLED),integer(0)),0)
+    }
+}

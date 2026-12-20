@@ -33,15 +33,15 @@ Check the toolbar or `node agent/cli.mjs status` to identify the engine.
 | Runtime | Device profiles | Execution path |
 | --- | --- | --- |
 | `ios` · ARM64 · Wasm | iPhone, iPhone Duo, iPad | The [iOS runtime](docs/ios-runtime.md) runs the IPA's ARM64 instructions on Unicorn/Wasm in a worker with native ARM64 stubs, Oil modules and host adapters for selected SwiftUI, UIKit and Foundation APIs. |
-| `apk` · DEX · Oil/Wasm | Android phones, foldables, tablets | The [Oil DEX interpreter](oil/dex) runs the APK's primary `classes.dex`, including supported Java, Activity, widget, `RenderNode`/batched Canvas2D and service calls. |
+| `apk` · DEX · Oil/Wasm | Android phones, foldables, tablets | The [Oil DEX interpreter](oil/dex) links the APK’s DEX files and runs guest bytecode, including supported Java, Kotlin, Compose, Activity, widget, Canvas, database and service calls. |
 | `swift` · Swift · Wasm | iOS | [Swift source examples](docs/swift-source.md) compile to WASI with a SwiftUI adapter. |
 | `compose` · Kotlin · Wasm | Android | Selected Kotlin source compiles with Compose Multiplatform and browser adapters. |
 | `unity` · Unity · Web | iOS and Android | A published Unity web release runs in the tab. |
 | `android` · Android 15 reference | Android | An [optional dedicated emulator](docs/android-reference.md) runs an explicitly installed APK and streams its screen through ADB and scrcpy. |
 
 - **IPA** inputs are limited to 128 MiB and require a supported ARM64 device slice, `LC_MAIN` and chained fixups. Encrypted apps and missing framework imports can block execution. No Apple OS image is included.
-- **APK** inputs are limited to 512 MiB. Use a standalone build with a launcher Activity. Split installs, secondary DEX dependencies, JNI libraries and arbitrary Android frameworks are outside the browser interpreter's scope. A matching package name and APK digest can select an installed Unity or Compose web companion. The APK remains Android-only. Use `npm run android -- /path/to/Example.apk` only for the [reference setup](docs/android-reference.md).
-- **Source and web builds** are optional. Run `npm run games` with Python 3 to fetch and verify the example games. For Thumb Potato, use `python3 scripts/prepare-compose.py`, `gradle -p android wasmJsBrowserDistribution` and `python3 scripts/prepare-compose.py --publish` with a compatible JDK and Gradle. Portable manifests can restrict `platforms` to `["android"]` or `["ios"]`. The `targets` field lists build artifacts.
+- **APK** inputs are limited to 512 MiB. Use a standalone build with a launcher Activity. The browser supports up to 32 consecutive DEX files, 64 MiB each and 128 MiB total after decompression. Split installs, JNI libraries and unsupported framework calls can block execution. An exact package and APK digest match can select an installed Unity or Compose web companion. An APK stays Android-only. For a dedicated emulator, see the [reference setup](docs/android-reference.md).
+- **Source and web builds** are optional. Run `npm run games` with Python 3 to fetch and verify the nine Unity web releases. The [Compose build instructions](android/README.md) cover Thumb Potato and Couch Potato. Portable manifests can restrict `platforms` to `["android"]` or `["ios"]`. The `targets` field lists build artifacts.
 
 ## Test a device
 
@@ -63,6 +63,8 @@ Use `touch down`, `touch move` and `touch up` for a continuous finger, and `perf
 For [agent control](docs/agent-platforms.md), start `node /absolute/path/to/web-sim/agent/mcp.mjs` over stdio. CLI and MCP use a private Unix socket in this checkout. Match the server's `PORT` and restrict access to trusted clients. `open` creates a disposable Chromium profile.
 
 ## Verification
+
+Use the [iOS release guide](docs/github-ios-releases.md) to replay seven unmodified Dabble and Axolotl IPAs. The [Android release guide](docs/github-android-releases.md) covers Thumb Potato, Couch Potato, Dex and the limits of native Unity APKs. Both guides include offline runs from verified local caches. To exercise keyboard input, local catalog searches and cold restarts with your own copies of the test builds, use the [local replay runner](docs/github-android-releases.md#replay-local-apps-offline).
 
 ```sh
 npm run check

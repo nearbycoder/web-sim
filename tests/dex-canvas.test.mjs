@@ -92,6 +92,45 @@ class Transforms extends Screen {
     }
 }
 
+@SuppressWarnings("deprecation")
+class SaveSiblings extends Screen {
+    void paint(View v, Canvas c) {
+        int outer = c.save();
+        c.translate(5,7);
+        c.clipRect(0,0,8,9);
+        Matrix first = c.getMatrix();
+        c.save();
+        c.scale(2,3);
+        c.clipRect(1,1,2,2);
+        Matrix second = new Matrix();
+        c.getMatrix(second);
+        c.restoreToCount(outer);
+
+        // Both save levels now inherit a different parent transform and clip.
+        c.clipRect(2,3,79,88);
+        c.translate(12,19);
+        c.save();
+        Rect clip = c.getClipBounds();
+        if (clip.left != -10 || clip.top != -16 || clip.right != 67 || clip.bottom != 69)
+            c.drawText("stale outer clip",0,0,pen);
+        c.translate(-4,-8);
+        c.save();
+        Matrix current = c.getMatrix();
+        clip = c.getClipBounds();
+        if (clip.left != -6 || clip.top != -8 || clip.right != 71 || clip.bottom != 77)
+            c.drawText("stale inner clip",0,0,pen);
+        float[] point = {1,1};
+        current.mapPoints(point);
+        if (point[0] != 9 || point[1] != 12) c.drawText("stale transform",0,0,pen);
+        first.mapPoints(point);
+        if (point[0] != 14 || point[1] != 19) c.drawText("changed first",0,0,pen);
+        second.mapPoints(point);
+        if (point[0] != 33 || point[1] != 64) c.drawText("changed second",0,0,pen);
+        c.restoreToCount(outer);
+        c.drawText("done",0,0,pen);
+    }
+}
+
 class Clipping extends Screen {
     boolean bounds(Canvas c,int l,int t,int r,int b) {
         Rect out = new Rect();
@@ -378,6 +417,15 @@ test('Canvas state tracks the complete transform, nested save counts and catchab
     [1,0,0,1,10,20], [2,0,0,4,10,20], [0,4,-2,0,20,24],
     [2,0,0,4,14,4], [2,1,1,4,14,4], [1,0,0,1,0,0],
     [2,0,0,3,-4,-10], [1,0,0,1,0,0],
+  ])
+})
+
+test('sibling Canvas saves copy the current clip and transform without mutating retained matrices',sdkTest,t=>{
+  const commands = open(t,'SaveSiblings').draw()
+  assert.deepEqual(labels(commands),['done'])
+  assert.deepEqual(codes(commands),[0,1,4,5,1,4,5,2,2,5,4,1,4,1,2,2,12,3])
+  assert.deepEqual(geometry(commands,4,6),[
+    [1,0,0,1,5,7], [2,0,0,3,5,7], [1,0,0,1,12,19], [1,0,0,1,8,11],
   ])
 })
 

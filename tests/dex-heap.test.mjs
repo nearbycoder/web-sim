@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import test from 'node:test'
 import {compileJava,runtime,phone,sdkTest} from './dex-helpers.mjs'
 import makeDex from '../runtime/wasm/dex.mjs'
@@ -7,9 +8,12 @@ const source=`
 import android.app.Activity;
 import android.os.Bundle;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import java.util.WeakHashMap;
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 class Load extends Activity {
     Object[] pinned = new Object[5000];
@@ -31,6 +35,33 @@ class Load extends Activity {
         setContentView(button);
     }
 }
+class StringBanks extends Activity {
+    final String[][] rows=new String[12][];
+    int step;
+    int capacity() { return 6; }
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        Button b=new Button(this);
+        b.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            public void onInitializeAccessibilityNodeInfo(View host,AccessibilityNodeInfo node) {
+                super.onInitializeAccessibilityNodeInfo(host,node);
+                node.setContentDescription(step==0?"initial":rows[(step-1)%capacity()][23999]);
+            }
+        });
+        b.setAllCaps(false);
+        b.setText("start");
+        b.setOnClickListener(v -> {
+            int index=step++ % capacity();
+            String[] row=rows[index]=new String[24000];
+            String value="line "+step;
+            for (int i=0; i<row.length; i++) row[i]=new String(value);
+            String oldest=step<capacity()?rows[0][0]:rows[step%capacity()][0];
+            b.setText(oldest+" to "+row[23999]);
+        });
+        setContentView(b);
+    }
+}
+class TooManyNames extends StringBanks { int capacity() { return 12; } }
 class Tail extends Activity {
     final Object[][] pinned = new Object[7][];
     public void onCreate(Bundle state) {
@@ -41,12 +72,139 @@ class Tail extends Activity {
             protected void onAttachedToWindow() {
                 super.onAttachedToWindow();
                 for(int g=1; g<7; g++) {
-                    pinned[g]=new Object[28500];
-                    for(int i=0; i<28500; i++) pinned[g][i]=new Object();
+                    pinned[g]=new Object[25000];
+                    for(int i=0; i<25000; i++) pinned[g][i]=new Object();
                 }
             }
         });
     }
+}
+class Constrained extends Activity {
+    final Object[] pinned = new Object[16000];
+    final int[][] values = new int[4][];
+    Object saved, scratch;
+    int step;
+    void churn(int count) {
+        for (int i=0; i<count; i++) scratch = new Object();
+    }
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        Button button = new Button(this) {
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                for (int i=0; i<pinned.length; i++) pinned[i] = new Object();
+                saved = pinned[15999];
+                for (int i=0; i<values.length; i++) {
+                    values[i] = new int[24000];
+                    values[i][23999] = i;
+                }
+                // Keep the initial attachment below the object ceiling, then
+                // allow the first render to collect the transient objects.
+                churn(17000);
+            }
+        };
+        button.setAllCaps(false);
+        button.setText("start");
+        button.setOnClickListener(v -> {
+            churn(13500);
+            boolean ok = saved != null && saved == pinned[15999] && pinned[0] != saved;
+            for (int i=0; i<values.length; i++) ok &= values[i][23999]++ == i + step;
+            button.setText(ok ? "step "+(++step) : "lost");
+        });
+        setContentView(button);
+    }
+}
+class Packed extends Activity {
+    static final class Link {
+        int id;
+        Link previous;
+        Link(int id, Link previous) { this.id = id; this.previous = previous; }
+    }
+    Link head, scratch;
+    final Object[] markers = new Object[54];
+    int step;
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        Button button = new Button(this) {
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                // 54k retained guest records would not fit in the remaining
+                // workspace at 448 bytes each. Interleave array headers.
+                for (int i=0; i<54000; i++) {
+                    head = new Link(i,head);
+                    if (i%1000==0) markers[i/1000] = new Link[]{head};
+                }
+            }
+        };
+        button.setAllCaps(false);
+        button.setText("start");
+        button.setOnClickListener(v -> {
+            Link p = head;
+            boolean ok = true;
+            for (int i=53999; i>=0; i--) {
+                ok &= p.id == i;
+                if (i%1000==0) ok &= ((Link[])markers[i/1000])[0] == p;
+                p = p.previous;
+            }
+            for (int i=0; i<14000; i++) scratch = new Link(i,head);
+            ok &= scratch.previous == head && scratch.id == 13999;
+            button.setText(ok && p == null ? "step "+(++step) : "lost");
+        });
+        setContentView(button);
+    }
+}
+class Segments extends Activity {
+    final Object[] pinned = new Object[4300];
+    final byte[][] segments = new byte[160][];
+    AtomicReference<Integer> marker;
+    AtomicLong stamp;
+    byte[] response;
+    int step;
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        Button button = new Button(this) {
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                // Force compact headers and unaligned byte counts. Hold both
+                // a large response and a pool of Okio-sized segments alive.
+                for (int i=0; i<pinned.length; i++) pinned[i] = new Object();
+                marker = new AtomicReference<>(Integer.valueOf(654321));
+                stamp = new AtomicLong(0x123456789abcdef0L);
+                response = new byte[866003];
+                response[0] = -127;
+                response[866002] = -1;
+                for (int i=0; i<segments.length; i++) {
+                    byte[] block = new byte[8192];
+                    block[0] = (byte)i;
+                    block[8191] = (byte)~i;
+                    segments[i] = block;
+                }
+            }
+        };
+        button.setAllCaps(false);
+        button.setText("start");
+        button.setOnClickListener(v -> {
+            byte[] temporary = new byte[1048576];
+            boolean ok = temporary[7] == 0 && temporary[866009] == 0;
+            ok &= marker.getAndSet(Integer.valueOf(654322+step)).intValue() == 654321+step;
+            ok &= stamp.getAndIncrement() == 0x123456789abcdef0L+step;
+            System.arraycopy(response,0,temporary,7,response.length);
+            ok &= temporary[6] == 0 && temporary[7] == -127 && temporary[866009] == -1 && temporary[866010] == 0;
+            for (int i=0; i<segments.length; i++) {
+                byte[] block = segments[i];
+                ok &= block.length == 8192 && block[0] == (byte)i && block[8191] == (byte)~i;
+                ok &= block[1]++ == step;
+            }
+            button.setText(ok ? "step "+(++step) : "lost");
+        });
+        setContentView(button);
+    }
+}
+class OversizedBytes extends Activity {
+    byte[] bytes = new byte[1048577];
+}
+class OversizedInts extends Activity {
+    int[] ints = new int[32769];
 }
 class Wide extends Activity {
     final int[][] banks = new int[6][];
@@ -161,8 +319,35 @@ test('more than 120,000 values and cached instance fields survive alternating co
   for(let i=1;i<=12;i++) assert.deepEqual(click(),['same '+i])
 })
 
+test('more than 131,072 live String spans survive compaction, inspection and slot reuse',sdkTest,t=>{
+  const {draw,click,guest}=runtime(get(),'StringBanks')
+  t.after(()=>guest.close())
+  assert.deepEqual(draw(),['start'])
+  // Reuse the same detached inspector before and after the second
+  // span table starts growing down from the image boundary.
+  const labels=()=>guest.accessibility().map(node=>node.label)
+  assert.deepEqual(labels(),['initial'])
+  for(let i=1;i<=15;i++) {
+    assert.deepEqual(click(),['line '+Math.max(1,i-5)+' to line '+i])
+    if(i>=6) assert.deepEqual(labels(),['line '+i])
+  }
+})
+
+test('a full second String table stops allocations before touching the text heap',sdkTest,t=>{
+  const {draw,click,guest}=runtime(get(),'TooManyNames')
+  t.after(()=>guest.close())
+  assert.deepEqual(draw(),['start'])
+  for(let i=1;i<=10;i++) assert.deepEqual(click(),['line 1 to line '+i])
+  assert.throws(()=>click(),/DEX string heap limit exceeded/)
+})
+
 test('an allocation beyond both reserved banks is rejected before it can overwrite live objects',sdkTest,()=>{
   assert.throws(()=>runtime(get(),'Oversize'),/heap limit exceeded/)
+})
+
+test('only byte arrays admit more than 32768 elements and the cap remains one MiB',sdkTest,()=>{
+  assert.throws(()=>runtime(get(),'OversizedBytes'),/oversized DEX array \(1048577\)/)
+  assert.throws(()=>runtime(get(),'OversizedInts'),/oversized DEX array \(32769\)/)
 })
 
 test('weak map drops keys after reachability, retains null keys and honors value-to-key links',sdkTest,t=>{
@@ -183,8 +368,10 @@ test('bound accessibility delegate and pane metadata survive collection and can 
 
 test('tail slots are checked against the actual DEX size and leave the original bytes and eight-byte guard untouched',sdkTest,()=>{
   // A private test DEX with extra data exercises both sides of the gap.
-  // The 16 MiB image ends below both 12 MiB value banks in the 128 MiB workspace.
-  for(const {free,objects} of [{free:0,objects:172617},{free:16,objects:172617},{free:464,objects:172618},{free:448*9000}]){
+  // The 32 MiB prefix and guarded 16 MiB image precede two 8 MiB banks.
+  // The 64 MiB tail holds 149,796 complete 56-cell slots in addition to
+  // the 4,096 permanent ones. Each additional slot consumes 448 bytes.
+  for(const {free,objects} of [{free:0,objects:153892},{free:16,objects:153892},{free:464,objects:153893},{free:448*9000}]){
     const vm=makeDex(new Proxy({
       failure(reason,detail){throw Error(reason+' '+detail)},
       unsupported(kind){throw Error('unsupported '+kind)}
@@ -209,4 +396,61 @@ test('tail slots are checked against the actual DEX size and leave the original 
     assert.ok(guard.every(byte=>byte===0x23))
     assert.equal(vm.bytes.byteLength,128*1024*1024)
   }
+})
+
+let secondary
+for (const activity of ['Constrained','Packed','Segments']) test(`80 MiB class path preserves ${activity} objects across first attach and repeated clicks`,sdkTest,()=>{
+  const MiB = 1024*1024
+  let control,tail,reads=0
+  const vm=makeDex(new Proxy({
+    failure(reason,detail){throw Error(reason+' '+detail)},
+    unsupported(kind){throw Error('unsupported '+kind)},
+    dex_page(offset,dest,count) {
+      assert.ok(offset+count <= tail.length && count>0 && count<=4104)
+      vm.bytes.set(tail.subarray(offset,offset+count),dest)
+      reads++
+    },
+    draw_control(_id,span,x,y,w,h) {
+      const start=span>>>0, count=Math.floor(span/0x100000000)
+      const label=Buffer.from(vm.bytes.subarray(start,start+2*count)).toString('utf16le')
+      control={x:x+Math.floor(w/2),y:y+Math.floor(h/2),label}
+    },
+  },{get:(host,key)=>host[key]??(()=>0)}))
+  // Give the two D8 images inert tails. The second image, including
+  // its header and code, is wholly beyond the direct mapping. Exercise
+  // the same split and unaligned read guard as the production loader.
+  const resident=vm.plan_dex(80*MiB,2)
+  assert.equal(resident,8*MiB)
+  const first=vm.reserve_dex(64*MiB)
+  const second=vm.reserve_dex(16*MiB)
+  assert.equal(second,first+64*MiB)
+  tail=new Uint8Array(80*MiB-resident)
+  function extend(bytes,start,image,size) {
+    bytes.set(image,start)
+    const data=new DataView(bytes.buffer,bytes.byteOffset+start,image.byteLength)
+    data.setUint32(32,size,true)
+    data.setUint32(104,size-data.getUint32(108,true),true)
+  }
+  extend(vm.bytes,first,get(),64*MiB)
+  extend(tail,second-first-resident,secondary??=compileJava('class Secondary {}'),16*MiB)
+  const guard=vm.bytes.subarray(first+resident,first+resident+8)
+  tail.fill(0x23,0,8)
+  guard.set(tail.subarray(0,8))
+  const images=()=>createHash('sha256').update(vm.bytes.subarray(first,first+resident)).update(tail).digest('hex')
+  const before=images()
+  vm.link_dex('L'+activity+';')
+  vm.identify('example.probe','Load')
+  vm.configure(phone.px,phone.py,phone.dpi,0,0,0,0,false,1000)
+  vm.render()
+  assert.equal(control.label,'start')
+  for (let i=1; i<=6; i++) {
+    assert.equal(vm.pointer(0,control.x,control.y),true)
+    assert.equal(vm.pointer(1,control.x,control.y),true)
+    vm.render()
+    assert.equal(control.label,'step '+i)
+  }
+  assert.ok(reads>0)
+  assert.equal(images(),before)
+  assert.ok(guard.every(byte=>byte===0x23))
+  assert.equal(vm.bytes.byteLength,128*1024*1024)
 })

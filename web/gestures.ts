@@ -31,6 +31,8 @@ export class Gestures {
   private input=document.createElement('div')
   private ring=document.createElement('div')
   private finger?:Finger
+  private second?:Finger & {point:Point}
+  private secondRing?:HTMLDivElement
   private motion=makeDevice({})
   private preview=new BigInt64Array(this.motion.cells.buffer,this.motion.cells.byteOffset+8*this.motion.motion_output(),3)
   private fade=0
@@ -45,7 +47,9 @@ export class Gestures {
     root.append(pad)
     pad.onpointerdown=e=>this.pointer('down',e)
     pad.onpointermove=e=>{
-      if (!this.motion.raw.pointer_motion(BigInt(e.pointerId),BigInt(stamp(e)),+!!this.finger,+(e.pointerType==='mouse'),+!!e.buttons,+pad.hidden)) return
+      const slot=Number(this.motion.raw.pointer_motion(BigInt(e.pointerId),BigInt(stamp(e)),+!!this.finger,+(e.pointerType==='mouse'),+!!e.buttons,+pad.hidden))
+      if (!slot) return
+      if (slot===2) return this.secondTouch('move',this.position(e))
       if (this.finger) this.touch('move',this.position(e))
       else this.show(this.position(e),false)
     }
@@ -67,13 +71,24 @@ export class Gestures {
     return {x:project(e.clientX-r.left,r.width,m.px),y:project(e.clientY-r.top,r.height,m.py)}
   }
   private pointer(kind:'down'|'up'|'cancel'|'leave'|'blur'|'disable',e?:PointerEvent) {
-    const action=this.motion.pointer_event(kind,e?.pointerId??0,e?stamp(e):0,e?.button===0,e?.isPrimary!==false,!!this.finger,this.input.hidden)
+    const dual=kind==='down' && e?.pointerType==='touch' && !this.finger?.edge &&
+      !!(this.finger ?? this.second)?.session.multiTouch?.()
+    const action=this.motion.pointer_event(kind,e?.pointerId??0,e?stamp(e):0,e?.button===0,e?.isPrimary!==false,!!this.finger,this.input.hidden,dual)
     if (action==='hide') return this.hide()
-    if (action==='cancel') return this.cancel()
+    if (action==='cancel_all') return this.cancel()
+    if (action==='cancel') return this.cancelFirst()
+    if (action==='second_cancel') return this.cancelSecond()
     if (!action || !e) return
+    if (action==='second_up') return this.secondTouch('up',this.position(e))
+    if (action==='second') {
+      e.preventDefault()
+      this.input.setPointerCapture(e.pointerId)
+      this.motion.capture_second(e.pointerId,stamp(e))
+      return this.secondTouch('down',this.position(e))
+    }
     if (action==='down') {
       e.preventDefault()
-      if (this.finger) this.cancel()
+      if (this.finger || this.second && !this.motion.second_captured()) this.cancel()
       if (this.finger) return // Cancellation can synchronously start another contact.
       this.input.setPointerCapture(e.pointerId)
       this.motion.capture_pointer(e.pointerId,stamp(e))
@@ -84,6 +99,12 @@ export class Gestures {
   enable(value:boolean) { this.input.hidden=!value; if (!value) this.pointer('disable') }
   // Opaque identity for canceling only the contact a controller started.
   get contact():object|undefined { return this.finger }
+  get secondContact():object|undefined { return this.second }
+  get secondState() {
+    if (!this.second) return
+    const {x,y}=this.second.point
+    return {x:Math.round(x),y:Math.round(y),down:true}
+  }
   private point(start:boolean) { return {x:this.motion.contact_x(start)/1000,y:this.motion.contact_y(start)/1000} }
   get state() {
     if (!this.finger) return
@@ -108,12 +129,69 @@ export class Gestures {
     const id=this.motion.captured_pointer()
     if (this.input.hasPointerCapture?.(id)) this.input.releasePointerCapture(id)
   }
-  cancel() {
+  private releaseSecond() {
+    this.second=undefined
+    this.secondRing?.classList.remove('visible','pressed')
+    if (!this.motion.detach_second()) return
+    const id=this.motion.second_pointer()
+    if (this.input.hasPointerCapture?.(id)) this.input.releasePointerCapture(id)
+  }
+  cancelSecond() {
+    const second=this.second
+    this.releaseSecond()
+    second?.session.secondTouch?.('cancel',second.point)
+  }
+  cancelFirst() {
+    if (!this.second) return this.cancel()
     const f=this.finger
     this.finger=undefined
     this.release()
     this.hide()
-    if (f && !f.edge) f.session.cancel ? f.session.cancel() : f.session.touch('up',this.point(false))
+    if (f && !f.edge) f.session.cancelFirst?.()
+  }
+  cancel() {
+    const f=this.finger,second=this.second
+    this.finger=undefined
+    this.releaseSecond()
+    this.release()
+    this.hide()
+    if (second) second.session.cancel?.()
+    else if (f && !f.edge) f.session.cancel ? f.session.cancel() : f.session.touch('up',this.point(false))
+  }
+  // The extra contact stays with the game. Only the first finger can
+  // start system navigation, so using both sticks never starts a swipe.
+  secondTouch(action:'down'|'move'|'up',p:Point) {
+    const {session,display,app,active}=this.host.get()
+    const owner=this.second ?? this.finger
+    if (owner && (owner.session!==session || owner.display!==display)) return this.cancel()
+    if (action==='down') {
+      if (this.second) throw new Error('The second finger is already down.')
+      if (this.finger?.edge || !session?.multiTouch?.() || !session.secondTouch) {
+        this.releaseSecond()
+        throw new Error('A second finger requires an active touch-enabled game.')
+      }
+      this.second={session,display,point:p}
+    }
+    const f=this.second
+    if (!f) return
+    f.point=p
+    if (action==='up') this.releaseSecond()
+    else {
+      if (!this.secondRing) {
+        this.secondRing=document.createElement('div')
+        this.secondRing.id='finger-2'
+        this.input.append(this.secondRing)
+      }
+      this.secondRing.classList.add('visible','pressed')
+      this.secondRing.style.transform='translate3d('+p.x*display.width/display.px+'px,'+p.y*display.height/display.py+'px,0)'
+    }
+    try {
+      if (app && !active) this.host.input?.()
+      if (action==='up'||this.second===f) f.session.secondTouch?.(action,p)
+    } catch (error) {
+      if (this.second===f) this.cancelSecond()
+      throw error
+    }
   }
   touch:Touch=(action,p)=>{
     const {device,display:m,session,app,active,reduce}=this.host.get()

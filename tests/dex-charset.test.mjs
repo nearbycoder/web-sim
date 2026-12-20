@@ -49,6 +49,16 @@ const cases = {
     try { new String(octets(65), "x-web-sim-missing"); } catch (UnsupportedEncodingException e) { s += "/decode"; }
     try { new String(octets(65), 0, 1, ""); } catch (UnsupportedEncodingException e) { s += "/empty"; }
     return s;`,
+  NullEncodingArguments: `
+    String s = "";
+    try { "A".getBytes((String)null); } catch (NullPointerException e) { s += "/name"; }
+    try { "A".getBytes((Charset)null); } catch (NullPointerException e) { s += "/charset"; }
+    try { new String(octets(65), (String)null); } catch (NullPointerException e) { s += "/named"; }
+    try { new String(octets(65), 0, 1, (Charset)null); } catch (NullPointerException e) { s += "/slice"; }
+    try { new String((byte[])null, UTF_8); } catch (NullPointerException e) { s += "/bytes"; }
+    try { new String((char[])null); } catch (NullPointerException e) { s += "/chars"; }
+    try { new String((String)null); } catch (NullPointerException e) { s += "/copy"; }
+    return s;`,
   EmptyAndCopy: String.raw`
     String empty = new String();
     String source = "A\0🪐\ud800";

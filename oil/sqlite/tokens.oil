@@ -1,0 +1,245 @@
+// Scan a single statement, preserving source offsets for sqlite3_prepare_v2.
+// Only primitive string/byte operations run while the cursor is live. Nested
+// prepares can start once the token list has been handed to the parser.
+const TOKEN_POS:u64 = 11;
+const SEGMENT:u64 = 12;
+const MAX_PARAMETER:u64 = 32766;
+
+extern fn number_value(ref:u64) -> u64 needs {native};
+extern fn byte_buffer(length:u64) -> u64 needs {native};
+extern fn set_element(ref:u64, index:u64, value:u64) -> unit needs {native};
+
+private fn advance(n:u64) -> unit needs {native} { save(TOKEN_POS, sat_add(cell(TOKEN_POS), n)) }
+private fn current_char(sql:u64) -> u64 needs {native} { code_point(sql, cell(TOKEN_POS)) }
+private fn lookahead(sql:u64) -> u64 needs {native} { code_point(sql, sat_add(cell(TOKEN_POS), 1)) }
+
+private fn whitespace(c:u64) -> bool { c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 65279 }
+fn digit(c:u64) -> bool { c >= 48 && c <= 57 }
+private fn letter(c:u64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+}
+private fn identifier_char(c:u64) -> bool { letter(c) || digit(c) || c == 36 }
+fn hex_digit(c:u64) -> u64 {
+    let lower_char = ascii_fold(c);
+    if digit(c) { sat_sub(c, 48) } else {
+    if lower_char >= 97 && lower_char <= 102 { sat_sub(lower_char, 87) } else { 16 }}
+}
+
+private fn token(kind:bytes, value:u64) -> u64 needs {native} {
+    let result = object();
+    put(result, "type", text(kind));
+    put(result, "value", value);
+    result
+}
+
+private fn quoted_token(sql:u64, quote:u64) -> u64 needs {native} {
+    let start = cell(TOKEN_POS);
+    let close_char = if quote == 91 { 93 } else { quote };
+    let parts = array();
+    advance(1);
+    save(SEGMENT, cell(TOKEN_POS));
+    while true {
+        let c = current_char(sql);
+        if c == 0 { sql_error("unterminated SQL quote", 0); break };
+        if c == close_char {
+            let doubled = quote != 91 && lookahead(sql) == close_char;
+            if doubled { advance(1) };
+            append(parts, slice(sql, cell(SEGMENT), cell(TOKEN_POS)));
+            advance(1);
+            if !doubled { break };
+            save(SEGMENT, cell(TOKEN_POS))
+        } else { advance(1) }
+    };
+    let value = join(parts, "");
+    if quote == 39 { token("STRING", value) } else {
+        let result = token("IDENT", value);
+        put(result, "quoted", slice(sql, start, sat_add(start, 1)));
+        result
+    }
+}
+
+private fn blob_token(sql:u64) -> u64 needs {native} {
+    advance(2);
+    let start = cell(TOKEN_POS);
+    while hex_digit(current_char(sql)) < 16 { advance(1) };
+    let digits = sat_sub(cell(TOKEN_POS), start);
+    if current_char(sql) != 39 || digits % 2 != 0 { sql_error("malformed hex blob literal", 0) };
+    let bytes = byte_buffer(digits / 2);
+    for i in range(digits / 2) {
+        let offset = sat_add(start, i * 2);
+        let hi = hex_digit(code_point(sql, offset));
+        let lo = hex_digit(code_point(sql, sat_add(offset, 1)));
+        set_element(bytes, i, sat_add((hi & 15) * 16, lo))
+    };
+    advance(1);
+    token("BLOB", bytes)
+}
+
+private fn hex_token(sql:u64) -> u64 needs {native} {
+    let start = cell(TOKEN_POS);
+    advance(2);
+    if hex_digit(current_char(sql)) == 16 { sql_error("malformed hexadecimal integer", 0) };
+    while current_char(sql) == 48 { advance(1) };
+    let first = cell(TOKEN_POS);
+    while hex_digit(current_char(sql)) < 16 { advance(1) };
+    if sat_sub(cell(TOKEN_POS), first) > 16 { sql_error("hex literal too big", 0) };
+    token("INT", signed_integer(integer_bits(bigint_value(slice(sql, start, cell(TOKEN_POS))))))
+}
+
+private fn decimal_token(sql:u64) -> u64 needs {native} {
+    let start = cell(TOKEN_POS);
+    while current_char(sql) == 48 { advance(1) };
+    let first = cell(TOKEN_POS);
+    while digit(current_char(sql)) { advance(1) };
+    let point = current_char(sql) == 46;
+    if point {
+        advance(1);
+        while digit(current_char(sql)) { advance(1) }
+    };
+    let exponent = ascii_fold(current_char(sql)) == 101;
+    if exponent {
+        advance(1);
+        if current_char(sql) == 43 || current_char(sql) == 45 { advance(1) };
+        if !digit(current_char(sql)) { sql_error("malformed numeric literal", 0) };
+        while digit(current_char(sql)) { advance(1) }
+    };
+    if identifier_char(current_char(sql)) { sql_error("malformed numeric literal", 0) };
+    let raw = slice(sql, start, cell(TOKEN_POS));
+    if point || exponent || sat_sub(cell(TOKEN_POS), first) > 19 { token("FLOAT", number_value(raw)) } else {
+        let n = bigint_value(raw);
+        if fits_int64(n) { token("INT", n) } else {
+            let result = token("FLOAT", number_value(raw));
+            let negative = negate(n);
+            if fits_int64(negative) { put(result, "negative", negative) };
+            result
+        }
+    }
+}
+
+private fn parameter_token(sql:u64, prefix:u64) -> u64 needs {native} {
+    let start = cell(TOKEN_POS);
+    advance(1);
+    let result = token("PARAM", 0);
+    if prefix == 63 {
+        let first = cell(TOKEN_POS);
+        while digit(current_char(sql)) { advance(1) };
+        if cell(TOKEN_POS) != first {
+            let index = fold i in range(sat_sub(cell(TOKEN_POS), first)) with n = 0 {
+                if n > MAX_PARAMETER { n } else { sat_add(n * 10, sat_sub(code_point(sql, sat_add(first, i)), 48)) }
+            };
+            if index == 0 || index > MAX_PARAMETER { sql_error("variable number must be between ?1 and ?32766", 0) };
+            put_number(result, "index", index);
+            put(result, "name", slice(sql, start, cell(TOKEN_POS)))
+        }
+    } else {
+        if !identifier_char(current_char(sql)) { sql_error("invalid named parameter", 0) };
+        while true {
+            if identifier_char(current_char(sql)) { advance(1) } else {
+            if current_char(sql) == 58 && lookahead(sql) == 58 { advance(2) } else { break }}
+        };
+        if current_char(sql) == 40 {
+            advance(1);
+            while current_char(sql) != 0 && !whitespace(current_char(sql)) && current_char(sql) != 41 { advance(1) };
+            if current_char(sql) != 41 { sql_error("invalid named parameter", 0) };
+            advance(1)
+        };
+        put(result, "name", slice(sql, start, cell(TOKEN_POS)))
+    };
+    result
+}
+
+private fn operator_pair(c:u64, next:u64) -> bool {
+    (next == 61 && (c == 33 || c == 60 || c == 62 || c == 61)) ||
+    (c == 60 && next == 62) || (c == next && (c == 124 || c == 60 || c == 62))
+}
+
+private fn punctuation(sql:u64, c:u64) -> u64 needs {native} {
+    let start = cell(TOKEN_POS);
+    if operator_pair(c, lookahead(sql)) {
+        advance(2);
+        token("OP", slice(sql, start, cell(TOKEN_POS)))
+    } else {
+        advance(1);
+        let value = slice(sql, start, cell(TOKEN_POS));
+        if c == 59 || c == 40 || c == 41 || c == 44 || c == 46 {
+            let result = object();
+            put(result, "type", value);
+            put(result, "value", value);
+            result
+        } else {
+            if !includes(text("+-*/%=<>&|~"), value) { sql_error("unrecognized token: ", value) };
+            token("OP", value)
+        }
+    }
+}
+
+private fn scan_token(sql:u64, c:u64) -> u64 needs {native} {
+    let start = cell(TOKEN_POS);
+    if c == 39 || c == 34 || c == 91 || c == 96 { quoted_token(sql, c) } else {
+    if c == 63 || c == 58 || c == 64 || c == 36 { parameter_token(sql, c) } else {
+    if c == 48 && ascii_fold(lookahead(sql)) == 120 { hex_token(sql) } else {
+    if digit(c) || (c == 46 && digit(lookahead(sql))) { decimal_token(sql) } else {
+    if ascii_fold(c) == 120 && lookahead(sql) == 39 { blob_token(sql) } else {
+    if letter(c) {
+        advance(1);
+        while identifier_char(current_char(sql)) { advance(1) };
+        let word = slice(sql, start, cell(TOKEN_POS));
+        let result = token("WORD", word);
+        put(result, "upper", upper(word));
+        result
+    } else { punctuation(sql, c) }}}}}}
+}
+
+export fn statement_tokens(sql:u64, offset:u64) -> u64 needs {native} {
+    let result = array();
+    let saved = mark();
+    save(TOKEN_POS, offset);
+    while cell(TOKEN_POS) < size(sql) {
+        reset(saved);
+        let start = cell(TOKEN_POS);
+        let c = current_char(sql);
+        if c == 0 { break };
+        if whitespace(c) || (c == 59 && size(result) == 0) { advance(1); continue };
+        if c == 45 && lookahead(sql) == 45 {
+            advance(2);
+            while current_char(sql) != 0 && current_char(sql) != 10 { advance(1) };
+            continue
+        };
+        if c == 47 && lookahead(sql) == 42 {
+            advance(2);
+            while current_char(sql) != 0 {
+                if current_char(sql) == 42 && lookahead(sql) == 47 { advance(2); break };
+                advance(1)
+            };
+            continue
+        };
+        let next = scan_token(sql, c);
+        put_number(next, "start", start);
+        put_number(next, "end", cell(TOKEN_POS));
+        append(result, next);
+        if c == 59 { break }
+    };
+    result
+}
+
+// ?NNN reserves that slot, anonymous and new named parameters take the next
+// slot above the highest seen, and repeated names reuse their first slot.
+export fn register_parameter(parser:u64, parameter:u64) -> u64 needs {native} {
+    let names = prop(parser, "namedParams");
+    let slots = prop(parser, "paramNames");
+    let name = prop(parameter, "name");
+    let previous = map_get(names, name);
+    if previous != 0 { previous } else {
+        let explicit = number(parameter, "index");
+        let maximum = number(parser, "maxParam");
+        let index = if explicit != 0 { explicit } else { sat_add(maximum, 1) };
+        if index > MAX_PARAMETER { sql_error("too many SQL variables", 0) };
+        if index > maximum { put_number(parser, "maxParam", index) };
+        let slot = integer(index);
+        if name != 0 && !map_has(slots, slot) {
+            map_set(names, name, slot);
+            map_set(slots, slot, name)
+        };
+        slot
+    }
+}

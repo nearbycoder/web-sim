@@ -1,0 +1,181 @@
+// Stores are guest-owned. In-memory configurations bypass the named store
+// map entirely, including when a persistent store has the same name.
+extern fn plus_one(value:u64) -> u64 needs {native};
+extern fn at_least(a:u64, b:u64) -> bool needs {native};
+
+fn make_store(name:u64, memory:bool, loaded:bool) -> u64 needs {native} {
+    let store = object();
+    put(store,"name",name);
+    put_bool(store,"inMemoryOnly",memory);
+    put_number(store,"nextId",1);
+    put(store,"entities",new_map());
+    put_bool(store,"loaded",loaded);
+    store
+}
+private fn new_root(g:u64) -> u64 needs {native} {
+    let root = object();
+    put(root,"containers",new_map());
+    put(g,"_swiftDataStore",root);
+    root
+}
+private fn store_registry(g:u64) -> u64 needs {native} {
+    let prev = prop(g,"_swiftDataStore");
+    let root = if truth(prev) { prev } else { new_root(g) };
+    prop(root,"containers")
+}
+private fn open_store(stores:u64, key:u64) -> u64 needs {native} {
+    let found = map_get(stores,key);
+    if found != 0 { found } else {
+        let store = make_store(key,false,false);
+        map_set(stores,key,store);
+        store
+    }
+}
+fn named_store(g:u64, name:u64) -> u64 needs {native} {
+    open_store(store_registry(g),stringify(fallback(name,text("default"))))
+}
+fn defer_store(g:u64, coordinator:u64, name:u64) -> unit needs {native} {
+    put(coordinator,"pending",store_registry(g));
+    put(coordinator,"storeName",name)
+}
+fn ensure_table(store:u64, entity:u64) -> u64 needs {native} {
+    let tables = prop(store,"entities");
+    let name = stringify(fallback(entity,text("Entity")));
+    let found = map_get(tables,name);
+    if found != 0 { found } else {
+        let table = new_map();
+        map_set(tables,name,table);
+        table
+    }
+}
+fn context_store(ctx:u64) -> u64 needs {native} {
+    let coordinator = prop(ctx,"coordinator");
+    if coordinator == 0 { prop(ctx,"store") } else {
+        let current = prop(coordinator,"store");
+        if current != 0 { current } else {
+            let pending = prop(coordinator,"pending");
+            if pending == 0 { prop(ctx,"store") } else {
+                let store = open_store(pending,prop(coordinator,"storeName"));
+                put(coordinator,"store",store);
+                put(coordinator,"pending",0);
+                put(ctx,"store",store);
+                store
+            }
+        }
+    }
+}
+fn stored_record(ctx:u64, entity:u64, id:u64) -> u64 needs {native} {
+    let tables = prop(context_store(ctx),"entities");
+    let table = if is_nil(tables) { 0 } else { map_get(tables,entity) };
+    if table == 0 { 0 } else { map_get(table,id) }
+}
+fn row(id:u64, entity:u64, fields:u64) -> u64 needs {native} {
+    let rec = object();
+    put(rec,"id",id);
+    put(rec,"entity",entity);
+    put(rec,"fields",fields);
+    rec
+}
+
+private fn snapshot_table(table:u64) -> u64 needs {native} {
+    let records = array();
+    let rows = map_values(table);
+    let saved = mark();
+    for i in range(size(rows)) {
+        reset(saved);
+        // All rows carry their table's name and ID. Only the fields need
+        // recursive conversion when publishing the detached wire value.
+        let rec = copy(item(rows,i));
+        put(rec,"fields",stored_fields(prop(rec,"fields"),ENCODE));
+        append(records,rec)
+    };
+    reset(saved);
+    records
+}
+private fn snapshot_store(store:u64, name:u64) -> u64 needs {native} {
+    let result = object();
+    let entities = object();
+    let tables = prop(store,"entities");
+    let names = map_keys(tables);
+    let saved = mark();
+    for i in range(size(names)) {
+        reset(saved);
+        let entity = item(names,i);
+        set_key(entities,entity,snapshot_table(map_get(tables,entity)))
+    };
+    reset(saved);
+    put(result,"name",name);
+    put(result,"nextId",prop(store,"nextId"));
+    put(result,"entities",entities);
+    result
+}
+export fn snapshot(g:u64) -> u64 needs {native} {
+    let result = object();
+    let containers = object();
+    put_number(result,"version",1);
+    put(result,"containers",containers);
+    let stores = prop(prop(g,"_swiftDataStore"),"containers");
+    if truth(stores) {
+        let names = map_keys(stores);
+        let saved = mark();
+        for i in range(size(names)) {
+            reset(saved);
+            let name = item(names,i);
+            let store = map_get(stores,name);
+            if !flag(store,"inMemoryOnly") { set_key(containers,name,snapshot_store(store,name)) }
+        }
+    };
+    result
+}
+
+private fn restore_table(store:u64, name:u64, list:u64) -> u64 needs {native} {
+    let table = new_map();
+    if is_array(list) {
+        let saved = mark();
+        for i in range(size(list)) {
+            reset(saved);
+            let rec = item(list,i);
+            if !is_object(rec) { continue };
+            let id = prop(rec,"id");
+            if is_number(id) && at_least(id,prop(store,"nextId")) { put(store,"nextId",plus_one(id)) };
+            let fields = stored_fields(prop(rec,"fields"),DECODE);
+            map_set(table,id,row(id,name,if truth(fields) { fields } else { dictionary() }))
+        };
+        reset(saved)
+    };
+    table
+}
+private fn restore_store(name:u64, data:u64) -> u64 needs {native} {
+    let store = make_store(name,false,true);
+    put(store,"nextId",fallback(numeric(prop(data,"nextId")),integer(1)));
+    let raw = prop(data,"entities");
+    if is_object(raw) {
+        let tables = prop(store,"entities");
+        let names = keys(raw);
+        let saved = mark();
+        for i in range(size(names)) {
+            reset(saved);
+            let entity = item(names,i);
+            if safe_key(entity) {
+                map_set(tables,entity,restore_table(store,entity,by_key(raw,entity)))
+            }
+        };
+        reset(saved)
+    };
+    store
+}
+export fn restore(g:u64, data:u64) -> unit needs {native} {
+    let stores = prop(new_root(g),"containers");
+    if is_object(data) && is_object(prop(data,"containers")) {
+        let containers = prop(data,"containers");
+        let names = keys(containers);
+        let saved = mark();
+        for i in range(size(names)) {
+            reset(saved);
+            let name = item(names,i);
+            if !safe_key(name) { continue };
+            let raw = by_key(containers,name);
+            if is_object(raw) { map_set(stores,name,restore_store(name,raw)) }
+        }
+    }
+}

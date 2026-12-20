@@ -3,11 +3,30 @@
 import makeDex from '../wasm/dex.mjs'
 import makeDexHost from '../wasm/dexhost.mjs'
 import { androidHttps } from './https.mjs'
+import { androidKeys } from './keys.mjs'
+import { androidKeyStore } from './keystore.mjs'
+import { androidSQLite } from './sqlite.mjs'
 import { GuestCookies } from '../guest-cookies.mjs'
 import { decodeImage, imageFromData, valid } from '../bitmap.mjs'
+import { assetRules, imageInput, pixelBuffer } from '../assets.mjs'
 
 const dexHost = makeDexHost()
 const utf16 = new TextDecoder('utf-16le')
+
+// Keep only immutable file spans and a copy of the small Oil header alive
+// across a deferred save, even if the task closes before encryption starts.
+function fileSnapshot(metadata, files, payload) {
+  return () => {
+    const bytes = new Uint8Array(metadata.length + payload)
+    bytes.set(metadata)
+    let offset = metadata.length
+    for (const file of files) {
+      bytes.set(file, offset)
+      offset += file.length
+    }
+    return bytes
+  }
+}
 
 // Unicode general categories in java.lang.Character order. Unicode's
 // binary case properties also cover characters outside Lu and Ll.
@@ -73,8 +92,8 @@ function doubles() {
 }
 
 /**
- * @param {Uint8Array} dex
- * @param {{android?:{activity:string,application?:string,target?:number,applicationFlags?:number,widgetProviders?:string[],permissions?:string[],internet?:boolean,networkSecurityConfig?:boolean},revision?:string,bundle:string,title:string,version?:string,build?:string}} app
+ * @param {Uint8Array|Uint8Array[]} dex
+ * @param {{android?:{activity:string,application?:string,target?:number,applicationFlags?:number,processLifecycle?:boolean,widgetProviders?:string[],services?:{name:string,types:number}[],servicePermissions?:string[],permissions?:string[],internet?:boolean,networkSecurityConfig?:boolean},revision?:string,bundle:string,title:string,version?:string,build?:string}} app
  * @param {{
  *   measure:(value:string,size:number,bold:boolean,face?:number)=>number,
  *   fontMetric?:(size:number,bold:boolean,slot:number,face?:number)=>number,
@@ -88,22 +107,24 @@ function doubles() {
  *   control:(id:number,label:string,x:number,y:number,w:number,h:number,disabled:boolean)=>void,
  * }} canvas
  * @param {{get:(id:number)=>string|undefined}} [strings]
- * @param {{profile:string,update:(action:()=>void)=>void,log?:(kind:string,value:unknown)=>void,store?:object,fetcher?:typeof fetch,issuers?:Uint8Array[]}} [network]
- * @param {{snapshot?:Uint8Array,save:(bytes:Uint8Array)=>void,invalid:()=>void}} [preferences]
+ * @param {{profile:string,update:(action:()=>void)=>void,log?:(kind:string,value:unknown)=>void,store?:object,fetcher?:typeof fetch,issuers?:Uint8Array[],verifiedBaseConfig?:boolean,localHttp?:number}} [network]
+ * @param {{snapshot?:Uint8Array,save:(bytes:Uint8Array)=>void,saveDeferred?:(assemble:()=>Uint8Array)=>void,invalid:()=>void,
+ *   keystore?:{snapshot?:Uint8Array,save:(bytes:Uint8Array)=>void,invalid:()=>void}}} [preferences]
  * @param {{
  *   resourceNames?:ReadonlyMap<number,readonly [string,string]>,
  *   resourceXML?:(id:number)=>object|undefined,
  *   selectResources?:(dpi:number,dark:boolean)=>boolean,
  *   resourceFont?:(id:number,index:number)=>{bytes:Uint8Array,weight:number,slant:number}|undefined,
  *   resourceFile?:(id:number)=>Uint8Array|undefined,
- *   resourceValues?:ReadonlyMap<number,{type:number,data:number,string?:string,density?:number}>,
+ *   classResource?:(path:string)=>Uint8Array|undefined,
+ *   resourceValues?:ReadonlyMap<number,{type:number,data:number,string?:string,density?:number,window?:ReadonlyMap<number,number>}>,
  *   refreshRate?:()=>number,
  *   feedback?:(haptic:boolean,effect:number)=>boolean,
  *   permissions?:Record<string,string>,
  *   request?:(name:string,reply:(granted:boolean)=>void)=>void,
  *   post?:(title:string,body:string,data:Record<string,unknown>)=>boolean|void,
  *   cancelNotification?:(id?:number,tag?:string)=>void,
- *   isActive?:()=>boolean, update?:(action:()=>unknown)=>void,
+ *   isActive?:()=>boolean, update?:(action:()=>unknown)=>void, cooperativeIO?:boolean,
  * }} [services]
  */
 export function openDex(dex, app, canvas, strings, network, preferences, services) {
@@ -111,9 +132,11 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   if (!activity || !dexHost.valid_class_len(activity.length, true)) throw new Error('Missing or invalid Android launcher activity.')
   const application = app.android?.application
   if (application && !dexHost.valid_class_len(application.length, false)) throw new Error('Invalid Android application class.')
-  const readUtf16 = (offset, count, vm = oil) => {
+  const readUtf16 = (offset, count, vm = oil, exact = false) => {
     if (!count) return ''
-    if (count <= 32) {
+    // Editor offsets count every Java char, including a leading BOM and
+    // unpaired surrogates that TextDecoder would strip or replace.
+    if (count <= 32 || exact) {
       const b = vm.bytes
       let value = ''
       for (let i = 0; i < count; i++) value += String.fromCharCode(b[offset + i * 2] | (b[offset + i * 2 + 1] << 8))
@@ -121,26 +144,28 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     }
     return utf16.decode(vm.bytes.subarray(offset, offset + count * 2))
   }
-  const string = (span,vm=oil) => {
+  const string = (span,vm=oil,exact=false) => {
     if (!span) return ''
-    return readUtf16(span >>> 0, Math.floor(span / 0x100000000), vm)
+    return readUtf16(span >>> 0, Math.floor(span / 0x100000000), vm, exact)
   }
   const symbol = span => string(span).slice(0, 128).replace(/[\x00-\x1f\x7f]/g, '')
   const displayText = (span, caps) => caps ? string(span).toUpperCase() : string(span)
-  let closed=false, paused=false, deferred
+  let closed=false, paused=false
+  const deferred=[]
   const active = () => !closed && !paused && !oil.finished() && (services?.isActive?.() ?? true)
-  // Oil serializes Android requests. A single pending continuation can
-  // therefore wait for resume without invoking a paused or replaced task.
+  // Permission replies and independent guest workers can finish while
+  // paused. Resume them in order and discard them on task replacement.
   function dispatch(action) {
     queueMicrotask(()=>{
       if (closed || oil.finished()) return
-      if (!active()) { deferred=action; return }
+      if (!active()) { deferred.push(action); return }
       if (services?.update) services.update(action)
       else action()
     })
   }
   const random = new Uint32Array(1)
   const segmenters = []
+  const collators = []
   const words = new Uint32Array(1), scalar = new Float32Array(words.buffer)
   // Paired native command words are valid for the duration of one draw.
   // Cache the views instead of allocating arrays for each primitive.
@@ -149,14 +174,41 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   // A browser owns each Canvas2D backing store. A host without Canvas
   // can still exercise the pixel APIs against an isolated RGBA buffer.
   const rasterIds = new Set(), cpuPixels = new Map()
+  // Byte storage only. Oil owns the two volumes' names, handles, quotas
+  // and inode lifetimes. The keys include the VM's object generation.
+  const cache = new Map()
+  let cacheBytes = 0
+  /** @type {Uint8Array|undefined} */
+  let restoring
+  /** @type {Uint8Array[]} */
+  let files = []
+  let staged = 0
+  function clearCache() {
+    cache.clear()
+    cacheBytes = 0
+    files = []
+    staged = 0
+  }
   // WebKit has a separate, task-local store. Never consult the browser's
   // own cookies or the app's native HTTPS session.
   let webKitCookies
   // These read-only host operations may also serve a detached inspection.
   // Resolve every pointer against the VM that supplied it.
+  // Only class paths too large to reside in the Wasm image have a
+  // backing buffer. The two VMs share immutable bytes, never cache tags.
+  let dexTail
   function readServices(instance) {
     const decode = span => string(span,instance())
     return {
+      cache_read(id, at, dest, count) {
+        const data = cache.get(id)
+        if (!data || at + count > data.length) throw new Error('Invalid Android file read.')
+        instance().bytes.set(data.subarray(at, at + count), dest)
+      },
+      dex_page(offset,dest,n) {
+        if (!dexTail || offset+n > dexTail.length) throw new Error('Truncated DEX page.')
+        instance().bytes.set(dexTail.subarray(offset,offset+n),dest)
+      },
       refresh_rate: () => services?.refreshRate?.() ?? 0,
       monotonic_ms: () => Math.floor(performance.now()),
       wall_time_ms: () => Date.now(),
@@ -197,7 +249,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
           if (typeof value.string !== 'string' || !dexHost.valid_resource_text(value.string.length)) throw new Error('Invalid Android resource text.')
           return instance().import_text(value.string)
         }
-        const n = index === 0 ? value.type : index === 1 ? value.data : value.density ?? 0
+        const n = index >= 4 ? value.window?.get(index) ?? 0
+          : index === 0 ? value.type : index === 1 ? value.data : value.density ?? 0
         if (!Number.isInteger(n) || n < 0 || !dexHost.valid_resource_value(index, n)) throw new Error('Invalid Android resource value.')
         return n
       },
@@ -220,6 +273,13 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         flags.fill(0)
         const iterator = segmenters[mode] ??= new Intl.Segmenter('en-US',{granularity:['grapheme','word','sentence'][mode]})
         for (const part of iterator.segment(value)) flags[part.index + part.segment.length - 1] = 1
+      },
+      unicode_compare(left,right,strength) {
+        const sensitivity = ['base','accent','variant'][strength]
+        if (!sensitivity) throw new Error('Unsupported Android collation strength.')
+        const collator = collators[strength] ??= new Intl.Collator('en-US',{sensitivity})
+        const vm = instance()
+        return Math.sign(collator.compare(string(left,vm,true),string(right,vm,true))) >>> 0
       },
       unicode_property: unicodeProperty,
       unicode_transform(span, mode) {
@@ -249,8 +309,28 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       },
     }
   }
+  const sqlite = androidSQLite(()=>oil)
   const oil = makeDex({
+    ...sqlite.imports,
     ...readServices(()=>oil),
+    cache_resize(id, capacity) {
+      const old = cache.get(id)
+      const total = cacheBytes - (old?.length ?? 0) + capacity
+      // Geometric growth retains less than twice the logical byte quota.
+      if (capacity > oil.cache_limit() || total > 2 * (oil.cache_limit() + oil.durable_limit())) return false
+      if (capacity) {
+        const data = new Uint8Array(capacity)
+        if (old) data.set(old.subarray(0, capacity))
+        cache.set(id, data)
+      } else cache.delete(id)
+      cacheBytes = total
+      return true
+    },
+    cache_write(id, at, src, count) {
+      const data = cache.get(id)
+      if (!data || at + count > data.length || src + count > oil.bytes.length) throw new Error('Invalid Android file write.')
+      data.set(oil.bytes.subarray(src, src + count), at)
+    },
     accessibility_node() {},
     webkit_cookie(op,urlSpan,lineSpan) {
       const jar=webKitCookies??=new GuestCookies()
@@ -300,6 +380,52 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       canvas.font?.(slot,bytes,weight,slant)
       return packed
     },
+    class_resource(name) {
+      const data = services?.classResource?.(string(name))
+      if (!(data instanceof Uint8Array)) return 0
+      const ref = oil.class_stream(data.byteLength)
+      if (ref && data.byteLength) oil.bytes.set(data, oil.class_stream_start(ref))
+      return ref
+    },
+    // ImageDecoder passes only a bounded span of private VM bytes. Probe
+    // dimensions first, then decode into an already budgeted raster after
+    // the guest's onHeaderDecoded callback has selected its output size.
+    decode_raster(offset,size,id,w,h) {
+      const bytes = oil.bytes.subarray(offset,offset+size)
+      if (bytes.length !== size || !size || size > 1048576) return 0
+      const kind = imageInput(bytes,assetRules.image_decoder_kind)
+      const sampled = kind === 'sampled-jpeg'
+      if (!sampled && kind !== 'jpeg' && kind !== 'png') return 0
+      const width = assetRules.width(), height = assetRules.height()
+      const limit = sampled ? assetRules.jpeg_source_limit() : assetRules.max_pixels()
+      const header = dexHost.pack_bitmap_resource(width,height,limit,kind === 'png',bytes[25])
+      if (!id || !header) return header
+      if (!rasterIds.has(id) || !w || !h || w*h > assetRules.max_pixels()) return 0
+      let decoded
+      if (sampled) {
+        try {
+          imageInput(bytes,assetRules.decode_sampled_jpeg,w,h)
+          decoded = pixelBuffer()
+        } catch { return 0 }
+      } else decoded = decodeImage({[kind]:bytes,width,height})
+      if (!decoded || decoded.data.length !== (sampled ? w*h : width*height)*4) return 0
+      let rgba = decoded.data
+      if (!sampled && (w !== width || h !== height)) {
+        const pixels = new Uint8Array(w*h*4)
+        for (let y=0; y<h; y++) {
+          const row = Math.floor((y+0.5)*height/h)*width
+          for (let x=0; x<w; x++) {
+            const src = (row+Math.floor((x+0.5)*width/w))*4, dst = (y*w+x)*4
+            pixels[dst] = rgba[src]; pixels[dst+1] = rgba[src+1]
+            pixels[dst+2] = rgba[src+2]; pixels[dst+3] = rgba[src+3]
+          }
+        }
+        rgba = pixels
+      }
+      if (canvas.raster) canvas.raster(5,id,0,0,w,h,rgba)
+      else cpuPixels.get(id).data.set(rgba)
+      return header
+    },
     bitmap_resource(id, remaining, slot) {
       const bytes = services?.resourceFile?.(id)
       if (!bytes) return 0
@@ -316,19 +442,52 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         return packed
       } catch { return 0 }
     },
-    save_preferences(size) {
+    restore_file(id, at, size) {
+      const data = cache.get(id)
+      if (!restoring || at + size > restoring.length || !data || size !== data.length)
+        throw new Error('Invalid Android file payload.')
+      data.set(restoring.subarray(at, at + size))
+    },
+    save_file(id, at, size) {
+      if (!at) { files = []; staged = 0 }
+      const data = cache.get(id)
+      if (!data || !size || size > data.length || at !== staged || at + size > oil.durable_limit())
+        throw new Error('Invalid Android file snapshot.')
+      files.push(data.subarray(0, size))
+      staged += size
+      return !!preferences?.saveDeferred
+    },
+    save_preferences(size, payload) {
       if (!preferences) return false
       const start = oil.preference_start()
-      const bytes = oil.bytes.subarray(start, start + (size || oil.preference_limit()))
+      const limit = oil.preference_limit()
+      const bytes = oil.bytes.subarray(start, start + Math.min(size || limit, limit))
       try {
-        if (!size) { preferences.invalid(); return false }
-        preferences.save(bytes)
+        // The Oil encoder reports an over-quota edit with a zero length.
+        // Keep the last accepted snapshot and any pending write intact.
+        if (!size) return false
+        if (size > limit || payload && payload !== staged) { preferences.invalid(); return false }
+        if (payload) {
+          const assemble = fileSnapshot(bytes.slice(), files, payload)
+          if (preferences.saveDeferred) preferences.saveDeferred(assemble)
+          else preferences.save(assemble())
+        } else preferences.save(bytes)
         return true
-      } finally { bytes.fill(0) }
+      } finally {
+        files = []
+        staged = 0
+        bytes.fill(0)
+      }
     },
     issuer_bytes:(i,t)=>oil.import_der(t,network?.issuers?.[i]),
     https_url: (spec, base) => https.url(spec, base),
     request_https: (...args) => https.request(...args),
+    keystore_entry: (alias,operation) => keystore.entry(string(alias,oil,true),operation),
+    keystore_init: (id,mode,iv) => keystore.init(id,mode,iv),
+    keystore_gcm: (...args) => keystore.finish(...args),
+    request_key: (...args) => keys.request(...args),
+    request_digest: (...args) => keys.requestDigest(...args),
+    request_certificate: (...args) => keys.requestCertificate(...args),
     cancel_https: id => https.cancel(id),
     prompt_permission(ticket,name) {
       // Never re-enter an executing Activity, even for immediate decisions.
@@ -424,16 +583,43 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       canvas.control(id, string(label), x, y, width, height, disabled)
     },
   })
-  const imageSize=dex.byteLength
-  if (imageSize > oil.image_limit()) throw new Error('classes.dex exceeds the 16 MiB browser runtime limit.')
-  oil.bytes.set(dex, oil.image_start())
-  oil.read_dex(imageSize, 'L' + activity.replaceAll('.', '/') + ';')
+  const launcher = 'L' + activity.replaceAll('.', '/') + ';'
+  if (Array.isArray(dex)) {
+    let total = 0
+    for (const image of dex) {
+      if (!ArrayBuffer.isView(image) || Object.prototype.toString.call(image)!=='[object Uint8Array]') throw new Error('Invalid DEX file.')
+      total += image.byteLength
+    }
+    const resident = oil.plan_dex(total,dex.length)
+    const offsets = dex.map(image=>oil.reserve_dex(image.byteLength))
+    if (resident < total) dexTail = new Uint8Array(total-resident)
+    let copied = 0
+    for (let i=0; i<dex.length; i++) {
+      const image = dex[i]
+      const end = Math.min(copied+image.byteLength,resident)
+      if (copied < end) oil.bytes.set(image.subarray(0,end-copied),offsets[i])
+      if (copied+image.byteLength > resident) {
+        dexTail.set(image.subarray(Math.max(0,resident-copied)),Math.max(0,copied-resident))
+      }
+      copied += image.byteLength
+    }
+    // Unaligned eight-byte reads may straddle the direct/paged boundary.
+    if (dexTail) oil.bytes.set(dexTail.subarray(0,8),offsets[0]+resident)
+    oil.link_dex(launcher)
+  } else {
+    if (dex.byteLength > oil.image_limit()) throw new Error('classes.dex exceeds the 16 MiB single-image limit.')
+    oil.bytes.set(dex, oil.image_start())
+    oil.read_dex(dex.byteLength, launcher)
+  }
   oil.identify(app.bundle, app.title)
   oil.package_version(app.version ?? '', Number(app.build ?? 0), app.android?.target ?? 0, app.android?.applicationFlags ?? 0)
   for (const name of app.android?.widgetProviders ?? []) oil.widget_provider(name)
+  for (const {name,types} of app.android?.services ?? []) oil.declare_service(name,types)
+  for (const name of app.android?.servicePermissions ?? []) oil.service_permission(name)
   for (const name of app.android?.permissions ?? []) {
     if (typeof name === 'string' && dexHost.valid_permission_name(name.length)) oil.declare_permission(name)
   }
+  if (network?.verifiedBaseConfig === true && Number.isInteger(network.localHttp)) oil.set_local_http(network.localHttp)
   function permissions(state) {
     for (const [name,value] of Object.entries(state ?? {})) {
       if (typeof value === 'string' && dexHost.valid_permission_entry(name.length, value.length)) oil.permission_state(name,value)
@@ -448,15 +634,25 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     const start = oil.preference_start()
     const bytes = oil.bytes.subarray(start, start + oil.preference_limit())
     try {
-      if (source) bytes.set(source)
+      if (source) {
+        restoring = source
+        bytes.set(source.subarray(0, bytes.length))
+      }
       oil.restore_preferences(source?.length ?? 0)
     } catch (error) {
       if (!source) throw error
+      clearCache()
       preferences.invalid()
       return openDex(dex, app, canvas, strings, network, { ...preferences, snapshot:undefined }, services)
-    } finally { bytes.fill(0, 0, source?.length ?? 0) }
+    } finally {
+      restoring = undefined
+      bytes.fill(0, 0, source?.length ?? 0)
+    }
   }
   const https = androidHttps(oil, string, app, network)
+  if (services?.cooperativeIO) oil.cooperative_io()
+  const keys = androidKeys(oil, dispatch)
+  const keystore = androidKeyStore(oil, preferences?.keystore)
   let inspector
   /** @type {Array<{host:number,virtual:number,label:string,role:string,x:number,y:number,width:number,height:number,disabled:boolean,actions:number}>} */
   let nodes
@@ -477,23 +673,27 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     }
     // No network, permission prompts, storage writes, timers or drawing.
     const vm=makeDex(new Proxy(safe,{get:(table,key)=>Object.hasOwn(table,key) ? table[key] : denied}))
-    const start=oil.image_start()
-    vm.bytes.set(oil.bytes.subarray(start,start+imageSize),start)
+    const start=oil.index_end()
+    vm.bytes.set(oil.bytes.subarray(start,oil.image_end()),start)
     return vm
   }
   function accessibility() {
     if (!active() || !oil.accessibility_available?.()) return []
     inspector ??= isolatedInspector()
-    // Objects grow downwards, UTF-16 and value storage grow upwards.
+    // Objects and overflow string spans grow downwards, UTF-16 and
+    // value storage grow upwards.
     // Clear the previous scan's excess before overwriting the bounds in
     // the VM header. A collection can also switch the active value bank.
     const heap=inspector.bytes
     const textEnd=oil.snapshot_edge(1), start=oil.snapshot_edge(2), end=oil.snapshot_edge(3)
     const objects=oil.snapshot_edge(4), oldStart=inspector.snapshot_edge(2)
+    const spans=oil.snapshot_edge(5)
     heap.fill(0,textEnd,inspector.snapshot_edge(1))
+    heap.fill(0,inspector.snapshot_edge(5),spans)
     heap.fill(0,start===oldStart ? end : oldStart,inspector.snapshot_edge(3))
     heap.fill(0,inspector.snapshot_edge(4),objects)
     heap.set(oil.bytes.subarray(0,textEnd))
+    heap.set(oil.bytes.subarray(spans,oil.index_end()),spans)
     heap.set(oil.bytes.subarray(start,end),start)
     heap.set(oil.bytes.subarray(objects),objects)
     nodes=[]
@@ -502,11 +702,24 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       return nodes
     } finally { nodes=undefined }
   }
-  function close() {
+  function editorId(id) {
+    if (!active()) return 0
+    if (id === undefined) return oil.editor_id()
+    return Number.isSafeInteger(id) && id > 0 ? id : 0
+  }
+  function stopServices() {
     inspector=undefined
     closed=true
-    deferred=undefined
+    deferred.length=0
+    keys.close()
     https.close()
+  }
+  function close() {
+    stopServices()
+    dexTail=undefined
+    clearCache()
+    keystore.close()
+    sqlite.close()
   }
   return {
     configure(display, dark, fontScale = 1) {
@@ -518,7 +731,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         oil.panel_edges(exact?.gestureTop ?? 0, exact?.gestureSide ?? 0, exact?.gestureBottom ?? 0,
           exact?.cutoutWidth ?? 0, exact?.cutoutHeight ?? 0)
         return oil.configure(px, py, dpi, x(left), exact?.top ?? y(top), x(right), exact?.bottom ?? y(bottom),
-          dark, Math.round(fontScale * 1000))
+          dark, Math.round(fontScale * 1000), app.android?.processLifecycle === true)
       } catch (error) {
         close()
         throw error
@@ -529,8 +742,13 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     motionPending: () => !closed && oil.motion_pending(),
     touchDelay: () => closed || paused ? 0 : oil.touch_delay(),
     workerDelay: () => closed || paused ? 0 : oil.worker_delay(),
+    slicedWork: () => !closed && !paused && oil.sliced_work(),
+    responsePending: () => !closed && oil.response_pending(),
+    continueResponse: () => !closed && oil.continue_response(),
     wake: () => !closed && !paused && oil.wake(),
     wakeDelay: () => closed || paused ? 0 : oil.wake_delay(),
+    displayClock: () => closed || paused ? 0 : oil.display_clock(),
+    displayWake: pending => !closed && !paused && oil.display_wake(pending),
     frameDelay: () => closed || paused ? 0 : oil.frame_delay(),
     frame: ms => !closed && !paused && oil.frame_tick(Math.round(ms*1e6)),
     permissions,
@@ -540,6 +758,37 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       oil.connectivity(online, wifi)
     },
     pointer: (action, x, y) => oil.pointer(action, Math.round(x), Math.round(y)),
+    editor() {
+      const id = active() && oil.editor_id()
+      if (!id) return undefined
+      return { id, value:string(oil.editor_part(0),oil,true), start:oil.editor_part(1), end:oil.editor_part(2),
+        multiline:!!oil.editor_part(3), secure:!!oil.editor_part(4), action:oil.editor_part(5) }
+    },
+    editorInputType(id) {
+      const current = editorId(id)
+      return current ? oil.editor_input_type(current) : 0
+    },
+    edit(value,start,end,id) {
+      if (typeof value !== 'string' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < 0) return false
+      id = editorId(id)
+      if (!id) return false
+      const ref = oil.prepare_edit(id,value.length,start,end)
+      if (!ref) return false
+      const units = new Uint16Array(oil.bytes.buffer,oil.bytes.byteOffset + oil.utf16_start(ref),value.length)
+      for (let i=0; i<value.length; i++) units[i] = value.charCodeAt(i)
+      return oil.edit_editor(id,ref,start,end)
+    },
+    submitEditor(id) {
+      const current = editorId(id)
+      return !!current && oil.submit_editor(current)
+    },
+    hideEditor(id) {
+      const current = editorId(id)
+      return !!current && oil.hide_editor(current)
+    },
+    keyboardHeight(px) {
+      return active() && Number.isFinite(px) && px >= 0 && px <= Number.MAX_SAFE_INTEGER && oil.keyboard_height(Math.round(px))
+    },
     accessibility,
     actionMask: action => oil.requested_action(action),
     accessibilityAction(host,virtual,action,label) {
@@ -555,19 +804,22 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       if (value) inspector=undefined
       paused=value
       oil.suspend(value)
-      if (!paused && deferred) {
-        const action=deferred
-        deferred=undefined
-        dispatch(action)
-      }
+      if (!paused) for (const action of deferred.splice(0)) dispatch(action)
     },
     back: oil.back,
     finished: oil.finished,
     close,
     destroy() {
-      close()
-      try { oil.destroy() }
+      // Guest onPause/onDestroy callbacks can still commit app data.
+      stopServices()
+      // A discarded task may still own the looper stack. Never reenter
+      // guest lifecycle code in the middle of another Java instruction.
+      try { if (!oil.response_pending()) oil.destroy() }
       finally {
+        dexTail=undefined
+        clearCache()
+        keystore.close()
+        sqlite.close()
         for (const id of rasterIds) canvas.raster?.(2,id,0,0,0,0)
         rasterIds.clear()
         cpuPixels.clear()

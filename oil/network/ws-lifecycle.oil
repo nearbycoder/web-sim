@@ -1,0 +1,186 @@
+// URLSession task state is distinct from the transport's WebSocket.readyState.
+// A resumed task can be running while its socket is still connecting.
+const WS_RUNNING:u64 = 0;
+const WS_SUSPENDED:u64 = 1;
+const WS_CANCELLING:u64 = 2;
+const WS_COMPLETE:u64 = 3;
+const WS_DEFAULT_SIZE:u64 = 1048576;
+
+private fn active(h:u64) -> u64 needs {native} { prop(nw_guest(h),"_webSockets") }
+private fn closing(h:u64) -> u64 needs {native} { prop(nw_guest(h),"_closingWebSockets") }
+private fn finish(h:u64,task:u64,code:u64) -> unit needs {native} {
+    put_number(task,"state",WS_COMPLETE);
+    let tasks = active(h);
+    if tasks != 0 { map_delete(tasks,task) };
+    ws_fail_pending(h,task,code)
+}
+private fn detach(h:u64,task:u64) -> unit needs {native} {
+    let pending = closing(h);
+    if pending != 0 { map_delete(pending,task) };
+    let subscription = prop(task,"subscription");
+    if subscription != 0 {
+        put_null(task,"subscription");
+        let removed = invoke(h,"unwatch",subscription,0);
+    };
+    put_null(task,"socket")
+}
+private fn notify(h:u64,task:u64,selector:bytes,first:u64,second:u64) -> unit needs {native} {
+    let job = object();
+    let args = nw_pair(prop(task,"session"),prop(task,"obj"));
+    append(args,first);
+    if second != 0 { append(args,second) };
+    put(job,"args",args);
+    put(job,"selector",text(selector));
+    let queued = invoke(h,"enqueueDelegate",task,job);
+}
+// Look up delegates when the guest actually runs its work item. A task's
+// explicit delegate takes precedence over the session delegate.
+export fn ws_notify(h:u64,task:u64,job:u64) -> unit needs {native} {
+    let record = map_get(nw_objects(h),prop(task,"obj"));
+    let delegate = nw_nonempty(prop(record,"delegate"),prop(nw_value(h,prop(task,"session")),"delegate"));
+    if truth(delegate) { let called = invoke(h,"notify",delegate,job); }
+}
+export fn ws_open(h:u64,task:u64) -> unit needs {native} {
+    if number(task,"state") == WS_RUNNING {
+        let protocol = prop(prop(task,"socket"),"protocol");
+        let value = if is_string(protocol) && truth(protocol) { nw_wrap(h,"NSString",protocol) } else { integer(0) };
+        notify(h,task,"URLSession:webSocketTask:didOpenWithProtocol:",value,0);
+        ws_flush(h,task)
+    }
+}
+export fn ws_error(h:u64,task:u64) -> unit needs {native} {
+    if number(task,"state") != WS_COMPLETE {
+        let code = signed_ref(-1009);
+        // Preserve the first error. A later close event still supplies the
+        // peer's close code, reason and delegate notification.
+        if number(prop(task,"socket"),"readyState") >= 2 {
+            // Keep the delegate and subscription reachable until that
+            // event or guest teardown, without treating the task as active.
+            if closing(h) == 0 { put(nw_guest(h),"_closingWebSockets",nw_set(h)) };
+            nw_add(closing(h),task);
+            finish(h,task,code)
+        } else {
+            let error = ws_task_error(h,task,code);
+        }
+    }
+}
+fn ws_reason(h:u64,task:u64) -> u64 needs {native} {
+    let reason = prop(task,"closeReason");
+    if reason != 0 { nw_wrap(h,"NSData",nw_copy(reason)) } else { integer(0) }
+}
+export fn ws_close(h:u64,task:u64,code:u64,reason:u64) -> unit needs {native} {
+    if !nw_flag(task,"closed") {
+        put_bool(task,"closed",true);
+        let status = nw_nonempty(code,nw_nonempty(prop(task,"closeCode"),integer(1000)));
+        put(task,"closeCode",status);
+        if is_string(reason) && truth(reason) && !nw_flag(task,"closeReason") {
+            put(task,"closeReason",invoke(h,"encode",reason,0))
+        };
+        let cancelling = number(task,"state") == WS_CANCELLING;
+        finish(h,task,signed_ref(if cancelling { -999 } else { -1005 }));
+        detach(h,task);
+        notify(h,task,"URLSession:webSocketTask:didCloseWithCode:reason:",status,ws_reason(h,task))
+    }
+}
+
+private fn close_socket(h:u64,socket:u64,code:u64,reason:u64) -> unit needs {native} {
+    if truth(socket) { let closed = invoke(h,"close",socket,nw_pair(code,reason)); }
+}
+fn ws_cancel(h:u64,task:u64,code:u64,reason:u64) -> unit needs {native} {
+    if number(task,"state") < WS_CANCELLING {
+        put_number(task,"state",WS_CANCELLING);
+        let status = nw_nonempty(code,integer(1000));
+        put(task,"closeCode",status);
+        nw_optional(task,"closeReason",reason);
+        close_socket(h,prop(task,"socket"),status,reason);
+        // Transports may synchronously deliver a close while inside close().
+        if !nw_flag(task,"closed") {
+            put_bool(task,"closed",true);
+            finish(h,task,signed_ref(-999));
+            detach(h,task)
+        }
+    }
+}
+fn ws_invalidate(h:u64,session:u64) -> unit needs {native} {
+    let tasks = active(h);
+    if tasks != 0 {
+        let snapshot = map_values(tasks);
+        for i in range(size(snapshot)) {
+            let task = item(snapshot,i);
+            if same(session,prop(task,"session")) { ws_cancel(h,task,integer(1001),0) }
+        }
+    }
+}
+private fn attach(h:u64,task:u64,socket:u64,protocol:u64) -> unit needs {native} {
+    put(task,"socket",socket);
+    let event = object();
+    put(event,"protocol",protocol);
+    let logged = invoke(nw_guest(h),"info",text("network.websocket"),event);
+    if number(task,"state") == WS_RUNNING {
+        let subscription = invoke(h,"watch",socket,task);
+        if subscription == 0 {
+            if number(task,"state") == WS_RUNNING {
+                finish(h,task,signed_ref(-1009));
+                detach(h,task);
+                close_socket(h,socket,integer(1001),text("closed"))
+            }
+        } else {
+            put(task,"subscription",subscription);
+            if nw_flag(task,"closed") { detach(h,task) } else {
+                if number(socket,"readyState") == 1 { ws_flush(h,task) }
+            }
+        }
+    }
+}
+fn ws_start(h:u64,task:u64) -> unit needs {native} {
+    if number(task,"state") == WS_SUSPENDED && !nw_flag(h,"disposed") {
+        put_number(task,"state",WS_RUNNING);
+        if active(h) == 0 { put(nw_guest(h),"_webSockets",nw_set(h)) };
+        nw_add(active(h),task);
+        let target = resolve_url(prop(task,"url"),0);
+        let protocol = prop(target,"protocol");
+        if !(is_text(protocol,"ws:") || is_text(protocol,"wss:")) ||
+                nw_flag(target,"username") || nw_flag(target,"password") {
+            finish(h,task,signed_ref(-1002))
+        } else {
+            let request = object();
+            put(request,"url",prop(target,"href"));
+            put(request,"headers",prop(task,"headers"));
+            put(request,"protocols",prop(task,"protocols"));
+            let result = invoke(h,"connect",request,0);
+            let socket = prop(result,"socket");
+            // A synchronous factory can cancel the task or shut down the
+            // entire guest before it returns a transport handle.
+            if number(task,"state") != WS_RUNNING {
+                let code = nw_nonempty(prop(task,"closeCode"),integer(1001));
+                let reason = if nw_flag(h,"disposed") { text("closed") } else { prop(task,"closeReason") };
+                close_socket(h,socket,code,reason)
+            } else { if !truth(socket) { finish(h,task,nw_or(prop(result,"code"),signed_ref(-1009))) } else {
+                attach(h,task,socket,protocol)
+            }}
+        }
+    }
+}
+
+private fn shutdown(h:u64,tasks:u64) -> unit needs {native} {
+    if tasks != 0 {
+        let snapshot = map_values(tasks);
+        map_clear(tasks);
+        for i in range(size(snapshot)) {
+            let task = item(snapshot,i);
+            let socket = prop(task,"socket");
+            let running = number(task,"state") == WS_RUNNING;
+            put_number(task,"state",WS_COMPLETE);
+            put_bool(task,"closed",true);
+            ws_clear_pending(task);
+            put_number(prop(task,"incomingQueue"),"length",0);
+            detach(h,task);
+            if running { close_socket(h,socket,integer(1001),text("closed")) }
+        }
+    }
+}
+export fn ws_cleanup(h:u64) -> unit needs {native} {
+    put_bool(h,"disposed",true);
+    shutdown(h,active(h));
+    shutdown(h,closing(h))
+}

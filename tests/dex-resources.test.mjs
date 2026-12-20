@@ -35,9 +35,22 @@ class Missing extends Activity {
         try { r.getResourceName(0); } catch (Resources.NotFoundException missing) { caught++; }
         try { r.getResourceEntryName(5); } catch (RuntimeException missing) { caught++; }
         try { r.getString(Probe.ICON); } catch (Resources.NotFoundException missing) { caught++; }
+        try { r.getString(Probe.ICON, 1); } catch (Resources.NotFoundException missing) { caught++; }
         try { label.setText(Probe.ICON); } catch (Resources.NotFoundException missing) { caught++; }
         label.setText(label.getText() + "/" + caught);
         setContentView(label);
+    }
+}
+class Formatted extends Activity {
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        Resources r = getResources();
+        String first = r.getString(Probe.TITLE, "Café", 3);
+        String second = getString(Probe.TITLE, "Tile", 11);
+        String third = getApplicationContext().getString(Probe.TITLE, "Slot", 2);
+        TextView view = new TextView(this);
+        view.setText(first + "/" + second + "/" + third + "/" + getString(Probe.TITLE));
+        setContentView(view);
     }
 }
 class Copied extends Activity {
@@ -78,7 +91,12 @@ test('Android symbolic resource names are cached separately from translated stri
 })
 test('Resources.NotFoundException is catchable and failed setText leaves the label intact',sdkTest,t=>{
   const resourceNames = new Map([[0x7f030022,['drawable','paint']]])
-  assert.deepEqual(open(t,'Missing',{resourceNames}).draw(),['kept/4'])
+  assert.deepEqual(open(t,'Missing',{resourceNames}).draw(),['kept/5'])
+})
+test('Resources and Context format guest arguments independently of the cached template',sdkTest,t=>{
+  const template = '%2$d %1$s %%'
+  const strings = new Map([[0x7f050004,template]])
+  assert.deepEqual(open(t,'Formatted',{strings}).draw(),['3 Café %/11 Tile %/2 Slot %/'+template])
 })
 test('Intent copies retain independent categories and extras and TextUtils handles null sequences',sdkTest,t=>{
   assert.deepEqual(open(t,'Copied').draw(),['original/true/copy/false'])

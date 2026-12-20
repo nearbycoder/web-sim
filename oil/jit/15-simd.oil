@@ -1,0 +1,98 @@
+// Probe the engine once before generating SIMD opcodes. A region uses
+// standard SIMD128 only, with no relaxed arithmetic or CPU-specific ABI.
+const SIMD_ENABLED:u64 = 18;
+const PREFIX_FD:u64 = 253;
+const V128_LOAD:u64 = 0;
+const V128_STORE:u64 = 11;
+const V128_STORE64_LANE:u64 = 91;
+const I8X16_SHUFFLE:u64 = 13;
+const I8X16_SPLAT:u64 = 15;
+const V128_NOT:u64 = 77;
+const V128_AND:u64 = 78;
+const V128_OR:u64 = 80;
+const V128_XOR:u64 = 81;
+const V128_BITSELECT:u64 = 82;
+
+export fn simd_probe() -> u64 needs {native} {
+    start_header();
+    triple(1,4,1); triple(96,0,0);
+    four(3,2,1,0); four(10,9,1,7);
+    four(0,I32_CONST,0,PREFIX_FD); triple(I8X16_SPLAT,DROP,END);
+    save(MODULE_AT,HEADER);
+    wrap_sub(cell(CURSOR),HEADER)
+}
+export fn set_simd(enabled:bool) -> unit needs {native} { save(SIMD_ENABLED,bit(enabled)) }
+fn has_simd() -> bool needs {native} { cell(SIMD_ENABLED) != 0 }
+fn simd_mem(code:u64, align:u64, offset:u64) -> unit needs {native} {
+    op(PREFIX_FD); mem(code,align,offset)
+}
+private fn simd(code:u64) -> unit needs {native} {
+    if code < 128 { pair(PREFIX_FD,code) }
+    else { triple(PREFIX_FD,128 | (code & 127),code/128) }
+}
+private fn vector_load(at:u64) -> unit needs {native} {
+    get(L_STATE); simd_mem(V128_LOAD,3,at)
+}
+private fn zero_vector() -> unit needs {native} { i32c(0); simd(I8X16_SPLAT) }
+private fn vector_logic(code:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    if code >= 5 {
+        // BSL / BIT / BIF differ only in the operand holding the mask.
+        vector_load(if code == 7 { dest } else { n });
+        vector_load(if code == 6 { dest } else { if code == 7 { n } else { m } });
+        vector_load(if code == 5 { dest } else { m });
+        simd(V128_BITSELECT)
+    } else {
+        vector_load(n);
+        if code != 2 || m != n {
+            vector_load(m);
+            if code == 3 { simd(V128_NOT); simd(V128_OR) }
+            // AND, ANDNOT and OR have consecutive Wasm opcodes.
+            else { simd(if code == 4 { V128_XOR } else { V128_AND+(code & 3) }) }
+        }
+    }
+}
+private fn simd_shift(w:u64, widen:bool, n:u64) -> unit needs {native} {
+    let plan = shift_plan(w,widen);
+    if plan.zero { zero_vector() } else {
+        if widen {
+            // v128.load8x8, load16x4 or load32x2 performs the signed or
+            // unsigned extension before any potentially aliased write.
+            let code = 1+(plan.scale & 3)*2+bit(u_bit(w));
+            get(L_STATE); simd_mem(code,3,wrap_add(n,8*bit(q_bit(w))))
+        } else { vector_load(n) };
+        if plan.amount != 0 {
+            let lane = (plan.scale & 3)+bit(widen);
+            let mode = if plan.kind == 0 { 0 } else { if plan.kind == 1 { 2 } else { 1 } };
+            i32c(plan.amount); simd(107+lane*32+mode)
+        }
+    }
+}
+private fn simd_arithmetic(kind:u64, w:u64, n:u64, m:u64) -> unit needs {native} {
+    let scale = w/4194304 & 3;
+    vector_load(n);
+    if kind == VECTOR_ADD {
+        vector_load(m);
+        simd(110+scale*32+bit(u_bit(w))*3)
+    } else {
+        let test = kind == VECTOR_TEST && !u_bit(w);
+        if kind == VECTOR_ZERO { zero_vector() } else {
+            vector_load(m);
+            if test { simd(V128_AND); zero_vector() }
+        };
+        let equal = if scale == 3 { 214 } else { 35+scale*10 };
+        simd(equal+bit(test))
+    }
+}
+fn simd_vector(kind:u64, w:u64, n:u64, m:u64, dest:u64) -> unit needs {native} {
+    get(L_STATE);
+    if kind == VECTOR_BITS { vector_logic(bit_operation(w),n,m,dest) } else {
+    if kind == VECTOR_NOT { vector_load(n); simd(V128_NOT) } else {
+    if kind == VECTOR_EXT || kind == PERMUTE {
+        vector_load(n); vector_load(m); simd(I8X16_SHUFFLE);
+        for i in range(16) { op(shuffle_byte(w,kind == VECTOR_EXT,i)) }
+    } else { if kind == WIDEN || kind == VECTOR_SHIFT { simd_shift(w,kind == WIDEN,n) }
+    else { simd_arithmetic(kind,w,n,m) }}}};
+    if q_bit(w) || kind == WIDEN { simd_mem(V128_STORE,3,dest) } else {
+        simd_mem(V128_STORE64_LANE,3,dest); op(0); clear_high(dest)
+    }
+}

@@ -1,6 +1,8 @@
 import makeViews from '../wasm/views.mjs'
 import { hex } from './image.mjs'
-import { recordScope } from './oil.mjs'
+import { calendarInput, calendarNextDay } from './calendar.mjs'
+import { invokeGuestBlock, retainGuestBlock } from './services.mjs'
+import { doubleBits, recordScope } from './oil.mjs'
 import { swift, swiftCall } from './swift-wasm.mjs'
 
 // Guest callbacks can synchronously re-enter a builder. Scope references to
@@ -33,6 +35,14 @@ const floatArg=i=>{
   return float.getFloat64(0,true)
 }
 const channel=i=>Math.max(0,Math.min(1,guest.double(i)))||0
+// Oil selects fields using compiled literals. Cache their names only, never
+// guest values, so many nodes can reuse a projection in a single render.
+const projections=new Map()
+function fieldNames(fields) {
+  let names=projections.get(fields)
+  if(!names)projections.set(fields,names=fields.split(' '))
+  return names
+}
 // The host owns references, including closures and input text. The Oil
 // dispatcher selects an operation without copying those values into a
 // shared workspace. A guest callback may immediately enter another view.
@@ -54,6 +64,56 @@ export const views=makeViews({
   ref_pop:i=>pin(refs[i].pop()),
   mapped_number:(i,k)=>pin(refs[i]?.get(k)),
   same_data:(a,b)=>equalBytes(refs[a],refs[b]),
+  hash_data:i=>views.memo_hash(refs[i]),
+  store_copies:(i,first,j)=>{
+    const target=refs[i],items=refs[j]
+    for(let k=0;k<items.length;k++)target.set(first+k,{...items[k]})
+  },
+  append_all:(i,j)=>{
+    const target=refs[i]
+    for(const item of refs[j])target.push(item)
+  },
+  key_set:i=>pin(new Set(Object.keys(refs[i]))),
+  other_entries:(i,excluded)=>pin(Object.entries(refs[i]).filter(([key])=>!refs[excluded].has(key))),
+  contains_member:(i,j,key,id)=>!!refs[i]?.[j]?.[key]?.has(id),
+  append_pairs:(i,map,sep)=>{
+    const target=refs[i]
+    // Match ref_item's absent handle for both null and undefined.
+    for(const [key,value] of [...refs[map]])target.push((key??undefined)+sep+(value??undefined))
+  },
+  // Oil selects the nested fields. Only the copies have their children
+  // replaced as each subsequent level is visited.
+  copy_records:(i,labels,pending,fields)=>{
+    const source=refs[i],result=[],keys=fieldNames(fields)
+    const count=source?.length??0
+    for(let j=0;j<count;j++) {
+      const item=source[j]??undefined,copy={...item}
+      if(labels)refs[labels].set(item,copy)
+      result.push(copy)
+      for(const key of keys)if(copy[key]){refs[pending].push(copy);break}
+    }
+    return pin(result)
+  },
+  append_defaults:(i,j,fields,fallback)=>{
+    const result=refs[i],source=refs[j]
+    for(const field of fieldNames(fields))result.push(source?.[field]||refs[fallback])
+  },
+  project_record:(i,fields)=>{
+    const source=refs[i],result={}
+    for(const field of fieldNames(fields))if(source?.[field]!==undefined)result[field]=source[field]
+    return pin(result)
+  },
+  any_field:(i,fields)=>{
+    const source=refs[i]
+    for(const field of fieldNames(fields))if(source?.[field])return true
+    return false
+  },
+  same_fields:(i,j,fields)=>{
+    const a=refs[i],b=refs[j]
+    for(const field of fieldNames(fields))if(a?.[field]!==b?.[field])return false
+    return true
+  },
+  apply_pair:(i,j)=>{const [key,value]=refs[j];refs[i][key]=value},
   store_number:(i,key,v)=>refs[i].set(key,refs[v]),
   map_entries:i=>pin([...refs[i]]),
   copy_shared:i=>guest.writeClipboard(refs[i].value),
@@ -62,12 +122,65 @@ export const views=makeViews({
     return url&&['https:','http:'].includes(url.protocol)?pin(url.origin):0
   },
   control_effect:command=>{context.result=effects[command]()},
-  custom_control:editing=>!!guest.customControl?.(context.action,editing,context.text),
-  ui_control:op=>guest.uiControl?.(op,context.name),
-  ui_framework:op=>guest.uiFramework?.(op,context.name),
-  nav_path_stack:(source,binding,first,start,output)=>!!guest.navPathStack?.(source,binding,first,start,output),
-  nav_path_change:(nav,route,value)=>!!guest.navPathChange?.(refs[nav],route,value),
-  inject_focus:(address,offset,previous,reuse)=>guest.injectFocus?.(address,offset,previous,reuse),
+  real_value:(lo,hi)=>{
+    float.setUint32(0,lo,true)
+    float.setUint32(4,hi,true)
+    return pin(float.getFloat64(0,true))
+  },
+  clock_milliseconds:()=>Date.now(),
+  iso_date:i=>pin(new Date(refs[i]).toISOString()),
+  number_input:i=>pin(Number(refs[i])),
+  date_input:i=>pin(calendarInput(guest,refs[i])),
+  next_day:i=>pin(calendarNextDay(guest,refs[i])),
+  blank_input:i=>refs[i].trim()==='',
+  color_ref:i=>guest.color(refs[i]),
+  guest_method:(cls,selector,optional)=>{
+    if(!optional)return pin(guest.method(cls,selector))
+    try {return pin(guest.method(cls,selector))} catch {return 0}
+  },
+  guest_block:(block,count,a,b)=>invokeGuestBlock(guest,retainGuestBlock(guest,block),...[a,b].slice(0,count)),
+  symbol_ref:i=>guest.symbol(refs[i]),
+  preview_name:i=>{
+    const raw=String(refs[i]||'')
+    const path=URL.canParse(raw)?new URL(raw).pathname||raw:raw
+    const segment=path.split('/').filter(Boolean).at(-1)||''
+    try {return pin(decodeURIComponent(segment))} catch {return pin(segment)}
+  },
+  try_pointer:p=>{try{return guest.ptr(p)}catch{return 0}},
+  zero_guest:(p,n)=>guest.zeroBytes(p,n),
+  mapped_guest:(p,n)=>guest.mappedBytes(p,n),
+  read_guest:(p,n)=>pin(guest.read(p,n)),
+  write_guest:(p,i)=>guest.write(p,refs[i]),
+  is_set:i=>refs[i] instanceof Set,
+  try_keypath:(fn,p,path,out)=>{
+    try {guest.call(fn,{0:p,1:path,8:out,21:0});return guest.ptr(out)}
+    catch {return 0}
+  },
+  set_member:(set,i)=>refs[set].add(refs[i]),
+  data_word:(i,offset,width)=>{
+    const bytes=refs[i],view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+    return width===4?view.getUint32(offset,true):view.getBigUint64(offset,true)
+  },
+  note_key_read:i=>guest.noteStateRead(refs[i]),
+  invalidate_key:(i,k)=>guest.invalidateState(i,refs[k]),
+  scoped_builder:(fn,out,capture,key,i)=>{
+    const prior=guest[key]
+    guest[key]=refs[i]
+    try {guest.call(fn,{8:out,20:capture,21:0})}
+    finally {guest[key]=prior}
+  },
+  put_double:(i,j)=>guest.double(i,refs[j]),
+  note_observation:id=>guest.noteObservationMutation(id),
+  dirty_from:i=>guest.markDirtyFrom(i),
+  // Keep the stack balanced even if a nested ARM64 callback throws.
+  closure_registers:(fn,capture,out,indirect,stack,item)=>{
+    const registers={20:capture,21:0}
+    if(indirect)registers[8]=out
+    if(stack)refs[stack].push(refs[item])
+    try {return pin(guest.call(fn,registers))}
+    finally {if(stack)refs[stack].pop()}
+  },
+
 
   // Picker presentations and selected file capabilities.
   uniform_type:(i,j)=>pin(fileType(refs[i],refs[j])),
@@ -141,6 +254,7 @@ export const views=makeViews({
   concrete_component:i=>guest.concreteView?.(context.ref.parts[i]?.ref)??0,
   nominal_metadata:desc=>guest.resolveType(guest.descriptors.get(desc)),
   nominal_witness:(desc,meta)=>guest.witness(desc,meta),
+  associated_type:ref=>guest.lookup(ref),
   inspect_fields:desc=>(context.fields=guest.fields(guest.descriptors.get(desc))).length,
   field_shape:(i,picker)=>{
     const ref=guest.typeName(context.fields[i].type)
@@ -150,6 +264,11 @@ export const views=makeViews({
   reader_layout:()=>pin(guest.oil.layout(context.layout,false)),
   write_reader_layout:(m,o,a,v)=>{guest.put(m+16,a,0);guest.put32(m+o,...refs[v])},
   invoke_modifier:(body,content,meta,witness,result,value)=>guest.call(body,{0:content,1:meta,2:witness,8:result,20:value,21:0}),
+  call_representable:(fn,self,out,a,b,c,d)=>guest.call(fn,{0:a,1:b,2:c,3:d,8:out,20:self,21:0})[0],
+  edit_hosted:p=>guest.foundation.run('edit_text_view',p,context),
+  focus_hosted:p=>guest.foundation.run('focus_text_view',p),
+  end_hosted:p=>guest.foundation.run('end_text_editing',p),
+  hosted_target:(target,selector,sender)=>guest.foundation.run('button_target',target,refs[selector],sender),
   capture_nominal:(desc,source)=>guest.captureView(guest.resolveType(guest.descriptors.get(desc)),source),
   selected_slot:(key,wrapper,tag)=>views.inline_appearance_slot(refs[key],refs[wrapper],tag),
 
@@ -208,49 +327,6 @@ export const views=makeViews({
   },
 
   // Primitive view records, text interpolation, frames, fonts and colors.
-  progress_value:(opt,totalPtr,meta)=>{
-    const size=meta?guest.sizeOf(meta):8
-    const readNum=p=>size===4?guest.view(p,4).getFloat32(0,true):guest.view(p,8).getFloat64(0,true)
-    const hasValue=opt&&(guest.byte(opt+size)&1)===0
-    if(hasValue) {
-      const value=readNum(opt)
-      const total=totalPtr?readNum(totalPtr):1
-      return guest.element('progress',{
-        value:Number.isFinite(value)?value:0,
-        total:Number.isFinite(total)&&total>0?total:1,
-      })
-    }
-    return guest.element('progress',{})
-  },
-  scroll_geometry:kind=>{
-    guest.noteBodyTracked?.()
-    const {width=393,height=852,top=59,bottom=34,left=0,right=0}=guest.options.display||{}
-    const containerW=guest.scrollMetrics?.containerWidth??(guest.building?.proposedWidth??(width-left-right))
-    const containerH=guest.scrollMetrics?.containerHeight??Math.max(1,height-top-bottom)
-    const contentW=guest.scrollMetrics?.contentWidth??containerW
-    const contentH=guest.scrollMetrics?.contentHeight??containerH
-    const bottomAnchored=guest.page?.anchor==='bottom'
-    const defaultY=bottomAnchored?Math.max(0,contentH-containerH):0
-    const offsetX=guest.scrollMetrics?.offsetX??0
-    const offsetY=guest.scrollMetrics?.offsetY??defaultY
-    const insets=guest.scrollMetrics?.insets??[top,left,bottom,right]
-    if(kind===0){guest.double(0,offsetX);guest.double(1,offsetY)}
-    else if(kind===1){guest.double(0,contentW);guest.double(1,contentH)}
-    else if(kind===2){guest.double(0,containerW);guest.double(1,containerH)}
-    else if(kind===3){guest.double(0,offsetX);guest.double(1,offsetY);guest.double(2,containerW);guest.double(3,containerH)}
-    else if(kind===4){for(let i=0;i<4;i++)guest.double(i,insets[i]??0)}
-  },
-  view_opacity:selfRef=>{
-    const alpha=guest.double(0)
-    const refObj=selfRef?guest.objects.get(selfRef)?.value:null
-    const node=(refObj&&typeof refObj==='object'&&'kind' in refObj)?refObj:guest.page?.elements?.at(-1)
-    if(node&&typeof node==='object') {
-      if(Number.isFinite(alpha)) {
-        node.opacity=alpha
-        if(alpha<=0.001)node.hidden=true
-      }
-    }
-  },
   float_ref:i=>pin(floatArg(i)),
   report_font:i=>guest.options.style?.('font',refs[i]),
   format_value:(p,wide)=>pin(String(wide?guest.view(p,8).getFloat64(0,true):BigInt.asIntN(64,guest.word(p)))),
@@ -324,23 +400,19 @@ export const views=makeViews({
   note_new_state:()=>guest.noteNewState?.(),
   note_dark_read:()=>guest.noteDarkRead?.(),
   note_pref_read:i=>guest.notePrefRead?.(refs[i]),
+  note_body_tracked:()=>guest.noteBodyTracked?.(),
   note_body_opaque:()=>guest.noteBodyDynamic?.(false),
   note_mutation:()=>guest.bumpMutation?.(),
   inline_appearance:(meta,source,single)=>guest.captureAppearances(meta,source,single),
-  scene_geometry:insets=>{
-    if(guest.measuringWidth!==undefined)guest.noteBodyDynamic?.()
-    else guest.noteBodyTracked?.()
-    const {width=393,height=852,top=59,bottom=34,left=0,right=0}=guest.options.display||{}
-    const values=insets?[top,left,bottom,right]:
-      [guest.measuringWidth??guest.building?.proposedWidth??(width-left-right),height-top-bottom]
-    values.forEach((value,i)=>guest.double(i,value))
-  },
-
   // Application, scene and window lifetimes.
   app_delegate:type=>guest.object(guest.objName(type),undefined,type),
 
   // Selector results and labels on the current element.
-  describe_word:p=>guest.ret(...guest.pair(String(guest.word(p)))),
+  describe_word:(p,size,signed)=>{
+    const word=size===1?BigInt(guest.byte(p)):size===2?BigInt(guest.view(p,2).getUint16(0,true)):
+      size===4?BigInt(guest.u32(p)):guest.word(p)
+    guest.ret(...guest.pair(String(signed?BigInt.asIntN(8*size,word):word)))
+  },
   capture_control:(meta,value)=>guest.captureInlineControl(meta,value),
   create_placement:()=>guest.object(context.type,context.value),
   write_point:(x,y)=>{guest.double(0,x/2);guest.double(1,y/2)},
@@ -400,6 +472,8 @@ export const views=makeViews({
   resume_cancelled:i=>guest.resumeOne(refs[i],{20:guest.object('NSError',{domain:'NSCocoaErrorDomain',code:3072})}),
 
   // Environment keys and the current parent chain.
+  env_real_result:i=>guest.double(0,refs[i]),
+  env_real_bits:i=>pin(doubleBits(refs[i])),
   boolean_key:path=>pin(guest.booleanKey(path)),
   env_spelling:(address,name)=>guest.typeName(address).key===name,
   env_evaluate:(path,input,output,boolean,i)=>{
@@ -416,6 +490,7 @@ export const views=makeViews({
 
 export function equalBytes(left,right) {
   if(left.length!==right.length)return false
+  if(left.length<=8192)return views.equal_bytes(left,right)
   for(let i=0;i<left.length;i+=32768)
     if(!views.equal_bytes(left.subarray(i,i+32768),right.subarray(i,i+32768)))return false
   return true
@@ -433,37 +508,16 @@ export function splitWidths(layout,room,compose=false) {
 
 // Resolve each imported name once and share its decoded operation across
 // every SwiftUI superclass. A nested builder always gets its own page scope.
-function opFlags(op) {
-  let opaque = false, tracked = false, mutates = false
-  if (op === 299) {
-    opaque = true
-  } else if (op >= 338 && op <= 344) {
-    tracked = true
-  } else if (op >= 512 && op < 768) {
-    const f = op - 512
-    if (f === 8 || f === 9 || f === 11 || f === 13 || f === 16 || f === 20 || f === 21 || f === 22 || f === 27 || f === 70 || f === 71 || f === 80 || f === 94 || f === 95) {
-      tracked = true
-    } else if ((f >= 10 && f <= 17) || (f >= 23 && f <= 26) || f === 68 || f === 72) {
-      opaque = true
-    }
-  } else if (op >= 768 && op < 1024) {
-    const m = op - 768
-    if (m === 22 || m === 23 || m >= 33) opaque = true
-  } else if (op >= 1536 && op < 2048) {
-    opaque = true
-  } else if (op >= 1024 && op < 1280) {
-    const r = op - 1024
-    if (r === 2 || r === 3 || r === 4 || r === 5 || r === 7) opaque = true
-    if (r === 7) mutates = true
-  }
-  return { opaque, tracked, mutates }
+export function viewOperation(scope,fn,op) {
+  try {return viewCall(scope,fn,op)}
+  finally {if('outerPage' in scope)scope.guest.page=scope.outerPage}
 }
 export function applyView(vm,name) {
   const cache=vm.viewOperations??=new Map()
   let entry=cache.get(name)
   if(entry===undefined) {
     const op=views.view_import(name)
-    entry=op?{op,name,...opFlags(op)}:null
+    entry=op?{op,name,effects:views.view_effects(op)}:null
     if(op===128) {
       const [start,end,member]=Array.from(views.cells.subarray(2240,2243),Number)
       entry.type=name.slice(start,end)
@@ -476,10 +530,9 @@ export function applyView(vm,name) {
     entry.invoke(vm,entry.op)
     return true
   }
-  if(entry.opaque)vm.noteBodyDynamic?.()
-  else if(entry.tracked)vm.noteBodyTracked?.()
-  if(entry.mutates)vm.bumpMutation?.()
+  if(entry.effects&2)vm.noteBodyDynamic?.()
+  else if(entry.effects&1)vm.noteBodyTracked?.()
+  if(entry.effects&4)vm.bumpMutation?.()
   const scope={guest:vm,name:entry.name,type:entry.type,value:entry.value}
-  try {return viewCall(scope,views.dispatch_view,entry.op)}
-  finally {if('outerPage' in scope)vm.page=scope.outerPage}
+  return viewOperation(scope,views.dispatch_view,entry.op)
 }

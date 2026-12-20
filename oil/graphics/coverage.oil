@@ -1,0 +1,201 @@
+// The extended target reuses the 32 MiB software workspace. The largest
+// RGBA output ends at byte 17,039,360. One byte per pixel records coverage
+// and clip exclusions. The following scratch space holds either two-byte
+// crossing deltas, a blur pass or decoded source pixels, never all three.
+const MASK:u64=17039360;
+const WORK:u64=21233664;
+const LEFT:u64=270;
+const TOP:u64=271;
+const RIGHT:u64=272;
+const BOTTOM:u64=273;
+const FLOAT_X:u64=274;
+const FLOAT_Y:u64=275;
+const FLOAT_SCALE:u64=276;
+const WORK_LEFT:u64=277;
+const WORK_TOP:u64=278;
+const WORK_RIGHT:u64=279;
+const WORK_BOTTOM:u64=280;
+const CLIPPED:u64=1;
+const FILLED:u64=2;
+const STROKED:u64=4;
+
+fn pixel_index(x:u64,y:u64) -> u64 needs {native} { wrap_add(wrap_mul(y,cell(COLUMNS)),x) }
+fn output_at(i:u64) -> u64 { OUTPUT+4*(i & 4194303) }
+fn mask_at(i:u64) -> u64 { MASK+(i & 4194303) }
+fn blocked(i:u64) -> bool needs {native} { (packed_get(mask_at(i)) & CLIPPED)!=0 }
+fn zero_bytes(start:u64,n:u64) -> unit needs {native} {
+    for i in range(sat_add(n,7)/8) { let written=packed_put_word(wrap_add(start,wrap_mul(i,8)),0); }
+}
+fn sample(i:u64,origin:u64) -> u64 needs {native} {
+    plus(divide(plus(quantity(i),HALF),cell(FLOAT_SCALE)),cell(origin))
+}
+fn projected(value:u64,origin:u64) -> u64 needs {native} {
+    times(minus(value,cell(origin)),cell(FLOAT_SCALE))
+}
+fn clipped(n:u64,limit:u64) -> u64 {
+    if positive(n) { smaller(i64_trunc_sat_f64_bits(n),limit) } else { 0 }
+}
+fn draw_width() -> u64 needs {native} { sat_sub(cell(RIGHT),cell(LEFT)) }
+fn draw_height() -> u64 needs {native} { sat_sub(cell(BOTTOM),cell(TOP)) }
+private fn clip_edge_pair(rect:u64,axis:u64) -> unit needs {native} {
+    let lower=sat_add(LEFT,axis); let upper=sat_add(RIGHT,axis);
+    let start=component_bits(rect,axis);
+    let end=plus(start,component_bits(rect,sat_add(axis,2)));
+    let origin=sat_add(FLOAT_X,axis);
+    let size=cell(sat_add(COLUMNS,axis));
+    save(lower,larger(cell(lower),clipped(rounded(projected(start,origin)),size)));
+    save(upper,smaller(cell(upper),clipped(rounded(projected(end,origin)),size)))
+}
+
+// Each edge contributes a signed winding delta at its rightmost covered
+// sample. Determine this column by comparing the original cross product,
+// avoiding division and preserving ties for points exactly on an edge.
+// At most 14 comparisons cover a row or column up to 8,192 samples.
+private fn first_row(y:u64) -> u64 needs {native} {
+    let height=cell(ROWS);
+    fold bit in range(14) with first=0 {
+        let next=sat_add(first,cell(sat_add(300,bit)));
+        if next<=height && f64_lt_bits(sample(sat_sub(next,1),FLOAT_Y),y) { next } else { first }
+    }
+}
+private fn crossing(x:u64,dy:u64,rise:u64,up:bool) -> u64 needs {native} {
+    let width=cell(COLUMNS);
+    fold bit in range(14) with first=0 {
+        let next=sat_add(first,cell(sat_add(300,bit)));
+        if next>width { first } else {
+            let delta=minus(sample(sat_sub(next,1),FLOAT_X),x);
+            let cross=minus(rise,times(delta,dy));
+            if (up && positive(cross)) || (!up && f64_lt_bits(cross,0)) { next } else { first }
+        }
+    }
+}
+private fn delta_address(i:u64) -> u64 { WORK+2*(i & 4194303) }
+private fn read_delta(at:u64) -> u64 needs {native} {
+    packed_get(at) | (packed_get(sat_add(at,1))*256)
+}
+private fn edge(x:u64,y:u64,u:u64,v:u64) -> unit needs {native} {
+    let up=f64_gt_bits(v,y);
+    if up || f64_lt_bits(v,y) {
+        let first=larger(cell(WORK_TOP),first_row(minimum(y,v)));
+        let end=smaller(cell(WORK_BOTTOM),first_row(maximum(y,v)));
+        let dx=minus(u,x); let dy=minus(v,y);
+        for row in range(sat_sub(end,first)) {
+            let py=sat_add(first,row);
+            let rise=times(dx,minus(sample(py,FLOAT_Y),y));
+            let column=smaller(cell(WORK_RIGHT),crossing(x,dy,rise,up));
+            if column>cell(WORK_LEFT) {
+                let at=delta_address(pixel_index(sat_sub(column,1),py));
+                let next=wrap_add(read_delta(at),if up { 1 } else { 65535 });
+                byte(at,next); byte(sat_add(at,1),next/256)
+            }
+        }
+    }
+}
+private fn contour(poly:u64,dx:u64,dy:u64) -> unit needs {native} {
+    let pts=get_ref(poly,"points");
+    let count=ref_length(pts);
+    if count>=2 {
+        let mark=scope_mark();
+        for i in range(count) {
+            let p=ref_item(pts,i); let q=ref_item(pts,sat_add(i,1)%count);
+            edge(plus(component_bits(p,0),dx),plus(component_bits(p,1),dy),
+                plus(component_bits(q,0),dx),plus(component_bits(q,1),dy));
+            scope_release(mark)
+        }
+    }
+}
+private fn work_width() -> u64 needs {native} { sat_sub(cell(WORK_RIGHT),cell(WORK_LEFT)) }
+private fn work_height() -> u64 needs {native} { sat_sub(cell(WORK_BOTTOM),cell(WORK_TOP)) }
+private fn clear_window(start:u64,stride:u64) -> unit needs {native} {
+    let width=work_width();
+    let height=work_height();
+    if width>0 && height>0 {
+        let length=wrap_mul(width,stride);
+        let base=wrap_add(start,wrap_mul(stride,pixel_index(cell(WORK_LEFT),cell(WORK_TOP))));
+        if width==cell(COLUMNS) { zero_bytes(base,wrap_mul(height,length)) }
+        else {
+            for j in range(height) {
+                zero_bytes(wrap_add(base,wrap_mul(j,wrap_mul(stride,cell(COLUMNS)))),length)
+            }
+        }
+    }
+}
+fn coverage(polys:u64,even:bool,clip:bool,dx:u64,dy:u64) -> unit needs {native} {
+    clear_window(WORK,2);
+    let mark=scope_mark();
+    for i in range(ref_length(polys)) {
+        contour(ref_item(polys,i),dx,dy);
+        scope_release(mark)
+    };
+    let mask=if even { 1 } else { 65535 };
+    let width=work_width();
+    for y in range(work_height()) {
+        let end=pixel_index(cell(WORK_RIGHT),wrap_add(cell(WORK_TOP),y));
+        let winding=fold x in range(width) with count=0 {
+            let index=sat_sub(sat_sub(end,x),1);
+            let value=wrap_add(count,read_delta(delta_address(index))) & mask;
+            let at=mask_at(index);
+            let old=packed_get(at) & CLIPPED;
+            if clip { if value==0 { byte(at,CLIPPED) } }
+            else { byte(at,if value!=0 { old | FILLED } else { old }) };
+            value
+        };
+    }
+}
+// Restrict deltas and compositing to the painted bounds. A shadow needs
+// samples from outside the clip for its blur, so it uses the whole surface.
+private fn restrict_geometry(polys:u64,pad:u64) -> unit needs {native} {
+    save(LEFT,cell(COLUMNS)); save(TOP,cell(ROWS)); save(RIGHT,0); save(BOTTOM,0);
+    let mark=scope_mark();
+    for i in range(ref_length(polys)) {
+        let points=get_ref(ref_item(polys,i),"points");
+        let base=scope_mark();
+        for j in range(ref_length(points)) {
+            let point=ref_item(points,j);
+            for axis in range(2) {
+                let x=projected(component_bits(point,axis),sat_add(FLOAT_X,axis));
+                let size=cell(sat_add(COLUMNS,axis));
+                let lo=sat_add(LEFT,axis); let hi=sat_add(RIGHT,axis);
+                save(lo,smaller(cell(lo),clipped(f64_floor_bits(minus(x,pad)),size)));
+                save(hi,larger(cell(hi),clipped(f64_ceil_bits(plus(x,pad)),size)))
+            };
+            scope_release(base)
+        };
+        scope_release(mark)
+    }
+}
+fn set_clip(op:u64,polys:u64,stroke:u64) -> unit needs {native} {
+    let shadow=truth(op,"shadow");
+    if polys!=0 && !shadow {
+        let pad=if positive(stroke) { plus(DOUBLE_ONE,times(times(stroke,cell(FLOAT_SCALE)),HALF)) } else { 0 };
+        restrict_geometry(polys,pad)
+    } else { save(LEFT,0); save(TOP,0); save(RIGHT,cell(COLUMNS)); save(BOTTOM,cell(ROWS)) };
+    let rects=get_ref(op,"clipRects");
+    let paths=get_ref(op,"clipPaths");
+    let mark=scope_mark();
+    for i in range(ref_length(rects)) {
+        let rect=ref_item(rects,i);
+        clip_edge_pair(rect,0); clip_edge_pair(rect,1);
+        scope_release(mark)
+    };
+    save(WORK_LEFT,if shadow { 0 } else { cell(LEFT) });
+    save(WORK_TOP,if shadow { 0 } else { cell(TOP) });
+    save(WORK_RIGHT,if shadow { cell(COLUMNS) } else { cell(RIGHT) });
+    save(WORK_BOTTOM,if shadow { cell(ROWS) } else { cell(BOTTOM) });
+    clear_window(MASK,1);
+    for i in range(ref_length(paths)) {
+        let path=ref_item(paths,i);
+        coverage(get_ref(path,"polygons"),text_matches(get_ref(path,"fillRule"),"evenodd"),true,0,0);
+        scope_release(mark)
+    }
+}
+fn start_coverage(renderer:u64,dims:u64) -> unit needs {native} {
+    save(COLUMNS,dims/65536); save(ROWS,dims%65536);
+    save(FLOAT_X,bits(renderer,"x")); save(FLOAT_Y,bits(renderer,"y"));
+    save(FLOAT_SCALE,if truth(renderer,"scale") { bits(renderer,"scale") } else { DOUBLE_ONE });
+    let end=fold i in range(14) with step=8192 {
+        save(sat_add(300,i),step);
+        step/2
+    };
+    clear_surface(cell(COLUMNS),cell(ROWS))
+}

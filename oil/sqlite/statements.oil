@@ -1,0 +1,107 @@
+// Every write works on a new version. A reader, transaction or savepoint can
+// keep older maps by reference. Copy just the row list here and detach
+// individual rows in mutations.oil before changing their contents.
+extern fn copy(ref:u64) -> u64 needs {native};
+extern fn copy_map(ref:u64) -> u64 needs {native};
+extern fn clone_value(ref:u64) -> u64 needs {native};
+extern fn merge_maps(main:u64, temp:u64) -> u64 needs {native};
+
+fn store_view(base:u64) -> u64 needs {native} {
+    let result = object();
+    put(result, "tables", prop(base, "tables"));
+    put(result, "indexes", prop(base, "indexes"));
+    put(result, "views", prop(base, "views"));
+    put(result, "pragmas", prop(base, "pragmas"));
+    result
+}
+
+export fn connection_view(shared:u64, temp:u64) -> u64 needs {native} {
+    let view = store_view(shared);
+    put(view, "tables", merge_maps(prop(shared, "tables"), prop(temp, "tables")));
+    put(view, "indexes", merge_maps(prop(shared, "indexes"), prop(temp, "indexes")));
+    put(view, "views", merge_maps(prop(shared, "views"), prop(temp, "views")));
+    view
+}
+
+export fn db_store(db:u64) -> u64 needs {native} {
+    let working = prop(db, "working");
+    if working != 0 { working } else {
+        let temp = prop(db, "temp");
+        let shared = prop(db, "shared");
+        if temp == 0 { shared } else { connection_view(shared, temp) }
+    }
+}
+
+fn temp_target(store:u64, stmt:u64, kind:u64) -> bool needs {native} {
+    if truth(prop(stmt, "temp")) { true } else {
+        let table = prop(stmt, "tableName");
+        let name = if table != 0 { table } else { prop(stmt, "name") };
+        let objects = if is_text(kind, "DROP_INDEX") { prop(store, "indexes") } else {
+            if is_text(kind, "DROP_VIEW") { prop(store, "views") } else { prop(store, "tables") }
+        };
+        name != 0 && truth(prop(map_get(objects, lower(name)), "temp"))
+    }
+}
+
+fn stage_statement(db:u64, stmt:u64, kind:u64, dml:bool) -> u64 needs {native} {
+    let previous = object();
+    put(previous, "working", prop(db, "working"));
+    put(previous, "lastInsertRowid", prop(db, "lastInsertRowid"));
+    put(previous, "totalChanges", prop(db, "totalChanges"));
+    put_bool(previous, "dml", dml);
+    put(db, "pending", previous);
+    let stage = store_view(db_store(db));
+    if is_text(kind, "PRAGMA") {
+        put(stage, "pragmas", copy(prop(stage, "pragmas")))
+    } else {
+        let tables = copy_map(prop(stage, "tables"));
+        put(stage, "tables", tables);
+        if !dml {
+            let indexes = prop(stage, "indexes");
+            put(stage, "indexes", if has_prefix(kind, "ALTER_") { clone_value(indexes) } else { copy_map(indexes) });
+            put(stage, "views", copy_map(prop(stage, "views")))
+        };
+        if dml || has_prefix(kind, "ALTER_") {
+            let key = lower(prop(stmt, "tableName"));
+            let table = map_get(tables, key);
+            if table != 0 {
+                let target = if dml { copy(table) } else { clone_value(table) };
+                if dml && !is_text(kind, "DELETE") {
+                    let rows = prop(table, "rows");
+                    let staged = slice(rows, 0, size(rows));
+                    if is_text(kind, "INSERT") { transfer_keys(db, rows, staged) };
+                    put(target, "rows", staged)
+                };
+                map_set(tables, key, target)
+            }
+        }
+    };
+    put(db, "working", stage);
+    stage
+}
+
+// The host unwinds an exception from expression evaluation or serialization.
+// A failed statement leaves any enclosing transaction open and unchanged.
+export fn abort_statement(db:u64) -> unit needs {native} {
+    let previous = prop(db, "pending");
+    if previous != 0 {
+        put(db, "working", prop(previous, "working"));
+        put(db, "lastInsertRowid", prop(previous, "lastInsertRowid"));
+        put(db, "totalChanges", prop(previous, "totalChanges"));
+        if truth(prop(previous, "dml")) { put_number(db, "changes", 0) };
+        put(db, "pending", 0)
+    }
+}
+
+fn complete_statement(db:u64, updated:bool, temporary:bool) -> unit needs {native} {
+    if !updated {
+        put(db, "working", prop(prop(db, "pending"), "working"))
+    } else {
+    if size(prop(db, "txStack")) == 0 {
+        publish_changes(db, !temporary, temporary);
+        put(db, "working", 0)
+    } else {
+        if temporary { put_bool(db, "tempDirty", true) } else { put_bool(db, "dirty", true) }
+    }};
+    put(db, "pending", 0)
+}

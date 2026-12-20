@@ -1,0 +1,146 @@
+// The import-free motion kernel works on flat F64 tracks. Object identity,
+// resolution of implicit endpoints and group time are framework concerns.
+extern fn pack_track(entry:u64,relative:bool,spring_track:bool,channel:u64) -> unit needs {native};
+extern fn sample(entry:u64) -> u64 needs {native};
+extern fn set_has(s:u64,n:u64) -> bool needs {native};
+
+private fn endpoints(layer:u64,entry:u64,a:u64) -> bool needs {native} {
+    let current=read_path(layer,prop(a,"keyPath"));
+    let from=unwrap(prop(a,"fromValue"));
+    let to=unwrap(prop(a,"toValue"));
+    let by=unwrap(prop(a,"byValue"));
+    let relative=to==0 && by!=0;
+    if from!=0 || to!=0 || by!=0 {
+        let initial=if from!=0 { from } else { if current!=0 { current } else {
+            if to!=0 { to } else { numeric(0) }
+        }};
+        let final=if to!=0 { to } else { if by!=0 { by } else { ref_or(current,from) }};
+        put(entry,"fromResolved",initial);
+        put(entry,"toResolved",final)
+    };
+    relative
+}
+private fn keyframes(entry:u64,a:u64) -> unit needs {native} {
+    let raw=prop(a,"values");
+    let raw_times=prop(a,"keyTimes");
+    let frames=array();
+    let times_list=array();
+    let mark=scope_mark();
+    for i in range(size(raw)) {
+        let v=unwrap(item(raw,i));
+        if v!=0 { append(frames,v) };
+        scope_release(mark)
+    };
+    let n=size(frames);
+    if n<2 { append_number(times_list,0); append_number(times_list,1) }
+    else {
+        let explicit=size(raw_times)==n;
+        for i in range(n) {
+            let t=if explicit {
+                let v=unwrap(item(raw_times,i));
+                if is_text(prop(v,"kind"),"number") { unit_interval(field(v,"value",0)) } else { 0 }
+            } else { ratio(real(i),real(sat_sub(n,1))) };
+            append(times_list,boxed(t));
+            scope_release(mark)
+        }
+    };
+    put(entry,"keyframeValues",frames);
+    put(entry,"keyframeTimes",times_list)
+}
+private fn make_entry(layer:u64,p:u64,source:u64,key:u64,now:u64,inherited:u64,parent:u64) -> u64 needs {native} {
+    let a=clone_animation(source);
+    let kind=prop(a,"kind");
+    let spring_track=is_text(kind,"spring");
+    let natural=if spring_track { spring(a) } else { inherited };
+    let d=if truth(a,"explicitDuration") { field(a,"duration",INF) } else { natural };
+    let duration=if f64_abs_bits(d)>=INF || f64_lt_bits(d,0) { QUARTER } else { d };
+    let begin=or_real(field(a,"beginTime",0),0);
+    let start=if parent!=0 { plus(field(parent,"startTime",0),begin) } else {
+        if f64_gt_bits(begin,0) { begin } else { now }
+    };
+    let entry=object();
+    put(entry,"key",key);
+    put_number(entry,"animPtr",p);
+    put(entry,"anim",a);
+    set_real(entry,"duration",duration);
+    set_real(entry,"startTime",start);
+    put_bool(entry,"completed",false);
+    put_null(entry,"tracker");
+    put_null(entry,"fromResolved");
+    put_null(entry,"toResolved");
+    put_null(entry,"keyframeValues");
+    put_null(entry,"keyframeTimes");
+    put_null(entry,"children");
+    let relative=if is_text(kind,"group") { put(entry,"children",array()); false } else {
+    if is_text(kind,"keyframe") { keyframes(entry,a); false } else {
+    if spring_track || is_text(kind,"basic") { endpoints(layer,entry,a) } else { false }}};
+    pack_track(entry,relative,spring_track,scalar_channel(entry,a));
+    entry
+}
+
+// An explicit DFS stack supports deeply nested groups. Only ancestors are
+// excluded, so the same animation can be used by several sibling groups.
+fn build_track(layer:u64,p:u64,source:u64,key:u64,now:u64,inherited:u64) -> u64 needs {native} {
+    let root=make_entry(layer,p,source,key,now,inherited,0);
+    if present(root,"children") {
+        let stack=array();
+        let ancestors=new_set();
+        append(stack,root);
+        let mark=scope_mark();
+        while size(stack)>0 {
+            let parent=take_last(stack);
+            let id=number(parent,"animPtr");
+            if set_has(ancestors,id) { set_delete(ancestors,id) } else {
+                set_add(ancestors,id);
+                append(stack,parent);
+                let children=prop(parent,"children");
+                let list=prop(prop(parent,"anim"),"animations");
+                let duration=field(parent,"duration",0);
+                for i in range(size(list)) {
+                    let ptr=number_item(list,i);
+                    let state=value(ptr);
+                    if state!=0 && !set_has(ancestors,ptr) {
+                        let child=make_entry(layer,ptr,state,key,now,duration,parent);
+                        append(children,child);
+                        if present(child,"children") { append(stack,child) }
+                    }
+                }
+            };
+            scope_release(mark)
+        }
+    };
+    root
+}
+
+// Sample returns finished/apply flags. The numeric adapter unpacks its
+// interpolated value into scratch handles 4 and 5 before returning.
+private fn apply_sample(layer:u64,entry:u64,t:u64,stack:u64) -> bool needs {native} {
+    save(0,t);
+    let flags=sample(entry);
+    if (flags & 2)!=0 {
+        let children=prop(entry,"children");
+        if children!=0 {
+            let n=size(children);
+            for i in range(n) { append(stack,item(children,sat_sub(sat_sub(n,1),i))) }
+        } else {
+            if cell(4)!=0 {
+                let kind=i32_trunc_sat_f64_bits(cell(4));
+                let v=i32_trunc_sat_f64_bits(cell(5));
+                write_path(layer,prop(prop(entry,"anim"),"keyPath"),kind,v)
+            }
+        }
+    };
+    (flags & 1)!=0
+}
+fn evaluate(layer:u64,entry:u64,t:u64) -> bool needs {native} {
+    if !present(entry,"children") { apply_sample(layer,entry,t,0) } else {
+        let stack=array();
+        let done=apply_sample(layer,entry,t,stack);
+        let mark=scope_mark();
+        while size(stack)>0 {
+            let ignored=apply_sample(layer,take_last(stack),t,stack);
+            scope_release(mark)
+        };
+        done
+    }
+}

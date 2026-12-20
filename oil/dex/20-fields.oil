@@ -21,7 +21,8 @@ fn field_api_kind(name:u64) -> u64 needs { native } {
     if matches(name,"Ljava/lang/reflect/Field;") { JAVA_FIELD } else {
     if matches(name,"Ljava/lang/reflect/Modifier;") { MODIFIER } else {
     if matches(name,"Lsun/misc/Unsafe;") { ATOMIC_FIELDS } else {
-    if matches(name,"Landroid/os/SystemClock;") { CLOCK } else { thread_kind(name) } }
+    if matches(name,"Landroid/os/SystemClock;") { CLOCK } else {
+    if matches(name,"Ljava/lang/StackTraceElement;") { STACK_ELEMENT } else { thread_kind(name) } }}
     }}}}}
 }
 fn modifier_call(m:u64) -> u64 needs { native } {
@@ -130,8 +131,7 @@ fn declared_fields(t:u64,m:u64) -> u64 needs { native } {
 }
 fn static_owner(m:u64,ref:u64) -> u64 needs { native } {
     let id = prop(ref,REPRESENTED);
-    if id != WORD && cell(field_slot(id)) == 2 && (matches(method_name(m),"get") ||
-        matches(method_name(m),"getInt") || matches(method_name(m),"set") || matches(method_name(m),"setInt")) {
+    if id != WORD && cell(field_slot(id)) == 2 && field_action(m) != 0 {
         prop(ref,ORDINAL)
     } else { WORD }
 }
@@ -140,26 +140,6 @@ fn instance_field(id:u64,receiver:u64) -> u64 needs { native } {
     check(cell(field_slot(id)) == 1 && receiver != 0 && assignable(receiver,half(field)),
         "Invalid declared Java field receiver",id);
     half(field+2)
-}
-private fn access_value(m:u64,ref:u64,id:u64) -> u64 needs { native } {
-    let slot = field_slot(id);
-    let receiver = arg(1);
-    let shared = cell(slot) == 2;
-    let t = if shared { half(field_at(id)+2) } else { instance_field(id,receiver) };
-    let read = api(m,"get","(Ljava/lang/Object;)Ljava/lang/Object;");
-    let write = api(m,"set","(Ljava/lang/Object;Ljava/lang/Object;)V");
-    let read_int = api(m,"getInt","(Ljava/lang/Object;)I");
-    let write_int = api(m,"setInt","(Ljava/lang/Object;I)V");
-    if !((read || write) && object_type(t) || (read_int || write_int) && type_letter(t) == 73) {
-        reject_method(m)
-    };
-    check((get(FIELD_LINK,id)/65536 & 1) != 0 || prop(ref,ENABLED) != 0,"Java field is not accessible",id);
-    if write || write_int {
-        check((get(FIELD_LINK,id)/65536 & 16) == 0,"Cannot change a final Java field",id);
-        let value = checked_value(arg(2),t);
-        if shared { save(slot+1,value) } else { instance_set(receiver,id,value) };
-        0
-    } else { if shared { cell(slot+1) } else { instance_get(receiver,id) } }
 }
 fn reflective_field(m:u64,ref:u64) -> u64 needs { native } {
     let id = prop(ref,REPRESENTED);
@@ -180,7 +160,7 @@ fn reflective_field(m:u64,ref:u64) -> u64 needs { native } {
             api(m,"get","(Ljava/lang/Object;)Ljava/lang/Object;"),"Invalid Java atomic field accessor",0);
         if cell(FIELD_ACCESS) == 0 { save(FIELD_ACCESS,new_object(ATOMIC_FIELDS,owner)) };
         cell(FIELD_ACCESS)
-    } else { access_value(m,ref,id) }
+    } else { declared_access(m,ref,id) }
     }}}}}}}
 }
 // Only exact typed field operations on declared guest objects. The
@@ -217,10 +197,12 @@ fn field_op(m:u64) -> u64 needs { native } {
 fn atomic_field_op(code:u64) -> u64 needs { native } {
     check(arg(0) == cell(FIELD_ACCESS),"Invalid Java atomic field service",0);
     let token = pair(arg(2),arg(3));
+    let receiver = arg(1);
+    if receiver == 0 { null_pointer() } else {
+    if kind_of(receiver) == ARRAY { atomic_element(receiver,token,code) } else {
     let id = sat_sub(token,FIELD_TOKEN)/8;
     check(token >= FIELD_TOKEN && (token & 7) == 0 && id < cell(HDR_FIELDS) &&
         packed_get(sat_add(FIELD_ISSUED,id)) == 1,"Invalid Java field token",0);
-    let receiver = arg(1);
     let t = instance_field(id,receiver);
     let kind = code/8;
     let op = code & 7;
@@ -239,10 +221,54 @@ fn atomic_field_op(code:u64) -> u64 needs { native } {
             })
         };
         if op == 4 { old } else { bit(success) }
+    }}}
+}
+// Array operations use zero-based typed element offsets in the guest.
+// These are logical widths only, independent of the VM's storage layout.
+private fn atomic_array_stride(c:u64) -> u64 {
+    if c == 66 || c == 90 { 1 } else {
+    if c == 67 || c == 83 { 2 } else {
+    if c == 68 || c == 74 { 8 } else { 4 }}}
+}
+// Keep all 64 bits of the caller's offset until after the bounds check.
+// Field handles, untyped storage and raw address operations have no place
+// in this path. All reads and writes go through the normal array accessors.
+private fn atomic_element(ref:u64,offset:u64,code:u64) -> u64 needs { native } {
+    let c = array_element(ref);
+    let kind = code/8;
+    let stride = atomic_array_stride(c);
+    let index = offset/stride;
+    if (if kind == 0 { c != 76 && c != 91 } else { c != kind }) || offset % stride != 0 {
+        illegal_argument("Incompatible Java array operation")
+    } else {
+    if index >= array_size(ref) { array_index_error() } else {
+        let old = array_value(ref,index);
+        let op = code & 7;
+        let wide = stride == 8;
+        if op == 1 { old } else {
+            if op == 3 && old != (if wide { pair(arg(4),arg(5)) } else { arg(4) }) { 0 } else {
+                let i = if op == 3 { if wide { 6 } else { 5 } } else { 4 };
+                let next = if wide { pair(arg(i),arg(sat_add(i,1))) } else { arg(i) };
+                let success = store_array_item(ref,index,next);
+                if op == 4 { old } else { bit(success) }
+            }
+        }
+    }}
+}
+private fn atomic_array_layout(ref:u64,scale:bool) -> u64 needs { native } {
+    if ref == 0 { null_pointer() } else {
+        let t = prop(ref,REPRESENTED);
+        if kind_of(ref) != JAVA_CLASS || t >= cell(HDR_TYPES) || type_letter(t) != 91 {
+            illegal_argument("Expected a Java array class")
+        } else {
+            if scale { atomic_array_stride(type_second_letter(t)) } else { 0 }
+        }
     }
 }
 fn atomic_field_call(m:u64) -> u64 needs { native } {
     check(arg(0) == cell(FIELD_ACCESS),"Invalid Java atomic field service",0);
+    if api(m,"arrayBaseOffset","(Ljava/lang/Class;)I") { atomic_array_layout(arg(1),false) } else {
+    if api(m,"arrayIndexScale","(Ljava/lang/Class;)I") { atomic_array_layout(arg(1),true) } else {
     if api(m,"objectFieldOffset","(Ljava/lang/reflect/Field;)J") {
         let id = prop(arg(1),REPRESENTED);
         check(id != WORD && cell(field_slot(id)) == 1,"Expected a declared guest instance field",id);
@@ -252,5 +278,5 @@ fn atomic_field_call(m:u64) -> u64 needs { native } {
         let code = field_op(m);
         if code == 0 { reject_method(m) };
         atomic_field_op(code)
-    }
+    }}}
 }

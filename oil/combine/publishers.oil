@@ -1,0 +1,179 @@
+extern fn wrapped_property(wrapper:u64, subject:u64) -> unit needs {native};
+extern fn at_index(list:u64, index:u64, value:u64) -> bool needs {native};
+extern fn index_after(list:u64, value:u64) -> u64 needs {native};
+
+export fn noop() -> unit {}
+fn inactive(g:u64) -> u64 needs {native} { callback(g,"noop",0,0) }
+export fn unsubscribe(g:u64, list:u64, sub:u64) -> unit needs {native} {
+    remove(list,sub)
+}
+fn subscribe_list(g:u64, s:u64, sub:u64) -> u64 needs {native} {
+    let completed = prop(s,"completed");
+    if truth(completed) {
+        finish(sub,completed);
+        inactive(g)
+    } else {
+        let list = prop(s,"subscribers");
+        append(list,sub);
+        if flag(s,"hasValue") { emit(sub,prop(s,"value")) };
+        callback(g,"unsubscribe",list,sub)
+    }
+}
+
+// A send observes its original audience. Nested sends can add, remove or
+// complete subscriptions and take their own snapshot independently.
+fn broadcast(s:u64, v:u64) -> unit needs {native} {
+    let list = prop(s,"subscribers");
+    let count = size(list);
+    if count == 1 {
+        let sub = item(list,0);
+        if !flag(sub,"cancelled") && includes(list,sub) { deliver(sub,v) }
+    } else { if count > 1 {
+        let audience = slice(list,0,count);
+        let saved = mark();
+        let end = fold i in range(count) with slot = 0 {
+            reset(saved);
+            let sub = item(audience,i);
+            if flag(sub,"cancelled") { slot } else {
+                // A cancellation can shift every later subscriber. Find
+                // the new slot once and continue from the next position.
+                let next = if at_index(list,slot,sub) { sat_add(slot,1) } else { index_after(list,sub) };
+                if next == 0 { slot } else { deliver(sub,v); next }
+            }
+        };
+    }}
+}
+
+export fn subject_value(g:u64, s:u64, unused:u64, v:u64) -> unit needs {native} {
+    if !flag(s,"completed") {
+        if flag(s,"hasValue") {
+            if flag(s,"onWillChange") { notify(s,"onWillChange",v) };
+            put(s,"value",v)
+        };
+        broadcast(s,v)
+    }
+}
+export fn subject_completion(g:u64, s:u64, unused:u64, c:u64) -> unit needs {native} {
+    if !flag(s,"completed") {
+        let success = !truth(c) || is_text(c,"finished") || is_text(prop(c,"type"),"finished");
+        let result = completion(!success,if failed(c) { prop(c,"error") } else { c });
+        put(s,"completed",result);
+        let audience = drain(prop(s,"subscribers"));
+        let saved = mark();
+        for i in range(size(audience)) { reset(saved); finish(item(audience,i),result) }
+    }
+}
+
+fn subject_state(g:u64, kind:u64, initial:u64, meta:u64, hook:u64) -> u64 needs {native} {
+    let current = is_text(kind,"currentValue") || is_text(kind,"published");
+    let s = object();
+    put(s,"kind",kind);
+    put_bool(s,"hasValue",current);
+    put(s,"value",if current { initial } else { 0 });
+    put(s,"valueMeta",or_zero(meta));
+    put(s,"subscribers",array());
+    put(s,"completed",null_ref());
+    put(s,"onWillChange",fallback(hook,null_ref()));
+    bind(g,s,"send","subject_value",0);
+    bind(g,s,"sendCompletion","subject_completion",0);
+    s
+}
+fn new_subject(g:u64, kind:u64, value:u64, meta:u64) -> u64 needs {native} {
+    let name = if is_text(kind,"currentValue") { "CurrentValueSubject" } else {
+        if is_text(kind,"published") { "PublishedPublisher" } else { "PassthroughSubject" }
+    };
+    let s = subject_state(g,kind,value,meta,0);
+    register_publisher(g,name,s,s)
+}
+export fn subject(g:u64, spec:u64, initial:u64) -> u64 needs {native} {
+    if spec == 0 || is_text(spec,"passthrough") || is_text(spec,"PassthroughSubject") {
+        new_subject(g,text("passthrough"),0,0)
+    } else {
+    if is_text(spec,"currentValue") || is_text(spec,"CurrentValueSubject") {
+        new_subject(g,text("currentValue"),initial,0)
+    } else {
+    if is_text(spec,"published") || is_text(spec,"Published") {
+        new_subject(g,text("published"),initial,0)
+    } else {
+    if is_object(spec) && (has(spec,"kind") || has(spec,"value") || has(spec,"initialValue")) {
+        let current = has(spec,"initialValue") || has(spec,"value");
+        let kind = fallback(prop(spec,"kind"),text(if current { "currentValue" } else { "passthrough" }));
+        let v = prop(spec,if has(spec,"initialValue") { "initialValue" } else { "value" });
+        new_subject(g,kind,v,prop(spec,"valueMeta"))
+    } else { new_subject(g,text("currentValue"),spec,0) }}}}
+}
+export fn will_change(g:u64, hook:u64, unused:u64, v:u64) -> unit needs {native} {
+    if !is_nil(hook) { let ignored = call1(hook,v); };
+    if method(g,"bumpMutation") { let ignored = invoke0(g,"bumpMutation"); }
+}
+export fn published(g:u64, initial:u64, hook:u64) -> u64 needs {native} {
+    let s = subject_state(g,text("published"),initial,0,callback(g,"will_change",hook,0));
+    let subject_ref = register_publisher(g,"PublishedPublisher",s,s);
+    let wrapper = state("publishedWrapper");
+    put(wrapper,"publisherRef",subject_ref);
+    put(wrapper,"publisher",s);
+    wrapped_property(wrapper,s);
+    let ref = guest_object(g,"Published",wrapper);
+    put(wrapper,"ref",ref);
+    ref
+}
+export fn just(g:u64, v:u64) -> u64 needs {native} {
+    let s = state("just");
+    put(s,"output",v);
+    register_publisher(g,"Just",s,copy(s))
+}
+export fn empty(g:u64, immediate:u64) -> u64 needs {native} {
+    let s = state("empty");
+    put_bool(s,"completeImmediately",truth(immediate));
+    register_publisher(g,"Empty",s,s)
+}
+export fn failure(g:u64, error:u64) -> u64 needs {native} {
+    let s = state("fail");
+    put(s,"error",error);
+    register_publisher(g,"Fail",s,copy(s))
+}
+export fn erase(g:u64, source:u64) -> u64 needs {native} {
+    let s = state("any");
+    let upstream = publisher(g,source);
+    put(s,"upstream",if upstream == 0 { null_ref() } else { upstream });
+    register_publisher(g,"AnyPublisher",s,copy(s))
+}
+export fn publish(g:u32, source:u32, v:u32) -> bool needs {native} {
+    let pub = publisher(g,source);
+    if bound_to(pub,"send","subject_value") { subject_value(g,pub,0,v); true } else {
+    if method(pub,"send") { notify(pub,"send",v); true } else {
+    if is_text(prop(pub,"kind"),"publishedWrapper") && flag(pub,"publisher") {
+        notify(prop(pub,"publisher"),"send",v); true
+    } else { false }}}
+}
+export fn end_publisher(g:u64, source:u64, error:u64) -> bool needs {native} {
+    let pub = publisher(g,source);
+    if method(pub,"sendCompletion") {
+        notify(pub,"sendCompletion",completion(!is_nil(error),error)); true
+    } else { false }
+}
+
+export fn subscribe(g:u64, plan:u64, sub:u64) -> u64 needs {native} {
+    let kind = prop(plan,"kind");
+    if has(plan,"hasValue") { subscribe_list(g,plan,sub) } else {
+    if is_text(kind,"operator") { subscribe_operator(g,plan,sub) } else {
+    if is_text(kind,"notification") { subscribe_notification(g,plan,sub) } else {
+    if is_text(kind,"autoconnect") { subscribe_auto(g,plan,sub) } else {
+    if is_text(kind,"any") {
+        let source = prop(plan,"upstream");
+        if truth(source) { invoke1(source,"subscribe",sub) } else { inactive(g) }
+    } else {
+    if is_text(kind,"just") {
+        emit(sub,prop(plan,"output"));
+        finish(sub,finished());
+        inactive(g)
+    } else {
+    if is_text(kind,"empty") {
+        if flag(plan,"completeImmediately") { finish(sub,finished()) };
+        inactive(g)
+    } else {
+    if is_text(kind,"fail") {
+        finish(sub,completion(true,prop(plan,"error")));
+        inactive(g)
+    } else { subscribe_list(g,plan,sub) }}}}}}}}
+}

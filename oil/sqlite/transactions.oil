@@ -1,0 +1,131 @@
+const BUSY:u64 = 5;
+
+// A transaction uses its own store snapshot. Readers on other connections
+// see the last published version, including during a worker storage flush.
+extern fn by_key(obj:u64, key:u64) -> u64 needs {native};
+extern fn append(list:u64, value:u64) -> unit needs {native};
+extern fn put_bool(ref:u64, key:bytes, value:bool) -> unit needs {native};
+extern fn invoke2(owner:u64, method:bytes, a:u64, b:u64) -> u64 needs {native};
+extern fn sql_error(message:bytes, detail:u64) -> unit needs {native};
+
+private fn reserve_write(db:u64) -> unit needs {native} {
+    if truth(prop(db, "readOnly")) { fail(READONLY) };
+    let shared = prop(db, "shared");
+    check_file(prop(shared, "file"));
+    let writer = prop(shared, "writer");
+    if writer != 0 && !same(writer, db) { fail(BUSY) };
+    if size(prop(db, "txStack")) != 0 {
+        if number(db, "generation") != number(shared, "generation") { fail(BUSY) };
+        put(shared, "writer", db)
+    }
+}
+
+private fn begin(db:u64, stmt:u64, savepoint:bool) -> unit needs {native} {
+    let stack = prop(db, "txStack");
+    if size(stack) == 0 {
+        let shared = prop(db, "shared");
+        let immediate = !savepoint && !is_text(prop(stmt, "mode"), "DEFERRED");
+        if immediate { reserve_write(db) };
+        put_number(db, "generation", number(shared, "generation"));
+        put(db, "working", store_view(db_store(db)));
+        if immediate { put(shared, "writer", db) }
+    } else {
+        if !savepoint { sql_error("cannot start a transaction within a transaction", 0) }
+    };
+    let frame = object();
+    put(frame, "lastInsertRowid", prop(db, "lastInsertRowid"));
+    if savepoint {
+        put(frame, "name", prop(stmt, "name"));
+        put(frame, "dirty", prop(db, "dirty"));
+        put(frame, "tempDirty", prop(db, "tempDirty"));
+        put(frame, "snap", prop(db, "working"))
+    };
+    append(stack, frame)
+}
+
+private fn finish(db:u64, commit:bool) -> unit needs {native} {
+    let stack = prop(db, "txStack");
+    if size(stack) != 0 {
+        let shared = prop(db, "shared");
+        if commit { publish_changes(db, truth(prop(db, "dirty")), truth(prop(db, "tempDirty"))) };
+        if !commit { put(db, "lastInsertRowid", prop(item(stack, 0), "lastInsertRowid")) };
+        if same(prop(shared, "writer"), db) { put(shared, "writer", 0) };
+        put(db, "working", 0);
+        put_bool(db, "tempDirty", false);
+        put_number(stack, "length", 0);
+        put_bool(db, "dirty", false)
+    }
+}
+
+export fn close(db:u64) -> unit needs {native} {
+    finish(db, false);
+    put_bool(db, "closed", true)
+}
+
+private fn end_savepoint(db:u64, name:u64, release:bool) -> unit needs {native} {
+    let stack = prop(db, "txStack");
+    let slot = fold i in range(size(stack)) with found = 0 {
+        if same(prop(item(stack, i), "name"), name) { sat_add(i, 1) } else { found }
+    };
+    if slot == 0 { sql_error("no such savepoint: ", name) };
+    let index = sat_sub(slot, 1);
+    if release {
+        if index == 0 { finish(db, true) } else { put_number(stack, "length", index) }
+    } else {
+        let frame = item(stack, index);
+        put(db, "working", prop(frame, "snap"));
+        put(db, "tempDirty", prop(frame, "tempDirty"));
+        put(db, "lastInsertRowid", prop(frame, "lastInsertRowid"));
+        put(db, "dirty", prop(frame, "dirty"));
+        put_number(stack, "length", slot)
+    }
+}
+
+fn schema_count(store:u64) -> u64 needs {native} {
+    sat_add(map_size(prop(store, "tables")), sat_add(map_size(prop(store, "indexes")), map_size(prop(store, "views"))))
+}
+
+private fn change_schema_or_rows(db:u64, stmt:u64, kind:u64, bindings:u64) -> u64 needs {native} {
+    let store = db_store(db);
+    let dml = row_change(kind);
+    let before = if dml { 0 } else { schema_count(store) };
+    let temporary = temp_target(store, stmt, kind);
+    if !temporary { reserve_write(db) };
+    let stage = stage_statement(db, stmt, kind, dml);
+    let result = if dml { change_rows(db, stage, stmt, kind, bindings) } else { change_schema(db, stage, stmt, kind, bindings) };
+    let updated = if dml { number(db, "changes") != 0 }
+        else { has_prefix(kind, "ALTER_") || schema_count(stage) != before };
+    complete_statement(db, updated, temporary);
+    result
+}
+
+private fn pragma(db:u64, stmt:u64) -> u64 needs {native} {
+    let key = prop(stmt, "name");
+    let durable = is_text(key, "user_version") || is_text(key, "application_id") || is_text(key, "journal_mode");
+    let setting = durable && truth(prop(stmt, "hasValue"));
+    if setting { reserve_write(db) };
+    let settings = if setting { prop(stage_statement(db, stmt, text("PRAGMA"), false), "pragmas") } else {
+        if durable { prop(db_store(db), "pragmas") } else { prop(db, "settings") }
+    };
+    let before = if setting { by_key(settings, key) } else { 0 };
+    let result = execute_pragma(db, stmt, settings);
+    if setting { complete_statement(db, !same(before, by_key(settings, key)), false) };
+    result
+}
+
+fn execute(db:u64, stmt:u64, bindings:u64) -> u64 needs {native} {
+    let kind = prop(stmt, "kind");
+    if is_text(kind, "PRAGMA") { pragma(db, stmt) } else {
+    if is_text(kind, "BEGIN") || is_text(kind, "SAVEPOINT") {
+        begin(db, stmt, is_text(kind, "SAVEPOINT")); 0
+    } else {
+    if is_text(kind, "COMMIT") || is_text(kind, "ROLLBACK") {
+        if size(prop(db, "txStack")) == 0 { sql_error("no transaction is active", 0) };
+        finish(db, is_text(kind, "COMMIT")); 0
+    } else {
+    if is_text(kind, "RELEASE") || is_text(kind, "ROLLBACK_TO") {
+        end_savepoint(db, prop(stmt, "name"), is_text(kind, "RELEASE")); 0
+    } else {
+        change_schema_or_rows(db, stmt, kind, bindings)
+    }}}}
+}

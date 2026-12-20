@@ -1,0 +1,176 @@
+extern fn ended_callback(st:u64,player:u64,source:u64) -> u64 needs {native};
+
+private fn detach_source(player:u64) -> unit needs {native} {
+    let source = prop(player,"source");
+    if source != 0 {
+        put_null(player,"source");
+        put_null(source,"onended");
+        quiet(source,"stop");
+        quiet(source,"disconnect")
+    }
+}
+private fn teardown(player:u64) -> unit needs {native} {
+    detach_source(player);
+    quiet(prop(player,"panner"),"disconnect");
+    quiet(prop(player,"gain"),"disconnect")
+}
+fn stop(st:u64,id:u64) -> unit needs {native} {
+    let players = prop(st,"players");
+    let player = map_get(players,id);
+    if player != 0 {
+        put_bool(player,"stopped",true);
+        teardown(player);
+        map_delete(players,id)
+    }
+}
+fn stop_all(st:u64) -> unit needs {native} {
+    let ids = map_keys(prop(st,"players"));
+    for i in range(size(ids)) {
+        let saved = mark();
+        stop(st,item(ids,i));
+        reset(saved)
+    }
+}
+// Floating remainder for nonnegative playback positions. Scale by powers of
+// two so the duration's low bits survive even at a loop boundary.
+private fn position(offset:u64,duration:u64) -> u64 needs {native} {
+    if !f64_gt_bits(duration,0) || f64_lt_bits(offset,duration) { offset } else {
+    if f64_abs_bits(offset) >= INF { minus(offset,offset) } else {
+        save(1,offset);
+        save(2,duration);
+        while f64_le_bits(times(cell(2),TWO),offset) { save(2,times(cell(2),TWO)) };
+        while f64_ge_bits(cell(1),duration) {
+            let span = cell(2);
+            if f64_ge_bits(cell(1),span) { save(1,minus(cell(1),span)) };
+            save(2,times(span,HALF))
+        };
+        cell(1)
+    }}
+}
+fn pause(st:u64,id:u64) -> unit needs {native} {
+    let player = map_get(prop(st,"players"),id);
+    if player != 0 && !flag(player,"paused") {
+        let delta = minus(bits(prop(st,"ctx"),"currentTime"),bits(player,"startedAt"));
+        let elapsed = times(f64_max_bits(0,delta),bits(player,"rate"));
+        let offset = plus(bits(player,"pausedOffset"),elapsed);
+        let duration = bits(prop(player,"buffer"),"duration");
+        put(player,"pausedOffset",boxed(position(offset,duration)));
+        put_bool(player,"paused",true);
+        detach_source(player)
+    }
+}
+private fn set_volume(st:u64,player:u64,cmd:u64,target:u64) -> unit needs {native} {
+    let now = prop(prop(st,"ctx"),"currentTime");
+    let gain = prop(prop(player,"gain"),"gain");
+    let duration = optional_bits(cmd,"fadeDuration",0);
+    if f64_gt_bits(duration,0) && method(gain,"linearRampToValueAtTime") {
+        if method(gain,"setValueAtTime") { send2(gain,"setValueAtTime",prop(gain,"value"),now) };
+        send2(gain,"linearRampToValueAtTime",target,boxed(plus(float_bits(now),duration)))
+    } else { put(gain,"value",target) }
+}
+fn change(st:u64,cmd:u64,key:bytes) -> unit needs {native} {
+    let player = map_get(prop(st,"players"),prop(cmd,"playerId"));
+    if player != 0 {
+        let value = parameter(key,prop(cmd,key));
+        put(player,key,value);
+        if equal(key,"volume") { set_volume(st,player,cmd,value) } else {
+            let pan = equal(key,"pan");
+            let node = prop(player,if pan { "panner" } else { "source" });
+            if node != 0 { put(prop(node,if pan { "pan" } else { "playbackRate" }),"value",value) }
+        }
+    }
+}
+private fn start_source(st:u64,player:u64,when:u64,offset:u64) -> unit needs {native} {
+    let ctx = prop(st,"ctx");
+    let source = invoke0(ctx,"createBufferSource");
+    let buffer = prop(player,"buffer");
+    put(source,"buffer",buffer);
+    put(prop(source,"playbackRate"),"value",prop(player,"rate"));
+    put_bool(source,"loop",f64_lt_bits(bits(player,"loops"),0));
+    send1(source,"connect",fallback(prop(player,"panner"),prop(player,"gain")));
+    put(player,"source",source);
+    put(player,"startedAt",prop(ctx,"currentTime"));
+    put(source,"onended",ended_callback(st,player,source));
+    let duration = bits(buffer,"duration");
+    let safe = if f64_gt_bits(duration,0) {
+        clamp(offset,0,f64_max_bits(0,minus(duration,seconds(1))))
+    } else { f64_max_bits(0,offset) };
+    send2(source,"start",boxed(when),boxed(safe))
+}
+// A source can complete after a pause, replacement or disposal. Only the
+// still-current source may consume a repeat or finish its owning player.
+export fn ended(st:u64,player:u64,source:u64) -> unit needs {native} {
+    if same(prop(player,"source"),source) && !flag(player,"stopped") &&
+        !flag(player,"paused") && !flag(st,"disposed") {
+        let loops = bits(player,"loops");
+        let remaining = bits(player,"remainingLoops");
+        if f64_gt_bits(loops,0) && f64_gt_bits(remaining,0) {
+            put(player,"remainingLoops",boxed(minus(remaining,ONE)));
+            start_source(st,player,0,0)
+        } else {
+            if f64_ge_bits(loops,0) {
+                teardown(player);
+                let id = prop(player,"playerId");
+                map_delete(prop(st,"players"),id);
+                let options = prop(st,"options");
+                if method(options,"onEnded") { send2(options,"onEnded",id,boolean_ref(true)) }
+            }
+        }
+    }
+}
+fn begin_play(st:u64,request:u64,cmd:u64) -> unit needs {native} {
+    let existing = map_get(prop(st,"players"),prop(cmd,"playerId"));
+    let offset = prop(cmd,"offset");
+    let resume = if flag(existing,"paused") && offset == 0 { prop(existing,"pausedOffset") }
+        else { boxed(f64_max_bits(0,optional_bits(cmd,"offset",0))) };
+    if existing != 0 { teardown(existing) };
+    put(request,"existing",existing);
+    put(request,"offset",resume)
+}
+private fn setting(cmd:u64,existing:u64,key:bytes,default_value:u64) -> u64 needs {native} {
+    parameter(key,fallback(prop(cmd,key),fallback(prop(existing,key),integer(default_value))))
+}
+private fn create_player(st:u64,cmd:u64,request:u64,buffer:u64) -> u64 needs {native} {
+    let ctx = prop(st,"ctx");
+    let existing = prop(request,"existing");
+    let volume = setting(cmd,existing,"volume",1);
+    let pan = setting(cmd,existing,"pan",0);
+    let rate = setting(cmd,existing,"rate",1);
+    let loops = if is_number(prop(cmd,"loops")) { f64_trunc_bits(bits(cmd,"loops")) } else { 0 };
+    let gain = invoke0(ctx,"createGain");
+    put(prop(gain,"gain"),"value",volume);
+    send1(gain,"connect",prop(st,"master"));
+    let player = object();
+    put(player,"playerId",prop(cmd,"playerId"));
+    put(player,"buffer",buffer);
+    put_null(player,"source");
+    if method(ctx,"createStereoPanner") {
+        let panner = invoke0(ctx,"createStereoPanner");
+        put(prop(panner,"pan"),"value",pan);
+        send1(panner,"connect",gain);
+        put(player,"panner",panner)
+    };
+    put(player,"gain",gain);
+    put(player,"volume",volume);
+    put(player,"pan",pan);
+    put(player,"rate",rate);
+    put(player,"loops",boxed(loops));
+    put(player,"remainingLoops",if f64_gt_bits(loops,0) { boxed(loops) } else { integer(0) });
+    put(player,"pausedOffset",prop(request,"offset"));
+    put_bool(player,"paused",false);
+    put_bool(player,"stopped",false);
+    player
+}
+fn finish_play(st:u64,request:u64,decoded:u64) -> unit needs {native} {
+    let buffer = fallback(decoded,prop(prop(request,"existing"),"buffer"));
+    if buffer != 0 && prop(st,"master") != 0 {
+        let cmd = prop(request,"cmd");
+        let player = create_player(st,cmd,request,buffer);
+        map_set(prop(st,"players"),prop(cmd,"playerId"),player);
+        let at = prop(cmd,"atTime");
+        let when = if is_number(at) && f64_gt_bits(float_bits(at),bits(prop(st,"ctx"),"currentTime")) {
+            float_bits(at)
+        } else { 0 };
+        start_source(st,player,when,bits(request,"offset"))
+    }
+}

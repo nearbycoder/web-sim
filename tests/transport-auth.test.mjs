@@ -26,7 +26,8 @@ test('web authentication callbacks must match the requested route and unique sta
   assert.equal(matchesAuthCallback(secure, 'https://example.test/wrong'), false)
 })
 
-const compiler = ['clang', 'ld64.lld'].every(command => spawnSync(command, ['--version']).status === 0)
+const compiler = process.permission?.has('child') !== false &&
+  ['clang', 'ld64.lld'].every(command => spawnSync(command, ['--version']).status === 0)
 test('CryptoKit, Foundation data and URL query items round-trip in ARM64 guest memory',
   { skip: !compiler }, async t => {
   const binary = await compileUIKit('examples/uikit/Tally.m')

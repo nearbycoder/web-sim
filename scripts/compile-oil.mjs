@@ -11,9 +11,14 @@ const requested=args.filter(n=>!n.startsWith('--'))
 const dirs=requested.length?requested:readdirSync('oil',{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>d.name).sort()
 // 8,192 u64 cells per 64 KiB page. Use smaller heaps only for modules
 // whose entire address range is bounded. The compiler checks every access.
-const budgets=new Map([['iosdraw',208],['guestworker',1],['capture',1],['engines',1],['device',1],['dexhost',1],['uiview',1],['iosui',1],['agent',1],['system',131],['performance',225]])
+const budgets=new Map([
+  ['iosdraw',208],['guestworker',1],['capture',1],['engines',1],['device',1],['dexhost',1],
+  ['swiftdata',1],['combine',1],['iosservices',1],['iosaudio',1],['audiohost',1],['webview',1],['network',1],['cryptokit',1],
+  ['quartz',1],['spritekit',1],['launcher',1],
+  ['uiview',1],['iosui',1],['agent',1],['system',131],['performance',225],['motion',2],['filetypes',1],['sqlite',1],
+])
 // Packed workspaces also permit checked byte loads, scans and moves.
-const packed=new Map([['dex',2048],['arena',434],['ipa',146],['foundation',64],['stream',1],['swift',32]])
+const packed=new Map([['dex',2048],['arena',434],['ipa',146],['foundation',64],['stream',1],['swift',32],['jit',12]])
 const compiler='.work/sim-oil-wasm'
 const inputs=['scripts/oil/compiler.sh','scripts/oil/host-abi.patch','scripts/oil/input.sha256']
 if(!existsSync(compiler)||inputs.some(file=>statSync(file).mtimeMs>statSync(compiler).mtimeMs))
@@ -25,8 +30,9 @@ for(const name of dirs) {
   if(!sources.length)throw new Error('No Oil sources for '+name)
   const flags=budgets.has(name)?['--cell-pages='+budgets.get(name)]:
     packed.has(name)?['--workspace-pages='+packed.get(name)]:[]
-  // Wide mode gives DEX a 2 MiB frontend and four pages of interned literals.
+  // Wide mode gives DEX a 3 MiB frontend and four pages of interned literals.
   if(name==='dex')flags.push('--wide-literals')
+  if(name==='views'||name==='foundation')flags.push('--intern-literals')
   const binary=execFileSync(compiler,['--runtime','--locations',...flags,...sources],{
     stdio:['ignore','pipe','inherit'],maxBuffer:3*1024*1024
   })

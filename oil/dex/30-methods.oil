@@ -1,4 +1,4 @@
-// Reflective dispatch is bounded to public, emulated SDK methods. A
+// Reflective dispatch is bounded to guest methods and emulated SDK methods. A
 // handle is a guest object, never a host function or property name.
 const JAVA_METHOD:u64 = 89;
 const CREATE_ASYNC:u64 = 1;
@@ -8,6 +8,8 @@ const CURRENT_JAVA_THREAD:u64 = 4;
 const GET_RUNTIME:u64 = 5;
 const SDK_WINDOW:u64 = 6;
 const SDK_EXTENSION:u64 = 7;
+const GUEST_METHOD:u64 = 9;
+const SDK_POOL_POLICY:u64 = 10;
 const LOOKUP_LO:u64 = 968720;
 const LOOKUP_HI:u64 = 968721;
 
@@ -15,8 +17,11 @@ private fn window_owner(k:u64) -> bool { k >= SIDECAR_PROVIDER && k <= SIDECAR_F
 // method_ids are ordered by declaring type. Match the overload by its
 // parameter types and validate the complete signature before invocation.
 fn window_first_method(t:u64) -> u64 needs { native } {
+    if cell(DEX_FILES) != 0 { link_sdk_methods(t); 0 } else { sorted_first_method(t) }
+}
+private fn sorted_first_method(t:u64) -> u64 needs { native } {
     save(LOOKUP_LO,0);
-    save(LOOKUP_HI,dword(88));
+    save(LOOKUP_HI,cell(HDR_METHODS));
     while cell(LOOKUP_LO) < cell(LOOKUP_HI) {
         let mid = sat_add(cell(LOOKUP_LO),cell(LOOKUP_HI))/2;
         if method_type(mid) < t { save(LOOKUP_LO,sat_add(mid,1)) } else { save(LOOKUP_HI,mid) }
@@ -27,15 +32,20 @@ fn window_first_method(t:u64) -> u64 needs { native } {
 // only metadata for the signatures that its typed dispatcher supports.
 // Reflection cannot invoke the field service or access native addresses.
 private fn field_signature(id:u64) -> bool needs { native } {
-    api(id,"objectFieldOffset","(Ljava/lang/reflect/Field;)J") || field_op(id) != 0
+    api(id,"objectFieldOffset","(Ljava/lang/reflect/Field;)J") || api(id,"arrayBaseOffset","(Ljava/lang/Class;)I") ||
+        api(id,"arrayIndexScale","(Ljava/lang/Class;)I") || field_op(id) != 0
 }
 private fn sdk_method(t:u64,name:u64,types:u64) -> u64 needs { native } {
     save(LOOKUP_LO,window_first_method(t));
     save(LOOKUP_HI,0);
-    while cell(LOOKUP_LO) < dword(88) {
+    while cell(LOOKUP_LO) < cell(HDR_METHODS) {
         let id = cell(LOOKUP_LO);
         charge(1);
-        if method_type(id) != t { break };
+        if method_type(id) != t {
+            if cell(DEX_FILES) == 0 { break };
+            bump(LOOKUP_LO,1);
+            continue
+        };
         if equals(name,method_name(id)) && !matches(name,"<init>") && !matches(name,"<clinit>") &&
             argument_signature(id,types) && (platform(t) != ATOMIC_FIELDS || field_signature(id)) { save(LOOKUP_HI,sat_add(id,1)); break };
         bump(LOOKUP_LO,1)
@@ -51,10 +61,29 @@ private fn sdk_method(t:u64,name:u64,types:u64) -> u64 needs { native } {
     }
 }
 
-fn factory_handle(t:u64,name:u64,parameters:u64) -> u64 needs { native } {
+fn factory_handle(t:u64,name:u64,parameters:u64,declared:bool) -> u64 needs { native } {
     let k = platform(t);
     let size = if parameters == 0 { 0 } else { array_size(parameters) };
-    if definition(t) == 0 && (window_owner(k) || k == ATOMIC_FIELDS) {
+    if name == 0 { null_pointer() } else {
+    if definition(t) != 0 { guest_method(t,name,parameters,declared) } else {
+    // Android 35 has neither the String encodedLength extension nor the
+    // Java Platform Module System queried by portable JVM libraries.
+    // An absent method is catchable even when unsupported reflection is fatal.
+    if (k == JAVA_STRING && matches(name,"encodedLength")) || (k == JAVA_CLASS && matches(name,"getModule")) {
+        raise(new_object(NO_CONSTRUCTOR,type_named(text("Ljava/lang/NoSuchMethodException;")))); 0
+    } else {
+    if k == SCHEDULED_POOL && (matches(name,"setRemoveOnCancelPolicy") || matches(name,"getRemoveOnCancelPolicy")) {
+        let setter = matches(name,"setRemoveOnCancelPolicy");
+        if size != bit(setter) || setter && cell(array_entry(parameters,0)) != primitive_type(BOOLEAN) {
+            raise(new_object(NO_CONSTRUCTOR,type_named(text("Ljava/lang/NoSuchMethodException;")))); 0
+        } else {
+            let ref = new_object(JAVA_METHOD,WORD);
+            set(ref,REPRESENTED,t); set(ref,TITLE,name);
+            set(ref,ORDINAL,SDK_POOL_POLICY); set(ref,ARRAY_LENGTH,size);
+            ref
+        }
+    } else {
+    if window_owner(k) || k == ATOMIC_FIELDS {
         if k >= EXTENSION_PROVIDER { extension_method(t,k,name,parameters,size) }
         else { sdk_method(t,name,parameters) }
     } else {
@@ -72,13 +101,41 @@ fn factory_handle(t:u64,name:u64,parameters:u64) -> u64 needs { native } {
         if k == VIEW_OBSERVER && matches(name,"dispatchOnScrollChanged") { 8 } else { 0 }
         }}}}}
     };
-    if factory == 0 || definition(t) != 0 { unhandled("reflective method",descriptor(t),name) };
+    if factory == 0 { unhandled("reflective method",descriptor(t),name) };
     let ref = new_object(JAVA_METHOD,WORD);
     set(ref,REPRESENTED,t);
     set(ref,TITLE,name);
     set(ref,ORDINAL,factory);
     ref
-    }
+    }}}}}
+}
+// The signature may occur only in a reflective lookup. Never depend on a
+// matching direct method reference being present in the DEX method table.
+private fn pool_reflection(m:u64,ref:u64) -> u64 needs { native } {
+    let size = prop(ref,ARRAY_LENGTH);
+    if api(m,"getReturnType","()Ljava/lang/Class;") { primitive_type(if size == 0 { BOOLEAN } else { VOID_CLASS }) } else {
+    if api(m,"getModifiers","()I") { 1 } else {
+    if api(m,"isAccessible","()Z") { prop(ref,ENABLED) } else {
+    if api(m,"setAccessible","(Z)V") { set(ref,ENABLED,bit(arg(1) != 0)); 0 } else {
+    if api(m,"getParameterCount","()I") { size } else {
+    if api(m,"getParameterTypes","()[Ljava/lang/Class;") {
+        let result = array_create(return_type(method_proto(m)),size);
+        if size != 0 { save(array_entry(result,0),primitive_type(BOOLEAN)) };
+        result
+    } else {
+    if api(m,"invoke","(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;") {
+        let pool = arg(1);
+        let items = arg(2);
+        let n = if items == 0 { 0 } else { array_size(items) };
+        if pool == 0 { null_pointer() } else {
+        if kind_of(pool) != SCHEDULED_POOL || n != size || n == 1 && kind_of(cell(array_entry(items,0))) != BOOLEAN {
+            illegal_argument("Invalid scheduled executor method arguments")
+        } else {
+        if size == 0 { boolean_box(prop(pool,REMOVE_ON_CANCEL) != 0) } else {
+            set(pool,REMOVE_ON_CANCEL,prop(cell(array_entry(items,0)),TITLE)); 0
+        }}}
+    } else { reject_method(m); 0 }
+    }}}}}}
 }
 private fn window_invoke(id:u64,k:u64,shared:bool,receiver:u64,items:u64) -> u64 needs { native } {
     let p = method_proto(id);
@@ -137,7 +194,7 @@ private fn extension_parameter(types:u64,i:u64) -> u64 needs { native } {
     let item = cell(array_entry(types,i));
     if kind_of(item) != JAVA_CLASS { WORD } else {
         let t = prop(item,REPRESENTED);
-        if t < dword(64) { t } else { WORD }
+        if t < cell(HDR_TYPES) { t } else { WORD }
     }
 }
 private fn extension_method(t:u64,k:u64,name:u64,types:u64,size:u64) -> u64 needs { native } {
@@ -200,6 +257,8 @@ fn method_call(m:u64,ref:u64) -> u64 needs { native } {
     let t = prop(ref,REPRESENTED);
     if api(m,"getName","()Ljava/lang/String;") { prop(ref,TITLE) } else {
     if api(m,"getDeclaringClass","()Ljava/lang/Class;") { class_for(t) } else {
+    if prop(ref,ORDINAL) == GUEST_METHOD { guest_method_metadata(m,ref) } else {
+    if prop(ref,ORDINAL) == SDK_POOL_POLICY { pool_reflection(m,ref) } else {
     if prop(ref,ORDINAL) == SDK_WINDOW { window_reflection(m,ref,t) } else {
     if prop(ref,ORDINAL) == SDK_EXTENSION { extension_reflection(m,ref,t) } else {
     if api(m,"getReturnType","()Ljava/lang/Class;") {
@@ -226,5 +285,154 @@ fn method_call(m:u64,ref:u64) -> u64 needs { native } {
         if id == CURRENT_JAVA_THREAD { current_thread() } else { java_runtime() }
         }}}}
     } else { reject_method(m); 0 }}}
-    }}}}}
+    }}}}}}}
+}
+
+// Guest classes have their own declaration lists. Only actual declarations
+// participate, so an absent optional API produces NoSuchMethodException
+// even when the caller holds a DEX reference with the same name.
+private fn guest_method_handle(id:u64) -> u64 needs { native } {
+    let ref=new_object(JAVA_METHOD,WORD);
+    set(ref,REPRESENTED,method_type(id)); set(ref,TITLE,method_name(id));
+    set(ref,ORDINAL,GUEST_METHOD); set(ref,IDENTIFIER,id);
+    ref
+}
+private fn already_listed(methods:u64,id:u64) -> bool needs { native } {
+    let n=prop(methods,ARRAY_LENGTH);
+    charge(n);
+    let found=fold i in range(n) with entry=prop(methods,MEMBERS) {
+        let other=get(entry,2);
+        if method_name(other)==method_name(id) && method_proto(other)==method_proto(id) { entry }
+        else { cell(entry) }
+    };
+    found!=0
+}
+private fn collect_methods(t:u64,methods:u64,interfaces:u64,declared:bool,inherited:bool) -> unit needs { native } {
+    let def=definition(t);
+    if def!=0 {
+        save(LOOKUP_LO,cell(class_slot(t)+1));
+        while cell(LOOKUP_LO)!=0 {
+            charge(1);
+            let id=sat_sub(cell(LOOKUP_LO),1);
+            let flags=method_flags(id);
+            if (declared || (flags & 1)!=0) && !(inherited && (flags & 8)!=0) &&
+                !matches(method_name(id),"<init>") && !matches(method_name(id),"<clinit>") &&
+                (declared || !already_listed(methods,id)) { append_item(methods,id) };
+            save(LOOKUP_LO,cell(method_slot(id)+2))
+        };
+        if !declared {
+            let list=referenced_data(sat_add(def,12));
+            let count=count_types(list);
+            charge(count);
+            for i in range(count) {
+                let parent=type_at(list,i);
+                let key=sat_add(65536,parent);
+                if member_get(interfaces,key,0)==0 {
+                    check(prop(interfaces,ARRAY_LENGTH)<512,"DEX interface hierarchy limit exceeded",t);
+                    member_set(interfaces,key,1);
+                    append_item(interfaces,parent)
+                }
+            }
+        }
+    }
+}
+// Resolve declarations from the most specific class outwards before
+// considering interface defaults. Static interface methods stay local.
+fn guest_method_list(m:u64,t:u64,declared:bool) -> u64 needs { native } {
+    let methods=new_object(LIST,WORD);
+    let interfaces=new_object(LIST,WORD);
+    let end=fold i in range(32) with current=t {
+        if current==WORD || definition(current)==0 { WORD } else {
+            collect_methods(current,methods,interfaces,declared,false);
+            if declared { WORD } else { superclass(current) }
+        }
+    };
+    check(end==WORD,"DEX method hierarchy is cyclic or too deep",t);
+    for i in range(512) {
+        if i>=prop(interfaces,ARRAY_LENGTH) { break };
+        collect_methods(member_get(interfaces,i,0),methods,interfaces,false,true)
+    };
+    let count=prop(methods,ARRAY_LENGTH);
+    let array=array_create(return_type(method_proto(m)),count);
+    let rest=fold i in range(count) with entry=prop(methods,MEMBERS) {
+        save(array_entry(array,sat_sub(count,sat_add(i,1))),guest_method_handle(get(entry,2)));
+        cell(entry)
+    };
+    array
+}
+private fn guest_method(t:u64,name:u64,types:u64,declared:bool) -> u64 needs { native } {
+    save(LOOKUP_LO,t);
+    save(LOOKUP_HI,0);
+    for depth in range(32) {
+        let owner=cell(LOOKUP_LO);
+        if owner==WORD || definition(owner)==0 { break };
+        save(LOOKUP_HI,cell(class_slot(owner)+1));
+        while cell(LOOKUP_HI)!=0 {
+            charge(1);
+            let id=sat_sub(cell(LOOKUP_HI),1);
+            if (declared || (method_flags(id) & 1)!=0) && equals(name,method_name(id)) &&
+                !matches(name,"<init>") && !matches(name,"<clinit>") && argument_signature(id,types) { break };
+            save(LOOKUP_HI,cell(method_slot(id)+2))
+        };
+        if cell(LOOKUP_HI)!=0 || declared { break };
+        save(LOOKUP_LO,superclass(owner))
+    };
+    if cell(LOOKUP_HI)==0 {
+        raise(new_object(NO_CONSTRUCTOR,type_named(text("Ljava/lang/NoSuchMethodException;")))); 0
+    } else { guest_method_handle(sat_sub(cell(LOOKUP_HI),1)) }
+}
+private fn guest_method_metadata(m:u64,ref:u64) -> u64 needs { native } {
+    let id=prop(ref,IDENTIFIER);
+    let p=method_proto(id);
+    if annotation_api(m) { method_annotations(m,id) } else {
+    if api(m,"getReturnType","()Ljava/lang/Class;") { class_for(return_type(p)) } else {
+    if api(m,"getParameterCount","()I") { count_types(parameters(p)) } else {
+    if api(m,"getParameterTypes","()[Ljava/lang/Class;") {
+        let params=parameters(p);
+        let n=count_types(params);
+        let result=array_create(return_type(method_proto(m)),n);
+        for i in range(n) { save(array_entry(result,i),class_for(type_at(params,i))) };
+        result
+    } else {
+    if api(m,"getModifiers","()I") { method_flags(id) & 65535 } else {
+    if api(m,"isAccessible","()Z") { prop(ref,ENABLED) } else {
+    if api(m,"setAccessible","(Z)V") { set(ref,ENABLED,bit(arg(1)!=0)); 0 } else {
+    if api(m,"isSynthetic","()Z") { bit((method_flags(id) & 4096)!=0) } else {
+    if api(m,"isVarArgs","()Z") { bit((method_flags(id) & 128)!=0) } else {
+    if api(m,"isBridge","()Z") { bit((method_flags(id) & 64)!=0) } else { reject_method(m); 0 }
+    }}}}}}}}}
+}
+fn reflection_target(ref:u64,receiver:u64,args:u64) -> u64 needs { native } {
+    let id=prop(ref,IDENTIFIER);
+    let owner=method_type(id);
+    let flags=dword(sat_add(definition(owner),4));
+    let shared=(method_flags(id) & 8)!=0;
+    if prop(ref,ENABLED)==0 && !reflection_access(id,owner,flags) {
+        raise(new_object(ILLEGAL_ACCESS,type_named(text("Ljava/lang/IllegalAccessException;")))); WORD
+    } else {
+    if !shared && receiver==0 { let rejected=null_pointer(); WORD } else {
+    if !shared && !assignable(receiver,owner) || !reflection_args(id,args) {
+        let rejected=illegal_argument("Invalid Java method arguments"); WORD
+    } else {
+    if shared || (method_flags(id) & 2)!=0 { id } else {
+        let target=virtual_method(type_of(receiver),id);
+        if target==0 { reject_method(id) };
+        sat_sub(target,1)
+    }}}}
+}
+fn reflection_result(ref:u64) -> u64 needs { native } {
+    let t=return_type(method_proto(prop(ref,IDENTIFIER)));
+    reflection_box(t,cell(RESULT))
+}
+fn reflection_box(t:u64,bits:u64) -> u64 needs { native } {
+    let c=type_letter(t);
+    if c==86 { 0 } else {
+    if object_type(t) { bits } else {
+        bundle_box(reflection_wrapper(c),bits)
+    }}
+}
+fn reflection_wrapper(c:u64) -> u64 {
+    if c==90 { BOOLEAN } else { if c==66 { BYTE } else { if c==67 { CHARACTER } else {
+    if c==83 { SHORT } else { if c==73 { INTEGER } else { if c==74 { LONG } else {
+    if c==70 { FLOAT } else { if c==68 { DOUBLE } else { 0 }}}}}}}}
 }

@@ -1,0 +1,118 @@
+// The VM bridge resolves the symbol once, then supplies only the operation
+// ID, register contents and guest memory. No guest addresses survive cleanup.
+private fn error_pointer(guest:u64, state:u64, entry:u64) -> u64 needs {native} {
+    if entry == 0 {
+        if number(state, "emptyErrPtr") == 0 {
+            put_number(state, "emptyErrPtr", guest_cstring(guest, error_text(NOMEM)))
+        };
+        number(state, "emptyErrPtr")
+    } else {
+        let cache = prop(entry, "errmsgCache");
+        let message = prop(prop(entry, "db"), "lastErrmsg");
+        if !same(prop(cache, "msg"), message) {
+            put(cache, "msg", message);
+            put_number(cache, "ptr", guest_cstring(guest, message))
+        };
+        number(cache, "ptr")
+    }
+}
+
+private fn database_status(guest:u64, state:u64, op:u64) -> unit needs {native} {
+    let entry = map_get(prop(state, "dbs"), integer(vm_pointer(guest, 0)));
+    let db = prop(entry, "db");
+    if op == API_ERRMSG { vm_ret(guest, error_pointer(guest, state, entry)) };
+    if op == API_ERRCODE || op == API_EXTENDED_ERRCODE {
+        vm_ret32(guest, if db == 0 { NOMEM } else { number(db, "lastErrcode") })
+    };
+    if op == API_ERRSTR {
+        let code = vm_word(guest, 0);
+        let message = error_text(code);
+        let value = if message == 0 { text("unknown error") } else { message };
+        vm_ret(guest, cached_string(guest, prop(state, "errstrPtrs"), vm_int(guest, 0), value))
+    };
+    if op == API_CHANGES { vm_ret32(guest, number(db, "changes")) };
+    if op == API_TOTAL_CHANGES { vm_ret32(guest, number(db, "totalChanges")) };
+    if op == API_LAST_INSERT_ROWID { vm_ret64(guest, prop(db, "lastInsertRowid")) };
+    if op == API_BUSY_TIMEOUT {
+        if db != 0 {
+            let raw = vm_word(guest, 1);
+            let ms = if raw >= 2147483648 { 0 } else { raw };
+            put_number(db, "busyTimeout", ms);
+            put(prop(db, "settings"), "busy_timeout", int_value(ms))
+        };
+        vm_ret32(guest, OK)
+    };
+    if op == API_GET_AUTOCOMMIT { vm_ret32(guest, if size(prop(db, "txStack")) == 0 { 1 } else { 0 }) }
+}
+
+private fn library_call(guest:u64, state:u64, op:u64) -> unit needs {native} {
+    if op == API_LIBVERSION {
+        if number(state, "libversionPtr") == 0 { put_number(state, "libversionPtr", guest_cstring(guest, version())) };
+        vm_ret(guest, number(state, "libversionPtr"))
+    };
+    if op == API_LIBVERSION_NUMBER { vm_ret32(guest, 3045000) };
+    if op == API_THREADSAFE { vm_ret32(guest, 1) };
+    if op == API_EXTENDED_RESULT_CODES || op == API_INITIALIZE || op == API_SHUTDOWN
+        || op == API_CONFIG || op == API_INTERRUPT { vm_ret32(guest, OK) }
+}
+
+private fn statement_call(guest:u64, state:u64, key:u64, op:u64) -> unit needs {native} {
+    let entry = map_get(prop(state, "stmts"), key);
+    let stmt = prop(entry, "stmt");
+    if op == API_STEP { vm_ret32(guest, if stmt == 0 { MISUSE } else { step_statement(stmt) }) };
+    if op == API_RESET { vm_ret32(guest, if stmt == 0 { OK } else { reset_statement(stmt) }) };
+    if op == API_FINALIZE { guest_finalize(state, key, entry); vm_ret32(guest, OK) };
+    if op == API_CLEAR_BINDINGS {
+        if stmt == 0 { vm_ret32(guest, MISUSE) } else { clear_bindings(stmt); vm_ret32(guest, OK) }
+    };
+    if op >= API_BIND_NULL && op <= API_BIND_ZEROBLOB64 { vm_ret32(guest, guest_bind(guest, stmt, op)) };
+    if op >= API_BIND_PARAMETER_COUNT && op <= API_STMT_BUSY { vm_ret(guest, statement_info(guest, entry, op)) };
+    if op >= API_COLUMN_COUNT && op <= API_COLUMN_BYTES { guest_column(guest, stmt, op) }
+}
+
+export fn dispatch(guest:u64, op:u64) -> unit needs {native} {
+    let state = guest_state(guest);
+    if op == API_OPEN || op == API_OPEN_V2 { vm_ret32(guest, guest_open(guest, state, op)) } else {
+    if op >= API_FREE { library_call(guest, state, op) } else {
+    if op >= API_ERRMSG { database_status(guest, state, op) } else {
+        let key = integer(vm_pointer(guest, 0));
+        if op == API_CLOSE || op == API_CLOSE_V2 { guest_close(state, key); vm_ret32(guest, OK) } else {
+        if op == API_PREPARE_V2 || op == API_PREPARE_V3 { vm_ret32(guest, guest_prepare(guest, state, key, op)) } else {
+        if op == API_EXEC { vm_ret32(guest, guest_exec(guest, state, key)) }
+        else { statement_call(guest, state, key, op) }}}
+    }}}
+}
+
+// Exceptions leave the VM registers intact. Recover only calls that convert
+// failures to SQLite result codes. Let unrelated VM exceptions propagate.
+export fn dispatch_error(guest:u64, op:u64, error:u64, sql:bool) -> bool needs {native} {
+    let state = guest_state(guest);
+    let code = number(error, "code");
+    if op == API_OPEN || op == API_OPEN_V2 {
+        if !sql { false } else { vm_ret32(guest, install_database(guest, state, 0, error)); true }
+    } else {
+    if op >= API_BIND_NULL && op <= API_BIND_ZEROBLOB64 {
+        vm_ret32(guest, if sql { code } else { RANGE });
+        true
+    } else {
+        let key = integer(vm_pointer(guest, 0));
+        if op == API_STEP {
+            let stmt = prop(map_get(prop(state, "stmts"), key), "stmt");
+            if stmt == 0 { false } else { vm_ret32(guest, step_error(stmt, error)); true }
+        } else {
+        if op == API_EXEC || op == API_PREPARE_V2 || op == API_PREPARE_V3 {
+            let db = prop(map_get(prop(state, "dbs"), key), "db");
+            if db == 0 { false } else {
+                abort_statement(db);
+                let message = prop(error, "message");
+                set_error(db, code, message);
+                if op == API_EXEC {
+                    let output = vm_pointer(guest, 4);
+                    if output != 0 { vm_put(guest, output, guest_cstring(guest, message)) }
+                };
+                vm_ret32(guest, code);
+                true
+            }
+        } else { false }}
+    }}
+}

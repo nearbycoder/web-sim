@@ -1,0 +1,219 @@
+// The host owns immutable preset records and opaque names. Match using
+// doubles to retain boundary behavior before rounding to device precision.
+record Scale(preset:u64,margin:u64);
+extern fn location_presets() -> u64 needs {native};
+extern fn type_presets() -> u64 needs {native};
+extern fn float_bits(value:u64) -> u64 needs {native};
+extern fn hardware_value(index:u64,value:i64) -> i64 needs {native};
+extern fn is_text(value:u64,expected:bytes) -> bool needs {native};
+extern fn lower(value:u64) -> u64 needs {native};
+extern fn invoke1(owner:u64,method:bytes,value:u64) -> u64 needs {native};
+extern fn biometric_time() -> u64 needs {native};
+extern fn biometric_attempt(time:u64) -> unit needs {native};
+
+export fn dynamic_type(scale:u64) -> u64 needs {native} {
+    let presets = type_presets();
+    let value = if finite(scale) { float_bits(scale) } else { f64_from_i64_bits(1) };
+    let best = fold i in range(size(presets)&255) with nearest = Scale(0,0) {
+        let preset = item(presets,i);
+        let delta = f64_abs_bits(f64_sub_bits(value,float_bits(prop(preset,"scale"))));
+        if nearest.preset == 0 || f64_lt_bits(delta,nearest.margin) { Scale(preset,delta) } else { nearest }
+    };
+    best.preset
+}
+private fn near(a:u64,b:u64) -> bool needs {native} {
+    let distance = f64_abs_bits(f64_sub_bits(a,float_bits(b)));
+    f64_lt_bits(distance,f64_div_bits(f64_from_i64_bits(1),f64_from_i64_bits(2000)))
+}
+export fn match_location(lat:u64,lon:u64) -> u64 needs {native} {
+    if !finite(lat) || !finite(lon) { 0 } else {
+        let presets = location_presets();
+        let x = float_bits(lat);
+        let y = float_bits(lon);
+        fold i in range(size(presets)&255) with found = 0 {
+            if found != 0 { found } else {
+                let place = item(presets,i);
+                if near(x,prop(place,"latitude")) && near(y,prop(place,"longitude")) { place } else { 0 }
+            }
+        }
+    }
+}
+private fn known_place(key:u64) -> u64 needs {native} {
+    let presets = location_presets();
+    fold i in range(size(presets)&255) with known = 0 {
+        let place = item(presets,i);
+        if same(key,prop(place,"preset")) { place } else { known }
+    }
+}
+private fn trimmed(value:u64) -> u64 needs {native} {
+    if is_string(value) {
+        let result = invoke0(value,"trim");
+        if truth(result) { result } else { 0 }
+    } else { 0 }
+}
+private fn coordinate(value:u64,field:u64) -> u64 needs {native} {
+    let unit = hardware_unit(field);
+    reading(hardware_value(field,scaled(value,unit)),unit)
+}
+private fn location(key:u64,name:u64,lat:u64,lon:u64) -> u64 needs {native} {
+    let result = object();
+    put(result,"preset",fallback(key,text("custom")));
+    put(result,"name",fallback(name,text("Custom")));
+    put(result,"latitude",lat);
+    put(result,"longitude",lon);
+    result
+}
+fn location_from_hardware(record:u64) -> u64 needs {native} {
+    let lat = prop(record,"latitude");
+    let lon = prop(record,"longitude");
+    let place = match_location(lat,lon);
+    location(prop(place,"preset"),prop(place,"name"),lat,lon)
+}
+fn restore_location(record:u64,input:u64) -> unit needs {native} {
+    let valid = is_record(input) && finite(prop(input,"latitude")) && finite(prop(input,"longitude"));
+    let result = if valid {
+        let lat = coordinate(prop(input,"latitude"),8);
+        let lon = coordinate(prop(input,"longitude"),9);
+        let key = trimmed(prop(input,"preset"));
+        let known = known_place(key);
+        let place = if known != 0 { known } else { match_location(lat,lon) };
+        let name = if is_text(key,"custom") { 0 } else { prop(place,"name") };
+        location(fallback(key,prop(place,"preset")),fallback(trimmed(prop(input,"name")),name),lat,lon)
+    } else { location_from_hardware(record) };
+    put(host_state(),"location",result)
+}
+export fn current_location() -> u64 needs {native} {
+    let state = host_state();
+    if prop(state,"location") == 0 { put(state,"location",location_from_hardware(prop(state,"hardware"))) };
+    copy(prop(state,"location"))
+}
+private fn selected_place(input:u64) -> u64 needs {native} {
+    let lat_input = prop(input,"latitude");
+    let lon_input = prop(input,"longitude");
+    let key = trimmed(prop(input,"preset"));
+    let known = known_place(key);
+    let specified = finite(lat_input) || finite(lon_input);
+    let base = if known != 0 && !specified { known } else { prop(host_state(),"location") };
+    let lat = coordinate(if finite(lat_input) { lat_input } else { prop(base,"latitude") },8);
+    let lon = coordinate(if finite(lon_input) { lon_input } else { prop(base,"longitude") },9);
+    let matched = match_location(lat,lon);
+    let preset = if key == 0 { prop(matched,"preset") } else {
+        if known != 0 && specified && !same(known,matched) { 0 } else { key }
+    };
+    let place = if key == 0 { matched } else { if preset == 0 { 0 } else { known } };
+    location(preset,fallback(trimmed(prop(input,"name")),prop(place,"name")),lat,lon)
+}
+private fn named_place(input:u64) -> u64 needs {native} {
+    let name = trimmed(input);
+    let known = if name == 0 { 0 } else { known_place(lower(name)) };
+    if known != 0 { copy(known) } else {
+        let prior = prop(host_state(),"location");
+        location(0,name,prop(prior,"latitude"),prop(prior,"longitude"))
+    }
+}
+private fn notify(owner:u64,callback:bytes,payload:u64) -> unit needs {native} {
+    if truth(prop(owner,callback)) { let sent = invoke1(owner,callback,payload); }
+}
+export fn set_location(owner:u64,input:u64,app:u64) -> u64 needs {native} {
+    let result = if is_string(input) { named_place(input) } else { selected_place(input) };
+    let patch = object();
+    put(patch,"latitude",prop(result,"latitude"));
+    put(patch,"longitude",prop(result,"longitude"));
+    let state = host_state();
+    patch_hardware(prop(state,"hardware"),patch);
+    put(state,"location",result);
+    record_configuration(patch);
+    // Neither listeners nor their log records may mutate device state.
+    let applied = current_location();
+    event(app,"device.location",copy(applied));
+    notify(owner,"onLocation",copy(applied));
+    applied
+}
+
+private fn identity(record:u64) -> u64 needs {native} {
+    text(if is_text(prop(record,"biometricsKind"),"touchId") { "touchId" } else { "faceId" })
+}
+private fn enrolled(record:u64) -> bool needs {native} {
+    let value = prop(record,"biometricsEnrolled");
+    !is_boolean(value) || truth(value)
+}
+fn restore_biometrics(record:u64,input:u64) -> unit needs {native} {
+    put_bool(record,"biometricsEnrolled",enrolled(input));
+    put(record,"biometricsKind",identity(input));
+    put(record,"biometricsResult",text("idle"))
+}
+fn patch_biometrics(record:u64,patch:u64) -> unit needs {native} {
+    let flag = prop(patch,"biometricsEnrolled");
+    if is_boolean(flag) {
+        put(record,"biometricsEnrolled",flag);
+        if !truth(flag) { put(record,"biometricsResult",text("idle")) }
+    };
+    let kind = prop(patch,"biometricsKind");
+    if is_text(kind,"faceId") || is_text(kind,"touchId") { put(record,"biometricsKind",kind) };
+    let result = prop(patch,"biometricsResult");
+    if is_text(result,"idle") || is_text(result,"matched") || is_text(result,"failed") {
+        put(record,"biometricsResult",result)
+    }
+}
+export fn biometrics() -> u64 needs {native} {
+    let hw = prop(host_state(),"hardware");
+    let state = object();
+    put_bool(state,"enrolled",enrolled(hw));
+    put(state,"kind",identity(hw));
+    put(state,"lastResult",fallback(prop(hw,"biometricsResult"),text("idle")));
+    put_number(state,"lastEventTime",biometric_time());
+    state
+}
+export fn set_enrollment(flag:u64,kind:u64) -> u64 needs {native} {
+    let patch = object();
+    put_bool(patch,"biometricsEnrolled",truth(flag));
+    put(patch,"biometricsResult",text("idle"));
+    if truth(kind) { put(patch,"biometricsKind",kind) };
+    let record = prop(host_state(),"hardware");
+    configure_device(record,patch);
+    let fields = object();
+    put_bool(fields,"enrolled",truth(flag));
+    put(fields,"kind",identity(record));
+    event(text("system"),"biometrics.enrolled",fields);
+    biometrics()
+}
+export fn authenticate(owner:u64,matched:u64,app:u64,kind:u64) -> u64 needs {native} {
+    let record = prop(host_state(),"hardware");
+    let active_kind = fallback(kind,identity(record));
+    let enabled = enrolled(record);
+    let ok = enabled && truth(matched);
+    let result = text(if ok { "matched" } else { "failed" });
+    let time = now_ms();
+    biometric_attempt(time);
+    put(record,"biometricsKind",active_kind);
+    put(record,"biometricsResult",result);
+    let details = object();
+    put_bool(details,"enrolled",enabled);
+    put_bool(details,"matched",ok);
+    put(details,"kind",active_kind);
+    put(details,"result",result);
+    if !enabled { put(details,"reason",text("not_enrolled")) };
+    event(app,"biometrics.attempt",details);
+    save();
+    let outcome = object();
+    put_bool(outcome,"ok",ok);
+    put_bool(outcome,"enrolled",enabled);
+    put(outcome,"kind",active_kind);
+    put(outcome,"result",result);
+    put(outcome,"app",app);
+    put_number(outcome,"time",time);
+    notify(owner,"onBiometrics",outcome);
+    outcome
+}
+export fn shake_device(owner:u64,app:u64,source:u64) -> u64 needs {native} {
+    let payload = object();
+    put(payload,"app",app);
+    put(payload,"source",source);
+    put_number(payload,"time",now_ms());
+    let details = object();
+    put(details,"source",source);
+    put(details,"time",prop(payload,"time"));
+    event(app,"device.shake",details);
+    notify(owner,"onShake",payload);
+    payload
+}

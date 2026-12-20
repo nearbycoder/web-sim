@@ -1,0 +1,113 @@
+// LIKE and GLOB share an iterative matcher. Only the latest wildcard can
+// absorb more input, so long guest strings need neither recursion nor a
+// table of all string/pattern pairs. Offsets are measured in UTF-16 units.
+const INPUT:u64 = 3;
+const PATTERN:u64 = 4;
+const STAR_INPUT:u64 = 5;
+const STAR_PATTERN:u64 = 6;
+const MATCHED:u64 = 7;
+const CLASS_POS:u64 = 8;
+const CLASS_HIT:u64 = 9;
+const CLASS_PREV:u64 = 10;
+
+extern fn sql_boolean(result:bool) -> u64 needs {native};
+extern fn utf8_size(ref:u64) -> u64 needs {native};
+
+// A closing bracket just after '[' or '[^' is a literal. A range follows
+// a literal and must end before the closing bracket. Zero means no match.
+private fn char_class(pattern:u64, start:u64, c:u64) -> u64 needs {native} {
+    let negate = code_point(pattern, start) == 94;
+    let first = if negate { sat_add(start, 1) } else { start };
+    let bracket = code_point(pattern, first) == 93;
+    save(CLASS_POS, if bracket { sat_add(first, 1) } else { first });
+    save(CLASS_HIT, if bracket && c == 93 { 1 } else { 0 });
+    save(CLASS_PREV, 0);
+    while true {
+        let i = cell(CLASS_POS);
+        let current = code_point(pattern, i);
+        if current == 0 || current == 93 { break };
+        let next = next_char(i, current);
+        let end = code_point(pattern, next);
+        if current == 45 && cell(CLASS_PREV) != 0 && end != 93 && end != 0 {
+            if c >= cell(CLASS_PREV) && c <= end { save(CLASS_HIT, 1) };
+            save(CLASS_PREV, 0);
+            save(CLASS_POS, next_char(next, end))
+        } else {
+            if current == c { save(CLASS_HIT, 1) };
+            save(CLASS_PREV, current);
+            save(CLASS_POS, next)
+        }
+    };
+    if code_point(pattern, cell(CLASS_POS)) == 93 && (cell(CLASS_HIT) != 0) != negate {
+        sat_add(cell(CLASS_POS), 1)
+    } else { 0 }
+}
+
+private fn match_one(pattern:u64, i:u64, c:u64, pc:u64, escape:u64, glob:bool, fold_case:bool) -> u64 needs {native} {
+    if glob && pc == 91 { char_class(pattern, sat_add(i, 1), c) } else {
+    if pc != escape && pc == (if glob { 63 } else { 95 }) { sat_add(i, 1) } else {
+        let at_char = if pc == escape { next_char(i, pc) } else { i };
+        let literal = code_point(pattern, at_char);
+        if literal == c || (fold_case && ascii_fold(literal) == ascii_fold(c)) {
+            next_char(at_char, literal)
+        } else { 0 }
+    }}
+}
+
+private fn matches_pattern(value:u64, pattern:u64, escape:u64, glob:bool, fold_case:bool) -> bool needs {native} {
+    let wildcard = if glob { 42 } else { 37 };
+    save(INPUT, 0);
+    save(PATTERN, 0);
+    save(STAR_PATTERN, 0);
+    save(MATCHED, 0);
+    while true {
+        let i = cell(INPUT);
+        let j = cell(PATTERN);
+        let c = code_point(value, i);
+        let pc = code_point(pattern, j);
+        if pc == wildcard && pc != escape {
+            save(PATTERN, sat_add(j, 1));
+            save(STAR_PATTERN, cell(PATTERN));
+            save(STAR_INPUT, i);
+            continue
+        };
+        if c == 0 {
+            if pc == 0 { save(MATCHED, 1) };
+            break
+        };
+        let next = if pc == 0 { 0 } else { match_one(pattern, j, c, pc, escape, glob, fold_case) };
+        if next != 0 {
+            save(INPUT, next_char(i, c));
+            save(PATTERN, next)
+        } else {
+            if cell(STAR_PATTERN) == 0 { break };
+            let star = cell(STAR_INPUT);
+            save(STAR_INPUT, next_char(star, code_point(value, star)));
+            save(INPUT, cell(STAR_INPUT));
+            save(PATTERN, cell(STAR_PATTERN))
+        }
+    };
+    cell(MATCHED) != 0
+}
+
+fn pattern_result(value:u64, pattern:u64, escape:u64, has_escape:bool, glob:bool, negative:bool, settings:u64) -> u64 needs {native} {
+    if has_escape && escape == 0 { 0 } else {
+        let esc = if has_escape { as_text(escape) } else { 0 };
+        let code = if has_escape { code_point(esc, 0) } else { 0 };
+        if has_escape && (code == 0 || size(esc) != next_char(0, code)) {
+            sql_error("ESCAPE expression must be a single character", 0)
+        };
+        if value == 0 || pattern == 0 { 0 } else {
+            let p = as_text(pattern);
+            if size(p) > 16666 && utf8_size(p) > 50000 { sql_error("LIKE or GLOB pattern too complex", 0) };
+            let fold_case = !glob && !truth(prop(settings, "case_sensitive_like"));
+            sql_boolean(matches_pattern(as_text(value), p, code, glob, fold_case) != negative)
+        }
+    }
+}
+
+export fn pattern_function(name:u64, args:u64, settings:u64) -> u64 needs {native} {
+    let glob = is_text(name, "GLOB");
+    if size(args) != 2 && (glob || size(args) != 3) { sql_error("wrong number of arguments to function ", name) };
+    pattern_result(item(args, 1), item(args, 0), item(args, 2), size(args) == 3, glob, false, settings)
+}

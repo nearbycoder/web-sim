@@ -1,0 +1,210 @@
+record FilterTest(node:u64, key:u64, op:u64, rhs:u64, kind:u64, insensitive:bool, diacritic:bool);
+
+extern fn trim(s:u64) -> u64 needs {native};
+extern fn trunc(v:u64) -> u64 needs {native};
+extern fn predicate_fn(fn_ref:u64, record:u64) -> bool needs {native};
+extern fn nested_predicate(g:u64, pred:u64, record:u64) -> bool needs {native};
+
+fn integral_spec(spec:u64) -> bool needs {native} {
+    is_text(spec,"d") || is_text(spec,"i") || is_text(spec,"ld") || is_text(spec,"lld") ||
+    is_text(spec,"u") || is_text(spec,"lu") || is_text(spec,"llu")
+}
+fn floating_spec(spec:u64) -> bool needs {native} {
+    is_text(spec,"f") || is_text(spec,"lf") || is_text(spec,"g")
+}
+private fn argument(g:u64, node:u64, record:u64, args:u64) -> u64 needs {native} {
+    let i = number(node,"index");
+    let raw = if i < size(args) { item(args,i) } else { 0 };
+    let v = if truth(g) { unbox(g,raw) } else { raw };
+    let spec = prop(node,"spec");
+    if is_text(spec,"@") { v } else {
+    if is_text(spec,"K") { path(g,record,stringify(coalesce(v,text("")))) } else {
+    if is_text(spec,"li") || integral_spec(spec) { if is_nil(v) { null_ref() } else { trunc(v) } } else {
+    if floating_spec(spec) { if is_nil(v) { null_ref() } else { numeric(v) } } else {
+    if is_text(spec,"s") { if is_nil(v) { null_ref() } else { stringify(v) } }
+    else { v }}}}}
+}
+private fn scalar_value(g:u64, node:u64, kind:u64, record:u64, args:u64) -> u64 needs {native} {
+    if kind == OP_LITERAL { prop(node,"value") } else {
+    if kind == OP_KEYPATH { path(g,record,prop(node,"path")) } else {
+    if kind == OP_ARGUMENT { argument(g,node,record,args) } else { 0 }}}
+}
+private fn eval_value(g:u64, node:u64, record:u64, args:u64) -> u64 needs {native} {
+    let kind = node_code(node,"type");
+    if kind != OP_COLLECTION { scalar_value(g,node,kind,record,args) } else {
+        let result = array();
+        let sources = single(prop(node,"items"));
+        let targets = single(result);
+        let saved = mark();
+        while size(sources) != 0 {
+            reset(saved);
+            let src = top(sources);
+            let out = top(targets);
+            let offset = size(out);
+            if offset == size(src) {
+                let source = pop(sources);
+                let target = pop(targets);
+                continue
+            };
+            let child = item(src,offset);
+            let child_type = node_code(child,"type");
+            if child_type == OP_COLLECTION {
+                let nested = array();
+                append(out,nested);
+                append(sources,prop(child,"items"));
+                append(targets,nested)
+            } else { append(out,scalar_value(g,child,child_type,record,args)) }
+        };
+        reset(saved);
+        result
+    }
+}
+private fn leaf(g:u64, node:u64, kind:u64, record:u64, args:u64) -> bool needs {native} {
+    if kind == OP_CONST { flag(node,"value") } else {
+    if kind == OP_TRUTHY { truth(eval_value(g,prop(node,"expr"),record,args)) } else {
+    if kind == OP_COMPARE {
+        let lhs = eval_value(g,prop(node,"lhs"),record,args);
+        let rhs = eval_value(g,prop(node,"rhs"),record,args);
+        comparison(node,lhs,rhs)
+    } else { false }}}
+}
+private fn logical(kind:u64) -> bool {
+    kind == OP_NEGATE || kind == OP_BOTH || kind == OP_EITHER
+}
+
+// Delay the right operand until its value is needed. The stack and cursor
+// belong to this evaluation, even if a getter runs another predicate.
+private fn eval_tree(g:u64, node:u64, record:u64, args:u64) -> bool needs {native} {
+    let stack = array();
+    let cursor = object();
+    put(cursor,"next",node);
+    let saved = mark();
+    while true {
+        reset(saved);
+        let current = prop(cursor,"next");
+        let op = node_code(current,"type");
+        if logical(op) {
+            append(stack,current);
+            put(cursor,"next",prop(current,if op == OP_NEGATE { "expr" } else { "left" }));
+            continue
+        };
+        put_bool(cursor,"result",leaf(g,current,op,record,args));
+        put(cursor,"next",0);
+        while size(stack) != 0 {
+            reset(saved);
+            let parent = pop(stack);
+            let test = node_code(parent,"type");
+            let last = flag(cursor,"result");
+            if test == OP_NEGATE { put_bool(cursor,"result",!last) } else {
+                if (test == OP_BOTH) == last {
+                    put(cursor,"next",prop(parent,"right"));
+                    break
+                }
+            }
+        };
+        if prop(cursor,"next") == 0 { break }
+    };
+    reset(saved);
+    flag(cursor,"result")
+}
+
+// Most requests contain a single test or a pair of comparisons. Evaluate
+// those without allocating a traversal stack for every row.
+private fn eval_ast(g:u64, node:u64, record:u64, args:u64) -> bool needs {native} {
+    let kind = node_code(node,"type");
+    if !logical(kind) { leaf(g,node,kind,record,args) } else {
+        let negated = kind == OP_NEGATE;
+        let left = prop(node,if negated { "expr" } else { "left" });
+        let first = node_code(left,"type");
+        if logical(first) { eval_tree(g,node,record,args) } else {
+            let result = leaf(g,left,first,record,args);
+            if negated { !result } else {
+            if result != (kind == OP_BOTH) { result } else {
+                let right = prop(node,"right");
+                let second = node_code(right,"type");
+                if logical(second) { eval_tree(g,right,record,args) } else { leaf(g,right,second,record,args) }
+            }}
+        }
+    }
+}
+
+// A fetch walks a list of model objects. Resolve the shape of a simple
+// comparison once for the list. Values, arguments and guest references
+// stay live, and short-circuiting still controls access to the next field.
+private fn filter_test(node:u64) -> FilterTest needs {native} {
+    let general = FilterTest(node,0,0,0,0,false,false);
+    if node == 0 || node_code(node,"type") != OP_COMPARE || flag(node,"quantifier") { general } else {
+        let lhs = prop(node,"lhs");
+        let key = prop(lhs,"path");
+        let rhs = prop(node,"rhs");
+        let kind = node_code(rhs,"type");
+        if node_code(lhs,"type") != OP_KEYPATH || !truth(key) || is_text(key,"SELF") || is_text(key,"self") ||
+            contains(key,".") || has_prefix(key,"@") || kind == OP_COLLECTION { general } else {
+            let opts = comparison_options(node);
+            let value = if kind == OP_LITERAL { prop(rhs,"value") } else { rhs };
+            FilterTest(node,key,node_code(node,"op"),value,kind,opts.insensitive,opts.diacritic)
+        }
+    }
+}
+private fn matches(g:u64, test:FilterTest, record:u64, args:u64) -> bool needs {native} {
+    if test.key == 0 { eval_ast(g,test.node,record,args) } else {
+        let lhs = direct_model_field(g,record,test.key);
+        let rhs = if test.kind == OP_LITERAL { test.rhs } else { scalar_value(g,test.rhs,test.kind,record,args) };
+        compare(test.op,lhs,rhs,Options(test.insensitive,test.diacritic))
+    }
+}
+fn filter_ast(g:u64, list:u64, ast:u64, args:u64) -> u64 needs {native} {
+    let op = node_code(ast,"type");
+    let pair = op == OP_BOTH || op == OP_EITHER;
+    let first = filter_test(if pair { prop(ast,"left") } else { ast });
+    let second = filter_test(if pair { prop(ast,"right") } else { 0 });
+    let result = array();
+    let saved = mark();
+    for i in range(size(list)) {
+        reset(saved);
+        let obj = item(list,i);
+        let left = matches(g,first,obj,args);
+        let keep = if pair && left == (op == OP_BOTH) { matches(g,second,obj,args) } else { left };
+        if keep { append(result,obj) }
+    };
+    reset(saved);
+    result
+}
+
+private fn compound(g:u64, pred:u64, record:u64) -> bool needs {native} {
+    let subs = prop(pred,"subpredicates");
+    let op = prop(pred,"compoundType");
+    let and_op = same(op,integer(1));
+    if same(op,integer(0)) { size(subs) == 0 || !nested_predicate(g,item(subs,0),record) } else {
+    if and_op || same(op,integer(2)) {
+        let saved = mark();
+        let stop = fold i in range(size(subs)) with done = false {
+            reset(saved);
+            done || (own(subs,integer(i)) && nested_predicate(g,item(subs,i),record) != and_op)
+        };
+        stop != and_op
+    } else { true }}
+}
+export fn evaluate_state(g:u64, pred:u64, record:u64) -> bool needs {native} {
+    let kind = prop(pred,"predicateKind");
+    if !truth(pred) { true } else {
+    if is_text(kind,"value") { flag(pred,"constantValue") } else {
+    if is_text(kind,"function") { truth(invoke1(pred,"fn",record)) } else {
+    if is_text(kind,"compound") { compound(g,pred,record) }
+    else { eval_ast(g,prop(pred,"ast"),record,prop(pred,"args")) }}}}
+}
+
+fn string_predicate(format_ref:u64) -> u64 needs {native} {
+    if is_string(format_ref) && truth(trim(format_ref)) { parsed(format_ref) } else { 0 }
+}
+fn evaluate_prepared(g:u64, record:u64, spec:u64, args:u64, ast:u64) -> bool needs {native} {
+    if ast != 0 { eval_ast(g,ast,record,args) } else {
+    if is_boolean(spec) { truth(spec) } else {
+    if is_function(spec) { predicate_fn(spec,record) } else {
+    if is_object(spec) && is_text(prop(spec,"kind"),"predicate") { evaluate_state(g,spec,record) } else {
+    if is_object(spec) && method(spec,"evaluate") { truth(invoke1(spec,"evaluate",record)) }
+    else { true }}}}}
+}
+export fn evaluate(g:u32, record:u32, spec:u32, args:u32) -> bool needs {native} {
+    evaluate_prepared(g,record,spec,args,string_predicate(spec))
+}

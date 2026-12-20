@@ -1,0 +1,148 @@
+// Encode five bytes into the eight ASCII digits of one little-endian word.
+// The immutable graph ends at cell 1087. A 10 KiB chunk starts at cell 2048
+// and its 16 KiB encoding at cell 4096. Neither area holds any guest handles.
+const INPUT:u64 = 2048;
+const OUTPUT:u64 = 4096;
+const CHUNK:u64 = 10240;
+
+extern fn tag_index(mime:bool) -> u64 needs {native};
+extern fn utf8(value:u64) -> u64 needs {native};
+extern fn decode_bytes(start:u64, count:u64) -> u64 needs {native};
+extern fn copy_bytes(source:u64, offset:u64, start:u64, count:u64) -> unit needs {native};
+extern fn numeric_item(list:u64, index:u64) -> u64 needs {native};
+extern fn join(list:u64, separator:bytes) -> u64 needs {native};
+
+export fn extension_class() -> bytes { "public.filename-extension" }
+export fn mime_class() -> bytes { "public.mime-type" }
+
+fn index_tags(n:u64, tags:u64, mime:bool) -> unit needs {native} {
+    let table = tag_index(mime);
+    for i in range(size(tags)) {
+        let key = item(tags,i);
+        let matches = map_get(table,key);
+        if matches == 0 { map_set(table,key,singleton(integer(n))) }
+        else { append(matches,integer(n)) }
+    }
+}
+
+private fn extension_tag(raw:u64) -> u64 needs {native} {
+    let value = trimmed(raw);
+    if !truth(value) || includes(value,text("/")) || includes(value,text("\\")) { 0 } else {
+        let start = if has_prefix(value,".") {
+            fold i in range(size(value)) with n = 0 {
+                if n == i && code_unit(value,i) == 46 { sat_add(n,1) } else { n }
+            }
+        } else { 0 };
+        if start == size(value) { 0 } else {
+            lower(if start == 0 { value } else { slice(value,start,size(value)) })
+        }
+    }
+}
+private fn mime_tag(raw:u64) -> u64 needs {native} {
+    if !is_string(raw) { 0 } else {
+        let end = index_of(raw,";");
+        let value = if end == size(raw) { raw } else { slice(raw,0,end) };
+        if includes(value,text("/")) { lower(trim(value)) } else { 0 }
+    }
+}
+
+private fn octet(i:u64) -> u64 needs {native} {
+    let shift = cell((i & 7) * 8);
+    if shift == 0 { 0 } else { (cell(INPUT + (i / 8 & 2047)) / shift) & 255 }
+}
+private fn digit(n:u64) -> u64[0..=255] {
+    byte_or("abcdefghkmnpqrstuvwxyz0123456789",n & 31,0)
+}
+private fn encode_word(at:u64) -> u64 needs {native} {
+    let a = octet(at);
+    let b = octet(wrap_add(at,1));
+    let c = octet(wrap_add(at,2));
+    let d = octet(wrap_add(at,3));
+    let e = octet(wrap_add(at,4));
+    let lo = digit(a / 8) | digit((a & 7) * 4 | b / 64) * 256 |
+             digit(b / 2) * 65536 | digit((b & 1) * 16 | c / 16) * 16777216;
+    let hi = digit((c & 15) * 2 | d / 128) | digit(d / 4) * 256 |
+             digit((d & 3) * 8 | e / 32) * 65536 | digit(e) * 16777216;
+    lo | (hi & 4294967295) * 4294967296
+}
+private fn slug(payload:u64) -> u64 needs {native} {
+    let source = utf8(payload);
+    let n = size(source);
+    let parts = singleton(text("dyn.a"));
+    for i in range(sat_add(n,CHUNK - 1) / CHUNK) {
+        let offset = wrap_mul(i,CHUNK);
+        let left = sat_sub(n,offset);
+        let count = if left < CHUNK { left } else { CHUNK };
+        let words = sat_add(count,4) / 5;
+        copy_bytes(source,offset,INPUT * 8,count);
+        for j in range(words) {
+            let saved = put_cell(OUTPUT + (j & 2047), encode_word(wrap_mul(j,5)));
+        };
+        append(parts,decode_bytes(OUTPUT * 8,sat_add(wrap_mul(count,8),4) / 5));
+        for j in range(words) {
+            let cleared = put_cell(OUTPUT + (j & 2047), 0);
+        };
+        for j in range(sat_add(count,7) / 8) {
+            let cleared = put_cell(INPUT + (j & 2047), 0);
+        }
+    };
+    join(parts,"")
+}
+
+private fn synthesize(tag:u64, group:u64, parent:u64) -> u64 needs {native} {
+    let base = parent_or_data(parent);
+    let id = slug(format("%1=%2;super=%3",group,tag,base));
+    let ext = if is_text(group,extension_class()) { tag } else { 0 };
+    let mime = if is_text(group,mime_class()) { tag } else { 0 };
+    dynamic_type(id,base,ext,mime)
+}
+
+// A plural lookup returns all declarations in catalog order, without
+// manufacturing a dynamic type. A singular lookup takes the first match.
+private fn matches(tag:u64, mime:bool, parent:u64, results:u64) -> u64 needs {native} {
+    let options = map_get(tag_index(mime),tag);
+    let ancestor = ordinal(parent);
+    fold i in range(size(options)) with first = 0 {
+        let n = numeric_item(options,i);
+        if (first == 0 || results != 0) && (!truth(parent) || (ancestor != 0 && builtin_conforms(n,ancestor))) {
+            let entry = catalog_entry(n);
+            if results != 0 { append(results,entry) };
+            if first == 0 { entry } else { first }
+        } else { first }
+    }
+}
+
+fn by_tag(raw:u64, mime:bool, parent:u64) -> u64 needs {native} {
+    let direct = matches(raw,mime,parent,0);
+    if direct != 0 { direct } else {
+        let tag = if mime { mime_tag(raw) } else { extension_tag(raw) };
+        if tag == 0 { 0 } else {
+            // A leading dot can expose more whitespace and dots. Normalize
+            // the lookup key again but retain the original dynamic tag.
+            let key = if mime || same(trim(tag),tag) { tag } else { extension_tag(tag) };
+            let found = if same(key,raw) { 0 } else { matches(key,mime,parent,0) };
+            if found != 0 { found } else {
+                synthesize(tag,text(if mime { mime_class() } else { extension_class() }),parent)
+            }
+        }
+    }
+}
+fn resolve_tag(raw:u64, group:u64, parent:u64) -> u64 needs {native} {
+    if is_text(group,extension_class()) { by_tag(raw,false,parent) }
+    else { if is_text(group,mime_class()) { by_tag(raw,true,parent) }
+    else {
+        let key = trimmed(raw);
+        let class_name = trimmed(group);
+        if truth(key) && truth(class_name) { synthesize(key,class_name,parent) } else { 0 }
+    } }
+}
+
+fn types_for_tag(raw:u64, group:u64, parent:u64) -> u64 needs {native} {
+    let result = array();
+    let mime = is_text(group,mime_class());
+    if mime || is_text(group,extension_class()) {
+        let tag = if mime { mime_tag(raw) } else { extension_tag(raw) };
+        if tag != 0 { let first = matches(tag,mime,parent,result); }
+    };
+    result
+}

@@ -1,0 +1,212 @@
+// The worker advances _mediaTimeSec only while the app is visible. An
+// independent guest starts on the monotonic host clock.
+extern fn clock_seconds() -> u64 needs {native};
+extern fn float_in(i:u64) -> u64 needs {native};
+extern fn write_float(i:u64) -> unit needs {native};
+extern fn add_ref(s:u64,h:u64) -> unit needs {native};
+extern fn delete_ref(s:u64,h:u64) -> unit needs {native};
+extern fn format(pattern:bytes,a:u64,b:u64) -> u64 needs {native};
+extern fn fire_link(target:u64,selector:u64,p:u64) -> unit needs {native};
+extern fn cadence(link:u64) -> bool needs {native};
+
+fn valid_number(v:u64) -> bool needs {native} {
+    is_number(v) && f64_abs_bits(real_bits(v))<INF
+}
+fn media_time() -> u64 needs {native} {
+    let stored=prop(runtime_state(),"_mediaTimeSec");
+    if valid_number(stored) { real_bits(stored) } else { clock_seconds() }
+}
+fn set_time(request:u64) -> u64 needs {native} {
+    let t=if valid_number(request) { real_bits(request) } else { media_time() };
+    set_real(runtime_state(),"_mediaTimeSec",t);
+    t
+}
+fn output_float(i:u64,bits:u64) -> unit needs {native} { save(0,bits); write_float(i) }
+export fn dispatch(name:bytes) -> bool needs {native} {
+    if equal(name,"_CACurrentMediaTime") { scalar(media_time()) } else {
+    if equal(name,"_CAFrameRateRangeMake") {
+        let lo=float_in(0);
+        let hi=float_in(1);
+        let pref=float_in(2);
+        output_float(0,lo); output_float(1,hi); output_float(2,pref);
+        true
+    } else {
+    if equal(name,"_CAFrameRateRangeIsEqualToRange") {
+        yes(f64_eq_bits(float_in(0),float_in(3)) && f64_eq_bits(float_in(1),float_in(4)) &&
+            f64_eq_bits(float_in(2),float_in(5)))
+    } else { false }}}
+}
+
+private fn rate_range(lo:u64,hi:u64,pref:u64) -> u64 needs {native} {
+    let r=object();
+    set_real(r,"minimum",lo);
+    set_real(r,"maximum",hi);
+    set_real(r,"preferred",pref);
+    r
+}
+private fn create_link() -> bool needs {native} {
+    let link=object();
+    put_number(link,"target",x(2));
+    put(link,"selector",input_ref(3));
+    put(link,"selectorName",string_arg(3));
+    put_bool(link,"paused",false);
+    put_bool(link,"invalidated",false);
+    put_number(link,"preferredFramesPerSecond",0);
+    put(link,"preferredFrameRateRange",rate_range(0,0,0));
+    put_number(link,"frameInterval",1);
+    put(link,"runLoops",new_set());
+    put_bool(link,"scheduled",false);
+    put_number(link,"timestamp",0);
+    put_number(link,"targetTimestamp",0);
+    set_real(link,"duration",ratio(ONE,real(60)));
+    put_null(link,"lastFireSec");
+    put_null(link,"waiter");
+    let p=new_object("CADisplayLink",link);
+    put_number(link,"obj",p);
+    add_ref(ensure_set(runtime_state(),"_displayLinks"),link);
+    reply(p)
+}
+private fn runnable(link:u64) -> bool needs {native} {
+    truth(link,"scheduled") && !truth(link,"invalidated") && !truth(link,"paused")
+}
+private fn unschedule(link:u64) -> unit needs {native} {
+    let w=prop(link,"waiter");
+    if w!=0 {
+        remove_ref(prop(runtime_state(),"waiters"),w);
+        put_null(link,"waiter")
+    }
+}
+// The import stages one record into motion.display_link. Copy the results
+// into locals before any guest callback may reuse the shared workspace.
+private fn plan(link:u64,now:u64) -> bool needs {native} {
+    save(0,now);
+    let due=cadence(link);
+    set_real(link,"duration",cell(1));
+    due
+}
+private fn waiter(link:u64,base:u64) -> unit needs {native} {
+    let first=!present(link,"lastFireSec");
+    let due=plan(link,base);
+    let interval=cell(1);
+    let next=if first { base } else { cell(2) };
+    let fps=cell(3);
+    set_real(link,"targetTimestamp",next);
+    let g=runtime_state();
+    if !present(g,"waiters") { put(g,"waiters",array()) };
+    let list=prop(g,"waiters");
+    let prev=prop(link,"waiter");
+    let p=number(link,"obj");
+    let w=if prev!=0 { prev } else {
+        let fresh=object();
+        set_text(fresh,"reason","dispatch");
+        set_text(fresh,"kind","displaylink");
+        put_number(fresh,"displayLink",p);
+        put(link,"waiter",fresh);
+        fresh
+    };
+    set_real(w,"fps",fps);
+    set_real(w,"intervalMs",times(interval,real(1000)));
+    set_real(w,"until",times(next,real(1000)));
+    let roots=array();
+    append_number(roots,p);
+    if truth(link,"target") { append(roots,prop(link,"target")) };
+    put(w,"roots",roots);
+    if prev==0 || !includes(list,w) { append(list,w) }
+}
+private fn sync(link:u64) -> unit needs {native} {
+    if runnable(link) {
+        let last=prop(link,"lastFireSec");
+        waiter(link,if last!=0 { real_bits(last) } else { media_time() })
+    } else { unschedule(link) }
+}
+private fn changed_rate(link:u64) -> bool needs {native} {
+    if runnable(link) { sync(link) } else { let due=plan(link,0); };
+    true
+}
+private fn step_link(link:u64,t:u64) -> u64 needs {native} {
+    if !runnable(link) { unschedule(link); 0 } else {
+    if !plan(link,t) { waiter(link,field(link,"lastFireSec",0)); 0 } else {
+        let next=cell(2);
+        set_real(link,"timestamp",t);
+        set_real(link,"targetTimestamp",next);
+        set_real(link,"lastFireSec",t);
+        let sel=ref_or(prop(link,"selectorName"),prop(link,"selector"));
+        let target=number(link,"target");
+        if target!=0 && truthy(sel) { fire_link(target,sel,number(link,"obj")) };
+        // The callback can reschedule, pause or invalidate the link.
+        if runnable(link) { waiter(link,t) } else { unschedule(link) };
+        1
+    }}
+}
+export fn step_links(request:u64) -> u64 needs {native} {
+    let t=set_time(request);
+    let live=prop(runtime_state(),"_displayLinks");
+    if map_size(live)==0 { 0 } else {
+        let links=snapshot(live);
+        let mark=scope_mark();
+        fold i in range(size(links)) with fired=0 {
+            scope_release(mark);
+            sat_add(fired,step_link(item(links,i),t))
+        }
+    }
+}
+private fn loop_key() -> u64 needs {native} {
+    format("%1:%2",input_ref(2),string_or(string_arg(3),"NSDefaultRunLoopMode"))
+}
+private fn link_clock(link:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"preferredFramesPerSecond") { reply(number(link,"preferredFramesPerSecond")) } else {
+    if equal(s,"setPreferredFramesPerSecond:") {
+        put_number(link,"preferredFramesPerSecond",signed_positive(2)); changed_rate(link)
+    } else {
+    if equal(s,"frameInterval") { reply(if present(link,"frameInterval") { number(link,"frameInterval") } else { 1 }) } else {
+    if equal(s,"setFrameInterval:") {
+        let n=signed_positive(2);
+        put_number(link,"frameInterval",if n==0 { 1 } else { n }); changed_rate(link)
+    } else {
+    if equal(s,"preferredFrameRateRange") {
+        let r=prop(link,"preferredFrameRateRange");
+        output_float(0,field(r,"minimum",0));
+        output_float(1,field(r,"maximum",0));
+        output_float(2,field(r,"preferred",0));
+        true
+    } else {
+    if equal(s,"setPreferredFrameRateRange:") {
+        put(link,"preferredFrameRateRange",rate_range(float_in(0),float_in(1),float_in(2)));
+        changed_rate(link)
+    } else {
+    if equal(s,"timestamp") { scalar(field(link,"timestamp",0)) } else {
+    if equal(s,"targetTimestamp") {
+        scalar(or_real(field(link,"targetTimestamp",0),plus(field(link,"timestamp",0),field(link,"duration",0))))
+    } else {
+    if equal(s,"duration") { scalar(field(link,"duration",0)) } else { false }}}}}}}}}
+}
+fn link_message(link:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"displayLinkWithTarget:selector:") { create_link() } else {
+    if link==0 { false } else {
+    if equal(s,"addToRunLoop:forMode:") {
+        if !truth(link,"invalidated") {
+            add_ref(prop(link,"runLoops"),loop_key());
+            put_bool(link,"scheduled",true);
+            sync(link)
+        };
+        true
+    } else {
+    if equal(s,"removeFromRunLoop:forMode:") {
+        let loops=prop(link,"runLoops");
+        delete_ref(loops,loop_key());
+        if map_size(loops)==0 { put_bool(link,"scheduled",false); unschedule(link) };
+        true
+    } else {
+    if equal(s,"invalidate") {
+        put_bool(link,"invalidated",true);
+        put_bool(link,"scheduled",false);
+        map_clear(prop(link,"runLoops"));
+        unschedule(link);
+        put_number(link,"target",0);
+        delete_ref(prop(runtime_state(),"_displayLinks"),link);
+        true
+    } else {
+    if equal(s,"isPaused") || equal(s,"paused") { yes(truth(link,"paused")) } else {
+    if equal(s,"setPaused:") { put_bool(link,"paused",reg(2)!=0); sync(link); true }
+    else { link_clock(link,s) }}}}}}}
+}

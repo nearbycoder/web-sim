@@ -1,0 +1,212 @@
+// Identifiers and expression leaves share one token cursor with parser.oil.
+// Match punctuation by type so an identically spelled quoted value stays data.
+fn token_type(parser:u64) -> u64 needs {native} { prop(peek_token(parser, 0), "type") }
+fn keyword(parser:u64) -> u64 needs {native} { prop(peek_token(parser, 0), "upper") }
+
+fn accept_token(parser:u64, kind:bytes) -> bool needs {native} {
+    if is_text(token_type(parser), kind) { consume(); true } else { false }
+}
+
+fn accept_op(parser:u64, op:bytes) -> bool needs {native} {
+    let t = peek_token(parser, 0);
+    if is_text(prop(t, "type"), "OP") && is_text(prop(t, "value"), op) { consume(); true } else { false }
+}
+
+fn near_token(parser:u64) -> u64 needs {native} {
+    let current = peek_token(parser, 0);
+    if current == 0 { text("EOF") } else { prop(current, "value") }
+}
+
+fn parse_error(parser:u64, detail:u64) -> unit needs {native} {
+    sql_error("", format2("near \"%1\": %2", near_token(parser), detail))
+}
+
+fn syntax_error(parser:u64) -> unit needs {native} { parse_error(parser, text("syntax error")) }
+
+fn unsupported(parser:u64, message:bytes) -> unit needs {native} {
+    sql_error(message, concat(stringify(near_token(parser)), text("\"")))
+}
+
+fn is_identifier(kind:u64) -> bool needs {native} {
+    is_text(kind, "IDENT") || is_text(kind, "WORD")
+}
+
+fn identifier(parser:u64) -> u64 needs {native} {
+    let t = peek_token(parser, 0);
+    if t == 0 { sql_error("unexpected end of input", 0) };
+    let kind = prop(t, "type");
+    if !is_identifier(kind) && !is_text(kind, "STRING") { parse_error(parser, text("expected identifier")) };
+    consume();
+    prop(t, "value")
+}
+
+fn qualified_name(parser:u64) -> u64 needs {native} {
+    let first = identifier(parser);
+    let table = object();
+    if accept_token(parser, ".") {
+        put(table, "schema", lower(first));
+        put(table, "name", identifier(parser))
+    } else {
+        put_null(table, "schema");
+        put(table, "name", first)
+    };
+    table
+}
+
+fn identifiers(parser:u64) -> u64 needs {native} {
+    let names = single(identifier(parser));
+    while accept_token(parser, ",") { append(names, identifier(parser)) };
+    require_token(parser, ")");
+    names
+}
+
+fn source_position(parser:u64) -> u64 needs {native} { number(peek_token(parser, 0), "start") }
+
+fn source_text(parser:u64, start:u64) -> u64 needs {native} {
+    let previous = item(parser, sat_sub(cell(TOKEN_INDEX), 1));
+    slice(prop(parser, "sql"), start, number(previous, "end"))
+}
+
+fn skip_type_width(parser:u64) -> unit needs {native} {
+    if accept_token(parser, "(") {
+        let cursor = object();
+        put_number(cursor, "depth", 1);
+        while number(cursor, "depth") > 0 {
+            let kind = token_type(parser);
+            if kind == 0 || is_text(kind, ";") { syntax_error(parser) };
+            if is_text(kind, "(") { put_number(cursor, "depth", sat_add(number(cursor, "depth"), 1)) };
+            if is_text(kind, ")") { put_number(cursor, "depth", sat_sub(number(cursor, "depth"), 1)) };
+            consume()
+        }
+    }
+}
+
+fn query_start(word:u64) -> bool needs {native} {
+    is_text(word, "SELECT") || is_text(word, "WITH") || is_text(word, "VALUES")
+}
+
+private fn special_date(word:u64) -> bool needs {native} {
+    is_text(word, "CURRENT_TIMESTAMP") || is_text(word, "CURRENT_DATE") || is_text(word, "CURRENT_TIME")
+}
+
+fn literal_expression(parser:u64, primary:bool) -> u64 needs {native} {
+    let t = peek_token(parser, 0);
+    let kind = prop(t, "type");
+    let word = prop(t, "upper");
+    let literal = is_text(kind, "INT") || is_text(kind, "FLOAT") || is_text(kind, "STRING") || is_text(kind, "BLOB");
+    let boolean = is_text(word, "TRUE") || is_text(word, "FALSE");
+    if literal || boolean || is_text(word, "NULL") {
+        consume();
+        let result = node("LIT");
+        if literal { put(result, "value", prop(t, "value")) } else {
+        if boolean {
+            put(result, "value", sql_boolean(is_text(word, "TRUE")));
+            if primary { put_bool(result, "boolean", true) }
+        } else { put_null(result, "value") }};
+        result
+    } else {
+    if special_date(word) {
+        consume();
+        let result = node("SPECIAL");
+        put(result, "name", word);
+        result
+    } else {
+        if !primary {
+            if t == 0 { sql_error("expected literal", 0) };
+            parse_error(parser, text("expected literal"))
+        };
+        0
+    }}
+}
+
+private fn cast_expression(parser:u64) -> u64 needs {native} {
+    let result = node("CAST");
+    require_token(parser, "(");
+    put(result, "expr", operand(parser, OR_LEVEL));
+    require_keyword(parser, "AS");
+    let parts = array();
+    while true {
+        let kind = token_type(parser);
+        if kind == 0 || is_text(kind, "(") || is_text(kind, ")") { break };
+        append(parts, prop(peek_token(parser, 0), "value"));
+        consume()
+    };
+    skip_type_width(parser);
+    require_token(parser, ")");
+    put(result, "targetType", join(parts, " "));
+    result
+}
+
+private fn call_expression(parser:u64, word:u64) -> u64 needs {native} {
+    let result = node("CALL");
+    put(result, "name", word);
+    let args = array();
+    put(result, "args", args);
+    let star = accept_op(parser, "*");
+    put_bool(result, "star", star);
+    let distinct = !star && accept(parser, "DISTINCT");
+    put_bool(result, "distinct", distinct);
+    let all_rows = !star && !distinct && accept(parser, "ALL");
+    if !star && (distinct || all_rows || !is_text(token_type(parser), ")")) {
+        append(args, operand(parser, OR_LEVEL));
+        while accept_token(parser, ",") { append(args, operand(parser, OR_LEVEL)) }
+    };
+    require_token(parser, ")");
+    if accept(parser, "FILTER") {
+        require_token(parser, "(");
+        require_keyword(parser, "WHERE");
+        put(result, "filter", operand(parser, OR_LEVEL));
+        require_token(parser, ")")
+    } else { put_null(result, "filter") };
+    result
+}
+
+private fn parentheses(parser:u64, exists:bool) -> u64 needs {native} {
+    require_token(parser, "(");
+    let result = if exists || query_start(keyword(parser)) {
+        let query = if exists { node("EXISTS") } else { node("SUBQUERY") };
+        put(query, "subquery", nested_query(parser));
+        query
+    } else {
+        let first = operand(parser, OR_LEVEL);
+        if is_text(token_type(parser), ",") {
+            let tuple = node("ROW_VALUE");
+            let items = single(first);
+            while accept_token(parser, ",") { append(items, operand(parser, OR_LEVEL)) };
+            put(tuple, "items", items);
+            tuple
+        } else { first }
+    };
+    require_token(parser, ")");
+    result
+}
+
+fn parse_primary(parser:u64) -> u64 needs {native} {
+    let t = peek_token(parser, 0);
+    if t == 0 { sql_error("unexpected end of expression", 0) };
+    let kind = prop(t, "type");
+    let literal = literal_expression(parser, true);
+    if literal != 0 { literal } else {
+    if is_text(kind, "PARAM") {
+        consume();
+        let parameter = node("PARAM");
+        put(parameter, "index", register_parameter(parser, t));
+        parameter
+    } else {
+    if is_text(kind, "(") { parentheses(parser, false) } else {
+    if accept(parser, "CAST") { cast_expression(parser) } else {
+    if accept(parser, "EXISTS") { parentheses(parser, true) } else {
+        if !is_identifier(kind) { syntax_error(parser) };
+        consume();
+        if is_text(kind, "WORD") && accept_token(parser, "(") {
+            call_expression(parser, prop(t, "upper"))
+        } else {
+            let column = node("COL");
+            let qualified = accept_token(parser, ".");
+            put_optional(column, "table", if qualified { prop(t, "value") } else { 0 });
+            put(column, "name", if qualified { identifier(parser) } else { prop(t, "value") });
+            put_optional(column, "quoted", prop(t, "quoted"));
+            column
+        }
+    }}}}}
+}

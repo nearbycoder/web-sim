@@ -22,24 +22,72 @@ const OBJECT_LIMIT:u64 = 262144;
 const OBJECT_MASK:u64 = OBJECT_LIMIT-1;
 // Packed workspace pages are reserved by Wasm, and touched only as the
 // app allocates. Bound both value banks and the object table against the
-// guarded end of this task's original DEX, even at the 16 MiB file limit.
+// guarded end of this task's single image or linked class path.
 const WORKSPACE_CELLS:u64 = 16777216;
 const BANK_SIZE:u64 = 1048576;
+// A large class path uses groups of eight slots. Each directory entry
+// holds the lowest slot address with an odd address for a compact group.
+// IDs below 4096 never use the directory, leaving its first entry free.
+const OBJECT_GROUPS:u64 = WORKSPACE_CELLS-OBJECT_LIMIT/8;
+const FREE_PLAIN:u64 = OBJECT_GROUPS;
+const PLAIN_CELLS:u64 = 100;
+const EXTENT:u64 = LIVE-4;
 fn size_heap(size:u64) -> unit needs { native } {
     let start = sat_add(IMAGE+15,size)/8;
-    let spare = sat_sub(WORKSPACE_CELLS,sat_add(start,8960000));
-    let bank = if spare > BANK_SIZE*2 { min(1572864,spare/2) } else { BANK_SIZE };
+    let available = sat_sub(WORKSPACE_CELLS,start);
+    // Paged paths use 8 MiB each for linker tables, resident code and
+    // cache data. Of the remaining ~72 MiB, use two 20 MiB value banks
+    // and the rest for objects. Direct paths need room for up to 32 MiB
+    // of code. Single images retain the original 8–12 MiB banks.
+    let spare = sat_sub(available,8960000);
+    let bank = if cell(DEX_FILES) != 0 {
+        if cell(LENGTH) > LINK_BYTES+DIRECT_BYTES { 2621440 } else { 1835008 }
+    } else {
+        max(BANK_SIZE,min(1572864,spare/2))
+    };
+    check(available >= sat_add(3600000,wrap_mul(bank,2)),"Insufficient DEX heap space",size);
     save(VALUE_BASE,start);
     save(VALUE_OTHER,sat_add(start,bank));
     save(VALUE_LIMIT,bank);
     save(OBJECT_FLOOR,sat_add(start,wrap_mul(bank,2)))
 }
-fn object_index(ref:u64) -> u64 {
+// With at least 32 MiB of room, linear indexing keeps the smaller
+// packages on their original fast path, including the full 18-bit ID range.
+fn grouped_heap() -> bool needs { native } { cell(OBJECT_FLOOR) > WORKSPACE_CELLS-4194304 }
+fn object_index(ref:u64) -> u64 needs { native } {
     let n = ref & OBJECT_MASK;
-    if n < 4096 { OBJECTS + (n & 4095)*56 } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(n,4095),56)) }
+    if n < 4096 { OBJECTS + (n & 4095)*56 } else {
+        if grouped_heap() {
+            let base = cell(sat_add(OBJECT_GROUPS,n/8));
+            sat_add(base,wrap_mul(7-(n & 7),if (base & 1) != 0 { 6 } else { 56 }))
+        } else { sat_sub(WORKSPACE_CELLS,wrap_mul(sat_sub(n,4095),56)) }
+    }
 }
+// The two bands of a compact group preserve offsets 0..5 and 52..55
+// for each of its eight slots, at a stride of six. No full slot is odd.
+// Physical cells 4 and 5 hold an array header or a lazy extension.
+fn add_slots(pool:u64,small:bool) -> unit needs { native } {
+    let n = cell(NOBJECTS);
+    check(n <= OBJECT_LIMIT-8,"DEX object limit exceeded",n);
+    let entry = sat_add(OBJECT_GROUPS,n/8);
+    let previous = if n == 4096 { OBJECT_GROUPS } else { cell(sat_sub(entry,1)) & 4294967294 };
+    let base = sat_sub(previous,if small { PLAIN_CELLS } else { 448 });
+    check(base >= cell(OBJECT_FLOOR),"DEX object limit exceeded",n);
+    save(entry,base | bit(small));
+    for i in range(8) {
+        let slot = object_index(sat_add(n,i));
+        put(slot,FREE_LINK,cell(pool));
+        save(pool,sat_add(n,i+1))
+    };
+    bump(NOBJECTS,8)
+}
+// Most scanned values are null or scalar words. Keep the tag test in a
+// small wrapper so callers can skip both reference paths in their loops.
 private fn mark(ref:u64) -> unit needs { native } {
-    if ref >= OBJECT && ref < STRING && (ref & OBJECT_MASK) < cell(NOBJECTS) {
+    if ref >= OBJECT { mark_reference(ref) }
+}
+private fn mark_reference(ref:u64) -> unit needs { native } {
+    if ref < STRING && (ref & OBJECT_MASK) < cell(NOBJECTS) {
         let slot = object_index(ref);
         if get(slot,HANDLE) == ref && get(slot,LIVE) == 0 {
             put(slot,LIVE,1);
@@ -47,8 +95,8 @@ private fn mark(ref:u64) -> unit needs { native } {
             save(PENDING,ref)
         }
     };
-    if ref >= STRING && sat_sub(ref,STRING) < cell(NSTRINGS) && sat_sub(ref,STRING) >= dword(56) {
-        let slot = sat_add(STRINGS,sat_sub(ref,STRING));
+    if ref >= STRING && sat_sub(ref,STRING) < cell(NSTRINGS) && sat_sub(ref,STRING) >= cell(HDR_STRINGS) {
+        let slot = string_index(sat_sub(ref,STRING));
         if (cell(slot) & WORD) >= CHARS { save(slot,cell(slot) | LONG_SIGN) }
     }
 }
@@ -95,7 +143,7 @@ private fn mark_reachable() -> unit needs { native } {
     mark(cell(INSETS_CONSUMED));
     for i in range(PARK_LIMIT) { mark(get(PARK_TABLE,i)) };
     for i in range(cell(REQUEST_COUNT)) { mark(cell(permission_slot(i))) };
-    mark(cell(NETWORK_STORE));
+    mark(cell(NETWORK_STORE)); mark(cell(WIFI_STATE));
     mark(cell(ACTIVITY_SERVICE));
     mark(cell(PACKAGE_SERVICE));
     mark(cell(APP_VERSION));
@@ -103,9 +151,15 @@ private fn mark_reachable() -> unit needs { native } {
     mark(cell(FALSE_BOX));
     mark(cell(LAUNCH_INTENT));
     mark(cell(MAIN_TEMPLATE));
-    mark(cell(PROCESS_APP));
+    mark(cell(PROCESS_APP)); mark(cell(NOTICE_AUDIO)); mark(cell(PENDING_TOKENS));
+    for i in range(cell(SERVICE_COUNT)) {
+        let at=service_slot_at(i);
+        mark(cell(at)); mark(get(at,2))
+    };
+    for i in range(cell(SERVICE_PENDING)) { mark(get(command_at(i),1)) };
     mark(cell(THREAD_ID));
     mark(cell(DEFAULT_HANDLER));
+    mark(cell(SLICE_BATCH));
     mark(cell(RUNTIME_ID));
     mark(cell(LOGGERS));
     mark(cell(FACTORY_ID));
@@ -132,6 +186,15 @@ private fn mark_reachable() -> unit needs { native } {
     for i in range(3) { mark(get(EMPTY_LIST,i)) };
     for i in range(7) { mark(get(UNITS_LIST,i)) };
     mark(cell(LOOPER_ID));
+    // A linked literal can be interned between any two guest allocations.
+    // Its stable handle, including a field or method name, is a GC root.
+    if cell(DEX_FILES) != 0 {
+        charge(131072);
+        for i in range(131072) {
+            let ref = get(LINK_TEXT,i) & WORD;
+            if ref != 0 { mark(sat_add(STRING,sat_sub(ref,1))) }
+        }
+    };
     let static_count = cell(STATIC_REF_COUNT);
     if static_count <= 8192 {
         for i in range(static_count) { mark(cell(get(STATIC_REFS,i))) }
@@ -147,16 +210,19 @@ private fn mark_reachable() -> unit needs { native } {
         let sp = put_cell(PENDING,cell(sat_add(slot,NEXT_MARK)));
         let k = cell(sat_add(slot,KIND));
         if k != WEAK && !numeric(k) { mark(cell(sat_add(slot,TITLE))) };
-        mark(cell(sat_add(slot,NEXT_CLASS)));
-        mark(cell(sat_add(slot,BACKGROUND)));
-        mark(cell(sat_add(slot,LAYOUT_PARAMS)));
-        mark(cell(sat_add(slot,TAG)));
-        mark(cell(sat_add(slot,FIRST)));
-        mark(cell(sat_add(slot,LAST)));
-        mark(cell(sat_add(slot,NEXT)));
-        mark(cell(sat_add(slot,PARENT)));
-        mark(cell(sat_add(slot,CLICK)));
-        mark(cell(sat_add(slot,DESCRIPTION)));
+        let ext = if (slot & 1) == 0 { slot } else { if k == ARRAY { 0 } else { get(slot,4) } };
+        if ext != 0 {
+            mark(cell(sat_add(ext,NEXT_CLASS)));
+            mark(cell(sat_add(ext,BACKGROUND)));
+            mark(cell(sat_add(ext,LAYOUT_PARAMS)));
+            mark(cell(sat_add(ext,TAG)));
+            mark(cell(sat_add(ext,FIRST)));
+            mark(cell(sat_add(ext,LAST)));
+            mark(cell(sat_add(ext,NEXT)));
+            mark(cell(sat_add(ext,PARENT)));
+            mark(cell(sat_add(ext,CLICK)));
+            mark(cell(sat_add(ext,DESCRIPTION)));
+        };
         let fields = cell(sat_add(slot,INSTANCE_FIELDS));
         if fields != 0 {
             let fn_count = cell(fields);
@@ -176,17 +242,19 @@ private fn mark_reachable() -> unit needs { native } {
             charge(n);
             for i in range(n) { mark(cell(sat_add(astart,sat_add(wrap_mul(i,NODE_ENTRY),1)))) }
         };
-        if k == PRIORITY_QUEUE || k == PARK_RECORD || k == SORT_JOB || k == INTEGER_CACHE {
+        if k == PRIORITY_QUEUE || k == PARK_RECORD || k == SORT_JOB || k == INTEGER_CACHE || k == SQLITE_VECTOR {
             let n = cell(sat_add(slot,ARRAY_LENGTH));
             let astart = cell(sat_add(slot,ARRAY_START));
             charge(n);
             for i in range(n) { mark(cell(sat_add(astart,i))) }
         };
         if k == ARRAY {
-            let c = type_second_letter(cell(sat_add(slot,TYPE)));
+            let t = cell(sat_add(slot,TYPE));
+            let c = if t == WORD { 76 } else { type_second_letter(t) };
             if c == 76 || c == 91 {
-                let start = cell(sat_add(slot,ARRAY_START));
-                let alen = cell(sat_add(slot,ARRAY_LENGTH));
+                let header = array_header(slot);
+                let start = get(header,ARRAY_START);
+                let alen = get(header,ARRAY_LENGTH);
                 for i in range(alen) { mark(cell(sat_add(start,i))) }
             }
         }
@@ -199,9 +267,9 @@ private fn sweep_strings() -> unit needs { native } {
         charge(1);
         let from = cell(180);
         let id = packed_word(from) & WORD;
-        let slot = STRINGS+id;
+        let slot = string_index(id);
         let previous = cell(slot);
-        let length = (previous/4294967296) & 65535;
+        let length = (previous/4294967296) & 2147483647;
         let bytes = 4+length*2;
         if (previous & LONG_SIGN) != 0 {
             let to = cell(181);
@@ -220,7 +288,7 @@ private fn sweep_strings() -> unit needs { native } {
 private fn weak_live(value:u64) -> bool needs { native } {
     if value == 0 { false } else {
         if value >= STRING {
-            sat_sub(value,STRING) < dword(56) || (cell(string_slot(value)) & LONG_SIGN) != 0
+            sat_sub(value,STRING) < cell(HDR_STRINGS) || (cell(string_slot(value)) & LONG_SIGN) != 0
         } else { prop(value,LIVE) != 0 }
     }
 }
@@ -255,6 +323,12 @@ private fn copy_entries(ref:u64,table:u64) -> unit needs { native } {
     }
 }
 private fn copy_values(ref:u64,slot:u64) -> unit needs { native } {
+    let k = cell(sat_add(slot,KIND));
+    if k != ARRAY && (slot & 1) != 0 && get(slot,4) != 0 {
+        let next = reserve(EXTENT);
+        let copied = packed_copy(wrap_mul(next,8),wrap_mul(sat_add(get(slot,4),4),8),EXTENT*8);
+        put(slot,4,sat_sub(next,4))
+    };
     let fields = cell(sat_add(slot,INSTANCE_FIELDS));
     if fields != 0 {
         let fn_cells = sat_add(cell(fields),1);
@@ -263,20 +337,24 @@ private fn copy_values(ref:u64,slot:u64) -> unit needs { native } {
         let sf = put_cell(sat_add(slot,INSTANCE_FIELDS),dest_f);
     };
     if cell(sat_add(slot,MEMBERS)) != 0 { copy_entries(ref,MEMBERS) };
-    let k = cell(sat_add(slot,KIND));
-    if k == ARRAY || k == NIO_STORAGE || k == DISPLAY_CHUNK || k == PRIORITY_QUEUE || k == ANDROID_PATH || k == BIG_INTEGER || k == PARK_RECORD || k == SORT_JOB || k == INTEGER_CACHE || stream_kind(k) || k == BYTE_OUTPUT || sparse_kind(k) {
-        let old = cell(sat_add(slot,ARRAY_START));
+    if k == ARRAY || k == NIO_STORAGE || k == DISPLAY_CHUNK || k == PRIORITY_QUEUE || k == ANDROID_PATH || k == BIG_INTEGER || k == BIT_SET || k == PARK_RECORD || k == SORT_JOB || k == INTEGER_CACHE || k == SQLITE_VECTOR || stream_kind(k) || k == BYTE_OUTPUT || sparse_kind(k) {
+        let header = if k == ARRAY { array_header(slot) } else { slot };
+        let old = get(header,ARRAY_START);
         let n = if sparse_kind(k) { sparse_storage(ref) } else {
             if k == ANDROID_PATH { wrap_mul(cell(sat_add(slot,W)),8) } else {
-                if stream_kind(k) || k == BYTE_OUTPUT { cell(sat_add(slot,STREAM_CELLS)) } else { cell(sat_add(slot,ARRAY_LENGTH)) }
+                if stream_kind(k) || k == BYTE_OUTPUT || k == NIO_STORAGE { cell(sat_add(slot,STREAM_CELLS)) } else {
+                    let size = get(header,ARRAY_LENGTH);
+                    let t = cell(sat_add(slot,TYPE));
+                    if k == ARRAY && t != WORD && type_second_letter(t) == 66 { byte_cells(size) } else { size }
+                }
             }
         };
         let dest = reserve(n);
         let copied = packed_copy(wrap_mul(dest,8),wrap_mul(old,8),wrap_mul(n,8));
-        let sa = put_cell(sat_add(slot,ARRAY_START),dest);
+        put(header,ARRAY_START,dest)
     }
 }
-private fn sweep_objects() -> unit needs { native } {
+private fn sweep_objects(detached:bool) -> unit needs { native } {
     let previous = cell(VALUE_BASE);
     save(VALUE_BASE,cell(VALUE_OTHER));
     save(VALUE_OTHER,previous);
@@ -286,34 +364,77 @@ private fn sweep_objects() -> unit needs { native } {
         let ref = cell(sat_add(slot,HANDLE));
         if ref != 0 {
             if cell(sat_add(slot,LIVE)) == 0 {
-                if cell(sat_add(slot,KIND)) == RASTER_PIXELS { release_raster(ref) };
-                for j in range(56) { let sz = put_cell(sat_add(slot,j),0); };
-                let s0 = put_cell(sat_add(slot,FREE_LINK),cell(FREE_OBJECTS));
-                let s1 = put_cell(FREE_OBJECTS,sat_add(i,1));
-            } else { copy_values(ref,slot) }
+                if !detached && cell(sat_add(slot,KIND)) == RASTER_PIXELS { release_raster(ref) };
+                let small = (slot & 1) != 0;
+                if small {
+                    for j in range(4) { put(slot,j,0); put(slot,j+LIVE,0) };
+                    put(slot,4,0); put(slot,5,0)
+                } else { for j in range(56) { let sz = put_cell(sat_add(slot,j),0); } };
+                let pool = if small { FREE_PLAIN } else { FREE_OBJECTS };
+                let s0 = put_cell(sat_add(slot,FREE_LINK),cell(pool));
+                let s1 = put_cell(pool,sat_add(i,1));
+            } else {
+                // Weak links and database finalizers finished before this
+                // pass. No later copy consults another slot's liveness.
+                copy_values(ref,slot);
+                put(slot,LIVE,0)
+            }
         }
-    };
-    for i in range(cell(NOBJECTS)) { let sl = put_cell(sat_add(object_index(i),LIVE),0); }
+    }
+}
+private fn object_capacity() -> u64 needs { native } {
+    // A full-slot equivalent is a conservative bound for collection.
+    let ceiling = if grouped_heap() { OBJECT_GROUPS } else { WORKSPACE_CELLS };
+    min(OBJECT_LIMIT,sat_add(4096,sat_sub(ceiling,cell(OBJECT_FLOOR))/56))
 }
 fn collect_if_needed() -> unit needs { native } {
-    let obj_limit = if cell(NOBJECTS) < 4096 { 512 } else { 32768 };
-    let val_limit = if cell(NOBJECTS) < 4096 { 30000 } else { 524288 };
-    let tight = sat_sub(cell(VALUE_LIMIT),cell(NVALUES)) < 262144 ||
-        cell(NOBJECTS) > 160000 && cell(NEW_OBJECTS) >= 4096;
+    collect_at_boundary(0)
+}
+// A detached accessibility query owns no host resources. Its providers
+// can allocate many transient nodes, but the inspection must never flush
+// a drawing or finalize a backing store belonging to the live task.
+fn collect_at_boundary(query:u64) -> unit needs { native } {
+    let detached = query != 0;
+    // A linked class path can leave fewer than 50k slots. Collect between
+    // Compose events before temporaries from the last screen crowd out the
+    // next one. NOBJECTS is a high-water mark, including recycled slots.
+    let obj_limit = if cell(NOBJECTS) < 4096 { 512 } else {
+        let capacity = object_capacity();
+        // A large direct heap with room for another burst can wait
+        // longer between full scans. Count only unallocated slots as
+        // headroom. Compact groups and detached inspections keep their
+        // original collection thresholds.
+        let span = cell(NOBJECTS);
+        let spare = sat_sub(capacity,span);
+        let burst = if grouped_heap() { 0 } else { min(span,spare)/2 };
+        min(32768,if detached { capacity/12 } else { max(capacity/8,burst) })
+    };
+    let val_limit = if cell(NOBJECTS) < 4096 { 30000 } else { min(524288,cell(VALUE_LIMIT)/2) };
+    // A large, live Compose hierarchy can itself occupy the last quarter
+    // of the bank. Repeating the same full sweep after each callback would
+    // consume the inspection budget even with almost no new values.
+    let available = sat_sub(cell(VALUE_LIMIT),cell(NVALUES));
+    let pressure = available < min(262144,cell(VALUE_LIMIT)/4) &&
+        cell(NEW_VALUES) >= min(32768,max(1,available/8));
+    let tight = pressure || cell(NOBJECTS) > 160000 && cell(NEW_OBJECTS) >= 4096;
     if tight || cell(NEW_OBJECTS) >= obj_limit || cell(NEW_VALUES) >= val_limit || cell(NEW_STRINGS) >= 4096 ||
         sat_sub(cell(NCHARS),cell(PREVIOUS_CHARS)) >= 524288 {
         check(cell(DEPTH) == 0 && cell(EPOCH) < WORD/OBJECT_LIMIT,"DEX heap generation limit exceeded",cell(EPOCH));
-        flush_canvas();
+        if detached {
+            mark(query);
+            for i in range(cell(VIEWS)) { mark(get(ORDER,i)) }
+        } else { flush_canvas() };
         mark_reachable();
         for i in range(cell(NOBJECTS)) {
             let slot = object_index(i);
+            if !detached && get(slot,KIND) == SQLITE_DB && get(slot,LIVE) == 0 { sql_close_database(get(slot,HANDLE)) };
             if get(slot,KIND) == MAP && get(slot,LIVE) != 0 && get(slot,WEAK_KEYS) != 0 { sweep_keys(slot) };
             if get(slot,KIND) == WEAK && get(slot,LIVE) != 0 && get(slot,TITLE) != 0 && !weak_live(get(slot,TITLE)) {
                 release_weak(get(slot,HANDLE))
             }
         };
         sweep_strings();
-        sweep_objects();
+        sweep_objects(detached);
         bump(EPOCH,1);
         save(NEW_OBJECTS,0);
         save(NEW_VALUES,0);
@@ -324,13 +445,16 @@ fn collect_if_needed() -> unit needs { native } {
 // Only usable guest storage counts toward Runtime.maxMemory. Exclude
 // image bytes, interpreter metadata, collector scratch and the copy bank.
 fn guest_capacity() -> u64 needs { native } {
-    let slots = min(OBJECT_LIMIT,sat_add(4096,sat_sub(WORKSPACE_CELLS,cell(OBJECT_FLOOR))/56));
+    let slots = object_capacity();
     sat_add(sat_add(wrap_mul(slots,448),wrap_mul(cell(VALUE_LIMIT),8)),sat_sub(IMAGE,CHARS))
 }
 fn guest_used() -> u64 needs { native } {
     let n = fold i in range(cell(NOBJECTS)) with count = 0 {
-        sat_add(count,bit(cell(object_index(i)) != 0))
+        let slot = object_index(i);
+        // PLAIN_CELLS u64s cover eight slots. Extensions count in NVALUES.
+        sat_add(count,if cell(slot) == 0 { 0 } else { if (slot & 1) != 0 { PLAIN_CELLS } else { 448 } })
     };
     charge(cell(NOBJECTS));
-    sat_add(sat_add(wrap_mul(n,448),wrap_mul(cell(NVALUES),8)),sat_sub(cell(NCHARS),CHARS))
+    let text = sat_add(sat_sub(cell(NCHARS),CHARS),sat_sub(IMAGE,text_ceiling(cell(NSTRINGS))));
+    sat_add(sat_add(n,wrap_mul(cell(NVALUES),8)),text)
 }

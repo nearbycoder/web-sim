@@ -5,6 +5,7 @@ import { compileJava, phone, runtime, sdkTest } from './dex-helpers.mjs'
 
 const source = `
 import android.app.Activity;
+import android.app.Dialog;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.os.Bundle;
@@ -128,6 +129,33 @@ class Board extends Activity {
         setup();
     }
     public void onBackPressed(){ status.setText("read "+queries+" performed "+presses); }
+}
+class Windows extends Board {
+    Dialog first, second;
+    int stage;
+    Dialog window(String title) {
+        Dialog dialog = new Dialog(this);
+        View child = new View(this) {
+            public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo n) {
+                super.onInitializeAccessibilityNodeInfo(n);
+                n.setText(title);
+                n.addAction(AccessibilityAction.ACTION_CLICK);
+            }
+            public boolean performAccessibilityAction(int action, Bundle extra) {
+                status.setText(title);
+                return true;
+            }
+        };
+        dialog.setContentView(child, new FrameLayout.LayoutParams(200,200));
+        return dialog;
+    }
+    public void onBackPressed() {
+        if (stage==0) { first=window("Sheet"); first.show(); }
+        if (stage==1) { second=window("Date picker"); second.show(); }
+        if (stage==2) second.dismiss();
+        if (stage==3) first.dismiss();
+        stage++;
+    }
 }
 class ByDelegate extends Board {
     View makeHost() {
@@ -285,6 +313,29 @@ class LargeHeap extends Board {
         for (int i=0;i<retained.length;i++) retained[i]=new Object();
     }
 }
+class AllocatingProvider extends Board {
+    View makeHost() {
+        return new View(this) {
+            public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+                // No live guest field retains this provider. The detached
+                // traversal must hold it and all earlier labels across GC.
+                return new AccessibilityNodeProvider() {
+                    Object last;
+                    int reads;
+                    public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
+                        queries++;
+                        for (int i=0; i<2200; i++) last=new Object();
+                        AccessibilityNodeInfo n=create(id);
+                        n.setBoundsInScreen(new Rect(70,90,90,130));
+                        n.setText("child "+id+"/"+(++reads));
+                        if (id<99) n.addChild(host,id+1);
+                        return n;
+                    }
+                };
+            }
+        };
+    }
+}
 class Hostile extends Board {
     AccessibilityNodeInfo read(int id) { while (queries>0) queries=1; return null; }
 }
@@ -299,6 +350,23 @@ class Many extends Board {
         n.addChild(host,id+1);
         return n;
     }
+}
+class RetainedValues extends Many {
+    // The live graph alone exceeds the pressure threshold. Collecting it
+    // again for each child would exhaust the shared inspection budget.
+    int[][] retained = new int[45][];
+    View makeHost() {
+        return new Direct() {
+            protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                for (int i=0;i<retained.length;i++) {
+                    retained[i]=new int[30000];
+                    retained[i][29999]=i;
+                }
+            }
+        };
+    }
+    public void onBackPressed() { status.setText("held "+retained[44][29999]); }
 }
 class LongLabels extends Many {
     AccessibilityNodeInfo read(int id) {
@@ -334,6 +402,23 @@ test('the provider runs only on explicit inspection and its getters mutate the i
   assert.deepEqual(draw(),['Ready'])
   guest.back()
   assert.deepEqual(draw(),['read 0 performed 0'])
+})
+
+test('only the front dialog can be inspected or activated until its dismissal',sdkTest,t=>{
+  const {guest,draw}=start(t,'Windows')
+  draw()
+  const home=guest.accessibility()
+  const next=() => { guest.back(); draw(); return guest.accessibility() }
+  const sheet=next()
+  assert.deepEqual(sheet.map(n=>n.label),['Sheet'])
+  const picker=next()
+  assert.deepEqual(picker.map(n=>n.label),['Date picker'])
+  assert.equal(guest.accessibilityAction(home[0].host,17,16),false)
+  assert.equal(guest.accessibilityAction(sheet[0].host,-1,16),false)
+  assert.equal(guest.accessibilityAction(picker[0].host,-1,16),true)
+  assert.deepEqual(draw(),['Date picker'])
+  assert.deepEqual(next(),sheet)
+  assert.deepEqual(next(),home)
 })
 
 test('guest actions revalidate the current visible ID, advertised action, enabled state and label',sdkTest,t=>{
@@ -425,6 +510,23 @@ test('a repeated query starts with empty transient slots above the inline object
   assert.equal(first[0].label,'Test flight')
   assert.deepEqual(guest.accessibility(),first)
   assert.deepEqual(draw(),['Ready'])
+})
+
+test('inspection releases transient objects without losing its temporary provider, queue or labels',sdkTest,t=>{
+  const {guest,draw}=start(t,'AllocatingProvider')
+  draw()
+  const expected=Array.from({length:101},(_,i)=>'child '+(i-1)+'/'+(i+1))
+  for (let i=0;i<2;i++) assert.deepEqual(guest.accessibility().map(n=>n.label),expected)
+  guest.back()
+  assert.deepEqual(draw(),['read 0 performed 0'])
+})
+
+test('a large retained graph does not cause a full collection at every inspection node',sdkTest,t=>{
+  const {guest,draw}=start(t,'RetainedValues')
+  draw()
+  assert.equal(guest.accessibility().length,192)
+  guest.back()
+  assert.deepEqual(draw(),['held 44'])
 })
 
 test('a runaway guest inspection fails within budget and leaves ordinary input live',sdkTest,t=>{

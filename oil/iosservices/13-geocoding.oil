@@ -1,0 +1,174 @@
+// Offline forward/reverse geocoding uses only the simulator's local catalog.
+extern fn index_from(ref:u64,needle:u64,start:u64) -> u64 needs {native};
+
+private fn nearest(point:u64) -> u64 needs {native} {
+    let catalog = location_presets_ref();
+    let names = keys(catalog);
+    let best = object();
+    put_number(best,"meters",50000);
+    for i in range(size(names)) {
+        let candidate = by_key(catalog,item(names,i));
+        let d = location_distance(point,candidate);
+        if f64_le_bits(float_bits(d),float_bits(prop(best,"meters"))) {
+            put(best,"meters",d);
+            put(best,"preset",candidate)
+        }
+    };
+    prop(best,"preset")
+}
+fn placemark(point:u64) -> u64 needs {native} {
+    let p = nearest(point);
+    let lat = prop(point,"latitude");
+    let lon = prop(point,"longitude");
+    let result = coordinates(lat,lon);
+    copy_address(result,p);
+    if p == 0 {
+        put(result,"name",format("%1, %2",fixed(lat,4),fixed(lon,4),0));
+        put(result,"locality",text("Simulated City"));
+        put(result,"administrativeArea",text("Simulated Region"));
+        put(result,"postalCode",text("00000"));
+        put(result,"country",text("Simulated Country"));
+        put(result,"ISOcountryCode",text("US"));
+        put(result,"timeZone",text("UTC"))
+    };
+    put(result,"altitude",or_else(prop(point,"altitude"),or_else(prop(p,"altitude"),integer(0))));
+    result
+}
+private fn decimal(s:u64) -> bool needs {native} {
+    let first = if char_at(s,0) == 45 { 1 } else { 0 };
+    let n = size(s);
+    let dot = index_from(s,text("."),first);
+    dot > first && (dot == n || sat_add(dot,1) < n) &&
+        fold i in range(sat_sub(n,first)) with valid = true {
+            let at = sat_add(i,first);
+            valid && (at == dot || digit(code_unit(s,at)))
+        }
+}
+private fn coordinate_address(input:u64) -> u64 needs {native} {
+    let comma = index_from(input,text(","),0);
+    if comma == size(input) { 0 } else {
+        let a = trim(slice(input,0,comma));
+        let b = trim(slice(input,sat_add(comma,1),size(input)));
+        if !decimal(a) || !decimal(b) { 0 } else {
+            let lat = boxed(float_bits(a));
+            let lon = boxed(float_bits(b));
+            if !valid_coordinates(lat,lon) { 0 } else {
+                let point = coordinates(lat,lon);
+                put_number(point,"altitude",0);
+                placemark(point)
+            }
+        }
+    }
+}
+private fn word(c:u64) -> bool { letter(c) || digit(c) }
+private fn alias(address:u64,pattern:bytes) -> bool needs {native} {
+    let term = text(pattern);
+    if len(pattern) > 3 { contains_value(address,term) } else {
+        // A two-letter postal abbreviation inside another word is not a city.
+        let n = size(address);
+        save(SCAN,index_from(address,term,0));
+        while cell(SCAN) < n {
+            let start = cell(SCAN);
+            let after = sat_add(start,len(pattern));
+            if (start == 0 || !word(code_unit(address,sat_sub(start,1)))) && !word(char_at(address,after)) { break };
+            save(SCAN,index_from(address,term,after))
+        };
+        cell(SCAN) < n
+    }
+}
+private fn match_city(s:u64) -> u64 needs {native} {
+    let all = location_presets_ref();
+    if alias(s,"cupertino") || alias(s,"apple") || alias(s,"95014") || alias(s,"santa clara") {
+        prop(all,"cupertino")
+    } else { if alias(s,"san francisco") || alias(s,"sf") || alias(s,"94102") || alias(s,"market st") || alias(s,"golden gate") {
+        prop(all,"san_francisco")
+    } else { if alias(s,"new york") || alias(s,"nyc") || alias(s,"manhattan") || alias(s,"10007") || alias(s,"broadway") || alias(s,"ny") {
+        prop(all,"new_york")
+    } else { if alias(s,"london") || alias(s,"uk") || alias(s,"united kingdom") || alias(s,"westminster") ||
+               alias(s,"sw1a") || alias(s,"england") || alias(s,"gb") {
+        prop(all,"london")
+    } else { if alias(s,"tokyo") || alias(s,"japan") || alias(s,"chiyoda") || alias(s,"marunouchi") ||
+               alias(s,"100-0005") || alias(s,"jp") {
+        prop(all,"tokyo")
+    } else { 0 }}}}}
+}
+private fn forward_geocode(address:u64) -> u64 needs {native} {
+    if !is_string(address) { 0 } else {
+        let s = trim(address);
+        let point = coordinate_address(s);
+        if point != 0 { point } else {
+            let city = match_city(lower(s));
+            if city != 0 { copy(city) } else { 0 }
+        }
+    }
+}
+fn placemark_location(pm:u64) -> u64 needs {native} {
+    let point = coordinates(prop(pm,"latitude"),prop(pm,"longitude"));
+    put(point,"altitude",or_else(prop(pm,"altitude"),integer(0)));
+    new_location(point)
+}
+
+export fn finish_geocode(job:u64) -> unit needs {native} {
+    let record = guest_record(number(job,"obj"));
+    let geo = prop(record,"value");
+    // Cancel followed by another request must not revive the old completion.
+    if same(prop(record,"geocodeJob"),job) {
+        drop_key(record,text("geocodeJob"));
+        put_bool(geo,"geocoding",false);
+        let block = number(job,"block");
+        if block != 0 && !flag(geo,"cancelled") {
+            let input = prop(job,"input");
+            let reverse = flag(job,"reverse");
+            let pm = if reverse {
+                if valid_coordinates(prop(input,"latitude"),prop(input,"longitude")) { placemark(input) } else { 0 }
+            } else { forward_geocode(input) };
+            if pm == 0 {
+                let description = if reverse { "Reverse geocode found no result." } else { "Geocode found no result." };
+                invoke_block(block,0,error_object("kCLErrorDomain",8,description))
+            } else {
+                let location = if reverse { number(job,"location") } else { placemark_location(pm) };
+                put_number(pm,"locationObj",location);
+                let results = one_item(integer(new_obj("CLPlacemark",pm)));
+                invoke_block(block,new_obj("NSArray",results),0)
+            }
+        }
+    }
+}
+private fn geocode(obj:u64,geo:u64,reverse:bool,block_reg:u64) -> bool needs {native} {
+    let job = object();
+    put_number(job,"obj",obj);
+    put_number(job,"block",retain_block(reg(block_reg)));
+    put_number(job,"location",reg(2));
+    put(job,"input",argument(2));
+    put_bool(job,"reverse",reverse);
+    put_bool(geo,"geocoding",true);
+    put_bool(geo,"cancelled",false);
+    put(guest_record(obj),"geocodeJob",job);
+    enqueue("finish_geocode",job);
+    true
+}
+fn geocoder_message(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"init") || equal(s,"new") {
+        let geo = object();
+        put_bool(geo,"geocoding",false);
+        put_bool(geo,"cancelled",false);
+        if equal(s,"new") { ret(make_object("CLGeocoder",geo,obj)) } else {
+            drop_key(guest_record(obj),text("geocodeJob"));
+            init_value(obj,geo)
+        }
+    } else {
+        let geo = value_of(obj);
+        if equal(s,"isGeocoding") { ret_flag(flag(geo,"geocoding")) } else {
+        if !is_object(geo) { false } else {
+        if equal(s,"cancelGeocode") {
+            put_bool(geo,"geocoding",false);
+            put_bool(geo,"cancelled",true);
+            drop_key(guest_record(obj),text("geocodeJob"));
+            true
+        } else { if equal(s,"reverseGeocodeLocation:completionHandler:") { geocode(obj,geo,true,3) } else {
+        if equal(s,"reverseGeocodeLocation:preferredLocale:completionHandler:") { geocode(obj,geo,true,4) } else {
+        if equal(s,"geocodeAddressString:completionHandler:") { geocode(obj,geo,false,3) } else {
+        if equal(s,"geocodeAddressString:inRegion:completionHandler:") { geocode(obj,geo,false,4) } else {
+        if equal(s,"geocodeAddressString:inRegion:preferredLocale:completionHandler:") { geocode(obj,geo,false,5) } else { false }}}}}}}}
+    }
+}

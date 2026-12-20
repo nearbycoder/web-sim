@@ -1,0 +1,121 @@
+// MEMBERS owns the keys and values in insertion (or access) order.
+// These optional indexes contain only offsets into the current value
+// bank. GC already copies the member chain and retires all such offsets
+// by advancing EPOCH. No guest callback runs inside a probe.
+const COLLECTION_LIMIT:u64 = 12288;
+const HASH_INDEX:u64 = MARGIN_L;
+const HASH_CAPACITY:u64 = MARGIN_T;
+const HASH_EPOCH:u64 = MARGIN_R;
+const HASH_HEAD:u64 = MARGIN_B;
+const HASH_COUNT:u64 = PAD_R;
+const HASH_DELETED:u64 = FONT;
+const HASH_PROBE:u64 = 18716;
+
+// Only index keys with immutable, framework-defined equality. A guest
+// key can run a reentrant equals() and still uses the ordinary lookup.
+fn indexed_key(key:u64,identity:bool) -> bool needs { native } {
+    if identity || key == 0 || key >= STRING { true } else { if key < OBJECT { false } else {
+        let k = kind_of(key);
+        numeric(k) || k == BOOLEAN || k == CHARACTER
+    }}
+}
+private fn hash_bucket(ref:u64,key:u64,field:u64,identity:bool) -> u64 needs { native } {
+    let hash = if identity { identity_hash(key) } else { java_hash(key) };
+    let table = prop(ref,HASH_INDEX);
+    let size = prop(ref,HASH_CAPACITY);
+    let cap = if size == 0 { 1 } else { size };
+    let start = (hash ^ (hash/65536)) % cap;
+    save(HASH_PROBE,0);
+    for i in range(size) {
+        charge(1);
+        let at = sat_add(table,sat_add(start,i) % cap);
+        let node = cell(at) & WORD;
+        if node == 0 {
+            if cell(HASH_PROBE) == 0 { save(HASH_PROBE,at) };
+            break
+        };
+        if node == WORD {
+            if cell(HASH_PROBE) == 0 { save(HASH_PROBE,at) }
+        } else {
+            let candidate = get(node,field);
+            if candidate == key || !identity && same_value(candidate,key) {
+                save(HASH_PROBE,at); break
+            }
+        }
+    };
+    check(cell(HASH_PROBE) != 0,"Invalid Java collection index",size);
+    cell(HASH_PROBE)
+}
+// For maps the high word is the incoming link. Moving an entry to the
+// front or removing it only changes the links of its immediate neighbors.
+private fn index_member(ref:u64,node:u64,incoming:u64,field:u64,identity:bool) -> unit needs { native } {
+    if node != 0 {
+        let key = get(node,field);
+        if indexed_key(key,identity) {
+            let at = hash_bucket(ref,key,field,identity);
+            save(at,pair(node,incoming))
+        }
+    }
+}
+fn index_lookup(ref:u64,key:u64,n:u64,field:u64,identity:bool) -> u64 needs { native } {
+    let head = prop(ref,MEMBERS);
+    let link = sat_add(object_slot(ref),MEMBERS);
+    let old = if prop(ref,HASH_EPOCH) == cell(EPOCH) { prop(ref,HASH_CAPACITY) } else { 0 };
+    let size = if old < wrap_mul(n,2) { min(COLLECTION_LIMIT*2,wrap_mul(n,4)) } else { old };
+    let count = prop(ref,HASH_COUNT);
+    let rebuild = old != size || prop(ref,HASH_DELETED) >= size/4;
+    if rebuild || count != n || prop(ref,HASH_HEAD) != head {
+        if !rebuild && n == sat_add(count,1) && head != 0 && cell(head) == prop(ref,HASH_HEAD) {
+            // A single prepend is the normal case between successive
+            // putIfAbsent/add calls. The previous head now follows it.
+            if field == 1 { index_member(ref,cell(head),head,field,identity) };
+            index_member(ref,head,link,field,identity)
+        } else {
+            if old != size {
+                set(ref,HASH_INDEX,reserve(size));
+                set(ref,HASH_CAPACITY,size);
+                set(ref,HASH_EPOCH,cell(EPOCH))
+            };
+            charge(size);
+            fill_bytes(wrap_mul(prop(ref,HASH_INDEX),8),wrap_mul(size,8),0);
+            set(ref,HASH_DELETED,0);
+            let last = fold i in range(n) with incoming = link {
+                charge(1);
+                let node = if incoming == 0 { 0 } else { cell(incoming) };
+                index_member(ref,node,incoming,field,identity);
+                node
+            };
+        };
+        set(ref,HASH_HEAD,head);
+        set(ref,HASH_COUNT,n)
+    };
+    let hit = cell(hash_bucket(ref,key,field,identity));
+    if hit == WORD { 0 } else { hit }
+}
+fn reindex_map(ref:u64,node:u64,link:u64,remove:bool) -> unit needs { native } {
+    let n = prop(ref,ARRAY_LENGTH);
+    let head = prop(ref,MEMBERS);
+    if prop(ref,HASH_EPOCH) == cell(EPOCH) && prop(ref,HASH_CAPACITY) != 0 {
+    if prop(ref,HASH_COUNT) != n || prop(ref,HASH_HEAD) != head {
+        // An unindexed key can move while previous appends are still
+        // pending. A later return to the old head is not a cache hit.
+        set(ref,HASH_COUNT,0)
+    } else {
+        let identity = kind_of(ref) == IDENTITY_MAP;
+        index_member(ref,cell(node),link,1,identity);
+        if remove {
+            let key = get(node,1);
+            if indexed_key(key,identity) {
+                // A deleted bucket must not terminate a colliding probe.
+                save(hash_bucket(ref,key,1,identity),WORD);
+                set(ref,HASH_DELETED,sat_add(prop(ref,HASH_DELETED),1))
+            };
+            set(ref,HASH_COUNT,sat_sub(n,1));
+            if node == head { set(ref,HASH_HEAD,cell(node)) }
+        } else {
+            index_member(ref,head,node,1,identity);
+            index_member(ref,node,sat_add(object_slot(ref),MEMBERS),1,identity);
+            set(ref,HASH_HEAD,node)
+        }
+    }}
+}

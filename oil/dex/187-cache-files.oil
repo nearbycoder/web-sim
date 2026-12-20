@@ -1,0 +1,185 @@
+// The durable tree and its disposable cache mount use separate quotas.
+// Both borrow the same VM-private byte store. Only generation-tagged inode
+// numbers and checked byte spans cross the boundary, never host paths.
+const FS_VOLUME:u64 = LAYOUT_PARAMS;
+const FS_CAPACITY:u64 = RADIUS;
+const FS_OPENS:u64 = Y;
+const FS_ORPHAN:u64 = CLICK;
+const FS_REAPED:u64 = VERTICAL;
+const FS_HELD_COUNT:u64 = PAD_L;
+const FS_HELD_BYTES:u64 = PAD_R;
+const FS_FROZEN:u64 = POLICY_W;
+const FS_RESTORED:u64 = POLICY_H;
+const FS_CONSUMED:u64 = WEIGHT;
+const FS_INIT_REMAINING:u64 = GRAVITY;
+
+export fn cache_limit() -> u64 { 16777216 }
+export fn durable_limit() -> u64 { 8388608 }
+extern fn cache_resize(id:u64,capacity:u64) -> bool needs { native };
+extern fn cache_read(id:u64,at:u64,dest:u64,n:u64) -> unit needs { native };
+extern fn cache_write(id:u64,at:u64,src:u64,n:u64) -> unit needs { native };
+
+fn cached_file(node:u64) -> bool needs { native } {
+    node != 0 && prop(node,FS_VOLUME) != 0
+}
+fn file_volume(node:u64) -> u64 needs { native } {
+    if cached_file(node) { prop(node,FS_VOLUME) } else { cell(FILE_ROOT) }
+}
+fn file_capacity(node:u64) -> u64 needs { native } {
+    if cached_file(node) { cache_limit() } else { durable_limit() }
+}
+fn file_available(node:u64) -> u64 needs { native } {
+    let root = file_volume(node);
+    reap_files(root);
+    sat_sub(file_capacity(node),sat_add(prop(root,FS_USED),prop(root,FS_HELD_BYTES)))
+}
+
+// Only linked inodes count towards snapshot sizes. Unlinked inodes stay
+// charged until the last open stream closes. Weak records let collection
+// of an abandoned stream reclaim the same space without pinning its inode.
+private fn free_file(id:u64,size:u64) -> unit needs { native } {
+    if size != 0 { let freed = cache_resize(id,0); }
+}
+private fn free_orphan(root:u64,item:u64) -> unit needs { native } {
+    let prior = prop(item,PARENT);
+    let next = prop(item,NEXT);
+    if prior == 0 { set(root,FS_ORPHAN,next) } else { set(prior,NEXT,next) };
+    if next != 0 { set(next,PARENT,prior) };
+    let size = prop(item,ARRAY_LENGTH);
+    set(root,FS_HELD_COUNT,sat_sub(prop(root,FS_HELD_COUNT),1));
+    set(root,FS_HELD_BYTES,sat_sub(prop(root,FS_HELD_BYTES),size));
+    free_file(prop(item,IDENTIFIER),size)
+}
+fn reap_files(root:u64) -> unit needs { native } {
+    if prop(root,FS_REAPED) != cell(EPOCH) {
+        set(root,FS_REAPED,cell(EPOCH));
+        save(FS_SCAN,prop(root,FS_ORPHAN));
+        while cell(FS_SCAN) != 0 {
+            charge(1);
+            let item = cell(FS_SCAN);
+            save(FS_SCAN,prop(item,NEXT));
+            if prop(item,TITLE) == 0 { free_orphan(root,item) }
+        }
+    }
+}
+fn unlink_file(node:u64) -> unit needs { native } {
+    let root = file_volume(node);
+    let size = prop(node,ARRAY_LENGTH);
+    set(root,FS_COUNT,sat_sub(prop(root,FS_COUNT),1));
+    set(root,FS_USED,sat_sub(prop(root,FS_USED),size));
+    if prop(node,FS_OPENS) == 0 { free_file(node,size) } else {
+        let item = new_object(WEAK,WORD);
+        set(item,TITLE,node);
+        // IDENTIFIER is a number, deliberately not a traced edge.
+        set(item,IDENTIFIER,node);
+        set(item,ARRAY_LENGTH,size);
+        let next = prop(root,FS_ORPHAN);
+        if next != 0 { set(next,PARENT,item) };
+        set(item,NEXT,next);
+        set(root,FS_ORPHAN,item);
+        set(node,FS_ORPHAN,item);
+        set(root,FS_HELD_COUNT,sat_add(prop(root,FS_HELD_COUNT),1));
+        set(root,FS_HELD_BYTES,sat_add(prop(root,FS_HELD_BYTES),size))
+    }
+}
+fn close_file(node:u64) -> unit needs { native } {
+    let open = sat_sub(prop(node,FS_OPENS),1);
+    set(node,FS_OPENS,open);
+    if open == 0 && prop(node,PARENT) == 0 {
+        free_orphan(file_volume(node),prop(node,FS_ORPHAN));
+        set(node,FS_ORPHAN,0)
+    }
+}
+
+fn resize_file(node:u64,n:u64) -> bool needs { native } {
+    let old = prop(node,ARRAY_LENGTH);
+    if n == old { true } else {
+    if n > sat_add(old,file_available(node)) { false } else {
+        let root = file_volume(node);
+        let cap = prop(node,FS_CAPACITY);
+        // A shrink releases the tail, so a later write past EOF observes
+        // zeros even when a different descriptor performed the truncate.
+        let target = if n < old { n } else {
+            if n <= cap { cap } else { max(n,min(file_capacity(node),wrap_mul(cap,2))) }
+        };
+        if target != cap { charge(byte_cells(target)) };
+        if target != cap && !cache_resize(node,target) { false } else {
+            if target != cap { set(node,FS_FROZEN,0) };
+            if n < prop(node,FS_RESTORED) { set(node,FS_RESTORED,n) };
+            set(node,FS_CAPACITY,target);
+            set(node,ARRAY_LENGTH,n);
+            let linked = prop(node,PARENT) != 0;
+            let used = if linked { FS_USED } else { FS_HELD_BYTES };
+            set(root,used,sat_add(sat_sub(prop(root,used),old),n));
+            if !linked { set(prop(node,FS_ORPHAN),ARRAY_LENGTH,n) };
+            true
+        }
+    }}
+}
+
+// SQLite uses at most 256 KiB of synchronous scratch. ImageDecoder has
+// its own bounded read and streams transfer arbitrary slices.
+fn file_data(node:u64) -> u64 needs { native } {
+    let n = prop(node,ARRAY_LENGTH);
+    check(n <= FS_BYTES,"Oversized Android file snapshot",n);
+    if n != 0 { cache_read(node,0,SHADOW*8,n) };
+    SHADOW*8
+}
+fn write_file_span(node:u64,at:u64,src:u64,n:u64) -> unit needs { native } {
+    if at < prop(node,FS_RESTORED) { set(node,FS_RESTORED,at) };
+    // A pending commit can refer to the previous prefix of this buffer.
+    // Appending does not disturb it. Overwriting detaches just this inode.
+    if at < prop(node,FS_FROZEN) {
+        let cap = prop(node,FS_CAPACITY);
+        charge(byte_cells(cap));
+        check(cache_resize(node,cap),"Cannot detach Android file snapshot",cap);
+        set(node,FS_FROZEN,0)
+    };
+    let page = prop(file_volume(node),BACKGROUND);
+    if page != 0 && prop(page,IDENTIFIER) == node { set(page,IDENTIFIER,0) };
+    cache_write(node,at,src,n)
+}
+// A single traced block per volume keeps scalar reads inside Oil between
+// refills. A generation-tagged number never pins an unlinked inode.
+fn file_byte(node:u64,at:u64) -> u64 needs { native } {
+    let root = file_volume(node);
+    let prior = prop(root,BACKGROUND);
+    let page = if prior != 0 { prior } else {
+        let buffer = new_object(INPUT_STREAM,WORD);
+        set(buffer,STREAM_CELLS,FS_BLOCK/8);
+        set(buffer,ARRAY_START,reserve(FS_BLOCK/8));
+        set(root,BACKGROUND,buffer);
+        buffer
+    };
+    let base = wrap_mul(prop(page,ARRAY_START),8);
+    let block = at/FS_BLOCK;
+    if prop(page,IDENTIFIER) != node || prop(page,W) != block {
+        let start = wrap_mul(block,FS_BLOCK);
+        let n = min(FS_BLOCK,sat_sub(prop(node,ARRAY_LENGTH),start));
+        charge(byte_cells(n));
+        cache_read(node,start,base,n);
+        set(page,IDENTIFIER,node);
+        set(page,W,block)
+    };
+    packed_get(sat_add(base,at%FS_BLOCK))
+}
+
+// File reads can trigger synchronous parsers in Application.onCreate.
+// Credit only the new part of a returned span from the original snapshot.
+// A skipped gap, a seek back, reopening the file, read-ahead, a rewrite or
+// a new file cannot replenish the shared 32 KiB allowance.
+fn startup_file_read(node:u64,at:u64,count:u64) -> unit needs { native } {
+    if cell(ACTIVITY) == 0 && count != 0 && prop(node,FS_RESTORED) != 0 {
+        let root = cell(FILE_ROOT);
+        let remaining = prop(root,FS_INIT_REMAINING);
+        let first = max(at,prop(node,FS_CONSUMED));
+        let end = min(sat_add(at,count),prop(node,FS_RESTORED));
+        let n = min(remaining,sat_sub(end,first));
+        if n != 0 {
+            set(node,FS_CONSUMED,end);
+            set(root,FS_INIT_REMAINING,sat_sub(remaining,n));
+            bump(WORK,wrap_mul(n,80));
+            bump(STEPS,wrap_mul(n,72))
+        }
+    }
+}

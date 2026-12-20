@@ -11,7 +11,7 @@ export type Selection = { app?:string, device?:string, fold?:'open'|'closed', or
 type Args = Selection & {
   launch?:boolean,
   units: 'normalized'|'points'|'px', x:number, y:number, toX:number, toY:number, duration:number,
-  maxWidth?:number, code:string, value:string, angle:number, text?:string, label?:string, delay:number,
+  maxWidth?:number, finger?:1|2, code:string, value:string, angle:number, text?:string, label?:string, delay:number,
   timeout:number, width?:number, height?:number, runtime?:string,
   action:'down'|'move'|'up'|'cancel'|AccessibilityAction,hold:number,screen:SystemPage|'unlock',settings:Partial<Hardware>,mode:Quality,
   decision?:Decision|'request',permission:Permission,payload:Payload,id?:string,after:number,limit:number,
@@ -38,7 +38,7 @@ const draw = (dst:HTMLCanvasElement, src:HTMLCanvasElement) =>
 
 export function control(host: Bridge) {
   let ws: WebSocket | undefined, stopped = false
-  const touch: {held?: object} = {}
+  const touch: {held?: object, second?: object} = {}
   const clean = observations.command('owner',new URLSearchParams(location.hash.slice(1)),sessionStorage,location)
   if (clean) history.replaceState(null,'',clean)
   const announce = () => {
@@ -80,7 +80,7 @@ export function control(host: Bridge) {
     if (!needs || oil.sync_frame_op(op)) return observations.command(op,host,a,ctx,!document.hidden)
     if (!session || !size) throw new Error(op)
     if (op === 'capture') {
-      const image = await session.snapshot?.() || canvas || session.capture()
+      const image = await session.snapshot?.(a.maxWidth) || canvas || session.capture()
       return observations.command('finish_capture',host,a,image,{snapshot,doc:document,draw})
     }
     if (op === 'sample') return observations.command('finish_sample',host,await meter.sample(a.duration),ctx,!document.hidden)
@@ -122,6 +122,7 @@ export function control(host: Bridge) {
       if (client.readyState === 1) client.send(JSON.stringify(reply))
     }
     client.onclose = () => {
+      if (touch.second) observations.command('cancel_second',host,touch,touch.second)
       observations.command('cancel_touch',host,touch,touch.held)
       host.connected('')
       if (!stopped) setTimeout(connect,oil.reconnect_ms())

@@ -1,0 +1,390 @@
+// Timed leaves are a single transfer into the import-free motion kernel.
+// Its repetition mode reports both the remaining seconds and the number
+// of completed iterations. No guest code can run within that transfer.
+extern fn timed_leaf(node:u64,r:u64) -> unit needs {native};
+extern fn stage_actions(list:u64,start:u64,n:u64) -> u64 needs {native};
+extern fn publish_repeat(parent:u64,child:u64,count:u64,done:bool) -> unit needs {native};
+extern fn push_siblings(stack:u64,list:u64,start:u64,limit:u64) -> unit needs {native};
+extern fn pop_siblings(stack:u64) -> u64 needs {native};
+
+private fn timed_step(node:u64,r:u64,dt:u64,speed:u64,count:u64) -> u64 needs {native} {
+    save(0,dt); save(1,speed); save(2,count);
+    timed_leaf(node,r);
+    cell(0)
+}
+private fn finish(r:u64,remaining:u64) -> u64 needs {native} {
+    put_bool(r,"done",true);
+    remaining
+}
+private fn leftover(speed:u64,remaining:u64) -> u64 {
+    if f64_gt_bits(speed,0) { ratio(remaining,speed) } else { 0 }
+}
+// A frame exists only while evaluating a composite on this tick. The
+// persistent sequence and repetition cursors belong to the runner. Keep
+// these frames on a guest-local stack so deeply nested actions never
+// recurse across the Wasm boundary or rely on scratch cells during a call.
+private fn enter_composite(stack:u64,path:u64,r:u64,a:u64,kind:u64,dt:u64,speed:u64) -> u64 needs {native} {
+    let id=number(r,"actionPtr");
+    let group=is_text(kind,"group");
+    let repeated=is_text(kind,"repeat");
+    let children=if group { prop(r,"groupChildren") } else { 0 };
+    let forever=repeated && truth(a,"forever");
+    let count=if repeated && !forever { number(a,"count") & FULL_MASK } else { 0 };
+    let action=if repeated { number(a,"action") } else { 0 };
+    let empty=repeated && (action==0 || (!forever && (count==0 || count>2147483647)));
+    if empty || (group && size(children)==0) || set_has(path,id) { finish(r,dt) } else {
+        let f=object();
+        let effective=times(dt,speed);
+        put(f,"runner",r);
+        set_real(f,"speed",speed);
+        if group {
+            put(f,"children",children);
+            set_real(f,"effective",effective);
+            set_real(f,"minimum",INF)
+        } else {
+        if repeated {
+            put_number(f,"action",action);
+            put_number(f,"count",count)
+        } else { put(f,"list",prop(a,"actions")) }};
+        set_add(path,id);
+        append(stack,f);
+        effective
+    }
+}
+
+// A nonzero return selects the next child and cell zero holds its budget.
+// Returning zero unwinds the frame and leaves its unused time in cell zero.
+private fn resume(child:u64,seconds:u64) -> u64 needs {native} { save(0,seconds); child }
+private fn close_frame(f:u64,r:u64,remaining:u64) -> u64 needs {native} {
+    resume(0,finish(r,leftover(field(f,"speed",ONE),remaining)))
+}
+private fn next_sequence(f:u64,r:u64,left:u64,visits:u64) -> u64 needs {native} {
+    let list=prop(f,"list");
+    let n=size(list);
+    let old=prop(r,"seqChild");
+    if visits!=0 && !truth(old,"done") { resume(0,0) } else {
+        let first=number(r,"seqIndex");
+        let index=if visits==0 { first } else {
+            let next=sat_add(first,1);
+            put_null(r,"seqChild");
+            put_number(r,"seqIndex",next);
+            next
+        };
+        // A zero-time block may follow a timed action at its exact end.
+        let wait=if visits!=0 && f64_le_bits(left,0) && index<n {
+            let a=value(number_item(list,index));
+            a==0 || f64_gt_bits(field(a,"duration",0),0)
+        } else { false };
+        save(1,0);
+        if !wait {
+            for i in range(sat_sub(1024,visits)) {
+                let pos=sat_add(index,i);
+                if pos>=n { break };
+                let child=if visits==0 && old!=0 { old } else { runner(number_item(list,pos)) };
+                if child==0 { put_number(r,"seqIndex",sat_add(pos,1)); continue };
+                put(r,"seqChild",child);
+                put_number(f,"visits",sat_add(sat_add(visits,i),1));
+                save(1,child);
+                break
+            }
+        };
+        if cell(1)!=0 { resume(cell(1),left) } else {
+        if number(r,"seqIndex")>=n { close_frame(f,r,left) } else { resume(0,0) }}
+    }
+}
+private fn next_group(f:u64,r:u64,left:u64,index:u64) -> u64 needs {native} {
+    let list=prop(f,"children");
+    if index!=0 {
+        let child=item(list,index-1);
+        if !truth(child,"done") { put_bool(f,"pending",true) } else {
+            if f64_lt_bits(left,field(f,"minimum",INF)) { set_real(f,"minimum",left) }
+        }
+    };
+    save(1,0);
+    for i in range(sat_sub(size(list),index)) {
+        let pos=sat_add(index,i);
+        let child=item(list,pos);
+        if !truth(child,"done") {
+            put_number(f,"visits",sat_add(pos,1));
+            save(1,child);
+            break
+        }
+    };
+    if cell(1)!=0 { resume(cell(1),field(f,"effective",0)) } else {
+    if truth(f,"pending") { resume(0,0) } else {
+        let minimum=field(f,"minimum",INF);
+        close_frame(f,r,if f64_abs_bits(minimum)<INF { minimum } else { 0 })
+    }}
+}
+private fn repeat_leaf(f:u64,node:u64,r:u64,child:u64,left:u64,target:u64) -> u64 needs {native} {
+    let speed=field(prop(child,"spec"),"speed",ONE);
+    if f64_lt_bits(times(left,speed),0) { resume(0,0) } else {
+        let completed=number(r,"repeatDone");
+        let count=minus(target,real(completed));
+        let rem=timed_step(node,child,left,speed,count);
+        let iterations=i32_trunc_sat_f64_bits(cell(3));
+        put_number(r,"repeatDone",sat_add(completed,iterations));
+        if (number(child,"timed") & STARTED)==0 { put_null(r,"repeatChild") };
+        if truth(child,"done") { close_frame(f,r,rem) } else { resume(0,0) }
+    }
+}
+private fn next_repeat(f:u64,node:u64,r:u64,left:u64,visits:u64) -> u64 needs {native} {
+    let old=prop(r,"repeatChild");
+    if visits!=0 && !truth(old,"done") { resume(0,0) } else {
+        let count=number(f,"count");
+        let forever=count==0;
+        if visits!=0 {
+            put_null(r,"repeatChild");
+            put_number(r,"repeatDone",sat_add(number(r,"repeatDone"),1))
+        };
+        let stalled=visits!=0 && (f64_le_bits(left,0) ||
+            (forever && f64_abs_bits(minus(left,field(f,"before",0)))<STALLED));
+        if !forever && number(r,"repeatDone")>=count { close_frame(f,r,left) } else {
+        if stalled || visits>=if forever { 32 } else { 1024 } { resume(0,0) } else {
+            let child=if visits==0 && old!=0 { old } else { runner(number(f,"action")) };
+            if child==0 { close_frame(f,r,left) } else {
+                put(r,"repeatChild",child);
+                if truth(child,"timed") {
+                    repeat_leaf(f,node,r,child,left,if forever { INF } else { real(count) })
+                } else {
+                    put_number(f,"visits",sat_add(visits,1));
+                    set_real(f,"before",left);
+                    resume(child,left)
+                }
+            }
+        }}
+    }
+}
+private fn immediate(p:u64,node:u64,r:u64,a:u64,kind:u64,dt:u64,speed:u64) -> u64 needs {native} {
+    if is_text(kind,"removeFromParent") { detach(p); finish(r,dt) } else {
+    if is_text(kind,"hide") || is_text(kind,"unhide") {
+        put_bool(node,"hidden",is_text(kind,"hide")); finish(r,dt)
+    } else {
+    if is_text(kind,"runBlock") {
+        if truth(a,"block") { block(prop(a,"block")) };
+        finish(r,dt)
+    } else {
+    if is_text(kind,"playSound") {
+        let event=object();
+        put(event,"file",string_or(prop(a,"file"),""));
+        put_bool(event,"waitForCompletion",truth(a,"waitForCompletion"));
+        info("spritekit.sound",event);
+        finish(r,dt)
+    } else { timed_step(node,r,dt,speed,0) }}}}
+}
+private fn enter(stack:u64,path:u64,p:u64,node:u64,r:u64,dt:u64) -> u64 needs {native} {
+    if r==0 || truth(r,"done") { dt } else {
+        let a=prop(r,"spec");
+        let speed=field(a,"speed",ONE);
+        if f64_lt_bits(times(dt,speed),0) { 0 } else {
+        if truth(r,"timed") { timed_step(node,r,dt,speed,0) } else {
+            let kind=prop(a,"type");
+            if is_text(kind,"sequence") || is_text(kind,"group") || is_text(kind,"repeat") {
+                enter_composite(stack,path,r,a,kind,dt,speed)
+            } else { immediate(p,node,r,a,kind,dt,speed) }
+        }}
+    }
+}
+private fn advance(p:u64,node:u64,r:u64,dt:u64) -> unit needs {native} {
+    let stack=array();
+    let path=new_set();
+    let mark=scope_mark();
+    save(0,enter(stack,path,p,node,r,dt));
+    while size(stack)>0 {
+        scope_release(mark);
+        let remaining=cell(0);
+        let f=item(stack,sat_sub(size(stack),1));
+        let parent=prop(f,"runner");
+        let visits=number(f,"visits");
+        let child=if truth(f,"children") { next_group(f,parent,remaining,visits) } else {
+            if truth(f,"action") { next_repeat(f,node,parent,remaining,visits) } else {
+                next_sequence(f,parent,remaining,visits)
+            }
+        };
+        if child!=0 { save(0,enter(stack,path,p,node,child,cell(0))) } else {
+            set_delete(path,number(parent,"actionPtr"));
+            let top=take_last(stack);
+        }
+    };
+    scope_release(mark)
+}
+
+private fn complete(node:u64,finished:u64) -> unit needs {native} {
+    let current=prop(node,"actions");
+    let keep=array();
+    for i in range(size(current)) {
+        let e=item(current,i);
+        if !includes(finished,e) { append(keep,e) }
+    };
+    // All removals are visible before any completion block runs.
+    put(node,"actions",keep);
+    for i in range(size(finished)) {
+        let e=item(finished,i);
+        if truth(e,"completion") { block(prop(e,"completion")) }
+    }
+}
+private fn step_actions(p:u64,node:u64,dt:u64) -> unit needs {native} {
+    let active=prop(node,"actions");
+    let n=size(active);
+    if n==1 {
+        let e=item(active,0);
+        let r=prop(e,"runner");
+        advance(p,node,r,dt);
+        if truth(r,"done") {
+            let finished=array(); append(finished,e); complete(node,finished)
+        }
+    } else {
+        if n>1 {
+            let entries=snapshot(active);
+            let finished=array();
+            for i in range(n) {
+                let e=item(entries,i);
+                if includes(prop(node,"actions"),e) {
+                    let r=prop(e,"runner");
+                    advance(p,node,r,dt);
+                    if truth(r,"done") { append(finished,e) }
+                }
+            };
+            if size(finished)>0 { complete(node,finished) }
+        }
+    }
+}
+private fn schedule(stack:u64,list:u64,start:u64,dt:u64,limit:u64) -> unit needs {native} {
+    save(0,dt); push_siblings(stack,list,start,limit)
+}
+private fn schedule_children(stack:u64,node:u64,dt:u64) -> unit needs {native} {
+    let children=prop(node,"children");
+    if size(children)>0 { schedule(stack,snapshot(children),0,dt,256) }
+}
+private fn step_node(stack:u64,p:u64,dt:u64) -> unit needs {native} {
+    let node=record_of(p);
+    if node!=0 && !truth(node,"paused") {
+        let local=times(dt,field(node,"speed",ONE));
+        step_actions(p,node,local);
+        schedule_children(stack,node,local)
+    }
+}
+
+// Top-level groups do not consume leftover time. The adapter can stage
+// up to eight timed children inline. Nested groups, sequences and blocks
+// go through advance() so child completion and callbacks stay ordered.
+private fn group_leaves(row:u64,node:u64,effective:u64) -> bool needs {native} {
+    let n=tag_at(row,3);
+    fold j in range(n) with finished=true {
+        let slot=wrap_add(row,12+2*(j & 7));
+        let child=tag_at(slot,0);
+        if child==0 { finished } else {
+            let speed=at_cell(slot,1);
+            if f64_lt_bits(times(effective,speed),0) { false } else {
+                let rem=timed_step(node,child,effective,speed,0);
+                finished && cell(4)!=0
+            }
+        }
+    }
+}
+// A single timed entry cannot mutate its action list during evaluation.
+// Retire it here, before allowing a completion to inspect or replace it.
+private fn retire(row:u64,node:u64) -> bool needs {native} {
+    put(node,"actions",array());
+    let callback=tag_at(row,10);
+    save(9,callback);
+    callback!=0
+}
+private fn repeated_leaf(row:u64,node:u64,effective:u64) -> bool needs {native} {
+    let count=at_cell(row,7);
+    let completed=at_cell(row,8);
+    let child=tag_at(row,6);
+    let speed=at_cell(row,3);
+    if count!=INF && (!f64_gt_bits(count,completed) || f64_gt_bits(count,real(2147483647))) { true } else {
+    if f64_lt_bits(times(effective,speed),0) { true } else {
+        let rem=timed_step(node,child,effective,speed,minus(count,completed));
+        let done=cell(4)!=0;
+        let active=(i32_trunc_sat_f64_bits(cell(5)) & STARTED)!=0;
+        let iterations=plus(completed,cell(3));
+        publish_repeat(tag_at(row,5),if active { child } else { 0 },i64_trunc_sat_f64_bits(iterations),done);
+        done && retire(row,node)
+    }}
+}
+// A running timed leaf has no side effects beyond the numerical sample.
+// Keep the same end tolerance as motion.advance_action. If even one leaf
+// could finish, defer the entire row so sequences can consume leftover
+// time, capture the next child, or run a block in the correct order.
+private fn pending_leaves(row:u64,node:u64,dt:u64) -> bool needs {native} {
+    let local=fold j in range(tag_at(row,2)) with t=dt {
+        if f64_lt_bits(t,0) { t } else { times(t,at_cell(row,5+(j & 3))) }
+    };
+    let n=tag_at(row,3);
+    let running=fold i in range(n) with ok=f64_ge_bits(local,0) {
+        let slot=wrap_add(row,12+4*(i & 3));
+        let delta=times(local,at_cell(slot,1));
+        let elapsed=plus(at_cell(slot,2),delta);
+        let duration=at_cell(slot,3);
+        ok && f64_ge_bits(delta,0) && f64_lt_bits(elapsed,minus(duration,EPSILON))
+    };
+    if running {
+        for i in range(n) {
+            let slot=wrap_add(row,12+4*(i & 3));
+            let left=timed_step(node,tag_at(slot,0),local,at_cell(slot,1),0);
+        }
+    };
+    !running
+}
+private fn flat_step(row:u64,dt:u64) -> bool needs {native} {
+    let kind=tag_at(row,0);
+    if at_cell(row,9)!=0 { false } else {
+    if at_cell(row,11)!=0 || kind==4 { true } else {
+    if kind==0 { false } else {
+        let node=tag_at(row,4);
+        let local=times(dt,at_cell(row,1));
+        if kind==5 { pending_leaves(row,node,local) } else {
+        let speed=at_cell(row,2);
+        let effective=times(local,speed);
+        if f64_lt_bits(effective,0) { false } else {
+        if kind==1 {
+            let rem=timed_step(node,tag_at(row,5),local,speed,0);
+            cell(4)!=0 && retire(row,node)
+        } else {
+        if kind==2 {
+            if group_leaves(row,node,effective) {
+                put_bool(tag_at(row,5),"done",true);
+                retire(row,node)
+            } else { false }
+        } else { repeated_leaf(row,node,effective) }
+        }}}
+    }}}
+}
+// At a callback discard the rest of this window. Refresh a short window
+// first in case many siblings finish together, then resume full batches.
+private fn siblings(stack:u64,list:u64,start:u64,dt:u64,limit:u64) -> unit needs {native} {
+    let total=size(list);
+    let remaining=sat_sub(total,start);
+    let n=stage_actions(list,start,if remaining>limit { limit } else { remaining });
+    save(8,n); save(9,0);
+    for i in range(n) {
+        if flat_step(64+28*(i & 255),dt) { save(8,i); break }
+    };
+    let done=cell(8);
+    let callback=cell(9);
+    let index=sat_add(start,done);
+    let next=if done<n { sat_add(index,1) } else { index };
+    if next<total { schedule(stack,list,next,dt,if done<n { 8 } else { 256 }) };
+    if callback!=0 {
+        let row=64+28*(done & 255);
+        let node=tag_at(row,4);
+        let local=times(dt,at_cell(row,1));
+        block(callback);
+        schedule_children(stack,node,local)
+    } else {
+        if done<n { step_node(stack,number_item(list,index),dt) }
+    }
+}
+fn run_actions(root:u64,dt:u64) -> unit needs {native} {
+    let stack=array();
+    let mark=scope_mark();
+    step_node(stack,root,dt);
+    while size(stack)>0 {
+        scope_release(mark);
+        let list=pop_siblings(stack);
+        siblings(stack,list,i32_trunc_sat_f64_bits(cell(1)),cell(0),i32_trunc_sat_f64_bits(cell(2)))
+    }
+}

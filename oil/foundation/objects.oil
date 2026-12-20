@@ -1,7 +1,9 @@
 // Object records remain visible to the guest allocator's root scanner.
-// The first two words of each instance hold the class pointer and Swift
-// retain state. A shared object is allocated once per simulated process.
+// Host model objects use a synthetic retain word after the class pointer.
+// Guest Objective-C instances can have ivars immediately after isa.
 extern fn pointer_text(p:u64) -> u64 needs {native};
+extern fn record_name(p:u64) -> u64 needs {native};
+extern fn store_record(p:u64,record:u64) -> unit needs {native};
 
 fn named_record(name:u64,value:u64) -> u64 needs {native} {
     let record=new_record();
@@ -9,13 +11,52 @@ fn named_record(name:u64,value:u64) -> u64 needs {native} {
     set_ref(record,"value",value);
     record
 }
+// App classes can have large inline Swift ivars. The unregistered Objective-C
+// class points to class_ro_t with flags in the low three bits. Only trust a
+// class declared by this image, and check both records before dereferencing.
+fn image_class(cls:u64) -> bool needs {native} {
+    let image=get_ref(runtime_state(),"image");
+    let base=number(image,"base");
+    cls>=base && cls<sat_add(base,ref_length(get_ref(image,"image"))) && set_has(candidates(),cls)
+}
+fn instance_method(receiver:u64,selector:bytes) -> Method needs {native} {
+    if receiver==0 || record_of(receiver)==0 { Method(0,0) } else {
+        let cursor=new_record();
+        set_number(cursor,"class",load_word(receiver));
+        for i in range(64) {
+            let cls=number(cursor,"class");
+            if !image_class(cls) { break };
+            let method=lookup_method(cls,selector);
+            if method.imp!=0 {
+                set_number(cursor,"sel",method.sel);
+                set_number(cursor,"imp",method.imp);
+                break
+            };
+            set_number(cursor,"class",at(cls,8))
+        };
+        Method(number(cursor,"sel"),number(cursor,"imp"))
+    }
+}
+fn instance_bytes(cls:u64) -> u64 needs {native} {
+    let image=get_ref(runtime_state(),"image");
+    let base=number(image,"base");
+    let end=sat_add(base,ref_length(get_ref(image,"image")));
+    if cls<base || cls%8!=0 || sat_add(cls,40)>end { fail("Invalid Objective-C class address") };
+    let ro=at(cls,32)&18446744073709551608;
+    if ro<base || sat_add(ro,72)>end { fail("Invalid Objective-C class_ro_t address") };
+    let start=load_u32(sat_add(ro,4));
+    let size=load_u32(sat_add(ro,8));
+    if size<8 || size>1048576 || start>size { fail("Invalid Objective-C instance size") };
+    larger(size,256)
+}
 export fn store_object(record:u64,cls:u64) -> u64 needs {native} {
-    let addr=reserve(256);
+    let guest=cls!=0 && image_class(cls);
+    let addr=reserve(if guest { instance_bytes(cls) } else { 256 });
     let isa=if cls!=0 { cls } else { guest_symbol(concat_text(text("_OBJC_CLASS_$_"),get_ref(record,"name"))) };
     save(WORDS,isa);
-    save(WORDS+1,3);
+    save(WORDS+1,if guest { 0 } else { 3 });
     write_words(addr,WORDS,2);
-    map_set(guest_objects(),numeric_ref(addr),record);
+    store_record(addr,record);
     addr
 }
 export fn shared_record(record:u64) -> u64 needs {native} {
@@ -56,8 +97,8 @@ fn resolve_class(addr:u64,state:u64) -> u64 needs {native} {
     }
 }
 export fn object_name(addr:u64) -> u64 needs {native} {
-    let obj=record_of(addr);
-    if truth(obj,"name") { get_ref(obj,"name") } else {
+    let name=record_name(addr);
+    if name!=0 { name } else {
         let state=runtime_state();
         let symbol=class_name(map_get(get_ref(state,"names"),numeric_ref(addr)));
         let known=if ref_length(symbol)>0 { symbol } else { get_ref(type_info(addr),"name") };

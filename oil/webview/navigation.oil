@@ -1,0 +1,231 @@
+// Decode NSURLs and NSURLRequests from either guest references or boxed
+// platform URL values. Guest object cycles never recurse through JS.
+fn url_string(h:u64,id:u64) -> u64 needs {native} {
+    let seen = new_map();
+    let cursor = object();
+    put(cursor,"id",id);
+    while flag(cursor,"id") {
+        let ptr = prop(cursor,"id");
+        if map_has(seen,ptr) { break };
+        map_set(seen,ptr,ptr);
+        let v = value_of(h,ptr);
+        if is_string(v) { put(cursor,"url",v); break };
+        if !is_object(v) { break };
+        if truth(invoke1(h,"isURL",v)) { put(cursor,"url",prop(v,"href")); break };
+        let lower = prop(v,"url");
+        if truth(invoke1(h,"isURL",lower)) { put(cursor,"url",prop(lower,"href")); break };
+        let next = if is_number(lower) || is_string(lower) { lower } else { prop(v,"URL") };
+        if is_string(next) { put(cursor,"url",next); break };
+        if !is_number(next) { break };
+        put(cursor,"id",next)
+    };
+    prop(cursor,"url")
+}
+private fn file_html(h:u64,url:u64) -> u64 needs {native} {
+    let first = invoke1(h,"file",url);
+    if first != 0 { first } else {
+    if has_prefix(url,"file://") { invoke1(h,"file",slice(url,7,size(url))) } else {
+    if has_prefix(url,"/") { invoke1(h,"file",concat(text("file://"),url)) } else { 0 }}}
+}
+private fn navigation(h:u64,id:u64,url:u64,kind:u64) -> u64 needs {native} {
+    let nav = object();
+    put(nav,"id",take_id(registry(h),"nextNavigationId"));
+    put(nav,"webView",id);
+    optional(nav,"url",url);
+    put(nav,"navigationType",kind);
+    new_object(h,"WKNavigation",nav)
+}
+private fn action(h:u64,id:u64,spec:u64) -> u64 needs {native} {
+    let given = prop(spec,"requestPtr");
+    let request = if truth(given) { given } else { make_request(h,prop(spec,"url")) };
+    let frame = make_frame_info(h,id,request);
+    let a = object();
+    put(a,"request",request);
+    put(a,"navigationType",prop(spec,"navigationType"));
+    put(a,"targetFrame",frame);
+    put(a,"sourceFrame",frame);
+    new_object(h,"WKNavigationAction",a)
+}
+private fn finished(v:u64) -> unit needs {native} {
+    put_bool(v,"isLoading",false);
+    put_number(v,"estimatedProgress",1)
+}
+private fn started(v:u64,nav:u64) -> unit needs {native} {
+    put(v,"currentNavigation",nav);
+    put_bool(v,"isLoading",true);
+    put(v,"estimatedProgress",box(TENTH))
+}
+private fn stage(h:u64,v:u64,delegate:u64,nav:u64,selector:bytes) -> unit needs {native} {
+    let sent = notify(h,delegate,selector,pair(prop(v,"ptr"),nav));
+}
+private fn apply_decision(h:u64,v:u64,nav:u64,spec:u64,allowed:bool) -> unit needs {native} {
+    put_number(v,"lastDecision",if allowed { POLICY_ALLOW } else { POLICY_CANCEL });
+    if !allowed {
+        put_bool(v,"isLoading",false);
+        if same(prop(v,"currentNavigation"),nav) { put_number(v,"currentNavigation",0) }
+    } else {
+        apply_history(h,v,spec);
+        started(v,nav);
+        dirty(h);
+        let delegate = prop(v,"navigationDelegate");
+        stage(h,v,delegate,nav,"webView:didStartProvisionalNavigation:");
+        // A delegate can call stopLoading or start another navigation.
+        if same(prop(v,"currentNavigation"),nav) {
+            put(v,"estimatedProgress",box(HALF));
+            stage(h,v,delegate,nav,"webView:didCommitNavigation:");
+            if same(prop(v,"currentNavigation"),nav) && !flag(options(h),"webViewManualNavigation") {
+                finished(v);
+                dirty(h);
+                stage(h,v,delegate,nav,"webView:didFinishNavigation:")
+            }
+        }
+    }
+}
+
+// Synchronous policy callbacks record their answer until the guest method
+// returns. Deferred calls resume with the same snapshot. Remove the block
+// before doing either so a duplicate decision can never commit twice.
+export fn wk_decide(h:u64) -> unit needs {native} {
+    let block = reg(h,0);
+    let pending = prop(existing(h),"decisionBlocks");
+    let request = if pending != 0 { map_get(pending,block) } else { 0 };
+    if request != 0 {
+        map_delete(pending,block);
+        let allow = truth(reg(h,1));
+        if flag(request,"inCall") { put_bool(request,"allowed",allow) } else {
+            apply_decision(h,prop(request,"view"),prop(request,"nav"),prop(request,"spec"),allow)
+        }
+    }
+}
+fn begin(h:u64,v:u64,spec:u64) -> u64 needs {native} {
+    let id = prop(v,"ptr");
+    let nav = navigation(h,id,prop(spec,"url"),prop(spec,"navigationType"));
+    let a = action(h,id,spec);
+    let delegate = prop(v,"navigationDelegate");
+    let method = lookup(h,delegate,"webView:decidePolicyForNavigationAction:decisionHandler:");
+    if method == 0 { apply_decision(h,v,nav,spec,true) } else {
+        let request = object();
+        put(request,"view",v);
+        put(request,"nav",nav);
+        put(request,"spec",spec);
+        put_bool(request,"inCall",true);
+        let block = invoke0(h,"decisionBlock");
+        map_set(prop(registry(h),"decisionBlocks"),block,request);
+        call(h,delegate,method,triple(id,a,block));
+        put_bool(request,"inCall",false);
+        let allowed = prop(request,"allowed");
+        if allowed != 0 { apply_decision(h,v,nav,spec,truth(allowed)) }
+    };
+    nav
+}
+fn load(h:u64,v:u64,s:bytes) -> bool needs {native} {
+    let spec = object();
+    let input = reg(h,2);
+    let html = equal(s,"loadHTMLString:baseURL:");
+    let base = if html { url_string(h,reg(h,3)) } else { 0 };
+    let url = nonempty(if html { base } else { url_string(h,input) },text("about:blank"));
+    put(spec,"url",url);
+    put(spec,"navigationType",navigation_other());
+    put_bool(spec,"pushHistory",true);
+    if html {
+        put(spec,"html",str_value(h,input));
+        optional(spec,"baseURL",nonempty(base,0))
+    } else { if equal(s,"loadRequest:") { put(spec,"requestPtr",input) } else {
+        optional(spec,"html",file_html(h,url));
+        put(spec,"baseURL",nonempty(url_string(h,reg(h,3)),url))
+    }};
+    ret(h,begin(h,v,spec))
+}
+fn stop(h:u64,v:u64) -> bool needs {native} {
+    let nav = prop(v,"currentNavigation");
+    let was_loading = flag(v,"isLoading");
+    finished(v);
+    put_number(v,"currentNavigation",0);
+    dirty(h);
+    if was_loading && truth(nav) && flag(v,"navigationDelegate") {
+        let err = error_object(h,text("Cancelled"),"NSURLErrorDomain",-999);
+        fail(h,prop(v,"navigationDelegate"),prop(v,"ptr"),nav,err,false)
+    };
+    true
+}
+
+private fn navigate(h:u64,v:u64,event:u64,kind:u64) -> bool needs {native} {
+    let spec = object();
+    put(spec,"url",or_else(prop(event,"url"),text("about:blank")));
+    optional(spec,"html",prop(event,"html"));
+    optional(spec,"baseURL",prop(event,"baseURL"));
+    optional(spec,"title",prop(event,"title"));
+    put(spec,"navigationType",kind);
+    let push = prop(event,"pushHistory");
+    put_bool(spec,"pushHistory",!is_boolean(push) || truth(push));
+    let nav = begin(h,v,spec);
+    true
+}
+private fn failure(h:u64,v:u64,delegate:u64,nav:u64,event:u64) -> bool needs {native} {
+    finished(v);
+    let source = prop(event,"error");
+    let err = if source != 0 { source } else {
+        let info = object();
+        put(info,"domain",nonempty(prop(event,"domain"),text("NSURLErrorDomain")));
+        put(info,"code",prop(event,"code"));
+        put(info,"message",nonempty(prop(event,"message"),text("Navigation failed")));
+        info
+    };
+    let object_id = error_object(h,err,"NSURLErrorDomain",-1009);
+    dirty(h);
+    fail(h,delegate,prop(v,"ptr"),nav,object_id,flag(event,"provisional"));
+    true
+}
+private fn lifecycle(h:u64,v:u64,nav:u64,event:u64) -> bool needs {native} {
+    let kind = prop(event,"type");
+    let delegate = prop(v,"navigationDelegate");
+    if is_text(kind,"start") || is_text(kind,"provisional") {
+        started(v,nav);
+        copy_string(v,event,"url");
+        dirty(h);
+        stage(h,v,delegate,nav,"webView:didStartProvisionalNavigation:");
+        true
+    } else { if is_text(kind,"commit") {
+        put(v,"estimatedProgress",box(HALF));
+        copy_string(v,event,"url");
+        copy_string(v,event,"title");
+        dirty(h);
+        stage(h,v,delegate,nav,"webView:didCommitNavigation:");
+        true
+    } else { if is_text(kind,"finish") || is_text(kind,"load") {
+        finished(v);
+        copy_string(v,event,"url");
+        copy_string(v,event,"title");
+        let entry = current_entry(v);
+        if entry != 0 { copy_string(entry,event,"url"); copy_string(entry,event,"title") };
+        dirty(h);
+        stage(h,v,delegate,nav,"webView:didFinishNavigation:");
+        true
+    } else { if is_text(kind,"fail") || is_text(kind,"error") {
+        failure(h,v,delegate,nav,event)
+    } else { if is_text(kind,"title") {
+        let title = prop(event,"title");
+        if is_string(title) {
+            put(v,"title",title);
+            let entry = current_entry(v);
+            if entry != 0 { put(entry,"title",title) };
+            dirty(h)
+        };
+        true
+    } else { if is_text(kind,"progress") {
+        let progress = prop(event,"progress");
+        if finite(progress) { put(v,"estimatedProgress",fraction(progress)); dirty(h) };
+        true
+    } else { false }}}}}}
+}
+export fn wk_navigation(h:u64,key:u64,event:u64) -> bool needs {native} {
+    let v = find_view(h,key);
+    if v == 0 || !is_object(event) { false } else {
+        let kind = or_else(prop(event,"navigationType"),integer(LINK_ACTIVATED));
+        let current = prop(v,"currentNavigation");
+        let nav = if truth(current) { current } else {
+            navigation(h,prop(v,"ptr"),or_else(prop(event,"url"),prop(v,"url")),kind)
+        };
+        if is_text(prop(event,"type"),"navigate") { navigate(h,v,event,kind) } else { lifecycle(h,v,nav,event) }
+    }
+}

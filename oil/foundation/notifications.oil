@@ -1,0 +1,128 @@
+// Notification delivery is synchronous. Nested posts enter a new guest
+// frame. Newly added observers only participate in later posts, and a
+// removal during a callback takes effect before the next delivery.
+extern fn try_c_string(address:u64) -> u64 needs {native};
+extern fn try_method(cls:u64,selector:u64) -> u64 needs {native};
+extern fn item_index(list:u64,item:u64) -> u64 needs {native};
+
+fn call_target(target:u64,selector:u64,argument:u64) -> unit needs {native} {
+    if target!=0 && selector!=0 {
+        let name=try_c_string(selector);
+        if ref_length(name)>0 {
+            let cls=load_word(target);
+            let method=if cls!=0 { try_method(cls,name) } else { 0 };
+            if number(method,"imp")!=0 {
+                let sel=number(method,"sel");
+                let invoked=call_guest(number(method,"imp"),target,if sel!=0 { sel } else { selector },1,argument,0,0,0);
+            }
+        }
+    }
+}
+fn call_block_one(block:u64,arg0:u64) -> unit needs {native} {
+    if block!=0 {
+        let pc=at(block,16);
+        if pc!=0 { let invoked=call_guest(pc,block,arg0,0,0,0,0,0); }
+    }
+}
+private fn notification_value(s:bytes) -> u64 needs {native} {
+    let note=new_record();
+    set_ref(note,"name",string_or_empty(arg(2)));
+    set_number(note,"object",reg(3));
+    set_number(note,"userInfo",if ends(s,"userInfo:") { reg(4) } else { 0 });
+    note
+}
+private fn notification_object(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"notificationWithName:object:") || equal(s,"notificationWithName:object:userInfo:") {
+        result(make_object("NSNotification",notification_value(s))); true
+    } else { if equal(s,"initWithName:object:userInfo:") { set_value(obj,notification_value(s)); result(obj); true }
+    else { if equal(s,"name") {
+        let name=get_ref(value_of(obj),"name");
+        result(if name!=0 { make_object("NSString",name) } else { 0 }); true
+    } else { if equal(s,"object") || equal(s,"userInfo") { result(number(value_of(obj),s)); true }
+    else { false } } } }
+}
+private fn notification_center(obj:u64) -> u64 needs {native} {
+    let rec=record_of(obj);
+    let center=get_ref(rec,"value");
+    if rec==0 || is_array(get_ref(center,"observers")) { center } else {
+        let value=new_record();
+        set_ref(value,"observers",new_array());
+        set_ref(rec,"value",value);
+        value
+    }
+}
+private fn add_observer(center:u64,block:bool) -> unit needs {native} {
+    let entry=new_record();
+    let name=arg(if block { 2 } else { 4 });
+    set_ref(entry,"name",if is_string(name) { name } else { null_value() });
+    set_number(entry,"object",reg(if block { 3 } else { 5 }));
+    if block {
+        set_text(entry,"kind","block");
+        set_number(entry,"block",retained_block(reg(5)));
+        let token=make_object("NSNotificationCenterObserver",entry);
+        set_number(entry,"token",token);
+        result(token)
+    } else {
+        set_text(entry,"kind","selector");
+        set_number(entry,"selector",reg(3));
+        set_number(entry,"observer",reg(2))
+    };
+    append(get_ref(center,"observers"),entry)
+}
+private fn remove_observer(center:u64,filtered:bool) -> unit needs {native} {
+    let observers=get_ref(center,"observers");
+    let remaining=new_array();
+    let target=reg(2);
+    let name=if filtered { arg(3) } else { 0 };
+    let sender=if filtered { reg(4) } else { 0 };
+    let mark=scope_mark();
+    for i in range(ref_length(observers)) {
+        let entry=ref_item(observers,i);
+        let address=if present(entry,"token") { number(entry,"token") } else { number(entry,"observer") };
+        if address!=target || is_string(name) && !same_ref(name,get_ref(entry,"name")) ||
+            sender!=0 && number(entry,"object")!=sender { append(remaining,entry) };
+        scope_release(mark)
+    };
+    set_ref(center,"observers",remaining)
+}
+private fn post_notification(center:u64,obj:u64) -> unit needs {native} {
+    let note=value_of(obj);
+    if note!=0 {
+        // Removal replaces the list. Addition appends in place, but the
+        // loop bound is captured before calling the first observer.
+        let snapshot=get_ref(center,"observers");
+        let count=ref_length(snapshot);
+        let mark=scope_mark();
+        for i in range(count) {
+            let entry=ref_item(snapshot,i);
+            let current=get_ref(center,"observers");
+            if (same_ref(current,snapshot) || item_index(current,entry)<ref_length(current)) &&
+                (!present(entry,"name") || same_ref(get_ref(entry,"name"),get_ref(note,"name"))) &&
+                (number(entry,"object")==0 || number(entry,"object")==number(note,"object")) {
+                if text_matches(get_ref(entry,"kind"),"block") { call_block_one(number(entry,"block"),obj) }
+                else { call_target(number(entry,"observer"),number(entry,"selector"),obj) }
+            };
+            scope_release(mark)
+        }
+    }
+}
+fn notification_message(obj:u64,name:bytes,s:bytes) -> bool needs {native} {
+    if equal(name,"NSNotification") { notification_object(obj,s) }
+    else { if !equal(name,"NSNotificationCenter") { false }
+    else { if equal(s,"defaultCenter") {
+        let shared=shared_object("NSNotificationCenter");
+        let center=notification_center(shared);
+        result(shared); true
+    } else {
+        let center=notification_center(obj);
+        if center==0 { false }
+        else { if equal(s,"addObserver:selector:name:object:") || equal(s,"addObserverForName:object:queue:usingBlock:") {
+            add_observer(center,begins(s,"addObserverForName:")); true
+        } else { if equal(s,"removeObserver:") || equal(s,"removeObserver:name:object:") {
+            remove_observer(center,ends(s,"object:")); true
+        } else { if equal(s,"postNotification:") { post_notification(center,reg(2)); true }
+        else { if equal(s,"postNotificationName:object:") || equal(s,"postNotificationName:object:userInfo:") {
+            post_notification(center,make_object("NSNotification",notification_value(s))); true
+        } else { false } } } } }
+    } } }
+}
