@@ -2,6 +2,7 @@ import { Foundation } from './foundation.mjs'
 import { createGradient,linearGradient } from './graphics.mjs'
 import { imageFromData,imageRepresentation,imageThumbnail } from './image-codecs.mjs'
 import { hostedMessage,hostedReceiver,registerHostedView } from './hosted.mjs'
+import { presentPhotosPicker } from './photosui.mjs'
 import { hex } from './image.mjs'
 import { recordScope } from './oil.mjs'
 import makeUIKit from '../wasm/uiview.mjs'
@@ -2106,7 +2107,9 @@ function uikitMessage(g,obj,s) {
       g.dirty=true
       return true
     case 'presentViewController:animated:completion:': {
-      rec.presentedViewController=g.x(2)
+      const vc=g.x(2)
+      rec.presentedViewController=vc
+      if(g.objName(vc)==='PHPickerViewController')presentPhotosPicker(g,vc)
       invokeBlock(g,g.x(4))
       g.dirty=true
       return true

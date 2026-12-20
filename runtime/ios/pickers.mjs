@@ -1,6 +1,7 @@
 import { views, viewCall, viewValue } from './views-wasm.mjs'
 import { Readers } from './readers.mjs'
 import { displayThumbnail } from './image-codecs.mjs'
+import { deliverPhotosSelection } from './photosui.mjs'
 
 // The picker transports bytes selected by this browser session. It never
 // accepts a host path. Imported URLs refer only to these guest-owned objects.
@@ -44,6 +45,7 @@ export class Pickers extends Readers {
 
   pickerResult(id,files=[]) {
     this.bumpMutation?.()
+    if(deliverPhotosSelection(this,id,files))return true
     return viewCall({guest:this,id,files,picker:this.activePicker},views.complete_picker)
   }
 }
