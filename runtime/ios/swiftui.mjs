@@ -1,6 +1,7 @@
 import { views, viewCall } from './views-wasm.mjs'
 import { Sheets } from './sheets.mjs'
 import { swift, swiftValue } from './swift-wasm.mjs'
+import { invokeGuestBlock, retainGuestBlock } from './services.mjs'
 
 function hashBytes(bytes) {
   let h = 2166136261 >>> 0
@@ -37,12 +38,122 @@ function hasProgressNode(nodes) {
 function snapshotChild(c) {
   const out = {}
   for (const k of ['meta','body','value','type','parent','route','column','columnWidth','proposedWidth',
-    'leading','placement','label','menu','navigationKey','navigationDepth','inlineAppearance','presenter','direct']) {
+    'leading','placement','label','menu','navigationKey','navigationDepth','inlineAppearance','presenter','direct',
+    'glassContainer','glassGroupId']) {
     if (c[k] !== undefined) out[k] = c[k]
   }
+  if (c.glassProps) out.glassProps = { ...c.glassProps }
+  if (c.buttonGlassStyle) out.buttonGlassStyle = { ...c.buttonGlassStyle }
   if (c.environmentValues) out.environmentValues = new Map(c.environmentValues)
   return out
 }
+
+function applyGlassPropsToNode(node, props, overwrite = true) {
+  if (!node || typeof node !== 'object' || !props) return
+  if (overwrite || node.glass === undefined) node.glass = true
+  if (props.glassStyle !== undefined && (overwrite || node.glassStyle === undefined)) node.glassStyle = props.glassStyle
+  if (props.glassShape !== undefined && (overwrite || node.glassShape === undefined)) node.glassShape = props.glassShape
+  if (props.glassTint !== undefined && (overwrite || node.glassTint === undefined)) node.glassTint = props.glassTint
+  if (props.glassInteractive) node.glassInteractive = true
+  else if (overwrite && props.glassInteractive === false) delete node.glassInteractive
+}
+
+function applyButtonGlassStyleToNode(node, styleSpec) {
+  if (!node || typeof node !== 'object' || !styleSpec) return
+  if (node.kind === 'button') {
+    if (styleSpec.glass) {
+      node.glass = true
+      if (styleSpec.glassStyle !== undefined) node.glassStyle = styleSpec.glassStyle
+      if (styleSpec.glassInteractive) node.glassInteractive = true
+      if (styleSpec.glassShape !== undefined) node.glassShape = styleSpec.glassShape
+      if (styleSpec.glassTint !== undefined) node.glassTint = node.tint || styleSpec.glassTint
+    }
+    if (styleSpec.style) node.style = styleSpec.style
+    return
+  }
+  if (styleSpec.glass && Array.isArray(node.children)) {
+    for (const child of node.children) applyButtonGlassStyleToNode(child, styleSpec)
+  }
+}
+
+function quickLookTitleAndIcon(urlOrPath) {
+  const raw = String(urlOrPath || '')
+  let path = raw
+  if (URL.canParse(raw)) {
+    try { path = new URL(raw).pathname || raw } catch { path = raw }
+  }
+  const seg = path.split('/').filter(Boolean).at(-1) || ''
+  let text = 'Quick Look'
+  if (seg) {
+    try { text = decodeURIComponent(seg) } catch { text = seg }
+  }
+  const dot = text.lastIndexOf('.')
+  const ext = dot >= 0 ? text.slice(dot + 1).toLowerCase() : ''
+  let system = 'doc'
+  if (ext === 'pdf') system = 'doc.richtext'
+  else if (['png','jpg','jpeg','heic','heif','gif','webp','bmp','tiff','svg'].includes(ext)) system = 'photo'
+  else if (['mp4','mov','m4v','avi','mkv','webm'].includes(ext)) system = 'film'
+  else if (['mp3','m4a','wav','aac','flac','ogg','opus'].includes(ext)) system = 'waveform'
+  else if (['txt','md','json','xml','csv','swift','js','ts','py','html','css','rtf'].includes(ext)) system = 'doc.text'
+  else if (['usdz','obj','reality'].includes(ext)) system = 'arkit'
+  return { text, system }
+}
+
+function lookupObjcMethod(g, receiver, selector) {
+  if (!receiver || !selector) return null
+  const classes = g.uiKit?.classes || g.hostedClasses
+  if (classes?.size) {
+    const rec = g.objects?.get(receiver)
+    let cls = rec?.cls || (classes.has(receiver) ? Number(g.word(receiver)) : 0)
+    for (let i = 0; i < 64 && cls && classes.has(cls); i++) {
+      const info = classes.get(cls)
+      if (!info.methods.has(selector)) info.methods.set(selector, g.method(cls, selector))
+      const entry = info.methods.get(selector)
+      if (entry?.imp) return entry
+      cls = info.parent
+    }
+  }
+  let cls = 0
+  try { cls = g.ptr(receiver) } catch { cls = 0 }
+  if (!cls) return null
+  try {
+    const method = g.method(cls, selector)
+    return method?.imp ? method : null
+  } catch {
+    return null
+  }
+}
+
+function callObjcDelegate(g, receiver, selector, ...args) {
+  const method = lookupObjcMethod(g, receiver, selector)
+  if (!method) return { found: false, value: 0n }
+  const regs = { 0: receiver, 1: method.sel, 21: 0 }
+  for (let i = 0; i < args.length; i++) regs[i + 2] = args[i]
+  const out = g.call(method.imp, regs)
+  return { found: true, value: out?.[0] ?? 0n }
+}
+
+const SPEECH_CLASSES = new Set([
+  'SFSpeechRecognizer',
+  'SFSpeechAudioBufferRecognitionRequest',
+  'SFSpeechURLRecognitionRequest',
+  'SFSpeechRecognitionTask',
+  'SFSpeechRecognitionResult',
+  'SFTranscription',
+])
+
+const EVENTKIT_CLASSES = new Set([
+  'EKEventStore',
+  'EKEvent',
+  'EKCalendar',
+  'EKReminder',
+  'EKAlarm',
+  'EKRecurrenceRule',
+])
+
+const QUICKLOOK_CLASSES = new Set([
+  'QLPreviewController',
+])
 
 const INTERCEPT_STUBS = new Set([
   '_$s7SwiftUI10FocusStateV12wrappedValuexvg',
@@ -87,6 +198,11 @@ export class SwiftUI extends Sheets {
     this._obsTrackStack=[]
     this._obsTrackListeners=new Map()
     this._tabContext=null
+    this._namespaceSeq=1
+    this._speechAuthStatus=2
+    this._appIntents=[]
+    this._eventKit={ events: [], calendars: null, eventAuth: 3, reminderAuth: 3, nextId: 1 }
+    this._systemLanguageModel=0
   }
   symbol(name) {
     if (INTERCEPT_STUBS.has(name)) {
@@ -99,7 +215,21 @@ export class SwiftUI extends Sheets {
       }
       return p
     }
-    return super.symbol(name)
+    const p = super.symbol(name)
+    if (name.startsWith('_$s16FoundationModels') && name.endsWith('FWC')) {
+      this.#initFoundationModelsTag(name, p)
+    }
+    return p
+  }
+  #initFoundationModelsTag(name, addr) {
+    if (!addr) return
+    if (name.includes('UnavailableReasonO')) {
+      const tag = name.includes('appleIntelligenceNotEnabled') ? 1 : name.includes('modelNotReady') ? 2 : 0
+      this.put32(addr, tag)
+    } else if (name.includes('AvailabilityO')) {
+      const tag = name.includes('9available') && !name.includes('11unavailable') ? 1 : 0
+      this.put32(addr, tag)
+    }
   }
   bumpMutation() { this._mutationGen = (this._mutationGen | 0) + 1 }
   noteStateMutation(id) {
@@ -284,7 +414,10 @@ export class SwiftUI extends Sheets {
         bytes = this.read(view.value, size)
         hash = hashBytes(bytes)
         envKey = this.#envKey()
-        ctxKey = `${view.meta}:${view.body}:${page.type}:${view.column||''}:${view.columnWidth??''}:${view.proposedWidth??''}:${view.leading||''}:${view.placement||''}:${view.navigationDepth||0}:${view.route||0}:${view.navigationKey||''}`
+        const gKey = (view.glassContainer ? '1' : '') + ':' + (view.glassGroupId || '') + ':' +
+          (view.glassProps ? `${view.glassProps.glassStyle || ''},${view.glassProps.glassTint || ''},${+!!view.glassProps.glassInteractive},${view.glassProps.glassShape || ''}` : '') + ':' +
+          (view.buttonGlassStyle ? `${view.buttonGlassStyle.style || ''},${view.buttonGlassStyle.glassStyle || ''}` : '')
+        ctxKey = `${view.meta}:${view.body}:${page.type}:${view.column||''}:${view.columnWidth??''}:${view.proposedWidth??''}:${view.leading||''}:${view.placement||''}:${view.navigationDepth||0}:${view.route||0}:${view.navigationKey||''}:${gKey}`
         const needsAppear = !view.appeared && this.appearanceLayouts.has(view.meta)
         const baseKey = ctxKey + '|' + hash
         if (!needsAppear) {
@@ -477,9 +610,31 @@ export class SwiftUI extends Sheets {
     this.renderSheets(start,replaced)
   }
   mountView(i) {
-    viewCall({guest:this,view:this.views[i]},views.mount_view,i)
+    const view = this.views[i]
+    const childStart = this.views.length
+    viewCall({guest:this,view},views.mount_view,i)
+    const page = this.tree[i]
+    if (view && page?.elements?.length) {
+      if (view.glassProps) {
+        for (const el of page.elements) applyGlassPropsToNode(el, view.glassProps, false)
+      }
+      if (view.glassContainer) {
+        for (const el of page.elements) el.glassContainer = true
+      }
+      if (view.glassGroupId) {
+        for (const el of page.elements) if (!el.glassGroupId) el.glassGroupId = view.glassGroupId
+      }
+      if (view.buttonGlassStyle) {
+        for (const el of page.elements) applyButtonGlassStyleToNode(el, view.buttonGlassStyle)
+      }
+    }
+    if (view?.glassContainer) {
+      for (let k = childStart; k < this.views.length; k++) {
+        if (this.views[k]) this.views[k].glassContainer = true
+      }
+    }
     const rec = this.#lastRecordedSubtree
-    if (rec && rec.view === this.views[i]) {
+    if (rec && rec.view === view) {
       this.#lastRecordedSubtree = null
       if (rec.view.appeared) rec.entry.hadAppear = true
       else rec.entry.verifiedNoAppear = true
@@ -1338,6 +1493,351 @@ export class SwiftUI extends Sheets {
     }
     if (this.x(8) && this.x(20)) this.copy(this.x(8), this.x(20), 8)
   }
+  // --- 3B. iOS 26 Liquid Glass & QuickLook SwiftUI APIs ---
+  resolveColorHandle(handle) {
+    if (!handle) return undefined
+    const rec = this.objects.get(handle)
+    if (!rec) return undefined
+    if (Object.getOwnPropertyDescriptor(rec, 'value')?.get) this.noteDarkRead?.()
+    const val = rec.value
+    return typeof val === 'string' && val ? val : undefined
+  }
+  resolveGlassShape(shapeMeta, shapePtr) {
+    let name = shapeMeta ? (this.typeAt(shapeMeta)?.name || '') : ''
+    if (!name && shapePtr) {
+      const ref = this.ptr(shapePtr)
+      name = this.objects.get(ref)?.name || ''
+    }
+    const low = name.toLowerCase()
+    if (low.includes('circle')) return 'circle'
+    if (low.includes('rect') || low.includes('containerrelative')) return 'rect'
+    return 'capsule'
+  }
+  readGlassStruct(glassPtr) {
+    if (!glassPtr) return { style: 'regular', tint: undefined, interactive: false }
+    const base = Number(this.word(glassPtr))
+    const style = base === 2 ? 'clear' : base === 3 ? 'identity' : 'regular'
+    const tintHandle = this.ptr(glassPtr + 8)
+    const tint = tintHandle ? this.resolveColorHandle(tintHandle) : undefined
+    const interactive = (Number(this.word(glassPtr + 16)) & 1) !== 0
+    return { style, tint, interactive }
+  }
+  readHashableId(ptr, meta, isOptional) {
+    if (!ptr) return null
+    const typeName = meta ? (this.typeAt(meta)?.name || '') : ''
+    if (typeName === 'SS' || typeName === 'String') {
+      if (isOptional && this.word(ptr + 8) === 0n) return null
+      return this.strAt(ptr)
+    }
+    if (typeName === 'Si' || typeName === 'Int') {
+      if (isOptional && (this.byte(ptr + 8) & 1) !== 0) return null
+      return String(this.readInt64At(ptr))
+    }
+    if (typeName === 'Sb' || typeName === 'Bool') {
+      const b = this.byte(ptr)
+      if (isOptional && b > 1) return null
+      return String(b !== 0)
+    }
+    const size = meta && this.typesByAddress.has(meta) ? this.sizeOf(meta) : 8
+    if (isOptional && size > 0 && size <= 64) {
+      if (size === 16 && this.word(ptr + 8) === 0n && this.word(ptr) === 0n) return null
+      if (size !== 16 && (this.byte(ptr + size) & 1) !== 0) return null
+    }
+    if (!meta) {
+      const w1 = this.word(ptr + 8)
+      const hiByte = Number((w1 >> 56n) & 0xffn)
+      if ((hiByte >= 0xe0 && hiByte <= 0xef) || (hiByte >= 0x80 && hiByte <= 0xaf)) {
+        return this.strAt(ptr)
+      }
+      if (isOptional && w1 === 0n && (this.byte(ptr + 8) & 1) !== 0) return null
+      return String(this.readInt64At(ptr))
+    }
+    if (size <= 8) return String(this.readInt64At(ptr))
+    const raw = this.read(ptr, Math.min(size, 64))
+    let hexStr = ''
+    for (let i = 0; i < raw.length; i++) hexStr += raw[i].toString(16).padStart(2, '0')
+    return hexStr
+  }
+  glassEffectOp(name) {
+    // Handle Swift default-argument generators for .glassEffect(_:in:isEnabled:)
+    if (name.endsWith('fA_')) {
+      if (this.x(8)) { this.put(this.x(8), 1, 0, 0, 0) }
+      return
+    }
+    if (name.endsWith('fA0_')) {
+      if (name.includes('2in')) { if (this.x(8)) this.put(this.x(8), 0) }
+      else this.ret(1)
+      return
+    }
+    if (name.endsWith('fA1_')) {
+      this.ret(1)
+      return
+    }
+    const hasGlass = name.includes('AA5GlassV')
+    const hasShape = name.includes('2in')
+    const hasIsEnabled = name.includes('9isEnabled')
+    let c = 0
+    const glassPtr = hasGlass ? this.x(c++) : 0
+    const shapePtr = hasShape ? this.x(c++) : 0
+    const isEnabled = hasIsEnabled ? ((this.x(c++) & 1) !== 0) : true
+    const selfMeta = this.x(c++)
+    const shapeMeta = hasShape ? this.x(c++) : 0
+
+    const { style, tint, interactive } = this.readGlassStruct(glassPtr)
+    const shape = hasShape ? this.resolveGlassShape(shapeMeta, shapePtr) : 'capsule'
+    const selfAddr = this.x(20)
+    const ref = selfAddr ? this.ptr(selfAddr) : 0
+    const objVal = ref ? this.objects.get(ref)?.value : null
+    const directNode = objVal && typeof objVal === 'object' && 'kind' in objVal ? objVal : null
+    const viewsBefore = this.views.length
+    if (!directNode && selfMeta && selfAddr && this.typesByAddress.has(selfMeta)) {
+      this.captureView(selfMeta, selfAddr)
+    }
+
+    if (isEnabled && style !== 'identity') {
+      const props = { glass: true, glassStyle: style, glassShape: shape }
+      if (tint) props.glassTint = tint
+      if (interactive) props.glassInteractive = true
+      if (this.views.length > viewsBefore) {
+        for (let i = viewsBefore; i < this.views.length; i++) {
+          this.views[i].glassProps = { ...props }
+        }
+      } else {
+        const node = directNode || this.page?.elements?.at(-1) || null
+        if (node) applyGlassPropsToNode(node, props, true)
+      }
+    }
+    if (this.x(8)) {
+      if (this.views.length > viewsBefore) this.put(this.x(8), 0)
+      else if (selfAddr) this.copy(this.x(8), selfAddr, 8)
+    }
+  }
+  glassEffectContainerOp(name) {
+    if (name.endsWith('fA_')) {
+      this.double(0, 0)
+      this.ret(1) // Optional<CGFloat>.none
+      return
+    }
+    const hasSpacing = name.includes('7spacing')
+    const fn = this.x(hasSpacing ? 1 : 0)
+    const ctx = this.x(hasSpacing ? 2 : 1)
+    const meta = this.x(hasSpacing ? 3 : 2)
+    const elemStart = this.page ? this.page.elements.length : 0
+    const viewStart = this.views.length
+    const buf = this.resultBuffer()
+    if (fn) this.call(fn, { 8: buf, 20: ctx || 0, 21: 0 })
+    if (meta && this.views.length === viewStart && (this.page?.elements?.length || 0) === elemStart) {
+      this.captureView(meta, buf)
+    }
+    if (this.page) {
+      for (let i = elemStart; i < this.page.elements.length; i++) {
+        this.page.elements[i].glassContainer = true
+      }
+    }
+    for (let i = viewStart; i < this.views.length; i++) {
+      this.views[i].glassContainer = true
+    }
+    if (this.x(8)) this.put(this.x(8), this.ptr(buf))
+  }
+  glassEffectIdOp(name) {
+    const idPtr = this.x(0)
+    const ns = this.x(1)
+    const selfMeta = this.x(2)
+    const idMeta = this.x(3)
+    const isOptional = name.includes('qd__Sg')
+    const idStr = this.readHashableId(idPtr, idMeta, isOptional)
+    const groupId = idStr !== null ? (ns ? `${ns}:${idStr}` : idStr) : null
+
+    const selfAddr = this.x(20)
+    const ref = selfAddr ? this.ptr(selfAddr) : 0
+    const objVal = ref ? this.objects.get(ref)?.value : null
+    const directNode = objVal && typeof objVal === 'object' && 'kind' in objVal ? objVal : null
+    const viewsBefore = this.views.length
+    if (!directNode && selfMeta && selfAddr && this.typesByAddress.has(selfMeta)) {
+      this.captureView(selfMeta, selfAddr)
+    }
+    if (groupId !== null) {
+      if (this.views.length > viewsBefore) {
+        for (let i = viewsBefore; i < this.views.length; i++) {
+          this.views[i].glassGroupId = groupId
+        }
+      } else {
+        const node = directNode || this.page?.elements?.at(-1) || null
+        if (node) node.glassGroupId = groupId
+      }
+    }
+    if (this.x(8)) {
+      if (this.views.length > viewsBefore) this.put(this.x(8), 0)
+      else if (selfAddr) this.copy(this.x(8), selfAddr, 8)
+    }
+  }
+  glassMetaOp(name) {
+    if (name === '_$s7SwiftUI5GlassV2eeoiySbAC_ACtFZ') {
+      const a = this.readGlassStruct(this.x(0))
+      const b = this.readGlassStruct(this.x(1))
+      const eq = a.style === b.style && a.tint === b.tint && a.interactive === b.interactive
+      this.ret(eq ? 1 : 0)
+      return
+    }
+    if (name === '_$s7SwiftUI16GlassButtonStyleVyAcA5GlassVcfC') {
+      if (this.x(8) && this.x(0)) this.copy(this.x(8), this.x(0), 32)
+      return
+    }
+    if (name === '_$s7SwiftUI5GlassVMa') {
+      this.ret(this.frameworkType('Glass', 0, 32), 0)
+      return
+    }
+    if (name === '_$s7SwiftUI16GlassButtonStyleVMa') {
+      this.ret(this.frameworkType('GlassButtonStyle', 0, 32), 0)
+      return
+    }
+    if (name === '_$s7SwiftUI25GlassProminentButtonStyleVMa') {
+      this.ret(this.frameworkType('GlassProminentButtonStyle', 0, 8), 0)
+      return
+    }
+  }
+  namespaceOp(name) {
+    if (name.endsWith('Ma')) {
+      this.ret(this.frameworkType(name.includes('2IDV') ? 'Namespace.ID' : 'Namespace', 0, 8), 0)
+      return
+    }
+    if (name.includes('12wrappedValue')) {
+      const id = (this.x(20) ? this.ptr(this.x(20)) : 0) || this.x(0) || 1
+      if (this.x(8)) this.put(this.x(8), id)
+      this.ret(id)
+      return
+    }
+    const id = this._namespaceSeq++
+    if (this.x(8)) this.put(this.x(8), id)
+    this.ret(id)
+  }
+  buttonStyleOp() {
+    const stylePtr = this.x(0)
+    const selfMeta = this.x(1)
+    const styleMeta = this.x(2)
+    const selfAddr = this.x(20)
+    const styleName = styleMeta ? (this.typeAt(styleMeta)?.name || '') : ''
+    let styleSpec = null
+    if (styleName.includes('GlassProminentButtonStyle')) {
+      this.noteDarkRead?.()
+      const accent = this.options?.dark ? '#0a84ff' : '#007aff'
+      styleSpec = {
+        glass: true,
+        glassStyle: 'regular',
+        glassInteractive: true,
+        glassShape: 'capsule',
+        glassTint: accent,
+        style: 'prominent',
+      }
+    } else if (styleName.includes('GlassButtonStyle')) {
+      const base = stylePtr ? Number(this.word(stylePtr)) : 0
+      const g = base >= 1 && base <= 3 ? this.readGlassStruct(stylePtr) : { style: 'regular', tint: undefined, interactive: true }
+      if (g.style === 'identity') {
+        styleSpec = { glass: false, style: 'GlassButtonStyle' }
+      } else {
+        styleSpec = {
+          glass: true,
+          glassStyle: g.style,
+          glassInteractive: true,
+          glassShape: 'capsule',
+          style: 'GlassButtonStyle',
+        }
+        if (g.tint) styleSpec.glassTint = g.tint
+      }
+    } else if (styleName) {
+      styleSpec = { glass: false, style: styleName }
+    }
+
+    const ref = selfAddr ? this.ptr(selfAddr) : 0
+    const objVal = ref ? this.objects.get(ref)?.value : null
+    const directNode = objVal && typeof objVal === 'object' && 'kind' in objVal ? objVal : null
+    const viewsBefore = this.views.length
+    if (styleSpec?.glass && !directNode && selfMeta && selfAddr && this.typesByAddress.has(selfMeta)) {
+      this.captureView(selfMeta, selfAddr)
+    }
+    if (styleSpec) {
+      if (this.views.length > viewsBefore) {
+        for (let i = viewsBefore; i < this.views.length; i++) {
+          this.views[i].buttonGlassStyle = { ...styleSpec }
+        }
+      } else {
+        const node = directNode || this.page?.elements?.at(-1) || null
+        if (node) applyButtonGlassStyleToNode(node, styleSpec)
+      }
+    }
+    if (this.x(8)) {
+      if (this.views.length > viewsBefore) this.put(this.x(8), 0)
+      else if (selfAddr) this.copy(this.x(8), selfAddr, 8)
+    }
+  }
+  quickLookPreviewOp(name) {
+    // Support both direct 3-word Binding<URL?> in (x0, x1, x2) and indirect Binding ptr in x0.
+    let bindingId = 0, snapshotUrl = 0, selfMeta = 0
+    const x0 = this.x(0), x1 = this.x(1), x2 = this.x(2)
+    if (x1 && (this.states.has(x1) || this.objects.get(x1)?.name === 'Binding')) {
+      bindingId = x1
+      snapshotUrl = x2
+      selfMeta = name.includes('2in') ? this.x(4) : this.x(3)
+    } else if (x0 && x0 > 0x1000 && !this.objects.has(x0)) {
+      const candId = this.ptr(x0 + 8)
+      const candVal = this.ptr(x0 + 16)
+      if ((candId && (this.states.has(candId) || this.objects.get(candId)?.name === 'Binding')) ||
+          (candVal && this.objects.has(candVal))) {
+        bindingId = candId
+        snapshotUrl = candVal
+        selfMeta = name.includes('2in') ? this.x(2) : this.x(1)
+      } else {
+        bindingId = x1
+        snapshotUrl = x2
+        selfMeta = name.includes('2in') ? this.x(4) : this.x(3)
+      }
+    } else {
+      bindingId = x1
+      snapshotUrl = x2
+      selfMeta = name.includes('2in') ? this.x(4) : this.x(3)
+    }
+
+    let urlHandle = snapshotUrl
+    if (bindingId && this.states.has(bindingId)) {
+      this.noteStateRead(bindingId)
+      urlHandle = this.ptr(this.states.get(bindingId).value)
+    } else if (bindingId && this.objects.get(bindingId)?.value?.get) {
+      const obj = this.objects.get(bindingId).value
+      const tmp = this.alloc(8)
+      this.call(obj.get, { 0: obj.root || 0, 8: tmp, 20: obj.read || 0, 21: 0 })
+      urlHandle = this.ptr(tmp)
+    }
+
+    let urlOrPath = ''
+    if (urlHandle) {
+      const rec = this.objects.get(urlHandle)
+      if (typeof rec?.value === 'string') urlOrPath = rec.value
+      else if (typeof rec?.value?.url === 'string') urlOrPath = rec.value.url
+      else if (typeof rec?.value?.path === 'string') urlOrPath = rec.value.path
+    }
+
+    const selfAddr = this.x(20)
+    const ref = selfAddr ? this.ptr(selfAddr) : 0
+    const objVal = ref ? this.objects.get(ref)?.value : null
+    const directNode = objVal && typeof objVal === 'object' && 'kind' in objVal ? objVal : null
+    if (!directNode && selfMeta && selfAddr && this.typesByAddress.has(selfMeta)) {
+      this.captureView(selfMeta, selfAddr)
+    }
+
+    if (urlOrPath) {
+      const { text, system } = quickLookTitleAndIcon(urlOrPath)
+      const actionId = this.nextActionId()
+      this.actions.set(actionId, {
+        custom: true,
+        quickLookDismiss: true,
+        binding: bindingId,
+        owner: this.activeView ?? 0,
+      })
+      this.element('quicklook', { text, value: urlOrPath, system, action: actionId })
+    }
+    if (this.x(8) && selfAddr) this.copy(this.x(8), selfAddr, 8)
+  }
+
   uiControl(op, name) {
     switch (op) {
       case 0: return this.tabViewOp(name)
@@ -1355,6 +1855,13 @@ export class SwiftUI extends Sheets {
       case 12: return this.colorPickerOp(name)
       case 13: return this.gridOp(name)
       case 14: return this.redactedOp(name)
+      case 15: return this.glassEffectOp(name)
+      case 16: return this.glassEffectContainerOp(name)
+      case 17: return this.glassEffectIdOp(name)
+      case 18: return this.glassMetaOp(name)
+      case 19: return this.namespaceOp(name)
+      case 20: return this.quickLookPreviewOp(name)
+      case 21: return this.buttonStyleOp()
     }
   }
 
@@ -1806,6 +2313,809 @@ export class SwiftUI extends Sheets {
       this.setBinding(action.binding, buf, 8)
       return true
     }
+    if (action.quickLookDismiss) {
+      if (action.binding) {
+        const buf = this.alloc(8)
+        this.put(buf, 0)
+        this.setBinding(action.binding, buf, 8)
+        return true
+      }
+      if (action.controller) {
+        const rec = this.objects.get(action.controller)?.value
+        if (rec) {
+          rec.dismissed = true
+          if (rec.delegate) callObjcDelegate(this, rec.delegate, 'previewControllerDidDismiss:', action.controller)
+        }
+        this.bumpMutation()
+        this.markDirtyFrom(action.owner ?? 0)
+        return true
+      }
+      return false
+    }
     return false
+  }
+
+  // --- 5. Modern Apple Framework Fallbacks (FoundationModels, Speech, AppIntents, EventKit, QuickLook) ---
+  dispatch(name) {
+    if (this.dispatchModernFramework(name)) return
+    return super.dispatch(name)
+  }
+  dispatchModernFramework(name) {
+    if (name.startsWith('_$s16FoundationModels')) return this.#dispatchFoundationModels(name)
+    if (name.startsWith('_$s10AppIntents')) return this.#dispatchAppIntents(name)
+    if (name.startsWith('_$s6Speech') || name.startsWith('_$sSo18SFSpeechRecognizerC')) return this.#dispatchSpeechSwift(name)
+    if (name.startsWith('_$s8EventKit') || name.startsWith('_$sSo12EKEventStoreC')) return this.#dispatchEventKitSwift(name)
+    if (name.startsWith('_$s9QuickLook')) return this.#dispatchQuickLookSwift(name)
+    return false
+  }
+  #dispatchFoundationModels(name) {
+    if (name.endsWith('Ma')) {
+      const isEnum = name.includes('AvailabilityO') || name.includes('UnavailableReasonO')
+      this.ret(this.frameworkType(name, 0, isEnum ? 1 : 8), 0)
+      return true
+    }
+    // SystemLanguageModel.default
+    if (name.includes('19SystemLanguageModelC7default')) {
+      if (!this._systemLanguageModel) {
+        this._systemLanguageModel = this.object('SystemLanguageModel', {
+          availability: 'unavailable',
+          reason: 'deviceNotEligible',
+          isAvailable: false,
+        })
+      }
+      this.ret(this._systemLanguageModel)
+      return true
+    }
+    // SystemLanguageModel.isAvailable -> false
+    if (name.includes('19SystemLanguageModelC11isAvailable')) {
+      this.ret(0)
+      return true
+    }
+    // SystemLanguageModel.availability -> .unavailable(.deviceNotEligible)
+    // Tag 0 = .unavailable (payload case), payload byte 0 = .deviceNotEligible
+    if (name.includes('19SystemLanguageModelC12availability')) {
+      if (this.x(8)) {
+        this.put(this.x(8), 0)
+      }
+      this.ret(0)
+      return true
+    }
+    // Availability.available static / constructor -> tag 1
+    if (name.includes('AvailabilityO9available')) {
+      if (this.x(8)) { this.put8(this.x(8), 1) }
+      this.ret(1)
+      return true
+    }
+    // Availability.unavailable(_ reason:) -> tag 0, payload = reason
+    if (name.includes('AvailabilityO11unavailable')) {
+      const reason = this.x(0) & 255
+      if (this.x(8)) { this.put8(this.x(8), 0); this.put8(this.x(8) + 1, reason) }
+      this.ret(0)
+      return true
+    }
+    // Availability.== / UnavailableReason.==
+    if (name.includes('2eeoiySb')) {
+      const a = this.x(0) ? this.byte(this.x(0)) : 0
+      const b = this.x(1) ? this.byte(this.x(1)) : 0
+      let eq = a === b
+      if (eq && name.includes('AvailabilityO') && !name.includes('UnavailableReasonO') && a === 0) {
+        const ra = this.x(0) ? this.byte(this.x(0) + 1) : 0
+        const rb = this.x(1) ? this.byte(this.x(1) + 1) : 0
+        eq = ra === rb
+      }
+      this.ret(eq ? 1 : 0)
+      return true
+    }
+    // SystemLanguageModel.init(...)
+    if (name.includes('19SystemLanguageModelC') && (name.endsWith('cfC') || name.endsWith('ufC'))) {
+      this.ret(this.object('SystemLanguageModel', {
+        availability: 'unavailable',
+        reason: 'deviceNotEligible',
+        isAvailable: false,
+      }))
+      return true
+    }
+    // LanguageModelSession.init(...)
+    if (name.includes('20LanguageModelSessionC') && (name.endsWith('cfC') || name.endsWith('ufC'))) {
+      this.ret(this.object('LanguageModelSession', { isResponding: false }))
+      return true
+    }
+    // LanguageModelSession.isResponding -> false
+    if (name.includes('20LanguageModelSessionC12isResponding')) {
+      this.ret(0)
+      return true
+    }
+    // LanguageModelSession.respond(...) -> throw clean unavailable error
+    if (name.includes('20LanguageModelSessionC7respond')) {
+      const err = this.object('NSError', {
+        domain: 'FoundationModels.LanguageModelSession.GenerationError',
+        code: -1,
+        localizedDescription: 'Apple Intelligence is not available on this device.',
+      })
+      this.reg(21, BigInt(err))
+      this.ret(0)
+      return true
+    }
+    // Graceful no-op fallback for any other FoundationModels symbol
+    this.reg(21, 0n)
+    this.ret(0, 0)
+    return true
+  }
+  #dispatchAppIntents(name) {
+    if (name.endsWith('Ma')) {
+      this.ret(this.frameworkType(name, 0, 16), 0)
+      return true
+    }
+    if (name.includes('updateAppShortcutParameters') || name.includes('06updateB18ShortcutParameters')) {
+      this._appIntents.push({ kind: 'updateAppShortcutParameters' })
+      this.reg(21, 0n)
+      this.ret(0)
+      return true
+    }
+    if (name.includes('AppDependencyManager') && name.includes('6shared')) {
+      this._appDependencyManager ||= this.object('AppDependencyManager', { dependencies: [] })
+      this.ret(this._appDependencyManager)
+      return true
+    }
+    if (name.includes('14openAppWhenRun')) {
+      this.ret(0)
+      return true
+    }
+    if (name.includes('14isDiscoverable')) {
+      this.ret(1)
+      return true
+    }
+    if (name.includes('11AppShortcutV') && (name.endsWith('cfC') || name.endsWith('ufC'))) {
+      this._appIntents.push({ kind: 'AppShortcut' })
+      if (this.x(8)) this.put(this.x(8), 0, 0)
+      this.reg(21, 0n)
+      this.ret(0)
+      return true
+    }
+    if (name.includes('6result') && name.includes('AppIntent')) {
+      if (this.x(8)) this.put(this.x(8), 0, 0)
+      this.reg(21, 0n)
+      this.ret(0)
+      return true
+    }
+    if (name.endsWith('cfC') || name.endsWith('ufC')) {
+      if (name.includes('V') && this.x(8)) this.put(this.x(8), 0)
+      this.reg(21, 0n)
+      this.ret(0, 0)
+      return true
+    }
+    this.reg(21, 0n)
+    this.ret(0, 0)
+    return true
+  }
+  #dispatchSpeechSwift(name) {
+    if (name.endsWith('Ma')) {
+      this.ret(this.frameworkType(name, 0, 8), 0)
+      return true
+    }
+    if (name.includes('authorizationStatus')) {
+      this.ret(this._speechAuthStatus)
+      return true
+    }
+    if (name.includes('isAvailable')) {
+      this.ret(0)
+      return true
+    }
+    this.reg(21, 0n)
+    this.ret(0)
+    return true
+  }
+  #dispatchEventKitSwift(name) {
+    if (name.endsWith('Ma')) {
+      this.ret(this.frameworkType(name, 0, 8), 0)
+      return true
+    }
+    if (name.includes('authorizationStatus')) {
+      const entity = this.x(0)
+      this.ret(entity === 1 ? this._eventKit.reminderAuth : this._eventKit.eventAuth)
+      return true
+    }
+    this.reg(21, 0n)
+    this.ret(0)
+    return true
+  }
+  #dispatchQuickLookSwift(name) {
+    if (name.endsWith('Ma')) {
+      this.ret(this.frameworkType(name, 0, 8), 0)
+      return true
+    }
+    this.reg(21, 0n)
+    this.ret(0)
+    return true
+  }
+
+  message(superclass = false) {
+    const input = this.x(0), obj = superclass ? this.ptr(input) : input
+    if (!obj || this.uiKit?.classes.has(obj)) return super.message(superclass)
+    const selector = this.string(this.x(1))
+    const name = this.objName(obj)
+    let handled = false
+    if (SPEECH_CLASSES.has(name)) handled = this.#speechMessage(obj, name, selector)
+    else if (EVENTKIT_CLASSES.has(name)) handled = this.#eventKitMessage(obj, name, selector)
+    else if (QUICKLOOK_CLASSES.has(name)) handled = this.#quickLookMessage(obj, name, selector)
+    else if (name === 'NSURL' && (selector === 'previewItemURL' || selector === 'previewItemTitle')) {
+      if (selector === 'previewItemURL') this.ret(obj)
+      else {
+        const url = this.objects.get(obj)?.value || ''
+        const { text } = quickLookTitleAndIcon(url)
+        this.ret(this.object('NSString', text))
+      }
+      handled = true
+    }
+    if (handled) {
+      const key = name + '.' + selector
+      this.objcCalls.add(key)
+      this.options.objc?.(key, this)
+      return
+    }
+    return super.message(superclass)
+  }
+
+  #speechMessage(obj, name, selector) {
+    if (selector === 'retain' || selector === 'autorelease' || selector === 'self') { this.ret(obj); return true }
+    if (selector === 'release' || selector === 'dealloc') return true
+    if (selector === 'class') { this.ret(this.symbol('_OBJC_CLASS_$_' + name)); return true }
+
+    if (name === 'SFSpeechRecognizer') {
+      if (selector === 'alloc' || selector === 'new') {
+        this.ret(this.object('SFSpeechRecognizer', {
+          locale: 'en_US',
+          available: false,
+          supportsOnDeviceRecognition: false,
+          delegate: 0,
+          defaultTaskHint: 0,
+        }))
+        return true
+      }
+      if (selector === 'authorizationStatus') {
+        this.noteBodyDynamic?.(false)
+        this.ret(this._speechAuthStatus)
+        return true
+      }
+      if (selector === 'requestAuthorization:') {
+        const block = this.x(2)
+        if (block) invokeGuestBlock(this, retainGuestBlock(this, block), this._speechAuthStatus)
+        return true
+      }
+      if (selector === 'supportedLocales') {
+        this.ret(this.object('NSSet', []))
+        return true
+      }
+      const rec = this.objects.get(obj)
+      const val = (rec?.value && typeof rec.value === 'object') ? rec.value : (rec ? (rec.value = { locale: 'en_US', available: false, delegate: 0 }) : {})
+      switch (selector) {
+        case 'init':
+          this.ret(obj)
+          return true
+        case 'initWithLocale:': {
+          const loc = this.objects.get(this.x(2))?.value
+          val.locale = typeof loc === 'string' ? loc : (loc?.identifier || 'en_US')
+          this.ret(obj)
+          return true
+        }
+        case 'isAvailable':
+          this.noteBodyDynamic?.(false)
+          this.ret(0) // cleanly unavailable in simulator
+          return true
+        case 'supportsOnDeviceRecognition':
+          this.ret(0)
+          return true
+        case 'setSupportsOnDeviceRecognition:':
+          val.supportsOnDeviceRecognition = !!this.x(2)
+          return true
+        case 'delegate':
+          this.ret(val.delegate || 0)
+          return true
+        case 'setDelegate:':
+          val.delegate = this.x(2)
+          return true
+        case 'locale':
+          this.ret(this.object('NSLocale', val.locale || 'en_US'))
+          return true
+        case 'defaultTaskHint':
+          this.ret(val.defaultTaskHint || 0)
+          return true
+        case 'setDefaultTaskHint:':
+          val.defaultTaskHint = this.x(2)
+          return true
+        case 'recognitionTaskWithRequest:resultHandler:': {
+          const handler = this.x(3)
+          const task = this.object('SFSpeechRecognitionTask', { state: 4, cancelled: true, finishing: false })
+          if (handler) {
+            const err = this.object('NSError', { domain: 'kAFAssistantErrorDomain', code: 201, localizedDescription: 'Speech recognition is not available in the simulator.' })
+            invokeGuestBlock(this, retainGuestBlock(this, handler), 0, err)
+          }
+          this.ret(task)
+          return true
+        }
+        case 'recognitionTaskWithRequest:delegate:':
+          this.ret(this.object('SFSpeechRecognitionTask', { state: 4, cancelled: true, finishing: false }))
+          return true
+        default:
+          return false
+      }
+    }
+
+    if (name === 'SFSpeechAudioBufferRecognitionRequest' || name === 'SFSpeechURLRecognitionRequest') {
+      if (selector === 'alloc' || selector === 'new') { this.ret(this.object(name, { shouldReportPartialResults: false })); return true }
+      if (selector === 'init' || selector === 'initWithURL:') { this.ret(obj); return true }
+      if (selector === 'endAudio' || selector === 'appendAudioPCMBuffer:' || selector === 'appendAudioSampleBuffer:' ||
+          selector === 'setShouldReportPartialResults:' || selector === 'setRequiresOnDeviceRecognition:' ||
+          selector === 'setTaskHint:' || selector === 'setContextualStrings:') return true
+      if (selector === 'shouldReportPartialResults' || selector === 'requiresOnDeviceRecognition') { this.ret(0); return true }
+      return false
+    }
+    if (name === 'SFSpeechRecognitionTask') {
+      const rec = this.objects.get(obj)?.value
+      if (selector === 'cancel') { if (rec) rec.cancelled = true; return true }
+      if (selector === 'finish') { if (rec) rec.finishing = true; return true }
+      if (selector === 'isCancelled') { this.ret(rec?.cancelled ? 1 : 0); return true }
+      if (selector === 'isFinishing') { this.ret(rec?.finishing ? 1 : 0); return true }
+      if (selector === 'state') { this.ret(rec?.state ?? 4); return true }
+      return false
+    }
+    if (name === 'SFSpeechRecognitionResult') {
+      if (selector === 'bestTranscription') { this.ret(this.object('SFTranscription', { formattedString: '' })); return true }
+      if (selector === 'isFinal') { this.ret(1); return true }
+      return false
+    }
+    if (name === 'SFTranscription') {
+      if (selector === 'formattedString') { this.ret(this.object('NSString', '')); return true }
+      if (selector === 'segments') { this.ret(this.object('NSArray', [])); return true }
+      return false
+    }
+    return false
+  }
+
+  #defaultEventKitCalendar() {
+    if (!this._eventKit.calendars) {
+      const cal = this.object('EKCalendar', {
+        calendarIdentifier: 'default-calendar',
+        title: 'Calendar',
+        type: 0,
+        allowsContentModifications: true,
+        immutable: false,
+      })
+      this._eventKit.calendars = [cal]
+    }
+    return this._eventKit.calendars[0]
+  }
+
+  #eventKitMessage(obj, name, selector) {
+    if (selector === 'retain' || selector === 'autorelease' || selector === 'self') { this.ret(obj); return true }
+    if (selector === 'release' || selector === 'dealloc') return true
+    if (selector === 'class') { this.ret(this.symbol('_OBJC_CLASS_$_' + name)); return true }
+
+    if (name === 'EKEventStore') {
+      if (selector === 'alloc' || selector === 'new') {
+        this.ret(this.object('EKEventStore', { store: this._eventKit }))
+        return true
+      }
+      if (selector === 'init') { this.ret(obj); return true }
+      if (selector === 'authorizationStatusForEntityType:') {
+        this.noteBodyDynamic?.(false)
+        const entityType = this.x(2)
+        this.ret(entityType === 1 ? this._eventKit.reminderAuth : this._eventKit.eventAuth)
+        return true
+      }
+      if (selector === 'requestFullAccessToEventsWithCompletion:') {
+        this._eventKit.eventAuth = 3
+        const block = this.x(2)
+        if (block) invokeGuestBlock(this, retainGuestBlock(this, block), 1, 0)
+        return true
+      }
+      if (selector === 'requestFullAccessToRemindersWithCompletion:') {
+        this._eventKit.reminderAuth = 3
+        const block = this.x(2)
+        if (block) invokeGuestBlock(this, retainGuestBlock(this, block), 1, 0)
+        return true
+      }
+      if (selector === 'requestWriteOnlyAccessToEventsWithCompletion:') {
+        this._eventKit.eventAuth = 4
+        const block = this.x(2)
+        if (block) invokeGuestBlock(this, retainGuestBlock(this, block), 1, 0)
+        return true
+      }
+      if (selector === 'requestAccessToEntityType:completion:') {
+        const entityType = this.x(2), block = this.x(3)
+        if (entityType === 1) this._eventKit.reminderAuth = 3
+        else this._eventKit.eventAuth = 3
+        if (block) invokeGuestBlock(this, retainGuestBlock(this, block), 1, 0)
+        return true
+      }
+      if (selector === 'predicateForEventsWithStartDate:endDate:calendars:') {
+        const startObj = this.objects.get(this.x(2))?.value
+        const endObj = this.objects.get(this.x(3))?.value
+        const calsObj = this.objects.get(this.x(4))?.value
+        this.ret(this.object('NSPredicate', {
+          kind: 'EKEventPredicate',
+          startDate: typeof startObj === 'number' ? startObj : null,
+          endDate: typeof endObj === 'number' ? endObj : null,
+          calendars: Array.isArray(calsObj) ? [...calsObj] : null,
+        }))
+        return true
+      }
+      if (selector === 'eventsMatchingPredicate:') {
+        this.noteBodyDynamic?.(false)
+        const pred = this.objects.get(this.x(2))?.value
+        const hasRange = pred && typeof pred === 'object' && (pred.startDate !== null || pred.endDate !== null)
+        const calFilter = pred && Array.isArray(pred.calendars) && pred.calendars.length ? new Set(pred.calendars) : null
+        const matched = this._eventKit.events.filter(evHandle => {
+          const ev = this.objects.get(evHandle)?.value
+          if (!ev) return false
+          if (calFilter && ev.calendar && !calFilter.has(ev.calendar)) return false
+          if (hasRange) {
+            const s = typeof ev.startDate === 'number' ? ev.startDate : null
+            const e = typeof ev.endDate === 'number' ? ev.endDate : s
+            if (s !== null) {
+              if (pred.endDate !== null && s > pred.endDate) return false
+              if (pred.startDate !== null && e < pred.startDate) return false
+            }
+          }
+          return true
+        })
+        this.ret(this.object('NSArray', matched))
+        return true
+      }
+      if (selector === 'saveEvent:span:error:' || selector === 'saveEvent:span:commit:error:') {
+        const evHandle = this.x(2)
+        const errOut = selector === 'saveEvent:span:commit:error:' ? this.x(5) : this.x(4)
+        const rec = evHandle ? this.objects.get(evHandle) : null
+        if (!rec || rec.name !== 'EKEvent') {
+          if (errOut) this.put(errOut, this.object('NSError', { domain: 'EKErrorDomain', code: 1, localizedDescription: 'Invalid event' }))
+          this.ret(0)
+          return true
+        }
+        const ev = rec.value
+        if (!ev.eventIdentifier) ev.eventIdentifier = 'ek-event-' + (this._eventKit.nextId++)
+        if (!ev.calendar) ev.calendar = this.#defaultEventKitCalendar()
+        if (!this._eventKit.events.includes(evHandle)) {
+          const existingIdx = this._eventKit.events.findIndex(h => this.objects.get(h)?.value?.eventIdentifier === ev.eventIdentifier)
+          if (existingIdx >= 0) this._eventKit.events[existingIdx] = evHandle
+          else this._eventKit.events.push(evHandle)
+        }
+        if (errOut) this.put(errOut, 0)
+        this.bumpMutation()
+        this.ret(1)
+        return true
+      }
+      if (selector === 'removeEvent:span:error:' || selector === 'removeEvent:span:commit:error:') {
+        const evHandle = this.x(2)
+        const errOut = selector === 'removeEvent:span:commit:error:' ? this.x(5) : this.x(4)
+        const evId = evHandle ? this.objects.get(evHandle)?.value?.eventIdentifier : null
+        const idx = this._eventKit.events.findIndex(h => h === evHandle || (evId && this.objects.get(h)?.value?.eventIdentifier === evId))
+        if (idx >= 0) this._eventKit.events.splice(idx, 1)
+        if (errOut) this.put(errOut, 0)
+        this.bumpMutation()
+        this.ret(1)
+        return true
+      }
+      if (selector === 'eventWithIdentifier:') {
+        const targetId = this.objects.get(this.x(2))?.value
+        const found = targetId ? this._eventKit.events.find(h => this.objects.get(h)?.value?.eventIdentifier === targetId) : 0
+        this.ret(found || 0)
+        return true
+      }
+      if (selector === 'defaultCalendarForNewEvents' || selector === 'defaultCalendarForNewReminders') {
+        this.ret(this.#defaultEventKitCalendar())
+        return true
+      }
+      if (selector === 'calendarsForEntityType:' || selector === 'calendars') {
+        this.#defaultEventKitCalendar()
+        this.ret(this.object('NSArray', [...this._eventKit.calendars]))
+        return true
+      }
+      if (selector === 'commit:') {
+        const errOut = this.x(2)
+        if (errOut) this.put(errOut, 0)
+        this.ret(1)
+        return true
+      }
+      if (selector === 'reset') return true
+      return false
+    }
+
+    if (name === 'EKEvent') {
+      if (selector === 'eventWithEventStore:' || selector === 'alloc' || selector === 'new') {
+        this.ret(this.object('EKEvent', {
+          eventIdentifier: null,
+          title: '',
+          notes: '',
+          location: '',
+          startDate: null,
+          endDate: null,
+          allDay: false,
+          calendar: this.#defaultEventKitCalendar(),
+          url: null,
+          alarms: [],
+          recurrenceRules: [],
+          availability: 0,
+        }))
+        return true
+      }
+      if (selector === 'init') { this.ret(obj); return true }
+      const rec = this.objects.get(obj)
+      const ev = (rec?.value && typeof rec.value === 'object') ? rec.value : (rec ? (rec.value = {}) : {})
+      switch (selector) {
+        case 'eventIdentifier':
+          this.ret(ev.eventIdentifier ? this.object('NSString', ev.eventIdentifier) : 0)
+          return true
+        case 'title':
+          this.ret(this.object('NSString', ev.title || ''))
+          return true
+        case 'setTitle:':
+          ev.title = this.objects.get(this.x(2))?.value ?? ''
+          return true
+        case 'notes':
+          this.ret(ev.notes ? this.object('NSString', ev.notes) : 0)
+          return true
+        case 'setNotes:':
+          ev.notes = this.objects.get(this.x(2))?.value ?? ''
+          return true
+        case 'location':
+          this.ret(ev.location ? this.object('NSString', ev.location) : 0)
+          return true
+        case 'setLocation:':
+          ev.location = this.objects.get(this.x(2))?.value ?? ''
+          return true
+        case 'startDate':
+          this.ret(typeof ev.startDate === 'number' ? this.object('NSDate', ev.startDate) : 0)
+          return true
+        case 'setStartDate:': {
+          const d = this.objects.get(this.x(2))?.value
+          ev.startDate = typeof d === 'number' ? d : null
+          return true
+        }
+        case 'endDate':
+          this.ret(typeof ev.endDate === 'number' ? this.object('NSDate', ev.endDate) : 0)
+          return true
+        case 'setEndDate:': {
+          const d = this.objects.get(this.x(2))?.value
+          ev.endDate = typeof d === 'number' ? d : null
+          return true
+        }
+        case 'isAllDay':
+          this.ret(ev.allDay ? 1 : 0)
+          return true
+        case 'setAllDay:':
+          ev.allDay = !!this.x(2)
+          return true
+        case 'calendar':
+          this.ret(ev.calendar || this.#defaultEventKitCalendar())
+          return true
+        case 'setCalendar:':
+          ev.calendar = this.x(2)
+          return true
+        case 'URL':
+          this.ret(ev.url ? this.object('NSURL', ev.url) : 0)
+          return true
+        case 'setURL:':
+          ev.url = this.objects.get(this.x(2))?.value ?? null
+          return true
+        case 'alarms':
+          this.ret(this.object('NSArray', ev.alarms || []))
+          return true
+        case 'setAlarms:': {
+          const list = this.objects.get(this.x(2))?.value
+          ev.alarms = Array.isArray(list) ? [...list] : []
+          return true
+        }
+        case 'addAlarm:':
+          (ev.alarms ??= []).push(this.x(2))
+          return true
+        case 'recurrenceRules':
+          this.ret(this.object('NSArray', ev.recurrenceRules || []))
+          return true
+        case 'setRecurrenceRules:': {
+          const list = this.objects.get(this.x(2))?.value
+          ev.recurrenceRules = Array.isArray(list) ? [...list] : []
+          return true
+        }
+        case 'addRecurrenceRule:':
+          (ev.recurrenceRules ??= []).push(this.x(2))
+          return true
+        case 'availability':
+          this.ret(ev.availability || 0)
+          return true
+        case 'setAvailability:':
+          ev.availability = this.x(2)
+          return true
+        case 'status':
+          this.ret(0)
+          return true
+        default:
+          return false
+      }
+    }
+
+    if (name === 'EKCalendar') {
+      if (selector === 'calendarForEntityType:eventStore:' || selector === 'alloc' || selector === 'new') {
+        const cal = this.object('EKCalendar', {
+          calendarIdentifier: 'ek-cal-' + (this._eventKit.nextId++),
+          title: 'Calendar',
+          type: 0,
+          allowsContentModifications: true,
+          immutable: false,
+        })
+        this.ret(cal)
+        return true
+      }
+      if (selector === 'init') { this.ret(obj); return true }
+      const cal = this.objects.get(obj)?.value || {}
+      switch (selector) {
+        case 'calendarIdentifier': this.ret(this.object('NSString', cal.calendarIdentifier || 'default-calendar')); return true
+        case 'title': this.ret(this.object('NSString', cal.title || 'Calendar')); return true
+        case 'setTitle:': cal.title = this.objects.get(this.x(2))?.value ?? ''; return true
+        case 'type': this.ret(cal.type || 0); return true
+        case 'allowsContentModifications': this.ret(cal.allowsContentModifications !== false ? 1 : 0); return true
+        case 'isImmutable': this.ret(cal.immutable ? 1 : 0); return true
+        default: return false
+      }
+    }
+
+    if (name === 'EKReminder' || name === 'EKAlarm' || name === 'EKRecurrenceRule') {
+      if (selector === 'alloc' || selector === 'new' || selector === 'reminderWithEventStore:' || selector === 'alarmWithRelativeOffset:') {
+        this.ret(this.object(name, {}))
+        return true
+      }
+      if (selector === 'init') { this.ret(obj); return true }
+      return false
+    }
+    return false
+  }
+
+  #resolveQuickLookItems(controllerObj, val) {
+    const items = []
+    if (val.dataSource) {
+      const dsObj = this.objects.get(val.dataSource)?.value
+      if (dsObj && Array.isArray(dsObj.items)) {
+        for (const it of dsObj.items) items.push(it)
+      } else {
+        const countRes = callObjcDelegate(this, val.dataSource, 'numberOfPreviewItemsInPreviewController:', controllerObj)
+        if (countRes.found) {
+          const count = Math.max(0, Math.min(256, Number(countRes.value)))
+          for (let i = 0; i < count; i++) {
+            const itemRes = callObjcDelegate(this, val.dataSource, 'previewController:previewItemAtIndex:', controllerObj, i)
+            if (itemRes.found && itemRes.value) items.push(Number(itemRes.value))
+          }
+        }
+      }
+    } else if (Array.isArray(val.items) && val.items.length) {
+      for (const it of val.items) items.push(it)
+    }
+    val.resolvedItems = items
+    return items
+  }
+  #extractQuickLookItem(item) {
+    if (!item) return null
+    if (typeof item === 'string') {
+      const { text, system } = quickLookTitleAndIcon(item)
+      return { text, value: item, system }
+    }
+    if (typeof item === 'object' && item.url) {
+      const { text, system } = quickLookTitleAndIcon(item.url)
+      return { text: item.title || text, value: item.url, system }
+    }
+    const rec = this.objects.get(item)
+    if (typeof rec?.value === 'string') {
+      const { text, system } = quickLookTitleAndIcon(rec.value)
+      return { text, value: rec.value, system }
+    }
+    let url = '', title = ''
+    if (rec?.value && typeof rec.value === 'object') {
+      if (typeof rec.value.previewItemURL === 'string') url = rec.value.previewItemURL
+      else if (typeof rec.value.url === 'string') url = rec.value.url
+      if (typeof rec.value.previewItemTitle === 'string') title = rec.value.previewItemTitle
+      else if (typeof rec.value.title === 'string') title = rec.value.title
+    }
+    if (!url) {
+      const urlRes = callObjcDelegate(this, item, 'previewItemURL')
+      if (urlRes.found && urlRes.value) {
+        const uRec = this.objects.get(Number(urlRes.value))
+        if (typeof uRec?.value === 'string') url = uRec.value
+      }
+    }
+    if (!title) {
+      const titleRes = callObjcDelegate(this, item, 'previewItemTitle')
+      if (titleRes.found && titleRes.value) {
+        const tRec = this.objects.get(Number(titleRes.value))
+        if (typeof tRec?.value === 'string') title = tRec.value
+      }
+    }
+    if (!url) return null
+    const info = quickLookTitleAndIcon(url)
+    return { text: title || info.text, value: url, system: info.system }
+  }
+  #emitQuickLookFromController(obj, val) {
+    const items = this.#resolveQuickLookItems(obj, val)
+    if (!items.length) return null
+    const idx = Math.max(0, Math.min(items.length - 1, val.currentPreviewItemIndex || 0))
+    const info = this.#extractQuickLookItem(items[idx])
+    if (!info) return null
+    const actionId = this.nextActionId()
+    this.actions.set(actionId, {
+      custom: true,
+      quickLookDismiss: true,
+      controller: obj,
+      owner: this.activeView ?? 0,
+    })
+    const ref = this.element('quicklook', { text: info.text, value: info.value, system: info.system, action: actionId })
+    val.element = this.objects.get(ref)?.value || null
+    return val.element
+  }
+  #quickLookMessage(obj, name, selector) {
+    if (selector === 'retain' || selector === 'autorelease' || selector === 'self') { this.ret(obj); return true }
+    if (selector === 'release' || selector === 'dealloc') return true
+    if (selector === 'class') { this.ret(this.symbol('_OBJC_CLASS_$_' + name)); return true }
+
+    if (selector === 'alloc' || selector === 'new') {
+      this.ret(this.object('QLPreviewController', {
+        dataSource: 0,
+        delegate: 0,
+        currentPreviewItemIndex: 0,
+        items: [],
+        resolvedItems: [],
+        dismissed: false,
+        element: null,
+      }))
+      return true
+    }
+    if (selector === 'canPreviewItem:') {
+      this.ret(this.x(2) ? 1 : 0)
+      return true
+    }
+    const rec = this.objects.get(obj)
+    const val = (rec?.value && typeof rec.value === 'object') ? rec.value : (rec ? (rec.value = { dataSource: 0, delegate: 0, currentPreviewItemIndex: 0, items: [], resolvedItems: [] }) : {})
+    switch (selector) {
+      case 'init':
+      case 'initWithNibName:bundle:':
+        this.ret(obj)
+        return true
+      case 'dataSource':
+        this.ret(val.dataSource || 0)
+        return true
+      case 'setDataSource:':
+        val.dataSource = this.x(2)
+        return true
+      case 'delegate':
+        this.ret(val.delegate || 0)
+        return true
+      case 'setDelegate:':
+        val.delegate = this.x(2)
+        return true
+      case 'currentPreviewItemIndex':
+        this.ret(val.currentPreviewItemIndex || 0)
+        return true
+      case 'setCurrentPreviewItemIndex:':
+        val.currentPreviewItemIndex = Math.max(0, Number(BigInt.asIntN(64, this.reg(2))))
+        return true
+      case 'currentPreviewItem': {
+        const items = this.#resolveQuickLookItems(obj, val)
+        const item = items[val.currentPreviewItemIndex || 0]
+        this.ret(typeof item === 'number' ? item : 0)
+        return true
+      }
+      case 'reloadData':
+      case 'refreshCurrentPreviewItem':
+      case 'viewWillAppear:':
+      case 'viewDidAppear:':
+        val.dismissed = false
+        this.#emitQuickLookFromController(obj, val)
+        return true
+      case 'dismissViewControllerAnimated:completion:': {
+        val.dismissed = true
+        if (val.delegate) callObjcDelegate(this, val.delegate, 'previewControllerDidDismiss:', obj)
+        const completion = this.x(3)
+        if (completion) invokeGuestBlock(this, retainGuestBlock(this, completion))
+        return true
+      }
+      default:
+        return false
+    }
   }
 }
