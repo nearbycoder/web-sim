@@ -27,6 +27,7 @@ import { isUTTypeClass, uttypeImport, uttypeMessage } from './uttype.mjs'
 import { isPhotosUIClass, photosUIImport, photosUIMessage } from './photosui.mjs'
 import { cryptoKitImport, cryptoKitMessage, isCryptoKitClass } from './cryptokit.mjs'
 import { cleanupNetwork, isNetworkClass, networkImport, networkMessage } from './network.mjs'
+import { cleanupSqlite, sqlite3Import } from './sqlite3.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
 const unicode={Uppercase:/^\p{Uppercase}/u,L:/^\p{L}/u,N:/^\p{N}/u}
 const strBuf = new Uint8Array(16)
@@ -789,6 +790,176 @@ function withoutTrailingSlash(p) {
   return p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p
 }
 
+function safeDecodeURI(s) {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
+function safeDecodePathname(pathname) {
+  return pathname.split('/').map(safeDecodeURI).join('/')
+}
+
+function encodePathSegment(seg) {
+  return encodeURIComponent(seg)
+    .replace(/%3A/gi, ':')
+    .replace(/%40/gi, '@')
+    .replace(/%2B/gi, '+')
+    .replace(/%2C/gi, ',')
+    .replace(/%3B/gi, ';')
+    .replace(/%3D/gi, '=')
+}
+
+function encodeFilePathname(path) {
+  const normalized = path.startsWith('/') ? path : ('/guest/' + path)
+  const trailing = normalized.length > 1 && normalized.endsWith('/')
+  const parts = normalized.split('/').filter(Boolean).map(encodePathSegment)
+  const joined = '/' + parts.join('/')
+  return trailing && joined !== '/' ? joined + '/' : joined
+}
+
+function urlFromFilePath(path, isDirectory) {
+  const raw = typeof path === 'string' && path.length ? path : '/'
+  let encoded = encodeFilePathname(raw)
+  if (isDirectory === true) {
+    encoded = withTrailingSlash(encoded)
+  } else if (isDirectory === false) {
+    encoded = withoutTrailingSlash(encoded)
+  }
+  return 'file://' + encoded
+}
+
+function parseGuestURL(raw) {
+  if (typeof raw !== 'string' || !raw.length) return null
+  try {
+    return new URL(raw)
+  } catch {
+    if (raw.startsWith('/')) {
+      try { return new URL(urlFromFilePath(raw)) } catch { return null }
+    }
+    try { return new URL(raw, 'https://relative.invalid/') } catch { return null }
+  }
+}
+
+function appendURLPathComponent(baseRaw, component, isDirectory) {
+  const raw = typeof baseRaw === 'string' && baseRaw.length ? baseRaw : 'file:///'
+  const url = parseGuestURL(raw)
+  if (!url) throw new Error('Invalid URL')
+  const comp = typeof component === 'string' ? component : ''
+  const compEndedSlash = comp.length > 0 && comp.endsWith('/')
+  let basePath = url.pathname || '/'
+  if (comp.length > 0) {
+    const trimmedComp = comp.replace(/^\/+/, '').replace(/\/+$/, '')
+    if (trimmedComp.length > 0) {
+      const encodedParts = trimmedComp.split('/').filter(Boolean).map(encodePathSegment).join('/')
+      basePath = withTrailingSlash(basePath) + encodedParts
+    }
+  }
+  url.pathname = basePath
+  let finalPath = url.pathname || '/'
+  if (isDirectory === true) {
+    finalPath = withTrailingSlash(finalPath)
+  } else if (isDirectory === false) {
+    finalPath = withoutTrailingSlash(finalPath)
+  } else if (compEndedSlash) {
+    finalPath = withTrailingSlash(finalPath)
+  } else if (comp.length > 0) {
+    finalPath = withoutTrailingSlash(finalPath)
+  }
+  url.pathname = finalPath
+  return url.href
+}
+
+function deleteURLLastPathComponent(baseRaw) {
+  const url = parseGuestURL(baseRaw)
+  if (!url) throw new Error('Invalid URL')
+  const trimmed = withoutTrailingSlash(url.pathname || '/')
+  const lastSlash = trimmed.lastIndexOf('/')
+  url.pathname = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : '/'
+  return url.href
+}
+
+function deleteURLPathExtension(baseRaw) {
+  const url = parseGuestURL(baseRaw)
+  if (!url) throw new Error('Invalid URL')
+  const p = url.pathname || '/'
+  const trailing = p.length > 1 && p.endsWith('/')
+  const body = trailing ? p.slice(0, -1) : p
+  const lastSlash = body.lastIndexOf('/')
+  const lastDot = body.lastIndexOf('.')
+  if (lastDot > lastSlash + 1 && lastDot < body.length - 1) {
+    url.pathname = body.slice(0, lastDot) + (trailing ? '/' : '')
+  }
+  return url.href
+}
+
+function standardizeFileURL(baseRaw) {
+  const url = parseGuestURL(baseRaw)
+  if (!url) throw new Error('Invalid URL')
+  url.pathname = (url.pathname || '/').replace(/\/{2,}/g, '/')
+  return url.href
+}
+
+function urlPathString(baseRaw, percentEncoded = false) {
+  const url = parseGuestURL(baseRaw)
+  if (!url) return ''
+  let p = url.pathname || ''
+  if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1)
+  return percentEncoded ? p : safeDecodePathname(p)
+}
+
+function urlLastPathComponent(baseRaw) {
+  const url = parseGuestURL(baseRaw)
+  if (!url) throw new Error('Invalid URL')
+  const p = url.pathname || ''
+  if (p === '/') return '/'
+  let end = p.length
+  while (end > 0 && p.charCodeAt(end - 1) === 47) end--
+  if (end === 0) return '/'
+  const start = p.lastIndexOf('/', end - 1) + 1
+  return decodeURIComponent(p.slice(start, end))
+}
+
+function urlPathExtension(baseRaw) {
+  const url = parseGuestURL(baseRaw)
+  if (!url) return ''
+  const p = url.pathname || ''
+  let end = p.length
+  while (end > 0 && p.charCodeAt(end - 1) === 47) end--
+  if (end === 0) return ''
+  const start = p.lastIndexOf('/', end - 1) + 1
+  const last = safeDecodeURI(p.slice(start, end))
+  const dot = last.lastIndexOf('.')
+  return dot > 0 && dot < last.length - 1 ? last.slice(dot + 1) : ''
+}
+
+function urlHostString(baseRaw, percentEncoded = false) {
+  if (typeof baseRaw !== 'string' || !baseRaw.length) return null
+  try {
+    const url = new URL(baseRaw)
+    if (!url.hostname) return null
+    return percentEncoded ? url.hostname : safeDecodeURI(url.hostname)
+  } catch {
+    return null
+  }
+}
+
+function urlSchemeString(baseRaw) {
+  if (typeof baseRaw !== 'string' || !baseRaw.length) return null
+  try {
+    const url = new URL(baseRaw)
+    return url.protocol ? url.protocol.slice(0, -1) : null
+  } catch {
+    return null
+  }
+}
+
+function urlsEqual(a, b) {
+  if (a === b) return true
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const ua = parseGuestURL(a), ub = parseGuestURL(b)
+  if (ua && ub) return ua.href === ub.href
+  return false
+}
+
 function pathVariants(raw) {
   if (typeof raw !== 'string' || !raw.length) return []
   const variants = new Set()
@@ -797,25 +968,50 @@ function pathVariants(raw) {
     variants.add(withTrailingSlash(s))
     variants.add(withoutTrailingSlash(s))
   }
-  add(raw)
-  if (raw.startsWith('file://')) add(raw.slice(7))
-  else if (raw.startsWith('/')) add('file://' + raw)
+  const addWithFileForm = s => {
+    add(s)
+    if (s.startsWith('file://')) {
+      const stripped = s.slice(7)
+      add(stripped)
+      const decoded = safeDecodePathname(stripped)
+      if (decoded !== stripped) {
+        add(decoded)
+        add('file://' + decoded)
+      }
+      const encoded = encodeFilePathname(decoded)
+      if (encoded !== stripped) {
+        add(encoded)
+        add('file://' + encoded)
+      }
+    } else if (s.startsWith('/')) {
+      add('file://' + s)
+      const decoded = safeDecodePathname(s)
+      if (decoded !== s) {
+        add(decoded)
+        add('file://' + decoded)
+      }
+      const encoded = encodeFilePathname(decoded)
+      if (encoded !== s) {
+        add(encoded)
+        add('file://' + encoded)
+      }
+    }
+  }
+  addWithFileForm(raw)
   return [...variants]
 }
 
 function resolveGuestFile(g, raw) {
   if (typeof raw !== 'string' || !raw.length) return null
-  for (const candidate of pathVariants(raw)) {
+  const variants = pathVariants(raw)
+  for (const candidate of variants) {
     if (g.files.has(candidate)) {
       const val = g.files.get(candidate)
       return { key: candidate, value: val, isDir: val === null || candidate.endsWith('/'), bundle: false }
     }
   }
   // Check if any file has this path as a directory prefix.
-  const prefixes = new Set()
-  prefixes.add(withTrailingSlash(raw))
-  if (raw.startsWith('file://')) prefixes.add(withTrailingSlash(raw.slice(7)))
-  else if (raw.startsWith('/')) prefixes.add(withTrailingSlash('file://' + raw))
+  const prefixes = new Set(variants.map(withTrailingSlash))
   for (const key of g.files.keys()) {
     for (const prefix of prefixes) {
       if (key.startsWith(prefix) && key.length > prefix.length) {
@@ -823,14 +1019,16 @@ function resolveGuestFile(g, raw) {
       }
     }
   }
-  for (const candidate of pathVariants(raw)) {
+  for (const candidate of variants) {
     if (g.bundleResources.contains(candidate) || g.bundleResources.key(candidate)) {
       const data = g.bundleResources.read(candidate)
       return { key: candidate, value: data, isDir: false, bundle: true }
     }
   }
-  if (STANDARD_GUEST_DIRS.has(raw)) {
-    return { key: raw, value: null, isDir: true, bundle: false }
+  for (const candidate of variants) {
+    if (STANDARD_GUEST_DIRS.has(candidate)) {
+      return { key: candidate, value: null, isDir: true, bundle: false }
+    }
   }
   return null
 }
@@ -842,38 +1040,46 @@ function setCocoaError(g, errPtr, code) {
 function listDirectoryEntries(g, raw, { asURL, skipHidden }) {
   if (typeof raw !== 'string' || !raw.length) return null
   const primaryPrefix = withTrailingSlash(raw)
-  const altPrefix = raw.startsWith('file://')
-    ? withTrailingSlash(raw.slice(7))
-    : (raw.startsWith('/') ? withTrailingSlash('file://' + raw) : null)
+  const prefixes = [...new Set(pathVariants(raw).map(withTrailingSlash))]
   const seen = new Set()
   const entries = []
-  let foundDir = STANDARD_GUEST_DIRS.has(raw) || STANDARD_GUEST_DIRS.has(primaryPrefix)
+  let foundDir = prefixes.some(p => STANDARD_GUEST_DIRS.has(p) || STANDARD_GUEST_DIRS.has(withoutTrailingSlash(p)))
   for (const key of g.files.keys()) {
-    if (key === raw || key === primaryPrefix || key === withoutTrailingSlash(primaryPrefix) ||
-        (altPrefix && (key === altPrefix || key === withoutTrailingSlash(altPrefix)))) {
+    if (prefixes.some(p => key === p || key === withoutTrailingSlash(p))) {
       foundDir = true
       continue
     }
     let matchedPrefix = null
-    if (key.startsWith(primaryPrefix)) matchedPrefix = primaryPrefix
-    else if (altPrefix && key.startsWith(altPrefix)) matchedPrefix = altPrefix
+    for (const p of prefixes) {
+      if (key.startsWith(p)) { matchedPrefix = p; break }
+    }
     if (!matchedPrefix) continue
     foundDir = true
     const rest = key.slice(matchedPrefix.length)
     const trimmed = withoutTrailingSlash(rest)
     if (!trimmed || trimmed.includes('/')) continue
     if (skipHidden && trimmed.startsWith('.')) continue
-    if (seen.has(trimmed)) continue
-    seen.add(trimmed)
+    const dedupeKey = safeDecodeURI(trimmed)
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
     if (asURL) {
       const itemUrl = matchedPrefix === primaryPrefix ? key : primaryPrefix + rest
       entries.push(g.object('NSURL', itemUrl))
     } else {
-      entries.push(g.object('NSString', trimmed))
+      entries.push(g.object('NSString', dedupeKey))
     }
   }
   if (!foundDir) return null
   return entries
+}
+
+const SEARCH_PATH_DIRS = {
+  5: 'file:///guest/Library/',
+  9: 'file:///guest/Documents/',
+  12: 'file:///guest/Desktop/',
+  13: 'file:///guest/Library/Caches/',
+  14: 'file:///guest/Library/Application Support/',
+  15: 'file:///guest/Downloads/',
 }
 
 function fileManagerMessage(g, obj, name, selector) {
@@ -887,16 +1093,81 @@ function fileManagerMessage(g, obj, name, selector) {
       return true
     case 'URLsForDirectory:inDomains:': {
       const dir = g.x(2)
-      const map = {
-        5: 'file:///guest/Library/',
-        9: 'file:///guest/Documents/',
-        12: 'file:///guest/Desktop/',
-        13: 'file:///guest/Library/Caches/',
-        14: 'file:///guest/Library/Application Support/',
-        15: 'file:///guest/Downloads/',
-      }
-      const url = map[dir]
+      const url = SEARCH_PATH_DIRS[dir]
       g.ret(g.object('NSArray', url ? [g.object('NSURL', url)] : []))
+      return true
+    }
+    case 'URLForDirectory:inDomain:appropriateForURL:create:error:': {
+      const dir = g.x(2)
+      const shouldCreate = Boolean(g.x(5))
+      const errPtr = g.x(6)
+      const url = SEARCH_PATH_DIRS[dir] ?? 'file:///guest/Documents/'
+      if (shouldCreate && !g.files.has(url)) {
+        g.files.set(url, null)
+        g.fileDates.set(url, Date.now())
+      }
+      if (errPtr) g.put(errPtr, 0)
+      g.ret(g.object('NSURL', url))
+      return true
+    }
+    case 'containerURLForSecurityApplicationGroupIdentifier:': {
+      const group = g.objects.get(g.x(2))?.value
+      const id = typeof group === 'string' && group.length ? encodePathSegment(group) : 'default'
+      const url = `file:///guest/Library/GroupContainers/${id}/`
+      if (!g.files.has(url)) {
+        g.files.set(url, null)
+        g.fileDates.set(url, Date.now())
+      }
+      g.ret(g.object('NSURL', url))
+      return true
+    }
+    case 'URLForUbiquityContainerIdentifier:':
+    case 'ubiquityIdentityToken':
+      g.ret(0)
+      return true
+    case 'isReadableFileAtPath:': {
+      const path = g.objects.get(g.x(2))?.value
+      g.ret(resolveGuestFile(g, path) ? 1 : 0)
+      return true
+    }
+    case 'isWritableFileAtPath:': {
+      const path = g.objects.get(g.x(2))?.value
+      const found = resolveGuestFile(g, path)
+      g.ret(found && !found.bundle ? 1 : 0)
+      return true
+    }
+    case 'setAttributes:ofItemAtPath:error:': {
+      const path = g.objects.get(g.x(3))?.value
+      const errPtr = g.x(4)
+      const found = resolveGuestFile(g, path)
+      if (!found) {
+        setCocoaError(g, errPtr, 260)
+        g.ret(0)
+      } else {
+        g.ret(1)
+      }
+      return true
+    }
+    case 'replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:': {
+      const dst = g.objects.get(g.x(2))?.value
+      const src = g.objects.get(g.x(3))?.value
+      const resPtr = g.x(6)
+      const errPtr = g.x(7)
+      const found = resolveGuestFile(g, src)
+      if (!found || typeof dst !== 'string' || !dst) {
+        setCocoaError(g, errPtr, 260)
+        g.ret(0)
+        return true
+      }
+      const mod = g.fileDates.get(found.key) ?? Date.now()
+      if (!found.bundle) {
+        g.files.delete(found.key)
+        g.fileDates.delete(found.key)
+      }
+      g.files.set(dst, found.value instanceof Uint8Array ? found.value.slice() : found.value)
+      g.fileDates.set(dst, mod)
+      if (resPtr) g.put(resPtr, g.object('NSURL', dst))
+      g.ret(1)
       return true
     }
     case 'fileExistsAtPath:': {
@@ -1120,6 +1391,771 @@ function fileManagerMessage(g, obj, name, selector) {
     }
   }
   return false
+}
+
+// --- NSURL Objective-C Messaging ---
+function urlMessage(g, obj, name, selector) {
+  if (name !== 'NSURL') return false
+  const cur = g.objects.get(obj)?.value
+  switch (selector) {
+    case 'fileURLWithPath:': {
+      const p = g.objects.get(g.x(2))?.value
+      g.ret(g.object('NSURL', urlFromFilePath(typeof p === 'string' ? p : '/')))
+      return true
+    }
+    case 'fileURLWithPath:isDirectory:': {
+      const p = g.objects.get(g.x(2))?.value
+      g.ret(g.object('NSURL', urlFromFilePath(typeof p === 'string' ? p : '/', Boolean(g.x(3)))))
+      return true
+    }
+    case 'initFileURLWithPath:': {
+      const p = g.objects.get(g.x(2))?.value
+      if (g.objects.has(obj)) g.objects.get(obj).value = urlFromFilePath(typeof p === 'string' ? p : '/')
+      g.ret(obj)
+      return true
+    }
+    case 'initFileURLWithPath:isDirectory:': {
+      const p = g.objects.get(g.x(2))?.value
+      if (g.objects.has(obj)) g.objects.get(obj).value = urlFromFilePath(typeof p === 'string' ? p : '/', Boolean(g.x(3)))
+      g.ret(obj)
+      return true
+    }
+    case 'URLWithString:': {
+      const s = g.objects.get(g.x(2))?.value
+      const parsed = typeof s === 'string' ? parseGuestURL(s) : null
+      g.ret(parsed ? g.object('NSURL', s) : 0)
+      return true
+    }
+    case 'initWithString:': {
+      const s = g.objects.get(g.x(2))?.value
+      const parsed = typeof s === 'string' ? parseGuestURL(s) : null
+      if (!parsed) { g.ret(0); return true }
+      if (g.objects.has(obj)) g.objects.get(obj).value = s
+      g.ret(obj)
+      return true
+    }
+    case 'absoluteString':
+      g.ret(g.object('NSString', typeof cur === 'string' ? cur : ''))
+      return true
+    case 'path':
+      g.ret(g.object('NSString', urlPathString(cur, false)))
+      return true
+    case 'lastPathComponent':
+      g.ret(g.object('NSString', typeof cur === 'string' ? urlLastPathComponent(cur) : ''))
+      return true
+    case 'pathExtension':
+      g.ret(g.object('NSString', typeof cur === 'string' ? urlPathExtension(cur) : ''))
+      return true
+    case 'scheme': {
+      const s = urlSchemeString(cur)
+      g.ret(s ? g.object('NSString', s) : 0)
+      return true
+    }
+    case 'host': {
+      const h = urlHostString(cur, false)
+      g.ret(h ? g.object('NSString', h) : 0)
+      return true
+    }
+    case 'standardizedFileURL':
+      g.ret(g.object('NSURL', standardizeFileURL(cur)))
+      return true
+    case 'URLByAppendingPathComponent:': {
+      const comp = g.objects.get(g.x(2))?.value
+      g.ret(g.object('NSURL', appendURLPathComponent(cur, typeof comp === 'string' ? comp : '', undefined)))
+      return true
+    }
+    case 'URLByAppendingPathComponent:isDirectory:': {
+      const comp = g.objects.get(g.x(2))?.value
+      g.ret(g.object('NSURL', appendURLPathComponent(cur, typeof comp === 'string' ? comp : '', Boolean(g.x(3)))))
+      return true
+    }
+    case 'URLByDeletingLastPathComponent':
+      g.ret(g.object('NSURL', deleteURLLastPathComponent(cur)))
+      return true
+    case 'URLByDeletingPathExtension':
+      g.ret(g.object('NSURL', deleteURLPathExtension(cur)))
+      return true
+    case 'isFileURL':
+      g.ret(typeof cur === 'string' && cur.startsWith('file:') ? 1 : 0)
+      return true
+    case 'startAccessingSecurityScopedResource':
+      g.ret(1)
+      return true
+    case 'stopAccessingSecurityScopedResource':
+      return true
+    case 'isEqual:': {
+      const other = g.objects.get(g.x(2))?.value
+      g.ret(urlsEqual(cur, other) ? 1 : 0)
+      return true
+    }
+  }
+  return false
+}
+
+// --- NSFileCoordinator, NSFileWrapper, NSFileHandle, NSProcessInfo, NSDateFormatter, NSUndoManager, NSScanner ---
+function foundationObjectMessage(g, obj, name, selector) {
+  if (name === 'NSFileCoordinator') {
+    if (selector === 'initWithFilePresenter:') { g.ret(obj); return true }
+    if (selector === 'coordinateReadingItemAtURL:options:error:byAccessor:' ||
+        selector === 'coordinateWritingItemAtURL:options:error:byAccessor:') {
+      const urlObj = g.x(2)
+      const errPtr = g.x(4)
+      const block = g.x(5)
+      if (errPtr) g.put(errPtr, 0)
+      if (block) invokeGuestBlock(g, block, urlObj)
+      return true
+    }
+    return false
+  }
+  if (name === 'NSFileWrapper') {
+    if (selector === 'initRegularFileWithContents:') {
+      const data = g.objects.get(g.x(2))?.value
+      const bytes = data instanceof Uint8Array ? data.slice() : new Uint8Array(0)
+      if (g.objects.has(obj)) g.objects.get(obj).value = { kind: 'regular', data: bytes, filename: '' }
+      g.ret(obj)
+      return true
+    }
+    if (selector === 'initDirectoryWithFileWrappers:') {
+      const dict = g.objects.get(g.x(2))?.value
+      if (g.objects.has(obj)) g.objects.get(obj).value = { kind: 'directory', children: dict && typeof dict === 'object' ? { ...dict } : {}, filename: '' }
+      g.ret(obj)
+      return true
+    }
+    if (selector === 'initWithURL:options:error:') {
+      const url = g.objects.get(g.x(2))?.value
+      const errPtr = g.x(4)
+      const found = resolveGuestFile(g, url)
+      if (!found) {
+        setCocoaError(g, errPtr, 260)
+        g.ret(0)
+        return true
+      }
+      if (g.objects.has(obj)) {
+        g.objects.get(obj).value = found.isDir
+          ? { kind: 'directory', children: {}, filename: urlLastPathComponent(url) }
+          : { kind: 'regular', data: found.value instanceof Uint8Array ? found.value.slice() : new Uint8Array(0), filename: urlLastPathComponent(url) }
+      }
+      g.ret(obj)
+      return true
+    }
+    const rec = g.objects.get(obj)?.value
+    if (selector === 'regularFileContents') {
+      g.ret(rec?.data instanceof Uint8Array ? g.object('NSData', rec.data.slice()) : 0)
+      return true
+    }
+    if (selector === 'isRegularFile') { g.ret(rec?.kind === 'regular' ? 1 : 0); return true }
+    if (selector === 'isDirectory') { g.ret(rec?.kind === 'directory' ? 1 : 0); return true }
+    if (selector === 'preferredFilename' || selector === 'filename') {
+      g.ret(rec?.filename ? g.object('NSString', rec.filename) : 0)
+      return true
+    }
+    if (selector === 'setPreferredFilename:' || selector === 'setFilename:') {
+      const fn = g.objects.get(g.x(2))?.value
+      if (rec && typeof fn === 'string') rec.filename = fn
+      return true
+    }
+    if (selector === 'writeToURL:options:originalContentsURL:error:') {
+      const url = g.objects.get(g.x(2))?.value
+      const errPtr = g.x(5)
+      if (typeof url !== 'string' || !url) { setCocoaError(g, errPtr, 513); g.ret(0); return true }
+      if (rec?.kind === 'regular') {
+        g.files.set(url, rec.data instanceof Uint8Array ? rec.data.slice() : new Uint8Array(0))
+      } else {
+        g.files.set(url, null)
+      }
+      g.fileDates.set(url, Date.now())
+      g.ret(1)
+      return true
+    }
+    return false
+  }
+  if (name === 'NSFileHandle') {
+    if (selector === 'fileHandleForReadingFromURL:error:' ||
+        selector === 'fileHandleForWritingToURL:error:' ||
+        selector === 'fileHandleForUpdatingURL:error:') {
+      const url = g.objects.get(g.x(2))?.value
+      const errPtr = g.x(3)
+      const found = resolveGuestFile(g, url)
+      if (!found || found.isDir) {
+        setCocoaError(g, errPtr, 260)
+        g.ret(0)
+        return true
+      }
+      g.ret(g.object('NSFileHandle', { key: found.key, offset: 0, closed: false }))
+      return true
+    }
+    if (selector === 'fileHandleForReadingAtPath:' || selector === 'fileHandleForWritingAtPath:') {
+      const p = g.objects.get(g.x(2))?.value
+      const found = resolveGuestFile(g, p)
+      if (!found || found.isDir) { g.ret(0); return true }
+      g.ret(g.object('NSFileHandle', { key: found.key, offset: 0, closed: false }))
+      return true
+    }
+    const fh = g.objects.get(obj)?.value
+    if (selector === 'seekToEndOfFile' || selector === 'seekToEndReturningOffset:error:') {
+      const found = fh ? resolveGuestFile(g, fh.key) : null
+      const len = found?.value instanceof Uint8Array ? found.value.byteLength : 0
+      if (fh) fh.offset = len
+      if (selector === 'seekToEndReturningOffset:error:') {
+        const outPtr = g.x(2)
+        if (outPtr) g.put(outPtr, len)
+        g.ret(1)
+      } else {
+        g.ret(len)
+      }
+      return true
+    }
+    if (selector === 'writeData:' || selector === 'writeData:error:') {
+      const bytes = g.objects.get(g.x(2))?.value
+      if (fh && bytes instanceof Uint8Array) {
+        const cur = g.files.get(fh.key)
+        const existing = cur instanceof Uint8Array ? cur : new Uint8Array(0)
+        const end = Math.max(existing.length, fh.offset + bytes.length)
+        const next = new Uint8Array(end)
+        next.set(existing, 0)
+        next.set(bytes, fh.offset)
+        g.files.set(fh.key, next)
+        g.fileDates.set(fh.key, Date.now())
+        fh.offset += bytes.length
+      }
+      if (selector === 'writeData:error:') g.ret(1)
+      return true
+    }
+    if (selector === 'readDataToEndOfFile' || selector === 'readDataToEndOfFileAndReturnError:') {
+      const found = fh ? resolveGuestFile(g, fh.key) : null
+      const buf = found?.value instanceof Uint8Array ? found.value.slice(fh.offset) : new Uint8Array(0)
+      if (fh) fh.offset += buf.length
+      g.ret(g.object('NSData', buf))
+      return true
+    }
+    if (selector === 'closeFile' || selector === 'closeAndReturnError:' || selector === 'synchronizeFile' || selector === 'synchronizeAndReturnError:') {
+      if (fh && selector.startsWith('close')) fh.closed = true
+      if (selector.endsWith('Error:')) g.ret(1)
+      return true
+    }
+    return false
+  }
+  if (name === 'NSProcessInfo') {
+    if (selector === 'processInfo') { g.ret(g.sharedObject('NSProcessInfo')); return true }
+    if (selector === 'isLowPowerModeEnabled') { g.ret(0); return true }
+    if (selector === 'thermalState') { g.ret(0); return true }
+    if (selector === 'processorCount' || selector === 'activeProcessorCount') { g.ret(4); return true }
+    if (selector === 'physicalMemory') { g.ret(4n * 1024n * 1024n * 1024n); return true }
+    if (selector === 'systemUptime') { g.double(0, performance.now() / 1000); return true }
+    if (selector === 'processName') { g.ret(g.object('NSString', g.bundleInfo?.CFBundleName || 'App')); return true }
+    if (selector === 'operatingSystemVersionString') { g.ret(g.object('NSString', 'Version 18.0')); return true }
+    if (selector === 'operatingSystemVersion') { g.ret(18n, 0n, 0n); return true }
+    return false
+  }
+  if (name === 'NSDateFormatter') {
+    const rec = g.objects.get(obj)
+    if (rec && (!rec.value || typeof rec.value !== 'object')) {
+      rec.value = { dateFormat: '', dateStyle: 0, timeStyle: 0, locale: g.options.locale || 'en-US', timeZone: g.options.timeZone || 'UTC' }
+    }
+    const fmt = rec?.value
+    if (selector === 'setDateFormat:') { if (fmt) fmt.dateFormat = g.objects.get(g.x(2))?.value || ''; return true }
+    if (selector === 'dateFormat') { g.ret(g.object('NSString', fmt?.dateFormat || '')); return true }
+    if (selector === 'setDateStyle:') { if (fmt) fmt.dateStyle = g.x(2); return true }
+    if (selector === 'setTimeStyle:') { if (fmt) fmt.timeStyle = g.x(2); return true }
+    if (selector === 'setLocale:') {
+      const l = g.objects.get(g.x(2))?.value
+      if (fmt && typeof l === 'string' && l) fmt.locale = l
+      return true
+    }
+    if (selector === 'setTimeZone:') {
+      const tz = g.objects.get(g.x(2))?.value
+      if (fmt && typeof tz === 'string' && tz) fmt.timeZone = tz
+      return true
+    }
+    if (selector === 'stringFromDate:') {
+      const refSec = Number(g.objects.get(g.x(2))?.value ?? 0)
+      const ms = (refSec + APPLE_EPOCH_SEC) * 1000
+      const d = new Date(ms)
+      let out = ''
+      try {
+        const styleNames = [undefined, 'short', 'medium', 'long', 'full']
+        const opts = { timeZone: fmt?.timeZone || g.options.timeZone || 'UTC' }
+        if (fmt?.dateStyle) opts.dateStyle = styleNames[fmt.dateStyle] || 'medium'
+        if (fmt?.timeStyle) opts.timeStyle = styleNames[fmt.timeStyle] || 'short'
+        if (!opts.dateStyle && !opts.timeStyle) {
+          if (fmt?.dateFormat) {
+            const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+              timeZone: opts.timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+              hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+            }).formatToParts(d).map(p => [p.type, p.value]))
+            out = fmt.dateFormat
+              .replace(/yyyy/g, parts.year || '')
+              .replace(/MM/g, parts.month || '')
+              .replace(/dd/g, parts.day || '')
+              .replace(/HH/g, parts.hour || '')
+              .replace(/mm/g, parts.minute || '')
+              .replace(/ss/g, parts.second || '')
+          } else {
+            out = d.toISOString()
+          }
+        } else {
+          out = new Intl.DateTimeFormat(fmt?.locale || g.options.locale || 'en-US', opts).format(d)
+        }
+      } catch {
+        out = Number.isFinite(ms) ? d.toISOString() : ''
+      }
+      g.ret(g.object('NSString', out))
+      return true
+    }
+    if (selector === 'dateFromString:') {
+      const s = g.objects.get(g.x(2))?.value
+      const parsed = typeof s === 'string' ? Date.parse(s) : NaN
+      g.ret(Number.isFinite(parsed) ? g.object('NSDate', parsed / 1000 - APPLE_EPOCH_SEC) : 0)
+      return true
+    }
+    return false
+  }
+  if (name === 'NSUndoManager') {
+    const rec = g.objects.get(obj)
+    if (rec && (!rec.value || typeof rec.value !== 'object')) {
+      rec.value = { undoStack: [], redoStack: [], levelsOfUndo: 0, undoing: false, redoing: false, actionName: '' }
+    }
+    const um = rec?.value
+    switch (selector) {
+      case 'canUndo': g.ret(um?.undoStack.length ? 1 : 0); return true
+      case 'canRedo': g.ret(um?.redoStack.length ? 1 : 0); return true
+      case 'isUndoing': g.ret(um?.undoing ? 1 : 0); return true
+      case 'isRedoing': g.ret(um?.redoing ? 1 : 0); return true
+      case 'levelsOfUndo': g.ret(um?.levelsOfUndo || 0); return true
+      case 'setLevelsOfUndo:': if (um) um.levelsOfUndo = g.x(2); return true
+      case 'setActionName:': if (um) um.actionName = g.objects.get(g.x(2))?.value || ''; return true
+      case 'undoActionName': case 'redoActionName': g.ret(g.object('NSString', um?.actionName || '')); return true
+      case 'removeAllActions':
+      case 'removeAllActionsWithTarget:':
+        if (um) { um.undoStack.length = 0; um.redoStack.length = 0 }
+        return true
+      case 'beginUndoGrouping':
+      case 'endUndoGrouping':
+      case 'setGroupsByEvent:':
+        return true
+      case 'undo':
+      case 'undoNestedGroup': {
+        const entry = um?.undoStack.pop()
+        if (entry) {
+          um.undoing = true
+          try { g.call(entry.fn, { 0: entry.target, 20: entry.ctx, 21: 0 }) } finally { um.undoing = false }
+        }
+        return true
+      }
+      case 'redo': {
+        const entry = um?.redoStack.pop()
+        if (entry) {
+          um.redoing = true
+          try { g.call(entry.fn, { 0: entry.target, 20: entry.ctx, 21: 0 }) } finally { um.redoing = false }
+        }
+        return true
+      }
+    }
+    return false
+  }
+  if (name === 'NSScanner') {
+    if (selector === 'scannerWithString:' || selector === 'initWithString:') {
+      const s = g.objects.get(g.x(2))?.value
+      const val = { string: typeof s === 'string' ? s : '', location: 0 }
+      if (selector === 'initWithString:' && g.objects.has(obj)) {
+        g.objects.get(obj).value = val
+        g.ret(obj)
+      } else {
+        g.ret(g.object('NSScanner', val))
+      }
+      return true
+    }
+    const sc = g.objects.get(obj)?.value
+    if (selector === 'isAtEnd') { g.ret(!sc || sc.location >= sc.string.length ? 1 : 0); return true }
+    if (selector === 'scanLocation') { g.ret(sc?.location || 0); return true }
+    if (selector === 'setScanLocation:') { if (sc) sc.location = g.x(2); return true }
+    if (selector === 'string') { g.ret(g.object('NSString', sc?.string || '')); return true }
+    if (selector === 'scanHexInt64:' || selector === 'scanHexLongLong:') {
+      const outPtr = g.x(2)
+      const rest = sc ? sc.string.slice(sc.location) : ''
+      const m = rest.match(/^\s*(?:0[xX])?([0-9a-fA-F]+)/)
+      if (!m) { g.ret(0); return true }
+      const num = BigInt('0x' + m[1].slice(0, 16))
+      if (outPtr) g.put(outPtr, num)
+      sc.location += m[0].length
+      g.ret(1)
+      return true
+    }
+    if (selector === 'scanDouble:') {
+      const outPtr = g.x(2)
+      const rest = sc ? sc.string.slice(sc.location) : ''
+      const m = rest.match(/^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/)
+      if (!m) { g.ret(0); return true }
+      const val = Number(m[0].trim())
+      if (outPtr) {
+        const dv = new DataView(new ArrayBuffer(8))
+        dv.setFloat64(0, val, true)
+        g.put(outPtr, dv.getBigUint64(0, true))
+      }
+      sc.location += m[0].length
+      g.ret(1)
+      return true
+    }
+    return false
+  }
+  if (name === 'NSUserDefaults') {
+    if (selector === 'registerDefaults:') {
+      const dict = g.objects.get(g.x(2))?.value
+      if (dict && typeof dict === 'object' && !Array.isArray(dict)) {
+        for (const [k, v] of Object.entries(dict)) {
+          if (!g.prefs.has(k)) {
+            const unwrapped = typeof v === 'number' && g.objects.has(v) ? g.objects.get(v).value : v
+            g.prefs.set(k, unwrapped)
+          }
+        }
+      }
+      return true
+    }
+    if (selector === 'synchronize') { g.ret(1); return true }
+    if (selector === 'arrayForKey:') {
+      const val = g.prefs.get(g.objects.get(g.x(2))?.value)
+      g.ret(Array.isArray(val) ? g.object('NSArray', val) : 0)
+      return true
+    }
+    if (selector === 'dictionaryForKey:') {
+      const val = g.prefs.get(g.objects.get(g.x(2))?.value)
+      g.ret(val && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Uint8Array) ? g.object('NSDictionary', val) : 0)
+      return true
+    }
+    if (selector === 'URLForKey:') {
+      const val = g.prefs.get(g.objects.get(g.x(2))?.value)
+      g.ret(typeof val === 'string' && val.length ? g.object('NSURL', val) : 0)
+      return true
+    }
+    if (selector === 'setURL:forKey:') {
+      const u = g.objects.get(g.x(2))?.value
+      const k = g.objects.get(g.x(3))?.value
+      if (typeof k === 'string') {
+        if (typeof u === 'string') g.prefs.set(k, u)
+        else g.prefs.delete(k)
+      }
+      return true
+    }
+    if (selector === 'floatForKey:') {
+      const val = Number(g.prefs.get(g.objects.get(g.x(2))?.value) || 0)
+      retFloat32(g, val)
+      return true
+    }
+    if (selector === 'setFloat:forKey:') {
+      const k = g.objects.get(g.x(2))?.value
+      const dv = new DataView(new ArrayBuffer(8))
+      dv.setBigUint64(0, g.reg('D0'), true)
+      const val = dv.getFloat32(0, true)
+      if (typeof k === 'string') g.prefs.set(k, val)
+      return true
+    }
+    return false
+  }
+  if (name === 'UIDevice') {
+    const isTablet = Boolean(g.options.tablet)
+    switch (selector) {
+      case 'name': g.ret(g.object('NSString', isTablet ? 'iPad' : 'iPhone')); return true
+      case 'model':
+      case 'localizedModel': g.ret(g.object('NSString', isTablet ? 'iPad' : 'iPhone')); return true
+      case 'systemName': g.ret(g.object('NSString', 'iOS')); return true
+      case 'systemVersion': g.ret(g.object('NSString', '18.0')); return true
+      case 'identifierForVendor': {
+        const id = g.sharedObject('NSUUID.vendor', '00000000-0000-4000-8000-000000000001')
+        g.ret(id)
+        return true
+      }
+      case 'orientation': g.ret(1); return true // UIDeviceOrientationPortrait
+      case 'batteryState': g.ret(2); return true // UIDeviceBatteryStateCharging
+      case 'batteryLevel': retFloat32(g, 1.0); return true
+      case 'isBatteryMonitoringEnabled': g.ret(0); return true
+      case 'setBatteryMonitoringEnabled:':
+      case 'beginGeneratingDeviceOrientationNotifications':
+      case 'endGeneratingDeviceOrientationNotifications':
+        return true
+    }
+    return false
+  }
+  if (name === 'NSUUID' || name === 'NSUUID.vendor') {
+    if (selector === 'UUIDString') {
+      const val = g.objects.get(obj)?.value
+      g.ret(g.object('NSString', typeof val === 'string' ? val : '00000000-0000-4000-8000-000000000001'))
+      return true
+    }
+    return false
+  }
+  if (name === 'NSString' || name === 'NSMutableString') {
+    if (selector === 'initWithString:' || selector === 'stringWithString:') {
+      const src = g.objects.get(g.x(2))?.value
+      const text = typeof src === 'string' ? src : ''
+      if (selector === 'initWithString:' && g.objects.has(obj)) {
+        g.objects.get(obj).value = text
+        g.ret(obj)
+      } else {
+        g.ret(g.object(name, text))
+      }
+      return true
+    }
+    if (selector === 'substringWithRange:') {
+      const text = String(g.objects.get(obj)?.value ?? '')
+      const loc = Math.max(0, Math.min(text.length, Number(g.x(2))))
+      const len = Math.max(0, Math.min(text.length - loc, Number(g.x(3))))
+      g.ret(g.object('NSString', text.slice(loc, loc + len)))
+      return true
+    }
+    if (selector === 'lineRangeForRange:' || selector === 'paragraphRangeForRange:') {
+      const text = String(g.objects.get(obj)?.value ?? '')
+      const loc = Math.max(0, Math.min(text.length, Number(g.x(2))))
+      const end = Math.max(loc, Math.min(text.length, loc + Math.max(0, Number(g.x(3)))))
+      let s = loc
+      while (s > 0 && text.charCodeAt(s - 1) !== 10 && text.charCodeAt(s - 1) !== 13) s--
+      let e = end
+      if (e > loc && (text.charCodeAt(e - 1) === 10 || text.charCodeAt(e - 1) === 13)) {
+        // range already ends at a line terminator
+      } else {
+        while (e < text.length && text.charCodeAt(e) !== 10 && text.charCodeAt(e) !== 13) e++
+        if (e < text.length && text.charCodeAt(e) === 13 && text.charCodeAt(e + 1) === 10) e += 2
+        else if (e < text.length && (text.charCodeAt(e) === 10 || text.charCodeAt(e) === 13)) e += 1
+      }
+      g.ret(BigInt(s), BigInt(Math.max(0, e - s)))
+      return true
+    }
+    if (selector === 'rangeOfCharacterFromSet:') {
+      const text = String(g.objects.get(obj)?.value ?? '')
+      const setVal = g.objects.get(g.x(2))?.value
+      for (let i = 0; i < text.length; i++) {
+        const cp = text.codePointAt(i)
+        if (charSetContainsCP(setVal, cp)) {
+          g.ret(BigInt(i), BigInt(cp > 0xffff ? 2 : 1))
+          return true
+        }
+        if (cp > 0xffff) i++
+      }
+      g.ret(0x7fffffffffffffffn, 0n)
+      return true
+    }
+    return false
+  }
+  if (name === 'NSRegularExpression') {
+    if (selector === 'enumerateMatchesInString:options:range:usingBlock:') {
+      const expr = g.objects.get(obj)?.value
+      const str = g.objects.get(g.x(2))?.value
+      const options = g.x(3)
+      const start = Math.max(0, Number(g.x(4)))
+      const len = Math.max(0, Number(g.x(5)))
+      const block = g.x(6)
+      if (expr instanceof RegExp && typeof str === 'string' && block) {
+        const end = Math.min(str.length, start + len)
+        const sub = str.slice(start, end)
+        const anchored = (options & 4) !== 0
+        const flags = expr.flags.includes('g') ? expr.flags : expr.flags + 'g'
+        const re = new RegExp(expr.source, flags.includes('d') ? flags : flags + 'd')
+        const stopPtr = g.alloc(8)
+        g.put(stopPtr, 0)
+        let count = 0
+        for (const m of sub.matchAll(re)) {
+          if (anchored && m.index !== 0) break
+          if (++count > 4096) break
+          const res = g.object('NSTextCheckingResult', { indices: m.indices, start })
+          invokeGuestBlock(g, block, res, 0, stopPtr)
+          if (g.byte(stopPtr) !== 0) break
+        }
+      }
+      return true
+    }
+    if (selector === 'stringByReplacingMatchesInString:options:range:withTemplate:') {
+      const expr = g.objects.get(obj)?.value
+      const str = String(g.objects.get(g.x(2))?.value ?? '')
+      const start = Math.max(0, Math.min(str.length, Number(g.x(4))))
+      const len = Math.max(0, Math.min(str.length - start, Number(g.x(5))))
+      const tpl = String(g.objects.get(g.x(6))?.value ?? '')
+      if (expr instanceof RegExp) {
+        const flags = expr.flags.includes('g') ? expr.flags : expr.flags + 'g'
+        const re = new RegExp(expr.source, flags)
+        const replaced = str.slice(start, start + len).replace(re, tpl)
+        g.ret(g.object('NSString', str.slice(0, start) + replaced + str.slice(start + len)))
+      } else {
+        g.ret(g.object('NSString', str))
+      }
+      return true
+    }
+    return false
+  }
+  return false
+}
+
+// --- CharacterSet, String Encoding, Calendar, JSON & Helpers ---
+function isWhitespaceCP(cp) {
+  return cp === 9 || cp === 32 || cp === 160 || cp === 5760 || (cp >= 8192 && cp <= 8202) ||
+    cp === 8239 || cp === 8287 || cp === 12288
+}
+function isNewlineCP(cp) {
+  return cp === 10 || cp === 11 || cp === 12 || cp === 13 || cp === 133 || cp === 8232 || cp === 8233
+}
+const URL_PATH_ALLOWED_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@/]$/
+const URL_QUERY_ALLOWED_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@/?]$/
+const URL_HOST_ALLOWED_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:\[\]]$/
+
+function charSetContainsCP(setVal, cp) {
+  if (setVal == null || setVal === 0) return isWhitespaceCP(cp) || isNewlineCP(cp)
+  if (typeof setVal === 'string') return setVal.includes(String.fromCodePoint(cp))
+  if (typeof setVal === 'object' && setVal.kind) {
+    const ch = String.fromCodePoint(cp)
+    switch (setVal.kind) {
+      case 'whitespaces': return isWhitespaceCP(cp)
+      case 'whitespacesAndNewlines': return isWhitespaceCP(cp) || isNewlineCP(cp)
+      case 'newlines': return isNewlineCP(cp)
+      case 'letters': return /^\p{L}$/u.test(ch)
+      case 'alphanumerics': return /^[\p{L}\p{N}]$/u.test(ch)
+      case 'decimalDigits': return /^\p{Nd}$/u.test(ch)
+      case 'urlPathAllowed': return URL_PATH_ALLOWED_RE.test(ch)
+      case 'urlQueryAllowed': return URL_QUERY_ALLOWED_RE.test(ch)
+      case 'urlHostAllowed': return URL_HOST_ALLOWED_RE.test(ch)
+    }
+  }
+  return false
+}
+
+function makeSwiftStringArray(g, items) {
+  const n = items.length
+  const meta = g.frameworkType('Array<SS>')
+  const arr = g.alloc(32 + n * 16)
+  g.put(arr, meta, 3n, BigInt(n), BigInt(n * 2 + 1))
+  for (let i = 0; i < n; i++) {
+    const [lo, hi] = g.pair(items[i])
+    g.put(arr + 32 + i * 16, lo, hi)
+  }
+  return arr
+}
+
+function readEncodingRaw(g, regIdx) {
+  const raw = g.reg(regIdx)
+  if (raw >= 0x100000000n) {
+    try { return Number(g.word(Number(raw))) } catch { return 4 }
+  }
+  return Number(raw)
+}
+
+function decodeStringWithEncoding(bytes, encodingRaw) {
+  if (encodingRaw === 10 || encodingRaw === 2483028224) {
+    return new TextDecoder('utf-16le').decode(bytes)
+  }
+  if (encodingRaw === 2415919360) {
+    return new TextDecoder('utf-16be').decode(bytes)
+  }
+  if (encodingRaw === 5) {
+    return new TextDecoder('iso-8859-1').decode(bytes)
+  }
+  return decoder.decode(bytes)
+}
+
+function encodeStringWithEncoding(str, encodingRaw) {
+  if (encodingRaw === 10 || encodingRaw === 2483028224) {
+    const out = new Uint8Array(str.length * 2)
+    const dv = new DataView(out.buffer)
+    for (let i = 0; i < str.length; i++) dv.setUint16(i * 2, str.charCodeAt(i), true)
+    return out
+  }
+  if (encodingRaw === 2415919360) {
+    const out = new Uint8Array(str.length * 2)
+    const dv = new DataView(out.buffer)
+    for (let i = 0; i < str.length; i++) dv.setUint16(i * 2, str.charCodeAt(i), false)
+    return out
+  }
+  if (encodingRaw === 5) {
+    const out = new Uint8Array(str.length)
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff
+    return out
+  }
+  return encoder.encode(str)
+}
+
+function sortJsonKeys(val) {
+  if (Array.isArray(val)) return val.map(sortJsonKeys)
+  if (val && typeof val === 'object') {
+    const out = {}
+    for (const k of Object.keys(val).sort()) out[k] = sortJsonKeys(val[k])
+    return out
+  }
+  return val
+}
+
+function zonedDateParts(ms, timeZone) {
+  const tz = typeof timeZone === 'string' && timeZone.length ? timeZone : 'UTC'
+  const d = new Date(ms)
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
+  }).formatToParts(d).map(p => [p.type, Number(p.value)]))
+  return {
+    year: parts.year || 2001,
+    month: parts.month || 1,
+    day: parts.day || 1,
+    hour: (parts.hour || 0) % 24,
+    minute: parts.minute || 0,
+    second: parts.second || 0,
+  }
+}
+
+function localPartsToUtcMs(y, m, d, hr, mi, sc, timeZone) {
+  const tz = typeof timeZone === 'string' && timeZone.length ? timeZone : 'UTC'
+  const target = Date.UTC(y, m - 1, d, hr, mi, sc)
+  const adjust = guess => {
+    const p = zonedDateParts(guess, tz)
+    const seen = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+    return guess - (seen - target)
+  }
+  const g1 = adjust(target)
+  return g1 === target ? target : adjust(g1)
+}
+
+function localizedCalendarSymbols(locale, kind) {
+  const loc = typeof locale === 'string' && locale.length ? locale : 'en-US'
+  if (kind === 'month') {
+    const fmt = new Intl.DateTimeFormat(loc, { month: 'long', timeZone: 'UTC' })
+    return Array.from({ length: 12 }, (_, i) => fmt.format(new Date(Date.UTC(2024, i, 15))))
+  }
+  const style = kind === 'short' ? 'short' : kind === 'narrow' ? 'narrow' : 'long'
+  const fmt = new Intl.DateTimeFormat(loc, { weekday: style, timeZone: 'UTC' })
+  // 2024-01-07 is a Sunday
+  return Array.from({ length: 7 }, (_, i) => fmt.format(new Date(Date.UTC(2024, 0, 7 + i))))
+}
+
+function readGuestDouble(g, addr) {
+  const dv = new DataView(new ArrayBuffer(8))
+  dv.setBigUint64(0, g.word(addr), true)
+  return dv.getFloat64(0, true)
+}
+
+function writeGuestDouble(g, addr, val) {
+  const dv = new DataView(new ArrayBuffer(8))
+  dv.setFloat64(0, val, true)
+  g.put(addr, dv.getBigUint64(0, true))
+}
+
+function storeGuestFileBytes(g, urlStr, bytes, options) {
+  if (typeof urlStr !== 'string' || !urlStr.startsWith('file:///') || g.bundleResources.contains(urlStr)) {
+    g.reg(21, g.object('NSError', { domain: 'NSCocoaErrorDomain', code: 513 }))
+    return false
+  }
+  const existing = resolveGuestFile(g, urlStr)
+  if ((options & 2) !== 0 && existing) {
+    g.reg(21, g.object('NSError', { domain: 'NSCocoaErrorDomain', code: 516 }))
+    return false
+  }
+  if (existing && !existing.bundle && existing.key !== urlStr) {
+    g.files.delete(existing.key)
+    g.fileDates.delete(existing.key)
+  }
+  g.files.set(urlStr, bytes.slice())
+  g.fileDates.set(urlStr, Date.now())
+  return true
+}
+
+function readSelfURLString(g, ptrAddr = g.x(20)) {
+  if (!ptrAddr) return ''
+  const objPtr = g.ptr(ptrAddr)
+  const val = g.objects.get(objPtr)?.value
+  return typeof val === 'string' ? val : ''
 }
 
 // --- AVAudioSession ---
@@ -1435,6 +2471,17 @@ function foundationRuntime(g) {
     ['_$sSS5index5afterSS5IndexVAD_tF',()=>fastIndexAfter(1)],
     ['_$sSs5index5afterSS5IndexVAD_tF',()=>fastIndexAfter(3)],
     ['_$sSS5countSivg',()=>{g.ret(graphemeTable(g,strCache,g.str(0)).len);return true}],
+    ['_$sSS11utf8CStrings15ContiguousArrayVys4Int8VGvg',()=>{
+      const bytes = encoder.encode(g.str(0))
+      const n = bytes.length + 1
+      const meta = g.frameworkType('Array<Int8>')
+      const arr = g.alloc(32 + n)
+      g.put(arr, meta, 3n, BigInt(n), BigInt(n * 2))
+      if (bytes.length) g.write(arr + 32, bytes)
+      g.put8(arr + 32 + bytes.length, 0)
+      g.ret(arr)
+      return true
+    }],
     ['_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ',()=>{
       const val=g.objects.get(g.x(0))?.value
       g.ret(...g.pair(val||''))
@@ -1482,6 +2529,602 @@ function foundationRuntime(g) {
     ['__os_log_impl',()=>osLogImpl(g)],
     ['_NSLog',()=>nsLogImpl(g)],
     ['_NSLogv',()=>nsLogImpl(g)],
+    // --- Foundation.URL full API ---
+    ['_$s10Foundation3URLV22appendingPathComponent_11isDirectoryACSS_SbtF',()=>{
+      const next = appendURLPathComponent(readSelfURLString(g), g.str(0), Boolean(g.x(2) & 1))
+      g.put(g.x(8), g.object('NSURL', next))
+      return true
+    }],
+    ['_$s10Foundation3URLV22appendingPathComponentyACSSF',()=>{
+      const next = appendURLPathComponent(readSelfURLString(g), g.str(0), undefined)
+      g.put(g.x(8), g.object('NSURL', next))
+      return true
+    }],
+    ['_$s10Foundation3URLV19appendPathComponentyySSF',()=>{
+      const next = appendURLPathComponent(readSelfURLString(g), g.str(0), undefined)
+      g.put(g.x(20), g.object('NSURL', next))
+      return true
+    }],
+    ['_$s10Foundation3URLV19appendPathComponent_11isDirectoryySS_SbtF',()=>{
+      const next = appendURLPathComponent(readSelfURLString(g), g.str(0), Boolean(g.x(2) & 1))
+      g.put(g.x(20), g.object('NSURL', next))
+      return true
+    }],
+    ['_$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC',()=>{
+      g.put(g.x(8), g.object('NSURL', urlFromFilePath(g.str(0), Boolean(g.x(2) & 1))))
+      return true
+    }],
+    ['_$s10Foundation3URLV15fileURLWithPathACSSh_tcfC',()=>{
+      g.put(g.x(8), g.object('NSURL', urlFromFilePath(g.str(0), undefined)))
+      return true
+    }],
+    ['_$s10Foundation3URLV17lastPathComponentSSvg',()=>{
+      g.retPair(urlLastPathComponent(readSelfURLString(g)))
+      return true
+    }],
+    ['_$s10Foundation3URLV13pathExtensionSSvg',()=>{
+      g.retPair(urlPathExtension(readSelfURLString(g)))
+      return true
+    }],
+    ['_$s10Foundation3URLV21deletingPathExtensionACyF',()=>{
+      g.put(g.x(8), g.object('NSURL', deleteURLPathExtension(readSelfURLString(g))))
+      return true
+    }],
+    ['_$s10Foundation3URLV25deletingLastPathComponentACyF',()=>{
+      g.put(g.x(8), g.object('NSURL', deleteURLLastPathComponent(readSelfURLString(g))))
+      return true
+    }],
+    ['_$s10Foundation3URLV22deletingLastPathComponentACyF',()=>{
+      g.put(g.x(8), g.object('NSURL', deleteURLLastPathComponent(readSelfURLString(g))))
+      return true
+    }],
+    ['_$s10Foundation3URLV016standardizedFileB0ACvg',()=>{
+      g.put(g.x(8), g.object('NSURL', standardizeFileURL(readSelfURLString(g))))
+      return true
+    }],
+    ['_$s10Foundation3URLV36startAccessingSecurityScopedResourceSbyF',()=>{
+      g.ret(1)
+      return true
+    }],
+    ['_$s10Foundation3URLV35stopAccessingSecurityScopedResourceyyF',()=>true],
+    ['_$s10Foundation3URLV4hostSSSgvg',()=>{
+      const h = urlHostString(readSelfURLString(g), false)
+      g.retPair(h)
+      return true
+    }],
+    ['_$s10Foundation3URLV4host14percentEncodedSSSgSb_tF',()=>{
+      const h = urlHostString(readSelfURLString(g), Boolean(g.x(0) & 1))
+      g.retPair(h)
+      return true
+    }],
+    ['_$s10Foundation3URLV4pathSSvg',()=>{
+      g.retPair(urlPathString(readSelfURLString(g), false))
+      return true
+    }],
+    ['_$s10Foundation3URLV4path14percentEncodedSSSb_tF',()=>{
+      g.retPair(urlPathString(readSelfURLString(g), Boolean(g.x(0) & 1)))
+      return true
+    }],
+    ['_$s10Foundation3URLV6schemeSSSgvg',()=>{
+      g.retPair(urlSchemeString(readSelfURLString(g)))
+      return true
+    }],
+    ['_$s10Foundation3URLV2eeoiySbAC_ACtFZ',()=>{
+      const a = readSelfURLString(g, g.x(0))
+      const b = readSelfURLString(g, g.x(1))
+      g.ret(urlsEqual(a, b) ? 1 : 0)
+      return true
+    }],
+    ['_$s10Foundation3URLV9appending4path13directoryHintACx_AC09DirectoryF0OtSyRzlF',()=>{
+      const comp = g.strAt(g.x(0))
+      const hint = g.x(1)
+      const isDir = hint === 1 ? true : (hint === 2 ? false : undefined)
+      const next = appendURLPathComponent(readSelfURLString(g), comp, isDir)
+      g.put(g.x(8), g.object('NSURL', next))
+      return true
+    }],
+    ['_$s10Foundation3URLV14resourceValues7forKeysAA011URLResourceD0VShySo16NSURLResourceKeyaG_tKF',()=>{
+      const urlStr = readSelfURLString(g)
+      const found = resolveGuestFile(g, urlStr)
+      if (!found) {
+        g.reg(21, g.object('NSError', { domain: 'NSCocoaErrorDomain', code: 260 }))
+      } else {
+        const size = found.value instanceof Uint8Array ? found.value.byteLength : undefined
+        const date = g.fileDates.get(found.key)
+        g.put(g.x(8), g.object('URLResourceValues', { size, date }))
+      }
+      return true
+    }],
+    // --- Foundation.Data & String File I/O & Bridging ---
+    ['_$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC',()=>{
+      const urlStr = readSelfURLString(g, g.x(0))
+      const found = resolveGuestFile(g, urlStr)
+      if (!found || found.isDir || !(found.value instanceof Uint8Array)) {
+        g.reg(21, g.object('NSError', { domain: 'NSCocoaErrorDomain', code: 260 }))
+        g.ret(0n, 0n)
+      } else {
+        g.ret(...g.dataPair(found.value))
+      }
+      return true
+    }],
+    ['_$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF',()=>{
+      const urlStr = readSelfURLString(g, g.x(0))
+      const options = g.x(1)
+      const bytes = g.data(g.reg(2), g.reg(3))
+      storeGuestFileBytes(g, urlStr, bytes, options)
+      return true
+    }],
+    ['_$s10Foundation4DataV10LargeSliceV21ensureUniqueReferenceyyF',()=>true],
+    ['_$s10Foundation4DataV15_RepresentationOys5UInt8VSicig',()=>{
+      const idx = Number(g.reg(0))
+      const lo = g.reg(1), hi = g.reg(2)
+      const origin = (hi >> 62n) === 1n ? Number(lo & 0xffffffffn) : 0
+      const bytes = g.data(lo, hi)
+      const pos = idx - origin
+      g.ret(pos >= 0 && pos < bytes.length ? bytes[pos] : 0)
+      return true
+    }],
+    ['_$s10Foundation4DataV4hash4intoys6HasherVz_tF',()=>{
+      const hasherPtr = g.x(0)
+      const bytes = g.data(g.reg(1), g.reg(2))
+      const seed = g.word(hasherPtr)
+      g.put(hasherPtr, g.hash(seed, Array.from(bytes).join(',')))
+      return true
+    }],
+    ['_$sSS10FoundationE10contentsOf8encodingSSAA3URLVh_SSAAE8EncodingVtKcfC',()=>{
+      const urlStr = readSelfURLString(g, g.x(0))
+      const enc = readEncodingRaw(g, 1)
+      const found = resolveGuestFile(g, urlStr)
+      if (!found || found.isDir || !(found.value instanceof Uint8Array)) {
+        g.reg(21, g.object('NSError', { domain: 'NSCocoaErrorDomain', code: 260 }))
+        g.ret(0n, 0n)
+      } else {
+        g.retPair(decodeStringWithEncoding(found.value, enc))
+      }
+      return true
+    }],
+    ['_$sSy10FoundationE5write2to10atomically8encodingyAA3URLV_SbSSAAE8EncodingVtKF',()=>{
+      const urlStr = readSelfURLString(g, g.x(0))
+      const enc = readEncodingRaw(g, 2)
+      const text = g.stringProtocol(g.x(20), g.x(3))
+      const bytes = encodeStringWithEncoding(text, enc)
+      storeGuestFileBytes(g, urlStr, bytes, 0)
+      return true
+    }],
+    ['_$sSS10FoundationE8EncodingV8rawValueSuvg',()=>{
+      g.ret(g.word(g.x(20)))
+      return true
+    }],
+    ['_$sSS10FoundationE26_forceBridgeFromObjectiveC_6resultySo8NSStringC_SSSgztFZ',()=>{
+      const val = g.objects.get(g.x(0))?.value
+      const [lo, hi] = g.pair(typeof val === 'string' ? val : '')
+      g.put(g.x(1), lo, hi)
+      return true
+    }],
+    ['_$sSS10FoundationE34_conditionallyBridgeFromObjectiveC_6resultSbSo8NSStringC_SSSgztFZ',()=>{
+      const obj = g.objects.get(g.x(0))
+      if (obj && typeof obj.value === 'string') {
+        const [lo, hi] = g.pair(obj.value)
+        g.put(g.x(1), lo, hi)
+        g.ret(1)
+      } else {
+        g.put(g.x(1), 0n, 0n)
+        g.ret(0)
+      }
+      return true
+    }],
+    // --- CharacterSet & StringProtocol Foundation Extensions ---
+    ['_$s10Foundation12CharacterSetV11whitespacesACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'whitespaces' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV22whitespacesAndNewlinesACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'whitespacesAndNewlines' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV8newlinesACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'newlines' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV7lettersACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'letters' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV13alphanumericsACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'alphanumerics' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV13decimalDigitsACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'decimalDigits' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV14urlPathAllowedACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'urlPathAllowed' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV15urlQueryAllowedACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'urlQueryAllowed' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV14urlHostAllowedACvgZ',()=>{
+      g.put(g.x(8), g.object('NSCharacterSet', { kind: 'urlHostAllowed' }))
+      return true
+    }],
+    ['_$s10Foundation12CharacterSetV8containsySbs7UnicodeO6ScalarVF',()=>{
+      const setVal = g.objects.get(g.ptr(g.x(20)))?.value
+      const cp = Number(g.reg(0) & 0xffffffffn)
+      g.ret(charSetContainsCP(setVal, cp) ? 1 : 0)
+      return true
+    }],
+    ['_$sSy10FoundationE18trimmingCharacters2inSSAA12CharacterSetV_tF',()=>{
+      const setVal = g.objects.get(g.ptr(g.x(0)))?.value
+      const s = g.stringProtocol(g.x(20), g.x(1))
+      const cps = Array.from(s)
+      let start = 0, end = cps.length
+      while (start < end && charSetContainsCP(setVal, cps[start].codePointAt(0))) start++
+      while (end > start && charSetContainsCP(setVal, cps[end - 1].codePointAt(0))) end--
+      g.retPair(cps.slice(start, end).join(''))
+      return true
+    }],
+    ['_$sSy10FoundationE10components11separatedBySaySSGAA12CharacterSetV_tF',()=>{
+      const setVal = g.objects.get(g.ptr(g.x(0)))?.value
+      const s = g.stringProtocol(g.x(20), g.x(1))
+      const parts = []
+      let cur = ''
+      for (const ch of s) {
+        if (charSetContainsCP(setVal, ch.codePointAt(0))) {
+          parts.push(cur)
+          cur = ''
+        } else {
+          cur += ch
+        }
+      }
+      parts.push(cur)
+      g.ret(makeSwiftStringArray(g, parts))
+      return true
+    }],
+    ['_$sSy10FoundationE21addingPercentEncoding21withAllowedCharactersSSSgAA12CharacterSetV_tF',()=>{
+      const setVal = g.objects.get(g.ptr(g.x(0)))?.value
+      const s = g.stringProtocol(g.x(20), g.x(1))
+      let out = ''
+      for (const ch of s) {
+        const cp = ch.codePointAt(0)
+        if (charSetContainsCP(setVal, cp)) {
+          out += ch
+        } else {
+          for (const b of encoder.encode(ch)) {
+            out += '%' + b.toString(16).toUpperCase().padStart(2, '0')
+          }
+        }
+      }
+      g.retPair(out)
+      return true
+    }],
+    ['_$sSy10FoundationE14enumerateLines8invokingyySS_Sbztc_tF',()=>{
+      const fn = g.x(0), ctx = g.x(1), meta = g.x(2)
+      const s = g.stringProtocol(g.x(20), meta)
+      if (!s.length) return true
+      const lines = s.split(/\r\n|\r|\n|\u2028|\u2029/)
+      if (lines.length && lines[lines.length - 1] === '' && /(?:\r\n|\r|\n|\u2028|\u2029)$/.test(s)) {
+        lines.pop()
+      }
+      const stopPtr = g.alloc(8)
+      g.put8(stopPtr, 0)
+      for (const line of lines) {
+        const [lo, hi] = g.pair(line)
+        g.call(fn, { 0: lo, 1: hi, 2: stopPtr, 20: ctx, 21: 0 })
+        if (g.byte(stopPtr) !== 0) break
+      }
+      return true
+    }],
+    ['_$sSy10FoundationE19enumerateSubstrings2in7options_yqd___So26NSStringEnumerationOptionsVySSSg_SnySS5IndexVGAJSbztctSXRd__AI5BoundRtd__lF',()=>{
+      // x0=rangePtr, x1=options, x2=closureFn, x3=closureCtx, x4=SelfMeta, x5=RangeMeta, x20=selfPtr
+      const rangePtr = g.x(0), options = g.x(1), fn = g.x(2), ctx = g.x(3), selfMeta = g.x(4)
+      const s = g.stringProtocol(g.x(20), selfMeta)
+      const startByte = Number(g.word(rangePtr) >> 16n)
+      const endByte = Number(g.word(rangePtr + 8) >> 16n)
+      const allBytes = encoder.encode(s)
+      const lo = Math.max(0, Math.min(startByte, allBytes.length))
+      const hi = Math.max(lo, Math.min(endByte, allBytes.length))
+      const slice = decoder.decode(allBytes.subarray(lo, hi))
+      const unit = options & 0xff
+      const reverse = (options & 0x100) !== 0
+      const skipSub = (options & 0x200) !== 0
+      const items = []
+      let bytePos = lo
+      const pushSeg = (seg, fullSeg = seg) => {
+        const segBytes = encoder.encode(seg).length
+        const fullBytes = encoder.encode(fullSeg).length
+        items.push({
+          text: seg,
+          subStart: (BigInt(bytePos) << 16n) | (bytePos === 0 ? 15n : 7n),
+          subEnd: (BigInt(bytePos + segBytes) << 16n) | (bytePos + segBytes === 0 ? 15n : 7n),
+          encStart: (BigInt(bytePos) << 16n) | (bytePos === 0 ? 15n : 7n),
+          encEnd: (BigInt(bytePos + fullBytes) << 16n) | (bytePos + fullBytes === 0 ? 15n : 7n),
+        })
+        bytePos += fullBytes
+      }
+      if (unit === 3) {
+        // byWords
+        const seg = new Intl.Segmenter(g.options.locale || 'en-US', { granularity: 'word' })
+        for (const part of seg.segment(slice)) {
+          const bLen = encoder.encode(part.segment).length
+          if (part.isWordLike) {
+            items.push({
+              text: part.segment,
+              subStart: (BigInt(bytePos) << 16n) | (bytePos === 0 ? 15n : 7n),
+              subEnd: (BigInt(bytePos + bLen) << 16n) | (bytePos + bLen === 0 ? 15n : 7n),
+              encStart: (BigInt(bytePos) << 16n) | (bytePos === 0 ? 15n : 7n),
+              encEnd: (BigInt(bytePos + bLen) << 16n) | (bytePos + bLen === 0 ? 15n : 7n),
+            })
+          }
+          bytePos += bLen
+        }
+      } else if (unit === 4) {
+        // bySentences
+        const seg = new Intl.Segmenter(g.options.locale || 'en-US', { granularity: 'sentence' })
+        for (const part of seg.segment(slice)) pushSeg(part.segment)
+      } else if (unit === 2) {
+        // byComposedCharacterSequences
+        const seg = new Intl.Segmenter(g.options.locale || 'en-US', { granularity: 'grapheme' })
+        for (const part of seg.segment(slice)) pushSeg(part.segment)
+      } else {
+        // byLines (0) or byParagraphs (1)
+        const re = /([^\r\n\u2028\u2029]*)(\r\n|\r|\n|\u2028|\u2029)?/g
+        let m
+        while ((m = re.exec(slice)) !== null) {
+          if (m[0].length === 0) break
+          pushSeg(m[1], m[0])
+        }
+      }
+      if (reverse) items.reverse()
+      const stopPtr = g.alloc(8)
+      g.put8(stopPtr, 0)
+      for (const item of items) {
+        const [slo, shi] = skipSub ? [0n, 0n] : g.pair(item.text)
+        g.call(fn, {
+          0: slo, 1: shi,
+          2: item.subStart, 3: item.subEnd,
+          4: item.encStart, 5: item.encEnd,
+          6: stopPtr,
+          20: ctx, 21: 0,
+        })
+        if (g.byte(stopPtr) !== 0) break
+      }
+      return true
+    }],
+    // --- LocalizedStringResource & LocalizationValue.StringInterpolation ---
+    ['_$s10Foundation23LocalizedStringResourceV13stringLiteralACSS_tcfC',()=>{
+      g.put(g.x(8), g.object('LocalizedStringResource', g.str(0)))
+      return true
+    }],
+    ['_$s10Foundation23LocalizedStringResourceV19stringInterpolationACSSAAE17LocalizationValueV0cF0V_tcfC',()=>{
+      const ptr = g.x(0)
+      const val = g.objects.get(ptr)?.value ?? g.objects.get(g.ptr(ptr))?.value ?? ''
+      g.put(g.x(8), g.object('LocalizedStringResource', typeof val === 'string' ? val : ''))
+      return true
+    }],
+    ['_$sSS10FoundationE17LocalizationValueV19StringInterpolationV15literalCapacity18interpolationCountAESi_SitcfC',()=>{
+      const obj = g.object('LocalizationStringInterpolation', '')
+      if (g.x(8)) g.put(g.x(8), obj)
+      g.ret(obj)
+      return true
+    }],
+    ['_$sSS10FoundationE17LocalizationValueV19StringInterpolationV13appendLiteralyySSF',()=>{
+      const p = g.x(20)
+      const curObj = g.ptr(p)
+      const rec = g.objects.get(curObj)
+      const next = (typeof rec?.value === 'string' ? rec.value : '') + g.str(0)
+      if (rec) rec.value = next
+      else g.put(p, g.object('LocalizationStringInterpolation', next))
+      return true
+    }],
+    ['_$sSS10FoundationE17LocalizationValueV19StringInterpolationV06appendE0yySSF',()=>{
+      const p = g.x(20)
+      const curObj = g.ptr(p)
+      const rec = g.objects.get(curObj)
+      const next = (typeof rec?.value === 'string' ? rec.value : '') + g.str(0)
+      if (rec) rec.value = next
+      else g.put(p, g.object('LocalizationStringInterpolation', next))
+      return true
+    }],
+    // --- JSONEncoder OutputFormatting ---
+    ['_$s10Foundation11JSONEncoderC16OutputFormattingV10sortedKeysAEvgZ',()=>{
+      if (g.x(8)) g.put(g.x(8), 2n)
+      g.ret(2n)
+      return true
+    }],
+    ['_$s10Foundation11JSONEncoderC16OutputFormattingV13prettyPrintedAEvgZ',()=>{
+      if (g.x(8)) g.put(g.x(8), 1n)
+      g.ret(1n)
+      return true
+    }],
+    ['_$s10Foundation11JSONEncoderC16OutputFormattingV22withoutEscapingSlashesAEvgZ',()=>{
+      if (g.x(8)) g.put(g.x(8), 8n)
+      g.ret(8n)
+      return true
+    }],
+    ['_$s10Foundation11JSONEncoderC16outputFormattingAC06OutputD0VvsTj',()=>{
+      const encPtr = g.x(20)
+      let rec = g.objects.get(encPtr)
+      if (!rec) { rec = { name: 'JSONEncoder', value: {} }; g.objects.set(encPtr, rec) }
+      rec.formatting = Number(g.reg(0))
+      return true
+    }],
+    ['_$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj',()=>{
+      const encRec = g.objects.get(g.x(20))
+      const flags = encRec?.formatting || 0
+      let value = g.encodable(g.x(0), g.x(1), g.x(2))
+      if (flags & 2) value = sortJsonKeys(value)
+      const json = JSON.stringify(value, null, (flags & 1) ? 2 : undefined)
+      g.ret(...g.dataPair(encoder.encode(json)))
+      return true
+    }],
+    // --- UUID ---
+    ['_$s10Foundation4UUIDV10uuidStringACSgSSh_tcfC',()=>{
+      const s = g.str(0)
+      const out = g.x(8)
+      const m = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(s)
+      if (!m) {
+        g.put(out, 0n, 0n)
+        g.put8(out + 16, 1)
+      } else {
+        const hexStr = s.replace(/-/g, '')
+        const bytes = new Uint8Array(16)
+        for (let i = 0; i < 16; i++) bytes[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16)
+        g.write(out, bytes)
+        g.put8(out + 16, 0)
+      }
+      return true
+    }],
+    ['_$s10Foundation4UUIDV4uuidACs5UInt8V_A15Ft_tcfC',()=>{
+      const out = g.x(8)
+      const bytes = new Uint8Array(16)
+      for (let i = 0; i < 8; i++) bytes[i] = Number(g.reg(i) & 0xffn)
+      const sp = g.x('SP')
+      for (let i = 0; i < 8; i++) bytes[8 + i] = g.byte(sp + i)
+      g.write(out, bytes)
+      return true
+    }],
+    // --- Calendar missing symbols ---
+    ['_$s10Foundation8CalendarV12firstWeekdaySivg',()=>{
+      const loc = (g.options.locale || 'en-US').toLowerCase()
+      const mondayFirst = /^(de|fr|es|it|nl|pl|ru|sv|no|da|fi|pt-pt|en-gb|en-au)/.test(loc)
+      g.ret(mondayFirst ? 2 : 1)
+      return true
+    }],
+    ['_$s10Foundation8CalendarV12monthSymbolsSaySSGvg',()=>{
+      g.ret(makeSwiftStringArray(g, localizedCalendarSymbols(g.options.locale, 'month')))
+      return true
+    }],
+    ['_$s10Foundation8CalendarV14weekdaySymbolsSaySSGvg',()=>{
+      g.ret(makeSwiftStringArray(g, localizedCalendarSymbols(g.options.locale, 'long')))
+      return true
+    }],
+    ['_$s10Foundation8CalendarV19shortWeekdaySymbolsSaySSGvg',()=>{
+      g.ret(makeSwiftStringArray(g, localizedCalendarSymbols(g.options.locale, 'short')))
+      return true
+    }],
+    ['_$s10Foundation8CalendarV23veryShortWeekdaySymbolsSaySSGvg',()=>{
+      g.ret(makeSwiftStringArray(g, localizedCalendarSymbols(g.options.locale, 'narrow')))
+      return true
+    }],
+    ['_$s10Foundation8CalendarV24standaloneWeekdaySymbolsSaySSGvg',()=>{
+      g.ret(makeSwiftStringArray(g, localizedCalendarSymbols(g.options.locale, 'long')))
+      return true
+    }],
+    ['_$s10Foundation8CalendarV6isDate_7equalTo13toGranularitySbAA0D0V_AhC9ComponentOtF',()=>{
+      const cal = g.objects.get(g.ptr(g.x(20)))?.value
+      const tz = cal?.timeZone || g.options.timeZone || 'UTC'
+      const ms1 = (readGuestDouble(g, g.x(0)) + APPLE_EPOCH_SEC) * 1000
+      const ms2 = (readGuestDouble(g, g.x(1)) + APPLE_EPOCH_SEC) * 1000
+      const comp = g.byte(g.x(2))
+      const p1 = zonedDateParts(ms1, tz), p2 = zonedDateParts(ms2, tz)
+      let eq = p1.year === p2.year
+      if (eq && comp >= 2) eq = p1.month === p2.month
+      if (eq && comp >= 3) eq = p1.day === p2.day
+      if (eq && comp >= 4 && comp <= 6) eq = p1.hour === p2.hour
+      if (eq && comp >= 5 && comp <= 6) eq = p1.minute === p2.minute
+      if (eq && comp === 6) eq = p1.second === p2.second
+      g.ret(eq ? 1 : 0)
+      return true
+    }],
+    ['_$s10Foundation8CalendarV4date13bySettingHour6minute6second2of14matchingPolicy012repeatedTimeK09directionAA4DateVSgSi_S2iAmC08MatchingK0OAC08RepeatedmK0OAC15SearchDirectionOtF',()=>{
+      const cal = g.objects.get(g.ptr(g.x(20)))?.value
+      const tz = cal?.timeZone || g.options.timeZone || 'UTC'
+      const hr = Number(BigInt.asIntN(64, g.reg(0)))
+      const mi = Number(BigInt.asIntN(64, g.reg(1)))
+      const sc = Number(BigInt.asIntN(64, g.reg(2)))
+      const ms = (readGuestDouble(g, g.x(3)) + APPLE_EPOCH_SEC) * 1000
+      const p = zonedDateParts(ms, tz)
+      const targetMs = localPartsToUtcMs(p.year, p.month, p.day, hr, mi, sc, tz)
+      writeGuestDouble(g, g.x(8), targetMs / 1000 - APPLE_EPOCH_SEC)
+      g.put8(g.x(8) + 8, 0)
+      return true
+    }],
+    ['_$s10Foundation32FormatStyleCapitalizationContextV7unknownACvgZ',()=>{
+      if (g.x(8)) g.put(g.x(8), 0n)
+      g.ret(0n)
+      return true
+    }],
+    // --- CocoaError, LocalizedError, NSNotFound, NSRange, IndexSet, NSUndoManager, CGRect, Dispatch ---
+    ['_$s10Foundation10CocoaErrorV03_nsC0So7NSErrorCvg',()=>{
+      g.ret(g.ptr(g.x(20)))
+      return true
+    }],
+    ['_$s10Foundation10CocoaErrorV4CodeV16coderReadCorruptAEvgZ',()=>{
+      g.put(g.x(8), 4864n); return true
+    }],
+    ['_$s10Foundation10CocoaErrorV4CodeV16fileWriteUnknownAEvgZ',()=>{
+      g.put(g.x(8), 512n); return true
+    }],
+    ['_$s10Foundation10CocoaErrorV4CodeV18featureUnsupportedAEvgZ',()=>{
+      g.put(g.x(8), 3328n); return true
+    }],
+    ['_$s10Foundation10CocoaErrorV4CodeV19fileReadCorruptFileAEvgZ',()=>{
+      g.put(g.x(8), 259n); return true
+    }],
+    ['_$s10Foundation21_BridgedStoredNSErrorPAAE_8userInfox4CodeQz_SDySSypGtcfC',()=>{
+      const code = Number(BigInt.asIntN(64, g.word(g.x(0))))
+      g.put(g.x(8), g.object('NSError', { domain: 'NSCocoaErrorDomain', code }))
+      return true
+    }],
+    ['_$s10Foundation14LocalizedErrorPAAE10helpAnchorSSSgvg',()=>{ g.ret(0n, 0n); return true }],
+    ['_$s10Foundation14LocalizedErrorPAAE13failureReasonSSSgvg',()=>{ g.ret(0n, 0n); return true }],
+    ['_$s10Foundation14LocalizedErrorPAAE18recoverySuggestionSSSgvg',()=>{ g.ret(0n, 0n); return true }],
+    ['_$s10Foundation10NSNotFoundSivg',()=>{ g.ret(0x7fffffffffffffffn); return true }],
+    ['_NSIntersectionRange',()=>{
+      const loc1 = g.reg(0), len1 = g.reg(1), loc2 = g.reg(2), len2 = g.reg(3)
+      const end1 = loc1 + len1, end2 = loc2 + len2
+      const start = loc1 > loc2 ? loc1 : loc2
+      const end = end1 < end2 ? end1 : end2
+      if (end <= start) g.ret(0n, 0n)
+      else g.ret(start, end - start)
+      return true
+    }],
+    ['_NSUnionRange',()=>{
+      const loc1 = g.reg(0), len1 = g.reg(1), loc2 = g.reg(2), len2 = g.reg(3)
+      if (len1 === 0n) { g.ret(loc2, len2); return true }
+      if (len2 === 0n) { g.ret(loc1, len1); return true }
+      const start = loc1 < loc2 ? loc1 : loc2
+      const end1 = loc1 + len1, end2 = loc2 + len2
+      const end = end1 > end2 ? end1 : end2
+      g.ret(start, end - start)
+      return true
+    }],
+    ['_$s10Foundation8IndexSetV12makeIterators08IndexingE0VyACGyF',()=>{
+      const out = g.x(8)
+      const selfPtr = g.x(20)
+      g.put(out, g.word(selfPtr), 0n)
+      return true
+    }],
+    ['_$sSo13NSUndoManagerC10FoundationE12registerUndo10withTarget7handleryx_yxctRlzClF',()=>{
+      const umObj = g.x(20)
+      const target = g.x(0), fn = g.x(1), ctx = g.x(2)
+      const rec = g.objects.get(umObj)
+      if (rec) {
+        if (!rec.value || typeof rec.value !== 'object') {
+          rec.value = { undoStack: [], redoStack: [], levelsOfUndo: 0, undoing: false, redoing: false, actionName: '' }
+        }
+        const stack = rec.value.undoing ? rec.value.redoStack : rec.value.undoStack
+        stack.push({ target, fn, ctx })
+        if (!rec.value.undoing && !rec.value.redoing) rec.value.redoStack.length = 0
+      }
+      return true
+    }],
+    ['_$sSo6CGRectV10FoundationE19_bridgeToObjectiveCSo7NSValueCyF',()=>{
+      const x = g.double(0), y = g.double(1), width = g.double(2), height = g.double(3)
+      g.ret(g.object('NSValue', { x, y, width, height }))
+      return true
+    }],
+    ['_$sSo17OS_dispatch_queueC8DispatchE17concurrentPerform10iterations7executeySi_ySiXEtFZ',()=>{
+      const iterations = Number(BigInt.asIntN(64, g.reg(0)))
+      const fn = g.x(1), ctx = g.x(2)
+      for (let i = 0; i < iterations; i++) {
+        g.call(fn, { 0: BigInt(i), 20: ctx, 21: 0 })
+      }
+      return true
+    }],
   ])
   const bindings=new Map()
   oil.dispatch=name=>{
@@ -1688,6 +3331,8 @@ export class Foundation extends Clipboard {
       }
     }
     if(webSocketMessage(this,obj,name,selector))return
+    if(urlMessage(this,obj,name,selector))return
+    if(foundationObjectMessage(this,obj,name,selector))return
     if(notificationMessage(this,obj,name,selector))return
     if(timerMessage(this,obj,name,selector))return
     if(fileManagerMessage(this,obj,name,selector))return
@@ -1742,6 +3387,7 @@ export class Foundation extends Clipboard {
     closeWebSockets(this)
     cleanupAudio(this)
     cleanupNetwork(this)
+    cleanupSqlite(this)
     if(this._timers) {
       for(const timer of [...this._timers])invalidateTimer(this,timer)
       this._timers.clear()
@@ -1785,7 +3431,8 @@ export class Foundation extends Clipboard {
     if(animationImport(this,name)||spriteKitImport(this,name)||audioImport(this,name)||
       locationImport(this,name)||storeKitImport(this,name)||webViewImport(this,name)||
       combineImport(this,name)||swiftDataImport(this,name)||uttypeImport(this,name)||
-      photosUIImport(this,name)||cryptoKitImport(this,name)||networkImport(this,name))return
+      photosUIImport(this,name)||cryptoKitImport(this,name)||networkImport(this,name)||
+      sqlite3Import(this,name))return
     return super.dispatch(name)
   }
 }
