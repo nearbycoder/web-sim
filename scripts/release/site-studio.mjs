@@ -8,6 +8,7 @@ import { unzipSync } from 'fflate'
 import { unpackIPA } from '../../runtime/ios/package.mjs'
 import { unpackAPK } from '../../runtime/android/package.mjs'
 import { publicIssuers } from '../../runtime/android/issuers.mjs'
+import { parseSteps } from '../../studio/pages/steps.mjs'
 import { workers } from '../browser-options.mjs'
 import { staticHost } from './site-guest.mjs'
 
@@ -21,8 +22,8 @@ const catalog=[
   ['focus','FocusDial.apk','example.dial','Timer','lime','tap "Reset"\ntap "Start"\nexpect "Pause"\ntap "Reset"'],
   ['ios-tally','Tally.ipa','local.websim.tally','Plus','violet',counter],
   ['android-tally','Tally.apk','example.tally','Plus','blue',counter],
-  ['touch','TouchLab.apk','example.touch','Fingerprint','coral','tap "Tap or hold"\nexpect "Tap or hold"'],
-  ['alerts','LocalAlerts.apk','example.notices','BellRing','gold','expect "alert"'],
+  ['touch','TouchLab.apk','example.touch','Fingerprint','coral','tap "Tap or hold"\nexpect "Tapped"\nswipe .2 .4 .8 .4\nexpect "Released"\nexpect "Right"'],
+  ['alerts','LocalAlerts.apk','example.notices','BellRing','gold','# Allow simulated alerts\nrestart\ntap "Enable alerts"\nexpect "Alert posted"\ntap "Alert posted"\nexpect "Alert updated"\ntap "Alert updated"\nexpect "Alert removed"'],
 ]
 
 // The Pages artifact is an allowlist. It never reads local install directories,
@@ -34,6 +35,7 @@ export async function buildStudio(directory,archive,{icon,version,home}) {
   })
   await Promise.all([mkdir(api,{recursive:true}),mkdir(samples,{recursive:true})])
   const examples=await Promise.all(catalog.map(async ([key,file,bundle,symbol,color,test])=>{
+    parseSteps(test)
     const data=assets[file]
     if(!data)throw new Error('Missing release example '+file)
     const {app}=await (file.endsWith('.ipa')?unpackIPA(data):unpackAPK(data))
@@ -71,5 +73,13 @@ export async function buildStudio(directory,archive,{icon,version,home}) {
     if(!Object.hasOwn(vars,name))throw new Error('Unknown Studio template variable '+name)
     return vars[name]
   })
-  await Promise.all([writeFile(join(directory,'index.html'),index),writeFile(join(directory,'style.css'),css)])
+  // The deploy can retain exactly one generation for visitors with cached
+  // HTML or an open tab that hasn't loaded its second engine yet.
+  const modules=Object.keys(main.metafile.outputs)
+    .map(path=>'studio/ui/'+path.replaceAll('\\','/').split('/').at(-1)).sort()
+  await Promise.all([
+    writeFile(join(directory,'index.html'),index),
+    writeFile(join(directory,'style.css'),css),
+    writeFile(join(directory,'modules.txt'),modules.join('\n')+'\n'),
+  ])
 }

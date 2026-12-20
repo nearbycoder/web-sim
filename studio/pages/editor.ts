@@ -23,7 +23,7 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
     numbers.textContent=lines.map((_,i)=>i+1).join('\n')
     const fragment=document.createDocumentFragment()
     for(const line of lines) {
-      const [,start,end]=line.match(/^(\s*\S*)(.*)$/)!
+      const [,start,end]=line.match(/^(\s*\S*)(.*)$/s)!
       if(start.trim().startsWith('#'))fragment.append(tag('span',line,'comment'))
       else fragment.append(tag('b',start),tag('span',end,end.trim().startsWith('"')?'quoted':'number'))
       fragment.append('\n')
@@ -93,21 +93,33 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
     setTimeout(()=>URL.revokeObjectURL(url),1000)
   }
 
-  async function perform(step:Step, signal:AbortSignal) {
+  async function perform(step:Step, signal:AbortSignal, deadline:number) {
     const session=sim.session!
     const {command,value,numbers}=step
     const {width,height,px,py}=sim.display
     const check=()=>{
       signal.throwIfAborted()
+      if(performance.now()>deadline)throw Error('Test reached the one-minute limit.')
       if(!sim.running || sim.session!==session || sim.paused)throw Error('The app stopped or paused.')
     }
+    // A script must never answer a permission request. Let the visitor
+    // choose, then give the guest its full assertion window to respond.
+    const waitForChoice=async()=>{
+      const prompt=byId<HTMLDialogElement>('confirm')
+      while(prompt.open){check(); await pause(75)}
+    }
     check()
+    await waitForChoice()
     if(command==='tap' && !value) {
       await sim.tap({x:inside(numbers[0],width),y:inside(numbers[1],height)})
     } else if(command==='tap'||command==='expect') {
-      const end=performance.now()+4000
+      let end=performance.now()+4000
       for(;;) {
         check()
+        if(byId<HTMLDialogElement>('confirm').open){
+          await waitForChoice()
+          end=performance.now()+4000
+        }
         const {controls,text}=sim.inspect()
         const query=value.toLowerCase()
         const match=(label:string)=>label.toLowerCase().includes(query)
@@ -140,7 +152,22 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
       while(performance.now()<end) {check();await pause(Math.min(75,end-performance.now()))}
     } else change(command)
     check()
-    if(command!=='wait')await pause(command==='restart'?500:140)
+    if(command!=='wait'&&command!=='expect'){
+      // During a screen transition Compose can expose the outgoing controls
+      // alongside the new ones. Avoid racing Back against that animation.
+      // Never wait indefinitely on a continuously animating guest.
+      const started=performance.now()
+      let lastPaint=started, frames=sim.frameCount
+      const minimum=command==='restart'?500:140
+      do {
+        await pause(50)
+        check()
+        const now=performance.now()
+        if(frames!==sim.frameCount){lastPaint=now;frames=sim.frameCount}
+        if(now-started>=minimum && now-lastPaint>=100)break
+      } while(performance.now()-started<650)
+      await waitForChoice()
+    }
     check()
   }
 
@@ -174,8 +201,7 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
         results.scrollTop=results.scrollHeight
         summary('Running '+(i+1)+' of '+steps.length)
         try{
-          if(performance.now()>deadline)throw Error('Test reached the one-minute limit.')
-          await perform(step,job.signal)
+          await perform(step,job.signal,deadline)
         }catch(e){
           if(job.signal.aborted)return
           summary('Line '+step.line+' · '+message(e),'failed')
@@ -191,7 +217,7 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
       if(job===controller){controller=undefined;sync()}
     }
   }
-  run.onclick=()=>void start()
+  run.onclick=start
   stop.onclick=cancel
   return {
     sync, cancel,

@@ -14,6 +14,8 @@ expect "Tap recorded"
 
 Tests are plain text with one command per line. Use the book button to see the available commands. The editor supports at most 80 steps and 16,384 characters. Save tests as files to reuse them. Studio never executes a test as JavaScript.
 
+The Local alerts example asks you to allow notifications on the simulated device. Choose **Allow** to exercise posting, updating and removing an alert. Studio waits for your choice within the test's one-minute limit. It never requests permission to show notifications on your computer.
+
 The hosted guest runs offline. The browser fetches the site, runtimes and selected examples from GitHub Pages. Sign-in, an app web gateway, external pickers, CLI and MCP require the desktop version. The **Data** panel reads selected settings and file metadata. The browser keeps app state in IndexedDB under a tab profile and build digest. Use **Clear app data** to reset the running build. Use test data on this shared GitHub Pages origin. Browser storage policies may remove saved state.
 
 ## Try the home page playground
@@ -69,10 +71,13 @@ test -f "$out/studio/index.html"
 pages=$(mktemp -d)
 git clone --branch gh-pages --single-branch --depth 1 "$(git remote get-url origin)" "$pages"
 git -C "$pages" --work-tree="$out" add --all --force
+if test -f "$pages/studio/modules.txt"; then
+  git -C "$pages" --literal-pathspecs restore --staged --pathspec-from-file=studio/modules.txt
+fi
 git -C "$pages" diff --cached --stat
 ```
 
-Review the staged paths before pushing. The page should include only its HTML, scripts, styles, fonts, artwork, license notices, the two example apps, their engines and `.nojekyll`. Keep all local app libraries, credentials, desktop ZIPs and private fixtures out of the branch.
+Review the staged paths before pushing. The site includes two playground apps, six Studio examples, their engines, static assets and license notices. Studio lists its current JavaScript modules in `studio/modules.txt`. The restore step keeps one previous set of modules available for cached pages and open tabs that switch engines. Skip that step if you need to withdraw a module immediately. Keep all local app libraries, credentials, desktop ZIPs and private fixtures out of the branch.
 
 ```sh
 git -C "$pages" commit -m "Publish Web Sim site for $tag"

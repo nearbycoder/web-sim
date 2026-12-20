@@ -90,7 +90,9 @@ button('screenshot').onclick=async()=>{
   }catch(e){notice(message(e))}
 }
 
+let opener:HTMLElement|undefined
 function showDrawer(which='') {
+  if(which&&!drawer && document.activeElement instanceof HTMLElement)opener=document.activeElement
   drawer=which
   document.body.dataset.drawer=drawer
   byId('scrim').hidden=!drawer
@@ -98,11 +100,17 @@ function showDrawer(which='') {
   button('apps-toggle').setAttribute('aria-expanded',String(apps))
   button('tools-toggle').setAttribute('aria-expanded',String(tools))
   byId('preview').inert=!!drawer
+  for(const el of nodes<HTMLElement>('header,.mobile'))el.inert=!!drawer
   byId('library').inert=tools
   byId('tools').inert=apps
   for(const el of nodes('[data-drawer]:is(button)'))el.setAttribute('aria-pressed',
     String(el.dataset.drawer===(apps?'apps':tools?'tests':'preview')))
   if(tools)scan(true)
+  if(drawer)button(apps?'close-library':'close-tools').focus({preventScroll:true})
+  else if(opener){
+    opener.focus({preventScroll:true})
+    opener=undefined
+  }
 }
 function expand(enabled:boolean) {
   showDrawer()
@@ -110,7 +118,7 @@ function expand(enabled:boolean) {
   titled(button('expand'),enabled?'Restore panels':'Expand preview')
 }
 button('expand').onclick=()=>expand(!document.body.classList.contains('expanded'))
-byId('scrim').onclick=()=>showDrawer()
+button('close-library').onclick=button('close-tools').onclick=byId('scrim').onclick=()=>showDrawer()
 button('apps-toggle').onclick=()=>{expand(false);showDrawer('apps')}
 button('tools-toggle').onclick=()=>{expand(false);showDrawer('tools')}
 active.onclick=()=>{
@@ -313,7 +321,9 @@ for(const b of nodes<HTMLButtonElement>('[data-tab]'))b.onclick=()=>selectTab(b.
 
 function scan(force:boolean) {
   if(!sim.running||failed||loading||tab==='data'||document.hidden)return
-  if(!force&&(items.matches(':hover')||items.contains(document.activeElement)))return
+  // Don't replace a target while a pointer is down. Hovering an inspector
+  // row must not freeze the list when the guest changes screens.
+  if(!force&&items.querySelector('button:active'))return
   const {px,py}=sim.display
   let inspection
   try{inspection=sim.inspect()}catch{items.replaceChildren(tag('p','Inspection is unavailable for this screen.','hint'));return}
@@ -327,6 +337,7 @@ function scan(force:boolean) {
   const fingerprint=JSON.stringify([list,visible])
   if(!force&&fingerprint===previousScan)return
   previousScan=fingerprint
+  const focused=items.querySelector<HTMLButtonElement>('button:focus-visible')?.title
   sim.highlight()
   const fragment=document.createDocumentFragment()
   function add(label:string,control?:Control){
@@ -348,7 +359,13 @@ function scan(force:boolean) {
         editor.cancel()
         sim.highlight()
         if(small.matches)showDrawer()
-        try{await sim.tap(control);scan(true)}catch(e){notice(message(e))}
+        try{
+          const current=sim.inspect().controls.find(c=>!c.disabled&&c.label===label&&
+            c.x===control.x&&c.y===control.y&&c.width===control.width&&c.height===control.height)
+          if(current)await sim.tap(current)
+          else notice('The screen changed. Choose a control again.')
+          scan(true)
+        }catch(e){notice(message(e))}
       }
     }
     const insert=tag('button',undefined,'square small')
@@ -365,6 +382,10 @@ function scan(force:boolean) {
   for(const label of visible)add(label)
   if(!list.length&&!visible.length)fragment.append(tag('p',query?'No matches on this screen.':'This screen has no readable controls or text yet.','hint'))
   items.replaceChildren(fragment)
+  if(focused){
+    const target=Array.from(items.querySelectorAll('button')).find(el=>el.title===focused)??button('rescan')
+    target.focus({preventScroll:true})
+  }
 }
 filter.oninput=()=>scan(true)
 button('rescan').onclick=()=>scan(true)

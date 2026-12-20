@@ -1278,8 +1278,11 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         const value = type === 'pause'
         paused = value
         if (value) { stopClock(); closeBrowser(); picker.close(); editor.close() }
-        if (!value && !busy() && guest.finished()) restart()
-        else update(()=>guest.suspend(value))
+        // A host can pause synchronously in home() while Back is still
+        // dispatching. A finished guest has no wakeup to drain that queue.
+        if (!held && guest.finished()) {
+          if (!value) restart()
+        } else update(()=>guest.suspend(value))
       }
     },
     key(code,up) {

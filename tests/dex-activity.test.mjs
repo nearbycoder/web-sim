@@ -81,7 +81,7 @@ test('dexActivity draws through Paint and handles native-pixel touches, configur
   const preferences={save(bytes){this.snapshot=bytes.slice()},invalid(){assert.fail('Lost counter state')}}
   const session = dexActivity({
     app, device:byId.get('pixel-7'), display:phone, dark:false, mount:{append:()=>{mounted=true}},
-    frame:()=>frames++, source(){}, ready:()=>ready++, home:()=>home++, log(){}, error:message=>errors.push(message),
+    frame:()=>frames++, source(){}, ready:()=>ready++, home:()=>{home++;session.event('pause')}, log(){}, error:message=>errors.push(message),
   },dex,undefined,preferences)
   await Promise.resolve()
   assert.equal(ready,1)
@@ -136,6 +136,12 @@ test('dexActivity draws through Paint and handles native-pixel touches, configur
   session.restart()
   assert.equal(count(),'0')
   session.key('Back')
+  assert.equal(home,1)
+  // Studio pauses inside the home callback. Resume must open a fresh
+  // activity even though Back finished the previous one during dispatch.
+  session.event('resume')
+  tap()
+  assert.equal(count(),'1')
   assert.equal(home,1)
   assert.ok(frames>=10)
   assert.deepEqual(errors,[])

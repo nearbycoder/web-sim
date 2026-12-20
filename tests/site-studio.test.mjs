@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { createContext, runInContext } from 'node:vm'
+import { buildSync } from 'esbuild'
 import { unzipSync } from 'fflate'
 import { buildPages } from '../scripts/build-site.mjs'
 import { parseSteps, stepFor } from '../studio/pages/steps.mjs'
@@ -32,6 +33,61 @@ test('inspector preserves text literally and uses a precise point for ambiguous 
   assert.equal(lines.length,1)
   assert.equal(lines[0].value,control.label)
   assert.equal(stepFor(control,[control,control],100,200),'tap 0.5 0.25')
+})
+
+// Run the actual editor with a simulated clock. The event loop advances
+// independently from the guest's painted frames and permission response.
+function harness() {
+  const nodes=new Map()
+  const element=()=>({
+    dataset:{},value:'',append(){},replaceChildren(){},setSelectionRange(){},
+    content:{querySelector:()=>({cloneNode(){}})},
+  })
+  function node(id) {
+    if(!nodes.has(id))nodes.set(id,element())
+    return nodes.get(id)
+  }
+  let time=0
+  const {outputFiles}=buildSync({entryPoints:['studio/pages/editor.ts'],bundle:true,format:'iife',globalName:'editor',write:false})
+  const {testEditor}=runInContext(outputFiles[0].text+';editor',createContext({
+    navigator:{platform:'Linux'},AbortController,performance:{now:()=>time},
+    document:{getElementById:node,createElement:element,createDocumentFragment:element},
+    setTimeout(callback,ms){time+=ms;queueMicrotask(callback)},
+  }))
+  const sim={session:{},running:true,display:{width:100,height:200},frameCount:0}
+  return {time:()=>time,sim,dialog:node('confirm'),async run(text,change=()=>{}) {
+    const api=testEditor(sim,change,assert.fail)
+    api.select('sample',text)
+    await node('run').onclick()
+    return node('test-state').textContent
+  }}
+}
+
+test('Studio waits for the visitor to answer a prompt and bounds unanswered requests',async()=>{
+  const h=harness()
+  let requested=false
+  Object.defineProperty(h.dialog,'open',{get:()=>requested&&h.time()<6000})
+  h.sim.inspect=()=>({controls:[{label:'Enable alerts'}],text:h.time()>=6300?['Alert posted']:[]})
+  h.sim.tap=()=>{requested=true}
+  assert.equal(await h.run('tap "Enable alerts"\nexpect "Alert posted"'),'2 steps passed')
+  assert.ok(h.time()>=6300)
+  const stalled=harness()
+  stalled.dialog.open=true
+  assert.match(await stalled.run('restart',assert.fail),/one-minute limit/)
+})
+
+test('Studio lets screen transitions finish while continuously animated apps keep progressing',async()=>{
+  const h=harness()
+  h.sim.inspect=()=>({controls:[{label:'Session'}],text:[]})
+  h.sim.tap=()=>{}
+  Object.defineProperty(h.sim,'frameCount',{get:()=>Math.min(8,Math.floor(h.time()/50))})
+  let back=0
+  assert.equal(await h.run('tap "Session"\nback',()=>{back=h.time()}),'2 steps passed')
+  assert.ok(back>=500&&back<=650)
+  const busy=harness()
+  Object.defineProperty(busy.sim,'frameCount',{get:()=>busy.time()})
+  assert.equal(await busy.run('rotate'),'1 step passed')
+  assert.ok(busy.time()<=650)
 })
 
 // Rehearse the delivered import worker with a real File and a transport
@@ -72,6 +128,10 @@ test('Pages builds a standalone Studio with only the six release apps and a loca
   await buildPages(out,dir)
   const studio=join(out,'studio'), ui=join(studio,'ui')
   const html=await readFile(join(studio,'index.html'),'utf8')
+  const modules=(await readFile(join(studio,'modules.txt'),'utf8')).trim().split('\n')
+  const hashed=(await readdir(ui)).filter(name=>/-[A-Z2-7]{8}\.js$/.test(name)).sort()
+  assert.deepEqual(modules,hashed.map(name=>'studio/ui/'+name))
+  for(const name of ['studio','ios','dex'])assert.ok(hashed.some(module=>module.startsWith(name+'-')))
   assert.match(await readFile(join(out,'index.html'),'utf8'),/href="studio\/"/)
   assert.ok(html.includes('href="'+homepage+'studio/"'))
   assert.doesNotMatch(html,/\{\{|\b(?:src|href)="\/|localhost:|127\.0\.0\.1:/)

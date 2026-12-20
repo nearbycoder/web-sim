@@ -43,6 +43,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
   private preferences?:Awaited<ReturnType<typeof openDexPreferences>>
   private pointer?:number
   private frames=0
+  get frameCount(){return this.frames}
   private captured=0
   private selected?:Control
 
