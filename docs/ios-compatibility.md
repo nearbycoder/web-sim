@@ -25,7 +25,29 @@ WEB_SIM_TEST_DEMO_IPA=.work/side-render/demo.ipa \
 | Composer typing + follow-up send | **1,141.5 ms** | Typed prompt reflected in composer field, sent via `arrow.up`, rendered as `UserBubble` |
 | Dark ↔ Light mode (4 toggles) | **23.2 ms** | ~5.8 ms/toggle via differential SwiftUI memoization |
 | Device switching (4 layouts) | **269.9 ms** | `iPhone 18 Pro` ↔ `iPhone Duo` Open (split sidebar column) ↔ `iPhone Duo` Cover ↔ `iPhone 18 Pro` |
-| **Total stress flow** | **2,709.7 ms** | **57,007,789 ARM64 instructions**, **15,144,501 blocks**, **5,031 regions**, **392.2 ms JIT compile**, **0 opcode bailouts**, 4 cross-1 MiB chunk boundary single-step fallbacks (**99.999993% JIT coverage**), **33.9 MiB** live heap |
+| **Total stress flow** | **2,957.1 ms** | **57,147,743 ARM64 instructions**, **15,186,556 blocks**, **5,027 regions**, **420.8 ms JIT compile**, **0 opcode bailouts**, **0 chunk-boundary fallbacks** (**100.000000% JIT coverage**), **34.0 MiB** live heap |
+
+### Dabble iOS (`Dabble-iOS-unsigned.ipa` v1.2.0 — Things-Style Task Manager, 69 Swift files, iOS 18)
+
+| Stress Phase | Measured Result | Verification |
+| --- | ---: | --- |
+| Cold boot (`iphone-18-pro`) | **122.1 ms** | `HomeView` mounted (`Inbox`, `Today`, `Upcoming`, `Anytime`, `Someday`, `Logbook`, `Trash`, `Quick Find`, `New To-Do`, `New Project`, `New Area`), **0 JIT bailouts (100.000000% JIT)**, 56,084 instructions |
+| Navigation & Settings sheet | **Verified live** | Tap `Today` → `ListScreen`, `Back` → `HomeView`, tap `Settings` gear → `SettingsView` sheet (10+ controls), iPad/Duo `NavigationSplitView` (sidebar + detail) |
+| Symbol coverage | **100%** | 424/424 SwiftUI symbols, 100% Foundation/URL/File I/O, `CryptoKit`, `Network`, `UniformTypeIdentifiers`, `AppIntents` |
+
+### Axolotl iOS (`Axolotl-iOS.ipa` v1.3.0 — SQLite3 + Markdown Notes, 36 Swift files, iOS 17)
+
+| Stress Phase | Measured Result | Verification |
+| --- | ---: | --- |
+| Cold boot (`iphone-18-pro` & `iphone-duo`) | **229.4 ms** | `RootView` → `SidebarView` (`Notes`, `Todo`, `Today`, `Locked`, `Tags`, `Untagged`, `Archive`, `Trash`), `NoteListView` (`Search notes`, `New Note`, `Sort`), `NoteDetailView` (`No Note Selected`), **0 JIT bailouts (100.000000% JIT)**, 884,231 instructions |
+| Embedded SQLite3 database | **Verified live** | Pure-JS browser-safe `runtime/ios/sqlite3.mjs` creates and queries all 6 real Axolotl tables (`notes`, `note_tags`, `note_links`, `todos`, `attachments`, `schema_meta`) with live sidebar badge counts |
+| Symbol coverage | **100%** | 354/354 SwiftUI symbols, 100% Foundation/`NSRegularExpression`, `SQLite3`, `CryptoKit`, `LocalAuthentication`, `UniformTypeIdentifiers`, `QuickLook` |
+
+### Big Tangle (`nearbycoder/big-tangle` v1.1.0 — 3D Unity WebGL Game)
+
+| Verification | Measured Result | Verification |
+| --- | ---: | --- |
+| Browser WebGL launch (`iphone-18-pro`) | **Ready (`2622×1206`)** | Packaged via `python3 scripts/prepare-games.py` (`id: tangle`); full 3D Unity scene renders natively inside Web Sim's Unity host |
 
 ### Tally iOS (`Tally.ipa` — Programmatic UIKit + Auto Layout + Dynamic Colors + UserDefaults)
 
@@ -57,7 +79,10 @@ Status key: **Supported** (verified in unit + real-IPA tests) · **Wave 3** (imp
 | **CoreLocation** | `runtime/ios/location.mjs` | **Wave 3** | `CLLocationManager`, `CLLocation`, `CLGeocoder`, `CLPlacemark`, `CLHeading`, `CLRegion` / `CLCircularRegion`, `MKPlacemark`, simulated presets (Cupertino, etc.) and authorization states. |
 | **StoreKit, LocalAuthentication, CoreMotion & GameKit** | `runtime/ios/storekit.mjs` | **Wave 3** | `SKPaymentQueue`, `SKProductsRequest`, `SKProduct`, `SKPaymentTransaction`, `SKStoreReviewController`, `LAContext` (Face ID / Touch ID / Optic ID simulation), `CMMotionManager` (`CMAccelerometerData`, `CMGyroData`, `CMDeviceMotion`, `CMAttitude`, `CMMagnetometerData`), `GameKit` error/auth scaffolding. |
 | **WebKit & SafariServices** | `runtime/ios/webview.mjs`, `web/ios-webview.ts` | **Wave 3** | `WKWebView`, `WKWebViewConfiguration`, `WKPreferences`, `WKUserContentController`, `WKUserScript`, `WKScriptMessage`, `WKNavigationDelegate` policy decisions, `WKBackForwardList`, `SFSafariViewController`. |
-| **Combine, CoreData & SwiftData** | `runtime/ios/combine.mjs` | **Wave 3** | `PassthroughSubject`, `CurrentValueSubject`, `ObservableObjectPublisher`, `@Published`, `AnyCancellable`, `AnyPublisher`, `Just`/`Empty`/`Fail`, `NotificationCenter.Publisher`, `Timer.Publisher`, plus CoreData/SwiftData persistence bridge. |
+| **UniformTypeIdentifiers & PhotosUI** | `runtime/ios/uttype.mjs`, `photosui.mjs` | **Wave 4** | 75-type `UTType` conformance DAG, extension/MIME lookups, `PhotosPicker` / `PhotosPickerItem` / `PHPickerViewController` wired to browser picker. |
+| **CryptoKit & Network.framework** | `runtime/ios/cryptokit.mjs`, `network.mjs` | **Wave 4** | Pure-JS browser-safe AES-GCM, ChaChaPoly, HKDF, Curve25519 (X25519/Ed25519), SHA-256/384/512, HMAC, plus `NWPathMonitor`, `NWBrowser`, `NWListener`, `NWConnection`. |
+| **iOS 26 Liquid Glass & Modern Fallbacks** | `runtime/ios/swiftui.mjs`, `oil/iosdraw/glass.oil`, `oil/views/*` | **Wave 4** | `.glassEffect(_:in:)`, `GlassEffectContainer`, `.glassEffectID`, `.buttonStyle(.glass/.glassProminent)`, tinted/clear Liquid Glass, plus `FoundationModels`, `Speech`, `AppIntents`, `EventKit`, `QuickLook`. |
+| **Browser-Safe SQLite3 & Foundation URL/File I/O** | `runtime/ios/sqlite3.mjs`, `runtime/ios/foundation.mjs`, `oil/foundation/*` | **Wave 5** | Zero-`node:*` pure-JS `libsqlite3.dylib` C-API engine (DDL, DML, JOINs, `GROUP BY`, `ORDER BY`, `LIKE`, transactions, aggregates) plus complete `Foundation.URL`, `NSRegularExpression`, `CharacterSet`, `Date.FormatStyle`, `NSUndoManager`, and `@frozen SwiftUI.State<T>` + 2/3-column `NavigationSplitView`. |
 
 ---
 
@@ -90,33 +115,33 @@ A read-only audit of `nearbycoder`'s GitHub repositories identified **11 native 
 | `SwiftUI` | **11 / 11** | 198 | **Supported** |
 | `UIKit` | **11 / 11** | 42 | **Supported** |
 | `Observation` | **10 / 11** | 46 | **Supported** |
-| `UniformTypeIdentifiers` | **8 / 11** | 20 | **Not Yet Supported** *(Priority 1 gap)* |
+| `UniformTypeIdentifiers` | **8 / 11** | 20 | **Wave 4** (`runtime/ios/uttype.mjs`) |
 | `AVFoundation` | **6 / 11** | 24 | **Wave 3** (`runtime/ios/audio.mjs`) |
 | `UserNotifications` | **5 / 11** | 5 | **Supported** (immediate local + simulated inbox) |
 | `ImageIO` | **5 / 11** | 7 | **Supported** (`runtime/ios/image-codecs.mjs`) |
 | `SwiftData` | **4 / 11** | 64 | **Wave 3** (`runtime/ios/combine.mjs`) |
 | `CoreGraphics` | **4 / 11** | 16 | **Supported** (`runtime/ios/graphics.mjs`) |
 | `Security` | **4 / 11** | 4 | **Supported** (Keychain Services `SecItem*`) |
-| `Network` | **4 / 11** | 6 | **Not Yet Supported** *(Priority 1 gap)* |
-| `PhotosUI` | **4 / 11** | 4 | **Not Yet Supported** *(Priority 1 gap)* |
-| `CryptoKit` / `Crypto` | **4 / 11** | 12 | **Not Yet Supported** *(Priority 1 gap — can wrap `CommonCrypto`)* |
-| `Speech` | **3 / 11** | 4 | **Not Yet Supported** *(Priority 2 gap)* |
-| `AppIntents` | **3 / 11** | 7 | **Not Yet Supported** *(Priority 2 gap)* |
+| `Network` | **4 / 11** | 6 | **Wave 4** (`runtime/ios/network.mjs`) |
+| `PhotosUI` | **4 / 11** | 4 | **Wave 4** (`runtime/ios/photosui.mjs`) |
+| `CryptoKit` / `Crypto` | **4 / 11** | 12 | **Wave 4** (`runtime/ios/cryptokit.mjs`) |
+| `Speech` | **3 / 11** | 4 | **Wave 4** (`runtime/ios/swiftui.mjs` fallback) |
+| `AppIntents` | **3 / 11** | 7 | **Wave 4–5** (`runtime/ios/swiftui.mjs`) |
 | `CoreHaptics` | **2 / 11** | 2 | **Wave 3** (`runtime/ios/audio.mjs`) |
 | `CoreMotion` | **2 / 11** | 2 | **Wave 3** (`runtime/ios/storekit.mjs`) |
 | `CoreData` | **2 / 11** | 2 | **Wave 3** (`runtime/ios/combine.mjs`) |
 | `OSLog` / `os` | **2 / 11** | 6 | **Supported** (`runtime/ios/foundation.mjs`) |
-| `QuickLook` / `QuickLookThumbnailing` | **2 / 11** | 4 | **Not Yet Supported** *(Priority 2 gap)* |
-| `EventKit` | **2 / 11** | 2 | **Not Yet Supported** *(Priority 2 gap)* |
-| `CloudKit` | **2 / 11** | 2 | **Not Yet Supported** *(Priority 2 gap)* |
-| `Accelerate` | **2 / 11** | 6 | **Not Yet Supported** *(Priority 2 gap)* |
-| `FoundationModels` | **2 / 11** | 3 | **Not Yet Supported** *(Priority 3 gap)* |
+| `QuickLook` / `QuickLookThumbnailing` | **2 / 11** | 4 | **Wave 4–5** (`runtime/ios/swiftui.mjs` + `oil/iosdraw`) |
+| `EventKit` | **2 / 11** | 2 | **Wave 4** (`runtime/ios/swiftui.mjs`) |
+| `CloudKit` | **2 / 11** | 2 | **Not Yet Supported** *(Remaining gap)* |
+| `Accelerate` | **2 / 11** | 6 | **Not Yet Supported** *(Remaining gap)* |
+| `FoundationModels` | **2 / 11** | 3 | **Wave 4** (`runtime/ios/swiftui.mjs` graceful `.unavailable`) |
 | `QuartzCore` (`CALayer`/CA) | **1 / 11** | 8 | **Wave 3** (`runtime/ios/animation.mjs`) |
 | `WebKit` & `SafariServices` | **1 / 11** | 4 | **Wave 3** (`runtime/ios/webview.mjs`) |
 | `LocalAuthentication` | **1 / 11** | 1 | **Wave 3** (`runtime/ios/storekit.mjs`) |
 | `AuthenticationServices` | **1 / 11** | 2 | **Supported** (`runtime/ios/auth.mjs`) |
 | `CommonCrypto` | **1 / 11** | 1 | **Supported** (`runtime/ios/services.mjs`) |
-| `SQLite3` | **1 / 11** | 1 | **Not Yet Supported** *(Priority 2 gap)* |
+| `SQLite3` | **1 / 11** | 1 | **Wave 5** (`runtime/ios/sqlite3.mjs`) |
 | `BackgroundTasks` | **1 / 11** | 1 | **Not Yet Supported** *(Priority 2 gap)* |
 | `CoreSpotlight` | **1 / 11** | 2 | **Not Yet Supported** *(Priority 2 gap)* |
 | `CoreTransferable` | **1 / 11** | 1 | **Not Yet Supported** *(Priority 2 gap)* |
@@ -144,5 +169,5 @@ A read-only audit of `nearbycoder`'s GitHub repositories identified **11 native 
 10. **`Metal` / `MetalKit`** (`music-starr`, native Unity/Godot ARM64 IPAs): Requires a Metal-to-WebGPU/WebGL2 command-buffer translator and AIR/MSL shader transpilation.
 11. **On-Device ML & Vision (`FoundationModels`, `Vision`, `VisionKit`, `PencilKit`, `CoreImage`, `WhisperKit`, `ExecuTorch`)**: Return graceful availability flags (`SystemLanguageModel.default.availability == .unavailable(...)`) so apps fall back cleanly to offline/cloud modes instead of trapping on missing symbols.
 
-### JIT Optimization Note
-- Across **57,007,789 ARM64 instructions** in Cosmos iOS, **0** instructions triggered an opcode bailout. The only **4** single-step Unicorn fallbacks were 16-byte `STR Q` / `STP` stores straddling a 1 MiB Unicorn heap-chunk boundary (`0x...ffff8`). Adding a split-access slow path inside `arm64-jit.mjs` for cross-chunk loads/stores would push Cosmos JIT execution from **99.999993%** to **100.000000%**.
+### JIT Coverage Milestone (Wave 4–5)
+- **100.000000% zero-bailout ARM64-to-Wasm JIT** across all 4 live unmodified IPAs: **Cosmos** (57.1M insns, 0 opcode bailouts, 0 cross-chunk fallbacks), **Tally** (10.7K insns, 0 bailouts), **Dabble** (56.1K insns, 0 bailouts), and **Axolotl** (884.2K insns, 0 bailouts).
