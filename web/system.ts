@@ -4,12 +4,16 @@ import { readShell, runShell, shell, compose, pageNames, type SystemPage } from 
 import { Paint } from './paint'
 import {
   DYNAMIC_TYPE_PRESETS,
+  SIMULATOR_LOCATIONS,
   Services,
   dynamicTypePresetForScale,
+  matchLocationPreset,
   type BiometricKind,
   type BiometricOutcome,
   type Notification,
   type ShakeEvent,
+  type SimulatedLocation,
+  type SimulatorLocationPresetId,
 } from './services'
 import type { App, Device, Display, Session, Touch } from './types'
 
@@ -24,6 +28,7 @@ type Host = {
   receive:(message:Notification)=>void
   importBuild:()=>void
   shake?:(event:ShakeEvent)=>void
+  location?:(loc:SimulatedLocation)=>void
 }
 type View = SystemPage|'permission'
 const milli=(value:number)=>Math.round(value*1000)
@@ -493,6 +498,159 @@ export class BiometricPill {
   }
 }
 
+export type FpsHudTier = 'good'|'warn'|'poor'|'idle'
+
+export function fpsHudTier(fps:number):FpsHudTier {
+  if (!Number.isFinite(fps) || fps <= 0) return 'idle'
+  if (fps >= 50) return 'good'
+  if (fps >= 30) return 'warn'
+  return 'poor'
+}
+
+export function formatFpsHud(fps:number, frameTimeMs:number):string {
+  if (!Number.isFinite(fps) || fps <= 0 || !Number.isFinite(frameTimeMs) || frameTimeMs <= 0) {
+    return '-- FPS · --.- ms'
+  }
+  return `${Math.round(fps)} FPS · ${frameTimeMs.toFixed(1)} ms`
+}
+
+export class FpsHud {
+  readonly root:HTMLElement
+  private readonly dotEl:HTMLElement
+  private readonly readoutEl:HTMLElement
+  private enabled = false
+  private rafId = 0
+  private hasTimestamp = false
+  private lastTimestamp = 0
+  private lastRenderTime = 0
+  private frameDeltas:number[] = []
+  private currentFps = 0
+  private currentFrameMs = 0
+  private onChange?:(enabled:boolean)=>void
+  private onVisibility:()=>void
+
+  constructor(host:HTMLElement, options:{ onChange?:(enabled:boolean)=>void } = {}) {
+    this.onChange = options.onChange
+    this.root = document.createElement('div')
+    this.root.id = 'ios-fps-hud'
+    this.root.className = 'ios-fps-hud'
+    this.root.setAttribute('role', 'status')
+    this.root.setAttribute('aria-live', 'off')
+    this.root.setAttribute('aria-label', 'Performance HUD')
+    this.root.setAttribute('data-tier', 'idle')
+    this.root.setAttribute('data-visible', 'false')
+    this.root.hidden = true
+
+    this.dotEl = document.createElement('span')
+    this.dotEl.className = 'ios-fps-dot'
+    this.dotEl.setAttribute('aria-hidden', 'true')
+    this.readoutEl = document.createElement('span')
+    this.readoutEl.className = 'ios-fps-readout'
+    this.readoutEl.textContent = formatFpsHud(0, 0)
+    this.root.append(this.dotEl, this.readoutEl)
+    host.append(this.root)
+
+    this.onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.stopLoop()
+      } else if (this.enabled) {
+        this.startLoop()
+      }
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener?.('visibilitychange', this.onVisibility)
+    }
+  }
+
+  get visible():boolean { return this.enabled }
+  get active():boolean { return this.rafId !== 0 }
+  get fps():number { return this.currentFps }
+  get frameTimeMs():number { return this.currentFrameMs }
+
+  setEnabled(on:boolean):boolean {
+    const next = !!on
+    this.enabled = next
+    this.root.hidden = !next
+    this.root.setAttribute('data-visible', String(next))
+    if (next) {
+      this.hasTimestamp = false
+      this.lastTimestamp = 0
+      this.lastRenderTime = 0
+      this.frameDeltas = []
+      this.currentFps = 0
+      this.currentFrameMs = 0
+      this.renderReadout(0, 0)
+      if (typeof document === 'undefined' || !document.hidden) {
+        this.startLoop()
+      }
+    } else {
+      this.stopLoop()
+    }
+    this.onChange?.(next)
+    return next
+  }
+
+  toggle():boolean { return this.setEnabled(!this.enabled) }
+  show():boolean { return this.setEnabled(true) }
+  hide():boolean { return this.setEnabled(false) }
+
+  private renderReadout(fps:number, frameMs:number) {
+    this.readoutEl.textContent = formatFpsHud(fps, frameMs)
+    this.root.setAttribute('data-tier', fpsHudTier(fps))
+  }
+
+  private startLoop() {
+    if (this.rafId || !this.enabled) return
+    if (typeof document !== 'undefined' && document.hidden) return
+    if (typeof requestAnimationFrame !== 'function') return
+    this.rafId = requestAnimationFrame(this.tick)
+  }
+
+  private stopLoop() {
+    if (this.rafId) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId)
+      this.rafId = 0
+    }
+    this.hasTimestamp = false
+    this.lastTimestamp = 0
+    this.lastRenderTime = 0
+    this.frameDeltas = []
+  }
+
+  private tick = (now:number) => {
+    this.rafId = 0
+    if (!this.enabled || (typeof document !== 'undefined' && document.hidden)) return
+    if (this.hasTimestamp) {
+      const delta = now - this.lastTimestamp
+      if (delta > 0 && delta < 1000) {
+        this.frameDeltas.push(delta)
+        if (this.frameDeltas.length > 30) this.frameDeltas.shift()
+        let sum = 0
+        for (let i = 0; i < this.frameDeltas.length; i++) sum += this.frameDeltas[i]
+        const avgMs = sum / this.frameDeltas.length
+        const fps = 1000 / avgMs
+        this.currentFrameMs = avgMs
+        this.currentFps = fps
+        if (this.lastRenderTime === 0 || now - this.lastRenderTime >= 150) {
+          this.lastRenderTime = now
+          this.renderReadout(fps, avgMs)
+        }
+      }
+    }
+    this.lastTimestamp = now
+    this.hasTimestamp = true
+    this.startLoop()
+  }
+
+  dispose() {
+    this.setEnabled(false)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener?.('visibilitychange', this.onVisibility)
+    }
+    this.root.remove?.()
+  }
+}
+
 export type SimulatorControlsHost = {
   services:Services
   getDevice:()=>Device
@@ -504,6 +662,11 @@ export type SimulatorControlsHost = {
   isKeyboardVisible:()=>boolean
   onBiometrics:(matched:boolean)=>BiometricOutcome
   onNotice?:(message:string)=>void
+  onLocation?:(location:SimulatedLocation)=>SimulatedLocation|void
+  isMuted?:()=>boolean
+  onToggleAudio?:()=>void
+  isFpsHudVisible?:()=>boolean
+  onToggleFpsHud?:(visible:boolean)=>void
 }
 
 export class SimulatorControls {
@@ -517,8 +680,16 @@ export class SimulatorControls {
   private bioHeading:HTMLElement
   private bioStatus:HTMLElement
   private keyboardBtn:HTMLButtonElement
+  private audioBtn:HTMLButtonElement
+  private fpsHudInput:HTMLInputElement
+  private locPresetSelect:HTMLSelectElement
+  private locLatInput:HTMLInputElement
+  private locLonInput:HTMLInputElement
+  private locStatus:HTMLElement
   private pushTitle:HTMLInputElement
   private pushBody:HTMLInputElement
+  private fallbackMuted = false
+  private fallbackFpsHud = false
 
   constructor(parent:HTMLElement, private host:SimulatorControlsHost) {
     this.root = document.createElement('div')
@@ -537,11 +708,103 @@ export class SimulatorControls {
       this.sync()
     })
     this.keyboardBtn.title = 'Toggle iOS software keyboard (Ctrl+Shift+K)'
-    this.keyboardBtn.classList.add('sim-btn-wide')
-    hwGrid.append(shotBtn, shakeBtn, this.keyboardBtn)
+    this.audioBtn = this.actionButton('Audio: On', 'audio-mute', () => {
+      if (this.host.onToggleAudio) this.host.onToggleAudio()
+      else this.fallbackMuted = !this.fallbackMuted
+      this.sync()
+    })
+    this.audioBtn.id = 'sim-audio-mute'
+    hwGrid.append(shotBtn, shakeBtn, this.keyboardBtn, this.audioBtn)
     hwSection.append(hwGrid)
+    this.fpsHudInput = this.checkboxRow(hwSection, 'Show FPS HUD', 'sim-fps-hud', checked => {
+      if (this.host.onToggleFpsHud) this.host.onToggleFpsHud(checked)
+      else this.fallbackFpsHud = checked
+      this.sync()
+    })
 
-    // 2. Biometrics (Face ID / Touch ID)
+    // 2. Simulated Location
+    const locSection = this.section('Location')
+    const presetLabel = document.createElement('label')
+    presetLabel.textContent = 'Preset'
+    this.locPresetSelect = document.createElement('select')
+    this.locPresetSelect.id = 'sim-location-preset'
+    this.locPresetSelect.setAttribute('aria-label', 'Simulated location preset')
+    for (const preset of Object.values(SIMULATOR_LOCATIONS)) {
+      const opt = document.createElement('option')
+      opt.value = preset.preset
+      opt.textContent = preset.name
+      this.locPresetSelect.append(opt)
+    }
+    const customOpt = document.createElement('option')
+    customOpt.value = 'custom'
+    customOpt.textContent = 'Custom'
+    this.locPresetSelect.append(customOpt)
+    this.locPresetSelect.onchange = () => {
+      const val = this.locPresetSelect.value
+      if (val !== 'custom' && val in SIMULATOR_LOCATIONS) {
+        const preset = SIMULATOR_LOCATIONS[val as SimulatorLocationPresetId]
+        this.locLatInput.value = preset.latitude.toFixed(4)
+        this.locLonInput.value = preset.longitude.toFixed(4)
+        this.applyLocation()
+      } else {
+        this.locLatInput.focus?.()
+      }
+    }
+    presetLabel.append(this.locPresetSelect)
+
+    const coordGrid = document.createElement('div')
+    coordGrid.className = 'sim-coord-grid'
+    const latField = document.createElement('div')
+    latField.className = 'sim-coord-field'
+    const latCaption = document.createElement('span')
+    latCaption.textContent = 'Lat'
+    this.locLatInput = document.createElement('input')
+    this.locLatInput.id = 'sim-location-lat'
+    this.locLatInput.type = 'number'
+    this.locLatInput.step = 'any'
+    this.locLatInput.min = '-90'
+    this.locLatInput.max = '90'
+    this.locLatInput.placeholder = '37.3346'
+    this.locLatInput.setAttribute('aria-label', 'Latitude')
+    latField.append(latCaption, this.locLatInput)
+
+    const lonField = document.createElement('div')
+    lonField.className = 'sim-coord-field'
+    const lonCaption = document.createElement('span')
+    lonCaption.textContent = 'Lon'
+    this.locLonInput = document.createElement('input')
+    this.locLonInput.id = 'sim-location-lon'
+    this.locLonInput.type = 'number'
+    this.locLonInput.step = 'any'
+    this.locLonInput.min = '-180'
+    this.locLonInput.max = '180'
+    this.locLonInput.placeholder = '-122.0090'
+    this.locLonInput.setAttribute('aria-label', 'Longitude')
+    lonField.append(lonCaption, this.locLonInput)
+
+    const onCoordEdit = () => {
+      const lat = Number(this.locLatInput.value)
+      const lon = Number(this.locLonInput.value)
+      const matched = matchLocationPreset(lat, lon)
+      this.locPresetSelect.value = matched ? matched.preset : 'custom'
+    }
+    this.locLatInput.oninput = onCoordEdit
+    this.locLonInput.oninput = onCoordEdit
+    const onCoordKey = (e:KeyboardEvent) => {
+      if (e.key === 'Enter') { e.preventDefault?.(); this.applyLocation() }
+    }
+    this.locLatInput.onkeydown = onCoordKey
+    this.locLonInput.onkeydown = onCoordKey
+    coordGrid.append(latField, lonField)
+
+    const applyLocBtn = this.actionButton('Apply', 'location-apply', () => this.applyLocation(), 'sim-btn-wide sim-btn-primary')
+    applyLocBtn.id = 'sim-location-apply'
+    this.locStatus = document.createElement('p')
+    this.locStatus.className = 'sim-status-hint'
+    this.locStatus.id = 'sim-location-status'
+    locSection.append(presetLabel, coordGrid, applyLocBtn, this.locStatus)
+
+    // 3. Biometrics (Face ID / Touch ID)
     const bioSection = this.section('Biometrics')
     this.bioHeading = (typeof bioSection.querySelector === 'function' ? bioSection.querySelector('h2') : bioSection.firstChild) as HTMLElement
     this.bioEnrolledInput = this.checkboxRow(bioSection, 'Enrolled', 'sim-bio-enrolled', checked => {
@@ -566,7 +829,7 @@ export class SimulatorControls {
     this.bioStatus.id = 'sim-bio-status'
     bioSection.append(bioGrid, this.bioStatus)
 
-    // 3. Accessibility & Appearance
+    // 4. Accessibility & Appearance
     const a11ySection = this.section('Accessibility & Appearance')
     this.darkInput = this.checkboxRow(a11ySection, 'Dark Mode', 'sim-dark', checked => {
       this.host.services.configure({ dark:checked })
@@ -593,7 +856,7 @@ export class SimulatorControls {
     typeLabel.append(this.dynamicSelect)
     a11ySection.append(typeLabel)
 
-    // 4. Quick Push Notification Tester
+    // 5. Quick Push Notification Tester
     const pushSection = this.section('Notifications')
     const pushDetails = document.createElement('details')
     pushDetails.id = 'sim-push-details'
@@ -619,7 +882,7 @@ export class SimulatorControls {
     pushDetails.append(summary, form)
     pushSection.append(pushDetails)
 
-    this.root.append(hwSection, bioSection, a11ySection, pushSection)
+    this.root.append(hwSection, locSection, bioSection, a11ySection, pushSection)
     parent.append(this.root)
     this.sync()
   }
@@ -654,6 +917,34 @@ export class SimulatorControls {
     return input
   }
 
+  applyLocation():SimulatedLocation|null {
+    const rawLat = String(this.locLatInput.value ?? '').trim()
+    const rawLon = String(this.locLonInput.value ?? '').trim()
+    const lat = rawLat === '' ? NaN : Number(rawLat)
+    const lon = rawLon === '' ? NaN : Number(rawLon)
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      this.host.onNotice?.('Enter valid latitude (-90 to 90) and longitude (-180 to 180).')
+      return null
+    }
+    const selectedPreset = this.locPresetSelect.value
+    let loc:SimulatedLocation
+    if (selectedPreset !== 'custom' && selectedPreset in SIMULATOR_LOCATIONS) {
+      const preset = SIMULATOR_LOCATIONS[selectedPreset as SimulatorLocationPresetId]
+      const matchesSelected = Math.abs(lat - preset.latitude) < 5e-4 && Math.abs(lon - preset.longitude) < 5e-4
+      loc = matchesSelected
+        ? { preset: preset.preset, name: preset.name, latitude: lat, longitude: lon }
+        : { preset: 'custom', name: 'Custom', latitude: lat, longitude: lon }
+    } else {
+      loc = { preset: 'custom', name: 'Custom', latitude: lat, longitude: lon }
+    }
+    const applied = this.host.onLocation
+      ? (this.host.onLocation(loc) ?? this.host.services.location)
+      : this.host.services.setLocation(loc)
+    this.host.onNotice?.(`Location set to ${applied.name} (${applied.latitude.toFixed(4)}, ${applied.longitude.toFixed(4)})`)
+    this.sync()
+    return applied
+  }
+
   sendPush() {
     const app = this.host.getApp()
     if (!app) {
@@ -681,6 +972,7 @@ export class SimulatorControls {
   sync() {
     const hw = this.host.services.state.hardware
     const bio = this.host.services.biometrics
+    const loc = this.host.services.location
     const kind = this.host.biometricKind()
     const isTouch = kind === 'touchId'
     this.darkInput.checked = !!hw.dark
@@ -704,6 +996,25 @@ export class SimulatorControls {
     const visible = this.host.isKeyboardVisible()
     this.keyboardBtn.setAttribute('aria-pressed', String(visible))
     this.keyboardBtn.classList?.toggle?.('active', visible)
+
+    const muted = this.host.isMuted ? this.host.isMuted() : this.fallbackMuted
+    this.audioBtn.textContent = muted ? 'Audio: Muted' : 'Audio: On'
+    this.audioBtn.title = muted ? 'Enable audio (M)' : 'Mute audio (M)'
+    this.audioBtn.setAttribute('aria-label', muted ? 'Enable audio' : 'Mute audio')
+    this.audioBtn.setAttribute('aria-pressed', String(muted))
+    this.audioBtn.setAttribute('data-muted', String(muted))
+    this.audioBtn.classList?.toggle?.('active', !muted)
+
+    const fpsVisible = this.host.isFpsHudVisible ? this.host.isFpsHudVisible() : this.fallbackFpsHud
+    this.fpsHudInput.checked = !!fpsVisible
+
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+    if (activeEl !== this.locLatInput && activeEl !== this.locLonInput) {
+      this.locPresetSelect.value = loc.preset in SIMULATOR_LOCATIONS ? loc.preset : 'custom'
+      this.locLatInput.value = loc.latitude.toFixed(4)
+      this.locLonInput.value = loc.longitude.toFixed(4)
+    }
+    this.locStatus.textContent = `${loc.name} · ${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`
   }
 }
 
@@ -743,6 +1054,13 @@ export class Phone {
         session.event('device.shake',JSON.stringify(event))
       }
     }
+    this.services.onLocation=loc=>{
+      this.host.location?.(loc)
+      const {session}=this.host.get()
+      if (this.page==='app' && session?.event) {
+        session.event('location',JSON.stringify(loc))
+      }
+    }
     this.services.receive=(message,alert,token)=>{
       const duration=runShell(shell.receive_message,this,message,alert,token)
       if (!duration) return
@@ -764,6 +1082,11 @@ export class Phone {
     const {app}=this.host.get()
     const targetApp = this.page==='app' && app ? app.id : 'system'
     return this.services.shake(targetApp,source)
+  }
+  setLocation(loc:Partial<SimulatedLocation>|string):SimulatedLocation {
+    const {app}=this.host.get()
+    const targetApp = this.page==='app' && app ? app.id : 'system'
+    return this.services.setLocation(loc,targetApp)
   }
   get notifications():Notification[] {
     return observations.notifications(this.host.get().apps,this.services.state.notifications)

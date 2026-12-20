@@ -15,6 +15,28 @@ export type BiometricOutcome = {
   ok:boolean, enrolled:boolean, kind:BiometricKind, result:BiometricResult, app:string, time:number
 }
 export type ShakeEvent = { app:string, source:'ui'|'shortcut'|'agent', time:number }
+export type SimulatedLocation = { preset:string, latitude:number, longitude:number, name:string }
+export type SimulatorLocationPresetId = 'cupertino'|'san_francisco'|'new_york'|'london'|'tokyo'
+export const SIMULATOR_LOCATIONS:Readonly<Record<SimulatorLocationPresetId, Readonly<SimulatedLocation>>> = Object.freeze({
+  cupertino: Object.freeze({ preset:'cupertino', name:'Apple Park', latitude:37.3346, longitude:-122.0090 }),
+  san_francisco: Object.freeze({ preset:'san_francisco', name:'San Francisco', latitude:37.7749, longitude:-122.4194 }),
+  new_york: Object.freeze({ preset:'new_york', name:'New York', latitude:40.7128, longitude:-74.0060 }),
+  london: Object.freeze({ preset:'london', name:'London', latitude:51.5074, longitude:-0.1278 }),
+  tokyo: Object.freeze({ preset:'tokyo', name:'Tokyo', latitude:35.6762, longitude:139.6503 }),
+})
+function clampCoordinate(value:number, min:number, max:number):number {
+  const clamped = Math.min(max, Math.max(min, value))
+  return Math.round(clamped * 1e7) / 1e7
+}
+export function matchLocationPreset(latitude:number, longitude:number):Readonly<SimulatedLocation>|undefined {
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return undefined
+  for (const preset of Object.values(SIMULATOR_LOCATIONS)) {
+    if (Math.abs(latitude - preset.latitude) < 5e-4 && Math.abs(longitude - preset.longitude) < 5e-4) {
+      return preset
+    }
+  }
+  return undefined
+}
 export const DYNAMIC_TYPE_PRESETS = [
   { id:'small', label:'Small', scale:0.85 },
   { id:'default', label:'Default', scale:1.0 },
@@ -44,7 +66,10 @@ export type Hardware = {
   biometricsEnrolled?:boolean, biometricsKind?:BiometricKind, biometricsResult?:BiometricResult,
 }
 export type Prompt = {app:App, permission:Permission, reply:(granted:boolean)=>void}
-type Saved = {grants:Record<string,Decision>,hardware:Hardware,notifications:Notification[],badges:Record<string,number>}
+type Saved = {
+  grants:Record<string,Decision>,hardware:Hardware,notifications:Notification[],badges:Record<string,number>,
+  location?:SimulatedLocation,
+}
 type Kernel=ReturnType<typeof makeSystem>
 class AppTableFull extends Error {}
 
@@ -107,6 +132,7 @@ export class Services {
   receive:(item:Notification,alert:boolean,token:number)=>void=()=>{}
   onBiometrics?:(outcome:BiometricOutcome)=>void
   onShake?:(event:ShakeEvent)=>void
+  onLocation?:(location:SimulatedLocation)=>void
 
   constructor(private readonly storage:Storage) {
     let saved:Saved|undefined
@@ -120,11 +146,98 @@ export class Services {
       call(this.port.rules.restore,{hardware:saved?.hardware},this.state.hardware)
     }
     this.restoreBiometrics(saved?.hardware)
+    this.restoreLocation(saved?.location)
   }
   private restoreBiometrics(saved?:Partial<Hardware>) {
     this.state.hardware.biometricsEnrolled = typeof saved?.biometricsEnrolled === 'boolean' ? saved.biometricsEnrolled : true
     this.state.hardware.biometricsKind = saved?.biometricsKind === 'touchId' ? 'touchId' : 'faceId'
     this.state.hardware.biometricsResult = 'idle'
+  }
+  private restoreLocation(saved?:Partial<SimulatedLocation>) {
+    if (saved && typeof saved === 'object' && Number.isFinite(saved.latitude) && Number.isFinite(saved.longitude)) {
+      const latitude = clampCoordinate(saved.latitude!, -90, 90)
+      const longitude = clampCoordinate(saved.longitude!, -180, 180)
+      const presetKey = typeof saved.preset === 'string' && saved.preset.trim() ? saved.preset.trim() : undefined
+      const known = presetKey && presetKey in SIMULATOR_LOCATIONS
+        ? SIMULATOR_LOCATIONS[presetKey as SimulatorLocationPresetId]
+        : undefined
+      const matched = known ?? matchLocationPreset(latitude, longitude)
+      const preset = presetKey ?? matched?.preset ?? 'custom'
+      const name = typeof saved.name === 'string' && saved.name.trim()
+        ? saved.name.trim()
+        : (known?.name ?? (preset !== 'custom' && matched ? matched.name : 'Custom'))
+      this.state.location = { preset, latitude, longitude, name }
+      return
+    }
+    this.syncLocationFromHardware()
+  }
+  private syncLocationFromHardware(latOverride?:number, lonOverride?:number) {
+    const latitude = Number.isFinite(latOverride)
+      ? clampCoordinate(latOverride!, -90, 90)
+      : Number.isFinite(this.state.hardware.latitude)
+        ? this.state.hardware.latitude
+        : SIMULATOR_LOCATIONS.cupertino.latitude
+    const longitude = Number.isFinite(lonOverride)
+      ? clampCoordinate(lonOverride!, -180, 180)
+      : Number.isFinite(this.state.hardware.longitude)
+        ? this.state.hardware.longitude
+        : SIMULATOR_LOCATIONS.cupertino.longitude
+    const matched = matchLocationPreset(latitude, longitude)
+    this.state.location = matched
+      ? { preset: matched.preset, name: matched.name, latitude, longitude }
+      : { preset: 'custom', name: 'Custom', latitude, longitude }
+  }
+  get location():SimulatedLocation {
+    if (!this.state.location) this.syncLocationFromHardware()
+    return { ...this.state.location! }
+  }
+  setLocation(input:Partial<SimulatedLocation>|string, app='system'):SimulatedLocation {
+    let resolved:SimulatedLocation
+    if (typeof input === 'string') {
+      const key = input.trim().toLowerCase() as SimulatorLocationPresetId
+      const preset = SIMULATOR_LOCATIONS[key]
+      if (!preset) {
+        const current = this.location
+        resolved = { ...current, preset: 'custom', name: input.trim() || 'Custom' }
+      } else {
+        resolved = { ...preset }
+      }
+    } else {
+      const key = typeof input.preset === 'string' ? input.preset.trim() : ''
+      const known = key && key in SIMULATOR_LOCATIONS
+        ? SIMULATOR_LOCATIONS[key as SimulatorLocationPresetId]
+        : undefined
+      const hasCoords = Number.isFinite(input.latitude) || Number.isFinite(input.longitude)
+      const rawLat = Number.isFinite(input.latitude)
+        ? input.latitude!
+        : (known && !hasCoords ? known.latitude : this.location.latitude)
+      const rawLon = Number.isFinite(input.longitude)
+        ? input.longitude!
+        : (known && !hasCoords ? known.longitude : this.location.longitude)
+      const latitude = clampCoordinate(rawLat, -90, 90)
+      const longitude = clampCoordinate(rawLon, -180, 180)
+      const matched = matchLocationPreset(latitude, longitude)
+      const preset = key
+        ? (known && hasCoords && (!matched || matched.preset !== known.preset) ? 'custom' : key)
+        : (matched?.preset ?? 'custom')
+      const name = typeof input.name === 'string' && input.name.trim()
+        ? input.name.trim()
+        : (preset !== 'custom' && preset in SIMULATOR_LOCATIONS
+          ? SIMULATOR_LOCATIONS[preset as SimulatorLocationPresetId].name
+          : 'Custom')
+      resolved = { preset, latitude, longitude, name }
+    }
+    this.state.location = { ...resolved }
+    call(this.port.rules.configure_device, this.state.hardware, {
+      latitude: resolved.latitude,
+      longitude: resolved.longitude,
+    })
+    this.state.location.latitude = this.state.hardware.latitude
+    this.state.location.longitude = this.state.hardware.longitude
+    const finalLoc:SimulatedLocation = { ...this.state.location }
+    this.log(app, 'device.location', { ...finalLoc })
+    this.onLocation?.({ ...finalLoc })
+    return finalLoc
   }
   get biometrics():BiometricsState {
     return {
@@ -208,7 +321,14 @@ export class Services {
     if (patch.biometricsResult === 'idle' || patch.biometricsResult === 'matched' || patch.biometricsResult === 'failed') {
       this.state.hardware.biometricsResult = patch.biometricsResult
     }
+    if (Number.isFinite(patch.latitude) || Number.isFinite(patch.longitude)) {
+      this.syncLocationFromHardware(patch.latitude, patch.longitude)
+    }
     call(this.port.rules.configure_device,this.state.hardware,patch)
+    if (this.state.location && (Number.isFinite(patch.latitude) || Number.isFinite(patch.longitude))) {
+      this.state.location.latitude = this.state.hardware.latitude
+      this.state.location.longitude = this.state.hardware.longitude
+    }
     return this.state.hardware
   }
   describe(app:string):Omit<Hardware,'latitude'|'longitude'> & {

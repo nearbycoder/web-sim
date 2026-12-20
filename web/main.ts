@@ -8,7 +8,7 @@ import { installFile, packages } from './packages'
 import { shellView, windowView } from './presentation'
 import { catalog } from './catalog'
 import { screenshot, stopRecording, toggleRecord } from './capture'
-import { Phone, SimulatorControls, SoftKeyboard } from './system'
+import { FpsHud, Phone, SimulatorControls, SoftKeyboard } from './system'
 import { pageNames } from './launcher'
 import { TaskList, type Runtime } from './tasks'
 import { Gestures } from './gestures'
@@ -107,7 +107,10 @@ s.phone = new Phone({
   importBuild: () => $('import').click(),
   shake(event) {
     animateBezelShake()
-    window.dispatchEvent(new CustomEvent('websim:shake', { detail: event }))
+    if (typeof CustomEvent === 'function') window.dispatchEvent?.(new CustomEvent('websim:shake', { detail: event }))
+  },
+  location(loc) {
+    if (typeof CustomEvent === 'function') window.dispatchEvent?.(new CustomEvent('websim:location', { detail: loc }))
   },
 }, screen)
 s.tasks = new TaskList($('surface'), s.phone.services, sync, () => s.phone.go('home'), $('status'))
@@ -118,6 +121,9 @@ const softKeyboard = new SoftKeyboard(screen, {
     keyboardButton?.classList.toggle('on', visible)
     simControls?.sync()
   },
+})
+const fpsHud = new FpsHud($('stage'), {
+  onChange() { simControls?.sync() },
 })
 const syncAppearance = () => windowView.appearance(s.phone.services)
 function syncHostUX() {
@@ -182,10 +188,14 @@ referenceButton.onclick = async () => {
   catch { if (s.app === selected) $('load-message').textContent = 'Could not reach the Android emulator.' }
   finally { referenceButton.disabled = false }
 }
+function toggleAudio() {
+  run('shell_mute')
+  syncHostUX()
+}
 $('restart').onclick = restart
 $('rotate').onclick = () => run('shell_rotate')
 $('fold').onclick = () => run('shell_flip')
-$('sound').onclick = () => run('shell_mute')
+$('sound').onclick = toggleAudio
 windowView.controls(key => { keyEvent(key); keyEvent(key, true) }, delta => run('shell_zoom', delta), picker, help)
 const name = () => shellView.read('shell_capture_name', s, Date.now()) as string
 async function captureScreenshot() {
@@ -273,6 +283,11 @@ simControls = new SimulatorControls($('details'), {
   onToggleKeyboard: toggleSoftKeyboard,
   isKeyboardVisible: () => softKeyboard.visible,
   onBiometrics: matched => s.phone.triggerBiometrics(matched),
+  onLocation: loc => s.phone.setLocation(loc),
+  isMuted: () => oil.muted(),
+  onToggleAudio: toggleAudio,
+  isFpsHudVisible: () => fpsHud.visible,
+  onToggleFpsHud: visible => { fpsHud.setEnabled(visible) },
   onNotice: notice,
 })
 syncHostUX()
@@ -306,7 +321,7 @@ const keyboard = (e: KeyboardEvent) => {
 }
 window.addEventListener('keydown', keyboard)
 window.addEventListener('keyup', keyboard)
-window.addEventListener('pagehide', () => { stopRecording(); softKeyboard.dispose(); s.tasks.shutdown() })
+window.addEventListener('pagehide', () => { stopRecording(); softKeyboard.dispose(); fpsHud.dispose(); s.tasks.shutdown() })
 new ResizeObserver(() => { if (s.app) sizeDevice() }).observe(viewport)
 
 async function boot() {

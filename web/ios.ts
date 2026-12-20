@@ -622,6 +622,7 @@ export function ios(launch:Launch):Session {
     key(key,up){keyActions[ui.bridge_key(key,up,!!gesture.menu,scene?.canGoBack)]?.(key)},
     event(type,value) {
       if(type==='biometrics'&&value){try{const parsed=JSON.parse(value);worker.postMessage({type:'biometrics',matched:!!parsed.matched})}catch{}return}
+      if(type==='location'&&value){try{worker.postMessage({type:'location',location:JSON.parse(value)})}catch{}return}
       const next=type==='configuration'&&value?JSON.parse(value):undefined
       const route=ui.session_event(type,!!next,next?.dark!=null,next?.dark)
       if(route==='pause'){gesture.cancel();return}
