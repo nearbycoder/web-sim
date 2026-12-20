@@ -1,0 +1,12 @@
+var n=Object.create;var f=Object.defineProperty;var r=Object.getOwnPropertyDescriptor;var h=Object.getOwnPropertyNames;var y=Object.getPrototypeOf,u=Object.prototype.hasOwnProperty;var k=(a,e,l)=>()=>{if(l)throw l[0];try{return a&&(e=a(a=0)),e}catch(t){throw l=[t],t}};var R=(a,e)=>()=>{try{return e||a((e={exports:{}}).exports,e),e.exports}catch(l){throw e=0,l}},D=(a,e)=>{for(var l in e)f(a,l,{get:e[l],enumerable:!0})},T=(a,e,l,t)=>{if(e&&typeof e=="object"||typeof e=="function")for(let c of h(e))!u.call(a,c)&&c!==l&&f(a,c,{get:()=>e[c],enumerable:!(t=r(e,c))||t.enumerable});return a};var F=(a,e,l)=>(l=a!=null?n(y(a)):{},T(e||!a||!a.__esModule?f(l,"default",{value:a,enumerable:!0}):l,a));var L=Uint8Array.fromBase64||(()=>{for(var a=new Uint8Array(128),e=0;e<64;e++)a[e<26?e+65:e<52?e+71:e<62?e-4:e*4-205]=e;return l=>{for(var t=l.length,c=new Uint8Array((t-(l[t-1]=="=")-(l[t-2]=="="))*3/4|0),d=0,o=0;d<t;){var s=a[l.charCodeAt(d++)],i=a[l.charCodeAt(d++)],b=a[l.charCodeAt(d++)],p=a[l.charCodeAt(d++)];c[o++]=s<<2|i>>4,c[o++]=i<<4|b>>2,c[o++]=b<<6|p}return c}})();var P,g=k(()=>{P=[{key:"daylight",file:"Daylight.ipa",label:"Daylight",sha256:"af7f136d8301c851853bd367394e6bd62165f45a5d1f809cb3167ed1dd065fcd",icon:"CloudSun",color:"sky",test:`tap "Switch to Celsius"
+expect "20\xB0"
+tap "Switch to Fahrenheit"
+expect "68\xB0"`},{key:"focus",file:"FocusDial.apk",label:"Focus Dial",sha256:"f080169d892c9c22311fdb562ea1af6981f1d994e41b11964251b8439e56d0c4",icon:"Timer",color:"lime",test:`tap "Reset"
+tap "Start"
+expect "Pause"
+tap "Reset"`},{key:"ios-tally",file:"Tally.ipa",label:"Tally",sha256:"9e3df0d90fcd2256b422b0f12a91bd440df4fa8f3379f3119588f019f47e40fe",icon:"Plus",color:"violet",test:`tap "Reset"
+tap "Add one"
+expect "Tap recorded"`},{key:"android-tally",file:"Tally.apk",label:"Tally",sha256:"a374d07091cdb048a4e57d2160cf95dade5ae2abdb0bff22ccc2124ea06319b5",icon:"Plus",color:"blue",test:`tap "Reset"
+tap "Add one"
+expect "Tap recorded"`},{key:"touch",file:"TouchLab.apk",label:"Touch Lab",sha256:"814a80fff7b2f151b21a733d73c55457f43b3b597bccd5bdaa475aa54d203e7e",icon:"Fingerprint",color:"coral",test:`tap "Tap or hold"
+expect "Tap or hold"`},{key:"alerts",file:"LocalAlerts.apk",label:"Local alerts",sha256:"de1672131453fa30a390070fe280e094cf29931576df526552915359c25ac9d1",icon:"BellRing",color:"gold",test:'expect "alert"'}]});export{R as a,D as b,F as c,L as d,g as e,P as f};
