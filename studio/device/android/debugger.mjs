@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import makeStudioDeviceAdb from '../../../runtime/wasm/studio-device-adb.mjs'
 import { deviceWork, java } from './adb.mjs'
+
+const deviceAdb = makeStudioDeviceAdb({})
 
 const bridge = fileURLToPath(new URL('./AndroidDebugger.java', import.meta.url))
 
@@ -11,11 +14,12 @@ export function breakpointArgs(breakpoints) {
   const locations = new Map()
   for (const point of breakpoints) {
     const { path, line } = point || {}
-    if (typeof path !== 'string' || path.length > 512 || !/\.(java|kt)$/.test(path) ||
-        path.split('/').some(part => !/^[\w$][\w$.+-]*$/.test(part)) ||
-        !Number.isSafeInteger(line) || line < 1 || line > 2147483647)
+    if (typeof path !== 'string' || typeof line !== 'number')
       throw new Error('A breakpoint needs an Android source path and a positive line number.')
-    locations.set(path + ':' + line, [path, String(line)])
+    const key = deviceAdb.breakpoint_key(path, line)
+    if (!key)
+      throw new Error('A breakpoint needs an Android source path and a positive line number.')
+    locations.set(key, [path, key.slice(path.length + 1)])
   }
   return [...locations.values()].flat()
 }

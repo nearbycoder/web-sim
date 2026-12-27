@@ -15,21 +15,20 @@ import { network as protocol } from '../runtime/http-protocol.mjs'
 import { IOSState, savedFields, workerIssue, workerPolicy } from './ios-state.mjs'
 import { openAppStorage, schedule } from './storage.mjs'
 import { createTransport } from './transport.mjs'
+import makeWebIosCore from '../runtime/wasm/web-ios-core.mjs'
 
 // Each guest gets a worker and an app-scoped store. Guest code can only
 // request platform services through the framework adapters.
 importScripts('/ui/unicorn_aarch64.js')
 const provider=loadUnicorn(MUnicorn),core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
+const iosCore=makeWebIosCore({})
 const clock=()=>performance.now(),network=Symbol('network reply'),wake=Symbol('short delay'),channel=Symbol('guest worker')
 const motion=Symbol('media frame'),timelineTick=Symbol('timeline tick')
-const micros=(value,scale=1000)=>Math.min(Number.MAX_SAFE_INTEGER,Math.max(0,Math.round(value*scale)||0))
+const micros=(value,scale=1000)=>iosCore.micros(Number(value??0),scale)
 const timers=new Map(),pending=[],viewIds=new Map(),prompts=new Map()
 let runtime,settings,bytes,elapsed,start,store,transport,state,lastTree,lastPage,active,waiter,candidate,targetId=0,priorCmd
 let frameTimer,timelineTimer,contact,scenes=new Map(),inputAccessoryID,strokeAck
 let watchdog=null,pendingFrame=null,pendingMessages=0,currentMeta
-const coalescableKinds=new Set(['input','scrollGeometry','slider','rowSwipe','pinch','rotation',
-  'environment','motion','touch','audio','biometrics','location','selection','webViewMessage',
-  'webViewNavigation','webViewEvalResult','webview','shake','openURL'])
 
 // The event is available only while the synchronous guest is executing.
 // Oil sequences the framework calls, including refreshes and resumptions.
@@ -37,7 +36,7 @@ const policy=workerPolicy({
   guest:()=>runtime,shutdown,publish,matchingFields,armDelays,hasAlert:()=>!!runtime.alert,
   startupTime(){
     const now=clock()
-    elapsed=Math.round((now-start)*10)/10
+    elapsed=iosCore.frame_elapsed_ms(now,start)
     policy.start_media(micros(now),micros(runtime._mediaTimeSec,1e6),!!settings.paused)
   },
   replaceEpoch:()=>{settings.epoch=active.epoch},
@@ -130,11 +129,8 @@ function flushPendingFrame() {
   postFrame(frame)
 }
 function framePaceMs() {
-  try { return Number(policy.frame_pace_ms?.())||16 } catch { return 16 }
-}
-function canCoalesce(meta) {
-  if(!meta)return false
-  return meta.internal===1||meta.internal===2||coalescableKinds.has(meta.kind)
+  try { return iosCore.frame_pace_fallback(Number(policy.frame_pace_ms?.())) }
+  catch { return iosCore.frame_pace_ms() }
 }
 function publish(phase,background) {
   const page=runtime.tree.at(-1),canGoBack=!!runtime.canGoBack
@@ -152,7 +148,7 @@ function publish(phase,background) {
   const guestCapacityBytes=runtime.arena?.capacity??0
   const jit=runtime.jitSummary?.()??null
   const diagnostics={...stats,...(jit?{jit,jitStats:jit}:{}),guestBytes,guestCapacityBytes,oil:{...runtime.oil.operations},
-    ms:Math.round((clock()-start)*10)/10,startupMs:elapsed,phase,framePacingMs:framePaceMs(),
+    ms:iosCore.frame_elapsed_ms(clock(),start),startupMs:elapsed,phase,framePacingMs:framePaceMs(),
     views:[...new Set(runtime.tree.map(v=>v.type))],
     windows:runtime.windows.map(windowName),guest:runtime.app?.type,services:runtime.objcCalls.size}
   const webViews=emitWebViewNodes(runtime)
@@ -165,7 +161,7 @@ function publish(phase,background) {
   // Coalesce updates that arrive while other queued invalidations are still
   // being processed. The latest payload wins, while all events in the frame
   // tick are merged into one frame below.
-  if(canCoalesce(currentMeta)&&(pendingMessages>1||pendingFrame)) {
+  if(currentMeta&&iosCore.frame_should_coalesce(currentMeta.internal,currentMeta.kind,pendingMessages,!!pendingFrame)) {
     if(pendingFrame)frame.events=mergeEvents(pendingFrame.events,frame.events)
     pendingFrame=frame
     return
@@ -183,9 +179,9 @@ function cancelTimeline() {
 }
 function armTimelines() {
   if(!runtime||settings?.paused){cancelTimeline();return}
-  const ms=runtime.timelineIntervalMs?.()||0
-  if(!ms){cancelTimeline();return}
-  const bounded=Math.max(100,Math.min(3600000,Math.round(ms)))
+  const ms=Number(runtime.timelineIntervalMs?.()||0)
+  const bounded=iosCore.timeline_interval_ms(ms)
+  if(!bounded){cancelTimeline();return}
   if(timelineTimer?.ms===bounded)return
   cancelTimeline()
   const epoch=policy.launch_id(),entry=timelineTimer={ms:bounded}
@@ -232,12 +228,14 @@ function presentMotion() {
   if(runtime.uiKit&&runtime.dirty)runtime.ui.refresh(true)
 }
 function touch({id,action,x,y,epoch}) {
-  if(epoch!==settings.epoch||!Number.isSafeInteger(id)||id<=0||typeof action!=='string'||action.length>8||
-      !Number.isFinite(x)||!Number.isFinite(y))return false
+  if(!iosCore.touch_message_valid(epoch===settings.epoch,
+      typeof id==='number'?id:Number.NaN,typeof action==='string',
+      typeof action==='string'?action:'',
+      typeof x==='number'?x:Number.NaN,typeof y==='number'?y:Number.NaN))return false
   const source=runtime.uiKit?.sprites?.get(id)
   const b=source?.surface.bounds
   const live=source?.surface.interactive&&!runtime.alert&&!runtime.menu&&!runtime.picker
-  const inside=b&&x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height
+  const inside=b?iosCore.sprite_touch_inside(x,y,b.x,b.y,b.width,b.height):false
   // Keep the original view ID even if it has just been unmounted. Oil
   // can then release this contact without retargeting it to a sibling.
   const phase=policy.touch_phase(action,id,source?.scene??0,live,inside)
@@ -329,21 +327,24 @@ function matchingFields(page,alert) {
   return count
 }
 function edit({id,kind,identifier,submit}) {
-  if(kind&&(typeof kind!=='string'||kind.length>32))return
+  if(kind&&(typeof kind!=='string'||!iosCore.edit_kind_valid(kind)))return
   targetId=id;priorCmd=undefined
   policy.run_edit(!!kind,kind||'',!!identifier,!!runtime.alert?.elements,runtime.tree.length,!!submit)
 }
 function messageMeta(data) {
-  const internal=data?.type===network?1:data?.type===wake?2:data?.type===motion?3:0
-  const kind=internal===3?'motion':!internal&&typeof data?.type==='string'&&data.type.length<=32?data.type:''
-  const fieldKey=kind==='input'&&typeof data.kind==='string'&&data.kind.length<=32
-    ?data.kind+'/'+(typeof data.identifier==='string'?data.identifier.slice(0,64):''):''
-  return {internal,kind,fieldKey,id:Number.isSafeInteger(data?.id)&&data.id>=0?data.id:0,submit:!!data?.submit}
+  const internal=data?.type===network?iosCore.message_internal_network():
+    data?.type===wake?iosCore.message_internal_delay():
+    data?.type===motion?iosCore.message_internal_motion():0
+  const kind=internal===3?'motion':!internal&&typeof data?.type==='string'
+    ?iosCore.message_kind(data.type):''
+  const fieldKey=kind==='input'&&typeof data?.kind==='string'
+    ?iosCore.message_field_key(kind,data.kind,typeof data?.identifier==='string'?data.identifier:'',
+      typeof data?.identifier==='string'):''
+  return {internal,kind,fieldKey,id:iosCore.message_id(typeof data?.id==='number'?data.id:Number.NaN),submit:!!data?.submit}
 }
 async function handle(data,ticket,meta,seq) {
   if(runtime)runtime._mediaTimeSec=policy.sample_media(micros(clock()))/1e6
-  if(watchdog&&!runtime&&data?.type!==timelineTick&&meta.internal===0&&
-      !['stop','start','clear','restart','pause','resume','permission','authentication'].includes(meta.kind)) {
+  if(iosCore.frame_watchdog_should_recover(!!watchdog,!!runtime,data?.type===timelineTick,meta.internal,meta.kind)) {
     watchdog=null
     try { await run(policy.begin_work('recover')) }
     catch(error) {
@@ -384,8 +385,10 @@ async function handle(data,ticket,meta,seq) {
     return
   }
   if(data?.type==='slider') {
-    if(runtime&&data.epoch===settings.epoch&&!runtime.alert&&!runtime.menu&&!runtime.picker&&
-      Number.isSafeInteger(data.id)&&data.id>0&&typeof data.ratio==='number'&&Number.isFinite(data.ratio)) {
+    if(runtime&&!runtime.alert&&!runtime.menu&&!runtime.picker&&
+      iosCore.slider_message_valid(data.epoch===settings.epoch,
+        typeof data.id==='number'?data.id:Number.NaN,
+        typeof data.ratio==='number'?data.ratio:Number.NaN)) {
       start=clock()
       try {
         if(runtime.setSlider(data.id,data.ratio)){publish('action',false);armDelays();if(state)await state.flush()}
@@ -394,7 +397,9 @@ async function handle(data,ticket,meta,seq) {
     return
   }
   if(data?.type==='rowSwipe') {
-    if(runtime&&data.epoch===settings.epoch&&!runtime.alert&&!runtime.menu&&!runtime.picker&&Number.isSafeInteger(data.id)) {
+    if(runtime&&!runtime.alert&&!runtime.menu&&!runtime.picker&&
+      iosCore.row_swipe_message_valid(data.epoch===settings.epoch,
+        typeof data.id==='number'?data.id:Number.NaN)) {
       start=clock()
       try {
         if(runtime.revealUIKitSwipeActions?.(data.id,!!data.revealed)){publish('action',false);armDelays()}
@@ -403,7 +408,8 @@ async function handle(data,ticket,meta,seq) {
     return
   }
   if(data?.type==='pinch'||data?.type==='rotation') {
-    if(runtime&&(data.epoch===undefined||data.epoch===settings?.epoch)&&!runtime.alert&&!runtime.menu&&!runtime.picker) {
+    if(runtime&&!runtime.alert&&!runtime.menu&&!runtime.picker&&
+      iosCore.gesture_epoch_valid(data.epoch===undefined,data.epoch===settings?.epoch)) {
       start=clock()
       try {
         const opts=data.type==='rotation'?{...data,kind:'rotation'}:data
@@ -516,7 +522,8 @@ async function handle(data,ticket,meta,seq) {
   } catch(error) {
     const issue=workerIssue(error,policy),recoverable=policy.recoverable(issue.category,meta.kind)
     const diagnostic=error?.diagnostic??runtime?.budgetDiagnostic??null
-    const budget=diagnostic?.code==='EXECUTION_BUDGET'||diagnostic?.reason?.includes?.('budget')
+    const budget=iosCore.frame_budget_exceeded(typeof diagnostic?.code==='string'?diagnostic.code:'',
+      typeof diagnostic?.reason==='string'?diagnostic.reason:'')
     pendingFrame=null
     postMessage({type:'error',...issue,...(diagnostic?{diagnostic}:{}),call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable})
     if(recoverable){try{await run(policy.begin_work('recover'))}catch(e){shutdown();postMessage({type:'error',...workerIssue(e,policy),recoverable:false})}}

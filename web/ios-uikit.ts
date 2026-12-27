@@ -4,6 +4,10 @@ import {loadPicture} from './launcher'
 import type {Element,Scene,SceneArgs} from './ios-scene'
 import type {Paint,Rect} from './paint'
 import type {Point} from './types'
+import makeWebIosUikitCore from '../runtime/wasm/web-ios-uikit-core.mjs'
+
+const uiCore = makeWebIosUikitCore({})
+const coreJson = <T>(value: unknown): T => JSON.parse(String(value)) as T
 
 export type UIKitScrollView={
   id:number
@@ -215,9 +219,9 @@ export function sliderTarget(scene:Scene,point:Point):{id:number,bounds:Rect}|un
     const node=page.elements[i]
     const b=node?.bounds
     if(!b||node.hidden||node.disabled||!node.action)continue
-    const padY=node.controlKind==='slider'?8:0
-    if(point.x>=b.x&&point.x<b.x+b.width&&point.y>=b.y-padY&&point.y<b.y+b.height+padY) {
-      return node.controlKind==='slider'?{id:node.action,bounds:b}:undefined
+    const isSlider=node.controlKind==='slider'
+    if(uiCore.slider_hit_test(point.x,point.y,b.x,b.y,b.width,b.height,isSlider)) {
+      return isSlider?{id:node.action,bounds:b}:undefined
     }
   }
 }
@@ -229,14 +233,14 @@ export function scrollViewTarget(scene:Scene,point?:Point):UIKitScrollView|undef
     for(let i=page.scrollViews.length-1;i>=0;i--) {
       const sv=page.scrollViews[i],b=sv?.bounds
       if(!sv||sv.scrollEnabled===false||!b)continue
-      if(point.x>=b.x&&point.x<=b.x+b.width&&point.y>=b.y&&point.y<=b.y+b.height)return sv
+      if(uiCore.scroll_view_hit_test(point.x,point.y,b.x,b.y,b.width,b.height,true))return sv
     }
   }
   return page.scrollViews.find(sv=>sv&&sv.scrollEnabled!==false)
 }
 
 const textured=(node:UIKitNode&{textureBounds?:Rect},move:(r:Rect)=>Rect)=>node.textureBounds?{textureBounds:move(node.textureBounds)}:{}
-const swipeWidth=(width:number,count:number)=>Math.min(width*0.7,Math.min(78,Math.max(56,width*0.24))*count)
+const swipeWidth=(width:number,count:number)=>Number(uiCore.swipe_width(width,count))
 export type SwipeRow={id:number,bounds:Rect,total:number,open:boolean,full?:number}
 // The row a horizontal drag would move: an open row anywhere on the page
 // first, then the topmost row under the finger.
@@ -245,7 +249,7 @@ export function swipeRowTarget(scene:Scene,point:Point):SwipeRow|undefined {
   if(!page||page.framework!=='UIKit'||scene.alert||page.alert||page.activitySheet||scene.menu)return
   const rows=(page.elements||[]).filter(n=>n.controlKind==='tablecell'&&n.cellId&&n.bounds&&!n.hidden&&!n.disabled&&n.swipeActions?.length)
   const row=rows.find(n=>n.revealedSwipe)??rows.findLast(({bounds:b})=>
-    point.x>=b!.x&&point.x<=b!.x+b!.width&&point.y>=b!.y&&point.y<=b!.y+b!.height)
+    !!uiCore.swipe_row_hit_test(point.x,point.y,b!.x,b!.y,b!.width,b!.height))
   if(!row)return
   return {id:row.cellId!,bounds:row.bounds!,open:!!row.revealedSwipe,total:swipeWidth(row.bounds!.width,row.swipeActions!.length),
     full:row.fullSwipe===false?undefined:row.swipeActions![0].action}
@@ -270,22 +274,16 @@ export function bundlePictures(resources:Record<string,string>,repaint:()=>void)
 
 function hasCustomTransform(m?:number[]):boolean {
   if(!Array.isArray(m)||m.length<6)return false
-  return Math.abs((m[0]??1)-1)>1e-6||Math.abs(m[1]??0)>1e-6||Math.abs(m[2]??0)>1e-6||
-    Math.abs((m[3]??1)-1)>1e-6||Math.abs(m[4]??0)>1e-4||Math.abs(m[5]??0)>1e-4
+  return !!uiCore.has_custom_transform(m[0]??1,m[1]??0,m[2]??0,m[3]??1,m[4]??0,m[5]??0)
 }
 
 function isCustomNode(node:UIKitNode):boolean {
   if(!node||node.hidden)return false
-  const kind=node.controlKind
-  return !!(node.gradient||node.shape||node.textLayer||node.drawImage||hasCustomTransform(node.transform)||
-    kind==='textfield'||kind==='searchbar'||kind==='datepicker'||
-    kind==='visualeffect'||kind==='stepper'||kind==='pagecontrol'||
-    kind==='switch'||kind==='spinner'||kind==='progress'||
-    kind==='refreshcontrol'||kind==='toolbar'||
-    kind==='tableheader'||kind==='tablefooter'||kind==='tablecell'||
-    kind==='textview'||kind==='picker'||kind==='colorwell'||
-    kind==='navbar'||kind==='navback'||kind==='tabbar'||kind==='tabitem'||
-    kind==='colorpicker'||!!node.ctxMenu?.length)
+  return !!uiCore.is_custom_node(
+    node.controlKind??'',
+    !!(node.gradient||node.shape||node.textLayer||node.drawImage),
+    hasCustomTransform(node.transform),
+    !!node.ctxMenu?.length)
 }
 
 function approxSegmentsLength(segments:Array<[string,...number[]]>):number {
@@ -454,16 +452,16 @@ function drawPageControlNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:nu
   const b=node.bounds!
   const count=Math.max(0,node.numberOfPages||0)
   if(!count)return
-  const current=Math.max(0,Math.min(count-1,node.currentPage||0))
+  const geo=coreJson<{count:number,current:number,spacing:number,radius:number,totalW:number,startX:number,cy:number,hitY:number,hitH:number}>(
+    uiCore.page_control_geometry(b.x,b.y,b.width,b.height,count,node.currentPage||0))
+  const current=geo.current
   const activeCol=node.color||(dark?'#ffffff':'#007aff')
   const inactiveCol=node.pageIndicatorTintColor||(dark?'rgba(255,255,255,0.32)':'rgba(0,0,0,0.22)')
-  const spacing=14,r=3.5
-  const totalW=(count-1)*spacing
-  const startX=b.x+b.width/2-totalW/2
-  const cy=b.y+b.height/2
+  const spacing=geo.spacing,r=geo.radius
+  const cy=geo.cy
   const c=p.ctx
   for(let i=0;i<count;i++) {
-    const cx=startX+i*spacing
+    const cx=geo.startX+i*spacing
     if(c.arc&&c.fill) {
       c.save();c.beginPath();c.arc(cx,cy,r,0,Math.PI*2);c.fillStyle=i===current?activeCol:inactiveCol;c.fill();c.restore()
     } else {
@@ -473,9 +471,9 @@ function drawPageControlNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:nu
   if(!blocked&&!node.disabled) {
     if(Array.isArray(node.pageActions)&&node.pageActions.length===count) {
       for(let i=0;i<count;i++) {
-        const cx=startX+i*spacing
+        const cx=geo.startX+i*spacing
         const act=node.pageActions[i]
-        if(act)p.hit('Page '+(i+1),cx-spacing/2,b.y,spacing,b.height,()=>activate(act))
+        if(act)p.hit('Page '+(i+1),cx-spacing/2,geo.hitY,spacing,geo.hitH,()=>activate(act))
       }
     } else if(node.action) {
       p.hit(node.accessibility||node.identifier||'Page Control',b.x,b.y,b.width,b.height,()=>activate(node.action!))
@@ -491,14 +489,12 @@ function drawSearchBarNode(p:Paint,node:UIKitNode,dark:boolean,focused:number|un
     p.box(b.x,b.y,b.width,b.height,0,node.barTintColor||node.background!)
   }
   const showCancel=!!node.showsCancelButton
-  const cancelW=showCancel?Math.min(64,Math.max(48,b.width*0.22)):0
-  const padX=8
-  const padY=Math.max(4,Math.min(8,(b.height-36)/2))
-  const pillH=Math.max(24,b.height-padY*2)
-  const pillX=b.x+padX
-  const pillY=b.y+(b.height-pillH)/2
-  const pillW=Math.max(40,b.width-padX*2-(showCancel?cancelW+6:0))
-  const pillR=Math.min(pillH/2,18)
+  const geo=coreJson<{cancelW:number,padX:number,padY:number,pillX:number,pillY:number,pillW:number,pillH:number,pillR:number,iconX:number,iconY:number,iconR:number,cancelX:number,labelW:number}>(
+    uiCore.search_bar_layout(b.width,b.height,showCancel))
+  const pillX=b.x+geo.pillX
+  const pillY=b.y+geo.pillY
+  const pillW=geo.pillW,pillH=geo.pillH,pillR=geo.pillR
+  const cancelW=geo.cancelW
   const pillBg=dark?'rgba(118,118,128,0.26)':'rgba(118,118,128,0.14)'
   p.box(pillX,pillY,pillW,pillH,pillR,pillBg)
   const c=p.ctx
@@ -513,7 +509,7 @@ function drawSearchBarNode(p:Paint,node:UIKitNode,dark:boolean,focused:number|un
     c.restore()
   }
   // Magnifying glass glyph
-  const iconX=pillX+15,iconY=pillY+pillH/2-1,iconR=4.5
+  const iconX=b.x+geo.iconX,iconY=b.y+geo.iconY,iconR=geo.iconR
   const iconCol=dark?'rgba(235,235,245,0.6)':'rgba(60,60,67,0.6)'
   if(c.arc&&c.moveTo&&c.lineTo&&c.stroke) {
     c.save()
@@ -530,13 +526,13 @@ function drawSearchBarNode(p:Paint,node:UIKitNode,dark:boolean,focused:number|un
   const raw=isFocused&&query!==undefined?query:(node.value||'')
   const display=raw||(node.placeholder||node.text||'Search')
   const ink=raw?(dark?'#ffffff':'#000000'):(dark?'rgba(235,235,245,0.52)':'rgba(60,60,67,0.52)')
-  p.label(display,pillX+28,pillY+pillH/2,16,400,ink,'left',Math.max(16,pillW-38))
+  p.label(display,pillX+28,pillY+pillH/2,16,400,ink,'left',geo.labelW)
   if(!blocked&&!node.disabled&&node.action) {
     const lbl=node.accessibility||node.placeholder||node.identifier||'Search'
     p.hit(lbl,pillX,pillY,pillW,pillH,()=>focus?focus(node):activate(node.action!))
   }
   if(showCancel) {
-    const cancelX=pillX+pillW+6
+    const cancelX=b.x+geo.cancelX
     const tint=node.color||(dark?'#0a84ff':'#007aff')
     p.label('Cancel',cancelX+cancelW/2,b.y+b.height/2,16,400,tint,'center',cancelW)
     if(!blocked&&!node.disabled&&node.cancelAction) {
@@ -546,24 +542,7 @@ function drawSearchBarNode(p:Paint,node:UIKitNode,dark:boolean,focused:number|un
 }
 
 function colorWithAlpha(color:string,alpha:number):string {
-  const a=Math.max(0,Math.min(1,alpha))
-  const s=color.trim()
-  if(s.startsWith('#')) {
-    const hex=s.slice(1)
-    if(hex.length===3) {
-      const r=parseInt(hex[0]+hex[0],16),g=parseInt(hex[1]+hex[1],16),b=parseInt(hex[2]+hex[2],16)
-      if(!Number.isNaN(r)&&!Number.isNaN(g)&&!Number.isNaN(b))return `rgba(${r},${g},${b},${a.toFixed(3)})`
-    } else if(hex.length===6) {
-      const r=parseInt(hex.slice(0,2),16),g=parseInt(hex.slice(2,4),16),b=parseInt(hex.slice(4,6),16)
-      if(!Number.isNaN(r)&&!Number.isNaN(g)&&!Number.isNaN(b))return `rgba(${r},${g},${b},${a.toFixed(3)})`
-    }
-  }
-  const m=s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/)
-  if(m) {
-    const baseA=m[4]!==undefined?Number(m[4]):1
-    return `rgba(${m[1]},${m[2]},${m[3]},${(baseA*a).toFixed(3)})`
-  }
-  return s
+  return String(uiCore.color_with_alpha(color,alpha))
 }
 
 function drawRadialSpinner(p:Paint,cx:number,cy:number,outerR:number,baseColor:string,animating:boolean,spokes=10) {
@@ -571,18 +550,18 @@ function drawRadialSpinner(p:Paint,cx:number,cy:number,outerR:number,baseColor:s
   const innerR=outerR*0.48
   const strokeW=2.1
   const now=typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():Date.now()
-  const phase=animating?Math.floor((now/90)%spokes):0
+  const phase=Number(uiCore.spinner_phase(now,animating,spokes))
   const hasLine=typeof (p as Paint & {line?:(x1:number,y1:number,x2:number,y2:number,col:string,w?:number)=>void}).line==='function'
   const hasCtxLine=typeof c.moveTo==='function'&&typeof c.lineTo==='function'&&typeof c.stroke==='function'
   if(!hasLine&&!hasCtxLine)return
   for(let i=0;i<spokes;i++) {
-    const angle=((i-phase+spokes)%spokes)*(Math.PI*2/spokes)-Math.PI/2
+    const step=(i-phase+spokes)%spokes
+    const angle=step*(Math.PI*2/spokes)-Math.PI/2
     const x1=cx+Math.cos(angle)*innerR
     const y1=cy+Math.sin(angle)*innerR
     const x2=cx+Math.cos(angle)*outerR
     const y2=cy+Math.sin(angle)*outerR
-    const step=(i-phase+spokes)%spokes
-    const alpha=animating?(0.18+0.82*((step+1)/spokes)):0.45
+    const alpha=Number(uiCore.spinner_alpha(i,phase,spokes,animating))
     const spokeColor=colorWithAlpha(baseColor,alpha)
     if(hasLine) {
       ;(p as Paint & {line:(x1:number,y1:number,x2:number,y2:number,col:string,w?:number)=>void}).line(x1,y1,x2,y2,spokeColor,strokeW)
@@ -602,24 +581,20 @@ function drawRadialSpinner(p:Paint,cx:number,cy:number,outerR:number,baseColor:s
 
 function drawSwitchNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:number)=>void,blocked:boolean) {
   const b=node.bounds!
-  const pillW=51,pillH=31
-  const pillX=b.x+(b.width-pillW)/2
-  const pillY=b.y+(b.height-pillH)/2
   const isOn=!!node.selected
+  const geo=coreJson<{pillX:number,pillY:number,pillW:number,pillH:number,pillR:number,thumbX:number,thumbY:number,thumbD:number,thumbR:number,hitX:number,hitY:number,hitW:number,hitH:number}>(
+    uiCore.switch_geometry(b.x,b.y,b.width,b.height,isOn))
   const onCol=node.onTintColor||node.color||(dark?'#30d158':'#34c759')
   const offCol=dark?'rgba(120,120,128,0.36)':'rgba(120,120,128,0.16)'
   const trackCol=isOn?onCol:offCol
   const thumbCol=node.thumbTintColor||'#ffffff'
-  const thumbD=27
-  const thumbX=isOn?(pillX+pillW-thumbD-2):(pillX+2)
-  const thumbY=pillY+2
   const c=p.ctx
-  if(node.disabled&&typeof c.globalAlpha==='number')c.globalAlpha*=0.45
-  p.box(pillX,pillY,pillW,pillH,pillH/2,trackCol)
-  p.box(thumbX,thumbY,thumbD,thumbD,thumbD/2,thumbCol)
+  if(node.disabled&&typeof c.globalAlpha==='number')c.globalAlpha=Number(uiCore.opacity_mul(c.globalAlpha,0.45))
+  p.box(geo.pillX,geo.pillY,geo.pillW,geo.pillH,geo.pillR,trackCol)
+  p.box(geo.thumbX,geo.thumbY,geo.thumbD,geo.thumbD,geo.thumbR,thumbCol)
   if(!blocked&&!node.disabled&&node.action) {
     const lbl=node.accessibility||node.text||node.identifier||'Switch'
-    p.hit(lbl,b.x,b.y,b.width,b.height,()=>activate(node.action!))
+    p.hit(lbl,geo.hitX,geo.hitY,geo.hitW,geo.hitH,()=>activate(node.action!))
   }
 }
 
@@ -649,16 +624,14 @@ function drawRefreshControlNode(p:Paint,node:UIKitNode,dark:boolean,animate?:()=
 
 function drawProgressViewNode(p:Paint,node:UIKitNode,dark:boolean) {
   const b=node.bounds!
-  const barH=4
-  const barY=b.y+(b.height-barH)/2
-  const barR=barH/2
+  const value=Number(node.progress??node.value??0)
+  const geo=coreJson<{x:number,barY:number,width:number,barH:number,barR:number,ratio:number,fillW:number}>(
+    uiCore.progress_geometry(b.x,b.y,b.width,b.height,value))
   const trackCol=node.trackTintColor||node.background||(dark?'rgba(120,120,128,0.32)':'rgba(120,120,128,0.2)')
   const fillCol=node.progressTintColor||node.color||(dark?'#0a84ff':'#007aff')
-  const ratio=Math.max(0,Math.min(1,Number(node.progress??node.value??0)))
-  p.box(b.x,barY,b.width,barH,barR,trackCol)
-  if(ratio>0) {
-    const fillW=Math.min(b.width,b.width*ratio)
-    p.box(b.x,barY,fillW,barH,barR,fillCol)
+  p.box(geo.x,geo.barY,geo.width,geo.barH,geo.barR,trackCol)
+  if(geo.ratio>0) {
+    p.box(geo.x,geo.barY,geo.fillW,geo.barH,geo.barR,fillCol)
   }
 }
 
@@ -752,27 +725,29 @@ function drawTableCellNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:numb
   const editing=!!node.editing
   const hasMinus=editing&&!!node.canDeleteRow
   const revealed=hasMinus&&!!node.editDeleteRevealed&&!!node.editDeleteAction
-  const delW=Math.min(96,Math.max(64,b.width*0.3))
-  const delX=rtl?b.x:b.x+b.width-delW
+  const delW=Number(uiCore.table_delete_width(b.width))
+  const geo=coreJson<{minusCx:number,minusHitX:number,deleteX:number,deleteW:number,reorderX:number,mainX:number,mainW:number,accessoryX:number,accessoryW:number}>(
+    uiCore.table_cell_geometry(b.x,b.y,b.width,b.height,offset,rightReserved,!!node.accessoryAction,
+      rtl,editing,hasMinus,revealed,delW))
+  const delX=geo.deleteX
   if(hasMinus) {
-    const minusCx=rtl?b.x+b.width-22:b.x+22
+    const minusCx=geo.minusCx
     p.box(minusCx-11,cy-11,22,22,11,'#ff3b30')
     p.label('−',minusCx,cy,18,700,'#ffffff','center',20)
     if(!blocked&&!node.disabled&&node.editMinusAction) {
-      const hitX=rtl?b.x+b.width-40:b.x
-      p.hit('Delete Control',hitX,b.y,40,b.height,()=>activate(node.editMinusAction!))
+      p.hit('Delete Control',geo.minusHitX,b.y,40,b.height,()=>activate(node.editMinusAction!))
     }
     if(revealed) {
-      p.box(delX,b.y,delW,b.height,0,'#ff3b30')
+      p.box(delX,b.y,geo.deleteW,b.height,0,'#ff3b30')
       const title=node.deleteTitle||'Delete'
-      p.label(title,delX+delW/2,cy,17,600,'#ffffff','center',Math.max(20,delW-8))
+      p.label(title,delX+geo.deleteW/2,cy,17,600,'#ffffff','center',Math.max(20,geo.deleteW-8))
       if(!blocked&&!node.disabled&&node.editDeleteAction) {
-        p.hit(title,delX,b.y,delW,b.height,()=>activate(node.editDeleteAction!))
+        p.hit(title,delX,b.y,geo.deleteW,b.height,()=>activate(node.editDeleteAction!))
       }
     }
   }
   if(editing&&node.canMoveRow) {
-    const gx=rtl?b.x+18:b.x+b.width-18
+    const gx=geo.reorderX
     const muted=dark?'rgba(235,235,245,0.42)':'rgba(60,60,67,0.42)'
     p.label('≡',gx,cy,20,600,muted,'center',24)
     if(!blocked&&!node.disabled&&node.reorderAction) {
@@ -780,39 +755,24 @@ function drawTableCellNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:numb
     }
   }
   if(!blocked&&!node.disabled) {
-    let mainX=b.x+offset,mainW=Math.max(0,b.width-Math.max(offset,node.accessoryAction?rightReserved:0))
-    if(rtl||editing) {
-      let left=b.x,right=b.x+b.width
-      if(rtl) {
-        right-=offset
-        if(node.accessoryAction)left+=rightReserved
-      } else {
-        left+=offset
-        if(node.accessoryAction)right-=rightReserved
-      }
-      if(hasMinus) { if(rtl)right-=44; else left+=44 }
-      if(revealed) { if(rtl)left+=delW; else right-=delW }
-      mainX=left
-      mainW=Math.max(0,right-left)
+    if(node.accessoryAction&&geo.accessoryW>0&&!offset) {
+      p.hit('More Info',geo.accessoryX,b.y,geo.accessoryW,b.height,()=>activate(node.accessoryAction!))
     }
-    if(node.accessoryAction&&rightReserved>0&&!offset) {
-      const ax=rtl?b.x:b.x+b.width-rightReserved
-      p.hit('More Info',ax,b.y,rightReserved,b.height,()=>activate(node.accessoryAction!))
-    }
-    if((node.action||node.ctxMenu?.length)&&mainW>0) {
+    if((node.action||node.ctxMenu?.length)&&geo.mainW>0) {
       const menu=node.ctxMenu?.length?contextMenuElements(node.ctxMenu):undefined
       let perform=()=>{ if(node.action)activate(node.action) }
       if(menu)perform=taggedMenuPerform(perform,menu)
-      p.hit(node.accessibility||node.identifier||'Table Row',mainX,b.y,mainW,b.height,perform)
+      p.hit(node.accessibility||node.identifier||'Table Row',geo.mainX,b.y,geo.mainW,b.height,perform)
     }
   }
 }
 
 function drawSwipeActions(p:Paint,node:UIKitNode,offset:number,activate:(id:number)=>void,blocked:boolean) {
   const b=node.bounds!,actions=node.swipeActions||[]
-  const eachW=offset/actions.length,ready=offset>=swipeWidth(b.width,actions.length)*0.9
+  const eachW=Number(uiCore.swipe_action_each_width(offset,actions.length))
+  const ready=!!uiCore.swipe_ready(offset,b.width,actions.length)
   actions.forEach((sa,i)=>{
-    const sx=b.x+b.width-(i+1)*eachW
+    const sx=Number(uiCore.swipe_action_x(b.x,b.width,eachW,i))
     p.box(sx,b.y,eachW,b.height,0,sa.background||(sa.style==='destructive'?'#ff3b30':'#8e8e93'))
     if(eachW>30)p.label(sa.title||'',sx+eachW/2,b.y+b.height/2,15,500,'#ffffff','center',Math.max(20,eachW-8))
     if(ready&&!blocked&&!node.disabled&&sa.action)p.hit(sa.title||'Action',sx,b.y,eachW,b.height,()=>activate(sa.action!))
@@ -842,18 +802,12 @@ function drawToolbarNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:number
   const defaultTint=node.color||(dark?'#0a84ff':'#007aff')
   const muted=dark?'rgba(235,235,245,0.3)':'rgba(60,60,67,0.3)'
   const cy=b.y+b.height/2
-  const widths=items.map(it=>{
-    if(it.flexible)return 0
-    if(it.fixed)return Math.max(4,Number(it.width)||16)
-    const explicit=Number(it.width)||0
-    if(explicit>0)return explicit
-    const titleLen=(it.title||'').length
-    return Math.max(44,Math.min(140,titleLen*10+18))
-  })
+  const widths=items.map(it=>Number(uiCore.toolbar_item_width(
+    !!it.flexible,!!it.fixed,Number(it.width)||0,(it.title||'').length)))
   const fixedSum=widths.reduce((a,w)=>a+w,0)
   let curX=b.x+padX
   if(flexCount>0) {
-    const flexW=Math.max(0,(innerW-fixedSum)/flexCount)
+    const flexW=Number(uiCore.toolbar_flex_width(innerW,fixedSum,flexCount))
     for(let i=0;i<items.length;i++) {
       const it=items[i]
       const w=it.flexible?flexW:widths[i]
@@ -890,26 +844,26 @@ function drawToolbarNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:number
 function drawDatePickerNode(p:Paint,node:UIKitNode,dark:boolean,focus:SceneArgs['focus'],activate:(id:number)=>void,blocked:boolean) {
   const b=node.bounds!
   if(node.background)p.box(b.x,b.y,b.width,b.height,node.cornerRadius??node.radius??0,node.background)
-  const pillH=Math.min(b.height,36)
-  const pillY=b.y+(b.height-pillH)/2
-  const radius=Math.min(10,pillH/2)
   const pillBg=dark?'rgba(118,118,128,0.24)':'rgba(118,118,128,0.12)'
   const ink=node.color||(dark?'#ffffff':'#000000')
   const mode=node.datePickerMode||'dateAndTime'
   const rawVal=node.value||''
-  if(mode==='dateAndTime'&&rawVal.includes(', ')) {
+  const hasSplit=mode==='dateAndTime'&&rawVal.includes(', ')
+  const geo=coreJson<{pillH:number,pillY:number,radius:number,gap:number,dateW:number,timeW:number,timeX:number,dateLabelW:number,timeLabelW:number,singleLabelW:number}>(
+    uiCore.date_picker_layout(b.width,b.height,hasSplit))
+  const pillH=geo.pillH
+  const pillY=b.y+geo.pillY
+  const radius=geo.radius
+  if(hasSplit) {
     const sep=rawVal.lastIndexOf(', ')
     const dateStr=rawVal.slice(0,sep),timeStr=rawVal.slice(sep+2)
-    const gap=8
-    const dateW=Math.max(64,Math.round((b.width-gap)*0.62))
-    const timeW=Math.max(48,b.width-gap-dateW)
-    p.box(b.x,pillY,dateW,pillH,radius,pillBg)
-    p.box(b.x+dateW+gap,pillY,timeW,pillH,radius,pillBg)
-    p.label(dateStr,b.x+dateW/2,pillY+pillH/2,15,500,ink,'center',Math.max(24,dateW-16))
-    p.label(timeStr,b.x+dateW+gap+timeW/2,pillY+pillH/2,15,500,ink,'center',Math.max(24,timeW-12))
+    p.box(b.x,pillY,geo.dateW,pillH,radius,pillBg)
+    p.box(b.x+geo.timeX,pillY,geo.timeW,pillH,radius,pillBg)
+    p.label(dateStr,b.x+geo.dateW/2,pillY+pillH/2,15,500,ink,'center',geo.dateLabelW)
+    p.label(timeStr,b.x+geo.timeX+geo.timeW/2,pillY+pillH/2,15,500,ink,'center',geo.timeLabelW)
   } else {
     p.box(b.x,pillY,b.width,pillH,radius,pillBg)
-    p.label(rawVal||'Select Date',b.x+b.width/2,pillY+pillH/2,15,500,ink,'center',Math.max(24,b.width-20))
+    p.label(rawVal||'Select Date',b.x+b.width/2,pillY+pillH/2,15,500,ink,'center',geo.singleLabelW)
   }
   if(!blocked&&!node.disabled&&node.action) {
     const lbl=node.accessibility||node.identifier||rawVal||'Date Picker'
@@ -921,13 +875,9 @@ function drawVisualEffectNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:n
   const b=node.bounds!
   const radius=node.cornerRadius??node.radius??0
   const style=node.blurStyle||'regular'
-  const isLightStyle=style==='extraLight'||style==='light'||style.endsWith('Light')
-  const isDarkStyle=style==='dark'||style.endsWith('Dark')
-  const effDark=isDarkStyle?true:isLightStyle?false:dark
+  const effDark=!!uiCore.visual_effect_dark(style,dark)
   const ultraThin=style.includes('UltraThin')
-  const thin=style.includes('Thin')&&!ultraThin
-  const thick=style.includes('Thick')||style==='prominent'||style==='extraLight'||style.includes('Chrome')
-  const alpha=ultraThin?0.42:thin?0.56:thick?0.80:0.68
+  const alpha=Number(uiCore.visual_effect_alpha(style))
   if(typeof p.glass==='function') {
     p.glass(b.x,b.y,b.width,b.height,radius,effDark,0,{style:ultraThin?'clear':'regular'})
   }
@@ -1011,14 +961,15 @@ function drawUIKitActivitySheet(p:Paint,sheet:UIKitActivitySheet,dark:boolean,ac
   p.box(0,0,w,h,0,'rgba(0,0,0,0.42)')
   const items=(sheet.items||[]).filter(Boolean)
   const previewLines=items.length?items.slice(0,3):['Shared Item']
-  const cardW=Math.min(w-16,380)
-  const cardX=(w-cardW)/2
-  const headerH=52
-  const previewH=24+previewLines.length*22
-  const copyRowH=50
-  const closeRowH=48
-  const sheetH=headerH+previewH+copyRowH+closeRowH+44
-  const sheetY=Math.max(40,h-sheetH-12)
+  const layout=coreJson<{cardW:number,cardX:number,headerH:number,previewH:number,copyRowH:number,closeRowH:number,sheetH:number,sheetY:number,innerX:number,innerW:number,innerTop:number,previewLabelW:number}>(
+    uiCore.activity_sheet_layout(w,h,items.length))
+  const cardW=layout.cardW
+  const cardX=layout.cardX
+  const previewH=layout.previewH
+  const copyRowH=layout.copyRowH
+  const closeRowH=layout.closeRowH
+  const sheetH=layout.sheetH
+  const sheetY=layout.sheetY
   const sheetBg=dark?'rgba(28,28,30,0.97)':'rgba(242,242,247,0.97)'
   const rowBg=dark?'rgba(44,44,46,0.98)':'rgba(255,255,255,0.98)'
   const ink=dark?'#ffffff':'#000000'
@@ -1038,11 +989,11 @@ function drawUIKitActivitySheet(p:Paint,sheet:UIKitActivitySheet,dark:boolean,ac
   }
 
   // Shared items preview card
-  let curY=sheetY+headerH+4
-  const innerW=cardW-28,innerX=cardX+14
+  let curY=layout.innerTop
+  const innerW=layout.innerW,innerX=layout.innerX
   p.box(innerX,curY,innerW,previewH,12,rowBg)
   for(let i=0;i<previewLines.length;i++) {
-    p.label(previewLines[i],innerX+14,curY+20+i*22,15,i===0?500:400,i===0?ink:muted,'left',innerW-28)
+    p.label(previewLines[i],innerX+14,curY+20+i*22,15,i===0?500:400,i===0?ink:muted,'left',layout.previewLabelW)
   }
   curY+=previewH+12
 
@@ -1067,17 +1018,17 @@ function drawUIKitAlert(p:Paint,alert:UIKitAlert,dark:boolean,focused:number|und
     focus:SceneArgs['focus'],activate:(id:number)=>void) {
   const w=p.m.width,h=p.m.height
   p.box(0,0,w,h,0,'rgba(0,0,0,0.42)')
-  const cardW=Math.min(270,Math.max(200,w-48))
   const tfs=alert.elements.filter(e=>e.controlKind==='textfield'||e.kind==='field'||e.kind==='secure')
   const btns=alert.elements.filter(e=>e.kind==='button')
   const hasTitle=!!alert.title,hasMsg=!!alert.message
-  const headerH=20+(hasTitle?22:0)+(hasMsg?22:0)+12
-  const tfH=tfs.length*38
-  const twoSideBySide=alert.style!==0&&btns.length===2
-  const btnAreaH=twoSideBySide?44:btns.length*44
-  const cardH=headerH+tfH+btnAreaH
-  const cardX=(w-cardW)/2
-  const cardY=alert.style===0?Math.max(40,h-cardH-34):(h-cardH)/2
+  const layout=coreJson<{cardW:number,headerH:number,twoSideBySide:boolean,cardH:number,cardX:number,cardY:number}>(
+    uiCore.alert_layout(w,h,alert.style===0,hasTitle,hasMsg,tfs.length,btns.length))
+  const cardW=layout.cardW
+  const headerH=layout.headerH
+  const twoSideBySide=layout.twoSideBySide
+  const cardH=layout.cardH
+  const cardX=layout.cardX
+  const cardY=layout.cardY
   const cardBg=dark?'rgba(44,44,46,0.96)':'rgba(255,255,255,0.96)'
   const sepCol=dark?'rgba(255,255,255,0.16)':'rgba(60,60,67,0.18)'
   p.box(cardX,cardY,cardW,cardH,14,cardBg)
@@ -1129,19 +1080,7 @@ function drawUIKitAlert(p:Paint,alert:UIKitAlert,dark:boolean,focused:number|und
 // The guest supplies layoutSubviews' window coordinates. Oil clips the
 // visible area before sending the matching label and target to Canvas.
 function wrapTextViewLines(raw:string,width:number,size:number):string[] {
-  const maxChars=Math.max(1,Math.floor(width/Math.max(1,size*0.56)))
-  const out:string[]=[]
-  for(const para of raw.split('\n')) {
-    if(!para){out.push('');continue}
-    let line=''
-    for(const word of para.split(/\s+/)) {
-      if(!line){line=word}
-      else if((line+' '+word).length<=maxChars){line+=' '+word}
-      else {out.push(line);line=word}
-    }
-    out.push(line)
-  }
-  return out
+  return coreJson<string[]>(uiCore.wrap_text_view_lines(raw,width,size))
 }
 
 function drawTextViewNode(p:Paint,node:UIKitNode,dark:boolean,focused:number|undefined,query:string|undefined,
@@ -1188,8 +1127,8 @@ function drawPickerNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:number)
   p.box(b.x,b.y,b.width,b.height,10,dark?'rgba(44,44,46,0.76)':'rgba(255,255,255,0.9)')
   const comps=node.pickerComponents||[]
   const count=Math.max(1,node.componentCount||comps.length||1)
-  const colW=b.width/count
-  const rowH=Math.max(18,Math.min(32,b.height/5))
+  const colW=Number(uiCore.picker_column_width(b.width,count))
+  const rowH=Number(uiCore.picker_row_height(b.height))
   const cy=b.y+b.height/2
   const selectedBg=dark?'rgba(118,118,128,0.26)':'rgba(118,118,128,0.14)'
   const ink=dark?'#ffffff':'#000000'
@@ -1297,43 +1236,34 @@ function drawColorPickerNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:nu
 function drawNavBarNode(p:Paint,node:UIKitNode,dark:boolean) {
   const b=node.bounds!
   const bg=node.background||(dark?'rgba(28,28,30,0.94)':'rgba(249,249,251,0.94)')
+  const title=node.text||''
+  const barTop=Number(node.barTop??0)
+  const barH=Number(node.barHeight??44)
+  const geo=coreJson<{separatorX1:number,separatorX2:number,separatorY:number,titleX:number,titleY:number,fontSize:number,weight:number,width:number,align:CanvasTextAlign,hasTitle:boolean}>(
+    uiCore.nav_bar_geometry(b.x,b.y,b.width,b.height,barTop,barH,!!node.largeTitleActive,
+      Number(node.titleFontSize??17),Number(node.largeTitleFontSize??node.titleFontSize??34),
+      Number(node.largeTitleHeight??52),!!node.rtl,!!title))
   p.box(b.x,b.y,b.width,b.height,0,bg)
   const c=p.ctx
   if(c.save&&c.moveTo&&c.lineTo&&c.stroke) {
-    c.save();c.beginPath();c.moveTo(b.x,b.y+b.height-0.5);c.lineTo(b.x+b.width,b.y+b.height-0.5)
+    c.save();c.beginPath();c.moveTo(geo.separatorX1,geo.separatorY);c.lineTo(geo.separatorX2,geo.separatorY)
     c.strokeStyle=dark?'rgba(255,255,255,0.16)':'rgba(0,0,0,0.14)';c.lineWidth=0.5;c.stroke();c.restore()
   }
-  const title=node.text||''
-  if(!title)return
-  const barTop=Number(node.barTop??0)
-  const barH=Number(node.barHeight??44)
+  if(!geo.hasTitle)return
   const ink=dark?'#ffffff':'#000000'
-  const rtl=!!node.rtl
-  if(node.largeTitleActive) {
-    const size=Number(node.largeTitleFontSize??node.titleFontSize??34)
-    const height=Number(node.largeTitleHeight??52)
-    const lx=rtl?b.x+b.width-16:b.x+16
-    p.label(title,lx,barTop+barH+height/2,size,700,ink,rtl?'right':'left',Math.max(40,b.width-32))
-  } else {
-    p.label(title,b.x+b.width/2,barTop+barH/2,Number(node.titleFontSize??17),600,ink,'center',Math.max(60,b.width-180))
-  }
+  p.label(title,geo.titleX,geo.titleY,geo.fontSize,geo.weight,ink,geo.align,geo.width)
 }
 
 function drawNavBackNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:number)=>void,blocked:boolean) {
   const b=node.bounds!
-  const cy=b.y+b.height/2
+  const geo=coreJson<{chevron:string,chevronX:number,chevronY:number,titleX:number,titleY:number,titleW:number,align:CanvasTextAlign,hitX:number,hitY:number,hitW:number,hitH:number}>(
+    uiCore.nav_back_geometry(b.x,b.y,b.width,b.height,!!node.rtl))
   const tint=node.color||(dark?'#0a84ff':'#007aff')
-  const rtl=!!node.rtl
   const title=node.text||'Back'
-  if(rtl) {
-    p.label('›',b.x+b.width-10,cy,20,600,tint,'center',20)
-    p.label(title,b.x+b.width-24,cy,16,480,tint,'right',Math.max(24,b.width-28))
-  } else {
-    p.label('‹',b.x+10,cy,20,600,tint,'center',20)
-    p.label(title,b.x+24,cy,16,480,tint,'left',Math.max(24,b.width-28))
-  }
+  p.label(geo.chevron,geo.chevronX,geo.chevronY,20,600,tint,'center',20)
+  p.label(title,geo.titleX,geo.titleY,16,480,tint,geo.align,geo.titleW)
   if(!blocked&&!node.disabled&&node.action) {
-    p.hit(node.accessibility||'Back',b.x,b.y,b.width,b.height,()=>activate(node.action!))
+    p.hit(node.accessibility||'Back',geo.hitX,geo.hitY,geo.hitW,geo.hitH,()=>activate(node.action!))
   }
 }
 
@@ -1342,8 +1272,9 @@ function drawTabBarNode(p:Paint,node:UIKitNode,dark:boolean) {
   const bg=node.background||(dark?'rgba(28,28,30,0.94)':'rgba(249,249,251,0.94)')
   p.box(b.x,b.y,b.width,b.height,0,bg)
   const c=p.ctx
+  const sepY=Number(uiCore.tab_bar_separator_y(b.y))
   if(c.save&&c.moveTo&&c.lineTo&&c.stroke) {
-    c.save();c.beginPath();c.moveTo(b.x,b.y+0.5);c.lineTo(b.x+b.width,b.y+0.5)
+    c.save();c.beginPath();c.moveTo(b.x,sepY);c.lineTo(b.x+b.width,sepY)
     c.strokeStyle=dark?'rgba(255,255,255,0.16)':'rgba(0,0,0,0.14)';c.lineWidth=0.5;c.stroke();c.restore()
   }
 }
@@ -1354,24 +1285,24 @@ function drawTabItemNode(p:Paint,node:UIKitNode,dark:boolean,activate:(id:number
   const tint=selected?(dark?'#0a84ff':'#007aff'):'#8e8e93'
   const sys=node.system
   const hasIcon=!!sys
-  const cx=b.x+b.width/2
-  if(hasIcon) {
-    p.box(cx-10,b.y+7,20,20,5,tint)
-    p.label(node.text||'',cx,b.y+38,10.5,selected?620:500,tint,'center',Math.max(16,b.width-8))
-  } else {
-    p.label(node.text||'',cx,b.y+b.height/2,10.5,selected?620:500,tint,'center',Math.max(16,b.width-8))
-  }
   const badge=node.badge
-  if(badge&&badge!=='0') {
-    const text=String(badge)
-    const pillW=Math.max(18,text.length*6+10),pillH=16
-    const pillX=Math.min(b.x+b.width-pillW-4,cx+8),pillY=b.y+4
-    p.box(pillX,pillY,pillW,pillH,8,node.badgeColor||'#ff3b30')
-    p.label(text,pillX+pillW/2,pillY+pillH/2,10,700,'#ffffff','center',Math.max(8,pillW-4))
+  const hasBadge=!!badge&&badge!=='0'
+  const badgeText=hasBadge?String(badge):''
+  const geo=coreJson<{cx:number,iconX:number,iconY:number,iconSize:number,iconR:number,labelY:number,labelW:number,pillX:number,pillY:number,pillW:number,pillH:number,pillR:number,hitX:number,hitY:number,hitW:number,hitH:number}>(
+    uiCore.tab_item_geometry(b.x,b.y,b.width,b.height,hasIcon,hasBadge,badgeText.length))
+  if(hasIcon) {
+    p.box(geo.iconX,geo.iconY,geo.iconSize,geo.iconSize,geo.iconR,tint)
+    p.label(node.text||'',geo.cx,geo.labelY,10.5,selected?620:500,tint,'center',geo.labelW)
+  } else {
+    p.label(node.text||'',geo.cx,geo.labelY,10.5,selected?620:500,tint,'center',geo.labelW)
+  }
+  if(hasBadge) {
+    p.box(geo.pillX,geo.pillY,geo.pillW,geo.pillH,geo.pillR,node.badgeColor||'#ff3b30')
+    p.label(badgeText,geo.pillX+geo.pillW/2,geo.pillY+geo.pillH/2,10,700,'#ffffff','center',Math.max(8,geo.pillW-4))
   }
   if(!blocked&&!node.disabled&&node.action) {
     const label=node.text||node.accessibility||node.identifier||'Tab'
-    p.hit(label,b.x,b.y,b.width,b.height,()=>activate(node.action!))
+    p.hit(label,geo.hitX,geo.hitY,geo.hitW,geo.hitH,()=>activate(node.action!))
   }
 }
 
@@ -1471,7 +1402,7 @@ export function iosUIKit({paint:p,scene,dark,pressed,activate,animate,repaint,im
       if(!b||b.width<=0||b.height<=0)continue
       const c=p.ctx
       c.save()
-      if(typeof node.opacity==='number'&&node.opacity<1)c.globalAlpha*=Math.max(0,node.opacity)
+      if(typeof node.opacity==='number'&&node.opacity<1)c.globalAlpha=Number(uiCore.opacity_mul(c.globalAlpha,node.opacity))
       if(hasCustomTransform(node.transform)) {
         const [a,b2,c2,d,tx,ty]=node.transform!
         const cx=b.x+b.width/2,cy=b.y+b.height/2
@@ -1480,15 +1411,11 @@ export function iosUIKit({paint:p,scene,dark,pressed,activate,animate,repaint,im
         c.translate?.(-cx,-cy)
       }
       const radius=node.cornerRadius??node.radius??0
-      const hasCustomPaint=!!(node.gradient||node.shape||node.textLayer||node.drawImage||
-        node.controlKind==='textfield'||node.controlKind==='searchbar'||node.controlKind==='datepicker'||
-        node.controlKind==='visualeffect'||node.controlKind==='stepper'||node.controlKind==='pagecontrol'||
-        node.controlKind==='switch'||node.controlKind==='spinner'||node.controlKind==='progress'||
-        node.controlKind==='refreshcontrol'||node.controlKind==='toolbar'||
-        node.controlKind==='tableheader'||node.controlKind==='tablefooter'||node.controlKind==='tablecell'||
-        node.controlKind==='textview'||node.controlKind==='picker'||node.controlKind==='colorwell'||
-        node.controlKind==='navbar'||node.controlKind==='navback'||node.controlKind==='tabbar'||
-        node.controlKind==='tabitem'||node.controlKind==='colorpicker'||!!node.ctxMenu?.length)
+      const hasCustomPaint=!!uiCore.is_custom_node(
+        node.controlKind??'',
+        !!(node.gradient||node.shape||node.textLayer||node.drawImage),
+        false,
+        !!node.ctxMenu?.length)
       if(node.drawImage&&node.background&&node.controlKind!=='visualeffect') {
         p.box(b.x,b.y,b.width,b.height,radius,node.background)
       }

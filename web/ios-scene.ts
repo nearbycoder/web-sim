@@ -8,6 +8,30 @@ import type {AsyncPicture} from './ios-async-image'
 import {fixed,points} from './ios-oil'
 import {canvas,oilValue} from './ios-draw'
 import {type Frame,project} from './ios-handles'
+import makeSceneCore from '../runtime/wasm/web-ios-scene-core.mjs'
+
+const sceneCore=makeSceneCore({})
+const sceneCells=new Float64Array(sceneCore.cells.buffer,sceneCore.cells.byteOffset,sceneCore.cells.length)
+export type SceneRect={x:number,y:number,width:number,height:number}
+const sceneRect=(x:number,y:number,width:number,height:number):SceneRect=>({x,y,width,height})
+export function sceneRectVisible(rect:SceneRect,viewport:SceneRect):boolean {
+  return sceneCore.cull_rect(rect.x,rect.y,rect.width,rect.height,viewport.x,viewport.y,viewport.width,viewport.height)
+}
+export function sceneCullMargin(rect:SceneRect,viewport:SceneRect,margin:number):boolean {
+  return sceneCore.cull_rect_margin(rect.x,rect.y,rect.width,rect.height,viewport.x,viewport.y,viewport.width,viewport.height,margin)
+}
+export function sceneClipRect(rect:SceneRect,clip:SceneRect):SceneRect|null {
+  return sceneCore.clip_rect(rect.x,rect.y,rect.width,rect.height,clip.x,clip.y,clip.width,clip.height)
+    ?sceneRect(sceneCells[0],sceneCells[1],sceneCells[2],sceneCells[3]):null
+}
+export function sceneDirtyUnion(a:SceneRect,b:SceneRect):SceneRect|null {
+  return sceneCore.dirty_union(a.x,a.y,a.width,a.height,b.x,b.y,b.width,b.height)
+    ?sceneRect(sceneCells[0],sceneCells[1],sceneCells[2],sceneCells[3]):null
+}
+export function sceneDirtyIntersect(a:SceneRect,b:SceneRect):SceneRect|null {
+  return sceneCore.dirty_intersect(a.x,a.y,a.width,a.height,b.x,b.y,b.width,b.height)
+    ?sceneRect(sceneCells[0],sceneCells[1],sceneCells[2],sceneCells[3]):null
+}
 
 export class Spring {
   value:number
@@ -79,6 +103,10 @@ export function iosScene(args:SceneArgs) {
 }
 
 export function paintSurface(frame:Frame,kind:number,pane:SceneArgs,selector:number,x:number,panelWidth:number):number {
+  if((kind===5||kind===6)&&panelWidth>0){
+    const m=pane.paint.m,viewport={x:0,y:0,width:m.width,height:m.height}
+    if(!sceneRectVisible({x,y:0,width:panelWidth,height:m.height},viewport))return 0
+  }
   switch(kind) {
     case 1:return iosList(pane,frame.args.scene.tree[selector-1])
     case 2:return iosContentBar(pane)

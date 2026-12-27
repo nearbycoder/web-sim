@@ -1,9 +1,16 @@
 // QuartzCore and SpriteKit share the same Objective-C calling convention.
 // Each Oil entry holds temporary references until its last synchronous
 // callback returns. No VM, guest object or register is retained by Wasm.
+import createAnimationCore from '../wasm/ios-animation-core.mjs'
 import createMotion from '../wasm/motion.mjs'
 import createQuartz from '../wasm/quartz.mjs'
 import { doubleBits, recordScope } from './oil.mjs'
+
+const animationCore = createAnimationCore({})
+const animationValues = () => {
+  const cells = animationCore.cells
+  return new Float64Array(cells.buffer, cells.byteOffset, cells.length)
+}
 
 function readString(g, ptr) {
   if (!ptr) return ''
@@ -377,22 +384,14 @@ function publishScalars(c, get, count) {
 
 export function decomposeAffine(m) {
   const [a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0] = Array.isArray(m) ? m : [1, 0, 0, 1, 0, 0]
-  const sx = Math.hypot(a, b)
-  const det = a * d - b * c
-  const sy = (det < 0 ? -1 : 1) * Math.hypot(c, d)
-  const rot = Math.atan2(b, a)
-  return {
-    sx: Number.isFinite(sx) ? sx : 1,
-    sy: Number.isFinite(sy) ? sy : 1,
-    rot: Number.isFinite(rot) ? rot : 0,
-    tx: Number.isFinite(tx) ? tx : 0,
-    ty: Number.isFinite(ty) ? ty : 0,
-  }
+  animationCore.decompose_affine(a, b, c, d, tx, ty)
+  const v = animationValues()
+  return { sx: v[0], sy: v[1], rot: v[2], tx: v[3], ty: v[4] }
 }
 
 export function composeAffine({ sx = 1, sy = 1, rot = 0, tx = 0, ty = 0 }) {
-  const cos = Math.cos(rot), sin = Math.sin(rot)
-  return [cos * sx, sin * sx, -sin * sy, cos * sy, tx, ty]
+  animationCore.compose_affine(sx, sy, rot, tx, ty)
+  return Array.from(animationValues().subarray(0, 6))
 }
 
 function syncLayerTransform(g, layer) {
@@ -437,51 +436,49 @@ function readDoubleMem(g, addr) {
 
 function handleTransform3DImport(g, name) {
   if (!name.startsWith('_CATransform3D')) return false
-  const write16 = vals => {
+  const write16 = call => {
+    call()
     const dst = g.x(8)
-    if (dst) for (let i = 0; i < 16; i++) writeDoubleMem(g, dst + i * 8, vals[i])
+    if (dst) {
+      const v = animationValues()
+      for (let i = 0; i < 16; i++) writeDoubleMem(g, dst + i * 8, v[i])
+    }
     return true
   }
   if (name === '_CATransform3DMakeScale') {
     const sx = g.double(0), sy = g.double(1), sz = g.double(2)
-    return write16([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, 0, 0, 0, 1])
+    return write16(() => animationCore.transform3d_make_scale(sx, sy, sz))
   }
   if (name === '_CATransform3DMakeTranslation') {
     const tx = g.double(0), ty = g.double(1), tz = g.double(2)
-    return write16([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1])
+    return write16(() => animationCore.transform3d_make_translation(tx, ty, tz))
   }
   if (name === '_CATransform3DMakeRotation') {
     const angle = g.double(0), ax = g.double(1), ay = g.double(2), az = g.double(3)
-    const len = Math.hypot(ax, ay, az)
-    if (len < 1e-12) return write16([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
-    const x = ax / len, y = ay / len, z = az / len
-    const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c
-    return write16([
-      t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
-      t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
-      t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0,
-      0, 0, 0, 1,
-    ])
+    return write16(() => animationCore.transform3d_make_rotation(angle, ax, ay, az))
   }
   if (name === '_CATransform3DMakeAffineTransform') {
     const src = g.x(0)
     const m = src ? Array.from({ length: 6 }, (_, i) => readDoubleMem(g, src + i * 8)) : [1, 0, 0, 1, 0, 0]
-    return write16([m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1])
+    return write16(() => animationCore.transform3d_make_affine(m[0], m[1], m[2], m[3], m[4], m[5]))
   }
   if (name === '_CATransform3DGetAffineTransform') {
     const src = g.x(0), dst = g.x(8)
-    const m = src ? Array.from({ length: 16 }, (_, i) => readDoubleMem(g, src + i * 8)) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-    const out = [m[0], m[1], m[4], m[5], m[12], m[13]]
-    if (dst) for (let i = 0; i < 6; i++) writeDoubleMem(g, dst + i * 8, out[i])
+    const m = src
+      ? Array.from({ length: 16 }, (_, i) => readDoubleMem(g, src + i * 8))
+      : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    animationCore.transform3d_get_affine(...m)
+    if (dst) {
+      const v = animationValues()
+      for (let i = 0; i < 6; i++) writeDoubleMem(g, dst + i * 8, v[i])
+    }
     return true
   }
   if (name === '_CATransform3DIsIdentity') {
     const src = g.x(0)
     if (!src) { g.ret(1); return true }
-    const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-    let ok = true
-    for (let i = 0; i < 16; i++) if (Math.abs(readDoubleMem(g, src + i * 8) - id[i]) > 1e-9) { ok = false; break }
-    g.ret(ok ? 1 : 0)
+    const m = Array.from({ length: 16 }, (_, i) => readDoubleMem(g, src + i * 8))
+    g.ret(animationCore.transform3d_is_identity(...m) ? 1 : 0)
     return true
   }
   return false
@@ -548,17 +545,9 @@ const quartz = motionBridge(createQuartz, ({ get, pin, current, send, motion, va
 
 function parseColorRGBA(css) {
   if (typeof css !== 'string') return null
-  const s = css.trim()
-  if ((s.length === 7 || s.length === 9) && s[0] === '#') {
-    const r = parseInt(s.slice(1, 3), 16)
-    const g = parseInt(s.slice(3, 5), 16)
-    const b = parseInt(s.slice(5, 7), 16)
-    const a = s.length === 9 ? parseInt(s.slice(7, 9), 16) / 255 : 1
-    return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null
-  }
-  const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s)
-  if (!m) return null
-  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]
+  if (!animationCore.parse_color_rgba(css)) return null
+  const v = animationValues()
+  return [v[0], v[1], v[2], v[3]]
 }
 
 function resolveRecColor(g, rec, key) {
@@ -607,12 +596,7 @@ function snapshotAnimatedState(g) {
   return snap
 }
 
-const UIVIEW_CURVES = [
-  { name: 'easeInEaseOut', c1x: 0.42, c1y: 0, c2x: 0.58, c2y: 1 },
-  { name: 'easeIn', c1x: 0.42, c1y: 0, c2x: 1, c2y: 1 },
-  { name: 'easeOut', c1x: 0, c1y: 0, c2x: 0.58, c2y: 1 },
-  { name: 'linear', c1x: 0, c1y: 0, c2x: 1, c2y: 1 },
-]
+const UIVIEW_CURVE_NAMES = ['easeInEaseOut', 'easeIn', 'easeOut', 'linear']
 
 export function recordUIViewAnimation(g, opts, animationsBlock, completionBlock) {
   const { duration = 0, delay = 0, damping = 1, velocity = 0, options = 0, spring = false, withoutAnimation = false, transition = false } = opts || {}
@@ -661,14 +645,18 @@ export function recordUIViewAnimation(g, opts, animationsBlock, completionBlock)
   const baseline = frameCtx.snapshot
   const now = typeof g._mediaTimeSec === 'number' && Number.isFinite(g._mediaTimeSec)
     ? g._mediaTimeSec : (performance.now() / 1000)
-  const curve = UIVIEW_CURVES[(Number(options) >>> 16) & 3] || UIVIEW_CURVES[0]
-  const timingFnPtr = g.object('CAMediaTimingFunction', { ...curve })
-  const d = Math.max(0.001, Number(duration))
-  const del = Math.max(0, Number(delay) || 0)
-  const dampRatio = Math.max(0.05, Math.min(2, Number(damping) || 1))
-  const omega = 4 / Math.max(0.05, d)
-  const stiffness = omega * omega
-  const springDamping = 2 * dampRatio * omega
+  const curveName = UIVIEW_CURVE_NAMES[(Number(options) >>> 16) & 3] || UIVIEW_CURVE_NAMES[0]
+  animationCore.timing_curve(curveName)
+  const tv = animationValues()
+  const timingFnPtr = g.object('CAMediaTimingFunction', {
+    name: curveName, c1x: tv[0], c1y: tv[1], c2x: tv[2], c2y: tv[3],
+  })
+  animationCore.uiview_spring_plan(duration, delay, damping)
+  const sv = animationValues()
+  const d = sv[0]
+  const del = sv[1]
+  const stiffness = sv[4]
+  const springDamping = sv[5]
 
   const tracker = completionBlock ? {
     block: retainBlock(g, completionBlock),

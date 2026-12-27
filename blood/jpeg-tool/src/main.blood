@@ -1,0 +1,2219 @@
+// Native Blood JPEG inspector, validator and baseline DCT encoder.
+// Pure Blood codec with no host imports.
+namespace jpeg_tool;
+
+struct ToolError {
+    message: str,
+    code: u8,
+}
+
+@derive(Copy)
+struct Comp {
+    id: u8,
+    h: u8,
+    v: u8,
+    q: u8,
+}
+
+struct JpegMeta {
+    has_soi: bool,
+    has_eoi: bool,
+    has_sof: bool,
+    has_sos: bool,
+    sof_marker: u8,
+    progressive: bool,
+    precision: u64,
+    width: u64,
+    height: u64,
+    components: u64,
+    comps: [Comp; 4],
+    subsampling: str,
+    orientation: u64,
+    has_app0: bool,
+    has_app1: bool,
+    has_jfif: bool,
+    has_exif: bool,
+    jfif_version: u64,
+    jfif_units: u64,
+    jfif_x_density: u64,
+    jfif_y_density: u64,
+    dqt_count: u64,
+    dht_count: u64,
+    dqt_mask: u64,
+    dht_mask: u64,
+    sos_count: u64,
+    scan_bytes: u64,
+    restart_interval: u64,
+    app0_count: u64,
+    app1_count: u64,
+    dqt_segments: u64,
+    dht_segments: u64,
+    sof_segments: u64,
+    sos_segments: u64,
+    trailing_bytes: u64,
+}
+
+struct PpmImage {
+    width: u64,
+    height: u64,
+    rgb: Vec<u8>,
+}
+
+struct HuffTable {
+    codes: [u16; 256],
+    lens: [u8; 256],
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    current: u8,
+    count: u8,
+}
+
+struct EncState {
+    y_dc: HuffTable,
+    uv_dc: HuffTable,
+    y_ac: HuffTable,
+    uv_ac: HuffTable,
+    y_quant: [u8; 64],
+    uv_quant: [u8; 64],
+    y_fdtbl: [f64; 64],
+    uv_fdtbl: [f64; 64],
+    bw: BitWriter,
+    dc_y: i64,
+    dc_u: i64,
+    dc_v: i64,
+}
+
+fn be16(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 8u64) | data[at + 1u64].to_u64()
+}
+
+fn be32(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 24u64) | (data[at + 1u64].to_u64() << 16u64) |
+        (data[at + 2u64].to_u64() << 8u64) | data[at + 3u64].to_u64()
+}
+
+fn le16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+fn le32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+fn tiff_u16(data: [u8], at: u64, little: bool) -> u64 {
+    if at + 2u64 > data.len() { return 0u64 }
+    if little { le16(data, at) } else { be16(data, at) }
+}
+
+fn tiff_u32(data: [u8], at: u64, little: bool) -> u64 {
+    if at + 4u64 > data.len() { return 0u64 }
+    if little { le32(data, at) } else { be32(data, at) }
+}
+
+fn bytes_eq(data: [u8], at: u64, text: str) -> bool {
+    let n = text.len();
+    if at + n > data.len() { return false }
+    let i = 0u64;
+    while i < n {
+        if data[at + i] != text.byte(i) { return false }
+        i += 1u64;
+    };
+    true
+}
+
+fn parse_exif_orientation(data: [u8], start: u64, end: u64) -> u64 {
+    if end - start < 14u64 { return 1u64 };
+    if !bytes_eq(data, start, "Exif") { return 1u64 };
+    let tiff = start + 6u64;
+    let b0 = data[tiff];
+    let b1 = data[tiff + 1u64];
+    let little = b0 == 73u8 && b1 == 73u8;
+    let big = b0 == 77u8 && b1 == 77u8;
+    if !little && !big { return 1u64 };
+    if tiff_u16(data, tiff + 2u64, little) != 42u64 { return 1u64 };
+    let ifd_rel = tiff_u32(data, tiff + 4u64, little);
+    if ifd_rel > end - tiff || tiff + ifd_rel + 2u64 > end { return 1u64 };
+    let ifd = tiff + ifd_rel;
+    let count = tiff_u16(data, ifd, little);
+    let i = 0u64;
+    while i < count {
+        let entry = ifd + 2u64 + i * 12u64;
+        if entry + 12u64 > end { break };
+        if tiff_u16(data, entry, little) == 274u64 {
+            let kind = tiff_u16(data, entry + 2u64, little);
+            let value = if kind == 3u64 {
+                tiff_u16(data, entry + 8u64, little)
+            } else if kind == 4u64 {
+                tiff_u32(data, entry + 8u64, little)
+            } else {
+                0u64
+            };
+            if value >= 1u64 && value <= 8u64 { return value }
+        };
+        i += 1u64;
+    };
+    1u64
+}
+
+fn parse_app0(data: [u8], start: u64, end: u64, mut meta: JpegMeta) {
+    meta.app0_count += 1u64;
+    meta.has_app0 = true;
+    if end - start >= 14u64 && bytes_eq(data, start, "JFIF") {
+        meta.has_jfif = true;
+        meta.jfif_version = (data[start + 5u64].to_u64() << 8u64) | data[start + 6u64].to_u64();
+        meta.jfif_units = data[start + 7u64].to_u64();
+        meta.jfif_x_density = be16(data, start + 8u64);
+        meta.jfif_y_density = be16(data, start + 10u64);
+    }
+}
+
+fn parse_dqt(data: [u8], start: u64, end: u64, mut meta: JpegMeta) fails { ToolError } {
+    meta.dqt_segments += 1u64;
+    let p = start;
+    while p < end {
+        let first = data[p];
+        p += 1u64;
+        let precision = (first >> 4u8) & 15u8;
+        let id = first & 15u8;
+        let size = if precision == 0u8 {
+            64u64
+        } else if precision == 1u8 {
+            128u64
+        } else {
+            fail ToolError { message: "Invalid JPEG quantization table precision.", code: 1u8 }
+        };
+        if id > 3u8 {
+            fail ToolError { message: "Unsupported JPEG quantization table identifier.", code: 1u8 }
+        };
+        if p + size > end {
+            fail ToolError { message: "Truncated JPEG quantization table.", code: 1u8 }
+        };
+        meta.dqt_mask |= 1u64 << id.to_u64();
+        meta.dqt_count += 1u64;
+        p += size;
+    };
+}
+
+fn parse_dht(data: [u8], start: u64, end: u64, mut meta: JpegMeta) fails { ToolError } {
+    meta.dht_segments += 1u64;
+    let p = start;
+    while p < end {
+        if p + 17u64 > end {
+            fail ToolError { message: "Truncated JPEG Huffman table.", code: 1u8 }
+        };
+        let selector = data[p];
+        let table_class = (selector >> 4u8) & 15u8;
+        let id = selector & 15u8;
+        if table_class > 1u8 || id > 3u8 {
+            fail ToolError { message: "Invalid JPEG Huffman table selector.", code: 1u8 }
+        };
+        p += 1u64;
+        let total = 0u64;
+        let i = 0u64;
+        while i < 16u64 {
+            total += data[p + i].to_u64();
+            i += 1u64;
+        };
+        p += 16u64;
+        if total > 256u64 || p + total > end {
+            fail ToolError { message: "Invalid JPEG Huffman table length.", code: 1u8 }
+        };
+        meta.dht_mask |= 1u64 << (table_class.to_u64() * 8u64 + id.to_u64());
+        meta.dht_count += 1u64;
+        p += total;
+    };
+}
+
+fn parse_sof(data: [u8], start: u64, end: u64, marker: u8, mut meta: JpegMeta) fails { ToolError } {
+    if meta.has_sof {
+        fail ToolError { message: "Duplicate JPEG frame header.", code: 1u8 }
+    };
+    if end - start < 6u64 {
+        fail ToolError { message: "Truncated JPEG frame header.", code: 1u8 }
+    };
+    let precision = data[start].to_u64();
+    let height = be16(data, start + 1u64);
+    let width = be16(data, start + 3u64);
+    let components = data[start + 5u64].to_u64();
+    if precision != 8u64 {
+        fail ToolError { message: "Only 8-bit JPEG frames are supported.", code: 1u8 }
+    };
+    if width == 0u64 || height == 0u64 {
+        fail ToolError { message: "JPEG dimensions must be nonzero.", code: 1u8 }
+    };
+    if components == 0u64 || components > 4u64 {
+        fail ToolError { message: "Unsupported JPEG component count.", code: 1u8 }
+    };
+    if end - start != 6u64 + components * 3u64 {
+        fail ToolError { message: "Invalid JPEG frame header length.", code: 1u8 }
+    };
+    meta.has_sof = true;
+    meta.sof_marker = marker;
+    meta.progressive = marker == 194u8;
+    meta.precision = precision;
+    meta.width = width;
+    meta.height = height;
+    meta.components = components;
+    meta.sof_segments += 1u64;
+    let p = start + 6u64;
+    let i = 0u64;
+    while i < components {
+        let id = data[p];
+        let hv = data[p + 1u64];
+        let q = data[p + 2u64];
+        let h = (hv >> 4u8) & 15u8;
+        let v = hv & 15u8;
+        if h == 0u8 || v == 0u8 || h > 4u8 || v > 4u8 || q > 3u8 {
+            fail ToolError { message: "Invalid JPEG component sampling or quantization selector.", code: 1u8 }
+        };
+        let j = 0u64;
+        while j < i {
+            if meta.comps[j].id == id {
+                fail ToolError { message: "Duplicate JPEG component identifier.", code: 1u8 }
+            };
+            j += 1u64;
+        };
+        meta.comps[i] = Comp { id, h, v, q };
+        p += 3u64;
+        i += 1u64;
+    };
+    let yh = meta.comps[0].h;
+    let yv = meta.comps[0].v;
+    if yh == 1u8 && yv == 1u8 { meta.subsampling = "4:4:4" }
+    else if yh == 2u8 && yv == 2u8 { meta.subsampling = "4:2:0" }
+    else if yh == 2u8 && yv == 1u8 { meta.subsampling = "4:2:2" }
+    else if yh == 1u8 && yv == 2u8 { meta.subsampling = "4:4:0" }
+    else if yh == 4u8 && yv == 1u8 { meta.subsampling = "4:1:1" }
+    else if yh == 4u8 && yv == 2u8 { meta.subsampling = "4:1:0" }
+    else { meta.subsampling = "${yh}:${yv}" };
+}
+
+fn find_component(meta: JpegMeta, id: u8) -> u64 {
+    let i = 0u64;
+    while i < meta.components {
+        if meta.comps[i].id == id { return i }
+        i += 1u64;
+    };
+    99u64
+}
+
+fn parse_sos(data: [u8], start: u64, end: u64, mut meta: JpegMeta) fails { ToolError } {
+    if !meta.has_sof {
+        fail ToolError { message: "JPEG scan appears before frame header.", code: 1u8 }
+    };
+    if end - start < 4u64 {
+        fail ToolError { message: "Truncated JPEG scan header.", code: 1u8 }
+    };
+    let count = data[start].to_u64();
+    if count == 0u64 || count > meta.components {
+        fail ToolError { message: "Invalid JPEG scan component count.", code: 1u8 }
+    };
+    if end - start != 4u64 + count * 2u64 {
+        fail ToolError { message: "Invalid JPEG scan header length.", code: 1u8 }
+    };
+    meta.has_sos = true;
+    meta.sos_count += 1u64;
+    meta.sos_segments += 1u64;
+    let p = start + 1u64;
+    let i = 0u64;
+    while i < count {
+        let cid = data[p];
+        let tables = data[p + 1u64];
+        let comp = find_component(meta, cid);
+        if comp >= meta.components {
+            fail ToolError { message: "JPEG scan references an unknown component.", code: 1u8 }
+        };
+        let dc_id = (tables >> 4u8) & 15u8;
+        let ac_id = tables & 15u8;
+        if dc_id > 3u8 || ac_id > 3u8 {
+            fail ToolError { message: "Invalid JPEG scan Huffman selector.", code: 1u8 }
+        };
+        let spectral_start = data[start + 1u64 + count * 2u64];
+        let spectral_end = data[start + 2u64 + count * 2u64];
+        let has_dc = (meta.dht_mask & (1u64 << dc_id.to_u64())) != 0u64;
+        let has_ac = (meta.dht_mask & (1u64 << (8u64 + ac_id.to_u64()))) != 0u64;
+        let needs_dc = spectral_start == 0u8;
+        let needs_ac = spectral_end > 0u8;
+        if (needs_dc && !has_dc) || (needs_ac && !has_ac) {
+            fail ToolError { message: "JPEG scan references a missing Huffman table.", code: 1u8 }
+        };
+        p += 2u64;
+        i += 1u64;
+    };
+}
+
+fn validate_meta(meta: JpegMeta) fails { ToolError } {
+    if !meta.has_soi { fail ToolError { message: "Missing JPEG SOI marker.", code: 1u8 } };
+    if !meta.has_sof { fail ToolError { message: "Missing JPEG frame header.", code: 1u8 } };
+    if !meta.has_sos { fail ToolError { message: "Missing JPEG scan header.", code: 1u8 } };
+    if !meta.has_eoi { fail ToolError { message: "Missing JPEG EOI marker.", code: 1u8 } };
+    if meta.sof_marker != 192u8 && meta.sof_marker != 194u8 {
+        fail ToolError { message: "Unsupported JPEG frame marker.", code: 1u8 }
+    };
+    if meta.dqt_count == 0u64 {
+        fail ToolError { message: "Missing JPEG quantization tables.", code: 1u8 }
+    };
+    if meta.dht_count == 0u64 {
+        fail ToolError { message: "Missing JPEG Huffman tables.", code: 1u8 }
+    };
+    let i = 0u64;
+    while i < meta.components {
+        let q = meta.comps[i].q.to_u64();
+        if (meta.dqt_mask & (1u64 << q)) == 0u64 {
+            fail ToolError { message: "JPEG component references a missing quantization table.", code: 1u8 }
+        };
+        i += 1u64;
+    };
+    if meta.scan_bytes == 0u64 {
+        fail ToolError { message: "JPEG scan contains no entropy-coded data.", code: 1u8 }
+    };
+}
+
+pub fn parse_jpeg(data: [u8]) -> JpegMeta fails { ToolError } {
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
+        fail ToolError { message: "Invalid JPEG SOI signature.", code: 1u8 }
+    };
+    let meta = JpegMeta {
+        has_soi: true,
+        has_eoi: false,
+        has_sof: false,
+        has_sos: false,
+        sof_marker: 0u8,
+        progressive: false,
+        precision: 0u64,
+        width: 0u64,
+        height: 0u64,
+        components: 0u64,
+        comps: [Comp { id: 0u8, h: 1u8, v: 1u8, q: 0u8 }; 4],
+        subsampling: "",
+        orientation: 1u64,
+        has_app0: false,
+        has_app1: false,
+        has_jfif: false,
+        has_exif: false,
+        jfif_version: 0u64,
+        jfif_units: 0u64,
+        jfif_x_density: 1u64,
+        jfif_y_density: 1u64,
+        dqt_count: 0u64,
+        dht_count: 0u64,
+        dqt_mask: 0u64,
+        dht_mask: 0u64,
+        sos_count: 0u64,
+        scan_bytes: 0u64,
+        restart_interval: 0u64,
+        app0_count: 0u64,
+        app1_count: 0u64,
+        dqt_segments: 0u64,
+        dht_segments: 0u64,
+        sof_segments: 0u64,
+        sos_segments: 0u64,
+        trailing_bytes: 0u64,
+    };
+    let pos = 2u64;
+    let limit = data.len();
+    while pos < limit {
+        if data[pos] != 255u8 {
+            fail ToolError { message: "Expected JPEG marker prefix.", code: 1u8 }
+        };
+        let p = pos;
+        while p < limit && data[p] == 255u8 { p += 1u64 };
+        if p >= limit {
+            fail ToolError { message: "Truncated JPEG marker.", code: 1u8 }
+        };
+        let marker = data[p];
+        p += 1u64;
+        if marker == 217u8 {
+            meta.has_eoi = true;
+            meta.trailing_bytes = limit - p;
+            pos = limit;
+            break;
+        };
+        if marker == 216u8 {
+            fail ToolError { message: "Unexpected nested JPEG SOI marker.", code: 1u8 }
+        };
+        if marker == 0u8 {
+            fail ToolError { message: "Invalid JPEG marker 0x00.", code: 1u8 }
+        };
+        if marker == 1u8 || (marker >= 208u8 && marker <= 215u8) {
+            fail ToolError { message: "Unexpected standalone JPEG marker outside scan.", code: 1u8 }
+        };
+        if p + 2u64 > limit {
+            fail ToolError { message: "Truncated JPEG segment length.", code: 1u8 }
+        };
+        let seg_len = be16(data, p);
+        if seg_len < 2u64 {
+            fail ToolError { message: "Invalid JPEG segment length.", code: 1u8 }
+        };
+        let start = p + 2u64;
+        let end = p + seg_len;
+        if end > limit {
+            fail ToolError { message: "Truncated JPEG segment.", code: 1u8 }
+        };
+        if marker == 224u8 {
+            parse_app0(data, start, end, mut meta);
+            pos = end;
+        } else if marker == 225u8 {
+            meta.app1_count += 1u64;
+            meta.has_app1 = true;
+            if parse_exif_orientation(data, start, end) >= 1u64 &&
+                end - start >= 14u64 && bytes_eq(data, start, "Exif") {
+                meta.has_exif = true;
+                meta.orientation = parse_exif_orientation(data, start, end);
+            };
+            pos = end;
+        } else if marker == 219u8 {
+            parse_dqt(data, start, end, mut meta)?;
+            pos = end;
+        } else if marker == 196u8 {
+            parse_dht(data, start, end, mut meta)?;
+            pos = end;
+        } else if marker == 192u8 || marker == 194u8 {
+            parse_sof(data, start, end, marker, mut meta)?;
+            pos = end;
+        } else if marker == 193u8 || marker == 195u8 || marker == 197u8 ||
+            marker == 198u8 || marker == 199u8 || marker == 201u8 || marker == 202u8 ||
+            marker == 203u8 || marker == 205u8 || marker == 206u8 || marker == 207u8 {
+            fail ToolError { message: "Unsupported JPEG frame marker.", code: 1u8 }
+        } else if marker == 218u8 {
+            parse_sos(data, start, end, mut meta)?;
+            let scan_start = end;
+            let q = scan_start;
+            let stopped = false;
+            while q < limit {
+                if data[q] != 255u8 {
+                    q += 1u64;
+                    continue;
+                };
+                let ff_at = q;
+                while q < limit && data[q] == 255u8 { q += 1u64 };
+                if q >= limit {
+                    fail ToolError { message: "Truncated JPEG entropy scan.", code: 1u8 }
+                };
+                let next = data[q];
+                if next == 0u8 {
+                    q += 1u64;
+                } else if next >= 208u8 && next <= 215u8 {
+                    q += 1u64;
+                } else {
+                    // Entropy-coded data ends at the next non-stuffed, non-restart marker.
+                    meta.scan_bytes += ff_at - scan_start;
+                    pos = ff_at;
+                    stopped = true;
+                    break;
+                }
+            };
+            if !stopped {
+                fail ToolError { message: "Truncated JPEG entropy scan.", code: 1u8 }
+            };
+        } else if marker == 221u8 {
+            if seg_len != 4u64 {
+                fail ToolError { message: "Invalid JPEG restart interval segment.", code: 1u8 }
+            };
+            meta.restart_interval = be16(data, start);
+            pos = end;
+        } else if marker == 254u8 || (marker >= 225u8 && marker <= 239u8) {
+            pos = end;
+        } else if marker == 218u8 {
+            fail ToolError { message: "Invalid JPEG scan marker.", code: 1u8 }
+        } else {
+            // Other application/comment markers are structurally skippable.
+            pos = end;
+        };
+    };
+    validate_meta(meta)?;
+    meta
+}
+
+fn json_escape(text: str) -> str {
+    let out = "";
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { out.push("\\\"") }
+        else if c == 92u8 { out.push("\\\\") }
+        else if c == 10u8 { out.push("\\n") }
+        else if c == 13u8 { out.push("\\r") }
+        else if c == 9u8 { out.push("\\t") }
+        else { out.push(text[i..i + 1u64].clone()) };
+        i += 1u64;
+    };
+    out
+}
+
+fn bool_json(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub fn inspect_json(meta: JpegMeta, size: u64) -> str {
+    let out = "{";
+    out.push("\"format\":\"jpeg\",");
+    out.push("\"valid\":true,");
+    out.push("\"width\":${meta.width},");
+    out.push("\"height\":${meta.height},");
+    out.push("\"components\":${meta.components},");
+    out.push("\"precision\":${meta.precision},");
+    out.push("\"bitsPerSample\":${meta.precision},");
+    out.push("\"subsampling\":\"${json_escape(meta.subsampling)}\",");
+    out.push("\"progressive\":${bool_json(meta.progressive)},");
+    out.push("\"sof\":\"${if meta.progressive { "SOF2" } else { "SOF0" }}\",");
+    out.push("\"sofMarker\":${meta.sof_marker},");
+    out.push("\"orientation\":${meta.orientation},");
+    out.push("\"exifOrientation\":${meta.orientation},");
+    out.push("\"hasExif\":${bool_json(meta.has_exif)},");
+    out.push("\"hasJfif\":${bool_json(meta.has_jfif)},");
+    out.push("\"hasApp0\":${bool_json(meta.has_app0)},");
+    out.push("\"hasApp1\":${bool_json(meta.has_app1)},");
+    out.push("\"hasDqt\":${bool_json(meta.dqt_count > 0u64)},");
+    out.push("\"hasDht\":${bool_json(meta.dht_count > 0u64)},");
+    out.push("\"hasSos\":${bool_json(meta.has_sos)},");
+    out.push("\"hasEoi\":${bool_json(meta.has_eoi)},");
+    out.push("\"dqtCount\":${meta.dqt_count},");
+    out.push("\"dhtCount\":${meta.dht_count},");
+    out.push("\"sosCount\":${meta.sos_count},");
+    out.push("\"scanCount\":${meta.sos_count},");
+    out.push("\"scanBytes\":${meta.scan_bytes},");
+    out.push("\"restartInterval\":${meta.restart_interval},");
+    out.push("\"app0Count\":${meta.app0_count},");
+    out.push("\"app1Count\":${meta.app1_count},");
+    out.push("\"dqtSegments\":${meta.dqt_segments},");
+    out.push("\"dhtSegments\":${meta.dht_segments},");
+    out.push("\"sofSegments\":${meta.sof_segments},");
+    out.push("\"sosSegments\":${meta.sos_segments},");
+    out.push("\"trailingBytes\":${meta.trailing_bytes},");
+    out.push("\"fileSize\":${size},");
+    out.push("\"bytes\":${size},");
+    out.push("\"jfif\":{\"version\":${meta.jfif_version},\"units\":${meta.jfif_units},");
+    out.push("\"x_density\":${meta.jfif_x_density},\"y_density\":${meta.jfif_y_density}},");
+    out.push("\"componentInfo\":[");
+    let i = 0u64;
+    while i < meta.components {
+        if i > 0u64 { out.push(",") };
+        let c = meta.comps[i];
+        out.push("{\"id\":${c.id.to_u64()},\"h\":${c.h.to_u64()},\"v\":${c.v.to_u64()},\"q\":${c.q.to_u64()}}");
+        i += 1u64;
+    };
+    out.push("]}");
+    out
+}
+
+pub fn inspect_text(meta: JpegMeta, size: u64) -> str {
+    let out = "";
+    out.push("JPEG image\n");
+    out.push("format: jpeg\n");
+    out.push("width: ${meta.width}\n");
+    out.push("height: ${meta.height}\n");
+    out.push("components: ${meta.components}\n");
+    out.push("subsampling: ${meta.subsampling}\n");
+    out.push("precision: ${meta.precision}\n");
+    out.push("orientation: ${meta.orientation}\n");
+    out.push("exifOrientation: ${meta.orientation}\n");
+    out.push("progressive: ${bool_json(meta.progressive)}\n");
+    out.push("sof: ${if meta.progressive { "SOF2" } else { "SOF0" }}\n");
+    out.push("jfif: ${bool_json(meta.has_jfif)}\n");
+    out.push("hasExif: ${bool_json(meta.has_exif)}\n");
+    out.push("dqtCount: ${meta.dqt_count}\n");
+    out.push("dhtCount: ${meta.dht_count}\n");
+    out.push("sosCount: ${meta.sos_count}\n");
+    out.push("scanBytes: ${meta.scan_bytes}\n");
+    out.push("restartInterval: ${meta.restart_interval}\n");
+    out.push("size: ${size}\n");
+    let i = 0u64;
+    while i < meta.components {
+        let c = meta.comps[i];
+        out.push("component ${i}: id=${c.id.to_u64()} sampling=${c.h.to_u64()}x${c.v.to_u64()} qtable=${c.q.to_u64()}\n");
+        i += 1u64;
+    };
+    out
+}
+
+fn zigzag_table() -> [u8; 64] {
+    [0u8, 1u8, 5u8, 6u8, 14u8, 15u8, 27u8, 28u8,
+     2u8, 4u8, 7u8, 13u8, 16u8, 26u8, 29u8, 42u8,
+     3u8, 8u8, 12u8, 17u8, 25u8, 30u8, 41u8, 43u8,
+     9u8, 11u8, 18u8, 24u8, 31u8, 40u8, 44u8, 53u8,
+     10u8, 19u8, 23u8, 32u8, 39u8, 45u8, 52u8, 54u8,
+     20u8, 22u8, 33u8, 38u8, 46u8, 51u8, 55u8, 60u8,
+     21u8, 34u8, 37u8, 47u8, 50u8, 56u8, 59u8, 61u8,
+     35u8, 36u8, 48u8, 49u8, 57u8, 58u8, 62u8, 63u8]
+}
+
+fn y_quant_base() -> [u64; 64] {
+    [16u64, 11u64, 10u64, 16u64, 24u64, 40u64, 51u64, 61u64,
+     12u64, 12u64, 14u64, 19u64, 26u64, 58u64, 60u64, 55u64,
+     14u64, 13u64, 16u64, 24u64, 40u64, 57u64, 69u64, 56u64,
+     14u64, 17u64, 22u64, 29u64, 51u64, 87u64, 80u64, 62u64,
+     18u64, 22u64, 37u64, 56u64, 68u64, 109u64, 103u64, 77u64,
+     24u64, 35u64, 55u64, 64u64, 81u64, 104u64, 113u64, 92u64,
+     49u64, 64u64, 78u64, 87u64, 103u64, 121u64, 120u64, 101u64,
+     72u64, 92u64, 95u64, 98u64, 112u64, 100u64, 103u64, 99u64]
+}
+
+fn uv_quant_base() -> [u64; 64] {
+    [17u64, 18u64, 24u64, 47u64, 99u64, 99u64, 99u64, 99u64,
+     18u64, 21u64, 26u64, 66u64, 99u64, 99u64, 99u64, 99u64,
+     24u64, 26u64, 56u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+     47u64, 66u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+     99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+     99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+     99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+     99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64]
+}
+
+fn aasf_table() -> [f64; 8] {
+    [1.0f64, 1.387039845f64, 1.306562965f64, 1.175875602f64,
+     1.0f64, 0.785694958f64, 0.541196100f64, 0.275899379f64]
+}
+
+fn dc_lum_counts() -> [u8; 16] {
+    [0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+fn dc_chrom_counts() -> [u8; 16] {
+    [0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+fn ac_lum_counts() -> [u8; 16] {
+    [0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8]
+}
+
+fn ac_chrom_counts() -> [u8; 16] {
+    [0u8, 2u8, 1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8]
+}
+
+fn dc_values() -> [u8; 12] {
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+}
+
+fn ac_lum_values() -> [u8; 162] {
+    [0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x04u8, 0x11u8, 0x05u8, 0x12u8,
+     0x21u8, 0x31u8, 0x41u8, 0x06u8, 0x13u8, 0x51u8, 0x61u8, 0x07u8,
+     0x22u8, 0x71u8, 0x14u8, 0x32u8, 0x81u8, 0x91u8, 0xa1u8, 0x08u8,
+     0x23u8, 0x42u8, 0xb1u8, 0xc1u8, 0x15u8, 0x52u8, 0xd1u8, 0xf0u8,
+     0x24u8, 0x33u8, 0x62u8, 0x72u8, 0x82u8, 0x09u8, 0x0au8, 0x16u8,
+     0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+     0x29u8, 0x2au8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8,
+     0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8,
+     0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8,
+     0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8,
+     0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8,
+     0x7au8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8,
+     0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8,
+     0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8,
+     0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8,
+     0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8, 0xc4u8, 0xc5u8,
+     0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8, 0xd3u8, 0xd4u8,
+     0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8, 0xe1u8, 0xe2u8,
+     0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8, 0xeau8,
+     0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+     0xf9u8, 0xfau8]
+}
+
+fn ac_chrom_values() -> [u8; 162] {
+    [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x11u8, 0x04u8, 0x05u8, 0x21u8,
+     0x31u8, 0x06u8, 0x12u8, 0x41u8, 0x51u8, 0x07u8, 0x61u8, 0x71u8,
+     0x13u8, 0x22u8, 0x32u8, 0x81u8, 0x08u8, 0x14u8, 0x42u8, 0x91u8,
+     0xa1u8, 0xb1u8, 0xc1u8, 0x09u8, 0x23u8, 0x33u8, 0x52u8, 0xf0u8,
+     0x15u8, 0x62u8, 0x72u8, 0xd1u8, 0x0au8, 0x16u8, 0x24u8, 0x34u8,
+     0xe1u8, 0x25u8, 0xf1u8, 0x17u8, 0x18u8, 0x19u8, 0x1au8, 0x26u8,
+     0x27u8, 0x28u8, 0x29u8, 0x2au8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+     0x39u8, 0x3au8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+     0x49u8, 0x4au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+     0x59u8, 0x5au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+     0x69u8, 0x6au8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8,
+     0x79u8, 0x7au8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+     0x88u8, 0x89u8, 0x8au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8,
+     0x97u8, 0x98u8, 0x99u8, 0x9au8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8,
+     0xa6u8, 0xa7u8, 0xa8u8, 0xa9u8, 0xaau8, 0xb2u8, 0xb3u8, 0xb4u8,
+     0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8, 0xb9u8, 0xbau8, 0xc2u8, 0xc3u8,
+     0xc4u8, 0xc5u8, 0xc6u8, 0xc7u8, 0xc8u8, 0xc9u8, 0xcau8, 0xd2u8,
+     0xd3u8, 0xd4u8, 0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8, 0xd9u8, 0xdau8,
+     0xe2u8, 0xe3u8, 0xe4u8, 0xe5u8, 0xe6u8, 0xe7u8, 0xe8u8, 0xe9u8,
+     0xeau8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8,
+     0xf9u8, 0xfau8]
+}
+
+fn build_huff(counts: [u8; 16], values: [u8]) -> HuffTable {
+    let codes = [0u16; 256];
+    let lens = [0u8; 256];
+    let code = 0u32;
+    let index = 0u64;
+    let k = 0u64;
+    while k < 16u64 {
+        let n = counts[k].to_u64();
+        let j = 0u64;
+        while j < n {
+            let sym = values[index].to_u64();
+            codes[sym] = code.to_u16();
+            lens[sym] = (k + 1u64).to_u8();
+            index += 1u64;
+            code += 1u32;
+            j += 1u64;
+        };
+        code = code << 1u32;
+        k += 1u64;
+    };
+    HuffTable { codes, lens }
+}
+
+fn quant_table(base: [u64; 64], sf: u64) -> [u8; 64] {
+    let q = [0u8; 64];
+    let zz = zigzag_table();
+    let i = 0u64;
+    while i < 64u64 {
+        let t = (base[i] * sf + 50u64) / 100u64;
+        let v = if t < 1u64 { 1u64 } else if t > 255u64 { 255u64 } else { t };
+        q[zz[i].to_u64()] = v.to_u8();
+        i += 1u64;
+    };
+    q
+}
+
+fn fdtbl_table(q: [u8; 64]) -> [f64; 64] {
+    let f = [0.0f64; 64];
+    let zz = zigzag_table();
+    let aasf = aasf_table();
+    let k = 0u64;
+    while k < 64u64 {
+        let row = k / 8u64;
+        let col = k % 8u64;
+        let qv = q[zz[k].to_u64()].to_f64();
+        f[k] = 1.0f64 / (qv * aasf[row] * aasf[col] * 8.0f64);
+        k += 1u64;
+    };
+    f
+}
+
+fn write_u16_be(mut out: Vec<u8>, value: u64) {
+    out.push_byte(((value >> 8u64) & 255u64).to_u8());
+    out.push_byte((value & 255u64).to_u8());
+}
+
+fn write_dqt_entry(mut out: Vec<u8>, id: u8, table: [u8; 64]) {
+    let first = id;
+    out.push_byte(first);
+    let i = 0u64;
+    while i < 64u64 {
+        out.push_byte(table[i]);
+        i += 1u64;
+    };
+}
+
+fn write_dht_entry(mut out: Vec<u8>, selector: u8, counts: [u8; 16], values: [u8]) {
+    out.push_byte(selector);
+    let i = 0u64;
+    while i < 16u64 {
+        out.push_byte(counts[i]);
+        i += 1u64;
+    };
+    let n = values.len();
+    let j = 0u64;
+    while j < n {
+        out.push_byte(values[j]);
+        j += 1u64;
+    };
+}
+
+fn write_headers(quality: u64, width: u64, height: u64, y_quant: [u8; 64], uv_quant: [u8; 64]) -> Vec<u8> {
+    let out = Vec.with_capacity(1024u64 + width * height * 3u64);
+    write_u16_be(mut out, 0xFFD8u64);
+
+    // APP0 JFIF 1.01, square pixels, no thumbnail.
+    write_u16_be(mut out, 0xFFE0u64);
+    write_u16_be(mut out, 16u64);
+    out.push_byte(74u8);
+    out.push_byte(70u8);
+    out.push_byte(73u8);
+    out.push_byte(70u8);
+    out.push_byte(0u8);
+    out.push_byte(1u8);
+    out.push_byte(1u8);
+    out.push_byte(0u8);
+    write_u16_be(mut out, 1u64);
+    write_u16_be(mut out, 1u64);
+    out.push_byte(0u8);
+    out.push_byte(0u8);
+
+    // DQT with both 8-bit tables in one segment.
+    write_u16_be(mut out, 0xFFDBu64);
+    write_u16_be(mut out, 132u64);
+    write_dqt_entry(mut out, 0u8, y_quant);
+    write_dqt_entry(mut out, 1u8, uv_quant);
+
+    // SOF0 baseline, 8-bit, 4:4:4 YCbCr.
+    write_u16_be(mut out, 0xFFC0u64);
+    write_u16_be(mut out, 17u64);
+    out.push_byte(8u8);
+    write_u16_be(mut out, height);
+    write_u16_be(mut out, width);
+    out.push_byte(3u8);
+    out.push_byte(1u8);
+    out.push_byte(0x11u8);
+    out.push_byte(0u8);
+    out.push_byte(2u8);
+    out.push_byte(0x11u8);
+    out.push_byte(1u8);
+    out.push_byte(3u8);
+    out.push_byte(0x11u8);
+    out.push_byte(1u8);
+
+    // DHT with standard luminance/chrominance DC and AC tables.
+    write_u16_be(mut out, 0xFFC4u64);
+    write_u16_be(mut out, 0x01A2u64);
+    let dc_counts = dc_lum_counts();
+    let dc_values_local = dc_values();
+    write_dht_entry(mut out, 0u8, dc_counts, dc_values_local);
+    let ac_lum_counts_local = ac_lum_counts();
+    let ac_lum_values_local = ac_lum_values();
+    write_dht_entry(mut out, 0x10u8, ac_lum_counts_local, ac_lum_values_local);
+    let dc_chrom_counts_local = dc_chrom_counts();
+    write_dht_entry(mut out, 1u8, dc_chrom_counts_local, dc_values_local);
+    let ac_chrom_counts_local = ac_chrom_counts();
+    let ac_chrom_values_local = ac_chrom_values();
+    write_dht_entry(mut out, 0x11u8, ac_chrom_counts_local, ac_chrom_values_local);
+
+    // SOS for baseline interleaved scan.
+    write_u16_be(mut out, 0xFFDAu64);
+    write_u16_be(mut out, 12u64);
+    out.push_byte(3u8);
+    out.push_byte(1u8);
+    out.push_byte(0u8);
+    out.push_byte(2u8);
+    out.push_byte(0x11u8);
+    out.push_byte(3u8);
+    out.push_byte(0x11u8);
+    out.push_byte(0u8);
+    out.push_byte(0x3Fu8);
+    out.push_byte(0u8);
+    let _ = quality;
+    out
+}
+
+fn bw_write_bits(mut bw: BitWriter, value: u64, count: u64) {
+    let i = 0u64;
+    while i < count {
+        let shift = count - 1u64 - i;
+        bw.current = bw.current << 1u8;
+        if ((value >> shift) & 1u64) != 0u64 {
+            bw.current |= 1u8;
+        };
+        bw.count += 1u8;
+        if bw.count == 8u8 {
+            if bw.current == 255u8 {
+                bw.bytes.push_byte(255u8);
+                bw.bytes.push_byte(0u8);
+            } else {
+                bw.bytes.push_byte(bw.current);
+            };
+            bw.current = 0u8;
+            bw.count = 0u8;
+        };
+        i += 1u64;
+    };
+}
+
+fn magnitude_category(value: i64) -> u64 {
+    let a = if value < 0i64 { 0i64 - value } else { value };
+    let cat = 0u64;
+    let t = a;
+    while t > 0i64 {
+        cat += 1u64;
+        t = t >> 1i64;
+    };
+    cat
+}
+
+fn magnitude_bits(value: i64, category: u64) -> u64 {
+    if value >= 0i64 {
+        value.to_u64()
+    } else {
+        (value + ((1i64 << category.to_i64()) - 1i64)).to_u64()
+    }
+}
+
+fn fdct_quant(mut data: [f64; 64], fdtbl: [f64; 64], mut out: [i64; 64]) {
+    let row = 0u64;
+    while row < 8u64 {
+        let off = row * 8u64;
+        let d0 = data[off];
+        let d1 = data[off + 1u64];
+        let d2 = data[off + 2u64];
+        let d3 = data[off + 3u64];
+        let d4 = data[off + 4u64];
+        let d5 = data[off + 5u64];
+        let d6 = data[off + 6u64];
+        let d7 = data[off + 7u64];
+        let tmp0 = d0 + d7;
+        let tmp7 = d0 - d7;
+        let tmp1 = d1 + d6;
+        let tmp6 = d1 - d6;
+        let tmp2 = d2 + d5;
+        let tmp5 = d2 - d5;
+        let tmp3 = d3 + d4;
+        let tmp4 = d3 - d4;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        data[off] = tmp10 + tmp11;
+        data[off + 4u64] = tmp10 - tmp11;
+        let z1 = (tmp12 + tmp13) * 0.707106781f64;
+        data[off + 2u64] = tmp13 + z1;
+        data[off + 6u64] = tmp13 - z1;
+        let o10 = tmp4 + tmp5;
+        let o11 = tmp5 + tmp6;
+        let o12 = tmp6 + tmp7;
+        let z5 = (o10 - o12) * 0.382683433f64;
+        let z2 = 0.541196100f64 * o10 + z5;
+        let z4 = 1.306562965f64 * o12 + z5;
+        let z3 = o11 * 0.707106781f64;
+        let z11 = tmp7 + z3;
+        let z13 = tmp7 - z3;
+        data[off + 5u64] = z13 + z2;
+        data[off + 3u64] = z13 - z2;
+        data[off + 1u64] = z11 + z4;
+        data[off + 7u64] = z11 - z4;
+        row += 1u64;
+    };
+    let col = 0u64;
+    while col < 8u64 {
+        let off = col;
+        let d0 = data[off];
+        let d1 = data[off + 8u64];
+        let d2 = data[off + 16u64];
+        let d3 = data[off + 24u64];
+        let d4 = data[off + 32u64];
+        let d5 = data[off + 40u64];
+        let d6 = data[off + 48u64];
+        let d7 = data[off + 56u64];
+        let tmp0 = d0 + d7;
+        let tmp7 = d0 - d7;
+        let tmp1 = d1 + d6;
+        let tmp6 = d1 - d6;
+        let tmp2 = d2 + d5;
+        let tmp5 = d2 - d5;
+        let tmp3 = d3 + d4;
+        let tmp4 = d3 - d4;
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+        data[off] = tmp10 + tmp11;
+        data[off + 32u64] = tmp10 - tmp11;
+        let z1 = (tmp12 + tmp13) * 0.707106781f64;
+        data[off + 16u64] = tmp13 + z1;
+        data[off + 48u64] = tmp13 - z1;
+        let o10 = tmp4 + tmp5;
+        let o11 = tmp5 + tmp6;
+        let o12 = tmp6 + tmp7;
+        let z5 = (o10 - o12) * 0.382683433f64;
+        let z2 = 0.541196100f64 * o10 + z5;
+        let z4 = 1.306562965f64 * o12 + z5;
+        let z3 = o11 * 0.707106781f64;
+        let z11 = tmp7 + z3;
+        let z13 = tmp7 - z3;
+        data[off + 40u64] = z13 + z2;
+        data[off + 24u64] = z13 - z2;
+        data[off + 8u64] = z11 + z4;
+        data[off + 56u64] = z11 - z4;
+        col += 1u64;
+    };
+    let i = 0u64;
+    while i < 64u64 {
+        let v = data[i] * fdtbl[i];
+        out[i] = if v > 0.0f64 {
+            (v + 0.5f64).to_i64()
+        } else {
+            (v - 0.5f64).to_i64()
+        };
+        i += 1u64;
+    };
+}
+
+fn ac_huff_lookup(st: EncState, kind: u64, sym: u64) -> (u16, u8) {
+    if kind == 0u64 {
+        (st.y_ac.codes[sym], st.y_ac.lens[sym])
+    } else {
+        (st.uv_ac.codes[sym], st.uv_ac.lens[sym])
+    }
+}
+
+fn dc_huff_lookup(st: EncState, kind: u64, sym: u64) -> (u16, u8) {
+    if kind == 0u64 {
+        (st.y_dc.codes[sym], st.y_dc.lens[sym])
+    } else {
+        (st.uv_dc.codes[sym], st.uv_dc.lens[sym])
+    }
+}
+
+fn write_ac(mut st: EncState, kind: u64, sym: u64) {
+    let pair = ac_huff_lookup(st, kind, sym);
+    bw_write_bits(mut st.bw, pair.0.to_u64(), pair.1.to_u64());
+}
+
+fn write_dc(mut st: EncState, kind: u64, sym: u64, bits: u64, has_bits: bool) {
+    let pair = dc_huff_lookup(st, kind, sym);
+    bw_write_bits(mut st.bw, pair.0.to_u64(), pair.1.to_u64());
+    if has_bits {
+        bw_write_bits(mut st.bw, bits, sym);
+    };
+}
+
+fn encode_du(mut st: EncState, mut data: [f64; 64], kind: u64) -> i64 {
+    let fdtbl = if kind == 0u64 { st.y_fdtbl } else { st.uv_fdtbl };
+    let coeff = [0i64; 64];
+    fdct_quant(mut data, fdtbl, mut coeff);
+    let zz = zigzag_table();
+    let du = [0i64; 64];
+    let j = 0u64;
+    while j < 64u64 {
+        du[zz[j].to_u64()] = coeff[j];
+        j += 1u64;
+    };
+    let prev_dc = if kind == 0u64 { st.dc_y } else if kind == 1u64 { st.dc_u } else { st.dc_v };
+    let diff = du[0] - prev_dc;
+    let cat = magnitude_category(diff);
+    if diff == 0i64 {
+        write_dc(mut st, kind, 0u64, 0u64, false);
+    } else {
+        write_dc(mut st, kind, cat, magnitude_bits(diff, cat), true);
+    };
+    let end0 = 63u64;
+    while end0 > 0u64 && du[end0] == 0i64 {
+        end0 -= 1u64;
+    };
+    if end0 == 0u64 {
+        write_ac(mut st, kind, 0u64);
+    } else {
+        let i = 1u64;
+        while i <= end0 {
+            let start = i;
+            while i <= end0 && du[i] == 0i64 { i += 1u64 };
+            let zeros = i - start;
+            let left = zeros;
+            while left >= 16u64 {
+                write_ac(mut st, kind, 0xF0u64);
+                left -= 16u64;
+            };
+            let value = du[i];
+            let ac_cat = magnitude_category(value);
+            let sym = (left << 4u64) + ac_cat;
+            let pair = ac_huff_lookup(st, kind, sym);
+            bw_write_bits(mut st.bw, pair.0.to_u64(), pair.1.to_u64());
+            bw_write_bits(mut st.bw, magnitude_bits(value, ac_cat), ac_cat);
+            i += 1u64;
+        };
+        if end0 != 63u64 {
+            write_ac(mut st, kind, 0u64);
+        };
+    };
+    if kind == 0u64 {
+        st.dc_y = du[0];
+    } else if kind == 1u64 {
+        st.dc_u = du[0];
+    } else {
+        st.dc_v = du[0];
+    };
+    du[0]
+}
+
+fn finish_bitwriter(mut bw: BitWriter) {
+    // Mirror jpeg-js: always flush a full or partial fill byte of ones.
+    let remaining = 8u8 - bw.count;
+    bw_write_bits(mut bw, (1u64 << remaining.to_u64()) - 1u64, remaining.to_u64());
+    bw.bytes.push_byte(255u8);
+    bw.bytes.push_byte(217u8);
+}
+
+fn clamp_quality(quality: u64) -> u64 {
+    if quality < 1u64 { 1u64 } else if quality > 100u64 { 100u64 } else { quality }
+}
+
+pub fn encode_jpeg_rgb(width: u64, height: u64, rgb: [u8], quality_in: u64) -> Vec<u8> fails { ToolError } {
+    if width == 0u64 || height == 0u64 {
+        fail ToolError { message: "JPEG dimensions must be nonzero.", code: 1u8 }
+    };
+    if width > 65535u64 || height > 65535u64 {
+        fail ToolError { message: "JPEG dimensions exceed 65535 pixels.", code: 1u8 }
+    };
+    if rgb.len() < width * height * 3u64 {
+        fail ToolError { message: "RGB pixel buffer is too short.", code: 1u8 }
+    };
+    let quality = clamp_quality(quality_in);
+    let sf = if quality < 50u64 {
+        5000u64 / quality
+    } else {
+        200u64 - quality * 2u64
+    };
+    let y_quant = quant_table(y_quant_base(), sf);
+    let uv_quant = quant_table(uv_quant_base(), sf);
+    let y_fdtbl = fdtbl_table(y_quant);
+    let uv_fdtbl = fdtbl_table(uv_quant);
+
+    let bw = BitWriter {
+        bytes: write_headers(quality, width, height, y_quant, uv_quant),
+        current: 0u8,
+        count: 0u8,
+    };
+    let st = EncState {
+        y_dc: build_huff(dc_lum_counts(), dc_values()),
+        uv_dc: build_huff(dc_chrom_counts(), dc_values()),
+        y_ac: build_huff(ac_lum_counts(), ac_lum_values()),
+        uv_ac: build_huff(ac_chrom_counts(), ac_chrom_values()),
+        y_quant,
+        uv_quant,
+        y_fdtbl,
+        uv_fdtbl,
+        bw,
+        dc_y: 0i64,
+        dc_u: 0i64,
+        dc_v: 0i64,
+    };
+    let yrow = 0u64;
+    while yrow < height {
+        let xrow = 0u64;
+        while xrow < width {
+            let ydu = [0.0f64; 64];
+            let udu = [0.0f64; 64];
+            let vdu = [0.0f64; 64];
+            let pos = 0u64;
+            while pos < 64u64 {
+                let br = pos / 8u64;
+                let bc = pos % 8u64;
+                let sx = xrow + bc;
+                let sy = yrow + br;
+                let px = if sx >= width { width - 1u64 } else { sx };
+                let py = if sy >= height { height - 1u64 } else { sy };
+                let at = (py * width + px) * 3u64;
+                let r = rgb[at].to_i64();
+                let g = rgb[at + 1u64].to_i64();
+                let b = rgb[at + 2u64].to_i64();
+                let yy = ((19595i64 * r + 38470i64 * g + 7471i64 * b + 32768i64) >> 16i64) - 128i64;
+                let uu = ((-11059i64 * r - 21709i64 * g + 32768i64 * b + 8421375i64) >> 16i64) - 128i64;
+                let vv = ((32768i64 * r - 27439i64 * g - 5329i64 * b + 8421375i64) >> 16i64) - 128i64;
+                ydu[pos] = yy.to_f64();
+                udu[pos] = uu.to_f64();
+                vdu[pos] = vv.to_f64();
+                pos += 1u64;
+            };
+            let _ = encode_du(mut st, mut ydu, 0u64);
+            let _ = encode_du(mut st, mut udu, 1u64);
+            let _ = encode_du(mut st, mut vdu, 2u64);
+            xrow += 8u64;
+        };
+        yrow += 8u64;
+    };
+    finish_bitwriter(mut st.bw);
+    st.bw.bytes
+}
+
+pub fn solid_rgb(width: u64, height: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let pixels = Vec.with_capacity(width * height * 3u64);
+    let count = width * height;
+    let i = 0u64;
+    while i < count {
+        pixels.push_byte(r);
+        pixels.push_byte(g);
+        pixels.push_byte(b);
+        i += 1u64;
+    };
+    pixels
+}
+
+fn skip_ws_comments(data: [u8], pos: u64) -> u64 {
+    let p = pos;
+    while p < data.len() {
+        let c = data[p];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p += 1u64;
+        } else if c == 35u8 {
+            while p < data.len() && data[p] != 10u8 { p += 1u64 };
+        } else {
+            break;
+        };
+    };
+    p
+}
+
+fn ppm_token(data: [u8], pos: u64) -> (str, u64) fails { ToolError } {
+    let p = skip_ws_comments(data, pos);
+    let start = p;
+    while p < data.len() {
+        let c = data[p];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 35u8 { break };
+        p += 1u64;
+    };
+    if p == start {
+        fail ToolError { message: "Malformed PPM header.", code: 1u8 }
+    };
+    let token = try {
+        std.text.from_utf8_slice(data[start..p])?
+    } catch {
+        _ => fail ToolError { message: "Malformed PPM text token.", code: 1u8 },
+    };
+    (token, p)
+}
+
+fn parse_u64_arg(text: str, label: str) -> u64 fails { ToolError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail ToolError { message: "Invalid ${label}: ${text}", code: 1u8 },
+    }
+}
+
+pub fn parse_ppm(data: [u8]) -> PpmImage fails { ToolError } {
+    let (magic, pos1) = ppm_token(data, 0u64)?;
+    let (wtext, pos2) = ppm_token(data, pos1)?;
+    let (htext, pos3) = ppm_token(data, pos2)?;
+    let (mtext, pos4) = ppm_token(data, pos3)?;
+    let width = parse_u64_arg(wtext, "PPM width")?;
+    let height = parse_u64_arg(htext, "PPM height")?;
+    let maxval = parse_u64_arg(mtext, "PPM maxval")?;
+    if width == 0u64 || height == 0u64 || width > 65535u64 || height > 65535u64 {
+        fail ToolError { message: "PPM dimensions must be between 1 and 65535.", code: 1u8 }
+    };
+    if maxval != 255u64 {
+        fail ToolError { message: "Only 8-bit PPM files with maxval 255 are supported.", code: 1u8 }
+    };
+    let rgb = Vec.with_capacity(width * height * 3u64);
+    if magic == "P6" {
+        // P6 has a single whitespace separator after maxval; binary data may
+        // itself begin with whitespace or '#', so do not skip further bytes.
+        if pos4 >= data.len() || !(data[pos4] == 32u8 || data[pos4] == 9u8 ||
+            data[pos4] == 10u8 || data[pos4] == 13u8) {
+            fail ToolError { message: "Malformed P6 header separator.", code: 1u8 }
+        };
+        let p = pos4 + 1u64;
+        if data[pos4] == 13u8 && p < data.len() && data[p] == 10u8 { p += 1u64 };
+        let need = width * height * 3u64;
+        if data.len() < p + need {
+            fail ToolError { message: "Truncated PPM pixel data.", code: 1u8 }
+        };
+        let i = 0u64;
+        while i < need {
+            rgb.push_byte(data[p + i]);
+            i += 1u64;
+        };
+    } else if magic == "P3" {
+        let p = pos4;
+        let count = width * height * 3u64;
+        let i = 0u64;
+        while i < count {
+            let (tok, next) = ppm_token(data, p)?;
+            let v = parse_u64_arg(tok, "PPM sample")?;
+            if v > 255u64 {
+                fail ToolError { message: "PPM sample exceeds maxval.", code: 1u8 }
+            };
+            rgb.push_byte(v.to_u8());
+            p = next;
+            i += 1u64;
+        };
+    } else {
+        fail ToolError { message: "Unsupported PPM format: expected P6 or P3.", code: 1u8 }
+    };
+    PpmImage { width, height, rgb }
+}
+
+
+struct DecHuff {
+    counts: [u8; 16],
+    values: [u8; 256],
+    total: u64,
+}
+
+struct DecState {
+    width: u64,
+    height: u64,
+    components: u64,
+    comps: [Comp; 4],
+    max_h: u64,
+    max_v: u64,
+    quant: [u16; 256],
+    huff: [DecHuff; 8],
+    scan_count: u64,
+    scan_idx: [u64; 4],
+    scan_dc: [u8; 4],
+    scan_ac: [u8; 4],
+    scan_start: u64,
+    scan_end: u64,
+    restart_interval: u64,
+    has_sof: bool,
+    has_sos: bool,
+    has_eoi: bool,
+}
+
+@derive(Copy)
+struct BitReader {
+    pos: u64,
+    end: u64,
+    buf: u64,
+    bits: u8,
+}
+
+fn zero_dec_huff() -> DecHuff {
+    DecHuff { counts: [0u8; 16], values: [0u8; 256], total: 0u64 }
+}
+
+fn zigzag_to_natural() -> [u8; 64] {
+    [0u8, 1u8, 8u8, 16u8, 9u8, 2u8, 3u8, 10u8,
+     17u8, 24u8, 32u8, 25u8, 18u8, 11u8, 4u8, 5u8,
+     12u8, 19u8, 26u8, 33u8, 40u8, 48u8, 41u8, 34u8,
+     27u8, 20u8, 13u8, 6u8, 7u8, 14u8, 21u8, 28u8,
+     35u8, 42u8, 49u8, 56u8, 57u8, 50u8, 43u8, 36u8,
+     29u8, 22u8, 15u8, 23u8, 30u8, 37u8, 44u8, 51u8,
+     58u8, 59u8, 52u8, 45u8, 38u8, 31u8, 39u8, 46u8,
+     53u8, 60u8, 61u8, 54u8, 47u8, 55u8, 62u8, 63u8]
+}
+
+fn find_comp_in(comps: [Comp; 4], count: u64, id: u8) -> u64 {
+    let i = 0u64;
+    while i < count {
+        if comps[i].id == id { return i }
+        i += 1u64;
+    };
+    99u64
+}
+
+fn parse_decode_setup(data: [u8]) -> DecState fails { ToolError } {
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
+        fail ToolError { message: "Invalid JPEG SOI signature.", code: 1u8 }
+    };
+    let state = DecState {
+        width: 0u64,
+        height: 0u64,
+        components: 0u64,
+        comps: [Comp { id: 0u8, h: 1u8, v: 1u8, q: 0u8 }; 4],
+        max_h: 1u64,
+        max_v: 1u64,
+        quant: [0u16; 256],
+        huff: [zero_dec_huff(), zero_dec_huff(), zero_dec_huff(), zero_dec_huff(), zero_dec_huff(), zero_dec_huff(), zero_dec_huff(), zero_dec_huff()],
+        scan_count: 0u64,
+        scan_idx: [0u64; 4],
+        scan_dc: [0u8; 4],
+        scan_ac: [0u8; 4],
+        scan_start: 0u64,
+        scan_end: 0u64,
+        restart_interval: 0u64,
+        has_sof: false,
+        has_sos: false,
+        has_eoi: false,
+    };
+    let pos = 2u64;
+    let limit = data.len();
+    let zz = zigzag_table();
+    while pos < limit {
+        if data[pos] != 255u8 {
+            fail ToolError { message: "Expected JPEG marker prefix.", code: 1u8 }
+        };
+        let p = pos;
+        while p < limit && data[p] == 255u8 { p += 1u64 };
+        if p >= limit {
+            fail ToolError { message: "Truncated JPEG marker.", code: 1u8 }
+        };
+        let marker = data[p];
+        p += 1u64;
+        if marker == 217u8 {
+            state.has_eoi = true;
+            pos = limit;
+            break;
+        };
+        if marker == 216u8 || marker == 0u8 {
+            fail ToolError { message: "Invalid JPEG marker.", code: 1u8 }
+        };
+        if p + 2u64 > limit {
+            fail ToolError { message: "Truncated JPEG segment length.", code: 1u8 }
+        };
+        let seg_len = be16(data, p);
+        if seg_len < 2u64 {
+            fail ToolError { message: "Invalid JPEG segment length.", code: 1u8 }
+        };
+        let start = p + 2u64;
+        let end = p + seg_len;
+        if end > limit {
+            fail ToolError { message: "Truncated JPEG segment.", code: 1u8 }
+        };
+        if marker == 219u8 {
+            let q = start;
+            while q < end {
+                let first = data[q];
+                q += 1u64;
+                let precision = (first >> 4u8) & 15u8;
+                let id = first & 15u8;
+                if precision != 0u8 || id > 3u8 {
+                    fail ToolError { message: "Unsupported JPEG quantization table for baseline decode.", code: 1u8 }
+                };
+                if q + 64u64 > end {
+                    fail ToolError { message: "Truncated JPEG quantization table.", code: 1u8 }
+                };
+                let base = id.to_u64() * 64u64;
+                let i = 0u64;
+                while i < 64u64 {
+                    state.quant[base + i] = data[q + zz[i].to_u64()].to_u16();
+                    i += 1u64;
+                };
+                q += 64u64;
+            };
+            pos = end;
+        } else if marker == 196u8 {
+            let q = start;
+            while q < end {
+                if q + 17u64 > end {
+                    fail ToolError { message: "Truncated JPEG Huffman table.", code: 1u8 }
+                };
+                let selector = data[q];
+                let table_class = (selector >> 4u8) & 15u8;
+                let id = selector & 15u8;
+                if table_class > 1u8 || id > 3u8 {
+                    fail ToolError { message: "Invalid JPEG Huffman table selector.", code: 1u8 }
+                };
+                q += 1u64;
+                let counts = [0u8; 16];
+                let total = 0u64;
+                let i = 0u64;
+                while i < 16u64 {
+                    counts[i] = data[q + i];
+                    total += data[q + i].to_u64();
+                    i += 1u64;
+                };
+                q += 16u64;
+                if total > 256u64 || q + total > end {
+                    fail ToolError { message: "Invalid JPEG Huffman table length.", code: 1u8 }
+                };
+                let values = [0u8; 256];
+                let j = 0u64;
+                while j < total {
+                    values[j] = data[q + j];
+                    j += 1u64;
+                };
+                let idx = table_class.to_u64() * 4u64 + id.to_u64();
+                state.huff[idx] = DecHuff { counts, values, total };
+                q += total;
+            };
+            pos = end;
+        } else if marker == 192u8 {
+            if state.has_sof {
+                fail ToolError { message: "Duplicate JPEG frame header.", code: 1u8 }
+            };
+            if end - start < 6u64 {
+                fail ToolError { message: "Truncated JPEG frame header.", code: 1u8 }
+            };
+            if data[start] != 8u8 {
+                fail ToolError { message: "Only 8-bit JPEG frames can be decoded.", code: 1u8 }
+            };
+            let height = be16(data, start + 1u64);
+            let width = be16(data, start + 3u64);
+            let count = data[start + 5u64].to_u64();
+            if width == 0u64 || height == 0u64 {
+                fail ToolError { message: "JPEG dimensions must be nonzero.", code: 1u8 }
+            };
+            if count != 1u64 && count != 3u64 {
+                fail ToolError { message: "Baseline decode supports grayscale or YCbCr JPEGs.", code: 1u8 }
+            };
+            if end - start != 6u64 + count * 3u64 {
+                fail ToolError { message: "Invalid JPEG frame header length.", code: 1u8 }
+            };
+            state.width = width;
+            state.height = height;
+            state.components = count;
+            state.has_sof = true;
+            let max_h = 1u64;
+            let max_v = 1u64;
+            let off = start + 6u64;
+            let i = 0u64;
+            while i < count {
+                let id = data[off];
+                let hv = data[off + 1u64];
+                let qid = data[off + 2u64];
+                let h = (hv >> 4u8) & 15u8;
+                let v = hv & 15u8;
+                if h == 0u8 || v == 0u8 || h > 4u8 || v > 4u8 || qid > 3u8 {
+                    fail ToolError { message: "Invalid JPEG component sampling.", code: 1u8 }
+                };
+                state.comps[i] = Comp { id, h, v, q: qid };
+                if h.to_u64() > max_h { max_h = h.to_u64() };
+                if v.to_u64() > max_v { max_v = v.to_u64() };
+                off += 3u64;
+                i += 1u64;
+            };
+            state.max_h = max_h;
+            state.max_v = max_v;
+            pos = end;
+        } else if marker == 194u8 {
+            fail ToolError { message: "Progressive JPEG decoding is not supported by decode.", code: 1u8 }
+        } else if marker == 193u8 || marker == 195u8 || marker == 197u8 ||
+            marker == 198u8 || marker == 199u8 || marker == 201u8 || marker == 202u8 ||
+            marker == 203u8 || marker == 205u8 || marker == 206u8 || marker == 207u8 {
+            fail ToolError { message: "Unsupported JPEG frame marker.", code: 1u8 }
+        } else if marker == 218u8 {
+            if !state.has_sof {
+                fail ToolError { message: "JPEG scan appears before frame header.", code: 1u8 }
+            };
+            if state.has_sos {
+                fail ToolError { message: "Multiple JPEG scans are not supported by decode.", code: 1u8 }
+            };
+            if end - start < 4u64 {
+                fail ToolError { message: "Truncated JPEG scan header.", code: 1u8 }
+            };
+            let count = data[start].to_u64();
+            if count != state.components {
+                fail ToolError { message: "Baseline decode requires an interleaved scan.", code: 1u8 }
+            };
+            if end - start != 4u64 + count * 2u64 {
+                fail ToolError { message: "Invalid JPEG scan header length.", code: 1u8 }
+            };
+            let spectral_start = data[start + 1u64 + count * 2u64];
+            let spectral_end = data[start + 2u64 + count * 2u64];
+            let approx = data[start + 3u64 + count * 2u64];
+            if spectral_start != 0u8 || spectral_end != 63u8 || approx != 0u8 {
+                fail ToolError { message: "Unsupported JPEG scan parameters.", code: 1u8 }
+            };
+            let off = start + 1u64;
+            let i = 0u64;
+            while i < count {
+                let cid = data[off];
+                let tables = data[off + 1u64];
+                let ci = find_comp_in(state.comps, state.components, cid);
+                if ci >= state.components {
+                    fail ToolError { message: "JPEG scan references an unknown component.", code: 1u8 }
+                };
+                let dc_id = (tables >> 4u8) & 15u8;
+                let ac_id = tables & 15u8;
+                if dc_id > 3u8 || ac_id > 3u8 {
+                    fail ToolError { message: "Invalid JPEG scan Huffman selector.", code: 1u8 }
+                };
+                if state.huff[dc_id.to_u64()].total == 0u64 ||
+                    state.huff[4u64 + ac_id.to_u64()].total == 0u64 {
+                    fail ToolError { message: "JPEG scan references a missing Huffman table.", code: 1u8 }
+                };
+                state.scan_idx[i] = ci;
+                state.scan_dc[i] = dc_id;
+                state.scan_ac[i] = ac_id;
+                off += 2u64;
+                i += 1u64;
+            };
+            state.scan_count = count;
+            state.has_sos = true;
+            state.scan_start = end;
+            let q = end;
+            let stopped = false;
+            while q < limit {
+                if data[q] != 255u8 {
+                    q += 1u64;
+                    continue;
+                };
+                let ff_at = q;
+                while q < limit && data[q] == 255u8 { q += 1u64 };
+                if q >= limit {
+                    fail ToolError { message: "Truncated JPEG entropy scan.", code: 1u8 }
+                };
+                let next = data[q];
+                if next == 0u8 {
+                    q += 1u64;
+                } else if next >= 208u8 && next <= 215u8 {
+                    q += 1u64;
+                } else {
+                    state.scan_end = ff_at;
+                    pos = ff_at;
+                    stopped = true;
+                    break;
+                };
+            };
+            if !stopped {
+                fail ToolError { message: "Truncated JPEG entropy scan.", code: 1u8 }
+            };
+        } else if marker == 221u8 {
+            if seg_len != 4u64 {
+                fail ToolError { message: "Invalid JPEG restart interval segment.", code: 1u8 }
+            };
+            state.restart_interval = be16(data, start);
+            pos = end;
+        } else if marker == 224u8 || marker == 225u8 || marker == 254u8 || marker == 238u8 {
+            pos = end;
+        } else if (marker >= 208u8 && marker <= 215u8) {
+            fail ToolError { message: "Unexpected restart marker outside scan.", code: 1u8 }
+        } else {
+            pos = end;
+        };
+    };
+    if !state.has_sof || !state.has_sos || !state.has_eoi {
+        fail ToolError { message: "Incomplete JPEG structure for decode.", code: 1u8 }
+    };
+    if state.scan_end <= state.scan_start {
+        fail ToolError { message: "JPEG scan contains no entropy-coded data.", code: 1u8 }
+    };
+    state
+}
+
+fn br_read_bit(data: [u8], mut br: BitReader) -> u64 fails { ToolError } {
+    if br.bits == 0u8 {
+        if br.pos >= br.end {
+            fail ToolError { message: "Truncated JPEG entropy data.", code: 1u8 }
+        };
+        let b = data[br.pos];
+        if b == 255u8 {
+            if br.pos + 1u64 >= br.end {
+                fail ToolError { message: "Truncated JPEG byte stuffing.", code: 1u8 }
+            };
+            if data[br.pos + 1u64] != 0u8 {
+                fail ToolError { message: "Unexpected marker inside JPEG entropy data.", code: 1u8 }
+            };
+            br.pos += 2u64;
+        } else {
+            br.pos += 1u64;
+        };
+        br.buf = b.to_u64();
+        br.bits = 8u8;
+    };
+    br.bits -= 1u8;
+    (br.buf >> br.bits.to_u64()) & 1u64
+}
+
+fn br_read_bits(data: [u8], mut br: BitReader, count: u64) -> u64 fails { ToolError } {
+    let value = 0u64;
+    let i = 0u64;
+    while i < count {
+        value = (value << 1u64) | br_read_bit(data, mut br)?;
+        i += 1u64;
+    };
+    value
+}
+
+fn br_align_restart(data: [u8], mut br: BitReader) needs { } fails { ToolError } {
+    br.bits = 0u8;
+    br.buf = 0u64;
+    if br.pos + 1u64 > data.len() {
+        fail ToolError { message: "Missing JPEG restart marker.", code: 1u8 }
+    };
+    if data[br.pos] != 255u8 || data[br.pos + 1u64] < 208u8 || data[br.pos + 1u64] > 215u8 {
+        fail ToolError { message: "Invalid JPEG restart marker.", code: 1u8 }
+    };
+    br.pos += 2u64;
+}
+
+fn dec_huff_symbol(data: [u8], mut br: BitReader, state: DecState, table_idx: u64) -> u64 fails { ToolError } {
+    let code = 0u64;
+    let first = 0u64;
+    let index = 0u64;
+    let len = 1u64;
+    while len <= 16u64 {
+        code = (code << 1u64) | br_read_bit(data, mut br)?;
+        let count = state.huff[table_idx].counts[len - 1u64].to_u64();
+        if code >= first && code < first + count {
+            let at = index + (code - first);
+            if at >= state.huff[table_idx].total {
+                fail ToolError { message: "Invalid JPEG Huffman symbol.", code: 1u8 }
+            };
+            return state.huff[table_idx].values[at].to_u64()
+        };
+        index += count;
+        first = (first + count) << 1u64;
+        len += 1u64;
+    };
+    fail ToolError { message: "Invalid JPEG Huffman code.", code: 1u8 }
+}
+
+fn extend_sign(bits: u64, category: u64) -> i64 {
+    let v = bits.to_i64();
+    let half = 1i64 << (category - 1u64).to_i64();
+    if v >= half { v } else { v - ((1i64 << category.to_i64()) - 1i64) }
+}
+
+fn idct_block(zz: [i64; 64], quant: [u16; 256], qbase: u64, mut out: [u8; 64]) {
+    let p = [0i64; 64];
+    let i = 0u64;
+    while i < 64u64 {
+        p[i] = zz[i] * quant[qbase + i].to_i64();
+        i += 1u64;
+    };
+    let row = 0u64;
+    while row < 8u64 {
+        let r = row * 8u64;
+        if p[r + 1u64] == 0i64 && p[r + 2u64] == 0i64 && p[r + 3u64] == 0i64 &&
+            p[r + 4u64] == 0i64 && p[r + 5u64] == 0i64 && p[r + 6u64] == 0i64 &&
+            p[r + 7u64] == 0i64 {
+            let t = (5793i64 * p[r] + 512i64) >> 10i64;
+            let k = 0u64;
+            while k < 8u64 { p[r + k] = t; k += 1u64 };
+        } else {
+            let v0 = (5793i64 * p[r] + 128i64) >> 8i64;
+            let v1 = (5793i64 * p[r + 4u64] + 128i64) >> 8i64;
+            let v2 = p[r + 2u64];
+            let v3 = p[r + 6u64];
+            let v4 = (2896i64 * (p[r + 1u64] - p[r + 7u64]) + 128i64) >> 8i64;
+            let v7 = (2896i64 * (p[r + 1u64] + p[r + 7u64]) + 128i64) >> 8i64;
+            let v5 = p[r + 3u64] << 4i64;
+            let v6 = p[r + 5u64] << 4i64;
+            let t0 = (v0 - v1 + 1i64) >> 1i64;
+            let a0 = (v0 + v1 + 1i64) >> 1i64;
+            let a1 = t0;
+            let t1 = (v2 * 3784i64 + v3 * 1567i64 + 128i64) >> 8i64;
+            let a2 = (v2 * 1567i64 - v3 * 3784i64 + 128i64) >> 8i64;
+            let a3 = t1;
+            let t2 = (v4 - v6 + 1i64) >> 1i64;
+            let a4 = (v4 + v6 + 1i64) >> 1i64;
+            let a6 = t2;
+            let t3 = (v7 + v5 + 1i64) >> 1i64;
+            let a5 = (v7 - v5 + 1i64) >> 1i64;
+            let a7 = t3;
+            let t4 = (a0 - a3 + 1i64) >> 1i64;
+            let b0 = (a0 + a3 + 1i64) >> 1i64;
+            let b3 = t4;
+            let t5 = (a1 - a2 + 1i64) >> 1i64;
+            let b1 = (a1 + a2 + 1i64) >> 1i64;
+            let b2 = t5;
+            let t6 = (a4 * 2276i64 + a7 * 3406i64 + 2048i64) >> 12i64;
+            let b4 = (a4 * 3406i64 - a7 * 2276i64 + 2048i64) >> 12i64;
+            let b7 = t6;
+            let t7 = (a5 * 799i64 + a6 * 4017i64 + 2048i64) >> 12i64;
+            let b5 = (a5 * 4017i64 - a6 * 799i64 + 2048i64) >> 12i64;
+            let b6 = t7;
+            p[r] = b0 + b7;
+            p[r + 7u64] = b0 - b7;
+            p[r + 1u64] = b1 + b6;
+            p[r + 6u64] = b1 - b6;
+            p[r + 2u64] = b2 + b5;
+            p[r + 5u64] = b2 - b5;
+            p[r + 3u64] = b3 + b4;
+            p[r + 4u64] = b3 - b4;
+        };
+        row += 1u64;
+    };
+    let col = 0u64;
+    while col < 8u64 {
+        if p[8u64 + col] == 0i64 && p[16u64 + col] == 0i64 && p[24u64 + col] == 0i64 &&
+            p[32u64 + col] == 0i64 && p[40u64 + col] == 0i64 && p[48u64 + col] == 0i64 &&
+            p[56u64 + col] == 0i64 {
+            let t = (5793i64 * p[col] + 8192i64) >> 14i64;
+            let k = 0u64;
+            while k < 8u64 { p[k * 8u64 + col] = t; k += 1u64 };
+        } else {
+            let v0 = (5793i64 * p[col] + 2048i64) >> 12i64;
+            let v1 = (5793i64 * p[32u64 + col] + 2048i64) >> 12i64;
+            let v2 = p[16u64 + col];
+            let v3 = p[48u64 + col];
+            let v4 = (2896i64 * (p[8u64 + col] - p[56u64 + col]) + 2048i64) >> 12i64;
+            let v7 = (2896i64 * (p[8u64 + col] + p[56u64 + col]) + 2048i64) >> 12i64;
+            let v5 = p[24u64 + col];
+            let v6 = p[40u64 + col];
+            let t0 = (v0 - v1 + 1i64) >> 1i64;
+            let a0 = (v0 + v1 + 1i64) >> 1i64;
+            let a1 = t0;
+            let t1 = (v2 * 3784i64 + v3 * 1567i64 + 2048i64) >> 12i64;
+            let a2 = (v2 * 1567i64 - v3 * 3784i64 + 2048i64) >> 12i64;
+            let a3 = t1;
+            let t2 = (v4 - v6 + 1i64) >> 1i64;
+            let a4 = (v4 + v6 + 1i64) >> 1i64;
+            let a6 = t2;
+            let t3 = (v7 + v5 + 1i64) >> 1i64;
+            let a5 = (v7 - v5 + 1i64) >> 1i64;
+            let a7 = t3;
+            let t4 = (a0 - a3 + 1i64) >> 1i64;
+            let b0 = (a0 + a3 + 1i64) >> 1i64;
+            let b3 = t4;
+            let t5 = (a1 - a2 + 1i64) >> 1i64;
+            let b1 = (a1 + a2 + 1i64) >> 1i64;
+            let b2 = t5;
+            let t6 = (a4 * 2276i64 + a7 * 3406i64 + 2048i64) >> 12i64;
+            let b4 = (a4 * 3406i64 - a7 * 2276i64 + 2048i64) >> 12i64;
+            let b7 = t6;
+            let t7 = (a5 * 799i64 + a6 * 4017i64 + 2048i64) >> 12i64;
+            let b5 = (a5 * 4017i64 - a6 * 799i64 + 2048i64) >> 12i64;
+            let b6 = t7;
+            p[col] = b0 + b7;
+            p[56u64 + col] = b0 - b7;
+            p[8u64 + col] = b1 + b6;
+            p[48u64 + col] = b1 - b6;
+            p[16u64 + col] = b2 + b5;
+            p[40u64 + col] = b2 - b5;
+            p[24u64 + col] = b3 + b4;
+            p[32u64 + col] = b3 - b4;
+        };
+        col += 1u64;
+    };
+    let j = 0u64;
+    while j < 64u64 {
+        let sample = 128i64 + ((p[j] + 8i64) >> 4i64);
+        out[j] = if sample < 0i64 { 0u8 } else if sample > 255i64 { 255u8 } else { sample.to_u8() };
+        j += 1u64;
+    };
+}
+
+fn decode_block(
+    data: [u8],
+    mut br: BitReader,
+    state: DecState,
+    ci: u64,
+    scan_slot: u64,
+    prev_dc: i64,
+    mut out: [u8; 64],
+) -> i64 fails { ToolError } {
+    let zz = [0i64; 64];
+    let dc_id = state.scan_dc[scan_slot].to_u64();
+    let ac_id = state.scan_ac[scan_slot].to_u64();
+    let cat = dec_huff_symbol(data, mut br, state, dc_id)?;
+    if cat > 11u64 {
+        fail ToolError { message: "Invalid JPEG DC coefficient category.", code: 1u8 }
+    };
+    let diff = if cat == 0u64 {
+        0i64
+    } else {
+        extend_sign(br_read_bits(data, mut br, cat)?, cat)
+    };
+    let dc = prev_dc + diff;
+    zz[0] = dc;
+    let unzig = zigzag_to_natural();
+    let k = 1u64;
+    while k < 64u64 {
+        let rs = dec_huff_symbol(data, mut br, state, 4u64 + ac_id)?;
+        let size = rs & 15u64;
+        let run = rs >> 4u64;
+        if size == 0u64 {
+            if run < 15u64 { break };
+            k += 16u64;
+        } else {
+            k += run;
+            if k >= 64u64 {
+                fail ToolError { message: "JPEG AC coefficient run exceeds block.", code: 1u8 }
+            };
+            let bits = br_read_bits(data, mut br, size)?;
+            zz[unzig[k].to_u64()] = extend_sign(bits, size);
+            k += 1u64;
+        };
+    };
+    let qbase = state.comps[ci].q.to_u64() * 64u64;
+    idct_block(zz, state.quant, qbase, mut out);
+    dc
+}
+
+fn clamp_channel(v: f64) -> u8 {
+    if v < 0.0f64 { 0u8 } else if v > 255.0f64 { 255u8 } else { v.to_u8() }
+}
+
+pub fn decode_jpeg_rgb(data: [u8]) -> PpmImage fails { ToolError } {
+    let state = parse_decode_setup(data)?;
+    if state.width * state.height > 16777216u64 {
+        fail ToolError { message: "JPEG image is too large to decode.", code: 1u8 }
+    };
+    let mcu_w = state.max_h * 8u64;
+    let mcu_h = state.max_v * 8u64;
+    let mcu_cols = (state.width + mcu_w - 1u64) / mcu_w;
+    let mcu_rows = (state.height + mcu_h - 1u64) / mcu_h;
+    let offsets = [0u64; 4];
+    let plane_w = [0u64; 4];
+    let total = 0u64;
+    let ci = 0u64;
+    while ci < state.components {
+        let c = state.comps[ci];
+        let pw = mcu_cols * 8u64 * c.h.to_u64();
+        let ph = mcu_rows * 8u64 * c.v.to_u64();
+        offsets[ci] = total;
+        plane_w[ci] = pw;
+        total += pw * ph;
+        ci += 1u64;
+    };
+    let planes = Vec.with_capacity(total);
+    let z = 0u64;
+    while z < total {
+        planes.push_byte(0u8);
+        z += 1u64;
+    };
+    let br = BitReader { pos: state.scan_start, end: state.scan_end, buf: 0u64, bits: 0u8 };
+    let preds = [0i64; 4];
+    let mcu_row = 0u64;
+    let mcu_index = 0u64;
+    while mcu_row < mcu_rows {
+        let mcu_col = 0u64;
+        while mcu_col < mcu_cols {
+            if state.restart_interval > 0u64 && mcu_index > 0u64 &&
+                mcu_index % state.restart_interval == 0u64 {
+                br_align_restart(data, mut br)?;
+                let r = 0u64;
+                while r < 4u64 {
+                    preds[r] = 0i64;
+                    r += 1u64;
+                };
+            };
+            let slot = 0u64;
+            while slot < state.scan_count {
+                let ci2 = state.scan_idx[slot];
+                let comp = state.comps[ci2];
+                let vv = 0u64;
+                while vv < comp.v.to_u64() {
+                    let hh = 0u64;
+                    while hh < comp.h.to_u64() {
+                        let samples = [0u8; 64];
+                        let new_dc = decode_block(data, mut br, state, ci2, slot, preds[ci2], mut samples)?;
+                        preds[ci2] = new_dc;
+                        let block_row = mcu_row * comp.v.to_u64() + vv;
+                        let block_col = mcu_col * comp.h.to_u64() + hh;
+                        let pw = plane_w[ci2];
+                        let base = offsets[ci2] + block_row * 8u64 * pw + block_col * 8u64;
+                        let by = 0u64;
+                        while by < 8u64 {
+                            let bx = 0u64;
+                            while bx < 8u64 {
+                                planes[base + by * pw + bx] = samples[by * 8u64 + bx];
+                                bx += 1u64;
+                            };
+                            by += 1u64;
+                        };
+                        hh += 1u64;
+                    };
+                    vv += 1u64;
+                };
+                slot += 1u64;
+            };
+            mcu_col += 1u64;
+            mcu_index += 1u64;
+        };
+        mcu_row += 1u64;
+    };
+    let rgb = Vec.with_capacity(state.width * state.height * 3u64);
+    let y = 0u64;
+    while y < state.height {
+        let x = 0u64;
+        while x < state.width {
+            if state.components == 1u64 {
+                let c = state.comps[0];
+                let sx = (x * c.h.to_u64()) / state.max_h;
+                let sy = (y * c.v.to_u64()) / state.max_v;
+                let v = planes[offsets[0] + sy * plane_w[0] + sx];
+                rgb.push_byte(v);
+                rgb.push_byte(v);
+                rgb.push_byte(v);
+            } else {
+                let c0 = state.comps[0];
+                let c1 = state.comps[1];
+                let c2 = state.comps[2];
+                let x0 = (x * c0.h.to_u64()) / state.max_h;
+                let y0 = (y * c0.v.to_u64()) / state.max_v;
+                let x1 = (x * c1.h.to_u64()) / state.max_h;
+                let y1 = (y * c1.v.to_u64()) / state.max_v;
+                let x2 = (x * c2.h.to_u64()) / state.max_h;
+                let y2 = (y * c2.v.to_u64()) / state.max_v;
+                let yy = planes[offsets[0] + y0 * plane_w[0] + x0].to_f64();
+                let cb = planes[offsets[1] + y1 * plane_w[1] + x1].to_f64() - 128.0f64;
+                let cr = planes[offsets[2] + y2 * plane_w[2] + x2].to_f64() - 128.0f64;
+                let r = clamp_channel(yy + 1.402f64 * cr);
+                let g = clamp_channel(yy - 0.3441363f64 * cb - 0.71413636f64 * cr);
+                let b = clamp_channel(yy + 1.772f64 * cb);
+                rgb.push_byte(r);
+                rgb.push_byte(g);
+                rgb.push_byte(b);
+            };
+            x += 1u64;
+        };
+        y += 1u64;
+    };
+    PpmImage { width: state.width, height: state.height, rgb }
+}
+
+pub fn encode_ppm_bytes(img: PpmImage) -> Vec<u8> {
+    let out = Vec.with_capacity(img.rgb.len() + 32u64);
+    let header = "P6\n${img.width} ${img.height}\n255\n";
+    out.push_bytes(std.bytes.of_str(header));
+    out.push_bytes(img.rgb);
+    out
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail ToolError { message: "Cannot read file: ${path}", code: 1u8 },
+    }
+}
+
+fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { ToolError } {
+    let copy = Vec.with_capacity(data.len());
+    copy.push_bytes(data);
+    try {
+        std.sys.Fs.write(path, copy)?
+    } catch {
+        _ => fail ToolError { message: "Cannot write file: ${path}", code: 1u8 },
+    }
+}
+
+fn print_line(text: str) needs { std.sys.Stdio } fails { ToolError } {
+    let bytes = std.bytes.of_str("${text}\n");
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail ToolError { message: "Cannot write stdout.", code: 1u8 },
+    };
+}
+
+fn parse_quality_option(args: Vec<str>, start: u64, quality: u64) -> (u64, Vec<str>) fails { ToolError } {
+    let rest = Vec.new<str>();
+    let i = start;
+    let q = quality;
+    while i < args.len() {
+        let arg = args[i].clone();
+        if arg == "--quality" {
+            if i + 1u64 >= args.len() {
+                fail ToolError { message: "Missing value after --quality.", code: 1u8 }
+            };
+            let n = parse_u64_arg(args[i + 1u64].clone(), "quality")?;
+            if n < 1u64 || n > 100u64 {
+                fail ToolError { message: "JPEG quality must be between 1 and 100.", code: 1u8 }
+            };
+            q = n;
+            i += 2u64;
+        } else if arg.starts_with("--quality=") {
+            let value = arg[10u64..arg.len()].clone();
+            let n = parse_u64_arg(value, "quality")?;
+            if n < 1u64 || n > 100u64 {
+                fail ToolError { message: "JPEG quality must be between 1 and 100.", code: 1u8 }
+            };
+            q = n;
+            i += 1u64;
+        } else {
+            rest.push(arg);
+            i += 1u64;
+        };
+    };
+    (q, rest)
+}
+
+fn usage() -> str {
+    "Usage:\n  jpeg-tool inspect <file.jpg> [--json]\n  jpeg-tool encode-solid <w> <h> <r> <g> <b> <out.jpg> [--quality 85]\n  jpeg-tool encode-ppm <in.ppm> <out.jpg> [--quality 85]\n  jpeg-tool decode <in.jpg> <out.ppm>\n  jpeg-tool verify <file.jpg>"
+}
+
+fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let want_json = false;
+    let path = "";
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i].clone();
+        if arg == "--json" {
+            want_json = true;
+        } else if arg.starts_with("--") {
+            fail ToolError { message: "Unknown option for inspect: ${arg}", code: 1u8 }
+        } else if path.is_empty() {
+            path = arg;
+        } else {
+            fail ToolError { message: "Unexpected argument for inspect: ${arg}", code: 1u8 }
+        };
+        i += 1u64;
+    };
+    if path.is_empty() {
+        fail ToolError { message: "Usage: jpeg-tool inspect <file.jpg> [--json]", code: 1u8 }
+    };
+    let data = read_file(path)?;
+    let meta = parse_jpeg(data)?;
+    let text = if want_json {
+        inspect_json(meta, data.len())
+    } else {
+        inspect_text(meta, data.len())
+    };
+    print_line(text)?;
+    0u8
+}
+
+fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    if args.len() != 1u64 {
+        fail ToolError { message: "Usage: jpeg-tool verify <file.jpg>", code: 1u8 }
+    };
+    let path = args[0].clone();
+    let data = read_file(path)?;
+    let meta = try {
+        parse_jpeg(data)?
+    } catch {
+        e => fail ToolError { message: "Invalid JPEG: ${e.message}", code: 1u8 },
+    };
+    print_line("valid JPEG: ${meta.width}x${meta.height} components=${meta.components} subsampling=${meta.subsampling} orientation=${meta.orientation}")?;
+    0u8
+}
+
+fn cmd_encode_solid(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let (quality, rest) = parse_quality_option(args, 0u64, 85u64)?;
+    if rest.len() != 6u64 {
+        fail ToolError { message: "Usage: jpeg-tool encode-solid <w> <h> <r> <g> <b> <out.jpg> [--quality 85]", code: 1u8 }
+    };
+    let width = parse_u64_arg(rest[0].clone(), "width")?;
+    let height = parse_u64_arg(rest[1].clone(), "height")?;
+    let r = parse_u64_arg(rest[2].clone(), "red")?;
+    let g = parse_u64_arg(rest[3].clone(), "green")?;
+    let b = parse_u64_arg(rest[4].clone(), "blue")?;
+    if width == 0u64 || height == 0u64 || width > 65535u64 || height > 65535u64 {
+        fail ToolError { message: "Image dimensions must be between 1 and 65535.", code: 1u8 }
+    };
+    if r > 255u64 || g > 255u64 || b > 255u64 {
+        fail ToolError { message: "RGB components must be between 0 and 255.", code: 1u8 }
+    };
+    let out = rest[5].clone();
+    let pixels = solid_rgb(width, height, r.to_u8(), g.to_u8(), b.to_u8());
+    let encoded = encode_jpeg_rgb(width, height, pixels, quality)?;
+    write_file(out, encoded)?;
+    print_line("wrote ${encoded.len()} bytes (${width}x${height}, quality ${quality}) -> ${out}")?;
+    0u8
+}
+
+fn cmd_decode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    if args.len() != 2u64 {
+        fail ToolError { message: "Usage: jpeg-tool decode <in.jpg> <out.ppm>", code: 1u8 }
+    };
+    let input = args[0].clone();
+    let out = args[1].clone();
+    let data = read_file(input)?;
+    let image = decode_jpeg_rgb(data)?;
+    let ppm = encode_ppm_bytes(image);
+    write_file(out, ppm)?;
+    print_line("decoded ${image.width}x${image.height} -> ${out}")?;
+    0u8
+}
+
+fn cmd_encode_ppm(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    let (quality, rest) = parse_quality_option(args, 0u64, 85u64)?;
+    if rest.len() != 2u64 {
+        fail ToolError { message: "Usage: jpeg-tool encode-ppm <in.ppm> <out.jpg> [--quality 85]", code: 1u8 }
+    };
+    let input = rest[0].clone();
+    let out = rest[1].clone();
+    let data = read_file(input)?;
+    let ppm = parse_ppm(data)?;
+    let encoded = encode_jpeg_rgb(ppm.width, ppm.height, ppm.rgb, quality)?;
+    write_file(out, encoded)?;
+    print_line("wrote ${encoded.len()} bytes (${ppm.width}x${ppm.height}, quality ${quality}) -> ${out}")?;
+    0u8
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ToolError } {
+    if args.len() == 0u64 {
+        print_line(usage())?;
+        return 0u8;
+    };
+    let command = args[0].clone();
+    let rest = Vec.new<str>();
+    let i = 1u64;
+    while i < args.len() {
+        rest.push(args[i].clone());
+        i += 1u64;
+    };
+    if command == "inspect" { return cmd_inspect(rest)? }
+    if command == "verify" { return cmd_verify(rest)? }
+    if command == "encode-solid" { return cmd_encode_solid(rest)? }
+    if command == "encode-ppm" { return cmd_encode_ppm(rest)? }
+    if command == "decode" { return cmd_decode(rest)? }
+    if command == "help" || command == "--help" || command == "-h" {
+        print_line(usage())?;
+        return 0u8;
+    };
+    fail ToolError { message: "Unknown command: ${command}\n${usage()}", code: 1u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    try {
+        run(args)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("jpeg-tool: ${e.message}");
+            e.code
+        },
+    }
+}

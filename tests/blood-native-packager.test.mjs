@@ -25,6 +25,17 @@ const sourceRoot = resolve(root, 'blood/packager/src')
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+    }
+  }
+  return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0')
+}
+
 function run(args, options = {}) {
   return spawnSync(binary, args, {
     cwd: root,
@@ -212,6 +223,225 @@ test('inspect reports unknown plain ZIPs and rejects missing or malformed archiv
     assert.equal(truncated.status, 0)
     const noEocd = run(['inspect', join(dir, 'truncated.zip')])
     assert.equal(noEocd.status, 1)
+  })
+})
+
+test('list reports sorted central-directory entries with ratios and CRC-32 hex', () => {
+  withTemp(dir => {
+    const payload = strToU8('A'.repeat(500) + 'compressible payload '.repeat(40))
+    const files = {
+      'z/last.txt': strToU8('123456789'),
+      'a/first.txt': payload,
+      'm/mid.txt': strToU8('middle entry'),
+    }
+    const path = join(dir, 'Listing.zip')
+    const bytes = zipSync(files, { level: 6 })
+    writeFileSync(path, bytes)
+
+    const result = run(['list', path, '--json'])
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    assert.equal(result.stderr, '')
+    const data = JSON.parse(result.stdout)
+    assert.equal(data.path, path)
+    assert.equal(data.name, 'Listing.zip')
+    assert.equal(data.format, 'zip')
+    assert.equal(data.kind, 'ZIP')
+    assert.equal(data.entryCount, 3)
+    assert.equal(data.count, 3)
+    assert.equal(data.size, bytes.byteLength)
+    assert.equal(data.sha256, sha256(bytes))
+    assert.equal(data.crc32, crc32(bytes))
+    assert.deepEqual(data.entries.map(entry => entry.name), [
+      'a/first.txt',
+      'm/mid.txt',
+      'z/last.txt',
+    ])
+
+    const [first, middle, last] = data.entries
+    assert.equal(first.method, 8)
+    assert.equal(first.methodName, 'deflate')
+    assert.equal(first.uncompressed, payload.byteLength)
+    assert.ok(first.compressed < first.uncompressed)
+    assert.equal(first.crc32, crc32(payload))
+    assert.match(first.crc32, /^[0-9a-f]{8}$/)
+    assert.ok(first.ratio > 0 && first.ratio < 1)
+    assert.ok(first.ratioPercent > 0 && first.ratioPercent < 100)
+    assert.equal(first.sha256, sha256(payload))
+    assert.equal(first.uncompressedSize, payload.byteLength)
+
+    assert.equal(middle.uncompressed, files['m/mid.txt'].byteLength)
+    assert.equal(middle.crc32, crc32(files['m/mid.txt']))
+    assert.equal(last.crc32, 'cbf43926')
+    assert.equal(last.sha256, sha256(files['z/last.txt']))
+
+    const text = run(['list', path])
+    assert.equal(text.status, 0, text.stderr || text.stdout)
+    assert.match(text.stdout, /Archive: .*Listing\.zip/)
+    assert.match(text.stdout, /Entries: 3/)
+    const firstAt = text.stdout.indexOf('a/first.txt')
+    const midAt = text.stdout.indexOf('m/mid.txt')
+    const lastAt = text.stdout.indexOf('z/last.txt')
+    assert.ok(firstAt >= 0 && firstAt < midAt && midAt < lastAt)
+    assert.match(text.stdout, new RegExp(first.crc32))
+    assert.match(text.stdout, /deflate/)
+
+    const storedPath = join(dir, 'StoredListing.zip')
+    const storedBytes = zipSync({ 'stored.txt': strToU8('plain stored data') }, { level: 0 })
+    writeFileSync(storedPath, storedBytes)
+    const stored = JSON.parse(run(['list', storedPath, '--json']).stdout)
+    assert.equal(stored.entries[0].method, 0)
+    assert.equal(stored.entries[0].methodName, 'stored')
+    assert.equal(stored.entries[0].stored, true)
+    assert.equal(stored.entries[0].ratio, 1)
+    assert.equal(stored.entries[0].ratioPercent, 100)
+    assert.match(run(['list', storedPath]).stdout, /1\.0000\s+stored\s+stored\.txt/)
+
+    const missing = run(['list', join(dir, 'missing.zip')])
+    assert.equal(missing.status, 1)
+    assert.match(missing.stderr, /Cannot read archive/)
+    writeFileSync(join(dir, 'bad.zip'), 'not a zip')
+    const bad = run(['list', join(dir, 'bad.zip')])
+    assert.equal(bad.status, 1)
+    assert.match(bad.stderr, /Invalid or unsupported ZIP archive/)
+  })
+})
+
+test('extract writes stored and deflated entries to files and stdout', () => {
+  withTemp(dir => {
+    const compressed = ipaFixture({ compressed: true })
+    const compressedPath = join(dir, 'Compressed.ipa')
+    writeFileSync(compressedPath, compressed.bytes)
+
+    for (const [entry, expected] of Object.entries(compressed.files)) {
+      const outPath = join(dir, 'out', entry.replaceAll('/', '_'))
+      const toFile = run(['extract', compressedPath, entry, '-o', outPath])
+      assert.equal(toFile.status, 0, toFile.stderr || toFile.stdout)
+      assert.match(toFile.stdout, /^Extracted /)
+      assert.match(toFile.stdout, new RegExp(sha256(expected)))
+      assert.deepEqual(readFileSync(outPath), Buffer.from(expected))
+
+      const toStdout = run(['extract', compressedPath, entry], { encoding: 'buffer' })
+      assert.equal(toStdout.status, 0, toStdout.stderr?.toString())
+      assert.deepEqual(Buffer.from(toStdout.stdout), Buffer.from(expected))
+    }
+
+    const stored = ipaFixture({ compressed: false })
+    const storedPath = join(dir, 'Stored.ipa')
+    writeFileSync(storedPath, stored.bytes)
+    const entry = 'Payload/Demo.app/AppIcon.png'
+    const storedOut = run(['extract', storedPath, entry])
+    assert.equal(storedOut.status, 0, storedOut.stderr)
+    assert.deepEqual(Buffer.from(storedOut.stdout, 'utf8'), Buffer.from(stored.files[entry]))
+
+    const missingEntry = run(['extract', compressedPath, 'Payload/Nope'])
+    assert.equal(missingEntry.status, 1)
+    assert.match(missingEntry.stderr, /Entry not found/)
+    const missingArchive = run(['extract', join(dir, 'missing.ipa'), entry])
+    assert.equal(missingArchive.status, 1)
+    assert.match(missingArchive.stderr, /Cannot read archive/)
+    assert.equal(run(['extract']).status, 2)
+    assert.equal(run(['extract', compressedPath, entry, '-o']).status, 2)
+  })
+})
+
+test('diff compares central directories, sizes, CRC-32 and content hashes', () => {
+  withTemp(dir => {
+    const keep = strToU8('unchanged payload')
+    const removed = strToU8('removed payload')
+    const oldChanged = strToU8('short')
+    const newChanged = strToU8('a significantly longer changed payload')
+    const added = strToU8('brand new entry')
+    const aBytes = zipSync({
+      'keep.txt': keep,
+      'removed.txt': removed,
+      'changed.txt': oldChanged,
+    }, { level: 6 })
+    const bBytes = zipSync({
+      'changed.txt': newChanged,
+      'added.txt': added,
+      'keep.txt': keep,
+    }, { level: 6 })
+    const aPath = join(dir, 'A.zip')
+    const bPath = join(dir, 'B.zip')
+    writeFileSync(aPath, aBytes)
+    writeFileSync(bPath, bBytes)
+
+    const result = run(['diff', aPath, bPath, '--json'])
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    assert.equal(result.stderr, '')
+    const data = JSON.parse(result.stdout)
+    assert.equal(data.a, aPath)
+    assert.equal(data.b, bPath)
+    assert.equal(data.pathA, aPath)
+    assert.equal(data.pathB, bPath)
+    assert.equal(data.archiveA.path, aPath)
+    assert.equal(data.archiveB.path, bPath)
+    assert.equal(data.archiveA.sha256, sha256(aBytes))
+    assert.equal(data.archiveB.sha256, sha256(bBytes))
+    assert.equal(data.archiveA.entryCount, 3)
+    assert.equal(data.archiveB.entryCount, 3)
+    assert.equal(data.addedCount, 1)
+    assert.equal(data.removedCount, 1)
+    assert.equal(data.changedCount, 1)
+    assert.equal(data.unchangedCount, 1)
+    assert.equal(data.identical, false)
+    assert.deepEqual(data.added.map(entry => entry.name), ['added.txt'])
+    assert.deepEqual(data.removed.map(entry => entry.name), ['removed.txt'])
+    assert.deepEqual(data.unchanged, ['keep.txt'])
+    assert.deepEqual(data.counts, { added: 1, removed: 1, changed: 1, unchanged: 1 })
+    assert.equal(data.added[0].crc32, crc32(added))
+    assert.equal(data.added[0].sha256, sha256(added))
+    assert.equal(data.removed[0].crc32, crc32(removed))
+    assert.equal(data.removed[0].sha256, sha256(removed))
+    assert.equal(data.archiveSizeDelta, bBytes.byteLength - aBytes.byteLength)
+    assert.equal(data.uncompressedDelta, added.byteLength + newChanged.byteLength - removed.byteLength - oldChanged.byteLength)
+
+    assert.equal(data.changed.length, 1)
+    const changed = data.changed[0]
+    assert.equal(changed.name, 'changed.txt')
+    assert.equal(changed.old.name, 'changed.txt')
+    assert.equal(changed.new.name, 'changed.txt')
+    assert.equal(changed.oldSha256, sha256(oldChanged))
+    assert.equal(changed.newSha256, sha256(newChanged))
+    assert.equal(changed.oldCrc32, crc32(oldChanged))
+    assert.equal(changed.newCrc32, crc32(newChanged))
+    assert.equal(changed.oldSize, oldChanged.byteLength)
+    assert.equal(changed.newSize, newChanged.byteLength)
+    assert.equal(changed.sizeDelta, newChanged.byteLength - oldChanged.byteLength)
+    assert.equal(changed.uncompressedDelta, changed.sizeDelta)
+    assert.equal(changed.crcChanged, true)
+    assert.equal(changed.sha256Changed, true)
+    assert.equal(changed.hashChanged, true)
+    assert.equal(changed.methodChanged, false)
+    assert.equal(changed.sizeChanged, true)
+    assert.notEqual(changed.oldCrc32, changed.newCrc32)
+    assert.notEqual(changed.oldSha256, changed.newSha256)
+
+    const text = run(['diff', aPath, bPath])
+    assert.equal(text.status, 0, text.stderr || text.stdout)
+    assert.match(text.stdout, /Added \(1\):/)
+    assert.match(text.stdout, /Removed \(1\):/)
+    assert.match(text.stdout, /Changed \(1\):/)
+    assert.match(text.stdout, /\+ added\.txt/)
+    assert.match(text.stdout, /- removed\.txt/)
+    assert.match(text.stdout, /~ changed\.txt/)
+    assert.match(text.stdout, new RegExp(`sizeDelta=${changed.sizeDelta}`))
+    assert.match(text.stdout, /crcChanged=true/)
+    assert.match(text.stdout, /hashChanged=true/)
+    assert.match(text.stdout, /Archives differ/)
+
+    const sameJson = JSON.parse(run(['diff', aPath, aPath, '--json']).stdout)
+    assert.equal(sameJson.identical, true)
+    assert.equal(sameJson.addedCount, 0)
+    assert.equal(sameJson.removedCount, 0)
+    assert.equal(sameJson.changedCount, 0)
+    assert.equal(sameJson.unchangedCount, 3)
+    assert.equal(sameJson.archiveSizeDelta, 0)
+    assert.match(run(['diff', aPath, aPath]).stdout, /Archives are identical/)
+
+    const missing = run(['diff', aPath, join(dir, 'missing.zip')])
+    assert.equal(missing.status, 1)
+    assert.match(missing.stderr, /Cannot read archive/)
   })
 })
 
@@ -421,6 +651,9 @@ test('usage and unknown commands are handled without trapping', () => {
   const help = run(['--help'])
   assert.equal(help.status, 0)
   assert.match(help.stdout, /inspect <archive\.ipa\|apk>/)
+  assert.match(help.stdout, /list <archive> \[--json\]/)
+  assert.match(help.stdout, /extract <archive> <entry> \[-o <out>\]/)
+  assert.match(help.stdout, /diff <archiveA> <archiveB> \[--json\]/)
   assert.match(help.stdout, /embed <input-file> <output\.mjs>/)
   assert.match(help.stdout, /manifest <dir>/)
   assert.match(help.stdout, /check-blood/)

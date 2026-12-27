@@ -1,7 +1,9 @@
 import { network, networkCall, networkValue } from '../http-protocol.mjs'
 import { Codable } from './codable.mjs'
+import makeHostedCore from '../wasm/ios-hosted-core.mjs'
 
 const wsEncoder = new TextEncoder(), wsDecoder = new TextDecoder()
+const hostedCore = makeHostedCore()
 
 export function retainGuestBlock(g, block) {
   if (!block) return 0
@@ -9,7 +11,7 @@ export function retainGuestBlock(g, block) {
   if (g.ptr(block) === stackIsa) {
     const desc = g.ptr(block + 24)
     const length = g.ptr(desc + 8)
-    if (length < 32 || length > 65536) throw new Error('Invalid Swift block size')
+    if (!hostedCore.block_size_valid(length)) throw new Error('Invalid Swift block size')
     const copy = g.alloc(length)
     g.copy(copy, block, length)
     return copy
@@ -261,21 +263,13 @@ export function serviceHost(g,pin,get) {
         buf=stream.lineBytes=merged
       }
       if(!buf||!buf.length)return 0
-      for(let idx=0;idx<buf.length;idx++) {
-        if(buf[idx]===10) {
-          const end=idx>0&&buf[idx-1]===13?idx-1:idx
-          const line=wsDecoder.decode(buf.subarray(0,end))
-          stream.lineBytes=idx+1<buf.length?buf.subarray(idx+1):null
-          return pin(line)
-        }
-      }
-      if(eof) {
-        const end=buf.length>0&&buf[buf.length-1]===13?buf.length-1:buf.length
-        const line=wsDecoder.decode(buf.subarray(0,end))
-        stream.lineBytes=null
-        return pin(line)
-      }
-      return 0
+      const plan=hostedCore.line_plan(buf,eof?1:0)
+      if(!plan)return 0
+      const end=Math.floor(plan/4294967296)
+      const next=plan%4294967296
+      const line=wsDecoder.decode(buf.subarray(0,end))
+      stream.lineBytes=next<buf.length?buf.subarray(next):null
+      return pin(line)
     },
     active_tasks:()=>pin([...g.activeDataTasks]),
     task_active:(task,active)=>active?g.activeDataTasks.add(task):g.activeDataTasks.delete(task),

@@ -1,0 +1,1105 @@
+// Pure zero-unsafe, zero-host-import Android Gradle project generation,
+// manifest migration, Java/Kotlin package-name extraction and source routing
+// for Studio native exports. All inputs and outputs are caller-provided bytes.
+namespace studio_export_android;
+
+// ---------------------------------------------------------------------------
+// Bytes, JSON and template helpers
+
+@derive(Copy)
+struct Span {
+    found: bool,
+    start: u64,
+    end: u64,
+}
+
+fn empty_span() -> Span {
+    Span { found: false, start: 0u64, end: 0u64 }
+}
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if data.len() < cap { data.len() } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if value.len() < cap { value.len() } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn emit(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    write_bytes(b.view_of(), mut out)
+}
+
+fn push_decimal(mut b: std.bytes.Bytes, value: u64) {
+    let s = "";
+    std.text.push_u64(mut s, value);
+    b.push_str(s);
+}
+
+fn push_json_bytes(data: [u8], mut b: std.bytes.Bytes) {
+    b.push_byte(34u8);
+    for i in 0..data.len() {
+        let c = data[i];
+        if c == 34u8 {
+            b.push_str("\\\"");
+        } else if c == 92u8 {
+            b.push_str("\\\\");
+        } else if c == 8u8 {
+            b.push_str("\\b");
+        } else if c == 12u8 {
+            b.push_str("\\f");
+        } else if c == 10u8 {
+            b.push_str("\\n");
+        } else if c == 13u8 {
+            b.push_str("\\r");
+        } else if c == 9u8 {
+            b.push_str("\\t");
+        } else if c < 32u8 {
+            b.push_str("\\u00");
+            b.push_byte(hex_digit_lower((c >> 4u8) & 15u8));
+            b.push_byte(hex_digit_lower(c & 15u8));
+        } else {
+            b.push_byte(c);
+        }
+    };
+    b.push_byte(34u8);
+}
+
+fn json_error_literal(message: str, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"error\":");
+    let msg = std.bytes.Bytes.new();
+    msg.push_str(message);
+    push_json_bytes(msg.view_of(), mut b);
+    b.push_byte(125u8);
+    emit(b, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// ASCII classification and range helpers
+
+fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+fn is_inline_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8
+}
+
+fn is_line_break(c: u8) -> bool {
+    c == 10u8 || c == 13u8
+}
+
+fn ws_len_at(data: [u8], p: u64, limit: u64) -> u64 {
+    if p >= limit { return 0u64 };
+    let c = data[p];
+    if c == 32u8 || (c >= 9u8 && c <= 13u8) { return 1u64 };
+    if p + 1u64 < limit && c == 194u8 && data[p + 1u64] == 160u8 { return 2u64 };
+    if p + 2u64 < limit {
+        if c == 225u8 && data[p + 1u64] == 154u8 && data[p + 2u64] == 128u8 { return 3u64 };
+        if c == 226u8 {
+            let b = data[p + 1u64];
+            let d = data[p + 2u64];
+            if b == 128u8 && ((d >= 128u8 && d <= 138u8) || d == 168u8 || d == 169u8 || d == 175u8) {
+                return 3u64;
+            };
+            if b == 129u8 && d == 159u8 { return 3u64 };
+        };
+        if c == 227u8 && data[p + 1u64] == 128u8 && data[p + 2u64] == 128u8 { return 3u64 };
+        if c == 239u8 && data[p + 1u64] == 187u8 && data[p + 2u64] == 191u8 { return 3u64 };
+    };
+    0u64
+}
+
+fn skip_ws_forward(data: [u8], from: u64, limit: u64) -> u64 {
+    let p = from;
+    while p < limit {
+        let n = ws_len_at(data, p, limit);
+        if n == 0u64 { break };
+        p = p + n;
+    };
+    p
+}
+
+fn ws_len_before(data: [u8], p: u64, floor: u64) -> u64 {
+    if p <= floor { return 0u64 };
+    if is_ws(data[p - 1u64]) { return 1u64 };
+    if p >= floor + 2u64 && ws_len_at(data, p - 2u64, p) == 2u64 { return 2u64 };
+    if p >= floor + 3u64 && ws_len_at(data, p - 3u64, p) == 3u64 { return 3u64 };
+    0u64
+}
+
+fn ws_before(data: [u8], p: u64, floor: u64) -> bool {
+    ws_len_before(data, p, floor) != 0u64
+}
+
+fn line_break_before(data: [u8], p: u64) -> bool {
+    if p == 0u64 { return false };
+    let c = data[p - 1u64];
+    if is_line_break(c) { return true };
+    if p >= 3u64 && data[p - 3u64] == 226u8 && data[p - 2u64] == 128u8 &&
+        (data[p - 1u64] == 168u8 || data[p - 1u64] == 169u8) {
+        return true;
+    };
+    false
+}
+
+fn is_ws_len_break(data: [u8], p: u64, n: u64) -> bool {
+    if n == 1u64 { return is_line_break(data[p]) };
+    n == 3u64 && data[p] == 226u8 && data[p + 1u64] == 128u8 &&
+        (data[p + 2u64] == 168u8 || data[p + 2u64] == 169u8)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_attr_name_char(c: u8) -> bool {
+    is_word(c) || c == 46u8 || c == 58u8 || c == 45u8
+}
+
+fn is_xmlns_prefix_char(c: u8) -> bool {
+    is_word(c) || c == 46u8 || c == 45u8
+}
+
+fn starts_with_at_limit(data: [u8], pos: u64, limit: u64, target: str) -> bool {
+    if pos > limit || limit > data.len() { return false }
+    if target.len() > limit - pos { return false }
+    for i in 0..target.len() {
+        if data[pos + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn starts_with_at(data: [u8], pos: u64, target: str) -> bool {
+    starts_with_at_limit(data, pos, data.len(), target)
+}
+
+fn ends_with_str(data: [u8], target: str) -> bool {
+    if target.len() > data.len() { return false }
+    starts_with_at_limit(data, data.len() - target.len(), data.len(), target)
+}
+
+fn range_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..(end - start) {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn find_byte(data: [u8], from: u64, limit: u64, needle: u8) -> (bool, u64) {
+    if from > limit || limit > data.len() { return (false, 0u64) };
+    let p = from;
+    while p < limit {
+        if data[p] == needle { return (true, p) };
+        p = p + 1u64;
+    };
+    (false, 0u64)
+}
+
+fn find_seq(data: [u8], from: u64, limit: u64, needle: str) -> (bool, u64) {
+    if from > limit || limit > data.len() { return (false, 0u64) };
+    let n = needle.len();
+    if n == 0u64 || limit - from < n { return (false, 0u64) };
+    let p = from;
+    while p + n <= limit {
+        if starts_with_at_limit(data, p, limit, needle) { return (true, p) };
+        p = p + 1u64;
+    };
+    (false, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Java/Kotlin package-name extraction and namespace validation
+
+fn package_name_span(data: [u8]) -> Span {
+    let len = data.len();
+    let i = 0u64;
+    while i < len {
+        let at_line = i == 0u64 || line_break_before(data, i);
+        if at_line {
+            let p = i;
+            let lead_more = true;
+            while p < len && lead_more {
+                let n = ws_len_at(data, p, len);
+                if n == 0u64 || is_ws_len_break(data, p, n) { lead_more = false }
+                else { p = p + n }
+            };
+            if starts_with_at_limit(data, p, len, "package") {
+                let q = p + 7u64;
+                if q < len && (data[q] == 32u8 || data[q] == 9u8) {
+                    while q < len && (data[q] == 32u8 || data[q] == 9u8) {
+                        q = q + 1u64;
+                    };
+                    if q < len && is_ident_start(data[q]) {
+                        let cap_start = q;
+                        while q < len && is_word(data[q]) { q = q + 1u64 };
+                        let more = true;
+                        while more {
+                            if q + 1u64 < len && data[q] == 46u8 && is_ident_start(data[q + 1u64]) {
+                                q = q + 2u64;
+                                while q < len && is_word(data[q]) { q = q + 1u64 };
+                            } else {
+                                more = false;
+                            }
+                        };
+                        let cap_end = q;
+                        let r = q;
+                        let saw_break = false;
+                        let ws_more = true;
+                        while r < len && ws_more {
+                            let n = ws_len_at(data, r, len);
+                            if n == 0u64 { ws_more = false }
+                            else {
+                                if is_ws_len_break(data, r, n) { saw_break = true };
+                                r = r + n;
+                            }
+                        };
+                        let matched = (r < len && data[r] == 59u8) || saw_break || r == len;
+                        if matched {
+                            return Span { found: true, start: cap_start, end: cap_end };
+                        }
+                    }
+                }
+            }
+        };
+        i = i + 1u64;
+    };
+    empty_span()
+}
+
+fn package_name_valid(data: [u8]) -> bool {
+    if data.len() == 0u64 { return false }
+    let i = 0u64;
+    let expect_start = true;
+    while i < data.len() {
+        let c = data[i];
+        if expect_start {
+            if !is_ident_start(c) { return false };
+            expect_start = false;
+        } else if c == 46u8 {
+            if i + 1u64 >= data.len() || !is_ident_start(data[i + 1u64]) { return false };
+            i = i + 1u64;
+        } else if !is_word(c) {
+            return false;
+        };
+        i = i + 1u64;
+    };
+    !expect_start
+}
+
+
+@export("package_name")
+pub fn export_package_name(source: [u8], mut out: [u8]) -> u32 {
+    package_name_value(source, mut out)
+}
+
+fn package_name_value(source: [u8], mut out: [u8]) -> u32 {
+    let span = package_name_span(source);
+    if !span.found { return 0u32 };
+    let b = std.bytes.Bytes.new();
+    b.push_bytes(source[span.start..span.end]);
+    emit(b, mut out)
+}
+
+@export("valid_package")
+pub fn export_valid_package(value: [u8]) -> bool {
+    package_name_valid(value)
+}
+
+// ---------------------------------------------------------------------------
+// XML security check
+
+fn xml_forbidden_value(data: [u8]) -> bool {
+    let len = data.len();
+    let i = 0u64;
+    while i + 1u64 < len {
+        if data[i] == 60u8 && data[i + 1u64] == 33u8 {
+            let p = skip_ws_forward(data, i + 2u64, len);
+            if eq_ci_range(data, p, "DOCTYPE") {
+                let q = p + 7u64;
+                if q >= len || !is_word(data[q]) { return true };
+            } else if eq_ci_range(data, p, "ENTITY") {
+                let q = p + 6u64;
+                if q >= len || !is_word(data[q]) { return true };
+            };
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+fn eq_ci_range(data: [u8], start: u64, target: str) -> bool {
+    if start > data.len() || target.len() > data.len() - start { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[start + i]) != ascii_lower(target.byte(i)) { return false }
+    };
+    true
+}
+
+@export("xml_forbidden")
+pub fn export_xml_forbidden(source: [u8]) -> bool {
+    xml_forbidden_value(source)
+}
+
+// ---------------------------------------------------------------------------
+// AndroidManifest migration
+
+struct ManifestState {
+    has_namespace: bool,
+    namespace_start: u64,
+    namespace_end: u64,
+    has_label: bool,
+    label_start: u64,
+    label_end: u64,
+    version_kind: u64,
+    version_start: u64,
+    version_end: u64,
+    has_version_code: bool,
+    version_code: u64,
+    has_min_sdk: bool,
+    min_sdk: u64,
+    has_target_sdk: bool,
+    target_sdk: u64,
+    has_max_sdk: bool,
+    max_sdk: u64,
+    custom_prefix: bool,
+    prefix_start: u64,
+    prefix_end: u64,
+    failed: bool,
+    error_name_start: u64,
+    error_name_end: u64,
+}
+
+fn new_manifest_state() -> ManifestState {
+    ManifestState {
+        has_namespace: false,
+        namespace_start: 0u64,
+        namespace_end: 0u64,
+        has_label: false,
+        label_start: 0u64,
+        label_end: 0u64,
+        version_kind: 0u64,
+        version_start: 0u64,
+        version_end: 0u64,
+        has_version_code: false,
+        version_code: 0u64,
+        has_min_sdk: false,
+        min_sdk: 0u64,
+        has_target_sdk: false,
+        target_sdk: 0u64,
+        has_max_sdk: false,
+        max_sdk: 0u64,
+        custom_prefix: false,
+        prefix_start: 0u64,
+        prefix_end: 0u64,
+        failed: false,
+        error_name_start: 0u64,
+        error_name_end: 0u64,
+    }
+}
+
+@derive(Copy)
+struct TagMatch {
+    ok: bool,
+    kind: u64,
+    lt: u64,
+    gt_end: u64,
+    match_start: u64,
+    match_end: u64,
+}
+
+@derive(Copy)
+struct AttrMatch {
+    ok: bool,
+    start: u64,
+    end: u64,
+    key_start: u64,
+    key_end: u64,
+    value_start: u64,
+    value_end: u64,
+}
+
+fn no_tag() -> TagMatch {
+    TagMatch { ok: false, kind: 0u64, lt: 0u64, gt_end: 0u64, match_start: 0u64, match_end: 0u64 }
+}
+
+fn no_attr() -> AttrMatch {
+    AttrMatch {
+        ok: false,
+        start: 0u64,
+        end: 0u64,
+        key_start: 0u64,
+        key_end: 0u64,
+        value_start: 0u64,
+        value_end: 0u64,
+    }
+}
+
+fn match_uses_sdk_close(data: [u8], pos: u64) -> (bool, u64) {
+    let len = data.len();
+    let p = skip_ws_forward(data, pos, len);
+    if !starts_with_at_limit(data, p, len, "</uses-sdk") { return (false, pos) };
+    let q = skip_ws_forward(data, p + 10u64, len);
+    if q < len && data[q] == 62u8 { return (true, q + 1u64) };
+    (false, pos)
+}
+
+fn match_tag_from(data: [u8], lt: u64, match_start: u64) -> TagMatch {
+    let len = data.len();
+    let name_start = lt + 1u64;
+    let kind = if starts_with_at_limit(data, name_start, len, "manifest") { 1u64 }
+        else if starts_with_at_limit(data, name_start, len, "uses-sdk") { 2u64 }
+        else if starts_with_at_limit(data, name_start, len, "application") { 3u64 }
+        else { 0u64 };
+    if kind == 0u64 { return no_tag() };
+    let name_len = if kind == 1u64 { 8u64 } else if kind == 2u64 { 8u64 } else { 11u64 };
+    let q0 = name_start + name_len;
+    if q0 >= len { return no_tag() };
+    let boundary = ws_len_at(data, q0, len) != 0u64 || data[q0] == 47u8 || data[q0] == 62u8;
+    if !boundary { return no_tag() };
+
+    let q = q0;
+    let gt = 0u64;
+    let found_gt = false;
+    while q < len && !found_gt {
+        let c = data[q];
+        if c == 34u8 {
+            let (closed, close_at) = find_byte(data, q + 1u64, len, 34u8);
+            if !closed { return no_tag() };
+            q = close_at + 1u64;
+        } else if c == 39u8 {
+            let (closed, close_at) = find_byte(data, q + 1u64, len, 39u8);
+            if !closed { return no_tag() };
+            q = close_at + 1u64;
+        } else if c == 60u8 {
+            return no_tag();
+        } else if c == 62u8 {
+            gt = q;
+            found_gt = true;
+        } else {
+            q = q + 1u64;
+        }
+    };
+    if !found_gt { return no_tag() };
+
+    let gt_end = gt + 1u64;
+    let pos_after = gt_end;
+    let (has_close, close_end) = match_uses_sdk_close(data, pos_after);
+    let base_end = if has_close { close_end } else { pos_after };
+    let mut_end = base_end;
+    let t2 = base_end;
+    while t2 < len && (data[t2] == 32u8 || data[t2] == 9u8) { t2 = t2 + 1u64 };
+    if t2 < len && data[t2] == 10u8 {
+        mut_end = t2 + 1u64;
+    } else if t2 + 1u64 < len && data[t2] == 13u8 && data[t2 + 1u64] == 10u8 {
+        mut_end = t2 + 2u64;
+    };
+    TagMatch {
+        ok: true,
+        kind: kind,
+        lt: lt,
+        gt_end: gt_end,
+        match_start: match_start,
+        match_end: mut_end,
+    }
+}
+
+fn find_xmlns(data: [u8], start: u64, limit: u64) -> Span {
+    let p = start;
+    while p < limit {
+        let w = ws_len_at(data, p, limit);
+        if w != 0u64 && starts_with_at_limit(data, p + w, limit, "xmlns:") {
+            let q = p + w + 6u64;
+            let cap_start = q;
+            while q < limit && is_xmlns_prefix_char(data[q]) { q = q + 1u64 };
+            if q > cap_start {
+                let r = skip_ws_forward(data, q, limit);
+                if r < limit && data[r] == 61u8 {
+                    r = skip_ws_forward(data, r + 1u64, limit);
+                    if r < limit && (data[r] == 34u8 || data[r] == 39u8) {
+                        let url = "http://schemas.android.com/apk/res/android";
+                        let url_start = r + 1u64;
+                        if starts_with_at_limit(data, url_start, limit, url) {
+                            let after = url_start + url.len();
+                            if after < limit && (data[after] == 34u8 || data[after] == 39u8) {
+                                return Span { found: true, start: cap_start, end: q };
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        p = p + 1u64;
+    };
+    empty_span()
+}
+
+fn key_matches_prefix(data: [u8], key_start: u64, key_end: u64,
+                      has_custom: bool, prefix_start: u64, prefix_end: u64) -> bool {
+    let plen = if has_custom { prefix_end - prefix_start } else { 7u64 };
+    if key_end < key_start || key_end - key_start <= plen { return false };
+    for i in 0..plen {
+        let key_c = data[key_start + i];
+        let pref_c = if has_custom { data[prefix_start + i] } else { "android".byte(i) };
+        if key_c != pref_c { return false }
+    };
+    data[key_start + plen] == 58u8
+}
+
+fn find_attr(data: [u8], from: u64, limit: u64, tag_start: u64) -> AttrMatch {
+    let p = from;
+    while p < limit {
+        let run_start = ws_len_at(data, p, limit) != 0u64 &&
+            (p == tag_start || !ws_before(data, p, tag_start));
+        if run_start {
+            let q = skip_ws_forward(data, p, limit);
+            let key_start = q;
+            while q < limit && is_attr_name_char(data[q]) { q = q + 1u64 };
+            if q > key_start {
+                let key_end = q;
+                let r = skip_ws_forward(data, q, limit);
+                if r < limit && data[r] == 61u8 {
+                    r = skip_ws_forward(data, r + 1u64, limit);
+                    if r < limit && (data[r] == 34u8 || data[r] == 39u8) {
+                        let quote = data[r];
+                        let value_start = r + 1u64;
+                        let (closed, close_at) = find_byte(data, value_start, limit, quote);
+                        if closed {
+                            return AttrMatch {
+                                ok: true,
+                                start: p,
+                                end: close_at + 1u64,
+                                key_start: key_start,
+                                key_end: key_end,
+                                value_start: value_start,
+                                value_end: close_at,
+                            };
+                        }
+                    }
+                }
+            }
+        };
+        p = p + 1u64;
+    };
+    no_attr()
+}
+
+fn valid_version_name(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end > data.len() { return false }
+    for i in start..end {
+        let c = data[i];
+        if !(is_word(c) || c == 46u8 || c == 32u8 || c == 43u8 || c == 45u8) {
+            return false;
+        }
+    };
+    true
+}
+
+fn parse_sdk_int(data: [u8], start: u64, end: u64) -> (bool, u64) {
+    if end <= start || end > data.len() { return (false, 0u64) };
+    let value = 0u64;
+    for i in start..end {
+        let c = data[i];
+        if !is_digit(c) { return (false, 0u64) };
+        if value > 214748364u64 { return (false, 0u64) };
+        value = value * 10u64 + (c - 48u8).to_u64();
+        if value > 2147483647u64 { return (false, 0u64) };
+    };
+    if value < 1u64 { return (false, 0u64) };
+    (true, value)
+}
+
+fn process_attributes(data: [u8], tag_start: u64, tag_end: u64, kind: u64,
+                      mut st: ManifestState, mut changed: std.bytes.Bytes) -> bool {
+    let cursor = tag_start;
+    while cursor < tag_end {
+        let a = find_attr(data, cursor, tag_end, tag_start);
+        if !a.ok { break };
+        changed.push_bytes(data[cursor..a.start]);
+        let raw = data[a.start..a.end];
+        let is_package = kind == 1u64 && range_eq_str(data, a.key_start, a.key_end, "package");
+        if is_package {
+            st.has_namespace = true;
+            st.namespace_start = a.value_start;
+            st.namespace_end = a.value_end;
+        } else if !key_matches_prefix(data, a.key_start, a.key_end,
+                                      st.custom_prefix, st.prefix_start, st.prefix_end) {
+            changed.push_bytes(raw);
+        } else {
+            let plen = if st.custom_prefix { st.prefix_end - st.prefix_start } else { 7u64 };
+            let name_start = a.key_start + plen + 1u64;
+            let name_end = a.key_end;
+            if kind == 3u64 && range_eq_str(data, name_start, name_end, "label") {
+                st.has_label = true;
+                st.label_start = a.value_start;
+                st.label_end = a.value_end;
+                changed.push_bytes(raw);
+            } else if kind == 1u64 && range_eq_str(data, name_start, name_end, "versionName") {
+                if valid_version_name(data, a.value_start, a.value_end) {
+                    st.version_kind = 1u64;
+                    st.version_start = a.value_start;
+                    st.version_end = a.value_end;
+                } else {
+                    st.version_kind = 2u64;
+                    st.version_start = 0u64;
+                    st.version_end = 0u64;
+                    changed.push_bytes(raw);
+                }
+            } else if (kind == 1u64 && range_eq_str(data, name_start, name_end, "versionCode")) ||
+                (kind == 2u64 && (range_eq_str(data, name_start, name_end, "minSdkVersion") ||
+                    range_eq_str(data, name_start, name_end, "targetSdkVersion") ||
+                    range_eq_str(data, name_start, name_end, "maxSdkVersion"))) {
+                let (ok, value) = parse_sdk_int(data, a.value_start, a.value_end);
+                if !ok {
+                    st.failed = true;
+                    st.error_name_start = name_start;
+                    st.error_name_end = name_end;
+                    return false;
+                };
+                if range_eq_str(data, name_start, name_end, "versionCode") {
+                    st.has_version_code = true;
+                    st.version_code = value;
+                } else if range_eq_str(data, name_start, name_end, "minSdkVersion") {
+                    st.has_min_sdk = true;
+                    st.min_sdk = value;
+                } else if range_eq_str(data, name_start, name_end, "targetSdkVersion") {
+                    st.has_target_sdk = true;
+                    st.target_sdk = value;
+                } else {
+                    st.has_max_sdk = true;
+                    st.max_sdk = value;
+                }
+            } else {
+                changed.push_bytes(raw);
+            }
+        };
+        cursor = a.end;
+    };
+    changed.push_bytes(data[cursor..tag_end]);
+    true
+}
+
+fn trimmed_uses_sdk_empty(data: [u8]) -> bool {
+    if data.len() == 0u64 { return false }
+    let s = 0u64;
+    let e = data.len();
+    let trim_more = true;
+    while s < e && trim_more {
+        let n = ws_len_at(data, s, e);
+        if n == 0u64 { trim_more = false } else { s = s + n }
+    };
+    trim_more = true;
+    while e > s && trim_more {
+        let n = ws_len_before(data, e, s);
+        if n == 0u64 { trim_more = false } else { e = e - n }
+    };
+    if !starts_with_at_limit(data, s, e, "<uses-sdk") { return false };
+    let p0 = s + 9u64;
+    let p = skip_ws_forward(data, p0, e);
+    if p < e && data[p] == 47u8 {
+        p = p + 1u64;
+        return p + 1u64 == e && data[p] == 62u8;
+    };
+    if p < e && data[p] == 62u8 {
+        let q = skip_ws_forward(data, p + 1u64, e);
+        if starts_with_at_limit(data, q, e, "</uses-sdk") {
+            q = skip_ws_forward(data, q + 10u64, e);
+            return q + 1u64 == e && data[q] == 62u8;
+        }
+    };
+    false
+}
+
+fn process_tag(data: [u8], tm: TagMatch, mut st: ManifestState, mut out: std.bytes.Bytes) -> bool {
+    if tm.kind == 1u64 {
+        let ns = find_xmlns(data, tm.match_start, tm.match_end);
+        if ns.found {
+            st.custom_prefix = true;
+            st.prefix_start = ns.start;
+            st.prefix_end = ns.end;
+        }
+    };
+    let changed = std.bytes.Bytes.new();
+    if !process_attributes(data, tm.match_start, tm.match_end, tm.kind, mut st, mut changed) {
+        return false;
+    };
+    if !trimmed_uses_sdk_empty(changed.view_of()) {
+        out.push_bytes(changed.view_of());
+    };
+    true
+}
+
+fn parse_manifest(data: [u8], mut xml_out: std.bytes.Bytes, mut st: ManifestState) -> bool {
+    let len = data.len();
+    let i = 0u64;
+    while i < len {
+        if starts_with_at_limit(data, i, len, "<!--") {
+            let (closed, close_at) = find_seq(data, i + 4u64, len, "-->");
+            if closed {
+                let end = close_at + 3u64;
+                xml_out.push_bytes(data[i..end]);
+                i = end;
+                continue;
+            }
+        };
+        if starts_with_at_limit(data, i, len, "<![CDATA[") {
+            let (closed, close_at) = find_seq(data, i + 9u64, len, "]]>");
+            if closed {
+                let end = close_at + 3u64;
+                xml_out.push_bytes(data[i..end]);
+                i = end;
+                continue;
+            }
+        };
+        if data[i] == 32u8 || data[i] == 9u8 {
+            let at_line = i == 0u64 || line_break_before(data, i);
+            if at_line {
+                let p = i;
+                while p < len && (data[p] == 32u8 || data[p] == 9u8) { p = p + 1u64 };
+                if p < len && data[p] == 60u8 {
+                    let tm = match_tag_from(data, p, i);
+                    if tm.ok {
+                        if !process_tag(data, tm, mut st, mut xml_out) { return false };
+                        i = tm.match_end;
+                        continue;
+                    }
+                }
+            }
+        };
+        if data[i] == 60u8 {
+            let tm = match_tag_from(data, i, i);
+            if tm.ok {
+                if !process_tag(data, tm, mut st, mut xml_out) { return false };
+                i = tm.match_end;
+                continue;
+            }
+        };
+        xml_out.push_byte(data[i]);
+        i = i + 1u64;
+    };
+    true
+}
+
+fn push_integer_error(source: [u8], st: ManifestState, mut result: std.bytes.Bytes) {
+    result.push_str("{\"error\":");
+    let msg = std.bytes.Bytes.new();
+    msg.push_str("Use a positive integer for Android ");
+    msg.push_bytes(source[st.error_name_start..st.error_name_end]);
+    msg.push_str(".");
+    push_json_bytes(msg.view_of(), mut result);
+    result.push_byte(125u8);
+}
+
+
+@export("manifest_parse")
+pub fn export_manifest_parse(source: [u8], mut out: [u8]) -> u32 {
+    manifest_parse_value(source, mut out)
+}
+
+fn manifest_parse_value(source: [u8], mut out: [u8]) -> u32 {
+    let xml = std.bytes.Bytes.new();
+    let st = new_manifest_state();
+    let ok = parse_manifest(source, mut xml, mut st);
+    let result = std.bytes.Bytes.new();
+    if !ok {
+        push_integer_error(source, st, mut result);
+        return emit(result, mut out);
+    };
+    result.push_str("{\"xml\":");
+    push_json_bytes(xml.view_of(), mut result);
+    if st.has_namespace {
+        result.push_str(",\"namespace\":");
+        push_json_bytes(source[st.namespace_start..st.namespace_end], mut result);
+    };
+    if st.has_label {
+        result.push_str(",\"label\":");
+        push_json_bytes(source[st.label_start..st.label_end], mut result);
+    };
+    if st.version_kind == 1u64 {
+        result.push_str(",\"versionName\":");
+        push_json_bytes(source[st.version_start..st.version_end], mut result);
+    } else if st.version_kind == 2u64 {
+        result.push_str(",\"versionName\":null");
+    };
+    if st.has_version_code {
+        result.push_str(",\"versionCode\":");
+        push_decimal(mut result, st.version_code);
+    };
+    if st.has_min_sdk {
+        result.push_str(",\"minSdkVersion\":");
+        push_decimal(mut result, st.min_sdk);
+    };
+    if st.has_target_sdk {
+        result.push_str(",\"targetSdkVersion\":");
+        push_decimal(mut result, st.target_sdk);
+    };
+    if st.has_max_sdk {
+        result.push_str(",\"maxSdkVersion\":");
+        push_decimal(mut result, st.max_sdk);
+    };
+    result.push_byte(125u8);
+    emit(result, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Source path classification and destination routing
+
+fn is_res_path(path: [u8]) -> bool {
+    let len = path.len();
+    if !starts_with_at_limit(path, 0u64, len, "res/") { return false };
+    let p0 = 4u64;
+    let p = p0;
+    while p < len && (is_word(path[p]) || path[p] == 43u8 || path[p] == 45u8) {
+        p = p + 1u64;
+    };
+    if p == p0 || p >= len || path[p] != 47u8 { return false };
+    p = p + 1u64;
+    let name_start = p;
+    while p < len && is_word(path[p]) { p = p + 1u64 };
+    if p == name_start || p >= len || path[p] != 46u8 { return false };
+    p = p + 1u64;
+    let ext_start = p;
+    while p < len && is_word(path[p]) { p = p + 1u64 };
+    if p == ext_start { return false };
+    p == len
+}
+
+fn is_jvm_path(path: [u8]) -> bool {
+    ends_with_str(path, ".java") || ends_with_str(path, ".kt")
+}
+
+
+@export("source_route")
+pub fn export_source_route(path: [u8], text: [u8], fallback_ns: [u8], mut out: [u8]) -> u32 {
+    source_route_value(path, text, fallback_ns, mut out)
+}
+
+fn source_route_value(path: [u8], text: [u8], fallback_ns: [u8], mut out: [u8]) -> u32 {
+    if ends_with_str(path, ".xml") && xml_forbidden_value(text) {
+        return json_error_literal("Android XML cannot contain DOCTYPE or ENTITY declarations.", mut out);
+    };
+    let result = std.bytes.Bytes.new();
+    if range_eq_str(path, 0u64, path.len(), "AndroidManifest.xml") {
+        result.push_str("{\"kind\":\"manifest\",\"dest\":\"android/app/src/main/AndroidManifest.xml\"}");
+        return emit(result, mut out);
+    };
+    if is_res_path(path) {
+        result.push_str("{\"kind\":\"res\",\"dest\":");
+        let dest = std.bytes.Bytes.new();
+        dest.push_str("android/app/src/main/");
+        dest.push_bytes(path);
+        push_json_bytes(dest.view_of(), mut result);
+        result.push_byte(125u8);
+        return emit(result, mut out);
+    };
+    if !starts_with_at_limit(path, 0u64, path.len(), "res/") && is_jvm_path(path) {
+        let pkg = package_name_span(text);
+        let folder = std.bytes.Bytes.new();
+        let src = if pkg.found { text[pkg.start..pkg.end] } else { fallback_ns };
+        for i in 0..src.len() {
+            if src[i] == 46u8 { folder.push_byte(47u8) } else { folder.push_byte(src[i]) }
+        };
+        let dest = std.bytes.Bytes.new();
+        dest.push_str("android/app/src/main/java/");
+        let has_slash = false;
+        for i in 0..path.len() {
+            if path[i] == 47u8 { has_slash = true }
+        };
+        if has_slash {
+            dest.push_bytes(path);
+        } else {
+            dest.push_bytes(folder.view_of());
+            dest.push_byte(47u8);
+            dest.push_bytes(path);
+        };
+        result.push_str("{\"kind\":\"jvm\",\"dest\":");
+        push_json_bytes(dest.view_of(), mut result);
+        result.push_byte(125u8);
+        return emit(result, mut out);
+    };
+    result.push_str("{\"error\":");
+    let msg = std.bytes.Bytes.new();
+    msg.push_str("Unsupported Android source path: ");
+    msg.push_bytes(path);
+    push_json_bytes(msg.view_of(), mut result);
+    result.push_byte(125u8);
+    emit(result, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Gradle project templates and Android app build configuration
+
+
+@export("app_build_gradle")
+pub fn export_app_build_gradle(id: [u8], app_namespace: [u8], source: [u8], display: bool,
+                               mut out: [u8]) -> u32 {
+    app_build_gradle_value(id, app_namespace, source, display, mut out)
+}
+
+fn app_build_gradle_value(id: [u8], app_namespace: [u8], source: [u8], display: bool,
+                          mut out: [u8]) -> u32 {
+    let xml = std.bytes.Bytes.new();
+    let st = new_manifest_state();
+    let ok = parse_manifest(source, mut xml, mut st);
+    if !ok {
+        let result = std.bytes.Bytes.new();
+        push_integer_error(source, st, mut result);
+        return emit(result, mut out);
+    };
+
+    let min_sdk = if st.has_min_sdk { st.min_sdk } else { 23u64 };
+    let target_sdk = if st.has_target_sdk { st.target_sdk } else { 35u64 };
+    let version_code = if st.has_version_code { st.version_code } else { 1u64 };
+    if min_sdk > target_sdk || target_sdk > 35u64 || (st.has_max_sdk && st.max_sdk < min_sdk) {
+        return json_error_literal("Use compatible Android SDK versions with a target up to API 35.", mut out);
+    };
+
+    let gradle = std.bytes.Bytes.new();
+    gradle.push_str("plugins {\n    id(\"com.android.application\")\n}\n\nandroid {\n    namespace = \"");
+    gradle.push_bytes(app_namespace);
+    gradle.push_str("\"\n    compileSdk = 35\n\n    defaultConfig {\n        applicationId = ");
+    push_json_bytes(id, mut gradle);
+    gradle.push_str("\n        minSdk = ");
+    push_decimal(mut gradle, min_sdk);
+    gradle.push_str("\n        targetSdk = ");
+    push_decimal(mut gradle, target_sdk);
+    if st.has_max_sdk {
+        gradle.push_str("\n        maxSdk = ");
+        push_decimal(mut gradle, st.max_sdk);
+    };
+    gradle.push_str("\n        versionCode = ");
+    push_decimal(mut gradle, version_code);
+    if st.version_kind != 2u64 {
+        gradle.push_str("\n        versionName = ");
+        if st.version_kind == 1u64 {
+            push_json_bytes(source[st.version_start..st.version_end], mut gradle);
+        } else {
+            gradle.push_str("\"1.0\"");
+        }
+    };
+    gradle.push_str("\n    }\n\n");
+    if display {
+        gradle.push_str("    // Keep the imported manifest intact when the project name changes.\n");
+        gradle.push_str("    sourceSets {\n");
+        gradle.push_str("        getByName(\"debug\").manifest.srcFile(\"src/display/AndroidManifest.xml\")\n");
+        gradle.push_str("        getByName(\"release\").manifest.srcFile(\"src/display/AndroidManifest.xml\")\n");
+        gradle.push_str("    }\n\n");
+    };
+    gradle.push_str("    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n}\n");
+
+    let result = std.bytes.Bytes.new();
+    result.push_str("{\"gradle\":");
+    push_json_bytes(gradle.view_of(), mut result);
+    result.push_byte(125u8);
+    emit(result, mut out)
+}
+
+
+@export("settings_gradle")
+pub fn export_settings_gradle(stem: [u8], mut out: [u8]) -> u32 {
+    settings_gradle_value(stem, mut out)
+}
+
+fn settings_gradle_value(stem: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    b.push_str("pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\n\ndependencyResolutionManagement {\n    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\n\nrootProject.name = \"");
+    b.push_bytes(stem);
+    b.push_str("\"\ninclude(\":app\")\n");
+    emit(b, mut out)
+}
+
+
+@export("root_build_gradle")
+pub fn export_root_build_gradle(mut out: [u8]) -> u32 {
+    root_build_gradle_value(mut out)
+}
+
+fn root_build_gradle_value(mut out: [u8]) -> u32 {
+    write_str("// AGP 9 supplies built-in Kotlin support. Pin the compiler it uses.\nbuildscript {\n    dependencies {\n        classpath(\"org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21\")\n    }\n}\n\nplugins {\n    id(\"com.android.application\") version \"9.4.1\" apply false\n}\n", mut out)
+}
+
+
+@export("gradle_properties")
+pub fn export_gradle_properties(mut out: [u8]) -> u32 {
+    gradle_properties_value(mut out)
+}
+
+fn gradle_properties_value(mut out: [u8]) -> u32 {
+    write_str("org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n", mut out)
+}
+
+fn xml_escape_name(name: [u8], mut b: std.bytes.Bytes) {
+    for i in 0..name.len() {
+        let c = name[i];
+        if c == 38u8 {
+            b.push_str("&amp;");
+        } else if c == 34u8 {
+            b.push_str("&quot;");
+        } else if c == 60u8 {
+            b.push_str("&lt;");
+        } else if c == 62u8 {
+            b.push_str("&gt;");
+        } else {
+            b.push_byte(c);
+        }
+    };
+}
+
+
+@export("display_manifest")
+pub fn export_display_manifest(app_name: [u8], has_label: bool, label: [u8], mut out: [u8]) -> u32 {
+    display_manifest_value(app_name, has_label, label, mut out)
+}
+
+fn display_manifest_value(app_name: [u8], has_label: bool, label: [u8], mut out: [u8]) -> u32 {
+    let display = if has_label {
+        if label.len() > 0u64 && (label[0] == 64u8 || label[0] == 63u8) {
+            false
+        } else {
+            !eq_bytes(label, app_name)
+        }
+    } else {
+        true
+    };
+    if !display { return 0u32 };
+    let b = std.bytes.Bytes.new();
+    b.push_str("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    xmlns:tools=\"http://schemas.android.com/tools\">\n    <application android:label=\"");
+    xml_escape_name(app_name, mut b);
+    b.push_byte(34u8);
+    if has_label { b.push_str(" tools:replace=\"android:label\"") };
+    b.push_str("/>\n</manifest>\n");
+    emit(b, mut out)
+}

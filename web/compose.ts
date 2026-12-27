@@ -2,12 +2,17 @@ import { browserInput } from './engine-input.mjs'
 import type { Device, Display, Inspection, Launch, Session } from './types'
 import { openAppStorage, profileId } from './storage.mjs'
 import { createTransport } from './transport.mjs'
+import makeWebComposeCore from '../runtime/wasm/web-compose-core.mjs'
 
 type ActivityWindow = Window & typeof globalThis & {
   webSim?: { resize:()=>void, send:(name:string,value?:string)=>void }
 }
+type ComposeLayout = {
+  width:number, height:number, px:number, py:number, dpi:number, left:number, top:number,
+  right:number, bottom:number, exact:boolean, exactTop:number, exactBottom:number,
+}
 declare global { interface Window { webSimActivities: WeakMap<Window, object> } }
-const milli = (value: number) => Math.round(value * 1000)
+const core = makeWebComposeCore({})
 const activities = window.webSimActivities = new WeakMap<Window, object>()
 
 export function compose(launch: Launch): Session {
@@ -37,14 +42,19 @@ export function compose(launch: Launch): Session {
 
   function resize(_device: Device, next: Display) {
     screen = next
-    frame.style.width = screen.width + 'px'; frame.style.height = screen.height + 'px'
-    const { px, py, dpi = 160, left, top, right, bottom, exact } = screen
-    oil.compose_layout(px || 0, py || 0, dpi, left || 0, top || 0, right || 0, bottom || 0, !!exact, exact?.top || 0, exact?.bottom || 0)
+    const layout = JSON.parse(core.layout_normalize(screen.width, screen.height,
+      screen.px, screen.py, screen.dpi ?? -1, screen.left ?? 0, screen.top ?? 0,
+      screen.right ?? 0, screen.bottom ?? 0, !!screen.exact,
+      screen.exact?.top ?? 0, screen.exact?.bottom ?? 0)) as ComposeLayout
+    frame.style.width = layout.width + 'px'; frame.style.height = layout.height + 'px'
+    oil.compose_layout(layout.px, layout.py, layout.dpi, layout.left, layout.top,
+      layout.right, layout.bottom, layout.exact, layout.exactTop, layout.exactBottom)
     page()?.webSim?.resize()
   }
   function capture() {
     const source = canvas()
-    const mode = oil.capture_scene(!!source?.width && !!source.height, result.width === screen.px && result.height === screen.py)
+    const mode = oil.capture_scene(!!source?.width && !!source.height,
+      core.same_canvas_size(result.width, result.height, screen.px ?? -1, screen.py ?? -1))
     if (mode === 'missing') return null
     if (mode === 'cached') return result
     if (mode === 'resize') { result.width = screen.px; result.height = screen.py }
@@ -65,7 +75,7 @@ export function compose(launch: Launch): Session {
         box = element.getBoundingClientRect()
         if (!first) clips.set(element, box)
       }
-      return oil.compose_clip(milli(box.left), milli(box.top), milli(box.right), milli(box.bottom), first)
+      return oil.compose_clip(core.milli(box.left), core.milli(box.top), core.milli(box.right), core.milli(box.bottom), first)
     }
     const root = scene()
     if (!root) return { text: [], controls }
@@ -99,7 +109,8 @@ export function compose(launch: Launch): Session {
     display: () => screen, request: transport,
     read: (key: string) => preferences.get(key) ?? '',
     write(key: string, value: string) {
-      if (!oil.compose_write_pref(ticket, preferences.get(key) === value)) return
+      const unchanged = core.preference_unchanged(preferences.has(key), preferences.get(key) ?? '', value)
+      if (!oil.compose_write_pref(ticket, unchanged)) return
       preferences.set(key, value); store?.save({ preferences: [...preferences] }).catch(storageError)
       launch.log('preferences', { changed: true })
     },

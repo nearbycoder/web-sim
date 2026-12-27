@@ -1,6 +1,9 @@
 import { records, call, value, encode, decode } from '../runtime/records.mjs'
+import makeWebStorageCore from '../runtime/wasm/web-storage-core.mjs'
 
 const text = new TextEncoder()
+let storageCore
+const webCore = () => storageCore ??= makeWebStorageCore({})
 export const SNAPSHOT_FORMAT = 'web-sim-snapshot'
 export const SNAPSHOT_VERSION = 2
 export const SNAPSHOT_SCHEMA_VERSION = 2
@@ -12,24 +15,37 @@ export const profileId = () => profile = value(records.profile_id, profile)
 
 function bytesToBase64(bytes) {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-  if (typeof Buffer === 'function') return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString('base64')
-  let bin = ''
-  for (let i = 0; i < view.length; i++) bin += String.fromCharCode(view[i])
-  return btoa(bin)
+  return webCore().base64_encode(view)
 }
 
 function base64ToBytes(encoded) {
-  if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+  const core = webCore()
+  if (typeof encoded !== 'string' || !core.valid_base64(encoded)) {
     throw new Error('Corrupted snapshot field encoding.')
   }
-  if (typeof Buffer === 'function') {
-    const buf = Buffer.from(encoded, 'base64')
-    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  const length = core.base64_decode(encoded)
+  if (length > core.bytes.length) throw new Error('Corrupted snapshot field encoding.')
+  return core.bytes.slice(0, length)
+}
+
+function validateFields(names) {
+  const core = webCore()
+  for (const name of names) {
+    if (typeof name !== 'string' || !core.valid_field(name)) {
+      throw new Error('Invalid guest storage field.')
+    }
   }
-  const bin = atob(encoded)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
+}
+
+function scopeIdentity(profile, app) {
+  const core = webCore()
+  const profileText = typeof profile === 'string' ? profile : ''
+  const bundle = typeof app?.bundle === 'string' ? app.bundle : ''
+  const revision = typeof app?.revision === 'string' ? app.revision : ''
+  if (!core.valid_scope(profileText, bundle, revision)) {
+    throw new Error('Guest storage needs a profile, bundle and build revision.')
+  }
+  return core.scope_identity(profileText, bundle, revision)
 }
 
 async function digestSnapshotPayload(canonicalPayload) {
@@ -77,7 +93,7 @@ export async function createSnapshotEnvelope(fields, options = {}) {
     throw new Error('State snapshot is missing fields map.')
   }
   const names = Object.keys(fields)
-  call(records.validate_fields, names)
+  validateFields(names)
   const encoded = {}
   for (const name of names) {
     if (typeof fields[name] !== 'string') throw new Error(`Corrupted snapshot field "${name}".`)
@@ -191,7 +207,7 @@ export async function validateStateSnapshot(raw, options = {}) {
     throw new Error(`State snapshot bundle "${parsed.app.bundle}" does not match target app "${options.expectedBundle}".`)
   }
   const names = Object.keys(parsed.fields)
-  call(records.validate_fields, names)
+  validateFields(names)
   for (const name of names) {
     if (typeof parsed.fields[name] !== 'string') {
       throw new Error(`Corrupted snapshot field "${name}".`)
@@ -228,23 +244,25 @@ export async function validateStateSnapshot(raw, options = {}) {
 
 function isQuotaError(reason) {
   if (!reason) return false
-  return reason.name === 'QuotaExceededError' || reason.code === 22 ||
-    reason.code === 'QUOTA_EXCEEDED_ERR' || /quota/i.test(String(reason.message ?? ''))
+  return webCore().quota_error(
+    typeof reason.name === 'string' ? reason.name : '',
+    typeof reason.code === 'number' ? reason.code : Number.NaN,
+    typeof reason.code === 'string' ? reason.code : '',
+    String(reason.message ?? ''))
 }
 
 function quotaStorageError(cause, operation = 'save app data') {
-  const message = `Guest storage quota exceeded while trying to ${operation}. ` +
-    'Free device storage or clear unused app data, then retry.'
-  const error = new Error(message)
+  const core = webCore()
+  const error = new Error(core.quota_message(operation))
   error.name = 'QuotaExceededError'
-  error.code = 'STORAGE_QUOTA_EXCEEDED'
+  error.code = core.quota_code()
   error.quotaExceeded = true
   error.retryable = true
   error.operation = operation
-  error.actionable = 'Free device storage or export and clear unused app data, then retry.'
+  error.actionable = core.quota_action()
   error.cause = cause
   error.diagnostic = {
-    kind: 'quota-exceeded',
+    kind: core.quota_diagnostic_kind(),
     database: 'web-sim-state',
     store: 'guest',
     operation,
@@ -305,24 +323,23 @@ function byteLength(value) {
   return ArrayBuffer.isView(value) ? value.byteLength : 0
 }
 
+function scopeView(scope) {
+  if (scope instanceof ArrayBuffer) return new Uint8Array(scope)
+  if (ArrayBuffer.isView(scope)) return new Uint8Array(scope.buffer, scope.byteOffset, scope.byteLength)
+  return null
+}
+
 function hexScope(scope) {
-  let bytes
-  if (scope instanceof ArrayBuffer) bytes = new Uint8Array(scope)
-  else if (ArrayBuffer.isView(scope)) bytes = new Uint8Array(scope.buffer, scope.byteOffset, scope.byteLength)
-  else return String(scope ?? '')
-  let out = ''
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
-  return out
+  const bytes = scopeView(scope)
+  if (!bytes) return String(scope ?? '')
+  return webCore().scope_hex(bytes)
 }
 
 function sameScope(a, b) {
-  const left = a instanceof ArrayBuffer ? new Uint8Array(a)
-    : ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : null
-  const right = b instanceof ArrayBuffer ? new Uint8Array(b)
-    : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null
+  const left = scopeView(a)
+  const right = scopeView(b)
   if (!left || !right || left.length !== right.length) return false
-  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false
-  return true
+  return webCore().scope_equal(left, right)
 }
 
 /**
@@ -332,7 +349,7 @@ function sameScope(a, b) {
 export async function storageFootprint(profile, app) {
   let scopeFilter = null
   if (profile !== undefined) {
-    const identity = value(records.scope_identity, profile, app ?? {})
+    const identity = scopeIdentity(profile, app ?? {})
     scopeFilter = await crypto.subtle.digest('SHA-256', text.encode(identity))
   }
   const db = await database()
@@ -360,7 +377,7 @@ export async function storageFootprint(profile, app) {
     const keyRecord = field === ''
     const dataBytes = keyRecord ? 0 : byteLength(item?.data)
     const ivBytes = keyRecord ? 0 : byteLength(item?.iv)
-    const bytes = dataBytes + ivBytes
+    const bytes = webCore().record_footprint(dataBytes, ivBytes)
     recordsList.push({
       scope: hexScope(scope),
       field: keyRecord ? null : field,
@@ -407,7 +424,7 @@ export async function schedule(scope, action) {
  * @param {{bundle:string,revision?:string}} app
  */
 export async function openAppStorage(profile, app) {
-  const identity = value(records.scope_identity, profile, app)
+  const identity = scopeIdentity(profile, app)
   const scope = await crypto.subtle.digest('SHA-256', text.encode(identity))
   const candidate = await newKey()
 
@@ -421,9 +438,9 @@ export async function openAppStorage(profile, app) {
 
   return {
     load(fields) {
-      const names = fields === undefined ? value(records.default_fields) : Array.from(fields)
+      const names = fields === undefined ? webCore().default_fields().split('\0') : Array.from(fields)
       return queue(async () => {
-        call(records.validate_fields, names)
+        validateFields(names)
         const rows = await transaction(scope, 'readonly', (store, record) => {
           call(records.check_generation, record, active)
           const requests = names.map(name => store.get([scope, name]))

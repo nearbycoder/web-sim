@@ -1,0 +1,1260 @@
+// Pure zero-unsafe, zero-host-import storage and transport helpers for Web Sim.
+// Extracted from web/storage.mjs and web/transport.mjs: storage field/scope
+// validation and framing, base64 snapshot codec, quota classification and
+// wording, LRU ordering, chunk framing, telemetry path scrubbing, header
+// filtering, CORS origin checks, retry backoff and proxy route normalization.
+namespace web_storage_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const U32_MAX: u32 = 4294967295u32;
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// ---------------------------------------------------------------------------
+// Small byte helpers shared by the storage and transport sections
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a != 0u64 && b > U64_MAX / a { U64_MAX } else { a * b }
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn bytes_eq_str(a: [u8], target: str) -> bool {
+    if a.len() != target.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn range_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn ascii_upper(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+fn lower_eq(a: [u8], target: str) -> bool {
+    if a.len() != target.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != target.byte(i) { return false }
+    };
+    true
+}
+
+fn lower_starts(a: [u8], prefix: str) -> bool {
+    if a.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower(a[i]) != prefix.byte(i) { return false }
+    };
+    true
+}
+
+fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn trim_bounds(data: [u8]) -> (u64, u64) {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && is_space(data[start]) { start = start + 1u64 };
+    while end > start && is_space(data[end - 1u64]) { end = end - 1u64 };
+    (start, end)
+}
+
+fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_range(data: [u8], start: u64, end: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let stop = if end > data.len() { data.len() } else { end };
+    let i = start;
+    while i < stop && p < out.len() {
+        out[p] = data[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+fn put_str(text: str, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < text.len() && p < out.len() {
+        out[p] = text.byte(i);
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    put_range(data, 0u64, data.len(), mut out, 0u64).to_u32()
+}
+
+fn write_str(text: str, mut out: [u8]) -> u32 {
+    put_str(text, mut out, 0u64).to_u32()
+}
+
+fn hex_digit(value: u8) -> u8 {
+    if value < 10u8 { 48u8 + value } else { 87u8 + value }
+}
+
+fn put_u32_le(value: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < 4u64 {
+        p = put_byte(mut out, p, ((value >> (i * 8u64)) & 255u64).to_u8());
+        i = i + 1u64;
+    };
+    p
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    if pos + 4u64 > data.len() { return U64_MAX }
+    let b0 = data[pos].to_u64();
+    let b1 = data[pos + 1u64].to_u64();
+    let b2 = data[pos + 2u64].to_u64();
+    let b3 = data[pos + 3u64].to_u64();
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+// ---------------------------------------------------------------------------
+// Storage keys, scopes and snapshot fields
+
+fn valid_field_value(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0..n {
+        let c = name[i];
+        let lower = c >= 97u8 && c <= 122u8;
+        let rest = i > 0u64 && ((c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 95u8);
+        if !(lower || rest) { return false }
+    };
+    true
+}
+
+@export("valid_scope")
+pub fn valid_scope(profile: [u8], bundle: [u8], revision: [u8]) -> bool {
+    profile.len() > 0u64 && bundle.len() > 0u64 && revision.len() > 0u64
+}
+
+@export("valid_field")
+pub fn valid_field(name: [u8]) -> bool {
+    valid_field_value(name)
+}
+
+@export("is_key_field")
+pub fn is_key_field(name: [u8]) -> bool {
+    name.len() == 0u64
+}
+
+@export("key_sort_compare")
+pub fn key_sort_compare(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        if a[i] < b[i] { return -1i64 }
+        if a[i] > b[i] { return 1i64 }
+    };
+    if a.len() < b.len() { -1i64 }
+    else if a.len() > b.len() { 1i64 }
+    else { 0i64 }
+}
+
+fn put_json_string(data: [u8], mut out: [u8], pos: u64) -> u64 {
+    let p = put_byte(mut out, pos, 34u8);
+    let at = p;
+    for i in 0..data.len() {
+        let c = data[i];
+        if c == 34u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 34u8);
+        } else if c == 92u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 92u8);
+        } else if c == 8u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 98u8);
+        } else if c == 12u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 102u8);
+        } else if c == 10u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 110u8);
+        } else if c == 13u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 114u8);
+        } else if c == 9u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 116u8);
+        } else if c < 32u8 {
+            at = put_byte(mut out, at, 92u8);
+            at = put_byte(mut out, at, 117u8);
+            at = put_byte(mut out, at, 48u8);
+            at = put_byte(mut out, at, 48u8);
+            at = put_byte(mut out, at, hex_digit(c >> 4u8));
+            at = put_byte(mut out, at, hex_digit(c & 15u8));
+        } else {
+            at = put_byte(mut out, at, c);
+        }
+    };
+    put_byte(mut out, at, 34u8)
+}
+
+fn scope_identity_value(profile: [u8], bundle: [u8], revision: [u8], mut out: [u8]) -> u32 {
+    let p = put_byte(mut out, 0u64, 91u8);
+    p = put_json_string(profile, mut out, p);
+    p = put_byte(mut out, p, 44u8);
+    p = put_json_string(bundle, mut out, p);
+    p = put_byte(mut out, p, 44u8);
+    p = put_json_string(revision, mut out, p);
+    put_byte(mut out, p, 93u8).to_u32()
+}
+
+@export("scope_identity")
+pub fn scope_identity(profile: [u8], bundle: [u8], revision: [u8], mut out: [u8]) -> u32 {
+    scope_identity_value(profile, bundle, revision, mut out)
+}
+
+@export("scope_key")
+pub fn scope_key(profile: [u8], bundle: [u8], revision: [u8], mut out: [u8]) -> u32 {
+    scope_identity_value(profile, bundle, revision, mut out)
+}
+
+fn scope_hex_value(scope: [u8], mut out: [u8]) -> u32 {
+    let p = 0u64;
+    for i in 0..scope.len() {
+        let b = scope[i];
+        p = put_byte(mut out, p, hex_digit(b >> 4u8));
+        p = put_byte(mut out, p, hex_digit(b & 15u8));
+    };
+    p.to_u32()
+}
+
+@export("scope_hex")
+pub fn scope_hex(scope: [u8], mut out: [u8]) -> u32 {
+    scope_hex_value(scope, mut out)
+}
+
+@export("hex_scope")
+pub fn hex_scope(scope: [u8], mut out: [u8]) -> u32 {
+    scope_hex_value(scope, mut out)
+}
+
+@export("scope_equal")
+pub fn scope_equal(a: [u8], b: [u8]) -> bool {
+    bytes_eq(a, b)
+}
+
+@export("same_scope")
+pub fn same_scope(a: [u8], b: [u8]) -> bool {
+    bytes_eq(a, b)
+}
+
+@export("default_fields")
+pub fn default_fields(mut out: [u8]) -> u32 {
+    let p = put_str("preferences", mut out, 0u64);
+    p = put_byte(mut out, p, 0u8);
+    p = put_str("files", mut out, p);
+    p = put_byte(mut out, p, 0u8);
+    put_str("keychain", mut out, p).to_u32()
+}
+
+@export("record_footprint")
+pub fn record_footprint(data_bytes: u64, iv_bytes: u64) -> u64 {
+    sat_add(data_bytes, iv_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot base64 codec and chunk framing
+
+fn b64_value(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c - 65u8 }
+    else if c >= 97u8 && c <= 122u8 { c - 97u8 + 26u8 }
+    else if c >= 48u8 && c <= 57u8 { c - 48u8 + 52u8 }
+    else if c == 43u8 { 62u8 }
+    else if c == 47u8 { 63u8 }
+    else { 255u8 }
+}
+
+fn b64_char(v: u8) -> u8 {
+    B64.byte(v.to_u64())
+}
+
+fn valid_base64_value(encoded: [u8]) -> bool {
+    let n = encoded.len();
+    if n % 4u64 != 0u64 { return false }
+    let pad = 0u64;
+    for i in 0..n {
+        let c = encoded[i];
+        if c == 61u8 {
+            pad = pad + 1u64;
+            if pad > 2u64 { return false }
+            if n < 4u64 || i < n - 2u64 { return false }
+        } else {
+            if pad > 0u64 { return false }
+            if b64_value(c) == 255u8 { return false }
+        }
+    };
+    true
+}
+
+@export("valid_base64")
+pub fn valid_base64(encoded: [u8]) -> bool {
+    valid_base64_value(encoded)
+}
+
+fn base64_encode_value(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let p = 0u64;
+    let i = 0u64;
+    while i + 3u64 <= n {
+        let b0 = data[i].to_u64();
+        let b1 = data[i + 1u64].to_u64();
+        let b2 = data[i + 2u64].to_u64();
+        p = put_byte(mut out, p, b64_char(((b0 >> 2u64) & 63u64).to_u8()));
+        p = put_byte(mut out, p, b64_char((((b0 & 3u64) << 4u64) | (b1 >> 4u64)).to_u8()));
+        p = put_byte(mut out, p, b64_char((((b1 & 15u64) << 2u64) | (b2 >> 6u64)).to_u8()));
+        p = put_byte(mut out, p, b64_char((b2 & 63u64).to_u8()));
+        i = i + 3u64;
+    };
+    let rem = n - i;
+    if rem == 1u64 {
+        let b0 = data[i].to_u64();
+        p = put_byte(mut out, p, b64_char(((b0 >> 2u64) & 63u64).to_u8()));
+        p = put_byte(mut out, p, b64_char(((b0 & 3u64) << 4u64).to_u8()));
+        p = put_byte(mut out, p, 61u8);
+        p = put_byte(mut out, p, 61u8);
+    } else if rem == 2u64 {
+        let b0 = data[i].to_u64();
+        let b1 = data[i + 1u64].to_u64();
+        p = put_byte(mut out, p, b64_char(((b0 >> 2u64) & 63u64).to_u8()));
+        p = put_byte(mut out, p, b64_char((((b0 & 3u64) << 4u64) | (b1 >> 4u64)).to_u8()));
+        p = put_byte(mut out, p, b64_char(((b1 & 15u64) << 2u64).to_u8()));
+        p = put_byte(mut out, p, 61u8);
+    };
+    p.to_u32()
+}
+
+@export("base64_encode")
+pub fn base64_encode(data: [u8], mut out: [u8]) -> u32 {
+    base64_encode_value(data, mut out)
+}
+
+fn base64_decode_value(encoded: [u8], mut out: [u8]) -> u64 {
+    if !valid_base64_value(encoded) { return U64_MAX }
+    let n = encoded.len();
+    if n == 0u64 { return 0u64 }
+    let padding = 0u64;
+    if encoded[n - 1u64] == 61u8 { padding = padding + 1u64 };
+    if encoded[n - 2u64] == 61u8 { padding = padding + 1u64 };
+    let need = (n / 4u64) * 3u64 - padding;
+    if need > out.len() { return U64_MAX }
+    let p = 0u64;
+    let i = 0u64;
+    while i < n {
+        let v0 = b64_value(encoded[i]).to_u64();
+        let v1 = b64_value(encoded[i + 1u64]).to_u64();
+        let pad2 = encoded[i + 2u64] == 61u8;
+        let pad3 = encoded[i + 3u64] == 61u8;
+        let v2 = if pad2 { 0u64 } else { b64_value(encoded[i + 2u64]).to_u64() };
+        let v3 = if pad3 { 0u64 } else { b64_value(encoded[i + 3u64]).to_u64() };
+        let triple = (v0 << 18u64) | (v1 << 12u64) | (v2 << 6u64) | v3;
+        if p < out.len() {
+            out[p] = ((triple >> 16u64) & 255u64).to_u8();
+            p = p + 1u64;
+        };
+        if !pad2 {
+            if p < out.len() {
+                out[p] = ((triple >> 8u64) & 255u64).to_u8();
+                p = p + 1u64;
+            }
+        };
+        if !pad3 {
+            if p < out.len() {
+                out[p] = (triple & 255u64).to_u8();
+                p = p + 1u64;
+            }
+        };
+        i = i + 4u64;
+    };
+    p
+}
+
+@export("base64_decode")
+pub fn base64_decode(mut ws: [u8], encoded: [u8]) -> u64 {
+    base64_decode_value(encoded, mut ws)
+}
+
+fn chunk_count_value(total: u64, chunk_size: u64) -> u64 {
+    if total == 0u64 || chunk_size == 0u64 { 0u64 }
+    else { (total - 1u64) / chunk_size + 1u64 }
+}
+
+@export("chunk_count")
+pub fn chunk_count(total: u64, chunk_size: u64) -> u64 {
+    chunk_count_value(total, chunk_size)
+}
+
+fn chunk_start_value(index: u64, chunk_size: u64) -> u64 {
+    sat_mul(index, chunk_size)
+}
+
+@export("chunk_start")
+pub fn chunk_start(index: u64, chunk_size: u64) -> u64 {
+    chunk_start_value(index, chunk_size)
+}
+
+fn chunk_length_value(index: u64, total: u64, chunk_size: u64) -> u64 {
+    if chunk_size == 0u64 { return 0u64 }
+    let start = sat_mul(index, chunk_size);
+    if start >= total { return 0u64 }
+    let remaining = total - start;
+    if remaining > chunk_size { chunk_size } else { remaining }
+}
+
+@export("chunk_length")
+pub fn chunk_length(index: u64, total: u64, chunk_size: u64) -> u64 {
+    chunk_length_value(index, total, chunk_size)
+}
+
+@export("chunk_frame_length")
+pub fn chunk_frame_length(length: u64) -> u64 {
+    sat_add(length, 4u64)
+}
+
+@export("chunk_frame_total")
+pub fn chunk_frame_total(total: u64, chunk_size: u64) -> u64 {
+    let count = chunk_count_value(total, chunk_size);
+    sat_add(total, sat_mul(count, 4u64))
+}
+
+@export("chunk_frame_header")
+pub fn chunk_frame_header(length: u64, mut out: [u8]) -> u32 {
+    if out.len() < 4u64 || length > 4294967295u64 { return 0u32 }
+    put_u32_le(length, mut out, 0u64).to_u32()
+}
+
+@export("chunk_frame_parse_header")
+pub fn chunk_frame_parse_header(data: [u8]) -> u64 {
+    read_u32_le(data, 0u64)
+}
+
+@export("chunk_frame_parse")
+pub fn chunk_frame_parse(data: [u8]) -> u64 {
+    read_u32_le(data, 0u64)
+}
+
+@export("chunk_end")
+pub fn chunk_end(index: u64, total: u64, chunk_size: u64) -> u64 {
+    let start = chunk_start_value(index, chunk_size);
+    sat_add(start, chunk_length_value(index, total, chunk_size))
+}
+
+fn frame_chunks_value(data: [u8], chunk_size: u64, mut out: [u8]) -> u32 {
+    let n = data.len();
+    if n == 0u64 || chunk_size == 0u64 { return 0u32 }
+    let src = 0u64;
+    let p = 0u64;
+    while src < n {
+        let remaining = n - src;
+        let len = if remaining > chunk_size { chunk_size } else { remaining };
+        p = put_u32_le(len, mut out, p);
+        p = put_range(data, src, src + len, mut out, p);
+        src = src + len;
+    };
+    p.to_u32()
+}
+
+@export("frame_chunks")
+pub fn frame_chunks(data: [u8], chunk_size: u64, mut out: [u8]) -> u32 {
+    frame_chunks_value(data, chunk_size, mut out)
+}
+
+@export("chunk_frame_encode")
+pub fn chunk_frame_encode(data: [u8], chunk_size: u64, mut out: [u8]) -> u32 {
+    frame_chunks_value(data, chunk_size, mut out)
+}
+
+@export("frame_chunk")
+pub fn frame_chunk(data: [u8], chunk_size: u64, mut out: [u8]) -> u32 {
+    frame_chunks_value(data, chunk_size, mut out)
+}
+
+fn unframe_chunks_value(frames: [u8], mut out: [u8]) -> u32 {
+    if frames.len() == 0u64 { return 0u32 }
+    let at = 0u64;
+    let p = 0u64;
+    while at < frames.len() {
+        if at + 4u64 > frames.len() { return U32_MAX }
+        let len = read_u32_le(frames, at);
+        at = at + 4u64;
+        if len == U64_MAX || len > frames.len() - at { return U32_MAX }
+        if p + len > out.len() { return U32_MAX }
+        p = put_range(frames, at, at + len, mut out, p);
+        at = at + len;
+    };
+    p.to_u32()
+}
+
+@export("unframe_chunks")
+pub fn unframe_chunks(frames: [u8], mut out: [u8]) -> u32 {
+    unframe_chunks_value(frames, mut out)
+}
+
+@export("chunk_frame_decode")
+pub fn chunk_frame_decode(frames: [u8], mut out: [u8]) -> u32 {
+    unframe_chunks_value(frames, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Quota classification and diagnostics
+
+fn is_quota_name_value(name: [u8]) -> bool {
+    bytes_eq_str(name, "QuotaExceededError")
+}
+
+fn is_quota_code_value(code: f64) -> bool {
+    std.f64.is_finite(code) && std.f64.trunc(code) == code && code == 22.0
+}
+
+fn is_quota_code_text_value(code: [u8]) -> bool {
+    bytes_eq_str(code, "QUOTA_EXCEEDED_ERR")
+}
+
+fn is_quota_message_value(message: [u8]) -> bool {
+    let n = message.len();
+    if n < 5u64 { return false }
+    let i = 0u64;
+    while i + 5u64 <= n {
+        if ascii_lower(message[i]) == 113u8 &&
+           ascii_lower(message[i + 1u64]) == 117u8 &&
+           ascii_lower(message[i + 2u64]) == 111u8 &&
+           ascii_lower(message[i + 3u64]) == 116u8 &&
+           ascii_lower(message[i + 4u64]) == 97u8 {
+            return true
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("is_quota_name")
+pub fn is_quota_name(name: [u8]) -> bool {
+    is_quota_name_value(name)
+}
+
+@export("is_quota_code")
+pub fn is_quota_code(code: f64) -> bool {
+    is_quota_code_value(code)
+}
+
+@export("is_quota_code_text")
+pub fn is_quota_code_text(code: [u8]) -> bool {
+    is_quota_code_text_value(code)
+}
+
+@export("is_quota_message")
+pub fn is_quota_message(message: [u8]) -> bool {
+    is_quota_message_value(message)
+}
+
+@export("quota_error")
+pub fn quota_error(name: [u8], code: f64, code_text: [u8], message: [u8]) -> bool {
+    is_quota_name_value(name) || is_quota_code_value(code) ||
+        is_quota_code_text_value(code_text) || is_quota_message_value(message)
+}
+
+@export("is_quota_error")
+pub fn is_quota_error(name: [u8], code: f64, code_text: [u8], message: [u8]) -> bool {
+    is_quota_name_value(name) || is_quota_code_value(code) ||
+        is_quota_code_text_value(code_text) || is_quota_message_value(message)
+}
+
+@export("quota_operation")
+pub fn quota_operation(operation: [u8], mut out: [u8]) -> u32 {
+    if operation.len() == 0u64 { write_str("save app data", mut out) }
+    else { write_bytes(operation, mut out) }
+}
+
+@export("quota_message")
+pub fn quota_message(operation: [u8], mut out: [u8]) -> u32 {
+    let p = put_str("Guest storage quota exceeded while trying to ", mut out, 0u64);
+    if operation.len() == 0u64 {
+        p = put_str("save app data", mut out, p);
+    } else {
+        p = put_range(operation, 0u64, operation.len(), mut out, p);
+    };
+    p = put_str(". Free device storage or clear unused app data, then retry.", mut out, p);
+    p.to_u32()
+}
+
+@export("quota_action")
+pub fn quota_action(mut out: [u8]) -> u32 {
+    write_str("Free device storage or export and clear unused app data, then retry.", mut out)
+}
+
+@export("quota_code")
+pub fn quota_code(mut out: [u8]) -> u32 {
+    write_str("STORAGE_QUOTA_EXCEEDED", mut out)
+}
+
+@export("quota_diagnostic_kind")
+pub fn quota_diagnostic_kind(mut out: [u8]) -> u32 {
+    write_str("quota-exceeded", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// LRU ordering helpers. Orders are byte arrays of recent slot ids, oldest first.
+
+@export("lru_over_capacity")
+pub fn lru_over_capacity(size: u64, capacity: u64) -> bool {
+    size > capacity
+}
+
+@export("lru_excess")
+pub fn lru_excess(size: u64, capacity: u64) -> u64 {
+    if size > capacity { size - capacity } else { 0u64 }
+}
+
+fn lru_touch_value(order: [u8], count: u64, index: u64, mut out: [u8]) -> u32 {
+    let len = order.len();
+    let n = if count > len { len } else { count };
+    if n == 0u64 { return 0u32 }
+    let target = index.to_u8();
+    let found = false;
+    for i in 0..n {
+        if order[i] == target { found = true }
+    };
+    let p = 0u64;
+    for i in 0..n {
+        if order[i] != target || !found {
+            p = put_byte(mut out, p, order[i]);
+        }
+    };
+    if found { p = put_byte(mut out, p, target) }
+    p.to_u32()
+}
+
+@export("lru_touch_order")
+pub fn lru_touch_order(order: [u8], count: u64, index: u64, mut out: [u8]) -> u32 {
+    lru_touch_value(order, count, index, mut out)
+}
+
+@export("lru_touch")
+pub fn lru_touch(order: [u8], count: u64, index: u64, mut out: [u8]) -> u32 {
+    lru_touch_value(order, count, index, mut out)
+}
+
+@export("lru_capacity_ok")
+pub fn lru_capacity_ok(size: u64, capacity: u64) -> bool {
+    size <= capacity
+}
+
+@export("lru_choose_victim")
+pub fn lru_choose_victim(order: [u8], count: u64) -> u64 {
+    if count == 0u64 || order.len() == 0u64 { U64_MAX }
+    else { order[0].to_u64() }
+}
+
+@export("lru_victim")
+pub fn lru_victim(order: [u8], count: u64) -> u64 {
+    if count == 0u64 || order.len() == 0u64 { U64_MAX }
+    else { order[0].to_u64() }
+}
+
+fn lru_trim_value(order: [u8], count: u64, capacity: u64, mut out: [u8]) -> u32 {
+    let len = order.len();
+    let n = if count > len { len } else { count };
+    let keep = if capacity > n { n } else { capacity };
+    let start = n - keep;
+    let p = 0u64;
+    let i = start;
+    while i < n {
+        p = put_byte(mut out, p, order[i]);
+        i = i + 1u64;
+    };
+    p.to_u32()
+}
+
+@export("lru_trim_order")
+pub fn lru_trim_order(order: [u8], count: u64, capacity: u64, mut out: [u8]) -> u32 {
+    lru_trim_value(order, count, capacity, mut out)
+}
+
+@export("lru_trim")
+pub fn lru_trim(order: [u8], count: u64, capacity: u64, mut out: [u8]) -> u32 {
+    lru_trim_value(order, count, capacity, mut out)
+}
+
+@export("lru_touch_and_trim")
+pub fn lru_touch_and_trim(order: [u8], count: u64, index: u64, capacity: u64, mut out: [u8]) -> u32 {
+    let moved = [0u8; 255];
+    let touched = lru_touch_value(order, count, index, mut moved);
+    lru_trim_value(moved, touched.to_u64(), capacity, mut out)
+}
+
+@export("lru_touch_trim")
+pub fn lru_touch_trim(order: [u8], count: u64, index: u64, capacity: u64, mut out: [u8]) -> u32 {
+    let moved = [0u8; 255];
+    let touched = lru_touch_value(order, count, index, mut moved);
+    lru_trim_value(moved, touched.to_u64(), capacity, mut out)
+}
+
+@export("lru_hit_rate_bps")
+pub fn lru_hit_rate_bps(hits: u64, misses: u64) -> u64 {
+    let total = sat_add(hits, misses);
+    if total == 0u64 { return 0u64 }
+    if hits > U64_MAX / 10000u64 { return 10000u64 }
+    (hits * 10000u64) / total
+}
+
+// ---------------------------------------------------------------------------
+// Transport telemetry and header filtering
+
+@export("sanitize_path")
+pub fn sanitize_path(input: [u8], mut out: [u8]) -> u32 {
+    let end = input.len();
+    for i in 0..input.len() {
+        if input[i] == 63u8 || input[i] == 35u8 {
+            end = i;
+            break
+        }
+    };
+    put_range(input, 0u64, end, mut out, 0u64).to_u32()
+}
+
+@export("strip_url_credentials")
+pub fn strip_url_credentials(input: [u8], mut out: [u8]) -> u32 {
+    let n = input.len();
+    let at = 0u64;
+    let mark = U64_MAX;
+    let keep_end = U64_MAX;
+    while at + 1u64 < n {
+        if input[at] == 47u8 && input[at + 1u64] == 47u8 {
+            let scan = at + 2u64;
+            while scan < n {
+                let c = input[scan];
+                if c == 64u8 {
+                    if scan > at + 2u64 {
+                        mark = scan;
+                        keep_end = at + 2u64;
+                    }
+                    break
+                };
+                if c == 47u8 || c == 35u8 || c == 63u8 { break }
+                scan = scan + 1u64;
+            };
+            if mark != U64_MAX { break }
+        };
+        at = at + 1u64;
+    };
+    if mark == U64_MAX { return write_bytes(input, mut out) }
+    let p = put_range(input, 0u64, keep_end, mut out, 0u64);
+    p = put_range(input, mark + 1u64, n, mut out, p);
+    p.to_u32()
+}
+
+@export("normalize_method")
+pub fn normalize_method(method: [u8], mut out: [u8]) -> u32 {
+    let n = method.len();
+    if n == 0u64 { return write_str("GET", mut out) }
+    let limit = if n > 16u64 { 16u64 } else { n };
+    let p = 0u64;
+    for i in 0..limit {
+        p = put_byte(mut out, p, ascii_upper(method[i]));
+    };
+    p.to_u32()
+}
+
+fn normalize_header_name_value(name: [u8], mut out: [u8]) -> u32 {
+    let p = 0u64;
+    for i in 0..name.len() {
+        p = put_byte(mut out, p, ascii_lower(name[i]));
+    };
+    p.to_u32()
+}
+
+@export("normalize_header_name")
+pub fn normalize_header_name(name: [u8], mut out: [u8]) -> u32 {
+    normalize_header_name_value(name, mut out)
+}
+
+@export("normalize_header")
+pub fn normalize_header(name: [u8], mut out: [u8]) -> u32 {
+    normalize_header_name_value(name, mut out)
+}
+
+fn tchar(c: u8) -> bool {
+    let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+    let digit = c >= 48u8 && c <= 57u8;
+    if alpha || digit { return true }
+    c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 ||
+        c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 ||
+        c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8
+}
+
+@export("header_name_valid")
+pub fn header_name_valid(name: [u8]) -> bool {
+    if name.len() == 0u64 { return false }
+    for i in 0..name.len() {
+        if !tchar(name[i]) { return false }
+    };
+    true
+}
+
+fn guest_header_allowed_value(name: [u8]) -> bool {
+    if lower_eq(name, "host") || lower_eq(name, "connection") ||
+       lower_eq(name, "content-length") || lower_eq(name, "accept-encoding") ||
+       lower_eq(name, "expect") || lower_eq(name, "keep-alive") ||
+       lower_eq(name, "te") || lower_eq(name, "trailer") ||
+       lower_eq(name, "transfer-encoding") || lower_eq(name, "upgrade") ||
+       lower_eq(name, "forwarded") || lower_eq(name, "via") ||
+       lower_eq(name, "origin") || lower_eq(name, "referer") {
+        return false
+    }
+    !(lower_starts(name, "proxy-") || lower_starts(name, "sec-") ||
+        lower_starts(name, "x-forwarded-") || lower_starts(name, "x-web-sim-"))
+}
+
+@export("guest_header_allowed")
+pub fn guest_header_allowed(name: [u8]) -> bool {
+    guest_header_allowed_value(name)
+}
+
+@export("header_allowed")
+pub fn header_allowed(name: [u8]) -> bool {
+    guest_header_allowed_value(name)
+}
+
+@export("is_header_allowed")
+pub fn is_header_allowed(name: [u8]) -> bool {
+    guest_header_allowed_value(name)
+}
+
+@export("header_is_forbidden")
+pub fn header_is_forbidden(name: [u8]) -> bool {
+    !guest_header_allowed_value(name)
+}
+
+@export("request_header_allowed")
+pub fn request_header_allowed(name: [u8]) -> bool {
+    guest_header_allowed_value(name)
+}
+
+@export("response_header_allowed")
+pub fn response_header_allowed(name: [u8], decoded: bool) -> bool {
+    if lower_eq(name, "set-cookie") || lower_eq(name, "transfer-encoding") ||
+       lower_eq(name, "connection") || lower_eq(name, "keep-alive") {
+        return false
+    }
+    if decoded && (lower_eq(name, "content-encoding") || lower_eq(name, "content-length")) {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CORS helpers
+
+fn range_eq_str_lower(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[start + i]) != target.byte(i) { return false }
+    };
+    true
+}
+
+fn cors_safelisted_header_value(name: [u8]) -> bool {
+    lower_eq(name, "accept") || lower_eq(name, "accept-language") ||
+        lower_eq(name, "content-language") || lower_eq(name, "content-type") ||
+        lower_eq(name, "range")
+}
+
+fn cors_safelisted_content_type_value(value: [u8]) -> bool {
+    let (ts, te) = trim_bounds(value);
+    let end = te;
+    let i = ts;
+    while i < te {
+        if value[i] == 59u8 { end = i; break }
+        i = i + 1u64;
+    };
+    let stop = end;
+    while stop > ts && is_space(value[stop - 1u64]) { stop = stop - 1u64 };
+    range_eq_str_lower(value, ts, stop, "application/x-www-form-urlencoded") ||
+        range_eq_str_lower(value, ts, stop, "multipart/form-data") ||
+        range_eq_str_lower(value, ts, stop, "text/plain")
+}
+
+@export("cors_safelisted_header")
+pub fn cors_safelisted_header(name: [u8]) -> bool {
+    cors_safelisted_header_value(name)
+}
+
+@export("cors_header_safelisted")
+pub fn cors_header_safelisted(name: [u8]) -> bool {
+    cors_safelisted_header_value(name)
+}
+
+@export("cors_safelisted_content_type")
+pub fn cors_safelisted_content_type(value: [u8]) -> bool {
+    cors_safelisted_content_type_value(value)
+}
+
+@export("cors_content_type_safelisted")
+pub fn cors_content_type_safelisted(value: [u8]) -> bool {
+    cors_safelisted_content_type_value(value)
+}
+
+@export("cors_header_allowed")
+pub fn cors_header_allowed(name: [u8], value: [u8]) -> bool {
+    if !cors_safelisted_header_value(name) { return false }
+    if lower_eq(name, "content-type") { return cors_safelisted_content_type_value(value) }
+    true
+}
+
+fn origin_scheme_char(c: u8) -> bool {
+    let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+    alpha || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+}
+
+fn normalize_origin_value(input: [u8], mut out: [u8]) -> u32 {
+    let (ts, te) = trim_bounds(input);
+    if ts >= te { return 0u32 }
+    let delim = U64_MAX;
+    let i = ts;
+    while i + 2u64 < te {
+        if input[i] == 58u8 && input[i + 1u64] == 47u8 && input[i + 2u64] == 47u8 {
+            if i > ts {
+                let ok = true;
+                for k in ts..i {
+                    if !origin_scheme_char(input[k]) { ok = false }
+                };
+                if ok { delim = i }
+            };
+            break
+        };
+        if !origin_scheme_char(input[i]) { break }
+        i = i + 1u64;
+    };
+    if delim == U64_MAX {
+        return put_range(input, ts, te, mut out, 0u64).to_u32()
+    }
+    let p = 0u64;
+    for k in ts..delim {
+        p = put_byte(mut out, p, ascii_lower(input[k]));
+    };
+    p = put_str("://", mut out, p);
+    let authority_start = delim + 3u64;
+    let authority_end = te;
+    let at = authority_start;
+    while at < te {
+        let c = input[at];
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            authority_end = at;
+            break
+        };
+        at = at + 1u64;
+    };
+    let host_start = authority_start;
+    let scan = authority_start;
+    while scan < authority_end {
+        if input[scan] == 64u8 { host_start = scan + 1u64 }
+        scan = scan + 1u64;
+    };
+    let host_out = p;
+    for k in host_start..authority_end {
+        p = put_byte(mut out, p, ascii_lower(input[k]));
+    };
+    let host_len = p - host_out;
+    let https = range_eq_str_lower(input, ts, delim, "https");
+    let http = range_eq_str_lower(input, ts, delim, "http");
+    if host_len > 4u64 && https && out[p - 4u64] == 58u8 &&
+       out[p - 3u64] == 52u8 && out[p - 2u64] == 52u8 && out[p - 1u64] == 51u8 {
+        p = p - 4u64;
+    } else if host_len > 3u64 && http && out[p - 3u64] == 58u8 &&
+              out[p - 2u64] == 56u8 && out[p - 1u64] == 48u8 {
+        p = p - 3u64;
+    };
+    p.to_u32()
+}
+
+@export("normalize_origin")
+pub fn normalize_origin(input: [u8], mut out: [u8]) -> u32 {
+    normalize_origin_value(input, mut out)
+}
+
+fn origin_buf_eq(a: [u8], a_len: u64, b: [u8], b_len: u64) -> bool {
+    if a_len != b_len { return false }
+    for i in 0..a_len {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn cors_origin_allowed_value(origin: [u8], allow_list: [u8]) -> bool {
+    let origin_buf = [0u8; 512];
+    let origin_len = normalize_origin_value(origin, mut origin_buf).to_u64();
+    if origin_len == 0u64 { return false }
+    let entry_buf = [0u8; 512];
+    let n = allow_list.len();
+    let start = 0u64;
+    let at = 0u64;
+    while at <= n {
+        if at == n || allow_list[at] == 44u8 {
+            let a = start;
+            let b = at;
+            while a < b && is_space(allow_list[a]) { a = a + 1u64 };
+            while b > a && is_space(allow_list[b - 1u64]) { b = b - 1u64 };
+            if b > a {
+                if b - a == 1u64 && allow_list[a] == 42u8 {
+                    if !(origin_len == 4u64 && origin_buf[0] == 110u8 &&
+                         origin_buf[1] == 117u8 && origin_buf[2] == 108u8 &&
+                         origin_buf[3] == 108u8) {
+                        return true
+                    }
+                } else {
+                    let entry = allow_list[a..b];
+                    let entry_len = normalize_origin_value(entry, mut entry_buf).to_u64();
+                    if origin_buf_eq(origin_buf, origin_len, entry_buf, entry_len) {
+                        return true
+                    }
+                }
+            };
+            start = at + 1u64;
+        };
+        at = at + 1u64;
+    };
+    false
+}
+
+@export("cors_origin_allowed")
+pub fn cors_origin_allowed(origin: [u8], allow_list: [u8]) -> bool {
+    cors_origin_allowed_value(origin, allow_list)
+}
+
+@export("origin_allowed")
+pub fn origin_allowed(origin: [u8], allow_list: [u8]) -> bool {
+    cors_origin_allowed_value(origin, allow_list)
+}
+
+@export("cors_allow_origin")
+pub fn cors_allow_origin(origin: [u8], allow_list: [u8], allow_credentials: bool, mut out: [u8]) -> u32 {
+    let origin_buf = [0u8; 512];
+    let origin_len = normalize_origin_value(origin, mut origin_buf).to_u64();
+    if origin_len == 0u64 { return 0u32 }
+    let entry_buf = [0u8; 512];
+    let n = allow_list.len();
+    let start = 0u64;
+    let at = 0u64;
+    let wildcard = false;
+    while at <= n {
+        if at == n || allow_list[at] == 44u8 {
+            let a = start;
+            let b = at;
+            while a < b && is_space(allow_list[a]) { a = a + 1u64 };
+            while b > a && is_space(allow_list[b - 1u64]) { b = b - 1u64 };
+            if b > a {
+                if b - a == 1u64 && allow_list[a] == 42u8 {
+                    wildcard = true
+                } else {
+                    let entry = allow_list[a..b];
+                    let entry_len = normalize_origin_value(entry, mut entry_buf).to_u64();
+                    if origin_buf_eq(origin_buf, origin_len, entry_buf, entry_len) {
+                        return put_range(origin_buf, 0u64, origin_len, mut out, 0u64).to_u32()
+                    }
+                }
+            };
+            start = at + 1u64;
+        };
+        at = at + 1u64;
+    };
+    if wildcard && !allow_credentials {
+        return write_str("*", mut out)
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Retry backoff helpers
+
+fn retry_backoff_value(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    if base_ms == 0u64 { return 0u64 }
+    let shift = if attempt > 63u64 { 63u64 } else { attempt };
+    let delay = if shift >= 63u64 || base_ms > (U64_MAX >> shift) {
+        U64_MAX
+    } else {
+        base_ms << shift
+    };
+    if max_ms > 0u64 && delay > max_ms { max_ms } else { delay }
+}
+
+@export("retry_backoff_ms")
+pub fn retry_backoff_ms(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    retry_backoff_value(attempt, base_ms, max_ms)
+}
+
+@export("retry_delay_ms")
+pub fn retry_delay_ms(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    retry_backoff_value(attempt, base_ms, max_ms)
+}
+
+@export("retry_backoff")
+pub fn retry_backoff(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    retry_backoff_value(attempt, base_ms, max_ms)
+}
+
+@export("retry_delay")
+pub fn retry_delay(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    retry_backoff_value(attempt, base_ms, max_ms)
+}
+
+@export("retry_after_ms")
+pub fn retry_after_ms(seconds: u64, max_ms: u64) -> u64 {
+    let delay = if seconds > U64_MAX / 1000u64 { U64_MAX } else { seconds * 1000u64 };
+    if max_ms > 0u64 && delay > max_ms { max_ms } else { delay }
+}
+
+fn retryable_status_value(status: u64) -> bool {
+    status == 408u64 || status == 425u64 || status == 429u64 ||
+        status == 500u64 || status == 502u64 || status == 503u64 || status == 504u64
+}
+
+@export("retryable_status")
+pub fn retryable_status(status: u64) -> bool {
+    retryable_status_value(status)
+}
+
+@export("should_retry")
+pub fn should_retry(attempt: u64, max_attempts: u64, status: u64) -> bool {
+    attempt < max_attempts && retryable_status_value(status)
+}
+
+// ---------------------------------------------------------------------------
+// Proxy route normalization
+
+fn normalize_route_value(input: [u8], mut out: [u8]) -> u32 {
+    let (ts, te) = trim_bounds(input);
+    if ts >= te { return put_byte(mut out, 0u64, 47u8).to_u32() }
+    let pstart = ts;
+    let i = ts;
+    let has_scheme = false;
+    let delim = U64_MAX;
+    while i + 2u64 < te {
+        if input[i] == 58u8 && input[i + 1u64] == 47u8 && input[i + 2u64] == 47u8 {
+            if i > ts {
+                let ok = true;
+                for k in ts..i {
+                    if !origin_scheme_char(input[k]) { ok = false }
+                };
+                if ok { delim = i; has_scheme = true }
+            };
+            break
+        };
+        if !origin_scheme_char(input[i]) { break }
+        i = i + 1u64;
+    };
+    if has_scheme {
+        let at = delim + 3u64;
+        while at < te && input[at] != 47u8 && input[at] != 63u8 && input[at] != 35u8 {
+            at = at + 1u64;
+        };
+        pstart = at;
+    }
+    let pend = te;
+    let scan = pstart;
+    while scan < te {
+        if input[scan] == 63u8 || input[scan] == 35u8 {
+            pend = scan;
+            break
+        };
+        scan = scan + 1u64;
+    };
+    let starts = [0u32; 256];
+    let depth = 0u64;
+    let p = put_byte(mut out, 0u64, 47u8);
+    let cursor = pstart;
+    while cursor < pend {
+        while cursor < pend && input[cursor] == 47u8 { cursor = cursor + 1u64 };
+        if cursor >= pend { break }
+        let seg_start = cursor;
+        while cursor < pend && input[cursor] != 47u8 { cursor = cursor + 1u64 };
+        let seg_end = cursor;
+        let seg_len = seg_end - seg_start;
+        if seg_len == 1u64 && input[seg_start] == 46u8 {
+            continue
+        }
+        if seg_len == 2u64 && input[seg_start] == 46u8 && input[seg_start + 1u64] == 46u8 {
+            if depth > 0u64 {
+                depth = depth - 1u64;
+                if depth == 0u64 { p = 1u64 }
+                else { p = starts[depth].to_u64() - 1u64 }
+            }
+            continue
+        }
+        if depth > 0u64 { p = put_byte(mut out, p, 47u8) }
+        if depth < 256u64 { starts[depth] = p.to_u32() }
+        p = put_range(input, seg_start, seg_end, mut out, p);
+        depth = depth + 1u64;
+    };
+    if depth == 0u64 { return 1u32 }
+    p.to_u32()
+}
+
+@export("normalize_route")
+pub fn normalize_route(input: [u8], mut out: [u8]) -> u32 {
+    normalize_route_value(input, mut out)
+}
+
+@export("proxy_route")
+pub fn proxy_route(input: [u8], mut out: [u8]) -> u32 {
+    normalize_route_value(input, mut out)
+}
+
+@export("normalize_proxy_route")
+pub fn normalize_proxy_route(input: [u8], mut out: [u8]) -> u32 {
+    normalize_route_value(input, mut out)
+}
+
+@export("gateway_route")
+pub fn gateway_route(input: [u8], mut out: [u8]) -> u32 {
+    normalize_route_value(input, mut out)
+}
+
+@export("proxy_route_allowed")
+pub fn proxy_route_allowed(route: [u8]) -> bool {
+    let normalized = [0u8; 64];
+    let len = normalize_route_value(route, mut normalized).to_u64();
+    if len != 9u64 { return false }
+    for i in 0..len {
+        if normalized[i] != "/api/http".byte(i) { return false }
+    };
+    true
+}

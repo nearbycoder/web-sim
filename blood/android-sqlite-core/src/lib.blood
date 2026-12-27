@@ -1,0 +1,1362 @@
+// Pure zero-unsafe, zero-host-import Android SQLite core for Web Sim.
+// Owns SQL statement classification, identifier/table/binding-argument
+// normalization, cursor window/column/type mapping and SQLite error-code
+// translation shared with runtime/android/sqlite.mjs.
+// All cursor storage lives in the caller-provided 1 MiB byte workspace.
+namespace android_sqlite_core;
+
+const CURSOR_LIMIT: u64 = 1048576u64;
+const MAX_CELLS: u64 = 32768u64;
+const MAX_COLUMNS: u64 = 256u64;
+const MAX_BINDINGS: u64 = 999u64;
+const MAX_BLOB: u64 = 262144u64;
+const MAX_TEXT: u64 = 65535u64;
+const MAX_BYTES: u64 = 4194304u64;
+const MAX_OPEN: u64 = 16u64;
+const ENGINE_PAGES: u64 = 512u64;
+const ENGINE_INTERVAL: u64 = 128u64;
+
+// Statement kinds returned by statement_kind().
+const STMT_EMPTY: u64 = 0u64;
+const STMT_SELECT: u64 = 1u64;
+const STMT_INSERT: u64 = 2u64;
+const STMT_UPDATE: u64 = 3u64;
+const STMT_DELETE: u64 = 4u64;
+const STMT_PRAGMA: u64 = 5u64;
+const STMT_DDL: u64 = 6u64;
+const STMT_BEGIN: u64 = 7u64;
+const STMT_COMMIT: u64 = 8u64;
+const STMT_ROLLBACK: u64 = 9u64;
+const STMT_OTHER: u64 = 10u64;
+
+// Cursor window header and cell storage in the byte workspace.
+const WIN_MAGIC: u32 = 0x53514c57u32; // "WLSQ" little-endian
+const HDR_MAGIC: u64 = 0u64;
+const HDR_COLUMNS: u64 = 4u64;
+const HDR_ROWS: u64 = 8u64;
+const HDR_POSITION: u64 = 12u64;
+const HDR_CELLS: u64 = 16u64;
+const HDR_BYTES: u64 = 20u64;
+const HDR_DATA: u64 = 24u64;
+const SLOT_BASE: u64 = 64u64;
+const SLOT_SIZE: u64 = 16u64;
+const DATA_BASE: u64 = 524352u64; // SLOT_BASE + MAX_CELLS * SLOT_SIZE
+const POS_NONE: u64 = 0xffffffffu64;
+
+@derive(Copy)
+struct Span { start: u64, end: u64, next: u64 }
+
+// ---------------------------------------------------------------------------
+// Small output and byte helpers
+
+fn write_str(text: str, mut out: [u8]) -> u32 {
+    let n = text.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = text.byte(i) };
+    count.to_u32()
+}
+
+fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn is_ident_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 36u8
+}
+
+fn slice_eq_ci(data: [u8], start: u64, end: u64, word: str) -> bool {
+    if end < start || end - start != word.len() { return false }
+    let i = 0u64;
+    while i < word.len() {
+        if ascii_lower(data[start + i]) != ascii_lower(word.byte(i)) { return false };
+        i = i + 1u64
+    };
+    true
+}
+
+fn slice_eq(data: [u8], start: u64, end: u64, word: str) -> bool {
+    if end < start || end - start != word.len() { return false }
+    let i = 0u64;
+    while i < word.len() {
+        if data[start + i] != word.byte(i) { return false };
+        i = i + 1u64
+    };
+    true
+}
+
+fn skip_quoted(data: [u8], at: u64) -> u64 {
+    let n = data.len();
+    if at >= n { return n };
+    let q = data[at];
+    let close = if q == 91u8 { 93u8 } else { q };
+    let p = at + 1u64;
+    if q == 91u8 {
+        while p < n {
+            if data[p] == close { return p + 1u64 };
+            p = p + 1u64
+        };
+        return n
+    };
+    while p < n {
+        if data[p] == close {
+            if p + 1u64 < n && data[p + 1u64] == close {
+                p = p + 2u64
+            } else {
+                return p + 1u64
+            }
+        } else {
+            p = p + 1u64
+        }
+    };
+    n
+}
+
+fn skip_block_comment(data: [u8], at: u64) -> u64 {
+    let n = data.len();
+    let p = at + 2u64;
+    while p + 1u64 < n {
+        if data[p] == 42u8 && data[p + 1u64] == 47u8 { return p + 2u64 };
+        p = p + 1u64
+    };
+    n
+}
+
+fn skip_space_comments(data: [u8], at: u64) -> u64 {
+    let n = data.len();
+    let p = at;
+    while p < n {
+        let b = data[p];
+        if is_space(b) {
+            p = p + 1u64
+        } else if b == 45u8 && p + 1u64 < n && data[p + 1u64] == 45u8 {
+            p = p + 2u64;
+            while p < n && data[p] != 10u8 && data[p] != 13u8 { p = p + 1u64 }
+        } else if b == 47u8 && p + 1u64 < n && data[p + 1u64] == 42u8 {
+            p = skip_block_comment(data, p)
+        } else {
+            break
+        }
+    };
+    p
+}
+
+fn read_word(data: [u8], at: u64) -> (u64, u64) {
+    let p = skip_space_comments(data, at);
+    let n = data.len();
+    let start = p;
+    while p < n && is_ident_char(data[p]) { p = p + 1u64 };
+    (start, p)
+}
+
+fn read_ident_segment(data: [u8], at: u64) -> Span {
+    let n = data.len();
+    let p = skip_space_comments(data, at);
+    if p >= n { return Span { start: p, end: p, next: p } };
+    let b = data[p];
+    if b == 34u8 || b == 39u8 || b == 96u8 || b == 91u8 {
+        let e = skip_quoted(data, p);
+        Span { start: p, end: e, next: e }
+    } else {
+        let start = p;
+        while p < n && is_ident_char(data[p]) { p = p + 1u64 };
+        Span { start: start, end: p, next: p }
+    }
+}
+
+fn read_qualified(data: [u8], at: u64) -> Span {
+    let n = data.len();
+    let first = read_ident_segment(data, at);
+    if first.end <= first.start { return first };
+    let start = first.start;
+    let last_end = first.end;
+    let p = skip_space_comments(data, first.next);
+    let cur = p;
+    let guard = 0u64;
+    while cur < n && data[cur] == 46u8 && guard < 16u64 {
+        let seg = read_ident_segment(data, cur + 1u64);
+        if seg.end <= seg.start { break };
+        last_end = seg.end;
+        cur = skip_space_comments(data, seg.next);
+        guard = guard + 1u64
+    };
+    Span { start: start, end: last_end, next: last_end }
+}
+
+fn skip_parens(data: [u8], at: u64) -> u64 {
+    let n = data.len();
+    if at >= n || data[at] != 40u8 { return at };
+    let depth = 0u64;
+    let p = at;
+    while p < n {
+        let b = data[p];
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 91u8 {
+            p = skip_quoted(data, p)
+        } else if b == 45u8 && p + 1u64 < n && data[p + 1u64] == 45u8 {
+            p = p + 2u64;
+            while p < n && data[p] != 10u8 && data[p] != 13u8 { p = p + 1u64 }
+        } else if b == 47u8 && p + 1u64 < n && data[p + 1u64] == 42u8 {
+            p = skip_block_comment(data, p)
+        } else if b == 40u8 {
+            depth = depth + 1u64;
+            p = p + 1u64
+        } else if b == 41u8 {
+            p = p + 1u64;
+            if depth > 0u64 { depth = depth - 1u64 };
+            if depth == 0u64 { return p }
+        } else {
+            p = p + 1u64
+        }
+    };
+    p
+}
+
+fn skip_with_clause(data: [u8], at: u64) -> u64 {
+    let n = data.len();
+    let p = skip_space_comments(data, at);
+    let (rs, re) = read_word(data, p);
+    if re > rs && slice_eq_ci(data, rs, re, "RECURSIVE") {
+        p = skip_space_comments(data, re)
+    };
+    let guard = 0u64;
+    while p < n && guard < 256u64 {
+        let name = read_ident_segment(data, p);
+        if name.end <= name.start { return p };
+        p = skip_space_comments(data, name.next);
+        if p < n && data[p] == 40u8 {
+            p = skip_parens(data, p);
+            p = skip_space_comments(data, p)
+        };
+        let (as_s, as_e) = read_word(data, p);
+        if as_e <= as_s || !slice_eq_ci(data, as_s, as_e, "AS") { return p };
+        p = skip_space_comments(data, as_e);
+        let (opt_s, opt_e) = read_word(data, p);
+        if opt_e > opt_s && slice_eq_ci(data, opt_s, opt_e, "NOT") {
+            p = skip_space_comments(data, opt_e);
+            let (mat_s, mat_e) = read_word(data, p);
+            if mat_e > mat_s && slice_eq_ci(data, mat_s, mat_e, "MATERIALIZED") {
+                p = skip_space_comments(data, mat_e)
+            }
+        } else if opt_e > opt_s && slice_eq_ci(data, opt_s, opt_e, "MATERIALIZED") {
+            p = skip_space_comments(data, opt_e)
+        };
+        if p < n && data[p] == 40u8 {
+            p = skip_parens(data, p);
+            p = skip_space_comments(data, p)
+        } else {
+            return p
+        };
+        if p < n && data[p] == 44u8 {
+            p = skip_space_comments(data, p + 1u64)
+        } else {
+            return p
+        };
+        guard = guard + 1u64
+    };
+    p
+}
+
+fn body_start(sql: [u8]) -> u64 {
+    let n = sql.len();
+    let p = skip_space_comments(sql, 0u64);
+    let guard = 0u64;
+    while p < n && guard < 16u64 {
+        if sql[p] == 40u8 {
+            p = skip_space_comments(sql, p + 1u64);
+            guard = guard + 1u64
+        } else {
+            let (s, e) = read_word(sql, p);
+            if e <= s { return p };
+            if slice_eq_ci(sql, s, e, "WITH") {
+                p = skip_with_clause(sql, e);
+                guard = guard + 1u64
+            } else if slice_eq_ci(sql, s, e, "EXPLAIN") {
+                let q = skip_space_comments(sql, e);
+                let (qs, qe) = read_word(sql, q);
+                if qe > qs && slice_eq_ci(sql, qs, qe, "QUERY") {
+                    let r = skip_space_comments(sql, qe);
+                    let (ps, pe) = read_word(sql, r);
+                    if pe > ps && slice_eq_ci(sql, ps, pe, "PLAN") {
+                        p = skip_space_comments(sql, pe)
+                    } else {
+                        p = q
+                    }
+                } else {
+                    p = q
+                };
+                guard = guard + 1u64
+            } else {
+                return s
+            }
+        }
+    };
+    if p >= n { n } else { p }
+}
+
+fn keyword_kind(data: [u8], start: u64, end: u64) -> u64 {
+    if slice_eq_ci(data, start, end, "SELECT") || slice_eq_ci(data, start, end, "VALUES") {
+        STMT_SELECT
+    } else if slice_eq_ci(data, start, end, "INSERT") || slice_eq_ci(data, start, end, "REPLACE") {
+        STMT_INSERT
+    } else if slice_eq_ci(data, start, end, "UPDATE") {
+        STMT_UPDATE
+    } else if slice_eq_ci(data, start, end, "DELETE") {
+        STMT_DELETE
+    } else if slice_eq_ci(data, start, end, "PRAGMA") {
+        STMT_PRAGMA
+    } else if slice_eq_ci(data, start, end, "CREATE") || slice_eq_ci(data, start, end, "DROP") ||
+        slice_eq_ci(data, start, end, "ALTER") {
+        STMT_DDL
+    } else if slice_eq_ci(data, start, end, "BEGIN") {
+        STMT_BEGIN
+    } else if slice_eq_ci(data, start, end, "COMMIT") || slice_eq_ci(data, start, end, "END") {
+        STMT_COMMIT
+    } else if slice_eq_ci(data, start, end, "ROLLBACK") {
+        STMT_ROLLBACK
+    } else {
+        STMT_OTHER
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQL statement classification
+
+@export("sql_limit")
+pub fn sql_limit(which: u64) -> u64 {
+    if which == 0u64 { CURSOR_LIMIT }
+    else if which == 1u64 { MAX_CELLS }
+    else if which == 2u64 { MAX_COLUMNS }
+    else if which == 3u64 { MAX_BINDINGS }
+    else if which == 4u64 { MAX_BLOB }
+    else if which == 5u64 { MAX_TEXT }
+    else if which == 6u64 { MAX_BYTES }
+    else if which == 7u64 { MAX_OPEN }
+    else if which == 8u64 { ENGINE_PAGES }
+    else if which == 9u64 { ENGINE_INTERVAL }
+    else { 0u64 }
+}
+
+@export("sql_has_nul")
+pub fn sql_has_nul(sql: [u8]) -> bool {
+    let i = 0u64;
+    while i < sql.len() {
+        if sql[i] == 0u8 { return true };
+        i = i + 1u64
+    };
+    false
+}
+
+@export("statement_kind")
+pub fn statement_kind(sql: [u8]) -> u64 {
+    let n = sql.len();
+    if n == 0u64 { return STMT_EMPTY };
+    let p = body_start(sql);
+    if p >= n { return STMT_EMPTY };
+    let (s, e) = read_word(sql, p);
+    if e <= s { return STMT_EMPTY };
+    if slice_eq_ci(sql, s, e, "START") {
+        let q = skip_space_comments(sql, e);
+        let (ts, te) = read_word(sql, q);
+        if te > ts && slice_eq_ci(sql, ts, te, "TRANSACTION") { return STMT_BEGIN };
+        return STMT_OTHER
+    };
+    keyword_kind(sql, s, e)
+}
+
+@export("statement_kind_name")
+pub fn statement_kind_name(kind: u64, mut out: [u8]) -> u32 {
+    let name = if kind == STMT_SELECT { "SELECT" }
+        else if kind == STMT_INSERT { "INSERT" }
+        else if kind == STMT_UPDATE { "UPDATE" }
+        else if kind == STMT_DELETE { "DELETE" }
+        else if kind == STMT_PRAGMA { "PRAGMA" }
+        else if kind == STMT_DDL { "DDL" }
+        else if kind == STMT_BEGIN { "BEGIN" }
+        else if kind == STMT_COMMIT { "COMMIT" }
+        else if kind == STMT_ROLLBACK { "ROLLBACK" }
+        else if kind == STMT_OTHER { "OTHER" }
+        else { "EMPTY" };
+    write_str(name, mut out)
+}
+
+@export("classify_statement")
+pub fn classify_statement(sql: [u8], mut out: [u8]) -> u32 {
+    statement_kind_name(statement_kind(sql), mut out)
+}
+
+@export("statement_is_write")
+pub fn statement_is_write(kind: u64) -> bool {
+    kind == STMT_INSERT || kind == STMT_UPDATE || kind == STMT_DELETE || kind == STMT_DDL
+}
+
+@export("statement_is_transaction")
+pub fn statement_is_transaction(kind: u64) -> bool {
+    kind == STMT_BEGIN || kind == STMT_COMMIT || kind == STMT_ROLLBACK
+}
+
+fn find_keyword_depth0(data: [u8], at: u64, word: str) -> (u64, u64) {
+    let n = data.len();
+    let p = at;
+    let depth = 0u64;
+    while p < n {
+        p = skip_space_comments(data, p);
+        if p >= n { break };
+        let b = data[p];
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 91u8 {
+            p = skip_quoted(data, p)
+        } else if b == 40u8 {
+            depth = depth + 1u64;
+            p = p + 1u64
+        } else if b == 41u8 {
+            if depth > 0u64 { depth = depth - 1u64 };
+            p = p + 1u64
+        } else {
+            let start = p;
+            while p < n && is_ident_char(data[p]) { p = p + 1u64 };
+            if p > start && depth == 0u64 && slice_eq_ci(data, start, p, word) {
+                let after = skip_space_comments(data, p);
+                let ident = read_qualified(data, after);
+                return (ident.start, ident.end)
+            };
+            if p == start { p = p + 1u64 }
+        }
+    };
+    (n, n)
+}
+
+fn ddl_table_name(data: [u8], at: u64, drop_word: bool) -> (u64, u64) {
+    let n = data.len();
+    let p = skip_space_comments(data, at);
+    let guard = 0u64;
+    while p < n && guard < 16u64 {
+        let (s, e) = read_word(data, p);
+        if e <= s { return (n, n) };
+        if slice_eq_ci(data, s, e, "TABLE") || slice_eq_ci(data, s, e, "INDEX") ||
+            slice_eq_ci(data, s, e, "VIEW") || slice_eq_ci(data, s, e, "TRIGGER") {
+            p = skip_space_comments(data, e);
+            let (if_s, if_e) = read_word(data, p);
+            if if_e > if_s && slice_eq_ci(data, if_s, if_e, "IF") {
+                p = skip_space_comments(data, if_e);
+                if !drop_word {
+                    let (not_s, not_e) = read_word(data, p);
+                    if not_e > not_s && slice_eq_ci(data, not_s, not_e, "NOT") {
+                        p = skip_space_comments(data, not_e)
+                    }
+                };
+                let (ex_s, ex_e) = read_word(data, p);
+                if ex_e > ex_s && slice_eq_ci(data, ex_s, ex_e, "EXISTS") {
+                    p = skip_space_comments(data, ex_e)
+                }
+            };
+            let ident = read_qualified(data, p);
+            return (ident.start, ident.end)
+        };
+        p = skip_space_comments(data, e);
+        guard = guard + 1u64
+    };
+    (n, n)
+}
+
+@export("statement_table")
+pub fn statement_table(sql: [u8], mut out: [u8]) -> u32 {
+    let n = sql.len();
+    let p = body_start(sql);
+    if p >= n { return 0u32 };
+    let (s, e) = read_word(sql, p);
+    if e <= s { return 0u32 };
+    if slice_eq_ci(sql, s, e, "SELECT") || slice_eq_ci(sql, s, e, "VALUES") {
+        let (ts, te) = find_keyword_depth0(sql, e, "FROM");
+        if te <= ts { return 0u32 };
+        return normalize_table_impl(sql[ts..te], mut out)
+    } else if slice_eq_ci(sql, s, e, "INSERT") || slice_eq_ci(sql, s, e, "REPLACE") {
+        let q = skip_space_comments(sql, e);
+        let (ws, we) = read_word(sql, q);
+        let after = if we > ws && slice_eq_ci(sql, ws, we, "OR") {
+            let r = skip_space_comments(sql, we);
+            let (cs, ce) = read_word(sql, r);
+            skip_space_comments(sql, ce)
+        } else { q };
+        let (is, ie) = read_word(sql, after);
+        if ie <= is || !slice_eq_ci(sql, is, ie, "INTO") { return 0u32 };
+        let ident = read_qualified(sql, skip_space_comments(sql, ie));
+        if ident.end <= ident.start { return 0u32 };
+        return normalize_table_impl(sql[ident.start..ident.end], mut out)
+    } else if slice_eq_ci(sql, s, e, "UPDATE") {
+        let q = skip_space_comments(sql, e);
+        let (ws, we) = read_word(sql, q);
+        let after = if we > ws && slice_eq_ci(sql, ws, we, "OR") {
+            let r = skip_space_comments(sql, we);
+            let (cs, ce) = read_word(sql, r);
+            skip_space_comments(sql, ce)
+        } else { q };
+        let ident = read_qualified(sql, after);
+        if ident.end <= ident.start { return 0u32 };
+        return normalize_table_impl(sql[ident.start..ident.end], mut out)
+    } else if slice_eq_ci(sql, s, e, "DELETE") {
+        let (ts, te) = find_keyword_depth0(sql, e, "FROM");
+        if te <= ts { return 0u32 };
+        return normalize_table_impl(sql[ts..te], mut out)
+    } else if slice_eq_ci(sql, s, e, "CREATE") || slice_eq_ci(sql, s, e, "DROP") ||
+        slice_eq_ci(sql, s, e, "ALTER") {
+        let (ts, te) = ddl_table_name(sql, e, slice_eq_ci(sql, s, e, "DROP"));
+        if te <= ts { return 0u32 };
+        return normalize_table_impl(sql[ts..te], mut out)
+    };
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Identifier, table and column normalization
+
+fn trim_bounds(data: [u8], start_in: u64, end_in: u64) -> (u64, u64) {
+    let start = start_in;
+    let end = end_in;
+    while start < end && is_space(data[start]) { start = start + 1u64 };
+    while end > start && is_space(data[end - 1u64]) { end = end - 1u64 };
+    (start, end)
+}
+
+fn out_put_lower(mut out: [u8], pos: u64, b: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = ascii_lower(b);
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn normalize_segment(data: [u8], start_in: u64, end_in: u64, mut out: [u8], pos_in: u64) -> u64 {
+    let (start, end) = trim_bounds(data, start_in, end_in);
+    let mut_pos = pos_in;
+    if end <= start { return mut_pos };
+    let first = data[start];
+    let quoted = (first == 34u8 || first == 39u8 || first == 96u8 || first == 91u8) &&
+        (if first == 91u8 { data[end - 1u64] == 93u8 } else { data[end - 1u64] == first });
+    if !quoted {
+        let i = start;
+        while i < end {
+            mut_pos = out_put_lower(mut out, mut_pos, data[i]);
+            i = i + 1u64
+        };
+        return mut_pos
+    };
+    let quote = first;
+    let inner_end = end - 1u64;
+    let i = start + 1u64;
+    while i < inner_end {
+        let b = data[i];
+        if quote != 91u8 && b == quote && i + 1u64 < inner_end && data[i + 1u64] == quote {
+            mut_pos = out_put_lower(mut out, mut_pos, quote);
+            i = i + 2u64
+        } else {
+            mut_pos = out_put_lower(mut out, mut_pos, b);
+            i = i + 1u64
+        }
+    };
+    mut_pos
+}
+
+fn last_dot_outside_quotes(data: [u8], start: u64, end: u64) -> u64 {
+    let i = start;
+    let quote = 0u8;
+    let close = 0u8;
+    let found = 0xffffffffffffffffu64;
+    while i < end {
+        let b = data[i];
+        if quote != 0u8 {
+            if b == close {
+                if close != 93u8 && i + 1u64 < end && data[i + 1u64] == close {
+                    i = i + 2u64
+                } else {
+                    quote = 0u8;
+                    close = 0u8;
+                    i = i + 1u64
+                }
+            } else {
+                i = i + 1u64
+            }
+        } else if b == 34u8 || b == 39u8 || b == 96u8 || b == 91u8 {
+            quote = b;
+            close = if b == 91u8 { 93u8 } else { b };
+            i = i + 1u64
+        } else if b == 46u8 {
+            found = i;
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    };
+    found
+}
+
+fn normalize_column_impl(data: [u8], mut out: [u8]) -> u32 {
+    let (start0, end0) = trim_bounds(data, 0u64, data.len());
+    if end0 <= start0 { return 0u32 };
+    let dot = last_dot_outside_quotes(data, start0, end0);
+    let start = if dot == 0xffffffffffffffffu64 { start0 } else { dot + 1u64 };
+    let (s, e) = trim_bounds(data, start, end0);
+    normalize_segment(data, s, e, mut out, 0u64).to_u32()
+}
+
+fn normalize_table_impl(data: [u8], mut out: [u8]) -> u32 {
+    let (start0, end0) = trim_bounds(data, 0u64, data.len());
+    if end0 <= start0 { return 0u32 };
+    let pos = 0u64;
+    let p = start0;
+    while p < end0 {
+        let i = p;
+        let quote = 0u8;
+        let close = 0u8;
+        let dot = end0;
+        while i < end0 {
+            let b = data[i];
+            if quote != 0u8 {
+                if b == close {
+                    if close != 93u8 && i + 1u64 < end0 && data[i + 1u64] == close {
+                        i = i + 2u64
+                    } else {
+                        quote = 0u8;
+                        close = 0u8;
+                        i = i + 1u64
+                    }
+                } else {
+                    i = i + 1u64
+                }
+            } else if b == 34u8 || b == 39u8 || b == 96u8 || b == 91u8 {
+                quote = b;
+                close = if b == 91u8 { 93u8 } else { b };
+                i = i + 1u64
+            } else if b == 46u8 {
+                dot = i;
+                break
+            } else {
+                i = i + 1u64
+            }
+        };
+        if dot > p {
+            if pos > 0u64 && pos < out.len() {
+                out[pos] = 46u8;
+                pos = pos + 1u64
+            };
+            pos = normalize_segment(data, p, dot, mut out, pos)
+        };
+        if dot >= end0 { break };
+        p = dot + 1u64
+    };
+    pos.to_u32()
+}
+
+@export("normalize_identifier")
+pub fn normalize_identifier(data: [u8], mut out: [u8]) -> u32 {
+    let (start, end) = trim_bounds(data, 0u64, data.len());
+    normalize_segment(data, start, end, mut out, 0u64).to_u32()
+}
+
+@export("normalize_column")
+pub fn normalize_column(data: [u8], mut out: [u8]) -> u32 {
+    normalize_column_impl(data, mut out)
+}
+
+@export("normalize_table")
+pub fn normalize_table(data: [u8], mut out: [u8]) -> u32 {
+    normalize_table_impl(data, mut out)
+}
+
+@export("normalize_table_name")
+pub fn normalize_table_name(data: [u8], mut out: [u8]) -> u32 {
+    normalize_table_impl(data, mut out)
+}
+
+@export("table_basename")
+pub fn table_basename(data: [u8], mut out: [u8]) -> u32 {
+    normalize_column_impl(data, mut out)
+}
+
+@export("column_name_matches")
+pub fn column_name_matches(actual: [u8], requested: [u8]) -> bool {
+    let a = [0u8; 512];
+    let b = [0u8; 512];
+    let an = normalize_column_impl(actual, mut a).to_u64();
+    let bn = normalize_column_impl(requested, mut b).to_u64();
+    if an != bn || an > 512u64 { return false };
+    let i = 0u64;
+    while i < an {
+        if a[i] != b[i] { return false };
+        i = i + 1u64
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Binding argument normalization
+
+@export("bind_parameter_count")
+pub fn bind_parameter_count(sql: [u8]) -> u64 {
+    let n = sql.len();
+    let seen_start = [0u64; 128];
+    let seen_len = [0u64; 128];
+    let seen_index = [0u64; 128];
+    let seen_count = 0u64;
+    let max_index = 0u64;
+    let p = 0u64;
+    while p < n {
+        p = skip_space_comments(sql, p);
+        if p >= n { break };
+        let b = sql[p];
+        if b == 39u8 || b == 34u8 || b == 96u8 || b == 91u8 {
+            p = skip_quoted(sql, p)
+        } else if b == 63u8 {
+            let q = p + 1u64;
+            if q < n && is_digit(sql[q]) {
+                let value = 0u64;
+                while q < n && is_digit(sql[q]) {
+                    value = value * 10u64 + (sql[q].to_u64() - 48u64);
+                    if value > 32766u64 { value = 32766u64 };
+                    q = q + 1u64
+                };
+                if value == 0u64 { value = 1u64 };
+                if value > max_index { max_index = value }
+            } else {
+                max_index = max_index + 1u64
+            };
+            p = q
+        } else if b == 58u8 || b == 64u8 || b == 36u8 {
+            let start = p;
+            let q = p + 1u64;
+            if b == 36u8 && q + 1u64 < n && sql[q] == 58u8 && sql[q + 1u64] == 58u8 {
+                q = q + 2u64
+            };
+            while q < n && is_ident_char(sql[q]) { q = q + 1u64 };
+            if q > start + 1u64 {
+                let len = q - start;
+                let found = false;
+                let idx = 0u64;
+                let i = 0u64;
+                while i < seen_count {
+                    if seen_len[i] == len {
+                        let same = true;
+                        let j = 0u64;
+                        while j < len {
+                            if sql[seen_start[i] + j] != sql[start + j] { same = false };
+                            j = j + 1u64
+                        };
+                        if same {
+                            found = true;
+                            idx = seen_index[i]
+                        }
+                    };
+                    i = i + 1u64
+                };
+                if !found {
+                    max_index = max_index + 1u64;
+                    idx = max_index;
+                    if seen_count < 128u64 {
+                        seen_start[seen_count] = start;
+                        seen_len[seen_count] = len;
+                        seen_index[seen_count] = idx;
+                        seen_count = seen_count + 1u64
+                    }
+                };
+                p = q
+            } else {
+                p = p + 1u64
+            }
+        } else {
+            p = p + 1u64
+        }
+    };
+    max_index
+}
+
+@export("bind_parameter_valid")
+pub fn bind_parameter_valid(index: u64, count: u64) -> bool {
+    index >= 1u64 && index <= count
+}
+
+@export("normalize_bind_index")
+pub fn normalize_bind_index(index: u64, count: u64) -> u64 {
+    if index >= 1u64 && index <= count { index } else { 0u64 }
+}
+
+@export("normalize_bind_kind")
+pub fn normalize_bind_kind(kind: u64) -> u64 {
+    if kind >= 1u64 && kind <= 5u64 { kind } else { 0u64 }
+}
+
+@export("bind_kind_name")
+pub fn bind_kind_name(kind: u64, mut out: [u8]) -> u32 {
+    let name = if kind == 1u64 { "int64" }
+        else if kind == 2u64 { "double" }
+        else if kind == 3u64 { "text" }
+        else if kind == 4u64 { "blob" }
+        else if kind == 5u64 { "null" }
+        else { "invalid" };
+    write_str(name, mut out)
+}
+
+@export("bind_args_fit")
+pub fn bind_args_fit(count: u64) -> bool {
+    count <= MAX_BINDINGS
+}
+
+// ---------------------------------------------------------------------------
+// Column/control operation mapping and SQLite->Android type mapping
+
+@export("column_operation")
+pub fn column_operation(op: [u8]) -> u64 {
+    if slice_eq_ci(op, 0u64, op.len(), "type") { 1u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "int64") { 2u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "double") { 3u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "name") { 4u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "error") { 5u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "text") { 6u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "blob") { 7u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "android_type") || slice_eq_ci(op, 0u64, op.len(), "field_type") { 8u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "error_name") || slice_eq_ci(op, 0u64, op.len(), "error_code_name") { 9u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "error_class") { 10u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "statement_kind") || slice_eq_ci(op, 0u64, op.len(), "kind") { 11u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "statement_table") || slice_eq_ci(op, 0u64, op.len(), "table") { 12u64 }
+    else { 0u64 }
+}
+
+@export("column_operation_name")
+pub fn column_operation_name(code: u64, mut out: [u8]) -> u32 {
+    let name = if code == 1u64 { "type" }
+        else if code == 2u64 { "int64" }
+        else if code == 3u64 { "double" }
+        else if code == 4u64 { "name" }
+        else if code == 5u64 { "error" }
+        else if code == 6u64 { "text" }
+        else if code == 7u64 { "blob" }
+        else if code == 8u64 { "android_type" }
+        else if code == 9u64 { "error_name" }
+        else if code == 10u64 { "error_class" }
+        else if code == 11u64 { "statement_kind" }
+        else if code == 12u64 { "statement_table" }
+        else { "unknown" };
+    write_str(name, mut out)
+}
+
+@export("control_operation")
+pub fn control_operation(op: [u8]) -> u64 {
+    if slice_eq_ci(op, 0u64, op.len(), "close") { 1u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "limit") { 2u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "step") { 3u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "readonly") { 4u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "parameters") { 5u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "columns") { 6u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "changes") { 7u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "rowid") { 8u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "autocommit") { 9u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "data_version") { 10u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "finish") { 11u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "load_chunk") { 12u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "finish_load") { 13u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "serialize") { 14u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "serialize_chunk") { 15u64 }
+    else if slice_eq_ci(op, 0u64, op.len(), "statement_kind") || slice_eq_ci(op, 0u64, op.len(), "kind") { 16u64 }
+    else { 0u64 }
+}
+
+@export("control_operation_name")
+pub fn control_operation_name(code: u64, mut out: [u8]) -> u32 {
+    let name = if code == 1u64 { "close" }
+        else if code == 2u64 { "limit" }
+        else if code == 3u64 { "step" }
+        else if code == 4u64 { "readonly" }
+        else if code == 5u64 { "parameters" }
+        else if code == 6u64 { "columns" }
+        else if code == 7u64 { "changes" }
+        else if code == 8u64 { "rowid" }
+        else if code == 9u64 { "autocommit" }
+        else if code == 10u64 { "data_version" }
+        else if code == 11u64 { "finish" }
+        else if code == 12u64 { "load_chunk" }
+        else if code == 13u64 { "finish_load" }
+        else if code == 14u64 { "serialize" }
+        else if code == 15u64 { "serialize_chunk" }
+        else if code == 16u64 { "statement_kind" }
+        else { "unknown" };
+    write_str(name, mut out)
+}
+
+@export("column_type_code")
+pub fn column_type_code(sqlite_type: u64) -> u64 {
+    if sqlite_type == 5u64 { 0u64 }
+    else if sqlite_type >= 1u64 && sqlite_type <= 4u64 { sqlite_type }
+    else { 0u64 }
+}
+
+@export("column_type_name")
+pub fn column_type_name(sqlite_type: u64, mut out: [u8]) -> u32 {
+    let name = if sqlite_type == 1u64 { "integer" }
+        else if sqlite_type == 2u64 { "float" }
+        else if sqlite_type == 3u64 { "text" }
+        else if sqlite_type == 4u64 { "blob" }
+        else if sqlite_type == 5u64 { "null" }
+        else { "unknown" };
+    write_str(name, mut out)
+}
+
+@export("field_type_name")
+pub fn field_type_name(android_type: u64, mut out: [u8]) -> u32 {
+    let name = if android_type == 0u64 { "null" }
+        else if android_type == 1u64 { "integer" }
+        else if android_type == 2u64 { "float" }
+        else if android_type == 3u64 { "text" }
+        else if android_type == 4u64 { "blob" }
+        else { "unknown" };
+    write_str(name, mut out)
+}
+
+@export("column_value_fits")
+pub fn column_value_fits(sqlite_type: u64, length: u64, limit: u64) -> bool {
+    if sqlite_type == 3u64 {
+        length <= MAX_TEXT && length <= limit
+    } else if sqlite_type == 4u64 {
+        length <= MAX_BLOB && length <= limit
+    } else {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure cursor window storage and mapping
+
+fn ws_get_u32(ws: [u8], p: u64) -> u32 {
+    ws[p].to_u32() | (ws[p + 1u64].to_u32() << 8u32) |
+        (ws[p + 2u64].to_u32() << 16u32) | (ws[p + 3u64].to_u32() << 24u32)
+}
+
+fn ws_put_u32(mut ws: [u8], p: u64, v: u32) {
+    if p + 4u64 <= ws.len() {
+        ws[p] = (v & 255u32).to_u8();
+        ws[p + 1u64] = ((v >> 8u32) & 255u32).to_u8();
+        ws[p + 2u64] = ((v >> 16u32) & 255u32).to_u8();
+        ws[p + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+    }
+}
+
+fn win_get(ws: [u8], off: u64) -> u64 { ws_get_u32(ws, off).to_u64() }
+
+fn win_put(mut ws: [u8], off: u64, value: u64) {
+    ws_put_u32(mut ws, off, (value & 4294967295u64).to_u32())
+}
+
+fn win_valid(ws: [u8]) -> bool {
+    ws.len() >= SLOT_BASE && ws_get_u32(ws, HDR_MAGIC) == WIN_MAGIC
+}
+
+@export("cursor_reset")
+pub fn cursor_reset(mut ws: [u8]) -> u64 {
+    if ws.len() < SLOT_BASE { return 1u64 };
+    ws_put_u32(mut ws, HDR_MAGIC, WIN_MAGIC);
+    win_put(mut ws, HDR_COLUMNS, 0u64);
+    win_put(mut ws, HDR_ROWS, 0u64);
+    win_put(mut ws, HDR_POSITION, POS_NONE);
+    win_put(mut ws, HDR_CELLS, 0u64);
+    win_put(mut ws, HDR_BYTES, 0u64);
+    win_put(mut ws, HDR_DATA, 0u64);
+    0u64
+}
+
+@export("cursor_set_columns")
+pub fn cursor_set_columns(mut ws: [u8], columns: u64) -> u64 {
+    if columns > MAX_COLUMNS { return 18u64 };
+    if !win_valid(ws) { let rc = cursor_reset(mut ws); if rc != 0u64 { return rc } };
+    let rows = win_get(ws, HDR_ROWS);
+    if rows > 0u64 && win_get(ws, HDR_COLUMNS) != columns { return 21u64 };
+    if rows == 0u64 {
+        win_put(mut ws, HDR_COLUMNS, columns);
+        win_put(mut ws, HDR_CELLS, 0u64);
+        win_put(mut ws, HDR_BYTES, 0u64);
+        win_put(mut ws, HDR_DATA, 0u64);
+        win_put(mut ws, HDR_POSITION, POS_NONE)
+    };
+    0u64
+}
+
+@export("cursor_columns")
+pub fn cursor_columns(ws: [u8]) -> u64 {
+    if !win_valid(ws) { return 0u64 };
+    win_get(ws, HDR_COLUMNS)
+}
+
+@export("cursor_rows")
+pub fn cursor_rows(ws: [u8]) -> u64 {
+    if !win_valid(ws) { return 0u64 };
+    win_get(ws, HDR_ROWS)
+}
+
+@export("cursor_position")
+pub fn cursor_position(ws: [u8]) -> u64 {
+    if !win_valid(ws) { return POS_NONE };
+    win_get(ws, HDR_POSITION)
+}
+
+@export("cursor_move")
+pub fn cursor_move(mut ws: [u8], position: u64) -> bool {
+    if !win_valid(ws) { return false };
+    let rows = win_get(ws, HDR_ROWS);
+    if position < rows {
+        win_put(mut ws, HDR_POSITION, position);
+        true
+    } else {
+        win_put(mut ws, HDR_POSITION, POS_NONE);
+        false
+    }
+}
+
+@export("cursor_add_row")
+pub fn cursor_add_row(mut ws: [u8], columns: u64) -> u64 {
+    if columns == 0u64 || columns > MAX_COLUMNS { return 0u64 };
+    if !win_valid(ws) { let rc = cursor_reset(mut ws); if rc != 0u64 { return 0u64 } };
+    let current_columns = win_get(ws, HDR_COLUMNS);
+    if current_columns == 0u64 {
+        win_put(mut ws, HDR_COLUMNS, columns)
+    } else if current_columns != columns {
+        return 0u64
+    };
+    let rows = win_get(ws, HDR_ROWS);
+    if rows >= 4294967295u64 { return 0u64 };
+    let new_rows = rows + 1u64;
+    let new_cells = new_rows * columns;
+    if new_cells > MAX_CELLS { return 0u64 };
+    let data_used = win_get(ws, HDR_DATA);
+    let new_bytes = new_cells * SLOT_SIZE + data_used;
+    if new_bytes > CURSOR_LIMIT { return 0u64 };
+    if DATA_BASE + data_used > ws.len() { return 0u64 };
+    let base = SLOT_BASE + rows * columns * SLOT_SIZE;
+    let i = 0u64;
+    while i < columns {
+        let slot = base + i * SLOT_SIZE;
+        ws_put_u32(mut ws, slot, 0u32);
+        ws_put_u32(mut ws, slot + 4u64, 0u32);
+        ws_put_u32(mut ws, slot + 8u64, 0u32);
+        ws_put_u32(mut ws, slot + 12u64, 0u32);
+        i = i + 1u64
+    };
+    win_put(mut ws, HDR_ROWS, new_rows);
+    win_put(mut ws, HDR_CELLS, new_cells);
+    win_put(mut ws, HDR_BYTES, new_bytes);
+    win_put(mut ws, HDR_POSITION, POS_NONE);
+    new_rows
+}
+
+fn cell_slot(ws: [u8], row: u64, col: u64) -> u64 {
+    let columns = win_get(ws, HDR_COLUMNS);
+    SLOT_BASE + (row * columns + col) * SLOT_SIZE
+}
+
+fn cell_ok(ws: [u8], row: u64, col: u64) -> bool {
+    if !win_valid(ws) { return false };
+    row < win_get(ws, HDR_ROWS) && col < win_get(ws, HDR_COLUMNS)
+}
+
+@export("cursor_put_null")
+pub fn cursor_put_null(mut ws: [u8], row: u64, col: u64) -> bool {
+    if !cell_ok(ws, row, col) { return false };
+    let slot = cell_slot(ws, row, col);
+    ws_put_u32(mut ws, slot, 0u32);
+    ws_put_u32(mut ws, slot + 4u64, 0u32);
+    ws_put_u32(mut ws, slot + 8u64, 0u32);
+    ws_put_u32(mut ws, slot + 12u64, 0u32);
+    true
+}
+
+fn put_bits_cell(mut ws: [u8], row: u64, col: u64, kind: u32, bits: u64) -> bool {
+    if !cell_ok(ws, row, col) { return false };
+    let slot = cell_slot(ws, row, col);
+    ws_put_u32(mut ws, slot, kind);
+    ws_put_u32(mut ws, slot + 4u64, (bits & 4294967295u64).to_u32());
+    ws_put_u32(mut ws, slot + 8u64, ((bits >> 32u64) & 4294967295u64).to_u32());
+    ws_put_u32(mut ws, slot + 12u64, 0u32);
+    true
+}
+
+@export("cursor_put_int")
+pub fn cursor_put_int(mut ws: [u8], row: u64, col: u64, value: u64) -> bool {
+    put_bits_cell(mut ws, row, col, 1u32, value)
+}
+
+@export("cursor_put_double")
+pub fn cursor_put_double(mut ws: [u8], row: u64, col: u64, bits: u64) -> bool {
+    put_bits_cell(mut ws, row, col, 2u32, bits)
+}
+
+fn put_data_cell(mut ws: [u8], row: u64, col: u64, kind: u32, data: [u8]) -> bool {
+    if !cell_ok(ws, row, col) { return false };
+    let len = data.len();
+    let max_len = if kind == 3u32 { MAX_TEXT } else { MAX_BLOB };
+    if len > max_len { return false };
+    let used = win_get(ws, HDR_DATA);
+    if DATA_BASE + used + len > ws.len() { return false };
+    let cells = win_get(ws, HDR_CELLS);
+    let new_bytes = cells * SLOT_SIZE + used + len;
+    if new_bytes > CURSOR_LIMIT { return false };
+    let i = 0u64;
+    while i < len {
+        ws[DATA_BASE + used + i] = data[i];
+        i = i + 1u64
+    };
+    win_put(mut ws, HDR_DATA, used + len);
+    win_put(mut ws, HDR_BYTES, new_bytes);
+    let slot = cell_slot(ws, row, col);
+    ws_put_u32(mut ws, slot, kind);
+    ws_put_u32(mut ws, slot + 4u64, (used & 4294967295u64).to_u32());
+    ws_put_u32(mut ws, slot + 8u64, (len & 4294967295u64).to_u32());
+    ws_put_u32(mut ws, slot + 12u64, 0u32);
+    true
+}
+
+@export("cursor_put_text")
+pub fn cursor_put_text(mut ws: [u8], row: u64, col: u64, data: [u8]) -> bool {
+    put_data_cell(mut ws, row, col, 3u32, data)
+}
+
+@export("cursor_put_blob")
+pub fn cursor_put_blob(mut ws: [u8], row: u64, col: u64, data: [u8]) -> bool {
+    put_data_cell(mut ws, row, col, 4u32, data)
+}
+
+@export("cursor_cell_type")
+pub fn cursor_cell_type(ws: [u8], row: u64, col: u64) -> u64 {
+    if !cell_ok(ws, row, col) { return 0xffffffffu64 };
+    ws_get_u32(ws, cell_slot(ws, row, col)).to_u64()
+}
+
+@export("cursor_cell_int")
+pub fn cursor_cell_int(ws: [u8], row: u64, col: u64) -> u64 {
+    if !cell_ok(ws, row, col) { return 0u64 };
+    let slot = cell_slot(ws, row, col);
+    if ws_get_u32(ws, slot) != 1u32 { return 0u64 };
+    ws_get_u32(ws, slot + 4u64).to_u64() | (ws_get_u32(ws, slot + 8u64).to_u64() << 32u64)
+}
+
+@export("cursor_cell_double")
+pub fn cursor_cell_double(ws: [u8], row: u64, col: u64) -> u64 {
+    if !cell_ok(ws, row, col) { return 0u64 };
+    let slot = cell_slot(ws, row, col);
+    if ws_get_u32(ws, slot) != 2u32 { return 0u64 };
+    ws_get_u32(ws, slot + 4u64).to_u64() | (ws_get_u32(ws, slot + 8u64).to_u64() << 32u64)
+}
+
+@export("cursor_cell_length")
+pub fn cursor_cell_length(ws: [u8], row: u64, col: u64) -> u64 {
+    if !cell_ok(ws, row, col) { return 0u64 };
+    let slot = cell_slot(ws, row, col);
+    let kind = ws_get_u32(ws, slot);
+    if kind == 3u32 || kind == 4u32 { ws_get_u32(ws, slot + 8u64).to_u64() } else { 0u64 }
+}
+
+fn copy_cell_data(mut ws: [u8], row: u64, col: u64, kind: u32, mut out: [u8]) -> u32 {
+    if !cell_ok(ws, row, col) { return 0u32 };
+    let slot = cell_slot(ws, row, col);
+    if ws_get_u32(ws, slot) != kind { return 0u32 };
+    let off = ws_get_u32(ws, slot + 4u64).to_u64();
+    let len = ws_get_u32(ws, slot + 8u64).to_u64();
+    if DATA_BASE + off + len > ws.len() { return 0u32 };
+    let count = if len < out.len() { len } else { out.len() };
+    let i = 0u64;
+    while i < count {
+        out[i] = ws[DATA_BASE + off + i];
+        i = i + 1u64
+    };
+    count.to_u32()
+}
+
+@export("cursor_cell_text")
+pub fn cursor_cell_text(mut ws: [u8], row: u64, col: u64, mut out: [u8]) -> u32 {
+    copy_cell_data(mut ws, row, col, 3u32, mut out)
+}
+
+@export("cursor_cell_blob")
+pub fn cursor_cell_blob(mut ws: [u8], row: u64, col: u64, mut out: [u8]) -> u32 {
+    copy_cell_data(mut ws, row, col, 4u32, mut out)
+}
+
+@export("cursor_window_bytes")
+pub fn cursor_window_bytes(ws: [u8]) -> u64 {
+    if !win_valid(ws) { return 0u64 };
+    win_get(ws, HDR_BYTES)
+}
+
+// ---------------------------------------------------------------------------
+// SQLite error-code translation for Android exceptions
+
+const SQLITE_OK: u64 = 0u64;
+const SQLITE_ERROR: u64 = 1u64;
+const SQLITE_INTERNAL: u64 = 2u64;
+const SQLITE_PERM: u64 = 3u64;
+const SQLITE_ABORT: u64 = 4u64;
+const SQLITE_BUSY: u64 = 5u64;
+const SQLITE_LOCKED: u64 = 6u64;
+const SQLITE_NOMEM: u64 = 7u64;
+const SQLITE_READONLY: u64 = 8u64;
+const SQLITE_INTERRUPT: u64 = 9u64;
+const SQLITE_IOERR: u64 = 10u64;
+const SQLITE_CORRUPT: u64 = 11u64;
+const SQLITE_NOTFOUND: u64 = 12u64;
+const SQLITE_FULL: u64 = 13u64;
+const SQLITE_CANTOPEN: u64 = 14u64;
+const SQLITE_PROTOCOL: u64 = 15u64;
+const SQLITE_EMPTY: u64 = 16u64;
+const SQLITE_SCHEMA: u64 = 17u64;
+const SQLITE_TOOBIG: u64 = 18u64;
+const SQLITE_CONSTRAINT: u64 = 19u64;
+const SQLITE_MISMATCH: u64 = 20u64;
+const SQLITE_MISUSE: u64 = 21u64;
+const SQLITE_NOLFS: u64 = 22u64;
+const SQLITE_AUTH: u64 = 23u64;
+const SQLITE_FORMAT: u64 = 24u64;
+const SQLITE_RANGE: u64 = 25u64;
+const SQLITE_NOTADB: u64 = 26u64;
+const SQLITE_NOTICE: u64 = 27u64;
+const SQLITE_WARNING: u64 = 28u64;
+const SQLITE_ROW: u64 = 100u64;
+const SQLITE_DONE: u64 = 101u64;
+
+@export("error_primary")
+pub fn error_primary(code: u64) -> u64 { code & 255u64 }
+
+@export("error_is_error")
+pub fn error_is_error(code: u64) -> bool {
+    let primary = code & 255u64;
+    primary != 0u64 && primary != SQLITE_ROW && primary != SQLITE_DONE
+}
+
+@export("error_retryable")
+pub fn error_retryable(code: u64) -> bool {
+    let primary = code & 255u64;
+    primary == SQLITE_BUSY || primary == SQLITE_LOCKED
+}
+
+@export("error_code_name")
+pub fn error_code_name(code: u64, mut out: [u8]) -> u32 {
+    let name = if code == 2067u64 { "SQLITE_CONSTRAINT_UNIQUE" }
+        else if code == 1555u64 { "SQLITE_CONSTRAINT_PRIMARYKEY" }
+        else if code == 1299u64 { "SQLITE_CONSTRAINT_NOTNULL" }
+        else if code == 787u64 { "SQLITE_CONSTRAINT_FOREIGNKEY" }
+        else if code == 275u64 { "SQLITE_CONSTRAINT_CHECK" }
+        else {
+            let primary = code & 255u64;
+            if primary == 0u64 { "SQLITE_OK" }
+            else if primary == SQLITE_ERROR { "SQLITE_ERROR" }
+            else if primary == SQLITE_INTERNAL { "SQLITE_INTERNAL" }
+            else if primary == SQLITE_PERM { "SQLITE_PERM" }
+            else if primary == SQLITE_ABORT { "SQLITE_ABORT" }
+            else if primary == SQLITE_BUSY { "SQLITE_BUSY" }
+            else if primary == SQLITE_LOCKED { "SQLITE_LOCKED" }
+            else if primary == SQLITE_NOMEM { "SQLITE_NOMEM" }
+            else if primary == SQLITE_READONLY { "SQLITE_READONLY" }
+            else if primary == SQLITE_INTERRUPT { "SQLITE_INTERRUPT" }
+            else if primary == SQLITE_IOERR { "SQLITE_IOERR" }
+            else if primary == SQLITE_CORRUPT { "SQLITE_CORRUPT" }
+            else if primary == SQLITE_NOTFOUND { "SQLITE_NOTFOUND" }
+            else if primary == SQLITE_FULL { "SQLITE_FULL" }
+            else if primary == SQLITE_CANTOPEN { "SQLITE_CANTOPEN" }
+            else if primary == SQLITE_PROTOCOL { "SQLITE_PROTOCOL" }
+            else if primary == SQLITE_EMPTY { "SQLITE_EMPTY" }
+            else if primary == SQLITE_SCHEMA { "SQLITE_SCHEMA" }
+            else if primary == SQLITE_TOOBIG { "SQLITE_TOOBIG" }
+            else if primary == SQLITE_CONSTRAINT { "SQLITE_CONSTRAINT" }
+            else if primary == SQLITE_MISMATCH { "SQLITE_MISMATCH" }
+            else if primary == SQLITE_MISUSE { "SQLITE_MISUSE" }
+            else if primary == SQLITE_NOLFS { "SQLITE_NOLFS" }
+            else if primary == SQLITE_AUTH { "SQLITE_AUTH" }
+            else if primary == SQLITE_FORMAT { "SQLITE_FORMAT" }
+            else if primary == SQLITE_RANGE { "SQLITE_RANGE" }
+            else if primary == SQLITE_NOTADB { "SQLITE_NOTADB" }
+            else if primary == SQLITE_NOTICE { "SQLITE_NOTICE" }
+            else if primary == SQLITE_WARNING { "SQLITE_WARNING" }
+            else if primary == SQLITE_ROW { "SQLITE_ROW" }
+            else if primary == SQLITE_DONE { "SQLITE_DONE" }
+            else { "SQLITE_UNKNOWN" }
+        };
+    write_str(name, mut out)
+}
+
+@export("error_class")
+pub fn error_class(code: u64, mut out: [u8]) -> u32 {
+    let primary = code & 255u64;
+    let name = if primary == 0u64 || primary == SQLITE_ROW { "" }
+        else if primary == SQLITE_INTERRUPT { "Landroid/os/OperationCanceledException;" }
+        else if primary == SQLITE_CONSTRAINT { "Landroid/database/sqlite/SQLiteConstraintException;" }
+        else if primary == SQLITE_DONE { "Landroid/database/sqlite/SQLiteDoneException;" }
+        else if primary == SQLITE_RANGE { "Landroid/database/sqlite/SQLiteBindOrColumnIndexOutOfRangeException;" }
+        else if primary == SQLITE_FULL { "Landroid/database/sqlite/SQLiteFullException;" }
+        else if primary == SQLITE_CANTOPEN { "Landroid/database/sqlite/SQLiteCantOpenDatabaseException;" }
+        else if primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB { "Landroid/database/sqlite/SQLiteDatabaseCorruptException;" }
+        else if primary == SQLITE_BUSY || primary == SQLITE_LOCKED { "Landroid/database/sqlite/SQLiteDatabaseLockedException;" }
+        else if primary == SQLITE_READONLY { "Landroid/database/sqlite/SQLiteReadOnlyDatabaseException;" }
+        else if primary == SQLITE_TOOBIG { "Landroid/database/sqlite/SQLiteBlobTooBigException;" }
+        else if primary == SQLITE_IOERR { "Landroid/database/sqlite/SQLiteDiskIOException;" }
+        else if primary == SQLITE_MISMATCH { "Landroid/database/sqlite/SQLiteDatatypeMismatchException;" }
+        else if primary == SQLITE_NOMEM { "Landroid/database/sqlite/SQLiteOutOfMemoryException;" }
+        else { "Landroid/database/sqlite/SQLiteException;" };
+    write_str(name, mut out)
+}
+
+@export("error_default_message")
+pub fn error_default_message(code: u64, mut out: [u8]) -> u32 {
+    let primary = code & 255u64;
+    let message = if primary == 0u64 { "not an error" }
+        else if primary == SQLITE_ERROR { "SQL logic error" }
+        else if primary == SQLITE_INTERNAL { "internal SQLite malfunction" }
+        else if primary == SQLITE_PERM { "access permission denied" }
+        else if primary == SQLITE_ABORT { "query aborted" }
+        else if primary == SQLITE_BUSY { "database is locked" }
+        else if primary == SQLITE_LOCKED { "database table is locked" }
+        else if primary == SQLITE_NOMEM { "out of memory" }
+        else if primary == SQLITE_READONLY { "attempt to write a readonly database" }
+        else if primary == SQLITE_INTERRUPT { "interrupted" }
+        else if primary == SQLITE_IOERR { "disk I/O error" }
+        else if primary == SQLITE_CORRUPT { "database disk image is malformed" }
+        else if primary == SQLITE_NOTFOUND { "unknown operation" }
+        else if primary == SQLITE_FULL { "database or disk is full" }
+        else if primary == SQLITE_CANTOPEN { "unable to open database file" }
+        else if primary == SQLITE_PROTOCOL { "locking protocol" }
+        else if primary == SQLITE_EMPTY { "database is empty" }
+        else if primary == SQLITE_SCHEMA { "database schema has changed" }
+        else if primary == SQLITE_TOOBIG { "string or blob too big" }
+        else if primary == SQLITE_CONSTRAINT { "constraint failed" }
+        else if primary == SQLITE_MISMATCH { "datatype mismatch" }
+        else if primary == SQLITE_MISUSE { "bad parameter or other API misuse" }
+        else if primary == SQLITE_NOLFS { "large file support is disabled" }
+        else if primary == SQLITE_AUTH { "authorization denied" }
+        else if primary == SQLITE_FORMAT { "auxiliary database format error" }
+        else if primary == SQLITE_RANGE { "Bind index out of range" }
+        else if primary == SQLITE_NOTADB { "file is not a database" }
+        else if primary == SQLITE_NOTICE { "notification" }
+        else if primary == SQLITE_WARNING { "warning" }
+        else if primary == SQLITE_ROW { "row ready" }
+        else if primary == SQLITE_DONE { "No rows" }
+        else { "SQLite error" };
+    write_str(message, mut out)
+}
+
+@export("error_message")
+pub fn error_message(code: u64, detail: [u8], mut out: [u8]) -> u32 {
+    let has_detail = detail.len() > 0u64 && !slice_eq(detail, 0u64, detail.len(), "not an error");
+    if has_detail {
+        let count = if detail.len() < out.len() { detail.len() } else { out.len() };
+        let i = 0u64;
+        while i < count {
+            out[i] = detail[i];
+            i = i + 1u64
+        };
+        count.to_u32()
+    } else {
+        error_default_message(code, mut out)
+    }
+}

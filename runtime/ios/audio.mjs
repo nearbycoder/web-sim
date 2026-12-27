@@ -1,5 +1,6 @@
 import { oilRefs } from '../oil-refs.mjs'
 import makeAudio from '../wasm/iosaudio.mjs'
+import makeAudioDsp from '../wasm/audio-dsp.mjs'
 import { invokeGuestBlock, retainGuestBlock } from './services.mjs'
 
 // Commands and guest records keep the actual values. Oil references exist for
@@ -30,6 +31,44 @@ function notifyRange(delegate, selector, synthObj, location, length, utterancePt
   try { method = g.method(g.ptr(delegate), selector) } catch { return }
   if (method?.imp) {
     g.call(method.imp, { 0: delegate, 1: method.sel, 2: synthObj, 3: location, 4: length, 5: utterancePtr, 21: 0 })
+  }
+}
+
+// Existing RIFF parsing/decoding and metering math lives in the zero-import
+// Blood audio-dsp Wasm package. Workspace buffers are laid out as:
+//   [0, wavLen) WAV bytes | [pcmOff, ...) float32 PCM | [DSP_SCRATCH, ...) metadata/meters
+const dsp = makeAudioDsp({})
+const DSP_WORKSPACE = dsp.workspace_size()
+const DSP_INFO_SIZE = dsp.wav_info_size()
+const DSP_SLOT_SIZE = Math.max(128, dsp.meter_output_size())
+const DSP_SCRATCH = DSP_WORKSPACE - DSP_SLOT_SIZE
+
+const align8 = n => Math.ceil(n / 8) * 8
+
+function dspDecodeFormat(info) {
+  if (info.audioFormat === 1) return true
+  return info.audioFormat === 3 && (info.bitsPerSample === 32 || info.bitsPerSample === 64)
+}
+
+function dspWavInfo(data) {
+  if (!(data instanceof Uint8Array) || data.length < 44 || data.length > DSP_SCRATCH) return null
+  const ws = dsp.bytes
+  ws.set(data, 0)
+  if (!dsp.wav_parse(0, data.length, DSP_SCRATCH)) return null
+  const dv = new DataView(ws.buffer, ws.byteOffset + DSP_SCRATCH, DSP_INFO_SIZE)
+  const slot = index => Number(dv.getBigUint64(index * 8, true))
+  return {
+    audioFormat: slot(0),
+    numChannels: slot(1),
+    sampleRate: slot(2),
+    bitsPerSample: slot(3),
+    blockAlign: slot(4),
+    dataPos: slot(5),
+    dataSize: slot(6),
+    frameLength: slot(7),
+    duration: dv.getFloat64(64, true),
+    byteRate: slot(9),
+    dataRel: slot(10),
   }
 }
 
@@ -86,8 +125,7 @@ function readWavSample(layout, frame, ch) {
 }
 
 function toDb(amplitude) {
-  if (!(amplitude > 1e-8)) return -160
-  return Math.max(-160, Math.min(0, 20 * Math.log10(amplitude)))
+  return dsp.to_db(Number(amplitude))
 }
 
 function computeMeters(data, curTime, volume, channels, avgOut, peakOut) {
@@ -95,6 +133,27 @@ function computeMeters(data, curTime, volume, channels, avgOut, peakOut) {
   const gain = Math.max(0, Math.min(1, Number(volume) || 0))
   avgOut.length = 0
   peakOut.length = 0
+  const info = dspWavInfo(data)
+  if (info && info.frameLength > 0 && dspDecodeFormat(info) && info.numChannels <= 8) {
+    const startFrame = Math.min(info.frameLength - 1, Math.max(0, Math.floor((Number(curTime) || 0) * info.sampleRate)))
+    const windowFrames = Math.min(512, info.frameLength - startFrame)
+    const pcmOff = align8(data.length)
+    const framesNeeded = startFrame + windowFrames
+    const pcmBytes = framesNeeded * info.numChannels * 4
+    if (pcmOff + pcmBytes <= DSP_SCRATCH &&
+        dsp.wav_decode(0, data.length, pcmOff, framesNeeded) >= framesNeeded) {
+      const base = pcmOff + startFrame * info.numChannels * 4
+      if (dsp.meter_levels(base, windowFrames, info.numChannels, info.sampleRate, 0, gain, n, DSP_SCRATCH)) {
+        const ws = dsp.bytes
+        const dv = new DataView(ws.buffer, ws.byteOffset + DSP_SCRATCH, 128)
+        for (let ch = 0; ch < n; ch++) {
+          avgOut.push(dv.getFloat64(ch * 8, true))
+          peakOut.push(dv.getFloat64(64 + ch * 8, true))
+        }
+        return
+      }
+    }
+  }
   const layout = parseWavLayout(data)
   if (layout && layout.frameLength > 0) {
     const startFrame = Math.min(layout.frameLength - 1, Math.max(0, Math.floor((Number(curTime) || 0) * layout.sampleRate)))
@@ -153,6 +212,45 @@ function readPcmChannels(tablePtr, channelCount, frameLength, interleaved) {
 }
 
 function readWavIntoBuffer(data, framePos, frameCount, tablePtr, bufChannels, interleaved) {
+  const info = dspWavInfo(data)
+  if (info && info.frameLength > 0 && dspDecodeFormat(info) && info.numChannels <= 8) {
+    const available = Math.max(0, info.frameLength - framePos)
+    const count = Math.min(available, frameCount)
+    if (count <= 0 || !tablePtr) return 0
+    const pcmOff = align8(data.length)
+    const framesNeeded = framePos + count
+    const pcmBytes = framesNeeded * info.numChannels * 4
+    if (pcmOff + pcmBytes <= DSP_SCRATCH &&
+        dsp.wav_decode(0, data.length, pcmOff, framesNeeded) >= framesNeeded) {
+      const ws = dsp.bytes
+      const dv = new DataView(ws.buffer, ws.byteOffset, ws.byteLength)
+      if (interleaved) {
+        const basePtr = guest.ptr(tablePtr)
+        if (!basePtr) return 0
+        const tmp = new Float32Array(count * bufChannels)
+        for (let f = 0; f < count; f++) {
+          const srcBase = pcmOff + (framePos + f) * info.numChannels * 4
+          for (let ch = 0; ch < bufChannels; ch++) {
+            const srcCh = ch < info.numChannels ? ch : 0
+            tmp[f * bufChannels + ch] = dv.getFloat32(srcBase + srcCh * 4, true)
+          }
+        }
+        guest.write(basePtr, new Uint8Array(tmp.buffer))
+        return count
+      }
+      for (let ch = 0; ch < bufChannels; ch++) {
+        const chPtr = guest.ptr(tablePtr + ch * 8)
+        if (!chPtr) continue
+        const srcCh = ch < info.numChannels ? ch : 0
+        const tmp = new Float32Array(count)
+        for (let f = 0; f < count; f++) {
+          tmp[f] = dv.getFloat32(pcmOff + ((framePos + f) * info.numChannels + srcCh) * 4, true)
+        }
+        guest.write(chPtr, new Uint8Array(tmp.buffer))
+      }
+      return count
+    }
+  }
   const layout = parseWavLayout(data)
   if (!layout || (layout.audioFormat !== 1 && layout.audioFormat !== 3)) return -1
   const available = Math.max(0, layout.frameLength - framePos)
@@ -278,7 +376,21 @@ const classes = new Map(), symbols = new Map()
 call(oil.registry, classes, symbols)
 export const audioHostNames = new Set(symbols.keys())
 export const isAudioClass = name => classes.has(name)
-export const parseWavHeader = data => value(oil.wav_header, data) ?? null
+export const parseWavHeader = data => {
+  const info = dspWavInfo(data)
+  if (!info || info.dataSize === 0) return value(oil.wav_header, data) ?? null
+  return {
+    audioFormat: info.audioFormat,
+    numChannels: info.numChannels,
+    sampleRate: info.sampleRate,
+    byteRate: info.byteRate,
+    blockAlign: info.blockAlign,
+    bitsPerSample: info.bitsPerSample,
+    dataSize: info.dataSize,
+    frameLength: info.frameLength,
+    duration: info.duration,
+  }
+}
 
 export function audioImport(g, name) {
   const op = symbols.get(name)

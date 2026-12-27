@@ -1,0 +1,1232 @@
+// Pure helpers and filesystem inspection for the native Studio project CLI.
+// Mirrors the project rules in studio/host/project.mjs without importing code
+// or trusting any path, build script or external tool.
+namespace studio_cli;
+
+pub const MANIFEST_FILE: str = "studio.json";
+pub const MAX_FILE_BYTES: u64 = 262144u64;
+pub const MAX_TOTAL_BYTES: u64 = 1048576u64;
+pub const MAX_PLATFORM_FILES: u64 = 96u64;
+
+pub struct SourceFile {
+    pub platform: str,
+    pub path: str,
+    pub body: str,
+}
+
+pub struct ManifestReport {
+    pub parse_ok: bool,
+    pub version_ok: bool,
+    pub structure_ok: bool,
+    pub identifiers_ok: bool,
+    pub safe_paths_ok: bool,
+    pub required_ok: bool,
+    pub app_name: str,
+    pub bundle_id: str,
+    pub ios: Vec<SourceFile>,
+    pub android: Vec<SourceFile>,
+    pub has_ios: bool,
+    pub has_android: bool,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+pub struct PlatformScan {
+    pub files: Vec<SourceFile>,
+    pub structure_ok: bool,
+    pub safe_ok: bool,
+    pub required_ok: bool,
+    pub total_bytes: u64,
+}
+
+pub struct ProjectFile {
+    pub path: str,
+    pub bytes: u64,
+    pub kind: str,
+    pub platform: str,
+    pub text: str,
+}
+
+pub struct InspectSummary {
+    pub name: str,
+    pub bundle_id: str,
+    pub ios: bool,
+    pub android: bool,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub swift: u64,
+    pub kotlin: u64,
+    pub java: u64,
+    pub xml: u64,
+    pub json: u64,
+    pub assets: u64,
+    pub other: u64,
+    pub ios_entry: str,
+    pub android_entry: str,
+    pub ios_entry_kind: str,
+    pub android_entry_kind: str,
+}
+
+pub struct ValidationReport {
+    pub ok: bool,
+    pub directory: str,
+    pub name: str,
+    pub bundle_id: str,
+    pub ios: bool,
+    pub android: bool,
+    pub required_ok: bool,
+    pub safe_paths_ok: bool,
+    pub identifiers_ok: bool,
+    pub manifest_json_ok: bool,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub summary: InspectSummary,
+}
+
+// ---------------------------------------------------------------------------
+// Text, path, identifier and JSON helpers
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len());
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) };
+    };
+    out.to_str() ?? ""
+}
+
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let ca = a.byte(i);
+        let cb = b.byte(i);
+        if ca < cb { return true }
+        if ca > cb { return false }
+    };
+    a.len() < b.len()
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8
+}
+
+pub fn trim_ws(s: str) -> str {
+    let start = 0u64;
+    let end = s.len();
+    while start < end && is_space_byte(s.byte(start)) { start = start + 1u64 };
+    while end > start && is_space_byte(s.byte(end - 1u64)) { end = end - 1u64 };
+    s[start..end].clone()
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_ident(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == 95u8
+}
+
+pub fn basename(path: str) -> str {
+    let cut = 0u64;
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 { cut = i + 1u64 }
+    };
+    if cut >= path.len() { path.clone() } else { path[cut..path.len()].clone() }
+}
+
+pub fn dirname_of(path: str) -> str {
+    let cut = 0u64;
+    let has = false;
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { cut = i; has = true }
+    };
+    if !has { "" }
+    else if cut == 0u64 { "/" }
+    else { path[0..cut].clone() }
+}
+
+pub fn ext_of(path: str) -> str {
+    let base = basename(path);
+    let dot = base.len();
+    let has = false;
+    for i in 0..base.len() {
+        if base.byte(i) == 46u8 { dot = i; has = true }
+    };
+    if !has || dot == 0u64 { return "" }
+    ascii_lower(base[dot..base.len()].clone())
+}
+
+pub fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { "${name}" } else { "${dir}/${name}" }
+}
+
+pub fn full_path(base: str, rel: str) -> str {
+    if rel.is_empty() { "${base}" }
+    else if base.ends_with("/") { "${base}${rel}" }
+    else { "${base}/${rel}" }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    let digits = "0123456789abcdef";
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else if c < 32u8 {
+            out.push_str("\\u00");
+            out.push_byte(digits.byte((c >> 4u8).to_u64()));
+            out.push_byte(digits.byte((c & 15u8).to_u64()));
+        } else {
+            out.push_byte(c);
+        };
+    };
+    out.to_str() ?? ""
+}
+
+pub fn json_quote(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+fn push_str_array(mut out: str, items: Vec<str>) {
+    out.push("[");
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") };
+        out.push(json_quote(items[i]));
+    };
+    out.push("]");
+}
+
+fn bytes_label(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" }
+    let kib = value / 1024u64;
+    let rem = value % 1024u64;
+    "${kib}.${rem} KiB"
+}
+
+// ---------------------------------------------------------------------------
+// Studio identifier and path rules
+
+pub fn valid_app_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48u64 { return false }
+    if !is_alpha(name.byte(0u64)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i);
+        if !(is_alpha(c) || is_digit(c) || c == 32u8 || c == 95u8 || c == 45u8) { return false }
+    };
+    if name.byte(name.len() - 1u64) == 32u8 { return false }
+    name == trim_ws(name)
+}
+
+pub fn valid_bundle_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 150u64 { return false }
+    let parts = id.split(".");
+    if parts.len() < 2u64 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        if !is_alpha(part.byte(0u64)) { return false }
+        for i in 1..part.len() {
+            if !is_ident(part.byte(i)) { return false }
+        };
+    };
+    true
+}
+
+fn is_reserved(part: str) -> bool {
+    part == "__proto__" || part == "constructor" || part == "prototype"
+}
+
+fn valid_path_token(part: str) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0u64);
+    if !(is_alpha(first) || first == 95u8) { return false }
+    if part.byte(part.len() - 1u64) == 46u8 { return false }
+    if is_reserved(part) { return false }
+    for i in 1..part.len() {
+        let c = part.byte(i);
+        if !(is_ident(c) || c == 46u8 || c == 45u8) { return false }
+    };
+    true
+}
+
+fn valid_res_path(name: str) -> bool {
+    let parts = name.split("/");
+    if parts.len() != 3u64 { return false }
+    if parts[0] != "res" { return false }
+    let dir = parts[1];
+    if dir.is_empty() { return false }
+    for i in 0..dir.len() {
+        let c = dir.byte(i);
+        if !(is_ident(c) || c == 45u8) { return false }
+    };
+    let file = parts[2];
+    if !file.ends_with(".xml") { return false }
+    let stem_len = file.len() - 4u64;
+    if stem_len == 0u64 { return false }
+    for i in 0..stem_len {
+        if !is_ident(file.byte(i)) { return false }
+    };
+    true
+}
+
+pub fn valid_ios_path(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    for part in name.split("/") {
+        if !valid_path_token(part) { return false }
+    };
+    name.ends_with(".swift") || name.ends_with(".m") || name.ends_with(".h")
+}
+
+pub fn valid_android_path(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    for part in name.split("/") {
+        if !valid_path_token(part) { return false }
+    };
+    if name == "AndroidManifest.xml" { return true }
+    if name.ends_with(".java") || name.ends_with(".kt") { return true }
+    valid_res_path(name)
+}
+
+pub fn valid_path(platform: str, name: str) -> bool {
+    if platform == "ios" { return valid_ios_path(name) }
+    if platform == "android" { return valid_android_path(name) }
+    false
+}
+
+pub fn is_safe_relative_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 240u64 { return false }
+    if path.starts_with("/") || path.ends_with("/") { return false }
+    if path.contains("\\") || path.contains(":") { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i);
+        if c < 32u8 || c == 127u8 { return false }
+    };
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(".") { return false }
+        if is_reserved(part) { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i);
+            let ok = is_alpha(c) || is_digit(c) || c == 95u8 || c == 46u8 || c == 45u8 || c == 43u8;
+            if !ok { return false }
+        };
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Built-in template metadata lookup
+
+pub fn template_info(id: str) -> Option<TemplateInfo> {
+    for info in template_infos() {
+        if info.id == id { return .Some(info.clone()) }
+    };
+    .None
+}
+
+fn transform_template_source(file: TemplateFile, info: TemplateInfo, name: str, bundle_id: str) -> str {
+    let body = file.body.replace(info.bundle_id, bundle_id);
+    if info.id == "focus" {
+        if file.platform == "android" && file.path == "AndroidManifest.xml" {
+            return body.replace("android:label=\"${info.old_name}\"", "android:label=\"${name}\"")
+        };
+        return body
+    };
+    body.replace("\"${info.old_name}\"", "\"${name}\"")
+}
+
+pub fn scaffold_sources(info: TemplateInfo, name: str, bundle_id: str) -> Vec<SourceFile> {
+    let out = Vec.new<SourceFile>();
+    for file in template_sources(info.id) {
+        let body = transform_template_source(file, info, name, bundle_id);
+        out.push(SourceFile { platform: file.platform.clone(), path: file.path.clone(), body: body });
+    };
+    sort_sources_by_path(mut out);
+    out
+}
+
+fn sort_sources_by_path(mut files: Vec<SourceFile>) {
+    let i = 1u64;
+    while i < files.len() {
+        let j = i;
+        while j > 0u64 {
+            let prev = files[j - 1u64].clone();
+            let cur = files[j].clone();
+            let swap = if cur.platform == prev.platform {
+                str_less(cur.path, prev.path)
+            } else {
+                cur.platform == "ios" && prev.platform == "android"
+            };
+            if !swap { break };
+            files[j] = prev;
+            files[j - 1u64] = cur;
+            j = j - 1u64;
+        };
+        i = i + 1u64;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Studio manifest JSON writer
+
+pub fn build_manifest_json(name: str, bundle_id: str, files: Vec<SourceFile>) -> str {
+    let sorted = Vec.new<SourceFile>();
+    for file in files { sorted.push(file.clone()) };
+    sort_sources_by_path(mut sorted);
+    let out = "";
+    out.push("{\n");
+    out.push("  \"version\": 1,\n");
+    out.push("  \"app\": {\n");
+    out.push("    \"name\": ${json_quote(name)},\n");
+    out.push("    \"id\": ${json_quote(bundle_id)}\n");
+    out.push("  },\n");
+    for platform in ["ios", "android"] {
+        let count = 0u64;
+        for file in sorted {
+            if file.platform == platform { count = count + 1u64 };
+        };
+        if platform == "ios" {
+            out.push("  \"ios\": ");
+        } else {
+            out.push(",\n  \"android\": ");
+        };
+        if count == 0u64 {
+            out.push("null");
+        } else {
+            out.push("{\n");
+            let written = 0u64;
+            for file in sorted {
+                if file.platform == platform {
+                    if written > 0u64 { out.push(",\n") };
+                    out.push("    ${json_quote(file.path)}: ${json_quote(file.body)}");
+                    written = written + 1u64;
+                }
+            };
+            out.push("\n  }");
+        };
+    };
+    out.push("\n}\n");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Manifest parsing and validation
+
+fn json_str_field(value: view std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => match field {
+            .Str { value: text } => .Some(text.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn empty_platform() -> PlatformScan {
+    PlatformScan {
+        files: Vec.new<SourceFile>(),
+        structure_ok: true,
+        safe_ok: true,
+        required_ok: true,
+        total_bytes: 0u64,
+    }
+}
+
+fn conflicts_with(path: str, paths: Vec<str>) -> bool {
+    let lower = ascii_lower(path);
+    for existing in paths {
+        let lp = ascii_lower(existing);
+        if lower == lp { return true }
+        if lower.starts_with("${lp}/") { return true }
+        if lp.starts_with("${lower}/") { return true }
+    };
+    false
+}
+
+fn scan_platform(
+    value: view std.json.Value,
+    platform: str,
+    mut errors: Vec<str>,
+    mut warnings: Vec<str>,
+) -> PlatformScan {
+    let scan = empty_platform();
+    if value.is_null() { return scan }
+    if !value.is_object() {
+        errors.push("Expected ${platform} to be a source file map.");
+        scan.structure_ok = false;
+        scan.safe_ok = false;
+        scan.required_ok = false;
+        return scan
+    };
+    match value {
+        .Object { keys, values } => {
+            let count = std.buf.len(keys);
+            if count > MAX_PLATFORM_FILES {
+                errors.push("A platform may contain at most 96 files.");
+                scan.required_ok = false;
+            };
+            let paths = Vec.new<str>();
+            for i in 0..count {
+                let path = std.buf.get(keys, i).clone();
+                let body_opt: Option<str> = match std.buf.get(values, i) {
+                    .Str { value: text } => .Some(text.clone()),
+                    _ => .None,
+                };
+                if body_opt is .None {
+                    errors.push("Source file ${path} must be UTF-8 text.");
+                    scan.structure_ok = false;
+                    continue
+                };
+                let body = if body_opt is .Some(text) { text } else { "" };
+                if !valid_path(platform, path) {
+                    errors.push("Invalid ${platform} source path: ${path}");
+                    scan.safe_ok = false;
+                    continue
+                };
+                if conflicts_with(path, paths) {
+                    if paths.contains(ascii_lower(path)) {
+                        errors.push("Duplicate ${platform} source path: ${path}");
+                    } else {
+                        errors.push("A file and directory cannot have the same name: ${path}");
+                    };
+                    scan.safe_ok = false;
+                    continue
+                };
+                let size = body.len();
+                if size > MAX_FILE_BYTES {
+                    errors.push("${platform} source ${path} exceeds 256 KiB.");
+                    scan.required_ok = false;
+                };
+                scan.total_bytes = scan.total_bytes + size;
+                if scan.total_bytes > MAX_TOTAL_BYTES {
+                    errors.push("Project source exceeds 1 MiB.");
+                    scan.required_ok = false;
+                };
+                paths.push(ascii_lower(path));
+                scan.files.push(SourceFile { platform: platform.clone(), path: path, body: body });
+            };
+        },
+        _ => {
+            errors.push("Expected ${platform} to be a source file map.");
+            scan.structure_ok = false;
+            scan.safe_ok = false;
+            scan.required_ok = false;
+        },
+    };
+    if platform == "ios" && scan.files.len() > 0u64 {
+        let swift = false;
+        let objc = false;
+        let content_view = false;
+        for file in scan.files {
+            if file.path.ends_with(".swift") {
+                swift = true;
+                if basename(file.path) == "ContentView.swift" { content_view = true }
+            } else if file.path.ends_with(".m") {
+                objc = true
+            };
+        };
+        if swift && objc {
+            errors.push("Build SwiftUI or Objective-C separately.");
+            scan.required_ok = false;
+        } else if !swift && !objc {
+            errors.push("iOS project requires a .m or .swift source file.");
+            scan.required_ok = false;
+        };
+        if swift && !content_view {
+            errors.push("SwiftUI project requires ContentView.swift.");
+            scan.required_ok = false;
+        };
+    };
+    if platform == "android" && scan.files.len() > 0u64 {
+        let manifest = false;
+        let activity = false;
+        for file in scan.files {
+            if file.path == "AndroidManifest.xml" { manifest = true };
+            if file.path.ends_with(".java") || file.path.ends_with(".kt") { activity = true };
+        };
+        if !manifest {
+            errors.push("Android project requires AndroidManifest.xml.");
+            scan.required_ok = false;
+        };
+        if !activity {
+            errors.push("Android project requires a Java or Kotlin source file.");
+            scan.required_ok = false;
+        };
+    };
+    scan
+}
+
+pub fn analyze_manifest(text: str) -> ManifestReport {
+    let empty = std.json.object().finish();
+    let parse_ok = false;
+    let parsed = try {
+        let value = std.json.Value.parse(text)?;
+        parse_ok = true;
+        value
+    } catch { std.json.Bad { .. } => empty };
+    let errors = Vec.new<str>();
+    let warnings = Vec.new<str>();
+    let report = ManifestReport {
+        parse_ok: parse_ok,
+        version_ok: false,
+        structure_ok: parse_ok,
+        identifiers_ok: false,
+        safe_paths_ok: parse_ok,
+        required_ok: parse_ok,
+        app_name: "",
+        bundle_id: "",
+        ios: Vec.new<SourceFile>(),
+        android: Vec.new<SourceFile>(),
+        has_ios: false,
+        has_android: false,
+        errors: errors,
+        warnings: warnings,
+    };
+    if !parse_ok {
+        report.errors.push("Could not parse studio.json. Expected valid JSON.");
+        report.structure_ok = false;
+        report.safe_paths_ok = false;
+        report.required_ok = false;
+        return report
+    };
+    if !parsed.is_object() {
+        report.errors.push("Expected a JSON object in studio.json.");
+        report.structure_ok = false;
+        report.safe_paths_ok = false;
+        report.required_ok = false;
+        return report
+    };
+    if parsed.get_view("version") is .Some(version) {
+        if version.as_u64() == .Some(1u64) {
+            report.version_ok = true;
+        } else {
+            report.errors.push("Expected studio.json version 1.");
+            report.structure_ok = false;
+        };
+    } else {
+        report.errors.push("Expected studio.json version 1.");
+        report.structure_ok = false;
+    };
+    let app_present = false;
+    if parsed.get_view("app") is .Some(app) {
+        if app.is_object() {
+            app_present = true;
+            if app.get_view("name") is .Some(value) {
+                if value.as_str() is .Some(name_text) { report.app_name = name_text.clone() };
+            };
+            if app.get_view("id") is .Some(value) {
+                if value.as_str() is .Some(id_text) { report.bundle_id = id_text.clone() };
+            };
+        };
+    };
+    if !app_present {
+        report.errors.push("studio.json is missing an app object.");
+        report.identifiers_ok = false;
+    } else {
+        let name_ok = !report.app_name.is_empty() && valid_app_name(report.app_name);
+        let id_ok = !report.bundle_id.is_empty() && valid_bundle_id(report.bundle_id);
+        if !name_ok {
+            report.errors.push("Start the app name with a letter and use up to 48 letters, digits, spaces, underscores or dashes.");
+        };
+        if !id_ok {
+            report.errors.push("Use an application ID such as dev.example.notes.");
+        };
+        report.identifiers_ok = name_ok && id_ok;
+    };
+    if parsed.get_view("draft") is .Some(draft) {
+        if draft.as_bool() == .Some(true) {
+            report.warnings.push("Restored a source backup. Check entry points and platform files before building.");
+        };
+    };
+    let ios_scan = if parsed.get_view("ios") is .Some(field) {
+        scan_platform(field, "ios", mut report.errors, mut report.warnings)
+    } else {
+        empty_platform()
+    };
+    let android_scan = if parsed.get_view("android") is .Some(field) {
+        scan_platform(field, "android", mut report.errors, mut report.warnings)
+    } else {
+        empty_platform()
+    };
+    report.has_ios = ios_scan.files.len() > 0u64;
+    report.has_android = android_scan.files.len() > 0u64;
+    report.ios = ios_scan.files;
+    report.android = android_scan.files;
+    if !ios_scan.structure_ok || !android_scan.structure_ok { report.structure_ok = false };
+    if !ios_scan.safe_ok || !android_scan.safe_ok { report.safe_paths_ok = false };
+    if !ios_scan.required_ok || !android_scan.required_ok { report.required_ok = false };
+    if report.ios.len() + report.android.len() == 0u64 {
+        report.errors.push("Add at least one source file.");
+        report.required_ok = false;
+    };
+    report
+}
+
+pub fn manifest_valid(report: ManifestReport) -> bool {
+    report.parse_ok && report.version_ok && report.structure_ok && report.identifiers_ok &&
+        report.safe_paths_ok && report.required_ok && report.errors.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem scanning and inspection
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(path)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn fs_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path == "/" { return true }
+    try { std.sys.Fs.make_dir_all(path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn fs_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent = dirname_of(path);
+    if !parent.is_empty() && parent != "/" {
+        if !fs_make_dir_all(parent) { return false }
+    };
+    try { std.sys.write_text(path, text)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn is_asset_ext(ext: str) -> bool {
+    ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" ||
+        ext == ".svg" || ext == ".ico" || ext == ".bmp" || ext == ".tif" || ext == ".tiff" ||
+        ext == ".pdf" || ext == ".ttf" || ext == ".otf" || ext == ".woff" || ext == ".woff2" ||
+        ext == ".mp3" || ext == ".wav" || ext == ".m4a" || ext == ".aac" || ext == ".ogg" ||
+        ext == ".mp4" || ext == ".mov" || ext == ".webm" || ext == ".heic" || ext == ".avif" ||
+        ext == ".icns"
+}
+
+pub fn kind_for(path: str) -> str {
+    let ext = ext_of(path);
+    if ext == ".swift" { return "swift" }
+    if ext == ".kt" { return "kotlin" }
+    if ext == ".java" { return "java" }
+    if ext == ".xml" { return "xml" }
+    if ext == ".json" { return "json" }
+    if is_asset_ext(ext) { return "asset" }
+    "other"
+}
+
+fn platform_for(path: str, kind: str) -> str {
+    if path.starts_with("ios/") { return "ios" }
+    if path.starts_with("android/") { return "android" }
+    if kind == "swift" || path.ends_with(".m") || path.ends_with(".h") { return "ios" }
+    if kind == "kotlin" || kind == "java" || path == "AndroidManifest.xml" || path.starts_with("res/") {
+        return "android"
+    };
+    "root"
+}
+
+fn is_text_kind(kind: str) -> bool {
+    kind == "swift" || kind == "kotlin" || kind == "java" || kind == "xml" || kind == "other"
+}
+
+pub fn collect_disk_files(base: str) -> Vec<ProjectFile> needs { std.sys.Fs } {
+    let files = Vec.new<ProjectFile>();
+    let pending = Vec.new<str>();
+    pending.push("");
+    while pending.len() > 0u64 {
+        let rel_dir = pending.pop() ?? "";
+        let current = full_path(base, rel_dir);
+        let entries = std.sys.Fs.list(current) ?? Vec.new<std.sys.DirEntry>();
+        for entry in entries {
+            if entry.kind is .Dir {
+                if entry.name != ".git" {
+                    pending.push(join_rel(rel_dir, entry.name));
+                };
+            } else if entry.kind is .File {
+                let rel = join_rel(rel_dir, entry.name);
+                let absolute = full_path(base, rel);
+                let kind = kind_for(rel);
+                let text = if is_text_kind(kind) {
+                    fs_read_text_opt(absolute) ?? ""
+                } else {
+                    ""
+                };
+                let bytes = if text.len() > 0u64 {
+                    text.len()
+                } else {
+                    try { std.sys.Fs.stat(absolute)?.len } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                };
+                let platform = platform_for(rel, kind);
+                files.push(ProjectFile {
+                    path: rel,
+                    bytes: bytes,
+                    kind: kind,
+                    platform: platform,
+                    text: text,
+                });
+            };
+        };
+    };
+    sort_project_files(mut files);
+    files
+}
+
+fn sort_project_files(mut files: Vec<ProjectFile>) {
+    files.sort_by { (a: ProjectFile, b: ProjectFile) -> std.Ordering =>
+        if str_less(a.path, b.path) { .Less }
+        else if a.path == b.path { .Equal }
+        else { .Greater }
+    }
+}
+
+fn has_path(files: Vec<ProjectFile>, path: str) -> bool {
+    for file in files {
+        if file.path == path { return true }
+    };
+    false
+}
+
+fn add_virtual_files(mut files: Vec<ProjectFile>, report: ManifestReport) {
+    for source in report.ios {
+        let rel = "ios/${source.path}";
+        if !has_path(files, rel) {
+            let kind = kind_for(source.path);
+            files.push(ProjectFile {
+                path: rel,
+                bytes: source.body.len(),
+                kind: kind,
+                platform: "ios",
+                text: source.body.clone(),
+            });
+        };
+    };
+    for source in report.android {
+        let rel = "android/${source.path}";
+        if !has_path(files, rel) {
+            let kind = kind_for(source.path);
+            files.push(ProjectFile {
+                path: rel,
+                bytes: source.body.len(),
+                kind: kind,
+                platform: "android",
+                text: source.body.clone(),
+            });
+        };
+    };
+    sort_project_files(mut files);
+}
+
+fn extract_attr(text: str, marker: str) -> str {
+    let pos = text.find(marker) ?? text.len();
+    if pos >= text.len() { return "" }
+    let start = pos + marker.len();
+    if start >= text.len() { return "" }
+    let quote = text.byte(start);
+    if quote != 34u8 && quote != 39u8 { return "" }
+    let at = start + 1u64;
+    while at < text.len() && text.byte(at) != quote { at = at + 1u64 };
+    if at >= text.len() { return "" }
+    text[start + 1u64..at].clone()
+}
+
+pub fn summarize_files(files: Vec<ProjectFile>, name: str, bundle_id: str) -> InspectSummary {
+    let swift = 0u64;
+    let kotlin = 0u64;
+    let java = 0u64;
+    let xml = 0u64;
+    let json = 0u64;
+    let assets = 0u64;
+    let other = 0u64;
+    let total_bytes = 0u64;
+    let total_files = files.len();
+    let ios_seen = false;
+    let android_seen = false;
+    let ios_score = 0u64;
+    let android_score = 0u64;
+    let ios_entry = "";
+    let android_entry = "";
+    let ios_kind = "";
+    let android_kind = "";
+    for file in files {
+        let kind = file.kind;
+        total_bytes = total_bytes + file.bytes;
+        if kind == "swift" { swift = swift + 1u64 }
+        else if kind == "kotlin" { kotlin = kotlin + 1u64 }
+        else if kind == "java" { java = java + 1u64 }
+        else if kind == "xml" { xml = xml + 1u64 }
+        else if kind == "json" { json = json + 1u64 }
+        else if kind == "asset" { assets = assets + 1u64 }
+        else { other = other + 1u64 };
+        let platform = file.platform;
+        if platform == "ios" { ios_seen = true };
+        if platform == "android" { android_seen = true };
+        if platform == "ios" {
+            let base = basename(file.path);
+            if kind == "swift" {
+                let score = if base == "ContentView.swift" { 100u64 }
+                    else if file.text.contains("@main") { 90u64 }
+                    else { 20u64 };
+                let label = if base == "ContentView.swift" || file.text.contains("@main") { "swiftui" } else { "swift" };
+                let better = score > ios_score || (score == ios_score && ios_score > 0u64 && str_less(file.path, ios_entry));
+                if better {
+                    ios_entry = file.path.clone();
+                    ios_kind = label;
+                    ios_score = score;
+                };
+            } else if file.path.ends_with(".m") {
+                let has_ui = file.text.contains("UIApplicationMain");
+                let has_main = file.text.contains("int main");
+                let score = if has_ui { 95u64 } else if has_main { 85u64 } else { 30u64 };
+                let label = if has_ui { "uikit" } else { "objective-c" };
+                let better = score > ios_score || (score == ios_score && ios_score > 0u64 && str_less(file.path, ios_entry));
+                if better {
+                    ios_entry = file.path.clone();
+                    ios_kind = label;
+                    ios_score = score;
+                };
+            };
+        } else if platform == "android" {
+            if kind == "kotlin" || kind == "java" {
+                let base = basename(file.path);
+                let expected = if kind == "kotlin" { "MainActivity.kt" } else { "MainActivity.java" };
+                let score = if base == expected { 100u64 }
+                    else if file.text.contains("MainActivity") { 90u64 }
+                    else { 20u64 };
+                let label = if kind == "kotlin" { "kotlin" } else { "java" };
+                let better = score > android_score || (score == android_score && android_score > 0u64 && str_less(file.path, android_entry));
+                if better {
+                    android_entry = file.path.clone();
+                    android_kind = label;
+                    android_score = score;
+                };
+            };
+        };
+    };
+    InspectSummary {
+        name: name.clone(),
+        bundle_id: bundle_id.clone(),
+        ios: ios_seen,
+        android: android_seen,
+        total_files: total_files,
+        total_bytes: total_bytes,
+        swift: swift,
+        kotlin: kotlin,
+        java: java,
+        xml: xml,
+        json: json,
+        assets: assets,
+        other: other,
+        ios_entry: ios_entry,
+        android_entry: android_entry,
+        ios_entry_kind: ios_kind,
+        android_entry_kind: android_kind,
+    }
+}
+
+pub fn inspect_directory(base: str) -> (Vec<ProjectFile>, InspectSummary) needs { std.sys.Fs } {
+    let files = collect_disk_files(base);
+    let manifest_path = full_path(base, MANIFEST_FILE);
+    let manifest = if fs_exists(manifest_path) {
+        analyze_manifest(fs_read_text_opt(manifest_path) ?? "")
+    } else {
+        analyze_manifest("")
+    };
+    let mut_files = files;
+    if manifest.parse_ok {
+        add_virtual_files(mut mut_files, manifest);
+    };
+    let name = if manifest.app_name.is_empty() {
+        let android_manifest = full_path(base, "android/AndroidManifest.xml");
+        extract_attr(fs_read_text_opt(android_manifest) ?? "", "android:label=")
+    } else {
+        manifest.app_name.clone()
+    };
+    let bundle_id = if manifest.bundle_id.is_empty() {
+        let android_manifest = full_path(base, "android/AndroidManifest.xml");
+        extract_attr(fs_read_text_opt(android_manifest) ?? "", "package=")
+    } else {
+        manifest.bundle_id.clone()
+    };
+    let summary = summarize_files(mut_files, name, bundle_id);
+    (mut_files, summary)
+}
+
+// ---------------------------------------------------------------------------
+// Inspection JSON and human output
+
+pub fn inspect_json(directory: str, summary: InspectSummary) -> str {
+    let out = "";
+    out.push("{");
+    out.push("\"ok\":true,\"command\":\"inspect\",");
+    out.push("\"directory\":${json_quote(directory)},");
+    out.push("\"name\":${json_quote(summary.name)},");
+    out.push("\"bundleId\":${json_quote(summary.bundle_id)},");
+    out.push("\"app\":{\"name\":${json_quote(summary.name)},\"id\":${json_quote(summary.bundle_id)}},");
+    out.push("\"platforms\":[");
+    if summary.ios { out.push("\"ios\"") };
+    if summary.ios && summary.android { out.push(",") };
+    if summary.android { out.push("\"android\"") };
+    out.push("],");
+    let platform = "none";
+    if summary.ios && summary.android { platform = "both" }
+    else if summary.ios { platform = "ios" }
+    else if summary.android { platform = "android" };
+    out.push("\"platform\":${json_quote(platform)},");
+    out.push("\"ios\":${bool_text(summary.ios)},\"android\":${bool_text(summary.android)},");
+    out.push("\"entryPoints\":{\"ios\":${json_quote(summary.ios_entry)},\"android\":${json_quote(summary.android_entry)}},");
+    out.push("\"iosEntryPoint\":${json_quote(summary.ios_entry)},");
+    out.push("\"androidEntryPoint\":${json_quote(summary.android_entry)},");
+    out.push("\"entries\":[");
+    let first = true;
+    if !summary.ios_entry.is_empty() {
+        out.push("{\"platform\":\"ios\",\"path\":${json_quote(summary.ios_entry)},\"kind\":${json_quote(summary.ios_entry_kind)}}");
+        first = false;
+    };
+    if !summary.android_entry.is_empty() {
+        if !first { out.push(",") };
+        out.push("{\"platform\":\"android\",\"path\":${json_quote(summary.android_entry)},\"kind\":${json_quote(summary.android_entry_kind)}}");
+    };
+    out.push("],");
+    out.push("\"counts\":{\"files\":${summary.total_files},\"bytes\":${summary.total_bytes},");
+    out.push("\"swift\":${summary.swift},\"kotlin\":${summary.kotlin},\"java\":${summary.java},");
+    out.push("\"xml\":${summary.xml},\"json\":${summary.json},\"assets\":${summary.assets},\"other\":${summary.other}},");
+    out.push("\"totalFiles\":${summary.total_files},\"totalBytes\":${summary.total_bytes},");
+    out.push("\"swift\":${summary.swift},\"kotlin\":${summary.kotlin},\"java\":${summary.java},");
+    out.push("\"xml\":${summary.xml},\"json\":${summary.json},\"assets\":${summary.assets}");
+    out.push("}");
+    out
+}
+
+pub fn format_inspect(directory: str, summary: InspectSummary) -> str {
+    let lines = Vec.new<str>();
+    lines.push("Studio project inspection: ${directory}");
+    let name = if summary.name.is_empty() { "(unknown)" } else { summary.name };
+    let id = if summary.bundle_id.is_empty() { "(unknown)" } else { summary.bundle_id };
+    lines.push("  App: ${name} (${id})");
+    let platforms = Vec.new<str>();
+    if summary.ios { platforms.push("ios") };
+    if summary.android { platforms.push("android") };
+    let platform_list = if platforms.is_empty() { "none" } else { std.text.join(platforms, ", ") };
+    lines.push("  Platforms: ${platform_list}");
+    if !summary.ios_entry.is_empty() {
+        lines.push("  iOS entry point: ${summary.ios_entry} (${summary.ios_entry_kind})");
+    };
+    if !summary.android_entry.is_empty() {
+        lines.push("  Android entry point: ${summary.android_entry} (${summary.android_entry_kind})");
+    };
+    lines.push("  Files: ${summary.total_files} (${bytes_label(summary.total_bytes)})");
+    lines.push("    Swift: ${summary.swift}");
+    lines.push("    Kotlin: ${summary.kotlin}");
+    lines.push("    Java: ${summary.java}");
+    lines.push("    XML: ${summary.xml}");
+    lines.push("    JSON: ${summary.json}");
+    lines.push("    Assets: ${summary.assets}");
+    lines.push("    Other: ${summary.other}");
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Templates JSON and human output
+
+pub fn templates_json() -> str {
+    let infos = template_infos();
+    let out = "";
+    out.push("{\"ok\":true,\"command\":\"templates\",\"count\":${infos.len()},\"templates\":[");
+    for i in 0..infos.len() {
+        let info = infos[i];
+        if i > 0u64 { out.push(",") };
+        out.push("{\"id\":${json_quote(info.id)},\"name\":${json_quote(info.name)},");
+        out.push("\"bundleId\":${json_quote(info.bundle_id)},");
+        out.push("\"defaultBundleId\":${json_quote(info.bundle_id)},");
+        out.push("\"platforms\":[\"ios\",\"android\"],");
+        let all = Vec.new<str>();
+        for path in info.ios_paths { all.push("ios/${path}") };
+        for path in info.android_paths { all.push("android/${path}") };
+        out.push("\"files\":");
+        push_str_array(mut out, all);
+        out.push(",\"ios\":");
+        push_str_array(mut out, info.ios_paths);
+        out.push(",\"android\":");
+        push_str_array(mut out, info.android_paths);
+        out.push("}");
+    };
+    out.push("]}");
+    out
+}
+
+pub fn format_templates() -> str {
+    let infos = template_infos();
+    let lines = Vec.new<str>();
+    lines.push("Studio templates (${infos.len()}):");
+    for info in infos {
+        let ios = std.text.join(info.ios_paths, ", ");
+        let android = std.text.join(info.android_paths, ", ");
+        lines.push("  ${info.id}  ${info.name}  ${info.bundle_id}");
+        lines.push("    ios: ${ios}");
+        lines.push("    android: ${android}");
+    };
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+
+pub fn validate_directory(base: str) -> ValidationReport needs { std.sys.Fs } {
+    let errors = Vec.new<str>();
+    let warnings = Vec.new<str>();
+    let manifest_path = full_path(base, MANIFEST_FILE);
+    let manifest_exists = fs_exists(manifest_path);
+    let mut_manifest = analyze_manifest(if manifest_exists {
+        fs_read_text_opt(manifest_path) ?? ""
+    } else {
+        ""
+    });
+    if !manifest_exists {
+        mut_manifest.errors.push("Missing required project file: studio.json");
+        mut_manifest.required_ok = false;
+        mut_manifest.parse_ok = false;
+        mut_manifest.version_ok = false;
+        mut_manifest.structure_ok = false;
+        mut_manifest.identifiers_ok = false;
+        mut_manifest.safe_paths_ok = false;
+    };
+    for error in mut_manifest.errors { errors.push(error.clone()) };
+    for warning in mut_manifest.warnings { warnings.push(warning.clone()) };
+    let disk_files = collect_disk_files(base);
+    let disk_safe = true;
+    for file in disk_files {
+        if !is_safe_relative_path(file.path) {
+            errors.push("Unsafe relative path: ${file.path}");
+            disk_safe = false;
+        };
+    };
+    let required_ok = mut_manifest.required_ok;
+    let has_layout = fs_is_dir(full_path(base, "ios")) || fs_is_dir(full_path(base, "android"));
+    if has_layout && manifest_exists {
+        for source in mut_manifest.ios {
+            let rel = "ios/${source.path}";
+            if !fs_exists(full_path(base, rel)) {
+                errors.push("Missing required project file: ${rel}");
+                required_ok = false;
+            };
+        };
+        for source in mut_manifest.android {
+            let rel = "android/${source.path}";
+            if !fs_exists(full_path(base, rel)) {
+                errors.push("Missing required project file: ${rel}");
+                required_ok = false;
+            };
+        };
+    };
+    let safe_paths_ok = mut_manifest.safe_paths_ok && disk_safe;
+    let manifest_json_ok = mut_manifest.parse_ok && mut_manifest.version_ok && mut_manifest.structure_ok;
+    let identifiers_ok = mut_manifest.identifiers_ok;
+    let manifest_ok = manifest_valid(mut_manifest);
+    let ok = required_ok && safe_paths_ok && identifiers_ok && manifest_json_ok && manifest_ok && errors.is_empty();
+    let (files, summary) = inspect_directory(base);
+    let _ = files;
+    ValidationReport {
+        ok: ok,
+        directory: base.clone(),
+        name: summary.name.clone(),
+        bundle_id: summary.bundle_id.clone(),
+        ios: summary.ios,
+        android: summary.android,
+        required_ok: required_ok,
+        safe_paths_ok: safe_paths_ok,
+        identifiers_ok: identifiers_ok,
+        manifest_json_ok: manifest_json_ok,
+        errors: errors,
+        warnings: warnings,
+        summary: summary,
+    }
+}
+
+pub fn validate_json(report: ValidationReport) -> str {
+    let out = "";
+    out.push("{");
+    out.push("\"ok\":${bool_text(report.ok)},\"valid\":${bool_text(report.ok)},");
+    out.push("\"command\":\"validate\",");
+    out.push("\"directory\":${json_quote(report.directory)},");
+    out.push("\"name\":${json_quote(report.name)},");
+    out.push("\"bundleId\":${json_quote(report.bundle_id)},");
+    out.push("\"platforms\":[");
+    if report.ios { out.push("\"ios\"") };
+    if report.ios && report.android { out.push(",") };
+    if report.android { out.push("\"android\"") };
+    out.push("],");
+    out.push("\"checks\":{\"requiredFiles\":${bool_text(report.required_ok)},");
+    out.push("\"safePaths\":${bool_text(report.safe_paths_ok)},");
+    out.push("\"identifiers\":${bool_text(report.identifiers_ok)},");
+    out.push("\"manifestJson\":${bool_text(report.manifest_json_ok)}},");
+    out.push("\"errors\":");
+    push_str_array(mut out, report.errors);
+    out.push(",\"warnings\":");
+    push_str_array(mut out, report.warnings);
+    out.push(",\"issues\":");
+    push_str_array(mut out, report.errors);
+    out.push(",\"errorCount\":${report.errors.len()},\"warningCount\":${report.warnings.len()},");
+    out.push("\"counts\":{\"files\":${report.summary.total_files},\"swift\":${report.summary.swift},");
+    out.push("\"kotlin\":${report.summary.kotlin},\"java\":${report.summary.java},");
+    out.push("\"xml\":${report.summary.xml},\"json\":${report.summary.json},");
+    out.push("\"assets\":${report.summary.assets},\"other\":${report.summary.other}}");
+    out.push("}");
+    out
+}
+
+fn check_text(ok: bool) -> str {
+    if ok { "ok" } else { "failed" }
+}
+
+pub fn format_validate(report: ValidationReport) -> str {
+    let lines = Vec.new<str>();
+    lines.push(if report.ok { "Studio project validation: OK" } else { "Studio project validation: FAILED" });
+    lines.push("  Directory: ${report.directory}");
+    let name = if report.name.is_empty() { "(unknown)" } else { report.name };
+    let id = if report.bundle_id.is_empty() { "(unknown)" } else { report.bundle_id };
+    lines.push("  App: ${name} (${id})");
+    let checks = "  Checks: manifestJson=${check_text(report.manifest_json_ok)}";
+    checks.push(" requiredFiles=${check_text(report.required_ok)}");
+    checks.push(" safePaths=${check_text(report.safe_paths_ok)}");
+    checks.push(" identifiers=${check_text(report.identifiers_ok)}");
+    lines.push(checks);
+    if !report.errors.is_empty() {
+        lines.push("Errors:");
+        for error in report.errors {
+            lines.push("  - ${error}");
+        };
+    };
+    if !report.warnings.is_empty() {
+        lines.push("Warnings:");
+        for warning in report.warnings {
+            lines.push("  - ${warning}");
+        };
+    };
+    std.text.join(lines, "\n")
+}

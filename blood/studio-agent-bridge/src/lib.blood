@@ -1,0 +1,1705 @@
+// Pure zero-unsafe, zero-import Studio agent bridge engine.
+// Owns Studio command metadata, request validation, routing decisions and
+// JSON-RPC / MCP response formatting for studio/agent/protocol.mjs and
+// studio/agent/bridge.mjs.
+namespace studio_agent_bridge;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+
+// Compact numeric parsing/formatting helpers (avoid heavy std f64/ryu code).
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        sz_add_byte(mut out, 48u8);
+        return;
+    };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn sz_u64_text(value: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(20u64);
+    sz_add_u64(mut out, value);
+    out.to_str() ?? "0"
+}
+
+@inline(never)
+priv fn sz_parse_decimal(text: str) -> f64 {
+    let n = text.len();
+    let i = 0u64;
+    let neg = false;
+    if i < n && text.byte(i) == 45u8 {
+        neg = true;
+        i = i + 1u64;
+    } else if i < n && text.byte(i) == 43u8 {
+        i = i + 1u64;
+    };
+    let mant = 0.0f64;
+    let scale = 0u64;
+    let digits = 0u64;
+    while i < n {
+        let c = text.byte(i);
+        if c >= 48u8 && c <= 57u8 {
+            mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+            digits = digits + 1u64;
+            i = i + 1u64;
+        } else {
+            break;
+        };
+    };
+    if i < n && text.byte(i) == 46u8 {
+        i = i + 1u64;
+        while i < n {
+            let c = text.byte(i);
+            if c >= 48u8 && c <= 57u8 {
+                mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+                scale = scale + 1u64;
+                digits = digits + 1u64;
+                i = i + 1u64;
+            } else {
+                break;
+            };
+        };
+    };
+    if digits == 0u64 { return 0.0f64 / 0.0f64 }
+    let exp_neg = false;
+    let exp_abs = 0u64;
+    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        i = i + 1u64;
+        if i < n && text.byte(i) == 45u8 {
+            exp_neg = true;
+            i = i + 1u64;
+        } else if i < n && text.byte(i) == 43u8 {
+            i = i + 1u64;
+        };
+        while i < n {
+            let c = text.byte(i);
+            if c >= 48u8 && c <= 57u8 {
+                if exp_abs < 10000u64 { exp_abs = exp_abs * 10u64 + (c - 48u8).to_u64() };
+                i = i + 1u64;
+            } else {
+                break;
+            };
+        };
+    };
+    let net = 0i64;
+    if exp_neg { net = 0i64 - exp_abs.to_i64() } else { net = exp_abs.to_i64() };
+    net = net - scale.to_i64();
+    let result = mant;
+    if net > 0i64 {
+        let k = 0i64;
+        while k < net && k < 400i64 {
+            result = result * 10.0f64;
+            k = k + 1i64;
+        };
+    } else {
+        let k = 0i64;
+        while k > net && k > -400i64 {
+            result = result / 10.0f64;
+            k = k - 1i64;
+        };
+    };
+    if neg { 0.0f64 - result } else { result }
+}
+
+@inline(never)
+priv fn sz_f64_text(value: f64) -> str {
+    if value != value { return "null" }
+    let neg = value < 0.0f64;
+    let mag = if neg { 0.0f64 - value } else { value };
+    if mag == 0.0f64 { return "0" }
+    let trunc = mag.floor();
+    let out = std.bytes.Bytes.with_capacity(32u64);
+    if neg { sz_add_byte(mut out, 45u8) };
+    if trunc == mag && mag <= 9007199254740991.0f64 {
+        sz_add_u64(mut out, trunc.to_u64());
+        return out.to_str() ?? "0"
+    };
+    if mag < 1000000000000000000.0f64 {
+        sz_add_u64(mut out, trunc.to_u64());
+        let frac = mag - trunc;
+        if frac > 0.0f64 {
+            sz_add_byte(mut out, 46u8);
+            let f = frac;
+            let digits = [0u8; 17];
+            let k = 0u64;
+            while k < 15u64 {
+                f = f * 10.0f64;
+                let d = f.floor();
+                digits[k] = (48u64 + d.to_u64()).to_u8();
+                f = f - d;
+                k = k + 1u64;
+            };
+            f = f * 10.0f64;
+            if f >= 5.0f64 {
+                let j = 15u64;
+                while j > 0u64 {
+                    j = j - 1u64;
+                    if digits[j] < 57u8 {
+                        digits[j] = digits[j] + 1u8;
+                        j = 0u64;
+                    } else {
+                        digits[j] = 48u8;
+                    };
+                };
+            };
+            let len = 15u64;
+            while len > 0u64 && digits[len - 1u64] == 48u8 {
+                len = len - 1u64;
+            };
+            for m in 0..len { sz_add_byte(mut out, digits[m]) };
+        };
+        return out.to_str() ?? "0"
+    };
+    // Very large magnitudes: compact exponent form.
+    let scaled = mag;
+    let exp = 0u64;
+    while scaled >= 10.0f64 && exp < 308u64 {
+        scaled = scaled / 10.0f64;
+        exp = exp + 1u64;
+    };
+    sz_add_u64(mut out, scaled.floor().to_u64());
+    sz_add_byte(mut out, 101u8);
+    sz_add_u64(mut out, exp);
+    out.to_str() ?? "0"
+}
+
+const SOURCE_BYTES: u64 = 262144u64;
+const REQUEST_BYTES: u64 = 2097152u64;
+const RESPONSE_BYTES: u64 = 12582912u64;
+const RUN_TIMEOUT_MS: u64 = 180000u64;
+const COMMAND_TIMEOUT_MS: u64 = 15000u64;
+const SAFE_INTEGER: f64 = 9007199254740991.0f64;
+
+// ---------------------------------------------------------------------------
+// Small byte / text helpers
+
+@inline(never)
+priv fn as_str(data: [u8]) -> str {
+    std.bytes.to_str(data) ?? ""
+}
+
+@inline(never)
+priv fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn eq_text(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn starts_with_str(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn ends_with_str(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start = s.len() - suffix.len();
+    for i in 0..suffix.len() {
+        if s.byte(start + i) != suffix.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn is_digit_byte(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+@inline(never)
+priv fn is_hex_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+@inline(never)
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c >= 65u8 && c <= 90u8 { sz_add_byte(mut out, c + 32u8) } else { sz_add_byte(mut out, c) }
+    };
+    out.to_str() ?? ""
+}
+
+@inline(never)
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        sz_add_byte(mut out, cp.to_u8());
+    } else if cp < 2048u64 {
+        sz_add_byte(mut out, (192u64 + (cp / 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else if cp < 65536u64 {
+        sz_add_byte(mut out, (224u64 + (cp / 4096u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else {
+        sz_add_byte(mut out, (240u64 + (cp / 262144u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 4096u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    }
+}
+
+@inline(never)
+priv fn decode_cp(s: str, at: u64) -> (u64, u64) {
+    let n = s.len();
+    let b = s.byte(at);
+    if b < 128u8 { return (b.to_u64(), at + 1u64) }
+    if b < 224u8 {
+        if at + 1u64 >= n { return (65533u64, at + 1u64) }
+        let cp = (b - 192u8).to_u64() * 64u64 + (s.byte(at + 1u64) - 128u8).to_u64();
+        return (cp, at + 2u64)
+    }
+    if b < 240u8 {
+        if at + 2u64 >= n { return (65533u64, at + 1u64) }
+        let cp = (b - 224u8).to_u64() * 4096u64 +
+            (s.byte(at + 1u64) - 128u8).to_u64() * 64u64 +
+            (s.byte(at + 2u64) - 128u8).to_u64();
+        return (cp, at + 3u64)
+    }
+    if at + 3u64 >= n { return (65533u64, at + 1u64) }
+    let cp = (b - 240u8).to_u64() * 262144u64 +
+        (s.byte(at + 1u64) - 128u8).to_u64() * 4096u64 +
+        (s.byte(at + 2u64) - 128u8).to_u64() * 64u64 +
+        (s.byte(at + 3u64) - 128u8).to_u64();
+    (cp, at + 4u64)
+}
+
+@inline(never)
+priv fn utf16_len(s: str) -> u64 {
+    let count = 0u64;
+    let i = 0u64;
+    while i < s.len() {
+        let (cp, next) = decode_cp(s, i);
+        if cp > 65535u64 { count = count + 2u64 } else { count = count + 1u64 };
+        i = next;
+    };
+    count
+}
+
+@inline(never)
+priv fn is_js_whitespace(cp: u64) -> bool {
+    if cp == 9u64 || cp == 10u64 || cp == 11u64 || cp == 12u64 || cp == 13u64 || cp == 32u64 { return true }
+    if cp == 160u64 || cp == 5760u64 || cp == 8239u64 || cp == 8287u64 || cp == 12288u64 { return true }
+    if cp == 65279u64 { return true }
+    cp >= 8192u64 && cp <= 8202u64 || cp == 8232u64 || cp == 8233u64
+}
+
+@inline(never)
+priv fn has_non_whitespace(s: str) -> bool {
+    let i = 0u64;
+    while i < s.len() {
+        let (cp, next) = decode_cp(s, i);
+        if !is_js_whitespace(cp) { return true }
+        i = next;
+    };
+    false
+}
+
+@inline(never)
+priv fn has_control_char(s: str) -> bool {
+    let i = 0u64;
+    while i < s.len() {
+        let (cp, next) = decode_cp(s, i);
+        if cp <= 31u64 || cp == 127u64 { return true }
+        i = next;
+    };
+    false
+}
+
+@inline(never)
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    };
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Minimal JSON model, parser and serializer (objects preserve insertion order)
+
+struct Pair {
+    key: str,
+    val: Json,
+}
+
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    BadStr(str),
+    Arr(Vec<Json>),
+    Obj(Vec<Pair>),
+}
+
+struct JParser {
+    src: str,
+    pos: u64,
+    bad: bool,
+    bad_string: bool,
+}
+
+@inline(never)
+priv fn parse_hex4(s: str, at: u64) -> u64 {
+    let v = 0u64;
+    for k in 0..4u64 {
+        let i = at + k;
+        if i >= s.len() { return 0u64 }
+        let c = s.byte(i);
+        let d = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else { return 0u64 };
+        v = v * 16u64 + d;
+    };
+    v
+}
+
+@inline(never)
+priv fn valid_hex4(s: str, at: u64) -> bool {
+    if at + 4u64 > s.len() { return false }
+    for k in 0..4u64 {
+        if !is_hex_byte(s.byte(at + k)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn skip_ws(mut p: JParser) {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos);
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos = p.pos + 1u64;
+        } else {
+            break
+        }
+    }
+}
+
+@inline(never)
+priv fn parse_string(mut p: JParser) -> str {
+    let out = std.bytes.Bytes.new();
+    p.bad_string = false;
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
+        p.bad = true;
+        return ""
+    }
+    p.pos = p.pos + 1u64;
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos);
+        if c == 34u8 {
+            p.pos = p.pos + 1u64;
+            return out.to_str() ?? ""
+        }
+        if c == 92u8 {
+            p.pos = p.pos + 1u64;
+            if p.pos >= p.src.len() {
+                p.bad = true;
+                return ""
+            }
+            let esc = p.src.byte(p.pos);
+            p.pos = p.pos + 1u64;
+            if esc == 34u8 { sz_add_byte(mut out, 34u8) }
+            else if esc == 92u8 { sz_add_byte(mut out, 92u8) }
+            else if esc == 47u8 { sz_add_byte(mut out, 47u8) }
+            else if esc == 98u8 { sz_add_byte(mut out, 8u8) }
+            else if esc == 102u8 { sz_add_byte(mut out, 12u8) }
+            else if esc == 110u8 { sz_add_byte(mut out, 10u8) }
+            else if esc == 114u8 { sz_add_byte(mut out, 13u8) }
+            else if esc == 116u8 { sz_add_byte(mut out, 9u8) }
+            else if esc == 117u8 {
+                if !valid_hex4(p.src, p.pos) {
+                    p.bad = true;
+                    return ""
+                }
+                let cp = parse_hex4(p.src, p.pos);
+                p.pos = p.pos + 4u64;
+                if cp >= 55296u64 && cp <= 56319u64 {
+                    if p.pos + 6u64 <= p.src.len() &&
+                        p.src.byte(p.pos) == 92u8 && p.src.byte(p.pos + 1u64) == 117u8 &&
+                        valid_hex4(p.src, p.pos + 2u64) {
+                        let lo = parse_hex4(p.src, p.pos + 2u64);
+                        if lo >= 56320u64 && lo <= 57343u64 {
+                            p.pos = p.pos + 6u64;
+                            let full = 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64);
+                            push_codepoint(mut out, full);
+                        } else {
+                            p.bad_string = true;
+                            push_codepoint(mut out, 65533u64);
+                        }
+                    } else {
+                        p.bad_string = true;
+                        push_codepoint(mut out, 65533u64);
+                    }
+                } else if cp >= 56320u64 && cp <= 57343u64 {
+                    p.bad_string = true;
+                    push_codepoint(mut out, 65533u64);
+                } else {
+                    push_codepoint(mut out, cp);
+                }
+            } else {
+                p.bad = true;
+                return ""
+            }
+        } else {
+            if c < 32u8 {
+                p.bad = true;
+                return ""
+            }
+            sz_add_byte(mut out, c);
+            p.pos = p.pos + 1u64;
+        }
+    };
+    p.bad = true;
+    ""
+}
+
+@inline(never)
+priv fn parse_number(mut p: JParser) -> Json {
+    let start = p.pos;
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 45u8 { p.pos = p.pos + 1u64 };
+    if p.pos >= p.src.len() { p.bad = true; return Json.Null };
+    if p.src.byte(p.pos) == 48u8 {
+        p.pos = p.pos + 1u64;
+    } else if p.src.byte(p.pos) >= 49u8 && p.src.byte(p.pos) <= 57u8 {
+        while p.pos < p.src.len() && is_digit_byte(p.src.byte(p.pos)) { p.pos = p.pos + 1u64 };
+    } else {
+        p.bad = true;
+        return Json.Null
+    }
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 46u8 {
+        p.pos = p.pos + 1u64;
+        let frac = p.pos;
+        while p.pos < p.src.len() && is_digit_byte(p.src.byte(p.pos)) { p.pos = p.pos + 1u64 };
+        if p.pos == frac { p.bad = true; return Json.Null }
+    }
+    if p.pos < p.src.len() && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+        p.pos = p.pos + 1u64;
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
+            p.pos = p.pos + 1u64;
+        }
+        let exp = p.pos;
+        while p.pos < p.src.len() && is_digit_byte(p.src.byte(p.pos)) { p.pos = p.pos + 1u64 };
+        if p.pos == exp { p.bad = true; return Json.Null }
+    }
+    let token = p.src[start..p.pos].clone();
+    let value = sz_parse_decimal(token);
+    Json.Num(value)
+}
+
+@inline(never)
+priv fn parse_array(mut p: JParser) -> Json {
+    let items = Vec.new<Json>();
+    p.pos = p.pos + 1u64;
+    skip_ws(mut p);
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
+        p.pos = p.pos + 1u64;
+        return Json.Arr(items)
+    }
+    let done = false;
+    while !done && p.pos < p.src.len() {
+        let value = parse_value(mut p);
+        items.push(value);
+        skip_ws(mut p);
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 44u8 {
+            p.pos = p.pos + 1u64;
+        } else if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
+            p.pos = p.pos + 1u64;
+            done = true;
+        } else {
+            p.bad = true;
+            done = true;
+        }
+    };
+    if !done { p.bad = true };
+    Json.Arr(items)
+}
+
+@inline(never)
+priv fn parse_object(mut p: JParser) -> Json {
+    let pairs = Vec.new<Pair>();
+    p.pos = p.pos + 1u64;
+    skip_ws(mut p);
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
+        p.pos = p.pos + 1u64;
+        return Json.Obj(pairs)
+    }
+    let done = false;
+    while !done && p.pos < p.src.len() {
+        skip_ws(mut p);
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
+            p.bad = true;
+            done = true;
+        } else {
+            let key = parse_string(mut p);
+            skip_ws(mut p);
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != 58u8 {
+                p.bad = true;
+                done = true;
+            } else {
+                p.pos = p.pos + 1u64;
+                let value = parse_value(mut p);
+                pairs.push(Pair { key, val: value });
+                skip_ws(mut p);
+                if p.pos < p.src.len() && p.src.byte(p.pos) == 44u8 {
+                    p.pos = p.pos + 1u64;
+                } else if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
+                    p.pos = p.pos + 1u64;
+                    done = true;
+                } else {
+                    p.bad = true;
+                    done = true;
+                }
+            }
+        }
+    };
+    if !done { p.bad = true };
+    Json.Obj(pairs)
+}
+
+@inline(never)
+priv fn parse_value(mut p: JParser) -> Json {
+    skip_ws(mut p);
+    if p.pos >= p.src.len() {
+        p.bad = true;
+        return Json.Null
+    }
+    let c = p.src.byte(p.pos);
+    if c == 123u8 { return parse_object(mut p) }
+    if c == 91u8 { return parse_array(mut p) }
+    if c == 34u8 {
+        let text = parse_string(mut p);
+        if p.bad_string { return Json.BadStr(text) }
+        return Json.Str(text)
+    }
+    if c == 116u8 {
+        if p.pos + 4u64 <= p.src.len() && p.src[p.pos..p.pos + 4u64] == "true" {
+            p.pos = p.pos + 4u64;
+            return Json.Bool(true)
+        }
+        p.bad = true;
+        return Json.Null
+    }
+    if c == 102u8 {
+        if p.pos + 5u64 <= p.src.len() && p.src[p.pos..p.pos + 5u64] == "false" {
+            p.pos = p.pos + 5u64;
+            return Json.Bool(false)
+        }
+        p.bad = true;
+        return Json.Null
+    }
+    if c == 110u8 {
+        if p.pos + 4u64 <= p.src.len() && p.src[p.pos..p.pos + 4u64] == "null" {
+            p.pos = p.pos + 4u64;
+            return Json.Null
+        }
+        p.bad = true;
+        return Json.Null
+    }
+    parse_number(mut p)
+}
+
+@inline(never)
+priv fn parse_document(data: [u8]) -> Json {
+    let text = std.text.from_utf8_slice(data) ?? "";
+    let parser = JParser { src: text, pos: 0u64, bad: false, bad_string: false };
+    let value = parse_value(mut parser);
+    skip_ws(mut parser);
+    if parser.bad || parser.pos != parser.src.len() { return Json.Null }
+    value
+}
+
+@inline(never)
+priv fn json_type(value: Json) -> str {
+    if value is .Null { return "null" }
+    if value is .Bool(_) { return "boolean" }
+    if value is .Num(_) { return "number" }
+    if value is .Str(_) { return "string" }
+    if value is .BadStr(_) { return "string" }
+    if value is .Arr(_) { return "array" }
+    "object"
+}
+
+@inline(never)
+priv fn is_string_value(value: Json) -> bool {
+    if value is .Str(_) { return true }
+    if value is .BadStr(_) { return true }
+    false
+}
+
+@inline(never)
+priv fn str_value(value: Json) -> str {
+    if value is .Str(s) { return s.clone() }
+    if value is .BadStr(s) { return s.clone() }
+    ""
+}
+
+@inline(never)
+priv fn is_bad_str(value: Json) -> bool {
+    if value is .BadStr(_) { true } else { false }
+}
+
+@inline(never)
+priv fn num_value(value: Json) -> f64 {
+    if value is .Num(n) { n } else { 0.0 }
+}
+
+@inline(never)
+priv fn obj_pairs(value: Json) -> Vec<Pair> {
+    if value is .Obj(pairs) { return pairs.clone() }
+    Vec.new<Pair>()
+}
+
+@inline(never)
+priv fn jhas(pairs: Vec<Pair>, key: str) -> bool {
+    for pair in pairs {
+        if pair.key == key { return true }
+    };
+    false
+}
+
+@inline(never)
+priv fn jget(pairs: Vec<Pair>, key: str) -> Json {
+    let i = pairs.len();
+    while i > 0u64 {
+        i = i - 1u64;
+        if pairs[i].key == key { return pairs[i].val.clone() }
+    };
+    Json.Null
+}
+
+@inline(never)
+priv fn jput(mut pairs: Vec<Pair>, key: str, value: Json) {
+    pairs.push(Pair { key: key.clone(), val: value.clone() });
+}
+
+@inline(never)
+priv fn num_text(value: f64) -> str {
+    if value != value { return "null" }
+    if value == 0.0f64 { return "0" }
+    let truncated = if value >= 0.0f64 { value.floor() } else { value.ceil() };
+    let magnitude = if value < 0.0f64 { 0.0f64 - value } else { value };
+    if truncated == value && magnitude <= SAFE_INTEGER {
+        let text = if value < 0.0f64 { "-" } else { "" };
+        return "${text}${sz_u64_text(magnitude.to_u64())}"
+    };
+    sz_f64_text(value)
+}
+
+@inline(never)
+priv fn json_strencode(s: str, mut out: std.bytes.Bytes) {
+    sz_add_byte(mut out, 34u8);
+    let n = s.len();
+    let i = 0u64;
+    while i < n {
+        let c = s.byte(i);
+        if c == 34u8 { sz_add_str(mut out, "\\\"") }
+        else if c == 92u8 { sz_add_str(mut out, "\\\\") }
+        else if c == 8u8 { sz_add_str(mut out, "\\b") }
+        else if c == 12u8 { sz_add_str(mut out, "\\f") }
+        else if c == 10u8 { sz_add_str(mut out, "\\n") }
+        else if c == 13u8 { sz_add_str(mut out, "\\r") }
+        else if c == 9u8 { sz_add_str(mut out, "\\t") }
+        else if c < 32u8 {
+            sz_add_str(mut out, "\\u00");
+            let hi = (c / 16u8).to_u64();
+            let lo = (c % 16u8).to_u64();
+            let hi_c = if hi < 10u64 { (48u64 + hi).to_u8() } else { (87u64 + hi).to_u8() };
+            let lo_c = if lo < 10u64 { (48u64 + lo).to_u8() } else { (87u64 + lo).to_u8() };
+            sz_add_byte(mut out, hi_c);
+            sz_add_byte(mut out, lo_c);
+        } else {
+            sz_add_byte(mut out, c);
+        };
+        i = i + 1u64;
+    };
+    sz_add_byte(mut out, 34u8);
+}
+
+@inline(never)
+priv fn json_write_value(value: Json, mut out: std.bytes.Bytes) {
+    if value is .Null { sz_add_str(mut out, "null") }
+    else if value is .Bool(b) { if b { sz_add_str(mut out, "true") } else { sz_add_str(mut out, "false") } }
+    else if value is .Num(n) { sz_add_str(mut out, num_text(n)) }
+    else if value is .Str(s) { json_strencode(s, mut out) }
+    else if value is .BadStr(s) { json_strencode(s, mut out) }
+    else if value is .Arr(items) {
+        sz_add_byte(mut out, 91u8);
+        for i in 0..items.len() {
+            if i > 0u64 { sz_add_byte(mut out, 44u8) };
+            json_write_value(items[i].clone(), mut out);
+        };
+        sz_add_byte(mut out, 93u8);
+    } else if value is .Obj(pairs) {
+        sz_add_byte(mut out, 123u8);
+        for i in 0..pairs.len() {
+            if i > 0u64 { sz_add_byte(mut out, 44u8) };
+            json_strencode(pairs[i].key, mut out);
+            sz_add_byte(mut out, 58u8);
+            json_write_value(pairs[i].val.clone(), mut out);
+        };
+        sz_add_byte(mut out, 125u8);
+    }
+}
+
+@inline(never)
+priv fn json_compact(value: Json) -> str {
+    let out = std.bytes.Bytes.new();
+    json_write_value(value, mut out);
+    out.to_str() ?? ""
+}
+
+@inline(never)
+priv fn error_json(message: str) -> Json {
+    let pairs = Vec.new<Pair>();
+    jput(mut pairs, "ok", Json.Bool(false));
+    jput(mut pairs, "error", Json.Str(message.clone()));
+    Json.Obj(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// Command metadata and lookup
+
+@inline(never)
+priv fn command_name_at(index: u64) -> str {
+    if index == 0u64 { return "tabs" }
+    if index == 1u64 { return "status" }
+    if index == 2u64 { return "files" }
+    if index == 3u64 { return "read" }
+    if index == 4u64 { return "write" }
+    if index == 5u64 { return "run" }
+    if index == 6u64 { return "inspect" }
+    if index == 7u64 { return "tap" }
+    if index == 8u64 { return "screenshot" }
+    if index == 9u64 { return "type" }
+    if index == 10u64 { return "events" }
+    if index == 11u64 { return "restart" }
+    ""
+}
+
+@inline(never)
+priv fn command_description_at(index: u64) -> str {
+    if index == 0u64 { return "List the IDs and names of Studio tabs with agent access enabled." }
+    if index == 1u64 { return "Show the project and preview status." }
+    if index == 2u64 { return "List editable project paths." }
+    if index == 3u64 { return "Read one existing source file and its SHA-256 digest." }
+    if index == 4u64 { return "Replace an existing file only if expected still matches the digest returned by read." }
+    if index == 5u64 { return "Build and run the current project in the selected Studio preview." }
+    if index == 6u64 { return "Inspect the visible preview controls." }
+    if index == 7u64 { return "Tap by visible label or by x and y in device logical points." }
+    if index == 8u64 { return "Capture the Studio preview as a PNG image." }
+    if index == 9u64 { return "Type text into the focused preview control." }
+    if index == 10u64 { return "Read recent preview events." }
+    if index == 11u64 { return "Restart the current preview." }
+    ""
+}
+
+@inline(never)
+priv fn command_fields_at(index: u64) -> str {
+    if index == 3u64 { return "path" }
+    if index == 4u64 { return "path text expected" }
+    if index == 5u64 { return "platform" }
+    if index == 7u64 { return "label x y" }
+    if index == 9u64 { return "text" }
+    ""
+}
+
+@inline(never)
+priv fn command_readonly_at(index: u64) -> bool {
+    index == 0u64 || index == 1u64 || index == 2u64 || index == 3u64 ||
+        index == 6u64 || index == 8u64 || index == 10u64
+}
+
+@inline(never)
+priv fn command_index_str(name: str) -> u64 {
+    if eq_str(name, "tabs") { return 0u64 }
+    if eq_str(name, "status") { return 1u64 }
+    if eq_str(name, "files") { return 2u64 }
+    if eq_str(name, "read") { return 3u64 }
+    if eq_str(name, "write") { return 4u64 }
+    if eq_str(name, "run") { return 5u64 }
+    if eq_str(name, "inspect") { return 6u64 }
+    if eq_str(name, "tap") { return 7u64 }
+    if eq_str(name, "screenshot") { return 8u64 }
+    if eq_str(name, "type") { return 9u64 }
+    if eq_str(name, "events") { return 10u64 }
+    if eq_str(name, "restart") { return 11u64 }
+    12u64
+}
+
+@inline(never)
+priv fn known_name(name: str) -> bool { command_index_str(name) < 12u64 }
+
+@export("source_bytes")
+pub fn source_bytes() -> u64 { SOURCE_BYTES }
+
+@export("request_bytes")
+pub fn request_bytes() -> u64 { REQUEST_BYTES }
+
+@export("response_bytes")
+pub fn response_bytes() -> u64 { RESPONSE_BYTES }
+
+@export("command_timeout")
+pub fn command_timeout(method: [u8], mut out: [u8]) -> u32 {
+    let text = as_str(method);
+    let value = if eq_str(text, "run") { RUN_TIMEOUT_MS } else { COMMAND_TIMEOUT_MS };
+    write_str(sz_u64_text(value), mut out)
+}
+
+@export("command_timeout_ms")
+pub fn command_timeout_ms(method: [u8]) -> u64 {
+    if eq_text(method, "run") { RUN_TIMEOUT_MS } else { COMMAND_TIMEOUT_MS }
+}
+
+@export("command_count")
+pub fn command_count() -> u64 { 12u64 }
+
+@export("command_name")
+pub fn command_name(index: u64, mut out: [u8]) -> u32 {
+    write_str(command_name_at(index), mut out)
+}
+
+@export("command_names")
+pub fn command_names(mut out: [u8]) -> u32 {
+    let text = "tabs\nstatus\nfiles\nread\nwrite\nrun\ninspect\ntap\nscreenshot\ntype\nevents\nrestart";
+    write_str(text, mut out)
+}
+
+@export("command_known")
+pub fn command_known(name: [u8]) -> bool {
+    known_name(as_str(name))
+}
+
+@export("command_index")
+pub fn command_index(name: [u8]) -> i64 {
+    let idx = command_index_str(as_str(name));
+    if idx < 12u64 { idx.to_i64() } else { -1i64 }
+}
+
+@export("command_error")
+pub fn command_error(name: [u8], mut out: [u8]) -> u32 {
+    if known_name(as_str(name)) { return write_str("", mut out) }
+    write_str("Unknown Studio command.", mut out)
+}
+
+@export("command_readonly")
+pub fn command_readonly(name: [u8]) -> bool {
+    let idx = command_index_str(as_str(name));
+    if idx >= 12u64 { return false }
+    command_readonly_at(idx)
+}
+
+@export("command_description")
+pub fn command_description(name: [u8], mut out: [u8]) -> u32 {
+    let idx = command_index_str(as_str(name));
+    if idx >= 12u64 { return write_str("", mut out) }
+    write_str(command_description_at(idx), mut out)
+}
+
+@export("command_fields")
+pub fn command_fields(name: [u8], mut out: [u8]) -> u32 {
+    let idx = command_index_str(as_str(name));
+    if idx >= 12u64 { return write_str("", mut out) }
+    write_str(command_fields_at(idx), mut out)
+}
+
+@inline(never)
+priv fn command_metadata_json() -> Json {
+    let items = Vec.new<Json>();
+    for i in 0..12u64 {
+        let pairs = Vec.new<Pair>();
+        jput(mut pairs, "name", Json.Str(command_name_at(i)));
+        jput(mut pairs, "description", Json.Str(command_description_at(i)));
+        jput(mut pairs, "readOnly", Json.Bool(command_readonly_at(i)));
+        jput(mut pairs, "fields", Json.Str(command_fields_at(i)));
+        jput(mut pairs, "timeoutMs", Json.Num(if command_name_at(i) == "run" { 180000.0 } else { 15000.0 }));
+        items.push(Json.Obj(pairs));
+    };
+    Json.Arr(items)
+}
+
+@export("commands_json")
+pub fn commands_json(mut out: [u8]) -> u32 {
+    write_str(json_compact(command_metadata_json()), mut out)
+}
+
+@export("command_schema_json")
+pub fn command_schema_json(name: [u8], mut out: [u8]) -> u32 {
+    let text = as_str(name);
+    let idx = command_index_str(text);
+    if idx >= 12u64 { return write_str("null", mut out) }
+    let pairs = Vec.new<Pair>();
+    jput(mut pairs, "name", Json.Str(command_name_at(idx)));
+    jput(mut pairs, "description", Json.Str(command_description_at(idx)));
+    jput(mut pairs, "readOnly", Json.Bool(command_readonly_at(idx)));
+    jput(mut pairs, "fields", Json.Str(command_fields_at(idx)));
+    jput(mut pairs, "timeoutMs", Json.Num(if idx == 5u64 { 180000.0 } else { 15000.0 }));
+    write_str(json_compact(Json.Obj(pairs)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Action routing and bridge error text
+
+@export("action_for")
+pub fn action_for(method: [u8], mut out: [u8]) -> u32 {
+    let text = as_str(method);
+    let value = if eq_str(text, "tabs") { "local" }
+        else if eq_str(text, "write") { "write" }
+        else if known_name(text) { "relay" }
+        else { "unknown" };
+    write_str(value, mut out)
+}
+
+// Returns one of: unknown, bad_tab, no_tab, ambiguous, write_busy, local,
+// write, relay. The bridge maps relay/write to a tab call.
+@export("route")
+pub fn route(method: [u8], has_tab: bool, tab_count: u64, write_busy: bool, mut out: [u8]) -> u32 {
+    let text = as_str(method);
+    if !known_name(text) { return write_str("unknown", mut out) }
+    if eq_str(text, "tabs") {
+        if has_tab { return write_str("bad_tab", mut out) }
+        return write_str("local", mut out)
+    }
+    if tab_count == 0u64 { return write_str("no_tab", mut out) }
+    if !has_tab && tab_count > 1u64 { return write_str("ambiguous", mut out) }
+    if eq_str(text, "write") {
+        if write_busy { return write_str("write_busy", mut out) }
+        return write_str("write", mut out)
+    }
+    write_str("relay", mut out)
+}
+
+@export("select_tab_error")
+pub fn select_tab_error(has_tab: bool, tab_count: u64, mut out: [u8]) -> u32 {
+    // has_tab means an explicit ID was requested and was not found.
+    if has_tab {
+        return write_str("Studio tab is no longer available.", mut out)
+    }
+    if tab_count > 1u64 {
+        return write_str("Multiple Studio tabs are enabled. List tabs and specify a tab ID.", mut out)
+    }
+    if tab_count == 0u64 {
+        return write_str("Enable agent access in a Studio tab first.", mut out)
+    }
+    write_str("", mut out)
+}
+
+@export("write_busy_error")
+pub fn write_busy_error(mut out: [u8]) -> u32 {
+    write_str("A write to this file is already in progress.", mut out)
+}
+
+@export("source_changed_error")
+pub fn source_changed_error(mut out: [u8]) -> u32 {
+    write_str("Source changed. Read the file again before writing.", mut out)
+}
+
+@export("tab_changed_error")
+pub fn tab_changed_error(mut out: [u8]) -> u32 {
+    write_str("Studio tab changed. Read the file again before writing.", mut out)
+}
+
+@export("tab_disconnected_error")
+pub fn tab_disconnected_error(mut out: [u8]) -> u32 {
+    write_str("Studio tab disconnected.", mut out)
+}
+
+@export("request_failed_error")
+pub fn request_failed_error(mut out: [u8]) -> u32 {
+    write_str("Studio request failed.", mut out)
+}
+
+@export("failure_message")
+pub fn failure_message(message: [u8], mut out: [u8]) -> u32 {
+    if message.len() == 0u64 { return write_str("Studio request failed.", mut out) }
+    write_str(as_str(message), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Argument validation
+
+@inline(never)
+priv fn project_path_string_valid(path: str) -> bool {
+    let slash = 0u64;
+    while slash < path.len() && path.byte(slash) != 47u8 { slash = slash + 1u64 };
+    if slash == 0u64 || slash >= path.len() { return false }
+    path_valid_impl(path[0..slash], path[slash + 1u64..path.len()])
+}
+
+@inline(never)
+priv fn path_part_token(part: str) -> bool {
+    let n = part.len();
+    if n == 0u64 { return false }
+    let first = part.byte(0u64);
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8;
+    if !first_ok { return false }
+    for i in 1..n {
+        let c = part.byte(i);
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 46u8 || c == 45u8;
+        if !ok { return false }
+    };
+    if part.byte(n - 1u64) == 46u8 { return false }
+    if eq_str(part, "__proto__") || eq_str(part, "constructor") || eq_str(part, "prototype") {
+        return false
+    }
+    true
+}
+
+@inline(never)
+priv fn segments_valid(name: str) -> bool {
+    let start = 0u64;
+    let i = 0u64;
+    while i <= name.len() {
+        if i == name.len() || name.byte(i) == 47u8 {
+            if !path_part_token(name[start..i]) { return false }
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    true
+}
+
+@inline(never)
+priv fn res_xml_valid(name: str) -> bool {
+    if !starts_with_str(name, "res/") { return false }
+    let slashs = 0u64;
+    let first = 0u64;
+    let second = 0u64;
+    for i in 0..name.len() {
+        if name.byte(i) == 47u8 {
+            if slashs == 0u64 { first = i } else if slashs == 1u64 { second = i };
+            slashs = slashs + 1u64;
+        }
+    };
+    if slashs != 2u64 { return false }
+    if first != 3u64 || second <= first + 1u64 { return false }
+    let dir = name[first + 1u64..second];
+    for i in 0..dir.len() {
+        let c = dir.byte(i);
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8;
+        if !ok { return false }
+    };
+    let file = name[second + 1u64..name.len()];
+    if !ends_with_str(file, ".xml") || file.len() <= 4u64 { return false }
+    let stem = file[0..file.len() - 4u64];
+    for i in 0..stem.len() {
+        let c = stem.byte(i);
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 95u8;
+        if !ok { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn path_valid_impl(os: str, name: str) -> bool {
+    if !eq_str(os, "ios") && !eq_str(os, "android") { return false }
+    if utf16_len(name) > 128u64 { return false }
+    if !segments_valid(name) { return false }
+    if eq_str(os, "ios") {
+        return ends_with_str(name, ".swift") || ends_with_str(name, ".m") || ends_with_str(name, ".h")
+    }
+    if eq_str(name, "AndroidManifest.xml") { return true }
+    if ends_with_str(name, ".java") || ends_with_str(name, ".kt") { return true }
+    res_xml_valid(name)
+}
+
+@inline(never)
+priv fn tab_id_string_valid(text: str) -> bool {
+    if text.len() != 16u64 { return false }
+    for i in 0..16u64 {
+        let c = text.byte(i);
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn sha_hex_string_valid(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        if !is_hex_byte(text.byte(i)) { return false }
+    };
+    true
+}
+
+@export("project_path_valid")
+pub fn project_path_valid(path: [u8]) -> bool {
+    project_path_string_valid(as_str(path))
+}
+
+@export("path_valid")
+pub fn path_valid(os: [u8], name: [u8]) -> bool {
+    path_valid_impl(as_str(os), as_str(name))
+}
+
+@export("tab_id_valid")
+pub fn tab_id_valid_bytes(tab: [u8]) -> bool {
+    tab_id_string_valid(as_str(tab))
+}
+
+@export("sha_hex_valid")
+pub fn sha_hex_valid_bytes(value: [u8]) -> bool {
+    sha_hex_string_valid(as_str(value))
+}
+
+@export("source_valid")
+pub fn source_valid(text: [u8]) -> bool {
+    let value = as_str(text);
+    !contains_nul(value) && value.len() <= SOURCE_BYTES
+}
+
+@inline(never)
+priv fn field_error(method: str, field: str, message: str) -> str {
+    if field.len() == 0u64 { "Invalid ${method} parameters: ${message}" }
+    else { "Invalid ${method} ${field}: ${message}" }
+}
+
+@inline(never)
+priv fn type_error(expected: str, value: Json, missing: bool) -> str {
+    if missing { return "Invalid input: expected ${expected}, received undefined" }
+    "Invalid input: expected ${expected}, received ${json_type(value)}"
+}
+
+@inline(never)
+priv fn validate_path_value(value: Json, missing: bool) -> str {
+    if missing { return type_error("string", value, true) }
+    if !is_string_value(value) { return type_error("string", value, false) }
+    if is_bad_str(value) || !project_path_string_valid(str_value(value)) {
+        return "Use a project path returned by files."
+    }
+    ""
+}
+
+@inline(never)
+priv fn validate_source_value(value: Json, missing: bool) -> str {
+    if missing { return type_error("string", value, true) }
+    if !is_string_value(value) { return type_error("string", value, false) }
+    let text = str_value(value);
+    if utf16_len(text) > SOURCE_BYTES {
+        return "Too big: expected string to have <=${SOURCE_BYTES} characters"
+    }
+    if is_bad_str(value) || contains_nul(text) || text.len() > SOURCE_BYTES {
+        return "Use UTF-8 source text up to 256 KiB without NUL characters."
+    }
+    ""
+}
+
+@inline(never)
+priv fn validate_sha_value(value: Json, missing: bool) -> str {
+    if missing { return type_error("string", value, true) }
+    if !is_string_value(value) { return type_error("string", value, false) }
+    if is_bad_str(value) || !sha_hex_string_valid(str_value(value)) {
+        return "Use the SHA-256 hex digest from read."
+    }
+    ""
+}
+
+@inline(never)
+priv fn validate_label_value(value: Json) -> str {
+    if !is_string_value(value) { return type_error("string", value, false) }
+    let text = str_value(value);
+    let chars = utf16_len(text);
+    if chars < 1u64 { return "Too small: expected string to have >=1 characters" }
+    if chars > 1024u64 { return "Too big: expected string to have <=1024 characters" }
+    if is_bad_str(value) || !has_non_whitespace(text) {
+        return "Invalid string: must match pattern /\\S/"
+    }
+    ""
+}
+
+@inline(never)
+priv fn validate_coordinate_value(value: Json) -> str {
+    if !(value is .Num(_)) { return type_error("number", value, false) }
+    let number = num_value(value);
+    if number < 0.0f64 { return "Too small: expected number to be >=0" }
+    ""
+}
+
+@inline(never)
+priv fn validate_type_text_value(value: Json, missing: bool) -> str {
+    if missing { return type_error("string", value, true) }
+    if !is_string_value(value) { return type_error("string", value, false) }
+    let chars = utf16_len(str_value(value));
+    if chars < 1u64 { return "Too small: expected string to have >=1 characters" }
+    if chars > 16384u64 { return "Too big: expected string to have <=16384 characters" }
+    ""
+}
+
+@inline(never)
+priv fn method_key_allowed(method: str, key: str) -> bool {
+    if eq_str(method, "read") { return eq_str(key, "path") }
+    if eq_str(method, "write") {
+        return eq_str(key, "path") || eq_str(key, "text") || eq_str(key, "expected")
+    }
+    if eq_str(method, "run") { return eq_str(key, "platform") }
+    if eq_str(method, "tap") {
+        return eq_str(key, "label") || eq_str(key, "x") || eq_str(key, "y")
+    }
+    if eq_str(method, "type") { return eq_str(key, "text") }
+    false
+}
+
+@inline(never)
+priv fn unknown_params_error(method: str, pairs: Vec<Pair>) -> str {
+    let unknown = Vec.new<str>();
+    for pair in pairs {
+        if !method_key_allowed(method, pair.key) { unknown.push(pair.key.clone()) }
+    };
+    if unknown.len() == 0u64 { return "" }
+    let message = if unknown.len() == 1u64 { "Unrecognized key: " } else { "Unrecognized keys: " };
+    for i in 0..unknown.len() {
+        if i > 0u64 { message.push(", ") };
+        message.push("\"${unknown[i]}\"");
+    };
+    field_error(method, "parameters", message)
+}
+
+struct ParamCheck {
+    error: str,
+    params: Json,
+}
+
+@inline(never)
+priv fn param_error(method: str, field: str, message: str) -> ParamCheck {
+    ParamCheck { error: field_error(method, field, message), params: Json.Null }
+}
+
+@inline(never)
+priv fn ok_params(value: Json) -> ParamCheck {
+    ParamCheck { error: "", params: value.clone() }
+}
+
+@inline(never)
+priv fn empty_object() -> Json {
+    Json.Obj(Vec.new<Pair>())
+}
+
+@inline(never)
+priv fn check_params(method: str, params: Json) -> ParamCheck {
+    if params is .Obj(pairs) { return check_params_object(method, pairs) }
+    param_error(method, "parameters",
+        "Invalid input: expected object, received ${json_type(params)}")
+}
+
+@inline(never)
+priv fn check_params_object(method: str, pairs: Vec<Pair>) -> ParamCheck {
+    if eq_str(method, "tabs") || eq_str(method, "status") || eq_str(method, "files") ||
+        eq_str(method, "inspect") || eq_str(method, "screenshot") ||
+        eq_str(method, "events") || eq_str(method, "restart") {
+        let unknown = unknown_params_error(method, pairs);
+        if unknown.len() > 0u64 { return ParamCheck { error: unknown, params: Json.Null } }
+        return ok_params(empty_object())
+    }
+    if eq_str(method, "read") {
+        let has_path = jhas(pairs, "path");
+        let path_value = jget(pairs, "path");
+        let error = validate_path_value(path_value, !has_path);
+        if error.len() > 0u64 { return param_error(method, "path", error) }
+        let unknown = unknown_params_error(method, pairs);
+        if unknown.len() > 0u64 { return ParamCheck { error: unknown, params: Json.Null } }
+        let out = Vec.new<Pair>();
+        jput(mut out, "path", path_value);
+        return ok_params(Json.Obj(out))
+    }
+    if eq_str(method, "write") {
+        let has_path = jhas(pairs, "path");
+        let has_text = jhas(pairs, "text");
+        let has_expected = jhas(pairs, "expected");
+        let path_value = jget(pairs, "path");
+        let text_value = jget(pairs, "text");
+        let expected_value = jget(pairs, "expected");
+        let path_error = validate_path_value(path_value, !has_path);
+        if path_error.len() > 0u64 { return param_error(method, "path", path_error) }
+        let text_error = validate_source_value(text_value, !has_text);
+        if text_error.len() > 0u64 { return param_error(method, "text", text_error) }
+        let expected_error = validate_sha_value(expected_value, !has_expected);
+        if expected_error.len() > 0u64 { return param_error(method, "expected", expected_error) }
+        let unknown = unknown_params_error(method, pairs);
+        if unknown.len() > 0u64 { return ParamCheck { error: unknown, params: Json.Null } }
+        let out = Vec.new<Pair>();
+        jput(mut out, "path", path_value);
+        jput(mut out, "text", text_value);
+        jput(mut out, "expected", Json.Str(lower_ascii(str_value(expected_value))));
+        return ok_params(Json.Obj(out))
+    }
+    if eq_str(method, "run") {
+        let has_platform = jhas(pairs, "platform");
+        let platform_value = jget(pairs, "platform");
+        let valid = has_platform && is_string_value(platform_value) &&
+            (eq_str(str_value(platform_value), "ios") || eq_str(str_value(platform_value), "android"));
+        if !valid {
+            return param_error(method, "platform",
+                "Invalid option: expected one of \"ios\"|\"android\"")
+        }
+        let unknown = unknown_params_error(method, pairs);
+        if unknown.len() > 0u64 { return ParamCheck { error: unknown, params: Json.Null } }
+        let out = Vec.new<Pair>();
+        jput(mut out, "platform", platform_value);
+        return ok_params(Json.Obj(out))
+    }
+    if eq_str(method, "tap") {
+        let has_label = jhas(pairs, "label");
+        let has_x = jhas(pairs, "x");
+        let has_y = jhas(pairs, "y");
+        let label_value = jget(pairs, "label");
+        let x_value = jget(pairs, "x");
+        let y_value = jget(pairs, "y");
+        if has_label {
+            let error = validate_label_value(label_value);
+            if error.len() > 0u64 { return param_error(method, "label", error) }
+        }
+        if has_x {
+            let error = validate_coordinate_value(x_value);
+            if error.len() > 0u64 { return param_error(method, "x", error) }
+        }
+        if has_y {
+            let error = validate_coordinate_value(y_value);
+            if error.len() > 0u64 { return param_error(method, "y", error) }
+        }
+        let unknown = unknown_params_error(method, pairs);
+        if unknown.len() > 0u64 { return ParamCheck { error: unknown, params: Json.Null } }
+        if has_label {
+            if has_x || has_y {
+                return param_error(method, "parameters", "Supply one label or both x and y.")
+            }
+        } else if !has_x || !has_y {
+            return param_error(method, "parameters", "Supply one label or both x and y.")
+        }
+        let out = Vec.new<Pair>();
+        if has_label {
+            jput(mut out, "label", label_value);
+        } else {
+            jput(mut out, "x", x_value);
+            jput(mut out, "y", y_value);
+        };
+        return ok_params(Json.Obj(out))
+    }
+    if eq_str(method, "type") {
+        let has_text = jhas(pairs, "text");
+        let text_value = jget(pairs, "text");
+        let error = validate_type_text_value(text_value, !has_text);
+        if error.len() > 0u64 { return param_error(method, "text", error) }
+        let unknown = unknown_params_error(method, pairs);
+        if unknown.len() > 0u64 { return ParamCheck { error: unknown, params: Json.Null } }
+        let out = Vec.new<Pair>();
+        jput(mut out, "text", text_value);
+        return ok_params(Json.Obj(out))
+    }
+    ParamCheck { error: "Unknown Studio command.", params: Json.Null }
+}
+
+@inline(never)
+priv fn validate_envelope(pairs: Vec<Pair>) -> Json {
+    for pair in pairs {
+        if !eq_str(pair.key, "method") && !eq_str(pair.key, "params") && !eq_str(pair.key, "tab") {
+            return error_json("Invalid Studio request or tab ID.")
+        }
+    };
+    if !jhas(pairs, "method") || !jhas(pairs, "params") {
+        return error_json("Invalid Studio request or tab ID.")
+    }
+    let method_value = jget(pairs, "method");
+    if is_bad_str(method_value) || !is_string_value(method_value) {
+        return error_json("Invalid Studio request or tab ID.")
+    }
+    let method = str_value(method_value);
+    if utf16_len(method) > 24u64 {
+        return error_json("Invalid Studio request or tab ID.")
+    }
+    let has_tab = jhas(pairs, "tab");
+    let tab = "";
+    if has_tab {
+        let tab_value = jget(pairs, "tab");
+        if is_bad_str(tab_value) || !is_string_value(tab_value) {
+            return error_json("Invalid Studio request or tab ID.")
+        }
+        let tab_text = str_value(tab_value);
+        if !tab_id_string_valid(tab_text) {
+            return error_json("Invalid Studio request or tab ID.")
+        }
+        tab = tab_text;
+    };
+    let command_error_text = if known_name(method) { "" } else { "Unknown Studio command." };
+    if command_error_text.len() > 0u64 { return error_json(command_error_text) }
+    if eq_str(method, "tabs") && has_tab {
+        return error_json("List tabs without a tab selector.")
+    }
+    let check = check_params(method, jget(pairs, "params"));
+    if check.error.len() > 0u64 { return error_json(check.error) }
+    let result = Vec.new<Pair>();
+    jput(mut result, "ok", Json.Bool(true));
+    jput(mut result, "method", Json.Str(method));
+    jput(mut result, "params", check.params);
+    if has_tab { jput(mut result, "tab", Json.Str(tab)) };
+    Json.Obj(result)
+}
+
+@inline(never)
+priv fn request_result(input: [u8]) -> Json {
+    let root = parse_document(input);
+    if root is .Obj(pairs) { return validate_envelope(pairs) }
+    error_json("Invalid Studio request or tab ID.")
+}
+
+@export("parse_request")
+pub fn parse_request(input: [u8], mut out: [u8]) -> u32 {
+    let result = request_result(input);
+    write_str(json_compact(result), mut out)
+}
+
+@export("request_error")
+pub fn request_error(input: [u8], mut out: [u8]) -> u32 {
+    let result = request_result(input);
+    if result is .Obj(pairs) {
+        if jget(pairs, "ok") is .Bool(ok) {
+            if ok { return write_str("", mut out) }
+            return write_str(str_value(jget(pairs, "error")), mut out)
+        }
+    };
+    write_str("Invalid Studio request or tab ID.", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Browser handshake / JSON-RPC message validation
+
+@inline(never)
+priv fn unique_key_count(pairs: Vec<Pair>, key: str) -> u64 {
+    let count = 0u64;
+    for pair in pairs {
+        if pair.key == key { count = count + 1u64 }
+    };
+    count
+}
+
+@inline(never)
+priv fn ready_name_pairs(pairs: Vec<Pair>) -> str {
+    if pairs.len() != 2u64 { return "" }
+    if unique_key_count(pairs, "type") != 1u64 { return "" }
+    if unique_key_count(pairs, "name") != 1u64 { return "" }
+    let type_value = jget(pairs, "type");
+    if is_bad_str(type_value) || !is_string_value(type_value) { return "" }
+    if !eq_str(str_value(type_value), "ready") { return "" }
+    let name_value = jget(pairs, "name");
+    if is_bad_str(name_value) || !is_string_value(name_value) { return "" }
+    let name = str_value(name_value);
+    if utf16_len(name) == 0u64 || utf16_len(name) > 128u64 { return "" }
+    if has_control_char(name) || !has_non_whitespace(name) { return "" }
+    name
+}
+
+@inline(never)
+priv fn ready_name_json(root: Json) -> str {
+    if root is .Obj(pairs) { return ready_name_pairs(pairs) }
+    ""
+}
+
+@export("ready_name")
+pub fn ready_name(message_json: [u8], mut out: [u8]) -> u32 {
+    let root = parse_document(message_json);
+    write_str(ready_name_json(root), mut out)
+}
+
+@export("valid_ready")
+pub fn valid_ready(message_json: [u8]) -> bool {
+    let root = parse_document(message_json);
+    let name = ready_name_json(root);
+    name.len() > 0u64
+}
+
+@inline(never)
+priv fn reply_valid_pairs(pairs: Vec<Pair>) -> bool {
+    if pairs.len() != 2u64 { return false }
+    if unique_key_count(pairs, "id") != 1u64 { return false }
+    let id_value = jget(pairs, "id");
+    if !is_string_value(id_value) { return false }
+    let has_result = jhas(pairs, "result");
+    let has_error = jhas(pairs, "error");
+    if has_result && has_error { return false }
+    if !has_result && !has_error { return false }
+    if has_error { return is_string_value(jget(pairs, "error")) }
+    true
+}
+
+@inline(never)
+priv fn reply_valid_json(root: Json) -> bool {
+    if root is .Obj(pairs) { return reply_valid_pairs(pairs) }
+    false
+}
+
+@export("valid_reply")
+pub fn valid_reply(message_json: [u8]) -> bool {
+    reply_valid_json(parse_document(message_json))
+}
+
+@export("browser_request")
+pub fn browser_request(id: [u8], method: [u8], params_json: [u8], mut out: [u8]) -> u32 {
+    let text = "{\"id\":";
+    let id_buf = std.bytes.Bytes.new();
+    json_strencode(as_str(id), mut id_buf);
+    text.push(id_buf.to_str() ?? "\"\"");
+    text.push(",\"method\":");
+    let method_buf = std.bytes.Bytes.new();
+    json_strencode(as_str(method), mut method_buf);
+    text.push(method_buf.to_str() ?? "\"\"");
+    text.push(",\"params\":");
+    let params_text = as_str(params_json);
+    if params_text.len() == 0u64 { text.push("null") } else { text.push(params_text) };
+    text.push("}");
+    write_str(text, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC and MCP tool response formatting
+
+@export("result_response")
+pub fn result_response(result_json: [u8], mut out: [u8]) -> u32 {
+    let text = "{\"result\":";
+    let raw = as_str(result_json);
+    if raw.len() == 0u64 { text.push("null") } else { text.push(raw) };
+    text.push("}");
+    write_str(text, mut out)
+}
+
+@export("empty_response")
+pub fn empty_response(mut out: [u8]) -> u32 {
+    write_str("{}", mut out)
+}
+
+@inline(never)
+priv fn error_detail_text(message: [u8]) -> str {
+    let input = as_str(message);
+    let out = std.bytes.Bytes.new();
+    let i = 0u64;
+    let units = 0u64;
+    while i < input.len() && units < 4096u64 {
+        let (cp, next) = decode_cp(input, i);
+        let width = if cp > 65535u64 { 2u64 } else { 1u64 };
+        if units + width > 4096u64 { break }
+        let remove = (cp <= 8u64) || (cp >= 11u64 && cp <= 31u64) || (cp >= 127u64 && cp <= 159u64);
+        if !remove { push_codepoint(mut out, cp) };
+        units = units + width;
+        i = next;
+    };
+    let detail = out.to_str() ?? "";
+    if detail.len() == 0u64 { "Studio request failed." } else { detail }
+}
+
+@export("error_detail")
+pub fn error_detail(message: [u8], mut out: [u8]) -> u32 {
+    write_str(error_detail_text(message), mut out)
+}
+
+@export("error_response")
+pub fn error_response(message: [u8], mut out: [u8]) -> u32 {
+    let detail = error_detail_text(message);
+    let escaped = std.bytes.Bytes.new();
+    json_strencode(detail, mut escaped);
+    let text = "{\"error\":${escaped.to_str() ?? "\"\""}}";
+    write_str(text, mut out)
+}
+
+@export("tool_response")
+pub fn tool_response(method: [u8], result_json: [u8], mut out: [u8]) -> u32 {
+    let name = as_str(method);
+    let raw = as_str(result_json);
+    let text = if eq_str(name, "screenshot") {
+        let root = parse_document(result_json);
+        let data = if root is .Obj(pairs) { str_value(jget(pairs, "base64")) } else { "" };
+        let escaped = std.bytes.Bytes.new();
+        json_strencode(data, mut escaped);
+        "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${escaped.to_str() ?? "\"\""}}]}"
+    } else {
+        let escaped = std.bytes.Bytes.new();
+        json_strencode(raw, mut escaped);
+        "{\"content\":[{\"type\":\"text\",\"text\":${escaped.to_str() ?? "\"\""}}]}"
+    };
+    write_str(text, mut out)
+}
+
+@export("tool_error")
+pub fn tool_error(message: [u8], mut out: [u8]) -> u32 {
+    let escaped = std.bytes.Bytes.new();
+    json_strencode(as_str(message), mut escaped);
+    let text = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${escaped.to_str() ?? "\"\""}}]}";
+    write_str(text, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Result validation for read replies
+
+@inline(never)
+priv fn read_result_valid_pairs(pairs: Vec<Pair>, digest: [u8]) -> bool {
+    let text_value = jget(pairs, "text");
+    if is_bad_str(text_value) || !is_string_value(text_value) { return false }
+    let text = str_value(text_value);
+    if contains_nul(text) || text.len() > SOURCE_BYTES { return false }
+    let sha_value = jget(pairs, "sha256");
+    if is_bad_str(sha_value) || !is_string_value(sha_value) { return false }
+    let sha = str_value(sha_value);
+    let expected = as_str(digest);
+    if expected.len() != 64u64 { return false }
+    eq_str(sha, expected)
+}
+
+@inline(never)
+priv fn read_result_valid_json(root: Json, digest: [u8]) -> bool {
+    if root is .Obj(pairs) { return read_result_valid_pairs(pairs, digest) }
+    false
+}
+
+@export("read_result_valid")
+pub fn read_result_valid(result_json: [u8], digest: [u8]) -> bool {
+    read_result_valid_json(parse_document(result_json), digest)
+}

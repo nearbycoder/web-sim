@@ -1,8 +1,10 @@
 // One request per process. A closed SSH channel cancels the build, including
 // the interval between compilation and a requested device installation.
+import makeStudioDeviceXcode from '../../../runtime/wasm/studio-device-xcode.mjs'
 import { maxHeader, maxRequest } from './project.mjs'
 import { runJob } from './xcode.mjs'
 
+const core = makeStudioDeviceXcode({})
 process.umask(0o077)
 const controller = new AbortController()
 const cancel = () => controller.abort()
@@ -19,7 +21,7 @@ function readRequest() {
     process.stdin.on('data', function receive(chunk) {
       size += chunk.length
       const end = chunk.indexOf(10)
-      if (size > maxRequest || (end >= 0 && end !== chunk.length - 1)) {
+      if (!core.valid_runner_request_chunk(size, maxRequest, end, chunk.length)) {
         reject(new Error('Invalid Apple runner request.'))
         return
       }
@@ -46,7 +48,8 @@ try {
 if (!controller.signal.aborted) {
   const { bytes, ...info } = result
   const header = JSON.stringify({ version: 1, action, ...info, size: bytes?.length ?? 0 }) + '\n'
-  if (Buffer.byteLength(header) > maxHeader) throw new Error('Apple runner response is too large.')
+  if (!core.valid_runner_response_header_size(Buffer.byteLength(header), maxHeader))
+    throw new Error('Apple runner response is too large.')
   process.stdout.write(header)
   process.stdout.end(bytes)
 }

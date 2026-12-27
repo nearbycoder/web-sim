@@ -10,7 +10,9 @@ import { $, btn, click, setup, el, icon, button, tool, changeIcon, menu, open, c
   option, detail, dialog, prettySize, input, submit } from './view'
 import { ApiError, contents, request, template, draft, persist, listWorkspaces, paths, osOf, relative, source, label,
   download, type Workspace, type Tools, type Platform, type Build } from './project'
+import makeStudioUiMain from '../../runtime/wasm/studio-ui-main.mjs'
 
+const core=makeStudioUiMain({})
 setup()
 const platforms:Platform[]=['ios','android']
 const model=$<HTMLSelectElement>('model')
@@ -122,22 +124,21 @@ function makeEditor(){
     save:()=>void flush().then(()=>notice('Saved in this browser.')).catch(alertError),
     breakpoint:(line,enabled)=>{
       const file=project.focus
-      if(!/^android\/.+\.(java|kt)$/.test(file)){
+      if(!core.valid_breakpoint_path(file)){
         queueMicrotask(()=>editor.breakpoints([]))
         notice('Source breakpoints require a Java or Kotlin file and an Android device.')
         return
       }
-      const points=new Set(project.breakpoints[file]||[])
-      if(enabled)points.add(line)
-      else points.delete(line)
-      project.breakpoints[file]=[...points].sort((a,b)=>a-b)
+      const points=core.breakpoint_toggle((project.breakpoints[file]||[]).join(','),line,enabled)
+      project.breakpoints[file]=points?points.split(',').map(Number):[]
       saveSoon();panels.breakpointsChanged()
     }
   })
 }
 function page(name:'files'|'code'|'preview'){
   document.body.dataset.page=name
-  for(const item of $('mobile').querySelectorAll('button'))item.classList.toggle('active',item.id.toLowerCase()==='mobile'+name)
+  const buttonId=core.mobile_button_id(name)
+  for(const item of $('mobile').querySelectorAll('button'))item.classList.toggle('active',item.id.toLowerCase()===buttonId)
 }
 function displayFiles(){
   const tree=$('tree'),tabs=$('tabs')
@@ -162,7 +163,8 @@ function displayFiles(){
       file.title=path
       file.ariaLabel=path
       const fileLabel=el('span','file-label',fileName(path))
-      if(relative(path).includes('/'))fileLabel.append(el('small','',relative(path).split('/').slice(0,-1).join('/')))
+      const dirLabel=core.file_dir_label(path)
+      if(dirLabel)fileLabel.append(el('small','',dirLabel))
       file.append(glyph(path),fileLabel)
       file.classList.toggle('active',path===project.focus)
       file.oncontextmenu=e=>{e.preventDefault();lib.fileActions(file,path)}
@@ -179,9 +181,10 @@ function displayFiles(){
     title.oncontextmenu=e=>{e.preventDefault();lib.fileActions(title,path)}
     tab.append(title)
     if(project.open.length>1)tab.append(tool('Close '+fileName(path),'X',()=>{
+      const nextFocus=core.tab_close_focus(project.open.join('\0'),project.focus,path)
       const index=project.open.indexOf(path)
       project.open.splice(index,1)
-      if(project.focus===path)focus(project.open[Math.min(project.open.length-1,index)])
+      if(project.focus===path)focus(nextFocus)
       else {displayFiles();saveSoon()}
     }))
     tabs.append(tab)
@@ -193,16 +196,16 @@ function displayFiles(){
     if(crumb.childElementCount)crumb.append(icon('ChevronRight'))
     crumb.append(el('span','',s))
   }
-  const ext=project.focus.split('.').pop()!
-  $('language').textContent=({kt:'Kotlin',swift:'Swift',java:'Java',xml:'XML',m:'Objective-C',h:'Header'} as Record<string,string>)[ext]||'Text'
+  $('language').textContent=core.language_for_path(project.focus)
 }
 function focus(path:string,runOnSwitch=true){
   const text=source(project,path)
   if(typeof text!=='string')throw new Error('The file is no longer available.')
-  const next=osOf(path),different=target!==next
-  const changed=project.focus!==path
+  const plan=JSON.parse(core.focus_plan(project.open.join('\0'),project.focus,path))
+  const next=plan.target as Platform,different=target!==next
+  const changed=plan.changed as boolean
   project.focus=path
-  if(!project.open.includes(path))project.open.push(path)
+  if(plan.added)project.open.push(path)
   collapsed.delete(next)
   if(different){
     cancel()
@@ -224,7 +227,8 @@ function focus(path:string,runOnSwitch=true){
 function choose(os:Platform,runOnSwitch=true){
   if(!project[os])throw new Error('No '+label(os)+' files in this project.')
   if(target!==os){
-    const path=project.open.find(p=>osOf(p)===os)??paths(project,os)[0]
+    const path=core.choose_path(project.open.join('\0'),paths(project,os).join('\0'),os)
+    if(!path)throw new Error('No '+label(os)+' files in this project.')
     focus(path,runOnSwitch)
   }
 }
@@ -249,7 +253,7 @@ async function openProject(next:Workspace,notes:string[]=[]){
     target=osOf(next.focus)
     preview.setOS(target)
     $('projectName').textContent=project.app.name
-    document.title=project.app.name+' · Web Sim Studio'
+    document.title=core.document_title(project.app.name)
     panels.reset();collapsed.clear()
     makeEditor()
     focus(project.focus,false)
@@ -263,7 +267,7 @@ function recover(){
   open('Keep your edits','A newer version may exist in another tab. Save a separate copy here, or download your current files before reloading.')
   option('Save as a new project','Keep this tab’s source without overwriting another version.','Copy',async()=>{
     const copy=draft(structuredClone(contents(project)),project.trusted)
-    copy.app.name=copy.app.name.slice(0,43)+' copy'
+    copy.app.name=core.copy_app_name(copy.app.name)
     copy.focus=project.focus
     copy.open=project.open.slice()
     copy.breakpoints=structuredClone(project.breakpoints)
@@ -284,8 +288,7 @@ function refresh(){
   }
   model.value=device.id
   $('deviceName').textContent=device.name
-  const dimensions=display.width+' × '+display.height+' '+(target==='ios'?'pt':'dp')
-  $('geometry').textContent=sdk.active()?sdk.resolution():dimensions+'  ·  '+display.px+' × '+display.py+' px'
+  $('geometry').textContent=sdk.active()?sdk.resolution():core.device_dimensions(display.width,display.height,target)
   const visible=running&&preview.build?.platform===target
   $('shell').hidden=!visible
   $('empty').hidden=visible
@@ -293,20 +296,22 @@ function refresh(){
   $('progress').querySelector('span')!.textContent=progress||'Paused'
   $('progress').querySelector('svg')!.style.display=progress?'':'none'
   const launchable=project.trusted
-  $('hint').textContent=progress||(error?'Preview unavailable':launchable?'Ready to run':'Review imported source')
-  $('reason').textContent=progress?'':error||(!launchable?'Run the app when you trust this project.':'Build this target to see your app here.')
+  $('hint').textContent=core.preview_hint(progress,error,launchable)
+  $('reason').textContent=core.preview_reason(progress,error,launchable)
   $('try').hidden=!!pending
-  const state=progress||(error?(visible?'Previous build':'Build failed'):visible?(paused?'Paused':
-    preview.build?.external?'Testing '+preview.build.format.toUpperCase():last?'Running':'Changes pending'):'Ready')
-  $('toolStatus').querySelector('span:last-child')!.textContent=progress||(sdk.active()?(error?'Build failed':last?sdk.state():'Changes pending'):state)
-  $('toolStatus').querySelector('.dot')!.className='dot'+(error?' failed':(visible&&!paused)||sdk.ready()?' live':'')
+  const state=core.preview_state(progress,error,visible,paused,!!preview.build?.external,
+    preview.build?.format??'',!!last)
+  $('toolStatus').querySelector('span:last-child')!.textContent=
+    core.tool_state(progress,sdk.active(),error,!!last,sdk.state(),state)
+  $('toolStatus').querySelector('.dot')!.className=
+    core.tool_dot_class(error,visible,paused,sdk.ready())
   const run=btn('run')
   run.disabled=sdk.active()&&!sdk.ready()&&!pending
   btn('agent').disabled=sdk.active()
   if(run.dataset.busy!==String(!!pending)){
     run.dataset.busy=String(!!pending)
-    run.replaceChildren(icon(pending?'Square':'Play'),pending?'Stop':'Run')
-    run.title=pending?'Cancel build':'Build and run (Ctrl/⌘ Enter)'
+    run.replaceChildren(icon(pending?'Square':'Play'),core.run_button_label(!!pending))
+    run.title=core.run_button_title(!!pending)
   }
   for(const id of ['pause','restart','sound','capture'])btn(id).disabled=!visible
   btn('fold').hidden=!device.inner
@@ -334,9 +339,9 @@ async function build(os:Platform,show=true){
   const job=pending=new AbortController()
   const {signal}=job
   const stamp=generation
-  error='';progress='Building '+label(os)+'…'
+  error='';progress=core.build_progress_label(os)
   refresh()
-  panels.log('Building '+project.app.name+' for '+label(os)+'…','muted')
+  panels.log(core.build_log_label(project.app.name,os),'muted')
   const started=performance.now()
   let launching=false
   try{
@@ -347,22 +352,22 @@ async function build(os:Platform,show=true){
     const warnings=compiled.warnings||[]
     diagnostics(os,warnings.join('\n'))
     for(const note of warnings)panels.log(note,'warn')
-    panels.log('Built '+compiled.filename+' · '+prettySize(compiled.size)+' · '+compiled.elapsed+' ms','ok')
+    panels.log(core.build_done_log(compiled.filename,prettySize(compiled.size),compiled.elapsed),'ok')
     last=compiled
     if(!show)return compiled
     launching=true
-    progress='Opening '+project.app.name+'…'
+    progress=core.opening_label(project.app.name)
     refresh()
     await preview.run(compiled,project.key,signal)
     signal.throwIfAborted()
-    panels.log('Running on '+preview.device.name+' · '+((performance.now()-started)/1000).toFixed(2)+' s','ok')
+    panels.log(core.running_log(preview.device.name,((performance.now()-started)/1000).toFixed(2)),'ok')
     return compiled
   }catch(e){
     if(signal.aborted||generation!==stamp)throw new DOMException('Build cancelled','AbortError')
     const text=e instanceof ApiError?e.diagnostics||e.message:message(e)
     const items=diagnostics(os,text)
-    error=message(e).slice(0,300)
-    panels.log((launching?'Could not open app':'Build failed')+' · '+error,'error')
+    error=core.truncate_error(message(e))
+    panels.log(core.build_failed_log(launching,error),'error')
     if(text!==message(e))panels.log(text,'error')
     if(preview.running)panels.log('The preview is still showing the previous build.','warn')
     panels.show(items.length?'problems':'log')
@@ -394,18 +399,20 @@ function testPackage(){
   open('Test a compiled app','Choose a development IPA or APK for '+w.app.id+'. The file runs locally with separate app data. Only open builds you trust.')
   const file=input('App package')
   file.type='file'
-  file.accept=[w.ios&&'.ipa',w.android&&'.apk'].filter(Boolean).join(',')
+  file.accept=core.package_accept(!!w.ios,!!w.android)
   submit('Open build',async()=>{
     const selected=file.files?.[0]
-    if(!selected||!/\.(ipa|apk)$/i.test(selected.name))throw new Error('Choose an .ipa or .apk file.')
-    const format=/\.ipa$/i.test(selected.name)?'ipa':'apk'
-    const os=format==='ipa'?'ios':'android'
-    if(!w[os])throw new Error('This project has no '+label(os)+' target.')
+    if(!selected)throw new Error('Choose an .ipa or .apk file.')
+    const packageError=core.package_error(selected.name)
+    if(packageError)throw new Error(packageError)
+    const format=core.package_format(selected.name) as 'ipa'|'apk'
+    const os=core.package_platform(selected.name) as Platform
+    if(!w[os])throw new Error(core.missing_target_error(os))
     await flush()
     choose(os,false)
     cancel()
     const job=pending=new AbortController()
-    progress='Opening '+format.toUpperCase()+'…'
+    progress=core.opening_package_label(format)
     error=''
     refresh()
     dialog.addEventListener('close',()=>job.abort(),{once:true})
@@ -461,7 +468,7 @@ function setFull(full:boolean){
   changeIcon('expand',full?'Minimize':'Maximize',full?'Restore editor':'Expand preview')
 }
 function toggleFiles(){
-  if(small.matches)page(document.body.dataset.page==='files'?'code':'files')
+  if(small.matches)page(core.toggle_page(document.body.dataset.page??''))
   else document.body.classList.toggle('noFiles')
 }
 function adjust(id:'resizePreview'|'resizeConsole'){
@@ -569,6 +576,10 @@ function controls(){
   ]))
   adjust('resizeConsole')
   adjust('resizePreview')
+  window.addEventListener('hashchange',()=>{
+    const name=core.route_page(location.hash)
+    if(core.page_valid(name))page(name)
+  })
   window.addEventListener('resize',()=>{
     if(small.matches)setFull(false)
     if($('work').offsetWidth<305)document.body.style.removeProperty('--preview')
@@ -591,12 +602,20 @@ function controls(){
 }
 async function start(){
   if(innerWidth<995&&!small.matches)document.body.classList.add('noFiles')
-  page('code')
+  const route=JSON.parse(core.parse_hash_route(location.hash))
+  const initialPage=core.page_valid(route.page)?route.page:'code'
+  page(initialPage)
   const [info,all]=await Promise.all([request<Tools>('/studio/tools'),listWorkspaces()])
   tools=info
   controls()
-  const selected=localStorage.getItem('studio-project')
-  await openProject(all.find(w=>w.key===selected)??all[0]??draft(await template('daymark')))
+  const selected=route.project||localStorage.getItem('studio-project')
+  const next=all.find(w=>w.key===selected)??all[0]??draft(await template('daymark'))
+  if(route.file&&source(next,route.file)!==undefined){
+    next.focus=route.file
+    if(!next.open.includes(route.file))next.open.push(route.file)
+  }
+  await openProject(next)
+  if(initialPage!=='code')page(initialPage)
 }
 void start().catch(e=>{
   $('hint').textContent='Studio could not open'

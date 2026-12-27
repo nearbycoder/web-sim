@@ -1,0 +1,2388 @@
+// Pure zero-unsafe, zero-host-import Kotlin/Java lexer, delimiter balance
+// checker, source outline extractor and Android XML validator for Studio.
+// All text is scanned as UTF-8 bytes; no host services or FFI are used.
+namespace kotlin_lexer_core;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+const TK_EOF: u64 = 0u64;
+const TK_IDENT: u64 = 1u64;
+const TK_KEYWORD: u64 = 2u64;
+const TK_ANNOTATION: u64 = 3u64;
+const TK_STRING: u64 = 4u64;
+const TK_RAW_STRING: u64 = 5u64;
+const TK_CHAR: u64 = 6u64;
+const TK_NUMBER: u64 = 7u64;
+const TK_OPERATOR: u64 = 8u64;
+const TK_PUNCT: u64 = 9u64;
+const TK_LINE_COMMENT: u64 = 10u64;
+const TK_BLOCK_COMMENT: u64 = 11u64;
+const TK_UNKNOWN: u64 = 12u64;
+
+// ---------------------------------------------------------------------------
+// Basic byte helpers
+
+@inline(never)
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+@inline(never)
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline(never)
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8
+}
+
+@inline(never)
+priv fn is_ident_start(c: u8) -> bool {
+    is_alpha(c) || c == 36u8
+}
+
+@inline(never)
+priv fn is_ident_part(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+@inline(never)
+priv fn is_hex_digit(c: u8) -> bool {
+    is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+@inline(never)
+priv fn is_number_suffix(c: u8) -> bool {
+    c == 108u8 || c == 76u8 || c == 102u8 || c == 70u8 || c == 100u8 || c == 68u8 ||
+    c == 117u8 || c == 85u8
+}
+
+@inline(never)
+priv fn is_punct_byte(c: u8) -> bool {
+    c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 91u8 || c == 93u8 ||
+    c == 44u8 || c == 59u8 || c == 46u8 || c == 58u8 || c == 64u8
+}
+
+@inline(never)
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+@inline(never)
+priv fn advance(c: u8, mut line: u64, mut col: u64) {
+    if c == 10u8 {
+        line = line + 1u64;
+        col = 1u64;
+    } else {
+        col = col + 1u64;
+    }
+}
+
+@inline(never)
+priv fn range_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..(end - start) {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn starts_with_at(data: [u8], pos: u64, target: str) -> bool {
+    if pos > data.len() || data.len() - pos < target.len() { return false }
+    for i in 0..target.len() {
+        if data[pos + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn eq_text(data: [u8], target: str) -> bool {
+    range_eq_str(data, 0u64, data.len(), target)
+}
+
+@inline(never)
+priv fn eq_text_ci(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        let c = data[i];
+        let l = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c };
+        let t = target.byte(i);
+        let tl = if t >= 65u8 && t <= 90u8 { t + 32u8 } else { t };
+        if l != tl { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn language_select(data: [u8]) -> u64 {
+    if eq_text_ci(data, "java") { 1u64 } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer core
+
+@derive(Copy)
+struct Tok {
+    kind: u64,
+    start: u64,
+    end: u64,
+    line: u64,
+    col: u64,
+    end_line: u64,
+    end_col: u64,
+    bad: u8,
+}
+
+@derive(Copy)
+struct Scan {
+    src: [u8],
+    lang: u64,
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+@inline(never)
+priv fn bump(mut s: Scan) -> u8 {
+    let c = s.src[s.pos];
+    advance(c, mut s.line, mut s.col);
+    s.pos = s.pos + 1u64;
+    c
+}
+
+@inline(never)
+priv fn bump_n(mut s: Scan, count: u64) {
+    for _ in 0..count { bump(mut s) }
+}
+
+@inline(never)
+priv fn is_kotlin_keyword(data: [u8], start: u64, end: u64) -> bool {
+    range_eq_str(data, start, end, "as") || range_eq_str(data, start, end, "break") ||
+    range_eq_str(data, start, end, "class") || range_eq_str(data, start, end, "continue") ||
+    range_eq_str(data, start, end, "do") || range_eq_str(data, start, end, "else") ||
+    range_eq_str(data, start, end, "false") || range_eq_str(data, start, end, "for") ||
+    range_eq_str(data, start, end, "fun") || range_eq_str(data, start, end, "if") ||
+    range_eq_str(data, start, end, "in") || range_eq_str(data, start, end, "interface") ||
+    range_eq_str(data, start, end, "is") || range_eq_str(data, start, end, "null") ||
+    range_eq_str(data, start, end, "object") || range_eq_str(data, start, end, "package") ||
+    range_eq_str(data, start, end, "return") || range_eq_str(data, start, end, "super") ||
+    range_eq_str(data, start, end, "this") || range_eq_str(data, start, end, "throw") ||
+    range_eq_str(data, start, end, "true") || range_eq_str(data, start, end, "try") ||
+    range_eq_str(data, start, end, "typealias") || range_eq_str(data, start, end, "typeof") ||
+    range_eq_str(data, start, end, "val") || range_eq_str(data, start, end, "var") ||
+    range_eq_str(data, start, end, "when") || range_eq_str(data, start, end, "while") ||
+    range_eq_str(data, start, end, "public") || range_eq_str(data, start, end, "private") ||
+    range_eq_str(data, start, end, "protected") || range_eq_str(data, start, end, "internal") ||
+    range_eq_str(data, start, end, "abstract") || range_eq_str(data, start, end, "final") ||
+    range_eq_str(data, start, end, "open") || range_eq_str(data, start, end, "override") ||
+    range_eq_str(data, start, end, "data") || range_eq_str(data, start, end, "sealed") ||
+    range_eq_str(data, start, end, "enum") || range_eq_str(data, start, end, "inner") ||
+    range_eq_str(data, start, end, "companion") || range_eq_str(data, start, end, "lateinit") ||
+    range_eq_str(data, start, end, "const") || range_eq_str(data, start, end, "suspend") ||
+    range_eq_str(data, start, end, "inline") || range_eq_str(data, start, end, "noinline") ||
+    range_eq_str(data, start, end, "crossinline") || range_eq_str(data, start, end, "reified") ||
+    range_eq_str(data, start, end, "operator") || range_eq_str(data, start, end, "infix") ||
+    range_eq_str(data, start, end, "tailrec") || range_eq_str(data, start, end, "external") ||
+    range_eq_str(data, start, end, "annotation") || range_eq_str(data, start, end, "expect") ||
+    range_eq_str(data, start, end, "actual") || range_eq_str(data, start, end, "value") ||
+    range_eq_str(data, start, end, "vararg") || range_eq_str(data, start, end, "out") ||
+    range_eq_str(data, start, end, "where") || range_eq_str(data, start, end, "by") ||
+    range_eq_str(data, start, end, "catch") || range_eq_str(data, start, end, "constructor") ||
+    range_eq_str(data, start, end, "delegate") || range_eq_str(data, start, end, "dynamic") ||
+    range_eq_str(data, start, end, "field") || range_eq_str(data, start, end, "file") ||
+    range_eq_str(data, start, end, "finally") || range_eq_str(data, start, end, "get") ||
+    range_eq_str(data, start, end, "import") || range_eq_str(data, start, end, "init") ||
+    range_eq_str(data, start, end, "param") || range_eq_str(data, start, end, "property") ||
+    range_eq_str(data, start, end, "receiver") || range_eq_str(data, start, end, "set") ||
+    range_eq_str(data, start, end, "setparam")
+}
+
+@inline(never)
+priv fn is_java_keyword(data: [u8], start: u64, end: u64) -> bool {
+    range_eq_str(data, start, end, "abstract") || range_eq_str(data, start, end, "assert") ||
+    range_eq_str(data, start, end, "boolean") || range_eq_str(data, start, end, "break") ||
+    range_eq_str(data, start, end, "byte") || range_eq_str(data, start, end, "case") ||
+    range_eq_str(data, start, end, "catch") || range_eq_str(data, start, end, "char") ||
+    range_eq_str(data, start, end, "class") || range_eq_str(data, start, end, "const") ||
+    range_eq_str(data, start, end, "continue") || range_eq_str(data, start, end, "default") ||
+    range_eq_str(data, start, end, "do") || range_eq_str(data, start, end, "double") ||
+    range_eq_str(data, start, end, "else") || range_eq_str(data, start, end, "enum") ||
+    range_eq_str(data, start, end, "extends") || range_eq_str(data, start, end, "final") ||
+    range_eq_str(data, start, end, "finally") || range_eq_str(data, start, end, "float") ||
+    range_eq_str(data, start, end, "for") || range_eq_str(data, start, end, "goto") ||
+    range_eq_str(data, start, end, "if") || range_eq_str(data, start, end, "implements") ||
+    range_eq_str(data, start, end, "import") || range_eq_str(data, start, end, "instanceof") ||
+    range_eq_str(data, start, end, "int") || range_eq_str(data, start, end, "interface") ||
+    range_eq_str(data, start, end, "long") || range_eq_str(data, start, end, "native") ||
+    range_eq_str(data, start, end, "new") || range_eq_str(data, start, end, "package") ||
+    range_eq_str(data, start, end, "private") || range_eq_str(data, start, end, "protected") ||
+    range_eq_str(data, start, end, "public") || range_eq_str(data, start, end, "return") ||
+    range_eq_str(data, start, end, "short") || range_eq_str(data, start, end, "static") ||
+    range_eq_str(data, start, end, "strictfp") || range_eq_str(data, start, end, "super") ||
+    range_eq_str(data, start, end, "switch") || range_eq_str(data, start, end, "synchronized") ||
+    range_eq_str(data, start, end, "this") || range_eq_str(data, start, end, "throw") ||
+    range_eq_str(data, start, end, "throws") || range_eq_str(data, start, end, "transient") ||
+    range_eq_str(data, start, end, "try") || range_eq_str(data, start, end, "void") ||
+    range_eq_str(data, start, end, "volatile") || range_eq_str(data, start, end, "while") ||
+    range_eq_str(data, start, end, "true") || range_eq_str(data, start, end, "false") ||
+    range_eq_str(data, start, end, "null") || range_eq_str(data, start, end, "var") ||
+    range_eq_str(data, start, end, "record") || range_eq_str(data, start, end, "sealed") ||
+    range_eq_str(data, start, end, "permits") || range_eq_str(data, start, end, "yield")
+}
+
+@inline(never)
+priv fn is_keyword(data: [u8], start: u64, end: u64, lang: u64) -> bool {
+    if lang == 1u64 { is_java_keyword(data, start, end) }
+    else { is_kotlin_keyword(data, start, end) }
+}
+
+@inline(never)
+priv fn skip_line_comment(mut s: Scan) {
+    while s.pos < s.src.len() && s.src[s.pos] != 10u8 && s.src[s.pos] != 13u8 {
+        bump(mut s);
+    }
+}
+
+@inline(never)
+priv fn skip_block_comment(mut s: Scan) -> u8 {
+    if s.lang == 0u64 {
+        bump_n(mut s, 2u64);
+        let depth = 1u64;
+        while s.pos < s.src.len() && depth > 0u64 {
+            if s.pos + 1u64 < s.src.len() && s.src[s.pos] == 47u8 && s.src[s.pos + 1u64] == 42u8 {
+                bump_n(mut s, 2u64);
+                depth = depth + 1u64;
+            } else if s.pos + 1u64 < s.src.len() && s.src[s.pos] == 42u8 && s.src[s.pos + 1u64] == 47u8 {
+                bump_n(mut s, 2u64);
+                depth = depth - 1u64;
+            } else {
+                bump(mut s);
+            }
+        };
+        if depth > 0u64 { return 4u8 }
+        return 0u8
+    };
+    while s.pos < s.src.len() {
+        if s.pos + 1u64 < s.src.len() && s.src[s.pos] == 42u8 && s.src[s.pos + 1u64] == 47u8 {
+            bump_n(mut s, 2u64);
+            return 0u8
+        };
+        bump(mut s);
+    };
+    4u8
+}
+
+@inline(never)
+priv fn scan_char_literal(mut s: Scan) -> u8 {
+    bump(mut s);
+    while s.pos < s.src.len() {
+        let c = s.src[s.pos];
+        if c == 39u8 {
+            bump(mut s);
+            return 0u8
+        } else if c == 92u8 {
+            bump(mut s);
+            if s.pos < s.src.len() { bump(mut s) };
+        } else if c == 10u8 || c == 13u8 {
+            return 3u8
+        } else {
+            bump(mut s);
+        }
+    };
+    3u8
+}
+
+@inline(never)
+priv fn scan_template(mut s: Scan) -> u8 {
+    bump_n(mut s, 2u64);
+    let depth = 1u64;
+    while s.pos < s.src.len() {
+        let c = s.src[s.pos];
+        if c == 34u8 {
+            let bad = scan_string(mut s);
+            if bad != 0u8 { return bad }
+        } else if c == 39u8 {
+            let bad = scan_char_literal(mut s);
+            if bad != 0u8 { return bad }
+        } else if c == 47u8 && s.pos + 1u64 < s.src.len() && s.src[s.pos + 1u64] == 47u8 {
+            skip_line_comment(mut s);
+        } else if c == 47u8 && s.pos + 1u64 < s.src.len() && s.src[s.pos + 1u64] == 42u8 {
+            let bad = skip_block_comment(mut s);
+            if bad != 0u8 { return bad }
+        } else if c == 123u8 {
+            bump(mut s);
+            depth = depth + 1u64;
+        } else if c == 125u8 {
+            bump(mut s);
+            depth = depth - 1u64;
+            if depth == 0u64 { return 0u8 }
+        } else {
+            bump(mut s);
+        }
+    };
+    5u8
+}
+
+@inline(never)
+priv fn scan_string(mut s: Scan) -> u8 {
+    let raw = s.pos + 2u64 < s.src.len() && s.src[s.pos + 1u64] == 34u8 &&
+        s.src[s.pos + 2u64] == 34u8;
+    if raw {
+        bump_n(mut s, 3u64);
+        while s.pos < s.src.len() {
+            if s.pos + 2u64 < s.src.len() && s.src[s.pos] == 34u8 &&
+                s.src[s.pos + 1u64] == 34u8 && s.src[s.pos + 2u64] == 34u8 {
+                bump_n(mut s, 3u64);
+                return 0u8
+            };
+            if s.pos + 1u64 < s.src.len() && s.src[s.pos] == 36u8 &&
+                s.src[s.pos + 1u64] == 123u8 {
+                let bad = scan_template(mut s);
+                if bad != 0u8 { return bad }
+            } else {
+                bump(mut s);
+            }
+        };
+        return 2u8
+    };
+    bump(mut s);
+    while s.pos < s.src.len() {
+        let c = s.src[s.pos];
+        if c == 34u8 {
+            bump(mut s);
+            return 0u8
+        } else if c == 92u8 {
+            bump(mut s);
+            if s.pos < s.src.len() { bump(mut s) };
+        } else if c == 10u8 || c == 13u8 {
+            return 1u8
+        } else if c == 36u8 && s.pos + 1u64 < s.src.len() && s.src[s.pos + 1u64] == 123u8 {
+            let bad = scan_template(mut s);
+            if bad != 0u8 { return bad }
+        } else {
+            bump(mut s);
+        }
+    };
+    1u8
+}
+
+@inline(never)
+priv fn scan_number(mut s: Scan) {
+    let n = s.src.len();
+    if s.pos + 1u64 < n && s.src[s.pos] == 48u8 {
+        let n1 = s.src[s.pos + 1u64];
+        if n1 == 120u8 || n1 == 88u8 {
+            bump_n(mut s, 2u64);
+            while s.pos < n && (is_hex_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+            if s.pos < n && s.src[s.pos] == 46u8 && s.pos + 1u64 < n && is_hex_digit(s.src[s.pos + 1u64]) {
+                bump(mut s);
+                while s.pos < n && (is_hex_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+            };
+            if s.pos < n && (s.src[s.pos] == 112u8 || s.src[s.pos] == 80u8) {
+                if s.pos + 1u64 < n && (is_digit(s.src[s.pos + 1u64]) ||
+                    ((s.src[s.pos + 1u64] == 43u8 || s.src[s.pos + 1u64] == 45u8) &&
+                     s.pos + 2u64 < n && is_digit(s.src[s.pos + 2u64]))) {
+                    bump(mut s);
+                    if s.src[s.pos] == 43u8 || s.src[s.pos] == 45u8 { bump(mut s) };
+                    while s.pos < n && (is_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+                }
+            };
+            let hex_suffix = 0u64;
+            while s.pos < n && hex_suffix < 2u64 && is_number_suffix(s.src[s.pos]) {
+                bump(mut s);
+                hex_suffix = hex_suffix + 1u64;
+            };
+            return
+        } else if n1 == 98u8 || n1 == 66u8 || n1 == 111u8 || n1 == 79u8 {
+            bump_n(mut s, 2u64);
+            while s.pos < n && (is_hex_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+            let bin_suffix = 0u64;
+            while s.pos < n && bin_suffix < 2u64 && is_number_suffix(s.src[s.pos]) {
+                bump(mut s);
+                bin_suffix = bin_suffix + 1u64;
+            };
+            return
+        }
+    };
+    while s.pos < n && (is_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+    if s.pos < n && s.src[s.pos] == 46u8 && s.pos + 1u64 < n && is_digit(s.src[s.pos + 1u64]) {
+        bump(mut s);
+        while s.pos < n && (is_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+    };
+    if s.pos < n && (s.src[s.pos] == 101u8 || s.src[s.pos] == 69u8) {
+        if s.pos + 1u64 < n && (is_digit(s.src[s.pos + 1u64]) ||
+            ((s.src[s.pos + 1u64] == 43u8 || s.src[s.pos + 1u64] == 45u8) &&
+             s.pos + 2u64 < n && is_digit(s.src[s.pos + 2u64]))) {
+            bump(mut s);
+            if s.src[s.pos] == 43u8 || s.src[s.pos] == 45u8 { bump(mut s) };
+            while s.pos < n && (is_digit(s.src[s.pos]) || s.src[s.pos] == 95u8) { bump(mut s) };
+        }
+    };
+    let suffixes = 0u64;
+    while s.pos < n && suffixes < 2u64 && is_number_suffix(s.src[s.pos]) {
+        bump(mut s);
+        suffixes = suffixes + 1u64;
+    }
+}
+
+@inline(never)
+priv fn operator_len(src: [u8], pos: u64, _lang: u64) -> u64 {
+    if starts_with_at(src, pos, ">>>=") { return 4u64 }
+    if starts_with_at(src, pos, "===") || starts_with_at(src, pos, "!==") ||
+        starts_with_at(src, pos, "..<") || starts_with_at(src, pos, ">>>") ||
+        starts_with_at(src, pos, "<<=") || starts_with_at(src, pos, ">>=") ||
+        starts_with_at(src, pos, "...") { return 3u64 }
+    if starts_with_at(src, pos, "==") || starts_with_at(src, pos, "!=") ||
+        starts_with_at(src, pos, "<=") || starts_with_at(src, pos, ">=") ||
+        starts_with_at(src, pos, "&&") || starts_with_at(src, pos, "||") ||
+        starts_with_at(src, pos, "++") || starts_with_at(src, pos, "--") ||
+        starts_with_at(src, pos, "+=") || starts_with_at(src, pos, "-=") ||
+        starts_with_at(src, pos, "*=") || starts_with_at(src, pos, "/=") ||
+        starts_with_at(src, pos, "%=") || starts_with_at(src, pos, "&=") ||
+        starts_with_at(src, pos, "|=") || starts_with_at(src, pos, "^=") ||
+        starts_with_at(src, pos, "<<") || starts_with_at(src, pos, ">>") ||
+        starts_with_at(src, pos, "->") || starts_with_at(src, pos, "::") ||
+        starts_with_at(src, pos, "?.") || starts_with_at(src, pos, "?:") ||
+        starts_with_at(src, pos, "!!") || starts_with_at(src, pos, "..") { return 2u64 }
+    if pos < src.len() {
+        let c = src[pos];
+        if c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8 ||
+            c == 61u8 || c == 60u8 || c == 62u8 || c == 33u8 || c == 38u8 ||
+            c == 124u8 || c == 94u8 || c == 126u8 || c == 63u8 || c == 35u8 {
+            return 1u64
+        }
+    };
+    0u64
+}
+
+@inline(never)
+priv fn peek_word(data: [u8], pos: u64, word: str) -> bool {
+    if !starts_with_at(data, pos, word) { return false }
+    let after = pos + word.len();
+    if after >= data.len() { return true }
+    !is_ident_part(data[after])
+}
+
+@inline(never)
+priv fn next_token(mut s: Scan) -> Tok {
+    while s.pos < s.src.len() && is_space(s.src[s.pos]) { bump(mut s) };
+    let start = s.pos;
+    let line = s.line;
+    let col = s.col;
+    if start >= s.src.len() {
+        return Tok {
+            kind: TK_EOF, start: start, end: start, line: line, col: col,
+            end_line: line, end_col: col, bad: 0u8,
+        }
+    };
+    let c = s.src[s.pos];
+    let kind = TK_UNKNOWN;
+    let bad = 0u8;
+    if c == 47u8 && s.pos + 1u64 < s.src.len() && s.src[s.pos + 1u64] == 47u8 {
+        skip_line_comment(mut s);
+        kind = TK_LINE_COMMENT;
+    } else if c == 47u8 && s.pos + 1u64 < s.src.len() && s.src[s.pos + 1u64] == 42u8 {
+        bad = skip_block_comment(mut s);
+        kind = TK_BLOCK_COMMENT;
+    } else if c == 34u8 {
+        let raw = s.pos + 2u64 < s.src.len() && s.src[s.pos + 1u64] == 34u8 &&
+            s.src[s.pos + 2u64] == 34u8;
+        bad = scan_string(mut s);
+        kind = if raw { TK_RAW_STRING } else { TK_STRING };
+    } else if c == 39u8 {
+        bad = scan_char_literal(mut s);
+        kind = TK_CHAR;
+    } else if c == 96u8 && s.lang == 0u64 {
+        bump(mut s);
+        while s.pos < s.src.len() && s.src[s.pos] != 96u8 && s.src[s.pos] != 10u8 && s.src[s.pos] != 13u8 {
+            bump(mut s);
+        };
+        if s.pos < s.src.len() && s.src[s.pos] == 96u8 {
+            bump(mut s);
+        } else {
+            bad = 6u8;
+        };
+        kind = TK_IDENT;
+    } else if c == 64u8 && s.pos + 1u64 < s.src.len() &&
+        is_ident_start(s.src[s.pos + 1u64]) &&
+        !(s.lang == 1u64 && peek_word(s.src, s.pos + 1u64, "interface")) {
+        bump(mut s);
+        while s.pos < s.src.len() && is_ident_part(s.src[s.pos]) { bump(mut s) };
+        if s.lang == 0u64 && s.pos + 2u64 < s.src.len() && s.src[s.pos] == 58u8 &&
+            is_ident_start(s.src[s.pos + 1u64]) {
+            bump(mut s);
+            while s.pos < s.src.len() && is_ident_part(s.src[s.pos]) { bump(mut s) };
+        };
+        while s.pos + 1u64 < s.src.len() && s.src[s.pos] == 46u8 && is_ident_start(s.src[s.pos + 1u64]) {
+            bump(mut s);
+            while s.pos < s.src.len() && is_ident_part(s.src[s.pos]) { bump(mut s) };
+        };
+        kind = TK_ANNOTATION;
+    } else if is_ident_start(c) {
+        while s.pos < s.src.len() && is_ident_part(s.src[s.pos]) { bump(mut s) };
+        kind = if is_keyword(s.src, start, s.pos, s.lang) { TK_KEYWORD } else { TK_IDENT };
+    } else if is_digit(c) ||
+        (c == 46u8 && s.pos + 1u64 < s.src.len() && is_digit(s.src[s.pos + 1u64])) {
+        scan_number(mut s);
+        kind = TK_NUMBER;
+    } else {
+        let op_len = operator_len(s.src, s.pos, s.lang);
+        if op_len > 0u64 {
+            bump_n(mut s, op_len);
+            kind = TK_OPERATOR;
+        } else if is_punct_byte(c) {
+            bump(mut s);
+            kind = TK_PUNCT;
+        } else {
+            bump(mut s);
+            kind = TK_UNKNOWN;
+        }
+    };
+    Tok {
+        kind: kind,
+        start: start,
+        end: s.pos,
+        line: line,
+        col: col,
+        end_line: s.line,
+        end_col: s.col,
+        bad: bad,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON output helpers
+
+@inline(never)
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        sz_add_byte(mut out, 48u8);
+        return;
+    };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn push_json_range(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64) {
+    if end <= start || start >= src.len() { return }
+    let stop = if end > src.len() { src.len() } else { end };
+    for i in start..stop {
+        let c = src[i];
+        if c == 34u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 34u8);
+        } else if c == 92u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 92u8);
+        } else if c == 10u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 110u8);
+        } else if c == 13u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 114u8);
+        } else if c == 9u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 116u8);
+        } else if c == 8u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 98u8);
+        } else if c == 12u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 102u8);
+        } else if c < 32u8 {
+            sz_add_byte(mut out, 92u8);
+            sz_add_byte(mut out, 117u8);
+            sz_add_byte(mut out, 48u8);
+            sz_add_byte(mut out, 48u8);
+            sz_add_byte(mut out, hex_digit_lower((c >> 4u8) & 15u8));
+            sz_add_byte(mut out, hex_digit_lower(c & 15u8));
+        } else {
+            sz_add_byte(mut out, c);
+        }
+    }
+}
+
+@inline(never)
+priv fn write_builder_to_out(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    let view = b.view_of();
+    let n = if view.len() < out.len() { view.len() } else { out.len() };
+    for i in 0..n { out[i] = view[i] };
+    n.to_u32()
+}
+
+@inline(never)
+priv fn token_kind_name(kind: u64) -> str {
+    if kind == TK_IDENT { "identifier" }
+    else if kind == TK_KEYWORD { "keyword" }
+    else if kind == TK_ANNOTATION { "annotation" }
+    else if kind == TK_STRING { "string" }
+    else if kind == TK_RAW_STRING { "raw_string" }
+    else if kind == TK_CHAR { "char" }
+    else if kind == TK_NUMBER { "number" }
+    else if kind == TK_OPERATOR { "operator" }
+    else if kind == TK_PUNCT { "punctuation" }
+    else if kind == TK_LINE_COMMENT { "line_comment" }
+    else if kind == TK_BLOCK_COMMENT { "block_comment" }
+    else if kind == TK_UNKNOWN { "unknown" }
+    else { "eof" }
+}
+
+@inline(never)
+priv fn push_tok_json(mut out: std.bytes.Bytes, src: [u8], tok: Tok) {
+    sz_add_str(mut out, "{\"kind\":\"");
+    sz_add_str(mut out, token_kind_name(tok.kind));
+    sz_add_str(mut out, "\",\"text\":\"");
+    push_json_range(mut out, src, tok.start, tok.end);
+    sz_add_str(mut out, "\",\"line\":");
+    push_u64_dec(mut out, tok.line);
+    sz_add_str(mut out, ",\"col\":");
+    push_u64_dec(mut out, tok.col);
+    sz_add_str(mut out, ",\"endLine\":");
+    push_u64_dec(mut out, tok.end_line);
+    sz_add_str(mut out, ",\"endCol\":");
+    push_u64_dec(mut out, tok.end_col);
+    sz_add_str(mut out, ",\"start\":");
+    push_u64_dec(mut out, tok.start);
+    sz_add_str(mut out, ",\"end\":");
+    push_u64_dec(mut out, tok.end);
+    sz_add_byte(mut out, 125u8);
+}
+
+@derive(Copy)
+struct LexStatus {
+    count: u64,
+    bad: bool,
+    code: u64,
+    line: u64,
+    col: u64,
+}
+
+@inline(never)
+priv fn lex_collect(input: [u8], lang: u64, emit: u64, mut out: std.bytes.Bytes) -> LexStatus {
+    let s = Scan { src: input, lang: lang, pos: 0u64, line: 1u64, col: 1u64 };
+    let count = 0u64;
+    let bad = false;
+    let code = 0u64;
+    let line = 0u64;
+    let col = 0u64;
+    let first = true;
+    if emit != 0u64 { sz_add_byte(mut out, 91u8) };
+    let done = false;
+    while !done {
+        let tok = next_token(mut s);
+        if tok.kind == TK_EOF {
+            done = true;
+        } else {
+            count = count + 1u64;
+            if emit != 0u64 {
+                if !first { sz_add_byte(mut out, 44u8) };
+                first = false;
+                push_tok_json(mut out, input, tok);
+            };
+            if tok.bad != 0u8 && !bad {
+                bad = true;
+                code = tok.bad.to_u64();
+                line = tok.line;
+                col = tok.col;
+            }
+        }
+    };
+    if emit != 0u64 { sz_add_byte(mut out, 93u8) };
+    LexStatus { count: count, bad: bad, code: code, line: line, col: col }
+}
+
+@inline(never)
+priv fn lex_error_message(code: u64) -> str {
+    if code == 1u64 { "unterminated string" }
+    else if code == 2u64 { "unterminated raw string" }
+    else if code == 3u64 { "unterminated char literal" }
+    else if code == 4u64 { "unterminated block comment" }
+    else if code == 5u64 { "unterminated string template" }
+    else if code == 6u64 { "unterminated identifier" }
+    else { "lexical error" }
+}
+
+@export("lex_kotlin")
+pub fn lex_kotlin(input: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    let status = lex_collect(input, 0u64, 1u64, mut b);
+    let _ = status;
+    write_builder_to_out(b, mut out)
+}
+
+@export("lex_java")
+pub fn lex_java(input: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    let status = lex_collect(input, 1u64, 1u64, mut b);
+    let _ = status;
+    write_builder_to_out(b, mut out)
+}
+
+@export("lex")
+pub fn lex(input: [u8], language: [u8], mut out: [u8]) -> u32 {
+    let lang = language_select(language);
+    let b = std.bytes.Bytes.new();
+    let status = lex_collect(input, lang, 1u64, mut b);
+    let _ = status;
+    write_builder_to_out(b, mut out)
+}
+
+@export("token_count")
+pub fn token_count(input: [u8], language: [u8]) -> u64 {
+    let lang = language_select(language);
+    let b = std.bytes.Bytes.new();
+    let status = lex_collect(input, lang, 0u64, mut b);
+    status.count
+}
+
+@export("tokenize")
+pub fn tokenize(input: [u8], mut out: [u8]) -> u32 {
+    lex_kotlin(input, mut out)
+}
+
+@export("lex_error")
+pub fn lex_error(input: [u8], language: [u8], mut out: [u8]) -> u32 {
+    let lang = language_select(language);
+    let b = std.bytes.Bytes.new();
+    let status = lex_collect(input, lang, 0u64, mut b);
+    let json = std.bytes.Bytes.new();
+    if !status.bad {
+        sz_add_str(mut json, "{\"ok\":true}");
+    } else {
+        sz_add_str(mut json, "{\"ok\":false,\"line\":");
+        push_u64_dec(mut json, status.line);
+        sz_add_str(mut json, ",\"col\":");
+        push_u64_dec(mut json, status.col);
+        sz_add_str(mut json, ",\"code\":");
+        push_u64_dec(mut json, status.code);
+        sz_add_str(mut json, ",\"message\":\"");
+        sz_add_str(mut json, lex_error_message(status.code));
+        sz_add_str(mut json, "\"}");
+    };
+    write_builder_to_out(json, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Balanced delimiter checker
+
+@derive(Copy)
+struct BalanceIssue {
+    ok: bool,
+    reason: u64,
+    line: u64,
+    col: u64,
+    open_line: u64,
+    open_col: u64,
+    expected: u8,
+    found: u8,
+}
+
+@inline(never)
+priv fn balance_ok() -> BalanceIssue {
+    BalanceIssue {
+        ok: true, reason: 0u64, line: 0u64, col: 0u64,
+        open_line: 0u64, open_col: 0u64, expected: 0u8, found: 0u8,
+    }
+}
+
+@inline(never)
+priv fn balance_make(reason: u64, line: u64, col: u64, open_line: u64, open_col: u64,
+                expected: u8, found: u8) -> BalanceIssue {
+    BalanceIssue {
+        ok: false, reason: reason, line: line, col: col,
+        open_line: open_line, open_col: open_col, expected: expected, found: found,
+    }
+}
+
+@inline(never)
+priv fn matching_close(c: u8) -> u8 {
+    if c == 40u8 { 41u8 }
+    else if c == 123u8 { 125u8 }
+    else if c == 91u8 { 93u8 }
+    else { 0u8 }
+}
+
+@inline(never)
+priv fn is_open_delim(c: u8) -> bool {
+    c == 40u8 || c == 123u8 || c == 91u8
+}
+
+@inline(never)
+priv fn is_close_delim(c: u8) -> bool {
+    c == 41u8 || c == 125u8 || c == 93u8
+}
+
+@inline(never)
+priv fn balance_scan(input: [u8], lang: u64) -> BalanceIssue {
+    let expected_stack = [0u8; 256];
+    let line_stack = [0u64; 256];
+    let col_stack = [0u64; 256];
+    let depth = 0u64;
+    let s = Scan { src: input, lang: lang, pos: 0u64, line: 1u64, col: 1u64 };
+    let done = false;
+    while !done {
+        let tok = next_token(mut s);
+        if tok.kind == TK_EOF {
+            done = true;
+        } else if tok.bad != 0u8 {
+            let reason = if tok.bad == 4u8 { 5u64 }
+                else if tok.bad == 3u8 { 6u64 }
+                else if tok.bad == 5u8 { 7u64 }
+                else { 4u64 };
+            return balance_make(reason, tok.line, tok.col, 0u64, 0u64, 0u8, 0u8)
+        } else if tok.kind == TK_PUNCT && tok.end == tok.start + 1u64 {
+            let c = input[tok.start];
+            if is_open_delim(c) {
+                if depth >= 256u64 {
+                    return balance_make(8u64, tok.line, tok.col, 0u64, 0u64, 0u8, 0u8)
+                };
+                expected_stack[depth] = matching_close(c);
+                line_stack[depth] = tok.line;
+                col_stack[depth] = tok.col;
+                depth = depth + 1u64;
+            } else if is_close_delim(c) {
+                if depth == 0u64 {
+                    return balance_make(1u64, tok.line, tok.col, 0u64, 0u64, 0u8, c)
+                };
+                let want = expected_stack[depth - 1u64];
+                if want != c {
+                    return balance_make(2u64, tok.line, tok.col,
+                        line_stack[depth - 1u64], col_stack[depth - 1u64], want, c)
+                };
+                depth = depth - 1u64;
+            }
+        }
+    };
+    if depth > 0u64 {
+        return balance_make(3u64, line_stack[depth - 1u64], col_stack[depth - 1u64],
+            line_stack[depth - 1u64], col_stack[depth - 1u64], expected_stack[depth - 1u64], 0u8)
+    };
+    balance_ok()
+}
+
+@inline(never)
+priv fn balance_reason_name(reason: u64) -> str {
+    if reason == 1u64 { "unexpected_close" }
+    else if reason == 2u64 { "mismatch" }
+    else if reason == 3u64 { "unclosed" }
+    else if reason == 4u64 { "unterminated_string" }
+    else if reason == 5u64 { "unterminated_comment" }
+    else if reason == 6u64 { "unterminated_char" }
+    else if reason == 7u64 { "unterminated_template" }
+    else if reason == 8u64 { "depth_exceeded" }
+    else { "ok" }
+}
+
+@inline(never)
+priv fn push_delim_char(mut out: std.bytes.Bytes, c: u8) {
+    if c == 0u8 { sz_add_str(mut out, "EOF") }
+    else if c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 91u8 || c == 93u8 {
+        sz_add_byte(mut out, c);
+    } else {
+        sz_add_str(mut out, "?");
+    }
+}
+
+@inline(never)
+priv fn push_balance_json(issue: BalanceIssue, mut out: std.bytes.Bytes) {
+    sz_add_str(mut out, "{\"ok\":");
+    if issue.ok {
+        sz_add_str(mut out, "true}");
+    } else {
+        sz_add_str(mut out, "false,\"reason\":\"");
+        sz_add_str(mut out, balance_reason_name(issue.reason));
+        sz_add_str(mut out, "\",\"line\":");
+        push_u64_dec(mut out, issue.line);
+        sz_add_str(mut out, ",\"col\":");
+        push_u64_dec(mut out, issue.col);
+        sz_add_str(mut out, ",\"expected\":\"");
+        if issue.reason < 4u64 && issue.expected != 0u8 {
+            push_delim_char(mut out, issue.expected);
+        };
+        sz_add_str(mut out, "\",\"found\":\"");
+        if issue.reason < 4u64 {
+            if issue.found == 0u8 { sz_add_str(mut out, "EOF") }
+            else { push_delim_char(mut out, issue.found) };
+        };
+        sz_add_str(mut out, "\"");
+        if issue.reason == 2u64 && issue.open_line > 0u64 {
+            sz_add_str(mut out, ",\"openLine\":");
+            push_u64_dec(mut out, issue.open_line);
+            sz_add_str(mut out, ",\"openCol\":");
+            push_u64_dec(mut out, issue.open_col);
+        };
+        sz_add_byte(mut out, 125u8);
+    }
+}
+
+@export("balance_check")
+pub fn balance_check(input: [u8], mut out: [u8]) -> u32 {
+    let issue = balance_scan(input, 0u64);
+    let b = std.bytes.Bytes.new();
+    push_balance_json(issue, mut b);
+    write_builder_to_out(b, mut out)
+}
+
+@export("balance_check_lang")
+pub fn balance_check_lang(input: [u8], language: [u8], mut out: [u8]) -> u32 {
+    let issue = balance_scan(input, language_select(language));
+    let b = std.bytes.Bytes.new();
+    push_balance_json(issue, mut b);
+    write_builder_to_out(b, mut out)
+}
+
+@export("balanced")
+pub fn balanced(input: [u8]) -> bool {
+    balance_scan(input, 0u64).ok
+}
+
+@export("check_balanced")
+pub fn check_balanced(input: [u8], mut out: [u8]) -> u32 {
+    balance_check(input, mut out)
+}
+
+@export("is_balanced")
+pub fn is_balanced(input: [u8]) -> bool {
+    balanced(input)
+}
+
+@export("balance_line")
+pub fn balance_line(input: [u8]) -> u64 {
+    let issue = balance_scan(input, 0u64);
+    if issue.ok { 0u64 } else { issue.line }
+}
+
+@export("balance_col")
+pub fn balance_col(input: [u8]) -> u64 {
+    let issue = balance_scan(input, 0u64);
+    if issue.ok { 0u64 } else { issue.col }
+}
+
+// ---------------------------------------------------------------------------
+// Outline extraction
+
+@inline(never)
+priv fn collect_tokens(input: [u8], lang: u64) -> Vec<Tok> {
+    let toks = Vec.new<Tok>();
+    let s = Scan { src: input, lang: lang, pos: 0u64, line: 1u64, col: 1u64 };
+    let done = false;
+    while !done {
+        let tok = next_token(mut s);
+        if tok.kind == TK_EOF {
+            done = true;
+        } else {
+            toks.push(tok);
+        }
+    };
+    toks
+}
+
+@inline(never)
+priv fn tok_is(src: [u8], tok: Tok, text: str) -> bool {
+    range_eq_str(src, tok.start, tok.end, text)
+}
+
+@inline(never)
+priv fn skip_comments(toks: Vec<Tok>, at: u64) -> u64 {
+    let i = at;
+    while i < toks.len() {
+        let k = toks[i].kind;
+        if k == TK_LINE_COMMENT || k == TK_BLOCK_COMMENT {
+            i = i + 1u64;
+        } else {
+            return i
+        }
+    };
+    i
+}
+
+@inline(never)
+priv fn prev_code_index(toks: Vec<Tok>, at: u64) -> u64 {
+    let i = at;
+    while i > 0u64 {
+        i = i - 1u64;
+        let k = toks[i].kind;
+        if k != TK_LINE_COMMENT && k != TK_BLOCK_COMMENT { return i }
+    };
+    18446744073709551615u64
+}
+
+// Angle and paren skipping over a token vector.
+@inline(never)
+priv fn skip_angles(src: [u8], toks: Vec<Tok>, at: u64) -> u64 {
+    let depth = 0u64;
+    let i = at;
+    while i < toks.len() {
+        let t = toks[i];
+        if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT {
+            i = i + 1u64;
+            continue
+        };
+        if tok_is(src, t, "<") {
+            depth = depth + 1u64;
+        } else if tok_is(src, t, ">") {
+            if depth > 0u64 { depth = depth - 1u64 };
+            if depth == 0u64 { return i + 1u64 }
+        } else if tok_is(src, t, ">>") {
+            if depth <= 2u64 {
+                if depth > 0u64 { return i + 1u64 }
+            } else {
+                depth = depth - 2u64;
+            }
+        } else if tok_is(src, t, ">>>") {
+            if depth <= 3u64 {
+                if depth > 0u64 { return i + 1u64 }
+            } else {
+                depth = depth - 3u64;
+            }
+        };
+        i = i + 1u64;
+    };
+    i
+}
+
+@inline(never)
+priv fn skip_parens(src: [u8], toks: Vec<Tok>, at: u64) -> u64 {
+    let depth = 0u64;
+    let i = at;
+    while i < toks.len() {
+        let t = toks[i];
+        if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT {
+            i = i + 1u64;
+            continue
+        };
+        if tok_is(src, t, "(") {
+            depth = depth + 1u64;
+        } else if tok_is(src, t, ")") {
+            if depth > 0u64 { depth = depth - 1u64 };
+            if depth == 0u64 { return i + 1u64 }
+        };
+        i = i + 1u64;
+    };
+    i
+}
+
+@inline(never)
+priv fn is_kotlin_modifier(src: [u8], tok: Tok) -> bool {
+    if tok.kind != TK_KEYWORD { return false }
+    tok_is(src, tok, "public") || tok_is(src, tok, "private") ||
+    tok_is(src, tok, "protected") || tok_is(src, tok, "internal") ||
+    tok_is(src, tok, "abstract") || tok_is(src, tok, "final") ||
+    tok_is(src, tok, "open") || tok_is(src, tok, "override") ||
+    tok_is(src, tok, "data") || tok_is(src, tok, "sealed") ||
+    tok_is(src, tok, "enum") || tok_is(src, tok, "inner") ||
+    tok_is(src, tok, "companion") || tok_is(src, tok, "lateinit") ||
+    tok_is(src, tok, "const") || tok_is(src, tok, "suspend") ||
+    tok_is(src, tok, "inline") || tok_is(src, tok, "noinline") ||
+    tok_is(src, tok, "crossinline") || tok_is(src, tok, "reified") ||
+    tok_is(src, tok, "operator") || tok_is(src, tok, "infix") ||
+    tok_is(src, tok, "tailrec") || tok_is(src, tok, "external") ||
+    tok_is(src, tok, "annotation") || tok_is(src, tok, "expect") ||
+    tok_is(src, tok, "actual") || tok_is(src, tok, "value") ||
+    tok_is(src, tok, "vararg") || tok_is(src, tok, "out") ||
+    tok_is(src, tok, "constructor")
+}
+
+@inline(never)
+priv fn is_java_modifier(src: [u8], tok: Tok) -> bool {
+    if tok.kind != TK_KEYWORD { return false }
+    tok_is(src, tok, "public") || tok_is(src, tok, "private") ||
+    tok_is(src, tok, "protected") || tok_is(src, tok, "static") ||
+    tok_is(src, tok, "final") || tok_is(src, tok, "abstract") ||
+    tok_is(src, tok, "synchronized") || tok_is(src, tok, "native") ||
+    tok_is(src, tok, "transient") || tok_is(src, tok, "volatile") ||
+    tok_is(src, tok, "strictfp") || tok_is(src, tok, "default") ||
+    tok_is(src, tok, "sealed")
+}
+
+@inline(never)
+priv fn is_modifier(src: [u8], tok: Tok, lang: u64) -> bool {
+    if lang == 1u64 { is_java_modifier(src, tok) }
+    else { is_kotlin_modifier(src, tok) }
+}
+
+@inline(never)
+priv fn is_header_modifier(src: [u8], tok: Tok) -> bool {
+    if tok.kind != TK_KEYWORD { return false }
+    tok_is(src, tok, "public") || tok_is(src, tok, "private") ||
+    tok_is(src, tok, "protected") || tok_is(src, tok, "internal") ||
+    tok_is(src, tok, "open") || tok_is(src, tok, "final") ||
+    tok_is(src, tok, "abstract") || tok_is(src, tok, "sealed") ||
+    tok_is(src, tok, "data") || tok_is(src, tok, "inner") ||
+    tok_is(src, tok, "enum") || tok_is(src, tok, "annotation") ||
+    tok_is(src, tok, "value") || tok_is(src, tok, "expect") ||
+    tok_is(src, tok, "actual") || tok_is(src, tok, "companion") ||
+    tok_is(src, tok, "constructor")
+}
+
+@inline(never)
+priv fn is_decl_start_keyword(src: [u8], tok: Tok) -> bool {
+    if tok.kind != TK_KEYWORD { return false }
+    tok_is(src, tok, "fun") || tok_is(src, tok, "class") ||
+    tok_is(src, tok, "interface") || tok_is(src, tok, "object") ||
+    tok_is(src, tok, "val") || tok_is(src, tok, "var") ||
+    tok_is(src, tok, "typealias") || tok_is(src, tok, "package") ||
+    tok_is(src, tok, "import")
+}
+
+@inline(never)
+priv fn annotation_name_start(src: [u8], tok: Tok) -> u64 {
+    let start = tok.start + 1u64;
+    let i = start;
+    while i < tok.end {
+        if src[i] == 58u8 {
+            return i + 1u64
+        };
+        if src[i] == 46u8 { return start };
+        i = i + 1u64;
+    };
+    start
+}
+
+@inline(never)
+priv fn simple_name_start(src: [u8], start: u64, end: u64) -> u64 {
+    let at = start;
+    let i = start;
+    while i < end {
+        if src[i] == 46u8 || src[i] == 58u8 { at = i + 1u64 };
+        i = i + 1u64;
+    };
+    at
+}
+
+@inline(never)
+priv fn range_ends_with(data: [u8], start: u64, end: u64, suffix: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start < suffix.len() { return false }
+    range_eq_str(data, end - suffix.len(), end, suffix)
+}
+
+@inline(never)
+priv fn type_is_activity(src: [u8], start: u64, end: u64) -> bool {
+    let simple = simple_name_start(src, start, end);
+    range_ends_with(src, simple, end, "Activity")
+}
+
+@inline(never)
+priv fn annots_are_composable(src: [u8], annots: Vec<Tok>) -> bool {
+    for i in 0..annots.len() {
+        let tok = annots[i];
+        let start = annotation_name_start(src, tok);
+        let simple = simple_name_start(src, start, tok.end);
+        if range_eq_str(src, simple, tok.end, "Composable") { return true }
+    };
+    false
+}
+
+@inline(never)
+priv fn push_annots_json(mut out: std.bytes.Bytes, src: [u8], annots: Vec<Tok>) {
+    sz_add_byte(mut out, 91u8);
+    let first = true;
+    for i in 0..annots.len() {
+        if !first { sz_add_byte(mut out, 44u8) };
+        first = false;
+        let tok = annots[i];
+        let start = annotation_name_start(src, tok);
+        sz_add_byte(mut out, 34u8);
+        push_json_range(mut out, src, start, tok.end);
+        sz_add_byte(mut out, 34u8);
+    };
+    sz_add_byte(mut out, 93u8);
+}
+
+@inline(never)
+priv fn push_symbol(mut out: std.bytes.Bytes, src: [u8], kind: str,
+               name_start: u64, name_end: u64, line: u64, col: u64,
+               extra_start: u64, extra_end: u64, flags: u64,
+               annots: Vec<Tok>) {
+    sz_add_str(mut out, "{\"kind\":\"");
+    sz_add_str(mut out, kind);
+    sz_add_str(mut out, "\",\"name\":\"");
+    if name_start == name_end {
+        sz_add_str(mut out, "Companion");
+    } else {
+        push_json_range(mut out, src, name_start, name_end);
+    };
+    sz_add_str(mut out, "\",\"line\":");
+    push_u64_dec(mut out, line);
+    sz_add_str(mut out, ",\"col\":");
+    push_u64_dec(mut out, col);
+    if (flags & 1u64) != 0u64 {
+        if (flags & 8u64) != 0u64 { sz_add_str(mut out, ",\"receiver\":\"") }
+        else { sz_add_str(mut out, ",\"super\":\"") };
+        push_json_range(mut out, src, extra_start, extra_end);
+        sz_add_byte(mut out, 34u8);
+    };
+    sz_add_str(mut out, ",\"activity\":");
+    if (flags & 2u64) != 0u64 { sz_add_str(mut out, "true") } else { sz_add_str(mut out, "false") };
+    sz_add_str(mut out, ",\"composable\":");
+    if (flags & 4u64) != 0u64 { sz_add_str(mut out, "true") } else { sz_add_str(mut out, "false") };
+    sz_add_str(mut out, ",\"annotations\":");
+    push_annots_json(mut out, src, annots);
+    sz_add_byte(mut out, 125u8);
+}
+
+@derive(Copy)
+struct FunHead {
+    ok: bool,
+    name_start: u64,
+    name_end: u64,
+    recv_start: u64,
+    recv_end: u64,
+}
+
+@inline(never)
+priv fn bad_fun_head() -> FunHead {
+    FunHead { ok: false, name_start: 0u64, name_end: 0u64, recv_start: 0u64, recv_end: 0u64 }
+}
+
+@inline(never)
+priv fn parse_fun_head(src: [u8], toks: Vec<Tok>, fun_i: u64) -> FunHead {
+    let j = skip_comments(toks, fun_i + 1u64);
+    if j >= toks.len() { return bad_fun_head() };
+    let mut_start = j;
+    if tok_is(src, toks[j], "<") {
+        mut_start = skip_angles(src, toks, j);
+        mut_start = skip_comments(toks, mut_start);
+    };
+    let found = false;
+    let scan = mut_start;
+    while scan < toks.len() {
+        let t = toks[scan];
+        if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT {
+            scan = scan + 1u64;
+            continue
+        };
+        if tok_is(src, t, "(") {
+            found = true;
+            break
+        };
+        if tok_is(src, t, "{") || tok_is(src, t, ";") || tok_is(src, t, "=") ||
+            is_decl_start_keyword(src, t) {
+            break
+        };
+        scan = scan + 1u64;
+    };
+    if !found { return bad_fun_head() };
+    let name_i = prev_code_index(toks, scan);
+    if name_i == 18446744073709551615u64 { return bad_fun_head() };
+    let name_tok = toks[name_i];
+    if name_tok.kind != TK_IDENT && name_tok.kind != TK_KEYWORD {
+        return bad_fun_head()
+    };
+    let recv_start = 0u64;
+    let recv_end = 0u64;
+    let before = prev_code_index(toks, name_i);
+    if before != 18446744073709551615u64 && tok_is(src, toks[before], ".") {
+        let first_i = prev_code_index(toks, before);
+        if first_i != 18446744073709551615u64 && first_i >= mut_start {
+            recv_start = toks[mut_start].start;
+            recv_end = toks[first_i].end;
+        }
+    };
+    FunHead {
+        ok: true,
+        name_start: name_tok.start,
+        name_end: name_tok.end,
+        recv_start: recv_start,
+        recv_end: recv_end,
+    }
+}
+
+@derive(Copy)
+struct ClassHead {
+    has_name: bool,
+    name_start: u64,
+    name_end: u64,
+    has_super: bool,
+    super_start: u64,
+    super_end: u64,
+    activity: bool,
+}
+
+@inline(never)
+priv fn empty_class_head() -> ClassHead {
+    ClassHead {
+        has_name: false, name_start: 0u64, name_end: 0u64,
+        has_super: false, super_start: 0u64, super_end: 0u64, activity: false,
+    }
+}
+
+@inline(never)
+priv fn parse_qualified_type(src: [u8], toks: Vec<Tok>, at: u64) -> (u64, u64, u64) {
+    // Returns (start, end, next index). start == end when no type found.
+    let j = skip_comments(toks, at);
+    let skipped = true;
+    while j < toks.len() && skipped {
+        if toks[j].kind == TK_ANNOTATION {
+            j = skip_comments(toks, j + 1u64);
+            if j < toks.len() && tok_is(src, toks[j], "(") {
+                j = skip_parens(src, toks, j);
+            };
+            j = skip_comments(toks, j);
+        } else {
+            break
+        }
+    };
+    if j >= toks.len() { return (0u64, 0u64, j) };
+    let tok = toks[j];
+    if tok.kind != TK_IDENT && tok.kind != TK_KEYWORD { return (0u64, 0u64, j) };
+    let start = tok.start;
+    let end = tok.end;
+    j = j + 1u64;
+    let scanning = true;
+    while scanning {
+        let dot_i = skip_comments(toks, j);
+        if dot_i < toks.len() && tok_is(src, toks[dot_i], ".") {
+            let next_i = skip_comments(toks, dot_i + 1u64);
+            if next_i < toks.len() &&
+                (toks[next_i].kind == TK_IDENT || toks[next_i].kind == TK_KEYWORD) {
+                end = toks[next_i].end;
+                j = next_i + 1u64;
+            } else {
+                scanning = false;
+            }
+        } else {
+            j = dot_i;
+            scanning = false;
+        }
+    };
+    j = skip_comments(toks, j);
+    if j < toks.len() && tok_is(src, toks[j], "<") {
+        j = skip_angles(src, toks, j);
+        j = skip_comments(toks, j);
+    };
+    if j < toks.len() && tok_is(src, toks[j], "?") {
+        j = skip_comments(toks, j + 1u64);
+    };
+    (start, end, j)
+}
+
+@inline(never)
+priv fn parse_class_head(src: [u8], toks: Vec<Tok>, decl_i: u64, lang: u64) -> ClassHead {
+    let head = empty_class_head();
+    let j = skip_comments(toks, decl_i + 1u64);
+    if j >= toks.len() { return head };
+    let name_tok = toks[j];
+    if name_tok.kind == TK_IDENT || name_tok.kind == TK_KEYWORD {
+        if !is_decl_start_keyword(src, name_tok) && !is_header_modifier(src, name_tok) {
+            head.has_name = true;
+            head.name_start = name_tok.start;
+            head.name_end = name_tok.end;
+            j = j + 1u64;
+        }
+    };
+    let scan = skip_comments(toks, j);
+    if scan >= toks.len() { return head };
+    let k = scan;
+    if tok_is(src, toks[k], "<") { k = skip_angles(src, toks, k) };
+    k = skip_comments(toks, k);
+    if lang == 1u64 {
+        // Java: find extends before the body or a new declaration.
+        let done = false;
+        while k < toks.len() && !done {
+            let t = toks[k];
+            if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT {
+                k = k + 1u64;
+                continue
+            };
+            if tok_is(src, t, "(") {
+                k = skip_parens(src, toks, k);
+                continue
+            };
+            if tok_is(src, t, "<") {
+                k = skip_angles(src, toks, k);
+                continue
+            };
+            if tok_is(src, t, "{") || tok_is(src, t, ";") { done = true }
+            else if t.kind == TK_KEYWORD && tok_is(src, t, "extends") {
+                let (s0, e0, next) = parse_qualified_type(src, toks, k + 1u64);
+                if s0 != e0 {
+                    head.has_super = true;
+                    head.super_start = s0;
+                    head.super_end = e0;
+                    head.activity = type_is_activity(src, s0, e0);
+                };
+                k = next;
+                done = true;
+            } else if is_decl_start_keyword(src, t) && !tok_is(src, t, "class") {
+                done = true;
+            } else {
+                k = k + 1u64;
+            }
+        };
+        return head
+    };
+    // Kotlin: skip primary constructor and find top-level ':' before body.
+    let colon = false;
+    let done = false;
+    while k < toks.len() && !done {
+        let t = toks[k];
+        if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT {
+            k = k + 1u64;
+            continue
+        };
+        if tok_is(src, t, "(") {
+            k = skip_parens(src, toks, k);
+            continue
+        };
+        if tok_is(src, t, "<") {
+            k = skip_angles(src, toks, k);
+            continue
+        };
+        if tok_is(src, t, "{") || tok_is(src, t, "=") || tok_is(src, t, ";") {
+            done = true;
+        } else if tok_is(src, t, ":") {
+            colon = true;
+            k = k + 1u64;
+            done = true;
+        } else if t.kind == TK_KEYWORD && !is_header_modifier(src, t) {
+            done = true;
+        } else {
+            k = k + 1u64;
+        }
+    };
+    if !colon { return head };
+    let scanning = true;
+    let first_super = true;
+    while k < toks.len() && scanning {
+        k = skip_comments(toks, k);
+        if k >= toks.len() { break };
+        let t = toks[k];
+        if tok_is(src, t, "{") || tok_is(src, t, "=") || tok_is(src, t, ";") ||
+            t.kind == TK_KEYWORD && (tok_is(src, t, "where") || tok_is(src, t, "by") ||
+                is_decl_start_keyword(src, t)) {
+            break
+        };
+        if tok_is(src, t, ",") {
+            k = k + 1u64;
+            continue
+        };
+        let (s0, e0, next) = parse_qualified_type(src, toks, k);
+        if s0 == e0 { break };
+        if first_super {
+            first_super = false;
+            head.has_super = true;
+            head.super_start = s0;
+            head.super_end = e0;
+        };
+        if type_is_activity(src, s0, e0) { head.activity = true };
+        k = skip_comments(toks, next);
+        if k < toks.len() && tok_is(src, toks[k], "(") {
+            k = skip_parens(src, toks, k);
+            k = skip_comments(toks, k);
+        };
+        if k < toks.len() && tok_is(src, toks[k], ",") {
+            k = k + 1u64;
+        } else if k < toks.len() && (tok_is(src, toks[k], "where") ||
+            tok_is(src, toks[k], "by") || tok_is(src, toks[k], "{") ||
+            tok_is(src, toks[k], "=") || tok_is(src, toks[k], ";")) {
+            break
+        } else {
+            break
+        }
+    };
+    head
+}
+
+@inline(never)
+priv fn outline_emit(input: [u8], lang: u64, mut out: std.bytes.Bytes) {
+    let toks = collect_tokens(input, lang);
+    let pkg = std.bytes.Bytes.new();
+    let imports = std.bytes.Bytes.new();
+    let symbols = std.bytes.Bytes.new();
+    let annots = Vec.new<Tok>();
+    let import_count = 0u64;
+    let symbol_count = 0u64;
+    let pending_companion = false;
+    let i = 0u64;
+    while i < toks.len() {
+        let tok = toks[i];
+        if tok.kind == TK_LINE_COMMENT || tok.kind == TK_BLOCK_COMMENT {
+            i = i + 1u64;
+            continue
+        };
+        if tok.kind == TK_KEYWORD && tok_is(input, tok, "package") {
+            let j = skip_comments(toks, i + 1u64);
+            let first = j;
+            let first_line = if j < toks.len() { toks[j].line } else { 0u64 };
+            let last_end = 0u64;
+            let got = false;
+            while j < toks.len() {
+                let t = toks[j];
+                if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT { break };
+                if tok_is(input, t, ";") { break };
+                if got && t.line > first_line { break };
+                let ok = t.kind == TK_IDENT || t.kind == TK_KEYWORD ||
+                    (t.kind == TK_PUNCT && tok_is(input, t, ".")) ||
+                    (t.kind == TK_OPERATOR && tok_is(input, t, "*"));
+                if !ok { break };
+                last_end = t.end;
+                got = true;
+                j = j + 1u64;
+            };
+            if got {
+                pkg.clear();
+                push_json_range(mut pkg, input, toks[first].start, last_end);
+            };
+            i = j;
+            continue
+        };
+        if tok.kind == TK_KEYWORD && tok_is(input, tok, "import") {
+            let j = skip_comments(toks, i + 1u64);
+            let first = j;
+            let first_line = if j < toks.len() { toks[j].line } else { 0u64 };
+            let last_end = 0u64;
+            let got = false;
+            while j < toks.len() {
+                let t = toks[j];
+                if t.kind == TK_LINE_COMMENT || t.kind == TK_BLOCK_COMMENT { break };
+                if tok_is(input, t, ";") { break };
+                if got && t.line > first_line { break };
+                let ok = t.kind == TK_IDENT || t.kind == TK_KEYWORD ||
+                    (t.kind == TK_PUNCT && tok_is(input, t, ".")) ||
+                    (t.kind == TK_OPERATOR && tok_is(input, t, "*"));
+                if !ok { break };
+                last_end = t.end;
+                got = true;
+                j = j + 1u64;
+            };
+            if got {
+                if import_count > 0u64 { sz_add_byte(mut imports, 44u8) };
+                sz_add_byte(mut imports, 34u8);
+                push_json_range(mut imports, input, toks[first].start, last_end);
+                sz_add_byte(mut imports, 34u8);
+                import_count = import_count + 1u64;
+            };
+            i = j;
+            continue
+        };
+        if tok.kind == TK_ANNOTATION {
+            annots.push(tok);
+            let j = skip_comments(toks, i + 1u64);
+            if j < toks.len() && tok_is(input, toks[j], "(") {
+                j = skip_parens(input, toks, j);
+            };
+            i = j;
+            continue
+        };
+        if tok.kind == TK_PUNCT && tok_is(input, tok, "@") {
+            i = i + 1u64;
+            continue
+        };
+        if tok.kind == TK_KEYWORD && tok_is(input, tok, "fun") {
+            let next = skip_comments(toks, i + 1u64);
+            if next < toks.len() && tok_is(input, toks[next], "interface") {
+                i = i + 1u64;
+                continue
+            };
+            let head = parse_fun_head(input, toks, i);
+            if head.ok {
+                if symbol_count > 0u64 { sz_add_byte(mut symbols, 44u8) };
+                let composed = annots_are_composable(input, annots);
+                let final_flags = if head.recv_end > head.recv_start {
+                    if composed { 13u64 } else { 9u64 }
+                } else if composed { 4u64 } else { 0u64 };
+                push_symbol(mut symbols, input, "fun", head.name_start, head.name_end,
+                    tok.line, tok.col, head.recv_start, head.recv_end, final_flags, annots);
+                symbol_count = symbol_count + 1u64;
+            };
+            annots.clear();
+            pending_companion = false;
+            i = i + 1u64;
+            continue
+        };
+        if tok.kind == TK_KEYWORD && (tok_is(input, tok, "class") ||
+            tok_is(input, tok, "interface") || tok_is(input, tok, "object")) {
+            let prev = prev_code_index(toks, i);
+            let prev_is_dot = prev != 18446744073709551615u64 &&
+                (tok_is(input, toks[prev], ".") || tok_is(input, toks[prev], "::"));
+            if prev_is_dot {
+                annots.clear();
+                pending_companion = false;
+                i = i + 1u64;
+                continue
+            };
+            let head = parse_class_head(input, toks, i, lang);
+            let is_object = tok_is(input, tok, "object");
+            if head.has_name || (is_object && pending_companion) {
+                let kind = if is_object { "object" }
+                    else if tok_is(input, tok, "interface") { "interface" }
+                    else { "class" };
+                if symbol_count > 0u64 { sz_add_byte(mut symbols, 44u8) };
+                push_symbol_marker(mut symbols, input, kind, head, tok.line, tok.col, annots);
+                symbol_count = symbol_count + 1u64;
+            };
+            annots.clear();
+            pending_companion = false;
+            i = i + 1u64;
+            continue
+        };
+        if is_modifier(input, tok, lang) {
+            if tok.kind == TK_KEYWORD && tok_is(input, tok, "companion") {
+                pending_companion = true;
+            };
+            i = i + 1u64;
+            continue
+        };
+        annots.clear();
+        pending_companion = false;
+        i = i + 1u64;
+    };
+    let json = std.bytes.Bytes.new();
+    sz_add_str(mut json, "{\"package\":\"");
+    sz_add_bytes(mut json, pkg.view_of());
+    sz_add_str(mut json, "\",\"imports\":[");
+    sz_add_bytes(mut json, imports.view_of());
+    sz_add_str(mut json, "],\"symbols\":[");
+    sz_add_bytes(mut json, symbols.view_of());
+    sz_add_str(mut json, "]}");
+    sz_add_bytes(mut out, json.view_of());
+}
+
+@inline(never)
+priv fn push_symbol_marker(mut out: std.bytes.Bytes, src: [u8], kind: str, head: ClassHead,
+                      line: u64, col: u64, annots: Vec<Tok>) {
+    let flags = 0u64;
+    if head.has_super { flags = flags | 1u64 };
+    if head.activity { flags = flags | 2u64 };
+    if annots_are_composable(src, annots) { flags = flags | 4u64 };
+    push_symbol(mut out, src, kind, head.name_start, head.name_end, line, col,
+        head.super_start, head.super_end, flags, annots);
+}
+
+@inline(never)
+priv fn outline_for(input: [u8], lang: u64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    outline_emit(input, lang, mut b);
+    write_builder_to_out(b, mut out)
+}
+
+@export("outline")
+pub fn outline(input: [u8], mut out: [u8]) -> u32 {
+    outline_for(input, 0u64, mut out)
+}
+
+@export("outline_lang")
+pub fn outline_lang(input: [u8], language: [u8], mut out: [u8]) -> u32 {
+    outline_for(input, language_select(language), mut out)
+}
+
+@export("outline_java")
+pub fn outline_java(input: [u8], mut out: [u8]) -> u32 {
+    outline_for(input, 1u64, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Android XML validator and @+id/ extractor
+
+@derive(Copy)
+struct XScan {
+    src: [u8],
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+@inline(never)
+priv fn xbump(mut s: XScan) -> u8 {
+    let c = s.src[s.pos];
+    advance(c, mut s.line, mut s.col);
+    s.pos = s.pos + 1u64;
+    c
+}
+
+@inline(never)
+priv fn xbump_n(mut s: XScan, count: u64) {
+    for _ in 0..count { xbump(mut s) }
+}
+
+@inline(never)
+priv fn xml_name_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 58u8 || c >= 128u8
+}
+
+@inline(never)
+priv fn xml_name_part(c: u8) -> bool {
+    xml_name_start(c) || is_digit(c) || c == 45u8 || c == 46u8
+}
+
+@inline(never)
+priv fn xml_name_len(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() || !xml_name_start(src[pos]) { return 0u64 }
+    let n = 1u64;
+    while pos + n < src.len() && xml_name_part(src[pos + n]) { n = n + 1u64 };
+    n
+}
+
+@inline(never)
+priv fn xml_skip_ws(mut s: XScan) -> bool {
+    let any = false;
+    while s.pos < s.src.len() && is_space(s.src[s.pos]) {
+        let c = xbump(mut s);
+        let _ = c;
+        any = true;
+    };
+    any
+}
+
+@inline(never)
+priv fn xml_entity_len(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() || src[pos] != 38u8 { return 0u64 }
+    let i = pos + 1u64;
+    let limit = if pos + 40u64 < src.len() { pos + 40u64 } else { src.len() };
+    let end = limit;
+    let found = false;
+    while i < limit {
+        if src[i] == 59u8 {
+            end = i;
+            found = true;
+            break
+        };
+        if src[i] == 60u8 || src[i] == 38u8 || is_space(src[i]) { return 0u64 };
+        i = i + 1u64;
+    };
+    if !found || end <= pos + 1u64 { return 0u64 }
+    let body = pos + 1u64;
+    if src[body] == 35u8 {
+        if end == body + 1u64 { return 0u64 }
+        let p = body + 1u64;
+        if src[p] == 120u8 || src[p] == 88u8 {
+            if p + 1u64 >= end { return 0u64 };
+            for k in (p + 1u64)..end {
+                if !is_hex_digit(src[k]) { return 0u64 }
+            };
+            return end + 1u64 - pos
+        };
+        for k in p..end {
+            if !is_digit(src[k]) { return 0u64 }
+        };
+        return end + 1u64 - pos
+    };
+    for k in body..end {
+        if !xml_name_part(src[k]) { return 0u64 }
+    };
+    let predefined = range_eq_str(src, body, end, "amp") ||
+        range_eq_str(src, body, end, "lt") || range_eq_str(src, body, end, "gt") ||
+        range_eq_str(src, body, end, "quot") || range_eq_str(src, body, end, "apos");
+    if !predefined { return 0u64 };
+    end + 1u64 - pos
+}
+
+@inline(never)
+priv fn xml_skip_comment(mut s: XScan) -> bool {
+    xbump_n(mut s, 4u64);
+    while s.pos < s.src.len() {
+        if s.pos + 2u64 < s.src.len() && s.src[s.pos] == 45u8 &&
+            s.src[s.pos + 1u64] == 45u8 && s.src[s.pos + 2u64] == 62u8 {
+            xbump_n(mut s, 3u64);
+            return true
+        };
+        xbump(mut s);
+    };
+    false
+}
+
+@inline(never)
+priv fn xml_skip_cdata(mut s: XScan) -> bool {
+    xbump_n(mut s, 9u64);
+    while s.pos < s.src.len() {
+        if s.pos + 2u64 < s.src.len() && s.src[s.pos] == 93u8 &&
+            s.src[s.pos + 1u64] == 93u8 && s.src[s.pos + 2u64] == 62u8 {
+            xbump_n(mut s, 3u64);
+            return true
+        };
+        xbump(mut s);
+    };
+    false
+}
+
+@inline(never)
+priv fn xml_skip_pi(mut s: XScan) -> bool {
+    xbump_n(mut s, 2u64);
+    while s.pos < s.src.len() {
+        if s.pos + 1u64 < s.src.len() && s.src[s.pos] == 63u8 && s.src[s.pos + 1u64] == 62u8 {
+            xbump_n(mut s, 2u64);
+            return true
+        };
+        xbump(mut s);
+    };
+    false
+}
+
+@inline(never)
+priv fn xml_skip_doctype(mut s: XScan) -> bool {
+    xbump_n(mut s, 2u64);
+    let quote = 0u8;
+    let bracket = 0u64;
+    while s.pos < s.src.len() {
+        let c = s.src[s.pos];
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 };
+            xbump(mut s);
+        } else if c == 34u8 || c == 39u8 {
+            quote = c;
+            xbump(mut s);
+        } else if c == 91u8 {
+            bracket = bracket + 1u64;
+            xbump(mut s);
+        } else if c == 93u8 {
+            if bracket > 0u64 { bracket = bracket - 1u64 };
+            xbump(mut s);
+        } else if c == 62u8 && bracket == 0u64 {
+            xbump(mut s);
+            return true
+        } else {
+            xbump(mut s);
+        }
+    };
+    false
+}
+
+struct XmlIssue {
+    ok: bool,
+    reason: u64,
+    line: u64,
+    col: u64,
+    open_line: u64,
+    open_col: u64,
+    exp_start: u64,
+    exp_end: u64,
+    found_start: u64,
+    found_end: u64,
+    exp_lit: u64,
+    found_lit: u64,
+    root_start: u64,
+    root_end: u64,
+    elements: u64,
+}
+
+const XL_EOF: u64 = 1u64;
+const XL_GT: u64 = 2u64;
+const XL_EQ: u64 = 3u64;
+const XL_QUOTE: u64 = 4u64;
+const XL_NAME: u64 = 5u64;
+const XL_ATTR: u64 = 6u64;
+const XL_TAG_NAME: u64 = 7u64;
+const XL_ROOT: u64 = 8u64;
+const XL_CHAR: u64 = 100u64;
+
+@inline(never)
+priv fn xml_ok(root_start: u64, root_end: u64, elements: u64) -> XmlIssue {
+    XmlIssue {
+        ok: true, reason: 0u64, line: 0u64, col: 0u64,
+        open_line: 0u64, open_col: 0u64,
+        exp_start: 0u64, exp_end: 0u64, found_start: 0u64, found_end: 0u64,
+        exp_lit: 0u64, found_lit: 0u64,
+        root_start: root_start, root_end: root_end, elements: elements,
+    }
+}
+
+@inline(never)
+priv fn xml_error(reason: u64, line: u64, col: u64) -> XmlIssue {
+    XmlIssue {
+        ok: false, reason: reason, line: line, col: col,
+        open_line: 0u64, open_col: 0u64,
+        exp_start: 0u64, exp_end: 0u64, found_start: 0u64, found_end: 0u64,
+        exp_lit: 0u64, found_lit: 0u64,
+        root_start: 0u64, root_end: 0u64, elements: 0u64,
+    }
+}
+
+@inline(never)
+priv fn xml_err_at_char(reason: u64, s: XScan, exp_lit: u64) -> XmlIssue {
+    let e = xml_error(reason, s.line, s.col);
+    e.exp_lit = exp_lit;
+    if s.pos < s.src.len() {
+        e.found_lit = XL_CHAR + s.src[s.pos].to_u64();
+    } else {
+        e.found_lit = XL_EOF;
+    };
+    e
+}
+
+@inline(never)
+priv fn xml_err_names(reason: u64, line: u64, col: u64, open_line: u64, open_col: u64,
+                 exp_start: u64, exp_end: u64, found_start: u64, found_end: u64) -> XmlIssue {
+    let e = xml_error(reason, line, col);
+    e.open_line = open_line;
+    e.open_col = open_col;
+    e.exp_start = exp_start;
+    e.exp_end = exp_end;
+    e.found_start = found_start;
+    e.found_end = found_end;
+    e
+}
+
+@inline(never)
+priv fn xml_scan_names(input: [u8]) -> XmlIssue {
+    let open_starts = [0u64; 256];
+    let open_ends = [0u64; 256];
+    let open_lines = [0u64; 256];
+    let open_cols = [0u64; 256];
+    let depth = 0u64;
+    let root_seen = false;
+    let root_done = false;
+    let root_start = 0u64;
+    let root_end = 0u64;
+    let elements = 0u64;
+    let s = XScan { src: input, pos: 0u64, line: 1u64, col: 1u64 };
+    let done = false;
+    while !done {
+        if s.pos >= s.src.len() {
+            done = true;
+            continue
+        };
+        let c = s.src[s.pos];
+        if c != 60u8 {
+            if c == 38u8 {
+                let elen = xml_entity_len(s.src, s.pos);
+                if elen == 0u64 {
+                    return xml_err_at_char(16u64, s, 0u64)
+                };
+                xbump_n(mut s, elen);
+            } else if depth == 0u64 && !is_space(c) {
+                return xml_err_at_char(17u64, s, 0u64)
+            } else {
+                xbump(mut s);
+            };
+            continue
+        };
+        let tag_line = s.line;
+        let tag_col = s.col;
+        if starts_with_at(s.src, s.pos, "<!--") {
+            if !xml_skip_comment(mut s) {
+                let e = xml_error(12u64, tag_line, tag_col);
+                e.exp_lit = XL_CHAR + 45u64;
+                e.found_lit = XL_EOF;
+                return e
+            };
+            continue
+        };
+        if starts_with_at(s.src, s.pos, "<![CDATA[") {
+            if depth == 0u64 {
+                let e = xml_error(17u64, tag_line, tag_col);
+                e.found_lit = XL_CHAR + 60u64;
+                return e
+            };
+            if !xml_skip_cdata(mut s) {
+                let e = xml_error(13u64, tag_line, tag_col);
+                e.exp_lit = XL_CHAR + 93u64;
+                e.found_lit = XL_EOF;
+                return e
+            };
+            continue
+        };
+        if starts_with_at(s.src, s.pos, "<?") {
+            if !xml_skip_pi(mut s) {
+                let e = xml_error(14u64, tag_line, tag_col);
+                e.exp_lit = XL_CHAR + 63u64;
+                e.found_lit = XL_EOF;
+                return e
+            };
+            continue
+        };
+        if starts_with_at(s.src, s.pos, "<!") {
+            if !xml_skip_doctype(mut s) {
+                let e = xml_error(15u64, tag_line, tag_col);
+                e.exp_lit = XL_GT;
+                e.found_lit = XL_EOF;
+                return e
+            };
+            continue
+        };
+        if starts_with_at(s.src, s.pos, "</") {
+            xbump_n(mut s, 2u64);
+            let nstart = s.pos;
+            let nlen = xml_name_len(s.src, s.pos);
+            if nlen == 0u64 {
+                return xml_err_at_char(5u64, s, XL_NAME)
+            };
+            let nend = nstart + nlen;
+            xbump_n(mut s, nlen);
+            xml_skip_ws(mut s);
+            if s.pos >= s.src.len() || s.src[s.pos] != 62u8 {
+                return xml_err_at_char(5u64, s, XL_GT)
+            };
+            xbump(mut s);
+            if depth == 0u64 {
+                return xml_err_names(2u64, tag_line, tag_col, 0u64, 0u64, 0u64, 0u64, nstart, nend)
+            };
+            let top = depth - 1u64;
+            let ostart = open_starts[top];
+            let oend = open_ends[top];
+            if !range_eq_range(s.src, ostart, oend, nstart, nend) {
+                return xml_err_names(1u64, tag_line, tag_col,
+                    open_lines[top], open_cols[top], ostart, oend, nstart, nend)
+            };
+            depth = top;
+            if depth == 0u64 { root_done = true };
+            continue
+        };
+        // Opening tag.
+        if depth == 0u64 && root_done {
+            return xml_err_at_char(18u64, s, 0u64)
+        };
+        xbump(mut s);
+        let nstart = s.pos;
+        let nlen = xml_name_len(s.src, s.pos);
+        if nlen == 0u64 {
+            return xml_err_at_char(4u64, s, XL_TAG_NAME)
+        };
+        let nend = nstart + nlen;
+        xbump_n(mut s, nlen);
+        if depth == 0u64 && !root_seen {
+            root_seen = true;
+            root_start = nstart;
+            root_end = nend;
+        };
+        elements = elements + 1u64;
+        let self_closing = false;
+        let tag_done = false;
+        let attr_starts = [0u64; 64];
+        let attr_ends = [0u64; 64];
+        let attr_count = 0u64;
+        while !tag_done {
+            xml_skip_ws(mut s);
+            if s.pos >= s.src.len() {
+                let e = xml_err_at_char(11u64, s, XL_GT);
+                e.found_lit = XL_EOF;
+                return e
+            };
+            let ch = s.src[s.pos];
+            if ch == 62u8 {
+                xbump(mut s);
+                self_closing = false;
+                tag_done = true;
+            } else if ch == 47u8 {
+                xbump(mut s);
+                if s.pos >= s.src.len() || s.src[s.pos] != 62u8 {
+                    return xml_err_at_char(11u64, s, XL_GT)
+                };
+                xbump(mut s);
+                self_closing = true;
+                tag_done = true;
+            } else {
+                if !xml_name_start(ch) {
+                    return xml_err_at_char(6u64, s, XL_ATTR)
+                };
+                let astart = s.pos;
+                let alen = xml_name_len(s.src, s.pos);
+                let aend = astart + alen;
+                for k in 0..attr_count {
+                    if range_eq_range(s.src, attr_starts[k], attr_ends[k], astart, aend) {
+                        return xml_err_names(23u64, s.line, s.col, 0u64, 0u64,
+                            0u64, 0u64, astart, aend)
+                    }
+                };
+                if attr_count < 64u64 {
+                    attr_starts[attr_count] = astart;
+                    attr_ends[attr_count] = aend;
+                    attr_count = attr_count + 1u64;
+                };
+                xbump_n(mut s, alen);
+                xml_skip_ws(mut s);
+                if s.pos >= s.src.len() || s.src[s.pos] != 61u8 {
+                    return xml_err_at_char(7u64, s, XL_EQ)
+                };
+                xbump(mut s);
+                xml_skip_ws(mut s);
+                if s.pos >= s.src.len() || (s.src[s.pos] != 34u8 && s.src[s.pos] != 39u8) {
+                    return xml_err_at_char(8u64, s, XL_QUOTE)
+                };
+                let quote = s.src[s.pos];
+                let qline = s.line;
+                let qcol = s.col;
+                xbump(mut s);
+                let vdone = false;
+                while !vdone {
+                    if s.pos >= s.src.len() {
+                        let e = xml_error(9u64, qline, qcol);
+                        e.exp_lit = XL_CHAR + quote.to_u64();
+                        e.found_lit = XL_EOF;
+                        return e
+                    };
+                    let vc = s.src[s.pos];
+                    if vc == quote {
+                        xbump(mut s);
+                        vdone = true;
+                    } else if vc == 60u8 {
+                        return xml_err_at_char(10u64, s, XL_QUOTE)
+                    } else if vc == 38u8 {
+                        let elen = xml_entity_len(s.src, s.pos);
+                        if elen == 0u64 {
+                            return xml_err_at_char(16u64, s, 0u64)
+                        };
+                        xbump_n(mut s, elen);
+                    } else {
+                        xbump(mut s);
+                    }
+                };
+                if s.pos < s.src.len() && !is_space(s.src[s.pos]) &&
+                    s.src[s.pos] != 62u8 && s.src[s.pos] != 47u8 {
+                    return xml_err_at_char(22u64, s, XL_ATTR)
+                }
+            }
+        };
+        if !self_closing {
+            if depth >= 256u64 {
+                let e = xml_error(21u64, tag_line, tag_col);
+                e.found_lit = XL_TAG_NAME;
+                return e
+            };
+            open_starts[depth] = nstart;
+            open_ends[depth] = nend;
+            open_lines[depth] = tag_line;
+            open_cols[depth] = tag_col;
+            depth = depth + 1u64;
+        } else if depth == 0u64 {
+            root_done = true;
+        }
+    };
+    if depth > 0u64 {
+        let top = depth - 1u64;
+        let e = xml_error(3u64, open_lines[top], open_cols[top]);
+        e.open_line = open_lines[top];
+        e.open_col = open_cols[top];
+        e.exp_start = open_starts[top];
+        e.exp_end = open_ends[top];
+        e.found_lit = XL_EOF;
+        return e
+    };
+    if !root_seen || !root_done {
+        let e = xml_error(19u64, 1u64, 1u64);
+        e.exp_lit = XL_ROOT;
+        e.found_lit = XL_EOF;
+        return e
+    };
+    xml_ok(root_start, root_end, elements)
+}
+
+@inline(never)
+priv fn range_eq_range(data: [u8], a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    if a1 < a0 || b1 < b0 || a1 > data.len() || b1 > data.len() { return false }
+    if a1 - a0 != b1 - b0 { return false }
+    for i in 0..(a1 - a0) {
+        if data[a0 + i] != data[b0 + i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn xml_reason_name(reason: u64) -> str {
+    if reason == 1u64 { "mismatched_tag" }
+    else if reason == 2u64 { "unexpected_close_tag" }
+    else if reason == 3u64 { "unclosed_tag" }
+    else if reason == 4u64 { "bad_tag_name" }
+    else if reason == 5u64 { "bad_close_tag" }
+    else if reason == 6u64 { "bad_attribute_name" }
+    else if reason == 7u64 { "missing_equals" }
+    else if reason == 8u64 { "unquoted_attribute" }
+    else if reason == 9u64 { "unclosed_attribute" }
+    else if reason == 10u64 { "bad_attribute_value" }
+    else if reason == 11u64 { "missing_tag_end" }
+    else if reason == 12u64 { "unclosed_comment" }
+    else if reason == 13u64 { "unclosed_cdata" }
+    else if reason == 14u64 { "unclosed_pi" }
+    else if reason == 15u64 { "unclosed_doctype" }
+    else if reason == 16u64 { "bad_entity" }
+    else if reason == 17u64 { "text_outside_root" }
+    else if reason == 18u64 { "multiple_roots" }
+    else if reason == 19u64 { "no_root" }
+    else if reason == 21u64 { "depth_exceeded" }
+    else if reason == 22u64 { "missing_whitespace" }
+    else if reason == 23u64 { "duplicate_attribute" }
+    else { "invalid" }
+}
+
+@inline(never)
+priv fn push_json_byte_escaped(mut out: std.bytes.Bytes, c: u8) {
+    if c == 34u8 {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 34u8);
+    } else if c == 92u8 {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 92u8);
+    } else if c == 10u8 {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 110u8);
+    } else if c == 13u8 {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 114u8);
+    } else if c == 9u8 {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 116u8);
+    } else if c < 32u8 {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 117u8);
+        sz_add_byte(mut out, 48u8);
+        sz_add_byte(mut out, 48u8);
+        sz_add_byte(mut out, hex_digit_lower((c >> 4u8) & 15u8));
+        sz_add_byte(mut out, hex_digit_lower(c & 15u8));
+    } else {
+        sz_add_byte(mut out, c);
+    }
+}
+
+@inline(never)
+priv fn push_xml_lit(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64, lit: u64) {
+    if lit >= XL_CHAR {
+        push_json_byte_escaped(mut out, (lit - XL_CHAR).to_u8());
+    } else if lit == XL_EOF {
+        sz_add_str(mut out, "EOF");
+    } else if lit == XL_GT {
+        sz_add_str(mut out, ">");
+    } else if lit == XL_EQ {
+        sz_add_str(mut out, "=");
+    } else if lit == XL_QUOTE {
+        sz_add_byte(mut out, 92u8);
+        sz_add_byte(mut out, 34u8);
+        sz_add_str(mut out, " or '");
+    } else if lit == XL_NAME {
+        sz_add_str(mut out, "name");
+    } else if lit == XL_ATTR {
+        sz_add_str(mut out, "attribute");
+    } else if lit == XL_TAG_NAME {
+        sz_add_str(mut out, "tag name");
+    } else if lit == XL_ROOT {
+        sz_add_str(mut out, "root element");
+    } else if end > start {
+        push_json_range(mut out, src, start, end);
+    }
+}
+
+@inline(never)
+priv fn push_xml_issue(issue: XmlIssue, src: [u8], mut out: std.bytes.Bytes) {
+    sz_add_str(mut out, "{\"ok\":");
+    if issue.ok {
+        sz_add_str(mut out, "true,\"root\":\"");
+        push_json_range(mut out, src, issue.root_start, issue.root_end);
+        sz_add_str(mut out, "\",\"elements\":");
+        push_u64_dec(mut out, issue.elements);
+        sz_add_byte(mut out, 125u8);
+        return
+    };
+    sz_add_str(mut out, "false,\"reason\":\"");
+    sz_add_str(mut out, xml_reason_name(issue.reason));
+    sz_add_str(mut out, "\",\"line\":");
+    push_u64_dec(mut out, issue.line);
+    sz_add_str(mut out, ",\"col\":");
+    push_u64_dec(mut out, issue.col);
+    sz_add_str(mut out, ",\"expected\":\"");
+    push_xml_lit(mut out, src, issue.exp_start, issue.exp_end, issue.exp_lit);
+    sz_add_str(mut out, "\",\"found\":\"");
+    push_xml_lit(mut out, src, issue.found_start, issue.found_end, issue.found_lit);
+    sz_add_str(mut out, "\"");
+    if issue.open_line > 0u64 {
+        sz_add_str(mut out, ",\"openLine\":");
+        push_u64_dec(mut out, issue.open_line);
+        sz_add_str(mut out, ",\"openCol\":");
+        push_u64_dec(mut out, issue.open_col);
+    };
+    sz_add_byte(mut out, 125u8);
+}
+
+@export("xml_check")
+pub fn xml_check(input: [u8], mut out: [u8]) -> u32 {
+    let issue = xml_scan_names(input);
+    let b = std.bytes.Bytes.new();
+    push_xml_issue(issue, input, mut b);
+    write_builder_to_out(b, mut out)
+}
+
+@export("xml_valid")
+pub fn xml_valid(input: [u8]) -> bool {
+    xml_scan_names(input).ok
+}
+
+@export("xml_validate")
+pub fn xml_validate(input: [u8], mut out: [u8]) -> u32 {
+    xml_check(input, mut out)
+}
+
+@export("xml_references")
+pub fn xml_references(input: [u8], mut out: [u8]) -> u32 {
+    xml_ids(input, mut out)
+}
+
+@inline(never)
+priv fn xml_id_char(c: u8) -> bool {
+    is_ident_part(c) || c == 45u8 || c == 46u8
+}
+
+@export("xml_ids")
+pub fn xml_ids(input: [u8], mut out: [u8]) -> u32 {
+    let starts = [0u64; 256];
+    let ends = [0u64; 256];
+    let count = 0u64;
+    let s = XScan { src: input, pos: 0u64, line: 1u64, col: 1u64 };
+    while s.pos < s.src.len() {
+        if starts_with_at(s.src, s.pos, "<!--") {
+            let _ = xml_skip_comment(mut s);
+            continue
+        };
+        if starts_with_at(s.src, s.pos, "<![CDATA[") {
+            let _ = xml_skip_cdata(mut s);
+            continue
+        };
+        if s.src[s.pos] == 64u8 && starts_with_at(s.src, s.pos, "@+id/") {
+            xbump_n(mut s, 5u64);
+            let nstart = s.pos;
+            while s.pos < s.src.len() && xml_id_char(s.src[s.pos]) { xbump(mut s) };
+            let nend = s.pos;
+            if nend > nstart {
+                let seen = false;
+                for k in 0..count {
+                    if range_eq_range(s.src, starts[k], ends[k], nstart, nend) {
+                        seen = true;
+                    }
+                };
+                if !seen && count < 256u64 {
+                    starts[count] = nstart;
+                    ends[count] = nend;
+                    count = count + 1u64;
+                }
+            };
+            continue
+        };
+        xbump(mut s);
+    };
+    let b = std.bytes.Bytes.new();
+    sz_add_byte(mut b, 91u8);
+    for i in 0..count {
+        if i > 0u64 { sz_add_byte(mut b, 44u8) };
+        sz_add_byte(mut b, 34u8);
+        push_json_range(mut b, input, starts[i], ends[i]);
+        sz_add_byte(mut b, 34u8);
+    };
+    sz_add_byte(mut b, 93u8);
+    write_builder_to_out(b, mut out)
+}

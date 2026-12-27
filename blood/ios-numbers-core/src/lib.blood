@@ -1,0 +1,925 @@
+// Pure zero-unsafe, zero-import Blood helpers for iOS numeric conversion,
+// boxing, rounding, decimal formatting and bounded binary readers.
+// Numeric values travel as standard Wasm scalars; formatted text and copied
+// slices are returned through the module's out buffer or byte workspace.
+namespace ios_numbers_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const F64_SIGN_MASK: u64 = 9223372036854775808u64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const F64_MANT_MASK: u64 = 4503599627370495u64;
+const F64_QNAN: u64 = 9221120237041090560u64;
+const F64_POS_INF: u64 = 9218868437227405312u64;
+const F64_NEG_INF: u64 = 18442240474082181120u64;
+const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
+const MAX_SAFE_I64: i64 = 9007199254740991i64;
+const MIN_SAFE_I64: i64 = -9007199254740991i64;
+
+// ---------------------------------------------------------------------------
+// Text output helpers
+
+fn copy_out(data: [u8], mut out: [u8]) -> u32 {
+    let n = if data.len() < out.len() { data.len() } else { out.len() };
+    for i in 0..n { out[i] = data[i] };
+    n.to_u32()
+}
+
+fn write_u64_digits(value: u64, mut buf: [u8], pos_in: u64) -> u64 {
+    let pos = pos_in;
+    let v = value;
+    if v == 0u64 {
+        if pos > 0u64 {
+            buf[pos - 1u64] = 48u8;
+            return pos - 1u64
+        };
+        return pos
+    };
+    let x = v;
+    while x > 0u64 && pos > 0u64 {
+        pos = pos - 1u64;
+        buf[pos] = (48u64 + (x % 10u64)).to_u8();
+        x = x / 10u64;
+    };
+    pos
+}
+
+@overflow(wrap)
+fn pow10_u64(places: u64) -> u64 {
+    let factor = 1u64;
+    let i = 0u64;
+    while i < places {
+        factor = factor * 10u64;
+        i = i + 1u64;
+    };
+    factor
+}
+
+fn pow10_f64(places: u64) -> f64 {
+    let factor = 1.0f64;
+    let i = 0u64;
+    while i < places {
+        factor = factor * 10.0f64;
+        i = i + 1u64;
+    };
+    factor
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn trim_bounds(data: [u8]) -> (u64, u64) {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && is_space_byte(data[start]) { start = start + 1u64 };
+    while end > start && is_space_byte(data[end - 1u64]) { end = end - 1u64 };
+    (start, end)
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_eq_ci(data: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end < start || end - start != lit.len() { return false }
+    for i in 0..lit.len() {
+        if lower_byte(data[start + i]) != lower_byte(lit[i]) { return false };
+    };
+    true
+}
+
+fn ascii_equals_ignore_case(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if lower_byte(data[i]) != lower_byte(target.byte(i)) { return false };
+    };
+    true
+}
+
+fn decimal_syntax_bytes(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false };
+    let i = start;
+    if data[i] == 43u8 || data[i] == 45u8 { i = i + 1u64 };
+    let digits = 0u64;
+    while i < end && data[i] >= 48u8 && data[i] <= 57u8 {
+        i = i + 1u64;
+        digits = digits + 1u64;
+    };
+    if i < end && data[i] == 46u8 {
+        i = i + 1u64;
+        while i < end && data[i] >= 48u8 && data[i] <= 57u8 {
+            i = i + 1u64;
+            digits = digits + 1u64;
+        };
+    };
+    if digits == 0u64 { return false };
+    if i < end && (data[i] == 101u8 || data[i] == 69u8) {
+        i = i + 1u64;
+        if i < end && (data[i] == 43u8 || data[i] == 45u8) { i = i + 1u64 };
+        let exp_digits = 0u64;
+        while i < end && data[i] >= 48u8 && data[i] <= 57u8 {
+            i = i + 1u64;
+            exp_digits = exp_digits + 1u64;
+        };
+        if exp_digits == 0u64 { return false };
+    };
+    i == end
+}
+
+fn parse_u64_bytes(data: [u8], start: u64, end: u64) -> (u64, bool) {
+    if end <= start { return (0u64, false) };
+    let i = start;
+    if data[i] == 43u8 { i = i + 1u64 };
+    if i >= end { return (0u64, false) };
+    let value = 0u64;
+    while i < end {
+        let b = data[i];
+        if b < 48u8 || b > 57u8 { return (0u64, false) };
+        let d = (b - 48u8).to_u64();
+        if value > (U64_MAX - d) / 10u64 { return (0u64, false) };
+        value = value * 10u64 + d;
+        i = i + 1u64;
+    };
+    (value, true)
+}
+
+fn parse_i64_bytes(data: [u8], start: u64, end: u64) -> (i64, bool) {
+    if end <= start { return (0i64, false) };
+    let i = start;
+    let negative = false;
+    if data[i] == 45u8 { negative = true; i = i + 1u64 }
+    else if data[i] == 43u8 { i = i + 1u64 };
+    if i >= end { return (0i64, false) };
+    let mag = 0u64;
+    while i < end {
+        let b = data[i];
+        if b < 48u8 || b > 57u8 { return (0i64, false) };
+        let d = (b - 48u8).to_u64();
+        if mag > (U64_MAX - d) / 10u64 { return (0i64, false) };
+        mag = mag * 10u64 + d;
+        i = i + 1u64;
+    };
+    if negative {
+        if mag > 9223372036854775808u64 { return (0i64, false) };
+        if mag == 9223372036854775808u64 { return (-9223372036854775807i64 - 1i64, true) };
+        let signed = mag.to_i64();
+        (0i64 - signed, true)
+    } else {
+        if mag > 9223372036854775807u64 { return (0i64, false) };
+        (mag.to_i64(), true)
+    }
+}
+
+fn parse_f64_bytes(data: [u8], start: u64, end: u64) -> (f64, bool) {
+    if end <= start { return (0.0f64, false) };
+    let i = start;
+    let negative = false;
+    if data[i] == 45u8 { negative = true; i = i + 1u64 }
+    else if data[i] == 43u8 { i = i + 1u64 };
+    if i >= end { return (0.0f64, false) };
+    if ascii_eq_ci(data, i, end, b"nan") {
+        return (std.f64.from_bits(F64_QNAN), true)
+    };
+    if ascii_eq_ci(data, i, end, b"inf") || ascii_eq_ci(data, i, end, b"infinity") {
+        return (std.f64.from_bits(if negative { F64_NEG_INF } else { F64_POS_INF }), true)
+    };
+    if !decimal_syntax_bytes(data, start, end) { return (0.0f64, false) };
+    let mant = 0u64;
+    let digits = 0u64;
+    let exp10 = 0i64;
+    let seen_dot = false;
+    while i < end {
+        let b = data[i];
+        if b == 46u8 { seen_dot = true; i = i + 1u64; continue };
+        if b == 101u8 || b == 69u8 { break };
+        if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_u64();
+            if digits < 19u64 {
+                mant = mant * 10u64 + d;
+                digits = digits + 1u64;
+                if seen_dot { exp10 = exp10 - 1i64 };
+            } else if !seen_dot {
+                exp10 = exp10 + 1i64;
+            };
+            i = i + 1u64;
+        } else { break };
+    };
+    if i < end && (data[i] == 101u8 || data[i] == 69u8) {
+        i = i + 1u64;
+        let eneg = false;
+        if i < end && (data[i] == 43u8 || data[i] == 45u8) {
+            eneg = data[i] == 45u8;
+            i = i + 1u64;
+        };
+        let ev = 0i64;
+        while i < end && data[i] >= 48u8 && data[i] <= 57u8 {
+            ev = ev * 10i64 + (data[i] - 48u8).to_i64();
+            if ev > 10000i64 { ev = 10000i64 };
+            i = i + 1u64;
+        };
+        exp10 = exp10 + if eneg { 0i64 - ev } else { ev };
+    };
+    let base = mant.to_f64();
+    let result = if mant == 0u64 {
+        0.0f64
+    } else if exp10 > 308i64 {
+        std.f64.from_bits(F64_POS_INF)
+    } else if exp10 < -324i64 {
+        0.0f64
+    } else if exp10 >= 0i64 {
+        base * pow10_f64(exp10.to_u64())
+    } else {
+        base / pow10_f64((0i64 - exp10).to_u64())
+    };
+    (if negative { 0.0f64 - result } else { result }, true)
+}
+
+// ---------------------------------------------------------------------------
+// Float predicates and boxing conversions
+
+@export("is_finite")
+pub fn is_finite(x: f64) -> bool {
+    (std.f64.to_bits(x) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+@export("is_nan")
+pub fn is_nan(x: f64) -> bool {
+    let bits = std.f64.to_bits(x);
+    (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_MANT_MASK) != 0u64
+}
+
+@export("is_infinite")
+pub fn is_infinite(x: f64) -> bool {
+    let bits = std.f64.to_bits(x);
+    (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_MANT_MASK) == 0u64
+}
+
+@export("double_bits")
+pub fn double_bits(value: f64) -> u64 {
+    std.f64.to_bits(value)
+}
+
+@export("double_from_bits")
+pub fn double_from_bits(bits: u64) -> f64 {
+    std.f64.from_bits(bits)
+}
+
+@export("float_bits")
+pub fn float_bits(value: f64) -> u64 {
+    std.f32.to_bits(value.to_f32()).to_u64()
+}
+
+@export("float_from_bits")
+pub fn float_from_bits(bits: u64) -> f64 {
+    std.f32.from_bits((bits & 4294967295u64).to_u32()).to_f64()
+}
+
+@export("clamp_f64")
+pub fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    if is_nan(value) { return value }
+    if value < low { low } else if value > high { high } else { value }
+}
+
+@export("u64_from_f64")
+pub fn u64_from_f64(value: f64) -> u64 {
+    if !is_finite(value) || value <= 0.0f64 { return 0u64 }
+    if value >= MAX_SAFE_INTEGER { return 9007199254740991u64 }
+    value.trunc().to_u64()
+}
+
+@export("i64_from_f64")
+pub fn i64_from_f64(value: f64) -> i64 {
+    if !is_finite(value) { return 0i64 }
+    if value >= MAX_SAFE_INTEGER { return MAX_SAFE_I64 }
+    if value <= -MAX_SAFE_INTEGER { return MIN_SAFE_I64 }
+    if value >= 0.0f64 { value.trunc().to_i64() } else { value.trunc().to_i64() }
+}
+
+@export("trunc_i64")
+pub fn trunc_i64(value: f64) -> i64 {
+    i64_from_f64(value)
+}
+
+// JS Math.round semantics: fractional half values round toward +Infinity.
+@export("round_js")
+pub fn round_js(value: f64) -> f64 {
+    if !is_finite(value) { return value }
+    (value + 0.5f64).floor()
+}
+
+// Rounding modes mirror Foundation/NSNumberFormatter:
+// 0=ceil, 1=floor, 2=trunc, 3=expand(away from zero),
+// 4=halfEven, 5=halfTrunc, 6=halfExpand.
+fn round_mode_impl(value: f64, mode: u64) -> f64 {
+    let value_bits = std.f64.to_bits(value);
+    if (value_bits & F64_EXP_MASK) == F64_EXP_MASK || value == 0.0f64 { return value }
+    if mode == 0u64 { return value.ceil() }
+    if mode == 1u64 { return value.floor() }
+    if mode == 2u64 { return value.trunc() }
+    if mode == 3u64 { return if value < 0.0f64 { value.floor() } else { value.ceil() } }
+
+    let negative = value < 0.0f64;
+    let a = if negative { 0.0f64 - value } else { value };
+    let floor_val = a.floor();
+    let fraction = a - floor_val;
+    let increment = if mode == 6u64 {
+        fraction >= 0.5f64
+    } else if mode == 5u64 {
+        fraction > 0.5f64
+    } else {
+        if fraction > 0.5f64 {
+            true
+        } else if fraction == 0.5f64 {
+            let parity = floor_val - (floor_val * 0.5f64).floor() * 2.0f64;
+            parity > 0.5f64
+        } else {
+            false
+        }
+    };
+    let rounded = if increment { floor_val + 1.0f64 } else { floor_val };
+    if negative { 0.0f64 - rounded } else { rounded }
+}
+
+@export("round_mode")
+pub fn round_mode(value: f64, mode: u64) -> f64 {
+    round_mode_impl(value, mode)
+}
+
+@export("round_places")
+pub fn round_places(value: f64, places: u64, mode: u64) -> f64 {
+    if !is_finite(value) || places > 15u64 { return value }
+    let factor = pow10_f64(places);
+    let scaled = value * factor;
+    if !is_finite(scaled) { return value }
+    round_mode_impl(scaled, mode) / factor
+}
+
+@export("round_decimal")
+pub fn round_decimal(value: f64, places: u64, mode: u64) -> f64 {
+    round_places(value, places, mode)
+}
+
+// ---------------------------------------------------------------------------
+// Decimal formatters
+
+fn write_i64_text_out(value: i64, mut out: [u8]) -> u32 {
+    let buf = [0u8; 32];
+    let pos = 32u64;
+    let negative = value < 0i64;
+    let mag = if negative { (0i64 - value).to_u64() } else { value.to_u64() };
+    let p = write_u64_digits(mag, mut buf, pos);
+    let start = if negative && p > 0u64 {
+        buf[p - 1u64] = 45u8;
+        p - 1u64
+    } else { p };
+    copy_out(buf[start..32u64], mut out)
+}
+
+@export("format_u64")
+pub fn format_u64(value: u64, mut out: [u8]) -> u32 {
+    let buf = [0u8; 24];
+    let pos = write_u64_digits(value, mut buf, 24u64);
+    copy_out(buf[pos..24u64], mut out)
+}
+
+@export("format_i64")
+pub fn format_i64(value: i64, mut out: [u8]) -> u32 {
+    write_i64_text_out(value, mut out)
+}
+
+@overflow(wrap)
+@export("format_fixed")
+pub fn format_fixed(value: f64, places: u64, mut out: [u8]) -> u32 {
+    if is_nan(value) { return copy_out(b"NaN", mut out) }
+    if is_infinite(value) {
+        if (std.f64.to_bits(value) & F64_SIGN_MASK) != 0u64 {
+            return copy_out(b"-Infinity", mut out)
+        } else {
+            return copy_out(b"Infinity", mut out)
+        }
+    };
+    let p = if places > 15u64 { 15u64 } else { places };
+    let negative = (std.f64.to_bits(value) & F64_SIGN_MASK) != 0u64;
+    let magnitude = if value < 0.0f64 { 0.0f64 - value } else { value };
+    let whole_f = magnitude.trunc();
+    let frac = magnitude - whole_f;
+    let scale = pow10_u64(p);
+    let scale_f = pow10_f64(p);
+    let frac_f = round_mode_impl(frac * scale_f, 6u64);
+    let frac_scaled = if frac_f >= scale_f {
+        scale
+    } else {
+        frac_f.to_u64()
+    };
+    let mut_whole = whole_f.to_u64();
+    let mut_frac = frac_scaled;
+    if mut_frac >= scale {
+        mut_whole = mut_whole + 1u64;
+        mut_frac = mut_frac - scale;
+    };
+    let buf = [0u8; 64];
+    let pos = 64u64;
+    let frac_digits = if p > 0u64 { p } else { 0u64 };
+    let mut_end = pos;
+    if frac_digits > 0u64 {
+        let fs = mut_frac;
+        let fbuf = [0u8; 20];
+        let fpos = write_u64_digits(fs, mut fbuf, 16u64);
+        let have = 16u64 - fpos;
+        let pad = if frac_digits > have { frac_digits - have } else { 0u64 };
+        // Build right-aligned fraction digits at the end of buf.
+        let total = if frac_digits > 20u64 { 20u64 } else { frac_digits };
+        let start_frac = mut_end - total;
+        for i in 0..total {
+            let digit = if i + have < total { 48u8 } else { fbuf[fpos + (i + have - total)] };
+            buf[start_frac + i] = digit;
+        };
+        mut_end = start_frac;
+        mut_end = mut_end - 1u64;
+        buf[mut_end] = 46u8;
+        let _ = pad;
+    };
+    let wbuf = [0u8; 24];
+    let wpos = write_u64_digits(mut_whole, mut wbuf, 24u64);
+    let wlen = 24u64 - wpos;
+    if wlen <= mut_end { mut_end = mut_end - wlen; for i in 0..wlen { buf[mut_end + i] = wbuf[wpos + i] } };
+    if negative && (mut_whole > 0u64 || mut_frac > 0u64) && mut_end > 0u64 {
+        mut_end = mut_end - 1u64;
+        buf[mut_end] = 45u8;
+    };
+    copy_out(buf[mut_end..64u64], mut out)
+}
+
+@export("format_scientific")
+pub fn format_scientific(value: f64, places: u64, mut out: [u8]) -> u32 {
+    if is_nan(value) { return copy_out(b"NaN", mut out) }
+    if is_infinite(value) {
+        if (std.f64.to_bits(value) & F64_SIGN_MASK) != 0u64 {
+            return copy_out(b"-Infinity", mut out)
+        } else {
+            return copy_out(b"Infinity", mut out)
+        }
+    };
+    let p = if places > 18u64 { 18u64 } else { places };
+    let negative = (std.f64.to_bits(value) & F64_SIGN_MASK) != 0u64;
+    let magnitude = if value < 0.0f64 { 0.0f64 - value } else { value };
+    let buf = [0u8; 64];
+    let mut_pos = 0u64;
+    if negative { buf[mut_pos] = 45u8; mut_pos = mut_pos + 1u64 };
+    let mut_exp = 0i64;
+    let mut_m = magnitude;
+    if mut_m == 0.0f64 {
+        mut_exp = 0i64;
+    } else {
+        while mut_m >= 10.0f64 { mut_m = mut_m / 10.0f64; mut_exp = mut_exp + 1i64 };
+        while mut_m < 1.0f64 { mut_m = mut_m * 10.0f64; mut_exp = mut_exp - 1i64 };
+    };
+    let scale_f = pow10_f64(p);
+    let scaled_f = round_mode_impl(mut_m * scale_f, 6u64);
+    let mut_scaled = scaled_f.to_u64();
+    let scale = pow10_u64(p);
+    if mut_scaled >= 10u64 * scale {
+        mut_scaled = mut_scaled / 10u64;
+        mut_exp = mut_exp + 1i64;
+    };
+    let lead = mut_scaled / scale;
+    let frac = mut_scaled % scale;
+    buf[mut_pos] = (48u64 + lead).to_u8();
+    mut_pos = mut_pos + 1u64;
+    if p > 0u64 {
+        buf[mut_pos] = 46u8;
+        mut_pos = mut_pos + 1u64;
+        let fbuf = [0u8; 20];
+        let fpos = write_u64_digits(frac, mut fbuf, 20u64);
+        let have = 20u64 - fpos;
+        for i in 0..p {
+            buf[mut_pos + i] = if i + have < p { 48u8 } else { fbuf[fpos + (i + have - p)] };
+        };
+        mut_pos = mut_pos + p;
+    };
+    buf[mut_pos] = 101u8;
+    mut_pos = mut_pos + 1u64;
+    let eneg = mut_exp < 0i64;
+    buf[mut_pos] = if eneg { 45u8 } else { 43u8 };
+    mut_pos = mut_pos + 1u64;
+    let exp_mag = if eneg { (0i64 - mut_exp).to_u64() } else { mut_exp.to_u64() };
+    if exp_mag < 10u64 { buf[mut_pos] = 48u8; mut_pos = mut_pos + 1u64 };
+    let ebuf = [0u8; 8];
+    let epos = write_u64_digits(exp_mag, mut ebuf, 8u64);
+    for i in 0..(8u64 - epos) { buf[mut_pos + i] = ebuf[epos + i] };
+    mut_pos = mut_pos + (8u64 - epos);
+    copy_out(buf[0..mut_pos], mut out)
+}
+
+@overflow(wrap)
+@export("format_hex")
+pub fn format_hex(value: u64, upper: bool, mut out: [u8]) -> u32 {
+    let lower_digits = b"0123456789abcdef";
+    let upper_digits = b"0123456789ABCDEF";
+    let digits = if upper { upper_digits } else { lower_digits };
+    if value == 0u64 { return copy_out(b"0", mut out) };
+    let buf = [0u8; 32];
+    let pos = 32u64;
+    let v = value;
+    while v > 0u64 {
+        pos = pos - 1u64;
+        buf[pos] = digits[(v & 15u64)];
+        v = v >> 4u64;
+    };
+    copy_out(buf[pos..32u64], mut out)
+}
+
+@overflow(wrap)
+@export("format_octal")
+pub fn format_octal(value: u64, mut out: [u8]) -> u32 {
+    if value == 0u64 { return copy_out(b"0", mut out) };
+    let buf = [0u8; 24];
+    let pos = 24u64;
+    let v = value;
+    while v > 0u64 {
+        pos = pos - 1u64;
+        buf[pos] = (48u64 + (v & 7u64)).to_u8();
+        v = v >> 3u64;
+    };
+    copy_out(buf[pos..24u64], mut out)
+}
+
+@export("format_ordinal")
+pub fn format_ordinal(value: f64, mut out: [u8]) -> u32 {
+    let rounded = round_js(value);
+    let n = if is_finite(rounded) { i64_from_f64(rounded) } else { 0i64 };
+    let magnitude = if n < 0i64 {
+        if n <= MIN_SAFE_I64 { 9007199254740991u64 } else { (0i64 - n).to_u64() }
+    } else {
+        n.to_u64()
+    };
+    let mod100 = magnitude % 100u64;
+    let mod10 = magnitude % 10u64;
+    let suffix = if mod100 >= 11u64 && mod100 <= 13u64 { b"th" }
+        else if mod10 == 1u64 { b"st" }
+        else if mod10 == 2u64 { b"nd" }
+        else if mod10 == 3u64 { b"rd" }
+        else { b"th" };
+    let buf = [0u8; 40];
+    let pos = 40u64;
+    // Build suffix at end, then number before it.
+    let mut_end = pos;
+    mut_end = mut_end - 2u64;
+    buf[mut_end] = suffix[0];
+    buf[mut_end + 1u64] = suffix[1];
+    let negative = n < 0i64;
+    let mag = if negative { (0i64 - n).to_u64() } else { n.to_u64() };
+    let nbuf = [0u8; 24];
+    let npos = write_u64_digits(mag, mut nbuf, 24u64);
+    let nlen = 24u64 - npos;
+    mut_end = mut_end - nlen;
+    for i in 0..nlen { buf[mut_end + i] = nbuf[npos + i] };
+    if negative && mut_end > 0u64 {
+        mut_end = mut_end - 1u64;
+        buf[mut_end] = 45u8;
+    };
+    copy_out(buf[mut_end..40u64], mut out)
+}
+
+@overflow(wrap)
+@export("format_grouped")
+pub fn format_grouped(value: u64, group_size: u64, separator: u64, mut out: [u8]) -> u32 {
+    let digits_buf = [0u8; 24];
+    let dpos = write_u64_digits(value, mut digits_buf, 24u64);
+    let n = 24u64 - dpos;
+    if group_size == 0u64 || group_size >= n || separator == 0u64 {
+        return copy_out(digits_buf[dpos..24u64], mut out)
+    };
+    let sep_byte = if separator <= 127u64 { separator.to_u8() } else { 44u8 };
+    let buf = [0u8; 64];
+    let pos = 0u64;
+    let i = 0u64;
+    while i < n {
+        if i > 0u64 && ((n - i) % group_size) == 0u64 {
+            buf[pos] = sep_byte;
+            pos = pos + 1u64;
+        };
+        buf[pos] = digits_buf[dpos + i];
+        pos = pos + 1u64;
+        i = i + 1u64;
+    };
+    copy_out(buf[0..pos], mut out)
+}
+
+// ---------------------------------------------------------------------------
+// String-to-number helpers
+
+@export("valid_u64_decimal")
+pub fn valid_u64_decimal(data: [u8]) -> bool {
+    let bounds = trim_bounds(data);
+    if bounds.0 >= bounds.1 { return false }
+    let (_, ok) = parse_u64_bytes(data, bounds.0, bounds.1);
+    ok
+}
+
+@export("valid_i64_decimal")
+pub fn valid_i64_decimal(data: [u8]) -> bool {
+    let bounds = trim_bounds(data);
+    if bounds.0 >= bounds.1 { return false }
+    let (_, ok) = parse_i64_bytes(data, bounds.0, bounds.1);
+    ok
+}
+
+@export("valid_f64_decimal")
+pub fn valid_f64_decimal(data: [u8]) -> bool {
+    let bounds = trim_bounds(data);
+    if bounds.0 >= bounds.1 { return false }
+    let trimmed = data[bounds.0..bounds.1];
+    if ascii_equals_ignore_case(trimmed, "nan") { return true }
+    if ascii_equals_ignore_case(trimmed, "inf") || ascii_equals_ignore_case(trimmed, "infinity") { return true }
+    if trimmed.len() > 1u64 && (trimmed[0u64] == 43u8 || trimmed[0u64] == 45u8) {
+        if ascii_equals_ignore_case(trimmed[1u64..trimmed.len()], "inf") ||
+            ascii_equals_ignore_case(trimmed[1u64..trimmed.len()], "infinity") { return true }
+    };
+    decimal_syntax_bytes(data, bounds.0, bounds.1)
+}
+
+@export("parse_u64_decimal")
+pub fn parse_u64_decimal(data: [u8]) -> u64 {
+    let bounds = trim_bounds(data);
+    if bounds.0 >= bounds.1 { return 0u64 }
+    let (value, ok) = parse_u64_bytes(data, bounds.0, bounds.1);
+    if ok { value } else { 0u64 }
+}
+
+@export("parse_i64_decimal")
+pub fn parse_i64_decimal(data: [u8]) -> i64 {
+    let bounds = trim_bounds(data);
+    if bounds.0 >= bounds.1 { return 0i64 }
+    let (value, ok) = parse_i64_bytes(data, bounds.0, bounds.1);
+    if ok { value } else { 0i64 }
+}
+
+@export("parse_f64_decimal")
+pub fn parse_f64_decimal(data: [u8]) -> f64 {
+    let bounds = trim_bounds(data);
+    if bounds.0 >= bounds.1 { return 0.0f64 }
+    let (value, ok) = parse_f64_bytes(data, bounds.0, bounds.1);
+    if ok { value } else { 0.0f64 }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded binary readers
+
+@overflow(wrap)
+@export("in_bounds")
+pub fn in_bounds(data: [u8], at: u64, count: u64) -> bool {
+    if at > data.len() { return false }
+    count <= data.len() - at
+}
+
+@overflow(wrap)
+@export("remaining")
+pub fn remaining(data: [u8], at: u64) -> u64 {
+    if at >= data.len() { 0u64 } else { data.len() - at }
+}
+
+@overflow(wrap)
+@export("slice_end")
+pub fn slice_end(data: [u8], start: u64, len: u64) -> u64 {
+    if start > data.len() || len > data.len() - start { U64_MAX } else { start + len }
+}
+
+@overflow(wrap)
+@export("copy_bounded_slice")
+pub fn copy_bounded_slice(mut ws: [u8], data: [u8], start: u64, len: u64) -> u64 {
+    if start > data.len() || len > data.len() - start || len > ws.len() { return U64_MAX }
+    let i = 0u64;
+    while i < len {
+        ws[i] = data[start + i];
+        i = i + 1u64;
+    };
+    len
+}
+
+@export("read_u8")
+pub fn read_u8(data: [u8], at: u64) -> u64 {
+    if at >= data.len() { return 0u64 }
+    data[at].to_u64()
+}
+
+@export("read_i8")
+pub fn read_i8(data: [u8], at: u64) -> i64 {
+    if at >= data.len() { return 0i64 }
+    let b = data[at].to_u64();
+    if b >= 128u64 { b.to_i64() - 256i64 } else { b.to_i64() }
+}
+
+@overflow(wrap)
+@export("read_u16_le")
+pub fn read_u16_le(data: [u8], at: u64) -> u64 {
+    if at > data.len() || 2u64 > data.len() - at { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+@overflow(wrap)
+@export("read_u16_be")
+pub fn read_u16_be(data: [u8], at: u64) -> u64 {
+    if at > data.len() || 2u64 > data.len() - at { return 0u64 }
+    (data[at].to_u64() << 8u64) | data[at + 1u64].to_u64()
+}
+
+@export("read_i16_le")
+pub fn read_i16_le(data: [u8], at: u64) -> i64 {
+    let v = read_u16_le(data, at);
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+
+@export("read_i16_be")
+pub fn read_i16_be(data: [u8], at: u64) -> i64 {
+    let v = read_u16_be(data, at);
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+
+@overflow(wrap)
+@export("read_u32_le")
+pub fn read_u32_le(data: [u8], at: u64) -> u64 {
+    if at > data.len() || 4u64 > data.len() - at { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+@export("read_u32_be")
+pub fn read_u32_be(data: [u8], at: u64) -> u64 {
+    if at > data.len() || 4u64 > data.len() - at { return 0u64 }
+    (data[at].to_u64() << 24u64) | (data[at + 1u64].to_u64() << 16u64) |
+        (data[at + 2u64].to_u64() << 8u64) | data[at + 3u64].to_u64()
+}
+
+@export("read_i32_le")
+pub fn read_i32_le(data: [u8], at: u64) -> i64 {
+    let v = read_u32_le(data, at);
+    if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+}
+
+@export("read_i32_be")
+pub fn read_i32_be(data: [u8], at: u64) -> i64 {
+    let v = read_u32_be(data, at);
+    if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+}
+
+@overflow(wrap)
+@export("read_u64_le")
+pub fn read_u64_le(data: [u8], at: u64) -> u64 {
+    if at > data.len() || 8u64 > data.len() - at { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64) |
+        (data[at + 4u64].to_u64() << 32u64) | (data[at + 5u64].to_u64() << 40u64) |
+        (data[at + 6u64].to_u64() << 48u64) | (data[at + 7u64].to_u64() << 56u64)
+}
+
+@overflow(wrap)
+@export("read_u64_be")
+pub fn read_u64_be(data: [u8], at: u64) -> u64 {
+    if at > data.len() || 8u64 > data.len() - at { return 0u64 }
+    (data[at].to_u64() << 56u64) | (data[at + 1u64].to_u64() << 48u64) |
+        (data[at + 2u64].to_u64() << 40u64) | (data[at + 3u64].to_u64() << 32u64) |
+        (data[at + 4u64].to_u64() << 24u64) | (data[at + 5u64].to_u64() << 16u64) |
+        (data[at + 6u64].to_u64() << 8u64) | data[at + 7u64].to_u64()
+}
+
+@export("read_i64_le")
+pub fn read_i64_le(data: [u8], at: u64) -> i64 {
+    read_u64_le(data, at).to_i64()
+}
+
+@export("read_i64_be")
+pub fn read_i64_be(data: [u8], at: u64) -> i64 {
+    read_u64_be(data, at).to_i64()
+}
+
+@export("read_f32_le")
+pub fn read_f32_le(data: [u8], at: u64) -> f64 {
+    std.f32.from_bits(read_u32_le(data, at).to_u32()).to_f64()
+}
+
+@export("read_f32_be")
+pub fn read_f32_be(data: [u8], at: u64) -> f64 {
+    std.f32.from_bits(read_u32_be(data, at).to_u32()).to_f64()
+}
+
+@export("read_f64_le")
+pub fn read_f64_le(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(data, at))
+}
+
+@export("read_f64_be")
+pub fn read_f64_be(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(read_u64_be(data, at))
+}
+
+// ---------------------------------------------------------------------------
+// Varint, zigzag and bounded slice readers
+
+@overflow(wrap)
+@export("varint_length")
+pub fn varint_length(data: [u8], at: u64) -> u64 {
+    if at >= data.len() { return U64_MAX }
+    let i = 0u64;
+    while i < 10u64 {
+        let p = at + i;
+        if p >= data.len() { return U64_MAX }
+        let b = data[p];
+        if (b & 128u8) == 0u8 {
+            if i == 9u64 && b > 1u8 { return U64_MAX }
+            return i + 1u64
+        };
+        i = i + 1u64;
+    };
+    U64_MAX
+}
+
+@overflow(wrap)
+@export("varint_u32_length")
+pub fn varint_u32_length(data: [u8], at: u64) -> u64 {
+    if at >= data.len() { return U64_MAX }
+    let i = 0u64;
+    while i < 5u64 {
+        let p = at + i;
+        if p >= data.len() { return U64_MAX }
+        let b = data[p];
+        if (b & 128u8) == 0u8 {
+            if i == 4u64 && b > 15u8 { return U64_MAX }
+            return i + 1u64
+        };
+        i = i + 1u64;
+    };
+    U64_MAX
+}
+
+@overflow(wrap)
+@export("read_varint_u64")
+pub fn read_varint_u64(data: [u8], at: u64) -> u64 {
+    let n = varint_length(data, at);
+    if n == U64_MAX { return 0u64 }
+    let value = 0u64;
+    let shift = 0u64;
+    let i = 0u64;
+    while i < n {
+        let chunk = (data[at + i] & 127u8).to_u64();
+        value = value | (chunk << shift);
+        shift = shift + 7u64;
+        i = i + 1u64;
+    };
+    value
+}
+
+@overflow(wrap)
+@export("read_varint_u32")
+pub fn read_varint_u32(data: [u8], at: u64) -> u64 {
+    let n = varint_u32_length(data, at);
+    if n == U64_MAX { return 0u64 }
+    let value = 0u64;
+    let shift = 0u64;
+    let i = 0u64;
+    while i < n {
+        let chunk = (data[at + i] & 127u8).to_u64();
+        value = value | (chunk << shift);
+        shift = shift + 7u64;
+        i = i + 1u64;
+    };
+    value
+}
+
+@overflow(wrap)
+@export("zigzag_encode")
+pub fn zigzag_encode(value: i64) -> u64 {
+    let raw = value.to_u64();
+    let mask = if value < 0i64 { U64_MAX } else { 0u64 };
+    (raw << 1u64) ^ mask
+}
+
+@overflow(wrap)
+@export("zigzag_decode")
+pub fn zigzag_decode(value: u64) -> i64 {
+    let raw = (value >> 1u64) ^ (0u64 - (value & 1u64));
+    raw.to_i64()
+}
+
+@export("read_varint_i64")
+pub fn read_varint_i64(data: [u8], at: u64) -> i64 {
+    zigzag_decode(read_varint_u64(data, at))
+}
+
+@export("read_varint_i32")
+pub fn read_varint_i32(data: [u8], at: u64) -> i64 {
+    zigzag_decode(read_varint_u32(data, at))
+}
+
+@overflow(wrap)
+@export("cstring_length")
+pub fn cstring_length(data: [u8], at: u64) -> u64 {
+    if at > data.len() { return U64_MAX }
+    let i = at;
+    while i < data.len() {
+        if data[i] == 0u8 { return i - at }
+        i = i + 1u64;
+    };
+    U64_MAX
+}

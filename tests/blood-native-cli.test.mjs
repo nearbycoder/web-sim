@@ -29,10 +29,18 @@ function makePng(width, height, pixelAt) {
 const BASE_PNG = makePng(8, 6, (x, y) => [x * 20, y * 30, 120, 255])
 const CHANGED_PNG = makePng(8, 6, (x, y) => (x === 2 && y === 1 ? [250, 10, 10, 255] : [x * 20, y * 30, 120, 255]))
 
-function startControlServer({ token = '', getRoutes = true, screenshotPng = BASE_PNG } = {}) {
+function startControlServer({ token = '', getRoutes = true, screenshotPng = BASE_PNG, flaky = 0 } = {}) {
   const requests = []
   let nextScreenshot = screenshotPng
+  let flakyRemaining = flaky
+  let dropped = 0
   const server = createServer((req, res) => {
+    if (flakyRemaining > 0) {
+      flakyRemaining--
+      dropped++
+      req.socket.destroy()
+      return
+    }
     let raw = ''
     req.on('data', chunk => { raw += chunk })
     req.on('end', async () => {
@@ -112,6 +120,7 @@ function startControlServer({ token = '', getRoutes = true, screenshotPng = BASE
         url: `http://127.0.0.1:${port}`,
         requests,
         setScreenshot: png => { nextScreenshot = png },
+        droppedCount: () => dropped,
         close: () => new Promise(resolveDone => server.close(resolveDone)),
       })
     })
@@ -644,6 +653,178 @@ test('error handling: validation, server errors, offline server and auth', async
     const offline = await run(['status', '--url', 'http://127.0.0.1:1'])
     assert.equal(offline.status, 1)
     assert.match(offline.stderr, /offline|connect/i)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('version output and powershell completion expose native runtime metadata', async () => {
+  const version = await run(['--version'])
+  assert.equal(version.status, 0, version.stderr)
+  assert.equal(version.stdout, 'web-sim 0.1.2 (blood native runtime)\n')
+  assert.equal(version.stderr, '')
+
+  const shortVersion = await run(['-V'])
+  assert.equal(shortVersion.status, 0, shortVersion.stderr)
+  assert.equal(shortVersion.stdout, version.stdout)
+
+  const versionJson = await run(['--version', '--json'])
+  assert.equal(versionJson.status, 0, versionJson.stderr)
+  assert.deepEqual(JSON.parse(versionJson.stdout), { name: 'web-sim', version: '0.1.2', runtime: 'blood-native' })
+
+  const ps = await run(['completion', 'powershell'])
+  assert.equal(ps.status, 0, ps.stderr)
+  assert.match(ps.stdout, /^# powershell completion for web-sim\n/)
+  assert.match(ps.stdout, /Register-ArgumentCompleter -Native -CommandName web-sim -ScriptBlock \{/)
+  assert.match(ps.stdout, /param\(\$wordToComplete, \$commandAst, \$cursorPosition\)/)
+  assert.match(ps.stdout, /\$commands = @\('sessions', 'apps',/)
+  assert.match(ps.stdout, /'doctor'/)
+  assert.match(ps.stdout, /'--retry', '--timing', '--version', '-V'/)
+  assert.match(ps.stdout, /\$shells = @\('bash', 'zsh', 'fish', 'powershell'\)/)
+  assert.match(ps.stdout, /\$elements\[1\]\.Extent\.Text -eq 'completion'/)
+  assert.match(ps.stdout, /\[System\.Management\.Automation\.CompletionResult\]::new/)
+
+  const bash = await run(['completion', 'bash'])
+  assert.match(bash.stdout, /compgen -W "bash zsh fish powershell"/)
+  assert.match(bash.stdout, /--retry --timing --version -V/)
+  const help = await run(['help'])
+  assert.match(help.stdout, /^  doctor +Check control server reachability/m)
+  assert.match(help.stdout, /^  completion powershell +Print a PowerShell completion script/m)
+  const doctorHelp = await run(['help', 'doctor'])
+  assert.match(doctorHelp.stdout, /^  doctor +Check control server reachability/m)
+  assert.doesNotMatch(doctorHelp.stdout, /sessions +List Web Sim tabs/m)
+})
+
+test('--timing reports elapsed milliseconds on stderr or in JSON metadata', async () => {
+  const srv = await startControlServer()
+  const dir = mkdtempSync(join(tmpdir(), 'blood-cli-timing-'))
+  try {
+    const pretty = await run(['status', '--url', srv.url, '--timing'])
+    assert.equal(pretty.status, 0, pretty.stderr)
+    assert.equal(JSON.parse(pretty.stdout).runtime, 'ios')
+    assert.match(pretty.stderr, /^timing: elapsed=\d+ ms\n$/)
+    assert.equal(Object.hasOwn(JSON.parse(pretty.stdout), 'timing'), false)
+
+    const json = await run(['status', '--url', srv.url, '--timing', '--json'])
+    assert.equal(json.status, 0, json.stderr)
+    assert.equal(json.stderr, '')
+    const body = JSON.parse(json.stdout)
+    assert.equal(body.runtime, 'ios')
+    assert.equal(typeof body.timing.elapsedMs, 'number')
+    assert.ok(body.timing.elapsedMs >= 0)
+
+    const normal = await run(['status', '--url', srv.url, '--json'])
+    assert.equal(normal.stderr, '')
+    assert.equal(Object.hasOwn(JSON.parse(normal.stdout), 'timing'), false)
+
+    const steps = join(dir, 'steps.json')
+    writeFileSync(steps, JSON.stringify([{ command: 'status' }]))
+    const runTimed = await run(['run', steps, '--url', srv.url, '--timing', '--json'], { cwd: dir })
+    assert.equal(runTimed.status, 0, runTimed.stderr)
+    const lines = runTimed.stdout.trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(lines.length, 2)
+    assert.equal(lines[0].command, 'status')
+    assert.equal(typeof lines[1].timing.elapsedMs, 'number')
+
+    const offline = await run(['status', '--url', 'http://127.0.0.1:1', '--timing'])
+    assert.equal(offline.status, 1)
+    assert.match(offline.stderr, /timing: elapsed=\d+ ms/)
+  } finally {
+    await srv.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('--retry repeats transient control-plane connection failures', async () => {
+  const getSrv = await startControlServer({ flaky: 2 })
+  const postSrv = await startControlServer({ flaky: 1 })
+  const plainSrv = await startControlServer({ flaky: 1 })
+  try {
+    const recovered = await run(['status', '--retry', '2', '--url', getSrv.url, '--json'])
+    assert.equal(recovered.status, 0, recovered.stderr)
+    assert.equal(JSON.parse(recovered.stdout).runtime, 'ios')
+    assert.equal(getSrv.droppedCount(), 2)
+
+    const posted = await run(['tap', '10', '20', '--retry', '1', '--url', postSrv.url, '--json'])
+    assert.equal(posted.status, 0, posted.stderr)
+    assert.deepEqual(JSON.parse(posted.stdout).args, { x: 10, y: 20, units: 'px', duration: 65 })
+    assert.equal(postSrv.droppedCount(), 1)
+
+    const failed = await run(['status', '--url', plainSrv.url, '--json'])
+    assert.equal(failed.status, 1)
+    assert.equal(failed.stdout, '')
+    assert.match(failed.stderr, /connection closed|offline|connect/i)
+    assert.equal(plainSrv.droppedCount(), 1)
+
+    const before = plainSrv.requests.length
+    const badNumber = await run(['status', '--retry', 'nope', '--url', plainSrv.url, '--json'])
+    assert.equal(badNumber.status, 1)
+    assert.match(badNumber.stderr, /Invalid --retry value/)
+    assert.equal(plainSrv.requests.length, before)
+
+    const tooMany = await run(['status', '--retry', '101', '--url', plainSrv.url, '--json'])
+    assert.equal(tooMany.status, 1)
+    assert.match(tooMany.stderr, /Invalid --retry value/)
+    assert.equal(plainSrv.requests.length, before)
+  } finally {
+    await getSrv.close()
+    await postSrv.close()
+    await plainSrv.close()
+  }
+})
+
+test('doctor checks control server reachability, Blood native binary and environment config', async () => {
+  const srv = await startControlServer({ token: 'doctor-token' })
+  try {
+    const healthy = await run(['doctor', '--url', srv.url, '--token', 'doctor-token', '--json'])
+    assert.equal(healthy.status, 0, healthy.stderr)
+    const report = JSON.parse(healthy.stdout)
+    assert.equal(report.ok, true)
+    assert.equal(report.version, '0.1.2')
+    assert.equal(report.runtime, 'blood-native')
+    assert.equal(report.checks.controlServer.ok, true)
+    assert.equal(report.checks.controlServer.reachable, true)
+    assert.equal(report.checks.controlServer.status.runtime, 'ios')
+    assert.equal(report.checks.bloodBinary.ok, true)
+    assert.ok(report.checks.bloodBinary.path.length > 0)
+    assert.equal(report.checks.environment.ok, true)
+    assert.equal(report.checks.environment.url, srv.url)
+
+    const withEnv = await run(['doctor', '--url', srv.url, '--json'], {
+      env: { WEB_SIM_TOKEN: 'doctor-token', WEB_SIM_SESSION: 'doctor-session', PORT: '4173' },
+    })
+    assert.equal(withEnv.status, 0, withEnv.stderr)
+    const envReport = JSON.parse(withEnv.stdout)
+    assert.equal(envReport.ok, true)
+    assert.equal(envReport.checks.environment.tokenConfigured, true)
+    assert.equal(envReport.checks.environment.sessionConfigured, true)
+    assert.equal(envReport.checks.environment.port, '4173')
+
+    const pretty = await run(['doctor', '--url', srv.url, '--token', 'doctor-token'])
+    assert.equal(pretty.status, 0, pretty.stderr)
+    assert.match(pretty.stdout, /^web-sim 0\.1\.2 \(blood native runtime\) doctor/)
+    assert.match(pretty.stdout, /\[ok\] control server: http:\/\/127\.0\.0\.1:\d+ \(reachable\)/)
+    assert.match(pretty.stdout, /\[ok\] blood native binary: /)
+    assert.match(pretty.stdout, /\[ok\] environment: /)
+
+    const timed = await run(['doctor', '--url', srv.url, '--token', 'doctor-token', '--timing', '--json'])
+    assert.equal(timed.status, 0, timed.stderr)
+    assert.equal(typeof JSON.parse(timed.stdout).timing.elapsedMs, 'number')
+
+    const offline = await run(['doctor', '--url', 'http://127.0.0.1:1', '--json'])
+    assert.equal(offline.status, 1)
+    const bad = JSON.parse(offline.stdout)
+    assert.equal(bad.ok, false)
+    assert.equal(bad.checks.controlServer.ok, false)
+    assert.match(bad.checks.controlServer.error, /offline|connect/i)
+
+    const badAuth = await run(['doctor', '--url', srv.url, '--json'])
+    assert.equal(badAuth.status, 1)
+    assert.equal(JSON.parse(badAuth.stdout).checks.controlServer.ok, false)
+
+    const extra = await run(['doctor', 'extra'])
+    assert.equal(extra.status, 1)
+    assert.match(extra.stderr, /Unexpected argument\. Try web-sim help doctor/)
   } finally {
     await srv.close()
   }

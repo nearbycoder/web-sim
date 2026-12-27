@@ -6,13 +6,17 @@ import { calendarInput, calendarNextDay, calendarWallValue } from './calendar.mj
 import { invokeGuestBlock, retainGuestBlock } from './services.mjs'
 import { doubleBits, recordScope } from './oil.mjs'
 import { swift, swiftCall } from './swift-wasm.mjs'
+import makeEngineBridges from '../wasm/ios-engine-bridges.mjs'
+
+// Pure fixed-point, color, environment and field-layout helpers from Blood.
+const engine = makeEngineBridges({})
 
 // Guest callbacks can synchronously re-enter a builder. Scope references to
 // the current call and restore the previous guest even on a CPU exception.
 let guest,context
 const {refs,pin,host}=recordScope(()=>guest)
 export function fileType(key,mime='') {
-  return viewValue({key,mime},views.describe_file,key.length<=32?key:'')
+  return viewValue({key,mime},views.describe_file,typeof key==='string'&&key.length<=128&&engine.view_type_key_valid(key)?key:'')
 }
 export function viewCall(vm,fn,...args) {
   const previous=guest,scope=context,mark=refs.length
@@ -41,13 +45,12 @@ const floatArg=i=>{
   float.setBigUint64(0,guest.reg(i),true)
   return float.getFloat64(0,true)
 }
-const channel=i=>Math.max(0,Math.min(1,guest.double(i)))||0
 // Oil selects fields using compiled literals. Cache their names only, never
 // guest values, so many nodes can reuse a projection in a single render.
 const projections=new Map()
 function fieldNames(fields) {
   let names=projections.get(fields)
-  if(!names)projections.set(fields,names=fields.split(' '))
+  if(!names)projections.set(fields,names=engine.view_field_names(fields).split('\n'))
   return names
 }
 // The host owns references, including closures and input text. The Oil
@@ -207,7 +210,7 @@ export const views=makeViews({
   picker_getter:start=>views.named_type(context.name.slice(start,-5),0,true),
   extension_type:parent=>{
     const ext=guest.str().toLowerCase()
-    return ext.length<=32?views.named_type(ext,parent,false):0
+    return engine.view_type_key_valid(ext)?views.named_type(ext,parent,false):0
   },
   same_type:(i,j)=>!!i&&!!j&&views.conforms(refs[i].id,refs[i].mime||'',refs[j].id,refs[j].mime||''),
   store_data:(p,i)=>guest.put(p,...guest.dataPair(refs[i])),
@@ -361,7 +364,7 @@ export const views=makeViews({
     context.future=delta<0
     return Number.isFinite(delta)?Math.floor(Math.abs(delta)):0
   },
-  fixed_points:i=>points(refs[i]),point_value:n=>pin(n/unit),
+  fixed_points:i=>points(refs[i]),point_value:n=>pin(engine.view_point_value(n)),
   pane_environment:(meta,source,i)=>guest.captureEnvironment(meta,source,refs[i]),
   report_frame:()=>guest.options.style?.('frame',[floatArg(0),floatArg(2)]),
   insets_all:()=>{
@@ -396,9 +399,9 @@ export const views=makeViews({
     const desc=idx?ref.parts[idx]?.ref??0:0
     return desc?guest.concreteView?.(desc)??0:0
   },
-  color_unit:i=>Math.round(channel(i)*1e9),
-  color_byte:i=>Math.round(channel(i)*255),
-  rgba:(r,g,b,limit)=>guest.color('rgba('+[r,g,b,limit?channel(3):guest.double(3)].join(',')+')'),
+  color_unit:i=>engine.view_color_unit(guest.double(i)),
+  color_byte:i=>engine.view_color_byte(guest.double(i)),
+  rgba:(r,g,b,limit)=>guest.color('rgba('+[r,g,b,limit?engine.view_channel_clamp(guest.double(3)):guest.double(3)].join(',')+')'),
   invoke_builder:(fn,input,out,capture,mask)=>{
     const registers={21:0}
     if(mask&1)registers[0]=input
@@ -519,10 +522,10 @@ export const views=makeViews({
     guest.readingEnvironment=key
     try {
       guest.call(guest.symbol('_swift_getAtKeyPath'),{0:input,1:path,8:output,21:0})
-      const sp=key?.spelling
-      if(boolean||sp==='Sb')key.fallback=!!guest.byte(output)
-      else if(sp==='SS')key.fallback=guest.strAt(output)
-      else if(sp==='[ColorScheme]'||sp==='[DynamicTypeSize]'||sp==='[ScenePhase]'||sp==='[UserInterfaceSizeClass]'||sp==='[LayoutDirection]')key.fallback=guest.byte(output)
+      const kind=engine.view_environment_kind(key?.spelling??'',boolean?1:0)
+      if(kind===1)key.fallback=!!guest.byte(output)
+      else if(kind===2)key.fallback=guest.strAt(output)
+      else if(kind===3)key.fallback=guest.byte(output)
       else key.fallback=guest.word(output)
     } finally {guest.readingEnvironment=previous}
   },
@@ -539,9 +542,8 @@ export function equalBytes(left,right) {
 
 // The Wasm layout uses fixed-point points. Zero in an input slot means
 // unspecified, so an explicit zero-width frame remains distinguishable.
-const unit=2**20
 function points(width) {
-  return Math.max(0,Math.min(Number.MAX_SAFE_INTEGER-1,Math.round(width*unit)))
+  return engine.view_fixed_points(width)
 }
 export function splitWidths(layout,room,compose=false) {
   return viewCall({layout},views.layout_columns,points(room),compose)
@@ -561,7 +563,13 @@ export function applyView(vm,name) {
   let entry=cache.get(name)
   if(entry===undefined) {
     const op=views.view_import(name)
-    entry=op?{op,name,effects:views.view_effects(op)}:null
+    if(op) {
+      const effects=views.view_effects(op)
+      entry={op,name,effects,
+        tracked:engine.view_effect_active(effects,1),
+        dynamic:engine.view_effect_active(effects,2),
+        mutation:engine.view_effect_active(effects,4)}
+    } else entry=null
     if(op===128) {
       const [start,end,member]=Array.from(views.cells.subarray(2240,2243),Number)
       entry.type=name.slice(start,end)
@@ -574,9 +582,9 @@ export function applyView(vm,name) {
     entry.invoke(vm,entry.op)
     return true
   }
-  if(entry.effects&2)vm.noteBodyDynamic?.()
-  else if(entry.effects&1)vm.noteBodyTracked?.()
-  if(entry.effects&4)vm.bumpMutation?.()
+  if(entry.dynamic)vm.noteBodyDynamic?.()
+  else if(entry.tracked)vm.noteBodyTracked?.()
+  if(entry.mutation)vm.bumpMutation?.()
   const scope={guest:vm,name:entry.name,type:entry.type,value:entry.value}
   return viewOperation(scope,views.dispatch_view,entry.op)
 }

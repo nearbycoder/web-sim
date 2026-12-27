@@ -1,8 +1,10 @@
 import type { Simulator, AppearanceMode } from '../ui/simulator'
+import makeStudioPagesEditorCore from '../../runtime/wasm/studio-pages-editor.mjs'
 import { byId, button, download, icon, message, tag } from './dom'
-import { maxScript, parseSteps, STEP_COMMANDS } from './steps.mjs'
+import { parseSteps, STEP_COMMANDS } from './steps.mjs'
 
 type Step=ReturnType<typeof parseSteps>[number]
+const pageCore=makeStudioPagesEditorCore({})
 const editor=byId<HTMLTextAreaElement>('script')
 const results=byId('results')
 const status=byId('test-state')
@@ -11,7 +13,6 @@ const file=byId<HTMLInputElement>('test-file')
 const run=button('run'), stop=button('stop')
 const pause=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms))
 const inside=(n:number,extent:number)=>n===1?extent-.5:n*extent
-const KNOWN_COMMANDS=new Set<string>(STEP_COMMANDS.map(c=>c.command))
 
 export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(text:string)=>void,
     confirmReset:()=>Promise<boolean>) {
@@ -23,16 +24,17 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
   function highlight() {
     const lines=editor.value.split('\n')
     const numbers=byId('numbers'),syntax=byId('syntax')
-    numbers.textContent=lines.map((_,i)=>i+1).join('\n')
+    numbers.textContent=pageCore.line_numbers(editor.value)
+    const tokens=JSON.parse(pageCore.highlight_script_json(editor.value)) as
+      {comment:boolean,start?:string,end?:string,class?:string}[]
     const fragment=document.createDocumentFragment()
-    for(const line of lines) {
-      const [,start,end]=line.match(/^(\s*\S*)(.*)$/s)!
-      if(start.trim().startsWith('#'))fragment.append(tag('span',line,'comment'))
-      else {
-        const arg=end.trim()
-        const cls=arg.startsWith('"')?'quoted':/^(?:portrait|landscape|open|closed|light|dark|system|[A-Za-z][A-Za-z0-9]*)$/.test(arg)?'keyword':'number'
-        fragment.append(tag('b',start),tag('span',end,cls))
-      }
+    for(let i=0;i<lines.length;i++) {
+      const token=tokens[i]
+      if(token.comment)fragment.append(tag('span',lines[i],'comment'))
+      else fragment.append(
+        tag('b',token.start??''),
+        tag('span',token.end??'',token.class??'number'),
+      )
       fragment.append('\n')
     }
     syntax.replaceChildren(fragment)
@@ -44,21 +46,16 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
   }
   function currentLineBounds() {
     const pos=typeof editor.selectionStart==='number'?editor.selectionStart:editor.value.length
-    const start=editor.value.lastIndexOf('\n',pos-1)+1
-    const next=editor.value.indexOf('\n',pos)
-    const end=next<0?editor.value.length:next
-    return {pos,start,end,line:editor.value.slice(start,end)}
+    return JSON.parse(pageCore.line_bounds_json(editor.value,pos)) as
+      {pos:number,start:number,end:number,line:string}
   }
   function applyHint(item:(typeof STEP_COMMANDS)[number]) {
     if(controller)return
-    const {start,end}=currentLineBounds()
-    const before=editor.value.slice(0,start)
-    const after=editor.value.slice(end)
-    const snippet=item.insert
-    editor.value=before+snippet+after
-    const quoteAt=snippet.indexOf('""')
-    const caret=start+(quoteAt>=0?quoteAt+1:snippet.length)
-    editor.setSelectionRange(caret,caret)
+    const pos=typeof editor.selectionStart==='number'?editor.selectionStart:editor.value.length
+    const result=JSON.parse(pageCore.apply_snippet_json(editor.value,pos,item.insert)) as
+      {value:string,caret:number}
+    editor.value=result.value
+    editor.setSelectionRange(result.caret,result.caret)
     update()
     editor.focus?.({preventScroll:true})
   }
@@ -66,15 +63,8 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
     if(!hints)return
     if(controller){hints.hidden=true;activeMatches=[];return}
     const {pos,start,line}=currentLineBounds()
-    const typed=line.slice(0,Math.max(0,pos-start))
-    const trimmed=typed.trimStart()
-    if(!trimmed||trimmed.startsWith('#')||/\s/.test(trimmed)){
-      hints.hidden=true
-      activeMatches=[]
-      return
-    }
-    const prefix=trimmed.toLowerCase()
-    const matches=STEP_COMMANDS.filter(item=>item.command.startsWith(prefix)&&(!KNOWN_COMMANDS.has(prefix)||item.command!==prefix||line.trim()===prefix)).slice(0,5)
+    const names=JSON.parse(pageCore.hint_matches(line,Math.max(0,pos-start))) as string[]
+    const matches=STEP_COMMANDS.filter(item=>names.includes(item.command)).slice(0,5)
     if(!matches.length){hints.hidden=true;activeMatches=[];return}
     activeMatches=matches
     const frag=document.createDocumentFragment()
@@ -145,9 +135,9 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
     file.value=''
     if(!selected)return
     try {
-      if(selected.size>maxScript*4)throw Error('Choose a shorter test file.')
+      if(!pageCore.script_file_size_valid(selected.size))throw Error('Choose a shorter test file.')
       const text=new TextDecoder('utf-8',{fatal:true}).decode(await selected.arrayBuffer())
-      if(text.length>maxScript || text.includes('\0'))throw Error('Choose a plain-text test with at most 16,384 characters.')
+      if(!pageCore.script_valid(text))throw Error('Choose a plain-text test with at most 16,384 characters.')
       if(!controller && current===key)changeScript(text)
     } catch(error){notice(message(error))}
   }
@@ -325,7 +315,7 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
         if(job.signal.aborted)return
         const row=tag('li')
         row.dataset.state='running'
-        row.append(tag('i',String(step.line)),tag('span',step.command==='type'?'type ••••':step.text))
+        row.append(tag('i',String(step.line)),tag('span',pageCore.step_display(step.command,step.text)))
         results.append(row)
         results.scrollTop=results.scrollHeight
         summary('Running '+(i+1)+' of '+steps.length)
@@ -358,10 +348,12 @@ export function testEditor(sim:Simulator, change:(action:string)=>void, notice:(
     },
     insert(step:string) {
       if(controller)return notice('Stop the test to add steps.')
-      const next=[editor.value.trimEnd(),step].filter(Boolean).join('\n')
-      if(next.length>maxScript)return notice('The test is full.')
-      editor.value=next
-      editor.setSelectionRange(next.length,next.length)
+      const result=JSON.parse(pageCore.insert_step_json(editor.value,step)) as
+        {ok:boolean,value?:string,caret?:number,error?:string}
+      if(!result.ok)return notice(result.error??'The test is full.')
+      editor.value=result.value??''
+      const caret=result.caret??0
+      editor.setSelectionRange(caret,caret)
       editor.scrollTop=editor.scrollHeight
       update()
       editor.focus({preventScroll:true})

@@ -7,6 +7,19 @@ pub struct BuildError {
     pub message: str,
 }
 
+@derive(Copy)
+pub struct WasmStats {
+    pub raw: u64,
+    pub gzip: u64,
+    pub brotli: u64,
+    pub imports: u64,
+}
+
+pub struct PackageResult {
+    pub name: str,
+    pub passed: bool,
+}
+
 fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { BuildError } {
     try {
         std.sys.Fs.exists(path)?
@@ -35,6 +48,14 @@ fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BuildError } {
 fn fs_write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { BuildError } {
     try {
         std.sys.write_text(path, text)?
+    } catch {
+        error => fail BuildError { message: "Cannot write ${path}: ${error}" }
+    }
+}
+
+fn fs_write(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.write(path, bytes)?
     } catch {
         error => fail BuildError { message: "Cannot write ${path}: ${error}" }
     }
@@ -170,6 +191,64 @@ fn package_name(manifest: str, fallback: str) -> str {
     fallback.clone()
 }
 
+fn valid_opt_level(opt: str) -> bool {
+    opt == "0" || opt == "1" || opt == "2" || opt == "3" || opt == "s" || opt == "z"
+}
+
+fn choose_opt(abi: AbiInfo, override: Option<str>) -> str fails { BuildError } {
+    let chosen = if override is .Some(value) {
+        value.clone()
+    } else if abi.opt is .Some(value) {
+        value.clone()
+    } else {
+        "s"
+    };
+    if !valid_opt_level(chosen) {
+        fail BuildError { message: "Invalid Blood optimization level \"${chosen}\" (expected 0, 1, 2, 3, s, or z)" }
+    };
+    chosen
+}
+
+fn parse_compression_sizes(text: str) -> (u64, u64) fails { BuildError } {
+    let parts = text.trim().split(" ");
+    if parts.len() != 2u64 {
+        fail BuildError { message: "Invalid compression size report output" }
+    };
+    let gzip = try {
+        std.num.parse_u64(parts[0])?
+    } catch {
+        _ => fail BuildError { message: "Invalid gzip size report output" }
+    };
+    let brotli = try {
+        std.num.parse_u64(parts[1])?
+    } catch {
+        _ => fail BuildError { message: "Invalid brotli size report output" }
+    };
+    (gzip, brotli)
+}
+
+fn compression_sizes(bytes: Vec<u8>, temp_path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { BuildError } {
+    defer fs_remove_if_exists(temp_path)?;
+    fs_write(temp_path, bytes)?;
+    let cmd = std.sys.command("node");
+    std.sys.arg(mut cmd, "-e");
+    std.sys.arg(mut cmd, "const fs=require('node:fs'),z=require('node:zlib'),b=fs.readFileSync(process.argv[1]);process.stdout.write(z.gzipSync(b).length+' '+z.brotliCompressSync(b).length)");
+    std.sys.arg(mut cmd, temp_path);
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        error => fail BuildError { message: "Cannot run node for --size-report: ${error}" }
+    };
+    if !exit_ok(output.status) {
+        fail BuildError { message: "Size report compression failed: ${output.stderr}" }
+    };
+    parse_compression_sizes(output.stdout)?
+}
+
+fn size_line(label: str, raw: u64, gzip: u64, brotli: u64, imports: u64) -> str {
+    "size(wasm) ${label} · raw ${raw} bytes, gzip ${gzip} bytes, brotli ${brotli} bytes, ${imports} host imports"
+}
+
 fn count_newlines(text: str) -> u64 {
     let count = 0u64;
     for index in 0..text.len() {
@@ -256,7 +335,7 @@ fn contains_string(items: Vec<str>, wanted: str) -> bool {
     false
 }
 
-fn build_native(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+priv fn build_native(blood_bin: str, root: str, check: bool, quiet: bool, name: str, pkg_dir: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
     let manifest = fs_read_text("${pkg_dir}/package.blood")?;
     let pkg_name = package_name(manifest, name);
     let out_path = "${root}/dist/blood/${name}";
@@ -264,11 +343,19 @@ fn build_native(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str)
         let args = Vec.new<str>();
         args.push("check");
         let output = run_command(blood_bin, args, pkg_dir)?;
-        print_output(output)?;
+        if quiet {
+            if !output.stderr.is_empty() {
+                stderr_bytes(std.bytes.of_str(output.stderr))?
+            }
+        } else {
+            print_output(output)?
+        };
         if !exit_ok(output.status) {
             fail BuildError { message: "blood check failed for ${name}" }
         };
-        stdout_line("blood(native) ${name} · checked")?
+        if !quiet {
+            stdout_line("blood(native) ${name} · checked")?
+        }
     } else {
         let args = Vec.new<str>();
         args.push("build");
@@ -277,17 +364,26 @@ fn build_native(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str)
         args.push("-o");
         args.push(out_path);
         let output = run_command(blood_bin, args, pkg_dir)?;
-        print_output(output)?;
+        if quiet {
+            if !output.stderr.is_empty() {
+                stderr_bytes(std.bytes.of_str(output.stderr))?
+            }
+        } else {
+            print_output(output)?
+        };
         if !exit_ok(output.status) {
             fail BuildError { message: "blood build failed for ${name}" }
         };
-        stdout_line("blood(native) ${name} · built -> dist/blood/${name}")?
+        if !quiet {
+            stdout_line("blood(native) ${name} · built -> dist/blood/${name}")?
+        }
     }
 }
 
-fn build_wasm(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str, abi_path: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+priv fn build_wasm(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str, abi_path: str, opt_override: Option<str>, size_report: bool, json_output: bool) -> WasmStats needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
     let abi_text = fs_read_text(abi_path)?;
     let abi = parse_abi(abi_text)?;
+    let opt = choose_opt(abi, opt_override)?;
     let manifest = fs_read_text("${pkg_dir}/package.blood")?;
     let pkg_name = package_name(manifest, name);
     let pid = std.sys.Process.pid();
@@ -301,6 +397,8 @@ fn build_wasm(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str, a
     args.push("--emit");
     args.push("cdylib");
     args.push("--release");
+    args.push("--opt");
+    args.push(opt);
     args.push("-o");
     args.push(temp_wasm.clone());
     let output = run_command(blood_bin, args, pkg_dir)?;
@@ -340,7 +438,7 @@ fn build_wasm(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str, a
         name.clone()
     };
     let file = "runtime/wasm/${out_name}.mjs";
-    let encoded = std.enc.base64_str(wasm_bytes, std.enc.Base64.Standard);
+    let encoded = std.enc.base64_str(wasm.bytes, std.enc.Base64.Standard);
     let result = "// Generated from blood/${name}/ by scripts/compile-blood.mjs.\nimport { bloodModule } from '../blood-host.mjs'\nexport default bloodModule('${encoded}', ${abi.json})\n";
     if check {
         if !(fs_exists(file)?) {
@@ -355,10 +453,22 @@ fn build_wasm(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str, a
         fs_write_text(temp_file, result)?;
         fs_rename(temp_file, file)?
     };
-    stdout_line("blood(wasm) ${name} · ${wasm_bytes.len()} Wasm bytes, ${wasm.imports.len()} host imports")?
+    if !json_output {
+        stdout_line("blood(wasm) ${name} · ${wasm.bytes.len()} Wasm bytes, ${wasm.imports.len()} host imports")?
+    };
+    let stats = WasmStats { raw: wasm.bytes.len(), gzip: 0u64, brotli: 0u64, imports: wasm.imports.len() };
+    if size_report {
+        let (gzip_size, brotli_size) = compression_sizes(wasm.bytes, temp_wasm)?;
+        if !json_output {
+            stdout_line(size_line(name, wasm.bytes.len(), gzip_size, brotli_size, wasm.imports.len()))?
+        };
+        WasmStats { raw: wasm.bytes.len(), gzip: gzip_size, brotli: brotli_size, imports: wasm.imports.len() }
+    } else {
+        stats
+    }
 }
 
-priv fn build_package(blood_bin: str, root: str, check: bool, native_only: bool, name: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+priv fn build_package(blood_bin: str, root: str, check: bool, native_only: bool, name: str, opt_override: Option<str>, size_report: bool, json_output: bool) -> Option<WasmStats> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
     if !valid_package_name(name) {
         fail BuildError { message: "Invalid Blood package name: ${name}" }
     };
@@ -366,12 +476,198 @@ priv fn build_package(blood_bin: str, root: str, check: bool, native_only: bool,
     let abi_path = "${pkg_dir}/abi.json";
     let has_abi = fs_exists(abi_path)?;
     if has_abi && native_only {
-        return
+        return .None
     };
     if has_abi {
-        build_wasm(blood_bin, root, check, name, pkg_dir, abi_path)?
+        let stats = build_wasm(blood_bin, root, check, name, pkg_dir, abi_path, opt_override, size_report, json_output)?;
+        .Some(stats)
     } else {
-        build_native(blood_bin, root, check, name, pkg_dir)?
+        build_native(blood_bin, root, check, json_output, name, pkg_dir)?;
+        .None
+    }
+}
+
+priv fn list_json(requested: Vec<str>, all_dirs: Vec<str>) -> () needs { std.sys.Fs, std.sys.Stdio } fails { BuildError } {
+    let names = if requested.len() > 0u64 { requested } else { all_dirs };
+    let out = "[";
+    for index in 0..names.len() {
+        if index > 0u64 { out.push(",") };
+        let name = names[index];
+        let kind = if fs_exists("blood/${name}/abi.json")? { "wasm" } else { "native" };
+        let lines = count_blood_lines_in("blood/${name}")?;
+        let item = "{";
+        let first = true;
+        first = json_kv_str(mut item, first, "name", name);
+        first = json_kv_str(mut item, first, "kind", kind);
+        first = json_kv_num(mut item, first, "lines", lines);
+        let _ = first;
+        item.push("}");
+        out.push(item);
+    };
+    out.push("]");
+    stdout_line(out)?
+}
+
+priv fn wasm_stats_json(name: str, stats: WasmStats) -> str {
+    let item = "{";
+    let first = true;
+    first = json_kv_str(mut item, first, "name", name);
+    first = json_kv_num(mut item, first, "raw", stats.raw);
+    first = json_kv_num(mut item, first, "gzip", stats.gzip);
+    first = json_kv_num(mut item, first, "brotli", stats.brotli);
+    first = json_kv_num(mut item, first, "imports", stats.imports);
+    let _ = first;
+    item.push("}");
+    item
+}
+
+priv fn size_report_json(names: Vec<str>, stats: Vec<WasmStats>, totals: WasmStats) -> str {
+    let modules = "[";
+    for index in 0..names.len() {
+        if index > 0u64 { modules.push(",") };
+        modules.push(wasm_stats_json(names[index], stats[index]));
+    };
+    modules.push("]");
+    let totals_obj = "{";
+    let first = true;
+    first = json_kv_num(mut totals_obj, first, "raw", totals.raw);
+    first = json_kv_num(mut totals_obj, first, "gzip", totals.gzip);
+    first = json_kv_num(mut totals_obj, first, "brotli", totals.brotli);
+    first = json_kv_num(mut totals_obj, first, "imports", totals.imports);
+    let _ = first;
+    totals_obj.push("}");
+    let out = "{";
+    let object_first = true;
+    object_first = json_kv_raw(mut out, object_first, "modules", modules);
+    object_first = json_kv_raw(mut out, object_first, "packages", modules);
+    object_first = json_kv_raw(mut out, object_first, "totals", totals_obj);
+    let _ = object_first;
+    out.push("}");
+    out
+}
+
+priv fn package_report_json(action: str, results: Vec<PackageResult>, passed: u64, failed: u64) -> str {
+    let entries = "[";
+    for index in 0..results.len() {
+        if index > 0u64 { entries.push(",") };
+        let result = results[index];
+        let status = if result.passed { "passed" } else { "failed" };
+        let item = "{";
+        let first = true;
+        first = json_kv_str(mut item, first, "name", result.name);
+        first = json_kv_str(mut item, first, "status", status);
+        let _ = first;
+        item.push("}");
+        entries.push(item);
+    };
+    entries.push("]");
+    let summary = "{";
+    let first = true;
+    first = json_kv_num(mut summary, first, "total", passed + failed);
+    first = json_kv_num(mut summary, first, "passed", passed);
+    first = json_kv_num(mut summary, first, "failed", failed);
+    let _ = first;
+    summary.push("}");
+    let out = "{";
+    let object_first = true;
+    object_first = json_kv_str(mut out, object_first, "command", action);
+    object_first = json_kv_raw(mut out, object_first, "packages", entries);
+    object_first = json_kv_raw(mut out, object_first, "summary", summary);
+    let _ = object_first;
+    out.push("}");
+    out
+}
+
+priv fn run_audit_safety(requested: Vec<str>, all_dirs: Vec<str>, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { BuildError } {
+    let names = if requested.len() > 0u64 { requested } else { all_dirs };
+    let packages = Vec.new<SafetyPackage>();
+    let total_unsafe = 0u64;
+    let total_c = 0u64;
+    let total_cpp = 0u64;
+    let total_files = 0u64;
+    for index in 0..names.len() {
+        let name = names[index];
+        if !valid_package_name(name) {
+            fail BuildError { message: "Invalid Blood package name: ${name}" }
+        };
+        let metrics = scan_safety_package("blood/${name}")?;
+        total_unsafe = total_unsafe + metrics.unsafe_occurrences;
+        total_c = total_c + metrics.c_files;
+        total_cpp = total_cpp + metrics.cpp_files;
+        total_files = total_files + metrics.files_scanned;
+        packages.push(SafetyPackage { name: name.clone(), metrics: metrics });
+    };
+    let totals = SafetyMetrics {
+        unsafe_occurrences: total_unsafe,
+        c_files: total_c,
+        cpp_files: total_cpp,
+        files_scanned: total_files,
+    };
+    if as_json {
+        stdout_line(safety_report_json(packages, totals))?
+    } else {
+        for index in 0..packages.len() {
+            let pkg = packages[index];
+            let c_cpp = pkg.metrics.c_files + pkg.metrics.cpp_files;
+            stdout_line("safety ${pkg.name} · ${pkg.metrics.unsafe_occurrences} std.Unsafe occurrences, ${c_cpp} .c/.cpp files")?
+        };
+        let total_c_cpp = totals.c_files + totals.cpp_files;
+        stdout_line("safety total · ${totals.unsafe_occurrences} std.Unsafe occurrences, ${total_c_cpp} .c/.cpp files")?
+    };
+    0u8
+}
+
+priv fn run_package_action(blood_bin: str, action: str, only_with_tests: bool, requested: Vec<str>, all_dirs: Vec<str>, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+    let candidates = if requested.len() > 0u64 { requested } else { all_dirs };
+    let names = Vec.new<str>();
+    for index in 0..candidates.len() {
+        let name = candidates[index];
+        if !valid_package_name(name) {
+            fail BuildError { message: "Invalid Blood package name: ${name}" }
+        };
+        if !only_with_tests || fs_exists("blood/${name}/src/lib_tests.blood")? {
+            names.push(name.clone())
+        }
+    };
+    let results = Vec.new<PackageResult>();
+    let passed = 0u64;
+    let failed = 0u64;
+    for index in 0..names.len() {
+        let name = names[index];
+        let args = Vec.new<str>();
+        args.push(action.clone());
+        let output = run_command(blood_bin, args, "blood/${name}")?;
+        let ok = exit_ok(output.status);
+        if as_json {
+            if !output.stderr.is_empty() {
+                stderr_bytes(std.bytes.of_str(output.stderr))?
+            }
+        } else {
+            print_output(output)?
+        };
+        if ok {
+            passed = passed + 1u64
+        } else {
+            failed = failed + 1u64
+        };
+        if !as_json {
+            if ok {
+                stdout_line("${action} ${name} · passed")?
+            } else {
+                stdout_line("${action} ${name} · failed")?
+            }
+        };
+        results.push(PackageResult { name: name.clone(), passed: ok });
+    };
+    if as_json {
+        stdout_line(package_report_json(action, results, passed, failed))?
+    } else {
+        stdout_line("${action} total · ${passed} passed, ${failed} failed")?
+    };
+    if failed > 0u64 {
+        1u8
+    } else {
+        0u8
     }
 }
 
@@ -380,25 +676,68 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     let check = false;
     let native_only = false;
     let list = false;
+    let json = false;
+    let audit_safety = false;
+    let lint_command = false;
+    let test_command = false;
+    let size_report = false;
+    let opt_override: Option<str> = .None;
     let requested = Vec.new<str>();
-    for arg in args {
+    let arg_index = 0u64;
+    while arg_index < args.len() {
+        let arg = args[arg_index];
         if arg == "--check" {
             check = true
         } else if arg == "--native" {
             native_only = true
         } else if arg == "--list" {
             list = true
+        } else if arg == "--json" {
+            json = true
+        } else if arg == "--audit-safety" {
+            audit_safety = true
+        } else if arg == "--lint" {
+            lint_command = true
+        } else if arg == "--test" {
+            test_command = true
+        } else if arg == "--size-report" {
+            size_report = true
+        } else if arg.starts_with("--opt=") {
+            opt_override = .Some(arg[6u64..arg.len()].clone())
+        } else if arg == "--opt" {
+            if arg_index + 1u64 >= args.len() {
+                fail BuildError { message: "Missing value for --opt" }
+            };
+            arg_index = arg_index + 1u64;
+            opt_override = .Some(args[arg_index].clone())
         } else if !arg.starts_with("--") {
             requested.push(arg.clone())
-        }
+        };
+        arg_index = arg_index + 1u64
+    };
+    if opt_override is .Some(value) && !valid_opt_level(value) {
+        fail BuildError { message: "Invalid Blood optimization level \"${value}\" (expected 0, 1, 2, 3, s, or z)" }
     };
     if !(fs_exists("blood")?) {
         stdout_line("No blood/ directory yet.")?;
         return 0u8
     };
     let all_dirs = list_package_names()?;
+    if audit_safety {
+        return run_audit_safety(requested, all_dirs, json)?
+    };
+    if lint_command {
+        let blood_bin = find_blood_binary()?;
+        return run_package_action(blood_bin, "lint", false, requested, all_dirs, json)?
+    };
+    if test_command {
+        let blood_bin = find_blood_binary()?;
+        return run_package_action(blood_bin, "test", true, requested, all_dirs, json)?
+    };
     if list {
-        if requested.len() > 0u64 {
+        if json {
+            list_json(requested, all_dirs)?
+        } else if requested.len() > 0u64 {
             for name in requested {
                 let kind = if fs_exists("blood/${name}/abi.json")? { "wasm" } else { "native" };
                 let lines = count_blood_lines_in("blood/${name}")?;
@@ -418,8 +757,33 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     let blood_bin = find_blood_binary()?;
     fs_make_dir_all("${root}/runtime/wasm")?;
     fs_make_dir_all("${root}/dist/blood")?;
+    let total_raw = 0u64;
+    let total_gzip = 0u64;
+    let total_brotli = 0u64;
+    let total_imports = 0u64;
+    let json_size = size_report && json;
+    let module_names = Vec.new<str>();
+    let module_stats = Vec.new<WasmStats>();
     for name in dirs {
-        build_package(blood_bin, root, check, native_only, name)?
+        let stats = build_package(blood_bin, root, check, native_only, name, opt_override, size_report, json_size)?;
+        if stats is .Some(value) {
+            if size_report {
+                total_raw = total_raw + value.raw;
+                total_gzip = total_gzip + value.gzip;
+                total_brotli = total_brotli + value.brotli;
+                total_imports = total_imports + value.imports;
+                module_names.push(name.clone());
+                module_stats.push(value)
+            }
+        }
+    };
+    if size_report {
+        let totals = WasmStats { raw: total_raw, gzip: total_gzip, brotli: total_brotli, imports: total_imports };
+        if json {
+            stdout_line(size_report_json(module_names, module_stats, totals))?
+        } else {
+            stdout_line(size_line("total", total_raw, total_gzip, total_brotli, total_imports))?
+        }
     };
     0u8
 }

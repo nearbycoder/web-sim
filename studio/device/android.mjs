@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import {
   deviceId, deviceWork, installFailure, java, listDevices, packageId, selectedDevice, verifyApk,
 } from './android/adb.mjs'
+import makeStudioDeviceAdb from '../../runtime/wasm/studio-device-adb.mjs'
 import { attach, breakpointArgs } from './android/debugger.mjs'
+
+const deviceAdb = makeStudioDeviceAdb({})
 
 export async function androidDevices() {
   try { return await listDevices() }
@@ -53,7 +56,7 @@ async function appProcess(adb, id, signal) {
     signal?.throwIfAborted()
     throw new Error(`Open ${id} on the selected device before attaching the debugger.`, { cause: error })
   }
-  if (!/^[1-9]\d{0,9}$/.test(pid)) throw new Error(`Couldn't identify one running process for ${id}.`)
+  if (!deviceAdb.pid_valid(pid)) throw new Error(`Couldn't identify one running process for ${id}.`)
   try {
     await adb(['shell', 'run-as', id, 'id', '-u'], { signal })
   } catch (error) {
@@ -75,8 +78,8 @@ export async function debugAndroid({ device, app, breakpoints = [], signal, onEv
   signal?.throwIfAborted()
   // Let ADB allocate a new port atomically. Finish reading its answer even
   // during cancellation so that we can always remove our own listener.
-  const port = await adb(['forward', '--no-rebind', 'tcp:0', 'jdwp:' + pid])
-  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535)
+  const port = await adb(['forward', '--no-rebind', 'tcp:0', deviceAdb.jdwp_target(pid)])
+  if (!deviceAdb.port_valid(port))
     throw new Error('ADB did not allocate a local debugger port.')
   let session, pending = []
   try {

@@ -3,27 +3,25 @@ import type { SystemPage } from './launcher'
 import { project } from './display'
 import { deviceRules as oil } from '../runtime/devices.mjs'
 import makeDevice from '../runtime/wasm/device.mjs'
+import makeWebLauncherCore from '../runtime/wasm/web-launcher-core.mjs'
 
 export type Edge = 'top'|'bottom'|'left'|'right'
 type Mode = 'app'|'home'|'recents'|'next'|'previous'|'back'|'notifications'|'quick'|'cancel'
 type PinchDispatchMode = 'pointer'|'multiTouch'|'pinch'|'scroll'
+const core = makeWebLauncherCore({})
 const milli = (value:number) => Math.round(value*1000)
 const stamp = (e:PointerEvent) => milli(e.timeStamp||0)
-const clamp = (value:number, low:number, high:number) => Math.min(high, Math.max(low, value))
+const clamp = (value:number, low:number, high:number) => core.clamp_f64(value, low, high)
 
 export function mirrorPoint(p:Point, center:Point, display:Pick<Display,'px'|'py'>):Point {
   return {
-    x: oil.mirror_axis(milli(p.x), milli(center.x), milli(display.px)) / 1000,
-    y: oil.mirror_axis(milli(p.y), milli(center.y), milli(display.py)) / 1000,
+    x: core.mirror_point_x(p.x, center.x, display.px),
+    y: core.mirror_point_y(p.y, center.y, display.py),
   }
 }
 
 export function pinchPoints(center:Point, radius:number, angleRad:number, display:Pick<Display,'px'|'py'>):[Point,Point] {
-  const dx = Math.cos(angleRad) * radius
-  const dy = Math.sin(angleRad) * radius
-  const p1:Point = { x: clamp(center.x + dx, 0, display.px), y: clamp(center.y + dy, 0, display.py) }
-  const p2:Point = { x: clamp(center.x - dx, 0, display.px), y: clamp(center.y - dy, 0, display.py) }
-  return [p1, p2]
+  return JSON.parse(core.pinch_points(center.x, center.y, radius, angleRad, display.px, display.py)) as [Point,Point]
 }
 
 export type PinchStep = { t:number, scale:number, rotation:number, p1:Point, p2:Point }
@@ -31,28 +29,34 @@ export type PinchStep = { t:number, scale:number, rotation:number, p1:Point, p2:
 export function computePinchSequence(opts:{
   scale:number, center:Point, display:Pick<Display,'px'|'py'>, steps?:number, rotationDeg?:number
 }):PinchStep[] {
-  const scale = clamp(Number.isFinite(opts.scale) ? opts.scale : 1, 0.1, 10)
-  const steps = Math.max(2, Math.min(60, Math.round(opts.steps ?? 12)))
-  const rotationRad = ((Number.isFinite(opts.rotationDeg) ? opts.rotationDeg! : 0) * Math.PI) / 180
-  const minDim = Math.max(40, Math.min(opts.display.px, opts.display.py))
-  const edgeRoom = Math.min(opts.center.x, opts.display.px - opts.center.x, opts.center.y, opts.display.py - opts.center.y)
-  const maxR = Math.max(24, Math.min(minDim * 0.44, edgeRoom > 20 ? edgeRoom - 2 : minDim * 0.38))
-  const startRadius = scale >= 1
-    ? Math.max(14, Math.min(minDim * 0.16, maxR / Math.min(scale, 3.5)))
-    : Math.max(24, Math.min(minDim * 0.30, maxR))
-  const endRadius = clamp(startRadius * scale, 10, maxR)
-  const baseAngle = -Math.PI / 4
-  const out:PinchStep[] = []
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps
-    const r = startRadius + (endRadius - startRadius) * t
-    const curScale = 1 + (scale - 1) * t
-    const curRot = rotationRad * t
-    const [p1, p2] = pinchPoints(opts.center, r, baseAngle + curRot, opts.display)
-    out.push({ t, scale: curScale, rotation: curRot, p1, p2 })
-  }
-  return out
+  return JSON.parse(core.compute_pinch_sequence(
+    opts.scale, opts.center.x, opts.center.y, opts.display.px, opts.display.py,
+    opts.steps ?? 12, opts.rotationDeg ?? 0,
+  )) as PinchStep[]
 }
+
+// Pure pointer velocity, fling/inertia integration and page snapping adapters.
+export function pointerVelocity(dx:number, dy:number, dtMs:number) {
+  const vx=core.pointer_velocity_x(dx, dy, dtMs), vy=core.pointer_velocity_y(dx, dy, dtMs)
+  return { vx, vy, active:Math.abs(vx)>0 || Math.abs(vy)>0 }
+}
+export function flingStep(velocity:number, dtSeconds:number, rate=core.deceleration_rate()) {
+  return {
+    delta:core.fling_delta(velocity, dtSeconds, rate),
+    velocity:core.fling_next_velocity(velocity, dtSeconds, rate),
+    active:core.fling_active(velocity, dtSeconds, rate),
+  }
+}
+export function inertiaStep(position:number, velocity:number, dtSeconds:number,
+  rate=core.deceleration_rate(), stop=core.fling_stop_velocity()) {
+  return {
+    position:core.inertia_position(position, velocity, dtSeconds, rate, stop),
+    velocity:core.inertia_velocity(velocity, dtSeconds, rate, stop),
+    active:Math.abs(core.inertia_velocity(velocity, dtSeconds, rate, stop))>0,
+  }
+}
+export const pageSnapIndex=(offset:number,velocity:number,pageSize:number,count:number,projection=.16)=>
+  core.page_snap_index(offset,velocity,pageSize,count,projection)
 
 export function navigationEdge(p:Point,d:Display,apple:boolean,legacy:boolean):Edge|undefined {
   const b=d.exact
@@ -243,8 +247,8 @@ export class Gestures {
     const center=this.altHover?.center ?? { x:m.px/2, y:m.py/2 }
     const p1=this.altHover && e.shiftKey ? this.altHover.p1 : p
     const p2=this.altHover && e.shiftKey ? this.altHover.p2 : mirrorPoint(p, center, m)
-    const startDist=Math.max(1, Math.hypot(p1.x - p2.x, p1.y - p2.y))
-    const startAngle=Math.atan2(p1.y - p2.y, p1.x - p2.x)
+    const startDist=Math.max(1, core.pinch_distance(p1.x, p1.y, p2.x, p2.y))
+    const startAngle=core.pinch_angle(p1.x, p1.y, p2.x, p2.y)
     const mode=selectPinchMode(session)
     this.input.setPointerCapture?.(e.pointerId)
     this.altHover=undefined
@@ -277,12 +281,13 @@ export class Gestures {
       active.p2=mirrorPoint(p, active.center, m)
     }
     active.lastPointer=p
-    const dist=Math.hypot(active.p1.x - active.p2.x, active.p1.y - active.p2.y)
-    const nextScale=Math.max(0.05, dist / active.startDist)
+    const geometry=JSON.parse(core.pinch_geometry(active.p1.x, active.p1.y, active.p2.x, active.p2.y,
+      active.startDist, active.startAngle)) as {scale:number,rotation:number}
+    const nextScale=geometry.scale
     const deltaScale=nextScale - active.lastScale
     active.lastScale=nextScale
     active.scale=nextScale
-    active.rotation=Math.atan2(active.p1.y - active.p2.y, active.p1.x - active.p2.x) - active.startAngle
+    active.rotation=geometry.rotation
     this.showDualReticles(active.p1, active.p2, m, true)
     try {
       this.dispatchPinch(active.session, active.mode, 'move', active.p1, active.p2, active.center, active.scale, active.rotation, deltaScale)
@@ -305,9 +310,9 @@ export class Gestures {
     } finally {
       this.host.log('pinch', {
         phase,
-        scale: Math.round(active.scale * 1000) / 1000,
-        rotation: Math.round((active.rotation * 180 / Math.PI) * 100) / 100,
-        center: { x: Math.round(active.center.x), y: Math.round(active.center.y) },
+        scale: core.round_scale(active.scale),
+        rotation: core.round_rotation_deg(active.rotation),
+        center: { x: core.round_js(active.center.x), y: core.round_js(active.center.y) },
         mode: active.mode,
       })
     }
@@ -352,9 +357,9 @@ export class Gestures {
       this.dispatchPinch(session, mode, 'end', last.p1, last.p2, center, last.scale, last.rotation, 0)
       this.host.log('pinch', {
         phase: 'end',
-        scale: Math.round(last.scale * 1000) / 1000,
-        rotation: Math.round((last.rotation * 180 / Math.PI) * 100) / 100,
-        center: { x: Math.round(center.x), y: Math.round(center.y) },
+        scale: core.round_scale(last.scale),
+        rotation: core.round_rotation_deg(last.rotation),
+        center: { x: core.round_js(center.x), y: core.round_js(center.y) },
         mode,
       })
       return {

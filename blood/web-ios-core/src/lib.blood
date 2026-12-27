@@ -1,0 +1,879 @@
+// Pure zero-unsafe, zero-host-import iOS web-host core for Web Sim.
+// Owns surface/viewport geometry, worker RPC message validation and
+// classification, frame-budget pacing, and accessibility snapshot
+// normalization extracted from web/ios.ts and web/ios-worker.mjs.
+// All geometry uses logical points (f64); multi-value results are written
+// as IEEE-754 bit patterns into the 64-cell workspace.
+namespace web_ios_core;
+
+const CELL_COUNT: u64 = 64u64;
+const U64_MAX: u64 = 18446744073709551615u64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
+const MAX_SAFE_U64: u64 = 9007199254740991u64;
+const I32_MAX_U64: u64 = 2147483647u64;
+
+// Surface clipping workspace slots.
+const CLIP_X1: u64 = 0u64;
+const CLIP_Y1: u64 = 1u64;
+const CLIP_X2: u64 = 2u64;
+const CLIP_Y2: u64 = 3u64;
+const CLIP_WIDTH: u64 = 4u64;
+const CLIP_HEIGHT: u64 = 5u64;
+
+// UIKit scroll geometry workspace slots.
+const SCROLL_MAX_X: u64 = 0u64;
+const SCROLL_MAX_Y: u64 = 1u64;
+const SCROLL_NEXT_X: u64 = 2u64;
+const SCROLL_NEXT_Y: u64 = 3u64;
+
+// Sheet release geometry workspace slots.
+const SHEET_CLAMPED_V: u64 = 0u64;
+const SHEET_TRAVEL: u64 = 1u64;
+const SHEET_START_PROGRESS: u64 = 2u64;
+const SHEET_DISMISS_V: u64 = 3u64;
+const SHEET_DELTA: u64 = 4u64;
+const SHEET_FROM: u64 = 5u64;
+const SHEET_ACTIVE: u64 = 6u64;
+
+const A11Y_LIMIT: u64 = 800u64;
+const A11Y_SEPARATOR: str = " · ";
+const A11Y_DEFAULT_SEPARATOR: str = " · ";
+
+// Worker message internal classes.
+const INTERNAL_NETWORK: u64 = 1u64;
+const INTERNAL_DELAY: u64 = 2u64;
+const INTERNAL_MOTION: u64 = 3u64;
+
+// Incoming worker message classes (0 = ordinary guest message).
+const MSG_TIMELINE: u64 = 1u64;
+const MSG_SELECTION: u64 = 2u64;
+const MSG_AUDIO_ENDED: u64 = 3u64;
+const MSG_WEBVIEW_MESSAGE: u64 = 4u64;
+const MSG_WEBVIEW_NAVIGATION: u64 = 5u64;
+const MSG_SLIDER: u64 = 6u64;
+const MSG_ROW_SWIPE: u64 = 7u64;
+const MSG_PINCH: u64 = 8u64;
+const MSG_ROTATION: u64 = 9u64;
+const MSG_WEBVIEW_EVAL_RESULT: u64 = 10u64;
+const MSG_BIOMETRICS: u64 = 11u64;
+const MSG_LOCATION: u64 = 12u64;
+const MSG_ENVIRONMENT: u64 = 13u64;
+const MSG_MOTION: u64 = 14u64;
+const MSG_SHAKE: u64 = 15u64;
+const MSG_OPEN_URL: u64 = 16u64;
+const MSG_ASYNC_IMAGE: u64 = 17u64;
+const MSG_CLIPBOARD: u64 = 18u64;
+const MSG_SCROLL_GEOMETRY: u64 = 19u64;
+
+// Worker -> host message classes (0 = routed by worker_route).
+const HOST_AUDIO: u64 = 1u64;
+const HOST_WEBVIEW_EVAL: u64 = 2u64;
+const HOST_REPLY: u64 = 3u64;
+const HOST_NOTIFICATION: u64 = 4u64;
+const HOST_CANCEL_NOTIFICATION: u64 = 5u64;
+const HOST_PERMISSION: u64 = 6u64;
+const HOST_AUTHENTICATION: u64 = 7u64;
+const HOST_EXTERNAL: u64 = 8u64;
+const HOST_ERROR: u64 = 9u64;
+const HOST_FRAME: u64 = 10u64;
+const HOST_EVENTS: u64 = 11u64;
+
+// ---------------------------------------------------------------------------
+// Byte, text, and numeric helpers
+
+fn bytes_text(data: [u8]) -> str {
+    std.text.from_utf8_slice(data) ?? ""
+}
+
+fn write_text(text: str, mut out: [u8]) -> u32 {
+    let n = text.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count {
+        out[i] = text.byte(i);
+    };
+    count.to_u32()
+}
+
+fn is_finite(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if is_finite(value) { value } else { fallback }
+}
+
+fn nonneg_finite(value: f64) -> f64 {
+    if is_finite(value) && value > 0.0 { value } else { 0.0 }
+}
+
+fn min_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+fn max_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+fn clamp_f(value: f64, low: f64, high: f64) -> f64 {
+    if value < low { low } else { if value > high { high } else { value } }
+}
+
+fn clamp01(value: f64) -> f64 {
+    clamp_f(value, 0.0, 1.0)
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn contains_text(hay: str, needle: str) -> bool {
+    let n = needle.len();
+    if n == 0u64 { return true }
+    if n > hay.len() { return false }
+    let limit = hay.len() - n;
+    let i = 0u64;
+    while i <= limit {
+        let j = 0u64;
+        let ok = true;
+        while j < n && ok {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false;
+            } else {
+                j = j + 1u64;
+            };
+        };
+        if ok { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn utf8_width(lead: u8) -> u64 {
+    if lead < 0x80u8 { 1u64 }
+    else if (lead & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (lead & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (lead & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}
+
+fn utf16_units_str(text: str) -> u64 {
+    let units = 0u64;
+    let i = 0u64;
+    let n = text.len();
+    while i < n {
+        let width = utf8_width(text.byte(i));
+        if width == 4u64 { units = units + 2u64 } else { units = units + 1u64 };
+        i = i + width;
+    };
+    units
+}
+
+fn prefix_units(text: str, limit: u64) -> str {
+    let n = text.len();
+    let i = 0u64;
+    let units = 0u64;
+    while i < n {
+        let width = utf8_width(text.byte(i));
+        let add = if width == 4u64 { 2u64 } else { 1u64 };
+        if units + add > limit { break };
+        units = units + add;
+        let next = i + width;
+        i = if next > n { n } else { next };
+    };
+    text[0..i].clone()
+}
+
+fn normalize_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    let started = false;
+    let pending_space = false;
+    for i in 0..text.len() {
+        let b = text.byte(i);
+        if is_space_byte(b) {
+            if started { pending_space = true };
+        } else {
+            if pending_space {
+                out.push_byte(32u8);
+                pending_space = false;
+            };
+            out.push_byte(b);
+            if !started { started = true };
+        };
+    };
+    out.to_str() ?? ""
+}
+
+fn put_real(mut ws: [u64], index: u64, value: f64) {
+    if index < ws.len() { ws[index] = std.f64.to_bits(value) };
+}
+
+// ---------------------------------------------------------------------------
+// Surface and viewport geometry
+
+fn display_flags_impl(pad: bool, landscape: bool, open: bool, rotated: bool) -> u64 {
+    let p = if pad { 1u64 } else { 0u64 };
+    let l = if landscape { 2u64 } else { 0u64 };
+    let o = if open { 4u64 } else { 0u64 };
+    let r = if rotated { 8u64 } else { 0u64 };
+    p | l | o | r
+}
+
+@export("display_flags")
+pub fn display_flags(pad: bool, landscape: bool, open: bool, rotated: bool) -> u64 {
+    display_flags_impl(pad, landscape, open, rotated)
+}
+
+@export("display_flags_mask")
+pub fn display_flags_mask(pad: bool, landscape: bool, open: bool, rotated: bool) -> u64 {
+    display_flags_impl(pad, landscape, open, rotated)
+}
+
+@export("display_scale_x")
+pub fn display_scale_x(px: f64, width: f64) -> f64 {
+    if is_finite(px) && is_finite(width) && width != 0.0 { px / width } else { 0.0 }
+}
+
+@export("display_scale_y")
+pub fn display_scale_y(py: f64, height: f64) -> f64 {
+    if is_finite(py) && is_finite(height) && height != 0.0 { py / height } else { 0.0 }
+}
+
+// Clip hosted-view bounds to the display viewport. Writes X1, Y1, X2, Y2,
+// width and height (slots 0..5) and reports whether the clipped area is
+// non-empty.
+@export("surface_clip_geometry")
+pub fn surface_clip_geometry(mut ws: [u64], x: f64, y: f64, width: f64,
+    height: f64, viewport_w: f64, viewport_h: f64) -> bool {
+    let bx = finite_or(x, 0.0);
+    let by = finite_or(y, 0.0);
+    let bw = finite_or(width, 0.0);
+    let bh = finite_or(height, 0.0);
+    let vw = nonneg_finite(viewport_w);
+    let vh = nonneg_finite(viewport_h);
+    let x1 = max_f(0.0, bx);
+    let y1 = max_f(0.0, by);
+    let x2 = min_f(vw, bx + bw);
+    let y2 = min_f(vh, by + bh);
+    let cw = max_f(0.0, x2 - x1);
+    let ch = max_f(0.0, y2 - y1);
+    put_real(mut ws, CLIP_X1, x1);
+    put_real(mut ws, CLIP_Y1, y1);
+    put_real(mut ws, CLIP_X2, x2);
+    put_real(mut ws, CLIP_Y2, y2);
+    put_real(mut ws, CLIP_WIDTH, cw);
+    put_real(mut ws, CLIP_HEIGHT, ch);
+    cw > 0.0 && ch > 0.0
+}
+
+@export("webview_bounds_geometry")
+pub fn webview_bounds_geometry(mut ws: [u64], x: f64, y: f64, width: f64,
+    height: f64, viewport_w: f64, viewport_h: f64) -> bool {
+    surface_clip_geometry(mut ws, x, y, width, height, viewport_w, viewport_h)
+}
+
+@export("webview_offscreen_width")
+pub fn webview_offscreen_width(width: f64) -> f64 {
+    if is_finite(width) && width > 0.0 { width } else { 800.0 }
+}
+
+@export("webview_offscreen_height")
+pub fn webview_offscreen_height(height: f64) -> f64 {
+    if is_finite(height) && height > 0.0 { height } else { 600.0 }
+}
+
+@export("webview_layout_hidden")
+pub fn webview_layout_hidden(modal_covered: bool, has_rect: bool,
+    width: f64, height: f64) -> bool {
+    modal_covered || !has_rect || !is_finite(width) || !is_finite(height) ||
+        width <= 0.0 || height <= 0.0
+}
+
+@export("webview_host_hidden")
+pub fn webview_host_hidden(modal_covered: bool, sheet_depth: u64,
+    width: f64, height: f64) -> bool {
+    modal_covered || sheet_depth > 0u64 || !is_finite(width) || !is_finite(height) ||
+        width <= 0.0 || height <= 0.0
+}
+
+@export("webview_modal_covered")
+pub fn webview_modal_covered(alert: bool, menu: bool, closing_menu: bool,
+    date_active: bool, picker: bool, browser: bool, closing_sheet: bool,
+    nav_dir: bool, edge_back: bool) -> bool {
+    alert || menu || closing_menu || date_active || picker || browser ||
+        closing_sheet || nav_dir || edge_back
+}
+
+@export("max_sheet_depth")
+pub fn max_sheet_depth(current: u64, next: u64) -> u64 {
+    if current > next { current } else { next }
+}
+
+@export("nav_rank")
+pub fn nav_rank(can_go_back: bool, direct_top_count: u64) -> u64 {
+    let back = if can_go_back { 1u64 } else { 0u64 };
+    back + direct_top_count
+}
+
+@export("sheet_detent_delta")
+pub fn sheet_detent_delta(width: f64, height: f64, left: f64, right: f64,
+    top: f64, bottom: f64, keyboard_height: f64) -> f64 {
+    let span = width - left - right;
+    let wide = span > 600.0 && height > 520.0;
+    let room = max_f(0.0, height - top - 8.0);
+    let medium_h = min_f(room, min_f(max_f(390.0, height * 0.56), 820.0));
+    let diff = max_f(0.0, room - medium_h);
+    if wide {
+        diff / 2.0
+    } else {
+        max_f(0.0, diff - max_f(0.0, keyboard_height - bottom))
+    }
+}
+
+@export("sheet_dismiss_travel")
+pub fn sheet_dismiss_travel(height: f64) -> f64 {
+    max_f(1.0, min_f(480.0, finite_or(height, 0.0) * 0.65))
+}
+
+@export("sheet_dismiss_start_progress")
+pub fn sheet_dismiss_start_progress(offset: f64, height: f64) -> f64 {
+    let travel = sheet_dismiss_travel(height);
+    clamp_f(1.0 - max_f(0.0, finite_or(offset, 0.0)) / travel, 0.05, 1.0)
+}
+
+@export("sheet_dismiss_velocity")
+pub fn sheet_dismiss_velocity(velocity_y: f64, height: f64) -> f64 {
+    let clamped = clamp_f(finite_or(velocity_y, 0.0), -2500.0, 2500.0);
+    0.0 - max_f(0.0, clamped) / sheet_dismiss_travel(height)
+}
+
+@export("sheet_release_from_offset")
+pub fn sheet_release_from_offset(offset: f64, action_code: u64, delta: f64) -> f64 {
+    if action_code == 1u64 { delta + offset }
+    else if action_code == 2u64 { offset - delta }
+    else { offset }
+}
+
+@export("sheet_release_active")
+pub fn sheet_release_active(from: f64, velocity_y: f64) -> bool {
+    let clamped = clamp_f(finite_or(velocity_y, 0.0), -2500.0, 2500.0);
+    from.abs() >= 0.25 || clamped.abs() >= 10.0
+}
+
+// Complete sheet release geometry. Action codes: 0 keep, 1 expand,
+// 2 collapse, 3 dismiss. Writes slots 0..6: clamped velocity, dismiss
+// travel, dismiss start progress, dismiss velocity, detent delta, spring
+// start offset and active flag. Returns whether a spring should run.
+@export("sheet_release_geometry")
+pub fn sheet_release_geometry(mut ws: [u64], width: f64, height: f64,
+    left: f64, right: f64, top: f64, bottom: f64, keyboard_height: f64,
+    offset: f64, velocity_y: f64, action_code: u64) -> bool {
+    let clamped = clamp_f(finite_or(velocity_y, 0.0), -2500.0, 2500.0);
+    let travel = sheet_dismiss_travel(height);
+    let progress = sheet_dismiss_start_progress(offset, height);
+    let dismiss_v = 0.0 - max_f(0.0, clamped) / travel;
+    let delta = sheet_detent_delta(width, height, left, right, top, bottom, keyboard_height);
+    let from = sheet_release_from_offset(finite_or(offset, 0.0), action_code, delta);
+    let active = action_code != 3u64 && sheet_release_active(from, clamped);
+    put_real(mut ws, SHEET_CLAMPED_V, clamped);
+    put_real(mut ws, SHEET_TRAVEL, travel);
+    put_real(mut ws, SHEET_START_PROGRESS, progress);
+    put_real(mut ws, SHEET_DISMISS_V, dismiss_v);
+    put_real(mut ws, SHEET_DELTA, delta);
+    put_real(mut ws, SHEET_FROM, from);
+    put_real(mut ws, SHEET_ACTIVE, if active { 1.0 } else { 0.0 });
+    active
+}
+
+@export("scroll_max_offset")
+pub fn scroll_max_offset(content: f64, viewport: f64) -> f64 {
+    let c = nonneg_finite(content);
+    let v = nonneg_finite(viewport);
+    max_f(0.0, c - v)
+}
+
+@export("scroll_clamp_offset")
+pub fn scroll_clamp_offset(offset: f64, delta: f64, content: f64, viewport: f64) -> f64 {
+    let max_offset = scroll_max_offset(content, viewport);
+    let next = finite_or(offset, 0.0) + finite_or(delta, 0.0);
+    clamp_f(next, 0.0, max_offset)
+}
+
+// Resolve a UIKit scroll drag. Writes maxX, maxY, nextX and nextY
+// (slots 0..3) and reports whether either axis moved.
+@export("uikit_scroll_geometry")
+pub fn uikit_scroll_geometry(mut ws: [u64], offset_x: f64, offset_y: f64,
+    dx: f64, dy: f64, content_w: f64, content_h: f64,
+    container_w: f64, container_h: f64) -> bool {
+    let max_x = scroll_max_offset(content_w, container_w);
+    let max_y = scroll_max_offset(content_h, container_h);
+    let cur_x = finite_or(offset_x, 0.0);
+    let cur_y = finite_or(offset_y, 0.0);
+    let next_x = clamp_f(cur_x + finite_or(dx, 0.0), 0.0, max_x);
+    let next_y = clamp_f(cur_y + finite_or(dy, 0.0), 0.0, max_y);
+    put_real(mut ws, SCROLL_MAX_X, max_x);
+    put_real(mut ws, SCROLL_MAX_Y, max_y);
+    put_real(mut ws, SCROLL_NEXT_X, next_x);
+    put_real(mut ws, SCROLL_NEXT_Y, next_y);
+    next_x != cur_x || next_y != cur_y
+}
+
+// Scroll geometry zones: 0 top, 1 bottom, 2 middle.
+@export("scroll_zone")
+pub fn scroll_zone(offset_y: f64, max_offset: f64) -> u64 {
+    if offset_y < 140.0 { 0u64 }
+    else if max_offset - offset_y < 80.0 { 1u64 }
+    else { 2u64 }
+}
+
+@export("scroll_zone_should_emit")
+pub fn scroll_zone_should_emit(last_zone: u64, next_zone: u64) -> bool {
+    !(last_zone == 2u64 && next_zone == 2u64)
+}
+
+@export("scroll_content_height")
+pub fn scroll_content_height(max_offset: f64, viewport_height: f64) -> f64 {
+    finite_or(max_offset, 0.0) + finite_or(viewport_height, 0.0)
+}
+
+@export("scroll_geometry_debounce_ms")
+pub fn scroll_geometry_debounce_ms() -> u64 { 120u64 }
+
+@export("scroll_zone_top_threshold")
+pub fn scroll_zone_top_threshold() -> f64 { 140.0 }
+
+@export("scroll_zone_bottom_threshold")
+pub fn scroll_zone_bottom_threshold() -> f64 { 80.0 }
+
+@export("slider_inset")
+pub fn slider_inset(width: f64) -> f64 {
+    min_f(14.0, max_f(0.0, width) * 0.15)
+}
+
+@export("slider_span")
+pub fn slider_span(width: f64) -> f64 {
+    max_f(1.0, width - slider_inset(width) * 2.0)
+}
+
+@export("slider_ratio")
+pub fn slider_ratio(point_x: f64, bounds_x: f64, bounds_width: f64) -> f64 {
+    let inset = slider_inset(bounds_width);
+    let span = slider_span(bounds_width);
+    clamp01((finite_or(point_x, 0.0) - (bounds_x + inset)) / span)
+}
+
+@export("row_swipe_on_actions")
+pub fn row_swipe_on_actions(point_x: f64, point_y: f64, bounds_x: f64,
+    bounds_y: f64, bounds_w: f64, bounds_h: f64, total: f64) -> bool {
+    point_y >= bounds_y && point_y <= bounds_y + bounds_h &&
+        point_x >= bounds_x + bounds_w - total && point_x <= bounds_x + bounds_w
+}
+
+@export("row_swipe_distance_ok")
+pub fn row_swipe_distance_ok(dx: f64, dy: f64) -> bool {
+    let dist = (dx * dx + dy * dy).sqrt();
+    dist >= 6.0
+}
+
+@export("row_swipe_direction_ok")
+pub fn row_swipe_direction_ok(dx: f64, dy: f64, open: bool) -> bool {
+    dx.abs() > dy.abs() && (open || dx <= 0.0)
+}
+
+@export("row_swipe_begin_drag")
+pub fn row_swipe_begin_drag(start_x: f64, start_y: f64, point_x: f64,
+    point_y: f64, open: bool) -> bool {
+    let dx = point_x - start_x;
+    let dy = point_y - start_y;
+    row_swipe_distance_ok(dx, dy) && row_swipe_direction_ok(dx, dy, open)
+}
+
+@export("row_swipe_offset")
+pub fn row_swipe_offset(start_x: f64, point_x: f64, bounds_width: f64,
+    total: f64, open: bool) -> f64 {
+    let base = if open { total } else { 0.0 };
+    clamp_f(base + start_x - point_x, 0.0, max_f(0.0, bounds_width))
+}
+
+@export("row_swipe_full_action")
+pub fn row_swipe_full_action(offset: f64, bounds_width: f64, full: bool) -> bool {
+    full && offset > bounds_width * 0.6
+}
+
+@export("row_swipe_should_open")
+pub fn row_swipe_should_open(offset: f64, bounds_width: f64, total: f64, full: bool) -> bool {
+    !row_swipe_full_action(offset, bounds_width, full) && offset > total / 2.0
+}
+
+@export("sprite_touch_inside")
+pub fn sprite_touch_inside(point_x: f64, point_y: f64, bounds_x: f64,
+    bounds_y: f64, bounds_w: f64, bounds_h: f64) -> bool {
+    point_x >= bounds_x && point_y >= bounds_y &&
+        point_x < bounds_x + bounds_w && point_y < bounds_y + bounds_h
+}
+
+@export("edge_side")
+pub fn edge_side(rtl: bool) -> f64 {
+    if rtl { -1.0 } else { 1.0 }
+}
+
+@export("edge_back_progress")
+pub fn edge_back_progress(progress: f64) -> f64 {
+    clamp01(finite_or(progress, 0.0))
+}
+
+@export("edge_back_velocity")
+pub fn edge_back_velocity(velocity_x: f64, width: f64, commit: bool) -> f64 {
+    let w = max_f(1.0, finite_or(width, 1.0));
+    let v = finite_or(velocity_x, 0.0) / w;
+    if commit { max_f(0.0, v) } else { v }
+}
+
+@export("nav_dim_alpha")
+pub fn nav_dim_alpha(progress: f64) -> f64 {
+    0.16 * (1.0 - edge_back_progress(progress))
+}
+
+@export("nav_forward_alpha")
+pub fn nav_forward_alpha(progress: f64) -> f64 {
+    0.16 * edge_back_progress(progress)
+}
+
+@export("nav_shadow_alpha")
+pub fn nav_shadow_alpha(progress: f64) -> f64 {
+    0.28 * (1.0 - edge_back_progress(progress) * 0.5)
+}
+
+@export("nav_parallax_offset")
+pub fn nav_parallax_offset(width: f64, progress: f64) -> f64 {
+    (1.0 - edge_back_progress(progress)) * finite_or(width, 0.0) * 0.28
+}
+
+// ---------------------------------------------------------------------------
+// Worker RPC message validation and classification
+
+@export("message_kind_valid")
+pub fn message_kind_valid(type_buf: [u8]) -> bool {
+    utf16_units_str(bytes_text(type_buf)) <= 32u64
+}
+
+@export("message_kind")
+pub fn message_kind(type_buf: [u8], mut out: [u8]) -> u32 {
+    if message_kind_valid(type_buf) { write_text(bytes_text(type_buf), mut out) } else { 0u32 }
+}
+
+@export("message_coalescable_kind")
+pub fn message_coalescable_kind(kind_buf: [u8]) -> bool {
+    let kind = bytes_text(kind_buf);
+    kind == "input" || kind == "scrollGeometry" || kind == "slider" ||
+        kind == "rowSwipe" || kind == "pinch" || kind == "rotation" ||
+        kind == "environment" || kind == "motion" || kind == "touch" ||
+        kind == "audio" || kind == "biometrics" || kind == "location" ||
+        kind == "selection" || kind == "webViewMessage" ||
+        kind == "webViewNavigation" || kind == "webViewEvalResult" ||
+        kind == "webview" || kind == "shake" || kind == "openURL"
+}
+
+@export("message_internal_network")
+pub fn message_internal_network() -> u64 { INTERNAL_NETWORK }
+
+@export("message_internal_delay")
+pub fn message_internal_delay() -> u64 { INTERNAL_DELAY }
+
+@export("message_internal_motion")
+pub fn message_internal_motion() -> u64 { INTERNAL_MOTION }
+
+@export("message_coalescable")
+pub fn message_coalescable(internal: u64, kind_buf: [u8]) -> bool {
+    internal == INTERNAL_NETWORK || internal == INTERNAL_DELAY ||
+        message_coalescable_kind(kind_buf)
+}
+
+@export("frame_should_coalesce")
+pub fn frame_should_coalesce(internal: u64, kind_buf: [u8],
+    pending_messages: u64, has_pending_frame: bool) -> bool {
+    message_coalescable(internal, kind_buf) &&
+        (pending_messages > 1u64 || has_pending_frame)
+}
+
+fn is_safe_integer_any(value: f64) -> bool {
+    is_finite(value) && value.floor() == value &&
+        value.abs() <= MAX_SAFE_INTEGER
+}
+
+fn is_safe_integer(value: f64) -> bool {
+    is_safe_integer_any(value) && value >= 0.0
+}
+
+@export("message_id_safe")
+pub fn message_id_safe(value: f64) -> bool {
+    is_safe_integer(value)
+}
+
+@export("message_id")
+pub fn message_id(value: f64) -> u64 {
+    if is_safe_integer(value) { value.to_u64() } else { 0u64 }
+}
+
+@export("message_field_key")
+pub fn message_field_key(kind_buf: [u8], input_kind_buf: [u8],
+    identifier_buf: [u8], has_identifier: bool, mut out: [u8]) -> u32 {
+    let kind = bytes_text(kind_buf);
+    if kind != "input" { return 0u32 };
+    let input_kind = bytes_text(input_kind_buf);
+    if utf16_units_str(input_kind) > 32u64 { return 0u32 };
+    let key = std.bytes.Bytes.with_capacity(input_kind.len() + 72u64);
+    key.push_str(input_kind);
+    key.push_byte(47u8);
+    if has_identifier {
+        let id = bytes_text(identifier_buf);
+        key.push_str(prefix_units(id, 64u64));
+    };
+    write_text(key.to_str() ?? "", mut out)
+}
+
+@export("message_watchdog_control")
+pub fn message_watchdog_control(kind_buf: [u8]) -> bool {
+    let kind = bytes_text(kind_buf);
+    kind == "stop" || kind == "start" || kind == "clear" ||
+        kind == "restart" || kind == "pause" || kind == "resume" ||
+        kind == "permission" || kind == "authentication"
+}
+
+@export("frame_watchdog_should_recover")
+pub fn frame_watchdog_should_recover(has_watchdog: bool, has_runtime: bool,
+    is_timeline: bool, internal: u64, kind_buf: [u8]) -> bool {
+    has_watchdog && !has_runtime && !is_timeline && internal == 0u64 &&
+        !message_watchdog_control(kind_buf)
+}
+
+@export("message_type_code")
+pub fn message_type_code(type_buf: [u8]) -> u64 {
+    let kind = bytes_text(type_buf);
+    if kind == "timelineTick" { MSG_TIMELINE }
+    else if kind == "selection" { MSG_SELECTION }
+    else if kind == "audioEnded" { MSG_AUDIO_ENDED }
+    else if kind == "webViewMessage" { MSG_WEBVIEW_MESSAGE }
+    else if kind == "webViewNavigation" { MSG_WEBVIEW_NAVIGATION }
+    else if kind == "slider" { MSG_SLIDER }
+    else if kind == "rowSwipe" { MSG_ROW_SWIPE }
+    else if kind == "pinch" { MSG_PINCH }
+    else if kind == "rotation" { MSG_ROTATION }
+    else if kind == "webViewEvalResult" { MSG_WEBVIEW_EVAL_RESULT }
+    else if kind == "biometrics" { MSG_BIOMETRICS }
+    else if kind == "location" { MSG_LOCATION }
+    else if kind == "environment" { MSG_ENVIRONMENT }
+    else if kind == "motion" { MSG_MOTION }
+    else if kind == "shake" { MSG_SHAKE }
+    else if kind == "openURL" { MSG_OPEN_URL }
+    else if kind == "asyncImage" { MSG_ASYNC_IMAGE }
+    else if kind == "clipboard" { MSG_CLIPBOARD }
+    else if kind == "scrollGeometry" { MSG_SCROLL_GEOMETRY }
+    else { 0u64 }
+}
+
+@export("host_message_code")
+pub fn host_message_code(type_buf: [u8]) -> u64 {
+    let kind = bytes_text(type_buf);
+    if kind == "audio" { HOST_AUDIO }
+    else if kind == "webViewEval" { HOST_WEBVIEW_EVAL }
+    else if kind == "hostReply" { HOST_REPLY }
+    else if kind == "notification" { HOST_NOTIFICATION }
+    else if kind == "cancelNotification" { HOST_CANCEL_NOTIFICATION }
+    else if kind == "permission" { HOST_PERMISSION }
+    else if kind == "authentication" { HOST_AUTHENTICATION }
+    else if kind == "external" { HOST_EXTERNAL }
+    else if kind == "error" { HOST_ERROR }
+    else if kind == "frame" { HOST_FRAME }
+    else if kind == "events" { HOST_EVENTS }
+    else { 0u64 }
+}
+
+@export("touch_message_valid")
+pub fn touch_message_valid(epoch_ok: bool, id: f64, action_is_string: bool,
+    action_buf: [u8], x: f64, y: f64) -> bool {
+    epoch_ok && is_safe_integer(id) && id > 0.0 && action_is_string &&
+        utf16_units_str(bytes_text(action_buf)) <= 8u64 &&
+        is_finite(x) && is_finite(y)
+}
+
+@export("slider_message_valid")
+pub fn slider_message_valid(epoch_ok: bool, id: f64, ratio: f64) -> bool {
+    epoch_ok && is_safe_integer(id) && id > 0.0 && is_finite(ratio)
+}
+
+@export("row_swipe_message_valid")
+pub fn row_swipe_message_valid(epoch_ok: bool, id: f64) -> bool {
+    epoch_ok && is_safe_integer_any(id)
+}
+
+@export("gesture_epoch_valid")
+pub fn gesture_epoch_valid(epoch_supplied: bool, epoch_equal: bool) -> bool {
+    !epoch_supplied || epoch_equal
+}
+
+@export("edit_kind_valid")
+pub fn edit_kind_valid(kind_buf: [u8]) -> bool {
+    utf16_units_str(bytes_text(kind_buf)) <= 32u64
+}
+
+// ---------------------------------------------------------------------------
+// Frame-budget pacing
+
+@export("micros")
+pub fn micros(value: f64, scale: f64) -> u64 {
+    let scaled = value * scale;
+    if !is_finite(scaled) {
+        if scaled > 0.0 { MAX_SAFE_U64 } else { 0u64 }
+    } else {
+        let rounded = scaled.round();
+        if rounded <= 0.0 { 0u64 }
+        else if rounded >= MAX_SAFE_INTEGER { MAX_SAFE_U64 }
+        else { rounded.to_u64() }
+    }
+}
+
+@export("frame_pace_ms")
+pub fn frame_pace_ms() -> u64 { 16u64 }
+
+@export("frame_pace_fallback")
+pub fn frame_pace_fallback(value: f64) -> f64 {
+    if is_finite(value) {
+        if value != 0.0 { value } else { 16.0 }
+    } else if !(value == value) {
+        16.0
+    } else if value > 0.0 {
+        value
+    } else {
+        16.0
+    }
+}
+
+@export("frame_budget_exceeded")
+pub fn frame_budget_exceeded(code_buf: [u8], reason_buf: [u8]) -> bool {
+    bytes_text(code_buf) == "EXECUTION_BUDGET" ||
+        contains_text(bytes_text(reason_buf), "budget")
+}
+
+@export("timeline_interval_ms")
+pub fn timeline_interval_ms(ms: f64) -> u64 {
+    if !is_finite(ms) || ms == 0.0 { return 0u64 };
+    let rounded = ms.round();
+    let bounded = if rounded < 100.0 { 100.0 }
+        else if rounded > 3600000.0 { 3600000.0 }
+        else { rounded };
+    bounded.to_u64()
+}
+
+@export("frame_elapsed_ms")
+pub fn frame_elapsed_ms(now: f64, start: f64) -> f64 {
+    let delta = finite_or(now, 0.0) - finite_or(start, 0.0);
+    (delta * 10.0).round() / 10.0
+}
+
+@export("frame_delay_ms")
+pub fn frame_delay_ms(due_us: u64, now_us: u64) -> u64 {
+    if due_us <= now_us { return 1u64 };
+    let delta = due_us - now_us;
+    let rounded = if delta > U64_MAX - 999u64 { U64_MAX } else { delta + 999u64 };
+    let ms = rounded / 1000u64;
+    if ms > I32_MAX_U64 { I32_MAX_U64 }
+    else if ms == 0u64 { 1u64 }
+    else { ms }
+}
+
+// ---------------------------------------------------------------------------
+// Accessibility snapshot normalization
+
+@export("a11y_limit_units")
+pub fn a11y_limit_units() -> u64 { A11Y_LIMIT }
+
+@export("a11y_separator")
+pub fn a11y_separator(mut out: [u8]) -> u32 {
+    write_text(A11Y_SEPARATOR, mut out)
+}
+
+@export("utf16_units")
+pub fn utf16_units(text_buf: [u8]) -> u64 {
+    utf16_units_str(bytes_text(text_buf))
+}
+
+@export("a11y_truncate")
+pub fn a11y_truncate(text_buf: [u8], limit: u64, mut out: [u8]) -> u32 {
+    let clipped = prefix_units(bytes_text(text_buf), limit);
+    write_text(clipped, mut out)
+}
+
+@export("a11y_normalize_text")
+pub fn a11y_normalize_text(text_buf: [u8], mut out: [u8]) -> u32 {
+    write_text(normalize_text(bytes_text(text_buf)), mut out)
+}
+
+fn label_seen(seen: Vec<str>, label: str) -> bool {
+    for i in 0..seen.len() {
+        if seen[i] == label { return true }
+    };
+    false
+}
+
+fn append_limited(mut out: std.bytes.Bytes, text: str, separator: str, limit: u64) {
+    let units = utf16_units_str(out.to_str() ?? "");
+    if units >= limit { return };
+    if units > 0u64 && separator.len() > 0u64 {
+        let sep_part = prefix_units(separator, limit - units);
+        if sep_part.len() > 0u64 {
+            out.push_str(sep_part);
+            units = units + utf16_units_str(sep_part);
+        };
+    };
+    if units >= limit { return };
+    let text_part = prefix_units(text, limit - units);
+    if text_part.len() > 0u64 {
+        out.push_str(text_part);
+    };
+}
+
+// Normalize the title and NUL-delimited accessibility text list into one
+// label: trim/collapse whitespace, skip empty and duplicate entries, join
+// with the middle-dot separator and cap at `limit` UTF-16 code units.
+// Later entries are not appended after the limit is reached, matching the
+// iOS host's 800-unit aria-label snapshot loop.
+@export("a11y_snapshot")
+pub fn a11y_snapshot(title_buf: [u8], labels_buf: [u8], limit: u64, mut out: [u8]) -> u32 {
+    let result = std.bytes.Bytes.with_capacity(1024u64);
+    let seen = Vec.new<str>();
+    let title = normalize_text(bytes_text(title_buf));
+    if title.len() > 0u64 {
+        append_limited(mut result, title, "", limit);
+        seen.push(title);
+    };
+    let n = labels_buf.len();
+    let start = 0u64;
+    let i = 0u64;
+    while i <= n {
+        if i == n || labels_buf[i] == 0u8 {
+            let units = utf16_units_str(result.to_str() ?? "");
+            if i > start && units < limit {
+                let raw = std.text.from_utf8_slice(labels_buf[start..i]) ?? "";
+                let label = normalize_text(raw);
+                if label.len() > 0u64 && !label_seen(seen, label) {
+                    append_limited(mut result, label, A11Y_SEPARATOR, limit);
+                    seen.push(label);
+                };
+            };
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    write_text(result.to_str() ?? "", mut out)
+}
+
+@export("a11y_snapshot_default")
+pub fn a11y_snapshot_default(title_buf: [u8], labels_buf: [u8], mut out: [u8]) -> u32 {
+    a11y_snapshot(title_buf, labels_buf, A11Y_LIMIT, mut out)
+}
+
+@export("a11y_default_separator")
+pub fn a11y_default_separator(mut out: [u8]) -> u32 {
+    write_text(A11Y_DEFAULT_SEPARATOR, mut out)
+}
+
+@export("core_cell_count")
+pub fn core_cell_count() -> u64 { CELL_COUNT }

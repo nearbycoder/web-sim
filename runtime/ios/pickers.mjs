@@ -2,6 +2,10 @@ import { views, viewCall, viewValue } from './views-wasm.mjs'
 import { Readers } from './readers.mjs'
 import { displayThumbnail } from './image-codecs.mjs'
 import { deliverPhotosSelection } from './photosui.mjs'
+import makePickersCore from '../wasm/ios-pickers-core.mjs'
+
+const pickersCore=makePickersCore({})
+const u64 = value => BigInt(Math.max(0,Math.min(0xffffffff,Math.trunc(Number(value)||0))))
 
 // The same immutable UIImage can appear on many successive editor frames.
 // Let each preview disappear with that image, independently of the guest.
@@ -44,11 +48,13 @@ export class Pickers extends Readers {
   pickerThumbnail(ref,limit=96) {
     const object=this.objects.get(ref),image=object?.name==='UIImage'&&object.value
     if(!image||typeof image!=='object')return
-    if(limit===96||limit>96&&image.width<=96&&image.height<=96)return image.thumbnail??=displayThumbnail(image)
+    const requested=Number.isFinite(limit)?Math.max(0,Math.min(0xffffffff,Math.trunc(limit))):96
+    const target=Number(pickersCore.thumbnail_target(u64(image.width),u64(image.height),u64(requested)))
+    if(target===96)return image.thumbnail??=displayThumbnail(image)
     let cached=previews.get(image)
     if(!cached)previews.set(image,cached=new Map())
-    if(!cached.has(limit))cached.set(limit,displayThumbnail(image,limit))
-    return cached.get(limit)
+    if(!cached.has(target))cached.set(target,displayThumbnail(image,target))
+    return cached.get(target)
   }
 
   pickerImage(ref) {
@@ -57,6 +63,13 @@ export class Pickers extends Readers {
   }
 
   pickerResult(id,files=[]) {
+    const picker=this.activePicker
+    if(picker&&picker.id===id&&picker.kind!=='photo'&&Array.isArray(files)) {
+      const limit=Number.isInteger(picker.limit)&&picker.limit>0?picker.limit:32
+      if(!pickersCore.picker_count_ok(BigInt(files.length),BigInt(limit))) {
+        throw new RangeError('Invalid picker selection count')
+      }
+    }
     this.bumpMutation?.()
     if(deliverPhotosSelection(this,id,files))return true
     return viewCall({guest:this,id,files,picker:this.activePicker},views.complete_picker)

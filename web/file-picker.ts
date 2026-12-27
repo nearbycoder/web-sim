@@ -1,5 +1,6 @@
 import {button,el,icon} from './dom'
 import makePrompt from '../runtime/wasm/fileprompt.mjs'
+import makeFilePickerCore from '../runtime/wasm/web-file-picker-core.mjs'
 
 export type Picker={id:number,kind:'photo'|'file',accept:string[],multiple:boolean,limit:number}
 type AndroidPicker=Omit<Picker,'kind'>&{kind:'media'|'document',maxBytes:number,maxTotalBytes:number}
@@ -20,7 +21,8 @@ export const SAMPLE_PHOTOS:readonly SamplePhotoSpec[]=Object.freeze([
   Object.freeze({id:'portrait',label:'Portrait',filename:'portrait.png',mimeType:'image/png',description:'Studio portrait silhouette with bokeh'}),
 ])
 const sampleById=new Map<SamplePhotoId,SamplePhotoSpec>(SAMPLE_PHOTOS.map(s=>[s.id,s]))
-const bytes=(n:number)=>n%1048576===0?n/1048576+' MiB':n%1024===0?n/1024+' KiB':n.toLocaleString()+' bytes'
+const core=makeFilePickerCore({})
+const bytes=(n:number):string=>core.format_size(n)
 
 // Pure-JS valid PNG encoder (uncompressed zlib stored blocks + CRC32/Adler32)
 // so procedural sample generation produces real, verifiable PNG bytes even in
@@ -329,7 +331,7 @@ export async function generateSampleImage(id:SamplePhotoId,width=320,height=240)
     const fw=Math.min(w,96),fh=Math.min(h,72)
     pngBytes=encodeRgbaPng(fw,fh,renderSamplePixels(id,fw,fh))
   }
-  return {name:spec.filename,type:spec.mimeType,bytes:pngBytes}
+  return {name:core.safe_filename(spec.filename),type:spec.mimeType,bytes:pngBytes}
 }
 
 type ActivePicker={
@@ -384,9 +386,9 @@ export async function respondToActivePicker(input:PickerRespondInput):Promise<Pi
   if (input.sample) {
     selections=[await generateSampleImage(input.sample)]
   } else if (input.files&&input.files.length) {
-    selections=input.files
+    selections=input.files.map(f=>({...f,name:core.safe_filename(f.name)}))
   } else if (input.file) {
-    selections=[input.file]
+    selections=[{...input.file,name:core.safe_filename(input.file.name)}]
   } else {
     throw new Error('picker_respond requires sample, file, or cancel.')
   }
@@ -411,7 +413,7 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
   }
   const heading=el('h1',ui.picker_setup(picker.kind,picker.multiple,picker.limit))
   if(android)ui.android_limits(picker.maxBytes,picker.maxTotalBytes)
-  const limit=ui.picker_limit(),accept=picker.accept.join(',')
+  const limit=ui.picker_limit(),accept=picker.accept.map((rule:string)=>core.normalize_mime(rule)).join(',')
   const perFile=bytes(ui.picker_per_file()),total=bytes(ui.picker_total())
   const fmt=(s:string)=>s.replace('%n',String(limit)).replace('%s',perFile).replace('%t',total)
   heading.id='guest-picker-title'
@@ -440,6 +442,7 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
   status.setAttribute('role','status')
 
   let closed=false
+  let reading=false
   const close=(files:Selection[])=>{
     if (closed||!dialog.open) return
     closed=true
@@ -450,10 +453,16 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
     reply(files)
   }
 
-  const validateEntries=(entries:{size:number,type:string}[],open:boolean)=>{
-    ui.selection_begin(entries.length)
-    for (const entry of entries) ui.selection_add(entry.size,entry.type,accept)
-    const result=ui.selection_result(open)
+  const validateEntries=(entries:{name:string,size:number,type:string}[],open:boolean)=>{
+    const ordered=[...entries].sort((a,b)=>core.compare_names(a.name,b.name))
+    let total=0,item=0
+    for (const entry of ordered) {
+      total+=entry.size
+      if (entry.size>item) item=entry.size
+    }
+    const typesOk=ordered.every(entry=>core.accept_matches(entry.name,entry.type,accept))
+    const result=core.selection_status(ordered.length,limit,total,ui.picker_total(),item,android?ui.picker_per_file():0,typesOk,reading) as string
+    if (result==='ready'&&open) reading=true
     return {result,error:fmt(ui.picker_error(result))}
   }
 
@@ -469,7 +478,7 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
     if (closed||!dialog.open||field.disabled) return null
     if (selectedSamples.size>0) {
       const ids=[...selectedSamples]
-      const {result,error}=validateEntries(ids.map(()=>({size:4096,type:'image/png'})),open)
+      const {result,error}=validateEntries(ids.map(id=>{const sample=sampleById.get(id)!;return {name:sample.filename,size:4096,type:sample.mimeType}}),open)
       status.textContent=error || (ids.length===1
         ? 'Selected sample: '+sampleById.get(ids[0])!.label
         : `Selected ${ids.length} simulated photos`)
@@ -478,7 +487,7 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
       return result==='ready'?{kind:'samples' as const,ids}:null
     }
     const selected=Array.from(field.files||[])
-    const {result,error}=validateEntries(selected.map(f=>({size:f.size,type:f.type})),open)
+    const {result,error}=validateEntries(selected.map(f=>({name:f.name,size:f.size,type:f.type})),open)
     status.textContent=error
     field.setAttribute('aria-invalid',String(!!error))
     done.disabled=result!=='ready'
@@ -526,11 +535,11 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
       if (choice.kind==='samples') {
         values=await Promise.all(choice.ids.map(id=>generateSampleImage(id)))
       } else {
-        values=await Promise.all(choice.selected.map(async f=>({name:f.name,type:f.type,bytes:new Uint8Array(await f.arrayBuffer())})))
+        values=await Promise.all(choice.selected.map(async f=>({name:core.safe_filename(f.name),type:f.type,bytes:new Uint8Array(await f.arrayBuffer())})))
       }
     } catch {
       if (closed||!dialog.open) return
-      ui.selection_retry()
+      reading=false
       field.disabled=false
       field.setAttribute('aria-invalid','true')
       status.textContent=ui.picker_error('read')
@@ -558,7 +567,7 @@ export function filePrompt(app:string,picker:Picker|AndroidPicker,reply:(files:S
     limit,
     accept:[...picker.accept],
     dialog,
-    validate:(items:Selection[])=>validateEntries(items.map(i=>({size:i.bytes.byteLength,type:i.type})),false).error,
+    validate:(items:Selection[])=>validateEntries(items.map(i=>({name:i.name,size:i.bytes.byteLength,type:i.type})),false).error,
     respond:close,
   }
   dialog.showModal()

@@ -1,0 +1,379 @@
+namespace android_sqlite_core;
+
+fn t_text(data: [u8], n: u32) -> str {
+    std.text.from_utf8_slice(data[0..n.to_u64()]) ?? ""
+}
+
+fn t_bytes_eq_str(data: [u8], n: u32, expected: str) -> bool {
+    if n.to_u64() != expected.len() { return false }
+    let i = 0u64;
+    while i < expected.len() {
+        if data[i] != expected.byte(i) { return false };
+        i = i + 1u64
+    };
+    true
+}
+
+fn t_put_u32le(mut b: [u8], off: u64, v: u64) {
+    b[off] = (v & 255u64).to_u8();
+    b[off + 1u64] = ((v >> 8u64) & 255u64).to_u8();
+    b[off + 2u64] = ((v >> 16u64) & 255u64).to_u8();
+    b[off + 3u64] = ((v >> 24u64) & 255u64).to_u8();
+}
+
+test "statement classification covers DML, DDL, pragmas, transactions and CTEs" {
+    assert statement_kind(b"") == STMT_EMPTY;
+    assert statement_kind(b"  -- comment\n/* block */") == STMT_EMPTY;
+    assert statement_kind(b"SELECT 1") == STMT_SELECT;
+    assert statement_kind(b"  select * from users where name='FROM'") == STMT_SELECT;
+    assert statement_kind(b"WITH cte AS (SELECT 1) SELECT * FROM cte") == STMT_SELECT;
+    assert statement_kind(b"WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<3) DELETE FROM t") == STMT_DELETE;
+    assert statement_kind(b"EXPLAIN QUERY PLAN SELECT 1") == STMT_SELECT;
+    assert statement_kind(b"VALUES(1),(2)") == STMT_SELECT;
+    assert statement_kind(b"INSERT INTO t VALUES(1)") == STMT_INSERT;
+    assert statement_kind(b"INSERT OR REPLACE INTO t VALUES(1)") == STMT_INSERT;
+    assert statement_kind(b"REPLACE INTO t VALUES(1)") == STMT_INSERT;
+    assert statement_kind(b"UPDATE t SET a=1") == STMT_UPDATE;
+    assert statement_kind(b"DELETE FROM t WHERE a=1") == STMT_DELETE;
+    assert statement_kind(b"PRAGMA user_version=7") == STMT_PRAGMA;
+    assert statement_kind(b"CREATE TABLE t(a)") == STMT_DDL;
+    assert statement_kind(b"CREATE UNIQUE INDEX i ON t(a)") == STMT_DDL;
+    assert statement_kind(b"ALTER TABLE t ADD COLUMN b") == STMT_DDL;
+    assert statement_kind(b"DROP TABLE IF EXISTS t") == STMT_DDL;
+    assert statement_kind(b"BEGIN IMMEDIATE TRANSACTION") == STMT_BEGIN;
+    assert statement_kind(b"START TRANSACTION") == STMT_BEGIN;
+    assert statement_kind(b"COMMIT TRANSACTION") == STMT_COMMIT;
+    assert statement_kind(b"END") == STMT_COMMIT;
+    assert statement_kind(b"ROLLBACK TO SAVEPOINT s") == STMT_ROLLBACK;
+    assert statement_kind(b"ATTACH DATABASE ':memory:' AS aux") == STMT_OTHER;
+
+    let out = [0u8; 32];
+    let n = classify_statement(b"SELECT 1", mut out);
+    assert t_text(out, n) == "SELECT";
+    n = classify_statement(b"CREATE TABLE t(a)", mut out);
+    assert t_text(out, n) == "DDL";
+    n = statement_kind_name(STMT_ROLLBACK, mut out);
+    assert t_text(out, n) == "ROLLBACK";
+    n = statement_kind_name(99u64, mut out);
+    assert t_text(out, n) == "EMPTY";
+
+    assert statement_is_write(STMT_INSERT);
+    assert statement_is_write(STMT_DDL);
+    assert !statement_is_write(STMT_SELECT);
+    assert statement_is_transaction(STMT_BEGIN);
+    assert statement_is_transaction(STMT_COMMIT);
+    assert statement_is_transaction(STMT_ROLLBACK);
+    assert !statement_is_transaction(STMT_PRAGMA);
+
+    assert !sql_has_nul(b"SELECT 1");
+    assert sql_has_nul(b"SELECT \x00 1");
+    assert sql_limit(0u64) == 1048576u64;
+    assert sql_limit(1u64) == 32768u64;
+    assert sql_limit(3u64) == 999u64;
+    assert sql_limit(5u64) == 65535u64;
+    assert sql_limit(99u64) == 0u64;
+}
+
+test "table extraction normalizes quoted, qualified and DDL targets" {
+    let out = [0u8; 128];
+    let n = statement_table(b"SELECT * FROM Users WHERE x=1", mut out);
+    assert t_text(out, n) == "users";
+    n = statement_table(b"SELECT * FROM main.\"Users\" AS u JOIN posts p ON p.u=u.id", mut out);
+    assert t_text(out, n) == "main.users";
+    n = statement_table(b"WITH c AS (SELECT * FROM hidden) SELECT * FROM \"Main\".\"Orders\"", mut out);
+    assert t_text(out, n) == "main.orders";
+    n = statement_table(b"INSERT OR IGNORE INTO main.notes VALUES(1)", mut out);
+    assert t_text(out, n) == "main.notes";
+    n = statement_table(b"REPLACE INTO notes VALUES(1)", mut out);
+    assert t_text(out, n) == "notes";
+    n = statement_table(b"UPDATE OR FAIL \"Items\" SET a=1", mut out);
+    assert t_text(out, n) == "items";
+    n = statement_table(b"DELETE FROM [Main].[Items] WHERE a=1", mut out);
+    assert t_text(out, n) == "main.items";
+    n = statement_table(b"CREATE TEMP TABLE IF NOT EXISTS \"Notes\"(a)", mut out);
+    assert t_text(out, n) == "notes";
+    n = statement_table(b"CREATE UNIQUE INDEX IF NOT EXISTS idx_notes ON notes(a)", mut out);
+    assert t_text(out, n) == "idx_notes";
+    n = statement_table(b"DROP TABLE IF EXISTS main.notes", mut out);
+    assert t_text(out, n) == "main.notes";
+    n = statement_table(b"ALTER TABLE notes ADD COLUMN b", mut out);
+    assert t_text(out, n) == "notes";
+    n = statement_table(b"PRAGMA user_version", mut out);
+    assert n == 0u32;
+    n = statement_table(b"SELECT 1", mut out);
+    assert n == 0u32;
+}
+
+test "identifier, table and column normalization agrees on quoting and case" {
+    let out = [0u8; 128];
+    let n = normalize_identifier(b"  \"Main\"  ", mut out);
+    assert t_text(out, n) == "main";
+    n = normalize_identifier(b"`Odd``Name`", mut out);
+    assert t_text(out, n) == "odd`name";
+    n = normalize_identifier(b"[User Id]", mut out);
+    assert t_text(out, n) == "user id";
+    n = normalize_identifier(b"'Quoted''Value'", mut out);
+    assert t_text(out, n) == "quoted'value";
+
+    n = normalize_table(b" Main . \"Users\" ", mut out);
+    assert t_text(out, n) == "main.users";
+    n = normalize_table_name(b"[main].[User Data]", mut out);
+    assert t_text(out, n) == "main.user data";
+    n = table_basename(b"main.\"User Data\"", mut out);
+    assert t_text(out, n) == "user data";
+
+    n = normalize_column(b"t.S", mut out);
+    assert t_text(out, n) == "s";
+    n = normalize_column(b"\"t\".\"S\"", mut out);
+    assert t_text(out, n) == "s";
+    n = normalize_column(b"main . \"User Data\" . \"Odd.Name\"", mut out);
+    assert t_text(out, n) == "odd.name";
+    n = normalize_column(b"\"\"", mut out);
+    assert n == 0u32;
+
+    assert column_name_matches(b"S", b"t.S");
+    assert column_name_matches(b"\"Odd Name\"", b"odd name");
+    assert !column_name_matches(b"s", b"t.b");
+    assert !column_name_matches(b"", b"x");
+}
+
+test "binding parameter scan counts positional, numbered and named arguments" {
+    assert bind_parameter_count(b"SELECT 1") == 0u64;
+    assert bind_parameter_count(b"SELECT '?' AS q, \"?\" AS c -- :hidden") == 0u64;
+    assert bind_parameter_count(b"SELECT ?, ?, ?") == 3u64;
+    assert bind_parameter_count(b"SELECT ?, ?2, ?") == 3u64;
+    assert bind_parameter_count(b"SELECT ?5") == 5u64;
+    assert bind_parameter_count(b"SELECT ?1000") == 1000u64;
+    assert bind_parameter_count(b"SELECT :a, @a, :a, :b") == 3u64;
+    assert bind_parameter_count(b"SELECT :a, :b, :a") == 2u64;
+    assert bind_parameter_count(b"SELECT $name, $name, $other") == 2u64;
+    assert bind_parameter_count(b"SELECT ?1, :a, ?, $b") == 4u64;
+    assert bind_parameter_count(b"SELECT ?::, :") == 1u64;
+
+    assert bind_parameter_valid(1u64, 3u64);
+    assert bind_parameter_valid(3u64, 3u64);
+    assert !bind_parameter_valid(0u64, 3u64);
+    assert !bind_parameter_valid(4u64, 3u64);
+    assert normalize_bind_index(2u64, 3u64) == 2u64;
+    assert normalize_bind_index(0u64, 3u64) == 0u64;
+    assert normalize_bind_index(4u64, 3u64) == 0u64;
+    assert bind_args_fit(0u64);
+    assert bind_args_fit(999u64);
+    assert !bind_args_fit(1000u64);
+
+    assert normalize_bind_kind(5u64) == 5u64;
+    assert normalize_bind_kind(1u64) == 1u64;
+    assert normalize_bind_kind(0u64) == 0u64;
+    assert normalize_bind_kind(9u64) == 0u64;
+    let out = [0u8; 32];
+    let n = bind_kind_name(3u64, mut out);
+    assert t_text(out, n) == "text";
+    n = bind_kind_name(9u64, mut out);
+    assert t_text(out, n) == "invalid";
+}
+
+test "column, control operations and SQLite-to-Android type mapping" {
+    assert column_operation(b"type") == 1u64;
+    assert column_operation(b"INT64") == 2u64;
+    assert column_operation(b"double") == 3u64;
+    assert column_operation(b"name") == 4u64;
+    assert column_operation(b"error") == 5u64;
+    assert column_operation(b"text") == 6u64;
+    assert column_operation(b"blob") == 7u64;
+    assert column_operation(b"android_type") == 8u64;
+    assert column_operation(b"field_type") == 8u64;
+    assert column_operation(b"error_name") == 9u64;
+    assert column_operation(b"error_class") == 10u64;
+    assert column_operation(b"statement_kind") == 11u64;
+    assert column_operation(b"statement_table") == 12u64;
+    assert column_operation(b"nope") == 0u64;
+    let out = [0u8; 32];
+    let n = column_operation_name(10u64, mut out);
+    assert t_text(out, n) == "error_class";
+    n = column_operation_name(99u64, mut out);
+    assert t_text(out, n) == "unknown";
+
+    assert control_operation(b"close") == 1u64;
+    assert control_operation(b"limit") == 2u64;
+    assert control_operation(b"step") == 3u64;
+    assert control_operation(b"readonly") == 4u64;
+    assert control_operation(b"parameters") == 5u64;
+    assert control_operation(b"columns") == 6u64;
+    assert control_operation(b"changes") == 7u64;
+    assert control_operation(b"rowid") == 8u64;
+    assert control_operation(b"autocommit") == 9u64;
+    assert control_operation(b"data_version") == 10u64;
+    assert control_operation(b"finish") == 11u64;
+    assert control_operation(b"load_chunk") == 12u64;
+    assert control_operation(b"finish_load") == 13u64;
+    assert control_operation(b"serialize") == 14u64;
+    assert control_operation(b"serialize_chunk") == 15u64;
+    assert control_operation(b"statement_kind") == 16u64;
+    assert control_operation(b"nope") == 0u64;
+    n = control_operation_name(15u64, mut out);
+    assert t_text(out, n) == "serialize_chunk";
+
+    assert column_type_code(1u64) == 1u64;
+    assert column_type_code(2u64) == 2u64;
+    assert column_type_code(3u64) == 3u64;
+    assert column_type_code(4u64) == 4u64;
+    assert column_type_code(5u64) == 0u64;
+    assert column_type_code(99u64) == 0u64;
+    n = column_type_name(5u64, mut out);
+    assert t_text(out, n) == "null";
+    n = field_type_name(3u64, mut out);
+    assert t_text(out, n) == "text";
+    n = field_type_name(4u64, mut out);
+    assert t_text(out, n) == "blob";
+    n = field_type_name(9u64, mut out);
+    assert t_text(out, n) == "unknown";
+    assert column_value_fits(3u64, 65535u64, 1048576u64);
+    assert !column_value_fits(3u64, 65536u64, 1048576u64);
+    assert column_value_fits(4u64, 262144u64, 1048576u64);
+    assert !column_value_fits(4u64, 262145u64, 1048576u64);
+    assert column_value_fits(1u64, 1000000u64, 10u64);
+}
+
+test "cursor window stores rows, cells, types, limits and positions" {
+    let ws = [0u8; 600000];
+    assert cursor_reset(mut ws) == 0u64;
+    assert cursor_columns(ws) == 0u64;
+    assert cursor_rows(ws) == 0u64;
+    assert cursor_position(ws) == POS_NONE;
+    assert cursor_cell_type(ws, 0u64, 0u64) == 0xffffffffu64;
+    assert !cursor_move(mut ws, 0u64);
+
+    assert cursor_set_columns(mut ws, 4u64) == 0u64;
+    assert cursor_set_columns(mut ws, 257u64) == 18u64;
+    assert cursor_add_row(mut ws, 4u64) == 1u64;
+    assert cursor_add_row(mut ws, 4u64) == 2u64;
+    assert cursor_add_row(mut ws, 5u64) == 0u64;
+    assert cursor_set_columns(mut ws, 2u64) == 21u64;
+
+    assert cursor_put_int(mut ws, 0u64, 0u64, 9223372036854775806u64);
+    assert cursor_put_double(mut ws, 0u64, 1u64, 0xBFC0000000000000u64);
+    assert cursor_put_text(mut ws, 0u64, 2u64, b"h\xc3\xa9llo");
+    assert cursor_put_blob(mut ws, 0u64, 3u64, b"\x00\xff\x7f\x80");
+    assert cursor_put_null(mut ws, 1u64, 0u64);
+    assert cursor_put_text(mut ws, 1u64, 1u64, b"x");
+    assert cursor_put_int(mut ws, 1u64, 2u64, 7u64);
+    assert cursor_put_null(mut ws, 1u64, 3u64);
+    assert !cursor_put_int(mut ws, 2u64, 0u64, 1u64);
+    assert !cursor_put_text(mut ws, 0u64, 4u64, b"oops");
+
+    assert cursor_cell_type(ws, 0u64, 0u64) == 1u64;
+    assert cursor_cell_int(ws, 0u64, 0u64) == 9223372036854775806u64;
+    assert cursor_cell_type(ws, 0u64, 1u64) == 2u64;
+    assert cursor_cell_double(ws, 0u64, 1u64) == 0xBFC0000000000000u64;
+    assert cursor_cell_type(ws, 0u64, 2u64) == 3u64;
+    assert cursor_cell_length(ws, 0u64, 2u64) == 6u64;
+    assert cursor_cell_type(ws, 0u64, 3u64) == 4u64;
+    assert cursor_cell_length(ws, 0u64, 3u64) == 4u64;
+    assert cursor_cell_type(ws, 1u64, 0u64) == 0u64;
+    assert cursor_cell_length(ws, 1u64, 1u64) == 1u64;
+
+    let out = [0u8; 32];
+    let n = cursor_cell_text(mut ws, 0u64, 2u64, mut out);
+    assert t_bytes_eq_str(out, n, "héllo");
+    let n2 = cursor_cell_blob(mut ws, 0u64, 3u64, mut out);
+    assert n2 == 4u32;
+    assert out[0] == 0u8;
+    assert out[1] == 255u8;
+    assert out[2] == 127u8;
+    assert out[3] == 128u8;
+    assert cursor_cell_text(mut ws, 0u64, 0u64, mut out) == 0u32;
+    assert cursor_cell_length(ws, 0u64, 2u64) == 6u64;
+    let small = [0u8; 2];
+    assert cursor_cell_text(mut ws, 0u64, 2u64, mut small) == 2u32;
+    assert small[0] == 104u8;
+    assert small[1] == 195u8;
+
+    assert cursor_move(mut ws, 1u64);
+    assert cursor_position(ws) == 1u64;
+    assert !cursor_move(mut ws, 2u64);
+    assert cursor_position(ws) == POS_NONE;
+    assert cursor_window_bytes(ws) > 0u64;
+    assert cursor_window_bytes(ws) <= CURSOR_LIMIT;
+
+    assert cursor_put_text(mut ws, 1u64, 3u64, b"replaced") == true;
+    assert cursor_cell_type(ws, 1u64, 3u64) == 3u64;
+    assert cursor_cell_length(ws, 1u64, 3u64) == 8u64;
+    let n3 = cursor_cell_text(mut ws, 1u64, 3u64, mut out);
+    assert t_bytes_eq_str(out, n3, "replaced");
+
+    assert cursor_reset(mut ws) == 0u64;
+    assert cursor_set_columns(mut ws, 256u64) == 0u64;
+    let r = 0u64;
+    while r < 128u64 {
+        assert cursor_add_row(mut ws, 256u64) == r + 1u64;
+        r = r + 1u64
+    };
+    assert cursor_add_row(mut ws, 256u64) == 0u64;
+    assert cursor_rows(ws) == 128u64;
+    assert cursor_window_bytes(ws) == 32768u64 * 16u64;
+}
+
+test "SQLite error codes translate to Android exception classes and messages" {
+    assert error_primary(2067u64) == 19u64;
+    assert !error_is_error(0u64);
+    assert !error_is_error(100u64);
+    assert !error_is_error(101u64);
+    assert error_is_error(1u64);
+    assert error_is_error(2067u64);
+    assert error_retryable(5u64);
+    assert error_retryable(6u64);
+    assert error_retryable(517u64);
+    assert !error_retryable(1u64);
+
+    let out = [0u8; 128];
+    let n = error_code_name(0u64, mut out);
+    assert t_text(out, n) == "SQLITE_OK";
+    n = error_code_name(1u64, mut out);
+    assert t_text(out, n) == "SQLITE_ERROR";
+    n = error_code_name(25u64, mut out);
+    assert t_text(out, n) == "SQLITE_RANGE";
+    n = error_code_name(2067u64, mut out);
+    assert t_text(out, n) == "SQLITE_CONSTRAINT_UNIQUE";
+    n = error_code_name(1234u64, mut out);
+    assert t_text(out, n) == "SQLITE_UNKNOWN";
+
+    n = error_class(0u64, mut out);
+    assert t_text(out, n) == "";
+    n = error_class(19u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteConstraintException;";
+    n = error_class(2067u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteConstraintException;";
+    n = error_class(5u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteDatabaseLockedException;";
+    n = error_class(8u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteReadOnlyDatabaseException;";
+    n = error_class(11u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteDatabaseCorruptException;";
+    n = error_class(26u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteDatabaseCorruptException;";
+    n = error_class(13u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteFullException;";
+    n = error_class(14u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteCantOpenDatabaseException;";
+    n = error_class(18u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteBlobTooBigException;";
+    n = error_class(25u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteBindOrColumnIndexOutOfRangeException;";
+    n = error_class(9u64, mut out);
+    assert t_text(out, n) == "Landroid/os/OperationCanceledException;";
+    n = error_class(1u64, mut out);
+    assert t_text(out, n) == "Landroid/database/sqlite/SQLiteException;";
+
+    n = error_default_message(5u64, mut out);
+    assert t_text(out, n) == "database is locked";
+    n = error_default_message(25u64, mut out);
+    assert t_text(out, n) == "Bind index out of range";
+    n = error_default_message(101u64, mut out);
+    assert t_text(out, n) == "No rows";
+    n = error_message(1u64, b"custom detail", mut out);
+    assert t_text(out, n) == "custom detail";
+    n = error_message(1u64, b"not an error", mut out);
+    assert t_text(out, n) == "SQL logic error";
+    n = error_message(25u64, b"", mut out);
+    assert t_text(out, n) == "Bind index out of range";
+}

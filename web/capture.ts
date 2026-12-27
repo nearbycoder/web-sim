@@ -1,5 +1,6 @@
 import { $, notice } from './dom'
 import makeCapture from '../runtime/wasm/capture.mjs'
+import makeStateCodec from '../runtime/wasm/state-codec.mjs'
 import type { Device, Display } from './types'
 
 export type FramedDeviceSpec = Pick<Device, 'id' | 'os' | 'shell' | 'brand' | 'name' | 'hinges'>
@@ -31,12 +32,13 @@ type ActiveRecording = {
   stop: () => void
   pause: () => void
   resume: () => void
+  toggle: () => void
   elapsed: () => number
   startedAt: number
   name: string
   mimeType: string
-  paused: boolean
-  frameCount: number
+  readonly paused: boolean
+  readonly frameCount: number
   frames: HTMLCanvasElement[]
   finished: Promise<{ blob: Blob | null, mimeType: string, suffix: string, durationMs: number }>
 }
@@ -45,6 +47,7 @@ let active: ActiveRecording | undefined
 let lastFrames: HTMLCanvasElement[] = []
 const MAX_INLINE_RECORD_BYTES = 24 * 1024 * 1024
 const messages = makeCapture(new Proxy({ notice }, { get: (h: Record<string, Function>, k: string) => h[k] ?? (() => {}) }))
+const captureCodec = makeStateCodec({})
 
 function save(file: Blob, name: string) {
   const url = URL.createObjectURL(file), a = document.createElement('a')
@@ -447,8 +450,7 @@ export function resumeRecording(): RecordingControlResult {
 
 export function toggleRecordingPause(): RecordingControlResult {
   if (!active) return { ok: false, ...getRecordingStatus() }
-  if (active.paused) active.resume()
-  else active.pause()
+  active.toggle()
   return { ok: true, ...getRecordingStatus() }
 }
 
@@ -492,25 +494,44 @@ export function computePngStripLayout(
   const padding = Math.max(0, Math.round(Number.isFinite(options.padding) ? Number(options.padding) : 0))
   const requestedColumns = Number.isFinite(options.columns) ? Math.max(1, Math.trunc(Number(options.columns))) : 0
   const columns = requestedColumns || Math.max(1, count || 1)
-  const rows = count === 0 ? 0 : Math.ceil(count / columns)
-  const contentWidth = columns * fw + Math.max(0, columns - 1) * gap
-  const contentHeight = rows * fh + Math.max(0, rows - 1) * gap
-  const frames = Array.from({ length: count }, (_, index) => ({
-    index,
-    x: padding + (index % columns) * (fw + gap),
-    y: padding + Math.floor(index / columns) * (fh + gap),
-    width: fw,
-    height: fh,
-  }))
+  const stored = Number(captureCodec.strip_layout(fw, fh, count, columns, gap, padding))
+  const field = (index: number) => Number(captureCodec.strip_field(index))
+  const widthOut = field(0)
+  const heightOut = field(1)
+  const columnsOut = field(2)
+  const rowsOut = field(3)
+  const frameWidthOut = field(4)
+  const frameHeightOut = field(5)
+  const gapOut = field(6)
+  const paddingOut = field(7)
+  const frameField = (index: number, fieldIndex: number) => Number(captureCodec.strip_frame_field(index, fieldIndex))
+  const frames = Array.from({ length: count }, (_, index) => {
+    if (index < stored) {
+      return {
+        index: frameField(index, 0),
+        x: frameField(index, 1),
+        y: frameField(index, 2),
+        width: frameField(index, 3),
+        height: frameField(index, 4),
+      }
+    }
+    return {
+      index,
+      x: paddingOut + (index % columnsOut) * (frameWidthOut + gapOut),
+      y: paddingOut + Math.floor(index / columnsOut) * (frameHeightOut + gapOut),
+      width: frameWidthOut,
+      height: frameHeightOut,
+    }
+  })
   return {
-    width: contentWidth + padding * 2,
-    height: contentHeight + padding * 2,
-    columns,
-    rows,
-    frameWidth: fw,
-    frameHeight: fh,
-    gap,
-    padding,
+    width: widthOut,
+    height: heightOut,
+    columns: columnsOut,
+    rows: rowsOut,
+    frameWidth: frameWidthOut,
+    frameHeight: frameHeightOut,
+    gap: gapOut,
+    padding: paddingOut,
     frames,
   }
 }
@@ -540,15 +561,11 @@ export function renderPngStrip(
 }
 
 export function recordingFileExtension(mimeType: string | null | undefined): string {
-  const mime = String(mimeType || '').toLowerCase()
-  if (mime.includes('mp4')) return '.mp4'
-  if (mime.includes('webm')) return '.webm'
-  return ''
+  return captureCodec.recording_file_extension(String(mimeType || ''))
 }
 
 export function recordingFileName(name: string, mimeType: string | null | undefined): string {
-  const ext = recordingFileExtension(mimeType)
-  return ext && !name.toLowerCase().endsWith(ext) ? name + ext : name
+  return captureCodec.recording_file_name(String(name ?? ''), String(mimeType || ''))
 }
 
 export const buildWebmFilename = recordingFileName
@@ -621,14 +638,10 @@ export function startRecording(
   let resolved = false
   let chosenMime = ''
   const startedAt = Date.now()
-  let paused = false
-  let pausedAt: number | null = null
-  let accumulatedPauseMs = 0
-  const elapsed = () => {
-    const now = Date.now()
-    const end = paused && pausedAt !== null ? pausedAt : now
-    return Math.max(0, end - startedAt - accumulatedPauseMs)
-  }
+  const recordCodec = makeStateCodec({})
+  recordCodec.record_reset()
+  recordCodec.record_start(startedAt)
+  const elapsed = () => Math.max(0, Number(recordCodec.record_elapsed(Date.now())))
   let resolveFinished!: (v: { blob: Blob | null, mimeType: string, suffix: string, durationMs: number }) => void
   const finished = new Promise<{ blob: Blob | null, mimeType: string, suffix: string, durationMs: number }>(r => {
     resolveFinished = r
@@ -678,10 +691,8 @@ export function startRecording(
   }
   let current: ActiveRecording | undefined
   const pauseActive = () => {
-    if (paused) return
-    paused = true
-    pausedAt = Date.now()
-    if (current) current.paused = true
+    if (recordCodec.record_paused()) return
+    if (!recordCodec.record_pause(Date.now())) return
     try {
       const media = recorder as (MediaRecorder & { pause?: () => void }) | undefined
       if (media && typeof media.pause === 'function' && media.state === 'recording') media.pause()
@@ -689,14 +700,22 @@ export function startRecording(
     syncChrome()
   }
   const resumeActive = () => {
-    if (!paused) return
-    if (pausedAt !== null) accumulatedPauseMs += Math.max(0, Date.now() - pausedAt)
-    paused = false
-    pausedAt = null
-    if (current) current.paused = false
+    if (!recordCodec.record_paused()) return
+    if (!recordCodec.record_resume(Date.now())) return
     try {
       const media = recorder as (MediaRecorder & { resume?: () => void }) | undefined
       if (media && typeof media.resume === 'function' && media.state === 'paused') media.resume()
+    } catch {}
+    syncChrome()
+  }
+  const toggleActive = () => {
+    const wasPaused = recordCodec.record_paused()
+    if (!recordCodec.record_toggle(Date.now())) return
+    try {
+      const media = recorder as (MediaRecorder & { pause?: () => void, resume?: () => void }) | undefined
+      if (wasPaused) {
+        if (media && typeof media.resume === 'function' && media.state === 'paused') media.resume()
+      } else if (media && typeof media.pause === 'function' && media.state === 'recording') media.pause()
     } catch {}
     syncChrome()
   }
@@ -730,23 +749,31 @@ export function startRecording(
       }
       stream?.getTracks().forEach(track => track.stop())
       if (current && active === current) {
+        if (recordCodec.record_recording()) recordCodec.record_stop(Date.now())
         lastFrames = current.frames.slice()
         active = undefined
         recording(false)
       }
     },
   })
+  const stopActive = () => {
+    if (recordCodec.record_recording()) recordCodec.record_stop(Date.now())
+    policy.stop()
+  }
   const MAX_STRIP_FRAMES = 12
   function captureThumbnail(src: HTMLCanvasElement | null | undefined) {
     if (!src || !current || current.frames.length >= MAX_STRIP_FRAMES) return
-    if (current.frameCount % 5 !== 0) return
     try {
       const width = src.width || 0, height = src.height || 0
       if (!(width > 0) || !(height > 0)) return
+      const size = Number(captureCodec.thumbnail_size(width, height))
+      if (!size) return
+      const tw = Math.floor(size / 4294967296)
+      const th = size % 4294967296
+      if (!(tw > 0) || !(th > 0)) return
       const thumb = document.createElement('canvas')
-      const scale = Math.min(1, 240 / width)
-      thumb.width = Math.max(1, Math.round(width * scale))
-      thumb.height = Math.max(1, Math.round(height * scale))
+      thumb.width = tw
+      thumb.height = th
       thumb.getContext?.('2d')?.drawImage?.(src, 0, 0, thumb.width, thumb.height)
       current.frames.push(thumb)
     } catch {}
@@ -755,10 +782,12 @@ export function startRecording(
     if (!policy.live()) return
     try {
       frame = capture()
-      if (!paused && current && frame) {
-        if ((frame.width || 0) > 0 && (frame.height || 0) > 0) {
-          current.frameCount++
-          captureThumbnail(frame)
+      if (!recordCodec.record_paused() && current && frame) {
+        const width = frame.width || 0, height = frame.height || 0
+        if (width > 0 && height > 0) {
+          const thumbnails = Number(recordCodec.record_thumbnail_count())
+          recordCodec.record_frame(width, height)
+          if (Number(recordCodec.record_thumbnail_count()) > thumbnails) captureThumbnail(frame)
           syncChrome()
         }
       }
@@ -776,16 +805,19 @@ export function startRecording(
       return { ok: false, recording: false, paused: false, startedAt: null, frameCount: 0, mimeType: null, name: null, error: 'Screen recording could not be started.' }
     }
     current = {
-      stop: policy.stop, pause: pauseActive, resume: resumeActive, elapsed,
-      startedAt, name, mimeType: chosenMime, paused, frameCount: 0, frames: [], finished,
+      stop: stopActive, pause: pauseActive, resume: resumeActive, toggle: toggleActive, elapsed,
+      startedAt, name, mimeType: chosenMime,
+      get paused() { return !!recordCodec.record_paused() },
+      get frameCount() { return Number(recordCodec.record_frame_count()) },
+      frames: [], finished,
     }
     active = current
     recording(true)
     const tick = () => {
       if (!current || !policy.live()) return
-      if (paused) return
+      if (recordCodec.record_paused()) return
       syncChrome()
-      if (elapsed() >= 300000) policy.stop()
+      if (elapsed() >= 300000) stopActive()
     }
     ticker = window.setInterval(tick, interval)
     raf = requestAnimationFrame(draw)

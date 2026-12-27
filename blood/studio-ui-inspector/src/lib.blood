@@ -1,0 +1,856 @@
+// Pure zero-unsafe, zero-import Studio inspector normalization helpers:
+// destination redaction, network entry labels, saved preference visibility,
+// public metadata names, file/table filtering and saved record validation.
+namespace studio_ui_inspector;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { sz_add_byte(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn sz_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn sz_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if sz_lower(a[i]) != sz_lower(b[i]) { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_starts(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    for i in 0..b.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_ends(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    let off = a.len() - b.len();
+    for i in 0..b.len() { if a[off + i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_find_from(a: [u8], b: [u8], from: u64) -> Option<u64> {
+    let n = b.len();
+    if n == 0u64 { return if from <= a.len() { .Some(from) } else { .None } }
+    if from > a.len() || n > a.len() - from { return .None }
+    let last = a.len() - n;
+    let i = from;
+    while i <= last {
+        let j = 0u64;
+        while j < n {
+            if a[i + j] != b[j] { break }
+            j = j + 1u64;
+        };
+        if j == n { return .Some(i) }
+        i = i + 1u64;
+    };
+    .None
+}
+
+@inline(never)
+priv fn sz_find(a: [u8], b: [u8]) -> Option<u64> {
+    sz_find_from(a, b, 0u64)
+}
+
+@inline(never)
+priv fn sz_has(a: [u8], b: [u8]) -> bool {
+    sz_find_from(a, b, 0u64) is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// Basic byte/string helpers
+
+@inline(never)
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn ascii_upper(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+@inline(never)
+priv fn is_alpha_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+@inline(never)
+priv fn is_digit_byte(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline(never)
+priv fn is_alnum_byte(c: u8) -> bool {
+    is_alpha_byte(c) || is_digit_byte(c)
+}
+
+@inline(never)
+priv fn eq_bytes(data: [u8], target: [u8]) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..target.len() {
+        if data[i] != target[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn eq_str_ci(data: [u8], target: [u8]) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[i]) != ascii_lower(target[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn starts_at_ci(data: [u8], pos: u64, target: [u8]) -> bool {
+    if pos > data.len() || target.len() > data.len() - pos { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[pos + i]) != ascii_lower(target[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn starts_at(data: [u8], pos: u64, target: [u8]) -> bool {
+    if pos > data.len() || target.len() > data.len() - pos { return false }
+    for i in 0..target.len() {
+        if data[pos + i] != target[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn find_at(data: [u8], target: str, start: u64, end: u64) -> bool {
+    let n = target.len();
+    if start > end || end > data.len() || n > end - start { return false }
+    let limit = end - n;
+    let i = start;
+    while i <= limit {
+        if starts_at(data, i, target) { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+@inline(never)
+priv fn utf16_units(data: [u8]) -> u64 {
+    let units = 0u64;
+    let i = 0u64;
+    while i < data.len() {
+        let c = data[i];
+        if c < 128u8 {
+            i = i + 1u64;
+            units = units + 1u64;
+        } else if c < 224u8 {
+            i = i + 2u64;
+            units = units + 1u64;
+        } else if c < 240u8 {
+            i = i + 3u64;
+            units = units + 1u64;
+        } else {
+            i = i + 4u64;
+            units = units + 2u64;
+        }
+    };
+    units
+}
+
+@inline(never)
+priv fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if data.len() < cap { data.len() } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn emit_bytes(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    write_bytes(b.view_of(), mut out)
+}
+
+@inline(never)
+priv fn emit_str(value: str, mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if value.len() < cap { value.len() } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn push_sep(mut b: std.bytes.Bytes) {
+    sz_add_byte(mut b, 32u8);
+    sz_add_byte(mut b, 194u8);
+    sz_add_byte(mut b, 183u8);
+    sz_add_byte(mut b, 32u8);
+}
+
+// ---------------------------------------------------------------------------
+// Sensitive names, settings and public labels
+
+@inline(never)
+priv fn has_sensitive_keyword(s: [u8]) -> bool {
+    sz_has(s, b"auth") || sz_has(s, b"token") || sz_has(s, b"pass") ||
+    sz_has(s, b"pwd") || sz_has(s, b"credential") || sz_has(s, b"bearer") ||
+    sz_has(s, b"cookie") || sz_has(s, b"session") || sz_has(s, b"secret") ||
+    sz_has(s, b"key") || sz_has(s, b"private") || sz_has(s, b"encrypt") ||
+    sz_has(s, b"cipher") || sz_has(s, b"vault") || sz_has(s, b"login") ||
+    sz_has(s, b"account") || sz_has(s, b"identity") || sz_has(s, b"contact") ||
+    sz_has(s, b"email") || sz_has(s, b"phone") || sz_has(s, b"address") ||
+    sz_has(s, b"location") || sz_has(s, b"medical") || sz_has(s, b"health") ||
+    sz_has(s, b"wallet") || sz_has(s, b"card") || sz_has(s, b"payment") ||
+    sz_has(s, b"pin") || sz_has(s, b"otp") || sz_has(s, b"jwt") ||
+    sz_has(s, b"cert") || sz_has(s, b"ssn") || sz_has(s, b"userid") ||
+    sz_has(s, b"username")
+}
+
+@inline(never)
+priv fn sensitive_impl(name: [u8]) -> bool {
+    let normalized = std.bytes.Bytes.new();
+    for i in 0..name.len() {
+        let c = name[i];
+        if c >= 65u8 && c <= 90u8 {
+            sz_add_byte(mut normalized, c + 32u8);
+        } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            sz_add_byte(mut normalized, c);
+        }
+    };
+    has_sensitive_keyword(normalized.view_of())
+}
+
+@export("sensitive")
+pub fn sensitive(name: [u8]) -> bool {
+    sensitive_impl(name)
+}
+
+@inline(never)
+priv fn is_setting_word(s: [u8]) -> bool {
+    sz_eq(s, b"count") || sz_eq(s, b"counter") || sz_eq(s, b"total") || sz_eq(s, b"taps") ||
+    sz_eq(s, b"tapcount") || sz_eq(s, b"clicks") || sz_eq(s, b"clickcount") || sz_eq(s, b"launchcount") ||
+    sz_eq(s, b"score") || sz_eq(s, b"highscore") || sz_eq(s, b"level") || sz_eq(s, b"progress") ||
+    sz_eq(s, b"day") || sz_eq(s, b"streak") || sz_eq(s, b"completed") || sz_eq(s, b"completedcount") ||
+    sz_eq(s, b"done") || sz_eq(s, b"minutes") || sz_eq(s, b"seconds") || sz_eq(s, b"enabled") ||
+    sz_eq(s, b"active") || sz_eq(s, b"flag") || sz_eq(s, b"muted") || sz_eq(s, b"sound") ||
+    sz_eq(s, b"soundenabled") || sz_eq(s, b"music") || sz_eq(s, b"volume") || sz_eq(s, b"notifications") ||
+    sz_eq(s, b"notificationsenabled") || sz_eq(s, b"dark") || sz_eq(s, b"isdark") ||
+    sz_eq(s, b"darkmode") || sz_eq(s, b"isdarkmode") || sz_eq(s, b"showtips") ||
+    sz_eq(s, b"showcompleted") || sz_eq(s, b"onboardingcompleted") || sz_eq(s, b"hasseenwelcome") ||
+    sz_eq(s, b"firstrun") || sz_eq(s, b"fontsize") || sz_eq(s, b"fontscale") || sz_eq(s, b"scale") ||
+    sz_eq(s, b"zoom") || sz_eq(s, b"speed") || sz_eq(s, b"brightness") || sz_eq(s, b"opacity") ||
+    sz_eq(s, b"theme") || sz_eq(s, b"appearance") || sz_eq(s, b"mode") || sz_eq(s, b"language") ||
+    sz_eq(s, b"locale") || sz_eq(s, b"sort") || sz_eq(s, b"sortorder") || sz_eq(s, b"order") ||
+    sz_eq(s, b"filter") || sz_eq(s, b"color") || sz_eq(s, b"accentcolor") || sz_eq(s, b"selectedtab") ||
+    sz_eq(s, b"selectedindex") || sz_eq(s, b"selected") || sz_eq(s, b"page") || sz_eq(s, b"index") ||
+    sz_eq(s, b"choice") || sz_eq(s, b"layout") || sz_eq(s, b"view") || sz_eq(s, b"viewmode") ||
+    sz_eq(s, b"size") || sz_eq(s, b"units") || sz_eq(s, b"unit") || sz_eq(s, b"haptics") ||
+    sz_eq(s, b"vibrations") || sz_eq(s, b"favorites") || sz_eq(s, b"tags") || sz_eq(s, b"colors")
+}
+
+@inline(never)
+priv fn strip_setting_prefix(key: [u8]) -> u64 {
+    if key.len() > 11u64 && starts_at_ci(key, 0u64, b"preferences") &&
+       (key[11] == 46u8 || key[11] == 47u8) { return 12u64 }
+    if key.len() > 8u64 && starts_at_ci(key, 0u64, b"settings") &&
+       (key[8] == 46u8 || key[8] == 47u8) { return 9u64 }
+    if key.len() > 9u64 && starts_at_ci(key, 0u64, b"checklist") &&
+       (key[9] == 46u8 || key[9] == 47u8) { return 10u64 }
+    if key.len() > 3u64 && starts_at_ci(key, 0u64, b"app") &&
+       (key[3] == 46u8 || key[3] == 47u8) { return 4u64 }
+    if key.len() > 2u64 && starts_at_ci(key, 0u64, b"ui") &&
+       (key[2] == 46u8 || key[2] == 47u8) { return 3u64 }
+    0u64
+}
+
+@inline(never)
+priv fn day_setting(name: [u8]) -> bool {
+    let n = name.len();
+    if n < 5u64 || !starts_at(name, 0u64, b"day-") { return false }
+    let start = 4u64;
+    // All digits: 1 to 6.
+    let all_digits = true;
+    for i in start..n {
+        if !is_digit_byte(name[i]) { all_digits = false };
+    };
+    if all_digits && n - start >= 1u64 && n - start <= 6u64 { return true }
+    // YYYY-M-D with one or two month/day digits.
+    let p = start;
+    let y = 0u64;
+    while p < n && is_digit_byte(name[p]) && y < 4u64 {
+        p = p + 1u64;
+        y = y + 1u64;
+    };
+    if y != 4u64 || p >= n || name[p] != 45u8 { return false }
+    p = p + 1u64;
+    let m = 0u64;
+    while p < n && is_digit_byte(name[p]) && m < 2u64 {
+        p = p + 1u64;
+        m = m + 1u64;
+    };
+    if m < 1u64 || p >= n || name[p] != 45u8 { return false }
+    p = p + 1u64;
+    let d = 0u64;
+    while p < n && is_digit_byte(name[p]) && d < 2u64 {
+        p = p + 1u64;
+        d = d + 1u64;
+    };
+    d >= 1u64 && p == n
+}
+
+@inline(never)
+priv fn setting_impl(key: [u8]) -> bool {
+    if utf16_units(key) > 40u64 { return false }
+    let prefix = strip_setting_prefix(key);
+    let n = key.len();
+    if prefix >= n { return false }
+    let first = key[prefix];
+    if !is_alpha_byte(first) { return false }
+    let normalized = std.bytes.Bytes.new();
+    let i = prefix;
+    while i < n {
+        let c = key[i];
+        if c >= 65u8 && c <= 90u8 {
+            sz_add_byte(mut normalized, c + 32u8);
+        } else if (c >= 97u8 && c <= 122u8) || is_digit_byte(c) {
+            sz_add_byte(mut normalized, c);
+        } else if c == 95u8 || c == 46u8 || c == 32u8 || c == 45u8 {
+            // Removed by the normalized settings lookup.
+        } else {
+            return false;
+        }
+        i = i + 1u64;
+    };
+    is_setting_word(normalized.view_of()) || day_setting(key[prefix..n])
+}
+
+@export("setting")
+pub fn setting(key: [u8]) -> bool {
+    setting_impl(key)
+}
+
+@inline(never)
+priv fn is_label_part(part: [u8]) -> bool {
+    if part.len() == 0u64 { return true }
+    sz_eq(part, b"app") || sz_eq(part, b"application") || sz_eq(part, b"support") || sz_eq(part, b"library") ||
+    sz_eq(part, b"documents") || sz_eq(part, b"files") || sz_eq(part, b"databases") || sz_eq(part, b"database") ||
+    sz_eq(part, b"db") || sz_eq(part, b"folder") || sz_eq(part, b"data") || sz_eq(part, b"state") ||
+    sz_eq(part, b"default") || sz_eq(part, b"preferences") || sz_eq(part, b"prefs") || sz_eq(part, b"settings") ||
+    sz_eq(part, b"config") || sz_eq(part, b"options") || sz_eq(part, b"storage") || sz_eq(part, b"store") ||
+    sz_eq(part, b"studio") || sz_eq(part, b"cache") || sz_eq(part, b"code") || sz_eq(part, b"no") ||
+    sz_eq(part, b"backup") || sz_eq(part, b"main") || sz_eq(part, b"shared") || sz_eq(part, b"local") ||
+    sz_eq(part, b"table") || sz_eq(part, b"test") || sz_eq(part, b"demo") || sz_eq(part, b"sample") ||
+    sz_eq(part, b"log") || sz_eq(part, b"logs") || sz_eq(part, b"history") || sz_eq(part, b"records") ||
+    sz_eq(part, b"entries") || sz_eq(part, b"item") || sz_eq(part, b"items") || sz_eq(part, b"task") ||
+    sz_eq(part, b"tasks") || sz_eq(part, b"todo") || sz_eq(part, b"todos") || sz_eq(part, b"list") ||
+    sz_eq(part, b"lists") || sz_eq(part, b"checklist") || sz_eq(part, b"notes") || sz_eq(part, b"note") ||
+    sz_eq(part, b"counter") || sz_eq(part, b"counters") || sz_eq(part, b"tally") || sz_eq(part, b"timer") ||
+    sz_eq(part, b"daymark") || sz_eq(part, b"day") || sz_eq(part, b"days") || sz_eq(part, b"habit") ||
+    sz_eq(part, b"habits") || sz_eq(part, b"progress") || sz_eq(part, b"save") || sz_eq(part, b"saves") ||
+    sz_eq(part, b"theme") || sz_eq(part, b"colors") || sz_eq(part, b"tags") || sz_eq(part, b"draft") ||
+    sz_eq(part, b"drafts") || sz_eq(part, b"document") || sz_eq(part, b"image") || sz_eq(part, b"images") ||
+    sz_eq(part, b"photo") || sz_eq(part, b"photos") || sz_eq(part, b"icon") || sz_eq(part, b"icons") ||
+    sz_eq(part, b"thumb") || sz_eq(part, b"thumbnails")
+}
+
+@inline(never)
+priv fn public_name_impl(name: [u8]) -> bool {
+    let n = name.len();
+    if utf16_units(name) > 120u64 { return false }
+    let has_alpha = false;
+    for i in 0..n {
+        let c = name[i];
+        if is_alpha_byte(c) { has_alpha = true }
+        let allowed = is_alnum_byte(c) || c == 32u8 || c == 95u8 || c == 46u8 ||
+            c == 47u8 || c == 45u8;
+        if !allowed { return false }
+    };
+    if !has_alpha { return false }
+    let part = std.bytes.Bytes.new();
+    let prev_lower = false;
+    let i = 0u64;
+    while i < n {
+        let c = name[i];
+        let separator = c == 32u8 || c == 95u8 || c == 46u8 || c == 47u8 || c == 45u8;
+        if separator {
+            if !is_label_part(part.view_of()) { return false }
+            part = std.bytes.Bytes.new();
+            prev_lower = false;
+        } else {
+            if prev_lower && c >= 65u8 && c <= 90u8 {
+                if !is_label_part(part.view_of()) { return false }
+                part = std.bytes.Bytes.new();
+            };
+            sz_add_byte(mut part, ascii_lower(c));
+            prev_lower = c >= 97u8 && c <= 122u8;
+        }
+        i = i + 1u64;
+    };
+    is_label_part(part.view_of())
+}
+
+@export("public_name")
+pub fn public_name(name: [u8]) -> bool {
+    public_name_impl(name)
+}
+
+// ---------------------------------------------------------------------------
+// Displaying scalar preference values
+
+@inline(never)
+priv fn is_choice_word(s: [u8]) -> bool {
+    sz_eq(s, b"true") || sz_eq(s, b"false") || sz_eq(s, b"on") || sz_eq(s, b"off") ||
+    sz_eq(s, b"yes") || sz_eq(s, b"no") || sz_eq(s, b"auto") || sz_eq(s, b"system") ||
+    sz_eq(s, b"dark") || sz_eq(s, b"light") || sz_eq(s, b"default") || sz_eq(s, b"compact") ||
+    sz_eq(s, b"comfortable") || sz_eq(s, b"normal") || sz_eq(s, b"large") || sz_eq(s, b"small") ||
+    sz_eq(s, b"grid") || sz_eq(s, b"list") || sz_eq(s, b"asc") || sz_eq(s, b"desc") ||
+    sz_eq(s, b"ascending") || sz_eq(s, b"descending") || sz_eq(s, b"date") || sz_eq(s, b"title") ||
+    sz_eq(s, b"newest") || sz_eq(s, b"oldest") || sz_eq(s, b"all") || sz_eq(s, b"active") ||
+    sz_eq(s, b"completed") || sz_eq(s, b"metric") || sz_eq(s, b"imperial") || sz_eq(s, b"red") ||
+    sz_eq(s, b"orange") || sz_eq(s, b"yellow") || sz_eq(s, b"green") || sz_eq(s, b"teal") ||
+    sz_eq(s, b"blue") || sz_eq(s, b"indigo") || sz_eq(s, b"purple") || sz_eq(s, b"pink") ||
+    sz_eq(s, b"black") || sz_eq(s, b"white") || sz_eq(s, b"gray") || sz_eq(s, b"grey") ||
+    sz_eq(s, b"mint")
+}
+
+@inline(never)
+priv fn numeric_choice(text: [u8]) -> bool {
+    let n = text.len();
+    let i = 0u64;
+    if i < n && text[i] == 45u8 { i = i + 1u64 }
+    let start = i;
+    while i < n && is_digit_byte(text[i]) { i = i + 1u64 }
+    let digits = i - start;
+    if digits < 1u64 || digits > 9u64 { return false }
+    if i == n { return true }
+    if text[i] != 46u8 { return false }
+    i = i + 1u64;
+    let frac_start = i;
+    while i < n && is_digit_byte(text[i]) { i = i + 1u64 }
+    let frac = i - frac_start;
+    frac >= 1u64 && frac <= 6u64 && i == n
+}
+
+@inline(never)
+priv fn locale_key(key: [u8]) -> bool {
+    eq_str_ci(key, b"language") || eq_str_ci(key, b"locale")
+}
+
+@inline(never)
+priv fn locale_value(text: [u8]) -> bool {
+    let n = text.len();
+    if n != 2u64 && n != 5u64 { return false }
+    if !(text[0] >= 97u8 && text[0] <= 122u8) { return false }
+    if !(text[1] >= 97u8 && text[1] <= 122u8) { return false }
+    if n == 2u64 { return true }
+    if text[2] != 45u8 && text[2] != 95u8 { return false }
+    text[3] >= 65u8 && text[3] <= 90u8 && text[4] >= 65u8 && text[4] <= 90u8
+}
+
+@inline(never)
+priv fn display_string_ok(key: [u8], text: [u8]) -> bool {
+    if utf16_units(text) > 16u64 { return false }
+    let lower = std.bytes.Bytes.new();
+    for i in 0..text.len() {
+        let c = text[i];
+        if c < 128u8 { sz_add_byte(mut lower, ascii_lower(c)) } else { sz_add_byte(mut lower, c) };
+    };
+    if is_choice_word(lower.view_of()) { return true }
+    if numeric_choice(text) { return true }
+    if locale_key(key) && locale_value(text) { return true }
+    false
+}
+
+// kind: 0 boolean, 1 number/bigint, 2 string.
+@export("display_value")
+pub fn display_value(key: [u8], kind: u64, number: f64, text: [u8], mut out: [u8]) -> u32 {
+    if kind == 0u64 { return write_bytes(text, mut out) }
+    if kind == 1u64 {
+        let magnitude = if number < 0.0f64 { 0.0f64 - number } else { number };
+        if magnitude <= 2147483648.0f64 { return write_bytes(text, mut out) }
+        return 0u32
+    }
+    if kind == 2u64 {
+        if display_string_ok(key, text) { return write_bytes(text, mut out) }
+        return 0u32
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Network diagnostics
+
+@inline(never)
+priv fn valid_port_digit(c: u8) -> bool {
+    is_digit_byte(c)
+}
+
+@inline(never)
+priv fn parse_origin(url: [u8], mut out: [u8]) -> u32 {
+    let n = url.len();
+    if n > 8192u64 { return 0u32 }
+    let scheme = "";
+    let authority_start = 0u64;
+    let default_port = 0u64;
+    if starts_at_ci(url, 0u64, b"https://") {
+        scheme = "https";
+        authority_start = 8u64;
+        default_port = 443u64;
+    } else if starts_at_ci(url, 0u64, b"http://") {
+        scheme = "http";
+        authority_start = 7u64;
+        default_port = 80u64;
+    } else if starts_at_ci(url, 0u64, b"wss://") {
+        scheme = "wss";
+        authority_start = 6u64;
+        default_port = 443u64;
+    } else if starts_at_ci(url, 0u64, b"ws://") {
+        scheme = "ws";
+        authority_start = 5u64;
+        default_port = 80u64;
+    } else {
+        return 0u32;
+    };
+    let authority_end = authority_start;
+    while authority_end < n {
+        let c = url[authority_end];
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 { break }
+        authority_end = authority_end + 1u64;
+    };
+    if authority_end <= authority_start { return 0u32 }
+    let host_start = authority_start;
+    let i = authority_start;
+    while i < authority_end {
+        if url[i] == 64u8 { host_start = i + 1u64 }
+        i = i + 1u64;
+    };
+    if host_start >= authority_end { return 0u32 }
+    let colon = authority_end;
+    i = host_start;
+    while i < authority_end {
+        if url[i] == 58u8 {
+            if colon != authority_end { return 0u32 }
+            colon = i;
+        }
+        i = i + 1u64;
+    };
+    let host_end = colon;
+    if host_end <= host_start { return 0u32 }
+    let host = url[host_start..host_end];
+    for k in 0..host.len() {
+        let c = host[k];
+        let allowed = is_alnum_byte(c) || c == 46u8 || c == 45u8;
+        if !allowed || c >= 128u8 { return 0u32 }
+    };
+    if sensitive_impl(host) { return 0u32 }
+    let run = 0u64;
+    for k in 0..host.len() {
+        if is_alnum_byte(host[k]) {
+            run = run + 1u64;
+            if run >= 25u64 { return 0u32 }
+        } else {
+            run = 0u64;
+        }
+    };
+    let port = 0u64;
+    let has_port = false;
+    if colon < authority_end {
+        let k = colon + 1u64;
+        if k < authority_end {
+            has_port = true;
+            while k < authority_end {
+                if !valid_port_digit(url[k]) { return 0u32 }
+                port = port * 10u64 + (url[k] - 48u8).to_u64();
+                if port > 65535u64 { return 0u32 }
+                k = k + 1u64;
+            };
+        }
+    };
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, scheme);
+    sz_add_str(mut b, "://");
+    for k in 0..host.len() {
+        sz_add_byte(mut b, ascii_lower(host[k]));
+    };
+    if has_port && port != default_port {
+        sz_add_byte(mut b, 58u8);
+        sz_add_u64(mut b, port);
+    };
+    emit_bytes(b, mut out)
+}
+
+@export("destination")
+pub fn destination(url: [u8], mut out: [u8]) -> u32 {
+    let written = parse_origin(url, mut out);
+    if written > 0u32 { return written }
+    emit_str("Destination hidden", mut out)
+}
+
+@export("method_valid")
+pub fn method_valid(method: [u8]) -> bool {
+    let n = method.len();
+    if n < 3u64 || n > 9u64 { return false }
+    let upper = std.bytes.Bytes.new();
+    for i in 0..n {
+        let c = method[i];
+        if !is_alpha_byte(c) { return false }
+        sz_add_byte(mut upper, ascii_upper(c));
+    };
+    let s = upper.view_of();
+    sz_eq(s, b"GET") || sz_eq(s, b"HEAD") || sz_eq(s, b"POST") || sz_eq(s, b"PUT") ||
+    sz_eq(s, b"DELETE") || sz_eq(s, b"PATCH") || sz_eq(s, b"OPTIONS") || sz_eq(s, b"PROPFIND") ||
+    sz_eq(s, b"PROPPATCH") || sz_eq(s, b"MKCOL") || sz_eq(s, b"COPY") || sz_eq(s, b"MOVE") ||
+    sz_eq(s, b"LOCK") || sz_eq(s, b"UNLOCK") || sz_eq(s, b"REPORT") || sz_eq(s, b"SEARCH")
+}
+
+@export("transport_status")
+pub fn transport_status(transport: [u8], mut out: [u8]) -> u32 {
+    if eq_bytes(transport, b"app") { return emit_str("In app", mut out) }
+    if eq_bytes(transport, b"fixture") { return emit_str("Fixture", mut out) }
+    if eq_bytes(transport, b"offline") { return emit_str("Offline", mut out) }
+    if eq_bytes(transport, b"pending") { return emit_str("Pending", mut out) }
+    emit_str("Request", mut out)
+}
+
+@export("response_status")
+pub fn response_status(has_status: bool, status: f64, has_error: bool, error: f64,
+                       mut out: [u8]) -> u32 {
+    if has_status && status >= 100.0f64 && status < 600.0f64 && status == status.floor() {
+        let b = std.bytes.Bytes.new();
+        sz_add_u64(mut b, status.to_u64());
+        return emit_bytes(b, mut out);
+    };
+    if has_error && error < 0.0f64 && error >= -9999.0f64 && error == error.floor() {
+        let b = std.bytes.Bytes.new();
+        sz_add_str(mut b, "Error -");
+        sz_add_u64(mut b, (0.0f64 - error).to_u64());
+        return emit_bytes(b, mut out);
+    };
+    emit_str("Response", mut out)
+}
+
+@inline(never)
+priv fn push_whole(mut b: std.bytes.Bytes, value: f64) {
+    sz_add_u64(mut b, value.to_u64());
+}
+
+@export("response_detail")
+pub fn response_detail(has_ms: bool, ms: f64, has_bytes: bool, bytes: f64,
+                       mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    let wrote = false;
+    if has_ms && ms >= 0.0f64 && ms <= 86400000.0f64 && ms == ms.floor() {
+        push_whole(mut b, ms);
+        sz_add_str(mut b, " ms");
+        wrote = true;
+    };
+    if has_bytes && bytes >= 0.0f64 && bytes <= 4294967296.0f64 && bytes == bytes.floor() {
+        if wrote { push_sep(mut b) };
+        push_whole(mut b, bytes);
+        sz_add_str(mut b, " B");
+    };
+    emit_bytes(b, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// File, table, path and preference store filtering
+
+@export("file_path_allowed")
+pub fn file_path_allowed(path: [u8]) -> bool {
+    let n = path.len();
+    if n == 0u64 || utf16_units(path) > 160u64 { return false }
+    if sensitive_impl(path) { return false }
+    let digits = 0u64;
+    let alnum = 0u64;
+    for i in 0..n {
+        let c = path[i];
+        let allowed = is_alnum_byte(c) || c == 95u8 || c == 46u8 || c == 47u8 ||
+            c == 32u8 || c == 45u8;
+        if !allowed { return false }
+        if c == 46u8 && (i == 0u64 || path[i - 1u64] == 47u8) { return false }
+        if is_digit_byte(c) {
+            digits = digits + 1u64;
+            if digits >= 7u64 { return false }
+        } else {
+            digits = 0u64;
+        }
+        if is_alnum_byte(c) {
+            alnum = alnum + 1u64;
+            if alnum >= 25u64 { return false }
+        } else {
+            alnum = 0u64;
+        }
+    };
+    true
+}
+
+@export("file_extension")
+pub fn file_extension(path: [u8], mut out: [u8]) -> u32 {
+    let n = path.len();
+    if n == 0u64 { return 0u32 }
+    let start = n;
+    let i = n;
+    while i > 0u64 {
+        i = i - 1u64;
+        if path[i] == 46u8 {
+            start = i;
+            break;
+        }
+    };
+    if start == n { start = n - 1u64 }
+    write_bytes(path[start..n], mut out)
+}
+
+@export("database_extension")
+pub fn database_extension(extension: [u8]) -> bool {
+    eq_str_ci(extension, b".db") || eq_str_ci(extension, b".sqlite") ||
+    eq_str_ci(extension, b".sqlite3")
+}
+
+@export("supported_file_extension")
+pub fn supported_file_extension(extension: [u8]) -> bool {
+    eq_str_ci(extension, b".txt") || eq_str_ci(extension, b".json") ||
+    eq_str_ci(extension, b".plist") || eq_str_ci(extension, b".xml") ||
+    eq_str_ci(extension, b".csv") || eq_str_ci(extension, b".bin") ||
+    eq_str_ci(extension, b".dat") || eq_str_ci(extension, b".log") ||
+    eq_str_ci(extension, b".jpg") || eq_str_ci(extension, b".jpeg") ||
+    eq_str_ci(extension, b".png") || eq_str_ci(extension, b".webp") ||
+    eq_str_ci(extension, b".gif") || eq_str_ci(extension, b".pdf") ||
+    eq_str_ci(extension, b".md") || eq_str_ci(extension, b".data")
+}
+
+@export("table_name_valid")
+pub fn table_name_valid(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 32u64 { return false }
+    let first = name[0];
+    if !is_alpha_byte(first) && first != 95u8 { return false }
+    for i in 1..n {
+        let c = name[i];
+        if !is_alnum_byte(c) && c != 95u8 { return false }
+    };
+    public_name_impl(name)
+}
+
+@export("guest_path")
+pub fn guest_path(path: [u8], mut out: [u8]) -> u32 {
+    let start = 0u64;
+    let matched = false;
+    if starts_at(path, 0u64, b"file://localhost/guest/") {
+        start = 23u64;
+        matched = true;
+    } else if starts_at(path, 0u64, b"file:///guest/") {
+        start = 14u64;
+        matched = true;
+    } else if starts_at(path, 0u64, b"/guest/") {
+        start = 7u64;
+        matched = true;
+    };
+    if !matched { return 0u32 }
+    let b = std.bytes.Bytes.new();
+    let i = start;
+    while i < path.len() {
+        if i + 2u64 < path.len() && path[i] == 37u8 && path[i + 1u64] == 50u8 &&
+           path[i + 2u64] == 48u8 {
+            sz_add_byte(mut b, 32u8);
+            i = i + 3u64;
+        } else {
+            sz_add_byte(mut b, path[i]);
+            i = i + 1u64;
+        }
+    };
+    emit_bytes(b, mut out)
+}
+
+@export("swift_entry_name")
+pub fn swift_entry_name(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || utf16_units(name) > 160u64 { return false }
+    if name[0] == 46u8 { return false }
+    for i in 0..n {
+        if name[i] == 47u8 { return false }
+    };
+    !sensitive_impl(name)
+}
+
+// ---------------------------------------------------------------------------
+// Saved Android/iOS record validation
+
+@export("snapshot_file_name_valid")
+pub fn snapshot_file_name_valid(name: [u8], bulk: bool, ordinal: u64) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 255u64 { return false }
+    if eq_bytes(name, b".") || eq_bytes(name, b"..") { return false }
+    for i in 0..n {
+        if name[i] == 47u8 || name[i] == 0u8 { return false }
+    };
+    if bulk && ordinal == 0u64 && eq_bytes(name, b"cache") { return false }
+    true
+}
+
+@export("snapshot_path_valid")
+pub fn snapshot_path_valid(path: [u8]) -> bool {
+    utf16_units(path) <= 4096u64
+}
+
+@export("sqlite_header")
+pub fn sqlite_header(bytes: [u8]) -> bool {
+    let header = "SQLite format 3";
+    if bytes.len() < 16u64 { return false }
+    for i in 0..header.len() {
+        if bytes[i] != header.byte(i) { return false }
+    };
+    bytes[15] == 0u8
+}
+
+@export("ios_record_valid")
+pub fn ios_record_valid(bytes: [u8], ipa: bool) -> bool {
+    if !ipa || bytes.len() < 4u64 || bytes.len() > 1048576u64 { return false }
+    let stored = bytes[0].to_u64() | (bytes[1].to_u64() << 8u64) |
+        (bytes[2].to_u64() << 16u64) | (bytes[3].to_u64() << 24u64);
+    let end = 4u64 + stored;
+    if end > bytes.len() { return false }
+    let start = if end > 68u64 { end - 64u64 } else { 4u64 };
+    find_at(bytes, "\"web-sim.sqlite/1\"", start, end)
+}

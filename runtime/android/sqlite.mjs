@@ -4,8 +4,16 @@
 // SQLite with private, fixed-size memory. No Emscripten filesystem,
 // origin storage, environment variables or guest-chosen imports.
 import sqliteBinary from '#sqlite-binary'
+import makeAndroidSqliteCore from '../wasm/android-sqlite-core.mjs'
 
-let module, callbackModule, encoder, utf8, utf16
+let module, callbackModule, encoder, utf8, utf16, core
+function sqliteCore() {
+  return core ??= makeAndroidSqliteCore()
+}
+function trackRc(item, rc) {
+  if (rc && rc !== 100 && rc !== 101) item.lastRc = rc
+  return rc
+}
 function engine(pages, progress) {
   module ??= new WebAssembly.Module(sqliteBinary())
   encoder ??= new TextEncoder()
@@ -64,6 +72,7 @@ function engine(pages, progress) {
   const scratch = c.sqlite3_malloc(24)
   if (!scratch || c.sqlite3_initialize()) throw new Error('Unable to initialize SQLite Wasm.')
   bytes.set([58,109,101,109,111,114,121,58,0],scratch+8) // :memory:
+  sqliteCore()
   return {c,bytes,view,callback,scratch}
 }
 
@@ -94,7 +103,7 @@ export function androidSQLite(instance) {
     const p = c.sqlite3_malloc(initial)
     if (!p) { c.sqlite3_close_v2(db); return 7 }
     if (!start && size > 262144) {
-      connections.set(id,{db,stmt:0,cache:new Map(),pending:{p,size,capacity,loaded:0,interval}})
+      connections.set(id,{db,stmt:0,cache:new Map(),pending:{p,size,capacity,loaded:0,interval},lastRc:0})
       return 0
     }
     if (size) bytes.set(instance().bytes.subarray(start,start+size),p)
@@ -104,7 +113,7 @@ export function androidSQLite(instance) {
     view.setBigInt64(scratch,BigInt(capacity),true)
     c.sqlite3_file_control(db,0,36,scratch)
     c.sqlite3_progress_handler(db,interval,callback,0)
-    connections.set(id,{db,stmt:0,cache:new Map()})
+    connections.set(id,{db,stmt:0,cache:new Map(),lastRc:0})
     return 0
   }
   function close(id) {
@@ -119,20 +128,24 @@ export function androidSQLite(instance) {
   }
   function prepare(id,start,length) {
     const item = connections.get(id)
+    const core = sqliteCore()
     const {c,scratch,bytes,view} = runtime
     if (item.stmt) throw new Error('Unreleased SQLite statement.')
     const sql = text(start,length)
-    if (sql.includes('\0')) return 1
+    if (core.sql_has_nul(sql)) { item.lastRc = 1; return 1 }
+    const kind = core.statement_kind(sql)
     const cached = item.cache.get(sql)
     if (cached) {
       item.cache.delete(sql)
       item.stmt = cached
       item.sql = sql
+      item.kind = kind
+      item.lastRc = 0
       return 0
     }
     const source = encoder.encode(sql)
     const p = c.sqlite3_malloc(source.length+1)
-    if (!p) return 7
+    if (!p) { item.lastRc = 7; return 7 }
     try {
       bytes.set(source,p)
       bytes[p+source.length]=0
@@ -145,80 +158,109 @@ export function androidSQLite(instance) {
         if (rc || (next && stmt)) {
           if (stmt) c.sqlite3_finalize(stmt)
           if (next) c.sqlite3_finalize(next)
-          return rc || 1
+          const code = rc || 1
+          item.lastRc = code
+          return code
         }
         stmt ||= next
         const end=view.getUint32(scratch+4,true)
         if (end<=tail) break
         tail=end
       }
-      if (!stmt) return 1
+      if (!stmt) { item.lastRc = 1; return 1 }
       item.stmt=stmt
       item.sql=sql
+      item.kind=kind
+      item.lastRc=0
       return 0
     } finally { c.sqlite3_free(p) }
   }
   function bind(id,index,kind,a,b) {
-    const {stmt} = connections.get(id)
+    const item = connections.get(id)
+    const {stmt} = item
     const {c,scratch,view,bytes} = runtime
-    if (kind===5) return c.sqlite3_bind_null(stmt,index)
-    if (kind===1) return c.sqlite3_bind_int64(stmt,index,BigInt(a) | BigInt(b)<<32n)
-    if (kind===2) {
+    const normalized = sqliteCore().normalize_bind_kind(kind)
+    const bindKind = normalized === 0 ? 4 : normalized
+    if (bindKind===5) return trackRc(item,c.sqlite3_bind_null(stmt,index))
+    if (bindKind===1) return trackRc(item,c.sqlite3_bind_int64(stmt,index,BigInt(a) | BigInt(b)<<32n))
+    if (bindKind===2) {
       view.setUint32(scratch,a,true); view.setUint32(scratch+4,b,true)
-      return c.sqlite3_bind_double(stmt,index,view.getFloat64(scratch,true))
+      return trackRc(item,c.sqlite3_bind_double(stmt,index,view.getFloat64(scratch,true)))
     }
-    const data = kind===3 ? encoder.encode(text(a,b)) : instance().bytes.subarray(a,a+b)
+    const isText = bindKind===3
+    const data = isText ? encoder.encode(text(a,b)) : instance().bytes.subarray(a,a+b)
     const p = c.sqlite3_malloc(data.length+1)
-    if (!p) return 7
+    if (!p) { item.lastRc = 7; return 7 }
     try {
       bytes.set(data,p)
       bytes[p+data.length]=0
-      return kind===3 ? c.sqlite3_bind_text(stmt,index,p,data.length,-1) : c.sqlite3_bind_blob(stmt,index,p,data.length,-1)
+      return trackRc(item,isText
+        ? c.sqlite3_bind_text(stmt,index,p,data.length,-1)
+        : c.sqlite3_bind_blob(stmt,index,p,data.length,-1))
     } finally { c.sqlite3_free(p) }
   }
   function column(id,index,op,dest,limit) {
-    const {stmt,db} = connections.get(id)
+    const item = connections.get(id)
+    const {stmt,db} = item
     const {c,bytes,view,scratch} = runtime
-    switch (op) {
-      case 'type': return c.sqlite3_column_type(stmt,index)
-      case 'int64': return c.sqlite3_column_int64(stmt,index)
-      case 'double':
+    const core = sqliteCore()
+    const columnCode = core.column_operation(op)
+    switch (columnCode) {
+      case 1: return c.sqlite3_column_type(stmt,index)
+      case 2: return c.sqlite3_column_int64(stmt,index)
+      case 3:
         view.setFloat64(scratch,c.sqlite3_column_double(stmt,index),true)
         return view.getBigUint64(scratch,true)
-      case 'name':
-      case 'error': {
-        const p = op==='name' ? c.sqlite3_column_name(stmt,index) : c.sqlite3_errmsg(db)
+      case 4:
+      case 5: {
+        const p = columnCode===4
+          ? c.sqlite3_column_name(stmt,index) : c.sqlite3_errmsg(db)
         return p ? copyText(utf8.decode(bytes.subarray(p,bytes.indexOf(0,p))),limit) : 0
       }
-      case 'text': {
+      case 6: {
         const p = c.sqlite3_column_text(stmt,index)
         return p ? copyText(utf8.decode(bytes.subarray(p,p+c.sqlite3_column_bytes(stmt,index))),limit) : 0
       }
-      case 'blob': {
+      case 7: {
         const p = c.sqlite3_column_blob(stmt,index), n = c.sqlite3_column_bytes(stmt,index)
         if (n<=limit) instance().bytes.set(bytes.subarray(p,p+n),dest)
         return n
+      }
+      case 8: return core.column_type_code(c.sqlite3_column_type(stmt,index))
+      case 9: return copyText(core.error_code_name(item.lastRc ?? 0),limit)
+      case 10: {
+        const name = core.error_class(item.lastRc ?? 0)
+        return name ? copyText(name,limit) : 0
+      }
+      case 11: return item.kind ?? 0
+      case 12: {
+        if (!item.sql) return 0
+        const table = core.statement_table(item.sql)
+        return table ? copyText(table,limit) : 0
       }
       default: throw new Error('Unknown SQLite column operation.')
     }
   }
   function control(id,op,a,b) {
-    if (op==='close') { close(id); return 0 }
+    const core = sqliteCore()
+    const opCode = core.control_operation(op)
+    if (opCode===1) { close(id); return 0 }
+    if (!opCode) throw new Error(core.error_message(1,'Unknown SQLite operation.'))
     const item = connections.get(id)
     const {db,stmt,cache} = item
     const {c,bytes,scratch,view} = runtime
-    switch (op) {
-      case 'limit': return c.sqlite3_limit(db,a,b)
-      case 'step': return c.sqlite3_step(stmt)
-      case 'readonly': return c.sqlite3_stmt_readonly(stmt)
-      case 'parameters': return c.sqlite3_bind_parameter_count(stmt)
-      case 'columns': return c.sqlite3_column_count(stmt)
-      case 'changes': return c.sqlite3_changes(db)
-      case 'rowid': return c.sqlite3_last_insert_rowid(db)
-      case 'autocommit': return c.sqlite3_get_autocommit(db)
-      case 'data_version': // SQLITE_FCNTL_DATA_VERSION, including local commits
+    switch (opCode) {
+      case 2: return c.sqlite3_limit(db,a,b)
+      case 3: return trackRc(item,c.sqlite3_step(stmt))
+      case 4: return c.sqlite3_stmt_readonly(stmt)
+      case 5: return c.sqlite3_bind_parameter_count(stmt)
+      case 6: return c.sqlite3_column_count(stmt)
+      case 7: return c.sqlite3_changes(db)
+      case 8: return c.sqlite3_last_insert_rowid(db)
+      case 9: return c.sqlite3_get_autocommit(db)
+      case 10: // SQLITE_FCNTL_DATA_VERSION, including local commits
         return c.sqlite3_file_control(db,0,35,scratch) ? 0 : view.getUint32(scratch,true)
-      case 'finish': {
+      case 11: {
         item.stmt=0
         const rc=c.sqlite3_reset(stmt)
         if (a && b && !rc && !c.sqlite3_clear_bindings(stmt)) cache.set(item.sql,stmt)
@@ -229,19 +271,23 @@ export function androidSQLite(instance) {
           c.sqlite3_finalize(cache.get(sql))
           cache.delete(sql)
         }
-        return rc
+        return trackRc(item,rc)
       }
-      case 'load_chunk': {
+      case 12: {
         const pend = item.pending
-        if (!pend || pend.loaded + b > pend.size) return 1
+        if (!pend || pend.loaded + b > pend.size) { item.lastRc = 1; return 1 }
         bytes.set(instance().bytes.subarray(a,a+b),pend.p+pend.loaded)
         pend.loaded += b
         return 0
       }
-      case 'finish_load': {
+      case 13: {
         const pend = item.pending
         item.pending = undefined
-        if (!pend || pend.loaded !== pend.size) { if (pend) c.sqlite3_free(pend.p); close(id); return 1 }
+        if (!pend || pend.loaded !== pend.size) {
+          if (pend) c.sqlite3_free(pend.p)
+          close(id)
+          return 1
+        }
         const loaded = c.sqlite3_deserialize(db,0,pend.p,BigInt(pend.size),BigInt(Math.max(pend.size,4096)),3)
         if (loaded) { c.sqlite3_close_v2(db); connections.delete(id); return loaded }
         view.setBigInt64(scratch,BigInt(pend.capacity),true)
@@ -249,22 +295,23 @@ export function androidSQLite(instance) {
         c.sqlite3_progress_handler(db,pend.interval,runtime.callback,0)
         return 0
       }
-      case 'serialize': {
+      case 14: {
         const p=c.sqlite3_serialize(db,0,scratch,1) // SQLITE_SERIALIZE_NOCOPY
-        if (!p) throw new Error('SQLite memdb is unavailable.')
+        if (!p) throw new Error(core.error_message(1,'SQLite memdb is unavailable.'))
         const size=Number(view.getBigInt64(scratch,true))
         if (a && size<=b) instance().bytes.set(bytes.subarray(p,p+size),a)
         return size
       }
-      case 'serialize_chunk': {
+      case 15: {
         const p=c.sqlite3_serialize(db,0,scratch,1)
-        if (!p) throw new Error('SQLite memdb is unavailable.')
+        if (!p) throw new Error(core.error_message(1,'SQLite memdb is unavailable.'))
         const size=Number(view.getBigInt64(scratch,true))
         const count=Math.min(262144,Math.max(0,size-a))
         if (count) instance().bytes.set(bytes.subarray(p+a,p+a+count),b)
         return count
       }
-      default: throw new Error('Unknown SQLite operation.')
+      case 16: return item.kind ?? 0
+      default: throw new Error(core.error_message(1,'Unknown SQLite operation.'))
     }
   }
   return {

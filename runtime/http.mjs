@@ -7,7 +7,7 @@ import { networkInterfaces } from 'node:os'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 import ipaddr from 'ipaddr.js'
-import { maxBody, maxPacket, methods, network, networkCall, networkValue, pack, partLength, unpack } from './http-protocol.mjs'
+import { maxBody, maxPacket, methods, network, networkCall, networkValue, pack, parseUrl, partLength, unpack } from './http-protocol.mjs'
 
 const globalV6 = ipaddr.parse('2000::')
 const contentLength = headers => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(Number(headers['content-length']) || 0)))
@@ -74,6 +74,17 @@ async function destination(url, origins, port) {
   return addresses[0]
 }
 
+// Parse the canonical WHATWG URL through the pure-Blood wire codec. Return
+// its request-target only when the parsed scheme, host and path agree exactly
+// with Node's URL so URL edge cases keep their standard semantics.
+function wireTarget(url) {
+  const parsed = parseUrl(url.href)
+  if (!parsed || !parsed.authority || parsed.userinfo) return null
+  if (parsed.scheme + ':' !== url.protocol || parsed.host !== url.hostname) return null
+  const path = parsed.path + (parsed.query ? '?' + parsed.query : '')
+  return path === url.pathname + url.search ? { secure: parsed.scheme === 'https', path } : null
+}
+
 async function readBounded(stream, limit, decoder, deliver) {
   const chunks = []
   async function* bounded(source) {
@@ -97,13 +108,16 @@ async function readBounded(stream, limit, decoder, deliver) {
 async function send({ url: value, method, headers, body, stream }, origins, port, signal, res) {
   if (typeof value !== 'string' || !methods.has(method)) fail(-1002)
   const url = new URL(value)
+  const wire = wireTarget(url)
   const target = await destination(url, origins, port)
   const validObj = !!headers && typeof headers === 'object' && !Array.isArray(headers)
   const outgoing = networkValue((h, x) => network.outgoing_headers(h, validObj, body.length, x), headers, headerHost)
   if (!outgoing) fail(-1000)
   const response = await new Promise((resolve, reject) => {
-    const upstream = (url.protocol === 'https:' ? https : http)(url, {
+    const secure = wire ? wire.secure : url.protocol === 'https:'
+    const upstream = (secure ? https : http)(url, {
       method, headers: outgoing, signal, agent: false, rejectUnauthorized: true, family: target.family,
+      ...(wire ? { path: wire.path } : {}),
       lookup: (_name, options, done) => options.all ? done(null, [target]) : done(null, target.address, target.family),
     }, resolve)
     upstream.on('error', reject)

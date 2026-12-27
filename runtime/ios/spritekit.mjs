@@ -1,8 +1,13 @@
 // SpriteKit VM and display-list adapters. The framework owns traversal,
 // transforms, action scheduling and delegate order in oil/spritekit.
 import createSpriteKit from '../wasm/spritekit.mjs'
+import makeEngineBridges from '../wasm/ios-engine-bridges.mjs'
 import { motionBridge } from './animation.mjs'
 import { doubleBits } from './oil.mjs'
+
+// Pure metadata, enum, bitmask and geometry tables from Blood. They are read
+// once at module load so per-frame node staging stays in the JS fast path.
+const engine = makeEngineBridges({})
 
 function resolveColor(g, ref) {
   if (!ref) return undefined
@@ -27,10 +32,36 @@ function allocateSKObject(g, clsOrClassPtr, baseName) {
 // The same rows feed drawing, picking, conversion and physics. All values
 // are copied synchronously. The branch stack stores the actual JS arrays,
 // never reference handles, while Oil descends into the next subtree.
-const kinds = { SKSpriteNode: 1, SKLabelNode: 2, SKShapeNode: 3, SKScene: 4, SKEmitterNode: 5 }
-const nodeKinds = ['', 'sprite', 'label', 'shape', 'scene', 'emitter']
-const align = ['center', 'left', 'right']
-const NODE_START = 128, NODE_STRIDE = 32
+const kinds = {
+  SKSpriteNode: engine.sprite_kind_id('SKSpriteNode'),
+  SKLabelNode: engine.sprite_kind_id('SKLabelNode'),
+  SKShapeNode: engine.sprite_kind_id('SKShapeNode'),
+  SKScene: engine.sprite_kind_id('SKScene'),
+  SKEmitterNode: engine.sprite_kind_id('SKEmitterNode'),
+}
+const nodeKinds = Array.from(
+  { length: engine.sprite_kind_id('SKEmitterNode') + 1 },
+  (_, id) => engine.sprite_kind_name(id),
+)
+const align = Array.from({ length: 3 }, (_, mode) => engine.sprite_alignment_name(mode))
+const SHAPE_RECT = engine.sprite_shape_kind('rect')
+const SHAPE_CIRCLE = engine.sprite_shape_kind('circle')
+const SHAPE_EDGE_LOOP = engine.sprite_shape_kind('edgeLoop')
+const shapeKind = shape =>
+  shape === 'edgeLoop' ? SHAPE_EDGE_LOOP : shape === 'circle' ? SHAPE_CIRCLE : SHAPE_RECT
+const NODE_START = engine.sprite_node_start(), NODE_STRIDE = engine.sprite_node_stride()
+const bodyIntegrationFlags = new Uint8Array(32)
+for (let mask = 0; mask < 32; mask++) {
+  bodyIntegrationFlags[mask] = engine.sprite_body_integration_flags(
+    mask & 1, (mask >> 1) & 1, (mask >> 2) & 1, (mask >> 3) & 1, (mask >> 4) & 1)
+}
+const bodyPackFlags = new Uint8Array(12)
+for (let shape = 0; shape < 3; shape++) {
+  for (let bits = 0; bits < 4; bits++) {
+    bodyPackFlags[shape * 4 + bits] =
+      engine.sprite_pack_flags(0, bits & 1, (bits >> 1) & 1, shape)
+  }
+}
 function transform(c, i, r) {
   c[i] = r?.position?.x || 0
   c[i + 1] = r?.position?.y || 0
@@ -343,7 +374,9 @@ function stageActions(g, c, pin, list, start, count) {
   return count
 }
 
-const BODY_START = 16, BODY_SIZE = 25, CONTACT_START = BODY_START + 512 * BODY_SIZE
+const BODY_START = engine.sprite_body_start(),
+  BODY_SIZE = engine.sprite_body_size(),
+  CONTACT_START = engine.sprite_contact_start()
 
 function stageBodies(g, c, entries, list, start, count) {
   for (let j = 0, i = 64; j < count; j++, i += 8) {
@@ -354,7 +387,7 @@ function stageBodies(g, c, entries, list, start, count) {
     c[i + 1] = body ? entries.push({ ptr, node, bodyPtr, body, index: 0, end: 0, links: 0 }) : 0
     c[i + 2] = node?.parent || 0
     c[i + 3] = body?.node || 0
-    c[i + 4] = body?.shape === 'edgeLoop'
+    c[i + 4] = shapeKind(body?.shape) === SHAPE_EDGE_LOOP
     c[i + 5] = !!body?.dynamic
     c[i + 6] = !!body?.pinned
     c[i + 7] = ptr
@@ -384,8 +417,10 @@ function integrateBodies(motion, v, entries, world, dt, batchSize) {
       v[p + 9] = b.mass || 1
       v[p + 10] = b.linearDamping ?? 0.1
       v[p + 11] = b.angularDamping ?? 0.1
-      v[p + 12] = (b.dynamic && !b.pinned && b.shape !== 'edgeLoop' ? 1 : 0) |
-        (b.affectedByGravity ? 2 : 0) | (b.allowsRotation ? 4 : 0)
+      v[p + 12] = bodyIntegrationFlags[
+        (b.dynamic ? 1 : 0) | (b.pinned ? 2 : 0) |
+        (shapeKind(b.shape) === SHAPE_EDGE_LOOP ? 4 : 0) |
+        (b.affectedByGravity ? 8 : 0) | (b.allowsRotation ? 16 : 0)]
     }
     motion.integrate()
     for (let i = 0, p = BODY_START; i < count; i++, p += 16) {
@@ -414,9 +449,11 @@ function packBody(v, p, { node, body: b, links }, c) {
   v[p + 7] = b.categoryBitMask >>> 0
   v[p + 8] = b.collisionBitMask >>> 0
   v[p + 9] = b.contactTestBitMask >>> 0
-  const edge = b.shape === 'edgeLoop'
-  const circle = b.shape === 'circle'
-  v[p + 10] = links | (b.dynamic && !b.pinned ? 4 : 0) | (edge ? 2 : circle ? 1 : 0)
+  const shape = shapeKind(b.shape)
+  const edge = shape === SHAPE_EDGE_LOOP
+  const circle = shape === SHAPE_CIRCLE
+  v[p + 10] = links | bodyPackFlags[
+    shape * 4 + ((b.dynamic ? 1 : 0) | (b.pinned ? 2 : 0))]
   v[p + 11] = c[16]
   v[p + 12] = c[17]
   v[p + 13] = c[18]
@@ -476,28 +513,28 @@ function commitBodies(v, batch) {
 function parseImageDimensions(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const format = engine.image_magic_kind(bytes.subarray(0, 8))
   // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16 and 20
-  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+  if (format === 1 && bytes.length >= 24) {
     const width = dv.getUint32(16, false)
     const height = dv.getUint32(20, false)
     return width > 0 && height > 0 ? { width, height } : null
   }
   // JPEG: FF D8 followed by marker segments; SOF0..SOF15 (except DHT/DAC/JPG) carry height/width
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+  if (format === 2) {
     let pos = 2
     while (pos + 1 < bytes.length) {
       while (pos < bytes.length && bytes[pos] !== 0xff) pos++
       while (pos < bytes.length && bytes[pos] === 0xff) pos++
       if (pos >= bytes.length) break
       const marker = bytes[pos++]
-      if (marker === 0xd9 || marker === 0xda) break
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+      const markerKind = engine.jpeg_marker_kind(marker)
+      if (markerKind === 1) break
+      if (markerKind === 2) continue
       if (pos + 2 > bytes.length) break
       const segLen = dv.getUint16(pos, false)
       if (segLen < 2 || pos + segLen > bytes.length) break
-      const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
-        (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)
-      if (isSof && segLen >= 7) {
+      if (engine.jpeg_marker_is_sof(marker) && segLen >= 7) {
         const height = dv.getUint16(pos + 3, false)
         const width = dv.getUint16(pos + 5, false)
         return width > 0 && height > 0 ? { width, height } : null
@@ -534,17 +571,8 @@ function readImageBytes(g, name) {
 
 function parseColorRGBA(css) {
   if (typeof css !== 'string') return null
-  const s = css.trim()
-  if ((s.length === 7 || s.length === 9) && s[0] === '#') {
-    const r = parseInt(s.slice(1, 3), 16)
-    const gr = parseInt(s.slice(3, 5), 16)
-    const b = parseInt(s.slice(5, 7), 16)
-    const a = s.length === 9 ? parseInt(s.slice(7, 9), 16) / 255 : 1
-    return Number.isFinite(r) && Number.isFinite(gr) && Number.isFinite(b) ? [r, gr, b, a] : null
-  }
-  const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s)
-  if (!m) return null
-  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]
+  const raw = engine.css_color_rgba(css)
+  return raw ? JSON.parse(raw) : null
 }
 
 function blendColorRef(g, startRef, targetRef, t) {
@@ -589,10 +617,9 @@ function nodeWorldPose(g, nodePtr) {
 }
 
 function toBodyLocalAnchor(pose, worldPt) {
-  const dx = (worldPt?.x || 0) - pose.x
-  const dy = (worldPt?.y || 0) - pose.y
-  const c = Math.cos(-pose.angle), s = Math.sin(-pose.angle)
-  return { x: dx * c - dy * s, y: dx * s + dy * c }
+  const raw = engine.sprite_local_anchor(
+    pose.x, pose.y, pose.angle, worldPt?.x || 0, worldPt?.y || 0)
+  return raw ? JSON.parse(raw) : { x: 0, y: 0 }
 }
 
 function bindJointAnchors(g, joint) {
@@ -610,17 +637,15 @@ function bindJointAnchors(g, joint) {
   joint.anchorsBound = true
 }
 
-const JOINT_BODIES = 16, JOINT_BODY_SIZE = 12, JOINTS_START = 6400, JOINT_SIZE = 16
+const JOINT_BODIES = engine.sprite_joint_bodies(),
+  JOINT_BODY_SIZE = engine.sprite_joint_body_size(),
+  JOINTS_START = engine.sprite_joint_start(),
+  JOINT_SIZE = engine.sprite_joint_size()
 
 function bodyMomentOfInertia(body) {
-  const m = Math.max(1e-4, body.mass || 1)
-  if (body.shape === 'circle') {
-    const r = Math.max(1, body.radius || 1)
-    return 0.5 * m * r * r
-  }
-  const w = Math.max(1, body.size?.width || 1)
-  const h = Math.max(1, body.size?.height || 1)
-  return (m * (w * w + h * h)) / 12
+  return engine.sprite_moment_of_inertia(
+    body.mass, shapeKind(body.shape), body.radius || 0,
+    body.size?.width || 0, body.size?.height || 0)
 }
 
 function solveJointsBatch(g, motion, v, entries, jointPtrs, dt) {

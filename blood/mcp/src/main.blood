@@ -22,11 +22,16 @@ fn empty_object() -> std.json.Value {
     std.json.object().finish()
 }
 
-fn send_value(value: std.json.Value) needs { std.sys.Stdio } {
+fn send_value(value: std.json.Value) -> bool needs { std.sys.Stdio } {
     let bytes = std.bytes.Bytes.with_capacity(value.encode().len() + 1u64);
     bytes.push_str(value.encode());
     bytes.push_byte(10u8);
-    let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () };
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }
 
 fn rpc_result(id: std.json.Value, result: std.json.Value) -> std.json.Value {
@@ -102,7 +107,7 @@ fn call_tool(tool: str, arguments: std.json.Value, url: str, token: str, port: u
         .Err(message) => return tool_error("MCP error -32602: Input validation error: Invalid arguments for tool ${tool}: ${message}"),
     };
     let raw_command = tool[4u64..tool.len()].clone();
-    let command = if raw_command == "accessibility_audit" { "audit".clone() } else { raw_command };
+    let command = if raw_command == "accessibility_audit" { "audit" } else { raw_command };
     let prepared = match prepare_args(command, validated) {
         .Ok(value) => value,
         .Err(message) => return tool_error(message),
@@ -110,7 +115,7 @@ fn call_tool(tool: str, arguments: std.json.Value, url: str, token: str, port: u
     if semantic_check(command, prepared) is .Some(message) {
         return tool_error(message)
     };
-    let result = match remote_call(command, prepared.clone(), url, token, port) {
+    let result = match remote_call(command, prepared, url, token, port) {
         .Ok(value) => value,
         .Err(message) => return tool_error(message),
     };
@@ -148,6 +153,77 @@ fn resource_contents(uri: str, payload: std.json.Value) -> std.json.Value {
     result.finish()
 }
 
+fn read_device_resource(uri: str, device_id: str, port: u16, url: str, token: str) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
+    let devices = remote_call("devices", empty_object(), url, token, port)?;
+    let items = match devices {
+        .List { items } => items,
+        _ => return .Err("__NOT_FOUND__"),
+    };
+    for i in 0..std.buf.len(items) {
+        let item = std.buf.get(items, i);
+        if (json_str_field(item, "id") ?? "") == device_id {
+            return .Ok(resource_contents(uri, item))
+        }
+    };
+    .Err("__NOT_FOUND__")
+}
+
+fn read_logs_resource(uri: str, session: str, port: u16, url: str, token: str) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
+    let query = resource_query(uri);
+    let kind = query_param(query, "kind") ?? "all";
+    let limit = match query_param(query, "limit") {
+        .Some(text) => try { std.num.parse_u64(text)? } catch {
+            std.Malformed { .. } => 50u64,
+            std.Overflow { .. } => 50u64,
+        },
+        .None => 50u64,
+    };
+    let after = match query_param(query, "after") {
+        .Some(text) => try { std.num.parse_u64(text)? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        .None => 0u64,
+    };
+    let args = std.json.object();
+    args.push("session", vstr(session));
+    args.push("kind", vstr(kind));
+    args.push("limit", std.json.Value.from_u64(limit));
+    args.push("after", std.json.Value.from_u64(after));
+    let result = remote_call("logs", args.finish(), url, token, port)?;
+    .Ok(resource_contents(uri, result))
+}
+
+fn read_screenshot_resource(uri: str, session: str, port: u16, url: str, token: str) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
+    let query = resource_query(uri);
+    let args = std.json.object();
+    args.push("session", vstr(session));
+    if query_param(query, "maxWidth") is .Some(text) {
+        let width = try { std.num.parse_u64(text)? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        };
+        if width > 0u64 { args.push("maxWidth", std.json.Value.from_u64(width)) }
+    };
+    if query_param(query, "framed") is .Some(text) {
+        if text == "true" || text == "1" { args.push("framed", vbool(true)) }
+    };
+    let result = remote_call("screenshot", args.finish(), url, token, port)?;
+    let png = json_str_field(result, "png") ?? "";
+    if png.is_empty() || png.len() > 41943040u64 {
+        return .Err("Invalid screenshot response.")
+    };
+    let content = std.json.object();
+    content.push("uri", vstr(uri));
+    content.push("mimeType", vstr("image/png"));
+    content.push("blob", vstr(png));
+    let items = std.buf.new<std.json.Value>();
+    std.buf.push(mut items, content.finish());
+    let out = std.json.object();
+    out.push("contents", std.json.Value.List { items });
+    .Ok(out.finish())
+}
+
 fn read_resource(uri: str, url: str, token: str, port: u16) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
     if uri == "web-sim://sessions" {
         let result = remote_call("sessions", empty_object(), url, token, port)?;
@@ -183,6 +259,30 @@ fn read_resource(uri: str, url: str, token: str, port: u16) -> Result<std.json.V
         let payload = prepend_session(session, inspected);
         return .Ok(resource_contents(uri, payload))
     };
+    let device_id = device_template_id(uri);
+    if !device_id.is_empty() {
+        return read_device_resource(uri, device_id, port, url, token)
+    };
+    let route = session_template(uri);
+    if !route.0.is_empty() {
+        if route.1 == "logs" {
+            return read_logs_resource(uri, route.0, port, url, token)
+        };
+        if route.1 == "screenshot" || route.1 == "screenshots" {
+            return read_screenshot_resource(uri, route.0, port, url, token)
+        };
+    };
+    let log_session = legacy_session(uri, "logs");
+    if !log_session.is_empty() {
+        return read_logs_resource(uri, log_session, port, url, token)
+    };
+    let shot_session = legacy_session(uri, "screenshot");
+    if shot_session.is_empty() {
+        shot_session = legacy_session(uri, "screenshots");
+    };
+    if !shot_session.is_empty() {
+        return read_screenshot_resource(uri, shot_session, port, url, token)
+    };
     .Err("__NOT_FOUND__")
 }
 
@@ -190,9 +290,9 @@ fn initialize_result(params: view std.json.Value) -> std.json.Value {
     let version = match params.get_view("protocolVersion") {
         .Some(field) => match field {
             .Str { value } => value.clone(),
-            _ => "2025-06-18".clone(),
+            _ => "2025-06-18",
         },
-        .None => "2025-06-18".clone(),
+        .None => "2025-06-18",
     };
     let tools_cap = std.json.object();
     tools_cap.push("listChanged", vbool(true));
@@ -214,93 +314,97 @@ fn initialize_result(params: view std.json.Value) -> std.json.Value {
 
 fn tools_list_result() -> std.json.Value {
     let text = "{\"tools\":${tools_json()}}";
-    try {
-        std.json.Value.parse(text)?
-    } catch {
-        _ => empty_object()
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => empty_object(),
     }
 }
 
 fn resources_list_result() -> std.json.Value {
     let text = "{\"resources\":${resources_list_json()}}";
-    try {
-        std.json.Value.parse(text)?
-    } catch {
-        _ => empty_object()
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => empty_object(),
     }
 }
 
-fn handle_request(request: view std.json.Value, url: str, token: str, port: u16) needs { std.sys.Host, std.sys.Process } {
-    let id_view = request.get_view("id");
-    if id_view is .None { return };
-    let id = match id_view {
-        .Some(value) => value.to_owned(),
-        .None => std.json.Value.Null,
+fn handle_request_value(request: view std.json.Value, url: str, token: str, port: u16) -> Option<std.json.Value> needs { std.sys.Host, std.sys.Process } {
+    if !valid_rpc_request(request) {
+        return .Some(rpc_error(std.json.Value.Null, -32600, "Invalid Request"))
     };
-    let method = match request.get_view("method") {
-        .Some(field) => match field {
-            .Str { value } => value.clone(),
-            _ => "",
-        },
-        .None => "",
+    if rpc_is_notification(request) { return .None };
+    let id = rpc_request_id(request);
+    if !rpc_has_structured_params(request) {
+        return .Some(rpc_error(id, -32602, "MCP error -32602: Invalid params"));
     };
+    let method = rpc_method(request);
     let params = request.get_view("params") ?? request;
-    if method == "initialize" {
-        let result = initialize_result(params);
-        send_value(rpc_result(id, result));
-        return
-    };
-    if method == "ping" {
-        send_value(rpc_result(id, empty_object()));
-        return
-    };
-    if method == "tools/list" {
-        send_value(rpc_result(id, tools_list_result()));
-        return
-    };
-    if method == "resources/list" {
-        send_value(rpc_result(id, resources_list_result()));
-        return
+    if local_request_response(method, id, params) is .Some(response) {
+        return .Some(response)
     };
     if method == "tools/call" {
-        let name = json_str_field(params, "name") ?? "";
+        let name = match json_str_field(params, "name") {
+            .Some(value) if !value.is_empty() => value,
+            _ => return .Some(rpc_error(id, -32602, "MCP error -32602: Missing tool name")),
+        };
         let arguments = match params.get_view("arguments") {
             .Some(value) => value.to_owned(),
             .None => empty_object(),
         };
         let result = call_tool(name, arguments, url, token, port);
-        send_value(rpc_result(id, result));
-        return
+        return .Some(rpc_result(id, result))
     };
     if method == "resources/read" {
-        let uri = json_str_field(params, "uri") ?? "";
-        match read_resource(uri, url, token, port) {
-            .Ok(result) => send_value(rpc_result(id, result)),
+        let uri = match json_str_field(params, "uri") {
+            .Some(value) if !value.is_empty() => value,
+            _ => return .Some(rpc_error(id, -32602, "MCP error -32602: Missing resource uri")),
+        };
+        return match read_resource(uri, url, token, port) {
+            .Ok(result) => .Some(rpc_result(id, result)),
             .Err(message) => {
                 if message == "__NOT_FOUND__" {
-                    send_value(rpc_error(id, -32602, "MCP error -32602: Resource ${uri} not found"));
+                    .Some(rpc_error(id, -32602, "MCP error -32602: Resource ${uri} not found"))
                 } else {
-                    send_value(rpc_error(id, -32603, message));
+                    .Some(rpc_error(id, -32603, message))
                 }
             },
-        };
-        return
+        }
     };
-    send_value(rpc_error(id, -32601, "Method not found"))
+    .Some(rpc_error(id, -32601, "Method not found"))
+}
+
+fn handle_parsed_message(message: view std.json.Value, url: str, token: str, port: u16) -> Option<std.json.Value> needs { std.sys.Host, std.sys.Process } {
+    if !message_needs_network(message) {
+        return local_message_response(message)
+    };
+    if message is .List { items } {
+        let count = std.buf.len(items);
+        if count == 0u64 {
+            return .Some(rpc_error(std.json.Value.Null, -32600, "Invalid Request"))
+        };
+        let responses = std.buf.new<std.json.Value>();
+        for i in 0..count {
+            let item = std.buf.get(items, i);
+            if handle_request_value(item, url, token, port) is .Some(response) {
+                std.buf.push(mut responses, response);
+            }
+        };
+        if std.buf.len(responses) == 0u64 { return .None }
+        return .Some(std.json.Value.List { items: responses })
+    };
+    handle_request_value(message, url, token, port)
 }
 
 fn handle_line(line: str, url: str, token: str, port: u16) needs { std.sys.Host, std.sys.Process } {
     let trimmed = line.trim();
     if trimmed.is_empty() { return }
-    let request = try {
-        std.json.Value.parse(trimmed)?
-    } catch {
-        _ => {
-            send_value(rpc_error(std.json.Value.Null, -32700, "Parse error"));
+    let request = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => {
+            let _ = send_value(rpc_error(std.json.Value.Null, -32700, "Parse error"));
             return
         },
     };
-    handle_request(request, url, token, port)
+    if handle_parsed_message(request, url, token, port) is .Some(response) {
+        let _ = send_value(response);
+    }
 }
 
 fn parse_config() -> (str, str, u16) needs { std.sys.Host } {
@@ -309,7 +413,10 @@ fn parse_config() -> (str, str, u16) needs { std.sys.Host } {
     let port: u16 = DEFAULT_PORT;
     let port_text = std.sys.Env.var("PORT") ?? "";
     if !port_text.is_empty() {
-        port = try { std.num.parse_u16(port_text)? } catch { _ => DEFAULT_PORT };
+        port = try { std.num.parse_u16(port_text)? } catch {
+            std.Malformed { .. } => DEFAULT_PORT,
+            std.Overflow { .. } => DEFAULT_PORT,
+        };
     };
     let args = std.os.args();
     let i = 0u64;
@@ -345,7 +452,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Process } {
         let got = try {
             std.sys.Stdio.read_in(mut inbox)?
         } catch {
-            _ => 0u64
+            std.sys.IoError { .. } => 0u64
         };
         if got == 0u64 {
             running = false;
@@ -358,7 +465,12 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Process } {
                 if nl >= len {
                     scanning = false;
                 } else {
-                    let line = try { inbox.to_str_range(at, nl)? } catch { _ => "" };
+                    let line = try { inbox.to_str_range(at, nl)? } catch {
+                        std.Malformed { .. } => {
+                            at = nl + 1u64;
+                            continue
+                        },
+                    };
                     handle_line(line, url, token, port);
                     at = nl + 1u64;
                 }

@@ -1,0 +1,1125 @@
+// Pure zero-unsafe, zero-host-import home-screen layout, badge, search,
+// page-snap, pointer velocity, fling/inertia and pinch/rotation math for the
+// Web Sim browser launcher and gesture adapter. Every export is stateless;
+// multi-value results are written into the caller-provided cell workspace or
+// returned as JSON/bytes through the module's out buffer.
+namespace web_launcher_core;
+
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const PI: f64 = 3.141592653589793;
+const MAX_FLING_VELOCITY: f64 = 6000.0;
+const VELOCITY_WINDOW_MS: f64 = 80.0;
+const DECELERATION_RATE: f64 = 0.998;
+const FLING_STOP_VELOCITY: f64 = 8.0;
+const MIN_VELOCITY_DT_MS: f64 = 4.0;
+
+// ---------------------------------------------------------------------------
+// Scalar math and output helpers
+
+@inline(never)
+priv fn clamp_value(value: f64, low: f64, high: f64) -> f64 {
+    if value < low { low } else { if value > high { high } else { value } }
+}
+
+@export("clamp_f64")
+pub fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    clamp_value(value, low, high)
+}
+
+@inline(never)
+priv fn is_finite(value: f64) -> bool {
+    let bits = std.f64.to_bits(value);
+    (bits & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+@inline(never)
+priv fn max_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+@inline(never)
+priv fn min_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline(never)
+priv fn pow10(places: u64) -> f64 {
+    let factor: f64 = 1.0;
+    let i = 0u64;
+    while i < places {
+        factor = factor * 10.0;
+        i = i + 1u64;
+    };
+    factor
+}
+
+// JS Math.round semantics: half values round toward +Infinity.
+@export("round_js")
+pub fn round_js(value: f64) -> f64 {
+    if !is_finite(value) { return value }
+    (value + 0.5).floor()
+}
+
+@inline(never)
+priv fn round_places(value: f64, places: u64) -> f64 {
+    if !is_finite(value) { return value }
+    let factor = pow10(places);
+    let scaled = value * factor;
+    if !is_finite(scaled) { return value }
+    (scaled + 0.5).floor() / factor
+}
+
+@export("round_scale")
+pub fn round_scale(scale: f64) -> f64 { round_places(scale, 3u64) }
+
+@export("round_rotation_deg")
+pub fn round_rotation_deg(rotation_rad: f64) -> f64 {
+    round_places(rotation_rad * 180.0 / PI, 2u64)
+}
+
+@inline(never)
+priv fn trunc_i64(value: f64) -> i64 {
+    if !is_finite(value) { return 0i64 }
+    if value >= 9007199254740991.0 { return 9007199254740991i64 }
+    if value <= -9007199254740991.0 { return -9007199254740991i64 }
+    if value >= 0.0 { value.floor().to_i64() } else { value.ceil().to_i64() }
+}
+
+@inline(never)
+priv fn nonneg_trunc_u64(value: f64) -> u64 {
+    if !is_finite(value) || value <= 0.0 { return 0u64 }
+    if value >= 9007199254740991.0 { return 9007199254740991u64 }
+    value.floor().to_u64()
+}
+
+@inline(never)
+priv fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() { out[pos] = value; pos + 1u64 } else { pos }
+}
+
+@inline(never)
+priv fn put_raw(mut out: [u8], pos: u64, data: [u8]) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < data.len() && p < out.len() {
+        out[p] = data[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+@inline(never)
+priv fn put_u64(mut out: [u8], pos: u64, value: u64) -> u64 {
+    if value == 0u64 { return put_byte(mut out, pos, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64;
+    };
+    let p = pos;
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        p = put_byte(mut out, p, digits[i]);
+    };
+    p
+}
+
+@inline(never)
+priv fn put_i64(mut out: [u8], pos: u64, value: i64) -> u64 {
+    if value < 0i64 {
+        let p = put_byte(mut out, pos, 45u8);
+        let mag: i64 = 0i64 - value;
+        return put_u64(mut out, p, mag.to_u64())
+    };
+    put_u64(mut out, pos, value.to_u64())
+}
+
+@inline(never)
+priv fn put_f64(mut out: [u8], pos: u64, value: f64) -> u64 {
+    if !is_finite(value) { return put_raw(mut out, pos, b"null") }
+    if value == 0.0f64 { return put_byte(mut out, pos, 48u8) }
+    let p = if value < 0.0f64 { put_byte(mut out, pos, 45u8) } else { pos }
+    let mag = if value < 0.0f64 { 0.0f64 - value } else { value }
+    let fl = std.f64.floor(mag)
+    if fl == mag && mag < 9000000000000000000.0f64 {
+        return put_u64(mut out, p, mag.to_u64())
+    }
+    let places = 0u64
+    let scale = 1u64
+    let scaled = 0u64
+    let found = false
+    while places <= 19u64 {
+        let sf = mag * scale.to_f64()
+        if sf > 9000000000000000000.0f64 { break }
+        let base = std.f64.floor(sf).to_u64()
+        let c0 = base.to_f64() / scale.to_f64()
+        if c0 == mag { scaled = base; found = true; break }
+        let up = base + 1u64
+        let c1 = up.to_f64() / scale.to_f64()
+        if c1 == mag { scaled = up; found = true; break }
+        if base > 0u64 {
+            let dn = base - 1u64
+            let c2 = dn.to_f64() / scale.to_f64()
+            if c2 == mag { scaled = dn; found = true; break }
+        }
+        if places > 0u64 {
+            let diff = if c0 > mag { c0 - mag } else { mag - c0 }
+            if diff <= mag * 1.5e-16f64 { scaled = base; found = true; break }
+        }
+        let up2 = base + 2u64
+        let c3 = up2.to_f64() / scale.to_f64()
+        if c3 == mag { scaled = up2; found = true; break }
+        if base > 1u64 {
+            let dn2 = base - 2u64
+            let c4 = dn2.to_f64() / scale.to_f64()
+            if c4 == mag { scaled = dn2; found = true; break }
+        }
+        if places >= 19u64 { break }
+        scale = scale * 10u64
+        places = places + 1u64
+    }
+    if !found {
+        let tmp = fl.to_u64()
+        let digits = 1u64
+        while tmp >= 10u64 { tmp = tmp / 10u64; digits = digits + 1u64 }
+        places = if digits < 17u64 { 17u64 - digits } else { 0u64 }
+        scale = 1u64
+        for _ in 0..places { scale = scale * 10u64 }
+        let sf = mag * scale.to_f64()
+        scaled = (sf + 0.5f64).floor().to_u64()
+    }
+    if places == 0u64 { return put_u64(mut out, p, scaled) }
+    let ip = scaled / scale
+    let frac = scaled % scale
+    if frac == 0u64 { return put_u64(mut out, p, ip) }
+    let p = put_u64(mut out, p, ip)
+    let p = put_byte(mut out, p, 46u8)
+    let ff = frac
+    let dd = scale / 10u64
+    while ff % 10u64 == 0u64 && dd > 1u64 {
+        ff = ff / 10u64
+        dd = dd / 10u64
+    }
+    let at = p
+    let f2 = ff
+    let d2 = dd
+    while d2 > 0u64 {
+        let d = f2 / d2
+        at = put_byte(mut out, at, (48u64 + d).to_u8())
+        f2 = f2 % d2
+        d2 = d2 / 10u64
+    }
+    at
+}
+
+@inline(never)
+priv fn write_raw(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn put_point(mut out: [u8], pos: u64, x: f64, y: f64) -> u64 {
+    let p = put_raw(mut out, pos, b"{\"x\":");
+    let p = put_f64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_f64(mut out, p, y);
+    put_byte(mut out, p, 125u8)
+}
+
+@inline(never)
+priv fn put_f64_cell(mut ws: [u64], at: u64, value: f64) {
+    ws[at] = std.f64.to_bits(value);
+}
+
+@inline(never)
+priv fn put_i64_cell(mut ws: [u64], at: u64, value: i64) {
+    ws[at] = value.to_u64();
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-point home-screen layout helpers (milli-unit coordinates, matching
+// blood/launcher's coord/length clamps)
+
+@inline(never)
+priv fn coord(x: i64) -> i64 {
+    if x < -100000000000i64 { -100000000000i64 }
+    else if x > 100000000000i64 { 100000000000i64 }
+    else { x }
+}
+
+@inline(never)
+priv fn length(x: i64) -> i64 {
+    if x < 0i64 { 0i64 } else if x > 10000000i64 { 10000000i64 } else { x }
+}
+
+@inline(never)
+priv fn smaller(x: i64, y: i64) -> i64 { if x < y { x } else { y } }
+@inline(never)
+priv fn larger(x: i64, y: i64) -> i64 { if x > y { x } else { y } }
+
+@inline(never)
+priv fn row_number(index: u64) -> i64 {
+    let n = (index & 65535u64).to_i64();
+    if n < 0i64 { 0i64 } else if n > 65535i64 { 65535i64 } else { n }
+}
+
+@inline(never)
+priv fn list_bound(value: i64, count: u64) -> u64 {
+    let index = (if value < 0i64 { 0i64 } else { value }).to_u64();
+    let total = count & 65535u64;
+    if index < total { index } else { total }
+}
+
+@inline(never)
+priv fn grid_columns_impl(area: i64, short: bool, landscape: bool) -> i64 {
+    if area >= 640000i64 {
+        let n = area / 116000i64;
+        if n > 8i64 { 8i64 } else if n < 5i64 { 5i64 } else { n }
+    } else {
+        if short && landscape { 6i64 } else { 4i64 }
+    }
+}
+
+@export("grid_columns")
+pub fn grid_columns(area: i64, short: bool, landscape: bool) -> i64 {
+    grid_columns_impl(area, short, landscape)
+}
+
+@inline(never)
+priv fn dock_width_for(available: i64, size: i64) -> i64 {
+    let d = length(size);
+    length(smaller(length(available), 4i64 * (d + 30000i64) + 10000i64))
+}
+
+@inline(never)
+priv fn dock_radius_for(apple: bool, height: i64) -> i64 {
+    if apple { length(smaller(36000i64, length(height) * 44i64 / 100i64)) } else { 0i64 }
+}
+
+@inline(never)
+priv fn dock_button_center(index: u64, left: i64, width: i64) -> i64 {
+    let slot = if index > 3u64 { 3u64 } else { index };
+    let w = length(width);
+    left + w * (slot.to_i64() * 2i64 + 1i64) / 8i64
+}
+
+@export("dock_button_x")
+pub fn dock_button_x(index: u64, left: i64, width: i64) -> i64 {
+    dock_button_center(index, left, width)
+}
+
+// Writes dock geometry into ws cells:
+// 0 left, 1 width, 2 center_x, 3 y, 4 height, 5 radius, 6 size, 7 cy,
+// 8..11 button centers, 12..15 search pill x/y/w/h, 16 search pill radius,
+// 17..20 search hit x/y/w/h.
+@export("dock_metrics")
+pub fn dock_metrics(mut ws: [u64], apple: bool, short: bool, middle: i64, available: i64,
+                    top: i64, height: i64, size: i64) -> () {
+    let x = length(middle);
+    let y = length(top);
+    let d = length(size);
+    let h = length(height);
+    let w = dock_width_for(available, size);
+    let left = x - w / 2i64;
+    let radius = dock_radius_for(apple, height);
+    let cy = y + h / 2i64;
+    put_i64_cell(mut ws, 0u64, left);
+    put_i64_cell(mut ws, 1u64, w);
+    put_i64_cell(mut ws, 2u64, x);
+    put_i64_cell(mut ws, 3u64, y);
+    put_i64_cell(mut ws, 4u64, h);
+    put_i64_cell(mut ws, 5u64, radius);
+    put_i64_cell(mut ws, 6u64, d);
+    put_i64_cell(mut ws, 7u64, cy);
+    let i = 0u64;
+    while i < 4u64 {
+        put_i64_cell(mut ws, 8u64 + i, dock_button_center(i, left, w));
+        i = i + 1u64;
+    };
+    put_i64_cell(mut ws, 12u64, if apple && !short { x - 40000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 13u64, if apple && !short { y - 39000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 14u64, if apple && !short { 80000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 15u64, if apple && !short { 26000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 16u64, if apple && !short { 13000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 17u64, if apple && !short { x - 45000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 18u64, if apple && !short { y - 43000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 19u64, if apple && !short { 90000i64 } else { 0i64 });
+    put_i64_cell(mut ws, 20u64, if apple && !short { 34000i64 } else { 0i64 });
+}
+
+// Writes badge geometry for a home-screen tile into ws cells:
+// 0 radius, 1 box size, 2 box x, 3 box y, 4 text x, 5 text y, 6 text size,
+// 7 text width, 8 label size.
+@export("badge_metrics")
+pub fn badge_metrics(mut ws: [u64], x: i64, y: i64, size: i64, apple: bool) -> () {
+    let d = length(size);
+    let left = coord(x);
+    let top = coord(y);
+    let r: i64 = if apple { 10500i64 } else { 5000i64 };
+    let box = 2i64 * r;
+    put_i64_cell(mut ws, 0u64, r);
+    put_i64_cell(mut ws, 1u64, box);
+    put_i64_cell(mut ws, 2u64, left + d - r - 2000i64);
+    put_i64_cell(mut ws, 3u64, top - r + 5000i64);
+    put_i64_cell(mut ws, 4u64, left + d - 2000i64);
+    put_i64_cell(mut ws, 5u64, top + 5000i64);
+    put_i64_cell(mut ws, 6u64, 12000i64);
+    put_i64_cell(mut ws, 7u64, 18000i64);
+    put_i64_cell(mut ws, 8u64, if apple { 12000i64 } else { 12600i64 });
+}
+
+@export("badge_visible")
+pub fn badge_visible(count: i64) -> bool { count > 0i64 }
+
+@inline(never)
+priv fn badge_clamped_impl(count: i64) -> i64 {
+    if count < 0i64 { 0i64 } else if count > 9999i64 { 9999i64 } else { count }
+}
+
+@export("badge_clamped")
+pub fn badge_clamped(count: i64) -> i64 {
+    badge_clamped_impl(count)
+}
+
+@export("badge_text")
+pub fn badge_text(count: i64, mut out: [u8]) -> u32 {
+    if count <= 0i64 { return write_raw(b"", mut out) }
+    let clamped = badge_clamped_impl(count);
+    put_i64(mut out, 0u64, clamped).to_u32()
+}
+
+// Writes full home-screen layout into ws cells:
+// 0 columns, 1 grid_x, 2 span, 3 size, 4 row_h, 5 first, 6 last,
+// 7 dock_center_x, 8 dock_y, 9 dock_width, 10 dock_height, 11 dock_radius,
+// 12 dock_size, 13 rows, 14 scroll, 15 area, 16 usable, 17 top, 18 lead,
+// 19 short (0/1), 20 roomy (0/1), 21 widget_kind (0 none, 1 calendar,
+// 2 glance), 22 widget_x, 23 widget_y, 24 widget_size, 25 widget_clock_x,
+// 26 dock_left. Returns the clamped content extent (limit).
+@export("home_layout")
+pub fn home_layout(mut ws: [u64], width: i64, height: i64, l: i64, r: i64, t: i64, b: i64,
+                   apple: bool, count: u64, offset: i64) -> i64 {
+    let w = length(width);
+    let h = length(height);
+    let left = length(l);
+    let area = w - left - length(r);
+    let short = h < 540000i64;
+    let roomy = area >= 640000i64;
+    let top = length(larger(14000i64, length(t) + 10000i64));
+    let columns = grid_columns_impl(area, short, w > h);
+    let usable = length(smaller(area - (if roomy { 56000i64 } else { 16000i64 }),
+        columns * (if roomy { 130000i64 } else { 104000i64 })));
+    let x = left + (area - usable) / 2i64;
+    let span = usable / columns;
+    let cap: i64 = if short { 48000i64 } else if roomy { 68000i64 } else if apple { 61000i64 } else { 58000i64 };
+    let size = length(smaller(cap, span * 72i64 / 100i64));
+    let row_h = size + (if short { 28000i64 } else if roomy { 46000i64 } else { 35000i64 });
+    let dock_h = if short { 62000i64 } else { size + 27000i64 };
+    let dock_y = h - length(larger(if apple { 18000i64 } else { 26000i64 }, length(b) * 9i64 / 10i64)) - dock_h;
+    let rows = (row_number(count) + columns - 1i64) / columns;
+    let lead = length(smaller(180000i64, dock_y - top - row_h * length(smaller(2i64, rows)) - 42000i64));
+    let widget_kind = 0u64;
+    let widget_x = x;
+    let widget_y = top;
+    let widget_size = 0i64;
+    let widget_clock_x = x;
+    let first = if apple && lead >= 118000i64 {
+        widget_kind = 1u64;
+        let gap: i64 = if roomy { 30000i64 } else { 18000i64 };
+        let cal_size = length(smaller(lead, smaller((length(usable) - gap - 22000i64) / 2i64,
+            if roomy { 175000i64 } else { 158000i64 })));
+        let day_x = length(left) + (length(area) - 2i64 * cal_size - gap) / 2i64;
+        let cal_y = length(top) + 5000i64;
+        widget_x = day_x;
+        widget_y = cal_y;
+        widget_size = cal_size;
+        widget_clock_x = day_x + cal_size + gap;
+        length(top) + cal_size + (if short { 14000i64 } else { 32000i64 })
+    } else if !apple && lead >= 70000i64 {
+        widget_kind = 2u64;
+        widget_x = x;
+        widget_y = top;
+        widget_size = length(larger(78000i64, length(lead) - 5000i64));
+        widget_clock_x = x;
+        length(top) + length(larger(78000i64, length(lead) - 5000i64))
+    } else {
+        length(top)
+    };
+    let last = dock_y - (if short { 8000i64 } else { 42000i64 });
+    let content = first + rows * row_h - last;
+    let limit = coord(larger(0i64, content));
+    let scroll = smaller(limit, coord(offset));
+    if scroll < 0i64 { scroll = 0i64 };
+    let dock_center = left + area / 2i64;
+    let dock_w = dock_width_for(usable, size);
+    put_i64_cell(mut ws, 0u64, columns);
+    put_i64_cell(mut ws, 1u64, x);
+    put_i64_cell(mut ws, 2u64, span);
+    put_i64_cell(mut ws, 3u64, size);
+    put_i64_cell(mut ws, 4u64, row_h);
+    put_i64_cell(mut ws, 5u64, first);
+    put_i64_cell(mut ws, 6u64, last);
+    put_i64_cell(mut ws, 7u64, dock_center);
+    put_i64_cell(mut ws, 8u64, dock_y);
+    put_i64_cell(mut ws, 9u64, dock_w);
+    put_i64_cell(mut ws, 10u64, dock_h);
+    put_i64_cell(mut ws, 11u64, dock_radius_for(apple, dock_h));
+    put_i64_cell(mut ws, 12u64, size);
+    put_i64_cell(mut ws, 13u64, rows);
+    put_i64_cell(mut ws, 14u64, scroll);
+    put_i64_cell(mut ws, 15u64, area);
+    put_i64_cell(mut ws, 16u64, usable);
+    put_i64_cell(mut ws, 17u64, top);
+    put_i64_cell(mut ws, 18u64, lead);
+    ws[19] = if short { 1u64 } else { 0u64 };
+    ws[20] = if roomy { 1u64 } else { 0u64 };
+    ws[21] = widget_kind;
+    put_i64_cell(mut ws, 22u64, widget_x);
+    put_i64_cell(mut ws, 23u64, widget_y);
+    put_i64_cell(mut ws, 24u64, widget_size);
+    put_i64_cell(mut ws, 25u64, widget_clock_x);
+    put_i64_cell(mut ws, 26u64, dock_center - dock_w / 2i64);
+    limit
+}
+
+// Writes visible grid index range into ws cells 0=begin, 1=until and returns
+// the visible count.
+@export("grid_range")
+pub fn grid_range(mut ws: [u64], count: u64, columns: i64, size: i64, row_h: i64,
+                  first: i64, last: i64, scroll: i64) -> u64 {
+    let d = length(size);
+    let start = length(first);
+    let end = length(last);
+    let pitch = if row_h < 1i64 { 1i64 } else if row_h > 10000000i64 { 10000000i64 } else { row_h };
+    let cols = if columns < 1i64 { 1i64 } else { columns };
+    let offset = coord(scroll);
+    let begin_raw = (offset - d - 8000i64) / pitch * cols;
+    let until_raw = ((end - start + offset) / pitch + 1i64) * cols;
+    let begin = list_bound(begin_raw, count);
+    let until = list_bound(until_raw, count);
+    ws[0] = begin;
+    ws[1] = until;
+    if until > begin { until - begin } else { 0u64 }
+}
+
+// Writes tile geometry for one grid item into ws cells:
+// 0 slot, 1 col, 2 line, 3 center_x, 4 tile_x, 5 tile_y, 6 tile_size,
+// 7 visible (1/0), 8 enabled (1/0), 9..12 hit x/y/w/h, 13..20 badge
+// radius/size/box_x/box_y/text_x/text_y/text_size/text_width,
+// 21 label center_x, 22 label_y, 23 label_size, 24 label_width.
+@export("grid_tile")
+pub fn grid_tile(mut ws: [u64], index: u64, columns: i64, left: i64, span: i64, size: i64,
+                 row_h: i64, first: i64, last: i64, scroll: i64, apple: bool) -> bool {
+    let width = length(span);
+    let start = length(first);
+    let end = length(last);
+    let d = length(size);
+    let pitch = if row_h < 1i64 { 1i64 } else if row_h > 10000000i64 { 10000000i64 } else { row_h };
+    let cols = if columns < 1i64 { 1i64 } else { columns };
+    let offset = coord(scroll);
+    let slot = row_number(index);
+    let col = slot % cols;
+    let line = slot / cols;
+    let cx = length(left) + width * col + width / 2i64;
+    let y = start + pitch * line - offset;
+    let x = cx - d / 2i64;
+    let visible = y + d >= start - 8000i64 && y <= end;
+    let enabled = y >= start - 8000i64 && y + d <= end + 1000i64;
+    let r: i64 = if apple { 10500i64 } else { 5000i64 };
+    put_i64_cell(mut ws, 0u64, slot);
+    put_i64_cell(mut ws, 1u64, col);
+    put_i64_cell(mut ws, 2u64, line);
+    put_i64_cell(mut ws, 3u64, cx);
+    put_i64_cell(mut ws, 4u64, x);
+    put_i64_cell(mut ws, 5u64, y);
+    put_i64_cell(mut ws, 6u64, d);
+    ws[7] = if visible { 1u64 } else { 0u64 };
+    ws[8] = if enabled { 1u64 } else { 0u64 };
+    put_i64_cell(mut ws, 9u64, cx - width * 46i64 / 100i64);
+    put_i64_cell(mut ws, 10u64, y - 3000i64);
+    put_i64_cell(mut ws, 11u64, width * 92i64 / 100i64);
+    put_i64_cell(mut ws, 12u64, d + 21000i64);
+    put_i64_cell(mut ws, 13u64, r);
+    put_i64_cell(mut ws, 14u64, 2i64 * r);
+    put_i64_cell(mut ws, 15u64, x + d - r - 2000i64);
+    put_i64_cell(mut ws, 16u64, y - r + 5000i64);
+    put_i64_cell(mut ws, 17u64, x + d - 2000i64);
+    put_i64_cell(mut ws, 18u64, y + 5000i64);
+    put_i64_cell(mut ws, 19u64, 12000i64);
+    put_i64_cell(mut ws, 20u64, 18000i64);
+    put_i64_cell(mut ws, 21u64, cx);
+    put_i64_cell(mut ws, 22u64, y + d + 13000i64);
+    put_i64_cell(mut ws, 23u64, if apple { 12000i64 } else { 12600i64 });
+    put_i64_cell(mut ws, 24u64, width - 5000i64);
+    visible
+}
+
+// ---------------------------------------------------------------------------
+// Search normalization, input editing, matching and key routing
+
+@inline(never)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline(never)
+priv fn write_lower_limited(data: [u8], limit: u64, mut out: [u8]) -> u32 {
+    let cap = if limit < out.len() { limit } else { out.len() };
+    let count = if data.len() < cap { data.len() } else { cap };
+    for i in 0..count { out[i] = ascii_lower(data[i]) };
+    count.to_u32()
+}
+
+@export("search_normalize")
+pub fn search_normalize(query: [u8], limit: u64, mut out: [u8]) -> u32 {
+    write_lower_limited(query, limit, mut out)
+}
+
+@inline(never)
+priv fn trim_last_codepoint_len(data: [u8]) -> u64 {
+    let n = data.len();
+    if n == 0u64 { return 0u64 }
+    let mut_n = n - 1u64;
+    while mut_n > 0u64 && (data[mut_n] & 192u8) == 128u8 {
+        mut_n = mut_n - 1u64;
+    };
+    mut_n
+}
+
+@inline(never)
+priv fn equal_text(data: [u8], target: [u8]) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target[i] { return false }
+    };
+    true
+}
+
+@export("search_input")
+pub fn search_input(query: [u8], key: [u8], command: [u8], limit: u64, mut out: [u8]) -> u32 {
+    let cap = if limit < out.len() { limit } else { out.len() };
+    if equal_text(command, b"delete") {
+        let keep = trim_last_codepoint_len(query);
+        let n = if keep < cap { keep } else { cap };
+        for i in 0..n { out[i] = query[i] };
+        return n.to_u32()
+    }
+    if equal_text(command, b"launch") {
+        let n = if query.len() < cap { query.len() } else { cap };
+        for i in 0..n { out[i] = query[i] };
+        return n.to_u32()
+    }
+    let base_len = if query.len() < cap { query.len() } else { cap };
+    for i in 0..base_len { out[i] = query[i] };
+    let have = base_len;
+    let room = if cap > have { cap - have } else { 0u64 };
+    let add = if key.len() < room { key.len() } else { room };
+    for i in 0..add { out[have + i] = key[i] };
+    (have + add).to_u32()
+}
+
+@inline(never)
+priv fn lower_byte_at(data: [u8], at: u64) -> u8 {
+    ascii_lower(data[at])
+}
+
+@export("search_matches")
+pub fn search_matches(title: [u8], query: [u8]) -> bool {
+    let qn = query.len();
+    if qn == 0u64 { return true }
+    let tn = title.len();
+    if qn > tn { return false }
+    let last_start = tn - qn;
+    let start = 0u64;
+    while start <= last_start {
+        let ok = for j in 0..qn {
+            if lower_byte_at(title, start + j) != lower_byte_at(query, j) { break false }
+        } else { true };
+        if ok { return true }
+        start = start + 1u64;
+    };
+    false
+}
+
+@export("search_key")
+pub fn search_key(key: [u8], character: bool, modified: bool, library: bool, prompt: bool,
+                  mut out: [u8]) -> u32 {
+    if !library || modified || prompt { return write_raw(b"", mut out) }
+    if equal_text(key, b"Enter") { return write_raw(b"launch", mut out) }
+    if equal_text(key, b"Backspace") { return write_raw(b"delete", mut out) }
+    if character { return write_raw(b"insert", mut out) }
+    write_raw(b"", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Page pagination and velocity-aware snapping
+
+@export("page_count")
+pub fn page_count(content: f64, page_size: f64) -> u64 {
+    if !is_finite(content) || !is_finite(page_size) || content <= 0.0 || page_size <= 0.0 { return 0u64 }
+    nonneg_trunc_u64((content / page_size).ceil())
+}
+
+@inline(never)
+priv fn page_snap_index_impl(offset: f64, velocity: f64, page_size: f64, count: u64, projection: f64) -> u64 {
+    if count == 0u64 || !is_finite(page_size) || page_size <= 0.0 { return 0u64 }
+    let safe_offset = if is_finite(offset) { offset } else { 0.0 };
+    let safe_velocity = if is_finite(velocity) { velocity } else { 0.0 };
+    let safe_projection = if is_finite(projection) && projection >= 0.0 { projection } else { 0.0 };
+    let projected = safe_offset + safe_velocity * safe_projection;
+    let ratio = projected / page_size;
+    let index = trunc_i64((ratio + 0.5).floor());
+    let max_index = count.to_i64() - 1i64;
+    let clamped = if index < 0i64 { 0i64 } else if index > max_index { max_index } else { index };
+    clamped.to_u64()
+}
+
+@export("page_snap_index")
+pub fn page_snap_index(offset: f64, velocity: f64, page_size: f64, count: u64, projection: f64) -> u64 {
+    page_snap_index_impl(offset, velocity, page_size, count, projection)
+}
+
+// Writes ws[0]=index, ws[1]=target offset bits, ws[2]=delta bits,
+// ws[3]=projected bits and returns the target offset.
+@export("page_snap")
+pub fn page_snap(mut ws: [u64], offset: f64, velocity: f64, page_size: f64,
+                 count: u64, projection: f64) -> f64 {
+    let safe_offset = if is_finite(offset) { offset } else { 0.0 };
+    let safe_velocity = if is_finite(velocity) { velocity } else { 0.0 };
+    let safe_projection = if is_finite(projection) && projection >= 0.0 { projection } else { 0.0 };
+    let projected = safe_offset + safe_velocity * safe_projection;
+    let index = page_snap_index_impl(safe_offset, safe_velocity, page_size, count, safe_projection);
+    let target = if is_finite(page_size) && page_size > 0.0 { index.to_f64() * page_size } else { 0.0 };
+    ws[0] = index;
+    put_f64_cell(mut ws, 1u64, target);
+    put_f64_cell(mut ws, 2u64, target - safe_offset);
+    put_f64_cell(mut ws, 3u64, projected);
+    target
+}
+
+@export("page_nearest_index")
+pub fn page_nearest_index(offset: f64, page_size: f64, count: u64) -> u64 {
+    page_snap_index_impl(offset, 0.0, page_size, count, 0.0)
+}
+
+@export("page_clamped_offset")
+pub fn page_clamped_offset(offset: f64, page_size: f64, count: u64) -> f64 {
+    if count == 0u64 || !is_finite(page_size) || page_size <= 0.0 { return 0.0 }
+    let max_offset = (count.to_i64() - 1i64).to_f64() * page_size;
+    let safe_offset = if is_finite(offset) { offset } else { 0.0 };
+    clamp_value(safe_offset, 0.0, max_offset)
+}
+
+// ---------------------------------------------------------------------------
+// Pointer velocity, fling deceleration and inertia integration
+
+@inline(never)
+priv fn velocity_component(delta: f64, dt_ms: f64, window_ms: f64, max_velocity: f64) -> f64 {
+    if !is_finite(delta) || !is_finite(dt_ms) || !is_finite(window_ms) || !is_finite(max_velocity) { return 0.0 }
+    if dt_ms < MIN_VELOCITY_DT_MS || dt_ms > window_ms { return 0.0 }
+    let limit = if max_velocity < 0.0 { -max_velocity } else { max_velocity };
+    let dt = dt_ms / 1000.0;
+    clamp_value(delta / dt, -limit, limit)
+}
+
+@export("velocity_vector")
+pub fn velocity_vector(mut ws: [u64], dx: f64, dy: f64, dt_ms: f64,
+                       window_ms: f64, max_velocity: f64) -> bool {
+    let active = is_finite(dt_ms) && dt_ms >= MIN_VELOCITY_DT_MS && dt_ms <= window_ms &&
+                 is_finite(window_ms) && is_finite(max_velocity);
+    let vx = if active { velocity_component(dx, dt_ms, window_ms, max_velocity) } else { 0.0 };
+    let vy = if active { velocity_component(dy, dt_ms, window_ms, max_velocity) } else { 0.0 };
+    put_f64_cell(mut ws, 0u64, vx);
+    put_f64_cell(mut ws, 1u64, vy);
+    put_f64_cell(mut ws, 2u64, (vx * vx + vy * vy).sqrt());
+    active
+}
+
+@export("velocity_x")
+pub fn velocity_x(dx: f64, dy: f64, dt_ms: f64, window_ms: f64, max_velocity: f64) -> f64 {
+    let _ = dy;
+    velocity_component(dx, dt_ms, window_ms, max_velocity)
+}
+
+@export("velocity_y")
+pub fn velocity_y(dx: f64, dy: f64, dt_ms: f64, window_ms: f64, max_velocity: f64) -> f64 {
+    let _ = dx;
+    velocity_component(dy, dt_ms, window_ms, max_velocity)
+}
+
+@export("pointer_velocity_x")
+pub fn pointer_velocity_x(dx: f64, dy: f64, dt_ms: f64) -> f64 {
+    let _ = dy;
+    velocity_component(dx, dt_ms, VELOCITY_WINDOW_MS, MAX_FLING_VELOCITY)
+}
+
+@export("pointer_velocity_y")
+pub fn pointer_velocity_y(dx: f64, dy: f64, dt_ms: f64) -> f64 {
+    let _ = dx;
+    velocity_component(dy, dt_ms, VELOCITY_WINDOW_MS, MAX_FLING_VELOCITY)
+}
+
+@export("velocity_window_ms")
+pub fn velocity_window_ms() -> f64 { VELOCITY_WINDOW_MS }
+
+@export("max_fling_velocity")
+pub fn max_fling_velocity() -> f64 { MAX_FLING_VELOCITY }
+
+@export("fling_stop_velocity")
+pub fn fling_stop_velocity() -> f64 { FLING_STOP_VELOCITY }
+
+@export("deceleration_rate")
+pub fn deceleration_rate() -> f64 { DECELERATION_RATE }
+
+@derive(Copy)
+struct FlingState {
+    delta: f64,
+    velocity: f64,
+    active: bool,
+}
+
+@inline(never)
+priv fn sanitize_rate(rate: f64) -> f64 {
+    if is_finite(rate) && rate > 0.0 && rate < 1.0 { rate } else { DECELERATION_RATE }
+}
+
+@inline(never)
+priv fn fling_state(velocity: f64, dt_seconds: f64, rate: f64, stop_velocity: f64, has_stop: bool) -> FlingState {
+    let stop = if has_stop && is_finite(stop_velocity) && stop_velocity >= 0.0 { stop_velocity } else { FLING_STOP_VELOCITY };
+    let v0 = if is_finite(velocity) { velocity } else { 0.0 };
+    let magnitude0 = if v0 < 0.0 { -v0 } else { v0 };
+    if magnitude0 < stop {
+        return FlingState { delta: 0.0, velocity: 0.0, active: false }
+    };
+    let dt = clamp_value(if is_finite(dt_seconds) { dt_seconds } else { 0.0 }, 0.0, 0.05);
+    if dt <= 0.0 {
+        return FlingState { delta: 0.0, velocity: v0, active: true }
+    };
+    let r = sanitize_rate(rate);
+    let decay = r.pow(dt * 1000.0);
+    let k = r.ln() * 1000.0;
+    let delta = v0 * (decay - 1.0) / k;
+    let next = v0 * decay;
+    let active = if next < 0.0 { -next >= stop } else { next >= stop };
+    if active {
+        FlingState { delta: delta, velocity: next, active: true }
+    } else {
+        FlingState { delta: delta, velocity: 0.0, active: false }
+    }
+}
+
+@inline(never)
+priv fn fling_step_impl(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    let state = fling_state(velocity, dt_seconds, rate, FLING_STOP_VELOCITY, true);
+    put_f64_cell(mut ws, 0u64, state.delta);
+    put_f64_cell(mut ws, 1u64, state.velocity);
+    ws[2] = if state.active { 1u64 } else { 0u64 };
+    state.active
+}
+
+@export("fling_step")
+pub fn fling_step(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    fling_step_impl(mut ws, velocity, dt_seconds, rate)
+}
+
+@export("step_deceleration")
+pub fn step_deceleration(mut ws: [u64], velocity: f64, dt_seconds: f64) -> bool {
+    fling_step_impl(mut ws, velocity, dt_seconds, DECELERATION_RATE)
+}
+
+@export("fling_delta")
+pub fn fling_delta(velocity: f64, dt_seconds: f64, rate: f64) -> f64 {
+    fling_state(velocity, dt_seconds, rate, FLING_STOP_VELOCITY, true).delta
+}
+
+@export("fling_next_velocity")
+pub fn fling_next_velocity(velocity: f64, dt_seconds: f64, rate: f64) -> f64 {
+    fling_state(velocity, dt_seconds, rate, FLING_STOP_VELOCITY, true).velocity
+}
+
+@export("fling_active")
+pub fn fling_active(velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    fling_state(velocity, dt_seconds, rate, FLING_STOP_VELOCITY, true).active
+}
+
+// Writes ws[0]=delta bits, ws[1]=next velocity bits, ws[2]=next position bits,
+// ws[3]=active (1/0) and returns whether inertia is still active.
+@export("inertia_step")
+pub fn inertia_step(mut ws: [u64], position: f64, velocity: f64, dt_seconds: f64,
+                    rate: f64, stop_velocity: f64) -> bool {
+    let state = fling_state(velocity, dt_seconds, rate, stop_velocity, true);
+    let base = if is_finite(position) { position } else { 0.0 };
+    put_f64_cell(mut ws, 0u64, state.delta);
+    put_f64_cell(mut ws, 1u64, state.velocity);
+    put_f64_cell(mut ws, 2u64, base + state.delta);
+    ws[3] = if state.active { 1u64 } else { 0u64 };
+    state.active
+}
+
+@export("inertia_position")
+pub fn inertia_position(position: f64, velocity: f64, dt_seconds: f64,
+                        rate: f64, stop_velocity: f64) -> f64 {
+    let base = if is_finite(position) { position } else { 0.0 };
+    base + fling_state(velocity, dt_seconds, rate, stop_velocity, true).delta
+}
+
+@export("inertia_velocity")
+pub fn inertia_velocity(velocity: f64, dt_seconds: f64, rate: f64, stop_velocity: f64) -> f64 {
+    fling_state(velocity, dt_seconds, rate, stop_velocity, true).velocity
+}
+
+// ---------------------------------------------------------------------------
+// Two-pointer pinch / rotation geometry and programmatic pinch sequences
+
+@inline(never)
+priv fn pinch_centroid_x_impl(x1: f64, x2: f64) -> f64 { (x1 + x2) / 2.0 }
+@inline(never)
+priv fn pinch_centroid_y_impl(y1: f64, y2: f64) -> f64 { (y1 + y2) / 2.0 }
+
+@inline(never)
+priv fn pinch_distance_impl(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    (dx * dx + dy * dy).sqrt()
+}
+
+@inline(never)
+priv fn pinch_angle_impl(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    (y1 - y2).atan2(x1 - x2)
+}
+
+@inline(never)
+priv fn pinch_scale_impl(x1: f64, y1: f64, x2: f64, y2: f64, start_distance: f64) -> f64 {
+    let dist = pinch_distance_impl(x1, y1, x2, y2);
+    if !is_finite(start_distance) || start_distance <= 0.0 { return 1.0 }
+    max_f(0.05, dist / start_distance)
+}
+
+@inline(never)
+priv fn pinch_rotation_impl(x1: f64, y1: f64, x2: f64, y2: f64, start_angle: f64) -> f64 {
+    pinch_angle_impl(x1, y1, x2, y2) - start_angle
+}
+
+@inline(never)
+priv fn pinch_centroid_json(x1: f64, y1: f64, x2: f64, y2: f64, mut out: [u8]) -> u32 {
+    put_point(mut out, 0u64, pinch_centroid_x_impl(x1, x2), pinch_centroid_y_impl(y1, y2)).to_u32()
+}
+
+@inline(never)
+priv fn pinch_geometry_impl(x1: f64, y1: f64, x2: f64, y2: f64,
+                       start_distance: f64, start_angle: f64, mut out: [u8]) -> u32 {
+    let cx = pinch_centroid_x_impl(x1, x2);
+    let cy = pinch_centroid_y_impl(y1, y2);
+    let dist = pinch_distance_impl(x1, y1, x2, y2);
+    let scale = pinch_scale_impl(x1, y1, x2, y2, start_distance);
+    let angle = pinch_angle_impl(x1, y1, x2, y2);
+    let rotation = angle - start_angle;
+    let p = put_raw(mut out, 0u64, b"{\"x\":");
+    let p = put_f64(mut out, p, cx);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_f64(mut out, p, cy);
+    let p = put_raw(mut out, p, b",\"centroid\":");
+    let p = put_point(mut out, p, cx, cy);
+    let p = put_raw(mut out, p, b",\"distance\":");
+    let p = put_f64(mut out, p, dist);
+    let p = put_raw(mut out, p, b",\"scale\":");
+    let p = put_f64(mut out, p, scale);
+    let p = put_raw(mut out, p, b",\"angle\":");
+    let p = put_f64(mut out, p, angle);
+    let p = put_raw(mut out, p, b",\"rotation\":");
+    let p = put_f64(mut out, p, rotation);
+    let p = put_raw(mut out, p, b",\"rotationDeg\":");
+    let p = put_f64(mut out, p, rotation * 180.0 / PI);
+    let p = put_byte(mut out, p, 125u8);
+    p.to_u32()
+}
+
+@export("pinch_centroid_x")
+pub fn pinch_centroid_x(x1: f64, x2: f64) -> f64 { pinch_centroid_x_impl(x1, x2) }
+
+@export("pinch_centroid_y")
+pub fn pinch_centroid_y(y1: f64, y2: f64) -> f64 { pinch_centroid_y_impl(y1, y2) }
+
+@export("pinch_distance")
+pub fn pinch_distance(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    pinch_distance_impl(x1, y1, x2, y2)
+}
+
+@export("point_distance")
+pub fn point_distance(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    pinch_distance_impl(x1, y1, x2, y2)
+}
+
+@export("pinch_angle")
+pub fn pinch_angle(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    pinch_angle_impl(x1, y1, x2, y2)
+}
+
+@export("pointer_angle")
+pub fn pointer_angle(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    pinch_angle_impl(x1, y1, x2, y2)
+}
+
+@export("pinch_scale")
+pub fn pinch_scale(x1: f64, y1: f64, x2: f64, y2: f64, start_distance: f64) -> f64 {
+    pinch_scale_impl(x1, y1, x2, y2, start_distance)
+}
+
+@export("pinch_scale_ratio")
+pub fn pinch_scale_ratio(x1: f64, y1: f64, x2: f64, y2: f64, start_distance: f64) -> f64 {
+    pinch_scale_impl(x1, y1, x2, y2, start_distance)
+}
+
+@export("pinch_rotation")
+pub fn pinch_rotation(x1: f64, y1: f64, x2: f64, y2: f64, start_angle: f64) -> f64 {
+    pinch_rotation_impl(x1, y1, x2, y2, start_angle)
+}
+
+@export("pinch_rotation_delta")
+pub fn pinch_rotation_delta(x1: f64, y1: f64, x2: f64, y2: f64, start_angle: f64) -> f64 {
+    pinch_rotation_impl(x1, y1, x2, y2, start_angle)
+}
+
+@export("pinch_rotation_radians")
+pub fn pinch_rotation_radians(x1: f64, y1: f64, x2: f64, y2: f64, start_angle: f64) -> f64 {
+    pinch_rotation_impl(x1, y1, x2, y2, start_angle)
+}
+
+@export("pinch_rotation_deg")
+pub fn pinch_rotation_deg(x1: f64, y1: f64, x2: f64, y2: f64, start_angle: f64) -> f64 {
+    pinch_rotation_impl(x1, y1, x2, y2, start_angle) * 180.0 / PI
+}
+
+@export("mirror_axis")
+pub fn mirror_axis(value: f64, center: f64, limit: f64) -> f64 {
+    clamp_value(center * 2.0 - value, 0.0, limit)
+}
+
+@export("mirror_point_x")
+pub fn mirror_point_x(p: f64, center: f64, limit: f64) -> f64 {
+    clamp_value(center * 2.0 - p, 0.0, limit)
+}
+
+@export("mirror_point_y")
+pub fn mirror_point_y(p: f64, center: f64, limit: f64) -> f64 {
+    clamp_value(center * 2.0 - p, 0.0, limit)
+}
+
+@export("pinch_centroid")
+pub fn pinch_centroid(x1: f64, y1: f64, x2: f64, y2: f64, mut out: [u8]) -> u32 {
+    pinch_centroid_json(x1, y1, x2, y2, mut out)
+}
+
+@export("pinch_geometry")
+pub fn pinch_geometry(x1: f64, y1: f64, x2: f64, y2: f64,
+                      start_distance: f64, start_angle: f64, mut out: [u8]) -> u32 {
+    pinch_geometry_impl(x1, y1, x2, y2, start_distance, start_angle, mut out)
+}
+
+@export("pinch_metrics")
+pub fn pinch_metrics(x1: f64, y1: f64, x2: f64, y2: f64,
+                     start_distance: f64, start_angle: f64, mut out: [u8]) -> u32 {
+    pinch_geometry_impl(x1, y1, x2, y2, start_distance, start_angle, mut out)
+}
+
+@export("pinch_points")
+pub fn pinch_points(center_x: f64, center_y: f64, radius: f64, angle_rad: f64,
+                    display_px: f64, display_py: f64, mut out: [u8]) -> u32 {
+    let dx = angle_rad.cos() * radius;
+    let dy = angle_rad.sin() * radius;
+    let p1x = clamp_value(center_x + dx, 0.0, display_px);
+    let p1y = clamp_value(center_y + dy, 0.0, display_py);
+    let p2x = clamp_value(center_x - dx, 0.0, display_px);
+    let p2y = clamp_value(center_y - dy, 0.0, display_py);
+    let p = put_byte(mut out, 0u64, 91u8);
+    let p = put_point(mut out, p, p1x, p1y);
+    let p = put_byte(mut out, p, 44u8);
+    let p = put_point(mut out, p, p2x, p2y);
+    let p = put_byte(mut out, p, 93u8);
+    p.to_u32()
+}
+
+@export("compute_pinch_sequence")
+pub fn compute_pinch_sequence(scale_in: f64, center_x: f64, center_y: f64,
+                              display_px: f64, display_py: f64,
+                              steps_in: f64, rotation_deg: f64, mut out: [u8]) -> u32 {
+    let scale_input = if is_finite(scale_in) { scale_in } else { 1.0 };
+    let scale = clamp_value(scale_input, 0.1, 10.0);
+    let steps_round = trunc_i64(round_places(if is_finite(steps_in) { steps_in } else { 12.0 }, 0u64));
+    let steps_clamped = if steps_round < 2i64 { 2i64 } else if steps_round > 60i64 { 60i64 } else { steps_round };
+    let steps = steps_clamped.to_u64();
+    let rot_deg = if is_finite(rotation_deg) { rotation_deg } else { 0.0 };
+    let rotation_rad = rot_deg * PI / 180.0;
+    let min_dim = max_f(40.0, min_f(display_px, display_py));
+    let edge_room = min_f(
+        min_f(center_x, display_px - center_x),
+        min_f(center_y, display_py - center_y),
+    );
+    let max_r = max_f(24.0, min_f(min_dim * 0.44,
+        if edge_room > 20.0 { edge_room - 2.0 } else { min_dim * 0.38 }));
+    let start_radius = if scale >= 1.0 {
+        max_f(14.0, min_f(min_dim * 0.16, max_r / min_f(scale, 3.5)))
+    } else {
+        max_f(24.0, min_f(min_dim * 0.30, max_r))
+    };
+    let end_radius = clamp_value(start_radius * scale, 10.0, max_r);
+    let base_angle = -PI / 4.0;
+    let p = put_byte(mut out, 0u64, 91u8);
+    let at = p;
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64();
+        let r = start_radius + (end_radius - start_radius) * t;
+        let cur_scale = 1.0 + (scale - 1.0) * t;
+        let cur_rot = rotation_rad * t;
+        let angle = base_angle + cur_rot;
+        let dx = angle.cos() * r;
+        let dy = angle.sin() * r;
+        let p1x = clamp_value(center_x + dx, 0.0, display_px);
+        let p1y = clamp_value(center_y + dy, 0.0, display_py);
+        let p2x = clamp_value(center_x - dx, 0.0, display_px);
+        let p2y = clamp_value(center_y - dy, 0.0, display_py);
+        if i > 0u64 { at = put_byte(mut out, at, 44u8) };
+        at = put_raw(mut out, at, b"{\"t\":");
+        at = put_f64(mut out, at, t);
+        at = put_raw(mut out, at, b",\"scale\":");
+        at = put_f64(mut out, at, cur_scale);
+        at = put_raw(mut out, at, b",\"rotation\":");
+        at = put_f64(mut out, at, cur_rot);
+        at = put_raw(mut out, at, b",\"p1\":");
+        at = put_point(mut out, at, p1x, p1y);
+        at = put_raw(mut out, at, b",\"p2\":");
+        at = put_point(mut out, at, p2x, p2y);
+        at = put_byte(mut out, at, 125u8);
+    };
+    let p = put_byte(mut out, at, 93u8);
+    p.to_u32()
+}
+
+@export("touch_centroid")
+pub fn touch_centroid(x1: f64, y1: f64, x2: f64, y2: f64, mut out: [u8]) -> u32 {
+    pinch_centroid_json(x1, y1, x2, y2, mut out)
+}
+
+@export("touch_distance")
+pub fn touch_distance(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    pinch_distance_impl(x1, y1, x2, y2)
+}
+
+@export("touch_scale")
+pub fn touch_scale(x1: f64, y1: f64, x2: f64, y2: f64, start_distance: f64) -> f64 {
+    pinch_scale_impl(x1, y1, x2, y2, start_distance)
+}
+
+@export("touch_rotation")
+pub fn touch_rotation(x1: f64, y1: f64, x2: f64, y2: f64, start_angle: f64) -> f64 {
+    pinch_rotation_impl(x1, y1, x2, y2, start_angle)
+}
+
+@export("multi_touch_geometry")
+pub fn multi_touch_geometry(x1: f64, y1: f64, x2: f64, y2: f64,
+                            start_distance: f64, start_angle: f64, mut out: [u8]) -> u32 {
+    pinch_geometry_impl(x1, y1, x2, y2, start_distance, start_angle, mut out)
+}

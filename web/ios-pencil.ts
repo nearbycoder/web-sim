@@ -1,4 +1,5 @@
 import {fixed,points} from './ios-oil'
+import makeSvgPath from '../runtime/wasm/svg-path.mjs'
 import type {IOSScroll} from './ios-scroll'
 import type {Element} from './ios-scene'
 import type {Hit,Paint,Rect} from './paint'
@@ -23,6 +24,42 @@ function inkKind(inkType?:string,eraser?:boolean):InkKind{
   if(inkType==='marker'||inkType?.endsWith('.marker')||inkType?.includes('marker'))return 'marker'
   if(inkType==='pencil'||inkType?.endsWith('.pencil')||inkType?.includes('pencil'))return 'pencil'
   return 'pen'
+}
+const svgPath=makeSvgPath({})
+const inkCache=new Map<string,string>()
+function parseInkAlpha(s:string):number|undefined {
+  if (!/^(?:rgba?|hsla?)\(/.test(s)) return
+  const body=s.slice(s.indexOf('(')+1,-1).trim()
+  let token:string|undefined
+  const slash=body.lastIndexOf('/')
+  if (slash>=0) token=body.slice(slash+1).trim()
+  else {
+    const parts=body.split(',')
+    if (parts.length===4) token=parts[3].trim()
+    else if (!body.includes(',')) {
+      const words=body.split(/\s+/)
+      if (words.length===4) token=words[3]
+    }
+  }
+  if (!token) return
+  const percent=token.endsWith('%')
+  const value=parseFloat(percent?token.slice(0,-1):token)
+  if (!Number.isFinite(value)) return
+  return Math.max(0,Math.min(1,percent?value/100:value))
+}
+function parseInk(color:string):string {
+  const cached=inkCache.get(color)
+  if (cached!==undefined) return cached
+  let ink=color
+  const s=color.trim().toLowerCase()
+  if (s&&svgPath.color_valid(s)) {
+    const packed=svgPath.parse_css_color(s)
+    const alpha=parseInkAlpha(s)??svgPath.color_alpha(packed)
+    ink=`rgba(${svgPath.color_r(packed)},${svgPath.color_g(packed)},${svgPath.color_b(packed)},${alpha})`
+  }
+  if (inkCache.size>=256) inkCache.clear()
+  inkCache.set(color,ink)
+  return ink
 }
 // Catmull-Rom curve through every sample. Converting each span to a cubic
 // Bézier keeps the path smooth without changing the original endpoints.
@@ -50,7 +87,7 @@ function trace(ctx:CanvasRenderingContext2D,{points:curve,color,width,inkType,al
   const defaultAlpha=kind==='marker'?0.5:kind==='pencil'?0.75:1
   const lineCap:CanvasLineCap=cap==='square'||cap==='butt'?cap:(kind==='marker'?'square':'round')
   const opacity=erasing?1:(typeof alpha==='number'&&Number.isFinite(alpha)?Math.max(0,Math.min(1,alpha)):defaultAlpha)
-  const ink=erasing?'#000000':color
+  const ink=erasing?'#000000':parseInk(color)
   const strokePath=()=>{
     ctx.beginPath()
     traceSmooth(ctx,curve)

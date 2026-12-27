@@ -8,6 +8,9 @@ import { promisify } from 'node:util';
 import * as library from './install.mjs';
 import { packets, streamCall, streamRules, streamValue } from './stream.mjs';
 import { metrics } from './devices.mjs';
+import makeAndroidRuntimeCore from './wasm/android-runtime-core.mjs';
+
+const androidCore = makeAndroidRuntimeCore({});
 
 const run = promisify(execFile);
 const adb = resolve('.work/android-sdk/platform-tools/adb');
@@ -125,10 +128,13 @@ export async function installReference(path, execute = command, source = library
 }
 
 let current, resizing = Promise.resolve();
-export const referenceDisplay = m => streamValue(streamRules().display_profile, m);
+const coordinate = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+export const referenceDisplay = m => JSON.parse(androidCore.display_profile(
+  coordinate(m?.px), coordinate(m?.py), coordinate(m?.dpi)));
 async function changeDisplay(device, open, rotated) {
   const m = metrics(device, open, rotated);
-  for (const args of streamValue(streamRules().wm_commands, m)) await command(...args);
+  for (const args of JSON.parse(androidCore.wm_commands(
+    coordinate(m.px), coordinate(m.py), coordinate(m.dpi)))) await command(...args);
   return m;
 }
 export async function androidSession(client, id) {

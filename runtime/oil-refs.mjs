@@ -1,11 +1,23 @@
+import makeOilBridge from './wasm/ios-oil-bridge.mjs'
+
 // Host references belong to a single synchronous Oil entry. Keep the stack
 // per module so an exception or nested guest call cannot retire an outer
 // frame's values. Zero denotes absence. A serializer can keep null distinct
 // from undefined. Never retain a handle across await.
+const oilBridge=makeOilBridge({})
 export function oilRefs({ preserveNull = false } = {}) {
   /** @type {any[]} */
   const refs = [undefined]
-  const pin = value => value === undefined || (!preserveNull && value === null) ? 0 : refs.push(value) - 1
+  const pin = value => {
+    const handle=oilBridge.ref_handle(
+      preserveNull?1:0,
+      value===undefined?1:0,
+      value===null?1:0,
+      refs.length)
+    if(!handle)return 0
+    refs.push(value)
+    return handle
+  }
   function call(fn, ...args) {
     const mark = refs.length
     try { return fn(...args.map(pin)) } finally { refs.length = mark }

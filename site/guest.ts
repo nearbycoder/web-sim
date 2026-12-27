@@ -1,5 +1,8 @@
+import makeSiteGuestCore from '../runtime/wasm/site-guest-core.mjs'
 import { byId, metrics } from '../runtime/devices.mjs'
 import type { Inspection, Launch, Point, Session } from '../web/types'
+
+const core = makeSiteGuestCore({})
 
 type Options = {
   onFrame?: () => void
@@ -33,11 +36,13 @@ export async function start(kind: 'ios' | 'android', mount: HTMLDivElement, opti
   const noop = () => {}
   try {
     options.signal?.throwIfAborted()
-    if (kind !== 'ios' && kind !== 'android') throw new Error('Unknown demo platform.')
-    const device = byId.get(kind === 'ios' ? 'iphone-18-pro' : 'pixel-10-pro')!
+    const error = core.guest_platform_error(kind)
+    if (error) throw new Error(error)
+    const platform = core.guest_platform(kind)
+    const device = byId.get(core.guest_device_id(platform))!
     let currentDisplay = metrics(device, false, !!options.rotated)
     let currentDark = !!options.dark
-    const engine = kind === 'ios' ? await import('./guest-ios') : await import('./guest-android')
+    const engine = platform === 'ios' ? await import('./guest-ios') : await import('./guest-android')
     options.signal?.throwIfAborted()
     const { app, open } = await engine.prepare(currentDisplay)
     options.signal?.throwIfAborted()
@@ -72,9 +77,7 @@ export async function start(kind: 'ios' | 'android', mount: HTMLDivElement, opti
       session = open(launch)
       // Supply the simulated status indicators before the iOS worker's
       // first frame. Android initializes its own display configuration.
-      if (kind === 'ios') session.event?.('configuration', JSON.stringify({
-        battery: 87, charging: false, wifi: true, online: true, airplane: false, dark: currentDark,
-      }))
+      if (core.guest_is_ios(platform)) session.event?.('configuration', core.guest_status_config(currentDark))
     })
     return {
       get width() { return currentDisplay.px },
@@ -89,9 +92,7 @@ export async function start(kind: 'ios' | 'android', mount: HTMLDivElement, opti
       setDark(dark: boolean) {
         if (disposed) return
         currentDark = !!dark
-        session?.event?.('configuration', JSON.stringify({
-          battery: 87, charging: false, wifi: true, online: true, airplane: false, dark: currentDark,
-        }))
+        session?.event?.('configuration', core.guest_status_config(currentDark))
       },
       setRotated(rotated: boolean) {
         if (disposed) return

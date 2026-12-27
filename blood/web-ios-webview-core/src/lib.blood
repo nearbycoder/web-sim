@@ -1,0 +1,1153 @@
+// Pure zero-unsafe, zero-host-import WKWebView and iOS auth-sheet core for
+// Web Sim. It owns the iframe sandbox and URL policy, URL/origin matching,
+// WKWebView back/forward history transitions and the auth-sheet host/domain
+// display plus callback matching rules. There is no global state and no host
+// service import.
+namespace web_ios_webview_core;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { sz_add_byte(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn sz_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn sz_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if sz_lower(a[i]) != sz_lower(b[i]) { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_starts(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    for i in 0..b.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_ends(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    let off = a.len() - b.len();
+    for i in 0..b.len() { if a[off + i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_find_from(a: [u8], b: [u8], from: u64) -> Option<u64> {
+    let n = b.len();
+    if n == 0u64 { return if from <= a.len() { .Some(from) } else { .None } }
+    if from > a.len() || n > a.len() - from { return .None }
+    let last = a.len() - n;
+    let i = from;
+    while i <= last {
+        let j = 0u64;
+        while j < n {
+            if a[i + j] != b[j] { break }
+            j = j + 1u64;
+        };
+        if j == n { return .Some(i) }
+        i = i + 1u64;
+    };
+    .None
+}
+
+@inline(never)
+priv fn sz_find(a: [u8], b: [u8]) -> Option<u64> {
+    sz_find_from(a, b, 0u64)
+}
+
+@inline(never)
+priv fn sz_has(a: [u8], b: [u8]) -> bool {
+    sz_find_from(a, b, 0u64) is .Some(_)
+}
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const INVALID_TARGET: i64 = -2i64;
+
+const SANDBOX_SCRIPTS: u64 = 1u64;
+const SANDBOX_FORMS: u64 = 2u64;
+const SANDBOX_FLAGS: u64 = 3u64;
+
+const HISTORY_BACK: u64 = 0u64;
+const HISTORY_FORWARD: u64 = 1u64;
+const HISTORY_RELOAD: u64 = 2u64;
+const HISTORY_RELOAD_FROM_ORIGIN: u64 = 3u64;
+
+struct Url {
+    valid: bool,
+    scheme: str,
+    protocol: str,
+    host: str,
+    hostname: str,
+    port: str,
+    pathname: str,
+    query: str,
+    fragment: str,
+    origin: str,
+    username: str,
+    password: str,
+    href: str,
+    has_authority: bool,
+    has_query: bool,
+    has_fragment: bool,
+}
+
+struct Callback {
+    scheme: str,
+    host: str,
+    path: str,
+}
+
+@inline(never)
+priv fn data_str(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+@inline(never)
+priv fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count {
+        out[i] = value.byte(i);
+    };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn empty_url() -> Url {
+    Url {
+        valid: false,
+        scheme: "",
+        protocol: "",
+        host: "",
+        hostname: "",
+        port: "",
+        pathname: "",
+        query: "",
+        fragment: "",
+        origin: "null",
+        username: "",
+        password: "",
+        href: "",
+        has_authority: false,
+        has_query: false,
+        has_fragment: false,
+    }
+}
+
+@inline(never)
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn lower_str(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    for i in 0..text.len() {
+        sz_add_byte(mut out, lower_byte(text.byte(i)));
+    };
+    out.into_str_lossy()
+}
+
+@inline(never)
+priv fn hex_value(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 65u8 + 10u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 97u8 + 10u8 }
+    else { 255u8 }
+}
+
+@inline(never)
+priv fn percent_decode_form(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        if c == 43u8 {
+            sz_add_byte(mut out, 32u8);
+            i = i + 1u64;
+        } else if c == 37u8 && i + 2u64 < text.len() {
+            let hi = hex_value(text.byte(i + 1u64));
+            let lo = hex_value(text.byte(i + 2u64));
+            if hi < 16u8 && lo < 16u8 {
+                sz_add_byte(mut out, hi * 16u8 + lo);
+                i = i + 3u64;
+            } else {
+                sz_add_byte(mut out, c);
+                i = i + 1u64;
+            }
+        } else {
+            sz_add_byte(mut out, c);
+            i = i + 1u64;
+        }
+    };
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@inline(never)
+priv fn is_scheme_byte(c: u8, first: bool) -> bool {
+    let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+    if first { alpha }
+    else { alpha || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8 }
+}
+
+@inline(never)
+priv fn is_url_whitespace(c: u8) -> bool {
+    c <= 32u8
+}
+
+@inline(never)
+priv fn clean_url_input(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len());
+    for i in 0..input.len() {
+        let c = input.byte(i);
+        if c != 9u8 && c != 10u8 && c != 13u8 {
+            sz_add_byte(mut out, c);
+        }
+    };
+    let cleaned = out.into_str_lossy();
+    let start = 0u64;
+    let end = cleaned.len();
+    while start < end && is_url_whitespace(cleaned.byte(start)) {
+        start = start + 1u64;
+    };
+    while end > start && is_url_whitespace(cleaned.byte(end - 1u64)) {
+        end = end - 1u64;
+    };
+    if start >= end { "" }
+    else if start == 0u64 && end == cleaned.len() { cleaned }
+    else { cleaned[start..end].clone() }
+}
+
+@inline(never)
+priv fn is_special(scheme: str) -> bool {
+    sz_eq(scheme, b"http") || sz_eq(scheme, b"https") || sz_eq(scheme, b"ws") ||
+        sz_eq(scheme, b"wss") || sz_eq(scheme, b"ftp") || sz_eq(scheme, b"file")
+}
+
+@inline(never)
+priv fn is_web_scheme(scheme: str) -> bool {
+    sz_eq(scheme, b"http") || sz_eq(scheme, b"https")
+}
+
+@inline(never)
+priv fn authority_end(s: str, start: u64) -> u64 {
+    let i = start;
+    while i < s.len() {
+        let c = s.byte(i);
+        if c == 47u8 || c == 63u8 || c == 35u8 { break }
+        i = i + 1u64;
+    };
+    i
+}
+
+@inline(never)
+priv fn authority_end_special(s: str, start: u64) -> u64 {
+    let i = start;
+    while i < s.len() {
+        let c = s.byte(i);
+        if c == 47u8 || c == 92u8 || c == 63u8 || c == 35u8 { break }
+        i = i + 1u64;
+    };
+    i
+}
+
+@inline(never)
+priv fn last_index(s: str, target: u8, start: u64, end: u64) -> u64 {
+    let found = end;
+    let i = start;
+    while i < end {
+        if s.byte(i) == target { found = i }
+        i = i + 1u64;
+    };
+    found
+}
+
+@inline(never)
+priv fn valid_port(raw: str) -> bool {
+    if raw.is_empty() { return true }
+    let value = 0u64;
+    for i in 0..raw.len() {
+        let c = raw.byte(i);
+        if c < 48u8 || c > 57u8 { return false }
+        value = value * 10u64 + (c - 48u8).to_u64();
+        if value > 65535u64 { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn canonical_port(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let value = 0u64;
+    for i in 0..raw.len() {
+        let c = raw.byte(i);
+        if c >= 48u8 && c <= 57u8 {
+            value = value * 10u64 + (c - 48u8).to_u64();
+        }
+    };
+    let s = "";
+    std.text.push_u64(mut s, value);
+    s
+}
+
+@inline(never)
+priv fn default_port(port: str, scheme: str) -> bool {
+    if (sz_eq(scheme, b"http") || sz_eq(scheme, b"ws")) && sz_eq(port, b"80") { return true }
+    if (sz_eq(scheme, b"https") || sz_eq(scheme, b"wss")) && sz_eq(port, b"443") { return true }
+    if sz_eq(scheme, b"ftp") && sz_eq(port, b"21") { return true }
+    false
+}
+
+@inline(never)
+priv fn valid_hostname(hostname: str, scheme: str) -> bool {
+    if hostname.is_empty() {
+        return !(sz_eq(scheme, b"http") || sz_eq(scheme, b"https") ||
+            sz_eq(scheme, b"ws") || sz_eq(scheme, b"wss") || sz_eq(scheme, b"ftp"))
+    };
+    if hostname.byte(0u64) == 91u8 {
+        return hostname.len() >= 2u64 &&
+            hostname.byte(hostname.len() - 1u64) == 93u8
+    };
+    let i = 0u64;
+    while i < hostname.len() {
+        let c = hostname.byte(i);
+        if c <= 32u8 || c == 127u8 { return false }
+        if c == 60u8 || c == 62u8 || c == 34u8 || c == 39u8 || c == 96u8 ||
+            c == 123u8 || c == 125u8 || c == 124u8 || c == 92u8 || c == 94u8 {
+            return false
+        }
+        i = i + 1u64;
+    };
+    true
+}
+
+@inline(never)
+priv fn rebuild_href(u: Url) -> str {
+    let out = std.bytes.Bytes.new();
+    sz_add_str(mut out, u.protocol);
+    if u.has_authority {
+        sz_add_str(mut out, "//");
+        if !u.username.is_empty() || !u.password.is_empty() {
+            sz_add_str(mut out, u.username);
+            if !u.password.is_empty() {
+                sz_add_byte(mut out, 58u8);
+                sz_add_str(mut out, u.password);
+            };
+            sz_add_byte(mut out, 64u8);
+        };
+        sz_add_str(mut out, u.host);
+    };
+    sz_add_str(mut out, u.pathname);
+    if u.has_query {
+        sz_add_byte(mut out, 63u8);
+        sz_add_str(mut out, u.query);
+    };
+    if u.has_fragment {
+        sz_add_byte(mut out, 35u8);
+        sz_add_str(mut out, u.fragment);
+    };
+    out.into_str_lossy()
+}
+
+@inline(never)
+priv fn parse_authority(move input: Url, raw: str, scheme: str) -> Url {
+    let out_url = input;
+    let at = last_index(raw, 64u8, 0u64, raw.len());
+    let hostpart_start = if at < raw.len() {
+        let userinfo = raw[0..at].clone();
+        let colon = last_index(userinfo, 58u8, 0u64, userinfo.len());
+        if colon < userinfo.len() {
+            out_url.username = percent_decode_form(userinfo[0..colon].clone());
+            out_url.password = percent_decode_form(userinfo[colon + 1u64..userinfo.len()].clone());
+        } else {
+            out_url.username = percent_decode_form(userinfo);
+        };
+        at + 1u64
+    } else { 0u64 };
+    let hostraw = raw[hostpart_start..raw.len()].clone();
+    let hostname = "";
+    let port = "";
+    let shape_ok = true;
+    if !hostraw.is_empty() && hostraw.byte(0u64) == 91u8 {
+        let close = sz_find(hostraw, b"]") ?? hostraw.len();
+        if close >= hostraw.len() {
+            shape_ok = false;
+        } else {
+            hostname = hostraw[0..close + 1u64].clone();
+            if close + 1u64 < hostraw.len() {
+                if hostraw.byte(close + 1u64) == 58u8 {
+                    port = hostraw[close + 2u64..hostraw.len()].clone();
+                } else {
+                    shape_ok = false;
+                }
+            };
+        };
+    } else {
+        let colon = last_index(hostraw, 58u8, 0u64, hostraw.len());
+        if colon < hostraw.len() {
+            hostname = hostraw[0..colon].clone();
+            port = hostraw[colon + 1u64..hostraw.len()].clone();
+        } else {
+            hostname = hostraw.clone();
+        };
+    };
+    if is_special(scheme) {
+        hostname = lower_str(hostname);
+    };
+    if !valid_port(port) || !valid_hostname(hostname, scheme) {
+        shape_ok = false;
+    };
+    let normalized_port = if shape_ok { canonical_port(port) } else { "" };
+    if shape_ok && is_special(scheme) && default_port(normalized_port, scheme) {
+        normalized_port = "";
+    };
+    let host = if normalized_port.is_empty() {
+        hostname.clone()
+    } else {
+        "${hostname}:${normalized_port}"
+    };
+    out_url.hostname = hostname;
+    out_url.port = normalized_port;
+    out_url.host = host;
+    if !shape_ok {
+        out_url.valid = false;
+    };
+    out_url
+}
+
+@inline(never)
+priv fn url_parse(input: str) -> Url {
+    let s = clean_url_input(input);
+    let colon = sz_find(s, b":") ?? s.len();
+    if colon == 0u64 || colon >= s.len() {
+        return empty_url()
+    };
+    if !is_scheme_byte(s.byte(0u64), true) { return empty_url() };
+    for i in 1..colon {
+        if !is_scheme_byte(s.byte(i), false) { return empty_url() }
+    };
+    let scheme = lower_str(s[0..colon].clone());
+    let protocol = "${scheme}:";
+    let rest_start = colon + 1u64;
+    let u = Url {
+        valid: true,
+        scheme: scheme.clone(),
+        protocol: protocol.clone(),
+        host: "",
+        hostname: "",
+        port: "",
+        pathname: "",
+        query: "",
+        fragment: "",
+        origin: "null",
+        username: "",
+        password: "",
+        href: "",
+        has_authority: false,
+        has_query: false,
+        has_fragment: false,
+    };
+    let after_host = rest_start;
+    if is_special(scheme) && !sz_eq(scheme, b"file") {
+        let scan = rest_start;
+        while scan < s.len() && (s.byte(scan) == 47u8 || s.byte(scan) == 92u8) {
+            scan = scan + 1u64;
+        };
+        if scan >= s.len() {
+            return empty_url()
+        };
+        let stop = authority_end_special(s, scan);
+        let raw_auth = s[scan..stop].clone();
+        u = parse_authority(move u, raw_auth, scheme.clone());
+        u.has_authority = true;
+        after_host = stop;
+    } else if rest_start + 1u64 < s.len() && s.byte(rest_start) == 47u8 &&
+        s.byte(rest_start + 1u64) == 47u8 {
+        let auth_start = rest_start + 2u64;
+        let stop = authority_end(s, auth_start);
+        let raw_auth = s[auth_start..stop].clone();
+        u = parse_authority(move u, raw_auth, scheme.clone());
+        u.has_authority = true;
+        after_host = stop;
+    };
+    if !u.valid { return u };
+    let query_at = sz_find_from(s, b"?", after_host) ?? s.len();
+    let hash_at = sz_find_from(s, b"#", after_host) ?? s.len();
+    let path_end = if query_at < hash_at { query_at } else { hash_at };
+    let path = s[after_host..path_end].clone();
+    let pathname = if u.has_authority && path.is_empty() && is_special(scheme) {
+        "/"
+    } else if u.has_authority && is_special(scheme) && !path.is_empty() &&
+        path.byte(0u64) != 47u8 {
+        let fixed = std.bytes.Bytes.with_capacity(path.len() + 1u64);
+        sz_add_byte(mut fixed, 47u8);
+        sz_add_str(mut fixed, path);
+        fixed.into_str_lossy()
+    } else {
+        path
+    };
+    u.pathname = pathname;
+    if query_at < s.len() && query_at < hash_at {
+        let qend = if hash_at < s.len() { hash_at } else { s.len() };
+        u.query = s[query_at + 1u64..qend].clone();
+        u.has_query = true;
+    };
+    if hash_at < s.len() {
+        u.fragment = s[hash_at + 1u64..s.len()].clone();
+        u.has_fragment = true;
+    };
+    if (sz_eq(scheme, b"http") || sz_eq(scheme, b"https") || sz_eq(scheme, b"ws") ||
+        sz_eq(scheme, b"wss") || sz_eq(scheme, b"ftp")) && !u.host.is_empty() {
+        u.origin = "${protocol}//${u.host}";
+    } else {
+        u.origin = "null";
+    };
+    u.href = rebuild_href(u);
+    u
+}
+
+@inline(never)
+priv fn has_credentials(u: Url) -> bool {
+    !u.username.is_empty() || !u.password.is_empty()
+}
+
+@inline(never)
+priv fn is_web_url(u: Url) -> bool {
+    u.valid && is_web_scheme(u.scheme) && !u.host.is_empty()
+}
+
+@inline(never)
+priv fn remote_url_text(input: str) -> str {
+    let u = url_parse(input);
+    if is_web_url(u) { u.href } else { "about:blank" }
+}
+
+@inline(never)
+priv fn url_allowed_text(input: str) -> bool {
+    is_web_url(url_parse(input))
+}
+
+@inline(never)
+priv fn origin_matches_text(url_text: str, origin: str) -> bool {
+    let u = url_parse(url_text);
+    if !u.valid { return false }
+    let expected = url_parse(origin);
+    if !expected.valid { return false }
+    if sz_eq(u.origin, b"null") || sz_eq(expected.origin, b"null") { return false }
+    u.origin == expected.origin
+}
+
+@inline(never)
+priv fn same_origin_text(a: str, b: str) -> bool {
+    let first = url_parse(a);
+    let second = url_parse(b);
+    if !first.valid || !second.valid { return false }
+    if sz_eq(first.origin, b"null") || sz_eq(second.origin, b"null") { return false }
+    first.origin == second.origin
+}
+
+@inline(never)
+priv fn scheme_matches_text(url_text: str, scheme: str) -> bool {
+    let u = url_parse(url_text);
+    if !u.valid { return false }
+    let expected = lower_str(scheme);
+    let trimmed = if sz_ends(expected, b":") {
+        expected[0..expected.len() - 1u64].clone()
+    } else {
+        expected.clone()
+    };
+    u.protocol == "${trimmed}:"
+}
+
+@inline(never)
+priv fn host_matches_text(url_text: str, host: str) -> bool {
+    let u = url_parse(url_text);
+    u.valid && u.host == lower_str(host)
+}
+
+@inline(never)
+priv fn display_host_text(raw: str) -> str {
+    let u = url_parse(raw);
+    if u.valid && !u.host.is_empty() {
+        return u.host.clone()
+    };
+    let cleaned = clean_url_input(raw);
+    if cleaned.is_empty() { return "" };
+    let out = std.bytes.Bytes.new();
+    let scheme = sz_find(cleaned, b"://") ?? cleaned.len();
+    let start = if scheme < cleaned.len() { scheme + 3u64 } else { 0u64 };
+    let mut_start = start;
+    while mut_start < cleaned.len() && cleaned.byte(mut_start) == 47u8 {
+        mut_start = mut_start + 1u64;
+    };
+    let end = authority_end(cleaned, mut_start);
+    let raw_authority = cleaned[mut_start..end].clone();
+    let at = last_index(raw_authority, 64u8, 0u64, raw_authority.len());
+    let host_start = if at < raw_authority.len() { at + 1u64 } else { 0u64 };
+    let host = raw_authority[host_start..raw_authority.len()].clone();
+    for i in 0..host.len() {
+        sz_add_byte(mut out, lower_byte(host.byte(i)));
+    };
+    out.into_str_lossy()
+}
+
+@inline(never)
+priv fn display_domain_text(raw: str) -> str {
+    let host = display_host_text(raw);
+    if host.is_empty() { return "" };
+    if host.byte(0u64) == 91u8 {
+        let close = sz_find(host, b"]") ?? host.len();
+        if close >= host.len() { return host };
+        return host[0..close + 1u64].clone()
+    };
+    let colon = last_index(host, 58u8, 0u64, host.len());
+    if colon < host.len() { host[0..colon].clone() } else { host }
+}
+
+@inline(never)
+priv fn message_origin_allowed_text(origin: str, frame_url: str, srcdoc: bool) -> bool {
+    if srcdoc {
+        return sz_eq(origin, b"null")
+    };
+    let u = url_parse(frame_url);
+    if is_web_url(u) && !sz_eq(u.origin, b"null") {
+        let expected = url_parse(origin);
+        return expected.valid && !sz_eq(expected.origin, b"null") && expected.origin == u.origin
+    };
+    sz_eq(origin, b"null")
+}
+
+@inline(never)
+priv fn callback_matches_parts(url_text: str, callback: Callback) -> bool {
+    if callback.scheme.is_empty() { return false }
+    let u = url_parse(url_text);
+    if !u.valid || has_credentials(u) { return false }
+    let raw = lower_str(callback.scheme);
+    let trimmed = if sz_ends(raw, b":") {
+        raw[0..raw.len() - 1u64].clone()
+    } else {
+        raw.clone()
+    };
+    if u.protocol != "${trimmed}:" { return false }
+    if callback.host.is_empty() { return true }
+    u.host == lower_str(callback.host) && u.pathname == callback.path
+}
+
+@inline(never)
+priv fn auth_open_allowed_text(destination: str, authentication: bool, scheme: str) -> bool {
+    let u = url_parse(destination);
+    is_web_url(u) && !has_credentials(u) && (!authentication || !scheme.is_empty())
+}
+
+@inline(never)
+priv fn open_request_allowed_impl(web: bool, credentials: bool, authentication: bool, callback: bool) -> bool {
+    web && !credentials && (!authentication || callback)
+}
+
+@inline(never)
+priv fn jb(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+@inline(never)
+priv fn num_i64(value: i64) -> str {
+    let s = "";
+    std.text.push_i64(mut s, value);
+    s
+}
+
+@inline(never)
+priv fn num_u64(value: u64) -> str {
+    let s = "";
+    std.text.push_u64(mut s, value);
+    s
+}
+
+@inline(never)
+priv fn escape_json(mut out: std.bytes.Bytes, text: str) {
+    sz_add_byte(mut out, 34u8);
+    let digits = "0123456789abcdef";
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { sz_add_str(mut out, "\\\"") }
+        else if c == 92u8 { sz_add_str(mut out, "\\\\") }
+        else if c == 8u8 { sz_add_str(mut out, "\\b") }
+        else if c == 12u8 { sz_add_str(mut out, "\\f") }
+        else if c == 10u8 { sz_add_str(mut out, "\\n") }
+        else if c == 13u8 { sz_add_str(mut out, "\\r") }
+        else if c == 9u8 { sz_add_str(mut out, "\\t") }
+        else if c < 32u8 {
+            sz_add_str(mut out, "\\u00");
+            sz_add_byte(mut out, digits.byte((c >> 4u8).to_u64()));
+            sz_add_byte(mut out, digits.byte((c & 15u8).to_u64()));
+        } else {
+            sz_add_byte(mut out, c);
+        }
+    };
+    sz_add_byte(mut out, 34u8)
+}
+
+@inline(never)
+priv fn parse_url_json(raw_url: str) -> str {
+    let u = url_parse(raw_url);
+    let out = std.bytes.Bytes.new();
+    if !u.valid {
+        sz_add_str(mut out, "{\"valid\":false}");
+        return out.into_str_lossy()
+    };
+    sz_add_str(mut out, "{\"valid\":true,\"protocol\":");
+    escape_json(mut out, u.protocol);
+    sz_add_str(mut out, ",\"scheme\":");
+    escape_json(mut out, u.scheme);
+    sz_add_str(mut out, ",\"host\":");
+    escape_json(mut out, u.host);
+    sz_add_str(mut out, ",\"hostname\":");
+    escape_json(mut out, u.hostname);
+    sz_add_str(mut out, ",\"port\":");
+    escape_json(mut out, u.port);
+    sz_add_str(mut out, ",\"pathname\":");
+    escape_json(mut out, u.pathname);
+    sz_add_str(mut out, ",\"query\":");
+    escape_json(mut out, u.query);
+    sz_add_str(mut out, ",\"fragment\":");
+    escape_json(mut out, u.fragment);
+    sz_add_str(mut out, ",\"origin\":");
+    escape_json(mut out, u.origin);
+    sz_add_str(mut out, ",\"username\":");
+    escape_json(mut out, u.username);
+    sz_add_str(mut out, ",\"password\":");
+    escape_json(mut out, u.password);
+    sz_add_str(mut out, ",\"href\":");
+    escape_json(mut out, u.href);
+    sz_add_byte(mut out, 125u8);
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// WKWebView back/forward history stack transitions
+
+@inline(never)
+priv fn history_can_back_impl(index: i64) -> bool {
+    index > 0i64
+}
+
+@inline(never)
+priv fn history_can_forward_impl(index: i64, length: u64) -> bool {
+    if index < 0i64 { return false };
+    index.to_u64() + 1u64 < length
+}
+
+@inline(never)
+priv fn history_push_index_impl(index: i64, length: u64) -> i64 {
+    if index < 0i64 { return 0i64 };
+    let first = index.to_u64() + 1u64;
+    if first < length { first.to_i64() } else { length.to_i64() }
+}
+
+@inline(never)
+priv fn history_push_length_impl(index: i64, length: u64) -> u64 {
+    if index < 0i64 { return 1u64 };
+    let first = index.to_u64() + 1u64;
+    if first < length { first + 1u64 } else { length + 1u64 }
+}
+
+@inline(never)
+priv fn history_push_truncates_impl(index: i64, length: u64) -> bool {
+    if index < 0i64 {
+        return length > 0u64
+    };
+    index.to_u64() + 1u64 < length
+}
+
+@inline(never)
+priv fn history_target_back_impl(index: i64) -> i64 {
+    if index > 0i64 { index - 1i64 } else { INVALID_TARGET }
+}
+
+@inline(never)
+priv fn history_target_forward_impl(index: i64, length: u64) -> i64 {
+    if history_can_forward_impl(index, length) {
+        index + 1i64
+    } else {
+        INVALID_TARGET
+    }
+}
+
+@inline(never)
+priv fn history_reload_target_impl(index: i64, length: u64) -> i64 {
+    if index >= 0i64 && index.to_u64() < length {
+        index
+    } else {
+        INVALID_TARGET
+    }
+}
+
+@inline(never)
+priv fn history_target_for_impl(index: i64, length: u64, op: u64) -> i64 {
+    if op == HISTORY_BACK {
+        history_target_back_impl(index)
+    } else if op == HISTORY_FORWARD {
+        history_target_forward_impl(index, length)
+    } else if op == HISTORY_RELOAD || op == HISTORY_RELOAD_FROM_ORIGIN {
+        history_reload_target_impl(index, length)
+    } else {
+        INVALID_TARGET
+    }
+}
+
+@inline(never)
+priv fn history_state_json(index: i64, length: u64) -> str {
+    "{\"index\":${num_i64(index)},\"length\":${num_u64(length)},\"canGoBack\":${jb(history_can_back_impl(index))},\"canGoForward\":${jb(history_can_forward_impl(index, length))}}"
+}
+
+@inline(never)
+priv fn history_after_push_json(index: i64, length: u64) -> str {
+    let next_index = history_push_index_impl(index, length);
+    let next_length = history_push_length_impl(index, length);
+    let truncated = history_push_truncates_impl(index, length);
+    "{\"index\":${num_i64(next_index)},\"length\":${num_u64(next_length)},\"truncated\":${jb(truncated)},\"canGoBack\":${jb(history_can_back_impl(next_index))},\"canGoForward\":${jb(history_can_forward_impl(next_index, next_length))}}"
+}
+
+@inline(never)
+priv fn history_after_navigate_json(index: i64, length: u64, op: u64) -> str {
+    let target = history_target_for_impl(index, length, op);
+    let valid = target >= 0i64;
+    let next_index = if valid { target } else { index };
+    "{\"index\":${num_i64(next_index)},\"target\":${num_i64(target)},\"valid\":${jb(valid)},\"length\":${num_u64(length)},\"canGoBack\":${jb(history_can_back_impl(next_index))},\"canGoForward\":${jb(history_can_forward_impl(next_index, length))}}"
+}
+
+// ---------------------------------------------------------------------------
+// Wasm exports: sandbox and document policy
+
+@export("sandbox_policy")
+pub fn sandbox_policy(mut out: [u8]) -> u32 {
+    write_str("allow-scripts allow-forms", mut out)
+}
+
+@export("iframe_sandbox")
+pub fn iframe_sandbox(mut out: [u8]) -> u32 {
+    write_str("allow-scripts allow-forms", mut out)
+}
+
+@export("sandbox_attribute")
+pub fn sandbox_attribute(mut out: [u8]) -> u32 {
+    write_str("allow-scripts allow-forms", mut out)
+}
+
+@export("referrer_policy")
+pub fn referrer_policy(mut out: [u8]) -> u32 {
+    write_str("no-referrer", mut out)
+}
+
+@export("sandbox_flags")
+pub fn sandbox_flags() -> u64 { SANDBOX_FLAGS }
+
+@export("sandbox_allows")
+pub fn sandbox_allows(flags: u64, token: u64) -> bool {
+    token != 0u64 && (flags & token) == token
+}
+
+@export("sandbox_same_origin")
+pub fn sandbox_same_origin() -> bool { (SANDBOX_FLAGS & 4u64) != 0u64 }
+
+@export("sandbox_allows_same_origin")
+pub fn sandbox_allows_same_origin() -> bool { (SANDBOX_FLAGS & 4u64) != 0u64 }
+
+// ---------------------------------------------------------------------------
+// Wasm exports: URL policy, origin and message filtering
+
+@export("url_scheme")
+pub fn url_scheme(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.scheme } else { "" }, mut out)
+}
+
+@export("url_protocol")
+pub fn url_protocol(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.protocol } else { "" }, mut out)
+}
+
+@export("url_host")
+pub fn url_host(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.host } else { "" }, mut out)
+}
+
+@export("url_hostname")
+pub fn url_hostname(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.hostname } else { "" }, mut out)
+}
+
+@export("url_port")
+pub fn url_port(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.port } else { "" }, mut out)
+}
+
+@export("url_origin")
+pub fn url_origin(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.origin } else { "null" }, mut out)
+}
+
+@export("url_path")
+pub fn url_path(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.pathname } else { "" }, mut out)
+}
+
+@export("url_allowed")
+pub fn url_allowed(input: [u8]) -> bool {
+    url_allowed_text(data_str(input))
+}
+
+@export("is_web_url")
+pub fn is_web_url_export(input: [u8]) -> bool {
+    url_allowed_text(data_str(input))
+}
+
+@export("is_allowed_url")
+pub fn is_allowed_url(input: [u8]) -> bool {
+    url_allowed_text(data_str(input))
+}
+
+@export("remote_url")
+pub fn remote_url(input: [u8], mut out: [u8]) -> u32 {
+    write_str(remote_url_text(data_str(input)), mut out)
+}
+
+@export("url_normalize")
+pub fn url_normalize(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.href } else { "" }, mut out)
+}
+
+@export("normalize_url")
+pub fn normalize_url(input: [u8], mut out: [u8]) -> u32 {
+    let u = url_parse(data_str(input));
+    write_str(if u.valid { u.href } else { "" }, mut out)
+}
+
+@export("parse_url")
+pub fn parse_url(input: [u8], mut out: [u8]) -> u32 {
+    write_str(parse_url_json(data_str(input)), mut out)
+}
+
+@export("origin_matches")
+pub fn origin_matches(url: [u8], origin: [u8]) -> bool {
+    origin_matches_text(data_str(url), data_str(origin))
+}
+
+@export("same_origin")
+pub fn same_origin(first: [u8], second: [u8]) -> bool {
+    same_origin_text(data_str(first), data_str(second))
+}
+
+@export("scheme_matches")
+pub fn scheme_matches(url: [u8], scheme: [u8]) -> bool {
+    scheme_matches_text(data_str(url), data_str(scheme))
+}
+
+@export("host_matches")
+pub fn host_matches(url: [u8], host: [u8]) -> bool {
+    host_matches_text(data_str(url), data_str(host))
+}
+
+@export("message_origin_allowed")
+pub fn message_origin_allowed(origin: [u8], frame_url: [u8], srcdoc: bool) -> bool {
+    message_origin_allowed_text(data_str(origin), data_str(frame_url), srcdoc)
+}
+
+// ---------------------------------------------------------------------------
+// Wasm exports: iOS auth-sheet host/domain display and callback matching
+
+@export("display_host")
+pub fn display_host(raw: [u8], mut out: [u8]) -> u32 {
+    write_str(display_host_text(data_str(raw)), mut out)
+}
+
+@export("display_domain")
+pub fn display_domain(raw: [u8], mut out: [u8]) -> u32 {
+    write_str(display_domain_text(data_str(raw)), mut out)
+}
+
+@export("auth_host_display")
+pub fn auth_host_display(raw: [u8], mut out: [u8]) -> u32 {
+    write_str(display_host_text(data_str(raw)), mut out)
+}
+
+@export("auth_domain_display")
+pub fn auth_domain_display(raw: [u8], mut out: [u8]) -> u32 {
+    write_str(display_domain_text(data_str(raw)), mut out)
+}
+
+@export("auth_sheet_host")
+pub fn auth_sheet_host(raw: [u8], mut out: [u8]) -> u32 {
+    write_str(display_host_text(data_str(raw)), mut out)
+}
+
+@export("auth_sheet_domain")
+pub fn auth_sheet_domain(raw: [u8], mut out: [u8]) -> u32 {
+    write_str(display_domain_text(data_str(raw)), mut out)
+}
+
+@export("auth_sheet_title")
+pub fn auth_sheet_title(authentication: bool, mut out: [u8]) -> u32 {
+    write_str(if authentication {
+        "Sign in with your browser"
+    } else {
+        "Open in your browser"
+    }, mut out)
+}
+
+@export("auth_open_allowed")
+pub fn auth_open_allowed(destination: [u8], authentication: bool, scheme: [u8]) -> bool {
+    auth_open_allowed_text(data_str(destination), authentication, data_str(scheme))
+}
+
+@export("auth_open_request")
+pub fn auth_open_request(web: bool, credentials: bool, authentication: bool, callback: bool) -> bool {
+    open_request_allowed_impl(web, credentials, authentication, callback)
+}
+
+@export("open_request_allowed")
+pub fn open_request_allowed(web: bool, credentials: bool, authentication: bool, callback: bool) -> bool {
+    open_request_allowed_impl(web, credentials, authentication, callback)
+}
+
+@export("callback_matches")
+pub fn callback_matches(url: [u8], scheme: [u8], host: [u8], path: [u8]) -> bool {
+    let callback = Callback { scheme: data_str(scheme), host: data_str(host), path: data_str(path) };
+    callback_matches_parts(data_str(url), callback)
+}
+
+@export("auth_callback_matches")
+pub fn auth_callback_matches(url: [u8], scheme: [u8], host: [u8], path: [u8]) -> bool {
+    let callback = Callback { scheme: data_str(scheme), host: data_str(host), path: data_str(path) };
+    callback_matches_parts(data_str(url), callback)
+}
+
+// ---------------------------------------------------------------------------
+// Wasm exports: WKWebView history stack transitions
+
+@export("history_invalid_target")
+pub fn history_invalid_target() -> i64 { INVALID_TARGET }
+
+@export("history_can_back")
+pub fn history_can_back(index: i64) -> bool {
+    history_can_back_impl(index)
+}
+
+@export("history_can_forward")
+pub fn history_can_forward(index: i64, length: u64) -> bool {
+    history_can_forward_impl(index, length)
+}
+
+@export("history_push_index")
+pub fn history_push_index(index: i64, length: u64) -> i64 {
+    history_push_index_impl(index, length)
+}
+
+@export("history_push_length")
+pub fn history_push_length(index: i64, length: u64) -> u64 {
+    history_push_length_impl(index, length)
+}
+
+@export("history_push_truncates")
+pub fn history_push_truncates(index: i64, length: u64) -> bool {
+    history_push_truncates_impl(index, length)
+}
+
+@export("history_target_back")
+pub fn history_target_back(index: i64) -> i64 {
+    history_target_back_impl(index)
+}
+
+@export("history_back_target")
+pub fn history_back_target(index: i64) -> i64 {
+    history_target_back_impl(index)
+}
+
+@export("history_target_forward")
+pub fn history_target_forward(index: i64, length: u64) -> i64 {
+    history_target_forward_impl(index, length)
+}
+
+@export("history_forward_target")
+pub fn history_forward_target(index: i64, length: u64) -> i64 {
+    history_target_forward_impl(index, length)
+}
+
+@export("history_reload_target")
+pub fn history_reload_target(index: i64, length: u64) -> i64 {
+    history_reload_target_impl(index, length)
+}
+
+@export("history_target_for")
+pub fn history_target_for(index: i64, length: u64, op: u64) -> i64 {
+    history_target_for_impl(index, length, op)
+}
+
+@export("history_navigate")
+pub fn history_navigate(index: i64, length: u64, op: u64) -> i64 {
+    history_target_for_impl(index, length, op)
+}
+
+@export("history_state")
+pub fn history_state(index: i64, length: u64, mut out: [u8]) -> u32 {
+    write_str(history_state_json(index, length), mut out)
+}
+
+@export("history_after_push")
+pub fn history_after_push(index: i64, length: u64, mut out: [u8]) -> u32 {
+    write_str(history_after_push_json(index, length), mut out)
+}
+
+@export("history_after_navigate")
+pub fn history_after_navigate(index: i64, length: u64, op: u64, mut out: [u8]) -> u32 {
+    write_str(history_after_navigate_json(index, length, op), mut out)
+}

@@ -1,0 +1,291 @@
+// MCP protocol helpers: JSON-RPC 2.0 envelopes, prompts, resource templates
+// and logging levels. Keep pure helpers here so native @test blocks can cover
+// parsing, validation, prompt and resource-template dispatch without stdio.
+namespace mcp;
+
+const TODO_SESSION: str = "the active session";
+
+fn valid_log_level(level: str) -> bool {
+    level == "debug" || level == "info" || level == "notice" || level == "warning" ||
+        level == "error" || level == "critical" || level == "alert" || level == "emergency"
+}
+
+fn valid_rpc_id(id: view std.json.Value) -> bool {
+    id.is_null() || id.is_str() || id.is_number()
+}
+
+fn rpc_method(request: view std.json.Value) -> str {
+    match request.get_view("method") {
+        .Some(field) => match field {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+fn valid_rpc_request(request: view std.json.Value) -> bool {
+    if !request.is_object() { return false }
+    let version = json_str_field(request, "jsonrpc") ?? "";
+    if version != "2.0" { return false }
+    let method = rpc_method(request);
+    if method.is_empty() { return false }
+    if request.get_view("id") is .Some(id) {
+        if !valid_rpc_id(id) { return false }
+    };
+    true
+}
+
+fn rpc_request_id(request: view std.json.Value) -> std.json.Value {
+    match request.get_view("id") {
+        .Some(id) if valid_rpc_id(id) => id.to_owned(),
+        _ => std.json.Value.Null,
+    }
+}
+
+fn rpc_has_structured_params(request: view std.json.Value) -> bool {
+    match request.get_view("params") {
+        .Some(params) => params.is_object() || params.is_array(),
+        .None => true,
+    }
+}
+
+fn rpc_is_notification(request: view std.json.Value) -> bool {
+    valid_rpc_request(request) && request.get_view("id").is_none()
+}
+
+fn prompts_list_result() -> std.json.Value {
+    let text = "{\"prompts\":${prompts_json()}}";
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => empty_object(),
+    }
+}
+
+fn resource_templates_list_result() -> std.json.Value {
+    let text = "{\"resourceTemplates\":${resource_templates_json()}}";
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => empty_object(),
+    }
+}
+
+fn prompt_arg(arguments: view std.json.Value, key: str) -> str {
+    match json_str_field(arguments, key) {
+        .Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => "",
+    }
+}
+
+fn prompt_messages_result(description: str, text: str) -> std.json.Value {
+    let message = std.json.object();
+    message.push("role", vstr("user"));
+    message.push("content", text_block(text));
+    let messages = std.buf.new<std.json.Value>();
+    std.buf.push(mut messages, message.finish());
+    let result = std.json.object();
+    result.push("description", vstr(description));
+    result.push("messages", std.json.Value.List { items: messages });
+    result.finish()
+}
+
+fn prompt_get_result(params: view std.json.Value) -> Result<std.json.Value, str> {
+    let name = match json_str_field(params, "name") {
+        .Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => return .Err("Missing prompt name."),
+    };
+    let arguments = match params.get_view("arguments") {
+        .Some(value) if value.is_object() => value.to_owned(),
+        _ => empty_object(),
+    };
+    let session = {
+        let given = prompt_arg(arguments, "session");
+        if given.is_empty() { TODO_SESSION } else { given }
+    };
+    if name == "simulator-inspect" || name == "inspect" || name == "inspect-simulator" || name == "simulator-inspection" {
+        let focus = {
+            let given = prompt_arg(arguments, "focus");
+            if given.is_empty() { "the visible controls, layout and accessibility diagnostics" } else { given }
+        };
+        let text = "Inspect the Web Sim simulator state for ${session}, focusing on ${focus}. Start with sim_sessions and sim_status, then call sim_inspect with tree and bounds enabled. Summarize accessible labels, clipping or offscreen controls, undersized touch targets and any diagnostics exposed by the inspector.";
+        return .Ok(prompt_messages_result("Inspect the live simulator view hierarchy and accessibility diagnostics.", text))
+    };
+    if name == "simulator-debug" || name == "debug" || name == "debug-simulator" || name == "simulator-debugging" {
+        let issue = {
+            let given = prompt_arg(arguments, "issue");
+            if given.is_empty() { "the current simulator problem" } else { given }
+        };
+        let text = "Debug ${issue} in ${session}. Gather evidence from sim_status, sim_events, sim_logs, sim_inspect and sim_screenshot. Compare the structured logs and view tree with the expected behavior, identify the most likely root cause, then verify the fix using sim_wait and sim_assert before reporting results.";
+        return .Ok(prompt_messages_result("Investigate simulator behavior with logs, events, inspection and screenshots.", text))
+    };
+    if name == "screenshot-diff" || name == "screenshot_diff" || name == "simulator-screenshot-diff" || name == "screenshot" {
+        let baseline = {
+            let given = prompt_arg(arguments, "baseline");
+            if given.is_empty() { "baseline.png" } else { given }
+        };
+        let diff_out = prompt_arg(arguments, "diffOut");
+        let extra = if diff_out.is_empty() {
+            "No diffOut path was supplied; omit diffOut unless a diff PNG should be written."
+        } else {
+            "Write the visual diff PNG to ${diff_out} using diffOut.".clone()
+        };
+        let text = "Capture the current simulator frame for ${session} with sim_screenshot and compare it against the baseline PNG at ${baseline}. Pass compare set to ${baseline}. ${extra} Review compare.match, diffPixels, diffPercentage and changedBBox, then explain the visible differences and whether the frame matches the baseline.";
+        return .Ok(prompt_messages_result("Capture a simulator screenshot and compare it with a baseline PNG.", text))
+    };
+    .Err("Prompt ${name} not found")
+}
+
+fn local_request_response(method: str, id: std.json.Value, params: view std.json.Value) -> Option<std.json.Value> {
+    if method == "initialize" {
+        return .Some(rpc_result(id, initialize_result(params)))
+    };
+    if method == "ping" {
+        return .Some(rpc_result(id, empty_object()))
+    };
+    if method == "tools/list" {
+        return .Some(rpc_result(id, tools_list_result()))
+    };
+    if method == "resources/list" {
+        return .Some(rpc_result(id, resources_list_result()))
+    };
+    if method == "resources/templates/list" {
+        return .Some(rpc_result(id, resource_templates_list_result()))
+    };
+    if method == "prompts/list" {
+        return .Some(rpc_result(id, prompts_list_result()))
+    };
+    if method == "prompts/get" {
+        return match prompt_get_result(params) {
+            .Ok(result) => .Some(rpc_result(id, result)),
+            .Err(message) => .Some(rpc_error(id, -32602, "MCP error -32602: ${message}")),
+        }
+    };
+    if method == "logging/setLevel" {
+        let level = match json_str_field(params, "level") {
+            .Some(value) => value,
+            .None => return .Some(rpc_error(id, -32602, "MCP error -32602: Missing logging level")),
+        };
+        if !valid_log_level(level) {
+            return .Some(rpc_error(id, -32602, "MCP error -32602: Invalid logging level: ${level}"))
+        };
+        return .Some(rpc_result(id, empty_object()))
+    };
+    if method == "tools/call" || method == "resources/read" {
+        return .None
+    };
+    .Some(rpc_error(id, -32601, "Method not found"))
+}
+
+fn local_message_response(message: view std.json.Value) -> Option<std.json.Value> {
+    if message is .List { items } {
+        let count = std.buf.len(items);
+        if count == 0u64 {
+            return .Some(rpc_error(std.json.Value.Null, -32600, "Invalid Request"))
+        };
+        let responses = std.buf.new<std.json.Value>();
+        for i in 0..count {
+            let item = std.buf.get(items, i);
+            if !valid_rpc_request(item) {
+                std.buf.push(mut responses, rpc_error(std.json.Value.Null, -32600, "Invalid Request"));
+            } else if !rpc_is_notification(item) {
+                let id = rpc_request_id(item);
+                if !rpc_has_structured_params(item) {
+                    std.buf.push(mut responses, rpc_error(id, -32602, "MCP error -32602: Invalid params"));
+                } else {
+                    let method = rpc_method(item);
+                    let params = item.get_view("params") ?? item;
+                    match local_request_response(method, id, params) {
+                        .Some(response) => std.buf.push(mut responses, response),
+                        .None => std.buf.push(mut responses, rpc_error(id, -32601, "Method not found")),
+                    }
+                }
+            }
+        };
+        if std.buf.len(responses) == 0u64 { return .None }
+        return .Some(std.json.Value.List { items: responses })
+    };
+    if !valid_rpc_request(message) {
+        return .Some(rpc_error(std.json.Value.Null, -32600, "Invalid Request"))
+    };
+    if rpc_is_notification(message) { return .None }
+    let id = rpc_request_id(message);
+    if !rpc_has_structured_params(message) {
+        return .Some(rpc_error(id, -32602, "MCP error -32602: Invalid params"))
+    };
+    let method = rpc_method(message);
+    let params = message.get_view("params") ?? message;
+    match local_request_response(method, id, params) {
+        .Some(response) => .Some(response),
+        .None => .Some(rpc_error(id, -32601, "Method not found")),
+    }
+}
+
+fn request_needs_network(request: view std.json.Value) -> bool {
+    if !valid_rpc_request(request) || rpc_is_notification(request) { return false }
+    let method = rpc_method(request);
+    method == "tools/call" || method == "resources/read"
+}
+
+fn message_needs_network(message: view std.json.Value) -> bool {
+    if message is .List { items } {
+        for i in 0..std.buf.len(items) {
+            let item = std.buf.get(items, i);
+            if request_needs_network(item) { return true }
+        };
+        return false
+    };
+    request_needs_network(message)
+}
+
+fn resource_path(uri: str) -> str {
+    let q = uri.find("?") ?? uri.len();
+    if q >= uri.len() { uri.clone() } else { uri[0..q].clone() }
+}
+
+fn resource_query(uri: str) -> str {
+    let q = uri.find("?") ?? uri.len();
+    if q + 1u64 >= uri.len() { "" } else { uri[q + 1u64..uri.len()].clone() }
+}
+
+fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len();
+        let k = part[0..eq].clone();
+        if k == key {
+            if eq < part.len() {
+                return .Some(part[eq + 1u64..part.len()].clone())
+            };
+            return .Some("")
+        }
+    };
+    .None
+}
+
+fn device_template_id(uri: str) -> str {
+    let path = resource_path(uri);
+    let prefix = "web-sim://devices/";
+    if !path.starts_with(prefix) { return "" }
+    let rest = path[prefix.len()..path.len()].clone();
+    if rest.is_empty() || rest.contains("/") { return "" }
+    rest
+}
+
+fn session_template(uri: str) -> (str, str) {
+    let path = resource_path(uri);
+    let prefix = "web-sim://sessions/";
+    if !path.starts_with(prefix) { return ("", "") }
+    let rest = path[prefix.len()..path.len()].clone();
+    let slash = rest.find("/") ?? rest.len();
+    if slash >= rest.len() { return ("", "") }
+    let session = rest[0..slash].clone();
+    let action = rest[slash + 1u64..rest.len()].clone();
+    (session, action)
+}
+
+fn legacy_session(uri: str, kind: str) -> str {
+    let path = resource_path(uri);
+    let prefix = "web-sim://${kind}/";
+    if !path.starts_with(prefix) { return "" }
+    let rest = path[prefix.len()..path.len()].clone();
+    if rest.is_empty() || rest.contains("/") { return "" }
+    rest
+}

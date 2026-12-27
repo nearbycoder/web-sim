@@ -4,7 +4,11 @@ import { arm64Machine, readGuest, zeroBuffer } from './oil.mjs'
 import {
   Arm64Jit,
   OFF_X, OFF_SP, OFF_PC, OFF_NZCV, OFF_TPIDRRO, OFF_TPIDR, OFF_V,
+  disasmArm64, classifyArm64, arm64BranchTarget, arm64ClassName, describeArm64Insn,
+  decodeUleb128, decodeSleb128, decodeUleb128Length, decodeSleb128Length,
+  machoMagic, machoHeader, machoLoadCommands, machoSummary, inspectMachO,
 } from './arm64-jit.mjs'
+export * from './arm64-jit.mjs'
 
 // Fast lookup table for register names stored in JIT stateBuf.
 // kind: 0 = u64 GP/sys, 1 = u32 W-reg (zero-extends), 2 = u32 NZCV, 3 = D-reg (u64, zeroes upper 64), 4 = S-reg (u32, zeroes upper 96)
@@ -79,6 +83,9 @@ export class Arm64 {
   #readCodeU32 = null
   constructor(uc, input, options={}) {
     this.image = parseImage(input)
+    this.sourceBytes = input instanceof Uint8Array ? input
+      : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+      : input instanceof ArrayBuffer ? new Uint8Array(input) : null
     this.options = options
     this.oil = options.oil
     this.#rawUc = uc
@@ -343,9 +350,13 @@ export class Arm64 {
       Object.defineProperty(view, 'compiledBlocks', {
         enumerable: true, get: () => this.#jit ? this.#jit.stats.blocksCompiled : undefined,
       })
-      for (const key of ['bailoutOpcodes', 'bailoutHistogram']) {
+      for (const [key, field] of [
+        ['bailoutOpcodes', 'bailoutOpcodes'], ['bailoutHistogram', 'bailoutOpcodes'],
+        ['bailoutInstructions', 'bailoutInstructions'], ['bailoutDisasm', 'bailoutInstructions'],
+        ['bailoutDetails', 'bailoutDetails'],
+      ]) {
         Object.defineProperty(view, key, {
-          enumerable: true, get: () => this.#jit ? { ...this.#jit.stats.bailoutOpcodes } : {},
+          enumerable: true, get: () => this.#jit ? { ...this.#jit.stats[field] } : {},
         })
       }
       this.#jitStatsView = view
@@ -1304,18 +1315,116 @@ export class Arm64 {
       if (saved!==undefined) this.cpu.context_restore(saved)
     }
   }
+  instructionWordAt(pc) {
+    const at = typeof pc === 'bigint' ? Number(pc) : Number(pc)
+    if (!Number.isSafeInteger(at) || at < 0 || (at & 3) !== 0) return null
+    try {
+      if (this.#readCodeU32) {
+        if (at >= this.#imgBase && at + 4 <= this.#imgEnd) return this.#readCodeU32(at) >>> 0
+        if (this.#stubCodePtr && this.#stubLayout &&
+            at >= this.#stubLayout.code && at + 4 <= this.#stubLayout.code + this.#stubCursor) {
+          return this.#readCodeU32(at) >>> 0
+        }
+      }
+      if (at >= this.#imgBase && at + 4 <= this.#imgEnd) {
+        return this.#imageView.getUint32(at - this.#imgBase, true) >>> 0
+      }
+      const ro = this.#roOffset(at, 4)
+      if (ro >= 0) return this.#imageView.getUint32(ro, true) >>> 0
+      if (this.#stubCodePtr && this.#stubLayout &&
+          at >= this.#stubLayout.code && at + 4 <= this.#stubLayout.code + this.#stubCursor) {
+        const off = at - this.#stubLayout.code
+        if (this.#wasmMem) return this.#dv().getUint32(this.#stubCodePtr + off, true) >>> 0
+      }
+      return this.u32(at) >>> 0
+    } catch { return null }
+  }
+  disassemble(word, pc = 0) { return disasmArm64(word, pc) }
+  disasm(word, pc = 0) { return disasmArm64(word, pc) }
+  disasmInsn(word, pc = 0) { return disasmArm64(word, pc) }
+  disassembleAt(pc) {
+    const at = pc === undefined ? this.reg('PC') : pc
+    const word = this.instructionWordAt(at)
+    return word === null ? null : disasmArm64(word, at)
+  }
+  disasmAt(pc) { return this.disassembleAt(pc) }
+  instructionAt(pc) { return this.disassembleAt(pc) }
+  classifyInstruction(word) { return classifyArm64(word) }
+  arm64InsnClass(word) { return classifyArm64(word) }
+  className(cls) { return arm64ClassName(cls) }
+  branchTarget(word, pc = 0) { return arm64BranchTarget(word, pc) }
+  describeInstruction(word, pc = 0) { return describeArm64Insn(word, pc) }
+  describeAt(pc) {
+    const at = pc === undefined ? this.reg('PC') : pc
+    const word = this.instructionWordAt(at)
+    return word === null ? null : describeArm64Insn(word, at)
+  }
+  decodeUleb128(bytes, offset = 0) { return decodeUleb128(bytes, offset) }
+  decodeSleb128(bytes, offset = 0) { return decodeSleb128(bytes, offset) }
+  decodeUleb128Length(bytes, offset = 0) { return decodeUleb128Length(bytes, offset) }
+  decodeSleb128Length(bytes, offset = 0) { return decodeSleb128Length(bytes, offset) }
+  inspectMachO(bytes = this.sourceBytes) {
+    if (bytes == null) return null
+    return inspectMachO(bytes)
+  }
+  machoHeader(bytes = this.sourceBytes) {
+    if (bytes == null) return null
+    return machoHeader(bytes)
+  }
+  machoLoadCommands(bytes = this.sourceBytes) {
+    if (bytes == null) return []
+    return machoLoadCommands(bytes)
+  }
+  machoMagic(bytes = this.sourceBytes) {
+    if (bytes == null) return 0
+    return machoMagic(bytes)
+  }
+  machoSummary(bytes = this.sourceBytes) {
+    if (bytes == null) return 'unknown'
+    return machoSummary(bytes)
+  }
+  machoInspect(bytes = this.sourceBytes) { return this.inspectMachO(bytes) }
   get trace() {
     const machine=this.#machine
-    return Array.from({length:machine.trace_count()},(_,i)=>({
-      name:this.names.get(machine.trace_field(i,0)),
-      from:hex(BigInt.asUintN(64,machine.raw.trace_field(BigInt(i),1n))),
-      depth:machine.trace_field(i,2),
-    }))
+    return Array.from({length:machine.trace_count()},(_,i)=>{
+      const fromValue=BigInt.asUintN(64,machine.raw.trace_field(BigInt(i),1n))
+      const entry={
+        name:this.names.get(machine.trace_field(i,0)),
+        from:hex(fromValue),
+        depth:machine.trace_field(i,2),
+      }
+      // Keep trace entries structurally compatible ({name, from, depth})
+      // while exposing Blood-backed disassembly for diagnostics.
+      try {
+        const fromNumber=Number(fromValue)
+        let info=null, at=fromNumber-4
+        if (Number.isSafeInteger(at)) {
+          const word=this.instructionWordAt(at)
+          if (word!==null) info=describeArm64Insn(word,at)
+        }
+        if (!info) {
+          const word=this.instructionWordAt(fromNumber)
+          if (word!==null) info=describeArm64Insn(word,fromNumber)
+        }
+        if (info) {
+          const extra={
+            instruction:info.text, disasm:info.text, disassembly:info.text,
+            word:info.word, instructionWord:info.word, pc:info.pc,
+            insnClass:info.insnClass, className:info.className,
+            branchTarget:info.branchTarget,
+          }
+          for (const key in extra) Object.defineProperty(entry,key,{
+            value:extra[key], enumerable:false, configurable:true,
+          })
+        }
+      } catch {}
+      return entry
+    })
   }
   #diagnostic(message, code, reason) {
-    let pc = '0x0'
-    try { pc = hex(BigInt.asUintN(64, this.reg('PC'))) } catch {}
-    return {
+    let pc = '0x0', pcValue = null
+    try { pcValue = BigInt.asUintN(64, this.reg('PC')); pc = hex(pcValue) } catch {}
+    const diagnostic = {
       code,
       reason,
       message,
@@ -1326,6 +1435,22 @@ export class Arm64 {
       calls: this.#machine?.calls?.() ?? 0,
       exhausted: this.#machine?.exhausted?.() ?? false,
     }
+    if (pcValue !== null) {
+      try {
+        const word = this.instructionWordAt(pcValue)
+        if (word !== null) {
+          const info = describeArm64Insn(word, pcValue)
+          diagnostic.instruction = info.text
+          diagnostic.disasm = info.text
+          diagnostic.instructionWord = info.word
+          diagnostic.insnClass = info.insnClass
+          diagnostic.className = info.className
+          diagnostic.branchTarget = info.branchTarget
+          diagnostic.instructionInfo = info
+        }
+      } catch {}
+    }
+    return diagnostic
   }
   run(address) {
     this.fault = null

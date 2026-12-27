@@ -1,5 +1,8 @@
 import { oilRefs } from '../runtime/oil-refs.mjs'
+import makeWebIosWebviewCore from '../runtime/wasm/web-ios-webview-core.mjs'
 import makeWebView from '../runtime/wasm/webview.mjs'
+
+const webviewCore = makeWebIosWebviewCore({})
 
 export type WebViewUserScript = {
   source: string
@@ -116,7 +119,9 @@ function buildBridgeScript(webViewId: number, safeNonce: string, safeHandlers: s
 
 const documentHost = {
   parseURL(raw: string) {
-    try { return new URL(raw.trim()) } catch { return undefined }
+    const trimmed = String(raw ?? '').trim()
+    if (!webviewCore.url_allowed(trimmed)) return undefined
+    try { return new URL(trimmed) } catch { return undefined }
   },
   json: (input: unknown) => JSON.stringify(input),
   match: (html: string, pattern: string) => html.match(new RegExp(pattern, 'i')),
@@ -146,6 +151,7 @@ function removeElement(el: HTMLElement): void {
 }
 
 type FrameEntry = { iframe: HTMLIFrameElement; pendingLoad?: boolean; pendingEvals?: unknown[] }
+type HistoryState = { index: number; length: number }
 type ScriptMessage = { webViewId: number; handler: string; body: unknown }
 type EvalResult = { evalId: number; value: unknown }
 
@@ -155,7 +161,27 @@ function createHost(options: IOSWebViewHostOptions) {
   const { mount, onScriptMessage, onNavigation, onEvalResult } = options
   const target = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined)
   const doc = options.targetDocument ?? mount.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined)
-  const listener = (event: Event) => { call(wk.wk_dom_message, host, event) }
+  const histories = new Map<number, HistoryState>()
+  const pushHistory = (id: number) => {
+    const state = histories.get(id) ?? { index: -1, length: 0 }
+    const index = Number(webviewCore.history_push_index(state.index, state.length))
+    const length = Number(webviewCore.history_push_length(state.index, state.length))
+    histories.set(id, { index, length })
+  }
+  const listener = (event: Event) => {
+    const detail = event as Event & { origin?: unknown; data?: { webViewId?: unknown } }
+    const origin = detail.origin
+    const id = detail.data?.webViewId
+    if (typeof origin === 'string' && origin !== '' && typeof id === 'number') {
+      const iframe = host.frames.get(id)?.iframe
+      if (iframe) {
+        const srcdoc = typeof iframe.srcdoc === 'string' && iframe.srcdoc.length > 0
+        const frameURL = srcdoc ? '' : String(iframe.src ?? '')
+        if (!webviewCore.message_origin_allowed(origin, frameURL, srcdoc)) return
+      }
+    }
+    call(wk.wk_dom_message, host, event)
+  }
   const flushPendingEvals = (entry: FrameEntry) => {
     entry.pendingLoad = false
     const queue = entry.pendingEvals
@@ -168,6 +194,7 @@ function createHost(options: IOSWebViewHostOptions) {
   const host = {
     ...documentHost,
     frames: new Map<number, FrameEntry>(),
+    histories,
     disposed: false,
     available: () => typeof doc?.createElement === 'function',
     nonce: generateNonce,
@@ -176,7 +203,10 @@ function createHost(options: IOSWebViewHostOptions) {
     createFrame(id: number) {
       const iframe = doc!.createElement('iframe')
       iframe.setAttribute('data-webview-id', String(id))
+      iframe.setAttribute('sandbox', String(webviewCore.sandbox_policy()))
+      iframe.setAttribute('referrerpolicy', String(webviewCore.referrer_policy()))
       iframe.className = 'ios-webview-frame'
+      histories.set(id, { index: -1, length: 0 })
       Object.assign(iframe.style, {
         position: 'absolute', border: '0', background: '#ffffff', boxSizing: 'border-box', zIndex: '2',
       })
@@ -234,22 +264,32 @@ function createHost(options: IOSWebViewHostOptions) {
     },
     remove: removeElement,
     setDocument(iframe: HTMLIFrameElement, html: string) {
-      if (typeof iframe.addEventListener === 'function') {
-        for (const entry of host.frames.values()) {
-          if (entry.iframe === iframe) { entry.pendingLoad = true; entry.pendingEvals = undefined; break }
+      for (const [id, entry] of host.frames) {
+        if (entry.iframe === iframe) {
+          if (typeof iframe.addEventListener === 'function') {
+            entry.pendingLoad = true
+            entry.pendingEvals = undefined
+          }
+          pushHistory(id)
+          break
         }
       }
       iframe.removeAttribute?.('src')
       iframe.srcdoc = html
     },
     setURL(iframe: HTMLIFrameElement, url: string) {
-      if (typeof iframe.addEventListener === 'function') {
-        for (const entry of host.frames.values()) {
-          if (entry.iframe === iframe) { entry.pendingLoad = true; entry.pendingEvals = undefined; break }
+      for (const [id, entry] of host.frames) {
+        if (entry.iframe === iframe) {
+          if (typeof iframe.addEventListener === 'function') {
+            entry.pendingLoad = true
+            entry.pendingEvals = undefined
+          }
+          pushHistory(id)
+          break
         }
       }
       iframe.removeAttribute?.('srcdoc')
-      iframe.src = url
+      iframe.src = String(webviewCore.remote_url(url))
     },
     canPost: (win: Window) => typeof win.postMessage === 'function',
     post(win: Window, packet: { webViewId?: number }) {
@@ -271,6 +311,16 @@ function createHost(options: IOSWebViewHostOptions) {
       }
       onNavigation?.(id, event)
     },
+    historyState(webViewId: number): HistoryState & { canGoBack: boolean; canGoForward: boolean } | undefined {
+      const state = histories.get(webViewId)
+      if (!state) return undefined
+      return {
+        index: state.index,
+        length: state.length,
+        canGoBack: Boolean(webviewCore.history_can_back(state.index)),
+        canGoForward: Boolean(webviewCore.history_can_forward(state.index, state.length)),
+      }
+    },
     unlisten: () => target?.removeEventListener?.('message', listener),
   }
   target?.addEventListener?.('message', listener)
@@ -286,6 +336,10 @@ export class IOSWebViewHost {
 
   getIframe(webViewId: number): HTMLIFrameElement | undefined {
     return this.host.frames.get(webViewId)?.iframe
+  }
+
+  historyState(webViewId: number) {
+    return this.host.historyState(webViewId)
   }
 
   sync(nodes: readonly WebViewDescriptor[], display: WebViewDisplay): void {

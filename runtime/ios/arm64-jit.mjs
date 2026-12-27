@@ -2,6 +2,219 @@
 // JavaScript owns Unicorn allocations, executable Wasm modules and the
 // persistent PC -> WebAssembly.Table index map for this CPU.
 import createCompiler from '../wasm/jit.mjs'
+import makeArm64Disasm from '../wasm/arm64-disasm.mjs'
+
+// Pure-Blood ARM64 disassembler/classifier and Mach-O helpers. Instantiate it
+// lazily so importing the CPU/JIT does not pay for a second Wasm module unless
+// a trace, diagnostic, bailout or explicit inspection uses it.
+let disasmWasm
+export function arm64DisasmEngine() {
+  return disasmWasm ??= makeArm64Disasm({})
+}
+
+export function disasmArm64(word, pc = 0) {
+  return arm64DisasmEngine().disasm_insn(word, pc)
+}
+export const disassembleArm64 = disasmArm64
+export const arm64Disasm = disasmArm64
+export const arm64Disassemble = disasmArm64
+export const disasmInsn = disasmArm64
+export const disassembleInsn = disasmArm64
+export const disassemble = disasmArm64
+export const disasm = disasmArm64
+export const disasm_insn = disasmArm64
+
+export function classifyArm64(word) {
+  return arm64DisasmEngine().insn_class(word)
+}
+export const arm64InsnClass = classifyArm64
+export const insnClass = classifyArm64
+export const classifyInsn = classifyArm64
+export const classifyInstruction = classifyArm64
+export const instructionClass = classifyArm64
+export const insn_class = classifyArm64
+
+export function arm64ClassName(cls) {
+  return arm64DisasmEngine().class_name(cls)
+}
+export const className = arm64ClassName
+export const insnClassName = arm64ClassName
+export const class_name = arm64ClassName
+
+export function arm64BranchTarget(word, pc = 0) {
+  return arm64DisasmEngine().branch_target(word, pc)
+}
+export const branchTarget = arm64BranchTarget
+export const branch_target = arm64BranchTarget
+
+export function describeArm64Insn(word, pc = 0) {
+  const engine = arm64DisasmEngine()
+  const w = Number(word) >>> 0
+  const cls = engine.insn_class(w)
+  const text = engine.disasm_insn(w, pc)
+  return {
+    word: w,
+    wordHex: '0x' + w.toString(16).padStart(8, '0'),
+    opcode: w,
+    pc: Number(pc),
+    text,
+    disasm: text,
+    disassembly: text,
+    instruction: text,
+    insnClass: cls,
+    className: engine.class_name(cls),
+    branchTarget: engine.branch_target(w, pc),
+  }
+}
+export const describeInstruction = describeArm64Insn
+
+// ULEB128 / SLEB128 and Mach-O load-command inspection (Blood-owned logic).
+export function decodeUleb128(bytes, offset = 0) {
+  return arm64DisasmEngine().uleb128(bytes, offset)
+}
+export const decodeUleb128Length = (bytes, offset = 0) => arm64DisasmEngine().uleb128_len(bytes, offset)
+export const decodeSleb128 = (bytes, offset = 0) => arm64DisasmEngine().sleb128(bytes, offset)
+export const decodeSleb128Bits = (bytes, offset = 0) => arm64DisasmEngine().sleb128_bits(bytes, offset)
+export const decodeSleb128Length = (bytes, offset = 0) => arm64DisasmEngine().sleb128_len(bytes, offset)
+export const uleb128 = decodeUleb128
+export const uleb128_len = decodeUleb128Length
+export const uleb128_decode = decodeUleb128
+export const uleb128Decode = decodeUleb128
+export const uleb128Length = decodeUleb128Length
+export const decodeUleb = decodeUleb128
+export const sleb128 = decodeSleb128
+export const sleb128_bits = decodeSleb128Bits
+export const sleb128_len = decodeSleb128Length
+export const sleb128_decode = decodeSleb128
+export const sleb128Decode = decodeSleb128
+export const sleb128Length = decodeSleb128Length
+export const decodeSleb = decodeSleb128
+
+export const machoMagic = bytes => arm64DisasmEngine().macho_magic(bytes)
+export const machoHeaderSize = bytes => arm64DisasmEngine().macho_header_size(bytes)
+export const machoCpuType = bytes => arm64DisasmEngine().macho_cpu_type(bytes)
+export const machoFileType = bytes => arm64DisasmEngine().macho_file_type(bytes)
+export const machoNcmds = bytes => arm64DisasmEngine().macho_ncmds(bytes)
+export const machoSizeofcmds = bytes => arm64DisasmEngine().macho_sizeofcmds(bytes)
+export const machoLoadCommand = (bytes, index) => arm64DisasmEngine().macho_load_command(bytes, index)
+export const machoLoadCommandOffset = (bytes, index) => arm64DisasmEngine().macho_load_command_offset(bytes, index)
+export const machoFindCommand = (bytes, command) => arm64DisasmEngine().macho_find_command(bytes, command)
+export const machoHasCommand = (bytes, command) => arm64DisasmEngine().macho_has_command(bytes, command)
+export const machoCommandCount = (bytes, command) => arm64DisasmEngine().macho_command_count(bytes, command)
+export const machoCommandName = command => arm64DisasmEngine().macho_command_name(command)
+export const machoCommandKind = command => arm64DisasmEngine().macho_command_kind(command)
+export const machoSummary = bytes => arm64DisasmEngine().macho_summary(bytes)
+export const machoScan = bytes => arm64DisasmEngine().macho_scan(bytes)
+export const machoCommandTableValid = bytes => arm64DisasmEngine().macho_command_table_valid(bytes)
+export const machoFatArchCount = bytes => arm64DisasmEngine().macho_fat_arch_count(bytes)
+export const machoFatArchCpu = (bytes, index) => arm64DisasmEngine().macho_fat_arch_cpu(bytes, index)
+export const machoFatArchOffset = (bytes, index) => arm64DisasmEngine().macho_fat_arch_offset(bytes, index)
+export const machoFatArchSize = (bytes, index) => arm64DisasmEngine().macho_fat_arch_size(bytes, index)
+export const machoFatArm64Offset = bytes => arm64DisasmEngine().macho_fat_arm64_offset(bytes)
+export const machoFatArm64Size = bytes => arm64DisasmEngine().macho_fat_arm64_size(bytes)
+export const macho_magic = machoMagic
+export const macho_header_size = machoHeaderSize
+export const macho_cpu_type = machoCpuType
+export const macho_file_type = machoFileType
+export const macho_ncmds = machoNcmds
+export const macho_sizeofcmds = machoSizeofcmds
+export const macho_load_command = machoLoadCommand
+export const macho_load_command_offset = machoLoadCommandOffset
+export const macho_find_command = machoFindCommand
+export const macho_has_command = machoHasCommand
+export const macho_command_count = machoCommandCount
+export const macho_command_name = machoCommandName
+export const macho_command_kind = machoCommandKind
+export const macho_summary = machoSummary
+export const macho_scan = machoScan
+export const macho_command_table_valid = machoCommandTableValid
+export const macho_fat_arch_count = machoFatArchCount
+export const macho_fat_arch_cpu = machoFatArchCpu
+export const macho_fat_arch_offset = machoFatArchOffset
+export const macho_fat_arch_size = machoFatArchSize
+export const macho_fat_arm64_offset = machoFatArm64Offset
+export const macho_fat_arm64_size = machoFatArm64Size
+
+export function machoHeader(bytes) {
+  const e = arm64DisasmEngine()
+  const magic = e.macho_magic(bytes)
+  return {
+    magic,
+    magicHex: '0x' + magic.toString(16),
+    headerSize: e.macho_header_size(bytes),
+    cpuType: e.macho_cpu_type(bytes),
+    fileType: e.macho_file_type(bytes),
+    ncmds: e.macho_ncmds(bytes),
+    sizeofcmds: e.macho_sizeofcmds(bytes),
+    commandTableValid: e.macho_command_table_valid(bytes),
+    summary: e.macho_summary(bytes),
+  }
+}
+
+export function machoLoadCommands(bytes) {
+  const e = arm64DisasmEngine()
+  const ncmds = e.macho_ncmds(bytes)
+  if (!ncmds || !e.macho_command_table_valid(bytes)) return []
+  const commands = []
+  for (let i = 0; i < ncmds; i++) {
+    const offset = e.macho_load_command_offset(bytes, i)
+    if (!offset) break
+    const command = e.macho_load_command(bytes, i)
+    commands.push({
+      index: i,
+      offset,
+      command,
+      commandHex: '0x' + command.toString(16),
+      name: e.macho_command_name(command),
+      kind: e.macho_command_kind(command),
+    })
+  }
+  return commands
+}
+
+export function inspectMachO(bytes) {
+  const e = arm64DisasmEngine()
+  const magic = e.macho_magic(bytes)
+  const fat = magic === 0xcafebabe || magic === 0xcafebabf
+  const fatArchCount = e.macho_fat_arch_count(bytes)
+  const arm64Offset = e.macho_fat_arm64_offset(bytes)
+  const arm64Size = e.macho_fat_arm64_size(bytes)
+  return {
+    magic,
+    magicHex: '0x' + magic.toString(16),
+    headerSize: e.macho_header_size(bytes),
+    cpuType: e.macho_cpu_type(bytes),
+    fileType: e.macho_file_type(bytes),
+    ncmds: e.macho_ncmds(bytes),
+    sizeofcmds: e.macho_sizeofcmds(bytes),
+    commandTableValid: e.macho_command_table_valid(bytes),
+    valid: e.macho_command_table_valid(bytes),
+    fat,
+    fatArchCount,
+    arm64Offset,
+    arm64Size,
+    commands: machoLoadCommands(bytes),
+    summary: e.macho_summary(bytes),
+  }
+}
+export const machoInspect = inspectMachO
+export const inspectMachOHeader = inspectMachO
+export const parseMachO = inspectMachO
+
+export const swiftIsSymbol = symbol => arm64DisasmEngine().swift_is_symbol(symbol)
+export const swiftSymbolKind = symbol => arm64DisasmEngine().swift_symbol_kind(symbol)
+export const swiftClassify = symbol => arm64DisasmEngine().swift_classify(symbol)
+export const swiftModule = symbol => arm64DisasmEngine().swift_module(symbol)
+export const swiftType = symbol => arm64DisasmEngine().swift_type(symbol)
+export const swiftFunction = symbol => arm64DisasmEngine().swift_function(symbol)
+export const swiftDemangle = symbol => arm64DisasmEngine().swift_demangle(symbol)
+export const swift_demangle = swiftDemangle
+export const swift_is_symbol = swiftIsSymbol
+export const swift_symbol_kind = swiftSymbolKind
+export const swift_module = swiftModule
+export const swift_type = swiftType
+export const swift_function = swiftFunction
+export const swift_classify = swiftClassify
 
 // Shared CPU state buffer layout (1024 bytes in uc.wasmMemory)
 export const STATE_BYTES = 1024
@@ -95,6 +308,8 @@ export class Arm64Jit {
     adaptiveDefers: 0,
     bailouts: 0,
     bailoutOpcodes: {},
+    bailoutInstructions: {},
+    bailoutDetails: {},
     tier0Runs: 0,
     compileMs: 0,
   }
@@ -228,7 +443,21 @@ export class Arm64Jit {
     const word = Number(opcode) >>> 0
     const key = '0x' + word.toString(16).padStart(8, '0')
     this.stats.bailoutOpcodes[key] = (this.stats.bailoutOpcodes[key] ?? 0) + 1
+    try {
+      const info = describeArm64Insn(word, 0)
+      this.stats.bailoutInstructions[key] = info.text
+      this.stats.bailoutDetails[key] = info
+    } catch {
+      this.stats.bailoutInstructions[key] ??= ''
+    }
   }
+
+  disassemble(word, pc = 0) { return disasmArm64(word, pc) }
+  disasm(word, pc = 0) { return disasmArm64(word, pc) }
+  classify(word) { return classifyArm64(word) }
+  className(cls) { return arm64ClassName(cls) }
+  branchTarget(word, pc = 0) { return arm64BranchTarget(word, pc) }
+  describeInstruction(word, pc = 0) { return describeArm64Insn(word, pc) }
 
   // Adaptive deferral is a deliberate cold tier-0 step, not an unsupported
   // opcode bailout; keep it out of the opcode histogram and bailout count.
@@ -241,6 +470,8 @@ export class Arm64Jit {
   jitStats() {
     this.#syncEvictions()
     const opcodes = { ...this.stats.bailoutOpcodes }
+    const instructions = { ...this.stats.bailoutInstructions }
+    const details = { ...this.stats.bailoutDetails }
     return {
       regionsCompiled: this.stats.regionsCompiled,
       compiledRegions: this.stats.regionsCompiled,
@@ -255,6 +486,9 @@ export class Arm64Jit {
       bailouts: this.stats.bailouts,
       bailoutOpcodes: opcodes,
       bailoutHistogram: { ...opcodes },
+      bailoutInstructions: instructions,
+      bailoutDisasm: { ...instructions },
+      bailoutDetails: details,
       tier0Runs: this.stats.tier0Runs,
       compileMs: this.stats.compileMs,
       tableOccupancy: this.dispatchOccupancy(),

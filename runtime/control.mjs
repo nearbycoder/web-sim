@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -11,22 +11,24 @@ import { parseCommand } from '../agent/protocol.mjs';
 import { agent } from '../agent/rules.mjs';
 import { checkControlDirectory, controlLocation, localEndpoint } from '../agent/client.mjs';
 import { observations } from './agent.mjs';
+import makeControlCore from './wasm/control-core.mjs';
 
+const controlCore = makeControlCore({});
 const uid = () => randomBytes(6).toString('hex');
+const pathList = text => text ? text.split('\0') : [];
 
 export function chromePaths(platform=process.platform, env=process.env, home=homedir()) {
   const windows = platform === 'win32', path = windows ? win32 : posix;
   // Empty or relative PATH entries would let the current directory pick
   // an executable. An explicit WEB_SIM_CHROME remains the user's choice.
-  const folders = (env.PATH || env.Path || '').split(path.delimiter)
-    .map(p => windows ? p.replace(/^"(.*)"$/, '$1') : p);
-  const roots = windows ?
+  const folders = pathList(controlCore.chrome_path_folders(
+    env.PATH || env.Path || '', windows, platform === 'linux', !!env.PATH));
+  const rootValues = windows ?
     [env.ProgramW6432,env.ProgramFiles,env['ProgramFiles(x86)'],env.LOCALAPPDATA || path.join(home,'AppData','Local')] :
     ['/Applications',path.join(home,'Applications')];
-  if (platform === 'linux' && !env.PATH) folders.push('/usr/local/bin','/usr/bin','/snap/bin');
-  const absolute = paths => [...new Set(paths.filter(p => p &&
-    (windows ? /^[a-z]:[\\/]/i.test(p) : path.isAbsolute(p))))];
-  return observations.command('chrome_paths',absolute(folders),{join:path.join,platform,installations:absolute(roots)});
+  const roots = pathList(controlCore.chrome_absolute_paths(
+    rootValues.map(value => value || '').join('\0'), windows));
+  return observations.command('chrome_paths',folders,{join:path.join,platform,installations:roots});
 }
 
 async function chrome() {
@@ -72,10 +74,8 @@ async function publishSecret(path, secret) {
 }
 
 function authorized(req, expected) {
-  if (!expected) return true;
   const headers = req.headersDistinct.authorization;
-  if (headers?.length !== 1 || Buffer.byteLength(headers[0]) !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(headers[0]),expected);
+  return controlCore.authorize(!!expected, headers?.length ?? 0, headers?.[0] ?? '', expected || '');
 }
 
 // A freshly bound local endpoint is published only after its permissions
@@ -100,7 +100,7 @@ export async function listenControl(port, handler, location=controlLocation(port
   const server = createServer((req,res) => {
     if (!authorized(req,expected)) {
       res.writeHead(403,{'Content-Type':'application/json',Connection:'close'});
-      return res.end(JSON.stringify({error:'Web Sim control authorization failed.'}));
+      return res.end(controlCore.auth_error_json());
     }
     return handler(req,res);
   });
@@ -146,21 +146,26 @@ export function control(port, manifest, installBuild) {
     const session = tab.session;
     let rules = networkMocks.get(session);
     if (!rules) { rules = []; networkMocks.set(session, rules); }
-    if (args.action === 'add' || args.action === 'register') {
-      const id = args.id || `mock-${++mockCounter}`;
+    const actionKind = controlCore.mock_action_kind(typeof args.action === 'string' ? args.action : '');
+    if (actionKind === 1) {
+      const id = args.id || controlCore.mock_id(++mockCounter);
+      const match = controlCore.mock_match_mode(
+        typeof args.matchMode === 'string' ? args.matchMode : '', args.regex === true);
       const rule = {
         id,
         url: args.url,
-        match: args.matchMode === 'regex' || args.regex === true ? 'regex' : 'substring',
-        status: args.status ?? 200,
+        match,
+        status: controlCore.mock_status(
+          args.status !== undefined && args.status !== null, Number(args.status ?? 0)),
         headers: {...(args.headers || {})},
         body: args.body ?? '',
-        delayMs: args.delayMs ?? 0,
+        delayMs: controlCore.mock_delay_ms(
+          args.delayMs !== undefined && args.delayMs !== null, Number(args.delayMs ?? 0)),
         createdAt: Date.now(),
       };
       if (rule.match === 'regex') {
         try { new RegExp(rule.url); }
-        catch { throw new Error('network_mock url is not a valid regular expression.'); }
+        catch { throw new Error(controlCore.error_text('invalid_regex')); }
       }
       const existing = rules.findIndex(item => item.id === id);
       if (existing >= 0) rules.splice(existing, 1, rule);
@@ -168,7 +173,7 @@ export function control(port, manifest, installBuild) {
       await sendMocks(tab, rules);
       return {ok:true, action:args.action, session, rule:copyRule(rule), rules:rules.map(copyRule), count:rules.length};
     }
-    if (args.action === 'clear') {
+    if (actionKind === 2) {
       const before = rules.length;
       if (args.id) {
         const kept = rules.filter(item => item.id !== args.id);
@@ -185,7 +190,8 @@ export function control(port, manifest, installBuild) {
   }
 
   async function runBatch(args) {
-    const stopOnError = args.stopOnError !== false;
+    const stopOnError = controlCore.batch_stop_on_error(
+      args.stopOnError !== undefined, args.stopOnError !== false);
     const started = performance.now();
     const results = [];
     let session = args.session || '';
@@ -196,16 +202,20 @@ export function control(port, manifest, installBuild) {
       const rest = nested ? {...step, ...nested} : {...step};
       delete rest.command;
       delete rest.args;
-      if (!rest.session && session && agent.uses_session(command)) rest.session = session;
+      if (controlCore.inherit_session(!!rest.session, !!session, controlCore.uses_session(command))) {
+        rest.session = session;
+      }
       const requested = rest.session || '';
       const stepStarted = performance.now();
       let ok = true, result, error;
       try {
-        if (command === 'batch') throw new Error('Nested batch is not supported.');
+        if (controlCore.is_batch_command(command)) {
+          throw new Error(controlCore.error_text('nested_batch'));
+        }
         result = await dispatch(command, rest);
         if (command === 'assert' && result && typeof result === 'object' && result.ok === false) {
           ok = false;
-          error = result.error || 'Assertion failed.';
+          error = result.error || controlCore.error_text('assertion_failed');
         }
       } catch (caught) {
         ok = false;
@@ -221,18 +231,18 @@ export function control(port, manifest, installBuild) {
       results.push(row);
       if (!ok) {
         failed++;
-        if (stopOnError) break;
+        if (controlCore.batch_stopped(failed, stopOnError)) break;
       } else {
-        session = agent.next_session(command, session, requested, result?.session || '');
+        session = controlCore.next_session(command, session, requested, result?.session || '');
       }
     }
     return {
-      ok: failed === 0,
+      ok: controlCore.batch_ok(failed),
       stopOnError,
       completed: results.length,
       total: args.steps.length,
       failed,
-      stopped: failed > 0 && stopOnError,
+      stopped: controlCore.batch_stopped(failed, stopOnError),
       totalMs: Math.round((performance.now() - started) * 100) / 100,
       steps: results,
     };
@@ -247,7 +257,7 @@ export function control(port, manifest, installBuild) {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(agent.control_error('tab_timeout')));
-      }, agent.command_timeout(args.timeout||0,args.duration||0,args.delay||0,args.hold||0));
+      }, controlCore.command_timeout(args.timeout||0,args.duration||0,args.delay||0,args.hold||0));
       pending.set(id,{resolve,reject,timer});
       client.send(JSON.stringify({id,name,args}));
     });
@@ -339,7 +349,7 @@ export function control(port, manifest, installBuild) {
   let local;
   async function handle(req,res) {
     res.setHeader('Content-Type','application/json');
-    if (!agent.accepts_command(req.method,req.url)) return res.writeHead(404).end();
+    if (!controlCore.accepts_command(req.method,req.url)) return res.writeHead(404).end();
     try {
       let raw = '', bytes = 0;
       req.setEncoding('utf8');
@@ -349,7 +359,13 @@ export function control(port, manifest, installBuild) {
       }
       const {name,args} = JSON.parse(raw);
       res.end(JSON.stringify({result:await dispatch(name,args)}));
-    } catch (error) { res.writeHead(400).end(JSON.stringify({error:error.message})); }
+    } catch (error) {
+      const message = error?.message;
+      const body = typeof message === 'string' && typeof message.isWellFormed === 'function' && message.isWellFormed()
+        ? controlCore.error_json(message)
+        : JSON.stringify({error:message});
+      res.writeHead(400).end(body);
+    }
   }
 
   return {

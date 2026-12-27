@@ -1,6 +1,11 @@
 import { views, viewCall, viewOperation, viewValue } from './views-wasm.mjs'
 import { Sheets } from './sheets.mjs'
 import { swift, swiftValue } from './swift-wasm.mjs'
+import makeSwiftUIBridge from '../wasm/ios-swiftui-bridge.mjs'
+
+// Stateless pure helpers compiled from blood/ios-swiftui-bridge. The same
+// implementation backs both SwiftUI's adapter and the inherited Views helpers.
+const swiftUIBridge = makeSwiftUIBridge()
 
 export class SwiftUI extends Sheets {
   #memo = { pure: new Map(), tracked: new Map(), observations: new Map(), fields: new Map() }
@@ -233,6 +238,81 @@ export class SwiftUI extends Sheets {
   readBinding(p,size=8) { return viewValue(this,views.binding_snapshot,p??0,size) }
   readNumericBinding(p,meta=0) { return viewValue(this,views.numeric_binding,p??0,meta) }
   readBoolBinding(id,fallback=0) { return viewCall(this,views.bool_binding,id??0,fallback) }
+
+  // --- Pure bridge helpers: identity, modifiers, geometry, accessibility ---
+  viewIdentity(type,key='',index=0) {
+    return swiftUIBridge.view_identity(String(type??''),String(key??''),Math.max(0,Math.trunc(Number(index)||0)))
+  }
+  viewIdentityHash(type,key='',index=0) {
+    return swiftUIBridge.view_identity_hex(String(type??''),String(key??''),Math.max(0,Math.trunc(Number(index)||0)))
+  }
+  structuralHash(data) {
+    return swiftUIBridge.structural_hash_hex(String(data??''))
+  }
+  normalizeViewNode(kind,label='',identifier='') {
+    return JSON.parse(swiftUIBridge.normalize_view_node(String(kind??''),String(label??''),String(identifier??'')))
+  }
+  resolveColorCSS(css,opacity) {
+    const text=String(css??'')
+    if (opacity===undefined||opacity===null) return swiftUIBridge.resolve_color(text)
+    return swiftUIBridge.color_opacity(text,Number.isFinite(Number(opacity))?Number(opacity):1)
+  }
+  resolveModifierDescriptor(name,enabled=true,amount=0,width=0,height=0) {
+    return JSON.parse(swiftUIBridge.resolve_modifier(String(name??''),!!enabled,
+      Number.isFinite(Number(amount))?Number(amount):0,
+      Number.isFinite(Number(width))?Number(width):0,
+      Number.isFinite(Number(height))?Number(height):0))
+  }
+  resolveFrameGeometry(availableWidth,availableHeight,width=-1,height=-1,
+                       minWidth=-1,minHeight=-1,maxWidth=-1,maxHeight=-1) {
+    const num=(value,fallback)=>Number.isFinite(Number(value))?Number(value):fallback
+    return JSON.parse(swiftUIBridge.resolve_frame(num(availableWidth,0),num(availableHeight,0),
+      num(width,-1),num(height,-1),num(minWidth,-1),num(minHeight,-1),num(maxWidth,-1),num(maxHeight,-1)))
+  }
+  resolveInsets(top=0,right=top,bottom=top,left=right) {
+    const num=(value,fallback)=>Number.isFinite(Number(value))?Number(value):fallback
+    return JSON.parse(swiftUIBridge.resolve_edge_insets(num(top,0),num(right,0),num(bottom,0),num(left,0)))
+  }
+  accessibilityRole(kind) {
+    return swiftUIBridge.accessibility_role(String(kind??''))
+  }
+  accessibilityRecords(root) {
+    const text=value=>value==null?'':String(value)
+    const num=(value,fallback=0)=>Number.isFinite(Number(value))?Number(value):fallback
+    const field=value=>text(value).replace(/[\t\r\n]+/g,' ').trim()
+    const roots=root===undefined?(this.tree?.length?this.tree:(this.page?[this.page]:[])):root
+    const lines=[]
+    const visit=node=>{
+      if (!node) return
+      if (Array.isArray(node)) { for (const item of node) visit(item); return }
+      if (typeof node!=='object') return
+      if (node.kind===undefined&&node.type!==undefined&&node.elements!==undefined) {
+        visit(node.elements)
+        return
+      }
+      const kind=text(node.kind??node.type??'group')
+      const flags=Number(swiftUIBridge.accessibility_traits(kind,
+        (node.selected?2:0)|(node.disabled?4:0)|(node.hidden?8:0)))
+      const x=num(node.x??node.bounds?.x),y=num(node.y??node.bounds?.y)
+      const width=num(node.width??node.bounds?.width),height=num(node.height??node.bounds?.height)
+      lines.push([field(kind),field(node.text??node.title??node.placeholder??node.label??''),
+        field(node.value??''),field(node.identifier??node.accessibilityIdentifier??''),
+        String(flags),String(x),String(y),String(width),String(height)].join('\t'))
+      for (const key of ['children','elements','leading','trailing','menu','tabs','rows','items']) {
+        if (node[key]) visit(node[key])
+      }
+      if (node.alert?.elements) visit(node.alert.elements)
+    }
+    visit(roots)
+    return lines.join('\n')
+  }
+  accessibilityTree(root,options={}) {
+    const records=this.accessibilityRecords(root)
+    return JSON.parse(options?.includeHidden?swiftUIBridge.accessibility_tree_all(records):swiftUIBridge.accessibility_tree(records))
+  }
+  accessibilitySummary(root) {
+    return JSON.parse(swiftUIBridge.accessibility_summary(this.accessibilityRecords(root)))
+  }
 
   // --- 1. Swift Observation (@Observable / ObservationRegistrar) ---
   obsInit() { this.uiFramework(73) }

@@ -1,0 +1,602 @@
+// Pure zero-unsafe, zero-import build-runner helpers for Web Sim Studio.
+// Extracted from studio/build/runner.mjs and studio/build/bundle.mjs:
+// build-job state transitions, deterministic cache keys, artifact manifest
+// assembly, AAPT2 release manifest validation and App Bundle entry validation.
+namespace studio_build_runner;
+
+// ---- Output and byte helpers ---------------------------------------------
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if data.len() < cap { data.len() } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+fn emit_bytes(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    write_bytes(b.view_of(), mut out)
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if value.len() < cap { value.len() } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn starts_str(data: [u8], prefix: str) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix.byte(i) { return false }
+    };
+    true
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn is_hex_byte(c: u8) -> bool {
+    is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+fn push_u64_dec(mut b: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        b.push_byte(48u8);
+        return
+    }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64;
+    };
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        b.push_byte(digits[i]);
+    };
+}
+
+// ---- Build-job state transitions -----------------------------------------
+
+// Codes: 1 queued, 2 running, 3 succeeded, 4 failed, 5 cancelled.
+fn state_code_value(state: [u8]) -> u64 {
+    if eq_str(state, "queued") { return 1u64 }
+    if eq_str(state, "running") { return 2u64 }
+    if eq_str(state, "succeeded") { return 3u64 }
+    if eq_str(state, "failed") { return 4u64 }
+    if eq_str(state, "cancelled") { return 5u64 }
+    0u64
+}
+
+fn state_name(code: u64) -> str {
+    if code == 1u64 { return "queued" }
+    if code == 2u64 { return "running" }
+    if code == 3u64 { return "succeeded" }
+    if code == 4u64 { return "failed" }
+    if code == 5u64 { return "cancelled" }
+    ""
+}
+
+fn transition_code_value(from: u64, to: u64) -> bool {
+    if from == 1u64 {
+        return to == 2u64 || to == 4u64 || to == 5u64
+    }
+    if from == 2u64 {
+        return to == 3u64 || to == 4u64 || to == 5u64
+    }
+    false
+}
+
+@export("job_initial_state")
+pub fn job_initial_state(mut out: [u8]) -> u32 {
+    write_str("queued", mut out)
+}
+
+@export("job_state_code")
+pub fn job_state_code(state: [u8]) -> u64 {
+    state_code_value(state)
+}
+
+@export("job_state_valid")
+pub fn job_state_valid(state: [u8]) -> bool {
+    state_code_value(state) != 0u64
+}
+
+@export("job_is_terminal")
+pub fn job_is_terminal(state: [u8]) -> bool {
+    let code = state_code_value(state);
+    code == 3u64 || code == 4u64 || code == 5u64
+}
+
+@export("job_transition_code")
+pub fn job_transition_code(from: u64, to: u64) -> bool {
+    transition_code_value(from, to)
+}
+
+@export("job_transition")
+pub fn job_transition(from: [u8], to: [u8]) -> bool {
+    transition_code_value(state_code_value(from), state_code_value(to))
+}
+
+@export("job_transition_valid")
+pub fn job_transition_valid(from: [u8], to: [u8]) -> bool {
+    job_transition(from, to)
+}
+
+@export("job_can_transition")
+pub fn job_can_transition(from: [u8], to: [u8]) -> bool {
+    job_transition(from, to)
+}
+
+@export("job_next_state")
+pub fn job_next_state(from: [u8], success: bool, cancelled: bool, mut out: [u8]) -> u32 {
+    let from_code = state_code_value(from);
+    let next = if cancelled {
+        5u64
+    } else if success {
+        3u64
+    } else {
+        4u64
+    };
+    if from_code == 1u64 && next == 3u64 { return write_str("", mut out) }
+    if !transition_code_value(from_code, next) { return write_str("", mut out) }
+    write_str(state_name(next), mut out)
+}
+
+// ---- Deterministic hashing and cache keys --------------------------------
+
+@overflow(wrap)
+fn fnv_byte(h: u64, value: u8) -> u64 {
+    (h ^ value.to_u64()) * 1099511628211u64
+}
+
+fn fnv_seed(seed: u64) -> u64 {
+    seed ^ 14695981039346656037u64
+}
+
+@overflow(wrap)
+fn fnv_data(seed: u64, data: [u8]) -> u64 {
+    let h = fnv_seed(seed);
+    for i in 0..data.len() {
+        h = fnv_byte(h, data[i]);
+    };
+    h
+}
+
+@overflow(wrap)
+fn fnv_u64(h: u64, value: u64) -> u64 {
+    let v = value;
+    let h1 = fnv_byte(h, (v & 255u64).to_u8());
+    let h2 = fnv_byte(h1, ((v >> 8u64) & 255u64).to_u8());
+    let h3 = fnv_byte(h2, ((v >> 16u64) & 255u64).to_u8());
+    let h4 = fnv_byte(h3, ((v >> 24u64) & 255u64).to_u8());
+    let h5 = fnv_byte(h4, ((v >> 32u64) & 255u64).to_u8());
+    let h6 = fnv_byte(h5, ((v >> 40u64) & 255u64).to_u8());
+    let h7 = fnv_byte(h6, ((v >> 48u64) & 255u64).to_u8());
+    fnv_byte(h7, ((v >> 56u64) & 255u64).to_u8())
+}
+
+fn fnv_field(h: u64, data: [u8]) -> u64 {
+    let h1 = fnv_u64(h, data.len());
+    let h2 = fnv_data(h1, data);
+    fnv_byte(h2, 255u8)
+}
+
+fn hex_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn write_hex_u64(value: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let shift = 15u64;
+    let i = 0u64;
+    while i < 16u64 && p < out.len() {
+        let nibble = ((value >> (shift * 4u64)) & 15u64).to_u8();
+        out[p] = hex_lower(nibble);
+        p = p + 1u64;
+        if shift == 0u64 {
+            i = 16u64;
+        } else {
+            shift = shift - 1u64;
+            i = i + 1u64;
+        };
+    };
+    p
+}
+
+@export("hash_bytes")
+pub fn hash_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let h = fnv_data(0u64, data);
+    let p = write_hex_u64(h, mut out, 0u64);
+    if p > out.len() { out.len().to_u32() } else { p.to_u32() }
+}
+
+@export("cache_key")
+pub fn cache_key(platform: [u8], bundle: bool, app_id: [u8], source_digest: [u8], mut out: [u8]) -> u32 {
+    let h1 = fnv_seed(0u64);
+    let h1a = fnv_field(h1, b"web-sim-studio-build-v1");
+    let h1b = fnv_field(h1a, platform);
+    let h1c = fnv_u64(h1b, if bundle { 1u64 } else { 0u64 });
+    let h1d = fnv_field(h1c, app_id);
+    let h1e = fnv_field(h1d, source_digest);
+    let h2 = fnv_seed(0x9e3779b97f4a7c15u64);
+    let h2a = fnv_field(h2, b"web-sim-studio-build-v2");
+    let h2b = fnv_field(h2a, source_digest);
+    let h2c = fnv_field(h2b, app_id);
+    let h2d = fnv_u64(h2c, if bundle { 1u64 } else { 0u64 });
+    let h2e = fnv_field(h2d, platform);
+    let p1 = write_hex_u64(h1e, mut out, 0u64);
+    let p2 = write_hex_u64(h2e, mut out, p1);
+    if p2 > out.len() { out.len().to_u32() } else { p2.to_u32() }
+}
+
+@export("cache_key_hash")
+pub fn cache_key_hash(platform: [u8], bundle: bool, app_id: [u8], source_digest: [u8], mut out: [u8]) -> u32 {
+    cache_key(platform, bundle, app_id, source_digest, mut out)
+}
+
+@export("cache_key_valid")
+pub fn cache_key_valid(key: [u8]) -> bool {
+    if key.len() != 32u64 { return false }
+    for i in 0..key.len() {
+        let c = key[i];
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    };
+    true
+}
+
+// ---- Artifact manifest assembly ------------------------------------------
+
+fn push_json_string(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_byte(34u8);
+    for i in 0..data.len() {
+        let c = data[i];
+        if c == 34u8 {
+            b.push_str("\\\"");
+        } else if c == 92u8 {
+            b.push_str("\\\\");
+        } else if c == 10u8 {
+            b.push_str("\\n");
+        } else if c == 13u8 {
+            b.push_str("\\r");
+        } else if c == 9u8 {
+            b.push_str("\\t");
+        } else if c == 8u8 {
+            b.push_str("\\b");
+        } else if c == 12u8 {
+            b.push_str("\\f");
+        } else if c < 32u8 {
+            b.push_str("\\u00");
+            b.push_byte(hex_lower((c >> 4u8) & 15u8));
+            b.push_byte(hex_lower(c & 15u8));
+        } else {
+            b.push_byte(c);
+        };
+    };
+    b.push_byte(34u8);
+}
+
+fn push_json_string_str(mut b: std.bytes.Bytes, value: str) {
+    b.push_byte(34u8);
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if c == 34u8 {
+            b.push_str("\\\"");
+        } else if c == 92u8 {
+            b.push_str("\\\\");
+        } else {
+            b.push_byte(c);
+        };
+    };
+    b.push_byte(34u8);
+}
+
+@export("artifact_manifest_id")
+pub fn artifact_manifest_id(revision: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    b.push_str("studio-");
+    let count = if revision.len() < 24u64 { revision.len() } else { 24u64 };
+    for i in 0..count { b.push_byte(revision[i]) };
+    emit_bytes(b, mut out)
+}
+
+fn engine_label(platform: [u8]) -> str {
+    if eq_str(platform, "android") { return "Android" }
+    if eq_str(platform, "ios") { return "UIKit" }
+    "Studio"
+}
+
+@export("artifact_manifest")
+pub fn artifact_manifest(title: [u8], bundle: [u8], platform: [u8], format: [u8],
+                         filename: [u8], revision: [u8], size: u64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"id\":");
+    let id_count = if revision.len() < 24u64 { revision.len() } else { 24u64 };
+    let id_bytes = std.bytes.Bytes.new();
+    id_bytes.push_str("studio-");
+    for i in 0..id_count { id_bytes.push_byte(revision[i]) };
+    push_json_string(mut b, id_bytes.view_of());
+    b.push_str(",\"title\":");
+    push_json_string(mut b, title);
+    b.push_str(",\"version\":\"1.0\",\"bundle\":");
+    push_json_string(mut b, bundle);
+    b.push_str(",\"source\":\"Studio\",\"engine\":");
+    push_json_string_str(mut b, engine_label(platform));
+    b.push_str(",\"platform\":");
+    push_json_string(mut b, platform);
+    b.push_str(",\"platforms\":[");
+    push_json_string(mut b, platform);
+    b.push_str("],\"targets\":[");
+    push_json_string(mut b, platform);
+    b.push_str("],\"format\":");
+    push_json_string(mut b, format);
+    b.push_str(",\"filename\":");
+    push_json_string(mut b, filename);
+    b.push_str(",\"size\":");
+    push_u64_dec(mut b, size);
+    b.push_str(",\"files\":[");
+    push_json_string(mut b, filename);
+    b.push_str("],\"hashes\":{");
+    push_json_string(mut b, filename);
+    b.push_byte(58u8);
+    push_json_string(mut b, revision);
+    b.push_str("},\"revision\":");
+    push_json_string(mut b, revision);
+    b.push_byte(125u8);
+    emit_bytes(b, mut out)
+}
+
+// ---- AAPT2 release manifest validation -----------------------------------
+
+fn slice_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn slice_starts_str(data: [u8], start: u64, end: u64, prefix: str) -> bool {
+    if end < start || start > data.len() { return false }
+    if end - start < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[start + i] != prefix.byte(i) { return false }
+    };
+    true
+}
+
+fn slice_eq_ci_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[start + i]) != ascii_lower(target.byte(i)) { return false }
+    };
+    true
+}
+
+fn slice_starts_ci_str(data: [u8], start: u64, end: u64, prefix: str) -> bool {
+    if end < start || start > data.len() { return false }
+    if end - start < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower(data[start + i]) != ascii_lower(prefix.byte(i)) { return false }
+    };
+    true
+}
+
+fn parse_digits(data: [u8], start: u64, end: u64) -> (bool, u64, u64) {
+    let i = start;
+    let value = 0u64;
+    while i < end && is_digit(data[i]) {
+        let digit = (data[i] - 48u8).to_u64();
+        if value < 1000000000000000000u64 {
+            value = value * 10u64 + digit;
+        };
+        i = i + 1u64;
+    };
+    (i > start, value, i)
+}
+
+fn push_manifest_error(line: u64, kind: u64, attribute: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    b.push_str("AndroidManifest.xml:");
+    push_u64_dec(mut b, line);
+    b.push_str(": error: ");
+    if kind == 1u64 {
+        b.push_str("Remove test instrumentation from the release manifest.");
+    } else if kind == 2u64 {
+        b.push_str("Remove android:");
+        b.push_bytes(attribute);
+        b.push_str(" or set it to false for an unsigned release App Bundle.");
+    } else {
+        b.push_str("AAPT2 could not verify the release application element.");
+    };
+    emit_bytes(b, mut out)
+}
+
+fn release_manifest_error_value(tree: [u8], mut out: [u8]) -> u32 {
+    let application = false;
+    let line = 1u64;
+    let n = tree.len();
+    let pos = 0u64;
+    while pos <= n {
+        let end = pos;
+        while end < n && tree[end] != 10u8 { end = end + 1u64 };
+        let i = pos;
+        while i < end && is_space_byte(tree[i]) { i = i + 1u64 };
+
+        // Element rows: E: <name> (line=<number>)
+        if i + 3u64 <= end && tree[i] == 69u8 && tree[i + 1u64] == 58u8 &&
+            tree[i + 2u64] == 32u8 {
+            let name_start = i + 3u64;
+            let cursor = name_start;
+            while cursor < end {
+                let c = tree[cursor];
+                if is_alpha(c) || is_digit(c) || c == 95u8 || c == 46u8 || c == 45u8 {
+                    cursor = cursor + 1u64;
+                } else {
+                    break
+                };
+            };
+            if cursor > name_start &&
+                slice_starts_str(tree, cursor, end, " (line=") {
+                let digits_start = cursor + 7u64;
+                let (has_digits, parsed_line, after_digits) =
+                    parse_digits(tree, digits_start, end);
+                if has_digits && after_digits < end && tree[after_digits] == 41u8 {
+                    line = parsed_line;
+                    if slice_eq_str(tree, name_start, cursor, "application") {
+                        application = true;
+                    };
+                    if slice_eq_str(tree, name_start, cursor, "instrumentation") {
+                        return push_manifest_error(line, 1u64, b"", mut out)
+                    };
+                };
+            };
+        };
+
+        // Attribute rows:
+        // A: http://schemas.android.com/apk/res/android:(debuggable|testOnly|shell)=value
+        if i + 3u64 <= end && tree[i] == 65u8 && tree[i + 1u64] == 58u8 &&
+            tree[i + 2u64] == 32u8 {
+            let cursor = i + 3u64;
+            let prefix = "http://schemas.android.com/apk/res/android:";
+            if slice_starts_ci_str(tree, cursor, end, prefix) {
+                cursor = cursor + prefix.len();
+                let flag_start = cursor;
+                while cursor < end && is_alpha(tree[cursor]) { cursor = cursor + 1u64 };
+                let flag_end = cursor;
+                let is_flag =
+                    slice_eq_ci_str(tree, flag_start, flag_end, "debuggable") ||
+                    slice_eq_ci_str(tree, flag_start, flag_end, "testOnly") ||
+                    slice_eq_ci_str(tree, flag_start, flag_end, "shell");
+                if is_flag {
+                    if cursor < end && tree[cursor] == 40u8 {
+                        if cursor + 4u64 <= end && tree[cursor + 1u64] == 48u8 &&
+                            (tree[cursor + 2u64] == 120u8 || tree[cursor + 2u64] == 88u8) {
+                            cursor = cursor + 3u64;
+                            let hex_start = cursor;
+                            while cursor < end && is_hex_byte(tree[cursor]) {
+                                cursor = cursor + 1u64;
+                            };
+                            if cursor > hex_start && cursor < end && tree[cursor] == 41u8 {
+                                cursor = cursor + 1u64;
+                            } else {
+                                cursor = flag_end;
+                            };
+                        } else {
+                            cursor = flag_end;
+                        };
+                    };
+                    if cursor < end && tree[cursor] == 61u8 {
+                        cursor = cursor + 1u64;
+                        let value_start = cursor;
+                        while cursor < end && !is_space_byte(tree[cursor]) {
+                            cursor = cursor + 1u64;
+                        };
+                        if cursor > value_start &&
+                            !slice_eq_str(tree, value_start, cursor, "false") {
+                            return push_manifest_error(line, 2u64,
+                                tree[flag_start..flag_end], mut out)
+                        };
+                    };
+                };
+            };
+        };
+
+        if end >= n { break }
+        pos = end + 1u64;
+    };
+    if !application {
+        return push_manifest_error(line, 3u64, b"", mut out)
+    }
+    write_str("", mut out)
+}
+
+@export("release_manifest_error")
+pub fn release_manifest_error(tree: [u8], mut out: [u8]) -> u32 {
+    release_manifest_error_value(tree, mut out)
+}
+
+@export("check_release_manifest")
+pub fn check_release_manifest(tree: [u8], mut out: [u8]) -> u32 {
+    release_manifest_error_value(tree, mut out)
+}
+
+// ---- App Bundle archive validation and entry mapping ---------------------
+
+@export("bundle_archive_valid")
+pub fn bundle_archive_valid(manifest_len: u64, resources_len: u64) -> bool {
+    manifest_len > 0u64 && resources_len > 0u64
+}
+
+@export("bundle_valid")
+pub fn bundle_valid(manifest_len: u64, resources_len: u64) -> bool {
+    bundle_archive_valid(manifest_len, resources_len)
+}
+
+@export("bundle_inputs_valid")
+pub fn bundle_inputs_valid(manifest_len: u64, resources_len: u64) -> bool {
+    bundle_archive_valid(manifest_len, resources_len)
+}
+
+@export("bundle_archive_error")
+pub fn bundle_archive_error(manifest_len: u64, resources_len: u64, mut out: [u8]) -> u32 {
+    if bundle_archive_valid(manifest_len, resources_len) {
+        return write_str("", mut out)
+    }
+    write_str("AAPT2 did not produce the required protobuf manifest and resources.", mut out)
+}
+
+@export("bundle_inputs_error")
+pub fn bundle_inputs_error(manifest_len: u64, resources_len: u64, mut out: [u8]) -> u32 {
+    bundle_archive_error(manifest_len, resources_len, mut out)
+}
+
+// Kinds: 0 ignored, 1 protobuf manifest, 2 resources.pb, 3 res/*, 4 DEX entry.
+@export("bundle_entry_kind")
+pub fn bundle_entry_kind(path: [u8]) -> u64 {
+    if eq_str(path, "AndroidManifest.xml") { return 1u64 }
+    if eq_str(path, "resources.pb") { return 2u64 }
+    if starts_str(path, "res/") { return 3u64 }
+    0u64
+}
+
+@export("bundle_entry_target")
+pub fn bundle_entry_target(path: [u8], kind: u64, mut out: [u8]) -> u32 {
+    if path.len() == 0u64 { return write_str("", mut out) }
+    if kind == 1u64 { return write_str("manifest/AndroidManifest.xml", mut out) }
+    if kind == 2u64 { return write_str("resources.pb", mut out) }
+    if kind == 3u64 { return write_bytes(path, mut out) }
+    if kind == 4u64 {
+        let b = std.bytes.Bytes.new();
+        b.push_str("dex/");
+        b.push_bytes(path);
+        return emit_bytes(b, mut out)
+    }
+    write_str("", mut out)
+}

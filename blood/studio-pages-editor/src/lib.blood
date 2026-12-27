@@ -1,0 +1,1399 @@
+// Pure zero-unsafe, zero-host-import engine for the Studio pages test editor:
+// step-guide catalog and parsing/validation, snippet insertion and line
+// patching, syntax-highlight classification, autocomplete hint matching and
+// editor buffer/selection/line-bound helpers shared by studio/pages/steps.mjs
+// and studio/pages/editor.ts.
+namespace studio_pages_editor;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { sz_add_byte(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn sz_find(a: [u8], b: [u8]) -> Option<u64> {
+    let n = b.len();
+    if n == 0u64 { return .Some(0u64) }
+    if n > a.len() { return .None }
+    let last = a.len() - n;
+    let i = 0u64;
+    while i <= last {
+        let j = 0u64;
+        while j < n && a[i + j] == b[j] { j = j + 1u64 };
+        if j == n { return .Some(i) }
+        i = i + 1u64;
+    };
+    .None
+}
+
+const MAX_SCRIPT: u64 = 16384u64;
+const MAX_STEPS: u64 = 80u64;
+const MAX_KEY_NAME: u64 = 24u64;
+
+const STEP_NAMES: str = "tap|longpress|expect|expect-absent|type|swipe|wait|rotate|fold|appearance|shake|location|key|back|restart";
+
+const STEP_COMMANDS_JSON: str = r#"[{"command":"tap","syntax":"tap \"Label\" | tap 0.5 0.8","insert":"tap \"\"","description":"Tap a unique control or normalized point."},{"command":"longpress","syntax":"longpress \"Label\" | longpress 0.5 0.5","insert":"longpress \"\"","description":"Press and hold a control or point."},{"command":"expect","syntax":"expect \"Text\"","insert":"expect \"\"","description":"Wait up to 4s for text or control."},{"command":"expect-absent","syntax":"expect-absent \"Text\"","insert":"expect-absent \"\"","description":"Wait up to 4s for text or control to disappear."},{"command":"type","syntax":"type \"Text\"","insert":"type \"\"","description":"Enter text into a focused field."},{"command":"swipe","syntax":"swipe 0.5 0.8 0.5 0.2","insert":"swipe 0.5 0.8 0.5 0.2","description":"Drag between two normalized points."},{"command":"wait","syntax":"wait 300","insert":"wait 300","description":"Pause 0 to 5,000 milliseconds."},{"command":"rotate","syntax":"rotate [portrait|landscape]","insert":"rotate","description":"Toggle or set device orientation."},{"command":"fold","syntax":"fold [open|closed|0-180]","insert":"fold","description":"Toggle a foldable display or set hinge angle."},{"command":"appearance","syntax":"appearance light|dark|system","insert":"appearance dark","description":"Switch simulated device appearance."},{"command":"shake","syntax":"shake","insert":"shake","description":"Trigger device shake gesture."},{"command":"location","syntax":"location 37.7749,-122.4194","insert":"location 37.7749,-122.4194","description":"Set simulated GPS latitude,longitude."},{"command":"key","syntax":"key Back|Enter|Escape|VolumeUp","insert":"key Back","description":"Send a hardware or navigation key."},{"command":"back","syntax":"back","insert":"back","description":"Go back on Android."},{"command":"restart","syntax":"restart","insert":"restart","description":"Relaunch the guest app."}]"#;
+
+// ---------------------------------------------------------------------------
+// Byte, text and number helpers
+
+@inline(never)
+priv fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn write_builder(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    write_bytes(b.view_of(), mut out)
+}
+
+@inline(never)
+priv fn data_str(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+@inline(never)
+priv fn slice_str(data: [u8], start: u64, end: u64) -> str {
+    if end <= start || start >= data.len() { return "" }
+    let stop = if end > data.len() { data.len() } else { end };
+    std.text.from_utf8_lossy(data[start..stop])
+}
+
+@inline(never)
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+@inline(never)
+priv fn is_digit_byte(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline(never)
+priv fn is_alpha_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+@inline(never)
+priv fn is_alnum_byte(c: u8) -> bool {
+    is_alpha_byte(c) || is_digit_byte(c)
+}
+
+@inline(never)
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn trim_bounds(data: [u8]) -> (u64, u64) {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && is_space_byte(data[start]) { start = start + 1u64 };
+    while end > start && is_space_byte(data[end - 1u64]) { end = end - 1u64 };
+    (start, end)
+}
+
+@inline(never)
+priv fn trim_bounds_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
+    let a = start;
+    let b = end;
+    while a < b && is_space_byte(data[a]) { a = a + 1u64 };
+    while b > a && is_space_byte(data[b - 1u64]) { b = b - 1u64 };
+    (a, b)
+}
+
+@inline(never)
+priv fn trim_text(text: str) -> str {
+    let data = std.bytes.of_str(text);
+    let (start, end) = trim_bounds(data);
+    slice_str(data, start, end)
+}
+
+@inline(never)
+priv fn trim_end_text(text: str) -> str {
+    let data = std.bytes.of_str(text);
+    let end = data.len();
+    let mut_end = end;
+    while mut_end > 0u64 && is_space_byte(data[mut_end - 1u64]) { mut_end = mut_end - 1u64 };
+    slice_str(data, 0u64, mut_end)
+}
+
+@inline(never)
+priv fn trim_start_text(text: str) -> str {
+    let data = std.bytes.of_str(text);
+    let start = 0u64;
+    let mut_start = start;
+    while mut_start < data.len() && is_space_byte(data[mut_start]) { mut_start = mut_start + 1u64 };
+    slice_str(data, mut_start, data.len())
+}
+
+@inline(never)
+priv fn ascii_lower_text(text: str) -> str {
+    let data = std.bytes.of_str(text);
+    let out = std.bytes.Bytes.new();
+    for i in 0..data.len() { sz_add_byte(mut out, lower_byte(data[i])) };
+    out.into_str_lossy()
+}
+
+@inline(never)
+priv fn eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn text_starts(text: str, prefix: str) -> bool {
+    let data = std.bytes.of_str(text);
+    let lead = std.bytes.of_str(prefix);
+    if data.len() < lead.len() { return false }
+    for i in 0..lead.len() {
+        if data[i] != lead[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn utf8_char_len(lead: u8) -> u64 {
+    if lead < 128u8 { 1u64 }
+    else if lead < 224u8 { 2u64 }
+    else if lead < 240u8 { 3u64 }
+    else { 4u64 }
+}
+
+@inline(never)
+priv fn utf16_units_for_lead(lead: u8) -> u64 {
+    if lead >= 240u8 { 2u64 } else { 1u64 }
+}
+
+@inline(never)
+priv fn utf16_len_range(data: [u8], start: u64, end: u64) -> u64 {
+    let units = 0u64;
+    let i = start;
+    let stop = if end > data.len() { data.len() } else { end };
+    while i < stop {
+        let n = utf8_char_len(data[i]);
+        let step = if i + n > stop { stop - i } else { n };
+        units = units + utf16_units_for_lead(data[i]);
+        i = i + step;
+    };
+    units
+}
+
+@inline(never)
+priv fn utf16_len_text(text: str) -> u64 {
+    let data = std.bytes.of_str(text);
+    utf16_len_range(data, 0u64, data.len())
+}
+
+@inline(never)
+priv fn utf16_prefix_end(data: [u8], offset: u64) -> u64 {
+    let units = 0u64;
+    let i = 0u64;
+    while i < data.len() {
+        let n = utf8_char_len(data[i]);
+        let step = if i + n > data.len() { data.len() - i } else { n };
+        let add = utf16_units_for_lead(data[i]);
+        if units + add > offset { return i }
+        units = units + add;
+        i = i + step;
+    };
+    data.len()
+}
+
+@inline(never)
+priv fn parse_u64_range(data: [u8], start: u64, end: u64) -> u64 {
+    let value = 0u64;
+    for i in start..end {
+        value = value * 10u64 + (data[i] - 48u8).to_u64();
+    };
+    value
+}
+
+@inline(never)
+priv fn parse_decimal_range(data: [u8], start: u64, end: u64) -> f64 {
+    let i = start;
+    let sign = 1.0f64;
+    if i < end && data[i] == 45u8 {
+        sign = -1.0f64;
+        i = i + 1u64;
+    };
+    let ip = 0u64;
+    while i < end && is_digit_byte(data[i]) {
+        ip = ip * 10u64 + (data[i] - 48u8).to_u64();
+        i = i + 1u64;
+    };
+    let fp = 0u64;
+    let fd = 0u64;
+    if i < end && data[i] == 46u8 {
+        i = i + 1u64;
+        while i < end && is_digit_byte(data[i]) {
+            if fd < 18u64 {
+                fp = fp * 10u64 + (data[i] - 48u8).to_u64();
+                fd = fd + 1u64;
+            };
+            i = i + 1u64;
+        };
+    };
+    let val = ip.to_f64();
+    if fd > 0u64 {
+        let pow = 1u64;
+        let k = 0u64;
+        while k < fd {
+            pow = pow * 10u64;
+            k = k + 1u64;
+        };
+        val = val + fp.to_f64() / pow.to_f64();
+    };
+    sign * val
+}
+
+@inline(never)
+priv fn push_u64(mut out: std.bytes.Bytes, value: u64) {
+    sz_add_u64(mut out, value);
+}
+
+@inline(never)
+priv fn push_f64_json(mut out: std.bytes.Bytes, value: f64) {
+    if !std.f64.is_finite(value) { sz_add_str(mut out, "null"); return };
+    if value == 0.0f64 { sz_add_str(mut out, "0"); return };
+    let v = value;
+    if v < 0.0f64 {
+        sz_add_byte(mut out, 45u8);
+        v = 0.0f64 - v;
+    };
+    let whole = v.floor();
+    let frac = v - whole;
+    if frac == 0.0f64 {
+        sz_add_u64(mut out, whole.to_u64());
+        return
+    };
+    let factor = 1.0f64;
+    let d = 0u64;
+    let ok = false;
+    let cand_u = 0u64;
+    while d < 16u64 {
+        d = d + 1u64;
+        factor = factor * 10.0f64;
+        let scaled = frac * factor;
+        let cand = if scaled < 4503599627370496.0f64 {
+            (scaled + 0.5f64).floor()
+        } else {
+            scaled.floor()
+        };
+        let rec = whole + cand / factor;
+        if rec == v {
+            ok = true;
+            cand_u = cand.to_u64();
+            break
+        };
+    };
+    if !ok { sz_add_str(mut out, "0"); return };
+    sz_add_u64(mut out, whole.to_u64());
+    sz_add_byte(mut out, 46u8);
+    let div = 1u64;
+    let k = 0u64;
+    while k < d {
+        div = div * 10u64;
+        k = k + 1u64;
+    };
+    k = 0u64;
+    while k < d {
+        div = div / 10u64;
+        sz_add_byte(mut out, 48u8 + ((cand_u / div) % 10u64).to_u8());
+        k = k + 1u64;
+    };
+}
+
+@inline(never)
+priv fn push_json_escape(mut out: std.bytes.Bytes, text: str) {
+    let digits = "0123456789abcdef";
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { sz_add_str(mut out, "\\\"") }
+        else if c == 92u8 { sz_add_str(mut out, "\\\\") }
+        else if c == 8u8 { sz_add_str(mut out, "\\b") }
+        else if c == 12u8 { sz_add_str(mut out, "\\f") }
+        else if c == 10u8 { sz_add_str(mut out, "\\n") }
+        else if c == 13u8 { sz_add_str(mut out, "\\r") }
+        else if c == 9u8 { sz_add_str(mut out, "\\t") }
+        else if c < 32u8 {
+            sz_add_str(mut out, "\\u00");
+            sz_add_byte(mut out, digits.byte((c >> 4u8).to_u64()));
+            sz_add_byte(mut out, digits.byte((c & 15u8).to_u64()));
+        } else {
+            sz_add_byte(mut out, c);
+        };
+    };
+}
+
+@inline(never)
+priv fn push_json_string(mut out: std.bytes.Bytes, text: str) {
+    sz_add_byte(mut out, 34u8);
+    push_json_escape(mut out, text);
+    sz_add_byte(mut out, 34u8);
+}
+
+@inline(never)
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        sz_add_byte(mut out, cp.to_u8());
+    } else if cp < 2048u64 {
+        sz_add_byte(mut out, (192u64 + (cp / 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else if cp < 65536u64 {
+        sz_add_byte(mut out, (224u64 + (cp / 4096u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else {
+        sz_add_byte(mut out, (240u64 + (cp / 262144u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 4096u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Step command catalog
+
+@inline(never)
+priv fn range_eq_bytes(text: str, start: u64, end: u64, target: [u8]) -> bool {
+    if end < start || end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if text.byte(start + i) != target[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn range_eq_str(text: str, start: u64, end: u64, target: str) -> bool {
+    if end < start || end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if text.byte(start + i) != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn find_step_index(name: [u8]) -> i64 {
+    let idx = 0i64;
+    let start = 0u64;
+    let i = 0u64;
+    let n = STEP_NAMES.len();
+    while i <= n {
+        if i == n || STEP_NAMES.byte(i) == 124u8 {
+            if range_eq_bytes(STEP_NAMES, start, i, name) { return idx };
+            idx = idx + 1i64;
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    -1i64
+}
+
+@inline(never)
+priv fn known_command_text(text: str) -> bool {
+    let data = std.bytes.of_str(text);
+    find_step_index(data) >= 0i64
+}
+
+@export("max_script")
+pub fn max_script() -> u64 { MAX_SCRIPT }
+
+@export("max_steps")
+pub fn max_steps() -> u64 { MAX_STEPS }
+
+@export("step_count")
+pub fn step_count() -> u64 { 15u64 }
+
+@export("step_commands_json")
+pub fn step_commands_json(mut out: [u8]) -> u32 {
+    write_str(STEP_COMMANDS_JSON, mut out)
+}
+
+@export("step_command_known")
+pub fn step_command_known(name: [u8]) -> bool {
+    eq_str(name, "tap") || eq_str(name, "longpress") || eq_str(name, "expect") ||
+        eq_str(name, "expect-absent") || eq_str(name, "type") || eq_str(name, "swipe") ||
+        eq_str(name, "wait") || eq_str(name, "rotate") || eq_str(name, "fold") ||
+        eq_str(name, "appearance") || eq_str(name, "shake") || eq_str(name, "location") ||
+        eq_str(name, "key") || eq_str(name, "back") || eq_str(name, "restart")
+}
+
+@export("step_command_index")
+pub fn step_command_index(name: [u8]) -> i64 {
+    find_step_index(name)
+}
+
+// ---------------------------------------------------------------------------
+// Step parsing and validation
+
+struct Step {
+    line: u64,
+    text: str,
+    command: str,
+    value: str,
+    numbers: Vec<f64>,
+}
+
+struct ParseResult {
+    ok: bool,
+    error: str,
+    steps: Vec<Step>,
+}
+
+struct ParsedString {
+    ok: bool,
+    value: str,
+}
+
+@inline(never)
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else { (c - 87u8).to_u64() }
+}
+
+@inline(never)
+priv fn is_hex_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+@inline(never)
+priv fn parse_json_string_range(data: [u8], start: u64, end: u64) -> ParsedString {
+    if end <= start || end - start < 2u64 || data[start] != 34u8 || data[end - 1u64] != 34u8 {
+        return ParsedString { ok: false, value: "" };
+    };
+    let close = end - 1u64;
+    let out = std.bytes.Bytes.new();
+    let i = start + 1u64;
+    while i < close {
+        let c = data[i];
+        if c == 34u8 {
+            return ParsedString { ok: false, value: "" };
+        } else if c == 92u8 {
+            i = i + 1u64;
+            if i >= close { return ParsedString { ok: false, value: "" } }
+            let esc = data[i];
+            if esc == 34u8 { sz_add_byte(mut out, 34u8) }
+            else if esc == 92u8 { sz_add_byte(mut out, 92u8) }
+            else if esc == 47u8 { sz_add_byte(mut out, 47u8) }
+            else if esc == 98u8 { sz_add_byte(mut out, 8u8) }
+            else if esc == 102u8 { sz_add_byte(mut out, 12u8) }
+            else if esc == 110u8 { sz_add_byte(mut out, 10u8) }
+            else if esc == 114u8 { sz_add_byte(mut out, 13u8) }
+            else if esc == 116u8 { sz_add_byte(mut out, 9u8) }
+            else if esc == 117u8 {
+                let hex_at = i + 1u64;
+                if hex_at + 4u64 > close { return ParsedString { ok: false, value: "" } }
+                let cp0 = (hex_digit(data[hex_at]) * 4096u64) +
+                    (hex_digit(data[hex_at + 1u64]) * 256u64) +
+                    (hex_digit(data[hex_at + 2u64]) * 16u64) +
+                    hex_digit(data[hex_at + 3u64]);
+                for k in 0..4u64 {
+                    if !is_hex_byte(data[hex_at + k]) { return ParsedString { ok: false, value: "" } };
+                };
+                i = i + 4u64;
+                let mut_cp = cp0;
+                if cp0 >= 55296u64 && cp0 <= 56319u64 && i + 6u64 < close &&
+                    data[i + 1u64] == 92u8 && data[i + 2u64] == 117u8 {
+                    let lo_at = i + 3u64;
+                    let valid_lo = is_hex_byte(data[lo_at]) && is_hex_byte(data[lo_at + 1u64]) &&
+                        is_hex_byte(data[lo_at + 2u64]) && is_hex_byte(data[lo_at + 3u64]);
+                    if valid_lo {
+                        let lo = (hex_digit(data[lo_at]) * 4096u64) +
+                            (hex_digit(data[lo_at + 1u64]) * 256u64) +
+                            (hex_digit(data[lo_at + 2u64]) * 16u64) +
+                            hex_digit(data[lo_at + 3u64]);
+                        if lo >= 56320u64 && lo <= 57343u64 {
+                            i = i + 6u64;
+                            mut_cp = 65536u64 + (cp0 - 55296u64) * 1024u64 + (lo - 56320u64);
+                        } else {
+                            mut_cp = 65533u64;
+                        };
+                    } else {
+                        mut_cp = 65533u64;
+                    };
+                } else if cp0 >= 55296u64 && cp0 <= 57343u64 {
+                    mut_cp = 65533u64;
+                };
+                push_codepoint(mut out, mut_cp);
+            } else {
+                return ParsedString { ok: false, value: "" };
+            };
+        } else {
+            if c < 32u8 { return ParsedString { ok: false, value: "" } };
+            sz_add_byte(mut out, c);
+        };
+        i = i + 1u64;
+    };
+    if i != close { return ParsedString { ok: false, value: "" } }
+    ParsedString { ok: true, value: out.into_str_lossy() }
+}
+
+@inline(never)
+priv fn valid_coord_range(data: [u8], start: u64, end: u64) -> bool {
+    let n = if end > start { end - start } else { 0u64 };
+    if n == 0u64 { return false }
+    if n == 1u64 && (data[start] == 48u8 || data[start] == 49u8) { return true }
+    if n == 2u64 && data[start] == 49u8 && data[start + 1u64] == 48u8 { return true }
+    if data[start] == 48u8 {
+        // 0.<digits> or 1.0+ handled below by direct prefix checks.
+        if n == 3u64 && data[start + 1u64] == 46u8 && is_digit_byte(data[start + 2u64]) {
+            return true
+        };
+    };
+    // 0?.<digits+>
+    let dot = if data[start] == 46u8 { start }
+        else if data[start] == 48u8 && start + 1u64 < end && data[start + 1u64] == 46u8 { start + 1u64 }
+        else { end };
+    if dot < end && dot + 1u64 < end {
+        let ok = true;
+        let i = dot + 1u64;
+        while i < end {
+            if !is_digit_byte(data[i]) { return false }
+            i = i + 1u64;
+        };
+        if ok { return true };
+    };
+    // 1.0+
+    if data[start] == 49u8 && start + 2u64 < end && data[start + 1u64] == 46u8 {
+        let i = start + 2u64;
+        while i < end {
+            if data[i] != 48u8 { return false }
+            i = i + 1u64;
+        };
+        return true;
+    };
+    false
+}
+
+@inline(never)
+priv fn valid_decimal_range(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let i = start;
+    if data[i] == 45u8 { i = i + 1u64 };
+    if i >= end { return false }
+    if data[i] == 46u8 {
+        i = i + 1u64;
+        if i >= end { return false }
+        while i < end {
+            if !is_digit_byte(data[i]) { return false }
+            i = i + 1u64;
+        };
+        return true;
+    };
+    let digits = 0u64;
+    while i < end && is_digit_byte(data[i]) {
+        digits = digits + 1u64;
+        i = i + 1u64;
+    };
+    if digits < 1u64 || digits > 3u64 { return false }
+    if i < end && data[i] == 46u8 {
+        i = i + 1u64;
+        if i >= end { return false }
+        while i < end {
+            if !is_digit_byte(data[i]) { return false }
+            i = i + 1u64;
+        };
+    };
+    i == end
+}
+
+@inline(never)
+priv fn valid_angle_range(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let i = start;
+    let digits = 0u64;
+    while i < end && is_digit_byte(data[i]) {
+        digits = digits + 1u64;
+        i = i + 1u64;
+    };
+    if digits < 1u64 || digits > 3u64 { return false }
+    if i < end && data[i] == 46u8 {
+        i = i + 1u64;
+        if i >= end { return false }
+        while i < end {
+            if !is_digit_byte(data[i]) { return false }
+            i = i + 1u64;
+        };
+    };
+    i == end
+}
+
+@inline(never)
+priv fn valid_wait_range(data: [u8], start: u64, end: u64) -> bool {
+    let n = if end > start { end - start } else { 0u64 };
+    if n < 1u64 || n > 4u64 { return false }
+    for i in start..end {
+        if !is_digit_byte(data[i]) { return false };
+    };
+    parse_u64_range(data, start, end) <= 5000u64
+}
+
+@inline(never)
+priv fn valid_key_range(data: [u8], start: u64, end: u64) -> bool {
+    let n = if end > start { end - start } else { 0u64 };
+    if n < 1u64 || n > MAX_KEY_NAME { return false }
+    for i in start..end {
+        if !is_alnum_byte(data[i]) { return false };
+    };
+    true
+}
+
+@inline(never)
+priv fn line_error(line: u64, message: str) -> ParseResult {
+    let s = "";
+    std.text.push_u64(mut s, line);
+    ParseResult { ok: false, error: "Line ${s} · ${message}", steps: Vec.new<Step>() }
+}
+
+@inline(never)
+priv fn simple_error(message: str) -> ParseResult {
+    ParseResult { ok: false, error: message.clone(), steps: Vec.new<Step>() }
+}
+
+@inline(never)
+priv fn parse_step_tokens(data: [u8], start: u64, end: u64, expected: u64) -> (bool, Vec<f64>) {
+    let nums = Vec.new<f64>();
+    let count = 0u64;
+    let i = start;
+    while i < end {
+        while i < end && is_space_byte(data[i]) { i = i + 1u64 };
+        if i >= end { break }
+        let j = i;
+        while j < end && !is_space_byte(data[j]) { j = j + 1u64 };
+        if !valid_coord_range(data, i, j) {
+            return (false, Vec.new<f64>());
+        };
+        nums.push(parse_decimal_range(data, i, j));
+        count = count + 1u64;
+        i = j;
+    };
+    (count == expected, nums)
+}
+
+@inline(never)
+priv fn parse_step_line(data: [u8], start: u64, end: u64, line: u64) -> ParseResult {
+    let text = slice_str(data, start, end);
+    let cmd_end = start;
+    let mut_cmd_end = cmd_end;
+    while mut_cmd_end < end && !is_space_byte(data[mut_cmd_end]) { mut_cmd_end = mut_cmd_end + 1u64 };
+    let cmd_byte_end = mut_cmd_end;
+    let input_start = cmd_byte_end;
+    let mut_input = input_start;
+    while mut_input < end && is_space_byte(data[mut_input]) { mut_input = mut_input + 1u64 };
+    let in_start = mut_input;
+    let command = slice_str(data, start, cmd_byte_end);
+    let input = slice_str(data, in_start, end);
+    let value = "";
+    let numbers = Vec.new<f64>();
+    let has_input = end > in_start;
+    let starts_quote = has_input && data[in_start] == 34u8;
+
+    if command == "type" || command == "expect" || command == "expect-absent" ||
+        ((command == "tap" || command == "longpress") && starts_quote) {
+        let parsed = parse_json_string_range(data, in_start, end);
+        if !parsed.ok {
+            return line_error(line, "Use double quotes around the text.");
+        };
+        let text_value = parsed.value;
+        if text_value.is_empty() || (command != "type" && trim_text(text_value).is_empty()) {
+            return line_error(line, "Enter text in double quotes.");
+        };
+        return ParseResult {
+            ok: true,
+            error: "",
+            steps: {
+                let steps = Vec.new<Step>();
+                steps.push(Step { line, text, command, value: text_value, numbers });
+                steps
+            },
+        };
+    } else if command == "swipe" || command == "tap" || command == "longpress" {
+        let expected = if command == "swipe" { 4u64 } else { 2u64 };
+        let (valid, parsed_numbers) = parse_step_tokens(data, in_start, end, expected);
+        if !valid {
+            return line_error(line, "Use ${expected} coordinates from 0 to 1.");
+        };
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value, numbers: parsed_numbers });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "wait" {
+        if !valid_wait_range(data, in_start, end) {
+            return line_error(line, "Wait accepts 0 to 5,000 milliseconds.");
+        };
+        let nums = Vec.new<f64>();
+        nums.push(parse_u64_range(data, in_start, end).to_f64());
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value, numbers: nums });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "rotate" {
+        let rotate_value = value;
+        if has_input {
+            let lower = ascii_lower_text(input);
+            if lower != "portrait" && lower != "landscape" {
+                return line_error(line, "Use “rotate”, “rotate portrait” or “rotate landscape”.");
+            };
+            rotate_value = lower;
+        };
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value: rotate_value, numbers });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "fold" {
+        let fold_value = value;
+        let fold_numbers = numbers;
+        if has_input {
+            let lower = ascii_lower_text(input);
+            if lower == "open" || lower == "closed" {
+                fold_value = lower;
+            } else if valid_angle_range(data, in_start, end) {
+                let angle = parse_decimal_range(data, in_start, end);
+                if angle > 180.0 || angle < 0.0 {
+                    return line_error(line, "Use “fold”, “fold open”, “fold closed” or an angle from 0 to 180.");
+                };
+                fold_value = "angle";
+                fold_numbers.push(angle);
+            } else {
+                return line_error(line, "Use “fold”, “fold open”, “fold closed” or an angle from 0 to 180.");
+            };
+        };
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value: fold_value, numbers: fold_numbers });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "appearance" {
+        let mode = ascii_lower_text(input);
+        if mode != "light" && mode != "dark" && mode != "system" {
+            return line_error(line, "Use “appearance light”, “appearance dark” or “appearance system”.");
+        };
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value: mode, numbers });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "location" {
+        let comma = end;
+        let commas = 0u64;
+        for i in in_start..end {
+            if data[i] == 44u8 {
+                commas = commas + 1u64;
+                comma = i;
+            };
+        };
+        if commas != 1u64 {
+            return line_error(line, "Use “location <lat>,<lon>”.");
+        };
+        let (lat_s, lat_e) = trim_bounds_range(data, in_start, comma);
+        let (lon_s, lon_e) = trim_bounds_range(data, comma + 1u64, end);
+        if !valid_decimal_range(data, lat_s, lat_e) || !valid_decimal_range(data, lon_s, lon_e) {
+            return line_error(line, "Use numeric latitude and longitude.");
+        };
+        let lat = parse_decimal_range(data, lat_s, lat_e);
+        let lon = parse_decimal_range(data, lon_s, lon_e);
+        if !std.f64.is_finite(lat) || !std.f64.is_finite(lon) || lat < -90.0 || lat > 90.0 ||
+            lon < -180.0 || lon > 180.0 {
+            return line_error(line, "Latitude must be -90 to 90 and longitude -180 to 180.");
+        };
+        let nums = Vec.new<f64>();
+        nums.push(lat);
+        nums.push(lon);
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value, numbers: nums });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "key" {
+        if !valid_key_range(data, in_start, end) {
+            return line_error(line, "Use a single key name such as Back, Enter, Escape or VolumeUp.");
+        };
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value: input, numbers });
+        return ParseResult { ok: true, error: "", steps };
+    } else if command == "shake" || command == "restart" || command == "back" {
+        if has_input {
+            let message = "Use “${command}” on its own.";
+            return line_error(line, message);
+        };
+        let steps = Vec.new<Step>();
+        steps.push(Step { line, text, command, value, numbers });
+        return ParseResult { ok: true, error: "", steps };
+    };
+    line_error(line, "Unknown command. See the step reference.")
+}
+
+@inline(never)
+priv fn parse_steps_impl(source: [u8]) -> ParseResult {
+    if utf16_len_range(source, 0u64, source.len()) > MAX_SCRIPT {
+        return simple_error("Use at most 16,384 characters.");
+    };
+    let steps = Vec.new<Step>();
+    let n = source.len();
+    let line_no = 1u64;
+    let i = 0u64;
+    while i < n {
+        let line_start = i;
+        let j = i;
+        while j < n && source[j] != 10u8 { j = j + 1u64 };
+        let raw_end = if j > line_start && source[j - 1u64] == 13u8 { j - 1u64 } else { j };
+        let (ts, te) = trim_bounds_range(source, line_start, raw_end);
+        if te > ts {
+            let is_comment = source[ts] == 35u8;
+            if !is_comment {
+                if steps.len() >= MAX_STEPS {
+                    return line_error(line_no, "Use at most 80 steps.");
+                };
+                let parsed = parse_step_line(source, ts, te, line_no);
+                if !parsed.ok { return parsed };
+                for k in 0..parsed.steps.len() {
+                    steps.push(parsed.steps[k].clone());
+                };
+            };
+        };
+        if j >= n { break };
+        i = j + 1u64;
+        line_no = line_no + 1u64;
+    };
+    if steps.len() == 0u64 {
+        return simple_error("Add a step or choose an example.");
+    };
+    ParseResult { ok: true, error: "", steps }
+}
+
+@inline(never)
+priv fn push_steps_json(mut out: std.bytes.Bytes, steps: Vec<Step>) {
+    sz_add_byte(mut out, 91u8);
+    for i in 0..steps.len() {
+        if i > 0u64 { sz_add_byte(mut out, 44u8) };
+        let step = steps[i];
+        sz_add_str(mut out, "{\"line\":");
+        push_u64(mut out, step.line);
+        sz_add_str(mut out, ",\"text\":");
+        push_json_string(mut out, step.text);
+        sz_add_str(mut out, ",\"command\":");
+        push_json_string(mut out, step.command);
+        sz_add_str(mut out, ",\"value\":");
+        push_json_string(mut out, step.value);
+        sz_add_str(mut out, ",\"numbers\":[");
+        for k in 0..step.numbers.len() {
+            if k > 0u64 { sz_add_byte(mut out, 44u8) };
+            push_f64_json(mut out, step.numbers[k]);
+        };
+        sz_add_str(mut out, "]}");
+    };
+    sz_add_byte(mut out, 93u8);
+}
+
+@export("parse_steps")
+pub fn parse_steps(source: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_steps_impl(source);
+    if !parsed.ok { return write_str("", mut out) }
+    let buf = std.bytes.Bytes.new();
+    push_steps_json(mut buf, parsed.steps);
+    write_builder(buf, mut out)
+}
+
+@export("parse_steps_error")
+pub fn parse_steps_error(source: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_steps_impl(source);
+    write_str(parsed.error, mut out)
+}
+
+@export("parse_steps_json")
+pub fn parse_steps_json(source: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_steps_impl(source);
+    let buf = std.bytes.Bytes.new();
+    if parsed.ok {
+        sz_add_str(mut buf, "{\"ok\":true,\"steps\":");
+        push_steps_json(mut buf, parsed.steps);
+        sz_add_byte(mut buf, 125u8);
+    } else {
+        sz_add_str(mut buf, "{\"ok\":false,\"error\":");
+        push_json_string(mut buf, parsed.error);
+        sz_add_byte(mut buf, 125u8);
+    };
+    write_builder(buf, mut out)
+}
+
+@export("steps_valid")
+pub fn steps_valid(source: [u8]) -> bool {
+    parse_steps_impl(source).ok
+}
+
+// ---------------------------------------------------------------------------
+// Step guide display and control inspection helpers
+
+@inline(never)
+priv fn push_at_coord(mut out: std.bytes.Bytes, value: f64) {
+    if value != value {
+        sz_add_str(mut out, "NaN");
+        return;
+    };
+    let clamped = if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value };
+    let mut_units = std.f64.floor(clamped * 100000.0 + 0.5).to_u64();
+    if mut_units > 100000u64 { mut_units = 100000u64 };
+    if mut_units == 0u64 {
+        sz_add_str(mut out, "0");
+        return;
+    };
+    if mut_units >= 100000u64 {
+        sz_add_str(mut out, "1");
+        return;
+    };
+    let frac = mut_units;
+    let digits = [48u8, 48u8, 48u8, 48u8, 48u8];
+    let buf: [u8; 5] = digits;
+    let idx = 4i64;
+    let mut_idx = idx;
+    let mut_f = frac;
+    for _ in 0..5u64 {
+        buf[mut_idx.to_u64()] = (48u64 + (mut_f % 10u64)).to_u8();
+        mut_f = mut_f / 10u64;
+        mut_idx = mut_idx - 1i64;
+    };
+    let mut_end = 5u64;
+    while mut_end > 0u64 && buf[mut_end - 1u64] == 48u8 { mut_end = mut_end - 1u64 };
+    sz_add_str(mut out, "0.");
+    for k in 0..mut_end { sz_add_byte(mut out, buf[k]) };
+}
+
+@inline(never)
+priv fn push_tap_point(mut out: std.bytes.Bytes, x: f64, y: f64, width: f64, height: f64,
+                  px: f64, py: f64) {
+    sz_add_str(mut out, "tap ");
+    let atx = (x + width / 2.0) / px;
+    let aty = (y + height / 2.0) / py;
+    push_at_coord(mut out, atx);
+    sz_add_byte(mut out, 32u8);
+    push_at_coord(mut out, aty);
+}
+
+@export("step_for_label")
+pub fn step_for_label(label: [u8], matches: u64, mut out: [u8]) -> u32 {
+    let text = data_str(label);
+    if trim_text(text).is_empty() || matches != 1u64 { return write_str("", mut out) }
+    let buf = std.bytes.Bytes.new();
+    sz_add_str(mut buf, "tap ");
+    push_json_string(mut buf, text);
+    write_builder(buf, mut out)
+}
+
+@export("tap_point")
+pub fn tap_point(x: f64, y: f64, width: f64, height: f64, px: f64, py: f64,
+                 mut out: [u8]) -> u32 {
+    let buf = std.bytes.Bytes.new();
+    push_tap_point(mut buf, x, y, width, height, px, py);
+    write_builder(buf, mut out)
+}
+
+@export("step_for")
+pub fn step_for(label: [u8], matches: u64, x: f64, y: f64, width: f64, height: f64,
+                px: f64, py: f64, mut out: [u8]) -> u32 {
+    let text = data_str(label);
+    let buf = std.bytes.Bytes.new();
+    if !trim_text(text).is_empty() && matches == 1u64 {
+        sz_add_str(mut buf, "tap ");
+        push_json_string(mut buf, text);
+    } else {
+        push_tap_point(mut buf, x, y, width, height, px, py);
+    };
+    write_builder(buf, mut out)
+}
+
+@export("step_display")
+pub fn step_display(command: [u8], text: [u8], mut out: [u8]) -> u32 {
+    if eq_str(command, "type") {
+        write_str("type ••••", mut out)
+    } else {
+        write_bytes(text, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer, line selection and syntax-highlight helpers
+
+struct LineBounds {
+    start_byte: u64,
+    start_unit: u64,
+    end_byte: u64,
+    end_unit: u64,
+    line: str,
+}
+
+@inline(never)
+priv fn line_bounds_impl(text: [u8], pos: u64) -> LineBounds {
+    let start_byte = 0u64;
+    let start_unit = 0u64;
+    let end_byte = text.len();
+    let end_unit = 0u64;
+    let found_end = false;
+    let byte_at = 0u64;
+    let unit_at = 0u64;
+    let mut_sb = start_byte;
+    let mut_su = start_unit;
+    let mut_eb = end_byte;
+    let mut_eu = end_unit;
+    let mut_found = found_end;
+    while byte_at < text.len() {
+        let lead = text[byte_at];
+        let step = utf8_char_len(lead);
+        let adv = if byte_at + step > text.len() { text.len() - byte_at } else { step };
+        let units = utf16_units_for_lead(lead);
+        if lead == 10u8 {
+            if unit_at < pos {
+                mut_sb = byte_at + 1u64;
+                mut_su = unit_at + 1u64;
+            } else if !mut_found {
+                mut_eb = byte_at;
+                mut_eu = unit_at;
+                mut_found = true;
+            };
+        };
+        byte_at = byte_at + adv;
+        unit_at = unit_at + units;
+    };
+    if !mut_found {
+        mut_eb = text.len();
+        mut_eu = unit_at;
+    };
+    LineBounds {
+        start_byte: mut_sb,
+        start_unit: mut_su,
+        end_byte: mut_eb,
+        end_unit: mut_eu,
+        line: slice_str(text, mut_sb, mut_eb),
+    }
+}
+
+@export("line_bounds_json")
+pub fn line_bounds_json(text: [u8], pos: u64, mut out: [u8]) -> u32 {
+    let bounds = line_bounds_impl(text, pos);
+    let buf = std.bytes.Bytes.new();
+    sz_add_str(mut buf, "{\"pos\":");
+    push_u64(mut buf, pos);
+    sz_add_str(mut buf, ",\"start\":");
+    push_u64(mut buf, bounds.start_unit);
+    sz_add_str(mut buf, ",\"end\":");
+    push_u64(mut buf, bounds.end_unit);
+    sz_add_str(mut buf, ",\"line\":");
+    push_json_string(mut buf, bounds.line);
+    sz_add_byte(mut buf, 125u8);
+    write_builder(buf, mut out)
+}
+
+@export("line_start")
+pub fn line_start(text: [u8], pos: u64) -> u64 {
+    line_bounds_impl(text, pos).start_unit
+}
+
+@export("line_end")
+pub fn line_end(text: [u8], pos: u64) -> u64 {
+    line_bounds_impl(text, pos).end_unit
+}
+
+@export("current_line")
+pub fn current_line(text: [u8], pos: u64, mut out: [u8]) -> u32 {
+    write_str(line_bounds_impl(text, pos).line, mut out)
+}
+
+@inline(never)
+priv fn snippet_split(text: [u8], pos: u64, snippet: [u8]) -> (std.bytes.Bytes, u64) {
+    let bounds = line_bounds_impl(text, pos);
+    let buf = std.bytes.Bytes.new();
+    sz_add_bytes(mut buf, text[0..bounds.start_byte]);
+    sz_add_bytes(mut buf, snippet);
+    if bounds.end_byte < text.len() {
+        sz_add_bytes(mut buf, text[bounds.end_byte..text.len()]);
+    };
+    let quote_at = sz_find(snippet, b"\"\"") ?? snippet.len();
+    let caret_in_snippet = if quote_at < snippet.len() {
+        utf16_len_range(snippet, 0u64, quote_at + 1u64)
+    } else {
+        utf16_len_range(snippet, 0u64, snippet.len())
+    };
+    (buf, bounds.start_unit + caret_in_snippet)
+}
+
+@export("apply_snippet")
+pub fn apply_snippet(text: [u8], pos: u64, snippet: [u8], mut out: [u8]) -> u32 {
+    let (buf, caret) = snippet_split(text, pos, snippet);
+    let _ = caret;
+    write_builder(buf, mut out)
+}
+
+@export("snippet_caret")
+pub fn snippet_caret(text: [u8], pos: u64, snippet: [u8]) -> u64 {
+    let (buf, caret) = snippet_split(text, pos, snippet);
+    let _ = buf;
+    caret
+}
+
+@export("apply_snippet_json")
+pub fn apply_snippet_json(text: [u8], pos: u64, snippet: [u8], mut out: [u8]) -> u32 {
+    let (buf, caret) = snippet_split(text, pos, snippet);
+    let result = std.bytes.Bytes.new();
+    sz_add_str(mut result, "{\"value\":");
+    push_json_string(mut result, buf.into_str_lossy());
+    sz_add_str(mut result, ",\"caret\":");
+    push_u64(mut result, caret);
+    sz_add_byte(mut result, 125u8);
+    write_builder(result, mut out)
+}
+
+@export("apply_hint")
+pub fn apply_hint(text: [u8], pos: u64, snippet: [u8], mut out: [u8]) -> u32 {
+    apply_snippet_json(text, pos, snippet, mut out)
+}
+
+@inline(never)
+priv fn push_highlight_line(mut out: std.bytes.Bytes, line: [u8], start: u64, end: u64) {
+    let start_end = start;
+    let mut_se = start_end;
+    while mut_se < end && is_space_byte(line[mut_se]) { mut_se = mut_se + 1u64 };
+    while mut_se < end && !is_space_byte(line[mut_se]) { mut_se = mut_se + 1u64 };
+    let split = mut_se;
+    let first = start;
+    let mut_first = first;
+    while mut_first < split && is_space_byte(line[mut_first]) { mut_first = mut_first + 1u64 };
+    let is_comment = mut_first < split && line[mut_first] == 35u8;
+    if is_comment {
+        sz_add_str(mut out, "{\"comment\":true}");
+        return;
+    };
+    let (arg_s, arg_e) = trim_bounds_range(line, split, end);
+    let mut_class = "number";
+    if arg_e > arg_s && line[arg_s] == 34u8 {
+        mut_class = "quoted";
+    } else if arg_e > arg_s {
+        let arg = slice_str(line, arg_s, arg_e);
+        if arg == "portrait" || arg == "landscape" || arg == "open" || arg == "closed" ||
+            arg == "light" || arg == "dark" || arg == "system" {
+            mut_class = "keyword";
+        } else if is_alpha_byte(line[arg_s]) {
+            let ok = true;
+            let mut_ok = ok;
+            for k in arg_s + 1u64..arg_e {
+                if !is_alnum_byte(line[k]) { mut_ok = false };
+            };
+            if mut_ok { mut_class = "keyword" };
+        };
+    };
+    sz_add_str(mut out, "{\"comment\":false,\"start\":");
+    push_json_string(mut out, slice_str(line, start, split));
+    sz_add_str(mut out, ",\"end\":");
+    push_json_string(mut out, slice_str(line, split, end));
+    sz_add_str(mut out, ",\"class\":");
+    push_json_string(mut out, mut_class);
+    sz_add_byte(mut out, 125u8);
+}
+
+@export("highlight_line_json")
+pub fn highlight_line_json(line: [u8], mut out: [u8]) -> u32 {
+    let buf = std.bytes.Bytes.new();
+    push_highlight_line(mut buf, line, 0u64, line.len());
+    write_builder(buf, mut out)
+}
+
+@export("highlight_script_json")
+pub fn highlight_script_json(text: [u8], mut out: [u8]) -> u32 {
+    let buf = std.bytes.Bytes.new();
+    sz_add_byte(mut buf, 91u8);
+    let n = text.len();
+    let start = 0u64;
+    let mut_index = start;
+    let mut_i = 0u64;
+    while mut_i <= n {
+        if mut_i == n || text[mut_i] == 10u8 {
+            if mut_index > 0u64 { sz_add_byte(mut buf, 44u8) };
+            push_highlight_line(mut buf, text, mut_index, mut_i);
+            mut_index = mut_i + 1u64;
+            mut_i = mut_i + 1u64;
+            if mut_i > n { break };
+        } else {
+            mut_i = mut_i + 1u64;
+        };
+    };
+    sz_add_byte(mut buf, 93u8);
+    write_builder(buf, mut out)
+}
+
+@export("line_numbers")
+pub fn line_numbers(text: [u8], mut out: [u8]) -> u32 {
+    let count = 1u64;
+    let mut_count = count;
+    for i in 0..text.len() {
+        if text[i] == 10u8 { mut_count = mut_count + 1u64 };
+    };
+    let buf = std.bytes.Bytes.new();
+    for k in 1u64..mut_count + 1u64 {
+        if k > 1u64 { sz_add_byte(mut buf, 10u8) };
+        push_u64(mut buf, k);
+    };
+    write_builder(buf, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Autocomplete hints and snippet insertion
+
+@export("hint_matches")
+pub fn hint_matches(line: [u8], offset_utf16: u64, mut out: [u8]) -> u32 {
+    let prefix_end = utf16_prefix_end(line, offset_utf16);
+    let typed = slice_str(line, 0u64, prefix_end);
+    let trimmed = trim_start_text(typed);
+    let buf = std.bytes.Bytes.new();
+    let typed_bytes = std.bytes.of_str(trimmed);
+    let blocked = trimmed.is_empty() || (typed_bytes.len() > 0u64 && typed_bytes[0] == 35u8);
+    if blocked {
+        sz_add_str(mut buf, "[]");
+        return write_builder(buf, mut out);
+    };
+    for i in 0..typed_bytes.len() {
+        if is_space_byte(typed_bytes[i]) {
+            sz_add_str(mut buf, "[]");
+            return write_builder(buf, mut out);
+        };
+    };
+    let prefix = ascii_lower_text(trimmed);
+    let known = known_command_text(prefix);
+    let (lt_s, lt_e) = trim_bounds(line);
+    let line_trimmed = std.bytes.of_str(slice_str(line, lt_s, lt_e));
+    let mut_matched = 0u64;
+    sz_add_byte(mut buf, 91u8);
+    let n_names = STEP_NAMES.len();
+    let ns = 0u64;
+    let ni = 0u64;
+    while ni <= n_names {
+        if ni == n_names || STEP_NAMES.byte(ni) == 124u8 {
+            if mut_matched < 5u64 && ni - ns >= prefix.len() &&
+               range_eq_bytes(STEP_NAMES, ns, ns + prefix.len(), prefix) {
+                let same = range_eq_bytes(STEP_NAMES, ns, ni, prefix);
+                let line_same = eq_str(line_trimmed.view_of(), prefix);
+                let skip = known && same && !line_same;
+                if !skip {
+                    if mut_matched > 0u64 { sz_add_byte(mut buf, 44u8) };
+                    sz_add_byte(mut buf, 34u8);
+                    for k in ns..ni { sz_add_byte(mut buf, STEP_NAMES.byte(k)) };
+                    sz_add_byte(mut buf, 34u8);
+                    mut_matched = mut_matched + 1u64;
+                };
+            };
+            ns = ni + 1u64;
+        };
+        ni = ni + 1u64;
+    };
+    sz_add_byte(mut buf, 93u8);
+    write_builder(buf, mut out)
+}
+
+@export("script_length")
+pub fn script_length(text: [u8]) -> u64 {
+    utf16_len_range(text, 0u64, text.len())
+}
+
+@export("script_too_long")
+pub fn script_too_long(text: [u8]) -> bool {
+    script_length(text) > MAX_SCRIPT
+}
+
+@export("script_valid")
+pub fn script_valid(text: [u8]) -> bool {
+    if script_too_long(text) { return false }
+    for i in 0..text.len() {
+        if text[i] == 0u8 { return false };
+    };
+    true
+}
+
+@export("script_file_size_valid")
+pub fn script_file_size_valid(bytes: u64) -> bool {
+    bytes <= MAX_SCRIPT * 4u64
+}
+
+@inline(never)
+priv fn insert_step_impl(text: [u8], step: [u8]) -> (bool, str, u64) {
+    let base = trim_end_text(data_str(text));
+    let step_text = data_str(step);
+    let next = if base.is_empty() {
+        step_text
+    } else if step_text.is_empty() {
+        base
+    } else {
+        "${base}\n${step_text}"
+    };
+    let length = utf16_len_text(next);
+    if length > MAX_SCRIPT {
+        (false, "", 0u64)
+    } else {
+        (true, next, length)
+    }
+}
+
+@export("insert_step")
+pub fn insert_step(text: [u8], step: [u8], mut out: [u8]) -> u32 {
+    let (ok, next, length) = insert_step_impl(text, step);
+    let _ = length;
+    if !ok { return write_str("", mut out) }
+    write_str(next, mut out)
+}
+
+@export("insert_step_error")
+pub fn insert_step_error(text: [u8], step: [u8], mut out: [u8]) -> u32 {
+    let (ok, next, length) = insert_step_impl(text, step);
+    let _ = next;
+    let _ = length;
+    if ok { write_str("", mut out) } else { write_str("The test is full.", mut out) }
+}
+
+@export("insert_step_json")
+pub fn insert_step_json(text: [u8], step: [u8], mut out: [u8]) -> u32 {
+    let (ok, next, length) = insert_step_impl(text, step);
+    let buf = std.bytes.Bytes.new();
+    if ok {
+        sz_add_str(mut buf, "{\"ok\":true,\"value\":");
+        push_json_string(mut buf, next);
+        sz_add_str(mut buf, ",\"caret\":");
+        push_u64(mut buf, length);
+        sz_add_byte(mut buf, 125u8);
+    } else {
+        sz_add_str(mut buf, "{\"ok\":false,\"error\":\"The test is full.\"}");
+    };
+    write_builder(buf, mut out)
+}

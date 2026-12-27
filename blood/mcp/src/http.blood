@@ -25,14 +25,15 @@ fn parse_url(url: str) -> Result<ParsedUrl, str> {
     let port_text = if colon < authority.len() { authority[colon + 1u64..authority.len()].clone() } else { "80" };
     if host.is_empty() { return .Err("Invalid Web Sim control URL.") }
     let port = try { std.num.parse_u16(port_text)? } catch {
-        _ => return .Err("Invalid Web Sim control URL port.")
+        std.Malformed { .. } => return .Err("Invalid Web Sim control URL port."),
+        std.Overflow { .. } => return .Err("Invalid Web Sim control URL port."),
     };
     let path = if raw_path.is_empty() {
-        "/command".clone()
+        "/command"
     } else if raw_path.ends_with("/command") {
         raw_path
     } else if raw_path == "/" {
-        "/command".clone()
+        "/command"
     } else if raw_path.ends_with("/") {
         "${raw_path}command"
     } else {
@@ -46,7 +47,7 @@ fn ipv4_of(host: str) -> Option<std.sys.Ipv4Addr> {
     return try {
         .Some(std.sys.Ipv4Addr.parse(host)?)
     } catch {
-        _ => .None
+        std.Malformed { .. } => .None
     }
 }
 
@@ -58,7 +59,7 @@ fn socket_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
         _ => return .Err("Cannot resolve Web Sim control host: ${host}")
     };
     if resolved.is_empty() { return .Err("Cannot resolve Web Sim control host: ${host}") }
-    .Ok(resolved[0u64].clone())
+    .Ok(resolved[0u64])
 }
 
 fn exchange_fd(move fd: std.os.Fd, request: [u8]) -> Result<str, str> needs { std.sys.Net } {
@@ -71,7 +72,7 @@ fn exchange_fd(move fd: std.os.Fd, request: [u8]) -> Result<str, str> needs { st
             let n = try {
                 std.sys.Net.recv_upto(fd, mut out, 65536u64)?
             } catch {
-                _ => 0u64
+                std.sys.IoError { .. } => 0u64
             };
             if n == 0u64 {
                 reading = false;
@@ -82,10 +83,13 @@ fn exchange_fd(move fd: std.os.Fd, request: [u8]) -> Result<str, str> needs { st
                 }
             }
         }
-        let text = try { out.to_str()? } catch { _ => "" };
-        .Ok(text)
+        let decoded: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => Option.None };
+        match decoded {
+            .Some(text) => .Ok(text),
+            .None => .Err("Web Sim control response was not valid UTF-8."),
+        }
     } catch {
-        _ => .Err("Web Sim control connection failed.")
+        std.sys.IoError { .. } => .Err("Web Sim control connection failed.")
     };
     std.sys.Net.close_quiet(fd);
     outcome
@@ -153,7 +157,7 @@ fn decode_chunked(body: str) -> str {
             done = true;
         }
     };
-    try { out.to_str()? } catch { _ => "" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "invalid-utf8" }
 }
 fn body_of(response: str) -> Result<str, str> {
     let end = header_end(response);
@@ -164,7 +168,10 @@ fn body_of(response: str) -> Result<str, str> {
     let status_end = headers.find("\r\n") ?? headers.len();
     let status_line = headers[0..status_end].clone();
     let code_text = if status_line.split(" ").len() >= 2u64 { status_line.split(" ")[1u64].clone() } else { "0" };
-    let code = try { std.num.parse_u64(code_text)? } catch { _ => 0u64 };
+    let code = try { std.num.parse_u64(code_text)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    };
     if code < 200u64 || code >= 300u64 {
         if code == 403u64 { return .Err("Web Sim control authorization failed.") }
         return .Err("Web Sim request failed (${code}).")
@@ -173,7 +180,10 @@ fn body_of(response: str) -> Result<str, str> {
     if chunked { return .Ok(decode_chunked(body)) }
     let len_line = header_value(headers, "content-length");
     if !len_line.is_empty() {
-        let n = try { std.num.parse_u64(len_line)? } catch { _ => body.len() };
+        let n = try { std.num.parse_u64(len_line)? } catch {
+            std.Malformed { .. } => body.len(),
+            std.Overflow { .. } => body.len(),
+        };
         if n < body.len() { return .Ok(body[0..n].clone()) }
     };
     .Ok(body)
@@ -183,12 +193,12 @@ fn parse_control_response(raw: str) -> Result<std.json.Value, str> {
     let parsed = try {
         std.json.Value.parse(raw)?
     } catch {
-        _ => return .Err("Invalid Web Sim response")
+        std.json.Bad { .. } => return .Err("Invalid Web Sim response")
     };
     if parsed.get_view("error") is .Some(err) {
         let text = match err {
             .Str { value } => value.clone(),
-            _ => "Web Sim request failed.".clone(),
+            _ => "Web Sim request failed.",
         };
         return .Err(text)
     };
@@ -199,14 +209,22 @@ fn parse_control_response(raw: str) -> Result<std.json.Value, str> {
 }
 
 fn unix_socket_path(port: u16) -> str needs { std.sys.Process } {
-    let exe = try { std.sys.Process.self_path()? } catch { _ => "" };
-    let root = if exe.is_empty() {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "." };
+    let root = if exe == "." {
         "."
     } else {
-        let one = try { std.path.parent(exe)? } catch { _ => "" };
-        let two = if one.is_empty() { "" } else { try { std.path.parent(one)? } catch { _ => "" } };
-        let three = if two.is_empty() { "" } else { try { std.path.parent(two)? } catch { _ => "" } };
-        if three.is_empty() { "." } else { three }
+        let one = try { std.path.parent(exe)? } catch { std.NotFound { .. } => "." };
+        if one == "." {
+            "."
+        } else {
+            let two = try { std.path.parent(one)? } catch { std.NotFound { .. } => "." };
+            if two == "." {
+                "."
+            } else {
+                let three = try { std.path.parent(two)? } catch { std.NotFound { .. } => "." };
+                if three == "." { "." } else { three }
+            }
+        }
     };
     let file = "web-sim-${port}.sock";
     "${root}/.work/${file}"

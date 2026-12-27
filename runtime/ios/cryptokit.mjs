@@ -8,9 +8,13 @@ import { sha1 as nobleSha1, md5 as nobleMd5 } from '@noble/hashes/legacy.js'
 import { hmac as nobleHmac } from '@noble/hashes/hmac.js'
 import { hkdf as nobleHkdf, extract as nobleHkdfExtract, expand as nobleHkdfExpand } from '@noble/hashes/hkdf.js'
 import { invokeGuestBlock } from './services.mjs'
+import makeCryptoCore from '../wasm/crypto-core.mjs'
 
 const encoder = new TextEncoder()
 const MAX_CRYPTO_LEN = 16777216
+const cryptoCore = makeCryptoCore({})
+const NOBLE_HASHES = { sha1: nobleSha1, sha256: nobleSha256, sha384: nobleSha384, sha512: nobleSha512, md5: nobleMd5 }
+const HASH_OUTPUT = { sha1: 20, sha256: 32, sha384: 48, sha512: 64, md5: 16 }
 
 // ============================================================================
 // 1. Byte & Random Helpers (Browser + Node Worker Safe, Zero node:* Imports)
@@ -26,24 +30,58 @@ function toBytes(input) {
   throw new TypeError('Expected Uint8Array, ArrayBufferView, ArrayBuffer, or string')
 }
 
+function coreHash(alg, bytes) {
+  const outLen = HASH_OUTPUT[alg]
+  const ws = cryptoCore.bytes
+  const outOff = bytes.length
+  const total = outOff + outLen
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  ws.set(bytes, 0)
+  try {
+    const n = cryptoCore[alg](0, bytes.length, outOff)
+    if (n !== outLen) return null
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function hashBytes(alg, bytes) {
+  if (alg !== 'md5') {
+    const result = coreHash(alg, bytes)
+    if (result) return result
+  }
+  return NOBLE_HASHES[alg](bytes)
+}
+
 export function constantTimeEqual(a, b) {
-  return equalBytes(toBytes(a), toBytes(b))
+  const left = toBytes(a), right = toBytes(b)
+  const ws = cryptoCore.bytes
+  const total = left.length + right.length
+  if (!Number.isSafeInteger(total) || total > ws.length) return equalBytes(left, right)
+  ws.set(left, 0)
+  if (right.length) ws.set(right, left.length)
+  try {
+    return cryptoCore.ct_eq(0, left.length, left.length, right.length)
+  } finally {
+    ws.fill(0, 0, total)
+  }
 }
 
 export function sha256(data) {
-  return nobleSha256(toBytes(data))
+  return hashBytes('sha256', toBytes(data))
 }
 
 export function sha384(data) {
-  return nobleSha384(toBytes(data))
+  return hashBytes('sha384', toBytes(data))
 }
 
 export function sha512(data) {
-  return nobleSha512(toBytes(data))
+  return hashBytes('sha512', toBytes(data))
 }
 
 export function sha1(data) {
-  return nobleSha1(toBytes(data))
+  return hashBytes('sha1', toBytes(data))
 }
 
 export function md5(data) {
@@ -51,11 +89,11 @@ export function md5(data) {
 }
 
 const HASH_REGISTRY = {
-  sha256: { fn: nobleSha256, digestLen: 32, className: 'SHA256', digestClass: 'SHA256Digest' },
-  sha384: { fn: nobleSha384, digestLen: 48, className: 'SHA384', digestClass: 'SHA384Digest' },
-  sha512: { fn: nobleSha512, digestLen: 64, className: 'SHA512', digestClass: 'SHA512Digest' },
-  sha1: { fn: nobleSha1, digestLen: 20, className: 'InsecureSHA1', digestClass: 'SHA1Digest' },
-  md5: { fn: nobleMd5, digestLen: 16, className: 'InsecureMD5', digestClass: 'MD5Digest' },
+  sha256: { fn: sha256, nobleFn: nobleSha256, digestLen: 32, className: 'SHA256', digestClass: 'SHA256Digest', core: 'sha256' },
+  sha384: { fn: sha384, nobleFn: nobleSha384, digestLen: 48, className: 'SHA384', digestClass: 'SHA384Digest', core: 'sha384' },
+  sha512: { fn: sha512, nobleFn: nobleSha512, digestLen: 64, className: 'SHA512', digestClass: 'SHA512Digest', core: 'sha512' },
+  sha1: { fn: sha1, nobleFn: nobleSha1, digestLen: 20, className: 'InsecureSHA1', digestClass: 'SHA1Digest', core: 'sha1' },
+  md5: { fn: md5, nobleFn: nobleMd5, digestLen: 16, className: 'InsecureMD5', digestClass: 'MD5Digest', core: null },
 }
 
 function resolveHashSpec(alg = 'sha256') {
@@ -74,21 +112,46 @@ function resolveHashSpec(alg = 'sha256') {
 // 3. HMAC & HKDF (RFC 2104 & RFC 5869)
 // ============================================================================
 
+function coreHmac(alg, key, data) {
+  const outLen = HASH_OUTPUT[alg]
+  const ws = cryptoCore.bytes
+  const keyOff = 0, dataOff = key.length, outOff = dataOff + data.length
+  const total = outOff + outLen
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  ws.set(key, keyOff)
+  if (data.length) ws.set(data, dataOff)
+  try {
+    const n = cryptoCore[`hmac_${alg}`](keyOff, key.length, dataOff, data.length, outOff)
+    if (n !== outLen) return null
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function hmacWithSpec(spec, key, data) {
+  const keyBytes = toBytes(key), dataBytes = toBytes(data)
+  if (spec.core) {
+    const result = coreHmac(spec.core, keyBytes, dataBytes)
+    if (result) return result
+  }
+  return nobleHmac(spec.nobleFn, keyBytes, dataBytes)
+}
+
 export function hmacSha256(key, data) {
-  return nobleHmac(nobleSha256, toBytes(key), toBytes(data))
+  return hmacWithSpec(HASH_REGISTRY.sha256, key, data)
 }
 
 export function hmacSha384(key, data) {
-  return nobleHmac(nobleSha384, toBytes(key), toBytes(data))
+  return hmacWithSpec(HASH_REGISTRY.sha384, key, data)
 }
 
 export function hmacSha512(key, data) {
-  return nobleHmac(nobleSha512, toBytes(key), toBytes(data))
+  return hmacWithSpec(HASH_REGISTRY.sha512, key, data)
 }
 
 export function hmacAuthCode(hashAlg, key, data) {
-  const spec = resolveHashSpec(hashAlg)
-  return nobleHmac(spec.fn, toBytes(key), toBytes(data))
+  return hmacWithSpec(resolveHashSpec(hashAlg), key, data)
 }
 
 export function hmacVerify(hashAlg, code, data, key) {
@@ -96,16 +159,127 @@ export function hmacVerify(hashAlg, code, data, key) {
   return constantTimeEqual(code, expected)
 }
 
+function hashWithSpec(spec, data) {
+  const bytes = toBytes(data)
+  const result = spec.core ? coreHash(spec.core, bytes) : null
+  return result ?? spec.nobleFn(bytes)
+}
+
+function createHashState(spec, key) {
+  const chunks = []
+  let total = 0
+  let finished = false
+  const keyBytes = key ? Uint8Array.from(toBytes(key)) : null
+  return {
+    update(data) {
+      if (finished) throw new Error('digest() was already called')
+      const copy = Uint8Array.from(toBytes(data))
+      chunks.push(copy)
+      total += copy.length
+      return this
+    },
+    digest() {
+      if (finished) throw new Error('digest() was already called')
+      finished = true
+      const data = new Uint8Array(total)
+      let offset = 0
+      for (const chunk of chunks) {
+        data.set(chunk, offset)
+        offset += chunk.length
+        chunk.fill(0)
+      }
+      chunks.length = 0
+      try {
+        return keyBytes ? hmacWithSpec(spec, keyBytes, data) : hashWithSpec(spec, data)
+      } finally {
+        data.fill(0)
+        if (keyBytes) keyBytes.fill(0)
+      }
+    },
+    destroy() {
+      finished = true
+      for (const chunk of chunks) chunk.fill(0)
+      chunks.length = 0
+      if (keyBytes) keyBytes.fill(0)
+    },
+  }
+}
+
+function coreHkdfExtract(ikm, salt) {
+  const ws = cryptoCore.bytes
+  const saltOff = ikm.length, outOff = saltOff + salt.length
+  const total = outOff + 32
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  if (ikm.length) ws.set(ikm, 0)
+  if (salt.length) ws.set(salt, saltOff)
+  try {
+    const n = cryptoCore.hkdf_extract(0, ikm.length, saltOff, salt.length, outOff)
+    if (n !== 32) return null
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function coreHkdfExpand(prk, info, length) {
+  const ws = cryptoCore.bytes
+  const infoOff = prk.length, outOff = infoOff + info.length
+  const total = outOff + length
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  ws.set(prk, 0)
+  if (info.length) ws.set(info, infoOff)
+  try {
+    const n = cryptoCore.hkdf_expand(0, prk.length, infoOff, info.length, length, outOff)
+    if (n !== length) return null
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function coreHkdfDeriveKey(ikm, salt, info, length) {
+  const ws = cryptoCore.bytes
+  const saltOff = ikm.length, infoOff = saltOff + salt.length, outOff = infoOff + info.length
+  const total = outOff + length
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  if (ikm.length) ws.set(ikm, 0)
+  if (salt.length) ws.set(salt, saltOff)
+  if (info.length) ws.set(info, infoOff)
+  try {
+    const n = cryptoCore.hkdf_sha256(0, ikm.length, saltOff, salt.length, infoOff, info.length, length, outOff)
+    if (n !== length) return null
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function validHkdfLength(length, hashLen) {
+  return typeof length === 'number' && Number.isSafeInteger(length) &&
+    length >= 0 && length <= 255 * hashLen
+}
+
 export function hkdfExtract(ikm, salt, hashAlg = 'sha256') {
   const spec = resolveHashSpec(hashAlg)
+  const ikmBytes = toBytes(ikm)
   const saltBytes = salt != null && salt.length ? toBytes(salt) : undefined
-  return nobleHkdfExtract(spec.fn, toBytes(ikm), saltBytes)
+  if (spec.core === 'sha256') {
+    const result = coreHkdfExtract(ikmBytes, saltBytes ?? new Uint8Array(0))
+    if (result) return result
+  }
+  return nobleHkdfExtract(spec.nobleFn, ikmBytes, saltBytes)
 }
 
 export function hkdfExpand(prk, info, outputByteCount, hashAlg = 'sha256') {
   const spec = resolveHashSpec(hashAlg)
+  const prkBytes = toBytes(prk)
   const infoBytes = info != null && info.length ? toBytes(info) : undefined
-  return nobleHkdfExpand(spec.fn, toBytes(prk), infoBytes, outputByteCount)
+  if (spec.core === 'sha256' && validHkdfLength(outputByteCount, spec.digestLen) &&
+      prkBytes.length >= spec.digestLen) {
+    const result = coreHkdfExpand(prkBytes, infoBytes ?? new Uint8Array(0), outputByteCount)
+    if (result) return result
+  }
+  return nobleHkdfExpand(spec.nobleFn, prkBytes, infoBytes, outputByteCount)
 }
 
 export function hkdfDeriveKey(ikm, salt, info, outputByteCount, hashAlg = 'sha256') {
@@ -113,7 +287,12 @@ export function hkdfDeriveKey(ikm, salt, info, outputByteCount, hashAlg = 'sha25
   const ikmBytes = toBytes(ikm)
   const saltBytes = salt != null && salt.length ? toBytes(salt) : undefined
   const infoBytes = info != null && info.length ? toBytes(info) : undefined
-  return nobleHkdf(spec.fn, ikmBytes, saltBytes, infoBytes, outputByteCount)
+  if (spec.core === 'sha256' && validHkdfLength(outputByteCount, spec.digestLen)) {
+    const result = coreHkdfDeriveKey(ikmBytes, saltBytes ?? new Uint8Array(0),
+      infoBytes ?? new Uint8Array(0), outputByteCount)
+    if (result) return result
+  }
+  return nobleHkdf(spec.nobleFn, ikmBytes, saltBytes, infoBytes, outputByteCount)
 }
 
 // The host provider accepts ciphertext followed by a 16-byte tag. CryptoKit
@@ -130,6 +309,74 @@ function cipherKey(provider, key) {
   return bytes
 }
 
+function coreSeal(provider, bytes, iv, aad, plaintext) {
+  let name
+  if (provider === gcm) {
+    if (bytes.length !== 16 && bytes.length !== 32) return null
+    name = `aes${bytes.length === 16 ? 128 : 256}_gcm_encrypt`
+  } else {
+    if (bytes.length !== 32 || iv.length !== 12) return null
+    name = 'chacha20_poly1305_encrypt'
+  }
+  if (iv.length === 0) return null
+  const ws = cryptoCore.bytes
+  const keyOff = 0, nonceOff = bytes.length, aadOff = nonceOff + iv.length
+  const ptOff = aadOff + aad.length, outOff = ptOff + plaintext.length
+  const total = outOff + plaintext.length + 16
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  ws.set(bytes, keyOff)
+  ws.set(iv, nonceOff)
+  if (aad.length) ws.set(aad, aadOff)
+  if (plaintext.length) ws.set(plaintext, ptOff)
+  try {
+    const n = cryptoCore[name](keyOff, bytes.length, nonceOff, iv.length, aadOff, aad.length,
+      ptOff, plaintext.length, outOff)
+    if (n !== plaintext.length + 16) return null
+    return {
+      ciphertext: ws.slice(outOff, outOff + plaintext.length),
+      tag: ws.slice(outOff + plaintext.length, outOff + n),
+    }
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function coreOpen(provider, bytes, iv, aad, ciphertext, tag) {
+  let name
+  if (provider === gcm) {
+    if (bytes.length !== 16 && bytes.length !== 32) return null
+    name = `aes${bytes.length === 16 ? 128 : 256}_gcm_decrypt`
+  } else {
+    if (bytes.length !== 32 || iv.length !== 12) return null
+    name = 'chacha20_poly1305_decrypt'
+  }
+  if (iv.length === 0 || tag.length !== 16) return null
+  const ws = cryptoCore.bytes
+  const keyOff = 0, nonceOff = bytes.length, aadOff = nonceOff + iv.length
+  const ctOff = aadOff + aad.length, tagOff = ctOff + ciphertext.length
+  const outOff = tagOff + tag.length, total = outOff + ciphertext.length
+  if (!Number.isSafeInteger(total) || total > ws.length) return null
+  ws.set(bytes, keyOff)
+  ws.set(iv, nonceOff)
+  if (aad.length) ws.set(aad, aadOff)
+  if (ciphertext.length) ws.set(ciphertext, ctOff)
+  ws.set(tag, tagOff)
+  try {
+    const n = cryptoCore[name](keyOff, bytes.length, nonceOff, iv.length, aadOff, aad.length,
+      ctOff, ciphertext.length, tagOff, tag.length, outOff)
+    if (n < 0) return false
+    if (n !== ciphertext.length) return null
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
+
+function authenticationFailure(provider, cause) {
+  const name = provider === gcm ? 'AES-GCM' : 'ChaChaPoly'
+  return new Error(`CryptoKitError.authenticationFailure: ${name} authentication tag mismatch`, { cause })
+}
+
 function seal(provider, plaintext, key, nonce, authenticating) {
   const bytes = cipherKey(provider, key)
   // Buffer.slice() can alias caller storage. Always own the returned nonce.
@@ -137,7 +384,11 @@ function seal(provider, plaintext, key, nonce, authenticating) {
   if (provider === chacha20poly1305 && iv.length !== 12) {
     throw new Error(`Invalid ChaChaPoly nonce length: ${iv.length} bytes (expected 12)`)
   }
-  const output = provider(bytes, iv, toBytes(authenticating)).encrypt(toBytes(plaintext))
+  const aad = toBytes(authenticating)
+  const pt = toBytes(plaintext)
+  const sealed = coreSeal(provider, bytes, iv, aad, pt)
+  const output = sealed ? concatBytes(sealed.ciphertext, sealed.tag)
+    : provider(bytes, iv, aad).encrypt(pt)
   const end = output.length - provider.tagLength
   return {
     nonce: iv, ciphertext: output.slice(0, end), tag: output.slice(end),
@@ -170,12 +421,20 @@ function open(provider, box, key, authenticating) {
     iv = raw.subarray(0, 12)
     sealed = raw.subarray(12)
   }
+  const tagOff = sealed.length - provider.tagLength
+  const opened = coreOpen(provider, bytes, iv, aad, sealed.subarray(0, tagOff), sealed.subarray(tagOff))
+  if (opened !== null) {
+    if (opened === false) {
+      const cause = new Error(provider === gcm ? 'aes-gcm: invalid tag' : 'invalid tag')
+      throw authenticationFailure(provider, cause)
+    }
+    return opened
+  }
   const cipher = provider(bytes, iv, aad)
   try {
     return cipher.decrypt(sealed)
   } catch (cause) {
-    const name = provider === gcm ? 'AES-GCM' : 'ChaChaPoly'
-    throw new Error(`CryptoKitError.authenticationFailure: ${name} authentication tag mismatch`, { cause })
+    throw authenticationFailure(provider, cause)
   }
 }
 
@@ -606,9 +865,9 @@ const kit = makeCryptoKit({
   hex: i => pin(bytesToHex(refs[i])),
   same_bytes: (a, b) => constantTimeEqual(refs[a], refs[b]),
   hash_spec: name => pin(HASH_REGISTRY[name]),
-  hash_once: (spec, data) => pin(refs[spec].fn(refs[data])),
-  hash_state: (spec, key) => pin(key ? nobleHmac.create(refs[spec].fn, refs[key]) : refs[spec].fn.create()),
-  hmac: (spec, key, data) => pin(nobleHmac(refs[spec].fn, refs[key], refs[data])),
+  hash_once: (spec, data) => pin(hashWithSpec(refs[spec], refs[data])),
+  hash_state: (spec, key) => pin(createHashState(refs[spec], key ? refs[key] : null)),
+  hmac: (spec, key, data) => pin(hmacWithSpec(refs[spec], refs[key], refs[data])),
   hkdf_extract: (s, ikm, salt) => pin(hkdfExtract(refs[ikm], refs[salt], refs[s].className)),
   hkdf_expand: (s, prk, info, n) => pin(hkdfExpand(refs[prk], refs[info], refs[n], refs[s].className)),
   hkdf_derive: (s, ikm, salt, info, n) => pin(hkdfDeriveKey(refs[ikm], refs[salt], refs[info], refs[n], refs[s].className)),

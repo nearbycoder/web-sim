@@ -1,6 +1,17 @@
 import { swift, swiftCall } from './swift-wasm.mjs'
 import { views, viewCall } from './views-wasm.mjs'
+import makeSwiftUIBridge from '../wasm/ios-swiftui-bridge.mjs'
 import { Pickers } from './pickers.mjs'
+
+// Pure node/modifier/color/geometry/accessibility helpers live in Blood so
+// the SwiftUI adapter has one deterministic implementation on every host.
+const bridge = makeSwiftUIBridge()
+const asText = value => value == null ? '' : String(value)
+const asNumber = (value, fallback = 0) => {
+  const n = Number(value)
+  return Number.isFinite(n) ? n : fallback
+}
+const lineField = value => asText(value).replace(/[\t\r\n]+/g, ' ').trim()
 
 // SwiftUI primitives bridge to value objects and render instructions. This
 // consumes the app's constructor arguments, including Swift small strings,
@@ -15,16 +26,147 @@ export class Views extends Pickers {
     this._animSeq=0
     this._pendingAnimation=null
   }
+  // --- Pure SwiftUI bridge helpers (blood/ios-swiftui-bridge) --------------
+  normalizeViewKind(kind) {
+    const text=asText(kind)
+    if (!text) return ''
+    return bridge.normalize_view_kind(text) || text
+  }
+  normalizeViewNode(kind,label='',identifier='') {
+    if (kind && typeof kind==='object') {
+      label=kind.label??kind.text??label
+      identifier=kind.identifier??identifier
+      kind=kind.kind??kind.type??''
+    }
+    return JSON.parse(bridge.normalize_view_node(asText(kind),asText(label),asText(identifier)))
+  }
+  structuralHash(value) {
+    return bridge.structural_hash_hex(asText(value))
+  }
+  structuralIdentity(type,key='',index=0) {
+    return bridge.view_identity(asText(type),asText(key),Math.max(0,Math.trunc(asNumber(index,0))))
+  }
+  viewIdentityHash(type,key='',index=0) {
+    return bridge.view_identity_hex(asText(type),asText(key),Math.max(0,Math.trunc(asNumber(index,0))))
+  }
+  modifierName(name) {
+    return bridge.normalize_modifier_name(asText(name))
+  }
+  modifierFlags(name) {
+    return Number(bridge.modifier_flags(asText(name)))
+  }
+  resolveModifierValue(name,value,width=0,height=0) {
+    return Number(bridge.resolve_modifier_value(asText(name),asNumber(value,0),asNumber(width,0),asNumber(height,0)))
+  }
+  modifierDescriptor(name,enabled=true,amount=0,width=0,height=0) {
+    return JSON.parse(bridge.resolve_modifier(asText(name),!!enabled,asNumber(amount,0),asNumber(width,0),asNumber(height,0)))
+  }
+  resolveColorValue(css) {
+    return bridge.resolve_color(asText(css))
+  }
+  colorOpacity(css,opacity=1) {
+    return bridge.color_opacity(asText(css),asNumber(opacity,1))
+  }
+  resolveEdgeInsets(top=0,right=top,bottom=top,left=right) {
+    return JSON.parse(bridge.resolve_edge_insets(asNumber(top,0),asNumber(right,0),asNumber(bottom,0),asNumber(left,0)))
+  }
+  parseEdgeInsets(spec) {
+    return JSON.parse(bridge.parse_edge_insets(asText(spec)))
+  }
+  insetRect(x,y,width,height,top=0,right=0,bottom=0,left=0) {
+    return JSON.parse(bridge.inset_rect(asNumber(x,0),asNumber(y,0),asNumber(width,0),asNumber(height,0),
+      asNumber(top,0),asNumber(right,0),asNumber(bottom,0),asNumber(left,0)))
+  }
+  resolveFrame(availableWidth,availableHeight,width=-1,height=-1,
+               minWidth=-1,minHeight=-1,maxWidth=-1,maxHeight=-1) {
+    return JSON.parse(bridge.resolve_frame(asNumber(availableWidth,0),asNumber(availableHeight,0),
+      asNumber(width,-1),asNumber(height,-1),asNumber(minWidth,-1),asNumber(minHeight,-1),
+      asNumber(maxWidth,-1),asNumber(maxHeight,-1)))
+  }
+  frameOrigin(container,child,alignment=0) {
+    return Number(bridge.frame_origin(asNumber(container,0),asNumber(child,0),Math.max(0,Math.trunc(asNumber(alignment,0)))))
+  }
+  accessibilityRole(kind) {
+    return bridge.accessibility_role(asText(kind))
+  }
+  accessibilityLabel(kind,text='',explicit='',identifier='') {
+    return bridge.accessibility_label(asText(kind),asText(text),asText(explicit),asText(identifier))
+  }
+  accessibilityTraits(kind,selected=false,disabled=false,hidden=false) {
+    if (selected && typeof selected==='object') {
+      hidden=!!selected.hidden
+      disabled=!!selected.disabled
+      selected=!!selected.selected
+    }
+    const flags=(selected?2:0)|(disabled?4:0)|(hidden?8:0)
+    return Number(bridge.accessibility_traits(asText(kind),flags))
+  }
+  accessibilityIsElement(kind,hidden=false,hasLabel=true) {
+    return !!bridge.accessibility_is_element(asText(kind),(hidden?8:0)|(hasLabel?16:0))
+  }
+  accessibilityOrder(kind) {
+    return Number(bridge.accessibility_order(asText(kind)))
+  }
+  accessibilityToken(kind,label='',value='',identifier='',hidden=false) {
+    return JSON.parse(bridge.accessibility_token(asText(kind),asText(label),asText(value),asText(identifier),hidden?8:0))
+  }
+  accessibilityRecords(root) {
+    const roots=root===undefined?(this.tree?.length?this.tree:(this.page?[this.page]:[])):root
+    const lines=[]
+    const visit=node=>{
+      if (!node) return
+      if (Array.isArray(node)) { for (const item of node) visit(item); return }
+      if (typeof node!=='object') return
+      // A rendered SwiftUI page (`{type, elements}`) is a scene container, not
+      // an accessibility element. Walk its elements and keep page metadata out
+      // of the accessibility tree.
+      if (node.kind===undefined && node.type!==undefined && node.elements!==undefined) {
+        visit(node.elements)
+        return
+      }
+      const kind=asText(node.kind??node.type??'group')
+      const flags=this.accessibilityTraits(kind,!!node.selected,!!node.disabled,!!node.hidden)
+      const x=asNumber(node.x??node.bounds?.x,0)
+      const y=asNumber(node.y??node.bounds?.y,0)
+      const width=asNumber(node.width??node.bounds?.width,0)
+      const height=asNumber(node.height??node.bounds?.height,0)
+      const labelField=node.text??node.title??node.placeholder??node.label??''
+      const explicitField=node.accessibility??node.accessibilityLabel??''
+      const valueField=node.value??''
+      const identifierField=node.identifier??node.accessibilityIdentifier??''
+      lines.push([lineField(kind),lineField(labelField),lineField(valueField),lineField(identifierField),
+        String(flags),String(x),String(y),String(width),String(height)].join('\t'))
+      for (const key of ['children','elements','leading','trailing','menu','tabs','rows','items']) {
+        if (node[key]) visit(node[key])
+      }
+      if (node.alert?.elements) visit(node.alert.elements)
+    }
+    visit(roots)
+    return lines.join('\n')
+  }
+  accessibilityTree(root,options={}) {
+    const records=this.accessibilityRecords(root)
+    return JSON.parse(options?.includeHidden?bridge.accessibility_tree_all(records):bridge.accessibility_tree(records))
+  }
+  accessibilitySummary(root) {
+    return JSON.parse(bridge.accessibility_summary(this.accessibilityRecords(root)))
+  }
+  accessibilityHit(root,x,y) {
+    return bridge.accessibility_hit(this.accessibilityRecords(root),asNumber(x,0),asNumber(y,0))
+  }
   element(kind,props={}) {
-    const node={kind,...props}
-    const ref=this.object(kind,node)
+    const normalized=this.normalizeViewKind(kind)
+    const node={kind:normalized||kind,...props}
+    const ref=this.object(node.kind,node)
     if (this.page) this.page.elements.push(node)
     this.options.element?.(node,this)
     return ref
   }
   color(css) {
-    this.colors.push(css)
-    return this.object('Color',css)
+    const text=asText(css)
+    const resolved=text?this.resolveColorValue(text):css
+    this.colors.push(resolved)
+    return this.object('Color',resolved)
   }
   property(p) {return this.objects.get(p)?.value}
   field(kind,binding,text,value) {

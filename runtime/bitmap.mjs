@@ -1,10 +1,35 @@
 import jpeg from 'jpeg-js'
 import {decode as decodePNG,encode as encodePNG} from 'fast-png'
 import {assetRules as oil,imageInput,pixelBuffer} from './assets.mjs'
+import makeRuntimeHelpers from './wasm/runtime-helpers.mjs'
 
 const MAX_DISPLAY_PIXELS = 4194304
+// runtime/wasm/runtime-helpers.mjs exposes a 16 MiB scratch input and a
+// 16 MiB byte workspace. Larger inputs use the pure JS fallback so they can
+// neither overflow the scratch area nor be silently truncated on output.
+const MAX_HELPER_BYTES = 16777216
+
+let runtimeHelpers, textDecoder
+function helpers() {
+  return runtimeHelpers ??= makeRuntimeHelpers({})
+}
+function decodeText(bytes) {
+  return (textDecoder ??= new TextDecoder()).decode(bytes)
+}
 
 function toBase64(bytes) {
+  if(bytes instanceof Uint8Array) {
+    const expected=Math.ceil(bytes.length/3)*4
+    if(bytes.length<=MAX_HELPER_BYTES&&expected<=MAX_HELPER_BYTES) {
+      try {
+        const helper=helpers()
+        const length=helper.base64_encode(bytes)
+        if(length===expected)return decodeText(helper.bytes.subarray(0,length))
+      } catch {
+        // Fall through to the browser/Node-compatible encoder.
+      }
+    }
+  }
   let value=bytes.toBase64?.()
   if(value!==undefined)return value
   value=''
@@ -27,6 +52,28 @@ function pngToRGBA(decoded) {
 function scaledThumbnail(rgba,width,height,limit=96) {
   const scale=Math.min(1,limit/Math.max(width,height))
   const tw=Math.max(1,Math.round(width*scale)),th=Math.max(1,Math.round(height*scale))
+  const outputBytes=tw*th*4
+  if(rgba instanceof Uint8Array&&Number.isSafeInteger(width)&&Number.isSafeInteger(height)&&
+     width>0&&height>0&&width*height<=MAX_DISPLAY_PIXELS&&
+     rgba.length<=MAX_HELPER_BYTES&&outputBytes<=MAX_HELPER_BYTES) {
+    try {
+      const helper=helpers()
+      const scaledLength=helper.rgba_scale(rgba,width,height,tw,th)
+      if(scaledLength===outputBytes&&scaledLength<=helper.bytes.length) {
+        const scaled=helper.bytes.slice(0,scaledLength)
+        const pngLength=helper.png_from_rgba(tw,th,scaled)
+        if(pngLength>0&&pngLength<=helper.bytes.length) {
+          const png=helper.bytes.slice(0,pngLength)
+          const base64Length=helper.base64_encode(png)
+          if(base64Length===Math.ceil(png.length/3)*4&&base64Length<=helper.bytes.length) {
+            return 'data:image/png;base64,'+decodeText(helper.bytes.subarray(0,base64Length))
+          }
+        }
+      }
+    } catch {
+      // Oversized or unavailable helper: fall back to the JS encoder.
+    }
+  }
   const out=new Uint8Array(tw*th*4)
   for(let y=0;y<th;y++) {
     const sy=Math.min(height-1,Math.floor(y*height/th))
@@ -47,6 +94,17 @@ function largePngFromData(bytes) {
   if(view.getUint32(8)!==13||view.getUint32(12)!==0x49484452)return
   const width=view.getUint32(16),height=view.getUint32(20)
   if(!(width>0&&width<=4096&&height>0&&height<=4096&&width*height<=MAX_DISPLAY_PIXELS))return
+  if(bytes instanceof Uint8Array&&bytes.length<=MAX_HELPER_BYTES) {
+    try {
+      const helper=helpers()
+      const length=helper.png_thumbnail_data_url(bytes,96)
+      if(length>0&&length<=helper.bytes.length) {
+        return {png:bytes,width,height,thumbnail:decodeText(helper.bytes.subarray(0,length))}
+      }
+    } catch {
+      // Fall back to the JS codec for oversized or unsupported inputs.
+    }
+  }
   try {
     const decoded=decodePNG(bytes)
     if(decoded.width!==width||decoded.height!==height)return
@@ -78,8 +136,25 @@ export function decodeImage(image) {
         imageInput(image.png,oil.decode_png,false)
         decoded=pixelBuffer()
       } else if(image.width>0&&image.height>0&&image.width*image.height<=MAX_DISPLAY_PIXELS) {
-        const parsed=decodePNG(image.png)
-        decoded={width:parsed.width,height:parsed.height,channels:4,data:pngToRGBA(parsed)}
+        let parsed
+        if(image.png instanceof Uint8Array&&Number.isSafeInteger(image.width)&&Number.isSafeInteger(image.height)&&
+           image.png.length<=MAX_HELPER_BYTES&&image.width*image.height*4<=MAX_HELPER_BYTES) {
+          try {
+            const helper=helpers()
+            const length=helper.png_decode(image.png)
+            if(length===image.width*image.height*4&&length<=helper.bytes.length&&
+               helper.png_width(image.png)===image.width&&helper.png_height(image.png)===image.height) {
+              parsed={width:image.width,height:image.height,channels:4,data:helper.bytes.slice(0,length)}
+            }
+          } catch {
+            // Fall back to the JS decoder for oversized or unsupported PNGs.
+          }
+        }
+        if(!parsed) {
+          const raw=decodePNG(image.png)
+          parsed={width:raw.width,height:raw.height,channels:4,data:pngToRGBA(raw)}
+        }
+        decoded=parsed
       }
     } else if(image.jpeg?.length<=oil.max_bytes()) {
       decoded=jpeg.decode(image.jpeg,{

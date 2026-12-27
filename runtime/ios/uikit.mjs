@@ -9,6 +9,22 @@ import { doubleBits,recordScope } from './oil.mjs'
 import { calendarInput,calendarWallValue } from './calendar.mjs'
 import { assetRules } from '../assets.mjs'
 import makeUIKit from '../wasm/uiview.mjs'
+import makeIosRuntimeHelpers from '../wasm/ios-runtime-helpers.mjs'
+
+// Pure color/font/geometry/selector rules compiled from blood/ios-runtime-helpers.
+const iosHelpers=makeIosRuntimeHelpers({})
+const colorParseCache=new Map()
+const selectorKeyCache=new Map()
+function normalizedSelectorKey(className,selector) {
+  const left=String(className),right=String(selector)
+  const cacheKey=left+'\0'+right
+  let key=selectorKeyCache.get(cacheKey)
+  if(key===undefined) {
+    key=iosHelpers.selector_key(left,right)
+    if(selectorKeyCache.size<4096)selectorKeyCache.set(cacheKey,key)
+  }
+  return key
+}
 
 const APPLE_EPOCH_SEC=978307200
 const MONTH_NAMES=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
@@ -162,8 +178,9 @@ function writeDoubleAt(g,addr,val) {
 }
 function isIdentityAffine(m) {
   if(!Array.isArray(m)||m.length<6)return true
-  return Math.abs((m[0]??1)-1)<1e-6&&Math.abs(m[1]??0)<1e-6&&Math.abs(m[2]??0)<1e-6&&
-    Math.abs((m[3]??1)-1)<1e-6&&Math.abs(m[4]??0)<1e-4&&Math.abs(m[5]??0)<1e-4
+  return iosHelpers.is_identity_affine(
+    Number(m[0]??1),Number(m[1]??0),Number(m[2]??0),
+    Number(m[3]??1),Number(m[4]??0),Number(m[5]??0))
 }
 function resolveColorArray(g,arrPtr) {
   const list=g.objects.get(arrPtr)?.value
@@ -309,36 +326,16 @@ function formatTextValue(str,flags,width,prec,hasPrec,isCStr) {
 // class walks, lifecycle, message semantics, actions and view traversal.
 function parseCssColor(value) {
   const source=typeof value==='string'?value:(value&&typeof value.value==='string'?value.value:'')
-  let s=source.trim().toLowerCase()
-  if(!s||s==='transparent'||s==='none')return [0,0,0,0]
-  if(s[0]==='#') {
-    const hex=s.slice(1)
-    if(hex.length===3||hex.length===4) {
-      const r=parseInt(hex[0]+hex[0],16),g=parseInt(hex[1]+hex[1],16),b=parseInt(hex[2]+hex[2],16)
-      const a=hex.length===4?parseInt(hex[3]+hex[3],16)/255:1
-      if([r,g,b,a].every(Number.isFinite))return [r,g,b,a]
-    }
-    if(hex.length===6||hex.length===8) {
-      const r=parseInt(hex.slice(0,2),16),g=parseInt(hex.slice(2,4),16),b=parseInt(hex.slice(4,6),16)
-      const a=hex.length===8?parseInt(hex.slice(6,8),16)/255:1
-      if([r,g,b,a].every(Number.isFinite))return [r,g,b,a]
-    }
-    return [0,122,255,1]
+  let parsed=colorParseCache.get(source)
+  if(parsed===undefined) {
+    parsed=JSON.parse(iosHelpers.parse_css_color(source))
+    if(colorParseCache.size<512)colorParseCache.set(source,parsed)
   }
-  const m=s.match(/^rgba?\(([^)]+)\)$/)
-  if(m) {
-    const parts=m[1].split(/[,\s/]+/).filter(Boolean).map(v=>v.endsWith('%')?parseFloat(v)*2.55:parseFloat(v))
-    if(parts.length>=3&&parts.slice(0,3).every(Number.isFinite)) {
-      const a=Number.isFinite(parts[3])?(parts[3]>1?parts[3]/100:parts[3]):1
-      return [Math.max(0,Math.min(255,parts[0])),Math.max(0,Math.min(255,parts[1])),Math.max(0,Math.min(255,parts[2])),Math.max(0,Math.min(1,a))]
-    }
-  }
-  return [0,122,255,1]
+  return parsed.slice()
 }
 function formatCssColor(color) {
   const [r,g,b,a]=color
-  const alpha=Math.round(Math.max(0,Math.min(1,a))*1000000)/1000000
-  return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${alpha})`
+  return iosHelpers.format_css_color(Number(r),Number(g),Number(b),Number(a))
 }
 function bind(g) {
   const {pin,get,host,invoke}=recordScope(()=>g)
@@ -501,7 +498,7 @@ function bind(g) {
       const w=Number(get(wRef))||0,h=Number(get(hRef))||0
       if(!(w>0&&h>0))return 0
       const rawScale=Number(g.options?.display?.scale)||1
-      const effScale=Math.max(1,Math.min(rawScale,2048/Math.max(w,h)))
+      const effScale=iosHelpers.render_scale(rawScale,w,h)
       const layer=rec.layer?g.objects.get(rec.layer):null
       const needsDraw=!!rec.needsDisplay||!!layer?.needsDisplay||!rec._drawnOnce||
         Math.abs((rec._drawnWidth||0)-w)>0.5||Math.abs((rec._drawnHeight||0)-h)>0.5||
@@ -595,7 +592,7 @@ function bind(g) {
   const scoped=(fn,unbox=false)=>(...args)=>invoke(fn,args,unbox)
   for(const name of ['dispatch','send','message','perform','refresh','activate','format','populate_table','populate_collection','set_slider','fire_gesture'])ui[name]=scoped(ui[name])
   ui.setSlider=(id,ratio)=>{
-    reals[6]=Number.isFinite(ratio)?Math.max(0,Math.min(1,ratio)):0
+    reals[6]=iosHelpers.clamp_unit(ratio)
     return ui.set_slider(id)
   }
   ui.classInfo=ui.class_info=scoped(ui.class_info,true)
@@ -863,7 +860,7 @@ export class UIKit extends Foundation {
     const color=parseCssColor(rec?.selectedColorCSS)
     const index=Number(channel)
     if(index<0||index>2)return false
-    color[index]=Math.max(0,Math.min(255,Number(value)||0))
+    color[index]=iosHelpers.clamp_channel(Number(value)||0)
     return this.setUIKitColorRGBA(ptr,color[0],color[1],color[2],Math.round(color[3]*255),notify)
   }
   setUIKitDatePicker(id,value) {
@@ -909,7 +906,7 @@ export class UIKit extends Foundation {
     const frame=rec.frame||{}
     const fx=Number(frame.x)||0,fy=Number(frame.y)||0,fw=Number(frame.width)||0,fh=Number(frame.height)||0
     const counts=rec.pickerRowCounts
-    const rowH=Math.max(18,Math.min(32,fh/5))
+    const rowH=iosHelpers.picker_row_height(fh)
     const state=this._uikitPickerDrag
     if(state) {
       if(state.ptr!==targetPtr){this._uikitPickerDrag=undefined;return false}
@@ -1068,8 +1065,8 @@ export class UIKit extends Foundation {
     const rawX=hasDelta?(cur.x||0)+(metrics.deltaX||0):(typeof metrics.offsetX==='number'?metrics.offsetX:(cur.x||0))
     const rawY=hasDelta?(cur.y||0)+(metrics.deltaY||0):(typeof metrics.offsetY==='number'?metrics.offsetY:(cur.y||0))
     if(rec.refreshControl&&this._pullToRefresh(rec,(cur.y||0)<=0,rawY-(cur.y||0)))return this._fireRefreshControl(rec.refreshControl)
-    const nx=Math.max(0,Math.min(maxX,Number.isFinite(rawX)?rawX:0))
-    const ny=Math.max(0,Math.min(maxY,Number.isFinite(rawY)?rawY:0))
+    const nx=iosHelpers.clamp_scroll(rawX,maxX)
+    const ny=iosHelpers.clamp_scroll(rawY,maxY)
     if(Math.abs(nx-(cur.x||0))<1e-4&&Math.abs(ny-(cur.y||0))<1e-4)return false
     rec.contentOffset={x:nx,y:ny}
     if(rec.delegate) {
@@ -1320,12 +1317,45 @@ export class UIKit extends Foundation {
     if(!(this.uiKit||this.hostedClasses?.size||(obj&&hostedReceiver(this.objName(obj)))))return super.message(superclass)
     const selector=this.string(this.x(1))
     if(!obj||!this.ui.send(obj,selector,superclass,!!this.uiKit))return super.message(superclass,obj,selector)
-    const key=(this.uiKit?.classes.get(obj)?.name||this.objName(obj))+'.'+selector
+    const key=normalizedSelectorKey(this.uiKit?.classes.get(obj)?.name||this.objName(obj),selector)
     this.objcCalls.add(key)
     this.options.objc?.(key,this)
   }
   uiMessage(obj,selector) {
     if(!this.ui.message(obj,selector))return false
+  }
+  normalizeSelector(selector) {
+    return iosHelpers.normalize_selector(String(selector??''))
+  }
+  selectorArity(selector) {
+    return Number(iosHelpers.selector_arity(String(selector??'')))
+  }
+  resolveEdgeInsets(top=0,right=top,bottom=top,left=right) {
+    return JSON.parse(iosHelpers.resolve_edge_insets(
+      Number(top)||0,Number(right)||0,Number(bottom)||0,Number(left)||0))
+  }
+  resolveFontMetrics(font={}) {
+    const source=font&&typeof font==='object'?font:{}
+    let weight=400
+    if(typeof source.weight==='string') {
+      weight=Number(iosHelpers.font_weight(source.weight))
+    } else if(typeof source.weight==='number'&&Number.isFinite(source.weight)) {
+      weight=Number(iosHelpers.font_weight_clamp(Math.round(source.weight)))
+    } else if(source.traits?.bold) {
+      weight=Number(iosHelpers.font_weight_clamp(700))
+    }
+    const size=Number(source.size??source.pointSize??17)
+    const style=typeof source.style==='string'?source.style:(source.traits?.italic?'italic':'normal')
+    const styleCode=Number(iosHelpers.font_style_kind(style))
+    const scale=Number(source.scale)
+    return JSON.parse(iosHelpers.font_metrics(
+      Number.isFinite(size)?size:17,
+      weight,
+      styleCode,
+      Number.isFinite(scale)&&scale>0?scale:1))
+  }
+  defaultFontSize(styleTag=0) {
+    return Number(iosHelpers.font_default_size(styleTag))
   }
   dispatch(name) {
     if(name===swipeCompletionSymbol) {

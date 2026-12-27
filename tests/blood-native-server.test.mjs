@@ -83,6 +83,108 @@ async function requestJson(url, { method = 'GET', token = '', body, headers = {}
   return { res, status: res.status, headers: res.headers, text, json }
 }
 
+function wsClientFrame(opcode, payload = Buffer.alloc(0), maskKey = 0x37fa213d) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
+  const mask = Buffer.alloc(4)
+  mask.writeUInt32BE(maskKey >>> 0)
+  let header
+  if (data.length <= 125) {
+    header = Buffer.from([0x80 | opcode, 0x80 | data.length])
+  } else if (data.length <= 65535) {
+    header = Buffer.alloc(4)
+    header[0] = 0x80 | opcode
+    header[1] = 0x80 | 126
+    header.writeUInt16BE(data.length, 2)
+  } else {
+    header = Buffer.alloc(10)
+    header[0] = 0x80 | opcode
+    header[1] = 0x80 | 127
+    header.writeBigUInt64BE(BigInt(data.length), 2)
+  }
+  const masked = Buffer.from(data)
+  for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i % 4]
+  return Buffer.concat([header, mask, masked])
+}
+
+async function openWebSocket(port, path = '/ws', key = 'dGhlIHNhbXBsZSBub25jZQ==') {
+  const socket = net.connect(port, '127.0.0.1')
+  await once(socket, 'connect')
+  socket.write(
+    `GET ${path} HTTP/1.1\r\n` +
+    `Host: 127.0.0.1:${port}\r\n` +
+    `Upgrade: websocket\r\n` +
+    `Connection: keep-alive, Upgrade\r\n` +
+    `Sec-WebSocket-Key: ${key}\r\n` +
+    `Sec-WebSocket-Version: 13\r\n\r\n`,
+  )
+  let buffer = Buffer.alloc(0)
+  const frames = []
+  const waiters = []
+  let ended = false
+  const handshake = await new Promise((resolve, reject) => {
+    const onData = chunk => {
+      buffer = Buffer.concat([buffer, chunk])
+      const end = buffer.indexOf('\r\n\r\n')
+      if (end === -1) return
+      socket.off('data', onData)
+      const head = buffer.subarray(0, end).toString('utf8')
+      buffer = buffer.subarray(end + 4)
+      resolve({ socket, head })
+    }
+    socket.on('data', onData)
+    socket.once('error', reject)
+    socket.once('close', () => reject(new Error('closed during WebSocket handshake')))
+  })
+  const parse = () => {
+    while (true) {
+      if (buffer.length < 2) return
+      const b0 = buffer[0]
+      const b1 = buffer[1]
+      let length = b1 & 127
+      let offset = 2
+      if (length === 126) {
+        if (buffer.length < 4) return
+        length = buffer.readUInt16BE(2)
+        offset = 4
+      } else if (length === 127) {
+        if (buffer.length < 10) return
+        length = Number(buffer.readBigUInt64BE(2))
+        offset = 10
+      }
+      const masked = (b1 & 128) !== 0
+      let mask = null
+      if (masked) {
+        if (buffer.length < offset + 4) return
+        mask = buffer.subarray(offset, offset + 4)
+        offset += 4
+      }
+      if (buffer.length < offset + length) return
+      const payload = Buffer.from(buffer.subarray(offset, offset + length))
+      if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4]
+      buffer = buffer.subarray(offset + length)
+      const frame = { fin: (b0 & 128) !== 0, opcode: b0 & 15, payload }
+      const waiter = waiters.shift()
+      if (waiter) waiter.resolve(frame)
+      else frames.push(frame)
+    }
+  }
+  socket.on('data', chunk => {
+    buffer = Buffer.concat([buffer, chunk])
+    parse()
+  })
+  socket.on('close', () => {
+    ended = true
+    for (const waiter of waiters.splice(0)) waiter.reject(new Error('WebSocket closed'))
+  })
+  const nextFrame = () => {
+    parse()
+    if (frames.length > 0) return Promise.resolve(frames.shift())
+    if (ended) return Promise.reject(new Error('WebSocket closed'))
+    return new Promise((resolve, reject) => waiters.push({ resolve, reject }))
+  }
+  return { socket, head: handshake.head, nextFrame, ended: () => ended }
+}
+
 function fixtureRepo() {
   return mkdtempSync(join(tmpdir(), 'blood-server-fixture-'))
 }
@@ -458,4 +560,154 @@ test('events buffer, SSE stream and clean SIGTERM/SIGINT shutdown', async t => {
     assert.equal(stopInt.sig, null)
     assert.equal(stopInt.stderr, '')
   }
+})
+
+test('byte ranges, weak/list ETag revalidation and 416 handling', async t => {
+  const dir = fixtureRepo()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  write(join(dir, 'dist/pages/range.txt'), '0123456789abcdef')
+  const server = await startServer({ cwd: dir })
+  t.after(() => server.stop())
+
+  const full = await fetch(server.url + '/range.txt')
+  assert.equal(full.status, 200)
+  assert.equal(full.headers.get('accept-ranges'), 'bytes')
+  const etag = full.headers.get('etag')
+  assert.equal(await full.text(), '0123456789abcdef')
+
+  const closed = await fetch(server.url + '/range.txt', { headers: { range: 'bytes=2-5' } })
+  assert.equal(closed.status, 206)
+  assert.equal(closed.headers.get('content-range'), 'bytes 2-5/16')
+  assert.equal(closed.headers.get('content-length'), '4')
+  assert.equal(closed.headers.get('accept-ranges'), 'bytes')
+  assert.equal(closed.headers.get('etag'), etag)
+  assert.equal(await closed.text(), '2345')
+
+  const open = await fetch(server.url + '/range.txt', { headers: { range: 'bytes=10-' } })
+  assert.equal(open.status, 206)
+  assert.equal(open.headers.get('content-range'), 'bytes 10-15/16')
+  assert.equal(await open.text(), 'abcdef')
+
+  const suffix = await fetch(server.url + '/range.txt', { headers: { range: 'bytes=-4' } })
+  assert.equal(suffix.status, 206)
+  assert.equal(suffix.headers.get('content-range'), 'bytes 12-15/16')
+  assert.equal(await suffix.text(), 'cdef')
+
+  const head = await fetch(server.url + '/range.txt', { method: 'HEAD', headers: { range: 'bytes=1-3' } })
+  assert.equal(head.status, 206)
+  assert.equal(head.headers.get('content-range'), 'bytes 1-3/16')
+  assert.equal(head.headers.get('content-length'), '3')
+  assert.equal(await head.text(), '')
+
+  const invalid = await fetch(server.url + '/range.txt', { headers: { range: 'bytes=99-120' } })
+  assert.equal(invalid.status, 416)
+  assert.equal(invalid.headers.get('content-range'), 'bytes */16')
+
+  const weak = await fetch(server.url + '/range.txt', { headers: { 'if-none-match': `W/${etag}` } })
+  assert.equal(weak.status, 304)
+  assert.equal(await weak.text(), '')
+
+  const listed = await fetch(server.url + '/range.txt', { headers: { 'if-none-match': `"other", ${etag}` } })
+  assert.equal(listed.status, 304)
+  assert.equal(await listed.text(), '')
+
+  const star = await fetch(server.url + '/range.txt', { headers: { 'if-none-match': '*' } })
+  assert.equal(star.status, 304)
+})
+
+test('metrics endpoint reports telemetry JSON and GET/HEAD semantics', async t => {
+  const dir = fixtureRepo()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  write(join(dir, 'dist/pages/index.html'), '<h1>Metrics</h1>')
+  write(join(dir, 'dist/pages/app.js'), 'console.log("metrics")')
+  const server = await startServer({ cwd: dir })
+  t.after(() => server.stop())
+
+  const initial = await requestJson(server.url + '/metrics')
+  assert.equal(initial.status, 200)
+  assert.match(initial.headers.get('content-type'), /application\/json/)
+  assert.equal(initial.json.ok, true)
+  assert.equal(typeof initial.json.uptimeMs, 'number')
+  assert.ok(initial.json.uptimeMs >= 0)
+  assert.ok(initial.json.totalRequests >= 1)
+  assert.equal(initial.json.activeSessions, 0)
+  assert.equal(typeof initial.json.eventBufferDepth, 'number')
+  assert.ok(initial.json.eventBufferDepth >= 1)
+  assert.equal(typeof initial.json.bytesServed, 'number')
+
+  const asset = await fetch(server.url + '/app.js')
+  assert.equal(asset.status, 200)
+  assert.equal(await asset.text(), 'console.log("metrics")')
+  const created = await requestJson(server.url + '/control/session', { method: 'POST', body: { name: 'metrics-tab' } })
+  assert.equal(created.status, 200)
+
+  const after = await requestJson(server.url + '/metrics')
+  assert.equal(after.status, 200)
+  assert.ok(after.json.uptimeMs >= initial.json.uptimeMs)
+  assert.ok(after.json.totalRequests >= initial.json.totalRequests + 3)
+  assert.equal(after.json.activeSessions, 1)
+  assert.ok(after.json.eventBufferDepth >= 2)
+  assert.ok(after.json.bytesServed >= 'console.log("metrics")'.length)
+
+  const head = await fetch(server.url + '/metrics', { method: 'HEAD' })
+  assert.equal(head.status, 200)
+  assert.equal(await head.text(), '')
+
+  const rejected = await fetch(server.url + '/metrics', { method: 'POST' })
+  assert.equal(rejected.status, 405)
+})
+
+test('RFC 6455 WebSocket handshake and text/ping/pong/close frames on /ws', async t => {
+  const dir = fixtureRepo()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  write(join(dir, 'dist/pages/index.html'), '<h1>WS</h1>')
+  const server = await startServer({ cwd: dir })
+  t.after(() => server.stop())
+
+  const plain = await rawRequest(server.port, 'GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+  assert.match(plain, /^HTTP\/1\.1 426 /)
+  assert.match(plain, /Sec-WebSocket-Version: 13/i)
+
+  const client = await openWebSocket(server.port, '/ws')
+  t.after(() => client.socket.destroy())
+  assert.match(client.head, /^HTTP\/1\.1 101 /)
+  const headers = Object.fromEntries(
+    client.head.split('\r\n').slice(1).map(line => {
+      const at = line.indexOf(':')
+      return [line.slice(0, at).trim().toLowerCase(), line.slice(at + 1).trim()]
+    }),
+  )
+  assert.equal(headers.upgrade.toLowerCase(), 'websocket')
+  assert.equal(headers.connection.toLowerCase(), 'upgrade')
+  assert.equal(headers['sec-websocket-accept'], 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=')
+
+  client.socket.write(wsClientFrame(1, Buffer.from('hello'), 0x37fa213d))
+  const text = await client.nextFrame()
+  assert.equal(text.fin, true)
+  assert.equal(text.opcode, 1)
+  assert.equal(text.payload.toString('utf8'), 'hello')
+
+  const longText = 'x'.repeat(200)
+  client.socket.write(wsClientFrame(1, Buffer.from(longText), 0x01020304))
+  const extended = await client.nextFrame()
+  assert.equal(extended.opcode, 1)
+  assert.equal(extended.payload.toString('utf8'), longText)
+
+  client.socket.write(wsClientFrame(9, Buffer.from('ping!'), 0x11223344))
+  const pong = await client.nextFrame()
+  assert.equal(pong.opcode, 10)
+  assert.equal(pong.payload.toString('utf8'), 'ping!')
+
+  client.socket.write(wsClientFrame(10, Buffer.from('unsolicited'), 0x22334455))
+  client.socket.write(wsClientFrame(1, Buffer.from('after-pong'), 0x33445566))
+  const afterPong = await client.nextFrame()
+  assert.equal(afterPong.opcode, 1)
+  assert.equal(afterPong.payload.toString('utf8'), 'after-pong')
+
+  const closed = once(client.socket, 'close')
+  client.socket.write(wsClientFrame(8, Buffer.from([0x03, 0xe8]), 0x44556677))
+  const close = await client.nextFrame()
+  assert.equal(close.opcode, 8)
+  assert.deepEqual([...close.payload], [0x03, 0xe8])
+  await closed
 })

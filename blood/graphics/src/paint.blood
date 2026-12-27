@@ -1,6 +1,7 @@
 // Software rasterizer, coverage accumulation, image sampling and shadows.
 
 // ---- Rasterization (raster.oil) --------------------------------------------
+@overflow(wrap)
 fn extended_scale(mut ws: [u8], n: i64) -> i64 needs { Host } {
     let amount = magnitude(n)
     let scale = cell(mut ws, SCALE)
@@ -25,6 +26,7 @@ fn extended_scale(mut ws: [u8], n: i64) -> i64 needs { Host } {
     if n < 0i64 { -distance } else { distance }
 }
 
+@overflow(wrap)
 fn scaled(mut ws: [u8], n: i64) -> i64 needs { Host } {
     let factor = cell_i64(mut ws, SCALE)
     if factor == 1000000i64 {
@@ -45,19 +47,15 @@ fn clip_edge(n: i64, limit: u64) -> u64 needs { Host } {
 }
 
 fn pixel(mut ws: [u8], at: u64, rgba: u64) needs { Host } {
-    byte(mut ws, at, rgba)
-    byte(mut ws, sat_add(at, 1u64), rgba / 256u64)
-    byte(mut ws, sat_add(at, 2u64), rgba / 65536u64)
-    byte(mut ws, sat_add(at, 3u64), rgba / 16777216u64)
+    std.bytes.store_u32_le_slice(mut ws, at, (rgba & 4294967295u64).to_u32())
 }
 
-fn solid_row(mut ws: [u8], start: u64, count: u64, rgba: u64) needs { Host } {
-    let pair = rgba * 4294967297u64
-    for i in 0..count / 2u64 {
-        let stored = packed_put_word(mut ws, wrap_add(start, wrap_mul(i, 8u64)), pair)
-    }
-    if count % 2u64 != 0u64 {
-        pixel(mut ws, wrap_add(start, wrap_mul(count / 2u64, 8u64)), rgba)
+@overflow(wrap)
+fn solid_row(mut ws: [u8], start: u64, count: u64, rgba: u64) needs { Host }
+    requires start <= ws.len && ws.len - start >= count * 4u64 {
+    let value = (rgba & 4294967295u64).to_u32()
+    for i in 0..count {
+        std.bytes.store_u32_le_slice(mut ws, start + i * 4u64, value)
     }
 }
 
@@ -65,22 +63,31 @@ fn clear_surface(mut ws: [u8], width: u64, height: u64) needs { Host } {
     solid_row(mut ws, OUTPUT, wrap_mul(width, height), 0u64)
 }
 
-fn blend_row(mut ws: [u8], start: u64, count: u64, rgb: u64, a: u64) needs { Host } {
+@overflow(wrap)
+fn blend_row(mut ws: [u8], start: u64, count: u64, rgb: u64, a: u64) needs { Host }
+    requires start <= ws.len && ws.len - start >= count * 4u64 {
     let over = a * 255u64
+    let inv = 1000000u64 - a
     let r = (rgb & 255u64) * over
     let g = (rgb / 256u64 & 255u64) * over
     let b = (rgb / 65536u64 & 255u64) * over
     for i in 0..count {
-        let p = wrap_add(start, wrap_mul(i, 4u64)) & 33554431u64
-        let under = packed_get(mut ws, p + 3u64) * (1000000u64 - a)
+        let p = start + i * 4u64
+        let px = std.bytes.load_u32_le(ws, p).to_u64()
+        let under = ((px >> 24u64) & 255u64) * inv
         let alpha = over + under
-        byte(mut ws, p, (r + packed_get(mut ws, p) * under + alpha / 2u64) / alpha)
-        byte(mut ws, p + 1u64, (g + packed_get(mut ws, p + 1u64) * under + alpha / 2u64) / alpha)
-        byte(mut ws, p + 2u64, (b + packed_get(mut ws, p + 2u64) * under + alpha / 2u64) / alpha)
-        byte(mut ws, p + 3u64, (alpha + 500000u64) / 1000000u64)
+        let half = alpha / 2u64
+        let ro = (r + (px & 255u64) * under + half) / alpha
+        let go = (g + ((px >> 8u64) & 255u64) * under + half) / alpha
+        let bo = (b + ((px >> 16u64) & 255u64) * under + half) / alpha
+        let ao = (alpha + 500000u64) / 1000000u64
+        let out = ro & 255u64 | (go & 255u64) << 8u64 | (bo & 255u64) << 16u64 |
+            (ao & 255u64) << 24u64
+        std.bytes.store_u32_le_slice(mut ws, p, (out & 4294967295u64).to_u32())
     }
 }
 
+@overflow(wrap)
 fn paint_span(mut ws: [u8], left: i64, top: i64, right: i64, bottom: i64) needs { Host } {
     let width = cell(mut ws, COLUMNS) & 16383u64
     let height = cell(mut ws, ROWS)
@@ -92,18 +99,23 @@ fn paint_span(mut ws: [u8], left: i64, top: i64, right: i64, bottom: i64) needs 
         spend(mut ws, w * h, false)
         let rgb = cell(mut ws, INK) & 16777215u64
         let a = cell(mut ws, ALPHA)
+        let stride = wrap_mul(width, 4u64)
+        let row = OUTPUT + 4u64 * (y * width + x)
         if a >= 1000000u64 {
             for j in 0..h {
-                solid_row(mut ws, OUTPUT + 4u64 * ((j + y) * width + x), w, rgb + 4278190080u64)
+                solid_row(mut ws, row, w, rgb + 4278190080u64)
+                row = wrap_add(row, stride)
             }
         } else if a > 0u64 {
             for j in 0..h {
-                blend_row(mut ws, OUTPUT + 4u64 * ((j + y) * width + x), w, rgb, a)
+                blend_row(mut ws, row, w, rgb, a)
+                row = wrap_add(row, stride)
             }
         }
     }
 }
 
+@overflow(wrap)
 fn raster_rect(mut ws: [u8], x: i64, y: i64, w: i64, h: i64) needs { Host } {
     let left = x - metric(mut ws, ORIGIN_X)
     let top = y - metric(mut ws, ORIGIN_Y)
@@ -121,10 +133,12 @@ fn stride(delta: i64, steps: i64) -> i64 needs { Host } {
     if amount < -1000000i64 { -1000000i64 } else if amount > 1000000i64 { 1000000i64 } else { amount }
 }
 
+@overflow(wrap)
 fn step_at(whole: i64, remainder: i64, index: i64, steps: i64) -> i64 needs { Host } {
     whole * index + (if remainder == 0i64 { 0i64 } else { remainder * index / steps })
 }
 
+@overflow(wrap)
 fn outside(pos: i64, size: i64, limit: i64) -> u64 needs { Host } {
     if pos > limit {
         unsigned((pos - limit) / 1000000i64)
@@ -135,11 +149,13 @@ fn outside(pos: i64, size: i64, limit: i64) -> u64 needs { Host } {
     }
 }
 
+@overflow(wrap)
 fn viewport_edge(pixels: u64) -> i64 needs { Host } {
     let n = signed(pixels)
     if n < 0i64 { 0i64 } else if n > 8192i64 { 8192000000i64 } else { n * 1000000i64 }
 }
 
+@overflow(wrap)
 fn raster_line(mut ws: [u8], u: i64, v: i64, x: i64, y: i64, stroke: i64) needs { Host } {
     let dx = scaled(mut ws, coordinate(x) - coordinate(u))
     let dy = scaled(mut ws, coordinate(y) - coordinate(v))
@@ -183,16 +199,17 @@ fn pixel_index(mut ws: [u8], x: u64, y: u64) -> u64 needs { Host } {
     wrap_add(wrap_mul(y, cell(mut ws, COLUMNS)), x)
 }
 
+@overflow(wrap)
 fn output_at(i: u64) -> u64 needs { Host } { OUTPUT + 4u64 * (i & 4194303u64) }
+@overflow(wrap)
 fn mask_at(i: u64) -> u64 needs { Host } { MASK + (i & 4194303u64) }
 
-fn blocked(mut ws: [u8], i: u64) -> bool needs { Host } {
-    (packed_get(mut ws, mask_at(i)) & CLIPPED) != 0u64
-}
-
+@overflow(wrap)
 fn zero_bytes(mut ws: [u8], start: u64, n: u64) needs { Host } {
+    let p = start
     for i in 0..sat_add(n, 7u64) / 8u64 {
-        let written = packed_put_word(mut ws, wrap_add(start, wrap_mul(i, 8u64)), 0u64)
+        let _written = packed_put_word(mut ws, p, 0u64)
+        p = wrap_add(p, 8u64)
     }
 }
 
@@ -227,6 +244,7 @@ fn clip_edge_pair(mut ws: [u8], rect: u64, axis: u64) needs { Host } {
     save(mut ws, upper, smaller(cell(mut ws, upper), clipped(rounded(projected(mut ws, end, origin)), size)))
 }
 
+@overflow(wrap)
 fn first_row(mut ws: [u8], y: u64) -> u64 needs { Host } {
     let height = cell(mut ws, ROWS)
     let first = 0u64
@@ -239,6 +257,7 @@ fn first_row(mut ws: [u8], y: u64) -> u64 needs { Host } {
     first
 }
 
+@overflow(wrap)
 fn crossing(mut ws: [u8], x: u64, dy: u64, rise: u64, up: bool) -> u64 needs { Host } {
     let width = cell(mut ws, COLUMNS)
     let first = 0u64
@@ -255,12 +274,15 @@ fn crossing(mut ws: [u8], x: u64, dy: u64, rise: u64, up: bool) -> u64 needs { H
     first
 }
 
+@overflow(wrap)
 fn delta_address(i: u64) -> u64 needs { Host } { WORK + 2u64 * (i & 4194303u64) }
 
+@overflow(wrap)
 fn read_delta(mut ws: [u8], at: u64) -> u64 needs { Host } {
     packed_get(mut ws, at) | (packed_get(mut ws, sat_add(at, 1u64)) * 256u64)
 }
 
+@overflow(wrap)
 fn edge(mut ws: [u8], x: u64, y: u64, u: u64, v: u64) needs { Host } {
     let up = f64_gt_bits(v, y)
     if up || f64_lt_bits(v, y) {
@@ -282,6 +304,7 @@ fn edge(mut ws: [u8], x: u64, y: u64, u: u64, v: u64) needs { Host } {
     }
 }
 
+@overflow(wrap)
 fn contour(mut ws: [u8], poly: u64, dx: u64, dy: u64) needs { Host } {
     let pts = get_ref(poly, "points")
     let count = ref_length(pts)
@@ -305,6 +328,7 @@ fn work_height(mut ws: [u8]) -> u64 needs { Host } {
     sat_sub(cell(mut ws, WORK_BOTTOM), cell(mut ws, WORK_TOP))
 }
 
+@overflow(wrap)
 fn clear_window(mut ws: [u8], start: u64, stride: u64) needs { Host } {
     let width = work_width(mut ws)
     let height = work_height(mut ws)
@@ -321,7 +345,8 @@ fn clear_window(mut ws: [u8], start: u64, stride: u64) needs { Host } {
     }
 }
 
-fn coverage(mut ws: [u8], polys: u64, even: bool, clip: bool, dx: u64, dy: u64) needs { Host } {
+@overflow(wrap)
+priv fn coverage(mut ws: [u8], polys: u64, even: bool, clip: bool, dx: u64, dy: u64) needs { Host } {
     clear_window(mut ws, WORK, 2u64)
     let mark = scope_mark()
     for i in 0..ref_length(polys) {
@@ -330,13 +355,18 @@ fn coverage(mut ws: [u8], polys: u64, even: bool, clip: bool, dx: u64, dy: u64) 
     }
     let mask = if even { 1u64 } else { 65535u64 }
     let width = work_width(mut ws)
-    for y in 0..work_height(mut ws) {
-        let end = pixel_index(mut ws, cell(mut ws, WORK_RIGHT), wrap_add(cell(mut ws, WORK_TOP), y))
+    let height = work_height(mut ws)
+    let columns = cell(mut ws, COLUMNS)
+    let top = cell(mut ws, WORK_TOP)
+    let end_row = wrap_mul(top, columns)
+    for y in 0..height {
+        let end = sat_add(end_row, cell(mut ws, WORK_RIGHT))
+        let index = sat_sub(end, 1u64)
+        let at = mask_at(index)
+        let delta = delta_address(index)
         let count = 0u64
         for x in 0..width {
-            let index = sat_sub(sat_sub(end, x), 1u64)
-            let value = wrap_add(count, read_delta(mut ws, delta_address(index))) & mask
-            let at = mask_at(index)
+            let value = wrap_add(count, read_delta(mut ws, delta)) & mask
             let old = packed_get(mut ws, at) & CLIPPED
             if clip {
                 if value == 0u64 { byte(mut ws, at, CLIPPED) }
@@ -344,10 +374,14 @@ fn coverage(mut ws: [u8], polys: u64, even: bool, clip: bool, dx: u64, dy: u64) 
                 byte(mut ws, at, if value != 0u64 { old | FILLED } else { old })
             }
             count = value
+            at = sat_sub(at, 1u64)
+            delta = sat_sub(delta, 2u64)
         }
+        end_row = wrap_add(end_row, columns)
     }
 }
 
+@overflow(wrap)
 fn restrict_geometry(mut ws: [u8], polys: u64, pad: u64) needs { Host } {
     save(mut ws, LEFT, cell(mut ws, COLUMNS))
     save(mut ws, TOP, cell(mut ws, ROWS))
@@ -373,6 +407,7 @@ fn restrict_geometry(mut ws: [u8], polys: u64, pad: u64) needs { Host } {
     }
 }
 
+@overflow(wrap)
 fn set_clip(mut ws: [u8], op: u64, polys: u64, stroke: u64) needs { Host } {
     let shadow = truth(op, "shadow")
     if polys != 0u64 && !shadow {
@@ -413,6 +448,7 @@ fn set_clip(mut ws: [u8], op: u64, polys: u64, stroke: u64) needs { Host } {
     }
 }
 
+@overflow(wrap)
 fn start_coverage(mut ws: [u8], renderer: u64, dims: u64) needs { Host } {
     save(mut ws, COLUMNS, dims / 65536u64)
     save(mut ws, ROWS, dims % 65536u64)
@@ -428,20 +464,18 @@ fn start_coverage(mut ws: [u8], renderer: u64, dims: u64) needs { Host } {
 }
 
 // ---- Image sampling (sampling.oil) ----------------------------------------
-fn sample_pixel(mut ws: [u8], i: u64, source: u64, alpha: u64) needs { Host } {
-    let at = WORK + 4u64 * (source & 2097151u64)
-    let rgb = packed_get(mut ws, at) | (packed_get(mut ws, at + 1u64) * 256u64) |
-        (packed_get(mut ws, at + 2u64) * 65536u64)
-    let opacity = times(divide(quantity(packed_get(mut ws, at + 3u64)), BYTE_MAX), alpha)
-    composite(mut ws, i, rgb, opacity)
+@overflow(wrap)
+fn sample_pixel_at(mut ws: [u8], out: u64, source: u64, alpha: u64, mode: u64) needs { Host }
+    requires ws.len >= 33554432u64 && out <= ws.len && ws.len - out >= 4u64 &&
+        source <= 2097151u64 {
+    let at = WORK + 4u64 * source
+    let px = std.bytes.load_u32_le(ws, at).to_u64()
+    let rgb = px & 16777215u64
+    let opacity = times(divide(quantity((px >> 24u64) & 255u64), BYTE_MAX), alpha)
+    composite_at(mut ws, out, rgb, opacity, mode)
 }
 
-fn source_index(u: u64, v: u64, w: u64, h: u64) -> u64 needs { Host } {
-    let x = clipped(times(u, quantity(w)), sat_sub(w, 1u64))
-    let y = clipped(times(v, quantity(h)), sat_sub(h, 1u64))
-    wrap_add(wrap_mul(y, w), x)
-}
-
+@overflow(wrap)
 fn image_chunk(mut ws: [u8], rect: u64, inv: u64, width: u64, height: u64,
     alpha: u64, begin: u64, end: u64) needs { Host } {
     let rx = component_bits(rect, 0u64)
@@ -454,30 +488,54 @@ fn image_chunk(mut ws: [u8], rect: u64, inv: u64, width: u64, height: u64,
     let d = component_bits(inv, 3u64)
     let tx = component_bits(inv, 4u64)
     let ty = component_bits(inv, 5u64)
-    for j in 0..draw_height(mut ws) {
-        let py = wrap_add(cell(mut ws, TOP), j)
-        let y = sample(mut ws, py, FLOAT_Y)
-        let row = pixel_index(mut ws, cell(mut ws, LEFT), py)
-        for k in 0..draw_width(mut ws) {
-            let i = wrap_add(row, k)
-            if !blocked(mut ws, i) {
-                let x = sample(mut ws, wrap_add(cell(mut ws, LEFT), k), FLOAT_X)
-                let lx = plus(dot(a, c, x, y), tx)
-                let ly = plus(dot(b, d, x, y), ty)
+    let height_px = draw_height(mut ws)
+    let width_px = draw_width(mut ws)
+    let top = cell(mut ws, TOP)
+    let left = cell(mut ws, LEFT)
+    let columns = cell(mut ws, COLUMNS)
+    let fscale = cell(mut ws, FLOAT_SCALE)
+    let fx = cell(mut ws, FLOAT_X)
+    let fy = cell(mut ws, FLOAT_Y)
+    let mode = cell(mut ws, BLEND_MODE)
+    let width_q = quantity(width)
+    let height_q = quantity(height)
+    let last_w = sat_sub(width, 1u64)
+    let last_h = sat_sub(height, 1u64)
+    let start = wrap_add(wrap_mul(top, columns), left)
+    for j in 0..height_px {
+        let py = wrap_add(top, j)
+        let y = plus(divide(plus(quantity(py), HALF), fscale), fy)
+        let cy = times(c, y)
+        let dy = times(d, y)
+        let mask_row = mask_at(start)
+        let out_row = output_at(start)
+        let out_at = out_row
+        for k in 0..width_px {
+            let mask = wrap_add(mask_row, k)
+            if (packed_get(mut ws, mask) & CLIPPED) == 0u64 {
+                let x = plus(divide(plus(quantity(wrap_add(left, k)), HALF), fscale), fx)
+                let lx = plus(plus(times(a, x), cy), tx)
+                let ly = plus(plus(times(b, x), dy), ty)
                 let u = divide(minus(lx, rx), rw)
                 let v = divide(minus(ly, ry), rh)
                 if f64_ge_bits(u, 0u64) && f64_lt_bits(u, DOUBLE_ONE) &&
                     f64_ge_bits(v, 0u64) && f64_lt_bits(v, DOUBLE_ONE) {
-                    let index = source_index(u, v, width, height)
+                    let sx = clipped(times(u, width_q), last_w)
+                    let sy = clipped(times(v, height_q), last_h)
+                    let index = wrap_add(wrap_mul(sy, width), sx)
                     if index >= begin && index < end {
-                        sample_pixel(mut ws, i, wrap_sub(index, begin), alpha)
+                        sample_pixel_at(mut ws, out_at,
+                            wrap_sub(index, begin), alpha, mode)
                     }
                 }
             }
+            out_at = wrap_add(out_at, 4u64)
         }
+        start = wrap_add(start, columns)
     }
 }
 
+@overflow(wrap)
 fn paint_image(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
     let rect = get_ref(op, "rect")
     let image = decode_pixels(get_ref(op, "drawImage"))
@@ -499,6 +557,7 @@ fn paint_image(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
     }
 }
 
+@overflow(wrap)
 fn paint_text(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
     select_command(op)
     if canvas_layer(cell(mut ws, COLUMNS), cell(mut ws, ROWS)) {
@@ -513,19 +572,34 @@ fn paint_text(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
                 color_rgb(get_ref(op, "color")))
             save(mut ws, MODE, RASTER)
             let rows = CHUNK_PIXELS / 8192u64
+            let left = cell(mut ws, LEFT)
+            let top_base = cell(mut ws, TOP)
+            let columns = cell(mut ws, COLUMNS)
+            let mode = cell(mut ws, BLEND_MODE)
             for i in 0..sat_add(height, sat_sub(rows, 1u64)) / rows {
                 let start = wrap_mul(i, rows)
                 let count = smaller(rows, sat_sub(height, start))
-                let top = sat_add(cell(mut ws, TOP), start)
-                canvas_pixels(cell(mut ws, LEFT), top, width, count, WORK)
+                let top = sat_add(top_base, start)
+                canvas_pixels(left, top, width, count, WORK)
+                let row = wrap_add(wrap_mul(top, columns), left)
+                let mask_row = mask_at(row)
+                let out_row = output_at(row)
+                let source_row = 0u64
                 for j in 0..count {
-                    let row = pixel_index(mut ws, cell(mut ws, LEFT), sat_add(top, j))
+                    let mask = mask_row
+                    let out_at = out_row
+                    let source = source_row
                     for k in 0..width {
-                        let at = wrap_add(row, k)
-                        if !blocked(mut ws, at) {
-                            sample_pixel(mut ws, at, wrap_add(wrap_mul(j, width), k), alpha)
+                        if (packed_get(mut ws, mask) & CLIPPED) == 0u64 {
+                            sample_pixel_at(mut ws, out_at, source, alpha, mode)
                         }
+                        mask = wrap_add(mask, 1u64)
+                        out_at = wrap_add(out_at, 4u64)
+                        source = wrap_add(source, 1u64)
                     }
+                    mask_row = wrap_add(mask_row, columns)
+                    out_row = wrap_add(out_row, wrap_mul(columns, 4u64))
+                    source_row = wrap_add(source_row, width)
                 }
             }
         }
@@ -533,62 +607,92 @@ fn paint_text(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
 }
 
 // ---- Shadows (shadows.oil) -------------------------------------------------
-fn shadow_hit(mut ws: [u8], i: u64) -> u64 needs { Host } {
-    if (packed_get(mut ws, mask_at(i)) & FILLED) != 0u64 { 1u64 } else { 0u64 }
-}
-
 fn single(value: u64) -> u64 needs { Host } {
     f64_promote_f32_bits(f32_demote_f64_bits(value))
 }
 
-fn horizontal(mut ws: [u8], radius: u64, count: u64) needs { Host } {
-    let width = cell(mut ws, COLUMNS)
+@overflow(wrap)
+fn horizontal_row(mut ws: [u8], mask_row: u64, work_row: u64, width: u64,
+    radius: u64, count: u64) needs { Host }
+    requires ws.len >= 33554432u64 && width <= 8192u64 &&
+        mask_row <= 21233664u64 && work_row <= 25427968u64 {
     let last = sat_sub(width, 1u64)
-    for y in 0..cell(mut ws, ROWS) {
-        let row = wrap_mul(y, width)
-        let initial = 0u64
-        for j in 0..count {
-            initial = wrap_add(initial,
-                shadow_hit(mut ws, wrap_add(row, smaller(last, sat_sub(j, radius)))))
-        }
-        let sum = initial
-        for x in 0..width {
-            byte(mut ws, wrap_add(WORK, wrap_add(row, x)), sum)
-            let head = smaller(last, sat_add(sat_add(x, radius), 1u64))
-            let prev = shadow_hit(mut ws, wrap_add(row, sat_sub(x, radius)))
-            sum = wrap_add(wrap_sub(sum, prev), shadow_hit(mut ws, wrap_add(row, head)))
-        }
+    let initial = 0u64
+    for j in 0..count {
+        let at = wrap_add(mask_row, smaller(last, sat_sub(j, radius)))
+        let bit = (std.bytes.load_u32_le(ws, at).to_u64() & FILLED) >> 1u64
+        initial = wrap_add(initial, bit)
+    }
+    let sum = initial
+    let out = work_row
+    for x in 0..width {
+        std.bytes.store_u32_le_slice(mut ws, out, sum.to_u32() & 255u32)
+        let head = smaller(last, sat_add(sat_add(x, radius), 1u64))
+        let prev_at = wrap_add(mask_row, sat_sub(x, radius))
+        let head_at = wrap_add(mask_row, head)
+        let prev = (std.bytes.load_u32_le(ws, prev_at).to_u64() & FILLED) >> 1u64
+        let next = (std.bytes.load_u32_le(ws, head_at).to_u64() & FILLED) >> 1u64
+        sum = wrap_add(wrap_sub(sum, prev), next)
+        out = wrap_add(out, 1u64)
     }
 }
 
-fn shadow_weight(mut ws: [u8], x: u64, y: u64) -> u64 needs { Host } {
-    cell(mut ws, sat_add(320u64, packed_get(mut ws, wrap_add(WORK, pixel_index(mut ws, x, y)))))
+@overflow(wrap)
+fn horizontal(mut ws: [u8], radius: u64, count: u64) needs { Host } {
+    let width = cell(mut ws, COLUMNS)
+    let rows = cell(mut ws, ROWS)
+    let row = 0u64
+    for y in 0..rows {
+        horizontal_row(mut ws, mask_at(row), wrap_add(WORK, row), width, radius, count)
+        row = wrap_add(row, width)
+    }
 }
 
-fn vertical(mut ws: [u8], radius: u64, count: u64, rgb: u64, opacity: u64) needs { Host } {
+fn shadow_weight_at(mut ws: [u8], index: u64) -> u64 needs { Host }
+    requires ws.len >= 33554432u64 && index <= 4194303u64 {
+    let blurred = std.bytes.load_u32_le(ws, wrap_add(WORK, index)).to_u64() & 255u64
+    std.bytes.load_u64_le(ws, wrap_mul(wrap_add(320u64, blurred), 8u64))
+}
+
+@overflow(wrap)
+fn vertical(mut ws: [u8], radius: u64, count: u64, rgb: u64, opacity: u64) needs { Host }
+    requires ws.len >= 33554432u64 {
     let last = sat_sub(cell(mut ws, ROWS), 1u64)
     let size = quantity(count)
     for i in 0..sat_add(count, 1u64) {
         save(mut ws, sat_add(320u64, i), single(divide(quantity(i), size)))
     }
     let top = cell(mut ws, TOP)
-    for dx in 0..draw_width(mut ws) {
-        let x = sat_add(cell(mut ws, LEFT), dx)
+    let width_px = draw_width(mut ws)
+    let height_px = draw_height(mut ws)
+    let left = cell(mut ws, LEFT)
+    let columns = cell(mut ws, COLUMNS)
+    let mode = cell(mut ws, BLEND_MODE)
+    let radius_stride = wrap_mul(radius, columns)
+    let top_row = wrap_mul(top, columns)
+    for dx in 0..width_px {
+        let x = sat_add(left, dx)
         let initial = 0u64
         for j in 0..count {
-            initial = plus(initial, shadow_weight(mut ws, x,
-                smaller(last, sat_sub(sat_add(top, j), radius))))
+            let y_init = smaller(last, sat_sub(sat_add(top, j), radius))
+            initial = plus(initial, shadow_weight_at(mut ws, wrap_add(wrap_mul(y_init, columns), x)))
         }
         let sum = initial
-        for dy in 0..draw_height(mut ws) {
+        let i = wrap_add(top_row, x)
+        for dy in 0..height_px {
             let y = sat_add(top, dy)
-            let i = pixel_index(mut ws, x, y)
-            if positive(sum) && !blocked(mut ws, i) {
-                composite(mut ws, i, rgb, times(opacity, single(divide(sum, size))))
+            if positive(sum) {
+                let at = mask_at(i)
+                if (ws[at].to_u64() & CLIPPED) == 0u64 {
+                    composite_at(mut ws, output_at(i), rgb, times(opacity, single(divide(sum, size))), mode)
+                }
             }
             let head = smaller(last, sat_add(sat_add(y, radius), 1u64))
-            sum = plus(minus(sum, shadow_weight(mut ws, x, sat_sub(y, radius))),
-                shadow_weight(mut ws, x, head))
+            let prev_index = if y >= radius { wrap_sub(i, radius_stride) } else { x }
+            let head_index = wrap_add(wrap_mul(head, columns), x)
+            sum = plus(minus(sum, shadow_weight_at(mut ws, prev_index)),
+                shadow_weight_at(mut ws, head_index))
+            i = wrap_add(i, columns)
         }
     }
 }

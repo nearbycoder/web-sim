@@ -1,0 +1,202 @@
+// Native Blood tests for the installer: SHA-256, path safety, manifest parsing
+// and install planning.
+namespace installer;
+
+fn t_manifest_text(id: str, digest: str, platform: str, engine: str, format: str, program: str) -> str {
+    "{\"id\":\"${id}\",\"name\":\"sample.${format}\",\"title\":\"sample\",\"filename\":\"sample.${format}\",\"platform\":\"${platform}\",\"engine\":\"${engine}\",\"kind\":\"${format}\",\"format\":\"${format}\",\"digest\":\"${digest}\",\"sha256\":\"${digest}\",\"revision\":\"${digest}\",\"size\":8,\"bytes\":8,\"source\":\"sample.${format}\",\"program\":\"${program}\",\"path\":\"${program}\",\"installed\":true}"
+}
+
+fn t_has(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    };
+    false
+}
+
+test "SHA-256 vectors match FIPS 180-4" {
+    assert installer.sha256.hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert installer.sha256.hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert installer.sha256.hex(std.bytes.of_str("hello world")) == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+    let a56 = std.bytes.Bytes.new();
+    for _ in 0..56u64 { a56.push_byte(97u8) };
+    assert installer.sha256.hex(a56.view_of()) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a";
+
+    let seq = std.bytes.Bytes.new();
+    for i in 0..64u64 { seq.push_byte(i.to_u8()) };
+    assert installer.sha256.hex(seq.view_of()) == "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108";
+
+    let large = std.bytes.Bytes.new();
+    for i in 0..1000u64 {
+        large.push_byte(((i * 19u64 + 7u64) & 255u64).to_u8());
+    };
+    assert installer.sha256.hex(large.view_of()) == "b004cd17c3eae35e07c508d44cb60edacf509b6938a098e714e17d16a1c5a005";
+
+    let empty = installer.sha256.digest(std.bytes.of_str(""));
+    assert empty[0] == 0xe3u8;
+    assert empty[31] == 0x55u8;
+    let abc = installer.sha256.digest(std.bytes.of_str("abc"));
+    assert abc[0] == 0xbau8;
+    assert abc[1] == 0x78u8;
+    assert abc[31] == 0xadu8;
+}
+
+test "path sanitization rejects traversal and unsafe components" {
+    assert basename("a/b/c.apk") == "c.apk";
+    assert basename("C:\\Games\\demo.ipa") == "demo.ipa";
+    assert basename("plain.apk") == "plain.apk";
+    assert stem("My App.v2.ipa") == "My App.v2";
+    assert stem("noext") == "noext";
+    assert parent_dir("x/y/manifest.json") == "x/y";
+    assert parent_dir("manifest.json") == ".";
+    assert parent_dir("/manifest.json") == "/";
+    assert parent_dir("a/b/") == "a";
+
+    assert safe_segment("My App.ipa");
+    assert safe_segment("sample-v1.zip");
+    assert !safe_segment("");
+    assert !safe_segment(".");
+    assert !safe_segment("..");
+    assert !safe_segment("a/b");
+    assert !safe_segment("a\\b");
+    assert !safe_segment("C:evil");
+
+    assert safe_artifact_path("program");
+    assert safe_artifact_path(".work/ios-apps/ios-abc/program");
+    assert safe_artifact_path("/var/lib/library/ios-abc/program");
+    assert !safe_artifact_path("");
+    assert !safe_artifact_path("/");
+    assert !safe_artifact_path("../program");
+    assert !safe_artifact_path("a/../program");
+    assert !safe_artifact_path("a/./program");
+    assert !safe_artifact_path("a//program");
+    assert !safe_artifact_path("a/program/");
+    assert !safe_artifact_path("C:/x/program");
+    assert !safe_artifact_path("a\\..\\program");
+}
+
+test "manifest parsing and validation accepts installed metadata and rejects corruption" {
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let id = "apk-${digest[0..32u64]}";
+    let text = t_manifest_text(id, digest, "android", "APK", "apk", "program");
+    let parsed = parse_manifest(text);
+    match parsed {
+        .Some(manifest) => {
+            assert manifest.id == id;
+            assert manifest.kind == "apk";
+            assert manifest.size == 8u64;
+            assert manifest.installed;
+            assert validate_manifest(manifest).is_empty();
+        },
+        .None => assert false,
+    };
+
+    match parse_manifest("{not valid json") {
+        .Some(_) => assert false,
+        .None => (),
+    };
+
+    let other = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let mismatch_text = t_manifest_text(id, digest, "android", "APK", "apk", "program")
+        .replace("\"sha256\":\"${digest}\"", "\"sha256\":\"${other}\"");
+    match parse_manifest(mismatch_text) {
+        .Some(manifest) => {
+            let errors = validate_manifest(manifest);
+            assert t_has(errors, "sha256 does not match digest");
+        },
+        .None => assert false,
+    };
+
+    let traversal_text = t_manifest_text(id, digest, "android", "APK", "apk", "../program");
+    match parse_manifest(traversal_text) {
+        .Some(manifest) => {
+            let errors = validate_manifest(manifest);
+            assert t_has(errors, "unsafe program path");
+            assert t_has(errors, "unsafe path");
+        },
+        .None => assert false,
+    };
+
+    let bad_id_text = t_manifest_text("APK-bad", digest, "android", "APK", "apk", "program");
+    match parse_manifest(bad_id_text) {
+        .Some(manifest) => {
+            let errors = validate_manifest(manifest);
+            assert t_has(errors, "invalid id");
+            assert t_has(errors, "id does not match digest");
+        },
+        .None => assert false,
+    };
+}
+
+test "install planning validates packages and computes target identity" {
+    let digest = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+    let plan = plan_install("", "../downloads/My App.APK", 128u64, true, digest);
+    assert plan.valid;
+    assert plan.error == "";
+    assert plan.kind == "APK";
+    assert plan.engine == "APK";
+    assert plan.platform == "android";
+    assert plan.format == "apk";
+    assert plan.filename == "My App.APK";
+    assert plan.title == "My App";
+    assert plan.id == "apk-${digest[0..32u64]}";
+    assert plan.root == ".work/android-apps";
+    assert plan.dir == ".work/android-apps/${plan.id}";
+    assert plan.program == ".work/android-apps/${plan.id}/program";
+
+    let ipa = plan_install("/library", "build.ipa", 64u64, true, digest);
+    assert ipa.valid;
+    assert ipa.kind == "IPA";
+    assert ipa.platform == "ios";
+    assert ipa.format == "ipa";
+    assert ipa.root == "/library/.work/ios-apps";
+    assert ipa.id == "ios-${digest[0..32u64]}";
+    assert ipa.program == "/library/.work/ios-apps/${ipa.id}/program";
+
+    let app = plan_install("", "Demo.app.zip", 1u64, true, digest);
+    assert app.valid;
+    assert app.kind == "APP";
+    assert app.engine == "APP";
+    assert app.platform == "ios";
+    assert app.format == "zip";
+    assert app.id == "ios-${digest[0..32u64]}";
+
+    let unsupported = plan_install("", "notes.txt", 10u64, true, digest);
+    assert !unsupported.valid;
+    assert unsupported.error.contains("Select an Android");
+
+    let regular = plan_install("", "game.apk", 10u64, false, digest);
+    assert !regular.valid;
+    assert regular.error == "choose a regular package file.";
+
+    let large_apk = plan_install("", "game.apk", 536870913u64, true, digest);
+    assert !large_apk.valid;
+    assert large_apk.error.contains("512 MiB");
+
+    let large_ipa = plan_install("", "game.ipa", 134217729u64, true, digest);
+    assert !large_ipa.valid;
+    assert large_ipa.error.contains("128 MiB");
+
+    let large_app = plan_install("", "game.app.zip", 134217729u64, true, digest);
+    assert !large_app.valid;
+    assert large_app.error.contains("128 MiB");
+
+    let bad_digest = plan_install("", "game.apk", 10u64, true, "xyz");
+    assert !bad_digest.valid;
+    assert bad_digest.error == "invalid SHA-256 digest";
+}
+
+test "stale cleanup classification keeps installed packages" {
+    assert stale_component(".import-123", true);
+    assert stale_component(".tmp-cache", true);
+    assert stale_component("old.tmp", false);
+    assert stale_component(".cache", true);
+    assert stale_component("import-123", false);
+    assert !stale_component("apk-0123456789abcdef0123456789abcdef", true);
+    assert !stale_component("ios-0123456789abcdef0123456789abcdef", true);
+    assert !stale_component("catalog.json", true);
+    assert !stale_component("manifest.json", false);
+    assert stale_kind(".cache-1") == "cache";
+    assert stale_kind(".import-1") == "temp";
+    assert json_quote("a\"b\\c") == "\"a\\\"b\\\\c\"";
+}

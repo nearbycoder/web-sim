@@ -1,0 +1,701 @@
+// Pure zero-unsafe, zero-host-import Studio host helpers for Web Sim.
+// Extracted from studio/host/project.mjs, studio/host/artifacts.mjs and
+// studio/host/assets.mjs: source-path validation and classification,
+// deterministic file-tree ordering, artifact SHA-256 digests and metadata,
+// and asset extension/MIME lookup.
+namespace studio_host_project;
+
+const U32_MAX: u32 = 4294967295u32;
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn write_slice(data: [u8], start: u64, end: u64, mut out: [u8]) -> u32 {
+    if start >= end || start >= data.len() || start >= out.len() { return 0u32 }
+    let stop = if end > data.len() { data.len() } else { end };
+    let n = stop - start;
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[start + i] };
+    count.to_u32()
+}
+
+fn eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn starts_with(data: [u8], prefix: str) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix.byte(i) { return false }
+    };
+    true
+}
+
+fn ends_with(data: [u8], suffix: str) -> bool {
+    let n = suffix.len();
+    if data.len() < n { return false }
+    let off = data.len() - n;
+    for i in 0..n {
+        if data[off + i] != suffix.byte(i) { return false }
+    };
+    true
+}
+
+fn range_starts_with(data: [u8], start: u64, end: u64, prefix: str) -> bool {
+    if end < start || start > data.len() || end > data.len() { return false }
+    if end - start < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[start + i] != prefix.byte(i) { return false }
+    };
+    true
+}
+
+fn range_ends_with(data: [u8], start: u64, end: u64, suffix: str) -> bool {
+    if end < start || start > data.len() || end > data.len() { return false }
+    let n = suffix.len();
+    if end - start < n { return false }
+    let off = end - n;
+    for i in 0..n {
+        if data[off + i] != suffix.byte(i) { return false }
+    };
+    true
+}
+
+fn range_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || start > data.len() || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Project source paths: validation, classification and ordering
+
+fn platform_kind(os: [u8]) -> u64 {
+    if eq_str(os, "ios") { return 1u64 }
+    if eq_str(os, "android") { return 2u64 }
+    0u64
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_word(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == 95u8
+}
+
+fn is_word_dash(c: u8) -> bool {
+    is_word(c) || c == 45u8
+}
+
+fn segment_reserved(data: [u8], start: u64, end: u64) -> bool {
+    range_eq_str(data, start, end, "__proto__") ||
+        range_eq_str(data, start, end, "constructor") ||
+        range_eq_str(data, start, end, "prototype")
+}
+
+fn valid_segment(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end > data.len() || end - start > 128u64 { return false }
+    if segment_reserved(data, start, end) { return false }
+    if data[end - 1u64] == 46u8 { return false }
+    let first = data[start];
+    if !(is_alpha(first) || first == 95u8) { return false }
+    let i = start + 1u64;
+    while i < end {
+        let c = data[i];
+        if !(is_word(c) || c == 46u8 || c == 45u8) { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+fn android_resource_xml(name: [u8]) -> bool {
+    if !starts_with(name, "res/") { return false }
+    let sep = U32_MAX.to_u64();
+    let i = 4u64;
+    while i < name.len() {
+        if name[i] == 47u8 {
+            sep = i;
+            break
+        };
+        if !is_word_dash(name[i]) { return false }
+        i = i + 1u64;
+    };
+    if sep == U32_MAX.to_u64() || sep == 4u64 { return false }
+    let stem_start = sep + 1u64;
+    if name.len() < stem_start + 5u64 { return false }
+    if !ends_with(name, ".xml") { return false }
+    let stem_end = name.len() - 4u64;
+    if stem_end <= stem_start { return false }
+    let j = stem_start;
+    while j < stem_end {
+        if !is_word(name[j]) { return false }
+        j = j + 1u64;
+    };
+    true
+}
+
+fn valid_path_range(os: [u8], data: [u8], start: u64, end: u64) -> bool {
+    let kind = platform_kind(os);
+    if kind == 0u64 || end < start || end > data.len() { return false }
+    if end - start > 128u64 || end == start { return false }
+    let seg = start;
+    let i = start;
+    while i < end {
+        if data[i] == 47u8 {
+            if !valid_segment(data, seg, i) { return false }
+            seg = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    if !valid_segment(data, seg, end) { return false }
+    if kind == 1u64 {
+        return range_ends_with(data, start, end, ".swift") ||
+            range_ends_with(data, start, end, ".m") ||
+            range_ends_with(data, start, end, ".h")
+    };
+    range_eq_str(data, start, end, "AndroidManifest.xml") ||
+        range_ends_with(data, start, end, ".java") ||
+        range_ends_with(data, start, end, ".kt") ||
+        android_resource_xml_range(data, start, end)
+}
+
+fn android_resource_xml_range(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end - start > 128u64 { return false }
+    let rel = data[start..end];
+    android_resource_xml(rel)
+}
+
+@export("valid_path")
+pub fn valid_path(os: [u8], name: [u8]) -> bool {
+    valid_path_range(os, name, 0u64, name.len())
+}
+
+@export("valid_project_path")
+pub fn valid_project_path(os: [u8], name: [u8]) -> bool {
+    valid_path(os, name)
+}
+
+@export("classify_path")
+pub fn classify_path(os: [u8], name: [u8]) -> u64 {
+    if !valid_path(os, name) { return 0u64 }
+    let kind = platform_kind(os);
+    if kind == 1u64 {
+        if ends_with(name, ".swift") { return 1u64 }
+        if ends_with(name, ".m") { return 2u64 }
+        return 3u64
+    };
+    if eq_str(name, "AndroidManifest.xml") { return 4u64 }
+    if ends_with(name, ".java") { return 5u64 }
+    if ends_with(name, ".kt") { return 6u64 }
+    7u64
+}
+
+@export("classify_project_path")
+pub fn classify_project_path(os: [u8], name: [u8]) -> u64 {
+    classify_path(os, name)
+}
+
+fn compare_ranges(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> i64 {
+    if a1 > a.len() || b1 > b.len() || a0 > a1 || b0 > b1 { return 0i64 }
+    let an = a1 - a0;
+    let bn = b1 - b0;
+    let n = if an < bn { an } else { bn };
+    for i in 0..n {
+        let av = a[a0 + i];
+        let bv = b[b0 + i];
+        if av < bv { return -1i64 }
+        if av > bv { return 1i64 }
+    };
+    if an < bn { -1i64 }
+    else if an > bn { 1i64 }
+    else { 0i64 }
+}
+
+@export("compare_paths")
+pub fn compare_paths(a: [u8], b: [u8]) -> i64 {
+    compare_ranges(a, 0u64, a.len(), b, 0u64, b.len())
+}
+
+@export("compare_project_paths")
+pub fn compare_project_paths(a: [u8], b: [u8]) -> i64 {
+    compare_paths(a, b)
+}
+
+@export("sort_paths")
+pub fn sort_paths(os: [u8], joined: [u8], mut out: [u8]) -> u32 {
+    let spans = Vec.new<(u64, u64)>();
+    let start = 0u64;
+    let i = 0u64;
+    while i < joined.len() {
+        if joined[i] == 0u8 {
+            if valid_path_range(os, joined, start, i) { spans.push((start, i)) };
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    if start < joined.len() && valid_path_range(os, joined, start, joined.len()) {
+        spans.push((start, joined.len()));
+    };
+    spans.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
+        let c = compare_ranges(joined, a.0, a.1, joined, b.0, b.1);
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    };
+    let pos = 0u64;
+    for k in 0..spans.len() {
+        if k > 0u64 && pos < out.len() {
+            out[pos] = 0u8;
+            pos = pos + 1u64;
+        };
+        let span = spans[k];
+        let j = span.0;
+        while j < span.1 && pos < out.len() {
+            out[pos] = joined[j];
+            pos = pos + 1u64;
+            j = j + 1u64;
+        };
+    };
+    pos.to_u32()
+}
+
+@export("filter_sort_paths")
+pub fn filter_sort_paths(os: [u8], joined: [u8], mut out: [u8]) -> u32 {
+    sort_paths(os, joined, mut out)
+}
+
+@export("sorted_paths")
+pub fn sorted_paths(os: [u8], joined: [u8], mut out: [u8]) -> u32 {
+    sort_paths(os, joined, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 streaming and one-shot digests, artifact metadata helpers
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+];
+
+struct ShaState {
+    h: [u32; 8],
+    buf: [u8; 64],
+    used: u64,
+    total: u64,
+}
+
+const SHA_STATE_BYTES: u64 = 128u64;
+const SHA_H_OFF: u64 = 0u64;
+const SHA_BUF_OFF: u64 = 32u64;
+const SHA_USED_OFF: u64 = 96u64;
+const SHA_TOTAL_OFF: u64 = 104u64;
+
+@overflow(wrap)
+fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+fn read_be_u32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32) | (data[off + 1u64].to_u32() << 16u32) |
+        (data[off + 2u64].to_u32() << 8u32) | data[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+fn write_be_u32(mut out: [u8], off: u64, value: u32) {
+    out[off] = ((value >> 24u32) & 255u32).to_u8();
+    out[off + 1u64] = ((value >> 16u32) & 255u32).to_u8();
+    out[off + 2u64] = ((value >> 8u32) & 255u32).to_u8();
+    out[off + 3u64] = (value & 255u32).to_u8();
+}
+
+@overflow(wrap)
+fn write_be_u64(mut out: [u8], off: u64, value: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        out[off + i] = ((value >> ((7u64 - i) * 8u64)) & 255u64).to_u8();
+        i = i + 1u64;
+    };
+}
+
+fn read_le_u32(data: [u8], off: u64) -> u32 {
+    data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32) |
+        (data[off + 2u64].to_u32() << 16u32) | (data[off + 3u64].to_u32() << 24u32)
+}
+
+fn write_le_u32(mut out: [u8], off: u64, value: u32) {
+    out[off] = (value & 255u32).to_u8();
+    out[off + 1u64] = ((value >> 8u32) & 255u32).to_u8();
+    out[off + 2u64] = ((value >> 16u32) & 255u32).to_u8();
+    out[off + 3u64] = ((value >> 24u32) & 255u32).to_u8();
+}
+
+fn read_le_u64(data: [u8], off: u64) -> u64 {
+    let value = 0u64;
+    for i in 0..8u64 {
+        value = value | (data[off + i].to_u64() << (i * 8u64));
+    };
+    value
+}
+
+fn write_le_u64(mut out: [u8], off: u64, value: u64) {
+    for i in 0..8u64 {
+        out[off + i] = ((value >> (i * 8u64)) & 255u64).to_u8();
+    };
+}
+
+@overflow(wrap)
+fn sha256_compress(mut h: [u32; 8], block: [u8]) {
+    let w = [0u32; 64];
+    for i in 0..16u64 { w[i] = read_be_u32(block, i * 4u64) };
+    for i in 16..64u64 {
+        let a15 = w[i - 15u64];
+        let a2 = w[i - 2u64];
+        let s0 = rotr32(a15, 7u32) ^ rotr32(a15, 18u32) ^ (a15 >> 3u32);
+        let s1 = rotr32(a2, 17u32) ^ rotr32(a2, 19u32) ^ (a2 >> 10u32);
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1;
+    };
+    let a = h[0];
+    let b = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    let f = h[5];
+    let g = h[6];
+    let hh = h[7];
+    for i in 0..64u64 {
+        let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32);
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g);
+        let t1 = hh + s1 + ch + SHA256_K[i] + w[i];
+        let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 + maj;
+        hh = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    };
+    h[0] = h[0] + a;
+    h[1] = h[1] + b;
+    h[2] = h[2] + c;
+    h[3] = h[3] + d;
+    h[4] = h[4] + e;
+    h[5] = h[5] + f;
+    h[6] = h[6] + g;
+    h[7] = h[7] + hh;
+}
+
+fn sha256_init() -> ShaState {
+    ShaState {
+        h: [
+            0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+            0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+        ],
+        buf: [0u8; 64],
+        used: 0u64,
+        total: 0u64,
+    }
+}
+
+fn sha256_absorb_block(mut st: ShaState, block: [u8]) {
+    let h = st.h;
+    sha256_compress(mut h, block);
+    st.h = h;
+}
+
+@overflow(wrap)
+fn sha256_update(mut st: ShaState, data: [u8]) {
+    st.total = st.total + data.len();
+    let n = data.len();
+    let i = 0u64;
+    if st.used > 0u64 {
+        while i < n && st.used < 64u64 {
+            st.buf[st.used] = data[i];
+            st.used = st.used + 1u64;
+            i = i + 1u64;
+        };
+        if st.used == 64u64 {
+            let block = st.buf;
+            sha256_absorb_block(mut st, block);
+            st.used = 0u64;
+        };
+    };
+    while i + 64u64 <= n {
+        let block = data[i..i + 64u64];
+        sha256_absorb_block(mut st, block);
+        i = i + 64u64;
+    };
+    while i < n {
+        st.buf[st.used] = data[i];
+        st.used = st.used + 1u64;
+        i = i + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn sha256_final(mut st: ShaState) -> [u8; 32] {
+    let bits = st.total * 8u64;
+    st.buf[st.used] = 128u8;
+    st.used = st.used + 1u64;
+    if st.used > 56u64 {
+        while st.used < 64u64 {
+            st.buf[st.used] = 0u8;
+            st.used = st.used + 1u64;
+        };
+        let block = st.buf;
+        sha256_absorb_block(mut st, block);
+        st.used = 0u64;
+    };
+    while st.used < 56u64 {
+        st.buf[st.used] = 0u8;
+        st.used = st.used + 1u64;
+    };
+    let block = st.buf;
+    write_be_u64(mut block, 56u64, bits);
+    sha256_absorb_block(mut st, block);
+    let out = [0u8; 32];
+    for i in 0..8u64 {
+        write_be_u32(mut out, i * 4u64, st.h[i]);
+    };
+    out
+}
+
+fn sha256_digest(data: [u8]) -> [u8; 32] {
+    let st = sha256_init();
+    sha256_update(mut st, data);
+    sha256_final(mut st)
+}
+
+fn hex_byte(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn write_hex_digest(digest: [u8; 32], mut out: [u8]) -> u32 {
+    if out.len() < 64u64 { return 0u32 }
+    for i in 0..32u64 {
+        let b = digest[i];
+        out[i * 2u64] = hex_byte((b >> 4u8) & 15u8);
+        out[i * 2u64 + 1u64] = hex_byte(b & 15u8);
+    };
+    64u32
+}
+
+fn load_state(ws: [u8]) -> ShaState {
+    let h = [0u32; 8];
+    for i in 0..8u64 { h[i] = read_le_u32(ws, SHA_H_OFF + i * 4u64) };
+    let buf = [0u8; 64];
+    for i in 0..64u64 { buf[i] = ws[SHA_BUF_OFF + i] };
+    ShaState {
+        h: h,
+        buf: buf,
+        used: read_le_u64(ws, SHA_USED_OFF),
+        total: read_le_u64(ws, SHA_TOTAL_OFF),
+    }
+}
+
+fn store_state(mut ws: [u8], st: ShaState) {
+    for i in 0..8u64 { write_le_u32(mut ws, SHA_H_OFF + i * 4u64, st.h[i]) };
+    for i in 0..64u64 { ws[SHA_BUF_OFF + i] = st.buf[i] };
+    write_le_u64(mut ws, SHA_USED_OFF, st.used);
+    write_le_u64(mut ws, SHA_TOTAL_OFF, st.total);
+}
+
+@export("artifact_digest_begin")
+pub fn artifact_digest_begin(mut ws: [u8]) -> bool {
+    if ws.len() < SHA_STATE_BYTES { return false }
+    let st = sha256_init();
+    store_state(mut ws, st);
+    true
+}
+
+@export("artifact_digest_update")
+pub fn artifact_digest_update(mut ws: [u8], off: u64, len: u64) -> bool {
+    if ws.len() < SHA_STATE_BYTES || off < SHA_STATE_BYTES || off > ws.len() { return false }
+    if len > ws.len() - off { return false }
+    let st = load_state(ws);
+    if len > 0u64 {
+        let data = ws[off..off + len];
+        sha256_update(mut st, data);
+    };
+    store_state(mut ws, st);
+    true
+}
+
+@export("artifact_digest_final")
+pub fn artifact_digest_final(mut ws: [u8], mut out: [u8]) -> u32 {
+    if ws.len() < SHA_STATE_BYTES || out.len() < 64u64 { return 0u32 }
+    let st = load_state(ws);
+    let digest = sha256_final(mut st);
+    write_hex_digest(digest, mut out)
+}
+
+@export("artifact_digest")
+pub fn artifact_digest(data: [u8], mut out: [u8]) -> u32 {
+    let digest = sha256_digest(data);
+    write_hex_digest(digest, mut out)
+}
+
+@export("artifact_hash")
+pub fn artifact_hash(data: [u8], mut out: [u8]) -> u32 {
+    artifact_digest(data, mut out)
+}
+
+@export("sha256_hex")
+pub fn sha256_hex(data: [u8], mut out: [u8]) -> u32 {
+    artifact_digest(data, mut out)
+}
+
+@export("artifact_manifest_id")
+pub fn artifact_manifest_id(id: [u8], mut out: [u8]) -> u32 {
+    let prefix = "studio-";
+    let pos = 0u64;
+    let i = 0u64;
+    while i < prefix.len() && pos < out.len() {
+        out[pos] = prefix.byte(i);
+        pos = pos + 1u64;
+        i = i + 1u64;
+    };
+    let j = 0u64;
+    while j < id.len() && pos < out.len() {
+        out[pos] = id[j];
+        pos = pos + 1u64;
+        j = j + 1u64;
+    };
+    pos.to_u32()
+}
+
+@export("manifest_id")
+pub fn manifest_id(id: [u8], mut out: [u8]) -> u32 {
+    artifact_manifest_id(id, mut out)
+}
+
+@export("artifact_allowed")
+pub fn artifact_allowed(size: u64, max_bytes: u64) -> bool {
+    size <= max_bytes
+}
+
+@export("artifact_size_ok")
+pub fn artifact_size_ok(size: u64, max_bytes: u64) -> bool {
+    artifact_allowed(size, max_bytes)
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > 18446744073709551615u64 - b { 18446744073709551615u64 } else { a + b }
+}
+
+@export("artifact_expired")
+pub fn artifact_expired(created: u64, ttl: u64, now: u64) -> bool {
+    now >= sat_add_u64(created, ttl)
+}
+
+@export("artifact_fresh")
+pub fn artifact_fresh(created: u64, ttl: u64, now: u64) -> bool {
+    !artifact_expired(created, ttl, now)
+}
+
+@export("artifact_default_max_bytes")
+pub fn artifact_default_max_bytes() -> u64 { 268435456u64 }
+
+@export("artifact_default_limit")
+pub fn artifact_default_limit() -> u64 { 32u64 }
+
+@export("artifact_default_ttl")
+pub fn artifact_default_ttl() -> u64 { 1800000u64 }
+
+// ---------------------------------------------------------------------------
+// Asset extension and MIME lookup
+
+// Mirrors node:path extname on the last path segment. Returns the index of
+// the extension dot and the end of the path, or (0, 0) when there is none.
+fn extension_bounds(path: [u8]) -> (u64, u64) {
+    let dot = 0u64;
+    let has_dot = false;
+    let seg_start = 0u64;
+    let i = 0u64;
+    while i < path.len() {
+        let c = path[i];
+        if c == 47u8 {
+            seg_start = i + 1u64;
+            has_dot = false;
+        } else if c == 46u8 {
+            dot = i;
+            has_dot = true;
+        };
+        i = i + 1u64;
+    };
+    if !has_dot { return (0u64, 0u64) }
+    if dot == seg_start { return (0u64, 0u64) }
+    (dot, path.len())
+}
+
+@export("asset_extension")
+pub fn asset_extension(path: [u8], mut out: [u8]) -> u32 {
+    let span = extension_bounds(path);
+    if span.1 == 0u64 { return 0u32 }
+    write_slice(path, span.0, span.1, mut out)
+}
+
+fn ext_type(ext: [u8]) -> str {
+    if eq_str(ext, ".js") { return "text/javascript; charset=utf-8" }
+    if eq_str(ext, ".css") { return "text/css; charset=utf-8" }
+    if eq_str(ext, ".html") { return "text/html; charset=utf-8" }
+    if eq_str(ext, ".woff2") { return "font/woff2" }
+    if eq_str(ext, ".wasm") { return "application/wasm" }
+    if eq_str(ext, ".svg") { return "image/svg+xml" }
+    ""
+}
+
+@export("asset_type")
+pub fn asset_type(path: [u8], mut out: [u8]) -> u32 {
+    let span = extension_bounds(path);
+    if span.1 == 0u64 { return 0u32 }
+    let ext = path[span.0..span.1];
+    let kind = ext_type(ext);
+    if kind.len() == 0u64 { return 0u32 }
+    write_str(kind, mut out)
+}
+
+@export("asset_mime")
+pub fn asset_mime(path: [u8], mut out: [u8]) -> u32 {
+    let span = extension_bounds(path);
+    if span.1 != 0u64 {
+        let ext = path[span.0..span.1];
+        let kind = ext_type(ext);
+        if kind.len() != 0u64 { return write_str(kind, mut out) }
+    };
+    write_str("application/octet-stream", mut out)
+}

@@ -6,9 +6,12 @@ import { stepFor } from './steps.mjs'
 import { testEditor } from './editor'
 import {
   buildAppMetadata, buildPaletteCommands, filterCommands, filterLogEntries, inspectBuildFile,
-  makeLogEntry, parseStudioQuery, safeAreaInsets, shareableStudioUrl,
+  makeLogEntry, parseStudioQuery, safeAreaInsets,
 } from './studio-kit.mjs'
+import makeStudioPagesMain from '../../runtime/wasm/studio-pages-main.mjs'
 import type { Control } from '../../web/types'
+
+const pages=makeStudioPagesMain({})
 
 type Entry={key:string,source:Sample|File,title:string,icon?:string}
 const samples:Entry[]=examples.map(item=>({key:item.key,source:item,title:item.label}))
@@ -45,7 +48,7 @@ if(bootQuery.device){
 function notice(text:string) {
   const el=byId('toast')
   el.hidden=false
-  el.textContent=text.slice(0,320)
+  el.textContent=pages.format_toast(text)
   clearTimeout(timer)
   timer=window.setTimeout(()=>{el.hidden=true},4000)
 }
@@ -107,7 +110,7 @@ function renderLog() {
   }
   list.replaceChildren(fragment)
   empty.hidden=visible.length>0
-  byId('log-count').textContent=logEntries.length+' event'+(logEntries.length===1?'':'s')
+  byId('log-count').textContent=pages.format_event_count(logEntries.length)
 }
 function setMini(open:boolean) {
   miniOpen=open
@@ -153,7 +156,7 @@ function action(command:string) {
     if(!sim.device.inner)throw Error('Select a foldable device first.')
     sim.unfolded=!sim.unfolded;sim.resize()
   }
-  if(command==='appearance'){sim.setAppearance(sim.dark?'light':'dark')}
+  if(command==='appearance'){sim.setAppearance(pages.toggle_appearance(sim.dark))}
   if(command==='sound'){sim.muted=!sim.muted;sim.syncAudio()}
   if(command==='back'){
     if(sim.device.os!=='android')throw Error('Back requires an Android device.')
@@ -173,12 +176,11 @@ function syncControls() {
   const live=sim.running&&!loading&&!failed
   const mode=sim.appearanceMode
   for(const b of nodes<HTMLButtonElement>('#ctrl-appearance [data-appearance]')){
-    b.setAttribute('aria-pressed',String(b.dataset.appearance===mode))
+    b.setAttribute('aria-pressed',String(pages.appearance_pressed(b.dataset.appearance??'',mode)))
   }
   const scale=sim.fontScale
   const scaleButtons=Array.from(nodes<HTMLButtonElement>('#ctrl-font-scale [data-scale]'))
-  const closest=scaleButtons.reduce((best,b)=>
-    Math.abs(Number(b.dataset.scale)-scale)<Math.abs(Number(best.dataset.scale)-scale)?b:best,scaleButtons[1]??scaleButtons[0])
+  const closest=scaleButtons[Number(pages.closest_font_scale_index(scale,scaleButtons.map(b=>b.dataset.scale??'0').join('|')))]??scaleButtons[0]
   for(const b of scaleButtons)b.setAttribute('aria-pressed',String(b===closest))
   button('ctrl-reduce-motion').setAttribute('aria-checked',String(sim.reduceMotion))
   button('ctrl-layout-bounds').setAttribute('aria-checked',String(sim.layoutBounds))
@@ -193,7 +195,7 @@ function syncControls() {
   if(Array.from(localeSelect.options).some(opt=>opt.value===sim.locale)){
     localeSelect.value=sim.locale
   }
-  const hourMode=sim.hour24===true?'24':sim.hour24===false?'12':'auto'
+  const hourMode=pages.hour_mode(sim.hour24===true?1:sim.hour24===false?0:-1)
   for(const b of nodes<HTMLButtonElement>('#ctrl-hour24 [data-hour24]')){
     b.setAttribute('aria-pressed',String(b.dataset.hour24===hourMode))
   }
@@ -201,8 +203,8 @@ function syncControls() {
   for(const b of nodes<HTMLButtonElement>('#ctrl-location-route [data-route]')){
     b.setAttribute('aria-pressed',String(b.dataset.route===activeRoute))
   }
-  const activeOverrides=sim.layoutBounds||sim.softKeyboard||sim.reduceMotion||Math.abs(sim.fontScale-1)>0.01||
-    sim.locale!=='en-US'||sim.hour24!==null||sim.appearanceMode==='system'||activeRoute!=='off'
+  const overrideFlags=(sim.layoutBounds?1:0)|(sim.softKeyboard?2:0)|(sim.reduceMotion?4:0)|(sim.hour24===null?8:0)
+  const activeOverrides=pages.has_active_overrides(overrideFlags,sim.fontScale,sim.locale,sim.appearanceMode,activeRoute)
   controlsToggle.dataset.active=String(activeOverrides)
   for(const id of ['ctrl-shake','ctrl-bio-match','ctrl-bio-fail','ctrl-soft-keyboard']){
     button(id).disabled=!live||sim.paused
@@ -233,7 +235,7 @@ locationPreset.onchange=()=>{
   if(id==='custom')return
   try{
     const loc=sim.setLocation(id)
-    notice('Location set to '+loc.name)
+    notice(pages.format_location_name(loc.name))
   }catch(error){notice(message(error))}
 }
 function applyCustomLocation() {
@@ -244,7 +246,7 @@ function applyCustomLocation() {
   }
   try{
     const loc=sim.setLocation({latitude:lat,longitude:lon,name:'Custom',preset:'custom'})
-    notice('Location set to '+loc.latitude.toFixed(4)+', '+loc.longitude.toFixed(4))
+    notice(pages.format_location_coordinates(loc.latitude,loc.longitude))
   }catch(error){notice(message(error))}
 }
 button('ctrl-location-apply').onclick=applyCustomLocation
@@ -252,7 +254,7 @@ for(const field of [latInput,lonInput])field.onkeydown=e=>{if(e.key==='Enter'){e
 for(const b of nodes<HTMLButtonElement>('#ctrl-location-route [data-route]'))b.onclick=()=>{
   try{
     const route=sim.setRoute(b.dataset.route as LocationRouteId)
-    notice(route==='off'?'GPX route stopped':'GPX route: '+(b.textContent||route))
+    notice(pages.format_route_notice(route,b.textContent||''))
   }catch(error){notice(message(error))}
 }
 localeSelect.onchange=()=>{
@@ -270,12 +272,12 @@ button('ctrl-shake').onclick=()=>{
 button('ctrl-bio-match').onclick=()=>{
   if(!sim.running||sim.paused)return
   const outcome=sim.biometrics(true)
-  notice((outcome.kind==='faceId'?'Face ID':'Touch ID')+' matched')
+  notice(pages.format_biometric(outcome.kind,true))
 }
 button('ctrl-bio-fail').onclick=()=>{
   if(!sim.running||sim.paused)return
   const outcome=sim.biometrics(false)
-  notice((outcome.kind==='faceId'?'Face ID':'Touch ID')+' failed')
+  notice(pages.format_biometric(outcome.kind,false))
 }
 for(const name of ['rotate','fold','appearance','sound','pause','back','restart']) {
   button(name).onclick=()=>{
@@ -326,14 +328,13 @@ function renderAppInfo() {
 button('refresh-info').onclick=()=>renderAppInfo()
 
 async function copyShareableLink() {
-  const target=shareableStudioUrl(location.href,{
-    device:sim.device.id,
-    theme:document.documentElement.dataset.theme==='dark'?'dark':'light',
-    orientation:sim.display.landscape?'landscape':'portrait',
+  const target=pages.sync_url_state(location.href,
+    sim.device.id,
+    document.documentElement.dataset.theme==='dark'?'dark':'light',
+    sim.display.landscape?'landscape':'portrait',
     tab,
-    app:current.source instanceof File?null:current.source.key,
-    inspector:drawer==='tools',
-  })
+    current.source instanceof File?'':current.source.key,
+    drawer==='tools')
   try{
     if(!navigator.clipboard?.writeText)throw new Error('Clipboard unavailable')
     await navigator.clipboard.writeText(target)
@@ -387,7 +388,7 @@ function syncPaletteSelection() {
 }
 function renderPalette() {
   paletteItems=filterCommands(paletteCommands(),paletteInput.value).slice(0,80)
-  paletteIndex=Math.max(0,Math.min(paletteIndex,paletteItems.length-1))
+  paletteIndex=Number(pages.clamp_palette_index(paletteIndex,paletteItems.length))
   const fragment=document.createDocumentFragment()
   paletteItems.forEach((item,index)=>{
     const row=tag('li')
@@ -423,41 +424,36 @@ function openPalette() {
 }
 function runPaletteItem(item:ReturnType<typeof buildPaletteCommands>[number]) {
   palette.close()
-  const action=item.action
-  if(action==='rotate')button('rotate').click()
-  else if(action.startsWith('appearance:')){
-    try{sim.setAppearance(action.split(':')[1] as AppearanceMode,systemColorScheme.matches)}
+  const route=JSON.parse(pages.route_palette_action(item.action)) as {kind:string,value:string}
+  const action=route.value
+  if(route.kind==='rotate')button('rotate').click()
+  else if(route.kind==='appearance'){
+    try{sim.setAppearance(action as AppearanceMode,systemColorScheme.matches)}
     catch(error){notice(message(error))}
-  }else if(action==='safe-grid')toggleSafeGrid()
-  else if(action==='layout-bounds'){
+  }else if(route.kind==='safe-grid')toggleSafeGrid()
+  else if(route.kind==='layout-bounds'){
     if(sim.running&&!loading&&!failed)sim.setLayoutBounds(!sim.layoutBounds)
-  }else if(action==='panel:info'){
+  }else if(route.kind==='panel'){
     if(!wide.matches){expand(false);showDrawer('tools')}
-    selectTab('info')
-  }else if(action==='panel:inspect'){
-    if(!wide.matches){expand(false);showDrawer('tools')}
-    selectTab('inspect')
-  }else if(action==='panel:data'){
-    if(!wide.matches){expand(false);showDrawer('tools')}
-    selectTab('data')
-  }else if(action==='console')setMini(!miniOpen)
-  else if(action==='snapshot:export')button('export-data').click()
-  else if(action==='snapshot:import')button('import-data').click()
-  else if(action==='data:clear')button('clear-data').click()
-  else if(action==='share')void copyShareableLink()
-  else if(action.startsWith('app:')){
-    const sample=samples.find(entry=>entry.key===action.slice(4))
+    selectTab(action)
+  }else if(route.kind==='console')setMini(!miniOpen)
+  else if(route.kind==='snapshot-export')button('export-data').click()
+  else if(route.kind==='snapshot-import')button('import-data').click()
+  else if(route.kind==='data-clear')button('clear-data').click()
+  else if(route.kind==='share')void copyShareableLink()
+  else if(route.kind==='app'){
+    const sample=samples.find(entry=>entry.key===action)
     if(sample){
       showDrawer()
       void launch(sample)
     }
-  }else if(action.startsWith('device:')){
-    const model=models.find(entry=>entry.id===action.slice(7))
+  }else if(route.kind==='device'){
+    const model=models.find(entry=>entry.id===action)
     if(model){
       editor.cancel()
       if(model.os!==sim.device.os)sim.setOS(model.os)
       sim.choose(model)
-      notice('Switched to '+model.name)
+      notice(pages.format_device_switch(model.name))
       logEvent('console',{level:'info',message:'Device switched to '+model.name})
     }
   }
@@ -467,10 +463,10 @@ paletteInput.oninput=()=>{paletteIndex=0;renderPalette()}
 palette.onkeydown=e=>{
   if(e.key==='ArrowDown'){
     e.preventDefault()
-    if(paletteItems.length){paletteIndex=(paletteIndex+1)%paletteItems.length;syncPaletteSelection()}
+    if(paletteItems.length){paletteIndex=Number(pages.step_palette_index(paletteIndex,paletteItems.length,1));syncPaletteSelection()}
   }else if(e.key==='ArrowUp'){
     e.preventDefault()
-    if(paletteItems.length){paletteIndex=(paletteIndex-1+paletteItems.length)%paletteItems.length;syncPaletteSelection()}
+    if(paletteItems.length){paletteIndex=Number(pages.step_palette_index(paletteIndex,paletteItems.length,-1));syncPaletteSelection()}
   }else if(e.key==='Enter'&&paletteItems.length){
     e.preventDefault()
     runPaletteItem(paletteItems[paletteIndex])
@@ -490,19 +486,22 @@ function showDrawer(which='') {
   if(which&&controlsOpen)showControls(false)
   if(which&&!drawer && document.activeElement instanceof HTMLElement)opener=document.activeElement
   drawer=which
+  const geometry=JSON.parse(pages.drawer_geometry(window.innerWidth,drawer)) as {
+    open:boolean,apps:boolean,tools:boolean,scrimHidden:boolean,previewInert:boolean,
+    libraryInert:boolean,toolsInert:boolean,focus:string,pressed:string,
+  }
   document.body.dataset.drawer=drawer
-  byId('scrim').hidden=!drawer
-  const apps=drawer==='apps', tools=drawer==='tools'
-  button('apps-toggle').setAttribute('aria-expanded',String(apps))
-  button('tools-toggle').setAttribute('aria-expanded',String(tools))
-  byId('preview').inert=!!drawer
-  for(const el of nodes<HTMLElement>('header,.mobile'))el.inert=!!drawer
-  byId('library').inert=tools
-  byId('tools').inert=apps
+  byId('scrim').hidden=geometry.scrimHidden
+  button('apps-toggle').setAttribute('aria-expanded',String(geometry.apps))
+  button('tools-toggle').setAttribute('aria-expanded',String(geometry.tools))
+  byId('preview').inert=geometry.previewInert
+  for(const el of nodes<HTMLElement>('header,.mobile'))el.inert=geometry.previewInert
+  byId('library').inert=geometry.libraryInert
+  byId('tools').inert=geometry.toolsInert
   for(const el of nodes('[data-drawer]:is(button)'))el.setAttribute('aria-pressed',
-    String(el.dataset.drawer===(apps?'apps':tools?'tests':'preview')))
-  if(tools)scan(true)
-  if(drawer)button(apps?'close-library':'close-tools').focus({preventScroll:true})
+    String(el.dataset.drawer===geometry.pressed))
+  if(geometry.tools)scan(true)
+  if(geometry.open)button(geometry.focus).focus({preventScroll:true})
   else if(opener){
     opener.focus({preventScroll:true})
     opener=undefined
@@ -524,62 +523,45 @@ active.onclick=()=>{
 }
 for(const b of nodes<HTMLButtonElement>('.mobile button'))b.onclick=()=>{
   expand(false)
-  showDrawer(b.dataset.drawer==='apps'?'apps':b.dataset.drawer==='tests'?'tools':'')
+  showDrawer(pages.mobile_drawer_target(b.dataset.drawer??''))
 }
 for(const size of [wide,small])size.onchange=()=>showDrawer()
 window.addEventListener('keydown',e=>{
-  const mod=e.ctrlKey||e.metaKey
-  if(mod&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='k'){
-    e.preventDefault()
-    if(palette.open)palette.close()
-    else if(!dialog.open&&!guide.open)openPalette()
-    return
-  }
-  if(dialog.open||palette.open)return
-  if(guide.open){
-    if(e.key==='?'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();guide.close()}
-    return
-  }
-  if(e.key==='Escape'){
-    if(miniOpen)setMini(false)
-    else if(controlsOpen)showControls(false)
-    else if(drawer)showDrawer()
-    else if(document.body.classList.contains('expanded'))expand(false)
-    return
-  }
-  if(mod&&!e.altKey&&e.shiftKey&&e.key.toLowerCase()==='k'){
-    e.preventDefault()
-    if(sim.running&&!loading&&!failed&&!sim.paused)sim.toggleSoftKeyboard()
-    return
-  }
-  if(mod&&!e.altKey&&e.key==='Enter'&&!e.defaultPrevented){
-    const runBtn=button('run')
-    if(!runBtn.disabled&&!runBtn.hidden){e.preventDefault();runBtn.click()}
-    return
-  }
-  if(mod||e.altKey||e.isComposing)return
+  const modifiers=(e.ctrlKey?1:0)|(e.metaKey?2:0)|(e.altKey?4:0)|(e.shiftKey?8:0)|
+    (e.isComposing?16:0)|(e.defaultPrevented?32:0)
+  const live=sim.running&&!loading&&!failed
   const target=e.target as HTMLElement|null
   const plane=byId('plane')
-  if(target&&(target===plane||plane.contains(target)||target.isContentEditable||
-    /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName)))return
-  const key=e.key.toLowerCase()
-  if(e.key==='?'){e.preventDefault();showGuide()}
-  else if(key==='o'){e.preventDefault();button('rotate').click()}
-  else if(key==='u'){
-    e.preventDefault()
-    const foldBtn=button('fold')
-    if(!foldBtn.hidden)foldBtn.click()
-    else notice('Select a foldable device first.')
-  }else if(key==='i'){e.preventDefault();showControls(!controlsOpen)}
-  else if(key==='b'){
-    e.preventDefault()
-    if(sim.running&&!loading&&!failed){
+  const targetBlocked=!!target&&(target===plane||plane.contains(target)||target.isContentEditable||
+    /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+  const runBtn=button('run')
+  const context=(palette.open?1:0)|(dialog.open?2:0)|(guide.open?4:0)|(miniOpen?8:0)|
+    (controlsOpen?16:0)|(drawer?32:0)|(document.body.classList.contains('expanded')?64:0)|
+    (live?128:0)|(sim.paused?256:0)|(runBtn.disabled?512:0)|(runBtn.hidden?1024:0)|
+    (button('fold').hidden?2048:0)|(targetBlocked?4096:0)
+  const routed=JSON.parse(pages.route_shortcut(e.key,modifiers,context)) as {action:string,preventDefault:boolean}
+  if(routed.preventDefault)e.preventDefault()
+  const routedAction=routed.action
+  if(routedAction==='open-palette')openPalette()
+  else if(routedAction==='close-palette')palette.close()
+  else if(routedAction==='close-guide')guide.close()
+  else if(routedAction==='close-mini')setMini(false)
+  else if(routedAction==='close-controls')showControls(false)
+  else if(routedAction==='close-drawer')showDrawer()
+  else if(routedAction==='collapse-expanded')expand(false)
+  else if(routedAction==='toggle-soft-keyboard'){
+    if(live&&!sim.paused)sim.toggleSoftKeyboard()
+  }else if(routedAction==='run-tests')button('run').click()
+  else if(routedAction==='show-guide')showGuide()
+  else if(routedAction==='rotate')button('rotate').click()
+  else if(routedAction==='fold')button('fold').click()
+  else if(routedAction==='fold-unavailable')notice('Select a foldable device first.')
+  else if(routedAction==='toggle-controls')showControls(!controlsOpen)
+  else if(routedAction==='toggle-layout-bounds'){
+    if(live){
       sim.setLayoutBounds(!sim.layoutBounds)
       notice(sim.layoutBounds?'Layout bounds shown':'Layout bounds hidden')
     }
-  }else if(key==='k'){
-    e.preventDefault()
-    if(sim.running&&!loading&&!failed&&!sim.paused)sim.toggleSoftKeyboard()
   }
 })
 function drawLibrary() {
@@ -633,7 +615,7 @@ function drawLibrary() {
 function problem(text:string) {
   failed=true
   editor.cancel()
-  byId('failure').textContent=text.slice(0,1024)
+  byId('failure').textContent=pages.format_failure(text)
   logEvent('console',{level:'error',message:text})
   if(sim.session)pendingSave=sim.stop().catch(e=>notice(message(e)))
   sync()
@@ -648,7 +630,7 @@ async function launch(item:Entry) {
   filter.value=''
   previousScan=''
   byId('toast').hidden=true
-  byId('opening').textContent='Opening '+item.title+'…'
+  byId('opening').textContent=pages.format_opening(item.title)
   items.replaceChildren()
   drawLibrary()
   sync()
@@ -773,13 +755,13 @@ device.onchange=()=>{
 function sync(){
   const live=sim.running&&!loading&&!failed
   const {os,inner}=sim.device
-  document.body.dataset.state=failed?'error':!live?'starting':sim.paused?'paused':'live'
+  document.body.dataset.state=pages.activity_state(live,failed,sim.paused)
   byId('loading').hidden=!loading||failed
   byId('issue').hidden=!failed
   byId('shell').hidden=!live
   byId('resume').hidden=!live||!sim.paused
   byId('app-name').textContent=current.title
-  byId('size').textContent=live?sim.display.px+' × '+sim.display.py:''
+  byId('size').textContent=pages.format_display_size(sim.display.px,sim.display.py,live)
   if(device.dataset.os!==os){
     device.dataset.os=os
     device.replaceChildren(...models.filter(d=>d.os===os).map(d=>new Option(d.name,d.id)))
@@ -821,18 +803,22 @@ function sync(){
 }
 
 function selectTab(name:string) {
-  tab=name
-  for(const item of nodes<HTMLButtonElement>('[data-tab]'))item.setAttribute('aria-pressed',String(item.dataset.tab===name))
-  byId('tests').hidden=name!=='tests'
-  byId('elements').hidden=name==='data'||name==='info'
-  byId('data').hidden=name!=='data'
-  byId('info').hidden=name!=='info'
-  byId('tools').dataset.view=name
-  document.querySelector<HTMLElement>('.filter')!.hidden=name!=='inspect'
+  const panels=JSON.parse(pages.tab_panels(name)) as {
+    name:string,tests:boolean,elements:boolean,data:boolean,info:boolean,
+    filter:boolean,view:string,
+  }
+  tab=panels.name
+  for(const item of nodes<HTMLButtonElement>('[data-tab]'))item.setAttribute('aria-pressed',String(item.dataset.tab===panels.name))
+  byId('tests').hidden=!panels.tests
+  byId('elements').hidden=!panels.elements
+  byId('data').hidden=!panels.data
+  byId('info').hidden=!panels.info
+  byId('tools').dataset.view=panels.view
+  document.querySelector<HTMLElement>('.filter')!.hidden=!panels.filter
   document.querySelector<HTMLElement>('.tool-body')!.scrollTop=0
   sim.highlight()
-  if(name==='data')void showData()
-  else if(name==='info')renderAppInfo()
+  if(panels.name==='data')void showData()
+  else if(panels.name==='info')renderAppInfo()
   else scan(true)
 }
 for(const b of nodes<HTMLButtonElement>('[data-tab]'))b.onclick=()=>selectTab(b.dataset.tab!)
@@ -951,8 +937,9 @@ button('export-data').onclick=async()=>{
     const slug=(app.bundle||'app').replace(/[^a-z0-9._-]+/gi,'-')
     download(slug+'-snapshot.json',url)
     setTimeout(()=>URL.revokeObjectURL(url),30000)
-    notice('Exported state snapshot for '+current.title)
-    logEvent('console',{level:'info',message:'Exported state snapshot for '+current.title})
+    const exported=pages.format_snapshot_export(current.title)
+    notice(exported)
+    logEvent('console',{level:'info',message:exported})
   }catch(e){notice(message(e))}
 }
 button('import-data').onclick=()=>{if(sim.app)snapshotFile.click()}
@@ -968,12 +955,12 @@ snapshotFile.onchange=async()=>{
     const job=sim.importStorageSnapshot(raw)
     pendingSave=job.then(()=>{},()=>{})
     const res=await job
-    notice('Restored '+res.fieldCount+' storage field'+(res.fieldCount===1?'':'s')+' for '+current.title)
-    logEvent('console',{level:'info',message:'Imported state snapshot ('+res.fieldCount+' fields)'})
+    notice(pages.format_restored_fields(res.fieldCount,current.title))
+    logEvent('console',{level:'info',message:pages.format_imported_snapshot(res.fieldCount)})
     if(current===item)await launch(item)
   }catch(e){
     pendingSave=Promise.resolve()
-    notice('Snapshot import failed: '+message(e))
+    notice(pages.format_snapshot_import_failed(message(e)))
   }
 }
 button('clear-data').onclick=async()=>{
@@ -990,8 +977,8 @@ button('clear-data').onclick=async()=>{
   }catch(e){pendingSave=Promise.resolve();if(current===item)problem(message(e))}
 }
 if(bootQuery.theme){
-  const dark=bootQuery.theme==='dark'||(bootQuery.theme==='system'&&systemColorScheme.matches)
-  document.documentElement.dataset.theme=dark?'dark':'light'
+  const bootTheme=pages.effective_theme(bootQuery.theme,systemColorScheme.matches)
+  if(bootTheme)document.documentElement.dataset.theme=bootTheme
 }
 if(bootQuery.device){
   const requestedModel=models.find(item=>item.id===bootQuery.device)
@@ -1002,10 +989,10 @@ if(bootQuery.device){
 }
 if(bootQuery.orientation)sim.setOrientation(bootQuery.orientation as 'portrait'|'landscape')
 if(bootQuery.inspector===true){
-  selectTab('inspect')
-  if(!wide.matches)showDrawer('tools')
+  selectTab(pages.boot_tab(true,bootQuery.tab??''))
+  showDrawer(pages.boot_drawer(true,wide.matches))
 }else{
-  selectTab(bootQuery.tab??'tests')
+  selectTab(pages.boot_tab(false,bootQuery.tab??'tests'))
 }
 const requested=bootQuery.app
 void launch(samples.find(item=>item.key===requested)??samples[0])

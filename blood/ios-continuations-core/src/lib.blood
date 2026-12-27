@@ -1,0 +1,1056 @@
+// Pure zero-unsafe, zero-host-import Swift continuation and task-group core
+// for Web Sim's iOS runtime. All mutable state lives in the caller-provided
+// 8192-cell workspace (64 KiB); no host functions or global state are used.
+//
+// Workspace layout (u64 cells):
+//   0..15     header counters (completion sequence, live counts, diagnostics)
+//   64..      continuation slots, 256 x 4 cells
+//   2048..    task-group slots, 64 x 16 cells
+//   4096..    task-group child slots, 256 x 8 cells
+//
+// Continuation slot:
+//   +0 id, +1 state (0 empty, 1 pending, 2 resumed, 3 cancelled),
+//   +2 flags (bit0 threw error), +3 error value
+//
+// Task-group slot:
+//   +0 id, +1 parent id, +2 priority, +3 flags (bit0 cancelled),
+//   +4 child count, +5 queue head, +6 queue tail, +7 queue count,
+//   +8 ready head, +9 ready tail, +10 ready count
+//
+// Child slot:
+//   +0 id, +1 group id, +2 priority,
+//   +3 state (0 empty, 1 queued, 2 running, 3 completed),
+//   +4 flags (bit0 cancelled), +5 completion order,
+//   +6 next queue slot (1-based), +7 next ready slot (1-based)
+namespace ios_continuations_core;
+
+const WORKSPACE_CELLS: u64 = 8192u64;
+
+// Header cells.
+const H_COMPLETION_SEQ: u64 = 0u64;
+const H_GROUP_COUNT: u64 = 1u64;
+const H_CHILD_COUNT: u64 = 2u64;
+const H_CONT_COUNT: u64 = 3u64;
+const H_RESUME_COUNT: u64 = 4u64;
+const H_CANCEL_COUNT: u64 = 5u64;
+const H_DOUBLE_RESUME_COUNT: u64 = 6u64;
+const H_QUEUE_PUSH_COUNT: u64 = 7u64;
+const H_READY_COUNT: u64 = 8u64;
+
+// Continuation table.
+const CONT_BASE: u64 = 64u64;
+const CONT_CAP: u64 = 256u64;
+const CONT_STRIDE: u64 = 4u64;
+const CT_ID: u64 = 0u64;
+const CT_STATE: u64 = 1u64;
+const CT_FLAGS: u64 = 2u64;
+const CT_ERROR: u64 = 3u64;
+
+const CONT_EMPTY: u64 = 0u64;
+const CONT_PENDING: u64 = 1u64;
+const CONT_RESUMED: u64 = 2u64;
+const CONT_CANCELLED: u64 = 3u64;
+
+const CONT_FLAG_ERROR: u64 = 1u64;
+
+// Task-group table.
+const GROUP_BASE: u64 = 2048u64;
+const GROUP_CAP: u64 = 64u64;
+const GROUP_STRIDE: u64 = 16u64;
+const G_ID: u64 = 0u64;
+const G_PARENT: u64 = 1u64;
+const G_PRIORITY: u64 = 2u64;
+const G_FLAGS: u64 = 3u64;
+const G_CHILD_COUNT: u64 = 4u64;
+const G_Q_HEAD: u64 = 5u64;
+const G_Q_TAIL: u64 = 6u64;
+const G_Q_COUNT: u64 = 7u64;
+const G_R_HEAD: u64 = 8u64;
+const G_R_TAIL: u64 = 9u64;
+const G_R_COUNT: u64 = 10u64;
+
+const GROUP_FLAG_CANCELLED: u64 = 1u64;
+
+// Child-slot table.
+const CHILD_BASE: u64 = 4096u64;
+const CHILD_CAP: u64 = 256u64;
+const CHILD_STRIDE: u64 = 8u64;
+const K_ID: u64 = 0u64;
+const K_GROUP: u64 = 1u64;
+const K_PRIORITY: u64 = 2u64;
+const K_STATE: u64 = 3u64;
+const K_FLAGS: u64 = 4u64;
+const K_ORDER: u64 = 5u64;
+const K_NEXT_Q: u64 = 6u64;
+const K_NEXT_R: u64 = 7u64;
+
+const CHILD_EMPTY: u64 = 0u64;
+const CHILD_QUEUED: u64 = 1u64;
+const CHILD_RUNNING: u64 = 2u64;
+const CHILD_COMPLETED: u64 = 3u64;
+
+const CHILD_FLAG_CANCELLED: u64 = 1u64;
+
+// Group ready modes (match Swift's NEXT_CHILD/DRAIN_CHILDREN/FINISH_GROUP).
+const MODE_NEXT: u64 = 1u64;
+const MODE_DRAIN: u64 = 2u64;
+const MODE_FINISH: u64 = 3u64;
+
+// Continuation transition actions for continuation_check.
+const ACT_OPEN: u64 = 1u64;
+const ACT_AWAIT: u64 = 2u64;
+const ACT_RESUME: u64 = 3u64;
+const ACT_RESUME_ERROR: u64 = 4u64;
+const ACT_CANCEL: u64 = 5u64;
+const ACT_DESTROY: u64 = 6u64;
+
+// continuation_check result codes.
+const CHECK_OK: u64 = 0u64;
+const CHECK_MISSING: u64 = 1u64;
+const CHECK_DOUBLE_RESUME: u64 = 2u64;
+const CHECK_CANCELLED: u64 = 3u64;
+const CHECK_DUPLICATE_OPEN: u64 = 4u64;
+const CHECK_FULL: u64 = 5u64;
+const CHECK_INVALID_ACTION: u64 = 6u64;
+const CHECK_WRONG_STATE: u64 = 7u64;
+
+// ---- Layout helpers -------------------------------------------------------
+
+fn cont_base(slot: u64) -> u64 {
+    CONT_BASE + slot * CONT_STRIDE
+}
+
+fn group_base(slot: u64) -> u64 {
+    GROUP_BASE + slot * GROUP_STRIDE
+}
+
+fn child_base(slot: u64) -> u64 {
+    CHILD_BASE + slot * CHILD_STRIDE
+}
+
+// Finds a continuation by caller id and returns 1-based slot or 0.
+fn cont_find(ws: [u64], id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let i = 0u64;
+    while i < CONT_CAP {
+        let b = cont_base(i);
+        if ws[b + CT_STATE] != CONT_EMPTY && ws[b + CT_ID] == id {
+            return i + 1u64
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+// Finds a task group by id and returns 1-based slot or 0.
+fn group_find(ws: [u64], id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let i = 0u64;
+    while i < GROUP_CAP {
+        let b = group_base(i);
+        if ws[b + G_ID] == id {
+            return i + 1u64
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+// Finds an active child slot by id and returns 1-based slot or 0.
+fn child_find(ws: [u64], id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let i = 0u64;
+    while i < CHILD_CAP {
+        let b = child_base(i);
+        if ws[b + K_STATE] != CHILD_EMPTY && ws[b + K_ID] == id {
+            return i + 1u64
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+fn find_free_group(ws: [u64]) -> u64 {
+    let i = 0u64;
+    while i < GROUP_CAP {
+        let b = group_base(i);
+        if ws[b + G_ID] == 0u64 {
+            return i + 1u64
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+fn find_free_child(ws: [u64]) -> u64 {
+    let i = 0u64;
+    while i < CHILD_CAP {
+        let b = child_base(i);
+        if ws[b + K_STATE] == CHILD_EMPTY {
+            return i + 1u64
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+fn find_free_cont(ws: [u64]) -> u64 {
+    let i = 0u64;
+    while i < CONT_CAP {
+        let b = cont_base(i);
+        if ws[b + CT_STATE] == CONT_EMPTY {
+            return i + 1u64
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+fn clear_group_slot(mut ws: [u64], b: u64) {
+    let j = 0u64;
+    while j < GROUP_STRIDE {
+        ws[b + j] = 0u64;
+        j = j + 1u64
+    }
+}
+
+fn clear_child_slot(mut ws: [u64], b: u64) {
+    let j = 0u64;
+    while j < CHILD_STRIDE {
+        ws[b + j] = 0u64;
+        j = j + 1u64
+    }
+}
+
+fn remove_from_queue(mut ws: [u64], group_slot: u64, child_slot: u64) -> bool {
+    if group_slot == 0u64 || child_slot == 0u64 { return false }
+    let gb = group_base(group_slot - 1u64);
+    let prev = 0u64;
+    let cur = ws[gb + G_Q_HEAD];
+    while cur != 0u64 {
+        if cur == child_slot {
+            let cb = child_base(cur - 1u64);
+            let next = ws[cb + K_NEXT_Q];
+            if prev == 0u64 {
+                ws[gb + G_Q_HEAD] = next
+            } else {
+                let pb = child_base(prev - 1u64);
+                ws[pb + K_NEXT_Q] = next
+            };
+            if ws[gb + G_Q_TAIL] == child_slot {
+                ws[gb + G_Q_TAIL] = prev
+            };
+            ws[cb + K_NEXT_Q] = 0u64;
+            ws[gb + G_Q_COUNT] = ws[gb + G_Q_COUNT] - 1u64;
+            return true
+        };
+        prev = cur;
+        let cb2 = child_base(cur - 1u64);
+        cur = ws[cb2 + K_NEXT_Q]
+    };
+    false
+}
+
+fn remove_from_ready(mut ws: [u64], group_slot: u64, child_slot: u64) -> bool {
+    if group_slot == 0u64 || child_slot == 0u64 { return false }
+    let gb = group_base(group_slot - 1u64);
+    let prev = 0u64;
+    let cur = ws[gb + G_R_HEAD];
+    while cur != 0u64 {
+        if cur == child_slot {
+            let cb = child_base(cur - 1u64);
+            let next = ws[cb + K_NEXT_R];
+            if prev == 0u64 {
+                ws[gb + G_R_HEAD] = next
+            } else {
+                let pb = child_base(prev - 1u64);
+                ws[pb + K_NEXT_R] = next
+            };
+            if ws[gb + G_R_TAIL] == child_slot {
+                ws[gb + G_R_TAIL] = prev
+            };
+            ws[cb + K_NEXT_R] = 0u64;
+            ws[gb + G_R_COUNT] = ws[gb + G_R_COUNT] - 1u64;
+            return true
+        };
+        prev = cur;
+        let cb2 = child_base(cur - 1u64);
+        cur = ws[cb2 + K_NEXT_R]
+    };
+    false
+}
+
+// ---- Lifecycle ------------------------------------------------------------
+
+@export("engine_version")
+pub fn engine_version() -> u64 {
+    1u64
+}
+
+@export("workspace_cells")
+pub fn workspace_cells() -> u64 {
+    WORKSPACE_CELLS
+}
+
+@export("continuation_capacity")
+pub fn continuation_capacity() -> u64 {
+    CONT_CAP
+}
+
+@export("group_capacity")
+pub fn group_capacity() -> u64 {
+    GROUP_CAP
+}
+
+@export("child_capacity")
+pub fn child_capacity() -> u64 {
+    CHILD_CAP
+}
+
+@export("engine_reset")
+pub fn engine_reset(mut ws: [u64]) -> bool {
+    let i = 0u64;
+    while i < ws.len() {
+        ws[i] = 0u64;
+        i = i + 1u64
+    };
+    true
+}
+
+// ---- Continuation state machine ------------------------------------------
+
+// Opens a fresh pending continuation. A duplicate pending id is rejected;
+// a resumed or cancelled slot with the same id may be reused.
+@export("continuation_open")
+pub fn continuation_open(mut ws: [u64], id: u64) -> bool {
+    if id == 0u64 { return false }
+    let found = cont_find(ws, id);
+    if found != 0u64 {
+        let b = cont_base(found - 1u64);
+        if ws[b + CT_STATE] == CONT_PENDING { return false }
+        ws[b + CT_STATE] = CONT_PENDING;
+        ws[b + CT_FLAGS] = 0u64;
+        ws[b + CT_ERROR] = 0u64;
+        return true
+    };
+    let slot = find_free_cont(ws);
+    if slot == 0u64 { return false }
+    let b = cont_base(slot - 1u64);
+    ws[b + CT_ID] = id;
+    ws[b + CT_STATE] = CONT_PENDING;
+    ws[b + CT_FLAGS] = 0u64;
+    ws[b + CT_ERROR] = 0u64;
+    ws[H_CONT_COUNT] = ws[H_CONT_COUNT] + 1u64;
+    true
+}
+
+@export("continuation_state")
+pub fn continuation_state(ws: [u64], id: u64) -> u64 {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return CONT_EMPTY }
+    let b = cont_base(found - 1u64);
+    ws[b + CT_STATE]
+}
+
+@export("continuation_exists")
+pub fn continuation_exists(ws: [u64], id: u64) -> bool {
+    cont_find(ws, id) != 0u64
+}
+
+@export("continuation_is_pending")
+pub fn continuation_is_pending(ws: [u64], id: u64) -> bool {
+    continuation_state(ws, id) == CONT_PENDING
+}
+
+@export("continuation_is_resumed")
+pub fn continuation_is_resumed(ws: [u64], id: u64) -> bool {
+    continuation_state(ws, id) == CONT_RESUMED
+}
+
+@export("continuation_is_cancelled")
+pub fn continuation_is_cancelled(ws: [u64], id: u64) -> bool {
+    continuation_state(ws, id) == CONT_CANCELLED
+}
+
+@export("continuation_can_resume")
+pub fn continuation_can_resume(ws: [u64], id: u64) -> bool {
+    continuation_state(ws, id) == CONT_PENDING
+}
+
+// Pending -> resumed. Double resumes and cancelled continuations are rejected.
+@export("continuation_resume")
+pub fn continuation_resume(mut ws: [u64], id: u64) -> bool {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return false }
+    let b = cont_base(found - 1u64);
+    let state = ws[b + CT_STATE];
+    if state == CONT_PENDING {
+        ws[b + CT_STATE] = CONT_RESUMED;
+        ws[H_RESUME_COUNT] = ws[H_RESUME_COUNT] + 1u64;
+        return true
+    };
+    if state == CONT_RESUMED {
+        ws[H_DOUBLE_RESUME_COUNT] = ws[H_DOUBLE_RESUME_COUNT] + 1u64
+    };
+    false
+}
+
+// Pending -> resumed carrying a thrown error value.
+@export("continuation_resume_error")
+pub fn continuation_resume_error(mut ws: [u64], id: u64, error: u64) -> bool {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return false }
+    let b = cont_base(found - 1u64);
+    let state = ws[b + CT_STATE];
+    if state == CONT_PENDING {
+        ws[b + CT_STATE] = CONT_RESUMED;
+        ws[b + CT_FLAGS] = ws[b + CT_FLAGS] | CONT_FLAG_ERROR;
+        ws[b + CT_ERROR] = error;
+        ws[H_RESUME_COUNT] = ws[H_RESUME_COUNT] + 1u64;
+        return true
+    };
+    if state == CONT_RESUMED {
+        ws[H_DOUBLE_RESUME_COUNT] = ws[H_DOUBLE_RESUME_COUNT] + 1u64
+    };
+    false
+}
+
+// Pending -> cancelled. Completed or already-cancelled transitions fail.
+@export("continuation_cancel")
+pub fn continuation_cancel(mut ws: [u64], id: u64) -> bool {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return false }
+    let b = cont_base(found - 1u64);
+    if ws[b + CT_STATE] != CONT_PENDING { return false }
+    ws[b + CT_STATE] = CONT_CANCELLED;
+    ws[H_CANCEL_COUNT] = ws[H_CANCEL_COUNT] + 1u64;
+    true
+}
+
+@export("continuation_destroy")
+pub fn continuation_destroy(mut ws: [u64], id: u64) -> bool {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return false }
+    let b = cont_base(found - 1u64);
+    let had_active = ws[b + CT_STATE] != CONT_EMPTY;
+    ws[b + CT_ID] = 0u64;
+    ws[b + CT_STATE] = CONT_EMPTY;
+    ws[b + CT_FLAGS] = 0u64;
+    ws[b + CT_ERROR] = 0u64;
+    if had_active && ws[H_CONT_COUNT] > 0u64 {
+        ws[H_CONT_COUNT] = ws[H_CONT_COUNT] - 1u64
+    };
+    true
+}
+
+@export("continuation_has_error")
+pub fn continuation_has_error(ws: [u64], id: u64) -> bool {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return false }
+    let b = cont_base(found - 1u64);
+    (ws[b + CT_FLAGS] & CONT_FLAG_ERROR) != 0u64
+}
+
+@export("continuation_error")
+pub fn continuation_error(ws: [u64], id: u64) -> u64 {
+    let found = cont_find(ws, id);
+    if found == 0u64 { return 0u64 }
+    let b = cont_base(found - 1u64);
+    ws[b + CT_ERROR]
+}
+
+@export("continuation_count")
+pub fn continuation_count(ws: [u64]) -> u64 {
+    ws[H_CONT_COUNT]
+}
+
+@export("continuation_resume_count")
+pub fn continuation_resume_count(ws: [u64]) -> u64 {
+    ws[H_RESUME_COUNT]
+}
+
+@export("continuation_cancel_count")
+pub fn continuation_cancel_count(ws: [u64]) -> u64 {
+    ws[H_CANCEL_COUNT]
+}
+
+@export("continuation_double_resume_count")
+pub fn continuation_double_resume_count(ws: [u64]) -> u64 {
+    ws[H_DOUBLE_RESUME_COUNT]
+}
+
+// Explicit transition validator used by host adapters and tests.
+@export("continuation_check")
+pub fn continuation_check(mut ws: [u64], id: u64, action: u64) -> u64 {
+    if action == ACT_OPEN {
+        if continuation_open(mut ws, id) { return CHECK_OK }
+        let found = cont_find(ws, id);
+        if found != 0u64 {
+            let b = cont_base(found - 1u64);
+            if ws[b + CT_STATE] == CONT_PENDING { return CHECK_DUPLICATE_OPEN }
+        };
+        return CHECK_FULL
+    };
+    if action == ACT_AWAIT {
+        let state = continuation_state(ws, id);
+        if state == CONT_EMPTY { return CHECK_MISSING }
+        if state == CONT_CANCELLED { return CHECK_CANCELLED }
+        return CHECK_OK
+    };
+    if action == ACT_RESUME {
+        let state = continuation_state(ws, id);
+        if state == CONT_EMPTY { return CHECK_MISSING }
+        if state == CONT_RESUMED {
+            let _ = continuation_resume(mut ws, id);
+            return CHECK_DOUBLE_RESUME
+        };
+        if state == CONT_CANCELLED { return CHECK_CANCELLED }
+        if continuation_resume(mut ws, id) { return CHECK_OK }
+        return CHECK_WRONG_STATE
+    };
+    if action == ACT_RESUME_ERROR {
+        let state = continuation_state(ws, id);
+        if state == CONT_EMPTY { return CHECK_MISSING }
+        if state == CONT_RESUMED {
+            let _ = continuation_resume_error(mut ws, id, 0u64);
+            return CHECK_DOUBLE_RESUME
+        };
+        if state == CONT_CANCELLED { return CHECK_CANCELLED }
+        if continuation_resume_error(mut ws, id, 0u64) { return CHECK_OK }
+        return CHECK_WRONG_STATE
+    };
+    if action == ACT_CANCEL {
+        let state = continuation_state(ws, id);
+        if state == CONT_EMPTY { return CHECK_MISSING }
+        if state == CONT_CANCELLED { return CHECK_CANCELLED }
+        if state == CONT_RESUMED { return CHECK_WRONG_STATE }
+        if continuation_cancel(mut ws, id) { return CHECK_OK }
+        return CHECK_WRONG_STATE
+    };
+    if action == ACT_DESTROY {
+        if continuation_state(ws, id) == CONT_EMPTY { return CHECK_MISSING }
+        if continuation_destroy(mut ws, id) { return CHECK_OK }
+        return CHECK_WRONG_STATE
+    };
+    CHECK_INVALID_ACTION
+}
+
+// ---- Task-group state machine --------------------------------------------
+
+@export("group_create")
+pub fn group_create(mut ws: [u64], id: u64, parent_id: u64, priority: u64) -> bool {
+    if id == 0u64 { return false }
+    if group_find(ws, id) != 0u64 { return false }
+    let parent_cancelled = false;
+    if parent_id != 0u64 {
+        let parent = group_find(ws, parent_id);
+        if parent == 0u64 { return false }
+        let pb = group_base(parent - 1u64);
+        parent_cancelled = (ws[pb + G_FLAGS] & GROUP_FLAG_CANCELLED) != 0u64
+    };
+    let slot = find_free_group(ws);
+    if slot == 0u64 { return false }
+    let b = group_base(slot - 1u64);
+    ws[b + G_ID] = id;
+    ws[b + G_PARENT] = parent_id;
+    ws[b + G_PRIORITY] = priority;
+    ws[b + G_FLAGS] = if parent_cancelled { GROUP_FLAG_CANCELLED } else { 0u64 };
+    ws[b + G_CHILD_COUNT] = 0u64;
+    ws[b + G_Q_HEAD] = 0u64;
+    ws[b + G_Q_TAIL] = 0u64;
+    ws[b + G_Q_COUNT] = 0u64;
+    ws[b + G_R_HEAD] = 0u64;
+    ws[b + G_R_TAIL] = 0u64;
+    ws[b + G_R_COUNT] = 0u64;
+    ws[H_GROUP_COUNT] = ws[H_GROUP_COUNT] + 1u64;
+    if parent_cancelled { ws[H_CANCEL_COUNT] = ws[H_CANCEL_COUNT] + 1u64 };
+    true
+}
+
+@export("group_exists")
+pub fn group_exists(ws: [u64], id: u64) -> bool {
+    group_find(ws, id) != 0u64
+}
+
+// Destroys an empty leaf group. Active children or child groups must be
+// consumed/destroyed first so the cancellation tree has no dangling edges.
+@export("group_destroy")
+pub fn group_destroy(mut ws: [u64], id: u64) -> bool {
+    let found = group_find(ws, id);
+    if found == 0u64 { return false }
+    let b = group_base(found - 1u64);
+    if ws[b + G_CHILD_COUNT] != 0u64 { return false }
+    let i = 0u64;
+    while i < GROUP_CAP {
+        let gb = group_base(i);
+        if ws[gb + G_ID] != 0u64 && ws[gb + G_PARENT] == id {
+            return false
+        };
+        i = i + 1u64
+    };
+    clear_group_slot(mut ws, b);
+    if ws[H_GROUP_COUNT] > 0u64 {
+        ws[H_GROUP_COUNT] = ws[H_GROUP_COUNT] - 1u64
+    };
+    true
+}
+
+@export("group_parent")
+pub fn group_parent(ws: [u64], id: u64) -> u64 {
+    let found = group_find(ws, id);
+    if found == 0u64 { return 0u64 }
+    let b = group_base(found - 1u64);
+    ws[b + G_PARENT]
+}
+
+@export("group_priority")
+pub fn group_priority(ws: [u64], id: u64) -> u64 {
+    let found = group_find(ws, id);
+    if found == 0u64 { return 0u64 }
+    let b = group_base(found - 1u64);
+    ws[b + G_PRIORITY]
+}
+
+@export("group_is_cancelled")
+pub fn group_is_cancelled(ws: [u64], id: u64) -> bool {
+    let found = group_find(ws, id);
+    if found == 0u64 { return false }
+    let b = group_base(found - 1u64);
+    (ws[b + G_FLAGS] & GROUP_FLAG_CANCELLED) != 0u64
+}
+
+fn cancel_group_subtree(mut ws: [u64], group_slot: u64, depth: u64) -> bool {
+    if depth > GROUP_CAP { return false }
+    let gb = group_base(group_slot - 1u64);
+    let gid = ws[gb + G_ID];
+    if gid == 0u64 { return false }
+    let was_cancelled = (ws[gb + G_FLAGS] & GROUP_FLAG_CANCELLED) != 0u64;
+    ws[gb + G_FLAGS] = ws[gb + G_FLAGS] | GROUP_FLAG_CANCELLED;
+
+    // Mark every active child slot belonging to this group.
+    let c = 0u64;
+    while c < CHILD_CAP {
+        let cb = child_base(c);
+        if ws[cb + K_STATE] != CHILD_EMPTY && ws[cb + K_GROUP] == gid {
+            ws[cb + K_FLAGS] = ws[cb + K_FLAGS] | CHILD_FLAG_CANCELLED
+        };
+        c = c + 1u64
+    };
+
+    // Propagate through the cancellation tree.
+    let g = 0u64;
+    while g < GROUP_CAP {
+        let child_gb = group_base(g);
+        if ws[child_gb + G_ID] != 0u64 && ws[child_gb + G_PARENT] == gid {
+            let _child = cancel_group_subtree(mut ws, g + 1u64, depth + 1u64)
+        };
+        g = g + 1u64
+    };
+
+    if !was_cancelled {
+        ws[H_CANCEL_COUNT] = ws[H_CANCEL_COUNT] + 1u64;
+        return true
+    };
+    false
+}
+
+// Cancels a group and every descendant group/child in its cancellation tree.
+@export("group_cancel")
+pub fn group_cancel(mut ws: [u64], id: u64) -> bool {
+    let found = group_find(ws, id);
+    if found == 0u64 { return false }
+    cancel_group_subtree(mut ws, found, 0u64)
+}
+
+@export("group_child_count")
+pub fn group_child_count(ws: [u64], id: u64) -> u64 {
+    let found = group_find(ws, id);
+    if found == 0u64 { return 0u64 }
+    let b = group_base(found - 1u64);
+    ws[b + G_CHILD_COUNT]
+}
+
+@export("group_queue_count")
+pub fn group_queue_count(ws: [u64], id: u64) -> u64 {
+    let found = group_find(ws, id);
+    if found == 0u64 { return 0u64 }
+    let b = group_base(found - 1u64);
+    ws[b + G_Q_COUNT]
+}
+
+@export("group_ready_count")
+pub fn group_ready_count(ws: [u64], id: u64) -> u64 {
+    let found = group_find(ws, id);
+    if found == 0u64 { return 0u64 }
+    let b = group_base(found - 1u64);
+    ws[b + G_R_COUNT]
+}
+
+// Mirrors Swift's addPending predicate: explicit pending or a live,
+// non-cancelled group permits a conditional child add.
+@export("group_add_pending")
+pub fn group_add_pending(ws: [u64], id: u64, pending: u64) -> bool {
+    if pending != 0u64 { return true }
+    let found = group_find(ws, id);
+    if found == 0u64 { return true }
+    let b = group_base(found - 1u64);
+    (ws[b + G_FLAGS] & GROUP_FLAG_CANCELLED) == 0u64
+}
+
+// Allocates a child slot in a group's priority queue. Higher priority is
+// scheduled first; equal priorities preserve FIFO insertion order.
+@export("group_attach")
+pub fn group_attach(mut ws: [u64], group_id: u64, child_id: u64, priority: u64) -> bool {
+    if child_id == 0u64 { return false }
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return false }
+    if child_find(ws, child_id) != 0u64 { return false }
+    let cs = find_free_child(ws);
+    if cs == 0u64 { return false }
+
+    let gb = group_base(gs - 1u64);
+    let cb = child_base(cs - 1u64);
+    let group_cancelled = (ws[gb + G_FLAGS] & GROUP_FLAG_CANCELLED) != 0u64;
+    ws[cb + K_ID] = child_id;
+    ws[cb + K_GROUP] = group_id;
+    ws[cb + K_PRIORITY] = priority;
+    ws[cb + K_STATE] = CHILD_QUEUED;
+    ws[cb + K_FLAGS] = if group_cancelled { CHILD_FLAG_CANCELLED } else { 0u64 };
+    ws[cb + K_ORDER] = 0u64;
+    ws[cb + K_NEXT_Q] = 0u64;
+    ws[cb + K_NEXT_R] = 0u64;
+
+    // Insert into the priority-descending queue.
+    let new_slot = cs;
+    let prev = 0u64;
+    let cur = ws[gb + G_Q_HEAD];
+    let inserted = false;
+    while cur != 0u64 && !inserted {
+        let cur_cb = child_base(cur - 1u64);
+        if ws[cur_cb + K_PRIORITY] < priority {
+            ws[cb + K_NEXT_Q] = cur;
+            if prev == 0u64 {
+                ws[gb + G_Q_HEAD] = new_slot
+            } else {
+                let prev_cb = child_base(prev - 1u64);
+                ws[prev_cb + K_NEXT_Q] = new_slot
+            };
+            inserted = true
+        } else {
+            prev = cur;
+            cur = ws[cur_cb + K_NEXT_Q]
+        }
+    };
+    if !inserted {
+        if prev == 0u64 {
+            ws[gb + G_Q_HEAD] = new_slot;
+            ws[gb + G_Q_TAIL] = new_slot
+        } else {
+            let prev_cb2 = child_base(prev - 1u64);
+            ws[prev_cb2 + K_NEXT_Q] = new_slot;
+            ws[gb + G_Q_TAIL] = new_slot
+        }
+    };
+
+    ws[gb + G_CHILD_COUNT] = ws[gb + G_CHILD_COUNT] + 1u64;
+    ws[gb + G_Q_COUNT] = ws[gb + G_Q_COUNT] + 1u64;
+    ws[H_CHILD_COUNT] = ws[H_CHILD_COUNT] + 1u64;
+    ws[H_QUEUE_PUSH_COUNT] = ws[H_QUEUE_PUSH_COUNT] + 1u64;
+    true
+}
+
+// Pops the highest-priority queued child and marks it running.
+@export("group_pop_child")
+pub fn group_pop_child(mut ws: [u64], group_id: u64) -> u64 {
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return 0u64 }
+    let gb = group_base(gs - 1u64);
+    let head = ws[gb + G_Q_HEAD];
+    if head == 0u64 { return 0u64 }
+    let cb = child_base(head - 1u64);
+    let next = ws[cb + K_NEXT_Q];
+    ws[gb + G_Q_HEAD] = next;
+    if next == 0u64 {
+        ws[gb + G_Q_TAIL] = 0u64
+    };
+    if ws[gb + G_Q_COUNT] > 0u64 {
+        ws[gb + G_Q_COUNT] = ws[gb + G_Q_COUNT] - 1u64
+    };
+    ws[cb + K_NEXT_Q] = 0u64;
+    ws[cb + K_STATE] = CHILD_RUNNING;
+    ws[cb + K_ID]
+}
+
+@export("group_peek_child")
+pub fn group_peek_child(ws: [u64], group_id: u64) -> u64 {
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return 0u64 }
+    let gb = group_base(gs - 1u64);
+    let head = ws[gb + G_Q_HEAD];
+    if head == 0u64 { return 0u64 }
+    let cb = child_base(head - 1u64);
+    ws[cb + K_ID]
+}
+
+@export("group_ready")
+pub fn group_ready(ws: [u64], group_id: u64, mode: u64) -> bool {
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return false }
+    let gb = group_base(gs - 1u64);
+    let count = ws[gb + G_CHILD_COUNT];
+    if count == 0u64 { return true }
+    if mode == MODE_NEXT {
+        return ws[gb + G_R_COUNT] > 0u64
+    };
+    ws[gb + G_R_COUNT] == count
+}
+
+@export("group_first_ready")
+pub fn group_first_ready(ws: [u64], group_id: u64) -> u64 {
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return 0u64 }
+    let gb = group_base(gs - 1u64);
+    let head = ws[gb + G_R_HEAD];
+    if head == 0u64 { return 0u64 }
+    let cb = child_base(head - 1u64);
+    ws[cb + K_ID]
+}
+
+// Consumes the earliest-completing ready child (completion order).
+@export("group_take_ready")
+pub fn group_take_ready(mut ws: [u64], group_id: u64) -> u64 {
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return 0u64 }
+    let gb = group_base(gs - 1u64);
+    let head = ws[gb + G_R_HEAD];
+    if head == 0u64 { return 0u64 }
+    let cb = child_base(head - 1u64);
+    let next = ws[cb + K_NEXT_R];
+    ws[gb + G_R_HEAD] = next;
+    if next == 0u64 {
+        ws[gb + G_R_TAIL] = 0u64
+    };
+    ws[cb + K_NEXT_R] = 0u64;
+    if ws[gb + G_R_COUNT] > 0u64 {
+        ws[gb + G_R_COUNT] = ws[gb + G_R_COUNT] - 1u64
+    };
+    if ws[gb + G_CHILD_COUNT] > 0u64 {
+        ws[gb + G_CHILD_COUNT] = ws[gb + G_CHILD_COUNT] - 1u64
+    };
+    if ws[H_CHILD_COUNT] > 0u64 {
+        ws[H_CHILD_COUNT] = ws[H_CHILD_COUNT] - 1u64
+    };
+    let id = ws[cb + K_ID];
+    clear_child_slot(mut ws, cb);
+    id
+}
+
+// Consumes all active children of a group (used for drain/finish cleanup).
+@export("group_consume_all")
+pub fn group_consume_all(mut ws: [u64], group_id: u64) -> u64 {
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return 0u64 }
+    let gb = group_base(gs - 1u64);
+    let removed = 0u64;
+    let i = 0u64;
+    while i < CHILD_CAP {
+        let cb = child_base(i);
+        if ws[cb + K_STATE] != CHILD_EMPTY && ws[cb + K_GROUP] == group_id {
+            clear_child_slot(mut ws, cb);
+            removed = removed + 1u64
+        };
+        i = i + 1u64
+    };
+    if ws[H_CHILD_COUNT] >= removed {
+        ws[H_CHILD_COUNT] = ws[H_CHILD_COUNT] - removed
+    } else {
+        ws[H_CHILD_COUNT] = 0u64
+    };
+    ws[gb + G_CHILD_COUNT] = 0u64;
+    ws[gb + G_Q_HEAD] = 0u64;
+    ws[gb + G_Q_TAIL] = 0u64;
+    ws[gb + G_Q_COUNT] = 0u64;
+    ws[gb + G_R_HEAD] = 0u64;
+    ws[gb + G_R_TAIL] = 0u64;
+    ws[gb + G_R_COUNT] = 0u64;
+    removed
+}
+
+// ---- Child slots ----------------------------------------------------------
+
+@export("child_exists")
+pub fn child_exists(ws: [u64], child_id: u64) -> bool {
+    child_find(ws, child_id) != 0u64
+}
+
+@export("child_state")
+pub fn child_state(ws: [u64], child_id: u64) -> u64 {
+    let found = child_find(ws, child_id);
+    if found == 0u64 { return CHILD_EMPTY }
+    let b = child_base(found - 1u64);
+    ws[b + K_STATE]
+}
+
+@export("child_group")
+pub fn child_group(ws: [u64], child_id: u64) -> u64 {
+    let found = child_find(ws, child_id);
+    if found == 0u64 { return 0u64 }
+    let b = child_base(found - 1u64);
+    ws[b + K_GROUP]
+}
+
+@export("child_priority")
+pub fn child_priority(ws: [u64], child_id: u64) -> u64 {
+    let found = child_find(ws, child_id);
+    if found == 0u64 { return 0u64 }
+    let b = child_base(found - 1u64);
+    ws[b + K_PRIORITY]
+}
+
+@export("child_cancelled")
+pub fn child_cancelled(ws: [u64], child_id: u64) -> bool {
+    let found = child_find(ws, child_id);
+    if found == 0u64 { return false }
+    let b = child_base(found - 1u64);
+    (ws[b + K_FLAGS] & CHILD_FLAG_CANCELLED) != 0u64
+}
+
+@export("child_completion_order")
+pub fn child_completion_order(ws: [u64], child_id: u64) -> u64 {
+    let found = child_find(ws, child_id);
+    if found == 0u64 { return 0u64 }
+    let b = child_base(found - 1u64);
+    ws[b + K_ORDER]
+}
+
+// Marks an active child completed and appends it to its group's ready list
+// in global completion order. Double completion is rejected.
+@export("child_complete_at")
+pub fn child_complete_at(mut ws: [u64], child_id: u64, order: u64) -> bool {
+    let cs = child_find(ws, child_id);
+    if cs == 0u64 { return false }
+    let cb = child_base(cs - 1u64);
+    if ws[cb + K_STATE] == CHILD_COMPLETED { return false }
+    let group_id = ws[cb + K_GROUP];
+    let gs = group_find(ws, group_id);
+    if gs == 0u64 { return false }
+    let gb = group_base(gs - 1u64);
+
+    let assigned = if order != 0u64 {
+        order
+    } else {
+        ws[H_COMPLETION_SEQ] + 1u64
+    };
+    if assigned > ws[H_COMPLETION_SEQ] {
+        ws[H_COMPLETION_SEQ] = assigned
+    };
+    if ws[cb + K_STATE] == CHILD_QUEUED {
+        let _removed = remove_from_queue(mut ws, gs, cs)
+    };
+    ws[cb + K_STATE] = CHILD_COMPLETED;
+    ws[cb + K_ORDER] = assigned;
+    ws[cb + K_NEXT_Q] = 0u64;
+
+    // Keep the ready list sorted by ascending completion order. Equal orders
+    // fall back to insertion order to stay deterministic.
+    let prev = 0u64;
+    let cur = ws[gb + G_R_HEAD];
+    let inserted = false;
+    while cur != 0u64 && !inserted {
+        let cur_cb = child_base(cur - 1u64);
+        if ws[cur_cb + K_ORDER] > assigned {
+            ws[cb + K_NEXT_R] = cur;
+            if prev == 0u64 {
+                ws[gb + G_R_HEAD] = cs
+            } else {
+                let prev_cb = child_base(prev - 1u64);
+                ws[prev_cb + K_NEXT_R] = cs
+            };
+            inserted = true
+        } else {
+            prev = cur;
+            cur = ws[cur_cb + K_NEXT_R]
+        }
+    };
+    if !inserted {
+        if prev == 0u64 {
+            ws[gb + G_R_HEAD] = cs;
+            ws[gb + G_R_TAIL] = cs
+        } else {
+            let prev_cb2 = child_base(prev - 1u64);
+            ws[prev_cb2 + K_NEXT_R] = cs;
+            ws[gb + G_R_TAIL] = cs
+        }
+    };
+    ws[gb + G_R_COUNT] = ws[gb + G_R_COUNT] + 1u64;
+    ws[H_READY_COUNT] = ws[H_READY_COUNT] + 1u64;
+    true
+}
+
+@export("child_complete")
+pub fn child_complete(mut ws: [u64], child_id: u64) -> bool {
+    child_complete_at(mut ws, child_id, 0u64)
+}
+
+// Marks an active child cancelled. Cancellation is cooperative: the child
+// still occupies its slot until completed and consumed.
+@export("child_cancel")
+pub fn child_cancel(mut ws: [u64], child_id: u64) -> bool {
+    let cs = child_find(ws, child_id);
+    if cs == 0u64 { return false }
+    let cb = child_base(cs - 1u64);
+    if (ws[cb + K_FLAGS] & CHILD_FLAG_CANCELLED) != 0u64 { return false }
+    ws[cb + K_FLAGS] = ws[cb + K_FLAGS] | CHILD_FLAG_CANCELLED;
+    true
+}
+
+@export("child_consume")
+pub fn child_consume(mut ws: [u64], child_id: u64) -> bool {
+    let cs = child_find(ws, child_id);
+    if cs == 0u64 { return false }
+    let cb = child_base(cs - 1u64);
+    let group_id = ws[cb + K_GROUP];
+    let gs = group_find(ws, group_id);
+    if gs != 0u64 {
+        let gb = group_base(gs - 1u64);
+        if ws[cb + K_STATE] == CHILD_QUEUED {
+            let _r1 = remove_from_queue(mut ws, gs, cs)
+        };
+        if ws[cb + K_STATE] == CHILD_COMPLETED {
+            let _r2 = remove_from_ready(mut ws, gs, cs)
+        };
+        if ws[gb + G_CHILD_COUNT] > 0u64 {
+            ws[gb + G_CHILD_COUNT] = ws[gb + G_CHILD_COUNT] - 1u64
+        }
+    };
+    if ws[H_CHILD_COUNT] > 0u64 {
+        ws[H_CHILD_COUNT] = ws[H_CHILD_COUNT] - 1u64
+    };
+    clear_child_slot(mut ws, cb);
+    true
+}
+
+@export("group_count")
+pub fn group_count(ws: [u64]) -> u64 {
+    ws[H_GROUP_COUNT]
+}
+
+@export("child_count")
+pub fn child_count(ws: [u64]) -> u64 {
+    ws[H_CHILD_COUNT]
+}
+
+@export("completion_sequence")
+pub fn completion_sequence(ws: [u64]) -> u64 {
+    ws[H_COMPLETION_SEQ]
+}
+
+@export("queue_push_count")
+pub fn queue_push_count(ws: [u64]) -> u64 {
+    ws[H_QUEUE_PUSH_COUNT]
+}
+
+@export("ready_count")
+pub fn ready_count(ws: [u64]) -> u64 {
+    ws[H_READY_COUNT]
+}

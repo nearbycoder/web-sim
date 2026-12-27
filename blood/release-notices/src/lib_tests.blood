@@ -1,0 +1,172 @@
+// Native Blood tests for the pure notice collection, validation and rendering logic.
+namespace release_notices;
+
+fn test_entry(id: str, name: str, version: str, license: str, text: str) -> NoticeEntry {
+    NoticeEntry {
+        id: id.clone(),
+        name: name.clone(),
+        version: version.clone(),
+        license: license.clone(),
+        lock_path: "node_modules/${name}",
+        text: text.clone(),
+    }
+}
+
+test "SHA-256 vectors match FIPS 180-4" {
+    assert sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert sha256_hex(b"hello world") == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+    assert sha256_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+}
+
+test "notice text normalization handles CRLF and trailing blanks" {
+    let raw = "line one  \r\nline two\t\r\n\r\n";
+    assert normalize_crlf(raw) == "line one  \nline two\t\n\n";
+    assert normalize_section(raw) == "line one  \nline two";
+    assert local_terms(raw) == "line one\nline two\n";
+    assert local_terms("alpha \nbeta\t\n\n\n") == "alpha\nbeta\n";
+    assert local_terms("no newline") == "no newline\n";
+}
+
+test "license filenames and lockfile paths follow the collector rules" {
+    assert filename_is_license("LICENSE");
+    assert filename_is_license("licence.md");
+    assert filename_is_license("LICENSE-MIT");
+    assert filename_is_license("COPYING.LESSER");
+    assert filename_is_license("NOTICE");
+    assert filename_is_license("copyright.txt");
+    assert !filename_is_license("licensee.txt");
+    assert !filename_is_license("readme.md");
+    assert filename_is_required_license("LICENSE");
+    assert filename_is_required_license("Licence");
+    assert filename_is_required_license("COPYING");
+    assert !filename_is_required_license("NOTICE");
+
+    assert valid_package_part("ws");
+    assert valid_package_part("@scope/name");
+    assert valid_package_part("a.b-c_d");
+    assert !valid_package_part("");
+    assert !valid_package_part("../escape");
+    assert !valid_package_part("@scope");
+    assert !valid_package_part("@/name");
+    assert !valid_package_part("bad/name/extra");
+
+    let nested = match node_modules_parts("node_modules/ws") {
+        .Some(parts) => parts,
+        .None => Vec.new<str>(),
+    };
+    assert nested.len() == 1u64 && nested[0] == "ws";
+    let deep = match node_modules_parts("node_modules/root/node_modules/@scope/leaf") {
+        .Some(parts) => parts,
+        .None => Vec.new<str>(),
+    };
+    assert deep.len() == 2u64 && deep[1] == "@scope/leaf";
+    assert node_modules_parts("../ws") is .None;
+    assert node_modules_parts("node_modules/../ws") is .None;
+    assert node_modules_parts("other/ws") is .None;
+}
+
+test "embedded notice extraction returns the first matching block comment" {
+    let source = "// header\n/* unrelated */\n/* Copyright 2011 notmasteryet\n * license text\n */\n/* second Copyright 2011 notmasteryet */\n";
+    let comment = match extract_comment(source, "Copyright 2011 notmasteryet") {
+        .Some(value) => value,
+        .None => "",
+    };
+    assert comment.starts_with("/* Copyright 2011 notmasteryet");
+    assert comment.ends_with("*/");
+    assert comment.contains("license text");
+    assert extract_comment(source, "missing keyword") is .None;
+    assert extract_comment("no comments here", "anything") is .None;
+    assert extract_comment("/* unterminated", "unterminated") is .None;
+}
+
+test "package notice blocks and rendered notices normalize and deduplicate" {
+    let texts = Vec.new<str>();
+    texts.push("LICENSE\n\nMIT text");
+    texts.push("NOTICE\n\nNotice text");
+    let notice = package_notice_text("pkg@1.0.0", "MIT", texts);
+    assert notice == "pkg@1.0.0  (MIT)\n\nLICENSE\n\nMIT text\n\nNOTICE\n\nNotice text";
+
+    let entries = Vec.new<NoticeEntry>();
+    entries.push(test_entry("a@1.0.0", "a", "1.0.0", "MIT", "a@1.0.0  (MIT)\r\n\r\nTerm A  \r\n"));
+    entries.push(test_entry("b@2.0.0", "b", "2.0.0", "ISC", "b@2.0.0  (ISC)\n\nTerm B\n\n"));
+    let rendered = render_notices(Collected { entries: entries, node_version: "26.15.1" })?;
+    assert rendered.starts_with("Web Sim third-party notices\n");
+    assert rendered.contains("a@1.0.0  (MIT)\n\nTerm A");
+    assert rendered.contains("\n\n==============================================================================\n\nb@2.0.0  (ISC)");
+    assert rendered.ends_with("Term B\n");
+    assert !rendered.contains("\r");
+    assert has_invalid_text("ok\0bad");
+    assert has_invalid_text("ok\u{FFFD}bad");
+    assert !has_invalid_text("plain utf8 text");
+}
+
+test "invalid text is rejected while rendering notices" {
+    let entries = Vec.new<NoticeEntry>();
+    entries.push(test_entry("bad@1.0.0", "bad", "1.0.0", "MIT", "before\0after"));
+    let message = try {
+        let _ = render_notices(Collected { entries: entries, node_version: "26.15.1" })?;
+        ""
+    } catch {
+        e => e.message,
+    };
+    assert message == "Invalid UTF-8 license text";
+}
+
+test "pinned versions, plist sources and SPDX identifiers are deterministic" {
+    let pin1 = match node_license_pin("v26.15.1") { .Some(v) => v, .None => "" };
+    assert pin1 == NODE_LICENSE_2615;
+    let pin2 = match node_license_pin("26.10.0") { .Some(v) => v, .None => "" };
+    assert pin2 == NODE_LICENSE_2610;
+    assert node_license_pin("v0.0.1") is .None;
+    assert node_target("v26.15.1") == "26.15.1";
+    assert node_target("26.10.0") == "26.10.0";
+
+    let source1 = match plist_source("@plist/common@1.1.0") {
+        .Some(value) => value,
+        .None => ("", ""),
+    };
+    assert source1.0 == "c300f9fa63b3bba2f9ec3e246ef03b9c06b10027";
+    assert source1.1 == "207845b8b75afa533678c5bf6db8dd9fe1f1d56840044e962a9c22b29b42bba2";
+    let source2 = match plist_source("@plist/openstep.parse@1.1.1") {
+        .Some(value) => value,
+        .None => ("", ""),
+    };
+    assert source2.0 == "373d357c55e6f60d5ff87f68c3270eb2db359c9e";
+    assert plist_source("@plist/common@1.1.1") is .None;
+    assert sanitize_spdx_id("MIT OR Apache-2.0") == "MIT-OR-Apache-2.0";
+    assert sanitize_spdx_id("BSD-3-Clause") == "BSD-3-Clause";
+}
+
+test "JSON summaries and SPDX bundles escape text and include all packages" {
+    let entries = Vec.new<NoticeEntry>();
+    entries.push(test_entry("@scope/pkg@1.0.0", "@scope/pkg", "1.0.0", "MIT", "pkg  (MIT)\n\nline \"quoted\" \\ slash"));
+    entries.push(test_entry("zeta@2.0.0", "zeta", "2.0.0", "ISC", "zeta  (ISC)"));
+    let col = Collected { entries: entries, node_version: "26.15.1" };
+    let errors = Vec.new<str>();
+    let summary = render_json(col.entries, col.node_version, "notices", "out/THIRD-PARTY-NOTICES.txt", errors);
+    assert summary.starts_with("{\"ok\":true,");
+    assert summary.contains("\"packageCount\":2");
+    assert summary.contains("\"packages\":[\"@scope/pkg@1.0.0\",\"zeta@2.0.0\"]");
+    assert summary.contains("line \\\"quoted\\\" \\\\ slash");
+    assert summary.ends_with("\"errors\":[]}");
+
+    let errors2 = Vec.new<str>();
+    errors2.push("failed message");
+    let failed = render_json(Vec.new<NoticeEntry>(), "26.15.1", "spdx", "", errors2);
+    assert failed.starts_with("{\"ok\":false,");
+    assert failed.contains("\"errors\":[\"failed message\"]");
+
+    let spdx = render_spdx(Collected {
+        entries: col.entries.clone(),
+        node_version: "26.15.1",
+    });
+    assert spdx.starts_with("{\"spdxVersion\":\"SPDX-2.3\"");
+    assert spdx.contains("\"SPDXID\":\"SPDXRef-DOCUMENT\"");
+    assert spdx.contains("\"SPDXID\":\"SPDXRef-Package-0\"");
+    assert spdx.contains("\"SPDXID\":\"SPDXRef-Package-1\"");
+    assert spdx.contains("\"relationshipType\":\"DESCRIBES\"");
+    assert spdx.contains("\"licenseId\":\"LicenseRef-MIT\"");
+    assert spdx.contains("\"licenseId\":\"LicenseRef-ISC\"");
+}

@@ -1,3 +1,11 @@
+import makeStudioPagesMain from '../../runtime/wasm/studio-pages-main.mjs'
+
+let pagesMain: undefined | ReturnType<typeof makeStudioPagesMain>
+function studioPagesMain() {
+  pagesMain ??= makeStudioPagesMain({})
+  return pagesMain
+}
+
 export const byId = <T extends HTMLElement=HTMLElement>(id:string) => document.getElementById(id) as T
 export const button = (id:string) => byId<HTMLButtonElement>(id)
 export const nodes = <T extends Element=HTMLElement>(selector:string) => document.querySelectorAll<T>(selector)
@@ -24,5 +32,7 @@ export function download(file:string,url:string) {
   a.remove()
 }
 export function message(error:unknown) {
-  return error instanceof Error?error.message:'This action could not be completed.'
+  if(error instanceof Error)return error.message
+  try{return studioPagesMain().default_error_message()}
+  catch{return 'This action could not be completed.'}
 }

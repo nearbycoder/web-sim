@@ -1,16 +1,17 @@
 import { openAppStorage, profileId } from './storage.mjs'
-import makeDexHost from '../runtime/wasm/dexhost.mjs'
+import makeWebDexUiCore from '../runtime/wasm/web-dex-ui-core.mjs'
 
-const dexHost = makeDexHost()
+const uiCore = makeWebDexUiCore()
 
 // Two separately sealed fields per immutable APK build and simulator tab.
 // File snapshots never include the software keystore or expose its aliases.
-const keyLimit=9282 // version + count + 32 entries with 128 UTF-16 units each
-function restore(data,limit=Infinity) {
+const keyLimit=uiCore.prefs_key_limit() // version + count + 32 entries with 128 UTF-16 units each
+const snapshotLimit=uiCore.prefs_snapshot_limit()
+function restore(data,limit=snapshotLimit) {
   const bytes=data instanceof Uint8Array,array=Array.isArray(data)
-  const mode=dexHost.prefs_load_mode(bytes,bytes?data.byteLength:0,array,array?data.length:0)
+  const mode=uiCore.prefs_load_mode(bytes,bytes?data.byteLength:0,array,array?data.length:0)
   if(mode===0)return
-  if(mode===1&&data.byteLength<=limit)return data
+  if(mode===1&&uiCore.prefs_snapshot_fits(data.byteLength,limit))return data
   if(bytes)data.fill(0)
   throw new Error('Invalid Android storage record.')
 }
@@ -29,14 +30,14 @@ export async function openDexPreferences(app,notice,profile) {
   let pending=Promise.resolve()
   function temporary() {
     disk=undefined
-    if(!warned)notice?.(dexHost.prefs_notice())
+    if(!warned)notice?.(uiCore.prefs_notice())
     warned=true
   }
   try {
     const source=await openAppStorage(profile??profileId(),app)
     const {dexPreferences,dexKeystore}=await source.load(['dexPreferences','dexKeystore'])
     keys=restore(dexKeystore,keyLimit)
-    snapshot=restore(dexPreferences,9*1024*1024)
+    snapshot=restore(dexPreferences,snapshotLimit)
     disk=source
   } catch {temporary()}
 
@@ -80,7 +81,7 @@ export async function openDexPreferences(app,notice,profile) {
       /** @param {Uint8Array} bytes */
       save(bytes) {
         if(disposed)return
-        if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>keyLimit)throw new RangeError('Invalid Android keystore size.')
+        if(!(bytes instanceof Uint8Array)||!uiCore.prefs_key_valid(bytes.byteLength))throw new RangeError('Invalid Android keystore size.')
         const next=Uint8Array.from(bytes)
         clearKeys()
         keys=next

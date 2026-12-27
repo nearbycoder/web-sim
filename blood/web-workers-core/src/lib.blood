@@ -1,0 +1,592 @@
+// Pure zero-unsafe, zero-host-import worker helper core for Web Sim.
+// Extracted from web/auth-channel.mjs, web/auth-delivery.mjs,
+// web/engine-input.mjs and web/import-worker.mjs:
+// BroadcastChannel auth-envelope validation and delivery matching, engine
+// input event normalization/clamping, and import-worker job/progress/error
+// framing. There is no global state and no host service import.
+namespace web_workers_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const STATE_MIN: u64 = 16u64;
+const STATE_MAX: u64 = 2048u64;
+const RETURN_LIMIT: u64 = 4500u64;
+const INPUT_COORD_MAX: i64 = 65535000i64;
+const INPUT_PIXEL_MAX: i64 = 65535i64;
+const FIRST_FRAME_LIMIT: u64 = 250u64;
+const SAMPLE_LIMIT: u64 = 64u64;
+const PNG_CHUNK: u64 = 32768u64;
+const ERROR_LIMIT: u64 = 256u64;
+
+// ---------------------------------------------------------------------------
+// Shared byte, text and numeric helpers
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a != 0u64 && b > U64_MAX / a { U64_MAX } else { a * b }
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if data.len() < cap { data.len() } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..target.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn concat_eq(data: [u8], a: [u8], b: [u8]) -> bool {
+    if data.len() != sat_add(a.len(), b.len()) { return false }
+    for i in 0..a.len() {
+        if data[i] != a[i] { return false }
+    };
+    for i in 0..b.len() {
+        if data[a.len() + i] != b[i] { return false }
+    };
+    true
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn hex_value(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 65u8 + 10u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 97u8 + 10u8 }
+    else { 255u8 }
+}
+
+fn utf8_width(b: u8) -> u64 {
+    if b < 128u8 { 1u64 }
+    else if b >= 240u8 { 4u64 }
+    else if b >= 224u8 { 3u64 }
+    else if b >= 192u8 { 2u64 }
+    else { 1u64 }
+}
+
+fn utf8_units(b: u8) -> u64 {
+    if b >= 240u8 { 2u64 } else { 1u64 }
+}
+
+// Matches JavaScript String.prototype.length (UTF-16 code units).
+fn utf16_length(data: [u8]) -> u64 {
+    let i = 0u64;
+    let units = 0u64;
+    let n = data.len();
+    while i < n {
+        let b = data[i];
+        let width = utf8_width(b);
+        let step = if i + width <= n { width } else { n - i };
+        if step == 0u64 { break };
+        i = i + step;
+        units = units + utf8_units(b);
+    };
+    units
+}
+
+fn utf16_prefix_bytes(data: [u8], limit: u64) -> u64 {
+    let i = 0u64;
+    let units = 0u64;
+    let n = data.len();
+    while i < n {
+        let b = data[i];
+        let add = utf8_units(b);
+        if units + add > limit { break }
+        let width = utf8_width(b);
+        let step = if i + width <= n { width } else { n - i };
+        if step == 0u64 { break };
+        i = i + step;
+        units = units + add;
+    };
+    i
+}
+
+fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8);
+        return
+    };
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + n % 10u64).to_u8();
+        count = count + 1u64;
+        n = n / 10u64;
+    };
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        out.push_byte(digits[i]);
+    };
+}
+
+fn push_json_string(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(34u8);
+    for i in 0..data.len() {
+        let c = data[i];
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c < 32u8 {
+            out.push_str("\\u00");
+            let hi = (c / 16u8).to_u64();
+            let lo = (c % 16u8).to_u64();
+            out.push_byte(if hi < 10u64 { (48u64 + hi).to_u8() } else { (87u64 + hi).to_u8() });
+            out.push_byte(if lo < 10u64 { (48u64 + lo).to_u8() } else { (87u64 + lo).to_u8() });
+        } else {
+            out.push_byte(c);
+        };
+    };
+    out.push_byte(34u8);
+}
+
+// ---------------------------------------------------------------------------
+// BroadcastChannel auth envelope and delivery matching
+
+fn valid_state(state: [u8]) -> bool {
+    let units = utf16_length(state);
+    units >= STATE_MIN && units <= STATE_MAX
+}
+
+@export("return_path")
+pub fn return_path(mut out: [u8]) -> u32 {
+    write_str("/auth/return.html", mut out)
+}
+
+@export("return_timeout")
+pub fn return_timeout() -> u64 {
+    RETURN_LIMIT
+}
+
+@export("state_length")
+pub fn state_length(state: [u8]) -> u64 {
+    utf16_length(state)
+}
+
+@export("state_valid")
+pub fn state_valid(state: [u8]) -> bool {
+    valid_state(state)
+}
+
+@export("channel_valid")
+pub fn channel_valid(state: [u8]) -> bool {
+    valid_state(state)
+}
+
+@export("channel_prefix")
+pub fn channel_prefix(mut out: [u8]) -> u32 {
+    write_str("web-sim.auth.v1.", mut out)
+}
+
+@export("channel_name")
+pub fn channel_name(state: [u8], mut out: [u8]) -> u32 {
+    if !valid_state(state) { return 0u32 };
+    let prefix = "web-sim.auth.v1.";
+    let cap = out.len();
+    let pn = if prefix.len() < cap { prefix.len() } else { cap };
+    let p = 0u64;
+    while p < pn {
+        out[p] = prefix.byte(p);
+        p = p + 1u64;
+    };
+    let n = state.len();
+    let count = if n < cap - pn { n } else { cap - pn };
+    for i in 0..count { out[pn + i] = state[i] };
+    (pn + count).to_u32()
+}
+
+fn form_decode(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    let stop = if end > data.len() { data.len() } else { end };
+    let i = start;
+    while i < stop {
+        let c = data[i];
+        if c == 43u8 {
+            out.push(32u8);
+            i = i + 1u64;
+        } else if c == 37u8 && i + 2u64 < stop {
+            let hi = hex_value(data[i + 1u64]);
+            let lo = hex_value(data[i + 2u64]);
+            if hi != 255u8 && lo != 255u8 {
+                out.push(hi * 16u8 + lo);
+                i = i + 3u64;
+            } else {
+                out.push(c);
+                i = i + 1u64;
+            }
+        } else {
+            out.push(c);
+            i = i + 1u64;
+        };
+    };
+    out
+}
+
+fn scan_state_params(data: [u8], base: u64, mut count: u64, mut first: Vec<u8>) {
+    let start = if base == 0u64 && data.len() > 0u64 &&
+        (data[0u64] == 63u8 || data[0u64] == 35u8) { 1u64 } else { base };
+    let n = data.len();
+    let i = start;
+    let seg = start;
+    while i <= n {
+        if i == n || data[i] == 38u8 {
+            if i > seg {
+                let eq = i;
+                let j = seg;
+                while j < i {
+                    if data[j] == 61u8 {
+                        eq = j;
+                        break
+                    };
+                    j = j + 1u64;
+                };
+                let key = form_decode(data, seg, eq);
+                if bytes_eq_str(key.view_of(), "state") {
+                    count = count + 1u64;
+                    if count == 1u64 {
+                        let value_start = if eq < i { eq + 1u64 } else { i };
+                        first = form_decode(data, value_start, i);
+                    }
+                }
+            };
+            seg = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+}
+
+@export("state_of")
+pub fn state_of(query: [u8], hash: [u8], mut out: [u8]) -> u32 {
+    let count = 0u64;
+    let first = Vec.new<u8>();
+    scan_state_params(query, 0u64, mut count, mut first);
+    scan_state_params(hash, 0u64, mut count, mut first);
+    if count != 1u64 { return 0u32 };
+    write_bytes(first.view_of(), mut out)
+}
+
+@export("receive_allowed")
+pub fn receive_allowed(redirect: [u8], state: [u8], origin: [u8], path: [u8], needs_code: bool) -> bool {
+    needs_code && valid_state(state) && concat_eq(redirect, origin, path)
+}
+
+@export("can_receive")
+pub fn can_receive(redirect: [u8], state: [u8], origin: [u8], path: [u8], needs_code: bool) -> bool {
+    receive_allowed(redirect, state, origin, path, needs_code)
+}
+
+@export("delivery_allowed")
+pub fn delivery_allowed(link_origin: [u8], link_path: [u8], username: [u8], password: [u8],
+                        state: [u8], expected_origin: [u8], expected_path: [u8]) -> bool {
+    bytes_eq(link_origin, expected_origin) && bytes_eq(link_path, expected_path) &&
+        username.len() == 0u64 && password.len() == 0u64 && valid_state(state)
+}
+
+@export("result_envelope")
+pub fn result_envelope(kind: [u8], id_is_string: bool, link_is_string: bool) -> bool {
+    bytes_eq_str(kind, "result") && id_is_string && link_is_string
+}
+
+@export("delivery_envelope_valid")
+pub fn delivery_envelope_valid(kind: [u8], id_is_string: bool, link_is_string: bool) -> bool {
+    result_envelope(kind, id_is_string, link_is_string)
+}
+
+@export("ack_matches")
+pub fn ack_matches(kind: [u8], id: [u8], expected_id: [u8]) -> bool {
+    bytes_eq_str(kind, "received") && bytes_eq(id, expected_id)
+}
+
+@export("delivery_ack_matches")
+pub fn delivery_ack_matches(kind: [u8], id: [u8], expected_id: [u8]) -> bool {
+    ack_matches(kind, id, expected_id)
+}
+
+// ---------------------------------------------------------------------------
+// Engine input normalization, clamping and batch framing
+
+fn finite_f64(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+fn js_round(value: f64) -> f64 {
+    std.f64.floor(value + 0.5f64)
+}
+
+@export("milli")
+pub fn milli(value: f64) -> i64 {
+    if !finite_f64(value) { return 0i64 };
+    let scaled = value * 1000.0f64;
+    if !finite_f64(scaled) { return 0i64 };
+    let rounded = js_round(scaled);
+    if rounded > 9223372036854774784.0f64 { return 9223372036854775807i64 };
+    if rounded < -9223372036854774784.0f64 { return -9223372036854775808i64 };
+    rounded.to_i64()
+}
+
+@export("clamp_position")
+pub fn clamp_position(value: i64) -> i64 {
+    if value < 0i64 { 0i64 }
+    else if value > INPUT_COORD_MAX { INPUT_COORD_MAX }
+    else { value }
+}
+
+@export("clamp_signed")
+pub fn clamp_signed(value: i64) -> i64 {
+    if value < -INPUT_COORD_MAX { -INPUT_COORD_MAX }
+    else if value > INPUT_COORD_MAX { INPUT_COORD_MAX }
+    else { value }
+}
+
+@export("clamp_size")
+pub fn clamp_size(value: i64) -> i64 {
+    if value < 1i64 { 1i64 }
+    else if value > INPUT_PIXEL_MAX { INPUT_PIXEL_MAX }
+    else { value }
+}
+
+@export("normalize_coordinate")
+pub fn normalize_coordinate(value: f64) -> i64 {
+    clamp_position(milli(value))
+}
+
+@export("normalize_offset")
+pub fn normalize_offset(value: f64) -> i64 {
+    clamp_signed(milli(value))
+}
+
+@export("normalize_dimension")
+pub fn normalize_dimension(value: f64) -> i64 {
+    clamp_position(milli(value))
+}
+
+fn trunc_positive(value: f64) -> i64 {
+    if !finite_f64(value) || value <= 0.0f64 { return 0i64 };
+    if value >= 9007199254740991.0f64 { return 9007199254740991i64 };
+    value.floor().to_i64()
+}
+
+@export("normalize_pixel")
+pub fn normalize_pixel(value: f64) -> i64 {
+    clamp_size(trunc_positive(value))
+}
+
+@export("touch_action")
+pub fn touch_action(name: [u8]) -> u64 {
+    if bytes_eq_str(name, "down") || bytes_eq_str(name, "pointerdown") { return 0u64 }
+    if bytes_eq_str(name, "move") || bytes_eq_str(name, "pointermove") { return 2u64 }
+    if bytes_eq_str(name, "cancel") || bytes_eq_str(name, "pointercancel") ||
+        bytes_eq_str(name, "lostpointercapture") { return 3u64 }
+    1u64
+}
+
+@export("action_code")
+pub fn action_code(name: [u8]) -> u64 {
+    touch_action(name)
+}
+
+@export("normalize_action")
+pub fn normalize_action(name: [u8], mut out: [u8]) -> u32 {
+    if bytes_eq_str(name, "down") || bytes_eq_str(name, "pointerdown") {
+        write_str("down", mut out)
+    } else if bytes_eq_str(name, "move") || bytes_eq_str(name, "pointermove") {
+        write_str("move", mut out)
+    } else if bytes_eq_str(name, "cancel") || bytes_eq_str(name, "pointercancel") ||
+        bytes_eq_str(name, "lostpointercapture") {
+        write_str("cancel", mut out)
+    } else {
+        write_str("up", mut out)
+    }
+}
+
+@export("first_frame_limit")
+pub fn first_frame_limit() -> u64 {
+    FIRST_FRAME_LIMIT
+}
+
+@export("sample_limit")
+pub fn sample_limit() -> u64 {
+    SAMPLE_LIMIT
+}
+
+@export("batch_allowed")
+pub fn batch_allowed(game: bool, desktop: bool, multi_touch: bool, surface_active: bool,
+                     has_target: bool) -> bool {
+    game && desktop && multi_touch && surface_active && has_target
+}
+
+@export("batch_expired")
+pub fn batch_expired(now_ms: f64, deadline_ms: f64) -> bool {
+    now_ms >= deadline_ms
+}
+
+@export("batch_should_flush")
+pub fn batch_should_flush(count: u64, now_ms: f64, deadline_ms: f64) -> bool {
+    count >= SAMPLE_LIMIT || batch_expired(now_ms, deadline_ms)
+}
+
+@export("cancel_keeps_batch")
+pub fn cancel_keeps_batch(other_waiting: bool) -> bool {
+    other_waiting
+}
+
+@export("press_should_flush")
+pub fn press_should_flush(own_ended: bool, other_ended: bool) -> bool {
+    own_ended || other_ended
+}
+
+// Wait-batch transition codes: 0 ignore, 1 queue, 2 queue and mark ended.
+@export("wait_step")
+pub fn wait_step(ended: bool, action: u64) -> u64 {
+    if ended { return 0u64 }
+    if action == 1u64 { 2u64 } else { 1u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Import-worker job, progress and error framing
+
+@export("job_kind")
+pub fn job_kind(has_icon_for: bool, has_archive: bool, mut out: [u8]) -> u32 {
+    if has_icon_for {
+        write_str("icon", mut out)
+    } else if has_archive {
+        write_str("dex", mut out)
+    } else {
+        write_str("package", mut out)
+    }
+}
+
+@export("worker_job")
+pub fn worker_job(has_icon_for: bool, has_archive: bool, mut out: [u8]) -> u32 {
+    job_kind(has_icon_for, has_archive, mut out)
+}
+
+@export("job_code")
+pub fn job_code(has_icon_for: bool, has_archive: bool) -> u64 {
+    if has_icon_for { 1u64 } else if has_archive { 2u64 } else { 3u64 }
+}
+
+@export("transfer_count")
+pub fn transfer_count(job: [u8], dex_images: u64) -> u64 {
+    if bytes_eq_str(job, "icon") { return 0u64 };
+    if bytes_eq_str(job, "dex") {
+        let images = if dex_images < 1u64 { 1u64 } else { dex_images };
+        images + 1u64
+    } else if bytes_eq_str(job, "package") {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+@export("png_chunk_size")
+pub fn png_chunk_size() -> u64 {
+    PNG_CHUNK
+}
+
+@export("png_chunk_count")
+pub fn png_chunk_count(length: u64) -> u64 {
+    if length == 0u64 { return 0u64 };
+    (length - 1u64) / PNG_CHUNK + 1u64
+}
+
+@export("png_chunk_start")
+pub fn png_chunk_start(index: u64) -> u64 {
+    sat_mul(index, PNG_CHUNK)
+}
+
+@export("png_chunk_end")
+pub fn png_chunk_end(index: u64, length: u64) -> u64 {
+    let start = sat_mul(index, PNG_CHUNK);
+    let end = sat_add(start, PNG_CHUNK);
+    if end > length { length } else { end }
+}
+
+@export("progress_percent")
+pub fn progress_percent(done: u64, total: u64) -> u64 {
+    if total == 0u64 || done >= total { return 100u64 };
+    let scaled = sat_mul(done, 100u64) / total;
+    if scaled > 100u64 { 100u64 } else { scaled }
+}
+
+@export("progress_frame")
+pub fn progress_frame(job: [u8], done: u64, total: u64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.with_capacity(128u64);
+    b.push_str("{\"type\":\"progress\",\"job\":");
+    push_json_string(mut b, job);
+    b.push_str(",\"done\":");
+    push_u64_dec(mut b, done);
+    b.push_str(",\"total\":");
+    push_u64_dec(mut b, total);
+    b.push_str(",\"percent\":");
+    push_u64_dec(mut b, progress_percent(done, total));
+    b.push_byte(125u8);
+    write_bytes(b.view_of(), mut out)
+}
+
+@export("worker_progress")
+pub fn worker_progress(job: [u8], done: u64, total: u64, mut out: [u8]) -> u32 {
+    progress_frame(job, done, total, mut out)
+}
+
+@export("error_limit")
+pub fn error_limit() -> u64 {
+    ERROR_LIMIT
+}
+
+@export("error_message")
+pub fn error_message(message: [u8], mut out: [u8]) -> u32 {
+    let end = utf16_prefix_bytes(message, ERROR_LIMIT);
+    write_bytes(message[0u64..end], mut out)
+}
+
+@export("worker_error")
+pub fn worker_error(message: [u8], mut out: [u8]) -> u32 {
+    error_message(message, mut out)
+}
+
+@export("error_frame")
+pub fn error_frame(message: [u8], mut out: [u8]) -> u32 {
+    let end = utf16_prefix_bytes(message, ERROR_LIMIT);
+    let b = std.bytes.Bytes.with_capacity(end + 32u64);
+    b.push_str("{\"error\":");
+    push_json_string(mut b, message[0u64..end]);
+    b.push_byte(125u8);
+    write_bytes(b.view_of(), mut out)
+}
+
+@export("worker_error_frame")
+pub fn worker_error_frame(message: [u8], mut out: [u8]) -> u32 {
+    error_frame(message, mut out)
+}

@@ -5,7 +5,9 @@ import { access, readFile, stat, writeFile } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { unzipSync, zipSync } from 'fflate'
+import makeStudioBuildRunner from '../../runtime/wasm/studio-build-runner.mjs'
 
+const runner = makeStudioBuildRunner({})
 const installed = fileURLToPath(new URL('../../.work/studio/tools/bundletool.jar', import.meta.url))
 const bundletool = resolve(process.env.STUDIO_BUNDLETOOL || installed)
 
@@ -20,33 +22,27 @@ export async function bundleAvailable() {
 // escaped literals. A resource reference can vary across device profiles,
 // so a release-only switch must be absent or a literal false.
 export function checkReleaseManifest(tree) {
-  let application = false, line = 1
-  const fail = message => { throw new Error(`AndroidManifest.xml:${line}: error: ${message}`) }
-  for (const row of tree.split('\n')) {
-    const element = /^\s*E: ([\w.-]+) \(line=(\d+)\)/.exec(row)
-    if (element) {
-      line = Number(element[2])
-      if (element[1] === 'application') application = true
-      if (element[1] === 'instrumentation') fail('Remove test instrumentation from the release manifest.')
-    }
-    const flag = /^\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:(debuggable|testOnly|shell)(?:\(0x[\da-f]+\))?=(\S+)/i.exec(row)
-    if (flag && flag[2] !== 'false')
-      fail(`Remove android:${flag[1]} or set it to false for an unsigned release App Bundle.`)
-  }
-  if (!application) fail('AAPT2 could not verify the release application element.')
+  const message = runner.release_manifest_error(String(tree))
+  if (message) throw new Error(message)
 }
 
 export async function packageBundle({ dir, source, linked, dex, jvmRun, zipOptions, signal }) {
   const files = unzipSync(await readFile(linked, { signal }))
-  if (!files['AndroidManifest.xml']?.length || !files['resources.pb']?.length)
-    throw new Error('AAPT2 did not produce the required protobuf manifest and resources.')
+  const manifest = files['AndroidManifest.xml'], resources = files['resources.pb']
+  const manifestSize = manifest?.length ?? 0, resourcesSize = resources?.length ?? 0
+  if (!runner.bundle_archive_valid(manifestSize, resourcesSize))
+    throw new Error(runner.bundle_archive_error(manifestSize, resourcesSize))
   const entries = Object.create(null)
-  entries['manifest/AndroidManifest.xml'] = files['AndroidManifest.xml']
-  entries['resources.pb'] = files['resources.pb']
+  entries[runner.bundle_entry_target('AndroidManifest.xml', 1)] = manifest
+  entries[runner.bundle_entry_target('resources.pb', 2)] = resources
   for (const [path, bytes] of Object.entries(files)) {
-    if (path.startsWith('res/')) entries[path] = bytes
+    const kind = runner.bundle_entry_kind(path)
+    if (kind === 3) entries[runner.bundle_entry_target(path, kind)] = bytes
   }
-  for (const [path, bytes] of Object.entries(dex)) entries['dex/' + path] = bytes
+  for (const [path, bytes] of Object.entries(dex)) {
+    const target = runner.bundle_entry_target(path, 4)
+    if (target) entries[target] = bytes
+  }
 
   const module = join(dir, 'base.zip'), output = join(dir, 'unsigned.aab')
   await writeFile(module, zipSync(entries, zipOptions), { signal, mode: 0o600, flag: 'wx' })

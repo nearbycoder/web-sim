@@ -1,0 +1,961 @@
+// Pure zero-unsafe, zero-host-import CoreAnimation / UIView / SwiftUI
+// animation math. Every function is stateless; vector outputs are written
+// into the caller-provided cell workspace and scalar results are returned
+// directly. No host services, no ld_flags and no global state.
+namespace ios_animation_core;
+
+const EPSILON: f64 = 1e-6;
+const TOLERANCE: f64 = 1e-5;
+const TIME_EPSILON: f64 = 1e-9;
+const MIN_MASS: f64 = 1e-4;
+const MIN_DURATION: f64 = 0.05;
+const INF: f64 = std.f64.from_bits(9218868437227405312u64);
+const QUARTER: f64 = 0.25;
+const TENTH: f64 = 0.1;
+const LOG_DECAY: f64 = 6.907755278982137;
+
+@derive(Copy)
+struct Curve {
+    c1x: f64,
+    c1y: f64,
+    c2x: f64,
+    c2y: f64,
+}
+
+@derive(Copy)
+struct Num {
+    v: f64,
+    next: u64,
+    ok: bool,
+}
+
+fn finite(x: f64) -> bool {
+    (x - x) == 0.0
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn positive(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
+fn hypot2(a: f64, b: f64) -> f64 {
+    let aa = a.abs();
+    let bb = b.abs();
+    let m = if aa > bb { aa } else { bb };
+    if m == 0.0 || !finite(m) {
+        return m;
+    }
+    let x = aa / m;
+    let y = bb / m;
+    m * (x * x + y * y).sqrt()
+}
+
+fn getf(ws: [u64], i: u64) -> f64 {
+    std.f64.from_bits(ws[i])
+}
+
+fn putf(mut ws: [u64], i: u64, v: f64) {
+    ws[i] = std.f64.to_bits(v)
+}
+
+fn equal(a: [u8], target: [u8]) -> bool {
+    if a.len() != target.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != target[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_space(c: u8) -> bool {
+    let x = c.to_u64();
+    x == 32u64 || x == 9u64 || x == 10u64 || x == 13u64 || x == 12u64
+}
+
+// ---- Cubic-bezier timing ---------------------------------------------------
+
+fn cubic(a: f64, b: f64, t: f64) -> f64 {
+    let m = 1.0 - t;
+    let p = 3.0 * m;
+    let first = p * m * t * a;
+    let second = p * t * t * b;
+    first + second + t * t * t
+}
+
+fn cubic_slope(a: f64, b: f64, t: f64) -> f64 {
+    let m = 1.0 - t;
+    let first = 3.0 * m * m * a;
+    let second = 6.0 * m * t * (b - a);
+    first + second + 3.0 * t * t * (1.0 - b)
+}
+
+// Solve x(u) = x with Newton-Raphson; near a stationary tangent, or when
+// Newton does not converge, fall back to bounded bisection.
+fn bezier_solve(x: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64) -> f64 {
+    if x <= 0.0 || x >= 1.0 ||
+        (c1x == 0.0 && c1y == 0.0 && c2x == 1.0 && c2y == 1.0) {
+        return x;
+    }
+    let u = x;
+    for _i in 0..8u64 {
+        let err = cubic(c1x, c2x, u) - x;
+        if err.abs() < EPSILON {
+            break;
+        }
+        let d = cubic_slope(c1x, c2x, u);
+        if d.abs() < EPSILON {
+            break;
+        }
+        let next = u - err / d;
+        u = clamp(next, 0.0, 1.0);
+    }
+    if (cubic(c1x, c2x, u) - x).abs() >= TOLERANCE {
+        let lo = 0.0;
+        let hi = 1.0;
+        let mid = x;
+        for _i in 0..16u64 {
+            let value = cubic(c1x, c2x, mid);
+            if value < x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            mid = (lo + hi) * 0.5;
+        }
+        cubic(c1y, c2y, mid)
+    } else {
+        cubic(c1y, c2y, u)
+    }
+}
+
+@export("cubic_bezier")
+pub fn cubic_bezier(x: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64) -> f64 {
+    bezier_solve(x, c1x, c1y, c2x, c2y)
+}
+
+@export("solve_cubic_bezier")
+pub fn solve_cubic_bezier(x: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64) -> f64 {
+    bezier_solve(x, c1x, c1y, c2x, c2y)
+}
+
+@export("timing_solve")
+pub fn timing_solve(x: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64) -> f64 {
+    bezier_solve(x, c1x, c1y, c2x, c2y)
+}
+
+fn named_curve(name: [u8]) -> Curve {
+    let linear = equal(name, b"linear") || equal(name, b"kCAMediaTimingFunctionLinear");
+    let both = equal(name, b"easeInEaseOut") || equal(name, b"kCAMediaTimingFunctionEaseInEaseOut") ||
+        equal(name, b"easeInOut");
+    let slow_start = both || equal(name, b"easeIn") || equal(name, b"kCAMediaTimingFunctionEaseIn");
+    let slow_end = both || equal(name, b"easeOut") || equal(name, b"kCAMediaTimingFunctionEaseOut");
+    if linear {
+        Curve { c1x: 0.0, c1y: 0.0, c2x: 1.0, c2y: 1.0 }
+    } else if slow_start || slow_end {
+        Curve {
+            c1x: if slow_start { 0.42 } else { 0.0 },
+            c1y: 0.0,
+            c2x: if slow_end { 0.58 } else { 1.0 },
+            c2y: 1.0,
+        }
+    } else {
+        Curve { c1x: QUARTER, c1y: TENTH, c2x: QUARTER, c2y: 1.0 }
+    }
+}
+
+@export("timing_curve")
+pub fn timing_curve(mut ws: [u64], name: [u8]) {
+    let c = named_curve(name);
+    putf(mut ws, 0u64, c.c1x);
+    putf(mut ws, 1u64, c.c1y);
+    putf(mut ws, 2u64, c.c2x);
+    putf(mut ws, 3u64, c.c2y);
+}
+
+@export("timing_apply")
+pub fn timing_apply(name: [u8], t: f64) -> f64 {
+    let c = named_curve(name);
+    bezier_solve(t, c.c1x, c.c1y, c.c2x, c.c2y)
+}
+
+@export("linear")
+pub fn linear_fn(t: f64) -> f64 {
+    bezier_solve(t, 0.0, 0.0, 1.0, 1.0)
+}
+
+@export("ease_in")
+pub fn ease_in(t: f64) -> f64 {
+    bezier_solve(t, 0.42, 0.0, 1.0, 1.0)
+}
+
+@export("ease_out")
+pub fn ease_out(t: f64) -> f64 {
+    bezier_solve(t, 0.0, 0.0, 0.58, 1.0)
+}
+
+@export("ease_in_out")
+pub fn ease_in_out(t: f64) -> f64 {
+    bezier_solve(t, 0.42, 0.0, 0.58, 1.0)
+}
+
+@export("ease")
+pub fn ease(mode: u64, t: f64) -> f64 {
+    if mode == 1u64 {
+        ease_in(t)
+    } else if mode == 2u64 {
+        ease_out(t)
+    } else if mode == 3u64 {
+        ease_in_out(t)
+    } else if mode == 4u64 {
+        bezier_solve(t, QUARTER, TENTH, QUARTER, 1.0)
+    } else {
+        linear_fn(t)
+    }
+}
+
+// SpriteKit timing modes: linear, easeIn, easeOut, easeInEaseOut.
+@export("sprite_ease")
+pub fn sprite_ease(mode: u64, t: f64) -> f64 {
+    let x = clamp01(t);
+    if mode == 1u64 {
+        x * x
+    } else if mode == 2u64 {
+        x * (2.0 - x)
+    } else if mode == 3u64 {
+        let twice = 2.0 * x;
+        if x < 0.5 {
+            twice * x
+        } else {
+            -1.0 + (4.0 - twice) * x
+        }
+    } else {
+        x
+    }
+}
+
+// ---- Damped harmonic spring solver ----------------------------------------
+
+fn spring_inputs(mass: f64, stiffness: f64, damping: f64) -> (f64, f64, f64, f64, f64) {
+    let m = if finite(mass) && mass != 0.0 { mass } else { 1.0 };
+    let m = if m < MIN_MASS { MIN_MASS } else { m };
+    let k = if finite(stiffness) && stiffness != 0.0 { stiffness } else { 100.0 };
+    let k = if k < MIN_MASS { MIN_MASS } else { k };
+    let c = if finite(damping) && damping != 0.0 { damping } else { 10.0 };
+    let c = if c < 0.0 { 0.0 } else { c };
+    let omega0 = (k / m).sqrt();
+    let zeta = c / (2.0 * (k * m).sqrt());
+    (m, k, c, omega0, zeta)
+}
+
+fn spring_norm(t: f64, mass: f64, stiffness: f64, damping: f64, initial_velocity: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let (m, k, c, omega0, zeta) = spring_inputs(mass, stiffness, damping);
+    let _used = m + k + c;
+    let v0 = if finite(initial_velocity) { initial_velocity } else { 0.0 };
+    let y0 = -1.0;
+    let y = if zeta < 1.0 - EPSILON {
+        let wd = omega0 * (1.0 - zeta * zeta).sqrt();
+        let env = (-zeta * omega0 * t).exp();
+        let a = y0;
+        let b = (v0 + zeta * omega0 * y0) / wd;
+        env * (a * (wd * t).cos() + b * (wd * t).sin())
+    } else if (zeta - 1.0).abs() <= EPSILON {
+        let env = (-omega0 * t).exp();
+        let a = y0;
+        let b = v0 + omega0 * y0;
+        env * (a + b * t)
+    } else {
+        let sq = (zeta * zeta - 1.0).sqrt();
+        let r1 = -omega0 * (zeta - sq);
+        let r2 = -omega0 * (zeta + sq);
+        let a = (v0 - r2 * y0) / (r1 - r2);
+        let b = y0 - a;
+        a * (r1 * t).exp() + b * (r2 * t).exp()
+    };
+    1.0 + y
+}
+
+@export("spring_response")
+pub fn spring_response(t: f64, mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64) -> f64 {
+    spring_norm(t, mass, stiffness, damping, initial_velocity)
+}
+
+@export("damped_spring")
+pub fn damped_spring(t: f64, mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64) -> f64 {
+    spring_norm(t, mass, stiffness, damping, initial_velocity)
+}
+
+@export("solve_spring")
+pub fn solve_spring(t: f64, mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64) -> f64 {
+    spring_norm(t, mass, stiffness, damping, initial_velocity)
+}
+
+@export("spring_duration")
+pub fn spring_duration(mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64) -> f64 {
+    let (_m, _k, _c, omega0, zeta) = spring_inputs(mass, stiffness, damping);
+    let iv = if finite(initial_velocity) { initial_velocity.abs() } else { 0.0 };
+    let t = if zeta <= 0.0 {
+        10.0
+    } else if zeta < 1.0 {
+        let decay = zeta * omega0;
+        let boost = if iv > 0.0 {
+            (1.0 + iv / omega0).ln() / decay
+        } else {
+            0.0
+        };
+        LOG_DECAY / decay + boost
+    } else if (zeta - 1.0).abs() < TOLERANCE {
+        LOG_DECAY / omega0 * 1.45
+    } else {
+        let r = omega0 * (zeta - (zeta * zeta - 1.0).sqrt());
+        LOG_DECAY / (if r < MIN_MASS { MIN_MASS } else { r })
+    };
+    if !finite(t) {
+        1.0
+    } else {
+        clamp(t, MIN_DURATION, 10.0)
+    }
+}
+
+// Output cells: omega0, damping ratio, settling duration, regime
+// (0 underdamped, 1 critically damped, 2 overdamped). Returns the regime.
+@export("spring_parameters")
+pub fn spring_parameters(mut ws: [u64], mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64) -> u64 {
+    let (_m, _k, _c, omega0, zeta) = spring_inputs(mass, stiffness, damping);
+    let regime = if zeta < 1.0 - EPSILON {
+        0u64
+    } else if (zeta - 1.0).abs() <= EPSILON {
+        1u64
+    } else {
+        2u64
+    };
+    putf(mut ws, 0u64, omega0);
+    putf(mut ws, 1u64, zeta);
+    putf(mut ws, 2u64, spring_duration(mass, stiffness, damping, initial_velocity));
+    putf(mut ws, 3u64, regime.to_f64());
+    regime
+}
+
+@export("spring_sample")
+pub fn spring_sample(from: f64, to: f64, mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64, duration: f64, t: f64) -> f64 {
+    if t <= 0.0 {
+        from
+    } else if finite(duration) && duration > 0.0 && t >= duration {
+        to
+    } else {
+        from + (to - from) * spring_norm(t, mass, stiffness, damping, initial_velocity)
+    }
+}
+
+@export("spring_value")
+pub fn spring_value(from: f64, to: f64, mass: f64, stiffness: f64, damping: f64,
+        initial_velocity: f64, duration: f64, t: f64) -> f64 {
+    spring_sample(from, to, mass, stiffness, damping, initial_velocity, duration, t)
+}
+
+// UIView spring animations use a fixed 4 rad/s-to-duration conversion.
+// Output cells: duration, delay, damping ratio, omega0, stiffness, damping.
+@export("uiview_spring_plan")
+pub fn uiview_spring_plan(mut ws: [u64], duration: f64, delay: f64,
+        damping: f64) -> u64 {
+    let raw_d = if finite(duration) { duration } else { 0.0 };
+    let d = if raw_d > 0.001 { raw_d } else { 0.001 };
+    let raw_delay = if finite(delay) { delay } else { 0.0 };
+    let del = positive(raw_delay);
+    let raw_damping = if finite(damping) && damping != 0.0 { damping } else { 1.0 };
+    let ratio = clamp(raw_damping, 0.05, 2.0);
+    let omega = 4.0 / (if d > 0.05 { d } else { 0.05 });
+    let stiffness = omega * omega;
+    let spring_damping = 2.0 * ratio * omega;
+    putf(mut ws, 0u64, d);
+    putf(mut ws, 1u64, del);
+    putf(mut ws, 2u64, ratio);
+    putf(mut ws, 3u64, omega);
+    putf(mut ws, 4u64, stiffness);
+    putf(mut ws, 5u64, spring_damping);
+    1u64
+}
+
+// ---- Fill mode, repeat and autoreverse time mapping -----------------------
+
+@export("fill_mode_code")
+pub fn fill_mode_code(name: [u8]) -> u64 {
+    if equal(name, b"backwards") || equal(name, b"kCAFillModeBackwards") {
+        1u64
+    } else if equal(name, b"forwards") || equal(name, b"kCAFillModeForwards") {
+        2u64
+    } else if equal(name, b"both") || equal(name, b"kCAFillModeBoth") {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+// Binary remainder reduction preserves low bits at repeat boundaries.
+@export("repeat_phase")
+pub fn repeat_phase(x: f64, period: f64) -> f64 {
+    if !(x >= period) {
+        return x;
+    }
+    if !finite(x) || !(period > 0.0) || !finite(period) {
+        return x - x;
+    }
+    if x < period * 2.0 {
+        return x - period;
+    }
+    let step = period;
+    let guard = 0u64;
+    while step * 2.0 <= x && finite(step * 2.0) && guard < 2048u64 {
+        step = step * 2.0;
+        guard = guard + 1u64;
+    }
+    let rem = x;
+    let steps = 0u64;
+    while rem >= period && steps < 4096u64 {
+        if rem >= step {
+            rem = rem - step;
+        }
+        step = step * 0.5;
+        steps = steps + 1u64;
+    }
+    if rem >= period {
+        let whole = (rem / period).floor();
+        rem = rem - whole * period;
+    }
+    rem
+}
+
+// Output cells: 0 flags (bit0 finished, bit1 apply, bit2 before start),
+// 1 local time, 2 progress, 3 cycle position, 4 total, 5 elapsed, 6 span.
+@export("map_time")
+pub fn map_time(mut ws: [u64], now: f64, start: f64, duration: f64, speed: f64,
+        time_offset: f64, repeat_count: f64, repeat_duration: f64,
+        autoreverses: bool, fill_mode: u64) -> u64 {
+    let dur = if finite(duration) && duration > 0.0 { duration } else { 0.0 };
+    let sp = if finite(speed) { speed } else { 0.0 };
+    let off = if finite(time_offset) { time_offset } else { 0.0 };
+    let start_t = if finite(start) { start } else { 0.0 };
+    let now_t = if finite(now) { now } else { 0.0 };
+    let elapsed = (now_t - start_t) * sp + off;
+    let span = if autoreverses { dur * 2.0 } else { dur };
+    let repeats = if repeat_count > 0.0 || repeat_count == INF {
+        repeat_count
+    } else {
+        1.0
+    };
+    let infinite = !finite(repeats) || repeats >= 1e20;
+    let total = if finite(repeat_duration) && repeat_duration > 0.0 {
+        repeat_duration
+    } else if repeat_duration > 0.0 {
+        repeat_duration
+    } else if infinite {
+        INF
+    } else {
+        span * repeats
+    };
+    let before = elapsed < 0.0;
+    let instant = dur == 0.0;
+    let done = !before && (instant || elapsed >= total - TIME_EPSILON);
+    let fill_back = fill_mode == 1u64 || fill_mode == 3u64;
+    let apply = if before { fill_back } else { true };
+
+    let pos = if before {
+        0.0
+    } else if instant {
+        0.0
+    } else if done {
+        dur
+    } else {
+        repeat_phase(elapsed, span)
+    };
+    let local_time = if before {
+        0.0
+    } else if instant {
+        0.0
+    } else if done {
+        dur
+    } else if autoreverses && pos > dur {
+        dur - (pos - dur)
+    } else {
+        pos
+    };
+    let progress = if before {
+        0.0
+    } else if instant {
+        1.0
+    } else if done {
+        if autoreverses { 0.0 } else { 1.0 }
+    } else {
+        clamp01(local_time / dur)
+    };
+    let flags = (if done { 1u64 } else { 0u64 })
+        | (if apply { 2u64 } else { 0u64 })
+        | (if before { 4u64 } else { 0u64 });
+    putf(mut ws, 0u64, flags.to_f64());
+    putf(mut ws, 1u64, local_time);
+    putf(mut ws, 2u64, progress);
+    putf(mut ws, 3u64, pos);
+    putf(mut ws, 4u64, total);
+    putf(mut ws, 5u64, elapsed);
+    putf(mut ws, 6u64, span);
+    flags
+}
+
+@export("map_time_named")
+pub fn map_time_named(mut ws: [u64], now: f64, start: f64, duration: f64,
+        speed: f64, time_offset: f64, repeat_count: f64, repeat_duration: f64,
+        autoreverses: bool, fill_mode: [u8]) -> u64 {
+    map_time(mut ws, now, start, duration, speed, time_offset, repeat_count,
+        repeat_duration, autoreverses, fill_mode_code(fill_mode))
+}
+
+// ---- Scalar, point, size, rect, color and transform interpolation --------
+
+fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@export("interpolate_number")
+pub fn interpolate_number(a: f64, b: f64, t: f64) -> f64 {
+    mix(a, b, t)
+}
+
+@export("lerp")
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    mix(a, b, t)
+}
+
+@export("interpolate_point")
+pub fn interpolate_point(mut ws: [u64], ax: f64, ay: f64, bx: f64, by: f64,
+        t: f64) {
+    putf(mut ws, 0u64, mix(ax, bx, t));
+    putf(mut ws, 1u64, mix(ay, by, t));
+}
+
+@export("interpolate_size")
+pub fn interpolate_size(mut ws: [u64], aw: f64, ah: f64, bw: f64, bh: f64,
+        t: f64) {
+    putf(mut ws, 0u64, mix(aw, bw, t));
+    putf(mut ws, 1u64, mix(ah, bh, t));
+}
+
+@export("interpolate_rect")
+pub fn interpolate_rect(mut ws: [u64], ax: f64, ay: f64, aw: f64, ah: f64,
+        bx: f64, by: f64, bw: f64, bh: f64, t: f64) {
+    putf(mut ws, 0u64, mix(ax, bx, t));
+    putf(mut ws, 1u64, mix(ay, by, t));
+    putf(mut ws, 2u64, mix(aw, bw, t));
+    putf(mut ws, 3u64, mix(ah, bh, t));
+}
+
+@export("interpolate_color")
+pub fn interpolate_color(mut ws: [u64], ar: f64, ag: f64, ab: f64, aa: f64,
+        br: f64, bg: f64, bb: f64, ba: f64, t: f64) {
+    putf(mut ws, 0u64, mix(ar, br, t));
+    putf(mut ws, 1u64, mix(ag, bg, t));
+    putf(mut ws, 2u64, mix(ab, bb, t));
+    putf(mut ws, 3u64, mix(aa, ba, t));
+}
+
+// kind: 1 number, 2 point, 3 size, 4 rect, 5 color.
+@export("interpolate_value")
+pub fn interpolate_value(mut ws: [u64], kind: u64, a0: f64, a1: f64, a2: f64,
+        a3: f64, b0: f64, b1: f64, b2: f64, b3: f64, t: f64) {
+    putf(mut ws, 0u64, mix(a0, b0, t));
+    putf(mut ws, 1u64, mix(a1, b1, t));
+    putf(mut ws, 2u64, mix(a2, b2, t));
+    putf(mut ws, 3u64, mix(a3, b3, t));
+    let _k = kind;
+}
+
+@export("interpolate_transform2d")
+pub fn interpolate_transform2d(mut ws: [u64], a: f64, b: f64, c: f64, d: f64,
+        tx: f64, ty: f64, e: f64, f: f64, g: f64, h: f64, ux: f64, uy: f64,
+        t: f64) {
+    putf(mut ws, 0u64, mix(a, e, t));
+    putf(mut ws, 1u64, mix(b, f, t));
+    putf(mut ws, 2u64, mix(c, g, t));
+    putf(mut ws, 3u64, mix(d, h, t));
+    putf(mut ws, 4u64, mix(tx, ux, t));
+    putf(mut ws, 5u64, mix(ty, uy, t));
+}
+
+@export("decompose_affine")
+pub fn decompose_affine(mut ws: [u64], a: f64, b: f64, c: f64, d: f64,
+        tx: f64, ty: f64) {
+    let sx = hypot2(a, b);
+    let det = a * d - b * c;
+    let sy_mag = hypot2(c, d);
+    let sy = if det < 0.0 { -sy_mag } else { sy_mag };
+    let rot = b.atan2(a);
+    putf(mut ws, 0u64, if finite(sx) { sx } else { 1.0 });
+    putf(mut ws, 1u64, if finite(sy) { sy } else { 1.0 });
+    putf(mut ws, 2u64, if finite(rot) { rot } else { 0.0 });
+    putf(mut ws, 3u64, if finite(tx) { tx } else { 0.0 });
+    putf(mut ws, 4u64, if finite(ty) { ty } else { 0.0 });
+}
+
+@export("compose_affine")
+pub fn compose_affine(mut ws: [u64], sx: f64, sy: f64, rot: f64, tx: f64,
+        ty: f64) {
+    let c = rot.cos();
+    let s = rot.sin();
+    putf(mut ws, 0u64, c * sx);
+    putf(mut ws, 1u64, s * sx);
+    putf(mut ws, 2u64, -s * sy);
+    putf(mut ws, 3u64, c * sy);
+    putf(mut ws, 4u64, tx);
+    putf(mut ws, 5u64, ty);
+}
+
+// Interpolate two affine matrices through their decomposed TRS components.
+@export("interpolate_transform2d_decomposed")
+pub fn interpolate_transform2d_decomposed(mut ws: [u64], a: f64, b: f64,
+        c: f64, d: f64, tx: f64, ty: f64, e: f64, f: f64, g: f64, h: f64,
+        ux: f64, uy: f64, t: f64) {
+    let sx0 = hypot2(a, b);
+    let det0 = a * d - b * c;
+    let sy0 = (if det0 < 0.0 { -1.0 } else { 1.0 }) * hypot2(c, d);
+    let rot0 = b.atan2(a);
+    let sx1 = hypot2(e, f);
+    let det1 = e * h - f * g;
+    let sy1 = (if det1 < 0.0 { -1.0 } else { 1.0 }) * hypot2(g, h);
+    let rot1 = f.atan2(e);
+    let sx = mix(if finite(sx0) { sx0 } else { 1.0 },
+        if finite(sx1) { sx1 } else { 1.0 }, t);
+    let sy = mix(if finite(sy0) { sy0 } else { 1.0 },
+        if finite(sy1) { sy1 } else { 1.0 }, t);
+    let rot = mix(if finite(rot0) { rot0 } else { 0.0 },
+        if finite(rot1) { rot1 } else { 0.0 }, t);
+    let ttx = mix(if finite(tx) { tx } else { 0.0 },
+        if finite(ux) { ux } else { 0.0 }, t);
+    let tty = mix(if finite(ty) { ty } else { 0.0 },
+        if finite(uy) { uy } else { 0.0 }, t);
+    compose_affine(mut ws, sx, sy, rot, ttx, tty);
+}
+
+@export("interpolate_transform3d")
+pub fn interpolate_transform3d(mut ws: [u64],
+        a0: f64, a1: f64, a2: f64, a3: f64,
+        a4: f64, a5: f64, a6: f64, a7: f64,
+        a8: f64, a9: f64, a10: f64, a11: f64,
+        a12: f64, a13: f64, a14: f64, a15: f64,
+        b0: f64, b1: f64, b2: f64, b3: f64,
+        b4: f64, b5: f64, b6: f64, b7: f64,
+        b8: f64, b9: f64, b10: f64, b11: f64,
+        b12: f64, b13: f64, b14: f64, b15: f64, t: f64) {
+    putf(mut ws, 0u64, mix(a0, b0, t));
+    putf(mut ws, 1u64, mix(a1, b1, t));
+    putf(mut ws, 2u64, mix(a2, b2, t));
+    putf(mut ws, 3u64, mix(a3, b3, t));
+    putf(mut ws, 4u64, mix(a4, b4, t));
+    putf(mut ws, 5u64, mix(a5, b5, t));
+    putf(mut ws, 6u64, mix(a6, b6, t));
+    putf(mut ws, 7u64, mix(a7, b7, t));
+    putf(mut ws, 8u64, mix(a8, b8, t));
+    putf(mut ws, 9u64, mix(a9, b9, t));
+    putf(mut ws, 10u64, mix(a10, b10, t));
+    putf(mut ws, 11u64, mix(a11, b11, t));
+    putf(mut ws, 12u64, mix(a12, b12, t));
+    putf(mut ws, 13u64, mix(a13, b13, t));
+    putf(mut ws, 14u64, mix(a14, b14, t));
+    putf(mut ws, 15u64, mix(a15, b15, t));
+}
+
+// ---- 2D affine and 3D matrix helpers --------------------------------------
+
+fn put_identity(mut ws: [u64]) {
+    for i in 0..16u64 {
+        putf(mut ws, i, 0.0);
+    }
+    putf(mut ws, 0u64, 1.0);
+    putf(mut ws, 5u64, 1.0);
+    putf(mut ws, 10u64, 1.0);
+    putf(mut ws, 15u64, 1.0);
+}
+
+@export("transform3d_identity")
+pub fn transform3d_identity(mut ws: [u64]) {
+    put_identity(mut ws);
+}
+
+@export("transform3d_make_scale")
+pub fn transform3d_make_scale(mut ws: [u64], sx: f64, sy: f64, sz: f64) {
+    put_identity(mut ws);
+    putf(mut ws, 0u64, sx);
+    putf(mut ws, 5u64, sy);
+    putf(mut ws, 10u64, sz);
+}
+
+@export("transform3d_make_translation")
+pub fn transform3d_make_translation(mut ws: [u64], tx: f64, ty: f64, tz: f64) {
+    put_identity(mut ws);
+    putf(mut ws, 12u64, tx);
+    putf(mut ws, 13u64, ty);
+    putf(mut ws, 14u64, tz);
+}
+
+@export("transform3d_make_rotation")
+pub fn transform3d_make_rotation(mut ws: [u64], angle: f64, ax: f64, ay: f64,
+        az: f64) {
+    let len = (ax * ax + ay * ay + az * az).sqrt();
+    if !(len >= 1e-12) {
+        put_identity(mut ws);
+        return;
+    }
+    let x = ax / len;
+    let y = ay / len;
+    let z = az / len;
+    let c = angle.cos();
+    let s = angle.sin();
+    let t = 1.0 - c;
+    putf(mut ws, 0u64, t * x * x + c);
+    putf(mut ws, 1u64, t * x * y + s * z);
+    putf(mut ws, 2u64, t * x * z - s * y);
+    putf(mut ws, 3u64, 0.0);
+    putf(mut ws, 4u64, t * x * y - s * z);
+    putf(mut ws, 5u64, t * y * y + c);
+    putf(mut ws, 6u64, t * y * z + s * x);
+    putf(mut ws, 7u64, 0.0);
+    putf(mut ws, 8u64, t * x * z + s * y);
+    putf(mut ws, 9u64, t * y * z - s * x);
+    putf(mut ws, 10u64, t * z * z + c);
+    putf(mut ws, 11u64, 0.0);
+    putf(mut ws, 12u64, 0.0);
+    putf(mut ws, 13u64, 0.0);
+    putf(mut ws, 14u64, 0.0);
+    putf(mut ws, 15u64, 1.0);
+}
+
+@export("transform3d_make_affine")
+pub fn transform3d_make_affine(mut ws: [u64], a: f64, b: f64, c: f64, d: f64,
+        tx: f64, ty: f64) {
+    put_identity(mut ws);
+    putf(mut ws, 0u64, a);
+    putf(mut ws, 1u64, b);
+    putf(mut ws, 4u64, c);
+    putf(mut ws, 5u64, d);
+    putf(mut ws, 12u64, tx);
+    putf(mut ws, 13u64, ty);
+}
+
+@export("transform3d_get_affine")
+pub fn transform3d_get_affine(mut ws: [u64],
+        m0: f64, m1: f64, m2: f64, m3: f64,
+        m4: f64, m5: f64, m6: f64, m7: f64,
+        m8: f64, m9: f64, m10: f64, m11: f64,
+        m12: f64, m13: f64, m14: f64, m15: f64) {
+    let _keep = m2 + m3 + m6 + m7 + m8 + m9 + m10 + m11 + m14 + m15;
+    putf(mut ws, 0u64, m0);
+    putf(mut ws, 1u64, m1);
+    putf(mut ws, 2u64, m4);
+    putf(mut ws, 3u64, m5);
+    putf(mut ws, 4u64, m12);
+    putf(mut ws, 5u64, m13);
+}
+
+@export("transform3d_is_identity")
+pub fn transform3d_is_identity(m0: f64, m1: f64, m2: f64, m3: f64,
+        m4: f64, m5: f64, m6: f64, m7: f64,
+        m8: f64, m9: f64, m10: f64, m11: f64,
+        m12: f64, m13: f64, m14: f64, m15: f64) -> bool {
+    (m0 - 1.0).abs() <= 1e-9 && m1.abs() <= 1e-9 && m2.abs() <= 1e-9 &&
+        m3.abs() <= 1e-9 && m4.abs() <= 1e-9 && (m5 - 1.0).abs() <= 1e-9 &&
+        m6.abs() <= 1e-9 && m7.abs() <= 1e-9 && m8.abs() <= 1e-9 &&
+        m9.abs() <= 1e-9 && (m10 - 1.0).abs() <= 1e-9 && m11.abs() <= 1e-9 &&
+        m12.abs() <= 1e-9 && m13.abs() <= 1e-9 && m14.abs() <= 1e-9 &&
+        (m15 - 1.0).abs() <= 1e-9
+}
+
+// ---- CSS rgba parsing ------------------------------------------------------
+
+fn hex_digit(c: u8) -> i64 {
+    let v = c.to_u64();
+    if v >= 48u64 && v <= 57u64 {
+        (v - 48u64).to_i64()
+    } else if v >= 97u64 && v <= 102u64 {
+        (v - 87u64).to_i64()
+    } else if v >= 65u64 && v <= 70u64 {
+        (v - 55u64).to_i64()
+    } else {
+        -1i64
+    }
+}
+
+fn hex_byte(data: [u8], at: u64) -> i64 {
+    let hi = hex_digit(data[at]);
+    let lo = hex_digit(data[at + 1u64]);
+    if hi < 0i64 || lo < 0i64 { -1i64 } else { hi * 16i64 + lo }
+}
+
+fn skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos;
+    while i < end && is_space(data[i]) {
+        i = i + 1u64;
+    }
+    i
+}
+
+fn parse_num(data: [u8], pos: u64, end: u64) -> Num {
+    let i = pos;
+    let digits = 0u64;
+    let value: f64 = 0.0;
+    while i < end {
+        let c = data[i].to_u64();
+        if c >= 48u64 && c <= 57u64 {
+            value = value * 10.0 + (c - 48u64).to_f64();
+            digits = digits + 1u64;
+            i = i + 1u64;
+        } else {
+            break;
+        }
+    }
+    if i < end && data[i] == 46u64 {
+        i = i + 1u64;
+        let scale: f64 = 0.1;
+        while i < end {
+            let c = data[i].to_u64();
+            if c >= 48u64 && c <= 57u64 {
+                value = value + (c - 48u64).to_f64() * scale;
+                scale = scale * 0.1;
+                digits = digits + 1u64;
+                i = i + 1u64;
+            } else {
+                break;
+            }
+        }
+    }
+    if digits == 0u64 {
+        Num { v: 0.0, next: i, ok: false }
+    } else {
+        Num { v: value, next: i, ok: true }
+    }
+}
+
+fn expect_char(data: [u8], pos: u64, end: u64, ch: u8) -> u64 {
+    if pos < end && data[pos] == ch { pos + 1u64 } else { 0u64 }
+}
+
+// Writes [r, g, b, a] to cells 0..3. Accepts #RRGGBB, #RRGGBBAA and
+// rgb()/rgba() with decimal channels, matching the runtime color parser.
+@export("parse_color_rgba")
+pub fn parse_color_rgba(mut ws: [u64], css: [u8]) -> bool {
+    let n = css.len();
+    let start = skip_ws(css, 0u64, n);
+    let end = if n == 0u64 { 0u64 } else { n };
+    let tail = end;
+    while tail > start && is_space(css[tail - 1u64]) {
+        tail = tail - 1u64;
+    }
+    let finish = tail;
+    let len = if finish > start { finish - start } else { 0u64 };
+    if len == 0u64 {
+        return false;
+    }
+    if css[start] == 35u8 {
+        if len != 7u64 && len != 9u64 {
+            return false;
+        }
+        let r = hex_byte(css, start + 1u64);
+        let g = hex_byte(css, start + 3u64);
+        let b = hex_byte(css, start + 5u64);
+        if r < 0i64 || g < 0i64 || b < 0i64 {
+            return false;
+        }
+        let a = if len == 9u64 {
+            let av = hex_byte(css, start + 7u64);
+            if av < 0i64 { return false; }
+            av.to_f64() / 255.0
+        } else {
+            1.0
+        };
+        putf(mut ws, 0u64, r.to_f64());
+        putf(mut ws, 1u64, g.to_f64());
+        putf(mut ws, 2u64, b.to_f64());
+        putf(mut ws, 3u64, a);
+        return true;
+    }
+    if len < 10u64 {
+        return false;
+    }
+    let c0 = css[start].to_u64() | 32u64;
+    let c1 = css[start + 1u64].to_u64() | 32u64;
+    let c2 = css[start + 2u64].to_u64() | 32u64;
+    if c0 != 114u64 || c1 != 103u64 || c2 != 98u64 {
+        return false;
+    }
+    let pos = start + 3u64;
+    if pos < finish && (css[pos].to_u64() | 32u64) == 97u64 {
+        pos = pos + 1u64;
+    }
+    pos = expect_char(css, pos, finish, 40u8);
+    if pos == 0u64 {
+        return false;
+    }
+    pos = skip_ws(css, pos, finish);
+    let first = parse_num(css, pos, finish);
+    if !first.ok { return false; }
+    pos = skip_ws(css, first.next, finish);
+    pos = expect_char(css, pos, finish, 44u8);
+    if pos == 0u64 { return false; }
+    pos = skip_ws(css, pos, finish);
+    let second = parse_num(css, pos, finish);
+    if !second.ok { return false; }
+    pos = skip_ws(css, second.next, finish);
+    pos = expect_char(css, pos, finish, 44u8);
+    if pos == 0u64 { return false; }
+    pos = skip_ws(css, pos, finish);
+    let third = parse_num(css, pos, finish);
+    if !third.ok { return false; }
+    pos = skip_ws(css, third.next, finish);
+    let alpha: f64 = 1.0;
+    if pos < finish && css[pos] == 44u8 {
+        pos = skip_ws(css, pos + 1u64, finish);
+        let fourth = parse_num(css, pos, finish);
+        if !fourth.ok { return false; }
+        alpha = fourth.v;
+        pos = skip_ws(css, fourth.next, finish);
+    }
+    if pos >= finish || css[pos] != 41u8 {
+        return false;
+    }
+    pos = skip_ws(css, pos + 1u64, finish);
+    if pos != finish {
+        return false;
+    }
+    putf(mut ws, 0u64, first.v);
+    putf(mut ws, 1u64, second.v);
+    putf(mut ws, 2u64, third.v);
+    putf(mut ws, 3u64, alpha);
+    true
+}

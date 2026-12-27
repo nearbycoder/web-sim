@@ -3,28 +3,34 @@ import {textRevision} from './ios-text'
 import {project,type Frame} from './ios-handles'
 import {canvas,oilCall,oilValue} from './ios-draw'
 import {fixed} from './ios-oil'
+import makeMenuCore from '../runtime/wasm/web-ios-menu-core.mjs'
+
+const menuCore=makeMenuCore({})
 
 export function iosAlert(args:SceneArgs) {
   const alert=args.scene.alert!,p=args.paint
   const progress=args.alertProgress??1
-  const animated=progress<0.999||progress>1.001
   p.controls=[];p.text=[]
+  const dialog=alert.kind==='dialog'
+  const animated=menuCore.modal_begin_geometry(dialog?1:0,progress,p.m.width,p.m.height,
+    p.m.top,p.m.bottom,p.m.left,p.m.right,args.keyboardHeight??0)
   if(animated){
-    const clamped=Math.max(0,Math.min(1,progress*1.35))
-    const {width,height}=p.m
-    if(alert.kind==='dialog'){
-      const slideY=Math.max(0,(1-progress)*120)
-      if(slideY>0)p.box(0,0,width,slideY,0,'rgba(0,0,0,'+(0.373*clamped).toFixed(3)+')')
+    const clamped=menuCore.modal_layout_value(0)
+    const scrim=menuCore.modal_layout_value(1)
+    const slideY=menuCore.modal_layout_value(2)
+    if(dialog){
+      if(slideY>0)p.box(0,0,p.m.width,slideY,0,'rgba(0,0,0,'+scrim.toFixed(3)+')')
       if(p.save)p.save();else p.ctx.save()
       if(p.setAlpha)p.setAlpha(clamped);else p.ctx.globalAlpha=clamped
       p.ctx.translate(0,slideY)
     }else{
-      const scale=1.08-0.08*progress
+      const scale=menuCore.modal_layout_value(3)
+      const ox=menuCore.modal_layout_value(4),oy=menuCore.modal_layout_value(5)
       if(p.save)p.save();else p.ctx.save()
       if(p.setAlpha)p.setAlpha(clamped);else p.ctx.globalAlpha=clamped
-      p.ctx.translate(width/2,height/2)
+      p.ctx.translate(ox,oy)
       p.ctx.scale(scale,scale)
-      p.ctx.translate(-width/2,-height/2)
+      p.ctx.translate(-ox,-oy)
     }
   }
   try {
@@ -47,11 +53,13 @@ export function iosSheet(args:SceneArgs,level:number,pane?:Pane) {
   const p=args.paint
   if(!pane){p.controls=[];p.text=[]}
   const progress=pane?1:(args.sheetProgress??1)
-  const animated=!pane&&(progress<0.999||progress>1.001)
+  const animated=menuCore.modal_begin_geometry(pane?3:2,progress,p.m.width,p.m.height,
+    p.m.top,p.m.bottom,p.m.left,p.m.right,args.keyboardHeight??0)
   if(animated){
-    const clamped=Math.max(0,Math.min(1,progress*1.35))
-    const slideY=Math.max(0,(1-progress)*Math.min(480,p.m.height*0.65))
-    if(slideY>0)p.box(0,0,p.m.width,slideY,0,'rgba(0,0,0,'+(0.298*clamped).toFixed(3)+')')
+    const clamped=menuCore.modal_layout_value(0)
+    const scrim=menuCore.modal_layout_value(1)
+    const slideY=menuCore.modal_layout_value(2)
+    if(slideY>0)p.box(0,0,p.m.width,slideY,0,'rgba(0,0,0,'+scrim.toFixed(3)+')')
     if(p.save)p.save();else p.ctx.save()
     if(p.setAlpha)p.setAlpha(clamped);else p.ctx.globalAlpha=clamped
     p.ctx.translate(0,slideY)

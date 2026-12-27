@@ -1,0 +1,1336 @@
+// Pure zero-unsafe, zero-host-import calendar, date-picker wheel and iOS
+// status-bar core for Web Sim. The civil date encoding matches iosdraw:
+// months are year*12 + (month-1), each month has 32 day slots, each day has
+// 1440 minutes. Geometry is expressed in logical-point thousandths (the
+// fixed-point convention used by iosdraw and web/ios-oil.ts).
+namespace web_ios_date_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const POINT_LIMIT: i64 = 1073741823i64;
+const DATE_TIME_CODE: u64 = 100u64;
+const DATE_DAY_CODE: u64 = 10u64;
+const DATE_MONTH_CODE: u64 = 50u64;
+
+// ---------------------------------------------------------------------------
+// Primitive output and byte helpers
+
+@inline(never)
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+@inline(never)
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+@inline(never)
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline(never)
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@inline(never)
+priv fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+@inline(never)
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+@inline(never)
+priv fn clamp_u64(value: u64, low: u64, high: u64) -> u64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+@inline(never)
+priv fn clamp_i64(value: i64, low: i64, high: i64) -> i64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+@inline(never)
+priv fn point(value: i64) -> i64 {
+    clamp_i64(value, -POINT_LIMIT, POINT_LIMIT)
+}
+
+@inline(never)
+priv fn abs_i64(value: i64) -> i64 {
+    if value < -POINT_LIMIT { POINT_LIMIT }
+    else if value > POINT_LIMIT { POINT_LIMIT }
+    else if value < 0i64 { 0i64 - value }
+    else { value }
+}
+
+@inline(never)
+priv fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() { out[pos] = value; pos + 1u64 } else { pos }
+}
+
+@inline(never)
+priv fn put_raw(mut out: [u8], pos: u64, data: [u8]) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < data.len() && p < out.len() {
+        out[p] = data[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+@inline(never)
+priv fn put_u64(mut out: [u8], pos: u64, value: u64) -> u64 {
+    if value == 0u64 { return put_byte(mut out, pos, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64;
+    };
+    let p = pos;
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        p = put_byte(mut out, p, digits[i]);
+    };
+    p
+}
+
+@inline(never)
+priv fn put_i64(mut out: [u8], pos: u64, value: i64) -> u64 {
+    if value < 0i64 {
+        let p = put_byte(mut out, pos, 45u8);
+        let mag: i64 = 0i64 - value;
+        return put_u64(mut out, p, mag.to_u64())
+    };
+    put_u64(mut out, pos, value.to_u64())
+}
+
+@inline(never)
+priv fn put_bool(mut out: [u8], pos: u64, value: bool) -> u64 {
+    if value { put_raw(mut out, pos, b"true") } else { put_raw(mut out, pos, b"false") }
+}
+
+@inline(never)
+priv fn write_raw(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn put_pad2(mut out: [u8], pos: u64, value: u64) -> u64 {
+    let p = if value < 10u64 { put_byte(mut out, pos, 48u8) } else { pos };
+    put_u64(mut out, p, value)
+}
+
+@inline(never)
+priv fn put_pad4(mut out: [u8], pos: u64, value: u64) -> u64 {
+    let p = pos;
+    p = if value < 1000u64 { put_byte(mut out, p, 48u8) } else { p };
+    p = if value < 100u64 { put_byte(mut out, p, 48u8) } else { p };
+    p = if value < 10u64 { put_byte(mut out, p, 48u8) } else { p };
+    put_u64(mut out, p, value)
+}
+
+// ---------------------------------------------------------------------------
+// Calendar month-grid math
+
+@inline(never)
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+@inline(never)
+priv fn digit(c: u8) -> u64 { c.to_u64() - 48u64 }
+
+@inline(never)
+priv fn parse_pair(data: [u8], at: u64) -> u64 {
+    digit(data[at]) * 10u64 + digit(data[at + 1u64])
+}
+
+@inline(never)
+priv fn leap_year_impl(year: u64) -> bool {
+    year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+}
+
+@inline(never)
+priv fn days_in_month_impl(year: u64, month: u64) -> u64 {
+    if month < 1u64 || month > 12u64 { return 0u64 };
+    let m = month - 1u64;
+    if m == 1u64 {
+        if leap_year_impl(year) { 29u64 } else { 28u64 }
+    } else if m == 3u64 || m == 5u64 || m == 8u64 || m == 10u64 {
+        30u64
+    } else {
+        31u64
+    }
+}
+
+@inline(never)
+priv fn date_days_impl(month: u64) -> u64 {
+    let m = month % 12u64;
+    let y = month / 12u64;
+    if m == 1u64 {
+        if leap_year_impl(y) { 29u64 } else { 28u64 }
+    } else if m == 3u64 || m == 5u64 || m == 8u64 || m == 10u64 {
+        30u64
+    } else {
+        31u64
+    }
+}
+
+// Sunday is column zero. Count March-based years so the leap day comes last.
+@inline(never)
+priv fn date_weekday_impl(month: u64) -> u64 {
+    let march = sat_sub_u64(month, 2u64);
+    let y = (march / 12u64) & 16383u64;
+    let m = march % 12u64;
+    (y + sat_sub_u64(y / 4u64, y / 100u64) + y / 400u64 +
+        (153u64 * m + 2u64) / 5u64 + 3u64) % 7u64
+}
+
+@inline(never)
+priv fn date_weekday_of_impl(year: u64, month: u64, day: u64) -> u64 {
+    if month < 1u64 || month > 12u64 || day < 1u64 ||
+        day > days_in_month_impl(year, month) { return 7u64 };
+    let key = year * 12u64 + (month - 1u64);
+    (date_weekday_impl(key) + (day - 1u64)) % 7u64
+}
+
+@inline(never)
+priv fn date_month_weeks_impl(month: u64) -> u64 {
+    let first = date_weekday_impl(month);
+    let days = date_days_impl(month);
+    (first + days + 6u64) / 7u64
+}
+
+@inline(never)
+priv fn date_cell_index_impl(month: u64, day: u64) -> i64 {
+    if day < 1u64 || day > date_days_impl(month) { return -1i64 };
+    let index = date_weekday_impl(month) + day - 1u64;
+    index.to_i64()
+}
+
+@inline(never)
+priv fn month_name_impl(index: u64) -> [u8] {
+    let m = index % 12u64;
+    if m == 0u64 { b"January" }
+    else if m == 1u64 { b"February" }
+    else if m == 2u64 { b"March" }
+    else if m == 3u64 { b"April" }
+    else if m == 4u64 { b"May" }
+    else if m == 5u64 { b"June" }
+    else if m == 6u64 { b"July" }
+    else if m == 7u64 { b"August" }
+    else if m == 8u64 { b"September" }
+    else if m == 9u64 { b"October" }
+    else if m == 10u64 { b"November" }
+    else { b"December" }
+}
+
+@inline(never)
+priv fn month_short_impl(index: u64) -> [u8] {
+    let m = index % 12u64;
+    if m == 0u64 { b"Jan" }
+    else if m == 1u64 { b"Feb" }
+    else if m == 2u64 { b"Mar" }
+    else if m == 3u64 { b"Apr" }
+    else if m == 4u64 { b"May" }
+    else if m == 5u64 { b"Jun" }
+    else if m == 6u64 { b"Jul" }
+    else if m == 7u64 { b"Aug" }
+    else if m == 8u64 { b"Sep" }
+    else if m == 9u64 { b"Oct" }
+    else if m == 10u64 { b"Nov" }
+    else { b"Dec" }
+}
+
+@export("is_leap_year")
+pub fn is_leap_year(year: u64) -> bool { leap_year_impl(year) }
+
+@export("days_in_month")
+pub fn days_in_month(year: u64, month: u64) -> u64 { days_in_month_impl(year, month) }
+
+@export("date_days")
+pub fn date_days(month: u64) -> u64 { date_days_impl(month) }
+
+@export("date_weekday")
+pub fn date_weekday(month: u64) -> u64 { date_weekday_impl(month) }
+
+@export("date_weekday_of")
+pub fn date_weekday_of(year: u64, month: u64, day: u64) -> u64 {
+    date_weekday_of_impl(year, month, day)
+}
+
+@export("date_month_weeks")
+pub fn date_month_weeks(month: u64) -> u64 { date_month_weeks_impl(month) }
+
+@export("date_month_key")
+pub fn date_month_key(year: u64, month: u64) -> u64 {
+    if year < 1u64 || month < 1u64 || month > 12u64 { 0u64 }
+    else { year * 12u64 + (month - 1u64) }
+}
+
+@export("date_cell_index")
+pub fn date_cell_index(month: u64, day: u64) -> i64 { date_cell_index_impl(month, day) }
+
+@export("date_cell_row")
+pub fn date_cell_row(month: u64, day: u64) -> u64 {
+    let index = date_cell_index_impl(month, day);
+    if index < 0i64 { 0u64 } else { index.to_u64() / 7u64 }
+}
+
+@export("date_cell_col")
+pub fn date_cell_col(month: u64, day: u64) -> u64 {
+    let index = date_cell_index_impl(month, day);
+    if index < 0i64 { 0u64 } else { index.to_u64() % 7u64 }
+}
+
+@export("date_cell_weekend")
+pub fn date_cell_weekend(month: u64, day: u64) -> bool {
+    let index = date_cell_index_impl(month, day);
+    if index < 0i64 { false } else {
+        let col = index.to_u64() % 7u64;
+        col == 0u64 || col == 6u64
+    }
+}
+
+@export("date_month_name")
+pub fn date_month_name(index: u64, mut out: [u8]) -> u32 {
+    write_raw(month_name_impl(index), mut out)
+}
+
+@export("date_month_short")
+pub fn date_month_short(index: u64, mut out: [u8]) -> u32 {
+    write_raw(month_short_impl(index), mut out)
+}
+
+@export("calendar_grid")
+pub fn calendar_grid(month: u64, mut out: [u8]) -> u32 {
+    let days = date_days_impl(month);
+    let first = date_weekday_impl(month);
+    let weeks = date_month_weeks_impl(month);
+    let p = put_raw(mut out, 0u64, b"{\"year\":");
+    let p = put_u64(mut out, p, month / 12u64);
+    let p = put_raw(mut out, p, b",\"month\":");
+    let p = put_u64(mut out, p, month % 12u64 + 1u64);
+    let p = put_raw(mut out, p, b",\"monthName\":\"");
+    let p = put_raw(mut out, p, month_name_impl(month));
+    let p = put_raw(mut out, p, b"\",\"firstWeekday\":");
+    let p = put_u64(mut out, p, first);
+    let p = put_raw(mut out, p, b",\"days\":");
+    let p = put_u64(mut out, p, days);
+    let p = put_raw(mut out, p, b",\"weeks\":");
+    let p = put_u64(mut out, p, weeks);
+    let p = put_raw(mut out, p, b",\"cells\":[");
+    for i in 1u64..days + 1u64 {
+        let index = first + i - 1u64;
+        let row = index / 7u64;
+        let col = index % 7u64;
+        let weekend = col == 0u64 || col == 6u64;
+        if i > 1u64 { p = put_byte(mut out, p, 44u8) };
+        p = put_raw(mut out, p, b"{\"day\":");
+        p = put_u64(mut out, p, i);
+        p = put_raw(mut out, p, b",\"index\":");
+        p = put_u64(mut out, p, index);
+        p = put_raw(mut out, p, b",\"row\":");
+        p = put_u64(mut out, p, row);
+        p = put_raw(mut out, p, b",\"col\":");
+        p = put_u64(mut out, p, col);
+        p = put_raw(mut out, p, b",\"weekend\":");
+        p = put_bool(mut out, p, weekend);
+        p = put_byte(mut out, p, 125u8);
+    };
+    let p = put_raw(mut out, p, b"]}");
+    p.to_u32()
+}
+
+@export("calendar_cell_geometry")
+pub fn calendar_cell_geometry(month: u64, day: u64, x0: i64, y0: i64, w0: i64, h0: i64, mut out: [u8]) -> u32 {
+    let days = date_days_impl(month);
+    if day < 1u64 || day > days {
+        return write_raw(b"{}", mut out)
+    };
+    let first = date_weekday_impl(month);
+    let week = min_i64(26000i64, h0 / 10i64);
+    let col = w0 / 7i64;
+    let rows = max_u64(1u64, (first + days + 6u64) / 7u64).to_i64();
+    let row = (h0 - week) / rows;
+    let radius = min_i64(19500i64, min_i64(row, col) / 2i64 - 1500i64);
+    let index = first + day - 1u64;
+    let cell_x = x0 + (index % 7u64).to_i64() * col;
+    let cell_y = y0 + week + (index / 7u64).to_i64() * row;
+    let cx = cell_x + col / 2i64;
+    let cy = cell_y + row / 2i64;
+    let font_size = min_i64(17500i64, row * 55i64 / 100i64);
+    let weekend = index % 7u64 == 0u64 || index % 7u64 == 6u64;
+    let p = put_raw(mut out, 0u64, b"{\"x\":");
+    let p = put_i64(mut out, p, cell_x);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, cell_y);
+    let p = put_raw(mut out, p, b",\"width\":");
+    let p = put_i64(mut out, p, col);
+    let p = put_raw(mut out, p, b",\"height\":");
+    let p = put_i64(mut out, p, row);
+    let p = put_raw(mut out, p, b",\"cx\":");
+    let p = put_i64(mut out, p, cx);
+    let p = put_raw(mut out, p, b",\"cy\":");
+    let p = put_i64(mut out, p, cy);
+    let p = put_raw(mut out, p, b",\"radius\":");
+    let p = put_i64(mut out, p, radius);
+    let p = put_raw(mut out, p, b",\"fontSize\":");
+    let p = put_i64(mut out, p, font_size);
+    let p = put_raw(mut out, p, b",\"index\":");
+    let p = put_u64(mut out, p, index);
+    let p = put_raw(mut out, p, b",\"row\":");
+    let p = put_u64(mut out, p, index / 7u64);
+    let p = put_raw(mut out, p, b",\"col\":");
+    let p = put_u64(mut out, p, index % 7u64);
+    let p = put_raw(mut out, p, b",\"weekend\":");
+    let p = put_bool(mut out, p, weekend);
+    let p = put_byte(mut out, p, 125u8);
+    p.to_u32()
+}
+
+@export("calendar_month_cell_geometry")
+pub fn calendar_month_cell_geometry(index: u64, x0: i64, y0: i64, w0: i64, h0: i64, mut out: [u8]) -> u32 {
+    let col = w0 / 3i64;
+    let row = h0 / 4i64;
+    let x = x0 + (index % 3u64).to_i64() * col;
+    let y = y0 + (index / 3u64).to_i64() * row;
+    let cx = x + col / 2i64;
+    let cy = y + row / 2i64;
+    let font_size = min_i64(38000i64, row - 4000i64);
+    let p = put_raw(mut out, 0u64, b"{\"x\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_raw(mut out, p, b",\"width\":");
+    let p = put_i64(mut out, p, col);
+    let p = put_raw(mut out, p, b",\"height\":");
+    let p = put_i64(mut out, p, row);
+    let p = put_raw(mut out, p, b",\"cx\":");
+    let p = put_i64(mut out, p, cx);
+    let p = put_raw(mut out, p, b",\"cy\":");
+    let p = put_i64(mut out, p, cy);
+    let p = put_raw(mut out, p, b",\"fontSize\":");
+    let p = put_i64(mut out, p, font_size);
+    let p = put_raw(mut out, p, b",\"index\":");
+    let p = put_u64(mut out, p, index);
+    let p = put_raw(mut out, p, b",\"row\":");
+    let p = put_u64(mut out, p, index / 3u64);
+    let p = put_raw(mut out, p, b",\"col\":");
+    let p = put_u64(mut out, p, index % 3u64);
+    let p = put_byte(mut out, p, 125u8);
+    p.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Civil date parsing, formatting and captions
+
+@inline(never)
+priv fn valid_separators(data: [u8], datetime: bool) -> bool {
+    if datetime {
+        if data.len() != 16u64 { return false };
+        if data[4] != 45u8 || data[7] != 45u8 || data[10] != 84u8 ||
+            data[13] != 58u8 { return false };
+        for i in 0..16u64 {
+            if i != 4u64 && i != 7u64 && i != 10u64 && i != 13u64 && !is_digit(data[i]) {
+                return false
+            }
+        };
+        true
+    } else {
+        if data.len() != 10u64 { return false };
+        if data[4] != 45u8 || data[7] != 45u8 { return false };
+        for i in 0..10u64 {
+            if i != 4u64 && i != 7u64 && !is_digit(data[i]) { return false }
+        };
+        true
+    }
+}
+
+@inline(never)
+priv fn parse_iso_impl(data: [u8], datetime: bool) -> u64 {
+    if !valid_separators(data, datetime) { return 0u64 };
+    let y = (parse_pair(data, 0u64) & 127u64) * 100u64 + (parse_pair(data, 2u64) & 127u64);
+    let m = parse_pair(data, 5u64) & 127u64;
+    let d = parse_pair(data, 8u64) & 127u64;
+    let hour = if datetime { parse_pair(data, 11u64) & 127u64 } else { 0u64 };
+    let minute = if datetime { parse_pair(data, 14u64) & 127u64 } else { 0u64 };
+    let month = y * 12u64 + sat_sub_u64(m, 1u64);
+    if y == 0u64 || m == 0u64 || m > 12u64 || d == 0u64 ||
+        d > date_days_impl(month) || hour >= 24u64 || minute >= 60u64 {
+        0u64
+    } else {
+        (month * 32u64 + d) * 1440u64 + hour * 60u64 + minute
+    }
+}
+
+@inline(never)
+priv fn put_date(mut out: [u8], pos: u64, wall: u64) -> u64 {
+    let month = wall / 1440u64 / 32u64;
+    let day = wall / 1440u64 % 32u64;
+    let p = put_pad4(mut out, pos, month / 12u64);
+    let p = put_byte(mut out, p, 45u8);
+    let p = put_pad2(mut out, p, month % 12u64 + 1u64);
+    let p = put_byte(mut out, p, 45u8);
+    put_pad2(mut out, p, day)
+}
+
+@inline(never)
+priv fn put_datetime(mut out: [u8], pos: u64, wall: u64) -> u64 {
+    let p = put_date(mut out, pos, wall);
+    let p = put_byte(mut out, p, 84u8);
+    let p = put_pad2(mut out, p, wall / 60u64 % 24u64);
+    let p = put_byte(mut out, p, 58u8);
+    put_pad2(mut out, p, wall % 60u64)
+}
+
+@inline(never)
+priv fn put_clock_text(mut out: [u8], pos: u64, minutes: u64) -> u64 {
+    let m = minutes % 1440u64;
+    let hour = ((m / 60u64) % 12u64 + 11u64) % 12u64 + 1u64;
+    let p = put_u64(mut out, pos, hour);
+    let p = put_byte(mut out, p, 58u8);
+    let p = put_pad2(mut out, p, m % 60u64);
+    if m < 720u64 { put_raw(mut out, p, b" AM") } else { put_raw(mut out, p, b" PM") }
+}
+
+@inline(never)
+priv fn put_clock_from_hours(mut out: [u8], pos: u64, hours: u64, minutes: u64) -> u64 {
+    let h = hours % 24u64;
+    let m = minutes % 60u64;
+    let hour12 = (h % 12u64 + 11u64) % 12u64 + 1u64;
+    let p = put_u64(mut out, pos, hour12);
+    let p = put_byte(mut out, p, 58u8);
+    let p = put_pad2(mut out, p, m);
+    if h < 12u64 { put_raw(mut out, p, b" AM") } else { put_raw(mut out, p, b" PM") }
+}
+
+@export("date_parse_wall")
+pub fn date_parse_wall(data: [u8]) -> u64 {
+    parse_iso_impl(data, true)
+}
+
+@export("date_parse_date")
+pub fn date_parse_date(data: [u8]) -> u64 {
+    parse_iso_impl(data, false)
+}
+
+@export("date_parse_iso")
+pub fn date_parse_iso(data: [u8]) -> u64 {
+    if data.len() == 10u64 { parse_iso_impl(data, false) }
+    else if data.len() == 16u64 { parse_iso_impl(data, true) }
+    else { 0u64 }
+}
+
+@export("date_format_date")
+pub fn date_format_date(wall: u64, mut out: [u8]) -> u32 {
+    if wall == 0u64 { return write_raw(b"", mut out) };
+    put_date(mut out, 0u64, wall).to_u32()
+}
+
+@export("date_format_datetime")
+pub fn date_format_datetime(wall: u64, mut out: [u8]) -> u32 {
+    if wall == 0u64 { return write_raw(b"", mut out) };
+    put_datetime(mut out, 0u64, wall).to_u32()
+}
+
+@export("date_format_result")
+pub fn date_format_result(wall: u64, parts: u64, mut out: [u8]) -> u32 {
+    if wall == 0u64 { return write_raw(b"", mut out) };
+    if parts == 1u64 {
+        put_date(mut out, 0u64, wall).to_u32()
+    } else {
+        put_datetime(mut out, 0u64, wall).to_u32()
+    }
+}
+
+// Canonicalise a valid "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM" string. Invalid
+// input writes nothing and returns zero so callers can keep their fallback.
+@export("date_normalize_iso")
+pub fn date_normalize_iso(data: [u8], mut out: [u8]) -> u32 {
+    if data.len() == 10u64 {
+        let wall = parse_iso_impl(data, false);
+        if wall == 0u64 { return 0u32 };
+        put_date(mut out, 0u64, wall).to_u32()
+    } else if data.len() == 16u64 {
+        let wall = parse_iso_impl(data, true);
+        if wall == 0u64 { return 0u32 };
+        put_datetime(mut out, 0u64, wall).to_u32()
+    } else {
+        0u32
+    }
+}
+
+@inline(never)
+priv fn date_hour_impl(minutes: u64) -> u64 {
+    ((minutes / 60u64) % 12u64 + 11u64) % 12u64 + 1u64
+}
+
+@export("date_hour")
+pub fn date_hour(minutes: u64) -> u64 { date_hour_impl(minutes) }
+
+@export("date_digits")
+pub fn date_digits(value: u64, mut out: [u8]) -> u32 {
+    put_pad2(mut out, 0u64, value % 100u64).to_u32()
+}
+
+@export("date_clock")
+pub fn date_clock(minutes: u64, mut out: [u8]) -> u32 {
+    put_clock_text(mut out, 0u64, minutes).to_u32()
+}
+
+@export("format_time_12h")
+pub fn format_time_12h(hours: u64, minutes: u64, mut out: [u8]) -> u32 {
+    put_clock_from_hours(mut out, 0u64, hours, minutes).to_u32()
+}
+
+@export("format_status_clock")
+pub fn format_status_clock(hours: u64, minutes: u64, mut out: [u8]) -> u32 {
+    let h = hours % 24u64;
+    let p = put_u64(mut out, 0u64, if h % 12u64 == 0u64 { 12u64 } else { h % 12u64 });
+    let p = put_byte(mut out, p, 58u8);
+    put_pad2(mut out, p, minutes % 60u64).to_u32()
+}
+
+@export("format_time_24h")
+pub fn format_time_24h(hours: u64, minutes: u64, mut out: [u8]) -> u32 {
+    let p = put_pad2(mut out, 0u64, hours % 24u64);
+    let p = put_byte(mut out, p, 58u8);
+    put_pad2(mut out, p, minutes % 60u64).to_u32()
+}
+
+@export("format_battery_label")
+pub fn format_battery_label(charging: bool, level: u64, mut out: [u8]) -> u32 {
+    let clamped = clamp_u64(level, 0u64, 100u64);
+    if charging {
+        let p = put_raw(mut out, 0u64, b"Charging \xc2\xb7 ");
+        let p = put_u64(mut out, p, clamped);
+        let p = put_byte(mut out, p, 37u8);
+        p.to_u32()
+    } else {
+        let p = put_u64(mut out, 0u64, clamped);
+        let p = put_raw(mut out, p, b"% battery");
+        p.to_u32()
+    }
+}
+
+@export("date_caption")
+pub fn date_caption(wall: u64, parts: u64, mut out: [u8]) -> u32 {
+    if wall == 0u64 { return write_raw(b"\xe2\x80\x94", mut out) };
+    let minutes = wall % 1440u64;
+    if parts == 2u64 { return put_clock_text(mut out, 0u64, minutes).to_u32() };
+    let month = wall / 1440u64 / 32u64;
+    let day = wall / 1440u64 % 32u64;
+    let p = put_raw(mut out, 0u64, month_short_impl(month));
+    let p = put_byte(mut out, p, 32u8);
+    let p = put_u64(mut out, p, day);
+    let p = put_raw(mut out, p, b", ");
+    let p = put_u64(mut out, p, month / 12u64);
+    if parts == 1u64 {
+        p.to_u32()
+    } else {
+        let p = put_raw(mut out, p, b"  ");
+        put_clock_text(mut out, p, minutes).to_u32()
+    }
+}
+
+@export("date_part_name")
+pub fn date_part_name(parts: u64, mut out: [u8]) -> u32 {
+    if parts == 1u64 { write_raw(b"Date", mut out) }
+    else if parts == 2u64 { write_raw(b"Time", mut out) }
+    else { write_raw(b"Date & Time", mut out) }
+}
+
+// ---------------------------------------------------------------------------
+// Date-picker range, clamping and wheel wrapping
+
+@inline(never)
+priv fn date_clamp_impl(value: u64, lo: u64, hi: u64) -> u64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+@inline(never)
+priv fn date_first_midnight_impl(lo: u64) -> u64 {
+    let day = (lo / 1440u64) & 4194303u64;
+    if lo % 1440u64 == 0u64 { lo } else {
+        let month = day / 32u64;
+        if day % 32u64 < date_days_impl(month) {
+            (day + 1u64) * 1440u64
+        } else {
+            ((month + 1u64) * 32u64 + 1u64) * 1440u64
+        }
+    }
+}
+
+@inline(never)
+priv fn date_range_lo_impl(original: u64, first: u64, last: u64, parts: u64) -> u64 {
+    let midnight = sat_sub_u64(original, original % 1440u64);
+    if parts == 1u64 { date_first_midnight_impl(first) }
+    else if parts == 2u64 && first < midnight { midnight }
+    else { first }
+}
+
+@inline(never)
+priv fn date_range_hi_impl(original: u64, first: u64, last: u64, parts: u64) -> u64 {
+    let midnight = sat_sub_u64(original, original % 1440u64);
+    if parts == 1u64 { sat_sub_u64(last, last % 1440u64) }
+    else if parts == 2u64 && last > sat_add_u64(midnight, 1439u64) {
+        sat_add_u64(midnight, 1439u64)
+    } else { last }
+}
+
+@inline(never)
+priv fn date_range_valid(original: u64, first: u64, last: u64) -> bool {
+    original != 0u64 && first != 0u64 && last != 0u64
+}
+
+@inline(never)
+priv fn date_open_wall_impl(original: u64, parts: u64, first: u64, last: u64) -> u64 {
+    if !date_range_valid(original, first, last) { return 0u64 };
+    let lo = date_range_lo_impl(original, first, last, parts);
+    let hi = date_range_hi_impl(original, first, last, parts);
+    if lo > hi { return 0u64 };
+    let value = if parts == 1u64 { sat_sub_u64(original, original % 1440u64) } else { original };
+    date_clamp_impl(value, lo, hi)
+}
+
+@inline(never)
+priv fn date_navigate_impl(month: u64, lo: u64, hi: u64, years: bool, next: bool) -> u64 {
+    let step = if years { 12u64 } else { 1u64 };
+    let dest = if next { sat_add_u64(month, step) } else { sat_sub_u64(month, step) };
+    let page = date_clamp_impl(dest, lo / 1440u64 / 32u64, hi / 1440u64 / 32u64);
+    if years && month / 12u64 == page / 12u64 { month } else { page }
+}
+
+@inline(never)
+priv fn date_day_allowed_impl(lo: u64, hi: u64, day: u64) -> bool {
+    day >= lo / 1440u64 && day <= hi / 1440u64
+}
+
+// When moving the hour or AM/PM wheel, a partial destination interval snaps
+// to its nearest valid minute. No wheel may change the guest day.
+@inline(never)
+priv fn date_time_option_impl(wall: u64, lo: u64, hi: u64, minutes: u64, span: u64) -> u64 {
+    let midnight = (wall / 1440u64 & 4194303u64) * 1440u64;
+    let value = midnight + minutes % 1440u64;
+    let adjusted = date_clamp_impl(value, lo, hi);
+    if adjusted / span == value / span { DATE_TIME_CODE + adjusted % 1440u64 } else { 0u64 }
+}
+
+@inline(never)
+priv fn date_step_impl(wall: u64, lo: u64, hi: u64, hours: bool, forward: bool, amount: u64) -> u64 {
+    let current = wall % 1440u64;
+    let steps = if forward { amount % 120u64 } else { 120u64 - amount % 120u64 };
+    if hours {
+        date_time_option_impl(wall, lo, hi, (current + steps * 60u64) % 1440u64, 60u64)
+    } else {
+        date_time_option_impl(wall, lo, hi, current / 60u64 * 60u64 + (current + steps) % 60u64, 1u64)
+    }
+}
+
+@inline(never)
+priv fn date_apply_time_impl(wall: u64, lo: u64, hi: u64, code: u64) -> u64 {
+    if code < DATE_TIME_CODE || code >= DATE_TIME_CODE + 1440u64 { return 0u64 };
+    let value = (wall / 1440u64 & 4194303u64) * 1440u64 +
+        (sat_sub_u64(code, DATE_TIME_CODE) & 2047u64);
+    if value >= lo && value <= hi { value } else { 0u64 }
+}
+
+@inline(never)
+priv fn date_wheel_steps_impl(delta: i64, row: i64, wheel: bool) -> u64 {
+    let r = if row < 1i64 { 1i64 } else { row };
+    let d = abs_i64(delta);
+    let steps = clamp_i64((d + r / 2i64) / r, 0i64, 60i64).to_u64();
+    if wheel && steps == 0u64 && delta != 0i64 { 1u64 } else { steps }
+}
+
+@export("date_clamp")
+pub fn date_clamp(value: u64, lo: u64, hi: u64) -> u64 {
+    date_clamp_impl(value, lo, hi)
+}
+
+@export("date_first_midnight")
+pub fn date_first_midnight(lo: u64) -> u64 {
+    date_first_midnight_impl(lo)
+}
+
+@export("date_range_lo")
+pub fn date_range_lo(original: u64, first: u64, last: u64, parts: u64) -> u64 {
+    if !date_range_valid(original, first, last) { return 1u64 };
+    date_range_lo_impl(original, first, last, parts)
+}
+
+@export("date_range_hi")
+pub fn date_range_hi(original: u64, first: u64, last: u64, parts: u64) -> u64 {
+    if !date_range_valid(original, first, last) { return 0u64 };
+    date_range_hi_impl(original, first, last, parts)
+}
+
+@export("date_range")
+pub fn date_range(original: u64, first: u64, last: u64, parts: u64, mut out: [u8]) -> u32 {
+    if !date_range_valid(original, first, last) {
+        return write_raw(b"{\"lo\":1,\"hi\":0}", mut out)
+    };
+    let lo = date_range_lo_impl(original, first, last, parts);
+    let hi = date_range_hi_impl(original, first, last, parts);
+    let p = put_raw(mut out, 0u64, b"{\"lo\":");
+    let p = put_u64(mut out, p, lo);
+    let p = put_raw(mut out, p, b",\"hi\":");
+    let p = put_u64(mut out, p, hi);
+    let p = put_byte(mut out, p, 125u8);
+    p.to_u32()
+}
+
+@export("date_open_wall")
+pub fn date_open_wall(original: u64, parts: u64, first: u64, last: u64) -> u64 {
+    date_open_wall_impl(original, parts, first, last)
+}
+
+@export("date_navigate")
+pub fn date_navigate(month: u64, lo: u64, hi: u64, years: bool, next: bool) -> u64 {
+    date_navigate_impl(month, lo, hi, years, next)
+}
+
+@export("date_nav_enabled")
+pub fn date_nav_enabled(month: u64, lo: u64, hi: u64, years: bool, next: bool) -> bool {
+    date_navigate_impl(month, lo, hi, years, next) != month
+}
+
+@export("date_day_allowed")
+pub fn date_day_allowed(lo: u64, hi: u64, day: u64) -> bool {
+    date_day_allowed_impl(lo, hi, day)
+}
+
+@export("date_time_option")
+pub fn date_time_option(wall: u64, lo: u64, hi: u64, minutes: u64, span: u64) -> u64 {
+    date_time_option_impl(wall, lo, hi, minutes, span)
+}
+
+@export("date_step")
+pub fn date_step(wall: u64, lo: u64, hi: u64, hours: bool, forward: bool, amount: u64) -> u64 {
+    date_step_impl(wall, lo, hi, hours, forward, amount)
+}
+
+@export("date_apply_time")
+pub fn date_apply_time(wall: u64, lo: u64, hi: u64, code: u64) -> u64 {
+    date_apply_time_impl(wall, lo, hi, code)
+}
+
+@export("date_apply_day")
+pub fn date_apply_day(month: u64, day_code: u64, wall: u64, lo: u64, hi: u64) -> u64 {
+    if day_code <= DATE_DAY_CODE || day_code > DATE_DAY_CODE + date_days_impl(month) {
+        return 0u64
+    };
+    let day = month * 32u64 + (sat_sub_u64(day_code, DATE_DAY_CODE) & 31u64);
+    if !date_day_allowed_impl(lo, hi, day) { return 0u64 };
+    date_clamp_impl(day * 1440u64 + wall % 1440u64, lo, hi)
+}
+
+@export("date_apply_month")
+pub fn date_apply_month(month: u64, dest_index: u64, lo: u64, hi: u64) -> u64 {
+    let dest = month / 12u64 * 12u64 + (dest_index & 15u64);
+    if dest >= lo / 1440u64 / 32u64 && dest <= hi / 1440u64 / 32u64 { dest } else { month }
+}
+
+@export("date_period_option")
+pub fn date_period_option(wall: u64, lo: u64, hi: u64, index: u64) -> u64 {
+    let minutes = wall % 1440u64;
+    date_time_option_impl(wall, lo, hi, (index % 2u64) * 720u64 + minutes % 720u64, 720u64)
+}
+
+@export("date_quarter_option")
+pub fn date_quarter_option(wall: u64, lo: u64, hi: u64, index: u64) -> u64 {
+    let minutes = wall % 1440u64;
+    date_time_option_impl(wall, lo, hi, (minutes / 60u64 % 24u64) * 60u64 + (index % 4u64) * 15u64, 1u64)
+}
+
+@export("date_wheel_steps")
+pub fn date_wheel_steps(delta: i64, row: i64, wheel: bool) -> u64 {
+    date_wheel_steps_impl(delta, row, wheel)
+}
+
+@export("date_wheel_offset")
+pub fn date_wheel_offset(forward: bool, steps: u64) -> u64 {
+    if forward { steps % 60u64 } else { 60u64 - steps % 60u64 }
+}
+
+@export("date_wheel_roll")
+pub fn date_wheel_roll(wall: u64, lo: u64, hi: u64, hours: bool, delta: i64,
+                       row: i64, wheel: bool, mut out: [u8]) -> u32 {
+    let r = if row < 1i64 { 1i64 } else { row };
+    let steps = date_wheel_steps_impl(delta, r, wheel);
+    let n = if wheel && steps == 0u64 && delta != 0i64 { 1u64 } else { steps };
+    let current = wall;
+    let taken = 0u64;
+    for i in 0..(n & 63u64) {
+        let code = date_step_impl(current, lo, hi, hours, delta > 0i64, 1u64);
+        if code == 0u64 {
+            break;
+        };
+        let next = date_apply_time_impl(current, lo, hi, code);
+        if next == 0u64 {
+            break;
+        };
+        current = next;
+        taken = i + 1u64;
+    };
+    let moved = taken.to_i64() * r;
+    let limit = if taken < n { 6000i64 } else { r / 2i64 };
+    let signed_moved = if delta > 0i64 { moved } else { 0i64 - moved };
+    let shift = clamp_i64(signed_moved - point(delta), 0i64 - limit, limit);
+    let p = put_raw(mut out, 0u64, b"{\"wall\":");
+    let p = put_u64(mut out, p, current);
+    let p = put_raw(mut out, p, b",\"taken\":");
+    let p = put_u64(mut out, p, taken);
+    let p = put_raw(mut out, p, b",\"steps\":");
+    let p = put_u64(mut out, p, steps);
+    let p = put_raw(mut out, p, b",\"n\":");
+    let p = put_u64(mut out, p, n);
+    let p = put_raw(mut out, p, b",\"limit\":");
+    let p = put_i64(mut out, p, limit);
+    let p = put_raw(mut out, p, b",\"shift\":");
+    let p = put_i64(mut out, p, shift);
+    let p = put_byte(mut out, p, 125u8);
+    p.to_u32()
+}
+
+@export("date_wheel_value")
+pub fn date_wheel_value(wall: u64, hours: bool, forward: bool, steps: u64, mut out: [u8]) -> u32 {
+    let current = wall % 1440u64;
+    let offset = if forward { steps % 60u64 } else { 60u64 - steps % 60u64 };
+    if hours {
+        put_u64(mut out, 0u64, date_hour_impl(current + offset * 60u64)).to_u32()
+    } else {
+        put_pad2(mut out, 0u64, (current + offset) % 60u64).to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iOS status-bar geometry
+
+@inline(never)
+priv fn status_mode_impl(top: i64, right: i64) -> u64 {
+    if right == 84000i64 { 2u64 }
+    else if top > 0i64 { 1u64 }
+    else { 0u64 }
+}
+
+@inline(never)
+priv fn status_level_impl(charge: i64) -> u64 {
+    let clamped = clamp_i64(charge, 0i64, 100000i64);
+    ((clamped + 500i64) / 1000i64).to_u64()
+}
+
+@inline(never)
+priv fn status_accent_kind_impl(charging: bool, charge: i64) -> u64 {
+    if charging { 1u64 }
+    else if charge <= 20000i64 { 2u64 }
+    else { 0u64 }
+}
+
+@inline(never)
+priv fn status_accent_color_impl(charging: bool, charge: i64) -> [u8] {
+    if charging { b"#30d158" }
+    else if charge <= 20000i64 { b"#ff453a" }
+    else { b"" }
+}
+
+@inline(never)
+priv fn status_theme_color_impl(night: bool, role: u64) -> [u8] {
+    if role == 0u64 {
+        if night { b"#ffffff" } else { b"#101012" }
+    } else if role == 1u64 {
+        if night { b"#ffffff44" } else { b"#10101244" }
+    } else if role == 2u64 {
+        if night { b"#ffffff45" } else { b"#10101245" }
+    } else if role == 3u64 {
+        if night { b"#ffffff94" } else { b"#10101294" }
+    } else if role == 4u64 {
+        if night { b"#ffffff90" } else { b"#10101290" }
+    } else if role == 5u64 {
+        if night { b"#101012" } else { b"#ffffff" }
+    } else if role == 6u64 {
+        b"#30d158"
+    } else if role == 7u64 {
+        b"#ff453a"
+    } else {
+        b""
+    }
+}
+
+@inline(never)
+priv fn put_status_top_geometry(w: i64, top: i64, pad: bool, mut out: [u8], pos: u64) -> u64 {
+    let width = point(w);
+    let y = point(top) / 2i64;
+    let modern = top > 40000i64;
+    let edge = if modern {
+        if top >= 59000i64 { 30000i64 } else { 18000i64 }
+    } else if pad { 20000i64 } else { 10000i64 };
+    let cx = if modern { (width * 184i64 / 1000i64 + 500i64) / 1000i64 * 1000i64 }
+        else if pad { edge + 24000i64 } else { width / 2i64 };
+    let clock_size = if modern { 16500i64 } else { 13000i64 };
+    let clock_width = if modern { 64000i64 } else { 50000i64 };
+    let bx = width - edge - 27000i64;
+    let bh = if modern { 12500i64 } else { 11000i64 };
+    let p = put_raw(mut out, pos, b"{\"width\":");
+    let p = put_i64(mut out, p, width);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_raw(mut out, p, b",\"modern\":");
+    let p = put_bool(mut out, p, modern);
+    let p = put_raw(mut out, p, b",\"edge\":");
+    let p = put_i64(mut out, p, edge);
+    let p = put_raw(mut out, p, b",\"pad\":");
+    let p = put_bool(mut out, p, pad);
+    let p = put_raw(mut out, p, b",\"clockX\":");
+    let p = put_i64(mut out, p, cx);
+    let p = put_raw(mut out, p, b",\"clockY\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_raw(mut out, p, b",\"clockSize\":");
+    let p = put_i64(mut out, p, clock_size);
+    let p = put_raw(mut out, p, b",\"clockWeight\":660,\"clockWidth\":");
+    let p = put_i64(mut out, p, clock_width);
+    let p = put_raw(mut out, p, b",\"batteryX\":");
+    let p = put_i64(mut out, p, bx);
+    let p = put_raw(mut out, p, b",\"batteryY\":");
+    let p = put_i64(mut out, p, y - bh / 2i64);
+    let p = put_raw(mut out, p, b",\"batteryW\":24000,\"batteryH\":");
+    let p = put_i64(mut out, p, bh);
+    let p = put_raw(mut out, p, b",\"batteryR\":3500,\"capX\":");
+    let p = put_i64(mut out, p, bx + 25000i64);
+    let p = put_raw(mut out, p, b",\"capY\":");
+    let p = put_i64(mut out, p, y - 2000i64);
+    let p = put_raw(mut out, p, b",\"capW\":1800,\"capH\":4000,\"capR\":1000,\"textX\":");
+    let p = put_i64(mut out, p, bx + 12000i64);
+    let p = put_raw(mut out, p, b",\"textY\":");
+    let p = put_i64(mut out, p, y + 200i64);
+    let p = put_raw(mut out, p, b",\"textSize\":9800,\"textWeight\":750,\"textW\":20000}");
+    p
+}
+
+@inline(never)
+priv fn put_status_top_signal(w: i64, top: i64, pad: bool, connected: bool, wifi: bool,
+                              flight: bool, mut out: [u8], pos: u64) -> u64 {
+    let width = point(w);
+    let y = point(top) / 2i64;
+    let modern = top > 40000i64;
+    let edge = if modern {
+        if top >= 59000i64 { 30000i64 } else { 18000i64 }
+    } else if pad { 20000i64 } else { 10000i64 };
+    let bx = width - edge - 27000i64;
+    let show_wifi = wifi && connected;
+    let cellular = if modern || pad {
+        if show_wifi { bx - 35000i64 } else { bx - 15000i64 }
+    } else { edge + 10000i64 };
+    let wifi_x = if modern || pad { bx - 14000i64 } else { cellular + 22000i64 };
+    let bar_role = if connected { 0u64 } else { 2u64 };
+    let p = put_raw(mut out, pos, b"{\"connected\":");
+    let p = put_bool(mut out, p, connected);
+    let p = put_raw(mut out, p, b",\"wifiOn\":");
+    let p = put_bool(mut out, p, wifi);
+    let p = put_raw(mut out, p, b",\"showWifi\":");
+    let p = put_bool(mut out, p, show_wifi);
+    let p = put_raw(mut out, p, b",\"flight\":");
+    let p = put_bool(mut out, p, flight);
+    let p = put_raw(mut out, p, b",\"barX\":");
+    let p = put_i64(mut out, p, cellular);
+    let p = put_raw(mut out, p, b",\"barY\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_raw(mut out, p, b",\"barColorRole\":");
+    let p = put_u64(mut out, p, bar_role);
+    let p = put_raw(mut out, p, b",\"flightX\":");
+    let p = put_i64(mut out, p, cellular);
+    let p = put_raw(mut out, p, b",\"flightY\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_raw(mut out, p, b",\"flightSize\":15000,\"flightWeight\":660,\"flightWidth\":17000,\"wifiX\":");
+    let p = put_i64(mut out, p, wifi_x);
+    let p = put_raw(mut out, p, b",\"wifiY\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_byte(mut out, p, 125u8);
+    p
+}
+
+@inline(never)
+priv fn put_status_column(w: i64, hardware: bool, charge: i64, charging: bool,
+                          connected: bool, wifi: bool, flight: bool,
+                          mut out: [u8], pos: u64) -> u64 {
+    let width = point(w);
+    let x = width - 48000i64;
+    let level = status_level_impl(charge);
+    let level_i = level.to_i64();
+    let gap = if level == 100u64 { 47000i64 } else { 42000i64 };
+    let sweep = 120000i64 - gap;
+    let fill_level = clamp_i64(level_i, 0i64, 50i64);
+    let left_start = 150000i64;
+    let right_start = 270000i64 + gap;
+    let left_end = left_start + sweep;
+    let right_end = right_start + sweep;
+    let left_fill_end = left_start + sweep * fill_level / 50i64;
+    let right_fill_end = right_start + sweep * fill_level / 50i64;
+    let text_size = if level == 100u64 { 9200i64 } else { 10000i64 };
+    let show_wifi = hardware && connected && wifi;
+    let show_bars = hardware && !show_wifi && !flight;
+    let show_flight = hardware && flight;
+    let flight_y = if connected && wifi { 128000i64 } else { 186000i64 };
+    let dot_role = if connected && !flight { 0u64 } else { 1u64 };
+    let bar_role = if connected { 0u64 } else { 2u64 };
+    let p = put_raw(mut out, pos, b"{\"width\":");
+    let p = put_i64(mut out, p, width);
+    let p = put_raw(mut out, p, b",\"x\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"boxX\":");
+    let p = put_i64(mut out, p, x - 20000i64);
+    let p = put_raw(mut out, p, b",\"boxY\":23000,\"boxW\":40000,\"boxH\":86000,\"boxR\":20000,\"clockX\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"clockY\":151000,\"clockSize\":15500,\"clockWeight\":660,\"clockWidth\":59000,\"level\":");
+    let p = put_u64(mut out, p, level);
+    let p = put_raw(mut out, p, b",\"batteryTextX\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"batteryTextY\":168000,\"batteryTextSize\":");
+    let p = put_i64(mut out, p, text_size);
+    let p = put_raw(mut out, p, b",\"batteryTextWeight\":750,\"batteryTextWidth\":20000,\"batteryText\":\"");
+    let p = put_u64(mut out, p, level);
+    let p = put_raw(mut out, p, b"\",\"ringX\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"ringY\":186000,\"ringR\":18800,\"gap\":");
+    let p = put_i64(mut out, p, gap);
+    let p = put_raw(mut out, p, b",\"sweep\":");
+    let p = put_i64(mut out, p, sweep);
+    let p = put_raw(mut out, p, b",\"leftStart\":");
+    let p = put_i64(mut out, p, left_start);
+    let p = put_raw(mut out, p, b",\"leftEnd\":");
+    let p = put_i64(mut out, p, left_end);
+    let p = put_raw(mut out, p, b",\"leftFillEnd\":");
+    let p = put_i64(mut out, p, left_fill_end);
+    let p = put_raw(mut out, p, b",\"rightStart\":");
+    let p = put_i64(mut out, p, right_start);
+    let p = put_raw(mut out, p, b",\"rightEnd\":");
+    let p = put_i64(mut out, p, right_end);
+    let p = put_raw(mut out, p, b",\"rightFillEnd\":");
+    let p = put_i64(mut out, p, right_fill_end);
+    let p = put_raw(mut out, p, b",\"fillLevel\":");
+    let p = put_i64(mut out, p, fill_level);
+    let p = put_raw(mut out, p, b",\"ringStroke\":3150,\"dots\":[{\"x\":");
+    let p = put_i64(mut out, p, x - 11350i64);
+    let p = put_raw(mut out, p, b",\"y\":200331,\"w\":3900,\"h\":3900,\"r\":2000},{\"x\":");
+    let p = put_i64(mut out, p, x - 5215i64);
+    let p = put_raw(mut out, p, b",\"y\":202564,\"w\":3900,\"h\":3900,\"r\":2000},{\"x\":");
+    let p = put_i64(mut out, p, x + 1315i64);
+    let p = put_raw(mut out, p, b",\"y\":202564,\"w\":3900,\"h\":3900,\"r\":2000},{\"x\":");
+    let p = put_i64(mut out, p, x + 7450i64);
+    let p = put_raw(mut out, p, b",\"y\":200331,\"w\":3900,\"h\":3900,\"r\":2000}],\"dotRole\":");
+    let p = put_u64(mut out, p, dot_role);
+    let p = put_raw(mut out, p, b",\"hardware\":");
+    let p = put_bool(mut out, p, hardware);
+    let p = put_raw(mut out, p, b",\"charging\":");
+    let p = put_bool(mut out, p, charging);
+    let p = put_raw(mut out, p, b",\"showWifi\":");
+    let p = put_bool(mut out, p, show_wifi);
+    let p = put_raw(mut out, p, b",\"wifiX\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"wifiY\":186000,\"showBars\":");
+    let p = put_bool(mut out, p, show_bars);
+    let p = put_raw(mut out, p, b",\"barX\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"barY\":186000,\"barColorRole\":");
+    let p = put_u64(mut out, p, bar_role);
+    let p = put_raw(mut out, p, b",\"showFlight\":");
+    let p = put_bool(mut out, p, show_flight);
+    let p = put_raw(mut out, p, b",\"flightX\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"flightY\":");
+    let p = put_i64(mut out, p, flight_y);
+    let p = put_raw(mut out, p, b",\"flightSize\":16000,\"flightWeight\":660,\"flightWidth\":19000}");
+    p
+}
+
+@inline(never)
+priv fn put_status_top_battery(w: i64, top: i64, pad: bool, charge: i64,
+                               charging: bool, mut out: [u8], pos: u64) -> u64 {
+    let width = point(w);
+    let y = point(top) / 2i64;
+    let modern = top > 40000i64;
+    let edge = if modern {
+        if top >= 59000i64 { 30000i64 } else { 18000i64 }
+    } else if pad { 20000i64 } else { 10000i64 };
+    let bx = width - edge - 27000i64;
+    let bh = if modern { 12500i64 } else { 11000i64 };
+    let level = status_level_impl(charge);
+    let fill_w = 240i64 * level.to_i64();
+    let accent_kind = status_accent_kind_impl(charging, charge);
+    let p = put_raw(mut out, pos, b"{\"x\":");
+    let p = put_i64(mut out, p, bx);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, y - bh / 2i64);
+    let p = put_raw(mut out, p, b",\"w\":24000,\"h\":");
+    let p = put_i64(mut out, p, bh);
+    let p = put_raw(mut out, p, b",\"r\":3500,\"capX\":");
+    let p = put_i64(mut out, p, bx + 25000i64);
+    let p = put_raw(mut out, p, b",\"capY\":");
+    let p = put_i64(mut out, p, y - 2000i64);
+    let p = put_raw(mut out, p, b",\"capW\":1800,\"capH\":4000,\"capR\":1000,\"fillW\":");
+    let p = put_i64(mut out, p, fill_w);
+    let p = put_raw(mut out, p, b",\"level\":");
+    let p = put_u64(mut out, p, level);
+    let p = put_raw(mut out, p, b",\"charge\":");
+    let p = put_i64(mut out, p, clamp_i64(charge, 0i64, 100000i64));
+    let p = put_raw(mut out, p, b",\"accentKind\":");
+    let p = put_u64(mut out, p, accent_kind);
+    let p = put_byte(mut out, p, 125u8);
+    p
+}
+
+@inline(never)
+priv fn put_status_bars(cx: i64, cy: i64, mut out: [u8], pos: u64) -> u64 {
+    let x = point(cx);
+    let y = point(cy);
+    let base = y + 5500i64;
+    let p = put_raw(mut out, pos, b"{\"base\":");
+    let p = put_i64(mut out, p, base);
+    let p = put_raw(mut out, p, b",\"bars\":[{\"x\":");
+    let p = put_i64(mut out, p, x - 8500i64);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, base - 4000i64);
+    let p = put_raw(mut out, p, b",\"w\":3300,\"h\":4000,\"r\":1000},{\"x\":");
+    let p = put_i64(mut out, p, x - 3900i64);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, base - 6400i64);
+    let p = put_raw(mut out, p, b",\"w\":3300,\"h\":6400,\"r\":1000},{\"x\":");
+    let p = put_i64(mut out, p, x + 700i64);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, base - 8800i64);
+    let p = put_raw(mut out, p, b",\"w\":3300,\"h\":8800,\"r\":1000},{\"x\":");
+    let p = put_i64(mut out, p, x + 5300i64);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, base - 11200i64);
+    let p = put_raw(mut out, p, b",\"w\":3300,\"h\":11200,\"r\":1000}]}");
+    p
+}
+
+@inline(never)
+priv fn put_status_wifi(cx: i64, cy: i64, mut out: [u8], pos: u64) -> u64 {
+    let x = point(cx);
+    let y = point(cy);
+    let arc_y = y + 5500i64;
+    let p = put_raw(mut out, pos, b"{\"x\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, y);
+    let p = put_raw(mut out, p, b",\"dot\":{\"x\":");
+    let p = put_i64(mut out, p, x - 1800i64);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, y + 1500i64);
+    let p = put_raw(mut out, p, b",\"w\":3600,\"h\":3600,\"r\":1800},\"arcs\":[{\"x\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, arc_y);
+    let p = put_raw(mut out, p, b",\"r\":6600,\"start\":228600,\"end\":311400,\"weight\":2300},{\"x\":");
+    let p = put_i64(mut out, p, x);
+    let p = put_raw(mut out, p, b",\"y\":");
+    let p = put_i64(mut out, p, arc_y);
+    let p = put_raw(mut out, p, b",\"r\":10600,\"start\":228600,\"end\":311400,\"weight\":2300}]}");
+    p
+}
+
+@export("status_mode")
+pub fn status_mode(top: i64, right: i64) -> u64 { status_mode_impl(top, right) }
+
+@export("status_level")
+pub fn status_level(charge: i64) -> u64 { status_level_impl(charge) }
+
+@export("status_accent_kind")
+pub fn status_accent_kind(charging: bool, charge: i64) -> u64 {
+    status_accent_kind_impl(charging, charge)
+}
+
+@export("status_accent_color")
+pub fn status_accent_color(charging: bool, charge: i64, mut out: [u8]) -> u32 {
+    write_raw(status_accent_color_impl(charging, charge), mut out)
+}
+
+@export("status_theme_color")
+pub fn status_theme_color(night: bool, role: u64, mut out: [u8]) -> u32 {
+    write_raw(status_theme_color_impl(night, role), mut out)
+}
+
+@export("status_top_layout")
+pub fn status_top_layout(w: i64, top: i64, pad: bool, mut out: [u8]) -> u32 {
+    put_status_top_geometry(w, top, pad, mut out, 0u64).to_u32()
+}
+
+@export("status_top_signal")
+pub fn status_top_signal(w: i64, top: i64, pad: bool, connected: bool, wifi: bool,
+                         flight: bool, mut out: [u8]) -> u32 {
+    put_status_top_signal(w, top, pad, connected, wifi, flight, mut out, 0u64).to_u32()
+}
+
+@export("status_top_battery")
+pub fn status_top_battery(w: i64, top: i64, pad: bool, charge: i64, charging: bool,
+                          mut out: [u8]) -> u32 {
+    put_status_top_battery(w, top, pad, charge, charging, mut out, 0u64).to_u32()
+}
+
+@export("status_bars")
+pub fn status_bars(cx: i64, cy: i64, mut out: [u8]) -> u32 {
+    put_status_bars(cx, cy, mut out, 0u64).to_u32()
+}
+
+@export("status_wifi")
+pub fn status_wifi(cx: i64, cy: i64, mut out: [u8]) -> u32 {
+    put_status_wifi(cx, cy, mut out, 0u64).to_u32()
+}
+
+@export("status_column_layout")
+pub fn status_column_layout(w: i64, hardware: bool, charge: i64, charging: bool,
+                            connected: bool, wifi: bool, flight: bool, mut out: [u8]) -> u32 {
+    put_status_column(w, hardware, charge, charging, connected, wifi, flight, mut out, 0u64).to_u32()
+}
+
+@export("status_layout")
+pub fn status_layout(w: i64, top: i64, right: i64, pad: bool, night: bool,
+                     hardware: bool, charge: i64, charging: bool, connected: bool,
+                     wifi: bool, flight: bool, mut out: [u8]) -> u32 {
+    let mode = status_mode_impl(top, right);
+    let level = status_level_impl(charge);
+    let accent_kind = status_accent_kind_impl(charging, charge);
+    let ink = status_theme_color_impl(night, 0u64);
+    let p = put_raw(mut out, 0u64, b"{\"mode\":");
+    let p = put_u64(mut out, p, mode);
+    let p = put_raw(mut out, p, b",\"night\":");
+    let p = put_bool(mut out, p, night);
+    let p = put_raw(mut out, p, b",\"hardware\":");
+    let p = put_bool(mut out, p, hardware);
+    let p = put_raw(mut out, p, b",\"level\":");
+    let p = put_u64(mut out, p, level);
+    let p = put_raw(mut out, p, b",\"accentKind\":");
+    let p = put_u64(mut out, p, accent_kind);
+    let p = put_raw(mut out, p, b",\"accent\":\"");
+    if accent_kind == 1u64 { p = put_raw(mut out, p, b"#30d158") }
+    else if accent_kind == 2u64 { p = put_raw(mut out, p, b"#ff453a") }
+    else { p = put_raw(mut out, p, ink) };
+    let p = put_raw(mut out, p, b"\",\"ink\":\"");
+    let p = put_raw(mut out, p, ink);
+    let p = put_byte(mut out, p, 34u8);
+    if mode == 1u64 {
+        let p = put_raw(mut out, p, b",\"top\":");
+        let p = put_status_top_geometry(w, top, pad, mut out, p);
+        let p = put_raw(mut out, p, b",\"signal\":");
+        let p = put_status_top_signal(w, top, pad, connected, wifi, flight, mut out, p);
+        let p = put_raw(mut out, p, b",\"battery\":");
+        let p = put_status_top_battery(w, top, pad, charge, charging, mut out, p);
+        let p = put_raw(mut out, p, b",\"column\":null}");
+        p.to_u32()
+    } else if mode == 2u64 {
+        let p = put_raw(mut out, p, b",\"top\":null,\"signal\":null,\"battery\":null,\"column\":");
+        let p = put_status_column(w, hardware, charge, charging, connected, wifi, flight, mut out, p);
+        let p = put_byte(mut out, p, 125u8);
+        p.to_u32()
+    } else {
+        let p = put_raw(mut out, p, b",\"top\":null,\"signal\":null,\"battery\":null,\"column\":null}");
+        p.to_u32()
+    }
+}

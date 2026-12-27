@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import makeOilBridge from '../runtime/wasm/ios-oil-bridge.mjs'
+import { doubleBits, fullWord, recordScope } from '../runtime/ios/oil.mjs'
+import { oilRefs } from '../runtime/oil-refs.mjs'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const fresh = () => makeOilBridge({})
+const bridge = fresh()
+const raw = bridge.raw
+const rawU64 = (name, ...args) => BigInt.asUintN(64, raw[name](...args))
+const abi = JSON.parse(readFileSync(resolve(root, 'blood/ios-oil-bridge/abi.json'), 'utf8'))
+const source = readFileSync(resolve(root, 'blood/ios-oil-bridge/src/lib.blood'), 'utf8')
+const bloodTests = readFileSync(resolve(root, 'blood/ios-oil-bridge/src/lib_tests.blood'), 'utf8')
+const manifest = readFileSync(resolve(root, 'blood/ios-oil-bridge/package.blood'), 'utf8')
+const generatedPath = resolve(root, 'runtime/wasm/ios-oil-bridge.mjs')
+const generated = readFileSync(generatedPath, 'utf8')
+const WORKSPACE = 262144
+const SLOT_CAPACITY = 1024
+const POOL_CAPACITY = 196608
+
+function readU64(api, at) {
+  return new DataView(api.bytes.buffer, api.bytes.byteOffset + at, 8).getBigUint64(0, true)
+}
+
+function handleGeneration(handle) {
+  return Math.floor(handle / 0x100000000)
+}
+
+test('ios-oil-bridge is a zero-import, zero-unsafe, --opt s Blood Wasm package', () => {
+  assert.ok(existsSync(generatedPath))
+  assert.equal(abi.name, 'ios-oil-bridge')
+  assert.ok(abi.opt === 's' || abi.opt === 'z')
+  assert.equal(abi.imports.length, 0)
+  assert.deepEqual(abi.ws, { kind: 'bytes', count: WORKSPACE })
+  assert.ok(abi.exports.length >= 45)
+  assert.ok(!/std\.Unsafe/.test(source + '\n' + bloodTests), 'package must stay zero-unsafe')
+  assert.ok(!/\bextern\b/.test(source + '\n' + bloodTests), 'package must declare no host services')
+  assert.ok(!/\bstatic\b/.test(source + '\n' + bloodTests), 'package must not use static globals')
+  assert.ok(!/\blet\s+mut\b/.test(source + '\n' + bloodTests), 'Blood has no let mut syntax')
+  assert.ok(!/ld_flags/.test(manifest), 'package must not contain wasm-only ld_flags')
+  assert.match(generated, /^\/\/ Generated from blood\/ios-oil-bridge\/ by scripts\/compile-blood\.mjs\./)
+  assert.match(generated, /"imports":\[\]/)
+  assert.match(generated, /"opt":"[sz]"/)
+  assert.match(bloodTests, /^test /m)
+  assert.match(bloodTests, /^namespace ios_oil_bridge;/)
+
+  const encoded = generated.match(/bloodModule\('([^']+)'/)
+  assert.ok(encoded, 'generated module should embed base64 Wasm')
+  const binary = Buffer.from(encoded[1], 'base64')
+  const module = new WebAssembly.Module(binary)
+  assert.equal(WebAssembly.Module.imports(module).length, 0)
+  assert.ok(binary.length > 0 && binary.length < 1024 * 1024)
+  const api = fresh()
+  assert.equal(api.blood, true)
+  assert.equal(api.raw.memory instanceof WebAssembly.Memory, true)
+  assert.equal(api.bytes.byteLength, WORKSPACE)
+  for (const spec of abi.exports) {
+    assert.equal(typeof api[spec.name], 'function', `missing export ${spec.name}`)
+  }
+})
+
+test('word, handle, tagged value and double bit packing round-trip', () => {
+  assert.equal(bridge.workspace_size(), WORKSPACE)
+  assert.equal(bridge.slot_capacity(), SLOT_CAPACITY)
+  assert.equal(bridge.pool_capacity_limit(), POOL_CAPACITY)
+
+  // Full-width words use the raw export in JS; the checked wrapper returns
+  // safe JS numbers for ordinary bridge scalars.
+  const word = rawU64('full_word', 0x89abcdefn, 0x01234567n)
+  assert.equal(word, 0x0123456789abcdefn)
+  assert.equal(raw.low_word(word), 0x89abcdefn)
+  assert.equal(raw.high_word(word), 0x01234567n)
+  assert.equal(rawU64('full_word', -1n, -1n), 0xffffffffffffffffn)
+  assert.equal(bridge.full_word(17, 9), 17 + 9 * 0x100000000)
+
+  assert.equal(rawU64('double_bits', 1.5), 0x3ff8000000000000n)
+  assert.equal(rawU64('double_bits', -0), 0x8000000000000000n)
+  assert.equal(rawU64('double_bits', Infinity), 0x7ff0000000000000n)
+  assert.equal(rawU64('double_bits', NaN), 0x7ff8000000000000n)
+  assert.equal(bridge.bits_double(0x3ff8000000000000n), 1.5)
+  assert.ok(Number.isNaN(bridge.bits_double(0x7ff8000000000000n)))
+
+  const handle = bridge.pack_handle(17, 9)
+  assert.equal(handle, 0x0000000900000011)
+  assert.equal(bridge.handle_index(handle), 17)
+  assert.equal(bridge.handle_generation(handle), 9)
+  assert.equal(bridge.pack_handle(0, 0), 0)
+
+  assert.equal(bridge.ref_handle(0, 0, 0, 1), 1)
+  assert.equal(bridge.ref_handle(1, 0, 1, 2), 2)
+  assert.equal(bridge.ref_handle(0, 0, 1, 3), 0)
+  assert.equal(bridge.ref_handle(1, 1, 1, 4), 0)
+  assert.equal(bridge.ref_handle(0, 0, 0, 0), 0)
+
+  const encoded = rawU64('tagged_encode', 6n, 0x123456789abcdef0n)
+  assert.equal(encoded, 0x623456789abcdef0n)
+  assert.equal(raw.tagged_tag(encoded), 6n)
+  assert.equal(raw.tagged_payload(encoded), 0x023456789abcdef0n)
+  assert.equal(raw.tagged_matches(encoded, 6n), 1)
+  assert.equal(raw.tagged_matches(encoded, 5n), 0)
+  assert.equal(rawU64('tagged_encode', 31n, -1n), 0xffffffffffffffffn)
+  assert.equal(bridge.tagged_immediate(9007199254740991), 9007199254740991)
+
+  assert.equal(raw.tagged_decode_bool(raw.tagged_bool(1n)), 1)
+  assert.equal(raw.tagged_decode_bool(raw.tagged_bool(0n)), 0)
+  assert.equal(raw.tagged_is_null(raw.tagged_null()), 1)
+  assert.equal(raw.tagged_is_undefined(raw.tagged_undefined()), 1)
+  assert.notEqual(raw.tagged_null(), raw.tagged_undefined())
+  assert.equal(bridge.tagged_decode_bool(bridge.tagged_null()), false)
+  assert.equal(bridge.tagged_is_null(bridge.tagged_null()), true)
+  assert.equal(bridge.tagged_is_undefined(bridge.tagged_null()), false)
+
+  for (const value of [0n, 1n, -1n, 9007199254740991n, -9007199254740991n,
+    576460752303423487n, -576460752303423488n]) {
+    assert.equal(raw.tagged_decode_integer(raw.tagged_integer(value)), value)
+  }
+  assert.equal(raw.tagged_decode_integer(raw.tagged_null()), 0n)
+  assert.equal(raw.tagged_decode_handle(raw.tagged_handle(0x123456789abcdefn)), 0x123456789abcdefn)
+  assert.equal(raw.tagged_decode_handle(raw.tagged_null()), 0n)
+  assert.equal(raw.tagged_pointer_address(raw.tagged_pointer(0xffff123456789abcn)), 0x0000123456789abcn)
+  assert.equal(raw.tagged_pointer_address(raw.tagged_null()), 0n)
+  assert.equal(bridge.tagged_decode_handle(bridge.tagged_null()), 0)
+  assert.equal(bridge.tagged_pointer_address(bridge.tagged_null()), 0)
+})
+
+test('reference slots maintain a generation-checked free list', () => {
+  const api = fresh()
+  api.slots_reset()
+  assert.equal(api.slot_top(), 0)
+  assert.equal(api.slot_free_count(), 0)
+
+  const first = api.slot_acquire(111)
+  assert.equal(first, 0x0000000100000001)
+  assert.equal(api.handle_index(first), 1)
+  assert.equal(handleGeneration(first), 1)
+  assert.equal(api.slot_top(), 1)
+  assert.equal(api.slot_live(first), true)
+  assert.equal(api.slot_get(first), 111)
+  assert.equal(api.slot_set(first, 222), true)
+  assert.equal(api.slot_get(first), 222)
+
+  const second = api.slot_acquire(333)
+  assert.equal(api.handle_index(second), 2)
+  assert.equal(api.slot_top(), 2)
+  assert.equal(api.slot_release(first), true)
+  assert.equal(api.slot_free_count(), 1)
+  assert.equal(api.slot_live(first), false)
+  assert.equal(api.slot_get(first), 0)
+  assert.equal(api.slot_release(first), false)
+  assert.equal(api.slot_set(first, 9), false)
+
+  const reused = api.slot_acquire(444)
+  assert.equal(api.handle_index(reused), 1)
+  assert.equal(handleGeneration(reused), 2)
+  assert.notEqual(reused, first)
+  assert.equal(api.slot_live(reused), true)
+  assert.equal(api.slot_live(first), false)
+  assert.equal(api.slot_get(reused), 444)
+  assert.equal(api.slot_release(first), false)
+  assert.equal(api.slot_release(reused), true)
+  assert.equal(api.slot_release(second), true)
+  assert.equal(api.slot_free_count(), 2)
+  const last = api.slot_acquire(555)
+  assert.equal(api.handle_index(last), 2)
+  assert.equal(handleGeneration(last), 2)
+  const next = api.slot_acquire(666)
+  assert.equal(api.handle_index(next), 1)
+  assert.equal(handleGeneration(next), 3)
+  assert.equal(api.slot_free_count(), 0)
+  assert.equal(api.slot_top(), 2)
+
+  api.slots_reset()
+  assert.equal(api.slot_top(), 0)
+  assert.equal(api.slot_free_count(), 0)
+  assert.equal(api.slot_live(reused), false)
+  const freshHandle = api.slot_acquire(777)
+  assert.equal(api.handle_index(freshHandle), 1)
+  assert.equal(handleGeneration(freshHandle), 1)
+
+  api.slots_reset()
+  for (let i = 0; i < SLOT_CAPACITY; i++) {
+    const handle = api.slot_acquire(BigInt(i))
+    assert.equal(api.handle_index(handle), i + 1)
+  }
+  assert.equal(api.slot_top(), SLOT_CAPACITY)
+  assert.equal(api.slot_acquire(1), 0)
+  assert.equal(api.slot_release(api.pack_handle(SLOT_CAPACITY, 1)), true)
+  const recycled = api.slot_acquire(888)
+  assert.equal(api.handle_index(recycled), SLOT_CAPACITY)
+  assert.equal(handleGeneration(recycled), 2)
+  assert.equal(api.slot_get(recycled), 888)
+})
+
+test('scalar registers and the interned string pool stay in the workspace', () => {
+  const api = fresh()
+  api.scalar_reset()
+  assert.equal(api.scalar_count(), 0)
+  assert.equal(api.scalar_get(0), 0)
+  assert.equal(api.scalar_set(0, 10), true)
+  assert.equal(api.scalar_set(63, 5), true)
+  assert.equal(api.scalar_set(64, 1), false)
+  assert.equal(api.scalar_get(0), 10)
+  assert.equal(api.scalar_get(63), 5)
+  assert.equal(api.scalar_get(64), 0)
+  assert.equal(api.scalar_count(), 2)
+  assert.equal(api.scalar_add(0, 7), 17)
+  assert.equal(api.scalar_set(1, 0xffffffffffffffffn), true)
+  assert.equal(api.scalar_add(1, 1), 0)
+  assert.equal(api.scalar_count(), 2)
+  assert.equal(api.scalar_add(64, 1), 0)
+  api.scalar_set(63, 0)
+  assert.equal(api.scalar_count(), 1)
+  api.scalar_reset()
+  assert.equal(api.scalar_count(), 0)
+
+  api.string_pool_reset()
+  assert.equal(api.string_pool_count(), 0)
+  assert.equal(api.string_pool_bytes(), 0)
+  assert.equal(api.string_pool_find('alpha'), 0)
+  assert.equal(api.string_pool_get(1), '')
+  assert.equal(api.string_pool_length(1), 0)
+  assert.equal(api.string_pool_equal(1, 'alpha'), false)
+
+  const alpha = api.string_pool_intern('alpha')
+  assert.equal(alpha, 1)
+  assert.equal(api.string_pool_count(), 1)
+  assert.equal(api.string_pool_bytes(), 5)
+  assert.equal(api.string_pool_find('alpha'), 1)
+  assert.equal(api.string_pool_length(alpha), 5)
+  assert.equal(api.string_pool_equal(alpha, 'alpha'), true)
+  assert.equal(api.string_pool_equal(alpha, 'alph'), false)
+  assert.equal(api.string_pool_get(alpha), 'alpha')
+
+  const beta = api.string_pool_intern('beta')
+  assert.equal(beta, 2)
+  assert.equal(api.string_pool_count(), 2)
+  assert.equal(api.string_pool_bytes(), 9)
+  assert.equal(api.string_pool_intern('alpha'), 1)
+  assert.equal(api.string_pool_intern('beta'), 2)
+  assert.equal(api.string_pool_count(), 2)
+  assert.equal(api.string_pool_bytes(), 9)
+
+  const empty = api.string_pool_intern('')
+  assert.equal(empty, 3)
+  assert.equal(api.string_pool_length(empty), 0)
+  assert.equal(api.string_pool_get(empty), '')
+  assert.equal(api.string_pool_intern(''), 3)
+  assert.equal(api.string_pool_bytes(), 9)
+
+  const unicode = api.string_pool_intern('mañana 🥕')
+  assert.equal(unicode, 4)
+  assert.equal(api.string_pool_length(unicode), 12)
+  assert.equal(api.string_pool_get(unicode), 'mañana 🥕')
+  assert.equal(api.string_pool_get(99), '')
+  assert.equal(api.string_pool_length(0), 0)
+  assert.equal(api.string_pool_find('gamma'), 0)
+
+  // The workspace headers and pool bytes back the reported pool state.
+  assert.equal(readU64(api, 24), 4n)
+  assert.equal(readU64(api, 32), 21n)
+  assert.equal(Buffer.from(api.bytes.subarray(65536, 65536 + 5)).toString('utf8'), 'alpha')
+
+  api.string_pool_reset()
+  assert.equal(api.string_pool_count(), 0)
+  assert.equal(api.string_pool_bytes(), 0)
+  assert.equal(api.string_pool_find('alpha'), 0)
+  assert.equal(api.string_pool_get(1), '')
+  assert.equal(api.string_pool_intern('alpha'), 1)
+})
+
+test('runtime/ios/oil.mjs and runtime/oil-refs.mjs use the pure bridge', () => {
+  const oilSource = readFileSync(resolve(root, 'runtime/ios/oil.mjs'), 'utf8')
+  const refsSource = readFileSync(resolve(root, 'runtime/oil-refs.mjs'), 'utf8')
+  assert.match(oilSource, /from '\.\.\/wasm\/ios-oil-bridge\.mjs'/)
+  assert.match(refsSource, /from '\.\/wasm\/ios-oil-bridge\.mjs'/)
+  assert.match(oilSource, /full_word/)
+  assert.match(oilSource, /double_bits/)
+  assert.match(refsSource, /ref_handle/)
+
+  assert.equal(fullWord(0x89abcdef, 0x01234567), 0x0123456789abcdefn)
+  assert.equal(fullWord(-1n, -1n), 0xffffffffffffffffn)
+  assert.equal(doubleBits(1), 0x3ff0000000000000n)
+  assert.equal(doubleBits(-0), 0x8000000000000000n)
+  assert.equal(doubleBits(-250), 0xc06f400000000000n)
+  assert.equal(doubleBits(NaN), 0x7ff8000000000000n)
+  assert.equal(doubleBits(Infinity), 0x7ff0000000000000n)
+  assert.equal(doubleBits(undefined), 0x7ff8000000000000n)
+
+  const { refs, pin, call, value, access, methods } = oilRefs()
+  assert.deepEqual(refs, [undefined])
+  assert.equal(pin(undefined), 0)
+  assert.equal(pin(null), 0)
+  assert.equal(refs.length, 1)
+  const app = { id: 'demo' }
+  assert.equal(call(rootHandle => {
+    const key = pin('id')
+    assert.equal(rootHandle, 1)
+    assert.equal(key, 2)
+    assert.equal(refs[key], 'id')
+    assert.throws(() => call(other => {
+      assert.equal(refs[other], app.id)
+      assert.equal(pin('temporary'), 4)
+      throw new Error('nested')
+    }, app.id), /nested/)
+    assert.equal(refs.length, 3)
+    return refs[access.by_key(rootHandle, key)]
+  }, app), 'demo')
+  assert.equal(refs.length, 1)
+  assert.equal(value(i => access.prop(i, 'title'), { title: 'x' }), 'x')
+  assert.throws(() => value(() => { pin(app); throw new Error('outer') }), /outer/)
+  assert.deepEqual(refs, [undefined])
+  assert.equal(access.number(0, 'length'), 0)
+  const methodRefs = oilRefs()
+  const object = methodRefs.pin({})
+  assert.equal(methodRefs.methods.invoke0(object, 'toString'), 2)
+  assert.equal(methodRefs.refs[2], '[object Object]')
+
+  const preserved = oilRefs({ preserveNull: true })
+  assert.equal(preserved.pin(null), 1)
+  assert.equal(preserved.pin(undefined), 0)
+  assert.equal(preserved.pin(false), 2)
+  assert.equal(preserved.refs[1], null)
+  assert.equal(preserved.refs[2], false)
+  assert.equal(preserved.call((a, b, c) => [a, b, c], null, undefined, 'ok').length, 3)
+
+  const scope = recordScope()
+  const mark = scope.host.scope_mark()
+  assert.equal(mark, 1)
+  const id = scope.pin({ id: 7 })
+  assert.equal(id, 1)
+  const field = scope.host.get_ref(id, 'id')
+  assert.equal(field, 2)
+  assert.equal(scope.refs[field], 7)
+  scope.host.scope_release(mark)
+  assert.equal(scope.refs.length, 1)
+})

@@ -48,6 +48,7 @@ Web Sim runs guest code locally. Its default engines use WebAssembly and simulat
 | [Shortcuts and device chrome](docs/shortcuts.md) | Keyboard shortcuts, Studio Command Palette, pinch/rotate modifiers, Soft Keyboard, Dynamic Island and Control Center / Quick Settings. |
 | [Parity matrix](docs/parity-matrix.md) | Side-by-side iOS vs Android vs Host Simulator vs Browser Studio capabilities. |
 | [Troubleshooting playbook](docs/troubleshooting.md) | Mach-O/DEX diagnostics, Oil size limits, gateway rules, storage quota/snapshot v2 recovery and test flags. |
+| [Blood architecture](docs/architecture.md) | Pure Blood Wasm engines, native CLI binaries, build pipeline and verification. |
 | [Storage](docs/storage.md), [transport](docs/transport.md), [devices](docs/devices.md), [Oil modules](docs/oil-device.md) | Persistence, networking, display profiles and build verification. |
 
 ## Run from source
@@ -74,18 +75,21 @@ Use trusted test builds and accounts. Apps can make [supported network requests]
 
 ## Blood architecture and toolchain
 
-Blood packages live in `blood/<package>/`. WebAssembly packages with an `abi.json` compile to synchronous bindings in `runtime/wasm/<name>.mjs` through `runtime/blood-host.mjs`; native packages build into `dist/blood/{builder,cli,mcp,server,installer,packager,docs-checker,site-validator}`. `blood/device` and `blood/devices-catalog` are pure, zero-C Blood modules covering devices, display metrics, gestures, pointer state, window policy and catalog rules.
+The runtime is built from pure Blood packages under `blood/<package>/`, with zero C/C++ source files in `blood/`. There are 148 pure Blood Wasm engines compiled to synchronous modules in `runtime/wasm/*.mjs` and loaded through `runtime/blood-host.mjs`. They cover the core iOS and Android runtimes, the browser shell, Studio, codecs, crypto, lexers, JSON Schema and diff. Native packages build into 17 standalone Blood CLI binaries under `dist/blood/*`: `apk-prep`, `builder`, `cli`, `docs-checker`, `installer`, `ipa-prep`, `jpeg-tool`, `mcp`, `packager`, `release-notices`, `release-packager`, `release-smoke`, `scroll-bench`, `server`, `site-manifest`, `site-validator` and `studio-cli`.
 
-Install the Blood compiler (or set `BLOOD_BIN`), then rebuild or verify the generated artifacts:
+Install the Blood compiler (or set `BLOOD_BIN`), then rebuild, verify or measure the generated artifacts:
 
 ```sh
-npm run build:blood
-npm run check:blood
+npm run blood:build
+npm run blood:check
+npm run blood:size
+npm run blood:test
+npm run blood:native
 npm run blood:docs
 npm run blood:validate-site
 ```
 
-`npm run blood:cli`, `blood:mcp`, `blood:server`, `blood:builder`, `blood:packager` and `blood:installer` launch the native executables. `npm run blood:docs` runs the native docs checker against the repository.
+`blood:build`, `blood:check`, `blood:size` and `blood:native` run the Blood compilation pipeline; `blood:test` executes the per-package Blood test suites; `blood:docs` and `blood:validate-site` run the native documentation and site checkers. See [Blood architecture](docs/architecture.md) for details.
 
 ## What runs
 

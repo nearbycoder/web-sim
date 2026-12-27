@@ -1,6 +1,9 @@
 import { WebSocket } from 'ws'
+import makeStudioAgentClient from '../../runtime/wasm/studio-agent-client.mjs'
 import { address, readConnection } from './connection.mjs'
 import { commandTimeout, parseRequest, requestBytes, responseBytes } from './protocol.mjs'
+
+const core = makeStudioAgentClient({})
 
 export async function request(method, params = {}, {
   tab, signal, port = Number(process.env.STUDIO_PORT || 4180), stateDir = process.env.STUDIO_AGENT_DIR,
@@ -8,9 +11,9 @@ export async function request(method, params = {}, {
 } = {}) {
   signal?.throwIfAborted()
   const body = JSON.stringify(parseRequest({ method, params, tab }))
-  if (Buffer.byteLength(body) > requestBytes) throw new Error('Studio request too large.')
+  if (Buffer.byteLength(body) > requestBytes) throw new Error(core.client_error('too_large'))
   const location = address({ port, stateDir })
-  const offline = new Error('Cannot reach Studio. Start Studio on http://' + location.host + ' and enable agent access.')
+  const offline = new Error(core.offline_error(location.host))
   let credentials
   try {
     credentials = readConnection(location)
@@ -21,12 +24,12 @@ export async function request(method, params = {}, {
   }
 
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket('ws://' + location.host + '/studio/agent/cli', {
-      headers: { Authorization: 'Bearer ' + credentials.token },
+    const socket = new WebSocket(core.ws_url(location.port), {
+      headers: { Authorization: core.authorization(credentials.token) },
       handshakeTimeout: 5000, maxPayload: responseBytes, perMessageDeflate: false,
     })
     const abort = () => finish(signal.reason)
-    const timer = setTimeout(() => finish(new Error('Studio request timed out.')), timeoutMs)
+    const timer = setTimeout(() => finish(new Error(core.client_error('timeout'))), timeoutMs)
     function finish(error, result) {
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
@@ -36,14 +39,14 @@ export async function request(method, params = {}, {
     }
     signal?.addEventListener('abort', abort, { once: true })
     socket.on('error', () => finish(offline))
-    socket.once('close', () => finish(new Error('Studio disconnected before replying.')))
+    socket.once('close', () => finish(new Error(core.client_error('disconnected'))))
     socket.once('open', () => socket.send(body))
     socket.once('message', (data, binary) => {
       let reply
       try { if (!binary) reply = JSON.parse(data) } catch { /* Invalid reply below. */ }
       if (typeof reply?.error === 'string') finish(new Error(reply.error))
       else if (reply && Object.hasOwn(reply, 'result')) finish(null, reply.result)
-      else finish(new Error('Invalid reply from Studio.'))
+      else finish(new Error(core.client_error('invalid_reply')))
     })
   })
 }

@@ -4,6 +4,9 @@ import { access, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import makeStudioDeviceAdb from '../../../runtime/wasm/studio-device-adb.mjs'
+
+const deviceAdb = makeStudioDeviceAdb({})
 
 const exec = promisify(execFile)
 const work = fileURLToPath(new URL('../../../.work/', import.meta.url))
@@ -15,36 +18,20 @@ const adb = join(sdk, 'platform-tools', 'adb')
 // ADB joins arguments to its remote "shell" command. Validate both the
 // application ID and the activity even though execFile uses no host shell.
 export function packageId(app) {
-  if (typeof app?.id !== 'string' || app.id.length > 255 ||
-      !/^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(app.id))
-    throw new Error('Expected a valid Android application ID.')
-  return app.id
+  const id = typeof app?.id === 'string' ? deviceAdb.package_id(app.id) : ''
+  if (!id) throw new Error('Expected a valid Android application ID.')
+  return id
 }
 
-const serial = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/
-
 export function deviceId(device) {
-  const id = typeof device === 'string' ? device : device?.id
-  if (typeof id !== 'string' || !serial.test(id))
-    throw new Error('Choose a connected Android USB device or emulator.')
+  const raw = typeof device === 'string' ? device : device?.id
+  const id = typeof raw === 'string' ? deviceAdb.device_id(raw) : ''
+  if (!id) throw new Error('Choose a connected Android USB device or emulator.')
   return id
 }
 
 export function readDevices(output) {
-  const found = new Map()
-  for (const line of output.split(/\r?\n/)) {
-    if (line.startsWith('List of devices attached')) continue
-    const [id, state, ...info] = line.trim().split(/\s+/)
-    if (!serial.test(id) || !state || id.includes('_adb-tls-')) continue
-    // A serial shared by multiple transports is ambiguous, even if one is offline.
-    if (state !== 'device' || found.has(id)) {
-      found.set(id, null)
-      continue
-    }
-    const model = info.find(token => token.startsWith('model:'))?.slice(6).replaceAll('_', ' ')
-    found.set(id, { id, name: model || id, emulator: /^emulator-\d+$/.test(id) })
-  }
-  return [...found.values()].filter(Boolean)
+  return JSON.parse(deviceAdb.read_devices(output))
 }
 
 export async function runAdb(args, signal, timeout = 10000) {
@@ -93,21 +80,17 @@ export async function verifyApk(file, id, signal) {
 }
 
 export function checkBadging(output, id) {
-  if (/^package: name='([^']+)'/.exec(output)?.[1] !== id)
+  if (!deviceAdb.badging_package_match(output, id))
     throw new Error(`The APK package does not match ${id}. Rebuild the selected project before deploying.`)
-  if (!/^application-debuggable$/m.test(output))
+  if (!deviceAdb.badging_debuggable(output))
     throw new Error('Choose a debuggable Android build from Studio.')
-  const activity = /^launchable-activity: name='([^']+)'/m.exec(output)?.[1]
-  if (!activity || !/^\.?[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*$/.test(activity))
-    throw new Error('The APK needs a valid launcher activity.')
   // Preserve nested Java class names when adbd passes the component to sh.
-  return id + '/' + activity.replaceAll('$', '\\$')
+  const component = deviceAdb.badging_component(output, id)
+  if (!component)
+    throw new Error('The APK needs a valid launcher activity.')
+  return component
 }
 
 export function installFailure(message) {
-  if (/INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures? (?:do not|does not|don't) match/i.test(message))
-    return new Error('The installed app uses a different signing key. Rebuild with the original key or choose a different application ID. The existing app and its data were left in place.')
-  if (/INSTALL_FAILED_VERSION_DOWNGRADE/.test(message))
-    return new Error('A newer version is installed. Increase the version code or use a different application ID.')
-  return new Error(`Android installation failed. ${message}`)
+  return new Error(deviceAdb.install_failure(message))
 }

@@ -1,4 +1,5 @@
 import { checkPackage, library, samePackage, staleAPKIcon } from '../runtime/library.mjs'
+import makeWebPresentationCore from '../runtime/wasm/web-presentation-core.mjs'
 import type { App } from './types'
 
 type Assets=Record<string,string>|{images:Record<string,string>,resources:Record<string,string>}
@@ -12,7 +13,69 @@ type DexResult={dex:Uint8Array|Uint8Array[],archive:ArrayBuffer,resourceConfigur
   internet:boolean,networkSecurityConfig:boolean,verifiedBaseConfig:boolean,localHttp:number,permissions:string[]}
 
 type IconSource=Pick<App,'id'|'bundle'|'revision'|'icon'>
+const presentationCore=makeWebPresentationCore({})
 const androidHeaders={[library.runtime_header()]:'android'}
+const defaultIcon=library.default_icon(),pngPrefix=library.png_data_prefix()
+
+function normalizePackageInPlace<T extends Partial<CatalogApp>>(app:T):T {
+  if(!app||typeof app!=='object')return app
+  const next:Partial<CatalogApp>=app
+  if(typeof app.id==='string')next.id=String(presentationCore.normalize_id(app.id))
+  if(typeof app.title==='string'||typeof app.id==='string')
+    next.title=String(presentationCore.normalize_title(app.title??'',app.id??''))
+  if(typeof app.engine==='string')next.engine=String(presentationCore.normalize_engine(app.engine))
+  if(typeof app.bundle==='string')next.bundle=String(presentationCore.normalize_bundle(app.bundle))
+  if(typeof app.version==='string')next.version=String(presentationCore.normalize_version(app.version))
+  if(typeof app.source==='string')next.source=String(presentationCore.normalize_source(app.source))
+  if(typeof app.icon==='string')next.icon=String(presentationCore.normalize_icon(app.icon))
+  if(typeof app.revision==='string')next.revision=String(presentationCore.normalize_revision(app.revision))
+  return next as T
+}
+
+export function normalizePackageMetadata<T extends Partial<CatalogApp>>(app:T):T {
+  if(!app||typeof app!=='object')return app
+  return normalizePackageInPlace({...app})
+}
+
+export function validatePackage(app:Partial<CatalogApp>):app is CatalogApp {
+  return !!app&&Boolean(presentationCore.package_valid(
+    app.id??'',app.title??'',app.engine??'',app.bundle??''))
+}
+
+export function packageGroup(engine:string):string {
+  return String(presentationCore.package_group(engine))
+}
+
+export function matchesPackageQuery(app:Pick<App,'id'|'title'|'bundle'>,query:string):boolean {
+  return Boolean(presentationCore.package_matches_query(app.title??'',app.id??'',app.bundle??'',query??''))
+}
+
+export function matchesPackageGroup(app:Pick<App,'engine'>,group:string):boolean {
+  return Boolean(presentationCore.package_group_matches(app.engine??'',group??''))
+}
+
+export function supportsPackagePlatform(app:Pick<App,'engine'>,os:string):boolean {
+  return Boolean(presentationCore.package_supports_platform(app.engine??'',os??''))
+}
+
+function comparePackageMetadata(a:Pick<App,'id'|'title'>,b:Pick<App,'id'|'title'>):number {
+  return Number(presentationCore.compare_metadata(
+    a.title??'',a.id??'',b.title??'',b.id??''))
+}
+
+export function sortPackages<T extends App>(apps:readonly T[]):T[] {
+  return [...apps].sort(comparePackageMetadata)
+}
+
+export function filterPackages<T extends App>(apps:readonly T[],options:{
+  query?:string,group?:string,os?:string
+} = {}):T[] {
+  const query=options.query??'',group=options.group??'',os=options.os??''
+  return apps.filter(app=>validatePackage(app)&&
+    Boolean(presentationCore.package_visible(
+      app.engine??'',app.title??'',app.id??'',app.bundle??'',group,query))&&
+    (!os||supportsPackagePlatform(app,os)))
+}
 const done=<T>(req:IDBRequest<T>)=>new Promise<T>((resolve,reject)=>{
   req.onsuccess=()=>resolve(req.result)
   req.onerror=()=>reject(req.error)
@@ -30,7 +93,17 @@ async function read<T>(name:string,action:(s:IDBObjectStore)=>IDBRequest<T>) {
   try {return await done(action(db.transaction(name).objectStore(name)))} finally {db.close()}
 }
 
-export const packages=():Promise<App[]>=>read('catalog',s=>s.getAll()).catch(()=>[])
+export const packages=():Promise<App[]>=>read<unknown[]>('catalog',s=>s.getAll()).then(rows=>{
+  if(!Array.isArray(rows))return []
+  for(let index=rows.length-1;index>=0;index--) {
+    const row=rows[index]
+    if(!row||typeof row!=='object') { rows.splice(index,1); continue }
+    normalizePackageInPlace(row as CatalogApp)
+    if(!validatePackage(row as Partial<CatalogApp>))rows.splice(index,1)
+  }
+  rows.sort((a,b)=>comparePackageMetadata(a as App,b as App))
+  return rows as App[]
+}).catch(()=>[])
 export async function localProgram(id:string):Promise<[ArrayBuffer,Assets]> {
   const file=await read<Package>('builds',s=>s.get(id))
   if(!file?.program)throw new Error(library.package_error('reinstall'))
@@ -39,17 +112,25 @@ export async function localProgram(id:string):Promise<[ArrayBuffer,Assets]> {
 
 const apkIconVersion=library.apk_icon_version()
 function needsIcon(app:CatalogApp) {
-  return app?.local===true && staleAPKIcon(app) &&
-    (!app.icon || app.icon===library.default_icon() || typeof app.icon==='string' && app.icon.startsWith(library.png_data_prefix()))
+  const fallback=typeof app?.icon==='string'
+    ? Boolean(presentationCore.is_fallback_icon(app.icon,defaultIcon,pngPrefix))
+    : !app?.icon
+  return app?.local===true && staleAPKIcon(app) && fallback
 }
 function sameSource(app:CatalogApp,source:IconSource) {
-  return needsIcon(app) && app.id===source.id && app.bundle===source.bundle &&
+  if(!needsIcon(app)||typeof app.id!=='string'||typeof app.bundle!=='string'||typeof app.revision!=='string')
+    return false
+  if(typeof app.icon==='string'&&typeof source.icon==='string')
+    return Boolean(presentationCore.same_source(
+      app.id,app.bundle,app.revision,app.icon,source.id,source.bundle,source.revision,source.icon))
+  return app.id===source.id && app.bundle===source.bundle &&
     app.revision===source.revision && app.icon===source.icon
 }
 
 async function refreshIcon(source:IconSource) {
   const next=await decode<IconSource>(library.worker_task('APK'),{iconFor:source.id})
-  if(next.id!==source.id || next.bundle!==source.bundle || next.revision!==source.revision)return
+  if(!Boolean(presentationCore.same_identity(
+    next.id??'',next.bundle??'',next.revision??'',source.id,source.bundle,source.revision)))return
   const db=await open()
   try {
     // A delete or reimport may have won while the worker was running. Read
@@ -120,7 +201,9 @@ async function decode<T>(name:string,input:unknown,transfer:Transferable[]=[],si
 
 export async function unpackFile(file:File,signal?:AbortSignal) {
   const kind=checkPackage(file.name,file.size)
-  return decode<Package>(library.worker_task(kind),file,[],signal)
+  const pack=await decode<Package>(library.worker_task(kind),file,[],signal)
+  normalizePackageInPlace(pack.app)
+  return pack
 }
 
 export async function unpackDex(app:App,archive:ArrayBuffer,signal:AbortSignal,density:number,dark:boolean) {
@@ -157,6 +240,7 @@ export async function apkProgram(app:App,signal:AbortSignal,density:number,dark:
 
 export async function installFile(file:File,apps:App[]) {
   const pack=await unpackFile(file)
+  normalizePackageInPlace(pack.app)
   const previous=apps.find(a=>samePackage(pack.app,a))
   if(previous)return previous
   if(pack.app.engine==='APK')pack.app.apkIconVersion=apkIconVersion

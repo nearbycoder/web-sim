@@ -4,7 +4,7 @@ These checks exercise the APK import worker and the Oil/Wasm DEX runtime directl
 
 ## Start with published APKs
 
-Install the [usual dependencies](../README.md#run-locally) and use Python 3 from the project root. These two downloads total about 108 MB and need no GitHub login, JDK or Android SDK.
+Install the [usual dependencies](../README.md#run-from-source) and use Python 3 from the project root. These two downloads total about 108 MB and need no GitHub login, JDK or Android SDK.
 
 ```sh
 python3 scripts/prepare-android-releases.py --list

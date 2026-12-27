@@ -1,6 +1,15 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+// The Mac runner also supports an isolated copy of this module.
+let projectCore = null
+try {
+  const { default: makeStudioHostProject } = await import(
+    new URL('../../runtime/wasm/studio-host-project.mjs', import.meta.url))
+  projectCore = makeStudioHostProject({})
+} catch {
+  projectCore = null
+}
 
 export const studio = fileURLToPath(new URL('../', import.meta.url))
 export const root = resolve(studio, '..')
@@ -19,11 +28,29 @@ export class Problem extends Error {
 
 const token = /^[A-Za-z_][A-Za-z0-9_.-]*$/
 const reserved = new Set(['__proto__','constructor','prototype'])
-export function validPath(os, name) {
-  if (!platforms.includes(os) || typeof name !== 'string' || name.length > 128 ||
-      !name.split('/').every(p => token.test(p) && !p.endsWith('.') && !reserved.has(p))) return false
+function fallbackValidPath(os, name) {
+  if (!platforms.includes(os) || typeof name !== 'string' || !name.length || name.length > 128) return false
+  const parts = name.split('/')
+  if (!parts.every(p => token.test(p) && !p.endsWith('.') && !reserved.has(p))) return false
   if (os === 'ios') return /\.(swift|m|h)$/.test(name)
-  return name === 'AndroidManifest.xml' || /\.(java|kt)$/.test(name) || /^res\/[\w-]+\/\w+\.xml$/.test(name)
+  if (name === 'AndroidManifest.xml' || /\.(java|kt)$/.test(name)) return true
+  if (!name.startsWith('res/')) return false
+  const sep = name.indexOf('/', 4)
+  if (sep <= 4) return false
+  if (!/^[A-Za-z0-9_-]+$/.test(name.slice(4, sep))) return false
+  const file = name.slice(sep + 1)
+  return file.length > 4 && file.endsWith('.xml') && /^[A-Za-z0-9_]+$/.test(file.slice(0, -4))
+}
+
+function fallbackFilterSortPaths(os, joined) {
+  return joined.split('\0').filter(name => fallbackValidPath(os, name)).sort().join('\0')
+}
+
+export function validPath(os, name) {
+  return typeof os === 'string' && typeof name === 'string' &&
+    (projectCore
+      ? projectCore.valid_path(os, name) && projectCore.classify_path(os, name) !== 0
+      : fallbackValidPath(os, name))
 }
 
 export function checkedProject(input) {
@@ -70,7 +97,12 @@ export async function getTemplate(id) {
   const project = {app:templates[id]}
   for (const os of platforms) {
     const dir = join(studio,'templates',id,os)
-    const names = (await readdir(dir,{recursive:true})).filter(n=>validPath(os,n)).sort()
+    const entries = await readdir(dir,{recursive:true})
+    const joined = entries.join('\0')
+    const sorted = projectCore
+      ? projectCore.filter_sort_paths(os, joined)
+      : fallbackFilterSortPaths(os, joined)
+    const names = sorted ? sorted.split('\0') : []
     project[os] = Object.fromEntries(await Promise.all(names.map(async path => [path, await readFile(join(dir,path),'utf8')])))
   }
   return checkedProject(project)

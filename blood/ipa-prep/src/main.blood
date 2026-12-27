@@ -1,0 +1,954 @@
+// Native Blood IPA preparation and inspection CLI.
+// Pure Blood ZIP, Info.plist (XML and bplist00), Mach-O header, bundle asset,
+// framework, extension and compatibility analysis matching scripts/prepare-ipa.mjs.
+namespace ipa_prep;
+
+pub struct PrepError {
+    pub message: str,
+}
+
+pub struct Prepared {
+    pub path: str,
+    pub file: str,
+    pub kind: str,
+    pub format: str,
+    pub size: u64,
+    pub sha256: str,
+    pub crc32: str,
+    pub entry_count: u64,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+    pub directory: str,
+    pub app_name: str,
+    pub bundle: str,
+    pub executable: str,
+    pub executable_path: str,
+    pub executable_size: u64,
+    pub executable_sha256: str,
+    pub title: str,
+    pub version: str,
+    pub build: str,
+    pub minimum: str,
+    pub id: str,
+    pub entry: str,
+    pub has_entry: bool,
+    pub imports: u64,
+    pub libraries: u64,
+    pub library_names: Vec<str>,
+    pub macho: bool,
+    pub magic: str,
+    pub executable_format: str,
+    pub universal: bool,
+    pub header_valid: bool,
+    pub fat_parsed: bool,
+    pub fat_has_arm64: bool,
+    pub cpu_type: u64,
+    pub display_cpu: str,
+    pub platform: u64,
+    pub platform_known: bool,
+    pub platform_ok: bool,
+    pub encrypted: bool,
+    pub has_chained_fixups: bool,
+    pub has_legacy_dyld: bool,
+    pub command_count: u64,
+    pub has_assets: bool,
+    pub assets_size: u64,
+    pub assets_path: str,
+    pub frameworks: Vec<str>,
+    pub framework_paths: Vec<str>,
+    pub extensions: Vec<str>,
+    pub extension_paths: Vec<str>,
+    pub platform_name: str,
+    pub package_type: str,
+    pub supported_platforms: Vec<str>,
+}
+
+pub struct CompatInfo {
+    pub compatible: bool,
+    pub issues: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+const ARCHIVE_LIMIT: u64 = 134217728u64;
+const PLIST_LIMIT: u64 = 2097152u64;
+const EXECUTABLE_LIMIT: u64 = 201326592u64;
+const TITLE_LIMIT: u64 = 64u64;
+const VERSION_LIMIT: u64 = 24u64;
+const BUILD_LIMIT: u64 = 32u64;
+const MAX_IOS_MAJOR: u64 = 26u64;
+
+fn prep_fail(message: str) -> PrepError {
+    PrepError { message: message.clone() }
+}
+
+fn write_stdout_text(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn print_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text);
+}
+
+fn usage() -> str {
+    let out = "Usage: ipa-prep <path.ipa|path.app.zip> [--json] [--check-compat]\n";
+    out.push("Inspect an unencrypted iOS device build and emit IPA preparation metadata.\n");
+    out.push("Options:\n");
+    out.push("  --json          Emit preparation JSON\n");
+    out.push("  --check-compat  Check iOS runtime compatibility and emit JSON\n");
+    out.push("  -h, --help      Show this help\n");
+    out.push("  -V, --version   Show version\n");
+    out
+}
+
+fn version() -> str {
+    "ipa-prep 1.0.0 (blood native)"
+}
+
+fn device_suffix(path: str, suffix: str) -> bool {
+    let len = path.len();
+    let slen = suffix.len();
+    if len < slen { return false }
+    let off = len - slen;
+    if off == 0u64 { return false }
+    let prev = path.byte(off - 1u64);
+    if prev == 47u8 || prev == 92u8 { return false }
+    for i in 0..slen {
+        let a = path.byte(off + i);
+        let b = suffix.byte(i);
+        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a };
+        if al != b { return false }
+    };
+    true
+}
+
+fn package_kind(path: str) -> str {
+    let lower = ascii_lower(path);
+    if lower.len() >= 4u64 && lower.ends_with(".ipa") { return "IPA" }
+    if lower.ends_with(".app.zip") && device_suffix(path, ".app.zip") { return "APP" }
+    if lower.ends_with("-ios-unsigned.zip") && device_suffix(path, "-ios-unsigned.zip") { return "APP" }
+    ""
+}
+
+fn archive_format(path: str) -> str {
+    let lower = ascii_lower(path);
+    if lower.len() >= 4u64 && lower.ends_with(".ipa") { return "ipa" }
+    if lower.ends_with(".app.zip") && device_suffix(path, ".app.zip") { return "app.zip" }
+    if lower.ends_with("-ios-unsigned.zip") && device_suffix(path, "-ios-unsigned.zip") { return "ios-unsigned" }
+    "zip"
+}
+
+fn archive_limit_message(kind: str) -> str {
+    if kind == "IPA" { "This IPA exceeds 128 MiB." }
+    else if kind == "APP" { "This iOS app ZIP exceeds 128 MiB." }
+    else { "" }
+}
+
+fn contains_ci(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if ascii_lower(item) == needle { return true }
+    };
+    false
+}
+
+fn vec_has_str(items: Vec<str>, value: str) -> bool {
+    for item in items {
+        if item == value { return true }
+    };
+    false
+}
+
+fn valid_bundle_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 255u64 { return false }
+    for i in 0..value.len() {
+        let raw = value.byte(i);
+        let c = if raw >= 65u8 && raw <= 90u8 { raw + 32u8 } else { raw };
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) ||
+            c == 46u8 || c == 45u8 || c == 95u8;
+        if !ok { return false }
+    };
+    true
+}
+
+fn valid_executable_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 1024u64 { return false }
+    if value == "." || value == ".." { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if c == 0u8 || c == 47u8 || c == 92u8 { return false }
+    };
+    true
+}
+
+fn slugify(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64);
+    let count = 0u64;
+    let gap = false;
+    for i in 0..value.len() {
+        let raw = value.byte(i);
+        let ch = if raw >= 65u8 && raw <= 90u8 { raw + 32u8 } else { raw };
+        let alpha = (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8);
+        if count < 40u64 {
+            if !alpha {
+                gap = count > 0u64;
+            } else {
+                if gap {
+                    if count < 40u64 { out.push_byte(45u8) }
+                    count = count + 1u64;
+                };
+                if count < 40u64 {
+                    out.push_byte(ch);
+                    count = count + 1u64;
+                };
+                gap = false;
+            }
+        }
+    };
+    out.to_str() ?? ""
+}
+
+fn truncate_utf8(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let end = limit;
+    let adjusted = end;
+    let i = end;
+    while i > 0u64 {
+        let c = value.byte(i);
+        if (c & 0xc0u8) != 0x80u8 {
+            adjusted = i;
+            break
+        };
+        i = i - 1u64;
+    };
+    if adjusted == 0u64 && end > 0u64 { adjusted = end }
+    value[0..adjusted].clone()
+}
+
+fn field_or(json: str, key: str, fallback: str) -> str {
+    let value = json_field_string(json, key);
+    if value is .Some(text) {
+        if !text.is_empty() { return text }
+    };
+    fallback.clone()
+}
+
+fn fields_string_list(json: str, key: str) -> Vec<str> {
+    let value = json_field_array_strings(json, key);
+    if value is .Some(items) { return items }
+    Vec.new<str>()
+}
+
+fn has_slashes(value: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if c == 47u8 || c == 92u8 || c == 0u8 { return true }
+    };
+    false
+}
+
+fn main_app_prefix(name: str, kind: str) -> Option<str> {
+    if !name.ends_with(".app/Info.plist") { return .None }
+    if name.len() <= 15u64 { return .None }
+    let dir_len = name.len() - 10u64;
+    let app_len = dir_len - 1u64;
+    if app_len < 5u64 { return .None }
+    if name.byte(dir_len - 1u64) != 47u8 { return .None }
+    let dir = name[0..dir_len];
+    let payload_prefix = dir.starts_with("Payload/");
+    let app_start = if payload_prefix { 8u64 } else { 0u64 };
+    if payload_prefix && kind != "IPA" && kind != "APP" { return .None }
+    if !payload_prefix && kind == "IPA" { return .None }
+    let app_part = dir[app_start..app_len];
+    if app_part.is_empty() || app_part.len() > 255u64 { return .None }
+    if has_slashes(app_part) { return .None }
+    if !app_part.ends_with(".app") { return .None }
+    if app_part.len() <= 4u64 { return .None }
+    if app_part.starts_with(".") { return .None }
+    .Some(dir.clone())
+}
+
+fn app_display_name(app_prefix: str) -> str {
+    let end = if app_prefix.ends_with("/") { app_prefix.len() - 1u64 } else { app_prefix.len() };
+    let start = 0u64;
+    for i in 0..end {
+        if app_prefix.byte(i) == 47u8 { start = i + 1u64 }
+    };
+    if start >= end { return "" }
+    app_prefix[start..end].clone()
+}
+
+fn component_ends_ci(rel: str, start: u64, end: u64, suffix: str) -> bool {
+    if end < start || end - start < suffix.len() { return false }
+    let off = end - suffix.len();
+    for i in 0..suffix.len() {
+        let a = rel.byte(off + i);
+        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a };
+        if al != suffix.byte(i) { return false }
+    };
+    true
+}
+
+fn collect_bundle_extras(rel: str, mut frameworks: Vec<str>, mut framework_paths: Vec<str>,
+                         mut extensions: Vec<str>, mut extension_paths: Vec<str>) {
+    let seg_start = 0u64;
+    let i = 0u64;
+    while i <= rel.len() {
+        let at_end = i == rel.len();
+        let slash = !at_end && rel.byte(i) == 47u8;
+        if at_end || slash {
+            let seg_end = i;
+            if seg_end > seg_start {
+                let seg = rel[seg_start..seg_end];
+                if !seg.starts_with(".") {
+                    if component_ends_ci(rel, seg_start, seg_end, ".framework") {
+                        let path = rel[0..seg_end].clone();
+                        if !vec_has_str(framework_paths, path) {
+                            framework_paths.push(path);
+                            frameworks.push(seg.clone());
+                        }
+                    } else if component_ends_ci(rel, seg_start, seg_end, ".appex") {
+                        let path = rel[0..seg_end].clone();
+                        if !vec_has_str(extension_paths, path) {
+                            extension_paths.push(path);
+                            extensions.push(seg.clone());
+                        }
+                    };
+                };
+            };
+            seg_start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+}
+
+fn minimum_major(minimum: str) -> Option<u64> {
+    let text = minimum.trim();
+    if text.is_empty() { return .None }
+    let value = 0u64;
+    let digits = 0u64;
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c < 48u8 || c > 57u8 {
+            break
+        };
+        let d = (c - 48u8).to_u64();
+        if value > (U64_MAX - d) / 10u64 { return .None }
+        value = value * 10u64 + d;
+        digits = digits + 1u64;
+    };
+    if digits == 0u64 { return .None }
+    .Some(value)
+}
+
+fn evaluate_compat(prep: Prepared) -> CompatInfo {
+    let issues = Vec.new<str>();
+    let warnings = Vec.new<str>();
+    if prep.header_valid && prep.cpu_type != 0u64 && prep.cpu_type != MACHO_ARM64_CPU {
+        issues.push("This runtime requires an ARM64 iOS executable.");
+    };
+    if prep.fat_parsed && !prep.fat_has_arm64 {
+        issues.push("This universal binary has no ARM64 slice.");
+    };
+    if prep.platform_known && !prep.platform_ok {
+        issues.push("This executable does not target iOS hardware.");
+    };
+    if prep.encrypted {
+        issues.push("Encrypted iOS apps are unsupported. Use an unencrypted development build.");
+    };
+    if prep.has_legacy_dyld && !prep.has_chained_fixups {
+        issues.push("This build needs a legacy dyld loader. Only chained fixups are supported.");
+    };
+    if !prep.minimum.is_empty() {
+        let major = minimum_major(prep.minimum);
+        if major is .Some(value) {
+            if value > MAX_IOS_MAJOR {
+                issues.push("Requires iOS ${prep.minimum}, which is newer than the supported iOS 26 runtime.");
+            }
+        } else {
+            warnings.push("Unrecognized MinimumOSVersion: ${prep.minimum}");
+        }
+    };
+    if prep.header_valid && !prep.has_entry {
+        warnings.push("No LC_MAIN entry point found.");
+    };
+    CompatInfo {
+        compatible: issues.is_empty(),
+        issues: issues,
+        warnings: warnings,
+    }
+}
+
+fn prepare_archive(data: [u8], archive: ZipArchive, path: str, kind: str, format: str) -> Prepared fails { PrepError } {
+    let plist_name = "";
+    let app_prefix = "";
+    let plist_count = 0u64;
+    for i in 0..archive.entries.len() {
+        let name = archive.entries[i].name;
+        let prefix_opt = main_app_prefix(name, kind);
+        if prefix_opt is .Some(prefix) {
+            if plist_count == 0u64 {
+                plist_name = name.clone();
+                app_prefix = prefix;
+            } else if name == plist_name {
+                fail prep_fail("Duplicate IPA entry.")
+            } else {
+                fail prep_fail("An IPA must contain one main application (Payload/*.app/Info.plist).")
+            };
+            plist_count = plist_count + 1u64;
+        };
+    };
+    if plist_count == 0u64 {
+        fail prep_fail("An IPA must contain one main application (Payload/*.app/Info.plist).")
+    };
+    let plist_idx_opt = find_entry(archive, plist_name);
+    let plist_idx = match plist_idx_opt {
+        .Some(v) => v,
+        .None => fail prep_fail("An IPA must contain one main application (Payload/*.app/Info.plist)."),
+    };
+    let plist_info = archive.entries[plist_idx];
+    if plist_info.uncompressed == 0u64 || plist_info.uncompressed > PLIST_LIMIT {
+        fail prep_fail("Oversized or empty IPA entry.")
+    };
+    let plist_bytes_opt = zip_extract(data, plist_info, PLIST_LIMIT);
+    let plist_bytes = match plist_bytes_opt {
+        .Some(v) => v,
+        .None => fail prep_fail("Invalid ZIP archive: cannot extract Info.plist."),
+    };
+    if plist_bytes.len() == 0u64 {
+        fail prep_fail("Oversized or empty IPA entry.")
+    };
+    let plist_json_opt = plist_parse_text(plist_bytes.view_of());
+    let plist_json = match plist_json_opt {
+        .Some(v) => v,
+        .None => fail prep_fail("Invalid application metadata: invalid Info.plist."),
+    };
+    let bundle = field_or(plist_json, "CFBundleIdentifier", "");
+    let executable = field_or(plist_json, "CFBundleExecutable", "");
+    if !valid_bundle_id(bundle) || !valid_executable_name(executable) {
+        fail prep_fail("Invalid application metadata.")
+    };
+    let display = field_or(plist_json, "CFBundleDisplayName", "");
+    let bundle_name = field_or(plist_json, "CFBundleName", "");
+    let title_source = if !display.is_empty() { display }
+        else if !bundle_name.is_empty() { bundle_name }
+        else { executable.clone() };
+    let title = truncate_utf8(title_source, TITLE_LIMIT);
+    let version_source = field_or(plist_json, "CFBundleShortVersionString", "1.0");
+    let version = truncate_utf8(version_source, VERSION_LIMIT);
+    let build_source = field_or(plist_json, "CFBundleVersion", "");
+    let build = truncate_utf8(build_source, BUILD_LIMIT);
+    let minimum = field_or(plist_json, "MinimumOSVersion", "");
+    let dt_platform = field_or(plist_json, "DTPlatformName", "");
+    let package_type = field_or(plist_json, "CFBundlePackageType", "");
+    let supported_raw = json_field_raw(plist_json, "CFBundleSupportedPlatforms");
+    let has_supported = supported_raw is .Some;
+    let supported = fields_string_list(plist_json, "CFBundleSupportedPlatforms");
+    let supported_sim = contains_ci(supported, "iphonesimulator");
+    let supported_iphone = false;
+    for platform in supported {
+        if platform == "iPhoneOS" { supported_iphone = true }
+    };
+    let has_dt = !dt_platform.is_empty();
+    let dt_ok = has_dt && ascii_lower(dt_platform) == "iphoneos";
+    let has_platform = has_dt || has_supported;
+    let platform_ok = if !has_platform {
+        kind == "IPA"
+    } else if kind == "APP" {
+        (if has_dt { dt_ok } else { true }) &&
+            (if has_supported { supported.len() == 1u64 && supported_iphone && !supported_sim } else { true })
+    } else {
+        (if has_dt { dt_ok } else { true }) &&
+            (if has_supported { supported_iphone && !supported_sim } else { true })
+    };
+    if !platform_ok {
+        if kind == "APP" {
+            fail prep_fail("Choose a ZIP with a single iOS device application.")
+        } else {
+            fail prep_fail("Simulator builds are unsupported: this executable does not target iOS hardware.")
+        }
+    };
+    if !package_type.is_empty() && package_type != "APPL" {
+        if kind == "APP" {
+            fail prep_fail("Choose a ZIP with a single iOS device application.")
+        } else {
+            fail prep_fail("Invalid application metadata.")
+        }
+    };
+    let id = slugify(executable);
+    let final_id = if id.is_empty() { "ios-${archive.sha256[0..8u64]}" } else { id };
+    let exe_path = "${app_prefix}${executable}";
+    let exe_count = count_entry(archive, exe_path);
+    if exe_count == 0u64 {
+        fail prep_fail("No main executable in this IPA.")
+    };
+    if exe_count > 1u64 {
+        fail prep_fail("Duplicate IPA entry.")
+    };
+    let exe_idx_opt = find_entry(archive, exe_path);
+    let exe_idx = match exe_idx_opt {
+        .Some(v) => v,
+        .None => fail prep_fail("No main executable in this IPA."),
+    };
+    let exe_entry = archive.entries[exe_idx];
+    if exe_entry.uncompressed == 0u64 || exe_entry.uncompressed > EXECUTABLE_LIMIT {
+        fail prep_fail("Oversized or empty IPA entry.")
+    };
+    let exe_opt = zip_extract(data, exe_entry, EXECUTABLE_LIMIT);
+    let exe_bytes = match exe_opt {
+        .Some(v) => v,
+        .None => fail prep_fail("Invalid ZIP archive: cannot extract main executable."),
+    };
+    if exe_bytes.len() == 0u64 {
+        fail prep_fail("Oversized or empty IPA entry.")
+    };
+    let executable_hash = sha256_hex(exe_bytes.view_of());
+    let macho = inspect_macho(exe_bytes.view_of());
+    if !macho.macho {
+        fail prep_fail("Invalid Mach-O executable: expected FEEDFACF or CAFEBABE magic.")
+    };
+    if macho.encrypted {
+        fail prep_fail("Encrypted iOS apps are unsupported. Use an unencrypted development build.")
+    };
+    if macho.platform_known && !macho.platform_ok {
+        fail prep_fail("Simulator builds are unsupported: this executable does not target iOS hardware.")
+    };
+    let has_assets = false;
+    let assets_size = 0u64;
+    let assets_path = "";
+    let frameworks = Vec.new<str>();
+    let framework_paths = Vec.new<str>();
+    let extensions = Vec.new<str>();
+    let extension_paths = Vec.new<str>();
+    let prefix_len = app_prefix.len();
+    for i in 0..archive.entries.len() {
+        let entries_name = archive.entries[i].name;
+        if entries_name.starts_with(app_prefix) && entries_name.len() >= prefix_len {
+            let rel = entries_name[prefix_len..entries_name.len()].clone();
+            if rel == "Assets.car" && !entries_name.ends_with("/") {
+                has_assets = true;
+                assets_size = archive.entries[i].uncompressed;
+                assets_path = rel.clone();
+            };
+            collect_bundle_extras(rel, mut frameworks, mut framework_paths, mut extensions, mut extension_paths);
+        };
+    };
+    let entry_hex = macho_entry_hex(macho);
+    let has_entry = macho.has_entry;
+    let library_names = macho.libraries.clone();
+    let library_count = macho.library_count;
+    Prepared {
+        path: path.clone(),
+        file: path_base(path),
+        kind: kind.clone(),
+        format: format.clone(),
+        size: archive.size,
+        sha256: archive.sha256.clone(),
+        crc32: archive.crc32.clone(),
+        entry_count: archive.entries.len(),
+        total_uncompressed: archive.total_uncompressed,
+        total_compressed: archive.total_compressed,
+        directory: app_prefix.clone(),
+        app_name: app_display_name(app_prefix),
+        bundle: bundle,
+        executable: executable,
+        executable_path: exe_path,
+        executable_size: exe_entry.uncompressed,
+        executable_sha256: executable_hash,
+        title: title,
+        version: version,
+        build: build,
+        minimum: minimum,
+        id: final_id,
+        entry: entry_hex,
+        has_entry: has_entry,
+        imports: macho.import_count,
+        libraries: library_count,
+        library_names: library_names,
+        macho: macho.macho,
+        magic: macho.magic,
+        executable_format: macho.format,
+        universal: macho.universal,
+        header_valid: macho.header_valid,
+        fat_parsed: macho.fat_parsed,
+        fat_has_arm64: macho.fat_has_arm64,
+        cpu_type: macho.cpu_type,
+        display_cpu: macho.display_cpu,
+        platform: macho.platform,
+        platform_known: macho.platform_known,
+        platform_ok: macho.platform_ok,
+        encrypted: macho.encrypted,
+        has_chained_fixups: macho.has_chained_fixups,
+        has_legacy_dyld: macho.has_legacy_dyld,
+        command_count: macho.command_count,
+        has_assets: has_assets,
+        assets_size: assets_size,
+        assets_path: assets_path,
+        frameworks: frameworks,
+        framework_paths: framework_paths,
+        extensions: extensions,
+        extension_paths: extension_paths,
+        platform_name: dt_platform,
+        package_type: package_type,
+        supported_platforms: supported,
+    }
+}
+
+fn prepare_path(path: str) -> Prepared needs { std.sys.Fs } fails { PrepError } {
+    let kind = package_kind(path);
+    if kind.is_empty() {
+        fail prep_fail("Supply an unencrypted iOS device build (.ipa, .app.zip or -iOS-unsigned.zip).")
+    };
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail prep_fail("Cannot read local IPA: ${path} (missing or unreadable)"),
+    };
+    let regular = match stat.kind {
+        std.sys.FileKind.File => true,
+        _ => false,
+    };
+    if !regular {
+        fail prep_fail("Cannot read local IPA: ${path} (missing or unreadable)")
+    };
+    if stat.len > ARCHIVE_LIMIT {
+        let detail = archive_limit_message(kind);
+        fail prep_fail(detail)
+    };
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail prep_fail("Cannot read local IPA: ${path} (missing or unreadable)"),
+    };
+    if data.len() > ARCHIVE_LIMIT {
+        fail prep_fail(archive_limit_message(kind))
+    };
+    let archive_opt = parse_zip(data.view_of());
+    let archive = match archive_opt {
+        .Some(v) => v,
+        .None => fail prep_fail("Invalid or unsupported ZIP archive (invalid zip data): ${path}"),
+    };
+    let format = archive_format(path);
+    prepare_archive(data.view_of(), archive, path, kind, format)?
+}
+
+// ---- JSON output ----------------------------------------------------------
+
+fn jpush_quoted(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(34u8);
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if c == 34u8 {
+            out.push_str("\\\"");
+        } else if c == 92u8 {
+            out.push_str("\\\\");
+        } else if c == 8u8 {
+            out.push_str("\\b");
+        } else if c == 12u8 {
+            out.push_str("\\f");
+        } else if c == 10u8 {
+            out.push_str("\\n");
+        } else if c == 13u8 {
+            out.push_str("\\r");
+        } else if c == 9u8 {
+            out.push_str("\\t");
+        } else if c < 32u8 {
+            out.push_str("\\u00");
+            out.push_byte(48u8 + (c >> 4u8));
+            let low = c & 15u8;
+            if low < 10u8 { out.push_byte(48u8 + low) } else { out.push_byte(87u8 + low) }
+        } else {
+            out.push_byte(c);
+        }
+    };
+    out.push_byte(34u8);
+}
+
+fn jkv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) -> bool {
+    if !first { out.push_byte(44u8) };
+    jpush_quoted(mut out, key);
+    out.push_byte(58u8);
+    jpush_quoted(mut out, value);
+    false
+}
+
+fn jkv_num(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) -> bool {
+    if !first { out.push_byte(44u8) };
+    jpush_quoted(mut out, key);
+    out.push_byte(58u8);
+    out.push_u64(value);
+    false
+}
+
+priv fn jkv_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) -> bool {
+    if !first { out.push_byte(44u8) };
+    jpush_quoted(mut out, key);
+    out.push_byte(58u8);
+    if value { out.push_str("true") } else { out.push_str("false") };
+    false
+}
+
+fn jkv_raw(mut out: std.bytes.Bytes, first: bool, key: str, raw: str) -> bool {
+    if !first { out.push_byte(44u8) };
+    jpush_quoted(mut out, key);
+    out.push_byte(58u8);
+    out.push_str(raw);
+    false
+}
+
+fn jstr_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(91u8);
+    let first = true;
+    for item in items {
+        if !first { out.push_byte(44u8) };
+        jpush_quoted(mut out, item);
+        first = false;
+    };
+    out.push_byte(93u8);
+    out.to_str() ?? "[]"
+}
+
+fn hashes_json(prep: Prepared) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(123u8);
+    let first = true;
+    if prep.kind == "APP" {
+        first = jkv_str(mut out, first, "appZip", prep.sha256);
+    } else {
+        first = jkv_str(mut out, first, "ipa", prep.sha256);
+    };
+    first = jkv_str(mut out, first, "executable", prep.executable_sha256);
+    let _ = jkv_str(mut out, first, "program", prep.executable_sha256);
+    out.push_byte(125u8);
+    out.to_str() ?? "{}"
+}
+
+fn app_json(prep: Prepared, hashes: str) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(123u8);
+    let first = true;
+    first = jkv_str(mut out, first, "id", prep.id);
+    first = jkv_str(mut out, first, "title", prep.title);
+    first = jkv_str(mut out, first, "bundle", prep.bundle);
+    first = jkv_str(mut out, first, "version", prep.version);
+    first = jkv_str(mut out, first, "build", prep.build);
+    first = jkv_str(mut out, first, "engine", "IPA");
+    first = jkv_raw(mut out, first, "platforms", "[\"ios\"]");
+    first = jkv_raw(mut out, first, "targets", "[\"ios\",\"arm64\",\"wasm\"]");
+    first = jkv_str(mut out, first, "source", "");
+    first = jkv_str(mut out, first, "minimum", prep.minimum);
+    first = jkv_bool(mut out, first, "landscapeOnly", false);
+    first = jkv_str(mut out, first, "revision", prep.sha256);
+    if prep.has_entry {
+        first = jkv_str(mut out, first, "entry", prep.entry);
+    } else {
+        first = jkv_raw(mut out, first, "entry", "null");
+    };
+    first = jkv_num(mut out, first, "libraries", prep.libraries);
+    first = jkv_num(mut out, first, "imports", prep.imports);
+    first = jkv_raw(mut out, first, "libraryNames", jstr_array(prep.library_names));
+    first = jkv_raw(mut out, first, "hashes", hashes);
+    let _ = first;
+    out.push_byte(125u8);
+    out.to_str() ?? "{}"
+}
+
+fn compat_json(compat: CompatInfo, prep: Prepared) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(123u8);
+    let first = true;
+    first = jkv_bool(mut out, first, "compatible", compat.compatible);
+    first = jkv_raw(mut out, first, "issues", jstr_array(compat.issues));
+    first = jkv_raw(mut out, first, "warnings", jstr_array(compat.warnings));
+    first = jkv_str(mut out, first, "runtime", "arm64");
+    first = jkv_str(mut out, first, "target", "ios");
+    first = jkv_str(mut out, first, "maxIos", "26.0");
+    first = jkv_bool(mut out, first, "machoMagic", prep.macho);
+    first = jkv_bool(mut out, first, "hasAssets", prep.has_assets);
+    first = jkv_num(mut out, first, "frameworkCount", prep.frameworks.len());
+    let _ = jkv_num(mut out, first, "extensionCount", prep.extensions.len());
+    out.push_byte(125u8);
+    out.to_str() ?? "{}"
+}
+
+fn prepared_json(prep: Prepared, compat: CompatInfo) -> str {
+    let hashes = hashes_json(prep);
+    let app = app_json(prep, hashes);
+    let compat_raw = compat_json(compat, prep);
+    let out = std.bytes.Bytes.new();
+    out.push_byte(123u8);
+    let first = true;
+    first = jkv_bool(mut out, first, "ok", true);
+    first = jkv_str(mut out, first, "path", prep.path);
+    first = jkv_str(mut out, first, "file", prep.file);
+    first = jkv_str(mut out, first, "name", prep.file);
+    first = jkv_str(mut out, first, "kind", prep.kind);
+    first = jkv_str(mut out, first, "format", prep.format);
+    first = jkv_str(mut out, first, "platform", "ios");
+    first = jkv_str(mut out, first, "engine", "IPA");
+    first = jkv_raw(mut out, first, "platforms", "[\"ios\"]");
+    first = jkv_raw(mut out, first, "targets", "[\"ios\",\"arm64\",\"wasm\"]");
+    first = jkv_str(mut out, first, "id", prep.id);
+    first = jkv_str(mut out, first, "title", prep.title);
+    first = jkv_str(mut out, first, "version", prep.version);
+    first = jkv_str(mut out, first, "build", prep.build);
+    first = jkv_str(mut out, first, "bundle", prep.bundle);
+    first = jkv_str(mut out, first, "bundleId", prep.bundle);
+    first = jkv_str(mut out, first, "bundleIdentifier", prep.bundle);
+    first = jkv_str(mut out, first, "minimum", prep.minimum);
+    first = jkv_str(mut out, first, "minimumOSVersion", prep.minimum);
+    first = jkv_str(mut out, first, "source", "");
+    first = jkv_str(mut out, first, "revision", prep.sha256);
+    first = jkv_str(mut out, first, "sha256", prep.sha256);
+    first = jkv_str(mut out, first, "digest", prep.sha256);
+    first = jkv_num(mut out, first, "size", prep.size);
+    first = jkv_num(mut out, first, "bytes", prep.size);
+    first = jkv_num(mut out, first, "entryCount", prep.entry_count);
+    first = jkv_num(mut out, first, "entries", prep.entry_count);
+    first = jkv_num(mut out, first, "uncompressedSize", prep.total_uncompressed);
+    first = jkv_num(mut out, first, "uncompressed", prep.total_uncompressed);
+    first = jkv_num(mut out, first, "compressedSize", prep.total_compressed);
+    first = jkv_num(mut out, first, "compressed", prep.total_compressed);
+    first = jkv_str(mut out, first, "crc32", prep.crc32);
+    first = jkv_raw(mut out, first, "hashes", hashes);
+    first = jkv_str(mut out, first, "directory", prep.directory);
+    first = jkv_str(mut out, first, "appPath", prep.directory);
+    first = jkv_str(mut out, first, "bundlePath", prep.directory);
+    first = jkv_str(mut out, first, "appName", prep.app_name);
+    first = jkv_str(mut out, first, "executable", prep.executable);
+    first = jkv_str(mut out, first, "executableName", prep.executable);
+    first = jkv_str(mut out, first, "executablePath", prep.executable_path);
+    first = jkv_num(mut out, first, "executableSize", prep.executable_size);
+    first = jkv_str(mut out, first, "executableSha256", prep.executable_sha256);
+    first = jkv_bool(mut out, first, "hasInfoPlist", true);
+    first = jkv_bool(mut out, first, "hasExecutable", true);
+    first = jkv_bool(mut out, first, "macho", prep.macho);
+    first = jkv_bool(mut out, first, "hasMachO", prep.macho);
+    first = jkv_bool(mut out, first, "hasMacho", prep.macho);
+    first = jkv_str(mut out, first, "magic", prep.magic);
+    first = jkv_str(mut out, first, "machOMagic", prep.magic);
+    first = jkv_str(mut out, first, "machoMagic", prep.magic);
+    first = jkv_str(mut out, first, "executableMagic", prep.magic);
+    first = jkv_str(mut out, first, "executableFormat", prep.executable_format);
+    first = jkv_bool(mut out, first, "universal", prep.universal);
+    first = jkv_bool(mut out, first, "headerValid", prep.header_valid);
+    first = jkv_bool(mut out, first, "fatParsed", prep.fat_parsed);
+    first = jkv_bool(mut out, first, "fatHasArm64", prep.fat_has_arm64);
+    first = jkv_bool(mut out, first, "hasChainedFixups", prep.has_chained_fixups);
+    first = jkv_str(mut out, first, "cpu", prep.display_cpu);
+    first = jkv_num(mut out, first, "cpuType", prep.cpu_type);
+    first = jkv_bool(mut out, first, "hasEntry", prep.has_entry);
+    if prep.has_entry {
+        first = jkv_str(mut out, first, "entry", prep.entry);
+        first = jkv_str(mut out, first, "entryPoint", prep.entry);
+    } else {
+        first = jkv_raw(mut out, first, "entry", "null");
+        first = jkv_raw(mut out, first, "entryPoint", "null");
+    };
+    first = jkv_num(mut out, first, "imports", prep.imports);
+    first = jkv_num(mut out, first, "importCount", prep.imports);
+    first = jkv_num(mut out, first, "libraries", prep.libraries);
+    first = jkv_num(mut out, first, "libraryCount", prep.libraries);
+    first = jkv_raw(mut out, first, "libraryNames", jstr_array(prep.library_names));
+    first = jkv_bool(mut out, first, "hasAssets", prep.has_assets);
+    first = jkv_bool(mut out, first, "assets", prep.has_assets);
+    first = jkv_bool(mut out, first, "hasAssetsCar", prep.has_assets);
+    first = jkv_bool(mut out, first, "assetsCar", prep.has_assets);
+    first = jkv_num(mut out, first, "assetsSize", prep.assets_size);
+    first = jkv_str(mut out, first, "assetsPath", prep.assets_path);
+    first = jkv_raw(mut out, first, "frameworks", jstr_array(prep.frameworks));
+    first = jkv_raw(mut out, first, "frameworkNames", jstr_array(prep.frameworks));
+    first = jkv_raw(mut out, first, "frameworkPaths", jstr_array(prep.framework_paths));
+    first = jkv_num(mut out, first, "frameworkCount", prep.frameworks.len());
+    first = jkv_bool(mut out, first, "hasFrameworks", !prep.frameworks.is_empty());
+    first = jkv_raw(mut out, first, "extensions", jstr_array(prep.extensions));
+    first = jkv_raw(mut out, first, "extensionNames", jstr_array(prep.extensions));
+    first = jkv_raw(mut out, first, "extensionPaths", jstr_array(prep.extension_paths));
+    first = jkv_num(mut out, first, "extensionCount", prep.extensions.len());
+    first = jkv_bool(mut out, first, "hasExtensions", !prep.extensions.is_empty());
+    first = jkv_str(mut out, first, "platformName", prep.platform_name);
+    first = jkv_str(mut out, first, "packageType", prep.package_type);
+    first = jkv_raw(mut out, first, "supportedPlatforms", jstr_array(prep.supported_platforms));
+    first = jkv_bool(mut out, first, "encrypted", prep.encrypted);
+    first = jkv_bool(mut out, first, "compatible", compat.compatible);
+    first = jkv_raw(mut out, first, "issues", jstr_array(compat.issues));
+    first = jkv_raw(mut out, first, "warnings", jstr_array(compat.warnings));
+    first = jkv_raw(mut out, first, "compat", compat_raw);
+    first = jkv_raw(mut out, first, "app", app);
+    let _ = first;
+    out.push_byte(125u8);
+    out.to_str() ?? "{}"
+}
+
+fn parse_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let json_out = false;
+    let check_compat = false;
+    let path = "";
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json_out = true;
+        } else if arg == "--check-compat" || arg == "--compat" || arg == "check-compat" {
+            check_compat = true;
+            json_out = true;
+        } else if arg == "--pretty" || arg == "--compact" {
+            json_out = true;
+        } else if arg == "-h" || arg == "--help" || arg == "help" {
+            let _ = write_stdout_text(usage());
+            return 0u8
+        } else if arg == "-V" || arg == "--version" || arg == "version" {
+            let _ = write_stdout_text("${version()}\n");
+            return 0u8
+        } else if arg == "inspect" || arg == "prepare" {
+            // Optional verb accepted for convenience.
+        } else if arg.starts_with("-") {
+            print_stderr_line("ipa-prep: unknown option: ${arg}");
+            return 2u8
+        } else if path.is_empty() {
+            path = arg.clone();
+        } else {
+            print_stderr_line("ipa-prep: unexpected argument: ${arg}");
+            return 2u8
+        };
+        i = i + 1u64;
+    };
+    if path.is_empty() {
+        print_stderr_line("ipa-prep: Supply an unencrypted iOS device build (.ipa, .app.zip or -iOS-unsigned.zip).");
+        return 2u8
+    };
+    let prepared = try {
+        prepare_path(path)?
+    } catch {
+        PrepError { message } => {
+            print_stderr_line("ipa-prep: ${message}");
+            return 1u8
+        },
+    };
+    let compat = evaluate_compat(prepared);
+    if json_out || check_compat {
+        let text = prepared_json(prepared, compat);
+        let _ = write_stdout_text("${text}\n");
+        if check_compat && !compat.compatible {
+            let detail = if compat.issues.len() > 0u64 { compat.issues[0] } else { "Incompatible iOS build." };
+            print_stderr_line("ipa-prep: incompatible: ${detail}");
+            return 1u8
+        };
+        return 0u8
+    };
+    let entry_text = if prepared.has_entry { prepared.entry } else { "0x0" };
+    let first_line = "Installed ${prepared.title} ${prepared.version} as ${prepared.id}\n";
+    let second_line = "${prepared.bundle} · entry ${entry_text} · ${prepared.imports} chained imports · iOS ${prepared.minimum}\n";
+    let _ = write_stdout_text(first_line);
+    let _ = write_stdout_text(second_line);
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    parse_cli(args)
+}

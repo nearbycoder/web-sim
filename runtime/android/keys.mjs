@@ -1,8 +1,27 @@
 // JCA key encodings belong to the guest. Web Crypto supplies the randomness
 // and all private-key operations. No host credentials, trusted issuers or
 // shared key cache are accessible from this task.
-import { md5, sha1 } from '@noble/hashes/legacy.js'
-import { sha256 } from '@noble/hashes/sha2.js'
+import { md5 } from '@noble/hashes/legacy.js'
+import makeCryptoCore from '../wasm/crypto-core.mjs'
+
+const cryptoCore = makeCryptoCore({})
+const CORE_DIGEST_LEN = { sha1: 20, sha256: 32 }
+
+function coreDigest(alg, bytes) {
+  const outLen = CORE_DIGEST_LEN[alg]
+  const ws = cryptoCore.bytes
+  const outOff = bytes.length
+  const total = outOff + outLen
+  if (!Number.isSafeInteger(total) || total > ws.length) throw new Error('Invalid Android digest request.')
+  ws.set(bytes, 0)
+  try {
+    const n = cryptoCore[alg](0, bytes.length, outOff)
+    if (n !== outLen) throw new Error('Invalid Android digest request.')
+    return ws.slice(outOff, outOff + n)
+  } finally {
+    ws.fill(0, 0, total)
+  }
+}
 
 const rsa = {name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'}
 export function androidKeys(oil, dispatch) {
@@ -90,7 +109,10 @@ export function androidKeys(oil, dispatch) {
       // Main-looper digests return a fresh byte[] before Java resumes.
       // SHA-256 on worker threads still uses asynchronous Web Crypto.
       if (id === 0) {
-        const hash = width === 16 ? md5 : width === 20 ? sha1 : width === 32 ? sha256 : undefined
+        const hash = width === 16 ? md5
+          : width === 20 ? bytes => coreDigest('sha1', bytes)
+          : width === 32 ? bytes => coreDigest('sha256', bytes)
+          : undefined
         if (!hash) throw new Error('Invalid Android digest size.')
         return oil.import_der(arrayType,hash(digestInput(at,length)))
       }

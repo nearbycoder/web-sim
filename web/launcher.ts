@@ -1,5 +1,6 @@
 import {oilRefs} from '../runtime/oil-refs.mjs'
 import makeLauncher from '../runtime/wasm/launcher.mjs'
+import makeWebLauncherCore from '../runtime/wasm/web-launcher-core.mjs'
 import { Bell, Boxes, Settings, Wifi, LockKeyhole, CloudDownload, createElement } from 'lucide'
 import type { App, Display } from './types'
 import type { Phone } from './system'
@@ -8,6 +9,7 @@ import type { Hardware } from './services'
 
 const glyphs = { settings:Settings, notifications:Bell, library:Boxes, wifi:Wifi, lock:LockKeyhole, install:CloudDownload }
 type Symbol = keyof typeof glyphs
+const launcherCore=makeWebLauncherCore({})
 const pictures = new Map<string,HTMLImageElement>()
 export function loadPicture(src:string,ready:()=>void) {
   let image = pictures.get(src)
@@ -30,6 +32,27 @@ function appArt(p:Paint,app:App,x:number,y:number,size:number,apple:boolean,read
   const image=loadPicture(app.icon || '/builds/'+app.id+'/icon.png',ready), r=size*(apple?.235:.5)
   if (image) p.image(image,x,y,size,size,r)
   else p.box(x,y,size,size,r,'#485b98')
+}
+
+// Pure home-screen grid, dock, badge, search and page-snap math lives in the
+// web-launcher-core Wasm engine; expose small adapters for browser callers.
+export const badgeVisible=(count:number)=>launcherCore.badge_visible(count)
+export const badgeText=(count:number)=>launcherCore.badge_text(count)
+export const gridColumns=(area:number,short:boolean,landscape:boolean)=>launcherCore.grid_columns(area,short,landscape)
+export const searchMatches=(title:string,query:string)=>launcherCore.search_matches(title,query)
+export const searchInput=(query:string,key:string,command='insert',limit=80)=>launcherCore.search_input(query,key,command,limit)
+export const pageSnapIndex=(offset:number,velocity:number,pageSize:number,count:number,projection=.16)=>
+  launcherCore.page_snap_index(offset,velocity,pageSize,count,projection)
+export function homeLayout(width:number,height:number,left:number,right:number,top:number,bottom:number,
+  apple:boolean,count:number,offset:number) {
+  const limit=launcherCore.home_layout(width,height,left,right,top,bottom,apple,count,offset)
+  const cells=launcherCore.cells
+  return {
+    limit,columns:Number(cells[0]),gridX:Number(cells[1]),span:Number(cells[2]),size:Number(cells[3]),
+    rowHeight:Number(cells[4]),first:Number(cells[5]),last:Number(cells[6]),dockCenterX:Number(cells[7]),
+    dockY:Number(cells[8]),dockWidth:Number(cells[9]),dockHeight:Number(cells[10]),dockRadius:Number(cells[11]),
+    rows:Number(cells[13]),scroll:Number(cells[14]),widgetKind:Number(cells[21]),
+  }
 }
 
 export type GlassStyle =
@@ -355,13 +378,13 @@ const launcherHost={
       c.stroke()
       if (p.restore) p.restore(); else c.restore()
     }
-    return !!model!.badges[app.id]
+    return launcherCore.badge_visible(model!.badges[app.id] ?? 0)
   },
   app_text(index:number,badge:boolean,x:number,y:number,size:number,w:number) {
     const {p,model}=current,c=p.ctx,app=model!.apps[index]
     if (p.save) p.save(); else c.save()
     if (!badge) { c.shadowColor='#0e1432b0';c.shadowBlur=4;c.shadowOffsetY=1 }
-    p.label(badge?String(model!.badges[app.id]):app.title,pt(x),pt(y),pt(size),badge?550:500,'white','center',pt(w))
+    p.label(badge?launcherCore.badge_text(model!.badges[app.id] ?? 0):app.title,pt(x),pt(y),pt(size),badge?550:500,'white','center',pt(w))
     if (p.restore) p.restore(); else c.restore()
   },
   app_hit(index:number,x:number,y:number,w:number,h:number) {

@@ -6,8 +6,11 @@ import {
   Star, Trash2, Triangle, Trophy, UserPlus, Users, Volume2, X, Zap,
 } from 'lucide'
 import createLayout from '../runtime/wasm/swiftsource.mjs'
+import makeSwiftSourceCore from '../runtime/wasm/web-swiftsource-core.mjs'
 import { fixed, points } from './ios-oil'
 import type { Control, Display, Inspection } from './types'
+
+const sourceCore = makeSwiftSourceCore({})
 
 const vectors = {
   ArrowLeftRight, ArrowRight, AudioLines, BadgeCheck, Book, BookOpen, BookText, Calculator, ChartColumn,
@@ -18,7 +21,6 @@ const vectors = {
 }
 type Vector = keyof typeof vectors
 const paths = new Map<Vector,Path2D[]>()
-const decoder = new TextDecoder()
 function vector(name:Vector) {
   let parts = paths.get(name)
   if (parts) return parts
@@ -50,7 +52,7 @@ export type SwiftExports = {
 export function swiftCanvas(surface:HTMLCanvasElement, pictures:Map<string,ImageBitmap>, guest:()=>SwiftExports) {
   const c=surface.getContext('2d')!
   const strings=[''],spans:RegExpMatchArray[][]=[[]],labels=new Map<string,number>()
-  let text=new Set<string>(),controls:Control[]=[],scale=1,input=''
+  let text=new Set<string>(),controls:Control[]=[],scale=1,input='',nextLabel=0
   const string=(value:string)=>{ spans.push(Array.from(value.matchAll(/\n|[^\s]+/gu))); return strings.push(value)-1 }
   function range(id:number,start:number,end:number) {
     if (end<=start) return ''
@@ -65,9 +67,14 @@ export function swiftCanvas(surface:HTMLCanvasElement, pictures:Map<string,Image
     aspect(id:number) { const img=pictures.get(strings[id]); return img ? fixed(img.width/img.height) : 1000 },
     single_char:(id:number)=>strings[id].length===1 ? strings[id].charCodeAt(0) : 0,
     token_count(id:number) {
-      const value=strings[id],packed=oil.pack_tokens(labels.get(value)??0,value.length,spans[id].length,value.includes('\n'))
-      const assigned=oil.new_label()
-      if (assigned) { if (labels.size>=2048) labels.clear(); labels.set(value,assigned) }
+      const value=strings[id],existing=labels.get(value)??0
+      const packed=Number(sourceCore.pack_tokens(existing,nextLabel,value.length,spans[id].length,value.includes('\n')))
+      const assigned=Number(sourceCore.token_label(packed))
+      if (assigned && !existing) {
+        if (labels.size>=2048) labels.clear()
+        labels.set(value,assigned)
+        if (assigned>nextLabel) nextLabel=assigned
+      }
       return packed
     },
     newline:(id:number,index:number)=>spans[id][index][0]==='\n',
@@ -86,7 +93,7 @@ export function swiftCanvas(surface:HTMLCanvasElement, pictures:Map<string,Image
     },
     alpha(opacity:number,gray:number) {
       c.globalAlpha*=points(opacity)
-      if (gray) c.filter=read(oil.grayscale_css(gray))
+      if (gray) c.filter=String(sourceCore.grayscale_css(gray))
     },
     shadow(ink:number,blur:number,x:number,y:number) {
       c.shadowBlur=scale*points(blur); c.shadowOffsetX=scale*points(x); c.shadowOffsetY=scale*points(y); c.shadowColor=color(ink)
@@ -111,7 +118,7 @@ export function swiftCanvas(surface:HTMLCanvasElement, pictures:Map<string,Image
     icon(id:number,x:number,y:number,size:number,ink:number,weight:number) {
       const key=strings[id],parts=vector(oil.symbol_name(key)),filled=oil.filled_symbol(key)
       c.save(); c.translate(points(x),points(y)); c.scale(points(size)/24,points(size)/24)
-      c.strokeStyle=c.fillStyle=color(ink); c.lineCap=c.lineJoin='round'; c.lineWidth=points(oil.icon_stroke(weight))
+      c.strokeStyle=c.fillStyle=color(ink); c.lineCap=c.lineJoin='round'; c.lineWidth=points(Number(sourceCore.icon_stroke(weight)))
       for (const path of parts) { if (filled) c.fill(path); c.stroke(path) }
       c.restore()
     },
@@ -125,7 +132,7 @@ export function swiftCanvas(surface:HTMLCanvasElement, pictures:Map<string,Image
     },
     text_run(id:number,start:number,end:number,x:number,y:number,w:number,size:number,weight:number,design:number,
              tracking:number,ink:number,split:number,accent:number) {
-      const s=range(id,start,end),at=oil.text_split(w,split,spans[id][start]?.index??0,s.length,accent)
+      const s=range(id,start,end),at=Number(sourceCore.text_split(w,split,spans[id][start]?.index??0,s.length,accent))
       if (at<-1) return
       typeface(size,weight,design,tracking); c.textAlign='left'; c.fillStyle=color(at<0 ? accent : ink)
       if (at>0) {
@@ -135,15 +142,14 @@ export function swiftCanvas(surface:HTMLCanvasElement, pictures:Map<string,Image
       } else c.fillText(s,points(x),points(y),points(w))
     },
   })
-  const textAt=oil.text_offset()
-  const read=(n:number)=>decoder.decode(oil.bytes.subarray(textAt,textAt+n))
-  const color=(n:number)=>read(oil.color_css(n>>>0))
-  const font=(s:number,w:number,d:number)=>read(oil.font_css(s,w,d))
+  const color=(n:number)=>String(sourceCore.color_css(n>>>0))
+  const font=(s:number,w:number,d:number)=>String(sourceCore.font_css(s,w,d))
   const typeface=(size:number,weight:number,design:number,tracking:number)=>{
-    c.font=font(size,weight,design); c.letterSpacing=read(oil.tracking_css(tracking))
+    c.font=font(size,weight,design); c.letterSpacing=String(sourceCore.tracking_css(tracking))
   }
   // Swift Canvas and custom Shape implementations provide individual paths.
   function graphics(op:number,a:number,b:number,d:number,e:number,f:number,g:number) {
+    if (!sourceCore.canvas_command_valid(op)) return
     switch(op) {
       case 0:c.beginPath();break
       case 1:c.roundRect(a,b,d,e,f);break

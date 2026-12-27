@@ -1,18 +1,23 @@
 import { randomBytes } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import makeStudioAgentClient from '../../runtime/wasm/studio-agent-client.mjs'
+
+const core = makeStudioAgentClient({})
 
 // MCP clients often run with an unrelated working directory.
 export function address({ port = 4180, stateDir } = {}) {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid Studio port.')
+  if (typeof port !== 'number') throw new Error(core.connection_error('port'))
+  const error = core.port_error(port)
+  if (error) throw new Error(error)
   const dir = resolve(stateDir ?? join(import.meta.dirname, '../../.work/studio/agent-' + port))
-  return { port, dir, file: join(dir, 'connection.json'), host: '127.0.0.1:' + port }
+  return { port, dir, file: join(dir, 'connection.json'), host: core.connection_host(port) }
 }
 
 function checkPrivate(stat, isDir) {
   if (!(isDir ? stat.isDirectory() : stat.isFile() && stat.nlink === 1 && stat.size <= 1024) ||
       (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) {
-    throw new Error('Studio agent requires a private state directory and credential file.')
+    throw new Error(core.connection_error('private'))
   }
 }
 
@@ -21,13 +26,10 @@ export function readConnection({ port, dir, file }) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     checkPrivate(fstatSync(fd), false)
-    let data
-    try { data = JSON.parse(readFileSync(fd, 'utf8')) } catch { /* Never print credential contents. */ }
-    if (data?.port !== port || !Number.isSafeInteger(data.pid) || data.pid < 1 ||
-        typeof data.token !== 'string' || !/^[0-9a-f]{64}$/.test(data.token)) {
-      throw new Error('Invalid Studio agent credentials or port mismatch.')
-    }
-    return data
+    const raw = readFileSync(fd, 'utf8')
+    const error = core.credentials_error(raw, port)
+    if (error) throw new Error(error)
+    return JSON.parse(raw)
   } finally { closeSync(fd) }
 }
 
@@ -50,7 +52,7 @@ export function publishConnection(location) {
       write()
       return { token, remove }
     }
-    throw new Error('A Studio agent already owns this state directory.')
+    throw new Error(core.connection_error('already_owned'))
   }
   function remove() {
     try {

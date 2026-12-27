@@ -1,17 +1,81 @@
 import makeUI from '../runtime/wasm/iosui.mjs'
+import makeHandlesCore from '../runtime/wasm/web-ios-handles-core.mjs'
 import {fixed,points} from './ios-oil'
 import type {Hit,Rect} from './paint'
 import type {Element,Scene} from './ios-scene'
 import type {PinchEvent,Point,Touch} from './types'
+
+const handlesCore=makeHandlesCore({})
 
 export const DECELERATION_RATE_NORMAL=0.998
 export const FLING_MIN_VELOCITY=60
 export const FLING_STOP_VELOCITY=8
 export const MAX_FLING_VELOCITY=6000
 export const VELOCITY_WINDOW_MS=80
-export const EDGE_BACK_WIDTH=28
-export const EDGE_BACK_COMMIT_PROGRESS=0.35
-export const EDGE_BACK_COMMIT_VELOCITY=450
+export const EDGE_BACK_WIDTH=handlesCore.edge_swipe_width()
+export const EDGE_BACK_COMMIT_PROGRESS=handlesCore.edge_swipe_commit_progress()
+export const EDGE_BACK_COMMIT_VELOCITY=handlesCore.edge_swipe_commit_velocity()
+
+// Pure recognizer thresholds and state transitions live in Blood Wasm.
+export const TAP_MAX_DISTANCE=handlesCore.tap_max_distance()
+export const TAP_MAX_DURATION_MS=handlesCore.tap_max_duration_ms()
+export const DOUBLE_TAP_MAX_DISTANCE=handlesCore.double_tap_max_distance()
+export const DOUBLE_TAP_INTERVAL_MS=handlesCore.double_tap_interval_ms()
+export const LONG_PRESS_DURATION_MS=handlesCore.long_press_duration_ms()
+export const LONG_PRESS_MAX_DISTANCE=handlesCore.long_press_max_distance()
+export const PAN_MIN_DISTANCE=handlesCore.pan_min_distance()
+export const PINCH_MIN_SCALE_DELTA=handlesCore.pinch_min_scale_delta()
+export const ROTATION_MIN_DELTA=handlesCore.rotation_min_delta()
+export const GESTURE_STATE_POSSIBLE=handlesCore.gesture_possible()
+export const GESTURE_STATE_BEGAN=handlesCore.gesture_began()
+export const GESTURE_STATE_CHANGED=handlesCore.gesture_changed()
+export const GESTURE_STATE_ENDED=handlesCore.gesture_ended()
+export const GESTURE_STATE_CANCELLED=handlesCore.gesture_cancelled()
+export const GESTURE_STATE_FAILED=handlesCore.gesture_failed()
+export const GESTURE_STATE_RECOGNIZED=handlesCore.gesture_recognized()
+export const tapShouldRecognize=(dx:number,dy:number,durationMs:number):boolean=>
+  handlesCore.tap_should_recognize(dx,dy,durationMs)
+export const tapTransition=(state:number,phase:number,dx:number,dy:number,durationMs:number):number=>
+  handlesCore.tap_transition(state,phase,dx,dy,durationMs)
+export const doubleTapShouldRecognize=(dx:number,dy:number,intervalMs:number):boolean=>
+  handlesCore.double_tap_should_recognize(dx,dy,intervalMs)
+export const doubleTapTransition=(state:number,phase:number,dx:number,dy:number,intervalMs:number):number=>
+  handlesCore.double_tap_transition(state,phase,dx,dy,intervalMs)
+export const longPressShouldRecognize=(dx:number,dy:number,elapsedMs:number,minDurationMs=LONG_PRESS_DURATION_MS,maxDistance=LONG_PRESS_MAX_DISTANCE):boolean=>
+  handlesCore.long_press_should_recognize(dx,dy,elapsedMs,minDurationMs,maxDistance)
+export const longPressTransition=(state:number,phase:number,dx:number,dy:number,elapsedMs:number,minDurationMs=LONG_PRESS_DURATION_MS,maxDistance=LONG_PRESS_MAX_DISTANCE):number=>
+  handlesCore.long_press_transition(state,phase,dx,dy,elapsedMs,minDurationMs,maxDistance)
+export const panShouldBegin=(dx:number,dy:number,threshold=PAN_MIN_DISTANCE):boolean=>
+  handlesCore.pan_should_begin(dx,dy,threshold)
+export const panTransition=(state:number,phase:number,dx:number,dy:number,threshold=PAN_MIN_DISTANCE):number=>
+  handlesCore.pan_transition(state,phase,dx,dy,threshold)
+export const pinchScale=(startDistance:number,currentDistance:number):number=>
+  handlesCore.pinch_scale(startDistance,currentDistance)
+export const pinchShouldBegin=(scale:number,threshold=PINCH_MIN_SCALE_DELTA):boolean=>
+  handlesCore.pinch_should_begin(scale,threshold)
+export const pinchTransition=(state:number,phase:number,scale:number,threshold=PINCH_MIN_SCALE_DELTA):number=>
+  handlesCore.pinch_transition(state,phase,scale,threshold)
+export const rotationFromPoints=(startDx:number,startDy:number,currentDx:number,currentDy:number):number=>
+  handlesCore.rotation_from_points(startDx,startDy,currentDx,currentDy)
+export const rotationShouldBegin=(rotation:number,threshold=ROTATION_MIN_DELTA):boolean=>
+  handlesCore.rotation_should_begin(rotation,threshold)
+export const rotationTransition=(state:number,phase:number,rotation:number,threshold=ROTATION_MIN_DELTA):number=>
+  handlesCore.rotation_transition(state,phase,rotation,threshold)
+export const edgeSwipeArmed=(startX:number,width:number,rtl:boolean,canBack:boolean,overAccessory:boolean):boolean=>
+  handlesCore.edge_swipe_armed(startX,width,rtl,canBack,overAccessory)
+export const edgeSwipeBegin=(dx:number,dy:number):boolean=>handlesCore.edge_swipe_begin(dx,dy)
+export const edgeSwipeCancel=(dx:number,dy:number):boolean=>handlesCore.edge_swipe_cancel(dx,dy)
+export const edgeSwipeProgress=(dxInward:number,width:number):number=>handlesCore.edge_swipe_progress(dxInward,width)
+export const edgeSwipeProgressRTL=(rawDx:number,width:number,rtl:boolean):number=>
+  handlesCore.edge_swipe_progress_rtl(rawDx,width,rtl)
+export const edgeSwipeShouldCommit=(progress:number,velocityInward:number):boolean=>
+  handlesCore.edge_swipe_should_commit(progress,velocityInward)
+export const edgeSwipeTransition=(state:number,phase:number,armed:boolean,dx:number,dy:number):number=>
+  handlesCore.edge_swipe_transition(state,phase,armed,dx,dy)
+export const sheetGestureVertical=(dx:number,dy:number,vx:number,vy:number):boolean=>
+  handlesCore.sheet_gesture_vertical(dx,dy,vx,vy)
+export const gestureTransition=(kind:number,state:number,phase:number,dx:number,dy:number,elapsedMs:number,param=0):number=>
+  handlesCore.gesture_transition(kind,state,phase,dx,dy,elapsedMs,param)
 
 export type SheetReleaseAction='expand'|'collapse'|'dismiss'|'snap'
 
@@ -106,6 +170,7 @@ export class IOSGestures {
   private sheetAdjustable=false; private sheetExpanded=false
   private sceneCanGoBack=false; private sceneBlocked=false
   private activeSlider?:{id:number,left:number,width:number,reversed:boolean,lastRatio:number}
+  private pinchState=0; private rotationState=0
   edgeBackActive=false
   edgeBackProgress=0
   // The painter reports the resolved SwiftUI layout direction every frame.
@@ -154,6 +219,7 @@ export class IOSGestures {
     this.pressed=this.menu=this.anchor=this.activeSlider=undefined
     this.edgeArmed=this.edgeBackActive=false;this.edgeBackProgress=0
     this.sheetAdjustable=this.sheetExpanded=false
+    this.pinchState=this.rotationState=0
   }
   dismiss() {
     const route=this.ui.dismiss_contact(!!this.menu,this.menu?.worker)
@@ -166,6 +232,9 @@ export class IOSGestures {
       this.host.onTouchDown?.()
       this.cancel()
     }
+    const phase=event.phase==='start'?0:event.phase==='move'?1:event.phase==='end'?2:3
+    this.pinchState=handlesCore.pinch_transition(this.pinchState,phase,event.scale,PINCH_MIN_SCALE_DELTA)
+    this.rotationState=handlesCore.rotation_transition(this.rotationState,phase,event.rotation,ROTATION_MIN_DELTA)
     this.host.onPinch?.(event)
   }
   wheel(dy:number,dx=0,x?:number,y?:number) {
@@ -179,7 +248,7 @@ export class IOSGestures {
   private sliderRatio(x:number,left:number,width:number,reversed:boolean) {
     const inset=Math.min(14,width*0.15)
     const span=Math.max(1,width-inset*2)
-    const ratio=Math.max(0,Math.min(1,(x-(left+inset))/span))
+    const ratio=handlesCore.clamp_unit((x-(left+inset))/span)
     return reversed?1-ratio:ratio
   }
   private down(start:Point) {
@@ -202,7 +271,7 @@ export class IOSGestures {
       this.host.repaint()
       return
     }
-    this.edgeArmed=(this.rtl?this.width-start.x:start.x)<=EDGE_BACK_WIDTH&&this.allowEdgeBack()&&!ui.over_accessory(x,y)
+    this.edgeArmed=handlesCore.edge_swipe_armed(start.x,this.width,this.rtl,this.allowEdgeBack(),!!ui.over_accessory(x,y))
     this.sheetAdjustable=row?.kind==='grabber'&&row?.style==='adjustable'&&!!this.host.resizeSheet
     this.sheetExpanded=!!row?.selected
     let over=false
@@ -242,11 +311,11 @@ export class IOSGestures {
     }
     if(this.edgeBackActive) {
       const inward=this.rtl?-1:1
-      this.edgeBackProgress=Math.max(0,Math.min(1,(p.x-this.edgeStartX)*inward/this.width))
+      this.edgeBackProgress=handlesCore.edge_swipe_progress_rtl(p.x-this.edgeStartX,this.width,this.rtl)
       if(up) {
         const vx=this.tracker.velocity().vx*inward
         const progress=this.edgeBackProgress
-        const commit=progress>EDGE_BACK_COMMIT_PROGRESS||vx>EDGE_BACK_COMMIT_VELOCITY
+        const commit=handlesCore.edge_swipe_should_commit(progress,vx)
         this.edgeBackActive=false;this.edgeArmed=false;this.edgeBackProgress=0
         if(this.host.onEdgeBackEnd)this.host.onEdgeBackEnd(commit,progress,vx)
         else if(commit)this.host.back()
@@ -258,14 +327,14 @@ export class IOSGestures {
       const dx=(p.x-this.edgeStartX)*(this.rtl?-1:1),dy=p.y-this.edgeStartY
       if(up) {
         this.edgeArmed=false
-      } else if(dx>8&&dx>Math.abs(dy)*1.2) {
+      } else if(handlesCore.edge_swipe_begin(dx,dy)) {
         this.edgeArmed=false;this.edgeBackActive=true
         clearTimeout(this.timer);this.pressed=undefined;ui.cancel_finger()
         this.host.onEdgeBackStart?.()
-        this.edgeBackProgress=Math.max(0,Math.min(1,dx/this.width))
+        this.edgeBackProgress=handlesCore.edge_swipe_progress(dx,this.width)
         this.host.repaint()
         return
-      } else if(Math.abs(dy)>9||dx<-6) {
+      } else if(handlesCore.edge_swipe_cancel(dx,dy)) {
         this.edgeArmed=false
       }
     }
@@ -288,7 +357,7 @@ export class IOSGestures {
         const offset=this.sheetOffset
         const {vx,vy}=this.tracker.velocity()
         const dx=p.x-this.touchStartX,dy=p.y-this.touchStartY
-        const vertical=Math.abs(dy)>Math.abs(dx)||(Math.abs(vy)>420&&Math.abs(vy)>Math.abs(vx))
+        const vertical=handlesCore.sheet_gesture_vertical(dx,dy,vx,vy)
         const sheetAction:SheetReleaseAction=vertical?resolveSheetDetent(offset,vy,this.sheetAdjustable,this.sheetExpanded):'snap'
         if(sheetAction==='expand')this.host.resizeSheet?.(true)
         else if(sheetAction==='collapse')this.host.resizeSheet?.(false)

@@ -1,0 +1,235 @@
+namespace ios_oil_bridge;
+
+// Native Blood tests for the pure Oil bridge: packing, tagged values,
+// reference-slot free lists, scalar registers and the interned string pool.
+
+fn t_out(out: [u8], n: u32) -> str {
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "word, handle and tagged value packing round-trip" {
+    let low = 0x89abcdefu64;
+    let high = 0x01234567u64;
+    let word = full_word(low, high);
+    assert word == 0x0123456789abcdefu64;
+    assert low_word(word) == low;
+    assert high_word(word) == high;
+    assert full_word(18446744073709551615u64, 18446744073709551615u64) == 18446744073709551615u64;
+
+    assert double_bits(1.5) == 0x3ff8000000000000u64;
+    assert bits_double(0x3ff8000000000000u64) == 1.5;
+    assert double_bits(std.f64.from_bits(0x8000000000000000u64)) == 0x8000000000000000u64;
+    assert double_bits(std.f64.from_bits(0x7ff0000000000000u64)) == 0x7ff0000000000000u64;
+    assert double_bits(std.f64.from_bits(0x7ff8000000000000u64)) == 0x7ff8000000000000u64;
+    let negative = bits_double(double_bits(-123.75));
+    assert negative == -123.75;
+
+    let handle = pack_handle(17u64, 9u64);
+    assert handle_index(handle) == 17u64;
+    assert handle_generation(handle) == 9u64;
+    assert pack_handle(0u64, 0u64) == 0u64;
+
+    assert ref_handle(0u64, 0u64, 0u64, 1u64) == 1u64;
+    assert ref_handle(1u64, 0u64, 1u64, 2u64) == 2u64;
+    assert ref_handle(0u64, 0u64, 1u64, 3u64) == 0u64;
+    assert ref_handle(1u64, 1u64, 1u64, 4u64) == 0u64;
+    assert ref_handle(1u64, 0u64, 1u64, 0u64) == 0u64;
+
+    let encoded = tagged_encode(6u64, 0x123456789abcdef0u64);
+    assert tagged_tag(encoded) == 6u64;
+    assert tagged_payload(encoded) == 0x023456789abcdef0u64;
+    assert tagged_matches(encoded, 6u64);
+    assert !tagged_matches(encoded, 5u64);
+    assert tagged_encode(31u64, 18446744073709551615u64) == 0xffffffffffffffffu64;
+    assert tagged_immediate(9007199254740991u64) == 9007199254740991u64;
+
+    assert tagged_bool(0u64) == tagged_encode(2u64, 0u64);
+    assert tagged_bool(1u64) == tagged_encode(2u64, 1u64);
+    assert tagged_decode_bool(tagged_bool(42u64));
+    assert !tagged_decode_bool(tagged_bool(0u64));
+    assert !tagged_decode_bool(tagged_null());
+    assert tagged_is_null(tagged_null());
+    assert !tagged_is_null(tagged_undefined());
+    assert tagged_is_undefined(tagged_undefined());
+    assert tagged_null() != tagged_undefined();
+
+    assert tagged_decode_integer(tagged_integer(0i64)) == 0i64;
+    assert tagged_decode_integer(tagged_integer(-1i64)) == -1i64;
+    assert tagged_decode_integer(tagged_integer(9007199254740991i64)) == 9007199254740991i64;
+    assert tagged_decode_integer(tagged_integer(-576460752303423488i64)) == -576460752303423488i64;
+    assert tagged_decode_integer(tagged_integer(576460752303423487i64)) == 576460752303423487i64;
+    assert tagged_decode_integer(tagged_null()) == 0i64;
+
+    let tagged = tagged_handle(0x123456789abcdefu64);
+    assert tagged_decode_handle(tagged) == 0x123456789abcdefu64;
+    assert tagged_decode_handle(tagged_null()) == 0u64;
+    let pointer = tagged_pointer(0xffff123456789abcu64);
+    assert tagged_pointer_address(pointer) == 0x0000123456789abcu64;
+    assert tagged_pointer_address(tagged_null()) == 0u64;
+}
+
+test "reference slots reuse free entries with generations" {
+    let buf = std.bytes.Bytes.zeroed(workspace_size());
+    let ws = buf.slice_mut(0u64, workspace_size());
+    assert workspace_size() == 262144u64;
+    assert slot_capacity() == 1024u64;
+    assert pool_capacity_limit() == 196608u64;
+    slots_reset(mut ws);
+    assert slot_top(ws) == 0u64;
+    assert slot_free_count(ws) == 0u64;
+
+    let first = slot_acquire(mut ws, 111u64);
+    assert handle_index(first) == 1u64;
+    assert handle_generation(first) == 1u64;
+    assert slot_top(ws) == 1u64;
+    assert slot_live(ws, first);
+    assert slot_get(ws, first) == 111u64;
+    assert slot_set(mut ws, first, 222u64);
+    assert slot_get(ws, first) == 222u64;
+
+    let second = slot_acquire(mut ws, 333u64);
+    assert handle_index(second) == 2u64;
+    assert slot_top(ws) == 2u64;
+    assert slot_release(mut ws, first);
+    assert slot_free_count(ws) == 1u64;
+    assert !slot_live(ws, first);
+    assert slot_get(ws, first) == 0u64;
+    assert !slot_release(mut ws, first);
+    assert !slot_set(mut ws, first, 9u64);
+
+    let reused = slot_acquire(mut ws, 444u64);
+    assert handle_index(reused) == 1u64;
+    assert handle_generation(reused) == 2u64;
+    assert reused != first;
+    assert slot_live(ws, reused);
+    assert slot_get(ws, reused) == 444u64;
+    assert !slot_live(ws, first);
+    assert !slot_release(mut ws, first);
+    assert slot_capacity() == 1024u64;
+
+    assert slot_release(mut ws, reused);
+    assert slot_release(mut ws, second);
+    assert slot_free_count(ws) == 2u64;
+    let last = slot_acquire(mut ws, 555u64);
+    assert handle_index(last) == 2u64;
+    assert handle_generation(last) == 2u64;
+    let next = slot_acquire(mut ws, 666u64);
+    assert handle_index(next) == 1u64;
+    assert handle_generation(next) == 3u64;
+    assert slot_free_count(ws) == 0u64;
+    assert slot_top(ws) == 2u64;
+
+    slots_reset(mut ws);
+    assert slot_top(ws) == 0u64;
+    assert slot_free_count(ws) == 0u64;
+    assert !slot_live(ws, reused);
+    let fresh = slot_acquire(mut ws, 777u64);
+    assert handle_index(fresh) == 1u64;
+    assert handle_generation(fresh) == 1u64;
+
+    // Fill the slot table, reject overflow and recycle one entry.
+    slots_reset(mut ws);
+    let i = 0u64;
+    while i < 1024u64 {
+        let h = slot_acquire(mut ws, i);
+        assert handle_index(h) == i + 1u64;
+        i = i + 1u64;
+    };
+    assert slot_top(ws) == 1024u64;
+    assert slot_acquire(mut ws, 1u64) == 0u64;
+    assert slot_acquire(mut ws, 2u64) == 0u64;
+    let top_handle = pack_handle(1024u64, 1u64);
+    assert slot_release(mut ws, top_handle);
+    let recycled = slot_acquire(mut ws, 888u64);
+    assert handle_index(recycled) == 1024u64;
+    assert handle_generation(recycled) == 2u64;
+    assert slot_get(ws, recycled) == 888u64;
+}
+
+test "scalar registers store counts and wrapping additions" {
+    let buf = std.bytes.Bytes.zeroed(workspace_size());
+    let ws = buf.slice_mut(0u64, workspace_size());
+    scalar_reset(mut ws);
+    assert scalar_count(ws) == 0u64;
+    assert scalar_get(ws, 0u64) == 0u64;
+    assert scalar_set(mut ws, 0u64, 10u64);
+    assert scalar_set(mut ws, 63u64, 5u64);
+    assert !scalar_set(mut ws, 64u64, 1u64);
+    assert scalar_get(ws, 0u64) == 10u64;
+    assert scalar_get(ws, 63u64) == 5u64;
+    assert scalar_get(ws, 64u64) == 0u64;
+    assert scalar_count(ws) == 2u64;
+    assert scalar_add(mut ws, 0u64, 7u64) == 17u64;
+    assert scalar_get(ws, 0u64) == 17u64;
+    assert scalar_set(mut ws, 1u64, 18446744073709551615u64);
+    assert scalar_add(mut ws, 1u64, 1u64) == 0u64;
+    assert scalar_get(ws, 1u64) == 0u64;
+    assert scalar_add(mut ws, 64u64, 1u64) == 0u64;
+    assert scalar_count(ws) == 2u64;
+    scalar_set(mut ws, 63u64, 0u64);
+    assert scalar_count(ws) == 1u64;
+    scalar_reset(mut ws);
+    assert scalar_count(ws) == 0u64;
+    assert scalar_get(ws, 0u64) == 0u64;
+}
+
+test "string pool interns deduplicates and returns bytes" {
+    let buf = std.bytes.Bytes.zeroed(workspace_size());
+    let ws = buf.slice_mut(0u64, workspace_size());
+    let out = [0u8; 32];
+    string_pool_reset(mut ws);
+    assert string_pool_count(ws) == 0u64;
+    assert string_pool_bytes(ws) == 0u64;
+    assert string_pool_find(ws, b"alpha") == 0u64;
+    assert string_pool_get(ws, 1u64, mut out) == 0u32;
+    assert string_pool_length(ws, 1u64) == 0u64;
+    assert !string_pool_equal(ws, 1u64, b"alpha");
+
+    let alpha = string_pool_intern(mut ws, b"alpha");
+    assert alpha == 1u64;
+    assert string_pool_count(ws) == 1u64;
+    assert string_pool_bytes(ws) == 5u64;
+    assert string_pool_find(ws, b"alpha") == 1u64;
+    assert string_pool_length(ws, alpha) == 5u64;
+    assert string_pool_equal(ws, alpha, b"alpha");
+    assert !string_pool_equal(ws, alpha, b"alph");
+    let n = string_pool_get(ws, alpha, mut out);
+    assert t_out(out, n) == "alpha";
+
+    let beta = string_pool_intern(mut ws, b"beta");
+    assert beta == 2u64;
+    assert string_pool_count(ws) == 2u64;
+    assert string_pool_bytes(ws) == 9u64;
+    assert string_pool_intern(mut ws, b"alpha") == 1u64;
+    assert string_pool_intern(mut ws, b"beta") == 2u64;
+    assert string_pool_count(ws) == 2u64;
+    assert string_pool_bytes(ws) == 9u64;
+    let nb = string_pool_get(ws, beta, mut out);
+    assert t_out(out, nb) == "beta";
+
+    let empty = string_pool_intern(mut ws, b"");
+    assert empty == 3u64;
+    assert string_pool_length(ws, empty) == 0u64;
+    assert string_pool_get(ws, empty, mut out) == 0u32;
+    assert string_pool_intern(mut ws, b"") == 3u64;
+    assert string_pool_bytes(ws) == 9u64;
+
+    let unicode = string_pool_intern(mut ws, b"ma\xc3\xb1ana \xf0\x9f\xa5\x95");
+    assert unicode == 4u64;
+    assert string_pool_length(ws, unicode) == 12u64;
+    let short = [0u8; 4];
+    assert string_pool_get(ws, unicode, mut short) == 4u32;
+    assert short[0] == 109u8;
+    assert short[1] == 97u8;
+    assert short[2] == 195u8;
+    assert short[3] == 177u8;
+    assert string_pool_get(ws, 99u64, mut out) == 0u32;
+    assert string_pool_length(ws, 0u64) == 0u64;
+    assert string_pool_find(ws, b"gamma") == 0u64;
+
+    string_pool_reset(mut ws);
+    assert string_pool_count(ws) == 0u64;
+    assert string_pool_bytes(ws) == 0u64;
+    assert string_pool_find(ws, b"alpha") == 0u64;
+    assert string_pool_intern(mut ws, b"alpha") == 1u64;
+}

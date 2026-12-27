@@ -1,7 +1,8 @@
 // Native Blood app library installer and content digest CLI.
 // Pure Blood port of runtime/install.mjs, runtime/library.mjs and
 // runtime/digest.mjs: installs .ipa/.apk/.zip archives into the library store,
-// writes per-app manifest and catalog metadata JSON, and computes SHA-256.
+// writes per-app manifest and catalog metadata JSON, computes SHA-256, and
+// verifies, plans, reports and cleans installed artifacts.
 namespace installer;
 
 @derive(std.Json)
@@ -25,21 +26,40 @@ struct Manifest {
     installed: bool,
 }
 
+struct InstallPlan {
+    valid: bool,
+    error: str,
+    kind: str,
+    platform: str,
+    engine: str,
+    format: str,
+    filename: str,
+    title: str,
+    id: str,
+    root: str,
+    dir: str,
+    program: str,
+}
+
 fn print_line(text: str) needs { std.sys.Host } {
     let line = std.bytes.Bytes.new();
     line.push_str(text);
     line.push_byte(10u8);
-    try { std.sys.Stdio.write_out(line.view_of())? } catch { std.sys.IoError { .. } => () };
+    let _ = std.sys.Stdio.write_out(line.view_of()) ?? ();
 }
 
 fn usage() needs { std.sys.Host } {
-    print_line("usage: installer [--root DIR] <command> [args]");
+    print_line("usage: installer [--root DIR] [--json] <command> [args]");
     print_line("commands:");
-    print_line("  install <path>   copy an .ipa/.apk/.zip archive into the library");
-    print_line("  list             list installed packages");
-    print_line("  info <id>        show package metadata");
-    print_line("  remove <id>      remove an installed package");
-    print_line("  digest <file>    print the SHA-256 hex digest of a file");
+    print_line("  install <path>          copy an .ipa/.apk/.zip archive into the library");
+    print_line("  plan <path>             plan an install without writing files");
+    print_line("  list                    list installed packages");
+    print_line("  status [id]             summarize the library or inspect one package");
+    print_line("  info <id>               show package metadata");
+    print_line("  verify <dir|manifest>   verify installed artifact SHA-256 integrity");
+    print_line("  clean [--dry-run]       report and remove stale cache/temp artifacts");
+    print_line("  remove <id>             remove an installed package");
+    print_line("  digest <file>           print the SHA-256 hex digest of a file");
 }
 
 fn lower(c: u8) -> u8 {
@@ -96,13 +116,31 @@ fn extension_for(kind: str) -> str {
     if kind == "APP" { "zip" } else { lower_str(kind) }
 }
 
+fn is_separator(c: u8) -> bool {
+    c == 47u8 || c == 92u8
+}
+
 fn basename(path: str) -> str {
     let cut = 0u64;
     for i in 0..path.len() {
-        let c = path.byte(i);
-        if c == 47u8 || c == 92u8 { cut = i + 1u64 };
+        if is_separator(path.byte(i)) { cut = i + 1u64 };
     };
     if cut >= path.len() { path.clone() } else { path[cut..path.len()].clone() }
+}
+
+fn parent_dir(path: str) -> str {
+    let cut = path.len();
+    while cut > 0u64 && is_separator(path.byte(cut - 1u64)) { cut = cut - 1u64 };
+    if cut == 0u64 { return "." };
+    let i = cut;
+    while i > 0u64 {
+        if is_separator(path.byte(i - 1u64)) {
+            if i == 1u64 { return path[0..1u64].clone() };
+            return path[0..i - 1u64].clone()
+        };
+        i = i - 1u64;
+    };
+    "."
 }
 
 fn stem(name: str) -> str {
@@ -126,9 +164,295 @@ fn valid_id(id: str) -> bool {
     true
 }
 
+fn is_lower_hex(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    };
+    true
+}
+
+fn segment_is_dot(path: str, start: u64, len: u64) -> bool {
+    if len == 1u64 && path.byte(start) == 46u8 { return true }
+    if len == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 { return true }
+    false
+}
+
+// Path-component validation for manifest artifact locations. Absolute paths
+// are allowed, but `.`/`..` segments, doubled separators, NULs and drive
+// prefixes are rejected so a manifest can never point outside its package.
+fn safe_artifact_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i);
+        if c == 0u8 || c == 58u8 || c < 32u8 { return false }
+    };
+    let start = 0u64;
+    if is_separator(path.byte(0)) { start = 1u64 };
+    if start >= path.len() { return false }
+    let seg_start = start;
+    let i = start;
+    while i <= path.len() {
+        if i == path.len() || is_separator(path.byte(i)) {
+            let seg_len = i - seg_start;
+            if seg_len == 0u64 { return false }
+            if segment_is_dot(path, seg_start, seg_len) { return false }
+            seg_start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    true
+}
+
+fn safe_segment(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i);
+        if is_separator(c) || c == 0u8 || c == 58u8 || c < 32u8 { return false }
+    };
+    true
+}
+
+fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 {
+            out.push_str("\\\"");
+        } else if c == 92u8 {
+            out.push_str("\\\\");
+        } else if c == 10u8 {
+            out.push_str("\\n");
+        } else if c == 13u8 {
+            out.push_str("\\r");
+        } else if c == 9u8 {
+            out.push_str("\\t");
+        } else if c < 32u8 {
+            let hex = "0123456789abcdef";
+            out.push_str("\\u00");
+            let value = c.to_u64();
+            out.push_byte(hex.byte(value >> 4u64));
+            out.push_byte(hex.byte(value & 15u64));
+        } else {
+            out.push_byte(c);
+        }
+    };
+    out.to_str() ?? ""
+}
+
+fn json_quote(text: str) -> str {
+    "\"${json_escape(text)}\""
+}
+
+fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+fn json_string_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(91u8);
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str(json_quote(items[i]));
+    };
+    out.push_byte(93u8);
+    out.to_str() ?? "[]"
+}
+
+fn expected_id_for(platform: str, digest: str) -> str {
+    if digest.len() < 32u64 { return "" }
+    let prefix = if platform == "android" { "apk-" } else { "ios-" };
+    "${prefix}${digest[0..32u64]}"
+}
+
+fn plan_install(base: str, path: str, size: u64, is_regular: bool, digest: str) -> InstallPlan {
+    let kind = package_kind(path);
+    let filename = basename(path);
+    let title = stem(filename);
+    if kind.is_empty() {
+        return InstallPlan {
+            valid: false,
+            error: archive_error(kind, 0u64),
+            kind: "",
+            platform: "",
+            engine: "",
+            format: "",
+            filename,
+            title,
+            id: "",
+            root: "",
+            dir: "",
+            program: "",
+        }
+    };
+    let platform = platform_for(kind);
+    let format = extension_for(kind);
+    let root = store_root(base, platform);
+    if !is_regular {
+        return InstallPlan {
+            valid: false,
+            error: "choose a regular package file.",
+            kind,
+            platform,
+            engine: "",
+            format,
+            filename,
+            title,
+            id: "",
+            root,
+            dir: "",
+            program: "",
+        }
+    };
+    let problem = archive_error(kind, size);
+    if !problem.is_empty() {
+        return InstallPlan {
+            valid: false,
+            error: problem,
+            kind,
+            platform,
+            engine: "",
+            format,
+            filename,
+            title,
+            id: "",
+            root,
+            dir: "",
+            program: "",
+        }
+    };
+    if !is_lower_hex(digest) {
+        return InstallPlan {
+            valid: false,
+            error: "invalid SHA-256 digest",
+            kind,
+            platform,
+            engine: "",
+            format,
+            filename,
+            title,
+            id: "",
+            root,
+            dir: "",
+            program: "",
+        }
+    };
+    let id = expected_id_for(platform, digest);
+    let dir = std.path.join(root, id);
+    let program = std.path.join(dir, "program");
+    InstallPlan {
+        valid: true,
+        error: "",
+        kind: kind.clone(),
+        platform: platform.clone(),
+        engine: kind,
+        format,
+        filename,
+        title,
+        id,
+        root,
+        dir,
+        program,
+    }
+}
+
+fn validate_manifest(manifest: Manifest) -> Vec<str> {
+    let errors = Vec.new<str>();
+    if !valid_id(manifest.id) { errors.push("invalid id") };
+    if manifest.platform != "ios" && manifest.platform != "android" {
+        errors.push("invalid platform");
+    };
+    if manifest.engine != "APK" && manifest.engine != "IPA" && manifest.engine != "APP" {
+        errors.push("invalid engine");
+    };
+    if manifest.platform == "android" && manifest.engine != "APK" {
+        errors.push("platform does not match engine");
+    };
+    if manifest.platform == "ios" && manifest.engine != "IPA" && manifest.engine != "APP" {
+        errors.push("platform does not match engine");
+    };
+    if !is_lower_hex(manifest.digest) { errors.push("invalid digest") };
+    if !is_lower_hex(manifest.sha256) { errors.push("invalid sha256") };
+    if !is_lower_hex(manifest.revision) { errors.push("invalid revision") };
+    if manifest.sha256 != manifest.digest { errors.push("sha256 does not match digest") };
+    if manifest.revision != manifest.digest { errors.push("revision does not match digest") };
+    if manifest.size != manifest.bytes { errors.push("size does not match bytes") };
+    if manifest.format.is_empty() { errors.push("invalid format") };
+    if !safe_segment(manifest.filename) { errors.push("unsafe filename") };
+    if !safe_segment(manifest.name) { errors.push("unsafe name") };
+    if !safe_artifact_path(manifest.program) || basename(manifest.program) != "program" {
+        errors.push("unsafe program path");
+    };
+    if !safe_artifact_path(manifest.path) || basename(manifest.path) != "program" {
+        errors.push("unsafe path");
+    };
+    if manifest.platform == "ios" || manifest.platform == "android" {
+        let expected = expected_id_for(manifest.platform, manifest.digest);
+        if !expected.is_empty() && manifest.id != expected {
+            errors.push("id does not match digest");
+        }
+    };
+    if !manifest.installed { errors.push("package is not marked installed") };
+    errors
+}
+
 fn load_manifest(path: str) -> Manifest needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?;
     std.json.decode<Manifest>(text)?
+}
+
+fn parse_manifest(text: str) -> Option<Manifest> {
+    let decoded: Option<Manifest> = try { std.json.decode<Manifest>(text)? };
+    decoded
+}
+
+fn load_manifest_opt(path: str) -> Option<Manifest> needs { std.sys.Host } {
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? };
+    let text = match text_opt {
+        .Some(value) => value,
+        .None => return .None,
+    };
+    parse_manifest(text)
+}
+
+fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Host } {
+    let result = try { std.sys.Fs.read(path)? };
+    match result {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Host } {
+    let result = try { std.sys.Fs.stat(path)? };
+    match result {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+fn is_directory(path: str) -> bool needs { std.sys.Host } {
+    let info = stat_opt(path);
+    match info {
+        .Some(stat) => match stat.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn is_regular_file(path: str) -> bool needs { std.sys.Host } {
+    let info = stat_opt(path);
+    match info {
+        .Some(stat) => match stat.kind {
+            std.sys.FileKind.File => true,
+            _ => false,
+        },
+        .None => false,
+    }
 }
 
 fn collect_ids(root: str, mut ids: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -215,7 +539,21 @@ fn next_arg(args: [str], at: u64) -> str {
     ""
 }
 
-fn do_digest(path: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn has_flag(args: [str], flag: str, from: u64) -> bool {
+    let i = from;
+    while i < args.len() {
+        if args[i] == "--root" {
+            i = i + 2u64;
+        } else if args[i] == flag {
+            return true
+        } else {
+            i = i + 1u64
+        }
+    };
+    false
+}
+
+fn do_digest(path: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let stat = std.sys.Fs.stat(path)?;
     let regular = match stat.kind {
         std.sys.FileKind.File => true,
@@ -254,42 +592,130 @@ fn do_install(base: str, path: str) -> u8 needs { std.sys.Host } fails { std.sys
     };
     let bytes = std.sys.Fs.read(path)?;
     let digest = installer.sha256.hex(bytes);
-    let platform = platform_for(kind);
-    let prefix = if platform == "android" { "apk-" } else { "ios-" };
-    let id = "${prefix}${digest[0..32u64]}";
-    let root = store_root(base, platform);
-    std.sys.Fs.make_dir_all(root)?;
-    let dir = std.path.join(root, id);
-    if std.sys.Fs.exists(dir) ?? false {
-        std.sys.Fs.remove_tree(dir)?;
+    let plan = plan_install(base, path, size, true, digest);
+    if !plan.valid {
+        std.sys.Stdio.eprintln("error: ${plan.error}");
+        return 1u8
     };
-    std.sys.Fs.make_dir_all(dir)?;
-    let program = std.path.join(dir, "program");
-    std.sys.Fs.write(program, bytes)?;
+    std.sys.Fs.make_dir_all(plan.root)?;
+    if std.sys.Fs.exists(plan.dir) ?? false {
+        std.sys.Fs.remove_tree(plan.dir)?;
+    };
+    std.sys.Fs.make_dir_all(plan.dir)?;
+    std.sys.Fs.write(plan.program, bytes)?;
     let filename = basename(path);
     let entry = Manifest {
-        id: id.clone(),
+        id: plan.id.clone(),
         name: filename.clone(),
         title: stem(filename),
         filename,
-        platform,
-        engine: kind.clone(),
-        kind: extension_for(kind),
-        format: extension_for(kind),
+        platform: plan.platform,
+        engine: plan.kind.clone(),
+        kind: plan.format.clone(),
+        format: plan.format,
         digest: digest.clone(),
         sha256: digest.clone(),
         revision: digest,
         size,
         bytes: size,
         source: path.clone(),
-        program: program.clone(),
-        path: program,
+        program: plan.program.clone(),
+        path: plan.program,
         installed: true,
     };
-    std.sys.write_text(std.path.join(dir, "manifest.json"), "${std.json.encode(entry)}\n")?;
-    write_catalog(root)?;
+    std.sys.write_text(std.path.join(plan.dir, "manifest.json"), "${std.json.encode(entry)}\n")?;
+    write_catalog(plan.root)?;
     print_line(std.json.encode(entry));
     0u8
+}
+
+fn do_plan(base: str, path: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let kind = package_kind(path);
+    if kind.is_empty() {
+        let json = "{\"ok\":false,\"valid\":false,\"source\":${json_quote(path)},\"error\":${json_quote(archive_error(kind, 0u64))},\"errors\":${json_string_array(single_error(archive_error(kind, 0u64)))}}";
+        print_line(json);
+        return 1u8
+    };
+    let info = stat_opt(path);
+    let stat = match info {
+        .Some(value) => value,
+        .None => {
+            let message = "choose a regular package file.";
+            let json = "{\"ok\":false,\"valid\":false,\"source\":${json_quote(path)},\"error\":${json_quote(message)},\"errors\":${json_string_array(single_error(message))}}";
+            print_line(json);
+            return 1u8
+        },
+    };
+    let regular = match stat.kind {
+        std.sys.FileKind.File => true,
+        _ => false,
+    };
+    if !regular {
+        let message = "choose a regular package file.";
+        let json = "{\"ok\":false,\"valid\":false,\"source\":${json_quote(path)},\"error\":${json_quote(message)},\"errors\":${json_string_array(single_error(message))}}";
+        print_line(json);
+        return 1u8
+    };
+    let size = stat.len;
+    let problem = archive_error(kind, size);
+    if !problem.is_empty() {
+        let json = "{\"ok\":false,\"valid\":false,\"source\":${json_quote(path)},\"error\":${json_quote(problem)},\"errors\":${json_string_array(single_error(problem))}}";
+        print_line(json);
+        return 1u8
+    };
+    let bytes = std.sys.Fs.read(path)?;
+    let digest = installer.sha256.hex(bytes);
+    let plan = plan_install(base, path, size, true, digest);
+    if !plan.valid {
+        let json = "{\"ok\":false,\"valid\":false,\"source\":${json_quote(path)},\"error\":${json_quote(plan.error)},\"errors\":${json_string_array(single_error(plan.error))}}";
+        print_line(json);
+        return 1u8
+    };
+    let existing = std.sys.Fs.exists(plan.dir) ?? false;
+    let action = if !existing {
+        "install"
+    } else {
+        let old = load_manifest_opt(std.path.join(plan.dir, "manifest.json"));
+        match old {
+            .Some(manifest) => if manifest.digest == digest { "keep" } else { "replace" },
+            .None => "replace",
+        }
+    };
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"ok\":true,\"valid\":true");
+    out.push_str(",\"id\":${json_quote(plan.id)}");
+    out.push_str(",\"name\":${json_quote(plan.filename)}");
+    out.push_str(",\"title\":${json_quote(plan.title)}");
+    out.push_str(",\"filename\":${json_quote(plan.filename)}");
+    out.push_str(",\"platform\":${json_quote(plan.platform)}");
+    out.push_str(",\"engine\":${json_quote(plan.kind)}");
+    out.push_str(",\"kind\":${json_quote(plan.format)}");
+    out.push_str(",\"format\":${json_quote(plan.format)}");
+    out.push_str(",\"digest\":${json_quote(digest)}");
+    out.push_str(",\"sha256\":${json_quote(digest)}");
+    out.push_str(",\"revision\":${json_quote(digest)}");
+    out.push_str(",\"size\":${size}");
+    out.push_str(",\"bytes\":${size}");
+    out.push_str(",\"source\":${json_quote(path)}");
+    out.push_str(",\"root\":${json_quote(plan.root)}");
+    out.push_str(",\"dir\":${json_quote(plan.dir)}");
+    out.push_str(",\"program\":${json_quote(plan.program)}");
+    out.push_str(",\"path\":${json_quote(plan.program)}");
+    out.push_str(",\"existing\":${bool_text(existing)}");
+    out.push_str(",\"exists\":${bool_text(existing)}");
+    out.push_str(",\"installed\":${bool_text(existing)}");
+    let overwrite = existing && action != "keep";
+    out.push_str(",\"overwrite\":${bool_text(overwrite)}");
+    out.push_str(",\"action\":${json_quote(action)}");
+    out.push_str("}\n");
+    let _ = std.sys.Stdio.write_out(out.view_of()) ?? ();
+    0u8
+}
+
+fn single_error(message: str) -> Vec<str> {
+    let items = Vec.new<str>();
+    if !message.is_empty() { items.push(message.clone()) };
+    items
 }
 
 fn do_list(base: str, mut entries: Vec<Manifest>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -301,7 +727,7 @@ fn do_list(base: str, mut entries: Vec<Manifest>) -> u8 needs { std.sys.Host } f
     };
     all_ids.sort();
     for id in all_ids {
-        let root = find_root(id.clone(), base);
+        let root = find_root(id, base);
         if !root.is_empty() {
             let manifest = load_manifest(std.path.join(root, "${id}/manifest.json"))?;
             entries.push(manifest);
@@ -328,7 +754,7 @@ fn find_root(id: str, base: str) -> str needs { std.sys.Fs } {
             return root
         }
     };
-    "".clone()
+    ""
 }
 
 fn do_info(base: str, id: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -339,6 +765,259 @@ fn do_info(base: str, id: str) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
     };
     let manifest = load_manifest(std.path.join(root, "${id}/manifest.json"))?;
     print_line(std.json.encode(manifest));
+    0u8
+}
+
+fn resolve_verify_target(base: str, target: str) -> str needs { std.sys.Host } {
+    if is_directory(target) || is_regular_file(target) { return target.clone() }
+    let root = find_root(target, base);
+    if root.is_empty() { return target.clone() }
+    std.path.join(root, target)
+}
+
+fn do_verify(base: str, target_in: str) -> u8 needs { std.sys.Host } {
+    let target = resolve_verify_target(base, target_in);
+    let manifest_path = if is_directory(target) {
+        std.path.join(target, "manifest.json")
+    } else {
+        target.clone()
+    };
+    let package_dir = if is_directory(target) {
+        target.clone()
+    } else {
+        parent_dir(target)
+    };
+    let program_path = std.path.join(package_dir, "program");
+    let errors = Vec.new<str>();
+    let manifest_opt = load_manifest_opt(manifest_path);
+    let manifest = match manifest_opt {
+        .Some(value) => value,
+        .None => {
+            errors.push("cannot read manifest");
+            return print_verify_failure(target, manifest_path, program_path, errors)
+        },
+    };
+    let validation = validate_manifest(manifest);
+    for error in move validation { errors.push(error) };
+    let info = stat_opt(program_path);
+    let actual_size = match info {
+        .Some(stat) => match stat.kind {
+            std.sys.FileKind.File => stat.len,
+            _ => {
+                errors.push("missing program file");
+                0u64
+            },
+        },
+        .None => {
+            errors.push("missing program file");
+            0u64
+        },
+    };
+    let bytes_opt = read_bytes_opt(program_path);
+    let actual = match bytes_opt {
+        .Some(bytes) => installer.sha256.hex(bytes),
+        .None => "",
+    };
+    if actual_size != manifest.size { errors.push("size mismatch") };
+    if actual_size != manifest.bytes { errors.push("bytes mismatch") };
+    if actual.is_empty() {
+        if !errors.contains("missing program file") { errors.push("missing program file") };
+    } else {
+        if actual != manifest.sha256 { errors.push("sha256 mismatch") };
+        if actual != manifest.digest { errors.push("digest mismatch") };
+        if actual != manifest.revision { errors.push("revision mismatch") };
+    };
+    let ok = errors.is_empty();
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"ok\":${bool_text(ok)}");
+    out.push_str(",\"valid\":${bool_text(ok)}");
+    out.push_str(",\"status\":${json_quote(if ok { "ok" } else { "invalid" })}");
+    out.push_str(",\"id\":${json_quote(manifest.id)}");
+    out.push_str(",\"path\":${json_quote(target)}");
+    out.push_str(",\"manifest\":${json_quote(manifest_path)}");
+    out.push_str(",\"program\":${json_quote(program_path)}");
+    out.push_str(",\"expected\":${json_quote(manifest.sha256)}");
+    out.push_str(",\"actual\":${json_quote(actual)}");
+    out.push_str(",\"digest\":${json_quote(actual)}");
+    out.push_str(",\"sha256\":${json_quote(actual)}");
+    out.push_str(",\"size\":${actual_size}");
+    out.push_str(",\"bytes\":${actual_size}");
+    out.push_str(",\"errors\":${json_string_array(errors)}");
+    out.push_str("}\n");
+    let _ = std.sys.Stdio.write_out(out.view_of()) ?? ();
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn print_verify_failure(target: str, manifest_path: str, program_path: str, errors: Vec<str>) -> u8 needs { std.sys.Host } {
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"ok\":false,\"valid\":false,\"status\":\"invalid\"");
+    out.push_str(",\"id\":\"\"");
+    out.push_str(",\"path\":${json_quote(target)}");
+    out.push_str(",\"manifest\":${json_quote(manifest_path)}");
+    out.push_str(",\"program\":${json_quote(program_path)}");
+    out.push_str(",\"expected\":\"\",\"actual\":\"\",\"digest\":\"\",\"sha256\":\"\"");
+    out.push_str(",\"size\":0,\"bytes\":0");
+    out.push_str(",\"errors\":${json_string_array(errors)}");
+    out.push_str("}\n");
+    let _ = std.sys.Stdio.write_out(out.view_of()) ?? ();
+    1u8
+}
+
+fn do_status(base: str, id: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !id.is_empty() {
+        let root = find_root(id, base);
+        if root.is_empty() {
+            let out = "{\"ok\":false,\"found\":false,\"id\":${json_quote(id)},\"error\":\"package not found\"}";
+            print_line(out);
+            return 1u8
+        };
+        let manifest_path = std.path.join(root, "${id}/manifest.json");
+        let manifest = load_manifest(manifest_path)?;
+        let program_path = std.path.join(root, "${id}/program");
+        let info = stat_opt(program_path);
+        let program_size = match info {
+            .Some(stat) => stat.len,
+            .None => 0u64,
+        };
+        let out = std.bytes.Bytes.new();
+        out.push_str("{\"ok\":true,\"found\":true");
+        out.push_str(",\"id\":${json_quote(id)}");
+        out.push_str(",\"root\":${json_quote(root)}");
+        out.push_str(",\"installed\":true");
+        out.push_str(",\"manifestPath\":${json_quote(manifest_path)}");
+        out.push_str(",\"program\":${json_quote(program_path)}");
+        out.push_str(",\"programSize\":${program_size}");
+        out.push_str(",\"manifest\":${std.json.encode(manifest)}");
+        out.push_str("}\n");
+        let _ = std.sys.Stdio.write_out(out.view_of()) ?? ();
+        return 0u8
+    };
+    let ios_root = store_root(base, "ios");
+    let android_root = store_root(base, "android");
+    let ios = count_packages(ios_root);
+    let android = count_packages(android_root);
+    let issues = Vec.new<str>();
+    if ios > 0u64 && !(std.sys.Fs.exists(std.path.join(ios_root, "catalog.json")) ?? false) {
+        issues.push("missing ios catalog");
+    };
+    if android > 0u64 && !(std.sys.Fs.exists(std.path.join(android_root, "catalog.json")) ?? false) {
+        issues.push("missing android catalog");
+    };
+    let stale = Vec.new<str>();
+    collect_stale_into(ios_root, mut stale);
+    collect_stale_into(android_root, mut stale);
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"ok\":${bool_text(issues.is_empty())}");
+    out.push_str(",\"root\":${json_quote(base)}");
+    out.push_str(",\"total\":${ios + android}");
+    out.push_str(",\"packages\":${ios + android}");
+    out.push_str(",\"ios\":${ios}");
+    out.push_str(",\"android\":${android}");
+    out.push_str(",\"platforms\":{\"ios\":${ios},\"android\":${android}}");
+    out.push_str(",\"installed\":{\"ios\":${ios},\"android\":${android}}");
+    out.push_str(",\"count\":${ios + android}");
+    out.push_str(",\"catalogs\":{\"ios\":${bool_text(std.sys.Fs.exists(std.path.join(ios_root, "catalog.json")) ?? false)},\"android\":${bool_text(std.sys.Fs.exists(std.path.join(android_root, "catalog.json")) ?? false)}}");
+    out.push_str(",\"stale\":${stale.len()}");
+    out.push_str(",\"issues\":${json_string_array(issues)}");
+    out.push_str("}\n");
+    let _ = std.sys.Stdio.write_out(out.view_of()) ?? ();
+    0u8
+}
+
+fn count_packages(root: str) -> u64 needs { std.sys.Host } {
+    let count = 0u64;
+    if !(std.sys.Fs.exists(root) ?? false) { return 0u64 }
+    let entries = std.sys.Fs.list(root) ?? Vec.new<std.sys.DirEntry>();
+    for entry in entries {
+        let is_dir = match entry.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        };
+        if is_dir && !entry.name.starts_with(".") {
+            if std.sys.Fs.exists(std.path.join(root, "${entry.name}/manifest.json")) ?? false {
+                count = count + 1u64;
+            }
+        }
+    };
+    count
+}
+
+fn stale_component(name: str, top_level: bool) -> bool {
+    if top_level && name.starts_with(".") { return true }
+    if name.starts_with(".import-") || name.starts_with("import-") { return true }
+    if name.starts_with(".tmp") || name.starts_with("tmp-") || name.starts_with("tmp_") { return true }
+    if name.ends_with(".tmp") || name.ends_with(".temp") { return true }
+    if name.starts_with(".temp") || name.starts_with(".cache") || name == ".cache" { return true }
+    if name.starts_with(".staging") || name.starts_with(".partial") { return true }
+    if name.ends_with(".part") || name.ends_with(".partial") { return true }
+    if name == "tmp" || name == "temp" || name == "cache" || name == "caches" { return true }
+    false
+}
+
+fn stale_kind(name: str) -> str {
+    if name.contains("cache") { "cache" } else { "temp" }
+}
+
+fn collect_stale_into(root: str, mut items: Vec<str>) needs { std.sys.Host } {
+    if std.sys.Fs.exists(root) ?? false {
+        collect_stale_dir(root, true, mut items);
+    }
+}
+
+fn collect_stale_dir(dir: str, top_level: bool, mut items: Vec<str>) needs { std.sys.Host } {
+    let entries = std.sys.Fs.list(dir) ?? Vec.new<std.sys.DirEntry>();
+    for entry in entries {
+        let path = std.path.join(dir, entry.name);
+        if stale_component(entry.name, top_level) {
+            items.push(path);
+        } else {
+            let is_dir = match entry.kind {
+                std.sys.FileKind.Dir => true,
+                _ => false,
+            };
+            if is_dir { collect_stale_dir(path, false, mut items) };
+        }
+    }
+}
+
+fn do_clean(base: str, dry_run: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let items = Vec.new<str>();
+    collect_stale_into(store_root(base, "ios"), mut items);
+    collect_stale_into(store_root(base, "android"), mut items);
+    items.sort();
+    let total = items.len();
+    let removed = Vec.new<str>();
+    let would = Vec.new<str>();
+    for path in move items {
+        if dry_run {
+            would.push(path);
+        } else {
+            std.sys.Fs.remove_tree(path)?;
+            removed.push(path);
+        }
+    };
+    let candidates_json = if dry_run { json_string_array(would) } else { json_string_array(removed) };
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"ok\":true");
+    out.push_str(",\"dryRun\":${bool_text(dry_run)}");
+    out.push_str(",\"dry_run\":${bool_text(dry_run)}");
+    out.push_str(",\"root\":${json_quote(base)}");
+    out.push_str(",\"count\":${total}");
+    out.push_str(",\"removedCount\":${removed.len()}");
+    out.push_str(",\"candidates\":${candidates_json}");
+    out.push_str(",\"removed\":${json_string_array(removed)}");
+    out.push_str(",\"wouldRemove\":${json_string_array(would)}");
+    out.push_str(",\"items\":[");
+    let count = if dry_run { would.len() } else { removed.len() };
+    for i in 0..count {
+        if i > 0u64 { out.push_byte(44u8) };
+        let item_path = if dry_run { would[i] } else { removed[i] };
+        let kind = stale_kind(basename(item_path));
+        let action = if dry_run { "would_remove" } else { "removed" };
+        out.push_str("{\"path\":${json_quote(item_path)},\"kind\":${json_quote(kind)},\"action\":${json_quote(action)}}");
+    };
+    out.push_str("]}\n");
+    let _ = std.sys.Stdio.write_out(out.view_of()) ?? ();
     0u8
 }
 
@@ -383,9 +1062,21 @@ fn dispatch(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, s
         };
         return do_install(base, path)?
     };
+    if command == "plan" {
+        let path = next_arg(args, at);
+        if path.is_empty() {
+            std.sys.Stdio.eprintln("error: plan requires a package path");
+            return 2u8
+        };
+        return do_plan(base, path)?
+    };
     if command == "list" {
         let entries = Vec.new<Manifest>();
         return do_list(base, mut entries)?
+    };
+    if command == "status" {
+        let id = next_arg(args, at);
+        return do_status(base, id)?
     };
     if command == "info" {
         let id = next_arg(args, at);
@@ -394,6 +1085,18 @@ fn dispatch(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, s
             return 2u8
         };
         return do_info(base, id)?
+    };
+    if command == "verify" {
+        let target = next_arg(args, at);
+        if target.is_empty() {
+            std.sys.Stdio.eprintln("error: verify requires a directory or manifest path");
+            return 2u8
+        };
+        return do_verify(base, target)
+    };
+    if command == "clean" {
+        let dry_run = has_flag(args, "--dry-run", at + 1u64);
+        return do_clean(base, dry_run)?
     };
     if command == "remove" {
         let id = next_arg(args, at);

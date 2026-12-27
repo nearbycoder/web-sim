@@ -1,9 +1,12 @@
 import { deviceRules } from '../runtime/devices.mjs'
 import { engineRules } from '../runtime/engines.mjs'
+import makeSwiftSourceCore from '../runtime/wasm/web-swiftsource-core.mjs'
 import { fixed } from './ios-oil'
 import { swiftCanvas, type SwiftExports } from './swiftsource-canvas'
 import { swiftBundle, swiftFiles } from './swiftsource-wasi'
 import type { Inspection, Launch, Session } from './types'
+
+const sourceCore=makeSwiftSourceCore({})
 
 // One Swift reactor, one Oil view hierarchy and one virtual filesystem per task.
 // A restart discards Swift's heap and outstanding jobs, keeping the documents.
@@ -81,8 +84,9 @@ export function swiftsource(launch:Launch):Session {
     notice:(p:number,n:number)=>launch.notice(text(p,n)),
     graphics:canvas.graphics,play,schedule,
   }
+  const sourceError=String(sourceCore.source_build_error(launch.app.id,!!launch.app.files?.includes('app.wasm')))
   const loading=Promise.all([
-    swiftBundle(launch.app,pictures,stop.signal,oil),
+    sourceError ? Promise.reject(new Error(sourceError)) : swiftBundle(launch.app,pictures,stop.signal,oil),
     swiftFiles(launch.app,()=>{ if (!stop.signal.aborted) launch.log('storage','Progress is available only in this session.') },oil),
   ])
   async function start() {

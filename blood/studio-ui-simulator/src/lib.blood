@@ -1,0 +1,482 @@
+// Pure zero-unsafe, zero-host-import helpers for the Studio simulator UI and
+// Android SDK emulator panel:
+// - viewport scale, device chrome/orientation flags and coordinate mapping
+// - status, log-count and resolution label formatting
+// - emulator control-command normalization and JSON payload construction
+//
+// Extracted from studio/ui/simulator.ts and studio/ui/emulator.ts. There is no
+// global state and no workspace; every export is deterministic.
+namespace studio_ui_simulator;
+
+// ---- Byte, text and number helpers ---------------------------------------
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn write_range(data: [u8], start: u64, end: u64, mut out: [u8]) -> u32 {
+    if start >= end || start >= data.len() { return 0u32 }
+    let stop = if end > data.len() { data.len() } else { end };
+    let n = stop - start;
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[start + i] };
+    count.to_u32()
+}
+
+fn eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_str(value: str, mut out: [u8], start: u64) -> u64 {
+    let pos = start;
+    for i in 0..value.len() {
+        pos = put_byte(mut out, pos, value.byte(i));
+    };
+    pos
+}
+
+fn put_decimal(mut out: [u8], start: u64, value: u64) -> u64 {
+    if value == 0u64 { return put_byte(mut out, start, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[count] = (48u64 + (v % 10u64)).to_u8();
+        count = count + 1u64;
+        v = v / 10u64;
+    }
+    let pos = start;
+    let left = count;
+    while left > 0u64 {
+        left = left - 1u64;
+        pos = put_byte(mut out, pos, digits[left]);
+    };
+    pos
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn put_json_span(data: [u8], start: u64, end: u64, mut out: [u8], base: u64) -> u64 {
+    let pos = base;
+    let stop = if end > data.len() { data.len() } else { end };
+    let i = start;
+    while i < stop {
+        let c = data[i];
+        if c == 34u8 {
+            pos = put_str("\\\"", mut out, pos);
+        } else if c == 92u8 {
+            pos = put_str("\\\\", mut out, pos);
+        } else if c == 8u8 {
+            pos = put_str("\\b", mut out, pos);
+        } else if c == 12u8 {
+            pos = put_str("\\f", mut out, pos);
+        } else if c == 10u8 {
+            pos = put_str("\\n", mut out, pos);
+        } else if c == 13u8 {
+            pos = put_str("\\r", mut out, pos);
+        } else if c == 9u8 {
+            pos = put_str("\\t", mut out, pos);
+        } else if c < 32u8 {
+            pos = put_str("\\u00", mut out, pos);
+            pos = put_byte(mut out, pos, hex_digit((c >> 4u8) & 15u8));
+            pos = put_byte(mut out, pos, hex_digit(c & 15u8));
+        } else {
+            pos = put_byte(mut out, pos, c);
+        };
+        i = i + 1u64;
+    };
+    pos
+}
+
+fn put_json_bytes(data: [u8], mut out: [u8], start: u64) -> u64 {
+    put_json_span(data, 0u64, data.len(), mut out, start)
+}
+
+fn put_raw_bytes(data: [u8], mut out: [u8], start: u64) -> u64 {
+    let pos = start;
+    let i = 0u64;
+    while i < data.len() {
+        pos = put_byte(mut out, pos, data[i]);
+        i = i + 1u64;
+    };
+    pos
+}
+
+fn clamp_unit(value: f64) -> f64 {
+    if value != value { return 0.0 }
+    if value <= 0.0 { return 0.0 }
+    if value >= 1.0 { return 1.0 }
+    value
+}
+
+@export("unit_coordinate")
+pub fn unit_coordinate(value: f64) -> f64 {
+    clamp_unit(value)
+}
+
+// Print a normalized [0, 1] coordinate without trailing zeros. Nine decimal
+// places are more than enough for sub-pixel pointer input and match JSON
+// number syntax for every finite in-range value.
+fn put_unit(mut out: [u8], start: u64, value: f64) -> u64 {
+    let v = clamp_unit(value);
+    if v <= 0.0 { return put_byte(mut out, start, 48u8) }
+    if v >= 1.0 { return put_byte(mut out, start, 49u8) }
+    let scaled = (v * 1000000000.0 + 0.5).floor();
+    if scaled >= 1000000000.0 { return put_byte(mut out, start, 49u8) }
+    let n = scaled.to_u64();
+    if n == 0u64 { return put_byte(mut out, start, 48u8) }
+    let digits = [0u8; 9];
+    let rem = n;
+    let i = 9u64;
+    while i > 0u64 {
+        i = i - 1u64;
+        digits[i] = (48u64 + (rem % 10u64)).to_u8();
+        rem = rem / 10u64;
+    }
+    let end = 9u64;
+    while end > 0u64 && digits[end - 1u64] == 48u8 {
+        end = end - 1u64;
+    }
+    let pos = put_str("0.", mut out, start);
+    let j = 0u64;
+    while j < end {
+        pos = put_byte(mut out, pos, digits[j]);
+        j = j + 1u64;
+    };
+    pos
+}
+
+// ---- Simulator viewport, chrome, orientation and coordinates -------------
+
+@export("viewport_scale")
+pub fn viewport_scale(stage_w: f64, stage_h: f64, width: f64, height: f64, zoom: f64) -> f64 {
+    let x = stage_w - 58.0;
+    let y = stage_h - 56.0;
+    let fit = 1.25;
+    let sx = x / width;
+    let sy = y / height;
+    if sx < fit { fit = sx }
+    if sy < fit { fit = sy }
+    let scale = fit * zoom;
+    if scale < 0.1 { 0.1 } else { scale }
+}
+
+@export("device_radius")
+pub fn device_radius(radius: f64, scale: f64) -> f64 {
+    let base = if radius > 4.0 { radius } else { 4.0 };
+    base * scale
+}
+
+@export("device_island")
+pub fn device_island(landscape: bool, pad: bool, is_ios: bool, top: f64) -> bool {
+    !landscape && !pad && is_ios && top >= 56.0
+}
+
+@export("device_camera")
+pub fn device_camera(landscape: bool, pad: bool, is_android: bool, top: f64) -> bool {
+    !landscape && !pad && is_android && top >= 26.0
+}
+
+@export("device_bar")
+pub fn device_bar(landscape: bool, pad: bool, bottom: f64) -> bool {
+    !landscape && !pad && bottom >= 18.0
+}
+
+@export("biometric_face_id")
+pub fn biometric_face_id(is_ios: bool, pad: bool, top: f64) -> bool {
+    is_ios && !pad && top >= 44.0
+}
+
+@export("orientation_is_landscape")
+pub fn orientation_is_landscape(mode: [u8]) -> bool {
+    eq_str(mode, "landscape")
+}
+
+@export("hinge_angle_valid")
+pub fn hinge_angle_valid(angle: f64) -> bool {
+    angle >= 0.0 && angle <= 180.0
+}
+
+@export("fold_angle")
+pub fn fold_angle(open: bool) -> f64 {
+    if open { 180.0 } else { 0.0 }
+}
+
+@export("hit_coordinate")
+pub fn hit_coordinate(offset: f64, origin: f64, size: f64, extent: f64) -> f64 {
+    let span = if size == 0.0 { 1.0 } else { size };
+    (offset - origin) * extent / span
+}
+
+@export("wheel_factor")
+pub fn wheel_factor(delta_mode: u64, height: f64) -> f64 {
+    if delta_mode == 1u64 {
+        16.0
+    } else if delta_mode == 2u64 {
+        height * 0.8
+    } else {
+        1.0
+    }
+}
+
+@export("scale_point")
+pub fn scale_point(value: f64, extent: f64, display: f64) -> f64 {
+    value * display / extent
+}
+
+@export("center_point")
+pub fn center_point(start: f64, extent: f64) -> f64 {
+    start + extent / 2.0
+}
+
+@export("point_valid")
+pub fn point_valid(x: f64, y: f64, px: f64, py: f64) -> bool {
+    x >= 0.0 && y >= 0.0 && x < px && y < py
+}
+
+@export("control_visible")
+pub fn control_visible(x: f64, y: f64, w: f64, h: f64, px: f64, py: f64) -> bool {
+    w > 0.0 && h > 0.0 && x < px && y < py && x + w > 0.0 && y + h > 0.0
+}
+
+@export("bounds_percent")
+pub fn bounds_percent(value: f64, extent: f64) -> f64 {
+    value / extent * 100.0
+}
+
+@export("frame_fps")
+pub fn frame_fps(frames: u64, elapsed_ms: f64) -> u64 {
+    if elapsed_ms != elapsed_ms { return 0u64 }
+    let elapsed = if elapsed_ms > 1.0 { elapsed_ms } else { 1.0 };
+    let value = frames.to_f64() * 1000.0 / elapsed;
+    let rounded = (value + 0.5).floor();
+    if rounded <= 0.0 { 0u64 } else { rounded.to_u64() }
+}
+
+// ---- Emulator status and log formatting ----------------------------------
+
+@export("resolution_label")
+pub fn resolution_label(width: u64, height: u64, mut out: [u8]) -> u32 {
+    let pos = put_decimal(mut out, 0u64, width);
+    let pos = put_str(" × ", mut out, pos);
+    let pos = put_decimal(mut out, pos, height);
+    let pos = put_str(" px", mut out, pos);
+    pos.to_u32()
+}
+
+@export("status_connecting")
+pub fn status_connecting(mut out: [u8]) -> u32 {
+    write_str("Connecting to Android…", mut out)
+}
+
+@export("status_updating")
+pub fn status_updating(mut out: [u8]) -> u32 {
+    write_str("Updating app…", mut out)
+}
+
+@export("status_opening")
+pub fn status_opening(name: [u8], mut out: [u8]) -> u32 {
+    let pos = put_str("Opening ", mut out, 0u64);
+    let pos = put_raw_bytes(name, mut out, pos);
+    let pos = put_str("…", mut out, pos);
+    pos.to_u32()
+}
+
+@export("status_wait_foreground")
+pub fn status_wait_foreground(mut out: [u8]) -> u32 {
+    write_str("Waiting for the app to return. Run to reopen it.", mut out)
+}
+
+@export("status_fallback")
+pub fn status_fallback(mut out: [u8]) -> u32 {
+    write_str("Android SDK", mut out)
+}
+
+@export("sdk_session_name")
+pub fn sdk_session_name(name: [u8], mut out: [u8]) -> u32 {
+    let pos = put_raw_bytes(name, mut out, 0u64);
+    let pos = put_str(" · SDK emulator", mut out, pos);
+    pos.to_u32()
+}
+
+@export("logs_count")
+pub fn logs_count(matched: u64, total: u64, truncated: bool, mut out: [u8]) -> u32 {
+    let pos = put_decimal(mut out, 0u64, matched);
+    let pos = put_str(" of ", mut out, pos);
+    let pos = put_decimal(mut out, pos, total);
+    let pos = put_str(" lines", mut out, pos);
+    let pos = if truncated {
+        put_str(" · Older entries omitted", mut out, pos)
+    } else {
+        pos
+    };
+    pos.to_u32()
+}
+
+@export("logs_empty")
+pub fn logs_empty(has_term: bool, mut out: [u8]) -> u32 {
+    if has_term {
+        write_str("No matching entries.", mut out)
+    } else {
+        write_str("No recent entries for this app.", mut out)
+    }
+}
+
+// ---- Emulator input normalization and command payloads -------------------
+
+fn normalize_key(raw: [u8], mut out: [u8]) -> u32 {
+    if raw.len() == 0u64 { return 0u32 }
+    if eq_str(raw, "Escape") { return put_str("Back", mut out, 0u64).to_u32() }
+    if eq_str(raw, "Enter") || eq_str(raw, "Backspace") || eq_str(raw, "Back") ||
+        eq_str(raw, "Delete") || eq_str(raw, "ArrowUp") || eq_str(raw, "ArrowDown") ||
+        eq_str(raw, "ArrowLeft") || eq_str(raw, "ArrowRight") {
+        return write_range(raw, 0u64, raw.len(), mut out)
+    }
+    if raw.len() != 1u64 { return 0u32 }
+    let c = raw[0];
+    let allowed = (c >= 97u8 && c <= 122u8) || ascii_digit(c) || c == 32u8 ||
+        c == 46u8 || c == 44u8 || c == 47u8 || c == 61u8 || c == 45u8;
+    if !allowed { return 0u32 }
+    out[0] = c;
+    1u32
+}
+
+@export("key_name")
+pub fn key_name(raw: [u8], mut out: [u8]) -> u32 {
+    normalize_key(raw, mut out)
+}
+
+@export("pointer_duration")
+pub fn pointer_duration(elapsed_ms: f64) -> u64 {
+    if elapsed_ms != elapsed_ms { return 1u64 }
+    let rounded = (elapsed_ms + 0.5).floor();
+    if rounded < 1.0 { 1u64 } else if rounded > 2000.0 { 2000u64 } else { rounded.to_u64() }
+}
+
+fn gesture_is_tap(ax: f64, ay: f64, bx: f64, by: f64, duration: u64) -> bool {
+    if duration >= 450u64 { return false }
+    let dx = bx - ax;
+    let dy = by - ay;
+    (dx * dx + dy * dy).sqrt() < 0.012
+}
+
+@export("pointer_is_tap")
+pub fn pointer_is_tap(x: f64, y: f64, to_x: f64, to_y: f64, elapsed_ms: f64) -> bool {
+    let ax = clamp_unit(x);
+    let ay = clamp_unit(y);
+    let bx = clamp_unit(to_x);
+    let by = clamp_unit(to_y);
+    gesture_is_tap(ax, ay, bx, by, pointer_duration(elapsed_ms))
+}
+
+@export("command_frame")
+pub fn command_frame(mut out: [u8]) -> u32 {
+    write_str("{\"action\":\"frame\"}", mut out)
+}
+
+@export("command_logs")
+pub fn command_logs(mut out: [u8]) -> u32 {
+    write_str("{\"action\":\"logs\"}", mut out)
+}
+
+fn write_command_id(action: str, id: [u8], mut out: [u8]) -> u32 {
+    let pos = put_str("{\"action\":\"", mut out, 0u64);
+    let pos = put_str(action, mut out, pos);
+    let pos = put_str("\",\"id\":\"", mut out, pos);
+    let pos = put_json_bytes(id, mut out, pos);
+    let pos = put_str("\",\"confirm\":true}", mut out, pos);
+    pos.to_u32()
+}
+
+@export("command_start")
+pub fn command_start(id: [u8], mut out: [u8]) -> u32 {
+    write_command_id("start", id, mut out)
+}
+
+@export("command_install")
+pub fn command_install(id: [u8], mut out: [u8]) -> u32 {
+    write_command_id("install", id, mut out)
+}
+
+fn write_tap(ax: f64, ay: f64, mut out: [u8]) -> u32 {
+    let pos = put_str("{\"action\":\"input\",\"input\":{\"type\":\"tap\",\"x\":", mut out, 0u64);
+    let pos = put_unit(mut out, pos, ax);
+    let pos = put_str(",\"y\":", mut out, pos);
+    let pos = put_unit(mut out, pos, ay);
+    let pos = put_str("}}", mut out, pos);
+    pos.to_u32()
+}
+
+@export("command_tap")
+pub fn command_tap(x: f64, y: f64, mut out: [u8]) -> u32 {
+    write_tap(clamp_unit(x), clamp_unit(y), mut out)
+}
+
+fn write_swipe(ax: f64, ay: f64, bx: f64, by: f64, duration: u64, mut out: [u8]) -> u32 {
+    let pos = put_str("{\"action\":\"input\",\"input\":{\"type\":\"swipe\",\"x\":", mut out, 0u64);
+    let pos = put_unit(mut out, pos, ax);
+    let pos = put_str(",\"y\":", mut out, pos);
+    let pos = put_unit(mut out, pos, ay);
+    let pos = put_str(",\"toX\":", mut out, pos);
+    let pos = put_unit(mut out, pos, bx);
+    let pos = put_str(",\"toY\":", mut out, pos);
+    let pos = put_unit(mut out, pos, by);
+    let pos = put_str(",\"duration\":", mut out, pos);
+    let pos = put_decimal(mut out, pos, duration);
+    let pos = put_str("}}", mut out, pos);
+    pos.to_u32()
+}
+
+@export("command_swipe")
+pub fn command_swipe(x: f64, y: f64, to_x: f64, to_y: f64, duration: u64, mut out: [u8]) -> u32 {
+    write_swipe(clamp_unit(x), clamp_unit(y), clamp_unit(to_x), clamp_unit(to_y), duration, mut out)
+}
+
+@export("command_key")
+pub fn command_key(raw: [u8], mut out: [u8]) -> u32 {
+    let tmp = [0u8; 16];
+    let len = normalize_key(raw, mut tmp).to_u64();
+    if len == 0u64 { return 0u32 }
+    let pos = put_str("{\"action\":\"input\",\"input\":{\"type\":\"key\",\"key\":\"", mut out, 0u64);
+    let pos = put_json_span(tmp, 0u64, len, mut out, pos);
+    let pos = put_str("\"}}", mut out, pos);
+    pos.to_u32()
+}
+
+@export("command_pointer")
+pub fn command_pointer(x: f64, y: f64, to_x: f64, to_y: f64, elapsed_ms: f64, mut out: [u8]) -> u32 {
+    let ax = clamp_unit(x);
+    let ay = clamp_unit(y);
+    let bx = clamp_unit(to_x);
+    let by = clamp_unit(to_y);
+    let duration = pointer_duration(elapsed_ms);
+    if gesture_is_tap(ax, ay, bx, by, duration) {
+        write_tap(ax, ay, mut out)
+    } else {
+        write_swipe(ax, ay, bx, by, duration, mut out)
+    }
+}

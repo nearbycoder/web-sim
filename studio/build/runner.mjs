@@ -2,13 +2,16 @@
 // Each invocation has a private network, process tree, home and scratch disk.
 // The editable project never supplies a shell command or a Gradle plugin.
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { access, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
+import makeStudioBuildRunner from '../../runtime/wasm/studio-build-runner.mjs'
 import { root, studio, work, Problem, platforms } from '../host/project.mjs'
 import { androidTools, buildAndroid } from './android.mjs'
 import { iosTools, buildIOS } from './ios.mjs'
 
+const runner = makeStudioBuildRunner({})
 const box = '/usr/bin/bwrap', limit = '/usr/bin/prlimit'
 const env = process.env
 const sandboxError = 'Native preview builds require Linux with bubblewrap and prlimit. No source was compiled.'
@@ -92,6 +95,33 @@ async function scratch(fn) {
   try {return await fn(dir)}
   finally {await rm(dir,{recursive:true,force:true,maxRetries:2})}
 }
+function canonical(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}'
+  }
+  return JSON.stringify(value ?? null)
+}
+
+// Build-runner cache keys depend only on the host-visible project inputs and
+// the selected target. The source digest is computed outside the sandbox, then
+// the pure Blood engine mixes the key deterministically.
+export function buildCacheKey(project, platform, { bundle = false } = {}) {
+  const input = canonical({
+    version: 1,
+    platform: String(platform ?? ''),
+    bundle: !!bundle,
+    app: project?.app ?? null,
+    sources: project?.[platform] ?? null,
+  })
+  const digest = createHash('sha256').update(input).digest('hex')
+  return runner.cache_key(String(platform ?? ''), !!bundle, String(project?.app?.id ?? ''), digest)
+}
+
+export function cacheKey(project, platform, options) {
+  return buildCacheKey(project, platform, options)
+}
+
 export async function capabilities() {
   const [ios,android]=await Promise.all([iosTools(),androidTools()])
   let sandbox=true,detail='Isolated Linux compilers'
@@ -105,22 +135,44 @@ export async function capabilities() {
 }
 
 export async function compile(project,platform,signal,{bundle=false}={}) {
-  if(!platforms.includes(platform)||!project[platform])throw new Problem('Choose a platform with source files.')
-  if(bundle && platform!=='android')throw new Problem('App Bundles require an Android target.')
-  return scratch(async dir=>{
-    const clean = text=>String(text).replaceAll(dir+'/source/','').replaceAll(dir+'/','').replaceAll(root+'/','').slice(0,maxOutput)
-    const run = isolatedRunner(dir,signal)
-    try {
-      const result=await (platform==='ios'?buildIOS:buildAndroid)({dir,files:project[platform],app:project.app,run,signal,bundle})
-      if(bundle && result.format!=='aab')throw new Error('The Android builder did not produce an App Bundle.')
-      signal?.throwIfAborted()
-      return {...result,warnings:(result.warnings||[]).map(clean)}
-    }catch(error) {
-      if(signal?.aborted)throw signal.reason
-      const problem = new Problem(clean(error.message),422)
-      problem.tool=error.tool||'Build'
-      problem.diagnostics=clean([error.stderr,error.stdout].filter(Boolean).join('\n')||problem.message)
-      throw problem
+  let state = runner.job_initial_state()
+  const move = next => {
+    if(!runner.job_transition(state,next))throw new Error(`Invalid build job transition: ${state} -> ${next}.`)
+    state = next
+  }
+  try {
+    if(!platforms.includes(platform)||!project[platform])throw new Problem('Choose a platform with source files.')
+    if(bundle && platform!=='android')throw new Problem('App Bundles require an Android target.')
+    const key = buildCacheKey(project,platform,{bundle})
+    move('running')
+    const output = await scratch(async dir=>{
+      const clean = text=>String(text).replaceAll(dir+'/source/','').replaceAll(dir+'/','').replaceAll(root+'/','').slice(0,maxOutput)
+      const run = isolatedRunner(dir,signal)
+      try {
+        const result=await (platform==='ios'?buildIOS:buildAndroid)({dir,files:project[platform],app:project.app,run,signal,bundle})
+        if(bundle && result.format!=='aab')throw new Error('The Android builder did not produce an App Bundle.')
+        signal?.throwIfAborted()
+        const revision=createHash('sha256').update(result.bytes).digest('hex')
+        const manifest=result.manifest ?? JSON.parse(runner.artifact_manifest(
+          String(project.app?.name ?? 'Studio App'),String(project.app?.id ?? ''),platform,
+          String(result.format ?? ''),String(result.filename ?? ''),revision,result.bytes.byteLength))
+        return {...result,manifest,cacheKey:key,warnings:(result.warnings||[]).map(clean)}
+      }catch(error) {
+        if(signal?.aborted)throw signal.reason
+        const problem = new Problem(clean(error.message),422)
+        problem.tool=error.tool||'Build'
+        problem.diagnostics=clean([error.stderr,error.stdout].filter(Boolean).join('\n')||problem.message)
+        throw problem
+      }
+    })
+    move('succeeded')
+    return output
+  } catch(error) {
+    if(signal?.aborted){
+      move('cancelled')
+      throw signal.reason
     }
-  })
+    move('failed')
+    throw error
+  }
 }

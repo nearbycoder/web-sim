@@ -1,5 +1,6 @@
 import { oilRefs } from '../runtime/oil-refs.mjs'
 import makeAudioHost from '../runtime/wasm/audiohost.mjs'
+import makeAudioDsp from '../runtime/wasm/audio-dsp.mjs'
 
 export interface HapticEventParameterSpec {
   parameterID: string
@@ -124,9 +125,71 @@ function createContext(options: IOSAudioHostOptions): AudioContext | null {
   try { return new Ctor() } catch { return null }
 }
 
+interface AudioDspEngine {
+  bytes: Uint8Array
+  wav_parse(wavOff: number, wavLen: number, infoOff: number): number
+  wav_decode(wavOff: number, wavLen: number, pcmOff: number, maxFrames: number): number
+  wav_duration(wavOff: number, wavLen: number): number
+}
+
+const DSP_WORKSPACE = 16 * 1024 * 1024
+const DSP_INFO_OFF = DSP_WORKSPACE - 128
+const DSP_WAV_LIMIT = DSP_INFO_OFF
+let dspEngine: AudioDspEngine | null | undefined
+
+function getAudioDsp(): AudioDspEngine | null {
+  if (dspEngine === undefined) {
+    try {
+      dspEngine = (makeAudioDsp as (host?: Record<string, unknown>) => AudioDspEngine)({})
+    } catch {
+      dspEngine = null
+    }
+  }
+  return dspEngine
+}
+
+// Fall back to the zero-import Blood WAV codec when the browser decoder is
+// unavailable or rejects a RIFF/WAVE container.
+function decodeWavWithDsp(ctx: AudioContext, data: Uint8Array): AudioBuffer | null {
+  if (data.byteLength < 44 || data.byteLength > DSP_WAV_LIMIT) return null
+  if (typeof ctx.createBuffer !== 'function') return null
+  const dsp = getAudioDsp()
+  if (!dsp) return null
+  try {
+    const ws = dsp.bytes
+    ws.set(data, 0)
+    if (!dsp.wav_parse(0, data.byteLength, DSP_INFO_OFF)) return null
+    const info = new DataView(ws.buffer as ArrayBuffer, ws.byteOffset + DSP_INFO_OFF, 96)
+    const audioFormat = Number(info.getBigUint64(0, true))
+    const bitsPerSample = Number(info.getBigUint64(24, true))
+    if (audioFormat !== 1 && !(audioFormat === 3 && (bitsPerSample === 32 || bitsPerSample === 64))) return null
+    const numChannels = Number(info.getBigUint64(8, true))
+    const sampleRate = Number(info.getBigUint64(16, true))
+    const frameLength = Number(info.getBigUint64(56, true))
+    if (numChannels <= 0 || numChannels > 8 || sampleRate <= 0 || frameLength <= 0) return null
+    const pcmOff = Math.ceil(data.byteLength / 8) * 8
+    if (pcmOff + frameLength * numChannels * 4 > DSP_INFO_OFF) return null
+    const frames = dsp.wav_decode(0, data.byteLength, pcmOff, frameLength)
+    if (frames <= 0) return null
+    const audioBuf = ctx.createBuffer(numChannels, frames, sampleRate)
+    const pcm = new DataView(ws.buffer as ArrayBuffer, ws.byteOffset + pcmOff, frames * numChannels * 4)
+    for (let c = 0; c < numChannels; c++) {
+      const samples = new Float32Array(frames)
+      for (let f = 0; f < frames; f++) samples[f] = pcm.getFloat32((f * numChannels + c) * 4, true)
+      if (typeof audioBuf.copyToChannel === 'function') audioBuf.copyToChannel(samples, c)
+      else if (typeof audioBuf.getChannelData === 'function') audioBuf.getChannelData(c).set(samples)
+    }
+    return audioBuf
+  } catch {
+    return null
+  }
+}
+
 async function decode(ctx: AudioContext, data: Uint8Array): Promise<AudioBuffer | null> {
   // WebAudio may detach the input during decode.
-  try { return await ctx.decodeAudioData(data.slice().buffer) } catch { return null }
+  try { return await ctx.decodeAudioData(data.slice().buffer) } catch {
+    return decodeWavWithDsp(ctx, data)
+  }
 }
 
 function quiet(node: AudioNode | AudioBufferSourceNode | undefined, method: 'stop' | 'disconnect') {

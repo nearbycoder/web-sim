@@ -1,6 +1,9 @@
 import { installFile, packages } from '../../web/packages'
 import { library } from '../../runtime/library.mjs'
+import makeStudioUiBridge from '../../runtime/wasm/studio-ui-bridge.mjs'
 import type { App } from '../../web/types'
+
+const core=makeStudioUiBridge({})
 
 // Web Sim's package loader stages verified binaries in IndexedDB. The running
 // VM owns its own bytes after launch, so remove only rows created by this
@@ -17,7 +20,7 @@ async function discard(app:App){
       const catalog=tx.objectStore('catalog')
       const check=catalog.get(app.id)
       check.onsuccess=()=>{
-        if(check.result?.revision!==app.revision||check.result?.bundle!==app.bundle)return
+        if(!check.result||core.staging_changed(check.result.revision??'',check.result.bundle??'',app.revision??'',app.bundle))return
         catalog.delete(app.id)
         tx.objectStore('builds').delete(app.id)
       }
@@ -27,7 +30,7 @@ async function discard(app:App){
   }finally{db.close()}
 }
 export async function withPackage(file:File,signal:AbortSignal,launch:(app:App)=>Promise<void>){
-  await navigator.locks.request('web-sim-studio-import',{signal},async()=>{
+  await navigator.locks.request(core.staging_lock_name(),{signal},async()=>{
     const previous=await packages()
     signal.throwIfAborted()
     const app=await installFile(file,previous)
@@ -35,7 +38,7 @@ export async function withPackage(file:File,signal:AbortSignal,launch:(app:App)=
       signal.throwIfAborted()
       await launch(app)
     }finally{
-      if(!previous.some(a=>a.id===app.id))await discard(app)
+      if(core.staging_new_package(previous.map(a=>a.id).join('\n'),app.id))await discard(app)
     }
   })
 }

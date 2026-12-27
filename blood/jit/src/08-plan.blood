@@ -8,10 +8,6 @@ const LOW: u64 = 5u64
 const HIGH: u64 = 6u64
 const CODE_MIN: u64 = 7u64
 const CODE_MAX: u64 = 8u64
-const STUB_END: u64 = 9u64
-const IMAGE_BASE: u64 = 10u64
-const IMAGE_PTR: u64 = 11u64
-const IMAGE_SIZE: u64 = 12u64
 const QUEUED: u64 = 13u64
 const TOTAL: u64 = 14u64
 const BLOCK_COUNT: u64 = 15u64
@@ -46,31 +42,15 @@ extern service Host {
 }
 
 @overflow(wrap)
-@export("layout")
-pub fn layout(base: u64, size: u64, pointer: u32, stub_size: u64) {
-    provide { std.Unsafe } {
-        let root = std.ffi.Ptr.from_raw<u64>(ANCHOR).read();
-        let wb = std.ffi.MutPtr.from_raw<u64>(root + IMAGE_BASE * 8u64);
-        wb.write(base);
-        let ws = std.ffi.MutPtr.from_raw<u64>(root + IMAGE_SIZE * 8u64);
-        ws.write(size);
-        let wp = std.ffi.MutPtr.from_raw<u64>(root + IMAGE_PTR * 8u64);
-        wp.write(pointer.to_u64());
-        let we = std.ffi.MutPtr.from_raw<u64>(root + STUB_END * 8u64);
-        we.write(sat_add(S_CODE_BASE, stub_size))
-    }
-}
-
-@overflow(wrap)
 @export("bump_hot")
-pub fn bump_hot(mut ws: [u64], pc: u32) -> u64 {
-    // Preserve the original Number multiplication before truncation.
+pub fn bump_hot(mut ws: [u8], pc: u32) -> u64 requires ws.len() >= WORKSPACE_BYTES + 8u64 {
+// Preserve the original Number multiplication before truncation.
     // Large PCs can round across a bucket boundary.
     let p = (pc.to_u64() / 4u64).to_f64() * HASH_MULTIPLIER.to_f64();
     let product = p.to_i64();
     let index = (product.to_u64() & WORD) / 65536u64;
     let address = HOT + index;
-    let n = byte_get(ws, address);
+    let n = byte_get(mut ws, address);
     if n < 255u64 { byte_set(mut ws, address, n + 1u64) };
     n + 1u64
 }
@@ -79,27 +59,33 @@ pub fn bump_hot(mut ws: [u64], pc: u32) -> u64 {
 fn bloom_slot(pc: u64) -> u64 { BLOOM / 8u64 + (pc / 256u64 & 8191u64) }
 
 @overflow(wrap)
-fn bloom_bit(mut ws: [u64], pc: u64) -> u64 { pow2(mut ws, pc / 4u64 & 63u64) }
+fn bloom_bit(mut ws: [u8], pc: u64) -> u64 { pow2(mut ws, pc / 4u64 & 63u64) }
 
 @overflow(wrap)
-@export("is_compiled")
-pub fn is_compiled(mut ws: [u64], pc: u64) -> bool needs { Host } {
+fn is_compiled_impl(mut ws: [u8], pc: u64) -> bool needs { Host } {
     let slot = bloom_slot(pc);
     let b = bloom_bit(mut ws, pc);
-    if (ws[slot] & b) == 0u64 { return false };
+    if (cell_get(mut ws, slot) & b) == 0u64 { return false };
     Host.has_entry(pc)
 }
 
 @overflow(wrap)
+@export("is_compiled")
+pub fn is_compiled(mut ws: [u8], pc: u64) -> bool needs { Host } requires ws.len() >= WORKSPACE_BYTES + 8u64 {
+is_compiled_impl(mut ws, pc)
+}
+
+
+@overflow(wrap)
 @export("publish")
-pub fn publish(mut ws: [u64]) -> u64 needs { Host } {
-    let count = ws[BLOCK_COUNT] & 127u64;
+pub fn publish(mut ws: [u8]) -> u64 needs { Host } requires ws.len() >= WORKSPACE_BYTES + 8u64 {
+let count = cell_get(mut ws, BLOCK_COUNT) & 127u64;
     for i in 0u64..count {
-        let b = ws[ORDER + i];
-        let pc = ws[b];
+        let b = cell_get(mut ws, ORDER + i);
+        let pc = cell_get(mut ws, b);
         let slot = bloom_slot(pc);
         let bitv = bloom_bit(mut ws, pc);
-        let old = ws[slot];
+        let old = cell_get(mut ws, slot);
         save(mut ws, slot, old | bitv);
         Host.publish_entry(pc, i)
     };
@@ -107,40 +93,40 @@ pub fn publish(mut ws: [u64]) -> u64 needs { Host } {
 }
 
 @overflow(wrap)
-fn in_region(mut ws: [u64], pc: u64) -> bool {
-    let low = ws[LOW];
-    let high = ws[HIGH];
+fn in_region(mut ws: [u8], pc: u64) -> bool {
+    let low = cell_get(mut ws, LOW);
+    let high = cell_get(mut ws, HIGH);
     pc >= low && pc < high && (pc & 3u64) == 0u64
 }
 
 fn block_at(index: u64) -> u64 { BLOCKS + (index & 63u64) * STRIDE }
 
 @overflow(wrap)
-fn slot(mut ws: [u64], pc: u64) -> u64 {
-    let low = ws[LOW];
+fn slot(mut ws: [u8], pc: u64) -> u64 {
+    let low = cell_get(mut ws, LOW);
     SLOTS + (wrap_sub(pc, low) / 4u64 & 4095u64)
 }
 
 @overflow(wrap)
-fn block_for(mut ws: [u64], pc: u64) -> u64 {
+fn block_for(mut ws: [u8], pc: u64) -> u64 {
     let s = slot(mut ws, pc);
-    let tag = ws[s];
-    let epoch = ws[EPOCH];
+    let tag = cell_get(mut ws, s);
+    let epoch = cell_get(mut ws, EPOCH);
     if tag >= epoch { block_at(tag) } else { 0u64 }
 }
 
 @overflow(wrap)
-fn enqueue(mut ws: [u64], pc: u64) needs { Host } {
-    let index = ws[QUEUED];
+fn enqueue(mut ws: [u8], pc: u64) needs { Host } {
+    let index = cell_get(mut ws, QUEUED);
     if index < MAX_REGION_BLOCKS {
         if in_region(mut ws, pc) {
             let existing = block_for(mut ws, pc);
             if existing == 0u64 {
-                let compiled = is_compiled(mut ws, pc);
+                let compiled = is_compiled_impl(mut ws, pc);
                 if !compiled {
                     let b = block_at(index);
                     let s = slot(mut ws, pc);
-                    let epoch = ws[EPOCH];
+                    let epoch = cell_get(mut ws, EPOCH);
                     save(mut ws, s, epoch | index);
                     save(mut ws, b, pc);
                     save(mut ws, b + TERM, INVALID);
@@ -163,11 +149,11 @@ fn live(d: Decoded) -> u64 {
 }
 
 @overflow(wrap)
-fn accumulate(mut ws: [u64], regs: u64, effects: u64) {
-    let old_r = ws[REGISTERS];
+fn accumulate(mut ws: [u8], regs: u64, effects: u64) {
+    let old_r = cell_get(mut ws, REGISTERS);
     save(mut ws, REGISTERS, old_r | regs);
     if effects != 0u64 {
-        let old_e = ws[EFFECTS];
+        let old_e = cell_get(mut ws, EFFECTS);
         save(mut ws, EFFECTS, old_e | effects)
     }
 }
@@ -192,9 +178,9 @@ fn branch_target(kind: u64, w: u64, pc: u64) -> u64 {
 // Mach-O __stubs consists of ADRP X16, LDR X16, BR X16. Keep the GOT
 // address, never a constant callee. Emission checks the live pointer.
 @overflow(wrap)
-fn stub_got(mut ws: [u64], target: u64) -> u64 needs { Host } {
-    if target < ws[CODE_MIN] { return 0u64 };
-    let code_max = ws[CODE_MAX];
+fn stub_got(mut ws: [u8], target: u64) -> u64 needs { Host } {
+    if target < cell_get(mut ws, CODE_MIN) { return 0u64 };
+    let code_max = cell_get(mut ws, CODE_MAX);
     if sat_add(target, 12u64) > code_max || (target & 3u64) != 0u64 { return 0u64 };
     let page = read_code(target);
     if (page & 2667577375u64) != 2415919120u64 { return 0u64 };
@@ -206,11 +192,11 @@ fn stub_got(mut ws: [u64], target: u64) -> u64 needs { Host } {
 }
 
 @overflow(wrap)
-fn got_target(mut ws: [u64], address: u64) -> u64 needs { Host } {
-    let base = ws[IMAGE_BASE];
+fn got_target(mut ws: [u8], address: u64) -> u64 needs { Host } {
+    let base = cell_get(mut ws, IMAGE_BASE);
     let offset = wrap_sub(address, base);
-    let ptr = ws[IMAGE_PTR];
-    let size = ws[IMAGE_SIZE];
+    let ptr = cell_get(mut ws, IMAGE_PTR);
+    let size = cell_get(mut ws, IMAGE_SIZE);
     if ptr == 0u64 || address < base || sat_add(offset, 8u64) > size {
         0u64
     } else {
@@ -221,7 +207,7 @@ fn got_target(mut ws: [u64], address: u64) -> u64 needs { Host } {
 // Only commit liveness once RET X30 is seen. A branch, an unsupported
 // instruction, or any write to X30 disqualifies the whole candidate.
 @overflow(wrap)
-fn capture_leaf(mut ws: [u64], b: u64, target: u64, limit: u64, at: u64) needs { Host } {
+fn capture_leaf(mut ws: [u8], b: u64, target: u64, limit: u64, at: u64) needs { Host } {
     let p = Probe { status: 0u64, count: 0u64, regs: 0u64, effects: 0u64 };
     for i in 0u64..MAX_LEAF_INLINE {
         if p.status == 0u64 {
@@ -258,14 +244,14 @@ fn capture_leaf(mut ws: [u64], b: u64, target: u64, limit: u64, at: u64) needs {
 }
 
 @overflow(wrap)
-fn plan_call(mut ws: [u64], index: u64, kind: u64, target: u64, follow: u64) needs { Host } {
+fn plan_call(mut ws: [u8], index: u64, kind: u64, target: u64, follow: u64) needs { Host } {
     let b = block_at(index);
     let got = stub_got(mut ws, target);
     let at = LEAVES + (index & 63u64) * MAX_LEAF_INLINE;
     if got != 0u64 {
         save(mut ws, b + GOT, got);
         accumulate(mut ws, 65536u64 | 281474976710656u64, READ_MEMORY); // X16
-        let stub_end = ws[STUB_END];
+        let stub_end = cell_get(mut ws, STUB_END);
         if kind == LINK && stub_end > S_CODE_BASE {
             let value = got_target(mut ws, got);
             if value >= S_CODE_BASE && value < stub_end && (value & 3u64) == 0u64 {
@@ -273,8 +259,8 @@ fn plan_call(mut ws: [u64], index: u64, kind: u64, target: u64, follow: u64) nee
             }
         }
     } else {
-        let code_min = ws[CODE_MIN];
-        let code_max = ws[CODE_MAX];
+        let code_min = cell_get(mut ws, CODE_MIN);
+        let code_max = cell_get(mut ws, CODE_MAX);
         if kind == LINK && target >= code_min && target < code_max &&
            target != follow && (target & 3u64) == 0u64 {
             capture_leaf(mut ws, b, target, code_max, at)
@@ -283,10 +269,10 @@ fn plan_call(mut ws: [u64], index: u64, kind: u64, target: u64, follow: u64) nee
 }
 
 @overflow(wrap)
-fn discover(mut ws: [u64], index: u64) needs { Host } {
+fn discover(mut ws: [u8], index: u64) needs { Host } {
     let b = block_at(index);
-    let start = ws[b];
-    let first = ws[TOTAL] & 511u64;
+    let start = cell_get(mut ws, b);
+    let first = cell_get(mut ws, TOTAL) & 511u64;
     save(mut ws, b + OFFSET, first);
     save(mut ws, b + TERM, FALL);
     save(mut ws, b + TARGET, 0u64);
@@ -296,12 +282,12 @@ fn discover(mut ws: [u64], index: u64) needs { Host } {
     let limit = sat_sub(MAX_REGION_INSNS, first);
     while i < limit {
         let pc = wrap_add(start, wrap_mul(i, 4u64));
-        let high = ws[HIGH];
+        let high = cell_get(mut ws, HIGH);
         if pc >= high { break };
         if i != 0u64 {
             let existing = block_for(mut ws, pc);
             if existing != 0u64 { break };
-            let compiled = is_compiled(mut ws, pc);
+            let compiled = is_compiled_impl(mut ws, pc);
             if compiled { break }
         };
         let w = read_code(pc);
@@ -320,17 +306,17 @@ fn discover(mut ws: [u64], index: u64) needs { Host } {
         };
         i = i + 1u64
     };
-    let length = wrap_sub(ws[TOTAL], first);
+    let length = wrap_sub(cell_get(mut ws, TOTAL), first);
     let follow = wrap_add(start, wrap_mul(length, 4u64));
     save(mut ws, b + LENGTH, length);
     save(mut ws, b + FOLLOW, follow);
-    let kind = ws[b + TERM];
-    let target = ws[b + TARGET];
+    let kind = cell_get(mut ws, b + TERM);
+    let target = cell_get(mut ws, b + TARGET);
     if kind == LINK || (kind == JUMP && !in_region(mut ws, target)) {
         plan_call(mut ws, index, kind, target, follow)
     };
     let conditional = kind >= COMPARE_BRANCH && kind <= CONDITIONAL;
-    let got = ws[b + GOT];
+    let got = cell_get(mut ws, b + GOT);
     if (kind == JUMP || conditional) && got == 0u64 { enqueue(mut ws, target) };
     if conditional || kind == FALL || kind == LINK || kind == INDIRECT_LINK {
         enqueue(mut ws, follow)
@@ -342,11 +328,11 @@ fn discover(mut ws: [u64], index: u64) needs { Host } {
 // stopped traversal, reuse the already validated suffix without reading
 // guest code again. No new entries are allocated during this pass.
 @overflow(wrap)
-fn split(mut ws: [u64], index: u64) {
+fn split(mut ws: [u8], index: u64) {
     let b = block_at(index);
-    if ws[b + TERM] != INVALID {
-        let start = ws[b];
-        let length = ws[b + LENGTH] & 511u64;
+    if cell_get(mut ws, b + TERM) != INVALID {
+        let start = cell_get(mut ws, b);
+        let length = cell_get(mut ws, b + LENGTH) & 511u64;
         let current = b;
         let j = 0u64;
         let steps = sat_sub(length, 1u64);
@@ -356,15 +342,15 @@ fn split(mut ws: [u64], index: u64) {
                 let next = block_for(mut ws, pc);
                 if next != 0u64 {
                     let cur = current;
-                    let delta = wrap_sub(pc, ws[cur]) / 4u64;
-                    let copy = ws[next + TERM] == INVALID;
+                    let delta = wrap_sub(pc, cell_get(mut ws, cur)) / 4u64;
+                    let copy = cell_get(mut ws, next + TERM) == INVALID;
                     if copy {
-                        save(mut ws, next + OFFSET, wrap_add(ws[cur + OFFSET], delta));
-                        save(mut ws, next + LENGTH, wrap_sub(ws[cur + LENGTH], delta));
+                        save(mut ws, next + OFFSET, wrap_add(cell_get(mut ws, cur + OFFSET), delta));
+                        save(mut ws, next + LENGTH, wrap_sub(cell_get(mut ws, cur + LENGTH), delta));
                         let field = 0u64;
                         let fields = LEAF_AT - TERM + 1u64;
                         while field < fields {
-                            save(mut ws, next + TERM + field, ws[cur + TERM + field]);
+                            save(mut ws, next + TERM + field, cell_get(mut ws, cur + TERM + field));
                             field = field + 1u64
                         }
                     };
@@ -383,13 +369,13 @@ fn split(mut ws: [u64], index: u64) {
 }
 
 @overflow(wrap)
-fn order_blocks(mut ws: [u64]) -> u64 {
-    let count = ws[QUEUED] & 127u64;
+fn order_blocks(mut ws: [u8]) -> u64 {
+    let count = cell_get(mut ws, QUEUED) & 127u64;
     for i in 0u64..count { split(mut ws, i) };
     let used = 0u64;
     for i in 0u64..count {
         let b = block_at(i);
-        if ws[b + TERM] != INVALID && ws[b + LENGTH] != 0u64 {
+        if cell_get(mut ws, b + TERM) != INVALID && cell_get(mut ws, b + LENGTH) != 0u64 {
             save(mut ws, ORDER + (used & 63u64), b);
             save(mut ws, b + ORDINAL, used);
             used = wrap_add(used, 1u64)
@@ -400,8 +386,8 @@ fn order_blocks(mut ws: [u64]) -> u64 {
 }
 
 @overflow(wrap)
-fn plan(mut ws: [u64], pc: u64, lo: u64, hi: u64) -> u64 needs { Host } {
-    let epoch = wrap_add(ws[EPOCH], 64u64);
+fn plan(mut ws: [u8], pc: u64, lo: u64, hi: u64) -> u64 needs { Host } {
+    let epoch = wrap_add(cell_get(mut ws, EPOCH), 64u64);
     if epoch == 0u64 {
         for i in 0u64..4096u64 { save(mut ws, SLOTS + i, 0u64) }
     };
@@ -421,9 +407,9 @@ fn plan(mut ws: [u64], pc: u64, lo: u64, hi: u64) -> u64 needs { Host } {
     enqueue(mut ws, pc);
     let i = 0u64;
     while i < MAX_REGION_BLOCKS {
-        if i >= ws[QUEUED] || ws[TOTAL] >= MAX_REGION_INSNS { break };
+        if i >= cell_get(mut ws, QUEUED) || cell_get(mut ws, TOTAL) >= MAX_REGION_INSNS { break };
         discover(mut ws, i);
         i = i + 1u64
     };
-    if ws[TOTAL] == 0u64 { 0u64 } else { order_blocks(mut ws) }
+    if cell_get(mut ws, TOTAL) == 0u64 { 0u64 } else { order_blocks(mut ws) }
 }

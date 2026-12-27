@@ -1,0 +1,895 @@
+// Native Blood APK preparation and inspection CLI.
+// Reads standalone .apk ZIP archives natively, parses the central directory,
+// classifies manifest, multi-DEX, resource table, native library ABIs and
+// launcher icon assets, computes SHA-256, and emits preparation metadata JSON.
+namespace apk_prep;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const EOCD_SIG: u64 = 0x06054b50u64;
+const ZIP64_EOCD_SIG: u64 = 0x06064b50u64;
+const ZIP64_LOCATOR_SIG: u64 = 0x07064b50u64;
+const CENTRAL_SIG: u64 = 0x02014b50u64;
+const LOCAL_SIG: u64 = 0x04034b50u64;
+const MAX_ENTRIES: u64 = 200000u64;
+const MAX_NAME: u64 = 4096u64;
+const MAX_APK_SIZE: u64 = 536870912u64;
+const MAX_DEX_FILES: u64 = 32u64;
+
+pub struct ZipEntry {
+    pub name: str,
+    pub method: u64,
+    pub flags: u64,
+    pub crc: u64,
+    pub compressed: u64,
+    pub uncompressed: u64,
+    pub local_offset: u64,
+}
+
+pub struct ZipArchive {
+    pub entries: Vec<ZipEntry>,
+    pub size: u64,
+    pub central_offset: u64,
+    pub central_size: u64,
+    pub compressed_total: u64,
+    pub uncompressed_total: u64,
+    pub stored_count: u64,
+    pub deflated_count: u64,
+    pub encrypted_count: u64,
+}
+
+pub struct ApkReport {
+    pub path: str,
+    pub name: str,
+    pub id: str,
+    pub sha256: str,
+    pub size: u64,
+    pub entries: u64,
+    pub central_offset: u64,
+    pub central_size: u64,
+    pub stored_entries: u64,
+    pub deflated_entries: u64,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub encrypted_entries: u64,
+    pub has_manifest: bool,
+    pub manifest_count: u64,
+    pub manifest_size: u64,
+    pub has_resources: bool,
+    pub resources_size: u64,
+    pub has_dex: bool,
+    pub has_primary_dex: bool,
+    pub dex_count: u64,
+    pub duplicate_dex: bool,
+    pub dex_files: Vec<str>,
+    pub abis: Vec<str>,
+    pub native_libraries: Vec<str>,
+    pub icons: Vec<str>,
+    pub signed_v1: bool,
+    pub signed_v2: bool,
+    pub compatible: bool,
+    pub issues: Vec<str>,
+    pub warnings: Vec<str>,
+    pub entry_names: Vec<str>,
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+@overflow(wrap)
+pub fn zip_u16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+@overflow(wrap)
+pub fn zip_u32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+pub fn zip_u64(data: [u8], at: u64) -> u64 {
+    zip_u32(data, at) | (zip_u32(data, at + 4u64) << 32u64)
+}
+
+fn range_ok(data: [u8], at: u64, count: u64) -> bool {
+    if at > data.len() { return false }
+    if count > data.len() - at { return false }
+    true
+}
+
+fn range_equal(data: [u8], a: u64, b: u64, count: u64) -> bool {
+    let i = 0u64;
+    while i < count {
+        if data[a + i] != data[b + i] { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+fn find_eocd(data: [u8]) -> Option<u64> {
+    let len = data.len();
+    if len < 22u64 { return .None }
+    let pos = len - 22u64;
+    let floor = if len > 65557u64 { len - 65557u64 } else { 0u64 };
+    while true {
+        if zip_u32(data, pos) == EOCD_SIG {
+            let comment = zip_u16(data, pos + 20u64);
+            if pos + 22u64 + comment == len {
+                return .Some(pos)
+            }
+        };
+        if pos == floor { break }
+        pos = pos - 1u64;
+    };
+    .None
+}
+
+@derive(Copy)
+struct Eocd {
+    count: u64,
+    directory_limit: u64,
+    cd_size: u64,
+    cd_offset: u64,
+}
+
+fn read_eocd(data: [u8], eocd: u64) -> Option<Eocd> {
+    let disk = zip_u16(data, eocd + 4u64);
+    let cd_disk = zip_u16(data, eocd + 6u64);
+    let disk_entries = zip_u16(data, eocd + 8u64);
+    let count = zip_u16(data, eocd + 10u64);
+    let cd_size = zip_u32(data, eocd + 12u64);
+    let cd_offset = zip_u32(data, eocd + 16u64);
+    if disk != 0u64 || cd_disk != 0u64 { return .None }
+    if count == 0xffffu64 || cd_size == 0xffffffffu64 || cd_offset == 0xffffffffu64 {
+        if eocd < 20u64 { return .None }
+        let locator = eocd - 20u64;
+        if zip_u32(data, locator) != ZIP64_LOCATOR_SIG { return .None }
+        if zip_u32(data, locator + 4u64) != 0u64 ||
+            zip_u32(data, locator + 16u64) != 1u64 { return .None }
+        let record = zip_u64(data, locator + 8u64);
+        if !range_ok(data, record, 56u64) { return .None }
+        if zip_u32(data, record) != ZIP64_EOCD_SIG { return .None }
+        if zip_u32(data, record + 16u64) != 0u64 ||
+            zip_u32(data, record + 20u64) != 0u64 { return .None }
+        let total = zip_u64(data, record + 32u64);
+        let size = zip_u64(data, record + 40u64);
+        let offset = zip_u64(data, record + 48u64);
+        return .Some(Eocd {
+            count: total,
+            directory_limit: record,
+            cd_size: size,
+            cd_offset: offset,
+        })
+    };
+    if disk_entries != count { return .None }
+    .Some(Eocd {
+        count: count,
+        directory_limit: eocd,
+        cd_size: cd_size,
+        cd_offset: cd_offset,
+    })
+}
+
+fn parse_extra_sizes(data: [u8], start: u64, len: u64,
+    uncompressed: u64, compressed: u64, local_offset: u64) -> Option<(u64, u64, u64)> {
+    let end = sat_add(start, len);
+    let at = start;
+    while at + 4u64 <= end {
+        let id = zip_u16(data, at);
+        let size = zip_u16(data, at + 2u64);
+        let payload = at + 4u64;
+        if size > end - payload { return .None }
+        if id == 1u64 {
+            let p = payload;
+            let pend = payload + size;
+            let u = uncompressed;
+            let c = compressed;
+            let o = local_offset;
+            if u == 0xffffffffu64 && p + 8u64 <= pend {
+                u = zip_u64(data, p);
+                p = p + 8u64;
+            };
+            if c == 0xffffffffu64 && p + 8u64 <= pend {
+                c = zip_u64(data, p);
+                p = p + 8u64;
+            };
+            if o == 0xffffffffu64 && p + 8u64 <= pend {
+                o = zip_u64(data, p);
+                p = p + 8u64;
+            };
+            return .Some((u, c, o))
+        };
+        at = payload + size;
+    };
+    .Some((uncompressed, compressed, local_offset))
+}
+
+pub fn parse_zip(data: [u8]) -> Option<ZipArchive> {
+    let eocd_opt = find_eocd(data);
+    let .Some(eocd_pos) = eocd_opt else { return .None };
+    let info_opt = read_eocd(data, eocd_pos);
+    let .Some(info) = info_opt else { return .None };
+    if info.count > MAX_ENTRIES { return .None }
+    if info.cd_offset > data.len() { return .None }
+    if info.cd_size > data.len() - info.cd_offset { return .None }
+    if info.directory_limit > data.len() { return .None }
+    let cd_end = info.cd_offset + info.cd_size;
+    if cd_end > info.directory_limit { return .None }
+
+    let entries = Vec.new<ZipEntry>();
+    let at = info.cd_offset;
+    let index = 0u64;
+    let compressed_total = 0u64;
+    let uncompressed_total = 0u64;
+    let stored_count = 0u64;
+    let deflated_count = 0u64;
+    let encrypted_count = 0u64;
+
+    while index < info.count {
+        if cd_end < at + 46u64 || !range_ok(data, at, 46u64) { return .None }
+        if zip_u32(data, at) != CENTRAL_SIG { return .None }
+        let flags = zip_u16(data, at + 8u64);
+        let method = zip_u16(data, at + 10u64);
+        let crc = zip_u32(data, at + 16u64);
+        let compressed = zip_u32(data, at + 20u64);
+        let uncompressed = zip_u32(data, at + 24u64);
+        let name_len = zip_u16(data, at + 28u64);
+        let extra_len = zip_u16(data, at + 30u64);
+        let comment_len = zip_u16(data, at + 32u64);
+        let local_offset = zip_u32(data, at + 42u64);
+        if name_len == 0u64 || name_len > MAX_NAME { return .None }
+        let variable = name_len + extra_len + comment_len;
+        if variable > cd_end - (at + 46u64) { return .None }
+        let next = at + 46u64 + variable;
+        let name_start = at + 46u64;
+        if compressed == 0xffffffffu64 || uncompressed == 0xffffffffu64 ||
+            local_offset == 0xffffffffu64 {
+            let extra_opt = parse_extra_sizes(data, name_start + name_len, extra_len,
+                uncompressed, compressed, local_offset);
+            let .Some(fixed) = extra_opt else { return .None };
+            uncompressed = fixed.0;
+            compressed = fixed.1;
+            local_offset = fixed.2;
+        };
+
+        if method != 0u64 && method != 8u64 { return .None }
+        if method == 0u64 && compressed != uncompressed { return .None }
+        if method == 8u64 {
+            if compressed == 0u64 && uncompressed > 0u64 { return .None }
+            if compressed > 0u64 && uncompressed > compressed * 1032u64 { return .None }
+        };
+        if !range_ok(data, local_offset, 30u64) { return .None }
+        if zip_u32(data, local_offset) != LOCAL_SIG { return .None }
+        let local_flags = zip_u16(data, local_offset + 6u64);
+        let local_method = zip_u16(data, local_offset + 8u64);
+        if local_method != method { return .None }
+        let local_name_len = zip_u16(data, local_offset + 26u64);
+        let local_extra_len = zip_u16(data, local_offset + 28u64);
+        let local_name_start = local_offset + 30u64;
+        if local_name_len != name_len { return .None }
+        if !range_ok(data, local_name_start, local_name_len) { return .None }
+        if !range_equal(data, local_name_start, name_start, name_len) { return .None }
+        let data_start = sat_add(local_name_start, sat_add(local_name_len, local_extra_len));
+        if !range_ok(data, data_start, compressed) { return .None }
+        if (local_flags & 1u64) != 0u64 {
+            encrypted_count = encrypted_count + 1u64;
+        } else if (flags & 1u64) != 0u64 {
+            encrypted_count = encrypted_count + 1u64;
+        };
+
+        let name = std.text.from_utf8_lossy(data[name_start..name_start + name_len]);
+        entries.push(ZipEntry {
+            name: name,
+            method: method,
+            flags: flags,
+            crc: crc,
+            compressed: compressed,
+            uncompressed: uncompressed,
+            local_offset: local_offset,
+        });
+        if method == 0u64 { stored_count = stored_count + 1u64 }
+        else { deflated_count = deflated_count + 1u64 };
+        compressed_total = sat_add(compressed_total, compressed);
+        uncompressed_total = sat_add(uncompressed_total, uncompressed);
+        at = next;
+        index = index + 1u64;
+    };
+    if at != cd_end { return .None }
+    .Some(ZipArchive {
+        entries: entries,
+        size: data.len(),
+        central_offset: info.cd_offset,
+        central_size: info.cd_size,
+        compressed_total: compressed_total,
+        uncompressed_total: uncompressed_total,
+        stored_count: stored_count,
+        deflated_count: deflated_count,
+        encrypted_count: encrypted_count,
+    })
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data);
+    std.enc.hex_32(digest)
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn starts_with_ci(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower(text.byte(i)) != ascii_lower(prefix.byte(i)) { return false }
+    };
+    true
+}
+
+fn ends_with_ci(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() { return false }
+    let off = text.len() - suffix.len();
+    for i in 0..suffix.len() {
+        if ascii_lower(text.byte(off + i)) != ascii_lower(suffix.byte(i)) { return false }
+    };
+    true
+}
+
+fn ci_match_at(text: str, at: u64, needle: str) -> bool {
+    for i in 0..needle.len() {
+        if ascii_lower(text.byte(at + i)) != ascii_lower(needle.byte(i)) {
+            return false
+        }
+    };
+    true
+}
+
+fn contains_ci(text: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if text.len() < needle.len() { return false }
+    let last = text.len() - needle.len();
+    let at = 0u64;
+    while at <= last {
+        if ci_match_at(text, at, needle) { return true }
+        at = at + 1u64;
+    };
+    false
+}
+
+fn basename(path: str) -> str {
+    let cut = 0u64;
+    for i in 0..path.len() {
+        let c = path.byte(i);
+        if c == 47u8 || c == 92u8 { cut = i + 1u64 }
+    };
+    if cut >= path.len() { path.clone() } else { path[cut..path.len()].clone() }
+}
+
+pub fn is_dex_name(name: str) -> bool {
+    if name.len() < 11u64 || name.len() > 4096u64 { return false }
+    if !name.starts_with("classes") || !name.ends_with(".dex") { return false }
+    let digits = name.len() - 11u64;
+    for i in 0..digits {
+        let c = name.byte(7u64 + i);
+        if c < 48u8 || c > 57u8 { return false }
+    };
+    true
+}
+
+pub fn abi_from_library(name: str) -> str {
+    if name.len() < 11u64 { return "" }
+    if !name.starts_with("lib/") || !name.ends_with(".so") { return "" }
+    let slash = 0u64;
+    let i = 4u64;
+    while i < name.len() {
+        if name.byte(i) == 47u8 {
+            slash = i;
+            break
+        };
+        i = i + 1u64;
+    };
+    if slash <= 4u64 { return "" }
+    if slash + 4u64 > name.len() { return "" }
+    name[4u64..slash].clone()
+}
+
+fn is_image_name(name: str) -> bool {
+    ends_with_ci(name, ".png") || ends_with_ci(name, ".webp") ||
+        ends_with_ci(name, ".jpg") || ends_with_ci(name, ".jpeg") ||
+        ends_with_ci(name, ".xml")
+}
+
+pub fn is_icon_asset(name: str) -> bool {
+    if !starts_with_ci(name, "res/") { return false }
+    let base = basename(name);
+    if !is_image_name(base) { return false }
+    if contains_ci(base, "icon") || contains_ci(base, "launcher") { return true }
+    if starts_with_ci(name, "res/mipmap") { return true }
+    false
+}
+
+fn dex_ordinal(name: str) -> u64 {
+    if !is_dex_name(name) { return 0u64 }
+    let digits = name.len() - 11u64;
+    if digits == 0u64 { return 1u64 }
+    let value = 0u64;
+    for i in 0..digits {
+        value = value * 10u64 + (name.byte(7u64 + i).to_u64() - 48u64);
+    };
+    value + 1u64
+}
+
+fn order_dex_files(items: Vec<str>) -> Vec<str> {
+    let ordered = Vec.new<str>();
+    if items.len() < 2u64 {
+        for i in 0..items.len() { ordered.push(items[i].clone()) };
+        return ordered
+    };
+    let max_order = 0u64;
+    for i in 0..items.len() {
+        let order = dex_ordinal(items[i]);
+        if order > max_order { max_order = order }
+    };
+    let want = 1u64;
+    while want <= max_order {
+        for i in 0..items.len() {
+            if dex_ordinal(items[i]) == want {
+                ordered.push(items[i].clone());
+                break
+            }
+        };
+        want = want + 1u64;
+    };
+    ordered
+}
+
+fn has_v2_signature(data: [u8], central_offset: u64) -> bool {
+    if central_offset < 16u64 || central_offset > data.len() { return false }
+    let magic = b"APK Sig Block 42";
+    let start = central_offset - 16u64;
+    for i in 0..16u64 {
+        if data[start + i] != magic[i] { return false }
+    };
+    true
+}
+
+fn add_unique(mut items: Vec<str>, value: str) {
+    for i in 0..items.len() {
+        if items[i] == value { return }
+    };
+    items.push(value.clone());
+}
+
+pub fn inspect_apk(data: [u8], path: str) -> Option<ApkReport> {
+    let archive_opt = parse_zip(data);
+    let .Some(archive) = archive_opt else { return .None };
+
+    let entry_names = Vec.new<str>();
+    let dex_files = Vec.new<str>();
+    let abis = Vec.new<str>();
+    let native_libraries = Vec.new<str>();
+    let icons = Vec.new<str>();
+
+    let manifest_count = 0u64;
+    let manifest_size = 0u64;
+    let has_resources = false;
+    let resources_size = 0u64;
+    let primary_dex_count = 0u64;
+    let signed_v1_manifest = false;
+    let signed_v1_block = false;
+
+    for i in 0..archive.entries.len() {
+        let entry = archive.entries[i];
+        let name = entry.name;
+        entry_names.push(name.clone());
+        if name == "AndroidManifest.xml" {
+            manifest_count = manifest_count + 1u64;
+            if manifest_count == 1u64 { manifest_size = entry.uncompressed }
+        };
+        if name == "resources.arsc" {
+            has_resources = true;
+            resources_size = entry.uncompressed;
+        };
+        if is_dex_name(name) {
+            add_unique(mut dex_files, name);
+            if name == "classes.dex" { primary_dex_count = primary_dex_count + 1u64 }
+        };
+        let abi = abi_from_library(name);
+        if !abi.is_empty() {
+            add_unique(mut abis, abi);
+            add_unique(mut native_libraries, name);
+        };
+        if is_icon_asset(name) {
+            add_unique(mut icons, name);
+        };
+        if name == "META-INF/MANIFEST.MF" { signed_v1_manifest = true };
+        if name.starts_with("META-INF/") &&
+            (ends_with_ci(name, ".SF") || ends_with_ci(name, ".RSA") ||
+                ends_with_ci(name, ".DSA") || ends_with_ci(name, ".EC")) {
+            signed_v1_block = true
+        };
+    };
+
+    dex_files.sort();
+    dex_files = order_dex_files(dex_files);
+    abis.sort();
+    native_libraries.sort();
+    icons.sort();
+
+    let has_manifest = manifest_count > 0u64;
+    let has_primary_dex = primary_dex_count > 0u64;
+    let dex_count = dex_files.len();
+    let duplicate_dex = primary_dex_count > 1u64;
+    let has_dex = dex_count > 0u64;
+    let signed_v1 = signed_v1_manifest && signed_v1_block;
+    let signed_v2 = has_v2_signature(data, archive.central_offset);
+
+    let issues = Vec.new<str>();
+    if !has_manifest {
+        issues.push("missing AndroidManifest.xml");
+    } else if manifest_count > 1u64 {
+        issues.push("duplicate AndroidManifest.xml");
+    };
+    if !has_dex {
+        issues.push("missing classes.dex");
+    } else if !has_primary_dex {
+        issues.push("missing primary classes.dex");
+    };
+    if duplicate_dex { issues.push("duplicate classes.dex") };
+    if archive.encrypted_count > 0u64 { issues.push("encrypted ZIP entries are not supported") };
+    if dex_count > MAX_DEX_FILES {
+        issues.push("too many DEX files (${dex_count} > 32)");
+    };
+    if archive.size > MAX_APK_SIZE { issues.push("APK exceeds 512 MiB") };
+
+    let warnings = Vec.new<str>();
+    if native_libraries.len() > 0u64 {
+        warnings.push("contains native libraries");
+    };
+
+    let compatible = issues.len() == 0u64;
+    let digest = sha256_hex(data);
+    let id = "apk-${digest[0..32u64]}";
+
+    .Some(ApkReport {
+        path: path.clone(),
+        name: basename(path),
+        id: id,
+        sha256: digest,
+        size: archive.size,
+        entries: archive.entries.len(),
+        central_offset: archive.central_offset,
+        central_size: archive.central_size,
+        stored_entries: archive.stored_count,
+        deflated_entries: archive.deflated_count,
+        compressed_size: archive.compressed_total,
+        uncompressed_size: archive.uncompressed_total,
+        encrypted_entries: archive.encrypted_count,
+        has_manifest: has_manifest,
+        manifest_count: manifest_count,
+        manifest_size: manifest_size,
+        has_resources: has_resources,
+        resources_size: resources_size,
+        has_dex: has_dex,
+        has_primary_dex: has_primary_dex,
+        dex_count: dex_count,
+        duplicate_dex: duplicate_dex,
+        dex_files: dex_files,
+        abis: abis,
+        native_libraries: native_libraries,
+        icons: icons,
+        signed_v1: signed_v1,
+        signed_v2: signed_v2,
+        compatible: compatible,
+        issues: issues,
+        warnings: warnings,
+        entry_names: entry_names,
+    })
+}
+
+fn hex_digit(v: u8) -> str {
+    let digits = "0123456789abcdef";
+    let i = if v < 16u8 { v.to_u64() } else { 0u64 };
+    digits[i..i + 1u64].clone()
+}
+
+fn json_escape_append(mut out: str, s: str) {
+    out.push("\"");
+    let i = 0u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        if c == 34u8 {
+            out.push("\\\"");
+            i = i + 1u64;
+        } else if c == 92u8 {
+            out.push("\\\\");
+            i = i + 1u64;
+        } else if c == 8u8 {
+            out.push("\\b");
+            i = i + 1u64;
+        } else if c == 12u8 {
+            out.push("\\f");
+            i = i + 1u64;
+        } else if c == 10u8 {
+            out.push("\\n");
+            i = i + 1u64;
+        } else if c == 13u8 {
+            out.push("\\r");
+            i = i + 1u64;
+        } else if c == 9u8 {
+            out.push("\\t");
+            i = i + 1u64;
+        } else if c < 32u8 {
+            out.push("\\u00");
+            out.push(hex_digit((c >> 4u8) & 15u8));
+            out.push(hex_digit(c & 15u8));
+            i = i + 1u64;
+        } else {
+            let start = i;
+            while i < s.len() {
+                let d = s.byte(i);
+                if d < 32u8 || d == 34u8 || d == 92u8 { break }
+                i = i + 1u64;
+            };
+            out.push(s[start..i].clone());
+        };
+    };
+    out.push("\"");
+}
+
+fn json_kv_str(mut out: str, first: bool, key: str, value: str) -> bool {
+    if !first { out.push(",") };
+    json_escape_append(mut out, key);
+    out.push(":");
+    json_escape_append(mut out, value);
+    false
+}
+
+fn json_kv_num(mut out: str, first: bool, key: str, value: u64) -> bool {
+    if !first { out.push(",") };
+    json_escape_append(mut out, key);
+    out.push(":");
+    std.text.push_u64(mut out, value);
+    false
+}
+
+priv fn json_kv_bool(mut out: str, first: bool, key: str, value: bool) -> bool {
+    if !first { out.push(",") };
+    json_escape_append(mut out, key);
+    out.push(":");
+    if value { out.push("true") } else { out.push("false") };
+    false
+}
+
+fn json_kv_raw(mut out: str, first: bool, key: str, raw: str) -> bool {
+    if !first { out.push(",") };
+    json_escape_append(mut out, key);
+    out.push(":");
+    out.push(raw);
+    false
+}
+
+fn json_kv_null(mut out: str, first: bool, key: str) -> bool {
+    if !first { out.push(",") };
+    json_escape_append(mut out, key);
+    out.push(":null");
+    false
+}
+
+fn json_array_str(items: Vec<str>) -> str {
+    let out = "[";
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") };
+        json_escape_append(mut out, items[i]);
+    };
+    out.push("]");
+    out
+}
+
+pub fn report_json(report: ApkReport) -> str {
+    let out = "{";
+    let first = true;
+    first = json_kv_str(mut out, first, "path", report.path);
+    first = json_kv_str(mut out, first, "file", report.path);
+    first = json_kv_str(mut out, first, "name", report.name);
+    first = json_kv_str(mut out, first, "platform", "android");
+    first = json_kv_str(mut out, first, "format", "apk");
+    first = json_kv_str(mut out, first, "kind", "APK");
+    first = json_kv_str(mut out, first, "engine", "APK");
+    first = json_kv_str(mut out, first, "id", report.id);
+    first = json_kv_str(mut out, first, "sha256", report.sha256);
+    first = json_kv_str(mut out, first, "digest", report.sha256);
+    first = json_kv_str(mut out, first, "revision", report.sha256);
+    first = json_kv_num(mut out, first, "size", report.size);
+    first = json_kv_num(mut out, first, "bytes", report.size);
+    first = json_kv_num(mut out, first, "entries", report.entries);
+    first = json_kv_num(mut out, first, "entryCount", report.entries);
+    first = json_kv_num(mut out, first, "storedEntries", report.stored_entries);
+    first = json_kv_num(mut out, first, "deflatedEntries", report.deflated_entries);
+    first = json_kv_num(mut out, first, "compressedSize", report.compressed_size);
+    first = json_kv_num(mut out, first, "uncompressedSize", report.uncompressed_size);
+    first = json_kv_num(mut out, first, "encryptedEntries", report.encrypted_entries);
+    first = json_kv_bool(mut out, first, "hasManifest", report.has_manifest);
+    first = json_kv_bool(mut out, first, "hasAndroidManifest", report.has_manifest);
+    first = json_kv_bool(mut out, first, "manifest", report.has_manifest);
+    if report.has_manifest {
+        first = json_kv_str(mut out, first, "manifestPath", "AndroidManifest.xml");
+    } else {
+        first = json_kv_null(mut out, first, "manifestPath");
+    };
+    first = json_kv_num(mut out, first, "manifestSize", report.manifest_size);
+    first = json_kv_bool(mut out, first, "hasResources", report.has_resources);
+    first = json_kv_bool(mut out, first, "resources", report.has_resources);
+    if report.has_resources {
+        first = json_kv_str(mut out, first, "resourcesPath", "resources.arsc");
+    } else {
+        first = json_kv_null(mut out, first, "resourcesPath");
+    };
+    first = json_kv_num(mut out, first, "resourcesSize", report.resources_size);
+    first = json_kv_bool(mut out, first, "hasDex", report.has_dex);
+    first = json_kv_bool(mut out, first, "hasPrimaryDex", report.has_primary_dex);
+    first = json_kv_bool(mut out, first, "dexPresent", report.has_dex);
+    first = json_kv_num(mut out, first, "dexCount", report.dex_count);
+    first = json_kv_raw(mut out, first, "dex", json_array_str(report.dex_files));
+    first = json_kv_raw(mut out, first, "dexFiles", json_array_str(report.dex_files));
+    first = json_kv_raw(mut out, first, "abis", json_array_str(report.abis));
+    first = json_kv_raw(mut out, first, "nativeLibraries", json_array_str(report.native_libraries));
+    first = json_kv_raw(mut out, first, "nativeLibs", json_array_str(report.native_libraries));
+    first = json_kv_num(mut out, first, "nativeLibCount", report.native_libraries.len());
+    first = json_kv_bool(mut out, first, "hasNativeLibs", report.native_libraries.len() > 0u64);
+    first = json_kv_raw(mut out, first, "icons", json_array_str(report.icons));
+    first = json_kv_num(mut out, first, "iconCount", report.icons.len());
+    if report.icons.len() > 0u64 {
+        first = json_kv_str(mut out, first, "icon", report.icons[0]);
+    } else {
+        first = json_kv_null(mut out, first, "icon");
+    };
+    let signed = report.signed_v1 || report.signed_v2;
+    first = json_kv_bool(mut out, first, "signed", signed);
+    first = json_kv_bool(mut out, first, "signedV1", report.signed_v1);
+    first = json_kv_bool(mut out, first, "signedV2", report.signed_v2);
+
+    let zip = "{";
+    let zf = true;
+    zf = json_kv_bool(mut zip, zf, "valid", true);
+    zf = json_kv_num(mut zip, zf, "entries", report.entries);
+    zf = json_kv_num(mut zip, zf, "storedEntries", report.stored_entries);
+    zf = json_kv_num(mut zip, zf, "deflatedEntries", report.deflated_entries);
+    zf = json_kv_num(mut zip, zf, "compressedSize", report.compressed_size);
+    zf = json_kv_num(mut zip, zf, "uncompressedSize", report.uncompressed_size);
+    zf = json_kv_num(mut zip, zf, "centralDirectoryOffset", report.central_offset);
+    zf = json_kv_num(mut zip, zf, "centralDirectorySize", report.central_size);
+    let _ = zf;
+    zip.push("}");
+    first = json_kv_raw(mut out, first, "zip", zip);
+
+    let sig = "{";
+    let sf = true;
+    sf = json_kv_bool(mut sig, sf, "signed", signed);
+    sf = json_kv_bool(mut sig, sf, "v1", report.signed_v1);
+    sf = json_kv_bool(mut sig, sf, "v2", report.signed_v2);
+    let _ = sf;
+    sig.push("}");
+    first = json_kv_raw(mut out, first, "signature", sig);
+
+    let compat = "{";
+    let cf = true;
+    cf = json_kv_bool(mut compat, cf, "compatible", report.compatible);
+    cf = json_kv_bool(mut compat, cf, "ok", report.compatible);
+    let status = if report.compatible { "compatible" } else { "incompatible" };
+    cf = json_kv_str(mut compat, cf, "status", status);
+    cf = json_kv_bool(mut compat, cf, "hasManifest", report.has_manifest);
+    cf = json_kv_bool(mut compat, cf, "hasResources", report.has_resources);
+    cf = json_kv_bool(mut compat, cf, "hasDex", report.has_dex);
+    cf = json_kv_bool(mut compat, cf, "hasPrimaryDex", report.has_primary_dex);
+    cf = json_kv_num(mut compat, cf, "dexCount", report.dex_count);
+    cf = json_kv_raw(mut compat, cf, "abis", json_array_str(report.abis));
+    cf = json_kv_bool(mut compat, cf, "nativeLibraries", report.native_libraries.len() > 0u64);
+    cf = json_kv_raw(mut compat, cf, "issues", json_array_str(report.issues));
+    cf = json_kv_raw(mut compat, cf, "warnings", json_array_str(report.warnings));
+    let _ = cf;
+    compat.push("}");
+    first = json_kv_bool(mut out, first, "compatible", report.compatible);
+    first = json_kv_raw(mut out, first, "compat", compat);
+    first = json_kv_raw(mut out, first, "issues", json_array_str(report.issues));
+    first = json_kv_raw(mut out, first, "warnings", json_array_str(report.warnings));
+    first = json_kv_raw(mut out, first, "entryNames", json_array_str(report.entry_names));
+    let _ = first;
+    out.push("}");
+    out
+}
+
+fn print_line(text: str) needs { std.sys.Host } {
+    let ok = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    let _ = ok;
+}
+
+fn print_error(text: str) needs { std.sys.Host } {
+    std.sys.Stdio.eprintln(text);
+}
+
+fn usage() -> str {
+    "Usage: apk-prep [options] <file.apk>...\n\nOptions:\n  --json, --describe  Emit preparation metadata JSON (default)\n  --check-compat      Emit compatibility metadata; exit 1 if incompatible\n  -h, --help          Show this help\n  -V, --version       Show version\n"
+}
+
+fn version() -> str {
+    "apk-prep 1.0.0 (blood native)"
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let result = try {
+        let bytes = std.sys.Fs.read(path)?;
+        Option.Some(bytes)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    };
+    result
+}
+
+fn dispatch(args: [str]) -> u8 needs { std.sys.Host } {
+    let check_compat = false;
+    let files = Vec.new<str>();
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" || arg == "--describe" || arg == "--compact" || arg == "-j" {
+            // JSON metadata is the default output format.
+        } else if arg == "--check-compat" || arg == "--compat" {
+            check_compat = true;
+        } else if arg == "-h" || arg == "--help" || arg == "help" {
+            print_line(usage());
+            return 0u8;
+        } else if arg == "-V" || arg == "--version" || arg == "version" {
+            print_line(version());
+            return 0u8;
+        } else if arg.starts_with("-") {
+            print_error("apk-prep: unknown option: ${arg}");
+            print_error(usage());
+            return 2u8;
+        } else {
+            files.push(arg.clone());
+        };
+        i = i + 1u64;
+    };
+    if files.len() == 0u64 {
+        print_error(usage());
+        return 2u8;
+    };
+    for i in 0..files.len() {
+        if !ends_with_ci(files[i], ".apk") {
+            print_error("apk-prep: supply local .apk files, e.g. apk-prep --json /path/to/Example.apk");
+            return 2u8;
+        };
+    };
+    let incompatible = false;
+    for i in 0..files.len() {
+        let path = files[i];
+        let bytes_opt = read_file(path);
+        let .Some(bytes) = bytes_opt else {
+            print_error("apk-prep: cannot read APK: ${path}");
+            return 1u8;
+        };
+        let report_opt = inspect_apk(bytes, path);
+        let .Some(report) = report_opt else {
+            print_error("apk-prep: invalid ZIP archive: ${path}");
+            return 1u8;
+        };
+        if check_compat && !report.compatible { incompatible = true };
+        print_line(report_json(report));
+    };
+    if incompatible { return 1u8 }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    dispatch(args)
+}

@@ -523,7 +523,7 @@ test('ios-worker.mjs schedules bounded periodic TimelineView ticks and respects 
   const source = await readFile('web/ios-worker.mjs', 'utf8')
   assert.match(source, /function armTimelines\(\)/)
   assert.match(source, /runtime\.timelineIntervalMs/)
-  assert.match(source, /Math\.max\(100,Math\.min\(3600000/)
+  assert.match(source, /iosCore\.timeline_interval_ms/)
   assert.match(source, /runtime\.tickTimelines/)
   assert.match(source, /pauseMedia\(\)\{settings\.paused=true;cancelFrame\(\);cancelTimeline\(\)\}/)
   assert.match(source, /resumeMedia\(\)\{settings\.paused=false;armTimelines\(\)\}/)

@@ -3,6 +3,18 @@ import {fixed} from './ios-oil'
 import type {Element,Scene,SceneArgs} from './ios-scene'
 import type {Hit,Paint} from './paint'
 import type {Touch} from './types'
+import makeWebIosDateCore from '../runtime/wasm/web-ios-date-core.mjs'
+
+const dateCore=makeWebIosDateCore({})
+
+// Normalize the canonical civil date/time produced by the picker before it is
+// committed to the guest. Unknown shapes keep the original text so legacy
+// formats are never lost.
+function dateCommitText(text:string):string {
+  if(!text)return text
+  const normalized=String(dateCore.date_normalize_iso(text))
+  return normalized||text
+}
 
 // One local draft per session. Oil owns the civil date, range, controls
 // and gesture geometry. Only a confirmed edit crosses the worker bridge.
@@ -38,12 +50,13 @@ export class DatePanel {
   private update(text?:string){
     const draft=this.draft
     if(!draft)return
+    const committed=text===undefined?undefined:dateCommitText(text)
     // A resize can replace action IDs. A quick Done waits for the new
     // worker frame to identify the binding before posting exactly once.
-    if(text&&draft.rebuild)draft.confirmed=text
-    else if(text!==undefined){
+    if(committed&&draft.rebuild)draft.confirmed=committed
+    else if(committed!==undefined){
       this.reset()
-      if(text)this.submit(draft.node,text)
+      if(committed)this.submit(draft.node,committed)
     }
     this.repaint()
   }

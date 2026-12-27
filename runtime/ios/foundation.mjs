@@ -9,6 +9,7 @@ import { hostedHost, motionMessage } from './hosted.mjs'
 import { calendarDispatch, calendarHost, calendarMessage } from './calendar.mjs'
 import { numberHost } from './numbers.mjs'
 import makeFoundation from '../wasm/foundation.mjs'
+import makeIosRuntimeHelpers from '../wasm/ios-runtime-helpers.mjs'
 import { authHost } from './auth.mjs'
 import { closeWebSockets, serviceHost, webSocketMessage } from './services.mjs'
 import { BundleResources,bundleMessage,decodedResource } from './resources.mjs'
@@ -29,6 +30,29 @@ import { cryptoKitImport, cryptoKitMessage, isCryptoKitClass } from './cryptokit
 import { cleanupNetwork, isNetworkClass, networkImport, networkMessage } from './network.mjs'
 import { cleanupSqlite, sqlite3Import } from './sqlite3.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
+// Pure normalization/lookup rules shared with UIKit live in Blood. Memoize
+// the small flag tables so repeated regex construction stays allocation-light.
+const iosHelpers = makeIosRuntimeHelpers({})
+const regexFlagCache = new Map()
+const regexMatchFlagCache = new Map()
+function normalizedRegexFlags(flags) {
+  let normalized = regexFlagCache.get(flags)
+  if (normalized === undefined) {
+    normalized = iosHelpers.regex_normalize_flags(flags)
+    if (normalized === '!') normalized = flags
+    if (regexFlagCache.size < 256) regexFlagCache.set(flags, normalized)
+  }
+  return normalized
+}
+function iteratorRegexFlags(flags) {
+  let normalized = regexMatchFlagCache.get(flags)
+  if (normalized === undefined) {
+    normalized = iosHelpers.regex_match_flags(flags)
+    if (normalized === '!') normalized = flags
+    if (regexMatchFlagCache.size < 256) regexMatchFlagCache.set(flags, normalized)
+  }
+  return normalized
+}
 function expandReplacement(template, match, captures, input, offset) {
   let out = ''
   for (let i = 0; i < template.length; i++) {
@@ -72,13 +96,9 @@ const DURATION_UNITS = [
   { key: 'minute', bit: 64, seconds: 60, abbr: 'm', short: 'min', full: 'minute' },
   { key: 'second', bit: 128, seconds: 1, abbr: 's', short: 'sec', full: 'second' },
 ]
-const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
-  'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen']
-const TENS_WORDS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety']
 function spellNumber(n) {
-  if (n < 20) return NUMBER_WORDS[n]
-  if (n < 100) return TENS_WORDS[Math.floor(n / 10)] + (n % 10 ? '-' + NUMBER_WORDS[n % 10] : '')
-  return String(n)
+  if (!Number.isInteger(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) return String(n)
+  return iosHelpers.spell_number(n)
 }
 function formatDuration(seconds, cfg = {}) {
   if (!Number.isFinite(seconds)) return ''
@@ -86,7 +106,7 @@ function formatDuration(seconds, cfg = {}) {
   const total = Math.round(Math.abs(seconds))
   const style = Number(cfg.unitsStyle) || 0
   const rawMask = Number(cfg.allowedUnits) || 0
-  const mask = rawMask || (4 | 8 | 16 | 32 | 64 | 128)
+  const mask = Number(iosHelpers.duration_mask(rawMask || 0))
   const zeroBehavior = cfg.zeroFormattingBehavior === undefined ? 2 : Number(cfg.zeroFormattingBehavior)
   if (total === 0 && (zeroBehavior & 8) !== 0) return ''
   const selected = DURATION_UNITS.filter(unit => (mask & unit.bit) !== 0)
@@ -261,15 +281,15 @@ function foundationRuntime(g) {
       g.call(pc,{0:lo,1:hi,2:start,3:end,4:start,5:fullEnd,6:stop,20:context,21:0})
     },
     make_regex:(i,flags,recover)=>{
-      try{return pin(new RegExp(get(i),get(flags)))}
+      const rawFlags=get(flags)
+      const normalized=typeof rawFlags==='string'?normalizedRegexFlags(rawFlags):rawFlags
+      try{return pin(new RegExp(get(i),normalized))}
       catch(error){if(!recover)throw error;return 0}
     },
     regex_iterator:(i,pattern)=>{
       const input=get(i)
       const p=get(pattern)
-      let flags=p.flags
-      if(!p.global)flags+='g'
-      if(!p.hasIndices)flags+='d'
+      const flags=iteratorRegexFlags(p.flags)
       const compiled=flags===p.flags?p:new RegExp(p.source,flags)
       return pin(input.matchAll(compiled))
     },
@@ -442,6 +462,20 @@ export class Foundation extends Clipboard {
     cleanupSqlite(this)
     this.foundation?.run('clear_foundation')
     super.close()
+  }
+  normalizeLocale(tag=this.options?.locale) {
+    const source=String(tag??'')
+    const normalized=iosHelpers.normalize_locale(source)||source
+    return {
+      locale:normalized,
+      language:iosHelpers.locale_language(normalized),
+      region:iosHelpers.locale_region(normalized),
+      script:iosHelpers.locale_script(normalized),
+      rtl:iosHelpers.locale_is_rtl(normalized),
+    }
+  }
+  urlKind(url) {
+    return iosHelpers.url_kind(String(url??''))
   }
   snapshotKeychain() {
     const out=[]

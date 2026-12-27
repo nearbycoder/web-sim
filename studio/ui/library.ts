@@ -1,6 +1,9 @@
 import { ask, open, option, close, detail, dialog, input, select, submit, el, button, menu, notice, prettySize, type Icon } from './view'
 import { paths, contents, template, newProject, draft, listWorkspaces, removeProject, label, relative, osOf,
   request, download, sourceArchive, type Workspace, type Project, type Build, type Platform } from './project'
+import makeStudioUiPanels from '../../runtime/wasm/studio-ui-panels.mjs'
+
+const uiPanels = makeStudioUiPanels({})
 
 type Hooks={
   current:()=>Workspace,openProject:(workspace:Workspace,notes?:string[])=>Promise<void>,
@@ -19,8 +22,31 @@ export function glyph(path:string){
   const ext=path.split('.').pop()!
   return el('span','glyph '+ext,({kt:'K',swift:'S',m:'M',h:'H',xml:'‹›',java:'J'} as Record<string,string>)[ext]||'•')
 }
-const summary=(w:Project)=>[w.ios&&(paths(w,'ios').some(p=>p.endsWith('.swift'))?'SwiftUI':'UIKit'),
-  w.android&&(paths(w,'android').some(p=>p.endsWith('.kt'))?'Kotlin':'Java')].filter(Boolean).join(' + ')
+export type LibrarySort='recent'|'name'|'language'
+export const sortMode=(mode:string)=>uiPanels.library_sort_mode(mode)
+export const projectBadge=(w:Workspace,current=false)=>
+  uiPanels.library_badge(current,Boolean(w.trusted),Boolean(w.ios),Boolean(w.android))
+export const projectSummary=(w:Project)=>uiPanels.library_summary(Boolean(w.ios),Boolean(w.android),
+  Boolean(w.ios&&paths(w,'ios').some(p=>p.endsWith('.swift'))),
+  Boolean(w.android&&paths(w,'android').some(p=>p.endsWith('.kt'))))
+const summary=projectSummary
+const projectFlags=(w:Workspace,currentKey:string)=>
+  (w.key===currentKey?1:0)|(w.trusted?2:0)|(w.ios?4:0)|(w.android?8:0)
+const projectRecord=(w:Workspace,currentKey:string)=>
+  [w.key,w.app.name,summary(w),w.updated,projectFlags(w,currentKey)].join('\t')
+export function arrangeProjects(projects:Workspace[],query='',sort:LibrarySort|string='recent',currentKey=''){
+  const byKey=new Map(projects.map(w=>[w.key,w]))
+  const records=projects.map(w=>projectRecord(w,currentKey)).join('\0')
+  const arranged=uiPanels.library_filter_sort_records(records,query,sort)
+  if(!arranged)return []
+  return arranged.split('\0')
+    .map(record=>byKey.get(record.slice(0,record.indexOf('\t'))))
+    .filter((w):w is Workspace=>!!w)
+}
+export const filterProjects=(projects:Workspace[],query:string,currentKey='')=>
+  arrangeProjects(projects,query,'recent',currentKey)
+export const searchProjects=(projects:Workspace[],query:string,sort:LibrarySort|string='recent',currentKey='')=>
+  arrangeProjects(projects,query,sort,currentKey)
 export function library(h:Hooks){
   const project=h.current
   async function projects(){
@@ -30,11 +56,28 @@ export function library(h:Hooks){
     option('New project','Start fresh or try a sample','Plus',create)
     option('Import project','Public GitHub repository or local ZIP','FolderGit2',importProject)
     detail.append(el('hr'))
-    for(const w of all){
-      const current=project().key===w.key
-      option(w.app.name,summary(w)+'  ·  '+new Date(w.updated).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}),
-        current?'Check':'Folder',async()=>{if(current)close();else await h.openProject(w)})
+    const search=input('Search projects','','Name or language')
+    const sort=select('Sort projects',[['recent','Recently updated'],['name','Name'],['language','Language']],'recent')
+    const list=el('div')
+    detail.append(list)
+    const renderProjects=()=>{
+      list.replaceChildren()
+      const currentKey=project().key
+      const matches=arrangeProjects(all,search.value,sort.value,currentKey)
+      if(!matches.length){
+        list.append(el('p','','No projects match this search.'))
+        return
+      }
+      for(const w of matches){
+        const current=currentKey===w.key
+        option(w.app.name,
+          summary(w)+'  ·  '+projectBadge(w,current)+'  ·  '+new Date(w.updated).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}),
+          current?'Check':'Folder',async()=>{if(current)close();else await h.openProject(w)},list)
+      }
     }
+    search.oninput=renderProjects
+    sort.onchange=renderProjects
+    renderProjects()
     detail.append(el('hr'))
     option('Duplicate '+project().app.name,'Keep the app ID and start with fresh data','Copy',()=>duplicate())
     option('Delete current project','Remove its local source files','Trash2',()=>{

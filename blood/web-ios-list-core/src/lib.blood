@@ -1,0 +1,967 @@
+// Pure zero-unsafe, zero-host-import geometry and scroll physics for the
+// browser iOS list and scroll hosts. All lengths are logical points unless a
+// function explicitly uses the fixed-point thousandths convention shared by
+// web/ios-oil.ts. There is no global state and no host surface.
+
+namespace web_ios_list_core;
+
+const CELL_COUNT: u64 = 256u64;
+const U64_MAX: u64 = 18446744073709551615u64;
+const I64_MAX: i64 = 9223372036854775807i64;
+const MAX_LIST_ROWS: u64 = 131072u64;
+
+const DECELERATION_RATE: f64 = 0.998;
+const FLING_MIN_VELOCITY: f64 = 60.0;
+const FLING_STOP_VELOCITY: f64 = 8.0;
+const MAX_FLING_VELOCITY: f64 = 6000.0;
+const MAX_STEP_SECONDS: f64 = 0.05;
+const RUBBER_COEFFICIENT: f64 = 0.55;
+const DEFAULT_MIN_THUMB: f64 = 36.0;
+
+// Shared workspace cell meanings for composite results.
+const OUT_FIRST: u64 = 0u64;
+const OUT_END: u64 = 1u64;
+const OUT_COUNT: u64 = 2u64;
+const OUT_FIRST_TOP: u64 = 3u64;
+const OUT_LAST_BOTTOM: u64 = 4u64;
+const OUT_TOTAL: u64 = 5u64;
+const OUT_MAX_OFFSET: u64 = 6u64;
+const OUT_OFFSET: u64 = 7u64;
+
+const OUT_DELTA: u64 = 0u64;
+const OUT_VELOCITY: u64 = 1u64;
+const OUT_ACTIVE: u64 = 2u64;
+const OUT_DISTANCE: u64 = 3u64;
+const OUT_TARGET: u64 = 4u64;
+
+const SB_START: u64 = 0u64;
+const SB_LENGTH: u64 = 1u64;
+const SB_END: u64 = 2u64;
+const SB_RATIO: u64 = 3u64;
+const SB_MAX_OFFSET: u64 = 4u64;
+const SB_VISIBLE: u64 = 5u64;
+const SB_TRAVEL: u64 = 6u64;
+const SB_PROGRESS: u64 = 7u64;
+
+@derive(Copy)
+struct DecelStep {
+    delta: f64,
+    velocity: f64,
+    active: bool,
+}
+
+@derive(Copy)
+struct Thumb {
+    start: f64,
+    length: f64,
+    ratio: f64,
+    max_offset: f64,
+    travel: f64,
+    progress: f64,
+    visible: bool,
+}
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+fn clamp_u64(x: u64, low: u64, high: u64) -> u64 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+fn clamp_i64(x: i64, low: i64, high: i64) -> i64 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+fn clamp_f64(x: f64, low: f64, high: f64) -> f64 {
+    if !finite_f64(x) { low } else if x < low { low } else if x > high { high } else { x }
+}
+
+fn finite_f64(x: f64) -> bool { (x - x) == 0.0 }
+
+fn nonneg_f64(x: f64) -> f64 { if finite_f64(x) && x > 0.0 { x } else { 0.0 } }
+
+fn nonneg_i64(x: i64) -> i64 { if x > 0i64 { x } else { 0i64 } }
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { 0u64 } else if a > U64_MAX / b { U64_MAX } else { a * b }
+}
+
+fn sat_i64_from_u64(x: u64) -> i64 {
+    if x > 9223372036854775807u64 { I64_MAX } else { x.to_i64() }
+}
+
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX - b { I64_MAX } else {
+        if b < 0i64 && a < -I64_MAX - 1i64 - b { -I64_MAX - 1i64 } else { a + b }
+    }
+}
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+@overflow(wrap)
+fn abs_i64(x: i64) -> i64 { if x < 0i64 { 0i64 - x } else { x } }
+
+fn put_bits(mut ws: [u64], index: u64, value: f64) {
+    if index < ws.len() { ws[index] = std.f64.to_bits(value) }
+}
+
+fn put_signed(mut ws: [u64], index: u64, value: i64) {
+    if index < ws.len() { ws[index] = value.to_u64() }
+}
+
+fn put_word(mut ws: [u64], index: u64, value: u64) {
+    if index < ws.len() { ws[index] = value }
+}
+
+fn load_i64_le(data: [u8], at: u64) -> i64 {
+    let word = 0u64;
+    for i in 0..8u64 {
+        let index = at + i;
+        let byte = if index < data.len() { data[index].to_u64() } else { 0u64 };
+        word = word | (byte << (i * 8u64));
+    };
+    word.to_i64()
+}
+
+// ---- Virtualized list row metrics -----------------------------------------
+
+@export("list_cell_count")
+pub fn list_cell_count() -> u64 { CELL_COUNT }
+
+// A row box combines its base height and any extra subview measurement.
+// Negative measurements collapse to zero rather than leaking out of bounds.
+@export("row_height")
+pub fn row_height(base: i64, extra: i64) -> i64 {
+    sat_i64_from_u64(sat_add_u64(nonneg_i64(base).to_u64(), nonneg_i64(extra).to_u64()))
+}
+
+@export("list_row_height")
+pub fn list_row_height(base: i64, extra: i64) -> i64 {
+    row_height(base, extra)
+}
+
+// SwiftUI/UIKit list row height adaptation mirrored from iosdraw's list
+// batch painter. mode: 0 default, 1 stacked, 2 multiline, 3 summary.
+@export("swiftui_list_row_height")
+pub fn swiftui_list_row_height(mode: u64, detail: bool, wrapped: bool, count: u64) -> i64 {
+    let lines = clamp_u64(count, 0u64, 64u64).to_i64();
+    if mode == 2u64 {
+        let base = if detail { 78000i64 } else { 60000i64 };
+        base + (if wrapped { 20000i64 } else { 0i64 })
+    } else if mode == 1u64 {
+        50000i64 + lines * 21000i64
+    } else if mode == 3u64 {
+        if count > 1u64 { 76000i64 } else { 58000i64 }
+    } else {
+        45000i64
+    }
+}
+
+@export("default_list_row_height")
+pub fn default_list_row_height() -> i64 { 44000i64 }
+
+@export("list_row_span")
+pub fn list_row_span(height: i64, spacing: i64) -> i64 {
+    sat_i64_from_u64(sat_add_u64(nonneg_i64(height).to_u64(), nonneg_i64(spacing).to_u64()))
+}
+
+@export("list_content_height")
+pub fn list_content_height(row_count: u64, height: i64, spacing: i64, header: i64, footer: i64) -> i64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    let h = nonneg_i64(height).to_u64();
+    let gap = nonneg_i64(spacing).to_u64();
+    let head = nonneg_i64(header).to_u64();
+    let foot = nonneg_i64(footer).to_u64();
+    let rows = sat_mul_u64(n, h);
+    let gaps = if n > 1u64 { sat_mul_u64(n - 1u64, gap) } else { 0u64 };
+    sat_i64_from_u64(sat_add_u64(sat_add_u64(head, foot), sat_add_u64(rows, gaps)))
+}
+
+@export("content_height")
+pub fn content_height(row_count: u64, height: i64, spacing: i64, header: i64, footer: i64) -> i64 {
+    list_content_height(row_count, height, spacing, header, footer)
+}
+
+// Top coordinate of a row in a uniform virtualized list.
+@export("list_row_offset")
+pub fn list_row_offset(row_index: u64, height: i64, spacing: i64, header: i64) -> i64 {
+    let idx = min_u64(row_index, MAX_LIST_ROWS);
+    let span = list_row_span(height, spacing).to_u64();
+    let head = nonneg_i64(header).to_u64();
+    sat_i64_from_u64(sat_add_u64(head, sat_mul_u64(idx, span)))
+}
+
+@export("row_offset")
+pub fn row_offset(row_index: u64, height: i64, spacing: i64, header: i64) -> i64 {
+    list_row_offset(row_index, height, spacing, header)
+}
+
+@export("list_row_bottom")
+pub fn list_row_bottom(row_index: u64, height: i64, spacing: i64, header: i64) -> i64 {
+    sat_add_i64(list_row_offset(row_index, height, spacing, header), nonneg_i64(height))
+}
+
+// Resolve the row containing a content offset. Offsets before the header map
+// to row zero; offsets past the list map to the final row.
+@export("list_row_at_offset")
+pub fn list_row_at_offset(offset: i64, height: i64, spacing: i64, header: i64, row_count: u64) -> u64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    if n == 0u64 { return 0u64 };
+    let head = nonneg_i64(header);
+    if offset <= head { return 0u64 };
+    let span = list_row_span(height, spacing);
+    if span <= 0i64 { return 0u64 };
+    let index = (offset - head) / span;
+    if index < 0i64 { 0u64 } else {
+        let idx = index.to_u64();
+        if idx >= n { n - 1u64 } else { idx }
+    }
+}
+
+@export("row_at_offset")
+pub fn row_at_offset(offset: i64, height: i64, spacing: i64, header: i64, row_count: u64) -> u64 {
+    list_row_at_offset(offset, height, spacing, header, row_count)
+}
+
+// Compute the half-open visible row interval [first, end) and surrounding
+// layout metrics. Writes cells:
+// 0 first, 1 end, 2 count, 3 first top, 4 last bottom, 5 total height,
+// 6 max offset, 7 clamped offset. Returns visible row count.
+@export("list_visible_range")
+pub fn list_visible_range(mut ws: [u64], row_count: u64, height: i64, spacing: i64,
+    header: i64, footer: i64, offset: i64, viewport: i64) -> u64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    let h = nonneg_i64(height);
+    let span = list_row_span(height, spacing);
+    let head = nonneg_i64(header);
+    let total = list_content_height(n, h, spacing, header, footer);
+    let vp = nonneg_i64(viewport);
+    let max_offset = max_i64(0i64, sat_add_i64(total, -vp));
+    let clamped = clamp_i64(offset, 0i64, max_offset);
+    if n == 0u64 || h <= 0i64 || span <= 0i64 || vp <= 0i64 {
+        put_word(mut ws, OUT_FIRST, 0u64);
+        put_word(mut ws, OUT_END, 0u64);
+        put_word(mut ws, OUT_COUNT, 0u64);
+        put_signed(mut ws, OUT_FIRST_TOP, head);
+        put_signed(mut ws, OUT_LAST_BOTTOM, head);
+        put_signed(mut ws, OUT_TOTAL, total);
+        put_signed(mut ws, OUT_MAX_OFFSET, max_offset);
+        put_signed(mut ws, OUT_OFFSET, clamped);
+        return 0u64;
+    };
+    let start = clamp_i64(clamped, 0i64, total);
+    let finish = clamp_i64(sat_add_i64(start, vp), 0i64, total);
+    let first = if start <= head {
+        0u64
+    } else {
+        let rel = start - head;
+        if rel < h { 0u64 } else { (1u64 + ((rel - h) / span).to_u64()) }
+    };
+    let end = if finish <= head {
+        0u64
+    } else {
+        let rel_end = finish - head;
+        let rounded = (rel_end + span - 1i64) / span;
+        if rounded < 0i64 { 0u64 } else { rounded.to_u64() }
+    };
+    let clamped_first = min_u64(first, n);
+    let clamped_end = clamp_u64(end, clamped_first, n);
+    let count = clamped_end - clamped_first;
+    let first_top = if clamped_first < n {
+        list_row_offset(clamped_first, h, spacing, head)
+    } else {
+        total
+    };
+    let last_bottom = if count > 0u64 {
+        list_row_bottom(clamped_end - 1u64, h, spacing, head)
+    } else {
+        first_top
+    };
+    put_word(mut ws, OUT_FIRST, clamped_first);
+    put_word(mut ws, OUT_END, clamped_end);
+    put_word(mut ws, OUT_COUNT, count);
+    put_signed(mut ws, OUT_FIRST_TOP, first_top);
+    put_signed(mut ws, OUT_LAST_BOTTOM, last_bottom);
+    put_signed(mut ws, OUT_TOTAL, total);
+    put_signed(mut ws, OUT_MAX_OFFSET, max_offset);
+    put_signed(mut ws, OUT_OFFSET, clamped);
+    count
+}
+
+@export("visible_range")
+pub fn visible_range(mut ws: [u64], row_count: u64, height: i64, spacing: i64,
+    header: i64, footer: i64, offset: i64, viewport: i64) -> u64 {
+    list_visible_range(mut ws, row_count, height, spacing, header, footer, offset, viewport)
+}
+
+@export("visible_rows")
+pub fn visible_rows(mut ws: [u64], row_count: u64, height: i64, spacing: i64,
+    header: i64, footer: i64, offset: i64, viewport: i64) -> u64 {
+    list_visible_range(mut ws, row_count, height, spacing, header, footer, offset, viewport)
+}
+
+@export("list_metrics")
+pub fn list_metrics(mut ws: [u64], row_count: u64, height: i64, spacing: i64,
+    header: i64, footer: i64, offset: i64, viewport: i64) -> u64 {
+    list_visible_range(mut ws, row_count, height, spacing, header, footer, offset, viewport)
+}
+
+@export("list_visible_count")
+pub fn list_visible_count(row_count: u64, height: i64, spacing: i64, header: i64,
+    footer: i64, offset: i64, viewport: i64) -> u64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    let h = nonneg_i64(height);
+    let span = list_row_span(h, spacing);
+    if n == 0u64 || h <= 0i64 || span <= 0i64 || viewport <= 0i64 { return 0u64 };
+    let head = nonneg_i64(header);
+    let total = list_content_height(n, h, spacing, header, footer);
+    let max_offset = max_i64(0i64, sat_add_i64(total, -nonneg_i64(viewport)));
+    let start = clamp_i64(offset, 0i64, max_offset);
+    let finish = clamp_i64(sat_add_i64(start, viewport), 0i64, total);
+    let first = if start <= head {
+        0u64
+    } else {
+        let rel = start - head;
+        if rel < h { 0u64 } else { 1u64 + ((rel - h) / span).to_u64() }
+    };
+    let end = if finish <= head {
+        0u64
+    } else {
+        let rel_end = finish - head;
+        ((rel_end + span - 1i64) / span).to_u64()
+    };
+    let f = min_u64(first, n);
+    let e = clamp_u64(end, f, n);
+    e - f
+}
+
+// Minimal scroll adjustment that brings [target_top, target_bottom) into the
+// viewport while respecting the content bounds.
+@export("list_reveal_offset")
+pub fn list_reveal_offset(offset: i64, target_top: i64, target_bottom: i64,
+    viewport: i64, content: i64) -> i64 {
+    let vp = nonneg_i64(viewport);
+    let max_offset = max_i64(0i64, sat_add_i64(nonneg_i64(content), -vp));
+    let current = clamp_i64(offset, 0i64, max_offset);
+    let top = nonneg_i64(target_top);
+    let bottom = max_i64(top, nonneg_i64(target_bottom));
+    let next = if top < current {
+        top
+    } else if bottom > sat_add_i64(current, vp) {
+        sat_add_i64(bottom, -vp)
+    } else {
+        current
+    };
+    clamp_i64(next, 0i64, max_offset)
+}
+
+@export("list_scroll_to_visible")
+pub fn list_scroll_to_visible(offset: i64, target_top: i64, target_bottom: i64,
+    viewport: i64, content: i64) -> i64 {
+    list_reveal_offset(offset, target_top, target_bottom, viewport, content)
+}
+
+// ---- Variable row heights -------------------------------------------------
+
+// heights is a little-endian sequence of signed i64 fixed-point row heights.
+// Writes each row's top coordinate into the workspace cells and returns the
+// total content height (including header, spacing and footer).
+@export("list_offsets_from_heights")
+pub fn list_offsets_from_heights(mut ws: [u64], heights: [u8], row_count: u64,
+    spacing: i64, header: i64, footer: i64) -> i64 {
+    let n = min_u64(row_count, min_u64(MAX_LIST_ROWS, CELL_COUNT));
+    let gap = nonneg_i64(spacing);
+    let head = nonneg_i64(header);
+    let foot = nonneg_i64(footer);
+    let cursor = head;
+    for i in 0..n {
+        put_signed(mut ws, i, cursor);
+        let h = nonneg_i64(load_i64_le(heights, i * 8u64));
+        cursor = sat_add_i64(cursor, h);
+        if i + 1u64 < n { cursor = sat_add_i64(cursor, gap) }
+    };
+    sat_add_i64(cursor, foot)
+}
+
+@export("list_prefix_offsets")
+pub fn list_prefix_offsets(mut ws: [u64], heights: [u8], row_count: u64,
+    spacing: i64, header: i64, footer: i64) -> i64 {
+    list_offsets_from_heights(mut ws, heights, row_count, spacing, header, footer)
+}
+
+@export("list_offsets_total")
+pub fn list_offsets_total(heights: [u8], row_count: u64, spacing: i64,
+    header: i64, footer: i64) -> i64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    let gap = nonneg_i64(spacing);
+    let cursor = nonneg_i64(header);
+    for i in 0..n {
+        let h = nonneg_i64(load_i64_le(heights, i * 8u64));
+        cursor = sat_add_i64(cursor, h);
+        if i + 1u64 < n { cursor = sat_add_i64(cursor, gap) }
+    };
+    sat_add_i64(cursor, nonneg_i64(footer))
+}
+
+@export("list_offset_from_heights")
+pub fn list_offset_from_heights(heights: [u8], row_count: u64, row_index: u64,
+    spacing: i64, header: i64) -> i64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    let index = min_u64(row_index, n);
+    let gap = nonneg_i64(spacing);
+    let cursor = nonneg_i64(header);
+    for i in 0..index {
+        let h = nonneg_i64(load_i64_le(heights, i * 8u64));
+        cursor = sat_add_i64(sat_add_i64(cursor, h), gap);
+    };
+    cursor
+}
+
+@export("list_height_from_heights")
+pub fn list_height_from_heights(heights: [u8], row_index: u64) -> i64 {
+    nonneg_i64(load_i64_le(heights, row_index * 8u64))
+}
+
+@export("list_index_at_offset")
+pub fn list_index_at_offset(heights: [u8], row_count: u64, offset: i64,
+    spacing: i64, header: i64) -> u64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    if n == 0u64 { return 0u64 };
+    let gap = nonneg_i64(spacing);
+    let head = nonneg_i64(header);
+    if offset <= head { return 0u64 };
+    let cursor = head;
+    let result = 0u64;
+    for i in 0..n {
+        let h = nonneg_i64(load_i64_le(heights, i * 8u64));
+        let bottom = sat_add_i64(cursor, h);
+        if offset < bottom || i + 1u64 == n {
+            result = i;
+            break
+        };
+        cursor = sat_add_i64(bottom, gap)
+    };
+    if result >= n { n - 1u64 } else { result }
+}
+
+@export("list_variable_visible_range")
+pub fn list_variable_visible_range(mut ws: [u64], heights: [u8], row_count: u64,
+    spacing: i64, header: i64, footer: i64, offset: i64, viewport: i64) -> u64 {
+    let n = min_u64(row_count, MAX_LIST_ROWS);
+    let gap = nonneg_i64(spacing);
+    let head = nonneg_i64(header);
+    let total = list_offsets_total(heights, n, gap, head, footer);
+    let vp = nonneg_i64(viewport);
+    let max_offset = max_i64(0i64, sat_add_i64(total, -vp));
+    let clamped = clamp_i64(offset, 0i64, max_offset);
+    let start = clamp_i64(offset, 0i64, total);
+    let finish = clamp_i64(sat_add_i64(start, vp), 0i64, total);
+    let first = n;
+    let end = 0u64;
+    let first_top = total;
+    let last_bottom = head;
+    let cursor = head;
+    for i in 0..n {
+        let h = nonneg_i64(load_i64_le(heights, i * 8u64));
+        let top = cursor;
+        let bottom = sat_add_i64(top, h);
+        if h > 0i64 && bottom > start && top < finish {
+            if first == n {
+                first = i;
+                first_top = top
+            };
+            end = i + 1u64;
+            last_bottom = bottom
+        };
+        cursor = sat_add_i64(bottom, gap)
+    };
+    if n == 0u64 || first >= n {
+        put_word(mut ws, OUT_FIRST, 0u64);
+        put_word(mut ws, OUT_END, 0u64);
+        put_word(mut ws, OUT_COUNT, 0u64);
+        put_signed(mut ws, OUT_FIRST_TOP, head);
+        put_signed(mut ws, OUT_LAST_BOTTOM, head);
+        put_signed(mut ws, OUT_TOTAL, total);
+        put_signed(mut ws, OUT_MAX_OFFSET, max_offset);
+        put_signed(mut ws, OUT_OFFSET, clamped);
+        return 0u64;
+    };
+    let count = end - first;
+    put_word(mut ws, OUT_FIRST, first);
+    put_word(mut ws, OUT_END, end);
+    put_word(mut ws, OUT_COUNT, count);
+    put_signed(mut ws, OUT_FIRST_TOP, first_top);
+    put_signed(mut ws, OUT_LAST_BOTTOM, last_bottom);
+    put_signed(mut ws, OUT_TOTAL, total);
+    put_signed(mut ws, OUT_MAX_OFFSET, max_offset);
+    put_signed(mut ws, OUT_OFFSET, clamped);
+    count
+}
+
+// ---- Inertial deceleration -------------------------------------------------
+
+fn decel_step(velocity: f64, dt_seconds: f64, rate: f64) -> DecelStep {
+    if !finite_f64(velocity) || abs_f64(velocity) < FLING_STOP_VELOCITY {
+        return DecelStep { delta: 0.0, velocity: 0.0, active: false }
+    };
+    let r = if finite_f64(rate) && rate > 0.0 && rate < 1.0 { rate } else { DECELERATION_RATE };
+    let dt = if finite_f64(dt_seconds) { clamp_f64(dt_seconds, 0.0, MAX_STEP_SECONDS) } else { 0.0 };
+    if dt <= 0.0 {
+        return DecelStep { delta: 0.0, velocity: velocity, active: true }
+    };
+    let dt_ms = dt * 1000.0;
+    let decay = r.pow(dt_ms);
+    let k = r.ln() * 1000.0;
+    if k == 0.0 {
+        return DecelStep { delta: 0.0, velocity: 0.0, active: false }
+    };
+    let delta = velocity * (decay - 1.0) / k;
+    let next = velocity * decay;
+    if abs_f64(next) < FLING_STOP_VELOCITY {
+        DecelStep { delta: delta, velocity: 0.0, active: false }
+    } else {
+        DecelStep { delta: delta, velocity: next, active: true }
+    }
+}
+
+@export("deceleration_rate")
+pub fn deceleration_rate() -> f64 { DECELERATION_RATE }
+
+@export("fling_min_velocity")
+pub fn fling_min_velocity() -> f64 { FLING_MIN_VELOCITY }
+
+@export("fling_stop_velocity")
+pub fn fling_stop_velocity() -> f64 { FLING_STOP_VELOCITY }
+
+@export("max_fling_velocity")
+pub fn max_fling_velocity() -> f64 { MAX_FLING_VELOCITY }
+
+// Advance inertial scrolling by dt seconds with exponential decay.
+// Writes cells: 0 delta, 1 next velocity, 2 active (0/1). Returns active.
+@export("deceleration_step")
+pub fn deceleration_step(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    let step = decel_step(velocity, dt_seconds, rate);
+    put_bits(mut ws, OUT_DELTA, step.delta);
+    put_bits(mut ws, OUT_VELOCITY, step.velocity);
+    put_word(mut ws, OUT_ACTIVE, if step.active { 1u64 } else { 0u64 });
+    step.active
+}
+
+@export("step_deceleration")
+pub fn step_deceleration(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    deceleration_step(mut ws, velocity, dt_seconds, rate)
+}
+
+@export("decelerate")
+pub fn decelerate(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    deceleration_step(mut ws, velocity, dt_seconds, rate)
+}
+
+@export("inertial_step")
+pub fn inertial_step(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    deceleration_step(mut ws, velocity, dt_seconds, rate)
+}
+
+@export("scroll_deceleration_step")
+pub fn scroll_deceleration_step(mut ws: [u64], velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    deceleration_step(mut ws, velocity, dt_seconds, rate)
+}
+
+@export("scroll_deceleration_step_normal")
+pub fn scroll_deceleration_step_normal(mut ws: [u64], velocity: f64, dt_seconds: f64) -> bool {
+    deceleration_step(mut ws, velocity, dt_seconds, DECELERATION_RATE)
+}
+
+@export("deceleration_delta")
+pub fn deceleration_delta(velocity: f64, dt_seconds: f64, rate: f64) -> f64 {
+    decel_step(velocity, dt_seconds, rate).delta
+}
+
+@export("deceleration_velocity")
+pub fn deceleration_velocity(velocity: f64, dt_seconds: f64, rate: f64) -> f64 {
+    decel_step(velocity, dt_seconds, rate).velocity
+}
+
+@export("deceleration_active")
+pub fn deceleration_active(velocity: f64, dt_seconds: f64, rate: f64) -> bool {
+    decel_step(velocity, dt_seconds, rate).active
+}
+
+// Analytic distance covered by a decaying fling (before boundary snapping).
+@export("fling_distance")
+pub fn fling_distance(velocity: f64, rate: f64) -> f64 {
+    if !finite_f64(velocity) || abs_f64(velocity) < FLING_STOP_VELOCITY { return 0.0 };
+    let r = if finite_f64(rate) && rate > 0.0 && rate < 1.0 { rate } else { DECELERATION_RATE };
+    let k = -(r.ln() * 1000.0);
+    if k <= 0.0 { return 0.0 };
+    velocity / k
+}
+
+@export("deceleration_distance")
+pub fn deceleration_distance(velocity: f64, rate: f64) -> f64 {
+    fling_distance(velocity, rate)
+}
+
+@export("fling_distance_normal")
+pub fn fling_distance_normal(velocity: f64) -> f64 {
+    fling_distance(velocity, DECELERATION_RATE)
+}
+
+// ---- Rubber-band overscroll and bounds snapping ---------------------------
+
+@export("rubber_band_coefficient")
+pub fn rubber_band_coefficient() -> f64 { RUBBER_COEFFICIENT }
+
+@export("rubber_band_coeff")
+pub fn rubber_band_coeff(offset: f64, dimension: f64, coefficient: f64) -> f64 {
+    if !finite_f64(offset) || !finite_f64(dimension) || !finite_f64(coefficient) {
+        return 0.0
+    };
+    if dimension <= 0.0 || offset == 0.0 || coefficient <= 0.0 { return 0.0 };
+    let sign = if offset < 0.0 { -1.0 } else { 1.0 };
+    let x = abs_f64(offset);
+    sign * dimension * (1.0 - 1.0 / ((x * coefficient) / dimension + 1.0))
+}
+
+@export("rubber_band")
+pub fn rubber_band(offset: f64, dimension: f64) -> f64 {
+    rubber_band_coeff(offset, dimension, RUBBER_COEFFICIENT)
+}
+
+@export("rubber_band_fixed")
+pub fn rubber_band_fixed(offset: i64, dimension: i64, coefficient_milli: i64) -> i64 {
+    if dimension <= 0i64 || offset == 0i64 || coefficient_milli <= 0i64 { return 0i64 };
+    let sign = if offset < 0i64 { -1i64 } else { 1i64 };
+    let x = abs_i64(offset);
+    let numeric = x.to_f64() * coefficient_milli.to_f64();
+    let denom = dimension.to_f64() * 1000.0 + numeric;
+    if denom <= 0.0 { return 0i64 };
+    let magnitude = dimension.to_f64() * numeric / denom;
+    let rounded = (magnitude + 0.5).floor().to_i64();
+    if sign < 0i64 { 0i64 - rounded } else { rounded }
+}
+
+@export("rubber_band_points")
+pub fn rubber_band_points(offset: i64, dimension: i64) -> i64 {
+    rubber_band_fixed(offset, dimension, 550i64)
+}
+
+@overflow(wrap)
+@export("rubber_band_newton")
+pub fn rubber_band_newton(excess: i64) -> i64 {
+    let d = abs_i64(excess);
+    if d == 0i64 { return 0i64 };
+    let n = d * 1000i64;
+    let estimate = n;
+    for _i in 0u64..22u64 {
+        let v = if estimate <= 0i64 { 1i64 } else {
+            if estimate > 1073741823000i64 { 1073741823000i64 } else { estimate }
+        };
+        estimate = (v + n / v) / 2i64
+    };
+    let result = estimate * 2i64;
+    clamp_i64(result, -1073741823i64, 1073741823i64)
+}
+
+// Clamp an offset into [min_offset, max_offset], tolerating reversed bounds.
+// A non-finite offset settles at the lower bound.
+@export("snap_to_bounds")
+pub fn snap_to_bounds(offset: f64, min_offset: f64, max_offset: f64) -> f64 {
+    let a = if finite_f64(min_offset) { min_offset } else { 0.0 };
+    let b = if finite_f64(max_offset) { max_offset } else { a };
+    let low = if a < b { a } else { b };
+    let high = if a < b { b } else { a };
+    clamp_f64(offset, low, high)
+}
+
+@export("snap_to_bounds_fixed")
+pub fn snap_to_bounds_fixed(offset: i64, min_offset: i64, max_offset: i64) -> i64 {
+    let low = min_i64(min_offset, max_offset);
+    let high = max_i64(min_offset, max_offset);
+    clamp_i64(offset, low, high)
+}
+
+// Project a fling and clamp it to the scrollable bounds.
+@export("scroll_snap_target")
+pub fn scroll_snap_target(offset: f64, velocity: f64, min_offset: f64,
+    max_offset: f64, rate: f64) -> f64 {
+    let o = if finite_f64(offset) { offset } else { 0.0 };
+    let projected = o + fling_distance(velocity, rate);
+    snap_to_bounds(projected, min_offset, max_offset)
+}
+
+@export("scroll_snap_target_normal")
+pub fn scroll_snap_target_normal(offset: f64, velocity: f64, min_offset: f64,
+    max_offset: f64) -> f64 {
+    scroll_snap_target(offset, velocity, min_offset, max_offset, DECELERATION_RATE)
+}
+
+@export("snap_with_velocity")
+pub fn snap_with_velocity(offset: f64, velocity: f64, min_offset: f64,
+    max_offset: f64, rate: f64) -> f64 {
+    scroll_snap_target(offset, velocity, min_offset, max_offset, rate)
+}
+
+// 0 inside bounds, 1 below minimum, 2 above maximum.
+@export("snap_boundary_code")
+pub fn snap_boundary_code(offset: f64, min_offset: f64, max_offset: f64) -> u64 {
+    if !finite_f64(offset) { return 1u64 };
+    let a = if finite_f64(min_offset) { min_offset } else { 0.0 };
+    let b = if finite_f64(max_offset) { max_offset } else { a };
+    let lo = if a < b { a } else { b };
+    let hi = if a < b { b } else { a };
+    if offset < lo { 1u64 } else if offset > hi { 2u64 } else { 0u64 }
+}
+
+// Compute the next deceleration frame and clamp/snap to bounds.
+// Writes cells: 0 next offset, 1 delta, 2 next velocity, 3 active (0/1),
+// 4 did snap (0/1), 5 distance to target. Returns active.
+@export("scroll_advance")
+pub fn scroll_advance(mut ws: [u64], offset: f64, velocity: f64,
+    min_offset: f64, max_offset: f64, dt_seconds: f64, rate: f64) -> bool {
+    let low_f = if finite_f64(min_offset) { min_offset } else { 0.0 };
+    let high_f = if finite_f64(max_offset) { max_offset } else { low_f };
+    let low = if low_f < high_f { low_f } else { high_f };
+    let high = if low_f < high_f { high_f } else { low_f };
+    let start = if finite_f64(offset) { offset } else { 0.0 };
+    let step = decel_step(velocity, dt_seconds, rate);
+    let raw = start + step.delta;
+    let target = if raw < low { low } else if raw > high { high } else { raw };
+    let snapped = (raw < low || raw > high) || start < low || start > high;
+    let next_velocity = if snapped { 0.0 } else { step.velocity };
+    let active = if snapped { false } else { step.active };
+    put_bits(mut ws, 0u64, target);
+    put_bits(mut ws, 1u64, target - start);
+    put_bits(mut ws, 2u64, next_velocity);
+    put_word(mut ws, 3u64, if active { 1u64 } else { 0u64 });
+    put_word(mut ws, 4u64, if snapped { 1u64 } else { 0u64 });
+    put_bits(mut ws, 5u64, target - start);
+    active
+}
+
+// Rubber-band bounce for an offset outside [min_offset, max_offset].
+// Top bounce may be suppressed when pull-to-refresh owns the region.
+@export("overscroll_bounce")
+pub fn overscroll_bounce(offset: f64, min_offset: f64, max_offset: f64,
+    dimension: f64, allow_top: bool) -> f64 {
+    let o = if finite_f64(offset) { offset } else { min_offset };
+    let low_f = if finite_f64(min_offset) { min_offset } else { 0.0 };
+    let high_f = if finite_f64(max_offset) { max_offset } else { low_f };
+    let low = if low_f < high_f { low_f } else { high_f };
+    let high = if low_f < high_f { high_f } else { low_f };
+    if o < low {
+        if allow_top { rubber_band(o - low, dimension) } else { 0.0 }
+    } else if o > high {
+        rubber_band(o - high, dimension)
+    } else { 0.0 }
+}
+
+@export("overscroll_bounce_normal")
+pub fn overscroll_bounce_normal(offset: f64, min_offset: f64, max_offset: f64,
+    dimension: f64, allow_top: bool) -> f64 {
+    overscroll_bounce(offset, min_offset, max_offset, dimension, allow_top)
+}
+
+@export("overscroll_bounce_fixed")
+pub fn overscroll_bounce_fixed(offset: i64, min_offset: i64, max_offset: i64,
+    dimension: i64, allow_top: bool) -> i64 {
+    let low = min_i64(min_offset, max_offset);
+    let high = max_i64(min_offset, max_offset);
+    if offset < low {
+        if allow_top { rubber_band_fixed(offset - low, dimension, 550i64) } else { 0i64 }
+    } else if offset > high {
+        rubber_band_fixed(offset - high, dimension, 550i64)
+    } else { 0i64 }
+}
+
+// Apply a pan to a bounded offset and compute its rubber-band displacement.
+// Writes cells: 0 clamped offset, 1 bounce, 2 overscroll beyond bound,
+// 3 edge code (0 inside, 1 below, 2 above). Returns clamped offset.
+@export("scroll_apply_pan")
+pub fn scroll_apply_pan(mut ws: [u64], offset: f64, min_offset: f64,
+    max_offset: f64, delta: f64, dimension: f64, allow_top: bool) -> f64 {
+    let low_f = if finite_f64(min_offset) { min_offset } else { 0.0 };
+    let high_f = if finite_f64(max_offset) { max_offset } else { low_f };
+    let low = if low_f < high_f { low_f } else { high_f };
+    let high = if low_f < high_f { high_f } else { low_f };
+    let raw = (if finite_f64(offset) { offset } else { 0.0 }) +
+        (if finite_f64(delta) { delta } else { 0.0 });
+    let clamped = clamp_f64(raw, low, high);
+    let bounce = overscroll_bounce(raw, low, high, dimension, allow_top);
+    let overscroll = if raw < low { raw - low } else if raw > high { raw - high } else { 0.0 };
+    let edge = if raw < low { 1u64 } else if raw > high { 2u64 } else { 0u64 };
+    put_bits(mut ws, 0u64, clamped);
+    put_bits(mut ws, 1u64, bounce);
+    put_bits(mut ws, 2u64, overscroll);
+    put_word(mut ws, 3u64, edge);
+    clamped
+}
+
+@export("scroll_apply_pan_normal")
+pub fn scroll_apply_pan_normal(mut ws: [u64], offset: f64, min_offset: f64,
+    max_offset: f64, delta: f64, dimension: f64, allow_top: bool) -> f64 {
+    scroll_apply_pan(mut ws, offset, min_offset, max_offset, delta, dimension, allow_top)
+}
+
+// ---- Scrollbar thumb geometry ---------------------------------------------
+
+fn thumb_geometry(content: f64, viewport: f64, offset: f64, track: f64,
+    min_thumb: f64) -> Thumb {
+    let c = nonneg_f64(content);
+    let v = nonneg_f64(viewport);
+    let t = nonneg_f64(track);
+    let minimum = clamp_f64(min_thumb, 0.0, t);
+    let max_offset = if c > v { c - v } else { 0.0 };
+    if t <= 0.0 || v <= 0.0 || c <= 0.0 {
+        return Thumb { start: 0.0, length: 0.0, ratio: 0.0, max_offset: max_offset,
+            travel: 0.0, progress: 0.0, visible: false }
+    };
+    if c <= v {
+        return Thumb { start: 0.0, length: t, ratio: 1.0, max_offset: 0.0,
+            travel: 0.0, progress: 0.0, visible: false }
+    };
+    let ratio = clamp_f64(v / c, 0.0, 1.0);
+    let raw_length = t * ratio;
+    let length = if raw_length < minimum { minimum } else { raw_length };
+    let clamped_length = if length > t { t } else { length };
+    let travel = t - clamped_length;
+    let progress = if max_offset > 0.0 { clamp_f64(offset / max_offset, 0.0, 1.0) } else { 0.0 };
+    let start = travel * progress;
+    Thumb { start: start, length: clamped_length, ratio: ratio, max_offset: max_offset,
+        travel: travel, progress: progress, visible: true }
+}
+
+@export("scrollbar_thumb_length")
+pub fn scrollbar_thumb_length(content: f64, viewport: f64, track: f64, min_thumb: f64) -> f64 {
+    thumb_geometry(content, viewport, 0.0, track, min_thumb).length
+}
+
+@export("scrollbar_thumb_length_default")
+pub fn scrollbar_thumb_length_default(content: f64, viewport: f64, track: f64) -> f64 {
+    scrollbar_thumb_length(content, viewport, track, DEFAULT_MIN_THUMB)
+}
+
+@export("scrollbar_thumb_offset")
+pub fn scrollbar_thumb_offset(content: f64, viewport: f64, offset: f64,
+    track: f64, min_thumb: f64) -> f64 {
+    thumb_geometry(content, viewport, offset, track, min_thumb).start
+}
+
+@export("scrollbar_max_offset")
+pub fn scrollbar_max_offset(content: f64, viewport: f64) -> f64 {
+    max_f64(0.0, nonneg_f64(content) - nonneg_f64(viewport))
+}
+
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@export("scrollbar_visible")
+pub fn scrollbar_visible(content: f64, viewport: f64) -> bool {
+    nonneg_f64(content) > nonneg_f64(viewport) && nonneg_f64(viewport) > 0.0
+}
+
+// Compute scrollbar thumb placement. Writes f64 bit patterns:
+// 0 start, 1 length, 2 end, 3 ratio, 4 max offset, 5 visible (0/1),
+// 6 travel, 7 progress. Returns thumb length.
+@export("scrollbar_geometry")
+pub fn scrollbar_geometry(mut ws: [u64], content: f64, viewport: f64, offset: f64,
+    track: f64, min_thumb: f64) -> f64 {
+    let thumb = thumb_geometry(content, viewport, offset, track, min_thumb);
+    put_bits(mut ws, SB_START, thumb.start);
+    put_bits(mut ws, SB_LENGTH, thumb.length);
+    put_bits(mut ws, SB_END, thumb.start + thumb.length);
+    put_bits(mut ws, SB_RATIO, thumb.ratio);
+    put_bits(mut ws, SB_MAX_OFFSET, thumb.max_offset);
+    put_bits(mut ws, SB_VISIBLE, if thumb.visible { 1.0 } else { 0.0 });
+    put_bits(mut ws, SB_TRAVEL, thumb.travel);
+    put_bits(mut ws, SB_PROGRESS, thumb.progress);
+    thumb.length
+}
+
+@export("scrollbar_thumb_geometry")
+pub fn scrollbar_thumb_geometry(mut ws: [u64], content: f64, viewport: f64, offset: f64,
+    track: f64, min_thumb: f64) -> f64 {
+    scrollbar_geometry(mut ws, content, viewport, offset, track, min_thumb)
+}
+
+@export("scrollbar_thumb_rect")
+pub fn scrollbar_thumb_rect(mut ws: [u64], content: f64, viewport: f64, offset: f64,
+    track: f64, min_thumb: f64) -> f64 {
+    scrollbar_geometry(mut ws, content, viewport, offset, track, min_thumb)
+}
+
+@export("scrollbar_indicator_geometry")
+pub fn scrollbar_indicator_geometry(mut ws: [u64], content: f64, viewport: f64,
+    offset: f64, track: f64, min_thumb: f64) -> f64 {
+    scrollbar_geometry(mut ws, content, viewport, offset, track, min_thumb)
+}
+
+// Fixed-point (thousandths) scrollbar placement. Writes signed i64:
+// 0 start, 1 length, 2 end, 3 ratio milli, 4 max offset, 5 visible (0/1),
+// 6 travel, 7 progress milli. Returns thumb length.
+@export("scrollbar_geometry_fixed")
+pub fn scrollbar_geometry_fixed(mut ws: [u64], content: i64, viewport: i64,
+    offset: i64, track: i64, min_thumb: i64) -> i64 {
+    let c = nonneg_i64(content);
+    let v = nonneg_i64(viewport);
+    let t = nonneg_i64(track);
+    let minimum = clamp_i64(min_thumb, 0i64, t);
+    let max_offset = max_i64(0i64, c - v);
+    if t <= 0i64 || v <= 0i64 || c <= 0i64 {
+        put_signed(mut ws, 0u64, 0i64);
+        put_signed(mut ws, 1u64, 0i64);
+        put_signed(mut ws, 2u64, 0i64);
+        put_signed(mut ws, 3u64, 0i64);
+        put_signed(mut ws, 4u64, max_offset);
+        put_word(mut ws, 5u64, 0u64);
+        put_signed(mut ws, 6u64, 0i64);
+        put_signed(mut ws, 7u64, 0i64);
+        return 0i64;
+    };
+    if c <= v {
+        put_signed(mut ws, 0u64, 0i64);
+        put_signed(mut ws, 1u64, t);
+        put_signed(mut ws, 2u64, t);
+        put_signed(mut ws, 3u64, 1000i64);
+        put_signed(mut ws, 4u64, 0i64);
+        put_word(mut ws, 5u64, 0u64);
+        put_signed(mut ws, 6u64, 0i64);
+        put_signed(mut ws, 7u64, 0i64);
+        return t;
+    };
+    let ratio_milli = clamp_i64((v.to_f64() * 1000.0 / c.to_f64()).to_i64(), 0i64, 1000i64);
+    let raw_length = (t.to_f64() * v.to_f64() / c.to_f64()).to_i64();
+    let length = clamp_i64(max_i64(raw_length, minimum), 0i64, t);
+    let travel = t - length;
+    let progress_milli = if max_offset > 0i64 {
+        clamp_i64((offset.to_f64() * 1000.0 / max_offset.to_f64()).to_i64(), 0i64, 1000i64)
+    } else { 0i64 };
+    let start = (travel.to_f64() * progress_milli.to_f64() / 1000.0).to_i64();
+    put_signed(mut ws, 0u64, start);
+    put_signed(mut ws, 1u64, length);
+    put_signed(mut ws, 2u64, start + length);
+    put_signed(mut ws, 3u64, ratio_milli);
+    put_signed(mut ws, 4u64, max_offset);
+    put_word(mut ws, 5u64, 1u64);
+    put_signed(mut ws, 6u64, travel);
+    put_signed(mut ws, 7u64, progress_milli);
+    length
+}
+
+@export("scrollbar_thumb_geometry_fixed")
+pub fn scrollbar_thumb_geometry_fixed(mut ws: [u64], content: i64, viewport: i64,
+    offset: i64, track: i64, min_thumb: i64) -> i64 {
+    scrollbar_geometry_fixed(mut ws, content, viewport, offset, track, min_thumb)
+}

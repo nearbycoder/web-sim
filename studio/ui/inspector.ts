@@ -1,24 +1,23 @@
 import type { App } from '../../web/types'
 import { openAppStorage } from '../../web/storage.mjs'
 import { records, value } from '../../runtime/records.mjs'
-import { methods } from '../../runtime/http-protocol.mjs'
+import makeStudioUiInspector from '../../runtime/wasm/studio-ui-inspector.mjs'
 import { androidSnapshot, databaseTables } from './inspector-data.mjs'
+
+const core = makeStudioUiInspector({})
 
 type Row = { key: string, value: string }
 type Inspection = { rows: Row[], notes: string[] }
 type NetworkEntry = { method: string, url: string, status: string, detail: string }
 
+function text(input: unknown) {
+  return typeof input === 'string' ? input : ''
+}
+
 // Runtime diagnostics deliberately omit URLs. A host that already knows the
 // destination can supply a URL, but the inspector keeps at most its origin.
 function destination(input: unknown) {
-  if (typeof input === 'string' && input.length <= 8192 && /^(https?|wss?):\/\//i.test(input)) {
-    try {
-      const url = new URL(input)
-      if (/^(https?|wss?):$/.test(url.protocol) && !sensitive(url.hostname) &&
-          /^[a-z0-9.-]+$/i.test(url.hostname) && !/[a-z0-9]{25}/i.test(url.hostname)) return url.origin
-    } catch { /* Do not echo malformed URLs. */ }
-  }
-  return 'Destination hidden'
+  return core.destination(text(input))
 }
 
 export function networkEntry(kind: string, data: unknown): NetworkEntry | null {
@@ -34,21 +33,19 @@ export function networkEntry(kind: string, data: unknown): NetworkEntry | null {
   }
   if (event !== 'network.request' && event !== 'network.response') return null
   const verb = field('method')
-  if (typeof verb !== 'string' || !/^[A-Za-z]{3,9}$/.test(verb) || !methods.has(verb.toUpperCase())) return null
+  if (typeof verb !== 'string' || !core.method_valid(verb)) return null
   const method = verb.toUpperCase(), url = destination(field('url'))
   if (event === 'network.request') {
-    const transport = field('transport')
-    const status = transport === 'app' ? 'In app' : transport === 'fixture' ? 'Fixture'
-      : transport === 'offline' ? 'Offline' : transport === 'pending' ? 'Pending' : 'Request'
+    const status = core.transport_status(text(field('transport')))
     return { method, url, status, detail: 'Request' }
   }
   const status = field('status'), error = field('error'), ms = field('ms'), bytes = field('bytes')
-  const detail = []
-  if (typeof ms === 'number' && Number.isSafeInteger(ms) && ms >= 0 && ms <= 86400000) detail.push(ms + ' ms')
-  if (typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= 2 ** 32) detail.push(bytes + ' B')
-  const label = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600 ? String(status)
-    : typeof error === 'number' && Number.isInteger(error) && error < 0 && error >= -9999 ? 'Error ' + error : 'Response'
-  return { method, url, status: label, detail: detail.join(' · ') }
+  const hasStatus = typeof status === 'number', hasError = typeof error === 'number'
+  const label = core.response_status(hasStatus, hasStatus ? status : 0,
+    hasError, hasError ? error : 0)
+  const hasMs = typeof ms === 'number', hasBytes = typeof bytes === 'number'
+  const detail = core.response_detail(hasMs, hasMs ? ms : 0, hasBytes, hasBytes ? bytes : 0)
+  return { method, url, status: label, detail }
 }
 
 // openAppStorage initializes a scope on first use. Check existence by key
@@ -77,51 +74,23 @@ async function savedFields(profile: string, build: Pick<App, 'bundle' | 'revisio
   } finally { db.close() }
 }
 
-function sensitive(name: string) {
-  return /auth|token|pass|pwd|credential|bearer|cookie|session|secret|key|private|encrypt|cipher|vault|login|account|identity|contact|email|phone|address|location|medical|health|wallet|card|payment|pin|otp|jwt|cert|ssn|user(id|name)/i
-    .test(name.replace(/[^a-z0-9]/gi, ''))
-}
-
 // Only render known settings and counters. A short string could still be a
 // password or user content, even if its preference has an innocuous name.
-const settings = new Set(('count counter total taps tapcount clicks clickcount launchcount score highscore level progress ' +
-  'day streak completed completedcount done minutes seconds enabled active flag muted sound soundenabled music volume ' +
-  'notifications notificationsenabled dark isdark darkmode isdarkmode showtips showcompleted onboardingcompleted ' +
-  'hasseenwelcome firstrun fontsize fontscale scale zoom speed brightness opacity theme appearance ' +
-  'mode language locale sort sortorder order filter color accentcolor selectedtab selectedindex selected page index ' +
-  'choice layout view viewmode size units unit haptics vibrations favorites tags colors').split(' '))
-const choices = new Set(('true false on off yes no auto system dark light default compact comfortable normal large small ' +
-  'grid list asc desc ascending descending date title newest oldest all active completed metric imperial red orange ' +
-  'yellow green teal blue indigo purple pink black white gray grey mint').split(' '))
-
-function setting(key: string) {
-  if (key.length > 40) return false
-  const name = key.replace(/^(?:settings|preferences|app|ui|checklist)[./]/i, '')
-  return /^[a-zA-Z][a-zA-Z0-9_. -]*$/.test(name) &&
-    (settings.has(name.toLowerCase().replace(/[_. -]/g, '')) || /^day-(?:\d{1,6}|\d{4}-\d{1,2}-\d{1,2})$/.test(name))
-}
+const setting = (key: string) => core.setting(key)
 
 // File names, table identifiers and preference store names can themselves
 // contain private text. Only repeat common, recognizable names in the UI.
-const labels = new Set(('app application support library documents files databases database db folder data state default ' +
-  'preferences prefs settings config options storage store studio cache code no backup main shared local table ' +
-  'test demo sample log logs history records entries item items task tasks todo todos list lists checklist notes note ' +
-  'counter counters tally timer daymark day days habit habits progress save saves theme colors tags ' +
-  'draft drafts document image images photo photos icon icons thumb thumbnails').split(' '))
-
-function publicName(name: string) {
-  return name.length <= 120 && /[a-z]/i.test(name) && /^[a-zA-Z _./-]+$/.test(name) &&
-    name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[ _./-]+/).every(part => !part || labels.has(part))
-}
+const publicName = (name: string) => core.public_name(name)
 
 function displayValue(key: string, input: unknown) {
-  if (typeof input === 'boolean') return String(input)
-  if (typeof input === 'bigint' || typeof input === 'number') {
-    if (Math.abs(Number(input)) <= 2147483648) return String(input)
+  if (typeof input === 'boolean') {
+    return core.display_value(key, 0, 0, String(input)) || undefined
   }
-  if (typeof input === 'string' && input.length <= 16) {
-    if (choices.has(input.toLowerCase()) || /^-?\d{1,9}(?:\.\d{1,6})?$/.test(input)) return input
-    if (/^(language|locale)$/i.test(key) && /^[a-z]{2}([-_][A-Z]{2})?$/.test(input)) return input
+  if (typeof input === 'bigint' || typeof input === 'number') {
+    return core.display_value(key, 1, Number(input), String(input)) || undefined
+  }
+  if (typeof input === 'string') {
+    return core.display_value(key, 2, 0, input) || undefined
   }
 }
 
@@ -165,18 +134,17 @@ export async function inspectStorage(app: App, profile?: string): Promise<Inspec
 
   let databases = 0, anonymous = 0
   async function file(path: string, bytes: Uint8Array) {
-    if (!(bytes instanceof Uint8Array) || path.length > 160 || sensitive(path) ||
-        !/^[a-zA-Z0-9_./ -]+$/.test(path) || /(^|\/)\.|\d{7}|[a-zA-Z0-9]{25}/.test(path)) return
-    const extension = path.slice(path.lastIndexOf('.'))
-    const database = /^\.(db|sqlite|sqlite3)$/i.test(extension)
-    if (!database && !/^\.(txt|json|plist|xml|csv|bin|dat|log|jpg|jpeg|png|webp|gif|pdf|md|data)$/i.test(extension)) return
+    if (!(bytes instanceof Uint8Array) || !core.file_path_allowed(path)) return
+    const extension = core.file_extension(path)
+    const database = core.database_extension(extension)
+    if (!database && !core.supported_file_extension(extension)) return
     const label = publicName(path.slice(0, -extension.length)) ? path : '#' + (++anonymous) + extension
     add((database ? 'Database · ' : 'File · ') + label, bytes.byteLength + ' B')
     if (!database || !bytes.byteLength || rows.length >= limit) return
     if (++databases > 8) { notes.add('Table inspection is limited to eight databases.'); return }
     try {
       const tables = await databaseTables(bytes, engine === 'IPA')
-      const names = tables.filter(name => /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/.test(name) && publicName(name))
+      const names = tables.filter(name => core.table_name_valid(name))
       if (names.length) add('Tables · ' + label.split('/').pop(), names.slice(0, 16).join(', '))
       if (names.length > 16) notes.add('Showing up to 16 table names per database.')
     } catch { notes.add('Table names are unavailable for some databases.') }
@@ -204,7 +172,7 @@ export async function inspectStorage(app: App, profile?: string): Promise<Inspec
     if (depth > 12) { notes.add('Deep folders are hidden.'); return }
     for (const [name, content] of directory) {
       if (full()) break
-      if (typeof name !== 'string' || !name || name.length > 160 || name.includes('/') || name.startsWith('.') || sensitive(name)) continue
+      if (typeof name !== 'string' || !core.swift_entry_name(name)) continue
       const path = parent + '/' + name
       if (content instanceof Map) await swiftFiles(content, path, depth + 1)
       else if (content instanceof Uint8Array) {
@@ -217,7 +185,7 @@ export async function inspectStorage(app: App, profile?: string): Promise<Inspec
   try {
     if (saved.dexPreferences instanceof Uint8Array) {
       const snapshot = androidSnapshot(saved.dexPreferences, build.bundle, (key, store) =>
-        setting(key) && !sensitive(store) && (publicName(store) || store === build.bundle + '_preferences'))
+        setting(key) && !core.sensitive(store) && (publicName(store) || store === build.bundle + '_preferences'))
       for (const { store, key, input } of snapshot.preferences) {
         if (full()) break
         const group = store === build.bundle + '_preferences' ? 'Default' : store
@@ -240,8 +208,8 @@ export async function inspectStorage(app: App, profile?: string): Promise<Inspec
       for (const pair of saved.files) {
         if (full()) break
         if (!Array.isArray(pair) || typeof pair[0] !== 'string' || pair[0].length > 512) continue
-        const path = pair[0].replace(/^(?:file:\/\/(?:localhost)?)?\/guest\//, '')
-        if (path !== pair[0]) await file(path.replaceAll('%20', ' '), pair[1])
+        const path = core.guest_path(pair[0])
+        if (path) await file(path, pair[1])
       }
     }
   } catch { notes.add('Some saved records have an unsupported or invalid format.') }

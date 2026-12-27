@@ -1,5 +1,6 @@
 import { observations } from '../runtime/agent.mjs'
 import { agent as oil } from '../agent/rules.mjs'
+import makeWebServicesCore from '../runtime/wasm/web-services-core.mjs'
 import { delay, FrameMeter, micros } from './performance'
 import { getRecordingStatus, renderFramedScreenshot, startRecording, stopRecordingAsync } from './capture'
 import type { SamplePhotoId } from './file-picker'
@@ -87,16 +88,17 @@ type ResolvedRoute = {
 }
 type AssertCheck = { type:string, expected:unknown, actual?:unknown, passed:boolean }
 
-const roundValue = (value:number, places=2) => {
-  const factor = 10 ** places
-  return Math.round(value * factor) / factor
-}
+const webCore=makeWebServicesCore({})
+const roundValue = (value:number, places=2) => webCore.round_places(value, places)
 const screenSize = (snapshot:Snapshot) => {
   const display = snapshot.display as unknown as { px?:number, py?:number, width?:number, height?:number, scale?:number }
+  const hasPx = display?.px !== undefined && display?.px !== null
+  const hasPy = display?.py !== undefined && display?.py !== null
+  const hasScale = display?.scale !== undefined && display?.scale !== null
   return {
-    width: Number(display?.px ?? display?.width ?? 0),
-    height: Number(display?.py ?? display?.height ?? 0),
-    scale: Number(display?.scale ?? 1) || 1,
+    width: webCore.screen_dimension(Number(display?.px ?? 0), Number(display?.width ?? 0), hasPx),
+    height: webCore.screen_dimension(Number(display?.py ?? 0), Number(display?.height ?? 0), hasPy),
+    scale: webCore.screen_scale(Number(display?.scale ?? 1), hasScale),
   }
 }
 const boundsOf = (control:InspectControl):Bounds => ({
@@ -130,15 +132,14 @@ function normalizeInspection(raw:unknown):InspectionLike {
   }
 }
 const readInspection = (snapshot:Snapshot) => normalizeInspection(snapshot.session?.inspect?.())
-const matchesControlLabel = (control:InspectControl, wanted:string) => {
-  const value = String(control.label ?? '')
-  return value === wanted || value.split('\n').some(line => line === wanted)
-}
+const textContains = (value:string, needle:string) => webCore.text_contains(value, needle)
+const matchesControlLabel = (control:InspectControl, wanted:string) =>
+  webCore.control_label_matches(String(control.label ?? ''), wanted)
 const inspectionHasText = (tree:InspectionLike, needle:string) => {
   if (!needle) return false
-  if (tree.text.some(value => value.includes(needle))) return true
-  if (tree.controls.some(control => control.label.includes(needle))) return true
-  return typeof tree.description === 'string' && tree.description.includes(needle)
+  if (tree.text.some(value => textContains(value, needle))) return true
+  if (tree.controls.some(control => textContains(control.label, needle))) return true
+  return typeof tree.description === 'string' && textContains(tree.description, needle)
 }
 function buildControlTree(controls:InspectControl[]):TreeNode[] {
   const nodes:TreeNode[] = controls.map((control,index) => ({ control, index, children:[] }))
@@ -215,7 +216,7 @@ function boundsIssues(controls:InspectControl[], width:number, height:number, ro
   return issues
 }
 function formatTree(roots:TreeNode[], width:number, height:number, diagnostics:BoundsIssue[]):string {
-  const lines = [`viewport ${width > 0 ? roundValue(width) : '?'}x${height > 0 ? roundValue(height) : '?'}`]
+  const lines = [String(webCore.viewport_header(width, height))]
   const flags = new Map<number,string[]>()
   for (const issue of diagnostics) {
     const label = issue.type === 'zero-size' ? 'zero-size' : issue.reason === 'parent' ? 'clipped(parent)' : issue.type
@@ -226,14 +227,10 @@ function formatTree(roots:TreeNode[], width:number, height:number, diagnostics:B
   const render = (nodes:TreeNode[], depth:number) => {
     for (const node of nodes) {
       const c = node.control
-      const name = c.label && c.label.trim() ? c.label : '(unlabeled)'
-      const role = c.role || 'control'
-      const bounds = c.width || c.height || c.x || c.y
-        ? ` [x=${roundValue(c.x)}, y=${roundValue(c.y)}, w=${roundValue(c.width)}, h=${roundValue(c.height)}]`
-        : ''
       const nodeFlags = flags.get(node.index)
-      const suffix = nodeFlags && nodeFlags.length ? ` ! ${nodeFlags.join(', ')}` : ''
-      lines.push(`${'  '.repeat(depth + 1)}${role} "${name}"${bounds}${suffix}`)
+      lines.push(String(webCore.control_line(
+        depth, c.role || '', c.label || '', c.x, c.y, c.width, c.height,
+        nodeFlags && nodeFlags.length ? nodeFlags.join(', ') : '')))
       render(node.children, depth + 1)
     }
   }
@@ -451,21 +448,10 @@ function parseGpx(xml:string):RoutePoint[] {
   return points
 }
 function haversineMeters(a:RoutePoint, b:RoutePoint) {
-  const R = 6371000
-  const toRad = (deg:number) => deg * Math.PI / 180
-  const dLat = toRad(b.latitude - a.latitude)
-  const dLon = toRad(b.longitude - a.longitude)
-  const lat1 = toRad(a.latitude), lat2 = toRad(b.latitude)
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2
-  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)))
+  return webCore.haversine_meters(a.latitude, a.longitude, b.latitude, b.longitude)
 }
 function bearingDegrees(a:RoutePoint, b:RoutePoint) {
-  const toRad = (deg:number) => deg * Math.PI / 180
-  const lat1 = toRad(a.latitude), lat2 = toRad(b.latitude)
-  const dLon = toRad(b.longitude - a.longitude)
-  const y = Math.sin(dLon) * Math.cos(lat2)
-  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon)
-  return roundValue((Math.atan2(y, x) * 180 / Math.PI + 360) % 360)
+  return webCore.bearing_degrees(a.latitude, a.longitude, b.latitude, b.longitude)
 }
 function resolveRoute(args:Args):ResolvedRoute {
   const route = typeof args.route === 'string' ? args.route.trim() : ''
@@ -558,6 +544,7 @@ export function control(host: Bridge) {
   }
 
   async function execute(name:string, a:Args) {
+    name = String(webCore.command_name(name))
     const snapshot = {...host.get()}, {display,session,meter} = snapshot
     if (name === 'shake') {
       if (host.shake) host.shake('agent')
@@ -573,12 +560,13 @@ export function control(host: Bridge) {
       if (host.biometrics) return host.biometrics({ enrolled:a?.enrolled, match:a?.match, fail:a?.fail, cancel:a?.cancel })
       const services = host.phone?.services
       if (typeof a?.enrolled === 'boolean') services?.setBiometricsEnrolled?.(a.enrolled, host.phone?.biometricKind?.())
-      if (a?.cancel === true) {
+      const mode = Number(webCore.biometric_mode(a?.cancel === true, a?.fail === true, typeof a?.match === 'boolean'))
+      if (mode === 1) {
         if (typeof host.phone?.cancelBiometrics === 'function') return host.phone.cancelBiometrics()
         return { ok:false, cancelled:true, result:'cancelled', biometrics:services?.biometrics }
       }
-      if (a?.fail === true || typeof a?.match === 'boolean') {
-        const matched = a?.fail === true ? false : !!a?.match
+      if (mode === 2) {
+        const matched = Boolean(webCore.biometric_matched(a?.fail === true, !!a?.match))
         if (typeof host.phone?.triggerBiometrics === 'function') return host.phone.triggerBiometrics(matched)
         return services?.authenticateBiometrics?.(matched, snapshot.app || 'system')
       }
@@ -597,7 +585,7 @@ export function control(host: Bridge) {
       return { ok:true, url, handled }
     }
     if (name === 'clipboard') {
-      const action = a?.action === 'set' ? 'set' : 'get'
+      const action = String(webCore.clipboard_action(typeof a?.action === 'string' ? a.action : '')) as 'get'|'set'
       if (host.clipboard) return await host.clipboard(action, a?.text)
       const services = host.phone?.services
       if (action === 'set') {
@@ -626,28 +614,26 @@ export function control(host: Bridge) {
     if (name === 'pinch') {
       if (!session || !display) throw new Error('No live framebuffer available for pinch.')
       const units = a?.units ?? 'px'
-      const toPx = (val:number, pts:number, px:number) => {
-        if (units === 'normalized') return val * px
-        if (units === 'points') return pts > 0 ? val * px / pts : val
-        return val
-      }
+      if (!webCore.valid_coordinate_units(units)) throw new Error('Invalid coordinate units: ' + String(units))
+      const unitsCode = Number(webCore.coordinate_units_code(units))
+      const toPx = (val:number, pts:number, px:number) => webCore.scale_coordinate(val, pts, px, unitsCode)
       const center = typeof a?.cx === 'number' && typeof a?.cy === 'number'
         ? { x: toPx(a.cx, display.width, display.px), y: toPx(a.cy, display.height, display.py) }
         : { x: display.px / 2, y: display.py / 2 }
+      const hasScale = typeof a?.scale === 'number'
+      const hasDuration = typeof a?.duration === 'number'
+      const hasRotation = typeof a?.rotation === 'number'
       const result = await host.gestures.pinch({
-        scale: a?.scale ?? 1,
+        scale: webCore.pinch_scale(hasScale ? a.scale! : NaN, hasScale),
         center,
-        duration: a?.duration ?? 320,
-        rotation: a?.rotation ?? 0,
+        duration: webCore.pinch_duration(hasDuration ? a.duration : NaN, hasDuration),
+        rotation: webCore.pinch_rotation(hasRotation ? a.rotation! : NaN, hasRotation),
       })
-      return {
-        ok: true,
-        scale: Math.round(result.scale * 1000) / 1000,
-        rotation: result.rotation,
-        center: { x: Math.round(result.center.x), y: Math.round(result.center.y) },
-        units: 'px',
-        mode: result.mode,
-      }
+      const response = JSON.parse(String(webCore.pinch_response(
+        result.scale, result.rotation, result.center.x, result.center.y,
+        typeof result.mode === 'string' ? result.mode : ''))) as Record<string,unknown>
+      if (result.mode === undefined) response.mode = undefined
+      return response
     }
     if (name === 'motion') {
       const patch:Partial<MotionState> = {}
@@ -665,9 +651,11 @@ export function control(host: Bridge) {
       return { ok: true, motion: next }
     }
     if (name === 'logs') {
-      const kind = a?.kind ?? 'all'
-      const limit = a?.limit ?? 50
-      const after = a?.after ?? 0
+      const kind = String(webCore.log_kind(typeof a?.kind === 'string' ? a.kind : 'all')) as 'all'|'events'|'network'
+      const hasLimit = typeof a?.limit === 'number'
+      const hasAfter = typeof a?.after === 'number'
+      const limit = Number(webCore.log_limit(hasLimit ? a.limit! : NaN, hasLimit))
+      const after = Number(webCore.log_cursor(hasAfter ? a.after : NaN, hasAfter))
       if (host.logs) return await host.logs({ kind, limit, after })
       const data = host.phone?.services?.getLogs?.(kind, limit, after) ?? { kind, events: [], network: [] }
       return { ok: true, ...data }
@@ -695,7 +683,7 @@ export function control(host: Bridge) {
       throw new Error('picker_respond requires sample, file data, or cancel.')
     }
     if (name === 'record') {
-      const action = a?.action === 'start' || a?.action === 'stop' || a?.action === 'status' ? a.action : 'status'
+      const action = String(webCore.record_action(typeof a?.action === 'string' ? a.action : '')) as 'start'|'stop'|'status'
       if (host.record) return await host.record(action)
       if (action === 'status') return { ok: true, ...getRecordingStatus() }
       if (action === 'start') {
@@ -716,7 +704,7 @@ export function control(host: Bridge) {
         const elapsed = Date.now() - started
         if (check.ok) return { ...check, attempts, timeoutMs:timeout, elapsedMs:elapsed, timedOut:false }
         if (elapsed >= timeout) {
-          return { ...check, attempts, timeoutMs:timeout, elapsedMs:elapsed, timedOut:true, error:`Assertion timed out after ${timeout}ms.` }
+          return { ...check, attempts, timeoutMs:timeout, elapsedMs:elapsed, timedOut:true, error:String(webCore.assert_timeout_error(timeout)) }
         }
         await delay(Math.min(50, Math.max(1, timeout - elapsed)))
       }
@@ -726,7 +714,7 @@ export function control(host: Bridge) {
       return auditScene(readInspection(live), live)
     }
     if (name === 'network_mock') {
-      const action = String(a?.action ?? '')
+      const action = String(webCore.mock_action(typeof a?.action === 'string' ? a.action : ''))
       const currentRules = () => networkMockRules.map(cloneMockRule)
       if (action === 'replace') {
         networkMockRules.length = 0
@@ -739,18 +727,20 @@ export function control(host: Bridge) {
         const url = String(a?.url ?? '').trim()
         if (!url) throw new Error('network_mock add requires url.')
         const rawMatch = (a as unknown as { matchMode?:unknown })?.matchMode
-        const mode = rawMatch === 'regex' || a?.regex === true ? 'regex' : 'substring'
+        const mode = String(webCore.mock_match_mode(typeof rawMatch === 'string' ? rawMatch : '', a?.regex === true)) as 'regex'|'substring'
         if (mode === 'regex') {
           try { new RegExp(url) }
           catch { throw new Error('network_mock url is not a valid regular expression.') }
         }
         const id = a?.id || `mock-${Date.now()}`
+        const hasStatus = typeof a?.status === 'number'
+        const hasDelay = typeof a?.delayMs === 'number'
         const rule:MockRule = {
           id, url, match:mode,
-          status:typeof a?.status === 'number' ? a.status : 200,
+          status: webCore.mock_rule_status(hasStatus, hasStatus ? a.status! : 0),
           headers:typeof a?.headers === 'object' && a.headers ? { ...a.headers } : {},
           body:typeof a?.body === 'string' ? a.body : '',
-          delayMs:typeof a?.delayMs === 'number' ? a.delayMs : 0,
+          delayMs: webCore.mock_rule_delay(hasDelay, hasDelay ? a.delayMs! : 0),
           createdAt:Date.now(),
         }
         const index = networkMockRules.findIndex(item => item.id === id)
@@ -825,11 +815,15 @@ export function control(host: Bridge) {
       return observations.command('finish_sample', host, sample, ctx, !document.hidden)
     }
     if (op === 'key') {
-      host.key(a.code)
-      try { await delay(a.duration) } finally { host.key(a.code,true) }
+      const code = String(a.code ?? '')
+      if (!webCore.valid_key_code(code)) throw new Error('Unsupported key code: ' + code)
+      const hasDuration = typeof a.duration === 'number'
+      host.key(code)
+      try { await delay(webCore.key_duration(hasDuration ? a.duration : NaN, hasDuration)) } finally { host.key(code,true) }
       return {ok:true}
     }
     if (op === 'press' || op === 'drag') {
+      if (!webCore.valid_coordinate_units(a?.units ?? 'px')) throw new Error('Invalid coordinate units: ' + String(a?.units))
       const {from,to,id} = observations.command('begin_gesture',host,a,ctx,op === 'drag')
       const owner = touch.held, start = performance.now()
       try {
@@ -859,12 +853,10 @@ export function control(host: Bridge) {
   function locationCommand(args:Args) {
     if (args.stop === true) {
       const previous = stopLocationPlayback()
-      if (!previous) return { ok:true, action:'stop', stopped:false, active:false, route:null, position:null }
-      return {
-        ok:true, action:'stop', stopped:true, active:false,
-        route:previous.info.route, source:previous.info.source, speed:previous.info.speed,
-        elapsedMs:Math.round(previous.elapsedMs), position:{ ...previous.last },
-      }
+      if (!previous) return JSON.parse(String(webCore.location_stop_idle()))
+      return JSON.parse(String(webCore.location_stop_response(
+        previous.info.route, previous.info.source, previous.info.speed, previous.elapsedMs,
+        previous.last.latitude, previous.last.longitude, previous.last.speed, previous.last.bearing)))
     }
     const info = resolveRoute(args)
     stopLocationPlayback()
@@ -885,12 +877,9 @@ export function control(host: Bridge) {
     }
     playback.timer = setInterval(tick, 100)
     routePlayback = playback
-    return {
-      ok:true, action:'start', active:true, route:info.route, source:info.source, speed:info.speed,
-      baseSpeedMps:info.baseSpeed, speedMps:info.speedMps, points:info.points.length, loop:info.loop,
-      totalMeters:roundValue(info.totalMeters), durationMs:Math.round(info.durationMs), intervalMs:100,
-      position:{ ...first },
-    }
+    return JSON.parse(String(webCore.location_start_response(
+      info.route, info.source, info.speed, info.baseSpeed, info.speedMps, info.points.length, info.loop,
+      info.totalMeters, info.durationMs, first.latitude, first.longitude, first.speed, first.bearing)))
   }
 
   function connect() {

@@ -1,7 +1,7 @@
 import { browserInput } from './engine-input.mjs'
-import type { Launch, Quality, Session } from './types'
+import makeWebUnityCore from '../runtime/wasm/web-unity-core.mjs'
+import type { Display, Launch, Quality, Session } from './types'
 import { oilText } from './performance'
-import { resolution, Resolution } from './resolution'
 
 type GameWindow = Window & {
   game?: { Quit(): Promise<void>, Module:{pauseMainLoop:()=>void,resumeMainLoop:()=>void} }
@@ -13,6 +13,59 @@ type GameWindow = Window & {
   simTouch?: boolean
 }
 
+type Engine = ReturnType<typeof browserInput>['oil']
+type UnityCore = ReturnType<typeof makeWebUnityCore>
+type CanvasResolution = { w: number, h: number, scale: number }
+
+const micros = (ms: number) => Math.round(ms * 1000)
+
+class UnitySizing {
+  private id: number
+  private probe = 0
+  constructor(private engine: Engine, private core: UnityCore, now: number) {
+    this.id = Number(core.governor_allocate(micros(now)))
+    if (!this.id) throw new Error('Too many active Unity sessions.')
+    document.addEventListener?.('visibilitychange', this.visibility)
+  }
+  private visibility = () => this.measure()
+  private measure = (time?: number) => {
+    if (time === undefined && this.probe) cancelAnimationFrame(this.probe)
+    const again = this.engine.unity_probe(this.id, document.hidden) &&
+      Boolean(this.core.governor_step(this.id, time === undefined, micros(time ?? performance.now())))
+    this.probe = again ? requestAnimationFrame(this.measure) : 0
+  }
+  pause(value: boolean) { if (this.engine.unity_pause(value)) this.measure() }
+  setup(mode: Quality = this.engine.unity_mode(), software: boolean = this.engine.unity_software()) {
+    this.engine.unity_setup(mode, software)
+    this.core.governor_setup(this.id, mode, software, micros(performance.now()))
+    this.measure()
+  }
+  renderer(mode: Quality, software: boolean): boolean {
+    return Boolean(this.core.governor_renderer(this.id, mode, software, micros(performance.now())))
+  }
+  get cadence(): number { return Number(this.core.governor_cadence(this.id)) / 1000 }
+  get goal(): number { return Number(this.core.governor_goal(this.id)) / 1000 }
+  get pixels(): number { return Number(this.core.governor_budget(this.id)) || Infinity }
+  reset(display: Display) {
+    this.core.governor_viewport(this.id, display.px, display.py, micros(performance.now()))
+  }
+  frame(now: number, display: Display, capturing = false): boolean {
+    return Boolean(this.core.governor_frame(this.id, micros(now), display.px, display.py, capturing || document.hidden))
+  }
+  capture(display: Display, target: HTMLCanvasElement, active: boolean, same: boolean, expired = false): string {
+    return String(this.core.capture_state(
+      this.id, active, same, expired, target.width, target.height, display.px, display.py,
+    ))
+  }
+  get captureTimeout(): number { return Number(this.core.capture_timeout()) }
+  dispose() {
+    document.removeEventListener?.('visibilitychange', this.visibility)
+    if (this.probe) cancelAnimationFrame(this.probe)
+    this.core.governor_release(this.id)
+    this.probe = 0; this.id = 0
+  }
+}
+
 export function unity(launch: Launch): Session {
   const frame = document.createElement('iframe')
   frame.title = launch.app.title
@@ -21,22 +74,28 @@ export function unity(launch: Launch): Session {
   const canvas = () => frame.contentDocument?.querySelector('canvas') || null
   let screen = launch.display, timer: number | undefined, renderer = 'WebGL 2'
   const {oil,inputFrame,...input} = browserInput(canvas, () => screen, true)
+  const unityCore = makeWebUnityCore({})
   const readText = (n = oil.text_len()) => oilText(oil.bytes, oil.text_offset(), n)
-  const sizing = new Resolution(oil)
+  const sizing = new UnitySizing(oil, unityCore, performance.now())
   const metrics = new Float64Array(oil.cells.buffer, oil.cells.byteOffset + oil.unity_metrics() * 8, 5)
   let captureFrame: ((expired?: boolean) => void) | undefined
   oil.surface_mute(launch.muted)
+  const canvasResolution = (display: Display, budget: number): CanvasResolution =>
+    JSON.parse(String(unityCore.canvas_resolution_json(display.px, display.py, display.scale, budget))) as CanvasResolution
   function quality(next?: Quality) {
     if (next) { sizing.setup(next); resize() }
-    return { mode: oil.unity_mode() as Quality, renderer, estimatedRafHz: sizing.cadence || undefined, targetFps: oil.unity_is_auto() ? sizing.goal : undefined }
+    const mode = String(unityCore.governor_mode_name(unityCore.governor_mode_code(oil.unity_mode()))) as Quality
+    const target = Number(unityCore.governor_target_fps(!!oil.unity_is_auto(), sizing.goal))
+    return { mode, renderer, estimatedRafHz: sizing.cadence || undefined, targetFps: target > 0 ? target : undefined }
   }
   function viewport() {
-    const w = screen.width + 'px', h = screen.height + 'px'
+    const w = String(unityCore.canvas_css_width(screen.width))
+    const h = String(unityCore.canvas_css_height(screen.height))
     if (frame.style.width !== w) frame.style.width = w
     if (frame.style.height !== h) frame.style.height = h
   }
   function resize(_device = launch.device, next = screen) {
-    const r = resolution(next, oil.unity_capturing() ? Infinity : sizing.pixels)
+    const r = canvasResolution(next, oil.unity_capturing() ? Infinity : sizing.pixels)
     metrics.set([r.scale, next.top, next.right, next.bottom, next.left])
     const layout = oil.unity_layout(next.px, next.py, r.w, r.h)
     if (layout === 2) input.cancel()
@@ -56,7 +115,7 @@ export function unity(launch: Launch): Session {
     if (!ticket) return
     input.cancel(); captureFrame?.(); window.clearInterval(timer)
     sizing.pause(false); sizing.setup(); viewport()
-    const initial = resolution(screen, sizing.pixels)
+    const initial = canvasResolution(screen, sizing.pixels)
     frame.onload = () => loaded(ticket)
     frame.src = readText(oil.unity_url(launch.app.id, launch.app.companion?.id ?? '', String(initial.scale), initial.w, initial.h))
   }

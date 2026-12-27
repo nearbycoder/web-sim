@@ -2,10 +2,14 @@
 // sources. Neither archive paths nor repository configuration go to the OS.
 import { crc32, inflateRawSync } from 'node:zlib'
 import { checkedProject } from '../host/project.mjs'
+import makeStudioImportCore from '../../runtime/wasm/studio-import-core.mjs'
 
+const core = makeStudioImportCore({})
 const MiB = 1024 * 1024
-const maxArchive = 16 * MiB
-const maxFile = 256 * 1024
+const maxArchive = core.max_archive_bytes()
+const maxFile = core.max_file_bytes()
+const maxProject = core.max_project_bytes()
+const maxFiles = core.max_platform_files()
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 function decode(bytes) {
@@ -45,9 +49,7 @@ function directory(input) {
     checkZip(!(flags & ~0x80e) && (method === 0 || method === 8))
     const name = bytes.subarray(at + 46, at + 46 + n)
     const path = decode(name)
-    if (/[\\:\x00-\x1f\x7f]/.test(path) || path.replace(/\/$/, '').split('/').some(p => !p || p === '.' || p === '..')) {
-      throw new Error('Unsafe path in project ZIP.')
-    }
+    if (!core.zip_path_safe(name)) throw new Error('Unsafe path in project ZIP.')
     if (entries.has(path)) throw new Error('Duplicate path in project ZIP.')
     const type = (u32(at + 38) >>> 16) & 0xf000
     if (type && type !== (path.endsWith('/') ? 0x4000 : 0x8000)) {
@@ -96,37 +98,17 @@ function directory(input) {
 }
 
 function checkPath(path) {
-  if (typeof path !== 'string' || path.length > 128 || path.split('/').some(part =>
-    !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(part) || part.endsWith('.') || ['__proto__', 'constructor', 'prototype'].includes(part))) {
+  if (typeof path !== 'string' || !core.path_valid(path)) {
     throw new Error('Unsafe project path. Use letters, digits, underscores, dots and hyphens, up to 128 characters.')
   }
 }
 
 const skipped = 'Skipped unsupported files. Studio imports only app sources and Android XML. Build scripts, Gradle plugins and external dependencies are not run.'
-const contentView = /(?:^|\/)ContentView\.swift$/
 const missingView = 'SwiftUI import requires ContentView.swift without @main.'
 
+// Classification and content filtering live in the Blood Wasm engine.
 function supported(platform, path) {
-  if (platform === 'ios') return /\.(?:m|h|swift)$/.test(path) && !/(?:^|\/)Package\.swift$/.test(path)
-  if (path.startsWith('res/')) return /^res\/[\w-]+\/\w+\.xml$/.test(path)
-  return path === 'AndroidManifest.xml' || /\.(?:java|kt)$/.test(path)
-}
-
-// Ignore references in comments and text literals. Do not remove or rewrite
-// snippets within a file that contains the native application entry point.
-function swiftEntry(text) {
-  if (!text.includes('@main')) return false
-  let line = false, block = 0, quote = ''
-  for (const [token] of text.matchAll(/\/\/|\/\*|\*\/|"""|"|\\.|@main\b|[\r\n]/g)) {
-    if (line) line = token !== '\n' && token !== '\r'
-    else if (quote) { if (token === quote) quote = '' }
-    else if (token === '/*') block++
-    else if (block) { if (token === '*/') block-- }
-    else if (token === '//') line = true
-    else if (token.startsWith('"')) quote = token
-    else if (token === '@main') return true
-  }
-  return false
+  return core.supported(platform, path)
 }
 
 function collect(sources, warnings, draft = false) {
@@ -134,7 +116,7 @@ function collect(sources, warnings, draft = false) {
   let total = 0
   for (const platform of ['ios', 'android']) {
     const files = {}
-    if (sources[platform].length > 96) throw new Error('A platform may contain at most 96 files.')
+    if (sources[platform].length > maxFiles) throw new Error('A platform may contain at most 96 files.')
     for (const [path, read] of sources[platform]) {
       checkPath(path)
       if (!supported(platform, path)) {
@@ -151,27 +133,27 @@ function collect(sources, warnings, draft = false) {
       const size = Buffer.byteLength(value)
       if (size > maxFile) throw new Error('Source file exceeds 256 KiB.')
       total += size
-      if (total > MiB) throw new Error('Project source exceeds 1 MiB.')
-      if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(value)) {
+      if (total > maxProject) throw new Error('Project source exceeds 1 MiB.')
+      const kind = core.classify_source(platform, path, value, draft)
+      if (kind === 2) {
         warnings.add('Skipped a file containing private key material.')
         continue
       }
-      if (!draft && path.endsWith('.swift') && swiftEntry(value)) {
-        if (contentView.test(path)) throw new Error(missingView)
+      if (kind === 3) {
         warnings.add('Skipped the Swift @main entry point. Studio previews ContentView directly.')
         continue
       }
-      if (path.endsWith('.xml') && /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(value)) {
-        throw new Error('Android XML cannot contain DOCTYPE or ENTITY declarations.')
-      }
+      if (kind === 4) throw new Error(missingView)
+      if (kind === 5) throw new Error('Android XML cannot contain DOCTYPE or ENTITY declarations.')
       files[path] = value
     }
     if (Object.keys(files).length) result[platform] = files
   }
   const ios = Object.keys(result.ios ?? {})
-  if (!draft && ios.some(path => path.endsWith('.swift'))) {
-    if (ios.some(path => !path.endsWith('.swift'))) throw new Error('Choose a folder with either SwiftUI or Objective-C sources.')
-    if (!ios.some(path => contentView.test(path))) throw new Error(missingView)
+  if (!draft) {
+    const status = core.ios_sources_status(ios.join('\0'))
+    if (status === 1) throw new Error('Choose a folder with either SwiftUI or Objective-C sources.')
+    if (status === 2) throw new Error(missingView)
   }
   if (!result.ios && !result.android) throw new Error('No supported project files found.')
   return result
@@ -192,7 +174,7 @@ function editable(read) {
     if (values == null) return []
     if (typeof values !== 'object' || Array.isArray(values)) throw new Error('Expected a file map in studio.json.')
     const paths = Object.keys(values)
-    if (paths.length > 96) throw new Error('A platform may contain at most 96 files.')
+    if (paths.length > maxFiles) throw new Error('A platform may contain at most 96 files.')
     return paths.map(path => [path, () => values[path]])
   }
   const warnings = new Set()
@@ -206,51 +188,20 @@ function editable(read) {
 
 // codeload and many desktop ZIP tools add a single outer directory. A folder
 // selects an exact subtree, relative to either that wrapper or the ZIP root.
+// Wrapper, folder and nested project classification run in the Blood engine.
 function select(entries, folder) {
-  const files = [...entries].filter(([path]) => !path.startsWith('__MACOSX/') && !path.endsWith('.DS_Store'))
-  const first = files[0]?.[0].split('/')[0]
-  const wrapper = first && files.every(([path]) => path.startsWith(first + '/')) ? first + '/' : ''
-  let prefix = ['ios', 'android', 'src'].includes(first) ? '' : wrapper
-  if (folder) {
-    const direct = folder + '/'
-    prefix = files.some(([path]) => path.startsWith(direct)) ? direct : wrapper + direct
-    if (!files.some(([path]) => path.startsWith(prefix))) throw new Error('Project folder not found in ZIP.')
-  } else {
-    // A root README may sit beside a wrapped project. Never combine sibling apps.
-    const roots = new Set()
-    for (const [path] of files) {
-      const relative = path.slice(prefix.length)
-      if (!candidate(relative)) continue
-      if (/^(?:studio\.json$|ios\/|android\/|AndroidManifest\.xml$|[^/]+\.xcodeproj\/)/.test(relative)) {
-        roots.clear()
-        break
-      }
-      const nested = /^([^/]+\/)(?:studio\.json$|ios\/|android\/)/.exec(relative)
-      if (nested) roots.add(nested[1])
-    }
-    if (roots.size > 1) throw new Error('Multiple projects found. Choose one project folder.')
-    if (roots.size) prefix += roots.values().next().value
-  }
+  const all = [...entries]
+  const picked = core.select_prefix(all.map(([path]) => path).join('\0'), folder)
+  const status = picked.charCodeAt(0)
+  if (status === 49) throw new Error('Project folder not found in ZIP.')
+  if (status === 50) throw new Error('Multiple projects found. Choose one project folder.')
+  const prefix = picked.slice(2)
   return {
     name: prefix.split('/').at(-2),
-    files: new Map(files.filter(([path]) => path.startsWith(prefix)).map(([path, read]) => [path.slice(prefix.length), read])),
+    files: new Map(all
+      .filter(([path]) => !core.zip_path_ignored(path) && path.startsWith(prefix))
+      .map(([path, read]) => [path.slice(prefix.length), read])),
   }
-}
-
-function withoutComments(xml) {
-  return xml.replace(/<!--[\s\S]*?(?:-->|$)/g, part => ' '.repeat(part.length))
-}
-
-// Match only the literal header emitted by the native Android exporter. No
-// interpolation, evaluation, plugins or other files participate in this step.
-function gradleLiterals(read) {
-  if (!read) return {}
-  const header = /^\s*plugins\s*\{\s*id\("com\.android\.application"\)\s*\}\s*android\s*\{([^{}]*)defaultConfig\s*\{([^{}]*)\}/.exec(read())
-  if (!header || /\/\*|"""/.test(header[0])) return {}
-  const namespace = /^[ \t]*namespace[ \t]*=[ \t]*"([A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+)"[ \t]*$/m.exec(header[1])?.[1]
-  const min = /^[ \t]*minSdk[ \t]*=[ \t]*([1-9]\d?)[ \t]*$/m.exec(header[2])?.[1]
-  const target = /^[ \t]*targetSdk[ \t]*=[ \t]*([1-9]\d?)[ \t]*$/m.exec(header[2])?.[1]
-  return { namespace, min, target }
 }
 
 function restoreManifest(android, read, warnings) {
@@ -260,80 +211,51 @@ function restoreManifest(android, read, warnings) {
     warnings.add('Add AndroidManifest.xml before building the Android app.')
     return
   }
-  const xml = withoutComments(original)
-  const start = /<manifest\b[^<>]*>/.exec(xml)
-  if (!start || start[0].endsWith('/>')) return
-  const needsId = !/\spackage\s*=/.test(start[0])
-  const needsSdk = !/<uses-sdk\b/.test(xml) && /\sxmlns:android\s*=/.test(start[0])
-  if (!needsId && !needsSdk) return
-  const { namespace, min, target } = gradleLiterals(read)
-  const id = needsId && namespace?.length <= 150 ? ' package="' + namespace + '"' : ''
-  const newline = original.includes('\r\n') ? '\r\n' : '\n'
-  const sdk = needsSdk && Number(min) <= Number(target)
-    ? newline + '    <uses-sdk android:minSdkVersion="' + min + '" android:targetSdkVersion="' + target + '" />' : ''
-  if (needsId && !id) warnings.add('Add a literal package name to AndroidManifest.xml before building in Studio.')
-  if (!id && !sdk) return
-  const end = start.index + start[0].length - 1
-  android['AndroidManifest.xml'] = original.slice(0, end) + id + '>' + sdk + original.slice(end + 1)
-  const fields = [id && 'package', sdk && 'SDK versions'].filter(Boolean).join(' and ')
-  warnings.add('Restored ' + fields + ' in the imported AndroidManifest.xml from literal build.gradle.kts settings.')
+  if (!core.manifest_needs_restore(original)) return
+  const restored = core.restore_manifest(original, read ? read() : '', !!read)
+  const flags = restored.charCodeAt(0) - 48
+  if (flags & 1) warnings.add('Add a literal package name to AndroidManifest.xml before building in Studio.')
+  if (flags & 6) {
+    android['AndroidManifest.xml'] = restored.slice(2)
+    const fields = [flags & 2 && 'package', flags & 4 && 'SDK versions'].filter(Boolean).join(' and ')
+    warnings.add('Restored ' + fields + ' in the imported AndroidManifest.xml from literal build.gradle.kts settings.')
+  }
 }
 
 function appInfo(android, fallback, xcode) {
-  const manifest = withoutComments(android?.['AndroidManifest.xml'] || '')
-  let label = /<application\b[^<>]*?\sandroid:label\s*=\s*["']([^"'<>]+)["']/.exec(manifest)?.[1]
-  const packageId = /<manifest\b[^<>]*?\spackage\s*=\s*["']([^"'<>]+)["']/.exec(manifest)?.[1]
-  if (label?.startsWith('@string/')) {
-    const strings = android['res/values/strings.xml'] || ''
-    for (const [, key, value] of strings.matchAll(/<string\s+name=["'](\w+)["'][^<>]*>([^<>]*)<\/string>/g)) {
-      if (key === label.slice(8)) { label = value; break }
-    }
-  }
-  const title = label && !label.startsWith('@') ? label : xcode.name || fallback
-  const name = title?.replace(/^[^A-Za-z]+/, '').replace(/[^A-Za-z0-9 _-]/g, ' ').slice(0, 48).trim() || 'Imported App'
-  const slug = name.toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^[0-9]+/, '') || 'app'
-  const id = packageId || xcode.id
-  const valid = id?.length <= 150 && /^[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)+$/.test(id)
-  return { name, id: valid ? id : 'dev.websim.' + slug }
+  const info = core.app_info(
+    android?.['AndroidManifest.xml'] || '',
+    android?.['res/values/strings.xml'] || '',
+    xcode?.name ?? '',
+    xcode?.id ?? '',
+    fallback ?? '')
+  const split = info.indexOf('\0')
+  return { name: info.slice(0, split), id: info.slice(split + 1) }
 }
 
-const excluded = /(?:^|\/)(?:\.[^/]+|Pods|Carthage|DerivedData|node_modules|vendor|build|androidTest|buildSrc|gradle|signing|keystores?|[^/]*Tests|[^/]+\.(?:xcframework|framework|bundle|xcassets))\//i
-
 function candidate(path) {
-  // A segment such as "test" can be a package name inside the main source set.
-  const main = path.search(/(?:^|\/)src\/main\/(?:java|kotlin)\//)
-  const prefix = main < 0 ? path : path.slice(0, main + 1)
-  return !excluded.test(prefix) && !/^(?:ios\/|android\/)?test\/|(?:^|\/)src\/test\//i.test(prefix)
+  return core.source_candidate(path)
 }
 
 function xcodeProject(files, paths) {
-  const dir = paths.some(path => path.startsWith('ios/')) ? 'ios/' : ''
-  const projects = paths.filter(path => path.startsWith(dir) && path.endsWith('.xcodeproj/project.pbxproj'))
-  if (projects.length > 1) throw new Error('Multiple Xcode projects found. Choose one app folder.')
-  if (!projects.length) return { root: dir }
-
-  const path = projects[0], stem = path.slice(0, -'.xcodeproj/project.pbxproj'.length)
-  const parent = stem.slice(0, stem.lastIndexOf('/') + 1)
-  const root = [stem + '/', parent + 'Sources/'].find(prefix =>
-    paths.some(path => path.startsWith(prefix) && supported('ios', path))) ?? parent
+  const scan = core.xcode_scan(paths.join('\0'))
+  if (scan.charCodeAt(0) === 49) throw new Error('Multiple Xcode projects found. Choose one app folder.')
+  const [, root, path] = scan.split('\0')
+  if (!path) return { root }
   // Read literal metadata only. Ignore build phases, paths and substitutions.
   const settings = files.get(path)()
-  const id = /\bPRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([A-Za-z0-9.]+)"?\s*;/.exec(settings)?.[1]
-  const display = /\bINFOPLIST_KEY_CFBundleDisplayName\s*=\s*"?([A-Za-z][\w -]{0,47})"?\s*;/.exec(settings)?.[1]
+  const id = core.xcode_bundle_id(settings) || undefined
+  const display = core.xcode_display_name(settings) || undefined
+  const stem = path.slice(0, -'.xcodeproj/project.pbxproj'.length)
   return { root, name: display || stem.split('/').at(-1), id }
 }
 
 // Choose the application source set, never the union of every module,
 // build variant, Gradle plugin and test target in the repository.
 function androidRoot(paths) {
-  const roots = paths.filter(path => /(?:^|\/)AndroidManifest\.xml$/.test(path) &&
-    (!path.includes('src/') || path.endsWith('src/main/AndroidManifest.xml')))
-    .map(path => path.slice(0, -'AndroidManifest.xml'.length))
-  for (const root of ['', 'app/src/main/', 'src/main/']) {
-    if (roots.includes(root)) return root
-  }
-  if (roots.length > 1) throw new Error('Multiple Android projects found. Choose one app folder.')
-  return roots[0] || ''
+  const scan = core.android_scan(paths.join('\0'))
+  if (scan.charCodeAt(0) === 49) throw new Error('Multiple Android projects found. Choose one app folder.')
+  return scan.slice(2)
 }
 
 function native(files, name) {
@@ -344,7 +266,7 @@ function native(files, name) {
   const root = androidRoot(paths.filter(path => path.startsWith(androidDir) && !path.startsWith('ios/'))
     .map(path => path.slice(androidDir.length)))
   const androidBase = androidDir + root
-  const mainSet = /(?:^|\/)src\/main\/$/.test(root)
+  const mainSet = core.android_main_root(root)
   const hasAndroid = androidBase || files.has('AndroidManifest.xml')
   const hasIOS = xcode.root || xcode.name
   for (const path of paths) {
@@ -353,13 +275,14 @@ function native(files, name) {
     } else if ((hasAndroid || !hasIOS) && path.startsWith(androidBase) && !path.startsWith('ios/')) {
       let relative = path.slice(androidBase.length)
       if (mainSet) {
-        if (/^(java|kotlin)\/.*\.(java|kt)$/.test(relative)) relative = relative.slice(relative.indexOf('/') + 1)
-        else if (relative !== 'AndroidManifest.xml' && !relative.startsWith('res/')) continue
+        const kind = core.android_main_member_kind(relative)
+        if (kind === 0) continue
+        if (kind === 2) relative = relative.slice(relative.indexOf('/') + 1)
       }
       if (supported('android', relative)) sources.android.push([relative, files.get(path)])
     }
   }
-  if (!sources.ios.some(([path]) => /\.(?:swift|m)$/.test(path))) sources.ios = []
+  if (!core.ios_has_implementation(sources.ios.map(([path]) => path).join('\0'))) sources.ios = []
   if (sources.ios.length + sources.android.length < files.size) warnings.add(skipped)
   const maps = collect(sources, warnings)
   const gradle = mainSet ? files.get(androidBase.slice(0, -'src/main/'.length) + 'build.gradle.kts') : null
@@ -377,13 +300,11 @@ export function importArchive(bytes, { folder = '' } = {}) {
 function githubRepo(repo) {
   // Match the original input, before any URL parser can normalize away path
   // traversal, backslashes, a port or embedded credentials.
-  const match = typeof repo === 'string' &&
-    /^(?:https:\/\/github\.com\/)?([a-z\d][a-z\d-]{0,38})\/([a-z\d._-]{1,104})\/?$/i.exec(repo)
-  const name = match && match[2].replace(/\.git$/i, '')
-  if (!name || name.length > 100 || /^\.+$/.test(name) || /--|-$/.test(match[1])) {
+  const slug = typeof repo === 'string' ? core.github_repo(repo) : ''
+  if (!slug) {
     throw new Error('Enter a public GitHub repository as owner/name or https://github.com/owner/name.')
   }
-  return match[1] + '/' + name
+  return slug
 }
 
 async function download(url, signal) {
@@ -419,8 +340,7 @@ export async function importGitHub({ repo, ref = '', folder = '', signal } = {})
   const slug = githubRepo(repo)
   if (folder !== '') checkPath(folder)
   if (ref === '') ref = 'HEAD'
-  if (typeof ref !== 'string' || ref.length > 128 || ref.includes('..') ||
-      ref.split('/').some(part => !/^[\w][\w.+-]*$/.test(part) || /\.lock$|\.$/i.test(part))) {
+  if (typeof ref !== 'string' || !core.github_ref_valid(ref)) {
     throw new Error('Invalid GitHub branch or tag.')
   }
   const timeout = AbortSignal.timeout(20000)

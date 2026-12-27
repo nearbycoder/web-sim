@@ -1,0 +1,926 @@
+// Pure zero-unsafe, zero-import Android UI helpers shared by the browser
+// DEX editor, picker and preferences adapters:
+//   * IME cursor/selection/word-boundary/line-clamp math and editor policy
+//   * Material picker grid, calendar date and filter-chip layout math
+//   * SharedPreferences key/value/snapshot serialization helpers
+namespace web_dex_ui_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const PREFS_KEY_LIMIT: u64 = 9282u64;
+const PREFS_SNAPSHOT_LIMIT: u64 = 9437184u64;
+const PREFS_STORES_MAX: u64 = 4095u64;
+const PICKER_ITEMS_MAX: u64 = 16u64;
+const PICKER_FILE_LIMIT: u64 = 1048576u64;
+const PICKER_TOTAL_LIMIT: u64 = 4194304u64;
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > U64_MAX / b { U64_MAX } else { a * b }
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn write_builder(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    let view = b.view_of();
+    let n = if view.len() < out.len() { view.len() } else { out.len() };
+    for i in 0..n { out[i] = view[i] };
+    n.to_u32()
+}
+
+fn hex_digit(b: u8) -> u8 {
+    if b < 10u8 { b + 48u8 } else { b + 87u8 }
+}
+
+fn write_hex(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    let view = b.view_of();
+    let hex = std.bytes.Bytes.with_capacity(view.len() * 2u64);
+    for i in 0..view.len() {
+        hex.push_byte(hex_digit(view[i] >> 4u8));
+        hex.push_byte(hex_digit(view[i] & 15u8));
+    };
+    write_builder(hex, mut out)
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn bytes_eq_ci(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if lower_byte(data[i]) != lower_byte(target.byte(i)) { return false }
+    }
+    true
+}
+
+fn read_u64_le(data: [u8], at: u64) -> u64 {
+    let value = 0u64;
+    for i in 0..8u64 {
+        value = value | (data[at + i].to_u64() << (i * 8u64))
+    }
+    value
+}
+
+fn ascii_whitespace(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+// ---------------------------------------------------------------------------
+// Editor / Android IME policy
+
+@export("editor_kind")
+pub fn editor_kind(secure: bool, multiline: bool, mut out: [u8]) -> u32 {
+    let value = if secure { "password" } else { if multiline { "textarea" } else { "text" } };
+    write_str(value, mut out)
+}
+
+@export("editor_hint")
+pub fn editor_hint(action: u64, multiline: bool, mut out: [u8]) -> u32 {
+    let value = if action == 2u64 { "go" } else {
+    if action == 3u64 { "search" } else {
+    if action == 4u64 { "send" } else {
+    if action == 5u64 { "next" } else {
+    if action == 6u64 { "done" } else {
+    if action == 7u64 { "previous" } else {
+    if multiline { "enter" } else { "done" }
+    }}}}}}
+    write_str(value, mut out)
+}
+
+@export("editor_key")
+pub fn editor_key(key: [u8], action: u64, multiline: bool, shift: bool) -> u64 {
+    if bytes_eq_str(key, "Escape") || bytes_eq_str(key, "Back") { 1u64 } else {
+    if bytes_eq_str(key, "Enter") {
+        if !multiline || (!shift && action >= 2u64 && action <= 7u64) { 2u64 } else { 3u64 }
+    } else { 0u64 } }
+}
+
+@export("editor_height")
+pub fn editor_height(points64: u64, dpi: u64, pixels: u64) -> u64 {
+    let value = (sat_mul(points64 & 16777215u64, dpi & 65535u64) + 5120u64) / 10240u64;
+    if value > pixels { pixels } else { value }
+}
+
+@export("editor_error")
+pub fn editor_error(missing: bool, mut out: [u8]) -> u32 {
+    let value = if missing { "Tap an Android text field first." } else { "The Android app did not accept this edit." };
+    write_str(value, mut out)
+}
+
+// Signed selection endpoints use start > end to encode a backward selection.
+@export("selection_backward")
+pub fn selection_backward(start: i64, end: i64) -> bool {
+    start > end
+}
+
+fn nonneg_or_zero(value: i64) -> u64 {
+    if value < 0i64 { 0u64 } else { value.to_u64() }
+}
+
+@export("selection_left")
+pub fn selection_left(start: i64, end: i64) -> u64 {
+    let a = nonneg_or_zero(start);
+    let b = nonneg_or_zero(end);
+    if a < b { a } else { b }
+}
+
+@export("selection_right")
+pub fn selection_right(start: i64, end: i64) -> u64 {
+    let a = nonneg_or_zero(start);
+    let b = nonneg_or_zero(end);
+    if a > b { a } else { b }
+}
+
+@export("selection_dom_start")
+pub fn selection_dom_start(left: i64, right: i64, backward: bool) -> u64 {
+    let l = nonneg_or_zero(left);
+    let r = nonneg_or_zero(right);
+    if backward { r } else { l }
+}
+
+@export("selection_dom_end")
+pub fn selection_dom_end(left: i64, right: i64, backward: bool) -> u64 {
+    let l = nonneg_or_zero(left);
+    let r = nonneg_or_zero(right);
+    if backward { l } else { r }
+}
+
+@export("selection_valid")
+pub fn selection_valid(start: i64, end: i64, length: u64) -> bool {
+    start >= 0i64 && end >= 0i64 && start.to_u64() <= length && end.to_u64() <= length
+}
+
+@export("selection_ready")
+pub fn selection_ready(left: i64, right: i64, selection_only: bool, secure: bool) -> bool {
+    left >= 0i64 && right >= 0i64 && !(selection_only && secure)
+}
+
+@export("selection_needs_send")
+pub fn selection_needs_send(secure: bool, text_changed: bool, start: u64, end: u64,
+                            prev_start: i64, prev_end: i64) -> bool {
+    if secure { return true }
+    if text_changed { return true }
+    if prev_start < 0i64 || prev_end < 0i64 { return true }
+    start != prev_start.to_u64() || end != prev_end.to_u64()
+}
+
+@export("cursor_clamp")
+pub fn cursor_clamp(position: i64, length: u64) -> u64 {
+    if position < 0i64 { return 0u64 }
+    let p = position.to_u64();
+    if p > length { length } else { p }
+}
+
+fn continuation(b: u8) -> bool {
+    (b & 192u8) == 128u8
+}
+
+fn utf8_prev(text: [u8], position: u64) -> u64 {
+    let n = text.len();
+    let pos = if position > n { n } else { position };
+    if pos == 0u64 { return 0u64 }
+    let i = pos - 1u64;
+    while i > 0u64 && continuation(text[i]) { i = i - 1u64 }
+    i
+}
+
+fn utf8_next(text: [u8], position: u64) -> u64 {
+    let n = text.len();
+    if position >= n { return n }
+    let i = position + 1u64;
+    while i < n && continuation(text[i]) { i = i + 1u64 }
+    i
+}
+
+@export("cursor_prev")
+pub fn cursor_prev(text: [u8], position: u64) -> u64 {
+    utf8_prev(text, position)
+}
+
+@export("cursor_next")
+pub fn cursor_next(text: [u8], position: u64) -> u64 {
+    utf8_next(text, position)
+}
+
+fn word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) ||
+        (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+@export("word_prev")
+pub fn word_prev(text: [u8], position: u64) -> u64 {
+    let n = text.len();
+    let mut_pos = if position > n { n } else { position };
+    while mut_pos > 0u64 {
+        let prev = utf8_prev(text, mut_pos);
+        if word_byte(text[prev]) { break }
+        mut_pos = prev;
+    };
+    while mut_pos > 0u64 {
+        let prev = utf8_prev(text, mut_pos);
+        if !word_byte(text[prev]) { break }
+        mut_pos = prev;
+    };
+    mut_pos
+}
+
+@export("word_next")
+pub fn word_next(text: [u8], position: u64) -> u64 {
+    let n = text.len();
+    let mut_pos = if position > n { n } else { position };
+    while mut_pos < n {
+        if word_byte(text[mut_pos]) { break }
+        mut_pos = utf8_next(text, mut_pos);
+    };
+    while mut_pos < n {
+        if !word_byte(text[mut_pos]) { break }
+        mut_pos = utf8_next(text, mut_pos);
+    };
+    mut_pos
+}
+
+fn count_chars(text: [u8], start: u64, end: u64) -> u64 {
+    let count = 0u64;
+    let i = start;
+    while i < end {
+        i = utf8_next(text, i);
+        count = count + 1u64;
+    }
+    count
+}
+
+@export("line_count")
+pub fn line_count(text: [u8], columns: u64) -> u64 {
+    let n = text.len();
+    let lines = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= n {
+        let brk = i == n || text[i] == 10u8 || text[i] == 13u8;
+        if brk {
+            let chars = count_chars(text, start, i);
+            let wrapped = if columns == 0u64 || chars == 0u64 {
+                1u64
+            } else {
+                ((chars - 1u64) / columns) + 1u64
+            };
+            lines = sat_add(lines, wrapped);
+            if i == n { break }
+            if text[i] == 13u8 && i + 1u64 < n && text[i + 1u64] == 10u8 {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            };
+            start = i;
+        } else {
+            i = i + 1u64;
+        };
+    };
+    lines
+}
+
+@export("line_clamp")
+pub fn line_clamp(max_lines: u64, total_lines: u64) -> u64 {
+    if max_lines == 0u64 { total_lines } else { if total_lines > max_lines { max_lines } else { total_lines } }
+}
+
+@export("line_clamped_count")
+pub fn line_clamped_count(text: [u8], columns: u64, max_lines: u64) -> u64 {
+    line_clamp(max_lines, line_count(text, columns))
+}
+
+@export("line_overflow")
+pub fn line_overflow(text: [u8], columns: u64, max_lines: u64) -> bool {
+    max_lines != 0u64 && line_count(text, columns) > max_lines
+}
+
+// ---------------------------------------------------------------------------
+// Material picker item, date and filter layout
+
+@export("picker_notice")
+pub fn picker_notice(reason: [u8], mut out: [u8]) -> u32 {
+    let value = if bytes_eq_str(reason, "directory") { "Folder access is unavailable. Choose individual files instead." } else {
+    if bytes_eq_str(reason, "capacity") { "This session has reached its file limit. Restart the app to choose more." } else {
+    if bytes_eq_str(reason, "busy") { "Finish the current file selection first." } else {
+    if bytes_eq_str(reason, "invalid") { "The app could not open this selection. Choose different files." }
+    else { "This file selection method is unavailable." }
+    }}};
+    write_str(value, mut out)
+}
+
+@export("picker_request_key")
+pub fn picker_request_key(id: u64, kind: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    if id == 0u64 {
+        b.push_byte(48u8);
+    } else {
+        let digits = [0u8; 32];
+        let count = 0u64;
+        let value = id;
+        while value > 0u64 {
+            digits[count] = 48u8 + (value % 10u64).to_u8();
+            count = count + 1u64;
+            value = value / 10u64;
+        };
+        while count > 0u64 {
+            count = count - 1u64;
+            b.push_byte(digits[count]);
+        };
+    };
+    b.push_byte(58u8);
+    for i in 0..kind.len() { b.push_byte(kind[i]) };
+    write_builder(b, mut out)
+}
+
+@export("picker_request_valid")
+pub fn picker_request_valid(kind: [u8], multiple: bool, limit: u64,
+                            max_bytes: u64, max_total_bytes: u64) -> bool {
+    let kind_ok = bytes_eq_str(kind, "media") || bytes_eq_str(kind, "document");
+    kind_ok && limit >= 1u64 && limit <= PICKER_ITEMS_MAX &&
+        multiple == (limit > 1u64) && max_bytes > 0u64 && max_bytes <= PICKER_FILE_LIMIT &&
+        max_total_bytes >= max_bytes && max_total_bytes <= PICKER_TOTAL_LIMIT
+}
+
+@export("picker_item_limit")
+pub fn picker_item_limit() -> u64 {
+    PICKER_ITEMS_MAX
+}
+
+@export("picker_file_limit")
+pub fn picker_file_limit() -> u64 {
+    PICKER_FILE_LIMIT
+}
+
+@export("picker_total_limit")
+pub fn picker_total_limit() -> u64 {
+    PICKER_TOTAL_LIMIT
+}
+
+fn grid_columns_value(width: u64, item_width: u64, gap: u64) -> u64 {
+    if item_width == 0u64 || width == 0u64 { return 0u64 }
+    let stride = sat_add(item_width, gap);
+    if stride == 0u64 || width < item_width { return 0u64 }
+    sat_add(width, gap) / stride
+}
+
+@export("picker_grid_columns")
+pub fn picker_grid_columns(width: u64, item_width: u64, gap: u64) -> u64 {
+    grid_columns_value(width, item_width, gap)
+}
+
+fn grid_rows_value(count: u64, columns: u64) -> u64 {
+    if count == 0u64 || columns == 0u64 { return 0u64 }
+    ((count - 1u64) / columns) + 1u64
+}
+
+@export("picker_grid_rows")
+pub fn picker_grid_rows(count: u64, columns: u64) -> u64 {
+    grid_rows_value(count, columns)
+}
+
+@export("picker_item_column")
+pub fn picker_item_column(index: u64, columns: u64) -> u64 {
+    if columns == 0u64 { 0u64 } else { index % columns }
+}
+
+@export("picker_item_row")
+pub fn picker_item_row(index: u64, columns: u64) -> u64 {
+    if columns == 0u64 { 0u64 } else { index / columns }
+}
+
+fn item_x_value(index: u64, columns: u64, item_width: u64, gap: u64) -> u64 {
+    if columns == 0u64 { return 0u64 }
+    sat_mul(index % columns, sat_add(item_width, gap))
+}
+
+@export("picker_item_x")
+pub fn picker_item_x(index: u64, columns: u64, item_width: u64, gap: u64) -> u64 {
+    item_x_value(index, columns, item_width, gap)
+}
+
+fn item_y_value(index: u64, columns: u64, item_height: u64, gap: u64) -> u64 {
+    if columns == 0u64 { return 0u64 }
+    sat_mul(index / columns, sat_add(item_height, gap))
+}
+
+@export("picker_item_y")
+pub fn picker_item_y(index: u64, columns: u64, item_height: u64, gap: u64) -> u64 {
+    item_y_value(index, columns, item_height, gap)
+}
+
+@export("picker_item_at")
+pub fn picker_item_at(x: i64, y: i64, width: u64, columns: u64,
+                      item_width: u64, item_height: u64, gap: u64, count: u64) -> i64 {
+    if x < 0i64 || y < 0i64 || columns == 0u64 || width == 0u64 ||
+        item_width == 0u64 || item_height == 0u64 { return -1i64 }
+    let ux = x.to_u64();
+    let uy = y.to_u64();
+    if ux >= width { return -1i64 }
+    let stride_x = sat_add(item_width, gap);
+    let stride_y = sat_add(item_height, gap);
+    if stride_x == 0u64 || stride_y == 0u64 { return -1i64 }
+    let col = ux / stride_x;
+    let row = uy / stride_y;
+    if col >= columns || (ux % stride_x) >= item_width || (uy % stride_y) >= item_height {
+        return -1i64
+    };
+    let index = sat_add(sat_mul(row, columns), col);
+    if index >= count { return -1i64 }
+    index.to_i64()
+}
+
+@export("date_is_leap")
+pub fn date_is_leap(year: u64) -> bool {
+    year % 400u64 == 0u64 || (year % 4u64 == 0u64 && year % 100u64 != 0u64)
+}
+
+@export("date_month_days")
+pub fn date_month_days(year: u64, month: u64) -> u64 {
+    if month == 2u64 { return if date_is_leap(year) { 29u64 } else { 28u64 } }
+    if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { return 30u64 }
+    if month >= 1u64 && month <= 12u64 { return 31u64 }
+    0u64
+}
+
+@export("date_valid")
+pub fn date_valid(year: u64, month: u64, day: u64) -> bool {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 { return false }
+    day >= 1u64 && day <= date_month_days(year, month)
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b < 0i64 { q - 1i64 } else { q }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year };
+    let era = floor_div(y, 400i64);
+    let yoe = y - era * 400i64;
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 };
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64;
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy;
+    era * 146097i64 + doe - 719468i64
+}
+
+// Sunday = 0 ... Saturday = 6; invalid dates return 7.
+@export("date_weekday")
+pub fn date_weekday(year: u64, month: u64, day: u64) -> u64 {
+    if !date_valid(year, month, day) { return 7u64 }
+    let days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64());
+    let rem = (days + 4i64) % 7i64;
+    if rem < 0i64 { (rem + 7i64).to_u64() } else { rem.to_u64() }
+}
+
+// Leading blank cells before day 1 in a Sunday- or Monday-first calendar.
+@export("date_grid_offset")
+pub fn date_grid_offset(year: u64, month: u64, first_day_of_week: u64) -> u64 {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 || first_day_of_week > 1u64 {
+        return 0u64
+    }
+    let weekday = date_weekday(year, month, 1u64);
+    (weekday + 7u64 - first_day_of_week) % 7u64
+}
+
+// Zero-based calendar cell, or -1 for an invalid date or weekday start.
+@export("date_day_cell")
+pub fn date_day_cell(year: u64, month: u64, day: u64, first_day_of_week: u64) -> i64 {
+    if !date_valid(year, month, day) || first_day_of_week > 1u64 { return -1i64 }
+    let offset = date_grid_offset(year, month, first_day_of_week);
+    (offset + day - 1u64).to_i64()
+}
+
+@export("date_grid_rows")
+pub fn date_grid_rows(year: u64, month: u64, first_day_of_week: u64) -> u64 {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 || first_day_of_week > 1u64 {
+        return 0u64
+    }
+    let total = date_grid_offset(year, month, first_day_of_week) + date_month_days(year, month);
+    ((total - 1u64) / 7u64) + 1u64
+}
+
+@export("date_clamp_day")
+pub fn date_clamp_day(year: u64, month: u64, day: u64) -> u64 {
+    let max = date_month_days(year, month);
+    if max == 0u64 { return 0u64 }
+    if day < 1u64 { return 1u64 }
+    if day > max { max } else { day }
+}
+
+@export("date_clamp_month")
+pub fn date_clamp_month(month: i64) -> u64 {
+    if month < 1i64 { 1u64 } else { if month > 12i64 { 12u64 } else { month.to_u64() } }
+}
+
+// Packs a shifted year/month as (year << 32) | month; zero means overflow.
+@export("date_add_months")
+pub fn date_add_months(year: u64, month: u64, delta: i64) -> u64 {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 { return 0u64 }
+    let index = (year.to_i64() - 1i64) * 12i64 + (month.to_i64() - 1i64) + delta;
+    if index < 0i64 || index >= 119988i64 { return 0u64 }
+    let ny = (index / 12i64) + 1i64;
+    let nm = (index % 12i64) + 1i64;
+    (ny.to_u64() << 32u64) | nm.to_u64()
+}
+
+@export("date_packed_year")
+pub fn date_packed_year(packed: u64) -> u64 {
+    packed >> 32u64
+}
+
+@export("date_packed_month")
+pub fn date_packed_month(packed: u64) -> u64 {
+    packed & 4294967295u64
+}
+
+fn lower_range(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    for i in start..end { out.push(lower_byte(data[i])) };
+    out
+}
+
+fn contains_lower(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let last = haystack.len() - needle.len();
+    for at in 0..last + 1u64 {
+        let ok = true;
+        for j in 0..needle.len() {
+            if haystack[at + j] != needle[j] { ok = false }
+        };
+        if ok { return true }
+    }
+    false
+}
+
+fn trimmed_lower(data: [u8], mut out: Vec<u8>) -> u64 {
+    let n = data.len();
+    let start = 0u64;
+    let mut_start = start;
+    while mut_start < n && ascii_whitespace(data[mut_start]) { mut_start = mut_start + 1u64 };
+    let end = n;
+    let mut_end = end;
+    while mut_end > mut_start && ascii_whitespace(data[mut_end - 1u64]) { mut_end = mut_end - 1u64 };
+    for i in mut_start..mut_end { out.push(lower_byte(data[i])) };
+    mut_end - mut_start
+}
+
+@export("filter_matches")
+pub fn filter_matches(query: [u8], value: [u8]) -> bool {
+    let q = Vec.new<u8>();
+    let qlen = trimmed_lower(query, mut q);
+    if qlen == 0u64 { return true }
+    let v = lower_range(value, 0u64, value.len());
+    contains_lower(v.view_of(), q.view_of())
+}
+
+@export("filter_visible_items")
+pub fn filter_visible_items(query: [u8], items: [u8], mut out: [u8]) -> u32 {
+    let q = Vec.new<u8>();
+    let qlen = trimmed_lower(query, mut q);
+    let has_query = qlen != 0u64;
+    let b = std.bytes.Bytes.new();
+    let count = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= items.len() {
+        let boundary = i == items.len() || items[i] == 0u8;
+        if boundary {
+            if i > start {
+                let matched = if !has_query { true } else {
+                    let lowered = lower_range(items, start, i);
+                    contains_lower(lowered.view_of(), q.view_of())
+                };
+                if matched {
+                    if count > 0u64 { b.push_byte(0u8) };
+                    for j in start..i { b.push_byte(items[j]) };
+                    count = count + 1u64;
+                };
+            };
+            if i == items.len() { break }
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    write_builder(b, mut out)
+}
+
+fn filter_cols(available: u64, chip_width: u64, gap: u64) -> u64 {
+    grid_columns_value(available, chip_width, gap)
+}
+
+@export("filter_chip_columns")
+pub fn filter_chip_columns(available: u64, chip_width: u64, gap: u64) -> u64 {
+    filter_cols(available, chip_width, gap)
+}
+
+@export("filter_chip_rows")
+pub fn filter_chip_rows(count: u64, available: u64, chip_width: u64, gap: u64) -> u64 {
+    grid_rows_value(count, filter_cols(available, chip_width, gap))
+}
+
+@export("filter_chip_x")
+pub fn filter_chip_x(index: u64, available: u64, chip_width: u64, gap: u64) -> u64 {
+    item_x_value(index, filter_cols(available, chip_width, gap), chip_width, gap)
+}
+
+@export("filter_chip_y")
+pub fn filter_chip_y(index: u64, available: u64, chip_width: u64, gap: u64, row_height: u64) -> u64 {
+    item_y_value(index, filter_cols(available, chip_width, gap), row_height, gap)
+}
+
+// ---------------------------------------------------------------------------
+// SharedPreferences key/value/snapshot helpers
+
+@export("prefs_notice")
+pub fn prefs_notice(mut out: [u8]) -> u32 {
+    write_str("Android preferences are temporary. Changes may be lost on reload.", mut out)
+}
+
+@export("prefs_load_mode")
+pub fn prefs_load_mode(is_bytes: bool, byte_len: u64, is_array: bool, arr_len: u64) -> u64 {
+    if is_bytes && byte_len > 0u64 { 1u64 } else {
+        if is_array && arr_len == 0u64 { 0u64 } else { 2u64 }
+    }
+}
+
+@export("prefs_key_limit")
+pub fn prefs_key_limit() -> u64 {
+    PREFS_KEY_LIMIT
+}
+
+@export("prefs_snapshot_limit")
+pub fn prefs_snapshot_limit() -> u64 {
+    PREFS_SNAPSHOT_LIMIT
+}
+
+@export("prefs_key_valid")
+pub fn prefs_key_valid(size: u64) -> bool {
+    size > 0u64 && size <= PREFS_KEY_LIMIT
+}
+
+@export("prefs_snapshot_fits")
+pub fn prefs_snapshot_fits(size: u64, limit: u64) -> bool {
+    size <= limit
+}
+
+@export("prefs_type_code")
+pub fn prefs_type_code(name: [u8]) -> u64 {
+    if bytes_eq_ci(name, "int") || bytes_eq_ci(name, "integer") { return 1u64 }
+    if bytes_eq_ci(name, "long") { return 2u64 }
+    if bytes_eq_ci(name, "float") { return 3u64 }
+    if bytes_eq_ci(name, "bool") || bytes_eq_ci(name, "boolean") { return 4u64 }
+    if bytes_eq_ci(name, "string") || bytes_eq_ci(name, "text") { return 5u64 }
+    if bytes_eq_ci(name, "string_set") || bytes_eq_ci(name, "set") { return 6u64 }
+    0u64
+}
+
+@export("prefs_type_name")
+pub fn prefs_type_name(code: u64, mut out: [u8]) -> u32 {
+    let value = if code == 1u64 { "int" } else {
+    if code == 2u64 { "long" } else {
+    if code == 3u64 { "float" } else {
+    if code == 4u64 { "bool" } else {
+    if code == 5u64 { "string" } else {
+    if code == 6u64 { "string_set" } else { "" }
+    }}}}};
+    write_str(value, mut out)
+}
+
+fn value_fits_value(code: u64, raw: u64) -> bool {
+    if code == 1u64 || code == 3u64 { return raw <= 4294967295u64 }
+    if code == 2u64 { return true }
+    if code == 4u64 { return raw <= 1u64 }
+    if code == 5u64 { return raw < 65536u64 }
+    if code == 6u64 { return raw <= 4096u64 }
+    false
+}
+
+@export("prefs_value_fits")
+pub fn prefs_value_fits(code: u64, raw: u64) -> bool {
+    value_fits_value(code, raw)
+}
+
+fn utf16_units_value(text: [u8]) -> u64 {
+    let n = text.len();
+    let i = 0u64;
+    let units = 0u64;
+    while i < n {
+        let b = text[i];
+        if b < 128u8 {
+            i = i + 1u64;
+            units = units + 1u64;
+        } else if b >= 194u8 && b <= 223u8 {
+            i = if i + 1u64 < n { i + 2u64 } else { n };
+            units = units + 1u64;
+        } else if b >= 224u8 && b <= 239u8 {
+            i = if i + 2u64 < n { i + 3u64 } else { n };
+            units = units + 1u64;
+        } else if b >= 240u8 && b <= 244u8 {
+            i = if i + 3u64 < n { i + 4u64 } else { n };
+            units = units + 2u64;
+        } else {
+            i = i + 1u64;
+            units = units + 1u64;
+        };
+    };
+    units
+}
+
+@export("prefs_utf16_units")
+pub fn prefs_utf16_units(text: [u8]) -> u64 {
+    utf16_units_value(text)
+}
+
+@export("prefs_key_name_valid")
+pub fn prefs_key_name_valid(name: [u8]) -> bool {
+    name.len() > 0u64 && utf16_units_value(name) <= 128u64
+}
+
+@export("prefs_set_count_valid")
+pub fn prefs_set_count_valid(count: u64) -> bool {
+    count <= 4096u64
+}
+
+@export("prefs_words_needed")
+pub fn prefs_words_needed(units: u64) -> u64 {
+    sat_add(units / 4u64, if units % 4u64 != 0u64 { 1u64 } else { 0u64 })
+}
+
+@export("prefs_text_bytes")
+pub fn prefs_text_bytes(units: u64) -> u64 {
+    sat_add(8u64, sat_mul(prefs_words_needed(units), 8u64))
+}
+
+@export("prefs_snapshot_align")
+pub fn prefs_snapshot_align(size: u64) -> u64 {
+    if size == 0u64 { return 0u64 }
+    if size > U64_MAX - 7u64 { return U64_MAX }
+    ((size + 7u64) / 8u64) * 8u64
+}
+
+@export("prefs_encode_header")
+pub fn prefs_encode_header(version: u64, payload_size: u64, mut out: [u8]) -> u32 {
+    if version == 1u64 || version == 2u64 {
+        let b = std.bytes.Bytes.new();
+        b.push_u64_le(version);
+        return write_hex(b, mut out)
+    };
+    if version == 3u64 && payload_size > 0u64 {
+        let b = std.bytes.Bytes.new();
+        b.push_u64_le(3u64);
+        b.push_u64_le(payload_size);
+        return write_hex(b, mut out)
+    };
+    0u32
+}
+
+fn push_utf16_unit(mut b: std.bytes.Bytes, unit: u32) {
+    b.push_byte((unit & 255u32).to_u8());
+    b.push_byte(((unit >> 8u32) & 255u32).to_u8())
+}
+
+fn encode_text_bytes(text: [u8]) -> (std.bytes.Bytes, u64) {
+    let body = std.bytes.Bytes.new();
+    let units = 0u64;
+    let n = text.len();
+    let i = 0u64;
+    while i < n {
+        let b = text[i];
+        if b < 128u8 {
+            push_utf16_unit(mut body, b.to_u32());
+            units = units + 1u64;
+            i = i + 1u64;
+        } else if b >= 194u8 && b <= 223u8 && i + 1u64 < n && continuation(text[i + 1u64]) {
+            let cp = ((b - 192u8).to_u32() << 6u32) | (text[i + 1u64] - 128u8).to_u32();
+            push_utf16_unit(mut body, cp);
+            units = units + 1u64;
+            i = i + 2u64;
+        } else if b >= 224u8 && b <= 239u8 && i + 2u64 < n &&
+            continuation(text[i + 1u64]) && continuation(text[i + 2u64]) {
+            let cp = ((b - 224u8).to_u32() << 12u32) |
+                ((text[i + 1u64] - 128u8).to_u32() << 6u32) |
+                (text[i + 2u64] - 128u8).to_u32();
+            push_utf16_unit(mut body, cp);
+            units = units + 1u64;
+            i = i + 3u64;
+        } else if b >= 240u8 && b <= 244u8 && i + 3u64 < n &&
+            continuation(text[i + 1u64]) && continuation(text[i + 2u64]) &&
+            continuation(text[i + 3u64]) {
+            let cp = ((b - 240u8).to_u32() << 18u32) |
+                ((text[i + 1u64] - 128u8).to_u32() << 12u32) |
+                ((text[i + 2u64] - 128u8).to_u32() << 6u32) |
+                (text[i + 3u64] - 128u8).to_u32();
+            let cp_clamped = if cp > 1114111u32 { 65533u32 } else { cp };
+            if cp_clamped <= 65535u32 {
+                push_utf16_unit(mut body, cp_clamped);
+                units = units + 1u64;
+            } else {
+                let value = cp_clamped - 65536u32;
+                push_utf16_unit(mut body, 55296u32 + (value >> 10u32));
+                push_utf16_unit(mut body, 56320u32 + (value & 1023u32));
+                units = units + 2u64;
+            };
+            i = i + 4u64;
+        } else {
+            push_utf16_unit(mut body, 65533u32);
+            units = units + 1u64;
+            i = i + 1u64;
+        };
+    };
+    (body, units)
+}
+
+fn append_text_record(text: [u8], mut result: std.bytes.Bytes) {
+    let (body, units) = encode_text_bytes(text);
+    result.push_u64_le(units);
+    let view = body.view_of();
+    for j in 0..view.len() { result.push_byte(view[j]) };
+    while result.len() % 8u64 != 0u64 { result.push_byte(0u8) };
+}
+
+@export("prefs_encode_text")
+pub fn prefs_encode_text(text: [u8], mut out: [u8]) -> u32 {
+    let units = utf16_units_value(text);
+    if units >= 65536u64 { return 0u32 }
+    let result = std.bytes.Bytes.new();
+    append_text_record(text, mut result);
+    write_hex(result, mut out)
+}
+
+@export("prefs_encode_value")
+pub fn prefs_encode_value(code: u64, raw: u64, text: [u8], mut out: [u8]) -> u32 {
+    if code == 0u64 || code > 5u64 { return 0u32 }
+    if code <= 4u64 {
+        if !value_fits_value(code, raw) { return 0u32 }
+        let scalar = std.bytes.Bytes.new();
+        scalar.push_u64_le(code);
+        scalar.push_u64_le(raw);
+        return write_hex(scalar, mut out)
+    };
+    if utf16_units_value(text) >= 65536u64 { return 0u32 }
+    let encoded = std.bytes.Bytes.new();
+    encoded.push_u64_le(5u64);
+    append_text_record(text, mut encoded);
+    write_hex(encoded, mut out)
+}
+
+fn snapshot_valid_value(data: [u8]) -> u64 {
+    let n = data.len();
+    if n < 8u64 { return 1u64 }
+    if n % 8u64 != 0u64 { return 2u64 }
+    if n > PREFS_SNAPSHOT_LIMIT { return 3u64 }
+    let version = read_u64_le(data, 0u64);
+    if version == 1u64 || version == 2u64 {
+        if n < 16u64 { return 4u64 }
+        let stores = read_u64_le(data, 8u64);
+        if stores > PREFS_STORES_MAX { return 6u64 }
+        return 0u64
+    };
+    if version == 3u64 {
+        if n < 24u64 { return 4u64 }
+        let payload = read_u64_le(data, 8u64);
+        if payload == 0u64 || payload >= n || n - payload < 24u64 || (n - payload) % 8u64 != 0u64 {
+            return 5u64
+        }
+        let stores = read_u64_le(data, 16u64);
+        if stores > PREFS_STORES_MAX { return 6u64 }
+        return 0u64
+    };
+    7u64
+}
+
+@export("prefs_snapshot_valid")
+pub fn prefs_snapshot_valid(data: [u8]) -> u64 {
+    snapshot_valid_value(data)
+}
+
+@export("prefs_snapshot_stores")
+pub fn prefs_snapshot_stores(data: [u8]) -> u64 {
+    if snapshot_valid_value(data) != 0u64 { return 0u64 }
+    let version = read_u64_le(data, 0u64);
+    let at = if version == 3u64 { 16u64 } else { 8u64 };
+    read_u64_le(data, at)
+}

@@ -1,0 +1,685 @@
+// Pure zero-unsafe, zero-import selection-handle/loupe geometry and iOS
+// gesture-recognizer state transitions for web/ios-handles.ts and
+// web/ios-gestures.ts. All coordinates are logical points (f64); multi-value
+// results are written as IEEE-754 bits into the 64-cell workspace.
+namespace web_ios_handles_core;
+
+const CELL_COUNT: u64 = 64u64;
+
+// UIKit-compatible UIGestureRecognizer.State codes.
+const STATE_POSSIBLE: u64 = 0u64;
+const STATE_BEGAN: u64 = 1u64;
+const STATE_CHANGED: u64 = 2u64;
+const STATE_ENDED: u64 = 3u64;
+const STATE_CANCELLED: u64 = 4u64;
+const STATE_FAILED: u64 = 5u64;
+const STATE_RECOGNIZED: u64 = 6u64;
+
+// Pointer phases used by the pure transition functions.
+const PHASE_DOWN: u64 = 0u64;
+const PHASE_MOVE: u64 = 1u64;
+const PHASE_UP: u64 = 2u64;
+const PHASE_CANCEL: u64 = 3u64;
+
+// Gesture kinds for gesture_transition.
+const KIND_TAP: u64 = 1u64;
+const KIND_DOUBLE_TAP: u64 = 2u64;
+const KIND_LONG_PRESS: u64 = 3u64;
+const KIND_PAN: u64 = 4u64;
+const KIND_PINCH: u64 = 5u64;
+const KIND_ROTATION: u64 = 6u64;
+const KIND_EDGE_SWIPE: u64 = 7u64;
+
+// Edge-swipe recognizer states (returned by edge_swipe_transition).
+const EDGE_IDLE: u64 = 0u64;
+const EDGE_ARMED: u64 = 1u64;
+const EDGE_ACTIVE: u64 = 2u64;
+const EDGE_ENDED: u64 = 3u64;
+const EDGE_CANCELLED: u64 = 4u64;
+
+const TAP_MAX_DISTANCE: f64 = 10.0;
+const TAP_MAX_DURATION_MS: f64 = 250.0;
+const DOUBLE_TAP_MAX_DISTANCE: f64 = 25.0;
+const DOUBLE_TAP_INTERVAL_MS: f64 = 300.0;
+const LONG_PRESS_DURATION_MS: f64 = 500.0;
+const LONG_PRESS_MAX_DISTANCE: f64 = 10.0;
+const PAN_MIN_DISTANCE: f64 = 10.0;
+const PINCH_MIN_SCALE_DELTA: f64 = 0.02;
+const ROTATION_MIN_DELTA: f64 = 0.03490658503988659;
+const EDGE_SWIPE_WIDTH: f64 = 28.0;
+const EDGE_SWIPE_START_DX: f64 = 8.0;
+const EDGE_SWIPE_DIRECTION_RATIO: f64 = 1.2;
+const EDGE_SWIPE_CANCEL_DY: f64 = 9.0;
+const EDGE_SWIPE_CANCEL_DX: f64 = 6.0;
+const EDGE_SWIPE_COMMIT_PROGRESS: f64 = 0.35;
+const EDGE_SWIPE_COMMIT_VELOCITY: f64 = 450.0;
+const SHEET_VERTICAL_VELOCITY: f64 = 420.0;
+const PI: f64 = 3.141592653589793;
+const TWO_PI: f64 = 6.283185307179586;
+
+// ---- Helpers --------------------------------------------------------------
+
+fn finite(x: f64) -> bool {
+    std.f64.is_finite(x)
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn clamp_impl(value: f64, low: f64, high: f64) -> f64 {
+    let a = if low <= high { low } else { high };
+    let b = if low <= high { high } else { low };
+    if value != value { return a };
+    if value < a { a } else { if value > b { b } else { value } }
+}
+
+fn distance_sq(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = ax - bx;
+    let dy = ay - by;
+    dx * dx + dy * dy
+}
+
+fn point_distance(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
+}
+
+// ---- Shared scalar geometry ----------------------------------------------
+
+@export("point_distance")
+pub fn point_distance_export(dx: f64, dy: f64) -> f64 {
+    point_distance(dx, dy)
+}
+
+@export("clamp_f64")
+pub fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    clamp_impl(value, low, high)
+}
+
+@export("clamp_unit")
+pub fn clamp_unit(value: f64) -> f64 {
+    clamp_impl(value, 0.0, 1.0)
+}
+
+@export("result_f64")
+pub fn result_f64(ws: [u64], index: u64) -> f64 {
+    if index < CELL_COUNT { std.f64.from_bits(ws[index]) } else { 0.0 }
+}
+
+@export("handle_cell_count")
+pub fn handle_cell_count() -> u64 {
+    CELL_COUNT
+}
+
+// ---- Selection handle hit-testing and clamping ---------------------------
+
+@export("selection_handle_hit")
+pub fn selection_handle_hit(px: f64, py: f64, start_x: f64, start_y: f64,
+    end_x: f64, end_y: f64, radius: f64) -> u64 {
+    if !finite(px) || !finite(py) || !finite(radius) || radius < 0.0 {
+        return 0u64;
+    };
+    let r2 = radius * radius;
+    let ds = distance_sq(px, py, start_x, start_y);
+    let de = distance_sq(px, py, end_x, end_y);
+    let hs = ds <= r2;
+    let he = de <= r2;
+    if hs && he {
+        if ds <= de { 1u64 } else { 2u64 }
+    } else {
+        if hs { 1u64 } else { if he { 2u64 } else { 0u64 } }
+    }
+}
+
+@export("selection_handle_hit_point")
+pub fn selection_handle_hit_point(px: f64, py: f64, start_x: f64, start_y: f64,
+    end_x: f64, end_y: f64, radius: f64) -> u64 {
+    selection_handle_hit(px, py, start_x, start_y, end_x, end_y, radius)
+}
+
+@export("selection_handle_hit_rect")
+pub fn selection_handle_hit_rect(px: f64, py: f64, start_x: f64, start_y: f64,
+    end_x: f64, end_y: f64, width: f64, height: f64) -> u64 {
+    if !finite(px) || !finite(py) || !finite(width) || !finite(height)
+        || width <= 0.0 || height <= 0.0 {
+        return 0u64;
+    };
+    let hw = width / 2.0;
+    let hh = height / 2.0;
+    let hs = abs_f64(px - start_x) <= hw && abs_f64(py - start_y) <= hh;
+    let he = abs_f64(px - end_x) <= hw && abs_f64(py - end_y) <= hh;
+    if hs && he {
+        if distance_sq(px, py, start_x, start_y) <= distance_sq(px, py, end_x, end_y) {
+            1u64
+        } else { 2u64 }
+    } else {
+        if hs { 1u64 } else { if he { 2u64 } else { 0u64 } }
+    }
+}
+
+@export("selection_handle_hit_box")
+pub fn selection_handle_hit_box(px: f64, py: f64, start_x: f64, start_y: f64,
+    end_x: f64, end_y: f64, width: f64, height: f64) -> u64 {
+    selection_handle_hit_rect(px, py, start_x, start_y, end_x, end_y, width, height)
+}
+
+@export("selection_handle_near")
+pub fn selection_handle_near(px: f64, py: f64, handle_x: f64, handle_y: f64,
+    radius: f64) -> bool {
+    if !finite(px) || !finite(py) || !finite(radius) || radius < 0.0 {
+        return false;
+    };
+    distance_sq(px, py, handle_x, handle_y) <= radius * radius
+}
+
+@export("selection_handle_distance")
+pub fn selection_handle_distance(px: f64, py: f64, handle_x: f64, handle_y: f64) -> f64 {
+    distance_sq(px, py, handle_x, handle_y).sqrt()
+}
+
+@export("clamp_selection_handle_x")
+pub fn clamp_selection_handle_x(x: f64, min_x: f64, max_x: f64) -> f64 {
+    clamp_impl(x, min_x, max_x)
+}
+
+@export("clamp_selection_handle_y")
+pub fn clamp_selection_handle_y(y: f64, min_y: f64, max_y: f64) -> f64 {
+    clamp_impl(y, min_y, max_y)
+}
+
+@export("clamp_handle_x_to_width")
+pub fn clamp_handle_x_to_width(x: f64, left: f64, width: f64) -> f64 {
+    let w = if finite(width) && width > 0.0 { width } else { 0.0 };
+    clamp_impl(x, left, left + w)
+}
+
+@export("clamp_handle_y_to_height")
+pub fn clamp_handle_y_to_height(y: f64, top: f64, height: f64) -> f64 {
+    let h = if finite(height) && height > 0.0 { height } else { 0.0 };
+    clamp_impl(y, top, top + h)
+}
+
+@export("clamp_handle_position")
+pub fn clamp_handle_position(mut ws: [u64], x: f64, y: f64,
+    min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
+    let cx = clamp_impl(x, min_x, max_x);
+    let cy = clamp_impl(y, min_y, max_y);
+    ws[0] = std.f64.to_bits(cx);
+    ws[1] = std.f64.to_bits(cy);
+    cx != x || cy != y
+}
+
+// ---- Loupe hit-testing and clamping ---------------------------------------
+
+@export("loupe_hit_test")
+pub fn loupe_hit_test(px: f64, py: f64, x: f64, y: f64, width: f64, height: f64) -> bool {
+    if !finite(px) || !finite(py) || !finite(width) || !finite(height)
+        || width < 0.0 || height < 0.0 {
+        return false;
+    };
+    px >= x && px <= x + width && py >= y && py <= y + height
+}
+
+@export("loupe_contains")
+pub fn loupe_contains(px: f64, py: f64, x: f64, y: f64, width: f64, height: f64) -> bool {
+    loupe_hit_test(px, py, x, y, width, height)
+}
+
+@export("clamp_loupe_x")
+pub fn clamp_loupe_x(x: f64, view_width: f64, loupe_width: f64) -> f64 {
+    let vw = if finite(view_width) && view_width > 0.0 { view_width } else { 0.0 };
+    let lw = if finite(loupe_width) && loupe_width > 0.0 { loupe_width } else { 0.0 };
+    if lw >= vw { return vw / 2.0 };
+    clamp_impl(x, lw / 2.0, vw - lw / 2.0)
+}
+
+@export("clamp_loupe_y")
+pub fn clamp_loupe_y(y: f64, view_height: f64, loupe_height: f64) -> f64 {
+    let vh = if finite(view_height) && view_height > 0.0 { view_height } else { 0.0 };
+    let lh = if finite(loupe_height) && loupe_height > 0.0 { loupe_height } else { 0.0 };
+    if lh >= vh { return vh / 2.0 };
+    clamp_impl(y, lh / 2.0, vh - lh / 2.0)
+}
+
+@export("clamp_loupe_position")
+pub fn clamp_loupe_position(mut ws: [u64], x: f64, y: f64,
+    view_width: f64, view_height: f64, loupe_width: f64, loupe_height: f64) -> bool {
+    let cx = clamp_loupe_x(x, view_width, loupe_width);
+    let cy = clamp_loupe_y(y, view_height, loupe_height);
+    ws[0] = std.f64.to_bits(cx);
+    ws[1] = std.f64.to_bits(cy);
+    cx != x || cy != y
+}
+
+@export("loupe_rect_x")
+pub fn loupe_rect_x(center_x: f64, loupe_width: f64) -> f64 {
+    center_x - (if finite(loupe_width) && loupe_width > 0.0 { loupe_width } else { 0.0 }) / 2.0
+}
+
+@export("loupe_rect_y")
+pub fn loupe_rect_y(center_y: f64, loupe_height: f64) -> f64 {
+    center_y - (if finite(loupe_height) && loupe_height > 0.0 { loupe_height } else { 0.0 }) / 2.0
+}
+
+// ---- Gesture thresholds ---------------------------------------------------
+
+@export("tap_max_distance")
+pub fn tap_max_distance() -> f64 { TAP_MAX_DISTANCE }
+
+@export("tap_max_duration_ms")
+pub fn tap_max_duration_ms() -> f64 { TAP_MAX_DURATION_MS }
+
+@export("double_tap_max_distance")
+pub fn double_tap_max_distance() -> f64 { DOUBLE_TAP_MAX_DISTANCE }
+
+@export("double_tap_interval_ms")
+pub fn double_tap_interval_ms() -> f64 { DOUBLE_TAP_INTERVAL_MS }
+
+@export("long_press_duration_ms")
+pub fn long_press_duration_ms() -> f64 { LONG_PRESS_DURATION_MS }
+
+@export("long_press_max_distance")
+pub fn long_press_max_distance() -> f64 { LONG_PRESS_MAX_DISTANCE }
+
+@export("pan_min_distance")
+pub fn pan_min_distance() -> f64 { PAN_MIN_DISTANCE }
+
+@export("pinch_min_scale_delta")
+pub fn pinch_min_scale_delta() -> f64 { PINCH_MIN_SCALE_DELTA }
+
+@export("rotation_min_delta")
+pub fn rotation_min_delta() -> f64 { ROTATION_MIN_DELTA }
+
+@export("edge_swipe_width")
+pub fn edge_swipe_width() -> f64 { EDGE_SWIPE_WIDTH }
+
+@export("edge_swipe_commit_progress")
+pub fn edge_swipe_commit_progress() -> f64 { EDGE_SWIPE_COMMIT_PROGRESS }
+
+@export("edge_swipe_commit_velocity")
+pub fn edge_swipe_commit_velocity() -> f64 { EDGE_SWIPE_COMMIT_VELOCITY }
+
+@export("sheet_vertical_velocity")
+pub fn sheet_vertical_velocity() -> f64 { SHEET_VERTICAL_VELOCITY }
+
+@export("gesture_possible")
+pub fn gesture_possible() -> u64 { STATE_POSSIBLE }
+
+@export("gesture_began")
+pub fn gesture_began() -> u64 { STATE_BEGAN }
+
+@export("gesture_changed")
+pub fn gesture_changed() -> u64 { STATE_CHANGED }
+
+@export("gesture_ended")
+pub fn gesture_ended() -> u64 { STATE_ENDED }
+
+@export("gesture_cancelled")
+pub fn gesture_cancelled() -> u64 { STATE_CANCELLED }
+
+@export("gesture_failed")
+pub fn gesture_failed() -> u64 { STATE_FAILED }
+
+@export("gesture_recognized")
+pub fn gesture_recognized() -> u64 { STATE_RECOGNIZED }
+
+@export("edge_state_idle")
+pub fn edge_state_idle() -> u64 { EDGE_IDLE }
+
+@export("edge_state_armed")
+pub fn edge_state_armed() -> u64 { EDGE_ARMED }
+
+@export("edge_state_active")
+pub fn edge_state_active() -> u64 { EDGE_ACTIVE }
+
+@export("edge_state_ended")
+pub fn edge_state_ended() -> u64 { EDGE_ENDED }
+
+@export("edge_state_cancelled")
+pub fn edge_state_cancelled() -> u64 { EDGE_CANCELLED }
+
+// ---- Tap / double-tap -----------------------------------------------------
+
+@export("tap_should_recognize")
+pub fn tap_should_recognize(dx: f64, dy: f64, duration_ms: f64) -> bool {
+    if !finite(dx) || !finite(dy) || !finite(duration_ms) || duration_ms < 0.0 {
+        return false;
+    };
+    point_distance(dx, dy) <= TAP_MAX_DISTANCE && duration_ms <= TAP_MAX_DURATION_MS
+}
+
+@export("tap_transition")
+pub fn tap_transition(state: u64, phase: u64, dx: f64, dy: f64, duration_ms: f64) -> u64 {
+    if phase == PHASE_DOWN { return STATE_POSSIBLE };
+    if phase == PHASE_CANCEL { return STATE_CANCELLED };
+    let moved = !finite(dx) || !finite(dy) || point_distance(dx, dy) > TAP_MAX_DISTANCE;
+    let slow = !finite(duration_ms) || duration_ms > TAP_MAX_DURATION_MS || duration_ms < 0.0;
+    if phase == PHASE_MOVE {
+        if moved || slow { return STATE_FAILED };
+        if state == STATE_FAILED || state == STATE_CANCELLED || state == STATE_RECOGNIZED {
+            return state;
+        };
+        return STATE_POSSIBLE;
+    };
+    if !moved && !slow && state != STATE_FAILED && state != STATE_CANCELLED {
+        return STATE_RECOGNIZED;
+    };
+    STATE_FAILED
+}
+
+@export("double_tap_should_recognize")
+pub fn double_tap_should_recognize(dx: f64, dy: f64, interval_ms: f64) -> bool {
+    if !finite(dx) || !finite(dy) || !finite(interval_ms) || interval_ms < 0.0 {
+        return false;
+    };
+    point_distance(dx, dy) <= DOUBLE_TAP_MAX_DISTANCE
+        && interval_ms <= DOUBLE_TAP_INTERVAL_MS
+}
+
+@export("double_tap_transition")
+pub fn double_tap_transition(state: u64, phase: u64, dx: f64, dy: f64,
+    interval_ms: f64) -> u64 {
+    if phase == PHASE_DOWN { return STATE_POSSIBLE };
+    if phase == PHASE_CANCEL { return STATE_CANCELLED };
+    let moved = !finite(dx) || !finite(dy)
+        || point_distance(dx, dy) > DOUBLE_TAP_MAX_DISTANCE;
+    let slow = !finite(interval_ms) || interval_ms > DOUBLE_TAP_INTERVAL_MS
+        || interval_ms < 0.0;
+    if phase == PHASE_MOVE {
+        if moved || slow { return STATE_FAILED };
+        if state == STATE_FAILED || state == STATE_CANCELLED || state == STATE_RECOGNIZED {
+            return state;
+        };
+        return STATE_POSSIBLE;
+    };
+    if !moved && !slow && state != STATE_FAILED && state != STATE_CANCELLED {
+        return STATE_RECOGNIZED;
+    };
+    STATE_FAILED
+}
+
+// ---- Long press -----------------------------------------------------------
+
+@export("long_press_should_recognize")
+pub fn long_press_should_recognize(dx: f64, dy: f64, elapsed_ms: f64,
+    min_duration_ms: f64, max_distance: f64) -> bool {
+    if !finite(dx) || !finite(dy) || !finite(elapsed_ms) || !finite(min_duration_ms)
+        || !finite(max_distance) || elapsed_ms < 0.0 || max_distance < 0.0 {
+        return false;
+    };
+    elapsed_ms >= min_duration_ms && point_distance(dx, dy) <= max_distance
+}
+
+@export("long_press_transition")
+pub fn long_press_transition(state: u64, phase: u64, dx: f64, dy: f64,
+    elapsed_ms: f64, min_duration_ms: f64, max_distance: f64) -> u64 {
+    if phase == PHASE_DOWN { return STATE_POSSIBLE };
+    if phase == PHASE_CANCEL { return STATE_CANCELLED };
+    let moved = !finite(dx) || !finite(dy) || !finite(max_distance)
+        || point_distance(dx, dy) > max_distance;
+    let elapsed = if finite(elapsed_ms) && elapsed_ms > 0.0 { elapsed_ms } else { 0.0 };
+    let min_duration = if finite(min_duration_ms) && min_duration_ms > 0.0 {
+        min_duration_ms
+    } else { LONG_PRESS_DURATION_MS };
+    if phase == PHASE_MOVE {
+        if moved { return STATE_FAILED };
+        if state == STATE_FAILED || state == STATE_CANCELLED || state == STATE_ENDED {
+            return state;
+        };
+        if state == STATE_POSSIBLE && elapsed >= min_duration { return STATE_BEGAN };
+        if state == STATE_BEGAN {
+            if dx != 0.0 || dy != 0.0 { return STATE_CHANGED };
+            return STATE_BEGAN;
+        };
+        if state == STATE_CHANGED { return STATE_CHANGED };
+        return STATE_POSSIBLE;
+    };
+    if moved { return STATE_FAILED };
+    if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_ENDED };
+    if state == STATE_POSSIBLE && elapsed >= min_duration { return STATE_ENDED };
+    if state == STATE_FAILED || state == STATE_CANCELLED { return state };
+    STATE_FAILED
+}
+
+// ---- Pan ------------------------------------------------------------------
+
+@export("pan_should_begin")
+pub fn pan_should_begin(dx: f64, dy: f64, threshold: f64) -> bool {
+    if !finite(dx) || !finite(dy) { return false };
+    let limit = if finite(threshold) && threshold > 0.0 { threshold } else { PAN_MIN_DISTANCE };
+    point_distance(dx, dy) >= limit
+}
+
+@export("pan_transition")
+pub fn pan_transition(state: u64, phase: u64, dx: f64, dy: f64,
+    threshold: f64) -> u64 {
+    if phase == PHASE_DOWN { return STATE_POSSIBLE };
+    if phase == PHASE_CANCEL { return STATE_CANCELLED };
+    let limit = if finite(threshold) && threshold > 0.0 { threshold } else { PAN_MIN_DISTANCE };
+    if phase == PHASE_MOVE {
+        if state == STATE_FAILED || state == STATE_CANCELLED || state == STATE_ENDED {
+            return state;
+        };
+        if state == STATE_POSSIBLE {
+            if !finite(dx) || !finite(dy) { return STATE_FAILED };
+            if point_distance(dx, dy) >= limit { return STATE_BEGAN };
+            return STATE_POSSIBLE;
+        };
+        if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_CHANGED };
+        return state;
+    };
+    if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_ENDED };
+    if state == STATE_FAILED || state == STATE_CANCELLED { return state };
+    STATE_FAILED
+}
+
+// ---- Pinch ----------------------------------------------------------------
+
+@export("pinch_scale")
+pub fn pinch_scale(start_distance: f64, current_distance: f64) -> f64 {
+    if !finite(start_distance) || !finite(current_distance) || start_distance <= 0.0 {
+        return 1.0;
+    };
+    current_distance / start_distance
+}
+
+@export("pinch_should_begin")
+pub fn pinch_should_begin(scale: f64, threshold: f64) -> bool {
+    if !finite(scale) { return false };
+    let limit = if finite(threshold) && threshold > 0.0 {
+        threshold
+    } else { PINCH_MIN_SCALE_DELTA };
+    abs_f64(scale - 1.0) >= limit
+}
+
+@export("pinch_transition")
+pub fn pinch_transition(state: u64, phase: u64, scale: f64, threshold: f64) -> u64 {
+    if phase == PHASE_DOWN { return STATE_POSSIBLE };
+    if phase == PHASE_CANCEL { return STATE_CANCELLED };
+    if phase == PHASE_MOVE {
+        if state == STATE_FAILED || state == STATE_CANCELLED || state == STATE_ENDED {
+            return state;
+        };
+        if state == STATE_POSSIBLE {
+            if pinch_should_begin(scale, threshold) { return STATE_BEGAN };
+            return STATE_POSSIBLE;
+        };
+        if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_CHANGED };
+        return state;
+    };
+    if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_ENDED };
+    if state == STATE_POSSIBLE && pinch_should_begin(scale, threshold) {
+        return STATE_ENDED;
+    };
+    if state == STATE_FAILED || state == STATE_CANCELLED { return state };
+    STATE_FAILED
+}
+
+// ---- Rotation -------------------------------------------------------------
+
+@export("rotation_from_points")
+pub fn rotation_from_points(start_dx: f64, start_dy: f64,
+    current_dx: f64, current_dy: f64) -> f64 {
+    if !finite(start_dx) || !finite(start_dy) || !finite(current_dx)
+        || !finite(current_dy) {
+        return 0.0;
+    };
+    let start = start_dy.atan2(start_dx);
+    let current = current_dy.atan2(current_dx);
+    let delta = current - start;
+    if delta > PI { return delta - TWO_PI };
+    if delta < 0.0 - PI { return delta + TWO_PI };
+    delta
+}
+
+@export("rotation_should_begin")
+pub fn rotation_should_begin(rotation: f64, threshold: f64) -> bool {
+    if !finite(rotation) { return false };
+    let limit = if finite(threshold) && threshold > 0.0 {
+        threshold
+    } else { ROTATION_MIN_DELTA };
+    abs_f64(rotation) >= limit
+}
+
+@export("rotation_transition")
+pub fn rotation_transition(state: u64, phase: u64, rotation: f64,
+    threshold: f64) -> u64 {
+    if phase == PHASE_DOWN { return STATE_POSSIBLE };
+    if phase == PHASE_CANCEL { return STATE_CANCELLED };
+    if phase == PHASE_MOVE {
+        if state == STATE_FAILED || state == STATE_CANCELLED || state == STATE_ENDED {
+            return state;
+        };
+        if state == STATE_POSSIBLE {
+            if rotation_should_begin(rotation, threshold) { return STATE_BEGAN };
+            return STATE_POSSIBLE;
+        };
+        if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_CHANGED };
+        return state;
+    };
+    if state == STATE_BEGAN || state == STATE_CHANGED { return STATE_ENDED };
+    if state == STATE_POSSIBLE && rotation_should_begin(rotation, threshold) {
+        return STATE_ENDED;
+    };
+    if state == STATE_FAILED || state == STATE_CANCELLED { return state };
+    STATE_FAILED
+}
+
+// ---- Edge swipe and sheet gesture thresholds ------------------------------
+
+@export("edge_swipe_armed")
+pub fn edge_swipe_armed(start_x: f64, width: f64, rtl: bool, can_back: bool,
+    over_accessory: bool) -> bool {
+    if !finite(start_x) || !finite(width) || width <= 0.0 || !can_back || over_accessory {
+        return false;
+    };
+    let from_edge = if rtl { width - start_x } else { start_x };
+    from_edge >= 0.0 && from_edge <= EDGE_SWIPE_WIDTH
+}
+
+@export("edge_swipe_begin")
+pub fn edge_swipe_begin(dx: f64, dy: f64) -> bool {
+    if !finite(dx) || !finite(dy) { return false };
+    dx > EDGE_SWIPE_START_DX && dx > abs_f64(dy) * EDGE_SWIPE_DIRECTION_RATIO
+}
+
+@export("edge_swipe_cancel")
+pub fn edge_swipe_cancel(dx: f64, dy: f64) -> bool {
+    if !finite(dx) || !finite(dy) { return false };
+    abs_f64(dy) > EDGE_SWIPE_CANCEL_DY || dx < 0.0 - EDGE_SWIPE_CANCEL_DX
+}
+
+@export("edge_swipe_progress")
+pub fn edge_swipe_progress(dx_inward: f64, width: f64) -> f64 {
+    if !finite(dx_inward) || !finite(width) || width <= 0.0 { return 0.0 };
+    clamp_impl(dx_inward / width, 0.0, 1.0)
+}
+
+@export("edge_swipe_progress_rtl")
+pub fn edge_swipe_progress_rtl(raw_dx: f64, width: f64, rtl: bool) -> f64 {
+    edge_swipe_progress(if rtl { 0.0 - raw_dx } else { raw_dx }, width)
+}
+
+@export("edge_swipe_should_commit")
+pub fn edge_swipe_should_commit(progress: f64, velocity_inward: f64) -> bool {
+    if !finite(progress) || !finite(velocity_inward) { return false };
+    progress > EDGE_SWIPE_COMMIT_PROGRESS
+        || velocity_inward > EDGE_SWIPE_COMMIT_VELOCITY
+}
+
+@export("edge_swipe_transition")
+pub fn edge_swipe_transition(state: u64, phase: u64, armed: bool,
+    dx: f64, dy: f64) -> u64 {
+    if phase == PHASE_DOWN { return if armed { EDGE_ARMED } else { EDGE_IDLE } };
+    if phase == PHASE_CANCEL {
+        if state == EDGE_ARMED || state == EDGE_ACTIVE { return EDGE_CANCELLED };
+        return EDGE_IDLE;
+    };
+    if phase == PHASE_MOVE {
+        if state == EDGE_ARMED {
+            if edge_swipe_begin(dx, dy) { return EDGE_ACTIVE };
+            if edge_swipe_cancel(dx, dy) { return EDGE_IDLE };
+            return EDGE_ARMED;
+        };
+        if state == EDGE_ACTIVE { return EDGE_ACTIVE };
+        return EDGE_IDLE;
+    };
+    if state == EDGE_ACTIVE { return EDGE_ENDED };
+    EDGE_IDLE
+}
+
+@export("sheet_gesture_vertical")
+pub fn sheet_gesture_vertical(dx: f64, dy: f64, vx: f64, vy: f64) -> bool {
+    if !finite(dx) || !finite(dy) || !finite(vx) || !finite(vy) { return false };
+    abs_f64(dy) > abs_f64(dx)
+        || (abs_f64(vy) > SHEET_VERTICAL_VELOCITY && abs_f64(vy) > abs_f64(vx))
+}
+
+@export("gesture_kind_threshold")
+pub fn gesture_kind_threshold(kind: u64) -> f64 {
+    if kind == KIND_TAP { TAP_MAX_DISTANCE } else {
+        if kind == KIND_DOUBLE_TAP { DOUBLE_TAP_MAX_DISTANCE } else {
+            if kind == KIND_LONG_PRESS { LONG_PRESS_DURATION_MS } else {
+                if kind == KIND_PAN { PAN_MIN_DISTANCE } else {
+                    if kind == KIND_PINCH { PINCH_MIN_SCALE_DELTA } else {
+                        if kind == KIND_ROTATION { ROTATION_MIN_DELTA } else {
+                            if kind == KIND_EDGE_SWIPE { EDGE_SWIPE_WIDTH } else { 0.0 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@export("gesture_transition")
+pub fn gesture_transition(kind: u64, state: u64, phase: u64, dx: f64, dy: f64,
+    elapsed_ms: f64, param: f64) -> u64 {
+    if kind == KIND_TAP {
+        return tap_transition(state, phase, dx, dy, elapsed_ms);
+    };
+    if kind == KIND_DOUBLE_TAP {
+        return double_tap_transition(state, phase, dx, dy, elapsed_ms);
+    };
+    if kind == KIND_LONG_PRESS {
+        let min_duration = if finite(param) && param > 0.0 {
+            param
+        } else { LONG_PRESS_DURATION_MS };
+        return long_press_transition(state, phase, dx, dy, elapsed_ms,
+            min_duration, LONG_PRESS_MAX_DISTANCE);
+    };
+    if kind == KIND_PAN {
+        return pan_transition(state, phase, dx, dy, param);
+    };
+    if kind == KIND_PINCH {
+        let scale = if dx == 0.0 { 1.0 } else { dx };
+        return pinch_transition(state, phase, scale, param);
+    };
+    if kind == KIND_ROTATION {
+        return rotation_transition(state, phase, dx, param);
+    };
+    if kind == KIND_EDGE_SWIPE {
+        return edge_swipe_transition(state, phase, param > 0.0, dx, dy);
+    };
+    STATE_POSSIBLE
+}

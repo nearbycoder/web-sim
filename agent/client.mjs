@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { isSea } from 'node:sea';
 import { parseCommand } from './protocol.mjs';
-import { agent } from './rules.mjs';
+import { rules } from './rules.mjs';
 
 // The launcher sets the same absolute data root in both SEA entrypoints.
 // An ordinary checkout remains tied to its module location. In either case
@@ -21,7 +21,7 @@ function digest(value) {
   return createHash('sha256').update(value).digest('hex').slice(0,32);
 }
 
-export function controlLocation(port=Number(process.env.PORT||agent.default_port()), root=project, packaged=isSea()) {
+export function controlLocation(port=Number(process.env.PORT||rules.default_port()), root=project, packaged=isSea()) {
   if (!Number.isSafeInteger(port) || port < 0) throw new Error('Invalid Web Sim port.');
   if (process.platform === 'win32') {
     const user = homedir();
@@ -32,7 +32,7 @@ export function controlLocation(port=Number(process.env.PORT||agent.default_port
     return {directory,scope,credentials:join(directory,scope+'.key')};
   }
 
-  const file = agent.socket_file().replace('%1',port);
+  const file = rules.socket_file_name(port);
   const regular = join(root,'.work',file);
   // sockaddr_un limits are measured in bytes. Keep room for the NUL even
   // on macOS. A short path must still be inside a directory we own.
@@ -46,16 +46,16 @@ export function controlLocation(port=Number(process.env.PORT||agent.default_port
 
 export function checkControlDirectory({directory,short}) {
   const stat = lstatSync(directory);
-  if (!stat.isDirectory() || process.platform !== 'win32' &&
-      (stat.uid !== process.getuid() || (stat.mode & (short ? 0o077 : 0o022))))
-    throw new Error('Web Sim needs a private control directory owned by the current user.');
+  const ok = rules.control_directory_ok(
+    stat.isDirectory(), stat.uid === process.getuid(), stat.mode, !!short, process.platform === 'win32');
+  if (!ok) throw new Error('Web Sim needs a private control directory owned by the current user.');
 }
 
 // The launch secret never appears in a pipe name, URL, or command payload.
 export function localEndpoint(location, secret) {
   if (location.path) return location.path;
   if (!secret || !location.scope) throw new Error('Missing Web Sim credentials.');
-  return '\\\\.\\pipe\\web-sim-'+location.scope+'-'+digest(secret);
+  return rules.pipe_endpoint(location.scope, digest(secret));
 }
 
 function connection(location) {
@@ -63,18 +63,19 @@ function connection(location) {
   let secret;
   if (location.credentials) {
     const stat = lstatSync(location.credentials);
-    if (!stat.isFile() || stat.size !== 64 || process.platform !== 'win32' &&
-        (stat.uid !== process.getuid() || stat.mode & 0o077))
-      throw new Error('Invalid Web Sim credentials.');
+    const valid = rules.credential_file_ok(
+      stat.isFile(), stat.size, stat.uid === process.getuid(), stat.mode, process.platform === 'win32');
+    if (!valid) throw new Error('Invalid Web Sim credentials.');
     secret = readFileSync(location.credentials,'utf8');
-    if (!/^[0-9a-f]{64}$/.test(secret)) throw new Error('Invalid Web Sim credentials.');
+    if (!rules.valid_secret(secret)) throw new Error('Invalid Web Sim credentials.');
   }
   if (location.path) {
     const stat = lstatSync(location.path);
-    if (!stat.isSocket() || stat.uid !== process.getuid() || stat.mode & 0o022)
+    if (!rules.socket_ok(stat.isSocket(), stat.uid === process.getuid(), stat.mode))
       throw new Error('Unsafe Web Sim socket.');
   }
-  return {socketPath:localEndpoint(location,secret), headers:secret ? {Authorization:'Bearer '+secret} : {}};
+  return {socketPath:localEndpoint(location,secret),
+    headers:secret ? {Authorization:rules.bearer_header(secret)} : {}};
 }
 
 export function socketPath(port) {
@@ -83,18 +84,19 @@ export function socketPath(port) {
 }
 
 function connectionError(error) {
-  if (!agent.socket_offline(error.code||'')) return error;
-  return new Error(agent.client_error(isSea()?'offline_package':'offline').replace('%1',project));
+  if (!rules.socket_offline(error.code||'')) return error;
+  return new Error(rules.offline_error(isSea(), project));
 }
 
 export function run(name, input = {}, { signal } = {}) {
   const args = parseCommand(name, input);
-  if (agent.install_path(name)) args.path = resolve(args.path);
+  if (rules.install_path(name)) args.path = resolve(args.path);
   return new Promise((done, fail) => {
     let endpoint;
     try { endpoint = connection(controlLocation()); }
     catch (error) { return fail(connectionError(error)); }
-    const req = request({...endpoint, path:agent.command_endpoint(), method:'POST', signal, agent:false}, res => {
+    const path = rules.normalize_endpoint(rules.command_endpoint());
+    const req = request({...endpoint, path, method:'POST', signal, agent:false}, res => {
       res.setEncoding('utf8');
       let raw = '';
       res.on('data', chunk => { raw += chunk; });
@@ -103,11 +105,11 @@ export function run(name, input = {}, { signal } = {}) {
         try {
           const {result, error} = JSON.parse(raw);
           error ? fail(new Error(error)) : done(result);
-        } catch { fail(new Error(agent.client_error('invalid_response'))); }
+        } catch { fail(new Error(rules.client_error('invalid_response'))); }
       });
     });
     req.on('error', e => fail(connectionError(e)));
-    req.setTimeout(agent.request_timeout(), () => req.destroy(new Error(agent.client_error('timeout'))));
+    req.setTimeout(rules.request_timeout(), () => req.destroy(new Error(rules.client_error('timeout'))));
     req.end(JSON.stringify({name,args}));
   });
 }
@@ -115,12 +117,12 @@ export function run(name, input = {}, { signal } = {}) {
 // Keep base64 out of command metadata. The consumer only copies the image to
 // a file or an MCP image block, never through the fixed-size Wasm ABI.
 export async function deliver(name, input, {mcp=false, file=false, signal}={}) {
-  const mode = agent.delivery(name,mcp,file);
-  if (!agent.delivery_valid(mode)) throw new Error(mode);
+  const mode = rules.delivery(name,mcp,file);
+  if (!rules.delivery_valid(mode)) throw new Error(mode);
   const response = await run(name,input,{signal});
   if (mode === 'text') return {result:response};
   const {png,...result} = response;
-  if (!agent.valid_image(typeof png==='string',png?.length||0,result.width||0,result.height||0))
-    throw new Error(agent.client_error('invalid_screenshot'));
-  return {result,image:{type:mode,data:png,mimeType:agent.image_mime()}};
+  if (!rules.valid_image(typeof png==='string',png?.length||0,result.width||0,result.height||0))
+    throw new Error(rules.client_error('invalid_screenshot'));
+  return {result,image:{type:mode,data:png,mimeType:rules.image_mime()}};
 }

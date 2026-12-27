@@ -1,0 +1,1086 @@
+// Pure zero-unsafe, zero-host-import Web Unity core for Web Sim.
+// Owns the Unity adaptive-resolution/FPS scaling governor (mode budgets,
+// cadence probing, frame budget adjustments and capture state), WebGL canvas
+// viewport/render sizing math, and SwiftUI AsyncImage URL validation,
+// cache-key normalization and LRU/retry helpers.
+namespace web_unity_core;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { sz_add_byte(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const MAX_SAFE_INTEGER: f64 = 9007199254740991.0;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const F64_MANT_MASK: u64 = 4503599627370495u64;
+
+const AREA_LIMIT: u64 = 16777215u64;
+const SCALE_PPM: u64 = 1000000u64;
+
+const MAX_SLOTS: u64 = 64u64;
+const SLOT_STRIDE: u64 = 16u64;
+const CAPTURE_LIMIT: u64 = 64u64;
+const RETRY_LIMIT_MS: u64 = 5000u64;
+
+// ---------------------------------------------------------------------------
+// Scalar, text and byte helpers
+
+@overflow(wrap)
+@inline(never)
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+@inline(never)
+priv fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline(never)
+priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@overflow(wrap)
+@inline(never)
+priv fn pixels(width: u64, height: u64) -> u64 {
+    let area = (width & 65535u64) * (height & 65535u64);
+    if area > AREA_LIMIT { AREA_LIMIT } else { area }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn bytes_eq_str(data: [u8], target: [u8]) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target[i] { return false }
+    }
+    true
+}
+
+@inline(never)
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn starts_lower(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if lower_byte(data[i]) != prefix[i] { return false }
+    }
+    true
+}
+
+@inline(never)
+priv fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+@inline(never)
+priv fn put_range(data: [u8], start: u64, end: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let stop = if end > data.len() { data.len() } else { end };
+    let i = start;
+    while i < stop && p < out.len() {
+        out[p] = data[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    }
+    p
+}
+
+@inline(never)
+priv fn put_str(text: str, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < text.len() && p < out.len() {
+        out[p] = text.byte(i);
+        p = p + 1u64;
+        i = i + 1u64;
+    }
+    p
+}
+
+@inline(never)
+priv fn write_str(text: str, mut out: [u8]) -> u32 {
+    put_str(text, mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    put_range(data, 0u64, data.len(), mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn is_finite_impl(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+@inline(never)
+priv fn js_round_nonneg(value: f64) -> f64 {
+    if !is_finite_impl(value) || value <= 0.0f64 { return 0.0f64 }
+    (value + 0.5f64).floor()
+}
+
+@inline(never)
+priv fn sz_add_f64(mut out: std.bytes.Bytes, value: f64) {
+    if !is_finite_impl(value) { sz_add_str(mut out, "null"); return };
+    if value == 0.0f64 { sz_add_str(mut out, "0"); return };
+    let v = value;
+    if v < 0.0f64 {
+        sz_add_byte(mut out, 45u8);
+        v = 0.0f64 - v;
+    };
+    if v >= 1000000000000.0f64 {
+        let exp = 0u64;
+        while v >= 10.0f64 {
+            v = v / 10.0f64;
+            exp = exp + 1u64;
+        };
+        sz_add_f64_fixed(mut out, v);
+        sz_add_byte(mut out, 101u8);
+        sz_add_byte(mut out, 43u8);
+        sz_add_u64(mut out, exp);
+        return
+    };
+    sz_add_f64_fixed(mut out, v)
+}
+
+@inline(never)
+priv fn sz_add_f64_fixed(mut out: std.bytes.Bytes, v: f64) {
+    let rounded = (v * 1000000000.0f64 + 0.5f64).floor();
+    let total = rounded.to_u64();
+    let whole = total / 1000000000u64;
+    let frac = total % 1000000000u64;
+    let dcount = 9u64;
+    let probe = frac;
+    while dcount > 0u64 && probe % 10u64 == 0u64 {
+        probe = probe / 10u64;
+        dcount = dcount - 1u64;
+    };
+    sz_add_u64(mut out, whole);
+    if dcount > 0u64 {
+        sz_add_byte(mut out, 46u8);
+        let divisor = 100000000u64;
+        let at = 0u64;
+        while at < dcount {
+            sz_add_byte(mut out, 48u8 + ((frac / divisor) % 10u64).to_u8());
+            divisor = divisor / 10u64;
+            at = at + 1u64;
+        };
+    };
+}
+
+@inline(never)
+priv fn css_number(value: f64) -> f64 {
+    if !is_finite_impl(value) { 0.0f64 } else { value }
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive-resolution / FPS scaling governor state
+
+@overflow(wrap)
+priv fn slot(id: u64) -> u64 {
+    (id & 127u64) * SLOT_STRIDE
+}
+
+@inline(never)
+priv fn bump(mut ws: [u64], at: u64) -> u64 {
+    let value = sat_add(ws[at], 1u64);
+    ws[at] = value;
+    value
+}
+
+priv fn mode_is_native(mode: [u8]) -> bool {
+    bytes_eq_str(mode, b"native")
+}
+
+priv fn mode_is_fast(mode: [u8]) -> bool {
+    bytes_eq_str(mode, b"fast")
+}
+
+priv fn mode_is_auto(mode: [u8]) -> bool {
+    bytes_eq_str(mode, b"auto")
+}
+
+@inline(never)
+priv fn mode_code_impl(mode: [u8]) -> u64 {
+    if mode_is_native(mode) { 1u64 }
+    else if mode_is_fast(mode) { 2u64 }
+    else { 0u64 }
+}
+
+@inline(never)
+priv fn mode_budget_impl(mode: [u8], software: bool) -> u64 {
+    if mode_is_native(mode) {
+        0u64
+    } else if mode_is_fast(mode) {
+        if software { 155000u64 } else { 570000u64 }
+    } else {
+        if software { 240000u64 } else { 1650000u64 }
+    }
+}
+
+@inline(never)
+priv fn goal_us_impl(measured_us: u64, peak_us: u64) -> u64 {
+    if measured_us == 0u64 {
+        if peak_us > 70000u64 { 120000u64 } else { 60000u64 }
+    } else if measured_us < 60000u64 {
+        60000u64
+    } else if measured_us > 120000u64 {
+        120000u64
+    } else {
+        measured_us
+    }
+}
+
+@overflow(wrap)
+priv fn governor_reset_impl(mut ws: [u64], id: u64, now: u64) {
+    let p = slot(id);
+    ws[p + 4u64] = sat_add(now, 550000u64);
+    ws[p + 5u64] = 0u64;
+    ws[p + 6u64] = 0u64;
+    ws[p + 15u64] = 0u64
+}
+
+@overflow(wrap)
+priv fn reset_probe(mut ws: [u64], p: u64) {
+    for i in 0u64..4u64 {
+        ws[p + 9u64 + i] = 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn configure_governor(mut ws: [u64], id: u64, mode: [u8], software: bool, now: u64) {
+    let p = slot(id);
+    let budget = mode_budget_impl(mode, software);
+    ws[p + 1u64] = if software { 1u64 } else { 0u64 };
+    ws[p + 2u64] = budget;
+    ws[p + 3u64] = if mode_is_auto(mode) { 1u64 } else { 0u64 };
+    ws[p + 7u64] = 0u64;
+    ws[p + 8u64] = 0u64;
+    ws[p + 13u64] = 0u64;
+    ws[p + 14u64] = 0u64;
+    governor_reset_impl(mut ws, id, now)
+}
+
+@export("governor_allocate")
+pub fn governor_allocate(mut ws: [u64], now: u64) -> u64 {
+    for id in 1u64..MAX_SLOTS + 1u64 {
+        let p = slot(id);
+        if ws[p] == 0u64 {
+            for i in 0u64..SLOT_STRIDE {
+                ws[p + i] = 0u64
+            };
+            ws[p] = 1u64;
+            governor_reset_impl(mut ws, id, now);
+            return id
+        }
+    };
+    0u64
+}
+
+@export("governor_release")
+pub fn governor_release(mut ws: [u64], id: u64) {
+    if id >= 1u64 && id <= MAX_SLOTS {
+        let p = slot(id);
+        for i in 0u64..SLOT_STRIDE {
+            ws[p + i] = 0u64
+        }
+    }
+}
+
+@export("governor_mode_code")
+pub fn governor_mode_code(mode: [u8]) -> u64 {
+    mode_code_impl(mode)
+}
+
+@export("governor_mode_name")
+pub fn governor_mode_name(code: u64, mut out: [u8]) -> u32 {
+    if code == 1u64 {
+        write_str("native", mut out)
+    } else if code == 2u64 {
+        write_str("fast", mut out)
+    } else {
+        write_str("auto", mut out)
+    }
+}
+
+@export("governor_mode_budget")
+pub fn governor_mode_budget(mode: [u8], software: bool) -> u64 {
+    mode_budget_impl(mode, software)
+}
+
+@export("governor_goal_us")
+pub fn governor_goal_us(measured_us: u64, peak_us: u64) -> u64 {
+    goal_us_impl(measured_us, peak_us)
+}
+
+@export("governor_goal_hz")
+pub fn governor_goal_hz(measured_us: u64, peak_us: u64) -> f64 {
+    goal_us_impl(measured_us, peak_us).to_f64() / 1000.0f64
+}
+
+@export("governor_cadence_hz")
+pub fn governor_cadence_hz(cadence_us: u64) -> f64 {
+    if cadence_us == 0u64 { 0.0f64 } else { cadence_us.to_f64() / 1000.0f64 }
+}
+
+@export("governor_target_fps")
+pub fn governor_target_fps(automatic: bool, goal_hz: f64) -> f64 {
+    if automatic && is_finite_impl(goal_hz) && goal_hz > 0.0f64 { goal_hz } else { 0.0f64 }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn hold_next_impl(state: u64, fps_scaled: u64, reference_fps: u64,
+                  goal_scaled: u64) -> u64 {
+    if state < 2u64 { return 0u64 };
+    let next = if fps_scaled * 100u64 < reference_fps * 75u64 {
+        3u64
+    } else if fps_scaled * 100u64 > reference_fps * 135u64 {
+        4u64
+    } else {
+        2u64
+    };
+    if fps_scaled * 100u64 >= goal_scaled * 91u64 || next == state {
+        1u64
+    } else {
+        next
+    }
+}
+
+@export("governor_hold_next")
+pub fn governor_hold_next(state: u64, fps_scaled: u64, reference_fps: u64,
+                          goal_scaled: u64) -> u64 {
+    hold_next_impl(state, fps_scaled, reference_fps, goal_scaled)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn next_budget_impl(current_budget: u64, area: u64, fps_scaled: u64,
+                    goal_scaled: u64, software: bool) -> u64 {
+    let current = smaller(area, current_budget);
+    if goal_scaled == 0u64 { return current };
+    if fps_scaled * 100u64 < goal_scaled * 91u64 {
+        let ratio = larger(550000u64, fps_scaled * 1000000u64 / goal_scaled) & 1048575u64;
+        let floor = if software { 150000u64 } else { 330000u64 };
+        let scaled = current * ratio / 1000000u64;
+        smaller(area, larger(floor, scaled))
+    } else if fps_scaled * 100u64 > goal_scaled * 112u64 {
+        let cap = if software { 420000u64 } else { 5800000u64 };
+        let scaled = current * 118u64 / 100u64;
+        smaller(area, smaller(cap, scaled))
+    } else {
+        current
+    }
+}
+
+@export("governor_next_budget")
+pub fn governor_next_budget(current_budget: u64, area: u64, fps_scaled: u64,
+                            goal_scaled: u64, software: bool) -> u64 {
+    next_budget_impl(current_budget, area, fps_scaled, goal_scaled, software)
+}
+
+@export("governor_micros")
+pub fn governor_micros(now_ms: f64) -> u64 {
+    if !is_finite_impl(now_ms) || now_ms <= 0.0f64 { return 0u64 }
+    let scaled = (now_ms * 1000.0f64 + 0.5f64).floor();
+    if scaled >= MAX_SAFE_INTEGER { 9007199254740991u64 } else { scaled.to_u64() }
+}
+
+@export("governor_setup")
+pub fn governor_setup(mut ws: [u64], id: u64, mode: [u8], software: bool, now: u64) {
+    configure_governor(mut ws, id, mode, software, now);
+    let p = slot(id);
+    reset_probe(mut ws, p)
+}
+
+@overflow(wrap)
+@export("governor_renderer")
+pub fn governor_renderer(mut ws: [u64], id: u64, mode: [u8], software: bool, now: u64) -> bool {
+    let p = slot(id);
+    if (ws[p + 1u64] != 0u64) == software {
+        false
+    } else {
+        configure_governor(mut ws, id, mode, software, now);
+        true
+    }
+}
+
+@overflow(wrap)
+@export("governor_viewport")
+pub fn governor_viewport(mut ws: [u64], id: u64, width: u64, height: u64, now: u64) {
+    let p = slot(id);
+    let area = pixels(width, height);
+    let prior_area = ws[p + 14u64];
+    if prior_area != area {
+        if ws[p + 3u64] >= 2u64 {
+            ws[p + 3u64] = 1u64
+        };
+        ws[p + 7u64] = 0u64;
+        ws[p + 8u64] = 0u64;
+        ws[p + 13u64] = 0u64;
+        ws[p + 14u64] = area
+    };
+    governor_reset_impl(mut ws, id, now)
+}
+
+@overflow(wrap)
+@export("governor_resume")
+pub fn governor_resume(mut ws: [u64], id: u64, now: u64) -> bool {
+    let p = slot(id);
+    ws[p + 4u64] = sat_add(now, 550000u64);
+    ws[p + 5u64] = 0u64;
+    ws[p + 6u64] = 0u64;
+    if ws[p + 3u64] == 1u64 && ws[p + 12u64] == 0u64 {
+        reset_probe(mut ws, p);
+        true
+    } else {
+        false
+    }
+}
+
+@overflow(wrap)
+@export("governor_budget")
+pub fn governor_budget(mut ws: [u64], id: u64) -> u64 {
+    ws[slot(id) + 2u64]
+}
+
+@export("capture_timeout")
+pub fn capture_timeout() -> u64 {
+    5000u64
+}
+
+@overflow(wrap)
+@export("capture_state")
+pub fn capture_state(mut ws: [u64], id: u64, active: bool, same: bool, expired: bool,
+                     width: u64, height: u64, px: u64, py: u64, mut out: [u8]) -> u32 {
+    if id == 0u64 || !active || !same {
+        return write_str("Display changed while capturing.", mut out)
+    };
+    if expired {
+        return write_str("The game did not draw a frame at the requested size.", mut out)
+    };
+    if width != px || height != py {
+        let p = slot(id);
+        ws[p + 15u64] = 0u64;
+        return write_str("wait", mut out)
+    };
+    let p = slot(id);
+    if ws[p + 15u64] >= 2u64 {
+        return write_str("copy", mut out)
+    };
+    write_str("wait", mut out)
+}
+
+@overflow(wrap)
+priv fn measure_cadence(mut ws: [u64], p: u64, now: u64) -> bool {
+    if ws[p + 11u64] >= 24u64 {
+        false
+    } else {
+        let first = ws[p + 9u64];
+        if first == 0u64 {
+            ws[p + 9u64] = sat_add(now, 1u64);
+            ws[p + 10u64] = now;
+            true
+        } else {
+            let count = bump(mut ws, p + 11u64);
+            if count % 6u64 == 0u64 {
+                let previous = ws[p + 10u64];
+                let elapsed = sat_sub(now, previous);
+                if elapsed <= 900000u64 {
+                    if elapsed > 0u64 {
+                        let hz = 6000000000u64 / elapsed;
+                        let rate = if p == 0u64 {
+                            ((hz + 500u64) / 1000u64) * 1000u64
+                        } else {
+                            ((hz + 2500u64) / 5000u64) * 5000u64
+                        };
+                        let prior_rate = ws[p + 12u64];
+                        ws[p + 12u64] = larger(prior_rate, rate)
+                    }
+                };
+                ws[p + 10u64] = now
+            };
+            let start = ws[p + 9u64];
+            let since = sat_sub(now, start);
+            count < 24u64 && (ws[p + 12u64] == 0u64 || since < 900000u64)
+        }
+    }
+}
+
+@export("governor_step")
+pub fn governor_step(mut ws: [u64], id: u64, resume: bool, now: u64) -> bool {
+    if resume {
+        governor_resume(mut ws, id, now)
+    } else {
+        governor_refresh_impl(mut ws, id, now)
+    }
+}
+
+@overflow(wrap)
+priv fn governor_refresh_impl(mut ws: [u64], id: u64, now: u64) -> bool {
+    let p = slot(id);
+    if ws[p + 3u64] != 0u64 {
+        measure_cadence(mut ws, p, now)
+    } else {
+        false
+    }
+}
+
+// The exported governor_refresh keeps the performance core's refresh name
+// available for direct callers and tests.
+@export("governor_refresh")
+pub fn governor_refresh(mut ws: [u64], id: u64, now: u64) -> bool {
+    governor_refresh_impl(mut ws, id, now)
+}
+
+@overflow(wrap)
+@export("governor_cadence")
+pub fn governor_cadence(mut ws: [u64], id: u64) -> u64 {
+    ws[slot(id) + 12u64]
+}
+
+@overflow(wrap)
+@export("governor_goal")
+pub fn governor_goal(mut ws: [u64], id: u64) -> u64 {
+    let p = slot(id);
+    goal_us_impl(ws[p + 12u64], ws[p + 7u64])
+}
+
+@overflow(wrap)
+priv fn hold_budget(mut ws: [u64], p: u64, fps: u64, goal: u64) -> bool {
+    let state = ws[p + 3u64];
+    if state < 2u64 {
+        false
+    } else {
+        let next = hold_next_impl(state, fps, ws[p + 13u64] & 4294967295u64, goal);
+        ws[p + 3u64] = next;
+        next >= 2u64
+    }
+}
+
+@overflow(wrap)
+priv fn adjust_governor(mut ws: [u64], id: u64, now: u64, elapsed: u64, area: u64) -> bool {
+    let p = slot(id);
+    let count = ws[p + 6u64] & 4294967295u64;
+    let fps = if elapsed == 0u64 {
+        0u64
+    } else {
+        (count * 1000000000u64 / elapsed) & 4294967295u64
+    };
+    let software = ws[p + 1u64] != 0u64;
+    let peak = larger(ws[p + 7u64], fps);
+    ws[p + 7u64] = peak;
+    ws[p + 6u64] = 0u64;
+    ws[p + 5u64] = now;
+    let current = smaller(area, ws[p + 2u64]) & 16777215u64;
+    let goal = goal_us_impl(ws[p + 12u64], peak);
+    let next = next_budget_impl(current, area, fps, goal, software);
+    let change = sat_add(sat_sub(next, current), sat_sub(current, next)) & 33554431u64;
+    let before = ws[p + 8u64] & 4294967295u64;
+    ws[p + 8u64] = 0u64;
+    if hold_budget(mut ws, p, fps, goal) {
+        false
+    } else {
+        let prev_area = ws[p + 14u64];
+        if before > 0u64 && prev_area == area && fps * 100u64 < goal * 91u64 &&
+           fps * 100u64 < before * 105u64 {
+            ws[p + 3u64] = 2u64;
+            let old_budget = ws[p + 13u64];
+            ws[p + 2u64] = old_budget;
+            ws[p + 13u64] = before;
+            governor_reset_impl(mut ws, id, now);
+            true
+        } else if current == 0u64 || change * 10u64 < current {
+            false
+        } else {
+            let saved = if next < current { fps } else { 0u64 };
+            ws[p + 8u64] = saved;
+            let prior_budget = ws[p + 2u64];
+            ws[p + 13u64] = prior_budget;
+            ws[p + 14u64] = area;
+            ws[p + 2u64] = next;
+            governor_reset_impl(mut ws, id, now);
+            true
+        }
+    }
+}
+
+@overflow(wrap)
+@export("governor_frame")
+pub fn governor_frame(mut ws: [u64], id: u64, now: u64, width: u64, height: u64,
+                      hidden: bool) -> bool {
+    if id == 0u64 {
+        false
+    } else {
+        let p = slot(id);
+        if ws[p + 15u64] < 2u64 {
+            let _ = bump(mut ws, p + 15u64)
+        };
+        if hidden || ws[p + 3u64] == 0u64 || now < ws[p + 4u64] {
+            false
+        } else {
+            let start = ws[p + 5u64];
+            let elapsed = sat_sub(now, start);
+            if start == 0u64 || elapsed > 2400000u64 {
+                ws[p + 5u64] = now;
+                ws[p + 6u64] = 0u64;
+                false
+            } else {
+                let _ = bump(mut ws, p + 6u64);
+                if elapsed < 900000u64 {
+                    false
+                } else {
+                    let area = pixels(width, height);
+                    adjust_governor(mut ws, id, now, elapsed, area)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebGL canvas viewport and render sizing math
+
+@inline(never)
+priv fn canvas_css_width_impl(width: f64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    sz_add_f64(mut b, css_number(width));
+    sz_add_str(mut b, "px");
+    write_bytes(b.view_of(), mut out)
+}
+
+@inline(never)
+priv fn canvas_css_height_impl(height: f64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    sz_add_f64(mut b, css_number(height));
+    sz_add_str(mut b, "px");
+    write_bytes(b.view_of(), mut out)
+}
+
+@export("canvas_css_width")
+pub fn canvas_css_width(width: f64, mut out: [u8]) -> u32 {
+    canvas_css_width_impl(width, mut out)
+}
+
+@export("canvas_css_height")
+pub fn canvas_css_height(height: f64, mut out: [u8]) -> u32 {
+    canvas_css_height_impl(height, mut out)
+}
+
+@export("viewport_css_width")
+pub fn viewport_css_width(width: f64, mut out: [u8]) -> u32 {
+    canvas_css_width_impl(width, mut out)
+}
+
+@export("viewport_css_height")
+pub fn viewport_css_height(height: f64, mut out: [u8]) -> u32 {
+    canvas_css_height_impl(height, mut out)
+}
+
+@export("canvas_css_json")
+pub fn canvas_css_json(width: f64, height: f64, mut out: [u8]) -> u32 {
+    let w = css_number(width);
+    let h = css_number(height);
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"width\":");
+    sz_add_f64(mut b, w);
+    sz_add_str(mut b, ",\"height\":");
+    sz_add_f64(mut b, h);
+    sz_add_str(mut b, ",\"cssWidth\":\"");
+    sz_add_f64(mut b, w);
+    sz_add_str(mut b, "px\",\"cssHeight\":\"");
+    sz_add_f64(mut b, h);
+    sz_add_str(mut b, "px\"}");
+    write_bytes(b.view_of(), mut out)
+}
+
+@export("canvas_area")
+pub fn canvas_area(width: u64, height: u64) -> u64 {
+    pixels(width, height)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn render_scale_impl(width: u64, height: u64, budget: u64) -> u64 {
+    let area = pixels(width, height);
+    if area == 0u64 {
+        1000000u64
+    } else if budget >= area {
+        1000000u64
+    } else {
+        let limit = (budget & AREA_LIMIT) * 1000000000000u64 / area;
+        let low: u64 = 0u64;
+        let high: u64 = 1000000u64;
+        for _step in 0u64..20u64 {
+            let mid = ((low & 1048575u64) + (high & 1048575u64) + 1u64) / 2u64;
+            if mid * mid <= limit {
+                low = mid
+            } else {
+                high = sat_sub(mid, 1u64)
+            }
+        };
+        low
+    }
+}
+
+@inline(never)
+priv fn render_ratio_impl(width: u64, height: u64, finite: bool, budget: u64) -> u64 {
+    if !finite { 1000000u64 } else { render_scale_impl(width, height, budget) }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn render_edge_impl(px: u64, ratio: u64) -> u64 {
+    ((px & 65535u64) * (ratio & 1048575u64) + 500000u64) / 1000000u64
+}
+
+@inline(never)
+priv fn resolution_scale_impl(display_scale: f64, ratio: u64) -> f64 {
+    if !is_finite_impl(display_scale) { return 0.0f64 }
+    let scaled = display_scale * ratio.to_f64() / SCALE_PPM.to_f64();
+    if !is_finite_impl(scaled) { 0.0f64 } else { scaled }
+}
+
+@export("canvas_render_ratio")
+pub fn canvas_render_ratio(px: u64, py: u64, finite: bool, budget: u64) -> u64 {
+    render_ratio_impl(px, py, finite, budget)
+}
+
+@export("canvas_render_edge")
+pub fn canvas_render_edge(px: u64, ratio: u64) -> u64 {
+    render_edge_impl(px, ratio)
+}
+
+@export("canvas_render_width")
+pub fn canvas_render_width(px: u64, py: u64, finite: bool, budget: u64) -> u64 {
+    render_edge_impl(px, render_ratio_impl(px, py, finite, budget))
+}
+
+@export("canvas_render_height")
+pub fn canvas_render_height(px: u64, py: u64, finite: bool, budget: u64) -> u64 {
+    render_edge_impl(py, render_ratio_impl(px, py, finite, budget))
+}
+
+@export("canvas_resolution_scale")
+pub fn canvas_resolution_scale(display_scale: f64, ratio: u64) -> f64 {
+    resolution_scale_impl(display_scale, ratio)
+}
+
+@export("canvas_resolution_json")
+pub fn canvas_resolution_json(px: u64, py: u64, display_scale: f64,
+                              budget: f64, mut out: [u8]) -> u32 {
+    let finite = is_finite_impl(budget);
+    let rounded = if finite && budget > 0.0f64 {
+        (budget + 0.5f64).floor()
+    } else {
+        0.0f64
+    };
+    let budget_u64 = if rounded >= MAX_SAFE_INTEGER {
+        9007199254740991u64
+    } else {
+        rounded.to_u64()
+    };
+    let ratio = render_ratio_impl(px, py, finite, budget_u64);
+    let width = render_edge_impl(px, ratio);
+    let height = render_edge_impl(py, ratio);
+    let scale = resolution_scale_impl(display_scale, ratio);
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"w\":");
+    sz_add_u64(mut b, width);
+    sz_add_str(mut b, ",\"h\":");
+    sz_add_u64(mut b, height);
+    sz_add_str(mut b, ",\"scale\":");
+    sz_add_f64(mut b, scale);
+    sz_add_byte(mut b, 125u8);
+    write_bytes(b.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// SwiftUI AsyncImage URL validation, cache key, LRU and retry helpers
+
+@inline(never)
+priv fn url_kind_impl(url: [u8]) -> u64 {
+    if starts_lower(url, b"data:image/") {
+        1u64
+    } else if starts_lower(url, b"https:") || starts_lower(url, b"http:") {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+@export("image_url_kind")
+pub fn image_url_kind(url: [u8]) -> u64 {
+    url_kind_impl(url)
+}
+
+@export("image_url_valid")
+pub fn image_url_valid(url: [u8]) -> bool {
+    url_kind_impl(url) != 0u64
+}
+
+@export("image_url_is_data")
+pub fn image_url_is_data(url: [u8]) -> bool {
+    url_kind_impl(url) == 1u64
+}
+
+@export("image_url_is_remote")
+pub fn image_url_is_remote(url: [u8]) -> bool {
+    url_kind_impl(url) == 2u64
+}
+
+@export("async_image_url_kind")
+pub fn async_image_url_kind(url: [u8]) -> u64 {
+    url_kind_impl(url)
+}
+
+@export("async_image_url_valid")
+pub fn async_image_url_valid(url: [u8]) -> bool {
+    url_kind_impl(url) != 0u64
+}
+
+// Returns the canonical cache key for an AsyncImage URL. Data URLs are
+// preserved byte-for-byte because their payloads are case-sensitive. Remote
+// http(s) URLs lowercase the scheme and host while preserving userinfo, port,
+// path, query and fragment.
+@inline(never)
+priv fn canonical_key_impl(url: [u8], mut out: [u8]) -> u32 {
+    let kind = url_kind_impl(url);
+    if kind != 2u64 {
+        return write_bytes(url, mut out)
+    };
+    let https = starts_lower(url, b"https:");
+    let colon = if https { 5u64 } else { 4u64 };
+    let mut_p = put_range(url, 0u64, colon, mut out, 0u64);
+    // Lowercase the scheme bytes written above.
+    for i in 0u64..colon {
+        if i < out.len() {
+            out[i] = lower_byte(url[i])
+        }
+    };
+    let p = mut_p;
+    if colon >= url.len() { return p.to_u32() };
+    put_byte(mut out, p, url[colon]);
+    let rest = colon + 1u64;
+    let p2 = p + 1u64;
+    if rest + 1u64 < url.len() && url[rest] == 47u8 && url[rest + 1u64] == 47u8 {
+        let p3 = put_str("//", mut out, p2);
+        let authority_start = rest + 2u64;
+        let authority_end = {
+            let at = authority_start;
+            let end = url.len();
+            while at < url.len() {
+                let c = url[at];
+                if c == 47u8 || c == 63u8 || c == 35u8 {
+                    end = at;
+                    break
+                };
+                at = at + 1u64
+            };
+            end
+        };
+        let host_start = {
+            let at = authority_start;
+            let start = authority_start;
+            while at < authority_end {
+                if url[at] == 64u8 { start = at + 1u64 };
+                at = at + 1u64
+            };
+            start
+        };
+        let p4 = put_range(url, authority_start, host_start, mut out, p3);
+        let p5 = put_range(url, host_start, authority_end, mut out, p4);
+        let host_out_start = p4;
+        for i in host_out_start..p5 {
+            if i < out.len() {
+                out[i] = lower_byte(out[i])
+            }
+        };
+        put_range(url, authority_end, url.len(), mut out, p5).to_u32()
+    } else {
+        put_range(url, rest, url.len(), mut out, p2).to_u32()
+    }
+}
+
+@export("image_cache_key")
+pub fn image_cache_key(url: [u8], mut out: [u8]) -> u32 {
+    canonical_key_impl(url, mut out)
+}
+
+@export("async_image_cache_key")
+pub fn async_image_cache_key(url: [u8], mut out: [u8]) -> u32 {
+    canonical_key_impl(url, mut out)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn fnv1a(data: [u8], count: u64) -> u64 {
+    let hash = 14695981039346656037u64;
+    let limit = smaller(count, data.len());
+    for i in 0u64..limit {
+        hash = (hash ^ data[i].to_u64()) * 1099511628211u64
+    };
+    hash
+}
+
+@export("image_cache_key_hash")
+pub fn image_cache_key_hash(url: [u8]) -> u64 {
+    let buf = [0u8; 4096];
+    let n = canonical_key_impl(url, mut buf).to_u64();
+    fnv1a(buf, n)
+}
+
+@export("image_cache_key_equal")
+pub fn image_cache_key_equal(a: [u8], b: [u8]) -> bool {
+    let buf_a = [0u8; 4096];
+    let buf_b = [0u8; 4096];
+    let na = canonical_key_impl(a, mut buf_a).to_u64();
+    let nb = canonical_key_impl(b, mut buf_b).to_u64();
+    if na != nb { return false }
+    for i in 0u64..na {
+        if buf_a[i] != buf_b[i] { return false }
+    };
+    true
+}
+
+@export("image_cache_limit")
+pub fn image_cache_limit() -> u64 {
+    CAPTURE_LIMIT
+}
+
+@export("image_lru_limit")
+pub fn image_lru_limit() -> u64 {
+    CAPTURE_LIMIT
+}
+
+@export("async_image_lru_limit")
+pub fn async_image_lru_limit() -> u64 {
+    CAPTURE_LIMIT
+}
+
+@export("image_retry_ms")
+pub fn image_retry_ms() -> u64 {
+    RETRY_LIMIT_MS
+}
+
+@inline(never)
+priv fn state_code_impl(name: [u8]) -> u64 {
+    if bytes_eq_str(name, b"loading") { 0u64 }
+    else if bytes_eq_str(name, b"ready") { 1u64 }
+    else if bytes_eq_str(name, b"failed") { 2u64 }
+    else { 3u64 }
+}
+
+@export("image_state_code")
+pub fn image_state_code(name: [u8]) -> u64 {
+    state_code_impl(name)
+}
+
+@export("image_state_name")
+pub fn image_state_name(code: u64, mut out: [u8]) -> u32 {
+    if code == 0u64 {
+        write_str("loading", mut out)
+    } else if code == 1u64 {
+        write_str("ready", mut out)
+    } else if code == 2u64 {
+        write_str("failed", mut out)
+    } else {
+        write_str("unknown", mut out)
+    }
+}
+
+@export("image_retry_due")
+pub fn image_retry_due(failed: bool, seen_ms: f64, now_ms: f64) -> bool {
+    if !failed || !is_finite_impl(seen_ms) || !is_finite_impl(now_ms) {
+        false
+    } else {
+        now_ms - seen_ms > RETRY_LIMIT_MS.to_f64()
+    }
+}
+
+@export("async_image_retry_due")
+pub fn async_image_retry_due(failed: bool, seen_ms: f64, now_ms: f64) -> bool {
+    if !failed || !is_finite_impl(seen_ms) || !is_finite_impl(now_ms) {
+        false
+    } else {
+        now_ms - seen_ms > RETRY_LIMIT_MS.to_f64()
+    }
+}
+
+// Cache action codes: 0 create a loading entry, 1 reuse and touch, 2 retry a
+// failed entry after it left the screen for longer than the retry window.
+@export("image_cache_action")
+pub fn image_cache_action(has_entry: bool, failed: bool, seen_ms: f64, now_ms: f64) -> u64 {
+    if !has_entry { return 0u64 };
+    if failed && is_finite_impl(seen_ms) && is_finite_impl(now_ms) &&
+       now_ms - seen_ms > RETRY_LIMIT_MS.to_f64() {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+@export("image_lru_over_capacity")
+pub fn image_lru_over_capacity(size: u64, capacity: u64) -> bool {
+    size > capacity
+}
+
+@export("image_lru_capacity_ok")
+pub fn image_lru_capacity_ok(size: u64, capacity: u64) -> bool {
+    size <= capacity
+}
+
+@export("image_lru_excess")
+pub fn image_lru_excess(size: u64, capacity: u64) -> u64 {
+    if size > capacity { size - capacity } else { 0u64 }
+}
+
+// Oldest insertion-order slot to evict, skipping the currently requested
+// entry at protected_index. Returns U64_MAX when the cache is within capacity.
+@export("image_lru_victim")
+pub fn image_lru_victim(count: u64, capacity: u64, protected_index: u64) -> u64 {
+    if count <= capacity { return U64_MAX };
+    if protected_index != 0u64 { return 0u64 };
+    if count > 1u64 { return 1u64 };
+    U64_MAX
+}

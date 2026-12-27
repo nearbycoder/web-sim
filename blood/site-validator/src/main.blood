@@ -1,9 +1,10 @@
-// Native Blood static build validator. Replaces the verification and
-// budget-checking half of scripts/build-site.mjs:
+// Native Blood static build validator with site-QA reporting.
+// Replaces the verification and budget-checking half of scripts/build-site.mjs:
 //   - recursively collects files and total sizes by category
 //   - verifies per-chunk/total budgets
 //   - validates local href/src/poster references in every HTML file
-// Usage: site-validator [dir] (default: dist/pages)
+//   - optional JSON report, largest-chunk summary and strict CSP audit
+// Usage: site-validator [dir] [--json] [--top N] [--strict-csp]
 namespace site_validator;
 
 const BUDGET_HTML: u64 = 131072u64;
@@ -16,6 +17,27 @@ struct FileInfo {
     path: str,
     bytes: u64,
     category: str,
+}
+
+struct ChunkInfo {
+    path: str,
+    bytes: u64,
+    category: str,
+}
+
+struct Options {
+    base: str,
+    json: bool,
+    has_top: bool,
+    top: u64,
+    strict_csp: bool,
+    help: bool,
+    error: str,
+}
+
+struct SecurityAudit {
+    inline_handlers: Vec<str>,
+    external_scripts: Vec<str>,
 }
 
 fn pad_left(s: str, width: u64, fill: str) -> str {
@@ -51,6 +73,20 @@ fn bytes_label(value: u64) -> str {
     "${fixed2_mib(value)} MiB"
 }
 
+fn percent4(part: u64, budget: u64) -> str {
+    let scaled = if budget == 0u64 { 0u64 } else { (part * 1000000u64 + budget / 2u64) / budget };
+    let whole = scaled / 10000u64;
+    let frac = scaled % 10000u64;
+    "${whole}.${pad_left("${frac}", 4u64, "0")}"
+}
+
+fn percent1(part: u64, budget: u64) -> str {
+    let scaled = if budget == 0u64 { 0u64 } else { (part * 1000u64 + budget / 2u64) / budget };
+    let whole = scaled / 10u64;
+    let frac = scaled % 10u64;
+    "${whole}.${frac}"
+}
+
 fn ext_of(path: str) -> str {
     let last_slash = 0u64;
     let has_slash = false;
@@ -79,15 +115,15 @@ fn ext_of(path: str) -> str {
 
 fn category_for(path: str) -> str {
     let ext = ext_of(path);
-    if ext == ".html" || ext == ".htm" { return "html".clone() }
-    if ext == ".css" { return "css".clone() }
-    if ext == ".js" || ext == ".mjs" { return "js".clone() }
-    if ext == ".woff2" || ext == ".woff" || ext == ".ttf" { return "fonts".clone() }
+    if ext == ".html" || ext == ".htm" { return "html" }
+    if ext == ".css" { return "css" }
+    if ext == ".js" || ext == ".mjs" { return "js" }
+    if ext == ".woff2" || ext == ".woff" || ext == ".ttf" { return "fonts" }
     if ext == ".webp" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".svg" || ext == ".ico" {
-        return "images".clone()
+        return "images"
     }
-    if ext == ".zip" || ext == ".apk" || ext == ".ipa" || ext == ".wasm" { return "archives".clone() }
-    "other".clone()
+    if ext == ".zip" || ext == ".apk" || ext == ".ipa" || ext == ".wasm" { return "archives" }
+    "other"
 }
 
 fn str_less(a: str, b: str) -> bool {
@@ -108,7 +144,7 @@ fn insert_file(mut files: Vec<FileInfo>, file: FileInfo) {
     while at > 0u64 {
         let prev = files[at - 1u64].clone();
         let cur = files[at].clone();
-        let swap = cur.bytes > prev.bytes || (cur.bytes == prev.bytes && str_less(cur.path.clone(), prev.path.clone()));
+        let swap = cur.bytes > prev.bytes || (cur.bytes == prev.bytes && str_less(cur.path, prev.path));
         if !swap { break };
         files[at] = FileInfo { path: prev.path.clone(), bytes: prev.bytes, category: prev.category.clone() };
         files[at - 1u64] = FileInfo { path: cur.path.clone(), bytes: cur.bytes, category: cur.category.clone() };
@@ -136,17 +172,17 @@ fn walk_collect(
     pending.push("");
     while pending.len() > 0u64 {
         let rel_dir = pending.pop() ?? "";
-        let current = full_path(base, rel_dir.clone());
+        let current = full_path(base, rel_dir);
         let entries = std.sys.Fs.list(current) ?? Vec.new<std.sys.DirEntry>();
         for entry in entries {
             let name = entry.name.clone();
             if entry.kind is .Dir {
-                let child_rel = join_rel(rel_dir.clone(), name);
+                let child_rel = join_rel(rel_dir, name);
                 dirs.push(child_rel.clone());
                 pending.push(child_rel);
             } else if entry.kind is .File {
-                let file_rel = join_rel(rel_dir.clone(), name);
-                let absolute = full_path(base, file_rel.clone());
+                let file_rel = join_rel(rel_dir, name);
+                let absolute = full_path(base, file_rel);
                 let data = std.sys.Fs.read(absolute) ?? Vec.new<u8>();
                 let size = data.len();
                 insert_file(mut files, FileInfo { path: file_rel.clone(), bytes: size, category: category_for(file_rel) });
@@ -163,6 +199,10 @@ fn is_space_byte(c: u8) -> bool {
     c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8
 }
 
+fn is_alpha_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
 fn lower_byte(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
 }
@@ -173,6 +213,14 @@ fn starts_ci(s: str, at: u64, word: str) -> bool {
         if lower_byte(s.byte(at + i)) != lower_byte(word.byte(i)) { return false }
     };
     true
+}
+
+fn lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        out.push_byte(lower_byte(s.byte(i)));
+    };
+    out.to_str() ?? ""
 }
 
 fn trim_ws(s: str) -> str {
@@ -220,7 +268,7 @@ fn strip_query_hash(value: str) -> str {
         let c = value.byte(i);
         if (c == 63u8 || c == 35u8) && i < end { end = i };
     };
-    trim_ws(value[0..end].clone())
+    trim_ws(value[0..end])
 }
 
 fn attr_match_at(html: str, at: u64) -> u64 {
@@ -257,17 +305,14 @@ fn extract_local_references(html: str) -> Vec<str> {
                         let close = value_start;
                         while close < html.len() && html.byte(close) != quote { close = close + 1u64 };
                         if close <= html.len() {
-                            let raw_value = trim_ws(html[value_start..close].clone());
-                            let value = strip_query_hash(raw_value.clone());
+                            let raw_value = trim_ws(html[value_start..close]);
+                            let value = strip_query_hash(raw_value);
                             let skip = raw_value.is_empty() ||
                                 raw_value.starts_with("#") || raw_value.starts_with("?") || raw_value.starts_with("//") ||
-                                has_scheme(raw_value.clone()) || contains_sub(raw_value.clone(), "{{") ||
+                                has_scheme(raw_value) || contains_sub(raw_value, "{{") ||
                                 value.is_empty();
                             if !skip {
-                                let found_dup = false;
-                                for existing in references {
-                                    if existing == value { found_dup = true };
-                                };
+                                let found_dup = references.contains(value);
                                 if !found_dup { references.push(value) };
                             };
                             mut_advance = close + 1u64 - i;
@@ -308,62 +353,52 @@ fn dirname_rel(path: str) -> str {
     if !has { "" } else { path[0..last].clone() }
 }
 
-fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
-    for item in items { if item == needle { return true } };
-    false
-}
-
 fn resolve_ref(file: str, ref: str) -> str {
     if ref.starts_with("/") {
-        return normalize_rel(ref[1..ref.len()].clone());
+        return normalize_rel(ref[1..ref.len()]);
     };
     let dir = dirname_rel(file);
-    if dir.is_empty() { normalize_rel(ref.clone()) }
+    if dir.is_empty() { normalize_rel(ref) }
     else { normalize_rel("${dir}/${ref}") }
 }
 
 struct Validation {
     checked: u64,
     broken: str,
+    broken_items: Vec<str>,
+}
+
+fn has_file(files: Vec<FileInfo>, path: str) -> bool {
+    for file in files {
+        if file.path == path { return true }
+    };
+    false
 }
 
 fn verify_links(base: str, files: Vec<FileInfo>, dirs: Vec<str>) -> Validation needs { std.sys.Fs } {
     let html_files = Vec.new<str>();
     for file in files {
-        if category_for(file.path.clone()) == "html" {
+        if file.category == "html" {
             html_files.push(file.path.clone());
         }
     };
     // Sort HTML files lexicographically for deterministic traversal.
-    for i in 1..html_files.len() {
-        let cur = html_files[i].clone();
-        let j = i;
-        while j > 0u64 && str_less(cur.clone(), html_files[j - 1u64].clone()) {
-            html_files[j] = html_files[j - 1u64].clone();
-            j = j - 1u64;
-        };
-        html_files[j] = cur;
-    };
+    html_files.sort();
     let checked = 0u64;
     let broken_items = Vec.new<str>();
     for rel in html_files {
-        let absolute = full_path(base, rel.clone());
+        let absolute = full_path(base, rel);
         let html = std.sys.Fs.read_text(absolute) ?? "";
         for reference in extract_local_references(html) {
-            let target = resolve_ref(rel.clone(), reference.clone());
-            let mut_final = target.clone();
-            if vec_contains_str(dirs.clone(), target.clone()) {
-                if target.is_empty() { mut_final = "index.html".clone() }
-                else { mut_final = "${target}/index.html" }
+            let target = resolve_ref(rel, reference);
+            let final = if dirs.contains(target) {
+                if target.is_empty() { "index.html" }
+                else { "${target}/index.html" }
+            } else {
+                target
             };
-            let mut_exists = false;
-            for file in files {
-                if file.path == mut_final {
-                    mut_exists = true;
-                    break;
-                }
-            };
-            if mut_exists {
+            let exists = has_file(files, final);
+            if exists {
                 checked = checked + 1u64;
             } else {
                 broken_items.push("${rel} -> ${reference}");
@@ -375,7 +410,7 @@ fn verify_links(base: str, files: Vec<FileInfo>, dirs: Vec<str>) -> Validation n
         if i > 0u64 { broken.push(", ") };
         broken.push(broken_items[i]);
     };
-    Validation { checked, broken }
+    Validation { checked, broken, broken_items }
 }
 
 struct Summary {
@@ -403,7 +438,7 @@ fn summarize(files: Vec<FileInfo>) -> Summary {
     let js_total = 0u64;
     let violations = Vec.new<str>();
     for file in files {
-        let cat = category_for(file.path.clone());
+        let cat = category_for(file.path);
         if cat == "html" { c_html = c_html + file.bytes }
         else if cat == "css" { c_css = c_css + file.bytes }
         else if cat == "js" {
@@ -444,22 +479,71 @@ fn summarize(files: Vec<FileInfo>) -> Summary {
     }
 }
 
-fn format_report(files: Vec<FileInfo>, summary: Summary) -> str {
-    let lines = Vec.new<str>();
-    lines.push("Static build size summary:".clone());
+fn insert_chunk(mut chunks: Vec<ChunkInfo>, chunk: ChunkInfo) {
+    let pos = chunks.len();
+    chunks.push(ChunkInfo { path: chunk.path.clone(), bytes: chunk.bytes, category: chunk.category.clone() });
+    let at = pos;
+    while at > 0u64 {
+        let prev = chunks[at - 1u64].clone();
+        let cur = chunks[at].clone();
+        let swap = cur.bytes > prev.bytes || (cur.bytes == prev.bytes && str_less(cur.path, prev.path));
+        if !swap { break };
+        chunks[at] = ChunkInfo { path: prev.path.clone(), bytes: prev.bytes, category: prev.category.clone() };
+        chunks[at - 1u64] = ChunkInfo { path: cur.path.clone(), bytes: cur.bytes, category: cur.category.clone() };
+        at = at - 1u64;
+    }
+}
+
+fn sort_chunks_desc(input: Vec<ChunkInfo>) -> Vec<ChunkInfo> {
+    let chunks = Vec.new<ChunkInfo>();
+    for chunk in input {
+        insert_chunk(mut chunks, chunk);
+    };
+    chunks
+}
+
+fn collect_chunks(files: Vec<FileInfo>) -> Vec<ChunkInfo> {
+    let chunks = Vec.new<ChunkInfo>();
     for file in files {
         if file.category == "html" || file.category == "css" || file.category == "js" {
-            lines.push("  ${pad_right(file.path.clone(), 52u64)} ${pad_left(bytes_label(file.bytes), 10u64, " ")}");
+            chunks.push(ChunkInfo { path: file.path.clone(), bytes: file.bytes, category: file.category.clone() });
         }
     };
-    lines.push("  ${pad_right("HTML".clone(), 52u64)} ${pad_left(bytes_label(summary.categories_html), 10u64, " ")}");
-    lines.push("  ${pad_right("CSS".clone(), 52u64)} ${pad_left(bytes_label(summary.categories_css), 10u64, " ")}");
-    lines.push("  ${pad_right("JavaScript".clone(), 52u64)} ${pad_left(bytes_label(summary.categories_js), 10u64, " ")}");
+    sort_chunks_desc(chunks)
+}
+
+fn count_category(files: Vec<FileInfo>, category: str) -> u64 {
+    let count = 0u64;
+    for file in files {
+        if file.category == category { count = count + 1u64 };
+    };
+    count
+}
+
+fn max_js_chunk_bytes(chunks: Vec<ChunkInfo>) -> u64 {
+    let biggest = 0u64;
+    for chunk in chunks {
+        if chunk.category == "js" && chunk.bytes > biggest { biggest = chunk.bytes };
+    };
+    biggest
+}
+
+fn format_report(files: Vec<FileInfo>, summary: Summary) -> str {
+    let lines = Vec.new<str>();
+    lines.push("Static build size summary:");
+    for file in files {
+        if file.category == "html" || file.category == "css" || file.category == "js" {
+            lines.push("  ${pad_right(file.path, 52u64)} ${pad_left(bytes_label(file.bytes), 10u64, " ")}");
+        }
+    };
+    lines.push("  ${pad_right("HTML", 52u64)} ${pad_left(bytes_label(summary.categories_html), 10u64, " ")}");
+    lines.push("  ${pad_right("CSS", 52u64)} ${pad_left(bytes_label(summary.categories_css), 10u64, " ")}");
+    lines.push("  ${pad_right("JavaScript", 52u64)} ${pad_left(bytes_label(summary.categories_js), 10u64, " ")}");
     let assets = summary.categories_fonts + summary.categories_images + summary.categories_archives + summary.categories_other;
-    lines.push("  ${pad_right("Fonts / images / archives / other".clone(), 52u64)} ${pad_left(bytes_label(assets), 10u64, " ")}");
-    lines.push("  ${pad_right("Total".clone(), 52u64)} ${pad_left(bytes_label(summary.total), 10u64, " ")}");
+    lines.push("  ${pad_right("Fonts / images / archives / other", 52u64)} ${pad_left(bytes_label(assets), 10u64, " ")}");
+    lines.push("  ${pad_right("Total", 52u64)} ${pad_left(bytes_label(summary.total), 10u64, " ")}");
     if summary.violations.len() > 0u64 {
-        lines.push("Size budget violations:".clone());
+        lines.push("Size budget violations:");
         for violation in summary.violations {
             lines.push("  - ${violation}");
         }
@@ -472,28 +556,450 @@ fn format_report(files: Vec<FileInfo>, summary: Summary) -> str {
     out
 }
 
+fn format_top_chunks(chunks: Vec<ChunkInfo>, limit: u64) -> str {
+    let lines = Vec.new<str>();
+    lines.push("Largest emitted chunks:");
+    let count = if limit < chunks.len() { limit } else { chunks.len() };
+    for i in 0..count {
+        let chunk = chunks[i];
+        let mib = fixed2_mib(chunk.bytes);
+        let total_pct = percent1(chunk.bytes, BUDGET_JS_TOTAL);
+        let chunk_pct = percent1(chunk.bytes, BUDGET_JS_CHUNK);
+        lines.push("  ${i + 1u64}. ${pad_right(chunk.path, 48u64)} ${pad_left("${mib} MiB", 12u64, " ")}  ${total_pct}% of JS budget (${chunk_pct}% of JS budget per chunk)");
+    };
+    let out = "";
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") };
+        out.push(lines[i]);
+    };
+    out
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 34u8 {
+            out.push_byte(92u8);
+            out.push_byte(34u8);
+        } else if c == 92u8 {
+            out.push_byte(92u8);
+            out.push_byte(92u8);
+        } else if c == 10u8 {
+            out.push_byte(92u8);
+            out.push_byte(110u8);
+        } else if c == 13u8 {
+            out.push_byte(92u8);
+            out.push_byte(114u8);
+        } else if c == 9u8 {
+            out.push_byte(92u8);
+            out.push_byte(116u8);
+        } else if c < 32u8 {
+            out.push_byte(92u8);
+            out.push_byte(117u8);
+            out.push_byte(48u8);
+            out.push_byte(48u8);
+            let hi = c / 16u8;
+            let lo = c % 16u8;
+            if hi < 10u8 { out.push_byte(48u8 + hi) } else { out.push_byte(87u8 + hi) };
+            if lo < 10u8 { out.push_byte(48u8 + lo) } else { out.push_byte(87u8 + lo) };
+        } else {
+            out.push_byte(c);
+        }
+    };
+    out.to_str() ?? ""
+}
+
+fn json_quote(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+fn json_str_list(items: Vec<str>) -> str {
+    let out = "[";
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") };
+        out.push(json_quote(items[i]));
+    };
+    out.push("]");
+    out
+}
+
+fn json_chunk(chunk: ChunkInfo) -> str {
+    let mib = fixed2_mib(chunk.bytes);
+    let pct = percent4(chunk.bytes, BUDGET_JS_TOTAL);
+    "{\"path\":${json_quote(chunk.path)},\"bytes\":${chunk.bytes},\"size\":${chunk.bytes},\"category\":${json_quote(chunk.category)},\"mib\":${mib},\"jsBudgetPercent\":${pct}}"
+}
+
+fn json_chunk_list(chunks: Vec<ChunkInfo>) -> str {
+    let out = "[";
+    for i in 0..chunks.len() {
+        if i > 0u64 { out.push(",") };
+        out.push(json_chunk(chunks[i]));
+    };
+    out.push("]");
+    out
+}
+
+fn json_top_chunks(chunks: Vec<ChunkInfo>, limit: u64) -> str {
+    let top = Vec.new<ChunkInfo>();
+    let count = if limit < chunks.len() { limit } else { chunks.len() };
+    for i in 0..count {
+        top.push(chunks[i].clone());
+    };
+    json_chunk_list(top)
+}
+
+fn json_utilization(summary: Summary, chunks: Vec<ChunkInfo>) -> str {
+    let js_chunk = max_js_chunk_bytes(chunks);
+    let total_pct = percent4(summary.total, BUDGET_TOTAL);
+    let js_pct = percent4(summary.js_total, BUDGET_JS_TOTAL);
+    let html_pct = percent4(summary.categories_html, BUDGET_HTML);
+    let css_pct = percent4(summary.categories_css, BUDGET_CSS);
+    let chunk_pct = percent4(js_chunk, BUDGET_JS_CHUNK);
+    "{\"total\":${total_pct},\"js\":${js_pct},\"jsTotal\":${js_pct},\"jsChunk\":${chunk_pct},\"html\":${html_pct},\"css\":${css_pct}}"
+}
+
+fn json_budget_details(summary: Summary, chunks: Vec<ChunkInfo>) -> str {
+    let js_chunk = max_js_chunk_bytes(chunks);
+    let total_pct = percent4(summary.total, BUDGET_TOTAL);
+    let js_pct = percent4(summary.js_total, BUDGET_JS_TOTAL);
+    let html_pct = percent4(summary.categories_html, BUDGET_HTML);
+    let css_pct = percent4(summary.categories_css, BUDGET_CSS);
+    let chunk_pct = percent4(js_chunk, BUDGET_JS_CHUNK);
+    "{\"total\":{\"used\":${summary.total},\"limit\":${BUDGET_TOTAL},\"percent\":${total_pct}},\"js\":{\"used\":${summary.js_total},\"limit\":${BUDGET_JS_TOTAL},\"percent\":${js_pct}},\"jsChunk\":{\"used\":${js_chunk},\"limit\":${BUDGET_JS_CHUNK},\"percent\":${chunk_pct}},\"html\":{\"used\":${summary.categories_html},\"limit\":${BUDGET_HTML},\"percent\":${html_pct}},\"css\":{\"used\":${summary.categories_css},\"limit\":${BUDGET_CSS},\"percent\":${css_pct}}}"
+}
+
+fn json_security_findings(audit: SecurityAudit) -> str {
+    let out = "[";
+    let first = true;
+    for item in audit.inline_handlers {
+        if !first { out.push(",") };
+        out.push(json_quote(item));
+        first = false;
+    };
+    for item in audit.external_scripts {
+        if !first { out.push(",") };
+        out.push(json_quote(item));
+        first = false;
+    };
+    out.push("]");
+    out
+}
+
+fn format_json_report(
+    options: Options,
+    files: Vec<FileInfo>,
+    summary: Summary,
+    validation: Validation,
+    audit: SecurityAudit,
+    chunks: Vec<ChunkInfo>,
+    failed: bool,
+) -> str {
+    let html_count = count_category(files, "html");
+    let ok_text = if failed { "false" } else { "true" };
+    let strict_text = if options.strict_csp { "true" } else { "false" };
+    let util_json = json_utilization(summary, chunks);
+    let top_json = if options.has_top { json_top_chunks(chunks, options.top) } else { "[]" };
+    let out = "{";
+    out.push("\"ok\":${ok_text}");
+    out.push(",\"directory\":${json_quote(options.base)}");
+    out.push(",\"totalBytes\":${summary.total}");
+    out.push(",\"total\":${summary.total}");
+    out.push(",\"jsBytes\":${summary.js_total}");
+    out.push(",\"jsTotal\":${summary.js_total}");
+    out.push(",\"jsTotalBytes\":${summary.js_total}");
+    out.push(",\"htmlCount\":${html_count}");
+    out.push(",\"checkedLinks\":${validation.checked}");
+    out.push(",\"brokenCount\":${validation.broken_items.len()}");
+    out.push(",\"brokenLinks\":${json_str_list(validation.broken_items)}");
+    out.push(",\"categories\":{\"html\":${summary.categories_html},\"css\":${summary.categories_css},\"js\":${summary.categories_js},\"fonts\":${summary.categories_fonts},\"images\":${summary.categories_images},\"archives\":${summary.categories_archives},\"other\":${summary.categories_other}}");
+    out.push(",\"chunkCount\":${chunks.len()}");
+    out.push(",\"chunkSizes\":${json_chunk_list(chunks)}");
+    out.push(",\"chunks\":${json_chunk_list(chunks)}");
+    out.push(",\"budgetUtilization\":${util_json}");
+    out.push(",\"utilization\":${util_json}");
+    out.push(",\"budgetPercent\":${util_json}");
+    out.push(",\"budgetDetails\":${json_budget_details(summary, chunks)}");
+    out.push(",\"violations\":${json_str_list(summary.violations)}");
+    out.push(",\"topChunks\":${top_json}");
+    out.push(",\"security\":{\"strictCsp\":${strict_text},\"inlineEventHandlers\":${json_str_list(audit.inline_handlers)},\"externalScripts\":${json_str_list(audit.external_scripts)},\"findings\":${json_security_findings(audit)}}");
+    out.push(",\"cspViolations\":${json_security_findings(audit)}");
+    out.push("}");
+    out
+}
+
+fn find_ci_from(hay: str, start: u64, needle: str) -> u64 {
+    let at = start;
+    while at + needle.len() <= hay.len() {
+        if starts_ci(hay, at, needle) { return at };
+        at = at + 1u64;
+    };
+    hay.len()
+}
+
+fn is_external_script_url(value: str) -> bool {
+    if value.is_empty() { return false }
+    if value.starts_with("//") { return true }
+    has_scheme(value)
+}
+
+fn audit_html_security(rel: str, html: str, mut audit: SecurityAudit) {
+    let i = 0u64;
+    while i < html.len() {
+        if html.byte(i) == 60u8 {
+            if starts_ci(html, i, "<!--") {
+                let close = find_ci_from(html, i + 4u64, "-->");
+                i = if close < html.len() { close + 3u64 } else { html.len() };
+            } else if i + 1u64 < html.len() && (html.byte(i + 1u64) == 33u8 || html.byte(i + 1u64) == 63u8) {
+                let close = find_ci_from(html, i + 2u64, ">");
+                i = if close < html.len() { close + 1u64 } else { html.len() };
+            } else {
+                let closing = i + 1u64 < html.len() && html.byte(i + 1u64) == 47u8;
+                let mut_p = i + 1u64;
+                if closing { mut_p = mut_p + 1u64 };
+                let name_start = mut_p;
+                while mut_p < html.len() {
+                    let c = html.byte(mut_p);
+                    if is_alpha_byte(c) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 58u8 {
+                        mut_p = mut_p + 1u64;
+                    } else {
+                        break;
+                    }
+                };
+                let name_len = mut_p - name_start;
+                let is_script = !closing && name_len == 6u64 && starts_ci(html, name_start, "script");
+                while mut_p < html.len() {
+                    while mut_p < html.len() && is_space_byte(html.byte(mut_p)) { mut_p = mut_p + 1u64 };
+                    if mut_p >= html.len() { break };
+                    let c = html.byte(mut_p);
+                    if c == 62u8 {
+                        mut_p = mut_p + 1u64;
+                        break;
+                    };
+                    if c == 47u8 {
+                        mut_p = mut_p + 1u64;
+                    } else {
+                        let attr_start = mut_p;
+                        while mut_p < html.len() {
+                            let ac = html.byte(mut_p);
+                            if is_space_byte(ac) || ac == 61u8 || ac == 62u8 || ac == 47u8 { break };
+                            mut_p = mut_p + 1u64;
+                        };
+                        let attr_end = mut_p;
+                        let attr_len = attr_end - attr_start;
+                        if attr_len == 0u64 {
+                            mut_p = mut_p + 1u64;
+                        } else {
+                            let attr_lower = lower_str(html[attr_start..attr_end]);
+                            let is_event = attr_len > 2u64 &&
+                                attr_lower.starts_with("on");
+                            let event_ok = is_event;
+                            if event_ok {
+                                for k in 2..attr_lower.len() {
+                                    if !is_alpha_byte(attr_lower.byte(k)) { event_ok = false };
+                                };
+                            };
+                            let q = mut_p;
+                            while q < html.len() && is_space_byte(html.byte(q)) { q = q + 1u64 };
+                            let has_value = q < html.len() && html.byte(q) == 61u8;
+                            if !closing && event_ok && has_value {
+                                audit.inline_handlers.push("${rel}: inline event handler ${attr_lower}");
+                            };
+                            mut_p = q;
+                            if has_value {
+                                mut_p = mut_p + 1u64;
+                                while mut_p < html.len() && is_space_byte(html.byte(mut_p)) { mut_p = mut_p + 1u64 };
+                                let value_start = mut_p;
+                                if mut_p < html.len() && (html.byte(mut_p) == 34u8 || html.byte(mut_p) == 39u8) {
+                                    let quote = html.byte(mut_p);
+                                    mut_p = mut_p + 1u64;
+                                    let inner_start = mut_p;
+                                    while mut_p < html.len() && html.byte(mut_p) != quote { mut_p = mut_p + 1u64 };
+                                    let inner_end = mut_p;
+                                    if mut_p < html.len() { mut_p = mut_p + 1u64 };
+                                    let value = html[inner_start..inner_end];
+                                    if is_script && attr_lower == "src" && is_external_script_url(value) {
+                                        audit.external_scripts.push("${rel}: external script ${value}");
+                                    };
+                                } else {
+                                    while mut_p < html.len() && !is_space_byte(html.byte(mut_p)) && html.byte(mut_p) != 62u8 {
+                                        mut_p = mut_p + 1u64;
+                                    };
+                                    let value = html[value_start..mut_p];
+                                    if is_script && attr_lower == "src" && is_external_script_url(value) {
+                                        audit.external_scripts.push("${rel}: external script ${value}");
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                if is_script {
+                    let close = find_ci_from(html, mut_p, "</script");
+                    i = if close < html.len() { close } else { html.len() };
+                } else {
+                    i = if mut_p > i { mut_p } else { i + 1u64 };
+                };
+            };
+        } else {
+            i = i + 1u64;
+        };
+    };
+}
+
+fn audit_security(base: str, files: Vec<FileInfo>) -> SecurityAudit needs { std.sys.Fs } {
+    let audit = SecurityAudit {
+        inline_handlers: Vec.new<str>(),
+        external_scripts: Vec.new<str>(),
+    };
+    for file in files {
+        if file.category == "html" {
+            let absolute = full_path(base, file.path);
+            let html = std.sys.Fs.read_text(absolute) ?? "";
+            audit_html_security(file.path, html, mut audit);
+        }
+    };
+    audit
+}
+
+fn security_has_findings(audit: SecurityAudit) -> bool {
+    audit.inline_handlers.len() > 0u64 || audit.external_scripts.len() > 0u64
+}
+
+fn parse_top(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c < 48u8 || c > 57u8 { return .None };
+    };
+    let parsed = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    };
+    .Some(parsed)
+}
+
+fn parse_options(args: Vec<str>) -> Options {
+    let base = "dist/pages";
+    let has_base = false;
+    let json = false;
+    let has_top = false;
+    let top = 0u64;
+    let strict_csp = false;
+    let help = false;
+    let error = "";
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--strict-csp" {
+            strict_csp = true;
+        } else if arg == "--help" || arg == "-h" {
+            help = true;
+        } else if arg == "--top" {
+            i = i + 1u64;
+            if i >= args.len() {
+                error = "--top requires a value";
+            } else {
+                match parse_top(args[i]) {
+                    .Some(value) => {
+                        top = value;
+                        has_top = true;
+                    },
+                    .None => {
+                        error = "--top requires a non-negative integer";
+                    },
+                };
+            };
+        } else if arg.starts_with("--top=") {
+            match parse_top(arg[6u64..]) {
+                .Some(value) => {
+                    top = value;
+                    has_top = true;
+                },
+                .None => {
+                    error = "--top requires a non-negative integer";
+                },
+            };
+        } else if arg.starts_with("--") {
+            error = "unknown option: ${arg}";
+        } else if !has_base {
+            base = arg.clone();
+            has_base = true;
+        } else {
+            error = "unexpected argument: ${arg}";
+        };
+        i = i + 1u64;
+    };
+    Options { base, json, has_top, top, strict_csp, help, error }
+}
+
+fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let out_bytes = std.bytes.of_str(text);
+    try {
+        std.sys.Stdio.write_out(out_bytes)?;
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("site-validator: failed to write report");
+        },
+    };
+}
+
+fn print_security_findings(audit: SecurityAudit) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Security audit findings:");
+    for finding in audit.inline_handlers {
+        std.sys.Stdio.eprintln(finding);
+    };
+    for finding in audit.external_scripts {
+        std.sys.Stdio.eprintln(finding);
+    };
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    let args = std.os.args();
-    let base = if args.len() > 0u64 { args[0].clone() } else { "dist/pages".clone() };
+    let options = parse_options(std.os.args());
+    if options.help {
+        write_stdout("Usage: site-validator [dir] [--json] [--top N] [--strict-csp]\n");
+        return 0u8;
+    };
+    if !options.error.is_empty() {
+        std.sys.Stdio.eprintln(options.error);
+        return 1u8;
+    };
     let files = Vec.new<FileInfo>();
     let dirs = Vec.new<str>();
-    walk_collect(base.clone(), mut files, mut dirs);
-    let summary = summarize(files.clone());
-    let report = format_report(files.clone(), summary.clone());
-    let validation = verify_links(base.clone(), files.clone(), dirs.clone());
-    let out_bytes = std.bytes.of_str("${report}\n");
-    try { std.sys.Stdio.write_out(out_bytes)? } catch { std.sys.IoError { .. } => () };
-    let failed = false;
+    walk_collect(options.base, mut files, mut dirs);
+    let summary = summarize(files);
+    let validation = verify_links(options.base, files, dirs);
+    let chunks = collect_chunks(files);
+    let audit = audit_security(options.base, files);
+    let security_failed = options.strict_csp && security_has_findings(audit);
+    let failed = validation.broken.len() > 0u64 || summary.violations.len() > 0u64 || security_failed;
+    let report = format_report(files, summary);
+    let top_report = if options.has_top { format_top_chunks(chunks, options.top) } else { "" };
+    let json_report = if options.json {
+        format_json_report(options, files, summary, validation, audit, chunks, failed)
+    } else {
+        ""
+    };
+    if options.json {
+        write_stdout("${json_report}\n");
+    } else if options.has_top {
+        write_stdout("${report}\n${top_report}\n");
+    } else {
+        write_stdout("${report}\n");
+    };
     if validation.broken.len() > 0u64 {
         std.sys.Stdio.eprintln("Broken local references in generated HTML: ${validation.broken}");
-        failed = true;
     };
     if summary.violations.len() > 0u64 {
         std.sys.Stdio.eprintln("Static build size budget exceeded:");
         for violation in summary.violations {
             std.sys.Stdio.eprintln(violation);
         };
-        failed = true;
+    };
+    if security_failed {
+        print_security_findings(audit);
     };
     if failed { 1u8 } else { 0u8 }
 }

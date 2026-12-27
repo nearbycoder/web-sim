@@ -2,6 +2,7 @@ import { dexEditor } from './dex-editor'
 import { dexPicker } from './dex-picker'
 import { webRequest } from './ios-auth'
 import makeDexHost from '../runtime/wasm/dexhost.mjs'
+import makeWebDexCanvasCore from '../runtime/wasm/web-dex-canvas-core.mjs'
 import type { apkProgram } from './packages'
 import { listAssets, readAsset, readClassResource, readResourceFile, readResourceFont, readResourceXML, refreshResources } from '../runtime/android/package.mjs'
 import { openDex } from '../runtime/android/dex.mjs'
@@ -16,22 +17,10 @@ import type { AccessibilityAction, Inspection, Launch, PinchEvent, Session } fro
 const MAX_WEBVIEW_ASSET_BYTES = 4 * 1024 * 1024
 const MAX_WEBVIEW_TOTAL_INLINED = 6 * 1024 * 1024
 const utf8Decoder = new TextDecoder('utf-8')
+const canvasCore = makeWebDexCanvasCore({})
 
 function assetMime(path: string): string {
-  const dot = path.lastIndexOf('.')
-  const ext = dot >= 0 ? path.slice(dot + 1).toLowerCase() : ''
-  switch (ext) {
-    case 'svg': return 'image/svg+xml'
-    case 'png': return 'image/png'
-    case 'jpg': case 'jpeg': return 'image/jpeg'
-    case 'webp': return 'image/webp'
-    case 'gif': return 'image/gif'
-    case 'css': return 'text/css'
-    case 'js': case 'mjs': return 'application/javascript'
-    case 'json': return 'application/json'
-    case 'html': case 'htm': return 'text/html'
-    default: return 'application/octet-stream'
-  }
+  return String(canvasCore.asset_mime(path))
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -195,7 +184,7 @@ function webViewNonce(): string {
 
 let nextFontSet = 0
 const dexHost = makeDexHost()
-const androidActions:AccessibilityAction[] = [0,1,2,3].map(i=>dexHost.action_name(i) as AccessibilityAction)
+const androidActions:AccessibilityAction[] = [0,1,2,3].map(i=>String(canvasCore.action_name(i)) as AccessibilityAction)
 const caps:CanvasLineCap[] = [0,1,2].map(i=>dexHost.line_cap(i) as CanvasLineCap)
 const joins:CanvasLineJoin[] = [0,1,2].map(i=>dexHost.line_join(i) as CanvasLineJoin)
 const alignments:CanvasTextAlign[] = [0,1,2].map(i=>dexHost.text_align(i) as CanvasTextAlign)
@@ -206,8 +195,7 @@ function css(argb:number) {
   let cached = cssCache.get(key)
   if (cached !== undefined) return cached
   if (cssCache.size >= 1024) cssCache.clear()
-  const rgba = (((key & 0xffffff) << 8) | (key >>> 24)) >>> 0
-  cached = '#' + rgba.toString(16).padStart(8, '0')
+  cached = String(canvasCore.argb_css(key))
   cssCache.set(key, cached)
   return cached
 }
@@ -827,9 +815,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         for (let i = 0; i < count; i++) {
           const pos = Math.min(1,Math.max(0,Number.isFinite(f[p+6+i*2]) ? f[p+6+i*2] : i/(count-1)))
           const argb = w[p+7+i*2] >>> 0
-          const sa = (argb >>> 24) & 255
-          const ma = ((sa * alpha + 127) / 255) | 0
-          g.addColorStop(pos,css(((ma << 24) | (argb & 0xffffff)) >>> 0))
+          g.addColorStop(pos,css(canvasCore.scrim_argb(argb,alpha) >>> 0))
         }
         activeBrush = g
       }
@@ -1857,9 +1843,11 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         const labels = new Set(inspection.text)
         for (const {role,label,x,y,width,height,disabled,actions} of virtual) {
           if (label) labels.add(label)
-          if (!actions || !label || !width || !height) continue
+          const w = Math.max(0, Math.trunc(width)), h = Math.max(0, Math.trunc(height))
+          if (!canvasCore.node_visible(label ? label.length : 0, w, h, actions >>> 0)) continue
+          if (!canvasCore.node_bounds_valid(Math.trunc(x), Math.trunc(y), w, h, display.px, display.py)) continue
           inspection.controls.push({label,x,y,width,height,disabled,role,
-            actions:androidActions.filter(action=>!!(actions & guest.actionMask(action)))})
+            actions:androidActions.filter(action=>canvasCore.action_mask_has(actions >>> 0, guest.actionMask(action) >>> 0))})
         }
         inspection.text = [...labels]
       }
@@ -1873,7 +1861,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     if (!label || disposed || failed || paused || busy() || prompt || picker.visible()) return false
     inspect()
     const mask = guest.actionMask(action)
-    const eligible = virtual?.filter(n=>n.label===label && dexHost.node_eligible(n.disabled,n.actions,mask))
+    const eligible = virtual?.filter(n=>n.label===label && canvasCore.node_eligible(n.disabled,n.actions,mask))
     if (eligible?.length !== 1) return false
     const {host,virtual:id} = eligible[0]
     let handled = false
@@ -1968,15 +1956,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       const scaleX = display.px / Math.max(1, display.width)
       const scaleY = display.py / Math.max(1, display.height)
       const capX = display.px * 0.45, capY = display.py * 0.45
-      const moveX = Math.max(-capX, Math.min(capX, -dx * scaleX))
-      const moveY = Math.max(-capY, Math.min(capY, -dy * scaleY))
+      const moveX = canvasCore.wheel_move(dx, scaleX, capX)
+      const moveY = canvasCore.wheel_move(dy, scaleY, capY)
       if (!wheel) {
         const startX = at ? at.x : display.px / 2
         const startY = at ? at.y : display.py / 2
-        const mag = Math.hypot(moveX, moveY)
-        const slop = Math.ceil(8 * display.dpi / 160) + 2
-        const slopX = mag > 0 ? (moveX / mag) * slop : 0
-        const slopY = mag > 0 ? (moveY / mag) * slop : 0
+        const slop = Number(canvasCore.touch_slop(display.dpi))
+        const slopX = canvasCore.slop_offset(moveX, moveY, slop, true)
+        const slopY = canvasCore.slop_offset(moveX, moveY, slop, false)
         const nextX = startX + slopX + moveX
         const nextY = startY + slopY + moveY
         wheel = { x: nextX, y: nextY, timer: undefined }
@@ -2039,21 +2026,21 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     key(code,up) {
       if (disposed || failed || paused) return
       if (prompt) {
-        if (!up && dexHost.key_action(code,false)===1) closeBrowser()
+        if (!up && canvasCore.key_action(code,false)===1) closeBrowser()
         return
       }
       if (picker.visible()) {
-        if (!up && dexHost.key_action(code,false)===1) picker.cancel()
+        if (!up && canvasCore.key_action(code,false)===1) picker.cancel()
         return
       }
       if (!up && editor.command(code)) return
-      const keycode = dexHost.android_keycode(code)
+      const keycode = canvasCore.android_keycode(code)
       if (keycode) {
         update(()=>{
           const handled = guest.keyEvent(up ? 1 : 0, keycode, 0)
           if (handled) return true
           if (up) return false
-          const action = dexHost.key_action(code,!held && guest.finished())
+          const action = canvasCore.key_action(code,!held && guest.finished())
           if (action === 1) { guest.back(); return true }
           if (action === 2) return guest.activate(0)
           if (action === 3 || action === 4) return guest.focusNext(action === 4)
@@ -2062,7 +2049,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         return
       }
       if (up) return
-      const action = dexHost.key_action(code,!held && guest.finished())
+      const action = canvasCore.key_action(code,!held && guest.finished())
       if (action === 1) update(guest.back)
       else if (action === 2) update(()=>guest.activate(0))
       else if (action === 3 || action === 4) update(()=>guest.focusNext(action === 4))

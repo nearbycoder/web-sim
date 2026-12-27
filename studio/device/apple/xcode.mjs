@@ -3,8 +3,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parse } from '@plist/parse'
 import { zipSync } from 'fflate'
+import makeStudioDeviceXcode from '../../../runtime/wasm/studio-device-xcode.mjs'
 import { run } from './command.mjs'
-import { generatedFiles, maxIPA, signing, validDevice } from './project.mjs'
+import { generatedFiles, signing } from './project.mjs'
+
+const core = makeStudioDeviceXcode({})
 
 async function boundedFile(path, limit, signal) {
   const stat = await lstat(path)
@@ -14,7 +17,8 @@ async function boundedFile(path, limit, signal) {
 
 async function deviceCommand(dir, args, timeout, signal) {
   const path = join(dir, args[0] + '.json')
-  await run('xcrun', ['devicectl', ...args, '--timeout', String(timeout), '--json-output', path],
+  const tail = JSON.parse(core.devicectl_timeout_args(timeout, path))
+  await run('xcrun', ['devicectl', ...args, ...tail],
     { cwd: dir, signal, timeout: (timeout + 3) * 1000 })
   const data = JSON.parse(await boundedFile(path, 1024 * 1024, signal))
   if (data?.info?.outcome !== 'success') throw new Error('Xcode could not complete the iPhone request.')
@@ -23,44 +27,38 @@ async function deviceCommand(dir, args, timeout, signal) {
 
 async function connected(dir, signal) {
   const result = await deviceCommand(dir, ['list', 'devices'], 8, signal)
-  if (!Array.isArray(result?.devices)) throw new Error('Unexpected devicectl device list.')
-  const phones = new Map()
-  for (const device of result.devices) {
-    const { identifier: id, hardwareProperties: hardware, connectionProperties: connection } = device ?? {}
-    if (!validDevice(id) || hardware?.deviceType !== 'iPhone' || hardware.platform !== 'iOS' ||
-        hardware.reality !== 'physical' || connection?.pairingState !== 'paired' ||
-        connection.tunnelState !== 'connected') continue
-    const name = String(device.deviceProperties?.name || 'iPhone').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 128)
-    phones.set(id, phones.has(id) ? null : { id, name: name || 'iPhone', emulator: false })
-  }
-  return [...phones.values()].filter(Boolean).slice(0, 64)
+  const raw = JSON.stringify(result)
+  const parsed = raw === undefined ? '' : core.parse_devicectl_devices(raw)
+  if (!parsed) throw new Error('Unexpected devicectl device list.')
+  return JSON.parse(parsed)
 }
 
 async function status(dir, signal) {
   const options = { cwd: dir, signal, timeout: 8000, maxBytes: 4096 }
-  const version = (await run('xcodebuild', ['-version'], options)).toString().split('\n')[0].trim()
-  const sdk = (await run('xcrun', ['--sdk', 'iphoneos', '--show-sdk-version'], options)).toString().trim()
-  if (!/^Xcode \d[\d.]*$/.test(version) || !/^\d[\d.]*$/.test(sdk))
+  const version = core.first_line_trimmed((await run('xcodebuild', ['-version'], options)).toString())
+  const sdk = core.trimmed_text((await run('xcrun', ['--sdk', 'iphoneos', '--show-sdk-version'], options)).toString())
+  if (!core.valid_xcode_version(version) || !core.valid_ios_sdk(sdk))
     throw new Error('Select a full Xcode installation with the iOS SDK.')
-  const detail = `${version} · iOS ${sdk}`
+  const detail = core.status_detail(version, sdk)
   try { return { detail, devices: await connected(dir, signal) } }
   catch {
     signal.throwIfAborted()
-    return { detail: detail + ' · iPhone discovery unavailable', devices: [] }
+    return { detail: core.status_unavailable_detail(detail), devices: [] }
   }
 }
 
 async function verifyProduct(products, id, signal) {
   const apps = (await readdir(products, { withFileTypes: true })).filter(file =>
-    file.isDirectory() && file.name.endsWith('.app'))
+    file.isDirectory() && core.app_bundle_name(file.name))
   if (apps.length !== 1) throw new Error('Expected one Xcode application in the build output.')
   const path = join(products, apps[0].name)
   const info = await boundedFile(join(path, 'Info.plist'), 2 * 1024 * 1024, signal)
   const { CFBundleIdentifier: bundle, CFBundleExecutable: exe } = parse(Uint8Array.from(info).buffer)
-  if (bundle !== id || typeof exe !== 'string' || !/^[A-Za-z0-9_][\w. -]*$/.test(exe))
+  if (bundle !== id || typeof exe !== 'string' || !core.valid_executable_name(exe))
     throw new Error('Xcode produced an unexpected application identifier or executable.')
   const file = await lstat(join(path, exe))
-  if (!file.isFile() || !file.size || file.size > maxIPA) throw new Error('Invalid Xcode application executable.')
+  if (!file.isFile() || !core.valid_bundle_file_size(file.size))
+    throw new Error('Invalid Xcode application executable.')
   return { path, name: apps[0].name }
 }
 
@@ -73,16 +71,18 @@ async function inspectBundle({ path, name }, install, signal) {
     for await (const item of await opendir(dir)) {
       signal.throwIfAborted()
       const key = prefix + item.name
-      if (++count > 4096 || key.length > 1024 || /[\\\x00-\x1f]/.test(key))
+      count += 1
+      if (!core.valid_bundle_entry_count(count) || !core.valid_bundle_entry_key(key))
         throw new Error('Invalid or oversized Xcode application.')
-      if (!install && (item.name === '_CodeSignature' || item.name.endsWith('.mobileprovision')))
+      if (!install && core.is_signing_artifact(item.name))
         throw new Error('Unexpected contents in the unsigned Xcode application.')
       const file = join(dir, item.name)
       if (item.isDirectory()) await visit(file, key + '/')
       else {
         const stat = await lstat(file)
         total += stat.size
-        if (!stat.isFile() || total > maxIPA) throw new Error('Invalid or oversized Xcode application.')
+        if (!stat.isFile() || !core.valid_ipa_size(total))
+          throw new Error('Invalid or oversized Xcode application.')
         if (install) continue
         const mode = stat.mode & 0o111 ? 0o100755 : 0o100644
         entries[key] = [await readFile(file, { signal }), { os: 3, attrs: mode << 16 }]
@@ -92,7 +92,7 @@ async function inspectBundle({ path, name }, install, signal) {
   await visit(path, 'Payload/' + name + '/')
   if (install) return
   const bytes = zipSync(entries, { level: 1 })
-  if (bytes.length > maxIPA) throw new Error('The IPA exceeds 128 MiB.')
+  if (!core.valid_ipa_size(bytes.length)) throw new Error('The IPA exceeds 128 MiB.')
   return bytes
 }
 
@@ -111,22 +111,15 @@ async function build(dir, job, signal) {
     await writeFile(file, data, { flag: 'wx', mode: 0o600, signal })
   }
   const products = join(dir, 'Products')
-  const sign = install ?
-    ['CODE_SIGNING_ALLOWED=YES', 'CODE_SIGNING_REQUIRED=YES', 'CODE_SIGN_STYLE=Automatic',
-      'CODE_SIGN_IDENTITY=Apple Development'] :
-    ['CODE_SIGNING_ALLOWED=NO', 'CODE_SIGNING_REQUIRED=NO', 'CODE_SIGN_IDENTITY=']
-  if (target.team) sign.push('DEVELOPMENT_TEAM=' + target.team)
-  await run('xcodebuild', [
-    '-quiet', '-project', join(dir, 'ios', stem + '.xcodeproj'), '-scheme', scheme,
-    '-configuration', install ? 'Debug' : 'Release', '-sdk', 'iphoneos', '-destination', 'generic/platform=iOS',
-    '-derivedDataPath', join(dir, 'DerivedData'), '-disableAutomaticPackageResolution', '-skipPackageUpdates',
-    'CONFIGURATION_BUILD_DIR=' + products, 'ARCHS=arm64', 'ONLY_ACTIVE_ARCH=NO', 'ENABLE_DEBUG_DYLIB=NO',
-    ...sign, 'build',
-  ], { cwd: dir, signal, timeout: 300000 })
+  const args = JSON.parse(core.xcode_build_args(
+    join(dir, 'ios', stem + '.xcodeproj'), scheme, install, target.team || '',
+    join(dir, 'DerivedData'), products))
+  await run('xcodebuild', args, { cwd: dir, signal, timeout: 300000 })
   const product = await verifyProduct(products, app.id, signal)
   const bytes = await inspectBundle(product, install, signal)
   if (!install) return { detail: `Built an unsigned ${app.name} IPA for Web Sim.`, bytes }
-  const result = await deviceCommand(dir, ['device', 'install', 'app', '--device', phone.id, product.path], 90, signal)
+  const installArgs = JSON.parse(core.devicectl_install_args(phone.id, product.path))
+  const result = await deviceCommand(dir, installArgs, 90, signal)
   if (!result?.installedApplications?.some(item => item.bundleIdentifier === app.id))
     throw new Error('Xcode did not confirm installation of the selected application.')
   return { detail: `Installed ${app.name} on ${phone.name}.` }

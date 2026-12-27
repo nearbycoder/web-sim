@@ -1,0 +1,854 @@
+// Pure zero-unsafe Blood engine for iOS change and collection algorithms:
+// range coalescing, IndexSet algebra, sequence diff/patch, stable ordering,
+// binary search and MutableCollection.move. No host imports and no globals.
+//
+// Inputs encoded as `[u8]` blocks contain little-endian u64 values. Range
+// inputs are pairs `(start, end)` representing half-open [start, end).
+// Results are written to the shared u64 cell workspace from cell 0, and the
+// function returns the number of values or records written.
+namespace ios_changes_core;
+@inline(never)
+priv fn vnew<T>() -> Vec<T> { Vec.new<T>() }
+
+@inline(never)
+priv fn vpush<T>(mut v: Vec<T>, move x: T) { v.push(move x) }
+
+
+
+const U64_MAX: u64 = 18446744073709551615u64
+const KIND_KEEP: u64 = 0u64
+const KIND_DELETE: u64 = 1u64
+const KIND_INSERT: u64 = 2u64
+// Guard for the dense LCS table after trimming equal prefix/suffix.
+const MAX_DIFF_CELLS: u64 = 1048576u64
+
+@derive(Copy)
+struct Range {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy)
+struct DiffOp {
+    kind: u64,
+    old_index: u64,
+    new_index: u64,
+    value: u64,
+}
+
+fn seq_len(data: [u8]) -> u64 {
+    data.len() / 8u64
+}
+
+fn read_u64(data: [u8], index: u64) -> u64 {
+    let at = index * 8u64;
+    if at + 8u64 > data.len() { return 0u64 };
+    data[at].to_u64() |
+        (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) |
+        (data[at + 3u64].to_u64() << 24u64) |
+        (data[at + 4u64].to_u64() << 32u64) |
+        (data[at + 5u64].to_u64() << 40u64) |
+        (data[at + 6u64].to_u64() << 48u64) |
+        (data[at + 7u64].to_u64() << 56u64)
+}
+
+fn read_pair(data: [u8], pair: u64, slot: u64) -> u64 {
+    read_u64(data, pair * 2u64 + slot)
+}
+
+fn parse_ranges(data: [u8]) -> Vec<Range> {
+    let raw = vnew<Range>();
+    let pairs = data.len() / 16u64;
+    for i in 0..pairs {
+        let start = read_pair(data, i, 0u64);
+        let end = read_pair(data, i, 1u64);
+        if start < end { vpush(mut raw, Range { start, end }) };
+    };
+    raw
+}
+
+fn coalesce_list(raw: Vec<Range>) -> Vec<Range> {
+    let sorted = vnew<Range>();
+    for r in raw { vpush(mut sorted, r) };
+    // Stable insertion sort by start (existing callers usually pass tiny sets).
+    let i = 1u64;
+    while i < sorted.len() {
+        let cur = sorted[i];
+        let j = i;
+        while j > 0u64 {
+            let prev = sorted[j - 1u64];
+            if prev.start <= cur.start { break };
+            sorted[j] = prev;
+            j = j - 1u64;
+        };
+        sorted[j] = cur;
+        i = i + 1u64;
+    };
+    let out = vnew<Range>();
+    for k in 0..sorted.len() {
+        let r = sorted[k];
+        if out.len() == 0u64 {
+            vpush(mut out, r);
+        } else {
+            let last_idx = out.len() - 1u64;
+            let last = out[last_idx];
+            if r.start <= last.end {
+                let merged_end = if r.end > last.end { r.end } else { last.end };
+                out[last_idx] = Range { start: last.start, end: merged_end };
+            } else {
+                vpush(mut out, r);
+            }
+        }
+    };
+    out
+}
+
+fn normalized_ranges(data: [u8]) -> Vec<Range> {
+    coalesce_list(parse_ranges(data))
+}
+
+fn emit_ranges(mut ws: [u64], ranges: Vec<Range>) -> u64 {
+    let capacity = ws.len() / 2u64;
+    let count = if ranges.len() < capacity { ranges.len() } else { capacity };
+    for i in 0..count {
+        let r = ranges[i];
+        ws[i * 2u64] = r.start;
+        ws[i * 2u64 + 1u64] = r.end;
+    };
+    count
+}
+
+fn merge_lists(a: Vec<Range>, b: Vec<Range>) -> Vec<Range> {
+    let all = vnew<Range>();
+    for r in a { vpush(mut all, r) };
+    for r in b { vpush(mut all, r) };
+    coalesce_list(all)
+}
+
+fn intersect_lists(a: Vec<Range>, b: Vec<Range>) -> Vec<Range> {
+    let out = vnew<Range>();
+    let i = 0u64;
+    let j = 0u64;
+    while i < a.len() && j < b.len() {
+        let ar = a[i];
+        let br = b[j];
+        let start = if ar.start > br.start { ar.start } else { br.start };
+        let end = if ar.end < br.end { ar.end } else { br.end };
+        if start < end { vpush(mut out, Range { start, end }) };
+        if ar.end <= br.end {
+            i = i + 1u64;
+        } else {
+            j = j + 1u64;
+        }
+    };
+    out
+}
+
+fn subtract_lists(a: Vec<Range>, b: Vec<Range>) -> Vec<Range> {
+    let out = vnew<Range>();
+    for i in 0..a.len() {
+        let ar = a[i];
+        let cur = ar.start;
+        let end = ar.end;
+        for j in 0..b.len() {
+            let br = b[j];
+            if br.end <= cur { continue };
+            if br.start >= end { break };
+            if br.start > cur { vpush(mut out, Range { start: cur, end: br.start }) };
+            if br.end > cur { cur = br.end };
+            if cur >= end { break };
+        };
+        if cur < end { vpush(mut out, Range { start: cur, end }) };
+    };
+    out
+}
+
+fn range_total(ranges: Vec<Range>) -> u64 {
+    let total = 0u64;
+    for i in 0..ranges.len() {
+        let r = ranges[i];
+        total = total + (r.end - r.start);
+    };
+    total
+}
+
+fn range_has(ranges: Vec<Range>, value: u64) -> bool {
+    let lo = 0u64;
+    let hi = ranges.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64;
+        if ranges[mid].start <= value {
+            lo = mid + 1u64;
+        } else {
+            hi = mid;
+        }
+    };
+    if lo == 0u64 { return false };
+    let r = ranges[lo - 1u64];
+    value >= r.start && value < r.end
+}
+
+@export("coalesce_ranges")
+pub fn coalesce_ranges(mut ws: [u64], data: [u8]) -> u64 {
+    let ranges = normalized_ranges(data);
+    emit_ranges(mut ws, ranges)
+}
+
+@export("coalesce_range_count")
+pub fn coalesce_range_count(data: [u8]) -> u64 {
+    let ranges = normalized_ranges(data);
+    ranges.len()
+}
+
+@export("range_total_count")
+pub fn range_total_count(data: [u8]) -> u64 {
+    let ranges = normalized_ranges(data);
+    range_total(ranges)
+}
+
+@export("range_contains")
+pub fn range_contains(data: [u8], value: u64) -> bool {
+    let ranges = normalized_ranges(data);
+    range_has(ranges, value)
+}
+
+@export("range_union")
+pub fn range_union(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left = normalized_ranges(a);
+    let right = normalized_ranges(b);
+    let out = merge_lists(left, right);
+    emit_ranges(mut ws, out)
+}
+
+@export("range_intersection")
+pub fn range_intersection(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left = normalized_ranges(a);
+    let right = normalized_ranges(b);
+    let out = intersect_lists(left, right);
+    emit_ranges(mut ws, out)
+}
+
+@export("range_difference")
+pub fn range_difference(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left = normalized_ranges(a);
+    let right = normalized_ranges(b);
+    let out = subtract_lists(left, right);
+    emit_ranges(mut ws, out)
+}
+
+@export("range_symmetric_difference")
+pub fn range_symmetric_difference(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left_a = normalized_ranges(a);
+    let right_a = normalized_ranges(b);
+    let only_a = subtract_lists(left_a, right_a);
+    let left_b = normalized_ranges(a);
+    let right_b = normalized_ranges(b);
+    let only_b = subtract_lists(right_b, left_b);
+    let out = merge_lists(only_a, only_b);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_coalesce")
+pub fn index_set_coalesce(mut ws: [u64], data: [u8]) -> u64 {
+    let ranges = normalized_ranges(data);
+    emit_ranges(mut ws, ranges)
+}
+
+@export("index_set_count")
+pub fn index_set_count(data: [u8]) -> u64 {
+    let ranges = normalized_ranges(data);
+    range_total(ranges)
+}
+
+@export("index_set_contains")
+pub fn index_set_contains(data: [u8], value: u64) -> bool {
+    let ranges = normalized_ranges(data);
+    range_has(ranges, value)
+}
+
+@export("index_set_union")
+pub fn index_set_union(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left = normalized_ranges(a);
+    let right = normalized_ranges(b);
+    let out = merge_lists(left, right);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_intersection")
+pub fn index_set_intersection(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left = normalized_ranges(a);
+    let right = normalized_ranges(b);
+    let out = intersect_lists(left, right);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_difference")
+pub fn index_set_difference(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left = normalized_ranges(a);
+    let right = normalized_ranges(b);
+    let out = subtract_lists(left, right);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_symmetric_difference")
+pub fn index_set_symmetric_difference(mut ws: [u64], a: [u8], b: [u8]) -> u64 {
+    let left_a = normalized_ranges(a);
+    let right_a = normalized_ranges(b);
+    let only_a = subtract_lists(left_a, right_a);
+    let left_b = normalized_ranges(a);
+    let right_b = normalized_ranges(b);
+    let only_b = subtract_lists(right_b, left_b);
+    let out = merge_lists(only_a, only_b);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_insert_range")
+pub fn index_set_insert_range(mut ws: [u64], data: [u8], start: u64, end: u64) -> u64 {
+    let ranges = normalized_ranges(data);
+    if start < end { vpush(mut ranges, Range { start, end }) };
+    let out = coalesce_list(ranges);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_insert")
+pub fn index_set_insert(mut ws: [u64], data: [u8], value: u64) -> u64 {
+    let ranges = normalized_ranges(data);
+    if value < U64_MAX { vpush(mut ranges, Range { start: value, end: value + 1u64 }) };
+    let out = coalesce_list(ranges);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_remove_range")
+pub fn index_set_remove_range(mut ws: [u64], data: [u8], start: u64, end: u64) -> u64 {
+    let ranges = normalized_ranges(data);
+    let cut = vnew<Range>();
+    if start < end { vpush(mut cut, Range { start, end }) };
+    let out = subtract_lists(ranges, cut);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_remove")
+pub fn index_set_remove(mut ws: [u64], data: [u8], value: u64) -> u64 {
+    let ranges = normalized_ranges(data);
+    let cut = vnew<Range>();
+    if value < U64_MAX { vpush(mut cut, Range { start: value, end: value + 1u64 }) };
+    let out = subtract_lists(ranges, cut);
+    emit_ranges(mut ws, out)
+}
+
+@export("index_set_to_indices")
+pub fn index_set_to_indices(mut ws: [u64], data: [u8]) -> u64 {
+    let ranges = normalized_ranges(data);
+    let written = 0u64;
+    for i in 0..ranges.len() {
+        let r = ranges[i];
+        let v = r.start;
+        while v < r.end && written < ws.len() {
+            ws[written] = v;
+            written = written + 1u64;
+            v = v + 1u64;
+        };
+        if written >= ws.len() { break };
+    };
+    written
+}
+
+@export("indices_to_ranges")
+pub fn indices_to_ranges(mut ws: [u64], data: [u8]) -> u64 {
+    let raw = vnew<Range>();
+    let count = seq_len(data);
+    for i in 0..count {
+        let v = read_u64(data, i);
+        if v < U64_MAX { vpush(mut raw, Range { start: v, end: v + 1u64 }) };
+    };
+    let out = coalesce_list(raw);
+    emit_ranges(mut ws, out)
+}
+
+// ---- Diffing and patching -------------------------------------------------
+// A diff record is four cells: [kind, old_index, new_index, value].
+// kind 0 keep, 1 delete, 2 insert. Keeps/inserts in order form the new sequence.
+
+fn make_op(kind: u64, old_index: u64, new_index: u64, value: u64) -> DiffOp {
+    DiffOp { kind, old_index, new_index, value }
+}
+
+fn build_diff(old: [u8], new: [u8]) -> Vec<DiffOp> {
+    let n = seq_len(old);
+    let m = seq_len(new);
+
+    let prefix = 0u64;
+    let min_nm = if n < m { n } else { m };
+    while prefix < min_nm && read_u64(old, prefix) == read_u64(new, prefix) {
+        prefix = prefix + 1u64;
+    };
+    let suffix = 0u64;
+    while suffix < min_nm - prefix &&
+        read_u64(old, n - 1u64 - suffix) == read_u64(new, m - 1u64 - suffix) {
+        suffix = suffix + 1u64;
+    };
+
+    let ops = vnew<DiffOp>();
+    for i in 0..prefix {
+        let value = read_u64(old, i);
+        vpush(mut ops, make_op(KIND_KEEP, i, i, value));
+    };
+
+    let old_start = prefix;
+    let old_end = n - suffix;
+    let new_start = prefix;
+    let new_end = m - suffix;
+    let a = old_end - old_start;
+    let b = new_end - new_start;
+
+    if a == 0u64 || b == 0u64 || a * b > MAX_DIFF_CELLS {
+        for i in 0..a {
+            let oi = old_start + i;
+            vpush(mut ops, make_op(KIND_DELETE, oi, U64_MAX, read_u64(old, oi)));
+        };
+        for j in 0..b {
+            let ni = new_start + j;
+            vpush(mut ops, make_op(KIND_INSERT, U64_MAX, ni, read_u64(new, ni)));
+        };
+    } else {
+        let width = b + 1u64;
+        let cells = (a + 1u64) * width;
+        let dp = vnew<u64>();
+        for _ in 0..cells { vpush(mut dp, 0u64) };
+        let i = a;
+        while i > 0u64 {
+            let j = b;
+            while j > 0u64 {
+                let oi = old_start + i - 1u64;
+                let nj = new_start + j - 1u64;
+                if read_u64(old, oi) == read_u64(new, nj) {
+                    dp[(i - 1u64) * width + (j - 1u64)] = dp[i * width + j] + 1u64;
+                } else {
+                    let left_val = dp[i * width + (j - 1u64)];
+                    let up_val = dp[(i - 1u64) * width + j];
+                    dp[(i - 1u64) * width + (j - 1u64)] = if left_val > up_val { left_val } else { up_val };
+                }
+                j = j - 1u64;
+            };
+            i = i - 1u64;
+        };
+        let x = 0u64;
+        let y = 0u64;
+        while x < a && y < b {
+            let oi = old_start + x;
+            let nj = new_start + y;
+            let ov = read_u64(old, oi);
+            let nv = read_u64(new, nj);
+            if ov == nv {
+                vpush(mut ops, make_op(KIND_KEEP, oi, nj, ov));
+                x = x + 1u64;
+                y = y + 1u64;
+            } else if dp[(x + 1u64) * width + y] >= dp[x * width + (y + 1u64)] {
+                vpush(mut ops, make_op(KIND_DELETE, oi, U64_MAX, ov));
+                x = x + 1u64;
+            } else {
+                vpush(mut ops, make_op(KIND_INSERT, U64_MAX, nj, nv));
+                y = y + 1u64;
+            }
+        };
+        while x < a {
+            let oi = old_start + x;
+            vpush(mut ops, make_op(KIND_DELETE, oi, U64_MAX, read_u64(old, oi)));
+            x = x + 1u64;
+        };
+        while y < b {
+            let nj = new_start + y;
+            vpush(mut ops, make_op(KIND_INSERT, U64_MAX, nj, read_u64(new, nj)));
+            y = y + 1u64;
+        };
+    };
+
+    for k in 0..suffix {
+        let oi = old_end + k;
+        let nj = new_end + k;
+        vpush(mut ops, make_op(KIND_KEEP, oi, nj, read_u64(old, oi)));
+    };
+    ops
+}
+
+fn emit_ops(mut ws: [u64], ops: Vec<DiffOp>) -> u64 {
+    let capacity = ws.len() / 4u64;
+    if ops.len() > capacity { return U64_MAX };
+    for i in 0..ops.len() {
+        let op = ops[i];
+        let at = i * 4u64;
+        ws[at] = op.kind;
+        ws[at + 1u64] = op.old_index;
+        ws[at + 2u64] = op.new_index;
+        ws[at + 3u64] = op.value;
+    };
+    ops.len()
+}
+
+@export("diff_sequences")
+pub fn diff_sequences(mut ws: [u64], old: [u8], new: [u8]) -> u64 {
+    let ops = build_diff(old, new);
+    emit_ops(mut ws, ops)
+}
+
+@export("diff_arrays")
+pub fn diff_arrays(mut ws: [u64], old: [u8], new: [u8]) -> u64 {
+    let ops = build_diff(old, new);
+    emit_ops(mut ws, ops)
+}
+
+@export("diff_distance")
+pub fn diff_distance(old: [u8], new: [u8]) -> u64 {
+    let ops = build_diff(old, new);
+    let edits = 0u64;
+    for i in 0..ops.len() {
+        if ops[i].kind != KIND_KEEP { edits = edits + 1u64 };
+    };
+    edits
+}
+
+@export("diff_equal")
+pub fn diff_equal(old: [u8], new: [u8]) -> bool {
+    if old.len() != new.len() { return false };
+    let count = seq_len(old);
+    for i in 0..count {
+        if read_u64(old, i) != read_u64(new, i) { return false };
+    };
+    true
+}
+
+@export("apply_patch")
+pub fn apply_patch(mut ws: [u64], base: [u8], patch: [u8]) -> u64 {
+    let ops = patch.len() / 32u64;
+    let base_count = seq_len(base);
+    let written = 0u64;
+    for i in 0..ops {
+        let at = i * 4u64;
+        let kind = read_u64(patch, at);
+        let old_index = read_u64(patch, at + 1u64);
+        let value = read_u64(patch, at + 3u64);
+        if kind == KIND_KEEP || kind == KIND_INSERT {
+            if written < ws.len() {
+                let out_value = if kind == KIND_KEEP && old_index < base_count {
+                    read_u64(base, old_index)
+                } else {
+                    value
+                };
+                ws[written] = out_value;
+                written = written + 1u64;
+            }
+        }
+    };
+    written
+}
+
+@export("patch_sequence")
+pub fn patch_sequence(mut ws: [u64], base: [u8], patch: [u8]) -> u64 {
+    let ops = patch.len() / 32u64;
+    let base_count = seq_len(base);
+    let written = 0u64;
+    for i in 0..ops {
+        let at = i * 4u64;
+        let kind = read_u64(patch, at);
+        let old_index = read_u64(patch, at + 1u64);
+        let value = read_u64(patch, at + 3u64);
+        if kind == KIND_KEEP || kind == KIND_INSERT {
+            if written < ws.len() {
+                let out_value = if kind == KIND_KEEP && old_index < base_count {
+                    read_u64(base, old_index)
+                } else {
+                    value
+                };
+                ws[written] = out_value;
+                written = written + 1u64;
+            }
+        }
+    };
+    written
+}
+
+// ---- Binary search --------------------------------------------------------
+
+@export("lower_bound")
+pub fn lower_bound(data: [u8], key: u64) -> u64 {
+    let count = seq_len(data);
+    let lo = 0u64;
+    let hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64;
+        if read_u64(data, mid) < key { lo = mid + 1u64 } else { hi = mid };
+    };
+    lo
+}
+
+@export("upper_bound")
+pub fn upper_bound(data: [u8], key: u64) -> u64 {
+    let count = seq_len(data);
+    let lo = 0u64;
+    let hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64;
+        if read_u64(data, mid) <= key { lo = mid + 1u64 } else { hi = mid };
+    };
+    lo
+}
+
+@export("binary_search")
+pub fn binary_search(data: [u8], key: u64) -> u64 {
+    let idx = lower_bound(data, key);
+    if idx < seq_len(data) && read_u64(data, idx) == key { idx } else { U64_MAX }
+}
+
+@export("contains_sorted")
+pub fn contains_sorted(data: [u8], key: u64) -> bool {
+    let idx = lower_bound(data, key);
+    idx < seq_len(data) && read_u64(data, idx) == key
+}
+
+@export("lower_bound_i64")
+pub fn lower_bound_i64(data: [u8], key: i64) -> u64 {
+    let count = seq_len(data);
+    let lo = 0u64;
+    let hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64;
+        if read_u64(data, mid).to_i64() < key { lo = mid + 1u64 } else { hi = mid };
+    };
+    lo
+}
+
+@export("upper_bound_i64")
+pub fn upper_bound_i64(data: [u8], key: i64) -> u64 {
+    let count = seq_len(data);
+    let lo = 0u64;
+    let hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64;
+        if read_u64(data, mid).to_i64() <= key { lo = mid + 1u64 } else { hi = mid };
+    };
+    lo
+}
+
+@export("binary_search_i64")
+pub fn binary_search_i64(data: [u8], key: i64) -> u64 {
+    let idx = lower_bound_i64(data, key);
+    if idx < seq_len(data) && read_u64(data, idx).to_i64() == key { idx } else { U64_MAX }
+}
+
+// ---- Stable ordering ------------------------------------------------------
+
+fn order_indices_internal(data: [u8], descending: u64) -> Vec<u64> {
+    let count = seq_len(data);
+    let idx = vnew<u64>();
+    let temp = vnew<u64>();
+    for i in 0..count {
+        vpush(mut idx, i);
+        vpush(mut temp, 0u64);
+    };
+    let width = 1u64;
+    while width < count {
+        let left = 0u64;
+        while left < count {
+            let mid = if left + width < count { left + width } else { count };
+            let right = if left + width * 2u64 < count { left + width * 2u64 } else { count };
+            let i = left;
+            let j = mid;
+            let k = left;
+            while i < mid && j < right {
+                let a = read_u64(data, idx[i]);
+                let b = read_u64(data, idx[j]);
+                let take_left = if descending != 0u64 { a >= b } else { a <= b };
+                if take_left {
+                    temp[k] = idx[i];
+                    i = i + 1u64;
+                } else {
+                    temp[k] = idx[j];
+                    j = j + 1u64;
+                };
+                k = k + 1u64;
+            };
+            while i < mid { temp[k] = idx[i]; i = i + 1u64; k = k + 1u64 };
+            while j < right { temp[k] = idx[j]; j = j + 1u64; k = k + 1u64 };
+            left = left + width * 2u64;
+        };
+        for t in 0..count { idx[t] = temp[t] };
+        width = width * 2u64;
+    };
+    idx
+}
+
+@export("sort_values")
+pub fn sort_values(mut ws: [u64], data: [u8]) -> u64 {
+    let order = order_indices_internal(data, 0u64);
+    let count = if order.len() < ws.len() { order.len() } else { ws.len() };
+    for i in 0..count { ws[i] = read_u64(data, order[i]) };
+    count
+}
+
+@export("sort_values_desc")
+pub fn sort_values_desc(mut ws: [u64], data: [u8]) -> u64 {
+    let order = order_indices_internal(data, 1u64);
+    let count = if order.len() < ws.len() { order.len() } else { ws.len() };
+    for i in 0..count { ws[i] = read_u64(data, order[i]) };
+    count
+}
+
+@export("stable_order_indices")
+pub fn stable_order_indices(mut ws: [u64], data: [u8]) -> u64 {
+    let order = order_indices_internal(data, 0u64);
+    let count = if order.len() < ws.len() { order.len() } else { ws.len() };
+    for i in 0..count { ws[i] = order[i] };
+    count
+}
+
+@export("stable_order_indices_desc")
+pub fn stable_order_indices_desc(mut ws: [u64], data: [u8]) -> u64 {
+    let order = order_indices_internal(data, 1u64);
+    let count = if order.len() < ws.len() { order.len() } else { ws.len() };
+    for i in 0..count { ws[i] = order[i] };
+    count
+}
+
+@export("order_indices")
+pub fn order_indices(mut ws: [u64], data: [u8]) -> u64 {
+    let order = order_indices_internal(data, 0u64);
+    let count = if order.len() < ws.len() { order.len() } else { ws.len() };
+    for i in 0..count { ws[i] = order[i] };
+    count
+}
+
+@export("is_sorted")
+pub fn is_sorted(data: [u8]) -> bool {
+    let count = seq_len(data);
+    for i in 1..count {
+        if read_u64(data, i - 1u64) > read_u64(data, i) { return false };
+    };
+    true
+}
+
+@export("is_strictly_sorted")
+pub fn is_strictly_sorted(data: [u8]) -> bool {
+    let count = seq_len(data);
+    for i in 1..count {
+        if read_u64(data, i - 1u64) >= read_u64(data, i) { return false };
+    };
+    true
+}
+
+@export("insert_sorted")
+pub fn insert_sorted(mut ws: [u64], data: [u8], value: u64) -> u64 {
+    let count = seq_len(data);
+    let at = lower_bound(data, value);
+    if count + 1u64 > ws.len() { return count };
+    for i in 0..at { ws[i] = read_u64(data, i) };
+    ws[at] = value;
+    for i in at..count { ws[i + 1u64] = read_u64(data, i) };
+    count + 1u64
+}
+
+// ---- Collection move ------------------------------------------------------
+
+fn move_plan_perm(count: u64, selected: [u8], destination: i64) -> Vec<u64> {
+    let mask = vnew<u64>();
+    for _ in 0..count { vpush(mut mask, 0u64) };
+    let requested = seq_len(selected);
+    for i in 0..requested {
+        let raw = read_u64(selected, i);
+        if raw < count { mask[raw] = 1u64 };
+    };
+    let selected_count = 0u64;
+    for i in 0..count {
+        if mask[i] != 0u64 { selected_count = selected_count + 1u64 };
+    };
+    let offset = if destination < 0i64 {
+        0u64
+    } else {
+        let raw = destination.to_u64();
+        if raw > count { count } else { raw }
+    };
+    let target = offset;
+    let step = 0u64;
+    while step < count && step < target {
+        if mask[step] != 0u64 { target = target - 1u64 };
+        step = step + 1u64;
+    };
+    let room = count - selected_count;
+    let start = if target < room { target } else { room };
+    let perm = vnew<u64>();
+    for _ in 0..count { vpush(mut perm, 0u64) };
+    let previous = 0u64;
+    for i in 0..count {
+        let kept = i - previous;
+        if mask[i] != 0u64 {
+            let dest = start + previous;
+            if dest < count { perm[dest] = i };
+            previous = previous + 1u64;
+        } else {
+            let dest = if kept < start { kept } else { kept + selected_count };
+            if dest < count { perm[dest] = i };
+        }
+    };
+    perm
+}
+
+fn move_start_value(count: u64, selected: [u8], destination: i64) -> u64 {
+    let mask = vnew<u64>();
+    for _ in 0..count { vpush(mut mask, 0u64) };
+    let requested = seq_len(selected);
+    for i in 0..requested {
+        let raw = read_u64(selected, i);
+        if raw < count { mask[raw] = 1u64 };
+    };
+    let selected_count = 0u64;
+    for i in 0..count {
+        if mask[i] != 0u64 { selected_count = selected_count + 1u64 };
+    };
+    let offset = if destination < 0i64 {
+        0u64
+    } else {
+        let raw = destination.to_u64();
+        if raw > count { count } else { raw }
+    };
+    let target = offset;
+    let step = 0u64;
+    while step < count && step < target {
+        if mask[step] != 0u64 { target = target - 1u64 };
+        step = step + 1u64;
+    };
+    let room = count - selected_count;
+    if target < room { target } else { room }
+}
+
+@export("move_collection")
+pub fn move_collection(mut ws: [u64], count: u64, selected: [u8], destination: i64) -> u64 {
+    if count > ws.len() { return 0u64 };
+    let perm = move_plan_perm(count, selected, destination);
+    for i in 0..count { ws[i] = perm[i] };
+    count
+}
+
+@export("collection_move")
+pub fn collection_move(mut ws: [u64], count: u64, selected: [u8], destination: i64) -> u64 {
+    if count > ws.len() { return 0u64 };
+    let perm = move_plan_perm(count, selected, destination);
+    for i in 0..count { ws[i] = perm[i] };
+    count
+}
+
+@export("move_values")
+pub fn move_values(mut ws: [u64], values: [u8], selected: [u8], destination: i64) -> u64 {
+    let count = seq_len(values);
+    if count > ws.len() { return 0u64 };
+    let perm = move_plan_perm(count, selected, destination);
+    for i in 0..count {
+        let src = perm[i];
+        ws[i] = read_u64(values, src);
+    };
+    count
+}
+
+@export("move_start")
+pub fn move_start(count: u64, selected: [u8], destination: i64) -> u64 {
+    move_start_value(count, selected, destination)
+}

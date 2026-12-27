@@ -18,6 +18,9 @@ import { kotlin, objectiveC } from '@codemirror/legacy-modes/mode/clike'
 import { javaLanguage } from '@codemirror/lang-java'
 import { autoCloseTags, completeFromSchema, xmlLanguage } from '@codemirror/lang-xml'
 import { tags as t } from '@lezer/highlight'
+import makeStudioUiEditor from '../../runtime/wasm/studio-ui-editor.mjs'
+
+const core = makeStudioUiEditor({})
 
 type Hooks = {
   change: (text:string) => void
@@ -130,14 +133,7 @@ const modes = {
 }
 type Mode = keyof typeof modes
 function modeFor(path:string):Mode {
-  switch (path.split('.').pop()?.toLowerCase()) {
-    case 'swift': return 'swift'
-    case 'kt': case 'kts': return 'kotlin'
-    case 'm': case 'mm': case 'h': return 'objc'
-    case 'java': return 'java'
-    case 'xml': case 'plist': return 'xml'
-    default: return 'text'
-  }
+  return core.mode_for(path) as Mode
 }
 
 function words(type:string, list:string):Completion[] {
@@ -348,8 +344,8 @@ const points = StateField.define<Set<number>>({
 })
 
 function position(doc:Text, line:number, column=1) {
-  const target = doc.line(Math.max(1, Math.min(doc.lines, Math.trunc(line) || 1)))
-  return target.from + Math.max(0, Math.min(target.length, (Math.trunc(column) || 1) - 1))
+  const target = doc.line(core.clamp_line(line, doc.lines))
+  return target.from + core.position_in_line(target.text, column)
 }
 
 // Leading spaces may be part of a literal, including on a closing delimiter.
@@ -456,7 +452,7 @@ export function createEditor(parent:HTMLElement, hooks:Hooks) {
     ]),
     lintGutter(), lineNumbers({domEventHandlers:{click:(view, block) => togglePoint(view, block.from)}}),
     points, basicSetup, search({top:true}), theme, colors, preserveLiterals,
-    EditorState.tabSize.of(4), indentUnit.of('    '),
+    EditorState.tabSize.of(core.tab_size()), indentUnit.of(core.indent_unit()),
     EditorView.updateListener.of(update => {
       if (update.docChanged) {
         finishParsing(update.view, 120)
@@ -470,11 +466,12 @@ export function createEditor(parent:HTMLElement, hooks:Hooks) {
   ]
   function makeState(path:string, text:string) {
     const mode = modeFor(path)
+    const separator = core.line_separator(text)
     return EditorState.create({doc:text, extensions:[
       common, modes[mode],
       // Let CodeMirror split mixed line endings itself. A fixed separator
       // would leave lone LF characters embedded in the middle of a line.
-      text.includes('\r\n') && !/(?<!\r)\n|\r(?!\n)/.test(text) ? EditorState.lineSeparator.of('\r\n') : [],
+      separator ? EditorState.lineSeparator.of(separator) : [],
       EditorView.contentAttributes.of({'aria-label':path || 'Code editor', autocapitalize:'off', autocorrect:'off', spellcheck:'false'}),
       autocompletion({override:[completions(mode, buffers)], maxRenderedOptions:40, interactionDelay:35})
     ]})
@@ -483,7 +480,7 @@ export function createEditor(parent:HTMLElement, hooks:Hooks) {
   const view = new EditorView({parent, state:makeState('', '')})
   return {
     open(path:string, text:string) {
-      if (path === current && view.state.sliceDoc() === text) return
+      if (path === current && !core.dirty_state(view.state.sliceDoc(), text)) return
       if (current !== undefined && path !== current) {
         closeCompletion(view)
         buffers.set(current, {state:view.state, scroll:view.scrollSnapshot()})
@@ -492,7 +489,7 @@ export function createEditor(parent:HTMLElement, hooks:Hooks) {
       const cached = buffers.get(path)
       buffers.delete(path)
       // External changes must not resurrect undo entries for a different file revision.
-      if (cached && cached.state.sliceDoc() === text) {
+      if (cached && !core.dirty_state(cached.state.sliceDoc(), text)) {
         view.setState(cached.state)
         view.dispatch({effects:cached.scroll})
       } else {
@@ -515,7 +512,7 @@ export function createEditor(parent:HTMLElement, hooks:Hooks) {
         if (!Number.isInteger(line) || line < 1 || line > state.doc.lines) return []
         const row = state.doc.line(line)
         const from = column && column > 1 ? position(state.doc, line, column)
-          : row.from + Math.max(0, row.text.search(/\S/))
+          : row.from + core.first_nonspace(row.text)
         const word = state.wordAt(from)
         const to = word && word.to > from ? word.to : Math.min(from + 1, row.to)
         return [{from, to, severity, message}]

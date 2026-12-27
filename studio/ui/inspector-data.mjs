@@ -1,9 +1,9 @@
 import { decode } from '../../runtime/records.mjs'
+import makeStudioUiInspector from '../../runtime/wasm/studio-ui-inspector.mjs'
 
+const core = makeStudioUiInspector({})
 const MiB = 1024 * 1024
-const encoder = new TextEncoder()
 const utf16 = new TextDecoder('utf-16le', { ignoreBOM: true })
-const utf8 = new TextDecoder()
 
 function check(ok) {
   if (!ok) throw new Error('Unsupported saved record.')
@@ -87,10 +87,10 @@ export function androidSnapshot(bytes, bundle, include) {
       // Only the current chain of ancestors can be a parent in preorder.
       for (const index of directories.keys()) if (index > ordinal) directories.delete(index)
       const parent = directories.get(ordinal)
-      check(parent !== undefined && name && !/[\/\0]/.test(name) && name !== '.' && name !== '..')
-      check(encoder.encode(name).length <= 255 && !(bulk && !ordinal && name === 'cache'))
+      check(parent !== undefined)
+      check(core.snapshot_file_name_valid(name ?? '', bulk, ordinal))
       const path = parent ? parent + '/' + name : name
-      check(path.length <= 4096 && !seen.has(path) && (!directory || size === 0))
+      check(core.snapshot_path_valid(path) && !seen.has(path) && (!directory || size === 0))
       seen.add(path)
       if (directory) directories.set(i, path)
       else {
@@ -140,12 +140,10 @@ async function sqliteNames(bytes) {
 
 /** @param {Uint8Array} bytes @param {boolean} ipa @returns {Promise<string[]>} */
 export async function databaseTables(bytes, ipa) {
-  if (utf8.decode(bytes.subarray(0, 16)) === 'SQLite format 3\0') return sqliteNames(bytes)
+  if (core.sqlite_header(bytes)) return sqliteNames(bytes)
   // iOS stores a tagged Web Sim record instead of an SQLite page image.
   // Check the format marker before decoding, then project only table names.
-  check(ipa && bytes.length >= 4 && bytes.length <= MiB)
-  const end = 4 + new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true)
-  check(end <= bytes.length && utf8.decode(bytes.subarray(Math.max(4, end - 64), end)).includes('"web-sim.sqlite/1"'))
+  check(core.ios_record_valid(bytes, ipa))
   const record = decode(Uint8Array.from(bytes).buffer)
   check(record?.format === 'web-sim.sqlite/1' && record.tables instanceof Map)
   const names = []

@@ -1,0 +1,122 @@
+namespace site_validator;
+
+test "html href src poster extraction and filtering" {
+    let html = "<a href=\"studio/\">s</a><link href='assets/app.css?v=1'><img src=\"logo.svg#top\" poster=\"./poster.png\"><a href=\"#skip\">x</a><a href=\"?q=1\">q</a><a href=\"https://example.test/x\">e</a><a href=\"//cdn.test/x\">p</a><img src=\"{{device}}.webp\">";
+    let refs = extract_local_references(html);
+    assert refs.len() == 4u64;
+    assert refs[0] == "studio/";
+    assert refs[1] == "assets/app.css";
+    assert refs[2] == "logo.svg";
+    assert refs[3] == "./poster.png";
+
+    let dupes = extract_local_references("<img src=\"a.png\"><img src='a.png'><a href=\"b.html\">");
+    assert dupes.len() == 2u64;
+    assert dupes[0] == "a.png";
+    assert dupes[1] == "b.html";
+
+    let empty = extract_local_references("<div title=\"none\"><span src=\"\">no</span></div>");
+    assert empty.len() == 0u64;
+}
+
+test "relative path resolution normalizes dot segments and roots" {
+    assert normalize_rel("a/./b/../c.js") == "a/c.js";
+    assert normalize_rel("../../escape.txt") == "escape.txt";
+    assert resolve_ref("index.html", "assets/app.css") == "assets/app.css";
+    assert resolve_ref("studio/index.html", "../assets/app.css") == "assets/app.css";
+    assert resolve_ref("studio/index.html", "./ui/main.js") == "studio/ui/main.js";
+    assert resolve_ref("a/b/index.html", "/root/style.css") == "root/style.css";
+    assert resolve_ref("index.html", "../up.js") == "up.js";
+    assert dirname_rel("studio/index.html") == "studio";
+    assert dirname_rel("index.html") == "";
+}
+
+test "budget checks cover html css js chunk js total and total" {
+    let files = Vec.new<FileInfo>();
+    files.push(FileInfo { path: "huge.js", bytes: BUDGET_JS_CHUNK + 1u64, category: "js" });
+    files.push(FileInfo { path: "index.html", bytes: BUDGET_HTML + 1u64, category: "html" });
+    files.push(FileInfo { path: "site.css", bytes: BUDGET_CSS + 1u64, category: "css" });
+    for i in 0..6u64 {
+        files.push(FileInfo { path: "chunk-${i}.js", bytes: 6u64 * 1024u64 * 1024u64, category: "js" });
+    };
+    files.push(FileInfo { path: "bundle.zip", bytes: 12u64 * 1024u64 * 1024u64, category: "archives" });
+    let summary = summarize(files);
+    assert summary.categories_html == BUDGET_HTML + 1u64;
+    assert summary.categories_css == BUDGET_CSS + 1u64;
+    assert summary.js_total == BUDGET_JS_CHUNK + 1u64 + 6u64 * 6u64 * 1024u64 * 1024u64;
+    assert summary.total > BUDGET_TOTAL;
+    assert summary.violations.len() == 5u64;
+    assert summary.violations[0].contains("per-chunk budget");
+    assert summary.violations[1].contains("HTML budget");
+    assert summary.violations[2].contains("CSS budget");
+    assert summary.violations[3].contains("JavaScript total");
+    assert summary.violations[4].contains("Static artifact total");
+
+    let small = Vec.new<FileInfo>();
+    small.push(FileInfo { path: "index.html", bytes: 10u64, category: "html" });
+    small.push(FileInfo { path: "app.js", bytes: 20u64, category: "js" });
+    let ok = summarize(small);
+    assert ok.violations.len() == 0u64;
+    assert ok.total == 30u64;
+    assert ok.js_total == 20u64;
+    assert bytes_label(1024u64) == "1.0 KiB";
+    assert bytes_label(1048576u64) == "1.00 MiB";
+    assert percent4(524288u64, 1048576u64) == "50.0000";
+    assert percent1(524288u64, 1048576u64) == "50.0";
+}
+
+test "chunk sorting orders by bytes descending then path and top formatting" {
+    let chunks = Vec.new<ChunkInfo>();
+    chunks.push(ChunkInfo { path: "b.js", bytes: 2048u64, category: "js" });
+    chunks.push(ChunkInfo { path: "a.js", bytes: 2048u64, category: "js" });
+    chunks.push(ChunkInfo { path: "big.js", bytes: 8388608u64, category: "js" });
+    chunks.push(ChunkInfo { path: "app.css", bytes: 1024u64, category: "css" });
+    let sorted = sort_chunks_desc(chunks);
+    assert sorted.len() == 4u64;
+    assert sorted[0].path == "big.js";
+    assert sorted[1].path == "a.js";
+    assert sorted[2].path == "b.js";
+    assert sorted[3].path == "app.css";
+
+    let files = Vec.new<FileInfo>();
+    files.push(FileInfo { path: "big.js", bytes: 8388608u64, category: "js" });
+    files.push(FileInfo { path: "app.css", bytes: 1024u64, category: "css" });
+    files.push(FileInfo { path: "logo.svg", bytes: 999999u64, category: "images" });
+    let emitted = collect_chunks(files);
+    assert emitted.len() == 2u64;
+    assert emitted[0].path == "big.js";
+    assert emitted[1].path == "app.css";
+
+    let top = format_top_chunks(sorted, 2u64);
+    assert top.starts_with("Largest emitted chunks:\n");
+    assert top.contains("1. big.js");
+    assert top.contains("8.00 MiB");
+    assert top.contains("20.0% of JS budget");
+    assert top.contains("100.0% of JS budget");
+    let big_pos = top.find("big.js") ?? 9999u64;
+    let a_pos = top.find("a.js") ?? 9999u64;
+    let b_pos = top.find("b.js") ?? 9999u64;
+    assert big_pos < a_pos;
+    assert a_pos < b_pos;
+}
+
+test "security audit detects inline event handlers and external scripts" {
+    let audit = SecurityAudit {
+        inline_handlers: Vec.new<str>(),
+        external_scripts: Vec.new<str>(),
+    };
+    let html = "<button onclick=\"run()\">Run</button><script src=\"https://cdn.test/x.js\"></script><script src=\"./local.js\"></script><img src=\"x.png\" onerror='oops()'>";
+    audit_html_security("index.html", html, mut audit);
+    assert audit.inline_handlers.len() == 2u64;
+    assert audit.inline_handlers[0].contains("onclick");
+    assert audit.inline_handlers[1].contains("onerror");
+    assert audit.external_scripts.len() == 1u64;
+    assert audit.external_scripts[0].contains("https://cdn.test/x.js");
+    assert security_has_findings(audit);
+
+    let clean = SecurityAudit {
+        inline_handlers: Vec.new<str>(),
+        external_scripts: Vec.new<str>(),
+    };
+    audit_html_security("index.html", "<script src=\"local.js\"></script><script>const one = 1;</script>", mut clean);
+    assert !security_has_findings(clean);
+}

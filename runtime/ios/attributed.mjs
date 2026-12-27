@@ -1,3 +1,4 @@
+import makeUnicodeCore from '../wasm/unicode-core.mjs'
 import { views, viewCall } from './views-wasm.mjs'
 import { InlineContent } from './inline-content.mjs'
 import { calendarMessage } from './calendar.mjs'
@@ -5,6 +6,32 @@ import { numberMessage } from './numbers.mjs'
 import { bundleMessage } from './resources.mjs'
 import { pasteboardMessage } from './clipboard.mjs'
 import { activityMessage } from './activity.mjs'
+
+// Pure Unicode operations live in the zero-import Blood Wasm engine. UTF-16
+// offsets follow JavaScript/Foundation NSRange units; UTF-8 offsets follow
+// the byte ranges used by the guest's inline Markdown workspace.
+let core
+const unicode=()=>core??=makeUnicodeCore({})
+export const UnicodeCompareFlags={caseInsensitive:1,diacriticInsensitive:2,numeric:4}
+export const utf16Length=text=>unicode().utf16_units(String(text))
+export const utf8Length=text=>{const s=String(text);return unicode().utf8_index_from_utf16(s,s.length)}
+export const utf8IndexFromUTF16=(text,index)=>unicode().utf8_index_from_utf16(String(text),index)
+export const utf16IndexFromUTF8=(text,offset)=>unicode().utf16_index_from_byte(String(text),offset)
+export const sliceUTF16=(text,start,end)=>unicode().utf16_slice(String(text),start,end)
+export const upperText=text=>unicode().to_upper(String(text))
+export const lowerText=text=>unicode().to_lower(String(text))
+export const foldText=text=>unicode().case_fold(String(text))
+export const stripDiacritics=text=>unicode().strip_diacritics(String(text))
+export const compareText=(left,right,flags=0)=>unicode().compare_str(String(left),String(right),flags)
+export const isLetter=codePoint=>unicode().is_letter(codePoint)
+export const isDigit=codePoint=>unicode().is_digit(codePoint)
+export const isWhitespace=codePoint=>unicode().is_whitespace(codePoint)
+export const isCombining=codePoint=>unicode().is_combining(codePoint)
+export const isUppercase=codePoint=>unicode().is_uppercase(codePoint)
+export const isLowercase=codePoint=>unicode().is_lowercase(codePoint)
+export const isAlphanumeric=codePoint=>unicode().is_alphanumeric(codePoint)
+export const isPunctuation=codePoint=>unicode().is_punctuation(codePoint)
+export const unicodeBlock=codePoint=>unicode().unicode_block(codePoint)
 
 // Foundation's inline Markdown options preserve the input's line breaks.
 // Block structure (headings, tables and code cells) belongs to the caller.

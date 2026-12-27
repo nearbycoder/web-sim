@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 // Validate local documentation links and keep the agent reference in sync with
 // the protocol command table. Exit 0 only when every check passes.
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commands } from '../agent/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const nativeChecker = resolve(root, 'dist/blood/docs-checker');
+if (process.env.WEB_SIM_NO_NATIVE !== '1' && existsSync(nativeChecker)) {
+  const delegated = spawnSync(nativeChecker, [], { cwd: root, stdio: 'inherit' });
+  if (!delegated.error && typeof delegated.status === 'number') {
+    process.exit(delegated.status);
+  }
+}
 const docsDir = resolve(root, 'docs');
 const docFiles = [
   'README.md',

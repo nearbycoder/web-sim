@@ -1,13 +1,19 @@
 import { swift, swiftCall, swiftValue } from './swift-wasm.mjs'
 import { doubleBits } from './oil.mjs'
 import { Collections } from './collections.mjs'
+import makeCodecs from '../wasm/ios-codecs.mjs'
 
+const codecs = makeCodecs({})
 const emptyNull = Object.create(null)
 const snakeCache = new Map()
 function toCamel(k) {
   let c = snakeCache.get(k)
   if (c === undefined) {
-    c = k.replace(/_([a-z])/g, (_, ch) => ch.toUpperCase())
+    let converted
+    if (typeof k === 'string' && (typeof k.isWellFormed !== 'function' || k.isWellFormed())) {
+      try { converted = codecs.convert_from_snake_case(k) } catch {}
+    }
+    c = converted === undefined ? k.replace(/_([a-z])/g, (_, ch) => ch.toUpperCase()) : converted
     if (snakeCache.size < 4096) snakeCache.set(k, c)
   }
   return c

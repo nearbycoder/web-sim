@@ -1,0 +1,728 @@
+// Pure zero-unsafe, zero-host-import helpers for the Studio Android emulator
+// device integration:
+// - AVD config.ini parsing, image path validation and launch profile synthesis
+// - emulator serial validation and display frame/rotation/coordinate math
+// - structured binary logcat parsing, UID filtering, cleaning and ring buffer
+//
+// There is no global state and no workspace; every export is deterministic.
+namespace studio_device_emulator;
+
+const MAX_LOG_LINES: u64 = 120u64;
+const MAX_LOG_BYTES: u64 = 65536u64;
+const MAX_FRAME_DIMENSION: u64 = 8192u64;
+const MAX_FRAME_PIXELS: u64 = 16777216u64;
+const LOG_RECORD_HEADER: u64 = 28u64;
+const LOG_RECORD_MIN: u64 = 2u64;
+const LOG_RECORD_MAX: u64 = 4068u64;
+const LOG_NANOS_MAX: u64 = 1000000000u64;
+const DAY_MILLIS: u64 = 86400000u64;
+
+// ---- Byte and text helpers -----------------------------------------------
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn write_bytes(value: [u8], mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value[i] };
+    count.to_u32()
+}
+
+fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_str(value: str, mut out: [u8], start: u64) -> u64 {
+    let pos = start;
+    for i in 0..value.len() {
+        pos = put_byte(mut out, pos, value.byte(i));
+    }
+    pos
+}
+
+fn put_span(data: [u8], start: u64, len: u64, mut out: [u8], base: u64) -> u64 {
+    let pos = base;
+    for i in 0..len {
+        pos = put_byte(mut out, pos, data[start + i]);
+    }
+    pos
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn span_eq_str(data: [u8], start: u64, len: u64, target: str) -> bool {
+    if len != target.len() { return false }
+    for i in 0..len {
+        if data[start + i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn eq_str(data: [u8], target: str) -> bool {
+    span_eq_str(data, 0u64, data.len(), target)
+}
+
+fn begins_with(data: [u8], prefix: str) -> bool {
+    if data.len() < prefix.len() { return false }
+    span_eq_str(data, 0u64, prefix.len(), prefix)
+}
+
+fn ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn ascii_letter(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn span_char(c: u8) -> bool {
+    ascii_letter(c) || ascii_digit(c) || c == 95u8 || c == 45u8
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+// ---- AVD profile parsing --------------------------------------------------
+
+@derive(Copy)
+struct ImageParts {
+    valid: bool,
+    target_start: u64,
+    target_len: u64,
+    tag_start: u64,
+    tag_len: u64,
+    abi_start: u64,
+    abi_len: u64,
+}
+
+@derive(Copy)
+struct KeyScan {
+    count: u64,
+    start: u64,
+    len: u64,
+}
+
+fn parse_image_range(data: [u8], base: u64, len: u64) -> ImageParts {
+    let invalid = ImageParts {
+        valid: false,
+        target_start: 0u64,
+        target_len: 0u64,
+        tag_start: 0u64,
+        tag_len: 0u64,
+        abi_start: 0u64,
+        abi_len: 0u64,
+    };
+    if len < 14u64 { return invalid }
+    if !span_eq_str(data, base, 14u64, "system-images/") { return invalid }
+    let end = base + len;
+    let p = base + 14u64;
+    if p + 8u64 > end { return invalid }
+    if !span_eq_str(data, p, 8u64, "android-") { return invalid }
+    let target_start = p;
+    p = p + 8u64;
+    if p >= end || !ascii_digit(data[p]) { return invalid }
+    while p < end && ascii_digit(data[p]) { p = p + 1u64 }
+    if p < end && data[p] == 46u8 {
+        p = p + 1u64;
+        if p >= end || !ascii_digit(data[p]) { return invalid }
+        while p < end && ascii_digit(data[p]) { p = p + 1u64 }
+    }
+    let target_len = p - target_start;
+    if p >= end || data[p] != 47u8 { return invalid }
+    p = p + 1u64;
+    let tag_start = p;
+    while p < end && span_char(data[p]) { p = p + 1u64 }
+    let tag_len = p - tag_start;
+    if tag_len == 0u64 { return invalid }
+    if p >= end || data[p] != 47u8 { return invalid }
+    p = p + 1u64;
+    let abi_start = p;
+    while p < end && span_char(data[p]) { p = p + 1u64 }
+    let abi_len = p - abi_start;
+    if abi_len == 0u64 { return invalid }
+    if p < end && data[p] == 47u8 { p = p + 1u64 }
+    if p != end { return invalid }
+    ImageParts {
+        valid: true,
+        target_start: target_start,
+        target_len: target_len,
+        tag_start: tag_start,
+        tag_len: tag_len,
+        abi_start: abi_start,
+        abi_len: abi_len,
+    }
+}
+
+fn scan_key(data: [u8], key: str) -> KeyScan {
+    let count = 0u64;
+    let found_start = 0u64;
+    let found_len = 0u64;
+    let n = data.len();
+    let i = 0u64;
+    while i <= n {
+        let line_end = i;
+        while line_end < n && data[line_end] != 10u8 { line_end = line_end + 1u64 }
+        let eq = line_end;
+        let j = i;
+        while j < line_end {
+            if data[j] == 61u8 {
+                eq = j;
+                j = line_end;
+            } else {
+                j = j + 1u64;
+            }
+        }
+        if eq < line_end && eq >= i + 1u64 {
+            let ks = i;
+            while ks < eq && is_space_byte(data[ks]) { ks = ks + 1u64 }
+            let ke = eq;
+            while ke > ks && is_space_byte(data[ke - 1u64]) { ke = ke - 1u64 }
+            let vs = eq + 1u64;
+            while vs < line_end && is_space_byte(data[vs]) { vs = vs + 1u64 }
+            let ve = line_end;
+            while ve > vs && is_space_byte(data[ve - 1u64]) { ve = ve - 1u64 }
+            if span_eq_str(data, ks, ke - ks, key) {
+                count = count + 1u64;
+                found_start = vs;
+                found_len = ve - vs;
+            }
+        }
+        if line_end >= n { break }
+        i = line_end + 1u64;
+    }
+    KeyScan { count: count, start: found_start, len: found_len }
+}
+
+fn config_value_valid(data: [u8], start: u64, len: u64) -> bool {
+    if len == 0u64 || len > 6u64 { return false }
+    let digits = len;
+    let last = data[start + len - 1u64];
+    if last == 77u8 || last == 71u8 { digits = len - 1u64 }
+    if digits == 0u64 || digits > 5u64 { return false }
+    for i in 0..digits {
+        if !ascii_digit(data[start + i]) { return false }
+    }
+    true
+}
+
+fn put_allowed_value(data: [u8], key: str, mut out: [u8], start: u64) -> u64 {
+    let scan = scan_key(data, key);
+    if scan.count == 0u64 { return start }
+    if !config_value_valid(data, scan.start, scan.len) { return start }
+    let pos = put_str(key, mut out, start);
+    let pos2 = put_byte(mut out, pos, 61u8);
+    let pos3 = put_span(data, scan.start, scan.len, mut out, pos2);
+    put_byte(mut out, pos3, 10u8)
+}
+
+@export("avd_profile_status")
+pub fn avd_profile_status(profile: [u8]) -> u64 {
+    let scan = scan_key(profile, "image.sysdir.1");
+    if scan.count > 1u64 { return 2u64 }
+    if scan.count == 0u64 { return 1u64 }
+    let parts = parse_image_range(profile, scan.start, scan.len);
+    if parts.valid { 0u64 } else { 1u64 }
+}
+
+@export("avd_profile_image")
+pub fn avd_profile_image(profile: [u8], mut out: [u8]) -> u32 {
+    if avd_profile_status(profile) != 0u64 { return write_str("", mut out) }
+    let scan = scan_key(profile, "image.sysdir.1");
+    let parts = parse_image_range(profile, scan.start, scan.len);
+    if !parts.valid { return write_str("", mut out) }
+    write_bytes(profile[scan.start..scan.start + scan.len], mut out)
+}
+
+@export("avd_profile_target")
+pub fn avd_profile_target(profile: [u8], mut out: [u8]) -> u32 {
+    if avd_profile_status(profile) != 0u64 { return write_str("", mut out) }
+    let scan = scan_key(profile, "image.sysdir.1");
+    let parts = parse_image_range(profile, scan.start, scan.len);
+    if !parts.valid { return write_str("", mut out) }
+    write_bytes(profile[parts.target_start..parts.target_start + parts.target_len], mut out)
+}
+
+@export("avd_profile_tag")
+pub fn avd_profile_tag(profile: [u8], mut out: [u8]) -> u32 {
+    if avd_profile_status(profile) != 0u64 { return write_str("", mut out) }
+    let scan = scan_key(profile, "image.sysdir.1");
+    let parts = parse_image_range(profile, scan.start, scan.len);
+    if !parts.valid { return write_str("", mut out) }
+    write_bytes(profile[parts.tag_start..parts.tag_start + parts.tag_len], mut out)
+}
+
+@export("avd_profile_abi")
+pub fn avd_profile_abi(profile: [u8], mut out: [u8]) -> u32 {
+    if avd_profile_status(profile) != 0u64 { return write_str("", mut out) }
+    let scan = scan_key(profile, "image.sysdir.1");
+    let parts = parse_image_range(profile, scan.start, scan.len);
+    if !parts.valid { return write_str("", mut out) }
+    write_bytes(profile[parts.abi_start..parts.abi_start + parts.abi_len], mut out)
+}
+
+@export("avd_image_valid")
+pub fn avd_image_valid(image: [u8]) -> bool {
+    let parts = parse_image_range(image, 0u64, image.len());
+    parts.valid
+}
+
+@export("avd_profile_config")
+pub fn avd_profile_config(profile: [u8], mut out: [u8]) -> u32 {
+    if avd_profile_status(profile) != 0u64 { return write_str("", mut out) }
+    let scan = scan_key(profile, "image.sysdir.1");
+    let parts = parse_image_range(profile, scan.start, scan.len);
+    if !parts.valid { return write_str("", mut out) }
+    let pos = put_str("avd.ini.encoding=UTF-8\n", mut out, 0u64);
+    let pos = put_str("avd.name=WebSim\n", mut out, pos);
+    let pos = put_str("image.sysdir.1=", mut out, pos);
+    let pos = put_span(profile, scan.start, scan.len, mut out, pos);
+    let pos = put_byte(mut out, pos, 10u8);
+    let pos = put_str("target=", mut out, pos);
+    let pos = put_span(profile, parts.target_start, parts.target_len, mut out, pos);
+    let pos = put_byte(mut out, pos, 10u8);
+    let pos = put_str("tag.id=", mut out, pos);
+    let pos = put_span(profile, parts.tag_start, parts.tag_len, mut out, pos);
+    let pos = put_byte(mut out, pos, 10u8);
+    let pos = put_str("abi.type=", mut out, pos);
+    let pos = put_span(profile, parts.abi_start, parts.abi_len, mut out, pos);
+    let pos = put_byte(mut out, pos, 10u8);
+    let pos = put_str("hw.cpu.arch=", mut out, pos);
+    let pos = if span_eq_str(profile, parts.abi_start, parts.abi_len, "arm64-v8a") {
+        put_str("arm64", mut out, pos)
+    } else {
+        put_span(profile, parts.abi_start, parts.abi_len, mut out, pos)
+    };
+    let pos = put_byte(mut out, pos, 10u8);
+    let pos = put_str("hw.audioInput=no\n", mut out, pos);
+    let pos = put_str("hw.audioOutput=no\n", mut out, pos);
+    let pos = put_str("hw.camera.front=none\n", mut out, pos);
+    let pos = put_str("hw.camera.back=none\n", mut out, pos);
+    let pos = put_str("hw.sdCard=no\n", mut out, pos);
+    let pos = put_str("hw.keyboard=yes\n", mut out, pos);
+    let pos = put_str("showDeviceFrame=no\n", mut out, pos);
+    let pos = put_str("fastboot.forceColdBoot=yes\n", mut out, pos);
+    let pos = put_allowed_value(profile, "hw.cpu.ncore", mut out, pos);
+    let pos = put_allowed_value(profile, "hw.ramSize", mut out, pos);
+    let pos = put_allowed_value(profile, "hw.lcd.density", mut out, pos);
+    let pos = put_allowed_value(profile, "hw.lcd.width", mut out, pos);
+    let pos = put_allowed_value(profile, "hw.lcd.height", mut out, pos);
+    let pos = put_allowed_value(profile, "hw.lcd.depth", mut out, pos);
+    let pos = put_allowed_value(profile, "vm.heapSize", mut out, pos);
+    pos.to_u32()
+}
+
+@export("avd_session_name")
+pub fn avd_session_name(target: [u8], mut out: [u8]) -> u32 {
+    if target.len() <= 8u64 { return write_str("", mut out) }
+    let pos = put_str("WebSim · Android ", mut out, 0u64);
+    let pos2 = put_span(target, 8u64, target.len() - 8u64, mut out, pos);
+    pos2.to_u32()
+}
+
+// ---- Emulator serial validation ------------------------------------------
+
+@export("display_serial_valid")
+pub fn display_serial_valid(serial: [u8]) -> bool {
+    let n = serial.len();
+    if n < 10u64 || n > 14u64 { return false }
+    if !span_eq_str(serial, 0u64, 9u64, "emulator-") { return false }
+    let first = serial[9];
+    if first < 49u8 || first > 57u8 { return false }
+    let port = 0u64;
+    for i in 9..n {
+        let c = serial[i];
+        if !ascii_digit(c) { return false }
+        port = port * 10u64 + (c - 48u8).to_u64();
+    }
+    port <= 65535u64
+}
+
+@export("logs_serial_port")
+pub fn logs_serial_port(serial: [u8]) -> u64 {
+    if serial.len() != 13u64 { return 0u64 }
+    if !span_eq_str(serial, 0u64, 9u64, "emulator-") { return 0u64 }
+    let port = 0u64;
+    for i in 9..13 {
+        let c = serial[i];
+        if !ascii_digit(c) { return 0u64 }
+        port = port * 10u64 + (c - 48u8).to_u64();
+    }
+    if port < 5554u64 || port >= 5586u64 || (port % 2u64) != 0u64 { return 0u64 }
+    port
+}
+
+// ---- Display metrics, rotation, scale and key mapping --------------------
+
+@export("frame_size_valid")
+pub fn frame_size_valid(width: u64, height: u64) -> bool {
+    if width == 0u64 || height == 0u64 { return false }
+    if width > MAX_FRAME_DIMENSION || height > MAX_FRAME_DIMENSION { return false }
+    width * height <= MAX_FRAME_PIXELS
+}
+
+@export("rotation_swap")
+pub fn rotation_swap(rotation: u64) -> bool {
+    let r = rotation % 4u64;
+    r == 1u64 || r == 3u64
+}
+
+@export("rotated_width")
+pub fn rotated_width(width: u64, height: u64, rotation: u64) -> u64 {
+    if rotation_swap(rotation) { height } else { width }
+}
+
+@export("rotated_height")
+pub fn rotated_height(width: u64, height: u64, rotation: u64) -> u64 {
+    if rotation_swap(rotation) { width } else { height }
+}
+
+@export("coordinate_valid")
+pub fn coordinate_valid(value: f64) -> bool {
+    value >= 0.0 && value <= 1.0
+}
+
+@export("scale_coordinate")
+pub fn scale_coordinate(value: f64, extent: u64) -> u64 {
+    if extent == 0u64 || !coordinate_valid(value) { return 0u64 }
+    let scaled = value * (extent - 1u64).to_f64();
+    (scaled + 0.5).floor().to_u64()
+}
+
+@export("key_code")
+pub fn key_code(key: [u8]) -> u64 {
+    let n = key.len();
+    if n == 0u64 { return 0u64 }
+    if eq_str(key, "Back") { return 4u64 }
+    if eq_str(key, "ArrowUp") { return 19u64 }
+    if eq_str(key, "ArrowDown") { return 20u64 }
+    if eq_str(key, "ArrowLeft") { return 21u64 }
+    if eq_str(key, "ArrowRight") { return 22u64 }
+    if eq_str(key, "Tab") { return 61u64 }
+    if eq_str(key, "Enter") { return 66u64 }
+    if eq_str(key, "Backspace") { return 67u64 }
+    if eq_str(key, "Delete") { return 112u64 }
+    if n != 1u64 { return 0u64 }
+    let c = key[0];
+    if c >= 97u8 && c <= 122u8 { return 29u64 + (c - 97u8).to_u64() }
+    if c >= 48u8 && c <= 57u8 { return 7u64 + (c - 48u8).to_u64() }
+    if c == 32u8 { return 62u64 }
+    if c == 42u8 { return 17u64 }
+    if c == 35u8 { return 18u64 }
+    if c == 44u8 { return 55u64 }
+    if c == 46u8 { return 56u64 }
+    if c == 45u8 { return 69u64 }
+    if c == 61u8 { return 70u64 }
+    if c == 91u8 { return 71u64 }
+    if c == 93u8 { return 72u64 }
+    if c == 59u8 { return 74u64 }
+    if c == 39u8 { return 75u64 }
+    if c == 47u8 { return 76u64 }
+    if c == 64u8 { return 77u64 }
+    if c == 43u8 { return 81u64 }
+    0u64
+}
+
+// ---- Structured device log formatting ------------------------------------
+
+fn put_decimal(mut out: [u8], start: u64, value: u64) -> u64 {
+    if value == 0u64 { return put_byte(mut out, start, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[count] = (48u64 + (v % 10u64)).to_u8();
+        count = count + 1u64;
+        v = v / 10u64;
+    }
+    let pos = start;
+    while count > 0u64 {
+        count = count - 1u64;
+        pos = put_byte(mut out, pos, digits[count]);
+    }
+    pos
+}
+
+fn put_fixed(mut out: [u8], start: u64, value: u64, width: u64) -> u64 {
+    let divisor = if width == 3u64 { 100u64 } else { 10u64 };
+    let pos = start;
+    let v = value;
+    while divisor > 0u64 {
+        let digit = v / divisor;
+        pos = put_byte(mut out, pos, (48u64 + digit).to_u8());
+        v = v % divisor;
+        if divisor == 1u64 {
+            divisor = 0u64;
+        } else {
+            divisor = divisor / 10u64;
+        }
+    }
+    pos
+}
+
+fn put_time(mut out: [u8], start: u64, seconds: u64, nanos: u64) -> u64 {
+    let total_ms = seconds * 1000u64 + nanos / 1000000u64;
+    let day_ms = total_ms % DAY_MILLIS;
+    let hours = day_ms / 3600000u64;
+    let rem1 = day_ms % 3600000u64;
+    let minutes = rem1 / 60000u64;
+    let rem2 = rem1 % 60000u64;
+    let secs = rem2 / 1000u64;
+    let millis = rem2 % 1000u64;
+    let pos = put_fixed(mut out, start, hours, 2u64);
+    let pos = put_byte(mut out, pos, 58u8);
+    let pos = put_fixed(mut out, pos, minutes, 2u64);
+    let pos = put_byte(mut out, pos, 58u8);
+    let pos = put_fixed(mut out, pos, secs, 2u64);
+    let pos = put_byte(mut out, pos, 46u8);
+    let pos = put_fixed(mut out, pos, millis, 3u64);
+    put_byte(mut out, pos, 90u8)
+}
+
+fn level_char(level: u64) -> u8 {
+    if level == 2u64 { return 86u8 }
+    if level == 3u64 { return 68u8 }
+    if level == 4u64 { return 73u8 }
+    if level == 5u64 { return 87u8 }
+    if level == 6u64 { return 69u8 }
+    if level == 7u64 { return 70u8 }
+    63u8
+}
+
+fn put_cleaned(data: [u8], start: u64, end: u64, mut out: [u8], base: u64) -> u64 {
+    let pos = base;
+    let i = start;
+    while i < end {
+        let b = data[i];
+        if b < 32u8 || b == 127u8 {
+            pos = put_byte(mut out, pos, 32u8);
+            i = i + 1u64;
+        } else if b == 194u8 && i + 1u64 < end &&
+                  data[i + 1u64] >= 128u8 && data[i + 1u64] <= 159u8 {
+            pos = put_byte(mut out, pos, 32u8);
+            i = i + 2u64;
+        } else if b == 226u8 && i + 2u64 < end {
+            let b1 = data[i + 1u64];
+            let b2 = data[i + 2u64];
+            let special = (b1 == 128u8 && b2 >= 168u8 && b2 <= 174u8) ||
+                (b1 == 129u8 && b2 >= 166u8 && b2 <= 169u8);
+            if special {
+                pos = put_byte(mut out, pos, 32u8);
+                i = i + 3u64;
+            } else {
+                pos = put_byte(mut out, pos, b);
+                i = i + 1u64;
+            }
+        } else {
+            pos = put_byte(mut out, pos, b);
+            i = i + 1u64;
+        }
+    }
+    pos
+}
+
+fn read_u16_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+fn read_u32_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+@export("log_level")
+pub fn log_level(level: u64, mut out: [u8]) -> u32 {
+    if out.len() == 0u64 { return 0u32 }
+    out[0] = level_char(level);
+    1u32
+}
+
+@export("log_time")
+pub fn log_time(seconds: u64, nanos: u64, mut out: [u8]) -> u32 {
+    if nanos >= LOG_NANOS_MAX { return 0u32 }
+    put_time(mut out, 0u64, seconds, nanos).to_u32()
+}
+
+@export("log_clean")
+pub fn log_clean(text: [u8], mut out: [u8]) -> u32 {
+    put_cleaned(text, 0u64, text.len(), mut out, 0u64).to_u32()
+}
+
+@export("log_max_lines")
+pub fn log_max_lines() -> u64 {
+    MAX_LOG_LINES
+}
+
+@export("log_max_bytes")
+pub fn log_max_bytes() -> u64 {
+    MAX_LOG_BYTES
+}
+
+fn log_malformed(mut out: [u8]) -> u32 {
+    if out.len() != 0u64 { out[0] = 77u8 };
+    1u32
+}
+
+fn log_invalid(mut out: [u8]) -> u32 {
+    if out.len() != 0u64 { out[0] = 85u8 };
+    1u32
+}
+
+@export("format_logs")
+pub fn format_logs(payload: [u8], uid: u64, truncated: bool, mut out: [u8]) -> u32 {
+    if out.len() < 2u64 { return 0u32 }
+    let offsets = [0u64; 120];
+    let n = payload.len();
+    let count = 0u64;
+    let at = 0u64;
+    while at < n {
+        if at + LOG_RECORD_HEADER > n { return log_malformed(mut out) }
+        if read_u16_le(payload, at + 2u64) != LOG_RECORD_HEADER {
+            return log_malformed(mut out)
+        }
+        let length = read_u16_le(payload, at);
+        let end = at + LOG_RECORD_HEADER + length;
+        if length < LOG_RECORD_MIN || length > LOG_RECORD_MAX || end > n {
+            return log_malformed(mut out)
+        }
+        let buffer = read_u32_le(payload, at + 20u64);
+        let owner = read_u32_le(payload, at + 24u64);
+        if owner != uid || (buffer != 0u64 && buffer != 4u64) {
+            return log_invalid(mut out)
+        }
+        offsets[count % MAX_LOG_LINES] = at;
+        count = count + 1u64;
+        at = end;
+    }
+
+    out[0] = 79u8;
+    out[1] = if truncated { 49u8 } else { 48u8 };
+    let written = 2u64;
+    let lines = 0u64;
+    let size = 0u64;
+    let limit = if count > MAX_LOG_LINES { count - MAX_LOG_LINES } else { 0u64 };
+    let index = count;
+    let stop = false;
+    while index > limit && !stop {
+        index = index - 1u64;
+        let rec = offsets[index % MAX_LOG_LINES];
+        let length = read_u16_le(payload, rec);
+        let end = rec + LOG_RECORD_HEADER + length;
+        let tag_end = end;
+        let scan_tag = rec + 29u64;
+        while scan_tag < end {
+            if payload[scan_tag] == 0u8 {
+                tag_end = scan_tag;
+                scan_tag = end;
+            } else {
+                scan_tag = scan_tag + 1u64;
+            }
+        }
+        if tag_end >= end { return log_malformed(mut out) }
+        let nanos = read_u32_le(payload, rec + 16u64);
+        if nanos >= LOG_NANOS_MAX { return log_malformed(mut out) }
+        let pid = read_u32_le(payload, rec + 4u64);
+        let tid = read_u32_le(payload, rec + 8u64);
+        let seconds = read_u32_le(payload, rec + 12u64);
+        let level = payload[rec + 28u64];
+        let msg_start = tag_end + 1u64;
+        let msg_end = end;
+        if msg_end > msg_start && payload[msg_end - 1u64] == 0u8 {
+            msg_end = msg_end - 1u64;
+        }
+        let part_end = msg_end;
+        let parts_done = false;
+        while !parts_done && !stop {
+            let cursor = part_end;
+            let sep_start = msg_start;
+            let sep_end = part_end;
+            let found = false;
+            while cursor > msg_start {
+                cursor = cursor - 1u64;
+                let c = payload[cursor];
+                if c == 10u8 {
+                    if cursor > msg_start && payload[cursor - 1u64] == 13u8 {
+                        sep_start = cursor - 1u64;
+                        sep_end = cursor + 1u64;
+                    } else {
+                        sep_start = cursor;
+                        sep_end = cursor + 1u64;
+                    }
+                    found = true;
+                    cursor = msg_start;
+                } else if c == 13u8 {
+                    sep_start = cursor;
+                    sep_end = cursor + 1u64;
+                    found = true;
+                    cursor = msg_start;
+                }
+            }
+            let part_start = if found { sep_end } else { msg_start };
+            let line = [0u8; 4200];
+            let lp = 0u64;
+            lp = put_time(mut line, lp, seconds, nanos);
+            lp = put_byte(mut line, lp, 32u8);
+            lp = put_decimal(mut line, lp, pid);
+            lp = put_byte(mut line, lp, 58u8);
+            lp = put_decimal(mut line, lp, tid);
+            lp = put_byte(mut line, lp, 32u8);
+            lp = put_byte(mut line, lp, level_char(level.to_u64()));
+            lp = put_byte(mut line, lp, 47u8);
+            lp = put_cleaned(payload, rec + 29u64, tag_end, mut line, lp);
+            lp = put_byte(mut line, lp, 58u8);
+            lp = put_byte(mut line, lp, 32u8);
+            lp = put_cleaned(payload, part_start, part_end, mut line, lp);
+            let next_size = size + lp + 1u64;
+            if lines == MAX_LOG_LINES || next_size > MAX_LOG_BYTES {
+                stop = true;
+            } else {
+                if lines > 0u64 { written = put_byte(mut out, written, 10u8); };
+                let k = lp;
+                while k > 0u64 {
+                    k = k - 1u64;
+                    written = put_byte(mut out, written, line[k]);
+                }
+                lines = lines + 1u64;
+                size = next_size;
+            }
+            if found {
+                part_end = sep_start;
+            } else {
+                parts_done = true;
+            }
+        }
+    }
+    if stop || count > MAX_LOG_LINES { out[1] = 49u8; }
+    let left = 2u64;
+    let right = written;
+    while left < right {
+        right = right - 1u64;
+        if left < right {
+            let tmp = out[left];
+            out[left] = out[right];
+            out[right] = tmp;
+            left = left + 1u64;
+        } else {
+            left = right;
+        }
+    }
+    written.to_u32()
+}

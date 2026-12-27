@@ -9,8 +9,10 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import makeStudioDeviceEmulator from '../../runtime/wasm/studio-device-emulator.mjs'
 import { deviceWork, readDevices, runAdb, sdk } from './android/adb.mjs'
 
+const core = makeStudioDeviceEmulator({})
 const defaultProfile = fileURLToPath(new URL('../../.work/android-avd/WebSim.avd/config.ini', import.meta.url))
 const reserved = new Set()
 const exec = promisify(execFile)
@@ -31,33 +33,20 @@ async function readProfile(file, root) {
 
   // Never copy a disk path, SD card, kernel override, snapshot or arbitrary
   // launch setting from the original AVD. Retain its display and CPU profile.
-  const values = new Map()
-  for (const line of text.split(/\r?\n/)) {
-    const index = line.indexOf('=')
-    if (index < 1) continue
-    const key = line.slice(0, index).trim()
-    if (key === 'image.sysdir.1' && values.has(key)) throw new Error('Ambiguous Android system image path.')
-    values.set(key, line.slice(index + 1).trim())
-  }
-  const image = values.get('image.sysdir.1') ?? ''
-  const match = /^system-images\/(android-\d+(?:\.\d+)?)\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)\/?$/.exec(image)
-  if (!match) throw new Error('Expected image.sysdir.1=system-images/android-<API>/<tag>/<ABI>/ in the WebSim AVD.')
-  const [, target, tag, abi] = match
+  const status = core.avd_profile_status(text)
+  if (status === 2) throw new Error('Ambiguous Android system image path.')
+  if (status !== 0) throw new Error('Expected image.sysdir.1=system-images/android-<API>/<tag>/<ABI>/ in the WebSim AVD.')
+  const image = core.avd_profile_image(text)
+  const target = core.avd_profile_target(text)
+  const tag = core.avd_profile_tag(text)
+  const abi = core.avd_profile_abi(text)
+  const config = core.avd_profile_config(text)
   const canonical = await realpath(root).catch(() => { throw new Error('Install the Android SDK and set ANDROID_HOME.') })
   const path = join(canonical, image, 'system.img')
-  if (await realpath(path).catch(() => '') !== path || !(await stat(path)).isFile())
+  const systemImage = await realpath(path).catch(() => '')
+  if (systemImage !== path || !(await stat(path)).isFile())
     throw new Error('Install the Android SDK system image ' + [target, tag, abi].join(' / ') + ' in the configured SDK.')
-  const config = [
-    'avd.ini.encoding=UTF-8', 'avd.name=WebSim', 'image.sysdir.1=' + image, 'target=' + target,
-    'tag.id=' + tag, 'abi.type=' + abi, 'hw.cpu.arch=' + (abi === 'arm64-v8a' ? 'arm64' : abi),
-    'hw.audioInput=no', 'hw.audioOutput=no', 'hw.camera.front=none', 'hw.camera.back=none',
-    'hw.sdCard=no', 'hw.keyboard=yes', 'showDeviceFrame=no', 'fastboot.forceColdBoot=yes',
-  ]
-  for (const key of ['hw.cpu.ncore', 'hw.ramSize', 'hw.lcd.density', 'hw.lcd.width', 'hw.lcd.height', 'hw.lcd.depth', 'vm.heapSize']) {
-    const value = values.get(key)
-    if (/^\d{1,5}[MG]?$/.test(value)) config.push(key + '=' + value)
-  }
-  return { target, config: config.join('\n') + '\n' }
+  return { target, config }
 }
 
 function listen(port) {
@@ -199,7 +188,7 @@ export async function startEmulator({ signal, onExit } = {}, {
     await verify(boot)
     boot.throwIfAborted()
     ready = true
-    return { id, name: 'WebSim · Android ' + target.slice(8), close, check: () => verify(stopped.signal) }
+    return { id, name: core.avd_session_name(target), close, check: () => verify(stopped.signal) }
   } catch (error) {
     const reason = stopped.signal.reason ?? error
     await close()

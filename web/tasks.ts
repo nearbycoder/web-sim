@@ -1,4 +1,5 @@
 import makeTasks from '../runtime/wasm/tasks.mjs'
+import makeFilePickerCore from '../runtime/wasm/web-file-picker-core.mjs'
 import { oilRefs } from '../runtime/oil-refs.mjs'
 import { assertCompatible } from '../runtime/platforms.mjs'
 import { library } from '../runtime/library.mjs'
@@ -11,6 +12,7 @@ import type { BiometricRequest, Services } from './services'
 import type { App, Device, Display, Launch, Session } from './types'
 
 const {refs,pin,access,methods,value,call}=oilRefs()
+const core=makeFilePickerCore({})
 type Mount = (launch:Launch)=>Session
 type Rules = ReturnType<typeof makeTasks>
 export type Runtime = 'android'|'compose'|'unity'|'ios'|'swift'|'apk'
@@ -93,16 +95,26 @@ export class TaskList {
   }
   get recent():App[] { return value(this.rules.recent) }
   get(id:string) { return this.tasks.get(this.services.handle(id)) }
-  event(id:string,name:string,data='') { call(this.rules.event,id,name,data) }
+  event(id:string,name:string,data='') {
+    const slot=this.tasks.get(this.services.handle(id))
+    if (!slot||!core.task_event_action(slot.state)) return
+    call(this.rules.event,id,name,data)
+  }
   broadcast() { call(this.rules.broadcast) }
   close(app:App) { call(this.rules.close,app) }
   shutdown() { clearTimeout(this.tick); call(this.rules.shutdown) }
-  focus(foreground:boolean,muted:boolean) { call(()=>this.rules.focus(foreground,muted)) }
+  focus(foreground:boolean,muted:boolean) {
+    const quiet=core.task_quiet(foreground,muted) as boolean
+    call(()=>this.rules.focus(foreground,quiet))
+  }
   open(app:App,device:Device,display:Display,engine:Runtime,muted:boolean,force=false) {
     assertCompatible(app,device)
-    const ticket=call(this.rules.select,app,device,display,engine,muted,force)
+    const token=this.services.handle(app.id)
+    const existing=this.tasks.get(token)
+    const replace=existing?core.task_should_replace(true,existing.state,existing.engine===engine,force) as boolean:force
+    const ticket=call(this.rules.select,app,device,display,engine,muted,replace)
     if (!ticket) return
-    const oil=this.services.oil,token=this.services.handle(app.id),mount=el('div',undefined,'app-slot')
+    const oil=this.services.oil,mount=el('div',undefined,'app-slot')
     this.root.append(mount)
     const slot:Task={app,mount,engine,meter:new FrameMeter(),pending:[],
       get foreground() { return oil.foreground(token) },get state() { return oil.task_state(token) },

@@ -1,0 +1,1270 @@
+// Pure zero-unsafe, zero-host-import editor helpers for Web Sim Studio.
+// Moves Studio code editor language classification, line/column to UTF-16
+// offset math, tab/indent and dirty-buffer comparisons, and compiler
+// diagnostic parsing/severity/order/deduplication out of studio/ui/editor.ts
+// and studio/ui/diagnostics.mjs.
+namespace studio_ui_editor;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { sz_add_byte(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn sz_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn sz_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if sz_lower(a[i]) != sz_lower(b[i]) { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_starts(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    for i in 0..b.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_ends(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false }
+    let off = a.len() - b.len();
+    for i in 0..b.len() { if a[off + i] != b[i] { return false } }
+    true
+}
+
+@inline(never)
+priv fn sz_find_from(a: [u8], b: [u8], from: u64) -> Option<u64> {
+    let n = b.len();
+    if n == 0u64 { return if from <= a.len() { .Some(from) } else { .None } }
+    if from > a.len() || n > a.len() - from { return .None }
+    let last = a.len() - n;
+    let i = from;
+    while i <= last {
+        let j = 0u64;
+        while j < n {
+            if a[i + j] != b[j] { break }
+            j = j + 1u64;
+        };
+        if j == n { return .Some(i) }
+        i = i + 1u64;
+    };
+    .None
+}
+
+@inline(never)
+priv fn sz_find(a: [u8], b: [u8]) -> Option<u64> {
+    sz_find_from(a, b, 0u64)
+}
+
+@inline(never)
+priv fn sz_has(a: [u8], b: [u8]) -> bool {
+    sz_find_from(a, b, 0u64) is .Some(_)
+}
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const MAX_SAFE_INT: u64 = 9007199254740991u64;
+const TAB_SIZE: u64 = 4u64;
+
+// ---------------------------------------------------------------------------
+// Byte, text and builder helpers
+
+@inline(never)
+priv fn as_str(data: [u8]) -> str {
+    std.bytes.to_str(data) ?? ""
+}
+
+@inline(never)
+priv fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn write_builder(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    write_bytes(b.view_of(), mut out)
+}
+
+@inline(never)
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline(never)
+priv fn is_word(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || is_digit(c) || c == 95u8
+}
+
+@inline(never)
+priv fn is_js_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+@inline(never)
+priv fn eq_bytes(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..target.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if lower_byte(s.byte(i)) != lower_byte(prefix.byte(i)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn contains_ci_at(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || needle.len() > s.len() - at { return false }
+    for i in 0..needle.len() {
+        if lower_byte(s.byte(at + i)) != lower_byte(needle.byte(i)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn find_last_byte(s: str, value: u8) -> Option<u64> {
+    let i = s.len();
+    while i > 0u64 {
+        i = i - 1u64;
+        if s.byte(i) == value { return .Some(i) }
+    };
+    .None
+}
+
+@inline(never)
+priv fn find_exact_at(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || needle.len() > s.len() - at { return false }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn find_exact(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = needle.len();
+    if n == 0u64 { return .Some(from) }
+    if from > s.len() || n > s.len() - from { return .None }
+    let last = s.len() - n;
+    let at = from;
+    while at <= last {
+        if find_exact_at(s, at, needle) { return .Some(at) }
+        at = at + 1u64;
+    };
+    .None
+}
+
+@inline(never)
+priv fn replace_all_literal(s: str, needle: str, replacement: str) -> str {
+    if needle.len() == 0u64 { return s.clone() }
+    let out = "";
+    let pos = 0u64;
+    while pos < s.len() {
+        let found = find_exact(s, needle, pos);
+        if found is .Some(at) {
+            if at > pos { out.push(s[pos..at].clone()) };
+            out.push(replacement);
+            pos = at + needle.len();
+        } else {
+            out.push(s[pos..s.len()].clone());
+            pos = s.len();
+        };
+    };
+    out
+}
+
+@inline(never)
+priv fn trim_ws_start(s: str, start: u64, end: u64) -> u64 {
+    let i = start;
+    while i < end && is_js_ws(s.byte(i)) { i = i + 1u64 };
+    i
+}
+
+@inline(never)
+priv fn trim_ws_end(s: str, start: u64, end: u64) -> u64 {
+    let i = end;
+    while i > start && is_js_ws(s.byte(i - 1u64)) { i = i - 1u64 };
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Language classification
+
+@inline(never)
+priv fn mode_name(id: u64) -> str {
+    if id == 1u64 { return "swift" }
+    if id == 2u64 { return "kotlin" }
+    if id == 3u64 { return "objc" }
+    if id == 4u64 { return "java" }
+    if id == 5u64 { return "xml" }
+    "text"
+}
+
+@inline(never)
+priv fn classify_extension(ext: str) -> u64 {
+    if eq_str_ci(ext, "swift") { return 1u64 }
+    if eq_str_ci(ext, "kt") || eq_str_ci(ext, "kts") { return 2u64 }
+    if eq_str_ci(ext, "m") || eq_str_ci(ext, "mm") || eq_str_ci(ext, "h") { return 3u64 }
+    if eq_str_ci(ext, "java") { return 4u64 }
+    if eq_str_ci(ext, "xml") || eq_str_ci(ext, "plist") { return 5u64 }
+    0u64
+}
+
+@inline(never)
+priv fn eq_str_ci(s: str, target: str) -> bool {
+    if s.len() != target.len() { return false }
+    for i in 0..s.len() {
+        if lower_byte(s.byte(i)) != lower_byte(target.byte(i)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn mode_id_inner(path: str) -> u64 {
+    let dot = find_last_byte(path, 46u8);
+    let ext = if dot is .Some(at) {
+        path[at + 1u64..path.len()].clone()
+    } else {
+        path.clone()
+    };
+    classify_extension(ext)
+}
+
+@export("mode_for")
+pub fn mode_for(path: [u8], mut out: [u8]) -> u32 {
+    let id = mode_id_inner(as_str(path));
+    write_str(mode_name(id), mut out)
+}
+
+@export("mode_id")
+pub fn mode_id(path: [u8]) -> u64 {
+    mode_id_inner(as_str(path))
+}
+
+// ---------------------------------------------------------------------------
+// Line, column and tab helpers
+
+@inline(never)
+priv fn utf16_width(c: u8) -> u64 {
+    if c < 128u8 { 1u64 }
+    else if c < 224u8 { 1u64 }
+    else if c < 240u8 { 1u64 }
+    else { 2u64 }
+}
+
+@inline(never)
+priv fn utf16_units_range(data: [u8], start: u64, end: u64) -> u64 {
+    let units = 0u64;
+    let i = start;
+    let stop = if end > data.len() { data.len() } else { end };
+    while i < stop {
+        let c = data[i];
+        units = units + utf16_width(c);
+        let step = if c < 128u8 { 1u64 }
+            else if c < 224u8 { 2u64 }
+            else if c < 240u8 { 3u64 }
+            else { 4u64 };
+        if i + step > stop { i = stop } else { i = i + step };
+    };
+    units
+}
+
+@inline(never)
+priv fn code_point_at(data: [u8], at: u64, end: u64) -> u64 {
+    if at >= end { return 0u64 }
+    let b = data[at];
+    if b < 128u8 { return b.to_u64() }
+    if b >= 240u8 && at + 3u64 < end {
+        return ((b & 7u8).to_u64() << 18u64) |
+            (((data[at + 1u64] & 63u8).to_u64()) << 12u64) |
+            (((data[at + 2u64] & 63u8).to_u64()) << 6u64) |
+            (data[at + 3u64] & 63u8).to_u64()
+    }
+    if b >= 224u8 && at + 2u64 < end {
+        return ((b & 15u8).to_u64() << 12u64) |
+            (((data[at + 1u64] & 63u8).to_u64()) << 6u64) |
+            (data[at + 2u64] & 63u8).to_u64()
+    }
+    if b >= 192u8 && at + 1u64 < end {
+        return ((b & 31u8).to_u64() << 6u64) |
+            (data[at + 1u64] & 63u8).to_u64()
+    }
+    b.to_u64()
+}
+
+@inline(never)
+priv fn code_point_width(cp: u64) -> u64 {
+    if cp < 128u64 { 1u64 }
+    else if cp < 2048u64 { 2u64 }
+    else if cp < 65536u64 { 3u64 }
+    else { 4u64 }
+}
+
+@inline(never)
+priv fn is_js_space_cp(cp: u64) -> bool {
+    cp == 9u64 || cp == 10u64 || cp == 11u64 || cp == 12u64 || cp == 13u64 ||
+        cp == 32u64 || cp == 160u64 || cp == 5760u64 || cp == 8192u64 ||
+        cp == 8193u64 || cp == 8194u64 || cp == 8195u64 || cp == 8196u64 ||
+        cp == 8197u64 || cp == 8198u64 || cp == 8199u64 || cp == 8200u64 ||
+        cp == 8201u64 || cp == 8202u64 || cp == 8232u64 || cp == 8233u64 ||
+        cp == 8239u64 || cp == 8287u64 || cp == 12288u64 || cp == 65279u64
+}
+
+@export("tab_size")
+pub fn tab_size() -> u64 { TAB_SIZE }
+
+@export("indent_unit")
+pub fn indent_unit(mut out: [u8]) -> u32 {
+    write_str("    ", mut out)
+}
+
+@export("line_separator")
+pub fn line_separator(text: [u8], mut out: [u8]) -> u32 {
+    let has_crlf = false;
+    let has_lone_lf = false;
+    let has_lone_cr = false;
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == 13u8 {
+            if i + 1u64 < text.len() && text[i + 1u64] == 10u8 {
+                has_crlf = true;
+                i = i + 2u64;
+            } else {
+                has_lone_cr = true;
+                i = i + 1u64;
+            };
+        } else if c == 10u8 {
+            has_lone_lf = true;
+            i = i + 1u64;
+        } else {
+            i = i + 1u64;
+        };
+    };
+    if has_crlf && !has_lone_lf && !has_lone_cr {
+        return write_str("\r\n", mut out)
+    };
+    0u32
+}
+
+@export("line_count")
+pub fn line_count(text: [u8]) -> u64 {
+    let lines = 1u64;
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == 13u8 {
+            if i + 1u64 < text.len() && text[i + 1u64] == 10u8 {
+                i = i + 2u64;
+            } else {
+                i = i + 1u64;
+            };
+            lines = lines + 1u64;
+        } else if c == 10u8 {
+            lines = lines + 1u64;
+            i = i + 1u64;
+        } else {
+            i = i + 1u64;
+        };
+    };
+    lines
+}
+
+@export("clamp_line")
+pub fn clamp_line(line: i64, lines: u64) -> u64 {
+    let max_lines = if lines < 1u64 { 1u64 } else { lines };
+    if line <= 1i64 { return 1u64 }
+    let wanted = line.to_u64();
+    if wanted > max_lines { max_lines } else { wanted }
+}
+
+@export("position_in_line")
+pub fn position_in_line(text: [u8], column: i64) -> u64 {
+    if column <= 1i64 { return 0u64 }
+    let wanted = (column - 1i64).to_u64();
+    let length = utf16_units_range(text, 0u64, text.len());
+    if wanted > length { length } else { wanted }
+}
+
+@export("position_offset")
+pub fn position_offset(text: [u8], line: i64, column: i64) -> u64 {
+    let total = line_count(text);
+    let target = clamp_line(line, total);
+    let offset = 0u64;
+    let line_start = 0u64;
+    let line_end = text.len();
+    let current = 1u64;
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == 13u8 || c == 10u8 {
+            let sep = if c == 13u8 && i + 1u64 < text.len() && text[i + 1u64] == 10u8 {
+                2u64
+            } else {
+                1u64
+            };
+            if current == target {
+                line_end = i;
+                break;
+            };
+            offset = offset + utf16_units_range(text, line_start, i) + sep;
+            current = current + 1u64;
+            line_start = i + sep;
+            i = i + sep;
+        } else {
+            i = i + 1u64;
+        };
+    };
+    let start = line_start;
+    let end = if target == total && line_end == text.len() { text.len() } else { line_end };
+    offset + position_in_line(text[start..end], column)
+}
+
+@export("first_nonspace")
+pub fn first_nonspace(text: [u8]) -> u64 {
+    let units = 0u64;
+    let i = 0u64;
+    while i < text.len() {
+        let cp = code_point_at(text, i, text.len());
+        if !is_js_space_cp(cp) { return units }
+        let width = code_point_width(cp);
+        units = units + if cp > 65535u64 { 2u64 } else { 1u64 };
+        if i + width > text.len() { return 0u64 }
+        i = i + width;
+    };
+    0u64
+}
+
+@export("indent_columns")
+pub fn indent_columns(text: [u8], tab: u64) -> u64 {
+    let size = if tab == 0u64 { 1u64 } else { tab };
+    let column = 0u64;
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == 32u8 {
+            column = column + 1u64;
+            i = i + 1u64;
+        } else if c == 9u8 {
+            column = ((column / size) + 1u64) * size;
+            i = i + 1u64;
+        } else {
+            break
+        };
+    };
+    column
+}
+
+@export("dirty_state")
+pub fn dirty_state(saved: [u8], current: [u8]) -> bool {
+    if saved.len() != current.len() { return true }
+    for i in 0..saved.len() {
+        if saved[i] != current[i] { return true }
+    };
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic normalization and severity
+
+@inline(never)
+priv fn hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+    else { 16u64 }
+}
+
+@inline(never)
+priv fn percent_decode_str(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        if c == 37u8 {
+            if i + 2u64 >= s.len() { return .None }
+            let hi = hex_value(s.byte(i + 1u64));
+            let lo = hex_value(s.byte(i + 2u64));
+            if hi >= 16u64 || lo >= 16u64 { return .None }
+            sz_add_byte(mut out, ((hi << 4u64) | lo).to_u8());
+            i = i + 3u64;
+        } else {
+            sz_add_byte(mut out, c);
+            i = i + 1u64;
+        };
+    };
+    if out.len() == 0u64 { return .Some("") }
+    let decoded = std.bytes.to_str(out.view_of()) ?? "";
+    if decoded.len() == 0u64 { return .None }
+    .Some(decoded)
+}
+
+@inline(never)
+priv fn normalize_diag_str(name: str) -> str {
+    let s = name.clone();
+    if starts_with_ci(s, "file:") && s.len() > 5u64 && s.byte(5u64) == 47u8 {
+        let cut = 5u64;
+        if s.len() > 6u64 && s.byte(6u64) == 47u8 {
+            cut = 7u64;
+            if contains_ci_at(s, cut, "localhost") {
+                cut = cut + 9u64;
+            };
+        };
+        let rest = s[cut..s.len()].clone();
+        let decoded = percent_decode_str(rest);
+        if decoded is .Some(value) {
+            s = value
+        } else {
+            s = rest
+        };
+    };
+    let replaced = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 92u8 { sz_add_byte(mut replaced, 47u8) } else { sz_add_byte(mut replaced, c) }
+    };
+    let normalized = replaced.to_str() ?? "";
+    let start = 0u64;
+    while start + 1u64 < normalized.len() &&
+        normalized.byte(start) == 46u8 && normalized.byte(start + 1u64) == 47u8 {
+        start = start + 2u64;
+    };
+    if start > 0u64 { return normalized[start..normalized.len()].clone() }
+    normalized
+}
+
+@export("normalize_diagnostic_path")
+pub fn normalize_diagnostic_path(name: [u8], mut out: [u8]) -> u32 {
+    write_str(normalize_diag_str(as_str(name)), mut out)
+}
+
+@inline(never)
+priv fn line_severity(line: str) -> u64 {
+    let tokens = Vec.new<str>();
+    tokens.push("fatal error:");
+    tokens.push("warning:");
+    tokens.push("error:");
+    tokens.push("note:");
+    let i = 0u64;
+    while i < line.len() {
+        for ti in 0..tokens.len() {
+            let token = tokens[ti];
+            if contains_ci_at(line, i, token) {
+                let boundary = i == 0u64 || !is_word(line.byte(i - 1u64));
+                if boundary {
+                    let kind = if sz_eq(token, b"warning:") { 1u64 }
+                        else if sz_eq(token, b"note:") { 3u64 }
+                        else { 2u64 };
+                    return kind
+                };
+            };
+        };
+        i = i + 1u64;
+    };
+    0u64
+}
+
+@export("diagnostic_severity")
+pub fn diagnostic_severity(line: [u8]) -> u64 {
+    line_severity(as_str(line))
+}
+
+// ---------------------------------------------------------------------------
+// Compiler diagnostics parser
+
+@inline(never)
+priv fn split_diag_lines(text: str) -> Vec<str> {
+    let lines = Vec.new<str>();
+    let start = 0u64;
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        if c == 13u8 || c == 10u8 {
+            lines.push(text[start..i].clone());
+            if c == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                i = i + 2u64;
+            } else {
+                i = i + 1u64;
+            };
+            start = i;
+        } else {
+            i = i + 1u64;
+        };
+    };
+    lines.push(text[start..text.len()].clone());
+    lines
+}
+
+@inline(never)
+priv fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        if c == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 91u8 {
+            let j = i + 2u64;
+            while j < text.len() && text.byte(j) >= 48u8 && text.byte(j) <= 63u8 {
+                j = j + 1u64;
+            };
+            while j < text.len() && text.byte(j) >= 32u8 && text.byte(j) <= 47u8 {
+                j = j + 1u64;
+            };
+            if j < text.len() && text.byte(j) >= 64u8 && text.byte(j) <= 126u8 {
+                i = j + 1u64;
+            } else {
+                sz_add_byte(mut out, c);
+                i = i + 1u64;
+            };
+        } else {
+            sz_add_byte(mut out, c);
+            i = i + 1u64;
+        };
+    };
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+struct DiagLeading {
+    body_start: u64,
+    has_kind: bool,
+    warning: bool,
+}
+
+@inline(never)
+priv fn diag_leading(row: str) -> DiagLeading {
+    let candidates = Vec.new<str>();
+    candidates.push("e:");
+    candidates.push("w:");
+    candidates.push("error:");
+    candidates.push("warning:");
+    for ci in 0..candidates.len() {
+        let key = candidates[ci];
+        if row.len() > key.len() && contains_ci_at(row, 0u64, key) {
+            let next = row.byte(key.len());
+            if is_js_ws(next) {
+                let i = key.len();
+                while i < row.len() && is_js_ws(row.byte(i)) { i = i + 1u64 };
+                let warning = starts_with_ci(key, "w");
+                return DiagLeading { body_start: i, has_kind: true, warning: warning }
+            };
+        };
+    };
+    DiagLeading { body_start: 0u64, has_kind: false, warning: false }
+}
+
+struct DiagLabel {
+    warning: bool,
+    message: str,
+}
+
+@inline(never)
+priv fn diag_level(detail: str) -> Option<DiagLabel> {
+    let p = 0u64;
+    if contains_ci_at(detail, 0u64, "AAPT2:") {
+        p = 6u64;
+    } else if contains_ci_at(detail, 0u64, "AAPT:") {
+        p = 5u64;
+    };
+    if p > 0u64 {
+        while p < detail.len() && is_js_ws(detail.byte(p)) { p = p + 1u64 };
+    };
+    let kinds = Vec.new<str>();
+    kinds.push("fatal error");
+    kinds.push("error");
+    kinds.push("warning");
+    let found_kind = "";
+    for i in 0..kinds.len() {
+        let kind = kinds[i];
+        if contains_ci_at(detail, p, kind) && p + kind.len() < detail.len() &&
+            detail.byte(p + kind.len()) == 58u8 {
+            found_kind = kind;
+            break
+        };
+    };
+    if found_kind.is_empty() { return .None }
+    let end_kind = p + found_kind.len() + 1u64;
+    if end_kind >= detail.len() { return .None }
+    let r = end_kind;
+    while r < detail.len() && is_js_ws(detail.byte(r)) { r = r + 1u64 };
+    let detail_start = if r >= detail.len() { detail.len() - 1u64 } else { r };
+    let message = detail[detail_start..detail.len()].clone();
+    let warning = starts_with_ci(found_kind, "w");
+    .Some(DiagLabel { warning: warning, message: message })
+}
+
+@inline(never)
+priv fn parse_digits_capped(s: str, start: u64, end: u64) -> u64 {
+    let value = 0u64;
+    for i in start..end {
+        let d = (s.byte(i) - 48u8).to_u64();
+        if value > MAX_SAFE_INT {
+            value = MAX_SAFE_INT + 1u64;
+        } else {
+            value = value * 10u64 + d;
+            if value > MAX_SAFE_INT { value = MAX_SAFE_INT + 1u64 };
+        };
+    };
+    value
+}
+
+@derive(Copy)
+struct LocMatch {
+    name_end: u64,
+    line: u64,
+    has_col: bool,
+    column: u64,
+    detail_start: u64,
+}
+
+@inline(never)
+priv fn finish_normal_loc(body: str, p: u64, line: u64, q_in: u64, has_col: bool,
+    column: u64) -> Option<LocMatch> {
+    let q = q_in;
+    if q < body.len() && body.byte(q) == 45u8 && q + 1u64 < body.len() &&
+        is_digit(body.byte(q + 1u64)) {
+        q = q + 1u64;
+        while q < body.len() && is_digit(body.byte(q)) { q = q + 1u64 };
+        if q < body.len() && body.byte(q) == 58u8 && q + 1u64 < body.len() &&
+            is_digit(body.byte(q + 1u64)) {
+            q = q + 1u64;
+            while q < body.len() && is_digit(body.byte(q)) { q = q + 1u64 };
+        };
+    };
+    if q < body.len() && body.byte(q) == 58u8 {
+        let d = q + 1u64;
+        let i = trim_ws_start(body, d, body.len());
+        if i < body.len() {
+            return .Some(LocMatch {
+                name_end: p, line: line, has_col: has_col, column: column, detail_start: i,
+            })
+        };
+        return .None
+    };
+    if q < body.len() && is_js_ws(body.byte(q)) {
+        let d = q;
+        let i = trim_ws_start(body, d, body.len());
+        if i < body.len() {
+            return .Some(LocMatch {
+                name_end: p, line: line, has_col: has_col, column: column, detail_start: i,
+            })
+        };
+        if d + 1u64 < body.len() {
+            return .Some(LocMatch {
+                name_end: p, line: line, has_col: has_col, column: column,
+                detail_start: body.len() - 1u64,
+            })
+        };
+    };
+    .None
+}
+
+@inline(never)
+priv fn try_normal_at(body: str, p: u64) -> Option<LocMatch> {
+    let q = p + 1u64;
+    if q >= body.len() || !is_digit(body.byte(q)) { return .None }
+    let lstart = q;
+    while q < body.len() && is_digit(body.byte(q)) { q = q + 1u64 };
+    let line = parse_digits_capped(body, lstart, q);
+    if q < body.len() && body.byte(q) == 58u8 && q + 1u64 < body.len() &&
+        is_digit(body.byte(q + 1u64)) {
+        let cs = q + 1u64;
+        let cend = cs;
+        while cend < body.len() && is_digit(body.byte(cend)) { cend = cend + 1u64 };
+        let column = parse_digits_capped(body, cs, cend);
+        let tried = finish_normal_loc(body, p, line, cend, true, column);
+        if tried is .Some(found) { return tried };
+    };
+    finish_normal_loc(body, p, line, q, false, 0u64)
+}
+
+@inline(never)
+priv fn try_kotlin_at(body: str, p: u64) -> Option<LocMatch> {
+    let q = p + 1u64;
+    while q < body.len() && is_js_ws(body.byte(q)) { q = q + 1u64 };
+    if q >= body.len() || body.byte(q) != 40u8 { return .None }
+    let lq = q + 1u64;
+    if lq >= body.len() || !is_digit(body.byte(lq)) { return .None }
+    let l = lq;
+    while l < body.len() && is_digit(body.byte(l)) { l = l + 1u64 };
+    let line = parse_digits_capped(body, lq, l);
+    if l >= body.len() || body.byte(l) != 44u8 { return .None }
+    let c = l + 1u64;
+    while c < body.len() && is_js_ws(body.byte(c)) { c = c + 1u64 };
+    if c >= body.len() || !is_digit(body.byte(c)) { return .None }
+    let cstart = c;
+    let cend = cstart;
+    while cend < body.len() && is_digit(body.byte(cend)) { cend = cend + 1u64 };
+    let column = parse_digits_capped(body, cstart, cend);
+    if cend >= body.len() || body.byte(cend) != 41u8 { return .None }
+    let tail = cend + 1u64;
+    let tail2 = if tail < body.len() && body.byte(tail) == 58u8 { tail + 1u64 } else { tail };
+    if tail2 >= body.len() || !is_js_ws(body.byte(tail2)) { return .None }
+    let tail3 = tail2;
+    while tail3 < body.len() && is_js_ws(body.byte(tail3)) { tail3 = tail3 + 1u64 };
+    if tail3 >= body.len() { return .None }
+    .Some(LocMatch {
+        name_end: p, line: line, has_col: true, column: column, detail_start: tail3,
+    })
+}
+
+@inline(never)
+priv fn parse_location(body: str) -> Option<LocMatch> {
+    let p = 1u64;
+    while p < body.len() {
+        if body.byte(p) == 58u8 {
+            let normal = try_normal_at(body, p);
+            if normal is .Some(found) { return normal }
+        };
+        p = p + 1u64;
+    };
+    let p2 = 1u64;
+    while p2 < body.len() {
+        if body.byte(p2) == 58u8 {
+            let kotlin = try_kotlin_at(body, p2);
+            if kotlin is .Some(found) { return kotlin }
+        };
+        p2 = p2 + 1u64;
+    };
+    .None
+}
+
+@inline(never)
+priv fn vec_set(mut keys: Vec<str>, mut vals: Vec<str>, key: str, value: str) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            vals[i] = value.clone();
+            return
+        };
+    };
+    keys.push(key.clone());
+    vals.push(value.clone());
+}
+
+@inline(never)
+priv fn vec_get(keys: Vec<str>, vals: Vec<str>, key: str) -> Option<str> {
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(vals[i].clone()) }
+    };
+    .None
+}
+
+@inline(never)
+priv fn vec_has_key(keys: Vec<str>, key: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key { return true }
+    };
+    false
+}
+
+struct ResolvedPath {
+    path: str,
+    prefix: str,
+    found: bool,
+}
+
+@inline(never)
+priv fn resolve_project_path(names_k: Vec<str>, names_v: Vec<str>,
+    suf_k: Vec<str>, suf_v: Vec<str>, file: str) -> ResolvedPath {
+    let current = file.clone();
+    while true {
+        let direct = vec_get(names_k, names_v, current);
+        if direct is .Some(path) && path.len() > 0u64 {
+            let cut = file.len() - current.len();
+            return ResolvedPath { path: path, prefix: file[0..cut].clone(), found: true }
+        };
+        let suffix = vec_get(suf_k, suf_v, current);
+        if suffix is .Some(value) && value.len() > 0u64 {
+            let cut = file.len() - current.len();
+            return ResolvedPath { path: value, prefix: file[0..cut].clone(), found: true }
+        };
+        let slash = find_exact(current, "/", 0u64);
+        if slash is .None {
+            return ResolvedPath { path: "", prefix: "", found: false }
+        };
+        if slash is .Some(at) {
+            current = current[at + 1u64..current.len()].clone();
+        };
+    };
+    ResolvedPath { path: "", prefix: "", found: false }
+}
+
+@inline(never)
+priv fn append_codepoint_bytes(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        sz_add_byte(mut out, cp.to_u8());
+    } else if cp < 2048u64 {
+        sz_add_byte(mut out, (192u64 + (cp / 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else if cp < 65536u64 {
+        sz_add_byte(mut out, (224u64 + (cp / 4096u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else {
+        sz_add_byte(mut out, (240u64 + (cp / 262144u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 4096u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
+    };
+}
+
+@inline(never)
+priv fn parse_json_paths(text: str) -> Vec<str> {
+    let result = Vec.new<str>();
+    let i = 0u64;
+    while i < text.len() && is_js_ws(text.byte(i)) { i = i + 1u64 };
+    if i >= text.len() || text.byte(i) != 91u8 { return result }
+    i = i + 1u64;
+    while i < text.len() {
+        while i < text.len() && is_js_ws(text.byte(i)) { i = i + 1u64 };
+        if i >= text.len() { break }
+        if text.byte(i) == 93u8 { break }
+        if text.byte(i) == 44u8 { i = i + 1u64; continue };
+        if text.byte(i) != 34u8 { break }
+        i = i + 1u64;
+        let out = std.bytes.Bytes.new();
+        let closed = false;
+        while i < text.len() {
+            let c = text.byte(i);
+            if c == 34u8 {
+                i = i + 1u64;
+                closed = true;
+                break
+            };
+            if c == 92u8 && i + 1u64 < text.len() {
+                i = i + 1u64;
+                let e = text.byte(i);
+                if e == 34u8 { sz_add_byte(mut out, 34u8) }
+                else if e == 92u8 { sz_add_byte(mut out, 92u8) }
+                else if e == 47u8 { sz_add_byte(mut out, 47u8) }
+                else if e == 98u8 { sz_add_byte(mut out, 8u8) }
+                else if e == 102u8 { sz_add_byte(mut out, 12u8) }
+                else if e == 110u8 { sz_add_byte(mut out, 10u8) }
+                else if e == 114u8 { sz_add_byte(mut out, 13u8) }
+                else if e == 116u8 { sz_add_byte(mut out, 9u8) }
+                else if e == 117u8 {
+                    let cp = 0u64;
+                    let ok = i + 4u64 < text.len();
+                    if ok {
+                        let hexpos = i + 1u64;
+                        let h = 0u64;
+                        while h < 4u64 {
+                            let v = hex_value(text.byte(hexpos + h));
+                            if v >= 16u64 { break }
+                            cp = (cp << 4u64) | v;
+                            h = h + 1u64;
+                        };
+                        if h == 4u64 {
+                            append_codepoint_bytes(mut out, cp);
+                            i = hexpos + 4u64 - 1u64;
+                        };
+                    };
+                };
+                i = i + 1u64;
+            } else {
+                sz_add_byte(mut out, c);
+                i = i + 1u64;
+            };
+        };
+        if !closed { break }
+        result.push(out.to_str() ?? "");
+        while i < text.len() && is_js_ws(text.byte(i)) { i = i + 1u64 };
+        if i < text.len() && text.byte(i) == 44u8 { i = i + 1u64 };
+    };
+    result
+}
+
+@inline(never)
+priv fn parse_diag_path_list(paths: [u8]) -> Vec<str> {
+    let text = as_str(paths);
+    let start = trim_ws_start(text, 0u64, text.len());
+    let end = trim_ws_end(text, start, text.len());
+    let trimmed = text[start..end].clone();
+    if sz_starts(trimmed, b"[") { return parse_json_paths(text) }
+    let result = Vec.new<str>();
+    if text.len() == 0u64 { return result }
+    let lines = split_diag_lines(text);
+    for i in 0..lines.len() {
+        let line = lines[i].clone();
+        let cleaned = if sz_ends(line, b"\r") {
+            line[0..line.len() - 1u64].clone()
+        } else {
+            line
+        };
+        if !cleaned.is_empty() { result.push(cleaned) };
+    };
+    result
+}
+
+@inline(never)
+priv fn push_u64_dec(mut b: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        sz_add_byte(mut b, 48u8);
+        return
+    };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 && n < 20u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8();
+        n = n + 1u64;
+        v = v / 10u64;
+    };
+    let i = n;
+    while i > 0u64 {
+        i = i - 1u64;
+        sz_add_byte(mut b, digits[i]);
+    };
+}
+
+@inline(never)
+priv fn push_json_escaped(mut b: std.bytes.Bytes, s: str) {
+    let digits = "0123456789abcdef";
+    sz_add_byte(mut b, 34u8);
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 34u8 {
+            sz_add_str(mut b, "\\\"");
+        } else if c == 92u8 {
+            sz_add_str(mut b, "\\\\");
+        } else if c == 8u8 {
+            sz_add_str(mut b, "\\b");
+        } else if c == 12u8 {
+            sz_add_str(mut b, "\\f");
+        } else if c == 10u8 {
+            sz_add_str(mut b, "\\n");
+        } else if c == 13u8 {
+            sz_add_str(mut b, "\\r");
+        } else if c == 9u8 {
+            sz_add_str(mut b, "\\t");
+        } else if c < 32u8 {
+            sz_add_str(mut b, "\\u00");
+            let hi = (c >> 4u8).to_u64();
+            let lo = (c & 15u8).to_u64();
+            sz_add_str(mut b, digits[hi..hi + 1u64].clone());
+            sz_add_str(mut b, digits[lo..lo + 1u64].clone());
+        } else {
+            sz_add_byte(mut b, c);
+        };
+    };
+    sz_add_byte(mut b, 34u8);
+}
+
+struct Diagnostic {
+    path: str,
+    line: u64,
+    column: u64,
+    warning: bool,
+    message: str,
+    order: u64,
+}
+
+@inline(never)
+priv fn push_diagnostic_json(item: Diagnostic, mut b: std.bytes.Bytes) {
+    sz_add_str(mut b, "{\"path\":");
+    push_json_escaped(mut b, item.path);
+    sz_add_str(mut b, ",\"line\":");
+    push_u64_dec(mut b, item.line);
+    sz_add_str(mut b, ",\"column\":");
+    push_u64_dec(mut b, item.column);
+    sz_add_str(mut b, ",\"severity\":\"");
+    if item.warning { sz_add_str(mut b, "warning") } else { sz_add_str(mut b, "error") };
+    sz_add_str(mut b, "\",\"message\":");
+    push_json_escaped(mut b, item.message);
+    sz_add_byte(mut b, 125u8);
+}
+
+@inline(never)
+priv fn sort_diagnostics(mut indices: Vec<u64>, candidates: Vec<Diagnostic>) {
+    let i = 1u64;
+    while i < indices.len() {
+        let current = indices[i];
+        let cur_order = candidates[current].order;
+        let j = i;
+        while j > 0u64 && candidates[indices[j - 1u64]].order > cur_order {
+            indices[j] = indices[j - 1u64];
+            j = j - 1u64;
+        };
+        indices[j] = current;
+        i = i + 1u64;
+    };
+}
+
+@export("parse_diagnostics")
+pub fn parse_diagnostics(text_in: [u8], paths_in: [u8], mut out: [u8]) -> u32 {
+    let paths = parse_diag_path_list(paths_in);
+    let names_k = Vec.new<str>();
+    let names_v = Vec.new<str>();
+    let suf_k = Vec.new<str>();
+    let suf_v = Vec.new<str>();
+    for pi in 0..paths.len() {
+        let original = paths[pi];
+        let normalized = normalize_diag_str(original);
+        vec_set(mut names_k, mut names_v, normalized, original);
+        let current = normalized;
+        let at = 0u64;
+        while at < current.len() {
+            let slash = find_exact(current, "/", at);
+            if slash is .None { break }
+            if slash is .Some(found) {
+                let rest = current[found + 1u64..current.len()].clone();
+                if vec_has_key(suf_k, rest) {
+                    vec_set(mut suf_k, mut suf_v, rest, "");
+                } else {
+                    vec_set(mut suf_k, mut suf_v, rest, original);
+                };
+                at = found + 1u64;
+            };
+        };
+    };
+
+    let stripped = strip_ansi(as_str(text_in));
+    let lines = split_diag_lines(stripped);
+    let candidates = Vec.new<Diagnostic>();
+    let seq = 0u64;
+    for li in 0..lines.len() {
+        let raw_line = lines[li].clone();
+        let start = trim_ws_start(raw_line, 0u64, raw_line.len());
+        let end = trim_ws_end(raw_line, start, raw_line.len());
+        let row = raw_line[start..end].clone();
+        let leading = diag_leading(row);
+        let body = row[leading.body_start..row.len()].clone();
+        let location = parse_location(body);
+        if location is .None { continue }
+        if location is .Some(loc) {
+            let detail = body[loc.detail_start..body.len()].clone();
+            if starts_with_ci(detail, "note:") { continue }
+            let label = diag_level(detail);
+            let has_kind = label is .Some(_) || leading.has_kind;
+            if !has_kind { continue }
+            let warning = if label is .Some(info) {
+                info.warning
+            } else {
+                leading.warning
+            };
+            let label_message = if label is .Some(info) {
+                info.message
+            } else {
+                detail.clone()
+            };
+            let name = body[0..loc.name_end].clone();
+            let normalized_name = normalize_diag_str(name);
+            let resolved = resolve_project_path(names_k, names_v, suf_k, suf_v, normalized_name);
+            if !resolved.found { continue }
+            let line_number = loc.line;
+            let column = if loc.has_col {
+                loc.column
+            } else if sz_ends(resolved.path, b".java") && li + 2u64 < lines.len() {
+                let caret_line = lines[li + 2u64].clone();
+                let k = 0u64;
+                while k < caret_line.len() &&
+                    (caret_line.byte(k) == 32u8 || caret_line.byte(k) == 9u8) {
+                    k = k + 1u64;
+                };
+                if k < caret_line.len() && caret_line.byte(k) == 94u8 { k + 1u64 } else { 1u64 }
+            } else {
+                1u64
+            };
+            if line_number < 1u64 || line_number > MAX_SAFE_INT ||
+                column < 1u64 || column > MAX_SAFE_INT {
+                continue
+            };
+            let message = if resolved.prefix.len() > 1u64 {
+                replace_all_literal(label_message, resolved.prefix, "")
+            } else {
+                label_message
+            };
+            candidates.push(Diagnostic {
+                path: resolved.path,
+                line: line_number,
+                column: column,
+                warning: warning,
+                message: message,
+                order: seq,
+            });
+            seq = seq + 1u64;
+        };
+    };
+
+    let indices = Vec.new<u64>();
+    for i in 0..candidates.len() { indices.push(i) };
+    sort_diagnostics(mut indices, candidates);
+    let seen = Vec.new<str>();
+    let result = std.bytes.Bytes.new();
+    sz_add_byte(mut result, 91u8);
+    let count = 0u64;
+    for i in 0..indices.len() {
+        let index = indices[i];
+        let encoded = std.bytes.Bytes.new();
+        push_diagnostic_json(candidates[index], mut encoded);
+        let key = encoded.to_str() ?? "";
+        if vec_has_key(seen, key) { continue }
+        seen.push(key.clone());
+        if count > 0u64 { sz_add_byte(mut result, 44u8) };
+        sz_add_bytes(mut result, encoded.view_of());
+        count = count + 1u64;
+    };
+    sz_add_byte(mut result, 93u8);
+    write_builder(result, mut out)
+}

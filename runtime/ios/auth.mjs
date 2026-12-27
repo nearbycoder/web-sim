@@ -3,6 +3,115 @@ import { authExpectation, matchesAuthCallback } from '../auth-return.mjs'
 export { matchesAuthCallback } from '../auth-return.mjs'
 import { Services } from './services.mjs'
 import { encodedResource } from './resources.mjs'
+import makeStoreKitCore from '../wasm/ios-storekit-core.mjs'
+
+// iOS ASWebAuthenticationSession and Sign in with Apple pure URL/scope/nonce/
+// token helpers live in the zero-import Blood core engine.
+const core = makeStoreKitCore({})
+const text = value => value == null ? '' : String(value)
+
+export function authUrlSupported(url, callbackScheme) {
+  return core.auth_url_supported(text(url), text(callbackScheme))
+}
+
+export function authCallbackValid(url, scheme, host = '', path = '') {
+  return core.auth_callback_valid(text(url), text(scheme), text(host), text(path))
+}
+
+export function formatAuthCallbackUrl(scheme, host = '', path = '') {
+  return core.auth_callback_url(text(scheme), text(host), text(path))
+}
+
+export function authScopeValid(scope) {
+  return core.scope_valid(text(scope))
+}
+export const validAuthScope = authScopeValid
+
+export function normalizeAuthScope(scope) {
+  return core.scope_normalize(text(scope))
+}
+
+export function authScopeContains(scope, token) {
+  return core.scope_contains(text(scope), text(token))
+}
+
+export function siwaScopeValid(scope) {
+  return core.siwa_scope_valid(text(scope))
+}
+
+export function authNonceValid(nonce) {
+  return core.nonce_valid(text(nonce))
+}
+export const validAuthNonce = authNonceValid
+
+export function authNonceStrong(nonce) {
+  return core.nonce_strong(text(nonce))
+}
+
+export function authNonceMatches(expected, actual) {
+  return core.nonce_matches(text(expected), text(actual))
+}
+
+export function bearerTokenValid(token) {
+  return core.token_valid(text(token))
+}
+export const validBearerToken = bearerTokenValid
+
+export function formatBearerToken(token) {
+  return core.token_format(text(token))
+}
+
+export function encodeAuthComponent(value) {
+  return core.url_encode_component(text(value))
+}
+
+export function decodeAuthComponent(value) {
+  return core.url_decode_component(text(value))
+}
+
+export function formatSiwaAuthorizationUrl({
+  clientId,
+  redirectUri,
+  scope = 'name email',
+  state = '',
+  nonce = '',
+} = {}) {
+  return core.siwa_authorization_url(
+    text(clientId), text(redirectUri), text(scope), text(state), text(nonce),
+  )
+}
+export const formatSiwaUrl = formatSiwaAuthorizationUrl
+
+export function validSiwaAuthorizationUrl(url) {
+  return core.siwa_authorization_valid(text(url))
+}
+export const siwaUrlValid = validSiwaAuthorizationUrl
+
+export function authQueryParam(url, key) {
+  return core.auth_query_param(text(url), text(key))
+}
+
+export function authErrorCode(url) {
+  return core.auth_error_code(text(url))
+}
+
+export function validAuthResponse(url, expectedState = '') {
+  return core.auth_response_valid(text(url), text(expectedState))
+}
+
+export function authUrlHasResult(url) {
+  return core.auth_url_has_result(text(url))
+}
+
+export function validJsonObject(value) {
+  return core.jws_json_object_valid(text(value))
+}
+
+export function decodeBase64Url(textValue) {
+  const length = core.base64url_decode(text(textValue))
+  if (!(length > 0)) return new Uint8Array(0)
+  return core.bytes.slice(0, length)
+}
 
 // All handles here are scoped to the same guest Foundation invocation.
 // Platform hashing and randomness stay with their existing implementations.

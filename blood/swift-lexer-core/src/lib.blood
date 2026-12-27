@@ -1,0 +1,1319 @@
+// Pure zero-unsafe, zero-host-import Swift source engine for Web Sim Studio.
+// Full Swift lexer (keywords, identifiers, attributes, strings with
+// interpolation and multiline forms, nested block comments, numbers,
+// operators and punctuation with line/column spans), delimiter balancer,
+// symbol outline extractor and SwiftUI/body + LOC/complexity metrics.
+namespace swift_lexer_core;
+
+const K_EOF: u8 = 0u8;
+const K_KEYWORD: u8 = 1u8;
+const K_IDENT: u8 = 2u8;
+const K_ATTR: u8 = 3u8;
+const K_DIRECTIVE: u8 = 4u8;
+const K_NUMBER: u8 = 5u8;
+const K_STRING: u8 = 6u8;
+const K_OPERATOR: u8 = 7u8;
+const K_PUNCT: u8 = 8u8;
+const K_LINE_COMMENT: u8 = 9u8;
+const K_BLOCK_COMMENT: u8 = 10u8;
+const K_UNKNOWN: u8 = 11u8;
+
+@derive(Copy)
+struct Lex {
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+@derive(Copy)
+struct Token {
+    kind: u8,
+    start: u64,
+    end: u64,
+    line: u64,
+    col: u64,
+    end_line: u64,
+    end_col: u64,
+}
+
+@derive(Copy)
+struct Delim {
+    close: u8,
+    line: u64,
+    col: u64,
+}
+
+fn byte_at(src: [u8], i: u64) -> u8 {
+    if i < src.len() { src[i] } else { 0u8 }
+}
+
+fn span_eq(src: [u8], start: u64, end: u64, text: str) -> bool {
+    if end < start || end - start != text.len() { return false }
+    let i = 0u64;
+    while i < text.len() {
+        if src[start + i] != text.byte(i) { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+fn tok_eq(src: [u8], tok: Token, text: str) -> bool {
+    span_eq(src, tok.start, tok.end, text)
+}
+
+fn tok_is_kw(src: [u8], tok: Token, text: str) -> bool {
+    tok.kind == K_KEYWORD && span_eq(src, tok.start, tok.end, text)
+}
+
+fn tok_is_punct(src: [u8], tok: Token, ch: u8) -> bool {
+    tok.kind == K_PUNCT && tok.end == tok.start + 1u64 && src[tok.start] == ch
+}
+
+fn tok_text(src: [u8], tok: Token) -> str {
+    if tok.end <= tok.start { return "" }
+    let out = std.bytes.Bytes.with_capacity(tok.end - tok.start);
+    out.push_bytes(src[tok.start..tok.end]);
+    out.to_str() ?? ""
+}
+
+fn char_text(c: u8) -> str {
+    let out = "";
+    std.text.push_byte(mut out, c & 127u8);
+    out
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    let i = 0u64;
+    while i < count {
+        out[i] = value.byte(i);
+        i = i + 1u64;
+    };
+    count.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// JSON text helpers
+
+fn push_json_text(mut out: str, value: str) {
+    out.push("\"");
+    let i = 0u64;
+    let run = 0u64;
+    while i < value.len() {
+        let c = value.byte(i);
+        if c == 34u8 || c == 92u8 || c == 10u8 || c == 13u8 || c == 9u8 || c < 32u8 {
+            if i > run { out.push(value[run..i]) };
+            if c == 34u8 {
+                out.push("\\\"");
+            } else if c == 92u8 {
+                out.push("\\\\");
+            } else if c == 10u8 {
+                out.push("\\n");
+            } else if c == 13u8 {
+                out.push("\\r");
+            } else if c == 9u8 {
+                out.push("\\t");
+            } else {
+                out.push("\\u00");
+                let hi = (c >> 4u8) & 15u8;
+                let lo = c & 15u8;
+                std.text.push_byte(mut out, (if hi < 10u8 { 48u8 + hi } else { 87u8 + hi }) & 127u8);
+                std.text.push_byte(mut out, (if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }) & 127u8);
+            };
+            i = i + 1u64;
+            run = i;
+        } else {
+            i = i + 1u64;
+        }
+    };
+    if i > run { out.push(value[run..i]) };
+    out.push("\"");
+}
+
+fn push_span_json(mut out: str, src: [u8], start: u64, end: u64) {
+    out.push("\"");
+    let i = start;
+    let run = start;
+    while i < end && i < src.len() {
+        let c = src[i];
+        if c == 34u8 || c == 92u8 || c == 10u8 || c == 13u8 || c == 9u8 || c < 32u8 {
+            if i > run {
+                let part = std.bytes.to_str(src[run..i]) ?? "";
+                out.push(part);
+            };
+            if c == 34u8 {
+                out.push("\\\"");
+            } else if c == 92u8 {
+                out.push("\\\\");
+            } else if c == 10u8 {
+                out.push("\\n");
+            } else if c == 13u8 {
+                out.push("\\r");
+            } else if c == 9u8 {
+                out.push("\\t");
+            } else {
+                out.push("\\u00");
+                let hi = (c >> 4u8) & 15u8;
+                let lo = c & 15u8;
+                std.text.push_byte(mut out, (if hi < 10u8 { 48u8 + hi } else { 87u8 + hi }) & 127u8);
+                std.text.push_byte(mut out, (if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }) & 127u8);
+            };
+            i = i + 1u64;
+            run = i;
+        } else {
+            i = i + 1u64;
+        }
+    };
+    if end > run && run < src.len() {
+        let stop = if end < src.len() { end } else { src.len() };
+        if stop > run {
+            let part = std.bytes.to_str(src[run..stop]) ?? "";
+            out.push(part);
+        }
+    };
+    out.push("\"");
+}
+
+fn push_bool(mut out: str, value: bool) {
+    if value { out.push("true") } else { out.push("false") }
+}
+
+fn push_key_u64(mut out: str, key: str, value: u64) {
+    out.push("\"");
+    out.push(key);
+    out.push("\":");
+    std.text.push_u64(mut out, value);
+}
+
+// ---------------------------------------------------------------------------
+// Character classes
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8 || c >= 128u8
+}
+
+fn is_ident_continue(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+fn is_op_char(c: u8) -> bool {
+    c == 47u8 || c == 61u8 || c == 45u8 || c == 43u8 || c == 33u8 || c == 42u8 ||
+    c == 37u8 || c == 60u8 || c == 62u8 || c == 38u8 || c == 124u8 || c == 94u8 ||
+    c == 126u8 || c == 63u8 || c == 92u8
+}
+
+fn is_punct_char(c: u8) -> bool {
+    c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 91u8 || c == 93u8 ||
+    c == 44u8 || c == 58u8 || c == 59u8
+}
+
+// ---------------------------------------------------------------------------
+// Keywords
+
+fn is_keyword_text(src: [u8], start: u64, end: u64) -> bool {
+    return span_eq(src, start, end, "associatedtype") ||
+    span_eq(src, start, end, "borrowing") ||
+    span_eq(src, start, end, "class") ||
+    span_eq(src, start, end, "consuming") ||
+    span_eq(src, start, end, "deinit") ||
+    span_eq(src, start, end, "enum") ||
+    span_eq(src, start, end, "extension") ||
+    span_eq(src, start, end, "fileprivate") ||
+    span_eq(src, start, end, "func") ||
+    span_eq(src, start, end, "import") ||
+    span_eq(src, start, end, "init") ||
+    span_eq(src, start, end, "inout") ||
+    span_eq(src, start, end, "internal") ||
+    span_eq(src, start, end, "let") ||
+    span_eq(src, start, end, "nonisolated") ||
+    span_eq(src, start, end, "open") ||
+    span_eq(src, start, end, "operator") ||
+    span_eq(src, start, end, "private") ||
+    span_eq(src, start, end, "precedencegroup") ||
+    span_eq(src, start, end, "protocol") ||
+    span_eq(src, start, end, "public") ||
+    span_eq(src, start, end, "rethrows") ||
+    (end >= start + 6u64 && end - start == 6u64 && src[start] == 115u8 &&
+        src[start + 1u64] == 116u8 && src[start + 2u64] == 97u8 &&
+        src[start + 3u64] == 116u8 && src[start + 4u64] == 105u8 &&
+        src[start + 5u64] == 99u8) ||
+    span_eq(src, start, end, "struct") ||
+    span_eq(src, start, end, "subscript") ||
+    span_eq(src, start, end, "typealias") ||
+    span_eq(src, start, end, "var") ||
+    span_eq(src, start, end, "break") ||
+    span_eq(src, start, end, "case") ||
+    span_eq(src, start, end, "catch") ||
+    span_eq(src, start, end, "continue") ||
+    span_eq(src, start, end, "default") ||
+    span_eq(src, start, end, "defer") ||
+    span_eq(src, start, end, "do") ||
+    span_eq(src, start, end, "else") ||
+    span_eq(src, start, end, "fallthrough") ||
+    span_eq(src, start, end, "for") ||
+    span_eq(src, start, end, "guard") ||
+    span_eq(src, start, end, "if") ||
+    span_eq(src, start, end, "in") ||
+    span_eq(src, start, end, "repeat") ||
+    span_eq(src, start, end, "return") ||
+    span_eq(src, start, end, "throw") ||
+    span_eq(src, start, end, "switch") ||
+    span_eq(src, start, end, "where") ||
+    span_eq(src, start, end, "while") ||
+    span_eq(src, start, end, "Any") ||
+    span_eq(src, start, end, "as") ||
+    span_eq(src, start, end, "await") ||
+    span_eq(src, start, end, "false") ||
+    span_eq(src, start, end, "is") ||
+    span_eq(src, start, end, "nil") ||
+    span_eq(src, start, end, "self") ||
+    span_eq(src, start, end, "Self") ||
+    span_eq(src, start, end, "super") ||
+    span_eq(src, start, end, "throws") ||
+    span_eq(src, start, end, "true") ||
+    span_eq(src, start, end, "try") ||
+    span_eq(src, start, end, "actor") ||
+    span_eq(src, start, end, "any") ||
+    span_eq(src, start, end, "async") ||
+    span_eq(src, start, end, "distributed") ||
+    span_eq(src, start, end, "isolated") ||
+    span_eq(src, start, end, "macro") ||
+    span_eq(src, start, end, "package") ||
+    span_eq(src, start, end, "some") ||
+    span_eq(src, start, end, "each") ||
+    span_eq(src, start, end, "sending") ||
+    span_eq(src, start, end, "convenience") ||
+    span_eq(src, start, end, "didSet") ||
+    span_eq(src, start, end, "dynamic") ||
+    span_eq(src, start, end, "final") ||
+    span_eq(src, start, end, "get") ||
+    span_eq(src, start, end, "indirect") ||
+    span_eq(src, start, end, "infix") ||
+    span_eq(src, start, end, "lazy") ||
+    span_eq(src, start, end, "left") ||
+    span_eq(src, start, end, "mutating") ||
+    span_eq(src, start, end, "none") ||
+    span_eq(src, start, end, "nonmutating") ||
+    span_eq(src, start, end, "optional") ||
+    span_eq(src, start, end, "override") ||
+    span_eq(src, start, end, "postfix") ||
+    span_eq(src, start, end, "precedence") ||
+    span_eq(src, start, end, "prefix") ||
+    span_eq(src, start, end, "required") ||
+    span_eq(src, start, end, "right") ||
+    span_eq(src, start, end, "set") ||
+    span_eq(src, start, end, "unowned") ||
+    span_eq(src, start, end, "weak") ||
+    span_eq(src, start, end, "associativity") ||
+    span_eq(src, start, end, "higherThan") ||
+    span_eq(src, start, end, "lowerThan") ||
+    span_eq(src, start, end, "assignment") ||
+    span_eq(src, start, end, "Type") ||
+    span_eq(src, start, end, "Protocol") ||
+    span_eq(src, start, end, "consume") ||
+    span_eq(src, start, end, "copy") ||
+    span_eq(src, start, end, "discard") ||
+    span_eq(src, start, end, "willSet")
+}
+
+fn kind_label(kind: u8) -> str {
+    if kind == K_KEYWORD { return "keyword" }
+    if kind == K_IDENT { return "identifier" }
+    if kind == K_ATTR { return "attribute" }
+    if kind == K_DIRECTIVE { return "directive" }
+    if kind == K_NUMBER { return "number" }
+    if kind == K_STRING { return "string" }
+    if kind == K_OPERATOR { return "operator" }
+    if kind == K_PUNCT { return "punctuation" }
+    if kind == K_LINE_COMMENT { return "line_comment" }
+    if kind == K_BLOCK_COMMENT { return "block_comment" }
+    "unknown"
+}
+
+// ---------------------------------------------------------------------------
+// Lexer movement
+
+fn lx_step(src: [u8], mut lx: Lex) {
+    if lx.pos >= src.len() { return }
+    let c = src[lx.pos];
+    lx.pos = lx.pos + 1u64;
+    if c == 13u8 {
+        if lx.pos < src.len() && src[lx.pos] == 10u8 { lx.pos = lx.pos + 1u64 };
+        lx.line = lx.line + 1u64;
+        lx.col = 1u64;
+    } else if c == 10u8 {
+        lx.line = lx.line + 1u64;
+        lx.col = 1u64;
+    } else if (c & 192u8) != 128u8 {
+        lx.col = lx.col + 1u64;
+    }
+}
+
+fn lx_advance(src: [u8], mut lx: Lex, count: u64) {
+    let i = 0u64;
+    while i < count && lx.pos < src.len() {
+        lx_step(src, mut lx);
+        i = i + 1u64;
+    }
+}
+
+fn skip_space(src: [u8], mut lx: Lex) {
+    while lx.pos < src.len() {
+        let c = src[lx.pos];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 {
+            lx_step(src, mut lx);
+        } else {
+            break
+        }
+    }
+}
+
+fn scan_line_comment(src: [u8], mut lx: Lex) {
+    while lx.pos < src.len() {
+        let c = src[lx.pos];
+        if c == 10u8 || c == 13u8 { return }
+        lx_step(src, mut lx);
+    }
+}
+
+fn scan_block_comment(src: [u8], mut lx: Lex) {
+    let depth = 0u64;
+    while lx.pos < src.len() {
+        let c = src[lx.pos];
+        let d = byte_at(src, lx.pos + 1u64);
+        if c == 47u8 && d == 42u8 {
+            depth = depth + 1u64;
+            lx_advance(src, mut lx, 2u64);
+        } else if c == 42u8 && d == 47u8 {
+            if depth > 0u64 { depth = depth - 1u64 };
+            lx_advance(src, mut lx, 2u64);
+            if depth == 0u64 { return }
+        } else {
+            lx_step(src, mut lx);
+        }
+    }
+}
+
+fn count_hashes(src: [u8], pos: u64) -> u64 {
+    let i = pos;
+    while i < src.len() && src[i] == 35u8 { i = i + 1u64 };
+    i - pos
+}
+
+fn hashes_at(src: [u8], pos: u64, count: u64) -> bool {
+    if pos + count > src.len() { return false }
+    let i = 0u64;
+    while i < count {
+        if src[pos + i] != 35u8 { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+fn raw_string_start(src: [u8], pos: u64) -> bool {
+    let n = count_hashes(src, pos);
+    if n == 0u64 { return false }
+    pos + n < src.len() && src[pos + n] == 34u8
+}
+
+fn escape_start(src: [u8], pos: u64, hashes: u64) -> bool {
+    if pos >= src.len() || src[pos] != 92u8 { return false }
+    hashes_at(src, pos + 1u64, hashes)
+}
+
+fn skip_interpolation(src: [u8], mut lx: Lex) {
+    let depth = 1u64;
+    while lx.pos < src.len() && depth > 0u64 {
+        let c = src[lx.pos];
+        if c == 40u8 {
+            depth = depth + 1u64;
+            lx_step(src, mut lx);
+        } else if c == 41u8 {
+            depth = depth - 1u64;
+            lx_step(src, mut lx);
+        } else if c == 34u8 {
+            scan_quoted(src, mut lx, 0u64);
+        } else if c == 35u8 && raw_string_start(src, lx.pos) {
+            let n = count_hashes(src, lx.pos);
+            lx_advance(src, mut lx, n);
+            scan_quoted(src, mut lx, n);
+        } else if c == 47u8 && byte_at(src, lx.pos + 1u64) == 47u8 {
+            scan_line_comment(src, mut lx);
+        } else if c == 47u8 && byte_at(src, lx.pos + 1u64) == 42u8 {
+            scan_block_comment(src, mut lx);
+        } else {
+            lx_step(src, mut lx);
+        }
+    }
+}
+
+fn scan_quoted(src: [u8], mut lx: Lex, hashes: u64) {
+    let triple = lx.pos + 2u64 < src.len() && src[lx.pos] == 34u8 &&
+        src[lx.pos + 1u64] == 34u8 && src[lx.pos + 2u64] == 34u8;
+    if triple {
+        lx_advance(src, mut lx, 3u64);
+    } else {
+        lx_advance(src, mut lx, 1u64);
+    };
+    while lx.pos < src.len() {
+        let c = src[lx.pos];
+        if triple {
+            if c == 34u8 && lx.pos + 3u64 <= src.len() &&
+                src[lx.pos + 1u64] == 34u8 && src[lx.pos + 2u64] == 34u8 &&
+                hashes_at(src, lx.pos + 3u64, hashes) {
+                lx_advance(src, mut lx, 3u64 + hashes);
+                return
+            }
+        } else {
+            if c == 34u8 && hashes_at(src, lx.pos + 1u64, hashes) {
+                lx_advance(src, mut lx, 1u64 + hashes);
+                return
+            }
+        };
+        if escape_start(src, lx.pos, hashes) {
+            lx_advance(src, mut lx, 1u64 + hashes);
+            if lx.pos < src.len() && src[lx.pos] == 40u8 {
+                lx_step(src, mut lx);
+                skip_interpolation(src, mut lx);
+            } else if lx.pos < src.len() {
+                lx_step(src, mut lx);
+            }
+        } else if !triple && (c == 10u8 || c == 13u8) {
+            return
+        } else {
+            lx_step(src, mut lx);
+        }
+    }
+}
+
+fn scan_number(src: [u8], mut lx: Lex) {
+    let c0 = byte_at(src, lx.pos);
+    let c1 = byte_at(src, lx.pos + 1u64);
+    if c0 == 48u8 && (c1 == 120u8 || c1 == 88u8) {
+        lx_advance(src, mut lx, 2u64);
+        while lx.pos < src.len() && (is_hex(src[lx.pos]) || src[lx.pos] == 95u8) {
+            lx_step(src, mut lx);
+        };
+        if lx.pos < src.len() && src[lx.pos] == 46u8 && is_hex(byte_at(src, lx.pos + 1u64)) {
+            lx_step(src, mut lx);
+            while lx.pos < src.len() && (is_hex(src[lx.pos]) || src[lx.pos] == 95u8) {
+                lx_step(src, mut lx);
+            };
+        };
+        if lx.pos < src.len() && (src[lx.pos] == 112u8 || src[lx.pos] == 80u8) {
+            lx_step(src, mut lx);
+            if lx.pos < src.len() && (src[lx.pos] == 43u8 || src[lx.pos] == 45u8) {
+                lx_step(src, mut lx);
+            };
+            while lx.pos < src.len() && (is_digit(src[lx.pos]) || src[lx.pos] == 95u8) {
+                lx_step(src, mut lx);
+            };
+        };
+        return
+    };
+    if c0 == 48u8 && (c1 == 98u8 || c1 == 66u8) {
+        lx_advance(src, mut lx, 2u64);
+        while lx.pos < src.len() && (src[lx.pos] == 48u8 || src[lx.pos] == 49u8 || src[lx.pos] == 95u8) {
+            lx_step(src, mut lx);
+        };
+        return
+    };
+    if c0 == 48u8 && (c1 == 111u8 || c1 == 79u8) {
+        lx_advance(src, mut lx, 2u64);
+        while lx.pos < src.len() && ((src[lx.pos] >= 48u8 && src[lx.pos] <= 55u8) || src[lx.pos] == 95u8) {
+            lx_step(src, mut lx);
+        };
+        return
+    };
+    while lx.pos < src.len() && (is_digit(src[lx.pos]) || src[lx.pos] == 95u8) {
+        lx_step(src, mut lx);
+    };
+    if lx.pos < src.len() && src[lx.pos] == 46u8 && is_digit(byte_at(src, lx.pos + 1u64)) {
+        lx_step(src, mut lx);
+        while lx.pos < src.len() && (is_digit(src[lx.pos]) || src[lx.pos] == 95u8) {
+            lx_step(src, mut lx);
+        };
+    };
+    if lx.pos < src.len() && (src[lx.pos] == 101u8 || src[lx.pos] == 69u8) {
+        let after = lx.pos + 1u64;
+        let ok_plain = is_digit(byte_at(src, after));
+        let ok_signed = (byte_at(src, after) == 43u8 || byte_at(src, after) == 45u8) &&
+            is_digit(byte_at(src, after + 1u64));
+        if ok_plain || ok_signed {
+            lx_step(src, mut lx);
+            if lx.pos < src.len() && (src[lx.pos] == 43u8 || src[lx.pos] == 45u8) {
+                lx_step(src, mut lx);
+            };
+            while lx.pos < src.len() && (is_digit(src[lx.pos]) || src[lx.pos] == 95u8) {
+                lx_step(src, mut lx);
+            };
+        };
+    };
+}
+
+fn scan_ident(src: [u8], mut lx: Lex) {
+    while lx.pos < src.len() && is_ident_continue(src[lx.pos]) {
+        lx_step(src, mut lx);
+    };
+}
+
+fn make_token(kind: u8, start: u64, line: u64, col: u64, lx: Lex) -> Token {
+    Token {
+        kind: kind,
+        start: start,
+        end: lx.pos,
+        line: line,
+        col: col,
+        end_line: lx.line,
+        end_col: lx.col,
+    }
+}
+
+fn next_token(src: [u8], mut lx: Lex) -> Token {
+    skip_space(src, mut lx);
+    let start = lx.pos;
+    let line = lx.line;
+    let col = lx.col;
+    if lx.pos >= src.len() {
+        return make_token(K_EOF, start, line, col, lx)
+    };
+    let c = src[lx.pos];
+    let c1 = byte_at(src, lx.pos + 1u64);
+    if c == 47u8 && c1 == 47u8 {
+        scan_line_comment(src, mut lx);
+        return make_token(K_LINE_COMMENT, start, line, col, lx)
+    };
+    if c == 47u8 && c1 == 42u8 {
+        scan_block_comment(src, mut lx);
+        return make_token(K_BLOCK_COMMENT, start, line, col, lx)
+    };
+    if c == 34u8 {
+        scan_quoted(src, mut lx, 0u64);
+        return make_token(K_STRING, start, line, col, lx)
+    };
+    if c == 35u8 {
+        if raw_string_start(src, lx.pos) {
+            let n = count_hashes(src, lx.pos);
+            lx_advance(src, mut lx, n);
+            scan_quoted(src, mut lx, n);
+            return make_token(K_STRING, start, line, col, lx)
+        };
+        if is_ident_start(c1) {
+            lx_step(src, mut lx);
+            scan_ident(src, mut lx);
+            return make_token(K_DIRECTIVE, start, line, col, lx)
+        };
+        lx_step(src, mut lx);
+        return make_token(K_PUNCT, start, line, col, lx)
+    };
+    if c == 64u8 {
+        lx_step(src, mut lx);
+        if lx.pos < src.len() && is_ident_start(src[lx.pos]) {
+            scan_ident(src, mut lx);
+        };
+        return make_token(K_ATTR, start, line, col, lx)
+    };
+    if is_digit(c) {
+        scan_number(src, mut lx);
+        return make_token(K_NUMBER, start, line, col, lx)
+    };
+    if c == 96u8 {
+        lx_step(src, mut lx);
+        while lx.pos < src.len() {
+            let b = src[lx.pos];
+            if b == 96u8 {
+                lx_step(src, mut lx);
+                return make_token(K_IDENT, start, line, col, lx)
+            };
+            if b == 10u8 || b == 13u8 { return make_token(K_IDENT, start, line, col, lx) };
+            lx_step(src, mut lx);
+        };
+        return make_token(K_IDENT, start, line, col, lx)
+    };
+    if is_ident_start(c) {
+        lx_step(src, mut lx);
+        scan_ident(src, mut lx);
+        if is_keyword_text(src, start, lx.pos) {
+            return make_token(K_KEYWORD, start, line, col, lx)
+        };
+        return make_token(K_IDENT, start, line, col, lx)
+    };
+    if c == 46u8 {
+        if c1 == 46u8 {
+            lx_step(src, mut lx);
+            while lx.pos < src.len() && src[lx.pos] == 46u8 { lx_step(src, mut lx) };
+            if lx.pos < src.len() && src[lx.pos] == 60u8 { lx_step(src, mut lx) };
+            return make_token(K_OPERATOR, start, line, col, lx)
+        };
+        lx_step(src, mut lx);
+        return make_token(K_PUNCT, start, line, col, lx)
+    };
+    if is_op_char(c) {
+        while lx.pos < src.len() && is_op_char(src[lx.pos]) {
+            if lx.pos > start && src[lx.pos] == 47u8 {
+                let d = byte_at(src, lx.pos + 1u64);
+                if d == 47u8 || d == 42u8 { break }
+            };
+            lx_step(src, mut lx);
+        };
+        return make_token(K_OPERATOR, start, line, col, lx)
+    };
+    if is_punct_char(c) {
+        lx_step(src, mut lx);
+        return make_token(K_PUNCT, start, line, col, lx)
+    };
+    lx_step(src, mut lx);
+    make_token(K_UNKNOWN, start, line, col, lx)
+}
+
+fn peek_token(src: [u8], lx: Lex) -> Token {
+    let copy = lx;
+    next_token(src, mut copy)
+}
+
+// ---------------------------------------------------------------------------
+// Tokenize
+
+fn append_token(mut out: str, src: [u8], tok: Token) {
+    out.push("{\"kind\":");
+    push_json_text(mut out, kind_label(tok.kind));
+    out.push(",\"text\":");
+    push_span_json(mut out, src, tok.start, tok.end);
+    out.push(",\"line\":");
+    std.text.push_u64(mut out, tok.line);
+    out.push(",\"column\":");
+    std.text.push_u64(mut out, tok.col);
+    out.push(",\"endLine\":");
+    std.text.push_u64(mut out, tok.end_line);
+    out.push(",\"endColumn\":");
+    std.text.push_u64(mut out, tok.end_col);
+    out.push(",\"offset\":");
+    std.text.push_u64(mut out, tok.start);
+    out.push(",\"length\":");
+    std.text.push_u64(mut out, tok.end - tok.start);
+    out.push("}");
+}
+
+fn tokenize_impl(src: [u8]) -> str {
+    let out = "";
+    out.push("[");
+    let first = true;
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if !first { out.push(",") };
+        first = false;
+        append_token(mut out, src, tok);
+    };
+    out.push("]");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Balanced delimiter checker
+
+fn push_balanced_json(mut out: str, ok: bool, line: u64, col: u64, open_line: u64,
+                      open_col: u64, expected: str, found: str, message: str) {
+    out.push("{\"ok\":");
+    push_bool(mut out, ok);
+    out.push(",\"line\":");
+    std.text.push_u64(mut out, line);
+    out.push(",\"column\":");
+    std.text.push_u64(mut out, col);
+    out.push(",\"openLine\":");
+    std.text.push_u64(mut out, open_line);
+    out.push(",\"openColumn\":");
+    std.text.push_u64(mut out, open_col);
+    out.push(",\"expected\":");
+    push_json_text(mut out, expected);
+    out.push(",\"found\":");
+    push_json_text(mut out, found);
+    out.push(",\"message\":");
+    push_json_text(mut out, message);
+    out.push("}");
+}
+
+fn closer_for(open: u8) -> u8 {
+    if open == 40u8 { 41u8 }
+    else if open == 123u8 { 125u8 }
+    else { 93u8 }
+}
+
+fn balanced_impl(src: [u8]) -> str {
+    let out = "";
+    let stack = Vec.new<Delim>();
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if tok.kind != K_PUNCT || tok.end != tok.start + 1u64 { continue };
+        let c = src[tok.start];
+        if c == 40u8 || c == 123u8 || c == 91u8 {
+            stack.push(Delim {
+                close: closer_for(c),
+                line: tok.line,
+                col: tok.col,
+            });
+        } else if c == 41u8 || c == 125u8 || c == 93u8 {
+            if stack.len() == 0u64 {
+                let message = "Unexpected closing ${char_text(c)}";
+                push_balanced_json(mut out, false, tok.line, tok.col, tok.line, tok.col,
+                    "", char_text(c), message);
+                return out
+            };
+            let top = stack[stack.len() - 1u64];
+            if top.close != c {
+                let message = "Expected ${char_text(top.close)} but found ${char_text(c)}";
+                push_balanced_json(mut out, false, tok.line, tok.col, top.line, top.col,
+                    char_text(top.close), char_text(c), message);
+                return out
+            };
+            let _ = stack.pop() ?? top;
+        }
+    };
+    if stack.len() > 0u64 {
+        let first = stack[0u64];
+        let opener = if first.close == 41u8 { 40u8 } else if first.close == 125u8 { 123u8 } else { 91u8 };
+        let message = "Unclosed ${char_text(opener)}";
+        let expected = char_text(first.close);
+        push_balanced_json(mut out, false, first.line, first.col, first.line, first.col,
+            expected, "", message);
+        return out
+    };
+    push_balanced_json(mut out, true, 0u64, 0u64, 0u64, 0u64, "", "", "Balanced");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Symbol outline
+
+fn emit_symbol(mut out: str, first: bool, kind: str, name: str, line: u64, col: u64, attr: str) {
+    if !first { out.push(",") };
+    out.push("{\"kind\":");
+    push_json_text(mut out, kind);
+    out.push(",\"name\":");
+    push_json_text(mut out, name);
+    out.push(",\"line\":");
+    std.text.push_u64(mut out, line);
+    out.push(",\"column\":");
+    std.text.push_u64(mut out, col);
+    if attr.len() > 0u64 {
+        out.push(",\"attribute\":");
+        push_json_text(mut out, attr);
+    };
+    out.push("}");
+}
+
+fn read_dotted_name(src: [u8], mut lx: Lex, first: Token) -> str {
+    let name = tok_text(src, first);
+    let more = true;
+    while more {
+        let dot = peek_token(src, lx);
+        if tok_is_punct(src, dot, 46u8) {
+            let _ = next_token(src, mut lx);
+            let part = peek_token(src, lx);
+            if part.kind == K_IDENT {
+                let _ = next_token(src, mut lx);
+                name.push(".");
+                name.push(tok_text(src, part));
+            } else {
+                more = false
+            }
+        } else {
+            more = false
+        }
+    };
+    name
+}
+
+fn is_import_kind(tok: Token, src: [u8]) -> bool {
+    if tok.kind != K_KEYWORD { return false }
+    return tok_is_kw(src, tok, "typealias") || tok_eq(src, tok, "struct") ||
+        tok_eq(src, tok, "class") || tok_eq(src, tok, "enum") ||
+        tok_eq(src, tok, "protocol") || tok_eq(src, tok, "let") ||
+        tok_eq(src, tok, "var") || tok_eq(src, tok, "func")
+}
+
+fn is_wrapper_attr(name: str) -> bool {
+    name == "State" || name == "Binding" || name == "Observable" ||
+    name == "StateObject" || name == "ObservedObject" || name == "EnvironmentObject" ||
+    name == "Environment" || name == "AppStorage" || name == "SceneStorage" ||
+    name == "FocusState" || name == "GestureState" || name == "Published" ||
+    name == "NSManaged" || name == "FetchRequest" || name == "Model"
+}
+
+fn outline_impl(src: [u8]) -> str {
+    let out = "";
+    out.push("[");
+    let first = true;
+    let attr = "";
+    let pending_brace = 0u8;
+    let paren_depth = 0u64;
+    let bracket_depth = 0u64;
+    let scopes = Vec.new<u8>();
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if tok.kind == K_ATTR {
+            if paren_depth == 0u64 && bracket_depth == 0u64 {
+                let start = if tok.end > tok.start { tok.start + 1u64 } else { tok.start };
+                let attr_name = tok_text(src, Token {
+                    kind: K_IDENT,
+                    start: start,
+                    end: tok.end,
+                    line: tok.line,
+                    col: tok.col,
+                    end_line: tok.end_line,
+                    end_col: tok.end_col,
+                });
+                if attr.len() == 0u64 || is_wrapper_attr(attr_name) {
+                    attr = attr_name;
+                };
+            };
+            continue
+        };
+        if tok.kind == K_PUNCT {
+            if tok_is_punct(src, tok, 40u8) {
+                paren_depth = paren_depth + 1u64;
+            } else if tok_is_punct(src, tok, 41u8) {
+                if paren_depth > 0u64 { paren_depth = paren_depth - 1u64 };
+            } else if tok_is_punct(src, tok, 91u8) {
+                bracket_depth = bracket_depth + 1u64;
+            } else if tok_is_punct(src, tok, 93u8) {
+                if bracket_depth > 0u64 { bracket_depth = bracket_depth - 1u64 };
+            } else if tok_is_punct(src, tok, 123u8) {
+                let scope_kind = if pending_brace != 0u8 { pending_brace } else { 3u8 };
+                scopes.push(scope_kind);
+                pending_brace = 0u8;
+                attr = "";
+            } else if tok_is_punct(src, tok, 125u8) {
+                if scopes.len() > 0u64 {
+                    let _ = scopes.pop() ?? 0u8;
+                };
+                pending_brace = 0u8;
+                attr = "";
+            } else if tok_is_punct(src, tok, 59u8) {
+                pending_brace = 0u8;
+                attr = "";
+            };
+            continue
+        };
+        if tok.kind != K_KEYWORD { continue };
+        if tok_eq(src, tok, "import") {
+            let first_name = next_token(src, mut lx);
+            let name_tok = if is_import_kind(first_name, src) {
+                next_token(src, mut lx)
+            } else {
+                first_name
+            };
+            if name_tok.kind == K_IDENT {
+                let name = read_dotted_name(src, mut lx, name_tok);
+                emit_symbol(mut out, first, "import", name, tok.line, tok.col, "");
+                first = false;
+            };
+            attr = "";
+            pending_brace = 0u8;
+        } else if tok_eq(src, tok, "struct") || tok_eq(src, tok, "enum") ||
+            tok_eq(src, tok, "actor") || tok_eq(src, tok, "protocol") {
+            let name_tok = next_token(src, mut lx);
+            if name_tok.kind == K_IDENT {
+                emit_symbol(mut out, first, tok_text(src, tok), tok_text(src, name_tok),
+                    tok.line, tok.col, attr);
+                first = false;
+            };
+            attr = "";
+            pending_brace = 1u8;
+        } else if tok_eq(src, tok, "class") {
+            let nxt = peek_token(src, lx);
+            if nxt.kind == K_IDENT {
+                let name_tok = next_token(src, mut lx);
+                emit_symbol(mut out, first, "class", tok_text(src, name_tok),
+                    tok.line, tok.col, attr);
+                first = false;
+            };
+            if nxt.kind == K_IDENT { attr = "" };
+            pending_brace = 1u8;
+        } else if tok_eq(src, tok, "extension") {
+            let name_tok = next_token(src, mut lx);
+            if name_tok.kind == K_IDENT {
+                let name = read_dotted_name(src, mut lx, name_tok);
+                emit_symbol(mut out, first, "extension", name, tok.line, tok.col, attr);
+                first = false;
+            };
+            attr = "";
+            pending_brace = 1u8;
+        } else if tok_eq(src, tok, "func") {
+            let name_tok = next_token(src, mut lx);
+            if name_tok.kind == K_IDENT || name_tok.kind == K_KEYWORD || name_tok.kind == K_OPERATOR {
+                emit_symbol(mut out, first, "func", tok_text(src, name_tok), tok.line, tok.col, attr);
+                first = false;
+            };
+            attr = "";
+            pending_brace = 2u8;
+        } else if tok_eq(src, tok, "var") || tok_eq(src, tok, "let") {
+            let top = if scopes.len() == 0u64 { 0u8 } else { scopes[scopes.len() - 1u64] };
+            let name_tok = peek_token(src, lx);
+            if (top == 0u8 || top == 1u8) && name_tok.kind == K_IDENT {
+                let _ = next_token(src, mut lx);
+                emit_symbol(mut out, first, "property", tok_text(src, name_tok), tok.line, tok.col, attr);
+                first = false;
+            };
+            attr = "";
+            pending_brace = 3u8;
+        } else if tok_eq(src, tok, "if") || tok_eq(src, tok, "guard") ||
+            tok_eq(src, tok, "for") || tok_eq(src, tok, "while") ||
+            tok_eq(src, tok, "switch") || tok_eq(src, tok, "do") ||
+            tok_eq(src, tok, "catch") || tok_eq(src, tok, "else") ||
+            tok_eq(src, tok, "defer") || tok_eq(src, tok, "repeat") {
+            pending_brace = 3u8;
+        }
+    };
+    out.push("]");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SwiftUI, View and body detection
+
+fn imports_swiftui(src: [u8]) -> bool {
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if !tok_is_kw(src, tok, "import") { continue };
+        let first = next_token(src, mut lx);
+        let name_tok = if is_import_kind(first, src) {
+            next_token(src, mut lx)
+        } else {
+            first
+        };
+        if name_tok.kind != K_IDENT { continue };
+        let name = tok_text(src, name_tok);
+        if name == "SwiftUI" { return true };
+    };
+    false
+}
+
+fn view_type_names(src: [u8]) -> Vec<str> {
+    let names = Vec.new<str>();
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        let is_type = tok_is_kw(src, tok, "struct") || tok_is_kw(src, tok, "class") ||
+            tok_is_kw(src, tok, "enum") || tok_is_kw(src, tok, "actor") ||
+            tok_is_kw(src, tok, "protocol");
+        if !is_type { continue };
+        let name_tok = next_token(src, mut lx);
+        if name_tok.kind != K_IDENT { continue };
+        let name = tok_text(src, name_tok);
+        let in_header = true;
+        let after_colon = false;
+        let is_view = false;
+        while in_header {
+            let t = next_token(src, mut lx);
+            if t.kind == K_EOF { in_header = false }
+            else if tok_is_punct(src, t, 123u8) || tok_is_punct(src, t, 59u8) || tok_is_punct(src, t, 125u8) {
+                in_header = false
+            } else if tok_is_punct(src, t, 58u8) {
+                after_colon = true
+            } else if after_colon && t.kind == K_IDENT && tok_eq(src, t, "View") {
+                is_view = true
+            } else if tok_is_kw(src, t, "func") || tok_is_kw(src, t, "var") ||
+                tok_is_kw(src, t, "let") || tok_is_kw(src, t, "import") ||
+                tok_is_kw(src, t, "struct") || tok_is_kw(src, t, "class") ||
+                tok_is_kw(src, t, "enum") || tok_is_kw(src, t, "protocol") ||
+                tok_is_kw(src, t, "extension") {
+                in_header = false
+            }
+        };
+        if is_view { names.push(name) };
+    };
+    names
+}
+
+fn has_body_property(src: [u8]) -> bool {
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if !tok_is_kw(src, tok, "var") { continue };
+        let nxt = peek_token(src, lx);
+        if nxt.kind == K_IDENT && tok_eq(src, nxt, "body") { return true };
+    };
+    false
+}
+
+fn has_some_view(src: [u8]) -> bool {
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if !tok_is_kw(src, tok, "some") { continue };
+        let nxt = peek_token(src, lx);
+        if nxt.kind == K_IDENT && tok_eq(src, nxt, "View") { return true };
+    };
+    false
+}
+
+fn render_view_types(mut out: str, names: Vec<str>) {
+    out.push("[");
+    let i = 0u64;
+    while i < names.len() {
+        if i > 0u64 { out.push(",") };
+        push_json_text(mut out, names[i]);
+        i = i + 1u64;
+    };
+    out.push("]");
+}
+
+// ---------------------------------------------------------------------------
+// LOC and complexity metrics
+
+fn count_lines(src: [u8]) -> u64 {
+    if src.len() == 0u64 { return 0u64 }
+    let lines = 0u64;
+    let i = 0u64;
+    while i < src.len() {
+        let c = src[i];
+        if c == 13u8 {
+            if i + 1u64 < src.len() && src[i + 1u64] == 10u8 { i = i + 2u64 } else { i = i + 1u64 };
+            lines = lines + 1u64;
+        } else if c == 10u8 {
+            i = i + 1u64;
+            lines = lines + 1u64;
+        } else {
+            i = i + 1u64;
+        }
+    };
+    let last = src[src.len() - 1u64];
+    if last != 10u8 && last != 13u8 { lines = lines + 1u64 };
+    lines
+}
+
+fn mark_line_lines(mut flags: Vec<u8>, from: u64, to: u64, value: u8, replace: bool) {
+    let ln = from;
+    while ln <= to && ln < flags.len() {
+        if replace || flags[ln] == 0u8 { flags[ln] = value };
+        ln = ln + 1u64;
+    }
+}
+
+fn add_decision(mut scores: Vec<u64>) {
+    if scores.len() > 0u64 {
+        let idx = scores.len() - 1u64;
+        scores[idx] = scores[idx] + 1u64;
+    }
+}
+
+fn analyze_impl(src: [u8]) -> str {
+    let lines = count_lines(src);
+    let flags = Vec.new<u8>();
+    let blank_init = 0u64;
+    while blank_init < lines + 2u64 {
+        flags.push(0u8);
+        blank_init = blank_init + 1u64;
+    };
+    let tokens = 0u64;
+    let comments = 0u64;
+    let functions = 0u64;
+    let types = 0u64;
+    let extensions = 0u64;
+    let imports = 0u64;
+    let properties = 0u64;
+    let decisions = 0u64;
+    let depth = 0u64;
+    let max_nesting = 0u64;
+    let pending_func = false;
+    let func_depths = Vec.new<u64>();
+    let func_scores = Vec.new<u64>();
+    let max_func = 0u64;
+    let lx = Lex { pos: 0u64, line: 1u64, col: 1u64 };
+    while true {
+        let tok = next_token(src, mut lx);
+        if tok.kind == K_EOF { break }
+        if tok.kind == K_LINE_COMMENT || tok.kind == K_BLOCK_COMMENT {
+            comments = comments + 1u64;
+            mark_line_lines(mut flags, tok.line, tok.end_line, 1u8, false);
+            continue
+        };
+        tokens = tokens + 1u64;
+        mark_line_lines(mut flags, tok.line, tok.end_line, 2u8, true);
+        if tok.kind == K_PUNCT {
+            if tok_is_punct(src, tok, 123u8) {
+                depth = depth + 1u64;
+                if depth > max_nesting { max_nesting = depth };
+                if pending_func {
+                    func_depths.push(depth);
+                    func_scores.push(1u64);
+                    pending_func = false;
+                }
+            } else if tok_is_punct(src, tok, 125u8) {
+                if func_depths.len() > 0u64 && func_depths[func_depths.len() - 1u64] == depth {
+                    let score = func_scores.pop() ?? 1u64;
+                    if score > max_func { max_func = score };
+                    let _ = func_depths.pop() ?? 0u64;
+                };
+                if depth > 0u64 { depth = depth - 1u64 };
+                pending_func = false;
+            };
+        };
+        if tok.kind == K_KEYWORD {
+            let decision = tok_eq(src, tok, "if") || tok_eq(src, tok, "guard") ||
+                tok_eq(src, tok, "for") || tok_eq(src, tok, "while") ||
+                tok_eq(src, tok, "case") || tok_eq(src, tok, "catch") ||
+                tok_eq(src, tok, "repeat");
+            if decision {
+                decisions = decisions + 1u64;
+                add_decision(mut func_scores);
+            };
+            if tok_eq(src, tok, "func") {
+                functions = functions + 1u64;
+                pending_func = true;
+            } else if tok_eq(src, tok, "struct") || tok_eq(src, tok, "enum") ||
+                tok_eq(src, tok, "actor") || tok_eq(src, tok, "protocol") {
+                types = types + 1u64;
+                pending_func = false;
+            } else if tok_eq(src, tok, "class") {
+                let nxt = peek_token(src, lx);
+                if nxt.kind == K_IDENT { types = types + 1u64 };
+                pending_func = false;
+            } else if tok_eq(src, tok, "extension") {
+                extensions = extensions + 1u64;
+                pending_func = false;
+            } else if tok_eq(src, tok, "import") {
+                imports = imports + 1u64;
+                pending_func = false;
+            } else if tok_eq(src, tok, "var") || tok_eq(src, tok, "let") {
+                properties = properties + 1u64;
+                pending_func = false;
+            }
+        } else if tok.kind == K_OPERATOR {
+            if tok_eq(src, tok, "&&") || tok_eq(src, tok, "||") || tok_eq(src, tok, "??") {
+                decisions = decisions + 1u64;
+                add_decision(mut func_scores);
+            }
+        }
+    };
+    while func_scores.len() > 0u64 {
+        let score = func_scores.pop() ?? 1u64;
+        if score > max_func { max_func = score };
+        let _ = func_depths.pop() ?? 0u64;
+    };
+    let code_lines = 0u64;
+    let comment_lines = 0u64;
+    let blank_lines = 0u64;
+    let line_no = 1u64;
+    while line_no <= lines {
+        let f = flags[line_no];
+        if f == 2u8 { code_lines = code_lines + 1u64 }
+        else if f == 1u8 { comment_lines = comment_lines + 1u64 }
+        else { blank_lines = blank_lines + 1u64 };
+        line_no = line_no + 1u64;
+    };
+    let complexity = if tokens > 0u64 { 1u64 + decisions } else { 0u64 };
+    let views = view_type_names(src);
+    let swift_import = imports_swiftui(src);
+    let body = has_body_property(src);
+    let some_view = has_some_view(src);
+    let swiftui = swift_import || views.len() > 0u64 || (body && some_view);
+    let out = "";
+    out.push("{");
+    push_key_u64(mut out, "lines", lines);
+    out.push(",");
+    push_key_u64(mut out, "bytes", src.len());
+    out.push(",");
+    push_key_u64(mut out, "codeLines", code_lines);
+    out.push(",");
+    push_key_u64(mut out, "commentLines", comment_lines);
+    out.push(",");
+    push_key_u64(mut out, "blankLines", blank_lines);
+    out.push(",");
+    push_key_u64(mut out, "tokens", tokens);
+    out.push(",");
+    push_key_u64(mut out, "comments", comments);
+    out.push(",");
+    push_key_u64(mut out, "imports", imports);
+    out.push(",\"importsSwiftUI\":");
+    push_bool(mut out, swift_import);
+    out.push(",");
+    push_key_u64(mut out, "functions", functions);
+    out.push(",");
+    push_key_u64(mut out, "types", types);
+    out.push(",");
+    push_key_u64(mut out, "extensions", extensions);
+    out.push(",");
+    push_key_u64(mut out, "properties", properties);
+    out.push(",\"viewTypes\":");
+    render_view_types(mut out, views);
+    out.push(",\"hasViewType\":");
+    push_bool(mut out, views.len() > 0u64);
+    out.push(",\"hasBody\":");
+    push_bool(mut out, body);
+    out.push(",\"someView\":");
+    push_bool(mut out, some_view);
+    out.push(",\"swiftui\":");
+    push_bool(mut out, swiftui);
+    out.push(",");
+    push_key_u64(mut out, "complexity", complexity);
+    out.push(",");
+    push_key_u64(mut out, "maxFunctionComplexity", max_func);
+    out.push(",");
+    push_key_u64(mut out, "maxNesting", max_nesting);
+    out.push("}");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Exports
+
+@export("tokenize")
+pub fn tokenize(source: [u8], mut out: [u8]) -> u32 {
+    write_str(tokenize_impl(source), mut out)
+}
+
+@export("check_balanced")
+pub fn check_balanced(source: [u8], mut out: [u8]) -> u32 {
+    write_str(balanced_impl(source), mut out)
+}
+
+@export("is_balanced")
+pub fn is_balanced(source: [u8]) -> bool {
+    let text = balanced_impl(source);
+    let ok = text.starts_with("{\"ok\":true");
+    ok
+}
+
+@export("outline")
+pub fn outline(source: [u8], mut out: [u8]) -> u32 {
+    write_str(outline_impl(source), mut out)
+}
+
+@export("analyze")
+pub fn analyze(source: [u8], mut out: [u8]) -> u32 {
+    write_str(analyze_impl(source), mut out)
+}
+
+@export("is_swiftui")
+pub fn is_swiftui(source: [u8]) -> bool {
+    let views = view_type_names(source);
+    imports_swiftui(source) || views.len() > 0u64 ||
+        (has_body_property(source) && has_some_view(source))
+}
+
+@export("has_body")
+pub fn has_body(source: [u8]) -> bool {
+    has_body_property(source)
+}

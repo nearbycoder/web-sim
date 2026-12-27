@@ -2,6 +2,47 @@ import { swift, swiftCall, swiftValue, applyIntrinsic, short } from './swift-was
 import { Arm64 } from './cpu.mjs'
 import { resolveTypeReference } from './tuples.mjs'
 import { hex } from './image.mjs'
+import makeEngineBridges from '../wasm/ios-engine-bridges.mjs'
+
+// Pure Swift type/symbol classification and tuple-layout helpers from Blood.
+// Repeated metadata spellings are cached in JS after the first Blood lookup.
+const engine = makeEngineBridges({})
+const unsignedNames = new Map()
+function swiftIntegerUnsigned(name) {
+  let value = unsignedNames.get(name)
+  if (value === undefined) {
+    value = engine.swift_integer_is_unsigned(name ?? '')
+    if (unsignedNames.size < 4096) unsignedNames.set(name, value)
+  }
+  return value
+}
+const stringKinds = new Map()
+function swiftStringKind(name) {
+  let value = stringKinds.get(name)
+  if (value === undefined) {
+    value = Number(engine.swift_string_kind(name ?? ''))
+    if (stringKinds.size < 4096) stringKinds.set(name, value)
+  }
+  return value
+}
+const dataKinds = new Map()
+function swiftDataType(name) {
+  let value = dataKinds.get(name)
+  if (value === undefined) {
+    value = Number(engine.swift_data_kind(name ?? ''))
+    if (dataKinds.size < 4096) dataKinds.set(name, value)
+  }
+  return value
+}
+const nominalKeys = new Map()
+function swiftNominalKey(key) {
+  let value = nominalKeys.get(key)
+  if (value === undefined) {
+    value = engine.swift_nominal_key(String(key ?? ''))
+    if (nominalKeys.size < 4096) nominalKeys.set(key, value)
+  }
+  return value
+}
 
 // Swift's value witness tables describe how ARM64 code lays out, copies and
 // destroys values. Platform types here have a browser-side representation.
@@ -44,11 +85,17 @@ export class Swift extends Arm64 {
   }
   frameworkType(key,addr=0,size) {
     if (!addr && this.metadata.has(key)) return this.metadata.get(key)
-    const name=key.split(/[<:[ ]/)[0]
+    const name=swiftNominalKey(key)
     return swiftCall({guest:this,key,name},swift.framework_metadata,name,addr,key.endsWith('t>'),size!==undefined,size??0)
   }
   describe(p) {
     return this.typesByAddress.get(p)?.key || this.names.get(p) || this.descriptors.get(p)?.name || hex(p)
+  }
+  symbolCategory(name) {
+    return Number(engine.swift_symbol_category(String(name??'')))
+  }
+  isStdlibSymbol(name) {
+    return engine.swift_symbol_is_stdlib(String(name??''))
   }
   sizeOf(type) {
     const size=this.typesByAddress.get(type)?.size
@@ -224,7 +271,7 @@ function singleValueEncoder(vm,slot) {
 function decodePrimitiveInteger(vm,ptr,meta) {
   const name=meta?(vm.typeAt?.(meta)?.name||vm.describe(meta)):''
   const size=meta?vm.sizeOf(meta):8
-  const unsigned=name==='Su'||name.startsWith('UInt')||name.startsWith('s5UInt')||name.startsWith('s6UInt')
+  const unsigned=swiftIntegerUnsigned(name)
   if(size===1){const v=vm.byte(ptr);return unsigned?BigInt(v):BigInt(v>127?v-256:v)}
   if(size===2){const b=vm.read(ptr,2);const v=b[0]|(b[1]<<8);return unsigned?BigInt(v):BigInt(v>32767?v-65536:v)}
   if(size===4){const v=vm.u32(ptr);return unsigned?BigInt(v):BigInt(v|0)}
@@ -233,7 +280,8 @@ function decodePrimitiveInteger(vm,ptr,meta) {
 }
 function readContiguousBytes(vm,selfPtr,meta) {
   const name=meta?(vm.typeAt?.(meta)?.name||vm.describe(meta)):''
-  if(name==='Data'||name==='4DataV') {
+  const dataKind=swiftDataType(name)
+  if(dataKind===1) {
     const data=vm.data?.(vm.word(selfPtr),vm.word(selfPtr+8))
     if(data) {
       const tmp=vm.alloc(Math.max(1,data.length))
@@ -241,7 +289,7 @@ function readContiguousBytes(vm,selfPtr,meta) {
       return [tmp,data.length]
     }
   }
-  if(name.startsWith('CollectionOfOne')) return [selfPtr,1]
+  if(dataKind===2) return [selfPtr,1]
   const arr=vm.ptr(selfPtr)
   if(arr&&vm.allocations?.has(arr)) {
     const count=Number(vm.word(arr+16))
@@ -277,13 +325,13 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     for(let i=0;i<safeCount;i++) {
       const elemMeta=elemsPtr?vm.ptr(elemsPtr+i*8):0
       const sz=elemMeta?vm.sizeOf(elemMeta):8
-      const align=sz>=8?8:sz>=4?4:sz>=2?2:1
+      const align=Number(engine.swift_tuple_alignment(sz))
       if(align>maxAlign)maxAlign=align
-      offset=(offset+align-1)&~(align-1)
+      offset=Number(engine.swift_align_up(offset,align))
       entries.push([elemMeta,offset])
       offset+=sz
     }
-    const total=(offset+maxAlign-1)&~(maxAlign-1)
+    const total=Number(engine.swift_align_up(offset,maxAlign))
     const vwt=vm.makeVWT(total,0,maxAlign)
     vm.put(meta-8,vwt,0x301,safeCount,labels)
     for(let i=0;i<safeCount;i++) vm.put(meta+24+i*16,entries[i][0],entries[i][1])
@@ -349,7 +397,7 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     const copy=vm.alloc(Math.max(8,size))
     if(src)vm.copy(copy,src,size)
     const name=meta?(vm.typeAt?.(meta)?.name||vm.describe(meta)):''
-    const strVal=(name==='SS'||name==='String')&&src?vm.strAt(src):undefined
+    const strVal=swiftStringKind(name)===1&&src?vm.strAt(src):undefined
     const ref=vm.object('AnyHashable',{meta,witness,value:copy,size,strVal})
     if(out){vm.zeroBytes(out,40);vm.put(out,ref)}
   }],
@@ -400,7 +448,7 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     const lo=Math.min(b.length,decodeStrIdx(loRaw))
     const hi=Math.min(b.length,Math.max(lo,decodeStrIdx(hiRaw)))
     const name=repMeta?(vm.typeAt?.(repMeta)?.name||vm.describe(repMeta)):''
-    const rep=name==='Ss'||name==='Substring'?readSubstringAt(vm,repPtr):vm.strAt(repPtr)
+    const rep=swiftStringKind(name)===2?readSubstringAt(vm,repPtr):vm.strAt(repPtr)
     const next=utf8Dec.decode(b.subarray(0,lo))+rep+utf8Dec.decode(b.subarray(hi))
     vm.put(p,...vm.pair(next))
   }],
@@ -435,7 +483,8 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
   ['_$sSsySsxcSTRzSJ7ElementRtzlufC',vm=>{
     const src=vm.x(0),meta=vm.x(1),out=vm.x(8)
     const name=meta?(vm.typeAt?.(meta)?.name||vm.describe(meta)):''
-    const s=name==='Ss'||name==='Substring'?readSubstringAt(vm,src):(name==='SS'||name==='String'?vm.strAt(src):'')
+    const stringKind=swiftStringKind(name)
+    const s=stringKind===2?readSubstringAt(vm,src):(stringKind===1?vm.strAt(src):'')
     const [lo,hi]=vm.pair(s)
     const len=utf8Enc.encode(s).length
     if(out)vm.put(out,lo,hi,encodeStrIdx(0),encodeStrIdx(len))
@@ -504,13 +553,13 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
     const valPtr=vm.x(0),targetPtr=vm.x(1),valMeta=vm.x(2),targetMeta=vm.x(3)
     const valName=valMeta?(vm.typeAt?.(valMeta)?.name||vm.describe(valMeta)):''
     let text=''
-    if(valName==='SS'||valName==='String') text=vm.strAt(valPtr)
+    if(swiftStringKind(valName)===1) text=vm.strAt(valPtr)
     else if(valName==='Si'||valName==='Int') text=String(BigInt.asIntN(64,vm.word(valPtr)))
     else if(valName==='Sb'||valName==='Bool') text=vm.byte(valPtr)?'true':'false'
     else if(valName==='Sd'||valName==='Double') text=String(vm.view(valPtr,8).getFloat64(0,true))
     else text=valName||''
     const targetName=targetMeta?(vm.typeAt?.(targetMeta)?.name||vm.describe(targetMeta)):''
-    if(targetPtr&&(targetName==='SS'||targetName==='String'||targetName==='DefaultStringInterpolation')) {
+    if(targetPtr&&(swiftStringKind(targetName)===1||targetName==='DefaultStringInterpolation')) {
       const cur=vm.strAt(targetPtr)
       vm.put(targetPtr,...vm.pair(cur+text))
     }
@@ -639,8 +688,9 @@ export const SWIFT_STDLIB_DISPATCH=new Map([
   ['_$sSl5countSivgTj',vm=>{
     const self=vm.x(20),meta=vm.x(0)
     const name=meta?(vm.typeAt?.(meta)?.name||vm.describe(meta)):''
-    if(name==='SS'||name==='String'){vm.ret(vm.stringIndices(vm.strAt(self)).chars.length);return}
-    if(name==='Ss'||name==='Substring'){vm.ret(vm.stringIndices(readSubstringAt(vm,self)).chars.length);return}
+    const kind=swiftStringKind(name)
+    if(kind===1){vm.ret(vm.stringIndices(vm.strAt(self)).chars.length);return}
+    if(kind===2){vm.ret(vm.stringIndices(readSubstringAt(vm,self)).chars.length);return}
     const arr=self?vm.ptr(self):0
     if(arr&&vm.allocations?.has(arr)){vm.ret(vm.word(arr+16));return}
     vm.ret(0)

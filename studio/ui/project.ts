@@ -1,5 +1,8 @@
 import type { App } from '../../web/types'
 import { strToU8, zipSync } from 'fflate'
+import makeStudioUiMain from '../../runtime/wasm/studio-ui-main.mjs'
+
+const core=makeStudioUiMain({})
 
 export type Platform='ios'|'android'
 export type SourceMap=Record<string,string>
@@ -27,21 +30,22 @@ export async function request<T>(path:string,data?:unknown,signal?:AbortSignal):
 }
 
 export const template=(name:string)=>request<Project>('/studio/template/'+name)
-export const osOf=(path:string):Platform=>path.startsWith('android/')?'android':'ios'
-export const relative=(path:string)=>path.slice(path.indexOf('/')+1)
-export const label=(os:Platform)=>os==='ios'?'iOS':'Android'
+export const osOf=(path:string):Platform=>core.os_of(path) as Platform
+export const relative=(path:string)=>core.relative_path(path)
+export const label=(os:Platform)=>core.platform_label(os)
 export function source(workspace:Workspace,path:string) {
   return workspace[osOf(path)]?.[relative(path)]
 }
 export function contents({app,ios,android}:Workspace):Project {return {version:1,app,ios,android}}
 export function paths(project:Project,platform?:Platform) {
-  const rank=(name:string)=>/(^|\/)(MainActivity\.(java|kt)|ContentView\.swift)$/.test(name)?0:
-    /\.(kt|java|swift|m)$/.test(name)?1:name==='AndroidManifest.xml'?2:3
   return (platform?[platform]:['ios','android'] as Platform[]).flatMap(os=>
-    Object.keys(project[os]||{}).sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b)).map(file=>os+'/'+file))
+    Object.keys(project[os]||{})
+      .sort((a,b)=>core.path_rank(a)-core.path_rank(b)||a.localeCompare(b))
+      .map(file=>os+'/'+file))
 }
 export function draft(project:Project,trusted=true):Workspace {
-  const open=(['ios','android'] as Platform[]).flatMap(os=>paths(project,os).slice(0,1))
+  const open=core.initial_open(paths(project,'ios')[0]??'',paths(project,'android')[0]??'')
+    .split('\0').filter(Boolean)
   if(!open.length)throw new Error('No supported files in this project.')
   return {...project,key:crypto.randomUUID(),trusted,updated:0,focus:open[0],open,breakpoints:{}}
 }
@@ -60,9 +64,8 @@ export function sourceArchive(workspace:Workspace) {
 export async function newProject(name:string,id:string,ios:string,android:string) {
   const [objc,swift]=await Promise.all([template('blank'),template('modern')])
   const app={name:name.trim(),id:id.trim()}
-  if(!/^[A-Za-z][A-Za-z0-9 _-]{0,47}$/.test(app.name))throw new Error('Start with a letter and use letters, digits, spaces, underscores and dashes.')
-  if(!/^[A-Za-z][A-Za-z0-9]*(\.[A-Za-z][A-Za-z0-9]*)+$/.test(app.id))
-    throw new Error('Use a bundle ID such as dev.example.notes.')
+  const invalid=core.app_name_error(name)||core.bundle_id_error(id)
+  if(invalid)throw new Error(invalid)
   function replace(files:SourceMap|null) {
     if(!files)return null
     return Object.fromEntries(Object.entries(files).map(([file,body])=>[file,

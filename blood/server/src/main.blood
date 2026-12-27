@@ -108,6 +108,7 @@ struct Conn {
     close_after: bool
     dead: bool
     poll_writable: bool
+    ws: bool
     waiting: u8
     wait_session: str
     wait_cmd_id: str
@@ -134,6 +135,8 @@ struct Server {
     next_seq: u64
     next_mock: u64
     active_session: str
+    total_requests: u64
+    bytes_served: u64
 }
 
 fn now_ms() -> u64 {
@@ -173,6 +176,7 @@ fn new_conn(fd: i32) -> Conn {
         close_after: false,
         dead: false,
         poll_writable: false,
+        ws: false,
         waiting: 0u8,
         wait_session: "".clone(),
         wait_cmd_id: "".clone(),
@@ -1034,12 +1038,32 @@ fn route_static(mut c: Conn, req: server.http.Request, root: str, studio: bool) 
     let etag = server.http.etag_for(data.view_of());
     let ctype = server.http.content_type_for(found.clone());
     let cache = if ctype.starts_with("text/html") { "no-cache" } else { "public, max-age=3600" };
+    let total = data.len();
     let inm = server.http.header_value(req.headers, "if-none-match");
-    if !inm.is_empty() && (inm == etag || inm == "*" || inm.contains(etag.clone())) {
-        let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\n";
+    if !inm.is_empty() && server.http.etag_matches(inm, etag) {
+        let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\nAccept-Ranges: bytes\r\n";
         let resp = server.http.build_response(304u64, "", std.bytes.of_str(""), extra, req.keep_alive, req.method == "HEAD");
         send_http(mut c, req.keep_alive, resp);
         return
+    };
+    let range_header = server.http.header_value(req.headers, "range");
+    if !range_header.is_empty() {
+        match server.http.parse_range(range_header, total) {
+            .None => (),
+            .Unsatisfiable => {
+                let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */${total}\r\n";
+                let resp = server.http.build_response(416u64, "text/plain; charset=utf-8", std.bytes.of_str("Range Not Satisfiable\n"), extra, req.keep_alive, req.method == "HEAD");
+                send_http(mut c, req.keep_alive, resp);
+                return
+            },
+            .Satisfiable { start, end } => {
+                let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes ${start}-${end}/${total}\r\n";
+                let part = data.view_of()[start..end + 1u64];
+                let resp = server.http.build_response(206u64, ctype, part, extra, req.keep_alive, req.method == "HEAD");
+                send_http(mut c, req.keep_alive, resp);
+                return
+            },
+        };
     };
     let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\nAccept-Ranges: bytes\r\n";
     let resp = server.http.build_response(200u64, ctype, data.view_of(), extra, req.keep_alive, req.method == "HEAD");
@@ -1290,6 +1314,54 @@ fn handle_status(srv: Server, mut c: Conn, req: server.http.Request) {
     send_http(mut c, req.keep_alive, resp);
 }
 
+fn handle_metrics(srv: Server, mut c: Conn, req: server.http.Request) {
+    if req.method != "GET" && req.method != "HEAD" {
+        response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        return
+    };
+    let uptime = now_ms() - srv.started_ms;
+    let active = srv.sessions.len();
+    let depth = srv.events.len();
+    let body = "{\"ok\":true,\"uptimeMs\":${uptime},\"uptime_ms\":${uptime},\"uptime\":${uptime},\"totalRequests\":${srv.total_requests},\"requests\":${srv.total_requests},\"requestCount\":${srv.total_requests},\"activeSessions\":${active},\"sessions\":${active},\"sessionCount\":${active},\"eventBufferDepth\":${depth},\"eventBuffer\":${depth},\"eventDepth\":${depth},\"eventCount\":${depth},\"events\":${depth},\"bytesServed\":${srv.bytes_served},\"bytes_served\":${srv.bytes_served}}";
+    let resp = server.http.build_response(200u64, "application/json; charset=utf-8", std.bytes.of_str(body), "Cache-Control: no-store\r\n", req.keep_alive, req.method == "HEAD");
+    send_http(mut c, req.keep_alive, resp);
+}
+
+fn handle_ws_upgrade(mut c: Conn, req: server.http.Request) {
+    if req.method != "GET" {
+        response_text(mut c, req, 405u64, "Method Not Allowed\n");
+        return
+    };
+    let upgrade = server.http.ascii_lower(server.http.header_value(req.headers, "upgrade"));
+    let connection = server.http.ascii_lower(server.http.header_value(req.headers, "connection"));
+    let key = server.http.header_value(req.headers, "sec-websocket-key");
+    let version = server.http.header_value(req.headers, "sec-websocket-version").trim().clone();
+    if !upgrade.contains("websocket") || !connection.contains("upgrade") {
+        let resp = server.http.build_response(426u64, "text/plain; charset=utf-8", std.bytes.of_str("Upgrade Required\n"), "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nCache-Control: no-store\r\n", false, false);
+        send_http(mut c, false, resp);
+        return
+    };
+    if version != "13" {
+        let resp = server.http.build_response(426u64, "text/plain; charset=utf-8", std.bytes.of_str("Upgrade Required\n"), "Sec-WebSocket-Version: 13\r\nCache-Control: no-store\r\n", req.keep_alive, false);
+        send_http(mut c, req.keep_alive, resp);
+        return
+    };
+    if key.is_empty() {
+        response_text(mut c, req, 400u64, "Bad WebSocket Key\n");
+        return
+    };
+    let accept = server.ws.accept_key(key.trim());
+    let out = std.bytes.Bytes.with_capacity(256u64);
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n");
+    out.push_str("Upgrade: websocket\r\n");
+    out.push_str("Connection: Upgrade\r\n");
+    out.push_str("Sec-WebSocket-Accept: ${accept}\r\n");
+    out.push_str("\r\n");
+    c.outbox.push_bytes(out.view_of());
+    c.ws = true;
+    c.waiting = 0u8;
+}
+
 fn respond_local_result(mut c: Conn, req: server.http.Request, result: str) {
     let body = "{\"result\":${result}}";
     response_json_raw(mut c, req, 200u64, body);
@@ -1459,24 +1531,34 @@ fn route_control(mut srv: Server, mut c: Conn, req: server.http.Request, endpoin
 }
 
 fn route_request(mut srv: Server, mut c: Conn, req: server.http.Request, now: u64) needs { std.sys.Fs } {
-    if control_endpoint(req.path.clone()) is .Some(endpoint) {
+    srv.total_requests = srv.total_requests + 1u64;
+    let out_before = c.outbox.len();
+    if req.path == "/metrics" {
+        handle_metrics(srv, mut c, req);
+    } else if req.path == "/ws" {
+        handle_ws_upgrade(mut c, req);
+    } else if control_endpoint(req.path.clone()) is .Some(endpoint) {
         route_control(mut srv, mut c, req, endpoint, now);
-        return
-    };
-    if req.path.starts_with("/control/") || req.path == "/control" {
+    } else if req.path.starts_with("/control/") || req.path == "/control" {
         if !authorized(srv, req) {
             let resp = server.http.json_response(403u64, "{\"error\":\"Web Sim control authorization failed.\"}", false);
             send_http(mut c, false, resp);
         } else {
             response_for_error(mut c, req.keep_alive, 404u64, "Not found.");
         };
-        return
+    } else {
+        route_static(mut c, req, srv.root.clone(), srv.studio);
     };
-    route_static(mut c, req, srv.root.clone(), srv.studio);
+    let out_after = c.outbox.len();
+    if out_after > out_before {
+        let added = c.outbox.view_of()[out_before..out_after];
+        srv.bytes_served = srv.bytes_served + server.http.response_body_len(added);
+    };
 }
 
 // ---- Connection I/O -------------------------------------------------------
 
+@derive(Copy)
 enum IoStep {
     Moved { n: u64 }
     Blocked
@@ -1529,7 +1611,41 @@ fn flush_conn(mut c: Conn) needs { std.sys.Net } {
     if c.close_after && c.outbox.len() == 0u64 { c.dead = true }
 }
 
+fn process_ws_frames(mut c: Conn) {
+    loop {
+        if c.dead || c.close_after { break }
+        match server.ws.parse_frame(c.inbox.view_of()) {
+            .NeedMore => break,
+            .Bad => {
+                let close_payload = b"\x03\xea";
+                let close_frame = server.ws.encode_frame(8u8, close_payload, true);
+                c.outbox.push_bytes(close_frame.view_of());
+                c.close_after = true;
+                break
+            }
+            .Done { fin, opcode, payload, consumed } => {
+                c.inbox.consume(consumed);
+                if opcode == 8u8 {
+                    server.ws.append_frame(mut c.outbox, 8u8, payload.view_of(), true);
+                    c.close_after = true;
+                    break
+                } else if opcode == 9u8 {
+                    server.ws.append_frame(mut c.outbox, 10u8, payload.view_of(), true);
+                } else if opcode == 10u8 {
+                    // Unsolicited pong frames update liveness; no response required.
+                } else if opcode == 1u8 || opcode == 2u8 || opcode == 0u8 {
+                    server.ws.append_frame(mut c.outbox, opcode, payload.view_of(), fin);
+                };
+            }
+        };
+    };
+}
+
 fn process_input(mut srv: Server, mut c: Conn, now: u64) needs { std.sys.Fs } {
+    if c.ws {
+        process_ws_frames(mut c);
+        return
+    };
     loop {
         if c.dead || c.waiting != 0u8 || c.close_after { break }
         match server.http.read_request(mut c.inbox) {
@@ -1544,6 +1660,10 @@ fn process_input(mut srv: Server, mut c: Conn, now: u64) needs { std.sys.Fs } {
             }
             .Done { request, consumed: _ } => {
                 route_request(mut srv, mut c, request, now);
+                if c.ws {
+                    process_ws_frames(mut c);
+                    break
+                };
             }
         }
     }
@@ -2040,6 +2160,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         next_seq: 0u64,
         next_mock: 0u64,
         active_session: "".clone(),
+        total_requests: 0u64,
+        bytes_served: 0u64,
     };
     emit_event(mut srv, "server.started", "{\"port\":${bound_port},\"host\":${server.http.quoted(display.clone())},\"version\":${server.http.quoted(SERVER_VERSION)}}");
     let url_host = if display.contains(":") { "[${display}]" } else { display.clone() };

@@ -7,7 +7,7 @@ fn lower_ascii(text: str) -> str {
         let c = text.byte(i);
         if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) };
     };
-    try { out.to_str()? } catch { _ => text.clone() }
+    out.to_str() ?? text.clone()
 }
 
 pub fn failure_code(message: str) -> u8 {
@@ -31,6 +31,47 @@ fn http_err(resp_err: HttpBad) -> AppError {
     AppError { message: resp_err.message.clone(), code: 1u8 }
 }
 
+pub fn transient_http_message(message: str) -> bool {
+    let lower = lower_ascii(message);
+    lower.contains("offline") || lower.contains("connection closed") || lower.contains("failed while sending") ||
+        lower.contains("failed while reading") || lower.contains("timed out") || lower.contains("reset") ||
+        lower.contains("broken pipe")
+}
+
+pub fn retry_delay_ms(attempt: u64) -> u64 {
+    let delay = 50u64;
+    let i = 0u64;
+    while i < attempt && delay < 500u64 {
+        delay = delay * 2u64;
+        i = i + 1u64;
+    };
+    if delay > 500u64 { 500u64 } else { delay }
+}
+
+fn http_request_retry(method: str, url: Url, target: str, body: Option<str>, token: str, retries: u64) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { HttpBad } {
+    let attempt = 0u64;
+    while true {
+        let response: Option<HttpResponse> = try {
+            .Some(http_request(method, url, target, body, token)?)
+        } catch {
+            err => {
+                if attempt >= retries || !transient_http_message(err.message) {
+                    fail err
+                };
+                .None
+            },
+        };
+        match response {
+            .Some(resp) => return resp,
+            .None => {
+                std.time.sleep(std.time.millis(retry_delay_ms(attempt).to_i64()));
+                attempt = attempt + 1u64;
+            },
+        };
+    };
+    fail HttpBad { message: "Web Sim request failed." }
+}
+
 fn decode_api_response(resp: HttpResponse) -> J fails { AppError } {
     let text = try {
         std.bytes.to_str(resp.body.view_of())?
@@ -38,7 +79,7 @@ fn decode_api_response(resp: HttpResponse) -> J fails { AppError } {
         _ => fail AppError { message: "Invalid Web Sim response", code: 1u8 },
     };
     if resp.status < 200u64 || resp.status >= 300u64 {
-        let parsed_err: Option<J> = try { .Some(j_parse(text)?) } catch { _ => .None };
+        let parsed_err: Option<J> = try { .Some(j_parse(text)?) } catch { JsonBad { .. } => .None };
         if parsed_err is .Some(msg_obj) {
             match j_get(msg_obj, "error") {
                 .Some(.Str(e)) => {
@@ -106,32 +147,37 @@ fn number_query_text(v: J) -> str {
     }
 }
 
-fn get_with_fallback(url: Url, target: str, token: str, name: str, args: J) -> J needs { std.sys.Net, std.sys.Dns } fails { AppError } {
+fn get_with_fallback(url: Url, target: str, token: str, name: str, args: J, retries: u64) -> J needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { AppError } {
     let resp = try {
-        http_request("GET", url, target, Option.None, token)?
+        http_request_retry("GET", url, target, Option.None, token, retries)?
     } catch {
-        err => return api_post(url, token, name, args)?
+        err => {
+            if transient_http_message(err.message) {
+                fail http_err(err)
+            };
+            return api_post(url, token, name, args, retries)?
+        },
     };
     if resp.status == 404u64 || resp.status == 405u64 {
-        return api_post(url, token, name, args)?
+        return api_post(url, token, name, args, retries)?
     };
     decode_api_response(resp)?
 }
 
-fn api_post(url: Url, token: str, name: str, args: J) -> J needs { std.sys.Net, std.sys.Dns } fails { AppError } {
+fn api_post(url: Url, token: str, name: str, args: J, retries: u64) -> J needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { AppError } {
     let pairs = Vec.new<(str, J)>();
     pairs.push(("name", J.Str(name.clone())));
     pairs.push(("args", j_clone(args)));
     let body = j_encode(J.Obj(pairs));
     let resp = try {
-        http_request("POST", url, "/control/command", .Some(body), token)?
+        http_request_retry("POST", url, "/control/command", .Some(body), token, retries)?
     } catch {
         err => fail http_err(err),
     };
     decode_api_response(resp)?
 }
 
-pub fn api_command(endpoint_url: str, token: str, name: str, args: J) -> J needs { std.sys.Env, std.sys.Net, std.sys.Dns } fails { AppError } {
+pub fn api_command_with_retry(endpoint_url: str, token: str, name: str, args: J, retries: u64) -> J needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { AppError } {
     let url = parse_url_err(endpoint_url)?;
     if name == "status" {
         let query = "";
@@ -139,8 +185,8 @@ pub fn api_command(endpoint_url: str, token: str, name: str, args: J) -> J needs
             .Some(.Str(session)) => query_add(mut query, "session", session),
             _ => (),
         };
-        let target = if query.is_empty() { "/control/status".clone() } else { "/control/status?${query[1..query.len()].clone()}" };
-        return get_with_fallback(url, target, token, name, args)?
+        let target = if query.is_empty() { "/control/status" } else { "/control/status?${query[1..query.len()].clone()}" };
+        return get_with_fallback(url, target, token, name, args, retries)?
     };
     if name == "events" {
         let query = "";
@@ -160,8 +206,12 @@ pub fn api_command(endpoint_url: str, token: str, name: str, args: J) -> J needs
             .Some(.Str(session)) => query_add(mut query, "session", session),
             _ => (),
         };
-        let target = if query.is_empty() { "/control/events".clone() } else { "/control/events?${query[1..query.len()].clone()}" };
-        return get_with_fallback(url, target, token, name, args)?
+        let target = if query.is_empty() { "/control/events" } else { "/control/events?${query[1..query.len()].clone()}" };
+        return get_with_fallback(url, target, token, name, args, retries)?
     };
-    api_post(url, token, name, args)?
+    api_post(url, token, name, args, retries)?
+}
+
+pub fn api_command(endpoint_url: str, token: str, name: str, args: J) -> J needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { AppError } {
+    api_command_with_retry(endpoint_url, token, name, args, 0u64)?
 }

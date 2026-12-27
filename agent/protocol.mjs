@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import { agent } from './rules.mjs';
 import makeProtocol from '../runtime/wasm/protocol.mjs';
+import makeAgentProtocolCore from '../runtime/wasm/agent-protocol-core.mjs';
 import { oilRefs } from '../runtime/oil-refs.mjs';
+
+const core = makeAgentProtocolCore({});
+const asText = value => typeof value === 'string' ? value : String(value);
+const requireValid = issue => { if (issue) throw new Error(issue); };
 
 // Keep the concrete Zod types available to the CLI and to MCP schema
 // discovery. The Oil declaration is shared with server-side validation.
@@ -19,38 +24,21 @@ const builtins = {
   payload: z.record(z.string(),z.unknown()),
   steps: z.array(z.record(z.string(),z.unknown())).min(1).max(200),
 };
-const extraSyntax = {
-  open_url: 'url',
-  clipboard: 'action text',
-  clear_data: 'app',
-  pinch: 'scale cx cy',
-  motion: 'preset',
-  logs: 'kind',
-  picker_respond: 'sample',
-  record: 'action',
-  batch: 'steps',
-  network_mock: 'action',
-};
-const extraBoolFlags = new Set(['enrolled', 'match', 'fail', 'cancel', 'framed', 'detailed', 'tree', 'bounds', 'stop', 'regex']);
-const extraNumberFields = new Set([
-  'scale', 'cx', 'cy', 'rotation',
-  'ax', 'ay', 'az', 'gx', 'gy', 'gz', 'roll', 'pitch', 'yaw',
-  'count', 'status', 'delayMs', 'speed',
-]);
 const {refs, pin, access, value} = oilRefs({preserveNull:true});
 const protocol = makeProtocol({
   ...agent, ...access,
-  kebab: i => pin(refs[i].replace(/[A-Z]/g, m => '-' + m.toLowerCase())),
-  padded: (i, width) => pin(refs[i].padEnd(width)),
-  flag_alias: i => pin(agent.flag_alias(refs[i])),
-  flag_type: i => pin(extraBoolFlags.has(refs[i]) ? 'boolean' : agent.flag_type(refs[i])),
-  syntax: i => pin(extraSyntax[refs[i]] ?? agent.syntax(refs[i])),
-  positionals: i => pin((extraSyntax[refs[i]] ?? agent.syntax(refs[i])).split(' ')),
-  option_use: (i, set) => pin(agent.option_use(refs[i], set)),
-  field_type: i => pin(extraNumberFields.has(refs[i]) ? 'number' : agent.field_type(refs[i])),
-  inherit_session: (i, explicit, fallback) => agent.inherit_session(refs[i], explicit, fallback),
-  number_value: i => pin(Number(refs[i])),
-  cli_angle: i => pin(agent.cli_angle(refs[i])),
+  kebab: i => pin(core.kebab(asText(refs[i]))),
+  padded: (i, width) => pin(core.padded(asText(refs[i]), width)),
+  flag_alias: i => pin(core.flag_alias(asText(refs[i]))),
+  flag_type: i => pin(core.flag_type(asText(refs[i]))),
+  syntax: i => pin(core.syntax(asText(refs[i]))),
+  positionals: i => pin(core.positionals(asText(refs[i])).split(' ')),
+  option_use: (i, set) => pin(core.option_use(asText(refs[i]), !!set)),
+  field_type: i => pin(core.field_type(asText(refs[i]))),
+  inherit_session: (i, explicit, fallback) =>
+    core.inherit_session(asText(refs[i]), !!explicit, !!fallback),
+  number_value: i => pin(core.number_value(asText(refs[i]))),
+  cli_angle: i => pin(core.cli_angle(asText(refs[i]))),
   parse_json: i => pin(JSON.parse(refs[i])),
   cli_error: i => { throw new Error(refs[i]); },
   builtin: name => pin(builtins[name]),
@@ -58,9 +46,12 @@ const protocol = makeProtocol({
   describe: (field, help) => pin(refs[field].describe(help)),
   strict: fields => pin(z.strictObject(refs[fields])),
   choices: names => pin(z.enum(names.split('|'))),
-  string_field: (low, high) => pin((low ? z.string().min(low) : z.string()).max(high)),
-  integer_field: (low, high) => pin(z.number().int().min(low).max(high)),
-  decimal_field: (low, high, unit) => pin(z.number().min(low/unit).max(high/unit)),
+  string_field: (low, high) => pin((low ? z.string().min(low) : z.string()).max(high)
+    .refine(s => core.string_length_valid(s.length, low, high))),
+  integer_field: (low, high) => pin(z.number().int().min(low).max(high)
+    .refine(n => core.integer_in_range(n, low, high))),
+  decimal_field: (low, high, unit) => pin(z.number().min(low / unit).max(high / unit)
+    .refine(n => core.decimal_in_range(n, low, high, unit))),
   number_default: (i, n) => pin(refs[i].default(n)),
   bool_default: (i, b) => pin(refs[i].default(b)),
   choice_default: (i, v) => pin(refs[i].default(v)),
@@ -69,99 +60,77 @@ const protocol = makeProtocol({
     refs[list][name] = {description, schema:z.strictObject(refs[fields]), read};
   },
 });
-export const commands = value(protocol.declarations);
+const commands = value(protocol.declarations);
 export const cliConfig = () => value(protocol.cli_config, commands);
 export const cliHelp = name => value(protocol.help, commands, name);
 export const cliArguments = (name, args, values, flags, fallback) =>
   value(protocol.arguments, name, args, values, flags, fallback);
+export { commands };
 export function cliInvocation(name, help, positionals) {
-  if (!name || help || name === 'help') return 'help';
-  if (Object.hasOwn(extraSyntax, name)) {
-    const max = extraSyntax[name].split(' ').filter(Boolean).length;
-    return positionals > max ? 'unexpected' : 'command';
-  }
-  return agent.invocation(name, help, positionals);
+  return core.invocation(asText(name ?? ''), !!help, positionals ?? 0);
 }
 
 export function parseCommand(name, args) {
-  if (typeof name !== 'string' || !Object.hasOwn(commands, name)) throw new Error('Unknown Web Sim command: ' + name);
+  if (typeof name !== 'string' || !core.command_known(name) || !Object.hasOwn(commands, name)) {
+    throw new Error('Unknown Web Sim command: ' + name);
+  }
   const parsed = commands[name].schema.parse(args);
   const error = agent.argument_error(name,parsed.action||'',parsed.x!==undefined,parsed.y!==undefined,!!parsed.label);
   if (error) throw new Error(error);
-  if (name === 'clipboard' && parsed.action === 'set' && parsed.text === undefined) {
-    throw new Error('clipboard set requires text.');
+  if (name === 'clipboard') {
+    requireValid(core.clipboard_error(parsed.action || '', parsed.text !== undefined));
   }
-  if (name === 'open_url' && !URL.canParse(parsed.url) && !/^[a-z][a-z0-9+.-]*:/i.test(parsed.url)) {
-    throw new Error('Invalid URL for open_url.');
+  if (name === 'open_url') {
+    requireValid(core.open_url_error(String(parsed.url ?? ''), URL.canParse(parsed.url)));
   }
   if (name === 'biometrics') {
-    const outcomes = [parsed.match !== undefined, parsed.fail === true, parsed.cancel === true].filter(Boolean).length;
-    if (outcomes > 1) throw new Error('Specify at most one biometric action (match, fail, or cancel).');
+    requireValid(core.biometrics_error(parsed.match !== undefined, parsed.fail === true, parsed.cancel === true));
   }
-  if (name === 'pinch' && (parsed.cx !== undefined) !== (parsed.cy !== undefined)) {
-    throw new Error('pinch requires both cx and cy when specifying a center.');
+  if (name === 'pinch') {
+    requireValid(core.pinch_error(parsed.cx !== undefined, parsed.cy !== undefined));
   }
   if (name === 'picker_respond') {
-    const hasSample = parsed.sample !== undefined;
-    const hasFile = parsed.file !== undefined || parsed.dataBase64 !== undefined;
-    const hasCancel = parsed.cancel === true;
-    if ([hasSample, hasFile, hasCancel].filter(Boolean).length !== 1) {
-      throw new Error('picker_respond requires exactly one of sample, file, or cancel.');
-    }
+    requireValid(core.picker_respond_error(
+      parsed.sample !== undefined,
+      parsed.file !== undefined || parsed.dataBase64 !== undefined,
+      parsed.cancel === true,
+    ));
   }
   if (name === 'screenshot') {
-    if (parsed.diffOut !== undefined && parsed.compare === undefined) {
-      throw new Error('screenshot diffOut requires compare.');
-    }
+    requireValid(core.screenshot_error(parsed.diffOut !== undefined, parsed.compare !== undefined));
   }
   if (name === 'assert') {
     const conditions = [parsed.text, parsed.label, parsed.absent, parsed.count, parsed.runtime, parsed.orientation]
       .filter(value => value !== undefined).length;
-    if (conditions === 0) {
-      throw new Error('assert requires at least one condition: text, label, absent, count, runtime, or orientation.');
-    }
+    requireValid(core.assert_error(conditions));
   }
   if (name === 'batch') {
-    if (!Array.isArray(parsed.steps) || parsed.steps.length === 0) {
-      throw new Error('batch requires a nonempty steps array.');
-    }
-    for (const [index, step] of parsed.steps.entries()) {
+    const steps = Array.isArray(parsed.steps) ? parsed.steps : [];
+    requireValid(core.batch_error(Array.isArray(parsed.steps), steps.length));
+    for (const [index, step] of steps.entries()) {
       const position = index + 1;
-      if (!step || typeof step !== 'object' || Array.isArray(step)) {
-        throw new Error(`batch step ${position} must be an object with a command.`);
-      }
-      if (typeof step.command !== 'string' || step.command.trim() === '') {
-        throw new Error(`batch step ${position} is missing a command.`);
-      }
-      if (!Object.hasOwn(commands, step.command)) {
-        throw new Error(`batch step ${position} has unknown command: ${step.command}`);
-      }
-      if (step.command === 'batch') {
-        throw new Error(`batch step ${position} cannot nest another batch.`);
-      }
-      if (step.args !== undefined && (!step.args || typeof step.args !== 'object' || Array.isArray(step.args))) {
-        throw new Error(`batch step ${position} args must be an object.`);
-      }
+      const objectOk = !!step && typeof step === 'object' && !Array.isArray(step);
+      const command = objectOk && typeof step.command === 'string' ? step.command : '';
+      const hasCommand = objectOk && typeof step.command === 'string';
+      const hasArgs = objectOk && step.args !== undefined;
+      const argsOk = !!step?.args && typeof step.args === 'object' && !Array.isArray(step.args);
+      requireValid(core.batch_step_issue(position, objectOk, hasCommand, command, hasArgs, argsOk));
     }
-  }
-  if (name === 'audit') {
-    // No extra arguments beyond session; validated by the strict schema.
   }
   if (name === 'network_mock') {
-    if (parsed.action === 'add' || parsed.action === 'register') {
-      if (!parsed.url || parsed.url.trim() === '') throw new Error('network_mock add requires url.');
-      if (parsed.matchMode === 'regex' || parsed.regex === true) {
-        try { new RegExp(parsed.url); }
-        catch { throw new Error('network_mock url is not a valid regular expression.'); }
-      }
-    }
+    requireValid(core.network_mock_error(
+      parsed.action || '',
+      parsed.url || '',
+      parsed.matchMode || '',
+      parsed.regex === true,
+    ));
   }
   if (name === 'location') {
-    if (!parsed.stop) {
-      const route = typeof parsed.route === 'string' ? parsed.route.trim() : '';
-      const gpx = typeof parsed.gpx === 'string' ? parsed.gpx.trim() : '';
-      if (!route && !gpx) throw new Error('location requires route or stop.');
-    }
+    requireValid(core.location_error(
+      parsed.stop === true,
+      typeof parsed.route === 'string' ? parsed.route : '',
+      typeof parsed.gpx === 'string' ? parsed.gpx : '',
+    ));
   }
   return parsed;
 }

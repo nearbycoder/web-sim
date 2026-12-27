@@ -1,0 +1,2471 @@
+// Pure zero-unsafe, zero-host-import JSON engine for Web Sim.
+// Implements strict RFC 8259 JSON parsing and validation with byte/line/col
+// diagnostics, RFC 8785 JCS canonical serialization, RFC 6901 JSON Pointer,
+// RFC 6902 JSON Patch and a Draft-07 JSON Schema validator subset.
+// All state lives in caller-created local arenas; there is no global state.
+namespace json_schema_core;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { sz_add_byte(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+const NONE_NODE: u64 = 18446744073709551615u64;
+
+const K_NULL: u8 = 0u8;
+const K_FALSE: u8 = 1u8;
+const K_TRUE: u8 = 2u8;
+const K_NUM: u8 = 3u8;
+const K_STR: u8 = 4u8;
+const K_ARR: u8 = 5u8;
+const K_OBJ: u8 = 6u8;
+
+// Parser error codes.
+const E_EOF: u64 = 1u64;
+const E_TOKEN: u64 = 2u64;
+const E_LITERAL: u64 = 3u64;
+const E_NUMBER: u64 = 4u64;
+const E_RANGE: u64 = 5u64;
+const E_UNTERM_STR: u64 = 6u64;
+const E_ESCAPE: u64 = 7u64;
+const E_UNICODE: u64 = 8u64;
+const E_CONTROL: u64 = 9u64;
+const E_UTF8: u64 = 10u64;
+const E_TRAILING: u64 = 11u64;
+const E_DEPTH: u64 = 12u64;
+const E_TRAILING_COMMA: u64 = 13u64;
+const E_SEPARATOR: u64 = 14u64;
+const E_COLON: u64 = 15u64;
+const E_KEY: u64 = 16u64;
+
+// Patch modes and update errors.
+const MODE_ADD: u64 = 0u64;
+const MODE_REPLACE: u64 = 1u64;
+const U_MISSING: u64 = 1u64;
+const U_BAD_INDEX: u64 = 2u64;
+const U_PARENT: u64 = 3u64;
+const U_RANGE: u64 = 4u64;
+const U_ROOT_REMOVE: u64 = 5u64;
+
+@derive(Copy)
+struct Node {
+    kind: u8,
+    start: u64,
+    len: u64,
+    num: f64,
+}
+
+@derive(Copy)
+struct Member {
+    koff: u64,
+    klen: u64,
+    val: u64,
+}
+
+struct Store {
+    nodes: Vec<Node>,
+    kids: Vec<u64>,
+    members: Vec<Member>,
+    pool: Vec<u8>,
+}
+
+struct Parser {
+    src: [u8],
+    pos: u64,
+    line: u64,
+    col: u64,
+    err: u64,
+    eb: u64,
+    el: u64,
+    ec: u64,
+}
+
+@derive(Copy)
+struct Outcome {
+    ok: bool,
+    root: u64,
+    err: u64,
+    byte: u64,
+    line: u64,
+    col: u64,
+}
+
+@derive(Copy)
+struct Token {
+    off: u64,
+    len: u64,
+}
+
+struct Pointer {
+    pool: Vec<u8>,
+    toks: Vec<Token>,
+    ok: bool,
+}
+
+@derive(Copy)
+struct Lookup {
+    found: bool,
+    node: u64,
+    bad_index: bool,
+}
+
+@derive(Copy)
+struct Update {
+    ok: bool,
+    node: u64,
+    removed: u64,
+    err: u64,
+}
+
+struct SchemaErr {
+    path: str,
+    keyword: str,
+    message: str,
+}
+
+// ---------------------------------------------------------------------------
+// Store helpers
+
+@inline(never)
+priv fn store_new() -> Store {
+    Store {
+        nodes: Vec.new<Node>(),
+        kids: Vec.new<u64>(),
+        members: Vec.new<Member>(),
+        pool: Vec.new<u8>(),
+    }
+}
+
+@inline(never)
+priv fn node_add(mut s: Store, kind: u8, start: u64, len: u64, num: f64) -> u64 {
+    let id = s.nodes.len();
+    s.nodes.push(Node { kind: kind, start: start, len: len, num: num });
+    id
+}
+
+@inline(never)
+priv fn pool_eq_range(s: Store, aoff: u64, alen: u64, boff: u64, blen: u64) -> bool {
+    if alen != blen { return false }
+    let i = 0u64;
+    while i < alen {
+        if s.pool[aoff + i] != s.pool[boff + i] { return false };
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn pool_eq_lit(s: Store, off: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() { return false }
+    let i = 0u64;
+    while i < len {
+        if s.pool[off + i] != lit.byte(i) { return false };
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn str_eq_lit(text: str, lit: str) -> bool {
+    if text.len() != lit.len() { return false }
+    let i = 0u64;
+    while i < text.len() {
+        if text.byte(i) != lit.byte(i) { return false };
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn write_bytes(b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    let data = b.view_of();
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    let i = 0u64;
+    while i < count {
+        out[i] = data[i];
+        i += 1u64
+    };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn hex_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+@inline(never)
+priv fn push_json_text(mut b: std.bytes.Bytes, text: str) {
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { sz_add_str(mut b, "\\\"") }
+        else if c == 92u8 { sz_add_str(mut b, "\\\\") }
+        else if c == 8u8 { sz_add_str(mut b, "\\b") }
+        else if c == 12u8 { sz_add_str(mut b, "\\f") }
+        else if c == 10u8 { sz_add_str(mut b, "\\n") }
+        else if c == 13u8 { sz_add_str(mut b, "\\r") }
+        else if c == 9u8 { sz_add_str(mut b, "\\t") }
+        else if c < 32u8 {
+            sz_add_str(mut b, "\\u00");
+            sz_add_byte(mut b, hex_lower(c / 16u8));
+            sz_add_byte(mut b, hex_lower(c % 16u8));
+        } else {
+            sz_add_byte(mut b, c);
+        };
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+
+@inline(never)
+priv fn err_name(code: u64) -> str {
+    if code == E_EOF { "unexpected_end" }
+    else if code == E_TOKEN { "unexpected_token" }
+    else if code == E_LITERAL { "invalid_literal" }
+    else if code == E_NUMBER { "invalid_number" }
+    else if code == E_RANGE { "number_out_of_range" }
+    else if code == E_UNTERM_STR { "unterminated_string" }
+    else if code == E_ESCAPE { "invalid_escape" }
+    else if code == E_UNICODE { "invalid_unicode_escape" }
+    else if code == E_CONTROL { "unescaped_control_character" }
+    else if code == E_UTF8 { "invalid_utf8" }
+    else if code == E_TRAILING { "trailing_characters" }
+    else if code == E_DEPTH { "nesting_too_deep" }
+    else if code == E_TRAILING_COMMA { "trailing_comma" }
+    else if code == E_SEPARATOR { "expected_separator" }
+    else if code == E_COLON { "expected_colon" }
+    else if code == E_KEY { "expected_property_name" }
+    else { "invalid_json" }
+}
+
+@inline(never)
+priv fn err_message(code: u64) -> str {
+    if code == E_EOF { "unexpected end of JSON input" }
+    else if code == E_TOKEN { "unexpected token" }
+    else if code == E_LITERAL { "invalid literal" }
+    else if code == E_NUMBER { "invalid number" }
+    else if code == E_RANGE { "number is outside the finite IEEE 754 range" }
+    else if code == E_UNTERM_STR { "unterminated string" }
+    else if code == E_ESCAPE { "invalid escape sequence" }
+    else if code == E_UNICODE { "invalid Unicode escape or unpaired surrogate" }
+    else if code == E_CONTROL { "unescaped control character in string" }
+    else if code == E_UTF8 { "invalid UTF-8 sequence" }
+    else if code == E_TRAILING { "unexpected characters after JSON value" }
+    else if code == E_DEPTH { "maximum nesting depth exceeded" }
+    else if code == E_TRAILING_COMMA { "trailing comma is not allowed" }
+    else if code == E_SEPARATOR { "expected ',' or closing delimiter" }
+    else if code == E_COLON { "expected ':' after object key" }
+    else if code == E_KEY { "expected double-quoted object key" }
+    else { "invalid JSON" }
+}
+
+@inline(never)
+priv fn set_err(mut p: Parser, code: u64, byte: u64, line: u64, col: u64) {
+    if p.err == 0u64 {
+        p.err = code;
+        p.eb = byte;
+        p.el = line;
+        p.ec = col;
+    }
+}
+
+@inline(never)
+priv fn at_end(p: Parser) -> bool {
+    p.pos >= p.src.len()
+}
+
+@inline(never)
+priv fn peek(p: Parser) -> u8 {
+    if p.pos < p.src.len() { p.src[p.pos] } else { 0u8 }
+}
+
+@inline(never)
+priv fn bump(mut p: Parser) -> u8 {
+    let c = p.src[p.pos];
+    p.pos = p.pos + 1u64;
+    if c == 10u8 {
+        p.line = p.line + 1u64;
+        p.col = 1u64;
+    } else {
+        p.col = p.col + 1u64;
+    };
+    c
+}
+
+@inline(never)
+priv fn skip_ws(mut p: Parser) {
+    let more = true;
+    while more && p.pos < p.src.len() {
+        let c = p.src[p.pos];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            let _ = bump(mut p);
+        } else {
+            more = false;
+        }
+    }
+}
+
+@inline(never)
+priv fn is_digit_byte(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+@inline(never)
+priv fn is_hex_byte(c: u8) -> bool {
+    is_digit_byte(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+@inline(never)
+priv fn hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else { (c - 87u8).to_u64() }
+}
+
+@inline(never)
+priv fn utf8_cont(b: u8) -> bool {
+    b >= 128u8 && b <= 191u8
+}
+
+@inline(never)
+priv fn utf8_len(src: [u8], at: u64) -> u64 {
+    let n = src.len();
+    if at >= n { return 0u64 };
+    let b0 = src[at];
+    if b0 < 128u8 { return 1u64 };
+    if b0 >= 194u8 && b0 <= 223u8 {
+        if at + 1u64 >= n || !utf8_cont(src[at + 1u64]) { return 0u64 };
+        return 2u64
+    };
+    if b0 == 224u8 {
+        if at + 2u64 >= n { return 0u64 };
+        let b1 = src[at + 1u64];
+        if b1 < 160u8 || b1 > 191u8 || !utf8_cont(src[at + 2u64]) { return 0u64 };
+        return 3u64
+    };
+    if b0 >= 225u8 && b0 <= 236u8 {
+        if at + 2u64 >= n { return 0u64 };
+        if !utf8_cont(src[at + 1u64]) || !utf8_cont(src[at + 2u64]) { return 0u64 };
+        return 3u64
+    };
+    if b0 == 237u8 {
+        if at + 2u64 >= n { return 0u64 };
+        let b1 = src[at + 1u64];
+        if b1 < 128u8 || b1 > 159u8 || !utf8_cont(src[at + 2u64]) { return 0u64 };
+        return 3u64
+    };
+    if b0 >= 238u8 && b0 <= 239u8 {
+        if at + 2u64 >= n { return 0u64 };
+        if !utf8_cont(src[at + 1u64]) || !utf8_cont(src[at + 2u64]) { return 0u64 };
+        return 3u64
+    };
+    if b0 == 240u8 {
+        if at + 3u64 >= n { return 0u64 };
+        let b1 = src[at + 1u64];
+        if b1 < 144u8 || b1 > 191u8 || !utf8_cont(src[at + 2u64]) ||
+            !utf8_cont(src[at + 3u64]) { return 0u64 };
+        return 4u64
+    };
+    if b0 >= 241u8 && b0 <= 243u8 {
+        if at + 3u64 >= n { return 0u64 };
+        if !utf8_cont(src[at + 1u64]) || !utf8_cont(src[at + 2u64]) ||
+            !utf8_cont(src[at + 3u64]) { return 0u64 };
+        return 4u64
+    };
+    if b0 == 244u8 {
+        if at + 3u64 >= n { return 0u64 };
+        let b1 = src[at + 1u64];
+        if b1 < 128u8 || b1 > 143u8 || !utf8_cont(src[at + 2u64]) ||
+            !utf8_cont(src[at + 3u64]) { return 0u64 };
+        return 4u64
+    };
+    0u64
+}
+
+@inline(never)
+priv fn store_push_cp(mut s: Store, cp: u64) {
+    if cp < 128u64 {
+        s.pool.push(cp.to_u8())
+    } else if cp < 2048u64 {
+        s.pool.push((192u64 + cp / 64u64).to_u8());
+        s.pool.push((128u64 + cp % 64u64).to_u8())
+    } else if cp < 65536u64 {
+        s.pool.push((224u64 + cp / 4096u64).to_u8());
+        s.pool.push((128u64 + (cp / 64u64) % 64u64).to_u8());
+        s.pool.push((128u64 + cp % 64u64).to_u8())
+    } else {
+        s.pool.push((240u64 + cp / 262144u64).to_u8());
+        s.pool.push((128u64 + (cp / 4096u64) % 64u64).to_u8());
+        s.pool.push((128u64 + (cp / 64u64) % 64u64).to_u8());
+        s.pool.push((128u64 + cp % 64u64).to_u8())
+    }
+}
+
+@inline(never)
+priv fn parse_u_escape(mut p: Parser, bs_byte: u64, bs_line: u64, bs_col: u64) -> u64 {
+    let cp = 0u64;
+    let i = 0u64;
+    while i < 4u64 {
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return 0u64
+        };
+        let c = peek(p);
+        if !is_hex_byte(c) {
+            set_err(mut p, E_UNICODE, p.pos, p.line, p.col);
+            return 0u64
+        };
+        cp = cp * 16u64 + hex_value(c);
+        let _ = bump(mut p);
+        i += 1u64
+    };
+    if cp >= 55296u64 && cp <= 56319u64 {
+        // High surrogate must be followed by a low-surrogate escape.
+        if p.pos + 1u64 >= p.src.len() || p.src[p.pos] != 92u8 ||
+            p.src[p.pos + 1u64] != 117u8 {
+            set_err(mut p, E_UNICODE, bs_byte, bs_line, bs_col);
+            return 0u64
+        };
+        let _ = bump(mut p);
+        let _ = bump(mut p);
+        let low = 0u64;
+        let j = 0u64;
+        while j < 4u64 {
+            if at_end(p) {
+                set_err(mut p, E_EOF, p.pos, p.line, p.col);
+                return 0u64
+            };
+            let c = peek(p);
+            if !is_hex_byte(c) {
+                set_err(mut p, E_UNICODE, p.pos, p.line, p.col);
+                return 0u64
+            };
+            low = low * 16u64 + hex_value(c);
+            let _ = bump(mut p);
+            j += 1u64
+        };
+        if low < 56320u64 || low > 57343u64 {
+            set_err(mut p, E_UNICODE, bs_byte, bs_line, bs_col);
+            return 0u64
+        };
+        let full = 65536u64 + (cp - 55296u64) * 1024u64 + (low - 56320u64);
+        return full
+    };
+    if cp >= 56320u64 && cp <= 57343u64 {
+        set_err(mut p, E_UNICODE, bs_byte, bs_line, bs_col);
+        return 0u64
+    };
+    cp
+}
+
+@inline(never)
+priv fn parse_string(mut p: Parser, mut s: Store) -> u64 {
+    if at_end(p) || peek(p) != 34u8 {
+        set_err(mut p, E_TOKEN, p.pos, p.line, p.col);
+        return NONE_NODE
+    };
+    let _ = bump(mut p);
+    let start = s.pool.len();
+    let done = false;
+    while !done {
+        if at_end(p) {
+            set_err(mut p, E_UNTERM_STR, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        let c = peek(p);
+        if c == 34u8 {
+            let _ = bump(mut p);
+            done = true
+        } else if c == 92u8 {
+            let bs_byte = p.pos;
+            let bs_line = p.line;
+            let bs_col = p.col;
+            let _ = bump(mut p);
+            if at_end(p) {
+                set_err(mut p, E_UNTERM_STR, p.pos, p.line, p.col);
+                return NONE_NODE
+            };
+            let esc = peek(p);
+            if esc == 34u8 {
+                let _ = bump(mut p);
+                s.pool.push(34u8)
+            } else if esc == 92u8 {
+                let _ = bump(mut p);
+                s.pool.push(92u8)
+            } else if esc == 47u8 {
+                let _ = bump(mut p);
+                s.pool.push(47u8)
+            } else if esc == 98u8 {
+                let _ = bump(mut p);
+                s.pool.push(8u8)
+            } else if esc == 102u8 {
+                let _ = bump(mut p);
+                s.pool.push(12u8)
+            } else if esc == 110u8 {
+                let _ = bump(mut p);
+                s.pool.push(10u8)
+            } else if esc == 114u8 {
+                let _ = bump(mut p);
+                s.pool.push(13u8)
+            } else if esc == 116u8 {
+                let _ = bump(mut p);
+                s.pool.push(9u8)
+            } else if esc == 117u8 {
+                let _ = bump(mut p);
+                let cp = parse_u_escape(mut p, bs_byte, bs_line, bs_col);
+                if p.err != 0u64 { return NONE_NODE };
+                store_push_cp(mut s, cp)
+            } else {
+                set_err(mut p, E_ESCAPE, p.pos, p.line, p.col);
+                return NONE_NODE
+            }
+        } else if c < 32u8 {
+            set_err(mut p, E_CONTROL, p.pos, p.line, p.col);
+            return NONE_NODE
+        } else if c < 128u8 {
+            s.pool.push(c);
+            let _ = bump(mut p)
+        } else {
+            let n = utf8_len(p.src, p.pos);
+            if n == 0u64 {
+                set_err(mut p, E_UTF8, p.pos, p.line, p.col);
+                return NONE_NODE
+            };
+            let k = 0u64;
+            while k < n {
+                s.pool.push(p.src[p.pos + k]);
+                k += 1u64
+            };
+            p.pos = p.pos + n;
+            p.col = p.col + 1u64
+        }
+    };
+    let end = s.pool.len();
+    node_add(mut s, K_STR, start, end - start, 0.0)
+}
+
+@inline(never)
+priv fn parse_number(mut p: Parser, mut s: Store) -> u64 {
+    let start = p.pos;
+    let start_line = p.line;
+    let start_col = p.col;
+    if peek(p) == 45u8 {
+        let _ = bump(mut p);
+        if at_end(p) {
+            set_err(mut p, E_NUMBER, p.pos, p.line, p.col);
+            return NONE_NODE
+        }
+    };
+    let c0 = peek(p);
+    if c0 == 48u8 {
+        let _ = bump(mut p);
+        if !at_end(p) && is_digit_byte(peek(p)) {
+            set_err(mut p, E_NUMBER, p.pos, p.line, p.col);
+            return NONE_NODE
+        }
+    } else if c0 >= 49u8 && c0 <= 57u8 {
+        let _ = bump(mut p);
+        while !at_end(p) && is_digit_byte(peek(p)) {
+            let _ = bump(mut p)
+        }
+    } else {
+        set_err(mut p, E_NUMBER, p.pos, p.line, p.col);
+        return NONE_NODE
+    };
+    if !at_end(p) && peek(p) == 46u8 {
+        let _ = bump(mut p);
+        if at_end(p) || !is_digit_byte(peek(p)) {
+            set_err(mut p, E_NUMBER, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        while !at_end(p) && is_digit_byte(peek(p)) {
+            let _ = bump(mut p)
+        }
+    };
+    if !at_end(p) && (peek(p) == 101u8 || peek(p) == 69u8) {
+        let _ = bump(mut p);
+        if !at_end(p) && (peek(p) == 43u8 || peek(p) == 45u8) {
+            let _ = bump(mut p)
+        };
+        if at_end(p) || !is_digit_byte(peek(p)) {
+            set_err(mut p, E_NUMBER, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        while !at_end(p) && is_digit_byte(peek(p)) {
+            let _ = bump(mut p)
+        }
+    };
+    let text = std.text.from_utf8_slice(p.src[start..p.pos]) ?? "";
+    let value = std.num.parse_f64(text) ?? 0.0;
+    if !(value == value && value <= 1.7976931348623157e308 &&
+        value >= -1.7976931348623157e308) {
+        set_err(mut p, E_RANGE, start, start_line, start_col);
+        return NONE_NODE
+    };
+    node_add(mut s, K_NUM, 0u64, 0u64, value)
+}
+
+@inline(never)
+priv fn match_literal(mut p: Parser, text: [u8]) -> bool {
+    let i = 0u64;
+    while i < text.len() {
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return false
+        };
+        if peek(p) != text[i] {
+            set_err(mut p, E_LITERAL, p.pos, p.line, p.col);
+            return false
+        };
+        let _ = bump(mut p);
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn parse_array(mut p: Parser, mut s: Store, depth: u64) -> u64 {
+    let _ = bump(mut p);
+    let vals = Vec.new<u64>();
+    skip_ws(mut p);
+    if !at_end(p) && peek(p) == 93u8 {
+        let _ = bump(mut p);
+        return node_add(mut s, K_ARR, s.kids.len(), 0u64, 0.0)
+    };
+    let more = true;
+    while more && p.err == 0u64 {
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        let value = parse_value(mut p, mut s, depth + 1u64);
+        if p.err != 0u64 { return NONE_NODE };
+        vals.push(value);
+        skip_ws(mut p);
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        let c = peek(p);
+        if c == 44u8 {
+            let _ = bump(mut p);
+            skip_ws(mut p);
+            if !at_end(p) && peek(p) == 93u8 {
+                set_err(mut p, E_TRAILING_COMMA, p.pos, p.line, p.col);
+                return NONE_NODE
+            }
+        } else if c == 93u8 {
+            let _ = bump(mut p);
+            more = false
+        } else {
+            set_err(mut p, E_SEPARATOR, p.pos, p.line, p.col);
+            return NONE_NODE
+        }
+    };
+    let kids_start = s.kids.len();
+    let i = 0u64;
+    while i < vals.len() {
+        s.kids.push(vals[i]);
+        i += 1u64
+    };
+    node_add(mut s, K_ARR, kids_start, vals.len(), 0.0)
+}
+
+@inline(never)
+priv fn parse_object(mut p: Parser, mut s: Store, depth: u64) -> u64 {
+    let _ = bump(mut p);
+    let pairs = Vec.new<Member>();
+    skip_ws(mut p);
+    if !at_end(p) && peek(p) == 125u8 {
+        let _ = bump(mut p);
+        return node_add(mut s, K_OBJ, s.members.len(), 0u64, 0.0)
+    };
+    let more = true;
+    while more && p.err == 0u64 {
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        if peek(p) != 34u8 {
+            set_err(mut p, E_KEY, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        let key_id = parse_string(mut p, mut s);
+        if p.err != 0u64 { return NONE_NODE };
+        let kn = s.nodes[key_id];
+        skip_ws(mut p);
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        if peek(p) != 58u8 {
+            set_err(mut p, E_COLON, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        let _ = bump(mut p);
+        skip_ws(mut p);
+        let value_id = parse_value(mut p, mut s, depth + 1u64);
+        if p.err != 0u64 { return NONE_NODE };
+        let found = false;
+        let mi = 0u64;
+        while mi < pairs.len() && !found {
+            let m = pairs[mi];
+            if pool_eq_range(s, m.koff, m.klen, kn.start, kn.len) {
+                pairs[mi] = Member { koff: m.koff, klen: m.klen, val: value_id };
+                found = true
+            } else {
+                mi += 1u64
+            }
+        };
+        if !found {
+            pairs.push(Member { koff: kn.start, klen: kn.len, val: value_id })
+        };
+        skip_ws(mut p);
+        if at_end(p) {
+            set_err(mut p, E_EOF, p.pos, p.line, p.col);
+            return NONE_NODE
+        };
+        let c = peek(p);
+        if c == 44u8 {
+            let _ = bump(mut p);
+            skip_ws(mut p);
+            if !at_end(p) && peek(p) == 125u8 {
+                set_err(mut p, E_TRAILING_COMMA, p.pos, p.line, p.col);
+                return NONE_NODE
+            }
+        } else if c == 125u8 {
+            let _ = bump(mut p);
+            more = false
+        } else {
+            set_err(mut p, E_SEPARATOR, p.pos, p.line, p.col);
+            return NONE_NODE
+        }
+    };
+    let members_start = s.members.len();
+    let i = 0u64;
+    while i < pairs.len() {
+        s.members.push(pairs[i]);
+        i += 1u64
+    };
+    node_add(mut s, K_OBJ, members_start, pairs.len(), 0.0)
+}
+
+@inline(never)
+priv fn parse_value(mut p: Parser, mut s: Store, depth: u64) -> u64 {
+    if depth > 256u64 {
+        set_err(mut p, E_DEPTH, p.pos, p.line, p.col);
+        return NONE_NODE
+    };
+    if at_end(p) {
+        set_err(mut p, E_EOF, p.pos, p.line, p.col);
+        return NONE_NODE
+    };
+    let c = peek(p);
+    if c == 123u8 { return parse_object(mut p, mut s, depth) };
+    if c == 91u8 { return parse_array(mut p, mut s, depth) };
+    if c == 34u8 { return parse_string(mut p, mut s) };
+    if c == 116u8 {
+        if !match_literal(mut p, b"true") { return NONE_NODE };
+        return node_add(mut s, K_TRUE, 0u64, 0u64, 0.0)
+    };
+    if c == 102u8 {
+        if !match_literal(mut p, b"false") { return NONE_NODE };
+        return node_add(mut s, K_FALSE, 0u64, 0u64, 0.0)
+    };
+    if c == 110u8 {
+        if !match_literal(mut p, b"null") { return NONE_NODE };
+        return node_add(mut s, K_NULL, 0u64, 0u64, 0.0)
+    };
+    if c == 45u8 || is_digit_byte(c) {
+        return parse_number(mut p, mut s)
+    };
+    set_err(mut p, E_TOKEN, p.pos, p.line, p.col);
+    NONE_NODE
+}
+
+@inline(never)
+priv fn parse_document(src: [u8], mut s: Store) -> Outcome {
+    let p = Parser {
+        src: src,
+        pos: 0u64,
+        line: 1u64,
+        col: 1u64,
+        err: 0u64,
+        eb: 0u64,
+        el: 1u64,
+        ec: 1u64,
+    };
+    skip_ws(mut p);
+    if at_end(p) {
+        set_err(mut p, E_EOF, p.pos, p.line, p.col);
+        return Outcome { ok: false, root: NONE_NODE, err: p.err,
+            byte: p.eb, line: p.el, col: p.ec }
+    };
+    let root = parse_value(mut p, mut s, 0u64);
+    if p.err != 0u64 {
+        return Outcome { ok: false, root: NONE_NODE, err: p.err,
+            byte: p.eb, line: p.el, col: p.ec }
+    };
+    skip_ws(mut p);
+    if !at_end(p) {
+        set_err(mut p, E_TRAILING, p.pos, p.line, p.col);
+        return Outcome { ok: false, root: NONE_NODE, err: p.err,
+            byte: p.eb, line: p.el, col: p.ec }
+    };
+    Outcome { ok: true, root: root, err: 0u64, byte: 0u64, line: 1u64, col: 1u64 }
+}
+
+// ---------------------------------------------------------------------------
+// JSON equality
+
+@inline(never)
+priv fn json_values_equal(s: Store, a: u64, b: u64) -> bool {
+    if a == b { return true };
+    let na = s.nodes[a];
+    let nb = s.nodes[b];
+    if na.kind != nb.kind { return false };
+    if na.kind == K_NULL || na.kind == K_FALSE || na.kind == K_TRUE { return true };
+    if na.kind == K_NUM { return na.num == nb.num };
+    if na.kind == K_STR {
+        return pool_eq_range(s, na.start, na.len, nb.start, nb.len)
+    };
+    if na.kind == K_ARR {
+        if na.len != nb.len { return false };
+        let i = 0u64;
+        while i < na.len {
+            if !json_values_equal(s, s.kids[na.start + i], s.kids[nb.start + i]) {
+                return false
+            };
+            i += 1u64
+        };
+        return true
+    };
+    // Objects compare as unordered key/value maps.
+    if na.len != nb.len { return false };
+    let i = 0u64;
+    while i < na.len {
+        let ma = s.members[na.start + i];
+        let found = false;
+        let value_b = 0u64;
+        let j = 0u64;
+        while j < nb.len && !found {
+            let mb = s.members[nb.start + j];
+            if pool_eq_range(s, ma.koff, ma.klen, mb.koff, mb.klen) {
+                found = true;
+                value_b = mb.val
+            } else {
+                j += 1u64
+            }
+        };
+        if !found { return false };
+        if !json_values_equal(s, ma.val, value_b) { return false };
+        i += 1u64
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8785 Canonical JSON serializer
+
+@inline(never)
+priv fn decode_cp(s: Store, off: u64) -> (u64, u64) {
+    let b0 = s.pool[off];
+    if b0 < 128u8 { return (b0.to_u64(), 1u64) };
+    if b0 < 224u8 {
+        let cp = ((b0.to_u64() - 192u64) << 6u64) |
+            (s.pool[off + 1u64].to_u64() - 128u64);
+        return (cp, 2u64)
+    };
+    if b0 < 240u8 {
+        let cp = ((b0.to_u64() - 224u64) << 12u64) |
+            ((s.pool[off + 1u64].to_u64() - 128u64) << 6u64) |
+            (s.pool[off + 2u64].to_u64() - 128u64);
+        return (cp, 3u64)
+    };
+    let cp = ((b0.to_u64() - 240u64) << 18u64) |
+        ((s.pool[off + 1u64].to_u64() - 128u64) << 12u64) |
+        ((s.pool[off + 2u64].to_u64() - 128u64) << 6u64) |
+        (s.pool[off + 3u64].to_u64() - 128u64);
+    (cp, 4u64)
+}
+
+@inline(never)
+priv fn next_u16(s: Store, off: u64, end: u64, pending: u64) -> (u64, u64, u64) {
+    if pending != 0u64 { return (pending, off, 0u64) };
+    if off >= end { return (1114112u64, off, 0u64) };
+    let (cp, step) = decode_cp(s, off);
+    if cp <= 65535u64 {
+        return (cp, off + step, 0u64)
+    };
+    let rest = cp - 65536u64;
+    let high = 55296u64 + (rest >> 10u64);
+    let low = 56320u64 + (rest & 1023u64);
+    (high, off + step, low)
+}
+
+@inline(never)
+priv fn cmp_keys_u16(s: Store, aoff: u64, alen: u64, boff: u64, blen: u64) -> i64 {
+    let ae = aoff + alen;
+    let be = boff + blen;
+    let ao = aoff;
+    let bo = boff;
+    let ap = 0u64;
+    let bp = 0u64;
+    let done = false;
+    let res = 0i64;
+    while !done {
+        let (au, nao, nap) = next_u16(s, ao, ae, ap);
+        let (bu, nbo, nbp) = next_u16(s, bo, be, bp);
+        ao = nao;
+        bo = nbo;
+        ap = nap;
+        bp = nbp;
+        let av = if au == 1114112u64 { -1i64 } else { au.to_i64() };
+        let bv = if bu == 1114112u64 { -1i64 } else { bu.to_i64() };
+        if av < bv {
+            res = -1i64;
+            done = true
+        } else if av > bv {
+            res = 1i64;
+            done = true
+        } else if au == 1114112u64 {
+            done = true
+        }
+    };
+    res
+}
+
+@inline(never)
+priv fn emit_string(s: Store, off: u64, len: u64, mut b: std.bytes.Bytes) {
+    sz_add_byte(mut b, 34u8);
+    let i = 0u64;
+    while i < len {
+        let c = s.pool[off + i];
+        if c == 34u8 {
+            sz_add_str(mut b, "\\\"")
+        } else if c == 92u8 {
+            sz_add_str(mut b, "\\\\")
+        } else if c == 8u8 {
+            sz_add_str(mut b, "\\b")
+        } else if c == 12u8 {
+            sz_add_str(mut b, "\\f")
+        } else if c == 10u8 {
+            sz_add_str(mut b, "\\n")
+        } else if c == 13u8 {
+            sz_add_str(mut b, "\\r")
+        } else if c == 9u8 {
+            sz_add_str(mut b, "\\t")
+        } else if c < 32u8 {
+            sz_add_str(mut b, "\\u00");
+            sz_add_byte(mut b, hex_lower(c / 16u8));
+            sz_add_byte(mut b, hex_lower(c % 16u8))
+        } else {
+            sz_add_byte(mut b, c)
+        };
+        i += 1u64
+    };
+    sz_add_byte(mut b, 34u8)
+}
+
+@inline(never)
+priv fn push_zeros(mut b: std.bytes.Bytes, n: u64) {
+    let i = 0u64;
+    while i < n {
+        sz_add_byte(mut b, 48u8);
+        i += 1u64
+    }
+}
+
+@inline(never)
+priv fn push_exp(mut b: std.bytes.Bytes, exp: i64) {
+    if exp < 0i64 {
+        sz_add_byte(mut b, 45u8);
+        sz_add_u64(mut b, (-exp).to_u64())
+    } else {
+        sz_add_byte(mut b, 43u8);
+        sz_add_u64(mut b, exp.to_u64())
+    }
+}
+
+@inline(never)
+priv fn emit_number(value: f64, mut b: std.bytes.Bytes) {
+    if value == 0.0 {
+        sz_add_str(mut b, "0");
+        return
+    };
+    if value < 0.0 {
+        sz_add_byte(mut b, 45u8);
+        emit_number(-value, mut b);
+        return
+    };
+    let raw = std.text.show(value);
+    let nraw = raw.len();
+    let epos = nraw;
+    let i = 0u64;
+    while i < nraw {
+        let c = raw.byte(i);
+        if c == 101u8 || c == 69u8 {
+            epos = i;
+            i = nraw
+        } else {
+            i += 1u64
+        }
+    };
+    let exp10 = 0i64;
+    if epos < nraw {
+        let p = epos + 1u64;
+        let negative = false;
+        let pp = p;
+        if pp < nraw && raw.byte(pp) == 45u8 {
+            negative = true
+        };
+        let start_digits = if pp < nraw && (raw.byte(pp) == 45u8 || raw.byte(pp) == 43u8) {
+            pp + 1u64
+        } else {
+            pp
+        };
+        let ev = 0i64;
+        let q = start_digits;
+        while q < nraw {
+            let d = raw.byte(q);
+            if d >= 48u8 && d <= 57u8 {
+                ev = ev * 10i64 + (d - 48u8).to_i64()
+            };
+            q += 1u64
+        };
+        exp10 = if negative { -ev } else { ev }
+    };
+    let digits = Vec.new<u8>();
+    let point_pos = 0u64;
+    let dot_seen = false;
+    let j = 0u64;
+    while j < epos {
+        let c = raw.byte(j);
+        if c == 46u8 {
+            dot_seen = true
+        } else if c >= 48u8 && c <= 57u8 {
+            digits.push(c);
+            if !dot_seen { point_pos += 1u64 }
+        };
+        j += 1u64
+    };
+    let dcount = digits.len();
+    let firstv = 0u64;
+    let found_nonzero = false;
+    while firstv < dcount && !found_nonzero {
+        if digits[firstv] != 48u8 {
+            found_nonzero = true
+        } else {
+            firstv += 1u64
+        }
+    };
+    if firstv >= dcount {
+        sz_add_str(mut b, "0");
+        return
+    };
+    let lastv = dcount;
+    while lastv > firstv + 1u64 && digits[lastv - 1u64] == 48u8 {
+        lastv -= 1u64
+    };
+    let dlen = lastv - firstv;
+    let npos = point_pos.to_i64() - firstv.to_i64() + exp10;
+    if npos <= 0i64 {
+        if npos > -6i64 {
+            sz_add_str(mut b, "0.");
+            push_zeros(mut b, (-npos).to_u64());
+            let k = firstv;
+            while k < lastv {
+                sz_add_byte(mut b, digits[k]);
+                k += 1u64
+            }
+        } else {
+            sz_add_byte(mut b, digits[firstv]);
+            if dlen > 1u64 {
+                sz_add_byte(mut b, 46u8);
+                let k = firstv + 1u64;
+                while k < lastv {
+                    sz_add_byte(mut b, digits[k]);
+                    k += 1u64
+                }
+            };
+            sz_add_byte(mut b, 101u8);
+            push_exp(mut b, npos - 1i64)
+        }
+    } else {
+        let nu = npos.to_u64();
+        if nu <= 21u64 {
+            if dlen <= nu {
+                let k = firstv;
+                while k < lastv {
+                    sz_add_byte(mut b, digits[k]);
+                    k += 1u64
+                };
+                push_zeros(mut b, nu - dlen)
+            } else {
+                let cut = firstv + nu;
+                let k = firstv;
+                while k < cut {
+                    sz_add_byte(mut b, digits[k]);
+                    k += 1u64
+                };
+                sz_add_byte(mut b, 46u8);
+                let q = cut;
+                while q < lastv {
+                    sz_add_byte(mut b, digits[q]);
+                    q += 1u64
+                }
+            }
+        } else {
+            sz_add_byte(mut b, digits[firstv]);
+            if dlen > 1u64 {
+                sz_add_byte(mut b, 46u8);
+                let k = firstv + 1u64;
+                while k < lastv {
+                    sz_add_byte(mut b, digits[k]);
+                    k += 1u64
+                }
+            };
+            sz_add_byte(mut b, 101u8);
+            push_exp(mut b, npos - 1i64)
+        }
+    }
+}
+
+@inline(never)
+priv fn emit_value(s: Store, id: u64, mut b: std.bytes.Bytes) {
+    let n = s.nodes[id];
+    if n.kind == K_NULL {
+        sz_add_str(mut b, "null")
+    } else if n.kind == K_FALSE {
+        sz_add_str(mut b, "false")
+    } else if n.kind == K_TRUE {
+        sz_add_str(mut b, "true")
+    } else if n.kind == K_NUM {
+        emit_number(n.num, mut b)
+    } else if n.kind == K_STR {
+        emit_string(s, n.start, n.len, mut b)
+    } else if n.kind == K_ARR {
+        sz_add_byte(mut b, 91u8);
+        let i = 0u64;
+        while i < n.len {
+            if i > 0u64 { sz_add_byte(mut b, 44u8) };
+            emit_value(s, s.kids[n.start + i], mut b);
+            i += 1u64
+        };
+        sz_add_byte(mut b, 93u8)
+    } else {
+        let order = Vec.new<u64>();
+        let i = 0u64;
+        while i < n.len {
+            order.push(i);
+            i += 1u64
+        };
+        let oi = 1u64;
+        while oi < order.len() {
+            let key = order[oi];
+            let mk = s.members[n.start + key];
+            let oj = oi;
+            let moving = true;
+            while oj > 0u64 && moving {
+                let prev = order[oj - 1u64];
+                let mp = s.members[n.start + prev];
+                if cmp_keys_u16(s, mp.koff, mp.klen, mk.koff, mk.klen) > 0 {
+                    order[oj] = prev;
+                    oj -= 1u64
+                } else {
+                    moving = false
+                }
+            };
+            order[oj] = key;
+            oi += 1u64
+        };
+        sz_add_byte(mut b, 123u8);
+        let k = 0u64;
+        while k < order.len() {
+            if k > 0u64 { sz_add_byte(mut b, 44u8) };
+            let m = s.members[n.start + order[k]];
+            emit_string(s, m.koff, m.klen, mut b);
+            sz_add_byte(mut b, 58u8);
+            emit_value(s, m.val, mut b);
+            k += 1u64
+        };
+        sz_add_byte(mut b, 125u8)
+    }
+}
+
+@inline(never)
+priv fn canonical_bytes(s: Store, root: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new();
+    emit_value(s, root, mut b);
+    b
+}
+
+@inline(never)
+priv fn push_parse_diag(mut b: std.bytes.Bytes, o: Outcome) {
+    sz_add_str(mut b, "\"error\":\"");
+    sz_add_str(mut b, err_name(o.err));
+    sz_add_str(mut b, "\",\"message\":\"");
+    sz_add_str(mut b, err_message(o.err));
+    sz_add_str(mut b, "\",\"byte\":");
+    sz_add_u64(mut b, o.byte);
+    sz_add_str(mut b, ",\"offset\":");
+    sz_add_u64(mut b, o.byte);
+    sz_add_str(mut b, ",\"line\":");
+    sz_add_u64(mut b, o.line);
+    sz_add_str(mut b, ",\"col\":");
+    sz_add_u64(mut b, o.col)
+}
+
+@inline(never)
+priv fn write_parse_error_report(o: Outcome, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"ok\":false,\"valid\":false,");
+    push_parse_diag(mut b, o);
+    sz_add_str(mut b, "}");
+    write_bytes(b, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// JSON Pointer (RFC 6901)
+
+@inline(never)
+priv fn parse_pointer(data: [u8]) -> Pointer {
+    let out = Vec.new<u8>();
+    let toks = Vec.new<Token>();
+    let ok = true;
+    if data.len() == 0u64 {
+        return Pointer { pool: out, toks: toks, ok: true }
+    };
+    if data[0] != 47u8 {
+        return Pointer { pool: out, toks: toks, ok: false }
+    };
+    let i = 1u64;
+    let done = false;
+    while !done && ok {
+        let ts = out.len();
+        let scanning = true;
+        while scanning && i < data.len() && data[i] != 47u8 {
+            let c = data[i];
+            if c == 126u8 {
+                if i + 1u64 >= data.len() {
+                    ok = false;
+                    scanning = false
+                } else {
+                    let nx = data[i + 1u64];
+                    if nx == 48u8 {
+                        out.push(126u8);
+                        i += 2u64
+                    } else if nx == 49u8 {
+                        out.push(47u8);
+                        i += 2u64
+                    } else {
+                        ok = false;
+                        scanning = false
+                    }
+                }
+            } else {
+                out.push(c);
+                i += 1u64
+            }
+        };
+        if ok {
+            toks.push(Token { off: ts, len: out.len() - ts });
+            if i < data.len() {
+                i += 1u64
+            } else {
+                done = true
+            }
+        }
+    };
+    Pointer { pool: out, toks: toks, ok: ok }
+}
+
+@inline(never)
+priv fn tok_eq_key(ptr: Pointer, tok: Token, s: Store, koff: u64, klen: u64) -> bool {
+    if tok.len != klen { return false };
+    let i = 0u64;
+    while i < tok.len {
+        if ptr.pool[tok.off + i] != s.pool[koff + i] { return false };
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn tok_eq_tok(pa: Pointer, ta: Token, pb: Pointer, tb: Token) -> bool {
+    if ta.len != tb.len { return false };
+    let i = 0u64;
+    while i < ta.len {
+        if pa.pool[ta.off + i] != pb.pool[tb.off + i] { return false };
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn ptr_is_proper_prefix(a: Pointer, b: Pointer) -> bool {
+    if a.toks.len() >= b.toks.len() { return false };
+    let i = 0u64;
+    while i < a.toks.len() {
+        if !tok_eq_tok(a, a.toks[i], b, b.toks[i]) { return false };
+        i += 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn tok_dash(ptr: Pointer, tok: Token) -> bool {
+    tok.len == 1u64 && ptr.pool[tok.off] == 45u8
+}
+
+@inline(never)
+priv fn tok_index(ptr: Pointer, tok: Token) -> (u64, bool) {
+    if tok.len == 0u64 { return (0u64, false) };
+    let b0 = ptr.pool[tok.off];
+    if b0 == 48u8 {
+        if tok.len == 1u64 { return (0u64, true) };
+        return (0u64, false)
+    };
+    if b0 < 49u8 || b0 > 57u8 { return (0u64, false) };
+    let v = 0u64;
+    let overflow = false;
+    let i = 0u64;
+    while i < tok.len {
+        let c = ptr.pool[tok.off + i];
+        if c < 48u8 || c > 57u8 { return (0u64, false) };
+        let d = (c - 48u8).to_u64();
+        if v > (18446744073709551615u64 - d) / 10u64 {
+            overflow = true
+        } else {
+            v = v * 10u64 + d
+        };
+        i += 1u64
+    };
+    if overflow { return (18446744073709551615u64, true) };
+    (v, true)
+}
+
+@inline(never)
+priv fn obj_find_token(s: Store, obj: u64, ptr: Pointer, tok: Token) -> u64 {
+    let n = s.nodes[obj];
+    if n.kind != K_OBJ { return NONE_NODE };
+    let i = 0u64;
+    while i < n.len {
+        let m = s.members[n.start + i];
+        if tok_eq_key(ptr, tok, s, m.koff, m.klen) { return m.val };
+        i += 1u64
+    };
+    NONE_NODE
+}
+
+@inline(never)
+priv fn obj_find_key_range(s: Store, obj: u64, koff: u64, klen: u64) -> u64 {
+    let n = s.nodes[obj];
+    if n.kind != K_OBJ { return NONE_NODE };
+    let i = 0u64;
+    while i < n.len {
+        let m = s.members[n.start + i];
+        if pool_eq_range(s, m.koff, m.klen, koff, klen) { return m.val };
+        i += 1u64
+    };
+    NONE_NODE
+}
+
+@inline(never)
+priv fn obj_find(s: Store, obj: u64, key: str) -> u64 {
+    let n = s.nodes[obj];
+    if n.kind != K_OBJ { return NONE_NODE };
+    let i = 0u64;
+    while i < n.len {
+        let m = s.members[n.start + i];
+        if pool_eq_lit(s, m.koff, m.klen, key) { return m.val };
+        i += 1u64
+    };
+    NONE_NODE
+}
+
+@inline(never)
+priv fn node_str_eq(s: Store, id: u64, lit: str) -> bool {
+    let n = s.nodes[id];
+    n.kind == K_STR && pool_eq_lit(s, n.start, n.len, lit)
+}
+
+@inline(never)
+priv fn pointer_lookup(s: Store, root: u64, ptr: Pointer) -> Lookup {
+    let cur = root;
+    let found = true;
+    let bad = false;
+    let i = 0u64;
+    while i < ptr.toks.len() && found && !bad {
+        let tok = ptr.toks[i];
+        let n = s.nodes[cur];
+        if n.kind == K_ARR {
+            if tok_dash(ptr, tok) {
+                found = false
+            } else {
+                let (idx, valid) = tok_index(ptr, tok);
+                if !valid {
+                    bad = true
+                } else if idx >= n.len {
+                    found = false
+                } else {
+                    cur = s.kids[n.start + idx]
+                }
+            }
+        } else if n.kind == K_OBJ {
+            let child = obj_find_token(s, cur, ptr, tok);
+            if child == NONE_NODE {
+                found = false
+            } else {
+                cur = child
+            }
+        } else {
+            found = false
+        };
+        i += 1u64
+    };
+    Lookup { found: found, node: cur, bad_index: bad }
+}
+
+@inline(never)
+priv fn get_rec(s: Store, cur: u64, ptr: Pointer, ti: u64) -> Lookup {
+    if ti >= ptr.toks.len() {
+        return Lookup { found: true, node: cur, bad_index: false }
+    };
+    let tok = ptr.toks[ti];
+    let n = s.nodes[cur];
+    if n.kind == K_OBJ {
+        let child = obj_find_token(s, cur, ptr, tok);
+        if child == NONE_NODE {
+            return Lookup { found: false, node: cur, bad_index: false }
+        };
+        return get_rec(s, child, ptr, ti + 1u64)
+    } else if n.kind == K_ARR {
+        if tok_dash(ptr, tok) {
+            return Lookup { found: false, node: cur, bad_index: false }
+        };
+        let (idx, valid) = tok_index(ptr, tok);
+        if !valid {
+            return Lookup { found: false, node: cur, bad_index: true }
+        };
+        if idx >= n.len {
+            return Lookup { found: false, node: cur, bad_index: false }
+        };
+        return get_rec(s, s.kids[n.start + idx], ptr, ti + 1u64)
+    };
+    Lookup { found: false, node: cur, bad_index: false }
+}
+
+@inline(never)
+priv fn pointer_from_node(s: Store, node_id: u64) -> Pointer {
+    let n = s.nodes[node_id];
+    let tmp = Vec.new<u8>();
+    if n.kind == K_STR {
+        let i = 0u64;
+        while i < n.len {
+            tmp.push(s.pool[n.start + i]);
+            i += 1u64
+        }
+    };
+    if n.kind != K_STR {
+        return Pointer { pool: tmp, toks: Vec.new<Token>(), ok: false }
+    };
+    let data = tmp.view_of();
+    parse_pointer(data)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent tree updates for JSON Patch (RFC 6902)
+
+@inline(never)
+priv fn obj_set_token(mut s: Store, node: u64, ptr: Pointer, tok: Token, val: u64) -> u64 {
+    let n = s.nodes[node];
+    let new_start = s.members.len();
+    let found = false;
+    let i = 0u64;
+    while i < n.len {
+        let m = s.members[n.start + i];
+        if !found && tok_eq_key(ptr, tok, s, m.koff, m.klen) {
+            s.members.push(Member { koff: m.koff, klen: m.klen, val: val });
+            found = true
+        } else {
+            s.members.push(Member { koff: m.koff, klen: m.klen, val: m.val })
+        };
+        i += 1u64
+    };
+    let count = if found {
+        n.len
+    } else {
+        let koff = s.pool.len();
+        let k = 0u64;
+        while k < tok.len {
+            s.pool.push(ptr.pool[tok.off + k]);
+            k += 1u64
+        };
+        s.members.push(Member { koff: koff, klen: tok.len, val: val });
+        n.len + 1u64
+    };
+    node_add(mut s, K_OBJ, new_start, count, 0.0)
+}
+
+@inline(never)
+priv fn obj_remove_token(mut s: Store, node: u64, ptr: Pointer, tok: Token) -> Update {
+    let n = s.nodes[node];
+    let new_start = s.members.len();
+    let removed = 0u64;
+    let found = false;
+    let i = 0u64;
+    while i < n.len {
+        let m = s.members[n.start + i];
+        if !found && tok_eq_key(ptr, tok, s, m.koff, m.klen) {
+            removed = m.val;
+            found = true
+        } else {
+            s.members.push(Member { koff: m.koff, klen: m.klen, val: m.val })
+        };
+        i += 1u64
+    };
+    if !found {
+        return Update { ok: false, node: node, removed: 0u64, err: U_MISSING }
+    };
+    let nn = node_add(mut s, K_OBJ, new_start, n.len - 1u64, 0.0);
+    Update { ok: true, node: nn, removed: removed, err: 0u64 }
+}
+
+@inline(never)
+priv fn arr_insert_at(mut s: Store, node: u64, idx: u64, val: u64) -> u64 {
+    let n = s.nodes[node];
+    let new_start = s.kids.len();
+    let i = 0u64;
+    while i < idx {
+        s.kids.push(s.kids[n.start + i]);
+        i += 1u64
+    };
+    s.kids.push(val);
+    while i < n.len {
+        s.kids.push(s.kids[n.start + i]);
+        i += 1u64
+    };
+    node_add(mut s, K_ARR, new_start, n.len + 1u64, 0.0)
+}
+
+@inline(never)
+priv fn arr_replace_at(mut s: Store, node: u64, idx: u64, val: u64) -> u64 {
+    let n = s.nodes[node];
+    let new_start = s.kids.len();
+    let i = 0u64;
+    while i < n.len {
+        if i == idx {
+            s.kids.push(val)
+        } else {
+            s.kids.push(s.kids[n.start + i])
+        };
+        i += 1u64
+    };
+    node_add(mut s, K_ARR, new_start, n.len, 0.0)
+}
+
+@inline(never)
+priv fn arr_remove_at(mut s: Store, node: u64, idx: u64) -> Update {
+    let n = s.nodes[node];
+    if idx >= n.len {
+        return Update { ok: false, node: node, removed: 0u64, err: U_RANGE }
+    };
+    let new_start = s.kids.len();
+    let removed = 0u64;
+    let i = 0u64;
+    while i < n.len {
+        if i == idx {
+            removed = s.kids[n.start + i]
+        } else {
+            s.kids.push(s.kids[n.start + i])
+        };
+        i += 1u64
+    };
+    let nn = node_add(mut s, K_ARR, new_start, n.len - 1u64, 0.0);
+    Update { ok: true, node: nn, removed: removed, err: 0u64 }
+}
+
+@inline(never)
+priv fn add_rec(mut s: Store, cur: u64, ptr: Pointer, ti: u64, val: u64, mode: u64) -> Update {
+    if ti >= ptr.toks.len() {
+        return Update { ok: true, node: val, removed: 0u64, err: 0u64 }
+    };
+    let tok = ptr.toks[ti];
+    let n = s.nodes[cur];
+    let last = ti + 1u64 >= ptr.toks.len();
+    if last {
+        if n.kind == K_OBJ {
+            if mode == MODE_REPLACE {
+                let existing = obj_find_token(s, cur, ptr, tok);
+                if existing == NONE_NODE {
+                    return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+                }
+            };
+            let nn = obj_set_token(mut s, cur, ptr, tok, val);
+            return Update { ok: true, node: nn, removed: 0u64, err: 0u64 }
+        } else if n.kind == K_ARR {
+            if tok_dash(ptr, tok) {
+                if mode == MODE_REPLACE {
+                    return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+                };
+                let nn = arr_insert_at(mut s, cur, n.len, val);
+                return Update { ok: true, node: nn, removed: 0u64, err: 0u64 }
+            };
+            let (idx, valid) = tok_index(ptr, tok);
+            if !valid {
+                return Update { ok: false, node: cur, removed: 0u64, err: U_BAD_INDEX }
+            };
+            if mode == MODE_REPLACE {
+                if idx >= n.len {
+                    return Update { ok: false, node: cur, removed: 0u64, err: U_RANGE }
+                };
+                let nn = arr_replace_at(mut s, cur, idx, val);
+                return Update { ok: true, node: nn, removed: 0u64, err: 0u64 }
+            };
+            if idx > n.len {
+                return Update { ok: false, node: cur, removed: 0u64, err: U_RANGE }
+            };
+            let nn = arr_insert_at(mut s, cur, idx, val);
+            return Update { ok: true, node: nn, removed: 0u64, err: 0u64 }
+        };
+        return Update { ok: false, node: cur, removed: 0u64, err: U_PARENT }
+    };
+    if n.kind == K_OBJ {
+        let child = obj_find_token(s, cur, ptr, tok);
+        if child == NONE_NODE {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+        };
+        let res = add_rec(mut s, child, ptr, ti + 1u64, val, mode);
+        if !res.ok { return res };
+        let nn = obj_set_token(mut s, cur, ptr, tok, res.node);
+        return Update { ok: true, node: nn, removed: 0u64, err: 0u64 }
+    } else if n.kind == K_ARR {
+        if tok_dash(ptr, tok) {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+        };
+        let (idx, valid) = tok_index(ptr, tok);
+        if !valid {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_BAD_INDEX }
+        };
+        if idx >= n.len {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_RANGE }
+        };
+        let child = s.kids[n.start + idx];
+        let res = add_rec(mut s, child, ptr, ti + 1u64, val, mode);
+        if !res.ok { return res };
+        let nn = arr_replace_at(mut s, cur, idx, res.node);
+        return Update { ok: true, node: nn, removed: 0u64, err: 0u64 }
+    };
+    Update { ok: false, node: cur, removed: 0u64, err: U_PARENT }
+}
+
+@inline(never)
+priv fn remove_rec(mut s: Store, cur: u64, ptr: Pointer, ti: u64) -> Update {
+    if ti >= ptr.toks.len() {
+        return Update { ok: false, node: cur, removed: 0u64, err: U_ROOT_REMOVE }
+    };
+    let tok = ptr.toks[ti];
+    let n = s.nodes[cur];
+    let last = ti + 1u64 >= ptr.toks.len();
+    if last {
+        if n.kind == K_OBJ {
+            return obj_remove_token(mut s, cur, ptr, tok)
+        } else if n.kind == K_ARR {
+            if tok_dash(ptr, tok) {
+                return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+            };
+            let (idx, valid) = tok_index(ptr, tok);
+            if !valid {
+                return Update { ok: false, node: cur, removed: 0u64, err: U_BAD_INDEX }
+            };
+            return arr_remove_at(mut s, cur, idx)
+        };
+        return Update { ok: false, node: cur, removed: 0u64, err: U_PARENT }
+    };
+    if n.kind == K_OBJ {
+        let child = obj_find_token(s, cur, ptr, tok);
+        if child == NONE_NODE {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+        };
+        let res = remove_rec(mut s, child, ptr, ti + 1u64);
+        if !res.ok { return res };
+        let nn = obj_set_token(mut s, cur, ptr, tok, res.node);
+        return Update { ok: true, node: nn, removed: res.removed, err: 0u64 }
+    } else if n.kind == K_ARR {
+        if tok_dash(ptr, tok) {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_MISSING }
+        };
+        let (idx, valid) = tok_index(ptr, tok);
+        if !valid {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_BAD_INDEX }
+        };
+        if idx >= n.len {
+            return Update { ok: false, node: cur, removed: 0u64, err: U_RANGE }
+        };
+        let child = s.kids[n.start + idx];
+        let res = remove_rec(mut s, child, ptr, ti + 1u64);
+        if !res.ok { return res };
+        let nn = arr_replace_at(mut s, cur, idx, res.node);
+        return Update { ok: true, node: nn, removed: res.removed, err: 0u64 }
+    };
+    Update { ok: false, node: cur, removed: 0u64, err: U_PARENT }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Schema Draft-07 validation subset
+
+@inline(never)
+priv fn schema_err(mut errors: Vec<SchemaErr>, path: str, keyword: str, message: str) {
+    errors.push(SchemaErr {
+        path: path.clone(),
+        keyword: keyword.clone(),
+        message: message.clone(),
+    })
+}
+
+@inline(never)
+priv fn path_append_pool(s: Store, path: str, off: u64, len: u64) -> str {
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, path);
+    sz_add_byte(mut b, 47u8);
+    let i = 0u64;
+    while i < len {
+        let c = s.pool[off + i];
+        if c == 126u8 {
+            sz_add_str(mut b, "~0")
+        } else if c == 47u8 {
+            sz_add_str(mut b, "~1")
+        } else {
+            sz_add_byte(mut b, c)
+        };
+        i += 1u64
+    };
+    b.to_str() ?? ""
+}
+
+@inline(never)
+priv fn path_append_index(path: str, idx: u64) -> str {
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, path);
+    sz_add_byte(mut b, 47u8);
+    sz_add_u64(mut b, idx);
+    b.to_str() ?? ""
+}
+
+@inline(never)
+priv fn count_codepoints(s: Store, off: u64, len: u64) -> u64 {
+    let i = 0u64;
+    let count = 0u64;
+    while i < len {
+        let c = s.pool[off + i];
+        let step = if c < 128u8 { 1u64 }
+            else if c < 224u8 { 2u64 }
+            else if c < 240u8 { 3u64 }
+            else { 4u64 };
+        i += step;
+        count += 1u64
+    };
+    count
+}
+
+@inline(never)
+priv fn type_matches_lit(s: Store, instance: u64, off: u64, len: u64) -> bool {
+    let n = s.nodes[instance];
+    if pool_eq_lit(s, off, len, "null") { return n.kind == K_NULL };
+    if pool_eq_lit(s, off, len, "boolean") {
+        return n.kind == K_FALSE || n.kind == K_TRUE
+    };
+    if pool_eq_lit(s, off, len, "object") { return n.kind == K_OBJ };
+    if pool_eq_lit(s, off, len, "array") { return n.kind == K_ARR };
+    if pool_eq_lit(s, off, len, "string") { return n.kind == K_STR };
+    if pool_eq_lit(s, off, len, "number") { return n.kind == K_NUM };
+    if pool_eq_lit(s, off, len, "integer") {
+        return n.kind == K_NUM && n.num == std.f64.floor(n.num)
+    };
+    false
+}
+
+@inline(never)
+priv fn type_keyword_matches(s: Store, instance: u64, tval: u64) -> bool {
+    let t = s.nodes[tval];
+    if t.kind == K_STR {
+        return type_matches_lit(s, instance, t.start, t.len)
+    };
+    if t.kind == K_ARR {
+        let i = 0u64;
+        while i < t.len {
+            let sub = s.kids[t.start + i];
+            let sn = s.nodes[sub];
+            if sn.kind == K_STR && type_matches_lit(s, instance, sn.start, sn.len) {
+                return true
+            };
+            i += 1u64
+        };
+        return false
+    };
+    true
+}
+
+@inline(never)
+priv fn schema_declares_key(s: Store, schema: u64, koff: u64, klen: u64) -> bool {
+    let props = obj_find(s, schema, "properties");
+    if props == NONE_NODE { return false };
+    if s.nodes[props].kind != K_OBJ { return false };
+    let pn = s.nodes[props];
+    let i = 0u64;
+    while i < pn.len {
+        let m = s.members[pn.start + i];
+        if pool_eq_range(s, m.koff, m.klen, koff, klen) { return true };
+        i += 1u64
+    };
+    false
+}
+
+@inline(never)
+priv fn validate_node(s: Store, instance: u64, schema: u64,
+                 path: str, mut errors: Vec<SchemaErr>) -> bool {
+    let sn = s.nodes[schema];
+    if sn.kind == K_TRUE { return true };
+    if sn.kind == K_FALSE {
+        schema_err(mut errors, path, "false", "schema false rejects every value");
+        return false
+    };
+    if sn.kind != K_OBJ {
+        schema_err(mut errors, path, "$$schema", "schema must be an object or boolean");
+        return false
+    };
+    let inode = s.nodes[instance];
+    let ikind = inode.kind;
+    let ok = true;
+
+    let tval = obj_find(s, schema, "type");
+    if tval != NONE_NODE {
+        if !type_keyword_matches(s, instance, tval) {
+            ok = false;
+            schema_err(mut errors, path, "type", "instance does not match required type")
+        }
+    };
+
+    let eval = obj_find(s, schema, "enum");
+    if eval != NONE_NODE && s.nodes[eval].kind == K_ARR {
+        let en = s.nodes[eval];
+        let hit = false;
+        let i = 0u64;
+        while i < en.len && !hit {
+            if json_values_equal(s, instance, s.kids[en.start + i]) { hit = true }
+            else { i += 1u64 }
+        };
+        if !hit {
+            ok = false;
+            schema_err(mut errors, path, "enum", "instance is not one of the enum values")
+        }
+    };
+
+    let cval = obj_find(s, schema, "const");
+    if cval != NONE_NODE {
+        if !json_values_equal(s, instance, cval) {
+            ok = false;
+            schema_err(mut errors, path, "const", "instance does not equal const value")
+        }
+    };
+
+    if ikind == K_OBJ {
+        let req = obj_find(s, schema, "required");
+        if req != NONE_NODE && s.nodes[req].kind == K_ARR {
+            let rn = s.nodes[req];
+            let i = 0u64;
+            while i < rn.len {
+                let keynode = s.kids[rn.start + i];
+                let kn = s.nodes[keynode];
+                if kn.kind == K_STR {
+                    let found = obj_find_key_range(s, instance, kn.start, kn.len);
+                    if found == NONE_NODE {
+                        ok = false;
+                        schema_err(mut errors, path, "required", "missing required property")
+                    }
+                };
+                i += 1u64
+            }
+        };
+
+        let props = obj_find(s, schema, "properties");
+        if props != NONE_NODE && s.nodes[props].kind == K_OBJ {
+            let pn = s.nodes[props];
+            let i = 0u64;
+            while i < pn.len {
+                let pm = s.members[pn.start + i];
+                let ival = obj_find_key_range(s, instance, pm.koff, pm.klen);
+                if ival != NONE_NODE {
+                    let child_path = path_append_pool(s, path, pm.koff, pm.klen);
+                    let subok = validate_node(s, ival, pm.val, child_path, mut errors);
+                    if !subok { ok = false }
+                };
+                i += 1u64
+            }
+        };
+
+        let addp = obj_find(s, schema, "additionalProperties");
+        if addp != NONE_NODE {
+            let an = s.nodes[addp];
+            let inobj = s.nodes[instance];
+            let i = 0u64;
+            while i < inobj.len {
+                let im = s.members[inobj.start + i];
+                if !schema_declares_key(s, schema, im.koff, im.klen) {
+                    let child_path = path_append_pool(s, path, im.koff, im.klen);
+                    if an.kind == K_FALSE {
+                        ok = false;
+                        schema_err(mut errors, child_path, "additionalProperties",
+                            "additional properties are not allowed")
+                    } else if an.kind == K_TRUE {
+                        // always valid
+                    } else {
+                        let subok = validate_node(s, im.val, addp, child_path, mut errors);
+                        if !subok { ok = false }
+                    }
+                };
+                i += 1u64
+            }
+        }
+    };
+
+    if ikind == K_ARR {
+        let items = obj_find(s, schema, "items");
+        if items != NONE_NODE {
+            let itn = s.nodes[items];
+            let arrn = s.nodes[instance];
+            if itn.kind == K_ARR {
+                let limit = if arrn.len < itn.len { arrn.len } else { itn.len };
+                let i = 0u64;
+                while i < limit {
+                    let child_path = path_append_index(path, i);
+                    let subok = validate_node(s, s.kids[arrn.start + i],
+                        s.kids[itn.start + i], child_path, mut errors);
+                    if !subok { ok = false };
+                    i += 1u64
+                };
+                let additems = obj_find(s, schema, "additionalItems");
+                if additems != NONE_NODE && arrn.len > limit {
+                    let ai = s.nodes[additems];
+                    let j = limit;
+                    while j < arrn.len {
+                        let child_path = path_append_index(path, j);
+                        if ai.kind == K_FALSE {
+                            ok = false;
+                            schema_err(mut errors, child_path, "additionalItems",
+                                "additional array items are not allowed")
+                        } else if ai.kind != K_TRUE {
+                            let subok = validate_node(s, s.kids[arrn.start + j],
+                                additems, child_path, mut errors);
+                            if !subok { ok = false }
+                        };
+                        j += 1u64
+                    }
+                }
+            } else {
+                let i = 0u64;
+                while i < arrn.len {
+                    let child_path = path_append_index(path, i);
+                    let subok = validate_node(s, s.kids[arrn.start + i],
+                        items, child_path, mut errors);
+                    if !subok { ok = false };
+                    i += 1u64
+                }
+            }
+        };
+        let minitems = obj_find(s, schema, "minItems");
+        if minitems != NONE_NODE && s.nodes[minitems].kind == K_NUM {
+            if s.nodes[instance].len.to_f64() < s.nodes[minitems].num {
+                ok = false;
+                schema_err(mut errors, path, "minItems", "array has fewer items than minItems")
+            }
+        };
+        let maxitems = obj_find(s, schema, "maxItems");
+        if maxitems != NONE_NODE && s.nodes[maxitems].kind == K_NUM {
+            if s.nodes[instance].len.to_f64() > s.nodes[maxitems].num {
+                ok = false;
+                schema_err(mut errors, path, "maxItems", "array has more items than maxItems")
+            }
+        }
+    };
+
+    if ikind == K_STR {
+        let slen = count_codepoints(s, inode.start, inode.len);
+        let minlen = obj_find(s, schema, "minLength");
+        if minlen != NONE_NODE && s.nodes[minlen].kind == K_NUM {
+            if slen.to_f64() < s.nodes[minlen].num {
+                ok = false;
+                schema_err(mut errors, path, "minLength", "string is shorter than minLength")
+            }
+        };
+        let maxlen = obj_find(s, schema, "maxLength");
+        if maxlen != NONE_NODE && s.nodes[maxlen].kind == K_NUM {
+            if slen.to_f64() > s.nodes[maxlen].num {
+                ok = false;
+                schema_err(mut errors, path, "maxLength", "string is longer than maxLength")
+            }
+        }
+    };
+
+    if ikind == K_NUM {
+        let minv = obj_find(s, schema, "minimum");
+        if minv != NONE_NODE && s.nodes[minv].kind == K_NUM {
+            if inode.num < s.nodes[minv].num {
+                ok = false;
+                schema_err(mut errors, path, "minimum", "number is less than minimum")
+            }
+        };
+        let maxv = obj_find(s, schema, "maximum");
+        if maxv != NONE_NODE && s.nodes[maxv].kind == K_NUM {
+            if inode.num > s.nodes[maxv].num {
+                ok = false;
+                schema_err(mut errors, path, "maximum", "number is greater than maximum")
+            }
+        }
+    };
+
+    let allof = obj_find(s, schema, "allOf");
+    if allof != NONE_NODE && s.nodes[allof].kind == K_ARR {
+        let an = s.nodes[allof];
+        let i = 0u64;
+        while i < an.len {
+            let subok = validate_node(s, instance, s.kids[an.start + i], path, mut errors);
+            if !subok { ok = false };
+            i += 1u64
+        }
+    };
+
+    let anyof = obj_find(s, schema, "anyOf");
+    if anyof != NONE_NODE && s.nodes[anyof].kind == K_ARR {
+        let an = s.nodes[anyof];
+        let passes = 0u64;
+        let i = 0u64;
+        while i < an.len {
+            let tmp = Vec.new<SchemaErr>();
+            if validate_node(s, instance, s.kids[an.start + i], path, mut tmp) {
+                passes += 1u64
+            };
+            i += 1u64
+        };
+        if passes == 0u64 {
+            ok = false;
+            schema_err(mut errors, path, "anyOf", "instance matches no anyOf subschema")
+        }
+    };
+
+    let oneof = obj_find(s, schema, "oneOf");
+    if oneof != NONE_NODE && s.nodes[oneof].kind == K_ARR {
+        let on = s.nodes[oneof];
+        let passes = 0u64;
+        let i = 0u64;
+        while i < on.len {
+            let tmp = Vec.new<SchemaErr>();
+            if validate_node(s, instance, s.kids[on.start + i], path, mut tmp) {
+                passes += 1u64
+            };
+            i += 1u64
+        };
+        if passes != 1u64 {
+            ok = false;
+            schema_err(mut errors, path, "oneOf", "instance must match exactly one oneOf subschema")
+        }
+    };
+
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Patch error emission helpers
+
+@inline(never)
+priv fn update_err_name(code: u64) -> str {
+    if code == U_MISSING { "path_not_found" }
+    else if code == U_BAD_INDEX { "invalid_array_index" }
+    else if code == U_PARENT { "parent_not_container" }
+    else if code == U_RANGE { "array_index_out_of_range" }
+    else if code == U_ROOT_REMOVE { "cannot_remove_root" }
+    else { "patch_failed" }
+}
+
+@inline(never)
+priv fn patch_parse_error(kind: str, o: Outcome, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"ok\":false,\"error\":\"");
+    sz_add_str(mut b, kind);
+    sz_add_str(mut b, "\",\"parseError\":\"");
+    sz_add_str(mut b, err_name(o.err));
+    sz_add_str(mut b, "\",\"message\":\"");
+    sz_add_str(mut b, err_message(o.err));
+    sz_add_str(mut b, "\",\"byte\":");
+    sz_add_u64(mut b, o.byte);
+    sz_add_str(mut b, ",\"offset\":");
+    sz_add_u64(mut b, o.byte);
+    sz_add_str(mut b, ",\"line\":");
+    sz_add_u64(mut b, o.line);
+    sz_add_str(mut b, ",\"col\":");
+    sz_add_u64(mut b, o.col);
+    sz_add_str(mut b, "}");
+    write_bytes(b, mut out)
+}
+
+@inline(never)
+priv fn patch_op_error(code: str, index: u64, opname: str, path: str, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"ok\":false,\"error\":\"");
+    sz_add_str(mut b, code);
+    sz_add_str(mut b, "\",\"index\":");
+    sz_add_u64(mut b, index);
+    if opname.len() > 0u64 {
+        sz_add_str(mut b, ",\"op\":\"");
+        push_json_text(mut b, opname);
+        sz_add_str(mut b, "\"")
+    };
+    if path.len() > 0u64 {
+        sz_add_str(mut b, ",\"path\":\"");
+        push_json_text(mut b, path);
+        sz_add_str(mut b, "\"")
+    };
+    sz_add_str(mut b, "}");
+    write_bytes(b, mut out)
+}
+
+@inline(never)
+priv fn patch_update_error(code: u64, index: u64, opname: str, mut out: [u8]) -> u32 {
+    patch_op_error(update_err_name(code), index, opname, "", mut out)
+}
+
+@inline(never)
+priv fn op_code(s: Store, node: u64) -> u64 {
+    if node_str_eq(s, node, "add") { 1u64 }
+    else if node_str_eq(s, node, "remove") { 2u64 }
+    else if node_str_eq(s, node, "replace") { 3u64 }
+    else if node_str_eq(s, node, "move") { 4u64 }
+    else if node_str_eq(s, node, "copy") { 5u64 }
+    else if node_str_eq(s, node, "test") { 6u64 }
+    else { 0u64 }
+}
+
+@inline(never)
+priv fn op_name(code: u64) -> str {
+    if code == 1u64 { "add" }
+    else if code == 2u64 { "remove" }
+    else if code == 3u64 { "replace" }
+    else if code == 4u64 { "move" }
+    else if code == 5u64 { "copy" }
+    else if code == 6u64 { "test" }
+    else { "" }
+}
+
+@inline(never)
+priv fn schema_parse_error(kind: str, o: Outcome, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"valid\":false,\"errors\":[{\"path\":\"\",\"keyword\":\"$$parse\",\"message\":\"");
+    sz_add_str(mut b, kind);
+    sz_add_str(mut b, "\"}],\"ok\":false,\"error\":\"");
+    sz_add_str(mut b, err_name(o.err));
+    sz_add_str(mut b, "\",\"message\":\"");
+    sz_add_str(mut b, err_message(o.err));
+    sz_add_str(mut b, "\",\"byte\":");
+    sz_add_u64(mut b, o.byte);
+    sz_add_str(mut b, ",\"offset\":");
+    sz_add_u64(mut b, o.byte);
+    sz_add_str(mut b, ",\"line\":");
+    sz_add_u64(mut b, o.line);
+    sz_add_str(mut b, ",\"col\":");
+    sz_add_u64(mut b, o.col);
+    sz_add_str(mut b, "}");
+    write_bytes(b, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Public Wasm exports
+
+@export("json_validate")
+pub fn json_validate(data: [u8]) -> bool {
+    let s = store_new();
+    let out = parse_document(data, mut s);
+    out.ok
+}
+
+@export("json_validate_report")
+pub fn json_validate_report(data: [u8], mut out: [u8]) -> u32 {
+    let s = store_new();
+    let result = parse_document(data, mut s);
+    if !result.ok {
+        return write_parse_error_report(result, mut out)
+    };
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"ok\":true,\"valid\":true}");
+    write_bytes(b, mut out)
+}
+
+@export("json_error")
+pub fn json_error(data: [u8], mut out: [u8]) -> u32 {
+    json_validate_report(data, mut out)
+}
+
+@export("json_canonical")
+pub fn json_canonical(data: [u8], mut out: [u8]) -> u32 {
+    let s = store_new();
+    let result = parse_document(data, mut s);
+    if !result.ok {
+        return write_parse_error_report(result, mut out)
+    };
+    let b = canonical_bytes(s, result.root);
+    write_bytes(b, mut out)
+}
+
+@export("json_pointer_get")
+pub fn json_pointer_get(doc: [u8], pointer: [u8], mut out: [u8]) -> u32 {
+    let s = store_new();
+    let parsed = parse_document(doc, mut s);
+    if !parsed.ok {
+        let b = std.bytes.Bytes.new();
+        sz_add_str(mut b, "{\"ok\":false,\"found\":false,");
+        push_parse_diag(mut b, parsed);
+        sz_add_str(mut b, "}");
+        return write_bytes(b, mut out)
+    };
+    let ptr = parse_pointer(pointer);
+    if !ptr.ok {
+        let b = std.bytes.Bytes.new();
+        sz_add_str(mut b, "{\"ok\":false,\"found\":false,\"error\":\"invalid_pointer\",\"message\":\"JSON Pointer must be empty or start with / and use only ~0/~1 escapes\"}");
+        return write_bytes(b, mut out)
+    };
+    let lk = pointer_lookup(s, parsed.root, ptr);
+    if lk.bad_index {
+        let b = std.bytes.Bytes.new();
+        sz_add_str(mut b, "{\"ok\":false,\"found\":false,\"error\":\"invalid_array_index\",\"message\":\"invalid array index in JSON Pointer\"}");
+        return write_bytes(b, mut out)
+    };
+    if !lk.found {
+        let b = std.bytes.Bytes.new();
+        sz_add_str(mut b, "{\"ok\":true,\"found\":false}");
+        return write_bytes(b, mut out)
+    };
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"ok\":true,\"found\":true,\"value\":");
+    emit_value(s, lk.node, mut b);
+    sz_add_str(mut b, "}");
+    write_bytes(b, mut out)
+}
+
+@export("json_pointer_has")
+pub fn json_pointer_has(doc: [u8], pointer: [u8]) -> bool {
+    let s = store_new();
+    let parsed = parse_document(doc, mut s);
+    if !parsed.ok { return false };
+    let ptr = parse_pointer(pointer);
+    if !ptr.ok { return false };
+    let lk = pointer_lookup(s, parsed.root, ptr);
+    lk.found && !lk.bad_index
+}
+
+@export("json_patch_apply")
+pub fn json_patch_apply(doc: [u8], patch: [u8], mut out: [u8]) -> u32 {
+    let s = store_new();
+    let parsed_doc = parse_document(doc, mut s);
+    if !parsed_doc.ok {
+        return patch_parse_error("invalid_document_json", parsed_doc, mut out)
+    };
+    let parsed_patch = parse_document(patch, mut s);
+    if !parsed_patch.ok {
+        return patch_parse_error("invalid_patch_json", parsed_patch, mut out)
+    };
+    let cur_root = parsed_doc.root;
+    let patch_node = s.nodes[parsed_patch.root];
+    if patch_node.kind != K_ARR {
+        return patch_op_error("patch_not_array", 0u64, "", "", mut out)
+    };
+    let count = patch_node.len;
+    let pi = 0u64;
+    while pi < count {
+        let op_node = s.kids[patch_node.start + pi];
+        if s.nodes[op_node].kind != K_OBJ {
+            return patch_op_error("operation_not_object", pi, "", "", mut out)
+        };
+        let op_field = obj_find(s, op_node, "op");
+        if op_field == NONE_NODE || s.nodes[op_field].kind != K_STR {
+            return patch_op_error("missing_op", pi, "", "", mut out)
+        };
+        let opcode = op_code(s, op_field);
+        if opcode == 0u64 {
+            return patch_op_error("unknown_operation", pi, "", "", mut out)
+        };
+        let oname = op_name(opcode);
+        let path_field = obj_find(s, op_node, "path");
+        if path_field == NONE_NODE || s.nodes[path_field].kind != K_STR {
+            return patch_op_error("missing_path", pi, oname, "", mut out)
+        };
+        let path_ptr = pointer_from_node(s, path_field);
+        if !path_ptr.ok {
+            return patch_op_error("invalid_pointer", pi, oname, "", mut out)
+        };
+        if opcode == 1u64 || opcode == 3u64 {
+            let vnode = obj_find(s, op_node, "value");
+            if vnode == NONE_NODE {
+                return patch_op_error("missing_value", pi, oname, "", mut out)
+            };
+            let mode = if opcode == 1u64 { MODE_ADD } else { MODE_REPLACE };
+            let res = add_rec(mut s, cur_root, path_ptr, 0u64, vnode, mode);
+            if !res.ok {
+                return patch_update_error(res.err, pi, oname, mut out)
+            };
+            cur_root = res.node
+        } else if opcode == 2u64 {
+            let res = remove_rec(mut s, cur_root, path_ptr, 0u64);
+            if !res.ok {
+                return patch_update_error(res.err, pi, oname, mut out)
+            };
+            cur_root = res.node
+        } else if opcode == 4u64 || opcode == 5u64 {
+            let from_field = obj_find(s, op_node, "from");
+            if from_field == NONE_NODE || s.nodes[from_field].kind != K_STR {
+                return patch_op_error("missing_from", pi, oname, "", mut out)
+            };
+            let from_ptr = pointer_from_node(s, from_field);
+            if !from_ptr.ok {
+                return patch_op_error("invalid_pointer", pi, oname, "", mut out)
+            };
+            let src = get_rec(s, cur_root, from_ptr, 0u64);
+            if !src.found {
+                let code = if src.bad_index { "invalid_array_index" } else { "path_not_found" };
+                return patch_op_error(code, pi, oname, "", mut out)
+            };
+            if opcode == 4u64 {
+                if ptr_is_proper_prefix(from_ptr, path_ptr) {
+                    return patch_op_error("move_into_child", pi, oname, "", mut out)
+                };
+                let removed = remove_rec(mut s, cur_root, from_ptr, 0u64);
+                if !removed.ok {
+                    return patch_update_error(removed.err, pi, oname, mut out)
+                };
+                let added = add_rec(mut s, removed.node, path_ptr, 0u64,
+                    removed.removed, MODE_ADD);
+                if !added.ok {
+                    return patch_update_error(added.err, pi, oname, mut out)
+                };
+                cur_root = added.node
+            } else {
+                let copied = add_rec(mut s, cur_root, path_ptr, 0u64,
+                    src.node, MODE_ADD);
+                if !copied.ok {
+                    return patch_update_error(copied.err, pi, oname, mut out)
+                };
+                cur_root = copied.node
+            }
+        } else if opcode == 6u64 {
+            let vnode = obj_find(s, op_node, "value");
+            if vnode == NONE_NODE {
+                return patch_op_error("missing_value", pi, oname, "", mut out)
+            };
+            let lk = get_rec(s, cur_root, path_ptr, 0u64);
+            if !lk.found {
+                return patch_op_error("test_failed", pi, oname, "", mut out)
+            };
+            if !json_values_equal(s, lk.node, vnode) {
+                return patch_op_error("test_failed", pi, oname, "", mut out)
+            }
+        };
+        pi += 1u64
+    };
+    let b = std.bytes.Bytes.new();
+    sz_add_str(mut b, "{\"ok\":true,\"result\":");
+    emit_value(s, cur_root, mut b);
+    sz_add_str(mut b, "}");
+    write_bytes(b, mut out)
+}
+
+@export("json_schema_validate")
+pub fn json_schema_validate(instance: [u8], schema: [u8], mut out: [u8]) -> u32 {
+    let s = store_new();
+    let inst = parse_document(instance, mut s);
+    if !inst.ok {
+        return schema_parse_error("invalid instance JSON", inst, mut out)
+    };
+    let sch = parse_document(schema, mut s);
+    if !sch.ok {
+        return schema_parse_error("invalid schema JSON", sch, mut out)
+    };
+    let errors = Vec.new<SchemaErr>();
+    let valid = validate_node(s, inst.root, sch.root, "", mut errors);
+    let b = std.bytes.Bytes.new();
+    if valid && errors.len() == 0u64 {
+        sz_add_str(mut b, "{\"valid\":true,\"errors\":[]}")
+    } else {
+        sz_add_str(mut b, "{\"valid\":false,\"errors\":[");
+        let i = 0u64;
+        while i < errors.len() {
+            if i > 0u64 { sz_add_byte(mut b, 44u8) };
+            let e = errors.get_cloned(i) ?? SchemaErr {
+                path: "",
+                keyword: "",
+                message: "",
+            };
+            sz_add_str(mut b, "{\"path\":\"");
+            push_json_text(mut b, e.path);
+            sz_add_str(mut b, "\",\"keyword\":\"");
+            push_json_text(mut b, e.keyword);
+            sz_add_str(mut b, "\",\"message\":\"");
+            push_json_text(mut b, e.message);
+            sz_add_str(mut b, "\"}");
+            i += 1u64
+        };
+        sz_add_str(mut b, "]}")
+    };
+    write_bytes(b, mut out)
+}
+
+@export("json_schema_valid")
+pub fn json_schema_valid(instance: [u8], schema: [u8]) -> bool {
+    let s = store_new();
+    let inst = parse_document(instance, mut s);
+    if !inst.ok { return false };
+    let sch = parse_document(schema, mut s);
+    if !sch.ok { return false };
+    let errors = Vec.new<SchemaErr>();
+    validate_node(s, inst.root, sch.root, "", mut errors)
+}
+
+@export("json_equal")
+pub fn json_equal(a: [u8], b: [u8]) -> bool {
+    let s = store_new();
+    let pa = parse_document(a, mut s);
+    if !pa.ok { return false };
+    let pb = parse_document(b, mut s);
+    if !pb.ok { return false };
+    json_values_equal(s, pa.root, pb.root)
+}

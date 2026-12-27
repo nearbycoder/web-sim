@@ -2,6 +2,24 @@ import { $, button, click, el, icon, notice, message, changeIcon, menu } from '.
 import { relative, type Issue, type Workspace } from './project'
 import type {Preview} from './preview'
 import { networkEntry, inspectStorage } from './inspector'
+import makeStudioUiPanels from '../../runtime/wasm/studio-ui-panels.mjs'
+
+const uiPanels = makeStudioUiPanels({})
+
+export const clampPaneWidth = (value:number,mainWidth:number,explorerWidth:number) =>
+  uiPanels.clamp_preview_width(value,mainWidth,explorerWidth)
+export const clampPaneHeight = (value:number,mainHeight:number) =>
+  uiPanels.clamp_console_height(value,mainHeight)
+export const paneHeight = (value:number,mainHeight:number,folded:boolean) =>
+  uiPanels.console_height(value,mainHeight,folded)
+export const previewWidthByKey = (value:number,key:string,mainWidth:number,explorerWidth:number) =>
+  uiPanels.preview_resize_by_key(value,key,mainWidth,explorerWidth)
+export const consoleHeightByKey = (value:number,key:string,mainHeight:number) =>
+  uiPanels.console_resize_by_key(value,key,mainHeight)
+export const defaultPreviewPercent = (viewportWidth:number) => uiPanels.preview_default_percent(viewportWidth)
+export const defaultConsoleHeight = (viewportHeight:number,viewportWidth:number) =>
+  uiPanels.console_default_height(viewportHeight,viewportWidth)
+export const clearPreviewAt = (workWidth:number) => uiPanels.should_clear_preview(workWidth)
 
 type Entry={time:string,text:string,level:'ok'|'warn'|'error'|'muted'|''}
 type DebugEvent={type:string,message?:string,path?:string,line?:number,stack?:string[],locals?:Record<string,string>,threads?:string[]}
@@ -56,6 +74,7 @@ export function createPanels(tools:Tools){
   }
   function fold(collapse:boolean){
     panel.classList.toggle('folded',collapse)
+    panel.style.height=collapse?uiPanels.console_folded_height()+'px':''
     changeIcon('collapse',collapse?'ChevronUp':'ChevronDown',collapse?'Show developer tools':'Collapse developer tools')
   }
   function show(name:string){

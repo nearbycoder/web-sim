@@ -1,14 +1,115 @@
 import jpeg from 'jpeg-js'
-import {encode} from 'fast-png'
+import {encode,decode as decodePNGFast} from 'fast-png'
+import {unzlibSync} from 'fflate'
 import {assetRules as oil,imageInput,pixelBuffer} from '../assets.mjs'
 import {encodedResource} from './resources.mjs'
 import {doubleBits} from './oil.mjs'
+import makeIoSCodecs from '../wasm/ios-codecs.mjs'
 
-import {decodeImage as bitmapDecodeImage,imageFromData as bitmapImageFromData,valid} from '../bitmap.mjs'
+import {decodeImage as bitmapDecodeImage,valid} from '../bitmap.mjs'
 export {valid} from '../bitmap.mjs'
+
+// The Blood image codec owns format probing, header metadata, EXIF transforms
+// and PNG encode/decode. Its 8 MiB byte workspace is shared by every call, so
+// results are copied out before the next invocation. Larger inputs fall back
+// to the host codecs; the Wasm scratch buffer is sized once when first needed.
+const codecs=makeIoSCodecs({})
+const WS_PTR=codecs.bytes.byteOffset
+const WS_BYTES=codecs.bytes.length
+let scratch=0,scratchCap=0
+
+function asUint8Array(value) {
+  if(value instanceof Uint8Array)return value
+  if(ArrayBuffer.isView(value)&&value.BYTES_PER_ELEMENT===1)
+    return new Uint8Array(value.buffer,value.byteOffset,value.byteLength)
+  return null
+}
+
+function scratchFor(input) {
+  const n=input.length
+  if(n>WS_BYTES)return 0
+  if(!scratch||n>scratchCap) {
+    const cap=n>65536?WS_BYTES:65536
+    let ptr=0
+    try {ptr=codecs.raw.blood_alloc(cap,16)>>>0} catch {return 0}
+    if(!ptr)return 0
+    scratch=ptr
+    scratchCap=cap
+  }
+  if(n) {
+    try {new Uint8Array(codecs.raw.memory.buffer).set(input,scratch)} catch {return 0}
+  }
+  return scratch
+}
+
+function workspaceBytes(length) {
+  const n=Number(length)
+  if(!Number.isSafeInteger(n)||n<0||n>WS_BYTES)return null
+  return codecs.bytes.slice(0,n)
+}
+
+function rawImageFormat(bytes) {
+  const input=asUint8Array(bytes)
+  if(!input||input.length>WS_BYTES)return 0
+  const ptr=scratchFor(input)
+  if(!ptr)return 0
+  try {return Number(codecs.raw.image_format(ptr,input.length))} catch {return 0}
+}
+
+function rawImageDimensions(bytes) {
+  const input=asUint8Array(bytes)
+  if(!input||input.length>WS_BYTES)return {width:0,height:0}
+  const ptr=scratchFor(input)
+  if(!ptr)return {width:0,height:0}
+  try {
+    const packed=codecs.raw.image_dimensions(ptr,input.length)
+    return {width:Number(packed>>32n),height:Number(packed&0xffffffffn)}
+  } catch {return {width:0,height:0}}
+}
+
+function rawImageMeta(bytes,fn) {
+  const input=asUint8Array(bytes)
+  if(!input||input.length>WS_BYTES)return 0
+  const ptr=scratchFor(input)
+  if(!ptr)return 0
+  try {return Number(codecs.raw[fn](ptr,input.length))} catch {return 0}
+}
+
+function rawImageValid(bytes) {
+  const input=asUint8Array(bytes)
+  if(!input||input.length>WS_BYTES)return false
+  const ptr=scratchFor(input)
+  if(!ptr)return false
+  try {return !!codecs.raw.image_valid(ptr,input.length)} catch {return false}
+}
+
+function rawOrientationDimensions(width,height,orientation) {
+  try {
+    const packed=codecs.raw.orientation_dimensions(BigInt(width),BigInt(height),BigInt(orientation))
+    return {width:Number(packed>>32n),height:Number(packed&0xffffffffn)}
+  } catch {return null}
+}
+
+function rawBytesPerRow(width,bitsPerPixel) {
+  if(!Number.isSafeInteger(width)||!Number.isSafeInteger(bitsPerPixel)||width<0||bitsPerPixel<0)
+    return null
+  try {
+    return Number(codecs.raw.bytes_per_row(BigInt(width),BigInt(bitsPerPixel)))
+  } catch {return null}
+}
 
 export function parseJpegExifOrientation(bytes) {
   if(!(bytes instanceof Uint8Array)||bytes.length<4)return 1
+  if(bytes.length<=WS_BYTES) {
+    const ptr=scratchFor(bytes)
+    if(ptr) {
+      try {return Number(codecs.raw.parse_jpeg_exif_orientation(ptr,bytes.length))} catch {}
+    }
+  }
+  return parseJpegExifOrientationFast(bytes)
+}
+
+function parseJpegExifOrientationFast(bytes) {
   if(bytes[0]!==0xff||bytes[1]!==0xd8)return 1
   const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
   let offset=2
@@ -60,6 +161,30 @@ export function applyExifOrientation(decoded,orientation) {
   if(!decoded||!decoded.data||!decoded.width||!decoded.height)return decoded
   if(!orientation||orientation===1||orientation<1||orientation>8)return decoded
   const w=decoded.width,h=decoded.height,src=decoded.data
+  const pixels=w*h
+  const input=asUint8Array(src)
+  if(Number.isInteger(orientation)&&Number.isInteger(w)&&Number.isInteger(h)&&
+     w>0&&h>0&&w<=100000&&h<=100000&&Number.isSafeInteger(pixels)&&pixels>0&&
+     pixels<=16777216&&pixels*4<=WS_BYTES&&input&&input.length>=pixels*4) {
+    const dims=rawOrientationDimensions(w,h,orientation)
+    const ptr=scratchFor(input)
+    if(dims&&ptr) {
+      try {
+        const len=Number(codecs.raw.apply_exif_orientation(
+          WS_PTR,WS_BYTES,ptr,input.length,BigInt(w),BigInt(h),BigInt(orientation)
+        ))
+        if(len===pixels*4) {
+          const out=workspaceBytes(len)
+          if(out)return {width:dims.width,height:dims.height,channels:decoded.channels??4,data:out}
+        }
+      } catch {}
+    }
+  }
+  return applyExifOrientationFast(decoded,orientation)
+}
+
+function applyExifOrientationFast(decoded,orientation) {
+  const w=decoded.width,h=decoded.height,src=decoded.data
   const swap=orientation>=5
   const outW=swap?h:w,outH=swap?w:h
   const out=new Uint8Array(outW*outH*4)
@@ -86,27 +211,210 @@ export function applyExifOrientation(decoded,orientation) {
   return {width:outW,height:outH,channels:decoded.channels??4,data:out}
 }
 
+function legacyImageKind(bytes) {
+  if(!(bytes instanceof Uint8Array)||bytes.length<24||bytes.length>oil.max_bytes())return
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  if(bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71&&
+     bytes[4]===13&&bytes[5]===10&&bytes[6]===26&&bytes[7]===10) {
+    if(view.getUint32(8)===13&&view.getUint32(12)===0x49484452) {
+      const width=view.getUint32(16),height=view.getUint32(20)
+      if(oil.valid(width,height))return {kind:'png',width,height}
+    }
+    return
+  }
+  if(view.getUint16(0)===0xffd8) {
+    let pos=2
+    while(pos+9<bytes.length) {
+      if(bytes[pos]!==255)break
+      const marker=bytes[pos+1]
+      const size=view.getUint16(pos+2,false)
+      if(size<2||pos+2+size>bytes.length)break
+      if(marker>=192&&marker<=194) {
+        if(size>=8) {
+          const width=view.getUint16(pos+7,false),height=view.getUint16(pos+5,false)
+          if(oil.valid(width,height))return {kind:'jpeg',width,height}
+        }
+        break
+      }
+      pos+=2+size
+    }
+  }
+}
+
+function pngToRGBA(decoded) {
+  const {width,height,channels,data}=decoded
+  const out=new Uint8Array(width*height*4)
+  if(channels===4) {out.set(data);return out}
+  for(let i=0,p=0,q=0;i<width*height;i++,p+=channels,q+=4) {
+    if(channels===3) {out[q]=data[p];out[q+1]=data[p+1];out[q+2]=data[p+2];out[q+3]=255}
+    else if(channels===2) {out[q]=out[q+1]=out[q+2]=data[p];out[q+3]=data[p+1]}
+    else {out[q]=out[q+1]=out[q+2]=data[p];out[q+3]=255}
+  }
+  return out
+}
+
+function scaledThumbnail(rgba,width,height,limit=96) {
+  const scale=Math.min(1,limit/Math.max(width,height))
+  const tw=Math.max(1,Math.round(width*scale)),th=Math.max(1,Math.round(height*scale))
+  const out=new Uint8Array(tw*th*4)
+  for(let y=0;y<th;y++) {
+    const sy=Math.min(height-1,Math.floor(y*height/th))
+    for(let x=0;x<tw;x++) {
+      const sx=Math.min(width-1,Math.floor(x*width/tw))
+      const src=(sy*width+sx)*4,dst=(y*tw+x)*4
+      out[dst]=rgba[src];out[dst+1]=rgba[src+1];out[dst+2]=rgba[src+2];out[dst+3]=rgba[src+3]
+    }
+  }
+  return 'data:image/png;base64,'+encodedResource(encode({width:tw,height:th,channels:4,depth:8,data:out}))
+}
+
+function largePngFromData(bytes) {
+  if(bytes.length<24||bytes.length>oil.max_bytes())return
+  if(bytes[0]!==0x89||bytes[1]!==0x50||bytes[2]!==0x4e||bytes[3]!==0x47||
+     bytes[4]!==0x0d||bytes[5]!==0x0a||bytes[6]!==0x1a||bytes[7]!==0x0a)return
+  const view=new DataView(bytes.buffer,bytes.byteOffset,24)
+  if(view.getUint32(8)!==13||view.getUint32(12)!==0x49484452)return
+  const width=view.getUint32(16),height=view.getUint32(20)
+  if(!(width>0&&width<=4096&&height>0&&height<=4096&&width*height<=4194304))return
+  try {
+    const decoded=decodePngFull(bytes)
+    if(!decoded||decoded.width!==width||decoded.height!==height)return
+    const rgba=decoded.channels===4?decoded.data:pngToRGBA(decoded)
+    return {png:bytes,width,height,thumbnail:scaledThumbnail(rgba,width,height)}
+  } catch {
+    return
+  }
+}
+
 export function imageFromData(bytes) {
-  const result=bitmapImageFromData(bytes)
-  if(!result||!result.jpeg)return result
+  if(!(bytes instanceof Uint8Array)||bytes.length<24||bytes.length>oil.max_bytes())return
+  let kind,width,height
+  const format=rawImageFormat(bytes)
+  if(format===1) {
+    const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+    if(view.getUint32(8)===13) {
+      const dims=rawImageDimensions(bytes)
+      if(dims.width>0&&dims.height>0&&oil.valid(dims.width,dims.height)) {
+        kind='png';width=dims.width;height=dims.height
+      }
+    }
+  } else if(format===2) {
+    const dims=rawImageDimensions(bytes)
+    if(dims.width>0&&dims.height>0&&oil.valid(dims.width,dims.height)) {
+      kind='jpeg';width=dims.width;height=dims.height
+    }
+  }
+  if(!kind) {
+    const legacy=legacyImageKind(bytes)
+    if(legacy) {kind=legacy.kind;width=legacy.width;height=legacy.height}
+  }
+  if(!kind)return largePngFromData(bytes)
+  if(kind==='png')return {png:bytes,width,height}
   const orientation=parseJpegExifOrientation(bytes)
-  if(orientation===1)return result
+  if(orientation===1)return {jpeg:bytes,width,height}
   if(orientation>=5) {
     return {
-      jpeg:result.jpeg,
-      width:result.height,
-      height:result.width,
-      rawWidth:result.width,
-      rawHeight:result.height,
+      jpeg:bytes,
+      width:height,
+      height:width,
+      rawWidth:width,
+      rawHeight:height,
       exifOrientation:orientation,
     }
   }
-  return {...result,exifOrientation:orientation}
+  return {jpeg:bytes,width,height,exifOrientation:orientation}
+}
+
+function validatePngForEngine(bytes) {
+  if(!(bytes instanceof Uint8Array)||bytes.length<33||bytes.length>WS_BYTES)return null
+  if(bytes[0]!==137||bytes[1]!==80||bytes[2]!==78||bytes[3]!==71||
+     bytes[4]!==13||bytes[5]!==10||bytes[6]!==26||bytes[7]!==10)return null
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  if(view.getUint32(8)!==13||view.getUint32(12)!==0x49484452)return null
+  const width=view.getUint32(16),height=view.getUint32(20)
+  if(!width||!height||width>100000||height>100000)return null
+  if(width*height>16777216)return null
+  if(bytes[24]!==8||bytes[26]!==0||bytes[27]!==0||bytes[28]!==0)return null
+  const color=bytes[25]
+  // Palette images and color-key transparency are handled by the host PNG
+  // decoder so palette bounds and color-key validation stay identical.
+  if(!(color===0||color===2||color===4||color===6))return null
+  const channels=color===6?4:color===2?3:color===4?2:1
+  const pixels=width*height
+  if(pixels*4>WS_BYTES)return null
+  const stride=width*channels
+  const expected=height*(stride+1)
+  const parts=[]
+  let idatLen=0,pos=8
+  while(pos+12<=bytes.length) {
+    const length=view.getUint32(pos)
+    const tag=view.getUint32(pos+4)
+    if(length>bytes.length-pos-12)return null
+    const body=pos+8
+    if(tag===0x49444154) {
+      parts.push(bytes.subarray(body,body+length))
+      idatLen+=length
+    } else if(tag===0x74524e53) {
+      return null
+    } else if(tag===0x49454e44) {
+      break
+    }
+    pos=body+length+4
+  }
+  if(!parts.length||!idatLen)return null
+  let compressed
+  if(parts.length===1)compressed=parts[0]
+  else {
+    compressed=new Uint8Array(idatLen)
+    let offset=0
+    for(const part of parts) {compressed.set(part,offset);offset+=part.length}
+  }
+  let raw
+  try {raw=unzlibSync(compressed,{out:new Uint8Array(expected+1)})} catch {return null}
+  if(raw.length!==expected)return null
+  for(let y=0;y<height;y++) {
+    if(raw[y*(stride+1)]>4)return null
+  }
+  return {width,height}
+}
+
+function decodePngBytes(bytes) {
+  const info=validatePngForEngine(bytes)
+  if(!info)return null
+  const ptr=scratchFor(bytes)
+  if(!ptr)return null
+  try {
+    const len=Number(codecs.raw.png_decode(WS_PTR,WS_BYTES,ptr,bytes.length))
+    const expected=info.width*info.height*4
+    if(len!==expected)return null
+    const data=workspaceBytes(len)
+    if(!data)return null
+    return {width:info.width,height:info.height,channels:4,data}
+  } catch {
+    return null
+  }
+}
+
+function decodePngFull(bytes) {
+  const engine=decodePngBytes(bytes)
+  if(engine)return engine
+  const parsed=decodePNGFast(bytes)
+  if(!parsed||!parsed.width||!parsed.height||!parsed.data)return null
+  return {width:parsed.width,height:parsed.height,channels:4,data:pngToRGBA(parsed)}
 }
 
 export function decodeImage(image) {
   if(!image||typeof image!=='object')return
-  if(!image.jpeg)return bitmapDecodeImage(image)
+  if(!image.jpeg) {
+    if(image.png) {
+      if(oil.valid(image.width,image.height)||
+         (image.width>0&&image.height>0&&image.width*image.height<=4194304)) {
+        const decoded=decodePngBytes(image.png)
+        if(decoded&&decoded.width===image.width&&decoded.height===image.height)return decoded
+      }
+    }
+    return bitmapDecodeImage(image)
+  }
   try {
     if(image.jpeg.length>oil.max_bytes())return
     const raw=jpeg.decode(image.jpeg,{
@@ -127,6 +435,10 @@ export function imagePixelDimensions(image) {
   if(!image||typeof image!=='object')return {width:0,height:0}
   if(image.pixelWidth>0&&image.pixelHeight>0)return {width:image.pixelWidth,height:image.pixelHeight}
   if(image.png&&image.png.length>=24&&image.png[0]===137&&image.png[1]===80) {
+    if(rawImageFormat(image.png)===1) {
+      const dims=rawImageDimensions(image.png)
+      if(dims.width>0&&dims.height>0)return dims
+    }
     const view=new DataView(image.png.buffer,image.png.byteOffset,image.png.byteLength)
     const width=view.getUint32(16,false),height=view.getUint32(20,false)
     if(width>0&&height>0)return {width,height}
@@ -141,6 +453,7 @@ export function imageAlphaInfo(image) {
   if(!image||typeof image!=='object')return 0
   if(typeof image.alphaInfo==='number')return image.alphaInfo
   if(image.png&&image.png.length>25) {
+    if(rawImageFormat(image.png)===1)return rawImageMeta(image.png,'image_alpha_info')
     const t=image.png[25]
     return t===4||t===6?1:0
   }
@@ -151,7 +464,13 @@ export function imageAlphaInfo(image) {
 export function imageBitsPerComponent(image) {
   if(!image||typeof image!=='object')return 0
   if(typeof image.bitsPerComponent==='number')return image.bitsPerComponent
-  if(image.png&&image.png.length>24)return image.png[24]||8
+  if(image.png&&image.png.length>24) {
+    if(rawImageFormat(image.png)===1) {
+      const bpc=rawImageMeta(image.png,'image_bits_per_component')
+      if(bpc)return bpc
+    }
+    return image.png[24]||8
+  }
   return 8
 }
 
@@ -160,6 +479,10 @@ export function imageBitsPerPixel(image) {
   if(typeof image.bitsPerPixel==='number')return image.bitsPerPixel
   const bpc=imageBitsPerComponent(image)
   if(image.png&&image.png.length>25) {
+    if(rawImageFormat(image.png)===1&&rawImageValid(image.png)) {
+      const channels=rawImageMeta(image.png,'image_channels')
+      if(channels>0)return channels*bpc
+    }
     const t=image.png[25]
     const channels=t===6?4:t===2?3:t===4?2:1
     return channels*bpc
@@ -194,6 +517,39 @@ export function decodePixels(image) {
   return valid(probe)?decodeImage(probe):null
 }
 
+function encodePng(options) {
+  try {
+    if(options&&typeof options==='object') {
+      const {width,height,channels=4,depth=8,data}=options
+      const bytes=asUint8Array(data)
+      if(bytes&&channels===4&&depth===8&&Number.isSafeInteger(width)&&Number.isSafeInteger(height)&&
+         width>0&&height>0&&width<=100000&&height<=100000) {
+        const pixels=width*height
+        if(Number.isSafeInteger(pixels)&&pixels>0&&pixels<=16777216&&bytes.length===pixels*4) {
+          const rawBytes=pixels*4+height
+          const bound=rawBytes+Math.ceil(rawBytes/65535)*5+128
+          if(rawBytes<=WS_BYTES&&bound<=WS_BYTES) {
+            const ptr=scratchFor(bytes)
+            if(ptr) {
+              let len=0
+              try {
+                len=Number(codecs.raw.png_encode(
+                  WS_PTR,WS_BYTES,BigInt(width),BigInt(height),ptr,bytes.length
+                ))
+              } catch {len=0}
+              if(len>0&&len<=WS_BYTES) {
+                const out=workspaceBytes(len)
+                if(out)return out
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+  return encode(options)
+}
+
 export function cropImage(image,x,y,width,height) {
   if(!image||typeof image!=='object')return
   if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(width)||!Number.isFinite(height))return
@@ -211,7 +567,7 @@ export function cropImage(image,x,y,width,height) {
     const srcOff=((y0+row)*decoded.width+x0)*4
     out.set(decoded.data.subarray(srcOff,srcOff+cw*4),row*cw*4)
   }
-  const png=encode({width:cw,height:ch,data:out,channels:4,depth:8})
+  const png=encodePng({width:cw,height:ch,data:out,channels:4,depth:8})
   return {
     width:cw,height:ch,pixelWidth:cw,pixelHeight:ch,
     rgba:out,png,bitsPerComponent:8,alphaInfo:imageAlphaInfo(image)||1,
@@ -235,7 +591,7 @@ export function tintImage(image,color) {
       out[i+3]=Math.max(0,Math.min(255,Math.round(a*ta)))
     }
   }
-  const png=encode({width:decoded.width,height:decoded.height,data:out,channels:4,depth:8})
+  const png=encodePng({width:decoded.width,height:decoded.height,data:out,channels:4,depth:8})
   return {
     ...image,
     rgba:out,
@@ -260,7 +616,8 @@ export function imageThumbnail(image,limit=4096,reencode=false) {
   }
   const decoded=decodeImage(image)
   if(!decoded)return
-  if(!image.png)oil.bytes.set(decoded.data,oil.rgba_offset())
+  if(decoded.data.buffer!==oil.bytes.buffer||decoded.data.byteOffset!==oil.rgba_offset())
+    oil.bytes.set(decoded.data,oil.rgba_offset())
   const scaled=large
     ?imageInput(decoded.data,oil.display_thumbnail,decoded.width,decoded.height,doubleBits(limit),reencode)
     :oil.thumbnail(decoded.width,decoded.height,doubleBits(limit),reencode)
@@ -283,7 +640,7 @@ export function imageRepresentation(image,png,quality=0.8) {
   try {
     const decoded=decodePixels(image)
     if(!decoded)return
-    if(png)return encode({...decoded,channels:4,depth:8})
+    if(png)return encodePng({...decoded,channels:4,depth:8})
     const percent=Math.round(quality*100)
     const q=Number.isNaN(percent)?undefined:oil.jpeg_quality(Math.max(Number.MIN_SAFE_INTEGER,Math.min(Number.MAX_SAFE_INTEGER,percent)))
     const data=jpeg.encode(decoded,q).data
@@ -319,7 +676,9 @@ export function imageDispatch(g,name) {
       const img=g.objects.get(g.x(0))?.value
       if(!img){g.ret(0);return true}
       const {width}=imagePixelDimensions(img)
-      g.ret(width*(imageBitsPerPixel(img)>>3))
+      const bpp=imageBitsPerPixel(img)
+      const row=rawBytesPerRow(width,bpp)
+      g.ret(row!==null?row:width*(bpp>>3))
       return true
     }
     case '_CGImageGetAlphaInfo': {
@@ -343,7 +702,7 @@ export function imageDispatch(g,name) {
       if(!width||!height||width>8192||height>8192||width*height>4194304){g.ret(0);return true}
       const alphaInfo=bitmapInfo&0x1f
       const rgba=new Uint8Array(width*height*4)
-      const png=encode({width,height,data:rgba,channels:4,depth:8})
+      const png=encodePng({width,height,data:rgba,channels:4,depth:8})
       g.ret(g.object('CGImage',{width,height,pixelWidth:width,pixelHeight:height,rgba,png,bitsPerComponent:bpc,bitsPerPixel:bpp,alphaInfo}))
       return true
     }

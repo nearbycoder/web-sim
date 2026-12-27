@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto'
 import { crc32 } from 'node:zlib'
 import { z } from 'zod'
 import { validPath } from '../host/project.mjs'
+import makeStudioAgentBridge from '../../runtime/wasm/studio-agent-bridge.mjs'
+
+const core = makeStudioAgentBridge({})
 
 // Allow for JSON escaping of the source text and base64 expansion of PNGs.
-export const sourceBytes = 256 * 1024
-export const requestBytes = 2 * 1024 * 1024
-export const responseBytes = 12 * 1024 * 1024
-export const commandTimeout = method => method === 'run' ? 180_000 : 15_000
+export const sourceBytes = core.source_bytes()
+export const requestBytes = core.request_bytes()
+export const responseBytes = core.response_bytes()
+export const commandTimeout = method => typeof method === 'string' ? core.command_timeout_ms(method) : 15_000
 
 const path = z.string().refine(value => {
   const slash = value.indexOf('/')
@@ -46,25 +49,13 @@ export const commands = {
   restart: command('Restart the current preview.', {}, false),
 }
 
-const envelope = z.strictObject({ method: z.string().max(24), params: z.unknown(), tab: tabId })
-
 export function parseRequest(input) {
-  const request = envelope.safeParse(input)
-  if (!request.success) throw new Error('Invalid Studio request or tab ID.')
-  const { method, params, tab } = request.data
-  if (!Object.hasOwn(commands, method)) throw new Error('Unknown Studio command.')
-  if (method === 'tabs' && tab !== undefined) throw new Error('List tabs without a tab selector.')
-  const result = commands[method].schema.safeParse(params)
-  if (!result.success) {
-    const issue = result.error.issues[0]
-    throw new Error(`Invalid ${method} ${issue.path.join('.') || 'parameters'}: ${issue.message.slice(0, 240)}`)
-  }
-  const args = result.data
-  if (method === 'tap' && (args.label !== undefined
-    ? args.x !== undefined || args.y !== undefined
-    : args.x === undefined || args.y === undefined)) throw new Error('Supply one label or both x and y.')
-  if (method === 'write') args.expected = args.expected.toLowerCase()
-  return { method, params: args, tab }
+  let encoded
+  try { encoded = JSON.stringify(input) } catch { throw new Error('Invalid Studio request or tab ID.') }
+  if (typeof encoded !== 'string') throw new Error('Invalid Studio request or tab ID.')
+  const response = JSON.parse(core.parse_request(encoded))
+  if (!response.ok) throw new Error(response.error)
+  return { method: response.method, params: response.params, tab: response.tab }
 }
 
 // Check the PNG container without inflating untrusted image data.
@@ -87,11 +78,26 @@ function validPng(data) {
 
 export function validateResult(method, result) {
   if (method === 'read') {
-    if (!source.safeParse(result?.text).success ||
-        createHash('sha256').update(result.text).digest('hex') !== result.sha256) {
+    let encoded
+    try { encoded = JSON.stringify(result) } catch { encoded = undefined }
+    const digest = typeof result?.text === 'string'
+      ? createHash('sha256').update(result.text).digest('hex')
+      : ''
+    if (typeof encoded !== 'string' || !core.read_result_valid(encoded, digest)) {
       throw new Error('Invalid Studio source or SHA-256 digest.')
     }
   }
   if (method === 'screenshot' && !validPng(result?.base64)) throw new Error('Invalid Studio PNG screenshot.')
   return result
+}
+
+// MCP tool result blocks are formatted by the Wasm bridge engine as well.
+export function toolResponse(method, result) {
+  let encoded
+  try { encoded = JSON.stringify(result) } catch { encoded = undefined }
+  return JSON.parse(core.tool_response(method, typeof encoded === 'string' ? encoded : 'null'))
+}
+
+export function toolError(error) {
+  return JSON.parse(core.tool_error(error instanceof Error ? error.message : String(error)))
 }

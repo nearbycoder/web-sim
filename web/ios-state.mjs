@@ -1,4 +1,5 @@
 import makeGuestWorker from '../runtime/wasm/guestworker.mjs'
+import makeStateCodec from '../runtime/wasm/state-codec.mjs'
 import { restoreSwiftData, snapshotSwiftData } from '../runtime/ios/swiftdata.mjs'
 
 // Dispatch only names chosen by Oil. The JS guest and the queued message
@@ -26,30 +27,45 @@ export function workerPolicy(operations) {
 const fields=['prefs','keychain','files']
 export const savedFields=['preferences','keychain','files','cookies','swiftData']
 const hashView=new DataView(new ArrayBuffer(8))
+const hashScratch=1048576
+let stateCodec
+const hashText=s=>{
+  const out=new Uint8Array(s.length*2+2)
+  out[0]=255
+  for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);out[1+i*2]=c&255;out[2+i*2]=c>>>8}
+  out[out.length-1]=254
+  return out
+}
+function hashChunks(chunks) {
+  const codec=stateCodec??=makeStateCodec({})
+  let total=0
+  for(const chunk of chunks)total+=chunk.length
+  if(total<=hashScratch) {
+    const data=new Uint8Array(total)
+    for(let i=0,p=0;i<chunks.length;i++){data.set(chunks[i],p);p+=chunks[i].length}
+    return codec.bucket_hash(data)
+  }
+  const raw=codec.raw,memory=raw.memory,ptr=raw.blood_alloc(total,16)>>>0,out=raw.blood_alloc(16,16)>>>0
+  if(!ptr||!out){if(ptr)raw.blood_free(ptr);if(out)raw.blood_free(out);throw new RangeError('Blood bucket hash allocation failed')}
+  try {
+    const buffer=new Uint8Array(memory.buffer)
+    for(let i=0,p=ptr;i<chunks.length;i++){buffer.set(chunks[i],p);p+=chunks[i].length}
+    const written=raw.bucket_hash(ptr,total,out,16)>>>0,result=new Uint8Array(memory.buffer,out,written)
+    let hash=''
+    for(let i=0;i<written;i++)hash+=String.fromCharCode(result[i])
+    return hash
+  } finally {
+    raw.blood_free(out);raw.blood_free(ptr)
+  }
+}
 // Deterministic synchronous content hash used to skip re-encrypting buckets
 // whose serialized value did not actually change (for example set same value
-// or a model save with no durable mutation).
+// or a model save with no durable mutation). The Blood state-codec hashes the
+// canonical byte stream, spilling large inputs outside the module scratch.
 export function bucketHash(value) {
-  let a=0x811c9dc5>>>0,b=0x85ebca6b>>>0
-  const byte=n=>{
-    n&=255
-    a=Math.imul(a^n,0x01000193)>>>0
-    b=Math.imul(b^((n+0x9e)&255),0x9e3779b1)>>>0
-    b=(b^(b>>>15))>>>0
-  }
-  const u32=n=>{
-    n>>>=0
-    byte(n);byte(n>>>8);byte(n>>>16);byte(n>>>24)
-  }
-  const text=s=>{
-    byte(255)
-    for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);byte(c&255);byte(c>>>8)}
-    byte(254)
-  }
+  const chunks=[],push=chunk=>chunks.push(chunk),byte=n=>push(Uint8Array.of(n)),text=s=>push(hashText(s))
   const bytes=view=>{
-    byte(250);text(String(view.byteLength))
-    for(let i=0;i<view.byteLength;i++)byte(view[i])
-    byte(249)
+    byte(250);text(String(view.byteLength));push(view);byte(249)
   }
   const walk=(v,seen,depth)=>{
     if(depth>512){text('depth');return}
@@ -60,7 +76,7 @@ export function bucketHash(value) {
       case 'string':text('str:'+v);return
       case 'number':
         hashView.setFloat64(0,Object.is(v,-0)?-0:v,true)
-        byte(251);u32(hashView.getUint32(0,true));u32(hashView.getUint32(4,true));return
+        push(Uint8Array.of(251,...new Uint8Array(hashView.buffer)));return
       case 'bigint':text('big:'+v.toString());return
       case 'symbol':text('sym:'+String(v.description??''));return
       case 'function':text('fn');return
@@ -94,7 +110,7 @@ export function bucketHash(value) {
     seen.delete(v)
   }
   walk(value,new Set(),0)
-  return a.toString(16).padStart(8,'0')+b.toString(16).padStart(8,'0')
+  return hashChunks(chunks)
 }
 class GuestMap extends Map {
   #owner;#policy;#index

@@ -1,12 +1,48 @@
 // Native Blood implementation of the Web Sim CLI.
 namespace cli;
 
+struct RunOptions {
+    cwd: str,
+    endpoint: str,
+    token: str,
+    retries: u64,
+}
+
 fn print_line(text: str) needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("${text}\n")?;
-    } catch {
-        _ => (),
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) ?? ();
+}
+
+pub fn timing_json(elapsed_ms: u64) -> J {
+    let pairs = Vec.new<(str, J)>();
+    pairs.push(("elapsedMs", J.Num(elapsed_ms.to_f64())));
+    J.Obj(pairs)
+}
+
+pub fn timing_stderr_line(elapsed_ms: u64) -> str {
+    "timing: elapsed=${elapsed_ms} ms"
+}
+
+pub fn attach_timing(result: J, elapsed_ms: u64) -> J {
+    match result {
+        .Obj(_) => j_set(result, "timing", timing_json(elapsed_ms)),
+        _ => result,
+    }
+}
+
+fn elapsed_ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now();
+    if now >= start_ns { (now - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+fn raw_args_have_timing(raw_args: Vec<str>) -> bool {
+    for arg in raw_args {
+        if arg == "--timing" { return true }
     };
+    false
+}
+
+fn check_word(ok: bool) -> str {
+    if ok { "ok" } else { "fail" }
 }
 
 fn print_value(value: J, compact: bool) needs { std.sys.Stdio } {
@@ -164,12 +200,13 @@ fn invalid_screenshot() -> () fails { AppError } {
     fail AppError { message: "Invalid screenshot response.", code: 1u8 }
 }
 
-fn execute_command(name: str, input: Vec<(str, J)>, cwd: str, endpoint: str, token: str) -> J needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock } fails { AppError } {
+fn execute_command(name: str, input: Vec<(str, J)>, opts: RunOptions) -> J needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { AppError } {
+    let cwd = opts.cwd.clone();
     let slot = extract_out(input);
     let out_path = slot.0;
     let prepared = prepare_input(name, slot.1, cwd)?;
     let parsed = parse_command(name, J.Obj(prepared))?;
-    let result = api_command(endpoint, token, name, parsed)?;
+    let result = api_command_with_retry(opts.endpoint, opts.token, name, parsed, opts.retries)?;
     if name == "screenshot" {
         match result {
             .Obj(_) => (),
@@ -358,7 +395,148 @@ fn next_run_session(command: str, current: str, rest_session: str, result: J) ->
     current.clone()
 }
 
-fn run_sequence(steps: Vec<J>, session_in: str, cwd: str, endpoint: str, token: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+fn find_blood_binary(cwd: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let explicit = std.sys.Env.var("BLOOD_BIN") ?? "";
+    if !explicit.is_empty() {
+        return (std.sys.Fs.exists(explicit) ?? false, explicit)
+    };
+    let home = std.sys.Env.var("HOME") ?? "";
+    if !home.is_empty() {
+        let candidate = resolve_path(home, ".blood/bin/blood");
+        if std.sys.Fs.exists(candidate) ?? false {
+            return (true, candidate)
+        };
+    };
+    let cli_candidate = resolve_path(cwd, "dist/blood/cli");
+    if std.sys.Fs.exists(cli_candidate) ?? false {
+        return (true, cli_candidate)
+    };
+    if !home.is_empty() {
+        return (false, resolve_path(home, ".blood/bin/blood"))
+    };
+    (false, "~/.blood/bin/blood")
+}
+
+fn doctor_environment_check(endpoint: str) -> J needs { std.sys.Env } {
+    let url_ok = try {
+        let _parsed: Url = parse_url(endpoint)?;
+        true
+    } catch {
+        HttpBad { .. } => false,
+    };
+    let token = std.sys.Env.var("WEB_SIM_TOKEN") ?? "";
+    let session = std.sys.Env.var("WEB_SIM_SESSION") ?? "";
+    let url_env = std.sys.Env.var("WEB_SIM_URL") ?? "";
+    let port_env = std.sys.Env.var("PORT") ?? "";
+    let home = std.sys.Env.var("HOME") ?? "";
+    let port = if port_env.is_empty() { "4173" } else { port_env };
+    let pairs = Vec.new<(str, J)>();
+    pairs.push(("ok", J.Bool(url_ok)));
+    pairs.push(("url", J.Str(endpoint.clone())));
+    pairs.push(("urlValid", J.Bool(url_ok)));
+    pairs.push(("webSimUrlConfigured", J.Bool(!url_env.is_empty())));
+    pairs.push(("tokenConfigured", J.Bool(!token.is_empty())));
+    pairs.push(("sessionConfigured", J.Bool(!session.is_empty())));
+    pairs.push(("port", J.Str(port.clone())));
+    pairs.push(("home", J.Str(home.clone())));
+    J.Obj(pairs)
+}
+
+fn doctor_server_check(endpoint: str, token: str, retries: u64) -> J needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let args = J.Obj(Vec.new<(str, J)>());
+    try {
+        let status = api_command_with_retry(endpoint, token, "status", args, retries)?;
+        let pairs = Vec.new<(str, J)>();
+        pairs.push(("ok", J.Bool(true)));
+        pairs.push(("url", J.Str(endpoint.clone())));
+        pairs.push(("reachable", J.Bool(true)));
+        pairs.push(("status", status));
+        J.Obj(pairs)
+    } catch {
+        AppError { message, .. } => {
+            let pairs = Vec.new<(str, J)>();
+            pairs.push(("ok", J.Bool(false)));
+            pairs.push(("url", J.Str(endpoint.clone())));
+            pairs.push(("reachable", J.Bool(false)));
+            pairs.push(("error", J.Str(message)));
+            J.Obj(pairs)
+        },
+    }
+}
+
+fn run_doctor(endpoint: str, token: str, retries: u64, cwd: str, compact: bool, timing: bool, started_ns: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+    let server = doctor_server_check(endpoint, token, retries);
+    let binary_found = find_blood_binary(cwd);
+    let bin_ok = binary_found.0;
+    let bin_path = binary_found.1;
+    let cli_path = resolve_path(cwd, "dist/blood/cli");
+    let cli_ok = std.sys.Fs.exists(cli_path) ?? false;
+    let binary_ok = bin_ok || cli_ok;
+    let binary_pairs = Vec.new<(str, J)>();
+    binary_pairs.push(("ok", J.Bool(binary_ok)));
+    binary_pairs.push(("path", J.Str(bin_path.clone())));
+    binary_pairs.push(("nativeCliPath", J.Str(cli_path.clone())));
+    binary_pairs.push(("nativeCliPresent", J.Bool(cli_ok)));
+    let binary_check = J.Obj(binary_pairs);
+    let environment = doctor_environment_check(endpoint);
+    let server_ok = match j_get(server, "ok") {
+        .Some(J.Bool(value)) => value,
+        _ => false,
+    };
+    let env_ok = match j_get(environment, "ok") {
+        .Some(J.Bool(value)) => value,
+        _ => false,
+    };
+    let all_ok = server_ok && binary_ok && env_ok;
+    let checks = Vec.new<(str, J)>();
+    checks.push(("controlServer", j_clone(server)));
+    checks.push(("bloodBinary", binary_check));
+    checks.push(("environment", j_clone(environment)));
+    let root = Vec.new<(str, J)>();
+    root.push(("ok", J.Bool(all_ok)));
+    root.push(("version", J.Str(cli_package_version())));
+    root.push(("runtime", J.Str("blood-native")));
+    root.push(("checks", J.Obj(checks)));
+    let report = J.Obj(root);
+    if compact {
+        let output = if timing { attach_timing(report, elapsed_ms_since(started_ns)) } else { report };
+        print_value(output, true);
+    } else {
+        print_line("${cli_version_text()} doctor");
+        let server_error = match j_get(server, "error") {
+            .Some(.Str(text)) => text,
+            _ => "",
+        };
+        if server_ok {
+            print_line("  [ok] control server: ${endpoint} (reachable)");
+        } else {
+            print_line("  [fail] control server: ${endpoint} (${server_error})");
+        };
+        if binary_ok {
+            print_line("  [ok] blood native binary: ${bin_path}");
+        } else {
+            print_line("  [fail] blood native binary: ${bin_path}");
+        };
+        let env_word = check_word(env_ok);
+        let token_set = match j_get(environment, "tokenConfigured") {
+            .Some(J.Bool(value)) => value,
+            _ => false,
+        };
+        let session_set = match j_get(environment, "sessionConfigured") {
+            .Some(J.Bool(value)) => value,
+            _ => false,
+        };
+        let token_text = if token_set { "set" } else { "not set" };
+        let session_text = if session_set { "set" } else { "not set" };
+        print_line("  [${env_word}] environment: url=${endpoint} token=${token_text} session=${session_text}");
+        if timing {
+            std.sys.Stdio.eprintln(timing_stderr_line(elapsed_ms_since(started_ns)));
+        };
+    };
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+fn run_sequence(steps: Vec<J>, session_in: str, opts: RunOptions, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { AppError } {
     let session = session_in.clone();
     for i in 0..steps.len() {
         let n = i + 1u64;
@@ -394,7 +572,7 @@ fn run_sequence(steps: Vec<J>, session_in: str, cwd: str, endpoint: str, token: 
             pairs_set(mut rest, "session", J.Str(session.clone()));
         };
         let result = try {
-            execute_command(command, rest, cwd, endpoint, token)?
+            execute_command(command, rest, opts)?
         } catch {
             e => fail AppError {
                 message: "Step ${n} (${command}): ${e.message}",
@@ -423,7 +601,8 @@ fn run_sequence(steps: Vec<J>, session_in: str, cwd: str, endpoint: str, token: 
     0u8
 }
 
-fn run_file_mode(data: Vec<(str, J)>, cwd: str, endpoint: str, token: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+fn run_file_mode(data: Vec<(str, J)>, opts: RunOptions, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let cwd = opts.cwd.clone();
     let file = match pairs_get(data, "file") {
         .Some(.Str(f)) => f,
         _ => fail AppError { message: "Expected a JSON file of commands.", code: 1u8 },
@@ -455,10 +634,10 @@ fn run_file_mode(data: Vec<(str, J)>, cwd: str, endpoint: str, token: str, compa
         .Some(.Str(s)) => s,
         _ => "",
     };
-    run_sequence(steps, session, cwd, endpoint, token, compact)?
+    run_sequence(steps, session, opts, compact)?
 }
 
-fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+fn run_cli(raw_args: Vec<str>, started_ns: u64) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
     let parsed = parse_args(raw_args)?;
     let positionals = parsed.positionals.clone();
     let command = if positionals.len() > 0u64 { positionals[0].clone() } else { "" };
@@ -467,7 +646,12 @@ fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dn
         args.push(positionals[i].clone());
     };
     let compact = option_bool(parsed, "json");
+    let timing = option_bool(parsed, "timing");
     let help_flag = option_bool(parsed, "help");
+    if option_bool(parsed, "version") || (command == "version" && args.len() == 0u64) {
+        if compact { print_value(cli_version_json(), true) } else { print_line(cli_version_text()) };
+        return 0u8
+    };
     if command.is_empty() || help_flag || command == "help" {
         if command == "help" {
             let target = if args.len() > 0u64 { args[0].clone() } else { "" };
@@ -485,42 +669,74 @@ fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dn
     };
     if command == "completion" {
         if args.len() != 1u64 {
-            fail AppError { message: "Usage: web-sim completion <bash|zsh|fish>", code: 1u8 }
+            fail AppError { message: "Usage: web-sim completion <bash|zsh|fish|powershell>", code: 1u8 }
         };
         let script = completion_script(args[0].clone())?;
         print_line(script);
         return 0u8
     };
+    let retries = parse_retry(parsed)?;
+    if command == "doctor" {
+        if args.len() != 0u64 {
+            fail AppError { message: "Unexpected argument. Try web-sim help doctor", code: 1u8 }
+        };
+        let cwd = std.path.resolve(".") ?? ".";
+        let endpoint = endpoint_url_for(command, parsed);
+        let token = token_for(parsed);
+        return run_doctor(endpoint, token, retries, cwd, compact, timing, started_ns)
+    };
     let max_pos = command_positionals(command).len();
     if args.len() > max_pos {
         fail AppError { message: "Unexpected argument. Try web-sim help ${command}", code: 1u8 }
     };
-    let cwd = try { std.path.resolve(".")? } catch { _ => "." };
-    let env_session = match std.sys.Env.var("WEB_SIM_SESSION") {
-        .Some(s) => s,
-        .None => "",
-    };
-    if command == "run" {
-        let data = cli_arguments(command, args, parsed, env_session)?;
-        let endpoint = endpoint_url_for(command, parsed);
-        let token = token_for(parsed);
-        return run_file_mode(data, cwd, endpoint, token, compact)?
-    };
-    let data = cli_arguments(command, args, parsed, env_session)?;
+    let cwd = std.path.resolve(".") ?? ".";
+    let env_session = std.sys.Env.var("WEB_SIM_SESSION") ?? "";
     let endpoint = endpoint_url_for(command, parsed);
     let token = token_for(parsed);
-    let result = execute_command(command, data, cwd, endpoint, token)?;
-    print_value(result, compact);
-    exit_code_for_result(command, result)
+    let opts = RunOptions { cwd: cwd, endpoint: endpoint, token: token, retries: retries };
+    if command == "run" {
+        let data = cli_arguments(command, args, parsed, env_session)?;
+        let code = run_file_mode(data, opts, compact)?;
+        if timing {
+            let elapsed = elapsed_ms_since(started_ns);
+            if compact {
+                let pairs = Vec.new<(str, J)>();
+                pairs.push(("timing", timing_json(elapsed)));
+                print_value(J.Obj(pairs), true);
+            } else {
+                std.sys.Stdio.eprintln(timing_stderr_line(elapsed));
+            };
+        };
+        return code
+    };
+    let data = cli_arguments(command, args, parsed, env_session)?;
+    let result = execute_command(command, data, opts)?;
+    let code = exit_code_for_result(command, result);
+    if timing {
+        let elapsed = elapsed_ms_since(started_ns);
+        if compact {
+            print_value(attach_timing(result, elapsed), true);
+        } else {
+            print_value(result, compact);
+            std.sys.Stdio.eprintln(timing_stderr_line(elapsed));
+        };
+    } else {
+        print_value(result, compact);
+    };
+    code
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let raw_args = std.os.args();
+    let started_ns = std.sys.Clock.now();
     try {
-        run_cli(raw_args)?
+        run_cli(raw_args, started_ns)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(e.message);
+            if raw_args_have_timing(raw_args) {
+                std.sys.Stdio.eprintln(timing_stderr_line(elapsed_ms_since(started_ns)));
+            };
             let code = if e.code == 2u8 { 2u8 } else { failure_code(e.message) };
             code
         },

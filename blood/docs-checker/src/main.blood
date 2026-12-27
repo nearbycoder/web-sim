@@ -71,6 +71,11 @@ fn resolve_target(file: str, target: str) -> str {
     else { "${dir}/${target}" }
 }
 
+struct DocLink {
+    raw: str,
+    line: u64,
+}
+
 fn check_target(raw_link: str, file: str, line_no: u64, mut issues: Vec<str>) -> u64 needs { std.sys.Fs } {
     let raw = raw_link.trim();
     if raw.is_empty() { return 0u64 }
@@ -111,8 +116,7 @@ fn reference_target(line: str) -> str {
     line[j..c].clone()
 }
 
-fn scan_inline(line: str, file: str, line_no: u64, mut issues: Vec<str>) -> u64 needs { std.sys.Fs } {
-    let count = 0u64;
+fn extract_inline_links(line: str, line_no: u64, mut links: Vec<DocLink>) {
     let p = 0u64;
     while p < line.len() {
         if line.byte(p) == 91u8 {
@@ -160,7 +164,7 @@ fn scan_inline(line: str, file: str, line_no: u64, mut issues: Vec<str>) -> u64 
                             }
                         };
                         if k < line.len() && line.byte(k) == 41u8 {
-                            count = count + check_target(raw, file, line_no, mut issues);
+                            links.push(DocLink { raw: raw, line: line_no });
                             p = k + 1u64;
                             matched = true;
                         }
@@ -171,12 +175,10 @@ fn scan_inline(line: str, file: str, line_no: u64, mut issues: Vec<str>) -> u64 
         } else {
             p = p + 1u64
         }
-    };
-    count
+    }
 }
 
-fn scan_file(file: str, text: str, mut issues: Vec<str>) -> u64 needs { std.sys.Fs } {
-    let count = 0u64;
+fn extract_document_links(text: str, mut links: Vec<DocLink>) {
     let in_fence = false;
     let fence_char = 0u8;
     let fence_len = 0u64;
@@ -223,15 +225,162 @@ fn scan_file(file: str, text: str, mut issues: Vec<str>) -> u64 needs { std.sys.
         };
         if !skip_line {
             let ref = reference_target(line);
-            if !ref.is_empty() { count = count + check_target(ref, file, line_no, mut issues) };
-            count = count + scan_inline(line, file, line_no, mut issues);
+            if !ref.is_empty() {
+                links.push(DocLink { raw: ref, line: line_no });
+            }
+            extract_inline_links(line, line_no, mut links);
         }
     };
-    count
 }
 
-fn collect_commands(mut commands: Vec<str>) needs { std.sys.Fs } {
-    let schema = std.sys.Fs.read_text("blood/protocol/src/lib.blood") ?? "";
+fn slugify_heading(text: str) -> str {
+    let out = std.bytes.Bytes.new();
+    let trimmed = text.trim();
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i);
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8);
+        } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 {
+            out.push_byte(c);
+        } else if c == 32u8 || c == 9u8 {
+            out.push_byte(45u8);
+        } else if c >= 128u8 {
+            out.push_byte(c);
+        }
+    };
+    out.to_str() ?? ""
+}
+
+fn heading_line_text(line: str) -> Option<str> {
+    let lead = 0u64;
+    while lead < line.len() && lead < 3u64 && (line.byte(lead) == 32u8 || line.byte(lead) == 9u8) {
+        lead = lead + 1u64;
+    };
+    if lead >= line.len() || line.byte(lead) != 35u8 { return .None }
+    let hash_end = lead;
+    while hash_end < line.len() && line.byte(hash_end) == 35u8 { hash_end = hash_end + 1u64 };
+    let hashes = hash_end - lead;
+    if hashes == 0u64 || hashes > 6u64 { return .None }
+    if hash_end < line.len() && line.byte(hash_end) != 32u8 && line.byte(hash_end) != 9u8 {
+        return .None
+    }
+    let end = line.len();
+    while end > hash_end && (line.byte(end - 1u64) == 32u8 || line.byte(end - 1u64) == 9u8 ||
+        line.byte(end - 1u64) == 13u8) {
+        end = end - 1u64;
+    };
+    let content_end = end;
+    if content_end > hash_end && line.byte(content_end - 1u64) == 35u8 {
+        let hs = content_end;
+        while hs > hash_end && line.byte(hs - 1u64) == 35u8 { hs = hs - 1u64 };
+        if hs == hash_end {
+            content_end = hash_end;
+        } else if line.byte(hs - 1u64) == 32u8 || line.byte(hs - 1u64) == 9u8 {
+            content_end = hs - 1u64;
+            while content_end > hash_end && (line.byte(content_end - 1u64) == 32u8 ||
+                line.byte(content_end - 1u64) == 9u8) {
+                content_end = content_end - 1u64;
+            };
+        }
+    };
+    let start = hash_end;
+    while start < content_end && (line.byte(start) == 32u8 || line.byte(start) == 9u8) {
+        start = start + 1u64;
+    };
+    if start > content_end { return .Some("") }
+    .Some(line[start..content_end].clone())
+}
+
+fn collect_heading_slugs(text: str, mut slugs: Vec<str>) {
+    let in_fence = false;
+    let fence_char = 0u8;
+    let fence_len = 0u64;
+    let fence_indent = 0u64;
+    for line in text.lines() {
+        let lead = 0u64;
+        while lead < line.len() && (line.byte(lead) == 32u8 || line.byte(lead) == 9u8) {
+            lead = lead + 1u64;
+        };
+        let skip_line = false;
+        if in_fence {
+            let closes = lead == fence_indent && lead + fence_len <= line.len();
+            if closes {
+                for k in 0..fence_len {
+                    if line.byte(lead + k) != fence_char { closes = false }
+                }
+            };
+            if closes {
+                let tail = lead + fence_len;
+                while tail < line.len() && (line.byte(tail) == 32u8 || line.byte(tail) == 9u8) {
+                    tail = tail + 1u64;
+                };
+                if tail != line.len() { closes = false }
+            };
+            if closes { in_fence = false };
+            skip_line = true;
+        } else {
+            if lead + 3u64 <= line.len() {
+                let ch = line.byte(lead);
+                if ch == 96u8 || ch == 126u8 {
+                    let end = lead;
+                    while end < line.len() && line.byte(end) == ch { end = end + 1u64 };
+                    if end - lead >= 3u64 {
+                        in_fence = true;
+                        fence_char = ch;
+                        fence_len = end - lead;
+                        fence_indent = lead;
+                        skip_line = true;
+                    }
+                }
+            }
+        };
+        if !skip_line {
+            if heading_line_text(line) is .Some(heading) {
+                let slug = slugify_heading(heading);
+                if !slug.is_empty() {
+                    let candidate = slug.clone();
+                    let suffix = 1u64;
+                    while slugs.contains(candidate) {
+                        candidate = "${slug}-${suffix}";
+                        suffix = suffix + 1u64;
+                    };
+                    slugs.push(candidate);
+                }
+            }
+        }
+    };
+}
+
+fn check_anchor(raw_link: str, file: str, line_no: u64, mut issues: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let raw = raw_link.trim();
+    if raw.is_empty() { return 0u64 }
+    if has_scheme(raw) { return 0u64 }
+    let hash_at = raw.find("#") ?? raw.len();
+    if hash_at >= raw.len() { return 0u64 }
+    let frag_tail = raw[hash_at + 1u64..raw.len()].clone();
+    let q_at = frag_tail.find("?") ?? frag_tail.len();
+    let anchor = decode_percent(frag_tail[0..q_at].clone());
+    if anchor.is_empty() { return 0u64 }
+    let before_hash = raw[0..hash_at].clone();
+    let qm = before_hash.find("?") ?? before_hash.len();
+    let target_part = before_hash[0..qm].clone();
+    let destination = if target_part.is_empty() {
+        file.clone()
+    } else {
+        resolve_target(file, decode_percent(target_part))
+    };
+    if !(std.sys.Fs.exists(destination) ?? false) { return 0u64 }
+    if !destination.ends_with(".md") { return 0u64 }
+    let target_text = std.sys.Fs.read_text(destination) ?? "";
+    let slugs = Vec.new<str>();
+    collect_heading_slugs(target_text, mut slugs);
+    if slugs.contains(anchor) { return 0u64 }
+    let shown = std.path.normalize(destination);
+    issues.push("${file}:${line_no} broken anchor \"#${anchor}\" (no matching heading in ${shown})");
+    1u64
+}
+
+fn parse_commands(schema: str, mut commands: Vec<str>) {
     for line in schema.lines() {
         loop (pos: u64 = 0u64) {
             let at = line.find_from("action(commands,", pos) ?? line.len();
@@ -249,6 +398,11 @@ fn collect_commands(mut commands: Vec<str>) needs { std.sys.Fs } {
             continue(at + 16u64)
         }
     }
+}
+
+fn collect_commands(mut commands: Vec<str>) needs { std.sys.Fs } {
+    let schema = std.sys.Fs.read_text("blood/protocol/src/lib.blood") ?? "";
+    parse_commands(schema, mut commands);
 }
 
 fn has_section(text: str, name: str) -> bool {
@@ -277,7 +431,145 @@ fn has_section(text: str, name: str) -> bool {
     false
 }
 
+fn valid_package_manifest(text: str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() { return false }
+    if !trimmed.starts_with("Package") { return false }
+    if !trimmed.ends_with("}") { return false }
+    if !trimmed.contains("{") { return false }
+    let depth = 0i64;
+    let in_string = false;
+    let escaped = false;
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i);
+        if in_string {
+            if escaped { escaped = false }
+            else if c == 92u8 { escaped = true }
+            else if c == 34u8 { in_string = false }
+        } else if c == 34u8 {
+            in_string = true;
+        } else if c == 123u8 {
+            depth = depth + 1i64;
+        } else if c == 125u8 {
+            depth = depth - 1i64;
+            if depth < 0i64 { return false }
+        }
+    };
+    if depth != 0i64 || in_string { return false }
+    let name_at = trimmed.find("name") ?? trimmed.len();
+    if name_at >= trimmed.len() { return false }
+    let j = name_at + 4u64;
+    let colon = j;
+    while colon < trimmed.len() && (trimmed.byte(colon) == 32u8 || trimmed.byte(colon) == 9u8) {
+        colon = colon + 1u64;
+    };
+    if colon >= trimmed.len() || trimmed.byte(colon) != 58u8 { return false }
+    let q = colon + 1u64;
+    while q < trimmed.len() && (trimmed.byte(q) == 32u8 || trimmed.byte(q) == 9u8) { q = q + 1u64 };
+    if q >= trimmed.len() || trimmed.byte(q) != 34u8 { return false }
+    let start = q + 1u64;
+    let end = start;
+    while end < trimmed.len() && trimmed.byte(end) != 34u8 { end = end + 1u64 };
+    end > start && end < trimmed.len()
+}
+
+fn check_blood_packages(mut issues: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("blood") ?? Vec.new<std.sys.DirEntry>();
+    let dirs = Vec.new<str>();
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") {
+            dirs.push(entry.name.clone());
+        }
+    };
+    dirs.sort();
+    for name in dirs {
+        let manifest = "blood/${name}/package.blood";
+        if !(std.sys.Fs.exists(manifest) ?? false) {
+            issues.push("${manifest}: file is missing");
+        } else {
+            let text = std.sys.Fs.read_text(manifest) ?? "";
+            if !valid_package_manifest(text) {
+                issues.push("${manifest}: invalid package manifest");
+            }
+        }
+    };
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 34u8 {
+            out.push_str("\\\"");
+        } else if c == 92u8 {
+            out.push_str("\\\\");
+        } else if c == 10u8 {
+            out.push_str("\\n");
+        } else if c == 13u8 {
+            out.push_str("\\r");
+        } else if c == 9u8 {
+            out.push_str("\\t");
+        } else if c < 32u8 {
+            out.push_str("\\u00");
+            out.push_byte(hex_digit(c / 16u8));
+            out.push_byte(hex_digit(c % 16u8));
+        } else {
+            out.push_byte(c);
+        }
+    };
+    out.to_str() ?? ""
+}
+
+fn format_json_report(files: u64, links: u64, commands: u64, issues: Vec<str>, elapsed_ms: u64) -> str {
+    let out = "{\"files\":${files},\"links\":${links},\"commands\":${commands},\"errors\":[";
+    let index = 0u64;
+    for issue in issues {
+        if index > 0u64 { out.push(",") };
+        out.push("\"");
+        out.push(json_escape(issue));
+        out.push("\"");
+        index = index + 1u64;
+    };
+    out.push("],\"elapsedMs\":${elapsed_ms}}");
+    out
+}
+
+fn write_out_text(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    let json_mode = false;
+    let check_anchors = false;
+    let check_blood = false;
+    let bad_arg = false;
+    for arg in args {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--check-anchors" {
+            check_anchors = true;
+        } else if arg == "--check-blood" {
+            check_blood = true;
+        } else if arg == "--help" || arg == "-h" {
+            let _usage = write_out_text("Usage: docs-checker [--json] [--check-anchors] [--check-blood]\n");
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("Unknown option: ${arg}");
+            bad_arg = true;
+        }
+    };
+    if bad_arg { return 2u8 }
+    let timer = std.time.Timer.start();
     let issues = Vec.new<str>();
     let doc_files = Vec.new<str>();
     doc_files.push("README.md");
@@ -296,7 +588,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
             issues.push("${file}: file is missing");
         } else {
             let text = std.sys.Fs.read_text(file) ?? "";
-            link_count = link_count + scan_file(file, text, mut issues);
+            let links = Vec.new<DocLink>();
+            extract_document_links(text, mut links);
+            for link in links {
+                link_count = link_count + check_target(link.raw, file, link.line, mut issues);
+                if check_anchors {
+                    let _ = check_anchor(link.raw, file, link.line, mut issues);
+                }
+            }
         }
     };
     let commands = Vec.new<str>();
@@ -316,8 +615,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
     };
+    if check_blood {
+        check_blood_packages(mut issues);
+    };
+    let elapsed_ms = timer.elapsed_ms();
     let n = issues.len();
-    if n > 0u64 {
+    if json_mode {
+        let report = format_json_report(doc_files.len(), link_count, commands.len(), issues, elapsed_ms);
+        let _written = write_out_text("${report}\n");
+        if n > 0u64 { 1u8 } else { 0u8 }
+    } else if n > 0u64 {
         let plural = if n == 1u64 { "" } else { "s" };
         std.sys.Stdio.eprintln("Documentation check failed with ${n} issue${plural}:");
         for issue in issues {
@@ -327,8 +634,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
     } else {
         let line1 = "Checked ${doc_files.len()} Markdown files and ${link_count} relative links.\n";
         let line2 = "Verified ${commands.len()} agent/protocol.mjs commands in ${agent_ref_file}.\n";
-        try { std.sys.Stdio.write_out(std.bytes.of_str(line1))? } catch { std.sys.IoError { .. } => () };
-        try { std.sys.Stdio.write_out(std.bytes.of_str(line2))? } catch { std.sys.IoError { .. } => () };
+        if !write_out_text(line1) { return 1u8 }
+        if !write_out_text(line2) { return 1u8 }
         0u8
     }
 }

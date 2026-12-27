@@ -14,6 +14,7 @@ import {
   saveTextFile, saveWorkspacePreferences, setup, type WorkspacePreferences,
 } from './dom'
 import { installFile, packages, refreshPackageIcons } from './packages'
+import makeWebMainCore from '../runtime/wasm/web-main-core.mjs'
 import { shellView, windowView } from './presentation'
 import { catalog } from './catalog'
 import {
@@ -34,6 +35,7 @@ import {
 import type { AppearanceMode, LocationRouteId, MotionState, NetworkLogEntry } from './services'
 import type { App, Control, Device, Display, Session } from './types'
 
+const core = makeWebMainCore({})
 setup()
 const compact = matchMedia('(max-width:780px)')
 const collapse = (hide: boolean) => shellView.call('shell_collapse', hide)
@@ -42,10 +44,10 @@ compact.onchange = () => collapse(compact.matches)
 $('show-nav').onclick = () => collapse(false)
 $('hide-nav').onclick = $('veil').onclick = () => collapse(true)
 
-const params = new URLSearchParams(location.search)
+const params = new URLSearchParams(core.query_normalize(location.search))
 const initialWorkspacePrefs = loadWorkspacePreferences()
 const hadWorkspacePrefs = hasWorkspacePreferences()
-const restoredDevice = !params.has('device') && initialWorkspacePrefs.device
+const restoredDevice = !core.query_has(location.search, 'device') && initialWorkspacePrefs.device
   ? byId.get(initialWorkspacePrefs.device) as Device | undefined
   : undefined
 const initialDevice: Device = restoredDevice ?? appCatalog.initialDevice(sessionStorage, params)
@@ -307,24 +309,20 @@ dynamicIsland = new DynamicIsland(screen, {
     }
   },
 })
-function formatIslandDuration(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000))
-  const m = Math.floor(totalSec / 60)
-  const sec = totalSec % 60
-  return `${m}:${String(sec).padStart(2, '0')}`
-}
 function syncRecordingIsland() {
   const rec = getRecordingStatus()
+  const status = JSON.parse(core.recording_status_json(
+    rec.recording, rec.paused, Math.max(0, Math.trunc(rec.elapsedMs)), Math.max(0, Math.trunc(rec.frameCount)),
+  )) as { state: string, label: string, symbol: string, title: string, subtitle: string, badge: string }
   if (recordPauseButton) {
     recordPauseButton.hidden = !rec.recording
     recordPauseButton.classList?.toggle?.('on', rec.paused)
     recordPauseButton.setAttribute('aria-pressed', String(rec.paused))
-    recordPauseButton.setAttribute('data-state', rec.paused ? 'paused' : 'recording')
+    recordPauseButton.setAttribute('data-state', status.state)
     recordPauseButton.setAttribute('data-frames', String(rec.frameCount))
-    const label = rec.paused ? 'Resume recording' : 'Pause recording'
-    recordPauseButton.title = label
-    recordPauseButton.setAttribute('aria-label', label)
-    recordPauseButton.textContent = rec.paused ? '▶' : '❚❚'
+    recordPauseButton.title = status.label
+    recordPauseButton.setAttribute('aria-label', status.label)
+    recordPauseButton.textContent = status.symbol
   }
   if (recordStripButton) recordStripButton.hidden = !rec.recording
   if (rec.recording) {
@@ -332,9 +330,9 @@ function syncRecordingIsland() {
       id: 'recording',
       kind: 'recording',
       app: s.app?.title || 'Screen Recording',
-      title: rec.paused ? 'Recording Paused' : 'Recording Screen',
-      subtitle: rec.paused ? `Paused · ${rec.frameCount} frames` : 'Tap Stop to finish recording',
-      badge: formatIslandDuration(rec.elapsedMs),
+      title: status.title,
+      subtitle: status.subtitle,
+      badge: status.badge,
       onOpen: () => {
         stopRecording()
         syncRecordingIsland()
@@ -477,7 +475,11 @@ window.addEventListener('dragover', e => {
 window.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dropping') })
 window.addEventListener('drop', e => {
   e.preventDefault(); document.body.classList.remove('dropping')
-  const file = e.dataTransfer?.files[0]; if (file) void importApp(file)
+  const file = e.dataTransfer?.files[0]
+  if (!file) return
+  const kind = core.classify_dropped_file(file.name || '', file.type || '')
+  if (!core.drop_supported(kind)) { notice(core.drop_unsupported_notice()); return }
+  void importApp(file)
 })
 
 const picker = catalog(() => s.device, choose, () => showing() ? s.app : undefined)
@@ -632,7 +634,11 @@ function importAppSnapshot() {
   }
   input.click()
 }
-const name = () => shellView.read('shell_capture_name', s, Date.now()) as string
+const name = () => core.capture_base_name(
+  showing() && s.app ? s.app.id : s.phone.page,
+  s.device.id,
+  Date.now(),
+) as string
 async function captureCanvas() {
   const player = current()
   const canvas = await player?.snapshot?.() ?? player?.capture()
@@ -670,7 +676,7 @@ function setShotMenuOpen(open: boolean) {
 if (shotMenuToggle && shotMenu) {
   shotMenuToggle.onclick = e => {
     e?.stopPropagation?.()
-    setShotMenuOpen(Boolean(shotMenu.hidden))
+    setShotMenuOpen(core.drawer_toggle(!shotMenu.hidden))
   }
   const shotRawBtn = $('shot-raw')
   const shotFramedBtn = $('shot-framed')
@@ -1828,7 +1834,7 @@ function renderPerformanceTab() {
   renderPerformanceSparkline(stats.history)
 }
 function syncPerfTimer() {
-  const needsPoll = inspectorOpen && inspectorTab === 'performance'
+  const needsPoll = core.inspector_needs_perf_poll(inspectorOpen, inspectorTab)
   if (needsPoll && !perfPollTimer && typeof window.setInterval === 'function') {
     perfPollTimer = window.setInterval(() => renderPerformanceTab(), 250)
   } else if (!needsPoll && perfPollTimer) {
@@ -1837,7 +1843,7 @@ function syncPerfTimer() {
   }
 }
 function syncLayoutTimer() {
-  const needsPoll = showLayoutBounds || layoutPickerActive || (inspectorOpen && inspectorTab === 'layout')
+  const needsPoll = core.inspector_needs_layout_poll(inspectorOpen, inspectorTab, showLayoutBounds, layoutPickerActive)
   if (needsPoll && !layoutPollTimer && typeof window.setInterval === 'function') {
     layoutPollTimer = window.setInterval(() => refreshLayoutInspector?.(), 350)
   } else if (!needsPoll && layoutPollTimer) {
@@ -1863,22 +1869,23 @@ function setSafeAreaOverlay(on: boolean, persist = true) {
   if (persist) persistWorkspacePreferences({ safeAreaOverlay: showSafeAreaOverlay })
 }
 function setInspectorTab(tab: InspectorTab, persist = true) {
-  inspectorTab = tab
+  const selected = core.normalize_inspector_tab(tab) as InspectorTab
+  inspectorTab = selected
   for (const name of ['console', 'network', 'layout', 'performance'] as const) {
     const tabBtn = $('dev-tab-' + name)
     const panelEl = $('dev-panel-' + name)
-    if (tabBtn) tabBtn.setAttribute('aria-selected', String(name === tab))
-    if (panelEl) panelEl.hidden = name !== tab
+    if (tabBtn) tabBtn.setAttribute('aria-selected', String(core.inspector_tab_selected(selected, name)))
+    if (panelEl) panelEl.hidden = core.inspector_panel_hidden(selected, name)
   }
-  if (tab !== 'layout' && hoveredControlIndex >= 0) {
+  if (selected !== 'layout' && hoveredControlIndex >= 0) {
     hoveredControlIndex = -1
     renderLayoutOverlay?.()
   }
-  if (tab === 'console') renderConsoleTab()
-  else if (tab === 'network') renderNetworkTab()
-  else if (tab === 'performance') renderPerformanceTab()
+  if (selected === 'console') renderConsoleTab()
+  else if (selected === 'network') renderNetworkTab()
+  else if (selected === 'performance') renderPerformanceTab()
   else refreshLayoutInspector?.()
-  if (persist) persistWorkspacePreferences({ inspectorTab: tab })
+  if (persist) persistWorkspacePreferences({ inspectorTab: selected })
   syncLayoutTimer()
   syncPerfTimer()
 }
@@ -1902,7 +1909,7 @@ function setInspectorOpen(open: boolean, persist = true) {
   syncPerfTimer()
   requestAnimationFrame(() => { if (s.app) sizeDevice() })
 }
-if (inspectorToggleBtn) inspectorToggleBtn.onclick = () => setInspectorOpen(!inspectorOpen)
+if (inspectorToggleBtn) inspectorToggleBtn.onclick = () => setInspectorOpen(core.toggle_inspector(inspectorOpen))
 if (inspectorCloseBtn) inspectorCloseBtn.onclick = () => setInspectorOpen(false)
 if (boundsChipBtn) boundsChipBtn.onclick = () => setLayoutBounds(!showLayoutBounds)
 if (boundsToggleInput) boundsToggleInput.onchange = () => setLayoutBounds(boundsToggleInput.checked)
@@ -2002,77 +2009,31 @@ syncHostUX()
 
 document.onfullscreenchange = windowView.fullscreen
 const keyboard = (e: KeyboardEvent) => {
-  if (e.type === 'keydown' && !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (e.key === 'Escape') {
-      if (layoutPickerActive) {
-        e.preventDefault()
-        setLayoutPickerActive(false)
-        return
-      }
-      if (shotMenu && !shotMenu.hidden) {
-        e.preventDefault()
-        setShotMenuOpen(false)
-        return
-      }
-      if (dynamicIsland?.expanded) {
-        e.preventDefault()
-        dynamicIsland.collapse()
-        return
-      }
-      const helpDialog = $<HTMLDialogElement>('help')
-      if (helpDialog?.open) {
-        e.preventDefault()
-        helpDialog.close?.()
-        return
-      }
-    }
-    if (e.key === '?') {
-      const target = e.target as HTMLElement | null
-      const tag = target?.tagName?.toUpperCase?.()
-      const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!target?.isContentEditable
-      if (!isEditing) {
-        const helpDialog = $<HTMLDialogElement>('help')
-        const otherDialogOpen = !!document.querySelector?.('dialog[open]:not(#help)')
-        if (!otherDialogOpen) {
-          e.preventDefault()
-          toggleShortcutsModal()
-          return
-        }
-        if (helpDialog?.open) {
-          e.preventDefault()
-          helpDialog.close?.()
-          return
-        }
-      }
-    }
-  }
-  if (e.type === 'keydown' && !e.isComposing && !e.altKey && (e.ctrlKey || e.metaKey)) {
-    const code = e.code
-    const key = e.key.toLowerCase()
-    if (e.shiftKey && (code === 'KeyI' || key === 'i')) {
-      e.preventDefault()
-      setInspectorOpen(!inspectorOpen)
-      return
-    }
-    if (e.shiftKey && (code === 'KeyK' || key === 'k')) {
-      e.preventDefault()
-      toggleSoftKeyboard()
-      return
-    }
-    if (e.shiftKey && (code === 'KeyZ' || key === 'z')) {
-      const target = e.target as HTMLElement | null
-      const inHostForm = !!target?.closest?.('#details, dialog[open]')
-      if (!inHostForm) {
-        e.preventDefault()
-        triggerShake('shortcut')
-        return
-      }
-    }
-    if (!e.shiftKey && (code === 'KeyS' || key === 's') && !document.querySelector('dialog[open]')) {
-      e.preventDefault()
-      void captureScreenshot(false)
-      return
-    }
+  const target = e.target as HTMLElement | null
+  const helpDialog = $<HTMLDialogElement>('help')
+  const action = core.keyboard_route(
+    e.key || '', e.code || '', e.type || '',
+    !!e.isComposing, !!e.ctrlKey, !!e.metaKey, !!e.altKey, !!e.shiftKey,
+    core.is_editing_tag(target?.tagName?.toUpperCase?.() ?? '', !!target?.isContentEditable),
+    !!document.querySelector?.('dialog[open]:not(#help)'),
+    !!document.querySelector?.('dialog[open]'),
+    !!target?.closest?.('#details, dialog[open]'),
+    layoutPickerActive,
+    !!shotMenu && !shotMenu.hidden,
+    !!dynamicIsland?.expanded,
+    !!helpDialog?.open,
+  ) as string
+  if (action !== 'pass') {
+    e.preventDefault()
+    if (action === 'cancel_picker') { setLayoutPickerActive(false); return }
+    if (action === 'close_shot_menu') { setShotMenuOpen(false); return }
+    if (action === 'collapse_island') { dynamicIsland?.collapse(); return }
+    if (action === 'close_help') { helpDialog?.close?.(); return }
+    if (action === 'toggle_help') { toggleShortcutsModal(); return }
+    if (action === 'toggle_inspector') { setInspectorOpen(core.toggle_inspector(inspectorOpen)); return }
+    if (action === 'toggle_keyboard') { toggleSoftKeyboard(); return }
+    if (action === 'shake') { triggerShake('shortcut'); return }
+    if (action === 'screenshot') { void captureScreenshot(false); return }
   }
   run('shell_keyboard', e)
 }

@@ -1,0 +1,511 @@
+// Pure zero-unsafe, zero-import Oil bridge bookkeeping for Web Sim.
+// Owns word/handle packing, tagged value encoding, reference-slot free-list
+// state, scalar registers and an interned string pool in the shared
+// workspace. JS adapters keep the actual host objects; this module owns only
+// the pure scalar/slot state and computations around them.
+namespace ios_oil_bridge;
+
+// ---- Workspace layout -----------------------------------------------------
+// Header (bytes 0..63), reference slots at 64 (1024 x 32 bytes), scalar
+// registers at 32832 (64 x 8 bytes), string-pool index at 33792
+// (1024 x 16 bytes) and string-pool data at 65536.
+const WORKSPACE_SIZE: u64 = 262144u64;
+
+const HDR_SLOT_TOP: u64 = 0u64;
+const HDR_FREE_HEAD: u64 = 8u64;
+const HDR_FREE_COUNT: u64 = 16u64;
+const HDR_POOL_COUNT: u64 = 24u64;
+const HDR_POOL_BYTES: u64 = 32u64;
+
+const SLOT_BASE: u64 = 64u64;
+const SLOT_SIZE: u64 = 32u64;
+const SLOT_VALUE: u64 = 0u64;
+const SLOT_GEN: u64 = 8u64;
+const SLOT_NEXT: u64 = 16u64;
+const SLOT_STATE: u64 = 24u64;
+const MAX_SLOTS: u64 = 1024u64;
+
+const SCALAR_BASE: u64 = 32832u64;
+const MAX_SCALARS: u64 = 64u64;
+
+const POOL_INDEX_BASE: u64 = 33792u64;
+const POOL_ENTRY_SIZE: u64 = 16u64;
+const POOL_ENTRY_OFFSET: u64 = 0u64;
+const POOL_ENTRY_LENGTH: u64 = 8u64;
+const MAX_POOL_ENTRIES: u64 = 1024u64;
+const POOL_DATA_BASE: u64 = 65536u64;
+const POOL_CAPACITY: u64 = 196608u64;
+
+const U32_MASK: u64 = 4294967295u64;
+const U48_MASK: u64 = 281474976710655u64;
+const TAG_SHIFT: u64 = 60u64;
+const TAG_MASK: u64 = 15u64;
+const PAYLOAD_MASK: u64 = 1152921504606846975u64;
+const SIGN_BIT_60: u64 = 576460752303423488u64;
+const MOD_60: u64 = 1152921504606846976u64;
+
+const TAG_IMMEDIATE: u64 = 0u64;
+const TAG_SIGNED: u64 = 1u64;
+const TAG_BOOL: u64 = 2u64;
+const TAG_NULL: u64 = 3u64;
+const TAG_UNDEFINED: u64 = 4u64;
+const TAG_HANDLE: u64 = 5u64;
+const TAG_POINTER: u64 = 6u64;
+
+fn load_u64(ws: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(ws, at)
+}
+
+fn store_u64(mut ws: [u8], at: u64, value: u64) {
+    std.bytes.store_u64_le_slice(mut ws, at, value)
+}
+
+@overflow(wrap)
+fn slot_entry(index: u64) -> u64 {
+    SLOT_BASE + index * SLOT_SIZE
+}
+
+@overflow(wrap)
+fn scalar_entry(index: u64) -> u64 {
+    SCALAR_BASE + index * 8u64
+}
+
+@overflow(wrap)
+fn pool_entry(index: u64) -> u64 {
+    POOL_INDEX_BASE + index * POOL_ENTRY_SIZE
+}
+
+@overflow(wrap)
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false };
+    let i = 0u64;
+    while i < a.len() {
+        if a[i] != b[i] { return false };
+        i = i + 1u64;
+    };
+    true
+}
+
+@overflow(wrap)
+fn pool_matches(ws: [u8], index: u64, text: [u8]) -> bool {
+    let at = pool_entry(index);
+    let offset = load_u64(ws, at + POOL_ENTRY_OFFSET);
+    let length = load_u64(ws, at + POOL_ENTRY_LENGTH);
+    if length != text.len() { return false };
+    let i = 0u64;
+    while i < length {
+        if ws[offset + i] != text[i] { return false };
+        i = i + 1u64;
+    };
+    true
+}
+
+// ---- Word, handle and double bit packing ---------------------------------
+
+@overflow(wrap)
+@export("full_word")
+pub fn full_word(low: u64, high: u64) -> u64 {
+    (low & U32_MASK) | ((high & U32_MASK) << 32u64)
+}
+
+@export("low_word")
+pub fn low_word(word: u64) -> u64 {
+    word & U32_MASK
+}
+
+@export("high_word")
+pub fn high_word(word: u64) -> u64 {
+    word >> 32u64
+}
+
+@export("double_bits")
+pub fn double_bits(value: f64) -> u64 {
+    std.f64.to_bits(value)
+}
+
+@export("bits_double")
+pub fn bits_double(bits: u64) -> f64 {
+    std.f64.from_bits(bits)
+}
+
+// A packed handle carries a 1-based slot index in its low half and a
+// generation in its high half. Zero is the null handle.
+@overflow(wrap)
+@export("pack_handle")
+pub fn pack_handle(index: u64, generation: u64) -> u64 {
+    (index & U32_MASK) | ((generation & U32_MASK) << 32u64)
+}
+
+@export("handle_index")
+pub fn handle_index(handle: u64) -> u64 {
+    handle & U32_MASK
+}
+
+@export("handle_generation")
+pub fn handle_generation(handle: u64) -> u64 {
+    handle >> 32u64
+}
+
+// Reference handles follow oilRefs(): zero denotes absent, undefined and
+// (unless preserved) null. Any other value gets the next stack slot index.
+@export("ref_handle")
+pub fn ref_handle(preserve_null: u64, is_undefined: u64, is_null: u64, index: u64) -> u64 {
+    if is_undefined != 0u64 { return 0u64 };
+    if preserve_null == 0u64 && is_null != 0u64 { return 0u64 };
+    index
+}
+
+// ---- Tagged values --------------------------------------------------------
+
+@overflow(wrap)
+@export("tagged_encode")
+pub fn tagged_encode(tag: u64, payload: u64) -> u64 {
+    ((tag & TAG_MASK) << TAG_SHIFT) | (payload & PAYLOAD_MASK)
+}
+
+@export("tagged_tag")
+pub fn tagged_tag(word: u64) -> u64 {
+    (word >> TAG_SHIFT) & TAG_MASK
+}
+
+@export("tagged_payload")
+pub fn tagged_payload(word: u64) -> u64 {
+    word & PAYLOAD_MASK
+}
+
+@export("tagged_matches")
+pub fn tagged_matches(word: u64, tag: u64) -> bool {
+    tagged_tag(word) == (tag & TAG_MASK)
+}
+
+@export("tagged_immediate")
+pub fn tagged_immediate(value: u64) -> u64 {
+    tagged_encode(TAG_IMMEDIATE, value)
+}
+
+@export("tagged_bool")
+pub fn tagged_bool(value: u64) -> u64 {
+    let payload = if value != 0u64 { 1u64 } else { 0u64 };
+    tagged_encode(TAG_BOOL, payload)
+}
+
+@export("tagged_decode_bool")
+pub fn tagged_decode_bool(word: u64) -> bool {
+    tagged_matches(word, TAG_BOOL) && tagged_payload(word) != 0u64
+}
+
+@export("tagged_null")
+pub fn tagged_null() -> u64 {
+    tagged_encode(TAG_NULL, 0u64)
+}
+
+@export("tagged_undefined")
+pub fn tagged_undefined() -> u64 {
+    tagged_encode(TAG_UNDEFINED, 0u64)
+}
+
+@export("tagged_is_null")
+pub fn tagged_is_null(word: u64) -> bool {
+    tagged_matches(word, TAG_NULL)
+}
+
+@export("tagged_is_undefined")
+pub fn tagged_is_undefined(word: u64) -> bool {
+    tagged_matches(word, TAG_UNDEFINED)
+}
+
+@export("tagged_integer")
+pub fn tagged_integer(value: i64) -> u64 {
+    tagged_encode(TAG_SIGNED, value.to_u64() & PAYLOAD_MASK)
+}
+
+@export("tagged_decode_integer")
+pub fn tagged_decode_integer(word: u64) -> i64 {
+    if !tagged_matches(word, TAG_SIGNED) { return 0i64 };
+    let payload = tagged_payload(word);
+    if payload >= SIGN_BIT_60 {
+        payload.to_i64() - 1152921504606846976i64
+    } else {
+        payload.to_i64()
+    }
+}
+
+@export("tagged_handle")
+pub fn tagged_handle(handle: u64) -> u64 {
+    tagged_encode(TAG_HANDLE, handle & PAYLOAD_MASK)
+}
+
+@export("tagged_decode_handle")
+pub fn tagged_decode_handle(word: u64) -> u64 {
+    if !tagged_matches(word, TAG_HANDLE) { return 0u64 };
+    tagged_payload(word)
+}
+
+@export("tagged_pointer")
+pub fn tagged_pointer(pointer: u64) -> u64 {
+    tagged_encode(TAG_POINTER, pointer & U48_MASK)
+}
+
+@export("tagged_pointer_address")
+pub fn tagged_pointer_address(word: u64) -> u64 {
+    if !tagged_matches(word, TAG_POINTER) { return 0u64 };
+    tagged_payload(word) & U48_MASK
+}
+
+// ---- Reference slots and free list ----------------------------------------
+
+@export("slots_reset")
+pub fn slots_reset(mut ws: [u8]) {
+    store_u64(mut ws, HDR_SLOT_TOP, 0u64);
+    store_u64(mut ws, HDR_FREE_HEAD, 0u64);
+    store_u64(mut ws, HDR_FREE_COUNT, 0u64);
+    let i = 0u64;
+    while i < MAX_SLOTS {
+        let at = slot_entry(i);
+        store_u64(mut ws, at + SLOT_VALUE, 0u64);
+        store_u64(mut ws, at + SLOT_GEN, 0u64);
+        store_u64(mut ws, at + SLOT_NEXT, 0u64);
+        store_u64(mut ws, at + SLOT_STATE, 0u64);
+        i = i + 1u64;
+    };
+}
+
+@export("slot_acquire")
+pub fn slot_acquire(mut ws: [u8], value: u64) -> u64 {
+    if ws.len() < SLOT_BASE + MAX_SLOTS * SLOT_SIZE { return 0u64 };
+    let free_head = load_u64(ws, HDR_FREE_HEAD);
+    if free_head != 0u64 {
+        let index = free_head - 1u64;
+        let at = slot_entry(index);
+        let next = load_u64(ws, at + SLOT_NEXT);
+        let generation = load_u64(ws, at + SLOT_GEN) + 1u64;
+        if generation > U32_MASK { generation = 1u64 };
+        store_u64(mut ws, at + SLOT_VALUE, value);
+        store_u64(mut ws, at + SLOT_GEN, generation);
+        store_u64(mut ws, at + SLOT_NEXT, 0u64);
+        store_u64(mut ws, at + SLOT_STATE, 1u64);
+        store_u64(mut ws, HDR_FREE_HEAD, next);
+        let count = load_u64(ws, HDR_FREE_COUNT);
+        store_u64(mut ws, HDR_FREE_COUNT, if count > 0u64 { count - 1u64 } else { 0u64 });
+        return pack_handle(index + 1u64, generation);
+    };
+    let top = load_u64(ws, HDR_SLOT_TOP);
+    if top >= MAX_SLOTS { return 0u64 };
+    let at = slot_entry(top);
+    store_u64(mut ws, at + SLOT_VALUE, value);
+    store_u64(mut ws, at + SLOT_GEN, 1u64);
+    store_u64(mut ws, at + SLOT_NEXT, 0u64);
+    store_u64(mut ws, at + SLOT_STATE, 1u64);
+    store_u64(mut ws, HDR_SLOT_TOP, top + 1u64);
+    pack_handle(top + 1u64, 1u64)
+}
+
+@export("slot_live")
+pub fn slot_live(ws: [u8], handle: u64) -> bool {
+    if ws.len() < SLOT_BASE + SLOT_SIZE { return false };
+    let index1 = handle_index(handle);
+    let generation = handle_generation(handle);
+    if index1 == 0u64 || generation == 0u64 { return false };
+    if index1 > load_u64(ws, HDR_SLOT_TOP) { return false };
+    let at = slot_entry(index1 - 1u64);
+    load_u64(ws, at + SLOT_STATE) == 1u64 && load_u64(ws, at + SLOT_GEN) == generation
+}
+
+@export("slot_get")
+pub fn slot_get(ws: [u8], handle: u64) -> u64 {
+    if !slot_live(ws, handle) { return 0u64 };
+    let index1 = handle_index(handle);
+    load_u64(ws, slot_entry(index1 - 1u64) + SLOT_VALUE)
+}
+
+@export("slot_set")
+pub fn slot_set(mut ws: [u8], handle: u64, value: u64) -> bool {
+    if !slot_live(ws, handle) { return false };
+    let index1 = handle_index(handle);
+    store_u64(mut ws, slot_entry(index1 - 1u64) + SLOT_VALUE, value);
+    true
+}
+
+@export("slot_release")
+pub fn slot_release(mut ws: [u8], handle: u64) -> bool {
+    if !slot_live(ws, handle) { return false };
+    let index1 = handle_index(handle);
+    let at = slot_entry(index1 - 1u64);
+    let free_head = load_u64(ws, HDR_FREE_HEAD);
+    store_u64(mut ws, at + SLOT_VALUE, 0u64);
+    store_u64(mut ws, at + SLOT_STATE, 0u64);
+    store_u64(mut ws, at + SLOT_NEXT, free_head);
+    store_u64(mut ws, HDR_FREE_HEAD, index1);
+    let count = load_u64(ws, HDR_FREE_COUNT);
+    store_u64(mut ws, HDR_FREE_COUNT, count + 1u64);
+    true
+}
+
+@export("slot_top")
+pub fn slot_top(ws: [u8]) -> u64 {
+    load_u64(ws, HDR_SLOT_TOP)
+}
+
+@export("slot_free_count")
+pub fn slot_free_count(ws: [u8]) -> u64 {
+    load_u64(ws, HDR_FREE_COUNT)
+}
+
+// ---- Scalar registers -----------------------------------------------------
+
+@export("scalar_reset")
+pub fn scalar_reset(mut ws: [u8]) {
+    let i = 0u64;
+    while i < MAX_SCALARS {
+        store_u64(mut ws, scalar_entry(i), 0u64);
+        i = i + 1u64;
+    };
+}
+
+@export("scalar_set")
+pub fn scalar_set(mut ws: [u8], index: u64, value: u64) -> bool {
+    if index >= MAX_SCALARS { return false };
+    if ws.len() < SCALAR_BASE + MAX_SCALARS * 8u64 { return false };
+    store_u64(mut ws, scalar_entry(index), value);
+    true
+}
+
+@export("scalar_get")
+pub fn scalar_get(ws: [u8], index: u64) -> u64 {
+    if index >= MAX_SCALARS { return 0u64 };
+    if ws.len() < SCALAR_BASE + MAX_SCALARS * 8u64 { return 0u64 };
+    load_u64(ws, scalar_entry(index))
+}
+
+@overflow(wrap)
+@export("scalar_add")
+pub fn scalar_add(mut ws: [u8], index: u64, delta: u64) -> u64 {
+    if index >= MAX_SCALARS { return 0u64 };
+    if ws.len() < SCALAR_BASE + MAX_SCALARS * 8u64 { return 0u64 };
+    let at = scalar_entry(index);
+    let value = load_u64(ws, at) + delta;
+    store_u64(mut ws, at, value);
+    value
+}
+
+@export("scalar_count")
+pub fn scalar_count(ws: [u8]) -> u64 {
+    if ws.len() < SCALAR_BASE + MAX_SCALARS * 8u64 { return 0u64 };
+    let count = 0u64;
+    let i = 0u64;
+    while i < MAX_SCALARS {
+        if load_u64(ws, scalar_entry(i)) != 0u64 { count = count + 1u64 };
+        i = i + 1u64;
+    };
+    count
+}
+
+// ---- String pool ----------------------------------------------------------
+
+@export("string_pool_reset")
+pub fn string_pool_reset(mut ws: [u8]) {
+    store_u64(mut ws, HDR_POOL_COUNT, 0u64);
+    store_u64(mut ws, HDR_POOL_BYTES, 0u64);
+}
+
+fn pool_capacity(ws: [u8]) -> u64 {
+    if ws.len() <= POOL_DATA_BASE { 0u64 } else {
+        let available = ws.len() - POOL_DATA_BASE;
+        if available < POOL_CAPACITY { available } else { POOL_CAPACITY }
+    }
+}
+
+@export("string_pool_find")
+pub fn string_pool_find(ws: [u8], text: [u8]) -> u64 {
+    if ws.len() < POOL_DATA_BASE + 16u64 { return 0u64 };
+    let count = load_u64(ws, HDR_POOL_COUNT);
+    if count > MAX_POOL_ENTRIES { return 0u64 };
+    let i = 0u64;
+    while i < count {
+        if pool_matches(ws, i, text) { return i + 1u64 };
+        i = i + 1u64;
+    };
+    0u64
+}
+
+@export("string_pool_intern")
+pub fn string_pool_intern(mut ws: [u8], text: [u8]) -> u64 {
+    if ws.len() < POOL_DATA_BASE + 16u64 { return 0u64 };
+    let existing = string_pool_find(ws, text);
+    if existing != 0u64 { return existing };
+    let count = load_u64(ws, HDR_POOL_COUNT);
+    if count >= MAX_POOL_ENTRIES { return 0u64 };
+    let used = load_u64(ws, HDR_POOL_BYTES);
+    let capacity = pool_capacity(ws);
+    let length = text.len();
+    if length > capacity { return 0u64 };
+    if used > capacity - length { return 0u64 };
+    let offset = POOL_DATA_BASE + used;
+    let i = 0u64;
+    while i < length {
+        ws[offset + i] = text[i];
+        i = i + 1u64;
+    };
+    let at = pool_entry(count);
+    store_u64(mut ws, at + POOL_ENTRY_OFFSET, offset);
+    store_u64(mut ws, at + POOL_ENTRY_LENGTH, length);
+    store_u64(mut ws, HDR_POOL_COUNT, count + 1u64);
+    store_u64(mut ws, HDR_POOL_BYTES, used + length);
+    count + 1u64
+}
+
+@export("string_pool_count")
+pub fn string_pool_count(ws: [u8]) -> u64 {
+    load_u64(ws, HDR_POOL_COUNT)
+}
+
+@export("string_pool_bytes")
+pub fn string_pool_bytes(ws: [u8]) -> u64 {
+    load_u64(ws, HDR_POOL_BYTES)
+}
+
+@export("string_pool_length")
+pub fn string_pool_length(ws: [u8], id: u64) -> u64 {
+    let count = load_u64(ws, HDR_POOL_COUNT);
+    if id == 0u64 || id > count { return 0u64 };
+    load_u64(ws, pool_entry(id - 1u64) + POOL_ENTRY_LENGTH)
+}
+
+@export("string_pool_equal")
+pub fn string_pool_equal(ws: [u8], id: u64, text: [u8]) -> bool {
+    let count = load_u64(ws, HDR_POOL_COUNT);
+    if id == 0u64 || id > count { return false };
+    pool_matches(ws, id - 1u64, text)
+}
+
+@export("string_pool_get")
+pub fn string_pool_get(ws: [u8], id: u64, mut out: [u8]) -> u32 {
+    let count = load_u64(ws, HDR_POOL_COUNT);
+    if id == 0u64 || id > count { return 0u32 };
+    let at = pool_entry(id - 1u64);
+    let offset = load_u64(ws, at + POOL_ENTRY_OFFSET);
+    let length = load_u64(ws, at + POOL_ENTRY_LENGTH);
+    let capacity = out.len();
+    let written = if length < capacity { length } else { capacity };
+    let i = 0u64;
+    while i < written {
+        out[i] = ws[offset + i];
+        i = i + 1u64;
+    };
+    written.to_u32()
+}
+
+@export("workspace_size")
+pub fn workspace_size() -> u64 {
+    WORKSPACE_SIZE
+}
+
+@export("slot_capacity")
+pub fn slot_capacity() -> u64 {
+    MAX_SLOTS
+}
+
+@export("pool_capacity_limit")
+pub fn pool_capacity_limit() -> u64 {
+    POOL_CAPACITY
+}

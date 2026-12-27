@@ -1,0 +1,1326 @@
+// Pure zero-unsafe, zero-host-import protocol helpers for Web Sim.
+// Extracted from agent/protocol.mjs: command lookup, CLI syntax and option
+// metadata, argument coercion and range validation, batch-step diagnostics and
+// help/schema formatting.
+namespace agent_protocol_core;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+
+// Compact numeric parsing/formatting helpers (avoid heavy std f64/ryu code).
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        sz_add_byte(mut out, 48u8);
+        return;
+    };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8();
+        v = v / 10u64;
+        n = n + 1u64;
+    };
+    while n > 0u64 {
+        n = n - 1u64;
+        sz_add_byte(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn sz_u64_text(value: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(20u64);
+    sz_add_u64(mut out, value);
+    out.to_str() ?? "0"
+}
+
+@inline(never)
+priv fn sz_parse_decimal(text: str) -> f64 {
+    let n = text.len();
+    let i = 0u64;
+    let neg = false;
+    if i < n && text.byte(i) == 45u8 {
+        neg = true;
+        i = i + 1u64;
+    } else if i < n && text.byte(i) == 43u8 {
+        i = i + 1u64;
+    };
+    let mant = 0.0f64;
+    let scale = 0u64;
+    let digits = 0u64;
+    while i < n {
+        let c = text.byte(i);
+        if c >= 48u8 && c <= 57u8 {
+            mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+            digits = digits + 1u64;
+            i = i + 1u64;
+        } else {
+            break;
+        };
+    };
+    if i < n && text.byte(i) == 46u8 {
+        i = i + 1u64;
+        while i < n {
+            let c = text.byte(i);
+            if c >= 48u8 && c <= 57u8 {
+                mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+                scale = scale + 1u64;
+                digits = digits + 1u64;
+                i = i + 1u64;
+            } else {
+                break;
+            };
+        };
+    };
+    if digits == 0u64 { return 0.0f64 / 0.0f64 }
+    let exp_neg = false;
+    let exp_abs = 0u64;
+    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        i = i + 1u64;
+        if i < n && text.byte(i) == 45u8 {
+            exp_neg = true;
+            i = i + 1u64;
+        } else if i < n && text.byte(i) == 43u8 {
+            i = i + 1u64;
+        };
+        while i < n {
+            let c = text.byte(i);
+            if c >= 48u8 && c <= 57u8 {
+                if exp_abs < 10000u64 { exp_abs = exp_abs * 10u64 + (c - 48u8).to_u64() };
+                i = i + 1u64;
+            } else {
+                break;
+            };
+        };
+    };
+    let net = 0i64;
+    if exp_neg { net = 0i64 - exp_abs.to_i64() } else { net = exp_abs.to_i64() };
+    net = net - scale.to_i64();
+    let result = mant;
+    if net > 0i64 {
+        let k = 0i64;
+        while k < net && k < 400i64 {
+            result = result * 10.0f64;
+            k = k + 1i64;
+        };
+    } else {
+        let k = 0i64;
+        while k > net && k > -400i64 {
+            result = result / 10.0f64;
+            k = k - 1i64;
+        };
+    };
+    if neg { 0.0f64 - result } else { result }
+}
+
+@inline(never)
+priv fn sz_f64_text(value: f64) -> str {
+    if value != value { return "null" }
+    let neg = value < 0.0f64;
+    let mag = if neg { 0.0f64 - value } else { value };
+    if mag == 0.0f64 { return "0" }
+    let trunc = mag.floor();
+    let out = std.bytes.Bytes.with_capacity(32u64);
+    if neg { sz_add_byte(mut out, 45u8) };
+    if trunc == mag && mag <= 9007199254740991.0f64 {
+        sz_add_u64(mut out, trunc.to_u64());
+        return out.to_str() ?? "0"
+    };
+    if mag < 1000000000000000000.0f64 {
+        sz_add_u64(mut out, trunc.to_u64());
+        let frac = mag - trunc;
+        if frac > 0.0f64 {
+            sz_add_byte(mut out, 46u8);
+            let f = frac;
+            let digits = [0u8; 17];
+            let k = 0u64;
+            while k < 15u64 {
+                f = f * 10.0f64;
+                let d = f.floor();
+                digits[k] = (48u64 + d.to_u64()).to_u8();
+                f = f - d;
+                k = k + 1u64;
+            };
+            f = f * 10.0f64;
+            if f >= 5.0f64 {
+                let j = 15u64;
+                while j > 0u64 {
+                    j = j - 1u64;
+                    if digits[j] < 57u8 {
+                        digits[j] = digits[j] + 1u8;
+                        j = 0u64;
+                    } else {
+                        digits[j] = 48u8;
+                    };
+                };
+            };
+            let len = 15u64;
+            while len > 0u64 && digits[len - 1u64] == 48u8 {
+                len = len - 1u64;
+            };
+            for m in 0..len { sz_add_byte(mut out, digits[m]) };
+        };
+        return out.to_str() ?? "0"
+    };
+    // Very large magnitudes: compact exponent form.
+    let scaled = mag;
+    let exp = 0u64;
+    while scaled >= 10.0f64 && exp < 308u64 {
+        scaled = scaled / 10.0f64;
+        exp = exp + 1u64;
+    };
+    sz_add_u64(mut out, scaled.floor().to_u64());
+    sz_add_byte(mut out, 101u8);
+    sz_add_u64(mut out, exp);
+    out.to_str() ?? "0"
+}
+
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const F64_MANT_MASK: u64 = 4503599627370495u64;
+const F64_QNAN: u64 = 9221120237041090560u64;
+const SAFE_INTEGER: f64 = 9007199254740991.0f64;
+
+// ---------------------------------------------------------------------------
+// Byte and text helpers
+
+@inline(never)
+priv fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn write_bytes(value: [u8], mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn write_slice(value: [u8], start: u64, end: u64, mut out: [u8]) -> u32 {
+    let stop = if end > value.len() { value.len() } else { end };
+    if start >= stop { return 0u32 }
+    let n = stop - start;
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value[start + i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+@inline(never)
+priv fn trim_bounds(data: [u8]) -> (u64, u64) {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && is_space_byte(data[start]) { start = start + 1u64 };
+    while end > start && is_space_byte(data[end - 1u64]) { end = end - 1u64 };
+    (start, end)
+}
+
+@inline(never)
+priv fn as_str(data: [u8]) -> str {
+    std.bytes.to_str(data) ?? ""
+}
+
+@inline(never)
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn eq_text(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn eq_str(data: str, target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data.byte(i) != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline(never)
+priv fn eq_text_ci(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if lower_byte(data[i]) != lower_byte(target.byte(i)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn ends_with_ci(data: [u8], suffix: str) -> bool {
+    if data.len() < suffix.len() { return false }
+    let start = data.len() - suffix.len();
+    for i in 0..suffix.len() {
+        if lower_byte(data[start + i]) != lower_byte(suffix.byte(i)) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn is_finite_impl(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+@inline(never)
+priv fn num_text(value: f64) -> str {
+    if !is_finite_impl(value) { return "null" }
+    if value == 0.0f64 { return "0" }
+    let truncated = if value >= 0.0f64 { value.floor() } else { value.ceil() };
+    let magnitude = if value < 0.0f64 { 0.0f64 - value } else { value };
+    if truncated == value && magnitude <= SAFE_INTEGER {
+        let text = if value < 0.0f64 { "-" } else { "" };
+        return "${text}${sz_u64_text(magnitude.to_u64())}"
+    };
+    sz_f64_text(value)
+}
+
+@inline(never)
+priv fn decimal_syntax_ok(text: str) -> bool {
+    let n = text.len();
+    if n == 0u64 { return false }
+    let i = 0u64;
+    if text.byte(0u64) == 43u8 || text.byte(0u64) == 45u8 { i = 1u64 };
+    let digits = 0u64;
+    while i < n && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+        i = i + 1u64;
+        digits = digits + 1u64;
+    };
+    if i < n && text.byte(i) == 46u8 {
+        i = i + 1u64;
+        while i < n && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+            i = i + 1u64;
+            digits = digits + 1u64;
+        };
+    };
+    if digits == 0u64 { return false }
+    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        i = i + 1u64;
+        if i < n && (text.byte(i) == 43u8 || text.byte(i) == 45u8) { i = i + 1u64 };
+        let exp_digits = 0u64;
+        while i < n && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+            i = i + 1u64;
+            exp_digits = exp_digits + 1u64;
+        };
+        if exp_digits == 0u64 { return false }
+    };
+    i == n
+}
+
+@inline(never)
+priv fn parsed_number(data: [u8]) -> f64 {
+    let (start, end) = trim_bounds(data);
+    if start >= end { return 0.0f64 }
+    let text = as_str(data[start..end]);
+    if text == "NaN" { return std.f64.from_bits(F64_QNAN) }
+    if text == "Infinity" || text == "+Infinity" {
+        return std.f64.from_bits(9218868437227405312u64)
+    }
+    if text == "-Infinity" {
+        return std.f64.from_bits(18442240474082181120u64)
+    };
+    if !decimal_syntax_ok(text) { return std.f64.from_bits(F64_QNAN) }
+    sz_parse_decimal(text)
+}
+
+@inline(never)
+priv fn number_from_slice(data: [u8], start: u64, end: u64) -> f64 {
+    if start >= end { return 0.0f64 }
+    parsed_number(data[start..end])
+}
+
+// ---------------------------------------------------------------------------
+// Command lookup and metadata
+
+@inline(never)
+priv fn command_name_at(index: u64) -> str {
+    if index == 0u64 { return "sessions" }
+    if index == 1u64 { return "apps" }
+    if index == 2u64 { return "install" }
+    if index == 3u64 { return "devices" }
+    if index == 4u64 { return "open" }
+    if index == 5u64 { return "close" }
+    if index == 6u64 { return "status" }
+    if index == 7u64 { return "launch" }
+    if index == 8u64 { return "rotate" }
+    if index == 9u64 { return "fold" }
+    if index == 10u64 { return "restart" }
+    if index == 11u64 { return "inspect" }
+    if index == 12u64 { return "screenshot" }
+    if index == 13u64 { return "perform" }
+    if index == 14u64 { return "tap" }
+    if index == 15u64 { return "touch" }
+    if index == 16u64 { return "swipe" }
+    if index == 17u64 { return "pinch" }
+    if index == 18u64 { return "key" }
+    if index == 19u64 { return "text" }
+    if index == 20u64 { return "system" }
+    if index == 21u64 { return "events" }
+    if index == 22u64 { return "permission" }
+    if index == 23u64 { return "push" }
+    if index == 24u64 { return "notifications" }
+    if index == 25u64 { return "open_notification" }
+    if index == 26u64 { return "configure" }
+    if index == 27u64 { return "shake" }
+    if index == 28u64 { return "biometrics" }
+    if index == 29u64 { return "open_url" }
+    if index == 30u64 { return "clipboard" }
+    if index == 31u64 { return "clear_data" }
+    if index == 32u64 { return "motion" }
+    if index == 33u64 { return "logs" }
+    if index == 34u64 { return "picker_respond" }
+    if index == 35u64 { return "record" }
+    if index == 36u64 { return "network_mock" }
+    if index == 37u64 { return "location" }
+    if index == 38u64 { return "wait" }
+    if index == 39u64 { return "assert" }
+    if index == 40u64 { return "batch" }
+    if index == 41u64 { return "audit" }
+    if index == 42u64 { return "quality" }
+    if index == 43u64 { return "performance" }
+    ""
+}
+
+@export("command_count")
+pub fn command_count() -> u64 { 44u64 }
+
+@inline(never)
+priv fn command_known_impl(command: [u8]) -> bool {
+    if command.len() == 0u64 || command.len() > 32u64 { return false }
+    let i = 0u64;
+    while i < 44u64 {
+        if eq_text(command, command_name_at(i)) { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("command_known")
+pub fn command_known(command: [u8]) -> bool {
+    command_known_impl(command)
+}
+
+@export("known_command")
+pub fn known_command(command: [u8]) -> bool {
+    command_known_impl(command)
+}
+
+@export("command_name")
+pub fn command_name(index: u64, mut out: [u8]) -> u32 {
+    write_str(command_name_at(index), mut out)
+}
+
+@export("command_names")
+pub fn command_names(mut out: [u8]) -> u32 {
+    let text = "";
+    let i = 0u64;
+    while i < 44u64 {
+        if i > 0u64 { text.push("\n") };
+        text.push(command_name_at(i));
+        i = i + 1u64;
+    };
+    write_str(text, mut out)
+}
+
+@inline(never)
+priv fn command_error_text(name: [u8]) -> str {
+    if command_known_impl(name) { return "" }
+    "Unknown Web Sim command: ${as_str(name)}"
+}
+
+@export("command_error")
+pub fn command_error(name: [u8], mut out: [u8]) -> u32 {
+    write_str(command_error_text(name), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Argument and option metadata
+
+@inline(never)
+priv fn kebab_str(key: [u8]) -> str {
+    let text = "";
+    for i in 0..key.len() {
+        let c = key[i];
+        if c >= 65u8 && c <= 90u8 {
+            text.push("-");
+            std.text.push_byte(mut text, (c + 32u8) & 127u8);
+        } else {
+            std.text.push_byte(mut text, c & 127u8);
+        };
+    };
+    text
+}
+
+@export("kebab")
+pub fn kebab(key: [u8], mut out: [u8]) -> u32 {
+    write_str(kebab_str(key), mut out)
+}
+
+@export("to_kebab")
+pub fn to_kebab(key: [u8], mut out: [u8]) -> u32 {
+    write_str(kebab_str(key), mut out)
+}
+
+@inline(never)
+priv fn padded_str(value: [u8], width: u64) -> str {
+    let text = as_str(value);
+    let target = if width > value.len() { width } else { value.len() };
+    while text.len() < target { text.push(" ") };
+    text
+}
+
+@export("padded")
+pub fn padded(value: [u8], width: u64, mut out: [u8]) -> u32 {
+    write_str(padded_str(value, width), mut out)
+}
+
+@export("pad_end")
+pub fn pad_end(value: [u8], width: u64, mut out: [u8]) -> u32 {
+    write_str(padded_str(value, width), mut out)
+}
+
+@inline(never)
+priv fn flag_alias_str(key: [u8]) -> str {
+    if eq_text(key, "session") { return "s" }
+    if eq_text(key, "help") { return "h" }
+    ""
+}
+
+@export("flag_alias")
+pub fn flag_alias(key: [u8], mut out: [u8]) -> u32 {
+    write_str(flag_alias_str(key), mut out)
+}
+
+pub fn flag_is_bool(key: [u8]) -> bool {
+    eq_text(key, "json") || eq_text(key, "help") || eq_text(key, "launch") ||
+    eq_text(key, "stop") || eq_text(key, "tree") || eq_text(key, "bounds") ||
+    eq_text(key, "regex") || eq_text(key, "enrolled") || eq_text(key, "match") ||
+    eq_text(key, "fail") || eq_text(key, "cancel") || eq_text(key, "framed") ||
+    eq_text(key, "detailed")
+}
+
+@inline(never)
+priv fn flag_type_str(key: [u8]) -> str {
+    if flag_is_bool(key) { return "boolean" }
+    "string"
+}
+
+@export("flag_type")
+pub fn flag_type(key: [u8], mut out: [u8]) -> u32 {
+    write_str(flag_type_str(key), mut out)
+}
+
+@export("is_boolean_flag")
+pub fn is_boolean_flag(key: [u8]) -> bool {
+    flag_is_bool(key)
+}
+
+pub fn field_is_json(key: [u8]) -> bool {
+    eq_text(key, "settings") || eq_text(key, "payload") ||
+    eq_text(key, "headers") || eq_text(key, "steps")
+}
+
+pub fn field_is_number(key: [u8]) -> bool {
+    eq_text(key, "x") || eq_text(key, "y") || eq_text(key, "toX") ||
+    eq_text(key, "toY") || eq_text(key, "width") || eq_text(key, "height") ||
+    eq_text(key, "maxWidth") || eq_text(key, "delay") || eq_text(key, "timeout") ||
+    eq_text(key, "duration") || eq_text(key, "hold") || eq_text(key, "finger") ||
+    eq_text(key, "after") || eq_text(key, "limit") || eq_text(key, "count") ||
+    eq_text(key, "status") || eq_text(key, "delayMs") || eq_text(key, "speed") ||
+    eq_text(key, "scale") || eq_text(key, "cx") || eq_text(key, "cy") ||
+    eq_text(key, "rotation") || eq_text(key, "ax") || eq_text(key, "ay") ||
+    eq_text(key, "az") || eq_text(key, "gx") || eq_text(key, "gy") ||
+    eq_text(key, "gz") || eq_text(key, "roll") || eq_text(key, "pitch") ||
+    eq_text(key, "yaw")
+}
+
+@export("is_number_field")
+pub fn is_number_field(key: [u8]) -> bool {
+    field_is_number(key)
+}
+
+@export("is_json_field")
+pub fn is_json_field(key: [u8]) -> bool {
+    field_is_json(key)
+}
+
+@inline(never)
+priv fn field_type_str(key: [u8]) -> str {
+    if field_is_json(key) { return "json" }
+    if eq_text(key, "angle") { return "angle" }
+    if field_is_number(key) { return "number" }
+    "text"
+}
+
+@export("field_type")
+pub fn field_type(key: [u8], mut out: [u8]) -> u32 {
+    write_str(field_type_str(key), mut out)
+}
+
+@export("argument_type")
+pub fn argument_type(key: [u8], mut out: [u8]) -> u32 {
+    write_str(field_type_str(key), mut out)
+}
+
+@inline(never)
+priv fn syntax_text(command: [u8]) -> str {
+    if eq_text(command, "install") { return "path" }
+    if eq_text(command, "devices") { return "search" }
+    if eq_text(command, "open") || eq_text(command, "launch") { return "app device" }
+    if eq_text(command, "close") { return "session" }
+    if eq_text(command, "rotate") { return "orientation" }
+    if eq_text(command, "fold") { return "angle" }
+    if eq_text(command, "screenshot") { return "out" }
+    if eq_text(command, "perform") { return "label action" }
+    if eq_text(command, "tap") { return "x y" }
+    if eq_text(command, "touch") { return "action x y" }
+    if eq_text(command, "swipe") { return "x y toX toY" }
+    if eq_text(command, "pinch") { return "scale cx cy" }
+    if eq_text(command, "key") { return "code" }
+    if eq_text(command, "text") { return "value" }
+    if eq_text(command, "system") { return "screen" }
+    if eq_text(command, "permission") { return "app permission decision" }
+    if eq_text(command, "push") { return "app payload" }
+    if eq_text(command, "open_notification") { return "id" }
+    if eq_text(command, "configure") { return "settings" }
+    if eq_text(command, "open_url") { return "url" }
+    if eq_text(command, "clipboard") { return "action text" }
+    if eq_text(command, "clear_data") { return "app" }
+    if eq_text(command, "motion") { return "preset" }
+    if eq_text(command, "logs") { return "kind" }
+    if eq_text(command, "picker_respond") { return "sample" }
+    if eq_text(command, "record") { return "action" }
+    if eq_text(command, "network_mock") { return "action" }
+    if eq_text(command, "wait") { return "delay" }
+    if eq_text(command, "batch") { return "steps" }
+    if eq_text(command, "quality") { return "mode" }
+    if eq_text(command, "performance") { return "duration" }
+    if eq_text(command, "run") { return "file" }
+    ""
+}
+
+@export("syntax")
+pub fn syntax(command: [u8], mut out: [u8]) -> u32 {
+    write_str(syntax_text(command), mut out)
+}
+
+@export("positionals")
+pub fn positionals(command: [u8], mut out: [u8]) -> u32 {
+    write_str(syntax_text(command), mut out)
+}
+
+@inline(never)
+priv fn positional_count_impl(command: [u8]) -> u64 {
+    let text = syntax_text(command);
+    if text.is_empty() { return 0u64 }
+    let count = 1u64;
+    for i in 0..text.len() {
+        if text.byte(i) == 32u8 && i + 1u64 < text.len() && text.byte(i + 1u64) != 32u8 {
+            count = count + 1u64;
+        };
+    };
+    count
+}
+
+@export("positional_count")
+pub fn positional_count(command: [u8]) -> u64 {
+    positional_count_impl(command)
+}
+
+@inline(never)
+priv fn option_use_str(key: [u8], already_set: bool) -> str {
+    if eq_text(key, "json") { return "format" }
+    if already_set { return "duplicate" }
+    "argument"
+}
+
+@export("option_use")
+pub fn option_use(key: [u8], already_set: bool, mut out: [u8]) -> u32 {
+    write_str(option_use_str(key, already_set), mut out)
+}
+
+pub fn command_uses_session(command: [u8]) -> bool {
+    !(eq_text(command, "sessions") || eq_text(command, "apps") ||
+      eq_text(command, "devices") || eq_text(command, "open"))
+}
+
+@export("uses_session")
+pub fn uses_session(command: [u8]) -> bool {
+    command_uses_session(command)
+}
+
+@inline(never)
+priv fn inherit_session_impl(command: [u8], explicit: bool, fallback: bool) -> bool {
+    !explicit && fallback && command_uses_session(command)
+}
+
+@export("inherit_session")
+pub fn inherit_session(command: [u8], explicit: bool, fallback: bool) -> bool {
+    inherit_session_impl(command, explicit, fallback)
+}
+
+@inline(never)
+priv fn angle_str(value: [u8]) -> str {
+    if eq_text(value, "open") { return "180" }
+    if eq_text(value, "closed") { return "0" }
+    as_str(value)
+}
+
+@export("cli_angle")
+pub fn cli_angle(value: [u8], mut out: [u8]) -> u32 {
+    write_str(angle_str(value), mut out)
+}
+
+@inline(never)
+priv fn invocation_str(command: [u8], help: bool, positionals_count: u64) -> str {
+    if command.len() == 0u64 || help || eq_text(command, "help") { return "help" }
+    if positionals_count > positional_count_impl(command) { return "unexpected" }
+    if eq_text(command, "run") { return "batch" }
+    "command"
+}
+
+@export("invocation")
+pub fn invocation(command: [u8], help: bool, positionals_count: u64, mut out: [u8]) -> u32 {
+    write_str(invocation_str(command, help, positionals_count), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Coercion and validation
+
+@export("number_value")
+pub fn number_value(text: [u8]) -> f64 {
+    parsed_number(text)
+}
+
+@inline(never)
+priv fn number_valid_impl(text: [u8]) -> bool {
+    let (start, end) = trim_bounds(text);
+    if start >= end { return false }
+    let slice = text[start..end];
+    let t = as_str(slice);
+    if t == "NaN" || t == "Infinity" || t == "+Infinity" || t == "-Infinity" { return false }
+    if !decimal_syntax_ok(t) { return false }
+    let value = sz_parse_decimal(t);
+    is_finite_impl(value)
+}
+
+@export("number_valid")
+pub fn number_valid(text: [u8]) -> bool {
+    number_valid_impl(text)
+}
+
+@inline(never)
+priv fn coerce_number_str(text: [u8]) -> str {
+    let (start, end) = trim_bounds(text);
+    if start >= end { return "" }
+    let slice = text[start..end];
+    let t = as_str(slice);
+    if !decimal_syntax_ok(t) { return "" }
+    let value = sz_parse_decimal(t);
+    if !is_finite_impl(value) { return "" }
+    num_text(value)
+}
+
+@export("coerce_number")
+pub fn coerce_number(text: [u8], mut out: [u8]) -> u32 {
+    write_str(coerce_number_str(text), mut out)
+}
+
+@inline(never)
+priv fn coerce_angle_str(value: [u8]) -> str {
+    let text = angle_str(value);
+    let (start, end) = trim_bounds_of_str(text);
+    if start >= end { return "" }
+    let slice = text[start..end];
+    if !decimal_syntax_ok(slice) { return "" }
+    let parsed = sz_parse_decimal(slice);
+    if !is_finite_impl(parsed) { return "" }
+    num_text(parsed)
+}
+
+@inline(never)
+priv fn trim_bounds_of_str(text: str) -> (u64, u64) {
+    let start = 0u64;
+    let end = text.len();
+    while start < end && is_space_byte(text.byte(start)) { start = start + 1u64 };
+    while end > start && is_space_byte(text.byte(end - 1u64)) { end = end - 1u64 };
+    (start, end)
+}
+
+@export("coerce_angle")
+pub fn coerce_angle(value: [u8], mut out: [u8]) -> u32 {
+    write_str(coerce_angle_str(value), mut out)
+}
+
+@inline(never)
+priv fn coerce_argument_str(field: [u8], value: [u8]) -> str {
+    let kind = field_type_str(field);
+    if eq_str(kind, "number") { return coerce_number_str(value) }
+    if eq_str(kind, "angle") { return coerce_angle_str(value) }
+    as_str(value)
+}
+
+@export("coerce_argument")
+pub fn coerce_argument(field: [u8], value: [u8], mut out: [u8]) -> u32 {
+    write_str(coerce_argument_str(field, value), mut out)
+}
+
+@export("coerce_value")
+pub fn coerce_value(kind: [u8], value: [u8], mut out: [u8]) -> u32 {
+    if eq_text(kind, "number") { return write_str(coerce_number_str(value), mut out) }
+    if eq_text(kind, "angle") { return write_str(coerce_angle_str(value), mut out) }
+    write_bytes(value, mut out)
+}
+
+@inline(never)
+priv fn number_in_range_impl(value: f64, low: f64, high: f64) -> bool {
+    is_finite_impl(value) && is_finite_impl(low) && is_finite_impl(high) &&
+    value >= low && value <= high
+}
+
+@export("number_in_range")
+pub fn number_in_range(value: f64, low: f64, high: f64) -> bool {
+    number_in_range_impl(value, low, high)
+}
+
+@export("range_valid")
+pub fn range_valid(value: f64, low: f64, high: f64) -> bool {
+    number_in_range_impl(value, low, high)
+}
+
+@inline(never)
+priv fn integer_in_range_impl(value: f64, low: f64, high: f64) -> bool {
+    if !number_in_range_impl(value, low, high) { return false }
+    let truncated = if value >= 0.0f64 { value.floor() } else { value.ceil() };
+    let magnitude = if value < 0.0f64 { 0.0f64 - value } else { value };
+    truncated == value && magnitude <= SAFE_INTEGER
+}
+
+@export("integer_in_range")
+pub fn integer_in_range(value: f64, low: f64, high: f64) -> bool {
+    integer_in_range_impl(value, low, high)
+}
+
+@export("integer_field_ok")
+pub fn integer_field_ok(value: f64, low: f64, high: f64) -> bool {
+    integer_in_range_impl(value, low, high)
+}
+
+@inline(never)
+priv fn decimal_in_range_impl(value: f64, low: f64, high: f64, unit: f64) -> bool {
+    if !is_finite_impl(value) || !is_finite_impl(low) || !is_finite_impl(high) ||
+       !is_finite_impl(unit) || unit <= 0.0f64 { return false }
+    value >= (low / unit) && value <= (high / unit)
+}
+
+@export("decimal_in_range")
+pub fn decimal_in_range(value: f64, low: f64, high: f64, unit: f64) -> bool {
+    decimal_in_range_impl(value, low, high, unit)
+}
+
+@export("decimal_field_ok")
+pub fn decimal_field_ok(value: f64, low: f64, high: f64, unit: f64) -> bool {
+    decimal_in_range_impl(value, low, high, unit)
+}
+
+@export("valid_integer")
+pub fn valid_integer(text: [u8], low: f64, high: f64) -> bool {
+    if !number_valid_impl(text) { return false }
+    integer_in_range_impl(parsed_number(text), low, high)
+}
+
+@export("valid_decimal")
+pub fn valid_decimal(text: [u8], low: f64, high: f64, unit: f64) -> bool {
+    if !number_valid_impl(text) { return false }
+    decimal_in_range_impl(parsed_number(text), low, high, unit)
+}
+
+@export("string_length_valid")
+pub fn string_length_valid(length: u64, low: u64, high: u64) -> bool {
+    length <= high && length >= low
+}
+
+@export("string_field_ok")
+pub fn string_field_ok(text: [u8], low: u64, high: u64) -> bool {
+    string_length_valid(text.len(), low, high)
+}
+
+@export("choice_valid")
+pub fn choice_valid(text: [u8], names: [u8]) -> bool {
+    if names.len() == 0u64 { return false }
+    let start = 0u64;
+    let i = 0u64;
+    while i <= names.len() {
+        if i == names.len() || names[i] == 124u8 {
+            if eq_bytes(text, names[start..i]) { return true }
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("valid_id")
+pub fn valid_id(text: [u8]) -> bool {
+    if text.len() == 0u64 || text.len() > 64u64 { return false }
+    for i in 0..text.len() {
+        let c = text[i];
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8;
+        if !ok { return false }
+    };
+    true
+}
+
+@export("valid_archive")
+pub fn valid_archive(text: [u8]) -> bool {
+    if text.len() == 0u64 || text.len() > 4096u64 { return false }
+    for i in 0..text.len() {
+        if text[i] == 0u8 { return false }
+    };
+    ends_with_ci(text, ".ipa") || ends_with_ci(text, ".apk") ||
+    ends_with_ci(text, ".app.zip") || ends_with_ci(text, "-ios-unsigned.zip")
+}
+
+@export("valid_key")
+pub fn valid_key(text: [u8]) -> bool {
+    if eq_text(text, "Enter") || eq_text(text, "Escape") || eq_text(text, "Space") ||
+       eq_text(text, "Tab") || eq_text(text, "Backspace") || eq_text(text, "Back") ||
+       eq_text(text, "Home") || eq_text(text, "Recents") || eq_text(text, "Lock") ||
+       eq_text(text, "Notifications") || eq_text(text, "Launch") ||
+       eq_text(text, "VolumeUp") || eq_text(text, "VolumeDown") ||
+       eq_text(text, "Mute") || eq_text(text, "ArrowUp") ||
+       eq_text(text, "ArrowDown") || eq_text(text, "ArrowRight") ||
+       eq_text(text, "ArrowLeft") { return true }
+    if text.len() == 4u64 && eq_text(text[0..3], "Key") &&
+       text[3] >= 65u8 && text[3] <= 90u8 { return true }
+    if text.len() == 6u64 && eq_text(text[0..5], "Digit") &&
+       text[5] >= 48u8 && text[5] <= 57u8 { return true }
+    false
+}
+
+@inline(never)
+priv fn has_url_scheme_impl(text: [u8]) -> bool {
+    if text.len() == 0u64 { return false }
+    let first = text[0];
+    let alpha = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8);
+    if !alpha { return false }
+    let i = 1u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == 58u8 { return true }
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8;
+        if !ok { return false }
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("has_url_scheme")
+pub fn has_url_scheme(text: [u8]) -> bool {
+    has_url_scheme_impl(text)
+}
+
+@inline(never)
+priv fn valid_regex_impl(pattern: [u8]) -> bool {
+    if pattern.len() == 0u64 { return true }
+    let depth_paren = 0i64;
+    let depth_brace = 0i64;
+    let in_class = false;
+    let i = 0u64;
+    let prev_quant = false;
+    let prev_open = true;
+    while i < pattern.len() {
+        let c = pattern[i];
+        if c == 92u8 {
+            i = i + 1u64;
+            if i >= pattern.len() { return false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if in_class {
+            if c == 93u8 { in_class = false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 91u8 {
+            in_class = true;
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 40u8 {
+            depth_paren = depth_paren + 1i64;
+            prev_quant = false;
+            prev_open = true;
+            i = i + 1u64;
+        } else if c == 41u8 {
+            depth_paren = depth_paren - 1i64;
+            if depth_paren < 0i64 { return false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 123u8 {
+            depth_brace = depth_brace + 1i64;
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 125u8 {
+            depth_brace = depth_brace - 1i64;
+            if depth_brace < 0i64 { return false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 63u8 {
+            if i > 0u64 && pattern[i - 1u64] == 40u8 {
+                if i + 1u64 >= pattern.len() { return false }
+                let next = pattern[i + 1u64];
+                if next == 58u8 || next == 61u8 || next == 33u8 {
+                    prev_quant = false;
+                    prev_open = false;
+                    i = i + 2u64;
+                } else if next == 60u8 && i + 2u64 < pattern.len() {
+                    let n2 = pattern[i + 2u64];
+                    if n2 == 61u8 || n2 == 33u8 {
+                        prev_quant = false;
+                        prev_open = false;
+                        i = i + 3u64;
+                    } else {
+                        return false
+                    };
+                } else {
+                    return false
+                };
+            } else if prev_open || prev_quant {
+                return false
+            } else {
+                prev_quant = true;
+                prev_open = false;
+                i = i + 1u64;
+            };
+        } else if c == 42u8 || c == 43u8 {
+            if prev_open || prev_quant { return false }
+            prev_quant = true;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 124u8 || c == 94u8 {
+            prev_quant = false;
+            prev_open = true;
+            i = i + 1u64;
+        } else {
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        };
+    };
+    !in_class && depth_paren == 0i64 && depth_brace == 0i64
+}
+
+@export("valid_regex")
+pub fn valid_regex(pattern: [u8]) -> bool {
+    valid_regex_impl(pattern)
+}
+
+// ---------------------------------------------------------------------------
+// Batch-step and command validation diagnostics
+
+@inline(never)
+priv fn batch_error_str(valid_array: bool, count: u64) -> str {
+    if !valid_array || count == 0u64 { return "batch requires a nonempty steps array." }
+    ""
+}
+
+@export("batch_error")
+pub fn batch_error(valid_array: bool, count: u64, mut out: [u8]) -> u32 {
+    write_str(batch_error_str(valid_array, count), mut out)
+}
+
+@inline(never)
+priv fn batch_step_text(position: u64, is_object: bool, has_command: bool,
+                   command: [u8], has_args: bool, args_object: bool) -> str {
+    if !is_object {
+        return "batch step ${position} must be an object with a command."
+    }
+    if !has_command {
+        return "batch step ${position} is missing a command."
+    }
+    let (start, end) = trim_bounds(command);
+    if start >= end {
+        return "batch step ${position} is missing a command."
+    }
+    if !command_known_impl(command) {
+        return "batch step ${position} has unknown command: ${as_str(command)}"
+    }
+    if eq_text(command, "batch") {
+        return "batch step ${position} cannot nest another batch."
+    }
+    if has_args && !args_object {
+        return "batch step ${position} args must be an object."
+    }
+    ""
+}
+
+@export("batch_step_issue")
+pub fn batch_step_issue(position: u64, is_object: bool, has_command: bool,
+                        command: [u8], has_args: bool, args_object: bool,
+                        mut out: [u8]) -> u32 {
+    let message = batch_step_text(position, is_object, has_command, command, has_args, args_object);
+    write_str(message, mut out)
+}
+
+@export("batch_step_error")
+pub fn batch_step_error(position: u64, is_object: bool, has_command: bool,
+                        command: [u8], has_args: bool, args_object: bool,
+                        mut out: [u8]) -> u32 {
+    let message = batch_step_text(position, is_object, has_command, command, has_args, args_object);
+    write_str(message, mut out)
+}
+
+@export("normalize_batch_step")
+pub fn normalize_batch_step(position: u64, is_object: bool, has_command: bool,
+                            command: [u8], has_args: bool, args_object: bool,
+                            mut out: [u8]) -> u32 {
+    let message = batch_step_text(position, is_object, has_command, command, has_args, args_object);
+    write_str(message, mut out)
+}
+
+@export("batch_step_valid")
+pub fn batch_step_valid(is_object: bool, has_command: bool, command: [u8],
+                        has_args: bool, args_object: bool) -> bool {
+    batch_step_text(1u64, is_object, has_command, command, has_args, args_object).is_empty()
+}
+
+@inline(never)
+priv fn clipboard_error_str(action: [u8], has_text: bool) -> str {
+    if eq_text(action, "set") && !has_text { return "clipboard set requires text." }
+    ""
+}
+
+@export("clipboard_error")
+pub fn clipboard_error(action: [u8], has_text: bool, mut out: [u8]) -> u32 {
+    write_str(clipboard_error_str(action, has_text), mut out)
+}
+
+@inline(never)
+priv fn open_url_error_str(url: [u8], can_parse: bool) -> str {
+    if !can_parse && !has_url_scheme_impl(url) { return "Invalid URL for open_url." }
+    ""
+}
+
+@export("open_url_error")
+pub fn open_url_error(url: [u8], can_parse: bool, mut out: [u8]) -> u32 {
+    write_str(open_url_error_str(url, can_parse), mut out)
+}
+
+@inline(never)
+priv fn biometrics_error_str(match_present: bool, failed: bool, cancel: bool) -> str {
+    let outcomes = 0u64;
+    if match_present { outcomes = outcomes + 1u64 };
+    if failed { outcomes = outcomes + 1u64 };
+    if cancel { outcomes = outcomes + 1u64 };
+    if outcomes > 1u64 { return "Specify at most one biometric action (match, fail, or cancel)." }
+    ""
+}
+
+@export("biometrics_error")
+pub fn biometrics_error(match_present: bool, failed: bool, cancel: bool, mut out: [u8]) -> u32 {
+    write_str(biometrics_error_str(match_present, failed, cancel), mut out)
+}
+
+@inline(never)
+priv fn pinch_error_str(has_cx: bool, has_cy: bool) -> str {
+    if has_cx != has_cy { return "pinch requires both cx and cy when specifying a center." }
+    ""
+}
+
+@export("pinch_error")
+pub fn pinch_error(has_cx: bool, has_cy: bool, mut out: [u8]) -> u32 {
+    write_str(pinch_error_str(has_cx, has_cy), mut out)
+}
+
+@inline(never)
+priv fn picker_respond_error_str(has_sample: bool, has_file: bool, has_cancel: bool) -> str {
+    let count = 0u64;
+    if has_sample { count = count + 1u64 };
+    if has_file { count = count + 1u64 };
+    if has_cancel { count = count + 1u64 };
+    if count != 1u64 { return "picker_respond requires exactly one of sample, file, or cancel." }
+    ""
+}
+
+@export("picker_respond_error")
+pub fn picker_respond_error(has_sample: bool, has_file: bool, has_cancel: bool, mut out: [u8]) -> u32 {
+    write_str(picker_respond_error_str(has_sample, has_file, has_cancel), mut out)
+}
+
+@inline(never)
+priv fn screenshot_error_str(has_diff_out: bool, has_compare: bool) -> str {
+    if has_diff_out && !has_compare { return "screenshot diffOut requires compare." }
+    ""
+}
+
+@export("screenshot_error")
+pub fn screenshot_error(has_diff_out: bool, has_compare: bool, mut out: [u8]) -> u32 {
+    write_str(screenshot_error_str(has_diff_out, has_compare), mut out)
+}
+
+@inline(never)
+priv fn assert_error_str(condition_count: u64) -> str {
+    if condition_count == 0u64 {
+        return "assert requires at least one condition: text, label, absent, count, runtime, or orientation."
+    }
+    ""
+}
+
+@export("assert_error")
+pub fn assert_error(condition_count: u64, mut out: [u8]) -> u32 {
+    write_str(assert_error_str(condition_count), mut out)
+}
+
+@inline(never)
+priv fn network_mock_error_str(action: [u8], url: [u8], match_mode: [u8], regex: bool) -> str {
+    if eq_text(action, "add") || eq_text(action, "register") {
+        let (start, end) = trim_bounds(url);
+        if start >= end { return "network_mock add requires url." }
+        if eq_text(match_mode, "regex") || regex {
+            if !valid_regex_impl(url) { return "network_mock url is not a valid regular expression." }
+        }
+    }
+    ""
+}
+
+@export("network_mock_error")
+pub fn network_mock_error(action: [u8], url: [u8], match_mode: [u8], regex: bool, mut out: [u8]) -> u32 {
+    write_str(network_mock_error_str(action, url, match_mode, regex), mut out)
+}
+
+@inline(never)
+priv fn location_error_str(stop: bool, route: [u8], gpx: [u8]) -> str {
+    if !stop {
+        let (r0, r1) = trim_bounds(route);
+        let (g0, g1) = trim_bounds(gpx);
+        if r0 >= r1 && g0 >= g1 { return "location requires route or stop." }
+    }
+    ""
+}
+
+@export("location_error")
+pub fn location_error(stop: bool, route: [u8], gpx: [u8], mut out: [u8]) -> u32 {
+    write_str(location_error_str(stop, route, gpx), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Schema and help formatting
+
+@inline(never)
+priv fn help_usage_str(name: [u8]) -> str {
+    "${as_str(name)} ${syntax_text(name)}"
+}
+
+@export("help_usage")
+pub fn help_usage(name: [u8], mut out: [u8]) -> u32 {
+    write_str(help_usage_str(name), mut out)
+}
+
+@inline(never)
+priv fn help_line_str(name: [u8], description: [u8], width: u64) -> str {
+    let usage = help_usage_str(name);
+    let usage_bytes = std.bytes.of_str(usage);
+    let padded_usage = padded_str(usage_bytes, width);
+    "  ${padded_usage}${as_str(description)}"
+}
+
+@export("help_line")
+pub fn help_line(name: [u8], description: [u8], width: u64, mut out: [u8]) -> u32 {
+    write_str(help_line_str(name, description, width), mut out)
+}
+
+@inline(never)
+priv fn options_line_str(fields: [u8]) -> str {
+    let text = "  Options: ";
+    let i = 0u64;
+    let first = true;
+    while i < fields.len() {
+        while i < fields.len() && is_space_byte(fields[i]) { i = i + 1u64 };
+        if i >= fields.len() { break }
+        let start = i;
+        while i < fields.len() && !is_space_byte(fields[i]) { i = i + 1u64 };
+        if !first { text.push(" ") };
+        text.push("--");
+        text.push(kebab_str(fields[start..i]));
+        first = false;
+    };
+    text
+}
+
+@export("options_line")
+pub fn options_line(fields: [u8], mut out: [u8]) -> u32 {
+    write_str(options_line_str(fields), mut out)
+}
+
+@inline(never)
+priv fn schema_field_line_str(key: [u8], kind: [u8]) -> str {
+    "--${kebab_str(key)} ${as_str(kind)}"
+}
+
+@export("schema_field_line")
+pub fn schema_field_line(key: [u8], kind: [u8], mut out: [u8]) -> u32 {
+    write_str(schema_field_line_str(key, kind), mut out)
+}
+
+@inline(never)
+priv fn schema_type_label_str(kind: [u8]) -> str {
+    if eq_text(kind, "string") { return "a string" }
+    if eq_text(kind, "boolean") { return "a boolean" }
+    if eq_text(kind, "number") { return "a number" }
+    if eq_text(kind, "choice") { return "a valid choice" }
+    if eq_text(kind, "object") { return "an object" }
+    if eq_text(kind, "array") { return "an array" }
+    if eq_text(kind, "nullable_boolean") { return "a boolean or null" }
+    if eq_text(kind, "nullable_epoch") { return "a number or null" }
+    "a value"
+}
+
+@export("schema_type_label")
+pub fn schema_type_label(kind: [u8], mut out: [u8]) -> u32 {
+    write_str(schema_type_label_str(kind), mut out)
+}

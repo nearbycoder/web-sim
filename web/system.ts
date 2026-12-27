@@ -16,6 +16,9 @@ import {
   type SimulatedLocation,
 } from './services'
 import type { App, Device, Display, Session, Touch } from './types'
+import makeWebSystemCore from '../runtime/wasm/web-system-core.mjs'
+
+const systemCore = makeWebSystemCore({})
 
 type Host = {
   get:()=>{device:Device,display:Display,apps:App[],available:App[],app?:App,session?:Session,tasks:App[]}
@@ -169,21 +172,8 @@ export const accentOptionsFor = accentsFor
 // Map a horizontal spacebar drag to a new caret position. Dragging across
 // the full spacebar width moves across the whole text field, with at least
 // one character of movement past the scrub threshold.
-export function scrubSpacebarCaret(
-  startCaret: number,
-  deltaX: number,
-  width: number,
-  maxCaret: number,
-  threshold = SPACEBAR_SCRUB_THRESHOLD_PX,
-): number {
-  const max = Math.max(0, Math.trunc(Number.isFinite(maxCaret) ? maxCaret : 0))
-  const start = Math.max(0, Math.min(max, Math.trunc(Number.isFinite(startCaret) ? startCaret : 0)))
-  if (max === 0) return 0
-  if (!Number.isFinite(deltaX) || Math.abs(deltaX) < threshold) return start
-  const span = Number.isFinite(width) && width > 0 ? width : 240
-  let delta = Math.round((deltaX / span) * max)
-  if (delta === 0) delta = deltaX > 0 ? 1 : -1
-  return Math.max(0, Math.min(max, start + delta))
+export function scrubSpacebarCaret(startCaret:number,deltaX:number,width:number,maxCaret:number,threshold=SPACEBAR_SCRUB_THRESHOLD_PX):number {
+  return Number(systemCore.scrub_spacebar_caret(startCaret,deltaX,width,maxCaret,threshold))
 }
 
 export const computeSpacebarScrub = scrubSpacebarCaret
@@ -570,10 +560,10 @@ export class SoftKeyboard {
     const rootRect=this.root.getBoundingClientRect?.()
     const keyRect=button.getBoundingClientRect?.()
     if (this.accentPopup.style && rootRect && keyRect && keyRect.width>0 && keyRect.height>0) {
-      const cx=keyRect.left-rootRect.left+keyRect.width/2
-      const top=keyRect.top-rootRect.top-keyRect.height-46
-      this.accentPopup.style.left=Math.round(Math.max(20,cx))+'px'
-      this.accentPopup.style.top=Math.round(Math.max(4,top))+'px'
+      const cx=Number(systemCore.keyboard_popup_center(rootRect.left,keyRect.left,keyRect.width))
+      const top=Number(systemCore.keyboard_popup_top(rootRect.top,keyRect.top,keyRect.height,Number(systemCore.keyboard_accent_lift())))
+      this.accentPopup.style.left=systemCore.keyboard_popup_left(cx,20)+'px'
+      this.accentPopup.style.top=systemCore.keyboard_popup_top_clamped(top,4)+'px'
     }
   }
   private chooseAccent(accent:string,spec:KeySpec) {
@@ -704,14 +694,15 @@ export class SoftKeyboard {
     const rootRect=this.root.getBoundingClientRect?.()
     const keyRect=button.getBoundingClientRect?.()
     if (this.callout.style && rootRect && keyRect && keyRect.width>0 && keyRect.height>0) {
-      const cx=keyRect.left-rootRect.left+keyRect.width/2
-      const top=keyRect.top-rootRect.top-keyRect.height-10
-      this.callout.style.left=Math.round(cx)+'px'
-      this.callout.style.top=Math.round(top)+'px'
-      this.callout.style.minWidth=Math.max(42,Math.round(keyRect.width+14))+'px'
+      const cx=Number(systemCore.keyboard_popup_center(rootRect.left,keyRect.left,keyRect.width))
+      const top=Number(systemCore.keyboard_popup_top(rootRect.top,keyRect.top,keyRect.height,Number(systemCore.keyboard_callout_lift())))
+      this.callout.style.left=systemCore.keyboard_popup_left(cx,0)+'px'
+      this.callout.style.top=systemCore.keyboard_popup_top_clamped(top,-1000)+'px'
+      this.callout.style.minWidth=Number(systemCore.keyboard_callout_min_width(
+        keyRect.width,Number(systemCore.keyboard_callout_min_px()),Number(systemCore.keyboard_callout_extra_px())))+'px'
     }
     if (typeof setTimeout==='function') {
-      this.calloutTimer=setTimeout(()=>this.hideCallout(),160) as unknown as number
+      this.calloutTimer=setTimeout(()=>this.hideCallout(),Number(systemCore.keyboard_popup_dismiss_ms())) as unknown as number
     }
   }
   private hideCallout() {
@@ -1089,69 +1080,30 @@ export function computeSafeAreaGeometry(
   frameWidth = display.width,
   frameHeight = display.height,
 ):SafeAreaOverlayGeometry {
-  const unit = device.os === 'ios' ? 'pt' : 'dp'
-  const logicalWidth = Math.max(1, Number(display.width) || 1)
-  const logicalHeight = Math.max(1, Number(display.height) || 1)
-  const fw = Math.max(1, Number(frameWidth) || logicalWidth)
-  const fh = Math.max(1, Number(frameHeight) || logicalHeight)
-  const sx = fw / logicalWidth
-  const sy = fh / logicalHeight
-  const top = Math.max(0, Number(display.top) || 0)
-  const bottom = Math.max(0, Number(display.bottom) || 0)
-  const left = Math.max(0, Number(display.left) || 0)
-  const right = Math.max(0, Number(display.right) || 0)
-  const midHeight = Math.max(0, (logicalHeight - top - bottom) * sy)
-  const bands:SafeAreaBandGeometry[] = []
-  if (top > 0) {
-    bands.push({ side:'top', inset:Math.round(top), label:`Top ${Math.round(top)}${unit}`, left:0, top:0, width:fw, height:top * sy })
-  }
-  if (bottom > 0) {
-    bands.push({ side:'bottom', inset:Math.round(bottom), label:`Bottom ${Math.round(bottom)}${unit}`, left:0, top:Math.max(0, fh - bottom * sy), width:fw, height:bottom * sy })
-  }
-  if (left > 0) {
-    bands.push({ side:'left', inset:Math.round(left), label:`Left ${Math.round(left)}${unit}`, left:0, top:top * sy, width:left * sx, height:midHeight })
-  }
-  if (right > 0) {
-    bands.push({ side:'right', inset:Math.round(right), label:`Right ${Math.round(right)}${unit}`, left:Math.max(0, fw - right * sx), top:top * sy, width:right * sx, height:midHeight })
-  }
-  const usableLogicalW = Math.max(0, Math.round(logicalWidth - left - right))
-  const usableLogicalH = Math.max(0, Math.round(logicalHeight - top - bottom))
-  const hinges = Math.max(0, Number(display.hinges ?? device.hinges ?? 0) || 0)
-  const open = !!display.open
-  const landscape = !!display.landscape || logicalWidth > logicalHeight
-  const foldCreases:{orientation:'vertical'|'horizontal',position:number}[] = []
-  if (hinges > 0 && open) {
-    const foldHorizontal = landscape && hinges === 1
-    for (let i = 1; i <= hinges; i++) {
-      const ratio = i / (hinges + 1)
-      foldCreases.push({
-        orientation: foldHorizontal ? 'horizontal' : 'vertical',
-        position: foldHorizontal ? fh * ratio : fw * ratio,
-      })
-    }
-  }
+  const unit=String(systemCore.safe_area_unit(device.os==='ios')) as 'pt'|'dp'
+  const lw=Number(systemCore.safe_dimension(Number(display.width)||1)), lh=Number(systemCore.safe_dimension(Number(display.height)||1))
+  const fw=Number(systemCore.safe_dimension(Number(frameWidth)||lw)), fh=Number(systemCore.safe_dimension(Number(frameHeight)||lh))
+  const sx=Number(systemCore.safe_scale(fw,lw)), sy=Number(systemCore.safe_scale(fh,lh))
+  const top=Number(systemCore.safe_inset(Number(display.top)||0)), bottom=Number(systemCore.safe_inset(Number(display.bottom)||0))
+  const left=Number(systemCore.safe_inset(Number(display.left)||0)), right=Number(systemCore.safe_inset(Number(display.right)||0))
+  const midHeight=Number(systemCore.safe_mid_height(lh,top,bottom,sy))
+  const round=(v:number)=>Number(systemCore.safe_round(v)), bands:SafeAreaBandGeometry[]=[]
+  if(top>0){const i=round(top); bands.push({side:'top',inset:i,label:`Top ${i}${unit}`,left:0,top:0,width:fw,height:Number(systemCore.safe_span(top,sy))})}
+  if(bottom>0){const i=round(bottom); bands.push({side:'bottom',inset:i,label:`Bottom ${i}${unit}`,left:0,top:Number(systemCore.safe_tail(fh,bottom,sy)),width:fw,height:Number(systemCore.safe_span(bottom,sy))})}
+  if(left>0){const i=round(left); bands.push({side:'left',inset:i,label:`Left ${i}${unit}`,left:0,top:Number(systemCore.safe_span(top,sy)),width:Number(systemCore.safe_span(left,sx)),height:midHeight})}
+  if(right>0){const i=round(right); bands.push({side:'right',inset:i,label:`Right ${i}${unit}`,left:Number(systemCore.safe_tail(fw,right,sx)),top:Number(systemCore.safe_span(top,sy)),width:Number(systemCore.safe_span(right,sx)),height:midHeight})}
+  const usableLogicalW=Number(systemCore.safe_usable_logical(lw,left,right)), usableLogicalH=Number(systemCore.safe_usable_logical(lh,top,bottom))
+  const hinges=Number(systemCore.safe_hinges(Number(display.hinges??device.hinges??0)||0)), open=!!display.open
+  const landscape=!!systemCore.safe_landscape(!!display.landscape,lw,lh), foldHorizontal=!!systemCore.safe_fold_horizontal(landscape,hinges)
+  const foldCreases:{orientation:'vertical'|'horizontal',position:number}[]=[]
+  if(hinges>0&&open) for(let i=1;i<=hinges;i++) foldCreases.push({orientation:foldHorizontal?'horizontal':'vertical',position:Number(systemCore.safe_fold_position(fw,fh,i,hinges,foldHorizontal))})
   return {
-    unit,
-    gridStep:8,
-    logicalWidth:Math.round(logicalWidth),
-    logicalHeight:Math.round(logicalHeight),
-    frameWidth:fw,
-    frameHeight:fh,
-    orientation:landscape ? 'landscape' : 'portrait',
-    foldable:hinges > 0,
-    open,
-    hinges,
-    bands,
-    usable:{
-      left:left * sx,
-      top:top * sy,
-      width:Math.max(0, fw - (left + right) * sx),
-      height:Math.max(0, fh - (top + bottom) * sy),
-      logicalWidth:usableLogicalW,
-      logicalHeight:usableLogicalH,
-    },
-    centerAxis:{ x:fw / 2, y:fh / 2 },
-    foldCreases,
+    unit,gridStep:Number(systemCore.safe_grid_step()),logicalWidth:round(lw),logicalHeight:round(lh),frameWidth:fw,frameHeight:fh,
+    orientation:landscape?'landscape':'portrait',foldable:hinges>0,open,hinges,bands,
+    usable:{left:Number(systemCore.safe_span(left,sx)),top:Number(systemCore.safe_span(top,sy)),
+      width:Number(systemCore.safe_usable_span(fw,left,right,sx)),height:Number(systemCore.safe_usable_span(fh,top,bottom,sy)),
+      logicalWidth:usableLogicalW,logicalHeight:usableLogicalH},
+    centerAxis:{x:Number(systemCore.safe_center(fw)),y:Number(systemCore.safe_center(fh))},foldCreases,
   }
 }
 
@@ -1306,6 +1258,54 @@ export function renderSafeAreaOverlay(
 
   frameEl.replaceChildren(...nodes)
   return geom
+}
+
+export function keyboardGridHitTest(mode:KeyboardMode,x:number,y:number,width:number,height:number,gap=5,padding=6) {
+  const p=systemCore.keyboard_hit_mode(mode,x,y,width,height,gap,padding,padding)
+  if(!systemCore.keyboard_hit_valid(p)) return null
+  const row=Number(systemCore.keyboard_hit_row(p)), column=Number(systemCore.keyboard_hit_col(p))
+  return {row,column,index:Number(systemCore.keyboard_hit_index(mode,p))}
+}
+export function keyboardKeyRect(mode:KeyboardMode,row:number,column:number,width:number,height:number,gap=5,padding=6) {
+  const rows=Number(systemCore.keyboard_layout_rows(mode))
+  const columns=row>=0&&row<rows?Number(systemCore.keyboard_row_columns(mode,row)):0
+  if(row<0||row>=rows||column<0||column>=columns) return null
+  const pad=padding+Number(systemCore.keyboard_row_inset(width,row,mode))
+  const kw=Number(systemCore.keyboard_grid_key_width(width,columns,gap,pad)), kh=Number(systemCore.keyboard_grid_key_height(height,rows,gap,padding))
+  return {row,column,columns,left:Number(systemCore.keyboard_grid_key_x(pad,column,kw,gap)),top:Number(systemCore.keyboard_grid_key_y(padding,row,kh,gap)),width:kw,height:kh}
+}
+export function shadePullDecision(page:SystemPage,startX:number,startY:number,dx:number,dy:number,
+  width:number,height:number,apple:boolean,atTop=true):string {
+  return String(systemCore.shade_pull_route(page,startX,startY,dx,dy,width,height,apple,atTop))
+}
+export function appSwitcherLayout(count:number,focus:number,width:number,height:number) {
+  const cw=Number(systemCore.deck_card_width(width)), ch=Number(systemCore.deck_card_height(width,height)), y=Number(systemCore.deck_card_y(width,height))
+  return Array.from({length:Math.max(0,Math.trunc(count))},(_,index)=>({index,y,width:cw,height:ch,
+    x:Number(systemCore.deck_card_x(index,focus,width)),scale:Number(systemCore.deck_card_scale(index,focus)),
+    opacity:Number(systemCore.deck_card_opacity(index,focus)),visible:!!systemCore.deck_card_visible(index,focus,width)}))
+}
+export function appSwitcherSnap(offset:number,velocity:number,width:number,count:number) { return {index:Number(systemCore.deck_snap_index(offset,velocity,width,count)),offset:Number(systemCore.deck_snap_offset(offset,velocity,width,count))} }
+export function homeIndicatorGeometry(width:number,height:number,safeBottom=0) {
+  return {left:Number(systemCore.home_indicator_left(width)),top:Number(systemCore.home_indicator_y(height,safeBottom)),
+    width:Number(systemCore.home_indicator_width(width)),height:Number(systemCore.home_indicator_height()),
+    hitTop:Number(systemCore.home_indicator_hit_y(height,safeBottom)),hitHeight:Number(systemCore.home_indicator_hit_height())}
+}
+export function hitTestHomeIndicator(x:number,y:number,width:number,height:number,safeBottom=0):boolean {
+  return !!systemCore.home_indicator_hit_test(x,y,width,height,safeBottom)
+}
+export function lockScreenGeometry(width:number,height:number,topInset:number,safeBottom:number) {
+  const clockY=Number(systemCore.lock_clock_center_y(height,topInset)), clockSize=Number(systemCore.lock_clock_font_size(width))
+  return {clockY,clockSize,dateY:Number(systemCore.lock_date_y(clockY,clockSize)),hintY:Number(systemCore.lock_hint_y(height,safeBottom)),
+    unlockThreshold:Number(systemCore.lock_unlock_threshold(height)),mediaCardWidth:Number(systemCore.lock_media_card_width(width)),
+    mediaCardY:Number(systemCore.lock_media_card_y(height,topInset))}
+}
+export function statusBarLayout(width:number,topInset:number,leftInset:number,rightInset:number,apple:boolean) {
+  const height=Number(systemCore.status_bar_height(topInset,apple)), batteryX=Number(systemCore.status_bar_battery_x(width,rightInset,apple)), wifiX=Number(systemCore.status_bar_wifi_x(batteryX,apple))
+  return {height,contentY:Number(systemCore.status_bar_content_y(height,apple)),timeX:Number(systemCore.status_bar_time_x(width,leftInset,apple)),
+    batteryX,batteryY:Number(systemCore.status_bar_battery_y(height,apple)),batteryWidth:Number(systemCore.status_bar_battery_width(apple)),
+    batteryHeight:Number(systemCore.status_bar_battery_height()),wifiX,cellularX:Number(systemCore.status_bar_cellular_x(wifiX,apple)),
+    islandWidth:Number(systemCore.status_bar_island_width(width,apple)),islandHeight:Number(systemCore.status_bar_island_height(apple)),
+    islandX:Number(systemCore.status_bar_island_x(width,apple)),islandY:Number(systemCore.status_bar_island_y(height,apple))}
 }
 
 export type BiometricDecision = 'match'|'fail'|'cancel'
@@ -1922,7 +1922,7 @@ export class NotificationBanner {
 
     this.mainEl.onclick = e => {
       e?.stopPropagation?.()
-      if (Math.abs(this.dragY) > 6) return
+      if (Math.abs(this.dragY) > Number(systemCore.banner_tap_tolerance())) return
       this.open()
     }
     this.root.onpointerdown = e => this.onPointerDown(e)
@@ -2033,7 +2033,7 @@ export class NotificationBanner {
 
   swipeDismiss(deltaY = -48): boolean {
     if (!this.visible) return false
-    if (deltaY <= -28) {
+    if (systemCore.banner_should_dismiss(deltaY)) {
       this.dismiss('swipe')
       return true
     }
@@ -2088,11 +2088,10 @@ export class NotificationBanner {
     if (typeof e.pointerId === 'number' && this.pointerId >= 0 && e.pointerId !== this.pointerId) return
     e.stopPropagation?.()
     const raw = (typeof e.clientY === 'number' ? e.clientY : this.startY) - this.startY
-    this.dragY = raw < 0 ? raw : Math.min(10, raw * 0.2)
+    this.dragY = Number(systemCore.banner_drag_translation(raw))
     if (this.root.style) {
       this.root.style.transform = `translate(-50%, ${Math.round(this.dragY)}px)`
-      const fade = raw < 0 ? Math.max(0.25, 1 + raw / 110) : 1
-      this.root.style.opacity = String(fade)
+      this.root.style.opacity = String(systemCore.banner_drag_opacity(raw))
     }
   }
 
@@ -2103,7 +2102,7 @@ export class NotificationBanner {
     const finalY = !cancelled && typeof e.clientY === 'number' ? e.clientY - this.startY : this.dragY
     this.root.releasePointerCapture?.(this.pointerId)
     this.dragging = false
-    if (!cancelled && finalY <= -28) {
+    if (!cancelled && systemCore.banner_should_dismiss(finalY)) {
       this.dismiss('swipe')
     } else {
       this.resetDrag()

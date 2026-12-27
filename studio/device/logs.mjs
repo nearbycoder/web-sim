@@ -2,62 +2,35 @@
 // log to the browser, or rely on a process ID that can disappear or be reused.
 import childProcess from 'node:child_process'
 import { join } from 'node:path'
+import makeStudioDeviceEmulator from '../../runtime/wasm/studio-device-emulator.mjs'
 import { packageId, sdk } from './android/adb.mjs'
 
+const core = makeStudioDeviceEmulator({})
 const adb = join(sdk, 'platform-tools', 'adb')
-const maxLines = 120, maxBytes = 64 * 1024
+const maxLines = core.log_max_lines()
 const unavailable = message => Object.assign(new Error(message), { code: 'APP_LOGS_UNAVAILABLE' })
+const malformed = () => unavailable('Android returned an unsupported log record.')
 const invalid = () => unavailable('Android could not verify an exclusive app UID. Reinstall the debug build.')
 const lost = () => Object.assign(new Error('Studio no longer owns this emulator. Start a new session.'), { code: 'EMULATOR_OWNERSHIP' })
-const clean = text => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ')
 
 function format(bytes, uid, truncated) {
   // logcat -B supplies a logger_entry header per record. A printed tag,
   // multiline exception or fake timestamp in a message cannot supply a UID.
-  const offsets = []
-  let count = 0
-  const malformed = () => unavailable('Android returned an unsupported log record.')
-  for (let at = 0; at < bytes.length;) {
-    if (at + 28 > bytes.length || bytes.readUInt16LE(at + 2) !== 28) throw malformed()
-    const length = bytes.readUInt16LE(at), end = at + 28 + length
-    if (length < 2 || length > 4068 || end > bytes.length) throw malformed()
-    const buffer = bytes.readUInt32LE(at + 20)
-    if (bytes.readUInt32LE(at + 24) !== uid || (buffer !== 0 && buffer !== 4)) throw invalid()
-    offsets[count++ % maxLines] = at
-    at = end
-  }
-
-  const lines = []
-  let size = 0
-  for (let i = count - 1; i >= Math.max(0, count - maxLines); i--) {
-    const at = offsets[i % maxLines], end = at + 28 + bytes.readUInt16LE(at)
-    const tagEnd = bytes.indexOf(0, at + 29)
-    if (tagEnd < 0 || tagEnd >= end) throw malformed()
-    const pid = bytes.readUInt32LE(at + 4), tid = bytes.readUInt32LE(at + 8)
-    const seconds = bytes.readUInt32LE(at + 12), nanos = bytes.readUInt32LE(at + 16)
-    if (nanos >= 1e9) throw malformed()
-    const time = new Date(seconds * 1000 + Math.floor(nanos / 1e6)).toISOString().slice(11)
-    const level = '??VDIWEF'[bytes[at + 28]] || '?'
-    const tag = clean(bytes.toString('utf8', at + 29, tagEnd))
-    const message = bytes.toString('utf8', tagEnd + 1, end).replace(/\0$/, '')
-    const parts = message.split(/\r\n?|\n/)
-    for (let j = parts.length - 1; j >= 0; j--) {
-      const line = time + ' ' + pid + ':' + tid + ' ' + level + '/' + tag + ': ' + clean(parts[j])
-      size += Buffer.byteLength(line) + 1
-      if (lines.length === maxLines || size > maxBytes) return { lines: lines.reverse(), truncated: true }
-      lines.push(line)
-    }
-  }
-  return { lines: lines.reverse(), truncated: truncated || count > maxLines }
+  if (!Buffer.isBuffer(bytes)) throw malformed()
+  const result = core.format_logs(bytes, uid, !!truncated)
+  const status = result[0]
+  if (status === 'U') throw invalid()
+  if (status !== 'O' || result.length < 2) throw malformed()
+  const text = result.slice(2)
+  return { lines: text ? text.split('\n') : [], truncated: result[1] === '1' }
 }
 
 export async function applicationLogs({ emulator, app, signal }) {
   signal?.throwIfAborted()
   const id = packageId(app)
   const serial = emulator?.id
-  if (typeof serial !== 'string' || !/^emulator-\d{4}$/.test(serial) || typeof emulator.check !== 'function') throw lost()
-  const port = Number(serial.slice(9))
-  if (port < 5554 || port >= 5586 || port % 2) throw lost()
+  if (typeof serial !== 'string' || typeof emulator.check !== 'function' || !core.logs_serial_port(serial))
+    throw lost()
   const timeout = AbortSignal.timeout(10000)
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout
   const cancelled = Promise.withResolvers()

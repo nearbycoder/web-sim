@@ -1,0 +1,1285 @@
+// Native Blood scroll frame-timing analyzer and baseline/candidate comparer.
+// Consumes the JSON/NDJSON records emitted by scripts/measure-scroll.mjs or
+// raw frame-time traces (JSON arrays/objects or CSV) with zero unsafe code.
+namespace scroll_bench;
+
+const DEFAULT_BUDGET_MS: f64 = 16.67;
+const LONG_FRAME_MS: f64 = 50.0;
+const DEFAULT_REGRESSION_PCT: f64 = 0.0;
+const HIST_BINS: u64 = 6u64;
+const HIST_BAR_WIDTH: u64 = 32u64;
+const MAX_SUMMARY_FRAMES: u64 = 262144u64;
+
+struct TraceCollector {
+    times: Vec<f64>,
+    summary_frames: u64,
+    summary_elapsed_ms: f64,
+    summary_avg_ms: f64,
+    has_summary: bool,
+}
+
+pub struct FrameStats {
+    pub count: u64,
+    pub duration_ms: f64,
+    pub fps: f64,
+    pub min_ms: f64,
+    pub mean_ms: f64,
+    pub median_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub budget_ms: f64,
+    pub jank_frames: u64,
+    pub long_frames: u64,
+    pub dropped_frames: u64,
+    pub longest_streak: u64,
+    pub hitch_count: u64,
+    pub hitch_rate: f64,
+    pub jank_rate_pct: f64,
+    pub smooth_pct: f64,
+    pub smoothness_score: f64,
+    pub bin0: u64,
+    pub bin1: u64,
+    pub bin2: u64,
+    pub bin3: u64,
+    pub bin4: u64,
+    pub bin5: u64,
+}
+
+@derive(Copy)
+struct MetricOpt {
+    value: f64,
+    present: bool,
+}
+
+struct MetricSet {
+    fps: MetricOpt,
+    min_ms: MetricOpt,
+    mean_ms: MetricOpt,
+    median_ms: MetricOpt,
+    p90_ms: MetricOpt,
+    p95_ms: MetricOpt,
+    p99_ms: MetricOpt,
+    max_ms: MetricOpt,
+    jank_frames: MetricOpt,
+    long_frames: MetricOpt,
+    dropped_frames: MetricOpt,
+    longest_streak: MetricOpt,
+    hitch_rate: MetricOpt,
+    smoothness: MetricOpt,
+}
+
+struct Comparison {
+    name: str,
+    baseline: f64,
+    candidate: f64,
+    delta: f64,
+    delta_pct: f64,
+    ratio: f64,
+    speedup: f64,
+    unit: str,
+    lower_is_better: bool,
+    count_metric: bool,
+    regressed: bool,
+    improved: bool,
+}
+
+priv fn empty_opt() -> MetricOpt {
+    MetricOpt { value: 0.0, present: false }
+}
+
+priv fn opt_of(value: f64) -> MetricOpt {
+    MetricOpt { value: value, present: true }
+}
+
+priv fn empty_metric_set() -> MetricSet {
+    MetricSet {
+        fps: empty_opt(),
+        min_ms: empty_opt(),
+        mean_ms: empty_opt(),
+        median_ms: empty_opt(),
+        p90_ms: empty_opt(),
+        p95_ms: empty_opt(),
+        p99_ms: empty_opt(),
+        max_ms: empty_opt(),
+        jank_frames: empty_opt(),
+        long_frames: empty_opt(),
+        dropped_frames: empty_opt(),
+        longest_streak: empty_opt(),
+        hitch_rate: empty_opt(),
+        smoothness: empty_opt(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text and number helpers
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn lower_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    for i in 0..text.len() {
+        let b = text.byte(i);
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8);
+        } else {
+            out.push_byte(b);
+        };
+    };
+    out.to_str() ?? ""
+}
+
+priv fn trim_cell(text: str) -> str {
+    let raw = text.trim();
+    if raw.len() >= 2u64 {
+        let first = raw.byte(0u64);
+        let last = raw.byte(raw.len() - 1u64);
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return raw[1u64..raw.len() - 1u64].trim().clone()
+        }
+    };
+    raw.clone()
+}
+
+priv fn parse_num(text: str) -> Option<f64> {
+    let parsed = try { std.num.parse_f64(text.trim())? } catch { std.Malformed { .. } => return Option.None };
+    if !std.f64.is_finite(parsed) || parsed < 0.0 { return Option.None }
+    Option.Some(parsed)
+}
+
+priv fn parse_num_text(text: str) -> Option<f64> {
+    parse_num(text)
+}
+
+priv fn fixed(value: f64, places: u64) -> str {
+    let clean = if std.f64.abs(value) < 0.0000001 { 0.0 } else { value };
+    std.text.fmt_f64_fixed(clean, places)
+}
+
+priv fn signed_fixed(value: f64, places: u64) -> str {
+    let clean = if std.f64.abs(value) < 0.0000001 { 0.0 } else { value };
+    let body = std.text.fmt_f64_fixed(std.f64.abs(clean), places);
+    if clean > 0.0 { "+${body}" } else if clean < 0.0 { "-${body}" } else { "+${body}" }
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone();
+    while out.len() < width {
+        out.push(" ");
+    };
+    out
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    let out = text.clone();
+    while out.len() < width {
+        let with = " ${out}";
+        out = with;
+    };
+    out
+}
+
+priv fn print_out(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false };
+}
+
+priv fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text);
+}
+
+// ---------------------------------------------------------------------------
+// JSON frame extraction
+
+priv fn is_nested_key(low: str) -> bool {
+    low == "samples" || low == "records" || low == "trace" || low == "entries" ||
+        low == "metrics" || low == "result" || low == "data" || low == "performance" ||
+        low == "measurements" || low == "stats" || low == "analysis" ||
+        low == "inputtovisibleupdate" || low == "inputtodraw" || low == "scroll"
+}
+
+priv fn is_frame_array_key(low: str) -> bool {
+    low == "frames" || low == "intervals" || low == "frametimes" || low == "frametimesms" ||
+        low == "framems" || low == "frame_ms" || low == "frame_times" || low == "frame_times_ms" ||
+        low == "intervalsms" || low == "durations" || low == "durationsms" || low == "times" ||
+        low == "timesms" || low == "values" || low == "dt" || low == "dtms" ||
+        low == "latencies" || low == "latencyms" || low == "framedurations" ||
+        low == "frame_durations" || low == "samplesms" || low == "history" || low == "totalframes"
+}
+
+priv fn is_elapsed_key(low: str) -> bool {
+    low == "elapsedms" || low == "elapsed" || low == "durationms" || low == "duration" ||
+        low == "totalms" || low == "time_ms" || low == "windowms"
+}
+
+priv fn value_number(value: view std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: n } => {
+            let text = n.text.clone();
+            parse_num(text)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn push_frame(mut col: TraceCollector, value: f64) {
+    if value > 0.0 && std.f64.is_finite(value) {
+        col.times.push(value);
+    }
+}
+
+priv fn collect_frame_numbers(value: view std.json.Value, mut col: TraceCollector) {
+    match value {
+        .Number { .. } => {
+            if value_number(value) is .Some(n) { push_frame(mut col, n) }
+        },
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                let item = std.buf.get(items, i);
+                match item {
+                    .Number { .. } => {
+                        if value_number(item) is .Some(n) { push_frame(mut col, n) }
+                    },
+                    .List { .. } => collect_frame_numbers(item, mut col),
+                    .Object { .. } => collect_trace_object(item, mut col),
+                    _ => (),
+                }
+            }
+        },
+        .Object { .. } => collect_trace_object(value, mut col),
+        _ => (),
+    }
+}
+
+priv fn collect_trace_object(value: view std.json.Value, mut col: TraceCollector) {
+    let keys = match value {
+        .Object { keys, values } => keys,
+        _ => return,
+    };
+    let values = match value {
+        .Object { keys, values } => values,
+        _ => return,
+    };
+    let n = std.buf.len(keys);
+    let i = 0u64;
+    while i < n {
+        let key = std.buf.get(keys, i);
+        let low = lower_text(key);
+        let field = std.buf.get(values, i);
+        if is_frame_array_key(low) {
+            if (low == "frames" || low == "totalframes") && field.is_number() {
+                if value_number(field) is .Some(count) {
+                    if count >= 0.0 {
+                        col.summary_frames = col.summary_frames + count.to_u64();
+                        col.has_summary = true;
+                    }
+                }
+            } else if low == "values" || low == "frames" || low == "intervals" ||
+                low == "frametimes" || low == "frametimesms" || low == "framems" ||
+                low == "frame_ms" || low == "frame_times" || low == "frame_times_ms" ||
+                low == "intervalsms" || low == "durations" || low == "durationsms" ||
+                low == "times" || low == "timesms" || low == "dt" || low == "dtms" ||
+                low == "latencies" || low == "latencyms" || low == "framedurations" ||
+                low == "frame_durations" || low == "samplesms" || low == "history" || low == "totalframes" {
+                collect_frame_numbers(field, mut col);
+            }
+        } else if is_nested_key(low) {
+            collect_frame_numbers(field, mut col);
+        } else if is_elapsed_key(low) {
+            if value_number(field) is .Some(ms) {
+                col.summary_elapsed_ms = col.summary_elapsed_ms + ms;
+                col.has_summary = true;
+            }
+        } else if low == "avgframems" || low == "meanframems" || low == "meanms" || low == "avgms" {
+            if value_number(field) is .Some(ms) {
+                col.summary_avg_ms = ms;
+                col.has_summary = true;
+            }
+        };
+        i = i + 1u64;
+    };
+}
+
+priv fn collect_json_text(text: str, mut col: TraceCollector) -> bool {
+    let whole: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => Option.None };
+    if whole is .Some(root) {
+        collect_frame_numbers(root, mut col);
+        return true
+    };
+    let parsed_any = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.byte(0u64) == 35u8 { continue }
+        let item: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => Option.None };
+        if item is .Some(root) {
+            collect_frame_numbers(root, mut col);
+            parsed_any = true;
+        }
+    };
+    parsed_any
+}
+
+priv fn ensure_summary_times(mut col: TraceCollector) {
+    if col.times.len() > 0u64 || !col.has_summary { return }
+    if col.summary_frames == 0u64 { return }
+    let each = if col.summary_elapsed_ms > 0.0 {
+        col.summary_elapsed_ms / col.summary_frames.to_f64()
+    } else {
+        col.summary_avg_ms
+    };
+    if each <= 0.0 { return }
+    let count = if col.summary_frames > MAX_SUMMARY_FRAMES { MAX_SUMMARY_FRAMES } else { col.summary_frames };
+    for _ in 0..count {
+        col.times.push(each);
+    };
+}
+
+priv fn looks_like_json(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if is_space_byte(c) { continue }
+        return c == 123u8 || c == 91u8
+    };
+    false
+}
+
+// ---------------------------------------------------------------------------
+// CSV frame extraction
+
+priv fn normalize_header(cell: str) -> str {
+    let low = lower_text(trim_cell(cell));
+    let out = std.bytes.Bytes.with_capacity(low.len());
+    for i in 0..low.len() {
+        let c = low.byte(i);
+        if c == 95u8 || c == 45u8 || c == 32u8 || c == 9u8 { continue }
+        out.push_byte(c);
+    };
+    out.to_str() ?? ""
+}
+
+priv fn csv_cells(line: str) -> Vec<str> {
+    let cells = Vec.new<str>();
+    for part in line.split(",") {
+        cells.push(trim_cell(part));
+    };
+    cells
+}
+
+priv fn csv_column_for(header: str) -> (u64, bool) {
+    let cells = csv_cells(header);
+    for i in 0..cells.len() {
+        let low = normalize_header(cells[i]);
+        if low == "framems" || low == "ms" || low == "frametimems" || low == "frametime" ||
+            low == "durationms" || low == "duration" || low == "timems" || low == "time" ||
+            low == "frame" || low == "intervalms" || low == "interval" || low == "dtms" ||
+            low == "dt" || low == "latencyms" || low == "latency" || low == "value" ||
+            low == "values" || low == "seconds" {
+            return (i, false)
+        }
+    };
+    for i in 0..cells.len() {
+        let low = normalize_header(cells[i]);
+        if low == "history" || low == "frames" || low == "intervals" || low == "frametimes" ||
+            low == "frametimesms" || low == "frame_times" || low == "frame_times_ms" {
+            return (i, true)
+        }
+    };
+    for i in 0..cells.len() {
+        let low = normalize_header(cells[i]);
+        if low.contains("history") { return (i, true) }
+    };
+    for i in 0..cells.len() {
+        let low = normalize_header(cells[i]);
+        if low.contains("frame") && (low.contains("ms") || low.contains("time")) {
+            return (i, false)
+        }
+    };
+    for i in 0..cells.len() {
+        let low = normalize_header(cells[i]);
+        if low.contains("ms") || low.contains("duration") || low.contains("latency") {
+            return (i, false)
+        }
+    };
+    (0u64, false)
+}
+
+priv fn push_csv_cell(mut col: TraceCollector, cell: str, list_cell: bool) -> bool {
+    if cell.is_empty() { return false }
+    if list_cell {
+        let pieces = cell.split("|");
+        let pushed = false;
+        for piece in pieces {
+            if parse_num(piece) is .Some(value) {
+                push_frame(mut col, value);
+                pushed = true;
+            }
+        };
+        if pushed { return true }
+    };
+    if parse_num(cell) is .Some(value) {
+        push_frame(mut col, value);
+        return true
+    };
+    false
+}
+
+priv fn parse_csv_text(text: str, mut col: TraceCollector) -> bool {
+    let checked_header = false;
+    let column = 0u64;
+    let list_column = false;
+    let seen_any = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.byte(0u64) == 35u8 { continue }
+        if !checked_header {
+            checked_header = true;
+            let cells = csv_cells(line);
+            let first = if cells.len() > 0u64 { cells[0].clone() } else { "" };
+            if parse_num(first) is .None {
+                let layout = csv_column_for(line);
+                column = layout.0;
+                list_column = layout.1;
+                continue
+            }
+        };
+        let cells = csv_cells(line);
+        if column < cells.len() {
+            let cell = cells[column].clone();
+            if push_csv_cell(mut col, cell, list_column) {
+                seen_any = true;
+            }
+        }
+    };
+    seen_any
+}
+
+pub fn parse_trace_text(text: str) -> Result<Vec<f64>, str> {
+    let col = TraceCollector {
+        times: Vec.new<f64>(),
+        summary_frames: 0u64,
+        summary_elapsed_ms: 0.0,
+        summary_avg_ms: 0.0,
+        has_summary: false,
+    };
+    let ok = if looks_like_json(text) {
+        collect_json_text(text, mut col)
+    } else {
+        parse_csv_text(text, mut col)
+    };
+    if !ok && col.times.len() == 0u64 {
+        return Result.Err("unable to parse trace input");
+    };
+    ensure_summary_times(mut col);
+    if col.times.len() == 0u64 {
+        return Result.Err("trace contains no frame timings");
+    };
+    Result.Ok(col.times)
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+
+priv fn percentile_of(sorted: [f64], percent: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 { return sorted[0] }
+    let position = percent / 100.0 * (n - 1u64).to_f64();
+    let lower = std.f64.floor(position).to_u64();
+    let upper = if lower + 1u64 < n { lower + 1u64 } else { lower };
+    let fraction = position - lower.to_f64();
+    sorted[lower] + (sorted[upper] - sorted[lower]) * fraction
+}
+
+priv fn order_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less }
+    else if a > b { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn empty_stats(budget: f64) -> FrameStats {
+    FrameStats {
+        count: 0u64,
+        duration_ms: 0.0,
+        fps: 0.0,
+        min_ms: 0.0,
+        mean_ms: 0.0,
+        median_ms: 0.0,
+        p90_ms: 0.0,
+        p95_ms: 0.0,
+        p99_ms: 0.0,
+        max_ms: 0.0,
+        budget_ms: budget,
+        jank_frames: 0u64,
+        long_frames: 0u64,
+        dropped_frames: 0u64,
+        longest_streak: 0u64,
+        hitch_count: 0u64,
+        hitch_rate: 0.0,
+        jank_rate_pct: 0.0,
+        smooth_pct: 0.0,
+        smoothness_score: 0.0,
+        bin0: 0u64,
+        bin1: 0u64,
+        bin2: 0u64,
+        bin3: 0u64,
+        bin4: 0u64,
+        bin5: 0u64,
+    }
+}
+
+pub fn summarize_trace(times: [f64], budget_ms: f64) -> FrameStats {
+    let stats = empty_stats(budget_ms);
+    let n = times.len();
+    if n == 0u64 || budget_ms <= 0.0 { return stats }
+    let sorted = times.to_vec();
+    sorted.sort_by { a, b => order_f64(a, b) };
+    let total = 0.0;
+    for i in 0..n {
+        total = total + times[i];
+    };
+    let mean = total / n.to_f64();
+    stats.count = n;
+    stats.duration_ms = total;
+    stats.fps = if total > 0.0 { 1000.0 * n.to_f64() / total } else { 0.0 };
+    stats.min_ms = sorted[0];
+    stats.mean_ms = mean;
+    stats.median_ms = percentile_of(sorted, 50.0);
+    stats.p90_ms = percentile_of(sorted, 90.0);
+    stats.p95_ms = percentile_of(sorted, 95.0);
+    stats.p99_ms = percentile_of(sorted, 99.0);
+    stats.max_ms = sorted[n - 1u64];
+    let streak = 0u64;
+    let in_hitch = false;
+    let dropped = 0u64;
+    for i in 0..n {
+        let t = times[i];
+        if t > budget_ms {
+            stats.jank_frames = stats.jank_frames + 1u64;
+            streak = streak + 1u64;
+            if streak > stats.longest_streak { stats.longest_streak = streak };
+            if !in_hitch {
+                stats.hitch_count = stats.hitch_count + 1u64;
+                in_hitch = true;
+            };
+        } else {
+            streak = 0u64;
+            in_hitch = false;
+        };
+        if t > LONG_FRAME_MS { stats.long_frames = stats.long_frames + 1u64 }
+        let cycles = std.f64.floor(t / budget_ms + 0.5).to_u64();
+        if cycles > 1u64 { dropped = dropped + (cycles - 1u64) };
+        if t <= budget_ms { stats.bin0 = stats.bin0 + 1u64 }
+        else if t <= 2.0 * budget_ms { stats.bin1 = stats.bin1 + 1u64 }
+        else if t <= 3.0 * budget_ms { stats.bin2 = stats.bin2 + 1u64 }
+        else if t <= 4.0 * budget_ms { stats.bin3 = stats.bin3 + 1u64 }
+        else if t <= 6.0 * budget_ms { stats.bin4 = stats.bin4 + 1u64 }
+        else { stats.bin5 = stats.bin5 + 1u64 };
+    };
+    stats.dropped_frames = dropped;
+    stats.hitch_rate = if total > 0.0 { stats.hitch_count.to_f64() * 1000.0 / total } else { 0.0 };
+    let nf = n.to_f64();
+    stats.jank_rate_pct = stats.jank_frames.to_f64() * 100.0 / nf;
+    stats.smooth_pct = (n - stats.jank_frames).to_f64() * 100.0 / nf;
+    let dropped_pct = stats.dropped_frames.to_f64() * 100.0 / nf;
+    let long_pct = stats.long_frames.to_f64() * 100.0 / nf;
+    let score = 100.0 - stats.jank_rate_pct * 0.6 - dropped_pct * 0.3 - long_pct * 0.1;
+    if score < 0.0 { score = 0.0 };
+    if score > 100.0 { score = 100.0 };
+    stats.smoothness_score = score;
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// Histogram
+
+priv fn bin_count(stats: FrameStats, bin: u64) -> u64 {
+    if bin == 0u64 { stats.bin0 }
+    else if bin == 1u64 { stats.bin1 }
+    else if bin == 2u64 { stats.bin2 }
+    else if bin == 3u64 { stats.bin3 }
+    else if bin == 4u64 { stats.bin4 }
+    else { stats.bin5 }
+}
+
+priv fn bin_label(budget: f64, bin: u64) -> str {
+    if bin == 0u64 { "<= ${fixed(budget, 2u64)}ms".clone() }
+    else if bin == 1u64 { "<= ${fixed(budget * 2.0, 2u64)}ms".clone() }
+    else if bin == 2u64 { "<= ${fixed(budget * 3.0, 2u64)}ms".clone() }
+    else if bin == 3u64 { "<= ${fixed(budget * 4.0, 2u64)}ms".clone() }
+    else if bin == 4u64 { "<= ${fixed(budget * 6.0, 2u64)}ms".clone() }
+    else { "> ${fixed(budget * 6.0, 2u64)}ms".clone() }
+}
+
+priv fn bar_for(count: u64, max_count: u64) -> str {
+    if count == 0u64 || max_count == 0u64 { return "" }
+    let width = (count * HIST_BAR_WIDTH + max_count / 2u64) / max_count;
+    let bars = if width < 1u64 { 1u64 } else { width };
+    let out = "";
+    for _ in 0..bars { out.push("#") };
+    out
+}
+
+priv fn histogram_text(stats: FrameStats) -> str {
+    let max_count = 0u64;
+    for b in 0..HIST_BINS {
+        let c = bin_count(stats, b);
+        if c > max_count { max_count = c };
+    };
+    let out = "";
+    for b in 0..HIST_BINS {
+        let c = bin_count(stats, b);
+        let pct = if stats.count > 0u64 { c.to_f64() * 100.0 / stats.count.to_f64() } else { 0.0 };
+        let bar = pad_right(bar_for(c, max_count), HIST_BAR_WIDTH);
+        let label = pad_right(bin_label(stats.budget_ms, b), 15u64);
+        out.push("  ${label} | ${bar} ${pad_left("${c}", 6u64)} (${fixed(pct, 1u64)}%)\n");
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Analyze output
+
+priv fn analyze_json(stats: FrameStats) -> str {
+    let histogram = "";
+    for b in 0..HIST_BINS {
+        if b > 0u64 { histogram.push(",") };
+        let c = bin_count(stats, b);
+        let pct = if stats.count > 0u64 { c.to_f64() * 100.0 / stats.count.to_f64() } else { 0.0 };
+        let label = bin_label(stats.budget_ms, b);
+        histogram.push("{\"label\":\"${label}\",\"count\":${c},\"percent\":${fixed(pct, 2u64)}}");
+    };
+    let hist_text = histogram_text(stats);
+    let escaped = escape_json(hist_text);
+    let out = "";
+    out.push("{\n");
+    out.push("  \"command\": \"analyze\",\n");
+    out.push("  \"frames\": ${stats.count},\n");
+    out.push("  \"frameCount\": ${stats.count},\n");
+    out.push("  \"durationMs\": ${fixed(stats.duration_ms, 3u64)},\n");
+    out.push("  \"budgetMs\": ${fixed(stats.budget_ms, 3u64)},\n");
+    out.push("  \"fps\": ${fixed(stats.fps, 3u64)},\n");
+    out.push("  \"minMs\": ${fixed(stats.min_ms, 3u64)},\n");
+    out.push("  \"meanMs\": ${fixed(stats.mean_ms, 3u64)},\n");
+    out.push("  \"medianMs\": ${fixed(stats.median_ms, 3u64)},\n");
+    out.push("  \"p90Ms\": ${fixed(stats.p90_ms, 3u64)},\n");
+    out.push("  \"p95Ms\": ${fixed(stats.p95_ms, 3u64)},\n");
+    out.push("  \"p99Ms\": ${fixed(stats.p99_ms, 3u64)},\n");
+    out.push("  \"maxMs\": ${fixed(stats.max_ms, 3u64)},\n");
+    out.push("  \"min\": ${fixed(stats.min_ms, 3u64)},\n");
+    out.push("  \"mean\": ${fixed(stats.mean_ms, 3u64)},\n");
+    out.push("  \"median\": ${fixed(stats.median_ms, 3u64)},\n");
+    out.push("  \"p90\": ${fixed(stats.p90_ms, 3u64)},\n");
+    out.push("  \"p95\": ${fixed(stats.p95_ms, 3u64)},\n");
+    out.push("  \"p99\": ${fixed(stats.p99_ms, 3u64)},\n");
+    out.push("  \"max\": ${fixed(stats.max_ms, 3u64)},\n");
+    out.push("  \"minFrameMs\": ${fixed(stats.min_ms, 3u64)},\n");
+    out.push("  \"avgFrameMs\": ${fixed(stats.mean_ms, 3u64)},\n");
+    out.push("  \"meanFrameMs\": ${fixed(stats.mean_ms, 3u64)},\n");
+    out.push("  \"medianFrameMs\": ${fixed(stats.median_ms, 3u64)},\n");
+    out.push("  \"p90FrameMs\": ${fixed(stats.p90_ms, 3u64)},\n");
+    out.push("  \"p95FrameMs\": ${fixed(stats.p95_ms, 3u64)},\n");
+    out.push("  \"p99FrameMs\": ${fixed(stats.p99_ms, 3u64)},\n");
+    out.push("  \"maxFrameMs\": ${fixed(stats.max_ms, 3u64)},\n");
+    out.push("  \"jankFrames\": ${stats.jank_frames},\n");
+    out.push("  \"jankFrameCount\": ${stats.jank_frames},\n");
+    out.push("  \"longFrames\": ${stats.long_frames},\n");
+    out.push("  \"longFrameCount\": ${stats.long_frames},\n");
+    out.push("  \"droppedFrames\": ${stats.dropped_frames},\n");
+    out.push("  \"longestJankStreak\": ${stats.longest_streak},\n");
+    out.push("  \"hitchCount\": ${stats.hitch_count},\n");
+    out.push("  \"hitchRate\": ${fixed(stats.hitch_rate, 3u64)},\n");
+    out.push("  \"jankRatePct\": ${fixed(stats.jank_rate_pct, 3u64)},\n");
+    out.push("  \"smoothFramePct\": ${fixed(stats.smooth_pct, 3u64)},\n");
+    out.push("  \"smoothnessScore\": ${fixed(stats.smoothness_score, 2u64)},\n");
+    out.push("  \"histogram\": [${histogram}],\n");
+    out.push("  \"histogramText\": \"${escaped}\",\n");
+    out.push("  \"asciiHistogram\": \"${escaped}\"\n");
+    out.push("}\n");
+    out
+}
+
+priv fn escape_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64);
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(c) };
+    };
+    out.to_str() ?? ""
+}
+
+priv fn analyze_text(stats: FrameStats) -> str {
+    let out = "";
+    out.push("Scroll trace analysis\n");
+    out.push("  Frames: ${stats.count}   Duration: ${fixed(stats.duration_ms, 2u64)} ms   FPS: ${fixed(stats.fps, 2u64)}\n");
+    out.push("  Frame ms: min ${fixed(stats.min_ms, 2u64)}  mean ${fixed(stats.mean_ms, 2u64)}  median ${fixed(stats.median_ms, 2u64)}  p90 ${fixed(stats.p90_ms, 2u64)}  p95 ${fixed(stats.p95_ms, 2u64)}  p99 ${fixed(stats.p99_ms, 2u64)}  max ${fixed(stats.max_ms, 2u64)}\n");
+    out.push("  Budget: ${fixed(stats.budget_ms, 2u64)} ms\n");
+    out.push("  Jank frames: ${stats.jank_frames} (>${fixed(stats.budget_ms, 2u64)} ms)   Long frames: ${stats.long_frames} (>${fixed(LONG_FRAME_MS, 2u64)} ms)   Dropped frames: ${stats.dropped_frames}\n");
+    out.push("  Longest jank streak: ${stats.longest_streak}   Hitches: ${stats.hitch_count} (${fixed(stats.hitch_rate, 2u64)}/s)\n");
+    out.push("  Smooth frame share: ${fixed(stats.smooth_pct, 1u64)}%   Smoothness score: ${fixed(stats.smoothness_score, 1u64)}/100\n");
+    out.push("  Histogram:\n");
+    out.push(histogram_text(stats));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Metrics extraction and compare
+
+priv fn field_number(value: view std.json.Value, key: str) -> Option<f64> {
+    if value.get_view(key) is .Some(field) {
+        return value_number(field)
+    };
+    Option.None
+}
+
+priv fn first_number(value: view std.json.Value, keys: [str]) -> Option<f64> {
+    for i in 0..keys.len() {
+        if field_number(value, keys[i]) is .Some(n) { return Option.Some(n) }
+    };
+    Option.None
+}
+
+priv fn first_number_in_metrics(value: view std.json.Value, keys: [str]) -> Option<f64> {
+    if first_number(value, keys) is .Some(n) { return Option.Some(n) }
+    if value.get_view("metrics") is .Some(inner) {
+        return first_number(inner, keys)
+    };
+    if value.get_view("summary") is .Some(inner) {
+        return first_number(inner, keys)
+    };
+    Option.None
+}
+
+priv fn set_if(mut opt: MetricOpt, found: Option<f64>) {
+    if found is .Some(n) {
+        opt.value = n;
+        opt.present = true;
+    }
+}
+
+priv fn metrics_from_value(value: view std.json.Value) -> MetricSet {
+    let set = empty_metric_set();
+    set_if(mut set.fps, first_number_in_metrics(value, ["fps", "deliveredFps", "estimatedVisibleFps"]));
+    set_if(mut set.min_ms, first_number_in_metrics(value, ["minMs", "minFrameMs", "min"]));
+    set_if(mut set.mean_ms, first_number_in_metrics(value, ["meanMs", "avgFrameMs", "meanFrameMs", "avgMs"]));
+    set_if(mut set.median_ms, first_number_in_metrics(value, ["medianMs", "medianFrameMs", "p50Ms", "p50FrameMs"]));
+    set_if(mut set.p90_ms, first_number_in_metrics(value, ["p90Ms", "p90FrameMs"]));
+    set_if(mut set.p95_ms, first_number_in_metrics(value, ["p95Ms", "p95FrameMs"]));
+    set_if(mut set.p99_ms, first_number_in_metrics(value, ["p99Ms", "p99FrameMs"]));
+    set_if(mut set.max_ms, first_number_in_metrics(value, ["maxMs", "maxFrameMs", "max"]));
+    set_if(mut set.jank_frames, first_number_in_metrics(value, ["jankFrames", "jankFrameCount"]));
+    set_if(mut set.long_frames, first_number_in_metrics(value, ["longFrames", "longFrameCount"]));
+    set_if(mut set.dropped_frames, first_number_in_metrics(value, ["droppedFrames"]));
+    set_if(mut set.longest_streak, first_number_in_metrics(value, ["longestJankStreak"]));
+    set_if(mut set.hitch_rate, first_number_in_metrics(value, ["hitchRate"]));
+    set_if(mut set.smoothness, first_number_in_metrics(value, ["smoothnessScore"]));
+    set
+}
+
+priv fn metrics_present(set: MetricSet) -> u64 {
+    let n = 0u64;
+    if set.fps.present { n = n + 1u64 };
+    if set.min_ms.present { n = n + 1u64 };
+    if set.mean_ms.present { n = n + 1u64 };
+    if set.median_ms.present { n = n + 1u64 };
+    if set.p90_ms.present { n = n + 1u64 };
+    if set.p95_ms.present { n = n + 1u64 };
+    if set.p99_ms.present { n = n + 1u64 };
+    if set.max_ms.present { n = n + 1u64 };
+    if set.jank_frames.present { n = n + 1u64 };
+    if set.long_frames.present { n = n + 1u64 };
+    if set.dropped_frames.present { n = n + 1u64 };
+    if set.longest_streak.present { n = n + 1u64 };
+    if set.hitch_rate.present { n = n + 1u64 };
+    if set.smoothness.present { n = n + 1u64 };
+    n
+}
+
+priv fn fill_from_stats(mut set: MetricSet, stats: FrameStats) {
+    set.fps = opt_of(stats.fps);
+    set.min_ms = opt_of(stats.min_ms);
+    set.mean_ms = opt_of(stats.mean_ms);
+    set.median_ms = opt_of(stats.median_ms);
+    set.p90_ms = opt_of(stats.p90_ms);
+    set.p95_ms = opt_of(stats.p95_ms);
+    set.p99_ms = opt_of(stats.p99_ms);
+    set.max_ms = opt_of(stats.max_ms);
+    set.jank_frames = opt_of(stats.jank_frames.to_f64());
+    set.long_frames = opt_of(stats.long_frames.to_f64());
+    set.dropped_frames = opt_of(stats.dropped_frames.to_f64());
+    set.longest_streak = opt_of(stats.longest_streak.to_f64());
+    set.hitch_rate = opt_of(stats.hitch_rate);
+    set.smoothness = opt_of(stats.smoothness_score);
+}
+
+pub fn metrics_from_json_text(text: str) -> Result<MetricSet, str> {
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => Option.None };
+    if parsed is .Some(value) {
+        let set = metrics_from_value(value);
+        if metrics_present(set) > 0u64 {
+            return Result.Ok(set)
+        }
+    };
+    let times = match parse_trace_text(text) {
+        .Ok(times) => times,
+        .Err(message) => return Result.Err(message),
+    };
+    let stats = summarize_trace(times, DEFAULT_BUDGET_MS);
+    let fallback = empty_metric_set();
+    fill_from_stats(mut fallback, stats);
+    Result.Ok(fallback)
+}
+
+priv fn make_comparison(name: str, unit: str, lower_is_better: bool, count_metric: bool,
+    base: f64, cand: f64, threshold_pct: f64) -> Comparison {
+    let delta = cand - base;
+    let delta_pct = if base != 0.0 {
+        delta / base * 100.0
+    } else if cand > 0.0 {
+        100.0
+    } else if cand < 0.0 {
+        -100.0
+    } else {
+        0.0
+    };
+    let ratio = if base != 0.0 {
+        cand / base
+    } else if cand == 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let speedup = if lower_is_better {
+        if cand != 0.0 {
+            base / cand
+        } else if base == 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        if base != 0.0 {
+            cand / base
+        } else if cand == 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let regressed = false;
+    let improved = false;
+    if lower_is_better {
+        if base == 0.0 {
+            if cand > 0.0 { regressed = true }
+        } else if count_metric {
+            if cand > base { regressed = true }
+            if cand < base { improved = true }
+        } else if cand > base && delta_pct > threshold_pct {
+            regressed = true
+        } else if cand < base && (0.0 - delta_pct) > threshold_pct {
+            improved = true
+        };
+    } else {
+        if base == 0.0 {
+            if cand > 0.0 { improved = true }
+        } else if cand < base && (0.0 - delta_pct) > threshold_pct {
+            regressed = true
+        } else if cand > base && delta_pct > threshold_pct {
+            improved = true
+        };
+    };
+    Comparison {
+        name: name.clone(),
+        baseline: base,
+        candidate: cand,
+        delta: delta,
+        delta_pct: delta_pct,
+        ratio: ratio,
+        speedup: speedup,
+        unit: unit.clone(),
+        lower_is_better: lower_is_better,
+        count_metric: count_metric,
+        regressed: regressed,
+        improved: improved,
+    }
+}
+
+priv fn push_comparison(mut list: Vec<Comparison>, name: str, unit: str, lower: bool, count_metric: bool,
+    base: MetricOpt, cand: MetricOpt, threshold_pct: f64) {
+    if base.present && cand.present {
+        list.push(make_comparison(name, unit, lower, count_metric, base.value, cand.value, threshold_pct));
+    };
+}
+
+pub fn compare_metrics(baseline: MetricSet, candidate: MetricSet, threshold_pct: f64) -> Vec<Comparison> {
+    let list = Vec.new<Comparison>();
+    push_comparison(mut list, "fps", "fps", false, false, baseline.fps, candidate.fps, threshold_pct);
+    push_comparison(mut list, "meanMs", "ms", true, false, baseline.mean_ms, candidate.mean_ms, threshold_pct);
+    push_comparison(mut list, "medianMs", "ms", true, false, baseline.median_ms, candidate.median_ms, threshold_pct);
+    push_comparison(mut list, "p90Ms", "ms", true, false, baseline.p90_ms, candidate.p90_ms, threshold_pct);
+    push_comparison(mut list, "p95Ms", "ms", true, false, baseline.p95_ms, candidate.p95_ms, threshold_pct);
+    push_comparison(mut list, "p99Ms", "ms", true, false, baseline.p99_ms, candidate.p99_ms, threshold_pct);
+    push_comparison(mut list, "maxMs", "ms", true, false, baseline.max_ms, candidate.max_ms, threshold_pct);
+    push_comparison(mut list, "minMs", "ms", true, false, baseline.min_ms, candidate.min_ms, threshold_pct);
+    push_comparison(mut list, "jankFrames", "count", true, true, baseline.jank_frames, candidate.jank_frames, threshold_pct);
+    push_comparison(mut list, "longFrames", "count", true, true, baseline.long_frames, candidate.long_frames, threshold_pct);
+    push_comparison(mut list, "droppedFrames", "count", true, true, baseline.dropped_frames, candidate.dropped_frames, threshold_pct);
+    push_comparison(mut list, "longestJankStreak", "count", true, true, baseline.longest_streak, candidate.longest_streak, threshold_pct);
+    push_comparison(mut list, "hitchRate", "per_s", true, false, baseline.hitch_rate, candidate.hitch_rate, threshold_pct);
+    push_comparison(mut list, "smoothnessScore", "score", false, false, baseline.smoothness, candidate.smoothness, threshold_pct);
+    list
+}
+
+priv fn comparison_pct_field(c: Comparison, places: u64) -> str {
+    if c.baseline == 0.0 && c.candidate == 0.0 {
+        return fixed(0.0, places)
+    };
+    if c.name == "hitchRate" {
+        return fixed(c.delta_pct, places)
+    };
+    fixed(c.delta_pct, places)
+}
+
+priv fn comparison_status(c: Comparison) -> str {
+    if c.regressed { "regression" }
+    else if c.improved { "improvement" }
+    else { "unchanged" }
+}
+
+priv fn comparison_json_object(c: Comparison) -> str {
+    let unit_extra = "";
+    if c.unit == "ms" {
+        unit_extra = ",\"deltaMs\":${fixed(c.delta, 3u64)}";
+    } else if c.unit == "fps" {
+        unit_extra = ",\"deltaFps\":${fixed(c.delta, 3u64)}";
+    } else if c.unit == "count" {
+        unit_extra = ",\"deltaFrames\":${fixed(c.delta, 0u64)}";
+    };
+    let obj = "{\"metric\":\"${c.name}\",\"baseline\":${fixed(c.baseline, 3u64)},\"candidate\":${fixed(c.candidate, 3u64)},\"delta\":${fixed(c.delta, 3u64)}${unit_extra},\"deltaPct\":${comparison_pct_field(c, 2u64)},\"ratio\":${fixed(c.ratio, 3u64)},\"speedup\":${fixed(c.speedup, 3u64)},\"regressed\":${if c.regressed { "true" } else { "false" }},\"improved\":${if c.improved { "true" } else { "false" }},\"status\":\"${comparison_status(c)}\"}";
+    obj
+}
+
+priv fn compare_json(comparisons: Vec<Comparison>, threshold_pct: f64) -> str {
+    let regression_count = 0u64;
+    let improvement_count = 0u64;
+    for i in 0..comparisons.len() {
+        let c = comparisons[i];
+        if c.regressed { regression_count = regression_count + 1u64 };
+        if c.improved { improvement_count = improvement_count + 1u64 };
+    };
+    let regressions = "";
+    let first_reg = true;
+    for i in 0..comparisons.len() {
+        let c = comparisons[i];
+        if c.regressed {
+            if !first_reg { regressions.push(",") };
+            regressions.push(comparison_json_object(c));
+            first_reg = false;
+        }
+    };
+    let metrics = "";
+    let deltas = "";
+    let speedups = "";
+    for i in 0..comparisons.len() {
+        let c = comparisons[i];
+        if i > 0u64 {
+            metrics.push(",");
+            deltas.push(",");
+            speedups.push(",");
+        };
+        metrics.push("\"${c.name}\":${comparison_json_object(c)}");
+        deltas.push("\"${c.name}\":${fixed(c.delta, 3u64)}");
+        speedups.push("\"${c.name}\":${fixed(c.speedup, 3u64)}");
+    };
+    let out = "";
+    out.push("{\n");
+    out.push("  \"command\": \"compare\",\n");
+    out.push("  \"thresholdPct\": ${fixed(threshold_pct, 2u64)},\n");
+    out.push("  \"regressed\": ${if regression_count > 0u64 { "true" } else { "false" }},\n");
+    out.push("  \"regressionCount\": ${regression_count},\n");
+    out.push("  \"improvementCount\": ${improvement_count},\n");
+    out.push("  \"comparisons\": [\n");
+    for i in 0..comparisons.len() {
+        if i > 0u64 { out.push(",\n") };
+        out.push("    ${comparison_json_object(comparisons[i])}");
+    };
+    out.push("\n  ],\n");
+    out.push("  \"metrics\": {${metrics}},\n");
+    out.push("  \"deltas\": {${deltas}},\n");
+    out.push("  \"speedups\": {${speedups}},\n");
+    out.push("  \"regressions\": [${regressions}]\n");
+    out.push("}\n");
+    out
+}
+
+priv fn compare_text(comparisons: Vec<Comparison>, threshold_pct: f64) -> str {
+    let reg_count = 0u64;
+    let imp_count = 0u64;
+    for i in 0..comparisons.len() {
+        if comparisons[i].regressed { reg_count = reg_count + 1u64 };
+        if comparisons[i].improved { imp_count = imp_count + 1u64 };
+    };
+    let status = if reg_count > 0u64 {
+        "REGRESSION"
+    } else if imp_count > 0u64 {
+        "IMPROVEMENT"
+    } else {
+        "UNCHANGED"
+    };
+    let out = "";
+    out.push("Scroll bench comparison: ${status} (${reg_count} regression${if reg_count == 1u64 { "" } else { "s" }}, ${imp_count} improvement${if imp_count == 1u64 { "" } else { "s" }}, threshold ${fixed(threshold_pct, 1u64)}%)\n");
+    out.push("  ${pad_right("Metric", 18u64)} ${pad_left("Baseline", 10u64)} ${pad_left("Candidate", 10u64)} ${pad_left("Delta", 10u64)} ${pad_left("Delta %", 9u64)} ${pad_left("Speedup", 8u64)}  Status\n");
+    for i in 0..comparisons.len() {
+        let c = comparisons[i];
+        let delta_text = signed_fixed(c.delta, 2u64);
+        let pct_text = signed_fixed(c.delta_pct, 1u64);
+        let flag = if c.regressed { "REGRESSION" } else if c.improved { "improvement" } else { "ok" };
+        out.push("  ${pad_right(c.name, 18u64)} ${pad_left(fixed(c.baseline, 2u64), 10u64)} ${pad_left(fixed(c.candidate, 2u64), 10u64)} ${pad_left(delta_text, 10u64)} ${pad_left(pct_text, 9u64)} ${pad_left(fixed(c.speedup, 2u64), 8u64)}  ${flag}\n");
+    };
+    if reg_count > 0u64 {
+        out.push("\nRegression alerts:\n");
+        for i in 0..comparisons.len() {
+            let c = comparisons[i];
+            if c.regressed {
+                let unit = if c.unit == "ms" { "ms" } else if c.unit == "fps" { "fps" } else if c.unit == "count" { "" } else if c.unit == "score" { " pts" } else { "/s" };
+                out.push("  - ${c.name}: ${fixed(c.baseline, 2u64)}${unit} -> ${fixed(c.candidate, 2u64)}${unit} (${signed_fixed(c.delta, 2u64)}${unit}, ${signed_fixed(c.delta_pct, 1u64)}%, speedup ${fixed(c.speedup, 2u64)}x)\n");
+            }
+        };
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+
+priv fn usage() -> str {
+    "scroll-bench — scroll frame-timing, jank and percentile analyzer\n\nUsage:\n  scroll-bench analyze <trace.json|csv|stdin|-> [--budget-ms 16.67] [--json]\n  scroll-bench compare <baseline.json> <candidate.json> [--json] [--threshold 5] [--fail-on-regression]\n  scroll-bench --help | --version\n\nInputs:\n  JSON arrays of frame times, JSON/NDJSON objects with frames/intervals arrays,\n  measure-scroll summary records, or CSV with a frame_ms/ms column.\n  Omit the analyze path or use 'stdin' / '-' to read standard input.\n"
+}
+
+priv fn read_source(path: str) -> Result<str, str> needs { std.sys.Host } {
+    if path.is_empty() || path == "-" || path == "stdin" {
+        let buf = std.bytes.Bytes.new();
+        let looping = true;
+        while looping {
+            let got = try { std.sys.Stdio.read_in(mut buf)? } catch {
+                std.sys.IoError { .. } => return Result.Err("failed to read standard input"),
+            };
+            if got == 0u64 { looping = false };
+        };
+        let text = try { buf.to_str()? } catch {
+            std.Malformed { .. } => return Result.Err("standard input is not valid UTF-8"),
+        };
+        return Result.Ok(text)
+    };
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return Result.Err("file not found: ${path}")
+    };
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return Result.Err("failed to read ${path}"),
+        std.Malformed { .. } => return Result.Err("${path} is not valid UTF-8"),
+    };
+    Result.Ok(text)
+}
+
+priv fn run_analyze(args: [str]) -> u8 needs { std.sys.Host } {
+    let json_out = false;
+    let budget = DEFAULT_BUDGET_MS;
+    let source_path = "";
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json_out = true;
+            i = i + 1u64;
+        } else if arg == "-h" || arg == "--help" {
+            print_out(usage());
+            return 0u8
+        } else if arg == "--budget-ms" {
+            if i + 1u64 >= args.len() {
+                print_err("scroll-bench: missing value for --budget-ms");
+                return 1u8
+            };
+            let parsed = parse_num(args[i + 1u64]);
+            if parsed is .None || parsed == Option.Some(0.0) {
+                print_err("scroll-bench: --budget-ms must be a positive number");
+                return 1u8
+            };
+            if parsed is .Some(v) { budget = v };
+            i = i + 2u64;
+        } else if arg.starts_with("--budget-ms=") {
+            let text = arg[12u64..arg.len()].clone();
+            let parsed = parse_num(text);
+            if parsed is .None || parsed == Option.Some(0.0) {
+                print_err("scroll-bench: --budget-ms must be a positive number");
+                return 1u8
+            };
+            if parsed is .Some(v) { budget = v };
+            i = i + 1u64;
+        } else if arg.starts_with("--") {
+            print_err("scroll-bench: unknown option ${arg}");
+            return 1u8
+        } else if source_path.is_empty() {
+            source_path = arg.clone();
+            i = i + 1u64;
+        } else {
+            print_err("scroll-bench: unexpected argument ${arg}");
+            return 1u8
+        };
+    };
+    let text = match read_source(source_path) {
+        .Ok(value) => value,
+        .Err(message) => {
+            print_err("scroll-bench: ${message}");
+            return 1u8
+        },
+    };
+    let times = match parse_trace_text(text) {
+        .Ok(value) => value,
+        .Err(message) => {
+            print_err("scroll-bench: ${message}");
+            return 1u8
+        },
+    };
+    let stats = summarize_trace(times, budget);
+    if json_out {
+        print_out(analyze_json(stats));
+    } else {
+        print_out(analyze_text(stats));
+    };
+    0u8
+}
+
+priv fn run_compare(args: [str]) -> u8 needs { std.sys.Host } {
+    let json_out = false;
+    let fail_on_regression = false;
+    let threshold = DEFAULT_REGRESSION_PCT;
+    let baseline_path = "";
+    let candidate_path = "";
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json_out = true;
+            i = i + 1u64;
+        } else if arg == "--fail-on-regression" {
+            fail_on_regression = true;
+            i = i + 1u64;
+        } else if arg == "-h" || arg == "--help" {
+            print_out(usage());
+            return 0u8
+        } else if arg == "--threshold" || arg == "--regression-pct" {
+            if i + 1u64 >= args.len() {
+                print_err("scroll-bench: missing value for ${arg}");
+                return 1u8
+            };
+            let parsed = parse_num(args[i + 1u64]);
+            if parsed is .None {
+                print_err("scroll-bench: ${arg} must be a non-negative number");
+                return 1u8
+            };
+            if parsed is .Some(v) { threshold = v };
+            i = i + 2u64;
+        } else if arg.starts_with("--threshold=") {
+            let text = arg[12u64..arg.len()].clone();
+            let parsed = parse_num(text);
+            if parsed is .None {
+                print_err("scroll-bench: --threshold must be a non-negative number");
+                return 1u8
+            };
+            if parsed is .Some(v) { threshold = v };
+            i = i + 1u64;
+        } else if arg.starts_with("--") {
+            print_err("scroll-bench: unknown option ${arg}");
+            return 1u8
+        } else if baseline_path.is_empty() {
+            baseline_path = arg.clone();
+            i = i + 1u64;
+        } else if candidate_path.is_empty() {
+            candidate_path = arg.clone();
+            i = i + 1u64;
+        } else {
+            print_err("scroll-bench: unexpected argument ${arg}");
+            return 1u8
+        };
+    };
+    if baseline_path.is_empty() || candidate_path.is_empty() {
+        print_err("scroll-bench: compare requires <baseline.json> and <candidate.json>");
+        return 1u8
+    };
+    let base_text = match read_source(baseline_path) {
+        .Ok(value) => value,
+        .Err(message) => {
+            print_err("scroll-bench: baseline: ${message}");
+            return 1u8
+        },
+    };
+    let cand_text = match read_source(candidate_path) {
+        .Ok(value) => value,
+        .Err(message) => {
+            print_err("scroll-bench: candidate: ${message}");
+            return 1u8
+        },
+    };
+    let baseline = match metrics_from_json_text(base_text) {
+        .Ok(value) => value,
+        .Err(message) => {
+            print_err("scroll-bench: baseline: ${message}");
+            return 1u8
+        },
+    };
+    let candidate = match metrics_from_json_text(cand_text) {
+        .Ok(value) => value,
+        .Err(message) => {
+            print_err("scroll-bench: candidate: ${message}");
+            return 1u8
+        },
+    };
+    let comparisons = compare_metrics(baseline, candidate, threshold);
+    if comparisons.len() == 0u64 {
+        print_err("scroll-bench: baseline and candidate share no comparable metrics");
+        return 1u8
+    };
+    let regressed = false;
+    for j in 0..comparisons.len() {
+        if comparisons[j].regressed { regressed = true };
+    };
+    if json_out {
+        print_out(compare_json(comparisons, threshold));
+    } else {
+        print_out(compare_text(comparisons, threshold));
+    };
+    if regressed && fail_on_regression { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    if args.len() == 0u64 {
+        print_out(usage());
+        return 0u8
+    };
+    let command = args[0];
+    if command == "-h" || command == "--help" || command == "help" {
+        print_out(usage());
+        return 0u8
+    };
+    if command == "-V" || command == "--version" || command == "version" {
+        print_out("scroll-bench 1.0.0 (blood native)\n");
+        return 0u8
+    };
+    let rest = args[1u64..args.len()].clone();
+    if command == "analyze" {
+        run_analyze(rest)
+    } else if command == "compare" {
+        run_compare(rest)
+    } else {
+        print_err("scroll-bench: unknown command ${command}");
+        print_err("Run scroll-bench --help for usage.");
+        1u8
+    }
+}

@@ -1,4 +1,5 @@
 import makeBrowser from '../runtime/wasm/browser.mjs'
+import makeWebPresentationCore from '../runtime/wasm/web-presentation-core.mjs'
 import { oilRefs } from '../runtime/oil-refs.mjs'
 import { appCatalog, library, publishPackage, sourceLink } from '../runtime/library.mjs'
 import { byId, devices, deviceRules, metrics, profileIndex } from '../runtime/devices.mjs'
@@ -11,7 +12,132 @@ import type { FrameMeter } from './performance'
 import type { Phone } from './system'
 
 const {refs,access,call,pin,value,methods}=oilRefs()
-const appIcon = (item:App) => item.icon || '/builds/'+item.id+'/icon.png'
+const presentationCore = makeWebPresentationCore({})
+
+export type WindowGeometry = {
+  border: number, padX: number, padY: number, caseWidth: number, caseHeight: number,
+  radius: number, fitted: number, originX: number, originY: number, scale: number,
+}
+function parseWindowGeometry(raw: string): WindowGeometry {
+  const values = String(raw).split('\0').map(Number)
+  return {
+    border: values[0] ?? 0, padX: values[1] ?? 0, padY: values[2] ?? 0,
+    caseWidth: values[3] ?? 0, caseHeight: values[4] ?? 0, radius: values[5] ?? 0,
+    fitted: values[6] ?? 0, originX: values[7] ?? 0, originY: values[8] ?? 0, scale: values[9] ?? 0,
+  }
+}
+
+export function layoutWindowGeometry(model: {
+  viewportWidth: number, viewportHeight: number, width: number, height: number, radius: number,
+  frame: boolean, compact: boolean, tablet: boolean, apple: boolean, button: boolean, zoom?: number,
+}): WindowGeometry {
+  const clamp = (value: number) => Math.max(0, Math.trunc(Number.isFinite(value) ? value : 0))
+  return parseWindowGeometry(String(presentationCore.window_geometry(
+    clamp(model.viewportWidth), clamp(model.viewportHeight), clamp(model.width), clamp(model.height),
+    clamp(model.radius), model.frame, model.compact, model.tablet, model.apple, model.button,
+    clamp(model.zoom ?? 0),
+  )))
+}
+
+export function zoomStep(current: number, steps: number): number {
+  return Number(presentationCore.step_zoom(Math.trunc(current), Math.trunc(steps)))
+}
+
+export function zoomLabel(scale: number, manual: boolean): string {
+  return String(presentationCore.zoom_label(Math.max(0, Math.trunc(scale)), manual))
+}
+
+export function zoomTitle(fitted: number): string {
+  return String(presentationCore.zoom_title(Math.max(0, Math.trunc(fitted))))
+}
+
+export function frameClassName(
+  shell: string, landscape: boolean, pad: boolean, rotated: boolean, unfolded: boolean,
+  runtime: string, active: boolean, guides: boolean, frameShown: boolean,
+): string {
+  return String(presentationCore.frame_class_name(
+    shell, landscape, pad, rotated, unfolded, runtime, active, guides, frameShown,
+  ))
+}
+
+export function safeAreaInset(display: Pick<Display, 'top' | 'right' | 'bottom' | 'left'>): string {
+  const clamp = (value: number) => Math.max(0, Math.trunc(Number.isFinite(value) ? value : 0))
+  return String(presentationCore.safe_area_inset(
+    clamp(display.top), clamp(display.right), clamp(display.bottom), clamp(display.left),
+  ))
+}
+
+export type BackdropGeometry = {
+  valid: boolean, start: number, extent: number, sample: number, origin: number, length: number,
+}
+
+export function backdropGeometry(input: {
+  scale: number, translation: number, origin: number, extent: number, bound: number, bleed: number,
+}): BackdropGeometry {
+  const raw = String(presentationCore.backdrop_axis(
+    input.scale, input.translation, input.origin, input.extent, input.bound, input.bleed,
+  ))
+  const parts = raw.split('\0')
+  return {
+    start: Number(parts[0] ?? 0), extent: Number(parts[1] ?? 0), sample: Number(parts[2] ?? 0),
+    origin: Number(parts[3] ?? 0), length: Number(parts[4] ?? 0), valid: parts[5] === '1',
+  }
+}
+
+export function centerScrollOffset(scrollExtent: number, clientExtent: number): number {
+  const clamp = (value: number) => Math.max(0, Math.trunc(Number.isFinite(value) ? value : 0))
+  return Number(presentationCore.center_offset(clamp(scrollExtent), clamp(clientExtent)))
+}
+
+const appIcon = (item:App) => String(presentationCore.app_icon(item.icon ?? '', item.id))
+
+function applyLayout(device:Device, d:Display, runtime:string, active:boolean, compact:boolean) {
+  const viewport=$<HTMLElement>('viewport'), frame=$<HTMLElement>('device'), screen=$<HTMLElement>('screen')
+  const safe=$<HTMLElement>('safe'), stage=$<HTMLElement>('stage'), zoom=$<HTMLElement>('zoom')
+  if (!viewport || !frame || !screen || !safe || !stage || !zoom) return
+  const frameShown = !!deviceRules.show_frame()
+  const apple = device.os === 'ios'
+  const home = device.shell === 'home'
+  const tablet = !!d.pad
+  const manual = !!deviceRules.manual_zoom()
+  const currentScale = Number(deviceRules.window_scale())
+  const vw = Math.max(0, Math.trunc(Number(viewport.clientWidth) || 0))
+  const vh = Math.max(0, Math.trunc(Number(viewport.clientHeight) || 0))
+  deviceRules.place_window(vw, vh, d.width, d.height, d.radius, compact, tablet, apple, home)
+  const geometry = layoutWindowGeometry({
+    viewportWidth: vw, viewportHeight: vh, width: d.width, height: d.height, radius: d.radius,
+    frame: frameShown, compact, tablet, apple, button: home,
+    zoom: manual ? currentScale : 0,
+  })
+  viewport.classList.toggle('fitting', !manual)
+  stage.classList.toggle('android', device.os === 'android')
+  frame.className = frameClassName(device.shell, !!d.landscape, !!d.pad, !!d.rotated, !!d.open,
+    runtime, active, !!deviceRules.show_guides(), frameShown)
+  frame.setAttribute('data-os', device.os)
+  frame.setAttribute('data-brand', String(device.brand ?? ''))
+  frame.setAttribute('data-hinges', String(device.hinges ?? 0))
+  frame.setAttribute('data-pixel-width', String(d.px))
+  frame.setAttribute('data-pixel-height', String(d.py))
+  frame.style.setProperty('--radius', geometry.radius + 'px')
+  frame.style.setProperty('--border', geometry.border + 'px')
+  if (home) frame.style.setProperty('--case-radius', '36px')
+  else frame.style.removeProperty('--case-radius')
+  frame.style.left = (geometry.originX / 1e6) + 'px'
+  frame.style.top = (geometry.originY / 1e6) + 'px'
+  frame.style.width = geometry.caseWidth + 'px'
+  frame.style.height = geometry.caseHeight + 'px'
+  frame.style.transform = 'scale(' + (geometry.scale / 1e6) + ')'
+  screen.style.left = geometry.padX + 'px'
+  screen.style.top = geometry.padY + 'px'
+  screen.style.width = d.width + 'px'
+  screen.style.height = d.height + 'px'
+  safe.style.setProperty('inset', safeAreaInset(d))
+  zoom.textContent = zoomLabel(geometry.scale, manual)
+  zoom.title = zoomTitle(geometry.fitted)
+  const minus = $<HTMLButtonElement>('minus'), plus = $<HTMLButtonElement>('plus')
+  if (minus) minus.disabled = !presentationCore.can_zoom_out(geometry.scale)
+  if (plus) plus.disabled = !presentationCore.can_zoom_in(geometry.scale)
+}
 const pins=deviceRules.pinned_models().split('|').map((id:string)=>byId.get(id))
 const groups=library.app_groups().split('|'), sections=deviceRules.catalog_sections().split('|')
 const browser=makeBrowser({
@@ -114,7 +240,7 @@ const browser=makeBrowser({
   debounce_location:(s:number)=>{ const st=refs[s]; clearTimeout(st.saveAngle); st.saveAngle=window.setTimeout(st.saveLocation,120) },
   signed_value:(i:number)=>refs[i],
   accepted_files:()=>pin(library.accepted()),
-  center_viewport:()=>requestAnimationFrame(()=>{ const v=$('viewport'); v.scrollTo((v.scrollWidth-v.clientWidth)/2,(v.scrollHeight-v.clientHeight)/2) }),
+  center_viewport:()=>requestAnimationFrame(()=>{ const v=$('viewport'); v.scrollTo(centerScrollOffset(v.scrollWidth,v.clientWidth),centerScrollOffset(v.scrollHeight,v.clientHeight)) }),
 })
 
 type Toggle=(enabled:boolean)=>void
@@ -224,7 +350,7 @@ export const windowView={
   fullscreen:()=>call(browser.fullscreen,!!document.fullscreenElement),
   volume:()=>call(browser.volume),
   settings:(open:boolean)=>call(browser.settings,open),
-  layout:(device:Device,d:Display,runtime:string,active:boolean,compact:boolean)=>call(browser.layout,device,d,runtime,active,compact),
+  layout:(device:Device,d:Display,runtime:string,active:boolean,compact:boolean)=>applyLayout(device,d,runtime,active,compact),
   toolbar:(device:Device,app:App|undefined,title:string)=>call(browser.toolbar,device,app,title),
   location:(query:URLSearchParams,device:Device,app?:App)=>call(browser.location,query,device,app),
   loading:(app:App,runtime:string,active:boolean,state:string,message?:string,installed:string[]=[])=>call(browser.loading,app,runtime,active,state,message,installed),

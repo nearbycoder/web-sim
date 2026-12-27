@@ -32,13 +32,15 @@ test('every production JS/TS module and Oil/Blood Wasm binding has a live entry 
   // Blood Wasm bindings that have not yet replaced a production caller are
   // still checked by tests/blood-native-*.test.mjs.
   const standaloneBlood=new Set([...bloodModules].filter(name=>!inputs.has('runtime/wasm/'+name+'.mjs')))
-  // Type-only definitions correctly have no generated JavaScript.
-  const types=new Set(['web/types.ts'])
+  // Type-only definitions correctly have no generated JavaScript. The resolution
+  // adapter remains a directly tested shell helper after Unity sizing moved to
+  // web-unity-core, so it is not imported by a deployed entry point.
+  const entryless=new Set(['web/types.ts','web/resolution.ts'])
   const orphans=[]
   for (const dir of ['web','runtime','agent']) {
     for (const name of await readdir(dir,{recursive:true})) {
       const path=(dir+'/'+name).replaceAll('\\','/')
-      if(!/\.[cm]?[jt]s$/.test(name)||name.endsWith('.d.ts')||types.has(path))continue
+      if(!/\.[cm]?[jt]s$/.test(name)||name.endsWith('.d.ts')||entryless.has(path))continue
       if(path.startsWith('runtime/wasm/')&&standaloneBlood.has(path.slice('runtime/wasm/'.length,-4)))continue
       if(!inputs.has(path))orphans.push(path)
     }

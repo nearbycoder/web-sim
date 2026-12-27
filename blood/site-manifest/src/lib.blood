@@ -1,0 +1,959 @@
+// Native Blood static-site manifest, budget checker and route inspector.
+// Pure Blood port of the inspection helpers in scripts/build-site.mjs.
+namespace site_manifest;
+
+pub const BUDGET_HTML: u64 = 131072u64;
+pub const BUDGET_CSS: u64 = 131072u64;
+pub const BUDGET_JS_CHUNK: u64 = 8388608u64;
+pub const BUDGET_JS_TOTAL: u64 = 41943040u64;
+pub const BUDGET_TOTAL: u64 = 54525952u64;
+
+pub struct FileInfo {
+    pub path: str,
+    pub bytes: u64,
+    pub category: str,
+    pub sha256: str,
+}
+
+pub struct BudgetTotals {
+    pub html: u64,
+    pub css: u64,
+    pub js: u64,
+    pub fonts: u64,
+    pub images: u64,
+    pub archives: u64,
+    pub other: u64,
+    pub total: u64,
+    pub js_total: u64,
+    pub violations: Vec<str>,
+}
+
+pub struct ReferenceCheck {
+    pub route: str,
+    pub file: str,
+    pub bytes: u64,
+    pub scripts: Vec<str>,
+    pub stylesheets: Vec<str>,
+    pub missing: Vec<str>,
+    pub ok: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+
+fn pad_left(s: str, width: u64, fill: str) -> str {
+    let out = "${s}";
+    while out.len() < width { out = "${fill}${out}" };
+    out
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = "${s}";
+    while out.len() < width { out.push(" ") };
+    out
+}
+
+fn fixed1(value: u64) -> str {
+    let scaled = (value * 10u64 + 512u64) / 1024u64;
+    let whole = scaled / 10u64;
+    let frac = scaled % 10u64;
+    "${whole}.${frac}"
+}
+
+fn fixed2_mib(value: u64) -> str {
+    let scaled = (value * 100u64 + 524288u64) / 1048576u64;
+    let whole = scaled / 100u64;
+    let frac = scaled % 100u64;
+    let frac_str = pad_left("${frac}", 2u64, "0");
+    "${whole}.${frac_str}"
+}
+
+pub fn bytes_label(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" }
+    if value < 1048576u64 { return "${fixed1(value)} KiB" }
+    "${fixed2_mib(value)} MiB"
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data);
+    std.enc.hex_32(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Category classification
+
+pub fn ext_of(path: str) -> str {
+    let last_slash = 0u64;
+    let has_slash = false;
+    let dot = 0u64;
+    let has_dot = false;
+    for i in 0..path.len() {
+        let c = path.byte(i);
+        if c == 47u8 {
+            last_slash = i;
+            has_slash = true;
+            has_dot = false;
+        } else if c == 46u8 {
+            dot = i;
+            has_dot = true;
+        }
+    };
+    if !has_dot { return "" }
+    if has_slash && dot < last_slash { return "" }
+    let out = std.bytes.Bytes.new();
+    for i in dot..path.len() {
+        let c = path.byte(i);
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) };
+    };
+    out.to_str() ?? ""
+}
+
+pub fn category_for(path: str) -> str {
+    let ext = ext_of(path);
+    if ext == ".html" || ext == ".htm" { return "html" }
+    if ext == ".css" { return "css" }
+    if ext == ".js" || ext == ".mjs" { return "js" }
+    if ext == ".woff2" || ext == ".woff" || ext == ".ttf" { return "fonts" }
+    if ext == ".webp" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".svg" || ext == ".ico" {
+        return "images"
+    }
+    if ext == ".zip" || ext == ".apk" || ext == ".ipa" || ext == ".wasm" { return "archives" }
+    "other"
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ordering
+
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let ca = a.byte(i);
+        let cb = b.byte(i);
+        if ca < cb { return true }
+        if ca > cb { return false }
+    };
+    a.len() < b.len()
+}
+
+fn sort_files_by_path(mut files: Vec<FileInfo>) {
+    files.sort_by { (a: FileInfo, b: FileInfo) -> std.Ordering =>
+        if str_less(a.path, b.path) { .Less }
+        else if a.path == b.path { .Equal }
+        else { .Greater }
+    }
+}
+
+fn sort_files_by_size(mut files: Vec<FileInfo>) {
+    files.sort_by { (a: FileInfo, b: FileInfo) -> std.Ordering =>
+        if a.bytes > b.bytes { .Less }
+        else if a.bytes < b.bytes { .Greater }
+        else if str_less(a.path, b.path) { .Less }
+        else if a.path == b.path { .Equal }
+        else { .Greater }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive file collection
+
+fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { "${name}" } else { "${dir}/${name}" }
+}
+
+fn full_path(base: str, rel: str) -> str {
+    if rel.is_empty() { "${base}" }
+    else if base.ends_with("/") { "${base}${rel}" }
+    else { "${base}/${rel}" }
+}
+
+pub fn directory_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn collect_files(base: str) -> Vec<FileInfo> needs { std.sys.Fs } {
+    let files = Vec.new<FileInfo>();
+    let pending = Vec.new<str>();
+    pending.push("");
+    while pending.len() > 0u64 {
+        let rel_dir = pending.pop() ?? "";
+        let current = full_path(base, rel_dir);
+        let entries = std.sys.Fs.list(current) ?? Vec.new<std.sys.DirEntry>();
+        for entry in entries {
+            if entry.kind is .Dir {
+                let child_rel = join_rel(rel_dir, entry.name);
+                pending.push(child_rel);
+            } else if entry.kind is .File {
+                let file_rel = join_rel(rel_dir, entry.name);
+                let absolute = full_path(base, file_rel);
+                let data = std.sys.Fs.read(absolute) ?? Vec.new<u8>();
+                let bytes = data.len();
+                let category = category_for(file_rel);
+                let digest = sha256_hex(data.view_of());
+                files.push(FileInfo {
+                    path: file_rel,
+                    bytes: bytes,
+                    category: category,
+                    sha256: digest,
+                });
+            };
+        };
+    };
+    sort_files_by_path(mut files);
+    files
+}
+
+// ---------------------------------------------------------------------------
+// JSON string escaping and assembly
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    let digits = "0123456789abcdef";
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c < 32u8 {
+            out.push_str("\\u00");
+            out.push_byte(digits.byte((c >> 4u8).to_u64()));
+            out.push_byte(digits.byte((c & 15u8).to_u64()));
+        } else {
+            out.push_byte(c);
+        };
+    };
+    out.to_str() ?? ""
+}
+
+fn json_string(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+fn push_str_array(mut out: str, items: Vec<str>) {
+    out.push("[");
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") };
+        out.push(json_string(items[i]));
+    };
+    out.push("]");
+}
+
+fn push_categories_json(mut out: str, totals: BudgetTotals) {
+    out.push("{\"html\":${totals.html},\"css\":${totals.css},\"js\":${totals.js},");
+    out.push("\"fonts\":${totals.fonts},\"images\":${totals.images},");
+    out.push("\"archives\":${totals.archives},\"other\":${totals.other}}");
+}
+
+// ---------------------------------------------------------------------------
+// Budget evaluation
+
+pub fn check_budgets(
+    files: Vec<FileInfo>,
+    html_budget: u64,
+    css_budget: u64,
+    chunk_budget: u64,
+    js_budget: u64,
+    total_budget: u64,
+) -> BudgetTotals {
+    let html = 0u64;
+    let css = 0u64;
+    let js = 0u64;
+    let fonts = 0u64;
+    let images = 0u64;
+    let archives = 0u64;
+    let other = 0u64;
+    let total = 0u64;
+    let js_total = 0u64;
+    let violations = Vec.new<str>();
+    for file in files {
+        let cat = file.category;
+        if cat == "html" {
+            html = html + file.bytes;
+            if file.bytes > html_budget {
+                violations.push("${file.path} is ${bytes_label(file.bytes)}, over the ${bytes_label(html_budget)} HTML budget");
+            };
+        } else if cat == "css" {
+            css = css + file.bytes;
+            if file.bytes > css_budget {
+                violations.push("${file.path} is ${bytes_label(file.bytes)}, over the ${bytes_label(css_budget)} CSS budget");
+            };
+        } else if cat == "js" {
+            js = js + file.bytes;
+            js_total = js_total + file.bytes;
+            if file.bytes > chunk_budget {
+                violations.push("${file.path} is ${bytes_label(file.bytes)}, over the ${bytes_label(chunk_budget)} per-chunk budget");
+            };
+        } else if cat == "fonts" {
+            fonts = fonts + file.bytes;
+        } else if cat == "images" {
+            images = images + file.bytes;
+        } else if cat == "archives" {
+            archives = archives + file.bytes;
+        } else {
+            other = other + file.bytes;
+        };
+        total = total + file.bytes;
+    };
+    if js_total > js_budget {
+        violations.push("JavaScript total is ${bytes_label(js_total)}, over the ${bytes_label(js_budget)} budget");
+    };
+    if total > total_budget {
+        violations.push("Static artifact total is ${bytes_label(total)}, over the ${bytes_label(total_budget)} budget");
+    };
+    BudgetTotals {
+        html: html,
+        css: css,
+        js: js,
+        fonts: fonts,
+        images: images,
+        archives: archives,
+        other: other,
+        total: total,
+        js_total: js_total,
+        violations: violations,
+    }
+}
+
+pub fn manifest_json(files: Vec<FileInfo>, directory: str) -> str {
+    let totals = check_budgets(files, BUDGET_HTML, BUDGET_CSS, BUDGET_JS_CHUNK, BUDGET_JS_TOTAL, BUDGET_TOTAL);
+    let out = "";
+    out.push("{");
+    out.push("\"version\":1,");
+    out.push("\"directory\":${json_string(directory)},");
+    out.push("\"files\":[");
+    for i in 0..files.len() {
+        let file = files[i];
+        if i > 0u64 { out.push(",") };
+        out.push("{\"path\":${json_string(file.path)},\"bytes\":${file.bytes},");
+        out.push("\"category\":${json_string(file.category)},\"sha256\":${json_string(file.sha256)}}");
+    };
+    out.push("],");
+    out.push("\"categories\":");
+    push_categories_json(mut out, totals);
+    out.push(",");
+    out.push("\"jsTotal\":${totals.js_total},");
+    out.push("\"totalBytes\":${totals.total},");
+    out.push("\"totalFiles\":${files.len()},");
+    out.push("\"totals\":{\"files\":${files.len()},\"bytes\":${totals.total}}");
+    out.push("}");
+    out
+}
+
+pub fn budgets_json(files: Vec<FileInfo>, directory: str, totals: BudgetTotals,
+                    html_budget: u64, css_budget: u64, chunk_budget: u64,
+                    js_budget: u64, total_budget: u64) -> str {
+    let ok = totals.violations.is_empty();
+    let out = "";
+    out.push("{");
+    out.push("\"ok\":${ok},\"passed\":${ok},");
+    out.push("\"directory\":${json_string(directory)},");
+    out.push("\"budgets\":{\"html\":${html_budget},\"css\":${css_budget},");
+    out.push("\"jsChunk\":${chunk_budget},\"jsTotal\":${js_budget},\"total\":${total_budget}},");
+    out.push("\"categories\":");
+    push_categories_json(mut out, totals);
+    out.push(",");
+    out.push("\"jsTotal\":${totals.js_total},");
+    out.push("\"total\":${totals.total},");
+    out.push("\"violations\":");
+    push_str_array(mut out, totals.violations);
+    out.push("}");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTML reference extraction
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn starts_ci(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0..word.len() {
+        if lower_byte(s.byte(at + i)) != lower_byte(word.byte(i)) { return false }
+    };
+    true
+}
+
+fn trim_ws(s: str) -> str {
+    let start = 0u64;
+    let end = s.len();
+    while start < end && is_space_byte(s.byte(start)) { start = start + 1u64 };
+    while end > start && is_space_byte(s.byte(end - 1u64)) { end = end - 1u64 };
+    s[start..end]
+}
+
+fn has_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0u64);
+    let alpha = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8);
+    if !alpha { return false }
+    let i = 1u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8;
+        if !ok { return c == 58u8 }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn strip_query_hash(value: str) -> str {
+    let end = value.len();
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if (c == 63u8 || c == 35u8) && i < end { end = i };
+    };
+    trim_ws(value[0..end])
+}
+
+fn attr_match_at(html: str, at: u64) -> u64 {
+    if starts_ci(html, at, "href") {
+        let j = at + 4u64;
+        while j < html.len() && is_space_byte(html.byte(j)) { j = j + 1u64 };
+        if j < html.len() && html.byte(j) == 61u8 { return 4u64 }
+    };
+    if starts_ci(html, at, "src") {
+        let j = at + 3u64;
+        while j < html.len() && is_space_byte(html.byte(j)) { j = j + 1u64 };
+        if j < html.len() && html.byte(j) == 61u8 { return 3u64 }
+    };
+    if starts_ci(html, at, "poster") {
+        let j = at + 6u64;
+        while j < html.len() && is_space_byte(html.byte(j)) { j = j + 1u64 };
+        if j < html.len() && html.byte(j) == 61u8 { return 6u64 }
+    };
+    0u64
+}
+
+fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    };
+    false
+}
+
+pub fn extract_local_references(html: str) -> Vec<str> {
+    let references = Vec.new<str>();
+    let i = 0u64;
+    while i < html.len() {
+        let boundary = i == 0u64 || !is_word_byte(html.byte(i - 1u64));
+        let advance = 1u64;
+        if boundary {
+            let matched = attr_match_at(html, i);
+            if matched > 0u64 {
+                let j = i + matched;
+                while j < html.len() && is_space_byte(html.byte(j)) { j = j + 1u64 };
+                if j < html.len() && html.byte(j) == 61u8 {
+                    j = j + 1u64;
+                    while j < html.len() && is_space_byte(html.byte(j)) { j = j + 1u64 };
+                    if j < html.len() && (html.byte(j) == 34u8 || html.byte(j) == 39u8) {
+                        let quote = html.byte(j);
+                        let value_start = j + 1u64;
+                        let close = value_start;
+                        while close < html.len() && html.byte(close) != quote { close = close + 1u64 };
+                        if close <= html.len() {
+                            let raw_value = trim_ws(html[value_start..close]);
+                            let value = strip_query_hash(raw_value);
+                            let skip = raw_value.is_empty() ||
+                                raw_value.starts_with("#") || raw_value.starts_with("?") || raw_value.starts_with("//") ||
+                                has_scheme(raw_value) || raw_value.contains("{{") ||
+                                value.is_empty();
+                            if !skip && !vec_contains_str(references, value) {
+                                references.push("${value}");
+                            };
+                            advance = close + 1u64 - i;
+                        }
+                    }
+                }
+            }
+        };
+        i = i + advance;
+    };
+    references
+}
+
+fn normalize_rel(path: str) -> str {
+    let parts = Vec.new<str>();
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." { }
+        else if segment == ".." {
+            if parts.len() > 0u64 { let _ = parts.pop() ?? "" };
+        } else {
+            parts.push("${segment}");
+        }
+    };
+    let out = "";
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push("/") };
+        out.push(parts[i]);
+    };
+    out
+}
+
+fn dirname_rel(path: str) -> str {
+    let last = path.len();
+    let has = false;
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last = i; has = true };
+    };
+    if !has { "" } else { "${path[0..last]}" }
+}
+
+fn resolve_ref(file: str, ref: str) -> str {
+    if ref.starts_with("/") {
+        return normalize_rel(ref[1..ref.len()])
+    };
+    let dir = dirname_rel(file);
+    if dir.is_empty() { normalize_rel(ref) }
+    else { normalize_rel("${dir}/${ref}") }
+}
+
+pub fn route_for(file: str) -> str {
+    let base = file;
+    let slash = file.len();
+    let has_slash = false;
+    for i in 0..file.len() {
+        if file.byte(i) == 47u8 { slash = i; has_slash = true };
+    };
+    if has_slash { base = file[slash + 1u64..file.len()] };
+    if base == "index.html" || base == "index.htm" {
+        if !has_slash { return "/" }
+        let dir = file[0..slash];
+        return "/${dir}/"
+    };
+    "/${file}"
+}
+
+fn file_exists(files: Vec<FileInfo>, target: str) -> bool {
+    for file in files {
+        if file.path == target { return true }
+    };
+    false
+}
+
+
+fn classify_script(path: str) -> bool {
+    let ext = ext_of(path);
+    ext == ".js" || ext == ".mjs"
+}
+
+fn classify_stylesheet(path: str) -> bool {
+    let ext = ext_of(path);
+    ext == ".css"
+}
+
+fn inspect_route(base: str, files: Vec<FileInfo>, html: FileInfo) -> ReferenceCheck needs { std.sys.Fs } {
+    let absolute = full_path(base, html.path);
+    let text = std.sys.Fs.read_text(absolute) ?? "";
+    let refs = extract_local_references(text);
+    let scripts = Vec.new<str>();
+    let stylesheets = Vec.new<str>();
+    let missing = Vec.new<str>();
+    for reference in refs {
+        let target = "${resolve_ref(html.path, reference)}";
+        let mut_final = "${target}";
+        let mut_exists = false;
+        if target.is_empty() || file_exists(files, target) {
+            mut_exists = target.is_empty() || file_exists(files, target);
+            if target.is_empty() { mut_final = "index.html" };
+        } else if file_exists(files, "${target}/index.html") {
+            mut_final = "${target}/index.html";
+            mut_exists = true;
+        };
+        if !mut_exists {
+            missing.push("${reference}");
+        } else if classify_script(mut_final) {
+            if !vec_contains_str(scripts, mut_final) { scripts.push("${mut_final}") };
+        } else if classify_stylesheet(mut_final) {
+            if !vec_contains_str(stylesheets, mut_final) { stylesheets.push("${mut_final}") };
+        };
+    };
+    ReferenceCheck {
+        route: route_for(html.path),
+        file: "${html.path}",
+        bytes: html.bytes,
+        scripts: scripts,
+        stylesheets: stylesheets,
+        missing: missing,
+        ok: missing.is_empty(),
+    }
+}
+
+pub fn inspect_routes(base: str, files: Vec<FileInfo>) -> Vec<ReferenceCheck> needs { std.sys.Fs } {
+    let routes = Vec.new<ReferenceCheck>();
+    for file in files {
+        if file.category == "html" {
+            routes.push(inspect_route(base, files, file));
+        };
+    };
+    routes
+}
+
+pub fn routes_json(base: str, files: Vec<FileInfo>) -> str needs { std.sys.Fs } {
+    let routes = inspect_routes(base, files);
+    let broken = Vec.new<str>();
+    for route in routes {
+        for miss in route.missing {
+            broken.push("${route.file} -> ${miss}");
+        };
+    };
+    let ok = broken.is_empty();
+    let out = "";
+    out.push("{");
+    out.push("\"ok\":${ok},");
+    out.push("\"directory\":${json_string(base)},");
+    out.push("\"total\":${routes.len()},");
+    out.push("\"routes\":[");
+    for i in 0..routes.len() {
+        let route = routes[i];
+        if i > 0u64 { out.push(",") };
+        out.push("{\"route\":${json_string(route.route)},");
+        out.push("\"file\":${json_string(route.file)},");
+        out.push("\"bytes\":${route.bytes},");
+        out.push("\"scripts\":");
+        push_str_array(mut out, route.scripts);
+        out.push(",\"stylesheets\":");
+        push_str_array(mut out, route.stylesheets);
+        out.push(",\"missing\":");
+        push_str_array(mut out, route.missing);
+        out.push(",\"ok\":${route.ok}}");
+    };
+    out.push("],");
+    out.push("\"brokenReferences\":");
+    push_str_array(mut out, broken);
+    out.push("}");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable reports
+
+pub fn format_manifest(files: Vec<FileInfo>, directory: str) -> str {
+    let totals = check_budgets(files, BUDGET_HTML, BUDGET_CSS, BUDGET_JS_CHUNK, BUDGET_JS_TOTAL, BUDGET_TOTAL);
+    let lines = Vec.new<str>();
+    lines.push("Static site manifest: ${directory}");
+    for file in files {
+        lines.push("  ${pad_right(file.path, 52u64)} ${pad_left(bytes_label(file.bytes), 10u64, " ")}  ${pad_right(file.category, 8u64)}  ${file.sha256}");
+    };
+    lines.push("  Files: ${files.len()}");
+    lines.push("  Total: ${bytes_label(totals.total)}");
+    lines.push("  HTML: ${bytes_label(totals.html)}");
+    lines.push("  CSS: ${bytes_label(totals.css)}");
+    lines.push("  JavaScript: ${bytes_label(totals.js)}");
+    lines.push("  Fonts: ${bytes_label(totals.fonts)}");
+    lines.push("  Images: ${bytes_label(totals.images)}");
+    lines.push("  Archives: ${bytes_label(totals.archives)}");
+    lines.push("  Other: ${bytes_label(totals.other)}");
+    let out = "";
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") };
+        out.push(lines[i]);
+    };
+    out
+}
+
+pub fn format_budget_report(files: Vec<FileInfo>, totals: BudgetTotals) -> str {
+    let sorted = Vec.new<FileInfo>();
+    for file in files { sorted.push(file.clone()) };
+    sort_files_by_size(mut sorted);
+    let lines = Vec.new<str>();
+    lines.push("Static build size summary:");
+    for file in sorted {
+        if file.category == "html" || file.category == "css" || file.category == "js" {
+            lines.push("  ${pad_right(file.path, 52u64)} ${pad_left(bytes_label(file.bytes), 10u64, " ")}");
+        };
+    };
+    lines.push("  ${pad_right("HTML", 52u64)} ${pad_left(bytes_label(totals.html), 10u64, " ")}");
+    lines.push("  ${pad_right("CSS", 52u64)} ${pad_left(bytes_label(totals.css), 10u64, " ")}");
+    lines.push("  ${pad_right("JavaScript", 52u64)} ${pad_left(bytes_label(totals.js), 10u64, " ")}");
+    let assets = totals.fonts + totals.images + totals.archives + totals.other;
+    lines.push("  ${pad_right("Fonts / images / archives / other", 52u64)} ${pad_left(bytes_label(assets), 10u64, " ")}");
+    lines.push("  ${pad_right("Total", 52u64)} ${pad_left(bytes_label(totals.total), 10u64, " ")}");
+    if totals.violations.len() > 0u64 {
+        lines.push("Size budget violations:");
+        for violation in totals.violations {
+            lines.push("  - ${violation}");
+        };
+    };
+    let out = "";
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") };
+        out.push(lines[i]);
+    };
+    out
+}
+
+pub fn format_routes(routes: Vec<ReferenceCheck>) -> str {
+    let broken = Vec.new<str>();
+    for route in routes {
+        for miss in route.missing {
+            broken.push("${route.file} -> ${miss}");
+        };
+    };
+    let lines = Vec.new<str>();
+    lines.push("Static HTML routes: ${routes.len()}");
+    for route in routes {
+        let status = if route.ok { "ok" } else { "broken" };
+        let script_list = std.text.join(route.scripts, ", ");
+        let style_list = std.text.join(route.stylesheets, ", ");
+        lines.push("  ${pad_right(route.route, 32u64)} ${pad_right(route.file, 40u64)} ${bytes_label(route.bytes)}  scripts=[${script_list}] stylesheets=[${style_list}] ${status}");
+    };
+    if broken.len() > 0u64 {
+        lines.push("Broken local references:");
+        for item in broken {
+            lines.push("  - ${item}");
+        };
+    };
+    let out = "";
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") };
+        out.push(lines[i]);
+    };
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument helpers
+
+fn parse_mb(text: str) -> Option<u64> {
+    let value = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => return .None,
+    };
+    if value < 0.0 { return .None }
+    let bytes = value * 1048576.0;
+    .Some(bytes.to_u64())
+}
+
+fn option_value(args: Vec<str>, i: u64, flag: str) -> Option<(str, u64)> {
+    let arg = args[i];
+    let prefix = "${flag}=";
+    if arg.starts_with(flag) {
+        if arg == flag {
+            if i + 1u64 < args.len() {
+                return .Some(("${args[i + 1u64]}", i + 2u64))
+            };
+            return .None
+        };
+        if arg.starts_with(prefix) {
+            return .Some(("${arg[flag.len() + 1u64..arg.len()]}", i + 1u64))
+        };
+    };
+    .None
+}
+
+fn parent_dir(path: str) -> str {
+    let last = path.len();
+    let has = false;
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last = i; has = true };
+    };
+    if !has { "" } else if last == 0u64 { "/" } else { "${path[0..last]}" }
+}
+
+fn write_json_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path == "-" { return false }
+    let parent = parent_dir(path);
+    if !parent.is_empty() && parent != "/" {
+        let made = try { std.sys.Fs.make_dir_all(parent)?; true } catch {
+            std.sys.IoError { .. } => false,
+        };
+        if !made { return false }
+    };
+    let bytes = std.bytes.of_str("${text}\n");
+    try { std.sys.Fs.write(path, bytes)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn emit(text: str) needs { std.sys.Host } {
+    let bytes = std.bytes.of_str("${text}\n");
+    let ok = try { std.sys.Stdio.write_out(bytes)?; true } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !ok { }
+}
+
+fn usage_error(message: str) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("error: ${message}");
+    2u8
+}
+
+fn usage_text() -> str {
+    let lines = Vec.new<str>();
+    lines.push("usage: site-manifest <command> [options]");
+    lines.push("commands:");
+    lines.push("  manifest <dist-dir> [--json] [-o <manifest.json>]");
+    lines.push("  budgets <dist-dir> [--max-chunk-mb N] [--max-js-mb N] [--max-total-mb N] [--json]");
+    lines.push("  routes <dist-dir> [--json]");
+    std.text.join(lines, "\n")
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(usage_text());
+        return 2u8
+    };
+    let command = args[0];
+    if command == "--help" || command == "-h" || command == "help" {
+        emit(usage_text());
+        return 0u8
+    };
+    if command == "manifest" {
+        return run_manifest(args)
+    };
+    if command == "budgets" {
+        return run_budgets(args)
+    };
+    if command == "routes" {
+        return run_routes(args)
+    };
+    usage_error("unknown command: ${command}")
+}
+
+fn require_dir(directory: str) -> Option<u8> needs { std.sys.Host } {
+    if directory.is_empty() {
+        return .Some(usage_error("missing <dist-dir>"))
+    };
+    if !directory_exists(directory) {
+        return .Some(usage_error("directory not found: ${directory}"))
+    };
+    .None
+}
+
+pub fn run_manifest(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let directory = "";
+    let json = false;
+    let output = "";
+    let i = 1u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json = true;
+            i = i + 1u64;
+        } else if arg == "-o" || arg == "--output" {
+            if i + 1u64 >= args.len() { return usage_error("missing value for ${arg}") };
+            output = "${args[i + 1u64]}";
+            i = i + 2u64;
+        } else if arg.starts_with("--output=") {
+            output = "${arg[9..arg.len()]}";
+            i = i + 1u64;
+        } else if arg.starts_with("-") {
+            return usage_error("unknown option: ${arg}")
+        } else {
+            if !directory.is_empty() { return usage_error("unexpected argument: ${arg}") };
+            directory = "${arg}";
+            i = i + 1u64;
+        };
+    };
+    if require_dir(directory) is .Some(code) { return code };
+    let files = collect_files(directory);
+    let json_text = manifest_json(files, directory);
+    if !output.is_empty() {
+        if !write_json_file(output, json_text) {
+            return usage_error("cannot write ${output}")
+        };
+    };
+    if json {
+        emit(json_text);
+    } else {
+        emit(format_manifest(files, directory));
+    };
+    0u8
+}
+
+pub fn run_budgets(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let directory = "";
+    let json = false;
+    let chunk_budget = BUDGET_JS_CHUNK;
+    let js_budget = BUDGET_JS_TOTAL;
+    let total_budget = BUDGET_TOTAL;
+    let i = 1u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json = true;
+            i = i + 1u64;
+        } else if arg == "--max-chunk-mb" || arg.starts_with("--max-chunk-mb=") {
+            let parsed = option_value(args, i, "--max-chunk-mb");
+            if parsed is .None { return usage_error("missing value for --max-chunk-mb") };
+            let pair = if parsed is .Some(value) { value } else { ("", 0u64) };
+            let value = parse_mb(pair.0);
+            if value is .None { return usage_error("invalid --max-chunk-mb value: ${pair.0}") };
+            chunk_budget = if value is .Some(v) { v } else { chunk_budget };
+            i = pair.1;
+        } else if arg == "--max-js-mb" || arg.starts_with("--max-js-mb=") {
+            let parsed = option_value(args, i, "--max-js-mb");
+            if parsed is .None { return usage_error("missing value for --max-js-mb") };
+            let pair = if parsed is .Some(value) { value } else { ("", 0u64) };
+            let value = parse_mb(pair.0);
+            if value is .None { return usage_error("invalid --max-js-mb value: ${pair.0}") };
+            js_budget = if value is .Some(v) { v } else { js_budget };
+            i = pair.1;
+        } else if arg == "--max-total-mb" || arg.starts_with("--max-total-mb=") {
+            let parsed = option_value(args, i, "--max-total-mb");
+            if parsed is .None { return usage_error("missing value for --max-total-mb") };
+            let pair = if parsed is .Some(value) { value } else { ("", 0u64) };
+            let value = parse_mb(pair.0);
+            if value is .None { return usage_error("invalid --max-total-mb value: ${pair.0}") };
+            total_budget = if value is .Some(v) { v } else { total_budget };
+            i = pair.1;
+        } else if arg.starts_with("-") {
+            return usage_error("unknown option: ${arg}")
+        } else {
+            if !directory.is_empty() { return usage_error("unexpected argument: ${arg}") };
+            directory = "${arg}";
+            i = i + 1u64;
+        };
+    };
+    if require_dir(directory) is .Some(code) { return code };
+    let files = collect_files(directory);
+    let totals = check_budgets(files, BUDGET_HTML, BUDGET_CSS, chunk_budget, js_budget, total_budget);
+    if json {
+        emit(budgets_json(files, directory, totals, BUDGET_HTML, BUDGET_CSS, chunk_budget, js_budget, total_budget));
+    } else {
+        emit(format_budget_report(files, totals));
+    };
+    if totals.violations.is_empty() { 0u8 } else { 1u8 }
+}
+
+pub fn run_routes(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let directory = "";
+    let json = false;
+    let i = 1u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            json = true;
+            i = i + 1u64;
+        } else if arg.starts_with("-") {
+            return usage_error("unknown option: ${arg}")
+        } else {
+            if !directory.is_empty() { return usage_error("unexpected argument: ${arg}") };
+            directory = "${arg}";
+            i = i + 1u64;
+        };
+    };
+    if require_dir(directory) is .Some(code) { return code };
+    let files = collect_files(directory);
+    if json {
+        emit(routes_json(directory, files));
+    } else {
+        emit(format_routes(inspect_routes(directory, files)));
+    };
+    let routes = inspect_routes(directory, files);
+    for route in routes {
+        if !route.ok { return 1u8 }
+    };
+    0u8
+}

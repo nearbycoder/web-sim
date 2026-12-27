@@ -2,8 +2,12 @@
 // API and key policy. Only the encrypted app storage adapter ever receives
 // a snapshot. Neither that snapshot nor key bytes enter Wasm memory.
 import { gcm } from '@noble/ciphers/aes.js'
+import makePlistResources from '../wasm/plist-resources.mjs'
 
-const maxEntries = 32, maxAlias = 128, keyBytes = 32
+const plist = makePlistResources({})
+const maxEntries = plist.keystore_max_entries(), maxAlias = plist.keystore_max_alias(), keyBytes = plist.keystore_key_bytes()
+const version = plist.keystore_version()
+const maxRecordBytes = 2 + maxEntries * (2 + maxAlias * 2 + keyBytes)
 const badKey = 0, success = 1, badTag = 2, unavailable = 3
 
 // Version, count, then purpose mask, alias length in Java UTF-16 units,
@@ -14,7 +18,7 @@ function persist(storage, entries) {
   for (const {alias} of entries) length += 2 + alias.length * 2 + keyBytes
   const bytes = new Uint8Array(length)
   try {
-    bytes[0] = 1
+    bytes[0] = version
     bytes[1] = entries.length
     let at = 2
     for (const {alias,id,key} of entries) {
@@ -39,16 +43,16 @@ export function androidKeyStore(oil, storage) {
     entries = []
   }
   function restore(bytes) {
-    if (!(bytes instanceof Uint8Array) || bytes.length < 2 || bytes[0] !== 1 || bytes[1] > maxEntries) return false
+    if (!(bytes instanceof Uint8Array) || bytes.length > maxRecordBytes || !plist.keystore_valid_record(bytes)) return false
+    const count = plist.keystore_record_count(bytes)
     let at = 2
-    for (let i=0; i<bytes[1]; i++) {
+    for (let i=0; i<count; i++) {
       const purpose = bytes[at++], length = bytes[at++]
-      if (!purpose || purpose > 3 || !length || length > maxAlias || at + length*2 + keyBytes > bytes.length) return false
       let alias = ''
       for (let j=0; j<length; j++) alias += String.fromCharCode(bytes[at++] | bytes[at++] << 8)
       if (entries.some(row=>row.alias === alias)) return false
       const key = Uint8Array.from(bytes.subarray(at,at+keyBytes))
-      entries.push({alias,id:++serial*4+purpose,key})
+      entries.push({alias,id:plist.keystore_slot_id(++serial,purpose),key})
       at += keyBytes
     }
     return at === bytes.length
@@ -59,12 +63,14 @@ export function androidKeyStore(oil, storage) {
     storage.invalid()
   }
   function lookup(id,mode) {
-    if (closed || (mode !== 1 && mode !== 2) || !(id & mode)) return
+    if (closed || typeof id !== 'number' || !Number.isSafeInteger(id) ||
+        (mode !== 1 && mode !== 2) || !plist.keystore_slot_allows(id, mode)) return
     return entries.find(row=>row.id === id)?.key
   }
   return {
     entry(alias,operation) {
-      if (closed || !alias.length || alias.length > maxAlias) return 0
+      if (closed || typeof alias !== 'string' || !alias.length || alias.length > maxAlias) return 0
+      if (plist.keystore_alias_units(alias) !== alias.length) return 0
       const old = entries.find(row=>row.alias === alias)
       if (operation === 0) return old?.id ?? 0
       if (operation === 4 && !old) return 1
@@ -72,10 +78,15 @@ export function androidKeyStore(oil, storage) {
       let id = 1, key
       try {
         if (operation !== 4) {
-          if (![1,2,3].includes(operation) || next.length >= maxEntries || serial >= 0x3fffffff) return 0
+          if (operation !== 1 && operation !== 2 && operation !== 3) return 0
+          if (next.length >= maxEntries) return 0
+          const nextSerial = serial + 1
+          const slot = plist.keystore_entry_id(nextSerial, operation)
+          if (!slot) return 0
+          serial = nextSerial
           key = new Uint8Array(keyBytes)
           crypto.getRandomValues(key)
-          id = ++serial*4+operation
+          id = slot
           next.push({alias,id,key})
         }
         persist(storage,next)

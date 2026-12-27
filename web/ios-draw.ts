@@ -10,6 +10,10 @@ import {paintSurface} from './ios-scene'
 import {iosSymbol} from './ios-symbols'
 import {paintDrawing} from './ios-pencil'
 import type {Menu} from './ios-gestures'
+import makeSceneCore from '../runtime/wasm/web-ios-scene-core.mjs'
+
+const sceneCore=makeSceneCore({})
+const sceneCells=new Float64Array(sceneCore.cells.buffer,sceneCore.cells.byteOffset,sceneCore.cells.length)
 
 // Oil invokes only these synchronous Canvas and browser-cache operations.
 // Save the active pen and oilRefs stack across nested drawing calls.
@@ -401,8 +405,9 @@ function paintAsyncImage(node:AsyncImageNode|undefined,b:Rect,radius:number,dark
     if(list!==undefined){
       const c=pen.ctx
       if(typeof c?.save==='function'&&typeof c?.beginPath==='function'&&typeof c?.clip==='function'){
+        const clipRadius=sceneCore.clamp_corner_radius(radius,b.width,b.height)
         c.save();c.beginPath()
-        if(typeof c.roundRect==='function')c.roundRect(b.x,b.y,b.width,b.height,radius)
+        if(typeof c.roundRect==='function')c.roundRect(b.x,b.y,b.width,b.height,clipRadius)
         else c.rect(b.x,b.y,b.width,b.height)
         c.clip()
         paintPhaseList(list,b,dark,alpha)
@@ -418,13 +423,13 @@ function paintAsyncImage(node:AsyncImageNode|undefined,b:Rect,radius:number,dark
     const scale=(node?.contentMode==='fill'?Math.max:Math.min)(b.width/iw,b.height/ih)
     const w=iw*scale,h=ih*scale,c=pen.ctx
     pen.save()
-    c.beginPath();c.roundRect(b.x,b.y,b.width,b.height,radius);c.clip()
+    c.beginPath();c.roundRect(b.x,b.y,b.width,b.height,sceneCore.clamp_corner_radius(radius,b.width,b.height));c.clip()
     c.drawImage(image,cx-w/2,cy-h/2,w,h)
     pen.restore()
     return 0
   }
   const muted=dark?'#98989d':'#8e8e93'
-  pen.box(b.x,b.y,b.width,b.height,radius,dark?'#2c2c2e':'#e9e9ee')
+  pen.box(b.x,b.y,b.width,b.height,sceneCore.clamp_corner_radius(radius,b.width,b.height),dark?'#2c2c2e':'#e9e9ee')
   if(!url||picture?.state==='failed'){
     const side=Math.min(28,b.height*0.4)
     iosSymbol(pen,'photo',cx-side/2,cy-side/2,side,muted)
@@ -511,7 +516,7 @@ export const canvas=makeDraw(mirrored({
     if(axis!==undefined){x=axis-x-fixed(layout.width);align=2-align}
     if(isRedacted(id)){
       const lx=points(x),ly=points(y),lineH=Math.max(12,layout.leading||18)
-      const count=Math.max(1,Math.round(layout.height/lineH)),ph=Math.max(10,lineH*0.62),r=Math.min(6,ph/2)
+      const count=Math.max(1,Math.round(layout.height/lineH)),ph=Math.max(10,lineH*0.62),r=sceneCore.clamp_corner_radius(6,12,ph)
       for(let k=0;k<count;k++){
         const pw=k===count-1&&count>1?Math.max(36,layout.width*0.65):Math.max(36,layout.width)
         pen.box(lx,ly+k*lineH+(lineH-ph)/2,pw,ph,r,'rgba(142,142,147,0.28)')
@@ -521,8 +526,8 @@ export const canvas=makeDraw(mirrored({
     drawText(pen,entry.node!,layout,points(x),points(y),ink,handles.frame!.args.dark,handles.frame!.args.repaint,align)
   },
   bitmap:(id:number,x:number,y:number,w:number,h:number,r:number)=>{
-    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=Math.min(points(r),Math.min(lw,lh)/2)
-    if(isRedacted(id)){pen.box(lx,ly,lw,lh,Math.min(8,lh/2),skeleton);return}
+    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=sceneCore.clamp_corner_radius(points(r),lw,lh)
+    if(isRedacted(id)){pen.box(lx,ly,lw,lh,sceneCore.clamp_corner_radius(8,16,lh),skeleton);return}
     pen.image(item(id).image!,lx,ly,lw,lh,lr)
   },
   label(id:number,x:number,y:number,size:number,weight:number,color:string,align:number,max:number){
@@ -532,7 +537,7 @@ export const canvas=makeDraw(mirrored({
       const spec=weight+' '+ls+'px Inter, sans-serif'
       if(pen.setFont)pen.setFont(spec);else if(pen.ctx)pen.ctx.font=spec
       const measured=typeof pen.ctx?.measureText==='function'?points(measureCached(pen.ctx,txt)):txt.length*ls*0.54
-      const pw=Math.max(0,Math.min(lm,Math.max(28,measured||64))),ph=Math.max(10,ls*0.82),r=Math.min(6,ph/2)
+      const pw=Math.max(0,Math.min(lm,Math.max(28,measured||64))),ph=Math.max(10,ls*0.82),r=sceneCore.clamp_corner_radius(6,12,ph)
       const px=align===1?lx-pw/2:align===2?lx-pw:lx
       if(pw>0)pen.box(px,ly-ph/2,pw,ph,r,'rgba(142,142,147,0.28)')
       return
@@ -546,7 +551,7 @@ export const canvas=makeDraw(mirrored({
     if(!sym)return
     if(isRedacted(id)){
       const s=points(size)
-      pen.box(points(x),points(y),s,s,Math.min(6,s/2),skeleton)
+      pen.box(points(x),points(y),s,s,sceneCore.clamp_corner_radius(6,s,s),skeleton)
       return
     }
     if(axis===undefined&&sceneRtl&&id)sym=flipDirectional(sym)
@@ -560,7 +565,7 @@ export const canvas=makeDraw(mirrored({
     if(!sym)return
     if(isRedacted(id)){
       const s=points(size)
-      pen.box(points(x),points(y),s,s,Math.min(6,s/2),skeleton)
+      pen.box(points(x),points(y),s,s,sceneCore.clamp_corner_radius(6,s,s),skeleton)
       return
     }
     if(axis===undefined&&sceneRtl&&id)sym=flipDirectional(sym)
@@ -619,16 +624,19 @@ export const canvas=makeDraw(mirrored({
   alpha(v:number){const a=points(v);if(pen.setAlpha)pen.setAlpha(a);else if(pen.ctx)pen.ctx.globalAlpha=a},
   shadow(color:string,blur:number,offset:number){
     const c=pen.ctx,scale=pen.m?.scale??1
-    c.shadowBlur=points(blur)*scale;c.shadowOffsetY=points(offset)*scale;c.shadowColor=color
+    sceneCore.shadow_geometry(points(blur),0,points(offset),scale)
+    c.shadowBlur=sceneCells[0];c.shadowOffsetY=sceneCells[2];c.shadowColor=color
   },
   shadow_ref(color:number,blur:number,offset:number){
     const c=pen.ctx,col=refs[color]||'rgba(0,0,0,0.22)',scale=pen.m?.scale??1
-    c.shadowBlur=points(blur)*scale;c.shadowOffsetY=points(offset)*scale;c.shadowColor=col
+    sceneCore.shadow_geometry(points(blur),0,points(offset),scale)
+    c.shadowBlur=sceneCells[0];c.shadowOffsetY=sceneCells[2];c.shadowColor=col
   },
   mask(x:number,y:number,w:number,h:number,r:number,color:string){
     const c=pen.ctx
-    c.beginPath();c.rect(-pen.m.width,-pen.m.height,pen.m.width*3,pen.m.height*3)
-    if(w>0)c.roundRect(points(x),points(y),points(w),points(h),points(r))
+    const hole=sceneCore.mask_geometry(points(x),points(y),points(w),points(h),points(r),pen.m.width,pen.m.height)
+    c.beginPath();c.rect(sceneCells[0],sceneCells[1],sceneCells[2],sceneCells[3])
+    if(hole&&sceneCells[9]>0)c.roundRect(sceneCells[4],sceneCells[5],sceneCells[6],sceneCells[7],sceneCells[8])
     if(pen.setFill)pen.setFill(color);else c.fillStyle=color
     c.fill('evenodd')
   },
@@ -636,7 +644,8 @@ export const canvas=makeDraw(mirrored({
     const c=pen.ctx
     if(pen.save)pen.save();else c.save()
     c.beginPath()
-    if(r&&typeof c.roundRect==='function')c.roundRect(points(x),points(y),points(w),points(h),points(r))
+    const valid=sceneCore.clip_geometry(points(x),points(y),points(w),points(h),points(r))
+    if(valid&&sceneCells[5]>0&&typeof c.roundRect==='function')c.roundRect(sceneCells[0],sceneCells[1],sceneCells[2],sceneCells[3],sceneCells[4])
     else c.rect(points(x),points(y),points(w),points(h))
     c.clip()
   },
@@ -649,7 +658,7 @@ export const canvas=makeDraw(mirrored({
   stroke_ref(x:number,y:number,w:number,h:number,r:number,color:number,weight:number){
     const c=pen.ctx,col=refs[color]
     if(!col||w<=0||h<=0||weight<=0)return
-    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=Math.min(points(r),lw/2,lh/2),sw=points(weight)
+    const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=sceneCore.clamp_corner_radius(points(r),lw,lh),sw=points(weight)
     if(typeof c?.stroke==='function'&&(typeof c.roundRect==='function'||typeof c.rect==='function')){
       c.beginPath()
       if(lr>0&&typeof c.roundRect==='function')c.roundRect(lx,ly,lw,lh,lr)
@@ -689,9 +698,10 @@ export const canvas=makeDraw(mirrored({
     if(weight){if(pen.setLineWidth)pen.setLineWidth(points(weight));else c.lineWidth=points(weight);c.stroke(path)} else c.fill(path,'evenodd')
   },
   gradient(x:number,y:number,w:number,h:number,r:number,a:string,b:string,c:string,edge:string){
-    const g=pen.ctx.createLinearGradient?.(points(x),points(y),points(x),points(y+h))
+    const valid=sceneCore.gradient_geometry(points(x),points(y),points(w),points(h),points(r),0)
+    const g=pen.ctx.createLinearGradient?.(valid?sceneCells[0]:points(x),valid?sceneCells[1]:points(y),valid?sceneCells[2]:points(x),valid?sceneCells[3]:points(y+h))
     g?.addColorStop(0,a);g?.addColorStop(.5,b);g?.addColorStop(1,c)
-    pen.box(points(x),points(y),points(w),points(h),points(r),g||b,edge)
+    pen.box(valid?sceneCells[4]:points(x),valid?sceneCells[5]:points(y),valid?sceneCells[6]:points(w),valid?sceneCells[7]:points(h),valid?sceneCells[8]:points(r),g||b,edge)
   },
   glass(x:number,y:number,w:number,h:number,r:number,dark:boolean,elevation:number){
     const lx=points(x),ly=points(y),lw=points(w),lh=points(h),lr=points(r),el=points(elevation)
@@ -740,6 +750,9 @@ export const canvas=makeDraw(mirrored({
 }))
 
 export type Drawing=typeof canvas
+export function hitTestPriority(px:number,py:number,x:number,y:number,width:number,height:number,index:number,count:number,disabled=false,hidden=false):number {
+  return sceneCore.hit_test_priority(px,py,x,y,width,height,index,count,(disabled?1:0)|(hidden?2:0))
+}
 export function editorIndex(p:Paint,entry:unknown,x:number,y:number):number {
   return drawing(p,a=>{
     a.cells.set((entry as {layout:{geometry:BigUint64Array}}).layout.geometry,a.text_start())
@@ -981,7 +994,7 @@ function paintChart(p:Paint,node:ChartNode|undefined,bounds:Rect,dark:boolean):v
         const baseVal=typeof m.yStart==='number'&&Number.isFinite(m.yStart)?yToPx(m.yStart):zeroY
         const by=Math.min(topVal,baseVal)
         const bh=Math.max(2,Math.abs(baseVal-topVal))
-        const rad=typeof m.cornerRadius==='number'?Math.min(m.cornerRadius,barW/2,bh/2):Math.min(5,barW*0.28,bh/2)
+        const rad=sceneCore.clamp_corner_radius(typeof m.cornerRadius==='number'?m.cornerRadius:Math.min(5,barW*0.28),barW,bh)
         const col=colorOf(m)
         if(typeof m.opacity==='number'&&m.opacity<1&&typeof c?.save==='function'){
           if(p.save)p.save();else c.save()

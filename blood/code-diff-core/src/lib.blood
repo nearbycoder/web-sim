@@ -1,0 +1,1043 @@
+// Pure zero-unsafe, zero-import line diff, unified patch, conflict detection
+// and whitespace normalization engine for Studio source inspection.
+//
+// The diff engine runs Myers' O(ND) shortest-edit-script algorithm over lines
+// and falls back to a full replacement script if the edit distance exceeds
+// MAX_EDIT_DISTANCE, bounding worst-case trace memory for very large rewrites.
+namespace code_diff_core;
+
+const MAX_EDIT_DISTANCE: u64 = 2048u64;
+const NORMALIZE_EOL: u64 = 1u64;
+const NORMALIZE_TRIM: u64 = 2u64;
+const NORMALIZE_INDENT: u64 = 4u64;
+const NO_NEWLINE_MARKER: [u8; 27] = b"\\ No newline at end of file";
+
+@derive(Copy)
+priv struct Line {
+    start: u64,
+    end: u64,
+    has_newline: bool,
+}
+
+@derive(Copy)
+priv enum Op {
+    Equal(u64, u64),
+    Delete(u64),
+    Insert(u64),
+}
+
+@derive(Copy)
+priv struct Hunk {
+    start: u64,
+    end: u64,
+    old_start: u64,
+    old_count: u64,
+    new_start: u64,
+    new_count: u64,
+    added: u64,
+    removed: u64,
+}
+
+@derive(Copy)
+priv struct HunkLine {
+    kind: u8,
+    start: u64,
+    end: u64,
+    has_newline: bool,
+}
+
+@derive(Copy)
+priv struct EmitLine {
+    source: u8,
+    start: u64,
+    end: u64,
+    has_newline: bool,
+}
+
+@derive(Copy)
+priv struct Num {
+    value: u64,
+    next: u64,
+    ok: bool,
+}
+
+@derive(Copy)
+priv struct HunkHeader {
+    ok: bool,
+    old_start: u64,
+    old_count: u64,
+    new_start: u64,
+    new_count: u64,
+}
+
+@derive(Copy)
+priv struct Marker {
+    kind: u8,
+    line: u64,
+}
+
+priv struct ConflictReport {
+    conflicts: u64,
+    complete: u64,
+    malformed: u64,
+    unclosed: u64,
+    markers: Vec<Marker>,
+}
+
+// ---- Output, bytes and JSON helpers --------------------------------------
+
+priv fn write_buf(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64;
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    };
+    true
+}
+
+priv fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    let i = 0u64;
+    while i < prefix.len() {
+        if data[i] != prefix[i] { return false }
+        i += 1u64
+    };
+    true
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_json_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    let i = 0u64;
+    while i < data.len() {
+        let c = data[i];
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c < 32u8 {
+            let hi = (c.to_u64() / 16u64).to_u8();
+            let lo = (c.to_u64() % 16u64).to_u8();
+            b.push_str("\\u00");
+            b.push_byte(hex_digit(hi));
+            b.push_byte(hex_digit(lo))
+        } else {
+            b.push_byte(c)
+        };
+        i += 1u64
+    }
+}
+
+priv fn write_error(code: str, hunk: u64, line: u64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"ok\":false,\"error\":\"");
+    b.push_str(code);
+    b.push_str("\",\"hunk\":");
+    b.push_u64(hunk);
+    b.push_str(",\"line\":");
+    b.push_u64(line);
+    b.push_str("}");
+    write_buf(b.view_of(), mut out)
+}
+
+// ---- Line splitting and Myers diff ---------------------------------------
+
+priv fn split_lines(data: [u8]) -> Vec<Line> {
+    let lines = Vec.new<Line>();
+    if data.len() == 0u64 { return lines };
+    let start = 0u64;
+    let i = 0u64;
+    while i < data.len() {
+        if data[i] == '\n' {
+            lines.push(Line { start: start, end: i, has_newline: true });
+            start = i + 1u64
+        };
+        i += 1u64
+    };
+    if start < data.len() {
+        lines.push(Line { start: start, end: data.len(), has_newline: false })
+    };
+    lines
+}
+
+priv fn lines_equal(old_data: [u8], old_line: Line, new_data: [u8], new_line: Line) -> bool {
+    if old_line.has_newline != new_line.has_newline { return false }
+    let old_len = old_line.end - old_line.start;
+    let new_len = new_line.end - new_line.start;
+    if old_len != new_len { return false }
+    let i = 0u64;
+    while i < old_len {
+        if old_data[old_line.start + i] != new_data[new_line.start + i] { return false }
+        i += 1u64
+    };
+    true
+}
+
+priv fn is_change(op: Op) -> bool {
+    match op {
+        .Equal(_, _) => false,
+        _ => true,
+    }
+}
+
+priv fn compute_ops(old_data: [u8], old_lines: Vec<Line>,
+                    new_data: [u8], new_lines: Vec<Line>) -> Vec<Op> {
+    let n = old_lines.len();
+    let m = new_lines.len();
+    let ops = Vec.new<Op>();
+    if n == 0u64 {
+        let j = 0u64;
+        while j < m {
+            ops.push(Op.Insert(j));
+            j += 1u64
+        };
+        return ops
+    };
+    if m == 0u64 {
+        let i = 0u64;
+        while i < n {
+            ops.push(Op.Delete(i));
+            i += 1u64
+        };
+        return ops
+    };
+
+    let max_d = n + m;
+    let offset = max_d.to_i64() + 1i64;
+    let v_size = max_d * 2u64 + 3u64;
+    let v = Vec.new<u64>();
+    let vi = 0u64;
+    while vi < v_size {
+        v.push(0u64);
+        vi += 1u64
+    };
+    let trace = Vec.new<u32>();
+    let limit = if max_d < MAX_EDIT_DISTANCE { max_d } else { MAX_EDIT_DISTANCE };
+    let found = false;
+    let final_d = 0u64;
+    let d = 0u64;
+    while d <= limit && !found {
+        let di = d.to_i64();
+        let k0 = 0i64 - di;
+        let k = k0;
+        while k <= di {
+            let idx = (k + offset).to_u64();
+            let advance = if k == k0 ||
+                (k != di && v[(k - 1i64 + offset).to_u64()] < v[(k + 1i64 + offset).to_u64()]) {
+                v[(k + 1i64 + offset).to_u64()]
+            } else {
+                v[(k - 1i64 + offset).to_u64()] + 1u64
+            };
+            let x = advance;
+            let y_i = x.to_i64() - k;
+            let y_start = if y_i < 0i64 { 0u64 } else { y_i.to_u64() };
+            let y = y_start;
+            while x < n && y < m &&
+                lines_equal(old_data, old_lines[x], new_data, new_lines[y]) {
+                x += 1u64;
+                y += 1u64
+            };
+            v[idx] = x;
+            if x >= n && y >= m { found = true };
+            k += 2i64
+        };
+        let band_k = k0;
+        while band_k <= di {
+            trace.push(v[(band_k + offset).to_u64()].to_u32());
+            band_k += 1i64
+        };
+        if found {
+            final_d = d;
+            break
+        };
+        d += 1u64
+    };
+
+    if !found {
+        let i = 0u64;
+        while i < n {
+            ops.push(Op.Delete(i));
+            i += 1u64
+        };
+        let j = 0u64;
+        while j < m {
+            ops.push(Op.Insert(j));
+            j += 1u64
+        };
+        return ops
+    };
+
+    let x = n;
+    let y = m;
+    let d_cur = final_d;
+    while d_cur > 0u64 {
+        let di = d_cur.to_i64();
+        let base = d_cur * d_cur;
+        let k = x.to_i64() - y.to_i64();
+        let k0 = 0i64 - di;
+        let prev_k = if k == k0 {
+            k + 1i64
+        } else if k == di {
+            k - 1i64
+        } else {
+            let left_i = base + (k - 1i64 + di).to_u64();
+            let right_i = base + (k + 1i64 + di).to_u64();
+            if trace[left_i] < trace[right_i] { k + 1i64 } else { k - 1i64 }
+        };
+        let prev_x = trace[base + (prev_k + di).to_u64()].to_u64();
+        let prev_y_i = prev_x.to_i64() - prev_k;
+        let prev_y = if prev_y_i < 0i64 { 0u64 } else { prev_y_i.to_u64() };
+        while x > prev_x && y > prev_y {
+            ops.push(Op.Equal(x - 1u64, y - 1u64));
+            x -= 1u64;
+            y -= 1u64
+        };
+        if x == prev_x {
+            ops.push(Op.Insert(y - 1u64));
+            y -= 1u64
+        } else {
+            ops.push(Op.Delete(x - 1u64));
+            x -= 1u64
+        };
+        d_cur -= 1u64
+    };
+    while x > 0u64 && y > 0u64 {
+        ops.push(Op.Equal(x - 1u64, y - 1u64));
+        x -= 1u64;
+        y -= 1u64
+    };
+    while x > 0u64 {
+        ops.push(Op.Delete(x - 1u64));
+        x -= 1u64
+    };
+    while y > 0u64 {
+        ops.push(Op.Insert(y - 1u64));
+        y -= 1u64
+    };
+    ops.reverse();
+    ops
+}
+
+priv fn diff_counts(ops: Vec<Op>) -> (u64, u64, u64) {
+    let added = 0u64;
+    let removed = 0u64;
+    let unchanged = 0u64;
+    let i = 0u64;
+    while i < ops.len() {
+        let op = ops[i];
+        if op is .Equal(_, _) {
+            unchanged += 1u64
+        } else if op is .Delete(_) {
+            removed += 1u64
+        } else {
+            added += 1u64
+        };
+        i += 1u64
+    };
+    (added, removed, unchanged)
+}
+
+// ---- Hunk construction ---------------------------------------------------
+
+priv fn push_hunk(ops: Vec<Op>, old_pref: Vec<u64>, new_pref: Vec<u64>,
+                  start: u64, end: u64, mut hunks: Vec<Hunk>) {
+    let old_before = old_pref[start];
+    let new_before = new_pref[start];
+    let old_count = old_pref[end] - old_pref[start];
+    let new_count = new_pref[end] - new_pref[start];
+    let old_start = if old_count > 0u64 { old_before + 1u64 } else { old_before };
+    let new_start = if new_count > 0u64 { new_before + 1u64 } else { new_before };
+    let added = 0u64;
+    let removed = 0u64;
+    let i = start;
+    while i < end {
+        let op = ops[i];
+        if op is .Delete(_) {
+            removed += 1u64
+        } else if op is .Insert(_) {
+            added += 1u64
+        };
+        i += 1u64
+    };
+    hunks.push(Hunk {
+        start: start,
+        end: end,
+        old_start: old_start,
+        old_count: old_count,
+        new_start: new_start,
+        new_count: new_count,
+        added: added,
+        removed: removed,
+    })
+}
+
+priv fn build_hunks(ops: Vec<Op>, context: u64) -> Vec<Hunk> {
+    let hunks = Vec.new<Hunk>();
+    let total = ops.len();
+    if total == 0u64 { return hunks };
+    let ctx = if context > total { total } else { context };
+    let old_pref = Vec.new<u64>();
+    let new_pref = Vec.new<u64>();
+    old_pref.push(0u64);
+    new_pref.push(0u64);
+    let oc = 0u64;
+    let nc = 0u64;
+    let p = 0u64;
+    while p < total {
+        let op = ops[p];
+        if op is .Equal(_, _) {
+            oc += 1u64;
+            nc += 1u64
+        } else if op is .Delete(_) {
+            oc += 1u64
+        } else {
+            nc += 1u64
+        };
+        old_pref.push(oc);
+        new_pref.push(nc);
+        p += 1u64
+    };
+
+    let have = false;
+    let current_start = 0u64;
+    let current_end = 0u64;
+    let i = 0u64;
+    while i < total {
+        if is_change(ops[i]) {
+            let group_start = i;
+            let group_end = i + 1u64;
+            while group_end < total && is_change(ops[group_end]) {
+                group_end += 1u64
+            };
+            let hs = if group_start > ctx { group_start - ctx } else { 0u64 };
+            let tail = group_end + ctx;
+            let he = if tail < total { tail } else { total };
+            if !have {
+                current_start = hs;
+                current_end = he;
+                have = true
+            } else if hs <= current_end {
+                if he > current_end { current_end = he }
+            } else {
+                push_hunk(ops, old_pref, new_pref, current_start, current_end, mut hunks);
+                current_start = hs;
+                current_end = he
+            };
+            i = group_end
+        } else {
+            i += 1u64
+        }
+    };
+    if have {
+        push_hunk(ops, old_pref, new_pref, current_start, current_end, mut hunks)
+    };
+    hunks
+}
+
+// ---- Diff exports --------------------------------------------------------
+
+@export("line_diff")
+pub fn line_diff(old: [u8], new: [u8], context: u64, mut out: [u8]) -> u32 {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let ops = compute_ops(old, old_lines, new, new_lines);
+    let hunks = build_hunks(ops, context);
+    let (added, removed, unchanged) = diff_counts(ops);
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"added\":");
+    b.push_u64(added);
+    b.push_str(",\"removed\":");
+    b.push_u64(removed);
+    b.push_str(",\"unchanged\":");
+    b.push_u64(unchanged);
+    b.push_str(",\"changed\":");
+    if added > 0u64 || removed > 0u64 {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    };
+    b.push_str(",\"hunks\":[");
+    let hi = 0u64;
+    while hi < hunks.len() {
+        let h = hunks[hi];
+        if hi > 0u64 { b.push_byte(',') };
+        b.push_str("{\"oldStart\":");
+        b.push_u64(h.old_start);
+        b.push_str(",\"oldLines\":");
+        b.push_u64(h.old_count);
+        b.push_str(",\"newStart\":");
+        b.push_u64(h.new_start);
+        b.push_str(",\"newLines\":");
+        b.push_u64(h.new_count);
+        b.push_str(",\"added\":");
+        b.push_u64(h.added);
+        b.push_str(",\"removed\":");
+        b.push_u64(h.removed);
+        b.push_byte('}');
+        hi += 1u64
+    };
+    b.push_str("]}");
+    write_buf(b.view_of(), mut out)
+}
+
+@export("line_ops")
+pub fn line_ops(old: [u8], new: [u8], mut out: [u8]) -> u32 {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let ops = compute_ops(old, old_lines, new, new_lines);
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"ops\":[");
+    let i = 0u64;
+    while i < ops.len() {
+        if i > 0u64 { b.push_byte(',') };
+        let op = ops[i];
+        if op is .Equal(o, n) {
+            b.push_str("{\"t\":\"=\",\"old\":");
+            b.push_u64(o + 1u64);
+            b.push_str(",\"new\":");
+            b.push_u64(n + 1u64);
+            b.push_byte('}')
+        } else if op is .Delete(o) {
+            b.push_str("{\"t\":\"-\",\"old\":");
+            b.push_u64(o + 1u64);
+            b.push_byte('}')
+        } else if op is .Insert(n) {
+            b.push_str("{\"t\":\"+\",\"new\":");
+            b.push_u64(n + 1u64);
+            b.push_byte('}')
+        };
+        i += 1u64
+    };
+    b.push_str("]}");
+    write_buf(b.view_of(), mut out)
+}
+
+priv fn emit_prefixed_line(mut b: std.bytes.Bytes, prefix: u8,
+                           data: [u8], line: Line) {
+    b.push_byte(prefix);
+    b.push_bytes(data[line.start..line.end]);
+    b.push_byte('\n');
+    if !line.has_newline {
+        b.push_bytes(NO_NEWLINE_MARKER);
+        b.push_byte('\n')
+    }
+}
+
+@export("unified_diff")
+pub fn unified_diff(old: [u8], new: [u8], context: u64,
+                    old_label: [u8], new_label: [u8],
+                    mut out: [u8]) -> u32 {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    let ops = compute_ops(old, old_lines, new, new_lines);
+    let (added, removed, _unchanged) = diff_counts(ops);
+    if added == 0u64 && removed == 0u64 {
+        return write_buf(b"", mut out)
+    };
+    let hunks = build_hunks(ops, context);
+    let b = std.bytes.Bytes.new();
+    b.push_str("--- ");
+    if old_label.len() == 0u64 { b.push_str("a") } else { b.push_bytes(old_label) };
+    b.push_byte('\n');
+    b.push_str("+++ ");
+    if new_label.len() == 0u64 { b.push_str("b") } else { b.push_bytes(new_label) };
+    b.push_byte('\n');
+    let hi = 0u64;
+    while hi < hunks.len() {
+        let h = hunks[hi];
+        b.push_str("@@ -");
+        b.push_u64(h.old_start);
+        b.push_byte(',');
+        b.push_u64(h.old_count);
+        b.push_str(" +");
+        b.push_u64(h.new_start);
+        b.push_byte(',');
+        b.push_u64(h.new_count);
+        b.push_str(" @@\n");
+        let oi = h.start;
+        while oi < h.end {
+            let op = ops[oi];
+            if op is .Equal(old_idx, new_idx) {
+                emit_prefixed_line(mut b, ' ', old, old_lines[old_idx])
+            } else if op is .Delete(old_idx) {
+                emit_prefixed_line(mut b, '-', old, old_lines[old_idx])
+            } else if op is .Insert(new_idx) {
+                emit_prefixed_line(mut b, '+', new, new_lines[new_idx])
+            };
+            oi += 1u64
+        };
+        hi += 1u64
+    };
+    write_buf(b.view_of(), mut out)
+}
+
+// ---- Unified patch application -------------------------------------------
+
+priv fn parse_dec_at(data: [u8], start: u64) -> Num {
+    let p = start;
+    let value = 0u64;
+    let digits = 0u64;
+    let ok = true;
+    while p < data.len() && data[p] >= 48u8 && data[p] <= 57u8 {
+        let d = (data[p] - 48u8).to_u64();
+        if value > (18446744073709551615u64 - d) / 10u64 {
+            ok = false;
+            break
+        };
+        value = value * 10u64 + d;
+        p += 1u64;
+        digits += 1u64
+    };
+    if digits == 0u64 { ok = false };
+    Num { value: value, next: p, ok: ok }
+}
+
+priv fn bad_header_result() -> HunkHeader {
+    HunkHeader { ok: false, old_start: 0u64, old_count: 0u64,
+        new_start: 0u64, new_count: 0u64 }
+}
+
+priv fn parse_hunk_header(line: [u8]) -> HunkHeader {
+    if !bytes_starts_with(line, b"@@ -") { return bad_header_result() };
+    let p = 4u64;
+    let a = parse_dec_at(line, p);
+    if !a.ok { return bad_header_result() };
+    let old_start = a.value;
+    p = a.next;
+    let old_count = 1u64;
+    if p < line.len() && line[p] == ',' {
+        let b = parse_dec_at(line, p + 1u64);
+        if !b.ok { return bad_header_result() };
+        old_count = b.value;
+        p = b.next
+    };
+    if p + 2u64 > line.len() || line[p] != ' ' || line[p + 1u64] != '+' {
+        return bad_header_result()
+    };
+    p += 2u64;
+    let c = parse_dec_at(line, p);
+    if !c.ok { return bad_header_result() };
+    let new_start = c.value;
+    p = c.next;
+    let new_count = 1u64;
+    if p < line.len() && line[p] == ',' {
+        let d = parse_dec_at(line, p + 1u64);
+        if !d.ok { return bad_header_result() };
+        new_count = d.value;
+        p = d.next
+    };
+    if p + 3u64 > line.len() || line[p] != ' ' ||
+        line[p + 1u64] != '@' || line[p + 2u64] != '@' {
+        return bad_header_result()
+    };
+    HunkHeader { ok: true, old_start: old_start, old_count: old_count,
+        new_start: new_start, new_count: new_count }
+}
+
+priv fn patch_header_line(line: [u8]) -> bool {
+    bytes_starts_with(line, b"--- ") ||
+        bytes_starts_with(line, b"+++ ") ||
+        bytes_starts_with(line, b"diff ") ||
+        bytes_starts_with(line, b"index ") ||
+        bytes_starts_with(line, b"new file") ||
+        bytes_starts_with(line, b"deleted file") ||
+        bytes_starts_with(line, b"similarity") ||
+        bytes_starts_with(line, b"rename ") ||
+        bytes_starts_with(line, b"old mode") ||
+        bytes_starts_with(line, b"new mode")
+}
+
+@export("apply_patch")
+pub fn apply_patch(base: [u8], patch: [u8], mut out: [u8]) -> u32 {
+    let base_lines = split_lines(base);
+    let patch_lines = split_lines(patch);
+    let emitted = Vec.new<EmitLine>();
+    let src = 0u64;
+    let pidx = 0u64;
+    let hunk_no = 0u64;
+    let seen_hunk = false;
+    while pidx < patch_lines.len() {
+        let pline = patch_lines[pidx];
+        let line = patch[pline.start..pline.end];
+        if bytes_starts_with(line, b"@@") {
+            let hdr = parse_hunk_header(line);
+            if !hdr.ok {
+                return write_error("bad_header", hunk_no + 1u64, pidx + 1u64, mut out)
+            };
+            hunk_no += 1u64;
+            seen_hunk = true;
+            let header_line_no = pidx;
+            pidx += 1u64;
+            let body = Vec.new<HunkLine>();
+            let body_error = false;
+            while pidx < patch_lines.len() {
+                let bl = patch_lines[pidx];
+                let bline = patch[bl.start..bl.end];
+                if bytes_starts_with(bline, b"@@") { break };
+                if bline.len() == 0u64 {
+                    return write_error("malformed_hunk", hunk_no, pidx + 1u64, mut out)
+                };
+                let c = bline[0];
+                if c == ' ' || c == '-' || c == '+' {
+                    body.push(HunkLine { kind: c, start: bl.start + 1u64,
+                        end: bl.end, has_newline: true });
+                    pidx += 1u64
+                } else if c == '\\' {
+                    if !bytes_eq(bline, NO_NEWLINE_MARKER) || body.len() == 0u64 {
+                        return write_error("malformed_hunk", hunk_no, pidx + 1u64, mut out)
+                    };
+                    let last = body.len() - 1u64;
+                    let prev = body[last];
+                    body[last] = HunkLine { kind: prev.kind, start: prev.start,
+                        end: prev.end, has_newline: false };
+                    pidx += 1u64
+                } else {
+                    return write_error("malformed_hunk", hunk_no, pidx + 1u64, mut out)
+                }
+            };
+            if body_error {
+                return write_error("malformed_hunk", hunk_no, header_line_no + 1u64, mut out)
+            };
+            let body_old = 0u64;
+            let body_new = 0u64;
+            let bi = 0u64;
+            while bi < body.len() {
+                let kind = body[bi].kind;
+                if kind == ' ' {
+                    body_old += 1u64;
+                    body_new += 1u64
+                } else if kind == '-' {
+                    body_old += 1u64
+                } else {
+                    body_new += 1u64
+                };
+                bi += 1u64
+            };
+            if body_old != hdr.old_count || body_new != hdr.new_count {
+                return write_error("count_mismatch", hunk_no, header_line_no + 1u64, mut out)
+            };
+            if hdr.old_count > 0u64 && hdr.old_start == 0u64 {
+                return write_error("bad_header", hunk_no, header_line_no + 1u64, mut out)
+            };
+            let prefix_end = if hdr.old_count == 0u64 {
+                hdr.old_start
+            } else {
+                hdr.old_start - 1u64
+            };
+            if prefix_end < src {
+                return write_error("hunk_out_of_order", hunk_no, header_line_no + 1u64, mut out)
+            };
+            if prefix_end > base_lines.len() {
+                return write_error("hunk_out_of_range", hunk_no, header_line_no + 1u64, mut out)
+            };
+            while src < prefix_end {
+                let bl = base_lines[src];
+                emitted.push(EmitLine { source: 0u8, start: bl.start,
+                    end: bl.end, has_newline: bl.has_newline });
+                src += 1u64
+            };
+            bi = 0u64;
+            while bi < body.len() {
+                let item = body[bi];
+                if item.kind == '+' {
+                    emitted.push(EmitLine { source: 1u8, start: item.start,
+                        end: item.end, has_newline: item.has_newline })
+                } else {
+                    if src >= base_lines.len() {
+                        return write_error("context_mismatch", hunk_no, src + 1u64, mut out)
+                    };
+                    let bl = base_lines[src];
+                    let base_slice = base[bl.start..bl.end];
+                    let body_slice = patch[item.start..item.end];
+                    if !bytes_eq(base_slice, body_slice) ||
+                        bl.has_newline != item.has_newline {
+                        return write_error("context_mismatch", hunk_no, src + 1u64, mut out)
+                    };
+                    if item.kind == ' ' {
+                        emitted.push(EmitLine { source: 0u8, start: bl.start,
+                            end: bl.end, has_newline: bl.has_newline })
+                    };
+                    src += 1u64
+                };
+                bi += 1u64
+            }
+        } else if !seen_hunk && patch_header_line(line) {
+            pidx += 1u64
+        } else if !seen_hunk && line.len() == 0u64 {
+            pidx += 1u64
+        } else if !seen_hunk {
+            return write_error("malformed_patch", 0u64, pidx + 1u64, mut out)
+        } else {
+            return write_error("malformed_patch", hunk_no, pidx + 1u64, mut out)
+        }
+    };
+
+    while src < base_lines.len() {
+        let bl = base_lines[src];
+        emitted.push(EmitLine { source: 0u8, start: bl.start,
+            end: bl.end, has_newline: bl.has_newline });
+        src += 1u64
+    };
+    let out_text = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < emitted.len() {
+        let e = emitted[i];
+        if i + 1u64 < emitted.len() && !e.has_newline {
+            return write_error("malformed_hunk", hunk_no, i + 1u64, mut out)
+        };
+        if e.source == 0u8 {
+            out_text.push_bytes(base[e.start..e.end])
+        } else {
+            out_text.push_bytes(patch[e.start..e.end])
+        };
+        if e.has_newline { out_text.push_byte('\n') };
+        i += 1u64
+    };
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"ok\":true,\"text\":\"");
+    push_json_bytes(mut b, out_text.view_of());
+    b.push_str("\"}");
+    write_buf(b.view_of(), mut out)
+}
+
+// ---- Conflict marker detection -------------------------------------------
+
+priv fn marker_kind(line: [u8]) -> u8 {
+    if line.len() < 7u64 { return 0u8 };
+    let is_start = line[0] == '<' && line[1] == '<' && line[2] == '<' &&
+        line[3] == '<' && line[4] == '<' && line[5] == '<' && line[6] == '<';
+    let is_sep = line[0] == '=' && line[1] == '=' && line[2] == '=' &&
+        line[3] == '=' && line[4] == '=' && line[5] == '=' && line[6] == '=';
+    let is_end = line[0] == '>' && line[1] == '>' && line[2] == '>' &&
+        line[3] == '>' && line[4] == '>' && line[5] == '>' && line[6] == '>';
+    if !is_start && !is_sep && !is_end { return 0u8 };
+    if line.len() > 7u64 {
+        let rest = line[7];
+        if rest != ' ' && rest != '\t' && rest != '\r' { return 0u8 }
+    };
+    if is_start { 1u8 } else if is_sep { 2u8 } else { 3u8 }
+}
+
+priv fn scan_conflicts(text: [u8]) -> ConflictReport {
+    let lines = split_lines(text);
+    let markers = Vec.new<Marker>();
+    let conflicts = 0u64;
+    let complete = 0u64;
+    let malformed = 0u64;
+    let unclosed = 0u64;
+    let state = 0u8;
+    let i = 0u64;
+    while i < lines.len() {
+        let line = text[lines[i].start..lines[i].end];
+        let kind = marker_kind(line);
+        if kind != 0u8 {
+            markers.push(Marker { kind: kind, line: i + 1u64 });
+            if kind == 1u8 {
+                conflicts += 1u64;
+                if state != 0u8 { malformed += 1u64 };
+                state = 1u8
+            } else if kind == 2u8 {
+                if state == 1u8 {
+                    state = 2u8
+                } else {
+                    malformed += 1u64
+                }
+            } else {
+                if state == 2u8 {
+                    complete += 1u64;
+                    state = 0u8
+                } else {
+                    malformed += 1u64;
+                    if state == 1u8 { state = 0u8 }
+                }
+            }
+        };
+        i += 1u64
+    };
+    if state != 0u8 { unclosed = 1u64 };
+    ConflictReport { conflicts: conflicts, complete: complete,
+        malformed: malformed, unclosed: unclosed, markers: markers }
+}
+
+@export("detect_conflicts")
+pub fn detect_conflicts(text: [u8], mut out: [u8]) -> u32 {
+    let report = scan_conflicts(text);
+    let b = std.bytes.Bytes.new();
+    b.push_str("{\"conflicts\":");
+    b.push_u64(report.conflicts);
+    b.push_str(",\"complete\":");
+    b.push_u64(report.complete);
+    b.push_str(",\"malformed\":");
+    b.push_u64(report.malformed);
+    b.push_str(",\"unclosed\":");
+    b.push_u64(report.unclosed);
+    b.push_str(",\"markerCount\":");
+    b.push_u64(report.markers.len());
+    b.push_str(",\"markers\":[");
+    let i = 0u64;
+    while i < report.markers.len() {
+        let m = report.markers[i];
+        if i > 0u64 { b.push_byte(',') };
+        b.push_str("{\"kind\":\"");
+        if m.kind == 1u8 { b.push_str("start") }
+        else if m.kind == 2u8 { b.push_str("separator") }
+        else { b.push_str("end") };
+        b.push_str("\",\"line\":");
+        b.push_u64(m.line);
+        b.push_byte('}');
+        i += 1u64
+    };
+    b.push_str("]}");
+    write_buf(b.view_of(), mut out)
+}
+
+@export("has_conflicts")
+pub fn has_conflicts(text: [u8]) -> bool {
+    let report = scan_conflicts(text);
+    report.markers.len() > 0u64
+}
+
+@export("conflict_count")
+pub fn conflict_count(text: [u8]) -> u64 {
+    let report = scan_conflicts(text);
+    report.conflicts
+}
+
+// ---- Whitespace normalizers ----------------------------------------------
+
+priv fn append_eol(mut b: std.bytes.Bytes, text: [u8]) {
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == '\r' {
+            if i + 1u64 < text.len() && text[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            };
+            b.push_byte('\n')
+        } else {
+            b.push_byte(c);
+            i += 1u64
+        }
+    }
+}
+
+priv fn append_trimmed(mut b: std.bytes.Bytes, text: [u8]) {
+    let i = 0u64;
+    while i < text.len() {
+        let start = i;
+        while i < text.len() && text[i] != '\n' { i += 1u64 };
+        let line_end = i;
+        let has_cr = line_end > start && text[line_end - 1u64] == '\r';
+        let content_end = if has_cr { line_end - 1u64 } else { line_end };
+        let trim_end = content_end;
+        while trim_end > start &&
+            (text[trim_end - 1u64] == ' ' || text[trim_end - 1u64] == '\t') {
+            trim_end -= 1u64
+        };
+        b.push_bytes(text[start..trim_end]);
+        if has_cr { b.push_byte('\r') };
+        if i < text.len() {
+            b.push_byte('\n');
+            i += 1u64
+        }
+    }
+}
+
+priv fn append_indented(mut b: std.bytes.Bytes, text: [u8], tab_width: u64) {
+    let width = if tab_width == 0u64 { 4u64 }
+        else if tab_width > 64u64 { 64u64 }
+        else { tab_width };
+    let i = 0u64;
+    while i < text.len() {
+        let col = 0u64;
+        let in_indent = true;
+        while i < text.len() {
+            let c = text[i];
+            if c == '\n' {
+                b.push_byte('\n');
+                i += 1u64;
+                break
+            } else if in_indent && c == ' ' {
+                b.push_byte(' ');
+                col += 1u64;
+                i += 1u64
+            } else if in_indent && c == '\t' {
+                let add = width - (col % width);
+                let k = 0u64;
+                while k < add {
+                    b.push_byte(' ');
+                    k += 1u64
+                };
+                col += add;
+                i += 1u64
+            } else {
+                in_indent = false;
+                b.push_byte(c);
+                i += 1u64
+            }
+        }
+    }
+}
+
+@export("normalize_line_endings")
+pub fn normalize_line_endings(text: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    append_eol(mut b, text);
+    write_buf(b.view_of(), mut out)
+}
+
+@export("trim_trailing_whitespace")
+pub fn trim_trailing_whitespace(text: [u8], mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    append_trimmed(mut b, text);
+    write_buf(b.view_of(), mut out)
+}
+
+@export("normalize_indentation")
+pub fn normalize_indentation(text: [u8], tab_width: u64, mut out: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new();
+    append_indented(mut b, text, tab_width);
+    write_buf(b.view_of(), mut out)
+}
+
+@export("normalize_whitespace")
+pub fn normalize_whitespace(text: [u8], flags: u64, tab_width: u64,
+                            mut out: [u8]) -> u32 {
+    let current = std.bytes.Bytes.new();
+    current.push_bytes(text);
+    if (flags & NORMALIZE_EOL) != 0u64 {
+        let next = std.bytes.Bytes.new();
+        append_eol(mut next, current.view_of());
+        current = next
+    };
+    if (flags & NORMALIZE_TRIM) != 0u64 {
+        let next = std.bytes.Bytes.new();
+        append_trimmed(mut next, current.view_of());
+        current = next
+    };
+    if (flags & NORMALIZE_INDENT) != 0u64 {
+        let next = std.bytes.Bytes.new();
+        append_indented(mut next, current.view_of(), tab_width);
+        current = next
+    };
+    write_buf(current.view_of(), mut out)
+}

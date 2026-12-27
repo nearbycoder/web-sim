@@ -1,0 +1,764 @@
+// Pure zero-unsafe, zero-host-import Studio host device and emulator helpers.
+// Extracted from studio/host/device.mjs and studio/host/emulator.mjs: device
+// discovery normalization, route/session guards, grant and debugger state,
+// boot/ready status parsing and emulator port/session validation.
+namespace studio_host_device;
+
+const MAX_DEVICE_ID: u64 = 180u64;
+const MAX_BREAKPOINTS: u64 = 64u64;
+const GRANT_LIFETIME_MS: u64 = 1800000u64;
+const EMULATOR_IDLE_MS: u64 = 600000u64;
+const EMULATOR_START_TIMEOUT_MS: u64 = 10000u64;
+const MAX_DEBUFFERED: u64 = 1048576u64;
+const MAX_ADB_RECORDS: u64 = 64u64;
+
+fn equal(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn span_eq(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> bool {
+    if a_end - a_start != b_end - b_start { return false }
+    let n = a_end - a_start;
+    let i = 0u64;
+    while i < n {
+        if a[a_start + i] != b[b_start + i] { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+fn span_eq_text(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn write_str(text: str, mut out: [u8]) -> u32 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() };
+    for i in 0..n { out[i] = text.byte(i) };
+    n.to_u32()
+}
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let n = if data.len() < out.len() { data.len() } else { out.len() };
+    for i in 0..n { out[i] = data[i] };
+    n.to_u32()
+}
+
+fn put_out(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_str(mut out: [u8], pos: u64, text: str) -> u64 {
+    let p = pos;
+    for i in 0..text.len() {
+        if p < out.len() { p = put_out(mut out, p, text.byte(i)) }
+    };
+    p
+}
+
+fn put_bytes(mut out: [u8], pos: u64, data: [u8]) -> u64 {
+    let p = pos;
+    for i in 0..data.len() {
+        if p < out.len() { p = put_out(mut out, p, data[i]) }
+    };
+    p
+}
+
+fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+fn starts_with(data: [u8], prefix: str) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix.byte(i) { return false }
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Limits, discovery normalization and device selection
+
+@export("grant_lifetime_ms")
+pub fn grant_lifetime_ms() -> u64 { GRANT_LIFETIME_MS }
+
+@export("emulator_idle_ms")
+pub fn emulator_idle_ms() -> u64 { EMULATOR_IDLE_MS }
+
+@export("emulator_start_timeout_ms")
+pub fn emulator_start_timeout_ms() -> u64 { EMULATOR_START_TIMEOUT_MS }
+
+@export("device_selected_valid")
+pub fn device_selected_valid(present: bool, device: [u8]) -> bool {
+    if !present { return true }
+    device.len() >= 1u64 && device.len() <= MAX_DEVICE_ID
+}
+
+@export("device_selection_valid")
+pub fn device_selection_valid(present: bool, device: [u8]) -> bool {
+    device_selected_valid(present, device)
+}
+
+fn serial_byte_valid(b: u8, first: bool) -> bool {
+    if is_alnum(b) { return true }
+    !first && (b == 46u8 || b == 95u8 || b == 45u8)
+}
+
+@export("device_id_valid")
+pub fn device_id_valid(id: [u8]) -> bool {
+    let n = id.len();
+    if n < 1u64 || n > 255u64 { return false }
+    if !is_alnum(id[0]) { return false }
+    let i = 1u64;
+    while i < n {
+        if !serial_byte_valid(id[i], false) { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+fn list_contains(list: [u8], data: [u8]) -> bool {
+    let pos = 0u64;
+    let n = data.len();
+    while pos <= list.len() {
+        let end = pos;
+        while end < list.len() && list[end] != 0u8 { end = end + 1u64 }
+        if end - pos == n {
+            let same = true;
+            let i = 0u64;
+            while i < n {
+                if list[pos + i] != data[i] {
+                    same = false;
+                    break
+                };
+                i = i + 1u64
+            };
+            if same { return true }
+        };
+        if end >= list.len() { return false }
+        pos = end + 1u64
+    };
+    false
+}
+
+@export("managed_contains")
+pub fn managed_contains(id: [u8], managed: [u8]) -> bool {
+    list_contains(managed, id)
+}
+
+@export("device_visible")
+pub fn device_visible(id: [u8], managed: [u8]) -> bool {
+    !list_contains(managed, id)
+}
+
+@export("filter_managed")
+pub fn filter_managed(ids: [u8], managed: [u8], mut out: [u8]) -> u32 {
+    let used = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= ids.len() {
+        let at_end = i == ids.len();
+        if at_end || ids[i] == 0u8 {
+            if i > start && span_visible(ids, start, i, managed) {
+                if used > 0u64 && used < out.len() {
+                    out[used] = 0u8;
+                    used = used + 1u64
+                };
+                let k = start;
+                while k < i && used < out.len() {
+                    out[used] = ids[k];
+                    used = used + 1u64;
+                    k = k + 1u64
+                }
+            };
+            start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    used.to_u32()
+}
+
+fn span_visible(data: [u8], start: u64, end: u64, managed: [u8]) -> bool {
+    let pos = 0u64;
+    while pos <= managed.len() {
+        let m_end = pos;
+        while m_end < managed.len() && managed[m_end] != 0u8 { m_end = m_end + 1u64 }
+        if span_eq(data, start, end, managed, pos, m_end) { return false }
+        if m_end >= managed.len() { return true }
+        pos = m_end + 1u64
+    };
+    true
+}
+
+fn contains_marker(data: [u8], start: u64, end: u64, marker: str) -> bool {
+    if end - start < marker.len() { return false }
+    let last = end - marker.len();
+    let i = start;
+    while i <= last {
+        if span_eq_text(data, i, i + marker.len(), marker) { return true }
+        i = i + 1u64
+    };
+    false
+}
+
+fn set_token_expand(data: [u8], start: u64, end: u64) -> u64 {
+    let s = start;
+    while s < end && !is_space(data[s]) { s = s + 1u64 };
+    s
+}
+
+fn emulator_id_span(data: [u8], start: u64, end: u64) -> bool {
+    if end - start <= 9u64 { return false }
+    if !span_eq_text(data, start, start + 9u64, "emulator-") { return false }
+    let i = start + 9u64;
+    while i < end {
+        if !is_digit(data[i]) { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+fn write_json_slice(data: [u8], start: u64, end: u64, mut out: [u8], pos: u64, underscores: bool) -> u64 {
+    let p = pos;
+    let i = start;
+    while i < end && p < out.len() {
+        let b = if underscores && data[i] == 95u8 { 32u8 } else { data[i] };
+        if b == 34u8 || b == 92u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, b)
+        } else if b == 10u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 110u8)
+        } else if b == 13u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 114u8)
+        } else if b == 9u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 116u8)
+        } else if b < 32u8 {
+            p = put_out(mut out, p, 32u8)
+        } else {
+            p = put_out(mut out, p, b)
+        };
+        i = i + 1u64
+    };
+    p
+}
+
+// Normalize an `adb devices -l` listing into the JSON array consumed by the
+// Studio device picker. Only authorized online devices survive; duplicate,
+// offline, TLS and malformed serials are removed or rejected.
+@export("parse_adb_devices")
+pub fn parse_adb_devices(listing: [u8], mut out: [u8]) -> u32 {
+    let id_s = [0u64; 64];
+    let id_e = [0u64; 64];
+    let name_s = [0u64; 64];
+    let name_e = [0u64; 64];
+    let flags = [0u64; 64];
+    let count = 0u64;
+    let line_start = 0u64;
+    let i = 0u64;
+    while i <= listing.len() {
+        let at_end = i == listing.len();
+        if at_end || listing[i] == 10u8 {
+            let line_end = i;
+            if line_end > line_start && listing[line_end - 1u64] == 13u8 {
+                line_end = line_end - 1u64
+            };
+            let p = line_start;
+            while p < line_end && is_space(listing[p]) { p = p + 1u64 };
+            if p < line_end {
+                let id_start = p;
+                let id_end = set_token_expand(listing, p, line_end);
+                if id_end > id_start && serial_span_valid(listing, id_start, id_end) &&
+                    !contains_marker(listing, id_start, id_end, "_adb-tls-") {
+                    let state_start = id_end;
+                    while state_start < line_end && is_space(listing[state_start]) {
+                        state_start = state_start + 1u64
+                    };
+                    if state_start < line_end {
+                        let state_end = set_token_expand(listing, state_start, line_end);
+                        let is_device = span_eq_text(listing, state_start, state_end, "device");
+                        let model_s = id_start;
+                        let model_e = id_end;
+                        let found_model = false;
+                        let token = state_end;
+                        while token < line_end {
+                            while token < line_end && is_space(listing[token]) { token = token + 1u64 };
+                            if token < line_end {
+                                let token_end = set_token_expand(listing, token, line_end);
+                                if !found_model && token_end - token > 6u64 &&
+                                    span_eq_text(listing, token, token + 6u64, "model:") {
+                                    model_s = token + 6u64;
+                                    model_e = token_end;
+                                    found_model = true
+                                };
+                                token = token_end
+                            }
+                        };
+                        let existing = count;
+                        let j = 0u64;
+                        while j < count {
+                            if span_eq(listing, id_start, id_end, listing, id_s[j], id_e[j]) {
+                                existing = j;
+                                j = count
+                            } else {
+                                j = j + 1u64
+                            }
+                        };
+                        if existing < count {
+                            flags[existing] = 0u64
+                        } else if count < MAX_ADB_RECORDS {
+                            id_s[count] = id_start;
+                            id_e[count] = id_end;
+                            if found_model {
+                                name_s[count] = model_s;
+                                name_e[count] = model_e
+                            } else {
+                                name_s[count] = id_start;
+                                name_e[count] = id_end
+                            };
+                            let emulator = emulator_id_span(listing, id_start, id_end);
+                            flags[count] = (if is_device { 1u64 } else { 0u64 }) +
+                                (if emulator { 2u64 } else { 0u64 }) +
+                                (if found_model { 4u64 } else { 0u64 });
+                            count = count + 1u64
+                        }
+                    }
+                }
+            };
+            line_start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    let p = put_out(mut out, 0u64, 91u8);
+    let first = true;
+    let j = 0u64;
+    while j < count {
+        if (flags[j] & 1u64) != 0u64 {
+            if !first { p = put_out(mut out, p, 44u8) };
+            first = false;
+            p = put_str(mut out, p, "{\"id\":\"");
+            p = write_json_slice(listing, id_s[j], id_e[j], mut out, p, false);
+            p = put_str(mut out, p, "\",\"name\":\"");
+            p = write_json_slice(listing, name_s[j], name_e[j], mut out, p, (flags[j] & 4u64) != 0u64);
+            p = put_str(mut out, p, "\",\"emulator\":");
+            if (flags[j] & 2u64) != 0u64 {
+                p = put_str(mut out, p, "true")
+            } else {
+                p = put_str(mut out, p, "false")
+            };
+            p = put_out(mut out, p, 125u8)
+        };
+        j = j + 1u64
+    };
+    p = put_out(mut out, p, 93u8);
+    p.to_u32()
+}
+
+fn serial_span_valid(data: [u8], start: u64, end: u64) -> bool {
+    let n = end - start;
+    if n < 1u64 || n > 255u64 { return false }
+    if !is_alnum(data[start]) { return false }
+    let i = start + 1u64;
+    while i < end {
+        if !serial_byte_valid(data[i], false) { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+@export("normalize_adb_devices")
+pub fn normalize_adb_devices(listing: [u8], mut out: [u8]) -> u32 {
+    parse_adb_devices(listing, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Device route and debugger state guards
+
+// Guard codes: 0 ok, 1 stopped, 2 invalid device selection, 3 missing
+// confirmation, 4 emulator reserved by another session, 5 pending task.
+@export("device_guard")
+pub fn device_guard(closed: bool, device_valid: bool, confirm: bool,
+                    owner_matches: bool, pending: bool) -> u64 {
+    if closed { return 1u64 }
+    if !device_valid { return 2u64 }
+    if !confirm { return 3u64 }
+    if !owner_matches { return 4u64 }
+    if pending { return 5u64 }
+    0u64
+}
+
+@export("guard_status")
+pub fn guard_status(code: u64) -> u64 {
+    if code == 1u64 { return 503u64 }
+    if code == 3u64 { return 403u64 }
+    if code == 4u64 || code == 5u64 { return 409u64 }
+    if code == 0u64 { return 200u64 }
+    400u64
+}
+
+@export("guard_message")
+pub fn guard_message(code: u64, mut out: [u8]) -> u32 {
+    if code == 1u64 { return write_str("Studio has stopped.", mut out) }
+    if code == 2u64 { return write_str("Select a connected device.", mut out) }
+    if code == 3u64 { return write_str("Device builds must be started explicitly.", mut out) }
+    if code == 4u64 { return write_str("This emulator is reserved for its Studio session.", mut out) }
+    if code == 5u64 { return write_str("That device already has a pending task.", mut out) }
+    write_str("", mut out)
+}
+
+@export("install_build_valid")
+pub fn install_build_valid(platform: [u8], format: [u8], has_device: bool) -> bool {
+    equal(platform, "android") && equal(format, "apk") && has_device
+}
+
+@export("install_error")
+pub fn install_error(platform: [u8], format: [u8], has_device: bool, mut out: [u8]) -> u32 {
+    if install_build_valid(platform, format, has_device) { return write_str("", mut out) }
+    write_str("Build a debug APK and select an Android device.", mut out)
+}
+
+@export("task_key")
+pub fn task_key(has_device: bool, device: [u8], mut out: [u8]) -> u32 {
+    if has_device { return write_bytes(device, mut out) }
+    write_str("xcode", mut out)
+}
+
+@export("revoke_matches")
+pub fn revoke_matches(previous_device: [u8], previous_app: [u8],
+                      device: [u8], app: [u8]) -> bool {
+    bytes_eq(previous_device, device) && bytes_eq(previous_app, app)
+}
+
+@export("grant_expired")
+pub fn grant_expired(detached: bool, expires: u64, now: u64) -> bool {
+    !detached && expires <= now
+}
+
+@export("grant_valid")
+pub fn grant_valid(expires: u64, now: u64) -> bool {
+    expires > now
+}
+
+@export("grant_attach_error")
+pub fn grant_attach_error(present: bool, expires: u64, now: u64,
+                          detaching: bool, installing: bool,
+                          breakpoints_ok: bool, mut out: [u8]) -> u32 {
+    if !present || expires <= now {
+        return write_str("Install the current Android build before debugging.", mut out)
+    }
+    if installing {
+        return write_str("Wait for device installation to finish before debugging.", mut out)
+    }
+    if detaching {
+        return write_str("Another debugger is already using this build.", mut out)
+    }
+    if !breakpoints_ok {
+        return write_str("Choose at most 64 breakpoints.", mut out)
+    }
+    write_str("", mut out)
+}
+
+@export("breakpoints_valid")
+pub fn breakpoints_valid(is_array: bool, count: u64) -> bool {
+    is_array && count <= MAX_BREAKPOINTS
+}
+
+@export("attach_allowed")
+pub fn attach_allowed(action: [u8], has_session: bool, has_attaching: bool) -> bool {
+    equal(action, "attach") && !has_session && !has_attaching
+}
+
+@export("debugger_action_allowed")
+pub fn debugger_action_allowed(action: [u8]) -> bool {
+    equal(action, "resume") || equal(action, "pause") ||
+        equal(action, "step") || equal(action, "stop")
+}
+
+@export("debugger_action")
+pub fn debugger_action(action: [u8]) -> bool {
+    debugger_action_allowed(action)
+}
+
+@export("manage_allowed")
+pub fn manage_allowed(closed: bool, managed: bool, pending: bool) -> bool {
+    !closed && !managed && !pending
+}
+
+@export("debug_upgrade_allowed")
+pub fn debug_upgrade_allowed(closed: bool, clients: u64) -> bool {
+    !closed && clients < 4u64
+}
+
+@export("device_error")
+pub fn device_error(key: [u8], mut out: [u8]) -> u32 {
+    if equal(key, "stopped") { return write_str("Studio has stopped.", mut out) }
+    if equal(key, "binary") { return write_str("Unexpected debugger input.", mut out) }
+    if equal(key, "not_attached") { return write_str("The debugger is not attached.", mut out) }
+    if equal(key, "manage") { return write_str("The emulator is unavailable.", mut out) }
+    if equal(key, "unsupported") { return write_str("Unsupported device operation.", mut out) }
+    if equal(key, "install") { return write_str("Build a debug APK and select an Android device.", mut out) }
+    if equal(key, "project") { return write_str("Choose an iOS project.", mut out) }
+    write_str("", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Boot and ready status parsing
+
+fn trim_start(data: [u8]) -> u64 {
+    let start = 0u64;
+    while start < data.len() && is_space(data[start]) { start = start + 1u64 };
+    start
+}
+
+fn trim_end(data: [u8], start: u64) -> u64 {
+    let end = data.len();
+    while end > start && is_space(data[end - 1u64]) { end = end - 1u64 };
+    end
+}
+
+fn property_value_start(data: [u8], start: u64, end: u64) -> u64 {
+    let p = start;
+    let eq = start;
+    while p < end {
+        if data[p] == 61u8 { eq = p + 1u64 }
+        p = p + 1u64
+    };
+    if eq > start { eq } else { start }
+}
+
+@export("boot_property_ready")
+pub fn boot_property_ready(value: [u8]) -> bool {
+    let start = trim_start(value);
+    let end = trim_end(value, start);
+    if start >= end { return false }
+    let vstart = property_value_start(value, start, end);
+    while vstart < end && is_space(value[vstart]) { vstart = vstart + 1u64 };
+    let vend = trim_end(value, vstart);
+    vend > vstart && value[vstart] == 49u8 && vend - vstart == 1u64
+}
+
+@export("boot_ready")
+pub fn boot_ready(boot_completed: [u8], setup_complete: [u8]) -> bool {
+    boot_property_ready(boot_completed) && boot_property_ready(setup_complete)
+}
+
+// Boot phase: 0 waiting for device, 1 verifying identity, 2 booting, 3 ready.
+@export("boot_phase")
+pub fn boot_phase(device_listed: bool, verified: bool,
+                  boot_completed: [u8], setup_complete: [u8]) -> u64 {
+    if !device_listed { return 0u64 }
+    if !verified { return 1u64 }
+    if !boot_property_ready(boot_completed) { return 2u64 }
+    if !boot_property_ready(setup_complete) { return 2u64 }
+    3u64
+}
+
+@export("emulator_status_kind")
+pub fn emulator_status_kind(status: [u8]) -> u64 {
+    if equal(status, "progress") { return 1u64 }
+    if equal(status, "ready") { return 2u64 }
+    if equal(status, "error") { return 3u64 }
+    if equal(status, "wait") { return 4u64 }
+    if equal(status, "logs") { return 5u64 }
+    if equal(status, "accepted") { return 6u64 }
+    if equal(status, "end") { return 7u64 }
+    0u64
+}
+
+@export("emulator_display_name")
+pub fn emulator_display_name(target: [u8], mut out: [u8]) -> u32 {
+    let p = put_str(mut out, 0u64, "WebSim · Android ");
+    if starts_with(target, "android-") {
+        p = put_bytes(mut out, p, target[8u64..target.len()])
+    } else {
+        p = put_bytes(mut out, p, target)
+    };
+    p.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Emulator serial, port and session validation
+
+fn serial_port_span(data: [u8], start: u64, end: u64) -> u64 {
+    if end - start <= 9u64 { return 0u64 }
+    if !span_eq_text(data, start, start + 9u64, "emulator-") { return 0u64 }
+    let first = data[start + 9u64];
+    if first < 49u8 || first > 57u8 { return 0u64 }
+    let digits = end - start - 9u64;
+    if digits > 5u64 { return 0u64 }
+    let value = 0u64;
+    let i = start + 9u64;
+    while i < end {
+        if !is_digit(data[i]) { return 0u64 }
+        value = value * 10u64 + (data[i] - 48u8).to_u64();
+        i = i + 1u64
+    };
+    if value > 65535u64 { return 0u64 }
+    value
+}
+
+@export("emulator_serial_port")
+pub fn emulator_serial_port(serial: [u8]) -> u64 {
+    serial_port_span(serial, 0u64, serial.len())
+}
+
+@export("emulator_serial_valid")
+pub fn emulator_serial_valid(serial: [u8]) -> bool {
+    emulator_serial_port(serial) > 0u64
+}
+
+@export("emulator_session_port")
+pub fn emulator_session_port(port: u64) -> bool {
+    port >= 5554u64 && port < 5586u64 && (port % 2u64) == 0u64
+}
+
+@export("emulator_session_serial_valid")
+pub fn emulator_session_serial_valid(serial: [u8]) -> bool {
+    let port = emulator_serial_port(serial);
+    port > 0u64 && emulator_session_port(port)
+}
+
+@export("emulator_port_pair_valid")
+pub fn emulator_port_pair_valid(port: u64) -> bool {
+    port >= 5554u64 && port <= 5584u64 && (port % 2u64) == 0u64
+}
+
+@export("emulator_port_available")
+pub fn emulator_port_available(port: u64, listing: [u8]) -> bool {
+    if !emulator_port_pair_valid(port) { return false }
+    let line_start = 0u64;
+    let i = 0u64;
+    while i <= listing.len() {
+        let at_end = i == listing.len();
+        if at_end || listing[i] == 10u8 {
+            let line_end = i;
+            if line_end > line_start && listing[line_end - 1u64] == 13u8 {
+                line_end = line_end - 1u64
+            };
+            let p = line_start;
+            while p < line_end && is_space(listing[p]) { p = p + 1u64 };
+            if p < line_end {
+                let token_end = set_token_expand(listing, p, line_end);
+                if serial_port_span(listing, p, token_end) == port { return false }
+            };
+            line_start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Emulator route and session guards
+
+// Action kinds: 0 unknown, 1 start, 2 install, 3 frame, 4 logs, 5 input.
+@export("emulator_action_kind")
+pub fn emulator_action_kind(action: [u8]) -> u64 {
+    if equal(action, "start") { return 1u64 }
+    if equal(action, "install") { return 2u64 }
+    if equal(action, "frame") { return 3u64 }
+    if equal(action, "logs") { return 4u64 }
+    if equal(action, "input") { return 5u64 }
+    0u64
+}
+
+@export("emulator_request_valid")
+pub fn emulator_request_valid(confirm: bool, id_present: bool, key_count: u64) -> bool {
+    confirm && id_present && key_count == 3u64
+}
+
+@export("emulator_build_valid")
+pub fn emulator_build_valid(format: [u8], platform: [u8]) -> bool {
+    equal(format, "apk") && equal(platform, "android")
+}
+
+@export("emulator_start_allowed")
+pub fn emulator_start_allowed(reserved: bool, has_emulator: bool) -> bool {
+    !reserved && !has_emulator
+}
+
+@export("emulator_package_allowed")
+pub fn emulator_package_allowed(has_grants: bool, same_package: bool) -> bool {
+    has_grants && same_package
+}
+
+@export("emulator_input_allowed")
+pub fn emulator_input_allowed(has_screen: bool) -> bool {
+    has_screen
+}
+
+@export("emulator_log_request_valid")
+pub fn emulator_log_request_valid(key_count: u64) -> bool {
+    key_count == 1u64
+}
+
+@export("emulator_upgrade_allowed")
+pub fn emulator_upgrade_allowed(closed: bool, clients: u64) -> bool {
+    !closed && clients < 3u64
+}
+
+@export("emulator_inflight_blocked")
+pub fn emulator_inflight_blocked(inflight: bool, buffered: u64) -> bool {
+    inflight || buffered > MAX_DEBUFFERED
+}
+
+@export("emulator_logs_unavailable")
+pub fn emulator_logs_unavailable(code: [u8]) -> bool {
+    equal(code, "APP_LOGS_UNAVAILABLE")
+}
+
+@export("emulator_wait_code")
+pub fn emulator_wait_code(code: [u8]) -> bool {
+    equal(code, "APP_NOT_FOREGROUND") || equal(code, "FRAME_REQUIRED") ||
+        equal(code, "INVALID_INPUT")
+}
+
+@export("emulator_error")
+pub fn emulator_error(key: [u8], mut out: [u8]) -> u32 {
+    if equal(key, "binary") { return write_str("Expected a JSON command.", mut out) }
+    if equal(key, "request") { return write_str("Explicit confirmation and a build are required.", mut out) }
+    if equal(key, "build") { return write_str("Build an Android debug APK first.", mut out) }
+    if equal(key, "start") { return write_str("A Studio emulator is already running. Close it first.", mut out) }
+    if equal(key, "package") { return write_str("Use a new emulator for a different app.", mut out) }
+    if equal(key, "input") { return write_str("Start an emulator before sending input.", mut out) }
+    if equal(key, "log") { return write_str("Log requests cannot select a device or app.", mut out) }
+    if equal(key, "unknown") { return write_str("Unknown emulator command.", mut out) }
+    if equal(key, "inflight") { return write_str("Wait for the previous command to complete.", mut out) }
+    if equal(key, "start_timeout") { return write_str("Start request timed out.", mut out) }
+    if equal(key, "idle") { return write_str("Emulator stopped after 10 minutes of inactivity.", mut out) }
+    write_str("", mut out)
+}

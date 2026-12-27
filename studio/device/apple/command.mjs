@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process'
 import { delimiter, isAbsolute } from 'node:path'
+import makeStudioDeviceXcode from '../../../runtime/wasm/studio-device-xcode.mjs'
+
+const core = makeStudioDeviceXcode({})
 
 // Never forward the Studio server's environment to the compiler. In
 // particular, relative PATH entries must not resolve inside a project.
@@ -59,11 +62,8 @@ export function run(command, args, { cwd, signal, timeout, maxBytes = 1024 * 102
           'Check the Studio installation and Node.js version.'
         return reject(new Error(`${label} failed. ${hint}`))
       }
-      let text = Buffer.concat([...err, ...out]).toString('utf8')
-      if (cwd) text = text.replaceAll(cwd + '/ios/Sources/', '').replaceAll(cwd + '/', '')
-      if (process.env.HOME) text = text.replaceAll(process.env.HOME + '/', '~/')
-      const messages = text.split(/\r?\n/).filter(line => /\berror:|^error\b/i.test(line))
-      const detail = (messages.length ? messages.join('\n') : text).trim().slice(0, 4096)
+      const text = Buffer.concat([...err, ...out]).toString('utf8')
+      const detail = core.xcode_error_detail(text, cwd || '', process.env.HOME || '')
       reject(new Error(`${label} failed. ${detail}`.trim()))
     })
     if (request) {

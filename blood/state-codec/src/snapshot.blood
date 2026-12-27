@@ -90,39 +90,6 @@ fn empty_doc() -> SnapshotDoc {
     }
 }
 
-fn parse_json_value(raw: [u8]) -> Result<std.json.Value, u64> {
-    let text = std.text.from_utf8_slice(raw) ?? "";
-    let value = try { std.json.Value.parse(text)? } catch { _ => return .Err(1u64) };
-    .Ok(value)
-}
-
-fn value_kind(v: std.json.Value) -> u64 {
-    match v {
-        .Null => T_NULL,
-        .Str { .. } => T_STRING,
-        .Number { .. } => T_NUMBER,
-        _ => T_OTHER,
-    }
-}
-
-fn number_12(v: std.json.Value) -> u64 {
-    match v {
-        .Number { value } => {
-            if value.text == "1" { 1u64 }
-            else if value.text == "2" { 2u64 }
-            else { 0u64 }
-        },
-        _ => 0u64,
-    }
-}
-
-fn string_value(v: std.json.Value) -> str {
-    match v {
-        .Str { value } => value.clone(),
-        _ => "",
-    }
-}
-
 fn find_name(names: [str], name: str) -> u64 {
     for i in 0..names.len() {
         if names[i] == name { return i }
@@ -130,133 +97,403 @@ fn find_name(names: [str], name: str) -> u64 {
     U64_MAX
 }
 
-fn add_field(mut fields: FieldMap, name: str, value: std.json.Value) {
-    let kind = value_kind(value);
-    let text = if kind == T_STRING { string_value(value) } else { "" };
-    let existing = find_name(fields.names, name);
-    if existing != U64_MAX {
-        fields.values[existing] = text;
-        fields.valid[existing] = if kind == T_STRING { 1u64 } else { 0u64 }
-    } else {
-        fields.names.push(name.clone());
-        fields.values.push(text);
-        fields.valid.push(if kind == T_STRING { 1u64 } else { 0u64 })
+@derive(Copy)
+struct SnapParser {
+    src: [u8],
+    at: u64,
+    bad: bool,
+}
+
+fn sp_ws(mut p: SnapParser) {
+    while p.at < p.src.len() {
+        let c = p.src[p.at];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.at = p.at + 1u64 } else { break }
     }
 }
 
-fn parse_fields_object(keys: buf<str>, values: buf<std.json.Value>) -> FieldMap {
-    let fields = empty_fields();
-    for i in 0..keys.len() {
-        add_field(mut fields, keys[i], values[i]);
-    };
-    fields
+fn sp_hex(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+    else { 256u64 }
 }
 
-fn parse_app_object(v: std.json.Value, mut doc: SnapshotDoc) {
-    match v {
-        .Object { keys, values } => {
-            let bundle = "";
-            let bundle_ok = false;
-            let revision = "";
-            for i in 0..keys.len() {
-                if keys[i] == "bundle" {
-                    let kind = value_kind(values[i]);
-                    if kind == T_STRING {
-                        bundle = string_value(values[i]);
-                        bundle_ok = bundle.len() > 0u64
-                    } else {
-                        bundle = "";
-                        bundle_ok = false
-                    }
-                } else if keys[i] == "revision" {
-                    let kind = value_kind(values[i]);
-                    if kind == T_STRING {
-                        revision = string_value(values[i])
-                    } else if kind == T_NULL {
-                        revision = ""
-                    } else {
-                        revision = ""
-                    }
+fn sp_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        bx_push_byte(mut out, cp.to_u8())
+    } else if cp < 2048u64 {
+        bx_push_byte(mut out, (192u64 + cp / 64u64).to_u8());
+        bx_push_byte(mut out, (128u64 + cp % 64u64).to_u8())
+    } else if cp < 65536u64 {
+        bx_push_byte(mut out, (224u64 + cp / 4096u64).to_u8());
+        bx_push_byte(mut out, (128u64 + (cp / 64u64) % 64u64).to_u8());
+        bx_push_byte(mut out, (128u64 + cp % 64u64).to_u8())
+    } else {
+        bx_push_byte(mut out, (240u64 + cp / 262144u64).to_u8());
+        bx_push_byte(mut out, (128u64 + (cp / 4096u64) % 64u64).to_u8());
+        bx_push_byte(mut out, (128u64 + (cp / 64u64) % 64u64).to_u8());
+        bx_push_byte(mut out, (128u64 + cp % 64u64).to_u8())
+    }
+}
+
+fn sp_hex4(mut p: SnapParser) -> u64 {
+    let v = 0u64;
+    for _ in 0..4u64 {
+        if p.at >= p.src.len() { p.bad = true; return 0u64 };
+        let h = sp_hex(p.src[p.at]);
+        p.at = p.at + 1u64;
+        if h > 15u64 { p.bad = true; return 0u64 };
+        v = v * 16u64 + h
+    };
+    v
+}
+
+fn sp_string(mut p: SnapParser) -> str {
+    if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return "" };
+    p.at = p.at + 1u64;
+    let out = std.bytes.Bytes.new();
+    while p.at < p.src.len() {
+        let c = p.src[p.at];
+        p.at = p.at + 1u64;
+        if c == 34u8 { return out.to_str() ?? "" };
+        if c == 92u8 {
+            if p.at >= p.src.len() { p.bad = true; return "" };
+            let e = p.src[p.at];
+            p.at = p.at + 1u64;
+            if e == 34u8 { bx_push_byte(mut out, 34u8) }
+            else if e == 92u8 { bx_push_byte(mut out, 92u8) }
+            else if e == 47u8 { bx_push_byte(mut out, 47u8) }
+            else if e == 98u8 { bx_push_byte(mut out, 8u8) }
+            else if e == 102u8 { bx_push_byte(mut out, 12u8) }
+            else if e == 110u8 { bx_push_byte(mut out, 10u8) }
+            else if e == 114u8 { bx_push_byte(mut out, 13u8) }
+            else if e == 116u8 { bx_push_byte(mut out, 9u8) }
+            else if e == 117u8 {
+                let cp = sp_hex4(mut p);
+                if p.bad { return "" };
+                if cp >= 55296u64 && cp <= 56319u64 && p.at + 6u64 <= p.src.len() &&
+                    p.src[p.at] == 92u8 && p.src[p.at + 1u64] == 117u8 {
+                    p.at = p.at + 2u64;
+                    let lo = sp_hex4(mut p);
+                    if p.bad { return "" };
+                    if lo >= 56320u64 && lo <= 57343u64 {
+                        sp_utf8(mut out, 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64))
+                    } else { sp_utf8(mut out, 65533u64) }
+                } else {
+                    sp_utf8(mut out, cp)
                 }
-            };
-            doc.bundle = bundle;
-            doc.revision = revision;
-            doc.app_ok = bundle_ok
-        },
-        _ => {
-            doc.bundle = "";
-            doc.revision = "";
-            doc.app_ok = false
+            } else { p.bad = true; return "" }
+        } else if c < 32u8 {
+            p.bad = true;
+            return ""
+        } else {
+            bx_push_byte(mut out, c)
         }
+    };
+    p.bad = true;
+    ""
+}
+
+fn sp_number(mut p: SnapParser) -> str {
+    let start = p.at;
+    if p.at < p.src.len() && p.src[p.at] == 45u8 { p.at = p.at + 1u64 };
+    let digits = 0u64;
+    while p.at < p.src.len() && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 {
+        p.at = p.at + 1u64;
+        digits = digits + 1u64
+    };
+    if digits == 0u64 { p.bad = true; return "" };
+    if p.at < p.src.len() && p.src[p.at] == 46u8 {
+        p.at = p.at + 1u64;
+        let frac = 0u64;
+        while p.at < p.src.len() && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 {
+            p.at = p.at + 1u64;
+            frac = frac + 1u64
+        };
+        if frac == 0u64 { p.bad = true; return "" }
+    };
+    if p.at < p.src.len() && (p.src[p.at] == 101u8 || p.src[p.at] == 69u8) {
+        p.at = p.at + 1u64;
+        if p.at < p.src.len() && (p.src[p.at] == 43u8 || p.src[p.at] == 45u8) { p.at = p.at + 1u64 };
+        let exp = 0u64;
+        while p.at < p.src.len() && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 {
+            p.at = p.at + 1u64;
+            exp = exp + 1u64
+        };
+        if exp == 0u64 { p.bad = true; return "" }
+    };
+    std.bytes.to_str(p.src[start..p.at]) ?? ""
+}
+
+fn sp_match(mut p: SnapParser, target: str) -> bool {
+    if p.at + target.len() > p.src.len() { p.bad = true; return false };
+    for i in 0..target.len() {
+        if p.src[p.at + i] != target.byte(i) { p.bad = true; return false }
+    };
+    p.at = p.at + target.len();
+    true
+}
+
+fn sp_skip_value(mut p: SnapParser) {
+    sp_ws(mut p);
+    if p.at >= p.src.len() { p.bad = true; return };
+    let c = p.src[p.at];
+    if c == 34u8 {
+        let _ = sp_string(mut p);
+    } else if c == 123u8 {
+        p.at = p.at + 1u64;
+        sp_ws(mut p);
+        if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return };
+        while p.at < p.src.len() && !p.bad {
+            sp_ws(mut p);
+            if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return };
+            let _ = sp_string(mut p);
+            sp_ws(mut p);
+            if p.at >= p.src.len() || p.src[p.at] != 58u8 { p.bad = true; return };
+            p.at = p.at + 1u64;
+            sp_skip_value(mut p);
+            sp_ws(mut p);
+            if p.at >= p.src.len() { p.bad = true; return };
+            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+            else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return }
+            else { p.bad = true; return }
+        }
+    } else if c == 91u8 {
+        p.at = p.at + 1u64;
+        sp_ws(mut p);
+        if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; return };
+        while p.at < p.src.len() && !p.bad {
+            sp_skip_value(mut p);
+            sp_ws(mut p);
+            if p.at >= p.src.len() { p.bad = true; return };
+            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+            else if p.src[p.at] == 93u8 { p.at = p.at + 1u64; return }
+            else { p.bad = true; return }
+        }
+    } else if c == 110u8 {
+        let _ = sp_match(mut p, "null");
+    } else if c == 116u8 {
+        let _ = sp_match(mut p, "true");
+    } else if c == 102u8 {
+        let _ = sp_match(mut p, "false");
+    } else if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let _ = sp_number(mut p);
+    } else {
+        p.bad = true
+    }
+}
+
+fn sp_take(mut p: SnapParser) -> (u64, str) {
+    sp_ws(mut p);
+    if p.at >= p.src.len() { p.bad = true; return (T_OTHER, "") };
+    let c = p.src[p.at];
+    if c == 34u8 {
+        let s = sp_string(mut p);
+        return (T_STRING, s)
+    };
+    if c == 110u8 {
+        let _ = sp_match(mut p, "null");
+        return (T_NULL, "")
+    };
+    if c == 116u8 {
+        let _ = sp_match(mut p, "true");
+        return (T_OTHER, "")
+    };
+    if c == 102u8 {
+        let _ = sp_match(mut p, "false");
+        return (T_OTHER, "")
+    };
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let s = sp_number(mut p);
+        return (T_NUMBER, s)
+    };
+    if c == 123u8 || c == 91u8 {
+        sp_skip_value(mut p);
+        return (T_OTHER, "")
+    };
+    p.bad = true;
+    (T_OTHER, "")
+}
+
+fn sp_add_field(mut fields: FieldMap, move name: str, kind: u64, move text: str) {
+    let is_text = kind == T_STRING;
+    let value = if is_text { text } else { "" };
+    let existing = find_name(fields.names, name);
+    if existing != U64_MAX {
+        fields.values[existing] = value;
+        fields.valid[existing] = if is_text { 1u64 } else { 0u64 }
+    } else {
+        fields.names.push(move name);
+        fields.values.push(value);
+        fields.valid.push(if is_text { 1u64 } else { 0u64 })
+    }
+}
+
+fn sp_fields_object(mut p: SnapParser, mut fields: FieldMap) -> bool {
+    p.at = p.at + 1u64;
+    sp_ws(mut p);
+    if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return true };
+    while p.at < p.src.len() && !p.bad {
+        sp_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return false };
+        let key = sp_string(mut p);
+        sp_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 58u8 { p.bad = true; return false };
+        p.at = p.at + 1u64;
+        let (kind, text) = sp_take(mut p);
+        if p.bad { return false };
+        sp_add_field(mut fields, key, kind, text);
+        sp_ws(mut p);
+        if p.at >= p.src.len() { p.bad = true; return false };
+        if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+        else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return true }
+        else { p.bad = true; return false }
+    };
+    false
+}
+
+fn sp_app_object(mut p: SnapParser, mut doc: SnapshotDoc) {
+    doc.bundle = "";
+    doc.revision = "";
+    doc.app_ok = false;
+    p.at = p.at + 1u64;
+    sp_ws(mut p);
+    if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return };
+    while p.at < p.src.len() && !p.bad {
+        sp_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return };
+        let key = sp_string(mut p);
+        sp_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 58u8 { p.bad = true; return };
+        p.at = p.at + 1u64;
+        if key == "bundle" {
+            let (kind, text) = sp_take(mut p);
+            if kind == T_STRING && text.len() > 0u64 {
+                doc.bundle = text;
+                doc.app_ok = true
+            } else {
+                doc.bundle = "";
+                doc.app_ok = false
+            }
+        } else if key == "revision" {
+            let (kind, text) = sp_take(mut p);
+            doc.revision = if kind == T_STRING { text } else { "" }
+        } else {
+            sp_skip_value(mut p)
+        };
+        if p.bad { return };
+        sp_ws(mut p);
+        if p.at >= p.src.len() { p.bad = true; return };
+        if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+        else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return }
+        else { p.bad = true; return }
     }
 }
 
 fn snapshot_doc(raw: [u8]) -> SnapshotDoc {
     let doc = empty_doc();
-    let parsed = match parse_json_value(raw) {
-        .Ok(v) => v,
-        .Err(_) => return doc,
+    let p = SnapParser { src: raw, at: 0u64, bad: false };
+    sp_ws(mut p);
+    if p.at >= raw.len() { return doc };
+    if raw[p.at] != 123u8 {
+        sp_skip_value(mut p);
+        sp_ws(mut p);
+        if !p.bad && p.at == raw.len() { doc.parsed_ok = true };
+        return doc
     };
-    doc.parsed_ok = true;
-    match parsed {
-        .Object { keys, values } => {
-            doc.is_object = true;
-            for i in 0..keys.len() {
-                let key = keys[i];
-                let value = values[i];
-                if key == "format" {
-                    doc.format_ok = value_kind(value) == T_STRING;
-                    doc.format = if doc.format_ok { string_value(value) } else { "" }
-                } else if key == "version" {
-                    doc.version_type = value_kind(value);
-                    doc.version_number = number_12(value)
-                } else if key == "schemaVersion" {
-                    doc.schema_present = true;
-                    doc.schema_type = value_kind(value);
-                    doc.schema_number = number_12(value)
-                } else if key == "app" {
-                    parse_app_object(value, mut doc)
-                } else if key == "fields" {
-                    doc.fields_present = true;
-                    match value {
-                        .Object { keys: fkeys, values: fvalues } => {
-                            doc.fields_is_object = true;
-                            doc.fields = parse_fields_object(fkeys, fvalues)
-                        },
-                        _ => {
-                            doc.fields_is_object = false;
-                            doc.fields = empty_fields()
-                        }
-                    }
-                } else if key == "platform" {
-                    doc.platform_present = true;
-                    doc.platform_type = value_kind(value);
-                    doc.platform = string_value(value)
-                } else if key == "bundleId" {
-                    doc.bundle_id_present = true;
-                    doc.bundle_id_type = value_kind(value);
-                    doc.bundle_id = string_value(value)
-                } else if key == "createdAt" {
-                    doc.created_present = true;
-                    doc.created_type = value_kind(value);
-                    doc.created_at = string_value(value)
-                } else if key == "digest" {
-                    doc.digest_present = true;
-                    doc.digest_type = value_kind(value);
-                    doc.digest = string_value(value)
-                } else if key == "sha256" {
-                    doc.sha_present = true;
-                    doc.sha_type = value_kind(value);
-                    doc.sha256 = string_value(value)
-                } else if key == "exportedAt" {
-                    doc.exported_present = true;
-                    doc.exported_type = value_kind(value);
-                    doc.exported_at = string_value(value)
-                }
+    p.at = p.at + 1u64;
+    sp_ws(mut p);
+    if p.at < raw.len() && raw[p.at] == 125u8 {
+        p.at = p.at + 1u64;
+        sp_ws(mut p);
+        if !p.bad && p.at == raw.len() { doc.parsed_ok = true; doc.is_object = true };
+        return doc
+    };
+    while p.at < raw.len() && !p.bad {
+        sp_ws(mut p);
+        if p.at >= raw.len() || raw[p.at] != 34u8 { p.bad = true; break };
+        let key = sp_string(mut p);
+        if p.bad { break };
+        sp_ws(mut p);
+        if p.at >= raw.len() || raw[p.at] != 58u8 { p.bad = true; break };
+        p.at = p.at + 1u64;
+        sp_ws(mut p);
+        if p.at >= raw.len() { p.bad = true; break };
+        if key == "app" {
+            if raw[p.at] == 123u8 {
+                sp_app_object(mut p, mut doc);
+                if p.bad { break }
+            } else {
+                let _ = sp_take(mut p);
+                doc.bundle = "";
+                doc.revision = "";
+                doc.app_ok = false;
+                if p.bad { break }
             }
-        },
-        _ => {}
+        } else if key == "fields" {
+            doc.fields_present = true;
+            if raw[p.at] == 123u8 {
+                let fmap = empty_fields();
+                if !sp_fields_object(mut p, mut fmap) { p.bad = true; break };
+                doc.fields_is_object = true;
+                doc.fields = fmap
+            } else {
+                let _ = sp_take(mut p);
+                doc.fields_is_object = false;
+                doc.fields = empty_fields();
+                if p.bad { break }
+            }
+        } else {
+            let (kind, text) = sp_take(mut p);
+            if p.bad { break };
+            if key == "format" {
+                doc.format_ok = kind == T_STRING;
+                doc.format = if doc.format_ok { text } else { "" }
+            } else if key == "version" {
+                doc.version_type = kind;
+                doc.version_number = if kind == T_NUMBER && text == "1" { 1u64 }
+                    else if kind == T_NUMBER && text == "2" { 2u64 } else { 0u64 }
+            } else if key == "schemaVersion" {
+                doc.schema_present = true;
+                doc.schema_type = kind;
+                doc.schema_number = if kind == T_NUMBER && text == "1" { 1u64 }
+                    else if kind == T_NUMBER && text == "2" { 2u64 } else { 0u64 }
+            } else if key == "platform" {
+                doc.platform_present = true;
+                doc.platform_type = kind;
+                doc.platform = if kind == T_STRING { text } else { "" }
+            } else if key == "bundleId" {
+                doc.bundle_id_present = true;
+                doc.bundle_id_type = kind;
+                doc.bundle_id = if kind == T_STRING { text } else { "" }
+            } else if key == "createdAt" {
+                doc.created_present = true;
+                doc.created_type = kind;
+                doc.created_at = if kind == T_STRING { text } else { "" }
+            } else if key == "digest" {
+                doc.digest_present = true;
+                doc.digest_type = kind;
+                doc.digest = if kind == T_STRING { text } else { "" }
+            } else if key == "sha256" {
+                doc.sha_present = true;
+                doc.sha_type = kind;
+                doc.sha256 = if kind == T_STRING { text } else { "" }
+            } else if key == "exportedAt" {
+                doc.exported_present = true;
+                doc.exported_type = kind;
+                doc.exported_at = if kind == T_STRING { text } else { "" }
+            }
+        };
+        sp_ws(mut p);
+        if p.at >= raw.len() { p.bad = true; break };
+        if raw[p.at] == 44u8 { p.at = p.at + 1u64 }
+        else if raw[p.at] == 125u8 { p.at = p.at + 1u64; break }
+        else { p.bad = true; break }
     };
+    sp_ws(mut p);
+    if p.bad || p.at != raw.len() { return empty_doc() };
+    doc.parsed_ok = true;
+    doc.is_object = true;
     doc
 }
 
@@ -275,42 +512,42 @@ fn is_v2_shape(doc: SnapshotDoc) -> bool {
 }
 
 fn json_escape(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte(34u8);
+    bx_push_byte(mut out, 34u8);
     for i in 0..s.len() {
         let b = s.byte(i).to_u64();
         if b == 34u64 {
-            out.push_byte(92u8);
-            out.push_byte(34u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 34u8)
         } else if b == 92u64 {
-            out.push_byte(92u8);
-            out.push_byte(92u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 92u8)
         } else if b == 8u64 {
-            out.push_byte(92u8);
-            out.push_byte(98u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 98u8)
         } else if b == 12u64 {
-            out.push_byte(92u8);
-            out.push_byte(102u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 102u8)
         } else if b == 10u64 {
-            out.push_byte(92u8);
-            out.push_byte(110u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 110u8)
         } else if b == 13u64 {
-            out.push_byte(92u8);
-            out.push_byte(114u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 114u8)
         } else if b == 9u64 {
-            out.push_byte(92u8);
-            out.push_byte(116u8)
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 116u8)
         } else if b < 32u64 {
-            out.push_byte(92u8);
-            out.push_byte(117u8);
-            out.push_byte(48u8);
-            out.push_byte(48u8);
-            out.push_byte(hex_digit((b >> 4u64) & 15u64));
-            out.push_byte(hex_digit(b & 15u64))
+            bx_push_byte(mut out, 92u8);
+            bx_push_byte(mut out, 117u8);
+            bx_push_byte(mut out, 48u8);
+            bx_push_byte(mut out, 48u8);
+            bx_push_byte(mut out, hex_digit((b >> 4u64) & 15u64));
+            bx_push_byte(mut out, hex_digit(b & 15u64))
         } else {
-            out.push_byte(s.byte(i))
+            bx_push_byte(mut out, s.byte(i))
         }
     };
-    out.push_byte(34u8)
+    bx_push_byte(mut out, 34u8)
 }
 
 fn str_compare(a: str, b: str) -> i64 {
@@ -325,7 +562,7 @@ fn str_compare(a: str, b: str) -> i64 {
 }
 
 fn fields_canonical(fields: FieldMap, mut out: std.bytes.Bytes) -> bool {
-    out.push_byte(123u8);
+    bx_push_byte(mut out, 123u8);
     let count = fields.names.len();
     let prev = "";
     let has_prev = false;
@@ -343,55 +580,64 @@ fn fields_canonical(fields: FieldMap, mut out: std.bytes.Bytes) -> bool {
             }
         };
         if best == U64_MAX { return false }
-        if emitted > 0u64 { out.push_byte(44u8) };
+        if emitted > 0u64 { bx_push_byte(mut out, 44u8) };
         let chosen_name = fields.names[best].clone();
         let chosen_value = fields.values[best].clone();
         json_escape(mut out, chosen_name);
-        out.push_byte(58u8);
+        bx_push_byte(mut out, 58u8);
         json_escape(mut out, chosen_value);
         prev = chosen_name;
         has_prev = true;
         emitted = emitted + 1u64
     };
-    out.push_byte(125u8);
+    bx_push_byte(mut out, 125u8);
     true
 }
 
 fn canonical_v1_bytes(format: str, version: u64, bundle: str, revision: str, fields: FieldMap) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64);
-    out.push_byte(123u8);
-    out.push_str("\"format\":");
+    bx_push_byte(mut out, 123u8);
+    bx_push_str(mut out, "\"format\":");
     json_escape(mut out, format);
-    out.push_str(",\"version\":");
-    out.push_str(if version == 1u64 { "1" } else { "2" });
-    out.push_str(",\"app\":{\"bundle\":");
+    bx_push_str(mut out, ",\"version\":");
+    bx_push_str(mut out, if version == 1u64 { "1" } else { "2" });
+    bx_push_str(mut out, ",\"app\":{\"bundle\":");
     json_escape(mut out, bundle);
-    out.push_str(",\"revision\":");
+    bx_push_str(mut out, ",\"revision\":");
     json_escape(mut out, revision);
-    out.push_str("},\"fields\":");
+    bx_push_str(mut out, "},\"fields\":");
     if !fields_canonical(fields, mut out) { return "" };
-    out.push_byte(125u8);
+    bx_push_byte(mut out, 125u8);
     out.to_str() ?? ""
 }
 
-fn canonical_v2_bytes(format: str, platform: str, bundle_id: str, created_at: str, bundle: str, revision: str, fields: FieldMap) -> str {
+struct V2CanonText {
+    format: str,
+    platform: str,
+    bundle_id: str,
+    created_at: str,
+    bundle: str,
+    revision: str,
+}
+
+fn canonical_v2_bytes(text: V2CanonText, fields: FieldMap) -> str {
     let out = std.bytes.Bytes.with_capacity(320u64);
-    out.push_byte(123u8);
-    out.push_str("\"format\":");
-    json_escape(mut out, format);
-    out.push_str(",\"version\":2,\"schemaVersion\":2,\"platform\":");
-    json_escape(mut out, platform);
-    out.push_str(",\"bundleId\":");
-    json_escape(mut out, bundle_id);
-    out.push_str(",\"createdAt\":");
-    json_escape(mut out, created_at);
-    out.push_str(",\"app\":{\"bundle\":");
-    json_escape(mut out, bundle);
-    out.push_str(",\"revision\":");
-    json_escape(mut out, revision);
-    out.push_str("},\"fields\":");
+    bx_push_byte(mut out, 123u8);
+    bx_push_str(mut out, "\"format\":");
+    json_escape(mut out, text.format);
+    bx_push_str(mut out, ",\"version\":2,\"schemaVersion\":2,\"platform\":");
+    json_escape(mut out, text.platform);
+    bx_push_str(mut out, ",\"bundleId\":");
+    json_escape(mut out, text.bundle_id);
+    bx_push_str(mut out, ",\"createdAt\":");
+    json_escape(mut out, text.created_at);
+    bx_push_str(mut out, ",\"app\":{\"bundle\":");
+    json_escape(mut out, text.bundle);
+    bx_push_str(mut out, ",\"revision\":");
+    json_escape(mut out, text.revision);
+    bx_push_str(mut out, "},\"fields\":");
     if !fields_canonical(fields, mut out) { return "" };
-    out.push_byte(125u8);
+    bx_push_byte(mut out, 125u8);
     out.to_str() ?? ""
 }
 
@@ -408,8 +654,14 @@ fn canonical_for_doc(doc: SnapshotDoc) -> str {
         if doc.bundle_id_type != T_STRING || doc.bundle_id.len() == 0u64 { return "" }
         if doc.bundle_id != doc.bundle { return "" }
         if doc.created_type != T_STRING || doc.created_at.len() == 0u64 { return "" }
-        canonical_v2_bytes(doc.format, doc.platform, doc.bundle_id, doc.created_at,
-            doc.bundle, doc.revision, doc.fields)
+        canonical_v2_bytes(V2CanonText {
+            format: doc.format.clone(),
+            platform: doc.platform.clone(),
+            bundle_id: doc.bundle_id.clone(),
+            created_at: doc.created_at.clone(),
+            bundle: doc.bundle.clone(),
+            revision: doc.revision.clone(),
+        }, doc.fields)
     } else {
         canonical_v1_bytes(doc.format, version, doc.bundle, doc.revision, doc.fields)
     }
@@ -541,91 +793,109 @@ fn fields_names_valid(doc: SnapshotDoc) -> bool {
 
 fn error_bundle_mismatch(bundle: str, expected: str) -> str {
     let out = std.bytes.Bytes.with_capacity(bundle.len() + expected.len() + 80u64);
-    out.push_str("State snapshot bundle \"");
-    out.push_str(bundle);
-    out.push_str("\" does not match target app \"");
-    out.push_str(expected);
-    out.push_str("\".");
+    bx_push_str(mut out, "State snapshot bundle \"");
+    bx_push_str(mut out, bundle);
+    bx_push_str(mut out, "\" does not match target app \"");
+    bx_push_str(mut out, expected);
+    bx_push_str(mut out, "\".");
     out.to_str() ?? "State snapshot bundle mismatch."
 }
 
 fn error_corrupt_field(name: str) -> str {
     let out = std.bytes.Bytes.with_capacity(name.len() + 40u64);
-    out.push_str("Corrupted snapshot field \"");
-    out.push_str(name);
-    out.push_str("\".");
+    bx_push_str(mut out, "Corrupted snapshot field \"");
+    bx_push_str(mut out, name);
+    bx_push_str(mut out, "\".");
     out.to_str() ?? "Corrupted snapshot field."
 }
 
 fn validation_error(raw: [u8], expected_bundle: [u8], force: bool) -> str {
     let doc = snapshot_doc(raw);
-    if !doc.parsed_ok { return "Invalid state snapshot JSON." }
-    if !doc.is_object { return "Invalid state snapshot structure." }
-    if !doc.format_ok || doc.format != "web-sim-snapshot" { return "Unsupported state snapshot format." }
+    let msg = "";
     let version = resolved_version(doc);
-    if version != 1u64 && version != 2u64 { return "Unsupported state snapshot version." }
-    if !doc.app_ok { return "State snapshot is missing app bundle metadata." }
-    if !doc.fields_present || !doc.fields_is_object { return "State snapshot is missing fields map." }
-    let v2 = is_v2_shape(doc);
-    let digest = "";
-    if v2 && version == 2u64 {
-        if doc.schema_type != T_NUMBER || doc.schema_number != 2u64 {
-            return "Unsupported state snapshot schema version."
-        }
-        if doc.platform_type != T_STRING || doc.platform.len() == 0u64 || doc.platform.len() > 32u64 {
-            return "State snapshot is missing platform metadata."
-        }
-        if doc.bundle_id_type != T_STRING || doc.bundle_id.len() == 0u64 {
-            return "State snapshot is missing bundleId metadata."
-        }
-        if doc.bundle_id != doc.bundle {
-            return "State snapshot bundle metadata does not match bundleId."
-        }
-        if doc.created_type != T_STRING || !iso_date_valid(doc.created_at) {
-            return "State snapshot is missing a valid createdAt timestamp."
-        }
-        if doc.digest_type != T_STRING || !hex64_valid(doc.digest) {
-            return "State snapshot is missing a valid SHA-256 integrity digest."
-        }
-        if doc.sha_present && (doc.sha_type != T_STRING || doc.sha256 != doc.digest) {
-            return "State snapshot SHA-256 integrity digests do not match."
-        };
-        digest = doc.digest
+    if !doc.parsed_ok {
+        msg = "Invalid state snapshot JSON."
+    } else if !doc.is_object {
+        msg = "Invalid state snapshot structure."
+    } else if !doc.format_ok || doc.format != "web-sim-snapshot" {
+        msg = "Unsupported state snapshot format."
+    } else if version != 1u64 && version != 2u64 {
+        msg = "Unsupported state snapshot version."
+    } else if !doc.app_ok {
+        msg = "State snapshot is missing app bundle metadata."
+    } else if !doc.fields_present || !doc.fields_is_object {
+        msg = "State snapshot is missing fields map."
     } else {
-        if doc.schema_present && (doc.schema_type != T_NUMBER || doc.schema_number != 1u64) {
-            return "Unsupported state snapshot schema version."
-        }
-        if doc.sha_type != T_STRING || !hex64_valid(doc.sha256) {
-            return "State snapshot is missing a valid SHA-256 integrity digest."
+        let v2 = is_v2_shape(doc);
+        let digest = "";
+        let ok = true;
+        if v2 && version == 2u64 {
+            if doc.schema_type != T_NUMBER || doc.schema_number != 2u64 {
+                msg = "Unsupported state snapshot schema version."; ok = false
+            } else if doc.platform_type != T_STRING || doc.platform.len() == 0u64 || doc.platform.len() > 32u64 {
+                msg = "State snapshot is missing platform metadata."; ok = false
+            } else if doc.bundle_id_type != T_STRING || doc.bundle_id.len() == 0u64 {
+                msg = "State snapshot is missing bundleId metadata."; ok = false
+            } else if doc.bundle_id != doc.bundle {
+                msg = "State snapshot bundle metadata does not match bundleId."; ok = false
+            } else if doc.created_type != T_STRING || !iso_date_valid(doc.created_at) {
+                msg = "State snapshot is missing a valid createdAt timestamp."; ok = false
+            } else if doc.digest_type != T_STRING || !hex64_valid(doc.digest) {
+                msg = "State snapshot is missing a valid SHA-256 integrity digest."; ok = false
+            } else if doc.sha_present && (doc.sha_type != T_STRING || doc.sha256 != doc.digest) {
+                msg = "State snapshot SHA-256 integrity digests do not match."; ok = false
+            } else {
+                digest = doc.digest;
+            }
+        } else {
+            if doc.schema_present && (doc.schema_type != T_NUMBER || doc.schema_number != 1u64) {
+                msg = "Unsupported state snapshot schema version."; ok = false
+            } else if doc.sha_type != T_STRING || !hex64_valid(doc.sha256) {
+                msg = "State snapshot is missing a valid SHA-256 integrity digest."; ok = false
+            } else {
+                digest = doc.sha256;
+            }
         };
-        digest = doc.sha256
+        if ok && expected_bundle.len() > 0u64 && !force {
+            let expected = std.text.from_utf8_slice(expected_bundle) ?? "";
+            if doc.bundle != expected {
+                msg = error_bundle_mismatch(doc.bundle, expected); ok = false
+            }
+        };
+        if ok && !fields_names_valid(doc) {
+            msg = "Invalid guest storage field."; ok = false
+        };
+        if ok {
+            let bad = first_invalid_field(doc);
+            if bad.len() > 0u64 { msg = error_corrupt_field(bad); ok = false }
+        };
+        if ok {
+            let canonical = if v2 && version == 2u64 {
+                canonical_v2_bytes(V2CanonText {
+                    format: doc.format.clone(),
+                    platform: doc.platform.clone(),
+                    bundle_id: doc.bundle_id.clone(),
+                    created_at: doc.created_at.clone(),
+                    bundle: doc.bundle.clone(),
+                    revision: doc.revision.clone(),
+                }, doc.fields)
+            } else {
+                canonical_v1_bytes(doc.format, version, doc.bundle, doc.revision, doc.fields)
+            };
+            let expected_digest = sha_digest(std.bytes.of_str(canonical));
+            let expected_hex = hex64_str(expected_digest);
+            if expected_hex != digest {
+                msg = "State snapshot integrity check failed (SHA-256 mismatch)."
+            } else {
+                for i in 0..doc.fields.names.len() {
+                    if !base64_valid(doc.fields.values[i]) {
+                        msg = "Corrupted snapshot field encoding."; break
+                    }
+                };
+            }
+        };
     };
-    if expected_bundle.len() > 0u64 && !force {
-        let expected = std.text.from_utf8_slice(expected_bundle) ?? "";
-        if doc.bundle != expected {
-            return error_bundle_mismatch(doc.bundle, expected)
-        }
-    }
-    if !fields_names_valid(doc) { return "Invalid guest storage field." }
-    let bad = first_invalid_field(doc);
-    if bad.len() > 0u64 { return error_corrupt_field(bad) }
-    let canonical = if v2 && version == 2u64 {
-        canonical_v2_bytes(doc.format, doc.platform, doc.bundle_id, doc.created_at,
-            doc.bundle, doc.revision, doc.fields)
-    } else {
-        canonical_v1_bytes(doc.format, version, doc.bundle, doc.revision, doc.fields)
-    };
-    let expected = sha_digest(std.bytes.of_str(canonical));
-    let expected_hex = hex64_str(expected);
-    if expected_hex != digest {
-        return "State snapshot integrity check failed (SHA-256 mismatch)."
-    };
-    for i in 0..doc.fields.names.len() {
-        if !base64_valid(doc.fields.values[i]) {
-            return "Corrupted snapshot field encoding."
-        }
-    };
-    ""
+    msg
 }
 
 @export("snapshot_validate")
@@ -656,14 +926,14 @@ pub fn snapshot_digest(raw: [u8], mut out: [u8]) -> u32 {
 }
 
 fn parse_fields_only(raw: [u8], mut ok: bool) -> FieldMap {
-    let parsed = match parse_json_value(raw) {
-        .Ok(v) => v,
-        .Err(_) => { ok = false; return empty_fields() },
-    };
-    match parsed {
-        .Object { keys, values } => parse_fields_object(keys, values),
-        _ => { ok = false; empty_fields() }
-    }
+    let p = SnapParser { src: raw, at: 0u64, bad: false };
+    sp_ws(mut p);
+    if p.at >= raw.len() || raw[p.at] != 123u8 { ok = false; return empty_fields() };
+    let fields = empty_fields();
+    if !sp_fields_object(mut p, mut fields) { ok = false; return empty_fields() };
+    sp_ws(mut p);
+    if p.bad || p.at != raw.len() { ok = false; return empty_fields() };
+    fields
 }
 
 @export("canonical_snapshot_v1")
@@ -689,7 +959,7 @@ pub fn canonical_snapshot_v2(format: [u8], platform: [u8], bundle_id: [u8], crea
     let mut_ok = true;
     let fields = parse_fields_only(fields_json, mut mut_ok);
     if !mut_ok { return 0u32 }
-    let canonical = canonical_v2_bytes(fmt, plat, bid, created, b, rev, fields);
+    let canonical = canonical_v2_bytes(V2CanonText { format: fmt, platform: plat, bundle_id: bid, created_at: created, bundle: b, revision: rev }, fields);
     copy_str(canonical, mut out)
 }
 
@@ -718,7 +988,7 @@ pub fn snapshot_v2_digest(format: [u8], platform: [u8], bundle_id: [u8], created
     let mut_ok = true;
     let fields = parse_fields_only(fields_json, mut mut_ok);
     if !mut_ok { return 0u32 }
-    let canonical = canonical_v2_bytes(fmt, plat, bid, created, b, rev, fields);
+    let canonical = canonical_v2_bytes(V2CanonText { format: fmt, platform: plat, bundle_id: bid, created_at: created, bundle: b, revision: rev }, fields);
     if canonical.len() == 0u64 { return 0u32 }
     let digest = sha_digest(std.bytes.of_str(canonical));
     write_hex64(mut out, digest, out.len())

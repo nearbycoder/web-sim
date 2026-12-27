@@ -1,0 +1,607 @@
+// Pure zero-unsafe, zero-import RGBA pixel comparison engine.
+// Supports exact comparison, per-channel tolerance, perceptual YIQ and
+// luminance thresholds, ignore-region rectangle masks, RMSE/PSNR metrics,
+// mismatch ratios and visual diff RGBA generation.
+//
+// Ignore-region encoding: a byte buffer containing consecutive 16-byte
+// records. Each record holds four little-endian u32 values (x, y, width,
+// height). Rectangles are clipped conceptually against the union canvas.
+
+namespace compare_tool;
+
+const MODE_EXACT: u64 = 0u64;
+const MODE_TOLERANCE: u64 = 1u64;
+const MODE_PERCEPTUAL: u64 = 2u64;
+const LN10: f64 = 2.302585092994046f64;
+const DIFF_RED: u8 = 48u8;
+
+@derive(Copy)
+pub struct Options {
+    pub mode: u64,
+    pub tolerance: u64,
+    pub yiq_threshold: f64,
+    pub luma_threshold: f64,
+}
+
+pub struct Result {
+    pub width: u64,
+    pub height: u64,
+    pub baseline_width: u64,
+    pub baseline_height: u64,
+    pub union_width: u64,
+    pub union_height: u64,
+    pub total_pixels: u64,
+    pub ignored_pixels: u64,
+    pub evaluated_pixels: u64,
+    pub diff_pixels: u64,
+    pub percentage_scaled: u64,
+    pub sum_squared: u64,
+    pub has_bbox: bool,
+    pub min_x: u64,
+    pub min_y: u64,
+    pub max_x: u64,
+    pub max_y: u64,
+    pub dimension_mismatch: bool,
+    pub matches: bool,
+}
+
+// ---- Output / numeric helpers --------------------------------------------
+
+fn write_str(text: str, mut out: [u8]) -> u32 {
+    let n = text.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = text.byte(i) };
+    count.to_u32()
+}
+
+fn push_fixed(mut out: std.bytes.Bytes, value: f64, decimals: u64) {
+    let scale = 1u64;
+    for _ in 0..decimals { scale = scale * 10u64 };
+    let rounded = if value != value || value <= 0.0f64 {
+        0.0f64
+    } else {
+        std.f64.round(value * scale.to_f64())
+    };
+    let scaled = if rounded > 9007199254740991.0f64 {
+        9007199254740991u64
+    } else {
+        rounded.to_u64()
+    };
+    out.push_u64(scaled / scale);
+    let frac = scaled % scale;
+    if frac != 0u64 {
+        out.push_byte(46u8);
+        let divisor = scale / 10u64;
+        while divisor > 0u64 {
+            out.push_byte((48u64 + (frac / divisor) % 10u64).to_u8());
+            divisor = divisor / 10u64;
+        }
+    }
+}
+
+fn push_percentage(mut out: std.bytes.Bytes, scaled: u64) {
+    let whole = scaled / 10000u64;
+    let frac = scaled % 10000u64;
+    out.push_u64(whole);
+    if frac != 0u64 {
+        out.push_byte(46u8);
+        let digits = [0u8; 4];
+        digits[0] = (48u64 + frac / 1000u64).to_u8();
+        digits[1] = (48u64 + (frac / 100u64) % 10u64).to_u8();
+        digits[2] = (48u64 + (frac / 10u64) % 10u64).to_u8();
+        digits[3] = (48u64 + frac % 10u64).to_u8();
+        let end = 4u64;
+        while end > 0u64 && digits[end - 1u64] == 48u8 { end = end - 1u64 };
+        for i in 0..end { out.push_byte(digits[i]) };
+    }
+}
+
+// ---- Pixel-level comparison ----------------------------------------------
+
+fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+@export("channel_delta")
+pub fn channel_delta(a: u64, b: u64) -> u64 { abs_diff(a, b) }
+
+@export("pixel_diff_exact")
+pub fn pixel_diff_exact(r1: u64, g1: u64, b1: u64, a1: u64,
+                        r2: u64, g2: u64, b2: u64, a2: u64) -> bool {
+    r1 != r2 || g1 != g2 || b1 != b2 || a1 != a2
+}
+
+@export("pixel_diff_tolerance")
+pub fn pixel_diff_tolerance(r1: u64, g1: u64, b1: u64, a1: u64,
+                            r2: u64, g2: u64, b2: u64, a2: u64,
+                            tolerance: u64) -> bool {
+    abs_diff(r1, r2) > tolerance || abs_diff(g1, g2) > tolerance ||
+        abs_diff(b1, b2) > tolerance || abs_diff(a1, a2) > tolerance
+}
+
+fn yiq_delta_impl(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
+    let r1f = r1.to_f64() / 255.0f64;
+    let g1f = g1.to_f64() / 255.0f64;
+    let b1f = b1.to_f64() / 255.0f64;
+    let r2f = r2.to_f64() / 255.0f64;
+    let g2f = g2.to_f64() / 255.0f64;
+    let b2f = b2.to_f64() / 255.0f64;
+    let y1 = 0.299f64 * r1f + 0.587f64 * g1f + 0.114f64 * b1f;
+    let i1 = 0.596f64 * r1f - 0.274f64 * g1f - 0.322f64 * b1f;
+    let q1 = 0.211f64 * r1f - 0.523f64 * g1f + 0.312f64 * b1f;
+    let y2 = 0.299f64 * r2f + 0.587f64 * g2f + 0.114f64 * b2f;
+    let i2 = 0.596f64 * r2f - 0.274f64 * g2f - 0.322f64 * b2f;
+    let q2 = 0.211f64 * r2f - 0.523f64 * g2f + 0.312f64 * b2f;
+    let dy = y1 - y2;
+    let di = i1 - i2;
+    let dq = q1 - q2;
+    (0.5053f64 * dy * dy + 0.299f64 * di * di + 0.1957f64 * dq * dq).sqrt()
+}
+
+@export("yiq_delta")
+pub fn yiq_delta(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
+    yiq_delta_impl(r1, g1, b1, r2, g2, b2)
+}
+
+fn luminance_delta_impl(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
+    let y1 = (0.299f64 * r1.to_f64() + 0.587f64 * g1.to_f64() + 0.114f64 * b1.to_f64()) / 255.0f64;
+    let y2 = (0.299f64 * r2.to_f64() + 0.587f64 * g2.to_f64() + 0.114f64 * b2.to_f64()) / 255.0f64;
+    let delta = y1 - y2;
+    if delta < 0.0f64 { 0.0f64 - delta } else { delta }
+}
+
+@export("luminance_delta")
+pub fn luminance_delta(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
+    luminance_delta_impl(r1, g1, b1, r2, g2, b2)
+}
+
+fn pixel_diff_perceptual_impl(r1: u64, g1: u64, b1: u64, a1: u64,
+                              r2: u64, g2: u64, b2: u64, a2: u64,
+                              yiq_threshold: f64, luma_threshold: f64) -> bool {
+    if a1 != a2 { return true }
+    let yiq_changed = if yiq_threshold < 0.0f64 {
+        false
+    } else {
+        yiq_delta_impl(r1, g1, b1, r2, g2, b2) > yiq_threshold
+    };
+    let luma_changed = if luma_threshold < 0.0f64 {
+        false
+    } else {
+        luminance_delta_impl(r1, g1, b1, r2, g2, b2) > luma_threshold
+    };
+    yiq_changed || luma_changed
+}
+
+@export("pixel_diff_perceptual")
+pub fn pixel_diff_perceptual(r1: u64, g1: u64, b1: u64, a1: u64,
+                             r2: u64, g2: u64, b2: u64, a2: u64,
+                             yiq_threshold: f64, luma_threshold: f64) -> bool {
+    pixel_diff_perceptual_impl(r1, g1, b1, a1, r2, g2, b2, a2,
+        yiq_threshold, luma_threshold)
+}
+
+fn pixel_changed(r: u64, g: u64, b: u64, a: u64,
+                 br: u64, bg: u64, bb: u64, ba: u64,
+                 opts: Options) -> bool {
+    if opts.mode == MODE_EXACT {
+        r != br || g != bg || b != bb || a != ba
+    } else if opts.mode == MODE_TOLERANCE {
+        abs_diff(r, br) > opts.tolerance || abs_diff(g, bg) > opts.tolerance ||
+            abs_diff(b, bb) > opts.tolerance || abs_diff(a, ba) > opts.tolerance
+    } else {
+        pixel_diff_perceptual_impl(r, g, b, a, br, bg, bb, ba,
+            opts.yiq_threshold, opts.luma_threshold)
+    }
+}
+
+// ---- Ignore-region rectangle masking -------------------------------------
+
+fn le_u32(data: [u8], off: u64) -> u64 {
+    if off + 4u64 > data.len() { return 0u64 }
+    data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64) |
+        (data[off + 2u64].to_u64() << 16u64) | (data[off + 3u64].to_u64() << 24u64)
+}
+
+@export("rect_mask_count")
+pub fn rect_mask_count(rects: [u8]) -> u64 { rects.len() / 16u64 }
+
+fn rect_mask_hit_impl(x: u64, y: u64, rects: [u8]) -> bool {
+    let count = rects.len() / 16u64;
+    for i in 0..count {
+        let off = i * 16u64;
+        let rx = le_u32(rects, off);
+        let ry = le_u32(rects, off + 4u64);
+        let rw = le_u32(rects, off + 8u64);
+        let rh = le_u32(rects, off + 12u64);
+        if rw != 0u64 && rh != 0u64 && x >= rx && y >= ry &&
+            x - rx < rw && y - ry < rh {
+            return true
+        }
+    }
+    false
+}
+
+@export("rect_mask_hit")
+pub fn rect_mask_hit(x: u64, y: u64, rects: [u8]) -> bool {
+    rect_mask_hit_impl(x, y, rects)
+}
+
+// ---- Core comparison -----------------------------------------------------
+
+fn gray_byte(r: u8, g: u8, b: u8) -> u8 {
+    let value = (r.to_f64() * 0.299f64 + g.to_f64() * 0.587f64 + b.to_f64() * 0.114f64) * 0.35f64 + 150.0f64;
+    let rounded = std.f64.round(value);
+    let clamped = if rounded < 0.0f64 { 0.0f64 } else if rounded > 255.0f64 { 255.0f64 } else { rounded };
+    clamped.to_u64().to_u8()
+}
+
+fn empty_result(aw: u64, ah: u64, bw: u64, bh: u64) -> Result {
+    Result {
+        width: aw, height: ah, baseline_width: bw, baseline_height: bh,
+        union_width: 0u64, union_height: 0u64,
+        total_pixels: 0u64, ignored_pixels: 0u64, evaluated_pixels: 0u64,
+        diff_pixels: 0u64, percentage_scaled: 0u64, sum_squared: 0u64,
+        has_bbox: false, min_x: 0u64, min_y: 0u64, max_x: 0u64, max_y: 0u64,
+        dimension_mismatch: false, matches: true,
+    }
+}
+
+fn compare_core(actual: [u8], aw: u64, ah: u64,
+                baseline: [u8], bw: u64, bh: u64,
+                opts: Options, rects: [u8], write_diff: bool,
+                mut out: [u8]) -> Result {
+    let width = if aw > bw { aw } else { bw };
+    let height = if ah > bh { ah } else { bh };
+    let total = width * height;
+    if unit_guard(width, height) {
+        return empty_result(aw, ah, bw, bh)
+    };
+    let diff_pixels = 0u64;
+    let ignored_pixels = 0u64;
+    let sum_squared = 0u64;
+    let min_x = width;
+    let min_y = height;
+    let max_x = 0u64;
+    let max_y = 0u64;
+    let found = false;
+    for y in 0..height {
+        for x in 0..width {
+            let in_actual = x < aw && y < ah;
+            let in_baseline = x < bw && y < bh;
+            let r = 0u64;
+            let g = 0u64;
+            let b = 0u64;
+            let a = 0u64;
+            let br = 0u64;
+            let bg = 0u64;
+            let bb = 0u64;
+            let ba = 0u64;
+            if in_actual {
+                let ai = (y * aw + x) * 4u64;
+                if ai + 3u64 < actual.len() {
+                    r = actual[ai].to_u64();
+                    g = actual[ai + 1u64].to_u64();
+                    b = actual[ai + 2u64].to_u64();
+                    a = actual[ai + 3u64].to_u64();
+                }
+            };
+            if in_baseline {
+                let bi = (y * bw + x) * 4u64;
+                if bi + 3u64 < baseline.len() {
+                    br = baseline[bi].to_u64();
+                    bg = baseline[bi + 1u64].to_u64();
+                    bb = baseline[bi + 2u64].to_u64();
+                    ba = baseline[bi + 3u64].to_u64();
+                }
+            };
+            let out_index = (y * width + x) * 4u64;
+            if rect_mask_hit_impl(x, y, rects) {
+                ignored_pixels = ignored_pixels + 1u64;
+                if write_diff && out_index + 3u64 < out.len() {
+                    let rr = if in_actual { r.to_u8() } else { br.to_u8() };
+                    let gg = if in_actual { g.to_u8() } else { bg.to_u8() };
+                    let bbv = if in_actual { b.to_u8() } else { bb.to_u8() };
+                    let gray = gray_byte(rr, gg, bbv);
+                    out[out_index] = gray;
+                    out[out_index + 1u64] = gray;
+                    out[out_index + 2u64] = gray;
+                    out[out_index + 3u64] = 255u8;
+                }
+            } else {
+                // Squared error across RGBA channels; missing image data is zero.
+                let dr = abs_diff(r, br);
+                let dg = abs_diff(g, bg);
+                let db = abs_diff(b, bb);
+                let da = abs_diff(a, ba);
+                sum_squared = sum_squared + dr * dr + dg * dg + db * db + da * da;
+                let changed = if in_actual && in_baseline {
+                    pixel_changed(r, g, b, a, br, bg, bb, ba, opts)
+                } else {
+                    true
+                };
+                if changed {
+                    diff_pixels = diff_pixels + 1u64;
+                    if x < min_x { min_x = x };
+                    if y < min_y { min_y = y };
+                    if x > max_x { max_x = x };
+                    if y > max_y { max_y = y };
+                    found = true;
+                    if write_diff && out_index + 3u64 < out.len() {
+                        out[out_index] = 255u8;
+                        out[out_index + 1u64] = DIFF_RED;
+                        out[out_index + 2u64] = DIFF_RED;
+                        out[out_index + 3u64] = 255u8;
+                    }
+                } else if write_diff && out_index + 3u64 < out.len() {
+                    let rr = if in_actual { r.to_u8() } else { br.to_u8() };
+                    let gg = if in_actual { g.to_u8() } else { bg.to_u8() };
+                    let bbv = if in_actual { b.to_u8() } else { bb.to_u8() };
+                    let gray = gray_byte(rr, gg, bbv);
+                    out[out_index] = gray;
+                    out[out_index + 1u64] = gray;
+                    out[out_index + 2u64] = gray;
+                    out[out_index + 3u64] = 255u8;
+                }
+            }
+        }
+    };
+    let evaluated = total - ignored_pixels;
+    let scaled = if evaluated == 0u64 {
+        0u64
+    } else {
+        std.f64.round((diff_pixels.to_f64() / evaluated.to_f64()) * 1000000.0f64).to_u64()
+    };
+    Result {
+        width: aw, height: ah, baseline_width: bw, baseline_height: bh,
+        union_width: width, union_height: height,
+        total_pixels: total, ignored_pixels, evaluated_pixels: evaluated,
+        diff_pixels, percentage_scaled: scaled, sum_squared,
+        has_bbox: found, min_x, min_y, max_x, max_y,
+        dimension_mismatch: aw != bw || ah != bh,
+        matches: diff_pixels == 0u64,
+    }
+}
+
+fn unit_guard(width: u64, height: u64) -> bool {
+    // Reject impossible union canvases (zero handled naturally by loops).
+    width > 1073741824u64 || height > 1073741824u64 || width * height > 268435456u64
+}
+
+fn result_rmse(r: Result) -> f64 {
+    if r.evaluated_pixels == 0u64 || r.sum_squared == 0u64 { return 0.0f64 }
+    let denom = r.evaluated_pixels.to_f64() * 4.0f64;
+    (r.sum_squared.to_f64() / denom).sqrt()
+}
+
+fn result_psnr(r: Result) -> f64 {
+    if r.evaluated_pixels == 0u64 || r.sum_squared == 0u64 { return 100.0f64 }
+    let err = result_rmse(r);
+    if err <= 0.0f64 { return 100.0f64 }
+    let value = 20.0f64 * (255.0f64 / err).ln() / LN10;
+    if value > 100.0f64 { 100.0f64 } else if value < 0.0f64 { 0.0f64 } else { value }
+}
+
+fn result_ratio(r: Result) -> f64 {
+    if r.evaluated_pixels == 0u64 { 0.0f64 }
+    else { r.diff_pixels.to_f64() / r.evaluated_pixels.to_f64() }
+}
+
+fn result_json(r: Result) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"width\":");
+    out.push_u64(r.width);
+    out.push_str(",\"height\":");
+    out.push_u64(r.height);
+    out.push_str(",\"baselineWidth\":");
+    out.push_u64(r.baseline_width);
+    out.push_str(",\"baselineHeight\":");
+    out.push_u64(r.baseline_height);
+    out.push_str(",\"unionWidth\":");
+    out.push_u64(r.union_width);
+    out.push_str(",\"unionHeight\":");
+    out.push_u64(r.union_height);
+    out.push_str(",\"totalPixels\":");
+    out.push_u64(r.total_pixels);
+    out.push_str(",\"ignoredPixels\":");
+    out.push_u64(r.ignored_pixels);
+    out.push_str(",\"evaluatedPixels\":");
+    out.push_u64(r.evaluated_pixels);
+    out.push_str(",\"diffPixels\":");
+    out.push_u64(r.diff_pixels);
+    out.push_str(",\"diffPercentage\":");
+    push_percentage(mut out, r.percentage_scaled);
+    out.push_str(",\"mismatchRatio\":");
+    push_fixed(mut out, result_ratio(r), 6u64);
+    out.push_str(",\"rmse\":");
+    push_fixed(mut out, result_rmse(r), 6u64);
+    out.push_str(",\"psnr\":");
+    push_fixed(mut out, result_psnr(r), 4u64);
+    out.push_str(",\"changedBBox\":");
+    if r.has_bbox {
+        out.push_str("{\"x\":");
+        out.push_u64(r.min_x);
+        out.push_str(",\"y\":");
+        out.push_u64(r.min_y);
+        out.push_str(",\"width\":");
+        out.push_u64(r.max_x - r.min_x + 1u64);
+        out.push_str(",\"height\":");
+        out.push_u64(r.max_y - r.min_y + 1u64);
+        out.push_byte(125u8);
+    } else {
+        out.push_str("null");
+    };
+    out.push_str(",\"dimensionMismatch\":");
+    out.push_str(if r.dimension_mismatch { "true" } else { "false" });
+    out.push_str(",\"match\":");
+    out.push_str(if r.matches { "true" } else { "false" });
+    out.push_byte(125u8);
+    out.to_str() ?? ""
+}
+
+fn options_exact() -> Options {
+    Options { mode: MODE_EXACT, tolerance: 0u64, yiq_threshold: 0.0f64,
+        luma_threshold: 0.0f64 }
+}
+
+fn options_tolerance(tolerance: u64) -> Options {
+    Options { mode: MODE_TOLERANCE, tolerance, yiq_threshold: 0.0f64,
+        luma_threshold: 0.0f64 }
+}
+
+fn options_perceptual(yiq_threshold: f64, luma_threshold: f64) -> Options {
+    Options { mode: MODE_PERCEPTUAL, tolerance: 0u64, yiq_threshold,
+        luma_threshold }
+}
+
+fn options_full(mode: u64, tolerance: u64, yiq_threshold: f64,
+                luma_threshold: f64) -> Options {
+    Options { mode, tolerance, yiq_threshold, luma_threshold }
+}
+
+// ---- Exported comparisons: JSON metrics ----------------------------------
+
+@export("compare_rgba_exact")
+pub fn compare_rgba_exact(actual: [u8], aw: u64, ah: u64,
+                          baseline: [u8], bw: u64, bh: u64,
+                          mut out: [u8]) -> u32 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_exact(), b"", false, mut out);
+    write_str(result_json(r), mut out)
+}
+
+@export("compare_rgba_tolerance")
+pub fn compare_rgba_tolerance(actual: [u8], aw: u64, ah: u64,
+                              baseline: [u8], bw: u64, bh: u64,
+                              tolerance: u64, mut out: [u8]) -> u32 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_tolerance(tolerance), b"", false, mut out);
+    write_str(result_json(r), mut out)
+}
+
+@export("compare_rgba_perceptual")
+pub fn compare_rgba_perceptual(actual: [u8], aw: u64, ah: u64,
+                               baseline: [u8], bw: u64, bh: u64,
+                               yiq_threshold: f64, luma_threshold: f64,
+                               mut out: [u8]) -> u32 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_perceptual(yiq_threshold, luma_threshold), b"", false, mut out);
+    write_str(result_json(r), mut out)
+}
+
+@export("compare_rgba")
+pub fn compare_rgba(actual: [u8], aw: u64, ah: u64,
+                    baseline: [u8], bw: u64, bh: u64,
+                    mode: u64, tolerance: u64,
+                    yiq_threshold: f64, luma_threshold: f64,
+                    mut out: [u8]) -> u32 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        b"", false, mut out);
+    write_str(result_json(r), mut out)
+}
+
+@export("compare_rgba_masked")
+pub fn compare_rgba_masked(actual: [u8], aw: u64, ah: u64,
+                           baseline: [u8], bw: u64, bh: u64,
+                           mode: u64, tolerance: u64,
+                           yiq_threshold: f64, luma_threshold: f64,
+                           rects: [u8], mut out: [u8]) -> u32 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        rects, false, mut out);
+    write_str(result_json(r), mut out)
+}
+
+// ---- Exported visual diff RGBA buffers -----------------------------------
+
+@export("diff_rgba_exact")
+pub fn diff_rgba_exact(mut ws: [u8], actual: [u8], aw: u64, ah: u64,
+                       baseline: [u8], bw: u64, bh: u64) -> u64 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_exact(), b"", true, mut ws);
+    let bytes = r.union_width * r.union_height * 4u64;
+    let cap = ws.len();
+    if bytes < cap { bytes } else { cap }
+}
+
+@export("diff_rgba")
+pub fn diff_rgba(mut ws: [u8], actual: [u8], aw: u64, ah: u64,
+                 baseline: [u8], bw: u64, bh: u64,
+                 mode: u64, tolerance: u64,
+                 yiq_threshold: f64, luma_threshold: f64) -> u64 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        b"", true, mut ws);
+    let bytes = r.union_width * r.union_height * 4u64;
+    let cap = ws.len();
+    if bytes < cap { bytes } else { cap }
+}
+
+@export("diff_rgba_masked")
+pub fn diff_rgba_masked(mut ws: [u8], actual: [u8], aw: u64, ah: u64,
+                        baseline: [u8], bw: u64, bh: u64,
+                        mode: u64, tolerance: u64,
+                        yiq_threshold: f64, luma_threshold: f64,
+                        rects: [u8]) -> u64 {
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        rects, true, mut ws);
+    let bytes = r.union_width * r.union_height * 4u64;
+    let cap = ws.len();
+    if bytes < cap { bytes } else { cap }
+}
+
+// ---- Exported individual metrics -----------------------------------------
+
+@export("mismatch_count")
+pub fn mismatch_count(actual: [u8], aw: u64, ah: u64,
+                      baseline: [u8], bw: u64, bh: u64,
+                      mode: u64, tolerance: u64,
+                      yiq_threshold: f64, luma_threshold: f64,
+                      rects: [u8]) -> u64 {
+    let dummy = [0u8; 1];
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        rects, false, mut dummy);
+    r.diff_pixels
+}
+
+@export("mismatch_ratio")
+pub fn mismatch_ratio(actual: [u8], aw: u64, ah: u64,
+                      baseline: [u8], bw: u64, bh: u64,
+                      mode: u64, tolerance: u64,
+                      yiq_threshold: f64, luma_threshold: f64,
+                      rects: [u8]) -> f64 {
+    let dummy = [0u8; 1];
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        rects, false, mut dummy);
+    result_ratio(r)
+}
+
+@export("rmse")
+pub fn rmse(actual: [u8], aw: u64, ah: u64,
+            baseline: [u8], bw: u64, bh: u64,
+            mode: u64, tolerance: u64,
+            yiq_threshold: f64, luma_threshold: f64,
+            rects: [u8]) -> f64 {
+    let dummy = [0u8; 1];
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        rects, false, mut dummy);
+    result_rmse(r)
+}
+
+@export("psnr")
+pub fn psnr(actual: [u8], aw: u64, ah: u64,
+            baseline: [u8], bw: u64, bh: u64,
+            mode: u64, tolerance: u64,
+            yiq_threshold: f64, luma_threshold: f64,
+            rects: [u8]) -> f64 {
+    let dummy = [0u8; 1];
+    let r = compare_core(actual, aw, ah, baseline, bw, bh,
+        options_full(mode, tolerance, yiq_threshold, luma_threshold),
+        rects, false, mut dummy);
+    result_psnr(r)
+}

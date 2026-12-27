@@ -18,19 +18,13 @@ import { iosSheet } from './ios-modal'
 import { IOSAudioHost, type AudioCommand } from './ios-audio'
 import { IOSWebViewHost, type WebViewDescriptor } from './ios-webview'
 import { asyncPictures } from './ios-async-image'
+import makeWebIosCore from '../runtime/wasm/web-ios-core.mjs'
 import type { Device,Display,Launch,PinchEvent,Point,Session } from './types'
 
 const utf8=new TextEncoder()
+const iosCore=makeWebIosCore({})
+const iosCells=new Float64Array(iosCore.cells.buffer,iosCore.cells.byteOffset,iosCore.cells.length)
 const NAV_STACK_LIMIT=4
-function sheetDetentDelta(m:Display,keyboardHeight:number):number {
-  const span=m.width-m.left-m.right
-  const wide=span>600&&m.height>520
-  const room=Math.max(0,m.height-m.top-8)
-  const mediumH=Math.min(room,Math.min(Math.max(390,m.height*0.56),820))
-  const diff=Math.max(0,room-mediumH)
-  // A phone's medium sheet has already moved up to clear the keyboard.
-  return wide?diff/2:Math.max(0,diff-Math.max(0,keyboardHeight-m.bottom))
-}
 async function resource(id:string,part:string) {
   const r=await fetch('/api/ios/'+encodeURIComponent(id)+'/'+part,{headers:{'X-Web-Sim-Runtime':'ios'},cache:'no-store'})
   if(!r.ok)throw new Error('Local iOS build unavailable ('+r.status+'). Install the IPA again.')
@@ -81,7 +75,7 @@ export function ios(launch:Launch):Session {
   let rowContact:{row:SwipeRow,start:Point,offset:number,dragging:boolean,closing:boolean}|undefined
   let rowRest:{id:number,offset:number}|undefined
   let uikitScrollContact:{sv:UIKitScrollView,startX:number,startY:number,lastX:number,lastY:number,dragging:boolean}|undefined
-  let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone='',issue='',images:Record<string,string>={}
+  let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone=-1,issue='',images:Record<string,string>={}
   let bundleImage:SceneArgs['bundleImage']
   let hardware:(StatusHardware & {reduceMotion?:boolean,locale?:string,timeZone?:string,clockMs?:number|null,lowPower?:boolean,biometricsEnrolled?:boolean,biometricsKind?:string})|undefined,permissions:Record<string,string>=launch.permissions??{}
   let browser:HTMLDialogElement|undefined,picker:HTMLDialogElement|undefined,focus:Element|undefined
@@ -122,8 +116,8 @@ export function ios(launch:Launch):Session {
   let edgeBackMode:'none'|'drag'|'commit'|'cancel'='none',edgeBackCommittedFrame=false,sheetDismissing=false
   const reduceMotion=()=>!!hardware?.reduceMotion||typeof requestAnimationFrame!=='function'||
     (typeof window!=='undefined'&&!!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
-  const maxSheet=(s?:Scene)=>s?s.tree.reduce((d,p)=>Math.max(d,p.sheet||0),0):0
-  const navRank=(s:Scene)=>(s.canGoBack?1:0)+s.tree.filter(p=>!p.sheet&&!p.owner&&p.direct).length
+  const maxSheet=(s?:Scene)=>s?s.tree.reduce((d,p)=>iosCore.max_sheet_depth(d,p.sheet||0),0):0
+  const navRank=(s:Scene)=>iosCore.nav_rank(!!s.canGoBack,s.tree.filter(p=>!p.sheet&&!p.owner&&p.direct).length)
   function stopScrollPhysics() {
     scrollVelocity=0
     bounceSpring.snap(0)
@@ -155,7 +149,8 @@ export function ios(launch:Launch):Session {
   launch.mount.append(canvas,input,area)
   const closePrompts=()=>{date.reset();browser?.close();browser?.remove();browser=undefined;picker?.close();picker?.remove();picker=undefined}
   const geometry=(m:Display)=>ui.display_update(fixed(m.px),fixed(m.py),fixed(m.width),fixed(m.height),fixed(m.left),
-    fixed(m.top),fixed(m.right),fixed(m.bottom),fixed(m.scale),fixed(m.radius),+!!m.pad|+!!m.landscape<<1|+!!m.open<<2|+!!m.rotated<<3)
+    fixed(m.top),fixed(m.right),fixed(m.bottom),fixed(m.scale),fixed(m.radius),
+    iosCore.display_flags(!!m.pad,!!m.landscape,!!m.open,!!m.rotated))
   geometry(display)
 
   // The shell and the canvas use the same logical points before device
@@ -287,12 +282,13 @@ export function ios(launch:Launch):Session {
       if(!scene)return
       const y=scrolls.position(),m=scrolls.max()
       if(m<=0)return
-      const zone=y<140?'top':m-y<80?'bottom':'mid'
-      if(zone==='mid'&&lastScrollZone==='mid')return
+      const zone=iosCore.scroll_zone(y,m)
+      if(!iosCore.scroll_zone_should_emit(lastScrollZone,zone))return
       lastScrollZone=zone
       worker.postMessage({type:'scrollGeometry',geometry:{offsetX:0,offsetY:y,contentWidth:display.width,
-        contentHeight:m+display.height,containerWidth:display.width,containerHeight:display.height,phase:'idle'}})
-    },120)
+        contentHeight:iosCore.scroll_content_height(m,display.height),containerWidth:display.width,
+        containerHeight:display.height,phase:'idle'}})
+    },iosCore.scroll_geometry_debounce_ms())
   }
   const gesture=new IOSGestures({
     controls:()=>ink?.controls||[],scroll:()=>scrolls.position(),repaint,activate,back,
@@ -333,26 +329,23 @@ export function ios(launch:Launch):Session {
     },
     onSheetRelease:(action,offset,velocityY)=>{
       const reduced=reduceMotion()
-      const clampedVy=Math.max(-2500,Math.min(2500,velocityY))
+      const actionCode=action==='dismiss'?3:action==='expand'?1:action==='collapse'?2:0
+      const active=iosCore.sheet_release_geometry(display.width,display.height,display.left,display.right,
+        display.top,display.bottom,keyboardHeight,offset,velocityY,actionCode)
+      const clampedVy=iosCells[0]!,startProgress=iosCells[2]!,dismissVelocity=iosCells[3]!,from=iosCells[5]!
       if(action==='dismiss'){
         sheetOffsetSpring.snap(0)
         if(reduced){sheetDismissing=false;sheetSpring.snap(1)}
         else{
-          const travel=Math.max(1,Math.min(480,display.height*0.65))
-          const startProgress=Math.max(0.05,Math.min(1,1-Math.max(0,offset)/travel))
           sheetDismissing=true
           sheetSpring.to(0,false,startProgress,420,40)
-          sheetSpring.velocity=-Math.max(0,clampedVy)/travel
+          sheetSpring.velocity=dismissVelocity
         }
         repaint();return
       }
       sheetDismissing=false
       if(reduced){sheetOffsetSpring.snap(0);repaint();return}
-      const delta=sheetDetentDelta(display,keyboardHeight)
-      let from=offset
-      if(action==='expand')from=delta+offset
-      else if(action==='collapse')from=offset-delta
-      if(Math.abs(from)>=0.25||Math.abs(clampedVy)>=10){
+      if(active){
         sheetOffsetSpring.to(0,false,from,380,39)
         sheetOffsetSpring.velocity=clampedVy
       }else{
@@ -368,7 +361,7 @@ export function ios(launch:Launch):Session {
       edgeOutgoingCanvas=captureCanvas(edgeOutgoingCanvas)
     },
     onEdgeBackEnd:(commit,progress,velocityX)=>{
-      const reduced=reduceMotion(),W=Math.max(1,display.width)
+      const reduced=reduceMotion()
       if(commit){
         if(reduced){
           edgeBackMode='none';edgeBackCommittedFrame=false
@@ -376,13 +369,13 @@ export function ios(launch:Launch):Session {
         }
         edgeBackMode='commit';edgeBackCommittedFrame=false
         navSpring.to(1,false,progress,360,38)
-        navSpring.velocity=Math.max(0,velocityX/W)
+        navSpring.velocity=iosCore.edge_back_velocity(velocityX,display.width,true)
         back();repaint()
       }else{
         if(reduced){edgeBackMode='none';navSpring.snap(1);repaint();return}
         edgeBackMode='cancel'
         navSpring.to(0,false,progress,360,38)
-        navSpring.velocity=velocityX/W
+        navSpring.velocity=iosCore.edge_back_velocity(velocityX,display.width,false)
         repaint()
       }
     },
@@ -414,9 +407,7 @@ export function ios(launch:Launch):Session {
     }
     if(!sliderContact)return false
     const b=sliderContact.bounds
-    const inset=Math.min(14,b.width*0.15)
-    const span=Math.max(1,b.width-inset*2)
-    const ratio=Math.max(0,Math.min(1,(point.x-(b.x+inset))/span))
+    const ratio=iosCore.slider_ratio(point.x,b.x,b.width)
     if(action!=='cancel') {
       worker.postMessage({type:'slider',id:sliderContact.id,ratio,epoch:ui.session_epoch()})
     }
@@ -434,32 +425,31 @@ export function ios(launch:Launch):Session {
     const layoutBounds=collectWebViewBounds()
     const dark=ui.session_dark()
     const sheetDepth=maxSheet(scene)
-    const modalCovered=!!(scene?.alert||gesture.menu||closingMenu||date.active||picker||browser||closingSheet||navDir||edgeBackMode!=='none')
+    const modalCovered=iosCore.webview_modal_covered(!!scene?.alert,!!gesture.menu,!!closingMenu,!!date.active,
+      !!picker,!!browser,!!closingSheet,!!navDir,edgeBackMode!=='none')
     const resolved=lastWebViews.map(d=>{
       if(d.offscreen) {
-        const bw=d.bounds?.width>0?d.bounds.width:800,bh=d.bounds?.height>0?d.bounds.height:600
+        const bw=iosCore.webview_offscreen_width(d.bounds?.width||0)
+        const bh=iosCore.webview_offscreen_height(d.bounds?.height||0)
         return {...d,bounds:{x:0,y:0,width:bw,height:bh},hidden:false,offscreen:true,dark}
       }
       if(d.swiftUI||layoutBounds.has(d.id)) {
         const r=layoutBounds.get(d.id)
         const bounds=r??{x:0,y:0,width:0,height:0}
-        const hidden=modalCovered||!r||r.width<=0||r.height<=0
+        const hidden=iosCore.webview_layout_hidden(modalCovered,!!r,bounds.width,bounds.height)
         return {...d,bounds,hidden,dark}
       }
-      const x1=Math.max(0,d.bounds.x),y1=Math.max(0,d.bounds.y)
-      const x2=Math.min(display.width,d.bounds.x+d.bounds.width),y2=Math.min(display.height,d.bounds.y+d.bounds.height)
-      const bounds={x:x1,y:y1,width:Math.max(0,x2-x1),height:Math.max(0,y2-y1)}
-      const hidden=modalCovered||sheetDepth>0||bounds.width<=0||bounds.height<=0
+      iosCore.webview_bounds_geometry(d.bounds.x,d.bounds.y,d.bounds.width,d.bounds.height,display.width,display.height)
+      const bounds={x:iosCells[0]!,y:iosCells[1]!,width:iosCells[4]!,height:iosCells[5]!}
+      const hidden=iosCore.webview_host_hidden(modalCovered,sheetDepth,bounds.width,bounds.height)
       return {...d,bounds,hidden,dark}
     })
     webViewHost.sync(resolved,display)
   }
   function postUIKitScroll(sv:UIKitScrollView,dx:number,dy:number,at?:Point,phase:'interacting'|'idle'='interacting') {
-    const maxX=Math.max(0,(sv.contentSize?.width||0)-(sv.bounds?.width||0))
-    const maxY=Math.max(0,(sv.contentSize?.height||0)-(sv.bounds?.height||0))
-    const curX=sv.contentOffset?.x||0,curY=sv.contentOffset?.y||0
-    const nextX=Math.max(0,Math.min(maxX,curX+dx))
-    const nextY=Math.max(0,Math.min(maxY,curY+dy))
+    iosCore.uikit_scroll_geometry(sv.contentOffset?.x||0,sv.contentOffset?.y||0,dx,dy,
+      sv.contentSize?.width||0,sv.contentSize?.height||0,sv.bounds?.width||0,sv.bounds?.height||0)
+    const nextX=iosCells[2]!,nextY=iosCells[3]!
     if(sv.contentOffset){sv.contentOffset.x=nextX;sv.contentOffset.y=nextY}
     worker.postMessage({
       type:'scrollGeometry',
@@ -477,7 +467,7 @@ export function ios(launch:Launch):Session {
       if(!scene||gesture.menu||scene.alert||picker||scene.tree.at(-1)?.framework!=='UIKit'||scene.epoch!==ui.session_epoch())return false
       const row=swipeRowTarget(scene,point)
       if(!row)return false
-      const b=row.bounds,onActions=point.y>=b.y&&point.y<=b.y+b.height&&point.x>=b.x+b.width-row.total&&point.x<=b.x+b.width
+      const b=row.bounds,onActions=iosCore.row_swipe_on_actions(point.x,point.y,b.x,b.y,b.width,b.height,row.total)
       // A touch anywhere else closes the open row and does nothing more.
       const closing=row.open&&!onActions
       rowContact={row,start:point,offset:row.open?row.total:0,dragging:false,closing}
@@ -492,15 +482,15 @@ export function ios(launch:Launch):Session {
     if(!contact.dragging) {
       if(ended)return false
       const dx=point.x-start.x,dy=point.y-start.y
-      if(Math.hypot(dx,dy)<6)return false
-      if(Math.abs(dx)<=Math.abs(dy)||(!row.open&&dx>0)){rowContact=undefined;return false}
+      if(!iosCore.row_swipe_distance_ok(dx,dy))return false
+      if(!iosCore.row_swipe_direction_ok(dx,dy,row.open)){rowContact=undefined;return false}
       contact.dragging=true;uikitScrollContact=undefined;gesture.cancel()
     }
-    contact.offset=Math.max(0,Math.min(row.bounds.width,(row.open?row.total:0)+start.x-point.x))
+    contact.offset=iosCore.row_swipe_offset(start.x,point.x,row.bounds.width,row.total,row.open)
     if(action==='cancel')settleRow(row,row.open)
     else if(action==='up') {
-      if(row.full&&contact.offset>row.bounds.width*0.6){settleRow(row,false);activate(row.full)}
-      else settleRow(row,contact.offset>row.total/2)
+      if(iosCore.row_swipe_full_action(contact.offset,row.bounds.width,!!row.full)){settleRow(row,false);activate(row.full!)}
+      else settleRow(row,iosCore.row_swipe_should_open(contact.offset,row.bounds.width,row.total,!!row.full))
     }
     repaint()
     return true
@@ -572,7 +562,8 @@ export function ios(launch:Launch):Session {
       ink.controls=[];ink.text=[]
       resetCanvas?.();ink.invalidate()
       const c=ink.ctx
-      c.setTransform(display.px/display.width,0,0,display.py/display.height,0,0)
+      c.setTransform(iosCore.display_scale_x(display.px,display.width),0,0,
+        iosCore.display_scale_y(display.py,display.height),0,0)
       c.clearRect(0,0,display.width,display.height)
       c.textBaseline='middle';c.globalAlpha=1;c.shadowBlur=0;c.shadowOffsetY=0;c.shadowColor='rgba(0, 0, 0, 0)'
     }
@@ -644,13 +635,14 @@ export function ios(launch:Launch):Session {
       if(scrolls.rangeChanged){beginWebViewPass();args.scroll=points(ui.frame_scroll(true))+scrolls.bounce;gesture.beginPaint();pencil.begin();paint.controls=[];paint.text=[];iosScene(args)}
     }
     // Pages arrive from the trailing edge: the left one in a right-to-left scene.
-    const side=gesture.rtl?-1:1
+    const side=iosCore.edge_side(gesture.rtl)
     const renderInteractiveBack=(progress:number,popped:boolean)=>{
-      const p=Math.max(0,Math.min(1,progress)),W=display.width,H=display.height,c=paint.ctx
-      const sx=p*W*side,dimAlpha=(0.16*(1-p)).toFixed(3),shadowAlpha=(0.28*(1-p*0.5)).toFixed(3)
+      const p=iosCore.edge_back_progress(progress),W=display.width,H=display.height,c=paint.ctx
+      const sx=p*W*side,parallax=iosCore.nav_parallax_offset(W,p)
+      const dimAlpha=iosCore.nav_dim_alpha(p).toFixed(3),shadowAlpha=iosCore.nav_shadow_alpha(p).toFixed(3)
       if(popped){
         paint.save()
-        c.translate(-(1-p)*W*0.28*side,0)
+        c.translate(-parallax*side,0)
         paintCurrentScene()
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+dimAlpha+')')
         paint.restore()
@@ -663,7 +655,7 @@ export function ios(launch:Launch):Session {
       }else{
         const prevSnap=navStack.at(-1)
         paint.save()
-        c.translate(-(1-p)*W*0.28*side,0)
+        c.translate(-parallax*side,0)
         if(prevSnap)c.drawImage(prevSnap,0,0,W,H)
         else paint.box(0,0,W,H,0,dark?'#000000':'#f2f2f7')
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+dimAlpha+')')
@@ -684,12 +676,12 @@ export function ios(launch:Launch):Session {
     }else if(edgeBackMode==='cancel'||edgeBackMode==='commit'){
       renderInteractiveBack(navSpring.value,edgeBackMode==='commit'&&edgeBackCommittedFrame)
     }else if(navDir&&navCanvas&&navSpring.value<0.999){
-      const t=Math.max(0,Math.min(1,navSpring.value)),W=display.width,H=display.height,c=paint.ctx
+      const t=iosCore.edge_back_progress(navSpring.value),W=display.width,H=display.height,c=paint.ctx
       if(navDir>0){
         paint.save()
-        c.translate(-t*W*0.28*side,0)
+        c.translate(-iosCore.nav_parallax_offset(W,1-t)*side,0)
         c.drawImage(navCanvas,0,0,W,H)
-        paint.box(0,0,W,H,0,'rgba(0,0,0,'+(0.16*t).toFixed(3)+')')
+        paint.box(0,0,W,H,0,'rgba(0,0,0,'+iosCore.nav_forward_alpha(t).toFixed(3)+')')
         paint.restore()
         const sx=(1-t)*W*side
         paint.save()
@@ -703,7 +695,7 @@ export function ios(launch:Launch):Session {
         paint.restore()
       }else{
         paint.save()
-        c.translate(-(1-t)*W*0.28*side,0)
+        c.translate(-iosCore.nav_parallax_offset(W,t)*side,0)
         paintCurrentScene()
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+(0.16*(1-t)).toFixed(3)+')')
         paint.restore()
@@ -728,9 +720,7 @@ export function ios(launch:Launch):Session {
     pencil.end(paint)
     iosStatus(paint,dark,hardware)
     syncWebViews()
-    let aria=app.title
-    for(const t of paint.text){if(aria.length>=800)break;aria+=' · '+t}
-    aria=aria.slice(0,800)
+    const aria=iosCore.a11y_snapshot_default(app.title,paint.text.join('\0'))
     if(aria!==lastAria){lastAria=aria;canvas.setAttribute('aria-label',aria)}
     launch.frame()
     const springActive=menuSpring.active||sheetSpring.active||alertSpring.active||navSpring.active||bounceSpring.active||sheetOffsetSpring.active||scrollVelocity!==0
@@ -768,22 +758,23 @@ export function ios(launch:Launch):Session {
     if(!type)return false
     remoteImages.clear();if(authPending){authPending=false;launch.log('ios.biometrics.dismiss',null)}
     scrolls.reset()
-    pencil.reset();spriteContact=undefined;sliderContact=undefined;uikitScrollContact=rowContact=rowRest=undefined;clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=''
+    pencil.reset();spriteContact=undefined;sliderContact=undefined;uikitScrollContact=rowContact=rowRest=undefined;clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=-1
     issue='';resetTransitions();unfocus(true);gesture.cancel();lastMenu=undefined;closePrompts();post({type,epoch:ui.session_epoch()})
     return true
   }
   worker.onerror=e=>failed(e.message||ui.session_message('worker'))
   worker.onmessage=({data}:MessageEvent<Message>)=>{
-    if(data.type==='audio') {
+    const direct=iosCore.host_message_code(typeof data.type==='string'?data.type:'')
+    if(direct===1&&data.type==='audio') {
       audioHost??=new IOSAudioHost({onEnded:(id,success)=>worker.postMessage({type:'audioEnded',id,success})})
       void audioHost.handle(data.command)
       return
     }
-    if(data.type==='webViewEval') {
+    if(direct===2&&data.type==='webViewEval') {
       for(const item of data.evals)webViewHost?.evaluateJavaScript(item.webViewId,item.evalId,item.script)
       return
     }
-    if(data.type==='hostReply') {
+    if(direct===3&&data.type==='hostReply') {
       const resolve=pendingHostReplies.get(data.id)
       if(resolve){pendingHostReplies.delete(data.id);resolve(data)}
       return

@@ -1,16 +1,32 @@
 // Pure helpers shared by the Browser Studio shell and its Node tests.
 // Nothing in this module touches the DOM, browser storage or the network.
+// Pure data, query, palette, log and metadata helpers delegate to the
+// pure-Blood Wasm engine; small local fallbacks preserve edge-case behavior.
+
+import makeSiteStudioCore from '../../runtime/wasm/site-studio-core.mjs'
+
+const core = makeSiteStudioCore({})
+
+function jsonPayload(value, fallback = 'null') {
+  if (value === undefined) return fallback
+  try {
+    const json = JSON.stringify(value)
+    return json === undefined ? fallback : json
+  } catch {
+    return null
+  }
+}
 
 export const BUILD_LIMITS = Object.freeze({
-  ios: 128 * 1024 * 1024,
-  android: 512 * 1024 * 1024,
+  ios: core.build_limit_ios(),
+  android: core.build_limit_android(),
 })
 
-export const STUDIO_TABS = Object.freeze(['tests', 'inspect', 'data', 'info'])
-export const STUDIO_THEMES = Object.freeze(['light', 'dark', 'system'])
-export const STUDIO_ORIENTATIONS = Object.freeze(['portrait', 'landscape'])
+export const STUDIO_TABS = Object.freeze(core.studio_tabs().split('|'))
+export const STUDIO_THEMES = Object.freeze(core.studio_themes().split('|'))
+export const STUDIO_ORIENTATIONS = Object.freeze(core.studio_orientations().split('|'))
 
-export function formatBytes(bytes) {
+function fallbackFormatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '—'
   if (bytes < 1024) return Math.round(bytes) + ' B'
   const units = ['KiB', 'MiB', 'GiB']
@@ -24,7 +40,14 @@ export function formatBytes(bytes) {
   return rounded + ' ' + units[index]
 }
 
-export function classifyBuildName(name) {
+export function formatBytes(bytes) {
+  if (core && typeof bytes === 'number') {
+    try { return core.format_bytes(bytes) } catch {}
+  }
+  return fallbackFormatBytes(bytes)
+}
+
+function fallbackClassifyBuildName(name) {
   const lower = String(name ?? '').trim().toLowerCase()
   if (!lower) return null
   if (lower.endsWith('.apk')) return { platform: 'android', platformLabel: 'Android', format: 'apk', formatLabel: 'Android APK' }
@@ -34,24 +57,31 @@ export function classifyBuildName(name) {
   return null
 }
 
-export function inspectBuildFile(file) {
+export function classifyBuildName(name) {
+  if (core) {
+    try { return JSON.parse(core.classify_build_name(String(name ?? ''))) } catch {}
+  }
+  return fallbackClassifyBuildName(name)
+}
+
+function fallbackInspectBuildFile(file) {
   const name = String(file?.name ?? '')
   const size = Number(file?.size)
   const validSize = Number.isFinite(size) && size >= 0
-  const info = classifyBuildName(name)
+  const info = fallbackClassifyBuildName(name)
   if (!info) {
     return {
-      ok: false, name, size: validSize ? size : 0, validSize, humanSize: validSize ? formatBytes(size) : '—',
+      ok: false, name, size: validSize ? size : 0, validSize, humanSize: validSize ? fallbackFormatBytes(size) : '—',
       platform: null, platformLabel: 'Unknown', format: null, formatLabel: 'Unsupported',
       limit: null, limitLabel: '', error: 'Choose an APK, IPA, .app.zip or -iOS-unsigned.zip build.',
     }
   }
   const limit = BUILD_LIMITS[info.platform]
   const base = {
-    name, size: validSize ? size : 0, validSize, humanSize: validSize ? formatBytes(size) : '—',
+    name, size: validSize ? size : 0, validSize, humanSize: validSize ? fallbackFormatBytes(size) : '—',
     platform: info.platform, platformLabel: info.platformLabel,
     format: info.format, formatLabel: info.formatLabel,
-    limit, limitLabel: formatBytes(limit),
+    limit, limitLabel: fallbackFormatBytes(limit),
   }
   if (!validSize || size <= 0) {
     return { ...base, ok: false, error: 'This file is empty or its size could not be read.' }
@@ -59,13 +89,22 @@ export function inspectBuildFile(file) {
   if (size > limit) {
     return {
       ...base, ok: false,
-      error: info.platformLabel + ' builds must be ' + formatBytes(limit) + ' or smaller; this file is ' + formatBytes(size) + '.',
+      error: info.platformLabel + ' builds must be ' + fallbackFormatBytes(limit) + ' or smaller; this file is ' + fallbackFormatBytes(size) + '.',
     }
   }
   return { ...base, ok: true, error: null }
 }
 
-function resolveDeviceValue(value, devices) {
+export function inspectBuildFile(file) {
+  const name = String(file?.name ?? '')
+  const size = Number(file?.size)
+  if (core) {
+    try { return JSON.parse(core.inspect_build_file(name, size)) } catch {}
+  }
+  return fallbackInspectBuildFile(file)
+}
+
+function fallbackResolveDeviceValue(value, devices) {
   const raw = String(value ?? '').trim().toLowerCase()
   if (!raw) return null
   const list = Array.isArray(devices) ? devices : []
@@ -92,7 +131,7 @@ function resolveDeviceValue(value, devices) {
   return null
 }
 
-export function parseStudioQuery(search, options = {}) {
+function fallbackParseStudioQuery(search, options = {}) {
   const params = search instanceof URLSearchParams ? search : new URLSearchParams(String(search ?? ''))
   const devices = options.devices ?? []
   const pick = (key, valid) => {
@@ -106,7 +145,7 @@ export function parseStudioQuery(search, options = {}) {
     : inspectorRaw === '0' || inspectorRaw === 'false' || inspectorRaw === 'closed' ? false : null
   return {
     app,
-    device: resolveDeviceValue(params.get('device'), devices),
+    device: fallbackResolveDeviceValue(params.get('device'), devices),
     deviceParam: params.get('device')?.trim() || null,
     theme: pick('theme', STUDIO_THEMES),
     orientation: pick('orientation', STUDIO_ORIENTATIONS),
@@ -115,7 +154,17 @@ export function parseStudioQuery(search, options = {}) {
   }
 }
 
-export function shareableStudioUrl(href, state = {}) {
+export function parseStudioQuery(search, options = {}) {
+  const raw = search instanceof URLSearchParams ? search.toString() : String(search ?? '')
+  const devices = Array.isArray(options.devices) ? options.devices : []
+  const payload = jsonPayload(devices, '[]')
+  if (core && payload !== null) {
+    try { return JSON.parse(core.parse_studio_query(raw, payload)) } catch {}
+  }
+  return fallbackParseStudioQuery(search, options)
+}
+
+function fallbackShareableStudioUrl(href, state = {}) {
   const url = new URL(String(href))
   url.hash = ''
   const set = (key, value) => {
@@ -132,7 +181,15 @@ export function shareableStudioUrl(href, state = {}) {
   return url.toString()
 }
 
-export function fuzzyScore(query, text) {
+export function shareableStudioUrl(href, state = {}) {
+  const payload = jsonPayload(state, '{}')
+  if (core && payload !== null) {
+    try { return core.shareable_studio_url(String(href), payload) } catch {}
+  }
+  return fallbackShareableStudioUrl(href, state)
+}
+
+function fallbackFuzzyScore(query, text) {
   const q = String(query ?? '').trim().toLowerCase()
   const t = String(text ?? '').toLowerCase()
   if (!q) return 0
@@ -162,7 +219,14 @@ export function fuzzyScore(query, text) {
   return score
 }
 
-export function filterCommands(commands, query) {
+export function fuzzyScore(query, text) {
+  if (core) {
+    try { return core.fuzzy_score(String(query ?? ''), String(text ?? '')) } catch {}
+  }
+  return fallbackFuzzyScore(query, text)
+}
+
+function fallbackFilterCommands(commands, query) {
   const q = String(query ?? '').trim()
   const list = Array.isArray(commands) ? commands : []
   if (!q) return list.slice()
@@ -170,7 +234,7 @@ export function filterCommands(commands, query) {
     .map((command, index) => {
       const values = [command.label, command.detail, command.group, ...(command.keywords ?? [])]
         .filter(Boolean).map(String)
-      const score = values.reduce((best, value) => Math.max(best, fuzzyScore(q, value)), -1)
+      const score = values.reduce((best, value) => Math.max(best, fallbackFuzzyScore(q, value)), -1)
       return { command, index, score }
     })
     .filter(entry => entry.score >= 0)
@@ -178,7 +242,22 @@ export function filterCommands(commands, query) {
     .map(entry => entry.command)
 }
 
-export function buildPaletteCommands(options = {}) {
+/**
+ * @template T
+ * @param {T[]} commands
+ * @param {string} query
+ * @returns {T[]}
+ */
+export function filterCommands(commands, query) {
+  const list = Array.isArray(commands) ? commands : []
+  const payload = jsonPayload(list, '[]')
+  if (core && payload !== null) {
+    try { return /** @type {T[]} */ (JSON.parse(core.filter_commands(payload, String(query ?? '')))) } catch {}
+  }
+  return fallbackFilterCommands(commands, query)
+}
+
+function fallbackBuildPaletteCommands(options = {}) {
   const devices = Array.isArray(options.devices) ? options.devices : []
   const appearance = options.appearance ?? 'light'
   const commands = [
@@ -225,7 +304,16 @@ export function buildPaletteCommands(options = {}) {
   return commands
 }
 
-export function safeAreaInsets(display = {}) {
+/** @returns {ReturnType<typeof fallbackBuildPaletteCommands>} */
+export function buildPaletteCommands(options = {}) {
+  const payload = jsonPayload(options, '{}')
+  if (core && payload !== null) {
+    try { return JSON.parse(core.build_palette_commands(payload)) } catch {}
+  }
+  return fallbackBuildPaletteCommands(options)
+}
+
+function fallbackSafeAreaInsets(display = {}) {
   const width = Number(display.width) || 0
   const height = Number(display.height) || 0
   const clamp = value => {
@@ -250,6 +338,14 @@ export function safeAreaInsets(display = {}) {
   }
 }
 
+export function safeAreaInsets(display = {}) {
+  const payload = jsonPayload(display, '{}')
+  if (core && payload !== null) {
+    try { return JSON.parse(core.safe_area_insets(payload)) } catch {}
+  }
+  return fallbackSafeAreaInsets(display)
+}
+
 const NETWORK_KINDS = /^(?:network|request|http|fetch|xhr|openurl|websocket|resource)$/i
 
 function describeData(data) {
@@ -267,7 +363,7 @@ function describeData(data) {
   return data == null ? '' : String(data)
 }
 
-export function makeLogEntry(kind, data, time = Date.now()) {
+function fallbackMakeLogEntry(kind, data, time = Date.now()) {
   const rawKind = String(kind ?? 'log')
   const channel = NETWORK_KINDS.test(rawKind) || (data && typeof data === 'object' && typeof data.url === 'string')
     ? 'network' : 'console'
@@ -295,27 +391,65 @@ export function makeLogEntry(kind, data, time = Date.now()) {
   }
 }
 
-export function filterLogEntries(entries, filter = 'all') {
+function logDataPayload(data) {
+  if (data === undefined || data === null) return 'null'
+  if (typeof data === 'string' || typeof data === 'boolean') return JSON.stringify(data)
+  if (typeof data === 'number') return Number.isFinite(data) ? JSON.stringify(data) : null
+  if (typeof data !== 'object') return null
+  if (Array.isArray(data) || data instanceof Error) return null
+  if (typeof data.toJSON === 'function') return null
+  const proto = Object.getPrototypeOf(data)
+  if (proto !== Object.prototype && proto !== null) return null
+  try {
+    const json = JSON.stringify(data)
+    return json === undefined ? null : json
+  } catch {
+    return null
+  }
+}
+
+export function makeLogEntry(kind, data, time = Date.now()) {
+  const normalizedTime = Number(time) || 0
+  const payload = logDataPayload(data)
+  if (core && String(kind ?? 'log') !== '' && Number.isFinite(normalizedTime) && payload !== null) {
+    try {
+      return JSON.parse(core.make_log_entry(String(kind ?? 'log'), payload, normalizedTime))
+    } catch {}
+  }
+  return fallbackMakeLogEntry(kind, data, time)
+}
+
+function fallbackFilterLogEntries(entries, filter = 'all') {
   const list = Array.isArray(entries) ? entries : []
   if (filter === 'console' || filter === 'network') return list.filter(entry => entry.channel === filter)
   return list.slice()
 }
 
-function formatVersion(app) {
+export function filterLogEntries(entries, filter = 'all') {
+  const list = Array.isArray(entries) ? entries : []
+  const payload = jsonPayload(list, '[]')
+  const key = typeof filter === 'string' ? filter : ''
+  if (core && payload !== null) {
+    try { return JSON.parse(core.filter_log_entries(payload, key)) } catch {}
+  }
+  return fallbackFilterLogEntries(entries, filter)
+}
+
+function fallbackFormatVersion(app) {
   const version = app.version ? String(app.version) : ''
   const build = app.build ? String(app.build) : ''
   if (version && build) return version + ' (' + build + ')'
   return version || build || 'Unknown'
 }
 
-export function buildAppMetadata(app = {}, context = {}) {
+function fallbackBuildAppMetadata(app = {}, context = {}) {
   const info = app.android ?? {}
   const targets = Array.isArray(app.targets) ? app.targets : []
   const platform = context.platform || context.device?.os || (app.engine === 'APK' ? 'android' : 'ios')
   const platformLabel = platform === 'android' ? 'Android' : 'iOS'
   const archive = context.archive ?? {}
   const albumName = archive.name || app.title || 'Unknown'
-  const archiveSize = Number.isFinite(archive.size) ? formatBytes(archive.size) : 'Unknown'
+  const archiveSize = Number.isFinite(archive.size) ? fallbackFormatBytes(archive.size) : 'Unknown'
   const digest = archive.sha256 || app.revision || app.hashes?.ipa || app.hashes?.appZip || app.hashes?.apk || ''
   const bundle = app.bundle || app.id || 'Unknown'
   const binary = platform === 'android'
@@ -338,7 +472,7 @@ export function buildAppMetadata(app = {}, context = {}) {
 
   const rows = [
     { key: 'Bundle / package ID', value: bundle },
-    { key: 'Version', value: formatVersion(app) },
+    { key: 'Version', value: fallbackFormatVersion(app) },
     { key: 'Platform', value: platformLabel + (app.engine ? ' · ' + app.engine : '') },
     { key: 'Archive', value: albumName },
     { key: 'Archive size', value: archiveSize },
@@ -383,4 +517,13 @@ export function buildAppMetadata(app = {}, context = {}) {
       assetCount: fileCount,
     },
   }
+}
+
+export function buildAppMetadata(app = {}, context = {}) {
+  const appPayload = jsonPayload(app, '{}')
+  const contextPayload = jsonPayload(context, '{}')
+  if (core && appPayload !== null && contextPayload !== null) {
+    try { return JSON.parse(core.build_app_metadata(appPayload, contextPayload)) } catch {}
+  }
+  return fallbackBuildAppMetadata(app, context)
 }

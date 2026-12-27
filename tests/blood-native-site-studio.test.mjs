@@ -598,6 +598,118 @@ test('native site-validator rejects broken local references', t => {
   assert.doesNotMatch(result.stderr, /studio/)
 })
 
+test('native site-validator reports structured JSON QA metrics', t => {
+  assert.ok(existsSync(binary))
+  const dir = mkdtempSync(join(tmpdir(), 'blood-site-validator-json-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'studio'), { recursive: true })
+  writeFileSync(join(dir, 'index.html'), '<a href="studio/">Studio</a><script src="app.js"></script>')
+  writeFileSync(join(dir, 'studio', 'index.html'), '<a href="../index.html">Home</a>')
+  writeFileSync(join(dir, 'site.css'), Buffer.alloc(4096, 0x61))
+  writeFileSync(join(dir, 'app.js'), Buffer.alloc(2048, 0x62))
+  writeFileSync(join(dir, 'small.js'), Buffer.alloc(1024, 0x63))
+  const result = runValidator([dir, '--json'])
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  assert.equal(result.stderr, '')
+  const report = JSON.parse(result.stdout)
+  const totalBytes = Buffer.byteLength('<a href="studio/">Studio</a><script src="app.js"></script>')
+    + Buffer.byteLength('<a href="../index.html">Home</a>') + 4096 + 2048 + 1024
+  assert.equal(report.totalBytes, totalBytes)
+  assert.equal(report.jsBytes, 3072)
+  assert.equal(report.htmlCount, 2)
+  assert.equal(report.brokenCount, 0)
+  assert.deepEqual(report.brokenLinks, [])
+  assert.deepEqual(report.violations, [])
+  assert.equal(report.chunkCount, 5)
+  assert.deepEqual(report.chunkSizes.map(chunk => chunk.path), ['site.css', 'app.js', 'small.js', 'index.html', 'studio/index.html'])
+  assert.equal(report.chunkSizes[0].bytes, 4096)
+  assert.ok(report.budgetUtilization.total > 0)
+  assert.ok(report.budgetUtilization.js > 0)
+  assert.ok(report.budgetUtilization.jsChunk > 0)
+  assert.equal(report.budgetDetails.total.used, totalBytes)
+  assert.equal(report.budgetDetails.total.limit, 52 * 1024 * 1024)
+  assert.equal(report.security.strictCsp, false)
+
+  writeFileSync(join(dir, 'broken.html'), '<link href="missing.css"><img src="missing.png">')
+  const broken = runValidator([dir, '--json'])
+  assert.equal(broken.status, 1)
+  const brokenReport = JSON.parse(broken.stdout)
+  assert.equal(brokenReport.ok, false)
+  assert.equal(brokenReport.htmlCount, 3)
+  assert.equal(brokenReport.brokenCount, 2)
+  assert.deepEqual(brokenReport.brokenLinks.sort(), [
+    'broken.html -> missing.css',
+    'broken.html -> missing.png',
+  ])
+  assert.match(broken.stderr, /Broken local references in generated HTML:/)
+})
+
+test('native site-validator --top prints the largest emitted chunks with MiB and JS budget percent', t => {
+  assert.ok(existsSync(binary))
+  const dir = mkdtempSync(join(tmpdir(), 'blood-site-validator-top-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'index.html'), '<a href="large.js">x</a>')
+  writeFileSync(join(dir, 'large.js'), Buffer.alloc(3 * 1024 * 1024, 0x61))
+  writeFileSync(join(dir, 'medium.js'), Buffer.alloc(2 * 1024 * 1024, 0x62))
+  writeFileSync(join(dir, 'small.js'), Buffer.alloc(1024 * 1024, 0x63))
+  const result = runValidator([dir, '--top', '2'])
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+  assert.equal(result.stderr, '')
+  const top = result.stdout.slice(result.stdout.indexOf('Largest emitted chunks:'))
+  assert.match(top, /largest emitted chunks/i)
+  assert.match(top, /1\. large\.js\s+3\.00 MiB\s+7\.5% of JS budget/)
+  assert.match(top, /2\. medium\.js\s+2\.00 MiB\s+5\.0% of JS budget/)
+  assert.ok(top.indexOf('large.js') < top.indexOf('medium.js'))
+  assert.doesNotMatch(top, /small\.js/)
+  assert.match(top, /37\.5% of JS budget per chunk/)
+
+  const asJson = runValidator([dir, '--top=2', '--json'])
+  assert.equal(asJson.status, 0, asJson.stderr || asJson.stdout)
+  const report = JSON.parse(asJson.stdout)
+  assert.deepEqual(report.topChunks.map(chunk => chunk.path), ['large.js', 'medium.js'])
+  assert.deepEqual(report.topChunks.map(chunk => chunk.bytes), [3 * 1024 * 1024, 2 * 1024 * 1024])
+})
+
+test('native site-validator --strict-csp audits inline event handlers and external scripts', t => {
+  assert.ok(existsSync(binary))
+  const cleanDir = mkdtempSync(join(tmpdir(), 'blood-site-validator-csp-clean-'))
+  const dirtyDir = mkdtempSync(join(tmpdir(), 'blood-site-validator-csp-dirty-'))
+  t.after(() => {
+    rmSync(cleanDir, { recursive: true, force: true })
+    rmSync(dirtyDir, { recursive: true, force: true })
+  })
+  writeFileSync(join(cleanDir, 'index.html'), '<script src="app.js"></script><button>Crisp</button>')
+  writeFileSync(join(cleanDir, 'app.js'), 'document.body.dataset.ready="1"')
+  const clean = runValidator([cleanDir, '--strict-csp'])
+  assert.equal(clean.status, 0, clean.stderr || clean.stdout)
+  assert.equal(clean.stderr, '')
+  assert.match(clean.stdout, /^Static build size summary:/)
+
+  writeFileSync(join(dirtyDir, 'index.html'), [
+    '<button onclick="run()">Run</button>',
+    '<img src="logo.png" onerror="oops()">',
+    '<script src="https://cdn.example.test/app.js"></script>',
+    '<script src="local.js"></script>',
+  ].join('\n'))
+  writeFileSync(join(dirtyDir, 'local.js'), '')
+  const dirty = runValidator([dirtyDir, '--strict-csp'])
+  assert.equal(dirty.status, 1)
+  assert.match(dirty.stderr, /Security audit findings:/)
+  assert.match(dirty.stderr, /index\.html: inline event handler onclick/)
+  assert.match(dirty.stderr, /index\.html: inline event handler onerror/)
+  assert.match(dirty.stderr, /index\.html: external script https:\/\/cdn\.example\.test\/app\.js/)
+  assert.doesNotMatch(dirty.stderr, /local\.js/)
+
+  const asJson = runValidator([dirtyDir, '--json', '--strict-csp'])
+  assert.equal(asJson.status, 1)
+  const report = JSON.parse(asJson.stdout)
+  assert.equal(report.ok, false)
+  assert.equal(report.security.strictCsp, true)
+  assert.equal(report.security.inlineEventHandlers.length, 2)
+  assert.deepEqual(report.security.externalScripts, ['index.html: external script https://cdn.example.test/app.js'])
+  assert.equal(report.cspViolations.length, 3)
+})
+
 test('native site-validator reports HTML, CSS, JS chunk, JS total and total budget violations', t => {
   assert.ok(existsSync(binary))
   const dir = mkdtempSync(join(tmpdir(), 'blood-site-validator-budget-'))

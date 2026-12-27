@@ -1,4 +1,5 @@
 import makeUI from '../runtime/wasm/iosui.mjs'
+import makeListCore from '../runtime/wasm/web-ios-list-core.mjs'
 import {fixed,points} from './ios-oil'
 import type {Scene} from './ios-scene'
 import type {Display} from './types'
@@ -7,14 +8,62 @@ export type Area='sidebar'|'content'|'supplementary'|'sheet'
 type AnchorState={anchoredOnce:boolean,pinnedToBottom:boolean,lastMax:number}
 const areaNames:Area[]=['sidebar','content','supplementary','sheet']
 
+// Pure list geometry, deceleration, rubber-banding, bounds snapping and
+// scrollbar thumb metrics live in the zero-import Blood Wasm engine.
+const listCore=makeListCore({})
+export { listCore as webListScrollCore }
+const f64Scratch=new Float64Array(1)
+const u64Scratch=new BigUint64Array(f64Scratch.buffer)
+const readFloat=(bits:bigint)=>Number((u64Scratch[0]=bits,f64Scratch[0]))
+
 // Apple UIScrollView asymptotic rubber-band damping formula:
 // f(x, d) = d * (1 - 1 / (x * 0.55 / d + 1))
 export const RUBBER_BAND_COEFFICIENT=0.55
+export const DECELERATION_RATE_NORMAL=0.998
+export const FLING_MIN_VELOCITY=60
+export const FLING_STOP_VELOCITY=8
 export function rubberBand(offset:number,dimension:number,coefficient=RUBBER_BAND_COEFFICIENT):number {
-  if(dimension<=0||offset===0)return 0
-  const sign=offset<0?-1:1
-  const x=Math.abs(offset)
-  return sign*dimension*(1-1/((x*coefficient)/dimension+1))
+  return coefficient===RUBBER_BAND_COEFFICIENT
+    ? listCore.rubber_band(offset,dimension)
+    : listCore.rubber_band_coeff(offset,dimension,coefficient)
+}
+export function rubberBandFixed(offset:number,dimension:number,coefficientMilli=550):number {
+  return listCore.rubber_band_fixed(offset,dimension,Math.round(coefficientMilli))
+}
+export function stepDeceleration(velocity:number,dtSeconds:number,rate=DECELERATION_RATE_NORMAL):{delta:number,velocity:number,active:boolean} {
+  const active=!!listCore.deceleration_step(velocity,dtSeconds,rate)
+  const cells=listCore.cells
+  return {delta:readFloat(cells[0]!),velocity:readFloat(cells[1]!),active}
+}
+export const stepScrollDeceleration=stepDeceleration
+export function flingDistance(velocity:number,rate=DECELERATION_RATE_NORMAL):number {
+  return listCore.fling_distance(velocity,rate)
+}
+export function snapToBounds(offset:number,minOffset=0,maxOffset=Number.POSITIVE_INFINITY):number {
+  return listCore.snap_to_bounds(offset,minOffset,Number.isFinite(maxOffset)?maxOffset:offset)
+}
+export function scrollSnapTarget(offset:number,velocity:number,minOffset:number,maxOffset:number,rate=DECELERATION_RATE_NORMAL):number {
+  return listCore.scroll_snap_target(offset,velocity,minOffset,maxOffset,rate)
+}
+export function scrollbarGeometry(content:number,viewport:number,offset:number,track:number,minThumb=36):{
+  start:number,length:number,end:number,ratio:number,maxOffset:number,visible:boolean,travel:number,progress:number
+} {
+  listCore.scrollbar_geometry(content,viewport,offset,track,minThumb)
+  const c=listCore.cells
+  return {start:readFloat(c[0]!),length:readFloat(c[1]!),end:readFloat(c[2]!),ratio:readFloat(c[3]!),
+    maxOffset:readFloat(c[4]!),visible:readFloat(c[5]!)!==0,travel:readFloat(c[6]!),progress:readFloat(c[7]!)}
+}
+export function scrollbarThumb(content:number,viewport:number,offset:number,track:number,minThumb=36):{
+  start:number,length:number,end:number,ratio:number,maxOffset:number,visible:boolean,travel:number,progress:number
+} {return scrollbarGeometry(content,viewport,offset,track,minThumb)}
+export function scrollbarThumbGeometry(content:number,viewport:number,offset:number,track:number,minThumb=36) {
+  return scrollbarGeometry(content,viewport,offset,track,minThumb)
+}
+export function scrollbarThumbLength(content:number,viewport:number,track:number,minThumb=36):number {
+  return listCore.scrollbar_thumb_length(content,viewport,track,minThumb)
+}
+export function scrollbarThumbOffset(content:number,viewport:number,offset:number,track:number,minThumb=36):number {
+  return listCore.scrollbar_thumb_offset(content,viewport,offset,track,minThumb)
 }
 
 // Stream the page and label metadata into the device's Oil instance. The
@@ -111,9 +160,7 @@ export class IOSScroll {
     this.ui.pane_pan(fixed(value))
     if(options?.bounce) {
       const max=this.max(area),dim=options.dimension??600
-      if(value<0)this.#bounce=options.allowTopBounce?rubberBand(value,dim):0
-      else if(value>max)this.#bounce=rubberBand(value-max,dim)
-      else this.#bounce=0
+      this.#bounce=listCore.overscroll_bounce(value,0,max,dim,!!options.allowTopBounce)
     } else {
       this.#bounce=0
     }

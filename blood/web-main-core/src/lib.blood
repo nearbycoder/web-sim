@@ -1,0 +1,964 @@
+// Pure zero-unsafe, zero-import shell/UI engine for web/main.ts.
+// Owns URL query decoding, keyboard shortcut routing, dropped archive
+// classification, capture filename/status formatting and inspector drawer
+// state transitions that the browser shell host normally keeps in JavaScript.
+namespace web_main_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+
+// ---------------------------------------------------------------------------
+// Writing, byte and JSON helpers
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn write_vec(value: Vec<u8>, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value[i] };
+    count.to_u32()
+}
+
+fn push_str_vec(mut buf: Vec<u8>, text: str) {
+    let n = text.len();
+    for i in 0..n { buf.push(text.byte(i)) };
+}
+
+fn push_bytes_vec(mut buf: Vec<u8>, data: [u8]) {
+    let n = data.len();
+    for i in 0..n { buf.push(data[i]) };
+}
+
+fn push_dec_vec(mut buf: Vec<u8>, value: u64) {
+    if value == 0u64 {
+        buf.push(48u8);
+        return;
+    };
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64;
+    };
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        buf.push(digits[i]);
+    };
+}
+
+fn hex_digit(value: u64) -> u8 {
+    if value < 10u64 { (48u64 + value).to_u8() } else { (55u64 + value).to_u8() }
+}
+
+fn hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_u64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_u64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_u64() }
+    99u64
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn is_alpha_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_digit_byte(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+fn is_alnum_byte(c: u8) -> bool { is_alpha_byte(c) || is_digit_byte(c) }
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn lower_ascii_vec(data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    for i in 0..data.len() { out.push(lower_byte(data[i])) };
+    out
+}
+
+fn ends_with_ci(data: [u8], suffix: str) -> bool {
+    let n = suffix.len();
+    if data.len() < n { return false }
+    let start = data.len() - n;
+    for i in 0..n {
+        if lower_byte(data[start + i]) != lower_byte(suffix.byte(i)) { return false }
+    };
+    true
+}
+
+fn contains_ci(data: [u8], needle: str) -> bool {
+    let n = needle.len();
+    if n == 0u64 { return true }
+    if data.len() < n { return false }
+    let last = data.len() - n;
+    let i = 0u64;
+    while i <= last {
+        let matched = true;
+        let j = 0u64;
+        while j < n && matched {
+            if lower_byte(data[i + j]) != lower_byte(needle.byte(j)) {
+                matched = false
+            } else {
+                j = j + 1u64
+            };
+        };
+        if matched { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn push_json_escaped_byte(mut buf: Vec<u8>, c: u8) {
+    if c == 34u8 {
+        buf.push(92u8);
+        buf.push(34u8);
+    } else if c == 92u8 {
+        buf.push(92u8);
+        buf.push(92u8);
+    } else if c == 8u8 {
+        buf.push(92u8);
+        buf.push(98u8);
+    } else if c == 12u8 {
+        buf.push(92u8);
+        buf.push(102u8);
+    } else if c == 10u8 {
+        buf.push(92u8);
+        buf.push(110u8);
+    } else if c == 13u8 {
+        buf.push(92u8);
+        buf.push(114u8);
+    } else if c == 9u8 {
+        buf.push(92u8);
+        buf.push(116u8);
+    } else if c < 32u8 {
+        buf.push(92u8);
+        buf.push(117u8);
+        buf.push(48u8);
+        buf.push(48u8);
+        buf.push(hex_digit((c / 16u8).to_u64()));
+        buf.push(hex_digit((c % 16u8).to_u64()));
+    } else {
+        buf.push(c);
+    };
+}
+
+fn push_json_string(mut buf: Vec<u8>, data: [u8]) {
+    buf.push(34u8);
+    for i in 0..data.len() {
+        push_json_escaped_byte(mut buf, data[i]);
+    };
+    buf.push(34u8);
+}
+
+fn push_json_text(mut buf: Vec<u8>, text: str) {
+    buf.push(34u8);
+    for i in 0..text.len() {
+        push_json_escaped_byte(mut buf, text.byte(i));
+    };
+    buf.push(34u8);
+}
+
+fn push_json_bool(mut buf: Vec<u8>, value: bool) {
+    if value { push_str_vec(mut buf, "true") } else { push_str_vec(mut buf, "false") }
+}
+
+// ---------------------------------------------------------------------------
+// URL / query decoding
+
+fn is_continuation(c: u8) -> bool { c >= 128u8 && c <= 191u8 }
+
+fn utf8_valid_at(data: [u8], at: u64) -> u64 {
+    let c = data[at];
+    if c < 128u8 { return 1u64 }
+    let left = data.len() - at;
+    if c >= 194u8 && c <= 223u8 {
+        if left >= 2u64 && is_continuation(data[at + 1u64]) { return 2u64 }
+        return 0u64;
+    };
+    if c == 224u8 {
+        if left >= 3u64 && data[at + 1u64] >= 160u8 && data[at + 1u64] <= 191u8 &&
+            is_continuation(data[at + 2u64]) { return 3u64 }
+        return 0u64;
+    };
+    if (c >= 225u8 && c <= 236u8) || (c >= 238u8 && c <= 239u8) {
+        if left >= 3u64 && is_continuation(data[at + 1u64]) &&
+            is_continuation(data[at + 2u64]) { return 3u64 }
+        return 0u64;
+    };
+    if c == 237u8 {
+        if left >= 3u64 && data[at + 1u64] >= 128u8 && data[at + 1u64] <= 159u8 &&
+            is_continuation(data[at + 2u64]) { return 3u64 }
+        return 0u64;
+    };
+    if c == 240u8 {
+        if left >= 4u64 && data[at + 1u64] >= 144u8 && data[at + 1u64] <= 191u8 &&
+            is_continuation(data[at + 2u64]) && is_continuation(data[at + 3u64]) { return 4u64 }
+        return 0u64;
+    };
+    if c >= 241u8 && c <= 243u8 {
+        if left >= 4u64 && is_continuation(data[at + 1u64]) &&
+            is_continuation(data[at + 2u64]) && is_continuation(data[at + 3u64]) { return 4u64 }
+        return 0u64;
+    };
+    if c == 244u8 {
+        if left >= 4u64 && data[at + 1u64] >= 128u8 && data[at + 1u64] <= 143u8 &&
+            is_continuation(data[at + 2u64]) && is_continuation(data[at + 3u64]) { return 4u64 }
+        return 0u64;
+    };
+    0u64
+}
+
+fn invalid_utf8_span(raw: [u8], at: u64) -> u64 {
+    let c = raw[at];
+    let left = raw.len() - at;
+    if c >= 194u8 && c <= 223u8 {
+        if left >= 2u64 && is_continuation(raw[at + 1u64]) { return 2u64 }
+        return 1u64;
+    };
+    if (c >= 224u8 && c <= 239u8) && left >= 2u64 {
+        let b1 = raw[at + 1u64];
+        let second_ok =
+            if c == 224u8 { b1 >= 160u8 && b1 <= 191u8 }
+            else if c == 237u8 { b1 >= 128u8 && b1 <= 159u8 }
+            else { is_continuation(b1) };
+        if !second_ok { return 1u64 }
+        if left >= 3u64 && is_continuation(raw[at + 2u64]) { return 3u64 }
+        return 2u64;
+    };
+    if (c >= 240u8 && c <= 244u8) && left >= 2u64 {
+        let b1 = raw[at + 1u64];
+        let second_ok =
+            if c == 240u8 { b1 >= 144u8 && b1 <= 191u8 }
+            else if c == 244u8 { b1 >= 128u8 && b1 <= 143u8 }
+            else { is_continuation(b1) };
+        if !second_ok { return 1u64 }
+        if left < 3u64 || !is_continuation(raw[at + 2u64]) { return 2u64 }
+        if left >= 4u64 && is_continuation(raw[at + 3u64]) { return 4u64 }
+        return 3u64;
+    };
+    1u64
+}
+
+fn sanitize_utf8_vec(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    let i = 0u64;
+    while i < raw.len() {
+        let width = utf8_valid_at(raw, i);
+        if width == 0u64 {
+            out.push(239u8);
+            out.push(191u8);
+            out.push(189u8);
+            i = i + invalid_utf8_span(raw, i);
+        } else {
+            let j = 0u64;
+            while j < width {
+                out.push(raw[i + j]);
+                j = j + 1u64;
+            };
+            i = i + width;
+        };
+    };
+    out
+}
+
+fn decode_component_vec(input: [u8]) -> Vec<u8> {
+    let raw = Vec.new<u8>();
+    let i = 0u64;
+    let n = input.len();
+    while i < n {
+        let c = input[i];
+        if c == 43u8 {
+            raw.push(32u8);
+            i = i + 1u64;
+        } else if c == 37u8 && i + 2u64 < n {
+            let hi = hex_value(input[i + 1u64]);
+            let lo = hex_value(input[i + 2u64]);
+            if hi < 16u64 && lo < 16u64 {
+                raw.push((hi * 16u64 + lo).to_u8());
+                i = i + 3u64;
+            } else {
+                raw.push(c);
+                i = i + 1u64;
+            };
+        } else {
+            raw.push(c);
+            i = i + 1u64;
+        };
+    };
+    sanitize_utf8_vec(raw)
+}
+
+fn encode_component_vec(input: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    for i in 0..input.len() {
+        let c = input[i];
+        if is_alnum_byte(c) || c == 45u8 || c == 95u8 || c == 46u8 || c == 42u8 {
+            out.push(c);
+        } else if c == 32u8 {
+            out.push(43u8);
+        } else {
+            out.push(37u8);
+            out.push(hex_digit((c / 16u8).to_u64()));
+            out.push(hex_digit((c % 16u8).to_u64()));
+        };
+    };
+    out
+}
+
+fn query_start_offset(raw: [u8]) -> u64 {
+    if raw.len() > 0u64 && raw[0] == 63u8 { return 1u64 }
+    0u64
+}
+
+fn query_segment_eq_index(segment: [u8]) -> u64 {
+    for i in 0..segment.len() {
+        if segment[i] == 61u8 { return i }
+    };
+    segment.len()
+}
+
+fn query_value_matches(segment: [u8], key: [u8]) -> bool {
+    let eq = query_segment_eq_index(segment);
+    let decoded_key = decode_component_vec(segment[0u64..eq]);
+    bytes_eq(decoded_key, key)
+}
+
+fn query_segment_value(segment: [u8]) -> Vec<u8> {
+    let eq = query_segment_eq_index(segment);
+    if eq >= segment.len() {
+        let empty = Vec.new<u8>();
+        return empty;
+    };
+    decode_component_vec(segment[eq + 1u64..segment.len()])
+}
+
+fn query_key_seen_before(query: [u8], limit: u64, key: [u8]) -> bool {
+    let start = query_start_offset(query);
+    let i = start;
+    while i < limit && i < query.len() {
+        let seg_start = i;
+        while i < query.len() && query[i] != 38u8 { i = i + 1u64 };
+        let seg_end = i;
+        if seg_end > seg_start &&
+            query_value_matches(query[seg_start..seg_end], key) {
+            return true;
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("decode_url_component")
+pub fn decode_url_component(raw: [u8], mut out: [u8]) -> u32 {
+    write_vec(decode_component_vec(raw), mut out)
+}
+
+@export("encode_url_component")
+pub fn encode_url_component(raw: [u8], mut out: [u8]) -> u32 {
+    write_vec(encode_component_vec(raw), mut out)
+}
+
+@export("query_normalize")
+pub fn query_normalize(raw: [u8], mut out: [u8]) -> u32 {
+    let result = Vec.new<u8>();
+    let start = query_start_offset(raw);
+    let i = start;
+    let first = true;
+    while i <= raw.len() {
+        let seg_start = i;
+        while i < raw.len() && raw[i] != 38u8 { i = i + 1u64 };
+        let seg_end = i;
+        if seg_end > seg_start {
+            if !first { result.push(38u8) };
+            let eq = query_segment_eq_index(raw[seg_start..seg_end]);
+            let key = decode_component_vec(raw[seg_start..seg_start + eq]);
+            let value = if eq < seg_end - seg_start {
+                decode_component_vec(raw[seg_start + eq + 1u64..seg_end])
+            } else {
+                Vec.new<u8>()
+            };
+            let ekey = encode_component_vec(key);
+            let evalue = encode_component_vec(value);
+            push_bytes_vec(mut result, ekey);
+            result.push(61u8);
+            push_bytes_vec(mut result, evalue);
+            first = false;
+        };
+        i = i + 1u64;
+    };
+    write_vec(result, mut out)
+}
+
+@export("query_param")
+pub fn query_param(raw: [u8], key: [u8], mut out: [u8]) -> u32 {
+    let start = query_start_offset(raw);
+    let i = start;
+    while i <= raw.len() {
+        let seg_start = i;
+        while i < raw.len() && raw[i] != 38u8 { i = i + 1u64 };
+        let seg_end = i;
+        if seg_end > seg_start &&
+            query_value_matches(raw[seg_start..seg_end], key) {
+            let value = query_segment_value(raw[seg_start..seg_end]);
+            return write_vec(value, mut out);
+        };
+        i = i + 1u64;
+    };
+    write_str("", mut out)
+}
+
+@export("query_has")
+pub fn query_has(raw: [u8], key: [u8]) -> bool {
+    let start = query_start_offset(raw);
+    let i = start;
+    while i <= raw.len() {
+        let seg_start = i;
+        while i < raw.len() && raw[i] != 38u8 { i = i + 1u64 };
+        let seg_end = i;
+        if seg_end > seg_start &&
+            query_value_matches(raw[seg_start..seg_end], key) {
+            return true;
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("query_json")
+pub fn query_json(raw: [u8], mut out: [u8]) -> u32 {
+    let result = Vec.new<u8>();
+    result.push(123u8);
+    let start = query_start_offset(raw);
+    let i = start;
+    let first = true;
+    while i <= raw.len() {
+        let seg_start = i;
+        while i < raw.len() && raw[i] != 38u8 { i = i + 1u64 };
+        let seg_end = i;
+        if seg_end > seg_start {
+            let seg = raw[seg_start..seg_end];
+            let eq = query_segment_eq_index(seg);
+            let key = decode_component_vec(seg[0u64..eq]);
+            if !query_key_seen_before(raw, seg_start, key) {
+                if !first { result.push(44u8) };
+                let value = query_segment_value(seg);
+                push_json_string(mut result, key);
+                result.push(58u8);
+                push_json_string(mut result, value);
+                first = false;
+            };
+        };
+        i = i + 1u64;
+    };
+    result.push(125u8);
+    write_vec(result, mut out)
+}
+
+@export("query_entries_json")
+pub fn query_entries_json(raw: [u8], mut out: [u8]) -> u32 {
+    let result = Vec.new<u8>();
+    result.push(91u8);
+    let start = query_start_offset(raw);
+    let i = start;
+    let first = true;
+    while i <= raw.len() {
+        let seg_start = i;
+        while i < raw.len() && raw[i] != 38u8 { i = i + 1u64 };
+        let seg_end = i;
+        if seg_end > seg_start {
+            if !first { result.push(44u8) };
+            let seg = raw[seg_start..seg_end];
+            let eq = query_segment_eq_index(seg);
+            let key = decode_component_vec(seg[0u64..eq]);
+            let value = query_segment_value(seg);
+            result.push(91u8);
+            push_json_string(mut result, key);
+            result.push(44u8);
+            push_json_string(mut result, value);
+            result.push(93u8);
+            first = false;
+        };
+        i = i + 1u64;
+    };
+    result.push(93u8);
+    write_vec(result, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard shortcut routing
+
+@export("is_editing_tag")
+pub fn is_editing_tag(tag: [u8], contenteditable: bool) -> bool {
+    if contenteditable { return true }
+    let lower = lower_ascii_vec(tag);
+    bytes_eq_str(lower, "input") || bytes_eq_str(lower, "textarea") ||
+        bytes_eq_str(lower, "select")
+}
+
+@export("shortcut_action")
+pub fn shortcut_action(key: [u8], code: [u8], event_type: [u8],
+    composing: bool, ctrl: bool, meta: bool, alt: bool, shift: bool, mut out: [u8]) -> u32 {
+    if !bytes_eq_str(event_type, "keydown") || composing {
+        return write_str("pass", mut out);
+    };
+    let lower = lower_ascii_vec(key);
+    if !ctrl && !meta && !alt {
+        if bytes_eq_str(key, "Escape") { return write_str("escape", mut out) }
+        if bytes_eq_str(key, "?") { return write_str("help", mut out) }
+    };
+    if (ctrl || meta) && !alt {
+        if shift && (bytes_eq_str(code, "KeyI") || bytes_eq_str(lower, "i")) {
+            return write_str("toggle_inspector", mut out);
+        };
+        if shift && (bytes_eq_str(code, "KeyK") || bytes_eq_str(lower, "k")) {
+            return write_str("toggle_keyboard", mut out);
+        };
+        if shift && (bytes_eq_str(code, "KeyZ") || bytes_eq_str(lower, "z")) {
+            return write_str("shake", mut out);
+        };
+        if !shift && (bytes_eq_str(code, "KeyS") || bytes_eq_str(lower, "s")) {
+            return write_str("screenshot", mut out);
+        };
+    };
+    write_str("pass", mut out)
+}
+
+@export("keyboard_route")
+pub fn keyboard_route(key: [u8], code: [u8], event_type: [u8],
+    composing: bool, ctrl: bool, meta: bool, alt: bool, shift: bool,
+    editing: bool, other_dialog_open: bool, any_dialog_open: bool,
+    in_host_form: bool, picker_active: bool, shot_menu_open: bool,
+    island_expanded: bool, help_open: bool, mut out: [u8]) -> u32 {
+    if !bytes_eq_str(event_type, "keydown") || composing {
+        return write_str("pass", mut out);
+    };
+    let lower = lower_ascii_vec(key);
+    if !ctrl && !meta && !alt {
+        if bytes_eq_str(key, "Escape") {
+            if picker_active { return write_str("cancel_picker", mut out) }
+            if shot_menu_open { return write_str("close_shot_menu", mut out) }
+            if island_expanded { return write_str("collapse_island", mut out) }
+            if help_open { return write_str("close_help", mut out) }
+            return write_str("pass", mut out);
+        };
+        if bytes_eq_str(key, "?") {
+            if !editing {
+                if !other_dialog_open { return write_str("toggle_help", mut out) }
+                if help_open { return write_str("close_help", mut out) }
+            };
+            return write_str("pass", mut out);
+        };
+    };
+    if !alt && (ctrl || meta) {
+        if shift && (bytes_eq_str(code, "KeyI") || bytes_eq_str(lower, "i")) {
+            return write_str("toggle_inspector", mut out);
+        };
+        if shift && (bytes_eq_str(code, "KeyK") || bytes_eq_str(lower, "k")) {
+            return write_str("toggle_keyboard", mut out);
+        };
+        if shift && (bytes_eq_str(code, "KeyZ") || bytes_eq_str(lower, "z")) {
+            if !in_host_form { return write_str("shake", mut out) }
+            return write_str("pass", mut out);
+        };
+        if !shift && !any_dialog_open &&
+            (bytes_eq_str(code, "KeyS") || bytes_eq_str(lower, "s")) {
+            return write_str("screenshot", mut out);
+        };
+    };
+    write_str("pass", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Dropped file / archive classification
+
+fn basename_start(raw: [u8]) -> u64 {
+    let start = 0u64;
+    for i in 0..raw.len() {
+        if raw[i] == 47u8 || raw[i] == 92u8 { start = i + 1u64 }
+    };
+    start
+}
+
+fn extension_vec(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    let start = basename_start(raw);
+    let end = raw.len();
+    if end <= start { return out };
+    let mut_end = end;
+    while mut_end > start && (raw[mut_end - 1u64] == 46u8 || raw[mut_end - 1u64] == 32u8) {
+        mut_end = mut_end - 1u64;
+    };
+    if mut_end <= start { return out };
+    let dot = U64_MAX;
+    for i in start..mut_end {
+        if raw[i] == 46u8 && i > start { dot = i }
+    };
+    if dot == U64_MAX || dot + 1u64 >= mut_end { return out };
+    for i in dot + 1u64..mut_end { out.push(lower_byte(raw[i])) };
+    out
+}
+
+@export("file_extension")
+pub fn file_extension(name: [u8], mut out: [u8]) -> u32 {
+    write_vec(extension_vec(name), mut out)
+}
+
+fn classify_text(name: [u8], mime: [u8]) -> str {
+    if ends_with_ci(name, ".app.zip") { return "app_zip" }
+    if ends_with_ci(name, "-ios-unsigned.zip") { return "ios_unsigned" }
+    if ends_with_ci(name, ".ipa") { return "ipa" }
+    if ends_with_ci(name, ".apk") { return "apk" }
+    if ends_with_ci(name, ".zip") { return "zip" }
+    if contains_ci(mime, "android.package-archive") { return "apk" }
+    if contains_ci(mime, "application/zip") || contains_ci(mime, "x-zip-compressed") {
+        return "zip";
+    };
+    "unsupported"
+}
+
+@export("classify_archive")
+pub fn classify_archive(name: [u8], mime: [u8], mut out: [u8]) -> u32 {
+    write_str(classify_text(name, mime), mut out)
+}
+
+@export("classify_dropped_file")
+pub fn classify_dropped_file(name: [u8], mime: [u8], mut out: [u8]) -> u32 {
+    write_str(classify_text(name, mime), mut out)
+}
+
+@export("drop_supported")
+pub fn drop_supported(kind: [u8]) -> bool {
+    bytes_eq_str(kind, "ipa") || bytes_eq_str(kind, "apk") ||
+        bytes_eq_str(kind, "app_zip") || bytes_eq_str(kind, "ios_unsigned") ||
+        bytes_eq_str(kind, "zip")
+}
+
+@export("archive_label")
+pub fn archive_label(kind: [u8], mut out: [u8]) -> u32 {
+    if bytes_eq_str(kind, "ipa") { return write_str("iOS IPA", mut out) }
+    if bytes_eq_str(kind, "apk") { return write_str("Android APK", mut out) }
+    if bytes_eq_str(kind, "app_zip") { return write_str("iOS app ZIP", mut out) }
+    if bytes_eq_str(kind, "ios_unsigned") { return write_str("iOS unsigned ZIP", mut out) }
+    if bytes_eq_str(kind, "zip") { return write_str("ZIP archive", mut out) }
+    write_str("Unsupported file", mut out)
+}
+
+@export("drop_unsupported_notice")
+pub fn drop_unsupported_notice(mut out: [u8]) -> u32 {
+    write_str("Drop an Android .apk or iOS .ipa, .app.zip or -iOS-unsigned.zip build to install.", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Capture files and recording status
+
+fn capture_part_vec(raw: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    let mut_start = 0u64;
+    let mut_end = raw.len();
+    while mut_start < mut_end && (raw[mut_start] == 32u8 || raw[mut_start] == 9u8 ||
+        raw[mut_start] == 10u8 || raw[mut_start] == 13u8) {
+        mut_start = mut_start + 1u64;
+    };
+    while mut_end > mut_start && (raw[mut_end - 1u64] == 32u8 || raw[mut_end - 1u64] == 9u8 ||
+        raw[mut_end - 1u64] == 10u8 || raw[mut_end - 1u64] == 13u8) {
+        mut_end = mut_end - 1u64;
+    };
+    let i = mut_start;
+    while i < mut_end {
+        let c = raw[i];
+        if is_alnum_byte(c) || c == 45u8 || c == 95u8 || c == 46u8 {
+            out.push(c);
+        } else if c >= 32u8 && c != 127u8 {
+            if out.len() == 0u64 || out[out.len() - 1u64] != 45u8 {
+                out.push(45u8);
+            };
+        };
+        i = i + 1u64;
+    };
+    while out.len() > 0u64 && out[out.len() - 1u64] == 45u8 {
+        let _ = out.pop() ?? 0u8;
+    };
+    if out.len() == 0u64 {
+        push_str_vec(mut out, "capture");
+    };
+    out
+}
+
+fn capture_base_vec(lead: [u8], device_id: [u8], now: u64) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    let left = capture_part_vec(lead);
+    let right = capture_part_vec(device_id);
+    push_bytes_vec(mut out, left);
+    out.push(45u8);
+    push_bytes_vec(mut out, right);
+    out.push(45u8);
+    push_dec_vec(mut out, now);
+    out
+}
+
+@export("capture_base_name")
+pub fn capture_base_name(lead: [u8], device_id: [u8], now: u64, mut out: [u8]) -> u32 {
+    write_vec(capture_base_vec(lead, device_id, now), mut out)
+}
+
+@export("capture_name")
+pub fn capture_name(lead: [u8], device_id: [u8], now: u64, mut out: [u8]) -> u32 {
+    write_vec(capture_base_vec(lead, device_id, now), mut out)
+}
+
+fn strip_png_suffix_vec(base: [u8], framed: bool) -> Vec<u8> {
+    let end = if ends_with_ci(base, ".png") { base.len() - 4u64 } else { base.len() };
+    let out = Vec.new<u8>();
+    for i in 0..end { out.push(base[i]) };
+    if framed {
+        push_str_vec(mut out, "-framed.png");
+    } else {
+        push_str_vec(mut out, ".png");
+    };
+    out
+}
+
+@export("screenshot_filename")
+pub fn screenshot_filename(base: [u8], framed: bool, mut out: [u8]) -> u32 {
+    write_vec(strip_png_suffix_vec(base, framed), mut out)
+}
+
+@export("strip_filename")
+pub fn strip_filename(base: [u8], mut out: [u8]) -> u32 {
+    let end = if ends_with_ci(base, ".png") { base.len() - 4u64 } else { base.len() };
+    let result = Vec.new<u8>();
+    for i in 0..end { result.push(base[i]) };
+    push_str_vec(mut result, "-strip.png");
+    write_vec(result, mut out)
+}
+
+@export("recording_extension")
+pub fn recording_extension(mime: [u8], mut out: [u8]) -> u32 {
+    if contains_ci(mime, "mp4") {
+        write_str(".mp4", mut out)
+    } else if contains_ci(mime, "webm") {
+        write_str(".webm", mut out)
+    } else {
+        write_str("", mut out)
+    }
+}
+
+@export("recording_filename")
+pub fn recording_filename(base: [u8], mime: [u8], mut out: [u8]) -> u32 {
+    let ext = if contains_ci(mime, "mp4") {
+        "mp4"
+    } else if contains_ci(mime, "webm") {
+        "webm"
+    } else {
+        ""
+    };
+    let result = Vec.new<u8>();
+    push_bytes_vec(mut result, base);
+    if ext.len() > 0u64 && !ends_with_ci(base, ext) {
+        result.push(46u8);
+        push_str_vec(mut result, ext);
+    };
+    write_vec(result, mut out)
+}
+
+fn clock_vec(ms: u64) -> Vec<u8> {
+    let total_sec = ms / 1000u64;
+    let minutes = total_sec / 60u64;
+    let seconds = total_sec % 60u64;
+    let out = Vec.new<u8>();
+    push_dec_vec(mut out, minutes);
+    out.push(58u8);
+    if seconds < 10u64 { out.push(48u8) };
+    push_dec_vec(mut out, seconds);
+    out
+}
+
+@export("format_clock")
+pub fn format_clock(ms: u64, mut out: [u8]) -> u32 {
+    write_vec(clock_vec(ms), mut out)
+}
+
+@export("format_island_duration")
+pub fn format_island_duration(ms: u64, mut out: [u8]) -> u32 {
+    write_vec(clock_vec(ms), mut out)
+}
+
+@export("recording_status_json")
+pub fn recording_status_json(recording: bool, paused: bool, elapsed_ms: u64, frame_count: u64,
+    mut out: [u8]) -> u32 {
+    let result = Vec.new<u8>();
+    push_str_vec(mut result, "{\"recording\":");
+    push_json_bool(mut result, recording);
+    push_str_vec(mut result, ",\"paused\":");
+    push_json_bool(mut result, paused);
+    push_str_vec(mut result, ",\"badge\":");
+    push_json_string(mut result, clock_vec(elapsed_ms));
+    push_str_vec(mut result, ",\"label\":");
+    if paused {
+        push_json_text(mut result, "Resume recording");
+    } else {
+        push_json_text(mut result, "Pause recording");
+    };
+    push_str_vec(mut result, ",\"symbol\":");
+    if paused {
+        push_json_text(mut result, "▶");
+    } else {
+        push_json_text(mut result, "❚❚");
+    };
+    push_str_vec(mut result, ",\"state\":");
+    if paused {
+        push_json_text(mut result, "paused");
+    } else {
+        push_json_text(mut result, "recording");
+    };
+    push_str_vec(mut result, ",\"title\":");
+    if paused {
+        push_json_text(mut result, "Recording Paused");
+    } else {
+        push_json_text(mut result, "Recording Screen");
+    };
+    push_str_vec(mut result, ",\"subtitle\":");
+    if paused {
+        let sub = Vec.new<u8>();
+        push_str_vec(mut sub, "Paused · ");
+        push_dec_vec(mut sub, frame_count);
+        push_str_vec(mut sub, " frames");
+        push_json_string(mut result, sub);
+    } else {
+        push_json_text(mut result, "Tap Stop to finish recording");
+    };
+    push_str_vec(mut result, ",\"framesLabel\":");
+    let frames = Vec.new<u8>();
+    push_dec_vec(mut frames, frame_count);
+    if frame_count == 1u64 {
+        push_str_vec(mut frames, " frame");
+    } else {
+        push_str_vec(mut frames, " frames");
+    };
+    push_json_string(mut result, frames);
+    result.push(125u8);
+    write_vec(result, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Inspector tab and drawer state
+
+fn canonical_tab(tab: [u8]) -> str {
+    let lower = lower_ascii_vec(tab);
+    if bytes_eq_str(lower, "console") { return "console" }
+    if bytes_eq_str(lower, "network") { return "network" }
+    if bytes_eq_str(lower, "layout") { return "layout" }
+    if bytes_eq_str(lower, "performance") { return "performance" }
+    "console"
+}
+
+@export("inspector_tab_valid")
+pub fn inspector_tab_valid(tab: [u8]) -> bool {
+    let lower = lower_ascii_vec(tab);
+    bytes_eq_str(lower, "console") || bytes_eq_str(lower, "network") ||
+        bytes_eq_str(lower, "layout") || bytes_eq_str(lower, "performance")
+}
+
+@export("normalize_inspector_tab")
+pub fn normalize_inspector_tab(tab: [u8], mut out: [u8]) -> u32 {
+    write_str(canonical_tab(tab), mut out)
+}
+
+@export("next_inspector_tab")
+pub fn next_inspector_tab(tab: [u8], mut out: [u8]) -> u32 {
+    let current = canonical_tab(tab);
+    if bytes_eq_str(current, "console") { return write_str("network", mut out) }
+    if bytes_eq_str(current, "network") { return write_str("layout", mut out) }
+    if bytes_eq_str(current, "layout") { return write_str("performance", mut out) }
+    write_str("console", mut out)
+}
+
+@export("inspector_tab_selected")
+pub fn inspector_tab_selected(current: [u8], candidate: [u8]) -> bool {
+    if !inspector_tab_valid(current) || !inspector_tab_valid(candidate) { return false }
+    let left = canonical_tab(current);
+    let right = canonical_tab(candidate);
+    bytes_eq_str(left, right)
+}
+
+@export("inspector_panel_hidden")
+pub fn inspector_panel_hidden(current: [u8], panel: [u8]) -> bool {
+    !inspector_tab_selected(current, panel)
+}
+
+@export("toggle_inspector")
+pub fn toggle_inspector(open: bool) -> bool { !open }
+
+@export("drawer_toggle")
+pub fn drawer_toggle(open: bool) -> bool { !open }
+
+@export("inspector_needs_layout_poll")
+pub fn inspector_needs_layout_poll(open: bool, tab: [u8], bounds: bool, picker: bool) -> bool {
+    bounds || picker || (open && bytes_eq_str(canonical_tab(tab), "layout"))
+}
+
+@export("inspector_needs_perf_poll")
+pub fn inspector_needs_perf_poll(open: bool, tab: [u8]) -> bool {
+    open && bytes_eq_str(canonical_tab(tab), "performance")
+}
+
+@export("inspector_state_json")
+pub fn inspector_state_json(open: bool, tab: [u8], safe_area: bool, bounds: bool, picker: bool,
+    mut out: [u8]) -> u32 {
+    let current = canonical_tab(tab);
+    let result = Vec.new<u8>();
+    push_str_vec(mut result, "{\"open\":");
+    push_json_bool(mut result, open);
+    push_str_vec(mut result, ",\"tab\":");
+    push_json_text(mut result, current);
+    push_str_vec(mut result, ",\"panels\":{\"console\":");
+    push_json_bool(mut result, bytes_eq_str(current, "console"));
+    push_str_vec(mut result, ",\"network\":");
+    push_json_bool(mut result, bytes_eq_str(current, "network"));
+    push_str_vec(mut result, ",\"layout\":");
+    push_json_bool(mut result, bytes_eq_str(current, "layout"));
+    push_str_vec(mut result, ",\"performance\":");
+    push_json_bool(mut result, bytes_eq_str(current, "performance"));
+    push_str_vec(mut result, "},\"safeArea\":");
+    push_json_bool(mut result, safe_area);
+    push_str_vec(mut result, ",\"showBounds\":");
+    push_json_bool(mut result, bounds);
+    push_str_vec(mut result, ",\"picker\":");
+    push_json_bool(mut result, picker);
+    push_str_vec(mut result, ",\"layoutPoll\":");
+    push_json_bool(mut result, inspector_needs_layout_poll(open, current, bounds, picker));
+    push_str_vec(mut result, ",\"performancePoll\":");
+    push_json_bool(mut result, inspector_needs_perf_poll(open, current));
+    push_str_vec(mut result, ",\"toggleLabel\":");
+    if open {
+        push_json_text(mut result, "Hide inspector");
+    } else {
+        push_json_text(mut result, "Show inspector");
+    };
+    result.push(125u8);
+    write_vec(result, mut out)
+}

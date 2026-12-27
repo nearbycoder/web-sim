@@ -1,0 +1,465 @@
+// Pure zero-unsafe, zero-host-import control helpers for Web Sim.
+// Extracted from runtime/control.mjs: browser path normalization, request
+// authorization, session/batch transitions, mock rule normalization, timeout
+// clamping, event ring-buffer indexing and response/error formatting.
+namespace control_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn equal(a: [u8], target: str) -> bool {
+    if a.len() != target.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn write_str(text: str, mut out: [u8]) -> u32 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() };
+    for i in 0..n { out[i] = text.byte(i) };
+    n.to_u32()
+}
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let n = if data.len() < out.len() { data.len() } else { out.len() };
+    for i in 0..n { out[i] = data[i] };
+    n.to_u32()
+}
+
+fn put_out(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_ascii(mut out: [u8], pos: u64, text: str) -> u64 {
+    let p = pos;
+    for i in 0..text.len() {
+        if p < out.len() { p = put_out(mut out, p, text.byte(i)) }
+    };
+    p
+}
+
+fn dec_digits(value: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    if value == 0u64 { return put_out(mut out, p, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64;
+    };
+    let i = count;
+    while i > 0u64 && p < out.len() {
+        i = i - 1u64;
+        p = put_out(mut out, p, digits[i])
+    };
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Chrome profile, PATH normalization and absolute path filtering
+
+fn segment_absolute(data: [u8], start: u64, end: u64, windows: bool) -> bool {
+    let n = end - start;
+    if n == 0u64 { return false }
+    if windows {
+        if n < 3u64 { return false }
+        let c = data[start];
+        let letter = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+        if !letter { return false }
+        if data[start + 1u64] != 58u8 { return false }
+        let slash = data[start + 2u64];
+        slash == 92u8 || slash == 47u8
+    } else {
+        data[start] == 47u8
+    }
+}
+
+fn segment_exists(out: [u8], used: u64, raw: [u8], start: u64, end: u64) -> bool {
+    let n = end - start;
+    let pos = 0u64;
+    while pos < used {
+        let e = pos;
+        while e < used && out[e] != 0u8 { e = e + 1u64 }
+        if e - pos == n {
+            let same = true;
+            let k = 0u64;
+            while k < n {
+                if out[pos + k] != raw[start + k] {
+                    same = false;
+                    break
+                };
+                k = k + 1u64
+            };
+            if same { return true }
+        };
+        pos = e + 1u64
+    };
+    false
+}
+
+fn append_segment(raw: [u8], start: u64, end: u64, mut out: [u8], used: u64) -> u64 {
+    if segment_exists(out, used, raw, start, end) { return used }
+    let extra = end - start + if used > 0u64 { 1u64 } else { 0u64 };
+    if used + extra > out.len() { return used }
+    let p = used;
+    if used > 0u64 {
+        out[p] = 0u8;
+        p = p + 1u64
+    };
+    let i = start;
+    while i < end {
+        out[p] = raw[i];
+        p = p + 1u64;
+        i = i + 1u64
+    };
+    p
+}
+
+fn literal_exists(out: [u8], used: u64, text: str) -> bool {
+    let n = text.len();
+    let pos = 0u64;
+    while pos < used {
+        let e = pos;
+        while e < used && out[e] != 0u8 { e = e + 1u64 }
+        if e - pos == n {
+            let same = true;
+            let k = 0u64;
+            while k < n {
+                if out[pos + k] != text.byte(k) {
+                    same = false;
+                    break
+                };
+                k = k + 1u64
+            };
+            if same { return true }
+        };
+        pos = e + 1u64
+    };
+    false
+}
+
+fn append_literal(text: str, mut out: [u8], used: u64) -> u64 {
+    if literal_exists(out, used, text) { return used }
+    let extra = text.len() + if used > 0u64 { 1u64 } else { 0u64 };
+    if used + extra > out.len() { return used }
+    let p = used;
+    if used > 0u64 {
+        out[p] = 0u8;
+        p = p + 1u64
+    };
+    for i in 0..text.len() {
+        out[p] = text.byte(i);
+        p = p + 1u64
+    };
+    p
+}
+
+@export("path_is_absolute")
+pub fn path_is_absolute(value: [u8], windows: bool) -> bool {
+    segment_absolute(value, 0u64, value.len(), windows)
+}
+
+@export("chrome_absolute_paths")
+pub fn chrome_absolute_paths(joined: [u8], windows: bool, mut out: [u8]) -> u32 {
+    let used = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= joined.len() {
+       let at_end = i == joined.len();
+        if at_end || joined[i] == 0u8 {
+            if i > start && segment_absolute(joined, start, i, windows) {
+                used = append_segment(joined, start, i, mut out, used)
+            };
+            start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    used.to_u32()
+}
+
+@export("chrome_path_folders")
+pub fn chrome_path_folders(raw: [u8], windows: bool, linux: bool, has_path_env: bool, mut out: [u8]) -> u32 {
+    let delimiter: u8 = if windows { 59u8 } else { 58u8 };
+    let used = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= raw.len() {
+        let at_end = i == raw.len();
+        if at_end || raw[i] == delimiter {
+            let s = start;
+            let e = i;
+            if windows && e - s >= 2u64 && raw[s] == 34u8 && raw[e - 1u64] == 34u8 {
+                let line = false;
+                let k = s + 1u64;
+                while k + 1u64 < e {
+                    if raw[k] == 10u8 || raw[k] == 13u8 {
+                        line = true;
+                        break
+                    };
+                    k = k + 1u64
+                };
+                if !line {
+                    s = s + 1u64;
+                    e = e - 1u64
+                }
+            };
+            if e > s && segment_absolute(raw, s, e, windows) {
+                used = append_segment(raw, s, e, mut out, used)
+            };
+            start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    if linux && !has_path_env {
+        used = append_literal("/usr/local/bin", mut out, used);
+        used = append_literal("/usr/bin", mut out, used);
+        used = append_literal("/snap/bin", mut out, used)
+    };
+    used.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Command routing, session transitions, batch summaries and timeout clamping
+
+@export("accepts_command")
+pub fn accepts_command(method: [u8], url: [u8]) -> bool {
+    equal(method, "POST") && equal(url, "/command")
+}
+
+@export("is_batch_command")
+pub fn is_batch_command(command: [u8]) -> bool {
+    equal(command, "batch")
+}
+
+@export("uses_session")
+pub fn uses_session(command: [u8]) -> bool {
+    !(equal(command, "sessions") || equal(command, "devices") ||
+      equal(command, "apps") || equal(command, "open"))
+}
+
+@export("inherit_session")
+pub fn inherit_session(explicit: bool, fallback: bool, command_uses_session: bool) -> bool {
+    !explicit && fallback && command_uses_session
+}
+
+@export("next_session")
+pub fn next_session(command: [u8], current: [u8], requested: [u8], opened: [u8], mut out: [u8]) -> u32 {
+    if equal(command, "open") { return write_bytes(opened, mut out) }
+    if equal(command, "close") && bytes_eq(requested, current) { return write_str("", mut out) }
+    write_bytes(current, mut out)
+}
+
+@export("batch_stop_on_error")
+pub fn batch_stop_on_error(present: bool, value: bool) -> bool {
+    if present && !value { false } else { true }
+}
+
+@export("batch_ok")
+pub fn batch_ok(failed: u64) -> bool {
+    failed == 0u64
+}
+
+@export("batch_stopped")
+pub fn batch_stopped(failed: u64, stop_on_error: bool) -> bool {
+    failed > 0u64 && stop_on_error
+}
+
+@export("clamp_u64")
+pub fn clamp_u64(value: u64, low: u64, high: u64) -> u64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+@export("command_timeout")
+pub fn command_timeout(timeout: u64, duration: u64, delay: u64, hold: u64) -> u64 {
+    let run = if timeout == 0u64 { duration } else { timeout };
+    let total = sat_add(sat_add(run, delay), sat_add(hold, 5000u64));
+    if total < 18000u64 { 18000u64 } else { total }
+}
+
+// ---------------------------------------------------------------------------
+// Network mock command normalization
+
+@export("mock_action_kind")
+pub fn mock_action_kind(action: [u8]) -> u64 {
+    if equal(action, "add") || equal(action, "register") { return 1u64 }
+    if equal(action, "clear") { return 2u64 }
+    3u64
+}
+
+@export("mock_match_mode")
+pub fn mock_match_mode(match_mode: [u8], regex_flag: bool, mut out: [u8]) -> u32 {
+    if equal(match_mode, "regex") || regex_flag {
+        write_str("regex", mut out)
+    } else {
+        write_str("substring", mut out)
+    }
+}
+
+@export("mock_id")
+pub fn mock_id(sequence: u64, mut out: [u8]) -> u32 {
+    let p = write_str("mock-", mut out).to_u64();
+    dec_digits(sequence, mut out, p).to_u32()
+}
+
+@export("mock_status")
+pub fn mock_status(present: bool, status: u64) -> u64 {
+    if present { status } else { 200u64 }
+}
+
+@export("mock_delay_ms")
+pub fn mock_delay_ms(present: bool, delay: u64) -> u64 {
+    if present { delay } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Event ring-buffer indexing and filtering
+
+@export("event_visible")
+pub fn event_visible(sequence: u64, after: u64, wanted: [u8], app: [u8]) -> bool {
+    sequence > after && (wanted.len() == 0u64 || bytes_eq(wanted, app))
+}
+
+@export("event_window_start")
+pub fn event_window_start(total: u64, limit: u64) -> u64 {
+    if limit >= total { 0u64 } else { total - limit }
+}
+
+@export("ring_slot")
+pub fn ring_slot(sequence: u64, capacity: u64) -> u64 {
+    if capacity == 0u64 { 0u64 } else { sequence % capacity }
+}
+
+@export("ring_advance")
+pub fn ring_advance(index: u64, capacity: u64) -> u64 {
+    if capacity == 0u64 { 0u64 }
+    else if index >= capacity - 1u64 { 0u64 }
+    else { index + 1u64 }
+}
+
+@export("ring_count")
+pub fn ring_count(total: u64, capacity: u64) -> u64 {
+    if total < capacity { total } else { capacity }
+}
+
+@export("ring_oldest")
+pub fn ring_oldest(total: u64, capacity: u64) -> u64 {
+    if total <= capacity { 0u64 } else { total - capacity }
+}
+
+// ---------------------------------------------------------------------------
+// Authorization and response/error formatting
+
+fn constant_time_eq(provided: [u8], expected: [u8]) -> bool {
+    if provided.len() != expected.len() { return false }
+    let diff = 0u8;
+    for i in 0..provided.len() {
+        diff = diff | (provided[i] ^ expected[i])
+    };
+    diff == 0u8
+}
+
+@export("authorization_match")
+pub fn authorization_match(provided: [u8], expected: [u8]) -> bool {
+    constant_time_eq(provided, expected)
+}
+
+@export("authorize")
+pub fn authorize(expected_present: bool, header_count: u64, provided: [u8], expected: [u8]) -> bool {
+    if !expected_present { return true }
+    header_count == 1u64 && constant_time_eq(provided, expected)
+}
+
+@export("error_text")
+pub fn error_text(key: [u8], mut out: [u8]) -> u32 {
+    if equal(key, "auth") {
+        return write_str("Web Sim control authorization failed.", mut out)
+    }
+    if equal(key, "invalid_regex") {
+        return write_str("network_mock url is not a valid regular expression.", mut out)
+    }
+    if equal(key, "nested_batch") {
+        return write_str("Nested batch is not supported.", mut out)
+    }
+    if equal(key, "assertion_failed") {
+        return write_str("Assertion failed.", mut out)
+    }
+    write_str("", mut out)
+}
+
+@export("auth_error_json")
+pub fn auth_error_json(mut out: [u8]) -> u32 {
+    write_str("{\"error\":\"Web Sim control authorization failed.\"}", mut out)
+}
+
+fn hex_digit(value: u64) -> u8 {
+    if value < 10u64 { (48u64 + value).to_u8() } else { (87u64 + value).to_u8() }
+}
+
+fn write_json_string(data: [u8], mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < data.len() && p < out.len() {
+        let b = data[i];
+        if b == 34u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 34u8)
+        } else if b == 92u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 92u8)
+        } else if b == 8u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 98u8)
+        } else if b == 12u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 102u8)
+        } else if b == 10u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 110u8)
+        } else if b == 13u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 114u8)
+        } else if b == 9u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 116u8)
+        } else if b < 32u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 117u8);
+            p = put_out(mut out, p, 48u8);
+            p = put_out(mut out, p, 48u8);
+            p = put_out(mut out, p, hex_digit((b.to_u64() >> 4u64) & 15u64));
+            p = put_out(mut out, p, hex_digit(b.to_u64() & 15u64))
+        } else {
+            p = put_out(mut out, p, b)
+        };
+        i = i + 1u64
+    };
+    p
+}
+
+@export("error_json")
+pub fn error_json(message: [u8], mut out: [u8]) -> u32 {
+    let p = write_str("{\"error\":\"", mut out).to_u64();
+    let q = write_json_string(message, mut out, p);
+    let r = put_out(mut out, q, 34u8);
+    let s = put_out(mut out, r, 125u8);
+    s.to_u32()
+}

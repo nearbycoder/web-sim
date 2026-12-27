@@ -1,0 +1,1457 @@
+// Pure zero-unsafe, zero-host-import presentation helpers for Web Sim.
+// Extracted from the pure portions of web/presentation.ts, web/packages.ts and
+// the browser shell layout/backdrop/zoom/frame math: window placement and
+// frame geometry, backdrop sampling, zoom labels/steps, package metadata
+// normalization, validation, filtering and deterministic sorting.
+namespace web_presentation_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const UNIT: u64 = 1000000u64;
+const MAX_VIEW: u64 = 67108864u64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const MIN_ZOOM: i64 = 150000i64;
+const MAX_ZOOM: i64 = 3000000i64;
+const MAX_TOKENS: u64 = 128u64;
+
+@derive(Copy)
+struct Span { start: u64, end: u64 }
+
+// ---- Scalar, output and text helpers --------------------------------------
+
+@inline(never)
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+@inline(never)
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+@inline(never)
+priv fn bounded(n: u64) -> u64 {
+    if n > MAX_VIEW { MAX_VIEW } else { n }
+}
+
+@inline(never)
+priv fn js_round_nonneg(value: f64) -> f64 {
+    if !finite_f64(value) || value <= 0.0f64 { return 0.0f64 }
+    (value + 0.5f64).floor()
+}
+
+@inline(never)
+priv fn finite_f64(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+@inline(never)
+priv fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline(never)
+priv fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline(never)
+priv fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+@inline(never)
+priv fn put_bytes(mut out: [u8], pos: u64, data: [u8]) -> u64 {
+    let p = pos;
+    for i in 0..data.len() {
+        p = put_byte(mut out, p, data[i])
+    };
+    p
+}
+
+@inline(never)
+priv fn put_dec(mut out: [u8], pos: u64, value: u64) -> u64 {
+    if value == 0u64 { return put_byte(mut out, pos, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64
+    };
+    let p = pos;
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        p = put_byte(mut out, p, digits[i])
+    };
+    p
+}
+
+@inline(never)
+priv fn put_f64(mut out: [u8], pos: u64, value: f64) -> u64 {
+    if !finite_f64(value) { return put_byte(mut out, pos, 48u8) }
+    if value == 0.0f64 { return put_byte(mut out, pos, 48u8) }
+    let p = if value < 0.0f64 { put_byte(mut out, pos, 45u8) } else { pos }
+    let mag = if value < 0.0f64 { 0.0f64 - value } else { value }
+    let fl = std.f64.floor(mag)
+    if fl == mag && mag < 9000000000000000000.0f64 {
+        return put_dec(mut out, p, mag.to_u64())
+    }
+    let places = 0u64
+    let scale = 1u64
+    let scaled = 0u64
+    let found = false
+    while places <= 19u64 {
+        let sf = mag * scale.to_f64()
+        if sf > 9000000000000000000.0f64 { break }
+        let base = std.f64.floor(sf).to_u64()
+        let c0 = base.to_f64() / scale.to_f64()
+        if c0 == mag { scaled = base; found = true; break }
+        let up = base + 1u64
+        let c1 = up.to_f64() / scale.to_f64()
+        if c1 == mag { scaled = up; found = true; break }
+        if base > 0u64 {
+            let dn = base - 1u64
+            let c2 = dn.to_f64() / scale.to_f64()
+            if c2 == mag { scaled = dn; found = true; break }
+        }
+        if places > 0u64 {
+            let diff = if c0 > mag { c0 - mag } else { mag - c0 }
+            if diff <= mag * 1.5e-16f64 { scaled = base; found = true; break }
+        }
+        let up2 = base + 2u64
+        let c3 = up2.to_f64() / scale.to_f64()
+        if c3 == mag { scaled = up2; found = true; break }
+        if base > 1u64 {
+            let dn2 = base - 2u64
+            let c4 = dn2.to_f64() / scale.to_f64()
+            if c4 == mag { scaled = dn2; found = true; break }
+        }
+        if places >= 19u64 { break }
+        scale = scale * 10u64
+        places = places + 1u64
+    }
+    if !found {
+        let tmp = fl.to_u64()
+        let digits = 1u64
+        while tmp >= 10u64 { tmp = tmp / 10u64; digits = digits + 1u64 }
+        places = if digits < 17u64 { 17u64 - digits } else { 0u64 }
+        scale = 1u64
+        for _ in 0..places { scale = scale * 10u64 }
+        let sf = mag * scale.to_f64()
+        scaled = (sf + 0.5f64).floor().to_u64()
+    }
+    if places == 0u64 { return put_dec(mut out, p, scaled) }
+    let ip = scaled / scale
+    let frac = scaled % scale
+    if frac == 0u64 { return put_dec(mut out, p, ip) }
+    let p = put_dec(mut out, p, ip)
+    let p = put_byte(mut out, p, 46u8)
+    let ff = frac
+    let dd = scale / 10u64
+    while ff % 10u64 == 0u64 && dd > 1u64 {
+        ff = ff / 10u64
+        dd = dd / 10u64
+    }
+    let at = p
+    let f2 = ff
+    let d2 = dd
+    while d2 > 0u64 {
+        let d = f2 / d2
+        at = put_byte(mut out, at, (48u64 + d).to_u8())
+        f2 = f2 % d2
+        d2 = d2 / 10u64
+    }
+    at
+}
+
+@inline(never)
+priv fn put_token(mut out: [u8], pos: u64, value: u64) -> u64 {
+    let p = put_byte(mut out, pos, 0u8);
+    put_dec(mut out, p, value)
+}
+
+@inline(never)
+priv fn write_raw(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@inline(never)
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+@inline(never)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline(never)
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+@inline(never)
+priv fn is_lower_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 97u8 && b <= 102u8)
+}
+
+@inline(never)
+priv fn is_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline(never)
+priv fn is_alnum(b: u8) -> bool { is_letter(b) || is_digit(b) }
+
+@inline(never)
+priv fn trim_span(data: [u8]) -> Span {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && is_space_byte(data[start]) { start = start + 1u64 };
+    while end > start && is_space_byte(data[end - 1u64]) { end = end - 1u64 };
+    Span { start: start, end: end }
+}
+
+@inline(never)
+priv fn span_eq_str(data: [u8], span: Span, target: [u8]) -> bool {
+    let n = span.end - span.start;
+    if n != target.len() { return false }
+    for i in 0..n {
+        if data[span.start + i] != target[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn span_eq_ci_str(data: [u8], span: Span, target: [u8]) -> bool {
+    let n = span.end - span.start;
+    if n != target.len() { return false }
+    for i in 0..n {
+        if ascii_lower(data[span.start + i]) != ascii_lower(target[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn span_eq_ci(a: [u8], sa: Span, b: [u8], sb: Span) -> bool {
+    let na = sa.end - sa.start;
+    let nb = sb.end - sb.start;
+    if na != nb { return false }
+    for i in 0..na {
+        if ascii_lower(a[sa.start + i]) != ascii_lower(b[sb.start + i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn span_begins_ci_str(data: [u8], span: Span, target: [u8]) -> bool {
+    let n = span.end - span.start;
+    if n < target.len() { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[span.start + i]) != ascii_lower(target[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn trim_eq_str(data: [u8], target: [u8]) -> bool {
+    span_eq_str(data, trim_span(data), target)
+}
+
+@inline(never)
+priv fn trim_eq_ci_str(data: [u8], target: [u8]) -> bool {
+    span_eq_ci_str(data, trim_span(data), target)
+}
+
+@inline(never)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn put_trimmed(mut out: [u8], pos: u64, data: [u8], lower: bool) -> u64 {
+    let span = trim_span(data);
+    let p = pos;
+    let i = span.start;
+    while i < span.end {
+        let b = if lower { ascii_lower(data[i]) } else { data[i] };
+        p = put_byte(mut out, p, b);
+        i = i + 1u64
+    };
+    p
+}
+
+// ---- Window layout and frame geometry -------------------------------------
+
+@inline(never)
+priv fn frame_border_value(bezel: bool, tablet: bool, apple: bool) -> u64 {
+    if !bezel { return 0u64 }
+    if tablet { return 25u64 }
+    if apple { return 13u64 }
+    12u64
+}
+
+@inline(never)
+priv fn frame_padding_value(border: u64, tablet: bool, button: bool, long_axis: bool) -> u64 {
+    if border != 0u64 && button && long_axis {
+        if tablet { return 86u64 }
+        return 73u64
+    }
+    border
+}
+
+@inline(never)
+priv fn fit_scale_value(ppm: u64) -> u64 {
+    if ppm < 100000u64 { return 100000u64 }
+    if ppm > 1800000u64 { return 1800000u64 }
+    ppm
+}
+
+@inline(never)
+priv fn ratio_value(view: u64, body: u64) -> u64 {
+    if body == 0u64 { 0u64 } else { bounded(view) * 1000000u64 / body }
+}
+
+@inline(never)
+priv fn fit_view_value(view_w: u64, view_h: u64, case_w: u64, case_h: u64) -> u64 {
+    let x = ratio_value(view_w, case_w);
+    let y = ratio_value(view_h, case_h);
+    if x < y { x } else { y }
+}
+
+@inline(never)
+priv fn centered_value(view: u64, size: u64, scale: u64, gap: u64) -> u64 {
+    let origin = sat_sub(bounded(view) * UNIT, bounded(size) * bounded(scale)) / 2u64;
+    let floor = bounded(gap) * UNIT;
+    if origin < floor { floor } else { origin }
+}
+
+@inline(never)
+priv fn case_width_value(width: u64, pad_x: u64) -> u64 {
+    sat_add(width, 2u64 * bounded(pad_x))
+}
+
+@inline(never)
+priv fn case_height_value(height: u64, pad_y: u64) -> u64 {
+    sat_add(height, 2u64 * bounded(pad_y))
+}
+
+@inline(never)
+priv fn case_radius_value(corner: u64, bezel: bool) -> u64 {
+    if bezel { corner } else { 0u64 }
+}
+
+@inline(never)
+priv fn effective_scale_value(fitted: u64, zoom: u64) -> u64 {
+    if zoom != 0u64 { zoom } else { fitted }
+}
+
+@inline(never)
+priv fn step_zoom_value(current: i64, steps: i64) -> i64 {
+    let value = if current < 0i64 { 0i64 } else if current > 3000000i64 { 3000000i64 } else { current };
+    let next = (value + 50000i64) / 100000i64 + (if steps < 0i64 { -1i64 } else { 1i64 });
+    if steps == 0i64 { return 0i64 }
+    if next < 2i64 { return 150000i64 }
+    if next > 30i64 { return 3000000i64 }
+    next * 100000i64
+}
+
+@inline(never)
+priv fn zoom_percent_value(scale: u64) -> u64 {
+    sat_add(scale, 5000u64) / 10000u64
+}
+
+@inline(never)
+priv fn write_window_geometry(vw: u64, vh: u64, width: u64, height: u64, corner: u64,
+                         bezel: bool, compact: bool, tablet: bool, apple: bool, button: bool,
+                         zoom: u64, mut out: [u8]) -> u32 {
+    let gap = if compact { 12u64 } else { 24u64 };
+    let border = frame_border_value(bezel, tablet, apple);
+    let pad_x = frame_padding_value(border, tablet, button, width > height);
+    let pad_y = frame_padding_value(border, tablet, button, width <= height);
+    let case_w = case_width_value(width, pad_x);
+    let case_h = case_height_value(height, pad_y);
+    let radius = case_radius_value(corner, bezel);
+    let fitted = fit_scale_value(fit_view_value(sat_sub(vw, 2u64 * gap), sat_sub(vh, 2u64 * gap), case_w, case_h));
+    let scale = effective_scale_value(fitted, zoom);
+    let origin_x = centered_value(vw, case_w, scale, gap);
+    let origin_y = centered_value(vh, case_h, scale, gap);
+    let p = 0u64;
+    p = put_dec(mut out, p, border);
+    p = put_token(mut out, p, pad_x);
+    p = put_token(mut out, p, pad_y);
+    p = put_token(mut out, p, case_w);
+    p = put_token(mut out, p, case_h);
+    p = put_token(mut out, p, radius);
+    p = put_token(mut out, p, fitted);
+    p = put_token(mut out, p, origin_x);
+    p = put_token(mut out, p, origin_y);
+    p = put_token(mut out, p, scale);
+    p.to_u32()
+}
+
+@inline(never)
+priv fn surface_class_text(runtime: [u8]) -> [u8] {
+    if trim_eq_ci_str(runtime, b"ios") { b"native-ios" } else { b"" }
+}
+
+@inline(never)
+priv fn append_class_str(mut out: [u8], pos: u64, token: [u8]) -> u64 {
+    if token.len() == 0u64 { return pos }
+    let p = if pos > 0u64 { put_byte(mut out, pos, 32u8) } else { pos };
+    put_bytes(mut out, p, token)
+}
+
+@inline(never)
+priv fn append_class_span(mut out: [u8], pos: u64, data: [u8], span: Span) -> u64 {
+    if span.start == span.end { return pos }
+    let p = if pos > 0u64 { put_byte(mut out, pos, 32u8) } else { pos };
+    let i = span.start;
+    while i < span.end {
+        p = put_byte(mut out, p, data[i]);
+        i = i + 1u64
+    };
+    p
+}
+
+@inline(never)
+priv fn write_frame_class(shell: [u8], landscape: bool, pad: bool, rotated: bool, unfolded: bool,
+                     runtime: [u8], active: bool, guides: bool, frame_shown: bool,
+                     mut out: [u8]) -> u32 {
+    let p = 0u64;
+    p = append_class_span(mut out, p, shell, trim_span(shell));
+    if landscape { p = append_class_str(mut out, p, b"landscape") };
+    if pad { p = append_class_str(mut out, p, b"pad") };
+    if rotated { p = append_class_str(mut out, p, b"rotated") };
+    if unfolded { p = append_class_str(mut out, p, b"unfolded") };
+    let surface = surface_class_text(runtime);
+    if surface.len() != 0u64 { p = append_class_str(mut out, p, surface) };
+    if !active { p = append_class_str(mut out, p, b"system-active") };
+    if guides { p = append_class_str(mut out, p, b"guides") };
+    if !frame_shown { p = append_class_str(mut out, p, b"frameless") };
+    p.to_u32()
+}
+
+@inline(never)
+priv fn write_safe_inset(top: u64, right: u64, bottom: u64, left: u64, mut out: [u8]) -> u32 {
+    let p = 0u64;
+    p = put_dec(mut out, p, top);
+    p = put_bytes(mut out, p, b"px ");
+    p = put_dec(mut out, p, right);
+    p = put_bytes(mut out, p, b"px ");
+    p = put_dec(mut out, p, bottom);
+    p = put_bytes(mut out, p, b"px ");
+    p = put_dec(mut out, p, left);
+    p = put_bytes(mut out, p, b"px");
+    p.to_u32()
+}
+
+@export("frame_border")
+pub fn frame_border(bezel: bool, tablet: bool, apple: bool) -> u64 {
+    frame_border_value(bezel, tablet, apple)
+}
+
+@export("frame_padding")
+pub fn frame_padding(border: u64, tablet: bool, button: bool, long_axis: bool) -> u64 {
+    frame_padding_value(border, tablet, button, long_axis)
+}
+
+@export("fit_scale")
+pub fn fit_scale(ppm: u64) -> u64 {
+    fit_scale_value(ppm)
+}
+
+@export("fit_view")
+pub fn fit_view(view_w: u64, view_h: u64, case_w: u64, case_h: u64) -> u64 {
+    fit_view_value(view_w, view_h, case_w, case_h)
+}
+
+@export("centered")
+pub fn centered(view: u64, size: u64, scale: u64, gap: u64) -> u64 {
+    centered_value(view, size, scale, gap)
+}
+
+@export("case_width")
+pub fn case_width(width: u64, pad_x: u64) -> u64 {
+    case_width_value(width, pad_x)
+}
+
+@export("case_height")
+pub fn case_height(height: u64, pad_y: u64) -> u64 {
+    case_height_value(height, pad_y)
+}
+
+@export("case_radius")
+pub fn case_radius(corner: u64, bezel: bool) -> u64 {
+    case_radius_value(corner, bezel)
+}
+
+@export("window_scale")
+pub fn window_scale(fitted: u64, zoom: u64) -> u64 {
+    effective_scale_value(fitted, zoom)
+}
+
+@export("manual_zoom")
+pub fn manual_zoom(zoom: u64) -> bool {
+    zoom != 0u64
+}
+
+@export("step_zoom")
+pub fn step_zoom(current: i64, steps: i64) -> i64 {
+    step_zoom_value(current, steps)
+}
+
+@export("zoom_percent")
+pub fn zoom_percent(scale: u64) -> u64 {
+    zoom_percent_value(scale)
+}
+
+@export("zoom_label")
+pub fn zoom_label(scale: u64, manual: bool, mut out: [u8]) -> u32 {
+    if !manual { return write_raw(b"Fit", mut out) }
+    let p = put_dec(mut out, 0u64, zoom_percent_value(scale));
+    put_byte(mut out, p, 37u8).to_u32()
+}
+
+@export("zoom_title")
+pub fn zoom_title(fitted: u64, mut out: [u8]) -> u32 {
+    let p = put_bytes(mut out, 0u64, b"Fit to window \xc2\xb7 ");
+    p = put_dec(mut out, p, zoom_percent_value(fitted));
+    p = put_bytes(mut out, p, b"% (0)");
+    p.to_u32()
+}
+
+@export("can_zoom_in")
+pub fn can_zoom_in(scale: u64) -> bool {
+    scale < 3000000u64
+}
+
+@export("can_zoom_out")
+pub fn can_zoom_out(scale: u64) -> bool {
+    scale > 150000u64
+}
+
+@export("window_geometry")
+pub fn window_geometry(vw: u64, vh: u64, width: u64, height: u64, corner: u64,
+                       bezel: bool, compact: bool, tablet: bool, apple: bool, button: bool,
+                       zoom: u64, mut out: [u8]) -> u32 {
+    write_window_geometry(vw, vh, width, height, corner, bezel, compact, tablet, apple, button, zoom, mut out)
+}
+
+@export("place_window")
+pub fn place_window(vw: u64, vh: u64, width: u64, height: u64, corner: u64,
+                    bezel: bool, compact: bool, tablet: bool, apple: bool, button: bool,
+                    zoom: u64, mut out: [u8]) -> u32 {
+    write_window_geometry(vw, vh, width, height, corner, bezel, compact, tablet, apple, button, zoom, mut out)
+}
+
+@export("center_offset")
+pub fn center_offset(scroll_extent: u64, client_extent: u64) -> u64 {
+    sat_sub(scroll_extent, client_extent) / 2u64
+}
+
+@export("safe_extent")
+pub fn safe_extent(span: u64, start: u64, end: u64) -> u64 {
+    sat_sub(sat_sub(span, start), end)
+}
+
+@export("safe_area_inset")
+pub fn safe_area_inset(top: u64, right: u64, bottom: u64, left: u64, mut out: [u8]) -> u32 {
+    write_safe_inset(top, right, bottom, left, mut out)
+}
+
+@export("surface_class")
+pub fn surface_class(runtime: [u8], mut out: [u8]) -> u32 {
+    write_raw(surface_class_text(runtime), mut out)
+}
+
+@export("frame_class_name")
+pub fn frame_class_name(shell: [u8], landscape: bool, pad: bool, rotated: bool, unfolded: bool,
+                        runtime: [u8], active: bool, guides: bool, frame_shown: bool,
+                        mut out: [u8]) -> u32 {
+    write_frame_class(shell, landscape, pad, rotated, unfolded, runtime, active, guides, frame_shown, mut out)
+}
+
+// ---- Backdrop sampling -----------------------------------------------------
+
+@inline(never)
+priv fn backdrop_start_value(scale: f64, translation: f64, origin: f64, bleed: f64) -> f64 {
+    let pad = bleed * scale;
+    let low = scale * origin + translation - pad;
+    max_f64(0.0f64, low.floor())
+}
+
+@inline(never)
+priv fn backdrop_stop_value(scale: f64, translation: f64, origin: f64, extent: f64,
+                       bound: f64, bleed: f64) -> f64 {
+    let pad = bleed * scale;
+    let high = scale * (origin + extent) + translation + pad;
+    min_f64(bound, high.ceil())
+}
+
+@inline(never)
+priv fn backdrop_extent_value(scale: f64, translation: f64, origin: f64, extent: f64,
+                         bound: f64, bleed: f64) -> f64 {
+    let start = backdrop_start_value(scale, translation, origin, bleed);
+    let stop = backdrop_stop_value(scale, translation, origin, extent, bound, bleed);
+    stop - start
+}
+
+@inline(never)
+priv fn backdrop_sample_value(scale: f64, translation: f64, origin: f64, extent: f64,
+                         bound: f64, bleed: f64) -> f64 {
+    let size = backdrop_extent_value(scale, translation, origin, extent, bound, bleed);
+    (size / 2.0f64).ceil()
+}
+
+@inline(never)
+priv fn backdrop_origin_value(scale: f64, translation: f64, origin: f64, extent: f64,
+                         bound: f64, bleed: f64) -> f64 {
+    let start = backdrop_start_value(scale, translation, origin, bleed);
+    if scale == 0.0f64 { return 0.0f64 }
+    (start - translation) / scale
+}
+
+@inline(never)
+priv fn backdrop_length_value(scale: f64, translation: f64, origin: f64, extent: f64,
+                         bound: f64, bleed: f64) -> f64 {
+    let size = backdrop_extent_value(scale, translation, origin, extent, bound, bleed);
+    if scale == 0.0f64 { return 0.0f64 }
+    size / scale
+}
+
+@inline(never)
+priv fn backdrop_valid_value(scale: f64, translation: f64, origin: f64, extent: f64,
+                        bound: f64, bleed: f64) -> bool {
+    let size = backdrop_extent_value(scale, translation, origin, extent, bound, bleed);
+    size > 0.0f64 && finite_f64(size) &&
+        finite_f64(backdrop_start_value(scale, translation, origin, bleed)) &&
+        finite_f64(backdrop_stop_value(scale, translation, origin, extent, bound, bleed))
+}
+
+@export("wallpaper_scale_x")
+pub fn wallpaper_scale_x(width: f64) -> f64 {
+    if !finite_f64(width) || width <= 0.0f64 { 0.0f64 } else { width / 420.0f64 }
+}
+
+@export("wallpaper_scale_y")
+pub fn wallpaper_scale_y(height: f64) -> f64 {
+    if !finite_f64(height) || height <= 0.0f64 { 0.0f64 } else { height / 900.0f64 }
+}
+
+@export("backdrop_start")
+pub fn backdrop_start(scale: f64, translation: f64, origin: f64, bleed: f64) -> f64 {
+    backdrop_start_value(scale, translation, origin, bleed)
+}
+
+@export("backdrop_extent")
+pub fn backdrop_extent(scale: f64, translation: f64, origin: f64, extent: f64,
+                       bound: f64, bleed: f64) -> f64 {
+    backdrop_extent_value(scale, translation, origin, extent, bound, bleed)
+}
+
+@export("backdrop_sample")
+pub fn backdrop_sample(scale: f64, translation: f64, origin: f64, extent: f64,
+                       bound: f64, bleed: f64) -> f64 {
+    backdrop_sample_value(scale, translation, origin, extent, bound, bleed)
+}
+
+@export("backdrop_origin")
+pub fn backdrop_origin(scale: f64, translation: f64, origin: f64, extent: f64,
+                       bound: f64, bleed: f64) -> f64 {
+    backdrop_origin_value(scale, translation, origin, extent, bound, bleed)
+}
+
+@export("backdrop_length")
+pub fn backdrop_length(scale: f64, translation: f64, origin: f64, extent: f64,
+                       bound: f64, bleed: f64) -> f64 {
+    backdrop_length_value(scale, translation, origin, extent, bound, bleed)
+}
+
+@export("backdrop_valid")
+pub fn backdrop_valid(scale: f64, translation: f64, origin: f64, extent: f64,
+                      bound: f64, bleed: f64) -> bool {
+    backdrop_valid_value(scale, translation, origin, extent, bound, bleed)
+}
+
+@inline(never)
+priv fn write_backdrop_axis(scale: f64, translation: f64, origin: f64, extent: f64,
+                       bound: f64, bleed: f64, mut out: [u8], pos: u64) -> u64 {
+    let p = put_f64(mut out, pos, backdrop_start_value(scale, translation, origin, bleed));
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, backdrop_extent_value(scale, translation, origin, extent, bound, bleed));
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, backdrop_sample_value(scale, translation, origin, extent, bound, bleed));
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, backdrop_origin_value(scale, translation, origin, extent, bound, bleed));
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, backdrop_length_value(scale, translation, origin, extent, bound, bleed));
+    p = put_byte(mut out, p, 0u8);
+    if backdrop_valid_value(scale, translation, origin, extent, bound, bleed) {
+        put_byte(mut out, p, 49u8)
+    } else {
+        put_byte(mut out, p, 48u8)
+    }
+}
+
+@export("backdrop_axis")
+pub fn backdrop_axis(scale: f64, translation: f64, origin: f64, extent: f64,
+                     bound: f64, bleed: f64, mut out: [u8]) -> u32 {
+    write_backdrop_axis(scale, translation, origin, extent, bound, bleed, mut out, 0u64).to_u32()
+}
+
+@export("backdrop_region")
+pub fn backdrop_region(scale_x: f64, translation_x: f64, origin_x: f64, extent_x: f64,
+                       bound_x: f64, scale_y: f64, translation_y: f64, origin_y: f64,
+                       extent_y: f64, bound_y: f64, bleed: f64, mut out: [u8]) -> u32 {
+    let valid_x = backdrop_valid_value(scale_x, translation_x, origin_x, extent_x, bound_x, bleed);
+    let valid_y = backdrop_valid_value(scale_y, translation_y, origin_y, extent_y, bound_y, bleed);
+    if !valid_x || !valid_y {
+        return write_raw(b"0", mut out)
+    };
+    let p = put_byte(mut out, 0u64, 49u8);
+    p = put_byte(mut out, p, 0u8);
+    p = write_backdrop_axis(scale_x, translation_x, origin_x, extent_x, bound_x, bleed, mut out, p);
+    p = put_byte(mut out, p, 0u8);
+    p = write_backdrop_axis(scale_y, translation_y, origin_y, extent_y, bound_y, bleed, mut out, p);
+    p.to_u32()
+}
+
+// ---- Framed screenshot geometry -------------------------------------------
+
+@inline(never)
+priv fn framed_scale_value(screen_w: u64, logical_w: u64) -> f64 {
+    let sw = if screen_w == 0u64 { 1u64 } else { screen_w };
+    let lw = if logical_w == 0u64 { sw } else { logical_w };
+    let raw = sw.to_f64() / lw.to_f64();
+    if raw < 0.5f64 { 0.5f64 } else if raw > 4.0f64 { 4.0f64 } else { raw }
+}
+
+@inline(never)
+priv fn framed_bezel_value(scale: f64, tablet: bool) -> u64 {
+    let base = if tablet { 18.0f64 } else { 13.0f64 };
+    let value = js_round_nonneg(base * scale);
+    if value < 8.0f64 { 8u64 } else { value.to_u64() }
+}
+
+@inline(never)
+priv fn framed_padding_x_value(scale: f64) -> u64 {
+    let value = js_round_nonneg(34.0f64 * scale);
+    if value < 20.0f64 { 20u64 } else { value.to_u64() }
+}
+
+@inline(never)
+priv fn framed_padding_y_value(scale: f64) -> u64 {
+    let value = js_round_nonneg(38.0f64 * scale);
+    if value < 24.0f64 { 24u64 } else { value.to_u64() }
+}
+
+@inline(never)
+priv fn framed_home_top_value(scale: f64, home: bool, landscape: bool) -> u64 {
+    if home && !landscape { js_round_nonneg(30.0f64 * scale).to_u64() } else { 0u64 }
+}
+
+@inline(never)
+priv fn framed_home_bottom_value(scale: f64, home: bool, landscape: bool) -> u64 {
+    if home && !landscape { js_round_nonneg(46.0f64 * scale).to_u64() } else { 0u64 }
+}
+
+@inline(never)
+priv fn framed_home_left_value(scale: f64, home: bool, landscape: bool) -> u64 {
+    if home && landscape { js_round_nonneg(30.0f64 * scale).to_u64() } else { 0u64 }
+}
+
+@inline(never)
+priv fn framed_home_right_value(scale: f64, home: bool, landscape: bool) -> u64 {
+    if home && landscape { js_round_nonneg(46.0f64 * scale).to_u64() } else { 0u64 }
+}
+
+@inline(never)
+priv fn write_framed_geometry(screen_w: u64, screen_h: u64, logical_w: u64, radius: u64,
+                         tablet: bool, home: bool, landscape: bool, mut out: [u8]) -> u32 {
+    let sw = if screen_w == 0u64 { 1u64 } else { screen_w };
+    let sh = if screen_h == 0u64 { 1u64 } else { screen_h };
+    let scale = framed_scale_value(sw, logical_w);
+    let bezel = framed_bezel_value(scale, tablet);
+    let top = framed_home_top_value(scale, home, landscape);
+    let bottom = framed_home_bottom_value(scale, home, landscape);
+    let left = framed_home_left_value(scale, home, landscape);
+    let right = framed_home_right_value(scale, home, landscape);
+    let pad_x = framed_padding_x_value(scale);
+    let pad_y = framed_padding_y_value(scale);
+    let frame_w = sw + bezel * 2u64 + left + right;
+    let frame_h = sh + bezel * 2u64 + top + bottom;
+    let out_w = frame_w + pad_x * 2u64;
+    let out_h = frame_h + pad_y * 2u64;
+    let fx = pad_x;
+    let fy = pad_y;
+    let sx = fx + bezel + left;
+    let sy = fy + bezel + top;
+    let screen_limit = min_f64(sw.to_f64(), sh.to_f64()) / 2.0f64;
+    let screen_r = max_f64(0.0f64, min_f64(js_round_nonneg(radius.to_f64() * scale), screen_limit));
+    let outer_limit = min_f64(frame_w.to_f64(), frame_h.to_f64()) / 2.0f64;
+    let outer_r = min_f64(screen_r + bezel.to_f64(), outer_limit);
+    let edge = max_f64(1.5f64, js_round_nonneg(1.5f64 * scale));
+    let rim = max_f64(3.0f64, js_round_nonneg(4.0f64 * scale));
+    let p = put_dec(mut out, 0u64, bezel);
+    p = put_token(mut out, p, top);
+    p = put_token(mut out, p, bottom);
+    p = put_token(mut out, p, left);
+    p = put_token(mut out, p, right);
+    p = put_token(mut out, p, pad_x);
+    p = put_token(mut out, p, pad_y);
+    p = put_token(mut out, p, frame_w);
+    p = put_token(mut out, p, frame_h);
+    p = put_token(mut out, p, out_w);
+    p = put_token(mut out, p, out_h);
+    p = put_token(mut out, p, fx);
+    p = put_token(mut out, p, fy);
+    p = put_token(mut out, p, sx);
+    p = put_token(mut out, p, sy);
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, screen_r);
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, outer_r);
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, edge);
+    p = put_byte(mut out, p, 0u8);
+    p = put_f64(mut out, p, rim);
+    p.to_u32()
+}
+
+@export("framed_scale")
+pub fn framed_scale(screen_w: u64, logical_w: u64) -> f64 {
+    framed_scale_value(screen_w, logical_w)
+}
+
+@export("framed_bezel")
+pub fn framed_bezel(scale: f64, tablet: bool) -> u64 {
+    framed_bezel_value(scale, tablet)
+}
+
+@export("framed_padding_x")
+pub fn framed_padding_x(scale: f64) -> u64 {
+    framed_padding_x_value(scale)
+}
+
+@export("framed_padding_y")
+pub fn framed_padding_y(scale: f64) -> u64 {
+    framed_padding_y_value(scale)
+}
+
+@export("framed_home_top")
+pub fn framed_home_top(scale: f64, home: bool, landscape: bool) -> u64 {
+    framed_home_top_value(scale, home, landscape)
+}
+
+@export("framed_home_bottom")
+pub fn framed_home_bottom(scale: f64, home: bool, landscape: bool) -> u64 {
+    framed_home_bottom_value(scale, home, landscape)
+}
+
+@export("framed_home_left")
+pub fn framed_home_left(scale: f64, home: bool, landscape: bool) -> u64 {
+    framed_home_left_value(scale, home, landscape)
+}
+
+@export("framed_home_right")
+pub fn framed_home_right(scale: f64, home: bool, landscape: bool) -> u64 {
+    framed_home_right_value(scale, home, landscape)
+}
+
+@export("framed_geometry")
+pub fn framed_geometry(screen_w: u64, screen_h: u64, logical_w: u64, radius: u64,
+                       tablet: bool, home: bool, landscape: bool, mut out: [u8]) -> u32 {
+    write_framed_geometry(screen_w, screen_h, logical_w, radius, tablet, home, landscape, mut out)
+}
+
+// ---- Package metadata normalization ---------------------------------------
+
+@inline(never)
+priv fn normalize_engine_text(engine: [u8], mut out: [u8]) -> u32 {
+    let span = trim_span(engine);
+    if span_eq_ci_str(engine, span, b"ipa") { return write_raw(b"IPA", mut out) }
+    if span_eq_ci_str(engine, span, b"apk") { return write_raw(b"APK", mut out) }
+    if span_eq_ci_str(engine, span, b"swift") { return write_raw(b"Swift", mut out) }
+    if span_eq_ci_str(engine, span, b"compose") { return write_raw(b"Compose", mut out) }
+    if span_eq_ci_str(engine, span, b"unity") { return write_raw(b"Unity", mut out) }
+    if span_eq_ci_str(engine, span, b"web") { return write_raw(b"Web", mut out) }
+    let p = put_trimmed(mut out, 0u64, engine, false);
+    p.to_u32()
+}
+
+@inline(never)
+priv fn normalize_version_text(version: [u8], mut out: [u8]) -> u32 {
+    let span = trim_span(version);
+    if span.start == span.end { return write_raw(b"1.0", mut out) }
+    let p = put_trimmed(mut out, 0u64, version, false);
+    p.to_u32()
+}
+
+@inline(never)
+priv fn write_normalized_metadata(id: [u8], title: [u8], engine: [u8], bundle: [u8],
+                             version: [u8], source: [u8], icon: [u8], revision: [u8],
+                             mut out: [u8]) -> u32 {
+    let p = put_trimmed(mut out, 0u64, id, true);
+    p = put_byte(mut out, p, 0u8);
+    let title_span = trim_span(title);
+    if title_span.start < title_span.end {
+        p = put_trimmed(mut out, p, title, false)
+    } else {
+        let id_span = trim_span(id);
+        if id_span.start < id_span.end {
+            p = put_trimmed(mut out, p, id, false)
+        } else {
+            p = put_bytes(mut out, p, b"This app")
+        }
+    };
+    p = put_byte(mut out, p, 0u8);
+    let eng = [0u8; 64];
+    let eng_len = normalize_engine_text(engine, mut eng);
+    let e = 0u64;
+    while e < eng_len.to_u64() {
+        p = put_byte(mut out, p, eng[e]);
+        e = e + 1u64
+    };
+    p = put_byte(mut out, p, 0u8);
+    p = put_trimmed(mut out, p, bundle, false);
+    p = put_byte(mut out, p, 0u8);
+    let ver = [0u8; 128];
+    let ver_len = normalize_version_text(version, mut ver);
+    let v = 0u64;
+    while v < ver_len.to_u64() {
+        p = put_byte(mut out, p, ver[v]);
+        v = v + 1u64
+    };
+    p = put_byte(mut out, p, 0u8);
+    p = put_trimmed(mut out, p, source, false);
+    p = put_byte(mut out, p, 0u8);
+    p = put_trimmed(mut out, p, icon, false);
+    p = put_byte(mut out, p, 0u8);
+    p = put_trimmed(mut out, p, revision, true);
+    p.to_u32()
+}
+
+@inline(never)
+priv fn write_app_icon(icon: [u8], id: [u8], mut out: [u8]) -> u32 {
+    let icon_span = trim_span(icon);
+    if icon_span.start < icon_span.end {
+        return put_trimmed(mut out, 0u64, icon, false).to_u32()
+    };
+    let id_span = trim_span(id);
+    if id_span.start == id_span.end { return write_raw(b"/mark.svg", mut out) }
+    let p = put_bytes(mut out, 0u64, b"/builds/");
+    let i = id_span.start;
+    while i < id_span.end {
+        p = put_byte(mut out, p, id[i]);
+        i = i + 1u64
+    };
+    p = put_bytes(mut out, p, b"/icon.png");
+    p.to_u32()
+}
+
+@export("normalize_id")
+pub fn normalize_id(id: [u8], mut out: [u8]) -> u32 {
+    put_trimmed(mut out, 0u64, id, true).to_u32()
+}
+
+@export("normalize_title")
+pub fn normalize_title(title: [u8], id: [u8], mut out: [u8]) -> u32 {
+    let span = trim_span(title);
+    if span.start < span.end { return put_trimmed(mut out, 0u64, title, false).to_u32() }
+    let id_span = trim_span(id);
+    if id_span.start < id_span.end { return put_trimmed(mut out, 0u64, id, false).to_u32() }
+    write_raw(b"This app", mut out)
+}
+
+@export("normalize_engine")
+pub fn normalize_engine(engine: [u8], mut out: [u8]) -> u32 {
+    normalize_engine_text(engine, mut out)
+}
+
+@export("normalize_bundle")
+pub fn normalize_bundle(bundle: [u8], mut out: [u8]) -> u32 {
+    put_trimmed(mut out, 0u64, bundle, false).to_u32()
+}
+
+@export("normalize_version")
+pub fn normalize_version(version: [u8], mut out: [u8]) -> u32 {
+    normalize_version_text(version, mut out)
+}
+
+@export("normalize_revision")
+pub fn normalize_revision(revision: [u8], mut out: [u8]) -> u32 {
+    put_trimmed(mut out, 0u64, revision, true).to_u32()
+}
+
+@export("normalize_source")
+pub fn normalize_source(source: [u8], mut out: [u8]) -> u32 {
+    put_trimmed(mut out, 0u64, source, false).to_u32()
+}
+
+@export("normalize_icon")
+pub fn normalize_icon(icon: [u8], mut out: [u8]) -> u32 {
+    put_trimmed(mut out, 0u64, icon, false).to_u32()
+}
+
+@export("normalize_metadata")
+pub fn normalize_metadata(id: [u8], title: [u8], engine: [u8], bundle: [u8],
+                          version: [u8], source: [u8], icon: [u8], revision: [u8],
+                          mut out: [u8]) -> u32 {
+    write_normalized_metadata(id, title, engine, bundle, version, source, icon, revision, mut out)
+}
+
+@export("app_icon")
+pub fn app_icon(icon: [u8], id: [u8], mut out: [u8]) -> u32 {
+    write_app_icon(icon, id, mut out)
+}
+
+// ---- Package metadata validation ------------------------------------------
+
+@inline(never)
+priv fn valid_package_id_value(id: [u8]) -> bool {
+    let span = trim_span(id);
+    let n = span.end - span.start;
+    if n == 0u64 || n > 64u64 { return false }
+    let i = span.start;
+    while i < span.end {
+        let c = id[i];
+        if !((c >= 97u8 && c <= 122u8) || is_digit(c) || c == 45u8) { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn valid_engine_value(engine: [u8]) -> bool {
+    let span = trim_span(engine);
+    span_eq_ci_str(engine, span, b"ipa") || span_eq_ci_str(engine, span, b"apk") ||
+        span_eq_ci_str(engine, span, b"swift") || span_eq_ci_str(engine, span, b"compose") ||
+        span_eq_ci_str(engine, span, b"unity") || span_eq_ci_str(engine, span, b"web")
+}
+
+@inline(never)
+priv fn valid_bundle_value(bundle: [u8]) -> bool {
+    let span = trim_span(bundle);
+    let n = span.end - span.start;
+    if n == 0u64 || n > 255u64 { return false }
+    if bundle[span.start] == 46u8 || bundle[span.end - 1u64] == 46u8 { return false }
+    let has_alnum = false;
+    let i = span.start;
+    while i < span.end {
+        let c = bundle[i];
+        if !(is_alnum(c) || c == 46u8 || c == 45u8 || c == 95u8) { return false }
+        if is_alnum(c) { has_alnum = true };
+        i = i + 1u64
+    };
+    has_alnum
+}
+
+@inline(never)
+priv fn valid_version_value(version: [u8]) -> bool {
+    let span = trim_span(version);
+    let n = span.end - span.start;
+    if n == 0u64 || n > 64u64 { return false }
+    let i = span.start;
+    while i < span.end {
+        let c = version[i];
+        if !(is_alnum(c) || c == 46u8 || c == 45u8 || c == 95u8 || c == 43u8) { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn valid_revision_value(revision: [u8]) -> bool {
+    let span = trim_span(revision);
+    if span.end - span.start != 64u64 { return false }
+    let i = span.start;
+    while i < span.end {
+        if !is_lower_hex(revision[i]) { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn valid_source_value(source: [u8]) -> bool {
+    let span = trim_span(source);
+    if span.start == span.end { return true }
+    let http = span_begins_ci_str(source, span, b"http://");
+    let https = span_begins_ci_str(source, span, b"https://");
+    let file = span_begins_ci_str(source, span, b"file://");
+    if !http && !https && !file { return false }
+    let min = if file { 7u64 } else if https { 8u64 } else { 7u64 };
+    if span.end - span.start < min { return false }
+    let i = span.start;
+    while i < span.end {
+        let c = source[i];
+        if c <= 32u8 || c == 127u8 || c == 92u8 || c == 34u8 || c == 39u8 { return false }
+        i = i + 1u64
+    };
+    true
+}
+
+@inline(never)
+priv fn valid_metadata_value(id: [u8], title: [u8], engine: [u8], bundle: [u8]) -> bool {
+    let title_span = trim_span(title);
+    valid_package_id_value(id) && title_span.end - title_span.start > 0u64 &&
+        valid_engine_value(engine) && valid_bundle_value(bundle)
+}
+
+@inline(never)
+priv fn package_issue_text(id: [u8], title: [u8], engine: [u8], bundle: [u8]) -> [u8] {
+    let id_span = trim_span(id);
+    if id_span.start == id_span.end { return b"Missing package id." }
+    if !valid_package_id_value(id) { return b"Invalid package id." }
+    let title_span = trim_span(title);
+    if title_span.start == title_span.end { return b"Missing title." }
+    if !valid_engine_value(engine) { return b"Unknown engine." }
+    let bundle_span = trim_span(bundle);
+    if bundle_span.start == bundle_span.end { return b"Missing bundle id." }
+    if !valid_bundle_value(bundle) { return b"Invalid bundle id." }
+    ""
+}
+
+@export("valid_package_id")
+pub fn valid_package_id(id: [u8]) -> bool {
+    valid_package_id_value(id)
+}
+
+@export("valid_engine")
+pub fn valid_engine(engine: [u8]) -> bool {
+    valid_engine_value(engine)
+}
+
+@export("valid_bundle")
+pub fn valid_bundle(bundle: [u8]) -> bool {
+    valid_bundle_value(bundle)
+}
+
+@export("valid_version")
+pub fn valid_version(version: [u8]) -> bool {
+    valid_version_value(version)
+}
+
+@export("valid_revision")
+pub fn valid_revision(revision: [u8]) -> bool {
+    valid_revision_value(revision)
+}
+
+@export("valid_source")
+pub fn valid_source(source: [u8]) -> bool {
+    valid_source_value(source)
+}
+
+@export("valid_metadata")
+pub fn valid_metadata(id: [u8], title: [u8], engine: [u8], bundle: [u8]) -> bool {
+    valid_metadata_value(id, title, engine, bundle)
+}
+
+@export("package_valid")
+pub fn package_valid(id: [u8], title: [u8], engine: [u8], bundle: [u8]) -> bool {
+    valid_metadata_value(id, title, engine, bundle)
+}
+
+@export("package_issue")
+pub fn package_issue(id: [u8], title: [u8], engine: [u8], bundle: [u8], mut out: [u8]) -> u32 {
+    write_raw(package_issue_text(id, title, engine, bundle), mut out)
+}
+
+// ---- Package metadata filtering -------------------------------------------
+
+@inline(never)
+priv fn package_group_text(engine: [u8]) -> [u8] {
+    let span = trim_span(engine);
+    if span_eq_ci_str(engine, span, b"ipa") || span_eq_ci_str(engine, span, b"swift") { return b"iOS" }
+    if span_eq_ci_str(engine, span, b"apk") || span_eq_ci_str(engine, span, b"compose") { return b"Android" }
+    if span_eq_ci_str(engine, span, b"unity") { return b"iOS & Android" }
+    ""
+}
+
+@inline(never)
+priv fn package_supports_platform_value(engine: [u8], os: [u8]) -> bool {
+    let e = trim_span(engine);
+    let o = trim_span(os);
+    let apple = span_eq_ci_str(engine, e, b"ipa") || span_eq_ci_str(engine, e, b"swift");
+    let droid = span_eq_ci_str(engine, e, b"apk") || span_eq_ci_str(engine, e, b"compose");
+    let portable = span_eq_ci_str(engine, e, b"unity");
+    if span_eq_ci_str(os, o, b"ios") { return apple || portable }
+    if span_eq_ci_str(os, o, b"android") { return droid || portable }
+    false
+}
+
+@inline(never)
+priv fn contains_ci_span(haystack: [u8], query: [u8], q: Span) -> bool {
+    let n = q.end - q.start;
+    if n == 0u64 { return true }
+    if n > haystack.len() { return false }
+    let i = 0u64;
+    while i + n <= haystack.len() {
+        let matched = true;
+        let j = 0u64;
+        while j < n {
+            if ascii_lower(haystack[i + j]) != ascii_lower(query[q.start + j]) {
+                matched = false;
+                break
+            };
+            j = j + 1u64
+        };
+        if matched { return true };
+        i = i + 1u64
+    };
+    false
+}
+
+@inline(never)
+priv fn package_matches_query_value(title: [u8], id: [u8], bundle: [u8], query: [u8]) -> bool {
+    let q = trim_span(query);
+    if q.start == q.end { return true }
+    contains_ci_span(title, query, q) || contains_ci_span(id, query, q) ||
+        contains_ci_span(bundle, query, q)
+}
+
+@inline(never)
+priv fn package_group_matches_value(engine: [u8], group: [u8]) -> bool {
+    let g = trim_span(group);
+    if g.start == g.end { return true }
+    if span_eq_ci_str(group, g, b"all") || span_eq_ci_str(group, g, b"all apps") { return true }
+    let group_text = package_group_text(engine);
+    if group_text.len() != 0u64 && span_eq_ci_str(group, g, group_text) { return true }
+    let e = trim_span(engine);
+    span_eq_ci(group, g, engine, e)
+}
+
+@inline(never)
+priv fn package_visible_value(engine: [u8], title: [u8], id: [u8], bundle: [u8],
+                         group: [u8], query: [u8]) -> bool {
+    package_group_matches_value(engine, group) &&
+        package_matches_query_value(title, id, bundle, query)
+}
+
+@export("package_group")
+pub fn package_group(engine: [u8], mut out: [u8]) -> u32 {
+    write_raw(package_group_text(engine), mut out)
+}
+
+@export("package_group_matches")
+pub fn package_group_matches(engine: [u8], group: [u8]) -> bool {
+    package_group_matches_value(engine, group)
+}
+
+@export("package_matches_query")
+pub fn package_matches_query(title: [u8], id: [u8], bundle: [u8], query: [u8]) -> bool {
+    package_matches_query_value(title, id, bundle, query)
+}
+
+@export("package_supports_platform")
+pub fn package_supports_platform(engine: [u8], os: [u8]) -> bool {
+    package_supports_platform_value(engine, os)
+}
+
+@export("package_visible")
+pub fn package_visible(engine: [u8], title: [u8], id: [u8], bundle: [u8],
+                       group: [u8], query: [u8]) -> bool {
+    package_visible_value(engine, title, id, bundle, group, query)
+}
+
+// ---- Package metadata sorting ---------------------------------------------
+
+@inline(never)
+priv fn compare_raw(a: [u8], b: [u8]) -> i64 {
+    let na = a.len();
+    let nb = b.len();
+    let n = if na < nb { na } else { nb };
+    let i = 0u64;
+    while i < n {
+        if a[i] < b[i] { return -1i64 }
+        if a[i] > b[i] { return 1i64 }
+        i = i + 1u64
+    };
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+@inline(never)
+priv fn compare_spans_ci(a: [u8], sa: Span, b: [u8], sb: Span) -> i64 {
+    let na = sa.end - sa.start;
+    let nb = sb.end - sb.start;
+    let n = if na < nb { na } else { nb };
+    let i = 0u64;
+    while i < n {
+        let ca = ascii_lower(a[sa.start + i]);
+        let cb = ascii_lower(b[sb.start + i]);
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+        i = i + 1u64
+    };
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+@inline(never)
+priv fn compare_metadata_value(title_a: [u8], id_a: [u8], title_b: [u8], id_b: [u8]) -> i64 {
+    let ta = trim_span(title_a);
+    let tb = trim_span(title_b);
+    let by_title = compare_spans_ci(title_a, ta, title_b, tb);
+    if by_title != 0i64 { return by_title }
+    let ia = trim_span(id_a);
+    let ib = trim_span(id_b);
+    compare_spans_ci(id_a, ia, id_b, ib)
+}
+
+@inline(never)
+priv fn token_compare(data: [u8], start_a: u64, end_a: u64, start_b: u64, end_b: u64) -> i64 {
+    let na = end_a - start_a;
+    let nb = end_b - start_b;
+    let n = if na < nb { na } else { nb };
+    let i = 0u64;
+    while i < n {
+        let ca = data[start_a + i];
+        let cb = data[start_b + i];
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+        i = i + 1u64
+    };
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+@inline(never)
+priv fn write_sorted_lines(data: [u8], mut out: [u8]) -> u32 {
+    let starts = [0u64; 128];
+    let ends = [0u64; 128];
+    let order = [0u64; 128];
+    let count = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= data.len() {
+        if i == data.len() || data[i] == 0u8 {
+            if i > start && count < MAX_TOKENS {
+                starts[count] = start;
+                ends[count] = i;
+                order[count] = count;
+                count = count + 1u64
+            };
+            start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    let a = 0u64;
+    while a < count {
+        let best = a;
+        let b = a + 1u64;
+        while b < count {
+            if token_compare(data, starts[order[b]], ends[order[b]],
+                             starts[order[best]], ends[order[best]]) < 0i64 {
+                best = b
+            };
+            b = b + 1u64
+        };
+        if best != a {
+            let swap = order[a];
+            order[a] = order[best];
+            order[best] = swap
+        };
+        a = a + 1u64
+    };
+    let p = 0u64;
+    let t = 0u64;
+    while t < count {
+        if t > 0u64 { p = put_byte(mut out, p, 0u8) };
+        let idx = order[t];
+        let k = starts[idx];
+        while k < ends[idx] {
+            p = put_byte(mut out, p, data[k]);
+            k = k + 1u64
+        };
+        t = t + 1u64
+    };
+    p.to_u32()
+}
+
+@export("compare_ids")
+pub fn compare_ids(a: [u8], b: [u8]) -> i64 {
+    compare_raw(a, b)
+}
+
+@export("compare_metadata")
+pub fn compare_metadata(title_a: [u8], id_a: [u8], title_b: [u8], id_b: [u8]) -> i64 {
+    compare_metadata_value(title_a, id_a, title_b, id_b)
+}
+
+@export("sort_lines")
+pub fn sort_lines(data: [u8], mut out: [u8]) -> u32 {
+    write_sorted_lines(data, mut out)
+}
+
+@export("sort_ids")
+pub fn sort_ids(data: [u8], mut out: [u8]) -> u32 {
+    write_sorted_lines(data, mut out)
+}
+
+// ---- Package icon identity helpers ----------------------------------------
+
+@inline(never)
+priv fn same_identity_value(id_a: [u8], bundle_a: [u8], revision_a: [u8],
+                       id_b: [u8], bundle_b: [u8], revision_b: [u8]) -> bool {
+    bytes_eq(id_a, id_b) && bytes_eq(bundle_a, bundle_b) && bytes_eq(revision_a, revision_b)
+}
+
+@inline(never)
+priv fn same_source_value(id_a: [u8], bundle_a: [u8], revision_a: [u8], icon_a: [u8],
+                     id_b: [u8], bundle_b: [u8], revision_b: [u8], icon_b: [u8]) -> bool {
+    same_identity_value(id_a, bundle_a, revision_a, id_b, bundle_b, revision_b) &&
+        bytes_eq(icon_a, icon_b)
+}
+
+@inline(never)
+priv fn fallback_icon_value(icon: [u8], default_icon: [u8], png_prefix: [u8]) -> bool {
+    let span = trim_span(icon);
+    let n = span.end - span.start;
+    if n == 0u64 { return true }
+    let d = trim_span(default_icon);
+    let dn = d.end - d.start;
+    if n == dn {
+        let same = true;
+        let k = 0u64;
+        while k < n {
+            if icon[span.start + k] != default_icon[d.start + k] { same = false; break };
+            k = k + 1u64
+        };
+        if same { return true }
+    }
+    let prefix = trim_span(png_prefix);
+    let pn = prefix.end - prefix.start;
+    if n < pn { return false }
+    let k = 0u64;
+    while k < pn {
+        if icon[span.start + k] != png_prefix[prefix.start + k] { return false };
+        k = k + 1u64
+    };
+    true
+}
+
+@export("same_identity")
+pub fn same_identity(id_a: [u8], bundle_a: [u8], revision_a: [u8],
+                     id_b: [u8], bundle_b: [u8], revision_b: [u8]) -> bool {
+    same_identity_value(id_a, bundle_a, revision_a, id_b, bundle_b, revision_b)
+}
+
+@export("same_source")
+pub fn same_source(id_a: [u8], bundle_a: [u8], revision_a: [u8], icon_a: [u8],
+                   id_b: [u8], bundle_b: [u8], revision_b: [u8], icon_b: [u8]) -> bool {
+    same_source_value(id_a, bundle_a, revision_a, icon_a, id_b, bundle_b, revision_b, icon_b)
+}
+
+@export("is_fallback_icon")
+pub fn is_fallback_icon(icon: [u8], default_icon: [u8], png_prefix: [u8]) -> bool {
+    fallback_icon_value(icon, default_icon, png_prefix)
+}
+

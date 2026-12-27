@@ -1,5 +1,6 @@
 import {oilRefs} from '../runtime/oil-refs.mjs'
 import makePaint from '../runtime/wasm/paint.mjs'
+import makeSvgPath from '../runtime/wasm/svg-path.mjs'
 import {fixed} from './ios-oil'
 import type { Control, Display, Inspection, Point } from './types'
 
@@ -24,35 +25,57 @@ function clampAlpha(n:number):number { return Math.max(0,Math.min(1,n)) }
 function rgbaStr(r:number,g:number,b:number,a:number):string {
   return `rgba(${clampByte(r)},${clampByte(g)},${clampByte(b)},${Number(clampAlpha(a).toFixed(3))})`
 }
+const svgPath=makeSvgPath({})
+const pathCells=new Float64Array(svgPath.cells.buffer,svgPath.cells.byteOffset,svgPath.cells.length)
+function exactCssAlpha(s:string):number|undefined {
+  if (!/^(?:rgba?|hsla?)\(/.test(s)) return
+  const body=s.slice(s.indexOf('(')+1,-1).trim()
+  let token:string|undefined
+  const slash=body.lastIndexOf('/')
+  if (slash>=0) token=body.slice(slash+1).trim()
+  else {
+    const parts=body.split(',')
+    if (parts.length===4) token=parts[3].trim()
+    else if (!body.includes(',')) {
+      const words=body.split(/\s+/)
+      if (words.length===4) token=words[3]
+    }
+  }
+  if (!token) return
+  const percent=token.endsWith('%')
+  const value=parseFloat(percent?token.slice(0,-1):token)
+  if (!Number.isFinite(value)) return
+  return clampAlpha(percent?value/100:value)
+}
 export function parseCssColor(input?:string):RGBA|undefined {
   if (typeof input!=='string') return
   const s=input.trim().toLowerCase()
   if (!s || s==='none' || s==='transparent') return
-  if (s[0]==='#') {
-    const hex=s.slice(1)
-    if (!/^[0-9a-f]+$/.test(hex)) return
-    if (hex.length===3 || hex.length===4) {
-      const r=parseInt(hex[0]+hex[0],16),g=parseInt(hex[1]+hex[1],16),b=parseInt(hex[2]+hex[2],16)
-      const a=hex.length===4?parseInt(hex[3]+hex[3],16)/255:1
-      return {r,g,b,a}
-    }
-    if (hex.length===6 || hex.length===8) {
-      const r=parseInt(hex.slice(0,2),16),g=parseInt(hex.slice(2,4),16),b=parseInt(hex.slice(4,6),16)
-      const a=hex.length===8?parseInt(hex.slice(6,8),16)/255:1
-      return {r,g,b,a}
-    }
-    return
-  }
-  const m=s.match(/^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/)
-  if (m) {
-    const ch=(v:string)=>v.endsWith('%')?parseFloat(v)*2.55:parseFloat(v)
-    const r=ch(m[1]),g=ch(m[2]),b=ch(m[3])
-    const a=m[4]===undefined?1:(m[4].endsWith('%')?parseFloat(m[4])/100:parseFloat(m[4]))
-    if ([r,g,b,a].every(Number.isFinite)) return {r:clampByte(r),g:clampByte(g),b:clampByte(b),a:clampAlpha(a)}
-    return
-  }
   const named=namedColors[s]
   if (named) return {r:named[0],g:named[1],b:named[2],a:1}
+  if (!svgPath.color_valid(s)) return
+  const packed=svgPath.parse_css_color(s)
+  return {
+    r:svgPath.color_r(packed),
+    g:svgPath.color_g(packed),
+    b:svgPath.color_b(packed),
+    a:exactCssAlpha(s) ?? svgPath.color_alpha(packed),
+  }
+}
+function layerPath(d:string):Path2D {
+  const path=new Path2D()
+  if (typeof path.moveTo!=='function'||typeof path.lineTo!=='function'||
+      typeof path.bezierCurveTo!=='function'||typeof path.closePath!=='function') return new Path2D(d)
+  const count=svgPath.parse_svg_path(d)
+  if (pathCells[16]!==0) return new Path2D(d)
+  for (let i=0;i<count;i++) {
+    const base=64+i*7,op=pathCells[base],x1=pathCells[base+1],y1=pathCells[base+2]
+    if (op===0) path.moveTo(x1,y1)
+    else if (op===1) path.lineTo(x1,y1)
+    else if (op===2) path.bezierCurveTo(x1,y1,pathCells[base+3],pathCells[base+4],pathCells[base+5],pathCells[base+6])
+    else if (op===3) path.closePath()
+  }
+  return path
 }
 const {refs,access,value:resolve}=oilRefs()
 type Draw=(line:string,index:number)=>void
@@ -95,7 +118,7 @@ const brush=makePaint({
     c.fillRect(0,0,420,900)
   },
   layer(d:string,palette:string,x:number,y:number,x2:number,y2:number,edge:string) {
-    const c=backdrop!,path=new Path2D(d),g=c.createLinearGradient(x,y,x2,y2),colors=palette.split(' ')
+    const c=backdrop!,path=layerPath(d),g=c.createLinearGradient(x,y,x2,y2),colors=palette.split(' ')
     colors.forEach((v,i)=>g.addColorStop(i/(colors.length-1),v))
     c.fillStyle=g;c.fill(path)
     if (edge) { c.lineWidth=1; c.strokeStyle=edge; c.stroke(path) }
@@ -253,10 +276,13 @@ export class Paint {
       const t=typeof c.getTransform==='function'?c.getTransform():{a:(this.m?.px||mW)/mW,b:0,c:0,d:(this.m?.py||mH)/mH,e:0,f:0}
       if (t.a>0 && t.d>0 && t.b===0 && t.c===0) {
         const bleedX=18*t.a,bleedY=18*t.d
-        const sx=Math.max(0,Math.floor(t.a*x+t.e-bleedX))
-        const sy=Math.max(0,Math.floor(t.d*y+t.f-bleedY))
-        const sx2=Math.min(this.canvas.width,Math.ceil(t.a*(x+w)+t.e+bleedX))
-        const sy2=Math.min(this.canvas.height,Math.ceil(t.d*(y+h)+t.f+bleedY))
+        svgPath.matrix_multiply(1,0,0,1,0,0,t.a,t.b,t.c,t.d,t.e,t.f)
+        const left=svgPath.matrix_apply_x(x,y),top=svgPath.matrix_apply_y(x,y)
+        const right=svgPath.matrix_apply_x(x+w,y+h),bottom=svgPath.matrix_apply_y(x+w,y+h)
+        const sx=Math.max(0,Math.floor(left-bleedX))
+        const sy=Math.max(0,Math.floor(top-bleedY))
+        const sx2=Math.min(this.canvas.width,Math.ceil(right+bleedX))
+        const sy2=Math.min(this.canvas.height,Math.ceil(bottom+bleedY))
         const sw=sx2-sx,sh=sy2-sy
         if (sw>0 && sh>0) {
           const gw=Math.max(1,Math.round(sw*.5)),gh=Math.max(1,Math.round(sh*.5))
@@ -265,7 +291,13 @@ export class Paint {
             buf.ctx.filter='none'
             buf.ctx.clearRect(0,0,gw,gh)
             buf.ctx.drawImage(this.canvas,sx,sy,sw,sh,0,0,gw,gh)
-            sampled={canvas:buf.canvas,gw,gh,dx:(sx-t.e)/t.a,dy:(sy-t.f)/t.d,dw:sw/t.a,dh:sh/t.d}
+            if (svgPath.matrix_invert(t.a,t.b,t.c,t.d,t.e,t.f)) {
+              const dx=svgPath.matrix_apply_x(sx,sy),dy=svgPath.matrix_apply_y(sx,sy)
+              const dx2=svgPath.matrix_apply_x(sx+sw,sy+sh),dy2=svgPath.matrix_apply_y(sx+sw,sy+sh)
+              sampled={canvas:buf.canvas,gw,gh,dx,dy,dw:dx2-dx,dh:dy2-dy}
+            } else {
+              sampled={canvas:buf.canvas,gw,gh,dx:(sx-t.e)/t.a,dy:(sy-t.f)/t.d,dw:sw/t.a,dh:sh/t.d}
+            }
           }
         }
       }

@@ -1,11 +1,38 @@
 import { makeEngine } from '../runtime/engines.mjs'
+import makeWebResolutionCore from '../runtime/wasm/web-resolution-core.mjs'
 import { allocateMeter, micros, performanceRules as oil } from './performance'
 import type { Display, Quality } from './types'
 
+const resolutionCore = makeWebResolutionCore({})
+
+export type FitRect = { scale: number, width: number, height: number, x: number, y: number }
+export type RotatedPoint = { x: number, y: number }
+
+export const viewportDpr = (dpr: number): number => Number(resolutionCore.viewport_dpr(dpr))
+export const dprScale = (css: number, dpr: number): number => Number(resolutionCore.dpr_scale(css, dpr))
+export const dprPixels = (css: number, dpr: number): number => Number(resolutionCore.dpr_pixels(css, dpr))
+export const fitScale = (contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number): number =>
+  Number(resolutionCore.fit_scale(contentWidth, contentHeight, viewportWidth, viewportHeight))
+export const fitRect = (contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number): FitRect =>
+  JSON.parse(String(resolutionCore.fit_json(contentWidth, contentHeight, viewportWidth, viewportHeight))) as FitRect
+export const orientation = (width: number, height: number): string =>
+  String(resolutionCore.orientation_name(width, height))
+export const rotatePoint = (x: number, y: number, width: number, height: number, turns = 1): RotatedPoint =>
+  JSON.parse(String(resolutionCore.rotate_json(x, y, width, height, turns))) as RotatedPoint
+
 export function resolution(display: Display, budget: number) {
   const finite = Number.isFinite(budget)
-  const ratio = oil.render_size(display.px, display.py, finite, finite ? Math.max(0, Math.round(budget)) : 0)
-  return { w: oil.render_w(), h: oil.render_h(), scale: display.scale * ratio / 1e6 }
+  const ratio = Number(resolutionCore.render_ratio(
+    display.px,
+    display.py,
+    finite,
+    finite ? Math.max(0, Math.round(budget)) : 0,
+  ))
+  return {
+    w: Number(resolutionCore.render_edge(display.px, ratio)),
+    h: Number(resolutionCore.render_edge(display.py, ratio)),
+    scale: Number(resolutionCore.resolution_scale(display.scale, ratio)),
+  }
 }
 
 export class Resolution {

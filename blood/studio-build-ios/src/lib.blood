@@ -1,0 +1,858 @@
+// Pure zero-unsafe, zero-host-import helpers for Studio's iOS/Swift builder.
+// Owns app/bundle/source validation and Swift/UIKit target planning, Info.plist
+// formatting, Swift compiler/linker flag assembly and Swift/Clang diagnostic
+// parsing. No filesystem, process or host calls live here.
+namespace studio_build_ios;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const OUTPUT_CAP: u64 = 131072u64;
+
+// ---- Output helpers --------------------------------------------------------
+
+fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let n = value.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn put_byte(value: u8, mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    if pos < out.len() {
+        out[pos] = value;
+        return pos + 1u64;
+    }
+    pos
+}
+
+fn put_bytes(data: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    let cap = out.len();
+    for i in 0..data.len() {
+        if pos < cap {
+            out[pos] = data[i];
+            pos = pos + 1u64;
+        }
+    }
+    pos
+}
+
+fn put_str(value: str, mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    let cap = out.len();
+    for i in 0..value.len() {
+        if pos < cap {
+            out[pos] = value.byte(i);
+            pos = pos + 1u64;
+        }
+    }
+    pos
+}
+
+fn put_u64(value: u64, mut out: [u8], at: u64) -> u64 {
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    if n == 0u64 {
+        digits[0] = 48u8;
+        count = 1u64;
+    } else {
+        let v = n;
+        while v > 0u64 {
+            digits[count] = (48u64 + v % 10u64).to_u8();
+            count = count + 1u64;
+            let next = v / 10u64;
+            if next == v { break };
+            v = next;
+        };
+    };
+    let pos = at;
+    let i = 0u64;
+    while i < count {
+        if pos < out.len() {
+            out[pos] = digits[count - i - 1u64];
+            pos = pos + 1u64;
+        }
+        i = i + 1u64;
+    };
+    pos
+}
+
+fn put_code_result(code: u64, value: [u8], mut out: [u8]) -> u32 {
+    let pos = put_u64(code, mut out, 0u64);
+    pos = put_byte(9u8, mut out, pos);
+    pos = put_bytes(value, mut out, pos);
+    pos.to_u32()
+}
+
+// ---- Byte classification ---------------------------------------------------
+
+fn eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn range_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() || end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn is_cont(c: u8) -> bool {
+    c >= 128u8 && c <= 191u8
+}
+
+fn utf8_wellformed(data: [u8]) -> bool {
+    let n = data.len();
+    let i = 0u64;
+    while i < n {
+        let c = data[i];
+        if c < 128u8 {
+            i = i + 1u64;
+        } else if c >= 194u8 && c <= 223u8 {
+            if i + 1u64 >= n || !is_cont(data[i + 1u64]) { return false }
+            i = i + 2u64;
+        } else if c == 224u8 {
+            if i + 2u64 >= n { return false }
+            let b1 = data[i + 1u64];
+            if b1 < 160u8 || b1 > 191u8 || !is_cont(data[i + 2u64]) { return false }
+            i = i + 3u64;
+        } else if (c >= 225u8 && c <= 236u8) || c == 238u8 || c == 239u8 {
+            if i + 2u64 >= n { return false }
+            if !is_cont(data[i + 1u64]) || !is_cont(data[i + 2u64]) { return false }
+            i = i + 3u64;
+        } else if c == 237u8 {
+            if i + 2u64 >= n { return false }
+            let b1 = data[i + 1u64];
+            if b1 < 128u8 || b1 > 159u8 || !is_cont(data[i + 2u64]) { return false }
+            i = i + 3u64;
+        } else if c == 240u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = data[i + 1u64];
+            if b1 < 144u8 || b1 > 191u8 { return false }
+            if !is_cont(data[i + 2u64]) || !is_cont(data[i + 3u64]) { return false }
+            i = i + 4u64;
+        } else if c >= 241u8 && c <= 243u8 {
+            if i + 3u64 >= n { return false }
+            if !is_cont(data[i + 1u64]) || !is_cont(data[i + 2u64]) || !is_cont(data[i + 3u64]) { return false }
+            i = i + 4u64;
+        } else if c == 244u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = data[i + 1u64];
+            if b1 < 128u8 || b1 > 143u8 { return false }
+            if !is_cont(data[i + 2u64]) || !is_cont(data[i + 3u64]) { return false }
+            i = i + 4u64;
+        } else {
+            return false;
+        };
+    };
+    true
+}
+
+fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_ascii_lower(c: u8) -> bool { c >= 97u8 && c <= 122u8 }
+fn is_ascii_upper(c: u8) -> bool { c >= 65u8 && c <= 90u8 }
+
+fn ascii_lower(c: u8) -> u8 {
+    if is_ascii_upper(c) { c + 32u8 } else { c }
+}
+
+fn is_word(c: u8) -> bool {
+    is_ascii_alnum(c) || c == 95u8
+}
+
+// Length of Unicode WhiteSpace/LineTerminator at data[i], or 0.
+fn trim_space_len(data: [u8], i: u64) -> u64 {
+    let n = data.len();
+    if i >= n { return 0u64 }
+    let c = data[i];
+    if c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8 {
+        return 1u64;
+    }
+    if c == 194u8 && i + 1u64 < n && data[i + 1u64] == 160u8 { return 2u64 }
+    if c == 225u8 && i + 2u64 < n && data[i + 1u64] == 154u8 && data[i + 2u64] == 128u8 { return 3u64 }
+    if c == 226u8 && i + 2u64 < n {
+        let b1 = data[i + 1u64];
+        let b2 = data[i + 2u64];
+        if b1 == 128u8 && ((b2 >= 128u8 && b2 <= 138u8) || b2 == 168u8 || b2 == 169u8 || b2 == 175u8) {
+            return 3u64;
+        }
+        if b1 == 129u8 && b2 == 159u8 { return 3u64 }
+    }
+    if c == 227u8 && i + 2u64 < n && data[i + 1u64] == 128u8 && data[i + 2u64] == 128u8 {
+        return 3u64;
+    }
+    if c == 239u8 && i + 2u64 < n && data[i + 1u64] == 187u8 && data[i + 2u64] == 191u8 {
+        return 3u64;
+    }
+    0u64
+}
+
+// ---- App, bundle-ID and source validation / planning -----------------------
+
+@export("app_name_valid")
+pub fn app_name_valid(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 96u64 { return false }
+    if !utf8_wellformed(name) { return false }
+    let has_content = false;
+    let i = 0u64;
+    while i < n {
+        let c = name[i];
+        if c < 32u8 || c == 127u8 || c == 47u8 || c == 92u8 { return false }
+        let space = trim_space_len(name, i);
+        if space > 0u64 {
+            i = i + space;
+        } else {
+            has_content = true;
+            i = i + 1u64;
+        };
+    };
+    has_content
+}
+
+@export("bundle_id_valid")
+pub fn bundle_id_valid(id: [u8]) -> bool {
+    let n = id.len();
+    if n == 0u64 || n > 255u64 { return false }
+    let dots = 0u64;
+    let segment = 0u64;
+    for i in 0..n {
+        let c = id[i];
+        if c == 46u8 {
+            if segment == 0u64 { return false }
+            dots = dots + 1u64;
+            segment = 0u64;
+        } else if is_ascii_alnum(c) || c == 45u8 {
+            segment = segment + 1u64;
+        } else {
+            return false;
+        };
+    };
+    segment != 0u64 && dots > 0u64
+}
+
+fn has_suffix(data: [u8], suffix: str) -> bool {
+    let n = data.len();
+    let m = suffix.len();
+    if n < m { return false }
+    range_eq_str(data, n - m, n, suffix)
+}
+
+@export("source_name_valid")
+pub fn source_name_valid(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 240u64 { return false }
+    if !has_suffix(name, ".swift") && !has_suffix(name, ".m") && !has_suffix(name, ".h") {
+        return false;
+    }
+    let part_start = 0u64;
+    let done = false;
+    while !done {
+        let part_end = part_start;
+        while part_end < n && name[part_end] != 47u8 {
+            part_end = part_end + 1u64;
+        };
+        if part_end == part_start { return false }
+        let first = name[part_start];
+        if !(is_ascii_alnum(first) || first == 95u8) { return false }
+        let j = part_start + 1u64;
+        while j < part_end {
+            let c = name[j];
+            if !(is_ascii_alnum(c) || c == 95u8 || c == 46u8 || c == 43u8 || c == 32u8 || c == 45u8) {
+                return false;
+            }
+            j = j + 1u64;
+        };
+        if part_end == n {
+            done = true;
+        } else {
+            part_start = part_end + 1u64;
+            if part_start == n { return false }
+        };
+    };
+    true
+}
+
+// 0 = other/invalid, 1 = .m, 2 = .h, 3 = .swift
+@export("source_file_kind")
+pub fn source_file_kind(name: [u8]) -> u64 {
+    if has_suffix(name, ".swift") { return 3u64 }
+    if has_suffix(name, ".m") { return 1u64 }
+    if has_suffix(name, ".h") { return 2u64 }
+    0u64
+}
+
+fn line_count(data: [u8]) -> u64 {
+    let n = data.len();
+    if n == 0u64 { return 0u64 }
+    let count = 1u64;
+    for i in 0..n {
+        if data[i] == 10u8 { count = count + 1u64 };
+    };
+    count
+}
+
+fn line_end(data: [u8], start: u64) -> u64 {
+    let n = data.len();
+    let i = start;
+    while i < n && data[i] != 10u8 { i = i + 1u64 };
+    i
+}
+
+fn nth_line_range(data: [u8], index: u64) -> [u64; 2] {
+    let start = 0u64;
+    let current = 0u64;
+    let n = data.len();
+    while start <= n {
+        let end = line_end(data, start);
+        if current == index {
+            return [start, end];
+        }
+        if end >= n { break }
+        start = end + 1u64;
+        current = current + 1u64;
+    };
+    [n, n]
+}
+
+fn range_eq_ci(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> bool {
+    if a_end < a_start || b_end < b_start { return false }
+    if a_end - a_start != b_end - b_start { return false }
+    let n = a_end - a_start;
+    for i in 0..n {
+        if ascii_lower(a[a_start + i]) != ascii_lower(b[b_start + i]) { return false }
+    };
+    true
+}
+
+// Plan an iOS build from newline-separated sorted source names.
+// Output is "<code>\t<value>":
+//   0  ok, value is "swift" or "uikit"
+//   1  empty or more than 128 files
+//   2  invalid source name, value is the offending name
+//   3  duplicate source name (case-insensitive), value is the duplicate
+//   4  file/folder collision, value is the offending path
+//   5  Swift and Objective-C mixed in one build
+//   6  Objective-C build has no .m file
+@export("plan_sources")
+pub fn plan_sources(names: [u8], mut out: [u8]) -> u32 {
+    let count = line_count(names);
+    if count == 0u64 || count > 128u64 { return put_code_result(1u64, b"", mut out) }
+    for i in 0..count {
+        let range = nth_line_range(names, i);
+        let start = range[0];
+        let end = range[1];
+        let name = names[start..end];
+        if !source_name_valid(name) {
+            return put_code_result(2u64, name, mut out);
+        }
+    }
+    for i in 0..count {
+        let ri = nth_line_range(names, i);
+        let ai = names[ri[0]..ri[1]];
+        let j = 0u64;
+        while j < i {
+            let rj = nth_line_range(names, j);
+            let bj = names[rj[0]..rj[1]];
+            if ai.len() == bj.len() {
+                if range_eq_ci(ai, 0u64, ai.len(), bj, 0u64, bj.len()) {
+                    return put_code_result(3u64, ai, mut out);
+                }
+            }
+            j = j + 1u64;
+        };
+    }
+    for i in 0..count {
+        let ri = nth_line_range(names, i);
+        let ai = names[ri[0]..ri[1]];
+        let k = 1u64;
+        while k < ai.len() {
+            if ai[k] == 47u8 {
+                let prefix = ai[0..k];
+                let j = 0u64;
+                while j < count {
+                    if j != i {
+                        let rj = nth_line_range(names, j);
+                        let bj = names[rj[0]..rj[1]];
+                        if prefix.len() == bj.len() {
+                            if range_eq_ci(prefix, 0u64, prefix.len(), bj, 0u64, bj.len()) {
+                                return put_code_result(4u64, ai, mut out);
+                            }
+                        }
+                    }
+                    j = j + 1u64;
+                };
+            }
+            k = k + 1u64;
+        };
+    }
+    let swift_count = 0u64;
+    let m_count = 0u64;
+    for i in 0..count {
+        let range = nth_line_range(names, i);
+        let kind = source_file_kind(names[range[0]..range[1]]);
+        if kind == 3u64 { swift_count = swift_count + 1u64 }
+        if kind == 1u64 { m_count = m_count + 1u64 }
+    };
+    if swift_count > 0u64 && swift_count < count {
+        return put_code_result(5u64, b"", mut out);
+    }
+    if swift_count == 0u64 && m_count == 0u64 {
+        return put_code_result(6u64, b"", mut out);
+    }
+    if swift_count == count {
+        return put_code_result(0u64, b"swift", mut out);
+    }
+    put_code_result(0u64, b"uikit", mut out)
+}
+
+@export("executable_name")
+pub fn executable_name(name: [u8], mut out: [u8]) -> u32 {
+    let count = 0u64;
+    let started = false;
+    let cap = out.len();
+    let total = if cap < 64u64 { cap } else { 64u64 };
+    for i in 0..name.len() {
+        let c = name[i];
+        let allowed = is_ascii_alnum(c) || c == 45u8 || c == 95u8;
+        if allowed {
+            if !started && (c == 45u8 || c == 95u8) {
+                // Strip leading '-' and '_' after removing invalid bytes.
+            } else {
+                if count < total {
+                    out[count] = c;
+                    count = count + 1u64;
+                }
+                if count > 0u64 {
+                    started = true;
+                }
+            }
+        }
+    };
+    if count == 0u64 {
+        write_str("StudioApp", mut out)
+    } else {
+        count.to_u32()
+    }
+}
+
+// ---- Info.plist formatting -------------------------------------------------
+
+fn put_xml_escaped(title: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    for i in 0..title.len() {
+        let c = title[i];
+        if c == 38u8 {
+            pos = put_str("&amp;", mut out, pos);
+        } else if c == 60u8 {
+            pos = put_str("&lt;", mut out, pos);
+        } else if c == 62u8 {
+            pos = put_str("&gt;", mut out, pos);
+        } else {
+            pos = put_byte(c, mut out, pos);
+        };
+    };
+    pos
+}
+
+@export("format_info_plist")
+pub fn format_info_plist(title: [u8], bundle_id: [u8], executable: [u8], mut out: [u8]) -> u32 {
+    let pos = put_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleIdentifier</key><string>", mut out, 0u64);
+    pos = put_bytes(bundle_id, mut out, pos);
+    pos = put_str("</string>\n<key>CFBundleName</key><string>", mut out, pos);
+    pos = put_xml_escaped(title, mut out, pos);
+    pos = put_str("</string>\n<key>CFBundleDisplayName</key><string>", mut out, pos);
+    pos = put_xml_escaped(title, mut out, pos);
+    pos = put_str("</string>\n<key>CFBundleExecutable</key><string>", mut out, pos);
+    pos = put_bytes(executable, mut out, pos);
+    pos = put_str("</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleShortVersionString</key><string>1.0</string>\n<key>CFBundleVersion</key><string>1</string>\n<key>MinimumOSVersion</key><string>16.0</string>\n<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n<key>CFBundleIconFiles</key><array><string>AppIcon.png</string></array>\n<key>UILaunchScreen</key><dict/>\n</dict></plist>\n", mut out, pos);
+    pos.to_u32()
+}
+
+// ---- Swift compiler/linker flag assembly -----------------------------------
+
+fn add_arg_str(value: str, mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    if pos != 0u64 { pos = put_byte(10u8, mut out, pos) }
+    put_str(value, mut out, pos)
+}
+
+fn add_arg_bytes(value: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    if pos != 0u64 { pos = put_byte(10u8, mut out, pos) }
+    put_bytes(value, mut out, pos)
+}
+
+fn add_arg_prefix(prefix: str, value: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    if pos != 0u64 { pos = put_byte(10u8, mut out, pos) }
+    pos = put_str(prefix, mut out, pos);
+    put_bytes(value, mut out, pos)
+}
+
+fn add_arg_prefix_suffix(prefix: str, value: [u8], suffix: str, mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    if pos != 0u64 { pos = put_byte(10u8, mut out, pos) }
+    pos = put_str(prefix, mut out, pos);
+    pos = put_bytes(value, mut out, pos);
+    put_str(suffix, mut out, pos)
+}
+
+fn add_source_lines(sources: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    let n = sources.len();
+    let start = 0u64;
+    while start < n {
+        let end = line_end(sources, start);
+        if end > start {
+            pos = add_arg_bytes(sources[start..end], mut out, pos);
+        }
+        if end >= n { break }
+        start = end + 1u64;
+    };
+    pos
+}
+
+fn add_resource_dir_arg(resources: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = add_arg_str("-resource-dir", mut out, at);
+    pos = add_arg_bytes(resources, mut out, pos);
+    pos = put_str("/swift_", mut out, pos);
+    pos = put_str("sta", mut out, pos);
+    put_str("tic", mut out, pos)
+}
+
+fn put_common_flags(sdk: [u8], resources: [u8], ui: [u8], mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    pos = add_arg_str("-target", mut out, pos);
+    pos = add_arg_str("wasm32-unknown-wasip1", mut out, pos);
+    pos = add_arg_str("-sdk", mut out, pos);
+    pos = add_arg_bytes(sdk, mut out, pos);
+    pos = add_resource_dir_arg(resources, mut out, pos);
+    pos = add_arg_str("-sta", mut out, pos);
+    pos = put_str("tic-stdlib", mut out, pos);
+    pos = add_arg_str("-module-cache-path", mut out, pos);
+    pos = add_arg_str(".modules", mut out, pos);
+    pos = add_arg_str("-Xfrontend", mut out, pos);
+    pos = add_arg_str("-disable-incremental-llvm-codegen", mut out, pos);
+    pos = add_arg_str("-Xfrontend", mut out, pos);
+    pos = add_arg_str("-resolved-plugin-verification", mut out, pos);
+    pos = add_arg_str("-I", mut out, pos);
+    pos = add_arg_bytes(ui, mut out, pos);
+    pos = add_arg_str("-swift-version", mut out, pos);
+    pos = add_arg_str("5", mut out, pos);
+    pos = add_arg_str("-parse-as-library", mut out, pos);
+    pos = add_arg_str("-whole-module-optimization", mut out, pos);
+    pos = add_arg_str("-enable-bare-slash-regex", mut out, pos);
+    pos = add_arg_str("-enable-experimental-feature", mut out, pos);
+    pos = add_arg_str("Extern", mut out, pos);
+    add_arg_str("-Osize", mut out, pos)
+}
+
+@export("swift_guest_exports")
+pub fn swift_guest_exports(mut out: [u8]) -> u32 {
+    write_str("uiInstall\nuiResume\nuiRender\nuiAction\nuiPaint\nuiLayout\nuiBack\nuiText", mut out)
+}
+
+@export("swift_common_flags")
+pub fn swift_common_flags(sdk: [u8], resources: [u8], ui: [u8], mut out: [u8]) -> u32 {
+    put_common_flags(sdk, resources, ui, mut out, 0u64).to_u32()
+}
+
+@export("swift_module_args")
+pub fn swift_module_args(sdk: [u8], resources: [u8], ui: [u8], sources: [u8], mut out: [u8]) -> u32 {
+    let pos = put_common_flags(sdk, resources, ui, mut out, 0u64);
+    pos = add_arg_str("-module-name", mut out, pos);
+    pos = add_arg_str("SwiftUI", mut out, pos);
+    pos = add_arg_str("-emit-module", mut out, pos);
+    pos = add_arg_str("-emit-module-path", mut out, pos);
+    pos = add_arg_str(".swiftui/SwiftUI.swiftmodule", mut out, pos);
+    pos = add_arg_str("-emit-object", mut out, pos);
+    pos = add_source_lines(sources, mut out, pos);
+    pos = add_arg_str("-o", mut out, pos);
+    pos = add_arg_str(".swiftui/SwiftUI.o", mut out, pos);
+    pos.to_u32()
+}
+
+fn add_guest_exports(mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiInstall", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiResume", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiRender", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiAction", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiPaint", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiLayout", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--export=uiBack", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    add_arg_str("--export=uiText", mut out, pos)
+}
+
+@export("swift_app_args")
+pub fn swift_app_args(sdk: [u8], resources: [u8], ui: [u8], wasm_ld: [u8], sources: [u8], mut out: [u8]) -> u32 {
+    let pos = put_common_flags(sdk, resources, ui, mut out, 0u64);
+    pos = add_arg_str("-module-name", mut out, pos);
+    pos = add_arg_str("StudioApp", mut out, pos);
+    pos = add_arg_str("-I", mut out, pos);
+    pos = add_arg_str(".swiftui", mut out, pos);
+    pos = add_arg_str(".swiftui/SwiftUI.o", mut out, pos);
+    pos = add_source_lines(sources, mut out, pos);
+    pos = add_arg_str(".swiftui/.entry.swift", mut out, pos);
+    pos = add_arg_str("-Xclang-linker", mut out, pos);
+    pos = add_arg_str("-mexec-model=reactor", mut out, pos);
+    pos = add_arg_str("-Xclang-linker", mut out, pos);
+    pos = add_arg_prefix_suffix("-resource-dir=", resources, "/clang", mut out, pos);
+    pos = add_arg_str("-Xclang-linker", mut out, pos);
+    pos = add_arg_prefix("-fuse-ld=", wasm_ld, mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--no-stack-first", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("--strip-all", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("-z", mut out, pos);
+    pos = add_arg_str("-Xlinker", mut out, pos);
+    pos = add_arg_str("stack-size=2097152", mut out, pos);
+    pos = add_guest_exports(mut out, pos);
+    pos = add_arg_str("-o", mut out, pos);
+    pos = add_arg_str(".swiftui/app.wasm", mut out, pos);
+    pos.to_u32()
+}
+
+// ---- Swift/Clang diagnostics ----------------------------------------------
+
+fn match_marker(data: [u8], i: u64) -> u64 {
+    if range_eq_str(data, i, i + 8u64, "warning:") { return 1u64 }
+    if range_eq_str(data, i, i + 6u64, "error:") { return 2u64 }
+    if range_eq_str(data, i, i + 5u64, "note:") { return 3u64 }
+    0u64
+}
+
+fn marker_len(severity: u64) -> u64 {
+    if severity == 1u64 { return 8u64 }
+    if severity == 2u64 { return 6u64 }
+    if severity == 3u64 { return 5u64 }
+    0u64
+}
+
+// Return 0 for none, or (index + 1) * 4 + severity.
+fn diagnostic_code(line: [u8]) -> u64 {
+    let n = line.len();
+    let i = 0u64;
+    while i < n {
+        if i == 0u64 || !is_word(line[i - 1u64]) {
+            let sev = match_marker(line, i);
+            if sev != 0u64 {
+                return (i + 1u64) * 4u64 + sev;
+            }
+        }
+        i = i + 1u64;
+    };
+    0u64
+}
+
+@export("diagnostic_severity")
+pub fn diagnostic_severity(line: [u8]) -> u64 {
+    let code = diagnostic_code(line);
+    if code == 0u64 { return 0u64 }
+    code % 4u64
+}
+
+fn line_has_warning(line: [u8]) -> bool {
+    let n = line.len();
+    let i = 0u64;
+    while i + 8u64 <= n {
+        if (i == 0u64 || !is_word(line[i - 1u64])) && range_eq_str(line, i, i + 8u64, "warning:") {
+            return true;
+        }
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("warning_lines")
+pub fn warning_lines(stderr: [u8], limit: u64, mut out: [u8]) -> u32 {
+    if limit == 0u64 { return write_str("", mut out) }
+    let pos = 0u64;
+    let count = 0u64;
+    let n = stderr.len();
+    let start = 0u64;
+    while start <= n && count < limit {
+        let end = line_end(stderr, start);
+        let line = stderr[start..end];
+        if line_has_warning(line) {
+            if count > 0u64 { pos = put_byte(10u8, mut out, pos) }
+            pos = put_bytes(line, mut out, pos);
+            count = count + 1u64;
+            if pos >= out.len() { break }
+        }
+        if end >= n { break }
+        start = end + 1u64;
+    };
+    pos.to_u32()
+}
+
+fn trim_right_spaces(data: [u8], start: u64, end: u64) -> u64 {
+    let e = end;
+    while e > start {
+        let c = data[e - 1u64];
+        if c == 32u8 || c == 9u8 || c == 13u8 { e = e - 1u64; } else { return e }
+    };
+    e
+}
+
+fn all_digits(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    for i in start..end {
+        if data[i] < 48u8 || data[i] > 57u8 { return false }
+    };
+    true
+}
+
+fn parse_u64(data: [u8], start: u64, end: u64) -> u64 {
+    let value = 0u64;
+    for i in start..end {
+        let digit = (data[i] - 48u8).to_u64();
+        if value > (U64_MAX - digit) / 10u64 { return U64_MAX }
+        value = value * 10u64 + digit;
+    };
+    value
+}
+
+fn last_colon(data: [u8], start: u64, end: u64) -> u64 {
+    let i = end;
+    while i > start {
+        i = i - 1u64;
+        if data[i] == 58u8 { return i }
+    };
+    U64_MAX
+}
+
+fn put_hex_byte(value: u8, mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    let hi = (value >> 4u8) & 15u8;
+    let lo = value & 15u8;
+    if hi < 10u8 { pos = put_byte(48u8 + hi, mut out, pos) } else { pos = put_byte(87u8 + hi, mut out, pos) }
+    if lo < 10u8 { pos = put_byte(48u8 + lo, mut out, pos) } else { pos = put_byte(87u8 + lo, mut out, pos) }
+    pos
+}
+
+fn put_json_string(data: [u8], start: u64, end: u64, mut out: [u8], at: u64) -> u64 {
+    let pos = put_byte(34u8, mut out, at);
+    for i in start..end {
+        let c = data[i];
+        if c == 34u8 {
+            pos = put_str("\\\"", mut out, pos);
+        } else if c == 92u8 {
+            pos = put_str("\\\\", mut out, pos);
+        } else if c == 10u8 {
+            pos = put_str("\\n", mut out, pos);
+        } else if c == 13u8 {
+            pos = put_str("\\r", mut out, pos);
+        } else if c == 9u8 {
+            pos = put_str("\\t", mut out, pos);
+        } else if c < 32u8 || c == 127u8 {
+            pos = put_str("\\u00", mut out, pos);
+            pos = put_hex_byte(c, mut out, pos);
+        } else {
+            pos = put_byte(c, mut out, pos);
+        };
+    };
+    put_byte(34u8, mut out, pos)
+}
+
+fn severity_name(sev: u64) -> str {
+    if sev == 1u64 { return "warning" }
+    if sev == 2u64 { return "error" }
+    "note"
+}
+
+fn put_diagnostic_json(line: [u8], code: u64, mut out: [u8], at: u64) -> u64 {
+    let pos = at;
+    let sev = code % 4u64;
+    let marker_index = code / 4u64 - 1u64;
+    let prefix_end = trim_right_spaces(line, 0u64, marker_index);
+    if prefix_end > 0u64 && line[prefix_end - 1u64] == 58u8 {
+        prefix_end = trim_right_spaces(line, 0u64, prefix_end - 1u64);
+    }
+    let file_start = 0u64;
+    let file_end = prefix_end;
+    let line_no = 0u64;
+    let column_no = 0u64;
+    if prefix_end > 0u64 {
+        let c_last = last_colon(line, 0u64, prefix_end);
+        if c_last != U64_MAX && all_digits(line, c_last + 1u64, prefix_end) {
+            let v_last = parse_u64(line, c_last + 1u64, prefix_end);
+            let c_prev = last_colon(line, 0u64, c_last);
+            if c_prev != U64_MAX && all_digits(line, c_prev + 1u64, c_last) {
+                line_no = parse_u64(line, c_prev + 1u64, c_last);
+                column_no = v_last;
+                file_end = c_prev;
+            } else {
+                line_no = v_last;
+                file_end = c_last;
+            };
+        };
+    }
+    let msg_start = marker_index + marker_len(sev);
+    while msg_start < line.len() && (line[msg_start] == 32u8 || line[msg_start] == 9u8) {
+        msg_start = msg_start + 1u64;
+    }
+    let msg_end = trim_right_spaces(line, msg_start, line.len());
+    pos = put_str("{\"severity\":\"", mut out, pos);
+    pos = put_str(severity_name(sev), mut out, pos);
+    pos = put_str("\",\"file\":", mut out, pos);
+    pos = put_json_string(line, file_start, file_end, mut out, pos);
+    pos = put_str(",\"line\":", mut out, pos);
+    pos = put_u64(line_no, mut out, pos);
+    pos = put_str(",\"column\":", mut out, pos);
+    pos = put_u64(column_no, mut out, pos);
+    pos = put_str(",\"message\":", mut out, pos);
+    pos = put_json_string(line, msg_start, msg_end, mut out, pos);
+    put_byte(125u8, mut out, pos)
+}
+
+@export("parse_diagnostics")
+pub fn parse_diagnostics(stderr: [u8], mut out: [u8]) -> u32 {
+    let pos = put_byte(91u8, mut out, 0u64);
+    let count = 0u64;
+    let n = stderr.len();
+    let start = 0u64;
+    while start <= n {
+        let end = line_end(stderr, start);
+        let line = stderr[start..end];
+        let code = diagnostic_code(line);
+        if code != 0u64 {
+            if count > 0u64 { pos = put_byte(44u8, mut out, pos) }
+            pos = put_diagnostic_json(line, code, mut out, pos);
+            count = count + 1u64;
+            if pos >= out.len() { break }
+        }
+        if end >= n { break }
+        start = end + 1u64;
+    };
+    pos = put_byte(93u8, mut out, pos);
+    pos.to_u32()
+}

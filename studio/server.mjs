@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { httpGateway } from '../runtime/http.mjs'
 import { publicIssuers } from '../runtime/android/issuers.mjs'
-import { network, networkCall } from '../runtime/http-protocol.mjs'
+import makeStudioServerCore from '../runtime/wasm/studio-server-core.mjs'
 import { agentBridge } from './agent/bridge.mjs'
 import { compile, capabilities } from './build/runner.mjs'
 import { exportProjects } from './export/projects.mjs'
@@ -15,19 +15,21 @@ import { studioAssets } from './host/assets.mjs'
 import { deviceRoutes } from './host/device.mjs'
 import { emulatorRoutes } from './host/emulator.mjs'
 
+const core=makeStudioServerCore({})
+const JSON_TYPE=core.json_content_type()
+
 function json(res,data,status=200) {
-  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'}).end(JSON.stringify(data))
+  res.writeHead(status,{'Content-Type':JSON_TYPE}).end(JSON.stringify(data))
 }
 async function payload(req,file) {
-  const type=file?'application/zip':'application/json'
-  if(req.headers['content-type']?.split(';')[0]!==type)throw new Problem('Expected '+type,415)
-  const limit=file?16*1024*1024:3*1024*1024
-  if(Number(req.headers['content-length'])>limit)throw new Problem('Request too large.',413)
+  const type=core.expected_content_type(file)
+  if(!core.content_type_matches(req.headers['content-type']??'',type))throw new Problem('Expected '+type,415)
+  if(!core.declared_length_ok(req.headers['content-length']??'',file))throw new Problem('Request too large.',413)
   let size=0
   const chunks=[]
   for await(const chunk of req) {
     size+=chunk.length
-    if(size>limit)throw new Problem('Request too large.',413)
+    if(!core.payload_size_ok(size,file))throw new Problem('Request too large.',413)
     chunks.push(chunk)
   }
   const bytes=Buffer.concat(chunks)
@@ -39,7 +41,7 @@ async function payload(req,file) {
   throw new Problem('Invalid JSON request.')
 }
 function download(res,bytes,name,type='application/octet-stream') {
-  if(name)res.setHeader('Content-Disposition','attachment; filename="'+name.replace(/[^. a-zA-Z0-9_-]/g,'_')+'"')
+  if(name)res.setHeader('Content-Disposition',core.download_disposition(name))
   res.writeHead(200,{'Content-Type':type,'Content-Length':bytes.byteLength})
   res.end(bytes)
 }
@@ -52,72 +54,66 @@ export async function startStudio({port=4180,assets,agent=true}={}) {
   const emulator=emulatorRoutes(store,devices)
   const stop=new AbortController()
   let running=0,bridge,gateway
-  const local=(req,must=true)=>networkCall(request=>network.is_local(request,port,must),req)
+  const local=(req,must=true)=>core.local_request_ok(req.headers.host??'',req.headers.origin??'',port,must)
   const server=createServer({requestTimeout:30000,maxHeaderSize:16384},async(req,res)=>{
-    res.setHeader('X-Content-Type-Options','nosniff')
-    res.setHeader('Cross-Origin-Resource-Policy','same-origin')
-    res.setHeader('X-Frame-Options','DENY')
-    res.setHeader('Cache-Control','no-store')
-    res.setHeader('Referrer-Policy','no-referrer')
-    res.setHeader('Permissions-Policy','geolocation=(),camera=(),microphone=()')
+    for(const header of core.security_headers().split('\r\n')) {
+      const colon=header.indexOf(':')
+      if(colon>0)res.setHeader(header.slice(0,colon),header.slice(colon+1).trim())
+    }
     if(!local(req,false))return res.writeHead(403).end()
     // No app-host access to remote scripts or arbitrary sockets. The Web Sim
     // HTTP gateway applies the simulator's own public-network restrictions.
-    res.setHeader('Content-Security-Policy',[
-      "default-src 'none'","base-uri 'none'","form-action 'none'","frame-ancestors 'none'",
-      "script-src 'self' 'wasm-unsafe-eval'","style-src 'self' 'unsafe-inline'","img-src 'self' blob: data:",
-      "worker-src 'self'","font-src 'self' data:","connect-src 'self' ws://"+req.headers.host,
-    ].join('; '))
+    res.setHeader('Content-Security-Policy',core.content_security_policy(req.headers.host??''))
     const cancel=new AbortController()
     const signal=AbortSignal.any([stop.signal,cancel.signal])
     res.on('close',()=>{if(!res.writableEnded)cancel.abort()})
     try {
       const url=new URL(req.url,'http://'+req.headers.host)
       const path=url.pathname
-      if(req.method==='GET'||req.method==='HEAD') {
-        const file=files.get(path==='/'?'/index.html':path)
-        if(file)return download(res,file.bytes,null,file.type)
-        if(path==='/studio/tools')return json(res,tools)
-        const template=path.match(/^\/studio\/template\/([a-z]+)$/)
-        if(template)return json(res,await getTemplate(template[1]))
-        if(path==='/api/android/public-issuers') {
-          if(req.headers['x-web-sim-runtime']!=='android')throw new Problem('Bad client.',403)
+      const method=core.method_kind(req.method)
+      if(method===1) {
+        const route=core.route_key(req.method,path)
+        if(route==='static') {
+          const filePath=core.static_path(path)
+          const file=filePath?files.get(filePath):null
+          if(file)return download(res,file.bytes,null,file.type??core.mime_type(filePath))
+        } else if(route==='tools') return json(res,tools)
+        else if(route==='template') return json(res,await getTemplate(core.route_param(path)))
+        else if(route==='issuers') {
+          if(!core.runtime_header_ok(req.headers['x-web-sim-runtime']??''))throw new Problem('Bad client.',403)
           const issuers=publicIssuers()
           return issuers?json(res,issuers):res.writeHead(204).end()
-        }
-        const compileOutput=path.match(/^\/studio\/output\/([a-f0-9]{36})$/)
-        if(compileOutput){
-          const {bytes,filename}=store.get(compileOutput[1])
+        } else if(route==='output') {
+          const {bytes,filename}=store.get(core.route_param(path))
           return download(res,bytes,filename)
-        }
-        const swift=path.match(/^\/builds\/studio-([a-f0-9]{36})\/app\.wasm$/)
-        if(swift) {
-          const out=store.get(swift[1])
+        } else if(route==='wasm') {
+          const out=store.get(core.route_param(path))
           if(out.format==='wasm')return download(res,out.bytes,null,'application/wasm')
         }
         throw new Problem('Not found.',404)
       }
-      if(req.method!=='POST'||!local(req))throw new Problem('Use the local Studio page.',403)
-      if(path===network.gateway_path())return await gateway(req,res)
-      if(req.headers['x-studio-action']!=='1')throw new Problem('Missing Studio request header.',403)
-      const data=await payload(req,path==='/studio/import/zip')
-      if(path==='/studio/import/zip'||path==='/studio/import/github') {
-        const project=path.endsWith('/zip')?importArchive(data,{folder:url.searchParams.get('folder')??''}):
+      if(method!==2||!local(req))throw new Problem('Use the local Studio page.',403)
+      const route=core.route_key(req.method,path)
+      if(route==='gateway')return await gateway(req,res)
+      if(!core.action_header_ok(req.headers['x-studio-action']??''))throw new Problem('Missing Studio request header.',403)
+      const data=await payload(req,route==='import_zip')
+      if(route==='import_zip'||route==='import_github') {
+        const project=route==='import_zip'?importArchive(data,{folder:url.searchParams.get('folder')??''}):
           await importGitHub({repo:data.repo,ref:data.ref,folder:data.folder,signal})
         return json(res,{...checkedProject(project),warnings:project.warnings,source:project.source})
       }
-      if(path==='/studio/export') {
+      if(route==='export') {
         const project=checkedProject(data.project)
         const zip=await exportProjects(project)
         return download(res,zip,project.app.name+'.zip','application/zip')
       }
-      if(path==='/studio/build'||path==='/studio/bundle') {
-        const bundle=path==='/studio/bundle'
+      if(route==='build'||route==='bundle') {
+        const bundle=route==='bundle'
         if(bundle&&data.confirm!==true)throw new Problem('Confirm the App Bundle build first.',403)
         const platform=bundle?'android':data.platform
         if(!tools.sandbox)throw new Problem(tools.detail,503)
         if(bundle&&!tools.android.bundle)throw new Problem('Install bundletool and restart Studio to build an Android App Bundle.',503)
-        if(running>=3)throw new Problem('All local build slots are busy. Try again shortly.',429)
+        if(running>=core.max_running_builds())throw new Problem('All local build slots are busy. Try again shortly.',429)
         const project=checkedProject(data.project)
         const start=performance.now()
         running++
@@ -127,15 +123,19 @@ export async function startStudio({port=4180,assets,agent=true}={}) {
           return json(res,store.save(output,project.app,platform,Math.round(performance.now()-start)))
         }finally{running--}
       }
-      if(['/studio/devices','/studio/install','/studio/xcode'].includes(path)) {
+      if(route==='devices'||route==='install'||route==='xcode') {
         return json(res,await devices.execute(path,data,signal))
       }
       throw new Problem('Unknown Studio operation.',404)
     }catch(error){
       if(signal.aborted||res.destroyed||res.headersSent)return res.end()
-      const status=Number.isInteger(error.status)&&error.status>=400&&error.status<=599?error.status:400
-      return json(res,{error:String(error.message||'Request failed.').slice(0,4096),tool:error.tool,
-        diagnostics:error.diagnostics},status)
+      const status=core.error_status(Number.isInteger(error.status)?error.status:0)
+      const message=core.error_message(String(error.message||'Request failed.'))
+      const hasTool=error.tool!==undefined, hasDiagnostics=error.diagnostics!==undefined
+      const body=hasTool||hasDiagnostics
+        ?core.json_error_detail(message,hasTool,String(error.tool??''),hasDiagnostics,String(error.diagnostics??''))
+        :core.json_error(message)
+      return res.writeHead(status,{'Content-Type':JSON_TYPE}).end(body)
     }
   })
   server.listen(port,'127.0.0.1')

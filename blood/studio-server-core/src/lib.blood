@@ -1,0 +1,1223 @@
+// Pure zero-unsafe, zero-host-import Studio server helpers for Web Sim.
+// Extracted from studio/server.mjs (and the asset/MIME decisions it uses):
+// route matching and parameter extraction, asset-path security and traversal
+// checks, MIME classification, local host/origin and studio-header validation,
+// payload validation, download filename sanitizing, and JSON/SSE response
+// formatting.
+namespace studio_server_core;
+
+// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s);
+}
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
+}
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data);
+}
+
+
+@inline(never)
+priv fn sz_bytes_text(data: [u8]) -> str {
+    std.bytes.to_str(data) ?? ""
+}
+
+@inline(never)
+priv fn sz_parse_decimal(text: str) -> f64 {
+    let n = text.len();
+    let i = 0u64;
+    let neg = false;
+    if i < n && text.byte(i) == 45u8 {
+        neg = true;
+        i = i + 1u64;
+    } else if i < n && text.byte(i) == 43u8 {
+        i = i + 1u64;
+    };
+    let mant = 0.0f64;
+    let scale = 0u64;
+    let digits = 0u64;
+    while i < n {
+        let c = text.byte(i);
+        if c >= 48u8 && c <= 57u8 {
+            mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+            digits = digits + 1u64;
+            i = i + 1u64;
+        } else {
+            break;
+        };
+    };
+    if i < n && text.byte(i) == 46u8 {
+        i = i + 1u64;
+        while i < n {
+            let c = text.byte(i);
+            if c >= 48u8 && c <= 57u8 {
+                mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+                scale = scale + 1u64;
+                digits = digits + 1u64;
+                i = i + 1u64;
+            } else {
+                break;
+            };
+        };
+    };
+    if digits == 0u64 { return 0.0f64 }
+    let exp_neg = false;
+    let exp_abs = 0u64;
+    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        i = i + 1u64;
+        if i < n && text.byte(i) == 45u8 {
+            exp_neg = true;
+            i = i + 1u64;
+        } else if i < n && text.byte(i) == 43u8 {
+            i = i + 1u64;
+        };
+        while i < n {
+            let c = text.byte(i);
+            if c >= 48u8 && c <= 57u8 {
+                if exp_abs < 10000u64 { exp_abs = exp_abs * 10u64 + (c - 48u8).to_u64() };
+                i = i + 1u64;
+            } else {
+                break;
+            };
+        };
+    };
+    let net = 0i64;
+    if exp_neg { net = 0i64 - exp_abs.to_i64() } else { net = exp_abs.to_i64() };
+    net = net - scale.to_i64();
+    let result = mant;
+    if net > 0i64 {
+        let k = 0i64;
+        while k < net && k < 400i64 {
+            result = result * 10.0f64;
+            k = k + 1i64;
+        };
+    } else {
+        let k = 0i64;
+        while k > net && k > -400i64 {
+            result = result / 10.0f64;
+            k = k - 1i64;
+        };
+    };
+    if neg { 0.0f64 - result } else { result }
+}
+
+const MAX_JSON_PAYLOAD: u64 = 3145728u64;
+const MAX_FILE_PAYLOAD: u64 = 16777216u64;
+const MAX_RUNNING_BUILDS: u64 = 3u64;
+const ERROR_LIMIT: u64 = 4096u64;
+
+// Route identifiers. Keep in sync with route_name and route_kind.
+const ROUTE_NOT_FOUND: u64 = 0u64;
+const ROUTE_STATIC: u64 = 1u64;
+const ROUTE_TOOLS: u64 = 2u64;
+const ROUTE_TEMPLATE: u64 = 3u64;
+const ROUTE_ISSUERS: u64 = 4u64;
+const ROUTE_OUTPUT: u64 = 5u64;
+const ROUTE_WASM: u64 = 6u64;
+const ROUTE_GATEWAY: u64 = 7u64;
+const ROUTE_IMPORT_ZIP: u64 = 8u64;
+const ROUTE_IMPORT_GITHUB: u64 = 9u64;
+const ROUTE_EXPORT: u64 = 10u64;
+const ROUTE_BUILD: u64 = 11u64;
+const ROUTE_BUNDLE: u64 = 12u64;
+const ROUTE_DEVICES: u64 = 13u64;
+const ROUTE_INSTALL: u64 = 14u64;
+const ROUTE_XCODE: u64 = 15u64;
+
+// ---------------------------------------------------------------------------
+// Output and comparison helpers
+
+@inline(never)
+priv fn put_out(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+@inline(never)
+priv fn put_range(data: [u8], start: u64, end: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let stop = if end > data.len() { data.len() } else { end };
+    let i = start;
+    while i < stop && p < out.len() {
+        out[p] = data[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+@inline(never)
+priv fn put_str(text: str, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < text.len() && p < out.len() {
+        out[p] = text.byte(i);
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+@inline(never)
+priv fn put_u64_dec(value: u64, mut out: [u8], pos: u64) -> u64 {
+    if value == 0u64 { return put_out(mut out, pos, 48u8) }
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8();
+        n = n + 1u64;
+        v = v / 10u64;
+    };
+    let p = pos;
+    let i = n;
+    while i > 0u64 {
+        i = i - 1u64;
+        p = put_out(mut out, p, digits[i]);
+    };
+    p
+}
+
+@inline(never)
+priv fn write_str(text: str, mut out: [u8]) -> u32 {
+    put_str(text, mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn write_range(data: [u8], start: u64, end: u64, mut out: [u8]) -> u32 {
+    put_range(data, start, end, mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
+    put_range(data, 0u64, data.len(), mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn range_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn eq_text(data: [u8], target: str) -> bool {
+    range_eq_str(data, 0u64, data.len(), target)
+}
+
+@inline(never)
+priv fn range_eq_lower(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        let c = data[start + i];
+        let lower = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c };
+        if lower != target.byte(i) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn data_eq_buf(data: [u8], buf: [u8], len: u64) -> bool {
+    if data.len() != len { return false }
+    for i in 0..len {
+        if data[i] != buf[i] { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+// ---------------------------------------------------------------------------
+// Server constants and payload limits
+
+@export("gateway_path")
+pub fn gateway_path(mut out: [u8]) -> u32 {
+    write_str("/api/http", mut out)
+}
+
+@export("method_kind")
+pub fn method_kind(method: [u8]) -> u64 {
+    if eq_text(method, "GET") || eq_text(method, "HEAD") { return 1u64 }
+    if eq_text(method, "POST") { return 2u64 }
+    0u64
+}
+
+@export("method_allowed")
+pub fn method_allowed(method: [u8]) -> bool {
+    method_kind(method) != 0u64
+}
+
+@export("max_json_payload")
+pub fn max_json_payload() -> u64 {
+    MAX_JSON_PAYLOAD
+}
+
+@export("max_file_payload")
+pub fn max_file_payload() -> u64 {
+    MAX_FILE_PAYLOAD
+}
+
+@export("max_running_builds")
+pub fn max_running_builds() -> u64 {
+    MAX_RUNNING_BUILDS
+}
+
+@export("error_limit")
+pub fn error_limit() -> u64 {
+    ERROR_LIMIT
+}
+
+@export("json_content_type")
+pub fn json_content_type(mut out: [u8]) -> u32 {
+    write_str("application/json; charset=utf-8", mut out)
+}
+
+@export("default_content_type")
+pub fn default_content_type(mut out: [u8]) -> u32 {
+    write_str("application/octet-stream", mut out)
+}
+
+@export("zip_content_type")
+pub fn zip_content_type(mut out: [u8]) -> u32 {
+    write_str("application/zip", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Route matching and parameter extraction
+
+@inline(never)
+priv fn is_lower_alpha(c: u8) -> bool {
+    c >= 97u8 && c <= 122u8
+}
+
+@inline(never)
+priv fn is_lower_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+@inline(never)
+priv fn all_lower_alpha(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end > data.len() { return false }
+    for i in start..end {
+        if !is_lower_alpha(data[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn all_lower_hex(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end > data.len() { return false }
+    for i in start..end {
+        if !is_lower_hex(data[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn template_match(path: [u8]) -> bool {
+    if path.len() <= 17u64 { return false }
+    if !range_eq_str(path, 0u64, 17u64, "/studio/template/") { return false }
+    all_lower_alpha(path, 17u64, path.len())
+}
+
+@inline(never)
+priv fn output_match(path: [u8]) -> bool {
+    if path.len() != 51u64 { return false }
+    if !range_eq_str(path, 0u64, 15u64, "/studio/output/") { return false }
+    all_lower_hex(path, 15u64, 51u64)
+}
+
+@inline(never)
+priv fn wasm_match(path: [u8]) -> bool {
+    if path.len() != 60u64 { return false }
+    if !range_eq_str(path, 0u64, 15u64, "/builds/studio-") { return false }
+    if !all_lower_hex(path, 15u64, 51u64) { return false }
+    range_eq_str(path, 51u64, 60u64, "/app.wasm")
+}
+
+@inline(never)
+priv fn starts_with_str(data: [u8], target: str) -> bool {
+    if data.len() < target.len() { return false }
+    range_eq_str(data, 0u64, target.len(), target)
+}
+
+@inline(never)
+priv fn get_route_impl(path: [u8]) -> u64 {
+    if eq_text(path, "/studio/tools") { return ROUTE_TOOLS }
+    if template_match(path) { return ROUTE_TEMPLATE }
+    if eq_text(path, "/api/android/public-issuers") { return ROUTE_ISSUERS }
+    if output_match(path) { return ROUTE_OUTPUT }
+    if wasm_match(path) { return ROUTE_WASM }
+    if starts_with_str(path, "/studio/") || starts_with_str(path, "/api/") ||
+       starts_with_str(path, "/builds/") {
+        return ROUTE_NOT_FOUND
+    }
+    if path_is_safe(path) { return ROUTE_STATIC }
+    ROUTE_NOT_FOUND
+}
+
+@inline(never)
+priv fn post_route_impl(path: [u8]) -> u64 {
+    if eq_text(path, "/api/http") { return ROUTE_GATEWAY }
+    if eq_text(path, "/studio/import/zip") { return ROUTE_IMPORT_ZIP }
+    if eq_text(path, "/studio/import/github") { return ROUTE_IMPORT_GITHUB }
+    if eq_text(path, "/studio/export") { return ROUTE_EXPORT }
+    if eq_text(path, "/studio/build") { return ROUTE_BUILD }
+    if eq_text(path, "/studio/bundle") { return ROUTE_BUNDLE }
+    if eq_text(path, "/studio/devices") { return ROUTE_DEVICES }
+    if eq_text(path, "/studio/install") { return ROUTE_INSTALL }
+    if eq_text(path, "/studio/xcode") { return ROUTE_XCODE }
+    ROUTE_NOT_FOUND
+}
+
+@export("get_route")
+pub fn get_route(path: [u8]) -> u64 {
+    get_route_impl(path)
+}
+
+@export("post_route")
+pub fn post_route(path: [u8]) -> u64 {
+    post_route_impl(path)
+}
+
+@export("route_kind")
+pub fn route_kind(method: [u8], path: [u8]) -> u64 {
+    let kind = method_kind(method);
+    if kind == 1u64 { return get_route_impl(path) }
+    if kind == 2u64 { return post_route_impl(path) }
+    ROUTE_NOT_FOUND
+}
+
+@inline(never)
+priv fn route_name_str(kind: u64) -> str {
+    if kind == ROUTE_TOOLS { return "tools" }
+    if kind == ROUTE_TEMPLATE { return "template" }
+    if kind == ROUTE_ISSUERS { return "issuers" }
+    if kind == ROUTE_OUTPUT { return "output" }
+    if kind == ROUTE_WASM { return "wasm" }
+    if kind == ROUTE_GATEWAY { return "gateway" }
+    if kind == ROUTE_IMPORT_ZIP { return "import_zip" }
+    if kind == ROUTE_IMPORT_GITHUB { return "import_github" }
+    if kind == ROUTE_EXPORT { return "export" }
+    if kind == ROUTE_BUILD { return "build" }
+    if kind == ROUTE_BUNDLE { return "bundle" }
+    if kind == ROUTE_DEVICES { return "devices" }
+    if kind == ROUTE_INSTALL { return "install" }
+    if kind == ROUTE_XCODE { return "xcode" }
+    "not_found"
+}
+
+@inline(never)
+priv fn put_route_name(kind: u64, mut out: [u8], pos: u64) -> u64 {
+    if kind == ROUTE_STATIC {
+        let p = put_str("sta", mut out, pos);
+        return put_str("tic", mut out, p)
+    };
+    put_str(route_name_str(kind), mut out, pos)
+}
+
+@export("route_name")
+pub fn route_name(kind: u64, mut out: [u8]) -> u32 {
+    put_route_name(kind, mut out, 0u64).to_u32()
+}
+
+@export("route_key")
+pub fn route_key(method: [u8], path: [u8], mut out: [u8]) -> u32 {
+    put_route_name(route_kind(method, path), mut out, 0u64).to_u32()
+}
+
+@export("route_param")
+pub fn route_param(path: [u8], mut out: [u8]) -> u32 {
+    if template_match(path) { return write_range(path, 17u64, path.len(), mut out) }
+    if output_match(path) { return write_range(path, 15u64, 51u64, mut out) }
+    if wasm_match(path) { return write_range(path, 15u64, 51u64, mut out) }
+    0u32
+}
+
+@export("template_id")
+pub fn template_id(path: [u8], mut out: [u8]) -> u32 {
+    if template_match(path) { return write_range(path, 17u64, path.len(), mut out) }
+    0u32
+}
+
+@export("output_id")
+pub fn output_id(path: [u8], mut out: [u8]) -> u32 {
+    if output_match(path) { return write_range(path, 15u64, 51u64, mut out) }
+    0u32
+}
+
+@export("build_id")
+pub fn build_id(path: [u8], mut out: [u8]) -> u32 {
+    if wasm_match(path) { return write_range(path, 15u64, 51u64, mut out) }
+    0u32
+}
+
+@export("route_is_get")
+pub fn route_is_get(kind: u64) -> bool {
+    kind >= ROUTE_STATIC && kind <= ROUTE_WASM
+}
+
+@export("route_is_post")
+pub fn route_is_post(kind: u64) -> bool {
+    kind >= ROUTE_GATEWAY && kind <= ROUTE_XCODE
+}
+
+@export("route_known")
+pub fn route_known(kind: u64) -> bool {
+    kind >= ROUTE_STATIC && kind <= ROUTE_XCODE
+}
+
+// ---------------------------------------------------------------------------
+// Static path security, traversal checks and MIME classification
+
+@inline(never)
+priv fn hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i32() }
+    else if c >= 65u8 && c <= 70u8 { ((c - 55u8)).to_i32() }
+    else if c >= 97u8 && c <= 102u8 { ((c - 87u8)).to_i32() }
+    else { -1i32 }
+}
+
+// Decode one percent-encoded pass. Strict mode rejects malformed escapes;
+// lenient mode copies a lone percent sign (used for the second decode check).
+@inline(never)
+priv fn decode_path_once(data: [u8], start: u64, end: u64, strict: bool, mut out: [u8]) -> i64 {
+    let p = 0u64;
+    let i = start;
+    while i < end {
+        let c = data[i];
+        if c == 37u8 {
+            let ok = i + 2u64 < end;
+            if ok {
+                let hi = hex_nibble(data[i + 1u64]);
+                let lo = hex_nibble(data[i + 2u64]);
+                if hi >= 0i32 && lo >= 0i32 {
+                    if p >= out.len() { return -1i64 }
+                    out[p] = (hi * 16 + lo).to_u8();
+                    p = p + 1u64;
+                    i = i + 3u64;
+                } else if strict {
+                    return -1i64
+                } else {
+                    if p >= out.len() { return -1i64 }
+                    out[p] = c;
+                    p = p + 1u64;
+                    i = i + 1u64;
+                }
+            } else if strict {
+                return -1i64
+            } else {
+                if p >= out.len() { return -1i64 }
+                out[p] = c;
+                p = p + 1u64;
+                i = i + 1u64;
+            }
+        } else {
+            if p >= out.len() { return -1i64 }
+            out[p] = c;
+            p = p + 1u64;
+            i = i + 1u64;
+        };
+    };
+    p.to_i64()
+}
+
+@inline(never)
+priv fn decoded_path_safe(data: [u8], len: u64) -> bool {
+    if len == 0u64 || len > data.len() { return false }
+    if data[0] != 47u8 { return false }
+    let seg_start = 1u64;
+    let i = 1u64;
+    while i <= len {
+        if i < len && data[i] != 47u8 {
+            let c = data[i];
+            if c < 32u8 || c == 127u8 || c == 0u8 || c == 92u8 ||
+               c == 63u8 || c == 35u8 {
+                return false
+            }
+        } else {
+            let seg_len = i - seg_start;
+            if seg_len == 0u64 {
+                if i < len { return false }
+            } else if data[seg_start] == 46u8 {
+                return false
+            };
+            seg_start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    true
+}
+
+@inline(never)
+priv fn path_is_safe(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > 4096u64 { return false }
+    if !decoded_path_safe(raw, raw.len()) { return false }
+    let first = [0u8; 4096];
+    let n1 = decode_path_once(raw, 0u64, raw.len(), true, mut first);
+    if n1 < 0i64 { return false }
+    let l1 = n1.to_u64();
+    if !decoded_path_safe(first, l1) { return false }
+    let second = [0u8; 4096];
+    let n2 = decode_path_once(first, 0u64, l1, false, mut second);
+    if n2 < 0i64 { return false }
+    let l2 = n2.to_u64();
+    decoded_path_safe(second, l2)
+}
+
+@export("safe_static_path")
+pub fn safe_static_path(path: [u8]) -> bool {
+    path_is_safe(path)
+}
+
+@export("safe_path")
+pub fn safe_path(path: [u8]) -> bool {
+    path_is_safe(path)
+}
+
+@export("path_safe")
+pub fn path_safe(path: [u8]) -> bool {
+    path_is_safe(path)
+}
+
+@export("static_path")
+pub fn static_path(path: [u8], mut out: [u8]) -> u32 {
+    if !path_is_safe(path) { return 0u32 }
+    if path.len() == 1u64 && path[0] == 47u8 {
+        return write_str("/index.html", mut out)
+    }
+    write_bytes(path, mut out)
+}
+
+@export("resolve_static_path")
+pub fn resolve_static_path(path: [u8], mut out: [u8]) -> u32 {
+    if !path_is_safe(path) { return 0u32 }
+    if path.len() == 1u64 && path[0] == 47u8 {
+        return write_str("/index.html", mut out)
+    }
+    write_bytes(path, mut out)
+}
+
+@export("percent_decode")
+pub fn percent_decode(path: [u8], mut out: [u8]) -> u32 {
+    let n = decode_path_once(path, 0u64, path.len(), false, mut out);
+    if n < 0i64 { return 0u32 }
+    n.to_u32()
+}
+
+@inline(never)
+priv fn extension_bounds(path: [u8]) -> (u64, u64) {
+    let n = path.len();
+    if n == 0u64 { return (0u64, 0u64) }
+    let slash = 0u64;
+    let i = 0u64;
+    while i < n {
+        if path[i] == 47u8 { slash = i + 1u64 }
+        i = i + 1u64
+    };
+    let dot = n;
+    let j = slash;
+    while j < n {
+        if path[j] == 46u8 { dot = j }
+        j = j + 1u64
+    };
+    if dot < n { (dot, n) } else { (0u64, 0u64) }
+}
+
+@export("extension_of")
+pub fn extension_of(path: [u8], mut out: [u8]) -> u32 {
+    let (dot, end) = extension_bounds(path);
+    if end == 0u64 { return 0u32 }
+    let start = dot + 1u64;
+    let p = 0u64;
+    let i = start;
+    while i < end {
+        let c = path[i];
+        let lower = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c };
+        p = put_out(mut out, p, lower);
+        i = i + 1u64
+    };
+    p.to_u32()
+}
+
+@export("mime_type")
+pub fn mime_type(path: [u8], mut out: [u8]) -> u32 {
+    let (start, end) = extension_bounds(path);
+    if range_eq_lower(path, start, end, ".js") {
+        return write_str("text/javascript; charset=utf-8", mut out)
+    }
+    if range_eq_lower(path, start, end, ".css") {
+        return write_str("text/css; charset=utf-8", mut out)
+    }
+    if range_eq_lower(path, start, end, ".html") {
+        return write_str("text/html; charset=utf-8", mut out)
+    }
+    if range_eq_lower(path, start, end, ".woff2") {
+        return write_str("font/woff2", mut out)
+    }
+    if range_eq_lower(path, start, end, ".wasm") {
+        return write_str("application/wasm", mut out)
+    }
+    if range_eq_lower(path, start, end, ".svg") {
+        return write_str("image/svg+xml", mut out)
+    }
+    write_str("application/octet-stream", mut out)
+}
+
+@export("content_type_for")
+pub fn content_type_for(path: [u8], mut out: [u8]) -> u32 {
+    mime_type(path, mut out)
+}
+
+@export("mime_for")
+pub fn mime_for(path: [u8], mut out: [u8]) -> u32 {
+    mime_type(path, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Local host/origin authentication and studio request headers
+
+@inline(never)
+priv fn build_host(expected: str, port: u64, mut buf: [u8]) -> u64 {
+    let p = put_str(expected, mut buf, 0u64);
+    put_u64_dec(port, mut buf, p)
+}
+
+@inline(never)
+priv fn host_matches(host: [u8], port: u64) -> bool {
+    let buf = [0u8; 64];
+    let n = build_host("127.0.0.1:", port, mut buf);
+    if data_eq_buf(host, buf, n) { return true }
+    let m = build_host("localhost:", port, mut buf);
+    data_eq_buf(host, buf, m)
+}
+
+@export("local_host_ok")
+pub fn local_host_ok(host: [u8], port: u64) -> bool {
+    host_matches(host, port)
+}
+
+@export("origin_matches")
+pub fn origin_matches(host: [u8], origin: [u8]) -> bool {
+    if host.len() > 480u64 { return false }
+    let buf = [0u8; 512];
+    let n = put_str("http://", mut buf, 0u64);
+    let p = put_range(host, 0u64, host.len(), mut buf, n);
+    data_eq_buf(origin, buf, p)
+}
+
+@export("local_origin_ok")
+pub fn local_origin_ok(host: [u8], origin: [u8], require_origin: bool) -> bool {
+    if origin.len() == 0u64 { return !require_origin }
+    origin_matches(host, origin)
+}
+
+@export("local_request_ok")
+pub fn local_request_ok(host: [u8], origin: [u8], port: u64, require_origin: bool) -> bool {
+    host_matches(host, port) && local_origin_ok(host, origin, require_origin)
+}
+
+@export("local_allowed")
+pub fn local_allowed(host: [u8], origin: [u8], port: u64, require_origin: bool) -> bool {
+    host_matches(host, port) && local_origin_ok(host, origin, require_origin)
+}
+
+@export("is_local_request")
+pub fn is_local_request(host: [u8], origin: [u8], port: u64, require_origin: bool) -> bool {
+    host_matches(host, port) && local_origin_ok(host, origin, require_origin)
+}
+
+@export("runtime_header_ok")
+pub fn runtime_header_ok(value: [u8]) -> bool {
+    eq_text(value, "android")
+}
+
+@export("action_header_ok")
+pub fn action_header_ok(value: [u8]) -> bool {
+    eq_text(value, "1")
+}
+
+@export("issuer_request_ok")
+pub fn issuer_request_ok(host: [u8], origin: [u8], port: u64, runtime: [u8]) -> bool {
+    local_request_ok(host, origin, port, false) && runtime_header_ok(runtime)
+}
+
+@export("post_authorized")
+pub fn post_authorized(host: [u8], origin: [u8], port: u64, action: [u8], path: [u8]) -> bool {
+    if !local_request_ok(host, origin, port, true) { return false }
+    if eq_text(path, "/api/http") { return true }
+    action_header_ok(action)
+}
+
+@export("upgrade_allowed")
+pub fn upgrade_allowed(host: [u8], origin: [u8], port: u64, path: [u8]) -> bool {
+    if eq_text(path, "/studio/debug") || eq_text(path, "/studio/emulator") {
+        return local_request_ok(host, origin, port, true)
+    }
+    local_request_ok(host, origin, port, false)
+}
+
+// ---------------------------------------------------------------------------
+// Request payload validation
+
+@export("expected_content_type")
+pub fn expected_content_type(is_file: bool, mut out: [u8]) -> u32 {
+    if is_file { return write_str("application/zip", mut out) }
+    write_str("application/json", mut out)
+}
+
+@export("payload_limit")
+pub fn payload_limit(is_file: bool) -> u64 {
+    if is_file { MAX_FILE_PAYLOAD } else { MAX_JSON_PAYLOAD }
+}
+
+@inline(never)
+priv fn content_type_prefix_matches(header: [u8], expected: [u8]) -> bool {
+    let end = 0u64;
+    while end < header.len() && header[end] != 59u8 { end = end + 1u64 };
+    if end != expected.len() { return false }
+    for i in 0..end {
+        if header[i] != expected[i] { return false }
+    };
+    true
+}
+
+@export("content_type_matches")
+pub fn content_type_matches(header: [u8], expected: [u8]) -> bool {
+    content_type_prefix_matches(header, expected)
+}
+
+@export("content_type_allowed")
+pub fn content_type_allowed(header: [u8], is_file: bool) -> bool {
+    let end = 0u64;
+    while end < header.len() && header[end] != 59u8 { end = end + 1u64 };
+    if is_file { range_eq_str(header, 0u64, end, "application/zip") }
+    else { range_eq_str(header, 0u64, end, "application/json") }
+}
+
+@export("declared_length_ok")
+pub fn declared_length_ok(header: [u8], is_file: bool) -> bool {
+    let limit = payload_limit(is_file);
+    let start = 0u64;
+    let end = header.len();
+    while start < end && is_space(header[start]) { start = start + 1u64 };
+    while end > start && is_space(header[end - 1u64]) { end = end - 1u64 };
+    if start >= end { return true }
+    if header[start] == 45u8 { return true }
+    let i = start;
+    if header[i] == 43u8 { i = i + 1u64 };
+    if i >= end { return true }
+    let value = 0u64;
+    let overflow = false;
+    let any = false;
+    while i < end {
+        let c = header[i];
+        if c < 48u8 || c > 57u8 {
+            if overflow { return false }
+            let text = sz_bytes_text(header[start..end]);
+            let parsed = sz_parse_decimal(text);
+            return !(parsed > limit.to_f64())
+        };
+        any = true;
+        let d = (c - 48u8).to_u64();
+        if value > 1844674407370955161u64 { overflow = true }
+        else {
+            value = value * 10u64 + d;
+            if value > limit { overflow = true }
+        };
+        i = i + 1u64
+    };
+    if !any { return true }
+    !overflow
+}
+
+@export("payload_length_ok")
+pub fn payload_length_ok(header: [u8], is_file: bool) -> bool {
+    declared_length_ok(header, is_file)
+}
+
+@export("payload_size_ok")
+pub fn payload_size_ok(size: u64, is_file: bool) -> bool {
+    size <= payload_limit(is_file)
+}
+
+@export("payload_ok")
+pub fn payload_ok(content_type: [u8], length_header: [u8], is_file: bool) -> bool {
+    content_type_allowed(content_type, is_file) &&
+        declared_length_ok(length_header, is_file)
+}
+
+// ---------------------------------------------------------------------------
+// Error and response formatting
+
+@export("error_status")
+pub fn error_status(status: u64) -> u64 {
+    if status >= 400u64 && status <= 599u64 { status } else { 400u64 }
+}
+
+@export("normalize_error_status")
+pub fn normalize_error_status(status: u64) -> u64 {
+    if status >= 400u64 && status <= 599u64 { status } else { 400u64 }
+}
+
+@export("error_message")
+pub fn error_message(message: [u8], mut out: [u8]) -> u32 {
+    if message.len() == 0u64 { return write_str("Request failed.", mut out) }
+    let end = if message.len() > ERROR_LIMIT { ERROR_LIMIT } else { message.len() };
+    write_range(message, 0u64, end, mut out)
+}
+
+@inline(never)
+priv fn status_reason_str(status: u64) -> str {
+    if status == 200u64 { return "OK" }
+    if status == 201u64 { return "Created" }
+    if status == 202u64 { return "Accepted" }
+    if status == 204u64 { return "No Content" }
+    if status == 301u64 { return "Moved Permanently" }
+    if status == 302u64 { return "Found" }
+    if status == 304u64 { return "Not Modified" }
+    if status == 400u64 { return "Bad Request" }
+    if status == 401u64 { return "Unauthorized" }
+    if status == 403u64 { return "Forbidden" }
+    if status == 404u64 { return "Not Found" }
+    if status == 405u64 { return "Method Not Allowed" }
+    if status == 408u64 { return "Request Timeout" }
+    if status == 409u64 { return "Conflict" }
+    if status == 413u64 { return "Payload Too Large" }
+    if status == 415u64 { return "Unsupported Media Type" }
+    if status == 418u64 { return "I'm a Teapot" }
+    if status == 422u64 { return "Unprocessable Entity" }
+    if status == 429u64 { return "Too Many Requests" }
+    if status == 500u64 { return "Internal Server Error" }
+    if status == 502u64 { return "Bad Gateway" }
+    if status == 503u64 { return "Service Unavailable" }
+    if status == 504u64 { return "Gateway Timeout" }
+    "OK"
+}
+
+@export("status_text")
+pub fn status_text(status: u64, mut out: [u8]) -> u32 {
+    write_str(status_reason_str(status), mut out)
+}
+
+@inline(never)
+priv fn hex_digit(value: u64) -> u8 {
+    if value < 10u64 { (48u64 + value).to_u8() } else { (87u64 + value).to_u8() }
+}
+
+@inline(never)
+priv fn put_json_escaped(data: [u8], start: u64, end: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = start;
+    let stop = if end > data.len() { data.len() } else { end };
+    while i < stop {
+        let b = data[i];
+        if b == 34u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 34u8);
+        } else if b == 92u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 92u8);
+        } else if b == 8u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 98u8);
+        } else if b == 12u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 102u8);
+        } else if b == 10u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 110u8);
+        } else if b == 13u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 114u8);
+        } else if b == 9u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 116u8);
+        } else if b < 32u8 {
+            p = put_out(mut out, p, 92u8);
+            p = put_out(mut out, p, 117u8);
+            p = put_out(mut out, p, 48u8);
+            p = put_out(mut out, p, 48u8);
+            p = put_out(mut out, p, hex_digit((b.to_u64() >> 4u64) & 15u64));
+            p = put_out(mut out, p, hex_digit(b.to_u64() & 15u64));
+        } else {
+            p = put_out(mut out, p, b);
+        };
+        i = i + 1u64
+    };
+    p
+}
+
+@export("sanitize_filename")
+pub fn sanitize_filename(name: [u8], mut out: [u8]) -> u32 {
+    let p = put_sanitized_filename(name, mut out, 0u64);
+    p.to_u32()
+}
+
+@inline(never)
+priv fn put_sanitized_filename(name: [u8], mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    for i in 0..name.len() {
+        let c = name[i];
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+        let digit = c >= 48u8 && c <= 57u8;
+        let keep = alpha || digit || c == 46u8 || c == 32u8 || c == 95u8 || c == 45u8;
+        p = put_out(mut out, p, if keep { c } else { 95u8 });
+    };
+    p
+}
+
+@export("download_disposition")
+pub fn download_disposition(name: [u8], mut out: [u8]) -> u32 {
+    let p = put_str("attachment; filename=\"", mut out, 0u64);
+    p = put_sanitized_filename(name, mut out, p);
+    p = put_out(mut out, p, 34u8);
+    p.to_u32()
+}
+
+@export("json_escape")
+pub fn json_escape(value: [u8], mut out: [u8]) -> u32 {
+    let p = put_json_escaped(value, 0u64, value.len(), mut out, 0u64);
+    p.to_u32()
+}
+
+@export("json_error")
+pub fn json_error(message: [u8], mut out: [u8]) -> u32 {
+    let p = put_str("{\"error\":\"", mut out, 0u64);
+    p = put_json_escaped(message, 0u64, message.len(), mut out, p);
+    p = put_str("\"}", mut out, p);
+    p.to_u32()
+}
+
+@export("error_json")
+pub fn error_json(message: [u8], mut out: [u8]) -> u32 {
+    json_error(message, mut out)
+}
+
+@export("error_response_json")
+pub fn error_response_json(message: [u8], mut out: [u8]) -> u32 {
+    let p = put_str("{\"error\":\"", mut out, 0u64);
+    if message.len() == 0u64 {
+        p = put_str("Request failed.", mut out, p);
+    } else {
+        let end = if message.len() > ERROR_LIMIT { ERROR_LIMIT } else { message.len() };
+        p = put_json_escaped(message, 0u64, end, mut out, p);
+    };
+    p = put_str("\"}", mut out, p);
+    p.to_u32()
+}
+
+@export("json_error_detail")
+pub fn json_error_detail(message: [u8], has_tool: bool, tool: [u8],
+                         has_diagnostics: bool, diagnostics: [u8],
+                         mut out: [u8]) -> u32 {
+    let p = put_str("{\"error\":\"", mut out, 0u64);
+    p = put_json_escaped(message, 0u64, message.len(), mut out, p);
+    p = put_out(mut out, p, 34u8);
+    if has_tool {
+        p = put_str(",\"tool\":\"", mut out, p);
+        p = put_json_escaped(tool, 0u64, tool.len(), mut out, p);
+        p = put_out(mut out, p, 34u8);
+    };
+    if has_diagnostics {
+        p = put_str(",\"diagnostics\":\"", mut out, p);
+        p = put_json_escaped(diagnostics, 0u64, diagnostics.len(), mut out, p);
+        p = put_out(mut out, p, 34u8);
+    };
+    p = put_out(mut out, p, 125u8);
+    p.to_u32()
+}
+
+@inline(never)
+priv fn put_security_headers(mut out: [u8], pos: u64) -> u64 {
+    let p = put_str("X-Content-Type-Options: nosniff\r\n", mut out, pos);
+    p = put_str("Cross-Origin-Resource-Policy: same-origin\r\n", mut out, p);
+    p = put_str("X-Frame-Options: DENY\r\n", mut out, p);
+    p = put_str("Cache-Control: no-store\r\n", mut out, p);
+    p = put_str("Referrer-Policy: no-referrer\r\n", mut out, p);
+    put_str("Permissions-Policy: geolocation=(),camera=(),microphone=()\r\n", mut out, p)
+}
+
+@export("security_headers")
+pub fn security_headers(mut out: [u8]) -> u32 {
+    put_security_headers(mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn put_csp(host: [u8], mut out: [u8], pos: u64) -> u64 {
+    let p = put_str("default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; worker-src 'self'; font-src 'self' data:; connect-src 'self' ws://", mut out, pos);
+    put_range(host, 0u64, host.len(), mut out, p)
+}
+
+@export("content_security_policy")
+pub fn content_security_policy(host: [u8], mut out: [u8]) -> u32 {
+    put_csp(host, mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn put_json_headers(status: u64, length: u64, host: [u8], with_csp: bool,
+                    mut out: [u8], pos: u64) -> u64 {
+    let p = put_str("HTTP/1.1 ", mut out, pos);
+    p = put_u64_dec(status, mut out, p);
+    p = put_out(mut out, p, 32u8);
+    p = put_str(status_reason_str(status), mut out, p);
+    p = put_str("\r\nContent-Type: application/json; charset=utf-8\r\n", mut out, p);
+    p = put_str("Content-Length: ", mut out, p);
+    p = put_u64_dec(length, mut out, p);
+    p = put_str("\r\n", mut out, p);
+    p = put_security_headers(mut out, p);
+    if with_csp {
+        p = put_str("Content-Security-Policy: ", mut out, p);
+        p = put_csp(host, mut out, p);
+        p = put_str("\r\n", mut out, p);
+    };
+    put_str("\r\n", mut out, p)
+}
+
+@export("json_headers")
+pub fn json_headers(status: u64, length: u64, mut out: [u8]) -> u32 {
+    put_json_headers(status, length, b"", false, mut out, 0u64).to_u32()
+}
+
+@export("json_response")
+pub fn json_response(status: u64, body: [u8], mut out: [u8]) -> u32 {
+    let p = put_json_headers(status, body.len(), b"", false, mut out, 0u64);
+    let q = put_range(body, 0u64, body.len(), mut out, p);
+    q.to_u32()
+}
+
+@export("json_response_host")
+pub fn json_response_host(status: u64, body: [u8], host: [u8], mut out: [u8]) -> u32 {
+    let p = put_json_headers(status, body.len(), host, true, mut out, 0u64);
+    let q = put_range(body, 0u64, body.len(), mut out, p);
+    q.to_u32()
+}
+
+@inline(never)
+priv fn put_sse_headers(mut out: [u8], pos: u64) -> u64 {
+    let p = put_str("HTTP/1.1 200 OK\r\n", mut out, pos);
+    p = put_str("Content-Type: text/event-stream\r\n", mut out, p);
+    p = put_str("Cache-Control: no-cache\r\n", mut out, p);
+    p = put_str("Connection: keep-alive\r\n", mut out, p);
+    p = put_str("X-Content-Type-Options: nosniff\r\n", mut out, p);
+    p = put_str("Cross-Origin-Resource-Policy: same-origin\r\n", mut out, p);
+    p = put_str("X-Frame-Options: DENY\r\n", mut out, p);
+    p = put_str("Referrer-Policy: no-referrer\r\n", mut out, p);
+    p = put_str("Permissions-Policy: geolocation=(),camera=(),microphone=()\r\n", mut out, p);
+    put_str("\r\n", mut out, p)
+}
+
+@export("sse_headers")
+pub fn sse_headers(mut out: [u8]) -> u32 {
+    put_sse_headers(mut out, 0u64).to_u32()
+}
+
+@inline(never)
+priv fn put_sse_data_lines(data: [u8], mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= data.len() {
+        if i == data.len() || data[i] == 10u8 {
+            let line_end = i;
+            let stop = if line_end > start && data[line_end - 1u64] == 13u8 {
+                line_end - 1u64
+            } else {
+                line_end
+            };
+            p = put_str("data: ", mut out, p);
+            p = put_range(data, start, stop, mut out, p);
+            p = put_out(mut out, p, 10u8);
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    p
+}
+
+@export("sse_frame")
+pub fn sse_frame(event: [u8], data: [u8], mut out: [u8]) -> u32 {
+    let p = 0u64;
+    if event.len() > 0u64 {
+        p = put_str("event: ", mut out, p);
+        p = put_range(event, 0u64, event.len(), mut out, p);
+        p = put_out(mut out, p, 10u8);
+    };
+    p = put_sse_data_lines(data, mut out, p);
+    p = put_out(mut out, p, 10u8);
+    p.to_u32()
+}
+
+@export("sse_event")
+pub fn sse_event(event: [u8], data: [u8], mut out: [u8]) -> u32 {
+    let p = 0u64;
+    if event.len() > 0u64 {
+        p = put_str("event: ", mut out, p);
+        p = put_range(event, 0u64, event.len(), mut out, p);
+        p = put_out(mut out, p, 10u8);
+    };
+    p = put_sse_data_lines(data, mut out, p);
+    p = put_out(mut out, p, 10u8);
+    p.to_u32()
+}
+
+@export("sse_data")
+pub fn sse_data(data: [u8], mut out: [u8]) -> u32 {
+    let p = put_sse_data_lines(data, mut out, 0u64);
+    p = put_out(mut out, p, 10u8);
+    p.to_u32()
+}
+
+@export("sse_comment")
+pub fn sse_comment(text: [u8], mut out: [u8]) -> u32 {
+    let p = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= text.len() {
+        if i == text.len() || text[i] == 10u8 {
+            let line_end = i;
+            let stop = if line_end > start && text[line_end - 1u64] == 13u8 {
+                line_end - 1u64
+            } else {
+                line_end
+            };
+            p = put_str(": ", mut out, p);
+            p = put_range(text, start, stop, mut out, p);
+            p = put_out(mut out, p, 10u8);
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    p = put_out(mut out, p, 10u8);
+    p.to_u32()
+}
+
+@export("sse_response")
+pub fn sse_response(event: [u8], data: [u8], mut out: [u8]) -> u32 {
+    let p = put_sse_headers(mut out, 0u64);
+    if event.len() > 0u64 {
+        p = put_str("event: ", mut out, p);
+        p = put_range(event, 0u64, event.len(), mut out, p);
+        p = put_out(mut out, p, 10u8);
+    };
+    p = put_sse_data_lines(data, mut out, p);
+    p = put_out(mut out, p, 10u8);
+    p.to_u32()
+}

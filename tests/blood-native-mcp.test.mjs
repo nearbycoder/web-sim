@@ -24,6 +24,8 @@ function startClient(command, args, options = {}) {
   let buffer = ''
   let nextId = 1
   const pending = new Map()
+  const received = []
+  const lineWaiters = []
   const exited = new Promise(resolve => child.once('exit', resolve))
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
@@ -34,11 +36,20 @@ function startClient(command, args, options = {}) {
       buffer = buffer.slice(at + 1)
       if (!line.trim()) continue
       const message = JSON.parse(line)
-      if (message.id !== undefined && pending.has(message.id)) {
-        const entry = pending.get(message.id)
-        pending.delete(message.id)
-        clearTimeout(entry.timer)
-        entry.resolve(message)
+      const messages = Array.isArray(message) ? message : [message]
+      let delivered = false
+      for (const entryMessage of messages) {
+        if (entryMessage && entryMessage.id !== undefined && pending.has(entryMessage.id)) {
+          const entry = pending.get(entryMessage.id)
+          pending.delete(entryMessage.id)
+          clearTimeout(entry.timer)
+          entry.resolve(entryMessage)
+          delivered = true
+        }
+      }
+      if (!delivered) {
+        received.push(message)
+        while (lineWaiters.length) lineWaiters.shift()(message)
       }
     }
   })
@@ -52,6 +63,24 @@ function startClient(command, args, options = {}) {
   const send = message => {
     child.stdin.write(JSON.stringify(message) + '\n')
   }
+  const sendRaw = text => {
+    child.stdin.write(text + '\n')
+  }
+  const nextMessage = () => new Promise((resolveMessage, rejectMessage) => {
+    if (received.length) {
+      resolveMessage(received.shift())
+      return
+    }
+    const timer = setTimeout(() => {
+      rejectMessage(new Error(`Timed out waiting for MCP message: ${stderr}`))
+    }, 10000)
+    lineWaiters.push(message => {
+      clearTimeout(timer)
+      const index = received.indexOf(message)
+      if (index >= 0) received.splice(index, 1)
+      resolveMessage(message)
+    })
+  })
   const request = (method, params) => new Promise((resolveRequest, rejectRequest) => {
     const id = nextId++
     const timer = setTimeout(() => {
@@ -78,7 +107,7 @@ function startClient(command, args, options = {}) {
     await exited
     clearTimeout(timer)
   }
-  return { child, send, request, initialize, close, stderr: () => stderr }
+  return { child, send, sendRaw, nextMessage, request, initialize, close, stderr: () => stderr }
 }
 
 async function startControl(t) {
@@ -380,4 +409,229 @@ test('native Blood MCP tools/call forwards via HTTP and shapes payloads/images/e
   const unknown = await toolCall(client, 'sim_nope')
   assert.equal(unknown.isError, true)
   assert.match(unknown.content[0].text, /Tool sim_nope not found/)
+})
+
+test('native Blood MCP serves prompts, resource templates and logging levels', async t => {
+  const control = await startControl(t)
+  control.handle(body => {
+    switch (body.name) {
+      case 'sessions':
+        return [{ session: 'tab-1', app: 'demo-app', device: 'iphone-18-pro' }]
+      case 'devices':
+        return [{ id: 'iphone-18-pro', name: 'iPhone 18 Pro', width: 1179, height: 2556 }]
+      case 'logs':
+        return { ok: true, events: [], network: [], echo: body.args }
+      case 'screenshot':
+        return { ok: true, png: 'iVBORw0KGgo=', width: 390, height: 844 }
+      default:
+        return { ok: true }
+    }
+  })
+  const client = startClient(binary, ['--url', control.url, '--token', 'tpl-secret'], { cwd: root })
+  t.after(() => client.close())
+  await client.initialize()
+
+  const prompts = (await client.request('prompts/list')).result.prompts
+  assert.ok(Array.isArray(prompts))
+  assert.ok(prompts.length >= 3)
+  const names = new Set(prompts.map(prompt => prompt.name))
+  assert.ok(names.has('simulator-inspect'))
+  assert.ok(names.has('simulator-debug'))
+  assert.ok(names.has('screenshot-diff'))
+  for (const prompt of prompts) {
+    assert.equal(typeof prompt.description, 'string')
+    assert.ok(prompt.description.length > 0)
+    assert.ok(Array.isArray(prompt.arguments))
+    for (const argument of prompt.arguments) {
+      assert.equal(typeof argument.name, 'string')
+      assert.equal(typeof argument.description, 'string')
+      assert.equal(typeof argument.required, 'boolean')
+    }
+  }
+
+  const inspected = await client.request('prompts/get', {
+    name: 'simulator-inspect',
+    arguments: { session: 'tab-1', focus: 'Continue button' },
+  })
+  assert.equal(inspected.error, undefined)
+  assert.equal(inspected.result.messages.length, 1)
+  assert.equal(inspected.result.messages[0].role, 'user')
+  assert.equal(inspected.result.messages[0].content.type, 'text')
+  assert.match(inspected.result.messages[0].content.text, /tab-1/)
+  assert.match(inspected.result.messages[0].content.text, /Continue button/)
+  assert.match(inspected.result.messages[0].content.text, /sim_inspect/)
+
+  const debugged = await client.request('prompts/get', {
+    name: 'simulator-debug',
+    arguments: { issue: 'Tap on Continue does nothing' },
+  })
+  assert.equal(debugged.error, undefined)
+  assert.match(debugged.result.messages[0].content.text, /Tap on Continue does nothing/)
+  assert.match(debugged.result.messages[0].content.text, /sim_logs/)
+
+  const diffPrompt = await client.request('prompts/get', {
+    name: 'screenshot-diff',
+    arguments: { baseline: '/tmp/baseline.png', diffOut: '/tmp/out-diff.png' },
+  })
+  assert.equal(diffPrompt.error, undefined)
+  assert.match(diffPrompt.result.messages[0].content.text, /\/tmp\/baseline\.png/)
+  assert.match(diffPrompt.result.messages[0].content.text, /\/tmp\/out-diff\.png/)
+  assert.match(diffPrompt.result.messages[0].content.text, /sim_screenshot/)
+
+  const unknownPrompt = await client.request('prompts/get', { name: 'missing-prompt' })
+  assert.equal(unknownPrompt.error.code, -32602)
+  assert.match(unknownPrompt.error.message, /Prompt missing-prompt not found/)
+  const missingPromptName = await client.request('prompts/get', {})
+  assert.equal(missingPromptName.error.code, -32602)
+
+  const templatesResponse = await client.request('resources/templates/list')
+  const templates = templatesResponse.result.resourceTemplates
+  assert.ok(Array.isArray(templates))
+  assert.equal(templates.length, 3)
+  for (const template of templates) {
+    assert.equal(typeof template.uriTemplate, 'string')
+    assert.equal(typeof template.name, 'string')
+    assert.equal(typeof template.title, 'string')
+    assert.equal(typeof template.description, 'string')
+    assert.equal(typeof template.mimeType, 'string')
+  }
+  assert.ok(templates.some(template => template.uriTemplate.includes('device')))
+  assert.ok(templates.some(template => template.uriTemplate.includes('logs')))
+  assert.ok(templates.some(template => template.uriTemplate.includes('screenshot')))
+
+  const device = await client.request('resources/read', { uri: 'web-sim://devices/iphone-18-pro' })
+  assert.deepEqual(JSON.parse(device.result.contents[0].text), {
+    id: 'iphone-18-pro', name: 'iPhone 18 Pro', width: 1179, height: 2556,
+  })
+  const missingDevice = await client.request('resources/read', { uri: 'web-sim://devices/no-such-device' })
+  assert.equal(missingDevice.error.code, -32602)
+  assert.match(missingDevice.error.message, /Resource web-sim:\/\/devices\/no-such-device not found/)
+
+  const logs = await client.request('resources/read', {
+    uri: 'web-sim://sessions/tab-1/logs?kind=network&limit=12&after=4',
+  })
+  assert.equal(logs.error, undefined)
+  assert.equal(JSON.parse(logs.result.contents[0].text).ok, true)
+  assert.deepEqual(control.requests.at(-1).body, {
+    name: 'logs',
+    args: { session: 'tab-1', kind: 'network', limit: 12, after: 4 },
+  })
+
+  const shot = await client.request('resources/read', {
+    uri: 'web-sim://sessions/tab-1/screenshot?maxWidth=640&framed=true',
+  })
+  assert.equal(shot.error, undefined)
+  assert.equal(shot.result.contents[0].mimeType, 'image/png')
+  assert.equal(shot.result.contents[0].blob, 'iVBORw0KGgo=')
+  assert.deepEqual(control.requests.at(-1).body, {
+    name: 'screenshot',
+    args: { session: 'tab-1', maxWidth: 640, framed: true },
+  })
+
+  const legacyLogs = await client.request('resources/read', { uri: 'web-sim://logs/tab-1?kind=events' })
+  assert.equal(legacyLogs.error, undefined)
+  assert.deepEqual(control.requests.at(-1).body, {
+    name: 'logs',
+    args: { session: 'tab-1', kind: 'events', limit: 50, after: 0 },
+  })
+  const legacyShot = await client.request('resources/read', { uri: 'web-sim://screenshot/tab-1' })
+  assert.equal(legacyShot.error, undefined)
+  assert.deepEqual(control.requests.at(-1).body, {
+    name: 'screenshot',
+    args: { session: 'tab-1' },
+  })
+
+  for (const level of ['debug', 'info', 'notice', 'warning', 'error', 'critical', 'alert', 'emergency']) {
+    const response = await client.request('logging/setLevel', { level })
+    assert.equal(response.error, undefined, level)
+    assert.deepEqual(response.result, {})
+  }
+  const badLevel = await client.request('logging/setLevel', { level: 'verbose' })
+  assert.equal(badLevel.error.code, -32602)
+  assert.match(badLevel.error.message, /Invalid logging level/)
+  const missingLevel = await client.request('logging/setLevel', {})
+  assert.equal(missingLevel.error.code, -32602)
+})
+
+test('native Blood MCP handles JSON-RPC batches and structured errors', async t => {
+  const control = await startControl(t)
+  const client = startClient(binary, ['--url', control.url], { cwd: root })
+  t.after(() => client.close())
+  await client.initialize()
+
+  client.sendRaw(JSON.stringify([1, 2, 3]))
+  const invalidItems = await client.nextMessage()
+  assert.ok(Array.isArray(invalidItems))
+  assert.equal(invalidItems.length, 3)
+  for (const response of invalidItems) {
+    assert.equal(response.jsonrpc, '2.0')
+    assert.equal(response.id, null)
+    assert.equal(response.error.code, -32600)
+  }
+
+  const batch = [
+    { jsonrpc: '2.0', id: 101, method: 'ping' },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 102, method: 'prompts/list' },
+    { jsonrpc: '2.0', id: 103 },
+    { jsonrpc: '1.0', id: 104, method: 'ping' },
+  ]
+  client.sendRaw(JSON.stringify(batch))
+  const batchResponse = await client.nextMessage()
+  assert.ok(Array.isArray(batchResponse))
+  assert.equal(batchResponse.length, 4)
+  assert.equal(batchResponse[0].id, 101)
+  assert.deepEqual(batchResponse[0].result, {})
+  assert.equal(batchResponse[1].id, 102)
+  assert.ok(Array.isArray(batchResponse[1].result.prompts))
+  assert.equal(batchResponse[2].id, null)
+  assert.equal(batchResponse[2].error.code, -32600)
+  assert.equal(batchResponse[3].id, null)
+  assert.equal(batchResponse[3].error.code, -32600)
+  assert.ok(batchResponse.every(response => response.jsonrpc === '2.0'))
+
+  const emptyBatch = await (async () => {
+    client.sendRaw('[]')
+    return client.nextMessage()
+  })()
+  assert.equal(emptyBatch.error.code, -32600)
+  assert.equal(emptyBatch.id, null)
+
+  client.sendRaw(JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }]))
+  const ping = await client.request('ping')
+  assert.deepEqual(ping.result, {})
+
+  client.sendRaw('{"jsonrpc": "2.0", "id": 1')
+  const parseError = await client.nextMessage()
+  assert.equal(parseError.jsonrpc, '2.0')
+  assert.equal(parseError.id, null)
+  assert.equal(parseError.error.code, -32700)
+  assert.match(parseError.error.message, /Parse error/)
+
+  client.sendRaw(JSON.stringify({ jsonrpc: '2.0', id: 201 }))
+  const invalidRequest = await client.nextMessage()
+  assert.equal(invalidRequest.error.code, -32600)
+  assert.equal(invalidRequest.id, null)
+
+  client.sendRaw(JSON.stringify({ id: 202, method: 'ping' }))
+  const wrongVersion = await client.nextMessage()
+  assert.equal(wrongVersion.error.code, -32600)
+
+  const unknownMethod = await client.request('does/not/exist')
+  assert.equal(unknownMethod.error.code, -32601)
+  assert.match(unknownMethod.error.message, /Method not found/)
+
+  const scalarParams = await client.request('ping')
+  assert.deepEqual(scalarParams.result, {})
+  client.sendRaw(JSON.stringify({ jsonrpc: '2.0', id: 203, method: 'prompts/list', params: 'invalid' }))
+  const invalidParamsShape = await client.nextMessage()
+  assert.equal(invalidParamsShape.id, 203)
+  assert.equal(invalidParamsShape.error.code, -32602)
+
+  client.sendRaw(JSON.stringify({ jsonrpc: '2.0', id: 204, method: 'tools/call', params: {} }))
+  const missingToolName = await client.nextMessage()
+  assert.equal(missingToolName.error.code, -32602)
+  client.sendRaw(JSON.stringify({ jsonrpc: '2.0', id: 205, method: 'resources/read', params: {} }))
+  const missingUri = await client.nextMessage()
+  assert.equal(missingUri.error.code, -32602)
 })

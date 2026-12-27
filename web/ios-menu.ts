@@ -2,19 +2,23 @@ import type {SceneArgs} from './ios-scene'
 import type {IOSGestures,Menu} from './ios-gestures'
 import {drawing,oilPin} from './ios-draw'
 import {fixed} from './ios-oil'
+import makeMenuCore from '../runtime/wasm/web-ios-menu-core.mjs'
+
+const menuCore=makeMenuCore({})
 
 export function iosMenu({paint:p,dark,pressed,activate}:SceneArgs,menu:Menu,progress=1,interactive=true) {
   const {m}=p,texts:string[]=[],icons:string[]=[]
   const savedControls=interactive?undefined:p.controls.slice()
   const savedText=interactive?undefined:p.text.slice()
   p.controls=[];p.text=[]
-  const animated=progress<0.999||progress>1.001
+  const a=menu.anchor,b=menu.bounds
+  const animated=menuCore.menu_begin_transform(progress,!!a,a?.x??0,a?.y??0,a?.width??0,a?.height??0,
+    !!b,b?.x??0,b?.y??0,b?.width??0,m.width,m.right,m.top)
   if(animated){
-    const alpha=Math.max(0,Math.min(1,progress*1.25))
-    const scale=0.82+0.18*progress
-    const a=menu.anchor,b=menu.bounds
-    const ox=a?a.x+a.width/2:b?b.x+b.width:m.width-m.right-22
-    const oy=a?a.y+a.height/2:b?b.y:m.top+22
+    const alpha=menuCore.menu_transform_value(0)
+    const scale=menuCore.menu_transform_value(1)
+    const ox=menuCore.menu_transform_value(2)
+    const oy=menuCore.menu_transform_value(3)
     if(p.save)p.save();else p.ctx.save()
     if(p.setAlpha)p.setAlpha(alpha);else p.ctx.globalAlpha=alpha
     p.ctx.translate(ox,oy)

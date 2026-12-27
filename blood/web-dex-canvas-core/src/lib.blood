@@ -1,0 +1,521 @@
+// Pure zero-unsafe, zero-host-import Android DEX canvas core for Web Sim.
+// Owns Material 3 canvas hit-testing, ripple/elevation interpolation,
+// ARGB tonal/scrim color math, accessibility-node bounds/filtering,
+// Android keycode/pointer coordinate mapping, CSS color serialization and
+// asset MIME classification shared by web/dex.ts and web/android.ts.
+// There is no global state and no workspace.
+namespace web_dex_canvas_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const I64_SAFE_MAX: i64 = 9007199254740991i64;
+const I64_SAFE_MIN: i64 = -9007199254740991i64;
+const I64_INT32_MIN: i64 = -2147483648i64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const INTENSITY_MAX: u64 = 255u64;
+
+// ---- Scalar, byte and output helpers --------------------------------------
+
+fn finite(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { 0u64 }
+    else if a > U64_MAX / b { U64_MAX }
+    else { a * b }
+}
+
+fn lower_byte(value: u8) -> u8 {
+    if value >= 65u8 && value <= 90u8 { value + 32u8 } else { value }
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let count = if value.len() < cap { value.len() } else { cap };
+    for i in 0..count { out[i] = value.byte(i) };
+    count.to_u32()
+}
+
+fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn hex_lower(value: u64) -> u8 {
+    if value < 10u64 { (48u64 + value).to_u8() } else { (87u64 + value).to_u8() }
+}
+
+// ---- ARGB, tonal and scrim color math -------------------------------------
+
+@export("argb_to_rgba")
+pub fn argb_to_rgba(argb: u64) -> u64 {
+    ((argb & 16777215u64) << 8u64) | ((argb >> 24u64) & INTENSITY_MAX)
+}
+
+@export("argb_css")
+pub fn argb_css(argb: u64, mut out: [u8]) -> u32 {
+    let p = put_byte(mut out, 0u64, 35u8);
+    let rgb = argb_to_rgba(argb) & 4294967295u64;
+    let p2 = p;
+    let i = 0u64;
+    while i < 8u64 && p2 < out.len() {
+        let shift = (7u64 - i) * 4u64;
+        let digit = hex_lower((rgb >> shift) & 15u64);
+        out[p2] = digit;
+        p2 = p2 + 1u64;
+        i = i + 1u64;
+    };
+    p2.to_u32()
+}
+
+@export("argb_alpha")
+pub fn argb_alpha(argb: u64) -> u64 {
+    (argb >> 24u64) & INTENSITY_MAX
+}
+
+@export("argb_red")
+pub fn argb_red(argb: u64) -> u64 {
+    (argb >> 16u64) & INTENSITY_MAX
+}
+
+@export("argb_green")
+pub fn argb_green(argb: u64) -> u64 {
+    (argb >> 8u64) & INTENSITY_MAX
+}
+
+@export("argb_blue")
+pub fn argb_blue(argb: u64) -> u64 {
+    argb & INTENSITY_MAX
+}
+
+@export("with_alpha")
+pub fn with_alpha(argb: u64, alpha: u64) -> u64 {
+    (argb & 16777215u64) | ((alpha & INTENSITY_MAX) << 24u64)
+}
+
+@export("scrim_argb")
+pub fn scrim_argb(argb: u64, opacity: u64) -> u64 {
+    let alpha = argb_alpha(argb);
+    let scaled = (alpha * (opacity & INTENSITY_MAX) + 127u64) / 255u64;
+    with_alpha(argb, scaled)
+}
+
+@export("mix_channel")
+pub fn mix_channel(base: u64, over: u64, alpha: u64) -> u64 {
+    let weight = alpha & INTENSITY_MAX;
+    let b = base & INTENSITY_MAX;
+    let o = over & INTENSITY_MAX;
+    ((b * (255u64 - weight) + o * weight + 127u64) / 255u64) & INTENSITY_MAX
+}
+
+@export("mix_argb")
+pub fn mix_argb(base: u64, over: u64, alpha: u64) -> u64 {
+    let weight = alpha & INTENSITY_MAX;
+    let red = mix_channel(argb_red(base), argb_red(over), weight);
+    let green = mix_channel(argb_green(base), argb_green(over), weight);
+    let blue = mix_channel(argb_blue(base), argb_blue(over), weight);
+    let out_alpha = mix_channel(argb_alpha(base), argb_alpha(over), weight);
+    (out_alpha << 24u64) | (red << 16u64) | (green << 8u64) | blue
+}
+
+fn blend_one_channel(base: u64, over: u64, over_alpha: u64, base_alpha: u64,
+                     out_alpha: u64) -> u64 {
+    let numerator = over * over_alpha * 255u64 +
+        base * base_alpha * (255u64 - over_alpha);
+    let denominator = out_alpha * 255u64;
+    if denominator == 0u64 { 0u64 }
+    else { (numerator + denominator / 2u64) / denominator & INTENSITY_MAX }
+}
+
+@export("blend_argb")
+pub fn blend_argb(base: u64, over: u64) -> u64 {
+    let sa = argb_alpha(over);
+    let da = argb_alpha(base);
+    let out_alpha = sa + (da * (255u64 - sa) + 127u64) / 255u64;
+    if out_alpha == 0u64 { return 0u64 }
+    let red = blend_one_channel(argb_red(base), argb_red(over), sa, da, out_alpha);
+    let green = blend_one_channel(argb_green(base), argb_green(over), sa, da, out_alpha);
+    let blue = blend_one_channel(argb_blue(base), argb_blue(over), sa, da, out_alpha);
+    (out_alpha << 24u64) | (red << 16u64) | (green << 8u64) | blue
+}
+
+// Material 3 surface tint overlay percentages at the canonical elevation
+// levels 0, 1, 3, 6, 8, 12, 16 and 24 dp: 0, 5, 11, 12, 14, 18, 20, 24%.
+@export("tonal_tint_alpha")
+pub fn tonal_tint_alpha(elevation_dp: u64) -> u64 {
+    let percent = if elevation_dp == 0u64 { 0u64 }
+        else if elevation_dp <= 1u64 { 5u64 }
+        else if elevation_dp <= 3u64 { 11u64 }
+        else if elevation_dp <= 6u64 { 12u64 }
+        else if elevation_dp <= 8u64 { 14u64 }
+        else if elevation_dp <= 12u64 { 18u64 }
+        else if elevation_dp <= 16u64 { 20u64 }
+        else { 24u64 };
+    (percent * 255u64 + 50u64) / 100u64
+}
+
+@export("tonal_surface")
+pub fn tonal_surface(surface: u64, tint: u64, elevation_dp: u64) -> u64 {
+    let tint_alpha = argb_alpha(tint);
+    let level_alpha = tonal_tint_alpha(elevation_dp);
+    let weight = (level_alpha * tint_alpha + 127u64) / 255u64;
+    mix_argb(surface, with_alpha(tint, INTENSITY_MAX), weight)
+}
+
+fn nonneg_finite(value: f64) -> f64 {
+    if finite(value) && value > 0.0 { value } else { 0.0 }
+}
+
+@export("elevation_shadow_alpha")
+pub fn elevation_shadow_alpha(elevation: f64) -> f64 {
+    let value = nonneg_finite(elevation) * 0.09;
+    if value > 0.45 { 0.45 } else { value }
+}
+
+@export("elevation_shadow_y")
+pub fn elevation_shadow_y(elevation: f64) -> f64 {
+    nonneg_finite(elevation) * 1.5
+}
+
+@export("elevation_shadow_blur")
+pub fn elevation_shadow_blur(elevation: f64) -> f64 {
+    nonneg_finite(elevation) * 3.0
+}
+
+// ---- Interpolation and ripple motion --------------------------------------
+
+@export("clamp_f64")
+pub fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+@export("clamp01")
+pub fn clamp01(value: f64) -> f64 {
+    clamp_f64(value, 0.0, 1.0)
+}
+
+@export("lerp")
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@export("elevation_lerp")
+pub fn elevation_lerp(from_elevation: f64, to_elevation: f64, progress: f64) -> f64 {
+    lerp(nonneg_finite(from_elevation), nonneg_finite(to_elevation), clamp01(progress))
+}
+
+@export("ripple_lerp")
+pub fn ripple_lerp(a: f64, b: f64, t: f64) -> f64 {
+    lerp(a, b, t)
+}
+
+@export("ripple_ease")
+pub fn ripple_ease(elapsed_ms: f64, duration_ms: f64) -> f64 {
+    if !finite(elapsed_ms) || !finite(duration_ms) || duration_ms <= 0.0 { return 1.0 }
+    let progress = clamp01(elapsed_ms / duration_ms);
+    let remaining = 1.0 - progress;
+    1.0 - remaining * remaining * remaining
+}
+
+// Mirrors Android RippleDrawable's radius interpolation: the default target
+// radius covers the farthest corner, and the visible disc starts at half of
+// the larger half-extent before easing out.
+@export("ripple_radius")
+pub fn ripple_radius(width: f64, height: f64, target_radius: f64,
+                     elapsed_ms: f64, duration_ms: f64) -> f64 {
+    if !finite(width) || !finite(height) || width <= 0.0 || height <= 0.0 { return 0.0 }
+    let rx = width * 0.5;
+    let ry = height * 0.5;
+    let target = if finite(target_radius) && target_radius > 0.0 {
+        target_radius
+    } else {
+        (rx * rx + ry * ry).sqrt()
+    };
+    let start = max_f64(rx, ry) * 0.5;
+    ripple_lerp(start, target, ripple_ease(elapsed_ms, duration_ms))
+}
+
+@export("ripple_hotspot")
+pub fn ripple_hotspot(position: f64, low: f64, high: f64, center: f64,
+                      elapsed_ms: f64, duration_ms: f64) -> f64 {
+    if !finite(position) || !finite(low) || !finite(high) || !finite(center) { return center }
+    let bounded = clamp_f64(position, low, high);
+    ripple_lerp(bounded, center, ripple_ease(elapsed_ms, duration_ms))
+}
+
+// 75 ms touch-down fade with an optional 150 ms release fade, returning an
+// 8-bit opacity like the DEX ripple drawable.
+@export("ripple_opacity")
+pub fn ripple_opacity(elapsed_ms: u64, exit_elapsed_ms: u64, has_exit: bool) -> u64 {
+    let entering = (min_u64(elapsed_ms, 75u64) * 255u64) / 75u64;
+    if has_exit && exit_elapsed_ms < 150u64 {
+        (entering * (150u64 - exit_elapsed_ms)) / 150u64
+    } else {
+        entering
+    }
+}
+
+// ---- Material 3 canvas hit-testing ----------------------------------------
+
+@export("hit_test_rect")
+pub fn hit_test_rect(px: f64, py: f64, x: f64, y: f64, width: f64, height: f64) -> bool {
+    if !finite(px) || !finite(py) || !finite(x) || !finite(y) ||
+       !finite(width) || !finite(height) || width <= 0.0 || height <= 0.0 {
+        return false
+    }
+    px >= x && px < x + width && py >= y && py < y + height
+}
+
+@export("hit_test_rounded")
+pub fn hit_test_rounded(px: f64, py: f64, x: f64, y: f64, width: f64, height: f64,
+                        radius: f64) -> bool {
+    if !finite(px) || !finite(py) || !finite(x) || !finite(y) ||
+       !finite(width) || !finite(height) || width <= 0.0 || height <= 0.0 {
+        return false
+    }
+    if !finite(radius) || radius <= 0.0 { return hit_test_rect(px, py, x, y, width, height) }
+    let clamped = min_f64(radius, min_f64(width, height) * 0.5);
+    if !hit_test_rect(px, py, x, y, width, height) { return false }
+    let right = x + width;
+    let bottom = y + height;
+    let left_corner = px < x + clamped;
+    let right_corner = px >= right - clamped;
+    let top_corner = py < y + clamped;
+    let bottom_corner = py >= bottom - clamped;
+    if !((left_corner || right_corner) && (top_corner || bottom_corner)) { return true }
+    let cx = if left_corner { x + clamped } else { right - clamped };
+    let cy = if top_corner { y + clamped } else { bottom - clamped };
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= clamped * clamped
+}
+
+@export("hit_test_circle")
+pub fn hit_test_circle(px: f64, py: f64, cx: f64, cy: f64, radius: f64) -> bool {
+    if !finite(px) || !finite(py) || !finite(cx) || !finite(cy) ||
+       !finite(radius) || radius < 0.0 {
+        return false
+    }
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+@export("hit_test_expanded")
+pub fn hit_test_expanded(px: f64, py: f64, x: f64, y: f64, width: f64, height: f64,
+                         slop: f64) -> bool {
+    if !finite(slop) || slop < 0.0 { return false }
+    hit_test_rect(px, py, x - slop, y - slop, width + slop * 2.0, height + slop * 2.0)
+}
+
+@export("rect_intersects")
+pub fn rect_intersects(ax: f64, ay: f64, aw: f64, ah: f64,
+                       bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    if !finite(ax) || !finite(ay) || !finite(aw) || !finite(ah) ||
+       !finite(bx) || !finite(by) || !finite(bw) || !finite(bh) ||
+       aw <= 0.0 || ah <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        return false
+    }
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+@export("touch_slop")
+pub fn touch_slop(dpi: u64) -> u64 {
+    let scaled = sat_mul(dpi, 8u64);
+    let ceiling = sat_add(scaled, 159u64) / 160u64;
+    sat_add(ceiling, 2u64)
+}
+
+// Wheel/trackpad scrolling maps a screen delta through density scale and
+// clamps each axis to 45% of the display extent.
+@export("wheel_move")
+pub fn wheel_move(delta: f64, scale: f64, cap: f64) -> f64 {
+    if !finite(delta) || !finite(scale) || !finite(cap) { return 0.0 }
+    let limit = if cap < 0.0 { 0.0 - cap } else { cap };
+    clamp_f64(0.0 - delta * scale, 0.0 - limit, limit)
+}
+
+@export("slop_offset")
+pub fn slop_offset(move_x: f64, move_y: f64, slop: f64, along_x: bool) -> f64 {
+    if !finite(move_x) || !finite(move_y) || !finite(slop) || slop < 0.0 { return 0.0 }
+    let magnitude = (move_x * move_x + move_y * move_y).sqrt();
+    if !(magnitude > 0.0) { return 0.0 }
+    let component = if along_x { move_x } else { move_y };
+    (component / magnitude) * slop
+}
+
+// ---- Accessibility-node bounds and filtering ------------------------------
+
+@export("valid_action_mask")
+pub fn valid_action_mask(action: u64) -> bool {
+    action > 0u64 && (action & (action - 1u64)) == 0u64
+}
+
+@export("action_name")
+pub fn action_name(index: u64, mut out: [u8]) -> u32 {
+    let value = if index == 0u64 { "click" }
+        else if index == 1u64 { "longClick" }
+        else if index == 2u64 { "scrollForward" }
+        else if index == 3u64 { "scrollBackward" }
+        else { "" };
+    write_str(value, mut out)
+}
+
+@export("node_eligible")
+pub fn node_eligible(disabled: bool, actions: u64, mask: u64) -> bool {
+    !disabled && (actions & mask) != 0u64
+}
+
+@export("action_mask_has")
+pub fn action_mask_has(actions: u64, mask: u64) -> bool {
+    (actions & mask) != 0u64
+}
+
+@export("node_visible")
+pub fn node_visible(label_length: u64, width: u64, height: u64, actions: u64) -> bool {
+    label_length > 0u64 && width > 0u64 && height > 0u64 && actions != 0u64
+}
+
+fn axis_intersects(start: i64, size: u64, limit: u64) -> bool {
+    if size == 0u64 { return false }
+    if start >= 0i64 {
+        start.to_u64() < limit
+    } else {
+        let left = if start <= I64_INT32_MIN { 2147483648u64 } else { (0i64 - start).to_u64() };
+        size > left && limit > 0u64
+    }
+}
+
+@export("node_bounds_valid")
+pub fn node_bounds_valid(x: i64, y: i64, width: u64, height: u64,
+                         display_width: u64, display_height: u64) -> bool {
+    if width == 0u64 || height == 0u64 { return false }
+    if display_width == 0u64 || display_height == 0u64 { return false }
+    axis_intersects(x, width, display_width) && axis_intersects(y, height, display_height)
+}
+
+// ---- Android keycodes, pointer mapping and asset MIME ---------------------
+
+@export("android_keycode")
+pub fn android_keycode(code: [u8]) -> u64 {
+    if bytes_eq_str(code, "Enter") { 66u64 }
+    else if bytes_eq_str(code, "Escape") { 111u64 }
+    else if bytes_eq_str(code, "Backspace") { 67u64 }
+    else if bytes_eq_str(code, "Delete") { 112u64 }
+    else if bytes_eq_str(code, "Tab") { 61u64 }
+    else if bytes_eq_str(code, "Space") || bytes_eq_str(code, " ") { 62u64 }
+    else if bytes_eq_str(code, "ArrowUp") { 19u64 }
+    else if bytes_eq_str(code, "ArrowDown") { 20u64 }
+    else if bytes_eq_str(code, "ArrowLeft") { 21u64 }
+    else if bytes_eq_str(code, "ArrowRight") { 22u64 }
+    else if bytes_eq_str(code, "Back") { 4u64 }
+    else { 0u64 }
+}
+
+@export("key_action")
+pub fn key_action(code: [u8], finished: bool) -> u64 {
+    if bytes_eq_str(code, "Back") || bytes_eq_str(code, "Escape") { 1u64 }
+    else if bytes_eq_str(code, "Enter") || bytes_eq_str(code, "Space") { 2u64 }
+    else if bytes_eq_str(code, "Tab") || bytes_eq_str(code, "ArrowRight") ||
+            bytes_eq_str(code, "ArrowDown") { 3u64 }
+    else if bytes_eq_str(code, "ArrowLeft") || bytes_eq_str(code, "ArrowUp") { 4u64 }
+    else if bytes_eq_str(code, "Launch") && finished { 5u64 }
+    else { 0u64 }
+}
+
+@export("pointer_action")
+pub fn pointer_action(kind: [u8]) -> u64 {
+    if bytes_eq_str(kind, "down") || bytes_eq_str(kind, "pointerdown") { 0u64 }
+    else if bytes_eq_str(kind, "move") || bytes_eq_str(kind, "pointermove") { 2u64 }
+    else if bytes_eq_str(kind, "pointercancel") || bytes_eq_str(kind, "lostpointercapture") ||
+            bytes_eq_str(kind, "cancel") { 3u64 }
+    else { 1u64 }
+}
+
+fn round_scaled_i64(value: f64, scale: f64) -> i64 {
+    if !finite(value) { return 0i64 }
+    let scaled = value * scale;
+    if !finite(scaled) { return 0i64 }
+    let rounded = (scaled + 0.5).floor();
+    if rounded >= I64_SAFE_MAX.to_f64() { return I64_SAFE_MAX }
+    if rounded <= I64_SAFE_MIN.to_f64() { return I64_SAFE_MIN }
+    rounded.to_i64()
+}
+
+@export("pointer_axis")
+pub fn pointer_axis(client: f64, origin: f64) -> i64 {
+    if !finite(client) || !finite(origin) { return 0i64 }
+    round_scaled_i64(client - origin, 1024.0)
+}
+
+@export("pointer_extent")
+pub fn pointer_extent(size: f64) -> i64 {
+    round_scaled_i64(size, 1024.0)
+}
+
+@export("agent_axis")
+pub fn agent_axis(value: f64) -> i64 {
+    round_scaled_i64(value, 1000.0)
+}
+
+fn ext_matches(ext: [u8], target: str) -> bool {
+    if ext.len() != target.len() { return false }
+    for i in 0..ext.len() {
+        if lower_byte(ext[i]) != target.byte(i) { return false }
+    };
+    true
+}
+
+@export("asset_mime")
+pub fn asset_mime(path: [u8], mut out: [u8]) -> u32 {
+    let dot = U64_MAX;
+    let i = 0u64;
+    while i < path.len() {
+        if path[i] == 46u8 { dot = i };
+        i = i + 1u64;
+    };
+    if dot == U64_MAX || dot + 1u64 >= path.len() {
+        return write_str("application/octet-stream", mut out)
+    }
+    let ext = path[dot + 1u64..path.len()];
+    if ext_matches(ext, "svg") { return write_str("image/svg+xml", mut out) }
+    if ext_matches(ext, "png") { return write_str("image/png", mut out) }
+    if ext_matches(ext, "jpg") || ext_matches(ext, "jpeg") { return write_str("image/jpeg", mut out) }
+    if ext_matches(ext, "webp") { return write_str("image/webp", mut out) }
+    if ext_matches(ext, "gif") { return write_str("image/gif", mut out) }
+    if ext_matches(ext, "css") { return write_str("text/css", mut out) }
+    if ext_matches(ext, "js") || ext_matches(ext, "mjs") {
+        return write_str("application/javascript", mut out)
+    }
+    if ext_matches(ext, "json") { return write_str("application/json", mut out) }
+    if ext_matches(ext, "html") || ext_matches(ext, "htm") { return write_str("text/html", mut out) }
+    write_str("application/octet-stream", mut out)
+}

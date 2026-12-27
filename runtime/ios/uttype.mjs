@@ -2,6 +2,7 @@
 // frameworks' guest dispatch. Only immutable entries have permanent ordinals.
 import { oilRefs } from '../oil-refs.mjs'
 import makeFileTypes from '../wasm/filetypes.mjs'
+import makeUTTypeBridge from '../wasm/ios-uttype-bridge.mjs'
 
 const catalog = Object.create(null)
 const ordinals = new Map()
@@ -17,6 +18,7 @@ const declared = new Map()
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const { access, methods, refs, pin, call, value } = oilRefs()
+const uttypeBridge = makeUTTypeBridge({})
 const policy = makeFileTypes({
   ...access, ...methods,
   mark: () => refs.length,
@@ -96,12 +98,39 @@ function normalizeId(raw) {
   return typeof str === 'string' ? str.trim() || null : null
 }
 
+function bridgeConformanceId(id) {
+  return !!id && (catalog[id] !== undefined ||
+    (id.startsWith('dyn.') && !dynamic.has(id) && !declared.has(id)))
+}
+
 export function uttypeConforms(id, ancestorId) {
   const child = normalizeId(id)
   const parent = normalizeId(ancestorId)
+  if (!child || !parent) return false
   const n = ordinals.get(child)
   if (n) return policy.builtin_conforms(n, ordinals.get(parent) ?? 0)
+  if (bridgeConformanceId(child) && bridgeConformanceId(parent)) {
+    return uttypeBridge.uttype_conforms(child, parent)
+  }
   return call(policy.conforms, child, parent)
+}
+
+function bridgeResolveTag(spec, parent) {
+  const parentId = parent ?? ''
+  if (spec.filenameExtension !== undefined || spec.ext !== undefined) {
+    const raw = spec.filenameExtension ?? spec.ext
+    if (typeof raw !== 'string') return undefined
+    return uttypeBridge.uttype_resolve_extension(raw, parentId)
+  }
+  if (spec.mimeType !== undefined || spec.mime !== undefined) {
+    const raw = spec.mimeType ?? spec.mime
+    if (typeof raw !== 'string') return undefined
+    return uttypeBridge.uttype_resolve_mime(raw, parentId)
+  }
+  if (typeof spec.tag === 'string' && typeof spec.tagClass === 'string') {
+    return uttypeBridge.uttype_resolve_tag(spec.tag, spec.tagClass, parentId)
+  }
+  return undefined
 }
 
 // Cache only scalar keys for the common immutable tag lookups. The caller
@@ -109,7 +138,7 @@ export function uttypeConforms(id, ancestorId) {
 const tagCache = new Map()
 export function resolveUTType(spec) {
   if (typeof spec === 'string') {
-    const id = spec.trim()
+    const id = uttypeBridge.uttype_normalize_identifier(spec)
     return id ? catalog[id] ?? value(policy.resolve_id, id) ?? null : null
   }
   if (!spec || typeof spec !== 'object') return null
@@ -127,13 +156,22 @@ export function resolveUTType(spec) {
       hit.mime === spec.mime && hit.mimeType === spec.mimeType && hit.tag === spec.tag && hit.tagClass === spec.tagClass) {
     return hit.entry
   }
-  const entry = value(policy.resolve_spec, spec) ?? null
   const { ext, filenameExtension, mime, mimeType, tagClass } = spec
-  if (entry && [ext, filenameExtension, mime, mimeType, spec.tag, tagClass, base].every(s =>
-    s == null || typeof s === 'string' && s.length < 256)) {
+  const cacheable = [ext, filenameExtension, mime, mimeType, spec.tag, tagClass, base].every(s =>
+    s == null || typeof s === 'string' && s.length < 256)
+  const cacheEntry = entry => {
     if (tagCache.size >= 256) tagCache.clear()
     tagCache.set(tag, { ext, filenameExtension, mime, mimeType, tag: spec.tag, tagClass, base, entry })
+    return entry
   }
+  const resolved = bridgeResolveTag(spec, base)
+  if (resolved !== undefined) {
+    if (!resolved) return null
+    const builtin = catalog[resolved]
+    if (builtin) return cacheable ? cacheEntry(builtin) : builtin
+  }
+  const entry = value(policy.resolve_spec, spec) ?? null
+  if (entry && cacheable) return cacheEntry(entry)
   return entry
 }
 

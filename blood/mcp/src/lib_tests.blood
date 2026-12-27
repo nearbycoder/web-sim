@@ -1,0 +1,281 @@
+// Native Blood tests for the MCP protocol: JSON-RPC parsing/batching,
+// tool schema validation, PNG diffing and prompt/resource dispatch.
+namespace mcp;
+
+fn t_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+fn t_error_code(response: view std.json.Value) -> i64 {
+    match response.get_view("error") {
+        .Some(error) => match error.get_view("code") {
+            .Some(code) => code.as_i64() ?? 0i64,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+test "JSON-RPC parsing validation and batch dispatch" {
+    let valid = t_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    assert valid_rpc_request(valid);
+    assert !rpc_is_notification(valid);
+    assert rpc_method(valid) == "ping";
+    assert rpc_has_structured_params(valid);
+
+    let notification = t_json("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    assert valid_rpc_request(notification);
+    assert rpc_is_notification(notification);
+
+    let bad_version = t_json("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}");
+    assert !valid_rpc_request(bad_version);
+    let no_method = t_json("{\"jsonrpc\":\"2.0\",\"id\":1}");
+    assert !valid_rpc_request(no_method);
+    let bad_id = t_json("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}");
+    assert !valid_rpc_request(bad_id);
+    let bad_params = t_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"nope\"}");
+    assert valid_rpc_request(bad_params);
+    assert !rpc_has_structured_params(bad_params);
+
+    let parsed = t_json("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/list\"},{\"jsonrpc\":\"2.0\",\"id\":3}]");
+    assert parsed.is_array();
+    let response = match local_message_response(parsed) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    let items = match response { .List { items } => items, _ => std.buf.new<std.json.Value>() };
+    assert std.buf.len(items) == 3u64;
+    let first = std.buf.get(items, 0u64);
+    let second = std.buf.get(items, 1u64);
+    let third = std.buf.get(items, 2u64);
+    assert (json_str_field(first, "id") ?? "") == "";
+    assert first.get_view("result").is_some();
+    assert second.get_view("result").is_some();
+    assert t_error_code(third) == -32600;
+    assert second.encode().contains("\"id\":2");
+
+    let empty_batch = t_json("[]");
+    let empty_response = match local_message_response(empty_batch) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(empty_response) == -32600;
+
+    let only_notifications = t_json("[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]");
+    assert local_message_response(only_notifications) is .None;
+
+    let unknown = t_json("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope\"}");
+    let unknown_response = match local_message_response(unknown) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(unknown_response) == -32601;
+
+    let invalid_params = t_json("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"verbose\"}}");
+    let invalid_response = match local_message_response(invalid_params) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(invalid_response) == -32602;
+    let valid_level = t_json("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"debug\"}}");
+    let level_response = match local_message_response(valid_level) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(level_response) == 0i64;
+    assert level_response.get_view("result").is_some();
+}
+
+test "tool schema validation defaults and semantic checks" {
+    let tap_args = t_json("{\"label\":\"Continue\"}");
+    let validated = match validate_tool_args("sim_tap", tap_args) {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    };
+    assert (json_str_field(validated, "label") ?? "") == "Continue";
+    assert (json_str_field(validated, "units") ?? "") == "px";
+    assert json_bool_field(validated, "unused") is .None;
+    let duration = validated.get_view("duration");
+    assert duration is .Some;
+    if duration is .Some(value) { assert (value.as_f64() ?? 0.0) == 65.0 };
+
+    let empty_label = t_json("{\"label\":\"\"}");
+    assert validate_tool_args("sim_tap", empty_label).is_err();
+    let extra_key = t_json("{\"label\":\"Continue\",\"extra\":true}");
+    let extra_result = validate_tool_args("sim_tap", extra_key);
+    assert extra_result.is_err();
+    let wrong_type = t_json("{\"label\":123}");
+    assert validate_tool_args("sim_tap", wrong_type).is_err();
+    let missing_required = t_json("{}");
+    assert validate_tool_args("sim_text", missing_required).is_err();
+    let unknown_tool = t_json("{}");
+    assert validate_tool_args("sim_nope", unknown_tool).is_err();
+
+    let bad_enum = t_json("{\"action\":\"sideways\"}");
+    assert validate_tool_args("sim_touch", bad_enum).is_err();
+    let valid_enum = t_json("{\"action\":\"down\"}");
+    let validated_touch = match validate_tool_args("sim_touch", valid_enum) {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    };
+    assert (json_str_field(validated_touch, "units") ?? "") == "px";
+
+    let empty_assert = t_json("{}");
+    assert semantic_check("assert", empty_assert) is .Some;
+    let write_clipboard = t_json("{\"action\":\"set\"}");
+    assert semantic_check("clipboard", write_clipboard) is .Some;
+    let bad_batch = t_json("{\"steps\":[{\"command\":\"batch\"}]}");
+    assert semantic_check("batch", bad_batch) is .Some;
+    let good_batch = t_json("{\"steps\":[{\"command\":\"status\"}]}");
+    assert semantic_check("batch", good_batch) is .None;
+    assert pattern_ok("^[a-z0-9-]{1,64}$", "tab-1");
+    assert !pattern_ok("^[a-z0-9-]{1,64}$", "Bad Tab");
+    assert regex_like_valid("^https://example\\.com/[a-z]+$");
+    assert !regex_like_valid("([a-z]");
+}
+
+test "PNG diffing handles identical changed and dimension mismatch images" {
+    let a = match png_encode_rgba(2u64, 2u64, [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    };
+    let b = match png_encode_rgba(2u64, 2u64, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    };
+    assert a.len() > 32u64;
+    assert b.len() > 32u64;
+
+    let same = match compare_png(a.view_of(), a.view_of(), false) {
+        .Ok(value) => value,
+        .Err(_) => CompareResult {
+            width: 0u64, height: 0u64, baseline_width: 0u64, baseline_height: 0u64,
+            total_pixels: 0u64, diff_pixels: 1u64, diff_percentage: 1.0,
+            dimension_mismatch: true, min_x: 0u64, min_y: 0u64, max_x: 0u64, max_y: 0u64,
+            diff_png: Vec.new<u8>(),
+        },
+    };
+    assert same.width == 2u64 && same.height == 2u64;
+    assert same.total_pixels == 4u64;
+    assert same.diff_pixels == 0u64;
+    assert same.diff_percentage == 0.0;
+    assert !same.dimension_mismatch;
+    assert same.diff_png.len() == 0u64;
+
+    let changed = match compare_png(a.view_of(), b.view_of(), true) {
+        .Ok(value) => value,
+        .Err(_) => CompareResult {
+            width: 0u64, height: 0u64, baseline_width: 0u64, baseline_height: 0u64,
+            total_pixels: 0u64, diff_pixels: 0u64, diff_percentage: 0.0,
+            dimension_mismatch: true, min_x: 0u64, min_y: 0u64, max_x: 0u64, max_y: 0u64,
+            diff_png: Vec.new<u8>(),
+        },
+    };
+    assert changed.diff_pixels == 1u64;
+    assert changed.diff_percentage == 25.0;
+    assert changed.min_x == 1u64 && changed.max_x == 1u64;
+    assert changed.min_y == 0u64 && changed.max_y == 0u64;
+    assert !changed.dimension_mismatch;
+    assert changed.diff_png.len() > 32u64;
+
+    let small = match png_encode_rgba(1u64, 1u64, [255u8, 0u8, 0u8, 255u8]) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    };
+    let mismatch = match compare_png(small.view_of(), a.view_of(), false) {
+        .Ok(value) => value,
+        .Err(_) => CompareResult {
+            width: 0u64, height: 0u64, baseline_width: 0u64, baseline_height: 0u64,
+            total_pixels: 0u64, diff_pixels: 0u64, diff_percentage: 0.0,
+            dimension_mismatch: false, min_x: 0u64, min_y: 0u64, max_x: 0u64, max_y: 0u64,
+            diff_png: Vec.new<u8>(),
+        },
+    };
+    assert mismatch.dimension_mismatch;
+    assert mismatch.width == 1u64 && mismatch.baseline_width == 2u64;
+    assert mismatch.diff_pixels == 3u64;
+
+    let invalid = [1u8, 2u8, 3u8, 4u8];
+    assert compare_png(invalid, a.view_of(), false).is_err();
+}
+
+test "prompt resource template and local MCP dispatch" {
+    let prompts = prompts_list_result();
+    let encoded = prompts.encode();
+    assert encoded.contains("simulator-inspect");
+    assert encoded.contains("simulator-debug");
+    assert encoded.contains("screenshot-diff");
+    assert encoded.contains("\"arguments\"");
+
+    let inspect_params = t_json("{\"name\":\"simulator-inspect\",\"arguments\":{\"session\":\"tab-7\",\"focus\":\"checkout button\"}}");
+    let inspected = match prompt_get_result(inspect_params) {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    };
+    let inspected_text = inspected.encode();
+    assert inspected_text.contains("tab-7");
+    assert inspected_text.contains("checkout button");
+    assert inspected_text.contains("sim_inspect");
+    assert inspected_text.contains("\"role\":\"user\"");
+
+    let screenshot_params = t_json("{\"name\":\"screenshot-diff\",\"arguments\":{\"baseline\":\"/tmp/base.png\",\"diffOut\":\"/tmp/diff.png\"}}");
+    let screenshot_prompt = match prompt_get_result(screenshot_params) {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    };
+    let screenshot_text = screenshot_prompt.encode();
+    assert screenshot_text.contains("/tmp/base.png");
+    assert screenshot_text.contains("/tmp/diff.png");
+    assert screenshot_text.contains("sim_screenshot");
+
+    let missing_name = t_json("{}");
+    assert prompt_get_result(missing_name).is_err();
+    let unknown_prompt = t_json("{\"name\":\"does-not-exist\"}");
+    assert prompt_get_result(unknown_prompt).is_err();
+
+    let templates = resource_templates_list_result().encode();
+    assert templates.contains("web-sim://devices/{device}");
+    assert templates.contains("web-sim://sessions/{session}/logs");
+    assert templates.contains("web-sim://sessions/{session}/screenshot");
+    assert templates.contains("\"resourceTemplates\"");
+
+    assert device_template_id("web-sim://devices/iphone-18-pro") == "iphone-18-pro";
+    assert device_template_id("web-sim://devices/iphone-18-pro?x=1") == "iphone-18-pro";
+    assert device_template_id("web-sim://devices/") == "";
+    assert device_template_id("web-sim://devices/a/b") == "";
+
+    let route = session_template("web-sim://sessions/tab-1/logs?kind=network&limit=10");
+    assert route.0 == "tab-1";
+    assert route.1 == "logs";
+    assert query_param(resource_query("web-sim://sessions/tab-1/logs?kind=network&limit=10"), "kind") == .Some("network");
+    assert query_param(resource_query("web-sim://sessions/tab-1/logs?kind=network&limit=10"), "limit") == .Some("10");
+    assert query_param(resource_query("web-sim://sessions/tab-1/logs"), "kind") is .None;
+    let shot = session_template("web-sim://sessions/tab-1/screenshot?maxWidth=390&framed=true");
+    assert shot.0 == "tab-1";
+    assert shot.1 == "screenshot";
+    assert legacy_session("web-sim://logs/tab-2", "logs") == "tab-2";
+    assert legacy_session("web-sim://screenshot/tab-2", "screenshot") == "tab-2";
+
+    let prompt_request = t_json("{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"prompts/get\",\"params\":{\"name\":\"simulator-debug\",\"arguments\":{\"issue\":\"tap ignored\"}}}");
+    let prompt_response = match local_message_response(prompt_request) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(prompt_response) == 0i64;
+    assert prompt_response.encode().contains("tap ignored");
+    let missing_prompt_request = t_json("{\"jsonrpc\":\"2.0\",\"id\":\"p2\",\"method\":\"prompts/get\",\"params\":{\"name\":\"missing\"}}");
+    let missing_prompt_response = match local_message_response(missing_prompt_request) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(missing_prompt_response) == -32602;
+    let template_request = t_json("{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"resources/templates/list\"}");
+    let template_response = match local_message_response(template_request) {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    assert t_error_code(template_response) == 0i64;
+    assert template_response.encode().contains("resourceTemplates");
+}

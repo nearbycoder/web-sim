@@ -62,6 +62,7 @@ extern service Host {
     fn patch_split(p0: u64, p1: u64, p2: u64, p3: u64) = "patch_split"
 }
 
+@inline(always)
 priv fn clock_us() -> u64 needs { Host } {
     Host.clock_us()
 }
@@ -294,35 +295,73 @@ priv fn patch_split(p0: u64, p1: u64, p2: u64, p3: u64) needs { Host } {
     Host.patch_split(p0, p1, p2, p3)
 }
 // ---------------------------------------------------------------------------
-// Workspace anchors and cell access.
-// blood-host allocates one 33,554,432-byte (4,194,304 cell) workspace and passes
-// its pointer to wrapped exports. Raw Unicorn callbacks (arm64_block,
-// arm64_branch_hook) and raw JS calls (set_continuation, trace_field) cannot
-// receive the pointer as an argument, so the first wrapped call pins it in a
-// reserved low stack word that every raw callback reads. The stack grows down
-// from 1 MiB and this module's call depth stays far from the bottom word.
+// Workspace access.
+// Wrapped Wasm exports receive the 4,194,304-cell workspace as a safe
+// `mut ws: [u64]` slice. Four raw callbacks (arm64_block, arm64_branch_hook,
+// set_continuation, trace_field) use the fixed Unicorn/JS ABI and cannot
+// receive that slice, so start_process pins the workspace pointer once in a
+// reserved low stack word and those callbacks use the root-based helpers.
+// The single unsafe FFI boundary is anchor_op below; all workspace logic and
+// packed byte access are checked Blood slice operations.
 
-priv const ANCHOR: u64 = 128u64
-priv const U64_MAX: u64 = 18446744073709551615u64
+@inline(always)
+priv fn ANCHOR() -> u64 { 128u64 }
+@inline(always)
+priv fn U64_MAX() -> u64 { 18446744073709551615u64 }
 
-priv fn root() -> u64 needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u64>(ANCHOR).read()
+// op: 0=pin workspace pointer, 1=read cell, 2=write cell, 3=read byte.
+@export("__machine_anchor")
+priv fn anchor_op(op: u64, index: u64, value: u64) -> u64 {
+    provide { std.Unsafe } {
+        if op == 0u64 {
+            std.ffi.MutPtr.from_raw<u64>(ANCHOR()).write(value)
+            value
+        } else {
+            let base = std.ffi.MutPtr.from_raw<u64>(ANCHOR()).read()
+            if op == 1u64 {
+                std.ffi.MutPtr.from_raw<u64>(base + index * 8u64).read()
+            } else { if op == 2u64 {
+                std.ffi.MutPtr.from_raw<u64>(base + index * 8u64).write(value)
+                value
+            } else {
+                std.ffi.MutPtr.from_raw<u8>(base + index).read().to_u64()
+            }}
+        }
+    }
 }
 
-priv fn pin(ws_ptr: u32) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u64>(ANCHOR).write(ws_ptr.to_u64())
+@export("__machine_pin")
+priv fn pin(ws_ptr: u32) {
+    let _ = anchor_op(0u64, 0u64, ws_ptr.to_u64())
 }
 
-priv fn cell(index: u64) -> u64 needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u64>(root() + index * 8u64).read()
+@export("__machine_raw_cell")
+priv fn raw_cell(index: u64) -> u64 {
+    anchor_op(1u64, index, 0u64)
 }
 
-priv fn save(index: u64, value: u64) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u64>(root() + index * 8u64).write(value)
+@export("__machine_raw_save")
+priv fn raw_save(index: u64, value: u64) {
+    let _ = anchor_op(2u64, index, value)
+}
+
+@export("__machine_raw_byte")
+priv fn raw_byte(index: u64) -> u64 {
+    anchor_op(3u64, index, 0u64)
+}
+
+@inline(always)
+priv fn cell(mut ws: [u64], index: u64) -> u64 {
+    ws[index & 4194303u64]
+}
+
+@inline(always)
+priv fn save(mut ws: [u64], index: u64, value: u64) {
+    ws[index & 4194303u64] = value
 }
 
 priv fn sat_add(a: u64, b: u64) -> u64 {
-    if a > U64_MAX - b { U64_MAX } else { a + b }
+    if a > U64_MAX() - b { U64_MAX() } else { a + b }
 }
 
 priv fn sat_sub(a: u64, b: u64) -> u64 {
@@ -338,24 +377,35 @@ priv fn wrap_sub(a: u64, b: u64) -> u64 { a - b }
 @overflow(wrap)
 priv fn wrap_mul(a: u64, b: u64) -> u64 { a * b }
 
-priv fn equal(data: [u8], target: str) -> bool {
-    if data.len() != target.len() { return false }
-    let count = data.len()
-    for i in 0..count {
-        if data[i] != target.byte(i) { return false }
+@overflow(wrap)
+@inline(never)
+priv fn sym_hash(value: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0..value.len() {
+        h = (h ^ value[i].to_u64()) * 1099511628211u64
     }
-    true
+    h
 }
 
+@overflow(wrap)
+@inline(never)
+priv fn sym_hash2(value: [u8]) -> u64 {
+    let h = 15774301397837895699u64
+    for i in 0..value.len() {
+        h = ((h ^ value[i].to_u64()) * 14029467366897019727u64) + 11400714819323198485u64
+    }
+    h
+}
 
-priv fn equal_parts(data: [u8], first: str, second: str) -> bool {
+@inline(never)
+priv fn equal_parts(data: [u8], first: [u8], second: [u8]) -> bool {
     if data.len() != first.len() + second.len() { return false }
     let offset = first.len()
     for i in 0..first.len() {
-        if data[i] != first.byte(i) { return false }
+        if data[i] != first[i] { return false }
     }
     for i in 0..second.len() {
-        if data[offset + i] != second.byte(i) { return false }
+        if data[offset + i] != second[i] { return false }
     }
     true
 }
@@ -364,75 +414,69 @@ priv fn byte_or(data: [u8], index: u64, fallback: u64) -> u64 {
     if index < data.len() { data[index].to_u64() } else { fallback }
 }
 
-// Packed little-endian workspace byte view over the 32 MiB cell workspace.
-priv fn packed_get(index: u64) -> u64 needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u8>(root() + index).read().to_u64()
+// Packed little-endian byte view over the 32 MiB cell workspace.
+@inline(always)
+priv fn packed_get(mut ws: [u64], index: u64) -> u64 {
+    let word = (index >> 3u64) & 4194303u64
+    (ws[word] >> ((index & 7u64) * 8u64)) & 255u64
 }
 
-priv fn packed_set(index: u64, value: u64) -> u64 needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u8>(root() + index).write((value & 255u64).to_u8())
-    value & 255u64
+@inline(always)
+priv fn packed_set(mut ws: [u64], index: u64, value: u64) -> u64 {
+    let word = (index >> 3u64) & 4194303u64
+    let shift = (index & 7u64) * 8u64
+    let clean = value & 255u64
+    ws[word] = (ws[word] & (U64_MAX() ^ (255u64 << shift))) | (clean << shift)
+    clean
 }
 
-priv fn packed_word(index: u64) -> u64 needs { std.Unsafe } {
-    let p = root() + index
-    let ptr = std.ffi.MutPtr.from_raw<u8>(p)
-    ptr.read_at(0u64).to_u64()
-        | (ptr.read_at(1u64).to_u64() << 8u64)
-        | (ptr.read_at(2u64).to_u64() << 16u64)
-        | (ptr.read_at(3u64).to_u64() << 24u64)
-        | (ptr.read_at(4u64).to_u64() << 32u64)
-        | (ptr.read_at(5u64).to_u64() << 40u64)
-        | (ptr.read_at(6u64).to_u64() << 48u64)
-        | (ptr.read_at(7u64).to_u64() << 56u64)
+@inline(always)
+priv fn packed_word(mut ws: [u64], index: u64) -> u64 {
+    let word = (index >> 3u64) & 4194303u64
+    let shift = (index & 7u64) * 8u64
+    if shift == 0u64 { ws[word] }
+    else { (ws[word] >> shift) | (ws[(word + 1u64) & 4194303u64] << (64u64 - shift)) }
 }
 
-priv fn packed_copy(dest: u64, start: u64, count: u64) -> u64 needs { std.Unsafe } {
+priv fn packed_copy(mut ws: [u64], dest: u64, start: u64, count: u64) -> u64 {
     if count == 0u64 || dest == start { return count }
-    let p = root()
     if (dest & 7u64) == 0u64 && (start & 7u64) == 0u64 && (count & 7u64) == 0u64 {
-        let d = dest / 8u64
-        let s = start / 8u64
-        let n = count / 8u64
-        let dp = std.ffi.MutPtr.from_raw<u64>(p + dest)
-        let sp = std.ffi.MutPtr.from_raw<u64>(p + start)
+        let d = dest >> 3u64
+        let s = start >> 3u64
+        let n = count >> 3u64
         if d <= s {
             for i in 0..n {
-                dp.write_at(i, sp.read_at(i))
+                ws[d + i] = ws[s + i]
             }
         } else {
             let i = n
             while i > 0u64 {
                 i = i - 1u64
-                dp.write_at(i, sp.read_at(i))
+                ws[d + i] = ws[s + i]
             }
         }
         return count
     }
-    let dp = std.ffi.MutPtr.from_raw<u8>(p + dest)
-    let sp = std.ffi.MutPtr.from_raw<u8>(p + start)
     if dest < start {
         for i in 0..count {
-            dp.write_at(i, sp.read_at(i))
+            packed_set(mut ws, dest + i, packed_get(mut ws, start + i))
         }
     } else {
         let i = count
         while i > 0u64 {
             i = i - 1u64
-            dp.write_at(i, sp.read_at(i))
+            packed_set(mut ws, dest + i, packed_get(mut ws, start + i))
         }
     }
     count
 }
 
-priv fn packed_find_pair(start: u64, count: u64, pair: u64) -> u64 needs { std.Unsafe } {
-    let p = root() + start
-    let ptr = std.ffi.MutPtr.from_raw<u8>(p)
-    let lo = (pair & 255u64).to_u8()
-    let hi = ((pair >> 8u64) & 255u64).to_u8()
+priv fn packed_find_pair(mut ws: [u64], start: u64, count: u64, pair: u64) -> u64 {
+    let lo = pair & 255u64
+    let hi = (pair >> 8u64) & 255u64
     let i = 0u64
     while i < count {
-        if ptr.read_at(i) == lo && ptr.read_at(i + 1u64) == hi {
+        if packed_get(mut ws, start + i) == lo && packed_get(mut ws, start + i + 1u64) == hi {
             return start + i
         }
         i = i + 1u64

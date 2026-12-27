@@ -1,18 +1,16 @@
 import { build } from 'esbuild'
 import { readFile } from 'node:fs/promises'
-import { relative, join, extname } from 'node:path'
+import { relative, join } from 'node:path'
 import { root,studio } from './project.mjs'
 import { workers } from '../../scripts/browser-options.mjs'
+import makeStudioHostProject from '../../runtime/wasm/studio-host-project.mjs'
 
-const types = {
-  '.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.html':'text/html; charset=utf-8',
-  '.woff2':'font/woff2','.wasm':'application/wasm','.svg':'image/svg+xml',
-}
+const assetCore = makeStudioHostProject({})
 export async function studioAssets() {
   // Don't overwrite public/ui or interfere with the main simulator server.
   const outdir = join(studio,'dist')
   const assets = new Map()
-  const add = (path,bytes) => assets.set(path,{type:types[extname(path)],bytes})
+  const add = (path,bytes) => assets.set(path,{type:assetCore.asset_type(path)||undefined,bytes})
   const options = {absWorkingDir:root,bundle:true,minify:true,write:false,target:'es2022',outdir}
   const builds = await Promise.all([
     build({...options,entryPoints:['studio/ui/main.ts'],format:'esm',splitting:true,external:['/fonts/*'],chunkNames:'chunks/[name]-[hash]'}),

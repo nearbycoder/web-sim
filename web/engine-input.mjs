@@ -1,10 +1,8 @@
 import { makeEngine } from '../runtime/engines.mjs'
-import { deviceRules } from '../runtime/devices.mjs'
+import makeWebWorkersCore from '../runtime/wasm/web-workers-core.mjs'
 
-const milli=(value)=>Math.round(value*1000)
-// Two fingers sampled every 8 ms fit within the timeout. Also cap bursts
-// when a stalled main loop cannot service its timer.
-const firstFrameLimit=250, sampleLimit=64
+const core=makeWebWorkersCore({})
+const firstFrameLimit=Number(core.first_frame_limit()), sampleLimit=Number(core.sample_limit())
 
 // Dispatch in the engine's own DOM realm and keep a press attached to the
 // canvas which received it even if a component remounts before release.
@@ -61,8 +59,11 @@ export function browserInput(canvas,display,game) {
     if (action==='up') presses.delete(second)
     const m=display()
     const b=game?target.getBoundingClientRect():{top:0,left:0,width:m.width,height:m.height}
-    oil.browser_input(deviceRules.touch_action(action),game,milli(point.x),milli(point.y),m.px,m.py,
-      milli(b.left),milli(b.top),milli(b.width),milli(b.height),second)
+    oil.browser_input(core.touch_action(action),game,
+      core.normalize_coordinate(point.x),core.normalize_coordinate(point.y),
+      core.normalize_pixel(m.px),core.normalize_pixel(m.py),
+      core.normalize_offset(b.left),core.normalize_offset(b.top),
+      core.normalize_dimension(b.width),core.normalize_dimension(b.height),second)
     if (action==='up') releaseTarget()
   }
   const inputFrame=()=>{
@@ -77,22 +78,23 @@ export function browserInput(canvas,display,game) {
   }
   const cancelContact=second=>{
     presses.delete(second)
-    if (!presses.get(!second)?.wait) clearBatch()
+    if (!core.cancel_keeps_batch(!!presses.get(!second)?.wait)) clearBatch()
     oil.cancel_browser_contact(game,second)
     releaseTarget()
   }
-  const send=(action,point,second)=>{
+  const send=(rawAction,point,second)=>{
+    const action=core.normalize_action(rawAction)
     if (action==='cancel') return cancelContact(second)
     if (action==='down') {
       // A new gesture must not overlap a lift waiting for its first frame.
-      if (presses.get(second)?.ended || presses.get(!second)?.ended) inputFrame()
+      if (core.press_should_flush(!!presses.get(second)?.ended,!!presses.get(!second)?.ended)) inputFrame()
       if (presses.has(second)) return
       if (!target) {
         if (second && !multiTouch()) return
         target=canvas()
         if (game) target?.focus({preventScroll:true})
       }
-      if (target && desktop && multiTouch() && oil.surface_active()) {
+      if (core.batch_allowed(game,desktop,multiTouch(),oil.surface_active(),!!target)) {
         if (!batch) {
           const next=batch={events:[],deadline:performance.now()+firstFrameLimit}
           next.timer=setTimeout(()=>{if (batch===next) inputFrame()},firstFrameLimit)
@@ -102,10 +104,11 @@ export function browserInput(canvas,display,game) {
     } else {
       const press=presses.get(second)
       if (press?.wait) {
-        if (press.ended) return
-        press.ended=action==='up'
+        const step=core.wait_step(!!press.ended,core.touch_action(action))
+        if (step===0) return
+        if (step===2) press.ended=true
         batch.events.push({action,point:{x:point.x,y:point.y},second,press})
-        if (batch.events.length>=sampleLimit || performance.now()>=batch.deadline) inputFrame()
+        if (core.batch_should_flush(batch.events.length,performance.now(),batch.deadline)) inputFrame()
         return
       }
     }

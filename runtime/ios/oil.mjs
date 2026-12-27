@@ -1,16 +1,15 @@
 import { oilRefs } from '../oil-refs.mjs'
 import makeMachine from '../wasm/machine.mjs'
+import makeOilBridge from '../wasm/ios-oil-bridge.mjs'
 import { hex, linkImage } from './image.mjs'
 
 // Never transport an IEEE-754 payload or a tagged address through a JS
-// Number. The scratch view is cleared before any guest callback can run.
-export const fullWord=(low,high)=>BigInt(low)|(BigInt(high)<<32n)
-const scratchWord=new DataView(new ArrayBuffer(8))
+// Number. The scratch word helpers live in the pure-Blood Oil bridge.
+const oilBridge=makeOilBridge({})
+const oilRaw=oilBridge.raw
+export const fullWord=(low,high)=>BigInt.asUintN(64,oilRaw.full_word(BigInt(low),BigInt(high)))
 export function doubleBits(value) {
-  scratchWord.setFloat64(0,value)
-  const bits=scratchWord.getBigUint64(0)
-  scratchWord.setBigUint64(0,0n)
-  return bits
+  return BigInt.asUintN(64,oilRaw.double_bits(value===undefined?NaN:value))
 }
 
 // A handle denotes a JS value in this synchronous entry only. Reentrant

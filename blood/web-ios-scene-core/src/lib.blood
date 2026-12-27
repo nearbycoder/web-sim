@@ -1,0 +1,635 @@
+// Pure zero-unsafe, zero-host-import geometry for the web iOS scene and
+// Canvas2D bridge. Coordinates are logical points (f64) unless a function is
+// explicitly suffixed with `_fixed`, in which case they use the runtime's
+// signed thousandths of a point. Multi-value results are written into the
+// caller's workspace cells as f64 bit patterns. No unsafe code, no host
+// imports, no global state and no wasm-only link flags.
+namespace web_ios_scene_core;
+
+const CELL_COUNT: u64 = 256u64;
+const MAX_HIT_RECTS: u64 = 64u64;
+
+const DIR_VERTICAL: u64 = 0u64;
+const DIR_HORIZONTAL: u64 = 1u64;
+const DIR_DIAGONAL: u64 = 2u64;
+
+// ---- Scalar helpers --------------------------------------------------------
+
+fn finite(x: f64) -> bool {
+    std.f64.is_finite(x)
+}
+
+fn nz(x: f64) -> f64 {
+    if finite(x) { x } else { 0.0 }
+}
+
+fn positive(x: f64) -> f64 {
+    let v = nz(x);
+    if v < 0.0 { 0.0 } else { v }
+}
+
+fn minf(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn maxf(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn rect_ok(w: f64, h: f64) -> bool {
+    nz(w) > 0.0 && nz(h) > 0.0
+}
+
+fn getf(ws: [u64], i: u64) -> f64 {
+    std.f64.from_bits(ws[i])
+}
+
+fn putf(mut ws: [u64], i: u64, v: f64) {
+    ws[i] = std.f64.to_bits(nz(v))
+}
+
+fn clear_cells(mut ws: [u64], count: u64) {
+    for i in 0..count {
+        putf(mut ws, i, 0.0);
+    }
+}
+
+// ---- Scene culling ---------------------------------------------------------
+
+@export("rect_visible")
+pub fn rect_visible(x: f64, y: f64, w: f64, h: f64,
+                    vx: f64, vy: f64, vw: f64, vh: f64) -> bool {
+    let ix = nz(x);
+    let iy = nz(y);
+    let iw = nz(w);
+    let ih = nz(h);
+    let ox = nz(vx);
+    let oy = nz(vy);
+    let ow = nz(vw);
+    let oh = nz(vh);
+    if iw <= 0.0 || ih <= 0.0 || ow <= 0.0 || oh <= 0.0 {
+        return false;
+    }
+    ix < ox + ow && ix + iw > ox && iy < oy + oh && iy + ih > oy
+}
+
+@export("scene_cull")
+pub fn scene_cull(x: f64, y: f64, w: f64, h: f64,
+                  vx: f64, vy: f64, vw: f64, vh: f64) -> bool {
+    rect_visible(x, y, w, h, vx, vy, vw, vh)
+}
+
+@export("cull_rect")
+pub fn cull_rect(x: f64, y: f64, w: f64, h: f64,
+                 vx: f64, vy: f64, vw: f64, vh: f64) -> bool {
+    rect_visible(x, y, w, h, vx, vy, vw, vh)
+}
+
+@export("cull_rect_margin")
+pub fn cull_rect_margin(x: f64, y: f64, w: f64, h: f64,
+                        vx: f64, vy: f64, vw: f64, vh: f64, margin: f64) -> bool {
+    let m = positive(margin);
+    rect_visible(x, y, w, h, nz(vx) - m, nz(vy) - m, nz(vw) + m * 2.0, nz(vh) + m * 2.0)
+}
+
+@overflow(wrap)
+@export("cull_rect_fixed")
+pub fn cull_rect_fixed(x: i64, y: i64, w: i64, h: i64,
+                       vx: i64, vy: i64, vw: i64, vh: i64) -> bool {
+    if w <= 0i64 || h <= 0i64 || vw <= 0i64 || vh <= 0i64 {
+        return false;
+    }
+    x < vx + vw && x + w > vx && y < vy + vh && y + h > vy
+}
+
+@export("visible_fraction")
+pub fn visible_fraction(x: f64, y: f64, w: f64, h: f64,
+                        vx: f64, vy: f64, vw: f64, vh: f64) -> f64 {
+    if !rect_ok(w, h) || !rect_ok(vw, vh) {
+        return 0.0;
+    }
+    let left = maxf(nz(x), nz(vx));
+    let top = maxf(nz(y), nz(vy));
+    let right = minf(nz(x) + nz(w), nz(vx) + nz(vw));
+    let bottom = minf(nz(y) + nz(h), nz(vy) + nz(vh));
+    let iw = right - left;
+    let ih = bottom - top;
+    if iw <= 0.0 || ih <= 0.0 {
+        0.0
+    } else {
+        (iw * ih) / (nz(w) * nz(h))
+    }
+}
+
+// ---- Rect intersection, clipping and dirty-rect unions ---------------------
+
+fn intersect_into(mut ws: [u64], ax: f64, ay: f64, aw: f64, ah: f64,
+                   bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    if !rect_ok(aw, ah) || !rect_ok(bw, bh) {
+        clear_cells(mut ws, 4u64);
+        return false;
+    }
+    let left = maxf(nz(ax), nz(bx));
+    let top = maxf(nz(ay), nz(by));
+    let right = minf(nz(ax) + nz(aw), nz(bx) + nz(bw));
+    let bottom = minf(nz(ay) + nz(ah), nz(by) + nz(bh));
+    let iw = right - left;
+    let ih = bottom - top;
+    if iw <= 0.0 || ih <= 0.0 {
+        clear_cells(mut ws, 4u64);
+        return false;
+    }
+    putf(mut ws, 0u64, left);
+    putf(mut ws, 1u64, top);
+    putf(mut ws, 2u64, iw);
+    putf(mut ws, 3u64, ih);
+    true
+}
+
+fn union_into(mut ws: [u64], ax: f64, ay: f64, aw: f64, ah: f64,
+               bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    let a_ok = rect_ok(aw, ah);
+    let b_ok = rect_ok(bw, bh);
+    if !a_ok && !b_ok {
+        clear_cells(mut ws, 4u64);
+        return false;
+    }
+    if !a_ok {
+        putf(mut ws, 0u64, nz(bx));
+        putf(mut ws, 1u64, nz(by));
+        putf(mut ws, 2u64, nz(bw));
+        putf(mut ws, 3u64, nz(bh));
+        return true;
+    }
+    if !b_ok {
+        putf(mut ws, 0u64, nz(ax));
+        putf(mut ws, 1u64, nz(ay));
+        putf(mut ws, 2u64, nz(aw));
+        putf(mut ws, 3u64, nz(ah));
+        return true;
+    }
+    let left = minf(nz(ax), nz(bx));
+    let top = minf(nz(ay), nz(by));
+    let right = maxf(nz(ax) + nz(aw), nz(bx) + nz(bw));
+    let bottom = maxf(nz(ay) + nz(ah), nz(by) + nz(bh));
+    putf(mut ws, 0u64, left);
+    putf(mut ws, 1u64, top);
+    putf(mut ws, 2u64, right - left);
+    putf(mut ws, 3u64, bottom - top);
+    true
+}
+
+@export("rect_intersects")
+pub fn rect_intersects(ax: f64, ay: f64, aw: f64, ah: f64,
+                       bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    if !rect_ok(aw, ah) || !rect_ok(bw, bh) {
+        return false;
+    }
+    maxf(nz(ax), nz(bx)) < minf(nz(ax) + nz(aw), nz(bx) + nz(bw)) &&
+        maxf(nz(ay), nz(by)) < minf(nz(ay) + nz(ah), nz(by) + nz(bh))
+}
+
+@export("clip_rect")
+pub fn clip_rect(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                 cx: f64, cy: f64, cw: f64, ch: f64) -> bool {
+    intersect_into(mut ws, x, y, w, h, cx, cy, cw, ch)
+}
+
+@export("intersect_rect")
+pub fn intersect_rect(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                      cx: f64, cy: f64, cw: f64, ch: f64) -> bool {
+    intersect_into(mut ws, x, y, w, h, cx, cy, cw, ch)
+}
+
+@export("dirty_intersect")
+pub fn dirty_intersect(mut ws: [u64], ax: f64, ay: f64, aw: f64, ah: f64,
+                       bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    intersect_into(mut ws, ax, ay, aw, ah, bx, by, bw, bh)
+}
+
+@export("dirty_union")
+pub fn dirty_union(mut ws: [u64], ax: f64, ay: f64, aw: f64, ah: f64,
+                   bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    union_into(mut ws, ax, ay, aw, ah, bx, by, bw, bh)
+}
+
+@export("dirty_intersection_area")
+pub fn dirty_intersection_area(ax: f64, ay: f64, aw: f64, ah: f64,
+                               bx: f64, by: f64, bw: f64, bh: f64) -> f64 {
+    if !rect_ok(aw, ah) || !rect_ok(bw, bh) {
+        return 0.0;
+    }
+    let left = maxf(nz(ax), nz(bx));
+    let top = maxf(nz(ay), nz(by));
+    let right = minf(nz(ax) + nz(aw), nz(bx) + nz(bw));
+    let bottom = minf(nz(ay) + nz(ah), nz(by) + nz(bh));
+    let iw = right - left;
+    let ih = bottom - top;
+    if iw <= 0.0 || ih <= 0.0 { 0.0 } else { iw * ih }
+}
+
+@export("dirty_union_area")
+pub fn dirty_union_area(ax: f64, ay: f64, aw: f64, ah: f64,
+                        bx: f64, by: f64, bw: f64, bh: f64) -> f64 {
+    let a_ok = rect_ok(aw, ah);
+    let b_ok = rect_ok(bw, bh);
+    if !a_ok && !b_ok {
+        return 0.0;
+    }
+    if !a_ok {
+        return nz(bw) * nz(bh);
+    }
+    if !b_ok {
+        return nz(aw) * nz(ah);
+    }
+    let left = minf(nz(ax), nz(bx));
+    let top = minf(nz(ay), nz(by));
+    let right = maxf(nz(ax) + nz(aw), nz(bx) + nz(bw));
+    let bottom = maxf(nz(ay) + nz(ah), nz(by) + nz(bh));
+    (right - left) * (bottom - top)
+}
+
+// ---- Rounded-rectangle corner-radius clamping ------------------------------
+
+fn clamp_radius_value(radius: f64, w: f64, h: f64) -> f64 {
+    let ww = nz(w);
+    let hh = nz(h);
+    if ww <= 0.0 || hh <= 0.0 {
+        return 0.0;
+    }
+    let half = minf(ww, hh) * 0.5;
+    let r = positive(radius);
+    if r > half { half } else { r }
+}
+
+@export("clamp_corner_radius")
+pub fn clamp_corner_radius(radius: f64, w: f64, h: f64) -> f64 {
+    clamp_radius_value(radius, w, h)
+}
+
+@export("clamp_radius")
+pub fn clamp_radius(radius: f64, w: f64, h: f64) -> f64 {
+    clamp_radius_value(radius, w, h)
+}
+
+@export("resolve_corner_radius")
+pub fn resolve_corner_radius(radius: f64, w: f64, h: f64) -> f64 {
+    clamp_radius_value(radius, w, h)
+}
+
+@export("clamp_corner_radius_fixed")
+pub fn clamp_corner_radius_fixed(radius: i64, w: i64, h: i64) -> i64 {
+    if w <= 0i64 || h <= 0i64 {
+        return 0i64;
+    }
+    let half = if w < h { w / 2i64 } else { h / 2i64 };
+    let r = if radius < 0i64 { 0i64 } else { radius };
+    if r > half { half } else { r }
+}
+
+@export("inset_corner_radius")
+pub fn inset_corner_radius(radius: f64, w: f64, h: f64, inset: f64) -> f64 {
+    let r = clamp_radius_value(radius, w, h);
+    let i = positive(inset);
+    let inner = if r > i { r - i } else { 0.0 };
+    let iw = nz(w) - i * 2.0;
+    let ih = nz(h) - i * 2.0;
+    if iw <= 0.0 || ih <= 0.0 {
+        return 0.0;
+    }
+    let half = minf(iw, ih) * 0.5;
+    if inner > half { half } else { inner }
+}
+
+@export("rounded_rect_contains")
+pub fn rounded_rect_contains(px: f64, py: f64, x: f64, y: f64,
+                             w: f64, h: f64, radius: f64) -> bool {
+    if !rect_ok(w, h) {
+        return false;
+    }
+    let xx = nz(x);
+    let yy = nz(y);
+    let ww = nz(w);
+    let hh = nz(h);
+    let qx = nz(px);
+    let qy = nz(py);
+    if qx < xx || qy < yy || qx > xx + ww || qy > yy + hh {
+        return false;
+    }
+    let r = clamp_radius_value(radius, ww, hh);
+    if r <= 0.0 {
+        return true;
+    }
+    let cx = if qx < xx + r { xx + r } else if qx > xx + ww - r { xx + ww - r } else { qx };
+    let cy = if qy < yy + r { yy + r } else if qy > yy + hh - r { yy + hh - r } else { qy };
+    let dx = qx - cx;
+    let dy = qy - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+// ---- Clip, mask, shadow and gradient geometry ------------------------------
+
+@export("clip_geometry")
+pub fn clip_geometry(mut ws: [u64], x: f64, y: f64, w: f64, h: f64, radius: f64) -> bool {
+    if !rect_ok(w, h) {
+        clear_cells(mut ws, 6u64);
+        return false;
+    }
+    let r = clamp_radius_value(radius, w, h);
+    putf(mut ws, 0u64, nz(x));
+    putf(mut ws, 1u64, nz(y));
+    putf(mut ws, 2u64, nz(w));
+    putf(mut ws, 3u64, nz(h));
+    putf(mut ws, 4u64, r);
+    putf(mut ws, 5u64, if r > 0.0 { 1.0 } else { 0.0 });
+    true
+}
+
+@export("clip_rect_geometry")
+pub fn clip_rect_geometry(mut ws: [u64], x: f64, y: f64, w: f64, h: f64, radius: f64) -> bool {
+    clip_geometry(mut ws, x, y, w, h, radius)
+}
+
+@export("mask_geometry")
+pub fn mask_geometry(mut ws: [u64], x: f64, y: f64, w: f64, h: f64, radius: f64,
+                     outer_w: f64, outer_h: f64) -> bool {
+    let ow = positive(outer_w);
+    let oh = positive(outer_h);
+    putf(mut ws, 0u64, 0.0 - ow);
+    putf(mut ws, 1u64, 0.0 - oh);
+    putf(mut ws, 2u64, ow * 3.0);
+    putf(mut ws, 3u64, oh * 3.0);
+    let ok = rect_ok(w, h);
+    let r = if ok { clamp_radius_value(radius, w, h) } else { 0.0 };
+    putf(mut ws, 4u64, nz(x));
+    putf(mut ws, 5u64, nz(y));
+    putf(mut ws, 6u64, nz(w));
+    putf(mut ws, 7u64, nz(h));
+    putf(mut ws, 8u64, r);
+    putf(mut ws, 9u64, if ok { 1.0 } else { 0.0 });
+    ok
+}
+
+fn shadow_scale(scale: f64) -> f64 {
+    if finite(scale) { scale } else { 1.0 }
+}
+
+fn shadow_extent_value(blur: f64, ox: f64, oy: f64, scale: f64) -> f64 {
+    let s = shadow_scale(scale);
+    let b = positive(blur);
+    let sx = nz(ox) * s;
+    let sy = nz(oy) * s;
+    let off = maxf(sx.abs(), sy.abs());
+    off + b * s.abs() * 1.5
+}
+
+@export("shadow_geometry")
+pub fn shadow_geometry(mut ws: [u64], blur: f64, ox: f64, oy: f64, scale: f64) -> bool {
+    let s = shadow_scale(scale);
+    let b = positive(blur);
+    let sx = nz(ox) * s;
+    let sy = nz(oy) * s;
+    let sb = b * s;
+    putf(mut ws, 0u64, sb);
+    putf(mut ws, 1u64, sx);
+    putf(mut ws, 2u64, sy);
+    putf(mut ws, 3u64, shadow_extent_value(blur, ox, oy, scale));
+    sb != 0.0 || sx != 0.0 || sy != 0.0
+}
+
+@export("shadow_metrics")
+pub fn shadow_metrics(mut ws: [u64], blur: f64, offset: f64, scale: f64) -> bool {
+    shadow_geometry(mut ws, blur, 0.0, offset, scale)
+}
+
+@export("shadow_extent")
+pub fn shadow_extent(blur: f64, ox: f64, oy: f64, scale: f64) -> f64 {
+    shadow_extent_value(blur, ox, oy, scale)
+}
+
+@export("shadow_bounds")
+pub fn shadow_bounds(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                     blur: f64, ox: f64, oy: f64, scale: f64) -> bool {
+    if !rect_ok(w, h) {
+        clear_cells(mut ws, 4u64);
+        return false;
+    }
+    let s = shadow_scale(scale);
+    let spread = positive(blur) * s.abs();
+    let sx = nz(x) + nz(ox) * s - spread;
+    let sy = nz(y) + nz(oy) * s - spread;
+    let sw = nz(w) + spread * 2.0;
+    let sh = nz(h) + spread * 2.0;
+    let left = minf(nz(x), sx);
+    let top = minf(nz(y), sy);
+    let right = maxf(nz(x) + nz(w), sx + sw);
+    let bottom = maxf(nz(y) + nz(h), sy + sh);
+    putf(mut ws, 0u64, left);
+    putf(mut ws, 1u64, top);
+    putf(mut ws, 2u64, right - left);
+    putf(mut ws, 3u64, bottom - top);
+    true
+}
+
+@export("gradient_geometry")
+pub fn gradient_geometry(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                         radius: f64, direction: u64) -> bool {
+    if !rect_ok(w, h) {
+        clear_cells(mut ws, 10u64);
+        return false;
+    }
+    let xx = nz(x);
+    let yy = nz(y);
+    let ww = nz(w);
+    let hh = nz(h);
+    let horizontal = direction == DIR_HORIZONTAL || direction == DIR_DIAGONAL;
+    let vertical = direction != DIR_HORIZONTAL;
+    let x1 = if horizontal { xx + ww } else { xx };
+    let y1 = if vertical { yy + hh } else { yy };
+    let r = clamp_radius_value(radius, ww, hh);
+    putf(mut ws, 0u64, xx);
+    putf(mut ws, 1u64, yy);
+    putf(mut ws, 2u64, x1);
+    putf(mut ws, 3u64, y1);
+    putf(mut ws, 4u64, xx);
+    putf(mut ws, 5u64, yy);
+    putf(mut ws, 6u64, ww);
+    putf(mut ws, 7u64, hh);
+    putf(mut ws, 8u64, r);
+    putf(mut ws, 9u64, 1.0);
+    true
+}
+
+@export("linear_gradient_geometry")
+pub fn linear_gradient_geometry(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                                radius: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    if !rect_ok(w, h) {
+        clear_cells(mut ws, 10u64);
+        return false;
+    }
+    putf(mut ws, 0u64, nz(x0));
+    putf(mut ws, 1u64, nz(y0));
+    putf(mut ws, 2u64, nz(x1));
+    putf(mut ws, 3u64, nz(y1));
+    putf(mut ws, 4u64, nz(x));
+    putf(mut ws, 5u64, nz(y));
+    putf(mut ws, 6u64, nz(w));
+    putf(mut ws, 7u64, nz(h));
+    putf(mut ws, 8u64, clamp_radius_value(radius, w, h));
+    putf(mut ws, 9u64, 1.0);
+    true
+}
+
+@export("vertical_gradient_geometry")
+pub fn vertical_gradient_geometry(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                                  radius: f64) -> bool {
+    gradient_geometry(mut ws, x, y, w, h, radius, DIR_VERTICAL)
+}
+
+// ---- Hit-test geometry and priority ----------------------------------------
+
+fn hit_point_value(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !rect_ok(w, h) {
+        return false;
+    }
+    let qx = nz(px);
+    let qy = nz(py);
+    let rx = nz(x);
+    let ry = nz(y);
+    qx >= rx && qy >= ry && qx < rx + nz(w) && qy < ry + nz(h)
+}
+
+@export("hit_test_point")
+pub fn hit_test_point(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    hit_point_value(px, py, x, y, w, h)
+}
+
+@export("hit_test_rect")
+pub fn hit_test_rect(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    hit_point_value(px, py, x, y, w, h)
+}
+
+@export("hit_test_inclusive")
+pub fn hit_test_inclusive(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !rect_ok(w, h) {
+        return false;
+    }
+    let qx = nz(px);
+    let qy = nz(py);
+    let rx = nz(x);
+    let ry = nz(y);
+    qx >= rx && qy >= ry && qx <= rx + nz(w) && qy <= ry + nz(h)
+}
+
+@overflow(wrap)
+@export("hit_test_fixed")
+pub fn hit_test_fixed(px: i64, py: i64, x: i64, y: i64, w: i64, h: i64) -> bool {
+    if w <= 0i64 || h <= 0i64 {
+        return false;
+    }
+    px >= x && py >= y && px < x + w && py < y + h
+}
+
+@export("hit_order")
+pub fn hit_order(index: u64, count: u64) -> u64 {
+    if index >= count { 0u64 } else { index + 1u64 }
+}
+
+@export("hit_priority")
+pub fn hit_priority(index: u64, count: u64, flags: u64) -> i64 {
+    let disabled = (flags & 1u64) != 0u64;
+    let hidden = (flags & 2u64) != 0u64;
+    if disabled || hidden || index >= count {
+        return -1i64;
+    }
+    (index + 1u64).to_i64()
+}
+
+@export("hit_priority_flags")
+pub fn hit_priority_flags(index: u64, count: u64, flags: u64) -> i64 {
+    hit_priority(index, count, flags)
+}
+
+@export("hit_beats")
+pub fn hit_beats(candidate: i64, current: i64) -> bool {
+    candidate > current
+}
+
+@export("hit_pick")
+pub fn hit_pick(candidate_hit: bool, candidate_priority: i64, best_priority: i64) -> bool {
+    candidate_hit && candidate_priority > best_priority
+}
+
+@export("hit_test_priority")
+pub fn hit_test_priority(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64,
+                         index: u64, count: u64, flags: u64) -> i64 {
+    let disabled = (flags & 1u64) != 0u64;
+    let hidden = (flags & 2u64) != 0u64;
+    if disabled || hidden || index >= count || !hit_point_value(px, py, x, y, w, h) {
+        return -1i64;
+    }
+    (index + 1u64).to_i64()
+}
+
+@export("hit_test_layer")
+pub fn hit_test_layer(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64,
+                      index: u64, count: u64, flags: u64) -> i64 {
+    hit_test_priority(px, py, x, y, w, h, index, count, flags)
+}
+
+@export("hit_expand_rect")
+pub fn hit_expand_rect(mut ws: [u64], x: f64, y: f64, w: f64, h: f64,
+                       min_w: f64, min_h: f64) -> bool {
+    if !rect_ok(w, h) {
+        clear_cells(mut ws, 4u64);
+        return false;
+    }
+    let ww = maxf(nz(w), positive(min_w));
+    let hh = maxf(nz(h), positive(min_h));
+    let xx = nz(x) - (ww - nz(w)) * 0.5;
+    let yy = nz(y) - (hh - nz(h)) * 0.5;
+    putf(mut ws, 0u64, xx);
+    putf(mut ws, 1u64, yy);
+    putf(mut ws, 2u64, ww);
+    putf(mut ws, 3u64, hh);
+    true
+}
+
+@export("hit_test_expanded")
+pub fn hit_test_expanded(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64,
+                         min_w: f64, min_h: f64) -> bool {
+    if !rect_ok(w, h) {
+        return false;
+    }
+    let ww = maxf(nz(w), positive(min_w));
+    let hh = maxf(nz(h), positive(min_h));
+    let xx = nz(x) - (ww - nz(w)) * 0.5;
+    let yy = nz(y) - (hh - nz(h)) * 0.5;
+    hit_point_value(px, py, xx, yy, ww, hh)
+}
+
+// Topmost hit for a list of f64 rectangles stored in the workspace
+// (x, y, w, h per rect, up to 64 rects). Later entries have higher priority;
+// returns index + 1 so 0 means no hit.
+@export("hit_test_list")
+pub fn hit_test_list(mut ws: [u64], px: f64, py: f64, count: u64) -> u64 {
+    let total = if count > MAX_HIT_RECTS { MAX_HIT_RECTS } else { count };
+    let i = total;
+    while i > 0u64 {
+        i = i - 1u64;
+        let base = i * 4u64;
+        let rx = getf(ws, base);
+        let ry = getf(ws, base + 1u64);
+        let rw = getf(ws, base + 2u64);
+        let rh = getf(ws, base + 3u64);
+        if hit_point_value(px, py, rx, ry, rw, rh) {
+            return i + 1u64;
+        }
+    }
+    0u64
+}
+
+@export("cell_count")
+pub fn cell_count() -> u64 {
+    CELL_COUNT
+}

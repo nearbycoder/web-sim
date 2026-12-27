@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url'
 import { zipSync } from 'fflate'
 import { encode } from 'fast-png'
 import { parseImage } from '../../runtime/ios/image.mjs'
+import makeStudioBuildIos from '../../runtime/wasm/studio-build-ios.mjs'
 import { buildSwift } from './apple/swift.mjs'
+
+const iosCore = makeStudioBuildIos({})
 
 const apple = fileURLToPath(new URL('./apple', import.meta.url))
 const root = resolve(apple, '../../..')
@@ -50,11 +53,10 @@ export async function iosTools() {
 }
 
 function validate(files, app) {
-  if (typeof app?.name !== 'string' || !app.name.trim() || app.name.length > 96 || !app.name.isWellFormed()
-      || /[\x00-\x1f\x7f/\\]/.test(app.name)) {
+  if (typeof app?.name !== 'string' || !app.name.isWellFormed() || !iosCore.app_name_valid(app.name)) {
     throw new Error('A valid app name is required.')
   }
-  if (typeof app.id !== 'string' || app.id.length > 255 || !/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(app.id)) {
+  if (typeof app.id !== 'string' || !iosCore.bundle_id_valid(app.id)) {
     throw new Error('Use a bundle identifier such as dev.websim.daymark.')
   }
   if (!files || typeof files !== 'object' || ![null, Object.prototype].includes(Object.getPrototypeOf(files))) {
@@ -65,25 +67,22 @@ function validate(files, app) {
   let size = 0
   for (const name of names) {
     const text = files[name]
-    if (name.length > 240 || !/\.(?:m|h|swift)$/.test(name)
-        || name.split('/').some(part => !/^[A-Za-z0-9_][A-Za-z0-9_.+ -]*$/.test(part))
+    if (!iosCore.source_name_valid(name)
         || typeof text !== 'string' || !text.isWellFormed() || text.includes('\0')) {
       throw new Error('Invalid iOS source file: ' + name)
     }
     size += Buffer.byteLength(text)
     if (size > 2 * 1024 * 1024) throw new Error('iOS source exceeds 2 MiB.')
   }
-  const paths = new Set(names.map(name => name.toLowerCase()))
-  if (paths.size !== names.length) throw new Error('Duplicate iOS source file.')
-  for (const path of paths) {
-    for (let i = path.indexOf('/'); i > 0; i = path.indexOf('/', i + 1)) {
-      if (paths.has(path.slice(0, i))) throw new Error('An iOS source file cannot also be a folder.')
-    }
-  }
-  const swift = names.some(name => name.endsWith('.swift'))
-  if (swift && names.some(name => !name.endsWith('.swift'))) throw new Error('Build SwiftUI or Objective-C separately.')
-  if (!swift && !names.some(name => name.endsWith('.m'))) throw new Error('Add a .m file with a main function.')
-  return { names, swift }
+  const [code, detail = ''] = iosCore.plan_sources(names.join('\n')).split('\t')
+  if (code === '1') throw new Error('Supply 1–128 iOS source files.')
+  if (code === '2') throw new Error('Invalid iOS source file: ' + detail)
+  if (code === '3') throw new Error('Duplicate iOS source file.')
+  if (code === '4') throw new Error('An iOS source file cannot also be a folder.')
+  if (code === '5') throw new Error('Build SwiftUI or Objective-C separately.')
+  if (code === '6') throw new Error('Add a .m file with a main function.')
+  if (code !== '0') throw new Error('Unable to plan the iOS build.')
+  return { names, swift: detail === 'swift' }
 }
 
 export async function buildIOS({ dir, files, app, run, signal }) {
@@ -91,7 +90,7 @@ export async function buildIOS({ dir, files, app, run, signal }) {
   const { names, swift } = validate(files, app)
   if (!dir || !isAbsolute(dir)) throw new Error('Expected an absolute iOS build directory.')
   const tools = await toolchain()
-  const name = app.name.replace(/[^A-Za-z0-9_-]/g, '').replace(/^[-_]+/, '').slice(0, 64) || 'StudioApp'
+  const name = iosCore.executable_name(app.name)
   const warnings = []
   // Only the fixed tool commands below run. The Studio server supplies an
   // isolated runner. Language features such as #include require that boundary.
@@ -99,9 +98,9 @@ export async function buildIOS({ dir, files, app, run, signal }) {
     signal?.throwIfAborted()
     const { stderr } = await run(command, args, { cwd: dir, env, signal, timeoutMs: 60000 })
     signal?.throwIfAborted()
-    for (const line of String(stderr ?? '').split('\n')) {
-      if (/\bwarning:/.test(line) && warnings.length < 32) warnings.push(line)
-    }
+    const remaining = 32 - warnings.length
+    const found = remaining > 0 ? iosCore.warning_lines(String(stderr ?? ''), remaining) : ''
+    if (found) warnings.push(...found.split('\n'))
   }
   async function stage() {
     for (const path of names) {
@@ -141,30 +140,11 @@ export async function buildIOS({ dir, files, app, run, signal }) {
   }
   const base = 'Payload/' + name + '.app/'
   const bytes = zipSync({
-    [base + 'Info.plist']: Buffer.from(plist(app, name)),
+    [base + 'Info.plist']: Buffer.from(iosCore.format_info_plist(app.name, app.id, name)),
     [base + name]: [binary, { os: 3, attrs: 0o100755 << 16 }],
     [base + 'AppIcon.png']: icon(),
   }, { mtime: new Date(2025, 0, 1) })
   return { bytes, filename: name + '.ipa', format: 'ipa', warnings }
-}
-
-function plist(app, name) {
-  const title = app.name.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>${app.id}</string>
-<key>CFBundleName</key><string>${title}</string>
-<key>CFBundleDisplayName</key><string>${title}</string>
-<key>CFBundleExecutable</key><string>${name}</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>MinimumOSVersion</key><string>16.0</string>
-<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
-<key>CFBundleIconFiles</key><array><string>AppIcon.png</string></array>
-<key>UILaunchScreen</key><dict/>
-</dict></plist>
-`
 }
 
 let previewIcon

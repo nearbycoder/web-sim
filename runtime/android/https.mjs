@@ -2,6 +2,13 @@
 // operations here. The VM owns the Java objects, worker stacks and streams.
 import { createTransport } from '../../web/transport.mjs'
 import { network, networkCall, networkValue } from '../http-protocol.mjs'
+import makePlistResources from '../wasm/plist-resources.mjs'
+
+const plist = makePlistResources({})
+function androidTarget(spec, base = '') {
+  if (typeof spec !== 'string' || !spec.length || spec.length > 8192) return ''
+  return plist.android_target(spec, base)
+}
 
 export function androidHttps(oil, string, app, options) {
   const envOk = typeof options?.update === 'function' &&
@@ -41,15 +48,17 @@ export function androidHttps(oil, string, app, options) {
   }
   return {
     url(spec, base) {
-      const value = networkValue(network.android_target, string(spec), base ? string(base) : undefined)
+      const value = androidTarget(string(spec), base ? string(base) : '')
       return value ? oil.import_text(value) : 0
     },
     request(id, address, method, ms, start, length, okHttpGet) {
       if (!send || closed) throw new Error('Android HTTPS transport unavailable.')
+      const addressText = string(address)
+      if (!androidTarget(addressText)) throw new SyntaxError('Invalid Android HTTPS destination.')
       const controller = new AbortController()
       pending.set(id, controller)
       const body = length ? oil.bytes.slice(start, start + length) : undefined
-      const packet = networkValue(network.android_packet, string(address), string(method), body, ms / 1000, controller.signal, {
+      const packet = networkValue(network.android_packet, addressText, string(method), body, ms / 1000, controller.signal, {
         field: (i, val) => { const ref = oil.https_field(id, i, val); return ref ? string(ref) : undefined },
       })
       queueMicrotask(async () => {

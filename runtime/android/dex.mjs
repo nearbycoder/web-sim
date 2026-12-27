@@ -1,7 +1,7 @@
 // One private Oil instance per Activity task. No IPC, dynamic dispatch to
 // host properties, executable code generation, or Android service handles.
 import makeDex from '../wasm/dex.mjs'
-import makeDexHost from '../wasm/dexhost.mjs'
+import makeAndroidDexHostCore from '../wasm/android-dex-host-core.mjs'
 import { androidHttps } from './https.mjs'
 import { browserIntent } from './browser.mjs'
 import { androidKeys } from './keys.mjs'
@@ -11,22 +11,15 @@ import { GuestCookies } from '../guest-cookies.mjs'
 import { decodeImage, imageFromData, valid } from '../bitmap.mjs'
 import { assetRules, imageInput, pixelBuffer } from '../assets.mjs'
 
-const dexHost = makeDexHost()
+const hostCore = makeAndroidDexHostCore({})
 const utf16 = new TextDecoder('utf-16le')
 
 const tzFormatters = new Map()
 function resolveTimeZoneOffset(name, epochMs) {
   if (typeof name !== 'string' || !name || name.length > 64) return 0
-  if (name === 'UTC' || name === 'GMT' || name === 'Etc/UTC' || name === 'Etc/GMT' || name === 'Z') {
-    return 0x100000000
-  }
-  const fixed = /^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(name)
-  if (fixed) {
-    const hh = Number(fixed[2]), mm = Number(fixed[3] ?? '0')
-    if (hh > 23 || mm > 59) return 0
-    const offset = (fixed[1] === '-' ? -1 : 1) * ((hh * 60 + mm) * 60000)
-    return 0x100000000 + (offset >>> 0)
-  }
+  const kind = hostCore.timezone_name_kind(name)
+  if (kind === 2) return 0
+  if (kind === 1) return 0x100000000 + (hostCore.timezone_fixed_offset_ms(name) >>> 0)
   try {
     let fmt = tzFormatters.get(name)
     if (!fmt) {
@@ -59,32 +52,13 @@ function resolveTimeZoneOffset(name, epochMs) {
 
 export function parseWebPHeader(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 30) return undefined
-  if (bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46 ||
-      bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50) return undefined
-  const c0 = bytes[12], c1 = bytes[13], c2 = bytes[14], c3 = bytes[15]
-  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
-    const flags = bytes[20]
-    const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16))
-    const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16))
-    if (width > 0 && height > 0 && width <= 65535 && height <= 65535) {
-      return { width, height, hasAlpha: !!(flags & 0x10) }
-    }
-    return undefined
+  const packed = hostCore.webp_header(bytes.subarray(0, 30))
+  if (!packed) return undefined
+  return {
+    width: packed & 0xffff,
+    height: Math.floor(packed / 0x10000) & 0xffff,
+    hasAlpha: packed >= 0x100000000,
   }
-  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4c) {
-    if (bytes[20] !== 0x2f) return undefined
-    const bits = (bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)) >>> 0
-    const width = (bits & 0x3fff) + 1
-    const height = ((bits >>> 14) & 0x3fff) + 1
-    return { width, height, hasAlpha: !!((bits >>> 28) & 1) }
-  }
-  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x20) {
-    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return undefined
-    const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff
-    const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff
-    if (width > 0 && height > 0) return { width, height, hasAlpha: false }
-  }
-  return undefined
 }
 
 // Keep only immutable file spans and a copy of the small Oil header alive
@@ -219,9 +193,9 @@ function doubles() {
  */
 export function openDex(dex, app, canvas, strings, network, preferences, services) {
   const activity = app.android?.activity
-  if (!activity || !dexHost.valid_class_len(activity.length, true)) throw new Error('Missing or invalid Android launcher activity.')
+  if (!activity || !hostCore.valid_class_len(activity.length, true)) throw new Error('Missing or invalid Android launcher activity.')
   const application = app.android?.application
-  if (application && !dexHost.valid_class_len(application.length, false)) throw new Error('Invalid Android application class.')
+  if (application && !hostCore.valid_class_len(application.length, false)) throw new Error('Invalid Android application class.')
   const readUtf16 = (offset, count, vm = oil, exact = false) => {
     if (!count) return ''
     // Editor offsets count every Java char, including a leading BOM and
@@ -238,7 +212,6 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     if (!span) return ''
     return readUtf16(span >>> 0, Math.floor(span / 0x100000000), vm, exact)
   }
-  const symbol = span => string(span).slice(0, 128).replace(/[\x00-\x1f\x7f]/g, '')
   const displayText = (span, caps) => caps ? string(span).toUpperCase() : string(span)
   let closed=false, paused=false, pendingURL
   /** @type {number|null} */
@@ -354,25 +327,25 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         if (!value) return 0
         if (index === 2) {
           if (value.string === undefined) return 0
-          if (typeof value.string !== 'string' || !dexHost.valid_resource_text(value.string.length)) throw new Error('Invalid Android resource text.')
+          if (typeof value.string !== 'string' || !hostCore.valid_resource_text(value.string.length)) throw new Error('Invalid Android resource text.')
           return instance().import_text(value.string)
         }
         const n = index >= 4 ? value.window?.get(index) ?? 0
           : index === 0 ? value.type : index === 1 ? value.data : value.density ?? 0
-        if (!Number.isInteger(n) || n < 0 || !dexHost.valid_resource_value(index, n)) throw new Error('Invalid Android resource value.')
+        if (!Number.isInteger(n) || n < 0 || !hostCore.valid_resource_value(index, n)) throw new Error('Invalid Android resource value.')
         return n
       },
       resource_component(id, index) {
         const value = services?.resourceNames?.get(id)?.[index]
         if (!value) return 0
-        if (typeof value !== 'string' || !dexHost.valid_resource_text(value.length)) throw new Error('Invalid Android resource name.')
+        if (typeof value !== 'string' || !hostCore.valid_resource_text(value.length)) throw new Error('Invalid Android resource name.')
         return instance().import_text(value)
       },
       resource_text(id) {
         const value = strings?.get(id)
         if (value === undefined) return 0
         if (typeof value !== 'string') throw new Error('Invalid Android string resource.')
-        if (!dexHost.valid_resource_text(value.length)) throw new Error('Oversized Android string resource.')
+        if (!hostCore.valid_resource_text(value.length)) throw new Error('Oversized Android string resource.')
         return instance().import_text(value)
       },
       segment_units(span,mode,out) {
@@ -487,13 +460,12 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       return 0
     },
     failure(message, detail) {
-      const value = message === 'Unsupported DEX opcode' ? '0x' + detail.toString(16).padStart(2, '0') : detail
-      throw new Error(message + (value ? ' (' + value + ')' : '') + '.')
+      throw new Error(hostCore.failure_text(message, detail))
     },
     unsupported(kind, type, name) {
-      const owner = symbol(type).replace(/^L|;$/g, '').replaceAll('/', '.')
-      if (kind === 'reflection') throw new Error('Unsupported Android reflection via java.lang.Class.' + symbol(name) + ' on ' + owner + '.')
-      throw new Error('Unsupported Android ' + kind + ' ' + owner + (name ? '.' + symbol(name) : '') + '.')
+      const owner = string(type)
+      const member = name ? string(name) : ''
+      throw new Error(hostCore.unsupported_text(kind, owner, member, !!name, kind === 'reflection'))
     },
     view_feedback: (haptic,effect) => active() && (services?.feedback?.(haptic,effect) ?? false),
     media_vibrate(durationMs, amplitude) {
@@ -515,29 +487,34 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       if (!font) return 0
       const {bytes,weight,slant} = font
       if (!(bytes instanceof Uint8Array) || !Number.isInteger(weight) || weight < 0 || !Number.isInteger(slant) || slant < 0) return 0
-      const packed = dexHost.pack_font_resource(bytes.length, remaining, weight, slant)
+      const packed = hostCore.pack_font_resource(bytes.length, remaining, weight, slant)
       if (!packed) return 0
       canvas.font?.(slot,bytes,weight,slant)
       return packed
     },
     class_resource(name) {
-      const data = services?.classResource?.(string(name))
+      const path = string(name)
+      if (!hostCore.valid_asset_path(path, false)) return 0
+      const data = services?.classResource?.(path)
       if (!(data instanceof Uint8Array)) return 0
       const ref = oil.class_stream(data.byteLength)
       if (ref && data.byteLength) oil.bytes.set(data, oil.class_stream_start(ref))
       return ref
     },
     asset_file(name) {
-      const data = services?.assetFile?.(string(name))
+      const path = string(name)
+      if (!hostCore.valid_asset_path(path, false)) return 0
+      const data = services?.assetFile?.(path)
       if (!(data instanceof Uint8Array)) return 0
       const ref = oil.asset_stream(data.byteLength)
       if (ref && data.byteLength) oil.bytes.set(data, oil.asset_stream_start(ref))
       return ref
     },
     asset_list(path, arrayType) {
-      const names = services?.assetList?.(string(path))
+      const dir = string(path)
+      const names = hostCore.valid_asset_path(dir, true) ? services?.assetList?.(dir) : []
       const list = Array.isArray(names) ? names : []
-      const count = Math.min(list.length, 4096)
+      const count = hostCore.asset_list_count(list.length)
       const arr = oil.asset_list_new(arrayType, count)
       for (let i = 0; i < count; i++) oil.asset_list_set(arr, i, String(list[i]))
       return arr
@@ -556,7 +533,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         const webp = parseWebPHeader(bytes)
         if (!webp) return 0
         const maxPx = assetRules.max_pixels()
-        const header = dexHost.pack_bitmap_resource(webp.width, webp.height, maxPx, true, webp.hasAlpha ? 6 : 2)
+        const header = hostCore.pack_bitmap_resource(webp.width, webp.height, maxPx, true, webp.hasAlpha ? 6 : 2)
         if (!id || !header) return header
         if (!rasterIds.has(id) || !w || !h || w * h > maxPx) return 0
         const decoded = services.decodeWebP(id, bytes.slice(), w, h)
@@ -570,7 +547,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       const width = assetRules.width(), height = assetRules.height()
       const outputLimit = largePNG ? assetRules.bitmap_png_limit() : assetRules.max_pixels()
       const limit = sampled ? assetRules.jpeg_source_limit() : outputLimit
-      const header = dexHost.pack_bitmap_resource(width,height,limit,largePNG || kind === 'png',bytes[25])
+      const header = hostCore.pack_bitmap_resource(width,height,limit,largePNG || kind === 'png',bytes[25])
       if (!id || !header) return header
       if (!rasterIds.has(id) || !w || !h || w*h > outputLimit) return 0
       let decoded
@@ -609,7 +586,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
           if (!services?.decodeWebP) return 0
           const webp = parseWebPHeader(bytes)
           if (!webp) return 0
-          const packed = dexHost.pack_bitmap_resource(webp.width, webp.height, remaining, true, webp.hasAlpha ? 6 : 2)
+          const packed = hostCore.pack_bitmap_resource(webp.width, webp.height, remaining, true, webp.hasAlpha ? 6 : 2)
           if (!packed) return 0
           const decoded = services.decodeWebP(slot, bytes.slice(), webp.width, webp.height)
           const rgba = decoded instanceof Uint8Array && decoded.length === webp.width * webp.height * 4
@@ -620,7 +597,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
           if (!canvas.raster) cpuPixels.set(slot, { width: webp.width, data: new Uint8Array(rgba) })
           return packed
         }
-        const packed = dexHost.pack_bitmap_resource(image.width, image.height, remaining, !!image.png, image.png ? bytes[25] : 2)
+        const packed = hostCore.pack_bitmap_resource(image.width, image.height, remaining, !!image.png, image.png ? bytes[25] : 2)
         if (!packed) return 0
         const decoded = decodeImage(image)
         if (!decoded) return 0
@@ -690,7 +667,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       })
     },
     offer_url(spec) {
-      if (!services?.offerURL || pendingURL || !active() || Math.floor(spec/0x100000000) > 8192) return false
+      const length = Math.floor(spec / 0x100000000)
+      if (!services?.offerURL || pendingURL || !active() || !hostCore.valid_intent_url_length(length)) return false
       const link = browserIntent(string(spec,oil,true), app.android?.browserReturns)
       if (!link) return false
       pendingURL = link
@@ -767,7 +745,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
           const opCode = h0 & 255, cells = (h0 >>> 8) & 255
           const next = i + 2 + cells * 2
           if (!canvas.operation || opTarget && !canvas.raster) {
-            if (dexHost.needs_canvas_host(opCode)) throw new Error('Custom Android drawing needs a Canvas host.')
+            if (hostCore.needs_canvas_host(opCode)) throw new Error('Custom Android drawing needs a Canvas host.')
             i = next
             continue
           }
@@ -780,7 +758,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         return
       }
       if (!canvas.operation || target && !canvas.raster) {
-        if (dexHost.needs_canvas_host(code)) throw new Error('Custom Android drawing needs a Canvas host.')
+        if (hostCore.needs_canvas_host(code)) throw new Error('Custom Android drawing needs a Canvas host.')
         return
       }
       if (!command || command.buffer !== oil.bytes.buffer || command.byteOffset !== oil.bytes.byteOffset+offset) {
@@ -836,12 +814,12 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   for (const {name,types} of app.android?.services ?? []) oil.declare_service(name,types)
   for (const name of app.android?.servicePermissions ?? []) oil.service_permission(name)
   for (const name of app.android?.permissions ?? []) {
-    if (typeof name === 'string' && dexHost.valid_permission_name(name.length)) oil.declare_permission(name)
+    if (typeof name === 'string' && hostCore.valid_permission_name(name.length)) oil.declare_permission(name)
   }
   if (network?.verifiedBaseConfig === true && Number.isInteger(network.localHttp)) oil.set_local_http(network.localHttp)
   function permissions(state) {
     for (const [name,value] of Object.entries(state ?? {})) {
-      if (typeof value === 'string' && dexHost.valid_permission_entry(name.length, value.length)) oil.permission_state(name,value)
+      if (typeof value === 'string' && hostCore.valid_permission_entry(name.length, value.length)) oil.permission_state(name,value)
     }
   }
   permissions(services?.permissions)
@@ -879,11 +857,11 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     const denied=()=>{ throw new Error('Android accessibility inspection requires an unavailable service.') }
     const safe={
       ...readServices(()=>inspector),
-      failure(message, value) { throw new Error('Android accessibility inspection failed. '+message+(value ? ' ('+value+')' : '')) },
+      failure(message, value) { throw new Error(hostCore.inspector_failure_text(message, value)) },
       unsupported(kind, type, name) {
-        const sym = span => string(span,inspector).slice(0, 128).replace(/[\x00-\x1f\x7f]/g, '')
-        const owner = sym(type).replace(/^L|;$/g, '').replaceAll('/', '.')
-        throw new Error('Unsupported Android ' + kind + ' ' + owner + (name ? '.' + sym(name) : '') + '.')
+        const owner = string(type, inspector)
+        const member = name ? string(name, inspector) : ''
+        throw new Error(hostCore.unsupported_text(kind, owner, member, !!name, false))
       },
       accessibility_node(host,virtual,label,role,x,y,width,height,disabled,actions) {
         nodes.push({host,virtual:virtual|0,label:string(label,inspector),role:string(role,inspector),
@@ -971,19 +949,18 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     let total = 0
     for (let i = 0; i < files.length; i++) {
       const { name, type, bytes } = files[i] ?? {}
-      if (typeof name !== 'string' || name.length > 255 || /[\\\x00-\x1f\x7f]/.test(name) ||
-          typeof type !== 'string' || type.length > 127 ||
-          type && !/^[a-z0-9!#$&^_+.-]+\/[a-z0-9!#$&^_+.-]+$/i.test(type) ||
+      if (typeof name !== 'string' || typeof type !== 'string' ||
+          !hostCore.valid_file_name(name) || !hostCore.valid_mime_type(type) ||
           !(bytes instanceof Uint8Array) || bytes.length > request.maxBytes ||
           (total += bytes.length) > request.maxTotalBytes) return false
       let copy
       try { copy = new Uint8Array(bytes) } catch { return false } // Detached buffer
-      entries.push({ name, type:type.toLowerCase() || 'application/octet-stream', bytes:copy })
+      entries.push({ name, type:hostCore.canonical_mime_type(type), bytes:copy })
     }
     if (!active() || !oil.picker_begin(id)) return false
     for (let i = 0; i < entries.length; i++) {
       const {name,type,bytes} = entries[i]
-      const uri = 'content://websim.picker/' + crypto.randomUUID()
+      const uri = hostCore.picker_uri(crypto.randomUUID())
       if (!oil.picker_add(id,picked.length + i + 1,uri,name,type,bytes.length)) return false
     }
     // onActivityResult can immediately open the returned URI.
@@ -1000,14 +977,14 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   return {
     configure(display, dark, fontScale = 1) {
       const { px, py, dpi, left, top, right, bottom, width, height, exact } = display
-      const x = n => dexHost.scale_axis(Math.max(0, Math.round(n)), px, width)
-      const y = n => dexHost.scale_axis(Math.max(0, Math.round(n)), py, height)
+      const x = n => hostCore.scale_axis(Math.max(0, Math.round(n)), px, width)
+      const y = n => hostCore.scale_axis(Math.max(0, Math.round(n)), py, height)
       try {
         oil.folding(display.hinges ?? 0, !!display.open, !!display.rotated, display.angle ?? (display.open ? 180 : 0))
         oil.panel_edges(exact?.gestureTop ?? 0, exact?.gestureSide ?? 0, exact?.gestureBottom ?? 0,
           exact?.cutoutWidth ?? 0, exact?.cutoutHeight ?? 0)
         return oil.configure(px, py, dpi, x(left), exact?.top ?? y(top), x(right), exact?.bottom ?? y(bottom),
-          dark, Math.round(fontScale * 1000), app.android?.processLifecycle === true)
+          dark, hostCore.font_scale_milli(fontScale), app.android?.processLifecycle === true)
       } catch (error) {
         close()
         throw error
@@ -1048,12 +1025,12 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     },
     setLocale(tag) {
       if (closed) return
-      oil.set_host_locale(typeof tag === 'string' ? tag.trim() : '')
+      oil.set_host_locale(typeof tag === 'string' ? hostCore.normalize_locale(tag) : '')
     },
     setTimeZone(id) {
       if (closed) return
-      const clean = typeof id === 'string' ? id.trim() : ''
-      if (!clean || clean.toLowerCase() === 'system') {
+      const clean = typeof id === 'string' ? hostCore.normalize_timezone(id) : ''
+      if (hostCore.timezone_is_system(clean)) {
         const sysTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
         const r = resolveTimeZoneOffset(sysTz, clockOverride !== null ? clockOverride : Date.now())
         if (r) oil.set_host_timezone(sysTz, r >>> 0)
@@ -1065,10 +1042,11 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     },
     setHour24(hour24) {
       if (closed) return
-      oil.set_host_hour24(hour24 === true ? 2 : hour24 === false ? 1 : 0)
+      oil.set_host_hour24(hostCore.hour24_mode(typeof hour24 === 'boolean', hour24 === true))
     },
     setClock(ms) {
-      clockOverride = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : null
+      const value = hostCore.clock_millis(typeof ms === 'number' ? ms : 0, typeof ms === 'number')
+      clockOverride = value >= 0 ? value : null
     },
     setLowPower(enabled) {
       if (closed) return
@@ -1076,7 +1054,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     },
     setLocation(latitude, longitude) {
       if (closed) return
-      if (typeof latitude === 'number' && Number.isFinite(latitude) && typeof longitude === 'number' && Number.isFinite(longitude)) {
+      if (typeof latitude === 'number' && typeof longitude === 'number' &&
+          hostCore.location_valid(latitude, longitude)) {
         rpcF64[0] = latitude
         const latLo = rpcU32[0], latHi = rpcU32[1]
         rpcF64[0] = longitude
@@ -1088,7 +1067,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     },
     setBiometrics(enrolled, result) {
       if (closed) return
-      const code = result === 'matched' ? 1 : result === 'failed' ? 2 : result === 'cancelled' ? 3 : 0
+      const code = hostCore.biometric_result_code(typeof result === 'string' ? result : '')
       oil.set_host_biometrics(!!enrolled, code)
     },
     webviews() {
@@ -1224,8 +1203,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     accessibility,
     actionMask: action => oil.requested_action(action),
     accessibilityAction(host,virtual,action,label) {
-      if (!active() || !Number.isInteger(action) || action <= 0 || !dexHost.valid_action_mask(action)) return false
-      const targets = accessibility().filter(node=>dexHost.node_eligible(node.disabled, node.actions, action) &&
+      if (!active() || !Number.isInteger(action) || action <= 0 || !hostCore.valid_action_mask(action)) return false
+      const targets = accessibility().filter(node=>hostCore.node_eligible(node.disabled, node.actions, action) &&
         (label === undefined ? node.host === host && node.virtual === virtual : node.label === label))
       return targets.length === 1 && targets[0].host === host && targets[0].virtual === virtual &&
         oil.accessibility_action(host,virtual>>>0,action)

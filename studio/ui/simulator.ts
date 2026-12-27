@@ -16,6 +16,9 @@ import {
 } from '../../web/services'
 import type { App, Launch, Session, Device, Control, Point } from '../../web/types'
 import { digest } from '../../runtime/digest.mjs'
+import makeStudioUiSimulator from '../../runtime/wasm/studio-ui-simulator.mjs'
+
+const core = makeStudioUiSimulator({})
 
 export { DYNAMIC_TYPE_PRESETS, LOCATION_ROUTES, SIMULATOR_LOCATIONS }
 export type { AppearanceMode, BiometricKind, BiometricOutcome, LocationRouteId, ShakeEvent, SimulatedLocation }
@@ -171,8 +174,10 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
     })
     const hit = (e:MouseEvent) => {
       const r=plane.getBoundingClientRect()
-      const w=r.width||1, h=r.height||1
-      return {x:(e.clientX-r.x)*this.display.px/w,y:(e.clientY-r.y)*this.display.py/h}
+      return {
+        x:core.hit_coordinate(e.clientX,r.x,r.width,this.display.px),
+        y:core.hit_coordinate(e.clientY,r.y,r.height,this.display.py),
+      }
     }
     plane.onpointerdown=e=>{
       if(this.paused||!e.isPrimary||e.button!==0||!this.session)return
@@ -198,7 +203,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
     }
     const onWheel=(e:WheelEvent)=>{
       if(!this.session?.scroll||this.paused)return
-      const factor=e.deltaMode===1?16:e.deltaMode===2?this.display.height*0.8:1
+      const factor=core.wheel_factor(e.deltaMode,this.display.height)
       const dy=e.deltaY*factor, dx=e.deltaX*factor
       if(!Number.isFinite(dy)||!Number.isFinite(dx)||(!dy&&!dx))return
       e.preventDefault()
@@ -235,7 +240,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
     this.resize()
   }
   setOrientation(mode:'portrait'|'landscape') {
-    const wantLandscape=mode==='landscape'
+    const wantLandscape=core.orientation_is_landscape(mode)
     if(this.display.landscape!==wantLandscape){
       this.rotated=!this.rotated
       this.resize()
@@ -244,7 +249,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
   setFold(state:'open'|'closed') {
     if(!this.device.inner)throw new Error('Select a foldable device first.')
     const open=state==='open'
-    this.hingeAngle=open?180:0
+    this.hingeAngle=core.fold_angle(open)
     if(this.unfolded!==open){
       this.unfolded=open
       this.resize()
@@ -255,7 +260,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
   }
   setHinge(angle:number) {
     if(!this.device.inner)throw new Error('Select a foldable device first.')
-    if(!Number.isFinite(angle)||angle<0||angle>180)throw new Error('Use a hinge angle between 0 and 180 degrees.')
+    if(!core.hinge_angle_valid(angle))throw new Error('Use a hinge angle between 0 and 180 degrees.')
     this.hingeAngle=angle
     const open=angle>0
     if(this.unfolded!==open){
@@ -276,18 +281,18 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
     this.handles.changed()
   }
   layout() {
-    const {width,height,radius,pad,landscape,top}=this.display
-    const x=this.stage.clientWidth-58,y=this.stage.clientHeight-56
-    const scale=Math.max(0.1,Math.min(x/width,y/height,1.25)*this.zoom)
+    const {width,height,radius,pad,bottom,landscape,top}=this.display
+    const scale=core.viewport_scale(this.stage.clientWidth,this.stage.clientHeight,width,height,this.zoom)
     const style=this.shell.style
     style.width=(width*scale)+'px'
     style.height=(height*scale)+'px'
-    style.setProperty('--device-radius',(Math.max(4,radius)*scale)+'px')
+    style.setProperty('--device-radius',core.device_radius(radius,scale)+'px')
     style.setProperty('--device-scale',String(scale))
+    const isIOS=this.device.os==='ios', isAndroid=this.device.os==='android'
     this.shell.dataset.os=this.device.os
-    this.shell.dataset.island=String(!landscape&&!pad&&this.device.os==='ios'&&top>=56)
-    this.shell.dataset.camera=String(!landscape&&!pad&&this.device.os==='android'&&top>=26)
-    this.shell.dataset.bar=String(!landscape&&!pad&&this.display.bottom>=18)
+    this.shell.dataset.island=String(core.device_island(landscape,!!pad,isIOS,top))
+    this.shell.dataset.camera=String(core.device_camera(landscape,!!pad,isAndroid,top))
+    this.shell.dataset.bar=String(core.device_bar(landscape,!!pad,bottom))
     this.shell.dataset.dark=String(this.dark)
     if(this.keyboardEl){
       this.keyboardEl.dataset.os=this.device.os
@@ -383,7 +388,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
     return next
   }
   biometricKind():BiometricKind {
-    return this.device.os==='ios'&&!this.device.pad&&this.display.top>=44?'faceId':'touchId'
+    return core.biometric_face_id(this.device.os==='ios',!!this.device.pad,this.display.top)?'faceId':'touchId'
   }
   biometrics(matched:boolean,kind?:BiometricKind):BiometricOutcome {
     const resolved=kind??this.biometricKind()
@@ -596,7 +601,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
     try{list=controls??this.inspect().controls}catch{layer.hidden=true;layer.replaceChildren();return}
     const {px,py}=this.display
     if(!px||!py){layer.hidden=true;layer.replaceChildren();return}
-    const visible=list.filter(c=>c.width>0&&c.height>0&&c.x<px&&c.y<py&&c.x+c.width>0&&c.y+c.height>0).slice(0,120)
+    const visible=list.filter(c=>core.control_visible(c.x,c.y,c.width,c.height,px,py)).slice(0,120)
     const frag=document.createDocumentFragment()
     const sel=this.selected
     for(const c of visible){
@@ -606,10 +611,10 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
       if(active)box.dataset.active='true'
       Object.assign(box.style,{
         position:'absolute',
-        left:(c.x/px*100)+'%',
-        top:(c.y/py*100)+'%',
-        width:(c.width/px*100)+'%',
-        height:(c.height/py*100)+'%',
+        left:core.bounds_percent(c.x,px)+'%',
+        top:core.bounds_percent(c.y,py)+'%',
+        width:core.bounds_percent(c.width,px)+'%',
+        height:core.bounds_percent(c.height,py)+'%',
       })
       const text=(c.label||c.role?.split('.').at(-1)||'').trim()
       if(text){
@@ -780,9 +785,9 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
       target=found[0]
     }
     const point='width'in target
-      ? {x:target.x+target.width/2,y:target.y+target.height/2}
-      : {x:target.x*px/width,y:target.y*py/height}
-    if(!Number.isFinite(point.x+point.y)||point.x<0||point.y<0||point.x>=px||point.y>=py)throw new Error('Outside the display.')
+      ? {x:core.center_point(target.x,target.width),y:core.center_point(target.y,target.height)}
+      : {x:core.scale_point(target.x,width,px),y:core.scale_point(target.y,height,py)}
+    if(!core.point_valid(point.x,point.y,px,py))throw new Error('Outside the display.')
     return point
   }
   async tap(value:string|Point|Control) {
@@ -836,7 +841,7 @@ export class Simulator<Build extends PreviewBuild = PreviewBuild> {
   }
   frameStats(){
     const now=performance.now()
-    const fps=Math.round(this.frames*1000/Math.max(1,now-this.captured))
+    const fps=core.frame_fps(this.frames,now-this.captured)
     this.captured=now;this.frames=0
     return fps
   }

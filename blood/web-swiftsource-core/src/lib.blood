@@ -1,0 +1,1117 @@
+// Pure zero-unsafe, zero-import helpers for Web Sim's SwiftSource host.
+// Extracted from web/swiftsource.ts, web/swiftsource-canvas.ts and
+// web/swiftsource-wasi.ts: WASI preview1 errno/fd/argv/env encoding,
+// SwiftSource canvas command packing, bounds and CSS color/font formatting,
+// token-string packing, and local bundle/source-reload validation.
+namespace web_swiftsource_core;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const TEXT_CAP: u64 = 512u64;
+const I64_LIMIT: i64 = 1000000000i64;
+
+// ---- Scalar, output and byte helpers --------------------------------------
+
+fn finite(value: f64) -> bool {
+    (std.f64.to_bits(value) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+fn point_i64(value: i64) -> i64 {
+    if value < 0i64 - I64_LIMIT { 0i64 - I64_LIMIT }
+    else if value > I64_LIMIT { I64_LIMIT }
+    else { value }
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn is_slug_byte(value: u8) -> bool {
+    (value >= 48u8 && value <= 57u8) || (value >= 65u8 && value <= 90u8) ||
+        (value >= 97u8 && value <= 122u8) || value == 95u8 || value == 45u8
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    };
+    true
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn lower_byte(value: u8) -> u8 {
+    if value >= 65u8 && value <= 90u8 { value + 32u8 } else { value }
+}
+
+fn bytes_eq_str_ci(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if lower_byte(data[i]) != target.byte(i) { return false }
+    };
+    true
+}
+
+fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_str(mut out: [u8], pos: u64, text: str) -> u64 {
+    let p = pos;
+    let n = text.len();
+    let i = 0u64;
+    while i < n && p < out.len() {
+        p = put_byte(mut out, p, text.byte(i));
+        i = i + 1u64
+    };
+    p
+}
+
+fn put_dec(mut out: [u8], pos: u64, value: u64) -> u64 {
+    if value == 0u64 { return put_byte(mut out, pos, 48u8) }
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    while n > 0u64 && count < 20u64 {
+        digits[count] = (48u64 + (n % 10u64)).to_u8();
+        count = count + 1u64;
+        n = n / 10u64
+    };
+    let p = pos;
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        p = put_byte(mut out, p, digits[i])
+    };
+    p
+}
+
+fn hex_digit(value: u64) -> u8 {
+    let nib = value & 15u64;
+    if nib < 10u64 { (48u64 + nib).to_u8() } else { (87u64 + nib).to_u8() }
+}
+
+fn put_milli(mut out: [u8], pos: u64, raw: i64) -> u64 {
+    let clamped = point_i64(raw);
+    let negative = clamped < 0i64;
+    let magnitude = if negative { (0i64 - clamped).to_u64() } else { clamped.to_u64() };
+    let p = pos;
+    if negative { p = put_byte(mut out, p, 45u8) }
+    p = put_dec(mut out, p, magnitude / 1000u64);
+    let frac = magnitude % 1000u64;
+    if frac != 0u64 {
+        p = put_byte(mut out, p, 46u8);
+        p = put_byte(mut out, p, (48u64 + frac / 100u64).to_u8());
+        let rest = frac % 100u64;
+        if rest != 0u64 {
+            p = put_byte(mut out, p, (48u64 + rest / 10u64).to_u8());
+            let last = rest % 10u64;
+            if last != 0u64 { p = put_byte(mut out, p, (48u64 + last).to_u8()) }
+        }
+    };
+    p
+}
+
+fn write_str_out(text: str, mut out: [u8]) -> u32 {
+    put_str(mut out, 0u64, text).to_u32()
+}
+
+// ---- WASI preview1 errno, fd, hooks, argv and env -------------------------
+
+fn errno_name(code: u64) -> str {
+    if code == 0u64 { "success" }
+    else if code == 1u64 { "2big" }
+    else if code == 2u64 { "acces" }
+    else if code == 3u64 { "addrinuse" }
+    else if code == 4u64 { "addrnotavail" }
+    else if code == 5u64 { "afnosupport" }
+    else if code == 6u64 { "again" }
+    else if code == 7u64 { "already" }
+    else if code == 8u64 { "badf" }
+    else if code == 9u64 { "badmsg" }
+    else if code == 10u64 { "busy" }
+    else if code == 11u64 { "canceled" }
+    else if code == 12u64 { "child" }
+    else if code == 13u64 { "connaborted" }
+    else if code == 14u64 { "connrefused" }
+    else if code == 15u64 { "connreset" }
+    else if code == 16u64 { "deadlk" }
+    else if code == 17u64 { "destaddrreq" }
+    else if code == 18u64 { "dom" }
+    else if code == 19u64 { "dquot" }
+    else if code == 20u64 { "exist" }
+    else if code == 21u64 { "fault" }
+    else if code == 22u64 { "fbig" }
+    else if code == 23u64 { "hostunreach" }
+    else if code == 24u64 { "idrm" }
+    else if code == 25u64 { "ilseq" }
+    else if code == 26u64 { "inprogress" }
+    else if code == 27u64 { "intr" }
+    else if code == 28u64 { "inval" }
+    else if code == 29u64 { "io" }
+    else if code == 30u64 { "isconn" }
+    else if code == 31u64 { "isdir" }
+    else if code == 32u64 { "loop" }
+    else if code == 33u64 { "mfile" }
+    else if code == 34u64 { "mlink" }
+    else if code == 35u64 { "msgsize" }
+    else if code == 36u64 { "multihop" }
+    else if code == 37u64 { "nametoolong" }
+    else if code == 38u64 { "netdown" }
+    else if code == 39u64 { "netreset" }
+    else if code == 40u64 { "netunreach" }
+    else if code == 41u64 { "nfile" }
+    else if code == 42u64 { "nobufs" }
+    else if code == 43u64 { "nodev" }
+    else if code == 44u64 { "noent" }
+    else if code == 45u64 { "noexec" }
+    else if code == 46u64 { "nolck" }
+    else if code == 47u64 { "nolink" }
+    else if code == 48u64 { "nomem" }
+    else if code == 49u64 { "nomsg" }
+    else if code == 50u64 { "noprotoopt" }
+    else if code == 51u64 { "nospc" }
+    else if code == 52u64 { "nosys" }
+    else if code == 53u64 { "notconn" }
+    else if code == 54u64 { "notdir" }
+    else if code == 55u64 { "notempty" }
+    else if code == 56u64 { "notrecoverable" }
+    else if code == 57u64 { "notsock" }
+    else if code == 58u64 { "notsup" }
+    else if code == 59u64 { "notty" }
+    else if code == 60u64 { "nxio" }
+    else if code == 61u64 { "overflow" }
+    else if code == 62u64 { "ownerdead" }
+    else if code == 63u64 { "perm" }
+    else if code == 64u64 { "pipe" }
+    else if code == 65u64 { "proto" }
+    else if code == 66u64 { "protonosupport" }
+    else if code == 67u64 { "prototype" }
+    else if code == 68u64 { "range" }
+    else if code == 69u64 { "rofs" }
+    else if code == 70u64 { "spipe" }
+    else if code == 71u64 { "srch" }
+    else if code == 72u64 { "stale" }
+    else if code == 73u64 { "timedout" }
+    else if code == 74u64 { "txtbsy" }
+    else if code == 75u64 { "xdev" }
+    else if code == 76u64 { "notcapable" }
+    else { "unknown" }
+}
+
+fn errno_code(name: [u8]) -> u64 {
+    if bytes_eq_str_ci(name, "success") { 0u64 }
+    else if bytes_eq_str_ci(name, "2big") { 1u64 }
+    else if bytes_eq_str_ci(name, "acces") { 2u64 }
+    else if bytes_eq_str_ci(name, "addrinuse") { 3u64 }
+    else if bytes_eq_str_ci(name, "addrnotavail") { 4u64 }
+    else if bytes_eq_str_ci(name, "afnosupport") { 5u64 }
+    else if bytes_eq_str_ci(name, "again") { 6u64 }
+    else if bytes_eq_str_ci(name, "already") { 7u64 }
+    else if bytes_eq_str_ci(name, "badf") { 8u64 }
+    else if bytes_eq_str_ci(name, "badmsg") { 9u64 }
+    else if bytes_eq_str_ci(name, "busy") { 10u64 }
+    else if bytes_eq_str_ci(name, "canceled") { 11u64 }
+    else if bytes_eq_str_ci(name, "child") { 12u64 }
+    else if bytes_eq_str_ci(name, "connaborted") { 13u64 }
+    else if bytes_eq_str_ci(name, "connrefused") { 14u64 }
+    else if bytes_eq_str_ci(name, "connreset") { 15u64 }
+    else if bytes_eq_str_ci(name, "deadlk") { 16u64 }
+    else if bytes_eq_str_ci(name, "destaddrreq") { 17u64 }
+    else if bytes_eq_str_ci(name, "dom") { 18u64 }
+    else if bytes_eq_str_ci(name, "dquot") { 19u64 }
+    else if bytes_eq_str_ci(name, "exist") { 20u64 }
+    else if bytes_eq_str_ci(name, "fault") { 21u64 }
+    else if bytes_eq_str_ci(name, "fbig") { 22u64 }
+    else if bytes_eq_str_ci(name, "hostunreach") { 23u64 }
+    else if bytes_eq_str_ci(name, "idrm") { 24u64 }
+    else if bytes_eq_str_ci(name, "ilseq") { 25u64 }
+    else if bytes_eq_str_ci(name, "inprogress") { 26u64 }
+    else if bytes_eq_str_ci(name, "intr") { 27u64 }
+    else if bytes_eq_str_ci(name, "inval") { 28u64 }
+    else if bytes_eq_str_ci(name, "io") { 29u64 }
+    else if bytes_eq_str_ci(name, "isconn") { 30u64 }
+    else if bytes_eq_str_ci(name, "isdir") { 31u64 }
+    else if bytes_eq_str_ci(name, "loop") { 32u64 }
+    else if bytes_eq_str_ci(name, "mfile") { 33u64 }
+    else if bytes_eq_str_ci(name, "mlink") { 34u64 }
+    else if bytes_eq_str_ci(name, "msgsize") { 35u64 }
+    else if bytes_eq_str_ci(name, "multihop") { 36u64 }
+    else if bytes_eq_str_ci(name, "nametoolong") { 37u64 }
+    else if bytes_eq_str_ci(name, "netdown") { 38u64 }
+    else if bytes_eq_str_ci(name, "netreset") { 39u64 }
+    else if bytes_eq_str_ci(name, "netunreach") { 40u64 }
+    else if bytes_eq_str_ci(name, "nfile") { 41u64 }
+    else if bytes_eq_str_ci(name, "nobufs") { 42u64 }
+    else if bytes_eq_str_ci(name, "nodev") { 43u64 }
+    else if bytes_eq_str_ci(name, "noent") { 44u64 }
+    else if bytes_eq_str_ci(name, "noexec") { 45u64 }
+    else if bytes_eq_str_ci(name, "nolck") { 46u64 }
+    else if bytes_eq_str_ci(name, "nolink") { 47u64 }
+    else if bytes_eq_str_ci(name, "nomem") { 48u64 }
+    else if bytes_eq_str_ci(name, "nomsg") { 49u64 }
+    else if bytes_eq_str_ci(name, "noprotoopt") { 50u64 }
+    else if bytes_eq_str_ci(name, "nospc") { 51u64 }
+    else if bytes_eq_str_ci(name, "nosys") { 52u64 }
+    else if bytes_eq_str_ci(name, "notconn") { 53u64 }
+    else if bytes_eq_str_ci(name, "notdir") { 54u64 }
+    else if bytes_eq_str_ci(name, "notempty") { 55u64 }
+    else if bytes_eq_str_ci(name, "notrecoverable") { 56u64 }
+    else if bytes_eq_str_ci(name, "notsock") { 57u64 }
+    else if bytes_eq_str_ci(name, "notsup") { 58u64 }
+    else if bytes_eq_str_ci(name, "notty") { 59u64 }
+    else if bytes_eq_str_ci(name, "nxio") { 60u64 }
+    else if bytes_eq_str_ci(name, "overflow") { 61u64 }
+    else if bytes_eq_str_ci(name, "ownerdead") { 62u64 }
+    else if bytes_eq_str_ci(name, "perm") { 63u64 }
+    else if bytes_eq_str_ci(name, "pipe") { 64u64 }
+    else if bytes_eq_str_ci(name, "proto") { 65u64 }
+    else if bytes_eq_str_ci(name, "protonosupport") { 66u64 }
+    else if bytes_eq_str_ci(name, "prototype") { 67u64 }
+    else if bytes_eq_str_ci(name, "range") { 68u64 }
+    else if bytes_eq_str_ci(name, "rofs") { 69u64 }
+    else if bytes_eq_str_ci(name, "spipe") { 70u64 }
+    else if bytes_eq_str_ci(name, "srch") { 71u64 }
+    else if bytes_eq_str_ci(name, "stale") { 72u64 }
+    else if bytes_eq_str_ci(name, "timedout") { 73u64 }
+    else if bytes_eq_str_ci(name, "txtbsy") { 74u64 }
+    else if bytes_eq_str_ci(name, "xdev") { 75u64 }
+    else if bytes_eq_str_ci(name, "notcapable") { 76u64 }
+    else { U64_MAX }
+}
+
+@export("wasi_errno_name")
+pub fn wasi_errno_name(code: u64, mut out: [u8]) -> u32 {
+    write_str_out(errno_name(code), mut out)
+}
+
+@export("wasi_errno_code")
+pub fn wasi_errno_code(name: [u8]) -> u64 {
+    errno_code(name)
+}
+
+@export("wasi_errno_success")
+pub fn wasi_errno_success(code: u64) -> bool {
+    code == 0u64
+}
+
+@export("wasi_errno_ok")
+pub fn wasi_errno_ok(code: u64) -> bool {
+    code == 0u64
+}
+
+@export("wasi_errno_is_error")
+pub fn wasi_errno_is_error(code: u64) -> bool {
+    code != 0u64
+}
+
+@export("wasi_fd_is_std")
+pub fn wasi_fd_is_std(fd: u64) -> bool {
+    fd <= 2u64
+}
+
+@export("wasi_fd_is_preopen")
+pub fn wasi_fd_is_preopen(fd: u64) -> bool {
+    fd > 2u64
+}
+
+@export("wasi_fd_kind")
+pub fn wasi_fd_kind(fd: u64, mut out: [u8]) -> u32 {
+    if fd == 0u64 { write_str_out("stdin", mut out) }
+    else if fd == 1u64 { write_str_out("stdout", mut out) }
+    else if fd == 2u64 { write_str_out("stderr", mut out) }
+    else { write_str_out("preopen", mut out) }
+}
+
+@export("wasi_fd_name")
+pub fn wasi_fd_name(fd: u64, mut out: [u8]) -> u32 {
+    if fd == 0u64 { write_str_out("stdin", mut out) }
+    else if fd == 1u64 { write_str_out("stdout", mut out) }
+    else if fd == 2u64 { write_str_out("stderr", mut out) }
+    else { write_str_out("preopen", mut out) }
+}
+
+@export("wasi_marks_dirty")
+pub fn wasi_marks_dirty(status: u64, fd: u64) -> bool {
+    status == 0u64 && fd > 2u64
+}
+
+@export("wasi_dirty_fd")
+pub fn wasi_dirty_fd(status: u64, fd: u64) -> bool {
+    status == 0u64 && fd > 2u64
+}
+
+@export("wasi_write_hooks")
+pub fn wasi_write_hooks(mut out: [u8]) -> u32 {
+    write_str_out(
+        "fd_write,fd_pwrite,fd_filestat_set_size,path_create_directory,path_unlink_file,path_remove_directory,path_rename",
+        mut out)
+}
+
+@export("wasi_write_hook_count")
+pub fn wasi_write_hook_count() -> u64 {
+    7u64
+}
+
+@export("wasi_write_hook_is")
+pub fn wasi_write_hook_is(name: [u8]) -> bool {
+    bytes_eq_str(name, "fd_write") || bytes_eq_str(name, "fd_pwrite") ||
+        bytes_eq_str(name, "fd_filestat_set_size") ||
+        bytes_eq_str(name, "path_create_directory") ||
+        bytes_eq_str(name, "path_unlink_file") ||
+        bytes_eq_str(name, "path_remove_directory") ||
+        bytes_eq_str(name, "path_rename")
+}
+
+fn list_count(data: [u8]) -> u64 {
+    let count = 0u64;
+    let active = false;
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            if active {
+                count = count + 1u64;
+                active = false
+            }
+        } else {
+            active = true
+        }
+    };
+    if active { count = count + 1u64 };
+    count
+}
+
+fn list_bytes(data: [u8]) -> u64 {
+    let total = 0u64;
+    let active = false;
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            if active {
+                total = total + 1u64;
+                active = false
+            }
+        } else {
+            active = true;
+            total = total + 1u64
+        }
+    };
+    if active { total = total + 1u64 };
+    total
+}
+
+fn list_valid(data: [u8]) -> bool {
+    if data.len() == 0u64 { return true }
+    if data[0] == 0u8 || data[data.len() - 1u64] == 0u8 { return false }
+    for i in 0..data.len() - 1u64 {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 { return false }
+    };
+    true
+}
+
+fn list_encode(data: [u8], mut out: [u8]) -> u32 {
+    let p = 0u64;
+    let start = 0u64;
+    let i = 0u64;
+    while i <= data.len() {
+        if i == data.len() || data[i] == 0u8 {
+            if i > start {
+                let j = start;
+                while j < i {
+                    p = put_byte(mut out, p, data[j]);
+                    j = j + 1u64
+                };
+                p = put_byte(mut out, p, 0u8)
+            };
+            start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    p.to_u32()
+}
+
+fn list_sizes(data: [u8], mut out: [u8]) -> u32 {
+    let p = put_dec(mut out, 0u64, list_count(data));
+    p = put_byte(mut out, p, 0u8);
+    p = put_dec(mut out, p, list_bytes(data));
+    p.to_u32()
+}
+
+fn env_valid(env: [u8]) -> bool {
+    if !list_valid(env) { return false }
+    if env.len() == 0u64 { return true }
+    let start = 0u64;
+    let i = 0u64;
+    while i <= env.len() {
+        if i == env.len() || env[i] == 0u8 {
+            if i > start {
+                let eq = U64_MAX;
+                let j = start;
+                while j < i {
+                    if env[j] == 61u8 && eq == U64_MAX { eq = j };
+                    j = j + 1u64
+                };
+                if eq == U64_MAX || eq == start { return false }
+            };
+            start = i + 1u64
+        };
+        i = i + 1u64
+    };
+    true
+}
+
+fn env_value_split(entry: [u8], want_value: bool, mut out: [u8]) -> u32 {
+    let eq = U64_MAX;
+    for i in 0..entry.len() {
+        if entry[i] == 61u8 && eq == U64_MAX { eq = i }
+    };
+    if eq == U64_MAX { return 0u32 }
+    let start = if want_value { eq + 1u64 } else { 0u64 };
+    let end = if want_value { entry.len() } else { eq };
+    let p = 0u64;
+    for i in start..end {
+        p = put_byte(mut out, p, entry[i])
+    };
+    p.to_u32()
+}
+
+@export("wasi_argv_count")
+pub fn wasi_argv_count(argv: [u8]) -> u64 {
+    list_count(argv)
+}
+
+@export("wasi_argv_bytes")
+pub fn wasi_argv_bytes(argv: [u8]) -> u64 {
+    list_bytes(argv)
+}
+
+@export("wasi_argv_ptr_bytes")
+pub fn wasi_argv_ptr_bytes(argv: [u8]) -> u64 {
+    list_count(argv) * 4u64
+}
+
+@export("wasi_argv_encode")
+pub fn wasi_argv_encode(argv: [u8], mut out: [u8]) -> u32 {
+    list_encode(argv, mut out)
+}
+
+@export("wasi_argv_sizes")
+pub fn wasi_argv_sizes(argv: [u8], mut out: [u8]) -> u32 {
+    list_sizes(argv, mut out)
+}
+
+@export("wasi_argv_valid")
+pub fn wasi_argv_valid(argv: [u8]) -> bool {
+    list_valid(argv)
+}
+
+@export("wasi_env_count")
+pub fn wasi_env_count(env: [u8]) -> u64 {
+    list_count(env)
+}
+
+@export("wasi_env_bytes")
+pub fn wasi_env_bytes(env: [u8]) -> u64 {
+    list_bytes(env)
+}
+
+@export("wasi_env_ptr_bytes")
+pub fn wasi_env_ptr_bytes(env: [u8]) -> u64 {
+    list_count(env) * 4u64
+}
+
+@export("wasi_env_encode")
+pub fn wasi_env_encode(env: [u8], mut out: [u8]) -> u32 {
+    list_encode(env, mut out)
+}
+
+@export("wasi_env_sizes")
+pub fn wasi_env_sizes(env: [u8], mut out: [u8]) -> u32 {
+    list_sizes(env, mut out)
+}
+
+@export("wasi_env_valid")
+pub fn wasi_env_valid(env: [u8]) -> bool {
+    env_valid(env)
+}
+
+@export("wasi_env_key")
+pub fn wasi_env_key(entry: [u8], mut out: [u8]) -> u32 {
+    env_value_split(entry, false, mut out)
+}
+
+@export("wasi_env_value")
+pub fn wasi_env_value(entry: [u8], mut out: [u8]) -> u32 {
+    env_value_split(entry, true, mut out)
+}
+
+@export("wasi_default_args")
+pub fn wasi_default_args(mut out: [u8]) -> u32 {
+    write_str_out("preview", mut out)
+}
+
+@export("wasi_default_env")
+pub fn wasi_default_env(mut out: [u8]) -> u32 {
+    let _ = out.len();
+    0u32
+}
+
+// ---- SwiftSource canvas CSS colors, fonts and token packing ---------------
+
+@export("color_css")
+pub fn color_css(argb: u64, mut out: [u8]) -> u32 {
+    let value = argb & 4294967295u64;
+    let p = put_byte(mut out, 0u64, 35u8);
+    let q = put_byte(mut out, p, hex_digit(value >> 28u64));
+    q = put_byte(mut out, q, hex_digit(value >> 24u64));
+    q = put_byte(mut out, q, hex_digit(value >> 20u64));
+    q = put_byte(mut out, q, hex_digit(value >> 16u64));
+    q = put_byte(mut out, q, hex_digit(value >> 12u64));
+    q = put_byte(mut out, q, hex_digit(value >> 8u64));
+    q = put_byte(mut out, q, hex_digit(value >> 4u64));
+    q = put_byte(mut out, q, hex_digit(value));
+    q.to_u32()
+}
+
+@export("canvas_color_css")
+pub fn canvas_color_css(argb: u64, mut out: [u8]) -> u32 {
+    let value = argb & 4294967295u64;
+    let p = put_byte(mut out, 0u64, 35u8);
+    let q = put_byte(mut out, p, hex_digit(value >> 28u64));
+    q = put_byte(mut out, q, hex_digit(value >> 24u64));
+    q = put_byte(mut out, q, hex_digit(value >> 20u64));
+    q = put_byte(mut out, q, hex_digit(value >> 16u64));
+    q = put_byte(mut out, q, hex_digit(value >> 12u64));
+    q = put_byte(mut out, q, hex_digit(value >> 8u64));
+    q = put_byte(mut out, q, hex_digit(value >> 4u64));
+    q = put_byte(mut out, q, hex_digit(value));
+    q.to_u32()
+}
+
+@export("canvas_hex_digit")
+pub fn canvas_hex_digit(value: u64) -> u64 {
+    hex_digit(value).to_u64()
+}
+
+fn font_css_text(size: i64, weight: u64, design: u64, mut out: [u8]) -> u32 {
+    let p = if design == 2u64 { put_str(mut out, 0u64, "italic ") } else { 0u64 };
+    let p2 = put_dec(mut out, p, weight);
+    let p3 = put_byte(mut out, p2, 32u8);
+    let p4 = put_milli(mut out, p3, size);
+    let p5 = if design == 1u64 {
+        put_str(mut out, p4, "px Nunito, sans-serif")
+    } else {
+        put_str(mut out, p4, "px Inter, sans-serif")
+    };
+    p5.to_u32()
+}
+
+@export("font_css")
+pub fn font_css(size: i64, weight: u64, design: u64, mut out: [u8]) -> u32 {
+    font_css_text(size, weight, design, mut out)
+}
+
+@export("canvas_font_css")
+pub fn canvas_font_css(size: i64, weight: u64, design: u64, mut out: [u8]) -> u32 {
+    font_css_text(size, weight, design, mut out)
+}
+
+@export("tracking_css")
+pub fn tracking_css(tracking: i64, mut out: [u8]) -> u32 {
+    let p = put_milli(mut out, 0u64, tracking);
+    put_str(mut out, p, "px").to_u32()
+}
+
+@export("canvas_tracking_css")
+pub fn canvas_tracking_css(tracking: i64, mut out: [u8]) -> u32 {
+    let p = put_milli(mut out, 0u64, tracking);
+    put_str(mut out, p, "px").to_u32()
+}
+
+@export("grayscale_css")
+pub fn grayscale_css(gray: i64, mut out: [u8]) -> u32 {
+    let p = put_str(mut out, 0u64, "grayscale(");
+    let p2 = put_milli(mut out, p, gray);
+    put_byte(mut out, p2, 41u8).to_u32()
+}
+
+@export("canvas_grayscale_css")
+pub fn canvas_grayscale_css(gray: i64, mut out: [u8]) -> u32 {
+    let p = put_str(mut out, 0u64, "grayscale(");
+    let p2 = put_milli(mut out, p, gray);
+    put_byte(mut out, p2, 41u8).to_u32()
+}
+
+@export("icon_stroke")
+pub fn icon_stroke(weight: i64) -> i64 {
+    point_i64(1000i64 + point_i64(weight) * 1000i64 / 600i64)
+}
+
+@export("canvas_icon_stroke")
+pub fn canvas_icon_stroke(weight: i64) -> i64 {
+    point_i64(1000i64 + point_i64(weight) * 1000i64 / 600i64)
+}
+
+@export("text_split")
+pub fn text_split(w: i64, split: i64, offset: i64, length: i64, accent: i64) -> i64 {
+    if length <= 0i64 || w <= 0i64 {
+        0i64 - 2i64
+    } else {
+        let change = point_i64(split) - point_i64(offset);
+        if accent < 0i64 || change >= length {
+            0i64
+        } else if change <= 0i64 {
+            0i64 - 1i64
+        } else {
+            change
+        }
+    }
+}
+
+@export("canvas_text_split")
+pub fn canvas_text_split(w: i64, split: i64, offset: i64, length: i64, accent: i64) -> i64 {
+    if length <= 0i64 || w <= 0i64 {
+        0i64 - 2i64
+    } else {
+        let change = point_i64(split) - point_i64(offset);
+        if accent < 0i64 || change >= length {
+            0i64
+        } else if change <= 0i64 {
+            0i64 - 1i64
+        } else {
+            change
+        }
+    }
+}
+
+@export("pack_tokens")
+pub fn pack_tokens(existing: u64, next_label: u64, chars: u64, count: u64, multiline: bool) -> u64 {
+    let n = count & 1048575u64;
+    if chars > 4096u64 || next_label >= 4294967295u64 {
+        n
+    } else {
+        let key = if existing != 0u64 { existing } else { next_label + 1u64 };
+        let base = (key & 4294967295u64) * 2097152u64;
+        let flag = if multiline { 0u64 } else { 1048576u64 };
+        base + flag + n
+    }
+}
+
+@export("canvas_pack_tokens")
+pub fn canvas_pack_tokens(existing: u64, next_label: u64, chars: u64, count: u64, multiline: bool) -> u64 {
+    let n = count & 1048575u64;
+    if chars > 4096u64 || next_label >= 4294967295u64 {
+        n
+    } else {
+        let key = if existing != 0u64 { existing } else { next_label + 1u64 };
+        let base = (key & 4294967295u64) * 2097152u64;
+        let flag = if multiline { 0u64 } else { 1048576u64 };
+        base + flag + n
+    }
+}
+
+@export("token_label")
+pub fn token_label(packed: u64) -> u64 {
+    (packed / 2097152u64) & 4294967295u64
+}
+
+@export("token_count")
+pub fn token_count(packed: u64) -> u64 {
+    packed & 1048575u64
+}
+
+@export("token_multiline")
+pub fn token_multiline(packed: u64) -> bool {
+    (packed & 1048576u64) == 0u64
+}
+
+// ---- Canvas drawing commands, bounds and clipping helpers ------------------
+
+fn canvas_command_valid_impl(op: u64) -> bool {
+    op == 0u64 || op == 1u64 || op == 2u64 || op == 3u64 || op == 4u64 ||
+        op == 5u64 || op == 6u64 || op == 7u64 || op == 8u64 || op == 9u64 ||
+        op == 11u64
+}
+
+@export("canvas_command_valid")
+pub fn canvas_command_valid(op: u64) -> bool {
+    canvas_command_valid_impl(op)
+}
+
+fn canvas_command_argc_impl(op: u64) -> u64 {
+    if op == 0u64 { 0u64 }
+    else if op == 1u64 { 5u64 }
+    else if op == 2u64 { 4u64 }
+    else if op == 3u64 { 2u64 }
+    else if op == 4u64 { 2u64 }
+    else if op == 5u64 { 4u64 }
+    else if op == 6u64 { 6u64 }
+    else if op == 7u64 { 0u64 }
+    else if op == 8u64 { 1u64 }
+    else if op == 9u64 { 2u64 }
+    else if op == 11u64 { 6u64 }
+    else { 0u64 }
+}
+
+@export("canvas_command_argc")
+pub fn canvas_command_argc(op: u64) -> u64 {
+    canvas_command_argc_impl(op)
+}
+
+@export("canvas_command_name")
+pub fn canvas_command_name(op: u64, mut out: [u8]) -> u32 {
+    if op == 0u64 { write_str_out("beginPath", mut out) }
+    else if op == 1u64 { write_str_out("roundRect", mut out) }
+    else if op == 2u64 { write_str_out("ellipse", mut out) }
+    else if op == 3u64 { write_str_out("moveTo", mut out) }
+    else if op == 4u64 { write_str_out("lineTo", mut out) }
+    else if op == 5u64 { write_str_out("quadraticCurveTo", mut out) }
+    else if op == 6u64 { write_str_out("arc", mut out) }
+    else if op == 7u64 { write_str_out("closePath", mut out) }
+    else if op == 8u64 { write_str_out("fill", mut out) }
+    else if op == 9u64 { write_str_out("stroke", mut out) }
+    else if op == 11u64 { write_str_out("fillText", mut out) }
+    else { write_str_out("", mut out) }
+}
+
+@export("canvas_command_is_paint")
+pub fn canvas_command_is_paint(op: u64) -> bool {
+    op == 8u64 || op == 9u64 || op == 11u64
+}
+
+fn pack_command_bits(op: u64, argc: u64, flags: u64) -> u64 {
+    (op & 255u64) | ((argc & 255u64) << 8u64) | ((flags & 65535u64) << 16u64)
+}
+
+@export("canvas_command_pack")
+pub fn canvas_command_pack(op: u64, argc: u64, flags: u64) -> u64 {
+    pack_command_bits(op, argc, flags)
+}
+
+@export("canvas_pack_command")
+pub fn canvas_pack_command(op: u64, flags: u64) -> u64 {
+    pack_command_bits(op, canvas_command_argc_impl(op), flags)
+}
+
+@export("canvas_command_unpack_op")
+pub fn canvas_command_unpack_op(packed: u64) -> u64 {
+    packed & 255u64
+}
+
+@export("canvas_command_unpack_argc")
+pub fn canvas_command_unpack_argc(packed: u64) -> u64 {
+    (packed >> 8u64) & 255u64
+}
+
+@export("canvas_command_unpack_flags")
+pub fn canvas_command_unpack_flags(packed: u64) -> u64 {
+    (packed >> 16u64) & 65535u64
+}
+
+@export("canvas_bounds_valid")
+pub fn canvas_bounds_valid(x: f64, y: f64, w: f64, h: f64) -> bool {
+    finite(x) && finite(y) && finite(w) && finite(h) && w >= 0.0f64 && h >= 0.0f64
+}
+
+@export("canvas_point_in_bounds")
+pub fn canvas_point_in_bounds(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !finite(px) || !finite(py) || !canvas_bounds_valid(x, y, w, h) { return false }
+    if w <= 0.0f64 || h <= 0.0f64 { return false }
+    px >= x && px < x + w && py >= y && py < y + h
+}
+
+@export("canvas_rect_contains")
+pub fn canvas_rect_contains(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !finite(px) || !finite(py) || !canvas_bounds_valid(x, y, w, h) { return false }
+    if w <= 0.0f64 || h <= 0.0f64 { return false }
+    px >= x && px < x + w && py >= y && py < y + h
+}
+
+@export("canvas_rect_contains_inclusive")
+pub fn canvas_rect_contains_inclusive(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    if !finite(px) || !finite(py) || !canvas_bounds_valid(x, y, w, h) { return false }
+    if w <= 0.0f64 || h <= 0.0f64 { return false }
+    px >= x && px <= x + w && py >= y && py <= y + h
+}
+
+@export("canvas_rect_intersects")
+pub fn canvas_rect_intersects(ax: f64, ay: f64, aw: f64, ah: f64,
+                              bx: f64, by: f64, bw: f64, bh: f64) -> bool {
+    if !canvas_bounds_valid(ax, ay, aw, ah) || !canvas_bounds_valid(bx, by, bw, bh) {
+        return false
+    }
+    if aw <= 0.0f64 || ah <= 0.0f64 || bw <= 0.0f64 || bh <= 0.0f64 { return false }
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+@export("canvas_clamp_radius")
+pub fn canvas_clamp_radius(r: f64, w: f64, h: f64) -> f64 {
+    if !finite(r) || !finite(w) || !finite(h) || r <= 0.0f64 { return 0.0f64 }
+    let aw = if w < 0.0f64 { 0.0f64 - w } else { w };
+    let ah = if h < 0.0f64 { 0.0f64 - h } else { h };
+    let limit = if aw < ah { aw * 0.5f64 } else { ah * 0.5f64 };
+    if limit <= 0.0f64 { 0.0f64 }
+    else if r > limit { limit }
+    else { r }
+}
+
+fn canvas_command_bounds_impl(op: u64, a: f64, b: f64, d: f64, e: f64, f: f64, g: f64) -> bool {
+    if op == 0u64 || op == 7u64 { return true }
+    if op == 1u64 {
+        return finite(a) && finite(b) && finite(d) && finite(e) && finite(f) && f >= 0.0f64
+    }
+    if op == 2u64 {
+        return finite(a) && finite(b) && finite(d) && finite(e) &&
+            d >= 0.0f64 && e >= 0.0f64
+    }
+    if op == 3u64 || op == 4u64 {
+        return finite(a) && finite(b)
+    }
+    if op == 5u64 {
+        return finite(a) && finite(b) && finite(d) && finite(e)
+    }
+    if op == 6u64 {
+        return finite(a) && finite(b) && finite(d) && finite(e) && finite(f) && finite(g) &&
+            d >= 0.0f64
+    }
+    if op == 8u64 { return true }
+    if op == 9u64 { return finite(b) && b >= 0.0f64 }
+    if op == 11u64 {
+        return finite(b) && finite(d) && finite(e) && finite(f) &&
+            e >= 0.0f64 && f >= 0.0f64
+    }
+    false
+}
+
+@export("canvas_command_bounds")
+pub fn canvas_command_bounds(op: u64, a: f64, b: f64, d: f64, e: f64, f: f64, g: f64) -> bool {
+    canvas_command_bounds_impl(op, a, b, d, e, f, g)
+}
+
+@export("canvas_command_safe")
+pub fn canvas_command_safe(op: u64, a: f64, b: f64, d: f64, e: f64, f: f64, g: f64) -> bool {
+    canvas_command_valid_impl(op) && canvas_command_bounds_impl(op, a, b, d, e, f, g)
+}
+
+@export("canvas_finite")
+pub fn canvas_finite(value: f64) -> bool {
+    finite(value)
+}
+
+// ---- SwiftSource bundle, asset and source-reload validation ----------------
+
+fn valid_app_id_impl(id: [u8]) -> bool {
+    if id.len() == 0u64 { return false }
+    for i in 0..id.len() {
+        if !is_slug_byte(id[i]) { return false }
+    };
+    true
+}
+
+@export("valid_app_id")
+pub fn valid_app_id(id: [u8]) -> bool {
+    valid_app_id_impl(id)
+}
+
+fn ext_eq(file: [u8], start: u64, ext: str) -> bool {
+    let m = ext.len();
+    if sat_add(start, m) != file.len() { return false }
+    for i in 0..m {
+        if file[start + i] != ext.byte(i) { return false }
+    };
+    true
+}
+
+fn entry_kind(file: [u8]) -> u64 {
+    let n = file.len();
+    let dot = n;
+    for i in 0..n {
+        if dot == n && file[i] == 46u8 { dot = i }
+    };
+    let stem_ok = if dot > 0u64 && dot < n {
+        let ok = true;
+        for i in 0..dot {
+            if !is_slug_byte(file[i]) { ok = false }
+        };
+        ok
+    } else {
+        false
+    };
+    if !stem_ok { return 0u64 }
+    let ext_start = dot + 1u64;
+    if ext_eq(file, ext_start, "wasm") { 1u64 }
+    else if ext_eq(file, ext_start, "json") { 2u64 }
+    else if ext_eq(file, ext_start, "png") { 3u64 }
+    else { 0u64 }
+}
+
+@export("bundle_entry_kind")
+pub fn bundle_entry_kind(file: [u8]) -> u64 {
+    entry_kind(file)
+}
+
+fn asset_kind(file: [u8]) -> u64 {
+    if bytes_eq_str(file, "app.wasm") || bytes_eq_str(file, "icon.png") {
+        0u64
+    } else if entry_kind(file) == 3u64 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+@export("bundle_asset_kind")
+pub fn bundle_asset_kind(file: [u8]) -> u64 {
+    asset_kind(file)
+}
+
+fn put_bytes_slice(mut out: [u8], pos: u64, data: [u8]) -> u64 {
+    let p = pos;
+    for i in 0..data.len() {
+        p = put_byte(mut out, p, data[i])
+    };
+    p
+}
+
+fn bundle_path_ok(id: [u8], file: [u8]) -> bool {
+    valid_app_id_impl(id) && entry_kind(file) != 0u64 &&
+        sat_add(sat_add(id.len(), file.len()), 9u64) <= TEXT_CAP
+}
+
+@export("bundle_path")
+pub fn bundle_path(id: [u8], file: [u8], mut out: [u8]) -> u32 {
+    if !bundle_path_ok(id, file) { return 0u32 }
+    let p = put_str(mut out, 0u64, "/builds/");
+    let q = put_bytes_slice(mut out, p, id);
+    let r = put_byte(mut out, q, 47u8);
+    put_bytes_slice(mut out, r, file).to_u32()
+}
+
+@export("bundle_path_valid")
+pub fn bundle_path_valid(id: [u8], file: [u8]) -> bool {
+    bundle_path_ok(id, file)
+}
+
+fn source_build_valid_impl(app_id: [u8], has_wasm: bool) -> bool {
+    valid_app_id_impl(app_id) && has_wasm
+}
+
+@export("source_build_valid")
+pub fn source_build_valid(app_id: [u8], has_wasm: bool) -> bool {
+    source_build_valid_impl(app_id, has_wasm)
+}
+
+@export("source_build_error")
+pub fn source_build_error(app_id: [u8], has_wasm: bool, mut out: [u8]) -> u32 {
+    if source_build_valid_impl(app_id, has_wasm) {
+        write_str_out("", mut out)
+    } else {
+        write_str_out("Missing Swift source build.", mut out)
+    }
+}
+
+fn source_entry_valid_impl(app_id: [u8], file: [u8]) -> bool {
+    bundle_path_ok(app_id, file)
+}
+
+@export("source_entry_valid")
+pub fn source_entry_valid(app_id: [u8], file: [u8]) -> bool {
+    source_entry_valid_impl(app_id, file)
+}
+
+@export("source_entry_error")
+pub fn source_entry_error(app_id: [u8], file: [u8], mut out: [u8]) -> u32 {
+    if source_entry_valid_impl(app_id, file) {
+        write_str_out("", mut out)
+    } else if !valid_app_id_impl(app_id) {
+        write_str_out("Missing Swift source build.", mut out)
+    } else {
+        write_str_out("Invalid Swift bundle entry.", mut out)
+    }
+}
+
+@export("source_entry_kind_name")
+pub fn source_entry_kind_name(file: [u8], mut out: [u8]) -> u32 {
+    let kind = entry_kind(file);
+    if kind == 1u64 { write_str_out("wasm", mut out) }
+    else if kind == 2u64 { write_str_out("json", mut out) }
+    else if kind == 3u64 { write_str_out("png", mut out) }
+    else { write_str_out("", mut out) }
+}
+
+@export("source_hash_matches")
+pub fn source_hash_matches(expected: [u8], actual: [u8]) -> bool {
+    if expected.len() == 0u64 { return true }
+    bytes_eq(expected, actual)
+}
+
+fn source_reload_required_impl(expected: [u8], actual: [u8]) -> bool {
+    expected.len() != 0u64 && !bytes_eq(expected, actual)
+}
+
+@export("source_reload_required")
+pub fn source_reload_required(expected: [u8], actual: [u8]) -> bool {
+    source_reload_required_impl(expected, actual)
+}
+
+@export("source_reload_decision")
+pub fn source_reload_decision(expected: [u8], actual: [u8]) -> u64 {
+    if source_reload_required_impl(expected, actual) { 1u64 } else { 0u64 }
+}
+
+@export("source_reload_error")
+pub fn source_reload_error(expected: [u8], actual: [u8], mut out: [u8]) -> u32 {
+    if source_reload_required_impl(expected, actual) {
+        write_str_out("Swift build changed. Reload Web Sim.", mut out)
+    } else {
+        write_str_out("", mut out)
+    }
+}
+
+@export("source_resource_error")
+pub fn source_resource_error(file: [u8], mut out: [u8]) -> u32 {
+    let p = put_str(mut out, 0u64, "Missing local Swift resource ");
+    put_bytes_slice(mut out, p, file).to_u32()
+}
+
+@export("source_bundle_valid")
+pub fn source_bundle_valid(app_id: [u8], has_wasm: bool, file: [u8],
+                           expected_hash: [u8], actual_hash: [u8]) -> bool {
+    source_build_valid_impl(app_id, has_wasm) && source_entry_valid_impl(app_id, file) &&
+        !source_reload_required_impl(expected_hash, actual_hash)
+}
+
+@export("source_reload_status")
+pub fn source_reload_status(app_id: [u8], has_wasm: bool, file: [u8],
+                            expected_hash: [u8], actual_hash: [u8],
+                            mut out: [u8]) -> u32 {
+    if !source_build_valid_impl(app_id, has_wasm) {
+        write_str_out("Missing Swift source build.", mut out)
+    } else if !source_entry_valid_impl(app_id, file) {
+        write_str_out("Invalid Swift bundle entry.", mut out)
+    } else if source_reload_required_impl(expected_hash, actual_hash) {
+        write_str_out("Swift build changed. Reload Web Sim.", mut out)
+    } else {
+        write_str_out("", mut out)
+    }
+}
+
+@export("source_wasm_entry")
+pub fn source_wasm_entry(file: [u8]) -> bool {
+    bytes_eq_str(file, "app.wasm")
+}
+
+@export("source_asset_is_image")
+pub fn source_asset_is_image(file: [u8]) -> bool {
+    asset_kind(file) == 2u64
+}

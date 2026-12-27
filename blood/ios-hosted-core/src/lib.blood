@@ -1,0 +1,649 @@
+// Pure zero-unsafe, zero-import helpers for the iOS hosted bridge:
+// payload normalization, class/trait/role bitmasks, permission/status state
+// machines, and notification, biometric and keychain policies.
+namespace ios_hosted_core;
+
+pub const U64_MAX: u64 = 18446744073709551615u64;
+const F64_EXP_MASK: u64 = 9218868437227405312u64;
+const F64_MANTISSA_MASK: u64 = 4503599627370495u64;
+const F64_HIDDEN_BIT: u64 = 4503599627370496u64;
+const F32_INF_BITS: u64 = 2139095040u64;
+const F32_MANTISSA_LIMIT: u64 = 8388608u64;
+
+// ---- Payload normalization ------------------------------------------------
+
+@export("is_finite")
+pub fn is_finite(x: f64) -> bool {
+    (std.f64.to_bits(x) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+@export("finite_or_zero")
+pub fn finite_or_zero(x: f64) -> f64 {
+    if is_finite(x) { x } else { 0.0 }
+}
+
+@export("clamp_finite")
+pub fn clamp_finite(x: f64, low: f64, high: f64) -> f64 {
+    let value = finite_or_zero(x);
+    let lo = finite_or_zero(low);
+    let hi = finite_or_zero(high);
+    if value < lo { lo } else { if value > hi { hi } else { value } }
+}
+
+priv fn round_shift_right(value: u64, shift: u64) -> u64 {
+    if shift == 0u64 { return value }
+    let quotient = value >> shift;
+    let remainder = value & ((1u64 << shift) - 1u64);
+    let half = 1u64 << (shift - 1u64);
+    if remainder > half || (remainder == half && (quotient & 1u64) == 1u64) {
+        quotient + 1u64
+    } else {
+        quotient
+    }
+}
+
+// IEEE-754 binary64 -> binary32 bits with round-to-nearest-even. Non-finite
+// inputs normalize to zero so hosted bridge return slots never carry NaN.
+@export("float_bits")
+pub fn float_bits(x: f64) -> u64 {
+    if !is_finite(x) { return 0u64 }
+    let bits = std.f64.to_bits(x);
+    let sign = ((bits >> 63u64) & 1u64) << 31u64;
+    let raw_exp = (bits >> 52u64) & 2047u64;
+    let frac = bits & F64_MANTISSA_MASK;
+    if raw_exp == 0u64 {
+        return sign;
+    }
+    let exp = raw_exp.to_i64() - 1023i64;
+    let e = exp + 127i64;
+    if e >= 255i64 {
+        return sign | F32_INF_BITS;
+    }
+    if e <= 0i64 {
+        if e < -23i64 { return sign }
+        let full = frac | F64_HIDDEN_BIT;
+        let shift = (30i64 - e).to_u64();
+        let rounded = round_shift_right(full, shift);
+        if rounded >= F32_MANTISSA_LIMIT {
+            return sign | F32_MANTISSA_LIMIT;
+        }
+        return sign | rounded;
+    }
+    let rounded = round_shift_right(frac, 29u64);
+    let exp_out_start = e.to_u64();
+    let exp_out = if rounded >= F32_MANTISSA_LIMIT { exp_out_start + 1u64 } else { exp_out_start };
+    let mant_out = if rounded >= F32_MANTISSA_LIMIT { 0u64 } else { rounded };
+    if exp_out >= 255u64 {
+        return sign | F32_INF_BITS;
+    }
+    sign | (exp_out << 23u64) | mant_out
+}
+
+// Packed result for line splitting: high 32 bits are the line end offset
+// (excluding LF and one optional preceding CR), low 32 bits are the next
+// buffer offset. Zero means no complete line (and no EOF flush).
+@export("line_plan")
+pub fn line_plan(data: [u8], eof_flag: u64) -> u64 {
+    let n = data.len();
+    if n == 0u64 { return 0u64 }
+    let i = 0u64;
+    while i < n {
+        if data[i] == 10u8 {
+            let end = if i > 0u64 && data[i - 1u64] == 13u8 { i - 1u64 } else { i };
+            let next = i + 1u64;
+            return (end << 32u64) | next;
+        }
+        i = i + 1u64;
+    }
+    if eof_flag != 0u64 {
+        let end = if data[n - 1u64] == 13u8 { n - 1u64 } else { n };
+        return (end << 32u64) | n;
+    }
+    0u64
+}
+
+@export("block_size_valid")
+pub fn block_size_valid(length: u64) -> bool {
+    length >= 32u64 && length <= 65536u64
+}
+
+// ---- Hosted class, trait and role bitmasks --------------------------------
+
+// Hosted class roles.
+pub const ROLE_VIEW: u64 = 1u64;
+pub const ROLE_GESTURE: u64 = 2u64;
+pub const ROLE_CONTROL: u64 = 4u64;
+pub const ROLE_SCROLL: u64 = 8u64;
+pub const ROLE_TEXT: u64 = 16u64;
+pub const ROLE_IMAGE: u64 = 32u64;
+pub const ROLE_LAYER: u64 = 64u64;
+pub const ROLE_LAYOUT: u64 = 128u64;
+pub const ROLE_FEEDBACK: u64 = 256u64;
+pub const ROLE_RECEIVER: u64 = 512u64;
+pub const ROLE_WEB: u64 = 1024u64;
+pub const ROLE_PENCIL: u64 = 2048u64;
+pub const ROLE_CONTAINER: u64 = 4096u64;
+pub const ROLE_FOUNDATION: u64 = 8192u64;
+
+// Accessibility trait bits.
+pub const TRAIT_BUTTON: u64 = 1u64;
+pub const TRAIT_HEADER: u64 = 2u64;
+pub const TRAIT_SELECTED: u64 = 4u64;
+pub const TRAIT_LINK: u64 = 8u64;
+pub const TRAIT_SEARCH_FIELD: u64 = 16u64;
+pub const TRAIT_IMAGE: u64 = 32u64;
+pub const TRAIT_PLAYS_SOUND: u64 = 64u64;
+pub const TRAIT_KEYBOARD_KEY: u64 = 128u64;
+pub const TRAIT_STATIC_TEXT: u64 = 256u64;
+pub const TRAIT_SUMMARY_ELEMENT: u64 = 512u64;
+pub const TRAIT_UPDATES_FREQUENTLY: u64 = 1024u64;
+pub const TRAIT_STARTS_MEDIA: u64 = 2048u64;
+pub const TRAIT_ALLOWS_DIRECT_INTERACTION: u64 = 4096u64;
+pub const TRAIT_CAUSES_PAGE_TURN: u64 = 8192u64;
+pub const TRAIT_TAB_BAR: u64 = 16384u64;
+
+// Button role bits, matching SwiftUI role masks used by rendered alerts.
+pub const BUTTON_ROLE_NORMAL: u64 = 1u64;
+pub const BUTTON_ROLE_DESTRUCTIVE: u64 = 2u64;
+pub const BUTTON_ROLE_CANCEL: u64 = 4u64;
+pub const BUTTON_ROLE_CONFIRM: u64 = 8u64;
+pub const BUTTON_ROLE_PRIMARY: u64 = 16u64;
+pub const BUTTON_ROLE_SECONDARY: u64 = 32u64;
+pub const BUTTON_ROLE_TERTIARY: u64 = 64u64;
+
+// View kind bits used by the portable view-trait encoding.
+pub const VIEW_TEXT: u64 = 1u64;
+pub const VIEW_IMAGE: u64 = 2u64;
+pub const VIEW_BUTTON: u64 = 4u64;
+pub const VIEW_TITLE: u64 = 8u64;
+pub const VIEW_SUBTITLE: u64 = 16u64;
+pub const VIEW_SEARCH: u64 = 32u64;
+pub const VIEW_FIELD: u64 = 64u64;
+pub const VIEW_LINK: u64 = 128u64;
+pub const VIEW_LABEL: u64 = 256u64;
+pub const VIEW_PROGRESS: u64 = 512u64;
+pub const VIEW_SECURE: u64 = 1024u64;
+pub const VIEW_PICKER: u64 = 2048u64;
+pub const VIEW_DIVIDER: u64 = 4096u64;
+pub const VIEW_TOGGLE: u64 = 8192u64;
+
+priv fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_gesture_class(name: [u8]) -> bool {
+    bytes_eq_str(name, "UITapGestureRecognizer") ||
+    bytes_eq_str(name, "UILongPressGestureRecognizer") ||
+    bytes_eq_str(name, "UIPanGestureRecognizer") ||
+    bytes_eq_str(name, "UIPinchGestureRecognizer") ||
+    bytes_eq_str(name, "UISwipeGestureRecognizer")
+}
+
+priv fn is_view_class(name: [u8]) -> bool {
+    bytes_eq_str(name, "UIView") ||
+    bytes_eq_str(name, "UIScrollView") ||
+    bytes_eq_str(name, "UIStackView") ||
+    bytes_eq_str(name, "UIInputView") ||
+    bytes_eq_str(name, "UITextView") ||
+    bytes_eq_str(name, "UIImageView") ||
+    bytes_eq_str(name, "UIControl") ||
+    bytes_eq_str(name, "UIButton") ||
+    bytes_eq_str(name, "UILabel") ||
+    bytes_eq_str(name, "UITextField") ||
+    bytes_eq_str(name, "UIVisualEffectView") ||
+    bytes_eq_str(name, "UISwitch") ||
+    bytes_eq_str(name, "UISlider") ||
+    bytes_eq_str(name, "UISegmentedControl") ||
+    bytes_eq_str(name, "UIActivityIndicatorView") ||
+    bytes_eq_str(name, "UIProgressView") ||
+    bytes_eq_str(name, "UIStepper") ||
+    bytes_eq_str(name, "UIPageControl") ||
+    bytes_eq_str(name, "UITableView") ||
+    bytes_eq_str(name, "UITableViewCell") ||
+    bytes_eq_str(name, "UINavigationBar") ||
+    bytes_eq_str(name, "UITabBar") ||
+    bytes_eq_str(name, "UIWindow") ||
+    bytes_eq_str(name, "SKView") ||
+    bytes_eq_str(name, "WKWebView") ||
+    bytes_eq_str(name, "PKCanvasView")
+}
+
+@export("class_role_mask")
+pub fn class_role_mask(name: [u8]) -> u64 {
+    let mask = 0u64;
+    if is_view_class(name) { mask = mask | ROLE_VIEW | ROLE_RECEIVER }
+    if is_gesture_class(name) { mask = mask | ROLE_GESTURE | ROLE_RECEIVER }
+    if bytes_eq_str(name, "UIControl") || bytes_eq_str(name, "UIButton") ||
+        bytes_eq_str(name, "UITextField") || bytes_eq_str(name, "UISwitch") ||
+        bytes_eq_str(name, "UISlider") || bytes_eq_str(name, "UIStepper") ||
+        bytes_eq_str(name, "UISegmentedControl") || bytes_eq_str(name, "UIPageControl") {
+        mask = mask | ROLE_CONTROL
+    }
+    if bytes_eq_str(name, "UIScrollView") || bytes_eq_str(name, "UITableView") || bytes_eq_str(name, "UITextView") {
+        mask = mask | ROLE_SCROLL
+    }
+    if bytes_eq_str(name, "UILabel") || bytes_eq_str(name, "UITextField") || bytes_eq_str(name, "UITextView") {
+        mask = mask | ROLE_TEXT
+    }
+    if bytes_eq_str(name, "UIImageView") { mask = mask | ROLE_IMAGE }
+    if bytes_eq_str(name, "CALayer") || bytes_eq_str(name, "CAGradientLayer") ||
+        bytes_eq_str(name, "CAShapeLayer") || bytes_eq_str(name, "CATextLayer") {
+        mask = mask | ROLE_LAYER | ROLE_RECEIVER
+    }
+    if bytes_eq_str(name, "NSLayoutAnchor") || bytes_eq_str(name, "NSLayoutConstraint") ||
+        bytes_eq_str(name, "UILayoutGuide") {
+        mask = mask | ROLE_LAYOUT | ROLE_RECEIVER
+    }
+    if bytes_eq_str(name, "UIImpactFeedbackGenerator") ||
+        bytes_eq_str(name, "UINotificationFeedbackGenerator") ||
+        bytes_eq_str(name, "UISelectionFeedbackGenerator") ||
+        bytes_eq_str(name, "UIFeedbackGenerator") {
+        mask = mask | ROLE_FEEDBACK | ROLE_RECEIVER
+    }
+    if bytes_eq_str(name, "WKWebView") { mask = mask | ROLE_WEB }
+    if bytes_eq_str(name, "PKDrawing") || bytes_eq_str(name, "PKToolPicker") ||
+        bytes_eq_str(name, "PKInkingTool") || bytes_eq_str(name, "PKEraserTool") ||
+        bytes_eq_str(name, "PKTool") || bytes_eq_str(name, "PKCanvasView") {
+        mask = mask | ROLE_PENCIL | ROLE_RECEIVER
+    }
+    if bytes_eq_str(name, "UIViewController") || bytes_eq_str(name, "UINavigationController") ||
+        bytes_eq_str(name, "UITabBarController") || bytes_eq_str(name, "UIAlertController") ||
+        bytes_eq_str(name, "UIAlertAction") || bytes_eq_str(name, "UINavigationItem") ||
+        bytes_eq_str(name, "UITabBarItem") {
+        mask = mask | ROLE_CONTAINER | ROLE_RECEIVER
+    }
+    if bytes_eq_str(name, "UIScreen") || bytes_eq_str(name, "NSIndexPath") ||
+        bytes_eq_str(name, "NSArray") || bytes_eq_str(name, "NSMutableArray") {
+        mask = mask | ROLE_FOUNDATION | ROLE_RECEIVER
+    }
+    mask
+}
+
+@export("trait_mask")
+pub fn trait_mask(name: [u8]) -> u64 {
+    if bytes_eq_str(name, "button") || bytes_eq_str(name, "isButton") { return TRAIT_BUTTON }
+    if bytes_eq_str(name, "header") || bytes_eq_str(name, "isHeader") { return TRAIT_HEADER }
+    if bytes_eq_str(name, "selected") || bytes_eq_str(name, "isSelected") { return TRAIT_SELECTED }
+    if bytes_eq_str(name, "link") || bytes_eq_str(name, "isLink") { return TRAIT_LINK }
+    if bytes_eq_str(name, "searchField") || bytes_eq_str(name, "isSearchField") ||
+        bytes_eq_str(name, "search_field") { return TRAIT_SEARCH_FIELD }
+    if bytes_eq_str(name, "image") || bytes_eq_str(name, "isImage") { return TRAIT_IMAGE }
+    if bytes_eq_str(name, "playsSound") || bytes_eq_str(name, "plays_sound") { return TRAIT_PLAYS_SOUND }
+    if bytes_eq_str(name, "keyboardKey") || bytes_eq_str(name, "isKeyboardKey") ||
+        bytes_eq_str(name, "keyboard_key") { return TRAIT_KEYBOARD_KEY }
+    if bytes_eq_str(name, "staticText") || bytes_eq_str(name, "isStaticText") ||
+        bytes_eq_str(name, "static_text") { return TRAIT_STATIC_TEXT }
+    if bytes_eq_str(name, "summaryElement") || bytes_eq_str(name, "isSummaryElement") ||
+        bytes_eq_str(name, "summary_element") { return TRAIT_SUMMARY_ELEMENT }
+    if bytes_eq_str(name, "updatesFrequently") || bytes_eq_str(name, "updates_frequently") { return TRAIT_UPDATES_FREQUENTLY }
+    if bytes_eq_str(name, "startsMediaSession") || bytes_eq_str(name, "starts_media") { return TRAIT_STARTS_MEDIA }
+    if bytes_eq_str(name, "allowsDirectInteraction") || bytes_eq_str(name, "direct_interaction") { return TRAIT_ALLOWS_DIRECT_INTERACTION }
+    if bytes_eq_str(name, "causesPageTurn") || bytes_eq_str(name, "page_turn") { return TRAIT_CAUSES_PAGE_TURN }
+    if bytes_eq_str(name, "tabBar") || bytes_eq_str(name, "isTabBar") || bytes_eq_str(name, "tab_bar") { return TRAIT_TAB_BAR }
+    0u64
+}
+
+@export("role_mask")
+pub fn role_mask(name: [u8]) -> u64 {
+    if bytes_eq_str(name, "normal") || bytes_eq_str(name, "default") || bytes_eq_str(name, "") {
+        return BUTTON_ROLE_NORMAL
+    }
+    if bytes_eq_str(name, "destructive") { return BUTTON_ROLE_DESTRUCTIVE }
+    if bytes_eq_str(name, "cancel") { return BUTTON_ROLE_CANCEL }
+    if bytes_eq_str(name, "confirm") { return BUTTON_ROLE_CONFIRM }
+    if bytes_eq_str(name, "primary") { return BUTTON_ROLE_PRIMARY }
+    if bytes_eq_str(name, "secondary") { return BUTTON_ROLE_SECONDARY }
+    if bytes_eq_str(name, "tertiary") { return BUTTON_ROLE_TERTIARY }
+    0u64
+}
+
+@export("button_role_mask")
+pub fn button_role_mask(code: u64) -> u64 {
+    if code == 1u64 { BUTTON_ROLE_DESTRUCTIVE } else {
+        if code == 2u64 { BUTTON_ROLE_CANCEL } else { BUTTON_ROLE_NORMAL }
+    }
+}
+
+@export("view_kind_mask")
+pub fn view_kind_mask(kind: [u8]) -> u64 {
+    if bytes_eq_str(kind, "text") { return VIEW_TEXT }
+    if bytes_eq_str(kind, "image") { return VIEW_IMAGE }
+    if bytes_eq_str(kind, "button") { return VIEW_BUTTON }
+    if bytes_eq_str(kind, "title") { return VIEW_TITLE }
+    if bytes_eq_str(kind, "subtitle") { return VIEW_SUBTITLE }
+    if bytes_eq_str(kind, "search") { return VIEW_SEARCH }
+    if bytes_eq_str(kind, "field") { return VIEW_FIELD }
+    if bytes_eq_str(kind, "link") { return VIEW_LINK }
+    if bytes_eq_str(kind, "label") { return VIEW_LABEL }
+    if bytes_eq_str(kind, "progress") { return VIEW_PROGRESS }
+    if bytes_eq_str(kind, "secure") { return VIEW_SECURE }
+    if bytes_eq_str(kind, "picker") { return VIEW_PICKER }
+    if bytes_eq_str(kind, "divider") { return VIEW_DIVIDER }
+    if bytes_eq_str(kind, "toggle") { return VIEW_TOGGLE }
+    0u64
+}
+
+// ---- Permission and status state machines ---------------------------------
+
+pub const PERM_NOT_DETERMINED: u64 = 0u64;
+pub const PERM_DENIED: u64 = 1u64;
+pub const PERM_GRANTED: u64 = 2u64;
+pub const PERM_RESTRICTED: u64 = 3u64;
+pub const PERM_PROVISIONAL: u64 = 4u64;
+pub const PERM_EPHEMERAL: u64 = 5u64;
+pub const PERM_LIMITED: u64 = 6u64;
+pub const PERM_PENDING: u64 = 7u64;
+
+pub const EVENT_REQUEST: u64 = 0u64;
+pub const EVENT_GRANT: u64 = 1u64;
+pub const EVENT_DENY: u64 = 2u64;
+pub const EVENT_RESTRICT: u64 = 3u64;
+pub const EVENT_RESET: u64 = 4u64;
+pub const EVENT_PROVISION: u64 = 5u64;
+pub const EVENT_LIMIT: u64 = 6u64;
+pub const EVENT_REVOKE: u64 = 7u64;
+pub const EVENT_EPHEMERAL: u64 = 8u64;
+
+priv fn permission_norm(state: u64) -> u64 {
+    if state <= PERM_PENDING { state } else { PERM_NOT_DETERMINED }
+}
+
+@export("permission_next")
+pub fn permission_next(state: u64, event: u64) -> u64 {
+    let s = permission_norm(state);
+    if event == EVENT_RESET { return PERM_NOT_DETERMINED }
+    if event == EVENT_RESTRICT { return PERM_RESTRICTED }
+    if s == PERM_RESTRICTED { return PERM_RESTRICTED }
+    if event == EVENT_REQUEST {
+        if s == PERM_NOT_DETERMINED { PERM_PENDING } else { s }
+    } else if event == EVENT_GRANT {
+        if s == PERM_NOT_DETERMINED || s == PERM_PENDING || s == PERM_DENIED { PERM_GRANTED } else { s }
+    } else if event == EVENT_DENY {
+        if s == PERM_NOT_DETERMINED || s == PERM_PENDING || s == PERM_GRANTED {
+            PERM_DENIED
+        } else { s }
+    } else if event == EVENT_PROVISION {
+        if s == PERM_NOT_DETERMINED || s == PERM_PENDING { PERM_PROVISIONAL } else { s }
+    } else if event == EVENT_EPHEMERAL {
+        if s == PERM_NOT_DETERMINED || s == PERM_PENDING { PERM_EPHEMERAL } else { s }
+    } else if event == EVENT_LIMIT {
+        if s == PERM_NOT_DETERMINED || s == PERM_PENDING { PERM_LIMITED } else { s }
+    } else if event == EVENT_REVOKE {
+        if s == PERM_GRANTED || s == PERM_PROVISIONAL ||
+            s == PERM_EPHEMERAL || s == PERM_LIMITED { PERM_DENIED } else { s }
+    } else { s }
+}
+
+@export("permission_allowed")
+pub fn permission_allowed(state: u64) -> bool {
+    let s = permission_norm(state);
+    s == PERM_GRANTED || s == PERM_PROVISIONAL || s == PERM_EPHEMERAL || s == PERM_LIMITED
+}
+
+@export("permission_should_prompt")
+pub fn permission_should_prompt(state: u64) -> bool {
+    permission_norm(state) == PERM_NOT_DETERMINED
+}
+
+@export("permission_from_decision")
+pub fn permission_from_decision(granted: u64) -> u64 {
+    if granted != 0u64 { PERM_GRANTED } else { PERM_DENIED }
+}
+
+priv fn permission_name_text(state: u64) -> str {
+    let s = permission_norm(state);
+    if s == PERM_NOT_DETERMINED { "notDetermined" } else {
+        if s == PERM_DENIED { "denied" } else {
+            if s == PERM_GRANTED { "granted" } else {
+                if s == PERM_RESTRICTED { "restricted" } else {
+                    if s == PERM_PROVISIONAL { "provisional" } else {
+                        if s == PERM_EPHEMERAL { "ephemeral" } else {
+                            if s == PERM_LIMITED { "limited" } else { "pending" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_text(text: str, mut out: [u8]) -> u32 {
+    let count = if text.len() < out.len() { text.len() } else { out.len() };
+    for i in 0..count { out[i] = text.byte(i) };
+    count.to_u32()
+}
+
+@export("permission_name")
+pub fn permission_name(state: u64, mut out: [u8]) -> u32 {
+    write_text(permission_name_text(state), mut out)
+}
+
+pub const STATUS_IDLE: u64 = 0u64;
+pub const STATUS_ACTIVE: u64 = 1u64;
+pub const STATUS_PAUSED: u64 = 2u64;
+pub const STATUS_COMPLETED: u64 = 3u64;
+pub const STATUS_FAILED: u64 = 4u64;
+pub const STATUS_CANCELLED: u64 = 5u64;
+pub const STATUS_WAITING: u64 = 6u64;
+
+pub const STATUS_EVENT_START: u64 = 0u64;
+pub const STATUS_EVENT_PAUSE: u64 = 1u64;
+pub const STATUS_EVENT_RESUME: u64 = 2u64;
+pub const STATUS_EVENT_COMPLETE: u64 = 3u64;
+pub const STATUS_EVENT_FAIL: u64 = 4u64;
+pub const STATUS_EVENT_CANCEL: u64 = 5u64;
+pub const STATUS_EVENT_RESET: u64 = 6u64;
+pub const STATUS_EVENT_WAIT: u64 = 7u64;
+
+priv fn status_norm(state: u64) -> u64 {
+    if state <= STATUS_WAITING { state } else { STATUS_IDLE }
+}
+
+@export("status_next")
+pub fn status_next(state: u64, event: u64) -> u64 {
+    let s = status_norm(state);
+    if event == STATUS_EVENT_RESET { return STATUS_IDLE }
+    if s == STATUS_COMPLETED || s == STATUS_FAILED || s == STATUS_CANCELLED {
+        return s;
+    }
+    if event == STATUS_EVENT_CANCEL { return STATUS_CANCELLED }
+    if event == STATUS_EVENT_FAIL { return STATUS_FAILED }
+    if event == STATUS_EVENT_COMPLETE {
+        if s == STATUS_ACTIVE || s == STATUS_PAUSED || s == STATUS_WAITING {
+            STATUS_COMPLETED
+        } else { s }
+    } else if event == STATUS_EVENT_START || event == STATUS_EVENT_RESUME {
+        if s == STATUS_IDLE || s == STATUS_PAUSED || s == STATUS_WAITING {
+            STATUS_ACTIVE
+        } else { s }
+    } else if event == STATUS_EVENT_PAUSE {
+        if s == STATUS_ACTIVE { STATUS_PAUSED } else { s }
+    } else if event == STATUS_EVENT_WAIT {
+        if s == STATUS_IDLE || s == STATUS_ACTIVE { STATUS_WAITING } else { s }
+    } else { s }
+}
+
+@export("status_terminal")
+pub fn status_terminal(state: u64) -> bool {
+    let s = status_norm(state);
+    s == STATUS_COMPLETED || s == STATUS_FAILED || s == STATUS_CANCELLED
+}
+
+priv fn status_name_text(state: u64) -> str {
+    let s = status_norm(state);
+    if s == STATUS_IDLE { "idle" } else {
+        if s == STATUS_ACTIVE { "active" } else {
+            if s == STATUS_PAUSED { "paused" } else {
+                if s == STATUS_COMPLETED { "completed" } else {
+                    if s == STATUS_FAILED { "failed" } else {
+                        if s == STATUS_CANCELLED { "cancelled" } else { "waiting" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@export("status_name")
+pub fn status_name(state: u64, mut out: [u8]) -> u32 {
+    write_text(status_name_text(state), mut out)
+}
+
+// ---- Notification policy --------------------------------------------------
+
+@export("notification_next")
+pub fn notification_next(state: u64, event: u64) -> u64 {
+    permission_next(state, event)
+}
+
+@export("notification_allowed")
+pub fn notification_allowed(state: u64) -> bool {
+    let s = permission_norm(state);
+    s == PERM_GRANTED || s == PERM_PROVISIONAL || s == PERM_EPHEMERAL
+}
+
+@export("notification_disposition")
+pub fn notification_disposition(state: u64, quiet: u64, foreground: u64) -> u64 {
+    if !notification_allowed(state) { return 0u64 }
+    if permission_norm(state) == PERM_PROVISIONAL || quiet != 0u64 { return 1u64 }
+    if foreground != 0u64 { return 2u64 }
+    3u64
+}
+
+@export("notification_delivery_status")
+pub fn notification_delivery_status(available: u64, delivered: u64) -> u64 {
+    if available == 0u64 { 4u64 } else { if delivered != 0u64 { 0u64 } else { 1u64 } }
+}
+
+@export("notification_content_present")
+pub fn notification_content_present(title_len: u64, subtitle_len: u64, body_len: u64, has_badge: u64) -> bool {
+    title_len != 0u64 || subtitle_len != 0u64 || body_len != 0u64 || has_badge != 0u64
+}
+
+@export("notification_badge_value")
+pub fn notification_badge_value(badge: i64) -> u64 {
+    if badge <= 0i64 { 0u64 } else {
+        if badge > 999999i64 { 999999u64 } else { badge.to_u64() }
+    }
+}
+
+// ---- Biometric policy -----------------------------------------------------
+
+pub const BIOMETRY_NONE: u64 = 0u64;
+pub const BIOMETRY_TOUCH_ID: u64 = 1u64;
+pub const BIOMETRY_FACE_ID: u64 = 2u64;
+pub const BIOMETRY_OPTIC_ID: u64 = 4u64;
+
+pub const BIOMETRIC_SUCCESS: u64 = 0u64;
+pub const BIOMETRIC_FAILED: u64 = 1u64;
+pub const BIOMETRIC_USER_CANCEL: u64 = 2u64;
+pub const BIOMETRIC_UNAVAILABLE: u64 = 6u64;
+pub const BIOMETRIC_NOT_ENROLLED: u64 = 7u64;
+pub const BIOMETRIC_CANCELLED: u64 = 9u64;
+pub const BIOMETRIC_INVALID: u64 = 10u64;
+pub const BIOMETRIC_NOT_INTERACTIVE: u64 = 1004u64;
+
+pub const BIOMETRIC_IDLE: u64 = 0u64;
+pub const BIOMETRIC_EVALUATING: u64 = 1u64;
+pub const BIOMETRIC_SUCCEEDED: u64 = 2u64;
+pub const BIOMETRIC_FAILED_STATE: u64 = 3u64;
+pub const BIOMETRIC_CANCELLED_STATE: u64 = 4u64;
+pub const BIOMETRIC_INVALIDATED: u64 = 5u64;
+
+pub const BIOMETRIC_EVENT_START: u64 = 0u64;
+pub const BIOMETRIC_EVENT_MATCH: u64 = 1u64;
+pub const BIOMETRIC_EVENT_MISMATCH: u64 = 2u64;
+pub const BIOMETRIC_EVENT_CANCEL: u64 = 3u64;
+pub const BIOMETRIC_EVENT_INVALIDATE: u64 = 4u64;
+pub const BIOMETRIC_EVENT_RESET: u64 = 5u64;
+
+@export("biometric_kind")
+pub fn biometric_kind(name: [u8]) -> u64 {
+    if bytes_eq_str(name, "touchid") || bytes_eq_str(name, "touch_id") { return BIOMETRY_TOUCH_ID }
+    if bytes_eq_str(name, "faceid") || bytes_eq_str(name, "face_id") { return BIOMETRY_FACE_ID }
+    if bytes_eq_str(name, "opticid") || bytes_eq_str(name, "optic_id") { return BIOMETRY_OPTIC_ID }
+    BIOMETRY_NONE
+}
+
+@export("biometric_policy_code")
+pub fn biometric_policy_code(enrolled: u64, kind: u64, invalidated: u64, interaction_allowed: u64) -> u64 {
+    if invalidated != 0u64 { return BIOMETRIC_INVALID }
+    if enrolled == 0u64 { return BIOMETRIC_NOT_ENROLLED }
+    if kind == BIOMETRY_NONE { return BIOMETRIC_UNAVAILABLE }
+    if interaction_allowed == 0u64 { return BIOMETRIC_NOT_INTERACTIVE }
+    BIOMETRIC_SUCCESS
+}
+
+@export("biometric_result_code")
+pub fn biometric_result_code(matched: u64, cancelled: u64) -> u64 {
+    if cancelled != 0u64 { return BIOMETRIC_USER_CANCEL }
+    if matched != 0u64 { BIOMETRIC_SUCCESS } else { BIOMETRIC_FAILED }
+}
+
+@export("biometric_next")
+pub fn biometric_next(state: u64, event: u64) -> u64 {
+    let s = if state <= BIOMETRIC_INVALIDATED { state } else { BIOMETRIC_IDLE };
+    if event == BIOMETRIC_EVENT_RESET { return BIOMETRIC_IDLE }
+    if event == BIOMETRIC_EVENT_INVALIDATE { return BIOMETRIC_INVALIDATED }
+    if s == BIOMETRIC_INVALIDATED { return BIOMETRIC_INVALIDATED }
+    if s == BIOMETRIC_IDLE && event == BIOMETRIC_EVENT_START { return BIOMETRIC_EVALUATING }
+    if s == BIOMETRIC_EVALUATING {
+        if event == BIOMETRIC_EVENT_MATCH { return BIOMETRIC_SUCCEEDED }
+        if event == BIOMETRIC_EVENT_MISMATCH { return BIOMETRIC_FAILED_STATE }
+        if event == BIOMETRIC_EVENT_CANCEL { return BIOMETRIC_CANCELLED_STATE }
+    }
+    s
+}
+
+// ---- Keychain policy ------------------------------------------------------
+
+pub const KEYCHAIN_ACCESS_WHEN_UNLOCKED: u64 = 0u64;
+pub const KEYCHAIN_ACCESS_AFTER_FIRST_UNLOCK: u64 = 1u64;
+pub const KEYCHAIN_ACCESS_ALWAYS: u64 = 2u64;
+pub const KEYCHAIN_ACCESS_WHEN_PASSCODE_SET: u64 = 3u64;
+pub const KEYCHAIN_ACCESS_WHEN_UNLOCKED_THIS_DEVICE: u64 = 4u64;
+pub const KEYCHAIN_ACCESS_AFTER_FIRST_UNLOCK_THIS_DEVICE: u64 = 5u64;
+pub const KEYCHAIN_ACCESS_WHEN_PASSCODE_SET_THIS_DEVICE: u64 = 6u64;
+pub const KEYCHAIN_ACCESS_ALWAYS_THIS_DEVICE: u64 = 7u64;
+
+pub const KEYCHAIN_OK: u64 = 0u64;
+pub const KEYCHAIN_INVALID_CLASS: u64 = 1u64;
+pub const KEYCHAIN_SYNC_CONFLICT: u64 = 2u64;
+pub const KEYCHAIN_ACCESS_DENIED: u64 = 3u64;
+
+@export("keychain_class_valid")
+pub fn keychain_class_valid(class: u64) -> bool {
+    class <= 4u64
+}
+
+@export("keychain_access_allowed")
+pub fn keychain_access_allowed(accessible: u64, locked: u64, passcode_set: u64, unlocked_since_boot: u64) -> bool {
+    if accessible > KEYCHAIN_ACCESS_ALWAYS_THIS_DEVICE { return false }
+    let base = accessible & 3u64;
+    if base == KEYCHAIN_ACCESS_ALWAYS { return true }
+    if base == KEYCHAIN_ACCESS_WHEN_PASSCODE_SET { return passcode_set != 0u64 }
+    if base == KEYCHAIN_ACCESS_WHEN_UNLOCKED { return locked == 0u64 }
+    locked == 0u64 || unlocked_since_boot != 0u64
+}
+
+@export("keychain_sync_allowed")
+pub fn keychain_sync_allowed(accessible: u64, synchronizable: u64) -> bool {
+    if synchronizable == 0u64 { return true }
+    if accessible > KEYCHAIN_ACCESS_ALWAYS_THIS_DEVICE { return false }
+    (accessible & 4u64) == 0u64
+}
+
+@export("keychain_policy")
+pub fn keychain_policy(class: u64, accessible: u64, synchronizable: u64,
+    locked: u64, passcode_set: u64, unlocked_since_boot: u64) -> u64 {
+    if !keychain_class_valid(class) { return KEYCHAIN_INVALID_CLASS }
+    if !keychain_sync_allowed(accessible, synchronizable) { return KEYCHAIN_SYNC_CONFLICT }
+    if !keychain_access_allowed(accessible, locked, passcode_set, unlocked_since_boot) {
+        return KEYCHAIN_ACCESS_DENIED
+    }
+    KEYCHAIN_OK
+}

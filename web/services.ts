@@ -1,5 +1,6 @@
 import makeSystem from '../runtime/wasm/system.mjs'
 import makeSession from '../runtime/wasm/session.mjs'
+import makeWebServicesCore from '../runtime/wasm/web-services-core.mjs'
 import { oilRefs } from '../runtime/oil-refs.mjs'
 import type { App } from './types'
 
@@ -123,25 +124,12 @@ export type SimulatedLocation = {
   preset:string, latitude:number, longitude:number, name:string,
   speed?:number, bearing?:number, route?:LocationRouteId,
 }
+const webCore=makeWebServicesCore({})
 export function haversineDistanceMeters(a:LocationRouteWaypoint, b:LocationRouteWaypoint):number {
-  const R = 6371000
-  const toRad = (deg:number) => deg * Math.PI / 180
-  const dLat = toRad(b.latitude - a.latitude)
-  const dLon = toRad(b.longitude - a.longitude)
-  const lat1 = toRad(a.latitude)
-  const lat2 = toRad(b.latitude)
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2
-  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)))
+  return webCore.haversine_meters(a.latitude, a.longitude, b.latitude, b.longitude)
 }
 export function computeBearingDegrees(a:LocationRouteWaypoint, b:LocationRouteWaypoint):number {
-  const toRad = (deg:number) => deg * Math.PI / 180
-  const lat1 = toRad(a.latitude)
-  const lat2 = toRad(b.latitude)
-  const dLon = toRad(b.longitude - a.longitude)
-  const y = Math.sin(dLon) * Math.cos(lat2)
-  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon)
-  const brng = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360
-  return Math.round(brng * 100) / 100
+  return webCore.bearing_degrees(a.latitude, a.longitude, b.latitude, b.longitude)
 }
 export function interpolateRoutePosition(routeId:NamedLocationRouteId, elapsedMs:number):SimulatedLocation {
   const spec = LOCATION_ROUTES[routeId]
@@ -220,37 +208,40 @@ export type Hardware = {
 
 function validLocale(value:unknown):string|undefined {
   if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  if (trimmed.length < 2 || trimmed.length > 35) return undefined
+  const candidate = String(webCore.locale_candidate(value))
+  if (!candidate) return undefined
   try {
-    return Intl.DateTimeFormat.supportedLocalesOf([trimmed])[0] || trimmed
+    return Intl.DateTimeFormat.supportedLocalesOf([candidate])[0] || candidate
   } catch { return undefined }
 }
 
 function validTimeZone(value:unknown):string|undefined {
   if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  if (!trimmed || trimmed.length > 64) return undefined
-  if (trimmed.toLowerCase() === 'system') return 'system'
+  const candidate = String(webCore.timezone_candidate(value))
+  if (!candidate) return undefined
+  if (candidate === 'system') return 'system'
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: trimmed })
-    return trimmed
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate })
+    return candidate
   } catch { return undefined }
 }
 
 function validNetworkProfile(value:unknown):NetworkProfile|undefined {
-  return typeof value === 'string' && Object.hasOwn(NETWORK_PROFILES, value) ? (value as NetworkProfile) : undefined
+  if (typeof value !== 'string') return undefined
+  const profile = String(webCore.network_profile(value))
+  return profile ? profile as NetworkProfile : undefined
 }
 
 function validAppearance(value:unknown):AppearanceMode|undefined {
-  return value === 'light' || value === 'dark' || value === 'system' ? value : undefined
+  if (typeof value !== 'string') return undefined
+  const mode = String(webCore.appearance_mode(value))
+  return mode ? mode as AppearanceMode : undefined
 }
 function validLocationRoute(value:unknown):LocationRouteId|undefined {
-  if (value === 'off') return 'off'
-  return typeof value === 'string' && Object.hasOwn(LOCATION_ROUTES, value) ? (value as LocationRouteId) : undefined
+  if (typeof value !== 'string') return undefined
+  const route = String(webCore.location_route(value))
+  return route ? route as LocationRouteId : undefined
 }
-const clampNum = (value:number, low:number, high:number) => Math.min(high, Math.max(low, value))
-const roundSensor = (value:number) => Math.round(value * 1000) / 1000
 function matchMotionPreset(m:Omit<MotionState,'preset'>):MotionPresetId {
   for (const [id, spec] of Object.entries(MOTION_PRESETS) as [NamedMotionPresetId, Readonly<MotionState>][]) {
     if (
@@ -271,7 +262,7 @@ function normalizeMotion(input:Partial<MotionState>|string|undefined, fallback:M
   const base = hasNamedPreset ? MOTION_PRESETS[input.preset as NamedMotionPresetId] : fallback
   const pick = (key:keyof Omit<MotionState,'preset'>, low:number, high:number) => {
     const v = input[key]
-    return typeof v === 'number' && Number.isFinite(v) ? roundSensor(clampNum(v, low, high)) : base[key]
+    return webCore.sensor_value(typeof v === 'number' ? v : NaN, low, high, base[key])
   }
   const values:Omit<MotionState,'preset'> = {
     ax: pick('ax', -20, 20), ay: pick('ay', -20, 20), az: pick('az', -20, 20),
@@ -433,7 +424,9 @@ export class Services {
     hw.route = route
     this.oil.set_location_route(this.oil.location_route_id(route))
   }
-  get appearanceMode():AppearanceMode { return this.state.hardware.appearance ?? (this.state.hardware.dark ? 'dark' : 'light') }
+  get appearanceMode():AppearanceMode {
+    return String(webCore.effective_appearance(this.state.hardware.appearance ?? '', !!this.state.hardware.dark)) as AppearanceMode
+  }
   setAppearanceMode(mode:AppearanceMode,systemDark?:boolean) {
     const patch:Partial<Hardware>={appearance:mode}
     if (mode==='dark') patch.dark=true
@@ -468,19 +461,23 @@ export class Services {
     return { ...next }
   }
   recordNetwork(raw:Partial<NetworkLogEntry>):NetworkLogEntry {
-    const status=typeof raw.status==='number' && Number.isInteger(raw.status) && raw.status>=100 && raw.status<=599 ? raw.status : null
-    const error=typeof raw.error==='number' && Number.isFinite(raw.error) ? Math.trunc(raw.error) : null
+    const hasStatus = typeof raw.status === 'number' && Number.isFinite(raw.status)
+    const statusValue = webCore.network_status_value(hasStatus ? raw.status! : 0, hasStatus)
+    const status = statusValue < 0 ? null : statusValue
+    const hasError = typeof raw.error === 'number' && Number.isFinite(raw.error)
+    const error = hasError ? webCore.network_error_value(raw.error!, true) : null
+    const profile = typeof raw.profile === 'string' ? String(webCore.network_profile(raw.profile)) : ''
     const entry:NetworkLogEntry={
       id: this._nextNetId++,
       ts: typeof raw.ts==='number' && Number.isFinite(raw.ts) ? Math.trunc(raw.ts) : Date.now(),
-      method: typeof raw.method==='string' && raw.method ? raw.method.toUpperCase().slice(0,16) : 'GET',
-      origin: typeof raw.origin==='string' ? raw.origin.replace(/\/\/[^/@]+@/,'//').split('?')[0].split('#')[0] : '',
-      path: typeof raw.path==='string' ? raw.path.split('?')[0].split('#')[0] : '',
+      method: String(webCore.network_method(typeof raw.method === 'string' ? raw.method : '', typeof raw.method === 'string')),
+      origin: typeof raw.origin === 'string' ? String(webCore.sanitize_origin(raw.origin)) : '',
+      path: typeof raw.path === 'string' ? String(webCore.sanitize_path(raw.path)) : '',
       status,
-      ok: error===null && status!==null && status>=200 && status<400,
-      ms: typeof raw.ms==='number' && Number.isFinite(raw.ms) ? Math.max(0,Math.round(raw.ms)) : 0,
-      bytes: typeof raw.bytes==='number' && Number.isFinite(raw.bytes) ? Math.max(0,Math.round(raw.bytes)) : 0,
-      profile: typeof raw.profile==='string' && Object.hasOwn(NETWORK_PROFILES,raw.profile) ? raw.profile : 'normal',
+      ok: webCore.network_ok(hasError, statusValue),
+      ms: webCore.round_nonneg(typeof raw.ms === 'number' ? raw.ms : 0, typeof raw.ms === 'number' && Number.isFinite(raw.ms)),
+      bytes: webCore.round_nonneg(typeof raw.bytes === 'number' ? raw.bytes : 0, typeof raw.bytes === 'number' && Number.isFinite(raw.bytes)),
+      profile: profile || 'normal',
       error,
     }
     this.networkLogs.push(entry)
@@ -501,16 +498,17 @@ export class Services {
     this.emit('event',null)
   }
   getLogs(kind:'all'|'events'|'network'='all', limit=50, after=0) {
-    const cap=Math.max(1,Math.min(200,Math.trunc(Number(limit) || 50)))
-    const cursor=Math.max(0,Math.trunc(Number(after) || 0))
-    const events=kind==='network'
+    const normalizedKind=String(webCore.log_kind(kind)) as 'all'|'events'|'network'
+    const cap=Number(webCore.log_limit(Number(limit), limit !== undefined && limit !== null))
+    const cursor=Number(webCore.log_cursor(Number(after), after !== undefined && after !== null))
+    const events=normalizedKind==='network'
       ? undefined
       : this.events.filter(e=>e.sequence>cursor).slice(-cap)
-    const network=kind==='events'
+    const network=normalizedKind==='events'
       ? undefined
       : this.networkLogs.filter(e=>e.id>cursor).slice(-cap)
     return {
-      kind,
+      kind:normalizedKind,
       ...(events ? { events } : {}),
       ...(network ? { network } : {}),
     }
@@ -526,8 +524,8 @@ export class Services {
     }
   }
   private emitRouteLocation(sample:SimulatedLocation, app='system'):SimulatedLocation {
-    const latScaled = integer(Math.round(sample.latitude * 10000000))
-    const lonScaled = integer(Math.round(sample.longitude * 10000000))
+    const latScaled = Number(webCore.scaled_integer(sample.latitude, 10000000))
+    const lonScaled = Number(webCore.scaled_integer(sample.longitude, 10000000))
     this.oil.configure(8, latScaled)
     this.oil.configure(9, lonScaled)
     this.state.hardware.latitude = this.oil.hardware(8) / 10000000
@@ -653,7 +651,7 @@ export class Services {
     this.syncExtendedHardware(normalized)
     call(this.port.rules.configure_device,this.state.hardware,normalized)
     // Re-sync appearance mode into Oil in case configure_device updated dark cell.
-    const finalMode=this.state.hardware.appearance ?? (this.state.hardware.dark ? 'dark' : 'light')
+    const finalMode=String(webCore.effective_appearance(this.state.hardware.appearance ?? '', !!this.state.hardware.dark)) as AppearanceMode
     this.oil.set_appearance_mode(finalMode)
     if (requestedRoute !== undefined) {
       this.setRoute(requestedRoute)

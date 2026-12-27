@@ -1,40 +1,91 @@
-// Unicorn calls this Wasm export directly with the uc_cb_hookcode_t ABI.
-// A branch that needs a different exclusive end first yields without
-// executing. Count and trace its block only on the subsequent entry.
+// Unicorn calls these two Wasm exports directly with the uc_cb_hookcode_t
+// ABI. They cannot receive the workspace slice, so they use the root-based
+// helpers pinned by start_process. A branch that needs a different exclusive
+// end first yields without executing; count and trace its block only on the
+// subsequent entry.
 
-priv fn arm64_block(handle:u32, address:u64, size:u32, userdata:u32) needs { std.Unsafe, Host } {
-        let next = if cell(SPLITS) == 0 { 0 } else { branch_stop(wrap_add(address,size.to_u64())) }
+@export("__machine_raw_table_end")
+priv fn raw_table_end() -> u64 {
+    sat_add(sat_add(TABLE(), raw_cell(SPLITS())), raw_cell(BRANCHES()))
+}
 
-        let base = frame()
-
-        if next != 0 && next != cell(base+STOP) {
-            save(base+PENDING,next)
-
-            stop_cpu()
-        } else {
-            let words = sat_add(cell(INSTRUCTIONS),size.to_u64()/4u64)
-
-            let count = sat_add(cell(BLOCKS),1)
-
-            save(INSTRUCTIONS,words)
-
-            save(BLOCKS,count)
-
-            if words > cell(LIMIT) || ((count & 2047) == 0 && clock_us() > cell(DEADLINE)) {
-                save(EXHAUSTED,1)
-            }
-
-            if cell(EXHAUSTED) != 0 { stop_cpu() }
-
-            if cell(TRACE_BLOCKS) != 0 { trace_block(address,size.to_u64()) }
+@export("__machine_raw_predecessor")
+priv fn raw_predecessor(first: u64, count: u64, word: u64) -> u64 {
+    let lo = 0u64
+    let hi = count
+    for i in 0..23 {
+        if lo != hi {
+            let mid = sat_add(lo, hi) / 2u64
+            let key = raw_cell(sat_add(first, mid)) / WIDE()
+            if key <= word { lo = sat_add(mid, 1u64) }
+            else { hi = mid }
         }
+    }
+    if lo == 0u64 { 0u64 } else { raw_cell(sat_add(first, sat_sub(lo, 1u64))) }
+}
+
+@export("__machine_raw_exact")
+priv fn raw_exact(first: u64, count: u64, word: u64) -> u64 {
+    let pair = raw_predecessor(first, count, word)
+    if pair / WIDE() == word { pair & 4294967295u64 } else { 0u64 }
+}
+
+@export("__machine_raw_address_of")
+priv fn raw_address_of(word: u64) -> u64 {
+    if word == 0u64 { 0u64 }
+    else { wrap_add(raw_cell(TEXT()), (word & 2147483647u64) * 4u64) }
+}
+
+@export("__machine_raw_return_stop")
+priv fn raw_return_stop(base: u64) -> u64 {
+    let top = raw_cell(TOP())
+    if top == raw_cell(sat_add(base, FLOOR())) { 0u64 } else { raw_cell(top) }
+}
+
+@export("__machine_raw_branch_stop")
+priv fn raw_branch_stop(pc: u64) -> u64 {
+    let offset = wrap_sub(pc, raw_cell(TEXT()))
+    let word = offset / 4u64
+    let kind = raw_byte(LOOKUP() * 8u64 + (word & 65535u64))
+    if (kind & (RETURN_KEY() | DIRECT_KEY())) == 0u64 || (offset & 3u64) != 0u64 { 0u64 } else {
+        let call = if (kind & RETURN_KEY()) == 0u64 { 0u64 }
+            else { raw_exact(TABLE(), raw_cell(SPLITS()), word) }
+        let back = if (call & BACK()) == 0u64 { 0u64 } else { raw_address_of(call) }
+        if back != 0u64 && raw_return_stop(raw_frame()) != back {
+            let top = raw_cell(TOP())
+            if top <= raw_table_end() { raw_save(EXHAUSTED(), 2u64) } else {
+                let next = sat_sub(top, 1u64)
+                raw_save(next, back)
+                raw_save(TOP(), next)
+            }
+        }
+        let direct = if (kind & DIRECT_KEY()) == 0u64 { 0u64 } else {
+            raw_address_of(raw_exact(sat_add(TABLE(), raw_cell(SPLITS())), raw_cell(BRANCHES()), word))
+        }
+        if direct != 0u64 { direct } else { back }
+    }
 }
 
 @export("arm64_block")
-pub fn export_arm64_block(handle:u32, address:u64, size:u32, userdata:u32) {
-    provide { std.Unsafe } {
-        provide { Host } {
-            arm64_block(handle, address, size, userdata)
+priv fn export_arm64_block(handle:u32, address:u64, size:u32, userdata:u32) {
+    provide { Host } {
+        let next = if raw_cell(SPLITS()) == 0u64 { 0u64 }
+            else { raw_branch_stop(wrap_add(address, size.to_u64())) }
+        let base = raw_frame()
+        if next != 0u64 && next != raw_cell(base + STOP()) {
+            raw_save(base + PENDING(), next)
+            stop_cpu()
+        } else {
+            let words = sat_add(raw_cell(INSTRUCTIONS()), size.to_u64() / 4u64)
+            let count = sat_add(raw_cell(BLOCKS()), 1u64)
+            raw_save(INSTRUCTIONS(), words)
+            raw_save(BLOCKS(), count)
+            if words > raw_cell(LIMIT()) ||
+               ((count & 2047u64) == 0u64 && clock_us() > raw_cell(DEADLINE())) {
+                raw_save(EXHAUSTED(), 1u64)
+            }
+            if raw_cell(EXHAUSTED()) != 0u64 { stop_cpu() }
+            if raw_cell(TRACE_BLOCKS()) != 0u64 { trace_block(address, size.to_u64()) }
         }
     }
 }
@@ -42,130 +93,119 @@ pub fn export_arm64_block(handle:u32, address:u64, size:u32, userdata:u32) {
 // Targeted HOOK_CODE callback used when global block tracing/counting is off.
 // Runs only at exact branch/call instructions that enter or return into a split.
 
-priv fn arm64_branch_hook(handle:u32, address:u64, size:u32, userdata:u32) needs { std.Unsafe, Host } {
-        let next = branch_stop(wrap_add(address,4))
-
-        let base = frame()
-
-        if next != 0 && next != cell(base+STOP) {
-            save(base+PENDING,next)
-
-            stop_cpu()
-        }
-}
-
 @export("arm64_branch_hook")
-pub fn export_arm64_branch_hook(handle:u32, address:u64, size:u32, userdata:u32) {
-    provide { std.Unsafe } {
-        provide { Host } {
-            arm64_branch_hook(handle, address, size, userdata)
+priv fn export_arm64_branch_hook(handle:u32, address:u64, size:u32, userdata:u32) {
+    provide { Host } {
+        let next = raw_branch_stop(wrap_add(address, 4u64))
+        let base = raw_frame()
+        if next != 0u64 && next != raw_cell(base + STOP()) {
+            raw_save(base + PENDING(), next)
+            stop_cpu()
         }
     }
 }
 
-priv fn next_stop(base:u64, pc:u64) -> u64 needs { std.Unsafe, Host } {
-        let pending = cell(sat_add(base,PENDING))
+@inline(always)
+priv fn next_stop(mut ws: [u64], base:u64, pc:u64) -> u64 needs { Host } {
+        let pending = cell(mut ws, sat_add(base,PENDING()))
 
         if pending != 0 { pending } else {
-            let split = if cell(SPLITS) == 0 { 0 } else { split_stop(pc) }
+            let split = if cell(mut ws, SPLITS()) == 0 { 0 } else { split_stop(mut ws, pc) }
 
             if split != 0 { split } else {
-                let back = return_stop(base)
+                let back = return_stop(mut ws, base)
 
-                if back != 0 { back } else { cell(RETURN_PC) }
+                if back != 0 { back } else { cell(mut ws, RETURN_PC()) }
             }
         }
 }
 
-priv fn dispatch(base:u64, pc:u64, source:u64, direct:bool) needs { std.Unsafe, Host } {
-        record_call(pc,source)
+@inline(always)
+priv fn dispatch(mut ws: [u64], base:u64, pc:u64, source:u64, direct:bool) needs { Host } {
+        record_call(mut ws, pc,source)
 
-        if direct { dispatch_stub(pc) } else { framework(pc,true) }
+        if direct { dispatch_stub(mut ws, pc) } else { framework(pc,true) }
 
-        if cell(sat_add(base,HAS_RESUME)) != 0 {
-            save(base,cell(sat_add(base,RESUME)))
+        if cell(mut ws, sat_add(base,HAS_RESUME())) != 0 {
+            save(mut ws, base,cell(mut ws, sat_add(base,RESUME())))
 
-            save(sat_add(base,HAS_RESUME),0)
-        } else { save(base,source) }
+            save(mut ws, sat_add(base,HAS_RESUME()),0)
+        } else { save(mut ws, base,source) }
 }
 
 // Status 0 is success, 1 instruction/time budget, 2 return stack full,
 // 3 framework budget. Other results are 4 + the raw Unicorn status, with
 // 4 itself denoting an unexpected clean halt. Format errors only in JS.
 
-priv fn execute(address:u64, trace:bool, direct:bool) -> u64 needs { std.Unsafe, Host } {
-        save(TRACE_BLOCKS,if trace { 1 } else { 0 })
+@inline(always)
+priv fn execute(mut ws: [u64], address:u64, trace:bool, direct:bool) -> u64 needs { Host } requires ws.len() >= 4194304u64 {
+        save(mut ws, TRACE_BLOCKS(),if trace { 1 } else { 0 })
 
-        let base = frame()
+        let base = frame(mut ws)
 
-        save(base,address)
+        save(mut ws, base,address)
 
-        save(base+PENDING,0)
+        save(mut ws, base+PENDING(),0)
 
-        let result = base+RESULT
+        let result = base+RESULT()
 
-        save(result,0)
+        save(mut ws, result,0)
 
-        while cell(base) != cell(RETURN_PC) {
-            let pc = cell(base)
+        while cell(mut ws, base) != cell(mut ws, RETURN_PC()) {
+            let pc = cell(mut ws, base)
 
-            let ran = !is_symbol(pc)
+            let ran = !is_symbol(mut ws, pc)
 
             if ran {
-                let stop = next_stop(base,pc)
+                let stop = next_stop(mut ws, base,pc)
 
-                save(base+STOP,stop)
+                save(mut ws, base+STOP(),stop)
 
-                save(base+PENDING,0)
+                save(mut ws, base+PENDING(),0)
 
-                let next = emulate(base,base+STOP)
+                let next = emulate(base,base+STOP())
 
-                let status = cell(UC_STATUS)
+                let status = cell(mut ws, UC_STATUS())
 
-                save(base,next)
+                save(mut ws, base,next)
 
-                if cell(TOP) < cell(base+FLOOR) && cell(cell(TOP)) == next {
-                    save(TOP,sat_add(cell(TOP),1))
+                if cell(mut ws, TOP()) < cell(mut ws, base+FLOOR()) && cell(mut ws, cell(mut ws, TOP())) == next {
+                    save(mut ws, TOP(),sat_add(cell(mut ws, TOP()),1))
                 }
 
-                if exhausted() { save(result,cell(EXHAUSTED))
+                if exhausted(mut ws) { save(mut ws, result,cell(mut ws, EXHAUSTED()))
      break }
 
-                if next == cell(RETURN_PC) { break }
+                if next == cell(mut ws, RETURN_PC()) { break }
 
-                if status == 0 && (next == stop || cell(base+PENDING) != 0) { continue }
+                if status == 0 && (next == stop || cell(mut ws, base+PENDING()) != 0) { continue }
 
-                if !is_symbol(next) || (status != 0 && status != cell(FETCH_PROT)) {
-                    save(result,sat_add(status,4))
+                if !is_symbol(mut ws, next) || (status != 0 && status != cell(mut ws, FETCH_PROT())) {
+                    save(mut ws, result,sat_add(status,4))
 
                     break
                 }
             }
 
-            let n = sat_add(cell(CALLS),1)
+            let n = sat_add(cell(mut ws, CALLS()),1)
 
-            save(CALLS,n)
+            save(mut ws, CALLS(),n)
 
-            if n > cell(MAX_CALLS) { save(result,3)
+            if n > cell(mut ws, MAX_CALLS()) { save(mut ws, result,3)
      break }
 
             let source = call_site(!ran)
 
-            if cell(CALL_TIME) > cell(DEADLINE) { save(result,3)
+            if cell(mut ws, CALL_TIME()) > cell(mut ws, DEADLINE()) { save(mut ws, result,3)
      break }
 
-            dispatch(base,cell(base),source,direct)
+            dispatch(mut ws, base,cell(mut ws, base),source,direct)
         }
 
-        cell(result)
+        cell(mut ws, result)
 }
 
 @export("execute")
-pub fn export_execute(ws_ptr: u32, ws_len: u32, address:u64, trace:bool, direct:bool) -> u64 {
-    provide { std.Unsafe } {
-        provide { Host } {
-            pin(ws_ptr)
-            execute(address, trace, direct)
-        }
-    }
+priv fn export_execute(mut ws: [u64], address:u64, trace:bool, direct:bool) -> u64 needs { Host } requires ws.len() >= 4194304u64 {
+    execute(mut ws, address, trace, direct)
 }

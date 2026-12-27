@@ -1,0 +1,1182 @@
+// Pure zero-unsafe, zero-import Blood port of the PHPicker, document, photo
+// and UIKit picker policy logic: filter graphs, selection limits, file-name
+// and type inference, UTType/MIME/extension matching and representation plans.
+
+@inline(never)
+priv fn tpush_cp(mut s: str, cp: u64) {
+    std.text.push_char(mut s, std.text.Char(cp.to_u32()));
+}
+
+@inline(never)
+priv fn tstrict(data: [u8]) -> str {
+    let out = "";
+    let i = 0u64;
+    let n = data.len();
+    while i < n {
+        let b0 = data[i];
+        if b0 < 128u8 { tpush_cp(mut out, b0.to_u64()); i = i + 1u64 }
+        else if b0 >= 194u8 && b0 <= 223u8 && i + 1u64 < n && (data[i + 1u64] & 192u8) == 128u8 {
+            let b1 = data[i + 1u64];
+            tpush_cp(mut out, ((b0 & 31u8).to_u64() << 6u64) | (b1 & 63u8).to_u64()); i = i + 2u64
+        }
+        else if b0 >= 224u8 && b0 <= 239u8 && i + 2u64 < n &&
+            (data[i + 1u64] & 192u8) == 128u8 && (data[i + 2u64] & 192u8) == 128u8 {
+            let b1 = data[i + 1u64]; let b2 = data[i + 2u64];
+            let cp = ((b0 & 15u8).to_u64() << 12u64) | ((b1 & 63u8).to_u64() << 6u64) | (b2 & 63u8).to_u64();
+            if !(cp >= 2048u64 && !(cp >= 55296u64 && cp <= 57343u64)) { return "" };
+            tpush_cp(mut out, cp); i = i + 3u64
+        }
+        else if b0 >= 240u8 && b0 <= 244u8 && i + 3u64 < n &&
+            (data[i + 1u64] & 192u8) == 128u8 && (data[i + 2u64] & 192u8) == 128u8 && (data[i + 3u64] & 192u8) == 128u8 {
+            let b1 = data[i + 1u64]; let b2 = data[i + 2u64]; let b3 = data[i + 3u64];
+            let cp = ((b0 & 7u8).to_u64() << 18u64) | ((b1 & 63u8).to_u64() << 12u64) | ((b2 & 63u8).to_u64() << 6u64) | (b3 & 63u8).to_u64();
+            if !(cp >= 65536u64 && cp <= 1114111u64) { return "" };
+            tpush_cp(mut out, cp); i = i + 4u64
+        }
+        else { return "" };
+    };
+    out
+}
+
+const PICKER_ITEMS_MAX: u64 = 32u64
+const PICKER_BYTES_MAX: u64 = 8388608u64
+const U64_MAX: u64 = 18446744073709551615u64
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn write_vec(data: Vec<u8>, mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+fn write_str(data: str, mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data.byte(i) };
+    count.to_u32()
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn trim_range(data: [u8]) -> (u64, u64) {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && (data[start] == 32u8 || data[start] == 9u8 ||
+        data[start] == 10u8 || data[start] == 13u8) { start = start + 1u64 };
+    while end > start && (data[end - 1u64] == 32u8 || data[end - 1u64] == 9u8 ||
+        data[end - 1u64] == 10u8 || data[end - 1u64] == 13u8) { end = end - 1u64 };
+    (start, end)
+}
+
+fn trim_lower_vec(raw: [u8]) -> Vec<u8> {
+    let (start, end) = trim_range(raw);
+    let out = Vec.new<u8>();
+    for i in start..end { out.push(lower_byte(raw[i])) };
+    out
+}
+
+fn normalize_uti_vec(raw: [u8]) -> Vec<u8> {
+    trim_lower_vec(raw)
+}
+
+fn normalize_mime_vec(raw: [u8]) -> Vec<u8> {
+    let (start, end) = trim_range(raw);
+    let stop = end;
+    let i = start;
+    while i < end {
+        if raw[i] == 59u8 { end = i; break; };
+        i = i + 1u64;
+    };
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 ||
+        raw[end - 1u64] == 10u8 || raw[end - 1u64] == 13u8) { end = end - 1u64 };
+    let _ = stop;
+    let out = Vec.new<u8>();
+    for j in start..end { out.push(lower_byte(raw[j])) };
+    out
+}
+
+fn normalize_extension_vec(raw: [u8]) -> Vec<u8> {
+    let (start, end) = trim_range(raw);
+    let mut_start = start;
+    let moved = true;
+    while moved && mut_start < end {
+        moved = false;
+        let b = raw[mut_start];
+        if b == 46u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            mut_start = mut_start + 1u64;
+            moved = true;
+        };
+    };
+    let mut_end = end;
+    while mut_end > mut_start && (raw[mut_end - 1u64] == 32u8 ||
+        raw[mut_end - 1u64] == 9u8 || raw[mut_end - 1u64] == 10u8 ||
+        raw[mut_end - 1u64] == 13u8 || raw[mut_end - 1u64] == 46u8) {
+        mut_end = mut_end - 1u64;
+    };
+    let out = Vec.new<u8>();
+    for i in mut_start..mut_end { out.push(lower_byte(raw[i])) };
+    out
+}
+
+fn str_vec(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>();
+    for i in 0..s.len() { out.push(s.byte(i)) };
+    out
+}
+
+fn bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false; };
+    for i in 0..a.len() {
+        if lower_byte(a[i]) != lower_byte(b[i]) { return false; };
+    };
+    true
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false; };
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false; };
+    };
+    true
+}
+
+fn contains_bytes(data: [u8], needle: str) -> bool {
+    if needle.len() == 0u64 { return true; };
+    if data.len() < needle.len() { return false; };
+    let last = data.len() - needle.len();
+    for at in 0..last + 1u64 {
+        let ok = true;
+        for j in 0..needle.len() {
+            if data[at + j] != needle.byte(j) { ok = false; };
+        };
+        if ok { return true; };
+    };
+    false
+}
+
+fn starts_with_str(data: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > data.len() { return false; };
+    for i in 0..needle.len() {
+        if data[at + i] != needle.byte(i) { return false; };
+    };
+    true
+}
+
+fn read_u32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+// ---------------------------------------------------------------------------
+// Filter graph resolution
+
+fn intern_token(mut tokens: Vec<str>, raw: [u8]) -> u64 {
+    let text = tstrict(raw);
+    for i in 0..tokens.len() {
+        if tokens[i] == text { return i; };
+    };
+    let id = tokens.len();
+    tokens.push(text);
+    id
+}
+
+fn base_token(mut tokens: Vec<str>, text: str) -> u64 {
+    let raw = str_vec(text);
+    intern_token(mut tokens, raw[0..raw.len()])
+}
+
+fn token_kind_positive(kind: str) -> str {
+    if kind == "images" || kind == "livePhotos" || kind == "screenshots" ||
+        kind == "bursts" || kind == "panoramas" { "image/*" }
+    else if kind == "videos" || kind == "cinematicVideos" ||
+        kind == "slomoVideos" || kind == "timelapseVideos" { "video/*" }
+    else { "" }
+}
+
+fn token_kind_negative(kind: str) -> str {
+    if kind == "images" { "video/*" }
+    else if kind == "videos" || kind == "cinematicVideos" ||
+        kind == "slomoVideos" || kind == "timelapseVideos" { "image/*" }
+    else if kind == "livePhotos" || kind == "screenshots" ||
+        kind == "bursts" || kind == "panoramas" { "both" }
+    else { "" }
+}
+
+fn filter_error(mut out: [u8]) -> u32 {
+    write_str("\x01error", mut out)
+}
+
+// The input is a compact node table:
+//   u32 count, then each node is:
+//     1 token leaf  (u32 len, bytes)
+//     2 kind leaf   (u32 len, bytes)
+//     3 any group   (u32 count, u32 children...)
+//     4 all group   (u32 count, u32 children...)
+//     5 not         (u32 child)
+//     6 default     (no payload, resolves to image/* + video/*)
+// Results are NUL-separated accept tokens. Cycles and malformed input return
+// a single leading 0x01 byte so the adapter can raise a RangeError.
+@export("filter_resolve")
+pub fn filter_resolve(spec: [u8], mut out: [u8]) -> u32 {
+    if spec.len() < 4u64 { return filter_error(mut out); };
+    let n = read_u32(spec, 0u64);
+    if n == 0u64 || n > 16384u64 { return filter_error(mut out); };
+    let ops = Vec.new<u8>();
+    let a1 = Vec.new<u64>();
+    let a2 = Vec.new<u64>();
+    let children = Vec.new<u64>();
+    let tokens = Vec.new<str>();
+    let pos = 4u64;
+    for id in 0..n {
+        let _ = id;
+        if pos >= spec.len() { return filter_error(mut out); };
+        let op = spec[pos];
+        pos = pos + 1u64;
+        if op == 1u8 || op == 2u8 {
+            if pos + 4u64 > spec.len() { return filter_error(mut out); };
+            let len = read_u32(spec, pos);
+            pos = pos + 4u64;
+            if pos + len > spec.len() { return filter_error(mut out); };
+            let tid = intern_token(mut tokens, spec[pos..pos + len]);
+            pos = pos + len;
+            ops.push(op);
+            a1.push(tid);
+            a2.push(0u64);
+        } else if op == 3u8 || op == 4u8 {
+            if pos + 4u64 > spec.len() { return filter_error(mut out); };
+            let count = read_u32(spec, pos);
+            pos = pos + 4u64;
+            if count > 16384u64 || pos + count * 4u64 > spec.len() {
+                return filter_error(mut out);
+            };
+            let start = children.len();
+            for _j in 0..count {
+                children.push(read_u32(spec, pos));
+                pos = pos + 4u64;
+            };
+            ops.push(op);
+            a1.push(start);
+            a2.push(count);
+        } else if op == 5u8 {
+            if pos + 4u64 > spec.len() { return filter_error(mut out); };
+            ops.push(op);
+            a1.push(read_u32(spec, pos));
+            a2.push(0u64);
+            pos = pos + 4u64;
+        } else if op == 6u8 {
+            ops.push(op);
+            a1.push(0u64);
+            a2.push(0u64);
+        } else {
+            return filter_error(mut out);
+        };
+    };
+
+    let image = base_token(mut tokens, "image/*");
+    let video = base_token(mut tokens, "video/*");
+    let state = Vec.new<u8>();
+    let roff = Vec.new<u64>();
+    let rlen = Vec.new<u64>();
+    for _i in 0..n {
+        state.push(0u8);
+        roff.push(0u64);
+        rlen.push(0u64);
+    };
+    let results = Vec.new<u64>();
+    let stack = Vec.new<u64>();
+    stack.push(0u64);
+
+    while stack.len() > 0u64 {
+        let code = stack.pop() ?? 0u64;
+        let id = code >> 1u64;
+        let finish = (code & 1u64) != 0u64;
+        if id >= n { return filter_error(mut out); };
+        if !finish {
+            if state[id] == 2u8 { continue; };
+            if state[id] == 1u8 { return write_str("\x01cycle", mut out); };
+            let op = ops[id];
+            if op == 1u8 {
+                let start = results.len();
+                results.push(a1[id]);
+                roff[id] = start;
+                rlen[id] = 1u64;
+                state[id] = 2u8;
+            } else if op == 2u8 {
+                let tid = a1[id];
+                let token_text = tokens[tid];
+                let positive = token_kind_positive(token_text);
+                let start = results.len();
+                if positive.len() > 0u64 {
+                    let pid = base_token(mut tokens, positive);
+                    results.push(pid);
+                    rlen[id] = 1u64;
+                } else {
+                    results.push(image);
+                    results.push(video);
+                    rlen[id] = 2u64;
+                };
+                roff[id] = start;
+                state[id] = 2u8;
+            } else if op == 6u8 {
+                let start = results.len();
+                results.push(image);
+                results.push(video);
+                roff[id] = start;
+                rlen[id] = 2u64;
+                state[id] = 2u8;
+            } else if op == 5u8 {
+                let cid = a1[id];
+                if cid >= n { return filter_error(mut out); };
+                let cop = ops[cid];
+                if cop == 2u8 {
+                    let token_text = tokens[a1[cid]];
+                    let negative = token_kind_negative(token_text);
+                    let start = results.len();
+                    if negative == "both" {
+                        results.push(image);
+                        results.push(video);
+                        rlen[id] = 2u64;
+                    } else if negative.len() > 0u64 {
+                        let nid = base_token(mut tokens, negative);
+                        results.push(nid);
+                        rlen[id] = 1u64;
+                    } else {
+                        results.push(image);
+                        results.push(video);
+                        rlen[id] = 2u64;
+                    };
+                    roff[id] = start;
+                    state[id] = 2u8;
+                } else {
+                    state[id] = 1u8;
+                    stack.push((id << 1u64) | 1u64);
+                    if cop == 5u8 {
+                        let gid = a1[cid];
+                        if gid >= n { return filter_error(mut out); };
+                        stack.push(gid << 1u64);
+                    } else {
+                        stack.push(cid << 1u64);
+                    };
+                };
+            } else if op == 3u8 || op == 4u8 {
+                let count = a2[id];
+                let start = a1[id];
+                if start + count > children.len() { return filter_error(mut out); };
+                if count == 0u64 {
+                    let rstart = results.len();
+                    results.push(image);
+                    results.push(video);
+                    roff[id] = rstart;
+                    rlen[id] = 2u64;
+                    state[id] = 2u8;
+                } else {
+                    state[id] = 1u8;
+                    stack.push((id << 1u64) | 1u64);
+                    let j = count;
+                    while j > 0u64 {
+                        j = j - 1u64;
+                        let cid = children[start + j];
+                        if cid >= n { return filter_error(mut out); };
+                        stack.push(cid << 1u64);
+                    };
+                };
+            } else {
+                return filter_error(mut out);
+            };
+        } else {
+            let op = ops[id];
+            let out_start = results.len();
+            if op == 5u8 {
+                let cid = a1[id];
+                let dep = if ops[cid] == 5u8 { a1[cid] } else { cid };
+                if dep >= n || state[dep] != 2u8 { return filter_error(mut out); };
+                let dstart = roff[dep];
+                let dcount = rlen[dep];
+                if ops[cid] == 5u8 {
+                    for k in 0..dcount { results.push(results[dstart + k]); };
+                } else {
+                    let has_image = false;
+                    let has_video = false;
+                    for k in 0..dcount {
+                        let tok = results[dstart + k];
+                        if tok == image { has_image = true; };
+                        if tok == video { has_video = true; };
+                    };
+                    if has_image && !has_video {
+                        results.push(video);
+                    } else if has_video && !has_image {
+                        results.push(image);
+                    } else {
+                        results.push(image);
+                        results.push(video);
+                    };
+                };
+                roff[id] = out_start;
+                rlen[id] = results.len() - out_start;
+                state[id] = 2u8;
+            } else if op == 3u8 {
+                let count = a2[id];
+                let start = a1[id];
+                for j in 0..count {
+                    let cid = children[start + j];
+                    if cid >= n || state[cid] != 2u8 { return filter_error(mut out); };
+                    let cstart = roff[cid];
+                    let ccount = rlen[cid];
+                    for k in 0..ccount {
+                        let tok = results[cstart + k];
+                        let dup = false;
+                        for q in out_start..results.len() {
+                            if results[q] == tok { dup = true; };
+                        };
+                        if !dup { results.push(tok); };
+                    };
+                };
+                roff[id] = out_start;
+                rlen[id] = results.len() - out_start;
+                state[id] = 2u8;
+            } else if op == 4u8 {
+                let count = a2[id];
+                let start = a1[id];
+                let first = children[start];
+                if first >= n || state[first] != 2u8 { return filter_error(mut out); };
+                let fstart = roff[first];
+                let fcount = rlen[first];
+                for k in 0..fcount {
+                    let tok = results[fstart + k];
+                    let present = true;
+                    let dup = false;
+                    for q in out_start..results.len() {
+                        if results[q] == tok { dup = true; };
+                    };
+                    for j in 1..count {
+                        let cid = children[start + j];
+                        if cid >= n || state[cid] != 2u8 { return filter_error(mut out); };
+                        let cstart = roff[cid];
+                        let ccount = rlen[cid];
+                        let found = false;
+                        for m in 0..ccount {
+                            if results[cstart + m] == tok { found = true; };
+                        };
+                        if !found { present = false; };
+                    };
+                    if present && !dup { results.push(tok); };
+                };
+                if results.len() == out_start {
+                    results.push(image);
+                };
+                roff[id] = out_start;
+                rlen[id] = results.len() - out_start;
+                state[id] = 2u8;
+            } else {
+                return filter_error(mut out);
+            };
+        };
+    };
+
+    if state[0] != 2u8 { return filter_error(mut out); };
+    let out_vec = Vec.new<u8>();
+    let root_start = roff[0];
+    let root_count = rlen[0];
+    for i in 0..root_count {
+        if i > 0u64 { out_vec.push(0u8); };
+        let tok = tokens[results[root_start + i]];
+        for j in 0..tok.len() { out_vec.push(tok.byte(j)); };
+    };
+    write_vec(out_vec, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Picker limits, representation modes and thumbnails
+
+@export("selection_limit")
+pub fn selection_limit(value: i64) -> u64 {
+    if value < 0i64 { 0u64 } else { value.to_u64() }
+}
+
+@export("selection_multiple")
+pub fn selection_multiple(limit: u64) -> bool {
+    limit != 1u64
+}
+
+@export("selection_within_limit")
+pub fn selection_within_limit(count: u64, limit: u64) -> bool {
+    limit == 0u64 || count <= limit
+}
+
+@export("picker_count_ok")
+pub fn picker_count_ok(count: u64, limit: u64) -> bool {
+    count <= PICKER_ITEMS_MAX && (limit == 0u64 || count <= limit)
+}
+
+@export("selection_bytes_ok")
+pub fn selection_bytes_ok(total: u64, next: u64) -> bool {
+    sat_add(total, next) <= PICKER_BYTES_MAX
+}
+
+@export("selection_valid")
+pub fn selection_valid(count: u64, limit: u64, total: u64) -> bool {
+    picker_count_ok(count, limit) && total <= PICKER_BYTES_MAX
+}
+
+@export("picker_limit")
+pub fn picker_limit(multiple: bool, unbounded: u64, requested: u64) -> u64 {
+    if !multiple { return 1u64; };
+    if unbounded != 0u64 || requested == 0u64 { return PICKER_ITEMS_MAX; };
+    if requested < PICKER_ITEMS_MAX { requested } else { PICKER_ITEMS_MAX }
+}
+
+@export("representation_mode")
+pub fn representation_mode(value: i64) -> u64 {
+    if value < 0i64 { 0u64 }
+    else if value > 2i64 { 2u64 }
+    else { value.to_u64() }
+}
+
+@export("thumbnail_target")
+pub fn thumbnail_target(width: u64, height: u64, limit: u64) -> u64 {
+    if limit == 96u64 { return 96u64; };
+    if limit > 96u64 && width <= 96u64 && height <= 96u64 { return 96u64; };
+    limit
+}
+
+@export("picker_class_kind")
+pub fn picker_class_kind(raw: [u8]) -> u64 {
+    let (start, end) = trim_range(raw);
+    let name = raw[start..end];
+    if bytes_eq_str(name, "UIDocumentPickerViewController") ||
+       bytes_eq_str(name, "UIDocumentPicker") ||
+       bytes_eq_str(name, "UIDocumentBrowserViewController") ||
+       bytes_eq_str(name, "fileImporter") { return 1u64; };
+    if bytes_eq_str(name, "UIColorPickerViewController") ||
+       bytes_eq_str(name, "UIColorWell") ||
+       bytes_eq_str(name, "colorPicker") { return 2u64; };
+    if bytes_eq_str(name, "UIDatePicker") ||
+       bytes_eq_str(name, "DatePicker") ||
+       bytes_eq_str(name, "datePicker") { return 3u64; };
+    if bytes_eq_str(name, "PHPickerViewController") ||
+       bytes_eq_str(name, "PHPickerConfiguration") ||
+       bytes_eq_str(name, "PHPickerFilter") ||
+       bytes_eq_str(name, "PHPickerResult") ||
+       bytes_eq_str(name, "PhotosPicker") ||
+       bytes_eq_str(name, "PhotosPickerItem") ||
+       bytes_eq_str(name, "UIImagePickerController") { return 4u64; };
+    0u64
+}
+
+@export("default_accept")
+pub fn default_accept(kind: u64, mut out: [u8]) -> u32 {
+    if kind == 1u64 { return write_str("*/*", mut out); };
+    if kind == 4u64 { return write_str("image/*\x00video/*", mut out); };
+    write_str("", mut out)
+}
+
+// ---------------------------------------------------------------------------
+// File names and extension validation
+
+@export("file_extension")
+pub fn file_extension(raw: [u8]) -> bool {
+    let ext = normalize_extension_vec(raw);
+    if ext.len() == 0u64 || ext.len() > 32u64 { return false; };
+    for i in 0..ext.len() {
+        let b = ext[i];
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8);
+        if !ok { return false; };
+    };
+    true
+}
+
+@export("file_name")
+pub fn file_name(raw: [u8], units: u64) -> bool {
+    if units == 0u64 || units > 255u64 || raw.len() != units { return false; };
+    if bytes_eq_str(raw, ".") || bytes_eq_str(raw, "..") { return false; };
+    for i in 0..raw.len() {
+        let b = raw[i];
+        if b < 32u8 || b == 47u8 || b == 92u8 { return false; };
+    };
+    true
+}
+
+fn basename_vec(raw: [u8]) -> Vec<u8> {
+    if raw.len() == 0u64 { return Vec.new<u8>(); };
+    let start = 0u64;
+    let at = 0u64;
+    for i in 0..raw.len() {
+        let b = raw[i];
+        if b == 47u8 || b == 92u8 { at = i + 1u64; };
+    };
+    let _ = start;
+    if at >= raw.len() { return Vec.new<u8>(); };
+    let out = Vec.new<u8>();
+    for i in at..raw.len() { out.push(raw[i]); };
+    out
+}
+
+@export("basename")
+pub fn basename(raw: [u8], mut out: [u8]) -> u32 {
+    write_vec(basename_vec(raw), mut out)
+}
+
+@export("suggested_name")
+pub fn suggested_name(raw: [u8], mut out: [u8]) -> u32 {
+    let base = basename_vec(raw);
+    if base.len() == 0u64 { return write_vec(Vec.new<u8>(), mut out); };
+    let last_dot = 0u64;
+    for i in 0..base.len() {
+        if base[i] == 46u8 { last_dot = i + 1u64; };
+    };
+    let end = if last_dot > 1u64 { last_dot - 1u64 } else { base.len() };
+    let name = Vec.new<u8>();
+    for i in 0..end { name.push(base[i]); };
+    write_vec(name, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// UTType / MIME / extension tables and conformance
+
+
+fn table_has_alias(table: str, start: u64, end: u64, key: [u8]) -> bool {
+    let n = key.len();
+    if n == 0u64 { return false };
+    let i = start;
+    while i < end {
+        let e = i;
+        while e < end && table.byte(e) != 32u8 { e = e + 1u64 };
+        if e - i == n {
+            let same = true;
+            let j = 0u64;
+            while j < n {
+                if table.byte(i + j) != key[j] { same = false; break };
+                j = j + 1u64;
+            };
+            if same { return true };
+        };
+        i = if e < end { e + 1u64 } else { end };
+    };
+    false
+}
+
+fn table_lookup(table: str, key: [u8], col: u64) -> str {
+    let i = 0u64;
+    let n = table.len();
+    while i < n {
+        let rs = i;
+        while i < n && table.byte(i) != 124u8 && table.byte(i) != 59u8 { i = i + 1u64 };
+        if i < n && table.byte(i) == 124u8 && table_has_alias(table, rs, i, key) {
+            let c = 0u64;
+            while c <= col {
+                let vs = i + 1u64;
+                let ve = vs;
+                while ve < n && table.byte(ve) != 124u8 && table.byte(ve) != 59u8 { ve = ve + 1u64 };
+                if c == col { return table[vs..ve].clone() };
+                if ve >= n || table.byte(ve) == 59u8 { return "" };
+                i = ve;
+                c = c + 1u64;
+            };
+            return ""
+        };
+        while i < n && table.byte(i) != 59u8 { i = i + 1u64 };
+        i = i + 1u64;
+    };
+    ""
+}
+
+const EXT_FIELD_TABLE: str = r#"txt text|public.plain-text|text/plain|txt;md markdown|net.daringfireball.markdown|text/markdown|md;html htm|public.html|text/html|html;css|public.css|text/css|css;csv|public.comma-separated-values-text|text/csv|csv;tsv|public.tab-separated-values-text|text/tab-separated-values|tsv;json|public.json|application/json|json;xml|public.xml|application/xml|xml;yaml yml|public.yaml|application/x-yaml|yaml;pdf|com.adobe.pdf|application/pdf|pdf;zip|public.zip-archive|application/zip|zip;gz gzip|org.gnu.gnu-zip-archive|application/gzip|gz;tar|public.tar-archive|application/x-tar|tar;plist|com.apple.property-list|application/x-plist|plist;swift|public.swift-source|text/x-swift|swift;c|public.c-source|text/x-c|c;h|public.c-header|text/x-c-header|h;py|public.python-script|text/x-python|py;js mjs cjs|com.netscape.javascript-source|text/javascript|js;rtf|public.rtf|text/rtf|rtf;log|public.log|text/plain|log;png|public.png|image/png|png;jpg jpeg jpe|public.jpeg|image/jpeg|jpg;gif|com.compuserve.gif|image/gif|gif;heic|public.heic|image/heic|heic;heif|public.heif|image/heif|heif;webp|org.webmproject.webp|image/webp|webp;svg svgz|public.svg-image|image/svg+xml|svg;tiff tif|public.tiff|image/tiff|tiff;bmp|com.microsoft.bmp|image/bmp|bmp;ico|com.microsoft.ico|image/x-icon|ico;mp4 m4v|public.mpeg-4|video/mp4|mp4;mov qt|com.apple.quicktime-movie|video/quicktime|mov;avi|public.avi|video/x-msvideo|avi;m4a|public.mpeg-4-audio|audio/mp4|m4a;mp3|public.mp3|audio/mpeg|mp3;wav wave|com.microsoft.waveform-audio|audio/wav|wav;aiff aif aifc|public.aiff-audio|audio/aiff|aiff;flac|org.xiph.flac|audio/flac|flac;usdz|com.pixar.universal-scene-description-mobile|model/vnd.usdz+zip|usdz;usd usda usdc|com.pixar.universal-scene-description|model/vnd.usd|usd;ttf|public.truetype-font|font/ttf|ttf;otf|public.opentype-font|font/otf|otf;vcf vcard|public.vcard|text/vcard|vcf;ics|public.calendar-event|text/calendar|ics;db sqlite sqlite3|public.database|application/vnd.sqlite3|db;"#;
+const UTI_MIME_TABLE: str = r#"public.plain-text public.utf8-plain-text public.log|text/plain;public.utf8-external-plain-text public.utf16-plain-text public.utf16-external-plain-text|text/plain;public.html|text/html;public.css|text/css;public.rtf|text/rtf;public.json|application/json;public.xml|application/xml;public.yaml|application/x-yaml;public.comma-separated-values-text|text/csv;public.tab-separated-values-text|text/tab-separated-values;net.daringfireball.markdown|text/markdown;public.swift-source|text/x-swift;public.c-source|text/x-c;public.c-header|text/x-c-header;public.python-script|text/x-python;com.netscape.javascript-source|text/javascript;public.png|image/png;public.jpeg|image/jpeg;com.compuserve.gif public.gif|image/gif;org.webmproject.webp public.webp|image/webp;public.heic|image/heic;public.heif public.heif-standard|image/heif;public.svg-image|image/svg+xml;public.tiff|image/tiff;com.microsoft.bmp public.bmp|image/bmp;com.microsoft.ico|image/x-icon;com.adobe.pdf|application/pdf;public.mpeg-4|video/mp4;com.apple.quicktime-movie|video/quicktime;public.avi|video/x-msvideo;public.mp3|audio/mpeg;public.mpeg-4-audio|audio/mp4;com.microsoft.waveform-audio|audio/wav;public.aiff-audio|audio/aiff;org.xiph.flac|audio/flac;public.zip-archive|application/zip;org.gnu.gnu-zip-archive|application/gzip;public.tar-archive|application/x-tar;com.apple.property-list|application/x-plist;public.vcard|text/vcard;public.calendar-event|text/calendar;public.database|application/vnd.sqlite3;public.truetype-font|font/ttf;public.opentype-font|font/otf;com.pixar.universal-scene-description-mobile|model/vnd.usdz+zip;com.pixar.universal-scene-description|model/vnd.usd;"#;
+const UTI_EXT_TABLE: str = r#"public.plain-text public.utf8-plain-text public.utf8-external-plain-text public.utf16-plain-text public.utf16-external-plain-text|txt;public.html|html;public.css|css;public.rtf|rtf;public.json|json;public.xml|xml;public.yaml|yaml;public.comma-separated-values-text|csv;public.tab-separated-values-text|tsv;net.daringfireball.markdown|md;public.swift-source|swift;public.c-source|c;public.c-header|h;public.python-script|py;com.netscape.javascript-source|js;public.log|log;public.png|png;public.jpeg|jpg;com.compuserve.gif public.gif|gif;org.webmproject.webp public.webp|webp;public.heic|heic;public.heif public.heif-standard|heif;public.svg-image|svg;public.tiff|tiff;com.microsoft.bmp public.bmp|bmp;com.microsoft.ico|ico;com.adobe.pdf|pdf;public.mpeg-4|mp4;com.apple.quicktime-movie|mov;public.avi|avi;public.mp3|mp3;public.mpeg-4-audio|m4a;com.microsoft.waveform-audio|wav;public.aiff-audio|aiff;org.xiph.flac|flac;public.zip-archive|zip;org.gnu.gnu-zip-archive|gz;public.tar-archive|tar;com.apple.property-list com.apple.xml-property-list|plist;public.vcard|vcf;public.calendar-event|ics;public.database|db;public.truetype-font|ttf;public.opentype-font|otf;com.pixar.universal-scene-description-mobile|usdz;com.pixar.universal-scene-description|usd;"#;
+const MIME_UTI_TABLE: str = r#"text/plain|public.plain-text;text/html|public.html;text/css|public.css;text/rtf application/rtf|public.rtf;application/json|public.json;application/xml text/xml|public.xml;application/x-yaml text/yaml application/yaml|public.yaml;text/csv|public.comma-separated-values-text;text/tab-separated-values|public.tab-separated-values-text;text/markdown|net.daringfireball.markdown;text/x-swift|public.swift-source;text/x-c|public.c-source;text/x-python|public.python-script;text/javascript application/javascript|com.netscape.javascript-source;image/png|public.png;image/jpeg image/jpg|public.jpeg;image/gif|com.compuserve.gif;image/webp|org.webmproject.webp;image/heic|public.heic;image/heif|public.heif;image/svg+xml|public.svg-image;image/tiff|public.tiff;image/bmp|com.microsoft.bmp;image/x-icon image/vnd.microsoft.icon|com.microsoft.ico;application/pdf|com.adobe.pdf;video/mp4|public.mpeg-4;video/quicktime|com.apple.quicktime-movie;video/x-msvideo|public.avi;audio/mpeg audio/mp3|public.mp3;audio/mp4 audio/x-m4a audio/m4a|public.mpeg-4-audio;audio/wav audio/wave audio/x-wav|com.microsoft.waveform-audio;audio/aiff audio/x-aiff|public.aiff-audio;audio/flac|org.xiph.flac;application/zip|public.zip-archive;application/gzip application/x-gzip|org.gnu.gnu-zip-archive;application/x-tar|public.tar-archive;application/x-plist|com.apple.property-list;text/vcard text/x-vcard|public.vcard;text/calendar|public.calendar-event;application/vnd.sqlite3|public.database;font/ttf|public.truetype-font;font/otf|public.opentype-font;model/vnd.usdz+zip|com.pixar.universal-scene-description-mobile;model/vnd.usd|com.pixar.universal-scene-description;text/uri-list|public.url;application/octet-stream|public.data;"#;
+
+fn extension_field(ext: [u8], field: u64) -> str {
+    table_lookup(EXT_FIELD_TABLE, ext, field)
+}
+
+fn uti_mime_field(uti: [u8]) -> str {
+    table_lookup(UTI_MIME_TABLE, uti, 0u64)
+}
+
+fn uti_extension_field(uti: [u8]) -> str {
+    table_lookup(UTI_EXT_TABLE, uti, 0u64)
+}
+
+fn mime_uti_field(mime: [u8]) -> str {
+    table_lookup(MIME_UTI_TABLE, mime, 0u64)
+}
+
+fn known_uti(uti: [u8]) -> bool {
+    if uti_mime_field(uti).len() > 0u64 || uti_extension_field(uti).len() > 0u64 { return true; };
+    if bytes_eq_str(uti, "public.item") || bytes_eq_str(uti, "public.content") ||
+       bytes_eq_str(uti, "public.data") || bytes_eq_str(uti, "public.composite-content") ||
+       bytes_eq_str(uti, "public.text") || bytes_eq_str(uti, "public.delimited-values-text") ||
+       bytes_eq_str(uti, "public.source-code") || bytes_eq_str(uti, "public.image") ||
+       bytes_eq_str(uti, "public.heif-standard") || bytes_eq_str(uti, "public.audiovisual-content") ||
+       bytes_eq_str(uti, "public.audio") || bytes_eq_str(uti, "public.movie") ||
+       bytes_eq_str(uti, "public.video") || bytes_eq_str(uti, "public.archive") ||
+       bytes_eq_str(uti, "public.directory") || bytes_eq_str(uti, "public.folder") ||
+       bytes_eq_str(uti, "com.apple.package") || bytes_eq_str(uti, "public.url") ||
+       bytes_eq_str(uti, "public.file-url") || bytes_eq_str(uti, "public.spreadsheet") ||
+       bytes_eq_str(uti, "public.presentation") || bytes_eq_str(uti, "public.font") ||
+       bytes_eq_str(uti, "public.3d-content") ||
+       bytes_eq_str(uti, "com.apple.live-photo") ||
+       bytes_eq_str(uti, "com.apple.xml-property-list") { return true; };
+    false
+}
+
+fn conforms_named(child: str, parent: [u8], depth: u64) -> bool {
+    if bytes_eq_str(parent, child) { return true; };
+    if depth == 0u64 { return false; };
+    let next = depth - 1u64;
+    if child == "public.data" || child == "public.content" || child == "public.item" {
+        return false;
+    };
+    if child == "public.composite-content" {
+        return conforms_named("public.content", parent, next);
+    };
+    if child == "public.text" {
+        return conforms_named("public.data", parent, next) ||
+               conforms_named("public.content", parent, next);
+    };
+    if child == "public.plain-text" {
+        return conforms_named("public.text", parent, next);
+    };
+    if child == "public.utf8-plain-text" || child == "public.utf16-plain-text" ||
+       child == "public.utf16-external-plain-text" || child == "public.utf8-external-plain-text" {
+        return conforms_named("public.plain-text", parent, next);
+    };
+    if child == "public.rtf" || child == "public.html" || child == "public.xml" ||
+       child == "public.json" || child == "public.yaml" || child == "public.vcard" ||
+       child == "public.calendar-event" || child == "public.log" ||
+       child == "public.delimited-values-text" {
+        return conforms_named("public.text", parent, next);
+    };
+    if child == "public.comma-separated-values-text" || child == "public.tab-separated-values-text" {
+        return conforms_named("public.delimited-values-text", parent, next) ||
+               conforms_named("public.plain-text", parent, next);
+    };
+    if child == "net.daringfireball.markdown" || child == "public.source-code" {
+        return conforms_named("public.plain-text", parent, next);
+    };
+    if child == "public.swift-source" || child == "public.c-source" ||
+       child == "public.c-header" || child == "public.objective-c-source" ||
+       child == "public.python-script" || child == "com.netscape.javascript-source" {
+        return conforms_named("public.source-code", parent, next);
+    };
+    if child == "public.image" || child == "public.audiovisual-content" {
+        return conforms_named("public.data", parent, next) ||
+               conforms_named("public.content", parent, next);
+    };
+    if child == "public.png" || child == "public.jpeg" || child == "com.compuserve.gif" ||
+       child == "org.webmproject.webp" || child == "public.tiff" ||
+       child == "com.microsoft.bmp" || child == "com.microsoft.ico" ||
+       child == "public.heif-standard" {
+        return conforms_named("public.image", parent, next);
+    };
+    if child == "public.heic" || child == "public.heif" {
+        return conforms_named("public.heif-standard", parent, next);
+    };
+    if child == "public.svg-image" {
+        return conforms_named("public.image", parent, next) ||
+               conforms_named("public.xml", parent, next);
+    };
+    if child == "com.apple.live-photo" {
+        return conforms_named("public.content", parent, next) ||
+               conforms_named("public.item", parent, next);
+    };
+    if child == "public.audio" {
+        return conforms_named("public.audiovisual-content", parent, next);
+    };
+    if child == "public.mp3" || child == "public.mpeg-4-audio" ||
+       child == "com.microsoft.waveform-audio" || child == "public.aiff-audio" ||
+       child == "org.xiph.flac" {
+        return conforms_named("public.audio", parent, next);
+    };
+    if child == "public.movie" {
+        return conforms_named("public.audiovisual-content", parent, next);
+    };
+    if child == "public.video" {
+        return conforms_named("public.movie", parent, next);
+    };
+    if child == "public.mpeg-4" || child == "com.apple.quicktime-movie" || child == "public.avi" {
+        return conforms_named("public.movie", parent, next);
+    };
+    if child == "public.archive" {
+        return conforms_named("public.data", parent, next);
+    };
+    if child == "public.zip-archive" || child == "public.tar-archive" {
+        return conforms_named("public.archive", parent, next);
+    };
+    if child == "org.gnu.gnu-zip-archive" {
+        return conforms_named("public.data", parent, next) ||
+               conforms_named("public.archive", parent, next);
+    };
+    if child == "public.directory" {
+        return conforms_named("public.item", parent, next);
+    };
+    if child == "public.folder" || child == "com.apple.package" {
+        return conforms_named("public.directory", parent, next);
+    };
+    if child == "public.3d-content" {
+        return conforms_named("public.content", parent, next) ||
+               conforms_named("public.data", parent, next);
+    };
+    if child == "com.pixar.universal-scene-description" {
+        return conforms_named("public.3d-content", parent, next);
+    };
+    if child == "com.pixar.universal-scene-description-mobile" {
+        return conforms_named("public.3d-content", parent, next) ||
+               conforms_named("public.archive", parent, next);
+    };
+    if child == "com.adobe.pdf" {
+        return conforms_named("public.data", parent, next) ||
+               conforms_named("public.composite-content", parent, next);
+    };
+    if child == "public.spreadsheet" {
+        return conforms_named("public.content", parent, next) ||
+               conforms_named("public.data", parent, next);
+    };
+    if child == "public.presentation" {
+        return conforms_named("public.composite-content", parent, next) ||
+               conforms_named("public.data", parent, next);
+    };
+    if child == "public.database" || child == "public.font" || child == "public.c-url" {
+        return conforms_named("public.data", parent, next);
+    };
+    if child == "public.truetype-font" || child == "public.opentype-font" {
+        return conforms_named("public.font", parent, next);
+    };
+    if child == "public.url" {
+        return conforms_named("public.data", parent, next);
+    };
+    if child == "public.file-url" {
+        return conforms_named("public.url", parent, next);
+    };
+    if child == "com.apple.property-list" {
+        return conforms_named("public.data", parent, next);
+    };
+    if child == "com.apple.xml-property-list" {
+        return conforms_named("public.xml", parent, next) ||
+               conforms_named("com.apple.property-list", parent, next);
+    };
+    false
+}
+
+fn conforms_uti(child: [u8], parent: [u8]) -> bool {
+    if child.len() == 0u64 || parent.len() == 0u64 { return false; };
+    if bytes_eq_ci(child, parent) { return true; };
+    if bytes_eq_str(parent, "public.item") {
+        return known_uti(child);
+    };
+    let name = tstrict(child);
+    conforms_named(name, parent, 16u64)
+}
+
+@export("normalize_uti")
+pub fn normalize_uti(raw: [u8], mut out: [u8]) -> u32 {
+    write_vec(normalize_uti_vec(raw), mut out)
+}
+
+@export("normalize_extension")
+pub fn normalize_extension(raw: [u8], mut out: [u8]) -> u32 {
+    write_vec(normalize_extension_vec(raw), mut out)
+}
+
+@export("normalize_mime")
+pub fn normalize_mime(raw: [u8], mut out: [u8]) -> u32 {
+    write_vec(normalize_mime_vec(raw), mut out)
+}
+
+@export("extension_uti")
+pub fn extension_uti(raw: [u8], mut out: [u8]) -> u32 {
+    let ext = normalize_extension_vec(raw);
+    write_str(extension_field(ext[0..ext.len()], 0u64), mut out)
+}
+
+@export("extension_mime")
+pub fn extension_mime(raw: [u8], mut out: [u8]) -> u32 {
+    let ext = normalize_extension_vec(raw);
+    write_str(extension_field(ext[0..ext.len()], 1u64), mut out)
+}
+
+@export("extension_preferred")
+pub fn extension_preferred(raw: [u8], mut out: [u8]) -> u32 {
+    let ext = normalize_extension_vec(raw);
+    write_str(extension_field(ext[0..ext.len()], 2u64), mut out)
+}
+
+@export("uti_mime")
+pub fn uti_mime(raw: [u8], mut out: [u8]) -> u32 {
+    let uti = normalize_uti_vec(raw);
+    write_str(uti_mime_field(uti[0..uti.len()]), mut out)
+}
+
+@export("uti_extension")
+pub fn uti_extension(raw: [u8], mut out: [u8]) -> u32 {
+    let uti = normalize_uti_vec(raw);
+    write_str(uti_extension_field(uti[0..uti.len()]), mut out)
+}
+
+@export("mime_uti")
+pub fn mime_uti(raw: [u8], mut out: [u8]) -> u32 {
+    let mime = normalize_mime_vec(raw);
+    write_str(mime_uti_field(mime[0..mime.len()]), mut out)
+}
+
+@export("uti_conforms")
+pub fn uti_conforms(child_raw: [u8], parent_raw: [u8]) -> bool {
+    let child = normalize_uti_vec(child_raw);
+    let parent = normalize_uti_vec(parent_raw);
+    conforms_uti(child[0..child.len()], parent[0..parent.len()])
+}
+
+fn mime_matches_norm(mime: [u8], filter: [u8]) -> bool {
+    if filter.len() == 0u64 { return false; };
+    if bytes_eq_str(filter, "*/*") { return mime.len() > 0u64; };
+    if filter.len() >= 2u64 && filter[filter.len() - 2u64] == 47u8 &&
+       filter[filter.len() - 1u64] == 42u8 {
+        let prefix = filter.len() - 1u64;
+        if mime.len() < prefix { return false; };
+        for i in 0..prefix {
+            if lower_byte(mime[i]) != lower_byte(filter[i]) { return false; };
+        };
+        return true;
+    };
+    bytes_eq_ci(mime, filter)
+}
+
+@export("mime_filter_match")
+pub fn mime_filter_match(mime_raw: [u8], filter_raw: [u8]) -> bool {
+    let mime = normalize_mime_vec(mime_raw);
+    let filter = trim_lower_vec(filter_raw);
+    mime_matches_norm(mime[0..mime.len()], filter[0..filter.len()])
+}
+
+@export("accept_matches")
+pub fn accept_matches(uti_raw: [u8], mime_raw: [u8], filter_raw: [u8]) -> bool {
+    let uti = normalize_uti_vec(uti_raw);
+    let mime = normalize_mime_vec(mime_raw);
+    let filter = trim_lower_vec(filter_raw);
+    if filter.len() == 0u64 { return false; };
+    if filter[0] == 46u8 {
+        let ext = normalize_extension_vec(filter[1..filter.len()]);
+        let preferred = uti_extension_field(uti[0..uti.len()]);
+        let pref_bytes = str_vec(preferred);
+        if preferred.len() > 0u64 && bytes_eq_ci(pref_bytes[0..pref_bytes.len()], ext[0..ext.len()]) {
+            return true;
+        };
+        if bytes_eq_str(uti, "public.data") { return true; };
+    };
+    if mime_matches_norm(mime[0..mime.len()], filter[0..filter.len()]) { return true; };
+    if filter.len() > 0u64 && filter[0] != 46u8 && bytes_eq_ci(uti[0..uti.len()], filter[0..filter.len()]) {
+        return true;
+    };
+    false
+}
+
+@export("sniff_uti")
+pub fn sniff_uti(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len();
+    if n < 4u64 { return write_str("", mut out); };
+    if data[0] == 137u8 && starts_with_str(data, 1u64, "PNG") {
+        return write_str("public.png", mut out);
+    };
+    if data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return write_str("public.jpeg", mut out);
+    };
+    if starts_with_str(data, 0u64, "GIF8") {
+        return write_str("com.compuserve.gif", mut out);
+    };
+    if n >= 12u64 && starts_with_str(data, 0u64, "RIFF") && starts_with_str(data, 8u64, "WEBP") {
+        return write_str("org.webmproject.webp", mut out);
+    };
+    if starts_with_str(data, 0u64, "%PDF") {
+        return write_str("com.adobe.pdf", mut out);
+    };
+    if n >= 12u64 && starts_with_str(data, 4u64, "ftyp") {
+        if starts_with_str(data, 8u64, "heic") || starts_with_str(data, 8u64, "heix") ||
+           starts_with_str(data, 8u64, "hevc") || starts_with_str(data, 8u64, "hevx") {
+            return write_str("public.heic", mut out);
+        };
+        if starts_with_str(data, 8u64, "mif1") || starts_with_str(data, 8u64, "msf1") ||
+           starts_with_str(data, 8u64, "heif") {
+            return write_str("public.heif", mut out);
+        };
+        if starts_with_str(data, 8u64, "qt  ") {
+            return write_str("com.apple.quicktime-movie", mut out);
+        };
+        if starts_with_str(data, 8u64, "isom") || starts_with_str(data, 8u64, "iso2") ||
+           starts_with_str(data, 8u64, "mp41") || starts_with_str(data, 8u64, "mp42") ||
+           starts_with_str(data, 8u64, "M4V ") {
+            return write_str("public.mpeg-4", mut out);
+        };
+    };
+    write_str("", mut out)
+}
+
+fn lookup_extension_bytes(raw: [u8]) -> Vec<u8> {
+    let base = basename_vec(raw);
+    if base.len() == 0u64 { return Vec.new<u8>(); };
+    let at = 0u64;
+    for i in 0..base.len() {
+        if base[i] == 46u8 { at = i; };
+    };
+    // A leading dot is a hidden file, not an extension separator.
+    if at == 0u64 || at + 1u64 >= base.len() { return Vec.new<u8>(); };
+    let out = Vec.new<u8>();
+    for i in at + 1u64..base.len() { out.push(lower_byte(base[i])); };
+    out
+}
+
+@export("infer_uti")
+pub fn infer_uti(explicit_raw: [u8], mime_raw: [u8], name: [u8], data: [u8],
+                 mut out: [u8]) -> u32 {
+    let (es, ee) = trim_range(explicit_raw);
+    if ee > es {
+        let uti = normalize_uti_vec(explicit_raw);
+        if known_uti(uti[0..uti.len()]) {
+            return write_vec(uti, mut out);
+        };
+        let raw = Vec.new<u8>();
+        for i in es..ee { raw.push(explicit_raw[i]); };
+        return write_vec(raw, mut out);
+    };
+    let mime = normalize_mime_vec(mime_raw);
+    if mime.len() > 0u64 {
+        let mapped = mime_uti_field(mime[0..mime.len()]);
+        if mapped.len() > 0u64 { return write_str(mapped, mut out); };
+    };
+    let ext = lookup_extension_bytes(name);
+    if ext.len() > 0u64 {
+        let mapped = extension_field(ext[0..ext.len()], 0u64);
+        if mapped.len() > 0u64 { return write_str(mapped, mut out); };
+    };
+    let sn = sniff_uti(data, mut out);
+    if sn > 0u32 { return sn; };
+    write_str("public.data", mut out)
+}
+
+@export("provider_mime")
+pub fn provider_mime(class_raw: [u8], mut out: [u8]) -> u32 {
+    let (s, e) = trim_range(class_raw);
+    let name = class_raw[s..e];
+    if bytes_eq_str(name, "UIImage") { return write_str("image/png", mut out); };
+    if bytes_eq_str(name, "NSString") || bytes_eq_str(name, "NSMutableString") {
+        return write_str("text/plain", mut out);
+    };
+    write_str("", mut out)
+}
+
+fn normalize_class_raw(name: [u8]) -> u64 {
+    // Returns the transferable class kind: 1 uiimage, 2 nsdata, 3 nsstring.
+    if bytes_eq_str(name, "UIImage") { 1u64 }
+    else if bytes_eq_str(name, "NSData") || bytes_eq_str(name, "NSMutableData") { 2u64 }
+    else if bytes_eq_str(name, "NSString") || bytes_eq_str(name, "NSMutableString") { 3u64 }
+    else { 0u64 }
+}
+
+@export("transfer_kind")
+pub fn transfer_kind(literal: [u8], name: [u8], description: [u8], completion: bool,
+                     mut out: [u8]) -> u32 {
+    let result = Vec.new<u8>();
+    if literal.len() > 0u64 {
+        let lit = trim_lower_vec(literal);
+        if bytes_eq_str(lit[0..lit.len()], "image") || bytes_eq_str(lit[0..lit.len()], "uiimage") {
+            return write_str("uiimage", mut out);
+        };
+        if bytes_eq_str(lit[0..lit.len()], "nsdata") { return write_str("nsdata", mut out); };
+        if bytes_eq_str(lit[0..lit.len()], "nsstring") { return write_str("nsstring", mut out); };
+        if bytes_eq_str(lit[0..lit.len()], "string") {
+            for i in 0.."swift_string".len() { result.push("swift_string".byte(i)); };
+        } else {
+            for i in 0.."swift_data".len() { result.push("swift_data".byte(i)); };
+        };
+    } else {
+        let cls = normalize_class_raw(name);
+        if cls == 1u64 {
+            return write_str("uiimage", mut out);
+        } else if cls == 2u64 {
+            return write_str("nsdata", mut out);
+        } else if cls == 3u64 {
+            return write_str("nsstring", mut out);
+        } else if description.len() > 0u64 {
+            if contains_bytes(description, "UIImage") || contains_bytes(description, "SwiftUI.Image") ||
+               bytes_eq_str(description, "Image") {
+                return write_str("uiimage", mut out);
+            };
+            if contains_bytes(description, "NSData") { return write_str("nsdata", mut out); };
+            if contains_bytes(description, "NSString") { return write_str("nsstring", mut out); };
+            if contains_bytes(description, "String") || bytes_eq_str(description, "SS") {
+                return write_str("swift_string", mut out);
+            };
+            for i in 0.."swift_data".len() { result.push("swift_data".byte(i)); };
+        } else {
+            return write_str("", mut out);
+        };
+    };
+    if completion {
+        if bytes_eq_str(result[0..result.len()], "swift_data") {
+            return write_str("nsdata", mut out);
+        };
+        if bytes_eq_str(result[0..result.len()], "swift_string") {
+            return write_str("nsstring", mut out);
+        };
+    };
+    write_vec(result, mut out)
+}
+
+@export("representation_plan")
+pub fn representation_plan(rep_raw: [u8], target_raw: [u8]) -> u64 {
+    let rep = normalize_uti_vec(rep_raw);
+    let target = normalize_uti_vec(target_raw);
+    if target.len() == 0u64 { return 1u64; };
+    if rep.len() == 0u64 { return 0u64; };
+    if bytes_eq_ci(rep[0..rep.len()], target[0..target.len()]) { return 1u64; };
+    if conforms_uti(rep[0..rep.len()], target[0..target.len()]) { return 2u64; };
+    let image_parent = str_vec("public.image");
+    if conforms_uti(target[0..target.len()], image_parent[0..image_parent.len()]) &&
+       conforms_uti(rep[0..rep.len()], image_parent[0..image_parent.len()]) {
+        if bytes_eq_str(target[0..target.len()], "public.png") { return 3u64; };
+        if bytes_eq_str(target[0..target.len()], "public.jpeg") { return 4u64; };
+    };
+    0u64
+}
+
+@export("representation_index")
+pub fn representation_index(reps: [u8], target_raw: [u8]) -> i64 {
+    let target = normalize_uti_vec(target_raw);
+    let pos = 0u64;
+    let line_start = 0u64;
+    let index = 0i64;
+    let exact = -1i64;
+    let compatible = -1i64;
+    let converted = -1i64;
+    while pos <= reps.len() {
+        let is_end = pos == reps.len();
+        if is_end || reps[pos] == 10u8 {
+            let line = reps[line_start..pos];
+            let (s, e) = trim_range(line);
+            if e > s {
+                let plan = representation_plan(line[s..e], target[0..target.len()]);
+                if plan == 1u64 && exact < 0i64 { exact = index; };
+                if plan == 2u64 && compatible < 0i64 { compatible = index; };
+                if (plan == 3u64 || plan == 4u64) && converted < 0i64 { converted = index; };
+                index = index + 1i64;
+            };
+            line_start = pos + 1u64;
+        };
+        if is_end { break; };
+        pos = pos + 1u64;
+    };
+    if exact >= 0i64 { exact }
+    else if compatible >= 0i64 { compatible }
+    else { converted }
+}

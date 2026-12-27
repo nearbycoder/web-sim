@@ -93,26 +93,22 @@ fn set_byte(mut ws: [u8], at: u64, value: u64) {
     ws[at] = (value & 255u64).to_u8()
 }
 
+@inline(never)
+fn raw64(ws: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(ws, at)
+}
+
+@inline(never)
 fn get_cell(ws: [u8], index: u64) -> u64 {
-    let base = index * 8u64
-    let value: u64 = 0u64
-    for i in 0..8u64 {
-        value = value | (ws[base + i].to_u64() << (i * 8u64))
-    }
-    value
+    std.bytes.load_u64_le(ws, index * 8u64)
 }
 
+@inline(never)
 fn put_cell(mut ws: [u8], index: u64, value: u64) {
-    let base = index * 8u64
-    for i in 0..8u64 {
-        ws[base + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
-    }
+    std.bytes.store_u64_le_slice(mut ws, index * 8u64, value)
 }
 
-fn save(mut ws: [u8], index: u64, value: u64) {
-    put_cell(mut ws, index, value)
-}
-
+@overflow(wrap)
 fn packed_copy(mut ws: [u8], dest: u64, start: u64, count: u64) -> u64 {
     if dest > start {
         let i = count
@@ -132,22 +128,53 @@ fn packed_copy(mut ws: [u8], dest: u64, start: u64, count: u64) -> u64 {
     count
 }
 
-fn packed_find(ws: [u8], start: u64, count: u64, value: u64) -> u64 {
-    let target = (value & 255u64).to_u8()
-    for i in 0..count {
-        if ws[start + i] == target { return start + i }
-    }
-    start + count
+@overflow(wrap)
+fn zero_mask(word: u64) -> u64 {
+    (word - 72340172838076673u64) & (word ^ 18446744073709551615u64) & 9259542123273814144u64
 }
 
+@overflow(wrap)
+fn packed_find(ws: [u8], start: u64, count: u64, value: u64) -> u64 {
+    let target = (value & 255u64).to_u8()
+    let pattern = (value & 255u64) * 72340172838076673u64
+    let end = start + count
+    let i = start
+    while i + 8u64 <= end {
+        let mask = zero_mask(raw64(ws, i) ^ pattern)
+        if mask != 0u64 {
+            return i + (std.u64.trailing_zeros(mask) >> 3u64)
+        }
+        i = i + 8u64
+    }
+    while i < end {
+        if ws[i] == target { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+@overflow(wrap)
 fn packed_find2(ws: [u8], start: u64, count: u64, pair: u64) -> u64 {
     let a = (pair & 255u64).to_u8()
     let b = ((pair >> 8u64) & 255u64).to_u8()
-    for i in 0..count {
-        let c = ws[start + i]
-        if c == a || c == b { return start + i }
+    let pattern_a = (pair & 255u64) * 72340172838076673u64
+    let pattern_b = ((pair >> 8u64) & 255u64) * 72340172838076673u64
+    let end = start + count
+    let i = start
+    while i + 8u64 <= end {
+        let word = raw64(ws, i)
+        let mask = zero_mask(word ^ pattern_a) | zero_mask(word ^ pattern_b)
+        if mask != 0u64 {
+            return i + (std.u64.trailing_zeros(mask) >> 3u64)
+        }
+        i = i + 8u64
     }
-    start + count
+    while i < end {
+        let c = ws[i]
+        if c == a || c == b { return i }
+        i = i + 1u64
+    }
+    end
 }
 
 fn byte_or(data: [u8], i: u64, fallback: u8) -> u8 {
@@ -181,9 +208,16 @@ fn ends(ws: [u8], at: u64, n: u64, suffix: [u8], ignore_case: bool) -> bool {
     matches(ws, sat_add(at, sat_sub(n, suffix.len())), suffix.len(), suffix, ignore_case)
 }
 
+@overflow(wrap)
 fn same(ws: [u8], first: u64, second: u64, n: u64) -> bool {
-    for i in 0..n {
-        if get_byte(ws, sat_add(first, i)) != get_byte(ws, sat_add(second, i)) { return false }
+    let i = 0u64
+    while i + 8u64 <= n {
+        if raw64(ws, first + i) != raw64(ws, second + i) { return false }
+        i = i + 8u64
+    }
+    while i < n {
+        if get_byte(ws, first + i) != get_byte(ws, second + i) { return false }
+        i = i + 1u64
     }
     true
 }
@@ -235,7 +269,7 @@ pub fn build_limit() -> u64 { BUILD_LIMIT }
 
 fn begin_archive_impl(mut ws: [u8], length: u64) needs { Host } {
     if length > archive_limit_value() { Host.reject("This IPA exceeds 128 MiB.") }
-    for i in 0..15u64 { save(mut ws, i, 0u64) }
+    for i in 0..15u64 { put_cell(mut ws, i, 0u64) }
 }
 
 @export("begin_archive")
@@ -246,16 +280,16 @@ pub fn begin_archive(mut ws: [u8], length: u64) needs { Host } {
 fn count_entry(mut ws: [u8]) needs { Host } {
     let n = sat_add(get_cell(ws, ENTRIES), 1u64)
     if n > MAX_FILES { Host.reject("Too many entries in the IPA.") }
-    save(mut ws, ENTRIES, n)
+    put_cell(mut ws, ENTRIES, n)
 }
 
-fn required(mut ws: [u8], counter: u64, limit: u64, size: u64, consistent: bool, duplicate: bool) needs { Host } {
+priv fn required(mut ws: [u8], counter: u64, limit: u64, size: u64, consistent: bool, duplicate: bool) needs { Host } {
     if duplicate { Host.reject("Duplicate IPA entry.") }
     let total = sat_add(get_cell(ws, counter), size)
     if !consistent || size == 0u64 || total > limit {
         Host.reject("Oversized or empty IPA entry.")
     }
-    save(mut ws, counter, total)
+    put_cell(mut ws, counter, total)
 }
 
 fn main_plist(ws: [u8], n: u64) -> bool {
@@ -279,9 +313,9 @@ pub fn select_info(mut ws: [u8], n: u64, size: u64, stored: u64, method: u64, du
     let consistent = method != 0u64 || size == stored
     required(mut ws, INFO_SIZE, 2u64 * MIB, size, consistent, duplicate)
     let count = packed_copy(mut ws, DIRECTORY, TEXT, sat_sub(n, INFO_PLIST_LEN))
-    save(mut ws, DIR_LENGTH, count)
+    put_cell(mut ws, DIR_LENGTH, count)
     let files = sat_add(get_cell(ws, INFO_FILES), 1u64)
-    save(mut ws, INFO_FILES, files)
+    put_cell(mut ws, INFO_FILES, files)
     output(mut out, b"info")
 }
 
@@ -289,7 +323,7 @@ fn finish_info_impl(mut ws: [u8]) needs { Host } {
     if get_cell(ws, INFO_FILES) != 1u64 {
         Host.reject("An IPA must contain one main application.")
     }
-    save(mut ws, ENTRIES, 0u64)
+    put_cell(mut ws, ENTRIES, 0u64)
 }
 
 @export("finish_info")
@@ -321,9 +355,9 @@ fn set_program_impl(mut ws: [u8], n: u64, codec: bool) needs { Host } {
         packed_find2(ws, TEXT, n, SLASH_OR_BACKSLASH) != sat_add(TEXT, n) {
         Host.reject("Invalid application metadata.")
     }
-    if n <= 262144u64 { let copied = packed_copy(mut ws, EXECUTABLE, TEXT, n) }
-    save(mut ws, EXE_LENGTH, n)
-    save(mut ws, HAS_CODEC, if codec { 1u64 } else { 0u64 })
+    if n <= 262144u64 { let _ = packed_copy(mut ws, EXECUTABLE, TEXT, n) }
+    put_cell(mut ws, EXE_LENGTH, n)
+    put_cell(mut ws, HAS_CODEC, if codec { 1u64 } else { 0u64 })
 }
 
 @export("set_program")
@@ -402,21 +436,21 @@ pub fn select_file(mut ws: [u8], n: u64, size: u64, stored: u64, method: u64, du
             return 0u32
         }
         let count = sat_add(get_cell(ws, PNG_COUNT), 1u64)
-        save(mut ws, PNG_COUNT, count)
-        save(mut ws, PNG_SIZE, total)
+        put_cell(mut ws, PNG_COUNT, count)
+        put_cell(mut ws, PNG_SIZE, total)
         return output(mut out, b"png")
     }
     if kind == 5u8 {
         let total = sat_add(get_cell(ws, DATA_SIZE), size)
         if !consistent || size > 4u64 * MIB || total > 16u64 * MIB { return 0u32 }
         if duplicate { Host.reject("Duplicate IPA resource.") }
-        save(mut ws, DATA_SIZE, total)
+        put_cell(mut ws, DATA_SIZE, total)
         return output(mut out, b"resource")
     }
     if kind != 0u8 {
         required(mut ws, MAIN_SIZE, 192u64 * MIB, size, consistent, duplicate)
         if kind == 3u8 { add_icon(mut ws, size) }
-        if kind == 1u8 { save(mut ws, PROGRAM, 1u64) }
+        if kind == 1u8 { put_cell(mut ws, PROGRAM, 1u64) }
     }
     output_role(mut out, kind)
 }
@@ -439,17 +473,17 @@ fn icon_at(index: u64) -> u64 {
 fn add_icon(mut ws: [u8], size: u64) {
     let index = sat_add(get_cell(ws, ICONS), 1u64)
     let rank = ((size & 4294967295u64) * 16384u64) + (sat_sub(16384u64, index) & 16383u64)
-    save(mut ws, ICONS, index)
-    save(mut ws, CURSOR, index)
+    put_cell(mut ws, ICONS, index)
+    put_cell(mut ws, CURSOR, index)
     while get_cell(ws, CURSOR) > 1u64 {
         let slot = get_cell(ws, CURSOR)
         let parent = get_cell(ws, icon_at(slot / 2u64))
         if parent >= rank { break }
-        save(mut ws, icon_at(slot), parent)
-        save(mut ws, CURSOR, slot / 2u64)
+        put_cell(mut ws, icon_at(slot), parent)
+        put_cell(mut ws, CURSOR, slot / 2u64)
     }
     let cursor = get_cell(ws, CURSOR)
-    save(mut ws, icon_at(cursor), rank)
+    put_cell(mut ws, icon_at(cursor), rank)
 }
 
 fn next_icon_impl(mut ws: [u8]) -> u64 {
@@ -457,8 +491,8 @@ fn next_icon_impl(mut ws: [u8]) -> u64 {
     if n == 0u64 { return 0u64 }
     let first = get_cell(ws, icon_at(1u64))
     let last = get_cell(ws, icon_at(n))
-    save(mut ws, ICONS, sat_sub(n, 1u64))
-    save(mut ws, CURSOR, 1u64)
+    put_cell(mut ws, ICONS, sat_sub(n, 1u64))
+    put_cell(mut ws, CURSOR, 1u64)
     while get_cell(ws, CURSOR) <= sat_sub(n, 1u64) / 2u64 {
         let slot = get_cell(ws, CURSOR) & 16383u64
         let left = slot * 2u64
@@ -470,11 +504,11 @@ fn next_icon_impl(mut ws: [u8]) -> u64 {
         }
         if get_cell(ws, icon_at(child)) <= last { break }
         let child_value = get_cell(ws, icon_at(child))
-        save(mut ws, icon_at(slot), child_value)
-        save(mut ws, CURSOR, child)
+        put_cell(mut ws, icon_at(slot), child_value)
+        put_cell(mut ws, CURSOR, child)
     }
     let cursor = get_cell(ws, CURSOR)
-    save(mut ws, icon_at(cursor), last)
+    put_cell(mut ws, icon_at(cursor), last)
     sat_sub(16384u64, first & 16383u64)
 }
 
@@ -497,18 +531,40 @@ fn part_allowed(ws: [u8], at: u64, n: u64) -> bool {
     true
 }
 
+@overflow(wrap)
 fn data_extension(ws: [u8], at: u64, n: u64) -> bool {
-    if ends(ws, at, n, b".json", true) { return true }
-    if ends(ws, at, n, b".geojson", true) { return true }
-    if ends(ws, at, n, b".txt", true) { return true }
-    if ends(ws, at, n, b".csv", true) { return true }
-    if ends(ws, at, n, b".xml", true) { return true }
-    if ends(ws, at, n, b".strings", true) { return true }
-    if ends(ws, at, n, b".stringsdict", true) { return true }
-    if ends(ws, at, n, b".md", true) { return true }
-    if ends(ws, at, n, b".png", true) { return true }
-    if ends(ws, at, n, b".js", true) { return true }
-    ends(ws, at, n, b".css", true)
+    if n < 3u64 { return false }
+    let floor = if n > 12u64 { n - 12u64 } else { 0u64 }
+    let i = n
+    while i > floor {
+        i = i - 1u64
+        if get_byte(ws, at + i) == 46u64 {
+            let len = n - i
+            let p = at + i
+            let word = std.bytes.load_u64_le(ws, p) | 2314885530818453536u64
+            if len == 3u64 {
+                let value = word & 16777215u64
+                return value == 6581550u64 || value == 7563822u64
+            }
+            if len == 4u64 {
+                let value = word & 4294967295u64
+                return value == 1954051118u64 || value == 1987273518u64 ||
+                    value == 1819113518u64 || value == 1735290926u64 || value == 1936941870u64
+            }
+            if len == 5u64 {
+                return (word & 1099511627775u64) == 474316237358u64
+            }
+            if len == 8u64 {
+                return word == 7957705967559599918u64 || word == 8315736636133765934u64
+            }
+            if len == 12u64 {
+                let tail = std.bytes.load_u32_le(ws, p + 8u64) | 538976288u32
+                return word == 8315736636133765934u64 && tail == 1952672100u32
+            }
+            return false
+        }
+    }
+    false
 }
 
 fn utf16_units(ch: u64) -> u64 {
@@ -746,7 +802,7 @@ fn collect_resources(mut ws: [u8], reader: u64, archive: u64, prefix_size: u64) 
         if png != 0u64 {
             let pixels = Host.number(png, b"pixels")
             let total = sat_add(get_cell(ws, PNG_PIXELS), pixels)
-            save(mut ws, PNG_PIXELS, total)
+            put_cell(mut ws, PNG_PIXELS, total)
             let key_size = Host.size(key)
             let relative = Host.slice(key, prefix_size, key_size)
             let image_bytes = Host.prop(png, b"bytes")
@@ -778,7 +834,7 @@ fn device_application(info: u64) -> bool needs { Host } {
 pub fn open_archive(mut ws: [u8], bytes: u64, codec: u64, reader: u64, device_zip: u64) -> u64 needs { Host } {
     let archive_size = Host.size(bytes)
     begin_archive_impl(mut ws, archive_size)
-    if Host.truth(device_zip) { save(mut ws, DEVICE_ZIP, 1u64) }
+    if Host.truth(device_zip) { put_cell(mut ws, DEVICE_ZIP, 1u64) }
     let metadata = Host.read_entries(reader, bytes, true)
     finish_info_impl(mut ws)
     let info_names = Host.prop(metadata, b"info")

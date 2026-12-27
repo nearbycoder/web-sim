@@ -1,13 +1,15 @@
 import { $, btn, click, notice, dialog, actions, detail, open, close, el, input as field, button } from './view'
 import { download, type Build } from './project'
+import makeStudioUiSimulator from '../../runtime/wasm/studio-ui-simulator.mjs'
+
+const core = makeStudioUiSimulator({})
 
 type Hooks={
   ready:(grant:string)=>void, closed:()=>void, changed:()=>void,
   log:(text:string,level?:'error'|'ok'|'muted')=>void,
 }
 type Point={x:number,y:number}
-type Action=(Point&{type:'tap'})|(Point&{type:'swipe',toX:number,toY:number,duration:number})|{type:'key',key:string}
-type Request={action:'input',input:Action}|{action:'start'|'install',id:string,confirm:true}|{action:'logs'}
+type Request={action:'input'|'start'|'install'|'logs',payload:string}
 type LogPage={lines:string[],truncated?:boolean,message?:string}
 
 export function sdkView(hooks:Hooks){
@@ -28,8 +30,8 @@ export function sdkView(hooks:Hooks){
     function render(){
       const term=query.value.trim().toLowerCase()
       const lines=term?page.lines.filter(line=>line.toLowerCase().includes(term)):page.lines
-      output.textContent=page.message||(lines.join('\n')||(term?'No matching entries.':'No recent entries for this app.'))
-      count.textContent=lines.length+' of '+page.lines.length+' lines'+(page.truncated?' · Older entries omitted':'')
+      output.textContent=page.message||(lines.join('\n')||core.logs_empty(term.length>0))
+      count.textContent=core.logs_count(lines.length,page.lines.length,!!page.truncated)
       output.scrollTop=output.scrollHeight
     }
     query.oninput=render
@@ -37,7 +39,7 @@ export function sdkView(hooks:Hooks){
       if(!live||refresh.disabled)return
       refresh.disabled=true
       count.textContent='Reading app logs…'
-      queue.push({action:'logs'})
+      queue.push({action:'logs',payload:core.command_logs()})
       pump()
     },'RefreshCw','outlined')
     actions.append(refresh,button('Done',close,undefined,'primary'))
@@ -96,10 +98,10 @@ export function sdkView(hooks:Hooks){
     const next=queue.shift()
     if(next){
       waiting=true
-      ws.send(JSON.stringify(next))
+      ws.send(next.payload)
     }else if(live&&!document.hidden&&$('stage').clientHeight){
       waiting=true
-      ws.send(JSON.stringify({action:'frame'}))
+      ws.send(core.command_frame())
     }else if(live)timer=window.setTimeout(pump,600)
   }
   async function draw(ws:WebSocket,blob:Blob){
@@ -114,7 +116,7 @@ export function sdkView(hooks:Hooks){
       url=next
       img.src=next;img.hidden=false
       if(old)URL.revokeObjectURL(old)
-      const size=probe.naturalWidth+' × '+probe.naturalHeight+' px'
+      const size=core.resolution_label(probe.naturalWidth,probe.naturalHeight)
       if(state||size!==resolution){resolution=size;status('')}
       btn('sdkShot').disabled=false
     }catch{
@@ -148,15 +150,15 @@ export function sdkView(hooks:Hooks){
         }
         if(reply.type==='ready'){
           live=true
-          $('sdkName').textContent=reply.name+' · SDK emulator'
+          $('sdkName').textContent=core.sdk_session_name(reply.name)
           hooks.log(reply.detail,'ok')
           hooks.ready(reply.grant)
-          status('Opening '+build.app.name+'…')
+          status(core.status_opening(build.app.name))
           ui(true)
         }
         if(reply.type==='wait'){
           if(reply.code==='APP_NOT_FOREGROUND'){
-            status('Waiting for the app to return. Run to reopen it.')
+            status(core.status_wait_foreground())
             img.hidden=true
             queue=queue.filter(item=>item.action!=='input')
           }else notice(reply.message,true)
@@ -167,20 +169,22 @@ export function sdkView(hooks:Hooks){
     }
     live=false
     ui(true)
-    status(first?'Connecting to Android…':'Updating app…')
-    queue=[{action:first?'start':'install',id:build.id,confirm:true}]
+    status(first?core.status_connecting():core.status_updating())
+    queue=[{action:first?'start':'install',payload:first?core.command_start(build.id):core.command_install(build.id)}]
     pump()
   }
-  function input(action:Action){
+  function inputPayload(payload:string){
     if(!live||img.hidden)return
     if(queue.length>=24){notice('The emulator is still processing input.');return}
-    queue.push({action:'input',input:action})
+    queue.push({action:'input',payload})
     pump()
   }
   const point=(e:PointerEvent)=>{
     const r=img.getBoundingClientRect()
-    const bound=(n:number)=>Math.max(0,Math.min(1,n))
-    return {x:bound((e.clientX-r.left)/r.width),y:bound((e.clientY-r.top)/r.height)}
+    return {
+      x:core.unit_coordinate((e.clientX-r.left)/r.width),
+      y:core.unit_coordinate((e.clientY-r.top)/r.height),
+    }
   }
   img.onpointerdown=e=>{
     if(!e.isPrimary||e.button!==0||!live)return
@@ -193,24 +197,23 @@ export function sdkView(hooks:Hooks){
     if(!pointer||e.pointerId!==pointer.id)return
     const {at,time}=pointer
     pointer=undefined
-    const to=point(e),duration=Math.min(2000,Math.max(1,Math.round(e.timeStamp-time)))
-    if(duration<450&&Math.hypot(at.x-to.x,at.y-to.y)<.012)input({type:'tap',...at})
-    else input({type:'swipe',...at,toX:to.x,toY:to.y,duration})
+    const to=point(e)
+    inputPayload(core.command_pointer(at.x,at.y,to.x,to.y,e.timeStamp-time))
   }
   img.onpointercancel=img.onlostpointercapture=()=>{pointer=undefined}
   img.onkeydown=e=>{
     if(e.ctrlKey||e.altKey||e.metaKey||e.key==='Tab')return
-    const key=e.key==='Escape'?'Back':e.key
-    if(!/^[a-z0-9 .,/=-]$/.test(key)&&!['Enter','Backspace','Back','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(key))return
+    const payload=core.command_key(e.key)
+    if(!payload)return
     e.preventDefault()
-    input({type:'key',key})
+    inputPayload(payload)
   }
   click('sdkExit',end)
   click('sdkLogs',viewLogs)
-  click('sdkBack',()=>input({type:'key',key:'Back'}))
+  click('sdkBack',()=>inputPayload(core.command_key('Back')))
   click('sdkShot',()=>{if(url)download(url,'Android-emulator.png')})
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)pump()})
   window.addEventListener('pagehide',end)
   return {active:()=>!!connection,ready:()=>live,end,install,
-    state:()=>state||'Android SDK',resolution:()=>resolution}
+    state:()=>state||core.status_fallback(),resolution:()=>resolution}
 }

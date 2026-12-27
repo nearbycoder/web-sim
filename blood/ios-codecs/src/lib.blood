@@ -6,6 +6,24 @@
 // upper half of the workspace, so they never overlap output buffers.
 namespace ios_codecs;
 
+@inline(never)
+priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) { out.push_str(s) }
+
+@inline(never)
+priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) { out.push_byte(c) }
+
+@inline(never)
+priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) { out.push_bytes(data) }
+
+@inline(never)
+priv fn sz_add_u64(mut out: std.bytes.Bytes, v: u64) { out.push_u64(v) }
+
+@inline(never)
+priv fn sz_add_i64(mut out: std.bytes.Bytes, v: i64) { out.push_i64(v) }
+
+@inline(never)
+priv fn sz_add_u32_be(mut out: std.bytes.Bytes, v: u32) { out.push_u32_be(v) }
+
 const WS_BYTES: u64 = 8388608
 const CLIP_BASE: u64 = 4194304
 const CLIP_MAGIC: u64 = 0x50494c43
@@ -211,7 +229,6 @@ fn has_webp_signature(data: [u8]) -> bool {
         chunk_is(data, 8u64, 87u8, 69u8, 66u8, 80u8)
 }
 
-@overflow(wrap)
 fn png_channels(color_type: u64) -> u64 {
     if color_type == 2u64 { 3u64 }
     else if color_type == 4u64 { 2u64 }
@@ -280,7 +297,6 @@ fn jpeg_meta(data: [u8]) -> ImageMeta {
     invalid_meta()
 }
 
-@overflow(wrap)
 fn bmp_meta(data: [u8]) -> ImageMeta {
     if data.len() < 26u64 || data[0] != 66u8 || data[1] != 77u8 { return invalid_meta() };
     let dib_size = le32(data, 14u64);
@@ -314,7 +330,6 @@ fn bmp_meta(data: [u8]) -> ImageMeta {
     }
 }
 
-@overflow(wrap)
 fn gif_meta(data: [u8]) -> ImageMeta {
     if !has_gif_signature(data) || data.len() < 13u64 { return invalid_meta() };
     let width = le16(data, 6u64);
@@ -735,6 +750,242 @@ pub fn unpack_rows(mut ws: [u8], src: [u8], width: u64, height: u64, channels: u
 // ---------------------------------------------------------------------------
 // PNG codec (8-bit RGBA encode; filters 0-4 decode with palette + transparency)
 
+
+// ---- Compact zlib inflate (stored + fixed + dynamic Huffman) -------------
+
+@derive(Copy)
+struct InfBits {
+    src: [u8],
+    bit: u64,
+    bad: bool,
+}
+
+struct InfHuff {
+    counts: [u32; 16],
+    symbols: [u32; 288],
+}
+
+fn inf_bits(mut b: InfBits, n: u64) -> u64 {
+    let v = 0u64;
+    let i = 0u64;
+    while i < n {
+        let byte_index = b.bit / 8u64;
+        if byte_index >= b.src.len() { b.bad = true; return v };
+        let bit_index = b.bit - byte_index * 8u64;
+        if ((b.src[byte_index].to_u64() >> bit_index) & 1u64) != 0u64 {
+            v = v | (1u64 << i)
+        };
+        b.bit = b.bit + 1u64;
+        i = i + 1u64;
+    };
+    v
+}
+
+fn inf_build(mut h: InfHuff, lengths: [u8], count: u64) -> bool {
+    for i in 0..16u64 { h.counts[i] = 0u32 };
+    for i in 0..count {
+        let l = lengths[i].to_u64();
+        if l > 15u64 { return false };
+        if l > 0u64 { h.counts[l] = h.counts[l] + 1u32 }
+    };
+    let off = [0u32; 16];
+    let total = 0u32;
+    for l in 1..16u64 {
+        off[l] = total;
+        total = total + h.counts[l]
+    };
+    for i in 0..count {
+        let l = lengths[i].to_u64();
+        if l > 0u64 {
+            let at = off[l];
+            h.symbols[at] = i.to_u32();
+            off[l] = at + 1u32
+        }
+    };
+    true
+}
+
+fn inf_decode(mut b: InfBits, h: InfHuff) -> u64 {
+    let code = 0u64;
+    let first = 0u64;
+    let index = 0u64;
+    for len in 1..16u64 {
+        code = (code << 1u64) | inf_bits(mut b, 1u64);
+        if b.bad { return 999u64 };
+        let cnt = h.counts[len].to_u64();
+        if code >= first && code - first < cnt {
+            return h.symbols[index + code - first].to_u64()
+        };
+        index = index + cnt;
+        first = (first + cnt) << 1u64;
+    };
+    b.bad = true;
+    999u64
+}
+
+pub fn inflate_zlib(data: [u8], max_out: u64) -> Vec<u8> {
+    if data.len() < 6u64 { return Vec.new<u8>() };
+    let cmf = data[0].to_u64();
+    if (cmf & 15u64) != 8u64 || (cmf >> 4u64) > 7u64 { return Vec.new<u8>() };
+    let br = InfBits { src: data, bit: 16u64, bad: false };
+    let out = std.bytes.Bytes.with_capacity(max_out);
+    let len_base: [u32; 29] = [3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32,
+        13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32, 35u32, 43u32, 51u32, 59u32,
+        67u32, 83u32, 99u32, 115u32, 131u32, 163u32, 195u32, 227u32, 258u32];
+    let len_extra: [u8; 29] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8,
+        2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 0u8];
+    let dist_base: [u32; 30] = [1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32, 17u32, 25u32,
+        33u32, 49u32, 65u32, 97u32, 129u32, 193u32, 257u32, 385u32, 513u32, 769u32,
+        1025u32, 1537u32, 2049u32, 3073u32, 4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32];
+    let dist_extra: [u8; 30] = [0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8,
+        5u8, 5u8, 6u8, 6u8, 7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8, 11u8, 12u8, 12u8, 13u8, 13u8];
+    let final = false;
+    while !final && !br.bad {
+        final = inf_bits(mut br, 1u64) != 0u64;
+        let btype = inf_bits(mut br, 2u64);
+        if br.bad { break };
+        if btype == 0u64 {
+            br.bit = ((br.bit + 7u64) / 8u64) * 8u64;
+            let block_len = inf_bits(mut br, 16u64);
+            let nlen = inf_bits(mut br, 16u64);
+            if br.bad || ((block_len ^ 0xffffu64) != nlen) { br.bad = true; break };
+            let i = 0u64;
+            while i < block_len && !br.bad {
+                let byte = inf_bits(mut br, 8u64);
+                if out.len() >= max_out { br.bad = true; break };
+                sz_add_byte(mut out, byte.to_u8());
+                i = i + 1u64
+            }
+        } else if btype == 1u64 || btype == 2u64 {
+            let lit_lens = [0u8; 320];
+            let dist_lens = [0u8; 32];
+            let hlit = if btype == 1u64 { 288u64 } else { inf_bits(mut br, 5u64) + 257u64 };
+            let hdist = if btype == 1u64 { 32u64 } else { inf_bits(mut br, 5u64) + 1u64 };
+            if br.bad || hlit > 288u64 || hdist > 32u64 { br.bad = true; break };
+            if btype == 1u64 {
+                for i in 0..288u64 {
+                    lit_lens[i] = if i < 144u64 { 8u8 } else if i < 256u64 { 9u8 } else if i < 280u64 { 7u8 } else { 8u8 }
+                };
+                for i in 0..32u64 { dist_lens[i] = 5u8 }
+            } else {
+                let hclen = inf_bits(mut br, 4u64) + 4u64;
+                let order: [u8; 19] = [16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8,
+                    11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8];
+                let cl_lens = [0u8; 19];
+                for i in 0..hclen {
+                    cl_lens[order[i].to_u64()] = inf_bits(mut br, 5u64).to_u8()
+                };
+                let cl_huff = InfHuff { counts: [0u32; 16], symbols: [0u32; 288] };
+                if !inf_build(mut cl_huff, cl_lens, 19u64) { br.bad = true; break };
+                let all_lens = [0u8; 320];
+                let at = 0u64;
+                let total = hlit + hdist;
+                while at < total && !br.bad {
+                    let sym = inf_decode(mut br, cl_huff);
+                    if sym < 16u64 {
+                        all_lens[at] = sym.to_u8();
+                        at = at + 1u64
+                    } else if sym == 16u64 {
+                        if at == 0u64 { br.bad = true; break };
+                        let prev = all_lens[at - 1u64];
+                        let rep = 3u64 + inf_bits(mut br, 2u64);
+                        for _ in 0..rep {
+                            if at >= total { br.bad = true; break };
+                            all_lens[at] = prev;
+                            at = at + 1u64
+                        }
+                    } else if sym == 17u64 {
+                        let rep = 3u64 + inf_bits(mut br, 3u64);
+                        for _ in 0..rep {
+                            if at >= total { br.bad = true; break };
+                            all_lens[at] = 0u8;
+                            at = at + 1u64
+                        }
+                    } else if sym == 18u64 {
+                        let rep = 11u64 + inf_bits(mut br, 7u64);
+                        for _ in 0..rep {
+                            if at >= total { br.bad = true; break };
+                            all_lens[at] = 0u8;
+                            at = at + 1u64
+                        }
+                    } else { br.bad = true }
+                };
+                if br.bad { break };
+                for i in 0..hlit { lit_lens[i] = all_lens[i] };
+                for i in 0..hdist { dist_lens[i] = all_lens[hlit + i] }
+            };
+            let lit_huff = InfHuff { counts: [0u32; 16], symbols: [0u32; 288] };
+            let dist_huff = InfHuff { counts: [0u32; 16], symbols: [0u32; 288] };
+            if !inf_build(mut lit_huff, lit_lens[0..hlit], hlit) ||
+                !inf_build(mut dist_huff, dist_lens[0..hdist], hdist) { br.bad = true; break };
+            let done_block = false;
+            while !done_block && !br.bad {
+                let sym = inf_decode(mut br, lit_huff);
+                if sym < 256u64 {
+                    if out.len() >= max_out { br.bad = true; break };
+                    sz_add_byte(mut out, sym.to_u8())
+                } else if sym == 256u64 {
+                    done_block = true
+                } else if sym <= 285u64 {
+                    let li = sym - 257u64;
+                    let copy_len = len_base[li].to_u64() + inf_bits(mut br, len_extra[li].to_u64());
+                    let dsym = inf_decode(mut br, dist_huff);
+                    if br.bad || dsym > 29u64 { br.bad = true; break };
+                    let dist = dist_base[dsym].to_u64() + inf_bits(mut br, dist_extra[dsym].to_u64());
+                    if br.bad || dist == 0u64 || dist > out.len() { br.bad = true; break };
+                    let i = 0u64;
+                    while i < copy_len && !br.bad {
+                        if out.len() >= max_out { br.bad = true; break };
+                        let byte = out.byte(out.len() - dist);
+                        sz_add_byte(mut out, byte);
+                        i = i + 1u64
+                    }
+                } else { br.bad = true }
+            }
+        } else { br.bad = true }
+    };
+    if br.bad { return Vec.new<u8>() };
+    out.into_vec()
+}
+
+fn zlib_stored(data: [u8]) -> Vec<u8> {
+    let blocks = if data.len() == 0u64 { 1u64 } else { (data.len() + 65534u64) / 65535u64 };
+    let out = std.bytes.Bytes.with_capacity(data.len() + blocks * 5u64 + 6u64);
+    sz_add_byte(mut out, 120u8);
+    sz_add_byte(mut out, 1u8);
+    for b in 0..blocks {
+        let start = b * 65535u64;
+        let remain = data.len() - start;
+        let block_len = if remain > 65535u64 { 65535u64 } else { remain };
+        sz_add_byte(mut out, if b + 1u64 == blocks { 1u8 } else { 0u8 });
+        sz_add_byte(mut out, (block_len & 255u64).to_u8());
+        sz_add_byte(mut out, ((block_len >> 8u64) & 255u64).to_u8());
+        let nlen = 65535u64 - block_len;
+        sz_add_byte(mut out, (nlen & 255u64).to_u8());
+        sz_add_byte(mut out, ((nlen >> 8u64) & 255u64).to_u8());
+        for i in 0..block_len {
+            sz_add_byte(mut out, data[start + i])
+        }
+    };
+    let adler = adler32_data(data);
+    sz_add_byte(mut out, ((adler >> 24u32) & 255u32).to_u8());
+    sz_add_byte(mut out, ((adler >> 16u32) & 255u32).to_u8());
+    sz_add_byte(mut out, ((adler >> 8u32) & 255u32).to_u8());
+    sz_add_byte(mut out, (adler & 255u32).to_u8());
+    out.into_vec()
+}
+
+@overflow(wrap)
+fn adler32_data(data: [u8]) -> u32 {
+    let a = 1u32;
+    let b = 0u32;
+    for i in 0..data.len() {
+        a = (a + data[i].to_u32()) % 65521u32;
+        b = (b + a) % 65521u32;
+    };
+    (b << 16u32) | a
+}
+
 @overflow(wrap)
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let ai = a.to_i64();
@@ -765,12 +1016,12 @@ fn png_crc(data: [u8]) -> u32 {
 }
 
 fn append_png_chunk(mut out: std.bytes.Bytes, tag: str, body: [u8]) {
-    out.push_u32_be(body.len().to_u32());
+    sz_add_u32_be(mut out, body.len().to_u32());
     let start = out.len();
-    out.push_str(tag);
-    out.push_bytes(body);
+    sz_add_str(mut out, tag);
+    sz_add_bytes(mut out, body);
     let crc = png_crc(out.view_range(start, out.len()));
-    out.push_u32_be(crc);
+    sz_add_u32_be(mut out, crc);
 }
 
 @overflow(wrap)
@@ -793,7 +1044,7 @@ fn unfilter_png(raw: [u8], height: u64, stride: u64, bpp: u64) -> std.bytes.Byte
                 else if filter == 4u8 {
                     value + paeth(left.to_u8(), up.to_u8(), upleft.to_u8()).to_u32()
                 } else { 0u32 };
-            lines.push_byte((recon & 255u32).to_u8());
+            sz_add_byte(mut lines, (recon & 255u32).to_u8());
         };
     };
     lines
@@ -828,65 +1079,58 @@ fn decode_png_rgba(data: [u8]) -> Vec<u8> {
         if length > data.len() - pos - 12u64 { break };
         let body = pos + 8u64;
         if chunk_is(data, pos + 4u64, 73u8, 68u8, 65u8, 84u8) {
-            idat.push_bytes(data[body..body + length]);
+            sz_add_bytes(mut idat, data[body..body + length]);
         } else if chunk_is(data, pos + 4u64, 80u8, 76u8, 84u8, 69u8) {
-            palette.push_bytes(data[body..body + length]);
+            sz_add_bytes(mut palette, data[body..body + length]);
         } else if chunk_is(data, pos + 4u64, 116u8, 82u8, 78u8, 83u8) {
-            trans.push_bytes(data[body..body + length]);
+            sz_add_bytes(mut trans, data[body..body + length]);
         } else if chunk_is(data, pos + 4u64, 73u8, 69u8, 78u8, 68u8) {
             done = true;
         };
         pos = body + length + 4u64;
     };
     if idat.is_empty() { return Vec.new<u8>() };
-    let options = std.compress.deflate.Options {
-        max_out: expected + 64u64,
-        max_blocks: 1000000u64,
-        size_hint: expected,
-    };
-    let inflated = try {
-        std.compress.deflate.inflate_zlib(idat.view_of(), options)?
-    } catch { _ => return Vec.new<u8>() };
+    let inflated = inflate_zlib(idat.view_of(), expected + 64u64);
     if inflated.len() < expected { return Vec.new<u8>() };
     let lines = unfilter_png(inflated[0..expected], height, stride, channels);
     let rgba = std.bytes.Bytes.with_capacity(pixels * 4u64);
     for i in 0..pixels {
         if color_type == 0u64 {
             let v = lines.byte(i);
-            rgba.push_byte(v);
-            rgba.push_byte(v);
-            rgba.push_byte(v);
-            rgba.push_byte(255u8);
+            sz_add_byte(mut rgba, v);
+            sz_add_byte(mut rgba, v);
+            sz_add_byte(mut rgba, v);
+            sz_add_byte(mut rgba, 255u8);
         } else if color_type == 4u64 {
             let v = lines.byte(i * 2u64);
-            rgba.push_byte(v);
-            rgba.push_byte(v);
-            rgba.push_byte(v);
-            rgba.push_byte(lines.byte(i * 2u64 + 1u64));
+            sz_add_byte(mut rgba, v);
+            sz_add_byte(mut rgba, v);
+            sz_add_byte(mut rgba, v);
+            sz_add_byte(mut rgba, lines.byte(i * 2u64 + 1u64));
         } else if color_type == 2u64 {
-            rgba.push_byte(lines.byte(i * 3u64));
-            rgba.push_byte(lines.byte(i * 3u64 + 1u64));
-            rgba.push_byte(lines.byte(i * 3u64 + 2u64));
-            rgba.push_byte(255u8);
+            sz_add_byte(mut rgba, lines.byte(i * 3u64));
+            sz_add_byte(mut rgba, lines.byte(i * 3u64 + 1u64));
+            sz_add_byte(mut rgba, lines.byte(i * 3u64 + 2u64));
+            sz_add_byte(mut rgba, 255u8);
         } else if color_type == 6u64 {
-            rgba.push_byte(lines.byte(i * 4u64));
-            rgba.push_byte(lines.byte(i * 4u64 + 1u64));
-            rgba.push_byte(lines.byte(i * 4u64 + 2u64));
-            rgba.push_byte(lines.byte(i * 4u64 + 3u64));
+            sz_add_byte(mut rgba, lines.byte(i * 4u64));
+            sz_add_byte(mut rgba, lines.byte(i * 4u64 + 1u64));
+            sz_add_byte(mut rgba, lines.byte(i * 4u64 + 2u64));
+            sz_add_byte(mut rgba, lines.byte(i * 4u64 + 3u64));
         } else {
             let idx = lines.byte(i).to_u64();
             let p = idx * 3u64;
             if p + 2u64 < palette.len() {
-                rgba.push_byte(palette.byte(p));
-                rgba.push_byte(palette.byte(p + 1u64));
-                rgba.push_byte(palette.byte(p + 2u64));
+                sz_add_byte(mut rgba, palette.byte(p));
+                sz_add_byte(mut rgba, palette.byte(p + 1u64));
+                sz_add_byte(mut rgba, palette.byte(p + 2u64));
             } else {
-                rgba.push_byte(0u8);
-                rgba.push_byte(0u8);
-                rgba.push_byte(0u8);
+                sz_add_byte(mut rgba, 0u8);
+                sz_add_byte(mut rgba, 0u8);
+                sz_add_byte(mut rgba, 0u8);
             };
             let a = if idx < trans.len() { trans.byte(idx) } else { 255u8 };
-            rgba.push_byte(a);
+            sz_add_byte(mut rgba, a);
         };
     };
     rgba.into_vec()
@@ -902,27 +1146,27 @@ fn encode_png_rgba(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
     let row = width * 4u64;
     let raw = std.bytes.Bytes.with_capacity(height * (row + 1u64));
     for y in 0..height {
-        raw.push_byte(0u8);
-        raw.push_bytes(rgba[y * row..y * row + row]);
+        sz_add_byte(mut raw, 0u8);
+        sz_add_bytes(mut raw, rgba[y * row..y * row + row]);
     };
-    let compressed = std.compress.deflate.deflate_zlib(raw.view_of());
+    let compressed = zlib_stored(raw.view_of());
     let ihdr = std.bytes.Bytes.with_capacity(13u64);
-    ihdr.push_u32_be(width.to_u32());
-    ihdr.push_u32_be(height.to_u32());
-    ihdr.push_byte(8u8);
-    ihdr.push_byte(6u8);
-    ihdr.push_byte(0u8);
-    ihdr.push_byte(0u8);
-    ihdr.push_byte(0u8);
+    sz_add_u32_be(mut ihdr, width.to_u32());
+    sz_add_u32_be(mut ihdr, height.to_u32());
+    sz_add_byte(mut ihdr, 8u8);
+    sz_add_byte(mut ihdr, 6u8);
+    sz_add_byte(mut ihdr, 0u8);
+    sz_add_byte(mut ihdr, 0u8);
+    sz_add_byte(mut ihdr, 0u8);
     let out = std.bytes.Bytes.with_capacity(compressed.len() + 96u64);
-    out.push_byte(137u8);
-    out.push_byte(80u8);
-    out.push_byte(78u8);
-    out.push_byte(71u8);
-    out.push_byte(13u8);
-    out.push_byte(10u8);
-    out.push_byte(26u8);
-    out.push_byte(10u8);
+    sz_add_byte(mut out, 137u8);
+    sz_add_byte(mut out, 80u8);
+    sz_add_byte(mut out, 78u8);
+    sz_add_byte(mut out, 71u8);
+    sz_add_byte(mut out, 13u8);
+    sz_add_byte(mut out, 10u8);
+    sz_add_byte(mut out, 26u8);
+    sz_add_byte(mut out, 10u8);
     append_png_chunk(mut out, "IHDR", ihdr.view_of());
     append_png_chunk(mut out, "IDAT", compressed);
     append_png_chunk(mut out, "IEND", b"");
@@ -961,14 +1205,12 @@ fn floor_mod(a: i64, b: i64) -> i64 {
     if r != 0i64 && ((r < 0i64) != (b < 0i64)) { r + b } else { r }
 }
 
-@overflow(wrap)
 fn is_leap_year_i64(year: i64) -> bool {
     let y = abs_i64(year);
     (floor_mod(y, 4i64) == 0i64 && floor_mod(y, 100i64) != 0i64) ||
         floor_mod(y, 400i64) == 0i64
 }
 
-@overflow(wrap)
 fn days_in_month_i64(year: i64, month: i64) -> i64 {
     if month == 2i64 {
         if is_leap_year_i64(year) { 29i64 } else { 28i64 }
@@ -981,7 +1223,6 @@ fn days_in_month_i64(year: i64, month: i64) -> i64 {
     }
 }
 
-@overflow(wrap)
 fn valid_date_i64(year: i64, month: i64, day: i64) -> bool {
     if year < 1i64 || year > 9999i64 { return false };
     if month < 1i64 || month > 12i64 { return false };
@@ -989,20 +1230,17 @@ fn valid_date_i64(year: i64, month: i64, day: i64) -> bool {
     true
 }
 
-@overflow(wrap)
 @export("is_leap_year")
 pub fn is_leap_year(year: i64) -> bool {
     is_leap_year_i64(year)
 }
 
-@overflow(wrap)
 @export("days_in_month")
 pub fn days_in_month(year: i64, month: i64) -> u64 {
     if month < 1i64 || month > 12i64 { return 0u64 };
     days_in_month_i64(year, month).to_u64()
 }
 
-@overflow(wrap)
 @export("days_in_year")
 pub fn days_in_year(year: i64) -> u64 {
     if is_leap_year_i64(year) { 366u64 } else { 365u64 }
@@ -1081,21 +1319,20 @@ fn push_padded_digits(mut out: std.bytes.Bytes, value: i64, width: u64) {
     let pos = 0u64;
     while pos < width {
         let d = (v / div) % 10u64;
-        out.push_byte((48u64 + d).to_u8());
+        sz_add_byte(mut out, (48u64 + d).to_u8());
         if div > 1u64 { div = div / 10u64 };
         pos = pos + 1u64;
     };
 }
 
-@overflow(wrap)
 fn format_civil_vec(year: i64, month: i64, day: i64) -> Vec<u8> {
     if year < 0i64 || year > 9999i64 || month < 1i64 || month > 12i64 || day < 1i64 ||
         day > days_in_month_i64(year, month) { return Vec.new<u8>() };
     let out = std.bytes.Bytes.with_capacity(10u64);
     push_padded_digits(mut out, year, 4u64);
-    out.push_byte(45u8);
+    sz_add_byte(mut out, 45u8);
     push_padded_digits(mut out, month, 2u64);
-    out.push_byte(45u8);
+    sz_add_byte(mut out, 45u8);
     push_padded_digits(mut out, day, 2u64);
     out.into_vec()
 }
@@ -1301,27 +1538,26 @@ pub fn date_diff_years(from_ms: i64, to_ms: i64) -> i64 {
     date_diff_months(from_ms, to_ms) / 12i64
 }
 
-@overflow(wrap)
 fn format_timestamp_vec(ms: i64, with_millis: bool) -> Vec<u8> {
     let t = ms_to_civil(ms);
     if t.year < 0i64 || t.year > 9999i64 { return Vec.new<u8>() };
     let out = std.bytes.Bytes.with_capacity(24u64);
     push_padded_digits(mut out, t.year, 4u64);
-    out.push_byte(45u8);
+    sz_add_byte(mut out, 45u8);
     push_padded_digits(mut out, t.month, 2u64);
-    out.push_byte(45u8);
+    sz_add_byte(mut out, 45u8);
     push_padded_digits(mut out, t.day, 2u64);
-    out.push_byte(84u8);
+    sz_add_byte(mut out, 84u8);
     push_padded_digits(mut out, t.hour, 2u64);
-    out.push_byte(58u8);
+    sz_add_byte(mut out, 58u8);
     push_padded_digits(mut out, t.minute, 2u64);
-    out.push_byte(58u8);
+    sz_add_byte(mut out, 58u8);
     push_padded_digits(mut out, t.second, 2u64);
     if with_millis {
-        out.push_byte(46u8);
+        sz_add_byte(mut out, 46u8);
         push_padded_digits(mut out, t.millis, 3u64);
     };
-    out.push_byte(90u8);
+    sz_add_byte(mut out, 90u8);
     out.into_vec()
 }
 
@@ -1441,10 +1677,10 @@ pub fn convert_from_snake_case(key: [u8], mut out: [u8]) -> u32 {
     while i < n {
         let b = key[i];
         if b == 95u8 && i + 1u64 < n && key[i + 1u64] >= 97u8 && key[i + 1u64] <= 122u8 {
-            result.push_byte(key[i + 1u64] - 32u8);
+            sz_add_byte(mut result, key[i + 1u64] - 32u8);
             i = i + 2u64;
         } else {
-            result.push_byte(b);
+            sz_add_byte(mut result, b);
             i = i + 1u64;
         };
     };
@@ -1476,10 +1712,10 @@ pub fn convert_to_snake_case(key: [u8], mut out: [u8]) -> u32 {
             } else {
                 false
             };
-            if need_underscore { result.push_byte(95u8) };
-            result.push_byte(b + 32u8);
+            if need_underscore { sz_add_byte(mut result, 95u8) };
+            sz_add_byte(mut result, b + 32u8);
         } else {
-            result.push_byte(b);
+            sz_add_byte(mut result, b);
         };
         i = i + 1u64;
     };
@@ -1496,25 +1732,25 @@ pub fn base64_encode(data: [u8], mut out: [u8]) -> u32 {
     while i + 3u64 <= n {
         let v = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64) |
             data[i + 2u64].to_u64();
-        result.push_byte(alphabet.byte((v >> 18u64) & 63u64));
-        result.push_byte(alphabet.byte((v >> 12u64) & 63u64));
-        result.push_byte(alphabet.byte((v >> 6u64) & 63u64));
-        result.push_byte(alphabet.byte(v & 63u64));
+        sz_add_byte(mut result, alphabet.byte((v >> 18u64) & 63u64));
+        sz_add_byte(mut result, alphabet.byte((v >> 12u64) & 63u64));
+        sz_add_byte(mut result, alphabet.byte((v >> 6u64) & 63u64));
+        sz_add_byte(mut result, alphabet.byte(v & 63u64));
         i = i + 3u64;
     };
     let rem = n - i;
     if rem == 1u64 {
         let v = data[i].to_u64() << 16u64;
-        result.push_byte(alphabet.byte((v >> 18u64) & 63u64));
-        result.push_byte(alphabet.byte((v >> 12u64) & 63u64));
-        result.push_byte(61u8);
-        result.push_byte(61u8);
+        sz_add_byte(mut result, alphabet.byte((v >> 18u64) & 63u64));
+        sz_add_byte(mut result, alphabet.byte((v >> 12u64) & 63u64));
+        sz_add_byte(mut result, 61u8);
+        sz_add_byte(mut result, 61u8);
     } else if rem == 2u64 {
         let v = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64);
-        result.push_byte(alphabet.byte((v >> 18u64) & 63u64));
-        result.push_byte(alphabet.byte((v >> 12u64) & 63u64));
-        result.push_byte(alphabet.byte((v >> 6u64) & 63u64));
-        result.push_byte(61u8);
+        sz_add_byte(mut result, alphabet.byte((v >> 18u64) & 63u64));
+        sz_add_byte(mut result, alphabet.byte((v >> 12u64) & 63u64));
+        sz_add_byte(mut result, alphabet.byte((v >> 6u64) & 63u64));
+        sz_add_byte(mut result, 61u8);
     };
     write_vec(result.into_vec(), mut out)
 }
@@ -1545,7 +1781,7 @@ fn base64_decode_bytes(text: [u8]) -> Vec<u8> {
         bits = bits + 6u64;
         if bits >= 8u64 {
             bits = bits - 8u64;
-            result.push_byte(((acc >> bits) & 255u64).to_u8());
+            sz_add_byte(mut result, ((acc >> bits) & 255u64).to_u8());
             if bits == 0u64 { acc = 0u64 } else { acc = acc & ((1u64 << bits) - 1u64) };
         };
     };
@@ -1612,7 +1848,7 @@ fn normalize_uti_vec(raw: [u8]) -> Vec<u8> {
     let i = start;
     while i < end {
         let b = raw[i];
-        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) };
+        if b >= 65u8 && b <= 90u8 { sz_add_byte(mut out, b + 32u8) } else { sz_add_byte(mut out, b) };
         i = i + 1u64;
     };
     out.into_vec()
@@ -1636,7 +1872,7 @@ fn normalize_mime_vec(raw: [u8]) -> Vec<u8> {
     let j = start;
     while j < end {
         let b = raw[j];
-        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) };
+        if b >= 65u8 && b <= 90u8 { sz_add_byte(mut out, b + 32u8) } else { sz_add_byte(mut out, b) };
         j = j + 1u64;
     };
     out.into_vec()
@@ -1644,7 +1880,7 @@ fn normalize_mime_vec(raw: [u8]) -> Vec<u8> {
 
 fn str_vec(s: str) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(s.len());
-    for i in 0..s.len() { out.push_byte(s.byte(i)) };
+    for i in 0..s.len() { sz_add_byte(mut out, s.byte(i)) };
     out.into_vec()
 }
 
@@ -1909,7 +2145,7 @@ fn ws_read_vec(ws: [u8], at: u64, count: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(count);
     let i = 0u64;
     while i < count {
-        out.push_byte(ws[at + i]);
+        sz_add_byte(mut out, ws[at + i]);
         i = i + 1u64;
     };
     out.into_vec()
@@ -2003,7 +2239,7 @@ fn slot_matches_category(ws: [u8], index: u64, category: u64) -> bool {
 @export("clipboard_reset")
 pub fn clipboard_reset(mut ws: [u8]) {
     let header = std.bytes.Bytes.with_capacity(CLIP_HEADER);
-    for _ in 0..CLIP_HEADER { header.push_byte(0u8) };
+    for _ in 0..CLIP_HEADER { sz_add_byte(mut header, 0u8) };
     let _ = ws_write_slice(mut ws, CLIP_BASE, header.view_of(), CLIP_HEADER);
     ws_write_u64(mut ws, CLIP_BASE, 0u64);
     ws_write_u64(mut ws, CLIP_BASE + 8u64, 0u64);

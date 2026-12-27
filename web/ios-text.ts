@@ -2,8 +2,39 @@ import type {Paint} from './paint'
 import type {Attachment,Element,TextRun} from './ios-scene'
 import {canvas,drawing,oilCall,oilPin} from './ios-draw'
 import {fixed,points} from './ios-oil'
+import makeUnicodeCore from '../runtime/wasm/unicode-core.mjs'
 
 export type Span={text:string,font:string,color?:string,code?:boolean,strike?:boolean,attachment?:Attachment}
+export type UnicodeCompareFlags={caseInsensitive?:boolean,diacriticInsensitive?:boolean,numeric?:boolean}
+
+// Text measurement and editing use Foundation's UTF-16 code-unit offsets while
+// guest byte ranges are UTF-8. The pure Blood Unicode engine owns the mapping,
+// validation and property helpers for both coordinate systems.
+let core
+const unicode=()=>core??=makeUnicodeCore({})
+export const utf16Length=(text:string):number=>unicode().utf16_units(text)
+export const utf8Length=(text:string):number=>unicode().utf8_index_from_utf16(text,text.length)
+export const utf8IndexFromUTF16=(text:string,index:number):number=>unicode().utf8_index_from_utf16(text,index)
+export const utf16IndexFromUTF8=(text:string,offset:number):number=>unicode().utf16_index_from_byte(text,offset)
+export const sliceUTF16=(text:string,start:number,end:number):string=>unicode().utf16_slice(text,start,end)
+export const upperText=(text:string):string=>unicode().to_upper(text)
+export const lowerText=(text:string):string=>unicode().to_lower(text)
+export const foldText=(text:string):string=>unicode().case_fold(text)
+export const stripDiacritics=(text:string):string=>unicode().strip_diacritics(text)
+export const compareText=(left:string,right:string,flags:number|UnicodeCompareFlags=0):number=>{
+  const bits=typeof flags==='number'?flags
+    :(flags.caseInsensitive?1:0)|(flags.diacriticInsensitive?2:0)|(flags.numeric?4:0)
+  return unicode().compare_str(left,right,bits)
+}
+export const isLetter=(codePoint:number):boolean=>unicode().is_letter(codePoint)
+export const isDigit=(codePoint:number):boolean=>unicode().is_digit(codePoint)
+export const isWhitespace=(codePoint:number):boolean=>unicode().is_whitespace(codePoint)
+export const isCombining=(codePoint:number):boolean=>unicode().is_combining(codePoint)
+export const isUppercase=(codePoint:number):boolean=>unicode().is_uppercase(codePoint)
+export const isLowercase=(codePoint:number):boolean=>unicode().is_lowercase(codePoint)
+export const isAlphanumeric=(codePoint:number):boolean=>unicode().is_alphanumeric(codePoint)
+export const isPunctuation=(codePoint:number):boolean=>unicode().is_punctuation(codePoint)
+export const unicodeBlock=(codePoint:number):string=>unicode().unicode_block(codePoint)
 type Paragraph={width:number,height:number,spans:Span[],geometry:BigUint64Array,last:number,leading:number}
 export let textRevision=1
 let cache=new WeakMap<object,Map<string,Paragraph>>()

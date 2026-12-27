@@ -1,5 +1,18 @@
 import makePerformance from '../runtime/wasm/performance.mjs'
+import makeSiteStudioCore from '../runtime/wasm/site-studio-core.mjs'
 import type { Session } from './types'
+
+const studioCore = makeSiteStudioCore({})
+
+function jsonInput(value: unknown): string {
+  if (value === undefined) return 'null'
+  try {
+    const text = JSON.stringify(value)
+    return text === undefined ? 'null' : text
+  } catch {
+    return 'null'
+  }
+}
 
 // Browser callbacks identify opportunities to present a canvas. The browser
 // does not report whether the physical display scanned out that update.
@@ -9,16 +22,16 @@ export const delay = (ms: number) => new Promise<void>(resolve => setTimeout(res
 export const oilText = (bytes: Uint8Array, at: number, n: number) =>
   decodeURIComponent(Array.from(bytes.subarray(at, at + n), b => '%' + b.toString(16).padStart(2, '0')).join(''))
 
-export const FRAME_HISTORY_LIMIT = 60
-export const JANK_FRAME_MS = 20
-export const LONG_FRAME_MS = 33
-export const TARGET_60FPS_MS = 16.6
-export const TARGET_30FPS_MS = 33.3
+export const FRAME_HISTORY_LIMIT = Number(studioCore.frame_history_limit())
+export const JANK_FRAME_MS = Number(studioCore.jank_frame_ms())
+export const LONG_FRAME_MS = Number(studioCore.long_frame_ms())
+export const TARGET_60FPS_MS = Number(studioCore.target_60fps_ms())
+export const TARGET_30FPS_MS = Number(studioCore.target_30fps_ms())
 // Wave 8 frame-budget jank thresholds. The historical counters above stay
 // unchanged for compatibility with the agent protocol.
-export const JANK_16_7_MS = 16.7
-export const JANK_33_3_MS = 33.3
-export const FRAME_BUDGET_MS = 1000 / 60
+export const JANK_16_7_MS = Number(studioCore.jank_16_7_ms())
+export const JANK_33_3_MS = Number(studioCore.jank_33_3_ms())
+export const FRAME_BUDGET_MS = Number(studioCore.frame_budget_ms())
 
 export type FrameTier = 'good' | 'warn' | 'poor'
 
@@ -96,21 +109,18 @@ export function countJankFrames(samples: readonly number[]): FrameJankCounts {
   return computeJankCounts(samples)
 }
 
-export function computeJankCounts(samples: readonly number[]): FrameJankCounts {
-  let over16Frames = 0
-  let over33Frames = 0
+function validSamples(samples: readonly number[]): number[] {
+  const out: number[] = []
   for (const raw of samples) {
     const ms = Number(raw)
     if (!Number.isFinite(ms) || ms < 0) continue
-    if (ms > JANK_16_7_MS) over16Frames++
-    if (ms > JANK_33_3_MS) over33Frames++
+    out.push(ms)
   }
-  return {
-    jank16Frames: over16Frames,
-    jank33Frames: over33Frames,
-    over16Frames,
-    over33Frames,
-  }
+  return out
+}
+
+export function computeJankCounts(samples: readonly number[]): FrameJankCounts {
+  return JSON.parse(studioCore.compute_jank_counts(jsonInput(validSamples(samples)))) as FrameJankCounts
 }
 
 // Approximate the guest/paint/idle split for the frame-time ring buffer.
@@ -128,68 +138,15 @@ export function computeFrameBreakdown(
   budgetMs = FRAME_BUDGET_MS,
 ): FrameBreakdown {
   const budget = Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : FRAME_BUDGET_MS
-  let totalMs = 0
-  let guestMs = 0
-  let paintMs = 0
-  let idleMs = 0
-  let frames = 0
-  for (const raw of samples) {
-    const dt = Number(raw)
-    if (!Number.isFinite(dt) || dt < 0) continue
-    frames++
-    const paint = Math.min(dt * 0.25, 4)
-    const guest = Math.max(0, dt - paint)
-    const idle = Math.max(0, budget - dt)
-    guestMs += guest
-    paintMs += paint
-    idleMs += idle
-    totalMs += Math.max(dt, budget)
-  }
-  const pct = (value: number) => totalMs > 0 ? round2((value / totalMs) * 100) : 0
-  const guestPct = frames > 0 ? pct(guestMs) : 0
-  const paintPct = frames > 0 ? pct(paintMs) : 0
-  const idlePct = frames > 0 ? Math.max(0, round2(100 - guestPct - paintPct)) : 100
-  const jank = computeJankCounts(samples)
-  return {
-    frames,
-    budgetMs: round2(budget),
-    totalMs: round2(totalMs),
-    guestMs: round2(guestMs),
-    paintMs: round2(paintMs),
-    idleMs: round2(idleMs),
-    guestPct,
-    paintPct,
-    idlePct,
-    guest: guestPct,
-    paint: paintPct,
-    idle: idlePct,
-    jank16Frames: jank.jank16Frames,
-    jank33Frames: jank.jank33Frames,
-  }
+  return JSON.parse(studioCore.compute_frame_breakdown(jsonInput(validSamples(samples)), budget)) as FrameBreakdown
 }
-
-function csvCell(value: unknown): string {
-  if (value === null || value === undefined) return ''
-  if (Array.isArray(value)) return csvCell(value.join('|'))
-  const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
-  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
-}
-
-const CSV_COLUMNS = [
-  'timestamp', 'app', 'device', 'runtime', 'fps', 'avgFrameMs', 'p50FrameMs',
-  'p95FrameMs', 'maxFrameMs', 'jankFrames', 'jank16Frames', 'jank33Frames',
-  'longFrames', 'droppedFrames', 'totalFrames', 'guestBytes', 'jsHeapBytes',
-  'history',
-] as const
 
 export function performanceCsv(report: Record<string, unknown>): string {
-  const header = CSV_COLUMNS.join(',')
-  const row = CSV_COLUMNS.map(column => csvCell(report[column])).join(',')
-  return `${header}\r\n${row}\r\n`
+  return studioCore.performance_csv(jsonInput(report))
 }
 
 export function performanceJson(report: Record<string, unknown>): string {
-  return JSON.stringify(report, null, 2)
+  return studioCore.performance_json(jsonInput(report))
 }
 
 export const formatPerformanceCsv = performanceCsv
@@ -203,13 +160,11 @@ export const performanceReportJson = performanceJson
 export const computeJankFrameCounts = computeJankCounts
 
 export function buildPerformanceExport(report: Record<string, unknown>, format: 'csv' | 'json') {
-  const normalized = format === 'csv' ? 'csv' : 'json'
-  const stamp = String(report.timestamp || new Date().toISOString()).replace(/[:.]/g, '-')
-  return {
-    format: normalized,
-    filename: `performance-${stamp}.${normalized}`,
-    mimeType: normalized === 'csv' ? 'text/csv' : 'application/json',
-    content: normalized === 'csv' ? performanceCsv(report) : performanceJson(report),
+  return JSON.parse(studioCore.build_performance_export(jsonInput(report), String(format ?? ''), Date.now())) as {
+    format: string
+    filename: string
+    mimeType: string
+    content: string
   }
 }
 

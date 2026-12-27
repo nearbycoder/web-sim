@@ -1,6 +1,9 @@
 import type { Device, Display, Launch, Session } from './types'
 import { makeEngine } from '../runtime/engines.mjs'
+import makeWebDexCanvasCore from '../runtime/wasm/web-dex-canvas-core.mjs'
 import { micros, oilText } from './performance'
+
+const canvasCore = makeWebDexCanvasCore({})
 
 export function android(launch: Launch): Session {
   if (!('VideoDecoder' in window)) throw new Error('Android streaming needs WebCodecs. Use a current Chrome, Edge or Safari browser.')
@@ -47,8 +50,8 @@ export function android(launch: Launch): Session {
   function touch(event: PointerEvent) {
     const b = surface.getBoundingClientRect()
     const state = oil.android_pointer_event(event.type, event.button, event.pointerId,
-      Math.round((event.clientX - b.left) * 1024), Math.round((event.clientY - b.top) * 1024),
-      Math.round(b.width * 1024), Math.round(b.height * 1024))
+      canvasCore.pointer_axis(event.clientX, b.left), canvasCore.pointer_axis(event.clientY, b.top),
+      canvasCore.pointer_extent(b.width), canvasCore.pointer_extent(b.height))
     if (!state) return
     event.preventDefault()
     if (state >= 2) {
@@ -116,7 +119,7 @@ export function android(launch: Launch): Session {
       const dark = type === 'configuration' && value ? JSON.parse(value).dark : undefined
       sendBuf(oil.android_event(type, typeof dark === 'boolean', !!dark))
     },
-    touch(action, point) { oil.android_agent_touch(action, Math.round(point.x * 1000), Math.round(point.y * 1000), display.px, display.py) },
+    touch(action, point) { oil.android_agent_touch(action, canvasCore.agent_axis(point.x), canvasCore.agent_axis(point.y), display.px, display.py) },
     cancel() { oil.android_agent_cancel() },
     restart: () => sendRaw(oil.android_restart()),
     key: (code, up = false) => sendBuf(oil.android_key(code, up)),

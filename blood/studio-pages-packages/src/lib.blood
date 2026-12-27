@@ -1,0 +1,560 @@
+// Pure zero-unsafe, zero-host-import helpers for the hosted Studio pages.
+// Extracted from studio/pages/packages.ts and studio/pages/offline.ts:
+// hosted example catalog filtering and lookup, same-origin request and launch
+// path resolution, package extension/size checks, and offline cache/readiness
+// policy. No filesystem, network, DOM or host imports are used here.
+namespace studio_pages_packages;
+
+const CATALOG_ROW: u8 = 30u8;
+const CATALOG_FIELD: u8 = 31u8;
+const APK_LIMIT: u64 = 536870912u64;
+const IOS_LIMIT: u64 = 134217728u64;
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn eq_range_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end > data.len() { return false }
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn bytes_eq_range(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> bool {
+    if a_end < a_start || b_end < b_start || a_end > a.len() || b_end > b.len() { return false }
+    let n = a_end - a_start;
+    if n != b_end - b_start { return false }
+    for i in 0..n {
+        if a[a_start + i] != b[b_start + i] { return false }
+    };
+    true
+}
+
+fn put_byte(mut out: [u8], pos: u64, value: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = value;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn put_range(data: [u8], start: u64, end: u64, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let stop = if end > data.len() { data.len() } else { end };
+    let i = start;
+    while i < stop && p < out.len() {
+        out[p] = data[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+fn put_str(value: str, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    let i = 0u64;
+    while i < value.len() && p < out.len() {
+        out[p] = value.byte(i);
+        p = p + 1u64;
+        i = i + 1u64;
+    };
+    p
+}
+
+fn write_str(value: str, mut out: [u8]) -> u32 {
+    put_str(value, mut out, 0u64).to_u32()
+}
+
+fn write_range(data: [u8], start: u64, end: u64, mut out: [u8]) -> u32 {
+    put_range(data, start, end, mut out, 0u64).to_u32()
+}
+
+// ---- Hosted example catalog ------------------------------------------------
+
+fn field_bounds(data: [u8], row_start: u64, row_end: u64, field_index: u64) -> (u64, u64) {
+    let start = row_start;
+    let index = 0u64;
+    let i = row_start;
+    while i < row_end {
+        if data[i] == CATALOG_FIELD {
+            if index == field_index { return (start, i) }
+            index = index + 1u64;
+            start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    if index == field_index { (start, row_end) } else { (row_end, row_end) }
+}
+
+fn find_row_by_field(rows: [u8], field_index: u64, needle: [u8]) -> (u64, u64) {
+    if needle.len() == 0u64 { return (rows.len(), rows.len()) }
+    let row_start = 0u64;
+    while row_start < rows.len() {
+        let row_end = row_start;
+        while row_end < rows.len() && rows[row_end] != CATALOG_ROW { row_end = row_end + 1u64 };
+        if row_end > row_start {
+            let (field_start, field_end) = field_bounds(rows, row_start, row_end, field_index);
+            if field_end > field_start &&
+                bytes_eq_range(rows, field_start, field_end, needle, 0u64, needle.len()) {
+                return (row_start, row_end)
+            };
+        };
+        row_start = row_end + 1u64;
+    };
+    (rows.len(), rows.len())
+}
+
+fn ci_contains_range(hay: [u8], hs: u64, he: u64,
+                     needle: [u8], ns: u64, ne: u64) -> bool {
+    if ne <= ns { return true }
+    let nlen = ne - ns;
+    if he < hs || he - hs < nlen { return false }
+    let last = he - nlen;
+    let i = hs;
+    while i <= last {
+        let ok = true;
+        let j = 0u64;
+        while j < nlen {
+            if lower_byte(hay[i + j]) != lower_byte(needle[ns + j]) {
+                ok = false;
+                break;
+            };
+            j = j + 1u64;
+        };
+        if ok { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn row_matches_query(rows: [u8], row_start: u64, row_end: u64, query: [u8]) -> bool {
+    let qi = 0u64;
+    let qn = query.len();
+    while qi < qn {
+        while qi < qn && is_space_byte(query[qi]) { qi = qi + 1u64 };
+        if qi >= qn { break }
+        let token_start = qi;
+        while qi < qn && !is_space_byte(query[qi]) { qi = qi + 1u64 };
+        if !ci_contains_range(rows, row_start, row_end, query, token_start, qi) {
+            return false
+        };
+    };
+    true
+}
+
+@export("catalog_count")
+pub fn catalog_count(rows: [u8]) -> u64 {
+    let count = 0u64;
+    let row_start = 0u64;
+    while row_start < rows.len() {
+        let row_end = row_start;
+        while row_end < rows.len() && rows[row_end] != CATALOG_ROW { row_end = row_end + 1u64 };
+        if row_end > row_start { count = count + 1u64 };
+        row_start = row_end + 1u64;
+    };
+    count
+}
+
+@export("catalog_filter")
+pub fn catalog_filter(rows: [u8], query: [u8], mut out: [u8]) -> u32 {
+    let pos = 0u64;
+    let wrote = false;
+    let row_start = 0u64;
+    while row_start < rows.len() {
+        let row_end = row_start;
+        while row_end < rows.len() && rows[row_end] != CATALOG_ROW { row_end = row_end + 1u64 };
+        if row_end > row_start && row_matches_query(rows, row_start, row_end, query) {
+            if wrote { pos = put_byte(mut out, pos, CATALOG_ROW) };
+            pos = put_range(rows, row_start, row_end, mut out, pos);
+            wrote = true;
+        };
+        row_start = row_end + 1u64;
+    };
+    pos.to_u32()
+}
+
+@export("catalog_key_known")
+pub fn catalog_key_known(rows: [u8], key: [u8]) -> bool {
+    let (start, end) = find_row_by_field(rows, 0u64, key);
+    end > start
+}
+
+@export("catalog_file_known")
+pub fn catalog_file_known(rows: [u8], file: [u8]) -> bool {
+    let (start, end) = find_row_by_field(rows, 1u64, file);
+    end > start
+}
+
+@export("catalog_file_for")
+pub fn catalog_file_for(rows: [u8], key: [u8], mut out: [u8]) -> u32 {
+    let (start, end) = find_row_by_field(rows, 0u64, key);
+    if end <= start { return 0u32 }
+    let (field_start, field_end) = field_bounds(rows, start, end, 1u64);
+    put_range(rows, field_start, field_end, mut out, 0u64).to_u32()
+}
+
+@export("catalog_error")
+pub fn catalog_error(known: bool, mut out: [u8]) -> u32 {
+    if known { return write_str("", mut out) }
+    write_str("Unknown example.", mut out)
+}
+
+@export("catalog_changed_error")
+pub fn catalog_changed_error(matches: bool, mut out: [u8]) -> u32 {
+    if matches { return write_str("", mut out) }
+    write_str("The example version changed. Refresh Studio.", mut out)
+}
+
+// ---- Hosted request and launch URL resolution -----------------------------
+
+fn safe_archive_name(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 255u64 { return false }
+    if name[0] == 46u8 { return false }
+    let i = 0u64;
+    while i < n {
+        let c = name[i];
+        if c <= 32u8 || c == 127u8 { return false }
+        if c == 47u8 || c == 92u8 { return false }
+        if c == 63u8 || c == 35u8 || c == 37u8 { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+@export("site_request_policy")
+pub fn site_request_policy(mut out: [u8]) -> u32 {
+    write_str("{\"mode\":\"same-origin\",\"credentials\":\"omit\",\"redirect\":\"error\",\"referrerPolicy\":\"no-referrer\"}", mut out)
+}
+
+@export("example_request_path")
+pub fn example_request_path(file: [u8], mut out: [u8]) -> u32 {
+    if !safe_archive_name(file) || !package_supported(file) { return 0u32 }
+    let pos = put_str("../examples/", mut out, 0u64);
+    put_range(file, 0u64, file.len(), mut out, pos).to_u32()
+}
+
+@export("roots_request_path")
+pub fn roots_request_path(mut out: [u8]) -> u32 {
+    write_str("./roots.json", mut out)
+}
+
+@export("site_load_error")
+pub fn site_load_error(ok: bool, mut out: [u8]) -> u32 {
+    if ok { return write_str("", mut out) }
+    write_str("Could not load the example package. Reload the page and try again.", mut out)
+}
+
+fn safe_launch_identity(identity: [u8]) -> bool {
+    let n = identity.len();
+    if n == 0u64 || n > 256u64 { return false }
+    let i = 0u64;
+    while i < n {
+        let c = identity[i];
+        if c <= 32u8 || c >= 127u8 { return false }
+        if c == 47u8 || c == 92u8 || c == 63u8 || c == 35u8 || c == 37u8 { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+@export("launch_path")
+pub fn launch_path(identity: [u8], mut out: [u8]) -> u32 {
+    if !safe_launch_identity(identity) { return 0u32 }
+    let pos = put_str("pages/", mut out, 0u64);
+    put_range(identity, 0u64, identity.len(), mut out, pos).to_u32()
+}
+
+@export("build_engine_error")
+pub fn build_engine_error(engine: [u8], mut out: [u8]) -> u32 {
+    if eq_str(engine, "APK") || eq_str(engine, "IPA") { return write_str("", mut out) }
+    write_str("Choose an Android APK or an iOS device build.", mut out)
+}
+
+@export("build_platform")
+pub fn build_platform(engine: [u8], mut out: [u8]) -> u32 {
+    if eq_str(engine, "APK") { return write_str("android", mut out) }
+    if eq_str(engine, "IPA") { return write_str("ios", mut out) }
+    write_str("", mut out)
+}
+
+@export("build_format")
+pub fn build_format(engine: [u8], mut out: [u8]) -> u32 {
+    if eq_str(engine, "APK") { return write_str("apk", mut out) }
+    if eq_str(engine, "IPA") { return write_str("ipa", mut out) }
+    write_str("", mut out)
+}
+
+@export("archive_identity")
+pub fn archive_identity(engine: [u8], apk: [u8], ipa: [u8], app_zip: [u8], mut out: [u8]) -> u32 {
+    if eq_str(engine, "APK") { return write_range(apk, 0u64, apk.len(), mut out) }
+    if eq_str(engine, "IPA") {
+        if ipa.len() > 0u64 { return write_range(ipa, 0u64, ipa.len(), mut out) }
+        return write_range(app_zip, 0u64, app_zip.len(), mut out)
+    };
+    write_str("", mut out)
+}
+
+@export("archive_identity_error")
+pub fn archive_identity_error(identity: [u8], mut out: [u8]) -> u32 {
+    if identity.len() > 0u64 { return write_str("", mut out) }
+    write_str("The archive could not be verified.", mut out)
+}
+
+@export("archive_sha256")
+pub fn archive_sha256(from_file: bool, revision: [u8], sample_sha: [u8], mut out: [u8]) -> u32 {
+    if from_file { return write_range(revision, 0u64, revision.len(), mut out) }
+    write_range(sample_sha, 0u64, sample_sha.len(), mut out)
+}
+
+@export("launch_matches")
+pub fn launch_matches(has_pending: bool, pending_id: [u8], launch_id: [u8]) -> bool {
+    has_pending && bytes_eq_range(pending_id, 0u64, pending_id.len(),
+        launch_id, 0u64, launch_id.len())
+}
+
+@export("launch_error")
+pub fn launch_error(has_pending: bool, pending_id: [u8], launch_id: [u8], mut out: [u8]) -> u32 {
+    if launch_matches(has_pending, pending_id, launch_id) { return write_str("", mut out) }
+    write_str("This launch has been replaced.", mut out)
+}
+
+// ---- Package extension and size checks ------------------------------------
+
+fn ends_ci(path: [u8], suffix: str) -> bool {
+    let n = suffix.len();
+    if path.len() < n || n == 0u64 { return false }
+    let off = path.len() - n;
+    if off == 0u64 { return false }
+    let prev = path[off - 1u64];
+    if prev == 47u8 || prev == 92u8 { return false }
+    for i in 0..n {
+        if lower_byte(path[off + i]) != lower_byte(suffix.byte(i)) { return false }
+    };
+    true
+}
+
+fn kind_code_filename(path: [u8]) -> u64 {
+    let n = path.len();
+    if n < 4u64 { return 0u64 }
+    if path[n - 4u64] != 46u8 { return 0u64 }
+    let a = lower_byte(path[n - 3u64]);
+    let b = lower_byte(path[n - 2u64]);
+    let c = lower_byte(path[n - 1u64]);
+    if a == 105u8 && b == 112u8 && c == 97u8 { return 2u64 }
+    if a == 97u8 && b == 112u8 && c == 107u8 { return 1u64 }
+    if a == 122u8 && b == 105u8 && c == 112u8 &&
+        (ends_ci(path, ".app.zip") || ends_ci(path, "-ios-unsigned.zip")) {
+        return 3u64
+    };
+    0u64
+}
+
+fn kind_code(value: [u8]) -> u64 {
+    if eq_str(value, "APK") || eq_str(value, "apk") { return 1u64 }
+    if eq_str(value, "IPA") || eq_str(value, "ipa") { return 2u64 }
+    if eq_str(value, "APP") || eq_str(value, "app") { return 3u64 }
+    kind_code_filename(value)
+}
+
+@export("package_kind")
+pub fn package_kind(name: [u8], mut out: [u8]) -> u32 {
+    let code = kind_code_filename(name);
+    if code == 1u64 { return write_str("APK", mut out) }
+    if code == 2u64 { return write_str("IPA", mut out) }
+    if code == 3u64 { return write_str("APP", mut out) }
+    write_str("", mut out)
+}
+
+@export("package_supported")
+pub fn package_supported(name: [u8]) -> bool {
+    kind_code_filename(name) > 0u64
+}
+
+@export("file_extension")
+pub fn file_extension(name: [u8], mut out: [u8]) -> u32 {
+    let n = name.len();
+    if n == 0u64 { return 0u32 }
+    let sep = 0u64;
+    let i = 0u64;
+    while i < n {
+        if name[i] == 47u8 || name[i] == 92u8 { sep = i + 1u64 };
+        i = i + 1u64;
+    };
+    if sep >= n { return 0u32 }
+    let dot = n;
+    let j = sep;
+    while j < n {
+        if name[j] == 46u8 { dot = j };
+        j = j + 1u64;
+    };
+    if dot == n || dot == sep || dot + 1u64 == n { return 0u32 }
+    let pos = 0u64;
+    let k = dot + 1u64;
+    while k < n && pos < out.len() {
+        out[pos] = lower_byte(name[k]);
+        pos = pos + 1u64;
+        k = k + 1u64;
+    };
+    pos.to_u32()
+}
+
+@export("package_extension")
+pub fn package_extension(name: [u8], mut out: [u8]) -> u32 {
+    let code = kind_code_filename(name);
+    if code == 1u64 { return write_str("apk", mut out) }
+    if code == 2u64 { return write_str("ipa", mut out) }
+    if code == 3u64 {
+        if ends_ci(name, ".app.zip") { return write_str("app.zip", mut out) }
+        if ends_ci(name, "-ios-unsigned.zip") { return write_str("ios-unsigned.zip", mut out) }
+    };
+    write_str("", mut out)
+}
+
+@export("package_limit")
+pub fn package_limit(kind_or_name: [u8]) -> u64 {
+    let code = kind_code(kind_or_name);
+    if code == 1u64 { return APK_LIMIT }
+    if code == 2u64 || code == 3u64 { return IOS_LIMIT }
+    0u64
+}
+
+fn size_finite_nonneg(size: f64) -> bool {
+    size == size && size < 1.0e308f64 && size > -1.0e308f64 && size >= 0.0f64
+}
+
+@export("package_size_ok")
+pub fn package_size_ok(kind_or_name: [u8], size: f64) -> bool {
+    let code = kind_code(kind_or_name);
+    if code == 0u64 || !size_finite_nonneg(size) { return false }
+    if code == 1u64 { return size <= 536870912.0f64 }
+    size <= 134217728.0f64
+}
+
+fn package_size_error_text(code: u64, size: f64) -> str {
+    if code == 0u64 {
+        return "Select an Android .apk or an unencrypted iOS device build (.ipa, .app.zip or -iOS-unsigned.zip)."
+    }
+    if size != size { return "" }
+    if code == 1u64 && size > 536870912.0f64 { return "This APK exceeds 512 MiB." }
+    if code == 2u64 && size > 134217728.0f64 { return "This IPA exceeds 128 MiB." }
+    if code == 3u64 && size > 134217728.0f64 { return "This iOS app ZIP exceeds 128 MiB." }
+    ""
+}
+
+@export("package_size_error")
+pub fn package_size_error(kind_or_name: [u8], size: f64, mut out: [u8]) -> u32 {
+    write_str(package_size_error_text(kind_code(kind_or_name), size), mut out)
+}
+
+@export("package_error")
+pub fn package_error(name: [u8], size: f64, mut out: [u8]) -> u32 {
+    write_str(package_size_error_text(kind_code(name), size), mut out)
+}
+
+// ---- Offline host, cache and readiness policy -----------------------------
+
+@export("offline_profile_id")
+pub fn offline_profile_id(mut out: [u8]) -> u32 {
+    write_str("studio-pages", mut out)
+}
+
+@export("offline_error_code")
+pub fn offline_error_code() -> i64 {
+    0i64 - 1009i64
+}
+
+@export("offline_socket_error")
+pub fn offline_socket_error(mut out: [u8]) -> u32 {
+    write_str("The Studio guest is offline.", mut out)
+}
+
+@export("offline_webview_error")
+pub fn offline_webview_error(mut out: [u8]) -> u32 {
+    write_str("Embedded web views require the desktop simulator.", mut out)
+}
+
+@export("offline_local_program_error")
+pub fn offline_local_program_error(mut out: [u8]) -> u32 {
+    write_str("Choose the app file again.", mut out)
+}
+
+@export("offline_cache_key")
+pub fn offline_cache_key(bundle: [u8], revision: [u8], sha256: [u8], mut out: [u8]) -> u32 {
+    let p0 = put_str("studio-pages|", mut out, 0u64);
+    let p1 = put_range(bundle, 0u64, bundle.len(), mut out, p0);
+    let p2 = put_byte(mut out, p1, 124u8);
+    let p3 = put_range(revision, 0u64, revision.len(), mut out, p2);
+    let p4 = put_byte(mut out, p3, 124u8);
+    let p5 = put_range(sha256, 0u64, sha256.len(), mut out, p4);
+    p5.to_u32()
+}
+
+@export("offline_cache_entry")
+pub fn offline_cache_entry(manifest: [u8], key: [u8]) -> bool {
+    if key.len() == 0u64 { return false }
+    let line_start = 0u64;
+    while line_start <= manifest.len() {
+        let line_end = line_start;
+        while line_end < manifest.len() && manifest[line_end] != 10u8 {
+            line_end = line_end + 1u64;
+        };
+        if line_end > line_start &&
+            bytes_eq_range(manifest, line_start, line_end, key, 0u64, key.len()) {
+            return true
+        };
+        if line_end >= manifest.len() { break }
+        line_start = line_end + 1u64;
+    };
+    false
+}
+
+@export("offline_cache_add")
+pub fn offline_cache_add(manifest: [u8], key: [u8], mut out: [u8]) -> u32 {
+    if key.len() == 0u64 || offline_cache_entry(manifest, key) {
+        return write_range(manifest, 0u64, manifest.len(), mut out)
+    };
+    let pos = put_range(manifest, 0u64, manifest.len(), mut out, 0u64);
+    let pos2 = if manifest.len() > 0u64 { put_byte(mut out, pos, 10u8) } else { pos };
+    put_range(key, 0u64, key.len(), mut out, pos2).to_u32()
+}
+
+@export("offline_cache_ready")
+pub fn offline_cache_ready(manifest: [u8], bundle: [u8], revision: [u8],
+                           sha256: [u8]) -> bool {
+    let key_buffer = [0u8; 512];
+    let key_len = offline_cache_key(bundle, revision, sha256, mut key_buffer);
+    offline_cache_entry(manifest, key_buffer[0..key_len.to_u64()])
+}
+
+@export("offline_cache_record")
+pub fn offline_cache_record(manifest: [u8], bundle: [u8], revision: [u8],
+                            sha256: [u8], mut out: [u8]) -> u32 {
+    let key_buffer = [0u8; 512];
+    let key_len = offline_cache_key(bundle, revision, sha256, mut key_buffer);
+    offline_cache_add(manifest, key_buffer[0..key_len.to_u64()], mut out)
+}
+
+@export("offline_readiness")
+pub fn offline_readiness(cached: bool, verified: bool, engine_ok: bool, mut out: [u8]) -> u32 {
+    if !cached { return write_str("cache-missing", mut out) }
+    if !engine_ok { return write_str("engine-unsupported", mut out) }
+    if !verified { return write_str("cache-unverified", mut out) }
+    write_str("ready", mut out)
+}

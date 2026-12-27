@@ -12,8 +12,21 @@ import { photosUIHostNames } from './photosui.mjs'
 import { cryptoKitHostNames } from './cryptokit.mjs'
 import { networkHostNames } from './network.mjs'
 import { pencilKitMessage } from './pencilkit.mjs'
+import makeHostedCore from '../wasm/ios-hosted-core.mjs'
 
 export const uiClasses=makeUI()
+const hostedCore=makeHostedCore()
+const ROLE_VIEW=1,ROLE_GESTURE=2,ROLE_LAYER=64,ROLE_RECEIVER=512
+const classRoleCache=new Map()
+function classRoles(name) {
+  if(typeof name!=='string')return 0
+  let mask=classRoleCache.get(name)
+  if(mask===undefined) {
+    mask=hostedCore.class_role_mask(name)
+    if(classRoleCache.size<2048)classRoleCache.set(name,mask)
+  }
+  return mask
+}
 
 const extraViewClasses=new Set([
   'UISwitch','UISlider','UISegmentedControl','UIActivityIndicatorView','UIProgressView',
@@ -40,7 +53,7 @@ export function hostedHost(g,pin,get) {
   return {
     view_class:cls=>{
       const name=g.objName(cls)
-      return uiClasses.view_class(name)||extraViewClasses.has(name)
+      return (classRoles(name)&ROLE_VIEW)!==0||uiClasses.view_class(name)||extraViewClasses.has(name)
     },
     ui_class_info:cls=>pin(g.uiClassInfo(cls)),
     register_class:(cls,i)=>{
@@ -57,10 +70,14 @@ export function hostedHost(g,pin,get) {
       if(active)g.activeConstraints.add(id)
       else g.activeConstraints.delete(id)
     },
-    return_double_ref:i=>{const v=get(i);g.double(0,typeof v==='number'&&Number.isFinite(v)?v:0)},
+    return_double_ref:i=>{
+      const v=get(i)
+      g.double(0,typeof v==='number'?hostedCore.finite_or_zero(v):0)
+    },
     return_float_ref:i=>{
-      const v=get(i),n=typeof v==='number'&&Number.isFinite(v)?v:0
-      g.reg('S0',BigInt(new Uint32Array(new Float32Array([n]).buffer)[0]))
+      const v=get(i)
+      const bits=typeof v==='number'?hostedCore.float_bits(v):0
+      g.reg('S0',BigInt(bits))
     },
   }
 }
@@ -68,7 +85,7 @@ export function hostedHost(g,pin,get) {
 export function registerHostedView(g,cls) {
   return g.foundation.run('register_view',cls,g.image.base,g.image.image.length)
 }
-export function hostedReceiver(name) {return uiClasses.hosted_receiver(name)||extraHostedReceivers.has(name)}
+export function hostedReceiver(name) {return (classRoles(name)&ROLE_RECEIVER)!==0||uiClasses.hosted_receiver(name)||extraHostedReceivers.has(name)}
 // A custom scene's class object is an address in the app, and a named
 // node's Objective-C class can differ from its SpriteKit name. Let the
 // framework resolve those receivers using the same class map as UIKit.
@@ -78,7 +95,7 @@ export function motionMessage(g,obj,name,selector) {
       (g.uiKit?.classes??g.hostedClasses)?.has(obj)) {
     if(spriteKitMessage(g,obj,selector))return true
   }
-  if((animationHostNames.has(base)||base==='CALayer'||base==='CAGradientLayer'||base==='CAShapeLayer'||base==='CATextLayer')&&
+  if((animationHostNames.has(base)||(classRoles(base)&ROLE_LAYER)!==0||base==='CALayer'||base==='CAGradientLayer'||base==='CAShapeLayer'||base==='CATextLayer')&&
       animationMessage(g,obj,selector)) {
     // Preserve the run-loop registration visible to hosted UIKit clients.
     if(base==='CADisplayLink'&&(selector==='addToRunLoop:forMode:'||selector==='invalidate'))
@@ -92,8 +109,9 @@ export function hostedMessage(g,obj,selector) {
   const kind=g.objects.get(obj)?.base??name
   if((kind==='PKCanvasView'||kind==='PKToolPicker'||kind==='PKDrawing'||kind==='PKInkingTool'||kind==='PKEraserTool'||kind==='PKTool')&&pencilKitMessage(g,obj,kind,selector))return
   if(motionMessage(g,obj,name,selector))return
-  const isView=uiClasses.view_class(name)||extraViewClasses.has(name)||uiClasses.view_class(kind)||extraViewClasses.has(kind)
-  const isGesture=uiClasses.gesture_class(name)||uiClasses.gesture_class(kind)
+  const nameRoles=classRoles(name),kindRoles=classRoles(kind)
+  const isView=(nameRoles&ROLE_VIEW)!==0||uiClasses.view_class(name)||extraViewClasses.has(name)||(kindRoles&ROLE_VIEW)!==0||uiClasses.view_class(kind)||extraViewClasses.has(kind)
+  const isGesture=(nameRoles&ROLE_GESTURE)!==0||(kindRoles&ROLE_GESTURE)!==0||uiClasses.gesture_class(name)||uiClasses.gesture_class(kind)
   if(!g.foundation.run('hosted_message',obj,name,selector,isView,isGesture))return false
 }
 

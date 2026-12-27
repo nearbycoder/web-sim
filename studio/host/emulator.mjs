@@ -1,4 +1,7 @@
 import { WebSocketServer } from 'ws'
+import makeStudioHostDevice from '../../runtime/wasm/studio-host-device.mjs'
+
+const hostDevice=makeStudioHostDevice({})
 
 const defaults={
   start:async options=>(await import('../device/emulator.mjs')).startEmulator(options),
@@ -16,7 +19,7 @@ export function emulatorRoutes(store,devices,{start=defaults.start,display=defau
   function connect(ws){
     const controller=new AbortController(),{signal}=controller
     let emulator,grants,screen,packageId,inflight,closing
-    let idle=setTimeout(()=>finish('Start request timed out.'),10000)
+    let idle=setTimeout(()=>finish(hostDevice.emulator_error('start_timeout')),hostDevice.emulator_start_timeout_ms())
     const send=data=>{
       if(!signal.aborted&&ws.readyState===1)ws.send(Buffer.isBuffer(data)?data:JSON.stringify(data))
     }
@@ -40,16 +43,21 @@ export function emulatorRoutes(store,devices,{start=defaults.start,display=defau
       return closing
     }
     async function command(body,binary){
-      if(binary)throw new Error('Expected a JSON command.')
+      if(binary)throw new Error(hostDevice.emulator_error('binary'))
       const msg=JSON.parse(body.toString())
       const {action}=msg
-      if(action==='start'||action==='install'){
-        if(msg.confirm!==true||typeof msg.id!=='string'||Object.keys(msg).length!==3)
-          throw new Error('Explicit confirmation and a build are required.')
+      const actionText=typeof action==='string'?action:''
+      const kind=hostDevice.emulator_action_kind(actionText)
+      if(kind===1||kind===2){
+        if(!hostDevice.emulator_request_valid(msg.confirm===true,
+          typeof msg.id==='string',Object.keys(msg).length))
+          throw new Error(hostDevice.emulator_error('request'))
         const build=store.get(msg.id)
-        if(build.format!=='apk'||build.platform!=='android')throw new Error('Build an Android debug APK first.')
-        if(action==='start'){
-          if(reserved||emulator)throw new Error('A Studio emulator is already running. Close it first.')
+        if(!hostDevice.emulator_build_valid(build.format??'',build.platform??''))
+          throw new Error(hostDevice.emulator_error('build'))
+        if(kind===1){
+          if(!hostDevice.emulator_start_allowed(!!reserved,!!emulator))
+            throw new Error(hostDevice.emulator_error('start'))
           reserved=session
           packageId=build.app.id
           send({type:'progress',message:'Starting Android SDK emulator…'})
@@ -57,7 +65,8 @@ export function emulatorRoutes(store,devices,{start=defaults.start,display=defau
           signal.throwIfAborted()
           grants=devices.manage(emulator)
         }
-        if(!grants||build.app.id!==packageId)throw new Error('Use a new emulator for a different app.')
+        if(!hostDevice.emulator_package_allowed(!!grants,build.app.id===packageId))
+          throw new Error(hostDevice.emulator_error('package'))
         send({type:'progress',message:'Installing '+build.app.name+'…'})
         const result=await grants.install(msg.id,signal)
         signal.throwIfAborted()
@@ -65,34 +74,37 @@ export function emulatorRoutes(store,devices,{start=defaults.start,display=defau
         send({type:'ready',name:emulator.name,...result})
         return
       }
-      if(!screen)throw new Error('Start an emulator before sending input.')
+      if(!hostDevice.emulator_input_allowed(!!screen))
+        throw new Error(hostDevice.emulator_error('input'))
       try{
-        if(action==='frame')send(await screen.frame())
-        else if(action==='logs'){
-          if(Object.keys(msg).length!==1)throw new Error('Log requests cannot select a device or app.')
+        if(kind===3)send(await screen.frame())
+        else if(kind===4){
+          if(!hostDevice.emulator_log_request_valid(Object.keys(msg).length))
+            throw new Error(hostDevice.emulator_error('log'))
           // The authenticated session, never the browser message, identifies
           // the Android package. Do not persist log snapshots or forward to agents.
           const {lines,truncated}=await logs({emulator,app:{id:packageId},signal})
           send({type:'logs',lines,truncated})
         }
-        else if(action==='input'){
+        else if(kind===5){
           await screen.input(msg.input)
           send({type:'accepted'})
-        }else throw new Error('Unknown emulator command.')
+        }else throw new Error(hostDevice.emulator_error('unknown'))
       }catch(e){
-        if(action==='logs'&&e.code==='APP_LOGS_UNAVAILABLE'){
+        if(kind===4&&hostDevice.emulator_logs_unavailable(e.code??'')){
           send({type:'logs',lines:[],message:e.message})
           return
         }
-        if(!['APP_NOT_FOREGROUND','FRAME_REQUIRED','INVALID_INPUT'].includes(e.code))throw e
+        if(!hostDevice.emulator_wait_code(e.code??''))throw e
         send({type:'wait',code:e.code,message:e.message})
       }
     }
     ws.on('message',(body,binary)=>{
       if(signal.aborted)return
-      if(inflight||ws.bufferedAmount>1024*1024)return void finish('Wait for the previous command to complete.')
+      if(hostDevice.emulator_inflight_blocked(!!inflight,ws.bufferedAmount))
+        return void finish(hostDevice.emulator_error('inflight'))
       clearTimeout(idle)
-      idle=setTimeout(()=>finish('Emulator stopped after 10 minutes of inactivity.'),600000)
+      idle=setTimeout(()=>finish(hostDevice.emulator_error('idle')),hostDevice.emulator_idle_ms())
       inflight=command(body,binary)
       void inflight.then(()=>{inflight=undefined},e=>{inflight=undefined;if(!signal.aborted)void finish(e.message)})
     })
@@ -101,7 +113,7 @@ export function emulatorRoutes(store,devices,{start=defaults.start,display=defau
   }
   return {
     upgrade(req,socket,head){
-      if(closed||server.clients.size>=3)return socket.destroy()
+      if(!hostDevice.emulator_upgrade_allowed(closed,server.clients.size))return socket.destroy()
       server.handleUpgrade(req,socket,head,connect)
     },
     async close(){

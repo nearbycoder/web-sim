@@ -7,6 +7,9 @@ import {createElement,Smartphone,Bot,Play,ChevronDown,ChevronsUpDown,Download,Sm
   CircleAlert,Clock,ArrowDownToLine,FolderPlus,Globe,CloudOff,HardDrive,MonitorSmartphone,Timer,CalendarCheck2,
   PanelBottom,MessageSquare,BookOpen,MousePointerClick,Tablets,Info,MoveRight,FileText,FileJson,Save,LockKeyhole,
   Bug,StepForward,Power,SlidersHorizontal,FilePenLine,ShieldCheck,CalendarDays} from 'lucide'
+import makeStudioUiPanels from '../../runtime/wasm/studio-ui-panels.mjs'
+
+const uiPanels = makeStudioUiPanels({})
 
 const icons={Smartphone,Bot,Play,ChevronDown,ChevronsUpDown,Download,SmartphoneCharging,Ellipsis,
   Folder,FolderOpen,CodeXml,FilePlus2,PanelLeftClose,PanelLeft,Plus,FolderGit2,Waypoints,Search,
@@ -18,8 +21,34 @@ const icons={Smartphone,Bot,Play,ChevronDown,ChevronsUpDown,Download,SmartphoneC
   PanelBottom,MessageSquare,BookOpen,MousePointerClick,Tablets,Info,MoveRight,FileText,FileJson,Save,LockKeyhole,
   Bug,StepForward,Power,SlidersHorizontal,FilePenLine,ShieldCheck,CalendarDays}
 export type Icon=keyof typeof icons
+export type ViewModeName='phone'|'mobile'|'compact'|'medium'|'wide'
+export type ViewLayout={mode:number,modeName:ViewModeName,filesWidth:number,previewPercent:number,
+  consoleHeight:number,topHeight:number,mobile:boolean,compact:boolean}
 export const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T
 export const btn=(id:string)=>$<HTMLButtonElement>(id)
+export const viewMode=(width:number)=>uiPanels.view_mode(width)
+export const viewModeName=(width:number)=>uiPanels.view_mode_name(width) as ViewModeName
+export function viewLayout(width:number,height:number):ViewLayout {
+  const short=uiPanels.view_layout(width,height)
+  const fields=short.split('\t')
+  return {mode:Number(fields[0]),modeName:fields[1] as ViewModeName,filesWidth:Number(fields[2]),
+    previewPercent:Number(fields[3]),consoleHeight:Number(fields[4]),topHeight:Number(fields[5]),
+    mobile:fields[6]==='1',compact:fields[7]==='1'}
+}
+export const filesWidth=(width:number)=>uiPanels.view_files_width(width)
+export const previewPercent=(width:number)=>uiPanels.view_preview_percent(width)
+export const consoleHeight=(height:number,width:number)=>uiPanels.view_console_height(height,width)
+export const mobileLayout=(width:number)=>uiPanels.view_mobile(width)
+export const compactLayout=(width:number)=>uiPanels.view_compact(width)
+export const viewPage=(page:string)=>uiPanels.view_page_code(page)
+export const visiblePanel=(width:number,page:number)=>uiPanels.view_visible_panel(width,page)
+export const menuLeft=(anchorLeft:number,menuWidth:number,viewportWidth:number)=>
+  uiPanels.menu_left(anchorLeft,menuWidth,viewportWidth)
+export const menuTop=(anchorBottom:number,menuHeight:number,viewportHeight:number)=>
+  uiPanels.menu_top(anchorBottom,menuHeight,viewportHeight)
+export const previewScale=(stageWidth:number,stageHeight:number,displayWidth:number,displayHeight:number,zoom=1)=>
+  uiPanels.view_preview_scale(stageWidth,stageHeight,displayWidth,displayHeight,zoom)
+export const previewRadius=(radius:number,scale:number)=>uiPanels.view_preview_radius(radius,scale)
 export function el<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text='') {
   const item=document.createElement(tag)
   if(cls)item.className=cls
@@ -32,6 +61,7 @@ export function icon(name:Icon){
   return svg
 }
 export function setup(){
+  if(document.documentElement&&typeof innerWidth==='number')document.documentElement.dataset.viewMode=viewModeName(innerWidth)
   for(const mark of document.querySelectorAll<HTMLElement>('[data-icon]'))mark.replaceWith(icon(mark.dataset.icon as Icon))
   for(const button of document.querySelectorAll<HTMLButtonElement>('.icon[title]'))button.ariaLabel=button.title
 }
@@ -118,13 +148,13 @@ export function ask(title:string,description:string,yes:string,style='primary') 
     submit(yes,()=>{dialog.removeEventListener('close',onclose);resolve(true)},style)
   })
 }
-export function option(title:string,description:string,glyph:Icon,task:Task) {
+export function option(title:string,description:string,glyph:Icon,task:Task,parent:HTMLElement=detail) {
   const b=button('',task,glyph,'option')
   const label=el('span')
   label.append(el('strong','',title))
   if(description)label.append(el('small','',description))
   b.append(label,icon('ChevronRight'))
-  detail.append(b)
+  parent.append(b)
   return b
 }
 export function input(title:string,value='',placeholder='') {
@@ -160,8 +190,8 @@ export function menu(anchor:HTMLElement,items:([string,Icon,Task,boolean?]|null)
   box.addEventListener('toggle',()=>{if(!box.matches(':popover-open'))box.remove()})
   const target=anchor.getBoundingClientRect()
   box.showPopover()
-  box.style.left=Math.max(8,Math.min(innerWidth-box.offsetWidth-8,target.left))+'px'
-  box.style.top=Math.max(8,Math.min(innerHeight-box.offsetHeight-8,target.bottom+4))+'px'
+  box.style.left=menuLeft(target.left,box.offsetWidth,innerWidth)+'px'
+  box.style.top=menuTop(target.bottom,box.offsetHeight,innerHeight)+'px'
   box.querySelector<HTMLButtonElement>('button:enabled')?.focus({preventScroll:true})
   box.onkeydown=e=>{
     if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return

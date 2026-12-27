@@ -1,3 +1,4 @@
+import makeCodecs from '../wasm/ios-codecs.mjs'
 import {
   getEnvironment,
   guestNowMs,
@@ -29,18 +30,41 @@ export const calendarInput = (g, text) => serviceValue(g, services.calendar_inpu
 export const calendarWallValue = (g, milliseconds) => serviceValue(g, services.calendar_wall_value, milliseconds)
 export const calendarNextDay = (g, seconds) => serviceValue(g, services.calendar_next_day, seconds)
 
+const codecs = makeCodecs({})
+const invalidTimestamp = codecs.invalid_timestamp()
+
 function isLeapYear(year) {
-  return (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0)
+  if (!Number.isSafeInteger(year)) return (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0)
+  return codecs.is_leap_year(year)
 }
 
 function daysInMonth(year, month) {
-  if (month === 2) return isLeapYear(year) ? 29 : 28
-  if (month === 4 || month === 6 || month === 9 || month === 11) return 30
-  return 31
+  if (!Number.isSafeInteger(year) || !Number.isSafeInteger(month)) {
+    if (month === 2) return isLeapYear(year) ? 29 : 28
+    if (month === 4 || month === 6 || month === 9 || month === 11) return 30
+    return 31
+  }
+  const days = codecs.days_in_month(year, month)
+  if (days) return days
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31
 }
 
 function weekdayOf(year, month, day) {
+  if (Number.isSafeInteger(year) && Number.isSafeInteger(month) && Number.isSafeInteger(day)) {
+    const weekday = codecs.weekday_of(year, month, day)
+    if (weekday) return weekday
+  }
   return new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 1
+}
+
+function civilMs(year, month, day, hour = 0, minute = 0, second = 0) {
+  if (Number.isSafeInteger(year) && Number.isSafeInteger(month) && Number.isSafeInteger(day) &&
+      Number.isSafeInteger(hour) && Number.isSafeInteger(minute) && Number.isSafeInteger(second) &&
+      year >= 1 && year <= 9999) {
+    const ms = codecs.date_to_epoch_ms(year, month, day, hour, minute, second, 0)
+    if (ms !== invalidTimestamp) return ms
+  }
+  return Date.UTC(year, month - 1, day, hour, minute, second)
 }
 
 function zonedCivil(ms, zone) {
@@ -58,11 +82,11 @@ function zonedCivil(ms, zone) {
 }
 
 function localToUtcChecked(year, month, day, hour, minute, second, zone) {
-  const target = Date.UTC(year, month - 1, day, hour, minute, second)
+  const target = civilMs(year, month, day, hour, minute, second)
   const adjust = guess => {
     const p = zonedCivil(guess, zone)
     if (!p) return NaN
-    const seen = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+    const seen = civilMs(p.year, p.month, p.day, p.hour, p.minute, p.second)
     return guess - (seen - target)
   }
   const g1 = adjust(target)
@@ -78,6 +102,12 @@ function localToUtcChecked(year, month, day, hour, minute, second, zone) {
 }
 
 function addDaysCivil(y, mo, d, delta) {
+  if (Number.isSafeInteger(y) && Number.isSafeInteger(mo) && Number.isSafeInteger(d) &&
+      Number.isSafeInteger(delta) && y >= 1 && y <= 9999 && mo >= 1 && mo <= 12 &&
+      d >= 1 && d <= daysInMonth(y, mo)) {
+    const days = codecs.days_from_civil(y, mo, d) + delta
+    return [codecs.civil_year(days), codecs.civil_month(days), codecs.civil_day(days)]
+  }
   const dt = new Date(Date.UTC(y, mo - 1, d + delta))
   return [dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate()]
 }
@@ -109,8 +139,7 @@ export function nextCalendarDate(parts, timeZone, afterMs) {
 
   // Reject impossible month/day combinations immediately (e.g. Feb 30, Apr 31, non-leap Feb 29).
   if (month !== undefined && day !== undefined) {
-    const maxDay = month === 2 ? (year !== undefined ? (isLeapYear(year) ? 29 : 28) : 29)
-      : (month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31)
+    const maxDay = month === 2 && year === undefined ? 29 : daysInMonth(year === undefined ? 2000 : year, month)
     if (day > maxDay) return 0
   }
 
@@ -240,10 +269,27 @@ export function calendarHost(g,pin,get) {
       return ms>0?pin(ms):0
     },
     parse_date:i=>{
-      const value=Date.parse(get(i))
-      return Number.isFinite(value)?pin(value):0
+      const value=get(i)
+      const parsed=Date.parse(value)
+      if(Number.isFinite(parsed)&&typeof value==='string') {
+        try {
+          const codecValue=codecs.parse_iso8601(value)
+          if(codecValue===parsed) return pin(codecValue)
+        } catch {}
+      }
+      return Number.isFinite(parsed)?pin(parsed):0
     },
-    iso_utc:i=>pin(new Date(get(i)).toISOString()),
+    iso_utc:i=>{
+      const value=get(i)
+      const iso=new Date(value).toISOString()
+      if(Number.isSafeInteger(value)) {
+        try {
+          const codecIso=codecs.format_iso8601(value)
+          if(codecIso&&codecIso===iso) return pin(codecIso)
+        } catch {}
+      }
+      return pin(iso)
+    },
     local_setting:key=>pin(g.options[key]||Intl.DateTimeFormat().resolvedOptions()[key]),
     resolve_zone:i=>{
       try {return pin(zoneFormatter(get(i)).resolvedOptions().timeZone)}

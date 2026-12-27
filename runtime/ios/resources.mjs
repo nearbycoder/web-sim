@@ -1,10 +1,19 @@
-import { parse as parsePlist } from '@plist/parse'
 import { oilRefs } from '../oil-refs.mjs'
 import makeIPA from '../wasm/ipa.mjs'
+import makePlistResources from '../wasm/plist-resources.mjs'
 
 const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{ignoreBOM:true})
-const {refs,pin,access,value,call}=oilRefs()
+const plist=makePlistResources({})
+const {refs,pin,access,value}=oilRefs()
 export {value as ipaValue}
+function bytesView(bytes) {
+  if(bytes instanceof Uint8Array)return bytes
+  if(ArrayBuffer.isView(bytes))return new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  return new Uint8Array(bytes)
+}
+function parsePlistBytes(bytes) {
+  return JSON.parse(plist.parse_plist(bytesView(bytes)))
+}
 const decoded=(start,length)=>decoder.decode(ipaRules.bytes.subarray(start,start+length))
 let selection
 export const ipaRules=makeIPA({
@@ -16,7 +25,7 @@ export const ipaRules=makeIPA({
   selected_path:encode=>pin(encode?selection.entry.split('/').map(encodeURIComponent).join('/'):selection.entry),
   decoded_uri:i=>{try{return pin(decodeURIComponent(refs[i]))}catch{return 0}},
   read_entries:(reader,i,info)=>pin(refs[reader].read(refs[i],info?ipaRules.select_info:ipaRules.select_file)),
-  parse_info:(reader,i)=>pin(refs[reader].parse(refs[i].buffer)),
+  parse_info:(reader,i)=>pin(parsePlistBytes(refs[i])),
   // A shortened view must not expose adjacent ZIP entries to plist or the worker.
   exact_bytes:i=>refs[i].byteLength===refs[i].buffer.byteLength?i:pin(new Uint8Array(refs[i])),
   inspect:(reader,i)=>pin(refs[reader].inspectImage(refs[i])),
@@ -42,7 +51,9 @@ export function stageName(text) {
 }
 
 const fileRoot=ipaRules.file_root(),pathRoot=ipaRules.root(),limit=ipaRules.path_limit()
-export function resourcePath(path) {return call(ipaRules.valid_key,path)}
+export function resourcePath(path) {
+  return typeof path==='string'&&path.length<=limit&&plist.resource_path_valid(path)
+}
 
 export function encodedResource(bytes,width=0,newline='') {
   let value=bytes.toBase64?.()
@@ -58,37 +69,20 @@ export function decodedResource(text) {
 }
 
 const IMAGE_EXTENSIONS=new Set(['png','jpg','jpeg','gif','webp','heic','pdf','tiff','tif','bmp','svg'])
-const SAFE_EXTRA_EXTENSIONS=new Set([...IMAGE_EXTENSIONS,'plist','wav','mp3','m4a','ttf','otf','html','css','js'])
-const BLOCKED_SEGMENTS=new Set(['frameworks','plugins','_codesignature'])
 
 function isSafeRelativePath(rel) {
-  if(typeof rel!=='string'||!rel||rel.length>limit)return false
-  if(rel.startsWith('/')||rel.includes('\\')||rel.includes('\0'))return false
-  const parts=rel.split('/')
-  for(const part of parts) {
-    if(!part||part.startsWith('.'))return false
-    const lower=part.toLowerCase()
-    if(BLOCKED_SEGMENTS.has(lower)||lower.endsWith('.app')||lower.endsWith('.appex')||lower.endsWith('.framework'))return false
-  }
-  return true
+  return typeof rel==='string'&&rel.length<=limit&&plist.safe_relative_path(rel)
 }
 
 function hasAllowedExtension(rel) {
-  if(resourcePath(rel))return true
-  const dot=rel.lastIndexOf('.'),slash=rel.lastIndexOf('/')
-  if(dot<=slash||dot===rel.length-1)return false
-  return SAFE_EXTRA_EXTENSIONS.has(rel.slice(dot+1).toLowerCase())
+  return typeof rel==='string'&&plist.allowed_extension(rel)
 }
 
 function localePrefixes(locale='en',localizedFirst=false) {
-  const norm=String(locale||'en').replace(/_/g,'-')
-  const lang=norm.split('-')[0]
-  const lprojs=[]
-  if(norm&&norm.length<=32)lprojs.push(norm+'.lproj/')
-  if(lang&&lang!==norm&&lang.length<=32)lprojs.push(lang+'.lproj/')
-  lprojs.push('Base.lproj/','en.lproj/')
-  const unique=[...new Set(lprojs)]
-  return localizedFirst?[...unique,'']:['',...unique]
+  const norm=String(locale||'en')
+  // Only the first 33 code units can affect the <=32-unit locale and language
+  // prefixes; this also bounds the Wasm input scratch for oversized locales.
+  return JSON.parse(plist.locale_prefixes(norm.length>33?norm.slice(0,33):norm,localizedFirst))
 }
 
 function scaleOrder(scale=1) {
@@ -101,8 +95,8 @@ function encodeEntryURL(entry) {
   return fileRoot+entry.split('/').map(encodeURIComponent).join('/')
 }
 
-// Parse Apple .strings text format (UTF-8 or UTF-16 with BOM).
-export function parseStringsTable(bytes) {
+// Fallback for tables larger than the Wasm output/input buffer.
+function parseStringsTableLarge(bytes) {
   const table=new Map()
   if(!bytes||!bytes.length)return table
   let text
@@ -159,6 +153,20 @@ export function parseStringsTable(bytes) {
     if(text[i]===';')i++
     if(val!==null)table.set(key,val)
   }
+  return table
+}
+
+// Parse Apple .strings text format (UTF-8 or UTF-16 with BOM).
+export function parseStringsTable(bytes) {
+  if(!bytes||!bytes.length)return new Map()
+  let parsed
+  try {
+    parsed=JSON.parse(plist.parse_strings(bytesView(bytes)))
+  } catch {
+    return parseStringsTableLarge(bytes)
+  }
+  const table=new Map()
+  for(const [key,val] of Object.entries(parsed))table.set(key,val)
   return table
 }
 
@@ -247,8 +255,6 @@ export class BundleResources {
   }
   contains(path) {return typeof path==='string'&&!!ipaRules.root_length(path.slice(0,fileRoot.length))}
   key(path) {
-    const oilKey=value(ipaRules.resource_key,this.files,path)
-    if(oilKey)return oilKey
     if(typeof path!=='string')return
     let rel
     if(path.startsWith(fileRoot)) {
@@ -388,7 +394,7 @@ function readSubBundleInfo(g,normPath,subdir) {
     try {
       const text=decoder.decode(bytes)
       if(text.trimStart().startsWith('{'))parsed=JSON.parse(text)
-      else parsed=parsePlist(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
+      else parsed=parsePlistBytes(bytes)
     } catch {}
   }
   const name=bundleNameFromPath(normPath)

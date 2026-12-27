@@ -1,6 +1,6 @@
 # Test Web Sim with seven public iOS releases
 
-From the project root, install the [usual dependencies](../README.md#run-locally) and use Python 3 to prepare the test set. No Apple SDK, GitHub login or running server is required.
+From the project root, install the [usual dependencies](../README.md#run-from-source) and use Python 3 to prepare the test set. No Apple SDK, GitHub login or running server is required.
 
 ```sh
 python3 scripts/prepare-ios-releases.py --test

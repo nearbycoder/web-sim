@@ -1,0 +1,142 @@
+test "http request parsing exposes method target query headers and body" {
+    let raw = "POST /items/42?sort=asc&limit=5 HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world";
+    let inbox = std.bytes.Bytes.with_capacity(raw.len() + 16u64);
+    inbox.push_str(raw);
+    let matched = false;
+    match server.http.read_request(mut inbox) {
+        .Done { request, consumed } => {
+            assert consumed == raw.len();
+            assert request.method == "POST";
+            assert request.target == "/items/42?sort=asc&limit=5";
+            assert request.path == "/items/42";
+            assert request.query == "sort=asc&limit=5";
+            assert request.version == "HTTP/1.1";
+            assert request.keep_alive == false;
+            assert server.http.header_value(request.headers, "host") == "example.com";
+            assert server.http.header_value(request.headers, "content-type") == "application/json";
+            assert server.http.header_value(request.headers, "x-empty") == "";
+            assert server.http.query_value(request.query, "sort") is .Some("asc");
+            assert server.http.query_u64(request.query, "limit", 0u64) == 5u64;
+            assert server.http.query_u64(request.query, "missing", 9u64) == 9u64;
+            assert request.body.len() == 11u64;
+            assert (std.bytes.to_str(request.body.view_of()) ?? "") == "hello world";
+            matched = true;
+        },
+        _ => (),
+    };
+    assert matched;
+
+    let chunked = "POST /chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let chunk_inbox = std.bytes.Bytes.with_capacity(chunked.len() + 16u64);
+    chunk_inbox.push_str(chunked);
+    let chunk_ok = false;
+    match server.http.read_request(mut chunk_inbox) {
+        .Done { request, consumed } => {
+            assert request.path == "/chunked";
+            assert request.body.len() == 11u64;
+            assert (std.bytes.to_str(request.body.view_of()) ?? "") == "hello world";
+            assert consumed <= chunked.len();
+            chunk_ok = true;
+        },
+        _ => (),
+    };
+    assert chunk_ok;
+
+    let partial = std.bytes.Bytes.with_capacity(64u64);
+    partial.push_str("GET /partial HTTP/1.1\r\nHost: example.com\r\n");
+    let need_more = false;
+    match server.http.read_request(mut partial) {
+        .NeedMore => { need_more = true },
+        _ => (),
+    };
+    assert need_more;
+}
+
+test "etag generation and if-none-match matching" {
+    let body = std.bytes.of_str("console.log(\"ok\")");
+    let etag = server.http.etag_for(body.view_of());
+    let again = server.http.etag_for(body.view_of());
+    let other = server.http.etag_for(std.bytes.of_str("other").view_of());
+    assert etag == again;
+    assert etag != other;
+    assert etag.starts_with("\"");
+    assert etag.ends_with("\"");
+    assert etag.len() == 18u64;
+    assert server.http.etag_matches(etag, etag);
+    assert server.http.etag_matches("W/${etag}", etag);
+    assert server.http.etag_matches("w/${etag}", etag);
+    assert server.http.etag_matches("\"nope\", ${etag}", etag);
+    assert server.http.etag_matches("*", etag);
+    assert !server.http.etag_matches("", etag);
+    assert !server.http.etag_matches("\"nope\"", etag);
+    assert !server.http.etag_matches(other, etag);
+}
+
+test "range header parsing supports closed open suffix and rejects invalid" {
+    match server.http.parse_range("bytes=0-3", 10u64) {
+        .Satisfiable { start, end } => { assert start == 0u64; assert end == 3u64 },
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=4-", 10u64) {
+        .Satisfiable { start, end } => { assert start == 4u64; assert end == 9u64 },
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=-3", 10u64) {
+        .Satisfiable { start, end } => { assert start == 7u64; assert end == 9u64 },
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=-50", 10u64) {
+        .Satisfiable { start, end } => { assert start == 0u64; assert end == 9u64 },
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=8-50", 10u64) {
+        .Satisfiable { start, end } => { assert start == 8u64; assert end == 9u64 },
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=0-0", 10u64) {
+        .Satisfiable { start, end } => { assert start == 0u64; assert end == 0u64 },
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=10-12", 10u64) {
+        .Unsatisfiable => (),
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=5-2", 10u64) {
+        .Unsatisfiable => (),
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=-0", 10u64) {
+        .Unsatisfiable => (),
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=abc-def", 10u64) {
+        .Unsatisfiable => (),
+        _ => assert false,
+    };
+    match server.http.parse_range("bytes=0-", 0u64) {
+        .Unsatisfiable => (),
+        _ => assert false,
+    };
+    match server.http.parse_range("items=0-1", 10u64) {
+        .None => (),
+        _ => assert false,
+    };
+    assert server.http.status_reason(206u64) == "Partial Content";
+    assert server.http.status_reason(416u64) == "Range Not Satisfiable";
+    assert server.http.status_reason(426u64) == "Upgrade Required";
+}
+
+test "mime detection maps common web asset extensions" {
+    assert server.http.content_type_for("index.html") == "text/html; charset=utf-8";
+    assert server.http.content_type_for("app.JS") == "text/javascript; charset=utf-8";
+    assert server.http.content_type_for("style.css") == "text/css; charset=utf-8";
+    assert server.http.content_type_for("data.json") == "application/json; charset=utf-8";
+    assert server.http.content_type_for("image.svg") == "image/svg+xml";
+    assert server.http.content_type_for("font.woff2") == "font/woff2";
+    assert server.http.content_type_for("lib.wasm") == "application/wasm";
+    assert server.http.content_type_for("audio.mp3") == "audio/mpeg";
+    assert server.http.content_type_for("video.mp4") == "video/mp4";
+    assert server.http.content_type_for("archive.zip") == "application/zip";
+    assert server.http.content_type_for("app.apk") == "application/vnd.android.package-archive";
+    assert server.http.content_type_for("README") == "application/octet-stream";
+}

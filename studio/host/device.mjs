@@ -4,8 +4,10 @@ import { androidDevices, debugAndroid, deployAndroid } from '../device/android.m
 import { appleStatus, buildApple } from '../device/apple.mjs'
 import { checkedProject, Problem } from './project.mjs'
 import { exportProjects } from '../export/projects.mjs'
+import makeStudioHostDevice from '../../runtime/wasm/studio-host-device.mjs'
 
-const grantLifetime=30*60*1000
+const hostDevice=makeStudioHostDevice({})
+const grantLifetime=hostDevice.grant_lifetime_ms()
 
 export function deviceRoutes(store,{
   deploy=deployAndroid, attach=debugAndroid,
@@ -17,13 +19,14 @@ export function deviceRoutes(store,{
   let closed=false
   // Retain the teardown promise while a debugger is disconnecting, even
   // if the socket has gone away. An install must wait for that process.
-  const expire=()=>{for(const [id,grant] of installs)if(!grant.detach&&grant.expires<=Date.now())installs.delete(id)}
+  const expire=()=>{for(const [id,grant] of installs)
+    if(hostDevice.grant_expired(!!grant.detach,grant.expires,Date.now()))installs.delete(id)}
   const clean=setInterval(expire,60000)
   clean.unref()
 
   function checkOpen(signal){
     signal?.throwIfAborted()
-    if(closed)throw new Problem('Studio has stopped.',503)
+    if(closed)throw new Problem(hostDevice.device_error('stopped'),503)
   }
 
   async function execute(path,data,signal,owner) {
@@ -34,23 +37,27 @@ export function deviceRoutes(store,{
         androidDevices().then(devices=>({devices,detail:''}),e=>({devices:[],detail:e.message})),
         appleStatus().catch(e=>({available:false,detail:e.message,devices:[]})),
       ])
-      android.devices=android.devices.filter(d=>!managed.has(d.id))
+      const ids=android.devices.map(d=>d.id).join('\0')
+      const kept=hostDevice.filter_managed(ids,[...managed.keys()].join('\0'))
+      const allowed=new Set(kept?kept.split('\0'):[])
+      android.devices=android.devices.filter(d=>allowed.has(d.id))
       return {android,apple}
     }
-    if(device!=null&&(typeof device!=='string'||!device||device.length>180))throw new Problem('Select a connected device.')
-    if(data.confirm!==true)throw new Problem('Device builds must be started explicitly.',403)
-    if(managed.get(device)!==owner)throw new Problem('This emulator is reserved for its Studio session.',409)
-    const task=device??'xcode'
-    if(actions.has(task))throw new Problem('That device already has a pending task.',409)
+    const deviceValid=device==null||(typeof device==='string'&&hostDevice.device_selected_valid(true,device))
+    const guard=hostDevice.device_guard(closed,deviceValid,data.confirm===true,
+      managed.get(device)===owner,actions.has(device??'xcode'))
+    if(guard!==0)throw new Problem(hostDevice.guard_message(guard),hostDevice.guard_status(guard))
+    const task=hostDevice.task_key(device!=null,typeof device==='string'?device:'')
     actions.add(task)
     try {
       if(path==='/studio/install'){
         const build=store.get(data.id)
-        if(build.platform!=='android'||build.format!=='apk'||!device)throw new Problem('Build a debug APK and select an Android device.')
+        const invalid=hostDevice.install_error(build.platform??'',build.format??'',device!=null)
+        if(invalid)throw new Problem(invalid)
         // Revoke before touching Android. Installation can succeed even
         // when launching the activity subsequently fails or is cancelled.
         for(const [id,previous] of installs){
-          if(previous.device!==device||previous.app.id!==build.app.id)continue
+          if(!hostDevice.revoke_matches(previous.device,previous.app.id,device,build.app.id))continue
           installs.delete(id)
           await previous.detach?.('Android build replaced')
         }
@@ -65,14 +72,14 @@ export function deviceRoutes(store,{
       }
       if(path==='/studio/xcode'){
         const project=checkedProject(data.project)
-        if(!project.ios)throw new Problem('Choose an iOS project.')
+        if(!project.ios)throw new Problem(hostDevice.device_error('project'))
         const start=performance.now()
         const archive=await exportProjects({...project,android:null})
         const {detail,bytes,filename}=await buildApple({archive,app:project.app,device,signal})
         const build=bytes && store.save({filename,format:'ipa',bytes},project.app,'ios',Math.round(performance.now()-start))
         return {detail,build}
       }
-      throw new Problem('Unsupported device operation.',404)
+      throw new Problem(hostDevice.device_error('unsupported'),404)
     }finally{actions.delete(task)}
   }
 
@@ -106,15 +113,17 @@ export function deviceRoutes(store,{
     socket.on('message',async (body,binary)=>{
       if(closing)return
       try{
-        if(binary)throw new Error('Unexpected debugger input.')
+        if(binary)throw new Error(hostDevice.device_error('binary'))
         const {action,grant,breakpoints}=JSON.parse(body.toString())
-        if(action==='attach'&&!session&&!attaching) {
+        const actionText=typeof action==='string'?action:''
+        if(hostDevice.attach_allowed(actionText,!!session,!!attaching)) {
           expire()
           const installed=installs.get(grant)
-          if(!installed||installed.expires<=Date.now())throw new Error('Install the current Android build before debugging.')
-          if(actions.has(installed.device))throw new Error('Wait for device installation to finish before debugging.')
-          if(installed.detach)throw new Error('Another debugger is already using this build.')
-          if(!Array.isArray(breakpoints)||breakpoints.length>64)throw new Error('Choose at most 64 breakpoints.')
+          const validBreakpoints=hostDevice.breakpoints_valid(
+            Array.isArray(breakpoints),Array.isArray(breakpoints)?breakpoints.length:0)
+          const reason=hostDevice.grant_attach_error(!!installed,installed?.expires??0,Date.now(),
+            !!installed?.detach,installed?actions.has(installed.device):false,validBreakpoints)
+          if(reason)throw new Error(reason)
           clearTimeout(deadline)
           deadline=setTimeout(timeout,installed.expires-Date.now())
           owner=installed
@@ -126,10 +135,10 @@ export function deviceRoutes(store,{
               signal:controller.signal,onEvent:send})
           })
           session=await attaching
-        }else if(session&&['resume','pause','step','stop'].includes(action)) {
+        }else if(session&&hostDevice.debugger_action_allowed(actionText)) {
           if(action==='stop')await detach('Debugger stopped')
           else await session.command(action)
-        }else throw new Error('The debugger is not attached.')
+        }else throw new Error(hostDevice.device_error('not_attached'))
       }catch(e){
         send({type:'error',message:e.message})
         close()
@@ -139,7 +148,8 @@ export function deviceRoutes(store,{
   return {execute,
     manage(emulator){
       const {id}=emulator
-      if(closed||managed.has(id)||actions.has(id))throw new Error('The emulator is unavailable.')
+      if(!hostDevice.manage_allowed(closed,managed.has(id),actions.has(id)))
+        throw new Error(hostDevice.device_error('manage'))
       managed.set(id,emulator)
       return {
         install:(build,signal)=>execute('/studio/install',{device:id,id:build,confirm:true},signal,emulator),
@@ -155,7 +165,7 @@ export function deviceRoutes(store,{
       }
     },
     upgrade(req,socket,head) {
-      if(closed||debug.clients.size>=4)return socket.destroy()
+      if(!hostDevice.debug_upgrade_allowed(closed,debug.clients.size))return socket.destroy()
       debug.handleUpgrade(req,socket,head,connect)
     },
     close(){

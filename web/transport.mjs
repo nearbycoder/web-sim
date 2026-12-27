@@ -1,5 +1,25 @@
 import { methods, network, networkCall, networkValue, pack, responseParts, unpack } from '../runtime/http-protocol.mjs'
 import { openAppStorage } from './storage.mjs'
+import makeWebStorageCore from '../runtime/wasm/web-storage-core.mjs'
+
+let transportCore
+const webCore = () => transportCore ??= makeWebStorageCore({})
+
+export function normalizeProxyRoute(route) {
+  return webCore().proxy_route(String(route ?? ''))
+}
+
+export function headerNameAllowed(name) {
+  return webCore().guest_header_allowed(String(name ?? ''))
+}
+
+export function corsOriginAllowed(origin, allowList) {
+  return webCore().cors_origin_allowed(String(origin ?? ''), String(allowList ?? ''))
+}
+
+export function retryBackoff(attempt, baseMs, maxMs) {
+  return webCore().retry_backoff_ms(attempt, baseMs, maxMs)
+}
 
 export const NETWORK_PROFILES = Object.freeze({
   normal: Object.freeze({ id: 'normal', label: 'Normal', latencyMs: 0, kbps: 0, lossRate: 0, offline: false }),
@@ -66,10 +86,10 @@ function parseSafeOriginPath(input) {
 export function sanitizeNetworkEntry(raw = {}) {
   const fromUrl = raw.url != null ? parseSafeOriginPath(raw.url) : null
   const origin = typeof raw.origin === 'string' && raw.origin
-    ? parseSafeOriginPath(raw.origin).origin || raw.origin.replace(/\/\/[^/@]+@/, '//')
+    ? parseSafeOriginPath(raw.origin).origin || webCore().strip_url_credentials(raw.origin)
     : (fromUrl?.origin ?? '')
   const rawPath = typeof raw.path === 'string' && raw.path ? raw.path : (fromUrl?.path ?? '')
-  const path = rawPath.split('?')[0].split('#')[0]
+  const path = webCore().sanitize_path(rawPath)
   const status = typeof raw.status === 'number' && Number.isInteger(raw.status) && raw.status >= 100 && raw.status <= 599
     ? raw.status : null
   const error = typeof raw.error === 'number' && Number.isFinite(raw.error)
@@ -80,7 +100,7 @@ export function sanitizeNetworkEntry(raw = {}) {
   const profile = typeof raw.profile === 'string' && Object.hasOwn(NETWORK_PROFILES, raw.profile)
     ? raw.profile : 'normal'
   const method = typeof raw.method === 'string' && raw.method
-    ? raw.method.toUpperCase().slice(0, 16) : 'GET'
+    ? webCore().normalize_method(raw.method) : 'GET'
   const ts = typeof raw.ts === 'number' && Number.isFinite(raw.ts) ? Math.trunc(raw.ts) : Date.now()
   return {
     id: nextNetworkLogId++,
@@ -325,7 +345,7 @@ export function createTransport({ profile, app, log = () => {}, store, cookieSto
       telemetryProfile = cond.networkProfile
       if (cond.offline) return finish({ error: -1009 })
       state.url = new URL(url)
-      state.headers = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]))
+      state.headers = Object.fromEntries(Object.entries(headers).map(([name, value]) => [webCore().normalize_header_name(name), value]))
       if (typeof body === 'string') body = new TextEncoder().encode(body)
       else if (ArrayBuffer.isView(body)) body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
       else if (body != null) body = new Uint8Array(body)
@@ -339,13 +359,14 @@ export function createTransport({ profile, app, log = () => {}, store, cookieSto
         await waitAbortable(bandwidthDelayMs(state.body.byteLength, cond.kbps), stop)
       }
       await (loaded ??= restore())
+      const gatewayRoute = normalizeProxyRoute(network.gateway_path())
       for (;;) {
         stop.throwIfAborted()
         const target = state.url
         if (!network.valid_target(target.protocol, target.username || target.password)) return finish({ error: -1002 })
         const packet = networkValue(network.request_packet, state, jar)
         const init = networkValue(network.fetch_options, stop, pack(packet, state.body))
-        const response = await fetcher(network.gateway_path(), init)
+        const response = await fetcher(gatewayRoute, init)
         if (!response.ok) return finish({ error: -1009 })
         // A browser reload can leave an older local gateway running. Only
         // switch protocols after an explicit acknowledgement from the server.

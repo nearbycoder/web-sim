@@ -1,0 +1,1213 @@
+// Native Blood third-party notice collector, validator and renderer.
+// Pure port of scripts/release/notices.mjs and scripts/release/notices-unicorn.mjs:
+//   - walks the production closure in package-lock.json and reads package terms
+//   - normalizes, deduplicates, validates versions, paths, hashes and embedded notices
+//   - renders THIRD-PARTY-NOTICES.txt or an SPDX attribution JSON bundle
+// Usage: release-notices [--check] [--json] [--out PATH] [--spdx] [--format notices|spdx]
+//                        [--root DIR] [--cache DIR] [--node-version vX.Y.Z] [--offline]
+namespace release_notices;
+
+const TOOL_NAME: str = "release-notices";
+const TOOL_VERSION: str = "1.0.0";
+const SEPARATOR: str = "==============================================================================";
+const DEFAULT_NODE_VERSION: str = "v26.15.1";
+const RAW_GITHUB: str = "https://raw.githubusercontent.com/";
+const NODE_LICENSE_2615: str = "1566d3e45ef9276ddbf693d9eb7e4fa60d25261c13f9feebb800158294d88cc8";
+const NODE_LICENSE_2610: str = "6b85ee1983d01fa2cdcdd5d1a3053c6221fae41d6a54e43b416bf35969fc4128";
+const UNICORN_VERSION: str = "2.1.4";
+const UNICORN_INTEGRITY: str = "sha512-UAml23tgHyXEuP2A7Y50qDCNYMIRHJobsjlhetPRrtH+PXg0+BNAyvPQEKoCd+VHAF1nDfPHE4yJCqSLVtOrXA==";
+const UNICORN_ARM64_SHA256: str = "b497aa99d973f0a5eb27fe7e14e8d32f76298bf6cc6008f9035c4a8d8b91cb37";
+const TLDTS_VERSION: str = "7.6.9";
+const TLDTS_TRIE_SHA256: str = "297f271f8706bf1923e721fe883c2c204f9a9769272aae803e9b8e19d5708bc8";
+const LZFSE_SHA256: str = "d7ca50feb21e9cae41dc2b24db5efaa06c59d345b432de7bab533e2b659fa4f4";
+const OIL_LICENSE_SHA256: str = "55def053419b8311fe66fcc6dcd70aa88109b642d242f2f1d46936c7609e8c06";
+
+const K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+];
+
+pub struct AppError {
+    pub message: str,
+    pub code: u8,
+}
+
+@derive(std.Json)
+struct LockEntry {
+    version: Option<str>,
+    license: Option<str>,
+    dev: Option<bool>,
+    integrity: Option<str>,
+}
+
+@derive(std.Json)
+struct PackageLock {
+    packages: Map<str, LockEntry>,
+}
+
+@derive(std.Json)
+struct PackageJson {
+    name: Option<str>,
+    version: Option<str>,
+    license: Option<str>,
+}
+
+struct NoticeEntry {
+    id: str,
+    name: str,
+    version: str,
+    license: str,
+    lock_path: str,
+    text: str,
+}
+
+struct Collected {
+    entries: Vec<NoticeEntry>,
+    node_version: str,
+}
+
+struct Options {
+    check: bool,
+    json: bool,
+    offline: bool,
+    help: bool,
+    version: bool,
+    root: str,
+    out: str,
+    cache: str,
+    node_version: str,
+    format: str,
+}
+
+@overflow(wrap)
+fn rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+fn be_u32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32) |
+        (data[off + 1u64].to_u32() << 16u32) |
+        (data[off + 2u64].to_u32() << 8u32) |
+        data[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+fn sha256_compress(mut state: [u32; 8], block: [u8]) {
+    let w = [0u32; 64];
+    for i in 0..16u64 {
+        w[i] = be_u32(block, i * 4u64);
+    };
+    for i in 16..64u64 {
+        let s0 = rotr(w[i - 15u64], 7u32) ^ rotr(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32);
+        let s1 = rotr(w[i - 2u64], 17u32) ^ rotr(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32);
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1;
+    };
+    let a = state[0];
+    let b = state[1];
+    let c = state[2];
+    let d = state[3];
+    let e = state[4];
+    let f = state[5];
+    let g = state[6];
+    let h = state[7];
+    for i in 0..64u64 {
+        let s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32);
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g);
+        let t1 = h + s1 + ch + K[i] + w[i];
+        let s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    };
+    state[0] = state[0] + a;
+    state[1] = state[1] + b;
+    state[2] = state[2] + c;
+    state[3] = state[3] + d;
+    state[4] = state[4] + e;
+    state[5] = state[5] + f;
+    state[6] = state[6] + g;
+    state[7] = state[7] + h;
+}
+
+@overflow(wrap)
+fn put_be_u32(mut out: [u8], off: u64, value: u32) {
+    out[off] = ((value >> 24u32) & 255u32).to_u8();
+    out[off + 1u64] = ((value >> 16u32) & 255u32).to_u8();
+    out[off + 2u64] = ((value >> 8u32) & 255u32).to_u8();
+    out[off + 3u64] = (value & 255u32).to_u8();
+}
+
+@overflow(wrap)
+fn put_be_u64(mut out: [u8], off: u64, value: u64) {
+    for i in 0..8u64 {
+        out[off + i] = ((value >> ((7u64 - i) * 8u64)) & 255u64).to_u8();
+    };
+}
+
+fn sha256_digest(data: [u8]) -> [u8; 32] {
+    let state: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ];
+    let full = data.len() / 64u64;
+    let block = [0u8; 64];
+    for b in 0..full {
+        sha256_compress(mut state, data[b * 64u64..b * 64u64 + 64u64]);
+    };
+    let rem = data.len() - full * 64u64;
+    for i in 0..64u64 { block[i] = 0u8 };
+    for i in 0..rem { block[i] = data[full * 64u64 + i] };
+    block[rem] = 0x80u8;
+    if rem >= 56u64 {
+        sha256_compress(mut state, block);
+        for i in 0..64u64 { block[i] = 0u8 };
+    };
+    put_be_u64(mut block, 56u64, data.len() * 8u64);
+    sha256_compress(mut state, block);
+    let out = [0u8; 32];
+    for i in 0..8u64 {
+        put_be_u32(mut out, i * 4u64, state[i]);
+    };
+    out
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let d = sha256_digest(data);
+    let digits = "0123456789abcdef";
+    let out = std.bytes.Bytes.with_capacity(64u64);
+    for i in 0..32u64 {
+        let v = d[i].to_u64();
+        out.push_byte(digits.byte(v >> 4u64));
+        out.push_byte(digits.byte(v & 15u64));
+    };
+    out.to_str() ?? ""
+}
+
+fn root_path(root: str, rel: str) -> str {
+    if root.is_empty() || root == "." { rel.clone() }
+    else { std.path.join(root, rel) }
+}
+
+fn dirname_of(path: str) -> str {
+    let last = path.len();
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last = i }
+    };
+    if last == path.len() { "" }
+    else if last == 0u64 { "/" }
+    else { path[0..last].clone() }
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return Option.None };
+    try {
+        let text = std.sys.Fs.read_text(path)?;
+        Option.Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return Option.None };
+    try {
+        let bytes = std.sys.Fs.read(path)?;
+        Option.Some(bytes)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail AppError { message: "Cannot read ${path}", code: 1u8 },
+    }
+}
+
+fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail AppError { message: "Cannot read ${path}", code: 1u8 },
+        std.Malformed { .. } => fail AppError { message: "Invalid UTF-8 in ${path}", code: 1u8 },
+    }
+}
+
+fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { AppError } {
+    let parent = dirname_of(path);
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?;
+        } catch {
+            std.sys.IoError { .. } => fail AppError { message: "Cannot create directory ${parent}", code: 1u8 },
+        };
+    };
+    try {
+        std.sys.write_text(path, text)?;
+    } catch {
+        std.sys.IoError { .. } => fail AppError { message: "Cannot write ${path}", code: 1u8 },
+    }
+}
+
+fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let result = try {
+        let stat = std.sys.Fs.stat(path)?;
+        match stat.kind {
+            std.sys.FileKind.File => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    result
+}
+
+fn stdout_text(text: str) -> bool needs { std.sys.Stdio } {
+    let result = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    result
+}
+
+fn stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text);
+}
+
+fn find_from_opt(text: str, needle: str, from: u64) -> Option<u64> {
+    if from > text.len() { return Option.None };
+    let at = text.find_from(needle, from) ?? text.len();
+    if at >= text.len() { Option.None } else { Option.Some(at) }
+}
+
+fn normalize_crlf(text: str) -> str {
+    std.text.replace(text, "\r\n", "\n")
+}
+
+fn normalize_section(text: str) -> str {
+    let lf = normalize_crlf(text);
+    lf.trim_end()
+}
+
+fn local_terms(text: str) -> str {
+    let src = normalize_crlf(text);
+    let out = std.bytes.Bytes.with_capacity(src.len() + 1u64);
+    let line_start = 0u64;
+    let i = 0u64;
+    while i < src.len() {
+        let c = src.byte(i);
+        if c == 10u8 {
+            let end = trim_trailing_blanks(src, line_start, i);
+            out.push_str(src[line_start..end]);
+            out.push_byte(10u8);
+            line_start = i + 1u64;
+        };
+        i = i + 1u64;
+    };
+    let end = trim_trailing_blanks(src, line_start, src.len());
+    out.push_str(src[line_start..end]);
+    let joined = out.to_str() ?? "";
+    let trimmed = joined.trim_end();
+    "${trimmed}\n"
+}
+
+fn trim_trailing_blanks(text: str, start: u64, end: u64) -> u64 {
+    let at = end;
+    while at > start {
+        let c = text.byte(at - 1u64);
+        if c != 32u8 && c != 9u8 { break };
+        at = at - 1u64;
+    };
+    at
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn ascii_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+fn is_name_char(c: u8) -> bool {
+    ascii_alpha(c) || ascii_digit(c) || c == 95u8 || c == 46u8 || c == 45u8
+}
+
+fn is_first_name_char(c: u8) -> bool {
+    ascii_alpha(c) || ascii_digit(c) || c == 95u8 || c == 45u8
+}
+
+fn valid_package_part(part: str) -> bool {
+    if part.is_empty() { return false };
+    let at = 0u64;
+    if part.byte(0u64) == 64u8 {
+        let slash = part.find("/") ?? part.len();
+        if slash <= 1u64 || slash >= part.len() { return false };
+        for i in 1..slash {
+            if !is_name_char(part.byte(i)) { return false }
+        };
+        at = slash + 1u64;
+    };
+    if at >= part.len() { return false };
+    if !is_first_name_char(part.byte(at)) { return false };
+    for i in at + 1u64..part.len() {
+        if !is_name_char(part.byte(i)) { return false }
+    };
+    true
+}
+
+fn node_modules_parts(path: str) -> Option<Vec<str>> {
+    let prefix = "/node_modules/";
+    let prefixed = "/${path}";
+    if !prefixed.starts_with(prefix) { return Option.None };
+    let rest = prefixed[prefix.len()..].clone();
+    let parts = rest.split("/node_modules/");
+    if parts.is_empty() { return Option.None };
+    for part in parts {
+        if !valid_package_part(part) { return Option.None }
+    };
+    Option.Some(parts)
+}
+
+fn filename_is_license(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name);
+    let prefixes = ["license", "licence", "unlicense", "copying", "copyright", "notice"];
+    for prefix in prefixes {
+        if low.starts_with(prefix) {
+            let rest = low.len() - prefix.len();
+            if rest == 0u64 { return true };
+            let c = low.byte(prefix.len());
+            if c == 46u8 || c == 45u8 { return true };
+        }
+    };
+    false
+}
+
+fn filename_is_required_license(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name);
+    low.starts_with("license") || low.starts_with("licence") ||
+        low.starts_with("unlicense") || low.starts_with("copying")
+}
+
+fn extract_comment(text: str, keyword: str) -> Option<str> {
+    let at = 0u64;
+    while at < text.len() {
+        let start = match find_from_opt(text, "/*", at) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        };
+        let close = match find_from_opt(text, "*/", start + 2u64) {
+            Option.Some(v) => v,
+            Option.None => return Option.None,
+        };
+        let comment = text[start..close + 2u64];
+        if comment.contains(keyword) {
+            return Option.Some(comment.clone());
+        };
+        at = close + 2u64;
+    };
+    Option.None
+}
+
+fn embedded_from(root: str, rel: str, keyword: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let text = read_text_file(root_path(root, rel))?;
+    match extract_comment(text, keyword) {
+        Option.Some(comment) => comment,
+        Option.None => fail AppError { message: "Missing embedded notice in ${rel}", code: 1u8 },
+    }
+}
+
+fn node_license_pin(version: str) -> Option<str> {
+    let target = if version.starts_with("v") || version.starts_with("V") {
+        version[1u64..].clone()
+    } else {
+        version.clone()
+    };
+    if target == "26.15.1" { Option.Some(NODE_LICENSE_2615.clone()) }
+    else if target == "26.10.0" { Option.Some(NODE_LICENSE_2610.clone()) }
+    else { Option.None }
+}
+
+fn node_target(version: str) -> str {
+    if version.starts_with("v") || version.starts_with("V") {
+        version[1u64..].clone()
+    } else {
+        version.clone()
+    }
+}
+
+fn plist_source(id: str) -> Option<(str, str)> {
+    if id == "@plist/binary.parse@1.1.0" || id == "@plist/common@1.1.0" ||
+        id == "@plist/parse@1.1.0" || id == "@plist/xml.parse@1.1.0" {
+        return Option.Some((
+            "c300f9fa63b3bba2f9ec3e246ef03b9c06b10027",
+            "207845b8b75afa533678c5bf6db8dd9fe1f1d56840044e962a9c22b29b42bba2",
+        ))
+    };
+    if id == "@plist/openstep.parse@1.1.1" {
+        return Option.Some((
+            "373d357c55e6f60d5ff87f68c3270eb2db359c9e",
+            "11632efa9014e688e4bb2b9b99f45286707e93be15ec9d814f8bc74bc6a66146",
+        ))
+    };
+    Option.None
+}
+
+fn verify_cached_download(cache: str, url: str, digest: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(cache, digest);
+    let bytes = match read_bytes_opt(path) {
+        Option.Some(value) => value,
+        Option.None => fail AppError { message: "Offline cache miss for ${url}", code: 1u8 },
+    };
+    if sha256_hex(bytes) != digest {
+        fail AppError { message: "SHA-256 mismatch for ${path}", code: 1u8 }
+    };
+    match read_text_opt(path) {
+        Option.Some(text) => text,
+        Option.None => fail AppError { message: "Cannot read ${path}", code: 1u8 },
+    }
+}
+
+fn package_notice_text(id: str, license: str, texts: Vec<str>) -> str {
+    let out = "${id}  (${license})";
+    for item in texts {
+        out.push("\n\n");
+        out.push(item);
+    };
+    out
+}
+
+fn find_notice(entries: Vec<NoticeEntry>, id: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].id == id { return Option.Some(i) }
+    };
+    Option.None
+}
+
+fn collect_notices(
+    root: str,
+    cache: str,
+    node_version: str,
+) -> Collected needs { std.sys.Fs } fails { AppError } {
+    match node_license_pin(node_version) {
+        Option.Some(_) => (),
+        Option.None => fail AppError {
+            message: "Unverified Node.js version ${node_version}. Pin its official LICENSE first.",
+            code: 1u8,
+        },
+    };
+    let lock_path = root_path(root, "package-lock.json");
+    let lock_text = read_text_file(lock_path)?;
+    let lock = try {
+        std.json.decode<PackageLock>(lock_text)?
+    } catch {
+        std.json.Bad { .. } => fail AppError { message: "Invalid JSON in package-lock.json", code: 1u8 },
+    };
+    let keys = Vec.new<str>();
+    for key in lock.packages.keys_view() {
+        keys.push(key.clone());
+    };
+    keys.sort();
+    let entries = Vec.new<NoticeEntry>();
+    for path in keys {
+        let entry = match lock.packages.get_view(path) {
+            Option.Some(value) => value,
+            Option.None => continue,
+        };
+        if path.is_empty() { continue };
+        if entry.dev is .Some(value) {
+            if value { continue }
+        };
+        let parts = match node_modules_parts(path) {
+            Option.None => fail AppError { message: "Unexpected lockfile path ${path}", code: 1u8 },
+            Option.Some(value) => value,
+        };
+        let name = parts[parts.len() - 1u64].clone();
+        let version = if entry.version is .Some(value) { value.clone() } else { "" };
+        let license = if entry.license is .Some(value) { value.clone() } else { "" };
+        let id = "${name}@${version}";
+        let pkg_path = root_path(root, "${path}/package.json");
+        let pkg_text = match read_text_opt(pkg_path) {
+            Option.Some(value) => value,
+            Option.None => fail AppError {
+                message: "Installed package differs from package-lock.json for ${id}. Run npm ci.",
+                code: 1u8,
+            },
+        };
+        let pkg = try {
+            std.json.decode<PackageJson>(pkg_text)?
+        } catch {
+            std.json.Bad { .. } => fail AppError {
+                message: "Installed package differs from package-lock.json for ${id}. Run npm ci.",
+                code: 1u8,
+            },
+        };
+        let pkg_name = if pkg.name is .Some(value) { value.clone() } else { "" };
+        let pkg_version = if pkg.version is .Some(value) { value.clone() } else { "" };
+        let pkg_license = if pkg.license is .Some(value) { value.clone() } else { "" };
+        if pkg_name != name || pkg_version != version || license.is_empty() || pkg_license != license {
+            fail AppError {
+                message: "Installed package differs from package-lock.json for ${id}. Run npm ci.",
+                code: 1u8,
+            }
+        };
+        let pkg_dir = root_path(root, path);
+        let dir_entries = try {
+            std.sys.Fs.list(pkg_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail AppError { message: "Cannot list ${pkg_dir}", code: 1u8 },
+        };
+        let files = Vec.new<str>();
+        for item in dir_entries {
+            if item.kind is .File {
+                if filename_is_license(item.name) {
+                    files.push(item.name.clone());
+                }
+            }
+        };
+        files.sort();
+        let has_license = false;
+        for file in files {
+            if filename_is_required_license(file) { has_license = true }
+        };
+        let texts = Vec.new<str>();
+        for file in files {
+            let file_path = root_path(root, "${path}/${file}");
+            let text = read_text_file(file_path)?;
+            if text.trim().is_empty() {
+                fail AppError { message: "Empty ${file} for ${id}", code: 1u8 }
+            };
+            texts.push("${file}\n\n${text}");
+        };
+        let plist = plist_source(id);
+        if plist is .Some(source) {
+            let url = "${RAW_GITHUB}mat-sz/plist/${source.0}/LICENSE";
+            let content = verify_cached_download(cache, url, source.1)?;
+            texts.push("${url}\n\n${content}");
+        } else if !has_license {
+            fail AppError {
+                message: "No license text for ${id}. Review its upstream terms before shipping.",
+                code: 1u8,
+            }
+        };
+        if name == "jpeg-js" {
+            let encoder = embedded_from(root, "${path}/lib/encoder.js", "Adobe Systems Incorporated")?;
+            let decoder = embedded_from(root, "${path}/lib/decoder.js", "Copyright 2011 notmasteryet")?;
+            texts.push("lib/encoder.js (the browser build supplies Uint8Array as Buffer)\n${encoder}");
+            texts.push("lib/decoder.js\n${decoder}");
+        } else if name == "tough-cookie" {
+            let notice = embedded_from(root, "${path}/dist/index.js", "Salesforce.com")?;
+            texts.push(notice);
+        } else if name == "@sqlite.org/sqlite-wasm" {
+            let sqlite = embedded_from(root, "${path}/dist/node.mjs", "LICENSE for the sqlite3")?;
+            let emscripten = embedded_from(root, "${path}/dist/node.mjs", "Emscripten SDK: 6.0.13")?;
+            texts.push(sqlite);
+            texts.push(emscripten);
+        };
+        let text = package_notice_text(id, license, texts);
+        match find_notice(entries, id) {
+            Option.Some(index) => {
+                if entries[index].text != text {
+                    fail AppError { message: "Conflicting notices for ${id}", code: 1u8 }
+                }
+            },
+            Option.None => entries.push(NoticeEntry {
+                id: id.clone(),
+                name: name.clone(),
+                version: version.clone(),
+                license: license.clone(),
+                lock_path: path.clone(),
+                text: text,
+            }),
+        };
+    };
+    // Validate the pinned Unicorn.js provider when the production lockfile carries it.
+    match lock.packages.get_view("node_modules/@alexaltea/unicorn-js") {
+        Option.Some(provider) => {
+            let version = if provider.version is .Some(value) { value.clone() } else { "" };
+            let integrity = if provider.integrity is .Some(value) { value.clone() } else { "" };
+            let license = if provider.license is .Some(value) { value.clone() } else { "" };
+            if version != UNICORN_VERSION || integrity != UNICORN_INTEGRITY || license != "GPL-2.0" {
+                fail AppError {
+                    message: "Unreviewed Unicorn.js package. Update its corresponding source and notices.",
+                    code: 1u8,
+                }
+            };
+            let umd_path = root_path(root, "node_modules/@alexaltea/unicorn-js/dist/unicorn_aarch64.js");
+            let bytes = read_bytes_opt(umd_path);
+            match bytes {
+                Option.Some(data) => {
+                    if sha256_hex(data) != UNICORN_ARM64_SHA256 {
+                        fail AppError {
+                            message: "The installed ARM64 provider differs from the verified npm release.",
+                            code: 1u8,
+                        }
+                    }
+                },
+                Option.None => fail AppError {
+                    message: "The installed ARM64 provider differs from the verified npm release.",
+                    code: 1u8,
+                },
+            };
+        },
+        Option.None => (),
+    };
+    // Validate the pinned Public Suffix List source revision when tldts is present.
+    match lock.packages.get_view("node_modules/tldts") {
+        Option.Some(tldts) => {
+            let version = if tldts.version is .Some(value) { value.clone() } else { "" };
+            let trie_path = root_path(root, "node_modules/tldts/src/data/trie.ts");
+            let trie = read_bytes_opt(trie_path);
+            let ok = version == TLDTS_VERSION && trie is .Some(data) && sha256_hex(data) == TLDTS_TRIE_SHA256;
+            if !ok {
+                fail AppError {
+                    message: "Review the tldts Public Suffix List source revision.",
+                    code: 1u8,
+                }
+            };
+        },
+        Option.None => (),
+    };
+    // Validate checked-in local terms when present (the Oil tree was retired).
+    let lzfse_path = root_path(root, "docs/lzfse-license.txt");
+    match read_text_opt(lzfse_path) {
+        Option.Some(text) => {
+            let normalized = local_terms(text);
+            if sha256_hex(std.bytes.of_str(normalized)) != LZFSE_SHA256 {
+                fail AppError { message: "Review changed upstream terms in docs/lzfse-license.txt", code: 1u8 }
+            };
+        },
+        Option.None => (),
+    };
+    let oil_path = root_path(root, "scripts/oil/LICENSE");
+    match read_text_opt(oil_path) {
+        Option.Some(text) => {
+            let normalized = local_terms(text);
+            if sha256_hex(std.bytes.of_str(normalized)) != OIL_LICENSE_SHA256 {
+                fail AppError { message: "Review changed upstream terms in scripts/oil/LICENSE", code: 1u8 }
+            };
+        },
+        Option.None => (),
+    };
+    // Sort entries by package id, matching packageNotices() output order.
+    let ids = Vec.new<str>();
+    for entry in entries { ids.push(entry.id.clone()) };
+    ids.sort();
+    let sorted = Vec.new<NoticeEntry>();
+    for id in ids {
+        for entry in entries {
+            if entry.id == id {
+                sorted.push(NoticeEntry {
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    license: entry.license.clone(),
+                    lock_path: entry.lock_path.clone(),
+                    text: entry.text.clone(),
+                });
+            }
+        };
+    };
+    Collected { entries: sorted, node_version: node_target(node_version) }
+}
+
+fn header_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64);
+    out.push_str("Web Sim third-party notices\n\n");
+    out.push_str("These notices accompany the browser UI, server, agent and Node.js runtime.\n");
+    out.push_str("The npm inventory includes the full production dependency graph. Some code\n");
+    out.push_str("may be unused in a particular build. The original terms below apply to each component.\n\n");
+    out.push_str("Inter, Nunito and JetBrains Mono are Latin variable WOFF2 fonts under SIL OFL 1.1.\n");
+    out.push_str("Lucide includes the Feather-derived icons listed in its license.\n");
+    out.push_str("Web Sim uses the unmodified sqlite3.wasm. SQLite is public domain. The npm wrapper\n");
+    out.push_str("and type declarations have separate terms. https://sqlite.org/copyright.html\n\n");
+    out.push_str("References to platform APIs describe compatibility. The executables do not include\n");
+    out.push_str("iOS or Android system images, platform SDKs, build toolchains, test apps or user data.");
+    out.to_str() ?? ""
+}
+
+fn has_invalid_text(text: str) -> bool {
+    let i = 0u64;
+    while i < text.len() {
+        if text.byte(i) == 0u8 { return true };
+        if i + 2u64 < text.len() {
+            if text.byte(i) == 0xefu8 && text.byte(i + 1u64) == 0xbfu8 && text.byte(i + 2u64) == 0xbdu8 {
+                return true
+            }
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+fn render_notices(col: Collected) -> str fails { AppError } {
+    let out = std.bytes.Bytes.with_capacity(4096u64);
+    out.push_str(normalize_section(header_text()));
+    for entry in col.entries {
+        out.push_str("\n\n");
+        out.push_str(SEPARATOR);
+        out.push_str("\n\n");
+        out.push_str(normalize_section(entry.text));
+    };
+    out.push_byte(10u8);
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail AppError { message: "Invalid UTF-8 license text", code: 1u8 },
+    };
+    if has_invalid_text(text) {
+        fail AppError { message: "Invalid UTF-8 license text", code: 1u8 }
+    };
+    text
+}
+
+fn sanitize_spdx_id(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        let ok = ascii_alpha(c) || ascii_digit(c) || c == 46u8 || c == 45u8;
+        if ok { out.push_byte(c) } else { out.push_byte(45u8) };
+    };
+    out.to_str() ?? "unknown"
+}
+
+fn push_json_string(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str(mut out, text);
+}
+
+fn push_json_key_str(mut out: std.bytes.Bytes, key: str, value: str) {
+    push_json_string(mut out, key);
+    out.push_byte(58u8);
+    push_json_string(mut out, value);
+}
+
+fn render_spdx(col: Collected) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192u64);
+    out.push_str("{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",");
+    push_json_key_str(mut out, "name", "web-sim-third-party-notices");
+    out.push_byte(44u8);
+    push_json_key_str(mut out, "documentNamespace", "https://nearbycoder.github.io/web-sim/spdx/third-party-notices");
+    out.push_str(",\"creationInfo\":{\"created\":\"1970-01-01T00:00:00Z\",\"creators\":[\"Tool: release-notices 1.0.0\"]},");
+    out.push_str("\"packages\":[");
+    for i in 0..col.entries.len() {
+        let entry = col.entries[i];
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str("{\"SPDXID\":\"SPDXRef-Package-");
+        out.push_u64(i);
+        out.push_str("\",");
+        push_json_key_str(mut out, "name", entry.name);
+        out.push_byte(44u8);
+        push_json_key_str(mut out, "versionInfo", entry.version);
+        out.push_str(",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,");
+        push_json_key_str(mut out, "licenseConcluded", entry.license);
+        out.push_byte(44u8);
+        push_json_key_str(mut out, "licenseDeclared", entry.license);
+        out.push_str(",\"copyrightText\":\"NOASSERTION\",");
+        push_json_key_str(mut out, "comment", entry.id);
+        out.push_byte(125u8);
+    };
+    out.push_str("],\"relationships\":[");
+    for i in 0..col.entries.len() {
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str("{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\"relatedSpdxElement\":\"SPDXRef-Package-");
+        out.push_u64(i);
+        out.push_str("\"}");
+    };
+    out.push_str("],\"hasExtractedLicensingInfos\":[");
+    let licenses = Vec.new<str>();
+    for entry in col.entries {
+        let seen = false;
+        for known in licenses {
+            if known == entry.license { seen = true }
+        };
+        if !seen { licenses.push(entry.license.clone()) }
+    };
+    licenses.sort();
+    for i in 0..licenses.len() {
+        let license = licenses[i];
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str("{\"licenseId\":\"LicenseRef-");
+        out.push_str(sanitize_spdx_id(license));
+        out.push_str("\",");
+        push_json_key_str(mut out, "name", license);
+        out.push_str(",\"extractedText\":");
+        let text = "";
+        let found = false;
+        for entry in col.entries {
+            if !found && entry.license == license {
+                text = normalize_section(entry.text);
+                found = true;
+            }
+        };
+        push_json_string(mut out, text);
+        out.push_byte(125u8);
+    };
+    out.push_str("]}");
+    out.to_str() ?? "{}"
+}
+
+fn render_json(
+    entries: Vec<NoticeEntry>,
+    node_version: str,
+    format: str,
+    output: str,
+    errors: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64);
+    out.push_str("{\"ok\":");
+    if errors.is_empty() { out.push_str("true") } else { out.push_str("false") };
+    out.push_byte(44u8);
+    push_json_key_str(mut out, "tool", TOOL_NAME);
+    out.push_byte(44u8);
+    push_json_key_str(mut out, "version", TOOL_VERSION);
+    out.push_byte(44u8);
+    push_json_key_str(mut out, "nodeVersion", node_version);
+    out.push_byte(44u8);
+    push_json_key_str(mut out, "format", format);
+    out.push_str(",\"output\":");
+    if output.is_empty() { out.push_str("null") } else { push_json_string(mut out, output) };
+    out.push_str(",\"packageCount\":");
+    out.push_u64(entries.len());
+    out.push_str(",\"noticeCount\":");
+    out.push_u64(entries.len());
+    out.push_str(",\"packages\":[");
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push_byte(44u8) };
+        push_json_string(mut out, entries[i].id);
+    };
+    out.push_str("],\"entries\":[");
+    for i in 0..entries.len() {
+        let entry = entries[i];
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str("{\"id\":");
+        push_json_string(mut out, entry.id);
+        out.push_str(",\"name\":");
+        push_json_string(mut out, entry.name);
+        out.push_str(",\"version\":");
+        push_json_string(mut out, entry.version);
+        out.push_str(",\"license\":");
+        push_json_string(mut out, entry.license);
+        out.push_str(",\"lockPath\":");
+        push_json_string(mut out, entry.lock_path);
+        out.push_str(",\"text\":");
+        push_json_string(mut out, entry.text);
+        out.push_byte(125u8);
+    };
+    out.push_str("],\"notices\":[");
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push_byte(44u8) };
+        push_json_string(mut out, entries[i].text);
+    };
+    out.push_str("],\"errors\":[");
+    for i in 0..errors.len() {
+        if i > 0u64 { out.push_byte(44u8) };
+        push_json_string(mut out, errors[i]);
+    };
+    out.push_str("]}");
+    out.to_str() ?? "{}"
+}
+
+fn usage_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64);
+    out.push_str("Usage: release-notices [options]\n");
+    out.push_str("\n");
+    out.push_str("Collects, validates and renders third-party notices from package-lock.json.\n");
+    out.push_str("\n");
+    out.push_str("Options:\n");
+    out.push_str("  --check                 Validate inputs; with --out verify the file is up to date\n");
+    out.push_str("  --json                  Print a machine-readable summary to stdout\n");
+    out.push_str("  --out PATH              Write THIRD-PARTY-NOTICES.txt into directory PATH (or to PATH.txt)\n");
+    out.push_str("  --spdx                  Render an SPDX 2.3 attribution JSON bundle\n");
+    out.push_str("  --format FORMAT         Attribution format: notices (default) or spdx\n");
+    out.push_str("  --root DIR              Repository root (default: current directory)\n");
+    out.push_str("  --cache DIR             Verified download cache (default: .work/oss-notices/cache)\n");
+    out.push_str("  --node-version vX.Y.Z   Target Node.js version for the pinned license (default: ${DEFAULT_NODE_VERSION})\n");
+    out.push_str("  --offline               Require verified cached texts; never reported as missing cache silently\n");
+    out.push_str("  -h, --help              Show this help\n");
+    out.push_str("  -V, --version           Show version\n");
+    out.to_str() ?? ""
+}
+
+fn default_options() -> Options {
+    Options {
+        check: false,
+        json: false,
+        offline: false,
+        help: false,
+        version: false,
+        root: ".",
+        out: "",
+        cache: "",
+        node_version: DEFAULT_NODE_VERSION,
+        format: "notices",
+    }
+}
+
+fn option_value(args: Vec<str>, index: u64, flag: str) -> (str, u64) fails { AppError } {
+    if index + 1u64 >= args.len() {
+        fail AppError { message: "Missing value for ${flag}", code: 2u8 }
+    };
+    (args[index + 1u64].clone(), index + 2u64)
+}
+
+fn parse_args(args: Vec<str>) -> Options fails { AppError } {
+    let opts = default_options();
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--check" {
+            opts.check = true;
+            i = i + 1u64;
+        } else if arg == "--json" {
+            opts.json = true;
+            i = i + 1u64;
+        } else if arg == "--offline" {
+            opts.offline = true;
+            i = i + 1u64;
+        } else if arg == "--spdx" {
+            opts.format = "spdx";
+            i = i + 1u64;
+        } else if arg == "-h" || arg == "--help" {
+            opts.help = true;
+            i = i + 1u64;
+        } else if arg == "-V" || arg == "--version" {
+            opts.version = true;
+            i = i + 1u64;
+        } else if arg == "--out" {
+            let pair = option_value(args, i, "--out")?;
+            opts.out = pair.0;
+            i = pair.1;
+        } else if arg.starts_with("--out=") {
+            opts.out = arg[6u64..].clone();
+            i = i + 1u64;
+        } else if arg == "--root" {
+            let pair = option_value(args, i, "--root")?;
+            opts.root = pair.0;
+            i = pair.1;
+        } else if arg.starts_with("--root=") {
+            opts.root = arg[7u64..].clone();
+            i = i + 1u64;
+        } else if arg == "--cache" {
+            let pair = option_value(args, i, "--cache")?;
+            opts.cache = pair.0;
+            i = pair.1;
+        } else if arg.starts_with("--cache=") {
+            opts.cache = arg[8u64..].clone();
+            i = i + 1u64;
+        } else if arg == "--node-version" {
+            let pair = option_value(args, i, "--node-version")?;
+            opts.node_version = pair.0;
+            i = pair.1;
+        } else if arg.starts_with("--node-version=") {
+            opts.node_version = arg[15u64..].clone();
+            i = i + 1u64;
+        } else if arg == "--format" {
+            let pair = option_value(args, i, "--format")?;
+            opts.format = pair.0;
+            i = pair.1;
+        } else if arg.starts_with("--format=") {
+            opts.format = arg[9u64..].clone();
+            i = i + 1u64;
+        } else {
+            fail AppError { message: "Unknown option: ${arg}", code: 2u8 }
+        }
+    };
+    if opts.format != "notices" && opts.format != "third-party-notices" &&
+        opts.format != "spdx" && opts.format != "spdx-json" {
+        fail AppError { message: "Invalid format: ${opts.format} (expected notices or spdx)", code: 2u8 }
+    };
+    if opts.format == "third-party-notices" { opts.format = "notices" };
+    if opts.format == "spdx-json" { opts.format = "spdx" };
+    opts
+}
+
+fn output_path_for(opts: Options) -> str needs { std.sys.Fs } {
+    if opts.out.is_empty() { return "" };
+    let out = opts.out;
+    if out.ends_with(".txt") || out.ends_with(".json") {
+        return out.clone()
+    };
+    if (std.sys.Fs.exists(out) ?? false) && path_is_file(out) {
+        return out.clone()
+    };
+    if opts.format == "spdx" {
+        std.path.join(out, "THIRD-PARTY-NOTICES.spdx.json")
+    } else {
+        std.path.join(out, "THIRD-PARTY-NOTICES.txt")
+    }
+}
+
+fn emit_error_json(node_version: str, format: str, message: str) -> u8 needs { std.sys.Host } {
+    let errors = Vec.new<str>();
+    errors.push(message.clone());
+    let text = render_json(Vec.new<NoticeEntry>(), node_target(node_version), format, "", errors);
+    if !stdout_text("${text}\n") {
+        stderr_line("error: cannot write stdout");
+    };
+    1u8
+}
+
+fn execute(opts: Options) -> u8 needs { std.sys.Host } fails { AppError } {
+    let root = if opts.root.is_empty() { "." } else { opts.root.clone() };
+    let cache = if opts.cache.is_empty() {
+        root_path(root, ".work/oss-notices/cache")
+    } else {
+        opts.cache.clone()
+    };
+    let collected_result = try {
+        collect_notices(root, cache, opts.node_version)?
+    };
+    let col = match collected_result {
+        .Ok(value) => value,
+        .Err(error) => {
+            if opts.json {
+                return emit_error_json(opts.node_version, opts.format, error.message)
+            };
+            stderr_line("error: ${error.message}");
+            return error.code
+        },
+    };
+    let out_path = output_path_for(opts);
+    let rendered = if opts.format == "spdx" {
+        render_spdx(col)
+    } else {
+        render_notices(col)?
+    };
+    if opts.check {
+        if out_path.is_empty() {
+            if opts.json {
+                let errors = Vec.new<str>();
+                let text = render_json(col.entries, col.node_version, opts.format, "", errors);
+                if !stdout_text("${text}\n") {
+                    fail AppError { message: "Cannot write stdout", code: 1u8 }
+                };
+            } else {
+                let summary = "OK: ${col.entries.len()} production packages validated (${rendered.len()} bytes, Node.js v${col.node_version})\n";
+                if !stdout_text(summary) {
+                    fail AppError { message: "Cannot write stdout", code: 1u8 }
+                };
+            };
+            return 0u8
+        };
+        let existing = match read_text_opt(out_path) {
+            Option.Some(value) => value,
+            Option.None => {
+                let message = "Missing output file: ${out_path}";
+                if opts.json {
+                    let errors = Vec.new<str>();
+                    errors.push(message.clone());
+                    let text = render_json(col.entries, col.node_version, opts.format, out_path, errors);
+                    let _ = stdout_text("${text}\n");
+                } else {
+                    stderr_line("error: ${message}");
+                };
+                return 1u8
+            },
+        };
+        if existing != rendered {
+            let message = "Notices are out of date: ${out_path}";
+            if opts.json {
+                let errors = Vec.new<str>();
+                errors.push(message.clone());
+                let text = render_json(col.entries, col.node_version, opts.format, out_path, errors);
+                let _ = stdout_text("${text}\n");
+            } else {
+                stderr_line("error: ${message}");
+            };
+            return 1u8
+        };
+        if opts.json {
+            let errors = Vec.new<str>();
+            let text = render_json(col.entries, col.node_version, opts.format, out_path, errors);
+            if !stdout_text("${text}\n") {
+                fail AppError { message: "Cannot write stdout", code: 1u8 }
+            };
+        } else {
+            let summary = "OK: ${out_path} is up to date (${rendered.len()} bytes)\n";
+            if !stdout_text(summary) {
+                fail AppError { message: "Cannot write stdout", code: 1u8 }
+            };
+        };
+        return 0u8
+    };
+    if !out_path.is_empty() {
+        write_text_file(out_path, rendered)?;
+        if opts.json {
+            let errors = Vec.new<str>();
+            let text = render_json(col.entries, col.node_version, opts.format, out_path, errors);
+            if !stdout_text("${text}\n") {
+                fail AppError { message: "Cannot write stdout", code: 1u8 }
+            };
+        };
+        return 0u8
+    };
+    if opts.json {
+        let errors = Vec.new<str>();
+        let text = render_json(col.entries, col.node_version, opts.format, "", errors);
+        if !stdout_text("${text}\n") {
+            fail AppError { message: "Cannot write stdout", code: 1u8 }
+        };
+        return 0u8
+    };
+    if !stdout_text(rendered) {
+        fail AppError { message: "Cannot write stdout", code: 1u8 }
+    };
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    let code = try {
+        let opts = parse_args(args)?;
+        if opts.help {
+            if !stdout_text(usage_text()) {
+                fail AppError { message: "Cannot write stdout", code: 1u8 }
+            };
+            0u8
+        } else if opts.version {
+            if !stdout_text("${TOOL_NAME} ${TOOL_VERSION} (blood native)\n") {
+                fail AppError { message: "Cannot write stdout", code: 1u8 }
+            };
+            0u8
+        } else {
+            execute(opts)?
+        }
+    } catch {
+        e => {
+            stderr_line("error: ${e.message}");
+            if e.code == 2u8 { 2u8 } else { 1u8 }
+        },
+    };
+    code
+}
