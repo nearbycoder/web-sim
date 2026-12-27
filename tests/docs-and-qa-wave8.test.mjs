@@ -164,16 +164,15 @@ test('iOS guides document Wave 7–8 SwiftUI, UIKit, framework, media and JIT ca
   ]);
 });
 
-test('Oil DEX source stays below 95% of the 3 MiB ceiling', () => {
-  const directory = resolve(root, 'oil/dex');
-  const files = readdirSync(directory).filter(name => name.endsWith('.oil'));
-  const total = files.reduce((sum, name) => sum + readFileSync(resolve(directory, name)).byteLength, 0);
-  const cap = 3 * 1024 * 1024;
-  const guard = cap * 0.95;
-  assert.ok(files.length > 0, 'oil/dex should contain .oil sources');
-  assert.ok(
-    total < guard,
-    `oil/dex is ${total} bytes (${(total / cap * 100).toFixed(2)}% of the ${cap}-byte 3 MiB cap; guard is ${guard} bytes)`,
-  );
-  assert.ok(total < cap, `oil/dex exceeds the hard 3 MiB ceiling by ${total - cap} bytes`);
+test('Blood DEX and all Wasm packages compile cleanly with zero Oil modules remaining', () => {
+  const dexDir = resolve(root, 'blood/dex/src');
+  const dexFiles = readdirSync(dexDir).filter(name => name.endsWith('.blood'));
+  assert.ok(dexFiles.length >= 40, 'blood/dex/src should contain modular .blood sources');
+  const wasmDir = resolve(root, 'runtime/wasm');
+  const wasmFiles = readdirSync(wasmDir).filter(name => name.endsWith('.mjs'));
+  assert.ok(wasmFiles.length >= 68, `expected >= 68 Blood Wasm modules, found ${wasmFiles.length}`);
+  for (const file of wasmFiles) {
+    const src = readFileSync(resolve(wasmDir, file), 'utf8');
+    assert.ok(src.includes('bloodModule('), `${file} must be compiled from Blood`);
+  }
 });

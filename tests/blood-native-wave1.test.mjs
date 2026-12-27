@@ -48,7 +48,7 @@ test('native Blood docs-checker rejects broken links and missing command section
   const dir = mkdtempSync(join(tmpdir(), 'blood-docs-checker-'))
   try {
     mkdirSync(join(dir, 'docs'), { recursive: true })
-    mkdirSync(join(dir, 'oil', 'protocol'), { recursive: true })
+    mkdirSync(join(dir, 'blood', 'protocol', 'src'), { recursive: true })
     writeFileSync(join(dir, 'README.md'), [
       '# Fixture',
       '[Guide](docs/guide.md)',
@@ -58,8 +58,8 @@ test('native Blood docs-checker rejects broken links and missing command section
       '',
     ].join('\n'))
     writeFileSync(join(dir, 'docs', 'guide.md'), '[Home](../README.md)\n')
-    writeFileSync(join(dir, 'oil', 'protocol', 'schema.oil'),
-      'action(commands,"first","desc",object(),true);\naction(commands,"second","desc",object(),true);\n')
+    writeFileSync(join(dir, 'blood', 'protocol', 'src', 'lib.blood'),
+      'Host.action(commands, "first", "desc", Host.object(), true)\nHost.action(commands, "second", "desc", Host.object(), true)\n')
     writeFileSync(join(dir, 'docs', 'agent-reference.md'), '### `first`\n### `second`\n')
 
     const ok = spawnSync(binary, [], { cwd: dir, encoding: 'utf8', timeout: 30000 })

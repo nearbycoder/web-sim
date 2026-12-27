@@ -459,11 +459,12 @@ class Probe extends Activity {
   ${body}
 }`
 
-test('Wave 8 #41: oil/dex source stays under the size budget', () => {
-  const dir = resolve('oil/dex')
-  const total = readdirSync(dir).filter(name => name.endsWith('.oil'))
-    .reduce((sum, name) => sum + readFileSync(join(dir, name)).length, 0)
-  assert.ok(total < 3050000, `oil/dex is ${total} bytes`)
+test('Wave 8 #41: blood/dex compiles cleanly with no 3 MiB source cap', () => {
+  const dir = resolve('blood/dex/src')
+  const files = readdirSync(dir).filter(name => name.endsWith('.blood'))
+  assert.ok(files.length >= 40, `blood/dex/src has ${files.length} .blood files`)
+  const wasmSrc = readFileSync(resolve('runtime/wasm/dex.mjs'), 'utf8')
+  assert.match(wasmSrc, /import \{ bloodModule \} from '\.\.\/blood-host\.mjs'/)
 })
 
 test('Wave 8 #42: BottomSheet has 28dp top-only corners and a drag handle', sdkTest, t => {

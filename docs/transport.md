@@ -14,12 +14,12 @@ Run `npm run dev` and open `http://127.0.0.1:4173/`. The local Node server relay
 
 ### Android APK limits
 
-The manifest must declare `android.permission.INTERNET`. If it declares Network Security Config, the import worker must verify a supported default-trust policy in the current APK. For targets at API 28 or later, the [policy reader](../oil/apk/network-policy.oil) recognizes a simple base policy that disables cleartext or narrowly scoped local development exceptions. These exceptions never grant access to the host machine. The [guest socket implementation](../oil/dex/193-local-socket.oil) connects endpoints within the same VM only.
+The manifest must declare `android.permission.INTERNET`. If it declares Network Security Config, the import worker must verify a supported default-trust policy in the current APK. For targets at API 28 or later, the [policy reader](../blood/) recognizes a simple base policy that disables cleartext or narrowly scoped local development exceptions. These exceptions never grant access to the host machine. The [guest socket implementation](../blood/) connects endpoints within the same VM only.
 
 The two supported HTTPS paths share up to four active request slots. Guest connectivity must be enabled.
 
 - `HttpsURLConnection` supports GET, HEAD, POST, PUT, DELETE and OPTIONS on a background worker. POST and PUT can send bodies. Each request and response body is limited to 32 KiB.
-- The [OkHttp adapter](../oil/dex/171-okhttp-policy.oil) supports ordinary HTTPS GET requests with the tested OkHttp 5.5.0 client layout. Replies can contain up to 1 MiB. Application interceptors, the guest cache and callbacks still execute in the APK. The default `NO_COOKIES` client cannot read or update the URLConnection cookie jar. Queued requests can be canceled while waiting for a slot.
+- The [OkHttp adapter](../blood/) supports ordinary HTTPS GET requests with the tested OkHttp 5.5.0 client layout. Replies can contain up to 1 MiB. Application interceptors, the guest cache and callbacks still execute in the APK. The default `NO_COOKIES` client cannot read or update the URLConnection cookie jar. Queued requests can be canceled while waiting for a slot.
 
 Node checks TLS for connections it opens. Public issuer enumeration requires a compatible server trust list matching Node's bundled public roots. Custom trust managers, client certificates, alternate hostname verifiers, certificate pinning and guest-supplied chain checks are unsupported. The OkHttp path also rejects custom DNS, proxies, socket factories and network interceptors. Apps requiring `X509TrustManagerExtensions` can fail at startup. The [Slip replay](../tests/dex-slip-apk.test.mjs) exercises local identity creation and stops at the app's custom TLS setup, before any transfer. For native Android networking, see [reference emulator setup](android-reference.md).
 

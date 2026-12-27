@@ -23,7 +23,7 @@ An app can request documents with `ACTION_OPEN_DOCUMENT` or `ACTION_GET_CONTENT`
 
 Each prompt accepts up to 16 items, subject to the app's MIME types, selection count and remaining quota. Each item can be at most 1 MiB. A task can retain up to 4 MiB across all selections and up to 256 temporary read grants. Only one prompt can be pending. A conflicting request is canceled without replacing the first.
 
-The guest receives read-only content URIs, with multiple selections in `ClipData` order. Through [ContentResolver](../oil/dex/224-picker-content.oil) it can query the display name, size and MIME type and open independent input streams. The grants expose no host path. They survive Activity recreation in the same task and expire when the VM closes. Persistable URI permission is unavailable. To keep a selected attachment after a cold launch, the app must save its own copy in durable storage.
+The guest receives read-only content URIs, with multiple selections in `ClipData` order. Through [ContentResolver](../blood/) it can query the display name, size and MIME type and open independent input streams. The grants expose no host path. They survive Activity recreation in the same task and expire when the VM closes. Persistable URI permission is unavailable. To keep a selected attachment after a cold launch, the app must save its own copy in durable storage.
 
 ## Saved records
 

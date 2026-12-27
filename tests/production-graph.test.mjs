@@ -29,8 +29,6 @@ test('every production JS/TS module and Oil/Blood Wasm binding has a live entry 
     const abi=JSON.parse(await readFile(abiPath,'utf8'))
     bloodModules.add(abi.output??item.name)
   }
-  const kernels=await readdir('oil',{withFileTypes:true})
-  const oilModules=new Set(kernels.filter(item=>item.isDirectory()).map(item=>item.name))
   // Blood Wasm bindings that have not yet replaced a production caller are
   // still checked by tests/blood-native-*.test.mjs.
   const standaloneBlood=new Set([...bloodModules].filter(name=>!inputs.has('runtime/wasm/'+name+'.mjs')))
@@ -41,7 +39,6 @@ test('every production JS/TS module and Oil/Blood Wasm binding has a live entry 
     for (const name of await readdir(dir,{recursive:true})) {
       const path=(dir+'/'+name).replaceAll('\\','/')
       if(!/\.[cm]?[jt]s$/.test(name)||name.endsWith('.d.ts')||types.has(path))continue
-      if(path==='runtime/oil-host.mjs')continue
       if(path.startsWith('runtime/wasm/')&&standaloneBlood.has(path.slice('runtime/wasm/'.length,-4)))continue
       if(!inputs.has(path))orphans.push(path)
     }
@@ -49,5 +46,5 @@ test('every production JS/TS module and Oil/Blood Wasm binding has a live entry 
   assert.deepEqual(orphans.sort(),[])
   assert.ok(inputs.has('runtime/blood-host.mjs'),'Blood Wasm host must be reachable')
   const generated=(await readdir('runtime/wasm')).filter(file=>file.endsWith('.mjs'))
-  assert.deepEqual(generated.sort(),[...new Set([...oilModules,...bloodModules])].map(name=>name+'.mjs').sort())
+  assert.deepEqual(generated.sort(),[...bloodModules].map(name=>name+'.mjs').sort())
 })

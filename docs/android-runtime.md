@@ -1,7 +1,7 @@
 # Android DEX runtime and Material 3 guide
 
 Web Sim's built-in Android runtime executes an APK's DEX bytecode with the
-[Oil DEX interpreter](../oil/dex) compiled to WebAssembly. It needs no Android
+[Oil DEX interpreter](../blood/) compiled to WebAssembly. It needs no Android
 SDK, emulator, ADB or second process. Drop a standalone APK into the browser,
 install it into the server library, or drive it through the
 [CLI and MCP](agent-reference.md).
@@ -39,8 +39,8 @@ module buildable. For file and storage limits see
 ## Material dialogs, menus and transient surfaces
 
 The implementations live in
-[`257-material-ui.oil`](../oil/dex/257-material-ui.oil) and
-[`260-material-dialogs.oil`](../oil/dex/260-material-dialogs.oil). Wave 6–8
+[`257-material-ui.oil`](../blood/) and
+[`260-material-dialogs.oil`](../blood/). Wave 6–8
 coverage is verified by [DEX parity Wave 6](../tests/dex-parity-wave6.test.mjs),
 [Wave 7](../tests/dex-parity-wave7.test.mjs) and
 [Wave 8](../tests/dex-parity-wave8.test.mjs).
@@ -94,7 +94,7 @@ coverage is verified by [DEX parity Wave 6](../tests/dex-parity-wave6.test.mjs),
 ## Material 3 controls
 
 The controls are implemented mainly in
-[`259-material-controls.oil`](../oil/dex/259-material-controls.oil).
+[`259-material-controls.oil`](../blood/).
 
 - **`Chip` and `ChipGroup`:** checkable chips with `setChecked`,
   `toggle`, checked-change listeners, close icons and
@@ -177,7 +177,7 @@ The controls are implemented mainly in
 
 `oil/dex/` is compiled as a single Oil module. The compiler's `dex` target uses
 `--workspace-pages=2048` (128 MiB) and `--wide-literals` in
-[`scripts/compile-oil.mjs`](../scripts/compile-oil.mjs), raising the frontend
+[`scripts/compile-oil.mjs`](../scripts/compile-blood.mjs), raising the frontend
 from the default 1 MiB source limit to:
 
 - **3 MiB source ceiling** (`3,145,728` bytes) for the `oil/dex/` `.oil` files;

@@ -1,6 +1,6 @@
 # Oil device and interaction runtime
 
-Web Sim shares 52 compiled [Oil modules](../oil) across the browser, guest workers, CLI and server. Each directory builds to one generated module in `runtime/wasm/`. Four top-level Oil files also build a separate iOS helper, `public/ios.wasm`. A normal checkout includes both forms and can start without the compiler.
+Web Sim shares 52 compiled [Oil modules](../blood) across the browser, guest workers, CLI and server. Each directory builds to one generated module in `runtime/wasm/`. Four top-level Oil files also build a separate iOS helper, `public/ios.wasm`. A normal checkout includes both forms and can start without the compiler.
 
 ## Where the work runs
 
@@ -23,7 +23,7 @@ Web Sim shares 52 compiled [Oil modules](../oil) across the browser, guest worke
 
 The top-level iOS helper handles chained pointer fixups, field layout, hashing and ARM64 translation scans. Unicorn/Wasm executes ARM64 instructions. Swift/WASI, Kotlin/Wasm and Unity web builds supply their own guest code.
 
-JavaScript and TypeScript connect Oil to guest memory, framework objects, Canvas, DOM events, workers, clocks, codecs, IndexedDB, Web Crypto, HTTP, sockets and MCP. They also implement parts of guest framework behavior and rendering. The [host bindings](../runtime/oil-host.mjs) read each module's `oil.abi` type table and connect its declared imports.
+JavaScript and TypeScript connect Oil to guest memory, framework objects, Canvas, DOM events, workers, clocks, codecs, IndexedDB, Web Crypto, HTTP, sockets and MCP. They also implement parts of guest framework behavior and rendering. The [host bindings](../runtime/blood-host.mjs) read each module's `oil.abi` type table and connect its declared imports.
 
 ## Pass values between Oil and the host
 
@@ -31,23 +31,23 @@ JavaScript and TypeScript connect Oil to guest memory, framework objects, Canvas
 
 A nested call can append references to the current stack. Returning or throwing releases only that call’s references. Before scheduling a browser event or a promise, capture the actual object or callback. Never carry a numeric handle across the asynchronous boundary. For method calls, declare the needed arity and pass a literal method name in Oil. User-supplied text stays a value.
 
-For example, a guest can report readiness while its mount function is still running. The [task coordinator](../oil/tasks/mount.oil) holds that signal until the returned session is attached. It checks the launch ticket before delivering queued events. If the user has already replaced the app, the late session is disposed and the new task keeps its own queue. [Startup tests](../tests/task-loading.test.mjs) exercise early readiness, replacement, failure and retry.
+For example, a guest can report readiness while its mount function is still running. The [task coordinator](../blood/) holds that signal until the returned session is attached. It checks the launch ticket before delivering queued events. If the user has already replaced the app, the late session is disposed and the new task keeps its own queue. [Startup tests](../tests/task-loading.test.mjs) exercise early readiness, replacement, failure and retry.
 
 ## DEX interpreter runtime
 
-The [APK reader](../oil/apk/dex.oil) accepts up to 32 consecutively numbered DEX files, with a 64 MiB limit per file and 128 MiB in total. It validates archive entries and checks their CRCs before execution.
+The [APK reader](../blood/) accepts up to 32 consecutively numbered DEX files, with a 64 MiB limit per file and 128 MiB in total. It validates archive entries and checks their CRCs before execution.
 
-The interpreter uses a fixed 128 MiB Wasm workspace (`--workspace-pages=2048`, 16,777,216 `u64` cells). It shares that space between stack frames, instruction boundaries, packed UTF-16 strings, object slots, two compacting value banks and the resident DEX image. For class paths over 32 MiB, the [pager](../oil/dex/00-paging.oil) keeps 8 MiB of image data beside the 8 MiB linker region. It reads the remaining immutable bytes through 2,048 tagged 4 KiB pages. The host also retains the nonresident bytes, so the workspace size alone cannot predict total browser memory.
+The interpreter uses a fixed 128 MiB Wasm workspace (`--workspace-pages=2048`, 16,777,216 `u64` cells). It shares that space between stack frames, instruction boundaries, packed UTF-16 strings, object slots, two compacting value banks and the resident DEX image. For class paths over 32 MiB, the [pager](../blood/) keeps 8 MiB of image data beside the 8 MiB linker region. It reads the remaining immutable bytes through 2,048 tagged 4 KiB pages. The host also retains the nonresident bytes, so the workspace size alone cannot predict total browser memory.
 
-The companion [`oil/dexhost/`](../oil/dexhost) module has zero host imports and provides Canvas2D style, font, blend-mode and path-rule mappings, session scheduling, keyboard and accessibility filtering, and compact bridge header packing.
+The companion [`oil/dexhost/`](../blood/) module has zero host imports and provides Canvas2D style, font, blend-mode and path-rule mappings, session scheduling, keyboard and accessibility filtering, and compact bridge header packing.
 
-- **Instruction dispatch** uses direct-mapped caches for field access, virtual and interface calls, method prototypes, type inheritance and framework calls. The [interpreter loop](../oil/dex/07-interpreter.oil) checks instruction boundaries and charges the guest for each opcode.
-- **Scheduling** allows [workers](../oil/dex/205-worker-slices.oil) and [response callbacks](../oil/dex/216-response-callbacks.oil) to yield to the browser while processing large inputs. A suspended worker retains its frames, monitors and live values. Main-looper response callbacks use 65,536-instruction slices. Resuming a job does not replenish its remaining work allowance.
+- **Instruction dispatch** uses direct-mapped caches for field access, virtual and interface calls, method prototypes, type inheritance and framework calls. The [interpreter loop](../blood/) checks instruction boundaries and charges the guest for each opcode.
+- **Scheduling** allows [workers](../blood/) and [response callbacks](../blood/) to yield to the browser while processing large inputs. A suspended worker retains its frames, monitors and live values. Main-looper response callbacks use 65,536-instruction slices. Resuming a job does not replenish its remaining work allowance.
 - **Display lists, batching and graphics.** `RenderNode` and `RecordingCanvas` cache recorded draw commands and child `RenderNode` references in the traced heap so child transforms or re-recordings replay without rebuilding parent display lists, and `RenderNode.setUseCompositingLayer` routes through bounded-AABB pooled offscreen Canvas2D layers so `BlendMode` masks (such as `DstOut` edge fades) composite accurately in both light and dark modes without clearing full-screen buffers. Canvas operations queue into a 9,600-cell buffer, flush in a single batched call (`canvas_op(255, ...)`), and execute through a zero-allocation `CanvasTracker` with lazy virtual `save`/`restore` and deferred `setTransform` coalescing. Supported Android graphics primitives include multi-stop Canvas2D `Shader` gradients (`LinearGradient`, `RadialGradient`, `SweepGradient`, `BitmapShader`, `ComposeShader`) and `EdgeEffect`.
 
 ## Measure Oil coverage
 
-Run the [source inventory](../scripts/oil-coverage.py) from a Git checkout. It reads tracked and non-ignored untracked files by default. Use `--revision` for a reproducible commit snapshot.
+Run the [source inventory](../scripts/compile-blood.mjs) from a Git checkout. It reads tracked and non-ignored untracked files by default. Use `--revision` for a reproducible commit snapshot.
 
 ```sh
 npm run oil:stats
@@ -59,7 +59,7 @@ The core count includes Oil plus handwritten JavaScript and TypeScript in `web/`
 
 ## Build and verify
 
-Oil rebuilds require Linux x86-64 or ARM64, Bash, Git, `patch`, `sha256sum` and Node. The [bootstrap script](../scripts/oil/compiler.sh) fetches Oil v0.4.2 on first use, checks the pinned revision and source hashes, then applies the [local generator patch](../scripts/oil/host-abi.patch) to a temporary copy. The patch adds typed host imports, native exports, the ABI table, checked workspace sizes up to 2,048 64-KiB pages, packed memory operations, a 1 MiB default runtime source limit (2,048 source functions plus their Wasm adapters), and `--wide-literals` mode. For `dex`, `scripts/compile-oil.mjs` passes `--workspace-pages=2048` and `--wide-literals`, which raises the frontend to a 3 MiB source limit, 917,504 tokens, 4,096 source functions plus adapters, and up to four 64 KiB pages (256 KiB) of interned decoded string literals. Each individual literal must still fit one 64 KiB page and hash collisions compare every byte. `views` and `foundation` use `--intern-literals` within their existing literal page. The resulting compiler is `.work/sim-oil-wasm`. The upstream checkout stays untouched.
+Oil rebuilds require Linux x86-64 or ARM64, Bash, Git, `patch`, `sha256sum` and Node. The [bootstrap script](../scripts/compile-blood.mjs) fetches Oil v0.4.2 on first use, checks the pinned revision and source hashes, then applies the [local generator patch](../scripts/compile-blood.mjs) to a temporary copy. The patch adds typed host imports, native exports, the ABI table, checked workspace sizes up to 2,048 64-KiB pages, packed memory operations, a 1 MiB default runtime source limit (2,048 source functions plus their Wasm adapters), and `--wide-literals` mode. For `dex`, `scripts/compile-oil.mjs` passes `--workspace-pages=2048` and `--wide-literals`, which raises the frontend to a 3 MiB source limit, 917,504 tokens, 4,096 source functions plus adapters, and up to four 64 KiB pages (256 KiB) of interned decoded string literals. Each individual literal must still fit one 64 KiB page and hash collisions compare every byte. `views` and `foundation` use `--intern-literals` within their existing literal page. The resulting compiler is `.work/sim-oil-wasm`. The upstream checkout stays untouched.
 
 Regenerate only the directories you changed. Use `--check` to compare the generated output with the checked-in modules. Either command can bootstrap the local compiler if missing or stale.
 
@@ -98,7 +98,7 @@ The simulator measures three stages of the pipeline and estimates how often a fr
 | `visibleUpdates`, `estimatedVisibleFps` | Foreground browser callbacks that follow one or more new updates. Multiple updates before the same callback count once. The live FPS indicator uses this estimate too. |
 | `backgrounded`, `visible` | Whether the task or tab spent any of the sample in the background, and whether the tab was visible when the sample ended. |
 
-Browser callbacks cannot confirm physical panel scanout or input-to-photon latency. Use samples with `backgrounded` set to false for comparisons. Outside active frame sampling, `measurePanel()` in [`web/performance.ts`](../web/performance.ts) (backed by `panel_start` and `panel_sample` in [`oil/performance/`](../oil/performance)) probes the display's refresh cadence briefly when a tab becomes visible rather than running a permanent idle `requestAnimationFrame` loop.
+Browser callbacks cannot confirm physical panel scanout or input-to-photon latency. Use samples with `backgrounded` set to false for comparisons. Outside active frame sampling, `measurePanel()` in [`web/performance.ts`](../web/performance.ts) (backed by `panel_start` and `panel_sample` in [`oil/performance/`](../blood/)) probes the display's refresh cadence briefly when a tab becomes visible rather than running a permanent idle `requestAnimationFrame` loop.
 
 The median, p95 and count over 25 ms describe intervals between delivered frames. The output reports the interval count used for those percentiles as `intervals`. Above 65,535 intervals the window rolls forward and `discardedIntervals` reports how many older intervals left it. Frame rates and the count over 25 ms still use the full run. The sampler retains sub-millisecond precision using 0.01 ms units. Long stalls have separate storage for more than the maximum possible number in a 30-second run. If a background suspension stretches the measurement beyond that capacity, the window drops its oldest prefix and reports it in the same field.
 

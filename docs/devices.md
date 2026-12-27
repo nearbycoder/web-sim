@@ -35,5 +35,5 @@ npm run sim -- rotate
 npm run sim -- inspect
 ```
 
-The catalog lives in [Oil device profiles](../oil/device/profiles.oil). [Metrics](../oil/device/metrics.oil) and [measured panel edges](../oil/device/panel.oil) drive both the browser and local automation. The [display regressions](../tests/samsung.test.mjs) check dimensions, logical sizes, platform filters, gesture boundaries and appearance restoration.
+The catalog lives in [Oil device profiles](../blood/). [Metrics](../blood/) and [measured panel edges](../blood/) drive both the browser and local automation. The [display regressions](../tests/samsung.test.mjs) check dimensions, logical sizes, platform filters, gesture boundaries and appearance restoration.
 
