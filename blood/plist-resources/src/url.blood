@@ -1,0 +1,781 @@
+// Android HTTPS URL normalization, relative URL resolution, query encoding,
+// HTTP header canonicalization and redirect helpers.
+namespace plist_resources;
+
+struct UrlParts {
+    scheme: str,
+    has_userinfo: bool,
+    userinfo: str,
+    host: str,
+    port: str,
+    path: str,
+    has_query: bool,
+    query: str,
+    has_fragment: bool,
+    fragment: str,
+}
+
+fn empty_url() -> UrlParts {
+    UrlParts {
+        scheme: "",
+        has_userinfo: false,
+        userinfo: "",
+        host: "",
+        port: "",
+        path: "",
+        has_query: false,
+        query: "",
+        has_fragment: false,
+        fragment: "",
+    }
+}
+
+fn url_clean(src: [u8], mut out: std.bytes.Bytes) {
+    let start = 0u64;
+    let end = src.len();
+    while start < end && src[start] <= 32u8 { start = start + 1u64 }
+    while end > start && src[end - 1u64] <= 32u8 { end = end - 1u64 }
+    for i in start..end {
+        let c = src[i];
+        if c != 9u8 && c != 10u8 && c != 13u8 { out.push_byte(c) }
+    }
+}
+
+fn url_hex_upper(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+fn url_push_percent(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(37u8);
+    out.push_byte(url_hex_upper((b >> 4u8) & 15u8));
+    out.push_byte(url_hex_upper(b & 15u8));
+}
+
+fn url_unreserved(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+    (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+}
+
+fn url_encode_unreserved(src: [u8], start: u64, end: u64, space_plus: bool, mut out: std.bytes.Bytes) {
+    let n = if end <= src.len() && end >= start { end - start } else { 0u64 };
+    for i in 0..n {
+        let c = src[start + i];
+        if url_unreserved(c) {
+            out.push_byte(c);
+        } else if space_plus && c == 32u8 {
+            out.push_byte(43u8);
+        } else {
+            url_push_percent(mut out, c);
+        }
+    }
+}
+
+fn url_path_char_ok(c: u8) -> bool {
+    !(c <= 32u8 || c == 34u8 || c == 35u8 || c == 60u8 || c == 62u8 ||
+      c == 63u8 || c == 96u8 || c == 123u8 || c == 125u8 || c >= 127u8)
+}
+
+fn url_push_path_segment(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64) {
+    let n = if end <= src.len() && end >= start { end - start } else { 0u64 };
+    for i in 0..n {
+        let c = src[start + i];
+        if url_path_char_ok(c) { out.push_byte(c) } else { url_push_percent(mut out, c) }
+    }
+}
+
+fn url_query_char_ok(c: u8) -> bool {
+    !(c <= 32u8 || c == 34u8 || c == 35u8 || c == 39u8 || c == 60u8 || c == 62u8 || c >= 127u8)
+}
+
+fn url_push_query_encoded(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let n = if end <= src.len() && end >= start { end - start } else { 0u64 };
+    for i in 0..n {
+        let c = src[start + i];
+        if url_query_char_ok(c) { out.push_byte(c) } else { url_push_percent(mut out, c) }
+    }
+}
+
+fn url_fragment_char_ok(c: u8) -> bool {
+    !(c <= 32u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 96u8 || c >= 127u8)
+}
+
+fn url_push_fragment_encoded(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let n = if end <= src.len() && end >= start { end - start } else { 0u64 };
+    for i in 0..n {
+        let c = src[start + i];
+        if url_fragment_char_ok(c) { out.push_byte(c) } else { url_push_percent(mut out, c) }
+    }
+}
+
+fn url_userinfo_char_ok(c: u8) -> bool {
+    if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+       (c >= 48u8 && c <= 57u8) { return true }
+    c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 || c == 33u8 || c == 36u8 ||
+    c == 38u8 || c == 39u8 || c == 40u8 || c == 41u8 || c == 42u8 || c == 43u8 ||
+    c == 44u8 || c == 59u8 || c == 61u8 || c == 58u8 || c == 37u8
+}
+
+fn url_push_userinfo_encoded(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let n = if end <= src.len() && end >= start { end - start } else { 0u64 };
+    for i in 0..n {
+        let c = src[start + i];
+        if url_userinfo_char_ok(c) { out.push_byte(c) } else { url_push_percent(mut out, c) }
+    }
+}
+
+fn url_byte_ci(src: [u8], idx: u64, expected: u8) -> bool {
+    if idx >= src.len() { return false }
+    lower_byte(src[idx]) == lower_byte(expected)
+}
+
+fn url_dot_kind(src: [u8], start: u64, end: u64) -> u64 {
+    let n = end - start;
+    if n == 1u64 {
+        if src[start] == 46u8 { return 1u64 }
+    } else if n == 2u64 {
+        if src[start] == 46u8 && src[start + 1u64] == 46u8 { return 2u64 }
+    } else if n == 3u64 {
+        if src[start] == 46u8 { return 1u64 }
+        if src[start] == 37u8 && url_byte_ci(src, start + 1u64, 50u8) &&
+           url_byte_ci(src, start + 2u64, 101u8) { return 1u64 }
+    } else if n == 4u64 {
+        if src[start] == 46u8 && src[start + 1u64] == 37u8 &&
+           url_byte_ci(src, start + 2u64, 50u8) && url_byte_ci(src, start + 3u64, 101u8) {
+            return 2u64
+        }
+        if src[start] == 37u8 && url_byte_ci(src, start + 1u64, 50u8) &&
+           url_byte_ci(src, start + 2u64, 101u8) && src[start + 3u64] == 46u8 {
+            return 2u64
+        }
+    } else if n == 6u64 {
+        if src[start] == 37u8 && url_byte_ci(src, start + 1u64, 50u8) &&
+           url_byte_ci(src, start + 2u64, 101u8) && src[start + 3u64] == 37u8 &&
+           url_byte_ci(src, start + 4u64, 50u8) && url_byte_ci(src, start + 5u64, 101u8) {
+            return 2u64
+        }
+    }
+    0u64
+}
+
+fn url_normalize_path(src: [u8], start_in: u64, end: u64, mut out: std.bytes.Bytes) -> bool {
+    if end > src.len() || end < start_in { return false }
+    if start_in == end {
+        out.push_byte(47u8);
+        return true
+    }
+    let start = start_in;
+    if src[start] != 47u8 && src[start] != 92u8 { return false }
+    let segments = Vec.new<str>();
+    let seg_start = start + 1u64;
+    let pos = seg_start;
+    while pos <= end {
+        let is_sep = pos == end || src[pos] == 47u8 || src[pos] == 92u8;
+        if is_sep {
+            let is_last = pos == end;
+            let kind = url_dot_kind(src, seg_start, pos);
+            if kind == 1u64 {
+                if is_last { segments.push("") }
+            } else if kind == 2u64 {
+                let _ = segments.pop() ?? "";
+                if is_last { segments.push("") }
+            } else {
+                let seg = std.bytes.Bytes.new();
+                url_push_path_segment(mut seg, src, seg_start, pos);
+                let sv = seg.view_of();
+                let owned = bytes_to_str(sv);
+                segments.push(owned);
+            }
+            seg_start = pos + 1u64;
+        }
+        pos = pos + 1u64;
+    }
+    out.push_byte(47u8);
+    for i in 0..segments.len() {
+        if i != 0u64 { out.push_byte(47u8) }
+        let seg_buf = std.bytes.of_str(segments[i]);
+        let seg_view = seg_buf.view_of();
+        out.push_bytes(seg_view);
+    }
+    true
+}
+
+fn url_default_port(scheme: str) -> u64 {
+    if scheme == "http" || scheme == "ws" { return 80u64 }
+    if scheme == "https" || scheme == "wss" { return 443u64 }
+    0u64
+}
+
+fn url_supported_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss"
+}
+
+fn url_parse_port(src: [u8], start: u64, end: u64, scheme: str, mut out: std.bytes.Bytes) -> bool {
+    out.clear();
+    if start == end { return true }
+    let value = 0u64;
+    for i in start..end {
+        let c = src[i];
+        if c < 48u8 || c > 57u8 { return false }
+        if value > 65535u64 / 10u64 { return false }
+        value = value * 10u64 + (c - 48u8).to_u64();
+        if value > 65535u64 { return false }
+    }
+    if value == url_default_port(scheme) { return true }
+    let s = "";
+    std.text.push_u64(mut s, value);
+    out.push_str(s);
+    true
+}
+
+fn url_parse_host(src: [u8], start_in: u64, end_in: u64, scheme: str,
+                  mut host_out: std.bytes.Bytes, mut port_out: std.bytes.Bytes) -> bool {
+    host_out.clear();
+    port_out.clear();
+    if start_in >= end_in { return false }
+    let host_end = end_in;
+    let port_start = end_in;
+    let has_port = false;
+    if src[start_in] == 91u8 {
+        let close = 0u64;
+        let found = false;
+        let i = start_in + 1u64;
+        while i < end_in {
+            if src[i] == 93u8 { close = i; found = true; break }
+            i = i + 1u64;
+        }
+        if !found || close == start_in + 1u64 { return false }
+        host_end = close + 1u64;
+        if host_end < end_in {
+            if src[host_end] != 58u8 { return false }
+            port_start = host_end + 1u64;
+            has_port = true;
+        }
+        for j in start_in + 1u64..close {
+            let c = src[j];
+            let ok = (c >= 48u8 && c <= 57u8) || (lower_byte(c) >= 97u8 && lower_byte(c) <= 102u8) ||
+                     c == 58u8 || c == 46u8;
+            if !ok { return false }
+        }
+    } else {
+        let found = false;
+        let i = start_in;
+        while i < end_in {
+            if src[i] == 58u8 {
+                if found { return false }
+                found = true;
+                host_end = i;
+                port_start = i + 1u64;
+                has_port = true;
+            }
+            i = i + 1u64;
+        }
+        if host_end == start_in { return false }
+    }
+    let bracketed = src[start_in] == 91u8;
+    for j in start_in..host_end {
+        let c = src[j];
+        if bracketed {
+            if j == start_in || j == host_end - 1u64 {
+                host_out.push_byte(c);
+            } else {
+                host_out.push_byte(lower_byte(c));
+            }
+        } else {
+            if c <= 32u8 || c == 127u8 || c == 35u8 || c == 37u8 || c == 47u8 || c == 58u8 ||
+               c == 60u8 || c == 62u8 || c == 63u8 || c == 64u8 || c == 91u8 || c == 92u8 ||
+               c == 93u8 || c == 94u8 || c == 124u8 || c >= 128u8 {
+                return false
+            }
+            host_out.push_byte(lower_byte(c));
+        }
+    }
+    if has_port {
+        if !url_parse_port(src, port_start, end_in, scheme, mut port_out) { return false }
+    }
+    true
+}
+
+fn url_parse(src: [u8]) -> (UrlParts, bool) {
+    let clean = std.bytes.Bytes.new();
+    url_clean(src, mut clean);
+    let s = clean.view_of();
+    if s.len() == 0u64 { return (empty_url(), false) }
+    let colon = 0u64;
+    let has_colon = false;
+    for i in 0..s.len() {
+        let c = s[i];
+        if c == 58u8 { colon = i; has_colon = true; break }
+        if i == 0u64 {
+            if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) {
+                return (empty_url(), false)
+            }
+        } else {
+            if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                 (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8) {
+                return (empty_url(), false)
+            }
+        }
+    }
+    if !has_colon || colon == 0u64 { return (empty_url(), false) }
+    let scheme_buf = std.bytes.Bytes.new();
+    for i in 0..colon { scheme_buf.push_byte(lower_byte(s[i])) }
+    let scheme = bytes_to_str(scheme_buf.view_of());
+    if !url_supported_scheme(scheme) { return (empty_url(), false) }
+    let pos = colon + 1u64;
+    if pos + 1u64 >= s.len() || s[pos] != 47u8 || s[pos + 1u64] != 47u8 {
+        return (empty_url(), false)
+    }
+    pos = pos + 2u64;
+    let auth_start = pos;
+    while pos < s.len() {
+        let c = s[pos];
+        if c == 47u8 || c == 92u8 || c == 63u8 || c == 35u8 { break }
+        pos = pos + 1u64;
+    }
+    let auth_end = pos;
+    let userinfo_end = auth_start;
+    let has_at = false;
+    for i in auth_start..auth_end {
+        if s[i] == 64u8 {
+            userinfo_end = i;
+            has_at = true;
+        }
+    }
+    let host_start = if has_at { userinfo_end + 1u64 } else { auth_start };
+    let userinfo = std.bytes.Bytes.new();
+    if has_at {
+        url_push_userinfo_encoded(s, auth_start, userinfo_end, mut userinfo);
+    }
+    let host = std.bytes.Bytes.new();
+    let port = std.bytes.Bytes.new();
+    if !url_parse_host(s, host_start, auth_end, scheme, mut host, mut port) {
+        return (empty_url(), false)
+    }
+    let host_str = bytes_to_str(host.view_of());
+    let port_str = bytes_to_str(port.view_of());
+    let userinfo_str = bytes_to_str(userinfo.view_of());
+    let has_userinfo = userinfo_str.len() > 0u64;
+
+    let path_start = pos;
+    while pos < s.len() && s[pos] != 63u8 && s[pos] != 35u8 { pos = pos + 1u64 }
+    let path_end = pos;
+    let path_buf = std.bytes.Bytes.new();
+    if path_start == path_end {
+        path_buf.push_byte(47u8);
+    } else {
+        if !url_normalize_path(s, path_start, path_end, mut path_buf) {
+            return (empty_url(), false)
+        }
+    }
+    let path_str = bytes_to_str(path_buf.view_of());
+    let has_query = false;
+    let query_str = "";
+    if pos < s.len() && s[pos] == 63u8 {
+        has_query = true;
+        pos = pos + 1u64;
+        let qstart = pos;
+        while pos < s.len() && s[pos] != 35u8 { pos = pos + 1u64 }
+        let qbuf = std.bytes.Bytes.new();
+        url_push_query_encoded(s, qstart, pos, mut qbuf);
+        query_str = bytes_to_str(qbuf.view_of());
+    }
+    let has_fragment = false;
+    let fragment_str = "";
+    if pos < s.len() && s[pos] == 35u8 {
+        has_fragment = true;
+        pos = pos + 1u64;
+        let fbuf = std.bytes.Bytes.new();
+        url_push_fragment_encoded(s, pos, s.len(), mut fbuf);
+        fragment_str = bytes_to_str(fbuf.view_of());
+    }
+    let parts = UrlParts {
+        scheme: scheme,
+        has_userinfo: has_userinfo,
+        userinfo: userinfo_str,
+        host: host_str,
+        port: port_str,
+        path: path_str,
+        has_query: has_query,
+        query: query_str,
+        has_fragment: has_fragment,
+        fragment: fragment_str,
+    };
+    (parts, true)
+}
+
+fn url_serialize_into(parts: UrlParts, mut out: std.bytes.Bytes) {
+    let sb = std.bytes.of_str(parts.scheme);
+    out.push_bytes(sb.view_of());
+    out.push_str("://");
+    if parts.has_userinfo && parts.userinfo.len() > 0u64 {
+        let ub = std.bytes.of_str(parts.userinfo);
+        out.push_bytes(ub.view_of());
+        out.push_byte(64u8);
+    }
+    let hb = std.bytes.of_str(parts.host);
+    out.push_bytes(hb.view_of());
+    if parts.port.len() > 0u64 {
+        out.push_byte(58u8);
+        let pb = std.bytes.of_str(parts.port);
+        out.push_bytes(pb.view_of());
+    }
+    let pathb = std.bytes.of_str(parts.path);
+    out.push_bytes(pathb.view_of());
+    if parts.has_query {
+        out.push_byte(63u8);
+        let qb = std.bytes.of_str(parts.query);
+        out.push_bytes(qb.view_of());
+    }
+    if parts.has_fragment {
+        out.push_byte(35u8);
+        let fb = std.bytes.of_str(parts.fragment);
+        out.push_bytes(fb.view_of());
+    }
+}
+
+fn url_has_scheme(s: [u8]) -> bool {
+    if s.len() == 0u64 { return false }
+    let c0 = s[0];
+    if !((c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)) { return false }
+    for i in 1..s.len() {
+        let c = s[i];
+        if c == 58u8 { return true }
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+             (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8) {
+            return false
+        }
+    }
+    false
+}
+
+fn url_resolve(spec: [u8], base_bytes: [u8]) -> (UrlParts, bool) {
+    let clean = std.bytes.Bytes.new();
+    url_clean(spec, mut clean);
+    let s = clean.view_of();
+    if url_has_scheme(s) {
+        return url_parse(s)
+    }
+    let base_first = if base_bytes.len() == 0u64 {
+        return (empty_url(), false)
+    } else { base_bytes };
+    let bbase = url_parse(base_first);
+    if !bbase.1 { return (empty_url(), false) }
+    let base = bbase.0;
+    if s.len() >= 2u64 && s[0] == 47u8 && s[1] == 47u8 {
+        let combined = std.bytes.Bytes.new();
+        combined.push_str(base.scheme);
+        combined.push_byte(58u8);
+        let sv = s[0..s.len()];
+        combined.push_bytes(sv);
+        return url_parse(combined.view_of())
+    }
+    let hash = 0u64;
+    let has_hash = false;
+    for i in 0..s.len() {
+        if s[i] == 35u8 { hash = i; has_hash = true; break }
+    }
+    let before_hash = if has_hash { hash } else { s.len() };
+    let qmark = 0u64;
+    let has_q = false;
+    for i in 0..before_hash {
+        if s[i] == 63u8 { qmark = i; has_q = true; break }
+    }
+    let path_end = if has_q { qmark } else { before_hash };
+    let path_buf = std.bytes.Bytes.new();
+    let query_str = "";
+    let has_query = false;
+    let fragment_str = "";
+    let has_fragment = false;
+    if has_q {
+        has_query = true;
+        let qb = std.bytes.Bytes.new();
+        url_push_query_encoded(s, qmark + 1u64, before_hash, mut qb);
+        query_str = bytes_to_str(qb.view_of());
+    }
+    if has_hash {
+        has_fragment = true;
+        let fb = std.bytes.Bytes.new();
+        url_push_fragment_encoded(s, hash + 1u64, s.len(), mut fb);
+        fragment_str = bytes_to_str(fb.view_of());
+    }
+    let new_path = "";
+    if path_end == 0u64 {
+        new_path = base.path.clone();
+        if !has_query {
+            has_query = base.has_query;
+            query_str = base.query.clone();
+        }
+    } else if s[0] == 47u8 || s[0] == 92u8 {
+        if !url_normalize_path(s, 0u64, path_end, mut path_buf) { return (empty_url(), false) }
+        new_path = bytes_to_str(path_buf.view_of());
+        if !has_query { has_query = false; query_str = "" }
+    } else {
+        let dir = std.bytes.Bytes.new();
+        let bp = std.bytes.of_str(base.path);
+        let bv = bp.view_of();
+        let last_slash = 0u64;
+        let found = false;
+        for i in 0..bv.len() {
+            if bv[i] == 47u8 { last_slash = i; found = true }
+        }
+        if found {
+            for i in 0..last_slash + 1u64 { dir.push_byte(bv[i]) }
+        } else {
+            dir.push_byte(47u8);
+        }
+        dir.push_bytes(s[0..path_end]);
+        if !url_normalize_path(dir.view_of(), 0u64, dir.len(), mut path_buf) {
+            return (empty_url(), false)
+        }
+        new_path = bytes_to_str(path_buf.view_of());
+        if !has_query { has_query = false; query_str = "" }
+    }
+    let parts = UrlParts {
+        scheme: base.scheme.clone(),
+        has_userinfo: base.has_userinfo,
+        userinfo: base.userinfo.clone(),
+        host: base.host.clone(),
+        port: base.port.clone(),
+        path: new_path,
+        has_query: has_query,
+        query: query_str,
+        has_fragment: has_fragment,
+        fragment: fragment_str,
+    };
+    (parts, true)
+}
+
+@export("normalize_url")
+pub fn normalize_url(url: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_parse(url);
+    if !parsed.1 { return 0u32 }
+    let builder = std.bytes.Bytes.new();
+    url_serialize_into(parsed.0, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("resolve_url")
+pub fn resolve_url(spec: [u8], base: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_resolve(spec, base);
+    if !parsed.1 { return 0u32 }
+    let builder = std.bytes.Bytes.new();
+    url_serialize_into(parsed.0, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("resolve_redirect")
+pub fn resolve_redirect(location: [u8], current_url: [u8], mut out: [u8]) -> u32 {
+    resolve_url(location, current_url, mut out)
+}
+
+@export("android_target")
+pub fn android_target(spec: [u8], base: [u8], mut out: [u8]) -> u32 {
+    let n = spec.len();
+    if n == 0u64 || n > 8192u64 { return 0u32 }
+    for i in 0..n {
+        let c = spec[i];
+        if !(c > 32u8 && c != 92u8 && c != 127u8) { return 0u32 }
+    }
+    let parsed = url_resolve(spec, base);
+    if !parsed.1 { return 0u32 }
+    let parts = parsed.0;
+    if parts.scheme != "https" || (parts.has_userinfo && parts.userinfo.len() > 0u64) {
+        return 0u32
+    }
+    let builder = std.bytes.Bytes.new();
+    url_serialize_into(parts, mut builder);
+    if builder.len() > 8192u64 { return 0u32 }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("url_scheme")
+pub fn url_scheme(url: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_parse(url);
+    if !parsed.1 { return 0u32 }
+    let b = std.bytes.of_str(parsed.0.scheme);
+    push_bytes_to_out(b.view_of(), mut out)
+}
+
+@export("url_host")
+pub fn url_host(url: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_parse(url);
+    if !parsed.1 { return 0u32 }
+    let b = std.bytes.of_str(parsed.0.host);
+    push_bytes_to_out(b.view_of(), mut out)
+}
+
+@export("url_path")
+pub fn url_path(url: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_parse(url);
+    if !parsed.1 { return 0u32 }
+    let b = std.bytes.of_str(parsed.0.path);
+    push_bytes_to_out(b.view_of(), mut out)
+}
+
+@export("url_query")
+pub fn url_query(url: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_parse(url);
+    if !parsed.1 || !parsed.0.has_query { return 0u32 }
+    let b = std.bytes.of_str(parsed.0.query);
+    push_bytes_to_out(b.view_of(), mut out)
+}
+
+@export("url_origin")
+pub fn url_origin(url: [u8], mut out: [u8]) -> u32 {
+    let parsed = url_parse(url);
+    if !parsed.1 { return 0u32 }
+    let parts = parsed.0;
+    let builder = std.bytes.Bytes.new();
+    let sb = std.bytes.of_str(parts.scheme);
+    builder.push_bytes(sb.view_of());
+    builder.push_str("://");
+    let hb = std.bytes.of_str(parts.host);
+    builder.push_bytes(hb.view_of());
+    if parts.port.len() > 0u64 {
+        builder.push_byte(58u8);
+        let pb = std.bytes.of_str(parts.port);
+        builder.push_bytes(pb.view_of());
+    }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("query_encode")
+pub fn query_encode(value: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    url_encode_unreserved(value, 0u64, value.len(), false, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("form_encode")
+pub fn form_encode(value: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    url_encode_unreserved(value, 0u64, value.len(), true, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("query_pair")
+pub fn query_pair(key: [u8], value: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    url_encode_unreserved(key, 0u64, key.len(), false, mut builder);
+    builder.push_byte(61u8);
+    url_encode_unreserved(value, 0u64, value.len(), false, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("form_pair")
+pub fn form_pair(key: [u8], value: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    url_encode_unreserved(key, 0u64, key.len(), true, mut builder);
+    builder.push_byte(61u8);
+    url_encode_unreserved(value, 0u64, value.len(), true, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+fn url_percent_decode(data: [u8], form: bool, mut out: std.bytes.Bytes) -> bool {
+    let i = 0u64;
+    let n = data.len();
+    while i < n {
+        let c = data[i];
+        if c == 43u8 && form {
+            out.push_byte(32u8);
+            i = i + 1u64;
+        } else if c == 37u8 && i + 2u64 < n {
+            let h0 = hex_value(data[i + 1u64]);
+            let h1 = hex_value(data[i + 2u64]);
+            if h0 < 16u64 && h1 < 16u64 {
+                out.push_byte(((h0 << 4u64) | h1).to_u8());
+                i = i + 3u64;
+            } else {
+                out.push_byte(c);
+                i = i + 1u64;
+            }
+        } else {
+            out.push_byte(c);
+            i = i + 1u64;
+        }
+    }
+    true
+}
+
+@export("percent_decode")
+pub fn percent_decode(value: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    let _ = url_percent_decode(value, false, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("form_decode")
+pub fn form_decode(value: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    let _ = url_percent_decode(value, true, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+// ---- HTTP header canonicalization ---------------------------------------
+
+@export("canonical_header")
+pub fn canonical_header(name: [u8], mut out: [u8]) -> u32 {
+    let n = name.len();
+    if n == 0u64 || n > 256u64 { return 0u32 }
+    for i in 0..n {
+        let c = name[i];
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                 (c >= 48u8 && c <= 57u8) || c == 45u8;
+        if !ok { return 0u32 }
+    }
+    let builder = std.bytes.Bytes.new();
+    for i in 0..n { builder.push_byte(lower_byte(name[i])) }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("valid_header_name")
+pub fn valid_header_name(name: [u8]) -> bool {
+    let n = name.len();
+    if n == 0u64 || n > 256u64 { return false }
+    for i in 0..n {
+        let c = name[i];
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                 (c >= 48u8 && c <= 57u8) || c == 45u8;
+        if !ok { return false }
+    }
+    true
+}
+
+@export("valid_header_value")
+pub fn valid_header_value(value: [u8]) -> bool {
+    if value.len() > 8192u64 { return false }
+    for i in 0..value.len() {
+        let c = value[i];
+        if !(c == 9u8 || (c >= 32u8 && c <= 126u8)) { return false }
+    }
+    true
+}
+
+fn lower_range_equal(src: [u8], target: str) -> bool {
+    if src.len() != target.len() { return false }
+    for i in 0..src.len() {
+        if lower_byte(src[i]) != lower_byte(target.byte(i)) { return false }
+    }
+    true
+}
+
+@export("guest_header_allowed")
+pub fn guest_header_allowed(name: [u8]) -> bool {
+    let lower = std.bytes.Bytes.new();
+    for i in 0..name.len() { lower.push_byte(lower_byte(name[i])) }
+    let v = lower.view_of();
+    if lower_range_equal(v, "host") || lower_range_equal(v, "connection") ||
+       lower_range_equal(v, "content-length") || lower_range_equal(v, "accept-encoding") ||
+       lower_range_equal(v, "expect") || lower_range_equal(v, "keep-alive") ||
+       lower_range_equal(v, "te") || lower_range_equal(v, "trailer") ||
+       lower_range_equal(v, "transfer-encoding") || lower_range_equal(v, "upgrade") ||
+       lower_range_equal(v, "forwarded") || lower_range_equal(v, "via") ||
+       lower_range_equal(v, "origin") || lower_range_equal(v, "referer") {
+        return false
+    }
+    if v.len() >= 6u64 && range_equal(v, 0u64, 6u64, "proxy-") { return false }
+    if v.len() >= 4u64 && range_equal(v, 0u64, 4u64, "sec-") { return false }
+    if v.len() >= 12u64 && range_equal(v, 0u64, 12u64, "x-forwarded-") { return false }
+    if v.len() >= 10u64 && range_equal(v, 0u64, 10u64, "x-web-sim-") { return false }
+    true
+}

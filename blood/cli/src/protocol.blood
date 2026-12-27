@@ -1,0 +1,841 @@
+// CLI argument parsing, protocol validation and command execution helpers.
+namespace cli;
+
+pub struct AppError {
+    pub message: str,
+    pub code: u8,
+}
+
+pub enum OptValue {
+    Flag(bool),
+    Text(str),
+}
+
+pub struct ParserResult {
+    pub options: Vec<(str, OptValue)>,
+    pub positionals: Vec<str>,
+}
+
+fn ascii_char(c: u8) -> str {
+    let b = std.bytes.Bytes.new();
+    b.push_byte(c);
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn command_exists(name: str) -> bool {
+    if schema_for(name) is .Some(_) { true } else { false }
+}
+
+pub fn to_kebab(key: str) -> str {
+    let out = "";
+    for i in 0..key.len() {
+        let c = key.byte(i);
+        if c >= 65u8 && c <= 90u8 {
+            out.push("-");
+            out.push(ascii_char(c + 32u8));
+        } else {
+            out.push(key[i..i + 1u64].clone());
+        };
+    };
+    out
+}
+
+pub fn kebab_to_camel(name: str) -> str {
+    let out = "";
+    let up = false;
+    for i in 0..name.len() {
+        let c = name.byte(i);
+        if c == 45u8 {
+            up = true;
+        } else if up && c >= 97u8 && c <= 122u8 {
+            out.push(ascii_char(c - 32u8));
+            up = false;
+        } else {
+            out.push(name[i..i + 1u64].clone());
+            up = false;
+        };
+    };
+    out
+}
+
+pub fn command_positionals(name: str) -> Vec<str> {
+    if name == "run" {
+        let v = Vec.new<str>();
+        v.push("file");
+        return v
+    };
+    let syntax = command_syntax(name);
+    if syntax.is_empty() {
+        Vec.new<str>()
+    } else {
+        syntax.split(" ")
+    }
+}
+
+fn short_to_long(short: str) -> str {
+    for o in option_names() {
+        if option_short(o) == short { return o.clone() }
+    };
+    ""
+}
+
+fn opt_index(options: Vec<(str, OptValue)>, name: str) -> Option<u64> {
+    for i in 0..options.len() {
+        if options[i].0 == name { return .Some(i) }
+    };
+    .None
+}
+
+fn set_option(mut options: Vec<(str, OptValue)>, name: str, move value: OptValue) {
+    match opt_index(options, name) {
+        .Some(i) => { options[i] = (name.clone(), value) },
+        .None => { options.push((name.clone(), value)) },
+    }
+}
+
+fn parse_long(raw_args: Vec<str>, start: u64, mut parsed: ParserResult) -> u64 fails { AppError } {
+    let arg = raw_args[start].clone();
+    let body = arg[2..arg.len()].clone();
+    let eq = body.find("=") ?? body.len();
+    let name = body[0..eq].clone();
+    let has_eq = eq < body.len();
+    let inline = if has_eq { body[eq + 1u64..body.len()].clone() } else { "" };
+    let known = option_exists(name) || name == "token";
+    if !known {
+        fail AppError {
+            message: "Unknown option '--${name}'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--${name}\"",
+            code: 1u8,
+        }
+    };
+    let is_bool = name == "help" || name == "json" || option_is_bool(name);
+    if is_bool {
+        if has_eq {
+            fail AppError { message: "Option '--${name}' does not take an argument", code: 1u8 }
+        };
+        set_option(mut parsed.options, name, OptValue.Flag(true));
+        start + 1u64
+    } else {
+        if has_eq {
+            set_option(mut parsed.options, name, OptValue.Text(inline));
+            start + 1u64
+        } else {
+            if start + 1u64 >= raw_args.len() {
+                fail AppError { message: "Option '--${name} <value>' argument missing", code: 1u8 }
+            };
+            set_option(mut parsed.options, name, OptValue.Text(raw_args[start + 1u64].clone()));
+            start + 2u64
+        }
+    }
+}
+
+fn parse_short(raw_args: Vec<str>, start: u64, mut parsed: ParserResult) -> u64 fails { AppError } {
+    let arg = raw_args[start].clone();
+    let body = arg[1..arg.len()].clone();
+    let pos = 0u64;
+    let consumed = start + 1u64;
+    let next_used = false;
+    while pos < body.len() {
+        let ch = body[pos..pos + 1u64].clone();
+        let long = short_to_long(ch);
+        if long.is_empty() {
+            fail AppError {
+                message: "Unknown option '-${ch}'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"-${ch}\"",
+                code: 1u8,
+            }
+        };
+        if option_is_bool(long) {
+            set_option(mut parsed.options, long.clone(), OptValue.Flag(true));
+            pos = pos + 1u64;
+        } else {
+            let rest = body[pos + 1u64..body.len()].clone();
+            if !rest.is_empty() {
+                let val = if rest.starts_with("=") { rest[1..rest.len()].clone() } else { rest };
+                set_option(mut parsed.options, long.clone(), OptValue.Text(val));
+            } else {
+                if start + 1u64 >= raw_args.len() {
+                    fail AppError { message: "Option '-${ch} <value>' argument missing", code: 1u8 }
+                };
+                set_option(mut parsed.options, long.clone(), OptValue.Text(raw_args[start + 1u64].clone()));
+                next_used = true;
+            };
+            pos = body.len();
+        };
+    };
+    if next_used { start + 2u64 } else { consumed }
+}
+
+pub fn parse_args(raw_args: Vec<str>) -> ParserResult fails { AppError } {
+    let parsed = ParserResult { options: Vec.new<(str, OptValue)>(), positionals: Vec.new<str>() };
+    let i = 0u64;
+    let literal = false;
+    while i < raw_args.len() {
+        let arg = raw_args[i].clone();
+        if literal {
+            parsed.positionals.push(arg.clone());
+            i = i + 1u64;
+        } else if arg == "--" {
+            literal = true;
+            i = i + 1u64;
+        } else if arg.starts_with("--") && arg.len() > 2u64 {
+            i = parse_long(raw_args, i, mut parsed)?;
+        } else if arg.starts_with("-") && arg.len() > 1u64 && arg != "-" {
+            i = parse_short(raw_args, i, mut parsed)?;
+        } else {
+            parsed.positionals.push(arg.clone());
+            i = i + 1u64;
+        };
+    };
+    parsed
+}
+
+pub fn option_value(parsed: ParserResult, name: str) -> Option<OptValue> {
+    for pair in parsed.options {
+        if pair.0 == name {
+            return match pair.1 {
+                .Flag(b) => .Some(OptValue.Flag(b)),
+                .Text(s) => .Some(OptValue.Text(s.clone())),
+            }
+        }
+    };
+    .None
+}
+
+pub fn option_bool(parsed: ParserResult, name: str) -> bool {
+    match option_value(parsed, name) {
+        .Some(.Flag(b)) => b,
+        _ => false,
+    }
+}
+
+pub fn option_text(parsed: ParserResult, name: str) -> Option<str> {
+    match option_value(parsed, name) {
+        .Some(.Text(s)) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn pairs_has(data: Vec<(str, J)>, key: str) -> bool {
+    for pair in data {
+        if pair.0 == key { return true }
+    };
+    false
+}
+
+pub fn pairs_get(data: Vec<(str, J)>, key: str) -> Option<J> {
+    for pair in data {
+        if pair.0 == key { return .Some(j_clone(pair.1)) }
+    };
+    .None
+}
+
+pub fn pairs_set(mut data: Vec<(str, J)>, key: str, value: J) {
+    for i in 0..data.len() {
+        if data[i].0 == key {
+            data[i] = (key.clone(), j_clone(value));
+            return
+        };
+    };
+    data.push((key.clone(), j_clone(value)));
+}
+
+fn field_kind_of(name: str, field: str) -> u8 {
+    if schema_for(name) is .Some(schema) {
+        for f in schema.fields {
+            if f.key == field { return f.kind }
+        };
+    };
+    0u8
+}
+
+fn command_has_field(name: str, field: str) -> bool {
+    field_kind_of(name, field) != 0u8
+}
+
+fn field_is_number(key: str) -> bool {
+    key == "x" || key == "y" || key == "toX" || key == "toY" || key == "hold" ||
+        key == "duration" || key == "finger" || key == "after" || key == "limit" ||
+        key == "maxWidth" || key == "width" || key == "height" || key == "delay" ||
+        key == "timeout" || key == "count" || key == "speed" || key == "status" ||
+        key == "delayMs" || key == "scale" || key == "cx" || key == "cy" ||
+        key == "rotation" || key == "ax" || key == "ay" || key == "az" ||
+        key == "gx" || key == "gy" || key == "gz" || key == "roll" ||
+        key == "pitch" || key == "yaw"
+}
+
+fn field_is_json(key: str) -> bool {
+    key == "payload" || key == "settings" || key == "steps" || key == "headers"
+}
+
+fn number_from_text(text: str) -> f64 {
+    let t = text.trim();
+    if t.is_empty() { return 0.0 }
+    try { std.num.parse_f64(t)? } catch { _ => std.f64.NAN }
+}
+
+fn command_inherits_session(name: str) -> bool {
+    name != "sessions" && name != "apps" && name != "devices" && name != "open"
+}
+
+pub fn cli_arguments(name: str, args: Vec<str>, parsed: ParserResult, env_session: str) -> Vec<(str, J)> fails { AppError } {
+    let data = Vec.new<(str, J)>();
+    let allowed = command_positionals(name);
+    for i in 0..args.len() {
+        if i < allowed.len() {
+            pairs_set(mut data, allowed[i].clone(), J.Str(args[i].clone()));
+        };
+    };
+    for pair in parsed.options {
+        let opt = pair.0;
+        if opt == "json" || opt == "help" || opt == "token" { continue }
+        if opt == "url" && !command_has_field(name, "url") { continue }
+        let field = kebab_to_camel(opt);
+        if pairs_has(data, field) {
+            fail AppError { message: "Provided twice: $field", code: 1u8 }
+        };
+        let value = match pair.1 {
+            .Flag(b) => J.Bool(b),
+            .Text(t) => J.Str(t.clone()),
+        };
+        pairs_set(mut data, field.clone(), value);
+    };
+    if command_inherits_session(name) && !pairs_has(data, "session") && !env_session.is_empty() {
+        pairs_set(mut data, "session", J.Str(env_session.clone()));
+    };
+    for i in 0..data.len() {
+        let key = data[i].0.clone();
+        let value = j_clone(data[i].1);
+        match value {
+            .Str(text) => {
+                if field_is_number(key) {
+                    data[i] = (key.clone(), J.Num(number_from_text(text)));
+                } else if key == "angle" {
+                    let t = text.trim();
+                    if t == "open" {
+                        data[i] = (key.clone(), J.Num(180.0));
+                    } else if t == "closed" {
+                        data[i] = (key.clone(), J.Num(0.0));
+                    } else {
+                        data[i] = (key.clone(), J.Num(number_from_text(text)));
+                    };
+                } else if field_is_json(key) {
+                    let parsed_json = try { j_parse(text)? } catch {
+                        bad => fail AppError { message: "Invalid JSON for --${to_kebab(key.clone())}: ${bad.message}", code: 1u8 }
+                    };
+                    data[i] = (key.clone(), parsed_json);
+                };
+            },
+            _ => (),
+        };
+    };
+    data
+}
+
+pub fn data_to_obj(move data: Vec<(str, J)>) -> J {
+    J.Obj(data)
+}
+
+fn field_expected_name(kind: u8) -> str {
+    if kind == 1u8 { "a string" }
+    else if kind == 2u8 { "a boolean" }
+    else if kind == 3u8 { "a number" }
+    else if kind == 4u8 { "a valid choice" }
+    else if kind == 5u8 { "an object" }
+    else if kind == 6u8 { "an array" }
+    else if kind == 7u8 { "an object" }
+    else if kind == 8u8 { "a boolean or null" }
+    else { "a number or null" }
+}
+
+fn is_ascii_lower_alnum_dash(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8;
+        if !ok { return false }
+    };
+    true
+}
+
+fn is_archive_path(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096u64 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return false }
+    };
+    let lower = "";
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c >= 65u8 && c <= 90u8 {
+            lower.push(ascii_char(c + 32u8));
+        } else {
+            lower.push(s[i..i + 1u64].clone());
+        };
+    };
+    lower.ends_with(".ipa") || lower.ends_with(".apk") || lower.ends_with(".app.zip") || lower.ends_with("-ios-unsigned.zip")
+}
+
+fn is_key_code(s: str) -> bool {
+    if s == "Enter" || s == "Escape" || s == "Space" || s == "Tab" || s == "Backspace" ||
+        s == "Back" || s == "Home" || s == "Recents" || s == "Lock" || s == "Notifications" ||
+        s == "Launch" || s == "VolumeUp" || s == "VolumeDown" || s == "Mute" {
+        return true
+    };
+    if s == "ArrowUp" || s == "ArrowDown" || s == "ArrowRight" || s == "ArrowLeft" { return true }
+    if s.len() == 4u64 && s.starts_with("Key") {
+        let c = s.byte(3u64);
+        return c >= 65u8 && c <= 90u8
+    };
+    if s.len() == 6u64 && s.starts_with("Digit") {
+        let c = s.byte(5u64);
+        return c >= 48u8 && c <= 57u8
+    };
+    false
+}
+
+fn validate_string(field: Field, text: str, owner: str) -> J fails { AppError } {
+    if field.min_len > 0u64 && text.len() < field.min_len {
+        fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} is too short.", code: 1u8 }
+    };
+    if field.max_len > 0u64 && text.len() > field.max_len {
+        fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} is too long.", code: 1u8 }
+    };
+    if field.pattern == 1u8 && !is_ascii_lower_alnum_dash(text) {
+        fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} is invalid.", code: 1u8 }
+    };
+    if field.pattern == 2u8 && !is_archive_path(text) {
+        fail AppError {
+            message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must supply a local .ipa, .app.zip, -iOS-unsigned.zip or .apk path.",
+            code: 1u8,
+        }
+    };
+    if field.pattern == 3u8 && !is_key_code(text) {
+        fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} is not a supported key code.", code: 1u8 }
+    };
+    J.Str(text.clone())
+}
+
+fn validate_number(field: Field, n: f64, owner: str) -> J fails { AppError } {
+    if !std.f64.is_finite(n) {
+        fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a number.", code: 1u8 }
+    };
+    if field.int_only {
+        if std.f64.trunc(n) != n || std.f64.abs(n) > 9007199254740991.0 {
+            fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be an integer.", code: 1u8 }
+        };
+    };
+    let ok_min = if field.min_inc { n >= field.min_num } else { n > field.min_num };
+    let ok_max = if field.max_inc { n <= field.max_num } else { n < field.max_num };
+    if !ok_min || !ok_max {
+        fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} is out of range.", code: 1u8 }
+    };
+    J.Num(n)
+}
+
+fn validate_enum(field: Field, text: str, owner: str) -> J fails { AppError } {
+    for v in enum_values(field.enum_id) {
+        if v == text { return J.Str(text.clone()) }
+    };
+    fail AppError {
+        message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be one of ${std.text.join(enum_values(field.enum_id), ", ")}.",
+        code: 1u8,
+    }
+}
+
+fn validate_settings(value: J, owner: str) -> J fails { AppError } {
+    match value {
+        .Arr(_) | .Null | .Bool(_) | .Num(_) | .Str(_) => {
+            fail AppError { message: "Invalid arguments for ${owner}: --settings must be an object.", code: 1u8 }
+        },
+        .Obj(entries) => (),
+    };
+    let entries = match value { .Obj(es) => es, _ => Vec.new<(str, J)>() };
+    let specs = settings_fields();
+    for pair in entries {
+        let known = false;
+        for f in specs { if f.key == pair.0 { known = true } };
+        if !known {
+            fail AppError { message: "Unrecognized key in settings: ${pair.0}", code: 1u8 }
+        };
+    };
+    let out = Vec.new<(str, J)>();
+    for f in specs {
+        if j_has(value, f.key) {
+            let raw = j_get(value, f.key) ?? J.Null;
+            let checked = validate_field(f, raw, owner)?;
+            out.push((f.key.clone(), checked));
+        };
+    };
+    J.Obj(out)
+}
+
+fn validate_field(field: Field, value: J, owner: str) -> J fails { AppError } {
+    if field.kind == 1u8 {
+        match value {
+            .Str(text) => validate_string(field, text, owner)?,
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a string.", code: 1u8 },
+        }
+    } else if field.kind == 2u8 {
+        match value {
+            .Bool(b) => J.Bool(b),
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a boolean.", code: 1u8 },
+        }
+    } else if field.kind == 3u8 {
+        match value {
+            .Num(n) => validate_number(field, n, owner)?,
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a number.", code: 1u8 },
+        }
+    } else if field.kind == 4u8 {
+        match value {
+            .Str(text) => validate_enum(field, text, owner)?,
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a valid choice.", code: 1u8 },
+        }
+    } else if field.kind == 5u8 {
+        match value {
+            .Obj(_) => j_clone(value),
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be an object.", code: 1u8 },
+        }
+    } else if field.kind == 6u8 {
+        match value {
+            .Arr(items) => {
+                let n = items.len();
+                if n < 1u64 || n > 200u64 {
+                    fail AppError { message: "Invalid arguments for ${owner}: --steps must contain 1 to 200 steps.", code: 1u8 }
+                };
+                for item in items {
+                    match item {
+                        .Obj(_) => (),
+                        _ => fail AppError { message: "Invalid arguments for ${owner}: each step must be an object.", code: 1u8 },
+                    };
+                };
+                j_clone(value)
+            },
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --steps must be an array.", code: 1u8 },
+        }
+    } else if field.kind == 7u8 {
+        validate_settings(value, owner)?
+    } else if field.kind == 8u8 {
+        match value {
+            .Null => J.Null,
+            .Bool(b) => J.Bool(b),
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a boolean or null.", code: 1u8 },
+        }
+    } else if field.kind == 9u8 {
+        match value {
+            .Null => J.Null,
+            .Num(n) => {
+                if !std.f64.is_finite(n) || std.f64.trunc(n) != n || n < 0.0 || n > 9007199254740991.0 {
+                    fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a nonnegative integer.", code: 1u8 }
+                };
+                J.Num(n)
+            },
+            _ => fail AppError { message: "Invalid arguments for ${owner}: --${to_kebab(field.key)} must be a number or null.", code: 1u8 },
+        }
+    } else {
+        j_clone(value)
+    }
+}
+
+fn default_value(field: Field) -> J {
+    if field.default_kind == 1u8 { J.Bool(field.default_bool) }
+    else if field.default_kind == 2u8 { J.Num(field.default_num) }
+    else if field.default_kind == 3u8 { J.Str(field.default_str.clone()) }
+    else { J.Null }
+}
+
+fn out_str(obj: J, key: str) -> Option<str> {
+    match j_get(obj, key) {
+        .Some(v) => j_as_str(v),
+        .None => .None,
+    }
+}
+
+fn out_bool(obj: J, key: str) -> Option<bool> {
+    match j_get(obj, key) {
+        .Some(v) => j_as_bool(v),
+        .None => .None,
+    }
+}
+
+fn out_present(obj: J, key: str) -> bool {
+    j_has(obj, key)
+}
+
+fn has_url_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0u64);
+    let alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8);
+    if !alpha { return false }
+    let i = 1u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        if c == 58u8 { return true }
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8;
+        if !ok { return false }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn valid_regex(pattern: str) -> bool {
+    if pattern.is_empty() { return true }
+    let depth_paren = 0i64;
+    let depth_brace = 0i64;
+    let in_class = false;
+    let i = 0u64;
+    let prev_quant = false;
+    let prev_open = true;
+    while i < pattern.len() {
+        let c = pattern.byte(i);
+        if c == 92u8 {
+            i = i + 1u64;
+            if i >= pattern.len() { return false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if in_class {
+            if c == 93u8 { in_class = false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 91u8 {
+            in_class = true;
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 40u8 {
+            depth_paren = depth_paren + 1i64;
+            prev_quant = false;
+            prev_open = true;
+            i = i + 1u64;
+        } else if c == 41u8 {
+            depth_paren = depth_paren - 1i64;
+            if depth_paren < 0i64 { return false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 123u8 {
+            depth_brace = depth_brace + 1i64;
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 125u8 {
+            depth_brace = depth_brace - 1i64;
+            if depth_brace < 0i64 { return false }
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 63u8 {
+            if i > 0u64 && pattern.byte(i - 1u64) == 40u8 {
+                if i + 1u64 >= pattern.len() { return false }
+                let next = pattern.byte(i + 1u64);
+                if next == 58u8 || next == 61u8 || next == 33u8 {
+                    prev_quant = false;
+                    prev_open = false;
+                    i = i + 2u64;
+                } else if next == 60u8 && i + 2u64 < pattern.len() {
+                    let n2 = pattern.byte(i + 2u64);
+                    if n2 == 61u8 || n2 == 33u8 {
+                        prev_quant = false;
+                        prev_open = false;
+                        i = i + 3u64;
+                    } else {
+                        return false
+                    };
+                } else {
+                    return false
+                };
+            } else if prev_open || prev_quant {
+                return false
+            } else {
+                prev_quant = true;
+                prev_open = false;
+                i = i + 1u64;
+            };
+        } else if c == 42u8 || c == 43u8 {
+            if prev_open || prev_quant { return false }
+            prev_quant = true;
+            prev_open = false;
+            i = i + 1u64;
+        } else if c == 124u8 || c == 94u8 {
+            prev_quant = false;
+            prev_open = true;
+            i = i + 1u64;
+        } else {
+            prev_quant = false;
+            prev_open = false;
+            i = i + 1u64;
+        };
+    };
+    !in_class && depth_paren == 0i64 && depth_brace == 0i64
+}
+
+fn batch_validate_steps(obj: J) fails { AppError } {
+    let steps = match j_get(obj, "steps") {
+        .Some(.Arr(items)) => items,
+        _ => Vec.new<J>(),
+    };
+    for i in 0..steps.len() {
+        let n = i + 1u64;
+        let step = j_clone(steps[i]);
+        match step {
+            .Obj(_) => (),
+            _ => fail AppError { message: "batch step ${n} must be an object with a command.", code: 1u8 },
+        };
+        let command = match out_str(step, "command") {
+            .Some(c) => c,
+            .None => fail AppError { message: "batch step ${n} is missing a command.", code: 1u8 },
+        };
+        if command.trim().is_empty() {
+            fail AppError { message: "batch step ${n} is missing a command.", code: 1u8 }
+        };
+        if !command_exists(command) {
+            fail AppError { message: "batch step ${n} has unknown command: ${command}", code: 1u8 }
+        };
+        if command == "batch" {
+            fail AppError { message: "batch step ${n} cannot nest another batch.", code: 1u8 }
+        };
+        if j_has(step, "args") {
+            match j_get(step, "args") {
+                .Some(.Obj(_)) => (),
+                _ => fail AppError { message: "batch step ${n} args must be an object.", code: 1u8 },
+            };
+        };
+    };
+}
+
+pub fn parse_command(name: str, input: J) -> J fails { AppError } {
+    let schema = match schema_for(name) {
+        .Some(s) => s,
+        .None => fail AppError { message: "Unknown Web Sim command: $name", code: 1u8 },
+    };
+    let in_pairs = match input {
+        .Obj(pairs) => pairs,
+        _ => fail AppError { message: "Invalid arguments for $name.", code: 1u8 },
+    };
+    for pair in in_pairs {
+        let found = false;
+        for f in schema.fields {
+            if f.key == pair.0 { found = true }
+        };
+        if !found {
+            fail AppError { message: "Unrecognized key for ${name}: ${pair.0}", code: 1u8 }
+        };
+    };
+    let out = Vec.new<(str, J)>();
+    for field in schema.fields {
+        if j_has(input, field.key) {
+            let raw = j_get(input, field.key) ?? J.Null;
+            let checked = validate_field(field, raw, name)?;
+            out.push((field.key.clone(), checked));
+        } else if field.has_default {
+            out.push((field.key.clone(), default_value(field)));
+        } else if field.required {
+            fail AppError {
+                message: "Invalid arguments for ${name}: missing required option --${to_kebab(field.key)}.",
+                code: 1u8,
+            }
+        };
+    };
+    let parsed = J.Obj(out);
+
+    if name == "tap" {
+        let has_x = out_present(parsed, "x");
+        let has_y = out_present(parsed, "y");
+        let has_label = out_present(parsed, "label");
+        let ok = (has_x && has_y && !has_label) || (!has_x && !has_y && has_label);
+        if !ok { fail AppError { message: "tap requires x and y, or one label.", code: 1u8 } }
+    };
+    if name == "touch" {
+        let has_x = out_present(parsed, "x");
+        let has_y = out_present(parsed, "y");
+        let action = out_str(parsed, "action") ?? "";
+        let need_xy = action == "down" || action == "move";
+        if has_x != has_y || (need_xy && !has_x) {
+            fail AppError { message: "Touch down/move requires both x and y.", code: 1u8 }
+        }
+    };
+    if name == "clipboard" {
+        let action = out_str(parsed, "action") ?? "";
+        if action == "set" && !out_present(parsed, "text") {
+            fail AppError { message: "clipboard set requires text.", code: 1u8 }
+        }
+    };
+    if name == "open_url" {
+        let url = out_str(parsed, "url") ?? "";
+        if !has_url_scheme(url) {
+            fail AppError { message: "Invalid URL for open_url.", code: 1u8 }
+        }
+    };
+    if name == "biometrics" {
+        let outcomes = 0u64;
+        if out_present(parsed, "match") { outcomes = outcomes + 1u64 }
+        if out_bool(parsed, "fail") ?? false { outcomes = outcomes + 1u64 }
+        if out_bool(parsed, "cancel") ?? false { outcomes = outcomes + 1u64 }
+        if outcomes > 1u64 {
+            fail AppError { message: "Specify at most one biometric action (match, fail, or cancel).", code: 1u8 }
+        }
+    };
+    if name == "pinch" {
+        let has_cx = out_present(parsed, "cx");
+        let has_cy = out_present(parsed, "cy");
+        if has_cx != has_cy {
+            fail AppError { message: "pinch requires both cx and cy when specifying a center.", code: 1u8 }
+        }
+    };
+    if name == "picker_respond" {
+        let has_sample = out_present(parsed, "sample");
+        let has_file = out_present(parsed, "file") || out_present(parsed, "dataBase64");
+        let has_cancel = out_bool(parsed, "cancel") ?? false;
+        let count = (if has_sample { 1u64 } else { 0u64 }) + (if has_file { 1u64 } else { 0u64 }) +
+            (if has_cancel { 1u64 } else { 0u64 });
+        if count != 1u64 {
+            fail AppError { message: "picker_respond requires exactly one of sample, file, or cancel.", code: 1u8 }
+        }
+    };
+    if name == "screenshot" {
+        if out_present(parsed, "diffOut") && !out_present(parsed, "compare") {
+            fail AppError { message: "screenshot diffOut requires compare.", code: 1u8 }
+        }
+    };
+    if name == "assert" {
+        let conditions = (if out_present(parsed, "text") { 1u64 } else { 0u64 }) +
+            (if out_present(parsed, "label") { 1u64 } else { 0u64 }) +
+            (if out_present(parsed, "absent") { 1u64 } else { 0u64 }) +
+            (if out_present(parsed, "count") { 1u64 } else { 0u64 }) +
+            (if out_present(parsed, "runtime") { 1u64 } else { 0u64 }) +
+            (if out_present(parsed, "orientation") { 1u64 } else { 0u64 });
+        if conditions == 0u64 {
+            fail AppError { message: "assert requires at least one condition: text, label, absent, count, runtime, or orientation.", code: 1u8 }
+        }
+    };
+    if name == "batch" {
+        batch_validate_steps(parsed)?;
+    };
+    if name == "network_mock" {
+        let action = out_str(parsed, "action") ?? "";
+        if action == "add" || action == "register" {
+            let url = out_str(parsed, "url") ?? "";
+            if url.trim().is_empty() {
+                fail AppError { message: "network_mock add requires url.", code: 1u8 }
+            };
+            let mode = out_str(parsed, "matchMode") ?? "substring";
+            let regex_flag = out_bool(parsed, "regex") ?? false;
+            if mode == "regex" || regex_flag {
+                if !valid_regex(url) {
+                    fail AppError { message: "network_mock url is not a valid regular expression.", code: 1u8 }
+                };
+            };
+        };
+    };
+    if name == "location" {
+        let stopped = out_bool(parsed, "stop") ?? false;
+        if !stopped {
+            let route = out_str(parsed, "route") ?? "";
+            let gpx = out_str(parsed, "gpx") ?? "";
+            if route.trim().is_empty() && gpx.trim().is_empty() {
+                fail AppError { message: "location requires route or stop.", code: 1u8 }
+            };
+        };
+    };
+    parsed
+}

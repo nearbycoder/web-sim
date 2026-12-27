@@ -1,0 +1,594 @@
+// OAuth authorization return validation and callback URL handling.
+// Pure Blood port of runtime/auth-return.mjs and blood/auth authorization rules.
+namespace runtime_helpers.auth;
+
+struct Expected {
+    scheme: str,
+    callback_host: str,
+    callback_path: str,
+    provider: str,
+    redirect: str,
+    has_redirect: bool,
+    state: str,
+    has_state: bool,
+    client: str,
+    has_client: bool,
+    challenge: str,
+    has_challenge: bool,
+    needs_code: bool,
+}
+
+struct Eval {
+    value: str,
+    formatted: bool,
+    problem: str,
+    url: runtime_helpers.url.Url,
+}
+
+fn empty_expected() -> Expected {
+    Expected {
+        scheme: "", callback_host: "", callback_path: "", provider: "",
+        redirect: "", has_redirect: false, state: "", has_state: false,
+        client: "", has_client: false, challenge: "", has_challenge: false,
+        needs_code: false,
+    }
+}
+
+fn next_cp(s: str, i: u64) -> (u64, u64) {
+    let b = s.byte(i).to_u64();
+    if b < 128u64 { return (b, 1u64) }
+    if b >= 194u64 && b <= 223u64 && i + 1u64 < s.len() {
+        let b1 = s.byte(i + 1u64).to_u64();
+        return (((b - 192u64) << 6u64) + (b1 - 128u64), 2u64)
+    };
+    if b >= 224u64 && b <= 239u64 && i + 2u64 < s.len() {
+        let b1 = s.byte(i + 1u64).to_u64();
+        let b2 = s.byte(i + 2u64).to_u64();
+        return (((b - 224u64) << 12u64) + ((b1 - 128u64) << 6u64) + (b2 - 128u64), 3u64)
+    };
+    if b >= 240u64 && b <= 247u64 && i + 3u64 < s.len() {
+        let b1 = s.byte(i + 1u64).to_u64();
+        let b2 = s.byte(i + 2u64).to_u64();
+        let b3 = s.byte(i + 3u64).to_u64();
+        return (((b - 240u64) << 18u64) + ((b1 - 128u64) << 12u64) + ((b2 - 128u64) << 6u64) + (b3 - 128u64), 4u64)
+    };
+    (b, 1u64)
+}
+
+fn space_cp(c: u64) -> bool {
+    (c >= 9u64 && c <= 13u64) || c == 32u64 || c == 160u64 || c == 5760u64 ||
+        (c >= 8192u64 && c <= 8202u64) || c == 8232u64 || c == 8233u64 || c == 8239u64 ||
+        c == 8287u64 || c == 12288u64 || c == 65279u64
+}
+
+fn trim_space(s: str) -> str {
+    let first = s.len();
+    let last = 0u64;
+    let i = 0u64;
+    while i < s.len() {
+        let (cp, width) = next_cp(s, i);
+        if !space_cp(cp) {
+            if first == s.len() { first = i };
+            last = i + width;
+        };
+        i = i + width;
+    };
+    if first >= last { "".clone() } else if first == 0u64 && last == s.len() { s.clone() } else { s[first..last].clone() }
+}
+
+fn has_word(s: str, word: str) -> bool {
+    let start = 0u64;
+    let i = 0u64;
+    while i <= s.len() {
+        let sep = i == s.len();
+        if !sep {
+            let (cp, width) = next_cp(s, i);
+            if space_cp(cp) { sep = true } else { i = i + width; continue };
+        };
+        if sep {
+            if i > start && s[start..i].clone() == word { return true };
+            if i == s.len() { break };
+            let (cp2, width2) = next_cp(s, i);
+            start = i + width2;
+            i = i + width2;
+        };
+    };
+    false
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn lower_str(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    for i in 0..text.len() { out.push_byte(lower_byte(text.byte(i))) };
+    out.to_str() ?? ""
+}
+
+fn field_count(fields: Vec<(str, str)>, key: str) -> u64 {
+    runtime_helpers.url.param_count(fields, key)
+}
+
+fn field_first(fields: Vec<(str, str)>, key: str) -> Option<str> {
+    runtime_helpers.url.param_first(fields, key)
+}
+
+fn field_nonempty(fields: Vec<(str, str)>, key: str) -> bool {
+    let v = runtime_helpers.url.param_first(fields, key);
+    if v is .Some(text) { !trim_space(text).is_empty() } else { false }
+}
+
+fn same_field(fields: Vec<(str, str)>, key: str, expected_value: str, expected_present: bool) -> bool {
+    let value = runtime_helpers.url.param_first(fields, key);
+    if value is .Some(v) {
+        expected_present && v == expected_value
+    } else {
+        !expected_present
+    }
+}
+
+fn has_credentials(u: runtime_helpers.url.Url) -> bool {
+    !u.username.is_empty() || !u.password.is_empty()
+}
+
+fn is_web_url(u: runtime_helpers.url.Url) -> bool {
+    u.valid && (u.scheme == "http" || u.scheme == "https")
+}
+
+fn make_expected(request: str, scheme: str, host: str, path: str) -> Expected {
+    let req = runtime_helpers.url.parse(request);
+    let params = if req.valid { runtime_helpers.url.parse_params(req.query.clone()) } else { Vec.new<(str, str)>() };
+    let redirect_has = runtime_helpers.url.param_count(params, "redirect_uri") != 0u64;
+    let redirect_val = runtime_helpers.url.param_first(params, "redirect_uri") ?? "";
+    let state_has = runtime_helpers.url.param_count(params, "state") != 0u64;
+    let state_val = runtime_helpers.url.param_first(params, "state") ?? "";
+    let client_has = runtime_helpers.url.param_count(params, "client_id") != 0u64;
+    let client_val = runtime_helpers.url.param_first(params, "client_id") ?? "";
+    let challenge_has = runtime_helpers.url.param_count(params, "code_challenge") != 0u64;
+    let challenge_val = runtime_helpers.url.param_first(params, "code_challenge") ?? "";
+    let response_type = runtime_helpers.url.param_first(params, "response_type") ?? "";
+    Expected {
+        scheme: scheme.clone(),
+        callback_host: host.clone(),
+        callback_path: path.clone(),
+        provider: if req.valid { req.origin.clone() } else { "null".clone() },
+        redirect: redirect_val.clone(),
+        has_redirect: redirect_has,
+        state: state_val.clone(),
+        has_state: state_has,
+        client: client_val.clone(),
+        has_client: client_has,
+        challenge: challenge_val.clone(),
+        has_challenge: challenge_has,
+        needs_code: has_word(response_type, "code"),
+    }
+}
+
+pub fn auth_expectation_json(request: str, scheme: str, host: str, path: str) -> str {
+    let e = make_expected(request, scheme, host, path);
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"callback\":{\"scheme\":");
+    runtime_helpers.cookies.escape_json(mut out, e.scheme.clone());
+    if !e.callback_host.is_empty() {
+        out.push_str(",\"host\":");
+        runtime_helpers.cookies.escape_json(mut out, e.callback_host.clone());
+    };
+    if !e.callback_path.is_empty() {
+        out.push_str(",\"path\":");
+        runtime_helpers.cookies.escape_json(mut out, e.callback_path.clone());
+    };
+    out.push_str("},\"provider\":");
+    runtime_helpers.cookies.escape_json(mut out, e.provider.clone());
+    out.push_str(",\"redirect\":");
+    if e.has_redirect { runtime_helpers.cookies.escape_json(mut out, e.redirect.clone()) } else { out.push_str("null") };
+    out.push_str(",\"state\":");
+    if e.has_state { runtime_helpers.cookies.escape_json(mut out, e.state.clone()) } else { out.push_str("null") };
+    out.push_str(",\"client\":");
+    if e.has_client { runtime_helpers.cookies.escape_json(mut out, e.client.clone()) } else { out.push_str("null") };
+    out.push_str(",\"challenge\":");
+    if e.has_challenge { runtime_helpers.cookies.escape_json(mut out, e.challenge.clone()) } else { out.push_str("null") };
+    out.push_str(",\"needsCode\":");
+    out.push_str(if e.needs_code { "true" } else { "false" });
+    out.push_byte(125u8);
+    out.to_str() ?? ""
+}
+
+pub fn return_address_for(request: str, scheme: str, host: str, path: str) -> str {
+    let e = make_expected(request, scheme, host, path);
+    let scheme_lower = lower_str(e.scheme.clone());
+    if !e.redirect.is_empty() {
+        let parsed = runtime_helpers.url.parse(e.redirect.clone());
+        if parsed.valid && parsed.protocol == "${scheme_lower}:" {
+            let out = std.bytes.Bytes.new();
+            out.push_str(parsed.protocol.clone());
+            if !parsed.host.is_empty() {
+                out.push_str("//");
+                out.push_str(parsed.host.clone());
+            };
+            out.push_str(parsed.pathname.clone());
+            return out.to_str() ?? ""
+        }
+    };
+    let out2 = std.bytes.Bytes.new();
+    out2.push_str(e.scheme.clone());
+    out2.push_byte(58u8);
+    if !e.callback_host.is_empty() {
+        out2.push_str("//");
+        out2.push_str(e.callback_host.clone());
+        if !e.callback_path.is_empty() { out2.push_str(e.callback_path.clone()) };
+    };
+    out2.to_str() ?? ""
+}
+
+fn strip_wrappers(value: str) -> str {
+    let n = value.len();
+    if n < 3u64 { return value.clone() }
+    let first = value.byte(0u64);
+    let last = value.byte(n - 1u64);
+    let angle = false;
+    if first == 60u8 && last == 62u8 {
+        angle = true;
+        for i in 1..n - 1u64 {
+            let c = value.byte(i);
+            if c == 60u8 || c == 62u8 { angle = false; break }
+        }
+    };
+    let quote = false;
+    if first == 34u8 && last == 34u8 {
+        quote = true;
+        for i in 1..n - 1u64 {
+            if value.byte(i) == 34u8 { quote = false; break }
+        }
+    };
+    if angle || quote { value[1u64..n - 1u64].clone() } else { value.clone() }
+}
+
+fn hex_digit(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+fn is_alpha(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+
+fn alnum_ascii(c: u8) -> bool { is_alpha(c) || (c >= 48u8 && c <= 57u8) }
+
+fn encoded_scheme_prefix(s: str) -> bool {
+    let n = s.len();
+    if n < 4u64 { return false }
+    let c0 = lower_byte(s.byte(0u64));
+    if !(c0 >= 97u8 && c0 <= 122u8) { return false }
+    let pct = s.find_from("%", 1u64) ?? n;
+    if pct + 2u64 >= n { return false }
+    let i = 1u64;
+    while i < pct {
+        let c = s.byte(i);
+        if !(alnum_ascii(c) || c == 95u8 || c == 43u8 || c == 46u8 || c == 45u8) { return false }
+        i = i + 1u64;
+    };
+    s.byte(pct + 1u64) == 51u8 && lower_byte(s.byte(pct + 2u64)) == 97u8
+}
+
+pub fn clean_return_link(input: str) -> str {
+    let trimmed = strip_wrappers(trim_space(input).clone());
+    let encoded = encoded_scheme_prefix(trimmed.clone());
+    let decoded = if encoded {
+        runtime_helpers.url.decode_component(trimmed.clone()) ?? trimmed.clone()
+    } else {
+        trimmed.clone()
+    };
+    let n = decoded.len();
+    let hash = decoded.find("#") ?? n;
+    if hash >= n { return decoded }
+    let directive = decoded.find_from(":~:text=", hash + 1u64) ?? n;
+    if directive >= n { return decoded }
+    let end = if directive == hash + 1u64 { hash } else { directive };
+    decoded[0..end].clone()
+}
+
+fn valid_formatted_text(s: str) -> bool {
+    let i = 0u64;
+    while i < s.len() {
+        let (cp, width) = next_cp(s, i);
+        if cp <= 31u64 || space_cp(cp) { return false }
+        if cp == 37u64 {
+            if !(i + 2u64 < s.len() && hex_digit(s.byte(i + 1u64)) && hex_digit(s.byte(i + 2u64))) {
+                return false
+            }
+        };
+        i = i + width;
+    };
+    true
+}
+
+fn registered_route(redirect: str, u: runtime_helpers.url.Url) -> bool {
+    if redirect.is_empty() { return true }
+    let expected = runtime_helpers.url.parse(redirect);
+    if !expected.valid { return false }
+    if expected.protocol != u.protocol || expected.host != u.host || expected.pathname != u.pathname { return false };
+    let ep = runtime_helpers.url.parse_params(expected.query.clone());
+    let up = runtime_helpers.url.parse_params(u.query.clone());
+    let seen = Vec.new<str>();
+    for pair in ep {
+        let name = pair.0.clone();
+        if seen.contains(name.clone()) { continue };
+        seen.push(name.clone());
+        let want = runtime_helpers.url.param_values(ep.clone(), name.clone());
+        let got = runtime_helpers.url.param_values(up.clone(), name.clone());
+        if want.len() != got.len() { return false };
+        for j in 0..want.len() {
+            if want[j] != got[j] { return false }
+        }
+    };
+    true
+}
+
+fn matches_route(expected: Expected, u: runtime_helpers.url.Url) -> bool {
+    let scheme_ok = u.valid && u.protocol == "${lower_str(expected.scheme.clone())}:";
+    let host_ok = if expected.callback_host.is_empty() {
+        true
+    } else {
+        u.host == lower_str(expected.callback_host.clone()) && u.pathname == expected.callback_path
+    };
+    scheme_ok && host_ok && registered_route(expected.redirect.clone(), u)
+}
+
+fn response_field_name(i: u64) -> str {
+    if i == 0u64 { "code".clone() }
+    else if i == 1u64 { "state".clone() }
+    else if i == 2u64 { "error".clone() }
+    else if i == 3u64 { "error_description".clone() }
+    else if i == 4u64 { "error_uri".clone() }
+    else if i == 5u64 { "iss".clone() }
+    else { "session_state".clone() }
+}
+
+fn response_problem(expected: Expected, fields: Vec<(str, str)>) -> str {
+    let states = field_count(fields, "state");
+    let codes = field_count(fields, "code");
+    let errors = field_count(fields, "error");
+    if states > 1u64 || codes > 1u64 || errors > 1u64 || (codes != 0u64 && errors != 0u64) {
+        "ambiguous".clone()
+    } else if expected.has_state && states == 0u64 {
+        "incomplete".clone()
+    } else if expected.has_state && !same_field(fields, "state", expected.state.clone(), true) {
+        "stale".clone()
+    } else if expected.needs_code && !field_nonempty(fields, "code") && !field_nonempty(fields, "error") {
+        "incomplete".clone()
+    } else {
+        "".clone()
+    }
+}
+
+fn check_problem(expected: Expected, u: runtime_helpers.url.Url, fields: Vec<(str, str)>) -> str {
+    if expected.scheme.is_empty() || !u.valid || has_credentials(u.clone()) {
+        "format".clone()
+    } else if is_web_url(u.clone()) && field_count(fields, "code") == 0u64 &&
+        field_count(fields, "error") == 0u64 &&
+        (field_count(fields, "redirect_uri") != 0u64 || field_count(fields, "code_challenge") != 0u64) {
+        "page".clone()
+    } else if !matches_route(expected, u) {
+        "route".clone()
+    } else {
+        response_problem(expected, fields)
+    }
+}
+
+fn repeated(fields: Vec<(str, str)>) -> bool {
+    if field_count(fields, "redirect_uri") > 1u64 || field_count(fields, "client_id") > 1u64 ||
+        field_count(fields, "code_challenge") > 1u64 {
+        return true
+    };
+    for i in 0..7u64 {
+        if field_count(fields, response_field_name(i)) > 1u64 { return true }
+    };
+    false
+}
+
+fn conflicts(fields: Vec<(str, str)>, field: str, expected_value: str, expected_present: bool) -> bool {
+    field_count(fields, field.clone()) != 0u64 && !same_field(fields, field, expected_value, expected_present)
+}
+
+fn evaluate(expected: Expected, input: str, format_mode: bool) -> Eval {
+    let result_value = input.clone();
+    let result_formatted = false;
+    let problem = "".clone();
+    let ok_text = !input.is_empty() && (!format_mode || valid_formatted_text(input));
+    let parsed = if ok_text { runtime_helpers.url.parse(input) } else { runtime_helpers.url.empty_url() };
+    let fields = if parsed.valid { runtime_helpers.url.url_params(parsed.clone()) } else { Vec.new<(str, str)>() };
+    if !format_mode {
+        let p = check_problem(expected.clone(), parsed.clone(), fields);
+        return Eval {
+            value: if parsed.valid { parsed.href.clone() } else { input.clone() },
+            formatted: false,
+            problem: p,
+            url: parsed,
+        }
+    };
+    if !parsed.valid || has_credentials(parsed.clone()) {
+        return Eval { value: result_value, formatted: false, problem: "format".clone(), url: parsed }
+    };
+    let origin_ok = parsed.origin == expected.provider;
+    if !origin_ok || !expected.needs_code || !expected.has_redirect || !expected.has_state ||
+        field_count(fields, "redirect_uri") == 0u64 || !is_web_url(parsed.clone()) {
+        let p = check_problem(expected.clone(), parsed.clone(), fields);
+        return Eval { value: parsed.href.clone(), formatted: false, problem: p, url: parsed }
+    };
+    if repeated(fields.clone()) {
+        return Eval { value: result_value, formatted: false, problem: "ambiguous".clone(), url: parsed }
+    };
+    if conflicts(fields.clone(), "client_id", expected.client.clone(), expected.has_client) {
+        return Eval { value: result_value, formatted: false, problem: "route".clone(), url: parsed }
+    };
+    if conflicts(fields.clone(), "state", expected.state.clone(), expected.has_state) ||
+        conflicts(fields.clone(), "code_challenge", expected.challenge.clone(), expected.has_challenge) {
+        return Eval { value: result_value, formatted: false, problem: "stale".clone(), url: parsed }
+    };
+    let has_result = field_count(fields, "code") != 0u64 || field_count(fields, "error") != 0u64;
+    let page = !has_result && field_count(fields, "state") != 0u64;
+    let nested = !same_field(fields.clone(), "redirect_uri", expected.redirect.clone(), expected.has_redirect);
+    if nested && has_result {
+        return Eval { value: result_value, formatted: false, problem: "ambiguous".clone(), url: parsed }
+    };
+    let redirect_val = runtime_helpers.url.param_first(fields.clone(), "redirect_uri") ?? "";
+    let target = runtime_helpers.url.parse(redirect_val);
+    if !target.valid {
+        return Eval {
+            value: result_value,
+            formatted: false,
+            problem: if nested { "format".clone() } else { "route".clone() },
+            url: parsed,
+        }
+    };
+    let resolved = if !nested {
+        let target_params = runtime_helpers.url.parse_params(target.query.clone());
+        for i in 0..7u64 {
+            let field = response_field_name(i);
+            if (has_result || field == "state") && field_count(fields.clone(), field.clone()) != 0u64 {
+                target_params.push((field.clone(), field_first(fields.clone(), field.clone()) ?? ""));
+            }
+        };
+        runtime_helpers.url.with_query(move target, target_params)
+    } else {
+        target
+    };
+    let target_fields = runtime_helpers.url.url_params(resolved.clone());
+    let p = check_problem(expected.clone(), resolved.clone(), target_fields);
+    if p.is_empty() || (!nested && p == "incomplete") {
+        let final_problem = if !nested && page { "page".clone() } else { p };
+        Eval {
+            value: resolved.href.clone(),
+            formatted: true,
+            problem: final_problem,
+            url: resolved,
+        }
+    } else {
+        Eval { value: result_value, formatted: false, problem: p, url: parsed }
+    }
+}
+
+pub fn format_return_link_json(request: str, scheme: str, host: str, path: str, input: str) -> str {
+    let e = make_expected(request, scheme, host, path);
+    let cleaned = clean_return_link(input);
+    let r = evaluate(e, cleaned, true);
+    let out = std.bytes.Bytes.new();
+    out.push_str("{\"value\":");
+    runtime_helpers.cookies.escape_json(mut out, r.value.clone());
+    out.push_str(",\"formatted\":");
+    out.push_str(if r.formatted { "true" } else { "false" });
+    if !r.problem.is_empty() {
+        out.push_str(",\"problem\":");
+        runtime_helpers.cookies.escape_json(mut out, r.problem.clone());
+    };
+    out.push_byte(125u8);
+    out.to_str() ?? ""
+}
+
+pub fn read_auth_return_json(request: str, scheme: str, host: str, path: str, input: str) -> str {
+    let e = make_expected(request, scheme, host, path);
+    let cleaned = clean_return_link(input);
+    let r = evaluate(e, cleaned, true);
+    let out = std.bytes.Bytes.new();
+    if r.problem.is_empty() {
+        out.push_str("{\"url\":");
+        runtime_helpers.cookies.escape_json(mut out, r.value.clone());
+        out.push_byte(125u8);
+    } else {
+        out.push_str("{\"problem\":");
+        runtime_helpers.cookies.escape_json(mut out, r.problem.clone());
+        out.push_byte(125u8);
+    };
+    out.to_str() ?? ""
+}
+
+pub fn matches_auth_callback(request: str, scheme: str, host: str, path: str, value: str) -> bool {
+    let e = make_expected(request, scheme, host, path);
+    let r = evaluate(e, value.clone(), false);
+    r.problem.is_empty()
+}
+
+pub fn can_open_url(destination: str, auth: bool, callback_scheme: str) -> bool {
+    let u = runtime_helpers.url.parse(destination);
+    is_web_url(u.clone()) && !has_credentials(u) && (!auth || !callback_scheme.is_empty())
+}
+
+pub fn scheme_matches(raw_url: str, scheme: str) -> bool {
+    let u = runtime_helpers.url.parse(raw_url);
+    if !u.valid { return false }
+    let expected = lower_str(scheme.clone());
+    let trimmed = if expected.ends_with(":") { expected[0..expected.len() - 1u64].clone() } else { expected.clone() };
+    u.protocol == "${trimmed}:"
+}
+
+pub fn host_matches(raw_url: str, host: str) -> bool {
+    let u = runtime_helpers.url.parse(raw_url);
+    u.valid && u.host == lower_str(host.clone())
+}
+
+pub fn param_value(raw_url: str, key: str) -> str {
+    let u = runtime_helpers.url.parse(raw_url);
+    if !u.valid { return "".clone() }
+    let params = runtime_helpers.url.url_params(u);
+    runtime_helpers.url.param_first(params, key.clone()) ?? ""
+}
+
+pub fn param_count_for(raw_url: str, key: str) -> u64 {
+    let u = runtime_helpers.url.parse(raw_url);
+    if !u.valid { return 0u64 }
+    let params = runtime_helpers.url.url_params(u);
+    runtime_helpers.url.param_count(params, key.clone())
+}
+
+pub fn parse_url_json(raw_url: str) -> str {
+    let u = runtime_helpers.url.parse(raw_url);
+    let out = std.bytes.Bytes.new();
+    if !u.valid {
+        out.push_str("{\"valid\":false}");
+        return out.to_str() ?? ""
+    };
+    out.push_str("{\"valid\":true,\"protocol\":");
+    runtime_helpers.cookies.escape_json(mut out, u.protocol.clone());
+    out.push_str(",\"scheme\":");
+    runtime_helpers.cookies.escape_json(mut out, u.scheme.clone());
+    out.push_str(",\"host\":");
+    runtime_helpers.cookies.escape_json(mut out, u.host.clone());
+    out.push_str(",\"hostname\":");
+    runtime_helpers.cookies.escape_json(mut out, u.hostname.clone());
+    out.push_str(",\"port\":");
+    runtime_helpers.cookies.escape_json(mut out, u.port.clone());
+    out.push_str(",\"pathname\":");
+    runtime_helpers.cookies.escape_json(mut out, u.pathname.clone());
+    out.push_str(",\"query\":");
+    runtime_helpers.cookies.escape_json(mut out, u.query.clone());
+    out.push_str(",\"fragment\":");
+    runtime_helpers.cookies.escape_json(mut out, u.fragment.clone());
+    out.push_str(",\"origin\":");
+    runtime_helpers.cookies.escape_json(mut out, u.origin.clone());
+    out.push_str(",\"username\":");
+    runtime_helpers.cookies.escape_json(mut out, u.username.clone());
+    out.push_str(",\"password\":");
+    runtime_helpers.cookies.escape_json(mut out, u.password.clone());
+    out.push_str(",\"href\":");
+    runtime_helpers.cookies.escape_json(mut out, u.href.clone());
+    out.push_byte(125u8);
+    out.to_str() ?? ""
+}
+
+pub fn correction(problem: str, formatted: bool) -> str {
+    if problem == "page" {
+        if formatted {
+            "This matches your sign-in, but the provider hasn’t included the authorization code. A link to the sign-in page cannot complete the return.".clone()
+        } else {
+            "This is the sign-in page. It has no authorization result to give the app.".clone()
+        }
+    } else if problem == "stale" {
+        "This link belongs to a different sign-in attempt. Use the tab opened by this prompt, or choose Open again.".clone()
+    } else if problem == "route" {
+        "This link has a different destination. Check that you copied the link back to this app.".clone()
+    } else if problem == "incomplete" {
+        "The link is incomplete. Finish signing in and copy the entire return link.".clone()
+    } else if problem == "ambiguous" {
+        "This link contains conflicting sign-in results. Copy a single return link.".clone()
+    } else {
+        "Paste the complete link from the return button.".clone()
+    }
+}

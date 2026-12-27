@@ -1,0 +1,744 @@
+// MCP tool input validation, defaults, file/GPX preparation and payload shaping.
+namespace mcp;
+
+fn is_preset_route(route: str) -> bool {
+    route == "walk" || route == "drive" || route == "run" || route == "city-loop"
+}
+
+fn resolve_path(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    return try {
+        std.path.resolve(path)?
+    } catch {
+        _ => std.path.normalize(path)
+    }
+}
+
+fn basename_of(path: str) -> str {
+    try {
+        std.path.file_name(path)?
+    } catch {
+        _ => path.clone()
+    }
+}
+
+fn extension_of(path: str) -> str {
+    let base = basename_of(path);
+    let dot = base.rfind(".") ?? base.len();
+    if dot == 0u64 || dot >= base.len() { return "" }
+    base[dot..base.len()].clone().lower()
+}
+
+fn mime_for(path: str) -> str {
+    let ext = extension_of(path);
+    if ext == ".png" { "image/png".clone() }
+    else if ext == ".jpg" || ext == ".jpeg" { "image/jpeg".clone() }
+    else if ext == ".webp" { "image/webp".clone() }
+    else if ext == ".gif" { "image/gif".clone() }
+    else if ext == ".svg" { "image/svg+xml".clone() }
+    else if ext == ".pdf" { "application/pdf".clone() }
+    else if ext == ".txt" { "text/plain".clone() }
+    else if ext == ".md" { "text/markdown".clone() }
+    else if ext == ".json" { "application/json".clone() }
+    else if ext == ".csv" { "text/csv".clone() }
+    else if ext == ".mp4" { "video/mp4".clone() }
+    else if ext == ".webm" { "video/webm".clone() }
+    else { "application/octet-stream".clone() }
+}
+
+fn json_str_field(value: view std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => match field {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn json_bool_field(value: view std.json.Value, key: str) -> Option<bool> {
+    match value.get_view(key) {
+        .Some(field) => match field {
+            .Bool { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn json_is_true(value: view std.json.Value, key: str) -> bool {
+    json_bool_field(value, key) == .Some(true)
+}
+
+fn json_has_field(value: view std.json.Value, key: str) -> bool {
+    value.get_view(key).is_some()
+}
+
+fn object_set(object: std.json.Value, key: str, new_value: std.json.Value) -> std.json.Value {
+    if object is .Object { } else { return object.clone() }
+    let out = std.json.object();
+    let replaced = false;
+    let keys = match object {
+        .Object { keys, values } => keys,
+        _ => return object.clone(),
+    };
+    let values = match object {
+        .Object { keys, values } => values,
+        _ => return object.clone(),
+    };
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i);
+        if k == key {
+            out.push(k.clone(), new_value.clone());
+            replaced = true;
+        } else {
+            out.push(k.clone(), std.buf.get(values, i).clone());
+        }
+    };
+    if !replaced {
+        out.push(key.clone(), new_value.clone());
+    };
+    out.finish()
+}
+
+fn schema_type_allows(schema: view std.json.Value, kind: str) -> bool {
+    match schema.get_view("type") {
+        .Some(field) => match field {
+            .Str { value } => value == kind,
+            .List { items } => {
+                let allowed = false;
+                for i in 0..std.buf.len(items) {
+                    let item = std.buf.get(items, i);
+                    if item.as_str() is .Some(text) && text == kind { allowed = true }
+                };
+                allowed
+            },
+            _ => true,
+        },
+        .None => true,
+    }
+}
+
+fn schema_has_type(schema: view std.json.Value) -> bool {
+    schema.get_view("type").is_some()
+}
+
+fn number_text(value: view std.json.Value) -> Option<str> {
+    match value {
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+fn number_is_integer(text: str) -> bool {
+    let parsed = try { std.num.parse_f64(text)? } catch { _ => return false };
+    if parsed != parsed { return false }
+    let truncated = parsed.to_i64();
+    truncated.to_f64() == parsed
+}
+
+fn number_f64(value: view std.json.Value) -> Option<f64> {
+    match number_text(value) {
+        .Some(text) => try { .Some(std.num.parse_f64(text)?) } catch { _ => .None },
+        .None => .None,
+    }
+}
+
+fn json_equals(a: view std.json.Value, b: view std.json.Value) -> bool {
+    if a.as_str() is .Some(sa) && b.as_str() is .Some(sb) { return sa == sb }
+    if a.as_bool() is .Some(ba) && b.as_bool() is .Some(bb) { return ba == bb }
+    if a.is_null() && b.is_null() { return true }
+    if number_text(a) is .Some(na) && number_text(b) is .Some(nb) { return na == nb }
+    false
+}
+
+fn pattern_ok(pattern: str, text: str) -> bool {
+    if pattern.starts_with("^[a-z0-9-]{1,64}$") {
+        let len = text.len();
+        if len < 1u64 || len > 64u64 { return false }
+        for i in 0..len {
+            let c = text.byte(i);
+            let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8;
+            if !ok { return false }
+        };
+        return true
+    };
+    if pattern.starts_with("^(?:Enter|Escape|") {
+        let simple = text == "Enter" || text == "Escape" || text == "Space" || text == "Tab" ||
+            text == "Backspace" || text == "Back" || text == "Home" || text == "Recents" ||
+            text == "Lock" || text == "Notifications" || text == "Launch" || text == "VolumeUp" ||
+            text == "VolumeDown" || text == "Mute" || text == "ArrowUp" || text == "ArrowDown" ||
+            text == "ArrowRight" || text == "ArrowLeft";
+        if simple { return true }
+        if text.starts_with("Key") && text.len() == 4u64 {
+            let c = text.byte(3u64);
+            return c >= 65u8 && c <= 90u8
+        };
+        if text.starts_with("Digit") && text.len() == 6u64 {
+            let c = text.byte(5u64);
+            return c >= 48u8 && c <= 57u8
+        };
+        return false
+    };
+    if pattern.starts_with("^[^\\0]+") {
+        if text.contains("\u{0}") { return false }
+        let lower = text.lower();
+        return lower.ends_with(".ipa") || lower.ends_with(".apk") ||
+            lower.ends_with(".app.zip") || lower.ends_with("-ios-unsigned.zip")
+    };
+    true
+}
+
+fn validate_value(value: view std.json.Value, schema: view std.json.Value, path: str) -> Result<std.json.Value, str> {
+    // anyOf (for example integer|null clockMs).
+    if schema.get_view("anyOf") is .Some(options) {
+        if options is .List {
+            let items = match options { .List { items } => items, _ => return .Err("Invalid schema.") };
+            for i in 0..std.buf.len(items) {
+                let option = std.buf.get(items, i);
+                match validate_value(value, option, path) {
+                    .Ok(valid) => return .Ok(valid),
+                    .Err(_) => (),
+                }
+            };
+        };
+        return .Err("Invalid value for ${path}.")
+    };
+    // enum
+    if schema.get_view("enum") is .Some(allowed) {
+        if allowed is .List {
+            let items = match allowed { .List { items } => items, _ => return .Err("Invalid schema.") };
+            let matched = false;
+            for i in 0..std.buf.len(items) {
+                if json_equals(value, std.buf.get(items, i)) { matched = true }
+            };
+            if !matched { return .Err("Invalid option for ${path}.") }
+        }
+    };
+    // type
+    let kind = if value.is_null() { "null" }
+        else if value.is_bool() { "boolean" }
+        else if value.is_number() { "number" }
+        else if value.is_str() { "string" }
+        else if value.is_array() { "array" }
+        else if value.is_object() { "object" }
+        else { "unknown" };
+    if schema_has_type(schema) {
+        if kind == "number" {
+            let integer = match number_text(value) { .Some(text) => number_is_integer(text), .None => false };
+            let allowed_number = schema_type_allows(schema, "number") || (schema_type_allows(schema, "integer") && integer);
+            if !allowed_number {
+                let expected = if schema_type_allows(schema, "integer") { "integer" } else { "number" };
+                return .Err("Invalid type for ${path}: expected ${expected}")
+            }
+        } else if !schema_type_allows(schema, kind) {
+            return .Err("Invalid type for ${path}: expected another type")
+        }
+    };
+    if kind == "string" {
+        let text = value.as_str() ?? "";
+        if schema.get_view("minLength") is .Some(minimum) {
+            let min = minimum.as_u64() ?? 0u64;
+            if text.len() < min { return .Err("String at ${path} is too short.") }
+        };
+        if schema.get_view("maxLength") is .Some(maximum) {
+            let max = maximum.as_u64() ?? 0u64;
+            if text.len() > max { return .Err("String at ${path} is too long.") }
+        };
+        if schema.get_view("pattern") is .Some(pattern_value) {
+            let pattern = pattern_value.as_str() ?? "";
+            if !pattern_ok(pattern, text) { return .Err("Invalid format for ${path}.") }
+        };
+        return .Ok(value.to_owned())
+    };
+    if kind == "number" {
+        let number = number_f64(value) ?? 0.0;
+        if schema.get_view("minimum") is .Some(minimum) {
+            let min = number_f64(minimum) ?? 0.0;
+            if number < min { return .Err("Number at ${path} is too small.") }
+        };
+        if schema.get_view("maximum") is .Some(maximum) {
+            let max = number_f64(maximum) ?? 0.0;
+            if number > max { return .Err("Number at ${path} is too large.") }
+        };
+        if schema.get_view("exclusiveMinimum") is .Some(minimum) {
+            let min = number_f64(minimum) ?? 0.0;
+            if number <= min { return .Err("Number at ${path} is too small.") }
+        };
+        return .Ok(value.to_owned())
+    };
+    if kind == "array" {
+        let items = match value { .List { items } => items, _ => return .Err("Invalid array at ${path}.") };
+        let count = std.buf.len(items);
+        if schema.get_view("minItems") is .Some(minimum) {
+            if count < (minimum.as_u64() ?? 0u64) { return .Err("Array at ${path} is too short.") }
+        };
+        if schema.get_view("maxItems") is .Some(maximum) {
+            if count > (maximum.as_u64() ?? 0u64) { return .Err("Array at ${path} is too long.") }
+        };
+        let item_schema = match schema.get_view("items") {
+            .Some(item) => item,
+            .None => return .Ok(value.to_owned()),
+        };
+        let builder = std.json.object();
+        let _ = builder;
+        let out_items = std.buf.new<std.json.Value>();
+        for i in 0..count {
+            let item = std.buf.get(items, i);
+            match validate_value(item, item_schema, "${path}[${i}]") {
+                .Ok(valid) => std.buf.push(mut out_items, valid),
+                .Err(message) => return .Err(message),
+            }
+        };
+        return .Ok(std.json.Value.List { items: out_items })
+    };
+    if kind == "object" {
+        let keys = match value { .Object { keys, values } => keys, _ => return .Err("Invalid object at ${path}.") };
+        let values = match value { .Object { keys, values } => values, _ => return .Err("Invalid object at ${path}.") };
+        let out = std.json.object();
+        if schema.get_view("properties") is .Some(properties) {
+            let properties_keys = match properties { .Object { keys, values } => keys, _ => return .Err("Invalid schema.") };
+            let properties_values = match properties { .Object { keys, values } => values, _ => return .Err("Invalid schema.") };
+            // Reject unknown keys when the object is strict.
+            if schema.get_view("additionalProperties") is .Some(additional) {
+                if additional.as_bool() == .Some(false) {
+                    for i in 0..std.buf.len(keys) {
+                        let k = std.buf.get(keys, i);
+                        let known = false;
+                        let _ = known;
+                        for j in 0..std.buf.len(properties_keys) {
+                            if std.buf.get(properties_keys, j) == k { break }
+                        };
+                        let present = false;
+                        for j in 0..std.buf.len(properties_keys) {
+                            if std.buf.get(properties_keys, j) == k { present = true }
+                        };
+                        if !present { return .Err("Unrecognized key: \"${k}\"") }
+                    }
+                }
+            };
+            for i in 0..std.buf.len(properties_keys) {
+                let prop_key = std.buf.get(properties_keys, i);
+                let prop_schema = std.buf.get(properties_values, i);
+                if value.get_view(prop_key) is .Some(field_value) {
+                    match validate_value(field_value, prop_schema, "${path}.${prop_key}") {
+                        .Ok(valid) => out.push(prop_key.clone(), valid),
+                        .Err(message) => return .Err(message),
+                    }
+                } else if prop_schema.get_view("default") is .Some(default_value) {
+                    match validate_value(default_value, prop_schema, "${path}.${prop_key}") {
+                        .Ok(valid) => out.push(prop_key.clone(), valid),
+                        .Err(message) => return .Err(message),
+                    }
+                }
+            };
+            // Required properties.
+            if schema.get_view("required") is .Some(required) {
+                if required is .List {
+                    let req_items = match required { .List { items } => items, _ => std.buf.new<std.json.Value>() };
+                    for i in 0..std.buf.len(req_items) {
+                        let req_value = std.buf.get(req_items, i);
+                        let req_key = match req_value { .Str { value } => value.clone(), _ => "" };
+                        if !json_has_field(value, req_key) {
+                            return .Err("Invalid input: expected ${req_key}, received undefined")
+                        }
+                    }
+                }
+            };
+            return .Ok(out.finish())
+        };
+        // Map/record objects (payload, headers, step objects).
+        let additional_schema = schema.get_view("additionalProperties");
+        if additional_schema is .Some(additional) && additional.as_bool() == .Some(false) {
+            if std.buf.len(keys) > 0u64 { return .Err("Unrecognized key: \"${std.buf.get(keys, 0u64)}\"") }
+            return .Ok(std.json.object().finish())
+        };
+        for i in 0..std.buf.len(keys) {
+            let k = std.buf.get(keys, i);
+            let item = std.buf.get(values, i);
+            if additional_schema is .Some(additional) && additional.is_object() {
+                match validate_value(item, additional, "${path}.${k}") {
+                    .Ok(valid) => out.push(k.clone(), valid),
+                    .Err(message) => return .Err(message),
+                }
+            } else {
+                out.push(k.clone(), item.clone());
+            }
+        };
+        return .Ok(out.finish())
+    };
+    .Ok(value.to_owned())
+}
+
+fn validate_tool_args(tool: str, args: view std.json.Value) -> Result<std.json.Value, str> {
+    let schema_text = tool_schema_json(tool);
+    if schema_text.is_empty() { return .Err("Unknown tool.") }
+    let schema = try { std.json.Value.parse(schema_text)? } catch { _ => return .Err("Invalid tool schema.") };
+    validate_value(args, schema, "arguments")
+}
+
+fn prepare_args(command: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    if command == "picker_respond" {
+        let file_text = json_str_field(args, "file") ?? "";
+        let existing_data = json_str_field(args, "dataBase64") ?? "";
+        if !file_text.is_empty() && existing_data.is_empty() {
+            let file_path = resolve_path(file_text);
+            let bytes = try {
+                std.sys.Fs.read(file_path)?
+            } catch {
+                _ => return .Err("Cannot read picker file: ${file_text}")
+            };
+            if bytes.len() > 10240u64 {
+                return .Err("picker_respond file exceeds the 10 KiB inline control channel limit; use sample for built-in photos.")
+            };
+            let file_name = {
+                let given = json_str_field(args, "fileName") ?? "";
+                if !given.is_empty() { given } else { basename_of(file_path) }
+            };
+            let mime = {
+                let given = json_str_field(args, "mimeType") ?? "";
+                if !given.is_empty() { given } else { mime_for(file_path) }
+            };
+            let encoded = std.enc.base64_str(bytes, std.enc.Base64.Standard);
+            let with_file = object_set(args, "file", std.json.Value.Str { value: file_path });
+            let with_name = object_set(with_file, "fileName", std.json.Value.Str { value: file_name });
+            let with_mime = object_set(with_name, "mimeType", std.json.Value.Str { value: mime });
+            return .Ok(object_set(with_mime, "dataBase64", std.json.Value.Str { value: encoded }))
+        };
+        return .Ok(args.clone())
+    };
+    if command == "location" {
+        let route = json_str_field(args, "route");
+        let stop = json_is_true(args, "stop");
+        let gpx = json_str_field(args, "gpx") ?? "";
+        if route is .Some(route_text) && !stop && gpx.is_empty() {
+            let trimmed = route_text.clone().trim();
+            if !is_preset_route(trimmed) && !trimmed.starts_with("<") {
+                let path = resolve_path(trimmed);
+                let text = try {
+                    std.sys.Fs.read_text(path)?
+                } catch {
+                    std.sys.IoError { kind: native_kind, .. } => {
+                        if native_kind == .NotFound {
+                            return .Err("Location GPX route file not found: ${route_text}")
+                        };
+                        return .Err("Cannot read location GPX route file: ${route_text}")
+                    },
+                    _ => return .Err("Cannot read location GPX route file: ${route_text}"),
+                };
+                return .Ok(object_set(args, "gpx", std.json.Value.Str { value: text }))
+            }
+        };
+        return .Ok(args.clone())
+    };
+    if command == "screenshot" {
+        if json_str_field(args, "compare") is .Some(compare_text) {
+            let compare_path = resolve_path(compare_text);
+            let with_compare = object_set(args, "compare", std.json.Value.Str { value: compare_path });
+            if json_str_field(with_compare, "diffOut") is .Some(diff_text) {
+                let diff_path = resolve_path(diff_text);
+                return .Ok(object_set(with_compare, "diffOut", std.json.Value.Str { value: diff_path }))
+            };
+            return .Ok(with_compare)
+        };
+        return .Ok(args.clone())
+    };
+    .Ok(args.clone())
+}
+
+fn split_image_result(result: std.json.Value) -> Result<std.json.Value, str> {
+    if !result.is_object() { return .Err("Invalid screenshot response.") }
+    let png = json_str_field(result, "png") ?? "";
+    if png.is_empty() || png.len() > 41943040u64 { return .Err("Invalid screenshot response.") }
+    let width = result.get_view("width") is .Some(w) && (w.as_f64() ?? 0.0) > 0.0;
+    let height = result.get_view("height") is .Some(h) && (h.as_f64() ?? 0.0) > 0.0;
+    if !width || !height { return .Err("Invalid screenshot response.") }
+    let out = std.json.object();
+    let keys = match result { .Object { keys, values } => keys, _ => return .Err("Invalid screenshot response.") };
+    let values = match result { .Object { keys, values } => values, _ => return .Err("Invalid screenshot response.") };
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i);
+        if k != "png" {
+            out.push(k.clone(), std.buf.get(values, i).clone());
+        }
+    };
+    .Ok(out.finish())
+}
+
+fn screenshot_png(result: view std.json.Value) -> str {
+    json_str_field(result, "png") ?? ""
+}
+
+fn attach_comparison(prepared: view std.json.Value, payload: std.json.Value, png: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let compare_path = match json_str_field(prepared, "compare") {
+        .Some(value) => value,
+        .None => return .Ok(payload.clone()),
+    };
+    let baseline_bytes = try {
+        std.sys.Fs.read(compare_path)?
+    } catch {
+        std.sys.IoError { kind: native_kind, path: native_path } => {
+            if native_kind == .NotFound {
+                return .Err("Baseline screenshot not found: ${compare_path}")
+            };
+            return .Err("Cannot read baseline screenshot: ${compare_path}")
+        },
+    };
+    let actual_bytes = try {
+        std.enc.base64_decode_vec(png, std.enc.Base64.Standard)?
+    } catch {
+        _ => return .Err("Invalid screenshot response.")
+    };
+    let diff_out = json_str_field(prepared, "diffOut");
+    let need_diff = diff_out.is_some();
+    let comparison = match compare_png(actual_bytes, baseline_bytes, need_diff) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    };
+    let has_diffs = comparison.diff_pixels > 0u64;
+    let bbox_json = if has_diffs {
+        let bbox = std.json.object();
+        bbox.push("x", std.json.Value.from_u64(comparison.min_x));
+        bbox.push("y", std.json.Value.from_u64(comparison.min_y));
+        bbox.push("width", std.json.Value.from_u64(comparison.max_x - comparison.min_x + 1u64));
+        bbox.push("height", std.json.Value.from_u64(comparison.max_y - comparison.min_y + 1u64));
+        bbox.finish()
+    } else {
+        std.json.Value.Null
+    };
+    let diff_path: Option<str> = if diff_out is .Some(value) && comparison.diff_png.len() > 0u64 {
+        let parent = try { std.path.parent(value)? } catch { _ => "" };
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => () };
+        };
+        let _ = try { std.sys.Fs.write(value, comparison.diff_png.clone())? } catch {
+            _ => return .Err("Cannot write diff image: ${value}")
+        };
+        Option.Some(value.clone())
+    } else if diff_out is .Some(value) {
+        Option.Some(value.clone())
+    } else {
+        Option.None
+    };
+    let compare_obj = std.json.object();
+    compare_obj.push("width", std.json.Value.from_u64(comparison.width));
+    compare_obj.push("height", std.json.Value.from_u64(comparison.height));
+    compare_obj.push("baselineWidth", std.json.Value.from_u64(comparison.baseline_width));
+    compare_obj.push("baselineHeight", std.json.Value.from_u64(comparison.baseline_height));
+    compare_obj.push("totalPixels", std.json.Value.from_u64(comparison.total_pixels));
+    compare_obj.push("diffPixels", std.json.Value.from_u64(comparison.diff_pixels));
+    compare_obj.push("diffPercentage", std.json.Value.from_f64(comparison.diff_percentage));
+    compare_obj.push("changedBBox", bbox_json.clone());
+    compare_obj.push("dimensionMismatch", std.json.Value.Bool { value: comparison.dimension_mismatch });
+    compare_obj.push("match", std.json.Value.Bool { value: !has_diffs });
+    if diff_path is .Some(value) {
+        compare_obj.push("diffPath", std.json.Value.Str { value: value.clone() });
+    };
+    compare_obj.push("baseline", std.json.Value.Str { value: compare_path.clone() });
+    let out = std.json.object();
+    if payload is .Object {
+        let keys = match payload { .Object { keys, values } => keys, _ => return .Ok(payload.clone()) };
+        let values = match payload { .Object { keys, values } => values, _ => return .Ok(payload.clone()) };
+        for i in 0..std.buf.len(keys) {
+            out.push(std.buf.get(keys, i).clone(), std.buf.get(values, i).clone());
+        }
+    };
+    out.push("compare", compare_obj.finish());
+    out.push("diffPixels", std.json.Value.from_u64(comparison.diff_pixels));
+    out.push("diffPercentage", std.json.Value.from_f64(comparison.diff_percentage));
+    out.push("changedBBox", bbox_json);
+    if diff_path is .Some(value) {
+        out.push("diffPath", std.json.Value.Str { value });
+    };
+    .Ok(out.finish())
+}
+
+fn transform_record_result(result: std.json.Value) -> std.json.Value {
+    let data = match json_str_field(result, "dataBase64") {
+        .Some(value) => value,
+        .None => return result.clone(),
+    };
+    let out = std.json.object();
+    let keys = match result { .Object { keys, values } => keys, _ => return result.clone() };
+    let values = match result { .Object { keys, values } => values, _ => return result.clone() };
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i);
+        if k != "dataBase64" {
+            out.push(k.clone(), std.buf.get(values, i).clone());
+        }
+    };
+    out.push("hasData", std.json.Value.Bool { value: !data.is_empty() });
+    out.finish()
+}
+
+fn result_is_failure(payload: view std.json.Value) -> bool {
+    if payload.is_object() {
+        if payload.get_view("ok") is .Some(ok) {
+            return ok.as_bool() == .Some(false)
+        }
+    };
+    false
+}
+
+fn prepend_session(session: str, result: std.json.Value) -> std.json.Value {
+    let out = std.json.object();
+    out.push("session", std.json.Value.Str { value: session.clone() });
+    if result is .Object {
+        let keys = match result { .Object { keys, values } => keys, _ => return out.finish() };
+        let values = match result { .Object { keys, values } => values, _ => return out.finish() };
+        for i in 0..std.buf.len(keys) {
+            let k = std.buf.get(keys, i);
+            if k != "session" {
+                out.push(k.clone(), std.buf.get(values, i).clone());
+            }
+        };
+        // Preserve the result session when the server supplied one.
+        if result.get_view("session") is .Some(server_session) {
+            let replacement = object_set(out.finish(), "session", server_session.to_owned());
+            return replacement
+        }
+    };
+    out.finish()
+}
+
+fn has_scheme_like(text: str) -> bool {
+    if text.is_empty() { return false }
+    let first = text.byte(0u64);
+    let alpha = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8);
+    if !alpha { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i);
+        if c == 58u8 { return true }
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8;
+        if !ok { return false }
+    };
+    false
+}
+
+fn regex_like_valid(pattern: str) -> bool {
+    let brackets = 0i64;
+    let parens = 0i64;
+    let escaped = false;
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i);
+        if escaped {
+            escaped = false;
+        } else if c == 92u8 {
+            escaped = true;
+        } else if c == 91u8 {
+            brackets = brackets + 1i64;
+        } else if c == 93u8 {
+            brackets = brackets - 1i64;
+            if brackets < 0i64 { return false }
+        } else if c == 40u8 {
+            parens = parens + 1i64;
+        } else if c == 41u8 {
+            parens = parens - 1i64;
+            if parens < 0i64 { return false }
+        }
+    };
+    !escaped && brackets == 0i64 && parens == 0i64
+}
+
+fn known_command(command: str) -> bool {
+    if command == "audit" { return !tool_schema_json("sim_accessibility_audit").is_empty() }
+    !tool_schema_json("sim_${command}").is_empty()
+}
+
+fn semantic_check(command: str, args: view std.json.Value) -> Option<str> {
+    if command == "clipboard" {
+        let action = json_str_field(args, "action") ?? "";
+        if action == "set" && !json_has_field(args, "text") {
+            return .Some("clipboard set requires text.".clone())
+        }
+    } else if command == "open_url" {
+        let url = json_str_field(args, "url") ?? "";
+        if !has_scheme_like(url) { return .Some("Invalid URL for open_url.".clone()) }
+    } else if command == "biometrics" {
+        let outcomes = 0u64;
+        if json_has_field(args, "match") { outcomes = outcomes + 1u64 }
+        if json_is_true(args, "fail") { outcomes = outcomes + 1u64 }
+        if json_is_true(args, "cancel") { outcomes = outcomes + 1u64 }
+        if outcomes > 1u64 { return .Some("Specify at most one biometric action (match, fail, or cancel).".clone()) }
+    } else if command == "pinch" {
+        if json_has_field(args, "cx") != json_has_field(args, "cy") {
+            return .Some("pinch requires both cx and cy when specifying a center.".clone())
+        }
+    } else if command == "picker_respond" {
+        let has_sample = json_has_field(args, "sample");
+        let has_file = json_has_field(args, "file") || json_has_field(args, "dataBase64");
+        let has_cancel = json_is_true(args, "cancel");
+        let count = (if has_sample { 1u64 } else { 0u64 }) +
+            (if has_file { 1u64 } else { 0u64 }) + (if has_cancel { 1u64 } else { 0u64 });
+        if count != 1u64 {
+            return .Some("picker_respond requires exactly one of sample, file, or cancel.".clone())
+        }
+    } else if command == "screenshot" {
+        if json_has_field(args, "diffOut") && !json_has_field(args, "compare") {
+            return .Some("screenshot diffOut requires compare.".clone())
+        }
+    } else if command == "assert" {
+        let conditions = 0u64;
+        if json_has_field(args, "text") { conditions = conditions + 1u64 }
+        if json_has_field(args, "label") { conditions = conditions + 1u64 }
+        if json_has_field(args, "absent") { conditions = conditions + 1u64 }
+        if json_has_field(args, "count") { conditions = conditions + 1u64 }
+        if json_has_field(args, "runtime") { conditions = conditions + 1u64 }
+        if json_has_field(args, "orientation") { conditions = conditions + 1u64 }
+        if conditions == 0u64 {
+            return .Some("assert requires at least one condition: text, label, absent, count, runtime, or orientation.".clone())
+        }
+    } else if command == "batch" {
+        let steps = match args.get_view("steps") {
+            .Some(value) => value,
+            .None => return .Some("batch requires a nonempty steps array.".clone()),
+        };
+        let items = match steps { .List { items } => items, _ => return .Some("batch requires a nonempty steps array.".clone()) };
+        let count = std.buf.len(items);
+        if count == 0u64 { return .Some("batch requires a nonempty steps array.".clone()) }
+        for i in 0..count {
+            let pos = i + 1u64;
+            let step = std.buf.get(items, i);
+            if !step.is_object() {
+                return .Some("batch step ${pos} must be an object with a command.".clone())
+            };
+            let step_command = json_str_field(step, "command") ?? "";
+            if step_command.trim().is_empty() {
+                return .Some("batch step ${pos} is missing a command.".clone())
+            };
+            if !known_command(step_command) {
+                return .Some("batch step ${pos} has unknown command: ${step_command}")
+            };
+            if step_command == "batch" {
+                return .Some("batch step ${pos} cannot nest another batch.".clone())
+            };
+            if step.get_view("args") is .Some(step_args) {
+                if !step_args.is_object() {
+                    return .Some("batch step ${pos} args must be an object.".clone())
+                }
+            }
+        }
+    } else if command == "network_mock" {
+        let action = json_str_field(args, "action") ?? "";
+        if action == "add" || action == "register" {
+            let url = json_str_field(args, "url") ?? "";
+            if url.trim().is_empty() { return .Some("network_mock add requires url.".clone()) }
+            let match_mode = json_str_field(args, "matchMode") ?? "";
+            if match_mode == "regex" || json_is_true(args, "regex") {
+                if !regex_like_valid(url) {
+                    return .Some("network_mock url is not a valid regular expression.".clone())
+                }
+            }
+        }
+    } else if command == "location" {
+        if !json_is_true(args, "stop") {
+            let route = (json_str_field(args, "route") ?? "").trim();
+            let gpx = (json_str_field(args, "gpx") ?? "").trim();
+            if route.is_empty() && gpx.is_empty() {
+                return .Some("location requires route or stop.".clone())
+            }
+        }
+    };
+    Option.None
+}

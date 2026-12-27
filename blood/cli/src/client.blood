@@ -1,0 +1,167 @@
+// Control API client: HTTP/1.1 POST /control/command plus GET status/events.
+namespace cli;
+
+fn lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) };
+    };
+    try { out.to_str()? } catch { _ => text.clone() }
+}
+
+pub fn failure_code(message: str) -> u8 {
+    let lower = lower_ascii(message);
+    if lower.contains("wait timed out") || lower.contains("assertion failed") || lower.contains("assertion timed out") {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+fn parse_url_err(raw: str) -> Url fails { AppError } {
+    try {
+        parse_url(raw)?
+    } catch {
+        bad => fail AppError { message: bad.message, code: 1u8 },
+    }
+}
+
+fn http_err(resp_err: HttpBad) -> AppError {
+    AppError { message: resp_err.message.clone(), code: 1u8 }
+}
+
+fn decode_api_response(resp: HttpResponse) -> J fails { AppError } {
+    let text = try {
+        std.bytes.to_str(resp.body.view_of())?
+    } catch {
+        _ => fail AppError { message: "Invalid Web Sim response", code: 1u8 },
+    };
+    if resp.status < 200u64 || resp.status >= 300u64 {
+        let parsed_err: Option<J> = try { .Some(j_parse(text)?) } catch { _ => .None };
+        if parsed_err is .Some(msg_obj) {
+            match j_get(msg_obj, "error") {
+                .Some(.Str(e)) => {
+                    if !e.is_empty() {
+                        fail AppError { message: e.clone(), code: failure_code(e) }
+                    };
+                },
+                _ => (),
+            };
+        };
+        fail AppError { message: "Web Sim request failed with HTTP ${resp.status}.", code: 1u8 }
+    };
+    let parsed = try {
+        j_parse(text)?
+    } catch {
+        _ => fail AppError { message: "Invalid Web Sim response", code: 1u8 },
+    };
+    match parsed {
+        .Obj(_) => {
+            if j_has(parsed, "error") {
+                match j_get(parsed, "error") {
+                    .Some(.Str(e)) => {
+                        if !e.is_empty() {
+                            fail AppError { message: e.clone(), code: failure_code(e) }
+                        };
+                    },
+                    .Some(.Bool(true)) => fail AppError { message: "Web Sim error.", code: 1u8 },
+                    .Some(.Null) => (),
+                    .None => (),
+                    _ => (),
+                };
+            };
+            if j_has(parsed, "result") {
+                match j_get(parsed, "result") {
+                    .Some(v) => return v,
+                    .None => return J.Null,
+                };
+            };
+            parsed
+        },
+        _ => parsed,
+    }
+}
+
+fn query_add(mut query: str, key: str, value: str) {
+    if value.is_empty() { return }
+    query.push("&");
+    query.push(key);
+    query.push("=");
+    query.push(url_encode(value));
+}
+
+fn query_add_any(mut query: str, key: str, value: str) {
+    if value.is_empty() { return }
+    query.push("&");
+    query.push(key);
+    query.push("=");
+    query.push(value);
+}
+
+fn number_query_text(v: J) -> str {
+    match v {
+        .Num(n) => j_encode(J.Num(n)),
+        _ => "",
+    }
+}
+
+fn get_with_fallback(url: Url, target: str, token: str, name: str, args: J) -> J needs { std.sys.Net, std.sys.Dns } fails { AppError } {
+    let resp = try {
+        http_request("GET", url, target, Option.None, token)?
+    } catch {
+        err => return api_post(url, token, name, args)?
+    };
+    if resp.status == 404u64 || resp.status == 405u64 {
+        return api_post(url, token, name, args)?
+    };
+    decode_api_response(resp)?
+}
+
+fn api_post(url: Url, token: str, name: str, args: J) -> J needs { std.sys.Net, std.sys.Dns } fails { AppError } {
+    let pairs = Vec.new<(str, J)>();
+    pairs.push(("name", J.Str(name.clone())));
+    pairs.push(("args", j_clone(args)));
+    let body = j_encode(J.Obj(pairs));
+    let resp = try {
+        http_request("POST", url, "/control/command", .Some(body), token)?
+    } catch {
+        err => fail http_err(err),
+    };
+    decode_api_response(resp)?
+}
+
+pub fn api_command(endpoint_url: str, token: str, name: str, args: J) -> J needs { std.sys.Env, std.sys.Net, std.sys.Dns } fails { AppError } {
+    let url = parse_url_err(endpoint_url)?;
+    if name == "status" {
+        let query = "";
+        match j_get(args, "session") {
+            .Some(.Str(session)) => query_add(mut query, "session", session),
+            _ => (),
+        };
+        let target = if query.is_empty() { "/control/status".clone() } else { "/control/status?${query[1..query.len()].clone()}" };
+        return get_with_fallback(url, target, token, name, args)?
+    };
+    if name == "events" {
+        let query = "";
+        match j_get(args, "app") {
+            .Some(.Str(app)) => query_add(mut query, "app", app),
+            _ => (),
+        };
+        match j_get(args, "after") {
+            .Some(v) => query_add_any(mut query, "after", number_query_text(v)),
+            _ => (),
+        };
+        match j_get(args, "limit") {
+            .Some(v) => query_add_any(mut query, "limit", number_query_text(v)),
+            _ => (),
+        };
+        match j_get(args, "session") {
+            .Some(.Str(session)) => query_add(mut query, "session", session),
+            _ => (),
+        };
+        let target = if query.is_empty() { "/control/events".clone() } else { "/control/events?${query[1..query.len()].clone()}" };
+        return get_with_fallback(url, target, token, name, args)?
+    };
+    api_post(url, token, name, args)?
+}

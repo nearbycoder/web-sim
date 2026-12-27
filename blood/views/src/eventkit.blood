@@ -1,0 +1,233 @@
+namespace views;
+
+// Event stores within one guest share a private collection. Calendar and
+// event identifiers are allocated from that store's sequence.
+fn event_identifier(ws:[u8],prefix:[u8]) -> u64 needs { Host } {
+    let store = guest_field(ws, "_eventKit");
+    let id = ref_number(ws, store,"nextId");
+    write_number(ws, store,"nextId",sat_add(id,1u64));
+    Host.concat_text(Host.text(prefix),Host.numeric_ref(id))
+}
+fn make_calendar(ws:[u8],identifier:u64) -> u64 needs { Host } {
+    let cal = Host.new_record();
+    write_ref(ws, cal,"calendarIdentifier",identifier);
+    write_text(ws, cal,"title","Calendar");
+    write_number(ws, cal,"type",0u64);
+    write_flag(ws, cal,"allowsContentModifications",true);
+    write_flag(ws, cal,"immutable",false);
+    make_object(ws, "EKCalendar",cal)
+}
+fn default_calendar(ws:[u8]) -> u64 needs { Host } {
+    let store = guest_field(ws, "_eventKit");
+    if !ref_flag(ws, store,"calendars") {
+        let cal = make_calendar(ws, Host.text("default-calendar"));
+        write_ref(ws, store,"calendars",single_item(ws, Host.numeric_ref(cal)))
+    };
+    number_value(ws, Host.ref_item(child_ref(ws, store,"calendars"),0u64))
+}
+fn event_record(ws:[u8]) -> u64 needs { Host } {
+    let event = Host.new_record();
+    Host.put_null(event,"eventIdentifier");
+    write_text(ws, event,"title","");
+    write_text(ws, event,"notes","");
+    write_text(ws, event,"location","");
+    Host.put_null(event,"startDate");
+    Host.put_null(event,"endDate");
+    write_flag(ws, event,"allDay",false);
+    write_number(ws, event,"calendar",default_calendar(ws));
+    Host.put_null(event,"url");
+    write_ref(ws, event,"alarms",new_list(ws));
+    write_ref(ws, event,"recurrenceRules",new_list(ws));
+    write_number(ws, event,"availability",0u64);
+    event
+}
+fn set_date(ws:[u8],value:u64,key:[u8],source:u64) needs { Host } {
+    if Host.is_number(source) { write_ref(ws, value,key,source) } else { Host.put_null(value,key) }
+}
+fn event_predicate(ws:[u8]) -> u64 needs { Host } {
+    let pred = tagged(ws, "kind","EKEventPredicate");
+    set_date(ws, pred,"startDate",value_at(ws, arg(ws, 2u64)));
+    set_date(ws, pred,"endDate",value_at(ws, arg(ws, 3u64)));
+    let calendars = value_at(ws, arg(ws, 4u64));
+    if Host.is_array(calendars) { write_ref(ws, pred,"calendars",list_slice(ws, calendars,0u64)) }
+    else { Host.put_null(pred,"calendars") };
+    pred
+}
+fn calendar_set(ws:[u8],pred:u64) -> u64 needs { Host } {
+    let calendars = child_ref(ws, pred,"calendars");
+    if !Host.is_array(calendars) || Host.ref_length(calendars) == 0u64 { 0u64 } else {
+        let filter = Host.new_set();
+        for i in 0u64..(Host.ref_length(calendars)) { Host.set_member(filter,Host.ref_item(calendars,i)) };
+        filter
+    }
+}
+// Include boundary dates and treat a missing event end as an instant.
+fn event_matches(ws:[u8],event:u64,filter:u64,low:u64,high:u64) -> bool needs { Host } {
+    let cal = child_ref(ws, event,"calendar");
+    if event == 0u64 || (filter != 0u64 && Host.truthy(cal) && !Host.map_has(filter,cal)) { false }
+    else {
+        let start = child_ref(ws, event,"startDate");
+        let end = child_ref(ws, event,"endDate");
+        !Host.is_number(start) || (
+            (high == 0u64 || !f64_gt_bits(Host.real_bits(start),Host.real_bits(high))) &&
+            (low == 0u64 || !f64_lt_bits(Host.real_bits(if Host.is_number(end) { end } else { start }),Host.real_bits(low))))
+    }
+}
+fn matching_events(ws:[u8],pred:u64) -> u64 needs { Host } {
+    Host.note_body_opaque();
+    let events = child_ref(ws, guest_field(ws, "_eventKit"),"events");
+    let matched = new_list(ws);
+    let filter = calendar_set(ws, pred);
+    let low = child_ref(ws, pred,"startDate");
+    let high = child_ref(ws, pred,"endDate");
+    for i in 0u64..(Host.ref_length(events)) {
+        let item = Host.ref_item(events,i);
+        if event_matches(ws, value_at(ws, number_value(ws, item)),filter,low,high) { ref_push(ws, matched,item) }
+    };
+    matched
+}
+fn event_position(ws:[u8],events:u64,handle:u64,id:u64) -> u64 needs { Host } {
+    let count = Host.ref_length(events);
+    ({ let index = count; for i in 0u64..(count) { index = ({ let candidate = Host.number_item(events,i);
+        if index != count { index }
+        else { if candidate == handle || (Host.truthy(id) && Host.same_ref(child_ref(ws, value_at(ws, candidate),"eventIdentifier"),id)) { i } else { count } } }); }; index })
+}
+fn save_event(ws:[u8],events:u64,handle:u64,event:u64) needs { Host } {
+    if !ref_flag(ws, event,"eventIdentifier") { write_ref(ws, event,"eventIdentifier",event_identifier(ws, "ek-event-")) };
+    if !ref_flag(ws, event,"calendar") { write_number(ws, event,"calendar",default_calendar(ws)) };
+    if list_position(ws, events,Host.numeric_ref(handle),0u64) == 0u64 {
+        let index = event_position(ws, events,0u64,child_ref(ws, event,"eventIdentifier"));
+        ref_replace(ws, events,index,Host.numeric_ref(handle))
+    }
+}
+fn change_event(ws:[u8],sel:[u8],save:bool) -> bool needs { Host } {
+    let handle = arg(ws, 2u64);
+    let out = arg(ws, if has(ws, sel,"commit:") { 5u64 } else { 4u64 });
+    if save && !ref_named(ws, object_at(ws, handle),"name","EKEvent") {
+        if out != 0u64 { assign(ws, out,sdk_error(ws, "EKErrorDomain",1u64,"Invalid event")) };
+        reply(ws, 0u64)
+    } else {
+        let event = value_at(ws, handle);
+        let events = child_ref(ws, guest_field(ws, "_eventKit"),"events");
+        if save { save_event(ws, events,handle,event) }
+        else {
+            let index = event_position(ws, events,handle,child_ref(ws, event,"eventIdentifier"));
+            if index < Host.ref_length(events) { let removed = Host.remove_item(events,index); }
+        };
+        optional_output(ws, out,0u64);
+        Host.note_mutation();
+        reply(ws, 1u64)
+    }
+}
+fn query_store(ws:[u8],sel:[u8]) -> bool needs { Host } {
+    if equal(sel,"predicateForEventsWithStartDate:endDate:calendars:") { reply_object(ws, "NSPredicate",event_predicate(ws)) }
+    else { if equal(sel,"eventsMatchingPredicate:") { reply_object(ws, "NSArray",matching_events(ws, value_at(ws, arg(ws, 2u64)))) }
+    else { if equal(sel,"eventWithIdentifier:") {
+        let events = child_ref(ws, guest_field(ws, "_eventKit"),"events");
+        let index = event_position(ws, events,0u64,value_at(ws, arg(ws, 2u64)));
+        reply(ws, number_value(ws, Host.ref_item(events,index)))
+    } else { if equal(sel,"defaultCalendarForNewEvents") || equal(sel,"defaultCalendarForNewReminders") { reply(ws, default_calendar(ws)) }
+    else { if equal(sel,"calendarsForEntityType:") || equal(sel,"calendars") {
+        let cal = default_calendar(ws);
+        reply_object(ws, "NSArray",list_slice(ws, child_ref(ws, guest_field(ws, "_eventKit"),"calendars"),0u64))
+    } else { false } } } } }
+}
+fn request_event_access(ws:[u8],reminders:bool,write_only:bool,block:u64) -> bool needs { Host } {
+    write_number(ws, guest_field(ws, "_eventKit"),if reminders { "reminderAuth" } else { "eventAuth" },if write_only { 4u64 } else { 3u64 });
+    send_block(ws, block,2u64,1u64,0u64);
+    true
+}
+fn event_permissions(ws:[u8],sel:[u8]) -> bool needs { Host } {
+    if equal(sel,"authorizationStatusForEntityType:") { Host.note_body_opaque(); reply(ws, event_authorization(ws, arg(ws, 2u64))) }
+    else { if equal(sel,"requestAccessToEntityType:completion:") { request_event_access(ws, arg(ws, 2u64) == 1u64,false,arg(ws, 3u64)) }
+    else { if equal(sel,"requestFullAccessToEventsWithCompletion:") { request_event_access(ws, false,false,arg(ws, 2u64)) }
+    else { if equal(sel,"requestFullAccessToRemindersWithCompletion:") { request_event_access(ws, true,false,arg(ws, 2u64)) }
+    else { equal(sel,"requestWriteOnlyAccessToEventsWithCompletion:") && request_event_access(ws, false,true,arg(ws, 2u64)) } } } }
+}
+fn store_message(ws:[u8],sel:[u8]) -> bool needs { Host } {
+    if allocating(ws, sel) {
+        let value = Host.new_record();
+        write_ref(ws, value,"store",guest_field(ws, "_eventKit"));
+        reply_object(ws, "EKEventStore",value)
+    } else { if equal(sel,"saveEvent:span:error:") || equal(sel,"saveEvent:span:commit:error:") { change_event(ws, sel,true) }
+    else { if equal(sel,"removeEvent:span:error:") || equal(sel,"removeEvent:span:commit:error:") { change_event(ws, sel,false) }
+    else { if equal(sel,"commit:") { optional_output(ws, arg(ws, 2u64),0u64); reply(ws, 1u64) }
+    else { equal(sel,"reset") || event_permissions(ws, sel) || query_store(ws, sel) } } } }
+}
+fn event_text(ws:[u8],value:u64,key:[u8],optional:bool) -> bool needs { Host } {
+    let field = child_ref(ws, value,key);
+    if optional && !Host.truthy(field) { reply(ws, 0u64) } else { reply_object(ws, "NSString",value_or(ws, field,Host.text(""))) }
+}
+fn set_event_text(ws:[u8],value:u64,key:[u8]) -> bool needs { Host } {
+    let field = value_at(ws, arg(ws, 2u64));
+    write_ref(ws, value,key,if field == 0u64 { Host.text("") } else { field });
+    true
+}
+fn event_string(ws:[u8],value:u64,sel:[u8]) -> bool needs { Host } {
+    if equal(sel,"eventIdentifier") { event_text(ws, value,"eventIdentifier",true) }
+    else { if equal(sel,"title") { event_text(ws, value,"title",false) }
+    else { if equal(sel,"notes") { event_text(ws, value,"notes",true) }
+    else { if equal(sel,"location") { event_text(ws, value,"location",true) }
+    else { if equal(sel,"setTitle:") { set_event_text(ws, value,"title") }
+    else { if equal(sel,"setNotes:") { set_event_text(ws, value,"notes") }
+    else { equal(sel,"setLocation:") && set_event_text(ws, value,"location") } } } } } }
+}
+fn event_time(ws:[u8],value:u64,sel:[u8]) -> bool needs { Host } {
+    if equal(sel,"startDate") || equal(sel,"endDate") {
+        let date = child_ref(ws, value,if equal(sel,"startDate") { "startDate" } else { "endDate" });
+        if Host.is_number(date) { reply_object(ws, "NSDate",date) } else { reply(ws, 0u64) }
+    } else { if equal(sel,"setStartDate:") || equal(sel,"setEndDate:") {
+        set_date(ws, value,if equal(sel,"setStartDate:") { "startDate" } else { "endDate" },value_at(ws, arg(ws, 2u64)));
+        true
+    } else { if equal(sel,"isAllDay") { reply_flag(ws, ref_flag(ws, value,"allDay")) }
+    else { if equal(sel,"setAllDay:") { write_flag(ws, value,"allDay",arg(ws, 2u64) != 0u64); true }
+    else { if equal(sel,"calendar") { reply(ws, if ref_flag(ws, value,"calendar") { ref_number(ws, value,"calendar") } else { default_calendar(ws) }) }
+    else { if equal(sel,"setCalendar:") { write_number(ws, value,"calendar",arg(ws, 2u64)); true } else { false } } } } } }
+}
+fn event_lists(ws:[u8],value:u64,sel:[u8]) -> bool needs { Host } {
+    if equal(sel,"alarms") || equal(sel,"recurrenceRules") {
+        let list = child_ref(ws, value,if equal(sel,"alarms") { "alarms" } else { "recurrenceRules" });
+        reply_object(ws, "NSArray",if list != 0u64 { list } else { new_list(ws) })
+    } else { if equal(sel,"setAlarms:") || equal(sel,"setRecurrenceRules:") {
+        let list = value_at(ws, arg(ws, 2u64));
+        write_ref(ws, value,if equal(sel,"setAlarms:") { "alarms" } else { "recurrenceRules" },
+            if Host.is_array(list) { list_slice(ws, list,0u64) } else { new_list(ws) });
+        true
+    } else { if equal(sel,"addAlarm:") || equal(sel,"addRecurrenceRule:") {
+        ref_push(ws, ensure_list(ws, value,if equal(sel,"addAlarm:") { "alarms" } else { "recurrenceRules" }),Host.numeric_ref(arg(ws, 2u64)));
+        true
+    } else { false } } }
+}
+fn event_message(ws:[u8],obj:u64,sel:[u8]) -> bool needs { Host } {
+    if allocating(ws, sel) || equal(sel,"eventWithEventStore:") { reply_object(ws, "EKEvent",event_record(ws)) }
+    else {
+        let previous = value_at(ws, obj);
+        let value = if Host.is_object(previous) { previous } else { attach_object(ws, obj,Host.new_record()) };
+        if equal(sel,"URL") {
+            if ref_flag(ws, value,"url") { reply_object(ws, "NSURL",child_ref(ws, value,"url")) } else { reply(ws, 0u64) }
+        } else { if equal(sel,"setURL:") {
+            let url = value_at(ws, arg(ws, 2u64));
+            if url == 0u64 { Host.put_null(value,"url") } else { write_ref(ws, value,"url",url) };
+            true
+        } else { if equal(sel,"availability") { reply(ws, ref_number(ws, value,"availability")) }
+        else { if equal(sel,"setAvailability:") { write_number(ws, value,"availability",arg(ws, 2u64)); true }
+        else { if equal(sel,"status") { reply(ws, 0u64) }
+        else { event_string(ws, value,sel) || event_time(ws, value,sel) || event_lists(ws, value,sel) } } } } }
+    }
+}
+fn calendar_message(ws:[u8],value:u64,sel:[u8]) -> bool needs { Host } {
+    if allocating(ws, sel) || equal(sel,"calendarForEntityType:eventStore:") { reply(ws, make_calendar(ws, event_identifier(ws, "ek-cal-"))) }
+    else { if equal(sel,"calendarIdentifier") { reply_object(ws, "NSString",value_or(ws, child_ref(ws, value,"calendarIdentifier"),Host.text("default-calendar"))) }
+    else { if equal(sel,"title") { reply_object(ws, "NSString",value_or(ws, child_ref(ws, value,"title"),Host.text("Calendar"))) }
+    else { if equal(sel,"setTitle:") { set_event_text(ws, if value == 0u64 { Host.new_record() } else { value },"title") }
+    else { if equal(sel,"type") { reply(ws, ref_number(ws, value,"type")) }
+    else { if equal(sel,"allowsContentModifications") { reply_flag(ws, !Host.same_ref(child_ref(ws, value,"allowsContentModifications"),Host.bool_ref(false))) }
+    else { equal(sel,"isImmutable") && reply_flag(ws, ref_flag(ws, value,"immutable")) } } } } } }
+}
+fn event_message_dispatch(ws:[u8],obj:u64,name:[u8],sel:[u8]) -> bool needs { Host } {
+    if equal(sel,"init") { reply(ws, obj) }
+    else { if equal(name,"EKEventStore") { store_message(ws, sel) }
+    else { if equal(name,"EKEvent") { event_message(ws, obj,sel) }
+    else { if equal(name,"EKCalendar") { calendar_message(ws, value_at(ws, obj),sel) }
+    else { (allocating(ws, sel) || equal(sel,"reminderWithEventStore:") || equal(sel,"alarmWithRelativeOffset:")) && reply_object(ws, name,Host.new_record()) } } } }
+}

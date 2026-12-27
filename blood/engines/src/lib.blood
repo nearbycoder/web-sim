@@ -1,0 +1,1748 @@
+// Compose, Android reference, browser surface, text, and Unity engine rules.
+// Rewritten from oil/engines/ in pure zero-unsafe Blood with an explicit cell
+// workspace.
+
+extern service Host {
+    fn emit(action: u64, id: u64, x: i64, y: i64) = "emit";
+    fn dispatch(event: [u8], pointer_type: [u8], pointer_id: u64, x: i64, y: i64,
+                button: i64, buttons: u64, dx: i64, dy: i64, primary: bool) = "dispatch";
+    fn dispatch_touch(event: [u8], id: u64, x: i64, y: i64, pressed: bool,
+                      other: u64, other_x: i64, other_y: i64) = "dispatch_touch";
+}
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn cell(ws: [u64], at: u64) -> u64 { ws[at] }
+
+fn save(mut ws: [u64], at: u64, value: u64) {
+    ws[at] = value
+}
+
+fn cell_i64(ws: [u64], at: u64) -> i64 { ws[at].to_i64() }
+
+fn store(mut ws: [u64], at: u64, value: i64) {
+    ws[at] = value.to_u64()
+}
+
+fn bit(mut ws: [u64], at: u64, enabled: bool) {
+    save(mut ws, at, if enabled { 1u64 } else { 0u64 })
+}
+
+fn byte_or(data: [u8], i: u64, fallback: u8) -> u8 {
+    if i < data.len() { data[i] } else { fallback }
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn write_str(mut out: [u8], text: str) -> u32 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = text.byte(i)
+    }
+    n.to_u32()
+}
+
+fn write_bytes(mut out: [u8], data: [u8]) -> u32 {
+    let n = if data.len() < out.len() { data.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = data[i]
+    }
+    n.to_u32()
+}
+
+// ---- Shared scratch text buffer (6500..7523, 8 KiB) ----------------------
+
+const TEXT_LEN: u64 = 6231u64
+const TEXT_CELL: u64 = 6500u64
+const TEXT_CAP: u64 = 8192u64
+
+@export("text_offset")
+pub fn text_offset() -> u64 {
+    TEXT_CELL * 8u64
+}
+
+@export("text_len")
+pub fn text_len(ws: [u64]) -> u64 {
+    cell(ws, TEXT_LEN)
+}
+
+fn byte_scale(i: u64) -> u64 {
+    if i == 0u64 { 1u64 }
+    else if i == 1u64 { 256u64 }
+    else if i == 2u64 { 65536u64 }
+    else if i == 3u64 { 16777216u64 }
+    else if i == 4u64 { 4294967296u64 }
+    else if i == 5u64 { 1099511627776u64 }
+    else if i == 6u64 { 281474976710656u64 }
+    else { 72057594037927936u64 }
+}
+
+fn buf_reset(mut ws: [u64]) {
+    save(mut ws, TEXT_LEN, 0u64)
+}
+
+fn buf_byte(mut ws: [u64], byte: u64) {
+    let pos = cell(ws, TEXT_LEN)
+    if pos < TEXT_CAP {
+        let idx = pos & 8191u64
+        let c = sat_add(TEXT_CELL, idx / 8u64)
+        let i = idx & 7u64
+        let b = byte & 255u64
+        if i == 0u64 {
+            save(mut ws, c, b)
+        } else {
+            let scale = byte_scale(i)
+            save(mut ws, c, cell(ws, c) | (b * scale))
+        }
+        save(mut ws, TEXT_LEN, sat_add(pos, 1u64))
+    }
+}
+
+fn buf_str(mut ws: [u64], text: str) {
+    for i in 0..text.len() {
+        buf_byte(mut ws, text.byte(i).to_u64())
+    }
+}
+
+fn buf_bytes(mut ws: [u64], text: [u8]) {
+    for i in 0..text.len() {
+        buf_byte(mut ws, text[i].to_u64())
+    }
+}
+
+fn buf_slice(mut ws: [u64], text: [u8], start: u64, end: u64) {
+    for i in 0..sat_sub(end, start) {
+        buf_byte(mut ws, byte_or(text, sat_add(start, i), 0u8).to_u64())
+    }
+}
+
+fn hex_digit(n: u64) -> u64 {
+    let nib = n & 15u64
+    if nib < 10u64 { 48u64 + nib } else { 87u64 + nib }
+}
+
+fn buf_hex6(mut ws: [u64], value: u64) {
+    let v = value & 16777215u64
+    buf_byte(mut ws, hex_digit(v / 1048576u64))
+    buf_byte(mut ws, hex_digit(v / 65536u64))
+    buf_byte(mut ws, hex_digit(v / 4096u64))
+    buf_byte(mut ws, hex_digit(v / 256u64))
+    buf_byte(mut ws, hex_digit(v / 16u64))
+    buf_byte(mut ws, hex_digit(v))
+}
+
+fn buf_uint(mut ws: [u64], n: u64) {
+    let div = 10000000000000000000u64
+    let rem = n
+    let started = false
+    for _ in 0..20u64 {
+        let d = if div == 0u64 { 0u64 } else { rem / div }
+        let show = started || d != 0u64 || div == 1u64
+        if show {
+            buf_byte(mut ws, 48u64 + (d & 15u64))
+        }
+        let next_div = div / 10u64
+        let next_rem = if div == 0u64 { 0u64 } else { rem % div }
+        started = show
+        div = next_div
+        rem = next_rem
+    }
+}
+
+fn buf_bool(mut ws: [u64], v: bool) {
+    buf_str(mut ws, if v { "true" } else { "false" })
+}
+
+fn buf_json_str(mut ws: [u64], text: [u8]) {
+    buf_byte(mut ws, 34u64)
+    for i in 0..text.len() {
+        let c = byte_or(text, i, 0u8).to_u64()
+        if c == 34u64 || c == 92u64 {
+            buf_byte(mut ws, 92u64)
+            buf_byte(mut ws, c)
+        } else if c < 32u64 {
+            buf_str(mut ws, "\\u00")
+            buf_byte(mut ws, hex_digit(c / 16u64))
+            buf_byte(mut ws, hex_digit(c))
+        } else {
+            buf_byte(mut ws, c)
+        }
+    }
+    buf_byte(mut ws, 34u64)
+}
+
+fn is_space(b: u64) -> bool {
+    b == 32u64 || (b >= 9u64 && b <= 13u64)
+}
+
+fn trim_start(text: [u8]) -> u64 {
+    let n = text.len()
+    let found = n
+    for i in 0..n {
+        if found == n && !is_space(byte_or(text, i, 0u8).to_u64()) {
+            found = i
+        }
+    }
+    found
+}
+
+fn trim_end(text: [u8]) -> u64 {
+    let end = 0u64
+    for i in 0..text.len() {
+        if !is_space(byte_or(text, i, 0u8).to_u64()) {
+            end = sat_add(i, 1u64)
+        }
+    }
+    end
+}
+
+fn has_prefix(text: [u8], prefix: str) -> bool {
+    let m = prefix.len()
+    if text.len() < m { return false }
+    for i in 0..m {
+        if text[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+// ---- Compose host rules ---------------------------------------------------
+
+const STORAGE_WARNED: u64 = 6230u64
+const PAGE_LEN: u64 = 6232u64
+const PAGE_CELL: u64 = 6240u64
+const PAGE_CAP: u64 = 2048u64
+const CLIP: u64 = 28u64
+
+@export("compose_page_offset")
+pub fn compose_page_offset() -> u64 {
+    PAGE_CELL * 8u64
+}
+
+@export("compose_page_len")
+pub fn compose_page_len(ws: [u64]) -> u64 {
+    cell(ws, PAGE_LEN)
+}
+
+@export("compose_inspect_selector")
+pub fn compose_inspect_selector(mut out: [u8]) -> u32 {
+    write_str(mut out, "[aria-label],[role],button,input,textarea,[role=presentation] div:not(:has(*))")
+}
+
+@export("compose_control_selector")
+pub fn compose_control_selector(mut out: [u8]) -> u32 {
+    write_str(mut out, "button,input,textarea,[role=button],[role=checkbox],[role=textbox],[role=searchbox],[role=link],[role=tab],[role=switch],[role=radio],[role=option],[role=menuitem],[role=slider],[tabindex=\"0\"]")
+}
+
+@export("compose_group_selector")
+pub fn compose_group_selector(mut out: [u8]) -> u32 {
+    write_str(mut out, "[role=list],[role=listbox],[role=presentation],[role=group],[role=tablist]")
+}
+
+@export("compose_clip_selector")
+pub fn compose_clip_selector(mut out: [u8]) -> u32 {
+    write_str(mut out, "[role=list],[role=listbox],[role=presentation]")
+}
+
+@export("compose_hidden_selector")
+pub fn compose_hidden_selector(mut out: [u8]) -> u32 {
+    write_str(mut out, "[hidden],[aria-hidden=true]")
+}
+
+@export("compose_disabled_selector")
+pub fn compose_disabled_selector(mut out: [u8]) -> u32 {
+    write_str(mut out, "[disabled],[aria-disabled=true]")
+}
+
+fn read_page_byte(ws: [u64], pos: u64) -> u64 {
+    let idx = pos & 2047u64
+    let word = cell(ws, sat_add(PAGE_CELL, idx / 8u64))
+    let i = idx & 7u64
+    (word / byte_scale(i)) & 255u64
+}
+
+fn write_page_byte(mut ws: [u64], pos: u64, byte: u64) {
+    let idx = pos & 2047u64
+    let c = sat_add(PAGE_CELL, idx / 8u64)
+    let i = idx & 7u64
+    let b = byte & 255u64
+    if i == 0u64 {
+        save(mut ws, c, b)
+    } else {
+        let scale = byte_scale(i)
+        save(mut ws, c, cell(ws, c) | (b * scale))
+    }
+}
+
+@export("compose_storage_error")
+pub fn compose_storage_error(mut ws: [u64], mut out: [u8]) -> u32 {
+    let already = cell(ws, STORAGE_WARNED) != 0u64
+    save(mut ws, STORAGE_WARNED, 1u64)
+    if !disposed_rule(ws) && !already {
+        write_str(mut out, "App preferences could not be saved in this browser.")
+    } else {
+        write_str(mut out, "")
+    }
+}
+
+@export("compose_write_pref")
+pub fn compose_write_pref(ws: [u64], ticket: u64, unchanged: bool) -> bool {
+    current_surface_rule(ws, ticket) && !unchanged
+}
+
+@export("compose_report")
+pub fn compose_report(mut ws: [u64], message: [u8], mut out: [u8]) -> u32 {
+    if bytes_eq_str(message, "home") {
+        return write_str(mut out, "home")
+    }
+    if !has_prefix(message, "page:") {
+        return write_str(mut out, "")
+    }
+    let raw = sat_sub(message.len(), 5u64)
+    let size = if raw > PAGE_CAP { PAGE_CAP } else { raw }
+    let same = cell(ws, PAGE_LEN) == size
+    if same {
+        for i in 0..size {
+            if read_page_byte(ws, i) != byte_or(message, sat_add(5u64, i), 0u8).to_u64() {
+                same = false
+            }
+        }
+    }
+    if same {
+        return write_str(mut out, "")
+    }
+    for i in 0..size {
+        write_page_byte(mut ws, i, byte_or(message, sat_add(5u64, i), 0u8).to_u64())
+    }
+    save(mut ws, PAGE_LEN, size)
+    write_str(mut out, "page")
+}
+
+fn edge_limit(mut ws: [u64], index: u64, value: i64, first: bool, lower: bool) {
+    let old = cell_i64(ws, index)
+    if first || (if lower { value > old } else { value < old }) {
+        store(mut ws, index, value)
+    }
+}
+
+@export("compose_clip")
+pub fn compose_clip(mut ws: [u64], left: i64, top: i64, right: i64, bottom: i64, first: bool) -> bool {
+    edge_limit(mut ws, CLIP, left, first, true)
+    edge_limit(mut ws, CLIP + 1u64, top, first, true)
+    edge_limit(mut ws, CLIP + 2u64, right, first, false)
+    edge_limit(mut ws, CLIP + 3u64, bottom, first, false)
+    cell_i64(ws, CLIP + 2u64) > cell_i64(ws, CLIP) &&
+        cell_i64(ws, CLIP + 3u64) > cell_i64(ws, CLIP + 1u64)
+}
+
+@export("compose_inspect_node")
+pub fn compose_inspect_node(mut ws: [u64], aria_label: [u8], placeholder: [u8], inner_text: [u8],
+                            interactive: bool, disabled: bool,
+                            width: i64, height: i64, px: i64, py: i64) -> u64 {
+    if !control_bounds_rule(mut ws, cell_i64(ws, CLIP), cell_i64(ws, CLIP + 1u64),
+        cell_i64(ws, CLIP + 2u64), cell_i64(ws, CLIP + 3u64), width, height, px, py) {
+        return 0u64
+    }
+    let chosen = if aria_label.len() != 0u64 { 0u64 } else if placeholder.len() != 0u64 { 1u64 } else { 2u64 }
+    let start = if chosen == 0u64 { trim_start(aria_label) }
+        else if chosen == 1u64 { trim_start(placeholder) }
+        else { trim_start(inner_text) }
+    let end = if chosen == 0u64 { trim_end(aria_label) }
+        else if chosen == 1u64 { trim_end(placeholder) }
+        else { trim_end(inner_text) }
+    if end <= start { return 0u64 }
+    buf_reset(mut ws)
+    if chosen == 0u64 { buf_slice(mut ws, aria_label, start, end) }
+    else if chosen == 1u64 { buf_slice(mut ws, placeholder, start, end) }
+    else { buf_slice(mut ws, inner_text, start, end) }
+    if !interactive { 1u64 } else if disabled { 3u64 } else { 2u64 }
+}
+
+@export("compose_url")
+pub fn compose_url(mut ws: [u64], id: [u8], companion: [u8]) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "/builds/")
+    if companion.len() != 0u64 { buf_bytes(mut ws, companion) } else { buf_bytes(mut ws, id) }
+    buf_str(mut ws, "/web/")
+    cell(ws, TEXT_LEN)
+}
+
+@export("compose_post_body")
+pub fn compose_post_body(mut ws: [u64], name: [u8]) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "Ready to play ")
+    buf_bytes(mut ws, name)
+    buf_byte(mut ws, 63u64)
+    cell(ws, TEXT_LEN)
+}
+
+@export("compose_dark_text")
+pub fn compose_dark_text(ws: [u64], mut out: [u8]) -> u32 {
+    write_str(mut out, if surface_dark_rule(ws) { "true" } else { "false" })
+}
+
+@export("compose_theme_event")
+pub fn compose_theme_event(mut ws: [u64], kind: [u8], has_dark: bool, dark: bool, mut out: [u8]) -> u32 {
+    if bytes_eq_str(kind, "configuration") && has_dark && surface_theme_rule(mut ws, dark) {
+        write_str(mut out, if dark { "true" } else { "false" })
+    } else {
+        write_str(mut out, "")
+    }
+}
+
+@export("compose_key")
+pub fn compose_key(code: [u8], up: bool, mut out: [u8]) -> u32 {
+    if compose_back_rule(code) {
+        write_str(mut out, if !up { "back" } else { "" })
+    } else {
+        write_str(mut out, if up { "keyup" } else { "keydown" })
+    }
+}
+
+@export("compose_framebuffer")
+pub fn compose_framebuffer(ws: [u64], has_size: bool) -> bool {
+    surface_ready_rule(ws) && has_size
+}
+
+@export("compose_frame")
+pub fn compose_frame(mut ws: [u64], ticket: u64, has_canvas: bool) -> u64 {
+    surface_frame_rule(mut ws, ticket, surface_ready_rule(ws) || has_canvas)
+}
+
+// ---- Shared keyboard vocabulary -------------------------------------------
+
+fn letter(code: [u8]) -> u64 {
+    let ascii = byte_or(code, 3u64, 0u8).to_u64()
+    if code.len() == 4u64 && byte_or(code, 0u64, 0u8) == 75u8 && byte_or(code, 1u64, 0u8) == 101u8 &&
+        byte_or(code, 2u64, 0u8) == 121u8 && ascii >= 65u64 && ascii <= 90u64 { ascii } else { 0u64 }
+}
+
+fn digit(code: [u8]) -> u64 {
+    let ascii = byte_or(code, 5u64, 0u8).to_u64()
+    if code.len() == 6u64 && byte_or(code, 0u64, 0u8) == 68u8 && byte_or(code, 1u64, 0u8) == 105u8 &&
+        byte_or(code, 2u64, 0u8) == 103u8 && byte_or(code, 3u64, 0u8) == 105u8 &&
+        byte_or(code, 4u64, 0u8) == 116u8 && ascii >= 48u64 && ascii <= 57u64 { ascii } else { 0u64 }
+}
+
+fn control_code(code: [u8], droid: bool) -> u64 {
+    if bytes_eq_str(code, "Enter") { if droid { 66u64 } else { 13u64 } }
+    else if bytes_eq_str(code, "Escape") { if droid { 111u64 } else { 27u64 } }
+    else if bytes_eq_str(code, "Space") { if droid { 62u64 } else { 32u64 } }
+    else if bytes_eq_str(code, "Backspace") { if droid { 67u64 } else { 8u64 } }
+    else if bytes_eq_str(code, "Tab") { if droid { 61u64 } else { 9u64 } }
+    else if bytes_eq_str(code, "ArrowLeft") { if droid { 21u64 } else { 37u64 } }
+    else if bytes_eq_str(code, "ArrowUp") { if droid { 19u64 } else { 38u64 } }
+    else if bytes_eq_str(code, "ArrowRight") { if droid { 22u64 } else { 39u64 } }
+    else if bytes_eq_str(code, "ArrowDown") { if droid { 20u64 } else { 40u64 } }
+    else { 0u64 }
+}
+
+fn engine_key_rule(code: [u8], droid: bool) -> u64 {
+    let ch = letter(code)
+    let number = digit(code)
+    if ch != 0u64 {
+        if droid { sat_sub(ch, 36u64) } else { ch }
+    } else if number != 0u64 {
+        if droid { sat_sub(number, 41u64) } else { number }
+    } else if bytes_eq_str(code, "Back") {
+        if droid { 4u64 } else { 27u64 }
+    } else if droid && bytes_eq_str(code, "Home") {
+        3u64
+    } else if droid && bytes_eq_str(code, "Recents") {
+        187u64
+    } else if !droid && code.len() == 1u64 {
+        byte_or(code, 0u64, 0u8).to_u64()
+    } else {
+        control_code(code, droid)
+    }
+}
+
+@export("engine_key")
+pub fn engine_key(code: [u8], droid: bool) -> u64 {
+    engine_key_rule(code, droid)
+}
+
+fn audio_start_rule(current: u64, next: u64) -> u64 {
+    if next < current || next > sat_add(current, 300000u64) {
+        sat_add(current, 55000u64)
+    } else {
+        next
+    }
+}
+
+@export("audio_start")
+pub fn audio_start(current: u64, next: u64) -> u64 {
+    audio_start_rule(current, next)
+}
+
+fn frame_type_text(flags: u64, waiting: bool, queued: u64) -> str {
+    if (flags & 128u64) != 0u64 { "audio" }
+    else if (flags & 64u64) != 0u64 { "config" }
+    else if (flags & 32u64) != 0u64 { "key" }
+    else if waiting || queued > 5u64 { "drop" }
+    else { "delta" }
+}
+
+@export("frame_type")
+pub fn frame_type(flags: u64, waiting: bool, queued: u64, mut out: [u8]) -> u32 {
+    write_str(mut out, frame_type_text(flags, waiting, queued))
+}
+
+fn engine_event_text(name: [u8], paused: bool) -> str {
+    if bytes_eq_str(name, "pause") && !paused { "pause" }
+    else if bytes_eq_str(name, "resume") && paused { "resume" }
+    else { "" }
+}
+
+@export("engine_event")
+pub fn engine_event(name: [u8], paused: bool, mut out: [u8]) -> u32 {
+    write_str(mut out, engine_event_text(name, paused))
+}
+
+fn compose_back_rule(name: [u8]) -> bool {
+    bytes_eq_str(name, "Back") || bytes_eq_str(name, "Escape")
+}
+
+@export("compose_back")
+pub fn compose_back(name: [u8]) -> bool {
+    compose_back_rule(name)
+}
+
+// ---- Lifecycle and renderer generations -----------------------------------
+
+const GENERATION: u64 = 32u64
+const PHASE: u64 = 33u64
+const PAUSED: u64 = 34u64
+const DIRTY: u64 = 35u64
+const DARK: u64 = 36u64
+const MUTED: u64 = 37u64
+const CODEC: u64 = 38u64
+const CONNECTED: u64 = 39u64
+const CONTENT: u64 = 40u64
+const LOADING: u64 = 1u64
+const LIVE: u64 = 2u64
+const DISPOSED: u64 = 3u64
+
+fn disposed_rule(ws: [u64]) -> bool {
+    cell(ws, PHASE) == DISPOSED
+}
+
+@export("disposed")
+pub fn disposed(ws: [u64]) -> bool {
+    disposed_rule(ws)
+}
+
+fn begin_surface_rule(mut ws: [u64]) -> u64 {
+    if disposed_rule(ws) { return 0u64 }
+    let ticket = sat_add(cell(ws, GENERATION), 1u64)
+    save(mut ws, GENERATION, ticket)
+    save(mut ws, PHASE, LOADING)
+    save(mut ws, PAUSED, 0u64)
+    save(mut ws, DIRTY, 1u64)
+    save(mut ws, CONNECTED, 0u64)
+    ticket
+}
+
+@export("begin_surface")
+pub fn begin_surface(mut ws: [u64]) -> u64 {
+    begin_surface_rule(mut ws)
+}
+
+fn close_surface_rule(mut ws: [u64]) -> bool {
+    if disposed_rule(ws) { return false }
+    save(mut ws, PHASE, DISPOSED)
+    true
+}
+
+@export("close_surface")
+pub fn close_surface(mut ws: [u64]) -> bool {
+    close_surface_rule(mut ws)
+}
+
+fn current_surface_rule(ws: [u64], ticket: u64) -> bool {
+    ticket != 0u64 && ticket == cell(ws, GENERATION) && !disposed_rule(ws)
+}
+
+@export("current_surface")
+pub fn current_surface(ws: [u64], ticket: u64) -> bool {
+    current_surface_rule(ws, ticket)
+}
+
+fn surface_ready_rule(ws: [u64]) -> bool {
+    cell(ws, PHASE) == LIVE
+}
+
+@export("surface_ready")
+pub fn surface_ready(ws: [u64]) -> bool {
+    surface_ready_rule(ws)
+}
+
+fn surface_paused_rule(ws: [u64]) -> bool {
+    cell(ws, PAUSED) != 0u64
+}
+
+@export("surface_paused")
+pub fn surface_paused(ws: [u64]) -> bool {
+    surface_paused_rule(ws)
+}
+
+fn surface_active_rule(ws: [u64]) -> bool {
+    surface_ready_rule(ws) && !surface_paused_rule(ws)
+}
+
+@export("surface_active")
+pub fn surface_active(ws: [u64]) -> bool {
+    surface_active_rule(ws)
+}
+
+fn surface_transition_rule(mut ws: [u64], name: [u8], mut out: [u8]) -> u32 {
+    let op = engine_event_text(name, surface_paused_rule(ws))
+    if disposed_rule(ws) {
+        return write_str(mut out, "")
+    }
+    if op.len() != 0u64 {
+        bit(mut ws, PAUSED, op == "pause")
+    }
+    write_str(mut out, op)
+}
+
+@export("surface_transition")
+pub fn surface_transition(mut ws: [u64], name: [u8], mut out: [u8]) -> u32 {
+    surface_transition_rule(mut ws, name, mut out)
+}
+
+fn surface_frame_rule(mut ws: [u64], ticket: u64, usable: bool) -> u64 {
+    if !current_surface_rule(ws, ticket) { return 0u64 }
+    save(mut ws, DIRTY, 1u64)
+    if usable && cell(ws, PHASE) == LOADING {
+        save(mut ws, PHASE, LIVE)
+        2u64
+    } else {
+        1u64
+    }
+}
+
+@export("surface_frame")
+pub fn surface_frame(mut ws: [u64], ticket: u64, usable: bool) -> u64 {
+    surface_frame_rule(mut ws, ticket, usable)
+}
+
+fn surface_dark_rule(ws: [u64]) -> bool {
+    cell(ws, DARK) != 0u64
+}
+
+@export("surface_dark")
+pub fn surface_dark(ws: [u64]) -> bool {
+    surface_dark_rule(ws)
+}
+
+fn surface_theme_rule(mut ws: [u64], dark: bool) -> bool {
+    if disposed_rule(ws) || dark == surface_dark_rule(ws) { return false }
+    bit(mut ws, DARK, dark)
+    save(mut ws, DIRTY, 1u64)
+    true
+}
+
+@export("surface_theme")
+pub fn surface_theme(mut ws: [u64], dark: bool) -> bool {
+    surface_theme_rule(mut ws, dark)
+}
+
+@export("surface_background")
+pub fn surface_background(ws: [u64], mut out: [u8]) -> u32 {
+    write_str(mut out, if surface_dark_rule(ws) { "#0b0c10" } else { "#f4f5f7" })
+}
+
+fn surface_mute_rule(mut ws: [u64], muted: bool) {
+    bit(mut ws, MUTED, muted)
+}
+
+@export("surface_mute")
+pub fn surface_mute(mut ws: [u64], muted: bool) {
+    surface_mute_rule(mut ws, muted)
+}
+
+fn surface_muted_rule(ws: [u64]) -> bool {
+    cell(ws, MUTED) != 0u64
+}
+
+@export("surface_muted")
+pub fn surface_muted(ws: [u64]) -> bool {
+    surface_muted_rule(ws)
+}
+
+fn connected_rule(ws: [u64]) -> bool {
+    cell(ws, CONNECTED) != 0u64 && !disposed_rule(ws)
+}
+
+@export("connected")
+pub fn connected(ws: [u64]) -> bool {
+    connected_rule(ws)
+}
+
+fn connect_rule(mut ws: [u64]) -> bool {
+    if connected_rule(ws) || disposed_rule(ws) { return false }
+    save(mut ws, CONNECTED, 1u64)
+    true
+}
+
+@export("connect")
+pub fn connect(mut ws: [u64]) -> bool {
+    connect_rule(mut ws)
+}
+
+@export("next_decoder")
+pub fn next_decoder(mut ws: [u64]) -> u64 {
+    let n = sat_add(cell(ws, CODEC), 1u64)
+    save(mut ws, CODEC, n)
+    n
+}
+
+fn current_decoder_rule(ws: [u64], id: u64) -> bool {
+    id != 0u64 && !disposed_rule(ws) && id == cell(ws, CODEC)
+}
+
+@export("current_decoder")
+pub fn current_decoder(ws: [u64], id: u64) -> bool {
+    current_decoder_rule(ws, id)
+}
+
+@export("compose_layout")
+pub fn compose_layout(mut ws: [u64], px: u64, py: u64, dpi: u64, left: u64, top: u64,
+                      right: u64, bottom: u64, measured: bool, top_px: u64, bottom_px: u64) {
+    let x = inset_pixels_rule(left, dpi, false, 0u64)
+    let y = inset_pixels_rule(top, dpi, measured, top_px)
+    save(mut ws, CONTENT, x)
+    save(mut ws, CONTENT + 1u64, y)
+    save(mut ws, CONTENT + 2u64, sat_sub(sat_sub(px, x), inset_pixels_rule(right, dpi, false, 0u64)))
+    save(mut ws, CONTENT + 3u64, sat_sub(sat_sub(py, y), inset_pixels_rule(bottom, dpi, measured, bottom_px)))
+    save(mut ws, DIRTY, 1u64)
+}
+
+@export("content_rect")
+pub fn content_rect() -> u64 {
+    CONTENT
+}
+
+@export("capture_scene")
+pub fn capture_scene(ws: [u64], source: bool, same_size: bool, mut out: [u8]) -> u32 {
+    if !surface_ready_rule(ws) || !source {
+        write_str(mut out, "missing")
+    } else if !same_size {
+        write_str(mut out, "resize")
+    } else if cell(ws, DIRTY) == 0u64 {
+        write_str(mut out, "cached")
+    } else {
+        write_str(mut out, "copy")
+    }
+}
+
+@export("captured_scene")
+pub fn captured_scene(mut ws: [u64]) {
+    save(mut ws, DIRTY, 0u64)
+}
+
+fn same_extent(actual: u64, expected: u64) -> bool {
+    expected != 0u64 && (actual == 0u64 ||
+        (sat_sub(actual, expected) <= 8u64 && sat_sub(expected, actual) <= 8u64))
+}
+
+fn accept_video_rule(ws: [u64], id: u64, width: u64, height: u64, px: u64, py: u64) -> bool {
+    current_decoder_rule(ws, id) && same_extent(width, px) && same_extent(height, py)
+}
+
+@export("accept_video")
+pub fn accept_video(ws: [u64], id: u64, width: u64, height: u64, px: u64, py: u64) -> bool {
+    accept_video_rule(ws, id, width, height, px, py)
+}
+
+fn accept_pcm_rule(ws: [u64], size: u64) -> bool {
+    !disposed_rule(ws) && !surface_muted_rule(ws) && size >= 16u64 && (size & 3u64) == 0u64
+}
+
+@export("accept_pcm")
+pub fn accept_pcm(ws: [u64], size: u64) -> bool {
+    accept_pcm_rule(ws, size)
+}
+
+// ---- Android reference session --------------------------------------------
+
+const CONTACTS: u64 = 0u64
+const NEED_KEY: u64 = 1u64
+const AUDIO_NEXT: u64 = 2u64
+const VIDEO_W: u64 = 6228u64
+const VIDEO_H: u64 = 6229u64
+const AGENT: u64 = 9007199254740991u64
+const CAPACITY: u64 = 2048u64
+
+fn slot(index: u64) -> u64 {
+    64u64 + (index & 2047u64) * 3u64
+}
+
+fn position(n: i64) -> i64 {
+    if n < 0i64 { 0i64 } else if n > 65535000i64 { 65535000i64 } else { n }
+}
+
+fn normalized(pixel: i64, pixels: i64) -> i64 {
+    let length = position(pixels)
+    let value = position(pixel)
+    if length < 2i64 {
+        0i64
+    } else {
+        let last = (length - 1i64) * 1000i64
+        if value >= last {
+            1000000000i64
+        } else {
+            (value * 1000000000i64 + last / 2i64) / last
+        }
+    }
+}
+
+fn contact(ws: [u64], id: u64, count: u64) -> u64 {
+    let found = count
+    for i in 0..(count & 4095u64) {
+        if cell(ws, slot(i)) == id {
+            found = i
+        }
+    }
+    found
+}
+
+fn forget(mut ws: [u64], index: u64, count: u64) {
+    let last = sat_sub(count, 1u64)
+    if index < last {
+        let a = slot(index)
+        let b = slot(last)
+        save(mut ws, a, cell(ws, b))
+        store(mut ws, a + 1u64, cell_i64(ws, b + 1u64))
+        store(mut ws, a + 2u64, cell_i64(ws, b + 2u64))
+    }
+    save(mut ws, CONTACTS, last)
+}
+
+fn android_input_rule(mut ws: [u64], action: u64, button: i64, pointer_id: u64, scripted: bool,
+                      x: i64, y: i64, width: i64, height: i64) -> bool needs { Host } {
+    let id = if scripted { AGENT } else { pointer_id }
+    let n = cell(ws, CONTACTS)
+    let index = contact(ws, id, n)
+    let begin = action == 0u64
+    if button > 0i64 || action > 3u64 || (!scripted && id >= AGENT) ||
+        (begin && (width <= 0i64 || height <= 0i64 || index < n || n >= CAPACITY)) ||
+        (!begin && index == n) {
+        return false
+    }
+    let p = slot(index)
+    let nx = if action == 3u64 { cell_i64(ws, p + 1u64) } else { normalized(x, width) }
+    let ny = if action == 3u64 { cell_i64(ws, p + 2u64) } else { normalized(y, height) }
+    if action == 1u64 || action == 3u64 {
+        forget(mut ws, index, n)
+    } else {
+        if begin {
+            save(mut ws, p, id)
+            save(mut ws, CONTACTS, sat_add(n, 1u64))
+        }
+        store(mut ws, p + 1u64, nx)
+        store(mut ws, p + 2u64, ny)
+    }
+    Host.emit(action, id, nx, ny)
+    true
+}
+
+@export("android_input")
+pub fn android_input(mut ws: [u64], action: u64, button: i64, pointer_id: u64, scripted: bool,
+                     x: i64, y: i64, width: i64, height: i64) -> bool needs { Host } {
+    android_input_rule(mut ws, action, button, pointer_id, scripted, x, y, width, height)
+}
+
+fn cancel_contacts_rule(mut ws: [u64]) needs { Host } {
+    let count = cell(ws, CONTACTS) & 4095u64
+    save(mut ws, CONTACTS, 0u64)
+    for i in 0..count {
+        let p = slot(i)
+        Host.emit(3u64, cell(ws, p), cell_i64(ws, p + 1u64), cell_i64(ws, p + 2u64))
+    }
+}
+
+@export("cancel_contacts")
+pub fn cancel_contacts(mut ws: [u64]) needs { Host } {
+    cancel_contacts_rule(mut ws)
+}
+
+fn restart_video_rule(mut ws: [u64]) {
+    save(mut ws, NEED_KEY, 1u64)
+}
+
+@export("restart_video")
+pub fn restart_video(mut ws: [u64]) {
+    restart_video_rule(mut ws)
+}
+
+fn receive_video_text(mut ws: [u64], flags: u64, configured: bool, queued: u64) -> str {
+    let kind = frame_type_text(flags, cell(ws, NEED_KEY) != 0u64, queued)
+    if kind == "audio" {
+        kind
+    } else if kind == "config" {
+        restart_video_rule(mut ws)
+        kind
+    } else if !configured {
+        "ignore"
+    } else {
+        if kind == "drop" {
+            restart_video_rule(mut ws)
+        }
+        if kind == "key" {
+            save(mut ws, NEED_KEY, 0u64)
+        }
+        kind
+    }
+}
+
+@export("receive_video")
+pub fn receive_video(mut ws: [u64], flags: u64, configured: bool, queued: u64, mut out: [u8]) -> u32 {
+    write_str(mut out, receive_video_text(mut ws, flags, configured, queued))
+}
+
+fn avc_profile_rule(data: [u8]) -> u64 {
+    let end = sat_sub(data.len(), 6u64)
+    let profile = 0u64
+    for i in 0..end {
+        if profile != 0u64 || byte_or(data, i, 1u8) != 0u8 ||
+            byte_or(data, sat_add(i, 1u64), 1u8) != 0u8 ||
+            byte_or(data, sat_add(i, 2u64), 0u8) != 1u8 ||
+            (byte_or(data, sat_add(i, 3u64), 0u8) & 31u8) != 7u8 {
+        } else {
+            profile = (byte_or(data, sat_add(i, 4u64), 0u8) & 255u8).to_u64() * 65536u64 +
+                (byte_or(data, sat_add(i, 5u64), 0u8) & 255u8).to_u64() * 256u64 +
+                (byte_or(data, sat_add(i, 6u64), 0u8) & 255u8).to_u64()
+        }
+    }
+    if profile == 0u64 { 4374578u64 } else { profile }
+}
+
+@export("avc_profile")
+pub fn avc_profile(data: [u8]) -> u64 {
+    avc_profile_rule(data)
+}
+
+@export("reset_audio")
+pub fn reset_audio(mut ws: [u64]) {
+    save(mut ws, AUDIO_NEXT, 0u64)
+}
+
+@export("audio_time")
+pub fn audio_time(mut ws: [u64], now: u64, frames: u64) -> u64 {
+    let start = audio_start_rule(now, cell(ws, AUDIO_NEXT))
+    save(mut ws, AUDIO_NEXT,
+        sat_add(start, ((frames & 4294967295u64) * 1000000u64 + 24000u64) / 48000u64))
+    start
+}
+
+@export("video_width")
+pub fn video_width(ws: [u64]) -> u64 {
+    cell(ws, VIDEO_W)
+}
+
+@export("video_height")
+pub fn video_height(ws: [u64]) -> u64 {
+    cell(ws, VIDEO_H)
+}
+
+@export("avc_codec")
+pub fn avc_codec(mut ws: [u64], data: [u8]) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "avc1.")
+    buf_hex6(mut ws, avc_profile_rule(data))
+    cell(ws, TEXT_LEN)
+}
+
+@export("android_message")
+pub fn android_message(mut ws: [u64], kind: [u8], w: u64, h: u64, mut out: [u8]) -> u32 needs { Host } {
+    if disposed_rule(ws) {
+        return write_str(mut out, "")
+    }
+    if bytes_eq_str(kind, "connected") {
+        if connect_rule(mut ws) { write_str(mut out, "connected") } else { write_str(mut out, "") }
+    } else if bytes_eq_str(kind, "size") {
+        cancel_contacts_rule(mut ws)
+        restart_video_rule(mut ws)
+        save(mut ws, VIDEO_W, w)
+        save(mut ws, VIDEO_H, h)
+        write_str(mut out, "")
+    } else if bytes_eq_str(kind, "appearance-unavailable") {
+        write_str(mut out, "This emulator could not switch appearance.")
+    } else if bytes_eq_str(kind, "silent") && !surface_muted_rule(ws) {
+        write_str(mut out, "This emulator did not provide audio.")
+    } else {
+        write_str(mut out, "")
+    }
+}
+
+@export("android_profile")
+pub fn android_profile(mut ws: [u64], id: [u8], open: bool, rotated: bool) -> u64 {
+    if !connected_rule(ws) { return 0u64 }
+    buf_reset(mut ws)
+    buf_str(mut ws, "{\"type\":\"profile\",\"id\":")
+    buf_json_str(mut ws, id)
+    buf_str(mut ws, ",\"open\":")
+    buf_bool(mut ws, open)
+    buf_str(mut ws, ",\"rotated\":")
+    buf_bool(mut ws, rotated)
+    buf_byte(mut ws, 125u64)
+    cell(ws, TEXT_LEN)
+}
+
+fn android_appearance_rule(mut ws: [u64], dark: bool) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "{\"type\":\"appearance\",\"dark\":")
+    buf_bool(mut ws, dark)
+    buf_byte(mut ws, 125u64)
+    cell(ws, TEXT_LEN)
+}
+
+@export("android_appearance")
+pub fn android_appearance(mut ws: [u64], dark: bool) -> u64 {
+    android_appearance_rule(mut ws, dark)
+}
+
+@export("android_event")
+pub fn android_event(mut ws: [u64], kind: [u8], has_dark: bool, dark: bool) -> u64 {
+    if bytes_eq_str(kind, "configuration") && has_dark && surface_theme_rule(mut ws, dark) && connected_rule(ws) {
+        android_appearance_rule(mut ws, dark)
+    } else {
+        0u64
+    }
+}
+
+@export("android_sound")
+pub fn android_sound(mut ws: [u64], muted: bool) -> u64 {
+    surface_mute_rule(mut ws, muted)
+    buf_reset(mut ws)
+    buf_str(mut ws, "{\"type\":\"sound\",\"enabled\":")
+    buf_bool(mut ws, !muted)
+    buf_byte(mut ws, 125u64)
+    cell(ws, TEXT_LEN)
+}
+
+@export("android_key")
+pub fn android_key(mut ws: [u64], code: [u8], up: bool) -> u64 {
+    if bytes_eq_str(code, "Launch") {
+        if up {
+            0u64
+        } else {
+            buf_reset(mut ws)
+            buf_str(mut ws, "{\"type\":\"launch\"}")
+            cell(ws, TEXT_LEN)
+        }
+    } else {
+        buf_reset(mut ws)
+        buf_str(mut ws, "{\"type\":\"key\",\"code\":")
+        buf_json_str(mut ws, code)
+        buf_str(mut ws, ",\"up\":")
+        buf_bool(mut ws, up)
+        buf_byte(mut ws, 125u64)
+        cell(ws, TEXT_LEN)
+    }
+}
+
+@export("android_restart")
+pub fn android_restart(mut out: [u8]) -> u32 {
+    write_str(mut out, "{\"type\":\"launch\",\"restart\":true}")
+}
+
+@export("android_close_reason")
+pub fn android_close_reason(ws: [u64], reason: [u8], mut out: [u8]) -> u32 {
+    if disposed_rule(ws) {
+        write_str(mut out, "")
+    } else if reason.len() != 0u64 {
+        write_bytes(mut out, reason)
+    } else {
+        write_str(mut out, "Android disconnected. Check that WebSim is running.")
+    }
+}
+
+fn android_pointer_rule(mut ws: [u64], action: u64, button: i64, pointer_id: u64, x: i64, y: i64) -> u64 needs { Host } {
+    if !android_input_rule(mut ws, action, button, pointer_id, false, x, y,
+        cell_i64(ws, VIDEO_W), cell_i64(ws, VIDEO_H)) {
+        0u64
+    } else if action != 0u64 {
+        1u64
+    } else if surface_muted_rule(ws) {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+@export("android_pointer")
+pub fn android_pointer(mut ws: [u64], action: u64, button: i64, pointer_id: u64, x: i64, y: i64) -> u64 needs { Host } {
+    android_pointer_rule(mut ws, action, button, pointer_id, x, y)
+}
+
+@export("android_frame_output")
+pub fn android_frame_output(mut ws: [u64], id: u64, ticket: u64, fw: u64, fh: u64, sw: u64, sh: u64) -> u64 {
+    let w = cell(ws, VIDEO_W)
+    let h = cell(ws, VIDEO_H)
+    if !accept_video_rule(ws, id, fw, fh, w, h) { return 0u64 }
+    let sig = surface_frame_rule(mut ws, ticket, true)
+    let resize = if sw != w || sh != h { 2u64 } else { 0u64 }
+    let ready = if sig == 2u64 { 4u64 } else { 0u64 }
+    1u64 | resize | ready
+}
+
+@export("android_packet")
+pub fn android_packet(mut ws: [u64], size: u64, flags: u64, configured: bool, queued: u64, mut out: [u8]) -> u32 {
+    if disposed_rule(ws) || size < 12u64 {
+        return write_str(mut out, "ignore")
+    }
+    let kind = receive_video_text(mut ws, flags, configured, queued)
+    if kind == "audio" && !accept_pcm_rule(ws, size) {
+        write_str(mut out, "ignore")
+    } else {
+        write_str(mut out, kind)
+    }
+}
+
+fn touch_kind(name: [u8]) -> u64 {
+    if bytes_eq_str(name, "down") || bytes_eq_str(name, "pointerdown") {
+        0u64
+    } else if bytes_eq_str(name, "move") || bytes_eq_str(name, "pointermove") {
+        2u64
+    } else if bytes_eq_str(name, "pointercancel") || bytes_eq_str(name, "lostpointercapture") ||
+        bytes_eq_str(name, "cancel") {
+        3u64
+    } else {
+        1u64
+    }
+}
+
+fn clamp_css(v: i64) -> i64 {
+    if v <= 0i64 { 0i64 } else if v > 67108864i64 { 67108864i64 } else { v }
+}
+
+fn clamp_extent(v: i64) -> i64 {
+    if v < 1i64 { 1i64 } else if v > 67108864i64 { 67108864i64 } else { v }
+}
+
+fn clamp_px(v: i64) -> i64 {
+    if v <= 0i64 { 0i64 } else if v > 65535i64 { 65535i64 } else { v }
+}
+
+fn project_axis(offset: i64, extent: i64, pixels: i64) -> i64 {
+    let o = clamp_css(offset)
+    let p = clamp_px(pixels)
+    if extent <= 0i64 || p == 0i64 {
+        0i64
+    } else {
+        let e = clamp_extent(extent)
+        let px = if o >= e { p - 1i64 } else { o * p / e }
+        px * 1000i64
+    }
+}
+
+@export("android_pointer_event")
+pub fn android_pointer_event(mut ws: [u64], kind: [u8], button: i64, pointer_id: u64,
+                             ox: i64, oy: i64, bw: i64, bh: i64) -> u64 needs { Host } {
+    let action = touch_kind(kind)
+    let x = project_axis(ox, bw, cell_i64(ws, VIDEO_W))
+    let y = project_axis(oy, bh, cell_i64(ws, VIDEO_H))
+    android_pointer_rule(mut ws, action, button, pointer_id, x, y)
+}
+
+@export("android_agent_touch")
+pub fn android_agent_touch(mut ws: [u64], kind: [u8], x: i64, y: i64, px: i64, py: i64) needs { Host } {
+    let _ = android_input_rule(mut ws, touch_kind(kind), 0i64, 0u64, true, x, y, px, py)
+}
+
+@export("android_agent_cancel")
+pub fn android_agent_cancel(mut ws: [u64]) needs { Host } {
+    let _ = android_input_rule(mut ws, 3u64, 0i64, 0u64, true, 0i64, 0i64, 0i64, 0i64)
+}
+
+@export("android_connect_messages")
+pub fn android_connect_messages(mut ws: [u64], id: [u8], open: bool, rotated: bool) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "{\"type\":\"profile\",\"id\":")
+    buf_json_str(mut ws, id)
+    buf_str(mut ws, ",\"open\":")
+    buf_bool(mut ws, open)
+    buf_str(mut ws, ",\"rotated\":")
+    buf_bool(mut ws, rotated)
+    buf_str(mut ws, "}\n{\"type\":\"appearance\",\"dark\":")
+    buf_bool(mut ws, surface_dark_rule(ws))
+    buf_str(mut ws, "}\n{\"type\":\"sound\",\"enabled\":")
+    buf_bool(mut ws, !surface_muted_rule(ws))
+    buf_byte(mut ws, 125u64)
+    if surface_muted_rule(ws) { 1u64 } else { 2u64 }
+}
+
+@export("android_ws_url")
+pub fn android_ws_url(mut ws: [u64], host: [u8], id: [u8]) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "ws://")
+    buf_bytes(mut ws, host)
+    buf_str(mut ws, "/android/")
+    buf_bytes(mut ws, id)
+    cell(ws, TEXT_LEN)
+}
+
+@export("android_decode_error")
+pub fn android_decode_error(mut ws: [u64], message: [u8]) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "Video decode failed. ")
+    buf_bytes(mut ws, message)
+    cell(ws, TEXT_LEN)
+}
+
+// ---- Browser surface and input --------------------------------------------
+
+const FIRST_CONTACT: u64 = 16u64
+const SECOND_CONTACT: u64 = 19u64
+const GAME_TOUCH: u64 = 22u64
+const DRAGGED: u64 = 23u64
+const RECT: u64 = 24u64
+const DOWN_X: u64 = 44u64
+const DOWN_Y: u64 = 45u64
+const FIRST_PRESS: u64 = 46u64
+const SECOND_PRESS: u64 = 47u64
+const TOUCH_IDS_PER_SLOT: u64 = 1073741823u64
+
+fn browser_contact(second: bool) -> u64 {
+    if second { SECOND_CONTACT } else { FIRST_CONTACT }
+}
+
+fn browser_held_rule(ws: [u64]) -> bool {
+    cell(ws, FIRST_CONTACT) != 0u64 || cell(ws, SECOND_CONTACT) != 0u64
+}
+
+@export("browser_held")
+pub fn browser_held(ws: [u64]) -> bool {
+    browser_held_rule(ws)
+}
+
+fn browser_multi_touch_rule(ws: [u64], game: bool) -> bool {
+    game && cell(ws, GAME_TOUCH) != 0u64
+}
+
+@export("browser_multi_touch")
+pub fn browser_multi_touch(ws: [u64], game: bool) -> bool {
+    browser_multi_touch_rule(ws, game)
+}
+
+@export("game_touch")
+pub fn game_touch(mut ws: [u64], available: bool) {
+    if !browser_held_rule(ws) {
+        bit(mut ws, GAME_TOUCH, available)
+    }
+}
+
+fn valid_size(value: i64) -> i64 {
+    if value < 1i64 { 1i64 } else if value > 65535i64 { 65535i64 } else { value }
+}
+
+fn signed(value: i64) -> i64 {
+    if value < -65535000i64 { -65535000i64 }
+    else if value > 65535000i64 { 65535000i64 }
+    else { value }
+}
+
+fn css_position(pixel: i64, total: i64, left: i64, span: i64) -> i64 {
+    signed(left) * 1000i64 + position(pixel) * position(span) / valid_size(total)
+}
+
+fn exceeded(start: i64, finish: i64) -> bool {
+    let a = signed(start / 1000i64)
+    let b = signed(finish / 1000i64)
+    a - b > 4000i64 || b - a > 4000i64
+}
+
+fn movement(ws: [u64], now: i64, last: u64) -> i64 {
+    signed(now / 1000000i64) - signed(cell_i64(ws, last) / 1000000i64)
+}
+
+fn send_input(mut ws: [u64], action: u64, game: bool, second: bool, x: i64, y: i64) needs { Host } {
+    let down = action == 0u64
+    let moving = action == 2u64
+    let finger = browser_multi_touch_rule(ws, game)
+    let mouse = game && !finger
+    let id = if mouse { 1u64 } else if second { 43u64 } else { 42u64 }
+    let slot_index = browser_contact(second)
+    let press = if second { SECOND_PRESS } else { FIRST_PRESS }
+    if down {
+        save(mut ws, press, sat_add(cell(ws, press), 1u64))
+    }
+    let ticket = cell(ws, press)
+    let contact_id = if finger {
+        let base = if second { TOUCH_IDS_PER_SLOT } else { 0u64 }
+        base + 1u64 + sat_sub(ticket, 1u64) % TOUCH_IDS_PER_SLOT
+    } else {
+        id
+    }
+    let dx = if moving { movement(ws, x, slot_index + 1u64) } else { 0i64 }
+    let dy = if moving { movement(ws, y, slot_index + 2u64) } else { 0i64 }
+    let active = if down || moving { contact_id } else { 0u64 }
+    save(mut ws, slot_index, active)
+    store(mut ws, slot_index + 1u64, x)
+    store(mut ws, slot_index + 2u64, y)
+    let pointer = if down { "pointerdown" }
+        else if moving { "pointermove" }
+        else if action == 3u64 { "pointercancel" }
+        else { "pointerup" }
+    let buttons = if down || moving { 1u64 } else { 0u64 }
+    Host.dispatch(pointer, if mouse { "mouse" } else { "touch" }, id,
+        x, y, if moving { -1i64 } else { 0i64 }, buttons, dx, dy, !second)
+    if finger && cell(ws, press) == ticket && cell(ws, slot_index) == active {
+        let event = if down { "touchstart" }
+            else if moving { "touchmove" }
+            else if action == 3u64 { "touchcancel" }
+            else { "touchend" }
+        let other = browser_contact(!second)
+        Host.dispatch_touch(event, contact_id, x, y, down || moving,
+            cell(ws, other), cell_i64(ws, other + 1u64), cell_i64(ws, other + 2u64))
+    }
+    if mouse {
+        let kind = if down { "mousedown" } else if moving { "mousemove" } else { "mouseup" }
+        Host.dispatch(kind, "", 0u64, x, y, 0i64, buttons, dx, dy, true)
+        if action == 1u64 && cell(ws, DRAGGED) == 0u64 {
+            Host.dispatch("click", "", 0u64, x, y, 0i64, 0u64, 0i64, 0i64, true)
+        }
+    }
+}
+
+@export("browser_input")
+pub fn browser_input(mut ws: [u64], action: u64, game: bool, px: i64, py: i64,
+                     width: i64, height: i64, left: i64, top: i64, span: i64, tall: i64,
+                     second: bool) needs { Host } {
+    let held = cell(ws, browser_contact(second)) != 0u64
+    let valid = if action == 0u64 { !held } else { held && action <= 2u64 }
+    if valid && (!second || browser_multi_touch_rule(ws, game)) {
+        let x = css_position(px, width, left, span)
+        let y = css_position(py, height, top, tall)
+        if game && !browser_multi_touch_rule(ws, game) {
+            if action == 0u64 {
+                save(mut ws, DRAGGED, 0u64)
+                store(mut ws, DOWN_X, x)
+                store(mut ws, DOWN_Y, y)
+            } else {
+                if exceeded(cell_i64(ws, DOWN_X), x) || exceeded(cell_i64(ws, DOWN_Y), y) {
+                    save(mut ws, DRAGGED, 1u64)
+                }
+            }
+        }
+        send_input(mut ws, action, game, second, x, y)
+    }
+}
+
+fn cancel_browser_contact_rule(mut ws: [u64], game: bool, second: bool) needs { Host } {
+    let slot_index = browser_contact(second)
+    if cell(ws, slot_index) != 0u64 {
+        send_input(mut ws, 3u64, game, second,
+            cell_i64(ws, slot_index + 1u64), cell_i64(ws, slot_index + 2u64))
+    }
+}
+
+@export("cancel_browser_contact")
+pub fn cancel_browser_contact(mut ws: [u64], game: bool, second: bool) needs { Host } {
+    cancel_browser_contact_rule(mut ws, game, second)
+}
+
+@export("cancel_browser_input")
+pub fn cancel_browser_input(mut ws: [u64], game: bool) needs { Host } {
+    let ticket = cell(ws, SECOND_PRESS)
+    cancel_browser_contact_rule(mut ws, game, false)
+    if cell(ws, SECOND_PRESS) == ticket {
+        cancel_browser_contact_rule(mut ws, game, true)
+    }
+}
+
+fn boundary(value: i64, points: i64, pixels: i64) -> i64 {
+    let edge = valid_size(points) * 1000i64
+    let n = valid_size(pixels)
+    let offset = position(value)
+    position(if offset >= edge { n } else { (offset * n + edge / 2i64) / edge })
+}
+
+fn control_bounds_rule(mut ws: [u64], left: i64, top: i64, right: i64, bottom: i64,
+                       width: i64, height: i64, px: i64, py: i64) -> bool {
+    let x = boundary(left, width, px)
+    let y = boundary(top, height, py)
+    let w = boundary(right, width, px) - x
+    let h = boundary(bottom, height, py) - y
+    if w <= 0i64 || h <= 0i64 { return false }
+    store(mut ws, RECT, x)
+    store(mut ws, RECT + 1u64, y)
+    store(mut ws, RECT + 2u64, w)
+    store(mut ws, RECT + 3u64, h)
+    true
+}
+
+@export("control_bounds")
+pub fn control_bounds(mut ws: [u64], left: i64, top: i64, right: i64, bottom: i64,
+                      width: i64, height: i64, px: i64, py: i64) -> bool {
+    control_bounds_rule(mut ws, left, top, right, bottom, width, height, px, py)
+}
+
+@export("control_rect")
+pub fn control_rect() -> u64 {
+    RECT
+}
+
+fn inset_pixels_rule(dp: u64, dpi: u64, measured: bool, exact: u64) -> u64 {
+    if measured { exact } else { ((dp & 65535u64) * (dpi & 65535u64) + 80u64) / 160u64 }
+}
+
+@export("inset_pixels")
+pub fn inset_pixels(dp: u64, dpi: u64, measured: bool, exact: u64) -> u64 {
+    inset_pixels_rule(dp, dpi, measured, exact)
+}
+
+// ---- Unity document state -------------------------------------------------
+
+const QUALITY: u64 = 6208u64
+const SOFTWARE: u64 = 6209u64
+const INSPECTED: u64 = 6210u64
+const PANEL_W: u64 = 6211u64
+const PANEL_H: u64 = 6212u64
+const BUFFER_W: u64 = 6213u64
+const BUFFER_H: u64 = 6214u64
+const APPLIED: u64 = 6215u64
+const INSETS: u64 = 6216u64
+const PROPOSED: u64 = 6221u64
+const CAPTURE: u64 = 6226u64
+const PROBE_PAUSED: u64 = 6227u64
+
+@export("unity_begin")
+pub fn unity_begin(mut ws: [u64], width: u64, height: u64) -> u64 {
+    let ticket = begin_surface_rule(mut ws)
+    if ticket != 0u64 {
+        save(mut ws, PANEL_W, width)
+        save(mut ws, PANEL_H, height)
+    }
+    ticket
+}
+
+@export("unity_loaded")
+pub fn unity_loaded(mut ws: [u64], ticket: u64) -> bool {
+    if !current_surface_rule(ws, ticket) { return false }
+    save(mut ws, INSPECTED, 0u64)
+    save(mut ws, APPLIED, 0u64)
+    true
+}
+
+@export("unity_mode")
+pub fn unity_mode(ws: [u64], mut out: [u8]) -> u32 {
+    if cell(ws, QUALITY) == 1u64 {
+        write_str(mut out, "native")
+    } else if cell(ws, QUALITY) == 2u64 {
+        write_str(mut out, "fast")
+    } else {
+        write_str(mut out, "auto")
+    }
+}
+
+@export("unity_software")
+pub fn unity_software(ws: [u64]) -> bool {
+    cell(ws, SOFTWARE) != 0u64
+}
+
+@export("unity_setup")
+pub fn unity_setup(mut ws: [u64], mode: [u8], software: bool) {
+    let quality = if bytes_eq_str(mode, "native") { 1u64 }
+        else if bytes_eq_str(mode, "fast") { 2u64 }
+        else { 0u64 }
+    save(mut ws, QUALITY, quality)
+    bit(mut ws, SOFTWARE, software)
+}
+
+@export("unity_pause")
+pub fn unity_pause(mut ws: [u64], paused: bool) -> bool {
+    let changed = (cell(ws, PROBE_PAUSED) != 0u64) != paused
+    bit(mut ws, PROBE_PAUSED, paused)
+    changed
+}
+
+@export("unity_probe")
+pub fn unity_probe(ws: [u64], meter: u64, hidden: bool) -> bool {
+    meter != 0u64 && !hidden && cell(ws, PROBE_PAUSED) == 0u64 &&
+        cell(ws, QUALITY) == 0u64 && !disposed_rule(ws)
+}
+
+fn renderer_at(name: [u8], at: u64, part: str) -> bool {
+    for i in 0..part.len() {
+        if (byte_or(name, sat_add(at, i), 0u8) | 32u8) != part.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+@export("unity_inspect")
+pub fn unity_inspect(ws: [u64], early: bool, ready: bool) -> bool {
+    cell(ws, INSPECTED) == 0u64 && (early || ready)
+}
+
+@export("unity_renderer")
+pub fn unity_renderer(mut ws: [u64], name: [u8]) -> bool {
+    let software = false
+    for i in 0..name.len() {
+        let ch = byte_or(name, i, 0u8) | 32u8
+        if ch == 115u8 &&
+            (renderer_at(name, i, "swiftshader") || renderer_at(name, i, "software")) {
+            software = true
+        } else if ch == 108u8 && renderer_at(name, i, "llvmpipe") {
+            software = true
+        }
+    }
+    save(mut ws, INSPECTED, 1u64)
+    bit(mut ws, SOFTWARE, software)
+    software
+}
+
+@export("unity_metrics")
+pub fn unity_metrics() -> u64 {
+    PROPOSED
+}
+
+@export("unity_layout")
+pub fn unity_layout(mut ws: [u64], px: u64, py: u64, w: u64, h: u64) -> u64 {
+    let panel = cell(ws, PANEL_W) != px || cell(ws, PANEL_H) != py
+    let style = false
+    for i in 0..5u64 {
+        if cell(ws, PROPOSED + i) != cell(ws, INSETS + i) {
+            style = true
+        }
+    }
+    if !panel && cell(ws, APPLIED) != 0u64 && cell(ws, BUFFER_W) == w &&
+        cell(ws, BUFFER_H) == h && !style {
+        return 0u64
+    }
+    save(mut ws, PANEL_W, px)
+    save(mut ws, PANEL_H, py)
+    save(mut ws, BUFFER_W, w)
+    save(mut ws, BUFFER_H, h)
+    for i in 0..5u64 {
+        save(mut ws, INSETS + i, cell(ws, PROPOSED + i))
+    }
+    save(mut ws, APPLIED, 1u64)
+    if panel { 2u64 } else { 1u64 }
+}
+
+fn unity_ready_rule(mut ws: [u64], ticket: u64, ready: bool, canvas: bool, w: u64, h: u64) -> u64 {
+    if !ready || surface_frame_rule(mut ws, ticket, true) != 2u64 { return 0u64 }
+    if canvas && (cell(ws, APPLIED) == 0u64 || cell(ws, BUFFER_W) != w || cell(ws, BUFFER_H) != h) {
+        save(mut ws, APPLIED, 0u64)
+        2u64
+    } else {
+        1u64
+    }
+}
+
+@export("unity_ready")
+pub fn unity_ready(mut ws: [u64], ticket: u64, ready: bool, canvas: bool, w: u64, h: u64) -> u64 {
+    unity_ready_rule(mut ws, ticket, ready, canvas, w, h)
+}
+
+@export("unity_active")
+pub fn unity_active(ws: [u64], ticket: u64) -> bool {
+    current_surface_rule(ws, ticket) && surface_active_rule(ws)
+}
+
+@export("unity_snapshot")
+pub fn unity_snapshot(mut ws: [u64], available: bool, native_frame: bool, width: u64, height: u64,
+                      max_width: u64, mut out: [u8]) -> u32 {
+    if !surface_active_rule(ws) {
+        return write_str(mut out, "Wait for the game to be active.")
+    }
+    if cell(ws, CAPTURE) != 0u64 {
+        return write_str(mut out, "A game capture is already in progress.")
+    }
+    if !available {
+        return write_str(mut out, "The game canvas is unavailable.")
+    }
+    let current = max_width != 0u64 && max_width < cell(ws, PANEL_W) &&
+        width != 0u64 && width < cell(ws, PANEL_W) && height != 0u64 &&
+        width == cell(ws, BUFFER_W) && height == cell(ws, BUFFER_H) && surface_ready_rule(ws)
+    if native_frame || current {
+        write_str(mut out, "copy")
+    } else {
+        save(mut ws, CAPTURE, cell(ws, GENERATION))
+        write_str(mut out, "wait")
+    }
+}
+
+fn unity_capturing_rule(ws: [u64]) -> bool {
+    current_surface_rule(ws, cell(ws, CAPTURE))
+}
+
+@export("unity_capturing")
+pub fn unity_capturing(ws: [u64]) -> bool {
+    unity_capturing_rule(ws)
+}
+
+@export("unity_captured")
+pub fn unity_captured(mut ws: [u64]) -> bool {
+    let restore = unity_capturing_rule(ws)
+    save(mut ws, CAPTURE, 0u64)
+    restore
+}
+
+@export("unity_url")
+pub fn unity_url(mut ws: [u64], id: [u8], companion: [u8], scale: [u8], w: u64, h: u64) -> u64 {
+    buf_reset(mut ws)
+    buf_str(mut ws, "/builds/")
+    if companion.len() != 0u64 { buf_bytes(mut ws, companion) } else { buf_bytes(mut ws, id) }
+    buf_str(mut ws, "/web/?scale=")
+    buf_bytes(mut ws, scale)
+    buf_str(mut ws, "&muted=")
+    buf_byte(mut ws, if surface_muted_rule(ws) { 49u64 } else { 48u64 })
+    buf_str(mut ws, "&w=")
+    buf_uint(mut ws, w)
+    buf_str(mut ws, "&h=")
+    buf_uint(mut ws, h)
+    buf_str(mut ws, "&touch=1")
+    cell(ws, TEXT_LEN)
+}
+
+@export("unity_padding")
+pub fn unity_padding(mut ws: [u64], top: [u8], right: [u8], bottom: [u8], left: [u8]) -> u64 {
+    buf_reset(mut ws)
+    buf_bytes(mut ws, top)
+    buf_str(mut ws, "px ")
+    buf_bytes(mut ws, right)
+    buf_str(mut ws, "px ")
+    buf_bytes(mut ws, bottom)
+    buf_str(mut ws, "px ")
+    buf_bytes(mut ws, left)
+    buf_str(mut ws, "px")
+    cell(ws, TEXT_LEN)
+}
+
+@export("unity_size_label")
+pub fn unity_size_label(mut ws: [u64], w: u64, h: u64) -> u64 {
+    buf_reset(mut ws)
+    buf_uint(mut ws, w)
+    buf_byte(mut ws, 32u64)
+    buf_byte(mut ws, 195u64)
+    buf_byte(mut ws, 151u64)
+    buf_byte(mut ws, 32u64)
+    buf_uint(mut ws, h)
+    cell(ws, TEXT_LEN)
+}
+
+@export("unity_key")
+pub fn unity_key(mut ws: [u64], raw: [u8], up: bool) -> u64 {
+    if bytes_eq_str(raw, "Launch") { return 65536u64 }
+    let is_back = bytes_eq_str(raw, "Back")
+    let key_code = if is_back { 27u64 } else { engine_key_rule(raw, false) }
+    if key_code == 0u64 { return 0u64 }
+    buf_reset(mut ws)
+    buf_str(mut ws, if up { "keyup" } else { "keydown" })
+    buf_byte(mut ws, 0u64)
+    if is_back {
+        buf_str(mut ws, "Escape")
+    } else if bytes_eq_str(raw, "Space") {
+        buf_byte(mut ws, 32u64)
+    } else if has_prefix(raw, "Digit") {
+        buf_slice(mut ws, raw, 5u64, raw.len())
+    } else if has_prefix(raw, "Key") {
+        buf_slice(mut ws, raw, 3u64, raw.len())
+    } else {
+        buf_bytes(mut ws, raw)
+    }
+    buf_byte(mut ws, 0u64)
+    if is_back { buf_str(mut ws, "Escape") } else { buf_bytes(mut ws, raw) }
+    key_code
+}
+
+@export("unity_error")
+pub fn unity_error(mut ws: [u64], raw: [u8]) -> u64 {
+    let start = trim_start(raw)
+    let end = trim_end(raw)
+    buf_reset(mut ws)
+    if end <= start {
+        buf_str(mut ws, "WebGL failed to start.")
+    } else {
+        let span = sat_sub(end, start)
+        let clipped = if span > 250u64 { sat_add(start, 250u64) } else { end }
+        let safe_end = clipped
+        for _ in 0..4u64 {
+            if safe_end > start && safe_end < end &&
+                (byte_or(raw, safe_end, 0u8) & 192u8) == 128u8 {
+                safe_end = sat_sub(safe_end, 1u64)
+            }
+        }
+        buf_slice(mut ws, raw, start, safe_end)
+    }
+    cell(ws, TEXT_LEN)
+}
+
+@export("unity_event")
+pub fn unity_event(mut ws: [u64], has_engine: bool, name: [u8], mut out: [u8]) -> u32 {
+    if !has_engine {
+        write_str(mut out, "")
+    } else {
+        surface_transition_rule(mut ws, name, mut out)
+    }
+}
+
+@export("unity_is_auto")
+pub fn unity_is_auto(ws: [u64]) -> bool {
+    cell(ws, QUALITY) == 0u64
+}
+
+@export("unity_frame")
+pub fn unity_frame(ws: [u64], ticket: u64) -> u64 {
+    if !current_surface_rule(ws, ticket) { return 0u64 }
+    let touching = browser_multi_touch_rule(ws, true) && browser_held_rule(ws)
+    if surface_active_rule(ws) && (!touching || unity_capturing_rule(ws)) { 2u64 } else { 1u64 }
+}
+
+@export("unity_dispose")
+pub fn unity_dispose(mut ws: [u64]) -> u64 {
+    if !close_surface_rule(mut ws) { 0u64 }
+    else if surface_paused_rule(ws) { 2u64 }
+    else { 1u64 }
+}
+
+@export("unity_resize_strings")
+pub fn unity_resize_strings(mut ws: [u64], top: [u8], right: [u8], bottom: [u8], left: [u8],
+                            w: u64, h: u64) -> u64 {
+    buf_reset(mut ws)
+    buf_bytes(mut ws, top)
+    buf_str(mut ws, "px ")
+    buf_bytes(mut ws, right)
+    buf_str(mut ws, "px ")
+    buf_bytes(mut ws, bottom)
+    buf_str(mut ws, "px ")
+    buf_bytes(mut ws, left)
+    buf_str(mut ws, "px")
+    buf_byte(mut ws, 0u64)
+    buf_uint(mut ws, w)
+    buf_byte(mut ws, 32u64)
+    buf_byte(mut ws, 195u64)
+    buf_byte(mut ws, 151u64)
+    buf_byte(mut ws, 32u64)
+    buf_uint(mut ws, h)
+    cell(ws, TEXT_LEN)
+}
+
+@export("unity_poll")
+pub fn unity_poll(mut ws: [u64], ticket: u64, failed: bool, ready: bool, has_canvas: bool,
+                  w: u64, h: u64) -> u64 {
+    if !current_surface_rule(ws, ticket) { return 0u64 }
+    if failed { return 1u64 }
+    let pub = unity_ready_rule(mut ws, ticket, ready, has_canvas, w, h)
+    if pub == 0u64 { 2u64 } else { sat_add(pub, 2u64) }
+}

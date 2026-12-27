@@ -1,0 +1,620 @@
+// Accessibility tree auditor and WCAG contrast calculations.
+// Ported from web/control.ts auditScene (Wave 8) plus duplicate-label and
+// contrast findings.
+namespace sim_ui_core.audit;
+
+@derive(Copy)
+struct Rgb { has: bool, r: f64, g: f64, b: f64 }
+
+struct Control {
+    label: str,
+    role: str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    disabled: bool,
+    has_contrast: bool,
+    fg: Rgb,
+    bg: Rgb,
+}
+
+fn opt_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let r: Option<std.json.Cursor> = try { cursor.opt_field(key)? } catch { std.json.Bad { .. } => Option.None };
+    r
+}
+
+fn field_str(cursor: std.json.Cursor, key: str, fallback: str) -> str {
+    let r: str = try { cursor.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback };
+    r
+}
+
+fn field_f64(cursor: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let r: f64 = try { cursor.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback };
+    r
+}
+
+fn field_bool(cursor: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let r: bool = try { cursor.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback };
+    r
+}
+
+fn hex_nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i64() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i64() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i64() }
+    else { -1i64 }
+}
+
+fn parse_hex_rgb(text: str) -> Rgb {
+    let start = 0u64;
+    let end = text.len();
+    while start < end && sim_ui_core.is_space_byte(text.byte(start)) { start = start + 1u64 };
+    while end > start && sim_ui_core.is_space_byte(text.byte(end - 1u64)) { end = end - 1u64 };
+    if start < end && text.byte(start) == 35u8 { start = start + 1u64 };
+    let len = end - start;
+    if len == 3u64 {
+        let r1 = hex_nibble(text.byte(start));
+        let g1 = hex_nibble(text.byte(start + 1u64));
+        let b1 = hex_nibble(text.byte(start + 2u64));
+        if r1 < 0i64 || g1 < 0i64 || b1 < 0i64 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } }
+        return Rgb {
+            has: true,
+            r: (r1 * 17i64).to_f64(),
+            g: (g1 * 17i64).to_f64(),
+            b: (b1 * 17i64).to_f64(),
+        }
+    }
+    if len != 6u64 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } }
+    let rhi = hex_nibble(text.byte(start));
+    let rlo = hex_nibble(text.byte(start + 1u64));
+    let ghi = hex_nibble(text.byte(start + 2u64));
+    let glo = hex_nibble(text.byte(start + 3u64));
+    let bhi = hex_nibble(text.byte(start + 4u64));
+    let blo = hex_nibble(text.byte(start + 5u64));
+    if rhi < 0i64 || rlo < 0i64 || ghi < 0i64 || glo < 0i64 || bhi < 0i64 || blo < 0i64 {
+        return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 }
+    }
+    Rgb {
+        has: true,
+        r: (rhi * 16i64 + rlo).to_f64(),
+        g: (ghi * 16i64 + glo).to_f64(),
+        b: (bhi * 16i64 + blo).to_f64(),
+    }
+}
+
+fn parse_color_cursor(cursor: std.json.Cursor) -> Rgb {
+    let kind: std.json.Kind = try { cursor.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null };
+    if kind is .Array {
+        let r: f64 = try { cursor.index(0u64)?.as_f64()? } catch { std.json.Bad { .. } => -1.0 };
+        let g: f64 = try { cursor.index(1u64)?.as_f64()? } catch { std.json.Bad { .. } => -1.0 };
+        let b: f64 = try { cursor.index(2u64)?.as_f64()? } catch { std.json.Bad { .. } => -1.0 };
+        if r < 0.0 || g < 0.0 || b < 0.0 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } }
+        return Rgb { has: true, r: r, g: g, b: b }
+    }
+    if kind is .Str {
+        let text: str = try { cursor.as_str()? } catch { std.json.Bad { .. } => "" };
+        return parse_hex_rgb(text)
+    }
+    Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 }
+}
+
+fn parse_controls_json(json: [u8]) -> Vec<Control> {
+    let root = std.json.Cursor.new(json);
+    let arr: std.json.Cursor = try { root.field("controls")? } catch { std.json.Bad { .. } => root };
+    let list = Vec.new<Control>();
+    let first: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option.None };
+    loop (cur: Option<std.json.Cursor> = first) {
+        if cur is .Some(item) {
+            let label = field_str(item, "label", "");
+            let role = field_str(item, "role", "");
+            let x = field_f64(item, "x", 0.0);
+            let y = field_f64(item, "y", 0.0);
+            let w = field_f64(item, "width", 0.0);
+            let h = field_f64(item, "height", 0.0);
+            let disabled = field_bool(item, "disabled", false);
+            let fg_opt = opt_field(item, "foreground");
+            let bg_opt = opt_field(item, "background");
+            let fg_opt2 = if fg_opt.is_some() { fg_opt } else { opt_field(item, "fg") };
+            let bg_opt2 = if bg_opt.is_some() { bg_opt } else { opt_field(item, "bg") };
+            let has_contrast = false;
+            let fg = Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 };
+            let bg = Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 };
+            if fg_opt2 is .Some(fc) {
+                if bg_opt2 is .Some(bc) {
+                    let parsed_fg = parse_color_cursor(fc);
+                    let parsed_bg = parse_color_cursor(bc);
+                    if parsed_fg.has && parsed_bg.has {
+                        has_contrast = true;
+                        fg = parsed_fg;
+                        bg = parsed_bg;
+                    }
+                }
+            }
+            list.push(Control {
+                label: label, role: role, x: x, y: y, w: w, h: h,
+                disabled: disabled, has_contrast: has_contrast, fg: fg, bg: bg,
+            });
+            let nxt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option.None };
+            continue(nxt)
+        };
+        break "";
+    };
+    list
+}
+
+// ---- WCAG relative luminance and contrast --------------------------------
+
+fn srgb_linear(channel: f64) -> f64 {
+    let c = sim_ui_core.clamp_f(channel / 255.0, 0.0, 1.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+fn luminance_impl(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
+}
+
+fn contrast_impl(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+    let l1 = luminance_impl(r1, g1, b1);
+    let l2 = luminance_impl(r2, g2, b2);
+    let hi = sim_ui_core.max_f(l1, l2);
+    let lo = sim_ui_core.min_f(l1, l2);
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn level_text(ratio: f64) -> str {
+    if ratio >= 7.0 { "AAA" }
+    else if ratio >= 4.5 { "AA" }
+    else if ratio >= 3.0 { "AA-large" }
+    else { "fail" }
+}
+
+@export("relative_luminance")
+pub fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
+    luminance_impl(r, g, b)
+}
+
+@export("relative_luminance_u8")
+pub fn relative_luminance_u8(r: u64, g: u64, b: u64) -> f64 {
+    luminance_impl(r.to_f64(), g.to_f64(), b.to_f64())
+}
+
+@export("luminance")
+pub fn luminance(r: f64, g: f64, b: f64) -> f64 {
+    luminance_impl(r, g, b)
+}
+
+@export("contrast_ratio")
+pub fn contrast_ratio(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+    contrast_impl(r1, g1, b1, r2, g2, b2)
+}
+
+@export("contrast_ratio_u8")
+pub fn contrast_ratio_u8(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
+    contrast_impl(r1.to_f64(), g1.to_f64(), b1.to_f64(), r2.to_f64(), g2.to_f64(), b2.to_f64())
+}
+
+@export("wcag_contrast")
+pub fn wcag_contrast(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+    contrast_impl(r1, g1, b1, r2, g2, b2)
+}
+
+@export("contrast_level")
+pub fn contrast_level(ratio: f64, mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(level_text(ratio), mut out)
+}
+
+@export("wcag_level")
+pub fn wcag_level(ratio: f64, mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(level_text(ratio), mut out)
+}
+
+@export("contrast_aa")
+pub fn contrast_aa(ratio: f64) -> bool { ratio >= 4.5 }
+
+@export("contrast_aaa")
+pub fn contrast_aaa(ratio: f64) -> bool { ratio >= 7.0 }
+
+fn contrast_json(ratio: f64) -> str {
+    let s = "{\"ratio\":";
+    sim_ui_core.append_f64(mut s, sim_ui_core.round_places(ratio, 4u64));
+    s.push(",\"aa\":");
+    sim_ui_core.append_bool(mut s, ratio >= 4.5);
+    s.push(",\"aaa\":");
+    sim_ui_core.append_bool(mut s, ratio >= 7.0);
+    s.push(",\"level\":");
+    s.push(sim_ui_core.json_escape(level_text(ratio)));
+    s.push("}");
+    s
+}
+
+@export("contrast_check")
+pub fn contrast_check(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64, mut out: [u8]) -> u32 {
+    let ratio = contrast_impl(r1, g1, b1, r2, g2, b2);
+    sim_ui_core.write_str(contrast_json(ratio), mut out)
+}
+
+fn bytes_str(data: [u8]) -> str {
+    std.text.from_utf8_slice(data) ?? ""
+}
+
+@export("contrast_hex")
+pub fn contrast_hex(fg: [u8], bg: [u8], mut out: [u8]) -> u32 {
+    let a = parse_hex_rgb(bytes_str(fg));
+    let b = parse_hex_rgb(bytes_str(bg));
+    if !a.has || !b.has {
+        return sim_ui_core.write_str("{\"valid\":false,\"ratio\":0,\"aa\":false,\"aaa\":false,\"level\":\"fail\"}", mut out)
+    }
+    let ratio = contrast_impl(a.r, a.g, a.b, b.r, b.g, b.b);
+    let s = "{\"valid\":true,\"ratio\":";
+    sim_ui_core.append_f64(mut s, sim_ui_core.round_places(ratio, 4u64));
+    s.push(",\"aa\":");
+    sim_ui_core.append_bool(mut s, ratio >= 4.5);
+    s.push(",\"aaa\":");
+    sim_ui_core.append_bool(mut s, ratio >= 7.0);
+    s.push(",\"level\":");
+    s.push(sim_ui_core.json_escape(level_text(ratio)));
+    s.push("}");
+    sim_ui_core.write_str(s, mut out)
+}
+
+@export("hex_to_rgb")
+pub fn hex_to_rgb(hex: [u8], mut out: [u8]) -> u32 {
+    let c = parse_hex_rgb(bytes_str(hex));
+    if !c.has { return sim_ui_core.write_str("null", mut out) }
+    let s = "[";
+    sim_ui_core.append_f64(mut s, c.r);
+    s.push(",");
+    sim_ui_core.append_f64(mut s, c.g);
+    s.push(",");
+    sim_ui_core.append_f64(mut s, c.b);
+    s.push("]");
+    sim_ui_core.write_str(s, mut out)
+}
+
+// ---- Accessibility tree audit ---------------------------------------------
+
+fn bounds_json(x: f64, y: f64, w: f64, h: f64) -> str {
+    let s = "{\"x\":";
+    sim_ui_core.append_f64(mut s, sim_ui_core.round2(x));
+    s.push(",\"y\":");
+    sim_ui_core.append_f64(mut s, sim_ui_core.round2(y));
+    s.push(",\"width\":");
+    sim_ui_core.append_f64(mut s, sim_ui_core.round2(w));
+    s.push(",\"height\":");
+    sim_ui_core.append_f64(mut s, sim_ui_core.round2(h));
+    s.push("}");
+    s
+}
+
+fn issue_open(kind: str, index: u64, label: str, role: str,
+              x: f64, y: f64, w: f64, h: f64) -> str {
+    let s = "{\"type\":";
+    s.push(sim_ui_core.json_escape(kind));
+    s.push(",\"index\":");
+    sim_ui_core.append_u64(mut s, index);
+    s.push(",\"label\":");
+    s.push(sim_ui_core.json_escape(label));
+    if role.len() > 0u64 {
+        s.push(",\"role\":");
+        s.push(sim_ui_core.json_escape(role));
+    }
+    s.push(",\"bounds\":");
+    s.push(bounds_json(x, y, w, h));
+    s
+}
+
+fn push_issue(mut list: str, issue: str, count: u64) -> u64 {
+    if count > 0u64 { list.push(",") };
+    list.push(issue);
+    count + 1u64
+}
+
+fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let i = 0u64;
+    while i + needle.len() <= hay.len() {
+        let matched = true;
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { matched = false; break }
+        }
+        if matched { return true }
+        i = i + 1u64;
+    }
+    false
+}
+
+fn lower_copy(input: str) -> str {
+    let v = Vec.new<u8>();
+    for i in 0..input.len() { v.push(sim_ui_core.ascii_lower_byte(input.byte(i))) };
+    std.text.from_utf8_slice(v.view_of()) ?? ""
+}
+
+fn audit_build(controls: Vec<Control>, width_in: f64, height_in: f64, scale_in: f64, android: bool) -> str {
+    let width = if sim_ui_core.is_finite(width_in) { width_in } else { 0.0 };
+    let height = if sim_ui_core.is_finite(height_in) { height_in } else { 0.0 };
+    let scale = if sim_ui_core.is_finite(scale_in) && scale_in != 0.0 { scale_in } else { 1.0 };
+    let threshold = if android { 48.0 } else { 44.0 };
+    let threshold_u64 = if android { 48u64 } else { 44u64 };
+    let unit = if android { "dp" } else { "pt" };
+    let platform = if android { "android" } else { "ios" };
+    let min_pixels = sim_ui_core.round2(threshold * scale);
+    let issues = "";
+    let issue_count = 0u64;
+    let missing_labels = 0u64;
+    let undersized = 0u64;
+    let overlaps = 0u64;
+    let offscreen = 0u64;
+    let clipped = 0u64;
+    let zero_size = 0u64;
+    let duplicates = 0u64;
+    let low_contrast = 0u64;
+    let n = controls.len();
+
+    for i in 0..n {
+        let label = controls[i].label;
+        let role = controls[i].role;
+        let x = controls[i].x;
+        let y = controls[i].y;
+        let w = controls[i].w;
+        let h = controls[i].h;
+        let disabled = controls[i].disabled;
+        if sim_ui_core.str_trim_empty(label) {
+            let issue = issue_open("missing-label", i, label, role, x, y, w, h);
+            issue.push("}");
+            issue_count = push_issue(mut issues, issue, issue_count);
+            missing_labels = missing_labels + 1u64;
+        }
+        if w <= 0.0 || h <= 0.0 {
+            let issue = issue_open("zero-size", i, label, role, x, y, w, h);
+            issue.push("}");
+            issue_count = push_issue(mut issues, issue, issue_count);
+            zero_size = zero_size + 1u64;
+        }
+        if !disabled && (w + 0.01 < min_pixels || h + 0.01 < min_pixels) {
+            let issue = issue_open("undersized", i, label, role, x, y, w, h);
+            issue.push(",\"width\":");
+            sim_ui_core.append_f64(mut issue, sim_ui_core.round2(w));
+            issue.push(",\"height\":");
+            sim_ui_core.append_f64(mut issue, sim_ui_core.round2(h));
+            issue.push(",\"requiredPixels\":");
+            sim_ui_core.append_f64(mut issue, min_pixels);
+            issue.push(",\"threshold\":");
+            sim_ui_core.append_u64(mut issue, threshold_u64);
+            issue.push(",\"unit\":");
+            issue.push(sim_ui_core.json_escape(unit));
+            issue.push("}");
+            issue_count = push_issue(mut issues, issue, issue_count);
+            undersized = undersized + 1u64;
+        }
+        if width > 0.0 && height > 0.0 {
+            let right = x + w;
+            let bottom = y + h;
+            if right <= 0.0 || bottom <= 0.0 || x >= width || y >= height {
+                let issue = issue_open("offscreen", i, label, role, x, y, w, h);
+                issue.push(",\"reason\":\"viewport\"}");
+                issue_count = push_issue(mut issues, issue, issue_count);
+                offscreen = offscreen + 1u64;
+            } else if x < 0.0 || y < 0.0 || right > width || bottom > height {
+                let issue = issue_open("offscreen", i, label, role, x, y, w, h);
+                issue.push(",\"reason\":\"clipped\",\"partial\":true}");
+                issue_count = push_issue(mut issues, issue, issue_count);
+                offscreen = offscreen + 1u64;
+                clipped = clipped + 1u64;
+            }
+        }
+        if controls[i].has_contrast {
+            let ratio = contrast_impl(
+                controls[i].fg.r, controls[i].fg.g, controls[i].fg.b,
+                controls[i].bg.r, controls[i].bg.g, controls[i].bg.b,
+            );
+            if ratio < 4.5 {
+                let issue = issue_open("low-contrast", i, label, role, x, y, w, h);
+                issue.push(",\"category\":\"contrast\",\"ratio\":");
+                sim_ui_core.append_f64(mut issue, sim_ui_core.round_places(ratio, 4u64));
+                issue.push(",\"requiredAA\":4.5,\"requiredAAA\":7,\"level\":");
+                issue.push(sim_ui_core.json_escape(level_text(ratio)));
+                issue.push(",\"passesAA\":false,\"passesAAA\":false}");
+                issue_count = push_issue(mut issues, issue, issue_count);
+                low_contrast = low_contrast + 1u64;
+            }
+        }
+    };
+
+    for i in 0..n {
+        if controls[i].disabled || controls[i].w <= 0.0 || controls[i].h <= 0.0 { continue };
+        for j in i + 1u64..n {
+            if controls[j].disabled || controls[j].w <= 0.0 || controls[j].h <= 0.0 { continue };
+            let x1 = sim_ui_core.max_f(controls[i].x, controls[j].x);
+            let y1 = sim_ui_core.max_f(controls[i].y, controls[j].y);
+            let x2 = sim_ui_core.min_f(controls[i].x + controls[i].w, controls[j].x + controls[j].w);
+            let y2 = sim_ui_core.min_f(controls[i].y + controls[i].h, controls[j].y + controls[j].h);
+            if x2 > x1 && y2 > y1 {
+                let area = (x2 - x1) * (y2 - y1);
+                let smaller = sim_ui_core.min_f(controls[i].w * controls[i].h, controls[j].w * controls[j].h);
+                let ratio = if smaller > 0.0 { sim_ui_core.round_places(area / smaller, 4u64) } else { 1.0 };
+                let issue = "{\"type\":\"overlap\",\"index\":";
+                sim_ui_core.append_u64(mut issue, i);
+                issue.push(",\"otherIndex\":");
+                sim_ui_core.append_u64(mut issue, j);
+                issue.push(",\"labels\":[");
+                issue.push(sim_ui_core.json_escape(controls[i].label));
+                issue.push(",");
+                issue.push(sim_ui_core.json_escape(controls[j].label));
+                issue.push("],\"bounds\":[");
+                issue.push(bounds_json(controls[i].x, controls[i].y, controls[i].w, controls[i].h));
+                issue.push(",");
+                issue.push(bounds_json(controls[j].x, controls[j].y, controls[j].w, controls[j].h));
+                issue.push("],\"overlap\":");
+                issue.push(bounds_json(x1, y1, x2 - x1, y2 - y1));
+                issue.push(",\"overlapRatio\":");
+                sim_ui_core.append_f64(mut issue, ratio);
+                issue.push("}");
+                issue_count = push_issue(mut issues, issue, issue_count);
+                overlaps = overlaps + 1u64;
+            }
+        }
+    };
+
+    for i in 0..n {
+        let ti = controls[i].label.trim();
+        if ti.len() == 0u64 { continue };
+        for j in i + 1u64..n {
+            let tj = controls[j].label.trim();
+            if tj.len() > 0u64 && sim_ui_core.str_eq(ti, tj) {
+                let issue = "{\"type\":\"duplicate-label\",\"index\":";
+                sim_ui_core.append_u64(mut issue, i);
+                issue.push(",\"otherIndex\":");
+                sim_ui_core.append_u64(mut issue, j);
+                issue.push(",\"label\":");
+                issue.push(sim_ui_core.json_escape(ti));
+                issue.push(",\"labels\":[");
+                issue.push(sim_ui_core.json_escape(controls[i].label));
+                issue.push(",");
+                issue.push(sim_ui_core.json_escape(controls[j].label));
+                issue.push("],\"bounds\":[");
+                issue.push(bounds_json(controls[i].x, controls[i].y, controls[i].w, controls[i].h));
+                issue.push(",");
+                issue.push(bounds_json(controls[j].x, controls[j].y, controls[j].w, controls[j].h));
+                issue.push("]}");
+                issue_count = push_issue(mut issues, issue, issue_count);
+                duplicates = duplicates + 1u64;
+            }
+        }
+    };
+
+    let total = issue_count;
+    let ok = total == 0u64;
+    let s = "{\"ok\":";
+    sim_ui_core.append_bool(mut s, ok);
+    s.push(",\"passed\":");
+    sim_ui_core.append_bool(mut s, ok);
+    s.push(",\"issues\":[");
+    s.push(issues);
+    s.push("],\"summary\":{\"missingLabels\":");
+    sim_ui_core.append_u64(mut s, missing_labels);
+    s.push(",\"undersized\":");
+    sim_ui_core.append_u64(mut s, undersized);
+    s.push(",\"overlaps\":");
+    sim_ui_core.append_u64(mut s, overlaps);
+    s.push(",\"offscreen\":");
+    sim_ui_core.append_u64(mut s, offscreen);
+    s.push(",\"clipped\":");
+    sim_ui_core.append_u64(mut s, clipped);
+    s.push(",\"zeroSize\":");
+    sim_ui_core.append_u64(mut s, zero_size);
+    s.push(",\"duplicates\":");
+    sim_ui_core.append_u64(mut s, duplicates);
+    s.push(",\"duplicateLabels\":");
+    sim_ui_core.append_u64(mut s, duplicates);
+    s.push(",\"lowContrast\":");
+    sim_ui_core.append_u64(mut s, low_contrast);
+    s.push(",\"contrastIssues\":");
+    sim_ui_core.append_u64(mut s, low_contrast);
+    s.push(",\"total\":");
+    sim_ui_core.append_u64(mut s, total);
+    s.push("},\"platform\":");
+    s.push(sim_ui_core.json_escape(platform));
+    s.push(",\"unit\":");
+    s.push(sim_ui_core.json_escape(unit));
+    s.push(",\"minTouchTarget\":{\"unit\":");
+    s.push(sim_ui_core.json_escape(unit));
+    s.push(",\"value\":");
+    sim_ui_core.append_u64(mut s, threshold_u64);
+    s.push(",\"pixels\":");
+    sim_ui_core.append_f64(mut s, min_pixels);
+    s.push("},\"viewport\":{\"width\":");
+    sim_ui_core.append_f64(mut s, sim_ui_core.round2(width));
+    s.push(",\"height\":");
+    sim_ui_core.append_f64(mut s, sim_ui_core.round2(height));
+    s.push(",\"scale\":");
+    sim_ui_core.append_f64(mut s, scale);
+    s.push("},\"controlCount\":");
+    sim_ui_core.append_u64(mut s, n);
+    s.push("}");
+    s
+}
+
+@export("audit_controls")
+pub fn audit_controls(controls_json: [u8], width: f64, height: f64, scale: f64, android: bool, mut out: [u8]) -> u32 {
+    let controls = parse_controls_json(controls_json);
+    sim_ui_core.write_str(audit_build(controls, width, height, scale, android), mut out)
+}
+
+fn audit_scene_impl(json: [u8]) -> str {
+    let root = std.json.Cursor.new(json);
+    let vp_opt = opt_field(root, "viewport");
+    let width = if vp_opt is .Some(vp) { field_f64(vp, "width", 0.0) } else { field_f64(root, "width", 0.0) };
+    let height = if vp_opt is .Some(vp) { field_f64(vp, "height", 0.0) } else { field_f64(root, "height", 0.0) };
+    let scale = if vp_opt is .Some(vp) { field_f64(vp, "scale", 1.0) } else { field_f64(root, "scale", 1.0) };
+    let platform_raw = field_str(root, "platform", "");
+    let os_raw = field_str(root, "os", "");
+    let runtime_raw = field_str(root, "runtime", "");
+    let android_flag = field_bool(root, "android", false);
+    let probe_text = lower_copy(platform_raw);
+    let probe_os = lower_copy(os_raw);
+    let probe_runtime = lower_copy(runtime_raw);
+    let android = android_flag || sim_ui_core.str_eq(probe_text, "android") ||
+        sim_ui_core.str_eq(probe_os, "android") || str_contains(probe_runtime, "android") ||
+        sim_ui_core.str_eq(probe_runtime, "apk") || str_contains(probe_text, "android");
+    let controls = parse_controls_json(json);
+    audit_build(controls, width, height, scale, android)
+}
+
+@export("audit_scene")
+pub fn audit_scene(json: [u8], mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(audit_scene_impl(json), mut out)
+}
+
+@export("audit_tree")
+pub fn audit_tree(json: [u8], mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(audit_scene_impl(json), mut out)
+}
+
+@export("audit")
+pub fn audit(json: [u8], mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(audit_scene_impl(json), mut out)
+}
+
+@export("audit_json")
+pub fn audit_json(json: [u8], mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(audit_scene_impl(json), mut out)
+}
+
+@export("accessibility_audit")
+pub fn accessibility_audit(json: [u8], mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(audit_scene_impl(json), mut out)
+}
+
+@export("audit_accessibility")
+pub fn audit_accessibility(json: [u8], mut out: [u8]) -> u32 {
+    sim_ui_core.write_str(audit_scene_impl(json), mut out)
+}
+
+fn srgb_linear_norm(channel: f64) -> f64 {
+    let c = sim_ui_core.clamp_f(channel, 0.0, 1.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+@export("relative_luminance_norm")
+pub fn relative_luminance_norm(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * srgb_linear_norm(r) + 0.7152 * srgb_linear_norm(g) + 0.0722 * srgb_linear_norm(b)
+}
+
+@export("contrast_ratio_norm")
+pub fn contrast_ratio_norm(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+    let l1 = relative_luminance_norm(r1, g1, b1);
+    let l2 = relative_luminance_norm(r2, g2, b2);
+    (sim_ui_core.max_f(l1, l2) + 0.05) / (sim_ui_core.min_f(l1, l2) + 0.05)
+}
+
+@export("wcag_relative_luminance")
+pub fn wcag_relative_luminance(r: f64, g: f64, b: f64) -> f64 {
+    luminance_impl(r, g, b)
+}
+
+@export("wcag_contrast_ratio")
+pub fn wcag_contrast_ratio(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+    contrast_impl(r1, g1, b1, r2, g2, b2)
+}

@@ -1,0 +1,255 @@
+// Minimal HTTP/1.1 client for the Web Sim control server. Supports TCP
+// (WEB_SIM_URL / --url) with an optional bearer token (WEB_SIM_TOKEN /
+// --token), plus the local Unix control socket for drop-in CLI/MCP parity.
+namespace mcp;
+
+struct ParsedUrl {
+    host: str
+    port: u16
+    path: str
+}
+
+fn parse_url(url: str) -> Result<ParsedUrl, str> {
+    let rest = if url.starts_with("http://") {
+        url[7..url.len()].clone()
+    } else if url.starts_with("https://") {
+        return .Err("Only http:// Web Sim control URLs are supported.")
+    } else {
+        url.clone()
+    };
+    let slash = rest.find("/") ?? rest.len();
+    let authority = rest[0..slash].clone();
+    let raw_path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" };
+    let colon = authority.find(":") ?? authority.len();
+    let host = authority[0..colon].clone();
+    let port_text = if colon < authority.len() { authority[colon + 1u64..authority.len()].clone() } else { "80" };
+    if host.is_empty() { return .Err("Invalid Web Sim control URL.") }
+    let port = try { std.num.parse_u16(port_text)? } catch {
+        _ => return .Err("Invalid Web Sim control URL port.")
+    };
+    let path = if raw_path.is_empty() {
+        "/command".clone()
+    } else if raw_path.ends_with("/command") {
+        raw_path
+    } else if raw_path == "/" {
+        "/command".clone()
+    } else if raw_path.ends_with("/") {
+        "${raw_path}command"
+    } else {
+        "${raw_path}/command"
+    };
+    .Ok(ParsedUrl { host, port, path })
+}
+
+fn ipv4_of(host: str) -> Option<std.sys.Ipv4Addr> {
+    if host == "localhost" { return .Some(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])) }
+    return try {
+        .Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        _ => .None
+    }
+}
+
+fn socket_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    if ipv4_of(host) is .Some(ip) { return .Ok(std.sys.SocketAddr.v4(ip, port)) }
+    let resolved = try {
+        std.sys.SocketAddr.from_dns([host.clone()], port)?
+    } catch {
+        _ => return .Err("Cannot resolve Web Sim control host: ${host}")
+    };
+    if resolved.is_empty() { return .Err("Cannot resolve Web Sim control host: ${host}") }
+    .Ok(resolved[0u64].clone())
+}
+
+fn exchange_fd(move fd: std.os.Fd, request: [u8]) -> Result<str, str> needs { std.sys.Net } {
+    let outcome: Result<str, str> = try {
+        std.sys.Net.send(fd, request)?;
+        let out = std.bytes.Bytes.with_capacity(16384);
+        let total = 0u64;
+        let reading = true;
+        while reading {
+            let n = try {
+                std.sys.Net.recv_upto(fd, mut out, 65536u64)?
+            } catch {
+                _ => 0u64
+            };
+            if n == 0u64 {
+                reading = false;
+            } else {
+                total = total + n;
+                if total > 67108864u64 {
+                    reading = false;
+                }
+            }
+        }
+        let text = try { out.to_str()? } catch { _ => "" };
+        .Ok(text)
+    } catch {
+        _ => .Err("Web Sim control connection failed.")
+    };
+    std.sys.Net.close_quiet(fd);
+    outcome
+}
+
+fn header_end(text: str) -> u64 {
+    let at = text.find("\r\n\r\n") ?? text.len();
+    at
+}
+
+fn header_value(text: str, name: str) -> str {
+    let lines = text.split("\r\n");
+    let prefix = "${name.lower()}:";
+    for i in 1..lines.len() {
+        let line = lines[i];
+        let lower = line.lower();
+        if lower.starts_with(prefix) {
+            return line[prefix.len()..line.len()].clone().trim()
+        }
+    };
+    ""
+}
+
+fn contains_ci(haystack: str, needle: str) -> bool {
+    haystack.lower().contains(needle.lower())
+}
+
+fn decode_chunked(body: str) -> str {
+    let data = std.bytes.of_str(body);
+    let total = data.len();
+    let out = std.bytes.Bytes.with_capacity(total);
+    let at = 0u64;
+    let done = false;
+    while !done && at < total {
+        let line_end = std.bytes.find_byte(data, at, total, 10u8);
+        let size = 0u64;
+        let digits = 0u64;
+        let i = at;
+        let scanning = true;
+        while i < line_end && scanning {
+            let c = data[i];
+            let digit = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+                else if c >= 97u8 && c <= 102u8 { (c - 97u8).to_u64() + 10u64 }
+                else if c >= 65u8 && c <= 70u8 { (c - 65u8).to_u64() + 10u64 }
+                else { 99u64 };
+            if digit < 16u64 {
+                size = size * 16u64 + digit;
+                digits = digits + 1u64;
+                i = i + 1u64;
+            } else {
+                scanning = false;
+            }
+        };
+        at = line_end + 1u64;
+        if digits == 0u64 {
+            done = true;
+        } else if size == 0u64 {
+            done = true;
+        } else if at + size <= total {
+            out.push_bytes(data[at..at + size]);
+            at = at + size;
+            if at < total && data[at] == 13u8 { at = at + 1u64 }
+            if at < total && data[at] == 10u8 { at = at + 1u64 }
+        } else {
+            done = true;
+        }
+    };
+    try { out.to_str()? } catch { _ => "" }
+}
+fn body_of(response: str) -> Result<str, str> {
+    let end = header_end(response);
+    if end >= response.len() { return .Err("Invalid Web Sim response.") }
+    let headers = response[0..end].clone();
+    let body_at = end + 4u64;
+    let body = response[body_at..response.len()].clone();
+    let status_end = headers.find("\r\n") ?? headers.len();
+    let status_line = headers[0..status_end].clone();
+    let code_text = if status_line.split(" ").len() >= 2u64 { status_line.split(" ")[1u64].clone() } else { "0" };
+    let code = try { std.num.parse_u64(code_text)? } catch { _ => 0u64 };
+    if code < 200u64 || code >= 300u64 {
+        if code == 403u64 { return .Err("Web Sim control authorization failed.") }
+        return .Err("Web Sim request failed (${code}).")
+    };
+    let chunked = contains_ci(headers, "transfer-encoding:") && contains_ci(headers, "chunked");
+    if chunked { return .Ok(decode_chunked(body)) }
+    let len_line = header_value(headers, "content-length");
+    if !len_line.is_empty() {
+        let n = try { std.num.parse_u64(len_line)? } catch { _ => body.len() };
+        if n < body.len() { return .Ok(body[0..n].clone()) }
+    };
+    .Ok(body)
+}
+
+fn parse_control_response(raw: str) -> Result<std.json.Value, str> {
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        _ => return .Err("Invalid Web Sim response")
+    };
+    if parsed.get_view("error") is .Some(err) {
+        let text = match err {
+            .Str { value } => value.clone(),
+            _ => "Web Sim request failed.".clone(),
+        };
+        return .Err(text)
+    };
+    if parsed.get_view("result") is .Some(result) {
+        return .Ok(result.to_owned())
+    };
+    .Ok(parsed)
+}
+
+fn unix_socket_path(port: u16) -> str needs { std.sys.Process } {
+    let exe = try { std.sys.Process.self_path()? } catch { _ => "" };
+    let root = if exe.is_empty() {
+        "."
+    } else {
+        let one = try { std.path.parent(exe)? } catch { _ => "" };
+        let two = if one.is_empty() { "" } else { try { std.path.parent(one)? } catch { _ => "" } };
+        let three = if two.is_empty() { "" } else { try { std.path.parent(two)? } catch { _ => "" } };
+        if three.is_empty() { "." } else { three }
+    };
+    let file = "web-sim-${port}.sock";
+    "${root}/.work/${file}"
+}
+
+fn request_control(url: str, token: str, port: u16, body: str) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
+    let parsed_url = match parse_url(url) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    };
+    let host_header = if parsed_url.port == 80u16 && url.contains("http://") {
+        parsed_url.host.clone()
+    } else {
+        "${parsed_url.host}:${parsed_url.port}"
+    };
+    let auth = if token.is_empty() { "" } else { "Authorization: Bearer ${token}\r\n" };
+    let request = "POST ${parsed_url.path} HTTP/1.1\r\nHost: ${host_header}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n${auth}\r\n${body}";
+    let raw = if url.is_empty() {
+        let path = unix_socket_path(port);
+        let fd = try { std.sys.Unix.connect(path)? } catch {
+            _ => return .Err("Web Sim is offline. Start it with npm run dev and use the same PORT.")
+        };
+        match exchange_fd(move fd, std.bytes.of_str(request)) {
+            .Ok(text) => text,
+            .Err(message) => return .Err(message),
+        }
+    } else {
+        let addr = match socket_addr(parsed_url.host, parsed_url.port) {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        };
+        let fd = try { std.sys.Net.connect(addr, .None)? } catch {
+            _ => return .Err("Web Sim is offline. Start it with npm run dev and use the same PORT.")
+        };
+        match exchange_fd(move fd, std.bytes.of_str(request)) {
+            .Ok(text) => text,
+            .Err(message) => return .Err(message),
+        }
+    };
+    if raw.is_empty() { return .Err("Invalid Web Sim response") }
+    let response_body = match body_of(raw) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    };
+    parse_control_response(response_body)
+}

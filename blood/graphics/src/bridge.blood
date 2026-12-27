@@ -1,0 +1,706 @@
+// UIKit guest message bridge, command capture, playback and dispatch.
+
+// ---- Guest messages (guest.oil) -------------------------------------------
+fn argument(index: u64) -> i64 needs { Host } {
+    coordinate(fixed_value(double_bits(index)))
+}
+
+fn image_message(mut ws: [u8], selector: [u8]) -> bool needs { Host } {
+    let data = equal(selector, "initWithData:")
+    if data || equal(selector, "initWithCGImage:") {
+        image_init(data)
+        true
+    } else if equal(selector, "size") {
+        image_dimension(0u64, true)
+        image_dimension(1u64, false)
+        true
+    } else if equal(selector, "scale") {
+        image_scale()
+        true
+    } else {
+        false
+    }
+}
+
+fn renderer_message(mut ws: [u8], selector: [u8]) -> bool needs { Host } {
+    let formatted = equal(selector, "initWithSize:format:") || equal(selector, "initWithBounds:format:")
+    let sized = equal(selector, "initWithSize:") || equal(selector, "initWithSize:format:")
+    if formatted || sized || equal(selector, "initWithBounds:") {
+        let first_arg = if sized { 0u64 } else { 2u64 }
+        let width = argument(first_arg)
+        let height = argument(first_arg + 1u64)
+        if sized {
+            renderer_init(0i64, 0i64, first_arg, formatted)
+        } else {
+            renderer_init(argument(0u64), argument(1u64), first_arg, formatted)
+        }
+        true
+    } else {
+        let pdf = equal(selector, "PDFDataWithActions:")
+        let png = equal(selector, "PNGDataWithActions:")
+        let jpeg = equal(selector, "JPEGDataWithCompressionQuality:actions:")
+        if pdf || png || jpeg || equal(selector, "imageWithActions:") {
+            render_block(mut ws, pdf, pdf || png, jpeg)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn path_message(selector: [u8], ops: u64, length: u64) -> bool needs { Host } {
+    let rounded = equal(selector, "bezierPathWithRoundedRect:cornerRadius:")
+    let is_move = equal(selector, "moveToPoint:")
+    let stroke = equal(selector, "stroke")
+    if equal(selector, "init") {
+        new_path()
+        true
+    } else if rounded || equal(selector, "bezierPathWithRect:") {
+        let radius = if rounded { argument(4u64) } else { 0i64 }
+        rect_path(argument(0u64), argument(1u64), argument(2u64), argument(3u64),
+            if radius < 0i64 { 0i64 } else { radius })
+        true
+    } else if equal(selector, "setLineWidth:") {
+        set_line_width(argument(0u64))
+        true
+    } else if is_move || equal(selector, "addLineToPoint:") {
+        check_points(sat_add(point_count(), 1u64))
+        add_point(is_move, argument(0u64), argument(1u64))
+        true
+    } else if stroke || equal(selector, "fill") {
+        let width = line_width()
+        draw_path(command_count(ops, length), stroke,
+            if stroke { if width == 0i64 { 1000000i64 } else { width } } else { 0i64 })
+        true
+    } else {
+        false
+    }
+}
+
+fn text_message(mut ws: [u8], selector: [u8], ops: u64, length: u64) -> bool needs { Host } {
+    let rect = equal(selector, "drawInRect:withAttributes:")
+    if rect || equal(selector, "drawAtPoint:withAttributes:") {
+        let size = attributed_size()
+        draw_text(mut ws, command_count(ops, length), argument(0u64), argument(1u64),
+            if rect { argument(2u64) } else { 0i64 },
+            if rect { argument(3u64) } else { 0i64 },
+            if size == 0i64 { 12000000i64 } else { font_size(size) })
+        true
+    } else {
+        false
+    }
+}
+
+fn graphics_class(name: [u8]) -> bool needs { Host } {
+    starts_with_bytes(name, "UIGraphics")
+}
+
+fn context_message(name: [u8], selector: [u8], ops: u64) -> bool needs { Host } {
+    if equal(name, "UIGraphicsImageRendererFormat") && equal(selector, "setScale:") {
+        set_scale()
+        true
+    } else if equal(name, "UIGraphicsPDFRendererContext") && equal(selector, "beginPage") {
+        let pages = get_ref(current_context(), "pages")
+        if ref_length(pages) >= 64u64 { drawing_error("UIGraphics page limit reached") } else {
+            append(pages, new_array())
+        }
+        true
+    } else if equal(selector, "CGContext") {
+        reply_self()
+        true
+    } else if equal(selector, "fillRect:") {
+        fill_rect(command_count(ops, 1u64), argument(0u64), argument(1u64),
+            argument(2u64), argument(3u64))
+        true
+    } else {
+        false
+    }
+}
+
+fn message(mut ws: [u8], name: [u8], selector: [u8], ops: u64, length: u64) -> bool needs { Host } {
+    if equal(name, "UIImage") {
+        ui_image(mut ws, selector) || image_message(mut ws, selector)
+    } else if equal(name, "NSString") {
+        text_message(mut ws, selector, ops, length)
+    } else if equal(name, "UIBezierPath") {
+        bezier_message(mut ws, selector) || path_message(selector, ops, length)
+    } else if graphics_class(name) {
+        let renderer = equal(name, "UIGraphicsImageRenderer") || equal(name, "UIGraphicsPDFRenderer")
+        renderer_extension(mut ws, name, selector) ||
+            (renderer && renderer_message(mut ws, selector)) ||
+            context_message(name, selector, ops)
+    } else {
+        false
+    }
+}
+
+fn linear_gradient(mut ws: [u8], ops: u64) needs { Host } {
+    let ctx = context(mut ws, 0u64)
+    if truthy(receiver_value()) {
+        let options = reg(2u64)
+        if complex_state(ctx) {
+            paint_gradient(mut ws, ctx, receiver_value(), false, options)
+        } else {
+            let count = if ctx != 0u64 { number(ctx, "ops") } else { ops }
+            draw_gradient(ctx, command_count(count, 1u64), argument(0u64), argument(1u64),
+                argument(2u64), argument(3u64), options)
+        }
+    }
+}
+
+// ---- Command capture (capture.oil) ----------------------------------------
+fn attributes() -> u64 needs { Host } { get_ref(argument_object(), "value") }
+
+fn points_ref(n: i64) -> u64 needs { Host } { decimal(n, 1000000u64) }
+
+fn values_ref(x: i64, y: i64, w: i64, h: i64) -> u64 needs { Host } {
+    let list = new_array()
+    append(list, points_ref(x))
+    append(list, points_ref(y))
+    append(list, points_ref(w))
+    append(list, points_ref(h))
+    list
+}
+
+fn initialize(value: u64) needs { Host } {
+    assign_value(value)
+    reply_self()
+}
+
+fn image_init(data: bool) needs { Host } {
+    let source = argument_object()
+    let value = get_ref(source, "value")
+    let image = if data {
+        decode_image(value)
+    } else if text_matches(get_ref(source, "name"), "CGImage") {
+        value
+    } else {
+        0u64
+    }
+    if truthy(image) { initialize(image) } else { reply(0u64) }
+}
+
+fn image_dimension(index: u64, width: bool) needs { Host } {
+    let dimension = get_ref(receiver_value(), if width { "width" } else { "height" })
+    double_result(index, if truthy(dimension) { dimension } else { numeric_ref(0u64) })
+}
+
+fn image_scale() needs { Host } {
+    let scale = get_ref(receiver_value(), "scale")
+    double_result(0u64, if truthy(scale) { scale } else { numeric_ref(1u64) })
+}
+
+fn set_scale() needs { Host } {
+    let prev = receiver_value()
+    let format = if truthy(prev) { clone_record(prev) } else { new_record() }
+    set_ref(format, "scale", double_reg(0u64))
+    assign_value(format)
+}
+
+fn renderer_init(x: i64, y: i64, first_arg: u64, formatted: bool) needs { Host } {
+    let renderer = new_record()
+    let format = if formatted { attributes() } else { 0u64 }
+    let scale = get_ref(format, "scale")
+    set_ref(renderer, "x", points_ref(x))
+    set_ref(renderer, "y", points_ref(y))
+    set_ref(renderer, "width", double_reg(first_arg))
+    set_ref(renderer, "height", double_reg(sat_add(first_arg, 1u64)))
+    set_ref(renderer, "scale", if truthy(scale) { scale } else { numeric_ref(1u64) })
+    if present(format, "opaque") { set_bool(renderer, "opaque", truth(format, "opaque")) }
+    initialize(renderer)
+}
+
+fn render_block(mut ws: [u8], pdf: bool, bytes_only: bool, jpeg: bool) needs { Host } {
+    let quality = if jpeg { double_reg(0u64) } else { 0u64 }
+    let renderer = if jpeg && receiver_value() == 0u64 {
+        let fb = new_record()
+        set_number(fb, "width", 1u64)
+        set_number(fb, "height", 1u64)
+        set_number(fb, "scale", 1u64)
+        fb
+    } else {
+        receiver_value()
+    }
+    let dims = surface_dimensions(renderer)
+    let context_rec = new_record()
+    let pages = new_array()
+    set_ref(context_rec, "pages", pages)
+    if pdf { set_bool(context_rec, "_isPDF", true) }
+    let state = context_state(mut ws, context_rec)
+    let object_name = if pdf { "UIGraphicsPDFRendererContext" } else { "UIGraphicsImageRendererContext" }
+    draw_block(state, new_object(object_name, state))
+    if ref_length(pages) == 0u64 { append(pages, new_array()) }
+    let bytes = replay_pages(renderer, pages, pdf)
+    if jpeg {
+        let replied = result_object("NSData", encode_image(decode_image(bytes), false, quality))
+    } else if bytes_only {
+        reply(new_object("NSData", bytes))
+    } else {
+        let image = new_record()
+        set_ref(image, "png", bytes)
+        set_ref(image, "width", get_ref(renderer, "width"))
+        set_ref(image, "height", get_ref(renderer, "height"))
+        set_ref(image, "scale", get_ref(renderer, "scale"))
+        reply(new_object("UIImage", image))
+    }
+}
+
+fn draw_in(context_rec: u64, total: u64, op: u64) needs { Host } {
+    if context_rec != 0u64 {
+        let pages = get_ref(context_rec, "pages")
+        if ref_length(pages) == 0u64 { append(pages, new_array()) }
+        set_number(context_rec, "ops", total)
+        append(ref_item(pages, sat_sub(ref_length(pages), 1u64)), op)
+    }
+}
+
+fn fill_rect(total: u64, x: i64, y: i64, w: i64, h: i64) needs { Host } {
+    let op = new_record()
+    set_ref(op, "color", get_ref(current_context(), "fill"))
+    set_ref(op, "rect", values_ref(x, y, w, h))
+    draw_in(current_context(), total, op)
+}
+
+fn new_path() needs { Host } {
+    let path = new_record()
+    set_ref(path, "points", new_array())
+    initialize(path)
+}
+
+fn rect_path(x: i64, y: i64, w: i64, h: i64, radius: i64) needs { Host } {
+    let path = new_record()
+    set_ref(path, "rect", values_ref(x, y, w, h))
+    set_ref(path, "radius", points_ref(radius))
+    reply(new_object("UIBezierPath", path))
+}
+
+fn point_count() -> u64 needs { Host } {
+    ref_length(get_ref(receiver_value(), "points"))
+}
+
+fn add_point(is_move: bool, x: i64, y: i64) needs { Host } {
+    let point = new_array()
+    append(point, bool_ref(is_move))
+    append(point, points_ref(x))
+    append(point, points_ref(y))
+    append(get_ref(receiver_value(), "points"), point)
+}
+
+fn line_width() -> i64 needs { Host } {
+    fixed_value(real_bits(get_ref(receiver_value(), "lineWidth")))
+}
+
+fn set_line_width(width: i64) needs { Host } {
+    set_ref(receiver_value(), "lineWidth", points_ref(width))
+}
+
+fn draw_path(total: u64, stroke: bool, width: i64) needs { Host } {
+    let op = clone_record(receiver_value())
+    let path = get_ref(op, "points")
+    if path != 0u64 { set_ref(op, "points", substring(path, 0u64, ref_length(path))) }
+    set_ref(op, "stroke", points_ref(width))
+    set_ref(op, "color", get_ref(current_context(), if stroke { "stroke" } else { "fill" }))
+    draw_in(current_context(), total, op)
+}
+
+fn attributed_size() -> i64 needs { Host } {
+    fixed_value(real_bits(get_ref(get_ref(attributes(), "NSFontAttributeName"), "size")))
+}
+
+fn draw_text(mut ws: [u8], total: u64, x: i64, y: i64, w: i64, h: i64, size: i64) needs { Host } {
+    let ctx = current_context()
+    let op = if complex_state(ctx) { snapshot(mut ws, ctx, false) } else { new_record() }
+    let attrs = attributes()
+    set_ref(op, "text", receiver_value())
+    set_ref(op, "x", points_ref(x))
+    set_ref(op, "y", points_ref(y))
+    set_ref(op, "width", points_ref(w))
+    set_ref(op, "height", points_ref(h))
+    set_ref(op, "size", points_ref(size))
+    set_ref(op, "family", get_ref(get_ref(attrs, "NSFontAttributeName"), "family"))
+    set_ref(op, "color", rgba(get_ref(attrs, "NSForegroundColorAttributeName")))
+    draw_in(ctx, total, op)
+}
+
+fn draw_gradient(ctx: u64, total: u64, x: i64, y: i64, u: i64, v: i64, options: u64) needs { Host } {
+    let op = new_record()
+    set_ref(op, "gradient", receiver_value())
+    set_ref(op, "line", values_ref(x, y, u, v))
+    set_number(op, "gradientOptions", options & 3u64)
+    draw_in(ctx, total, op)
+}
+
+fn create_gradient(mut ws: [u8], locations: u64) needs { Host } {
+    let colors = receiver_value()
+    let n = ref_length(colors)
+    if !is_array(colors) || !gradient_count(n) {
+        reply(0u64)
+    } else {
+        if locations != 0u64 {
+            for i in 0..n {
+                let raw = load_word(sat_add(locations, wrap_mul(i, 8u64)))
+                save(mut ws, stop(i), if f64_abs_bits(raw) == 0u64 { 0u64 } else { raw })
+            }
+        }
+        if !gradient_stops(mut ws, n, locations != 0u64) {
+            reply(0u64)
+        } else {
+            let stops = new_array()
+            for i in 0..n {
+                let entry = new_record()
+                let offset = if locations != 0u64 {
+                    stored_double(stop(i))
+                } else {
+                    decimal(cell_i64(mut ws, stop(i)), 1000000000u64)
+                }
+                set_ref(entry, "offset", offset)
+                set_ref(entry, "color", rgba(ref_item(colors, i)))
+                append(stops, entry)
+            }
+            reply(new_object("CGGradient", stops))
+        }
+    }
+}
+
+// ---- Playback (drawing.oil) -----------------------------------------------
+fn begin(mut ws: [u8], mode: u64, x: i64, y: i64, w: i64, h: i64, scale: i64,
+    pages: u64, dims: u64) needs { Host } {
+    let columns = dims / 65536u64
+    let rows = dims % 65536u64
+    save(mut ws, MODE, mode)
+    save_signed(mut ws, ORIGIN_X, coordinate(x))
+    save_signed(mut ws, ORIGIN_Y, coordinate(y))
+    save_signed(mut ws, WIDTH, coordinate(w))
+    save_signed(mut ws, HEIGHT, coordinate(h))
+    save_signed(mut ws, SCALE, scale)
+    save(mut ws, COLUMNS, columns)
+    save(mut ws, ROWS, rows)
+    save(mut ws, BUDGET, 16777216u64)
+    save(mut ws, COMMANDS, 0u64)
+    if pages > 64u64 {
+        drawing_error("UIGraphics page limit reached")
+    } else if mode == PDF {
+        pdf_start(mut ws, pages)
+    }
+    if mode == RASTER { clear_surface(mut ws, columns, rows) }
+}
+
+fn check_points(count: u64) needs { Host } {
+    if count > 8192u64 { drawing_error("UIBezierPath point limit reached") }
+}
+
+fn color_rgb(color: u64) -> u64 needs { Host } {
+    let r = number_item(color, 0u64) & 255u64
+    let g = number_item(color, 1u64) & 255u64
+    let b = number_item(color, 2u64) & 255u64
+    (r | (g * 256u64) | (b * 65536u64)) & 16777215u64
+}
+
+fn draw_play_path(mut ws: [u8], points_value: u64, rgb: u64, alpha: i64, stroke: i64,
+    rect: bool, x: i64, y: i64, w: i64, h: i64, radius: i64, count: u64) needs { Host } {
+    check_points(count)
+    let mode = cell(mut ws, MODE)
+    let line_width = coordinate(stroke)
+    if mode == CANVAS {
+        canvas_path()
+    } else if mode == PDF {
+        pdf_color(mut ws, rgb, line_width != 0i64)
+    } else {
+        save(mut ws, INK, rgb)
+        save(mut ws, ALPHA, opacity(alpha))
+    }
+    if rect {
+        let left = coordinate(x)
+        let top = coordinate(y)
+        let width = coordinate(w)
+        let height = coordinate(h)
+        if mode == CANVAS {
+            canvas_rect(if radius < 0i64 { 0i64 } else { radius })
+        } else if mode == PDF {
+            pdf_rect(mut ws, left, top, width, height)
+        } else {
+            raster_rect(mut ws, left, top, width, height)
+        }
+    }
+    if count > 0u64 && (mode != RASTER || line_width != 0i64) {
+        for i in 0..count {
+            let mark = scope_mark()
+            let pt = ref_item(points_value, i)
+            let is_move = truthy(ref_item(pt, 0u64))
+            let px = coordinate(fixed_value(real_bits(ref_item(pt, 1u64))))
+            let py = coordinate(fixed_value(real_bits(ref_item(pt, 2u64))))
+            scope_release(mark)
+            let p = PAYLOAD + 3u64 * (i & 8191u64)
+            save_signed(mut ws, p + 1u64, px)
+            save_signed(mut ws, p + 2u64, py)
+            if mode == CANVAS {
+                if is_move { canvas_move(px, py) } else { canvas_line(px, py) }
+            } else if mode == PDF {
+                pdf_point(mut ws, is_move, px, py)
+            } else if i > 0u64 && !is_move {
+                raster_line(mut ws, metric(mut ws, p - 2u64), metric(mut ws, p - 1u64),
+                    px, py, line_width)
+            }
+        }
+    }
+    if mode == CANVAS {
+        if line_width != 0i64 { canvas_stroke(line_width) } else { canvas_fill() }
+    } else if mode == PDF {
+        pdf_paint(mut ws, line_width)
+    }
+}
+
+fn play_op(mut ws: [u8], op: u64) needs { Host } {
+    let mark = scope_mark()
+    let grad = get_ref(op, "gradient")
+    if cell(mut ws, MODE) == PDF && truth(op, "segments") {
+        pdf_path(mut ws, op)
+    } else if truthy(grad) {
+        if cell(mut ws, MODE) == PDF {
+            pdf_draw_shading(mut ws, op)
+        } else {
+            if cell(mut ws, MODE) == CANVAS { select_command(op) }
+            let line = get_ref(op, "line")
+            gradient(mut ws, grad, ref_length(grad), item_fixed(line, 0u64), item_fixed(line, 1u64),
+                item_fixed(line, 2u64), item_fixed(line, 3u64))
+        }
+    } else {
+        let color = get_ref(op, "color")
+        let rgb = color_rgb(color)
+        if present(op, "text") {
+            let txt = get_ref(op, "text")
+            let n = ref_length(txt)
+            if n > 1u64 { charge_cost(mut ws, sat_sub(n, 1u64)) }
+            if cell(mut ws, MODE) == CANVAS { select_command(op) }
+            paragraph(mut ws, txt, n, field_fixed(op, "x"), field_fixed(op, "y"),
+                field_fixed(op, "width"), field_fixed(op, "height"), field_fixed(op, "size"), rgb)
+        } else {
+            let rect_ref = get_ref(op, "rect")
+            let pts = get_ref(op, "points")
+            let n = if truthy(pts) { ref_length(pts) } else { 0u64 }
+            if n > 1u64 { charge_cost(mut ws, sat_sub(n, 1u64)) }
+            if cell(mut ws, MODE) == CANVAS { select_command(op) }
+            let alpha = fixed_value(real_bits(ref_item(color, 3u64)))
+            let stroke = field_fixed(op, "stroke")
+            let has_rect = truthy(rect_ref)
+            let radius = if has_rect { field_fixed(op, "radius") } else { 0i64 }
+            let x = if has_rect { item_fixed(rect_ref, 0u64) } else { 0i64 }
+            let y = if has_rect { item_fixed(rect_ref, 1u64) } else { 0i64 }
+            let w = if has_rect { item_fixed(rect_ref, 2u64) } else { 0i64 }
+            let h = if has_rect { item_fixed(rect_ref, 3u64) } else { 0i64 }
+            draw_play_path(mut ws, pts, rgb, alpha, stroke, has_rect, x, y, w, h, radius, n)
+        }
+    }
+    scope_release(mark)
+}
+
+fn replay_surface(mut ws: [u8], mode: u64, renderer: u64, pages: u64, dims: u64) -> u64 needs { Host } {
+    let scale = get_ref(renderer, "scale")
+    let count_pages = ref_length(pages)
+    begin(mut ws, mode, field_fixed(renderer, "x"), field_fixed(renderer, "y"),
+        field_fixed(renderer, "width"), field_fixed(renderer, "height"),
+        fixed_value(if truthy(scale) { real_bits(scale) } else { DOUBLE_ONE }),
+        count_pages, dims)
+    for number in 0..count_pages {
+        let mark = scope_mark()
+        let cmds = ref_item(pages, number)
+        page(mut ws, number, cmds)
+        let count = ref_length(cmds)
+        if count != 0u64 { charge_cost(mut ws, count) }
+        if count <= 65536u64 {
+            for i in 0..count { play_op(mut ws, ref_item(cmds, i)) }
+        }
+        scope_release(mark)
+        end_page(mut ws)
+    }
+    if mode == PDF { finish_pdf(mut ws, count_pages) } else { 0u64 }
+}
+
+// ---- Software target (software.oil) ---------------------------------------
+fn needs_software(op: u64, canvas: bool) -> bool needs { Host } {
+    truth(op, "extended") || truth(op, "ctm") || ref_length(get_ref(op, "clipRects")) != 0u64 ||
+        ref_length(get_ref(op, "clipPaths")) != 0u64 || truth(op, "radial") || truth(op, "shadow") ||
+        (present(op, "gradientOptions") && number(op, "gradientOptions") != 3u64) ||
+        present(op, "alpha") || truth(op, "segments") || truth(op, "fillRule") || truth(op, "drawImage") ||
+        truth(op, "clearRect") || truth(op, "oval") || truth(op, "blendMode") || truth(op, "lineCap") ||
+        truth(op, "lineJoin") || ref_length(get_ref(op, "lineDash")) != 0u64 ||
+        (!canvas && truth(op, "rect") && positive(bits_field(op, "radius")))
+}
+
+fn requires_software(page: u64, canvas: bool) -> bool needs { Host } {
+    let mark = scope_mark()
+    let found = false
+    for i in 0..ref_length(page) {
+        let software = found || needs_software(ref_item(page, i), canvas)
+        scope_release(mark)
+        found = software
+    }
+    found
+}
+
+fn render_path(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
+    let m = get_ref(op, "ctm")
+    let path = segments_of(mut ws, op)
+    if ref_length(path) != 0u64 {
+        let polys = flatten(mut ws, path, m)
+        let scale = horizontal_scale(m)
+        let stroke = times(bits_field(op, "stroke"), scale)
+        set_clip(mut ws, op, polys, stroke)
+        let even = text_matches(get_ref(op, "fillRule"), "evenodd")
+        if truth(op, "shadow") {
+            let saved_mode = cell(mut ws, BLEND_MODE)
+            save(mut ws, BLEND_MODE, 0u64)
+            paint_shadow(mut ws, get_ref(op, "shadow"), polys, even)
+            save(mut ws, BLEND_MODE, saved_mode)
+        }
+        let fill = if truth(op, "fillColor") {
+            get_ref(op, "fillColor")
+        } else if !truth(op, "stroke") {
+            get_ref(op, "color")
+        } else {
+            0u64
+        }
+        if fill != 0u64 {
+            coverage(mut ws, polys, even, false, 0u64, 0u64)
+            apply_ink(mut ws, fill, alpha, FILLED, false)
+        }
+        if positive(stroke) {
+            let ink = first(get_ref(op, "strokeColor"), get_ref(op, "color"))
+            if ink != 0u64 {
+                stroke_contours(mut ws, polys, stroke, op, scale)
+                apply_ink(mut ws, ink, alpha, STROKED, false)
+            }
+        }
+    }
+}
+
+fn software_command(mut ws: [u8], op: u64) needs { Host } {
+    let alpha = if present(op, "alpha") { bits_field(op, "alpha") } else { DOUBLE_ONE }
+    save(mut ws, BLEND_MODE, number(op, "blendMode"))
+    if truth(op, "clearRect") {
+        let path = new_array()
+        shape(mut ws, path, get_ref(op, "clearRect"), false, 0u64, 0u64)
+        let polys = flatten(mut ws, path, get_ref(op, "ctm"))
+        set_clip(mut ws, op, polys, 0u64)
+        coverage(mut ws, polys, false, false, 0u64, 0u64)
+        apply_ink(mut ws, 0u64, 0u64, FILLED, true)
+    } else if truth(op, "drawImage") {
+        set_clip(mut ws, op, 0u64, 0u64)
+        paint_image(mut ws, op, alpha)
+    } else if truth(op, "gradient") && (truth(op, "radial") || truth(op, "line")) {
+        set_clip(mut ws, op, 0u64, 0u64)
+        shade_gradient(mut ws, op, alpha)
+    } else if present(op, "text") {
+        paint_text(mut ws, op, alpha)
+    } else {
+        render_path(mut ws, op, alpha)
+    }
+}
+
+fn command_cost(op: u64) -> u64 needs { Host } {
+    if present(op, "text") {
+        ref_length(get_ref(op, "text"))
+    } else {
+        let points_count = ref_length(get_ref(op, "points"))
+        check_points(points_count)
+        larger(points_count, ref_length(get_ref(op, "segments")))
+    }
+}
+
+fn replay_software(mut ws: [u8], renderer: u64, page_value: u64, dims: u64) needs { Host } {
+    start_coverage(mut ws, renderer, dims)
+    let mark = scope_mark()
+    let cost = 0u64
+    for i in 0..ref_length(page_value) {
+        let op = ref_item(page_value, i)
+        let next = command_count(cost, command_cost(op))
+        if op != 0u64 { software_command(mut ws, op) }
+        scope_release(mark)
+        cost = next
+    }
+}
+
+// ---- Dispatch (dispatch.oil) ----------------------------------------------
+fn prefix(s: [u8], part: str) -> bool needs { Host } {
+    starts_with_bytes(s, part)
+}
+
+fn push_context(next: u64) needs { Host } {
+    let guest = runtime_state()
+    if !present(guest, "_graphicsStack") { set_ref(guest, "_graphicsStack", new_array()) }
+    append(get_ref(guest, "_graphicsStack"), current_context())
+    set_ref(guest, "graphics", next)
+}
+
+fn legacy_image(ctx: u64) -> bool needs { Host } {
+    let renderer = get_ref(ctx, "renderer")
+    if renderer == 0u64 {
+        answer(0u64)
+    } else {
+        let dims = surface_dimensions(renderer)
+        let bytes = replay_pages(renderer, get_ref(ctx, "pages"), false)
+        let image = new_record()
+        set_ref(image, "png", bytes)
+        set_ref(image, "width", get_ref(renderer, "width"))
+        set_ref(image, "height", get_ref(renderer, "height"))
+        set_number(image, "pixelWidth", dims / 65536u64)
+        set_number(image, "pixelHeight", dims % 65536u64)
+        set_ref(image, "scale", first(get_ref(renderer, "scale"), numeric_ref(1u64)))
+        answer(new_object("UIImage", image))
+    }
+}
+
+fn legacy_context(mut ws: [u8], s: [u8]) -> bool needs { Host } {
+    let with_options = equal(s, "_UIGraphicsBeginImageContextWithOptions")
+    if with_options || equal(s, "_UIGraphicsBeginImageContext") {
+        let renderer = new_record()
+        let scale = if with_options { double_bits(2u64) } else { DOUBLE_ONE }
+        set_number(renderer, "x", 0u64)
+        set_number(renderer, "y", 0u64)
+        set_ref(renderer, "width", double_reg(0u64))
+        set_ref(renderer, "height", double_reg(1u64))
+        set_ref(renderer, "scale", if positive(scale) { box_bits(mut ws, scale) } else { default_scale() })
+        set_bool(renderer, "opaque", with_options && reg(0u64) != 0u64)
+        let ctx = context_state(mut ws, new_record())
+        set_ref(ctx, "renderer", renderer)
+        push_context(ctx)
+        answer(0u64)
+    } else if equal(s, "_UIGraphicsGetCurrentContext") {
+        let ctx = current_context()
+        if ctx != 0u64 && !present(ctx, "_ref") {
+            set_number(ctx, "_ref", new_object("CGContext", ctx))
+        }
+        answer(number(ctx, "_ref"))
+    } else if equal(s, "_UIGraphicsPushContext") {
+        push_context(context(mut ws, 0u64))
+        answer(0u64)
+    } else if equal(s, "_UIGraphicsEndImageContext") || equal(s, "_UIGraphicsPopContext") {
+        let guest = runtime_state()
+        let stack = get_ref(guest, "_graphicsStack")
+        let previous = if ref_length(stack) > 0u64 {
+            remove_item(stack, sat_sub(ref_length(stack), 1u64))
+        } else {
+            0u64
+        }
+        set_ref(guest, "graphics", previous)
+        answer(0u64)
+    } else {
+        equal(s, "_UIGraphicsGetImageFromCurrentImageContext") && legacy_image(current_context())
+    }
+}
+
+fn dispatch(mut ws: [u8], s: [u8]) -> bool needs { Host } {
+    if prefix(s, "_CGContext") {
+        let ctx = context(mut ws, 0u64)
+        state_import(mut ws, ctx, s) || matrix_import(mut ws, ctx, s) || clip_import(mut ws, ctx, s) ||
+            paint_state(mut ws, ctx, s) || path_context(mut ws, ctx, s) || paint_context(mut ws, ctx, s)
+    } else {
+        (prefix(s, "_CGAffineTransform") && affine_import(mut ws, s)) ||
+        (prefix(s, "_CGPath") && path_import(mut ws, s)) ||
+        (prefix(s, "_CGColor") && color_import(mut ws, s)) ||
+        (equal(s, "_CGGradientCreateWithColorComponents") && gradient_components(mut ws)) ||
+        (equal(s, "_CGGradientRelease") && answer(0u64)) ||
+        (prefix(s, "_UIGraphics") && legacy_context(mut ws, s)) ||
+        (prefix(s, "_$$sSo12CGContextRef") && swift_context(mut ws, s))
+    }
+}

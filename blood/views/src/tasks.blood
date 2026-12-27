@@ -1,0 +1,156 @@
+namespace views;
+
+// Each modifier slot owns a multiset of task IDs. A keyed task consumes
+// one equal ID from the previous generation. The guest's witness may run
+// arbitrary code, so keep the new map and both snapshots local to the pass.
+
+fn launch_modifier(ws:[u8],modifier:u64,slot:u64) needs { Host } {
+    let desc = ref_number(ws, modifier,"desc");
+    let task = Host.new_record();
+    write_number(ws, task,"handle",allocate(ws, 96u64));
+    write_number(ws, task,"address",relative_at(ws, desc));
+    write_number(ws, task,"size",word32_at(ws, sat_add(desc,4u64)));
+    copy_field(ws, task,modifier,"context");
+    if slot != 0u64 {
+        let occurrence = Host.new_record();
+        write_flag(ws, task,"viewTask",true);
+        copy_field(ws, occurrence,modifier,"id");
+        write_ref(ws, occurrence,"task",task);
+        ref_push(ws, slot,occurrence)
+    };
+    ref_push(ws, guest_field(ws, "tasks"),task)
+}
+
+fn visible_refresh(ws:[u8],entry:u64,level:u64,id:u64,tree:u64) -> bool needs { Host } {
+    let token = ref_number(ws, entry,"refreshID");
+    if !ref_named(ws, entry,"name","refresh") || !Host.present(entry,"owner") || ref_number(ws, entry,"level") != level
+        || token == 0u64 || (id != 0u64 && token != id) { false } else {
+        let page = Host.ref_item(tree,ref_number(ws, entry,"owner"));
+        ref_number(ws, page,"refreshID") == token && !is_zero(ws, page,"columnWidth")
+    }
+}
+
+// A gesture targets the refreshable page that owned the hit region. A
+// stale identifier must not run a newly mounted action at the same index.
+// Callers without a target retain the top sheet's last visible action.
+@export("pull_refresh")
+pub fn pull_refresh(ws:[u8],id:u64,blocked:bool) -> bool needs { Host } {
+    if blocked { false } else {
+        let level = sheet_depth(ws);
+        let modifiers = guest_field(ws, "modifiers");
+        let tree = guest_field(ws, "tree");
+        let count = Host.ref_length(modifiers);
+        let chosen = ({ let found = 0u64; for i in 0u64..(count) { found = ({ if found != 0u64 { found } else {
+                let entry = Host.ref_item(modifiers,sat_sub(count,sat_add(i,1u64)));
+                if visible_refresh(ws, entry,level,id,tree) { entry } else { 0u64 }
+            } }); }; found });
+        if chosen == 0u64 { false } else {
+            launch_modifier(ws, chosen,0u64);
+            true
+        }
+    }
+}
+
+fn matches_task(ws:[u8],a:u64,b:u64) -> bool needs { Host } {
+    if a == 0u64 || b == 0u64 { a == b } else {
+        same_task_id(ws, ref_number(ws, a,"value"),ref_number(ws, b,"value"),ref_number(ws, a,"meta"),ref_number(ws, b,"meta"),
+            ref_number(ws, a,"size"),ref_number(ws, b,"size"),ref_number(ws, b,"witness"))
+    }
+}
+
+fn mount_task(ws:[u8],modifier:u64,previous:u64,active:u64) needs { Host } {
+    let key = child_ref(ws, modifier,"slot");
+    let id = child_ref(ws, modifier,"id");
+    let slot = grouped_list(ws, active,key);
+    // Multiple unkeyed modifiers on the same slot run only once.
+    if id != 0u64 || Host.ref_length(slot) == 0u64 {
+        let old = mapped_ref(ws, previous,key);
+        let count = Host.ref_length(old);
+        let match_index = ({ let found = count; for j in 0u64..(count) { found = ({ if found == count && matches_task(ws, child_ref(ws, Host.ref_item(old,j),"id"),id) { j } else { found } }); }; found });
+        if match_index == count { launch_modifier(ws, modifier,slot) }
+        else { ref_push(ws, slot,Host.remove_item(old,match_index)) }
+    }
+}
+
+fn retire_slot(ws:[u8],entry:u64,active:u64) needs { Host } {
+    let key = Host.ref_item(entry,0u64);
+    let records = Host.ref_item(entry,1u64);
+    // A dirty pass can show a placeholder. Only retire a missing subtree
+    // after the rest of the mounted hierarchy has settled.
+    if is_dirty(ws) && mapped_ref(ws, active,key) == 0u64 { store_ref(ws, active,key,records) } else {
+        for j in 0u64..(Host.ref_length(records)) {
+            write_flag(ws, child_ref(ws, Host.ref_item(records,j),"task"),"cancelled",true)
+        }
+    }
+}
+
+@export("bind_tasks")
+pub fn bind_tasks(ws:[u8]) needs { Host } {
+    let root = runtime_ref(ws);
+    let active = Host.new_map();
+    let previous = child_ref(ws, root,"startedModifiers");
+    let prior = Host.map_entries(previous);
+    let waiting = list_slice(ws, child_ref(ws, root,"waiters"),0u64);
+    let modifiers = child_ref(ws, root,"modifiers");
+    for i in 0u64..(Host.ref_length(modifiers)) {
+        let entry = Host.ref_item(modifiers,i);
+        if ref_named(ws, entry,"name","task") { mount_task(ws, entry,previous,active) }
+    };
+    for i in 0u64..(Host.ref_length(prior)) { retire_slot(ws, Host.ref_item(prior,i),active) };
+    // Sleeping is a cancellation point. The guest's throwing path runs
+    // defer handlers and releases the suspended frame.
+    for i in 0u64..(Host.ref_length(waiting)) {
+        let waiter = Host.ref_item(waiting,i);
+        if !ref_named(ws, waiter,"reason","sleep") { continue };
+        let task = child_ref(ws, waiter,"task");
+        if ref_flag(ws, task,"viewTask") && ref_flag(ws, task,"cancelled") { Host.resume_cancelled(waiter) }
+    };
+    let tasks = child_ref(ws, root,"tasks");
+    let live = new_list(ws);
+    for i in 0u64..(Host.ref_length(tasks)) {
+        let task = Host.ref_item(tasks,i);
+        if ref_flag(ws, task,"viewTask") && ref_flag(ws, task,"cancelled") && ref_named(ws, task,"status","complete") { continue };
+        ref_push(ws, live,task)
+    };
+    write_ref(ws, root,"tasks",live);
+    write_ref(ws, root,"startedModifiers",active);
+    write_flag(ws, root,"tasksChanged",false)
+}
+
+// A task's slot is stable across a redraw, even when earlier siblings
+// change. The occurrence ordinal distinguishes equal owner types.
+fn slot_key(ws:[u8],owner:u64,a:u64,b:u64,c:u64) -> u64 needs { Host } {
+    let fields = single_item(ws, owner);
+    ref_push(ws, fields,Host.numeric_ref(a));
+    ref_push(ws, fields,Host.numeric_ref(b));
+    ref_push(ws, fields,Host.numeric_ref(c));
+    Host.join_text(fields,"/")
+}
+fn ensure_task_slot(ws:[u8]) needs { Host } {
+    let owner = guest_field(ws, "building");
+    if owner != 0u64 && !Host.present(owner,"taskSlot") {
+        let active = ref_number(ws, runtime_ref(ws),"activeView");
+        let type = view_field(ws, active,1u64);
+        let ordinal = ({ let n = 0u64; for i in 0u64..(active) { n = ({ if view_field(ws, i,1u64) == type { sat_add(n,1u64) } else { n } }); }; n });
+        write_ref(ws, owner,"taskSlot",slot_key(ws, child_ref(ws, owner,"meta"),ordinal,sheet_depth(ws),ref_number(ws, owner,"route")))
+    }
+}
+fn add_task(ws:[u8],keyed:bool,site:u64,desc:u64,capture:u64,meta:u64,witness:u64,value:u64,size:u64) needs { Host } {
+    let owner = child_ref(ws, guest_field(ws, "building"),"taskSlot");
+    let index = if keyed { 1u64 } else { 0u64 };
+    let key = slot_key(ws, if owner != 0u64 { owner } else { literal_ref(ws, "root") },site,desc,index);
+    let item = new_modifier(ws, "task",capture);
+    write_ref(ws, item,"task",Host.text_ref(index,false));
+    write_number(ws, item,"desc",desc);
+    write_ref(ws, item,"slot",key);
+    if keyed {
+        let id = Host.new_record();
+        write_number(ws, id,"meta",meta);
+        write_number(ws, id,"witness",witness);
+        write_number(ws, id,"value",value);
+        write_number(ws, id,"size",size);
+        write_ref(ws, item,"id",id)
+    };
+    append_modifier(ws, item);
+    write_flag(ws, runtime_ref(ws),"tasksChanged",true)
+}

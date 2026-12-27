@@ -1,0 +1,2002 @@
+// Pure zero-unsafe Blood SVG path, CSS color and 2D affine transform engine.
+// No host imports, no global state. All state is passed through an f64-bit
+// u64 workspace whose first cells are reserved for the 2D affine matrix:
+//
+// Workspace layout (all cells hold IEEE-754 f64 bit patterns):
+//   0..5    affine matrix [a, b, c, d, e, f]
+//   16      path status (0 ok, 1 syntax, 2 command overflow, 3 point overflow)
+//   17      normalized command count
+//   18      subpath count
+//   19      flattened point count
+//   20..23  tight bounding box minX, minY, maxX, maxY
+//   24      flattened path length
+//   25..31  parser scratch (current point, subpath start, last control, prev kind)
+//   64..    normalized commands, 7 cells each:
+//             [op, x1, y1, x2, y2, x3, y3]
+//             op 0 MoveTo (x1,y1), 1 LineTo (x1,y1),
+//                2 CubicTo (x1,y1,x2,y2,x3,y3), 3 Close
+//   14400.. subpath table, 3 cells each: [flat_start, point_count, closed]
+//   15168.. flattened vertices, 2 cells each: [x, y]
+//
+// Normalized cubic commands include quadratic-to-cubic and elliptical-arc
+// approximations (<= 90 degrees per cubic). Bounding boxes use exact cubic
+// derivative extrema; length and hit testing use the flattened vertices.
+namespace svg_path;
+
+const WS_CELLS: u64 = 49152u64;
+const MATRIX: u64 = 0u64;
+
+const STATUS: u64 = 16u64;
+const CMD_COUNT: u64 = 17u64;
+const SUB_COUNT: u64 = 18u64;
+const PT_COUNT: u64 = 19u64;
+const MIN_X: u64 = 20u64;
+const MIN_Y: u64 = 21u64;
+const MAX_X: u64 = 22u64;
+const MAX_Y: u64 = 23u64;
+const LENGTH: u64 = 24u64;
+const CUR_X: u64 = 25u64;
+const CUR_Y: u64 = 26u64;
+const START_X: u64 = 27u64;
+const START_Y: u64 = 28u64;
+const LAST_CTRL_X: u64 = 29u64;
+const LAST_CTRL_Y: u64 = 30u64;
+const PREV_KIND: u64 = 31u64;
+
+const COMMANDS: u64 = 64u64;
+const MAX_COMMANDS: u64 = 2048u64;
+const CMD_SLOTS: u64 = 7u64;
+const SUBPATHS: u64 = 14400u64;
+const MAX_SUBPATHS: u64 = 256u64;
+const SUB_SLOTS: u64 = 3u64;
+const FLAT: u64 = 15168u64;
+const MAX_POINTS: u64 = 16384u64;
+const POINT_SLOTS: u64 = 2u64;
+
+const OP_MOVE: f64 = 0.0;
+const OP_LINE: f64 = 1.0;
+const OP_CUBIC: f64 = 2.0;
+const OP_CLOSE: f64 = 3.0;
+
+const PI: f64 = 3.141592653589793;
+const DEG: f64 = 0.017453292519943295;
+const FLATTEN_STEPS: u64 = 16u64;
+const INVALID_COLOR: u64 = 4294967296u64;
+
+@derive(Copy)
+struct Num {
+    v: f64,
+    next: u64,
+    ok: bool,
+}
+
+@derive(Copy)
+struct Comp {
+    v: f64,
+    next: u64,
+    ok: bool,
+    percent: bool,
+}
+
+@derive(Copy)
+struct HitCount {
+    winding: i64,
+    crossings: i64,
+}
+
+fn getf(ws: [u64], i: u64) -> f64 {
+    std.f64.from_bits(ws[i])
+}
+
+fn putf(mut ws: [u64], i: u64, v: f64) {
+    ws[i] = std.f64.to_bits(v)
+}
+
+fn inf_value() -> f64 {
+    std.f64.from_bits(9218868437227405312u64)
+}
+
+fn is_space(c: u8) -> bool {
+    let x = c.to_u64();
+    x == 32u64 || x == 9u64 || x == 10u64 || x == 13u64 || x == 12u64
+}
+
+fn skip_sep(data: [u8], pos: u64) -> u64 {
+    let i = pos;
+    let n = data.len();
+    while i < n {
+        let c = data[i];
+        if is_space(c) || c == 44u8 {
+            i = i + 1u64;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_space(data: [u8], pos: u64) -> u64 {
+    let i = pos;
+    let n = data.len();
+    while i < n {
+        let c = data[i];
+        if is_space(c) {
+            i = i + 1u64;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn pow10(n: u64) -> f64 {
+    let r: f64 = 1.0;
+    let k = if n > 308u64 { 308u64 } else { n };
+    for _j in 0..k {
+        r = r * 10.0;
+    }
+    r
+}
+
+fn parse_number(data: [u8], pos: u64) -> Num {
+    let i = skip_sep(data, pos);
+    let n = data.len();
+    let start = i;
+    let sign: f64 = 1.0;
+    if i < n {
+        if data[i] == 45u8 {
+            sign = -1.0;
+            i = i + 1u64;
+        } else if data[i] == 43u8 {
+            i = i + 1u64;
+        }
+    }
+    let value: f64 = 0.0;
+    let digits: u64 = 0u64;
+    while i < n {
+        let c = data[i].to_u64();
+        if c >= 48u64 && c <= 57u64 {
+            value = value * 10.0 + (c - 48u64).to_f64();
+            i = i + 1u64;
+            digits = digits + 1u64;
+        } else {
+            break;
+        }
+    }
+    if i < n && data[i] == 46u8 {
+        i = i + 1u64;
+        let scale: f64 = 0.1;
+        while i < n {
+            let c = data[i].to_u64();
+            if c >= 48u64 && c <= 57u64 {
+                value = value + (c - 48u64).to_f64() * scale;
+                scale = scale * 0.1;
+                i = i + 1u64;
+                digits = digits + 1u64;
+            } else {
+                break;
+            }
+        }
+    }
+    if digits == 0u64 {
+        return Num { v: 0.0, next: pos, ok: false };
+    }
+    if i < n && (data[i] == 101u8 || data[i] == 69u8) {
+        let save = i;
+        i = i + 1u64;
+        let esign: i64 = 1i64;
+        if i < n {
+            if data[i] == 45u8 {
+                esign = -1i64;
+                i = i + 1u64;
+            } else if data[i] == 43u8 {
+                i = i + 1u64;
+            }
+        }
+        let exp: u64 = 0u64;
+        let edigits = 0u64;
+        while i < n {
+            let c = data[i].to_u64();
+            if c >= 48u64 && c <= 57u64 {
+                exp = exp * 10u64 + (c - 48u64);
+                i = i + 1u64;
+                edigits = edigits + 1u64;
+            } else {
+                break;
+            }
+        }
+        if edigits > 0u64 {
+            if esign > 0i64 {
+                value = value * pow10(exp);
+            } else {
+                value = value / pow10(exp);
+            }
+        } else {
+            i = save;
+        }
+    }
+    let _unused = start;
+    Num { v: sign * value, next: i, ok: true }
+}
+
+fn parse_flag(data: [u8], pos: u64) -> (bool, u64, bool) {
+    let i = skip_sep(data, pos);
+    if i < data.len() {
+        let c = data[i];
+        if c == 48u8 {
+            return (false, i + 1u64, true);
+        } else if c == 49u8 {
+            return (true, i + 1u64, true);
+        }
+    }
+    (false, pos, false)
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    let x = c.to_u64();
+    if x >= 65u64 && x <= 90u64 { (x + 32u64).to_u8() } else { c }
+}
+
+fn ascii_upper(c: u8) -> u8 {
+    let x = c.to_u64();
+    if x >= 97u64 && x <= 122u64 { (x - 32u64).to_u8() } else { c }
+}
+
+fn is_alpha(c: u8) -> bool {
+    let x = c.to_u64();
+    (x >= 65u64 && x <= 90u64) || (x >= 97u64 && x <= 122u64)
+}
+
+fn is_command(c: u8) -> bool {
+    let u = ascii_upper(c);
+    u == 77u8 || u == 76u8 || u == 72u8 || u == 86u8 || u == 67u8 ||
+        u == 83u8 || u == 81u8 || u == 84u8 || u == 65u8 || u == 90u8
+}
+
+// ---- Path geometry helpers -------------------------------------------------
+
+fn dist(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn add_length(mut ws: [u64], x0: f64, y0: f64, x1: f64, y1: f64) {
+    putf(mut ws, LENGTH, getf(ws, LENGTH) + dist(x0, y0, x1, y1));
+}
+
+fn include_point(mut ws: [u64], x: f64, y: f64) {
+    if x < getf(ws, MIN_X) { putf(mut ws, MIN_X, x) };
+    if y < getf(ws, MIN_Y) { putf(mut ws, MIN_Y, y) };
+    if x > getf(ws, MAX_X) { putf(mut ws, MAX_X, x) };
+    if y > getf(ws, MAX_Y) { putf(mut ws, MAX_Y, y) };
+}
+
+fn bez(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let u = 1.0 - t;
+    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+fn cubic_axis_range(p0: f64, p1: f64, p2: f64, p3: f64) -> (f64, f64) {
+    let lo = if p0 < p3 { p0 } else { p3 };
+    let hi = if p0 < p3 { p3 } else { p0 };
+    let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
+    let b = 2.0 * p0 - 4.0 * p1 + 2.0 * p2;
+    let c = p1 - p0;
+    let eps: f64 = 1e-12;
+    if a.abs() < eps {
+        if b.abs() >= eps {
+            let t = -c / b;
+            if t > 0.0 && t < 1.0 {
+                let v = bez(p0, p1, p2, p3, t);
+                if v < lo { lo = v };
+                if v > hi { hi = v };
+            }
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= -1e-12 {
+            let d = if disc < 0.0 { 0.0 } else { disc };
+            let sd = d.sqrt();
+            let t1 = (-b + sd) / (2.0 * a);
+            let t2 = (-b - sd) / (2.0 * a);
+            if t1 > 0.0 && t1 < 1.0 {
+                let v1 = bez(p0, p1, p2, p3, t1);
+                if v1 < lo { lo = v1 };
+                if v1 > hi { hi = v1 };
+            }
+            if t2 > 0.0 && t2 < 1.0 {
+                let v2 = bez(p0, p1, p2, p3, t2);
+                if v2 < lo { lo = v2 };
+                if v2 > hi { hi = v2 };
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn include_cubic(mut ws: [u64], x0: f64, y0: f64, x1: f64, y1: f64,
+    x2: f64, y2: f64, x3: f64, y3: f64) {
+    let (xlo, xhi) = cubic_axis_range(x0, x1, x2, x3);
+    let (ylo, yhi) = cubic_axis_range(y0, y1, y2, y3);
+    if xlo < getf(ws, MIN_X) { putf(mut ws, MIN_X, xlo) };
+    if ylo < getf(ws, MIN_Y) { putf(mut ws, MIN_Y, ylo) };
+    if xhi > getf(ws, MAX_X) { putf(mut ws, MAX_X, xhi) };
+    if yhi > getf(ws, MAX_Y) { putf(mut ws, MAX_Y, yhi) };
+}
+
+fn emit_command(mut ws: [u64], op: f64, x1: f64, y1: f64, x2: f64, y2: f64,
+    x3: f64, y3: f64) {
+    let count = getf(ws, CMD_COUNT).to_u64();
+    if count < MAX_COMMANDS {
+        let base = COMMANDS + count * CMD_SLOTS;
+        putf(mut ws, base, op);
+        putf(mut ws, base + 1u64, x1);
+        putf(mut ws, base + 2u64, y1);
+        putf(mut ws, base + 3u64, x2);
+        putf(mut ws, base + 4u64, y2);
+        putf(mut ws, base + 5u64, x3);
+        putf(mut ws, base + 6u64, y3);
+        putf(mut ws, CMD_COUNT, (count + 1u64).to_f64());
+    } else if getf(ws, STATUS) == 0.0 {
+        putf(mut ws, STATUS, 2.0);
+    }
+}
+
+fn append_point(mut ws: [u64], x: f64, y: f64) {
+    let count = getf(ws, PT_COUNT).to_u64();
+    if count < MAX_POINTS {
+        let base = FLAT + count * POINT_SLOTS;
+        putf(mut ws, base, x);
+        putf(mut ws, base + 1u64, y);
+        putf(mut ws, PT_COUNT, (count + 1u64).to_f64());
+        let sub = getf(ws, SUB_COUNT).to_u64();
+        if sub > 0u64 {
+            let rec = SUBPATHS + (sub - 1u64) * SUB_SLOTS;
+            putf(mut ws, rec + 1u64, getf(ws, rec + 1u64) + 1.0);
+        }
+    } else if getf(ws, STATUS) == 0.0 {
+        putf(mut ws, STATUS, 3.0);
+    }
+}
+
+fn new_subpath(mut ws: [u64], x: f64, y: f64) {
+    let sub = getf(ws, SUB_COUNT).to_u64();
+    if sub < MAX_SUBPATHS {
+        let rec = SUBPATHS + sub * SUB_SLOTS;
+        putf(mut ws, rec, getf(ws, PT_COUNT));
+        putf(mut ws, rec + 1u64, 0.0);
+        putf(mut ws, rec + 2u64, 0.0);
+        putf(mut ws, SUB_COUNT, (sub + 1u64).to_f64());
+        append_point(mut ws, x, y);
+    }
+}
+
+fn flatten_cubic(mut ws: [u64], x0: f64, y0: f64, x1: f64, y1: f64,
+    x2: f64, y2: f64, x3: f64, y3: f64) {
+    let prevx = x0;
+    let prevy = y0;
+    for step in 0..FLATTEN_STEPS {
+        let t = (step + 1u64).to_f64() / FLATTEN_STEPS.to_f64();
+        let at_end = step + 1u64 == FLATTEN_STEPS;
+        let px = if at_end { x3 } else { bez(x0, x1, x2, x3, t) };
+        let py = if at_end { y3 } else { bez(y0, y1, y2, y3, t) };
+        append_point(mut ws, px, py);
+        add_length(mut ws, prevx, prevy, px, py);
+        prevx = px;
+        prevy = py;
+    }
+}
+
+fn do_move(mut ws: [u64], x: f64, y: f64) {
+    emit_command(mut ws, OP_MOVE, x, y, 0.0, 0.0, 0.0, 0.0);
+    new_subpath(mut ws, x, y);
+    include_point(mut ws, x, y);
+    putf(mut ws, CUR_X, x);
+    putf(mut ws, CUR_Y, y);
+    putf(mut ws, START_X, x);
+    putf(mut ws, START_Y, y);
+    putf(mut ws, PREV_KIND, 0.0);
+}
+
+fn do_line(mut ws: [u64], x: f64, y: f64) {
+    let cx = getf(ws, CUR_X);
+    let cy = getf(ws, CUR_Y);
+    emit_command(mut ws, OP_LINE, x, y, 0.0, 0.0, 0.0, 0.0);
+    add_length(mut ws, cx, cy, x, y);
+    append_point(mut ws, x, y);
+    include_point(mut ws, x, y);
+    putf(mut ws, CUR_X, x);
+    putf(mut ws, CUR_Y, y);
+    putf(mut ws, PREV_KIND, 0.0);
+}
+
+fn do_cubic(mut ws: [u64], x1: f64, y1: f64, x2: f64, y2: f64,
+    x3: f64, y3: f64) {
+    let x0 = getf(ws, CUR_X);
+    let y0 = getf(ws, CUR_Y);
+    emit_command(mut ws, OP_CUBIC, x1, y1, x2, y2, x3, y3);
+    include_cubic(mut ws, x0, y0, x1, y1, x2, y2, x3, y3);
+    flatten_cubic(mut ws, x0, y0, x1, y1, x2, y2, x3, y3);
+    putf(mut ws, CUR_X, x3);
+    putf(mut ws, CUR_Y, y3);
+    putf(mut ws, LAST_CTRL_X, x2);
+    putf(mut ws, LAST_CTRL_Y, y2);
+    putf(mut ws, PREV_KIND, 1.0);
+}
+
+fn do_close(mut ws: [u64]) {
+    let sub = getf(ws, SUB_COUNT).to_u64();
+    if sub > 0u64 {
+        let cx = getf(ws, CUR_X);
+        let cy = getf(ws, CUR_Y);
+        let sx = getf(ws, START_X);
+        let sy = getf(ws, START_Y);
+        add_length(mut ws, cx, cy, sx, sy);
+        emit_command(mut ws, OP_CLOSE, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let rec = SUBPATHS + (sub - 1u64) * SUB_SLOTS;
+        putf(mut ws, rec + 2u64, 1.0);
+        putf(mut ws, CUR_X, sx);
+        putf(mut ws, CUR_Y, sy);
+        putf(mut ws, PREV_KIND, 0.0);
+    }
+}
+
+fn ellipse_map(cx: f64, cy: f64, rx: f64, ry: f64, cp: f64, sp: f64,
+    ux: f64, uy: f64) -> (f64, f64) {
+    let lx = rx * ux;
+    let ly = ry * uy;
+    let ex = cp * lx - sp * ly;
+    let ey = sp * lx + cp * ly;
+    (cx + ex, cy + ey)
+}
+
+fn angle_in_sweep(angle: f64, start: f64, delta: f64) -> bool {
+    let tau = 2.0 * PI;
+    if delta > 0.0 {
+        let diff = angle - start;
+        let norm = diff - (diff / tau).floor() * tau;
+        norm <= delta + 1e-9
+    } else {
+        let diff = start - angle;
+        let norm = diff - (diff / tau).floor() * tau;
+        norm <= -delta + 1e-9
+    }
+}
+
+fn include_arc_bbox(mut ws: [u64], cx: f64, cy: f64, rx: f64, ry: f64,
+    cp: f64, sp: f64, theta1: f64, delta: f64, sx: f64, sy: f64, ex: f64, ey: f64) {
+    include_point(mut ws, sx, sy);
+    include_point(mut ws, ex, ey);
+    let tx = (-ry * sp).atan2(rx * cp);
+    let ty = (ry * cp).atan2(rx * sp);
+    for turn in 0..2u64 {
+        let a1 = tx + if turn == 0u64 { 0.0 } else { PI };
+        if angle_in_sweep(a1, theta1, delta) {
+            let (px, py) = ellipse_map(cx, cy, rx, ry, cp, sp, a1.cos(), a1.sin());
+            include_point(mut ws, px, py);
+        }
+        let a2 = ty + if turn == 0u64 { 0.0 } else { PI };
+        if angle_in_sweep(a2, theta1, delta) {
+            let (qx, qy) = ellipse_map(cx, cy, rx, ry, cp, sp, a2.cos(), a2.sin());
+            include_point(mut ws, qx, qy);
+        }
+    }
+}
+
+fn do_cubic_arc(mut ws: [u64], x1: f64, y1: f64, x2: f64, y2: f64,
+    x3: f64, y3: f64) {
+    let x0 = getf(ws, CUR_X);
+    let y0 = getf(ws, CUR_Y);
+    emit_command(mut ws, OP_CUBIC, x1, y1, x2, y2, x3, y3);
+    flatten_cubic(mut ws, x0, y0, x1, y1, x2, y2, x3, y3);
+    putf(mut ws, CUR_X, x3);
+    putf(mut ws, CUR_Y, y3);
+    putf(mut ws, LAST_CTRL_X, x2);
+    putf(mut ws, LAST_CTRL_Y, y2);
+    putf(mut ws, PREV_KIND, 1.0);
+}
+
+fn do_arc(mut ws: [u64], rx_in: f64, ry_in: f64, phi_deg: f64,
+    large: bool, sweep: bool, x2: f64, y2: f64) {
+    let x1 = getf(ws, CUR_X);
+    let y1 = getf(ws, CUR_Y);
+    let rx0 = rx_in.abs();
+    let ry0 = ry_in.abs();
+    if rx0 == 0.0 || ry0 == 0.0 {
+        do_line(mut ws, x2, y2);
+        return;
+    }
+    if x1 == x2 && y1 == y2 {
+        putf(mut ws, PREV_KIND, 0.0);
+        return;
+    }
+    let rx = rx0;
+    let ry = ry0;
+    let phi = (phi_deg - (phi_deg / 360.0).trunc() * 360.0) * DEG;
+    let cp = phi.cos();
+    let sp = phi.sin();
+    let dx = (x1 - x2) / 2.0;
+    let dy = (y1 - y2) / 2.0;
+    let xp = cp * dx + sp * dy;
+    let yp = -sp * dx + cp * dy;
+    let xp2 = xp * xp;
+    let yp2 = yp * yp;
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let lambda = xp2 / rx2 + yp2 / ry2;
+    if lambda > 1.0 {
+        let scale = lambda.sqrt();
+        rx = rx * scale;
+        ry = ry * scale;
+        rx2 = rx * rx;
+        ry2 = ry * ry;
+    }
+    let num = rx2 * ry2 - rx2 * yp2 - ry2 * xp2;
+    let den = rx2 * yp2 + ry2 * xp2;
+    let ratio = if den > 0.0 { num / den } else { 0.0 };
+    let clamped = if ratio < 0.0 { 0.0 } else { ratio };
+    let coef0 = clamped.sqrt();
+    let coef = if large == sweep { -coef0 } else { coef0 };
+    let cxp = coef * (rx * yp / ry);
+    let cyp = coef * (-ry * xp / rx);
+    let cx = cp * cxp - sp * cyp + (x1 + x2) / 2.0;
+    let cy = sp * cxp + cp * cyp + (y1 + y2) / 2.0;
+    let ux = (xp - cxp) / rx;
+    let uy = (yp - cyp) / ry;
+    let vx = (-xp - cxp) / rx;
+    let vy = (-yp - cyp) / ry;
+    let theta1 = uy.atan2(ux);
+    let diff = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    let delta = if !sweep && diff > 0.0 {
+        diff - 2.0 * PI
+    } else if sweep && diff < 0.0 {
+        diff + 2.0 * PI
+    } else {
+        diff
+    };
+    include_arc_bbox(mut ws, cx, cy, rx, ry, cp, sp, theta1, delta, x1, y1, x2, y2);
+    let raw_steps = delta.abs() / (PI / 2.0);
+    let steps_f = (raw_steps - 1e-9).ceil();
+    let steps_raw = steps_f.to_i64().to_u64();
+    let steps = if steps_raw < 1u64 { 1u64 } else if steps_raw > 4u64 { 4u64 } else { steps_raw };
+    let dtheta = delta / steps.to_f64();
+    let alpha = (4.0 / 3.0) * (dtheta / 4.0).tan();
+    for i in 0..steps {
+        let a1 = theta1 + dtheta * i.to_f64();
+        let a2 = a1 + dtheta;
+        let c1 = a1.cos();
+        let s1 = a1.sin();
+        let c2 = a2.cos();
+        let s2 = a2.sin();
+        // Unit-circle cubic controls.
+        let u1x = c1 - alpha * s1;
+        let u1y = s1 + alpha * c1;
+        let u2x = c2 + alpha * s2;
+        let u2y = s2 - alpha * c2;
+        let (q1x, q1y) = ellipse_map(cx, cy, rx, ry, cp, sp, u1x, u1y);
+        let (q2x, q2y) = ellipse_map(cx, cy, rx, ry, cp, sp, u2x, u2y);
+        let (ex, ey) = ellipse_map(cx, cy, rx, ry, cp, sp, c2, s2);
+        let last = i + 1u64 == steps;
+        let fx = if last { x2 } else { ex };
+        let fy = if last { y2 } else { ey };
+        do_cubic_arc(mut ws, q1x, q1y, q2x, q2y, fx, fy);
+    }
+    putf(mut ws, PREV_KIND, 0.0);
+}
+
+fn reset_path(mut ws: [u64]) {
+    putf(mut ws, STATUS, 0.0);
+    putf(mut ws, CMD_COUNT, 0.0);
+    putf(mut ws, SUB_COUNT, 0.0);
+    putf(mut ws, PT_COUNT, 0.0);
+    putf(mut ws, MIN_X, inf_value());
+    putf(mut ws, MIN_Y, inf_value());
+    putf(mut ws, MAX_X, -inf_value());
+    putf(mut ws, MAX_Y, -inf_value());
+    putf(mut ws, LENGTH, 0.0);
+    putf(mut ws, CUR_X, 0.0);
+    putf(mut ws, CUR_Y, 0.0);
+    putf(mut ws, START_X, 0.0);
+    putf(mut ws, START_Y, 0.0);
+    putf(mut ws, LAST_CTRL_X, 0.0);
+    putf(mut ws, LAST_CTRL_Y, 0.0);
+    putf(mut ws, PREV_KIND, 0.0);
+}
+
+fn parse_path_impl(mut ws: [u64], data: [u8]) -> u64 {
+    reset_path(mut ws);
+    let len = data.len();
+    let i = skip_sep(data, 0u64);
+    let cmd = 0u8;
+    let has_move = false;
+    while i < len && getf(ws, STATUS) == 0.0 {
+        i = skip_sep(data, i);
+        if i >= len { break };
+        let c = data[i];
+        if is_alpha(c) {
+            if !is_command(c) {
+                putf(mut ws, STATUS, 1.0);
+                break;
+            }
+            cmd = c;
+            i = i + 1u64;
+            let upz = ascii_upper(cmd);
+            if upz == 90u8 {
+                if !has_move {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                do_close(mut ws);
+                cmd = 0u8;
+            } else {
+                // parse one argument group below
+            }
+        } else if cmd == 0u8 {
+            putf(mut ws, STATUS, 1.0);
+            break;
+        }
+        let up = ascii_upper(cmd);
+        if up == 0u8 {
+            // close command consumed; continue with next explicit command
+        } else {
+            if !has_move && up != 77u8 {
+                putf(mut ws, STATUS, 1.0);
+                break;
+            }
+            if up == 77u8 {
+                let nx = parse_number(data, i);
+                if !nx.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let ny = parse_number(data, nx.next);
+                if !ny.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                i = ny.next;
+                if !has_move { has_move = true };
+                do_move(mut ws, nx.v, ny.v);
+                cmd = if cmd == 77u8 { 76u8 } else { 108u8 };
+            } else if up == 76u8 {
+                let px = parse_number(data, i);
+                if !px.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let py = parse_number(data, px.next);
+                if !py.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                i = py.next;
+                let relx = getf(ws, CUR_X);
+                let rely = getf(ws, CUR_Y);
+                let lx = if cmd == 108u8 { relx + px.v } else { px.v };
+                let ly = if cmd == 108u8 { rely + py.v } else { py.v };
+                do_line(mut ws, lx, ly);
+            } else if up == 72u8 {
+                let px = parse_number(data, i);
+                if !px.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                i = px.next;
+                let cury = getf(ws, CUR_Y);
+                let curx = getf(ws, CUR_X);
+                let hx = if cmd == 104u8 { curx + px.v } else { px.v };
+                do_line(mut ws, hx, cury);
+            } else if up == 86u8 {
+                let py = parse_number(data, i);
+                if !py.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                i = py.next;
+                let curx = getf(ws, CUR_X);
+                let cury = getf(ws, CUR_Y);
+                let vy = if cmd == 118u8 { cury + py.v } else { py.v };
+                do_line(mut ws, curx, vy);
+            } else if up == 67u8 || up == 83u8 {
+                let smooth = up == 83u8;
+                let rel = cmd == 99u8 || cmd == 115u8;
+                let cxv = getf(ws, CUR_X);
+                let cyv = getf(ws, CUR_Y);
+                let c1x = if smooth {
+                    if getf(ws, PREV_KIND) == 1.0 {
+                        2.0 * cxv - getf(ws, LAST_CTRL_X)
+                    } else {
+                        cxv
+                    }
+                } else {
+                    0.0
+                };
+                let c1y = if smooth {
+                    if getf(ws, PREV_KIND) == 1.0 {
+                        2.0 * cyv - getf(ws, LAST_CTRL_Y)
+                    } else {
+                        cyv
+                    }
+                } else {
+                    0.0
+                };
+                if !smooth {
+                    let p1x = parse_number(data, i);
+                    if !p1x.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let p1y = parse_number(data, p1x.next);
+                    if !p1y.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let p2x = parse_number(data, p1y.next);
+                    if !p2x.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let p2y = parse_number(data, p2x.next);
+                    if !p2y.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let pex = parse_number(data, p2y.next);
+                    if !pex.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let pey = parse_number(data, pex.next);
+                    if !pey.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    i = pey.next;
+                    let ax1 = if rel { cxv + p1x.v } else { p1x.v };
+                    let ay1 = if rel { cyv + p1y.v } else { p1y.v };
+                    let ax2 = if rel { cxv + p2x.v } else { p2x.v };
+                    let ay2 = if rel { cyv + p2y.v } else { p2y.v };
+                    let aex = if rel { cxv + pex.v } else { pex.v };
+                    let aey = if rel { cyv + pey.v } else { pey.v };
+                    do_cubic(mut ws, ax1, ay1, ax2, ay2, aex, aey);
+                } else {
+                    let p2x = parse_number(data, i);
+                    if !p2x.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let p2y = parse_number(data, p2x.next);
+                    if !p2y.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let pex = parse_number(data, p2y.next);
+                    if !pex.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let pey = parse_number(data, pex.next);
+                    if !pey.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    i = pey.next;
+                    let ax2 = if rel { cxv + p2x.v } else { p2x.v };
+                    let ay2 = if rel { cyv + p2y.v } else { p2y.v };
+                    let aex = if rel { cxv + pex.v } else { pex.v };
+                    let aey = if rel { cyv + pey.v } else { pey.v };
+                    do_cubic(mut ws, c1x, c1y, ax2, ay2, aex, aey);
+                }
+            } else if up == 81u8 || up == 84u8 {
+                let smooth = up == 84u8;
+                let rel = cmd == 113u8 || cmd == 116u8;
+                let cxv = getf(ws, CUR_X);
+                let cyv = getf(ws, CUR_Y);
+                let qx: f64 = 0.0;
+                let qy: f64 = 0.0;
+                let ex: f64 = 0.0;
+                let ey: f64 = 0.0;
+                if !smooth {
+                    let nqx = parse_number(data, i);
+                    if !nqx.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let nqy = parse_number(data, nqx.next);
+                    if !nqy.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let nex = parse_number(data, nqy.next);
+                    if !nex.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let ney = parse_number(data, nex.next);
+                    if !ney.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    i = ney.next;
+                    qx = if rel { cxv + nqx.v } else { nqx.v };
+                    qy = if rel { cyv + nqy.v } else { nqy.v };
+                    ex = if rel { cxv + nex.v } else { nex.v };
+                    ey = if rel { cyv + ney.v } else { ney.v };
+                } else {
+                    let nex = parse_number(data, i);
+                    if !nex.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    let ney = parse_number(data, nex.next);
+                    if !ney.ok {
+                        putf(mut ws, STATUS, 1.0);
+                        break;
+                    }
+                    i = ney.next;
+                    ex = if rel { cxv + nex.v } else { nex.v };
+                    ey = if rel { cyv + ney.v } else { ney.v };
+                    if getf(ws, PREV_KIND) == 2.0 {
+                        qx = 2.0 * cxv - getf(ws, LAST_CTRL_X);
+                        qy = 2.0 * cyv - getf(ws, LAST_CTRL_Y);
+                    } else {
+                        qx = cxv;
+                        qy = cyv;
+                    }
+                }
+                let bx1 = (cxv + 2.0 * qx) / 3.0;
+                let by1 = (cyv + 2.0 * qy) / 3.0;
+                let bx2 = (ex + 2.0 * qx) / 3.0;
+                let by2 = (ey + 2.0 * qy) / 3.0;
+                do_cubic(mut ws, bx1, by1, bx2, by2, ex, ey);
+                putf(mut ws, LAST_CTRL_X, qx);
+                putf(mut ws, LAST_CTRL_Y, qy);
+                putf(mut ws, PREV_KIND, 2.0);
+            } else if up == 65u8 {
+                let nrx = parse_number(data, i);
+                if !nrx.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let nry = parse_number(data, nrx.next);
+                if !nry.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let nphi = parse_number(data, nry.next);
+                if !nphi.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let (fl, after_l, okl) = parse_flag(data, nphi.next);
+                if !okl {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let (fs, after_s, oks) = parse_flag(data, after_l);
+                if !oks {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let ax = parse_number(data, after_s);
+                if !ax.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                let ay = parse_number(data, ax.next);
+                if !ay.ok {
+                    putf(mut ws, STATUS, 1.0);
+                    break;
+                }
+                i = ay.next;
+                let cxv = getf(ws, CUR_X);
+                let cyv = getf(ws, CUR_Y);
+                let ex = if cmd == 97u8 { cxv + ax.v } else { ax.v };
+                let ey = if cmd == 97u8 { cyv + ay.v } else { ay.v };
+                do_arc(mut ws, nrx.v, nry.v, nphi.v, fl, fs, ex, ey);
+            } else {
+                putf(mut ws, STATUS, 1.0);
+                break;
+            }
+        }
+    }
+    if getf(ws, PT_COUNT) == 0.0 {
+        putf(mut ws, MIN_X, 0.0);
+        putf(mut ws, MIN_Y, 0.0);
+        putf(mut ws, MAX_X, 0.0);
+        putf(mut ws, MAX_Y, 0.0);
+        putf(mut ws, LENGTH, 0.0);
+    }
+    getf(ws, CMD_COUNT).to_u64()
+}
+
+fn parse_for_query(mut ws: [u64], data: [u8]) -> u64 {
+    parse_path_impl(mut ws, data)
+}
+
+fn hit_sample(ws: [u64], x: f64, y: f64) -> HitCount {
+    let winding = 0i64;
+    let crossings = 0i64;
+    let pts = getf(ws, PT_COUNT).to_u64();
+    let subs = getf(ws, SUB_COUNT).to_u64();
+    for s in 0..subs {
+        let rec = SUBPATHS + s * SUB_SLOTS;
+        let start = getf(ws, rec).to_u64();
+        let n = getf(ws, rec + 1u64).to_u64();
+        if n > 1u64 && start + n <= pts {
+            for j in 0..n {
+                let k = if j + 1u64 < n { j + 1u64 } else { 0u64 };
+                let b1 = FLAT + (start + j) * POINT_SLOTS;
+                let b2 = FLAT + (start + k) * POINT_SLOTS;
+                let x1 = getf(ws, b1);
+                let y1 = getf(ws, b1 + 1u64);
+                let x2 = getf(ws, b2);
+                let y2 = getf(ws, b2 + 1u64);
+                if (y1 > y) != (y2 > y) {
+                    let xint = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+                    if x < xint {
+                        crossings = crossings + 1i64;
+                        if y2 > y1 {
+                            winding = winding + 1i64;
+                        } else if y2 < y1 {
+                            winding = winding - 1i64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    HitCount { winding: winding, crossings: crossings }
+}
+
+fn hit_from_sample(sample: HitCount, even_odd: bool) -> bool {
+    if even_odd {
+        (sample.crossings % 2i64) != 0i64
+    } else {
+        sample.winding != 0i64
+    }
+}
+
+// ---- Path exports ----------------------------------------------------------
+
+@export("parse_svg_path")
+pub fn parse_svg_path(mut ws: [u64], data: [u8]) -> u64 {
+    parse_path_impl(mut ws, data)
+}
+
+@export("parse_path")
+pub fn parse_path(mut ws: [u64], data: [u8]) -> u64 {
+    parse_path_impl(mut ws, data)
+}
+
+@export("path_command_count")
+pub fn path_command_count(mut ws: [u64], data: [u8]) -> u64 {
+    parse_for_query(mut ws, data)
+}
+
+@export("path_subpath_count")
+pub fn path_subpath_count(mut ws: [u64], data: [u8]) -> u64 {
+    parse_for_query(mut ws, data);
+    getf(ws, SUB_COUNT).to_u64()
+}
+
+@export("path_point_count")
+pub fn path_point_count(mut ws: [u64], data: [u8]) -> u64 {
+    parse_for_query(mut ws, data);
+    getf(ws, PT_COUNT).to_u64()
+}
+
+@export("path_min_x")
+pub fn path_min_x(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, MIN_X)
+}
+
+@export("path_min_y")
+pub fn path_min_y(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, MIN_Y)
+}
+
+@export("path_max_x")
+pub fn path_max_x(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, MAX_X)
+}
+
+@export("path_max_y")
+pub fn path_max_y(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, MAX_Y)
+}
+
+@export("path_width")
+pub fn path_width(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, MAX_X) - getf(ws, MIN_X)
+}
+
+@export("path_height")
+pub fn path_height(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, MAX_Y) - getf(ws, MIN_Y)
+}
+
+@export("path_length")
+pub fn path_length(mut ws: [u64], data: [u8]) -> f64 {
+    parse_for_query(mut ws, data);
+    getf(ws, LENGTH)
+}
+
+@export("path_hit")
+pub fn path_hit(mut ws: [u64], data: [u8], x: f64, y: f64, even_odd: bool) -> bool {
+    parse_for_query(mut ws, data);
+    hit_from_sample(hit_sample(ws, x, y), even_odd)
+}
+
+@export("point_in_path")
+pub fn point_in_path(mut ws: [u64], data: [u8], x: f64, y: f64, even_odd: bool) -> bool {
+    parse_for_query(mut ws, data);
+    hit_from_sample(hit_sample(ws, x, y), even_odd)
+}
+
+@export("contains_point")
+pub fn contains_point(mut ws: [u64], data: [u8], x: f64, y: f64, even_odd: bool) -> bool {
+    parse_for_query(mut ws, data);
+    hit_from_sample(hit_sample(ws, x, y), even_odd)
+}
+
+@export("path_winding")
+pub fn path_winding(mut ws: [u64], data: [u8], x: f64, y: f64) -> i64 {
+    parse_for_query(mut ws, data);
+    hit_sample(ws, x, y).winding
+}
+
+@export("point_in_parsed")
+pub fn point_in_parsed(ws: [u64], x: f64, y: f64, even_odd: bool) -> bool {
+    hit_from_sample(hit_sample(ws, x, y), even_odd)
+}
+
+@export("parsed_command_count")
+pub fn parsed_command_count(ws: [u64]) -> u64 {
+    getf(ws, CMD_COUNT).to_u64()
+}
+
+@export("parsed_subpath_count")
+pub fn parsed_subpath_count(ws: [u64]) -> u64 {
+    getf(ws, SUB_COUNT).to_u64()
+}
+
+@export("parsed_point_count")
+pub fn parsed_point_count(ws: [u64]) -> u64 {
+    getf(ws, PT_COUNT).to_u64()
+}
+
+@export("parsed_min_x")
+pub fn parsed_min_x(ws: [u64]) -> f64 {
+    getf(ws, MIN_X)
+}
+
+@export("parsed_min_y")
+pub fn parsed_min_y(ws: [u64]) -> f64 {
+    getf(ws, MIN_Y)
+}
+
+@export("parsed_max_x")
+pub fn parsed_max_x(ws: [u64]) -> f64 {
+    getf(ws, MAX_X)
+}
+
+@export("parsed_max_y")
+pub fn parsed_max_y(ws: [u64]) -> f64 {
+    getf(ws, MAX_Y)
+}
+
+@export("parsed_length")
+pub fn parsed_length(ws: [u64]) -> f64 {
+    getf(ws, LENGTH)
+}
+
+@export("flat_x")
+pub fn flat_x(ws: [u64], index: u64) -> f64 {
+    let count = getf(ws, PT_COUNT).to_u64();
+    if index < count {
+        getf(ws, FLAT + index * POINT_SLOTS)
+    } else {
+        0.0
+    }
+}
+
+@export("flat_y")
+pub fn flat_y(ws: [u64], index: u64) -> f64 {
+    let count = getf(ws, PT_COUNT).to_u64();
+    if index < count {
+        getf(ws, FLAT + index * POINT_SLOTS + 1u64)
+    } else {
+        0.0
+    }
+}
+
+// ---- CSS colors ------------------------------------------------------------
+
+fn byte_value(data: [u8], i: u64) -> u8 {
+    if i < data.len() { data[i] } else { 0u8 }
+}
+
+fn trim_left(data: [u8]) -> u64 {
+    let i = 0u64;
+    let n = data.len();
+    while i < n && is_space(data[i]) {
+        i = i + 1u64;
+    }
+    i
+}
+
+fn trim_right(data: [u8]) -> u64 {
+    let n = data.len();
+    while n > 0u64 && is_space(data[n - 1u64]) {
+        n = n - 1u64;
+    }
+    n
+}
+
+fn eq_name(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end - start != target.len() { return false }
+    for i in 0..target.len() {
+        let a = ascii_lower(data[start + i]);
+        if a != target.byte(i) { return false }
+    }
+    true
+}
+
+fn starts_with_ci(data: [u8], pos: u64, target: str) -> bool {
+    if pos + target.len() > data.len() { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[pos + i]) != target.byte(i) { return false }
+    }
+    true
+}
+
+fn hex_digit(c: u8) -> i64 {
+    let x = c.to_u64();
+    if x >= 48u64 && x <= 57u64 {
+        (x - 48u64).to_i64()
+    } else if x >= 65u64 && x <= 70u64 {
+        (x - 55u64).to_i64()
+    } else if x >= 97u64 && x <= 102u64 {
+        (x - 87u64).to_i64()
+    } else {
+        -1i64
+    }
+}
+
+fn hex_pair(data: [u8], i: u64) -> (u64, bool) {
+    let hi = hex_digit(data[i]);
+    let lo = hex_digit(data[i + 1u64]);
+    if hi < 0i64 || lo < 0i64 {
+        (0u64, false)
+    } else {
+        ((hi.to_u64() * 16u64 + lo.to_u64()) & 255u64, true)
+    }
+}
+
+fn pack_rgba_raw(r: u64, g: u64, b: u64, a: u64) -> u64 {
+    ((r & 255u64) * 16777216u64) + ((g & 255u64) * 65536u64) +
+        ((b & 255u64) * 256u64) + (a & 255u64)
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn clamp_channel(v: f64) -> u64 {
+    let c = if v < 0.0 { 0.0 } else if v > 255.0 { 255.0 } else { v };
+    (c + 0.500000001).floor().to_u64() & 255u64
+}
+
+fn clamp_alpha(a: f64) -> u64 {
+    (clamp01(a) * 255.0 + 0.500000001).floor().to_u64() & 255u64
+}
+
+fn parse_hex_color(data: [u8], start: u64, end: u64) -> u64 {
+    let n = end - start;
+    if start >= end || data[start] != 35u8 { return INVALID_COLOR };
+    let len = n;
+    if len == 4u64 {
+        let r = hex_digit(data[start + 1u64]);
+        let g = hex_digit(data[start + 2u64]);
+        let b = hex_digit(data[start + 3u64]);
+        if r < 0i64 || g < 0i64 || b < 0i64 { return INVALID_COLOR };
+        let rr = r.to_u64() * 17u64;
+        let gg = g.to_u64() * 17u64;
+        let bb = b.to_u64() * 17u64;
+        return pack_rgba_raw(rr, gg, bb, 255u64);
+    } else if len == 5u64 {
+        let r = hex_digit(data[start + 1u64]);
+        let g = hex_digit(data[start + 2u64]);
+        let b = hex_digit(data[start + 3u64]);
+        let a = hex_digit(data[start + 4u64]);
+        if r < 0i64 || g < 0i64 || b < 0i64 || a < 0i64 { return INVALID_COLOR };
+        return pack_rgba_raw(r.to_u64() * 17u64, g.to_u64() * 17u64,
+            b.to_u64() * 17u64, a.to_u64() * 17u64);
+    } else if len == 7u64 {
+        let (r, okr) = hex_pair(data, start + 1u64);
+        let (g, okg) = hex_pair(data, start + 3u64);
+        let (b, okb) = hex_pair(data, start + 5u64);
+        if !okr || !okg || !okb { return INVALID_COLOR };
+        return pack_rgba_raw(r, g, b, 255u64);
+    } else if len == 9u64 {
+        let (r, okr) = hex_pair(data, start + 1u64);
+        let (g, okg) = hex_pair(data, start + 3u64);
+        let (b, okb) = hex_pair(data, start + 5u64);
+        let (a, oka) = hex_pair(data, start + 7u64);
+        if !okr || !okg || !okb || !oka { return INVALID_COLOR };
+        return pack_rgba_raw(r, g, b, a);
+    }
+    INVALID_COLOR
+}
+
+fn parse_component(data: [u8], pos: u64) -> Comp {
+    let i = skip_sep(data, pos);
+    let n = data.len();
+    while i < n && data[i] == 47u8 {
+        i = skip_space(data, i + 1u64);
+    }
+    let num = parse_number(data, i);
+    if !num.ok {
+        return Comp { v: 0.0, next: pos, ok: false, percent: false };
+    }
+    let j = num.next;
+    let pct = j < n && data[j] == 37u8;
+    if pct { j = j + 1u64 };
+    Comp { v: num.v, next: j, ok: true, percent: pct }
+}
+
+fn hue_to_rgb(p: f64, q: f64, t_in: f64) -> f64 {
+    let t = t_in;
+    if t < 0.0 { t = t + 1.0 };
+    if t > 1.0 { t = t - 1.0 };
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+fn hsl_values_to_packed(h_deg: f64, s_in: f64, l_in: f64, alpha: f64) -> u64 {
+    let s = clamp01(s_in);
+    let l = clamp01(l_in);
+    let h0 = h_deg - (h_deg / 360.0).trunc() * 360.0;
+    let h = if h0 < 0.0 { h0 + 360.0 } else { h0 } / 360.0;
+    let r: f64 = 0.0;
+    let g: f64 = 0.0;
+    let b: f64 = 0.0;
+    if s == 0.0 {
+        r = l;
+        g = l;
+        b = l;
+    } else {
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let p = 2.0 * l - q;
+        r = hue_to_rgb(p, q, h + 1.0 / 3.0);
+        g = hue_to_rgb(p, q, h);
+        b = hue_to_rgb(p, q, h - 1.0 / 3.0);
+    }
+    pack_rgba_raw(clamp_channel(r * 255.0), clamp_channel(g * 255.0),
+        clamp_channel(b * 255.0), clamp_alpha(alpha))
+}
+
+fn parse_rgb_function(data: [u8], start: u64, close: u64) -> u64 {
+    let t1 = parse_component(data, start);
+    if !t1.ok { return INVALID_COLOR };
+    let t2 = parse_component(data, t1.next);
+    if !t2.ok { return INVALID_COLOR };
+    let t3 = parse_component(data, t2.next);
+    if !t3.ok { return INVALID_COLOR };
+    let r = if t1.percent { t1.v * 2.55 } else { t1.v };
+    let g = if t2.percent { t2.v * 2.55 } else { t2.v };
+    let b = if t3.percent { t3.v * 2.55 } else { t3.v };
+    let alpha: f64 = 1.0;
+    let i = skip_sep(data, t3.next);
+    if i < close {
+        let i2 = if data[i] == 47u8 {
+            skip_sep(data, i + 1u64)
+        } else {
+            i
+        };
+        let ta = parse_number(data, i2);
+        if !ta.ok { return INVALID_COLOR };
+        let j = ta.next;
+        let pct = j < data.len() && data[j] == 37u8;
+        let a = if pct { ta.v / 100.0 } else { ta.v };
+        alpha = clamp01(a);
+        i = skip_sep(data, if pct { j + 1u64 } else { j });
+    } else {
+        i = skip_sep(data, t3.next);
+    }
+    if i != close { return INVALID_COLOR };
+    pack_rgba_raw(clamp_channel(r), clamp_channel(g), clamp_channel(b), clamp_alpha(alpha))
+}
+
+fn parse_angle_degrees(data: [u8], pos: u64) -> Num {
+    let num = parse_number(data, pos);
+    if !num.ok { return num };
+    let i = num.next;
+    if starts_with_ci(data, i, "deg") {
+        return Num { v: num.v, next: i + 3u64, ok: true };
+    } else if starts_with_ci(data, i, "grad") {
+        return Num { v: num.v * 0.9, next: i + 4u64, ok: true };
+    } else if starts_with_ci(data, i, "rad") {
+        return Num { v: num.v / DEG, next: i + 3u64, ok: true };
+    } else if starts_with_ci(data, i, "turn") {
+        return Num { v: num.v * 360.0, next: i + 4u64, ok: true };
+    }
+    num
+}
+
+fn parse_hsl_function(data: [u8], start: u64, close: u64) -> u64 {
+    let th = parse_angle_degrees(data, skip_sep(data, start));
+    if !th.ok { return INVALID_COLOR };
+    let ts = parse_component(data, th.next);
+    if !ts.ok { return INVALID_COLOR };
+    let tl = parse_component(data, ts.next);
+    if !tl.ok { return INVALID_COLOR };
+    let s = ts.v / 100.0;
+    let l = tl.v / 100.0;
+    let alpha: f64 = 1.0;
+    let i = skip_sep(data, tl.next);
+    if i < close {
+        let i2 = if data[i] == 47u8 {
+            skip_sep(data, i + 1u64)
+        } else {
+            i
+        };
+        let ta = parse_number(data, i2);
+        if !ta.ok { return INVALID_COLOR };
+        let j = ta.next;
+        let pct = j < data.len() && data[j] == 37u8;
+        let a = if pct { ta.v / 100.0 } else { ta.v };
+        alpha = clamp01(a);
+        i = skip_sep(data, if pct { j + 1u64 } else { j });
+    } else {
+        i = skip_sep(data, tl.next);
+    }
+    if i != close { return INVALID_COLOR };
+    hsl_values_to_packed(th.v, s, l, alpha)
+}
+
+fn named_color(data: [u8], start: u64, end: u64) -> u64 {
+    if eq_name(data, start, end, "transparent") { return 0u64 }
+    if eq_name(data, start, end, "aliceblue") { return 0xf0f8ffffu64 }
+    else if eq_name(data, start, end, "antiquewhite") { return 0xfaebd7ffu64 }
+    else if eq_name(data, start, end, "aqua") { return 0x00ffffffu64 }
+    else if eq_name(data, start, end, "aquamarine") { return 0x7fffd4ffu64 }
+    else if eq_name(data, start, end, "azure") { return 0xf0ffffffu64 }
+    else if eq_name(data, start, end, "beige") { return 0xf5f5dcffu64 }
+    else if eq_name(data, start, end, "bisque") { return 0xffe4c4ffu64 }
+    else if eq_name(data, start, end, "black") { return 0x000000ffu64 }
+    else if eq_name(data, start, end, "blanchedalmond") { return 0xffebcdffu64 }
+    else if eq_name(data, start, end, "blue") { return 0x0000ffffu64 }
+    else if eq_name(data, start, end, "blueviolet") { return 0x8a2be2ffu64 }
+    else if eq_name(data, start, end, "brown") { return 0xa52a2affu64 }
+    else if eq_name(data, start, end, "burlywood") { return 0xdeb887ffu64 }
+    else if eq_name(data, start, end, "cadetblue") { return 0x5f9ea0ffu64 }
+    else if eq_name(data, start, end, "chartreuse") { return 0x7fff00ffu64 }
+    else if eq_name(data, start, end, "chocolate") { return 0xd2691effu64 }
+    else if eq_name(data, start, end, "coral") { return 0xff7f50ffu64 }
+    else if eq_name(data, start, end, "cornflowerblue") { return 0x6495edffu64 }
+    else if eq_name(data, start, end, "cornsilk") { return 0xfff8dcffu64 }
+    else if eq_name(data, start, end, "crimson") { return 0xdc143cffu64 }
+    else if eq_name(data, start, end, "cyan") { return 0x00ffffffu64 }
+    else if eq_name(data, start, end, "darkblue") { return 0x00008bffu64 }
+    else if eq_name(data, start, end, "darkcyan") { return 0x008b8bffu64 }
+    else if eq_name(data, start, end, "darkgoldenrod") { return 0xb8860bffu64 }
+    else if eq_name(data, start, end, "darkgray") { return 0xa9a9a9ffu64 }
+    else if eq_name(data, start, end, "darkgreen") { return 0x006400ffu64 }
+    else if eq_name(data, start, end, "darkgrey") { return 0xa9a9a9ffu64 }
+    else if eq_name(data, start, end, "darkkhaki") { return 0xbdb76bffu64 }
+    else if eq_name(data, start, end, "darkmagenta") { return 0x8b008bffu64 }
+    else if eq_name(data, start, end, "darkolivegreen") { return 0x556b2fffu64 }
+    else if eq_name(data, start, end, "darkorange") { return 0xff8c00ffu64 }
+    else if eq_name(data, start, end, "darkorchid") { return 0x9932ccffu64 }
+    else if eq_name(data, start, end, "darkred") { return 0x8b0000ffu64 }
+    else if eq_name(data, start, end, "darksalmon") { return 0xe9967affu64 }
+    else if eq_name(data, start, end, "darkseagreen") { return 0x8fbc8fffu64 }
+    else if eq_name(data, start, end, "darkslateblue") { return 0x483d8bffu64 }
+    else if eq_name(data, start, end, "darkslategray") { return 0x2f4f4fffu64 }
+    else if eq_name(data, start, end, "darkslategrey") { return 0x2f4f4fffu64 }
+    else if eq_name(data, start, end, "darkturquoise") { return 0x00ced1ffu64 }
+    else if eq_name(data, start, end, "darkviolet") { return 0x9400d3ffu64 }
+    else if eq_name(data, start, end, "deeppink") { return 0xff1493ffu64 }
+    else if eq_name(data, start, end, "deepskyblue") { return 0x00bfffffu64 }
+    else if eq_name(data, start, end, "dimgray") { return 0x696969ffu64 }
+    else if eq_name(data, start, end, "dimgrey") { return 0x696969ffu64 }
+    else if eq_name(data, start, end, "dodgerblue") { return 0x1e90ffffu64 }
+    else if eq_name(data, start, end, "firebrick") { return 0xb22222ffu64 }
+    else if eq_name(data, start, end, "floralwhite") { return 0xfffaf0ffu64 }
+    else if eq_name(data, start, end, "forestgreen") { return 0x228b22ffu64 }
+    else if eq_name(data, start, end, "fuchsia") { return 0xff00ffffu64 }
+    else if eq_name(data, start, end, "gainsboro") { return 0xdcdcdcffu64 }
+    else if eq_name(data, start, end, "ghostwhite") { return 0xf8f8ffffu64 }
+    else if eq_name(data, start, end, "gold") { return 0xffd700ffu64 }
+    else if eq_name(data, start, end, "goldenrod") { return 0xdaa520ffu64 }
+    else if eq_name(data, start, end, "gray") { return 0x808080ffu64 }
+    else if eq_name(data, start, end, "green") { return 0x008000ffu64 }
+    else if eq_name(data, start, end, "greenyellow") { return 0xadff2fffu64 }
+    else if eq_name(data, start, end, "grey") { return 0x808080ffu64 }
+    else if eq_name(data, start, end, "honeydew") { return 0xf0fff0ffu64 }
+    else if eq_name(data, start, end, "hotpink") { return 0xff69b4ffu64 }
+    else if eq_name(data, start, end, "indianred") { return 0xcd5c5cffu64 }
+    else if eq_name(data, start, end, "indigo") { return 0x4b0082ffu64 }
+    else if eq_name(data, start, end, "ivory") { return 0xfffff0ffu64 }
+    else if eq_name(data, start, end, "khaki") { return 0xf0e68cffu64 }
+    else if eq_name(data, start, end, "lavender") { return 0xe6e6faffu64 }
+    else if eq_name(data, start, end, "lavenderblush") { return 0xfff0f5ffu64 }
+    else if eq_name(data, start, end, "lawngreen") { return 0x7cfc00ffu64 }
+    else if eq_name(data, start, end, "lemonchiffon") { return 0xfffacdffu64 }
+    else if eq_name(data, start, end, "lightblue") { return 0xadd8e6ffu64 }
+    else if eq_name(data, start, end, "lightcoral") { return 0xf08080ffu64 }
+    else if eq_name(data, start, end, "lightcyan") { return 0xe0ffffffu64 }
+    else if eq_name(data, start, end, "lightgoldenrodyellow") { return 0xfafad2ffu64 }
+    else if eq_name(data, start, end, "lightgray") { return 0xd3d3d3ffu64 }
+    else if eq_name(data, start, end, "lightgreen") { return 0x90ee90ffu64 }
+    else if eq_name(data, start, end, "lightgrey") { return 0xd3d3d3ffu64 }
+    else if eq_name(data, start, end, "lightpink") { return 0xffb6c1ffu64 }
+    else if eq_name(data, start, end, "lightsalmon") { return 0xffa07affu64 }
+    else if eq_name(data, start, end, "lightseagreen") { return 0x20b2aaffu64 }
+    else if eq_name(data, start, end, "lightskyblue") { return 0x87cefaffu64 }
+    else if eq_name(data, start, end, "lightslategray") { return 0x778899ffu64 }
+    else if eq_name(data, start, end, "lightslategrey") { return 0x778899ffu64 }
+    else if eq_name(data, start, end, "lightsteelblue") { return 0xb0c4deffu64 }
+    else if eq_name(data, start, end, "lightyellow") { return 0xffffe0ffu64 }
+    else if eq_name(data, start, end, "lime") { return 0x00ff00ffu64 }
+    else if eq_name(data, start, end, "limegreen") { return 0x32cd32ffu64 }
+    else if eq_name(data, start, end, "linen") { return 0xfaf0e6ffu64 }
+    else if eq_name(data, start, end, "magenta") { return 0xff00ffffu64 }
+    else if eq_name(data, start, end, "maroon") { return 0x800000ffu64 }
+    else if eq_name(data, start, end, "mediumaquamarine") { return 0x66cdaaffu64 }
+    else if eq_name(data, start, end, "mediumblue") { return 0x0000cdffu64 }
+    else if eq_name(data, start, end, "mediumorchid") { return 0xba55d3ffu64 }
+    else if eq_name(data, start, end, "mediumpurple") { return 0x9370dbffu64 }
+    else if eq_name(data, start, end, "mediumseagreen") { return 0x3cb371ffu64 }
+    else if eq_name(data, start, end, "mediumslateblue") { return 0x7b68eeffu64 }
+    else if eq_name(data, start, end, "mediumspringgreen") { return 0x00fa9affu64 }
+    else if eq_name(data, start, end, "mediumturquoise") { return 0x48d1ccffu64 }
+    else if eq_name(data, start, end, "mediumvioletred") { return 0xc71585ffu64 }
+    else if eq_name(data, start, end, "midnightblue") { return 0x191970ffu64 }
+    else if eq_name(data, start, end, "mintcream") { return 0xf5fffaffu64 }
+    else if eq_name(data, start, end, "mistyrose") { return 0xffe4e1ffu64 }
+    else if eq_name(data, start, end, "moccasin") { return 0xffe4b5ffu64 }
+    else if eq_name(data, start, end, "navajowhite") { return 0xffdeadffu64 }
+    else if eq_name(data, start, end, "navy") { return 0x000080ffu64 }
+    else if eq_name(data, start, end, "oldlace") { return 0xfdf5e6ffu64 }
+    else if eq_name(data, start, end, "olive") { return 0x808000ffu64 }
+    else if eq_name(data, start, end, "olivedrab") { return 0x6b8e23ffu64 }
+    else if eq_name(data, start, end, "orange") { return 0xffa500ffu64 }
+    else if eq_name(data, start, end, "orangered") { return 0xff4500ffu64 }
+    else if eq_name(data, start, end, "orchid") { return 0xda70d6ffu64 }
+    else if eq_name(data, start, end, "palegoldenrod") { return 0xeee8aaffu64 }
+    else if eq_name(data, start, end, "palegreen") { return 0x98fb98ffu64 }
+    else if eq_name(data, start, end, "paleturquoise") { return 0xafeeeeffu64 }
+    else if eq_name(data, start, end, "palevioletred") { return 0xdb7093ffu64 }
+    else if eq_name(data, start, end, "papayawhip") { return 0xffefd5ffu64 }
+    else if eq_name(data, start, end, "peachpuff") { return 0xffdab9ffu64 }
+    else if eq_name(data, start, end, "peru") { return 0xcd853fffu64 }
+    else if eq_name(data, start, end, "pink") { return 0xffc0cbffu64 }
+    else if eq_name(data, start, end, "plum") { return 0xdda0ddffu64 }
+    else if eq_name(data, start, end, "powderblue") { return 0xb0e0e6ffu64 }
+    else if eq_name(data, start, end, "purple") { return 0x800080ffu64 }
+    else if eq_name(data, start, end, "rebeccapurple") { return 0x663399ffu64 }
+    else if eq_name(data, start, end, "red") { return 0xff0000ffu64 }
+    else if eq_name(data, start, end, "rosybrown") { return 0xbc8f8fffu64 }
+    else if eq_name(data, start, end, "royalblue") { return 0x4169e1ffu64 }
+    else if eq_name(data, start, end, "saddlebrown") { return 0x8b4513ffu64 }
+    else if eq_name(data, start, end, "salmon") { return 0xfa8072ffu64 }
+    else if eq_name(data, start, end, "sandybrown") { return 0xf4a460ffu64 }
+    else if eq_name(data, start, end, "seagreen") { return 0x2e8b57ffu64 }
+    else if eq_name(data, start, end, "seashell") { return 0xfff5eeffu64 }
+    else if eq_name(data, start, end, "sienna") { return 0xa0522dffu64 }
+    else if eq_name(data, start, end, "silver") { return 0xc0c0c0ffu64 }
+    else if eq_name(data, start, end, "skyblue") { return 0x87ceebffu64 }
+    else if eq_name(data, start, end, "slateblue") { return 0x6a5acdffu64 }
+    else if eq_name(data, start, end, "slategray") { return 0x708090ffu64 }
+    else if eq_name(data, start, end, "slategrey") { return 0x708090ffu64 }
+    else if eq_name(data, start, end, "snow") { return 0xfffafaffu64 }
+    else if eq_name(data, start, end, "springgreen") { return 0x00ff7fffu64 }
+    else if eq_name(data, start, end, "steelblue") { return 0x4682b4ffu64 }
+    else if eq_name(data, start, end, "tan") { return 0xd2b48cffu64 }
+    else if eq_name(data, start, end, "teal") { return 0x008080ffu64 }
+    else if eq_name(data, start, end, "thistle") { return 0xd8bfd8ffu64 }
+    else if eq_name(data, start, end, "tomato") { return 0xff6347ffu64 }
+    else if eq_name(data, start, end, "turquoise") { return 0x40e0d0ffu64 }
+    else if eq_name(data, start, end, "violet") { return 0xee82eeffu64 }
+    else if eq_name(data, start, end, "wheat") { return 0xf5deb3ffu64 }
+    else if eq_name(data, start, end, "white") { return 0xffffffffu64 }
+    else if eq_name(data, start, end, "whitesmoke") { return 0xf5f5f5ffu64 }
+    else if eq_name(data, start, end, "yellow") { return 0xffff00ffu64 }
+    else if eq_name(data, start, end, "yellowgreen") { return 0x9acd32ffu64 }
+    INVALID_COLOR
+}
+
+fn parse_color_raw(data: [u8]) -> u64 {
+    let start = trim_left(data);
+    let end = trim_right(data);
+    if start >= end { return INVALID_COLOR };
+    if data[start] == 35u8 {
+        return parse_hex_color(data, start, end);
+    }
+    // Functional forms: rgb(), rgba(), hsl(), hsla().
+    let p = start;
+    while p < end && is_alpha(data[p]) {
+        p = p + 1u64;
+    }
+    if p > start && p < end && data[p] == 40u8 {
+        let q = p + 1u64;
+        while q < end && is_space(data[q]) {
+            q = q + 1u64;
+        }
+        if end == 0u64 || data[end - 1u64] != 41u8 { return INVALID_COLOR };
+        let close = end - 1u64;
+        if p - start == 3u64 && eq_name(data, start, p, "rgb") {
+            return parse_rgb_function(data, q, close);
+        } else if p - start == 4u64 && eq_name(data, start, p, "rgba") {
+            return parse_rgb_function(data, q, close);
+        } else if p - start == 3u64 && eq_name(data, start, p, "hsl") {
+            return parse_hsl_function(data, q, close);
+        } else if p - start == 4u64 && eq_name(data, start, p, "hsla") {
+            return parse_hsl_function(data, q, close);
+        }
+        return INVALID_COLOR;
+    }
+    named_color(data, start, end)
+}
+
+@export("parse_color")
+pub fn parse_color(data: [u8]) -> u64 {
+    let raw = parse_color_raw(data);
+    if raw == INVALID_COLOR { 0u64 } else { raw }
+}
+
+@export("color_parse")
+pub fn color_parse(data: [u8]) -> u64 {
+    let raw = parse_color_raw(data);
+    if raw == INVALID_COLOR { 0u64 } else { raw }
+}
+
+@export("parse_css_color")
+pub fn parse_css_color(data: [u8]) -> u64 {
+    let raw = parse_color_raw(data);
+    if raw == INVALID_COLOR { 0u64 } else { raw }
+}
+
+@export("color_valid")
+pub fn color_valid(data: [u8]) -> bool {
+    parse_color_raw(data) != INVALID_COLOR
+}
+
+@export("color_r")
+pub fn color_r(packed: u64) -> u64 {
+    (packed / 16777216u64) & 255u64
+}
+
+@export("color_g")
+pub fn color_g(packed: u64) -> u64 {
+    (packed / 65536u64) & 255u64
+}
+
+@export("color_b")
+pub fn color_b(packed: u64) -> u64 {
+    (packed / 256u64) & 255u64
+}
+
+@export("color_a")
+pub fn color_a(packed: u64) -> u64 {
+    packed & 255u64
+}
+
+@export("color_alpha")
+pub fn color_alpha(packed: u64) -> f64 {
+    (packed & 255u64).to_f64() / 255.0
+}
+
+@export("pack_rgba")
+pub fn pack_rgba(r: u64, g: u64, b: u64, a: u64) -> u64 {
+    pack_rgba_raw(r, g, b, a)
+}
+
+@export("pack_rgbf")
+pub fn pack_rgbf(r: f64, g: f64, b: f64, a: f64) -> u64 {
+    pack_rgba_raw(clamp_channel(clamp01(r) * 255.0),
+        clamp_channel(clamp01(g) * 255.0),
+        clamp_channel(clamp01(b) * 255.0), clamp_alpha(a))
+}
+
+fn powf_pos(base: f64, exponent: f64) -> f64 {
+    if base <= 0.0 { return 0.0 };
+    (base.ln() * exponent).exp()
+}
+
+@export("srgb_to_linear")
+pub fn srgb_to_linear(c: f64) -> f64 {
+    let v = clamp01(c);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        powf_pos((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+@export("linear_to_srgb")
+pub fn linear_to_srgb(c: f64) -> f64 {
+    let v = clamp01(c);
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * powf_pos(v, 1.0 / 2.4) - 0.055
+    }
+}
+
+@export("srgb_byte_to_linear")
+pub fn srgb_byte_to_linear(byte: u64) -> f64 {
+    let b = if byte > 255u64 { 255u64 } else { byte };
+    let c = b.to_f64() / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        powf_pos((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+@export("linear_to_srgb_byte")
+pub fn linear_to_srgb_byte(c: f64) -> u64 {
+    let v = clamp01(c);
+    let s = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * powf_pos(v, 1.0 / 2.4) - 0.055
+    };
+    clamp_channel(s * 255.0)
+}
+
+@export("relative_luminance")
+pub fn relative_luminance(packed: u64) -> f64 {
+    let r = srgb_byte_to_linear(color_r(packed));
+    let g = srgb_byte_to_linear(color_g(packed));
+    let b = srgb_byte_to_linear(color_b(packed));
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+@export("color_luminance")
+pub fn color_luminance(packed: u64) -> f64 {
+    let r = srgb_byte_to_linear(color_r(packed));
+    let g = srgb_byte_to_linear(color_g(packed));
+    let b = srgb_byte_to_linear(color_b(packed));
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+@export("contrast_ratio")
+pub fn contrast_ratio(a: u64, b: u64) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let hi = if la > lb { la } else { lb };
+    let lo = if la > lb { lb } else { la };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+@export("hsl_pack")
+pub fn hsl_pack(h: f64, s: f64, l: f64) -> u64 {
+    hsl_values_to_packed(h, s, l, 1.0)
+}
+
+@export("mix_color")
+pub fn mix_color(a: u64, b: u64, t_in: f64) -> u64 {
+    let t = clamp01(t_in);
+    let u = 1.0 - t;
+    let r = (color_r(a).to_f64() * u + color_r(b).to_f64() * t + 0.5).floor().to_u64();
+    let g = (color_g(a).to_f64() * u + color_g(b).to_f64() * t + 0.5).floor().to_u64();
+    let bl = (color_b(a).to_f64() * u + color_b(b).to_f64() * t + 0.5).floor().to_u64();
+    let al = (color_a(a).to_f64() * u + color_a(b).to_f64() * t + 0.5).floor().to_u64();
+    pack_rgba_raw(r, g, bl, al)
+}
+
+// ---- 2D affine transforms --------------------------------------------------
+
+fn put_identity(mut ws: [u64]) {
+    putf(mut ws, 0u64, 1.0);
+    putf(mut ws, 1u64, 0.0);
+    putf(mut ws, 2u64, 0.0);
+    putf(mut ws, 3u64, 1.0);
+    putf(mut ws, 4u64, 0.0);
+    putf(mut ws, 5u64, 0.0);
+}
+
+fn mat_compose(mut ws: [u64], ta: f64, tb: f64, tc: f64, td: f64,
+    te: f64, tf: f64) {
+    let a = getf(ws, 0u64);
+    let b = getf(ws, 1u64);
+    let c = getf(ws, 2u64);
+    let d = getf(ws, 3u64);
+    let e = getf(ws, 4u64);
+    let f = getf(ws, 5u64);
+    putf(mut ws, 0u64, a * ta + c * tb);
+    putf(mut ws, 1u64, b * ta + d * tb);
+    putf(mut ws, 2u64, a * tc + c * td);
+    putf(mut ws, 3u64, b * tc + d * td);
+    putf(mut ws, 4u64, a * te + c * tf + e);
+    putf(mut ws, 5u64, b * te + d * tf + f);
+}
+
+fn range_eq_ci(data: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if ascii_lower(data[start + i]) != ascii_lower(target.byte(i)) { return false }
+    }
+    true
+}
+
+fn parse_transform_body(mut ws: [u64], data: [u8]) -> bool {
+    put_identity(mut ws);
+    let len = data.len();
+    let i = skip_sep(data, 0u64);
+    let ok = true;
+    while i < len {
+        i = skip_sep(data, i);
+        if i >= len { break };
+        let start = i;
+        while i < len && is_alpha(data[i]) {
+            i = i + 1u64;
+        }
+        let end = i;
+        if end == start {
+            ok = false;
+            break;
+        }
+        i = skip_space(data, i);
+        if i >= len || data[i] != 40u8 {
+            ok = false;
+            break;
+        }
+        i = skip_space(data, i + 1u64);
+        let close = false;
+        if range_eq_ci(data, start, end, "translate") {
+            let tx = parse_number(data, i);
+            if !tx.ok {
+                ok = false;
+                break;
+            }
+            i = skip_sep(data, tx.next);
+            let ty: f64 = 0.0;
+            if i < len && data[i] != 41u8 {
+                let ny = parse_number(data, i);
+                if !ny.ok {
+                    ok = false;
+                    break;
+                }
+                ty = ny.v;
+                i = skip_sep(data, ny.next);
+            }
+            if i >= len || data[i] != 41u8 {
+                ok = false;
+                break;
+            }
+            i = i + 1u64;
+            mat_compose(mut ws, 1.0, 0.0, 0.0, 1.0, tx.v, ty);
+        } else if range_eq_ci(data, start, end, "scale") {
+            let sx = parse_number(data, i);
+            if !sx.ok {
+                ok = false;
+                break;
+            }
+            i = skip_sep(data, sx.next);
+            let sy = sx.v;
+            if i < len && data[i] != 41u8 {
+                let ny = parse_number(data, i);
+                if !ny.ok {
+                    ok = false;
+                    break;
+                }
+                sy = ny.v;
+                i = skip_sep(data, ny.next);
+            }
+            if i >= len || data[i] != 41u8 {
+                ok = false;
+                break;
+            }
+            i = i + 1u64;
+            mat_compose(mut ws, sx.v, 0.0, 0.0, sy, 0.0, 0.0);
+        } else if range_eq_ci(data, start, end, "rotate") {
+            let ang = parse_angle_radians(data, i);
+            if !ang.ok {
+                ok = false;
+                break;
+            }
+            i = skip_sep(data, ang.next);
+            let ccx: f64 = 0.0;
+            let ccy: f64 = 0.0;
+            let has_center = i < len && data[i] != 41u8;
+            if has_center {
+                let nx = parse_number(data, i);
+                if !nx.ok {
+                    ok = false;
+                    break;
+                }
+                let ny = parse_number(data, nx.next);
+                if !ny.ok {
+                    ok = false;
+                    break;
+                }
+                ccx = nx.v;
+                ccy = ny.v;
+                i = skip_sep(data, ny.next);
+            }
+            if i >= len || data[i] != 41u8 {
+                ok = false;
+                break;
+            }
+            i = i + 1u64;
+            let co = ang.v.cos();
+            let si = ang.v.sin();
+            let te = if has_center { ccx - co * ccx + si * ccy } else { 0.0 };
+            let tf = if has_center { ccy - si * ccx - co * ccy } else { 0.0 };
+            mat_compose(mut ws, co, si, -si, co, te, tf);
+        } else if range_eq_ci(data, start, end, "skewX") || range_eq_ci(data, start, end, "skewY") {
+            let ang = parse_angle_radians(data, i);
+            if !ang.ok {
+                ok = false;
+                break;
+            }
+            i = skip_sep(data, ang.next);
+            if i >= len || data[i] != 41u8 {
+                ok = false;
+                break;
+            }
+            i = i + 1u64;
+            let t = ang.v.tan();
+            if range_eq_ci(data, start, end, "skewX") {
+                mat_compose(mut ws, 1.0, 0.0, t, 1.0, 0.0, 0.0);
+            } else {
+                mat_compose(mut ws, 1.0, t, 0.0, 1.0, 0.0, 0.0);
+            }
+        } else if range_eq_ci(data, start, end, "matrix") {
+            let n1 = parse_number(data, i);
+            if !n1.ok {
+                ok = false;
+                break;
+            }
+            let n2 = parse_number(data, n1.next);
+            if !n2.ok {
+                ok = false;
+                break;
+            }
+            let n3 = parse_number(data, n2.next);
+            if !n3.ok {
+                ok = false;
+                break;
+            }
+            let n4 = parse_number(data, n3.next);
+            if !n4.ok {
+                ok = false;
+                break;
+            }
+            let n5 = parse_number(data, n4.next);
+            if !n5.ok {
+                ok = false;
+                break;
+            }
+            let n6 = parse_number(data, n5.next);
+            if !n6.ok {
+                ok = false;
+                break;
+            }
+            i = skip_sep(data, n6.next);
+            if i >= len || data[i] != 41u8 {
+                ok = false;
+                break;
+            }
+            i = i + 1u64;
+            mat_compose(mut ws, n1.v, n2.v, n3.v, n4.v, n5.v, n6.v);
+        } else {
+            ok = false;
+            break;
+        }
+        let _unused = close;
+    }
+    if !ok {
+        put_identity(mut ws);
+        return false;
+    }
+    true
+}
+
+fn parse_angle_radians(data: [u8], pos: u64) -> Num {
+    let num = parse_number(data, pos);
+    if !num.ok { return num };
+    let i = num.next;
+    if starts_with_ci(data, i, "deg") {
+        return Num { v: num.v * DEG, next: i + 3u64, ok: true };
+    } else if starts_with_ci(data, i, "grad") {
+        return Num { v: num.v * DEG * 0.9, next: i + 4u64, ok: true };
+    } else if starts_with_ci(data, i, "rad") {
+        return Num { v: num.v, next: i + 3u64, ok: true };
+    } else if starts_with_ci(data, i, "turn") {
+        return Num { v: num.v * 2.0 * PI, next: i + 4u64, ok: true };
+    }
+    Num { v: num.v * DEG, next: i, ok: true }
+}
+
+@export("parse_svg_transform")
+pub fn parse_svg_transform(mut ws: [u64], data: [u8]) -> bool {
+    parse_transform_body(mut ws, data)
+}
+
+@export("parse_transform")
+pub fn parse_transform(mut ws: [u64], data: [u8]) -> bool {
+    parse_transform_body(mut ws, data)
+}
+
+@export("matrix_multiply")
+pub fn matrix_multiply(mut ws: [u64], a: f64, b: f64, c: f64, d: f64,
+    e: f64, f: f64, g: f64, h: f64, i: f64, j: f64, k: f64, l: f64) -> bool {
+    putf(mut ws, 0u64, a * g + c * h);
+    putf(mut ws, 1u64, b * g + d * h);
+    putf(mut ws, 2u64, a * i + c * j);
+    putf(mut ws, 3u64, b * i + d * j);
+    putf(mut ws, 4u64, a * k + c * l + e);
+    putf(mut ws, 5u64, b * k + d * l + f);
+    true
+}
+
+@export("matrix_invert")
+pub fn matrix_invert(mut ws: [u64], a: f64, b: f64, c: f64, d: f64,
+    e: f64, f: f64) -> bool {
+    let det = a * d - b * c;
+    if det.abs() <= 1e-12 {
+        put_identity(mut ws);
+        return false;
+    }
+    putf(mut ws, 0u64, d / det);
+    putf(mut ws, 1u64, -b / det);
+    putf(mut ws, 2u64, -c / det);
+    putf(mut ws, 3u64, a / det);
+    putf(mut ws, 4u64, (c * f - d * e) / det);
+    putf(mut ws, 5u64, (b * e - a * f) / det);
+    true
+}
+
+@export("matrix_identity")
+pub fn matrix_identity(mut ws: [u64]) -> bool {
+    put_identity(mut ws);
+    true
+}
+
+@export("matrix_determinant")
+pub fn matrix_determinant(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    a * d - b * c
+}
+
+@export("matrix_apply_x")
+pub fn matrix_apply_x(ws: [u64], x: f64, y: f64) -> f64 {
+    getf(ws, 0u64) * x + getf(ws, 2u64) * y + getf(ws, 4u64)
+}
+
+@export("matrix_apply_y")
+pub fn matrix_apply_y(ws: [u64], x: f64, y: f64) -> f64 {
+    getf(ws, 1u64) * x + getf(ws, 3u64) * y + getf(ws, 5u64)
+}
+
+@export("transform_x")
+pub fn transform_x(mut ws: [u64], data: [u8], x: f64, y: f64) -> f64 {
+    parse_transform_body(mut ws, data);
+    getf(ws, 0u64) * x + getf(ws, 2u64) * y + getf(ws, 4u64)
+}
+
+@export("transform_y")
+pub fn transform_y(mut ws: [u64], data: [u8], x: f64, y: f64) -> f64 {
+    parse_transform_body(mut ws, data);
+    getf(ws, 1u64) * x + getf(ws, 3u64) * y + getf(ws, 5u64)
+}

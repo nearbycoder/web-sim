@@ -1,0 +1,853 @@
+// Pure Blood RFC 6265 cookie parsing, matching, storage decisions and
+// serialization, ported from runtime/guest-cookies.mjs and tough-cookie rules.
+namespace runtime_helpers.cookies;
+
+const MAX_LINE: u64 = 4096u64;
+
+struct Cookie {
+    key: str,
+    value: str,
+    domain: str,
+    path: str,
+    same_site: str,
+    extensions: Vec<str>,
+    secure: bool,
+    http_only: bool,
+    host_only: bool,
+    path_is_default: bool,
+    has_max_age: bool,
+    max_age: i64,
+    has_expires: bool,
+    expires_ms: i64,
+    stored_at: i64,
+}
+
+fn empty_cookie() -> Cookie {
+    Cookie {
+        key: "", value: "", domain: "", path: "", same_site: "",
+        extensions: Vec.new<str>(), secure: false, http_only: false,
+        host_only: false, path_is_default: false,
+        has_max_age: false, max_age: 0i64,
+        has_expires: false, expires_ms: 0i64, stored_at: 0i64,
+    }
+}
+
+fn trim_ascii(s: str) -> str {
+    let a = 0u64;
+    let b = s.len();
+    while a < b {
+        let c = s.byte(a);
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { a = a + 1u64 } else { break }
+    };
+    while b > a {
+        let c = s.byte(b - 1u64);
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { b = b - 1u64 } else { break }
+    };
+    if a == 0u64 && b == s.len() { s.clone() } else { s[a..b].clone() }
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn lower_str(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    for i in 0..text.len() { out.push_byte(lower_byte(text.byte(i))) };
+    out.to_str() ?? ""
+}
+
+fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 0x20u8 { return true }
+    };
+    false
+}
+
+fn trim_terminator(s: str) -> str {
+    let cut = s.len();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 10u8 || c == 13u8 || c == 0u8 {
+            cut = i;
+            break
+        }
+    };
+    if cut >= s.len() { s.clone() } else { s[0..cut].clone() }
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn hex_value(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 65u8 + 10u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 97u8 + 10u8 }
+    else { 255u8 }
+}
+
+fn is_date_delim(c: u8) -> bool {
+    c == 9u8 || (c >= 0x20u8 && c <= 0x2fu8) || (c >= 0x3bu8 && c <= 0x40u8) ||
+        (c >= 0x5bu8 && c <= 0x60u8) || (c >= 0x7bu8 && c <= 0x7eu8)
+}
+
+fn parse_small_uint(s: str, start: u64, end: u64) -> i64 {
+    let v = 0i64;
+    for i in start..end { v = v * 10i64 + (s.byte(i) - 48u8).to_i64() };
+    v
+}
+
+fn month_index(s: str, start: u64) -> i64 {
+    if start + 3u64 > s.len() { return -1i64 }
+    let a = lower_byte(s.byte(start));
+    let b = lower_byte(s.byte(start + 1u64));
+    let c = lower_byte(s.byte(start + 2u64));
+    if (a == 106u8 && b == 97u8 && c == 110u8) { 0i64 }
+    else if (a == 102u8 && b == 101u8 && c == 98u8) { 1i64 }
+    else if (a == 109u8 && b == 97u8 && c == 114u8) { 2i64 }
+    else if (a == 97u8 && b == 112u8 && c == 114u8) { 3i64 }
+    else if (a == 109u8 && b == 97u8 && c == 121u8) { 4i64 }
+    else if (a == 106u8 && b == 117u8 && c == 110u8) { 5i64 }
+    else if (a == 106u8 && b == 117u8 && c == 108u8) { 6i64 }
+    else if (a == 97u8 && b == 117u8 && c == 103u8) { 7i64 }
+    else if (a == 115u8 && b == 101u8 && c == 112u8) { 8i64 }
+    else if (a == 111u8 && b == 99u8 && c == 116u8) { 9i64 }
+    else if (a == 110u8 && b == 111u8 && c == 118u8) { 10i64 }
+    else if (a == 100u8 && b == 101u8 && c == 99u8) { 11i64 }
+    else { -1i64 }
+}
+
+fn parse_time_token(token: str) -> Option<(i64, i64, i64)> {
+    let c1 = token.find(":") ?? token.len();
+    if c1 == 0u64 || c1 > 2u64 || c1 >= token.len() { return .None }
+    let rest = c1 + 1u64;
+    let c2_rel = token[rest..token.len()].find(":") ?? token.len();
+    if c2_rel >= token.len() - rest { return .None }
+    let c2 = rest + c2_rel;
+    if c2 - rest == 0u64 || c2 - rest > 2u64 { return .None }
+    let sec_start = c2 + 1u64;
+    let sec_end = sec_start;
+    while sec_end < token.len() && sec_end - sec_start < 2u64 && is_digit(token.byte(sec_end)) {
+        sec_end = sec_end + 1u64;
+    };
+    if sec_end == sec_start { return .None }
+    if sec_end < token.len() {
+        let next = token.byte(sec_end);
+        if is_digit(next) || next == 58u8 { return .None }
+    };
+    for i in 0..c1 { if !is_digit(token.byte(i)) { return .None } };
+    for i in rest..c2 { if !is_digit(token.byte(i)) { return .None } };
+    .Some((parse_small_uint(token, 0u64, c1),
+        parse_small_uint(token, rest, c2),
+        parse_small_uint(token, sec_start, sec_end)))
+}
+
+fn parse_day_token(token: str) -> Option<i64> {
+    if token.is_empty() || !is_digit(token.byte(0u64)) { return .None }
+    let count = if token.len() > 1u64 && is_digit(token.byte(1u64)) { 2u64 } else { 1u64 };
+    if count < token.len() {
+        let next = token.byte(count);
+        if is_digit(next) || next == 58u8 { return .None }
+    };
+    .Some(parse_small_uint(token, 0u64, count))
+}
+
+fn parse_year_token(token: str) -> Option<i64> {
+    let count = 0u64;
+    while count < token.len() && count < 4u64 && is_digit(token.byte(count)) {
+        count = count + 1u64;
+    };
+    if count < 2u64 { return .None }
+    if count < token.len() {
+        let next = token.byte(count);
+        if is_digit(next) || next == 58u8 { return .None }
+    };
+    .Some(parse_small_uint(token, 0u64, count))
+}
+
+fn is_leap(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1i64 { if is_leap(year) { 29i64 } else { 28i64 } }
+    else if month == 3i64 || month == 5i64 || month == 8i64 || month == 10i64 { 30i64 }
+    else { 31i64 }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - (if month <= 2i64 { 1i64 } else { 0i64 });
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 };
+    let yoe = y - era * 400i64;
+    let mp = month + (if month > 2i64 { -3i64 } else { 9i64 });
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64;
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy;
+    era * 146097i64 + doe - 719468i64
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468i64;
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 };
+    let doe = z - era * 146097i64;
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y_plus = yoe + era * 400i64;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp = (5i64 * doy + 2i64) / 153i64;
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 });
+    let y = y_plus + (if m <= 2i64 { 1i64 } else { 0i64 });
+    (y, m, d)
+}
+
+pub fn parse_date(input: str) -> Option<i64> {
+    if input.is_empty() { return .None }
+    let f_time = false;
+    let f_day = false;
+    let f_month = false;
+    let f_year = false;
+    let h = 0i64;
+    let mi = 0i64;
+    let se = 0i64;
+    let dd = 0i64;
+    let mm = -1i64;
+    let yy = 0i64;
+    let i = 0u64;
+    while i < input.len() {
+        let start = i;
+        while i < input.len() && !is_date_delim(input.byte(i)) { i = i + 1u64 };
+        if i > start {
+            let token = input[start..i].clone();
+            let matched = false;
+            if !f_time {
+                let t = parse_time_token(token.clone());
+                if t is .Some(v) {
+                    h = v.0;
+                    mi = v.1;
+                    se = v.2;
+                    f_time = true;
+                    matched = true;
+                }
+            };
+            if !matched && !f_day {
+                let d = parse_day_token(token.clone());
+                if d is .Some(v) { dd = v; f_day = true; matched = true }
+            };
+            if !matched && !f_month {
+                let mon = month_index(token.clone(), 0u64);
+                if mon >= 0i64 { mm = mon; f_month = true; matched = true }
+            };
+            if !matched && !f_year {
+                let y = parse_year_token(token.clone());
+                if y is .Some(v) { yy = v; f_year = true }
+            };
+        };
+        if i >= input.len() { break }
+        i = i + 1u64;
+    };
+    if !(f_time && f_day && f_month && f_year) { return .None };
+    let yr = if yy >= 70i64 && yy <= 99i64 { yy + 1900i64 }
+        else if yy >= 0i64 && yy <= 69i64 { yy + 2000i64 }
+        else { yy };
+    if dd < 1i64 || dd > 31i64 || yr < 1601i64 || h > 23i64 || mi > 59i64 || se > 59i64 { return .None };
+    if mm < 0i64 || mm > 11i64 { return .None }
+    if dd > days_in_month(yr, mm + 1i64) { return .None };
+    let days = days_from_civil(yr, mm + 1i64, dd);
+    let ms = (days * 86400i64 + h * 3600i64 + mi * 60i64 + se) * 1000i64;
+    .Some(ms)
+}
+
+fn pad2(mut out: std.bytes.Bytes, v: i64) {
+    if v < 10i64 { out.push_byte(48u8) };
+    out.push_u64(v.to_u64());
+}
+
+fn pad4(mut out: std.bytes.Bytes, v: i64) {
+    let div = 1000i64;
+    while div > 0i64 {
+        out.push_byte((48u8 + ((v / div) % 10i64).to_u8()));
+        div = div / 10i64;
+    };
+}
+
+pub fn format_date(ms: i64) -> str {
+    let days = ms / 86400000i64;
+    let rem = ms - days * 86400000i64;
+    let hour = rem / 3600000i64;
+    let minute = (rem % 3600000i64) / 60000i64;
+    let second = (rem % 60000i64) / 1000i64;
+    let (year, month, day) = civil_from_days(days);
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let wd_raw = (days + 4i64) % 7i64;
+    let wd = if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw };
+    let out = std.bytes.Bytes.with_capacity(32u64);
+    out.push_str(weekdays[wd.to_u64()]);
+    out.push_str(", ");
+    pad2(mut out, day);
+    out.push_byte(32u8);
+    out.push_str(months[(month - 1i64).to_u64()]);
+    out.push_byte(32u8);
+    pad4(mut out, year);
+    out.push_byte(32u8);
+    pad2(mut out, hour);
+    out.push_byte(58u8);
+    pad2(mut out, minute);
+    out.push_byte(58u8);
+    pad2(mut out, second);
+    out.push_str(" GMT");
+    out.to_str() ?? ""
+}
+
+pub fn format_iso(ms: i64) -> str {
+    let days = ms / 86400000i64;
+    let rem = ms - days * 86400000i64;
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3600000i64;
+    let minute = (rem % 3600000i64) / 60000i64;
+    let second = (rem % 60000i64) / 1000i64;
+    let out = std.bytes.Bytes.with_capacity(24u64);
+    pad4(mut out, year);
+    out.push_byte(45u8);
+    pad2(mut out, month);
+    out.push_byte(45u8);
+    pad2(mut out, day);
+    out.push_byte(84u8);
+    pad2(mut out, hour);
+    out.push_byte(58u8);
+    pad2(mut out, minute);
+    out.push_byte(58u8);
+    pad2(mut out, second);
+    out.push_str(".000Z");
+    out.to_str() ?? ""
+}
+
+fn parse_max_age(raw: str) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    let neg = raw.byte(0u64) == 45u8;
+    let start = if neg { 1u64 } else { 0u64 };
+    if start >= raw.len() { return .None }
+    for i in start..raw.len() { if !is_digit(raw.byte(i)) { return .None } };
+    let value = 0i64;
+    for i in start..raw.len() {
+        let d = (raw.byte(i) - 48u8).to_i64();
+        if value > 92233720368547757i64 { return .Some(if neg { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }) };
+        value = value * 10i64 + d;
+    };
+    if neg { .Some(0i64 - value) } else { .Some(value) }
+}
+
+pub fn parse_cookie(text: str) -> Option<Cookie> {
+    if text.is_empty() { return .None }
+    let trimmed = trim_ascii(text).clone();
+    if trimmed.is_empty() { return .None }
+    let first_semi = trimmed.find(";") ?? trimmed.len();
+    let pair = if first_semi < trimmed.len() { trimmed[0..first_semi].clone() } else { trimmed.clone() };
+    let pair_clean = trim_terminator(pair).clone();
+    let first_eq = pair_clean.find("=") ?? pair_clean.len();
+    if first_eq == 0u64 || first_eq >= pair_clean.len() { return .None }
+    let key = trim_ascii(pair_clean[0..first_eq].clone());
+    let value = trim_ascii(pair_clean[first_eq + 1u64..pair_clean.len()].clone());
+    if has_control(key) || has_control(value) { return .None };
+    let c = Cookie {
+        key, value, domain: "".clone(), path: "".clone(), same_site: "".clone(),
+        extensions: Vec.new<str>(), secure: false, http_only: false,
+        host_only: false, path_is_default: false,
+        has_max_age: false, max_age: 0i64,
+        has_expires: false, expires_ms: 0i64, stored_at: 0i64,
+    };
+    if first_semi >= trimmed.len() { return .Some(c) };
+    let rest = trim_ascii(trimmed[first_semi + 1u64..trimmed.len()].clone());
+    if rest.is_empty() { return .Some(c) };
+    let parts = rest.split(";");
+    for raw_part in parts {
+        let av = trim_ascii(raw_part.clone());
+        if av.is_empty() { continue }
+        let sep = av.find("=") ?? av.len();
+        let raw_key = if sep < av.len() { av[0..sep].clone() } else { av.clone() };
+        let raw_val = if sep < av.len() { av[sep + 1u64..av.len()].clone() } else { "".clone() };
+        let av_key = lower_str(trim_ascii(raw_key));
+        let av_val = if raw_val.is_empty() { raw_val.clone() } else { trim_ascii(raw_val) };
+        if av_key == "expires" {
+            if !av_val.is_empty() {
+                if parse_date(av_val) is .Some(ms) {
+                    c.has_expires = true;
+                    c.expires_ms = ms;
+                }
+            }
+        } else if av_key == "max-age" {
+            if !av_val.is_empty() {
+                if parse_max_age(av_val) is .Some(age) {
+                    c.has_max_age = true;
+                    c.max_age = age;
+                }
+            }
+        } else if av_key == "domain" {
+            if !av_val.is_empty() {
+                let clean_dom = trim_ascii(av_val.clone());
+                if !clean_dom.is_empty() && clean_dom.byte(0u64) == 46u8 {
+                    clean_dom = clean_dom[1u64..clean_dom.len()].clone();
+                };
+                if !clean_dom.is_empty() { c.domain = lower_str(clean_dom) }
+            }
+        } else if av_key == "path" {
+            if !av_val.is_empty() && av_val.byte(0u64) == 47u8 { c.path = av_val.clone() } else { c.path = "".clone() }
+        } else if av_key == "secure" {
+            c.secure = true;
+        } else if av_key == "httponly" {
+            c.http_only = true;
+        } else if av_key == "samesite" {
+            let v = lower_str(av_val.clone());
+            if v == "strict" || v == "lax" || v == "none" { c.same_site = v } else { c.same_site = "".clone() }
+        } else {
+            c.extensions.push(av.clone());
+        }
+    };
+    .Some(c)
+}
+
+pub fn canonical_domain(text: str) -> str {
+    let s = trim_ascii(text.clone());
+    let stripped = if !s.is_empty() && s.byte(0u64) == 46u8 { s[1u64..s.len()].clone() } else { s };
+    lower_str(stripped)
+}
+
+fn is_ipv4(host: str) -> bool {
+    let parts = 0u64;
+    let digits = 0u64;
+    let ok = true;
+    if host.is_empty() { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i);
+        if c == 46u8 {
+            if digits == 0u64 || digits > 3u64 { ok = false };
+            digits = 0u64;
+            parts = parts + 1u64;
+        } else if is_digit(c) {
+            digits = digits + 1u64;
+        } else {
+            ok = false;
+        }
+    };
+    ok && parts == 3u64 && digits > 0u64 && digits <= 3u64
+}
+
+pub fn domain_match(host: str, cookie_domain: str) -> bool {
+    if host.is_empty() || cookie_domain.is_empty() { return false }
+    let h = canonical_domain(host);
+    let d = canonical_domain(cookie_domain);
+    if h == d { return true }
+    if h.len() <= d.len() { return false }
+    if !h.ends_with(d.clone()) { return false }
+    let off = h.len() - d.len();
+    if off == 0u64 || h.byte(off - 1u64) != 46u8 { return false }
+    !is_ipv4(h)
+}
+
+pub fn path_match(req_path: str, cookie_path: str) -> bool {
+    if req_path == cookie_path { return true }
+    if !req_path.starts_with(cookie_path.clone()) { return false }
+    if cookie_path.is_empty() { return false }
+    if cookie_path.byte(cookie_path.len() - 1u64) == 47u8 { return true }
+    if req_path.len() > cookie_path.len() && req_path.byte(cookie_path.len()) == 47u8 { return true }
+    false
+}
+
+pub fn default_path(path: str) -> str {
+    if path.is_empty() || path.byte(0u64) != 47u8 { return "/".clone() }
+    if path == "/" { return path.clone() }
+    let last = 0u64;
+    let found = false;
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last = i; found = true }
+    };
+    if !found || last == 0u64 { "/".clone() } else { path[0..last].clone() }
+}
+
+fn secure_url(u: runtime_helpers.url.Url) -> bool {
+    u.valid && (u.scheme == "https" || u.scheme == "wss")
+}
+
+fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if lower_byte(s.byte(i)) != lower_byte(prefix.byte(i)) { return false }
+    };
+    true
+}
+
+fn host_matches_secure_host(c: Cookie) -> bool {
+    if !starts_with_ci(c.key.clone(), "__host-") { return true }
+    c.secure && c.host_only && c.path == "/" && !c.path_is_default
+}
+
+fn prefix_ok(c: Cookie) -> bool {
+    if !starts_with_ci(c.key.clone(), "__secure-") && !starts_with_ci(c.key.clone(), "__host-") { return true }
+    if !starts_with_ci(c.key.clone(), "__secure-") && !c.secure { return false }
+    if !starts_with_ci(c.key.clone(), "__host-") && !c.secure { return false }
+    host_matches_secure_host(c)
+}
+
+pub fn store_cookie(line: str, url: runtime_helpers.url.Url, now_ms: u64) -> Option<Cookie> {
+    if !url.valid || (url.scheme != "http" && url.scheme != "https") || url.hostname.is_empty() {
+        return .None
+    };
+    if line.len() > MAX_LINE { return .None }
+    let parsed = parse_cookie(line);
+    if parsed is .None { return .None };
+    let c = parsed.unwrap_or(empty_cookie());
+    let host = canonical_domain(url.hostname.clone());
+    if !c.domain.is_empty() {
+        if !domain_match(host.clone(), c.domain.clone()) { return .None };
+        c.host_only = false;
+    } else {
+        c.host_only = true;
+        c.domain = host;
+    };
+    if c.path.is_empty() || c.path.byte(0u64) != 47u8 {
+        c.path = default_path(url.pathname.clone());
+        c.path_is_default = true;
+    };
+    if c.secure && !secure_url(url.clone()) { return .None };
+    if !prefix_ok(c.clone()) { return .None };
+    if !c.domain.contains(".") && c.domain != "localhost" && c.domain != canonical_domain(url.hostname.clone()) {
+        return .None
+    };
+    c.stored_at = now_ms.to_i64();
+    .Some(c)
+}
+
+fn expired(c: Cookie, now_ms: u64) -> bool {
+    let now = now_ms.to_i64();
+    if c.has_max_age {
+        if c.max_age <= 0i64 { return true }
+        return now >= c.stored_at + c.max_age * 1000i64
+    };
+    if c.has_expires { return c.expires_ms <= now };
+    false
+}
+
+fn request_matches(c: Cookie, url: runtime_helpers.url.Url, now_ms: u64) -> bool {
+    if !url.valid || (url.scheme != "http" && url.scheme != "https") { return false }
+    let host = canonical_domain(url.hostname.clone());
+    if c.host_only {
+        if host != c.domain { return false }
+    } else if !domain_match(host, c.domain.clone()) {
+        return false
+    };
+    let path = runtime_helpers.url.decode_uri(url.pathname.clone()) ?? url.pathname.clone();
+    if !path_match(path, c.path.clone()) { return false };
+    if c.secure && !secure_url(url.clone()) { return false };
+    if expired(c.clone(), now_ms) { return false };
+    true
+}
+
+pub fn cookie_string(c: Cookie) -> str {
+    if !c.key.is_empty() { "${c.key}=${c.value}" } else { c.value.clone() }
+}
+
+pub fn to_string(c: Cookie) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_str(cookie_string(c.clone()));
+    if c.has_expires {
+        out.push_str("; Expires=");
+        out.push_str(format_date(c.expires_ms));
+    };
+    if c.has_max_age {
+        out.push_str("; Max-Age=");
+        out.push_i64(c.max_age);
+    };
+    if !c.domain.is_empty() && !c.host_only {
+        out.push_str("; Domain=");
+        out.push_str(c.domain.clone());
+    };
+    if !c.path.is_empty() {
+        out.push_str("; Path=");
+        out.push_str(c.path.clone());
+    };
+    if c.secure { out.push_str("; Secure") };
+    if c.http_only { out.push_str("; HttpOnly") };
+    if !c.same_site.is_empty() {
+        out.push_str("; SameSite=");
+        if c.same_site == "lax" { out.push_str("Lax") }
+        else if c.same_site == "strict" { out.push_str("Strict") }
+        else if c.same_site == "none" { out.push_str("None") }
+        else { out.push_str(c.same_site.clone()) };
+    };
+    for ext in c.extensions { out.push_str("; "); out.push_str(ext) };
+    out.to_str() ?? ""
+}
+
+pub fn split_lines(text: str) -> Vec<str> {
+    let result = Vec.new<str>();
+    let start = 0u64;
+    let i = 0u64;
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 10u8 || text.byte(i) == 13u8 {
+            if i > start { result.push(text[start..i].clone()) };
+            if i >= text.len() { break };
+            while i < text.len() && (text.byte(i) == 10u8 || text.byte(i) == 13u8) { i = i + 1u64 };
+            start = i;
+        } else {
+            i = i + 1u64;
+        }
+    };
+    result
+}
+
+fn store_lines(lines_text: str, set_url: runtime_helpers.url.Url, now_ms: u64) -> Vec<Cookie> {
+    let jar = Vec.new<Cookie>();
+    let lines = split_lines(lines_text);
+    for line in lines {
+        let stored = store_cookie(line.clone(), set_url.clone(), now_ms);
+        if stored is .Some(c) {
+            let cval = stored.unwrap_or(empty_cookie());
+            let found = jar.len();
+            let idx = 0u64;
+            while idx < jar.len() {
+                let old = jar[idx];
+                if old.domain == cval.domain && old.path == cval.path && old.key == cval.key {
+                    found = idx;
+                    break
+                };
+                idx = idx + 1u64;
+            };
+            if found < jar.len() {
+                std.mem.replace(mut jar[found], move cval);
+            } else {
+                jar.push(move cval);
+            }
+        }
+    };
+    jar
+}
+
+pub fn header(lines_text: str, set_url: runtime_helpers.url.Url, request_url: runtime_helpers.url.Url, now_ms: u64) -> str {
+    let jar = store_lines(lines_text, set_url, now_ms);
+    let picked = Vec.new<u64>();
+    for i in 0..jar.len() {
+        if request_matches(jar[i].clone(), request_url.clone(), now_ms) { picked.push(i) }
+    };
+    // cookieCompare: longer path first, then creation/insertion order.
+    let n = picked.len();
+    let idx = 0u64;
+    while idx < n {
+        let j = idx + 1u64;
+        while j < n {
+            let a = picked[idx];
+            let b = picked[j];
+            let alen = jar[a].path.len();
+            let blen = jar[b].path.len();
+            if blen > alen {
+                std.mem.replace(mut picked[idx], move b);
+                std.mem.replace(mut picked[j], move a);
+            };
+            j = j + 1u64;
+        };
+        idx = idx + 1u64;
+    };
+    let out = std.bytes.Bytes.new();
+    let first = true;
+    for i in picked {
+        if !first { out.push_str("; ") };
+        out.push_str(cookie_string(jar[i].clone()));
+        first = false;
+    };
+    out.to_str() ?? ""
+}
+
+pub fn all(lines_text: str, set_url: runtime_helpers.url.Url, now_ms: u64) -> Vec<Cookie> {
+    let jar = store_lines(lines_text, set_url, now_ms);
+    let result = Vec.new<Cookie>();
+    for c in move jar {
+        let alive = if c.has_max_age {
+            c.max_age > 0i64
+        } else if c.has_expires {
+            c.expires_ms > now_ms.to_i64()
+        } else { true };
+        if alive { result.push(move c) }
+    };
+    result
+}
+
+pub fn escape_json(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34u8);
+    let digits = "0123456789abcdef";
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c < 32u8 {
+            out.push_str("\\u00");
+            out.push_byte(digits.byte((c >> 4u8).to_u64()));
+            out.push_byte(digits.byte((c & 15u8).to_u64()));
+        } else {
+            out.push_byte(c);
+        }
+    };
+    out.push_byte(34u8);
+}
+
+pub fn append_json(mut out: std.bytes.Bytes, c: Cookie, raw: bool) {
+    out.push_byte(123u8);
+    out.push_str("\"key\":");
+    escape_json(mut out, c.key.clone());
+    out.push_str(",\"value\":");
+    escape_json(mut out, c.value.clone());
+    out.push_str(",\"domain\":");
+    if c.domain.is_empty() { out.push_str("null") } else { escape_json(mut out, c.domain.clone()) };
+    out.push_str(",\"path\":");
+    if c.path.is_empty() { out.push_str("null") } else { escape_json(mut out, c.path.clone()) };
+    out.push_str(",\"secure\":");
+    out.push_str(if c.secure { "true" } else { "false" });
+    out.push_str(",\"httpOnly\":");
+    out.push_str(if c.http_only { "true" } else { "false" });
+    out.push_str(",\"hostOnly\":");
+    out.push_str(if c.host_only { "true" } else { "false" });
+    out.push_str(",\"pathIsDefault\":");
+    out.push_str(if c.path_is_default { "true" } else { "false" });
+    out.push_str(",\"sameSite\":");
+    if c.same_site.is_empty() { out.push_str("null") } else { escape_json(mut out, c.same_site.clone()) };
+    out.push_str(",\"maxAge\":");
+    if c.has_max_age { out.push_i64(c.max_age) } else { out.push_str("null") };
+    out.push_str(",\"expires\":");
+    if c.has_expires {
+        escape_json(mut out, format_iso(c.expires_ms));
+        out.push_str(",\"expiresMs\":");
+        out.push_i64(c.expires_ms);
+        out.push_str(",\"expiresHttp\":");
+        escape_json(mut out, format_date(c.expires_ms));
+    } else {
+        out.push_str("null");
+    };
+    out.push_str(",\"extensions\":");
+    if c.extensions.is_empty() {
+        out.push_str("null");
+    } else {
+        out.push_byte(91u8);
+        let first = true;
+        for ext in c.extensions {
+            if !first { out.push_byte(44u8) };
+            escape_json(mut out, ext);
+            first = false;
+        };
+        out.push_byte(93u8);
+    };
+    out.push_str(",\"cookieString\":");
+    escape_json(mut out, cookie_string(c.clone()));
+    if !raw {
+        out.push_str(",\"toString\":");
+        escape_json(mut out, to_string(c));
+    };
+    out.push_byte(125u8);
+}
+
+pub fn encode_cookie(c: Cookie, raw: bool) -> str {
+    let out = std.bytes.Bytes.new();
+    append_json(mut out, c, raw);
+    out.to_str() ?? ""
+}
+
+pub fn encode_all(items: Vec<Cookie>) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(91u8);
+    let first = true;
+    for c in items {
+        if !first { out.push_byte(44u8) };
+        append_json(mut out, c, false);
+        first = false;
+    };
+    out.push_byte(93u8);
+    out.to_str() ?? ""
+}
+
+pub fn trim_date_input(text: str) -> str { trim_ascii(text) }
+
+// Split a combined Set-Cookie header value at boundary commas. Commas inside
+// Expires values or extensions stay untouched, matching blood/network.
+fn token_byte(c: u64) -> bool {
+    (c >= 48u64 && c <= 57u64) || (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64) ||
+        c == 33u64 || (c >= 35u64 && c <= 39u64) || c == 42u64 || c == 43u64 || c == 45u64 ||
+        c == 46u64 || (c >= 94u64 && c <= 96u64) || c == 124u64 || c == 126u64
+}
+
+fn space_cp(c: u64) -> bool {
+    (c >= 9u64 && c <= 13u64) || c == 32u64 || c == 160u64 || c == 5760u64 ||
+        (c >= 8192u64 && c <= 8202u64) || c == 8232u64 || c == 8233u64 || c == 8239u64 ||
+        c == 8287u64 || c == 12288u64 || c == 65279u64
+}
+
+fn next_cp(s: str, i: u64) -> (u64, u64) {
+    let b = s.byte(i).to_u64();
+    if b < 128u64 { return (b, 1u64) }
+    if b >= 194u64 && b <= 223u64 && i + 1u64 < s.len() {
+        let b1 = s.byte(i + 1u64).to_u64();
+        let cp = ((b - 192u64) << 6u64) + (b1 - 128u64);
+        return (cp, 2u64)
+    };
+    if b >= 224u64 && b <= 239u64 && i + 2u64 < s.len() {
+        let b1 = s.byte(i + 1u64).to_u64();
+        let b2 = s.byte(i + 2u64).to_u64();
+        let cp = ((b - 224u64) << 12u64) + ((b1 - 128u64) << 6u64) + (b2 - 128u64);
+        return (cp, 3u64)
+    };
+    if b >= 240u64 && b <= 247u64 && i + 3u64 < s.len() {
+        let b1 = s.byte(i + 1u64).to_u64();
+        let b2 = s.byte(i + 2u64).to_u64();
+        let b3 = s.byte(i + 3u64).to_u64();
+        let cp = ((b - 240u64) << 18u64) + ((b1 - 128u64) << 12u64) + ((b2 - 128u64) << 6u64) + (b3 - 128u64);
+        return (cp, 4u64)
+    };
+    (b, 1u64)
+}
+
+fn find_comma(s: str, from: u64) -> u64 {
+    let i = from;
+    while i < s.len() {
+        if s.byte(i) == 44u8 { return i }
+        i = i + 1u64;
+    };
+    s.len()
+}
+
+pub fn split_combined(value: str) -> Vec<str> {
+    let result = Vec.new<str>();
+    let n = value.len();
+    let first = 0u64;
+    let comma = find_comma(value, 0u64);
+    let name = 0u64;
+    let i = 0u64;
+    while i < n {
+        if i <= comma {
+            i = i + 1u64;
+            continue
+        };
+        let (cp, width) = next_cp(value, i);
+        if cp == 44u64 {
+            comma = i;
+            name = 0u64;
+            i = i + width;
+        } else if name == 0u64 && space_cp(cp) {
+            i = i + width;
+        } else if token_byte(cp) {
+            if name == 0u64 { name = i };
+            i = i + width;
+        } else {
+            let split = cp == 61u64 && name != 0u64;
+            if split && comma > first && comma - first <= MAX_LINE {
+                result.push(value[first..comma].clone());
+            };
+            let next = find_comma(value, i + width);
+            if split { first = name };
+            comma = next;
+            name = 0u64;
+            i = i + width;
+        }
+    };
+    if n > first && n - first <= MAX_LINE {
+        result.push(value[first..n].clone());
+    };
+    result
+}

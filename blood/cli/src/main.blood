@@ -1,0 +1,528 @@
+// Native Blood implementation of the Web Sim CLI.
+namespace cli;
+
+fn print_line(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${text}\n")?;
+    } catch {
+        _ => (),
+    };
+}
+
+fn print_value(value: J, compact: bool) needs { std.sys.Stdio } {
+    let text = if compact { j_encode(value) } else { j_encode_pretty(value) };
+    print_line(text);
+}
+
+fn obj_without(value: J, key: str) -> J {
+    let out = Vec.new<(str, J)>();
+    match value {
+        .Obj(pairs) => {
+            for pair in pairs {
+                if pair.0 != key {
+                    out.push((pair.0.clone(), j_clone(pair.1)));
+                };
+            };
+        },
+        _ => (),
+    };
+    J.Obj(out)
+}
+
+fn extract_out(data: Vec<(str, J)>) -> (Option<str>, Vec<(str, J)>) {
+    let out_path: Option<str> = .None;
+    let input = Vec.new<(str, J)>();
+    for pair in data {
+        if pair.0 == "out" {
+            match pair.1 {
+                .Str(s) => { out_path = .Some(s.clone()) },
+                _ => (),
+            };
+        } else {
+            input.push((pair.0.clone(), j_clone(pair.1)));
+        };
+    };
+    (out_path, input)
+}
+
+fn prepare_input(name: str, input: Vec<(str, J)>, cwd: str) -> Vec<(str, J)> needs { std.sys.Fs } fails { AppError } {
+    let out = Vec.new<(str, J)>();
+    for pair in input {
+        out.push((pair.0.clone(), j_clone(pair.1)));
+    };
+    if name == "picker_respond" {
+        let has_nonempty_data = match pairs_get(out, "dataBase64") {
+            .Some(.Str(s)) => !s.is_empty(),
+            _ => false,
+        };
+        match pairs_get(out, "file") {
+            .Some(.Str(file_raw)) => {
+                if !file_raw.is_empty() && !has_nonempty_data {
+                    let abs = resolve_path(cwd, file_raw);
+                    let bytes = try {
+                        read_bytes(abs)?
+                    } catch {
+                        std.sys.IoError { kind: .NotFound, .. } => fail AppError { message: "Picker file not found: ${file_raw}", code: 1u8 },
+                        _ => fail AppError { message: "Could not read picker file: ${file_raw}", code: 1u8 },
+                    };
+                    if bytes.len() > 10240u64 {
+                        fail AppError { message: "picker_respond --file exceeds the 10 KiB inline control channel limit; use --sample for built-in photos.", code: 1u8 }
+                    };
+                    let file_name = match pairs_get(out, "fileName") {
+                        .Some(.Str(s)) => if s.is_empty() { basename(abs) } else { s },
+                        _ => basename(abs),
+                    };
+                    let mime = match pairs_get(out, "mimeType") {
+                        .Some(.Str(s)) => if s.is_empty() { infer_mime_type(abs) } else { s },
+                        _ => infer_mime_type(abs),
+                    };
+                    let encoded = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard);
+                    pairs_set(mut out, "file", J.Str(abs));
+                    pairs_set(mut out, "fileName", J.Str(file_name));
+                    pairs_set(mut out, "mimeType", J.Str(mime));
+                    pairs_set(mut out, "dataBase64", J.Str(encoded));
+                };
+            },
+            _ => (),
+        };
+    };
+    if name == "location" {
+        let stopped = match pairs_get(out, "stop") {
+            .Some(J.Bool(true)) => true,
+            _ => false,
+        };
+        if !stopped {
+            let has_gpx = match pairs_get(out, "gpx") {
+                .Some(.Str(g)) => !g.trim().is_empty(),
+                _ => false,
+            };
+            match pairs_get(out, "route") {
+                .Some(.Str(route_raw)) => {
+                    let route = route_raw.trim();
+                    let preset = route == "walk" || route == "drive" || route == "run" || route == "city-loop";
+                    let inline_gpx = route.starts_with("<");
+                    if !preset && !inline_gpx && !has_gpx {
+                        let abs = resolve_path(cwd, route);
+                        let gpx = try {
+                            let bytes = read_bytes(abs)?;
+                            std.bytes.to_str(bytes.view_of())?
+                        } catch {
+                            std.sys.IoError { kind: .NotFound, .. } => fail AppError {
+                                message: "Location GPX route file not found: ${route_raw}",
+                                code: 1u8,
+                            },
+                            _ => fail AppError {
+                                message: "Location GPX route file not found: ${route_raw}",
+                                code: 1u8,
+                            },
+                        };
+                        pairs_set(mut out, "gpx", J.Str(gpx));
+                    };
+                },
+                _ => (),
+            };
+        };
+    };
+    if name == "screenshot" && pairs_has(out, "compare") {
+        match pairs_get(out, "compare") {
+            .Some(.Str(p)) => pairs_set(mut out, "compare", J.Str(resolve_path(cwd, p))),
+            _ => (),
+        };
+        if pairs_has(out, "diffOut") {
+            match pairs_get(out, "diffOut") {
+                .Some(.Str(p)) => pairs_set(mut out, "diffOut", J.Str(resolve_path(cwd, p))),
+                _ => (),
+            };
+        };
+    };
+    out
+}
+
+fn bbox_json(bbox: Option<BBox>) -> J {
+    match bbox {
+        .None => J.Null,
+        .Some(b) => {
+            let pairs = Vec.new<(str, J)>();
+            pairs.push(("x", J.Num(b.x.to_f64())));
+            pairs.push(("y", J.Num(b.y.to_f64())));
+            pairs.push(("width", J.Num(b.width.to_f64())));
+            pairs.push(("height", J.Num(b.height.to_f64())));
+            J.Obj(pairs)
+        },
+    }
+}
+
+fn decode_b64(text: str) -> Vec<u8> fails { AppError } {
+    try {
+        std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+    } catch {
+        _ => fail AppError { message: "Invalid screenshot response.", code: 1u8 },
+    }
+}
+
+fn invalid_screenshot() -> () fails { AppError } {
+    fail AppError { message: "Invalid screenshot response.", code: 1u8 }
+}
+
+fn execute_command(name: str, input: Vec<(str, J)>, cwd: str, endpoint: str, token: str) -> J needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock } fails { AppError } {
+    let slot = extract_out(input);
+    let out_path = slot.0;
+    let prepared = prepare_input(name, slot.1, cwd)?;
+    let parsed = parse_command(name, J.Obj(prepared))?;
+    let result = api_command(endpoint, token, name, parsed)?;
+    if name == "screenshot" {
+        match result {
+            .Obj(_) => (),
+            _ => invalid_screenshot()?,
+        };
+        let png_text = match j_get(result, "png") {
+            .Some(.Str(s)) => s,
+            _ => { invalid_screenshot()?; "" },
+        };
+        let width_ok = match j_get(result, "width") {
+            .Some(.Num(n)) => n > 0.0,
+            _ => false,
+        };
+        let height_ok = match j_get(result, "height") {
+            .Some(.Num(n)) => n > 0.0,
+            _ => false,
+        };
+        if png_text.is_empty() || !width_ok || !height_ok {
+            invalid_screenshot()?;
+        };
+        let image_bytes = decode_b64(png_text)?;
+        let result_obj = obj_without(result, "png");
+        let target_name = match out_path {
+            .Some(p) => p,
+            .None => {
+                let stamp = std.sys.Clock.now() / 1_000_000u64;
+                "web-sim-${stamp}.png"
+            },
+        };
+        let target_path = resolve_path(cwd, target_name);
+        write_file(target_path, image_bytes)?;
+        result_obj = j_set(result_obj, "path", J.Str(target_path));
+
+        if j_has(parsed, "compare") {
+            let compare_path = out_str(parsed, "compare") ?? "";
+            let baseline_bytes = try {
+                read_bytes(compare_path)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => fail AppError {
+                    message: "Baseline screenshot not found: ${compare_path}",
+                    code: 1u8,
+                },
+                _ => fail AppError {
+                    message: "Baseline screenshot not found: ${compare_path}",
+                    code: 1u8,
+                },
+            };
+            let actual_img = try {
+                decode_png(image_bytes.view_of())?
+            } catch {
+                bad => fail AppError { message: bad.message, code: 1u8 },
+            };
+            let base_img = try {
+                decode_png(baseline_bytes.view_of())?
+            } catch {
+                bad => fail AppError { message: bad.message, code: 1u8 },
+            };
+            let diff_path = out_str(parsed, "diffOut");
+            let want_diff = match diff_path { .Some(_) => true, .None => false };
+            let cmp = compare_png(actual_img, base_img, want_diff);
+            let wrote_diff = false;
+            if diff_path is .Some(dp) {
+                match cmp.diff_png {
+                    .Some(diff_bytes) => {
+                        write_file(dp, diff_bytes)?;
+                        wrote_diff = true;
+                    },
+                    .None => (),
+                };
+            };
+            let cpairs = Vec.new<(str, J)>();
+            cpairs.push(("width", J.Num(cmp.width.to_f64())));
+            cpairs.push(("height", J.Num(cmp.height.to_f64())));
+            cpairs.push(("baselineWidth", J.Num(cmp.baseline_width.to_f64())));
+            cpairs.push(("baselineHeight", J.Num(cmp.baseline_height.to_f64())));
+            cpairs.push(("totalPixels", J.Num(cmp.total_pixels.to_f64())));
+            cpairs.push(("diffPixels", J.Num(cmp.diff_pixels.to_f64())));
+            cpairs.push(("diffPercentage", J.Num(cmp.diff_percentage)));
+            cpairs.push(("changedBBox", bbox_json(cmp.changed_bbox)));
+            cpairs.push(("dimensionMismatch", J.Bool(cmp.dimension_mismatch)));
+            cpairs.push(("match", J.Bool(cmp.match_ok)));
+            if wrote_diff && diff_path is .Some(dp) {
+                cpairs.push(("diffPath", J.Str(dp.clone())));
+            };
+            cpairs.push(("baseline", J.Str(compare_path.clone())));
+            result_obj = j_set(result_obj, "compare", J.Obj(cpairs));
+            result_obj = j_set(result_obj, "diffPixels", J.Num(cmp.diff_pixels.to_f64()));
+            result_obj = j_set(result_obj, "diffPercentage", J.Num(cmp.diff_percentage));
+            result_obj = j_set(result_obj, "changedBBox", bbox_json(cmp.changed_bbox));
+            if wrote_diff && diff_path is .Some(dp) {
+                result_obj = j_set(result_obj, "diffPath", J.Str(dp.clone()));
+            };
+        };
+        return result_obj
+    };
+    if name == "record" {
+        let b64 = match j_get(result, "dataBase64") {
+            .Some(.Str(s)) => s.clone(),
+            _ => "",
+        };
+        let has_b64 = match j_get(result, "dataBase64") {
+            .Some(.Str(_)) => true,
+            _ => false,
+        };
+        if has_b64 {
+            let result_obj = obj_without(result, "dataBase64");
+            if out_path is .Some(p) && !b64.is_empty() {
+                let abs = resolve_path(cwd, p);
+                let bytes = decode_b64(b64)?;
+                write_file(abs, bytes)?;
+                return j_set(result_obj, "path", J.Str(abs))
+            };
+            return result_obj
+        };
+        return result
+    };
+    result
+}
+
+fn exit_code_for_result(name: str, result: J) -> u8 {
+    match j_get(result, "ok") {
+        .Some(J.Bool(false)) => {
+            if name == "assert" { return 2u8 }
+            if name == "batch" {
+                let steps = match j_get(result, "steps") {
+                    .Some(.Arr(items)) => items,
+                    _ => Vec.new<J>(),
+                };
+                for step in steps {
+                    if j_get(step, "ok") is .Some(J.Bool(false)) {
+                        let cmd = out_str(step, "command") ?? "";
+                        let err = out_str(step, "error") ?? "";
+                        if cmd == "assert" || failure_code(err) == 2u8 {
+                            return 2u8
+                        };
+                    };
+                };
+                return 1u8
+            };
+            0u8
+        },
+        _ => 0u8,
+    }
+}
+
+fn endpoint_url_for(name: str, parsed: ParserResult) -> str needs { std.sys.Env } {
+    if !command_has_field(name, "url") {
+        match option_text(parsed, "url") {
+            .Some(u) => if !u.is_empty() { return u },
+            .None => (),
+        };
+    };
+    match std.sys.Env.var("WEB_SIM_URL") {
+        .Some(u) => if !u.is_empty() { return u },
+        .None => (),
+    };
+    let port = "4173";
+    match std.sys.Env.var("PORT") {
+        .Some(p) => if !p.is_empty() { port = p },
+        .None => (),
+    };
+    "http://127.0.0.1:${port}"
+}
+
+fn token_for(parsed: ParserResult) -> str needs { std.sys.Env } {
+    match option_text(parsed, "token") {
+        .Some(t) => if !t.is_empty() { return t },
+        .None => (),
+    };
+    match std.sys.Env.var("WEB_SIM_TOKEN") {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+fn next_run_session(command: str, current: str, rest_session: str, result: J) -> str {
+    if command == "open" {
+        match out_str(result, "session") {
+            .Some(s) => return s,
+            .None => return "",
+        }
+    };
+    if command == "close" && !rest_session.is_empty() && rest_session == current {
+        return ""
+    };
+    current.clone()
+}
+
+fn run_sequence(steps: Vec<J>, session_in: str, cwd: str, endpoint: str, token: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let session = session_in.clone();
+    for i in 0..steps.len() {
+        let n = i + 1u64;
+        let step = j_clone(steps[i]);
+        match step {
+            .Obj(_) => (),
+            _ => fail AppError { message: "Expected a command at step ${n}.", code: 1u8 },
+        };
+        let command = match out_str(step, "command") {
+            .Some(c) => c,
+            .None => fail AppError { message: "Expected a command at step ${n}.", code: 1u8 },
+        };
+        if command.trim().is_empty() {
+            fail AppError { message: "Expected a command at step ${n}.", code: 1u8 }
+        };
+        let rest = Vec.new<(str, J)>();
+        match step {
+            .Obj(pairs) => {
+                for pair in pairs {
+                    if pair.0 != "command" {
+                        rest.push((pair.0.clone(), j_clone(pair.1)));
+                    };
+                };
+            },
+            _ => (),
+        };
+        let explicit_session = match pairs_get(rest, "session") {
+            .Some(.Null) => false,
+            .Some(_) => true,
+            .None => false,
+        };
+        if command_inherits_session(command) && !explicit_session && !session.is_empty() {
+            pairs_set(mut rest, "session", J.Str(session.clone()));
+        };
+        let result = try {
+            execute_command(command, rest, cwd, endpoint, token)?
+        } catch {
+            e => fail AppError {
+                message: "Step ${n} (${command}): ${e.message}",
+                code: 1u8,
+            },
+        };
+        if command == "assert" {
+            if j_get(result, "ok") is .Some(J.Bool(false)) {
+                fail AppError {
+                    message: "Step ${n} (${command}): Assertion failed.",
+                    code: 2u8,
+                }
+            };
+        };
+        let record = Vec.new<(str, J)>();
+        record.push(("step", J.Num(n.to_f64())));
+        record.push(("command", J.Str(command.clone())));
+        record.push(("result", j_clone(result)));
+        print_value(J.Obj(record), compact);
+        let rest_session = match pairs_get(rest, "session") {
+            .Some(.Str(s)) => s,
+            _ => "",
+        };
+        session = next_run_session(command, session, rest_session, result);
+    };
+    0u8
+}
+
+fn run_file_mode(data: Vec<(str, J)>, cwd: str, endpoint: str, token: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let file = match pairs_get(data, "file") {
+        .Some(.Str(f)) => f,
+        _ => fail AppError { message: "Expected a JSON file of commands.", code: 1u8 },
+    };
+    if file.is_empty() {
+        fail AppError { message: "Expected a JSON file of commands.", code: 1u8 }
+    };
+    let abs = resolve_path(cwd, file);
+    let text = try {
+        let bytes = read_bytes(abs)?;
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail AppError { message: "Could not read JSON file: ${file}", code: 1u8 },
+        _ => fail AppError { message: "Could not read JSON file: ${file}", code: 1u8 },
+    };
+    let parsed = try {
+        j_parse(text)?
+    } catch {
+        bad => fail AppError { message: "Invalid JSON in ${file}: ${bad.message}", code: 1u8 },
+    };
+    let steps = match parsed {
+        .Arr(items) => items,
+        _ => fail AppError { message: "Expected a nonempty JSON array of commands.", code: 1u8 },
+    };
+    if steps.len() == 0u64 {
+        fail AppError { message: "Expected a nonempty JSON array of commands.", code: 1u8 }
+    };
+    let session = match pairs_get(data, "session") {
+        .Some(.Str(s)) => s,
+        _ => "",
+    };
+    run_sequence(steps, session, cwd, endpoint, token, compact)?
+}
+
+fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let parsed = parse_args(raw_args)?;
+    let positionals = parsed.positionals.clone();
+    let command = if positionals.len() > 0u64 { positionals[0].clone() } else { "" };
+    let args = Vec.new<str>();
+    for i in 1..positionals.len() {
+        args.push(positionals[i].clone());
+    };
+    let compact = option_bool(parsed, "json");
+    let help_flag = option_bool(parsed, "help");
+    if command.is_empty() || help_flag || command == "help" {
+        if command == "help" {
+            let target = if args.len() > 0u64 { args[0].clone() } else { "" };
+            let selected: Option<str> = if target.is_empty() { .None } else { .Some(target) };
+            print_line(cli_help(selected));
+            return 0u8
+        };
+        if help_flag {
+            let selected: Option<str> = if command.is_empty() { .None } else { .Some(command.clone()) };
+            print_line(cli_help(selected));
+            return 0u8
+        };
+        print_line(cli_help(.None));
+        return 0u8
+    };
+    if command == "completion" {
+        if args.len() != 1u64 {
+            fail AppError { message: "Usage: web-sim completion <bash|zsh|fish>", code: 1u8 }
+        };
+        let script = completion_script(args[0].clone())?;
+        print_line(script);
+        return 0u8
+    };
+    let max_pos = command_positionals(command).len();
+    if args.len() > max_pos {
+        fail AppError { message: "Unexpected argument. Try web-sim help ${command}", code: 1u8 }
+    };
+    let cwd = try { std.path.resolve(".")? } catch { _ => "." };
+    let env_session = match std.sys.Env.var("WEB_SIM_SESSION") {
+        .Some(s) => s,
+        .None => "",
+    };
+    if command == "run" {
+        let data = cli_arguments(command, args, parsed, env_session)?;
+        let endpoint = endpoint_url_for(command, parsed);
+        let token = token_for(parsed);
+        return run_file_mode(data, cwd, endpoint, token, compact)?
+    };
+    let data = cli_arguments(command, args, parsed, env_session)?;
+    let endpoint = endpoint_url_for(command, parsed);
+    let token = token_for(parsed);
+    let result = execute_command(command, data, cwd, endpoint, token)?;
+    print_value(result, compact);
+    exit_code_for_result(command, result)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let raw_args = std.os.args();
+    try {
+        run_cli(raw_args)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message);
+            let code = if e.code == 2u8 { 2u8 } else { failure_code(e.message) };
+            code
+        },
+    }
+}

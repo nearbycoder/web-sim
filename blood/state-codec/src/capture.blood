@@ -1,0 +1,536 @@
+// Recording session state machine, thumbnail cadence, contact-strip layout,
+// RGBA blitting and stored-deflate RGBA PNG encoding.
+namespace state_codec;
+
+fn clamp_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn record_phase(ws: [u8]) -> u64 { read_u64(ws, REC_BASE + REC_PHASE) }
+
+fn active_duration(ws: [u8], now: u64) -> u64 {
+    let phase = record_phase(ws);
+    if phase == 0u64 { return 0u64 }
+    if phase == 3u64 { return read_u64(ws, REC_BASE + REC_FINAL) }
+    let started = read_u64(ws, REC_BASE + REC_STARTED);
+    let pause_total = read_u64(ws, REC_BASE + REC_PAUSE_TOTAL);
+    let end = if phase == 2u64 { read_u64(ws, REC_BASE + REC_PAUSED_AT) } else { now };
+    clamp_sub(clamp_sub(end, started), pause_total)
+}
+
+@export("record_reset")
+pub fn record_reset(mut ws: [u8]) {
+    for i in 0..8u64 {
+        write_u64(mut ws, REC_BASE + i * 8u64, 0u64)
+    }
+}
+
+@export("record_start")
+pub fn record_start(mut ws: [u8], now: u64) -> bool {
+    let phase = record_phase(ws);
+    if phase == 1u64 || phase == 2u64 { return false }
+    for i in 0..8u64 {
+        write_u64(mut ws, REC_BASE + i * 8u64, 0u64)
+    };
+    write_u64(mut ws, REC_BASE + REC_STARTED, now);
+    write_u64(mut ws, REC_BASE + REC_PHASE, 1u64);
+    true
+}
+
+@export("record_pause")
+pub fn record_pause(mut ws: [u8], now: u64) -> bool {
+    let phase = record_phase(ws);
+    if phase == 1u64 {
+        write_u64(mut ws, REC_BASE + REC_PAUSED_AT, now);
+        write_u64(mut ws, REC_BASE + REC_PHASE, 2u64);
+        true
+    } else if phase == 2u64 {
+        true
+    } else {
+        false
+    }
+}
+
+@export("record_resume")
+pub fn record_resume(mut ws: [u8], now: u64) -> bool {
+    let phase = record_phase(ws);
+    if phase == 1u64 { return true }
+    if phase != 2u64 { return false }
+    let paused_at = read_u64(ws, REC_BASE + REC_PAUSED_AT);
+    let total = read_u64(ws, REC_BASE + REC_PAUSE_TOTAL);
+    if now > paused_at {
+        write_u64(mut ws, REC_BASE + REC_PAUSE_TOTAL, sat_add(total, now - paused_at))
+    };
+    write_u64(mut ws, REC_BASE + REC_PAUSED_AT, 0u64);
+    write_u64(mut ws, REC_BASE + REC_PHASE, 1u64);
+    true
+}
+
+@export("record_toggle")
+pub fn record_toggle(mut ws: [u8], now: u64) -> bool {
+    let phase = record_phase(ws);
+    if phase == 1u64 {
+        write_u64(mut ws, REC_BASE + REC_PAUSED_AT, now);
+        write_u64(mut ws, REC_BASE + REC_PHASE, 2u64);
+        true
+    } else if phase == 2u64 {
+        let paused_at = read_u64(ws, REC_BASE + REC_PAUSED_AT);
+        let total = read_u64(ws, REC_BASE + REC_PAUSE_TOTAL);
+        if now > paused_at {
+            write_u64(mut ws, REC_BASE + REC_PAUSE_TOTAL, sat_add(total, now - paused_at))
+        };
+        write_u64(mut ws, REC_BASE + REC_PAUSED_AT, 0u64);
+        write_u64(mut ws, REC_BASE + REC_PHASE, 1u64);
+        true
+    } else {
+        false
+    }
+}
+
+@export("record_stop")
+pub fn record_stop(mut ws: [u8], now: u64) -> bool {
+    let phase = record_phase(ws);
+    if phase != 1u64 && phase != 2u64 { return false }
+    let duration = active_duration(ws, now);
+    write_u64(mut ws, REC_BASE + REC_FINAL, duration);
+    write_u64(mut ws, REC_BASE + REC_PHASE, 3u64);
+    true
+}
+
+@export("record_elapsed")
+pub fn record_elapsed(ws: [u8], now: u64) -> u64 {
+    active_duration(ws, now)
+}
+
+@export("record_frame")
+pub fn record_frame(mut ws: [u8], width: u64, height: u64) -> u64 {
+    let phase = record_phase(ws);
+    let current = read_u64(ws, REC_BASE + REC_FRAMES);
+    if phase != 1u64 || width == 0u64 || height == 0u64 { return current }
+    let frames = sat_add(current, 1u64);
+    write_u64(mut ws, REC_BASE + REC_FRAMES, frames);
+    if (frames % 5u64) == 0u64 {
+        let thumbs = read_u64(ws, REC_BASE + REC_THUMBS);
+        if thumbs < 12u64 {
+            write_u64(mut ws, REC_BASE + REC_THUMBS, sat_add(thumbs, 1u64))
+        }
+    };
+    frames
+}
+
+@export("record_thumbnail_due")
+pub fn record_thumbnail_due(ws: [u8], width: u64, height: u64) -> bool {
+    if record_phase(ws) != 1u64 { return false }
+    if width == 0u64 || height == 0u64 { return false }
+    let frames = read_u64(ws, REC_BASE + REC_FRAMES);
+    if frames == 0u64 || (frames % 5u64) != 0u64 { return false }
+    read_u64(ws, REC_BASE + REC_THUMBS) < 12u64
+}
+
+@export("record_frame_count")
+pub fn record_frame_count(ws: [u8]) -> u64 {
+    read_u64(ws, REC_BASE + REC_FRAMES)
+}
+
+@export("record_thumbnail_count")
+pub fn record_thumbnail_count(ws: [u8]) -> u64 {
+    read_u64(ws, REC_BASE + REC_THUMBS)
+}
+
+@export("record_phase")
+pub fn record_phase_value(ws: [u8]) -> u64 {
+    record_phase(ws)
+}
+
+@export("record_recording")
+pub fn record_recording(ws: [u8]) -> bool {
+    let p = record_phase(ws);
+    p == 1u64 || p == 2u64
+}
+
+@export("record_paused")
+pub fn record_paused(ws: [u8]) -> bool {
+    record_phase(ws) == 2u64
+}
+
+@export("record_stopped")
+pub fn record_stopped(ws: [u8]) -> bool {
+    record_phase(ws) == 3u64
+}
+
+@export("record_idle")
+pub fn record_idle(ws: [u8]) -> bool {
+    record_phase(ws) == 0u64
+}
+
+@export("record_started_at")
+pub fn record_started_at(ws: [u8]) -> u64 {
+    read_u64(ws, REC_BASE + REC_STARTED)
+}
+
+@export("thumbnail_size")
+pub fn thumbnail_size(width: u64, height: u64) -> u64 {
+    if width == 0u64 || height == 0u64 { return 0u64 }
+    let scale = if width <= 240u64 { 1.0 } else { 240.0 / width.to_f64() };
+    let tw_raw = std.f64.round(width.to_f64() * scale);
+    let th_raw = std.f64.round(height.to_f64() * scale);
+    let tw = if tw_raw < 1.0 { 1u64 } else { tw_raw.to_u64() };
+    let th = if th_raw < 1.0 { 1u64 } else { th_raw.to_u64() };
+    (tw << 32u64) | th
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn contains_ci(data: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || data.len() < needle.len() { return false }
+    let last = data.len() - needle.len();
+    for i in 0..=last {
+        let ok = true;
+        for j in 0..needle.len() {
+            if lower_byte(data[i + j]) != lower_byte(needle[j]) { ok = false; break }
+        };
+        if ok { return true }
+    };
+    false
+}
+
+fn ends_with_ci(data: [u8], suffix: [u8]) -> bool {
+    if data.len() < suffix.len() { return false }
+    let start = data.len() - suffix.len();
+    for i in 0..suffix.len() {
+        if lower_byte(data[start + i]) != lower_byte(suffix[i]) { return false }
+    };
+    true
+}
+
+@export("recording_file_extension")
+pub fn recording_file_extension(mime: [u8], mut out: [u8]) -> u32 {
+    if contains_ci(mime, std.bytes.of_str("mp4")) {
+        copy_str(".mp4", mut out)
+    } else if contains_ci(mime, std.bytes.of_str("webm")) {
+        copy_str(".webm", mut out)
+    } else {
+        copy_str("", mut out)
+    }
+}
+
+@export("recording_file_name")
+pub fn recording_file_name(name: [u8], mime: [u8], mut out: [u8]) -> u32 {
+    let ext = if contains_ci(mime, std.bytes.of_str("mp4")) {
+        "mp4"
+    } else if contains_ci(mime, std.bytes.of_str("webm")) {
+        "webm"
+    } else {
+        ""
+    };
+    let cap = out.len();
+    let pos = 0u64;
+    for i in 0..name.len() {
+        if pos < cap {
+            out[pos] = name[i];
+            pos = pos + 1u64
+        }
+    };
+    if ext.len() > 0u64 && !ends_with_ci(name, std.bytes.of_str(ext)) {
+        if pos < cap { out[pos] = 46u8; pos = pos + 1u64 };
+        for i in 0..ext.len() {
+            if pos < cap {
+                out[pos] = ext.byte(i);
+                pos = pos + 1u64
+            }
+        }
+    };
+    pos.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// PNG contact-strip layout (matches web/capture.ts computePngStripLayout)
+
+@export("strip_layout")
+pub fn strip_layout(mut ws: [u8], frame_width: u64, frame_height: u64, frame_count: u64, columns: u64, gap: u64, padding: u64) -> u64 {
+    let fw = if frame_width < 1u64 { 1u64 } else { frame_width };
+    let fh = if frame_height < 1u64 { 1u64 } else { frame_height };
+    let cols = if columns < 1u64 { 1u64 } else { columns };
+    let rows = if frame_count == 0u64 { 0u64 } else { (frame_count + cols - 1u64) / cols };
+    let gap_between = if cols > 0u64 { (cols - 1u64) * gap } else { 0u64 };
+    let row_gap = if rows > 0u64 { (rows - 1u64) * gap } else { 0u64 };
+    let width = cols * fw + gap_between + padding * 2u64;
+    let height = rows * fh + row_gap + padding * 2u64;
+    let stored = min_u64(frame_count, MAX_STRIP_FRAMES);
+    write_u64(mut ws, STRIP_BASE + 0u64, width);
+    write_u64(mut ws, STRIP_BASE + 8u64, height);
+    write_u64(mut ws, STRIP_BASE + 16u64, cols);
+    write_u64(mut ws, STRIP_BASE + 24u64, rows);
+    write_u64(mut ws, STRIP_BASE + 32u64, fw);
+    write_u64(mut ws, STRIP_BASE + 40u64, fh);
+    write_u64(mut ws, STRIP_BASE + 48u64, gap);
+    write_u64(mut ws, STRIP_BASE + 56u64, padding);
+    write_u64(mut ws, STRIP_BASE + 64u64, stored);
+    for index in 0..stored {
+        let x = padding + (index % cols) * (fw + gap);
+        let y = padding + (index / cols) * (fh + gap);
+        let at = STRIP_FRAMES_BASE + index * (STRIP_FRAME_FIELDS * 8u64);
+        write_u64(mut ws, at + 0u64, index);
+        write_u64(mut ws, at + 8u64, x);
+        write_u64(mut ws, at + 16u64, y);
+        write_u64(mut ws, at + 24u64, fw);
+        write_u64(mut ws, at + 32u64, fh)
+    };
+    stored
+}
+
+@export("strip_layout_defaults")
+pub fn strip_layout_defaults(mut ws: [u8], frame_width: u64, frame_height: u64, frame_count: u64, columns: u64) -> u64 {
+    let cols = if columns == 0u64 {
+        if frame_count == 0u64 { 1u64 } else { frame_count }
+    } else {
+        columns
+    };
+    strip_layout(mut ws, frame_width, frame_height, frame_count, cols, 4u64, 0u64)
+}
+
+@export("strip_field")
+pub fn strip_field(ws: [u8], field: u64) -> u64 {
+    if field >= STRIP_FIELDS { return 0u64 }
+    read_u64(ws, STRIP_BASE + field * 8u64)
+}
+
+@export("strip_frame_field")
+pub fn strip_frame_field(ws: [u8], index: u64, field: u64) -> u64 {
+    let count = read_u64(ws, STRIP_BASE + 64u64);
+    if index >= count || field >= STRIP_FRAME_FIELDS { return 0u64 }
+    read_u64(ws, STRIP_FRAMES_BASE + index * (STRIP_FRAME_FIELDS * 8u64) + field * 8u64)
+}
+
+// ---------------------------------------------------------------------------
+// RGBA blitting and stored-deflate PNG output
+
+@overflow(wrap)
+fn blend_pixel(mut ws: [u8], dst: u64, src: u64) {
+    let sa = ws[src + 3u64].to_u64();
+    if sa == 0u64 { return }
+    if sa == 255u64 {
+        ws[dst] = ws[src];
+        ws[dst + 1u64] = ws[src + 1u64];
+        ws[dst + 2u64] = ws[src + 2u64];
+        ws[dst + 3u64] = ws[src + 3u64];
+        return
+    };
+    let da = ws[dst + 3u64].to_u64();
+    let out_a = sa + (da * (255u64 - sa) + 127u64) / 255u64;
+    let safe_a = if out_a > 255u64 { 255u64 } else { out_a };
+    let den = safe_a * 255u64;
+    for c in 0..3u64 {
+        let sc = ws[src + c].to_u64();
+        let dc = ws[dst + c].to_u64();
+        let num = sc * sa * 255u64 + dc * da * (255u64 - sa);
+        let value = if den == 0u64 { 0u64 } else { (num + den / 2u64) / den };
+        ws[dst + c] = (if value > 255u64 { 255u64 } else { value }).to_u8()
+    };
+    ws[dst + 3u64] = safe_a.to_u8()
+}
+
+@export("fill_rgba")
+pub fn fill_rgba(mut ws: [u8], offset: u64, width: u64, height: u64, r: u64, g: u64, b: u64, a: u64) -> bool {
+    let pixels = width * height;
+    let size = pixels * 4u64;
+    if offset + size > ws.len() { return false }
+    let rr = r.to_u8();
+    let gg = g.to_u8();
+    let bb = b.to_u8();
+    let aa = a.to_u8();
+    for i in 0..pixels {
+        let p = offset + i * 4u64;
+        ws[p] = rr;
+        ws[p + 1u64] = gg;
+        ws[p + 2u64] = bb;
+        ws[p + 3u64] = aa
+    };
+    true
+}
+
+@export("blit_rgba")
+pub fn blit_rgba(mut ws: [u8], src_offset: u64, src_width: u64, src_height: u64,
+    dst_offset: u64, dst_width: u64, dst_height: u64,
+    dest_x: u64, dest_y: u64, dest_width: u64, dest_height: u64) -> bool {
+    let src_size = src_width * src_height * 4u64;
+    let dst_size = dst_width * dst_height * 4u64;
+    if src_offset + src_size > ws.len() || dst_offset + dst_size > ws.len() { return false }
+    if dest_width == 0u64 || dest_height == 0u64 { return true }
+    for py in 0..dest_height {
+        let ty = dest_y + py;
+        if ty >= dst_height { continue }
+        let sy_raw = (py * src_height) / dest_height;
+        let sy = if sy_raw >= src_height { src_height - 1u64 } else { sy_raw };
+        for px in 0..dest_width {
+            let tx = dest_x + px;
+            if tx >= dst_width { continue }
+            let sx_raw = (px * src_width) / dest_width;
+            let sx = if sx_raw >= src_width { src_width - 1u64 } else { sx_raw };
+            let src = src_offset + (sy * src_width + sx) * 4u64;
+            let dst = dst_offset + (ty * dst_width + tx) * 4u64;
+            blend_pixel(mut ws, dst, src)
+        }
+    };
+    true
+}
+
+fn png_encode_at(mut ws: [u8], rgba_offset: u64, width: u64, height: u64) -> u64 {
+    if width == 0u64 || height == 0u64 { return 0u64 }
+    let pixels = width * height;
+    let row_bytes = width * 4u64;
+    let raw_len = height * (row_bytes + 1u64);
+    if rgba_offset + pixels * 4u64 > RAW_BASE { return 0u64 }
+    if raw_len > RAW_CAP { return 0u64 }
+    let blocks = (raw_len + 65534u64) / 65535u64;
+    if blocks == 0u64 { return 0u64 }
+    let idat_len = 2u64 + raw_len + blocks * 5u64 + 4u64;
+    let total_len = 57u64 + idat_len;
+    if total_len > PNG_CAP || PNG_BASE + total_len > ws.len() { return 0u64 }
+    for y in 0..height {
+        let raw_row = RAW_BASE + y * (row_bytes + 1u64);
+        ws[raw_row] = 0u8;
+        let src_row = rgba_offset + y * row_bytes;
+        for x in 0..row_bytes {
+            ws[raw_row + 1u64 + x] = ws[src_row + x]
+        }
+    };
+    let adler = adler32_range(ws, RAW_BASE, RAW_BASE + raw_len);
+    let mut_pos = PNG_BASE;
+    let signature = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8];
+    for i in 0..8u64 { ws[mut_pos + i] = signature[i] };
+    mut_pos = mut_pos + 8u64;
+    // IHDR
+    write_be32(mut ws, mut_pos, 13u64);
+    mut_pos = mut_pos + 4u64;
+    let ihdr_type = mut_pos;
+    ws[mut_pos] = 73u8; ws[mut_pos + 1u64] = 72u8; ws[mut_pos + 2u64] = 68u8; ws[mut_pos + 3u64] = 82u8;
+    mut_pos = mut_pos + 4u64;
+    write_be32(mut ws, mut_pos, width);
+    write_be32(mut ws, mut_pos + 4u64, height);
+    ws[mut_pos + 8u64] = 8u8;
+    ws[mut_pos + 9u64] = 6u8;
+    ws[mut_pos + 10u64] = 0u8;
+    ws[mut_pos + 11u64] = 0u8;
+    ws[mut_pos + 12u64] = 0u8;
+    mut_pos = mut_pos + 13u64;
+    let ihdr_crc = crc32_range(ws, ihdr_type, mut_pos);
+    write_be32(mut ws, mut_pos, ihdr_crc);
+    mut_pos = mut_pos + 4u64;
+    // IDAT (stored deflate blocks + Adler32)
+    write_be32(mut ws, mut_pos, idat_len);
+    mut_pos = mut_pos + 4u64;
+    let idat_type = mut_pos;
+    ws[mut_pos] = 73u8; ws[mut_pos + 1u64] = 68u8; ws[mut_pos + 2u64] = 65u8; ws[mut_pos + 3u64] = 84u8;
+    mut_pos = mut_pos + 4u64;
+    ws[mut_pos] = 120u8; ws[mut_pos + 1u64] = 1u8;
+    mut_pos = mut_pos + 2u64;
+    for b in 0..blocks {
+        let start = b * 65535u64;
+        let remain = raw_len - start;
+        let len = min_u64(65535u64, remain);
+        let last = if b + 1u64 == blocks { 1u8 } else { 0u8 };
+        ws[mut_pos] = last;
+        mut_pos = mut_pos + 1u64;
+        ws[mut_pos] = (len & 255u64).to_u8();
+        ws[mut_pos + 1u64] = ((len >> 8u64) & 255u64).to_u8();
+        mut_pos = mut_pos + 2u64;
+        let nlen = 65535u64 - len;
+        ws[mut_pos] = (nlen & 255u64).to_u8();
+        ws[mut_pos + 1u64] = ((nlen >> 8u64) & 255u64).to_u8();
+        mut_pos = mut_pos + 2u64;
+        for i in 0..len {
+            ws[mut_pos + i] = ws[RAW_BASE + start + i]
+        };
+        mut_pos = mut_pos + len
+    };
+    write_be32(mut ws, mut_pos, adler);
+    mut_pos = mut_pos + 4u64;
+    let idat_crc = crc32_range(ws, idat_type, mut_pos);
+    write_be32(mut ws, mut_pos, idat_crc);
+    mut_pos = mut_pos + 4u64;
+    // IEND
+    write_be32(mut ws, mut_pos, 0u64);
+    mut_pos = mut_pos + 4u64;
+    ws[mut_pos] = 73u8; ws[mut_pos + 1u64] = 69u8; ws[mut_pos + 2u64] = 78u8; ws[mut_pos + 3u64] = 68u8;
+    mut_pos = mut_pos + 4u64;
+    write_be32(mut ws, mut_pos, 0xae426082u64);
+    mut_pos = mut_pos + 4u64;
+    mut_pos - PNG_BASE
+}
+
+@export("png_encode")
+pub fn png_encode(mut ws: [u8], rgba_offset: u64, width: u64, height: u64) -> u64 {
+    png_encode_at(mut ws, rgba_offset, width, height)
+}
+
+@export("strip_fill")
+pub fn strip_fill(mut ws: [u8], r: u64, g: u64, b: u64, a: u64) -> bool {
+    let width = read_u64(ws, STRIP_BASE + 0u64);
+    let height = read_u64(ws, STRIP_BASE + 8u64);
+    if width * height * 4u64 > DEST_CAP { return false }
+    fill_rgba(mut ws, DEST_BASE, width, height, r, g, b, a)
+}
+
+@export("strip_blit_frame")
+pub fn strip_blit_frame(mut ws: [u8], frame_index: u64, src_width: u64, src_height: u64) -> bool {
+    let count = read_u64(ws, STRIP_BASE + 64u64);
+    if frame_index >= count { return false }
+    let width = read_u64(ws, STRIP_BASE + 0u64);
+    let height = read_u64(ws, STRIP_BASE + 8u64);
+    if width * height * 4u64 > DEST_CAP { return false }
+    let at = STRIP_FRAMES_BASE + frame_index * (STRIP_FRAME_FIELDS * 8u64);
+    let x = read_u64(ws, at + 8u64);
+    let y = read_u64(ws, at + 16u64);
+    let fw = read_u64(ws, at + 24u64);
+    let fh = read_u64(ws, at + 32u64);
+    blit_rgba(mut ws, SOURCE_BASE, src_width, src_height, DEST_BASE, width, height, x, y, fw, fh)
+}
+
+@export("strip_encode_png")
+pub fn strip_encode_png(mut ws: [u8]) -> u64 {
+    let width = read_u64(ws, STRIP_BASE + 0u64);
+    let height = read_u64(ws, STRIP_BASE + 8u64);
+    if width == 0u64 || height == 0u64 { return 0u64 }
+    if width * height * 4u64 > DEST_CAP { return 0u64 }
+    png_encode_at(mut ws, DEST_BASE, width, height)
+}
+
+@export("solid_png")
+pub fn solid_png(mut ws: [u8], width: u64, height: u64, r: u64, g: u64, b: u64, a: u64) -> u64 {
+    if width == 0u64 || height == 0u64 { return 0u64 }
+    if width * height * 4u64 > SOURCE_CAP { return 0u64 }
+    if !fill_rgba(mut ws, SOURCE_BASE, width, height, r, g, b, a) { return 0u64 }
+    png_encode_at(mut ws, SOURCE_BASE, width, height)
+}
+
+@export("offset_source")
+pub fn offset_source() -> u64 { SOURCE_BASE }
+
+@export("offset_dest")
+pub fn offset_dest() -> u64 { DEST_BASE }
+
+@export("offset_png")
+pub fn offset_png() -> u64 { PNG_BASE }
+
+@export("offset_strip")
+pub fn offset_strip() -> u64 { STRIP_BASE }
+
+@export("offset_record")
+pub fn offset_record() -> u64 { REC_BASE }
+
+@export("offset_raw")
+pub fn offset_raw() -> u64 { RAW_BASE }
+
+@export("offset_digest")
+pub fn offset_digest() -> u64 { RAW_DIGEST_BASE }
+
+@export("workspace_bytes")
+pub fn workspace_bytes() -> u64 { 2097152u64 }
+
+@export("strip_frame_count")
+pub fn strip_frame_count(ws: [u8]) -> u64 {
+    read_u64(ws, STRIP_BASE + 64u64)
+}

@@ -1,0 +1,464 @@
+namespace views;
+
+
+// Witness thunks take Self by address in x20, generic metadata and the
+// conformance after explicit arguments, and indirect results in x8.
+
+@derive(Copy)
+struct TouchAncestor {
+    view: u64,
+    blocked: bool
+}
+fn read_coordinator(ws:[u8],context:u64,out:u64) needs { Host } {
+    let storage = word_at(ws, context);
+    let width = word_at(ws, sat_add(context,8u64));
+    if width > 65536u64 { reject(ws, "Invalid UIViewRepresentable coordinator size") };
+    if storage != 0u64 && width != 0u64 { copy_inline(ws, out,storage,width) }
+}
+
+// Resilient witnesses carry a mangled type reference with its low bit set.
+// Void has no payload. Avoid assuming every coordinator is a class pointer.
+fn coordinator_size(ws:[u8],table:u64) -> u64 needs { Host } {
+    let ref = app_requirement(ws, table,"_$$s11Coordinator7SwiftUI19UIViewRepresentablePTl");
+    if ref == 0u64 { 0u64 } else {
+        if (ref & 1u64) == 0u64 { reject(ws, "Unsupported UIViewRepresentable coordinator metadata accessor") };
+        let address = sat_sub(ref,1u64);
+        let width = if byte_at(ws, address) == 121u64 && byte_at(ws, ref) == 116u64 && byte_at(ws, sat_add(ref,1u64)) == 0u64 {
+            0u64
+        } else { Host.type_size(Host.associated_type(address)) };
+        if width > 65536u64 { reject(ws, "Oversized UIViewRepresentable coordinator") };
+        width
+    }
+}
+
+fn make_representable(ws:[u8],item:u64,table:u64,meta:u64,witness:u64) -> u64 needs { Host } {
+    let coordinator = app_requirement(ws, table,"_$$s7SwiftUI19UIViewRepresentableP15makeCoordinator0F0QzyFTq");
+    let self_value = ref_number(ws, item,"value");
+    let context = allocate(ws, 16u64);
+    let width = coordinator_size(ws, table);
+    let storage = allocate(ws, larger(ws, width,8u64));
+    assign(ws, context,storage);
+    assign(ws, sat_add(context,8u64),width);
+    if coordinator != 0u64 { let ignored = Host.call_representable(coordinator,self_value,storage,meta,witness,0u64,0u64); };
+    let ui = Host.call_representable(ref_number(ws, item,"body"),self_value,0u64,context,meta,witness,0u64);
+    if ui == 0u64 { reject(ws, "UIViewRepresentable.makeUIView returned nil") };
+    let mounted = Host.new_record();
+    write_number(ws, mounted,"context",context);
+    write_number(ws, mounted,"view",ui);
+    write_ref(ws, item,"uiView",mounted);
+    mounted
+}
+
+// Keep the real UIAction and closure context in the command table. The
+// renderer only sees an action ID and the guest's title, image and label.
+fn button_targets(ws:[u8],button:u64) -> u64 needs { Host } {
+    let entries = child_ref(ws, button,"targets");
+    let targets = if Host.ref_length(entries)==0u64 { 0u64 } else { new_list(ws) };
+    if Host.ref_length(entries)>256u64 { reject(ws, "Too many button targets") };
+    for i in 0u64..(Host.ref_length(entries)) {
+        let entry = Host.ref_item(entries,i);
+        // touchUpInside and primaryActionTriggered. Ignore unrelated events.
+        if (ref_number(ws, entry,"events")&8256u64)!=0u64 && ref_flag(ws, entry,"target") && ref_flag(ws, entry,"selector") {
+            ref_push(ws, targets,entry)
+        }
+    };
+    targets
+}
+fn control_label(ws:[u8],record:u64,node:u64) needs { Host } {
+    if Host.present(record,"accessibility") { copy_field(ws, node,record,"accessibility") };
+    if Host.present(record,"identifier") { copy_field(ws, node,record,"identifier") };
+    if Host.present(record,"align") { copy_field(ws, node,record,"align") };
+    let color=child_ref(ws, child_ref(ws, record,"color"),"value");
+    if Host.is_string(color) { write_ref(ws, node,"color",color) };
+    let label=object_at(ws, ref_number(ws, record,"titleLabel"));
+    if Host.present(label,"font") { copy_field(ws, node,label,"font") }
+    else { if Host.present(record,"font") { copy_field(ws, node,record,"font") } }
+}
+fn hosted_type(ws:[u8],record:u64,kind:[u8]) -> bool needs { Host } {
+    ref_named(ws, record,"base",kind) || ref_named(ws, record,"name",kind)
+}
+
+// Check live ancestors as well as the control. A container may be disabled
+// or hidden between publishing the tree and receiving a tap.
+fn accepts_touch(ws:[u8],p:u64) -> bool needs { Host } {
+    let cursor = ({ let current = TouchAncestor { view: p, blocked: p==0u64 }; for i in 0u64..(129u64) { current = ({ if current.view==0u64 || current.blocked { current } else {
+            let view=object_at(ws, current.view);
+            TouchAncestor { view: ref_number(ws, view,"parent"), blocked: view==0u64 || ref_flag(ws, view,"hidden") || ref_flag(ws, view,"disabled") || ref_flag(ws, view,"ignoresTouches") }
+        } }); }; current });
+    cursor.view==0u64 && !cursor.blocked
+}
+
+fn hosted_action(ws:[u8],field:u64,sender:u64,action:u64,option:bool,active:bool) -> u64 needs { Host } {
+    let button = if option { 0u64 } else { object_at(ws, sender) };
+    let config = Host.property_ref(action);
+    let flags = ref_number(ws, config,"attributes");
+    let title = if ref_flag(ws, button,"title") { child_ref(ws, button,"title") } else { child_ref(ws, config,"title") };
+    let image = if ref_flag(ws, button,"image") { ref_number(ws, button,"image") } else { ref_number(ws, config,"image") };
+    let picture = Host.property_ref(image);
+    let node = tagged(ws, "kind","button");
+    if Host.is_string(title) && Host.ref_length(title)>0u64 { write_ref(ws, node,"text",title) };
+    if Host.present(picture,"symbol") { write_ref(ws, node,"system",child_ref(ws, picture,"symbol")) };
+    if (flags&4u64)!=0u64 { write_text(ws, node,"role","destructive") };
+    if ref_number(ws, config,"state")==1u64 { write_flag(ws, node,"selected",true) };
+    if !option { control_label(ws, button,node) };
+    let handler = ref_number(ws, config,"handler");
+    let targets = button_targets(ws, button);
+    if (flags&2u64)!=0u64 { 0u64 } else {
+        if !active || (flags&1u64)!=0u64 { write_flag(ws, node,"disabled",true) }
+        else { if handler!=0u64 || Host.ref_length(targets)>0u64 {
+            let id = sat_add(action_count(ws),1u64);
+            let command = action_props(ws, handler);
+            write_number(ws, command,"context",ref_number(ws, config,"context"));
+            write_number(ws, command,"item",action);
+            write_flag(ws, command,"hostedButton",true);
+            write_number(ws, command,"sender",sender);
+            if targets!=0u64 { write_ref(ws, command,"targets",targets) };
+            write_number(ws, command,"owner",ref_number(ws, runtime_ref(ws),"activeView"));
+            if field!=0u64 { write_number(ws, command,"inputAccessory",field) };
+            register_command(ws, id,command);
+            write_number(ws, node,"action",id)
+        } else { if option { write_flag(ws, node,"disabled",true) } } };
+        node
+    }
+}
+
+fn hosted_button(ws:[u8],field:u64,p:u64) -> u64 needs { Host } {
+    let record=object_at(ws, p);
+    let node=hosted_action(ws, field,p,ref_number(ws, record,"primaryAction"),false,accepts_touch(ws, p));
+    if node!=0u64 && !ref_flag(ws, node,"disabled") {
+        let choices=child_ref(ws, Host.property_ref(ref_number(ws, record,"menu")),"children");
+        if Host.ref_length(choices)>0u64 {
+            if Host.ref_length(choices)>128u64 { reject(ws, "Oversized UIKit button menu") };
+            let menu=new_list(ws);
+            for i in 0u64..(Host.ref_length(choices)) {
+                let child=Host.number_item(choices,i);
+                if !ref_named(ws, object_at(ws, child),"name","UIAction") { continue };
+                let option=hosted_action(ws, field,p,child,true,true);
+                if option!=0u64 { ref_push(ws, menu,option) }
+            };
+            if Host.ref_length(menu)>0u64 { write_ref(ws, node,"menu",menu) }
+        };
+        if !ref_flag(ws, node,"action") && !ref_flag(ws, node,"menu") { write_flag(ws, node,"disabled",true) }
+    };
+    node
+}
+
+// Walk ordinary UIView, scroll and stack wrappers in document order. Return
+// terminal view identities so editors and their toolbars share one traversal
+// without recursively descending into an input accessory.
+fn hosted_controls(ws:[u8],root:u64) -> u64 needs { Host } {
+    let controls = new_list(ws);
+    let stack = single_item(ws, Host.numeric_ref(root));
+    let seen = Host.new_set();
+    for i in 0u64..(512u64) {
+        if Host.ref_length(stack)==0u64 { break };
+        let current = Host.ref_pop(stack);
+        let p = number_value(ws, current);
+        if Host.set_has(seen,p) { continue };
+        Host.set_add(seen,p);
+        let record = object_at(ws, p);
+        if record==0u64 || ref_flag(ws, record,"hidden") { continue };
+        if hosted_type(ws, record,"UILabel") || hosted_type(ws, record,"UIButton") || hosted_type(ws, record,"UITextView") ||
+            hosted_type(ws, record,"PKCanvasView") || hosted_type(ws, record,"WKWebView") {
+            ref_push(ws, controls,current);
+            continue
+        };
+        let children = if Host.present(record,"arrangedSubviews") { child_ref(ws, record,"arrangedSubviews") }
+            else { child_ref(ws, record,"children") };
+        let count = Host.ref_length(children);
+        if sat_add(Host.ref_length(stack),count)>512u64 { reject(ws, "Oversized representable hierarchy") };
+        for j in 0u64..(count) { ref_push(ws, stack,Host.ref_item(children,sat_sub(count,sat_add(j,1u64)))) }
+    };
+    if Host.ref_length(stack)!=0u64 { reject(ws, "Oversized representable hierarchy") };
+    controls
+}
+fn accessory_buttons(ws:[u8],id:u64,root:u64) -> u64 needs { Host } {
+    let items=hosted_controls(ws, root);
+    let buttons=new_list(ws);
+    for i in 0u64..(Host.ref_length(items)) {
+        let p=Host.number_item(items,i);
+        if hosted_type(ws, object_at(ws, p),"UIButton") {
+            let node=hosted_button(ws, id,p);
+            if node!=0u64 { ref_push(ws, buttons,node) }
+        }
+    };
+    buttons
+}
+
+// UIKit keeps the selection when a menu or picker takes focus. A browser
+// caret move may have changed it without producing a text edit.
+fn set_hosted_range(ws:[u8],record:u64,selection:u64) -> bool needs { Host } {
+    if !Host.is_integer(child_ref(ws, selection,"location")) || !Host.is_integer(child_ref(ws, selection,"length")) { false } else {
+        let start = ref_number(ws, selection,"location");
+        let length = ref_number(ws, selection,"length");
+        let content = child_ref(ws, Host.property_ref(ref_number(ws, record,"textStorage")),"text");
+        let total = Host.ref_length(content);
+        let end = sat_add(start,length);
+        if end>total || (start>0u64 && start<total && (Host.code_unit(content,start)&64512u64)==56320u64) ||
+            (end>0u64 && end<total && (Host.code_unit(content,end)&64512u64)==56320u64) { false } else {
+            write_number(ws, record,"selection",start);
+            write_number(ws, record,"selectionLength",length);
+            true
+        }
+    }
+}
+
+fn prepare_accessory(ws:[u8],action:u64) -> bool needs { Host } {
+    let id = ref_number(ws, action,"inputAccessory");
+    let field = command_at(ws, id);
+    let p = ref_number(ws, field,"textView");
+    let record = object_at(ws, p);
+    let request = child_ref(ws, Host.scope_ref(),"inputAccessory");
+    if !ref_flag(ws, field,"input") || record==0u64 || ref_flag(ws, record,"readOnly") || !accepts_touch(ws, p) ||
+        (request!=0u64 && !Host.same_ref(child_ref(ws, request,"id"),Host.numeric_ref(id))) { reject(ws, "The input accessory is no longer active") };
+    let selection = child_ref(ws, request,"selectedRange");
+    if selection!=0u64 && !set_hosted_range(ws, record,selection) { reject(ws, "Invalid input accessory selection") };
+    Host.focus_hosted(p)
+}
+fn press_hosted_button(ws:[u8],action:u64) needs { Host } {
+    let sender = ref_number(ws, action,"sender");
+    if !accepts_touch(ws, sender) {
+        reject(ws, "The represented control is no longer active")
+    };
+    if !ref_flag(ws, action,"inputAccessory") || prepare_accessory(ws, action) {
+        if ref_flag(ws, action,"action") {
+            Host.invoke_builder(ref_number(ws, action,"action"),ref_number(ws, action,"item"),0u64,ref_number(ws, action,"context"),5u64)
+        };
+        let targets = child_ref(ws, action,"targets");
+        for i in 0u64..(Host.ref_length(targets)) {
+            let target = Host.ref_item(targets,i);
+            Host.hosted_target(ref_number(ws, target,"target"),child_ref(ws, target,"selector"),sender)
+        }
+    };
+    Host.invalidate(ref_number(ws, action,"owner"))
+}
+
+fn attachment_size(ws:[u8],dimension:u64,fallback:u64) -> u64 needs { Host } {
+    let n=if finite_real(ws, dimension) && less_real(ws, Host.numeric_ref(0u64),dimension) { dimension } else { fallback };
+    if finite_real(ws, n) && less_real(ws, Host.numeric_ref(0u64),n) && !less_real(ws, Host.numeric_ref(4096u64),n) { n } else { Host.numeric_ref(96u64) }
+}
+
+// Keep the original UTF-16 replacement characters in the editable value.
+// Only metadata-free display PNGs and their placement leave the worker.
+fn next_attachment_marker(ws:[u8],value:u64,start:u64) -> u64 needs { Host } {
+    Host.text_index(value,"￼",start) // U+FFFC OBJECT REPLACEMENT CHARACTER
+}
+fn attachment_positions(ws:[u8],storage:u64,value:u64) -> u64 needs { Host } {
+    let runs=child_ref(ws, storage,"runs");
+    let positions=new_list(ws);
+    for i in 0u64..(Host.ref_length(runs)) {
+        if Host.ref_length(positions)>=128u64 { break };
+        let run=Host.ref_item(runs,i);
+        let ref=ref_number(ws, child_ref(ws, run,"refs"),"NSAttachmentAttributeName");
+        if ref!=0u64 && hosted_type(ws, object_at(ws, ref),"NSTextAttachment") {
+            let attachment=Host.property_ref(ref);
+            let start=ref_number(ws, run,"start");
+            let end=smaller(ws, Host.ref_length(value),ref_number(ws, run,"end"));
+            if ref_number(ws, attachment,"imageRef")!=0u64 && end>start {
+                let segment=Host.substring(value,start,end);
+                for n in 0u64..(smaller(ws, sat_sub(end,start),sat_sub(128u64,Host.ref_length(positions)))) {
+                    let from=if n==0u64 { 0u64 } else { sat_sub(sat_add(ref_number(ws, last_ref(ws, positions),"location"),1u64),start) };
+                    let at=sat_add(start,next_attachment_marker(ws, segment,from));
+                    if at>=end { break };
+                    let position=Host.new_record();
+                    write_number(ws, position,"location",at);
+                    write_ref(ws, position,"attachment",attachment);
+                    Host.append(positions,position)
+                }
+            }
+        }
+    };
+    positions
+}
+
+// Share at most 1 MiB of encoded data across the field. Start at 2x for
+// the editor's 192-point image, then reduce the requested edge as needed.
+// Use the existing 96px preview for sources outside ImageIO's scaler.
+fn bounded_preview(ws:[u8],image:u64,budget:u64) -> u64 needs { Host } {
+    ({ let best = 0u64; for i in 0u64..(5u64) { best = ({ let edge=({ let size = 384u64; for j in 0u64..(i) { size = ({ size/2u64 }); }; size });
+        if best!=0u64 || (edge==384u64 && budget<65536u64) || (edge==192u64 && budget<16384u64) { best }
+        else {
+            let preview=Host.attachment_preview(image,edge);
+            if Host.is_string(preview) && Host.ref_length(preview)>0u64 && Host.ref_length(preview)<=budget { preview } else { 0u64 }
+        } }); }; best })
+}
+fn inline_attachments(ws:[u8],props:u64,storage:u64,value:u64) needs { Host } {
+    let positions=attachment_positions(ws, storage,value);
+    let count=Host.ref_length(positions);
+    if count>0u64 {
+        let list=new_list(ws);
+        let remaining=({ let left = 1048576u64; for i in 0u64..(count) { left = ({ let position=Host.ref_item(positions,i);
+            let attachment=child_ref(ws, position,"attachment");
+            let image=ref_number(ws, attachment,"imageRef");
+            let slots=sat_sub(count,i);
+            let preview=if slots==0u64 { 0u64 } else { bounded_preview(ws, image,left/slots) };
+            if preview==0u64 { left } else {
+                let bounds=child_ref(ws, attachment,"bounds");
+                let picture=Host.property_ref(image);
+                let item=Host.new_record();
+                write_number(ws, item,"location",ref_number(ws, position,"location"));
+                write_number(ws, item,"length",1u64);
+                write_ref(ws, item,"thumbnail",preview);
+                write_ref(ws, item,"width",attachment_size(ws, Host.ref_item(bounds,2u64),child_ref(ws, picture,"width")));
+                write_ref(ws, item,"height",attachment_size(ws, Host.ref_item(bounds,3u64),child_ref(ws, picture,"height")));
+                Host.append(list,item);
+                sat_sub(left,Host.ref_length(preview))
+            } }); }; left });
+        if remaining<1048576u64 { write_ref(ws, props,"attachments",list) }
+    }
+}
+fn representable_webview(ws:[u8],p:u64,record:u64) needs { Host } {
+    let info=Host.ensure_webview(p);
+    let props=Host.new_record();
+    let vid=ref_number(ws, info,"id");
+    if vid!=0u64 { write_number(ws, props,"webViewId",vid) };
+    let frame=child_ref(ws, record,"frame");
+    let fw=child_ref(ws, frame,"width");
+    let fh=child_ref(ws, frame,"height");
+    if finite_real(ws, fw) && less_real(ws, Host.numeric_ref(0u64),fw) { write_ref(ws, props,"width",fw) };
+    if finite_real(ws, fh) && less_real(ws, Host.numeric_ref(0u64),fh) { write_ref(ws, props,"height",fh) };
+    if Host.present(record,"opaque") && !ref_flag(ws, record,"opaque") { write_flag(ws, props,"isOpaque",false) };
+    let bg=child_ref(ws, child_ref(ws, record,"background"),"value");
+    if Host.is_string(bg) { write_ref(ws, props,"background",bg) };
+    if Host.present(record,"accessibility") { copy_field(ws, props,record,"accessibility") };
+    if Host.present(record,"identifier") { copy_field(ws, props,record,"identifier") };
+    let u=child_ref(ws, info,"url");
+    if Host.is_string(u) { write_ref(ws, props,"url",u) };
+    let t=child_ref(ws, info,"title");
+    if Host.is_string(t) { write_ref(ws, props,"title",t) };
+    let element=Host.make_element("webview",props);
+}
+fn representable_canvas(ws:[u8],p:u64) needs { Host } {
+    let props=Host.new_record();
+    let ready=Host.canvas_sync(p,props,0u64) && accepts_touch(ws, p);
+    let id=sat_add(action_count(ws),1u64);
+    if ready { write_number(ws, props,"action",id) } else { write_flag(ws, props,"disabled",true) };
+    let node=Host.make_element("canvas",props);
+    if ready {
+        let command=Host.new_record();
+        write_flag(ws, command,"input",true);
+        write_number(ws, command,"canvasView",p);
+        write_number(ws, command,"canvasNode",node);
+        write_number(ws, command,"owner",ref_number(ws, runtime_ref(ws),"activeView"));
+        register_command(ws, id,command)
+    }
+}
+fn edit_canvas(ws:[u8],action:u64) -> bool needs { Host } {
+    let p=ref_number(ws, action,"canvasView");
+    let node=Host.property_ref(ref_number(ws, action,"canvasNode"));
+    if p==0u64 || node==0u64 || !accepts_touch(ws, p) { false } else {
+        Host.control_effect("begin");
+        Host.canvas_sync(p,node,child_ref(ws, Host.scope_ref(),"points"))
+    }
+}
+fn representable_field(ws:[u8],p:u64,record:u64) needs { Host } {
+    let storage = Host.property_ref(ref_number(ws, record,"textStorage"));
+    let raw = child_ref(ws, storage,"text");
+    let value = if Host.is_string(raw) { raw } else { child_ref(ws, record,"text") };
+    let label = child_ref(ws, record,"accessibility");
+    let props = Host.new_record();
+    write_ref(ws, props,"text",if Host.is_string(label) { label } else { literal_ref(ws, "") });
+    write_ref(ws, props,"value",if Host.is_string(value) { value } else { literal_ref(ws, "") });
+    if Host.is_string(raw) && next_attachment_marker(ws, raw,0u64)<Host.ref_length(raw) { inline_attachments(ws, props,storage,raw) };
+    write_flag(ws, props,"multiline",true);
+    if Host.present(record,"identifier") { copy_field(ws, props,record,"identifier") };
+    if ref_flag(ws, record,"readOnly") || !accepts_touch(ws, p) {
+        write_flag(ws, props,"disabled",true)
+    } else {
+        let id = sat_add(action_count(ws),1u64);
+        let command = Host.new_record();
+        write_flag(ws, command,"input",true);
+        write_number(ws, command,"textView",p);
+        write_number(ws, command,"owner",ref_number(ws, runtime_ref(ws),"activeView"));
+        register_command(ws, id,command);
+        write_number(ws, props,"action",id);
+        if ref_flag(ws, record,"inputAccessoryView") {
+            let buttons = accessory_buttons(ws, id,ref_number(ws, record,"inputAccessoryView"));
+            if Host.ref_length(buttons)>0u64 {
+                write_ref(ws, props,"inputAccessoryView",buttons);
+                let selection = Host.new_record();
+                write_number(ws, selection,"location",ref_number(ws, record,"selection"));
+                write_number(ws, selection,"length",ref_number(ws, record,"selectionLength"));
+                write_ref(ws, props,"selectedRange",selection);
+                if ref_flag(ws, record,"resignedFirstResponder") { write_flag(ws, props,"resignedFirstResponder",true) }
+            }
+        }
+    };
+    let element = Host.make_element("field",props);
+}
+fn edit_representable(ws:[u8],action:u64) needs { Host } {
+    let p=ref_number(ws, action,"textView");
+    if accepts_touch(ws, p) && Host.edit_hosted(p) { Host.invalidate(ref_number(ws, action,"owner")) }
+}
+
+// A duplicate SwiftUI mount key deliberately loses its reuse candidate.
+// Track pending teardown by the actual mounted object instead, so even
+// indistinguishable siblings each end editing and dismantle exactly once.
+fn remember_representable(ws:[u8],item:u64) needs { Host } {
+    let pending=ensure_map(ws, guest_field(ws, "redrawing"),"pendingUIViews");
+    Host.map_set(pending,child_ref(ws, item,"uiView"),item)
+}
+
+fn mount_representable(ws:[u8],item:u64) needs { Host } {
+    let table = ref_number(ws, item,"representable");
+    let meta = ref_number(ws, item,"meta");
+    let witness = ref_number(ws, item,"witness");
+    let old = child_ref(ws, item,"uiView");
+    if old!=0u64 {
+        let pending=child_ref(ws, guest_field(ws, "redrawing"),"pendingUIViews");
+        if pending!=0u64 { Host.map_delete(pending,old) }
+    };
+    let mounted = if old != 0u64 { old } else { make_representable(ws, item,table,meta,witness) };
+    let update = app_requirement(ws, table,"_$$s7SwiftUI19UIViewRepresentableP06updateC0_7contexty0C4TypeQz_AA0cD7ContextVyxGtFTq");
+    if update != 0u64 {
+        let ignored = Host.call_representable(update,ref_number(ws, item,"value"),0u64,
+            ref_number(ws, mounted,"view"),ref_number(ws, mounted,"context"),meta,witness);
+    };
+    let controls=hosted_controls(ws, ref_number(ws, mounted,"view"));
+    let editors=new_list(ws);
+    for i in 0u64..(Host.ref_length(controls)) {
+        let p=Host.number_item(controls,i);
+        let record=object_at(ws, p);
+        if hosted_type(ws, record,"PKCanvasView") {
+            representable_canvas(ws, p)
+        } else { if hosted_type(ws, record,"WKWebView") {
+            representable_webview(ws, p,record)
+        } else { if hosted_type(ws, record,"UITextView") {
+            ref_push(ws, editors,Host.ref_item(controls,i));
+            representable_field(ws, p,record)
+        } else { if hosted_type(ws, record,"UILabel") {
+            let props=Host.new_record();
+            control_label(ws, record,props);
+            write_ref(ws, props,"text",if ref_flag(ws, record,"text") { child_ref(ws, record,"text") } else { Host.text("") });
+            let label=Host.make_element("text",props);
+        } else {
+            let node=hosted_button(ws, 0u64,p);
+            if node!=0u64 { let button=Host.make_element("button",node); }
+        } } } }
+    };
+    let previous=child_ref(ws, mounted,"editors");
+    let active=child_ref(ws, runtime_ref(ws),"firstResponder");
+    if active!=0u64 && list_position(ws, previous,active,0u64)!=0u64 && list_position(ws, editors,active,0u64)==0u64 { Host.end_hosted(number_value(ws, active)) };
+    write_ref(ws, mounted,"editors",editors)
+}
+
+fn dismantle_representable(ws:[u8],item:u64) needs { Host } {
+    let mounted = child_ref(ws, item,"uiView");
+    write_ref(ws, item,"uiView",0u64);
+    let active=child_ref(ws, runtime_ref(ws),"firstResponder");
+    if active!=0u64 && list_position(ws, child_ref(ws, mounted,"editors"),active,0u64)!=0u64 { Host.end_hosted(number_value(ws, active)) };
+    let stop = app_requirement(ws, ref_number(ws, item,"representable"),"_$$s7SwiftUI19UIViewRepresentableP09dismantleC0_11coordinatory0C4TypeQz_11CoordinatorQztFZTq");
+    let meta = ref_number(ws, item,"meta");
+    if stop != 0u64 {
+        let ignored = Host.call_representable(stop,meta,0u64,ref_number(ws, mounted,"view"),
+            word_at(ws, ref_number(ws, mounted,"context")),meta,ref_number(ws, item,"witness"));
+    }
+}
+
+fn dismantle_unmounted_views(ws:[u8]) needs { Host } {
+    let pending=child_ref(ws, guest_field(ws, "redrawing"),"pendingUIViews");
+    if pending!=0u64 {
+        let items=Host.map_values(pending);
+        for i in 0u64..(Host.ref_length(items)) { dismantle_representable(ws, Host.ref_item(items,i)) }
+    }
+}

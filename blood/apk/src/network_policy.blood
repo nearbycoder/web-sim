@@ -1,0 +1,117 @@
+// Prove platform HTTPS trust for apps targeting API 28 or later. Recognize
+// only a simple base policy or local development HTTP exceptions. Neither
+// case enables cleartext traffic or access to a host loopback address.
+// This decision is made from the current APK, never the saved catalog.
+const POLICY_ID: u64 = 70u64
+const POLICY_VARIANTS: u64 = 71u64
+const POLICY_PACKAGES: u64 = 72u64
+const LOCAL_RULES: u64 = 73u64
+const TABLE_FILE: u64 = 10u64
+
+fn checked_entry(mut ws: [u8], bytes: u64, index: u64, path: u64, format: u64) -> u64 needs { Host } {
+    let entry = Host.map_get(Host.prop(index, b"entries"), path)
+    expect(entry != 0u64)
+    let start = Host.number(index, b"start")
+    locate_member(mut ws, bytes, path, entry, start, format)
+    entry
+}
+
+fn checked_metadata(mut ws: [u8], bytes: u64, index: u64, name: [u8], document: u64) -> bool needs { Host } {
+    let path = Host.text(name)
+    let entry = checked_entry(mut ws, bytes, index, path, TABLE_FILE)
+    let n = Host.size(document)
+    n == Host.number(entry, b"size") && archive_crc(mut ws, document, n) == Host.number(entry, b"crc")
+}
+
+fn policy_element(node: u64, tag: [u8], attrs: u64, children: u64) -> bool needs { Host } {
+    Host.is_text(Host.prop(node, b"name"), tag) && Host.prop(node, b"namespace") == 0u64 &&
+        Host.size(Host.prop(node, b"attributeList")) == attrs && Host.size(Host.prop(node, b"children")) == children &&
+        Host.prop(node, b"idIndex") == 0u64 && Host.prop(node, b"classIndex") == 0u64 &&
+        Host.prop(node, b"styleIndex") == 0u64
+}
+
+fn policy_flag(node: u64, name: [u8], on: bool) -> bool needs { Host } {
+    let attribute = Host.item(Host.prop(node, b"attributeList"), 0u64)
+    let raw = Host.prop(attribute, b"raw")
+    let raw_ok = raw == 0u64 || (if on { Host.is_text(raw, b"true") } else { Host.is_text(raw, b"false") })
+    Host.is_text(Host.prop(attribute, b"name"), name) &&
+        Host.prop(attribute, b"namespace") == 0u64 && Host.prop(attribute, b"resourceId") == 0u64 &&
+        raw_ok && Host.number(attribute, b"type") == 18u64 &&
+        Host.number(attribute, b"data") == (if on { 4294967295u64 } else { 0u64 })
+}
+
+fn development_host(node: u64) -> u64 needs { Host } {
+    let plain = policy_element(node, b"domain", 0u64, 1u64)
+    let exact = policy_element(node, b"domain", 1u64, 1u64) && policy_flag(node, b"includeSubdomains", false)
+    if !plain && !exact { return 0u64 }
+    let child = Host.item(Host.prop(node, b"children"), 0u64)
+    let host = Host.prop(child, b"text")
+    if !Host.is_text(Host.prop(child, b"name"), b"#text") { return 0u64 }
+    if Host.is_text(host, b"localhost") { return 1u64 }
+    if Host.is_text(host, b"127.0.0.1") { return 2u64 }
+    if Host.is_text(host, b"::1") { return 4u64 }
+    if Host.is_text(host, b"10.0.2.2") { return 8u64 }
+    0u64
+}
+
+fn standard_base(mut ws: [u8], n: u64) -> bool needs { Host } {
+    let root = decode_xml(mut ws, n)
+    if !policy_element(root, b"network-security-config", 0u64, 1u64) { return false }
+    let base = Host.item(Host.prop(root, b"children"), 0u64)
+    if policy_element(base, b"base-config", 1u64, 0u64) {
+        return policy_flag(base, b"cleartextTrafficPermitted", false)
+    }
+    let domains = Host.prop(base, b"children")
+    let count = Host.size(domains)
+    if count > 0u64 && count <= 4u64 && policy_element(base, b"domain-config", 1u64, count) &&
+        policy_flag(base, b"cleartextTrafficPermitted", true) {
+        let hosts = 0u64
+        let bad = false
+        for i in 0..count {
+            let bit = development_host(Host.item(domains, i))
+            if bit == 0u64 || (hosts & bit) != 0u64 {
+                bad = true
+            } else {
+                hosts = hosts | bit
+            }
+        }
+        if bad { return false }
+        // Bits 0 and 1 describe exact names for a guest-only listener.
+        // An emulator host alias can never enable a connection.
+        if hosts < 16u64 { save(mut ws, LOCAL_RULES, hosts & 3u64) }
+        return hosts < 16u64
+    }
+    false
+}
+
+// Optional XML parsing can fail independently of the offline application.
+// The host catches a malformed binary document at this synchronous boundary.
+@export("check_base_config")
+pub fn check_base_config(mut ws: [u8], bytes: u64, xml: u64, table: u64, output: u64) -> bool needs { Host } {
+    let id = cell(ws, POLICY_ID)
+    let names = Host.prop(output, b"resourceNames")
+    let name = Host.map_get_n(names, id)
+    let values = Host.prop(output, b"resourceValues")
+    let record = Host.map_get_n(values, id)
+    let path = Host.prop(record, b"string")
+    if name == 0u64 || id / 16777216u64 != 127u64 || Host.number(record, b"type") != 3u64 {
+        return false
+    }
+    let kind = Host.item(name, 0u64)
+    if resource_format(kind, path, false, true, 0u64, false) != 1u64 || !Host.is_text(kind, b"xml") {
+        return false
+    }
+    // Reject aliased or configuration-dependent policy resources. The caller
+    // counted variants before the normal resource selection discarded any.
+    let index = build_directory(mut ws, bytes)
+    if !checked_metadata(mut ws, bytes, index, b"AndroidManifest.xml", xml) ||
+        !checked_metadata(mut ws, bytes, index, b"resources.arsc", table) {
+        return false
+    }
+    let entry = checked_entry(mut ws, bytes, index, path, 1u64)
+    let file = Host.inflate_slice(bytes, Host.number(entry, b"start"), Host.number(entry, b"packed"),
+        Host.number(entry, b"method"), Host.number(entry, b"size"), true)
+    let n = Host.stage_bytes(file)
+    n == Host.number(entry, b"size") && n <= 65536u64 &&
+        file_info(mut ws, n, 1u64, Host.number(entry, b"crc"), 0u64) == 1u64 && standard_base(mut ws, n)
+}

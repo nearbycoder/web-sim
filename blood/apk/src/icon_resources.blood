@@ -1,0 +1,265 @@
+// Installation needs a handful of drawables and colors, not the launcher's
+// full DEX resource maps. Index just the supported type chunks. References
+// in compiled XML are resolved lazily, including aliases and compact entries.
+const ICON_TYPES: u64 = 2u64
+const ICON_CHUNKS: u64 = 107u64
+const ICON_DIRECTORY: u64 = 108u64
+const ICON_ARCHIVE: u64 = 109u64
+const ICON_TABLE: u64 = 110u64
+const ICON_WORK: u64 = 111u64
+const ICON_BYTES: u64 = 112u64
+const ICON_VISITS: u64 = 113u64
+const ICON_DIRTY: u64 = 114u64
+const ICON_PIXELS: u64 = 115u64
+const ICON_VARIANTS: u64 = 7011u64
+const ICON_FILES: u64 = 7012u64
+const ICON_ATTEMPTED: u64 = 7017u64
+
+fn has_launcher_icon(ws: [u8]) -> bool {
+    cell(ws, ICON_REF) != 0u64 || cell(ws, ROUND_ICON_REF) != 0u64 || cell(ws, LAUNCHER_ICON) != 0u64
+}
+
+fn icon_chunk(mut ws: [u8], prefix: u64, address: u64, end: u64) needs { Host } {
+    let p = off(mut ws, address)
+    let kind = rd8(mut ws, p + 8u64)
+    let pool = cell(ws, TYPE_NAMES)
+    let index = sat_sub(kind, 1u64)
+    if pool != 0u64 && kind != 0u64 &&
+        (is_name(mut ws, pool, index, b"mipmap") || is_name(mut ws, pool, index, b"drawable") ||
+         is_name(mut ws, pool, index, b"color")) {
+        let header = rd16(mut ws, p + 2u64)
+        let config_size = rd32(mut ws, p + 20u64)
+        expect(header >= 24u64 && config_size >= 4u64 && config_size <= sat_sub(header, 20u64))
+        let density = density_at(mut ws, p)
+        let rank = value_rank(mut ws, p, density)
+        if rank != 0u64 {
+            let variant_count = sat_add(cell(ws, ICON_VARIANTS), 1u64)
+            let stored = put_cell(mut ws, ICON_VARIANTS, variant_count)
+            expect(stored <= 4096u64)
+            let mark = Host.scope_mark()
+            let old = Host.map_get_n(cell(ws, ICON_CHUNKS), prefix)
+            let chunks = if old != 0u64 {
+                old
+            } else {
+                let list = Host.array()
+                Host.map_set_n(cell(ws, ICON_CHUNKS), prefix, list)
+                list
+            }
+            expect(Host.size(chunks) < 512u64)
+            let chunk = Host.object()
+            Host.put_number(chunk, b"at", p)
+            Host.put_number(chunk, b"end", end)
+            Host.put_number(chunk, b"rank", rank)
+            Host.put_bool(chunk, b"color", is_name(mut ws, pool, index, b"color"))
+            Host.append(chunks, chunk)
+            Host.scope_release(mark)
+        }
+    }
+}
+
+// The table and the ZIP reader share the same bounded window. Restore only
+// the prefix the last local header and its payload could have overwritten.
+fn restore_icon_table(mut ws: [u8]) needs { Host } {
+    if cell(ws, ICON_DIRTY) != 0u64 {
+        let table = cell(ws, ICON_TABLE)
+        let written = Host.stage_slice(table, 0u64, cell(ws, ICON_DIRTY))
+        save(mut ws, LIMIT, sat_add(BASE, Host.size(table)))
+        save(mut ws, ICON_DIRTY, 0u64)
+    }
+}
+
+fn icon_scalar(mut ws: [u8], chunk: u64, tag: u64) -> u64 needs { Host } {
+    let p = off(mut ws, Host.number(chunk, b"at"))
+    let end = Host.number(chunk, b"end")
+    let entries = p + rd32(mut ws, p + 16u64)
+    let flags = rd8(mut ws, p + 9u64)
+    let count = rd32(mut ws, p + 12u64)
+    let cost = if (flags & 1u64) != 0u64 { count } else { 1u64 }
+    let work = sat_add(cell(ws, ICON_WORK), cost)
+    let stored = put_cell(mut ws, ICON_WORK, work)
+    expect(entries <= end && stored <= 1048576u64)
+    let header = rd16(mut ws, p + 2u64)
+    let offset = find_entry(mut ws, p + header, count, tag, flags, entries)
+    if offset == NO_INDEX {
+        0u64
+    } else {
+        scalar_at(mut ws, entries + (offset & NO_INDEX), end)
+    }
+}
+
+fn icon_variant(mut ws: [u8], id: u64, legacy: bool) -> u64 needs { Host } {
+    let variants = Host.map_get_n(cell(ws, ICON_CHUNKS), id / 65536u64)
+    let result = Host.object()
+    let best = 0u64
+    for i in 0..Host.size(variants) {
+        let mark = Host.scope_mark()
+        let chunk = Host.item(variants, i)
+        let rank = Host.number(chunk, b"rank")
+        let value = if rank > best { icon_scalar(mut ws, chunk, id & 65535u64) } else { 0u64 }
+        if value != 0u64 {
+            let p = off(mut ws, value)
+            let kind = rd8(mut ws, p + 3u64)
+            let data = rd32(mut ws, p + 4u64)
+            let path = 0u64
+            if kind == 3u64 {
+                let s = string_span(mut ws, cell(ws, TABLE_POOL), data)
+                if s.size <= 2048u64 { path = Host.decode(s.at, s.size, s.wide) }
+            }
+            let format = 0u64
+            if path != 0u64 {
+                let color = Host.truth(Host.prop(chunk, b"color"))
+                let kind_ref = 0u64
+                if color { kind_ref = Host.text(b"color") } else { kind_ref = Host.text(b"drawable") }
+                format = resource_format(kind_ref, path, !color, color, 0u64, false)
+            }
+            let raster = (format == 2u64 || format == 3u64) &&
+                (!legacy || !Host.map_has(cell(ws, ICON_ATTEMPTED), path))
+            if kind == 1u64 || kind == 7u64 || (kind >= 28u64 && kind <= 31u64) || raster ||
+                (!legacy && (format == 1u64 || format == 4u64 && Host.webp_available())) {
+                Host.put_number(result, b"type", kind)
+                Host.put_number(result, b"data", data)
+                Host.put_number(result, b"format", format)
+                Host.put(result, b"string", path)
+                best = rank
+            }
+        }
+        Host.scope_release(mark)
+    }
+    if best == 0u64 { 0u64 } else { result }
+}
+
+// These three public framework colors have invariant ARGB values. Other
+// system resources can depend on the device theme and are not app assets.
+fn framework_color(id: u64) -> u64 needs { Host } {
+    if id < 17170443u64 || id > 17170445u64 { return 0u64 }
+    let value = Host.object()
+    Host.put_number(value, b"type", 28u64)
+    let data = if id == 17170443u64 {
+        NO_INDEX
+    } else if id == 17170444u64 {
+        4278190080u64
+    } else {
+        0u64
+    }
+    Host.put_number(value, b"data", data)
+    value
+}
+
+fn icon_target(mut ws: [u8], id: u64, legacy: bool) -> u64 needs { Host } {
+    restore_icon_table(mut ws)
+    let current = Host.integer(id)
+    for i in 0..17u64 {
+        if Host.is_integer(current) {
+            let visits = sat_add(cell(ws, ICON_VISITS), 1u64)
+            let stored = put_cell(mut ws, ICON_VISITS, visits)
+            expect(stored <= 128u64)
+            let key = Host.as_int(current)
+            let value = if key / 16777216u64 == 1u64 {
+                framework_color(key)
+            } else {
+                icon_variant(mut ws, key, legacy)
+            }
+            let kind = Host.number(value, b"type")
+            if kind == 1u64 || kind == 7u64 { current = Host.prop(value, b"data") } else { current = value }
+        }
+    }
+    if Host.is_integer(current) { 0u64 } else { current }
+}
+
+fn icon_file(mut ws: [u8], value: u64) -> u64 needs { Host } {
+    let path = Host.prop(value, b"string")
+    let format = Host.number(value, b"format")
+    let directory = cell(ws, ICON_DIRECTORY)
+    let entry = Host.map_get(Host.prop(directory, b"entries"), path)
+    let n = Host.number(entry, b"size")
+    let limit = if format == 1u64 { 262144u64 } else { 4194304u64 }
+    expect(format >= 1u64 && format <= 4u64 && n > 0u64 && n <= limit)
+    let files = sat_add(cell(ws, ICON_FILES), 1u64)
+    let file_stored = put_cell(mut ws, ICON_FILES, files)
+    expect(file_stored <= 32u64)
+    let byte_total = sat_add(cell(ws, ICON_BYTES), n)
+    let bytes_stored = put_cell(mut ws, ICON_BYTES, byte_total)
+    expect(bytes_stored <= 8388608u64)
+    let dirty = if n < 1054u64 { 1054u64 } else { n }
+    if dirty > cell(ws, ICON_DIRTY) { save(mut ws, ICON_DIRTY, dirty) }
+    let bytes = cell(ws, ICON_ARCHIVE)
+    locate_member(mut ws, bytes, path, entry, Host.number(directory, b"start"), format)
+    let file = Host.inflate_slice(bytes, Host.number(entry, b"start"), Host.number(entry, b"packed"),
+        Host.number(entry, b"method"), n, true)
+    let file_size = Host.size(file)
+    let staged = Host.stage_bytes(file)
+    expect(file_size == n && file_info(mut ws, staged, format, Host.number(entry, b"crc"), 0u64) == 1u64)
+    if format == 1u64 {
+        decode_xml(mut ws, n)
+    } else {
+        // The shared pixel reader can recover complete scanlines from a
+        // truncated stream. A PNG returned verbatim must also end with
+        // the empty IEND chunk and its fixed CRC.
+        if format == 2u64 {
+            let tail = off(mut ws, sat_sub(cell(ws, LIMIT), 12u64))
+            expect(n >= 45u64 && rd32(mut ws, tail) == 0u64 && rd32(mut ws, tail + 4u64) == 1145980233u64 &&
+                rd32(mut ws, tail + 8u64) == 2187346606u64)
+        }
+        let image = if format == 4u64 { webp_frame(mut ws, file, n) } else { Host.icon_image(file) }
+        let pixels = wrap_mul(Host.number(image, b"width"), Host.number(image, b"height"))
+        expect(pixels > 0u64)
+        let pixel_total = sat_add(cell(ws, ICON_PIXELS), pixels)
+        let pixel_stored = put_cell(mut ws, ICON_PIXELS, pixel_total)
+        expect(pixel_stored <= 2097152u64)
+        image
+    }
+}
+
+@export("launcher_icon")
+pub fn launcher_icon(mut ws: [u8], bytes: u64, table: u64) -> u64 needs { Host } {
+    save(mut ws, ICON_ARCHIVE, bytes)
+    save(mut ws, ICON_TABLE, table)
+    let directory = build_directory(mut ws, bytes)
+    save(mut ws, ICON_DIRECTORY, directory)
+    let chunks = Host.new_map()
+    save(mut ws, ICON_CHUNKS, chunks)
+    let attempted = Host.new_map()
+    save(mut ws, ICON_ATTEMPTED, attempted)
+    save(mut ws, ICON_DIRTY, 0u64)
+    save(mut ws, ICON_WORK, 0u64)
+    save(mut ws, ICON_BYTES, 0u64)
+    save(mut ws, ICON_VISITS, 0u64)
+    save(mut ws, ICON_PIXELS, 0u64)
+    save(mut ws, ICON_VARIANTS, 0u64)
+    save(mut ws, ICON_FILES, 0u64)
+    save(mut ws, ICON_POINTS, 0u64)
+    save(mut ws, PATH_CHARS, 0u64)
+    save(mut ws, STROKE_POINTS, 0u64)
+    save(mut ws, CLIP_POINTS, 0u64)
+    // Prefer anydpi and then the xxxhdpi variant on the API-35 device.
+    let key = configuration(mut ws, 640u64, false)
+    save(mut ws, READ_STRINGS, ICON_TYPES)
+    save(mut ws, TABLE_POOL, 0u64)
+    let staged_table = Host.stage_bytes(table)
+    resources(mut ws, staged_table)
+    save(mut ws, READ_STRINGS, 0u64)
+    // Activity aliases can carry their own art. Fall back to an eligible
+    // legacy raster of the same ID before trying a different declaration.
+    let activity = cell(ws, LAUNCHER_ICON)
+    let app = cell(ws, ICON_REF)
+    let round = cell(ws, ROUND_ICON_REF)
+    let selected = 0u64
+    for i in 0..3u64 {
+        let id = if i == 0u64 { activity } else if i == 1u64 { app } else { round }
+        if selected == 0u64 && id != 0u64 && !(i > 0u64 && id == activity) && !(i == 2u64 && id == app) {
+            let icon = Host.try_icon(id, false)
+            if icon == 0u64 {
+                selected = Host.try_icon(id, true)
+            } else {
+                // An asynchronous codec can still reject the bitstream
+                // after we release the archive. Keep a bounded alternative.
+                if Host.size(Host.prop(icon, b"bitmaps")) != 0u64 {
+                    let fallback = Host.try_icon(id, true)
+                    Host.put(icon, b"fallback", fallback)
+                }
+                selected = icon
+            }
+        }
+    }
+    selected
+}

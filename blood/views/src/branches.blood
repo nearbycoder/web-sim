@@ -1,0 +1,160 @@
+namespace views;
+
+// A conditional storage tag indexes branches. Each branch can contain
+// multiple generic arguments. Resolve a concrete first child or specialized
+// reader before choosing among the remaining custom views.
+
+// A result builder can lower enum construction directly into guest code.
+// In that case there is no _swift_storeEnumTagMultiPayload call to observe.
+// A resolved, inline EmptyView overlay has a known layout and a one-byte tag.
+fn conditional_operand(ws:[u8],meta:u64) -> u64 needs { Host } {
+    if meta == 0u64 || metadata_record(ws, meta) == 0u64 { 8u64 } else { Host.type_size(meta) }
+}
+
+fn build_conditional(ws:[u8]) needs { Host } {
+    let source = arg(ws, 0u64);
+    let output = arg(ws, 8u64);
+    if source != 0u64 && output != 0u64 {
+        let first = arg(ws, 1u64);
+        let second = arg(ws, 2u64);
+        let a = conditional_operand(ws, first);
+        let b = conditional_operand(ws, second);
+        let payload = larger(ws, a,b);
+        // A resilient view's 512-byte workspace is a capacity, not the
+        // number of initialized bytes in an inline stack value. Use the
+        // same opaque prefix as the Swift copy witness for unknown layouts.
+        let opaque = (a == 512u64 && type_parts(ws, metadata_record(ws, first)) != 0u64)
+            || (b == 512u64 && type_parts(ws, metadata_record(ws, second)) != 0u64);
+        let width = if opaque { 24u64 } else { smaller(ws, sat_add(payload,1u64),65536u64) };
+        copy_inline(ws, output,source,width);
+        let entry = metadata_record(ws, first);
+        let head = ref_number(ws, entry,"inlineView");
+        // Both arms can have exactly the same ModifiedContent type. Swift
+        // has already selected the value at offset zero. Capture the known
+        // concrete prefix before the opaque result loses the rest of it.
+        // Never probe the discriminator at the end of a scratch allocation.
+        if opaque && first == second && head != 0u64 && guest_field(ws, "page") != 0u64 &&
+            head != ref_number(ws, guest_field(ws, "building"),"meta") && Host.type_size(head) <= a {
+            let captured = capture_body(ws, head,source,false);
+        };
+        if !opaque && head != 0u64 && payload < 65536u64 && ref_named(ws, Host.ref_item(type_parts(ws, entry),2u64),"name","_OverlayModifier") {
+            let tag = byte_at(ws, sat_add(source,payload));
+            if tag == 0u64 { let captured = capture_body(ws, head,source,false); };
+            if tag == 1u64 && metadata_record(ws, second) != 0u64 { let captured = Host.capture_view(second,source); }
+        }
+    }
+}
+
+fn is_view(ws:[u8],desc:u64) -> bool needs { Host } {
+    desc != 0u64 && nominal_conformance(ws, desc,"_$$s7SwiftUI4ViewMp") != 0u64
+}
+fn concrete_descriptor(ws:[u8],desc:u64,excluding:u64) -> bool needs { Host } {
+    let type = Host.mapped_number(guest_field(ws, "descriptors"),desc);
+    type != 0u64 && !Host.same_ref(type,excluding) && (ref_number(ws, type,"flags") & 128u64) == 0u64 && is_view(ws, desc)
+}
+@export("concrete_view")
+pub fn concrete_view(ws:[u8],desc:u64) -> u64 needs { Host } {
+    if concrete_descriptor(ws, desc,child_ref(ws, Host.scope_ref(),"excluding")) { Host.nominal_metadata(desc) } else { 0u64 }
+}
+
+// A nested conditional may store the same tag twice in one ForEach row.
+// The next iteration can legitimately repeat that same type. For leading
+// stack and split children the check covers the whole current view list.
+fn captured_descriptor(ws:[u8],desc:u64,local:bool) -> bool needs { Host } {
+    let views = guest_field(ws, "views");
+    let first = if local { ref_number(ws, runtime_ref(ws),"payloadStart") } else { 0u64 };
+    let owner = guest_field(ws, "activeView");
+    ({ let found = false; for i in 0u64..(sat_sub(Host.ref_length(views),first)) { found = ({ if found { true } else {
+            let item = Host.ref_item(views,sat_add(first,i));
+            ref_number(ws, child_ref(ws, item,"type"),"desc") == desc && (!local || Host.same_ref(child_ref(ws, item,"parent"),owner))
+        } }); }; found })
+}
+@export("capture_split_payload")
+pub fn capture_split_payload(ws:[u8],value:u64,key:[u8],tag:u64) -> bool needs { Host } {
+    let ref = child_ref(ws, Host.scope_ref(),"ref");
+    let first = part_descriptor(ws, child_ref(ws, ref,"parts"),1u64);
+    if tag != 0u64 || first == 0u64 { false } else {
+        if !Host.present(ref,"splitFirst") { write_flag(ws, ref,"splitFirst",split_branch(ws, key,tag)) };
+        ref_flag(ws, ref,"splitFirst") && concrete_descriptor(ws, first,0u64)
+            && (captured_descriptor(ws, first,false) || Host.capture_nominal(first,value))
+    }
+}
+
+fn pick_payload(ws:[u8],value:u64,key:[u8],tag:u64) needs { Host } {
+    let scope = Host.scope_ref();
+    let ref = child_ref(ws, scope,"ref");
+    let parts = child_ref(ws, ref,"parts");
+    // Arguments are immutable after metadata registration. A zero choice
+    // is cached too, so primitive-only rows need no further conformance scan.
+    let choices = ensure_map(ws, ref,"payloadChoices");
+    let cached = Host.mapped_number(choices,tag);
+    let child = if cached != 0u64 { number_value(ws, cached) } else {
+        let choice = payload_child(ws, key,Host.ref_length(parts),tag);
+        Host.store_number(choices,tag,Host.numeric_ref(choice));
+        choice
+    };
+    if child != 0u64 {
+        let desc = part_descriptor(ws, parts,sat_sub(child,1u64));
+        if !captured_descriptor(ws, desc,true) && Host.capture_nominal(desc,value) {
+            let entry = child_ref(ws, scope,"entry");
+            // A concrete IDView with a String key owns its subtree even when
+            // it was captured outside a split layout. Changing the key must
+            // retire its coordinator before an old edit can reach a new ID.
+            if tag == 0u64 && Host.present(entry,"identityOffset") {
+                let address = sat_add(value,ref_number(ws, entry,"identityOffset"));
+                write_ref(ws, last_ref(ws, guest_field(ws, "views")),"navigationKey",Host.text_ref(address,true))
+            }
+        }
+    }
+}
+
+// Move the inline appearance from the enclosing picker to the selected
+// child. Preserve both callbacks before the guest reuses the stack.
+fn payload_appearance(ws:[u8],value:u64,tag:u64) needs { Host } {
+    let child = last_ref(ws, guest_field(ws, "views"));
+    let name = child_ref(ws, child_ref(ws, child,"type"),"name");
+    let wrapper = Host.concat_text(Host.concat_text(literal_ref(ws, "[ModifiedContent]y["),name),literal_ref(ws, "][_AppearanceActionModifier]G"));
+    let modified = mapped_ref(ws, guest_field(ws, "metadata"),wrapper);
+    let type = metadata_record(ws, number_value(ws, modified));
+    let key = child_ref(ws, child_ref(ws, Host.scope_ref(),"ref"),"key");
+    if Host.present(type,"appearanceOffset") && Host.selected_slot(key,wrapper,tag) {
+        let layouts = guest_field(ws, "appearanceLayouts");
+        let owner = child_ref(ws, guest_field(ws, "building"),"meta");
+        if Host.same_ref(mapped_ref(ws, layouts,owner),modified) { Host.map_delete(layouts,owner) };
+        let storage = allocate(ws, 32u64);
+        copy_inline(ws, storage,sat_add(value,ref_number(ws, type,"appearanceOffset")),32u64);
+        write_number(ws, child,"inlineAppearance",storage)
+    }
+}
+
+@export("capture_payload")
+pub fn capture_payload(ws:[u8],value:u64,key:[u8],tag:u64) needs { Host } {
+    if starts(ws, key,"[Storage]y") {
+        let reader = if tag == 1u64 && ref_number(ws, guest_field(ws, "readerSpecializations"),"size") != 0u64 {
+            reader_candidate(ws, reader_sibling(ws, key))
+        } else { 0u64 };
+        let head = child_ref(ws, child_ref(ws, Host.scope_ref(),"entry"),"inlineHead");
+        if reader != 0u64 { let captured = Host.capture_view(reader,value); }
+        else { if tag == 0u64 && head != 0u64 {
+            let captured = Host.capture_view(ref_number(ws, head,"target"),sat_add(value,ref_number(ws, head,"offset")));
+        } else {
+            let before = view_count(ws);
+            if !capture_split_payload(ws, value,key,tag) { pick_payload(ws, value,key,tag) };
+            if before != view_count(ws) && has(ws, key,"[_AppearanceActionModifier]") { payload_appearance(ws, value,tag) }
+        } };
+        if tag == 0u64 && starts(ws, key,"[Storage]y[HStack]y[TupleContent]y") { horizontal_reader_row(ws) }
+    }
+}
+
+// An Optional stores its concrete content as the first symbolic argument.
+// A padded stack has a wrapper argument before its concrete child.
+
+fn wrapped_child(ws:[u8],meta:u64,padded:bool) -> u64 needs { Host } {
+    let ref = child_ref(ws, Host.type_record(meta),"typeref");
+    let field = if padded { "paddedContent" } else { "optionalContent" };
+    if ref != 0u64 && !Host.present(ref,field) { write_flag(ws, ref,field,Host.wrapper_shape(child_ref(ws, ref,"key"),padded)) };
+    let child = if ref_flag(ws, ref,field) {
+        concrete_view(ws, part_descriptor(ws, child_ref(ws, ref,"parts"),if padded { 1u64 } else { 0u64 }))
+    } else { 0u64 };
+    if child == 0u64 && padded { meta } else { child }
+}

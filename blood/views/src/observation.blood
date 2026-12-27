@@ -1,0 +1,112 @@
+namespace views;
+
+// The getter may synchronously enter other tracked getters. Record every
+// active tracking scope and remove all aliases before invoking a listener.
+
+fn observe_access(ws:[u8],id:u64) needs { Host } {
+    if id != 0u64 && ref_named(ws, object_at(ws, id),"name","ObservationRegistrar") {
+        let view = guest_field(ws, "building");
+        if view != 0u64 { add_number(ws, ensure_set(ws, view,"observed"),id) };
+        let stack = guest_field(ws, "_obsTrackStack");
+        for i in 0u64..(Host.ref_length(stack)) { add_number(ws, Host.ref_item(stack,i),id) }
+    }
+}
+fn retain_listener(ws:[u8],fnptr:u64,capture:u64,tracked:u64) needs { Host } {
+    let listener = Host.new_record();
+    write_number(ws, listener,"fn",fnptr);
+    write_number(ws, listener,"ctx",capture);
+    write_flag(ws, listener,"fired",false);
+    write_ref(ws, listener,"registrars",tracked);
+    let listeners = guest_field(ws, "_obsTrackListeners");
+    let ids = Host.map_values(tracked);
+    for i in 0u64..(Host.ref_length(ids)) {
+        let id = Host.ref_item(ids,i);
+        let previous = Host.map_get(listeners,id);
+        let active = if previous != 0u64 { previous } else {
+            let fresh = Host.new_set();
+            Host.map_set(listeners,id,fresh);
+            fresh
+        };
+        Host.set_member(active,listener)
+    }
+}
+fn callback_word(ws:[u8],result:u64,index:u64) -> u64 needs { Host } {
+    Host.as_number(Host.ref_item(result,index))
+}
+@export("fire_observation")
+pub fn fire_observation(ws:[u8],id:u64) needs { Host } {
+    let listeners = guest_field(ws, "_obsTrackListeners");
+    let active = Host.mapped_number(listeners,id);
+    if ref_number(ws, active,"size") != 0u64 {
+        let pending = Host.map_values(active);
+        for i in 0u64..(Host.ref_length(pending)) {
+            let listener = Host.ref_item(pending,i);
+            let ids = Host.map_values(child_ref(ws, listener,"registrars"));
+            for j in 0u64..(Host.ref_length(ids)) {
+                let group = Host.map_get(listeners,Host.ref_item(ids,j));
+                if group != 0u64 { Host.map_delete(group,listener) }
+            }
+        };
+        let code = Host.map_get(child_ref(ws, guest_field(ws, "image"),"sections"),Host.text("__text"));
+        let first = ref_number(ws, code,"addr");
+        let end = sat_add(first,ref_number(ws, code,"size"));
+        for i in 0u64..(Host.ref_length(pending)) {
+            let listener = Host.ref_item(pending,i);
+            if ref_flag(ws, listener,"fired") { continue };
+            write_flag(ws, listener,"fired",true);
+            let fnptr = ref_number(ws, listener,"fn");
+            let result = Host.closure_registers(fnptr,ref_number(ws, listener,"ctx"),0u64,false,0u64,0u64);
+            let inner = callback_word(ws, result,0u64);
+            if inner >= first && inner < end && inner != fnptr {
+                Host.invoke_builder(inner,0u64,0u64,callback_word(ws, result,1u64),4u64)
+            }
+        }
+    }
+}
+fn first_observer(ws:[u8],id:u64) -> u64 needs { Host } {
+    let root = runtime_ref(ws);
+    if id == 0u64 || ref_flag(ws, root,"uiKit") || ref_flag(ws, root,"dirty") && is_zero(ws, root,"dirtyFrom") { 0u64 }
+    else {
+        let views = child_ref(ws, root,"views");
+        let count = Host.ref_length(views);
+        let owner = ({ let index = count; for i in 0u64..(count) { index = ({ if index == count && Host.contains_member(views,i,"observed",id) { i } else { index } }); }; index });
+        if owner == count { 0u64 } else { owner }
+    }
+}
+@export("invalidate_observer")
+pub fn invalidate_observer(ws:[u8],id:u64) needs { Host } {
+    if id != 0u64 { fire_observation(ws, id); Host.note_observation(id) } else { Host.note_mutation() };
+    Host.dirty_from(first_observer(ws, id))
+}
+fn observe_closure(ws:[u8],tracking:bool,id:u64) needs { Host } {
+    let apply = arg(ws, if tracking { 0u64 } else { 2u64 });
+    let capture = arg(ws, if tracking { 1u64 } else { 3u64 });
+    let output = arg(ws, 8u64);
+    let change = if tracking { arg(ws, 2u64) } else { 0u64 };
+    let saved = if change != 0u64 { Host.retained_capture(arg(ws, 3u64)) } else { 0u64 };
+    let tracked = if tracking { Host.new_set() } else { 0u64 };
+    let stack = if tracking { guest_field(ws, "_obsTrackStack") } else { 0u64 };
+    if !tracking && id != 0u64 { fire_observation(ws, id) };
+    let result = Host.closure_registers(apply,capture,output,true,stack,tracked);
+    if tracking {
+        if change != 0u64 && ref_number(ws, tracked,"size") != 0u64 { retain_listener(ws, change,saved,tracked) }
+    } else { invalidate_observer(ws, id) };
+    if result != 0u64 {
+        for i in 0u64..(if tracking { 4u64 } else { 1u64 }) { result_word(ws, i,callback_word(ws, result,i)) };
+        result_word(ws, 21u64,callback_word(ws, result,8u64))
+    }
+}
+fn observation_operation(ws:[u8],op:u64) needs { Host } {
+    if op == UI_OBS_META { return_type(ws, "ObservationRegistrar",8u64) }
+    else { if op == UI_OBS_INIT {
+        let handle = make_object(ws, "ObservationRegistrar",Host.numeric_ref(0u64));
+        if arg(ws, 8u64) != 0u64 { assign(ws, arg(ws, 8u64),handle) } else { result_word(ws, 0u64,handle) }
+    } else { if op == UI_OBS_TRACKING { observe_closure(ws, true,0u64) }
+    else {
+        let id = indirect_value(ws, arg(ws, 20u64));
+        if op == UI_OBS_ACCESS { observe_access(ws, id) };
+        if op == UI_OBS_WILL_SET && id != 0u64 { fire_observation(ws, id) };
+        if op == UI_OBS_DID_SET { invalidate_observer(ws, id) };
+        if op == UI_OBS_WITH_MUTATION { observe_closure(ws, false,id) }
+    } } }
+}

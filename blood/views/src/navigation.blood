@@ -1,0 +1,138 @@
+namespace views;
+
+fn unsupported_destination(ws:[u8],meta:u64) needs { Host } {
+    Host.fail_ref(Host.concat_text(Host.text("Unsupported navigation destination "),type_spelling(ws, meta)))
+}
+
+fn redraw_from(ws:[u8],root:u64,index:u64) needs { Host } {
+    write_flag(ws, root,"dirty",true);
+    write_number(ws, root,"dirtyFrom",index)
+}
+
+// An adaptive layout can move the root under a direct destination. Restore
+// its current offsets so Back never retires controls in preceding columns.
+fn replace_direct(ws:[u8],root:u64,sheet:u64,list:u64,index:u64,old:u64,next:u64) needs { Host } {
+    copy_field(ws, next,old,"actionStart");
+    copy_field(ws, next,old,"modifierStart");
+    if sheet != 0u64 {
+        write_number(ws, next,"pendingEnd",sat_add(index,1u64));
+        write_ref(ws, sheet,"direct",if ref_flag(ws, next,"presenter") { next } else { 0u64 })
+    };
+    ref_replace(ws, list,index,next);
+    redraw_from(ws, root,index)
+}
+
+@export("push_direct")
+pub fn push_direct(ws:[u8],meta:u64,value:u64) needs { Host } {
+    let root = runtime_ref(ws);
+    let sheet = child_ref(ws, root,"activeSheet");
+    let list = child_ref(ws, root,"views");
+    let index = ref_number(ws, sheet,"start");
+    let presenter = Host.ref_item(list,index);
+    if presenter == 0u64 || !Host.capture_view(meta,value) { unsupported_destination(ws, meta) } else {
+        let next = Host.ref_pop(list);
+        write_ref(ws, next,"presenter",presenter);
+        replace_direct(ws, root,sheet,list,index,presenter,next)
+    }
+}
+
+// Swift owns the array ABI. SwiftUI owns the destination, binding and
+// invalidation rules. An empty path cannot be popped.
+fn change_path(ws:[u8],route:u64,value:u64) needs { Host } {
+    let root = runtime_ref(ws);
+    let nav = child_ref(ws, root,"navigation");
+    if nav != 0u64 && ref_flag(ws, nav,"isPath") {
+        if !nav_path_change(ws, nav,route,value) { reject(ws, "No destination for the selected value") }
+    } else {
+        if nav == 0u64 || (route != 0u64 && ref_number(ws, child_ref(ws, nav,"dest"),"route") != route) {
+            reject(ws, "No destination for the selected value")
+        } else {
+            if route != 0u64 || ref_number(ws, nav,"count") != 0u64 {
+                let array = Host.navigation_array(nav,value,if route != 0u64 { Host.type_size(route) } else { 0u64 });
+                if array == 0u64 { reject(ws, "Invalid Swift navigation path") };
+                write_binding(ws, ref_number(ws, nav,"binding"),array,8u64);
+                write_flag(ws, root,"dirty",true);
+                write_ref(ws, root,"dirtyFrom",0u64)
+            }
+        }
+    }
+}
+
+fn dismiss_destination(ws:[u8],target:u64) needs { Host } {
+    let root = runtime_ref(ws);
+    if target == 4u64 {
+        let sheet = child_ref(ws, root,"activeSheet");
+        let list = child_ref(ws, root,"views");
+        let index = ref_number(ws, sheet,"start");
+        let current = Host.ref_item(list,index);
+        replace_direct(ws, root,sheet,list,index,current,child_ref(ws, current,"presenter"))
+    };
+    if target == 5u64 {
+        let dest = child_ref(ws, root,"presentedDestination");
+        let p = allocate(ws, 1u64);
+        write_byte(ws, p,0u64);
+        write_binding(ws, ref_number(ws, dest,"binding"),p,1u64);
+        redraw_from(ws, root,ref_number(ws, dest,"owner"))
+    };
+    if target == 6u64 { change_path(ws, 0u64,0u64) };
+    if target == 8u64 { retreat_column(ws) };
+    if target == 7u64 {
+        let sheet = child_ref(ws, root,"activeSheet");
+        if sheet != 0u64 {
+            let nil = Host.absent_payload(ref_number(ws, sheet,"itemType"));
+            clear_presentation(ws, ref_number(ws, sheet,"binding"),nil,Host.absent_width());
+            // A toolbar action may also write deeper child state after
+            // dismissal. Retain the presenter as the outer redraw bound.
+            write_flag(ws, sheet,"dismissed",true);
+            redraw_from(ws, root,ref_number(ws, sheet,"owner"))
+        }
+    }
+}
+
+fn dismiss_path(ws:[u8],sheet:bool) needs { Host } {
+    let root = runtime_ref(ws);
+    let target = if sheet { 7u64 } else {
+        back_target(ws, false,false,false,direct_path(ws),ref_flag(ws, root,"presentedDestination"),
+            ref_flag(ws, child_ref(ws, root,"navigation"),"count"),inside_sheet(ws),ref_flag(ws, root,"splitBack"))
+    };
+    dismiss_destination(ws, target)
+}
+
+// Use only the first destination registered by this root builder. The
+// selected record stays on the Wasm stack while a nested destination runs.
+fn navigation_destination(ws:[u8],route:u64,content:u64,capture:u64,target:u64) needs { Host } {
+    let item = new_modifier(ws, "destination",capture);
+    write_number(ws, item,"route",route);
+    write_number(ws, item,"content",content);
+    write_number(ws, item,"target",target);
+    append_modifier(ws, item)
+}
+fn stack_destination(ws:[u8],first:u64,meta:u64) -> u64 needs { Host } {
+    let modifiers = guest_field(ws, "modifiers");
+    let count = sat_sub(Host.ref_length(modifiers),first);
+    let dest = ({ let found = 0u64; for i in 0u64..(count) { found = ({ if found != 0u64 { found } else {
+            let entry = Host.ref_item(modifiers,sat_add(first,i));
+            if ref_named(ws, entry,"name","destination") { entry } else { 0u64 }
+        } }); }; found });
+    if dest == 0u64 { 0u64 } else {
+        let key = child_ref(ws, child_ref(ws, Host.type_record(meta),"typeref"),"key");
+        if key != 0u64 && Host.starts_with(key,"Say") { dest } else { 0u64 }
+    }
+}
+fn bind_navigation(ws:[u8],binding:u64,array:u64,count:u64,stride:u64,meta:u64,dest:u64) needs { Host } {
+    let nav = Host.new_record();
+    write_number(ws, nav,"binding",binding);
+    write_number(ws, nav,"array",array);
+    write_number(ws, nav,"count",count);
+    write_number(ws, nav,"stride",stride);
+    write_number(ws, nav,"meta",meta);
+    write_ref(ws, nav,"dest",dest);
+    write_ref(ws, runtime_ref(ws),"navigation",nav)
+}
+fn assign_route(ws:[u8],index:u64,array:u64,depth:u64) needs { Host } {
+    let view = view_at(ws, index);
+    write_number(ws, view,"route",array);
+    write_number(ws, view,"navigationKey",array);
+    write_number(ws, view,"navigationDepth",depth)
+}
+fn direct_path(ws:[u8]) -> bool needs { Host } { ref_flag(ws, runtime_ref(ws),"directDestination") }

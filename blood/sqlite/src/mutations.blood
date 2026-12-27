@@ -1,0 +1,219 @@
+// Ported from oil/sqlite/mutations.
+namespace sqlite
+
+@derive(Copy)
+struct Mutation {
+    db: u64,
+    table: u64,
+    stmt: u64,
+    bindings: u64,
+    indexes: u64,
+    alias: u64,
+    rowid_index: u64,
+    owned: u64,
+}
+
+fn writable_row(mut ws: [u64], write: Mutation, index: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let rows = Host.prop(write.table, "rows");
+    let row = Host.item(rows, index);
+    if (write.owned != 0u64) {
+            Host.map_delete(Host.prop(write.db, "constraintKeys"), rows)
+        };
+    if ((write.owned != 0u64) && Host.map_has(write.owned, row)) {
+            row
+        } else {
+            let detached = Host.copy(row);
+            Host.replace(rows, index, detached);
+            if (write.owned != 0u64) {
+                        Host.map_set(write.owned, detached, detached)
+                    };
+            detached
+        }
+}
+
+fn assign_value(mut ws: [u64], table: u64, values: u64, position: u64, value: u64) -> () needs { Host } {
+    ws[0] = ws[0];
+    let column = Host.by_key(Host.prop(table, "columns"), position);
+    let stored = apply_affinity(mut ws, copy_scalar(mut ws, value), Host.prop(column, "affinity"));
+    Host.replace(values, index_arg(mut ws, position), stored)
+}
+
+fn update_values(mut ws: [u64], write: Mutation, sets: u64, row: u64, ctx: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let values = Host.array();
+    append_values(mut ws, values, Host.prop(row, "vals"));
+    for i in 0u64..(Host.size(sets)) {
+            let assignment = Host.item(sets, i);
+            let names = Host.prop(assignment, "cols");
+            let expr = Host.prop(assignment, "expr");
+            if (names == 0u64) {
+                        let idx = require_column(mut ws, write.table, Host.prop(assignment, "col"));
+                        assign_value(mut ws, write.table, values, idx, eval_node(mut ws, write.db, expr, ctx, write.bindings, 0u64))
+                    } else {
+                        let rhs = eval_node(mut ws, write.db, expr, ctx, write.bindings, 0u64);
+                        let items = if Host.is_array(rhs) {
+                                        rhs
+                                    } else {
+                                        single(mut ws, rhs)
+                                    };
+                        for j in 0u64..(Host.size(names)) {
+                                        let idx = require_column(mut ws, write.table, Host.item(names, j));
+                                        assign_value(mut ws, write.table, values, idx, Host.item(items, j))
+                                    }
+                    }
+        };
+    values
+}
+
+fn update_row(mut ws: [u64], write: Mutation, row: u64, ctx: u64, sets: u64, removed: u64) -> bool needs { Host } {
+    ws[0] = ws[0];
+    let upsert = (removed == 0u64);
+    let action = if upsert {
+            0u64
+        } else {
+            Host.prop(write.stmt, "conflictAction")
+        };
+    let ignore = Host.is_text(action, "IGNORE");
+    let values = update_values(mut ws, write, sets, row, ctx);
+    if (!valid_values(mut ws, write.table, values, ignore)) {
+            false
+        } else {
+            let id = if negative_int(mut ws, write.rowid_index) {
+                        Host.prop(row, "_rowid")
+                    } else {
+                        as_integer(mut ws, Host.item(values, write.rowid_index))
+                    };
+            let candidate = row_record(mut ws, id, values);
+            if (!validate_check_constraints(mut ws, write.db, write.table, candidate, ignore)) {
+                        false
+                    } else {
+                        if (!validate_row_fks(mut ws, write.db, db_store(mut ws, write.db), write.table, candidate, ignore, (!ignore))) {
+                                        false
+                                    } else {
+                                        let conflicts = conflicting_rows(mut ws, write.db, write.table, write.indexes, candidate, row, removed);
+                                        if ((Host.size(conflicts) != 0u64) && ignore) {
+                                                            false
+                                                        } else {
+                                                            if (Host.size(conflicts) != 0u64) {
+                                                                                    if upsert {
+                                                                                                                Host.raise(CONSTRAINT_UNIQUE, Host.concat(Host.text("UNIQUE constraint failed: "), Host.prop(write.table, "name")))
+                                                                                                            };
+                                                                                    if Host.is_text(action, "REPLACE") {
+                                                                                                                mark_conflicts(mut ws, write.table, removed, conflicts)
+                                                                                                            } else {
+                                                                                                                constraint_error(mut ws, write.table, Host.item(conflicts, 0u64), false)
+                                                                                                            }
+                                                                                };
+                                                            Host.put(row, "_rowid", id);
+                                                            Host.put(row, "vals", values);
+                                                            true
+                                                        }
+                                    }
+                    }
+        }
+}
+
+fn mutate_rows(mut ws: [u64], write: Mutation, deleting: bool) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let rows = Host.prop(write.table, "rows");
+    let indices = write_indices(mut ws, write.db, write.table, write.alias, write.stmt, write.bindings);
+    let limit = Host.prop(write.stmt, "limit");
+    let selected = apply_limit(mut ws, indices, limit, Scope { db: write.db, ctx: 0u64, bindings: write.bindings, ctes: 0u64 });
+    let changed = Host.array();
+    let updates = Host.array();
+    let removed = Host.new_map();
+    let sets = Host.prop(write.stmt, "sets");
+    let sources = single(mut ws, write_source(mut ws, write.table, write.alias));
+    let saved = Host.mark();
+    for i in 0u64..(Host.size(selected)) {
+            Host.reset(saved);
+            let index = index_arg(mut ws, Host.item(selected, i));
+            let row = Host.item(rows, index);
+            if deleting {
+                        Host.map_set(removed, row, row);
+                        Host.append(changed, row)
+                    } else {
+                        if Host.map_has(removed, row) {
+                                        continue
+                                    };
+                        let target = writable_row(mut ws, write, index);
+                        let old_vals = Host.prop(target, "vals");
+                        let ctx = joined_context(mut ws, sources, single(mut ws, target), 0u64);
+                        if update_row(mut ws, write, target, ctx, sets, removed) {
+                                        Host.append(changed, target);
+                                        let pair = Host.object();
+                                        Host.put(pair, "oldVals", old_vals);
+                                        Host.put(pair, "newVals", Host.prop(target, "vals"));
+                                        Host.append(updates, pair)
+                                    }
+                    }
+        };
+    Host.reset(saved);
+    let replaced = if ((!deleting) && (Host.map_size(removed) != 0u64)) {
+            Host.map_values(removed)
+        } else {
+            0u64
+        };
+    remove_rows(mut ws, write.table, removed);
+    let store = db_store(mut ws, write.db);
+    if deleting {
+            propagate_fk_delete(mut ws, write.db, store, write.table, changed)
+        } else {
+            if (replaced != 0u64) {
+                        propagate_fk_delete(mut ws, write.db, store, write.table, replaced)
+                    };
+            propagate_fk_update(mut ws, write.db, store, write.table, updates);
+            let check_saved = Host.mark();
+            for i in 0u64..(Host.size(changed)) {
+                        Host.reset(check_saved);
+                        let ok_self = validate_row_fks(mut ws, write.db, store, write.table, Host.item(changed, i), false, false)
+                    };
+            Host.reset(check_saved)
+        };
+    changed
+}
+
+fn write_result(mut ws: [u64], write: Mutation, changed: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    Host.put_number(write.db, "changes", Host.size(changed));
+    Host.put_number(write.db, "totalChanges", sat_add(Host.number(write.db, "totalChanges"), Host.size(changed)));
+    let fields = Host.prop(write.stmt, "returning");
+    if (fields == 0u64) {
+            empty_result(mut ws)
+        } else {
+            let meta = write_source(mut ws, write.table, write.alias);
+            Host.put(meta, "columns", column_names(mut ws, write.table));
+            let sources = single(mut ws, meta);
+            let columns = expand_columns(mut ws, fields, sources);
+            let rows = Host.array();
+            let saved = Host.mark();
+            for i in 0u64..(Host.size(changed)) {
+                        Host.reset(saved);
+                        let ctx = joined_context(mut ws, sources, single(mut ws, Host.item(changed, i)), 0u64);
+                        Host.append(rows, project_row(mut ws, fields, Scope { db: write.db, ctx: ctx, bindings: write.bindings, ctes: 0u64 }, true))
+                    };
+            Host.reset(saved);
+            result_set(mut ws, columns, rows, 0u64)
+        }
+}
+
+fn change_rows(mut ws: [u64], db: u64, store: u64, stmt: u64, kind: u64, bindings: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let table = require_table(mut ws, store, Host.prop(stmt, "tableName"));
+    let alias = table_alias(mut ws, stmt, table);
+    let rowid = index_arg(mut ws, Host.prop(table, "rowidAliasIdx"));
+    let owned = if (Host.size(Host.prop(stmt, "upserts")) != 0u64) {
+            Host.new_map()
+        } else {
+            0u64
+        };
+    let write = Mutation { db: db, table: table, stmt: stmt, bindings: bindings, indexes: unique_indexes(mut ws, store, table), alias: alias, rowid_index: rowid, owned: owned };
+    let changed = if Host.is_text(kind, "INSERT") {
+            insert_rows(mut ws, write)
+        } else {
+            mutate_rows(mut ws, write, Host.is_text(kind, "DELETE"))
+        };
+    write_result(mut ws, write, changed)
+}
+

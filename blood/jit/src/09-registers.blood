@@ -1,0 +1,160 @@
+// All X registers are i64 locals. W writes always zero-extend and XZR
+// reads/writes become constants/drops. Only encodings that permit SP
+// use the register-31 local. Scalar FP and SIMD access the state directly.
+@overflow(wrap)
+fn iconst(mut ws: [u64], x: bool, n: u64) {
+    if x { i64c(mut ws, n) } else { i32c(mut ws, n) }
+}
+
+fn int_op(mut ws: [u64], x: bool, op32: u64, op64: u64) {
+    op(mut ws, if x { op64 } else { op32 })
+}
+
+@overflow(wrap)
+fn local_for(mut ws: [u64], r: u64) -> u64 { ws[LOCAL + (r & 31u64)] }
+
+@overflow(wrap)
+fn gp_get(mut ws: [u64], x: bool, r: u64, sp: bool) {
+    if r == 31u64 && !sp {
+        iconst(mut ws, x, 0u64)
+    } else {
+        let local = local_for(mut ws, r);
+        get(mut ws, local);
+        if !x { op(mut ws, I32_WRAP_I64) }
+    }
+}
+
+@overflow(wrap)
+fn gp_set(mut ws: [u64], x: bool, r: u64, sp: bool) {
+    if r == 31u64 && !sp {
+        op(mut ws, DROP)
+    } else {
+        if !x { op(mut ws, I64_EXTEND_I32_U) };
+        let local = local_for(mut ws, r);
+        set(mut ws, local)
+    }
+}
+
+fn x_get(mut ws: [u64], r: u64) { gp_get(mut ws, true, r, false) }
+fn x_set(mut ws: [u64], r: u64) { gp_set(mut ws, true, r, false) }
+fn w_get(mut ws: [u64], r: u64) { gp_get(mut ws, false, r, false) }
+fn w_set(mut ws: [u64], r: u64) { gp_set(mut ws, false, r, false) }
+
+fn first_temp(x: bool) -> u64 { if x { L_T0 } else { L_TI0 } }
+
+@overflow(wrap)
+fn shifted(mut ws: [u64], x: bool, kind: u64, amount: u64) {
+    if amount != 0u64 {
+        iconst(mut ws, x, amount);
+        shift_op(mut ws, x, kind)
+    }
+}
+
+fn shift_op(mut ws: [u64], x: bool, kind: u64) {
+    if kind == 0u64 {
+        int_op(mut ws, x, I32_SHL, I64_SHL)
+    } else {
+        if kind == 1u64 {
+            int_op(mut ws, x, I32_SHR_U, I64_SHR_U)
+        } else {
+            if kind == 2u64 {
+                int_op(mut ws, x, I32_SHR_S, I64_SHR_S)
+            } else {
+                int_op(mut ws, x, I32_ROTR, I64_ROTR)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn extended(mut ws: [u64], x: bool, r: u64, kind: u64, shift: u64) {
+    gp_get(mut ws, x, r, false);
+    if kind == 0u64 || kind == 1u64 || (x && kind == 2u64) {
+        let mask = if kind == 0u64 { 255u64 } else { if kind == 1u64 { 65535u64 } else { WORD } };
+        iconst(mut ws, x, mask);
+        int_op(mut ws, x, I32_AND, I64_AND)
+    } else {
+        if kind == 4u64 {
+            int_op(mut ws, x, I32_EXTEND8_S, I64_EXTEND8_S)
+        } else {
+            if kind == 5u64 {
+                int_op(mut ws, x, I32_EXTEND16_S, I64_EXTEND16_S)
+            } else {
+                if kind == 6u64 && x { op(mut ws, I64_EXTEND32_S) }
+            }
+        }
+    };
+    shifted(mut ws, x, 0u64, shift)
+}
+
+// Every consumer is an if or select, so a set bit can be used in place
+// of a normalized 1. For GT, fold Z into the sign bit of N xor V.
+@overflow(wrap)
+fn condition(mut ws: [u64], cond: u64) {
+    let base = cond & 14u64;
+    let inverse = (cond & 1u64) != 0u64;
+    if base == 14u64 {
+        i32c(mut ws, 1u64)
+    } else {
+        if base == 0u64 || base == 2u64 || base == 6u64 {
+            let mask = if base == 0u64 { 1073741824u64 } else { if base == 2u64 { 536870912u64 } else { 268435456u64 } };
+            get(mut ws, L_NZCV); i32c(mut ws, mask); op(mut ws, I32_AND);
+            if inverse { op(mut ws, I32_EQZ) }
+        } else {
+            if base == 4u64 {
+                get(mut ws, L_NZCV); i32c(mut ws, 0u64); op(mut ws, if inverse { I32_GE_S } else { I32_LT_S })
+            } else {
+                if base == 8u64 {
+                    get(mut ws, L_NZCV); i32c(mut ws, 1610612736u64); op(mut ws, I32_AND); i32c(mut ws, 536870912u64);
+                    op(mut ws, if inverse { I32_NE } else { I32_EQ })
+                } else {
+                    get(mut ws, L_NZCV); get(mut ws, L_NZCV); i32c(mut ws, 3u64); op(mut ws, I32_SHL); op(mut ws, I32_XOR);
+                    if base == 12u64 { get(mut ws, L_NZCV); i32c(mut ws, 1u64); op(mut ws, I32_SHL); op(mut ws, I32_OR) };
+                    i32c(mut ws, 0u64); op(mut ws, if inverse { I32_LT_S } else { I32_GE_S })
+                }
+            }
+        }
+    }
+}
+
+fn carry_in(mut ws: [u64]) {
+    get(mut ws, L_NZCV); i32c(mut ws, 29u64); op(mut ws, I32_SHR_U); i32c(mut ws, 1u64); op(mut ws, I32_AND)
+}
+
+@overflow(wrap)
+fn nz(mut ws: [u64], x: bool) {
+    let result = first_temp(x) + 2u64;
+    get(mut ws, result); iconst(mut ws, x, 0u64); int_op(mut ws, x, I32_LT_S, I64_LT_S); i32c(mut ws, 31u64); op(mut ws, I32_SHL);
+    get(mut ws, result); int_op(mut ws, x, I32_EQZ, I64_EQZ); i32c(mut ws, 30u64); op(mut ws, I32_SHL); op(mut ws, I32_OR)
+}
+
+@overflow(wrap)
+fn arithmetic_flags(mut ws: [u64], x: bool, sub: bool, carry: bool) {
+    let a = first_temp(x);
+    let b = a + 1u64;
+    let result = a + 2u64;
+    nz(mut ws, x);
+    if sub {
+        get(mut ws, a); get(mut ws, b);
+        if carry { int_op(mut ws, x, I32_GT_U, I64_GT_U) } else { int_op(mut ws, x, I32_GE_U, I64_GE_U) }
+    } else {
+        get(mut ws, result); get(mut ws, a); int_op(mut ws, x, I32_LT_U, I64_LT_U)
+    };
+    if carry {
+        // For ADC/SBC equality propagates the input carry. The narrow
+        // result replaced TI2, so take that bit from the original NZCV.
+        if x { get(mut ws, L_TI2) } else { carry_in(mut ws) };
+        if sub { get(mut ws, a); get(mut ws, b) } else { get(mut ws, result); get(mut ws, a) };
+        int_op(mut ws, x, I32_EQ, I64_EQ); op(mut ws, I32_AND); op(mut ws, I32_OR)
+    };
+    i32c(mut ws, 29u64); op(mut ws, I32_SHL); op(mut ws, I32_OR);
+    if sub {
+        get(mut ws, a); get(mut ws, b); int_op(mut ws, x, I32_XOR, I64_XOR);
+        get(mut ws, a); get(mut ws, result); int_op(mut ws, x, I32_XOR, I64_XOR)
+    } else {
+        get(mut ws, a); get(mut ws, result); int_op(mut ws, x, I32_XOR, I64_XOR);
+        get(mut ws, b); get(mut ws, result); int_op(mut ws, x, I32_XOR, I64_XOR)
+    };
+    int_op(mut ws, x, I32_AND, I64_AND); iconst(mut ws, x, 0u64); int_op(mut ws, x, I32_LT_S, I64_LT_S);
+    i32c(mut ws, 28u64); op(mut ws, I32_SHL); op(mut ws, I32_OR); set(mut ws, L_NZCV)
+}

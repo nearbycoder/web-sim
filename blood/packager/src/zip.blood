@@ -1,0 +1,398 @@
+// Pure Blood ZIP central directory reader and bounded entry extraction.
+// No external unzip process or host helper is used.
+namespace packager;
+
+pub struct ZipEntry {
+    pub name: str,
+    pub method: u64,
+    pub flags: u64,
+    pub crc: u64,
+    pub compressed: u64,
+    pub uncompressed: u64,
+    pub local_offset: u64,
+}
+
+pub struct ZipArchive {
+    pub entries: Vec<ZipEntry>,
+    pub size: u64,
+    pub total_uncompressed: u64,
+    pub total_compressed: u64,
+    pub sha256: str,
+    pub crc32: str,
+}
+
+const EOCD_SIG: u64 = 0x06054b50u64
+const CENTRAL_SIG: u64 = 0x02014b50u64
+const LOCAL_SIG: u64 = 0x04034b50u64
+const MAX_ENTRIES: u64 = 200000u64
+const MAX_NAME: u64 = 4096u64
+
+@overflow(wrap)
+pub fn zip_u16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+@overflow(wrap)
+pub fn zip_u32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() |
+        (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) |
+        (data[at + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+pub fn zip_u64(data: [u8], at: u64) -> u64 {
+    zip_u32(data, at) | (zip_u32(data, at + 4u64) << 32u64)
+}
+
+fn find_eocd(data: [u8]) -> Option<u64> {
+    let len = data.len();
+    if len < 22u64 { return .None }
+    let min = if len - 22u64 > 65535u64 { len - 22u64 - 65535u64 } else { 0u64 };
+    let pos = len - 22u64;
+    let found: Option<u64> = .None;
+    while pos >= min {
+        if zip_u32(data, pos) == EOCD_SIG {
+            let comment_len = zip_u16(data, pos + 20u64);
+            if pos + 22u64 + comment_len == len {
+                found = .Some(pos);
+                break
+            }
+        };
+        if pos == min { break }
+        pos = pos - 1u64;
+    };
+    found
+}
+
+fn entry_name(data: [u8], start: u64, len: u64) -> str {
+    if len == 0u64 { return "" }
+    std.text.from_utf8_lossy(data[start..start + len])
+}
+
+pub fn parse_zip(data: [u8]) -> Option<ZipArchive> {
+    let eocd = find_eocd(data)?;
+    let disk = zip_u16(data, eocd + 4u64);
+    let central_disk = zip_u16(data, eocd + 6u64);
+    let disk_entries = zip_u16(data, eocd + 8u64);
+    let total_entries = zip_u16(data, eocd + 10u64);
+    let central_size = zip_u32(data, eocd + 12u64);
+    let central_offset = zip_u32(data, eocd + 16u64);
+    if disk != 0u64 || central_disk != 0u64 || disk_entries != total_entries {
+        return .None
+    };
+    if total_entries == 0xffffu64 || central_size == 0xffffffffu64 || central_offset == 0xffffffffu64 {
+        return .None
+    };
+    if total_entries > MAX_ENTRIES { return .None }
+    let central_end = central_offset + central_size;
+    if central_end > eocd || central_end > data.len() { return .None }
+    let entries = Vec.with_capacity(total_entries);
+    let total_uncompressed = 0u64;
+    let total_compressed = 0u64;
+    let at = central_offset;
+    let i = 0u64;
+    while i < total_entries {
+        if at + 46u64 > central_end { return .None }
+        if zip_u32(data, at) != CENTRAL_SIG { return .None }
+        let flags = zip_u16(data, at + 8u64);
+        let method = zip_u16(data, at + 10u64);
+        let crc = zip_u32(data, at + 16u64);
+        let compressed = zip_u32(data, at + 20u64);
+        let uncompressed = zip_u32(data, at + 24u64);
+        let name_len = zip_u16(data, at + 28u64);
+        let extra_len = zip_u16(data, at + 30u64);
+        let comment_len = zip_u16(data, at + 32u64);
+        let local_offset = zip_u32(data, at + 42u64);
+        if name_len == 0u64 || name_len > MAX_NAME { return .None }
+        let next = at + 46u64 + name_len + extra_len + comment_len;
+        if next > central_end || next < at { return .None }
+        if local_offset + 30u64 > data.len() { return .None }
+        if zip_u32(data, local_offset) != LOCAL_SIG { return .None }
+        let local_name = zip_u16(data, local_offset + 26u64);
+        let local_extra = zip_u16(data, local_offset + 28u64);
+        let data_start = local_offset + 30u64 + local_name + local_extra;
+        if data_start + compressed > data.len() { return .None }
+        let name = entry_name(data, at + 46u64, name_len);
+        entries.push(ZipEntry {
+            name: name,
+            method: method,
+            flags: flags,
+            crc: crc,
+            compressed: compressed,
+            uncompressed: uncompressed,
+            local_offset: local_offset,
+        });
+        total_uncompressed = total_uncompressed + uncompressed;
+        total_compressed = total_compressed + compressed;
+        at = next;
+        i = i + 1u64;
+    };
+    if at != central_offset + central_size { return .None }
+    .Some(ZipArchive {
+        entries: entries,
+        size: data.len(),
+        total_uncompressed: total_uncompressed,
+        total_compressed: total_compressed,
+        sha256: sha256_hex(data),
+        crc32: crc32_hex(data),
+    })
+}
+
+pub fn find_entry(archive: ZipArchive, name: str) -> Option<u64> {
+    for i in 0..archive.entries.len() {
+        if archive.entries[i].name == name { return .Some(i) }
+    };
+    .None
+}
+
+pub fn find_entry_ci(archive: ZipArchive, name: str) -> Option<u64> {
+    for i in 0..archive.entries.len() {
+        if equals_ci(archive.entries[i].name, name) { return .Some(i) }
+    };
+    .None
+}
+
+fn local_data_start(data: [u8], entry: ZipEntry) -> Option<u64> {
+    let local = entry.local_offset;
+    if local + 30u64 > data.len() { return .None }
+    if zip_u32(data, local) != LOCAL_SIG { return .None }
+    let local_name = zip_u16(data, local + 26u64);
+    let local_extra = zip_u16(data, local + 28u64);
+    let start = local + 30u64 + local_name + local_extra;
+    if start + entry.compressed > data.len() { return .None }
+    .Some(start)
+}
+
+pub fn extract_entry(data: [u8], entry: ZipEntry, max_out: u64) -> Option<Vec<u8>> {
+    if entry.uncompressed > max_out { return .None }
+    let start = local_data_start(data, entry)?;
+    if entry.method == 0u64 {
+        if entry.compressed != entry.uncompressed { return .None }
+        let out = Vec.with_capacity(entry.uncompressed);
+        let i = 0u64;
+        while i < entry.uncompressed {
+            out.push(data[start + i]);
+            i = i + 1u64;
+        };
+        return .Some(out)
+    };
+    if entry.method == 8u64 {
+        let raw = std.compress.deflate.inflate_raw(data[start..start + entry.compressed], max_out) ?? Vec.new<u8>();
+        if raw.len() != entry.uncompressed { return .None }
+        return .Some(raw)
+    };
+    .None
+}
+
+pub fn entry_prefix(data: [u8], entry: ZipEntry, count: u64) -> Vec<u8> {
+    if count == 0u64 { return Vec.new<u8>() }
+    let start_opt = local_data_start(data, entry);
+    let .Some(start) = start_opt else { return Vec.new<u8>() };
+    if entry.method == 0u64 {
+        let n = if entry.compressed < count { entry.compressed } else { count };
+        let out = Vec.with_capacity(n);
+        let i = 0u64;
+        while i < n {
+            out.push(data[start + i]);
+            i = i + 1u64;
+        };
+        return out
+    };
+    if entry.method == 8u64 {
+        let out = Vec.with_capacity(count);
+        let opts = std.compress.deflate.Options {
+            max_out: count,
+            max_blocks: std.u64.MAX,
+            size_hint: count,
+        };
+        let fallback = std.compress.deflate.InflatePrefix.NeedInput { written: 0u64, consumed: 0u64 };
+        let prefix = std.compress.deflate.inflate_prefix_into(data[start..start + entry.compressed], opts, 32768u64, mut out) ?? fallback;
+        let _ = prefix;
+        return out
+    };
+    Vec.new<u8>()
+}
+
+pub fn entry_bytes(data: [u8], archive: ZipArchive, name: str, max_out: u64) -> Option<Vec<u8>> {
+    let found = find_entry_ci(archive, name);
+    let .Some(idx) = found else { return .None };
+    extract_entry(data, archive.entries[idx], max_out)
+}
+
+pub fn entry_text(data: [u8], archive: ZipArchive, name: str, max_out: u64) -> Option<str> {
+    let bytes_opt = entry_bytes(data, archive, name, max_out);
+    let .Some(bytes) = bytes_opt else { return .None };
+    let text = std.bytes.to_str(bytes) ?? "";
+    if text.len() == 0u64 && bytes.len() > 0u64 { return .None }
+    .Some(text)
+}
+
+pub fn is_dir_entry(entry: ZipEntry) -> bool {
+    entry.name.ends_with("/")
+}
+
+pub fn basename(path: str) -> str {
+    path_base(path)
+}
+
+pub fn is_dex_entry(name: str) -> bool {
+    let base = path_base(name);
+    if !base.starts_with("classes") || !ends_with_ci(base, ".dex") { return false }
+    if base.len() < 11u64 { return false }
+    let middle_end = base.len() - 4u64;
+    let i = 7u64;
+    while i < middle_end {
+        let c = base.byte(i);
+        if c < 48u8 || c > 57u8 { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+pub fn is_info_plist_name(name: str) -> bool {
+    ends_with_ci(name, ".app/info.plist")
+}
+
+pub fn app_prefix_for_plist(name: str) -> str {
+    if name.len() < 10u64 { return "" }
+    name[0..name.len() - 10u64].clone()
+}
+
+pub fn is_android_manifest_name(name: str) -> bool {
+    equals_ci(name, "AndroidManifest.xml")
+}
+
+pub fn macho_magic_ok(prefix: Vec<u8>) -> bool {
+    if prefix.len() < 4u64 { return false }
+    let b = prefix.view_of();
+    let be = zip_u32(b, 0u64);
+    let le = b[0].to_u64() | (b[1].to_u64() << 8u64) | (b[2].to_u64() << 16u64) | (b[3].to_u64() << 24u64);
+    be == 0xfeedfaceu64 || be == 0xfeedfacfu64 || be == 0xcafebabeu64 || be == 0xcafebabfu64 ||
+        le == 0xfeedfaceu64 || le == 0xfeedfacfu64 || le == 0xcefaedfeu64 || le == 0xcffaedfeu64 ||
+        le == 0xbebafecau64 || le == 0xbfbafecau64 || be == 0xbebafecau64 || be == 0xbfbafecau64
+}
+
+pub fn dex_magic_ok(prefix: Vec<u8>) -> bool {
+    if prefix.len() < 4u64 { return false }
+    let b = prefix.view_of();
+    b[0] == 100u8 && b[1] == 101u8 && b[2] == 120u8 && b[3] == 10u8
+}
+
+pub struct InspectInfo {
+    pub path: str,
+    pub name: str,
+    pub platform: str,
+    pub kind: str,
+    pub format: str,
+    pub entry_count: u64,
+    pub uncompressed: u64,
+    pub compressed: u64,
+    pub size: u64,
+    pub sha256: str,
+    pub crc32: str,
+    pub has_macho: bool,
+    pub macho_count: u64,
+    pub has_dex: bool,
+    pub dex_magic: bool,
+    pub dex_count: u64,
+    pub has_info: bool,
+    pub has_manifest: bool,
+}
+
+pub fn archive_kind(path: str) -> (str, str) {
+    let lower = ascii_lower(path);
+    if lower.ends_with(".ipa") { ("ipa".clone(), "IPA".clone()) }
+    else if lower.ends_with(".apk") { ("apk".clone(), "APK".clone()) }
+    else if ends_with_ci(lower, ".app.zip") { ("app.zip".clone(), "APP".clone()) }
+    else if lower.ends_with("-ios-unsigned.zip") { ("ios-unsigned".clone(), "APP".clone()) }
+    else { ("zip".clone(), "ZIP".clone()) }
+}
+
+pub fn inspect_archive(data: [u8], path: str, archive: ZipArchive) -> InspectInfo {
+    let has_info = false;
+    let has_manifest = false;
+    let dex_count = 0u64;
+    let app_prefix = "";
+    for i in 0..archive.entries.len() {
+        let name = archive.entries[i].name;
+        if is_info_plist_name(name) {
+            has_info = true;
+            if app_prefix.len() == 0u64 { app_prefix = app_prefix_for_plist(name) }
+        };
+        if is_android_manifest_name(name) { has_manifest = true }
+        if is_dex_entry(name) { dex_count = dex_count + 1u64 }
+    };
+    let platform = if has_info { "ios" } else if has_manifest { "android" } else { "unknown" };
+    let has_macho = false;
+    let macho_count = 0u64;
+    let has_dex = dex_count > 0u64;
+    let dex_magic = false;
+    let checked_macho = 0u64;
+    for i in 0..archive.entries.len() {
+        let entry = archive.entries[i];
+        if is_dir_entry(entry) { continue }
+        let name = entry.name;
+        if is_dex_entry(name) {
+            let prefix = entry_prefix(data, entry, 4u64);
+            if dex_magic_ok(prefix) { dex_magic = true }
+            continue
+        };
+        let direct_app_file = if app_prefix.len() > 0u64 && starts_with_ci(name, app_prefix) {
+            let rel = name[app_prefix.len()..name.len()];
+            !rel.contains("/") && !equals_ci(rel, "Info.plist")
+        } else { false };
+        let candidate = direct_app_file || (has_macho && false);
+        if candidate {
+            let prefix = entry_prefix(data, entry, 4u64);
+            if macho_magic_ok(prefix) {
+                has_macho = true;
+                macho_count = macho_count + 1u64;
+            };
+            checked_macho = checked_macho + 1u64;
+        };
+    };
+    // Also probe loose executables if no .app/Info.plist prefix was present.
+    if !has_macho && checked_macho == 0u64 && (platform == "ios" || platform == "unknown") {
+        let probes = 0u64;
+        for i in 0..archive.entries.len() {
+            if probes >= 64u64 { break }
+            let entry = archive.entries[i];
+            if is_dir_entry(entry) || is_dex_entry(entry.name) { continue }
+            let name = entry.name;
+            let base = path_base(name);
+            if equals_ci(base, "Info.plist") || ends_with_ci(base, ".png") ||
+                ends_with_ci(base, ".jpg") || ends_with_ci(base, ".json") ||
+                ends_with_ci(base, ".txt") || ends_with_ci(base, ".xml") || ends_with_ci(base, ".arsc") {
+                continue
+            };
+            probes = probes + 1u64;
+            let prefix = entry_prefix(data, entry, 4u64);
+            if macho_magic_ok(prefix) {
+                has_macho = true;
+                macho_count = macho_count + 1u64;
+            };
+        };
+    };
+    let (format, kind) = archive_kind(path);
+    InspectInfo {
+        path: path.clone(),
+        name: basename(path),
+        platform: platform.clone(),
+        kind: kind,
+        format: format,
+        entry_count: archive.entries.len(),
+        uncompressed: archive.total_uncompressed,
+        compressed: archive.total_compressed,
+        size: archive.size,
+        sha256: archive.sha256.clone(),
+        crc32: archive.crc32.clone(),
+        has_macho: has_macho,
+        macho_count: macho_count,
+        has_dex: has_dex,
+        dex_magic: dex_magic,
+        dex_count: dex_count,
+        has_info: has_info,
+        has_manifest: has_manifest,
+    }
+}

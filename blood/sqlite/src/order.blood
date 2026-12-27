@@ -1,0 +1,349 @@
+// Ported from oil/sqlite/order.
+namespace sqlite
+
+const SORT_BASE: u64 = 1460u64
+
+const SORT_ROWS: u64 = 3366u64
+
+@derive(Copy)
+struct MergeCursor {
+    left: u64,
+    right: u64,
+}
+
+@derive(Copy)
+struct SortKey {
+    values: u64,
+    collation: u64,
+    desc: bool,
+    first: bool,
+}
+
+@derive(Copy)
+struct SortPlan {
+    values: u64,
+    collation: u64,
+    desc: bool,
+    first: bool,
+    terms: u64,
+    extra: u64,
+    buffer: u64,
+}
+
+fn order_terms(mut ws: [u64], order: u64, columns: u64, definitions: u64, ctx: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let names = Host.new_map();
+    for i in 0u64..(Host.size(columns)) {
+            let name = Host.lower(Host.item(columns, i));
+            if (!Host.map_has(names, name)) {
+                        Host.map_set(names, name, Host.integer(i))
+                    }
+        };
+    let terms = Host.array();
+    for j in 0u64..(Host.size(order)) {
+            let clause = Host.item(order, j);
+            let term = Host.object();
+            let expr = Host.prop(clause, "expr");
+            let info = expression_info(mut ws, expr, ctx);
+            Host.put(term, "expr", expr);
+            while Host.is_text(Host.prop(Host.prop(term, "expr"), "type"), "COLLATE") {
+                        Host.put(term, "expr", Host.prop(Host.prop(term, "expr"), "expr"))
+                    };
+            let inner = Host.prop(term, "expr");
+            let kind = Host.prop(inner, "type");
+            let index = if (((columns != 0u64) && Host.is_text(kind, "LIT")) && Host.is_integer64(Host.prop(inner, "value"))) {
+                        let position = Host.integer_bits(Host.prop(inner, "value"));
+                        if ((position == 0u64) || (position > Host.size(columns))) {
+                                        Host.sql_error("ORDER BY term out of range", 0u64)
+                                    };
+                        Host.integer(sat_sub(position, 1u64))
+                    } else {
+                        if (Host.is_text(kind, "COL") && (Host.prop(inner, "table") == 0u64)) {
+                                        Host.map_get(names, Host.lower(Host.prop(inner, "name")))
+                                    } else {
+                                        0u64
+                                    }
+                    };
+            let collation = if ((info.explicit || (index == 0u64)) || (definitions == 0u64)) {
+                        info.collation
+                    } else {
+                        Host.prop(Host.by_key(definitions, index), "collate")
+                    };
+            let desc = Host.truth(Host.prop(clause, "desc"));
+            let first = Host.prop(clause, "nullsFirst");
+            Host.put(term, "index", index);
+            Host.put(term, "values", Host.array());
+            Host.put(term, "collation", collation);
+            Host.put_bool(term, "desc", desc);
+            Host.put_bool(term, "nullsFirst", (if (first == 0u64) {
+                        (!desc)
+                    } else {
+                        Host.truth(first)
+                    }));
+            Host.append(terms, term)
+        };
+    terms
+}
+
+fn sort_key(mut ws: [u64], term: u64) -> SortKey needs { Host } {
+    ws[0] = ws[0];
+    SortKey { values: Host.prop(term, "values"), collation: Host.prop(term, "collation"), desc: Host.truth(Host.prop(term, "desc")), first: Host.truth(Host.prop(term, "nullsFirst")) }
+}
+
+fn compare_key(mut ws: [u64], key: SortKey, a: u64, b: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let av = Host.item(key.values, a);
+    let bv = Host.item(key.values, b);
+    if Host.same(av, bv) {
+            EQUAL
+        } else {
+            if ((av == 0u64) || (bv == 0u64)) {
+                        if (((av == 0u64)) == key.first) {
+                                        LESS
+                                    } else {
+                                        GREATER
+                                    }
+                    } else {
+                        if key.desc {
+                                        compare_values(mut ws, bv, av, key.collation)
+                                    } else {
+                                        compare_values(mut ws, av, bv, key.collation)
+                                    }
+                    }
+        }
+}
+
+fn compare_positions(mut ws: [u64], plan: SortPlan, a: u64, b: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let cmp = compare_key(mut ws, SortKey { values: plan.values, collation: plan.collation, desc: plan.desc, first: plan.first }, a, b);
+    if ((cmp != EQUAL) || (plan.extra == 0u64)) {
+            cmp
+        } else {
+            (loop (__count_35: u64 = plan.extra, i: u64 = 0u64, order = EQUAL) {
+                        if i >= __count_35 { break order };
+                        let __fold_35 = if (order != EQUAL) {
+                            order
+                        } else {
+                            compare_key(mut ws, sort_key(mut ws, Host.item(plan.terms, sat_add(i, 1u64))), a, b)
+                        };
+                        continue(__count_35, i + 1u64, __fold_35)
+                    })
+        }
+}
+
+fn position_at(mut ws: [u64], buffer: u64, offset: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    if (buffer == 0u64) {
+            cell(mut ws, sat_add(SORT_BASE, offset))
+        } else {
+            Host.element_at(buffer, offset)
+        }
+}
+
+fn set_position(mut ws: [u64], buffer: u64, offset: u64, row: u64) -> () needs { Host } {
+    ws[0] = ws[0];
+    if (buffer == 0u64) {
+            save(mut ws, sat_add(SORT_BASE, offset), row)
+        } else {
+            Host.set_element(buffer, offset, row)
+        }
+}
+
+fn merge_run(mut ws: [u64], plan: SortPlan, input: u64, target: u64, start: u64, mid: u64, end: u64) -> () needs { Host } {
+    ws[0] = ws[0];
+    let saved = Host.mark();
+    let done = (loop (__count_36: u64 = sat_sub(end, start), i: u64 = 0u64, pos = MergeCursor { left: start, right: mid }) {
+            if i >= __count_36 { break pos };
+            Host.reset(saved);
+            let a = if (pos.left < mid) {
+                        position_at(mut ws, plan.buffer, sat_add(input, pos.left))
+                    } else {
+                        0u64
+                    };
+            let b = if (pos.right < end) {
+                        position_at(mut ws, plan.buffer, sat_add(input, pos.right))
+                    } else {
+                        0u64
+                    };
+            let out = sat_add(target, sat_add(start, i));
+            let __fold_36 = if ((pos.right == end) || (((pos.left < mid) && (compare_positions(mut ws, plan, a, b) != GREATER)))) {
+                set_position(mut ws, plan.buffer, out, a);
+                MergeCursor { left: sat_add(pos.left, 1u64), right: pos.right }
+            } else {
+                set_position(mut ws, plan.buffer, out, b);
+                MergeCursor { left: pos.left, right: sat_add(pos.right, 1u64) }
+            };
+            continue(__count_36, i + 1u64, __fold_36)
+        });
+    Host.reset(saved)
+}
+
+fn monotone(mut ws: [u64], plan: SortPlan, count: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let saved = Host.mark();
+    let direction = (loop (__count_37: u64 = sat_sub(count, 1u64), i: u64 = 0u64, order = EQUAL) {
+            if i >= __count_37 { break order };
+            let __fold_37 = if (order == UNKNOWN) {
+                order
+            } else {
+                Host.reset(saved);
+                let cmp = compare_positions(mut ws, plan, i, sat_add(i, 1u64));
+                let dir = if (cmp == GREATER) {
+                                GREATER
+                            } else {
+                                LESS
+                            };
+                if ((order == EQUAL) || (dir == order)) {
+                                dir
+                            } else {
+                                UNKNOWN
+                            }
+            };
+            continue(__count_37, i + 1u64, __fold_37)
+        });
+    Host.reset(saved);
+    direction
+}
+
+fn sort_positions(mut ws: [u64], plan: SortPlan, n: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    for i in 0u64..(n) {
+            set_position(mut ws, plan.buffer, i, i)
+        };
+    let passes = sat_sub(64u64, leading_zeros(sat_sub(n, 1u64)));
+    (loop (__count_38: u64 = passes, step: u64 = 0u64, input = 0u64) {
+            if step >= __count_38 { break input };
+            let target = if (input == 0u64) {
+                        n
+                    } else {
+                        0u64
+                    };
+            let width = power_of_two(mut ws, step);
+            let span = sat_add(width, width);
+            let runs = if (span == 0u64) {
+                        0u64
+                    } else {
+                        sat_add(1u64, (sat_sub(n, 1u64) / span))
+                    };
+            for j in 0u64..(runs) {
+                        let start = wrap_mul(span, j);
+                        let last = sat_add(start, span);
+                        let end = if (last < n) {
+                                        last
+                                    } else {
+                                        n
+                                    };
+                        let middle = sat_add(start, width);
+                        merge_run(mut ws, plan, input, target, start, (if (middle < end) {
+                                        middle
+                                    } else {
+                                        end
+                                    }), end)
+                    };
+            let __fold_38 = target;
+            continue(__count_38, step + 1u64, __fold_38)
+        })
+}
+
+fn sorted_rows(mut ws: [u64], entries: u64, terms: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let n = Host.size(entries);
+    let buffer = if (n > SORT_ROWS) {
+            Host.word_buffer(sat_add(n, n))
+        } else {
+            0u64
+        };
+    let key = sort_key(mut ws, Host.item(terms, 0u64));
+    let plan = SortPlan { values: key.values, collation: key.collation, desc: key.desc, first: key.first, terms: terms, extra: sat_sub(Host.size(terms), 1u64), buffer: buffer };
+    let direction = monotone(mut ws, plan, n);
+    let offset = if (direction == UNKNOWN) {
+            sort_positions(mut ws, plan, n)
+        } else {
+            0u64
+        };
+    let rows = Host.array();
+    let saved = Host.mark();
+    for i in 0u64..(n) {
+            Host.reset(saved);
+            let position = if (direction == UNKNOWN) {
+                        position_at(mut ws, buffer, sat_add(offset, i))
+                    } else {
+                        if (direction == GREATER) {
+                                        sat_sub(n, sat_add(i, 1u64))
+                                    } else {
+                                        i
+                                    }
+                    };
+            Host.append(rows, Host.prop(Host.item(entries, position), "row"))
+        };
+    Host.reset(saved);
+    rows
+}
+
+fn selected_rows(mut ws: [u64], db: u64, entries: u64, order: u64, columns: u64, definitions: u64, bindings: u64, ctes: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let ctx = if (Host.size(entries) == 0u64) {
+            0u64
+        } else {
+            Host.prop(Host.item(entries, 0u64), "ctx")
+        };
+    let terms = order_terms(mut ws, order, columns, definitions, ctx);
+    let saved = Host.mark();
+    for i in 0u64..(Host.size(entries)) {
+            Host.reset(saved);
+            let entry = Host.item(entries, i);
+            for j in 0u64..(Host.size(terms)) {
+                        let term = Host.item(terms, j);
+                        let index = Host.prop(term, "index");
+                        let key = if (index == 0u64) {
+                                        eval_node(mut ws, db, Host.prop(term, "expr"), Host.prop(entry, "ctx"), bindings, ctes)
+                                    } else {
+                                        Host.by_key(Host.prop(entry, "row"), index)
+                                    };
+                        Host.append(Host.prop(term, "values"), key)
+                    }
+        };
+    Host.reset(saved);
+    sorted_rows(mut ws, entries, terms)
+}
+
+@export("write_indices")
+pub fn write_indices(mut ws: [u64], db: u64, table: u64, alias: u64, stmt: u64, bindings: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let rows = Host.prop(table, "rows");
+    let entries = Host.array();
+    let predicate = Host.prop(stmt, "where");
+    let order = Host.prop(stmt, "orderBy");
+    let source = write_source(mut ws, table, alias);
+    let sources = single(mut ws, source);
+    let filter = row_filter(mut ws, source, predicate, bindings);
+    let evaluate = ((predicate != 0u64) && (filter.op == 0u64));
+    let saved = Host.mark();
+    for i in 0u64..(Host.size(rows)) {
+            Host.reset(saved);
+            let row = Host.item(rows, i);
+            if ((filter.op != 0u64) && (!keep_row(mut ws, filter, row))) {
+                        continue
+                    };
+            let ctx = if (evaluate || (order != 0u64)) {
+                        joined_context(mut ws, sources, single(mut ws, row), 0u64)
+                    } else {
+                        0u64
+                    };
+            if (evaluate && (!sql_true(mut ws, eval_node(mut ws, db, predicate, ctx, bindings, 0u64)))) {
+                        continue
+                    };
+            Host.append(entries, (if (order == 0u64) {
+                        Host.integer(i)
+                    } else {
+                        order_entry(mut ws, Host.integer(i), ctx)
+                    }))
+        };
+    Host.reset(saved);
+    if (order == 0u64) {
+            entries
+        } else {
+            selected_rows(mut ws, db, entries, order, 0u64, 0u64, bindings, 0u64)
+        }
+}
+

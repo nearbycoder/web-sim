@@ -1,0 +1,441 @@
+// Apple .strings tables, .lproj locale ranking and resource path policy.
+namespace plist_resources;
+
+const MAX_RESOURCE_PATH: u64 = 1024u64;
+
+fn strings_normalize_input(data: [u8], mut out: std.bytes.Bytes) {
+    if data.len() >= 2u64 && data[0] == 255u8 && data[1] == 254u8 {
+        let _ = decode_utf16_range(data, 2u64, data.len(), false, mut out);
+    } else if data.len() >= 2u64 && data[0] == 254u8 && data[1] == 255u8 {
+        let _ = decode_utf16_range(data, 2u64, data.len(), true, mut out);
+    } else if data.len() >= 3u64 && data[0] == 239u8 && data[1] == 187u8 && data[2] == 191u8 {
+        for i in 3..data.len() { out.push_byte(data[i]) }
+    } else {
+        for i in 0..data.len() { out.push_byte(data[i]) }
+    }
+}
+
+fn strings_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8
+}
+
+fn strings_skip_ws(src: [u8], at_in: u64) -> u64 {
+    let at = at_in;
+    let n = src.len();
+    let again = true;
+    while again && at < n {
+        again = false;
+        while at < n && strings_space(src[at]) { at = at + 1u64 }
+        if at + 1u64 < n && src[at] == 47u8 && src[at + 1u64] == 47u8 {
+            at = at + 2u64;
+            while at < n && src[at] != 10u8 { at = at + 1u64 }
+            again = true;
+        } else if at + 1u64 < n && src[at] == 47u8 && src[at + 1u64] == 42u8 {
+            at = at + 2u64;
+            let done = false;
+            while at + 1u64 < n && !done {
+                if src[at] == 42u8 && src[at + 1u64] == 47u8 {
+                    at = at + 2u64;
+                    done = true;
+                } else {
+                    at = at + 1u64;
+                }
+            }
+            if !done { at = n }
+            again = true;
+        }
+    }
+    at
+}
+
+fn strings_emit_unit(mut out: std.bytes.Bytes, mut high: u32, unit: u32) {
+    if high != 0u32 {
+        if unit >= 56320u32 && unit <= 57343u32 {
+            let cp = 65536u32 + ((high - 55296u32) << 10u32) + (unit - 56320u32);
+            write_utf8_cp(mut out, cp);
+            high = 0u32;
+            return
+        } else {
+            write_utf8_cp(mut out, 65533u32);
+            high = 0u32;
+        }
+    }
+    if unit >= 55296u32 && unit <= 56319u32 {
+        high = unit;
+    } else if unit >= 56320u32 && unit <= 57343u32 {
+        write_utf8_cp(mut out, 65533u32);
+    } else {
+        write_utf8_cp(mut out, unit);
+    }
+}
+
+fn strings_unescape(src: [u8], mut out: std.bytes.Bytes) {
+    let i = 0u64;
+    let n = src.len();
+    let high = 0u32;
+    while i < n {
+        if src[i] == 92u8 && i + 1u64 < n {
+            let next = src[i + 1u64];
+            if next == 92u8 {
+                out.push_byte(92u8);
+                i = i + 2u64;
+            } else if next == 34u8 {
+                out.push_byte(34u8);
+                i = i + 2u64;
+            } else if next == 110u8 {
+                out.push_byte(10u8);
+                i = i + 2u64;
+            } else if next == 114u8 {
+                out.push_byte(13u8);
+                i = i + 2u64;
+            } else if next == 116u8 {
+                out.push_byte(9u8);
+                i = i + 2u64;
+            } else if next == 85u8 && i + 5u64 < n {
+                let h0 = hex_value(src[i + 2u64]);
+                let h1 = hex_value(src[i + 3u64]);
+                let h2 = hex_value(src[i + 4u64]);
+                let h3 = hex_value(src[i + 5u64]);
+                if h0 < 16u64 && h1 < 16u64 && h2 < 16u64 && h3 < 16u64 {
+                    let unit = (h0 << 12u64) | (h1 << 8u64) | (h2 << 4u64) | h3;
+                    strings_emit_unit(mut out, mut high, unit.to_u32());
+                    i = i + 6u64;
+                } else {
+                    out.push_byte(92u8);
+                    i = i + 1u64;
+                }
+            } else {
+                out.push_byte(92u8);
+                i = i + 1u64;
+            }
+        } else {
+            if high != 0u32 {
+                write_utf8_cp(mut out, 65533u32);
+                high = 0u32;
+            }
+            out.push_byte(src[i]);
+            i = i + 1u64;
+        }
+    }
+    if high != 0u32 { write_utf8_cp(mut out, 65533u32) }
+}
+
+// Reads a token at `at` (after skipping whitespace/comments) into out.
+fn strings_read_token(src: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool {
+    at = strings_skip_ws(src, at);
+    let n = src.len();
+    if at >= n { return false }
+    if src[at] == 34u8 {
+        at = at + 1u64;
+        let raw = std.bytes.Bytes.new();
+        while at < n && src[at] != 34u8 {
+            if src[at] == 92u8 && at + 1u64 < n {
+                raw.push_byte(92u8);
+                raw.push_byte(src[at + 1u64]);
+                at = at + 2u64;
+            } else {
+                raw.push_byte(src[at]);
+                at = at + 1u64;
+            }
+        }
+        if at < n && src[at] == 34u8 { at = at + 1u64 }
+        let rv = raw.view_of();
+        strings_unescape(rv, mut out);
+        return true
+    }
+    let bare = std.bytes.Bytes.new();
+    while at < n {
+        let c = src[at];
+        if strings_space(c) || c == 61u8 || c == 59u8 { break }
+        bare.push_byte(c);
+        at = at + 1u64;
+    }
+    if bare.len() == 0u64 { return false }
+    let bv = bare.view_of();
+    out.push_bytes(bv);
+    true
+}
+
+fn parse_strings_into(data: [u8], mut out: std.bytes.Bytes) -> bool {
+    let text = std.bytes.Bytes.new();
+    strings_normalize_input(data, mut text);
+    let src = text.view_of();
+    let n = src.len();
+    out.push_byte(123u8);
+    let first = true;
+    let at = 0u64;
+    while at < n {
+        at = strings_skip_ws(src, at);
+        if at >= n { break }
+        let key = std.bytes.Bytes.new();
+        let has_key = strings_read_token(src, mut at, mut key);
+        if !has_key { break }
+        at = strings_skip_ws(src, at);
+        if at >= n || src[at] != 61u8 {
+            while at < n && src[at] != 59u8 { at = at + 1u64 }
+            if at < n && src[at] == 59u8 { at = at + 1u64 }
+            continue
+        }
+        at = at + 1u64;
+        let val = std.bytes.Bytes.new();
+        let has_val = strings_read_token(src, mut at, mut val);
+        at = strings_skip_ws(src, at);
+        if at < n && src[at] == 59u8 { at = at + 1u64 }
+        if has_val {
+            if !first { out.push_byte(44u8) }
+            first = false;
+            let key_view = key.view_of();
+            let val_view = val.view_of();
+            push_json_string_bytes(mut out, key_view);
+            out.push_byte(58u8);
+            push_json_string_bytes(mut out, val_view);
+        }
+    }
+    out.push_byte(125u8);
+    true
+}
+
+fn locale_push_unique(mut list: Vec<str>, move item: str) {
+    let exists = false;
+    for p in list {
+        if p == item { exists = true }
+    }
+    if !exists { list.push(item) }
+}
+
+fn locale_prefix_list(locale: [u8]) -> Vec<str> {
+    let norm = std.bytes.Bytes.new();
+    if locale.len() == 0u64 {
+        norm.push_str("en");
+    } else {
+        for i in 0..locale.len() {
+            let c = locale[i];
+            if c == 95u8 { norm.push_byte(45u8) } else { norm.push_byte(c) }
+        }
+    }
+    let nv = norm.view_of();
+    let lang_end = nv.len();
+    for i in 0..nv.len() {
+        if nv[i] == 45u8 { lang_end = i; break }
+    }
+    let list = Vec.new<str>();
+    if nv.len() > 0u64 && nv.len() <= 32u64 {
+        let b = std.bytes.Bytes.new();
+        let view = norm.view_of();
+        b.push_bytes(view);
+        b.push_str(".lproj/");
+        let s = bytes_to_str(b.view_of());
+        locale_push_unique(mut list, s);
+    }
+    if lang_end > 0u64 && lang_end < nv.len() && lang_end <= 32u64 {
+        let b = std.bytes.Bytes.new();
+        for i in 0..lang_end { b.push_byte(nv[i]) }
+        b.push_str(".lproj/");
+        let s = bytes_to_str(b.view_of());
+        locale_push_unique(mut list, s);
+    }
+    locale_push_unique(mut list, "Base.lproj/");
+    locale_push_unique(mut list, "en.lproj/");
+    list
+}
+
+fn locale_prefixes_into(locale: [u8], localized_first: bool, mut out: std.bytes.Bytes) -> bool {
+    let list = locale_prefix_list(locale);
+    out.push_byte(91u8);
+    let have_item = false;
+    if !localized_first {
+        out.push_str("\"\"");
+        have_item = true;
+    }
+    for p in list {
+        if have_item { out.push_byte(44u8) }
+        have_item = true;
+        let pb = std.bytes.of_str(p);
+        let pv = pb.view_of();
+        push_json_string_bytes(mut out, pv);
+    }
+    if localized_first {
+        if have_item { out.push_byte(44u8) }
+        out.push_str("\"\"");
+    }
+    out.push_byte(93u8);
+    true
+}
+
+@export("parse_strings")
+pub fn parse_strings(data: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    let _ = parse_strings_into(data, mut builder);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("locale_prefixes")
+pub fn locale_prefixes(locale: [u8], localized_first: bool, mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    if !locale_prefixes_into(locale, localized_first, mut builder) { return 0u32 }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("locale_candidates")
+pub fn locale_candidates(resource: [u8], locale: [u8], localized_first: bool, mut out: [u8]) -> u32 {
+    let list = locale_prefix_list(locale);
+    let builder = std.bytes.Bytes.new();
+    builder.push_byte(91u8);
+    let order = Vec.new<str>();
+    if !localized_first { locale_push_unique(mut order, "") }
+    for p in list { locale_push_unique(mut order, p.clone()) };
+    if localized_first { locale_push_unique(mut order, "") }
+    let first = true;
+    for p in order {
+        if !first { builder.push_byte(44u8) }
+        first = false;
+        let b = std.bytes.Bytes.new();
+        b.push_str(p);
+        b.push_bytes(resource);
+        let bv = b.view_of();
+        push_json_string_bytes(mut builder, bv);
+    }
+    builder.push_byte(93u8);
+    write_builder_to_out(builder, mut out)
+}
+
+@export("pick_locale")
+pub fn pick_locale(files: [u8], resource: [u8], locale: [u8], localized_first: bool,
+                   mut out: [u8]) -> u32 {
+    let list = locale_prefix_list(locale);
+    let order = Vec.new<str>();
+    if !localized_first { locale_push_unique(mut order, "") }
+    for p in list { locale_push_unique(mut order, p.clone()) };
+    if localized_first { locale_push_unique(mut order, "") }
+    for p in order {
+        let candidate = std.bytes.Bytes.new();
+        candidate.push_str(p);
+        candidate.push_bytes(resource);
+        let cv = candidate.view_of();
+        let start = 0u64;
+        let n = files.len();
+        while start <= n {
+            let end = start;
+            while end < n && files[end] != 10u8 && files[end] != 13u8 { end = end + 1u64 }
+            if end > start && range_eq_bytes(files, start, end, cv, 0u64, cv.len()) {
+                return push_bytes_to_out(cv, mut out)
+            }
+            if end >= n { break }
+            end = end + 1u64;
+            if end < n && files[end - 1u64] == 13u8 && files[end] == 10u8 { end = end + 1u64 }
+            start = end;
+        }
+    }
+    0u32
+}
+
+// ---- Resource path safety ------------------------------------------------
+
+fn segment_blocked(src: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return true }
+    if src[start] == 46u8 { return true }
+    if range_eq_ci(src, start, end, "frameworks") || range_eq_ci(src, start, end, "plugins") ||
+       range_eq_ci(src, start, end, "_codesignature") { return true }
+    let len = end - start;
+    if len >= 4u64 {
+        if range_eq_ci(src, end - 4u64, end, ".app") { return true }
+    }
+    if len >= 6u64 {
+        if range_eq_ci(src, end - 6u64, end, ".appex") { return true }
+    }
+    if len >= 10u64 {
+        if range_eq_ci(src, end - 10u64, end, ".framework") { return true }
+    }
+    false
+}
+
+fn range_eq_ci(src: [u8], start: u64, end: u64, target: str) -> bool {
+    if end < start || end - start != target.len() || end > src.len() { return false }
+    for i in 0..(end - start) {
+        if lower_byte(src[start + i]) != lower_byte(target.byte(i)) { return false }
+    }
+    true
+}
+
+fn path_safe(src: [u8], max_units: u64) -> bool {
+    let n = src.len();
+    if n == 0u64 || n > max_units * 3u64 { return false }
+    if src[0] == 47u8 { return false }
+    let total = 0u64;
+    let start = 0u64;
+    let valid = true;
+    for i in 0..n {
+        let c = src[i];
+        if c == 92u8 || c == 0u8 { valid = false }
+        if c < 128u8 { total = total + 1u64 }
+        else if c >= 192u8 && c < 240u8 { total = total + 1u64 }
+        else if c >= 240u8 { total = total + 2u64 }
+        if c == 47u8 {
+            if valid && segment_blocked(src, start, i) { valid = false }
+            start = i + 1u64;
+        }
+    }
+    if !valid { return false }
+    if total > max_units { return false }
+    !segment_blocked(src, start, n)
+}
+
+fn data_extension(src: [u8]) -> bool {
+    let n = src.len();
+    if n >= 5u64 && range_eq_ci(src, n - 5u64, n, ".json") { return true }
+    if n >= 8u64 && range_eq_ci(src, n - 8u64, n, ".geojson") { return true }
+    if n >= 4u64 && range_eq_ci(src, n - 4u64, n, ".txt") { return true }
+    if n >= 4u64 && range_eq_ci(src, n - 4u64, n, ".csv") { return true }
+    if n >= 4u64 && range_eq_ci(src, n - 4u64, n, ".xml") { return true }
+    if n >= 8u64 && range_eq_ci(src, n - 8u64, n, ".strings") { return true }
+    if n >= 12u64 && range_eq_ci(src, n - 12u64, n, ".stringsdict") { return true }
+    if n >= 3u64 && range_eq_ci(src, n - 3u64, n, ".md") { return true }
+    if n >= 4u64 && range_eq_ci(src, n - 4u64, n, ".png") { return true }
+    if n >= 3u64 && range_eq_ci(src, n - 3u64, n, ".js") { return true }
+    if n >= 4u64 && range_eq_ci(src, n - 4u64, n, ".css") { return true }
+    false
+}
+
+@export("resource_path_valid")
+pub fn resource_path_valid(path: [u8]) -> bool {
+    if !data_extension(path) { return false }
+    path_safe(path, MAX_RESOURCE_PATH)
+}
+
+@export("safe_relative_path")
+pub fn safe_relative_path(path: [u8]) -> bool {
+    path_safe(path, MAX_RESOURCE_PATH)
+}
+
+@export("allowed_extension")
+pub fn allowed_extension(path: [u8]) -> bool {
+    if resource_path_valid(path) { return true }
+    let n = path.len();
+    let dot = 0u64;
+    let slash = 0u64;
+    let has_dot = false;
+    for i in 0..n {
+        if path[i] == 46u8 { dot = i; has_dot = true }
+        if path[i] == 47u8 { slash = i }
+    }
+    if !has_dot || dot <= slash || dot + 1u64 >= n { return false }
+    let ext = path[dot + 1u64..n];
+    let len = ext.len();
+    if len == 3u64 && (range_eq_ci(ext, 0u64, len, "png") || range_eq_ci(ext, 0u64, len, "jpg") ||
+                       range_eq_ci(ext, 0u64, len, "gif") || range_eq_ci(ext, 0u64, len, "svg") ||
+                       range_eq_ci(ext, 0u64, len, "tif") || range_eq_ci(ext, 0u64, len, "bmp") ||
+                       range_eq_ci(ext, 0u64, len, "wav") || range_eq_ci(ext, 0u64, len, "mp3") ||
+                       range_eq_ci(ext, 0u64, len, "m4a") || range_eq_ci(ext, 0u64, len, "ttf") ||
+                       range_eq_ci(ext, 0u64, len, "otf") || range_eq_ci(ext, 0u64, len, "js") ||
+                       range_eq_ci(ext, 0u64, len, "pdf")) {
+        return true
+    }
+    if len == 4u64 && (range_eq_ci(ext, 0u64, len, "jpeg") || range_eq_ci(ext, 0u64, len, "webp") ||
+                       range_eq_ci(ext, 0u64, len, "heic") || range_eq_ci(ext, 0u64, len, "tiff") ||
+                       range_eq_ci(ext, 0u64, len, "html") || range_eq_ci(ext, 0u64, len, "plist")) {
+        return true
+    }
+    if len == 3u64 && range_eq_ci(ext, 0u64, len, "css") { return true }
+    if len == 5u64 && range_eq_ci(ext, 0u64, len, "plist") { return true }
+    false
+}

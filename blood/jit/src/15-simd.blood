@@ -1,0 +1,142 @@
+// Probe the engine once before generating SIMD opcodes. A region uses
+// standard SIMD128 only, with no relaxed arithmetic or CPU-specific ABI.
+const SIMD_ENABLED: u64 = 18u64
+const PREFIX_FD: u64 = 253u64
+const V128_LOAD: u64 = 0u64
+const V128_STORE: u64 = 11u64
+const V128_STORE64_LANE: u64 = 91u64
+const I8X16_SHUFFLE: u64 = 13u64
+const I8X16_SPLAT: u64 = 15u64
+const V128_NOT: u64 = 77u64
+const V128_AND: u64 = 78u64
+const V128_OR: u64 = 80u64
+const V128_XOR: u64 = 81u64
+const V128_BITSELECT: u64 = 82u64
+
+@overflow(wrap)
+@export("simd_probe")
+pub fn simd_probe(mut ws: [u64]) -> u64 {
+    start_header(mut ws);
+    triple(mut ws, 1u64, 4u64, 1u64); triple(mut ws, 96u64, 0u64, 0u64);
+    four(mut ws, 3u64, 2u64, 1u64, 0u64); four(mut ws, 10u64, 9u64, 1u64, 7u64);
+    four(mut ws, 0u64, I32_CONST, 0u64, PREFIX_FD); triple(mut ws, I8X16_SPLAT, DROP, END);
+    save(mut ws, MODULE_AT, HEADER);
+    wrap_sub(ws[CURSOR], HEADER)
+}
+
+@export("set_simd")
+pub fn set_simd(mut ws: [u64], enabled: bool) { save(mut ws, SIMD_ENABLED, bit(enabled)) }
+
+fn has_simd(mut ws: [u64]) -> bool { ws[SIMD_ENABLED] != 0u64 }
+
+fn simd_mem(mut ws: [u64], code: u64, align: u64, offset: u64) {
+    op(mut ws, PREFIX_FD); mem(mut ws, code, align, offset)
+}
+
+@overflow(wrap)
+fn simd(mut ws: [u64], code: u64) {
+    if code < 128u64 {
+        pair(mut ws, PREFIX_FD, code)
+    } else {
+        triple(mut ws, PREFIX_FD, 128u64 | (code & 127u64), code / 128u64)
+    }
+}
+
+fn vector_load(mut ws: [u64], at: u64) {
+    get(mut ws, L_STATE); simd_mem(mut ws, V128_LOAD, 3u64, at)
+}
+
+fn zero_vector(mut ws: [u64]) { i32c(mut ws, 0u64); simd(mut ws, I8X16_SPLAT) }
+
+@overflow(wrap)
+fn vector_logic(mut ws: [u64], code: u64, n: u64, m: u64, dest: u64) {
+    if code >= 5u64 {
+        // BSL / BIT / BIF differ only in the operand holding the mask.
+        vector_load(mut ws, if code == 7u64 { dest } else { n });
+        vector_load(mut ws, if code == 6u64 { dest } else { if code == 7u64 { n } else { m } });
+        vector_load(mut ws, if code == 5u64 { dest } else { m });
+        simd(mut ws, V128_BITSELECT)
+    } else {
+        vector_load(mut ws, n);
+        if code != 2u64 || m != n {
+            vector_load(mut ws, m);
+            if code == 3u64 { simd(mut ws, V128_NOT); simd(mut ws, V128_OR) }
+            // AND, ANDNOT and OR have consecutive Wasm opcodes.
+            else { simd(mut ws, if code == 4u64 { V128_XOR } else { V128_AND + (code & 3u64) }) }
+        }
+    }
+}
+
+@overflow(wrap)
+fn simd_shift(mut ws: [u64], w: u64, widen: bool, n: u64) {
+    let plan = shift_plan(mut ws, w, widen);
+    if plan.zero {
+        zero_vector(mut ws)
+    } else {
+        if widen {
+            // v128.load8x8, load16x4 or load32x2 performs the signed or
+            // unsigned extension before any potentially aliased write.
+            let code = 1u64 + (plan.scale & 3u64) * 2u64 + bit(u_bit(w));
+            get(mut ws, L_STATE);
+            simd_mem(mut ws, code, 3u64, wrap_add(n, 8u64 * bit(q_bit(w))))
+        } else {
+            vector_load(mut ws, n)
+        };
+        if plan.amount != 0u64 {
+            let lane = (plan.scale & 3u64) + bit(widen);
+            let mode = if plan.kind == 0u64 { 0u64 } else { if plan.kind == 1u64 { 2u64 } else { 1u64 } };
+            i32c(mut ws, plan.amount); simd(mut ws, 107u64 + lane * 32u64 + mode)
+        }
+    }
+}
+
+@overflow(wrap)
+fn simd_arithmetic(mut ws: [u64], kind: u64, w: u64, n: u64, m: u64) {
+    let scale = w / 4194304u64 & 3u64;
+    vector_load(mut ws, n);
+    if kind == VECTOR_ADD {
+        vector_load(mut ws, m);
+        simd(mut ws, 110u64 + scale * 32u64 + bit(u_bit(w)) * 3u64)
+    } else {
+        let is_test = kind == VECTOR_TEST && !u_bit(w);
+        if kind == VECTOR_ZERO {
+            zero_vector(mut ws)
+        } else {
+            vector_load(mut ws, m);
+            if is_test { simd(mut ws, V128_AND); zero_vector(mut ws) }
+        };
+        let equal = if scale == 3u64 { 214u64 } else { 35u64 + scale * 10u64 };
+        simd(mut ws, equal + bit(is_test))
+    }
+}
+
+@overflow(wrap)
+fn simd_vector(mut ws: [u64], kind: u64, w: u64, n: u64, m: u64, dest: u64) {
+    get(mut ws, L_STATE);
+    if kind == VECTOR_BITS {
+        vector_logic(mut ws, bit_operation(w), n, m, dest)
+    } else {
+        if kind == VECTOR_NOT {
+            vector_load(mut ws, n); simd(mut ws, V128_NOT)
+        } else {
+            if kind == VECTOR_EXT || kind == PERMUTE {
+                vector_load(mut ws, n); vector_load(mut ws, m); simd(mut ws, I8X16_SHUFFLE);
+                for i in 0u64..16u64 {
+                    let b = shuffle_byte(w, kind == VECTOR_EXT, i);
+                    op(mut ws, b)
+                }
+            } else {
+                if kind == WIDEN || kind == VECTOR_SHIFT {
+                    simd_shift(mut ws, w, kind == WIDEN, n)
+                } else {
+                    simd_arithmetic(mut ws, kind, w, n, m)
+                }
+            }
+        }
+    };
+    if q_bit(w) || kind == WIDEN {
+        simd_mem(mut ws, V128_STORE, 3u64, dest)
+    } else {
+        simd_mem(mut ws, V128_STORE64_LANE, 3u64, dest); op(mut ws, 0u64); clear_high(mut ws, dest)
+    }
+}

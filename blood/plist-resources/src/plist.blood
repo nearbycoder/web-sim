@@ -1,0 +1,788 @@
+// Apple binary (bplist00) and XML property list parsers producing JSON.
+namespace plist_resources;
+
+const BPLIST_MAX_OBJECTS: u64 = 32768u64;
+const PLIST_MAX_DEPTH: u64 = 128u64;
+
+fn bplist_object_offset(src: [u8], ref_index: u64, offset_size: u64, num_objects: u64,
+                        table_offset: u64) -> (u64, bool) {
+    if ref_index >= num_objects || offset_size < 1u64 || offset_size > 8u64 { return (0u64, false) }
+    let pos = table_offset + ref_index * offset_size;
+    if pos < table_offset || pos + offset_size < pos || pos + offset_size > src.len() {
+        return (0u64, false)
+    }
+    let offset = read_be_u64(src, pos, offset_size);
+    if offset < 8u64 || offset >= table_offset || offset >= src.len() {
+        return (0u64, false)
+    }
+    (offset, true)
+}
+
+fn bplist_extended(src: [u8], offset: u64, info: u64) -> (u64, u64, bool) {
+    if info != 15u64 {
+        if offset >= src.len() || offset + 1u64 < offset { return (0u64, 0u64, false) }
+        return (info, offset + 1u64, true)
+    }
+    if offset + 1u64 >= src.len() { return (0u64, 0u64, false) }
+    let marker = src[offset + 1u64];
+    if (marker & 240u8) != 16u8 { return (0u64, 0u64, false) }
+    let nibble = (marker & 15u8).to_u64();
+    if nibble > 3u64 { return (0u64, 0u64, false) }
+    let int_len = 1u64 << nibble;
+    let payload = offset + 2u64 + int_len;
+    if payload > src.len() { return (0u64, 0u64, false) }
+    let length = read_be_u64(src, offset + 2u64, int_len);
+    (length, payload, true)
+}
+
+fn bplist_decode_string(src: [u8], offset: u64, info: u64, utf16: bool, mut decoded: std.bytes.Bytes) -> bool {
+    let meta = bplist_extended(src, offset, info);
+    if !meta.2 { return false }
+    let length = meta.0;
+    let start = meta.1;
+    if utf16 {
+        if length > (src.len() / 2u64) { return false }
+        let byte_len = length * 2u64;
+        if start + byte_len < start || start + byte_len > src.len() { return false }
+        decode_utf16_range(src, start, start + byte_len, true, mut decoded)
+    } else {
+        if length > src.len() || start + length < start || start + length > src.len() { return false }
+        for i in 0..length { decoded.push_byte(src[start + i]) }
+        true
+    }
+}
+
+fn bplist_string_key(src: [u8], ref_index: u64, offset_size: u64, ref_size: u64, num_objects: u64,
+                     table_offset: u64, mut out: std.bytes.Bytes) -> bool {
+    let found = bplist_object_offset(src, ref_index, offset_size, num_objects, table_offset);
+    if !found.1 { return false }
+    let offset = found.0;
+    let type_byte = src[offset];
+    let kind = (type_byte >> 4u8).to_u64();
+    let info = (type_byte & 15u8).to_u64();
+    if kind != 5u64 && kind != 6u64 { return false }
+    let decoded = std.bytes.Bytes.new();
+    if !bplist_decode_string(src, offset, info, kind == 6u64, mut decoded) { return false }
+    let view = decoded.view_of();
+    if equal(view, "__proto__") { return false }
+    push_json_string_bytes(mut out, view);
+    true
+}
+
+fn bplist_parse_object(src: [u8], ref_index: u64, offset_size: u64, ref_size: u64,
+                       num_objects: u64, table_offset: u64, mut out: std.bytes.Bytes,
+                       depth: u64) -> bool {
+    if depth > PLIST_MAX_DEPTH { return false }
+    let found = bplist_object_offset(src, ref_index, offset_size, num_objects, table_offset);
+    if !found.1 { return false }
+    let offset = found.0;
+    let type_byte = src[offset];
+    let kind = (type_byte >> 4u8).to_u64();
+    let info = (type_byte & 15u8).to_u64();
+
+    if kind == 0u64 {
+        if info == 0u64 || info == 15u64 {
+            out.push_str("null");
+            return true
+        } else if info == 8u64 {
+            out.push_str("false");
+            return true
+        } else if info == 9u64 {
+            out.push_str("true");
+            return true
+        }
+        return false
+    } else if kind == 1u64 {
+        if info > 4u64 { return false }
+        let byte_len = 1u64 << info;
+        let at = offset + 1u64;
+        if at + byte_len < at || at + byte_len > src.len() { return false }
+        if byte_len == 16u64 {
+            let raw = read_be_u64(src, at + 8u64, 8u64);
+            push_decimal_u64(mut out, raw);
+        } else {
+            let raw = read_be_u64(src, at, byte_len);
+            push_decimal_i64(mut out, signed_be_u64(raw, byte_len));
+        }
+        return true
+    } else if kind == 2u64 {
+        let byte_len = 1u64 << info;
+        let at = offset + 1u64;
+        if at + byte_len < at || at + byte_len > src.len() { return false }
+        let value = if byte_len == 4u64 {
+            let bits = read_be_u64(src, at, 4u64).to_u32();
+            std.f32.from_bits(bits).to_f64()
+        } else if byte_len == 8u64 {
+            let bits = read_be_u64(src, at, 8u64);
+            std.f64.from_bits(bits)
+        } else {
+            return false
+        };
+        push_f64_json(mut out, value);
+        return true
+    } else if kind == 3u64 {
+        if info != 3u64 { return false }
+        let at = offset + 1u64;
+        if at + 8u64 < at || at + 8u64 > src.len() { return false }
+        let bits = read_be_u64(src, at, 8u64);
+        push_date_iso(mut out, std.f64.from_bits(bits));
+        return true
+    } else if kind == 4u64 {
+        let meta = bplist_extended(src, offset, info);
+        if !meta.2 { return false }
+        let length = meta.0;
+        let start = meta.1;
+        if length > src.len() || start + length < start || start + length > src.len() { return false }
+        let encoded = std.enc.base64_str(src[start..start + length], std.enc.Base64.Standard);
+        out.push_byte(34u8);
+        out.push_str(encoded);
+        out.push_byte(34u8);
+        return true
+    } else if kind == 5u64 || kind == 6u64 {
+        let decoded = std.bytes.Bytes.new();
+        if !bplist_decode_string(src, offset, info, kind == 6u64, mut decoded) { return false }
+        let view = decoded.view_of();
+        push_json_string_bytes(mut out, view);
+        return true
+    } else if kind == 8u64 {
+        let byte_len = info + 1u64;
+        let at = offset + 1u64;
+        if byte_len > 8u64 || at + byte_len < at || at + byte_len > src.len() { return false }
+        let raw = read_be_u64(src, at, byte_len);
+        out.push_str("{\"CF$$UID\":");
+        push_decimal_u64(mut out, raw);
+        out.push_byte(125u8);
+        return true
+    } else if kind == 10u64 {
+        let meta = bplist_extended(src, offset, info);
+        if !meta.2 { return false }
+        let length = meta.0;
+        let start = meta.1;
+        if ref_size < 1u64 || ref_size > 8u64 { return false }
+        if length > (src.len() / ref_size) { return false }
+        let refs_len = length * ref_size;
+        if start + refs_len < start || start + refs_len > src.len() { return false }
+        out.push_byte(91u8);
+        for i in 0..length {
+            if i != 0u64 { out.push_byte(44u8) }
+            let ref = read_be_u64(src, start + i * ref_size, ref_size);
+            if !bplist_parse_object(src, ref, offset_size, ref_size, num_objects, table_offset,
+                                    mut out, depth + 1u64) {
+                return false
+            }
+        }
+        out.push_byte(93u8);
+        return true
+    } else if kind == 13u64 {
+        let meta = bplist_extended(src, offset, info);
+        if !meta.2 { return false }
+        let length = meta.0;
+        let start = meta.1;
+        if ref_size < 1u64 || ref_size > 8u64 { return false }
+        if length > (src.len() / ref_size) { return false }
+        let half = length * ref_size;
+        if start + half < start || start + half + half < start + half || start + half + half > src.len() {
+            return false
+        }
+        let values_start = start + half;
+        out.push_byte(123u8);
+        for i in 0..length {
+            if i != 0u64 { out.push_byte(44u8) }
+            let key_ref = read_be_u64(src, start + i * ref_size, ref_size);
+            if !bplist_string_key(src, key_ref, offset_size, ref_size, num_objects,
+                                  table_offset, mut out) {
+                return false
+            }
+            out.push_byte(58u8);
+            let val_ref = read_be_u64(src, values_start + i * ref_size, ref_size);
+            if !bplist_parse_object(src, val_ref, offset_size, ref_size, num_objects, table_offset,
+                                    mut out, depth + 1u64) {
+                return false
+            }
+        }
+        out.push_byte(125u8);
+        return true
+    }
+    false
+}
+
+fn parse_bplist_into(data: [u8], mut out: std.bytes.Bytes) -> bool {
+    if data.len() < 40u64 { return false }
+    if !range_equal(data, 0u64, 8u64, "bplist00") { return false }
+    let trailer = data.len() - 32u64;
+    let offset_size = data[trailer + 6u64].to_u64();
+    let ref_size = data[trailer + 7u64].to_u64();
+    let num_objects = read_be_u64(data, trailer + 8u64, 8u64);
+    let top_object = read_be_u64(data, trailer + 16u64, 8u64);
+    let table_offset = read_be_u64(data, trailer + 24u64, 8u64);
+    if offset_size < 1u64 || offset_size > 8u64 { return false }
+    if ref_size < 1u64 || ref_size > 8u64 { return false }
+    if num_objects == 0u64 || num_objects > BPLIST_MAX_OBJECTS { return false }
+    if top_object >= num_objects { return false }
+    if table_offset < 8u64 || table_offset > trailer { return false }
+    let room = trailer - table_offset;
+    if num_objects > room / offset_size { return false }
+    bplist_parse_object(data, top_object, offset_size, ref_size, num_objects, table_offset,
+                        mut out, 0u64)
+}
+
+fn flat_seconds_to_days(total_ms: i64) -> (i64, i64) {
+    let day_ms = 86400000i64;
+    let q = total_ms / day_ms;
+    let r = total_ms % day_ms;
+    if r < 0i64 {
+        (q - 1i64, r + day_ms)
+    } else {
+        (q, r)
+    }
+}
+
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468i64;
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 };
+    let doe = z - era * 146097i64;
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y = yoe + era * 400i64;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp = (5i64 * doy + 2i64) / 153i64;
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    let m = mp + if mp < 10i64 { 3i64 } else { -9i64 };
+    let year = y + if m <= 2i64 { 1i64 } else { 0i64 };
+    (year, m, d)
+}
+
+fn push_pad_digits(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let s = "";
+    std.text.push_u64(mut s, value);
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push_byte(48u8) }
+    }
+    out.push_str(s);
+}
+
+fn push_date_iso(mut out: std.bytes.Bytes, seconds: f64) {
+    if !std.f64.is_finite(seconds) {
+        out.push_str("null");
+        return
+    }
+    let total = 978307200000.0 + seconds * 1000.0;
+    if !std.f64.is_finite(total) || total.abs() > 8640000000000000.0 {
+        out.push_str("null");
+        return
+    }
+    let ms = total.trunc().to_i64();
+    let split = flat_seconds_to_days(ms);
+    let days = split.0;
+    let rem = split.1;
+    let date = civil_from_days(days);
+    let year = date.0;
+    let month = date.1;
+    let day = date.2;
+    let hour = rem / 3600000i64;
+    let rest = rem % 3600000i64;
+    let minute = rest / 60000i64;
+    let rest2 = rest % 60000i64;
+    let second = rest2 / 1000i64;
+    let milli = rest2 % 1000i64;
+    out.push_byte(34u8);
+    if year < 0i64 {
+        out.push_byte(45u8);
+        push_pad_digits(mut out, (0i64 - year).to_u64(), 6u64);
+    } else if year > 9999i64 {
+        out.push_byte(43u8);
+        push_pad_digits(mut out, year.to_u64(), 6u64);
+    } else {
+        push_pad_digits(mut out, year.to_u64(), 4u64);
+    }
+    out.push_byte(45u8);
+    push_pad_digits(mut out, month.to_u64(), 2u64);
+    out.push_byte(45u8);
+    push_pad_digits(mut out, day.to_u64(), 2u64);
+    out.push_byte(84u8);
+    push_pad_digits(mut out, hour.to_u64(), 2u64);
+    out.push_byte(58u8);
+    push_pad_digits(mut out, minute.to_u64(), 2u64);
+    out.push_byte(58u8);
+    push_pad_digits(mut out, second.to_u64(), 2u64);
+    out.push_byte(46u8);
+    push_pad_digits(mut out, milli.to_u64(), 3u64);
+    out.push_byte(90u8);
+    out.push_byte(34u8);
+}
+
+// ---- XML property lists --------------------------------------------------
+
+fn xml_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn xml_find(src: [u8], from: u64, needle: str) -> (u64, bool) {
+    let n = needle.len();
+    if n == 0u64 || from > src.len() { return (0u64, false) }
+    let i = from;
+    while i + n <= src.len() {
+        if range_equal(src, i, i + n, needle) { return (i, true) }
+        i = i + 1u64;
+    }
+    (0u64, false)
+}
+
+fn xml_skip_misc(src: [u8], at_in: u64) -> u64 {
+    let at = at_in;
+    let again = true;
+    while again && at <= src.len() {
+        again = false;
+        while at < src.len() && xml_is_space(src[at]) { at = at + 1u64 }
+        if at < src.len() && src[at] == 60u8 {
+            if range_starts_with(src, at, src.len(), "<?") {
+                let end = xml_find(src, at + 2u64, "?>");
+                if end.1 {
+                    at = end.0 + 2u64;
+                    again = true;
+                } else {
+                    at = src.len();
+                }
+            } else if range_starts_with(src, at, src.len(), "<!--") {
+                let end = xml_find(src, at + 4u64, "-->");
+                if end.1 {
+                    at = end.0 + 3u64;
+                    again = true;
+                } else {
+                    at = src.len();
+                }
+            } else if range_starts_with(src, at, src.len(), "<!") {
+                let depth = 0i64;
+                let quote = 0u8;
+                let i = at + 2u64;
+                let done = false;
+                while i < src.len() && !done {
+                    let c = src[i];
+                    if quote != 0u8 {
+                        if c == quote { quote = 0u8 }
+                    } else if c == 34u8 || c == 39u8 {
+                        quote = c;
+                    } else if c == 91u8 {
+                        depth = depth + 1i64;
+                    } else if c == 93u8 && depth > 0i64 {
+                        depth = depth - 1i64;
+                    } else if c == 62u8 && depth == 0i64 {
+                        done = true;
+                    }
+                    i = i + 1u64;
+                }
+                if done {
+                    at = i;
+                    again = true;
+                } else {
+                    at = src.len();
+                }
+            }
+        }
+    }
+    at
+}
+
+// Returns (name_start, name_end, after_gt, self_closing, ok).
+fn xml_tag_info(src: [u8], at: u64) -> (u64, u64, u64, bool, bool) {
+    if at >= src.len() || src[at] != 60u8 || at + 1u64 >= src.len() { return (0u64, 0u64, 0u64, false, false) }
+    let start = at + 1u64;
+    let i = start;
+    while i < src.len() {
+        let c = src[i];
+        if xml_is_space(c) || c == 47u8 || c == 62u8 { break }
+        i = i + 1u64;
+    }
+    if i == start { return (0u64, 0u64, 0u64, false, false) }
+    let name_end = i;
+    let quote = 0u8;
+    let self_closing = false;
+    let done = false;
+    while i < src.len() && !done {
+        let c = src[i];
+        if quote != 0u8 {
+            if c == quote && (i == 0u64 || src[i - 1u64] != 92u8) { quote = 0u8 }
+            i = i + 1u64;
+        } else if c == 34u8 || c == 39u8 {
+            quote = c;
+            i = i + 1u64;
+        } else if c == 62u8 {
+            if i > at + 1u64 && src[i - 1u64] == 47u8 { self_closing = true }
+            done = true;
+            i = i + 1u64;
+        } else {
+            i = i + 1u64;
+        }
+    }
+    if !done { return (0u64, 0u64, 0u64, false, false) }
+    (start, name_end, i, self_closing, true)
+}
+
+fn xml_consume_close(src: [u8], at_in: u64, name: str) -> (u64, bool) {
+    let at = xml_skip_misc(src, at_in);
+    if at + 2u64 >= src.len() || src[at] != 60u8 || src[at + 1u64] != 47u8 { return (at, false) }
+    let start = at + 2u64;
+    let i = start;
+    while i < src.len() {
+        let c = src[i];
+        if xml_is_space(c) || c == 62u8 { break }
+        i = i + 1u64;
+    }
+    if !range_equal(src, start, i, name) { return (at, false) }
+    while i < src.len() && src[i] != 62u8 { i = i + 1u64 }
+    if i >= src.len() { return (at, false) }
+    (i + 1u64, true)
+}
+
+fn xml_entity_decode(src: [u8], at_in: u64, mut out: std.bytes.Bytes) -> (u64, bool) {
+    if at_in >= src.len() || src[at_in] != 38u8 { return (at_in, false) }
+    let semi = xml_find(src, at_in + 1u64, ";");
+    if !semi.1 { return (at_in, false) }
+    let end = semi.0;
+    let start = at_in + 1u64;
+    if end - start == 3u64 && range_equal(src, start, end, "amp") {
+        out.push_byte(38u8);
+    } else if end - start == 2u64 && range_equal(src, start, end, "lt") {
+        out.push_byte(60u8);
+    } else if end - start == 2u64 && range_equal(src, start, end, "gt") {
+        out.push_byte(62u8);
+    } else if end - start == 4u64 && range_equal(src, start, end, "quot") {
+        out.push_byte(34u8);
+    } else if end - start == 4u64 && range_equal(src, start, end, "apos") {
+        out.push_byte(39u8);
+    } else if end > start && src[start] == 35u8 {
+        let i = start + 1u64;
+        let cp = 0u32;
+        let digits = 0u64;
+        let hex = false;
+        if i < end && (src[i] == 120u8 || src[i] == 88u8) {
+            hex = true;
+            i = i + 1u64;
+        }
+        while i < end {
+            let digit = hex_value(src[i]);
+            if hex {
+                if digit >= 16u64 { return (at_in, false) }
+                cp = cp * 16u32 + digit.to_u32();
+            } else {
+                if digit >= 10u64 { return (at_in, false) }
+                cp = cp * 10u32 + digit.to_u32();
+            }
+            digits = digits + 1u64;
+            i = i + 1u64;
+        }
+        if digits == 0u64 || cp > 1114111u32 { return (at_in, false) }
+        if cp >= 55296u32 && cp <= 57343u32 { cp = 65533u32 }
+        write_utf8_cp(mut out, cp);
+    } else {
+        return (at_in, false)
+    }
+    (end + 1u64, true)
+}
+
+// Collects character data until the matching closing tag, decoding entities and CDATA.
+fn xml_collect_text(src: [u8], at_in: u64, name: str, mut out: std.bytes.Bytes) -> (u64, bool) {
+    let at = at_in;
+    while at < src.len() {
+        if src[at] == 60u8 {
+            if at + 1u64 < src.len() && src[at + 1u64] == 47u8 {
+                let close = xml_consume_close(src, at, name);
+                if !close.1 { return (at, false) }
+                return (close.0, true)
+            } else if range_starts_with(src, at, src.len(), "<![CDATA[") {
+                let end = xml_find(src, at + 9u64, "]]>");
+                if !end.1 { return (at, false) }
+                let s = at + 9u64;
+                for i in 0..(end.0 - s) { out.push_byte(src[s + i]) }
+                at = end.0 + 3u64;
+            } else if range_starts_with(src, at, src.len(), "<!--") {
+                let end = xml_find(src, at + 4u64, "-->");
+                if !end.1 { return (at, false) }
+                at = end.0 + 3u64;
+            } else {
+                return (at, false)
+            }
+        } else if src[at] == 38u8 {
+            let ent = xml_entity_decode(src, at, mut out);
+            if !ent.1 { return (at, false) }
+            at = ent.0;
+        } else {
+            out.push_byte(src[at]);
+            at = at + 1u64;
+        }
+    }
+    (at, false)
+}
+
+fn xml_push_integer(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+    let start = 0u64;
+    let end = text.len();
+    while start < end && xml_is_space(text[start]) { start = start + 1u64 }
+    while end > start && xml_is_space(text[end - 1u64]) { end = end - 1u64 }
+    if start >= end { return false }
+    let neg = false;
+    if text[start] == 45u8 {
+        neg = true;
+        start = start + 1u64;
+    } else if text[start] == 43u8 {
+        start = start + 1u64;
+    }
+    if start >= end { return false }
+    for i in start..end {
+        if text[i] < 48u8 || text[i] > 57u8 { return false }
+    }
+    let first = start;
+    while first + 1u64 < end && text[first] == 48u8 { first = first + 1u64 }
+    let zero = first + 1u64 == end && text[first] == 48u8;
+    if zero {
+        out.push_byte(48u8);
+        return true
+    }
+    if neg { out.push_byte(45u8) }
+    for i in first..end { out.push_byte(text[i]) }
+    true
+}
+
+fn xml_decode_base64(view: [u8]) -> (Vec<u8>, bool) {
+    if view.len() == 0u64 { return (Vec.new<u8>(), true) }
+    try { (std.enc.base64_decode_vec(view, std.enc.Base64.Standard)?, true) } catch {
+        _ => (Vec.new<u8>(), false)
+    }
+}
+
+fn xml_parse_f64(s: str) -> (f64, bool) {
+    try { (std.num.parse_f64(s)?, true) } catch { _ => (0.0, false) }
+}
+
+fn xml_push_data_json(mut out: std.bytes.Bytes, raw: [u8]) -> bool {
+    let clean = std.bytes.Bytes.new();
+    for i in 0..raw.len() {
+        let c = raw[i];
+        if !xml_is_space(c) { clean.push_byte(c) }
+    }
+    let view = clean.view_of();
+    let decoded = xml_decode_base64(view);
+    if !decoded.1 { return false }
+    let dv = decoded.0.view_of();
+    let encoded = std.enc.base64_str(dv, std.enc.Base64.Standard);
+    out.push_byte(34u8);
+    out.push_str(encoded);
+    out.push_byte(34u8);
+    true
+}
+
+fn xml_push_real_json(mut out: std.bytes.Bytes, raw: [u8]) -> bool {
+    let start = 0u64;
+    let end = raw.len();
+    while start < end && xml_is_space(raw[start]) { start = start + 1u64 }
+    while end > start && xml_is_space(raw[end - 1u64]) { end = end - 1u64 }
+    if start >= end { return false }
+    let s = range_to_str(raw, start, end);
+    let parsed = xml_parse_f64(s);
+    if !parsed.1 { out.push_str("null") } else { push_f64_json(mut out, parsed.0) }
+    true
+}
+
+fn xml_push_trimmed_string_json(mut out: std.bytes.Bytes, raw: [u8], require_nonempty: bool) -> bool {
+    let start = 0u64;
+    let end = raw.len();
+    while start < end && xml_is_space(raw[start]) { start = start + 1u64 }
+    while end > start && xml_is_space(raw[end - 1u64]) { end = end - 1u64 }
+    if require_nonempty && start >= end { return false }
+    push_json_string_range(mut out, raw, start, end);
+    true
+}
+
+fn xml_parse_element(src: [u8], at_in: u64, mut out: std.bytes.Bytes, depth: u64) -> (u64, bool) {
+    if depth > PLIST_MAX_DEPTH { return (at_in, false) }
+    let at = xml_skip_misc(src, at_in);
+    if at >= src.len() || src[at] != 60u8 { return (at, false) }
+    if at + 1u64 < src.len() && (src[at + 1u64] == 47u8 || src[at + 1u64] == 33u8 || src[at + 1u64] == 63u8) {
+        return (at, false)
+    }
+    let tag = xml_tag_info(src, at);
+    if !tag.4 { return (at, false) }
+    let name_start = tag.0;
+    let name_end = tag.1;
+    let after_gt = tag.2;
+    let self_closing = tag.3;
+
+    if range_equal(src, name_start, name_end, "true") {
+        if !self_closing { return (at, false) }
+        out.push_str("true");
+        return (after_gt, true)
+    } else if range_equal(src, name_start, name_end, "false") {
+        if !self_closing { return (at, false) }
+        out.push_str("false");
+        return (after_gt, true)
+    } else if range_equal(src, name_start, name_end, "dict") {
+        if self_closing {
+            out.push_str("{}");
+            return (after_gt, true)
+        }
+        out.push_byte(123u8);
+        let cur = after_gt;
+        let first = true;
+        let done = false;
+        while !done {
+            let p = xml_skip_misc(src, cur);
+            if p + 1u64 < src.len() && src[p] == 60u8 && src[p + 1u64] == 47u8 {
+                let close = xml_consume_close(src, p, "dict");
+                if !close.1 { return (at, false) }
+                cur = close.0;
+                done = true;
+            } else {
+                if p >= src.len() || src[p] != 60u8 { return (at, false) }
+                let ktag = xml_tag_info(src, p);
+                if !ktag.4 || !range_equal(src, ktag.0, ktag.1, "key") { return (at, false) }
+                let key_buf = std.bytes.Bytes.new();
+                let kcur = if ktag.3 {
+                    if ktag.0 >= ktag.1 { return (at, false) }
+                    ktag.2
+                } else {
+                    let text = xml_collect_text(src, ktag.2, "key", mut key_buf);
+                    if !text.1 { return (at, false) }
+                    text.0
+                };
+                let key_view = key_buf.view_of();
+                if equal(key_view, "__proto__") { return (at, false) }
+                if !first { out.push_byte(44u8) }
+                first = false;
+                push_json_string_bytes(mut out, key_view);
+                out.push_byte(58u8);
+                let val = xml_parse_element(src, kcur, mut out, depth + 1u64);
+                if !val.1 { return (at, false) }
+                cur = val.0;
+            }
+        }
+        out.push_byte(125u8);
+        return (cur, true)
+    } else if range_equal(src, name_start, name_end, "array") {
+        if self_closing {
+            out.push_str("[]");
+            return (after_gt, true)
+        }
+        out.push_byte(91u8);
+        let cur = after_gt;
+        let first = true;
+        let done = false;
+        while !done {
+            let p = xml_skip_misc(src, cur);
+            if p + 1u64 < src.len() && src[p] == 60u8 && src[p + 1u64] == 47u8 {
+                let close = xml_consume_close(src, p, "array");
+                if !close.1 { return (at, false) }
+                cur = close.0;
+                done = true;
+            } else {
+                if !first { out.push_byte(44u8) }
+                first = false;
+                let val = xml_parse_element(src, p, mut out, depth + 1u64);
+                if !val.1 { return (at, false) }
+                cur = val.0;
+            }
+        }
+        out.push_byte(93u8);
+        return (cur, true)
+    } else if range_equal(src, name_start, name_end, "string") {
+        if self_closing {
+            out.push_str("\"\"");
+            return (after_gt, true)
+        }
+        let buf = std.bytes.Bytes.new();
+        let text = xml_collect_text(src, after_gt, "string", mut buf);
+        if !text.1 { return (at, false) }
+        let view = buf.view_of();
+        push_json_string_bytes(mut out, view);
+        return (text.0, true)
+    } else if range_equal(src, name_start, name_end, "integer") {
+        if self_closing { return (at, false) }
+        let buf = std.bytes.Bytes.new();
+        let text = xml_collect_text(src, after_gt, "integer", mut buf);
+        if !text.1 { return (at, false) }
+        let view = buf.view_of();
+        if !xml_push_integer(mut out, view) { return (at, false) }
+        return (text.0, true)
+    } else if range_equal(src, name_start, name_end, "real") {
+        if self_closing { return (at, false) }
+        let buf = std.bytes.Bytes.new();
+        let text = xml_collect_text(src, after_gt, "real", mut buf);
+        if !text.1 { return (at, false) }
+        let view = buf.view_of();
+        if !xml_push_real_json(mut out, view) { return (at, false) }
+        return (text.0, true)
+    } else if range_equal(src, name_start, name_end, "data") {
+        if self_closing {
+            out.push_str("\"\"");
+            return (after_gt, true)
+        }
+        let buf = std.bytes.Bytes.new();
+        let text = xml_collect_text(src, after_gt, "data", mut buf);
+        if !text.1 { return (at, false) }
+        let view = buf.view_of();
+        if !xml_push_data_json(mut out, view) { return (at, false) }
+        return (text.0, true)
+    } else if range_equal(src, name_start, name_end, "date") {
+        if self_closing { return (at, false) }
+        let buf = std.bytes.Bytes.new();
+        let text = xml_collect_text(src, after_gt, "date", mut buf);
+        if !text.1 { return (at, false) }
+        let view = buf.view_of();
+        if !xml_push_trimmed_string_json(mut out, view, true) { return (at, false) }
+        return (text.0, true)
+    }
+    (at, false)
+}
+
+fn parse_xml_plist_into(data: [u8], mut out: std.bytes.Bytes) -> bool {
+    let start = 0u64;
+    if data.len() >= 3u64 && data[0] == 239u8 && data[1] == 187u8 && data[2] == 191u8 {
+        start = 3u64;
+    }
+    let at = xml_skip_misc(data, start);
+    if at >= data.len() || data[at] != 60u8 { return false }
+    let root = xml_tag_info(data, at);
+    if !root.4 { return false }
+    if !range_equal(data, root.0, root.1, "plist") { return false }
+    if root.3 { return false }
+    let child = xml_parse_element(data, root.2, mut out, 0u64);
+    if !child.1 { return false }
+    let close = xml_consume_close(data, child.0, "plist");
+    if !close.1 { return false }
+    let end = xml_skip_misc(data, close.0);
+    end == data.len()
+}
+
+@export("parse_bplist")
+pub fn parse_bplist(data: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    if !parse_bplist_into(data, mut builder) { return 0u32 }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("parse_xml_plist")
+pub fn parse_xml_plist(data: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    if !parse_xml_plist_into(data, mut builder) { return 0u32 }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("parse_plist")
+pub fn parse_plist(data: [u8], mut out: [u8]) -> u32 {
+    let builder = std.bytes.Bytes.new();
+    let ok = if data.len() >= 8u64 && range_equal(data, 0u64, 8u64, "bplist00") {
+        parse_bplist_into(data, mut builder)
+    } else {
+        parse_xml_plist_into(data, mut builder)
+    };
+    if !ok { return 0u32 }
+    write_builder_to_out(builder, mut out)
+}
+
+@export("plist_valid")
+pub fn plist_valid(data: [u8]) -> bool {
+    let builder = std.bytes.Bytes.new();
+    if data.len() >= 8u64 && range_equal(data, 0u64, 8u64, "bplist00") {
+        parse_bplist_into(data, mut builder)
+    } else {
+        parse_xml_plist_into(data, mut builder)
+    }
+}

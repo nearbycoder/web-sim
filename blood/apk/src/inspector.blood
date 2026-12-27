@@ -1,0 +1,380 @@
+// Synchronous APK package inspection, DEX launch metadata, resource table
+// refresh, and bounded resource/XML/font extraction. Host references are
+// scoped to each synchronous call; async hashing happens after return.
+const FIELDS: u64 = 59u64
+const PERMISSIONS: u64 = 60u64
+const WIDGET_PROVIDERS: u64 = 61u64
+const OUT_STRINGS: u64 = 62u64
+const OUT_NAMES: u64 = 63u64
+const OUT_VALUES: u64 = 64u64
+const PREV_TYPE_AT: u64 = 65u64
+const PREV_TYPE_REF: u64 = 66u64
+const XML_CACHE: u64 = 67u64
+const SERVICE_DECLARATIONS: u64 = 68u64
+const SERVICE_PERMISSIONS: u64 = 69u64
+const COMPONENT_DECLARATIONS: u64 = 119u64
+const XML_NODE_REFS: u64 = 4864u64
+const MAX_ARCHIVE: u64 = 536870912u64
+
+fn valid_package(name: u64) -> bool needs { Host } {
+    if !Host.is_string(name) { return false }
+    let n = Host.size(name)
+    if n == 0u64 || n > 255u64 { return false }
+    let valid = true
+    for i in 0..n {
+        let c = Host.code_unit(name, i)
+        let first = i == 0u64 || Host.code_unit(name, sat_sub(i, 1u64)) == 46u64
+        let alpha = (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64)
+        valid = valid && (alpha || (!first && (c == 95u64 || (c >= 48u64 && c <= 57u64) ||
+            (c == 46u64 && i != sat_sub(n, 1u64)))))
+    }
+    valid
+}
+
+fn class_name(bundle: u64, name: u64) -> u64 needs { Host } {
+    let n = if name == 0u64 { 0u64 } else { Host.size(name) }
+    if n == 0u64 { return Host.text(b"") }
+    let qualified = false
+    for i in 0..n {
+        qualified = qualified || Host.code_unit(name, i) == 46u64
+    }
+    if qualified && Host.code_unit(name, 0u64) != 46u64 {
+        name
+    } else if qualified {
+        Host.concat(bundle, name)
+    } else {
+        Host.concat(Host.concat(bundle, Host.text(b".")), name)
+    }
+}
+
+fn begin_fields(mut ws: [u8]) -> u64 needs { Host } {
+    let fields = Host.object()
+    let perms = Host.array()
+    let widgets = Host.array()
+    Host.put(fields, b"permissions", perms)
+    save(mut ws, FIELDS, fields)
+    save(mut ws, PERMISSIONS, perms)
+    save(mut ws, WIDGET_PROVIDERS, widgets)
+    let services = Host.array()
+    save(mut ws, SERVICE_DECLARATIONS, services)
+    let components = Host.array()
+    save(mut ws, COMPONENT_DECLARATIONS, components)
+    let service_perms = Host.array()
+    save(mut ws, SERVICE_PERMISSIONS, service_perms)
+    fields
+}
+
+fn load_table(mut ws: [u8], bytes: u64, output: u64, key: u64) -> u64 needs { Host } {
+    let file = Host.extract_entry(bytes, 1u64)
+    if file != 0u64 {
+        save(mut ws, OUT_STRINGS, Host.prop(output, b"strings"))
+        save(mut ws, OUT_NAMES, Host.prop(output, b"resourceNames"))
+        save(mut ws, OUT_VALUES, Host.prop(output, b"resourceValues"))
+        let staged = Host.stage_bytes(file)
+        program_strings(mut ws, staged)
+    }
+    let config = Host.object()
+    Host.put_number(config, b"key", key)
+    let mask = configuration_mask(ws)
+    Host.put_number(config, b"mask", mask)
+    Host.put(output, b"resourceConfiguration", config)
+    file
+}
+
+fn replace_map(launch: u64, next: u64, field: [u8]) needs { Host } {
+    let existing = Host.prop(launch, field)
+    let dst = if existing != 0u64 {
+        existing
+    } else {
+        let created = Host.new_map()
+        Host.put(launch, field, created)
+        created
+    }
+    let src = Host.prop(next, field)
+    Host.map_clear(dst)
+    let ks = Host.map_keys(src)
+    for i in 0..Host.size(ks) {
+        let mark = Host.scope_mark()
+        let k = Host.item(ks, i)
+        let v = Host.map_get(src, k)
+        Host.map_set(dst, k, v)
+        Host.scope_release(mark)
+    }
+}
+
+fn build_directory(mut ws: [u8], bytes: u64) -> u64 needs { Host } {
+    let total = Host.size(bytes)
+    let tail_len = Host.stage_slice(bytes, sat_sub(total, 65557u64), total)
+    let start = directory_offset(mut ws, tail_len, total)
+    let entries = Host.new_map()
+    let dir_len = Host.stage_slice(bytes, start, sat_add(start, directory_size(ws)))
+    directory_entries(mut ws, entries, dir_len, false)
+    let index = Host.object()
+    Host.put_number(index, b"start", start)
+    Host.put(index, b"entries", entries)
+    index
+}
+
+@export("unpack_apk")
+pub fn unpack_apk(mut ws: [u8], bytes: u64) -> u64 needs { Host } {
+    if Host.size(bytes) > MAX_ARCHIVE { Host.invalid(b"This APK exceeds 512 MiB.") }
+    let fields = begin_fields(mut ws)
+    reset_scan(mut ws)
+    let xml = Host.extract_entry(bytes, 0u64)
+    if xml == 0u64 { Host.invalid(b"No AndroidManifest.xml in this APK. Choose a standalone Android APK.") }
+    let staged_xml = Host.stage_bytes(xml)
+    let needs_table = manifest(mut ws, staged_xml)
+    metadata(mut ws)
+    let bundle = Host.prop(fields, b"bundle")
+    if !valid_package(bundle) { Host.invalid(b"Invalid Android application ID.") }
+    let table = if needs_table { Host.extract_entry(bytes, 1u64) } else { 0u64 }
+    if table != 0u64 && (cell(ws, LABEL_REF) != 0u64 || cell(ws, VERSION_REF) != 0u64) {
+        save(mut ws, READ_STRINGS, 0u64)
+        let staged_table = Host.stage_bytes(table)
+        resources(mut ws, staged_table)
+    }
+    let title = Host.prop(fields, b"title")
+    let version = Host.prop(fields, b"version")
+    let build_value = Host.number(fields, b"build")
+    let build_str = Host.stringify(Host.integer(build_value))
+    let min_val = Host.number(fields, b"minimum")
+    let min_value = if min_val == 0u64 { 1u64 } else { min_val }
+    let min_str = Host.stringify(Host.integer(min_value))
+    let targets = Host.array()
+    Host.append(targets, Host.text(b"android"))
+    let android = Host.object()
+    let activity_name = Host.prop(fields, b"activity")
+    Host.put(android, b"activity", class_name(bundle, activity_name))
+    let app_class = Host.prop(fields, b"application")
+    if Host.truth(app_class) {
+        Host.put(android, b"application", class_name(bundle, app_class))
+    }
+    Host.put(android, b"permissions", cell(ws, PERMISSIONS))
+    Host.put(android, b"target", Host.prop(fields, b"target"))
+    Host.put_number(android, b"dexCount", Host.number(fields, b"dexCount"))
+    Host.put_number(android, b"nativeLibraries", Host.number(fields, b"nativeLibraries"))
+    Host.put_bool(android, b"internet", Host.number(fields, b"internet") == 1u64)
+    Host.put_bool(android, b"networkSecurityConfig", Host.number(fields, b"networkSecurityConfig") != 0u64)
+    Host.put_bool(android, b"compose", Host.number(fields, b"compose") != 0u64)
+    Host.put_bool(android, b"unity", Host.number(fields, b"unity") != 0u64)
+    Host.put_bool(android, b"requiresSplits", Host.number(fields, b"requiresSplits") != 0u64)
+    let app = Host.object()
+    let title_src = if Host.truth(title) { title } else { bundle }
+    Host.put(app, b"title", Host.slice(title_src, 0u64, 96u64))
+    Host.put(app, b"bundle", bundle)
+    let version_src = if Host.truth(version) { version } else { build_str }
+    Host.put(app, b"version", Host.slice(version_src, 0u64, 32u64))
+    Host.put(app, b"build", build_str)
+    Host.put(app, b"minimum", min_str)
+    Host.put(app, b"engine", Host.text(b"APK"))
+    Host.put(app, b"targets", targets)
+    Host.put(app, b"source", Host.text(b""))
+    Host.put_bool(app, b"landscapeOnly", Host.number(fields, b"landscape") != 0u64)
+    Host.put(app, b"android", android)
+    let result = Host.object()
+    Host.put(result, b"app", app)
+    if table != 0u64 && has_launcher_icon(ws) {
+        Host.put(result, b"icon", Host.optional_icon(bytes, table))
+    }
+    result
+}
+
+fn dex_images(mut ws: [u8], bytes: u64, launch: u64) -> u64 needs { Host } {
+    if Host.size(bytes) > MAX_ARCHIVE { Host.invalid(b"This APK exceeds 512 MiB.") }
+    if Host.truth(launch) {
+        let existing = Host.prop(launch, b"strings")
+        let strings = if existing != 0u64 {
+            existing
+        } else {
+            let created = Host.new_map()
+            Host.put(launch, b"strings", created)
+            created
+        }
+        Host.map_clear(strings)
+        Host.put(launch, b"resourceNames", Host.new_map())
+        Host.put(launch, b"resourceValues", Host.new_map())
+    }
+    let images = extract_dex_files(mut ws, bytes)
+    if Host.truth(launch) {
+        let fields = begin_fields(mut ws)
+        reset_scan(mut ws)
+        let xml = Host.extract_entry(bytes, 0u64)
+        if xml == 0u64 { Host.invalid(b"No AndroidManifest.xml in this APK.") }
+        let staged_xml = Host.stage_bytes(xml)
+        let ignored = manifest(mut ws, staged_xml)
+        let bundle = Host.prop(fields, b"bundle")
+        let app_class = Host.prop(fields, b"application")
+        let app_value = if Host.truth(app_class) { class_name(bundle, app_class) } else { 0u64 }
+        Host.put(launch, b"application", app_value)
+        let widgets = Host.array()
+        let raw_widgets = cell(ws, WIDGET_PROVIDERS)
+        for i in 0..Host.size(raw_widgets) {
+            let mark = Host.scope_mark()
+            let widget = Host.item(raw_widgets, i)
+            Host.append(widgets, class_name(bundle, widget))
+            Host.scope_release(mark)
+        }
+        Host.put(launch, b"widgetProviders", widgets)
+        Host.put(launch, b"browserReturns", cell(ws, RETURN_FILTERS))
+        Host.put_bool(launch, b"processLifecycle", cell(ws, STARTUP_LIFECYCLE) == 1u64)
+        Host.put_bool(launch, b"workManager", cell(ws, STARTUP_WORK) == 1u64)
+        Host.put(launch, b"components", cell(ws, COMPONENT_DECLARATIONS))
+        Host.put(launch, b"services", cell(ws, SERVICE_DECLARATIONS))
+        Host.put(launch, b"servicePermissions", cell(ws, SERVICE_PERMISSIONS))
+        Host.put_number(launch, b"applicationFlags", Host.number(fields, b"applicationFlags"))
+        Host.put(launch, b"permissions", cell(ws, PERMISSIONS))
+        let internet = Host.number(fields, b"internet") == 1u64
+        let nsc = Host.number(fields, b"networkSecurityConfig") != 0u64
+        Host.put_bool(launch, b"internet", internet)
+        Host.put_bool(launch, b"networkSecurityConfig", nsc)
+        let density = Host.u32_prop(launch, b"density")
+        let dark = Host.truth(Host.prop(launch, b"dark"))
+        let key = configuration(mut ws, density, dark)
+        let table = load_table(mut ws, bytes, launch, key)
+        save(mut ws, LOCAL_RULES, 0u64)
+        let standard = internet && nsc && table != 0u64 && cell(ws, POLICY_ID) != 0u64 &&
+            cell(ws, POLICY_VARIANTS) == 1u64 && Host.optional_policy(bytes, xml, table, launch)
+        save(mut ws, POLICY_ID, 0u64)
+        Host.put_bool(launch, b"verifiedBaseConfig", standard)
+        Host.put_number(launch, b"localHttp", if standard { cell(ws, LOCAL_RULES) } else { 0u64 })
+        let issuers = false
+        if internet && (!nsc || standard) {
+            for i in 0..Host.size(images) {
+                if !issuers {
+                    let dex = Host.item(images, i)
+                    if needs_issuers(mut ws, dex) { issuers = true }
+                }
+            }
+        }
+        Host.put_bool(launch, b"needsIssuers", issuers)
+    }
+    images
+}
+
+@export("primary_dex")
+pub fn primary_dex(mut ws: [u8], bytes: u64, launch: u64) -> u64 needs { Host } {
+    let images = dex_images(mut ws, bytes, launch)
+    Host.item(images, 0u64)
+}
+
+// Match the eager reader's fixed tables in dex/02-reader.oil. A compact
+// image can still contain more IDs than fit there. The linker resolves
+// only referenced members and validates each file with its own limits.
+fn eager_image(mut ws: [u8], dex: u64) -> bool needs { Host } {
+    let n = Host.size(dex)
+    if n > 16777208u64 { return false }
+    if n < 112u64 { return true }
+    let staged = Host.stage_slice(dex, 0u64, 112u64)
+    save(mut ws, LIMIT, sat_add(BASE, staged))
+    rd32(mut ws, BASE + 56u64) <= 65536u64 && rd32(mut ws, BASE + 64u64) <= 32768u64 &&
+        rd32(mut ws, BASE + 80u64) <= 32768u64 && rd32(mut ws, BASE + 96u64) <= 8192u64
+}
+
+@export("dex_program")
+pub fn dex_program(mut ws: [u8], bytes: u64, launch: u64) -> u64 needs { Host } {
+    let images = dex_images(mut ws, bytes, launch)
+    let first = Host.item(images, 0u64)
+    if Host.size(images) == 1u64 && eager_image(mut ws, first) { first } else { images }
+}
+
+@export("refresh_resources")
+pub fn refresh_resources(mut ws: [u8], bytes: u64, launch: u64, density: u64, dark: bool) -> bool needs { Host } {
+    if !Host.truth(launch) || bytes == 0u64 || Host.size(bytes) > MAX_ARCHIVE { return false }
+    let key = configuration(mut ws, density, dark)
+    let previous = Host.prop(launch, b"resourceConfiguration")
+    if Host.truth(previous) {
+        let prev_key = Host.u32_prop(previous, b"key")
+        let prev_mask = Host.u32_prop(previous, b"mask")
+        if ((prev_key ^ key) & prev_mask) == 0u64 &&
+            Host.truth(Host.prop(launch, b"strings")) &&
+            Host.truth(Host.prop(launch, b"resourceNames")) &&
+            Host.truth(Host.prop(launch, b"resourceValues")) {
+            return false
+        }
+    }
+    let next = Host.object()
+    Host.put(next, b"strings", Host.new_map())
+    Host.put(next, b"resourceNames", Host.new_map())
+    Host.put(next, b"resourceValues", Host.new_map())
+    let table = load_table(mut ws, bytes, next, key)
+    if table == 0u64 { return false }
+    replace_map(launch, next, b"strings")
+    replace_map(launch, next, b"resourceNames")
+    replace_map(launch, next, b"resourceValues")
+    let config = Host.prop(next, b"resourceConfiguration")
+    Host.put(launch, b"resourceConfiguration", config)
+    true
+}
+
+fn load_member(mut ws: [u8], archive: u64, bytes: u64, path: u64, format: u64,
+    xml: bool, font: bool, ttc: u64) -> u64 needs { Host } {
+    let existing = Host.dir_get(archive)
+    let index = if existing != 0u64 {
+        existing
+    } else {
+        let built = build_directory(mut ws, bytes)
+        Host.dir_set(archive, built)
+        built
+    }
+    let entry = Host.map_get(Host.prop(index, b"entries"), path)
+    if entry == 0u64 { return 0u64 }
+    let header = Host.number(entry, b"header")
+    let method = Host.number(entry, b"method")
+    let packed = Host.number(entry, b"packed")
+    let file_size = Host.number(entry, b"size")
+    let crc = Host.number(entry, b"crc")
+    let local_len = Host.stage_slice(bytes, header, sat_add(sat_add(header, 30u64), Host.size(path)))
+    let directory_start = Host.number(index, b"start")
+    let start = member_start(mut ws, local_len, path, format, directory_start, header, method, packed, file_size, crc)
+    let file = Host.inflate_slice(bytes, start, packed, method, file_size, format == CLASS_FILE)
+    let staged_len = Host.stage_bytes(file)
+    let info = file_info(mut ws, staged_len, format, crc, ttc)
+    if info == 0u64 { return 0u64 }
+    if font {
+        let face = Host.object()
+        Host.put(face, b"bytes", file)
+        Host.put_number(face, b"weight", info / 2u64)
+        Host.put_number(face, b"slant", info & 1u64)
+        face
+    } else if !xml {
+        file
+    } else {
+        decode_xml(mut ws, Host.size(file))
+    }
+}
+
+@export("read_class_resource")
+pub fn read_class_resource(mut ws: [u8], archive: u64, bytes: u64, path: u64) -> u64 needs { Host } {
+    if bytes == 0u64 || Host.size(bytes) > MAX_ARCHIVE || !class_path(path) { return 0u64 }
+    load_member(mut ws, archive, bytes, path, CLASS_FILE, false, false, 0u64)
+}
+
+@export("read_resource")
+pub fn read_resource(mut ws: [u8], archive: u64, bytes: u64, launch: u64, id_ref: u64,
+    drawing: bool, xml: bool, font: bool, ttc_ref: u64) -> u64 needs { Host } {
+    if !Host.is_integer(id_ref) || bytes == 0u64 || Host.size(bytes) > MAX_ARCHIVE || !Host.truth(launch) {
+        return 0u64
+    }
+    let raw_id = Host.as_int(id_ref)
+    if wrap_add(raw_id, 2147483648u64) > 6442450943u64 { return 0u64 }
+    let ttc_ok = !font || (Host.is_integer(ttc_ref) && Host.as_int(ttc_ref) <= 9007199254740991u64)
+    if !ttc_ok { return 0u64 }
+    let values_map = Host.prop(launch, b"resourceValues")
+    if !Host.truth(values_map) || Host.number(values_map, b"size") == 0u64 { return 0u64 }
+    let id_u32 = raw_id & NO_INDEX
+    let target = resource_target(mut ws, values_map, id_u32)
+    if target == 0u64 { return 0u64 }
+    let target_val = Host.map_get_n(values_map, target)
+    let path = if target_val != 0u64 { Host.prop(target_val, b"string") } else { 0u64 }
+    let names_map = Host.prop(launch, b"resourceNames")
+    let target_name = if names_map != 0u64 { Host.map_get_n(names_map, target) } else { 0u64 }
+    let kind_str = if target_name != 0u64 { Host.item(target_name, 0u64) } else { 0u64 }
+    if !Host.truth(path) || !Host.truth(kind_str) { return 0u64 }
+    let req_name = Host.map_get_n(names_map, id_u32)
+    let req_item = if req_name != 0u64 { Host.item(req_name, 0u64) } else { 0u64 }
+    let requested = if req_item != 0u64 { req_item } else { Host.text(b"") }
+    let format = resource_format(kind_str, path, drawing, xml, requested, font)
+    if format == 0u64 { return 0u64 }
+    let ttc = if font { Host.as_int(ttc_ref) } else { 0u64 }
+    load_member(mut ws, archive, bytes, path, format, xml, font, ttc)
+}

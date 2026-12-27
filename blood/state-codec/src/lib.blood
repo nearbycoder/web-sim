@@ -1,0 +1,551 @@
+// Pure zero-unsafe, zero-host-import state/snapshot/capture helpers for Web Sim.
+// Rewritten from web/storage.mjs, web/ios-state.mjs, web/capture.ts and
+// web/file-picker.ts. All mutable state lives in the caller-provided byte
+// workspace; SHA-256, CRC32, Adler32 and FNV hashing use wrapping arithmetic.
+namespace state_codec;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const U32_MAX: u64 = 4294967295u64;
+
+// Workspace regions.
+const REC_BASE: u64 = 0u64;
+const REC_PHASE: u64 = 0u64;
+const REC_STARTED: u64 = 8u64;
+const REC_PAUSED_AT: u64 = 16u64;
+const REC_PAUSE_TOTAL: u64 = 24u64;
+const REC_FRAMES: u64 = 32u64;
+const REC_THUMBS: u64 = 40u64;
+const REC_FINAL: u64 = 48u64;
+const RAW_DIGEST_BASE: u64 = 64u64;
+
+const STRIP_BASE: u64 = 128u64;
+const STRIP_FIELDS: u64 = 9u64;
+const STRIP_FRAME_FIELDS: u64 = 5u64;
+const STRIP_FRAMES_BASE: u64 = 200u64;
+const MAX_STRIP_FRAMES: u64 = 192u64;
+
+const SOURCE_BASE: u64 = 8192u64;
+const SOURCE_CAP: u64 = 131072u64;
+const DEST_BASE: u64 = 139264u64;
+const DEST_CAP: u64 = 524288u64;
+const RAW_BASE: u64 = 663552u64;
+const RAW_CAP: u64 = 655360u64;
+const PNG_BASE: u64 = 1318912u64;
+const PNG_CAP: u64 = 720896u64;
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+@overflow(wrap)
+fn wrap_add(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+fn wrap_sub(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+fn wrap_mul(a: u64, b: u64) -> u64 { a * b }
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn read_u64(ws: [u8], p: u64) -> u64 {
+    ws[p].to_u64()
+        | (ws[p + 1u64].to_u64() << 8u64)
+        | (ws[p + 2u64].to_u64() << 16u64)
+        | (ws[p + 3u64].to_u64() << 24u64)
+        | (ws[p + 4u64].to_u64() << 32u64)
+        | (ws[p + 5u64].to_u64() << 40u64)
+        | (ws[p + 6u64].to_u64() << 48u64)
+        | (ws[p + 7u64].to_u64() << 56u64)
+}
+
+fn write_u64(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = (value & 255u64).to_u8();
+    ws[p + 1u64] = ((value >> 8u64) & 255u64).to_u8();
+    ws[p + 2u64] = ((value >> 16u64) & 255u64).to_u8();
+    ws[p + 3u64] = ((value >> 24u64) & 255u64).to_u8();
+    ws[p + 4u64] = ((value >> 32u64) & 255u64).to_u8();
+    ws[p + 5u64] = ((value >> 40u64) & 255u64).to_u8();
+    ws[p + 6u64] = ((value >> 48u64) & 255u64).to_u8();
+    ws[p + 7u64] = ((value >> 56u64) & 255u64).to_u8()
+}
+
+fn write_be32(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = ((value >> 24u64) & 255u64).to_u8();
+    ws[p + 1u64] = ((value >> 16u64) & 255u64).to_u8();
+    ws[p + 2u64] = ((value >> 8u64) & 255u64).to_u8();
+    ws[p + 3u64] = (value & 255u64).to_u8()
+}
+
+fn copy_str(s: str, mut out: [u8]) -> u32 {
+    let n = min_u64(s.len(), out.len());
+    for i in 0..n { out[i] = s.byte(i) };
+    n.to_u32()
+}
+
+fn copy_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let n = min_u64(data.len(), out.len());
+    for i in 0..n { out[i] = data[i] };
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood SHA-256 (FIPS 180-4)
+
+const SHA_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+];
+
+@overflow(wrap)
+fn sha_rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+fn sha_be32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32) |
+        (data[off + 1u64].to_u32() << 16u32) |
+        (data[off + 2u64].to_u32() << 8u32) |
+        data[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+fn sha_compress(mut state: [u32; 8], block: [u8]) {
+    let w = [0u32; 64];
+    for i in 0..16u64 {
+        w[i] = sha_be32(block, i * 4u64);
+    };
+    for i in 16..64u64 {
+        let s0 = sha_rotr(w[i - 15u64], 7u32) ^ sha_rotr(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32);
+        let s1 = sha_rotr(w[i - 2u64], 17u32) ^ sha_rotr(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32);
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1;
+    };
+    let a = state[0];
+    let b = state[1];
+    let c = state[2];
+    let d = state[3];
+    let e = state[4];
+    let f = state[5];
+    let g = state[6];
+    let h = state[7];
+    for i in 0..64u64 {
+        let s1 = sha_rotr(e, 6u32) ^ sha_rotr(e, 11u32) ^ sha_rotr(e, 25u32);
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g);
+        let t1 = h + s1 + ch + SHA_K[i] + w[i];
+        let s0 = sha_rotr(a, 2u32) ^ sha_rotr(a, 13u32) ^ sha_rotr(a, 22u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    };
+    state[0] = state[0] + a;
+    state[1] = state[1] + b;
+    state[2] = state[2] + c;
+    state[3] = state[3] + d;
+    state[4] = state[4] + e;
+    state[5] = state[5] + f;
+    state[6] = state[6] + g;
+    state[7] = state[7] + h
+}
+
+@overflow(wrap)
+fn sha_put_be32(mut out: [u8], off: u64, value: u32) {
+    out[off] = ((value >> 24u32) & 255u32).to_u8();
+    out[off + 1u64] = ((value >> 16u32) & 255u32).to_u8();
+    out[off + 2u64] = ((value >> 8u32) & 255u32).to_u8();
+    out[off + 3u64] = (value & 255u32).to_u8()
+}
+
+@overflow(wrap)
+fn sha_put_be64(mut out: [u8], off: u64, value: u64) {
+    for i in 0..8u64 {
+        out[off + i] = ((value >> ((7u64 - i) * 8u64)) & 255u64).to_u8();
+    }
+}
+
+@overflow(wrap)
+fn sha_digest(data: [u8]) -> [u8; 32] {
+    let state: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ];
+    let full = data.len() / 64u64;
+    let block = [0u8; 64];
+    for b in 0..full {
+        sha_compress(mut state, data[b * 64u64..b * 64u64 + 64u64]);
+    };
+    let rem = data.len() - full * 64u64;
+    for i in 0..64u64 { block[i] = 0u8 };
+    for i in 0..rem { block[i] = data[full * 64u64 + i] };
+    block[rem] = 0x80u8;
+    if rem >= 56u64 {
+        sha_compress(mut state, block);
+        for i in 0..64u64 { block[i] = 0u8 };
+    };
+    sha_put_be64(mut block, 56u64, data.len() * 8u64);
+    sha_compress(mut state, block);
+    let digest = [0u8; 32];
+    for i in 0..8u64 {
+        sha_put_be32(mut digest, i * 4u64, state[i]);
+    };
+    digest
+}
+
+fn hex_digit(v: u64) -> u8 {
+    if v < 10u64 { (48u64 + v).to_u8() } else { (87u64 + v).to_u8() }
+}
+
+fn write_hex64(mut out: [u8], digest: [u8], limit: u64) -> u32 {
+    let n = min_u64(64u64, limit);
+    for i in 0..n {
+        if i < 64u64 {
+            let byte_index = i / 2u64;
+            let b = digest[byte_index].to_u64();
+            let nibble = if (i & 1u64) == 0u64 { b >> 4u64 } else { b & 15u64 };
+            out[i] = hex_digit(nibble)
+        }
+    };
+    n.to_u32()
+}
+
+fn hex64_str(digest: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64u64);
+    for i in 0..64u64 {
+        let b = digest[i / 2u64].to_u64();
+        let nibble = if (i & 1u64) == 0u64 { b >> 4u64 } else { b & 15u64 };
+        buf.push_byte(hex_digit(nibble));
+    };
+    buf.to_str() ?? ""
+}
+
+@export("sha256_hex")
+pub fn sha256_hex(data: [u8], mut out: [u8]) -> u32 {
+    let digest = sha_digest(data);
+    write_hex64(mut out, digest, out.len())
+}
+
+@export("sha256_raw")
+pub fn sha256_raw(mut ws: [u8], data: [u8]) -> u64 {
+    let digest = sha_digest(data);
+    if ws.len() >= RAW_DIGEST_BASE + 32u64 {
+        for i in 0..32u64 { ws[RAW_DIGEST_BASE + i] = digest[i] };
+        32u64
+    } else {
+        0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRC32 / Adler32 (pure Blood, wrapping arithmetic)
+
+@overflow(wrap)
+fn crc32_range(data: [u8], start: u64, end: u64) -> u64 {
+    let crc = 0xffffffffu32;
+    let limit = min_u64(end, data.len());
+    for i in start..limit {
+        crc = crc ^ data[i].to_u32();
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32;
+            } else {
+                crc = crc >> 1u32;
+            }
+        }
+    };
+    (crc ^ 0xffffffffu32).to_u64()
+}
+
+@overflow(wrap)
+fn adler32_range(data: [u8], start: u64, end: u64) -> u64 {
+    let a = 1u64;
+    let b = 0u64;
+    let limit = min_u64(end, data.len());
+    for i in start..limit {
+        a = (a + data[i].to_u64()) % 65521u64;
+        b = (b + a) % 65521u64;
+    };
+    ((b << 16u64) | a) & U32_MAX
+}
+
+@export("crc32")
+pub fn crc32(data: [u8]) -> u64 {
+    crc32_range(data, 0u64, data.len())
+}
+
+@export("adler32")
+pub fn adler32(data: [u8]) -> u64 {
+    adler32_range(data, 0u64, data.len())
+}
+
+// ---------------------------------------------------------------------------
+// Base64 (for PNG preset string output)
+
+fn b64_char(v: u64) -> u8 {
+    if v < 26u64 { (65u64 + v).to_u8() }
+    else if v < 52u64 { (71u64 + v).to_u8() }
+    else if v < 62u64 { (v - 4u64).to_u8() }
+    else if v == 62u64 { 43u8 } else { 47u8 }
+}
+
+fn base64_write(src: [u8], mut out: [u8]) -> u32 {
+    let cap = out.len();
+    let pos = 0u64;
+    let i = 0u64;
+    while i + 3u64 <= src.len() && pos + 4u64 <= cap {
+        let v = (src[i].to_u64() << 16u64) | (src[i + 1u64].to_u64() << 8u64) | src[i + 2u64].to_u64();
+        out[pos] = b64_char((v >> 18u64) & 63u64);
+        out[pos + 1u64] = b64_char((v >> 12u64) & 63u64);
+        out[pos + 2u64] = b64_char((v >> 6u64) & 63u64);
+        out[pos + 3u64] = b64_char(v & 63u64);
+        pos = pos + 4u64;
+        i = i + 3u64;
+    };
+    let rem = src.len() - i;
+    if rem > 0u64 && pos + 4u64 <= cap {
+        if rem == 1u64 {
+            let v = src[i].to_u64() << 16u64;
+            out[pos] = b64_char((v >> 18u64) & 63u64);
+            out[pos + 1u64] = b64_char((v >> 12u64) & 63u64);
+            out[pos + 2u64] = 61u8;
+            out[pos + 3u64] = 61u8;
+        } else {
+            let v = (src[i].to_u64() << 16u64) | (src[i + 1u64].to_u64() << 8u64);
+            out[pos] = b64_char((v >> 18u64) & 63u64);
+            out[pos + 1u64] = b64_char((v >> 12u64) & 63u64);
+            out[pos + 2u64] = b64_char((v >> 6u64) & 63u64);
+            out[pos + 3u64] = 61u8;
+        };
+        pos = pos + 4u64
+    };
+    pos.to_u32()
+}
+
+@export("base64_encode")
+pub fn base64_encode(data: [u8], mut out: [u8]) -> u32 {
+    base64_write(data, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// IOSState bucket content hash (dual FNV-1a / FNV-style accumulators)
+
+const FNV_OFFSET: u64 = 2166136261u64;
+const FNV_PRIME: u64 = 16777619u64;
+const FNV_B: u64 = 2246822507u64;
+const FNV_B_PRIME: u64 = 2654435761u64;
+
+@overflow(wrap)
+fn bucket_step(a: u64, b: u64, byte: u64) -> (u64, u64) {
+    let n = byte & 255u64;
+    let na = ((a ^ n) * FNV_PRIME) & U32_MAX;
+    let nb = ((b ^ ((n + 158u64) & 255u64)) * FNV_B_PRIME) & U32_MAX;
+    let nb2 = (nb ^ (nb >> 15u64)) & U32_MAX;
+    (na, nb2)
+}
+
+fn write_hex32(mut out: [u8], at: u64, value: u64) -> u32 {
+    if at + 8u64 > out.len() { return 0u32 }
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 4u64;
+        out[at + i] = hex_digit((value >> shift) & 15u64);
+    };
+    8u32
+}
+
+fn bucket_hex(a: u64, b: u64, mut out: [u8]) -> u32 {
+    if out.len() < 16u64 { return 0u32 }
+    write_hex32(mut out, 0u64, a);
+    write_hex32(mut out, 8u64, b);
+    16u32
+}
+
+@overflow(wrap)
+fn bucket_feed(a: u64, b: u64, byte: u64) -> (u64, u64) {
+    bucket_step(a, b, byte)
+}
+
+@overflow(wrap)
+fn bucket_text_feed(a: u64, b: u64, text: [u8], with_tag: bool) -> (u64, u64) {
+    let ca = a;
+    let cb = b;
+    let r = bucket_step(ca, cb, 255u64);
+    ca = r.0;
+    cb = r.1;
+    if with_tag {
+        let tag = "str:";
+        for ti in 0..4u64 {
+            let tc = tag.byte(ti).to_u64();
+            let rt = bucket_step(ca, cb, tc & 255u64);
+            ca = rt.0; cb = rt.1;
+            let rt2 = bucket_step(ca, cb, 0u64);
+            ca = rt2.0; cb = rt2.1
+        }
+    };
+    let i = 0u64;
+    while i < text.len() {
+        let first = text[i].to_u64();
+        let cp = first;
+        let size: u64 = if first < 128u64 {
+            1u64
+        } else if (first & 224u64) == 192u64 && i + 1u64 < text.len() {
+            2u64
+        } else if (first & 240u64) == 224u64 && i + 2u64 < text.len() {
+            3u64
+        } else if (first & 248u64) == 240u64 && i + 3u64 < text.len() {
+            4u64
+        } else {
+            1u64
+        };
+        if size == 1u64 {
+            cp = if first < 128u64 { first } else { 65533u64 }
+        } else if size == 2u64 {
+            cp = ((first & 31u64) << 6u64) | (text[i + 1u64].to_u64() & 63u64)
+        } else if size == 3u64 {
+            cp = ((first & 15u64) << 12u64) | ((text[i + 1u64].to_u64() & 63u64) << 6u64) |
+                (text[i + 2u64].to_u64() & 63u64)
+        } else {
+            cp = ((first & 7u64) << 18u64) | ((text[i + 1u64].to_u64() & 63u64) << 12u64) |
+                ((text[i + 2u64].to_u64() & 63u64) << 6u64) | (text[i + 3u64].to_u64() & 63u64)
+        };
+        i = i + size;
+        if cp >= 65536u64 {
+            let v = cp - 65536u64;
+            let hi = 55296u64 + (v >> 10u64);
+            let lo = 56320u64 + (v & 1023u64);
+            let r2 = bucket_step(ca, cb, hi & 255u64);
+            ca = r2.0; cb = r2.1;
+            let r3 = bucket_step(ca, cb, hi >> 8u64);
+            ca = r3.0; cb = r3.1;
+            let r4 = bucket_step(ca, cb, lo & 255u64);
+            ca = r4.0; cb = r4.1;
+            let r5 = bucket_step(ca, cb, lo >> 8u64);
+            ca = r5.0; cb = r5.1
+        } else {
+            let r2 = bucket_step(ca, cb, cp & 255u64);
+            ca = r2.0; cb = r2.1;
+            let r3 = bucket_step(ca, cb, cp >> 8u64);
+            ca = r3.0; cb = r3.1
+        }
+    };
+    let end = bucket_step(ca, cb, 254u64);
+    (end.0, end.1)
+}
+
+@overflow(wrap)
+fn bucket_decimal_feed(a: u64, b: u64, value: u64) -> (u64, u64) {
+    let ca = a;
+    let cb = b;
+    let r1 = bucket_step(ca, cb, 255u64);
+    ca = r1.0; cb = r1.1;
+    let digits = [0u8; 20];
+    let count = 0u64;
+    let n = value;
+    if n == 0u64 {
+        digits[0] = 48u8;
+        count = 1u64
+    } else {
+        while n > 0u64 && count < 20u64 {
+            digits[count] = (48u64 + (n % 10u64)).to_u8();
+            count = count + 1u64;
+            n = n / 10u64
+        }
+    };
+    let i = count;
+    while i > 0u64 {
+        i = i - 1u64;
+        let c = digits[i].to_u64();
+        let r2 = bucket_step(ca, cb, c & 255u64);
+        ca = r2.0; cb = r2.1;
+        let r3 = bucket_step(ca, cb, 0u64);
+        ca = r3.0; cb = r3.1
+    };
+    let end = bucket_step(ca, cb, 254u64);
+    (end.0, end.1)
+}
+
+@export("bucket_hash")
+pub fn bucket_hash(data: [u8], mut out: [u8]) -> u32 {
+    let a = FNV_OFFSET;
+    let b = FNV_B;
+    for i in 0..data.len() {
+        let r = bucket_step(a, b, data[i].to_u64());
+        a = r.0;
+        b = r.1
+    };
+    bucket_hex(a, b, mut out)
+}
+
+@export("bucket_hash_text")
+pub fn bucket_hash_text(text: [u8], mut out: [u8]) -> u32 {
+    let r = bucket_text_feed(FNV_OFFSET, FNV_B, text, true);
+    bucket_hex(r.0, r.1, mut out)
+}
+
+@export("bucket_hash_bytes")
+pub fn bucket_hash_bytes(data: [u8], mut out: [u8]) -> u32 {
+    let a = FNV_OFFSET;
+    let b = FNV_B;
+    let r0 = bucket_step(a, b, 250u64);
+    a = r0.0; b = r0.1;
+    let r1 = bucket_decimal_feed(a, b, data.len());
+    a = r1.0; b = r1.1;
+    for i in 0..data.len() {
+        let r = bucket_step(a, b, data[i].to_u64());
+        a = r.0; b = r.1
+    };
+    let r2 = bucket_step(a, b, 249u64);
+    bucket_hex(r2.0, r2.1, mut out)
+}
+
+@export("bucket_hash_number")
+pub fn bucket_hash_number(value: f64, mut out: [u8]) -> u32 {
+    let a = FNV_OFFSET;
+    let b = FNV_B;
+    let bits = std.f64.to_bits(value);
+    let r0 = bucket_step(a, b, 251u64);
+    a = r0.0; b = r0.1;
+    for i in 0..8u64 {
+        let r = bucket_step(a, b, (bits >> (i * 8u64)) & 255u64);
+        a = r.0; b = r.1
+    };
+    bucket_hex(a, b, mut out)
+}
+
+@export("bucket_hash_sha256")
+pub fn bucket_hash_sha256(data: [u8], mut out: [u8]) -> u32 {
+    let digest = sha_digest(data);
+    write_hex64(mut out, digest, out.len())
+}

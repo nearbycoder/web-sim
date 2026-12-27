@@ -1,0 +1,1016 @@
+// Guest filesystem, File/FileInputStream/FileOutputStream, FileFilter and
+// java.nio file move emulation. Translated from oil/dex/127-guest-files.oil.
+
+namespace dex
+
+pub const FILE_NODE: u64 = 560u64
+pub const FILE_FILTER_JOB: u64 = 655u64
+pub const FS_BLOCK: u64 = 4096u64
+pub const FILE_ROOT: u64 = 151945u64
+pub const FS_SCAN: u64 = 151946u64
+pub const FS_START: u64 = 151947u64
+pub const FS_HERE: u64 = 151948u64
+pub const FS_POS: u64 = 151949u64
+pub const FS_NODE: u64 = 151950u64
+pub const FS_ORD: u64 = 151951u64
+pub const FS_TEMP: u64 = 151952u64
+pub const FS_ID: u64 = 151953u64
+pub const FS_LIMIT: u64 = 512u64
+pub const FS_BYTES: u64 = 262144u64
+pub const FS_CHILDREN: u64 = X
+pub const FS_FLAGS: u64 = INK
+pub const FS_TIME: u64 = FILL
+pub const FS_SEALED: u64 = HAS_FILL
+pub const FS_NUMBER: u64 = IDENTIFIER
+pub const FS_HASH: u64 = FONT
+pub const FS_COUNT: u64 = W
+pub const FS_USED: u64 = H
+pub const FS_CHANGED: u64 = BOLD
+pub const FS_DIR: u64 = 1u64
+pub const FS_READ: u64 = 2u64
+pub const FS_WRITE: u64 = 4u64
+pub const FS_EXEC: u64 = 8u64
+pub const FS_PRIVATE: u64 = 15u64
+pub const FS_REGULAR: u64 = 6u64
+pub const FS_APPEND: u64 = BOLD
+pub const FS_DIRTY: u64 = FONT
+
+struct FileHit {
+    node: u64,
+    parent: u64,
+    name: u64,
+}
+
+pub fn file_error(mut ws: [u8], k: u64) -> u64 needs { Host } {
+    let error = new_object(mut ws, k, WORD)
+    let message = if k == FILE_NOT_FOUND { text(mut ws, b"File unavailable") } else {
+        text(mut ws, b"File operation failed")
+    }
+    set(mut ws, error, TITLE, message)
+    raise(mut ws, error)
+    0u64
+}
+
+pub fn file_mode(mut ws: [u8], node: u64, mask: u64) -> bool needs { Host } {
+    node != 0u64 && (prop(mut ws, node, FS_FLAGS) & mask) == mask
+}
+
+fn s10_files_attach_file(mut ws: [u8], parent: u64, node: u64) needs { Host } {
+    if parent != 0u64 {
+        let last = prop(mut ws, parent, LAST)
+        if last == 0u64 { set(mut ws, parent, FIRST, node) } else { set(mut ws, last, NEXT, node) }
+        set(mut ws, parent, LAST, node)
+        set(mut ws, node, PARENT, parent)
+        set(mut ws, parent, FS_CHILDREN, sat_add(prop(mut ws, parent, FS_CHILDREN), 1u64))
+    }
+}
+
+fn s10_files_inode(mut ws: [u8], parent: u64, name: u64, mode: u64, sealed: bool) -> u64 needs { Host } {
+    let node = new_object(mut ws, FILE_NODE, WORD)
+    set(mut ws, node, TITLE, name)
+    set(mut ws, node, FS_HASH, java_hash(mut ws, name))
+    set(mut ws, node, FS_FLAGS, mode)
+    set(mut ws, node, FS_SEALED, bit(sealed))
+    set(mut ws, node, FS_TIME, Host.wall_time_ms())
+    s10_files_attach_file(mut ws, parent, node)
+    node
+}
+
+pub fn file_node(mut ws: [u8], parent: u64, name: u64, mode: u64) -> u64 needs { Host } {
+    let root = file_volume(mut ws, parent)
+    reap_files(mut ws, root)
+    if sat_add(prop(mut ws, root, FS_COUNT), prop(mut ws, root, FS_HELD_COUNT)) >= FS_LIMIT { 0u64 } else {
+        set(mut ws, root, FS_COUNT, sat_add(prop(mut ws, root, FS_COUNT), 1u64))
+        let node = s10_files_inode(mut ws, parent, name, mode, false)
+        set(mut ws, node, FS_VOLUME, prop(mut ws, parent, FS_VOLUME))
+        node
+    }
+}
+
+fn s10_files_mount_cache(mut ws: [u8], app: u64) needs { Host } {
+    let cache = s10_files_inode(mut ws, app, text(mut ws, b"cache"), FS_PRIVATE, true)
+    set(mut ws, cache, FS_VOLUME, cache)
+}
+
+pub fn file_tree(mut ws: [u8], defaults: bool) -> u64 needs { Host } {
+    if cell(ws, FILE_ROOT) == 0u64 {
+        let root = s10_files_inode(mut ws, 0u64, text(mut ws, b""), 9u64, true)
+        let data = s10_files_inode(mut ws, root, text(mut ws, b"data"), 9u64, true)
+        let users = s10_files_inode(mut ws, data, text(mut ws, b"user"), 9u64, true)
+        let user = s10_files_inode(mut ws, users, text(mut ws, b"0"), 9u64, true)
+        let app = s10_files_inode(mut ws, user, cell(ws, PACKAGE_NAME), FS_PRIVATE, true)
+        set(mut ws, app, TAG, root)
+        save(mut ws, FILE_ROOT, app)
+        if defaults {
+            let files = file_node(mut ws, app, text(mut ws, b"files"), FS_PRIVATE)
+            s10_files_mount_cache(mut ws, app)
+            let backup = file_node(mut ws, app, text(mut ws, b"no_backup"), FS_PRIVATE)
+            let code = file_node(mut ws, app, text(mut ws, b"code_cache"), FS_PRIVATE)
+        }
+    }
+    cell(ws, FILE_ROOT)
+}
+
+pub fn file_changed(mut ws: [u8], node: u64) needs { Host } {
+    if !cached_file(mut ws, node) {
+        set(mut ws, cell(ws, FILE_ROOT), FS_CHANGED, 1u64)
+        let accepted = commit_preferences(mut ws, true)
+    }
+}
+
+pub fn file_child(mut ws: [u8], node: u64, name: u64) -> u64 needs { Host } {
+    let hash = java_hash(mut ws, name)
+    save(mut ws, FS_SCAN, prop(mut ws, node, FIRST))
+    while cell(ws, FS_SCAN) != 0u64 {
+        charge(mut ws, 1u64)
+        if hash == prop(mut ws, cell(ws, FS_SCAN), FS_HASH) &&
+            equals(mut ws, prop(mut ws, cell(ws, FS_SCAN), TITLE), name) { break }
+        save(mut ws, FS_SCAN, prop(mut ws, cell(ws, FS_SCAN), NEXT))
+    }
+    cell(ws, FS_SCAN)
+}
+
+fn s10_files_dot(mut ws: [u8], name: u64) -> bool needs { Host } {
+    matches(mut ws, name, b".") || matches(mut ws, name, b"..")
+}
+
+pub fn file_component(mut ws: [u8], name: u64) -> bool needs { Host } {
+    let n = length(mut ws, name)
+    if n == 0u64 || n > 255u64 || s10_files_dot(mut ws, name) { false } else {
+        let a = address(mut ws, name)
+        charge(mut ws, n)
+        let bytes = 0u64
+        for i in 0..n {
+            let c = unit_at(mut ws, a, i)
+            let count = if c == 0u64 || c == 47u64 { 256u64 } else {
+                if c < 128u64 { 1u64 } else {
+                    if c < 2048u64 { 2u64 } else {
+                        if low_surrogate(c) && i != 0u64 && high_surrogate(unit_at(mut ws, a, sat_sub(i, 1u64))) {
+                            1u64
+                        } else { 3u64 }
+                    }
+                }
+            }
+            bytes = sat_add(bytes, count)
+        }
+        bytes <= 255u64
+    }
+}
+
+pub fn file_path_valid(mut ws: [u8], path: u64) -> bool needs { Host } {
+    let a = address(mut ws, path)
+    charge(mut ws, length(mut ws, path))
+    let valid = true
+    for i in 0..length(mut ws, path) {
+        valid = valid && unit_at(mut ws, a, i) != 0u64
+    }
+    valid
+}
+
+pub fn canonical_file_path(mut ws: [u8], path: u64) -> u64 needs { Host } {
+    let n = length(mut ws, path)
+    let a = address(mut ws, path)
+    let out = allocate_text(mut ws, sat_add(n, 1u64))
+    let start = address(mut ws, out)
+    write_unit(mut ws, start, 0u64, 47u64)
+    save(mut ws, FS_POS, 1u64)
+    save(mut ws, FS_START, 0u64)
+    for i in 0..sat_add(n, 1u64) {
+        if i == n || unit_at(mut ws, a, i) == 47u64 {
+            let first = cell(ws, FS_START)
+            let size = sat_sub(i, first)
+            let dots = size != 0u64 && size <= 2u64 && unit_at(mut ws, a, first) == 46u64
+            if dots && size == 2u64 && unit_at(mut ws, a, sat_add(first, 1u64)) == 46u64 {
+                while cell(ws, FS_POS) > 1u64 {
+                    save(mut ws, FS_POS, sat_sub(cell(ws, FS_POS), 1u64))
+                    if unit_at(mut ws, start, cell(ws, FS_POS)) == 47u64 { break }
+                }
+            } else {
+                if size != 0u64 && !(dots && size == 1u64) {
+                    if cell(ws, FS_POS) > 1u64 {
+                        write_unit(mut ws, start, cell(ws, FS_POS), 47u64)
+                        bump(mut ws, FS_POS, 1u64)
+                    }
+                    let copied = packed_copy(mut ws,
+                        sat_add(start, wrap_mul(cell(ws, FS_POS), 2u64)),
+                        sat_add(a, wrap_mul(first, 2u64)),
+                        wrap_mul(size, 2u64))
+                    bump(mut ws, FS_POS, size)
+                }
+            }
+            save(mut ws, FS_START, sat_add(i, 1u64))
+        }
+    }
+    substring(mut ws, out, 0u64, cell(ws, FS_POS))
+}
+
+fn s10_files_writable_dir(mut ws: [u8], node: u64) -> bool needs { Host } {
+    file_mode(mut ws, node, 13u64)
+}
+
+fn s10_files_make_entry(mut ws: [u8], parent: u64, name: u64, mode: u64) -> u64 needs { Host } {
+    if !s10_files_writable_dir(mut ws, parent) { 0u64 } else {
+        let node = file_node(mut ws, parent, name, mode)
+        if node != 0u64 { set(mut ws, parent, FS_TIME, prop(mut ws, node, FS_TIME)) }
+        node
+    }
+}
+
+pub fn file_lookup(mut ws: [u8], path: u64, parents: bool) -> FileHit needs { Host } {
+    let root = prop(mut ws, file_tree(mut ws, true), TAG)
+    let n = length(mut ws, path)
+    if n == 0u64 || !file_path_valid(mut ws, path) { FileHit { node: 0u64, parent: 0u64, name: 0u64 } } else {
+        let a = address(mut ws, path)
+        save(mut ws, FS_HERE, root)
+        save(mut ws, FS_START, 0u64)
+        save(mut ws, FS_NODE, 0u64)
+        save(mut ws, FS_POS, 0u64)
+        for i in 0..sat_add(n, 1u64) {
+            if i == n || unit_at(mut ws, a, i) == 47u64 {
+                if i > cell(ws, FS_START) {
+                    let parent = cell(ws, FS_HERE)
+                    let name = substring(mut ws, path, cell(ws, FS_START), i)
+                    if !file_mode(mut ws, parent, 9u64) { save(mut ws, FS_HERE, 0u64); break }
+                    if s10_files_dot(mut ws, name) {
+                        if matches(mut ws, name, b"..") && parent != root {
+                            save(mut ws, FS_HERE, prop(mut ws, parent, PARENT))
+                        }
+                    } else {
+                        if !file_component(mut ws, name) { save(mut ws, FS_HERE, 0u64); break }
+                        let node = file_child(mut ws, parent, name)
+                        if i == n {
+                            save(mut ws, FS_NODE, parent)
+                            save(mut ws, FS_POS, name)
+                        }
+                        let next = if node == 0u64 && parents && i != n {
+                            s10_files_make_entry(mut ws, parent, name, FS_PRIVATE)
+                        } else { node }
+                        save(mut ws, FS_HERE, next)
+                        if next == 0u64 { break }
+                    }
+                }
+                save(mut ws, FS_START, sat_add(i, 1u64))
+            }
+        }
+        FileHit { node: cell(ws, FS_HERE), parent: cell(ws, FS_NODE), name: cell(ws, FS_POS) }
+    }
+}
+
+pub fn make_regular(mut ws: [u8], hit: FileHit) -> u64 needs { Host } {
+    if hit.node != 0u64 { hit.node } else {
+        s10_files_make_entry(mut ws, hit.parent, hit.name, FS_REGULAR)
+    }
+}
+
+pub fn ensure_directory(mut ws: [u8], path: u64) needs { Host } {
+    let hit = file_lookup(mut ws, path, false)
+    if hit.node == 0u64 && s10_files_make_entry(mut ws, hit.parent, hit.name, FS_PRIVATE) != 0u64 {
+        file_changed(mut ws, hit.parent)
+    }
+}
+
+fn s10_files_detach_file(mut ws: [u8], node: u64, deleted: bool) needs { Host } {
+    let parent = prop(mut ws, node, PARENT)
+    save(mut ws, FS_SCAN, prop(mut ws, parent, FIRST))
+    save(mut ws, FS_TEMP, 0u64)
+    while cell(ws, FS_SCAN) != node {
+        charge(mut ws, 1u64)
+        save(mut ws, FS_TEMP, cell(ws, FS_SCAN))
+        save(mut ws, FS_SCAN, prop(mut ws, cell(ws, FS_SCAN), NEXT))
+    }
+    if cell(ws, FS_TEMP) == 0u64 {
+        set(mut ws, parent, FIRST, prop(mut ws, node, NEXT))
+    } else {
+        set(mut ws, cell(ws, FS_TEMP), NEXT, prop(mut ws, node, NEXT))
+    }
+    if prop(mut ws, parent, LAST) == node { set(mut ws, parent, LAST, cell(ws, FS_TEMP)) }
+    set(mut ws, parent, FS_CHILDREN, sat_sub(prop(mut ws, parent, FS_CHILDREN), 1u64))
+    set(mut ws, parent, FS_TIME, Host.wall_time_ms())
+    set(mut ws, node, PARENT, 0u64)
+    set(mut ws, node, NEXT, 0u64)
+    if deleted { unlink_file(mut ws, node) }
+}
+
+pub fn restore_cache(mut ws: [u8]) needs { Host } {
+    let root = cell(ws, FILE_ROOT)
+    let stamp = prop(mut ws, root, FS_TIME)
+    save(mut ws, FS_NODE, file_child(mut ws, root, text(mut ws, b"cache")))
+    while cell(ws, FS_NODE) != 0u64 {
+        charge(mut ws, 1u64)
+        let node = cell(ws, FS_NODE)
+        if prop(mut ws, node, FIRST) != 0u64 {
+            save(mut ws, FS_NODE, prop(mut ws, node, FIRST))
+        } else {
+            let parent = prop(mut ws, node, PARENT)
+            s10_files_detach_file(mut ws, node, true)
+            save(mut ws, FS_NODE, if parent == root { 0u64 } else { parent })
+        }
+    }
+    set(mut ws, root, FS_TIME, stamp)
+    s10_files_mount_cache(mut ws, root)
+}
+
+pub fn delete_private(mut ws: [u8], hit: FileHit) -> u64 needs { Host } {
+    if hit.node == 0u64 || !s10_files_writable_dir(mut ws, hit.parent) ||
+        prop(mut ws, hit.node, FS_SEALED) != 0u64 || prop(mut ws, hit.node, FIRST) != 0u64 { 0u64 } else {
+        s10_files_detach_file(mut ws, hit.node, true)
+        file_changed(mut ws, hit.node)
+        1u64
+    }
+}
+
+fn s10_files_below_file(mut ws: [u8], parent: u64, node: u64) -> bool needs { Host } {
+    save(mut ws, FS_SCAN, parent)
+    while cell(ws, FS_SCAN) != 0u64 && cell(ws, FS_SCAN) != node {
+        charge(mut ws, 1u64)
+        save(mut ws, FS_SCAN, prop(mut ws, cell(ws, FS_SCAN), PARENT))
+    }
+    cell(ws, FS_SCAN) != 0u64
+}
+
+fn s10_files_move_file(mut ws: [u8], src: FileHit, dest: FileHit) -> u64 needs { Host } {
+    if src.node == 0u64 || !s10_files_writable_dir(mut ws, src.parent) ||
+        !s10_files_writable_dir(mut ws, dest.parent) || prop(mut ws, src.node, FS_SEALED) != 0u64 ||
+        file_volume(mut ws, src.node) != file_volume(mut ws, dest.parent) ||
+        s10_files_below_file(mut ws, dest.parent, src.node) {
+        0u64
+    } else {
+        if src.node == dest.node { 1u64 } else {
+            if dest.node != 0u64 && (prop(mut ws, dest.node, FS_SEALED) != 0u64 ||
+                prop(mut ws, dest.node, FIRST) != 0u64 ||
+                file_mode(mut ws, src.node, FS_DIR) != file_mode(mut ws, dest.node, FS_DIR)) {
+                0u64
+            } else {
+                if dest.node != 0u64 { s10_files_detach_file(mut ws, dest.node, true) }
+                s10_files_detach_file(mut ws, src.node, false)
+                set(mut ws, src.node, TITLE, dest.name)
+                set(mut ws, src.node, FS_HASH, java_hash(mut ws, dest.name))
+                s10_files_attach_file(mut ws, dest.parent, src.node)
+                set(mut ws, dest.parent, FS_TIME, Host.wall_time_ms())
+                file_changed(mut ws, src.node)
+                1u64
+            }
+        }
+    }
+}
+
+pub fn list_private(mut ws: [u8], m: u64, path: u64, node: u64, files: bool) -> u64 needs { Host } {
+    if !file_mode(mut ws, node, 3u64) { 0u64 } else {
+        let count = prop(mut ws, node, FS_CHILDREN)
+        let result = array_create(mut ws, return_type(mut ws, method_proto(mut ws, m)), count)
+        let t = if files { type_named(mut ws, text(mut ws, b"Ljava/io/File;")) } else { WORD }
+        save(mut ws, FS_SCAN, prop(mut ws, node, FIRST))
+        for i in 0..count {
+            let child = cell(ws, FS_SCAN)
+            let name = prop(mut ws, child, TITLE)
+            let item = if files { file_object(mut ws, t, combine_path(mut ws, path, name)) } else { name }
+            put(mut ws, prop(mut ws, result, ARRAY_START), i, item)
+            save(mut ws, FS_SCAN, prop(mut ws, child, NEXT))
+        }
+        result
+    }
+}
+
+fn s10_files_next_file_filter(mut ws: [u8], m: u64, job: u64) -> u64 needs { Host } {
+    let all = prop(mut ws, job, FIRST)
+    let idx = prop(mut ws, job, W)
+    let n = array_size(mut ws, all)
+    if idx >= n { UNSET } else {
+        let entry = array_entry(mut ws, all, idx)
+        let item = cell(ws, entry)
+        set(mut ws, job, W, sat_add(idx, 1u64))
+        set(mut ws, job, TAG, item)
+        accessor_call(mut ws, m, job, prop(mut ws, job, PARENT), prop(mut ws, job, IDENTIFIER), 2u64, item)
+    }
+}
+
+pub fn resume_file_filter(mut ws: [u8], f: u64, m: u64, job: u64) needs { Host } {
+    check(cell(ws, RESULT_KIND) == 1u64, b"Invalid FileFilter.accept result", m)
+    let kept = prop(mut ws, job, LAST)
+    if cell(ws, RESULT) != 0u64 { append_item(mut ws, kept, prop(mut ws, job, TAG)) }
+    if s10_files_next_file_filter(mut ws, m, job) == UNSET {
+        let n = prop(mut ws, kept, ARRAY_LENGTH)
+        let out = array_create(mut ws, return_type(mut ws, method_proto(mut ws, m)), n)
+        for i in 0..n { put(mut ws, prop(mut ws, out, ARRAY_START), i, list_value(mut ws, kept, i)) }
+        put(mut ws, f, PC, sat_add(get(ws, f, THROW_PC), 3u64))
+        deliver(mut ws, m, out)
+    }
+}
+
+fn s10_files_list_filtered(mut ws: [u8], m: u64, path: u64, node: u64, filter: u64) -> u64 needs { Host } {
+    if !file_mode(mut ws, node, 3u64) { 0u64 } else {
+        let all = list_private(mut ws, m, path, node, true)
+        if filter == 0u64 || array_size(mut ws, all) == 0u64 { all } else {
+            let method = named_method(mut ws, type_of(mut ws, filter), b"accept", b"(Ljava/io/File;)Z", true)
+            check(method != 0u64, b"Unsupported FileFilter", m)
+            let job = new_object(mut ws, FILE_FILTER_JOB, WORD)
+            set(mut ws, job, PARENT, filter)
+            set(mut ws, job, FIRST, all)
+            set(mut ws, job, LAST, new_object(mut ws, LIST, WORD))
+            set(mut ws, job, IDENTIFIER, method)
+            set(mut ws, job, W, 0u64)
+            let started = s10_files_next_file_filter(mut ws, m, job)
+            0u64
+        }
+    }
+}
+
+fn s10_files_change_access(mut ws: [u8], node: u64, mask: u64, on: bool) -> u64 needs { Host } {
+    if node == 0u64 || prop(mut ws, node, FS_SEALED) != 0u64 && node != cell(ws, FILE_ROOT) &&
+        !cached_file(mut ws, node) {
+        0u64
+    } else {
+        let mode = prop(mut ws, node, FS_FLAGS)
+        set(mut ws, node, FS_FLAGS, if on { mode | mask } else { mode & (15u64 ^ mask) })
+        file_changed(mut ws, node)
+        1u64
+    }
+}
+
+fn s10_files_file_action(mut ws: [u8], m: u64, ref_: u64, path: u64, hit: FileHit) -> u64 needs { Host } {
+    let node = hit.node
+    if api(mut ws, m, b"getFreeSpace", b"()J") || api(mut ws, m, b"getUsableSpace", b"()J") ||
+        api(mut ws, m, b"getTotalSpace", b"()J") {
+        if node == 0u64 { 0u64 } else {
+            if matches(mut ws, method_name(mut ws, m), b"getTotalSpace") { file_capacity(mut ws, node) } else {
+                wrap_mul(s10_files_free_file_blocks(mut ws, node), FS_BLOCK)
+            }
+        }
+    } else {
+        if api(mut ws, m, b"exists", b"()Z") { bit(node != 0u64) } else {
+            if api(mut ws, m, b"isDirectory", b"()Z") { bit(file_mode(mut ws, node, FS_DIR)) } else {
+                if api(mut ws, m, b"isFile", b"()Z") { bit(node != 0u64 && !file_mode(mut ws, node, FS_DIR)) } else {
+                    if api(mut ws, m, b"canRead", b"()Z") { bit(file_mode(mut ws, node, FS_READ)) } else {
+                        if api(mut ws, m, b"canWrite", b"()Z") { bit(file_mode(mut ws, node, FS_WRITE)) } else {
+                            if api(mut ws, m, b"canExecute", b"()Z") { bit(file_mode(mut ws, node, FS_EXEC)) } else {
+                                if api(mut ws, m, b"length", b"()J") {
+                                    if node == 0u64 { 0u64 } else { prop(mut ws, node, ARRAY_LENGTH) }
+                                } else {
+                                    if api(mut ws, m, b"lastModified", b"()J") {
+                                        if node == 0u64 { 0u64 } else { prop(mut ws, node, FS_TIME) }
+                                    } else {
+                                        if api(mut ws, m, b"setLastModified", b"(J)Z") {
+                                            if negative(arg(ws, 2u64)) {
+                                                illegal_argument(mut ws, b"Negative modification time")
+                                            } else {
+                                                if node == 0u64 || prop(mut ws, node, FS_SEALED) != 0u64 &&
+                                                    node != cell(ws, FILE_ROOT) && !cached_file(mut ws, node) {
+                                                    0u64
+                                                } else {
+                                                    set(mut ws, node, FS_TIME, pair(arg(ws, 1u64), arg(ws, 2u64)))
+                                                    file_changed(mut ws, node)
+                                                    1u64
+                                                }
+                                            }
+                                        } else {
+                                            if api(mut ws, m, b"setReadOnly", b"()Z") {
+                                                s10_files_change_access(mut ws, node, FS_WRITE, false)
+                                            } else {
+                                                if api(mut ws, m, b"setWritable", b"(Z)Z") ||
+                                                    api(mut ws, m, b"setWritable", b"(ZZ)Z") {
+                                                    s10_files_change_access(mut ws, node, FS_WRITE, arg(ws, 1u64) != 0u64)
+                                                } else {
+                                                    if api(mut ws, m, b"setReadable", b"(Z)Z") ||
+                                                        api(mut ws, m, b"setReadable", b"(ZZ)Z") {
+                                                        s10_files_change_access(mut ws, node, FS_READ, arg(ws, 1u64) != 0u64)
+                                                    } else {
+                                                        if api(mut ws, m, b"setExecutable", b"(Z)Z") ||
+                                                            api(mut ws, m, b"setExecutable", b"(ZZ)Z") {
+                                                            s10_files_change_access(mut ws, node, FS_EXEC, arg(ws, 1u64) != 0u64)
+                                                        } else {
+                                                            if api(mut ws, m, b"list", b"()[Ljava/lang/String;") ||
+                                                                api(mut ws, m, b"listFiles", b"()[Ljava/io/File;") {
+                                                                list_private(mut ws, m, path, node,
+                                                                    matches(mut ws, method_name(mut ws, m), b"listFiles"))
+                                                            } else {
+                                                                if api(mut ws, m, b"listFiles", b"(Ljava/io/FileFilter;)[Ljava/io/File;") {
+                                                                    s10_files_list_filtered(mut ws, m, path, node, arg(ws, 1u64))
+                                                                } else {
+                                                                    if api(mut ws, m, b"createNewFile", b"()Z") {
+                                                                        if node != 0u64 { 0u64 } else {
+                                                                            if make_regular(mut ws, hit) == 0u64 {
+                                                                                file_error(mut ws, IO_EXCEPTION)
+                                                                            } else {
+                                                                                file_changed(mut ws, hit.parent)
+                                                                                1u64
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        if api(mut ws, m, b"mkdir", b"()Z") ||
+                                                                            api(mut ws, m, b"mkdirs", b"()Z") {
+                                                                            if node != 0u64 { 0u64 } else {
+                                                                                let before = prop(mut ws, cell(ws, FILE_ROOT), FS_COUNT)
+                                                                                let entry = if matches(mut ws, method_name(mut ws, m), b"mkdirs") &&
+                                                                                    file_path_valid(mut ws, path) {
+                                                                                    file_lookup(mut ws, canonical_file_path(mut ws, path), true)
+                                                                                } else { hit }
+                                                                                let result = entry.node == 0u64 &&
+                                                                                    s10_files_make_entry(mut ws, entry.parent, entry.name, FS_PRIVATE) != 0u64
+                                                                                if before != prop(mut ws, cell(ws, FILE_ROOT), FS_COUNT) {
+                                                                                    file_changed(mut ws, cell(ws, FILE_ROOT))
+                                                                                }
+                                                                                bit(result)
+                                                                            }
+                                                                        } else {
+                                                                            if api(mut ws, m, b"delete", b"()Z") {
+                                                                                delete_private(mut ws, hit)
+                                                                            } else {
+                                                                                if api(mut ws, m, b"renameTo", b"(Ljava/io/File;)Z") {
+                                                                                    if arg(ws, 1u64) == 0u64 { null_pointer(mut ws) } else {
+                                                                                        s10_files_move_file(mut ws, hit,
+                                                                                            file_lookup(mut ws, prop(mut ws, arg(ws, 1u64), TITLE), false))
+                                                                                    }
+                                                                                } else {
+                                                                                    java_instance(mut ws, m, ref_, JAVA_FILE)
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn file_access(mut ws: [u8], m: u64, ref_: u64, path: u64) -> u64 needs { Host } {
+    if api(mut ws, m, b"getCanonicalPath", b"()Ljava/lang/String;") ||
+        api(mut ws, m, b"getCanonicalFile", b"()Ljava/io/File;") {
+        if !file_path_valid(mut ws, path) { file_error(mut ws, IO_EXCEPTION) } else {
+            let name = canonical_file_path(mut ws, path)
+            if matches(mut ws, method_name(mut ws, m), b"getCanonicalFile") {
+                file_object(mut ws, type_of(mut ws, ref_), name)
+            } else { name }
+        }
+    } else {
+        if api(mut ws, m, b"isHidden", b"()Z") {
+            let name = file_leaf(mut ws, path)
+            bit(length(mut ws, name) != 0u64 && unit_at(mut ws, address(mut ws, name), 0u64) == 46u64)
+        } else {
+            if api(mut ws, m, b"compareTo", b"(Ljava/io/File;)I") ||
+                api(mut ws, m, b"compareTo", b"(Ljava/lang/Object;)I") {
+                if arg(ws, 1u64) == 0u64 { null_pointer(mut ws) } else {
+                    compare_strings(mut ws, path, prop(mut ws, arg(ws, 1u64), TITLE), false)
+                }
+            } else {
+                s10_files_file_action(mut ws, m, ref_, path, file_lookup(mut ws, path, false))
+            }
+        }
+    }
+}
+
+pub fn file_stream(mut ws: [u8], k: u64) -> bool needs { Host } {
+    k == FILE_INPUT || k == FILE_OUTPUT
+}
+
+fn s10_files_touch_file(mut ws: [u8], ref_: u64, node: u64) needs { Host } {
+    if prop(mut ws, node, PARENT) != 0u64 {
+        set(mut ws, node, FS_TIME, Host.wall_time_ms())
+        if !cached_file(mut ws, node) {
+            set(mut ws, ref_, FS_DIRTY, 1u64)
+            set(mut ws, cell(ws, FILE_ROOT), FS_CHANGED, 1u64)
+        }
+    }
+}
+
+fn s10_files_open_private(mut ws: [u8], ref_: u64, path: u64, append: bool) -> u64 needs { Host } {
+    let writing = kind_of(mut ws, ref_) == FILE_OUTPUT
+    let hit = file_lookup(mut ws, path, false)
+    let node = if writing { make_regular(mut ws, hit) } else { hit.node }
+    if node == 0u64 || file_mode(mut ws, node, FS_DIR) ||
+        !file_mode(mut ws, node, if writing { FS_WRITE } else { FS_READ }) {
+        file_error(mut ws, FILE_NOT_FOUND)
+    } else {
+        if writing && (!append || hit.node == 0u64) {
+            let resized = resize_file(mut ws, node, 0u64)
+            s10_files_touch_file(mut ws, ref_, node)
+        }
+        set(mut ws, node, FS_OPENS, sat_add(prop(mut ws, node, FS_OPENS), 1u64))
+        if append { set(mut ws, ref_, STREAM_OFFSET, prop(mut ws, node, ARRAY_LENGTH)) }
+        set(mut ws, ref_, TAG, node)
+        set(mut ws, ref_, FS_APPEND, bit(append))
+        ref_
+    }
+}
+
+fn s10_files_file_stream_init(mut ws: [u8], m: u64, ref_: u64) -> u64 needs { Host } {
+    let by_file = api(mut ws, m, b"<init>", b"(Ljava/io/File;)V") ||
+        api(mut ws, m, b"<init>", b"(Ljava/io/File;Z)V")
+    if !by_file && !api(mut ws, m, b"<init>", b"(Ljava/lang/String;)V") &&
+        !api(mut ws, m, b"<init>", b"(Ljava/lang/String;Z)V") {
+        reject_method(mut ws, m)
+        0u64
+    } else {
+        if arg(ws, 1u64) == 0u64 { null_pointer(mut ws) } else {
+            let path = if by_file { prop(mut ws, arg(ws, 1u64), TITLE) } else {
+                clean_path(mut ws, arg(ws, 1u64))
+            }
+            let append = count_types(mut ws, parameters(mut ws, method_proto(mut ws, m))) == 2u64 &&
+                arg(ws, 2u64) != 0u64
+            let opened = s10_files_open_private(mut ws, ref_, path, append)
+            0u64
+        }
+    }
+}
+
+fn s10_files_write_private(mut ws: [u8], ref_: u64, node: u64, src: u64, n: u64) -> u64 needs { Host } {
+    let size = prop(mut ws, node, ARRAY_LENGTH)
+    let at = if prop(mut ws, ref_, FS_APPEND) != 0u64 { size } else { prop(mut ws, ref_, STREAM_OFFSET) }
+    let end = sat_add(at, n)
+    if n == 0u64 { 0u64 } else {
+        if !resize_file(mut ws, node, max(size, end)) { file_error(mut ws, IO_EXCEPTION) } else {
+            charge(mut ws, byte_cells(n))
+            write_file_span(mut ws, node, at, src, n)
+            set(mut ws, ref_, STREAM_OFFSET, end)
+            s10_files_touch_file(mut ws, ref_, node)
+            0u64
+        }
+    }
+}
+
+pub fn write_file_byte(mut ws: [u8], ref_: u64, node: u64, value: u64) -> u64 needs { Host } {
+    let stored = packed_set(mut ws, FS_TEMP * 8u64, value & 255u64)
+    s10_files_write_private(mut ws, ref_, node, FS_TEMP * 8u64, 1u64)
+}
+
+fn read_private(mut ws: [u8], ref_: u64, node: u64, dest: u64, n: u64) -> u64 needs { Host } {
+    let at = prop(mut ws, ref_, STREAM_OFFSET)
+    let count = min(n, sat_sub(prop(mut ws, node, ARRAY_LENGTH), at))
+    if count == 0u64 {
+        if n == 0u64 { 0u64 } else { WORD }
+    } else {
+        set(mut ws, ref_, STREAM_OFFSET, sat_add(at, count))
+        let result = if dest == 0u64 { file_byte(mut ws, node, at) } else {
+            charge(mut ws, byte_cells(count))
+            Host.cache_read(node, at, dest, count)
+            count
+        }
+        startup_file_read(mut ws, node, at, if dest == 0u64 { 1u64 } else { count })
+        result
+    }
+}
+
+fn transfer_private(mut ws: [u8], m: u64, ref_: u64, node: u64, writing: bool) -> u64 needs { Host } {
+    if arg(ws, 1u64) == 0u64 { null_pointer(mut ws) } else {
+        let size = array_size(mut ws, arg(ws, 1u64))
+        let all = count_types(mut ws, parameters(mut ws, method_proto(mut ws, m))) == 1u64
+        let offset = if all { 0u64 } else { arg(ws, 2u64) }
+        let n = if all { size } else { arg(ws, 3u64) }
+        if sat_add(offset, n) > size { index_error(mut ws) } else {
+            let at = array_byte_address(mut ws, arg(ws, 1u64), offset, n)
+            if writing {
+                s10_files_write_private(mut ws, ref_, node, at, n)
+            } else {
+                read_private(mut ws, ref_, node, at, n)
+            }
+        }
+    }
+}
+
+pub fn file_stream_call(mut ws: [u8], m: u64, ref_: u64) -> u64 needs { Host } {
+    let node = prop(mut ws, ref_, TAG)
+    let writing = kind_of(mut ws, ref_) == FILE_OUTPUT
+    if matches(mut ws, method_name(mut ws, m), b"<init>") {
+        s10_files_file_stream_init(mut ws, m, ref_)
+    } else {
+        if api(mut ws, m, b"getFD", b"()Ljava/io/FileDescriptor;") {
+            let existing = prop(mut ws, ref_, FIRST)
+            if existing != 0u64 { existing } else {
+                let fd = new_object(mut ws, FILE_DESCRIPTOR, return_type(mut ws, method_proto(mut ws, m)))
+                set(mut ws, fd, TAG, ref_)
+                set(mut ws, ref_, FIRST, fd)
+                fd
+            }
+        } else {
+            if api(mut ws, m, b"close", b"()V") || writing && api(mut ws, m, b"flush", b"()V") {
+                if prop(mut ws, ref_, FS_DIRTY) != 0u64 {
+                    file_changed(mut ws, node)
+                    set(mut ws, ref_, FS_DIRTY, 0u64)
+                }
+                if matches(mut ws, method_name(mut ws, m), b"close") {
+                    release_file_channel(mut ws, ref_)
+                    if node != 0u64 { close_file(mut ws, node) }
+                    set(mut ws, ref_, TAG, 0u64)
+                }
+                0u64
+            } else {
+                if node == 0u64 { file_error(mut ws, IO_EXCEPTION) } else {
+                    if writing && api(mut ws, m, b"write", b"(I)V") {
+                        write_file_byte(mut ws, ref_, node, arg(ws, 1u64))
+                    } else {
+                        if !writing && api(mut ws, m, b"read", b"()I") {
+                            read_private(mut ws, ref_, node, 0u64, 1u64)
+                        } else {
+                            if writing && (api(mut ws, m, b"write", b"([B)V") ||
+                                api(mut ws, m, b"write", b"([BII)V")) ||
+                                !writing && (api(mut ws, m, b"read", b"([B)I") ||
+                                    api(mut ws, m, b"read", b"([BII)I")) {
+                                transfer_private(mut ws, m, ref_, node, writing)
+                            } else {
+                                if !writing && api(mut ws, m, b"available", b"()I") {
+                                    sat_sub(prop(mut ws, node, ARRAY_LENGTH), prop(mut ws, ref_, STREAM_OFFSET))
+                                } else {
+                                    if !writing && api(mut ws, m, b"skip", b"(J)J") {
+                                        let offset = prop(mut ws, ref_, STREAM_OFFSET)
+                                        let n = if negative(arg(ws, 2u64)) { 0u64 } else {
+                                            min(sat_sub(prop(mut ws, node, ARRAY_LENGTH), offset),
+                                                pair(arg(ws, 1u64), arg(ws, 2u64)))
+                                        }
+                                        set(mut ws, ref_, STREAM_OFFSET, sat_add(offset, n))
+                                        n
+                                    } else {
+                                        if !writing && (api(mut ws, m, b"markSupported", b"()Z") ||
+                                            api(mut ws, m, b"mark", b"(I)V")) {
+                                            0u64
+                                        } else {
+                                            if !writing && api(mut ws, m, b"reset", b"()V") {
+                                                file_error(mut ws, IO_EXCEPTION)
+                                            } else {
+                                                reject_method(mut ws, m)
+                                                0u64
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn file_descriptor_call(mut ws: [u8], m: u64, ref_: u64) -> u64 needs { Host } {
+    if api(mut ws, m, b"<init>", b"()V") { 0u64 } else {
+        let stream = prop(mut ws, ref_, TAG)
+        let open = stream != 0u64 && prop(mut ws, stream, TAG) != 0u64
+        if api(mut ws, m, b"valid", b"()Z") { bit(open) } else {
+            if api(mut ws, m, b"sync", b"()V") {
+                if !open { file_error(mut ws, IO_EXCEPTION) } else {
+                    if prop(mut ws, stream, FS_DIRTY) != 0u64 {
+                        file_changed(mut ws, prop(mut ws, stream, TAG))
+                        set(mut ws, stream, FS_DIRTY, 0u64)
+                    }
+                    0u64
+                }
+            } else {
+                reject_method(mut ws, m)
+                0u64
+            }
+        }
+    }
+}
+
+pub fn context_file_method(mut ws: [u8], m: u64) -> bool needs { Host } {
+    api(mut ws, m, b"getDir", b"(Ljava/lang/String;I)Ljava/io/File;") ||
+        api(mut ws, m, b"getDatabasePath", b"(Ljava/lang/String;)Ljava/io/File;") ||
+        api(mut ws, m, b"getFileStreamPath", b"(Ljava/lang/String;)Ljava/io/File;") ||
+        api(mut ws, m, b"fileList", b"()[Ljava/lang/String;") ||
+        api(mut ws, m, b"deleteFile", b"(Ljava/lang/String;)Z") ||
+        api(mut ws, m, b"openFileInput", b"(Ljava/lang/String;)Ljava/io/FileInputStream;") ||
+        api(mut ws, m, b"openFileOutput", b"(Ljava/lang/String;I)Ljava/io/FileOutputStream;")
+}
+
+pub fn context_file_call(mut ws: [u8], m: u64) -> u64 needs { Host } {
+    if matches(mut ws, method_name(mut ws, m), b"getDir") ||
+        matches(mut ws, method_name(mut ws, m), b"getDatabasePath") {
+        s10_files_named_private_path(mut ws, m)
+    } else {
+        s10_files_files_in_context(mut ws, m)
+    }
+}
+
+fn s10_files_files_in_context(mut ws: [u8], m: u64) -> u64 needs { Host } {
+    let dir = join(mut ws, app_directory(mut ws), text(mut ws, b"/files"))
+    ensure_directory(mut ws, dir)
+    if matches(mut ws, method_name(mut ws, m), b"fileList") {
+        let hit = file_lookup(mut ws, dir, false)
+        let result = list_private(mut ws, m, dir, hit.node, false)
+        if result != 0u64 { result } else {
+            array_create(mut ws, return_type(mut ws, method_proto(mut ws, m)), 0u64)
+        }
+    } else {
+        if arg(ws, 1u64) == 0u64 { null_pointer(mut ws) } else {
+            if find_substring(mut ws, arg(ws, 1u64), text(mut ws, b"/"), 0u64, false) != WORD {
+                illegal_argument(mut ws, b"File name contains a separator")
+            } else {
+                let path = combine_path(mut ws, dir, arg(ws, 1u64))
+                if matches(mut ws, method_name(mut ws, m), b"deleteFile") {
+                    delete_private(mut ws, file_lookup(mut ws, path, false))
+                } else {
+                    if matches(mut ws, method_name(mut ws, m), b"getFileStreamPath") {
+                        file_object(mut ws, return_type(mut ws, method_proto(mut ws, m)), path)
+                    } else {
+                        let write = matches(mut ws, method_name(mut ws, m), b"openFileOutput")
+                        if write && (arg(ws, 2u64) & 4294934527u64) != 0u64 {
+                            illegal_argument(mut ws, b"Unsupported private file mode")
+                        } else {
+                            let stream = new_object(mut ws,
+                                if write { FILE_OUTPUT } else { FILE_INPUT },
+                                return_type(mut ws, method_proto(mut ws, m)))
+                            s10_files_open_private(mut ws, stream, path, write && arg(ws, 2u64) == 32768u64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn s10_files_free_file_blocks(mut ws: [u8], node: u64) -> u64 needs { Host } {
+    file_available(mut ws, node) / FS_BLOCK
+}
+
+pub fn file_stat_call(mut ws: [u8], m: u64, ref_: u64) -> u64 needs { Host } {
+    if api(mut ws, m, b"<init>", b"(Ljava/lang/String;)V") ||
+        api(mut ws, m, b"restat", b"(Ljava/lang/String;)V") {
+        if arg(ws, 1u64) == 0u64 { null_pointer(mut ws) } else {
+            let hit = file_lookup(mut ws, clean_path(mut ws, arg(ws, 1u64)), false)
+            if hit.node == 0u64 { illegal_argument(mut ws, b"Invalid path") } else {
+                set(mut ws, ref_, FS_COUNT, file_capacity(mut ws, hit.node) / FS_BLOCK)
+                set(mut ws, ref_, FS_USED, s10_files_free_file_blocks(mut ws, hit.node))
+                0u64
+            }
+        }
+    } else {
+        if api(mut ws, m, b"getBlockSize", b"()I") || api(mut ws, m, b"getBlockSizeLong", b"()J") {
+            FS_BLOCK
+        } else {
+            if api(mut ws, m, b"getBlockCount", b"()I") || api(mut ws, m, b"getBlockCountLong", b"()J") {
+                prop(mut ws, ref_, FS_COUNT)
+            } else {
+                if api(mut ws, m, b"getFreeBlocks", b"()I") || api(mut ws, m, b"getFreeBlocksLong", b"()J") ||
+                    api(mut ws, m, b"getAvailableBlocks", b"()I") ||
+                    api(mut ws, m, b"getAvailableBlocksLong", b"()J") {
+                    prop(mut ws, ref_, FS_USED)
+                } else {
+                    if api(mut ws, m, b"getFreeBytes", b"()J") || api(mut ws, m, b"getAvailableBytes", b"()J") {
+                        wrap_mul(prop(mut ws, ref_, FS_USED), FS_BLOCK)
+                    } else {
+                        if api(mut ws, m, b"getTotalBytes", b"()J") {
+                            wrap_mul(prop(mut ws, ref_, FS_COUNT), FS_BLOCK)
+                        } else {
+                            java_instance(mut ws, m, ref_, FILE_STAT)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn s10_files_named_private_path(mut ws: [u8], m: u64) -> u64 needs { Host } {
+    let name = arg(ws, 1u64)
+    let database = matches(mut ws, method_name(mut ws, m), b"getDatabasePath")
+    let t = return_type(mut ws, method_proto(mut ws, m))
+    if name == 0u64 { null_pointer(mut ws) } else {
+        if database && length(mut ws, name) != 0u64 &&
+            unit_at(mut ws, address(mut ws, name), 0u64) == 47u64 {
+            file_object(mut ws, t, clean_path(mut ws, name))
+        } else {
+            if find_substring(mut ws, name, text(mut ws, b"/"), 0u64, false) != WORD {
+                illegal_argument(mut ws, b"File name contains a separator")
+            } else {
+                if !database && arg(ws, 2u64) != 0u64 {
+                    illegal_argument(mut ws, b"Unsupported private directory mode")
+                } else {
+                    let dir = if database { join(mut ws, app_directory(mut ws), text(mut ws, b"/databases")) } else {
+                        join(mut ws, join(mut ws, app_directory(mut ws), text(mut ws, b"/app_")), name)
+                    }
+                    ensure_directory(mut ws, dir)
+                    file_object(mut ws, t, if database { combine_path(mut ws, dir, name) } else { dir })
+                }
+            }
+        }
+    }
+}
+
+fn s10_files_create_temp(mut ws: [u8], m: u64, dir: u64) -> u64 needs { Host } {
+    let prefix = arg(ws, 0u64)
+    let suffix = if arg(ws, 1u64) == 0u64 { text(mut ws, b".tmp") } else { arg(ws, 1u64) }
+    if prefix == 0u64 { null_pointer(mut ws) } else {
+        if length(mut ws, prefix) < 3u64 {
+            illegal_argument(mut ws, b"Prefix is too short")
+        } else {
+            let path = if dir != 0u64 { prop(mut ws, dir, TITLE) } else {
+                join(mut ws, app_directory(mut ws), text(mut ws, b"/cache"))
+            }
+            if dir == 0u64 { ensure_directory(mut ws, path) }
+            let folder = file_lookup(mut ws, path, false)
+            let stem = file_leaf(mut ws, clean_path(mut ws, prefix))
+            if !s10_files_writable_dir(mut ws, folder.node) ||
+                sat_add(length(mut ws, stem), length(mut ws, suffix)) >= 255u64 {
+                file_error(mut ws, IO_EXCEPTION)
+            } else {
+                save(mut ws, FS_TEMP, 0u64)
+                for i in 0..(FS_LIMIT + 1u64) {
+                    bump(mut ws, FS_ID, 1u64)
+                    let name = join(mut ws, join(mut ws, stem, long_decimal(mut ws, cell(ws, FS_ID))), suffix)
+                    if !file_component(mut ws, name) ||
+                        sat_add(length(mut ws, path), length(mut ws, name)) >= 4096u64 { break }
+                    if file_child(mut ws, folder.node, name) == 0u64 {
+                        save(mut ws, FS_TEMP, s10_files_make_entry(mut ws, folder.node, name, FS_REGULAR))
+                        break
+                    }
+                }
+                if cell(ws, FS_TEMP) == 0u64 { file_error(mut ws, IO_EXCEPTION) } else {
+                    let name = prop(mut ws, cell(ws, FS_TEMP), TITLE)
+                    file_changed(mut ws, folder.node)
+                    file_object(mut ws, return_type(mut ws, method_proto(mut ws, m)),
+                        combine_path(mut ws, path, name))
+                }
+            }
+        }
+    }
+}
+
+pub fn file_static(mut ws: [u8], m: u64) -> u64 needs { Host } {
+    if api(mut ws, m, b"createTempFile", b"(Ljava/lang/String;Ljava/lang/String;)Ljava/io/File;") {
+        s10_files_create_temp(mut ws, m, 0u64)
+    } else {
+        if api(mut ws, m, b"createTempFile",
+            b"(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;") {
+            s10_files_create_temp(mut ws, m, arg(ws, 2u64))
+        } else {
+            if api(mut ws, m, b"listRoots", b"()[Ljava/io/File;") {
+                let result = array_create(mut ws, return_type(mut ws, method_proto(mut ws, m)), 1u64)
+                let t = type_named(mut ws, text(mut ws, b"Ljava/io/File;"))
+                put(mut ws, prop(mut ws, result, ARRAY_START), 0u64, file_object(mut ws, t, text(mut ws, b"/")))
+                result
+            } else {
+                reject_method(mut ws, m)
+                0u64
+            }
+        }
+    }
+}
+
+fn s10_files_move_private(mut ws: [u8], src: FileHit, dest: FileHit, replace: bool, target: u64) -> u64 needs { Host } {
+    if src.node == 0u64 || dest.parent == 0u64 && dest.node == 0u64 {
+        file_error(mut ws, NIO_NO_FILE)
+    } else {
+        if src.node == dest.node { target } else {
+            if dest.node != 0u64 && !replace { file_error(mut ws, NIO_FILE_EXISTS) } else {
+                if dest.node != 0u64 && prop(mut ws, dest.node, FIRST) != 0u64 {
+                    file_error(mut ws, NIO_NOT_EMPTY)
+                } else {
+                    if s10_files_move_file(mut ws, src, dest) != 0u64 { target } else {
+                        file_error(mut ws, NIO_ACCESS_DENIED)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn standard_copy_option(mut ws: [u8], ref_: u64) -> bool needs { Host } {
+    kind_of(mut ws, ref_) == JAVA_ENUM && type_of(mut ws, ref_) != WORD &&
+        matches(mut ws, descriptor(mut ws, type_of(mut ws, ref_)), b"Ljava/nio/file/StandardCopyOption;")
+}
+
+pub fn file_move_call(mut ws: [u8], m: u64) -> u64 needs { Host } {
+    if !api(mut ws, m, b"move",
+        b"(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;") {
+        reject_method(mut ws, m)
+        0u64
+    } else {
+        let options = arg(ws, 2u64)
+        if arg(ws, 0u64) == 0u64 || arg(ws, 1u64) == 0u64 || options == 0u64 { null_pointer(mut ws) } else {
+            let n = array_size(mut ws, options)
+            charge(mut ws, n)
+            let flags = 0u64
+            for i in 0..n {
+                let entry = array_entry(mut ws, options, i)
+                let ref_ = cell(ws, entry)
+                flags = if ref_ == 0u64 { flags | 2u64 } else {
+                    if !standard_copy_option(mut ws, ref_) || prop(mut ws, ref_, ORDINAL) == 1u64 {
+                        flags | 4u64
+                    } else { flags | 1u64 }
+                }
+            }
+            if (flags & 2u64) != 0u64 { null_pointer(mut ws) } else {
+                if (flags & 4u64) != 0u64 {
+                    raise(mut ws, new_object(mut ws, RUNTIME_EXCEPTION,
+                        type_named(mut ws, text(mut ws, b"Ljava/lang/UnsupportedOperationException;"))))
+                    0u64
+                } else {
+                    let src = file_lookup(mut ws, prop(mut ws, arg(ws, 0u64), TITLE), false)
+                    let dest = file_lookup(mut ws, prop(mut ws, arg(ws, 1u64), TITLE), false)
+                    s10_files_move_private(mut ws, src, dest, (flags & 1u64) != 0u64, arg(ws, 1u64))
+                }
+            }
+        }
+    }
+}

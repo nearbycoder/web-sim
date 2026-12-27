@@ -1,0 +1,2195 @@
+// Pure zero-unsafe, zero-host-import Unicode core for Web Sim.
+// UTF-8/UTF-16 transcoding and offset mapping, character properties, case
+// conversion, collation, globbing and a backtracking regex engine.
+// All mutable engine state lives in the caller-provided byte workspace.
+namespace unicode_core;
+
+const U32_MAX: u64 = 4294967295u64;
+const U64_MAX: u64 = 18446744073709551615u64;
+
+// Workspace layout (1 MiB byte workspace).
+const AST_BASE: u64 = 0u64;
+const AST_CAP: u64 = 4096u64;
+const AST_SIZE: u64 = 32u64;
+const LIST_BASE: u64 = 131072u64;
+const LIST_CAP: u64 = 8192u64;
+const RANGE_BASE: u64 = 163840u64;
+const RANGE_CAP: u64 = 4096u64;
+const RANGE_SIZE: u64 = 8u64;
+const PROG_BASE: u64 = 196608u64;
+const PROG_CAP: u64 = 4096u64;
+const PROG_SIZE: u64 = 16u64;
+const META_BASE: u64 = 262144u64;
+const META_AST: u64 = 0u64;
+const META_LIST: u64 = 8u64;
+const META_RANGE: u64 = 16u64;
+const META_PROG: u64 = 24u64;
+const META_GROUP: u64 = 32u64;
+const META_ERROR: u64 = 40u64;
+const META_RESULT: u64 = 64u64;
+const RESULT_CAP_BASE: u64 = 262208u64;
+const SCRATCH_BASE: u64 = 262400u64;
+const CHOICE_BASE: u64 = 262400u64;
+const MAX_GROUPS: u64 = 16u64;
+const CAP_SLOTS: u64 = 34u64;
+const FRAME_SIZE: u64 = 144u64;
+const CHOICE_CAP: u64 = 2048u64;
+const FOLD_CAP: u64 = 65536u64;
+const FOLD_A_BASE: u64 = 262400u64;
+const FOLD_B_BASE: u64 = 524544u64;
+
+// ---------------------------------------------------------------------------
+// Workspace byte helpers
+
+fn ws_get_u32(ws: [u8], p: u64) -> u32 {
+    ws[p].to_u32()
+        | (ws[p + 1u64].to_u32() << 8u32)
+        | (ws[p + 2u64].to_u32() << 16u32)
+        | (ws[p + 3u64].to_u32() << 24u32)
+}
+
+fn ws_put_u32(mut ws: [u8], p: u64, v: u32) {
+    if p + 4u64 <= ws.len() {
+        ws[p] = (v & 255u32).to_u8();
+        ws[p + 1u64] = ((v >> 8u32) & 255u32).to_u8();
+        ws[p + 2u64] = ((v >> 16u32) & 255u32).to_u8();
+        ws[p + 3u64] = ((v >> 24u32) & 255u32).to_u8();
+    }
+}
+
+fn ws_get_u64(ws: [u8], p: u64) -> u64 {
+    ws[p].to_u64()
+        | (ws[p + 1u64].to_u64() << 8u64)
+        | (ws[p + 2u64].to_u64() << 16u64)
+        | (ws[p + 3u64].to_u64() << 24u64)
+        | (ws[p + 4u64].to_u64() << 32u64)
+        | (ws[p + 5u64].to_u64() << 40u64)
+        | (ws[p + 6u64].to_u64() << 48u64)
+        | (ws[p + 7u64].to_u64() << 56u64)
+}
+
+fn ws_put_u64(mut ws: [u8], p: u64, v: u64) {
+    if p + 8u64 <= ws.len() {
+        ws[p] = (v & 255u64).to_u8();
+        ws[p + 1u64] = ((v >> 8u64) & 255u64).to_u8();
+        ws[p + 2u64] = ((v >> 16u64) & 255u64).to_u8();
+        ws[p + 3u64] = ((v >> 24u64) & 255u64).to_u8();
+        ws[p + 4u64] = ((v >> 32u64) & 255u64).to_u8();
+        ws[p + 5u64] = ((v >> 40u64) & 255u64).to_u8();
+        ws[p + 6u64] = ((v >> 48u64) & 255u64).to_u8();
+        ws[p + 7u64] = ((v >> 56u64) & 255u64).to_u8();
+    }
+}
+
+fn meta_get(ws: [u8], off: u64) -> u64 { ws_get_u64(ws, META_BASE + off) }
+fn meta_set(mut ws: [u8], off: u64, v: u64) { ws_put_u64(mut ws, META_BASE + off, v) }
+
+fn meta_reset(mut ws: [u8]) {
+    meta_set(mut ws, META_AST, 0u64);
+    meta_set(mut ws, META_LIST, 0u64);
+    meta_set(mut ws, META_RANGE, 0u64);
+    meta_set(mut ws, META_PROG, 0u64);
+    meta_set(mut ws, META_GROUP, 0u64);
+    meta_set(mut ws, META_ERROR, 0u64);
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+
+fn out_put_byte(mut out: [u8], pos: u64, b: u8) -> u64 {
+    if pos < out.len() {
+        out[pos] = b;
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+fn out_put_str(text: str, mut out: [u8], pos: u64) -> u64 {
+    let p = pos;
+    for i in 0..text.len() {
+        p = out_put_byte(mut out, p, text.byte(i));
+    }
+    p
+}
+
+fn out_put_cp(mut out: [u8], pos: u64, cp: u32) -> u64 {
+    if cp < 0x80u32 {
+        out_put_byte(mut out, pos, cp.to_u8())
+    } else if cp < 0x800u32 {
+        if pos + 2u64 <= out.len() {
+            out[pos] = (0xC0u32 + (cp >> 6u32)).to_u8();
+            out[pos + 1u64] = (0x80u32 + (cp & 0x3Fu32)).to_u8();
+            pos + 2u64
+        } else { pos }
+    } else if cp < 0x10000u32 {
+        if pos + 3u64 <= out.len() {
+            out[pos] = (0xE0u32 + (cp >> 12u32)).to_u8();
+            out[pos + 1u64] = (0x80u32 + ((cp >> 6u32) & 0x3Fu32)).to_u8();
+            out[pos + 2u64] = (0x80u32 + (cp & 0x3Fu32)).to_u8();
+            pos + 3u64
+        } else { pos }
+    } else if cp <= 0x10FFFFu32 {
+        if pos + 4u64 <= out.len() {
+            out[pos] = (0xF0u32 + (cp >> 18u32)).to_u8();
+            out[pos + 1u64] = (0x80u32 + ((cp >> 12u32) & 0x3Fu32)).to_u8();
+            out[pos + 2u64] = (0x80u32 + ((cp >> 6u32) & 0x3Fu32)).to_u8();
+            out[pos + 3u64] = (0x80u32 + (cp & 0x3Fu32)).to_u8();
+            pos + 4u64
+        } else { pos }
+    } else {
+        out_put_cp(mut out, pos, 0xFFFDu32)
+    }
+}
+
+fn out_put_range(mut out: [u8], pos: u64, src: [u8], start: u64, end: u64) -> u64 {
+    let p = pos;
+    let stop = if end < src.len() { end } else { src.len() };
+    let from = if start < stop { start } else { stop };
+    let i = from;
+    while i < stop && p < out.len() {
+        out[p] = src[i];
+        p = p + 1u64;
+        i = i + 1u64;
+    }
+    p
+}
+
+fn out_put_bytes(mut out: [u8], pos: u64, src: [u8]) -> u64 {
+    out_put_range(mut out, pos, src, 0u64, src.len())
+}
+
+fn write_str_out(text: str, mut out: [u8]) -> u32 {
+    let p = out_put_str(text, mut out, 0u64);
+    p.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 decoding / encoding primitives
+
+fn utf8_next(data: [u8], at: u64) -> (u32, u64) {
+    if at >= data.len() { return (0xFFFDu32, 0u64) }
+    let b0 = data[at].to_u32();
+    if b0 < 0x80u32 { return (b0, 1u64) }
+    if b0 >= 0xC2u32 && b0 <= 0xDFu32 {
+        if at + 1u64 < data.len() {
+            let b1 = data[at + 1u64].to_u32();
+            if (b1 & 0xC0u32) == 0x80u32 {
+                let cp = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32);
+                return (cp, 2u64)
+            }
+        }
+        return (0xFFFDu32, 1u64)
+    }
+    if b0 >= 0xE0u32 && b0 <= 0xEFu32 {
+        if at + 2u64 < data.len() {
+            let b1 = data[at + 1u64].to_u32();
+            let b2 = data[at + 2u64].to_u32();
+            if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 {
+                let cp = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32);
+                if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                    return (cp, 3u64)
+                }
+            }
+        }
+        return (0xFFFDu32, 1u64)
+    }
+    if b0 >= 0xF0u32 && b0 <= 0xF4u32 {
+        if at + 3u64 < data.len() {
+            let b1 = data[at + 1u64].to_u32();
+            let b2 = data[at + 2u64].to_u32();
+            let b3 = data[at + 3u64].to_u32();
+            if (b1 & 0xC0u32) == 0x80u32 && (b2 & 0xC0u32) == 0x80u32 && (b3 & 0xC0u32) == 0x80u32 {
+                let cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32)
+                    | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32);
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    return (cp, 4u64)
+                }
+            }
+        }
+        return (0xFFFDu32, 1u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+fn utf8_size(b: u8) -> u64 {
+    if b < 0x80u8 { 1u64 }
+    else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}
+
+@export("utf8_codepoints")
+pub fn utf8_codepoints(data: [u8]) -> u64 {
+    let at = 0u64;
+    let count = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        count = count + 1u64;
+    }
+    count
+}
+
+// Number of UTF-16 code units in a UTF-8 string.
+@export("utf16_units")
+pub fn utf16_units(data: [u8]) -> u64 {
+    let at = 0u64;
+    let units = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        units = units + (if r.0 >= 0x10000u32 { 2u64 } else { 1u64 });
+    }
+    units
+}
+
+// UTF-16 code unit at a UTF-16 index (surrogate halves included).
+// Returns 0xFFFFFFFF when the index is out of range.
+@export("utf16_unit_at")
+pub fn utf16_unit_at(data: [u8], index: u64) -> u64 {
+    let at = 0u64;
+    let units = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let cp = r.0;
+        if cp >= 0x10000u32 {
+            let v = cp - 0x10000u32;
+            if index == units {
+                return (0xD800u32 | (v >> 10u32)).to_u64()
+            }
+            if index == units + 1u64 {
+                return (0xDC00u32 | (v & 0x3FFu32)).to_u64()
+            }
+            units = units + 2u64
+        } else {
+            if index == units { return cp.to_u64() }
+            units = units + 1u64
+        }
+    }
+    0xFFFFFFFFu64
+}
+
+// Convert a UTF-8 byte offset to a UTF-16 code-unit index (floored to a
+// scalar boundary when the byte offset lands inside a codepoint).
+@export("utf16_index_from_byte")
+pub fn utf16_index_from_byte(data: [u8], byte_offset: u64) -> u64 {
+    let at = 0u64;
+    let units = 0u64;
+    let limit = if byte_offset > data.len() { data.len() } else { byte_offset };
+    while at < limit {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        if at + r.1 > limit { break }
+        at = at + r.1;
+        units = units + (if r.0 >= 0x10000u32 { 2u64 } else { 1u64 });
+    }
+    units
+}
+
+// Convert a UTF-16 code-unit offset to a UTF-8 byte offset (clamped to the
+// start of a surrogate pair when the offset lands on its low half).
+@export("utf8_index_from_utf16")
+pub fn utf8_index_from_utf16(data: [u8], unit_offset: u64) -> u64 {
+    let at = 0u64;
+    let units = 0u64;
+    while at < data.len() {
+        if units >= unit_offset { return at }
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        let w = if r.0 >= 0x10000u32 { 2u64 } else { 1u64 };
+        if units + w > unit_offset { return at }
+        at = at + r.1;
+        units = units + w;
+    }
+    data.len()
+}
+
+// Substring by UTF-16 code-unit range. Splitting a surrogate pair yields
+// U+FFFD in place of each selected half.
+@export("utf16_slice")
+pub fn utf16_slice(data: [u8], start_unit: u64, end_unit: u64, mut out: [u8]) -> u32 {
+    if end_unit <= start_unit { return 0u32 }
+    let at = 0u64;
+    let units = 0u64;
+    let pos = 0u64;
+    while at < data.len() && units < end_unit {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let cp = r.0;
+        let w = if cp >= 0x10000u32 { 2u64 } else { 1u64 };
+        let lo = if units > start_unit { units } else { start_unit };
+        let hi = if units + w < end_unit { units + w } else { end_unit };
+        if hi > lo {
+            if lo == units && hi == units + w {
+                pos = out_put_cp(mut out, pos, cp)
+            } else {
+                pos = out_put_cp(mut out, pos, 0xFFFDu32)
+            }
+        }
+        units = units + w;
+    }
+    pos.to_u32()
+}
+
+fn ws_put_u16(mut ws: [u8], pos: u64, unit: u32, big_endian: bool) -> u64 {
+    if pos + 2u64 > ws.len() { return pos }
+    let hi = ((unit >> 8u32) & 255u32).to_u8();
+    let lo = (unit & 255u32).to_u8();
+    if big_endian {
+        ws[pos] = hi;
+        ws[pos + 1u64] = lo;
+    } else {
+        ws[pos] = lo;
+        ws[pos + 1u64] = hi;
+    }
+    pos + 2u64
+}
+
+// Encode UTF-8 to UTF-16 into the workspace, returning the byte length written.
+fn encode_utf16_impl(mut ws: [u8], data: [u8], big_endian: bool) -> u64 {
+    let at = 0u64;
+    let pos = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let cp = r.0;
+        if cp >= 0x10000u32 {
+            let v = cp - 0x10000u32;
+            pos = ws_put_u16(mut ws, pos, 0xD800u32 | (v >> 10u32), big_endian);
+            pos = ws_put_u16(mut ws, pos, 0xDC00u32 | (v & 0x3FFu32), big_endian);
+        } else {
+            pos = ws_put_u16(mut ws, pos, cp, big_endian);
+        }
+    }
+    pos
+}
+
+@export("encode_utf16")
+pub fn encode_utf16(mut ws: [u8], data: [u8], big_endian: bool) -> u64 {
+    encode_utf16_impl(mut ws, data, big_endian)
+}
+
+@export("encode_utf16le")
+pub fn encode_utf16le(mut ws: [u8], data: [u8]) -> u64 {
+    encode_utf16_impl(mut ws, data, false)
+}
+
+@export("encode_utf16be")
+pub fn encode_utf16be(mut ws: [u8], data: [u8]) -> u64 {
+    encode_utf16_impl(mut ws, data, true)
+}
+
+fn read_u16(data: [u8], pos: u64, big_endian: bool) -> u32 {
+    if big_endian {
+        (data[pos].to_u32() << 8u32) | data[pos + 1u64].to_u32()
+    } else {
+        data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+    }
+}
+
+fn decode_utf16_impl(data: [u8], big_endian: bool, mut out: [u8]) -> u32 {
+    let at = 0u64;
+    let pos = 0u64;
+    while at + 1u64 < data.len() {
+        let u = read_u16(data, at, big_endian);
+        at = at + 2u64;
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if at + 1u64 < data.len() {
+                let u2 = read_u16(data, at, big_endian);
+                if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (u2 - 0xDC00u32);
+                    pos = out_put_cp(mut out, pos, cp);
+                    at = at + 2u64;
+                    continue
+                }
+            }
+            pos = out_put_cp(mut out, pos, 0xFFFDu32);
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            pos = out_put_cp(mut out, pos, 0xFFFDu32);
+        } else {
+            pos = out_put_cp(mut out, pos, u);
+        }
+    }
+    pos.to_u32()
+}
+
+@export("decode_utf16")
+pub fn decode_utf16(data: [u8], big_endian: bool, mut out: [u8]) -> u32 {
+    decode_utf16_impl(data, big_endian, mut out)
+}
+
+@export("decode_utf16le")
+pub fn decode_utf16le(data: [u8], mut out: [u8]) -> u32 {
+    decode_utf16_impl(data, false, mut out)
+}
+
+@export("decode_utf16be")
+pub fn decode_utf16be(data: [u8], mut out: [u8]) -> u32 {
+    decode_utf16_impl(data, true, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Unicode property predicates (codepoint based)
+
+fn is_letter_impl(cp: u64) -> bool {
+    if cp > 0x10FFFFu64 { return false }
+    if (cp >= 65u64 && cp <= 90u64) || (cp >= 97u64 && cp <= 122u64) { return true }
+    if cp == 0xAAu64 || cp == 0xB5u64 || cp == 0xBAu64 { return true }
+    if cp >= 0xC0u64 && cp <= 0xD6u64 { return true }
+    if cp >= 0xD8u64 && cp <= 0xF6u64 { return true }
+    if cp >= 0xF8u64 && cp <= 0x2AFu64 { return true }
+    if cp >= 0x2B0u64 && cp <= 0x2FFu64 { return true }
+    if cp >= 0x370u64 && cp <= 0x3FFu64 { return cp != 0x374u64 && cp != 0x375u64 && cp != 0x37Eu64 && cp != 0x384u64 && cp != 0x385u64 && cp != 0x387u64 && cp != 0x3F6u64 }
+    if cp >= 0x400u64 && cp <= 0x52Fu64 { return true }
+    if cp >= 0x531u64 && cp <= 0x556u64 { return true }
+    if cp >= 0x561u64 && cp <= 0x587u64 { return true }
+    if cp >= 0x5D0u64 && cp <= 0x5EAu64 { return true }
+    if cp >= 0x5EFu64 && cp <= 0x5F2u64 { return true }
+    if cp >= 0x620u64 && cp <= 0x64Au64 { return true }
+    if cp == 0x66Eu64 || cp == 0x66Fu64 { return true }
+    if cp >= 0x671u64 && cp <= 0x6D3u64 { return true }
+    if cp == 0x6D5u64 || cp == 0x6E5u64 || cp == 0x6E6u64 || cp == 0x6EEu64 || cp == 0x6EFu64 { return true }
+    if cp >= 0x750u64 && cp <= 0x77Fu64 { return true }
+    if cp >= 0x8A0u64 && cp <= 0x8FFu64 { return true }
+    if cp >= 0x900u64 && cp <= 0x97Fu64 { return true }
+    if cp >= 0x3041u64 && cp <= 0x3096u64 { return true }
+    if cp >= 0x30A1u64 && cp <= 0x30FAu64 { return true }
+    if cp >= 0x30FCu64 && cp <= 0x30FFu64 { return true }
+    if cp >= 0x3400u64 && cp <= 0x4DBFu64 { return true }
+    if cp >= 0x4E00u64 && cp <= 0x9FFFu64 { return true }
+    if cp >= 0xAC00u64 && cp <= 0xD7A3u64 { return true }
+    if cp >= 0xF900u64 && cp <= 0xFAFFu64 { return true }
+    if cp >= 0x1E00u64 && cp <= 0x1EFFu64 { return true }
+    if cp >= 0x1F00u64 && cp <= 0x1FFFu64 { return true }
+    if cp >= 0x20000u64 && cp <= 0x2EBEFu64 { return true }
+    if cp >= 0x2F800u64 && cp <= 0x2FA1Fu64 { return true }
+    false
+}
+
+@export("is_letter")
+pub fn is_letter(cp: u64) -> bool { is_letter_impl(cp) }
+
+fn is_digit_impl(cp: u64) -> bool {
+    if cp >= 48u64 && cp <= 57u64 { return true }
+    if cp >= 0x660u64 && cp <= 0x669u64 { return true }
+    if cp >= 0x6F0u64 && cp <= 0x6F9u64 { return true }
+    if cp >= 0x966u64 && cp <= 0x96Fu64 { return true }
+    if cp >= 0x9E6u64 && cp <= 0x9EFu64 { return true }
+    if cp >= 0xA66u64 && cp <= 0xA6Fu64 { return true }
+    if cp >= 0xAE6u64 && cp <= 0xAEFu64 { return true }
+    if cp >= 0xB66u64 && cp <= 0xB6Fu64 { return true }
+    if cp >= 0xBE6u64 && cp <= 0xBEFu64 { return true }
+    if cp >= 0xC66u64 && cp <= 0xC6Fu64 { return true }
+    if cp >= 0xCE6u64 && cp <= 0xCEFu64 { return true }
+    if cp >= 0xD66u64 && cp <= 0xD6Fu64 { return true }
+    if cp >= 0xE50u64 && cp <= 0xE59u64 { return true }
+    if cp >= 0xED0u64 && cp <= 0xED9u64 { return true }
+    if cp >= 0xF20u64 && cp <= 0xF29u64 { return true }
+    if cp >= 0x1040u64 && cp <= 0x1049u64 { return true }
+    if cp >= 0x17E0u64 && cp <= 0x17E9u64 { return true }
+    if cp >= 0x1810u64 && cp <= 0x1819u64 { return true }
+    if cp >= 0xFF10u64 && cp <= 0xFF19u64 { return true }
+    false
+}
+
+@export("is_digit")
+pub fn is_digit(cp: u64) -> bool { is_digit_impl(cp) }
+
+fn is_whitespace_impl(cp: u64) -> bool {
+    if cp >= 9u64 && cp <= 13u64 { return true }
+    if cp == 32u64 || cp == 0x85u64 || cp == 0xA0u64 || cp == 0x1680u64 { return true }
+    if cp >= 0x2000u64 && cp <= 0x200Au64 { return true }
+    if cp == 0x2028u64 || cp == 0x2029u64 || cp == 0x202Fu64 || cp == 0x205Fu64 || cp == 0x3000u64 { return true }
+    false
+}
+
+@export("is_whitespace")
+pub fn is_whitespace(cp: u64) -> bool { is_whitespace_impl(cp) }
+
+fn is_combining_impl(cp: u64) -> bool {
+    if cp >= 0x300u64 && cp <= 0x36Fu64 { return true }
+    if cp >= 0x483u64 && cp <= 0x489u64 { return true }
+    if cp >= 0x591u64 && cp <= 0x5BDu64 { return true }
+    if cp == 0x5BFu64 || cp == 0x5C1u64 || cp == 0x5C2u64 || cp == 0x5C4u64 || cp == 0x5C5u64 || cp == 0x5C7u64 { return true }
+    if cp >= 0x610u64 && cp <= 0x61Au64 { return true }
+    if cp >= 0x64Bu64 && cp <= 0x65Fu64 { return true }
+    if cp == 0x670u64 { return true }
+    if cp >= 0x6D6u64 && cp <= 0x6DCu64 { return true }
+    if cp >= 0x6DFu64 && cp <= 0x6E4u64 { return true }
+    if cp >= 0x6E7u64 && cp <= 0x6E8u64 { return true }
+    if cp >= 0x6EAu64 && cp <= 0x6EDu64 { return true }
+    if cp >= 0x1AB0u64 && cp <= 0x1AFFu64 { return true }
+    if cp >= 0x1DC0u64 && cp <= 0x1DFFu64 { return true }
+    if cp >= 0x20D0u64 && cp <= 0x20FFu64 { return true }
+    if cp >= 0xFE00u64 && cp <= 0xFE0Fu64 { return true }
+    if cp >= 0xFE20u64 && cp <= 0xFE2Fu64 { return true }
+    false
+}
+
+@export("is_combining")
+pub fn is_combining(cp: u64) -> bool { is_combining_impl(cp) }
+
+fn is_uppercase_impl(cp: u64) -> bool {
+    if cp >= 65u64 && cp <= 90u64 { return true }
+    if cp >= 0xC0u64 && cp <= 0xD6u64 { return true }
+    if cp >= 0xD8u64 && cp <= 0xDEu64 { return true }
+    if cp >= 0x100u64 && cp <= 0x17Eu64 { return (cp & 1u64) == 0u64 && cp != 0x131u64 }
+    if cp == 0x178u64 { return true }
+    if cp >= 0x391u64 && cp <= 0x3ABu64 { return cp != 0x3A2u64 }
+    if cp >= 0x386u64 && cp <= 0x38Fu64 { return cp != 0x387u64 }
+    if cp >= 0x400u64 && cp <= 0x42Fu64 { return true }
+    if cp >= 0x460u64 && cp <= 0x481u64 { return (cp & 1u64) == 0u64 }
+    if cp >= 0x1E00u64 && cp <= 0x1EFFu64 { return (cp & 1u64) == 0u64 }
+    if cp >= 0xFF21u64 && cp <= 0xFF3Au64 { return true }
+    false
+}
+
+@export("is_uppercase")
+pub fn is_uppercase(cp: u64) -> bool { is_uppercase_impl(cp) }
+
+fn is_lowercase_impl(cp: u64) -> bool {
+    if cp >= 97u64 && cp <= 122u64 { return true }
+    if cp >= 0xDFu64 && cp <= 0xF6u64 { return cp != 0xF7u64 }
+    if cp >= 0xF8u64 && cp <= 0xFFu64 { return true }
+    if cp >= 0x100u64 && cp <= 0x17Fu64 { return (cp & 1u64) == 1u64 || cp == 0x138u64 || cp == 0x149u64 }
+    if cp >= 0x3B1u64 && cp <= 0x3CEu64 { return cp != 0x3C2u64 }
+    if cp == 0x3C2u64 || cp == 0x390u64 || cp == 0x3B0u64 { return true }
+    if cp >= 0x430u64 && cp <= 0x45Fu64 { return true }
+    if cp >= 0x450u64 && cp <= 0x45Fu64 { return true }
+    if cp >= 0x460u64 && cp <= 0x481u64 { return (cp & 1u64) == 1u64 }
+    if cp >= 0x1E00u64 && cp <= 0x1EFFu64 { return (cp & 1u64) == 1u64 }
+    if cp >= 0xFF41u64 && cp <= 0xFF5Au64 { return true }
+    false
+}
+
+@export("is_lowercase")
+pub fn is_lowercase(cp: u64) -> bool { is_lowercase_impl(cp) }
+
+@export("is_alphanumeric")
+pub fn is_alphanumeric(cp: u64) -> bool {
+    is_letter_impl(cp) || is_digit_impl(cp)
+}
+
+@export("is_punctuation")
+pub fn is_punctuation(cp: u64) -> bool {
+    if cp >= 33u64 && cp <= 47u64 { return true }
+    if cp >= 58u64 && cp <= 64u64 { return true }
+    if cp >= 91u64 && cp <= 96u64 { return true }
+    if cp >= 123u64 && cp <= 126u64 { return true }
+    if cp >= 0x2010u64 && cp <= 0x2027u64 { return true }
+    if cp >= 0x2030u64 && cp <= 0x205Eu64 { return true }
+    if cp >= 0x3001u64 && cp <= 0x3003u64 { return true }
+    if cp >= 0x3008u64 && cp <= 0x3011u64 { return true }
+    false
+}
+
+@export("unicode_block")
+pub fn unicode_block(cp: u64, mut out: [u8]) -> u32 {
+    let name = if cp < 0x80u64 { "ASCII" }
+        else if cp <= 0xFFu64 { "Latin-1 Supplement" }
+        else if cp >= 0x100u64 && cp <= 0x17Fu64 { "Latin Extended-A" }
+        else if cp >= 0x180u64 && cp <= 0x24Fu64 { "Latin Extended-B" }
+        else if cp >= 0x300u64 && cp <= 0x36Fu64 { "Combining Diacritical Marks" }
+        else if cp >= 0x370u64 && cp <= 0x3FFu64 { "Greek" }
+        else if cp >= 0x400u64 && cp <= 0x52Fu64 { "Cyrillic" }
+        else if cp >= 0x530u64 && cp <= 0x58Fu64 { "Armenian" }
+        else if cp >= 0x590u64 && cp <= 0x5FFu64 { "Hebrew" }
+        else if cp >= 0x600u64 && cp <= 0x6FFu64 { "Arabic" }
+        else if cp >= 0x900u64 && cp <= 0x97Fu64 { "Devanagari" }
+        else if cp >= 0x1E00u64 && cp <= 0x1EFFu64 { "Latin Extended Additional" }
+        else if cp >= 0x2000u64 && cp <= 0x206Fu64 { "General Punctuation" }
+        else if cp >= 0x2190u64 && cp <= 0x21FFu64 { "Arrows" }
+        else if cp >= 0x2200u64 && cp <= 0x22FFu64 { "Mathematical Operators" }
+        else if cp >= 0x2600u64 && cp <= 0x27BFu64 { "Emoji" }
+        else if cp >= 0x3000u64 && cp <= 0x303Fu64 { "CJK Symbols and Punctuation" }
+        else if cp >= 0x3040u64 && cp <= 0x309Fu64 { "Hiragana" }
+        else if cp >= 0x30A0u64 && cp <= 0x30FFu64 { "Katakana" }
+        else if cp >= 0x3400u64 && cp <= 0x4DBFu64 { "CJK Unified Ideographs Extension A" }
+        else if cp >= 0x4E00u64 && cp <= 0x9FFFu64 { "CJK Unified Ideographs" }
+        else if cp >= 0xAC00u64 && cp <= 0xD7AFu64 { "Hangul Syllables" }
+        else if cp >= 0xF900u64 && cp <= 0xFAFFu64 { "CJK Compatibility Ideographs" }
+        else if cp >= 0x1F000u64 && cp <= 0x1FAFFu64 { "Emoji" }
+        else if cp >= 0x20000u64 && cp <= 0x2FFFFu64 { "CJK Unified Ideographs Extension B" }
+        else { "Unknown" };
+    write_str_out(name, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Case conversion mappings
+
+fn simple_upper(cp: u32) -> u32 {
+    let c = cp.to_u64();
+    if c >= 97u64 && c <= 122u64 { return (c - 32u64).to_u32() }
+    if c == 0xB5u64 { return 0x39Cu32 }
+    if c >= 0xE0u64 && c <= 0xFEu64 && c != 0xF7u64 { return (c - 32u64).to_u32() }
+    if c == 0xFFu64 { return 0x178u32 }
+    if c == 0xDFu64 { return 0x1E9Eu32 }
+    if c == 0x131u64 { return 0x49u32 }
+    if c >= 0x100u64 && c <= 0x137u64 { return if (c & 1u64) == 1u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x139u64 && c <= 0x148u64 { return if (c & 1u64) == 0u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x14Au64 && c <= 0x177u64 { return if (c & 1u64) == 1u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x179u64 && c <= 0x17Eu64 { return if (c & 1u64) == 0u64 { (c - 1u64).to_u32() } else { cp } }
+    if c == 0x17Fu64 { return 0x53u32 }
+    if c >= 0x1E00u64 && c <= 0x1EFFu64 {
+        if c >= 0x1E96u64 && c <= 0x1E9Fu64 {
+            if c == 0x1E9Eu64 { return 0xDFu32 }
+            return cp
+        }
+        return if (c & 1u64) == 1u64 { (c - 1u64).to_u32() } else { cp }
+    }
+    if c == 0x3ACu64 { return 0x386u32 }
+    if c == 0x3ADu64 { return 0x388u32 }
+    if c == 0x3AEu64 { return 0x389u32 }
+    if c == 0x3AFu64 { return 0x38Au32 }
+    if c == 0x3CCu64 { return 0x38Cu32 }
+    if c == 0x3CDu64 { return 0x38Eu32 }
+    if c == 0x3CEu64 { return 0x38Fu32 }
+    if c == 0x3CAu64 { return 0x3AAu32 }
+    if c == 0x3CBu64 { return 0x3ABu32 }
+    if c == 0x3C2u64 { return 0x3A3u32 }
+    if c == 0x390u64 { return 0x399u32 }
+    if c == 0x3B0u64 { return 0x3A5u32 }
+    if c >= 0x3B1u64 && c <= 0x3C1u64 { return (c - 32u64).to_u32() }
+    if c >= 0x3C3u64 && c <= 0x3CBu64 { return (c - 32u64).to_u32() }
+    if c >= 0x430u64 && c <= 0x44Fu64 { return (c - 32u64).to_u32() }
+    if c >= 0x450u64 && c <= 0x45Fu64 { return (c - 80u64).to_u32() }
+    if c >= 0x460u64 && c <= 0x481u64 { return if (c & 1u64) == 1u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x48Au64 && c <= 0x4BFu64 { return if (c & 1u64) == 1u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x4C1u64 && c <= 0x4CEu64 { return if (c & 1u64) == 0u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x4D0u64 && c <= 0x52Fu64 { return if (c & 1u64) == 1u64 { (c - 1u64).to_u32() } else { cp } }
+    if c >= 0x561u64 && c <= 0x586u64 { return (c - 48u64).to_u32() }
+    if c >= 0xFF41u64 && c <= 0xFF5Au64 { return (c - 32u64).to_u32() }
+    cp
+}
+
+fn simple_lower(cp: u32) -> u32 {
+    let c = cp.to_u64();
+    if c >= 65u64 && c <= 90u64 { return (c + 32u64).to_u32() }
+    if c >= 0xC0u64 && c <= 0xD6u64 { return (c + 32u64).to_u32() }
+    if c >= 0xD8u64 && c <= 0xDEu64 { return (c + 32u64).to_u32() }
+    if c == 0x178u64 { return 0xFFu32 }
+    if c == 0x130u64 { return 0x69u32 }
+    if c == 0x1E9Eu64 { return 0xDFu32 }
+    if c >= 0x100u64 && c <= 0x137u64 { return if (c & 1u64) == 0u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x139u64 && c <= 0x148u64 { return if (c & 1u64) == 1u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x14Au64 && c <= 0x177u64 { return if (c & 1u64) == 0u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x179u64 && c <= 0x17Eu64 { return if (c & 1u64) == 1u64 { (c + 1u64).to_u32() } else { cp } }
+    if c == 0x17Fu64 { return 0x73u32 }
+    if c >= 0x1E00u64 && c <= 0x1EFFu64 {
+        if c >= 0x1E96u64 && c <= 0x1E9Fu64 { return cp }
+        return if (c & 1u64) == 0u64 { (c + 1u64).to_u32() } else { cp }
+    }
+    if c == 0x386u64 { return 0x3ACu32 }
+    if c == 0x388u64 { return 0x3ADu32 }
+    if c == 0x389u64 { return 0x3AEu32 }
+    if c == 0x38Au64 { return 0x3AFu32 }
+    if c == 0x38Cu64 { return 0x3CCu32 }
+    if c == 0x38Eu64 { return 0x3CDu32 }
+    if c == 0x38Fu64 { return 0x3CEu32 }
+    if c == 0x3AAu64 { return 0x3CAu32 }
+    if c == 0x3ABu64 { return 0x3CBu32 }
+    if c >= 0x391u64 && c <= 0x3A1u64 { return (c + 32u64).to_u32() }
+    if c >= 0x3A3u64 && c <= 0x3ABu64 { return (c + 32u64).to_u32() }
+    if c >= 0x400u64 && c <= 0x40Fu64 { return (c + 80u64).to_u32() }
+    if c >= 0x410u64 && c <= 0x42Fu64 { return (c + 32u64).to_u32() }
+    if c >= 0x460u64 && c <= 0x481u64 { return if (c & 1u64) == 0u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x48Au64 && c <= 0x4BFu64 { return if (c & 1u64) == 0u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x4C1u64 && c <= 0x4CEu64 { return if (c & 1u64) == 1u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x4D0u64 && c <= 0x52Fu64 { return if (c & 1u64) == 0u64 { (c + 1u64).to_u32() } else { cp } }
+    if c >= 0x531u64 && c <= 0x556u64 { return (c + 48u64).to_u32() }
+    if c >= 0xFF21u64 && c <= 0xFF3Au64 { return (c + 32u64).to_u32() }
+    cp
+}
+
+// Pack up to 3 codepoints (21 bits each) plus a count.
+fn pack_slots(a: u32, b: u32, c: u32) -> u64 {
+    a.to_u64() | (b.to_u64() << 21u64) | (c.to_u64() << 42u64)
+}
+
+fn slot_at(packed: u64, index: u64) -> u32 {
+    ((packed >> (index * 21u64)) & 0x1FFFFFu64).to_u32()
+}
+
+fn upper_map(cp: u32) -> (u64, u64) {
+    let c = cp.to_u64();
+    if c == 0xDFu64 || c == 0x1E9Eu64 {
+        return (pack_slots(0x53u32, 0x53u32, 0u32), 2u64)
+    }
+    if c == 0xFB00u64 { return (pack_slots(0x46u32, 0x46u32, 0u32), 2u64) }
+    if c == 0xFB01u64 { return (pack_slots(0x46u32, 0x49u32, 0u32), 2u64) }
+    if c == 0xFB02u64 { return (pack_slots(0x46u32, 0x4Cu32, 0u32), 2u64) }
+    if c == 0xFB03u64 { return (pack_slots(0x46u32, 0x46u32, 0x49u32), 3u64) }
+    if c == 0xFB04u64 { return (pack_slots(0x46u32, 0x46u32, 0x4Cu32), 3u64) }
+    (pack_slots(simple_upper(cp), 0u32, 0u32), 1u64)
+}
+
+fn lower_map(cp: u32) -> (u64, u64) {
+    if cp == 0x130u32 {
+        return (pack_slots(0x69u32, 0x307u32, 0u32), 2u64)
+    }
+    (pack_slots(simple_lower(cp), 0u32, 0u32), 1u64)
+}
+
+fn fold_map(cp: u32) -> (u64, u64) {
+    let c = cp.to_u64();
+    if c == 0xDFu64 || c == 0x1E9Eu64 {
+        return (pack_slots(0x73u32, 0x73u32, 0u32), 2u64)
+    }
+    if c == 0x130u64 {
+        return (pack_slots(0x69u32, 0x307u32, 0u32), 2u64)
+    }
+    if c == 0x3C2u64 { return (pack_slots(0x3C3u32, 0u32, 0u32), 1u64) }
+    if c == 0x17Fu64 { return (pack_slots(0x73u32, 0u32, 0u32), 1u64) }
+    if c == 0xFB00u64 { return (pack_slots(0x66u32, 0x66u32, 0u32), 2u64) }
+    if c == 0xFB01u64 { return (pack_slots(0x66u32, 0x69u32, 0u32), 2u64) }
+    if c == 0xFB02u64 { return (pack_slots(0x66u32, 0x6Cu32, 0u32), 2u64) }
+    if c == 0xFB03u64 { return (pack_slots(0x66u32, 0x66u32, 0x69u32), 3u64) }
+    if c == 0xFB04u64 { return (pack_slots(0x66u32, 0x66u32, 0x6Cu32), 3u64) }
+    (pack_slots(simple_lower(cp), 0u32, 0u32), 1u64)
+}
+
+@export("to_upper")
+pub fn to_upper(data: [u8], mut out: [u8]) -> u32 {
+    let at = 0u64;
+    let pos = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let m = upper_map(r.0);
+        for k in 0..m.1 {
+            pos = out_put_cp(mut out, pos, slot_at(m.0, k));
+        }
+    }
+    pos.to_u32()
+}
+
+@export("to_lower")
+pub fn to_lower(data: [u8], mut out: [u8]) -> u32 {
+    let at = 0u64;
+    let pos = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let m = lower_map(r.0);
+        for k in 0..m.1 {
+            pos = out_put_cp(mut out, pos, slot_at(m.0, k));
+        }
+    }
+    pos.to_u32()
+}
+
+@export("case_fold")
+pub fn case_fold(data: [u8], mut out: [u8]) -> u32 {
+    let at = 0u64;
+    let pos = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let m = fold_map(r.0);
+        for k in 0..m.1 {
+            pos = out_put_cp(mut out, pos, slot_at(m.0, k));
+        }
+    }
+    pos.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Diacritic stripping and collation
+
+fn base_case_pair(upper: u32, c: u64) -> u32 {
+    if (c & 1u64) == 0u64 { upper } else { (upper.to_u64() + 32u64).to_u32() }
+}
+
+fn base_latin_additional(c: u64) -> u32 {
+    if c >= 0x1EA0u64 && c <= 0x1EB7u64 { return base_case_pair(0x41u32, c) }
+    if c >= 0x1EB8u64 && c <= 0x1EC7u64 { return base_case_pair(0x45u32, c) }
+    if c >= 0x1EC8u64 && c <= 0x1ECBu64 { return base_case_pair(0x49u32, c) }
+    if c >= 0x1ECCu64 && c <= 0x1EE3u64 { return base_case_pair(0x4Fu32, c) }
+    if c >= 0x1EE4u64 && c <= 0x1EF1u64 { return base_case_pair(0x55u32, c) }
+    if c >= 0x1EF2u64 && c <= 0x1EF9u64 { return base_case_pair(0x59u32, c) }
+    if c >= 0x1E96u64 && c <= 0x1E9Fu64 {
+        return if c == 0x1E96u64 { 0x68u32 }
+            else if c == 0x1E97u64 { 0x74u32 }
+            else if c == 0x1E98u64 { 0x77u32 }
+            else if c == 0x1E99u64 { 0x79u32 }
+            else if c == 0x1E9Au64 { 0x61u32 }
+            else if c == 0x1E9Bu64 || c == 0x1E9Cu64 || c == 0x1E9Du64 { 0x73u32 }
+            else if c == 0x1E9Eu64 { 0x53u32 }
+            else if c == 0x1E9Fu64 { 0x64u32 }
+            else { c.to_u32() }
+    }
+    if c >= 0x1E00u64 && c <= 0x1E07u64 { return base_case_pair(0x41u32, c) }
+    if c >= 0x1E08u64 && c <= 0x1E09u64 { return base_case_pair(0x43u32, c) }
+    if c >= 0x1E0Au64 && c <= 0x1E0Bu64 { return base_case_pair(0x44u32, c) }
+    if c >= 0x1E0Cu64 && c <= 0x1E13u64 { return base_case_pair(0x44u32, c) }
+    if c >= 0x1E14u64 && c <= 0x1E1Du64 { return base_case_pair(0x45u32, c) }
+    if c >= 0x1E1Eu64 && c <= 0x1E1Fu64 { return base_case_pair(0x46u32, c) }
+    if c >= 0x1E20u64 && c <= 0x1E21u64 { return base_case_pair(0x47u32, c) }
+    if c >= 0x1E22u64 && c <= 0x1E2Bu64 { return base_case_pair(0x48u32, c) }
+    if c >= 0x1E2Cu64 && c <= 0x1E2Fu64 { return base_case_pair(0x49u32, c) }
+    if c >= 0x1E30u64 && c <= 0x1E35u64 { return base_case_pair(0x4Bu32, c) }
+    if c >= 0x1E36u64 && c <= 0x1E3Du64 { return base_case_pair(0x4Cu32, c) }
+    if c >= 0x1E3Eu64 && c <= 0x1E43u64 { return base_case_pair(0x4Du32, c) }
+    if c >= 0x1E44u64 && c <= 0x1E4Bu64 { return base_case_pair(0x4Eu32, c) }
+    if c >= 0x1E4Cu64 && c <= 0x1E53u64 { return base_case_pair(0x4Fu32, c) }
+    if c >= 0x1E54u64 && c <= 0x1E57u64 { return base_case_pair(0x50u32, c) }
+    if c >= 0x1E58u64 && c <= 0x1E5Fu64 { return base_case_pair(0x52u32, c) }
+    if c >= 0x1E60u64 && c <= 0x1E69u64 { return base_case_pair(0x53u32, c) }
+    if c >= 0x1E6Au64 && c <= 0x1E71u64 { return base_case_pair(0x54u32, c) }
+    if c >= 0x1E72u64 && c <= 0x1E7Bu64 { return base_case_pair(0x55u32, c) }
+    if c >= 0x1E7Cu64 && c <= 0x1E7Fu64 { return base_case_pair(0x56u32, c) }
+    if c >= 0x1E80u64 && c <= 0x1E89u64 { return base_case_pair(0x57u32, c) }
+    if c >= 0x1E8Au64 && c <= 0x1E8Du64 { return base_case_pair(0x58u32, c) }
+    if c >= 0x1E8Eu64 && c <= 0x1E8Fu64 { return base_case_pair(0x59u32, c) }
+    if c >= 0x1E90u64 && c <= 0x1E95u64 { return base_case_pair(0x5Au32, c) }
+    c.to_u32()
+}
+
+fn base_letter(cp: u32) -> u32 {
+    let c0 = cp.to_u64();
+    if c0 >= 0x1E00u64 && c0 <= 0x1EFFu64 { return base_latin_additional(c0) }
+    let c = cp.to_u64();
+    if c >= 0xC0u64 && c <= 0xC5u64 { return 0x41u32 }
+    if c == 0xC7u64 { return 0x43u32 }
+    if c >= 0xC8u64 && c <= 0xCBu64 { return 0x45u32 }
+    if c >= 0xCCu64 && c <= 0xCFu64 { return 0x49u32 }
+    if c == 0xD0u64 { return 0x44u32 }
+    if c == 0xD1u64 { return 0x4Eu32 }
+    if (c >= 0xD2u64 && c <= 0xD6u64) || c == 0xD8u64 { return 0x4Fu32 }
+    if c >= 0xD9u64 && c <= 0xDCu64 { return 0x55u32 }
+    if c == 0xDDu64 { return 0x59u32 }
+    if c >= 0xE0u64 && c <= 0xE5u64 { return 0x61u32 }
+    if c == 0xE7u64 { return 0x63u32 }
+    if c >= 0xE8u64 && c <= 0xEBu64 { return 0x65u32 }
+    if c >= 0xECu64 && c <= 0xEFu64 { return 0x69u32 }
+    if c == 0xF0u64 { return 0x64u32 }
+    if c == 0xF1u64 { return 0x6Eu32 }
+    if (c >= 0xF2u64 && c <= 0xF6u64) || c == 0xF8u64 { return 0x6Fu32 }
+    if c >= 0xF9u64 && c <= 0xFCu64 { return 0x75u32 }
+    if c == 0xFDu64 || c == 0xFFu64 { return 0x79u32 }
+    // Latin Extended-A accented letters.
+    if c == 0x100u64 || c == 0x101u64 || c == 0x102u64 || c == 0x103u64 { return if (c & 1u64) == 0u64 { 0x41u32 } else { 0x61u32 } }
+    if c == 0x104u64 || c == 0x105u64 { return if (c & 1u64) == 0u64 { 0x41u32 } else { 0x61u32 } }
+    if c >= 0x106u64 && c <= 0x10Du64 { return if (c & 1u64) == 0u64 { 0x43u32 } else { 0x63u32 } }
+    if c == 0x10Eu64 || c == 0x10Fu64 || c == 0x110u64 || c == 0x111u64 { return if (c & 1u64) == 0u64 { 0x44u32 } else { 0x64u32 } }
+    if c >= 0x112u64 && c <= 0x11Bu64 { return if (c & 1u64) == 0u64 { 0x45u32 } else { 0x65u32 } }
+    if c >= 0x11Cu64 && c <= 0x123u64 { return if (c & 1u64) == 0u64 { 0x47u32 } else { 0x67u32 } }
+    if c >= 0x124u64 && c <= 0x127u64 { return if (c & 1u64) == 0u64 { 0x48u32 } else { 0x68u32 } }
+    if c >= 0x128u64 && c <= 0x12Fu64 { return if (c & 1u64) == 0u64 { 0x49u32 } else { 0x69u32 } }
+    if c == 0x130u64 { return 0x49u32 }
+    if c == 0x131u64 { return 0x69u32 }
+    if c == 0x132u64 { return 0x49u32 }
+    if c == 0x133u64 { return 0x69u32 }
+    if c == 0x134u64 || c == 0x135u64 { return if (c & 1u64) == 0u64 { 0x4Au32 } else { 0x6Au32 } }
+    if c == 0x136u64 || c == 0x137u64 { return if (c & 1u64) == 0u64 { 0x4Bu32 } else { 0x6Bu32 } }
+    if c >= 0x139u64 && c <= 0x142u64 {
+        if c == 0x13Fu64 || c == 0x140u64 { return if c == 0x13Fu64 { 0x4Cu32 } else { 0x6Cu32 } }
+        if c == 0x141u64 || c == 0x142u64 { return if c == 0x141u64 { 0x4Cu32 } else { 0x6Cu32 } }
+        return if (c & 1u64) == 1u64 { 0x4Cu32 } else { 0x6Cu32 }
+    }
+    if c >= 0x143u64 && c <= 0x148u64 { return if (c & 1u64) == 1u64 { 0x4Eu32 } else { 0x6Eu32 } }
+    if c >= 0x14Cu64 && c <= 0x151u64 { return if (c & 1u64) == 0u64 { 0x4Fu32 } else { 0x6Fu32 } }
+    if c == 0x152u64 { return 0x4Fu32 }
+    if c == 0x153u64 { return 0x6Fu32 }
+    if c >= 0x154u64 && c <= 0x159u64 { return if (c & 1u64) == 0u64 { 0x52u32 } else { 0x72u32 } }
+    if c >= 0x15Au64 && c <= 0x161u64 { return if (c & 1u64) == 0u64 { 0x53u32 } else { 0x73u32 } }
+    if c >= 0x162u64 && c <= 0x167u64 { return if (c & 1u64) == 0u64 { 0x54u32 } else { 0x74u32 } }
+    if c >= 0x168u64 && c <= 0x173u64 { return if (c & 1u64) == 0u64 { 0x55u32 } else { 0x75u32 } }
+    if c == 0x174u64 || c == 0x175u64 { return if (c & 1u64) == 0u64 { 0x57u32 } else { 0x77u32 } }
+    if c == 0x176u64 || c == 0x177u64 { return if (c & 1u64) == 0u64 { 0x59u32 } else { 0x79u32 } }
+    if c == 0x178u64 { return 0x59u32 }
+    if c >= 0x179u64 && c <= 0x17Eu64 { return if (c & 1u64) == 1u64 { 0x5Au32 } else { 0x7Au32 } }
+    if c == 0x17Fu64 { return 0x73u32 }
+    // Greek tonos / dialytika.
+    if c == 0x386u64 { return 0x391u32 }
+    if c == 0x388u64 { return 0x395u32 }
+    if c == 0x389u64 { return 0x397u32 }
+    if c == 0x38Au64 || c == 0x3AAu64 { return 0x399u32 }
+    if c == 0x38Cu64 { return 0x39Fu32 }
+    if c == 0x38Eu64 || c == 0x3ABu64 { return 0x3A5u32 }
+    if c == 0x38Fu64 { return 0x3A9u32 }
+    if c == 0x3ACu64 { return 0x3B1u32 }
+    if c == 0x3ADu64 { return 0x3B5u32 }
+    if c == 0x3AEu64 { return 0x3B7u32 }
+    if c == 0x3AFu64 || c == 0x390u64 || c == 0x3CAu64 { return 0x3B9u32 }
+    if c == 0x3B0u64 || c == 0x3CBu64 { return 0x3C5u32 }
+    if c == 0x3C2u64 { return 0x3C3u32 }
+    if c == 0x3CCu64 { return 0x3BFu32 }
+    if c == 0x3CDu64 { return 0x3C5u32 }
+    if c == 0x3CEu64 { return 0x3C9u32 }
+    // Cyrillic breve/diaeresis.
+    if c == 0x401u64 { return 0x415u32 }
+    if c == 0x419u64 || c == 0x40Du64 { return 0x418u32 }
+    if c == 0x451u64 { return 0x435u32 }
+    if c == 0x439u64 || c == 0x45Du64 { return 0x438u32 }
+    cp
+}
+
+fn fold_char(cp: u32, flags: u64) -> (u64, u64) {
+    let ci = (flags & 1u64) != 0u64;
+    let diacritic = (flags & 2u64) != 0u64;
+    if diacritic {
+        if is_combining_impl(cp.to_u64()) { return (0u64, 0u64) }
+        let base = base_letter(cp);
+        if ci { return fold_map(base) }
+        return (pack_slots(base, 0u32, 0u32), 1u64)
+    }
+    if ci { return fold_map(cp) }
+    (pack_slots(cp, 0u32, 0u32), 1u64)
+}
+
+fn fold_string(mut ws: [u8], base: u64, data: [u8], flags: u64) -> u64 {
+    let at = 0u64;
+    let count = 0u64;
+    while at < data.len() && count < FOLD_CAP {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        let m = fold_char(r.0, flags);
+        let k = 0u64;
+        while k < m.1 && count < FOLD_CAP {
+            ws_put_u32(mut ws, base + count * 4u64, slot_at(m.0, k));
+            count = count + 1u64;
+            k = k + 1u64;
+        }
+    }
+    count
+}
+
+fn digit_value(cp: u32) -> u32 {
+    let c = cp.to_u64();
+    if c >= 48u64 && c <= 57u64 { return (c - 48u64).to_u32() }
+    if c >= 0x660u64 && c <= 0x669u64 { return (c - 0x660u64).to_u32() }
+    if c >= 0x6F0u64 && c <= 0x6F9u64 { return (c - 0x6F0u64).to_u32() }
+    if c >= 0xFF10u64 && c <= 0xFF19u64 { return (c - 0xFF10u64).to_u32() }
+    99u32
+}
+
+// Compare two UTF-8 strings.
+// flags: 1 = case-insensitive, 2 = diacritic-insensitive, 4 = numeric-aware.
+@export("compare_str")
+pub fn compare_str(mut ws: [u8], a: [u8], b: [u8], flags: u64) -> i64 {
+    let na = fold_string(mut ws, FOLD_A_BASE, a, flags);
+    let nb = fold_string(mut ws, FOLD_B_BASE, b, flags);
+    let numeric = (flags & 4u64) != 0u64;
+    let i = 0u64;
+    let j = 0u64;
+    while i < na && j < nb {
+        let ca = ws_get_u32(ws, FOLD_A_BASE + i * 4u64);
+        let cb = ws_get_u32(ws, FOLD_B_BASE + j * 4u64);
+        if numeric && digit_value(ca) < 10u32 && digit_value(cb) < 10u32 {
+            let ia = i;
+            let ja = j;
+            while ia < na && digit_value(ws_get_u32(ws, FOLD_A_BASE + ia * 4u64)) < 10u32 { ia = ia + 1u64 }
+            while ja < nb && digit_value(ws_get_u32(ws, FOLD_B_BASE + ja * 4u64)) < 10u32 { ja = ja + 1u64 }
+            let sa = i;
+            let sb = j;
+            while sa < ia && digit_value(ws_get_u32(ws, FOLD_A_BASE + sa * 4u64)) == 0u32 { sa = sa + 1u64 }
+            while sb < ja && digit_value(ws_get_u32(ws, FOLD_B_BASE + sb * 4u64)) == 0u32 { sb = sb + 1u64 }
+            let la = ia - sa;
+            let lb = ja - sb;
+            if la != lb {
+                if la < lb { return -1 } else { return 1 }
+            }
+            let ka = sa;
+            let kb = sb;
+            while ka < ia {
+                let da = digit_value(ws_get_u32(ws, FOLD_A_BASE + ka * 4u64));
+                let db = digit_value(ws_get_u32(ws, FOLD_B_BASE + kb * 4u64));
+                if da != db {
+                    if da < db { return -1 } else { return 1 }
+                }
+                ka = ka + 1u64;
+                kb = kb + 1u64;
+            }
+            i = ia;
+            j = ja;
+            continue
+        }
+        if ca != cb {
+            if ca < cb { return -1 } else { return 1 }
+        }
+        i = i + 1u64;
+        j = j + 1u64;
+    }
+    if i < na { return 1 }
+    if j < nb { return -1 }
+    0i64
+}
+
+// Remove combining marks and precomposed diacritics (case preserving).
+@export("strip_diacritics")
+pub fn strip_diacritics(data: [u8], mut out: [u8]) -> u32 {
+    let at = 0u64;
+    let pos = 0u64;
+    while at < data.len() {
+        let r = utf8_next(data, at);
+        if r.1 == 0u64 { break }
+        at = at + r.1;
+        if is_combining_impl(r.0.to_u64()) { continue }
+        pos = out_put_cp(mut out, pos, base_letter(r.0));
+    }
+    pos.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching
+
+fn glob_class_end(pat: [u8], pi: u64) -> u64 {
+    if pi >= pat.len() || pat[pi] != 91u8 { return 0u64 }
+    let i = pi + 1u64;
+    if i < pat.len() && (pat[i] == 33u8 || pat[i] == 94u8) { i = i + 1u64 }
+    if i < pat.len() && pat[i] == 93u8 { i = i + 1u64 }
+    while i < pat.len() {
+        if pat[i] == 92u8 && i + 1u64 < pat.len() {
+            let r = utf8_next(pat, i + 1u64);
+            i = i + 1u64 + (if r.1 == 0u64 { 1u64 } else { r.1 });
+            continue
+        }
+        if pat[i] == 93u8 { return i + 1u64 }
+        let r = utf8_next(pat, i);
+        i = i + (if r.1 == 0u64 { 1u64 } else { r.1 });
+    }
+    0u64
+}
+
+fn glob_token_len(pat: [u8], pi: u64) -> u64 {
+    if pi >= pat.len() { return 0u64 }
+    let c = pat[pi];
+    if c == 92u8 && pi + 1u64 < pat.len() {
+        let r = utf8_next(pat, pi + 1u64);
+        return 1u64 + (if r.1 == 0u64 { 1u64 } else { r.1 })
+    }
+    if c == 91u8 {
+        let e = glob_class_end(pat, pi);
+        if e > pi { return e - pi }
+        return 1u64
+    }
+    if c < 0x80u8 { return 1u64 }
+    let r = utf8_next(pat, pi);
+    if r.1 == 0u64 { 1u64 } else { r.1 }
+}
+
+fn glob_cp_in_range(lo: u32, hi: u32, cp: u32, icase: bool) -> bool {
+    if cp >= lo && cp <= hi { return true }
+    if icase {
+        let l = simple_lower(cp);
+        if l >= lo && l <= hi { return true }
+        let u = simple_upper(cp);
+        if u >= lo && u <= hi { return true }
+    }
+    false
+}
+
+fn glob_class_match(pat: [u8], pi: u64, end: u64, cp: u32, icase: bool) -> bool {
+    let i = pi + 1u64;
+    let stop = if end > 0u64 { end - 1u64 } else { pat.len() };
+    let negate = false;
+    if i < stop && (pat[i] == 33u8 || pat[i] == 94u8) {
+        negate = true;
+        i = i + 1u64
+    }
+    let hit = false;
+    while i < stop {
+        let item_cp = 0u32;
+        let have = true;
+        if pat[i] == 92u8 && i + 1u64 < stop {
+            let r = utf8_next(pat, i + 1u64);
+            item_cp = r.0;
+            i = i + 1u64 + (if r.1 == 0u64 { 1u64 } else { r.1 });
+        } else {
+            let r = utf8_next(pat, i);
+            item_cp = r.0;
+            i = i + (if r.1 == 0u64 { 1u64 } else { r.1 });
+        };
+        if have && i < stop && pat[i] == 45u8 && i + 1u64 < stop {
+            let r2 = utf8_next(pat, i + 1u64);
+            let hi_cp = r2.0;
+            i = i + 1u64 + (if r2.1 == 0u64 { 1u64 } else { r2.1 });
+            if glob_cp_in_range(item_cp, hi_cp, cp, icase) { hit = true; break }
+        } else if have && glob_cp_in_range(item_cp, item_cp, cp, icase) {
+            hit = true;
+            break
+        }
+    }
+    if negate { !hit } else { hit }
+}
+
+fn glob_token_match(pat: [u8], pi: u64, cp: u32, icase: bool) -> bool {
+    if pi >= pat.len() { return false }
+    let c = pat[pi];
+    if c == 63u8 { return true }
+    if c == 91u8 {
+        let end = glob_class_end(pat, pi);
+        if end == 0u64 {
+            return if icase { simple_lower(cp) == 91u32 } else { cp == 91u32 }
+        }
+        return glob_class_match(pat, pi, end, cp, icase)
+    }
+    if c == 92u8 && pi + 1u64 < pat.len() {
+        let r = utf8_next(pat, pi + 1u64);
+        if r.0 == cp { return true }
+        if icase && simple_lower(r.0) == simple_lower(cp) { return true }
+        return false
+    }
+    let r = utf8_next(pat, pi);
+    if r.0 == cp { return true }
+    if icase && simple_lower(r.0) == simple_lower(cp) { return true }
+    false
+}
+
+fn glob_match_impl(pattern: [u8], text: [u8], flags: u64) -> bool {
+    let icase = (flags & 1u64) != 0u64;
+    let pathname = (flags & 2u64) != 0u64;
+    let pi = 0u64;
+    let ti = 0u64;
+    let star_pi = U64_MAX;
+    let star_ti = 0u64;
+    let star_glob = false;
+    let plen = pattern.len();
+    let tlen = text.len();
+    let steps = 0u64;
+    while ti < tlen {
+        steps = steps + 1u64;
+        if steps > 1048576u64 { return false }
+        if pi < plen && pattern[pi] == 42u8 {
+            // Consecutive ** acts as a path-crossing globstar.
+            if pathname && pi + 1u64 < plen && pattern[pi + 1u64] == 42u8 {
+                star_glob = true;
+                star_pi = pi + 1u64;
+                star_ti = ti;
+                pi = pi + 2u64;
+            } else {
+                star_glob = false;
+                star_pi = pi;
+                star_ti = ti;
+                pi = pi + 1u64;
+            }
+            continue
+        }
+        let rt = utf8_next(text, ti);
+        if pi < plen && glob_token_match(pattern, pi, rt.0, icase) {
+            let tl = glob_token_len(pattern, pi);
+            pi = pi + (if tl == 0u64 { 1u64 } else { tl });
+            ti = ti + (if rt.1 == 0u64 { 1u64 } else { rt.1 });
+            continue
+        }
+        if star_pi != U64_MAX {
+            if star_ti >= tlen { return false }
+            let rs = utf8_next(text, star_ti);
+            if pathname && !star_glob && rs.0 == 47u32 { return false }
+            star_ti = star_ti + (if rs.1 == 0u64 { 1u64 } else { rs.1 });
+            ti = star_ti;
+            pi = star_pi + 1u64;
+            continue
+        }
+        return false
+    }
+    while pi < plen && pattern[pi] == 42u8 { pi = pi + 1u64 }
+    pi == plen
+}
+
+@export("glob_match")
+pub fn glob_match(pattern: [u8], text: [u8]) -> bool {
+    glob_match_impl(pattern, text, 0u64)
+}
+
+// flags: 1 = case-insensitive, 2 = pathname (* does not cross '/')
+@export("glob_match_flags")
+pub fn glob_match_flags(pattern: [u8], text: [u8], flags: u64) -> bool {
+    glob_match_impl(pattern, text, flags)
+}
+
+// ---------------------------------------------------------------------------
+// Backtracking regex engine
+
+const NK_EMPTY: u32 = 0u32;
+const NK_CHAR: u32 = 1u32;
+const NK_ANY: u32 = 2u32;
+const NK_CLASS: u32 = 3u32;
+const NK_BOL: u32 = 4u32;
+const NK_EOL: u32 = 5u32;
+const NK_CONCAT: u32 = 6u32;
+const NK_ALT: u32 = 7u32;
+const NK_GROUP: u32 = 8u32;
+const NK_STAR: u32 = 9u32;
+const NK_PLUS: u32 = 10u32;
+const NK_OPT: u32 = 11u32;
+const NK_REPEAT: u32 = 12u32;
+const NK_BOUNDARY: u32 = 13u32;
+const NK_SEQ: u32 = 14u32;
+
+const OP_CHAR: u32 = 1u32;
+const OP_ANY: u32 = 2u32;
+const OP_CLASS: u32 = 3u32;
+const OP_BOL: u32 = 4u32;
+const OP_EOL: u32 = 5u32;
+const OP_SPLIT: u32 = 6u32;
+const OP_JMP: u32 = 7u32;
+const OP_SAVE: u32 = 8u32;
+const OP_MATCH: u32 = 9u32;
+const OP_BOUNDARY: u32 = 10u32;
+
+const REPEAT_UNBOUNDED: u64 = 4294967295u64;
+
+fn ast_new(mut ws: [u8], kind: u32, a: u32, b: u32, c: u32, d: u32) -> u64 {
+    let n = meta_get(ws, META_AST);
+    if n >= AST_CAP {
+        meta_set(mut ws, META_ERROR, 1u64);
+        return 0u64
+    }
+    let p = AST_BASE + n * AST_SIZE;
+    ws_put_u32(mut ws, p, kind);
+    ws_put_u32(mut ws, p + 4u64, a);
+    ws_put_u32(mut ws, p + 8u64, b);
+    ws_put_u32(mut ws, p + 12u64, c);
+    ws_put_u32(mut ws, p + 16u64, d);
+    meta_set(mut ws, META_AST, n + 1u64);
+    n
+}
+
+fn ast_kind(ws: [u8], node: u64) -> u32 { ws_get_u32(ws, AST_BASE + node * AST_SIZE) }
+fn ast_a(ws: [u8], node: u64) -> u64 { ws_get_u32(ws, AST_BASE + node * AST_SIZE + 4u64).to_u64() }
+fn ast_b(ws: [u8], node: u64) -> u64 { ws_get_u32(ws, AST_BASE + node * AST_SIZE + 8u64).to_u64() }
+fn ast_c(ws: [u8], node: u64) -> u64 { ws_get_u32(ws, AST_BASE + node * AST_SIZE + 12u64).to_u64() }
+fn ast_d(ws: [u8], node: u64) -> u64 { ws_get_u32(ws, AST_BASE + node * AST_SIZE + 16u64).to_u64() }
+fn ast_set_b(mut ws: [u8], node: u64, v: u32) {
+    ws_put_u32(mut ws, AST_BASE + node * AST_SIZE + 8u64, v);
+}
+
+fn range_add(mut ws: [u8], lo: u32, hi: u32) {
+    let n = meta_get(ws, META_RANGE);
+    if n >= RANGE_CAP {
+        meta_set(mut ws, META_ERROR, 1u64);
+        return
+    }
+    let p = RANGE_BASE + n * RANGE_SIZE;
+    ws_put_u32(mut ws, p, lo);
+    ws_put_u32(mut ws, p + 4u64, hi);
+    meta_set(mut ws, META_RANGE, n + 1u64);
+}
+
+fn add_space_ranges(mut ws: [u8]) {
+    range_add(mut ws, 9u32, 13u32);
+    range_add(mut ws, 32u32, 32u32);
+    range_add(mut ws, 0xA0u32, 0xA0u32);
+    range_add(mut ws, 0x1680u32, 0x1680u32);
+    range_add(mut ws, 0x2000u32, 0x200Au32);
+    range_add(mut ws, 0x2028u32, 0x2029u32);
+    range_add(mut ws, 0x202Fu32, 0x202Fu32);
+    range_add(mut ws, 0x205Fu32, 0x205Fu32);
+    range_add(mut ws, 0x3000u32, 0x3000u32);
+}
+
+fn add_word_ranges(mut ws: [u8]) {
+    range_add(mut ws, 48u32, 57u32);
+    range_add(mut ws, 65u32, 90u32);
+    range_add(mut ws, 95u32, 95u32);
+    range_add(mut ws, 97u32, 122u32);
+}
+
+fn add_shorthand_ranges(mut ws: [u8], which: u8, negate: bool) {
+    if which == 100u8 || which == 68u8 {
+        if negate || which == 68u8 {
+            range_add(mut ws, 0u32, 47u32);
+            range_add(mut ws, 58u32, 0x10FFFFu32);
+        } else {
+            range_add(mut ws, 48u32, 57u32);
+        }
+    } else if which == 119u8 || which == 87u8 {
+        if negate || which == 87u8 {
+            range_add(mut ws, 0u32, 47u32);
+            range_add(mut ws, 58u32, 64u32);
+            range_add(mut ws, 91u32, 94u32);
+            range_add(mut ws, 96u32, 96u32);
+            range_add(mut ws, 123u32, 0x10FFFFu32);
+        } else {
+            add_word_ranges(mut ws);
+        }
+    } else if which == 115u8 || which == 83u8 {
+        if negate || which == 83u8 {
+            range_add(mut ws, 0u32, 8u32);
+            range_add(mut ws, 14u32, 31u32);
+            range_add(mut ws, 33u32, 0x9Fu32);
+            range_add(mut ws, 0xA1u32, 0x167Fu32);
+            range_add(mut ws, 0x1681u32, 0x1FFFu32);
+            range_add(mut ws, 0x200Bu32, 0x2027u32);
+            range_add(mut ws, 0x202Au32, 0x202Eu32);
+            range_add(mut ws, 0x2030u32, 0x205Eu32);
+            range_add(mut ws, 0x2060u32, 0x2FFFu32);
+            range_add(mut ws, 0x3001u32, 0x10FFFFu32);
+        } else {
+            add_space_ranges(mut ws);
+        }
+    }
+}
+
+fn parse_brace_quantifier(pat: [u8], p: u64) -> (u64, u64, u64, bool) {
+    let i = p + 1u64;
+    let min = 0u64;
+    let digits = 0u64;
+    while i < pat.len() && pat[i] >= 48u8 && pat[i] <= 57u8 && digits < 4u64 {
+        min = min * 10u64 + (pat[i] - 48u8).to_u64();
+        i = i + 1u64;
+        digits = digits + 1u64;
+    }
+    if digits == 0u64 { return (0u64, 0u64, 0u64, false) }
+    if i < pat.len() && pat[i] == 125u8 {
+        if min > 256u64 { return (0u64, 0u64, 0u64, false) }
+        return (min, min, i + 1u64, true)
+    }
+    if i >= pat.len() || pat[i] != 44u8 { return (0u64, 0u64, 0u64, false) }
+    i = i + 1u64;
+    if i < pat.len() && pat[i] == 125u8 {
+        if min > 256u64 { return (0u64, 0u64, 0u64, false) }
+        return (min, REPEAT_UNBOUNDED, i + 1u64, true)
+    }
+    let max = 0u64;
+    let mdigits = 0u64;
+    while i < pat.len() && pat[i] >= 48u8 && pat[i] <= 57u8 && mdigits < 4u64 {
+        max = max * 10u64 + (pat[i] - 48u8).to_u64();
+        i = i + 1u64;
+        mdigits = mdigits + 1u64;
+    }
+    if mdigits == 0u64 || i >= pat.len() || pat[i] != 125u8 { return (0u64, 0u64, 0u64, false) }
+    if max > 256u64 || max < min { return (0u64, 0u64, 0u64, false) }
+    (min, max, i + 1u64, true)
+}
+
+fn hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+    else { 256u64 }
+}
+
+fn parse_class_atom(mut ws: [u8], pat: [u8], at: u64) -> (u64, u64, bool) {
+    if at >= pat.len() { return (0u64, at, false) }
+    if pat[at] == 92u8 && at + 1u64 < pat.len() {
+        let c = pat[at + 1u64];
+        if c == 100u8 || c == 119u8 || c == 115u8 {
+            add_shorthand_ranges(mut ws, c, false);
+            return (0u64, at + 2u64, false)
+        }
+        if c == 68u8 || c == 87u8 || c == 83u8 {
+            add_shorthand_ranges(mut ws, c, false);
+            return (0u64, at + 2u64, false)
+        }
+        if c == 110u8 { return (10u64, at + 2u64, true) }
+        if c == 114u8 { return (13u64, at + 2u64, true) }
+        if c == 116u8 { return (9u64, at + 2u64, true) }
+        if c == 102u8 { return (12u64, at + 2u64, true) }
+        if c == 118u8 { return (11u64, at + 2u64, true) }
+        if c == 48u8 { return (0u64, at + 2u64, true) }
+        if c == 120u8 && at + 3u64 < pat.len() {
+            let h1 = hex_value(pat[at + 2u64]);
+            let h2 = hex_value(pat[at + 3u64]);
+            if h1 < 16u64 && h2 < 16u64 {
+                return ((h1 * 16u64 + h2), at + 4u64, true)
+            }
+        }
+        let r = utf8_next(pat, at + 1u64);
+        return (r.0.to_u64(), at + 1u64 + (if r.1 == 0u64 { 1u64 } else { r.1 }), true)
+    }
+    let r = utf8_next(pat, at);
+    (r.0.to_u64(), at + (if r.1 == 0u64 { 1u64 } else { r.1 }), true)
+}
+
+fn parse_class(mut ws: [u8], pat: [u8], pos: u64) -> (u64, u64) {
+    let i = pos + 1u64;
+    let negate = false;
+    if i < pat.len() && pat[i] == 94u8 {
+        negate = true;
+        i = i + 1u64
+    }
+    let start = meta_get(ws, META_RANGE);
+    if i < pat.len() && pat[i] == 93u8 && i + 1u64 < pat.len() {
+        range_add(mut ws, 93u32, 93u32);
+        i = i + 1u64
+    }
+    let closed = false;
+    while i < pat.len() && meta_get(ws, META_ERROR) == 0u64 {
+        if pat[i] == 93u8 {
+            closed = true;
+            i = i + 1u64;
+            break
+        }
+        let r = parse_class_atom(mut ws, pat, i);
+        if r.1 <= i {
+            meta_set(mut ws, META_ERROR, 1u64);
+            break
+        }
+        if !r.2 {
+            i = r.1;
+            continue
+        }
+        let lo = r.0.to_u32();
+        if r.1 + 1u64 < pat.len() && pat[r.1] == 45u8 && pat[r.1 + 1u64] != 93u8 {
+            let r2 = parse_class_atom(mut ws, pat, r.1 + 1u64);
+            if r2.2 {
+                let hi = r2.0.to_u32();
+                if lo <= hi { range_add(mut ws, lo, hi) } else { range_add(mut ws, hi, lo) }
+                i = r2.1;
+                continue
+            }
+            range_add(mut ws, lo, lo);
+            range_add(mut ws, 45u32, 45u32);
+            i = r.1 + 1u64;
+            continue
+        }
+        range_add(mut ws, lo, lo);
+        i = r.1
+    }
+    if !closed { meta_set(mut ws, META_ERROR, 1u64) }
+    let count = meta_get(ws, META_RANGE) - start;
+    let node = ast_new(mut ws, NK_CLASS, start.to_u32(), count.to_u32(), if negate { 1u32 } else { 0u32 }, 0u32);
+    (node, i)
+}
+
+fn parse_escape_atom(mut ws: [u8], pat: [u8], pos: u64) -> (u64, u64) {
+    if pos + 1u64 >= pat.len() {
+        return (ast_new(mut ws, NK_CHAR, 92u32, 0u32, 0u32, 0u32), pos + 1u64)
+    }
+    let p = pos + 1u64;
+    let c = pat[p];
+    if c == 100u8 || c == 119u8 || c == 115u8 || c == 68u8 || c == 87u8 || c == 83u8 {
+        let start = meta_get(ws, META_RANGE);
+        add_shorthand_ranges(mut ws, c, false);
+        let count = meta_get(ws, META_RANGE) - start;
+        let node = ast_new(mut ws, NK_CLASS, start.to_u32(), count.to_u32(), 0u32, 0u32);
+        return (node, p + 1u64)
+    }
+    if c == 98u8 || c == 66u8 {
+        let node = ast_new(mut ws, NK_BOUNDARY, if c == 98u8 { 1u32 } else { 0u32 }, 0u32, 0u32, 0u32);
+        return (node, p + 1u64)
+    }
+    if c == 110u8 { return (ast_new(mut ws, NK_CHAR, 10u32, 0, 0, 0), p + 1u64) }
+    if c == 114u8 { return (ast_new(mut ws, NK_CHAR, 13u32, 0, 0, 0), p + 1u64) }
+    if c == 116u8 { return (ast_new(mut ws, NK_CHAR, 9u32, 0, 0, 0), p + 1u64) }
+    if c == 102u8 { return (ast_new(mut ws, NK_CHAR, 12u32, 0, 0, 0), p + 1u64) }
+    if c == 118u8 { return (ast_new(mut ws, NK_CHAR, 11u32, 0, 0, 0), p + 1u64) }
+    if c == 48u8 { return (ast_new(mut ws, NK_CHAR, 0u32, 0, 0, 0), p + 1u64) }
+    if c == 120u8 && p + 2u64 < pat.len() {
+        let h1 = hex_value(pat[p + 1u64]);
+        let h2 = hex_value(pat[p + 2u64]);
+        if h1 < 16u64 && h2 < 16u64 {
+            let cp = (h1 * 16u64 + h2).to_u32();
+            return (ast_new(mut ws, NK_CHAR, cp, 0u32, 0u32, 0u32), p + 3u64)
+        }
+    }
+    let r = utf8_next(pat, p);
+    let node = ast_new(mut ws, NK_CHAR, r.0, 0u32, 0u32, 0u32);
+    (node, p + (if r.1 == 0u64 { 1u64 } else { r.1 }))
+}
+
+fn parse_atom(mut ws: [u8], pat: [u8], pos: u64) -> (u64, u64) {
+    if pos >= pat.len() {
+        return (ast_new(mut ws, NK_EMPTY, 0u32, 0u32, 0u32, 0u32), pos)
+    }
+    let c = pat[pos];
+    if c == 40u8 {
+        let p = pos + 1u64;
+        let group_no = 0u32;
+        let capturing = true;
+        if p + 1u64 < pat.len() && pat[p] == 63u8 && pat[p + 1u64] == 58u8 {
+            capturing = false;
+            p = p + 2u64
+        }
+        if capturing {
+            let g = meta_get(ws, META_GROUP) + 1u64;
+            meta_set(mut ws, META_GROUP, g);
+            if g > MAX_GROUPS {
+                meta_set(mut ws, META_ERROR, 1u64);
+                return (0u64, p)
+            }
+            group_no = g.to_u32()
+        }
+        let r = parse_alt(mut ws, pat, p);
+        let p2 = r.1;
+        if p2 >= pat.len() || pat[p2] != 41u8 {
+            meta_set(mut ws, META_ERROR, 1u64);
+            return (r.0, p2)
+        }
+        let node = ast_new(mut ws, NK_GROUP, r.0.to_u32(), group_no, 0u32, 0u32);
+        return (node, p2 + 1u64)
+    }
+    if c == 91u8 { return parse_class(mut ws, pat, pos) }
+    if c == 46u8 { return (ast_new(mut ws, NK_ANY, 0, 0, 0, 0), pos + 1u64) }
+    if c == 94u8 { return (ast_new(mut ws, NK_BOL, 0, 0, 0, 0), pos + 1u64) }
+    if c == 36u8 { return (ast_new(mut ws, NK_EOL, 0, 0, 0, 0), pos + 1u64) }
+    if c == 92u8 { return parse_escape_atom(mut ws, pat, pos) }
+    let r = utf8_next(pat, pos);
+    let node = ast_new(mut ws, NK_CHAR, r.0, 0u32, 0u32, 0u32);
+    (node, pos + (if r.1 == 0u64 { 1u64 } else { r.1 }))
+}
+
+fn parse_repeat(mut ws: [u8], pat: [u8], pos: u64) -> (u64, u64) {
+    let r = parse_atom(mut ws, pat, pos);
+    let node = r.0;
+    let p = r.1;
+    if p >= pat.len() || meta_get(ws, META_ERROR) != 0u64 { return (node, p) }
+    let c = pat[p];
+    if c == 42u8 || c == 43u8 || c == 63u8 {
+        let greedy = true;
+        let q = p + 1u64;
+        if q < pat.len() && pat[q] == 63u8 {
+            greedy = false;
+            q = q + 1u64
+        }
+        let kind = if c == 42u8 { NK_STAR } else if c == 43u8 { NK_PLUS } else { NK_OPT };
+        let wrapped = ast_new(mut ws, kind, node.to_u32(), if greedy { 1u32 } else { 0u32 }, 0u32, 0u32);
+        return (wrapped, q)
+    }
+    if c == 123u8 {
+        let q = parse_brace_quantifier(pat, p);
+        if q.3 {
+            let greedy = true;
+            let next = q.2;
+            let q2 = next;
+            if next < pat.len() && pat[next] == 63u8 {
+                greedy = false;
+                q2 = next + 1u64
+            }
+            let wrapped = ast_new(mut ws, NK_REPEAT, node.to_u32(), q.0.to_u32(), q.1.to_u32(), if greedy { 1u32 } else { 0u32 });
+            return (wrapped, q2)
+        }
+    }
+    (node, p)
+}
+
+fn seq_append(mut ws: [u8], head: u64, tail: u64, child: u64) -> (u64, u64) {
+    let cell = ast_new(mut ws, NK_SEQ, child.to_u32(), 0u32, 0u32, 0u32);
+    if head == U64_MAX { return (cell, cell) }
+    ast_set_b(mut ws, tail, (cell + 1u64).to_u32());
+    (head, cell)
+}
+
+fn parse_concat(mut ws: [u8], pat: [u8], pos: u64) -> (u64, u64) {
+    let p = pos;
+    let head = U64_MAX;
+    let tail = U64_MAX;
+    let count = 0u64;
+    while p < pat.len() && meta_get(ws, META_ERROR) == 0u64 {
+        let c = pat[p];
+        if c == 124u8 || c == 41u8 { break }
+        let r = parse_repeat(mut ws, pat, p);
+        if meta_get(ws, META_ERROR) != 0u64 { break }
+        if r.1 <= p { break }
+        let e = seq_append(mut ws, head, tail, r.0);
+        head = e.0;
+        tail = e.1;
+        count = count + 1u64;
+        p = r.1
+    }
+    if count == 0u64 {
+        return (ast_new(mut ws, NK_EMPTY, 0u32, 0u32, 0u32, 0u32), p)
+    }
+    if count == 1u64 { return (ast_a(ws, head), p) }
+    let node = ast_new(mut ws, NK_CONCAT, head.to_u32(), 0u32, 0u32, 0u32);
+    (node, p)
+}
+
+fn parse_alt(mut ws: [u8], pat: [u8], pos: u64) -> (u64, u64) {
+    let head = U64_MAX;
+    let tail = U64_MAX;
+    let count = 0u64;
+    let r = parse_concat(mut ws, pat, pos);
+    let p = r.1;
+    let e0 = seq_append(mut ws, head, tail, r.0);
+    head = e0.0;
+    tail = e0.1;
+    count = count + 1u64;
+    while p < pat.len() && pat[p] == 124u8 && meta_get(ws, META_ERROR) == 0u64 {
+        let r2 = parse_concat(mut ws, pat, p + 1u64);
+        let e = seq_append(mut ws, head, tail, r2.0);
+        head = e.0;
+        tail = e.1;
+        count = count + 1u64;
+        p = r2.1
+    }
+    if count == 1u64 { return (ast_a(ws, head), p) }
+    let node = ast_new(mut ws, NK_ALT, head.to_u32(), 0u32, 0u32, 0u32);
+    (node, p)
+}
+
+fn emit_instr(mut ws: [u8], op: u32, a: u32, b: u32, c: u32) -> u64 {
+    let pc = meta_get(ws, META_PROG);
+    if pc >= PROG_CAP {
+        meta_set(mut ws, META_ERROR, 1u64);
+        return pc
+    }
+    let p = PROG_BASE + pc * PROG_SIZE;
+    ws_put_u32(mut ws, p, op);
+    ws_put_u32(mut ws, p + 4u64, a);
+    ws_put_u32(mut ws, p + 8u64, b);
+    ws_put_u32(mut ws, p + 12u64, c);
+    meta_set(mut ws, META_PROG, pc + 1u64);
+    pc
+}
+
+fn patch_a(mut ws: [u8], pc: u64, value: u32) {
+    ws_put_u32(mut ws, PROG_BASE + pc * PROG_SIZE + 4u64, value);
+}
+
+fn patch_b(mut ws: [u8], pc: u64, value: u32) {
+    ws_put_u32(mut ws, PROG_BASE + pc * PROG_SIZE + 8u64, value);
+}
+
+fn emit_node(mut ws: [u8], node: u64) {
+    if meta_get(ws, META_ERROR) != 0u64 { return }
+    let kind = ast_kind(ws, node);
+    if kind == NK_EMPTY { return }
+    if kind == NK_CHAR {
+        emit_instr(mut ws, OP_CHAR, ast_a(ws, node).to_u32(), 0u32, 0u32);
+        return
+    }
+    if kind == NK_ANY {
+        emit_instr(mut ws, OP_ANY, 0u32, 0u32, 0u32);
+        return
+    }
+    if kind == NK_CLASS {
+        emit_instr(mut ws, OP_CLASS, ast_a(ws, node).to_u32(), ast_b(ws, node).to_u32(), ast_c(ws, node).to_u32());
+        return
+    }
+    if kind == NK_BOL {
+        emit_instr(mut ws, OP_BOL, 0u32, 0u32, 0u32);
+        return
+    }
+    if kind == NK_EOL {
+        emit_instr(mut ws, OP_EOL, 0u32, 0u32, 0u32);
+        return
+    }
+    if kind == NK_BOUNDARY {
+        emit_instr(mut ws, OP_BOUNDARY, ast_a(ws, node).to_u32(), 0u32, 0u32);
+        return
+    }
+    if kind == NK_GROUP {
+        let g = ast_b(ws, node).to_u32();
+        if g > 0u32 { emit_instr(mut ws, OP_SAVE, g * 2u32, 0u32, 0u32) }
+        emit_node(mut ws, ast_a(ws, node));
+        if g > 0u32 { emit_instr(mut ws, OP_SAVE, g * 2u32 + 1u32, 0u32, 0u32) }
+        return
+    }
+    if kind == NK_CONCAT {
+        let cell = ast_a(ws, node);
+        let guard = 0u64;
+        while cell != U64_MAX && guard < 4096u64 && meta_get(ws, META_ERROR) == 0u64 {
+            emit_node(mut ws, ast_a(ws, cell));
+            let next = ast_b(ws, cell);
+            if next == 0u64 { break }
+            cell = next - 1u64;
+            guard = guard + 1u64
+        }
+        return
+    }
+    if kind == NK_ALT {
+        emit_alt_chain(mut ws, ast_a(ws, node));
+        return
+    }
+    let child = ast_a(ws, node);
+    let greedy = ast_d(ws, node) != 0u64 || (kind != NK_REPEAT && ast_b(ws, node) != 0u64);
+    if kind == NK_STAR {
+        let split_pc = emit_instr(mut ws, OP_SPLIT, 0u32, 0u32, 0u32);
+        let body = meta_get(ws, META_PROG);
+        emit_node(mut ws, child);
+        emit_instr(mut ws, OP_JMP, split_pc.to_u32(), 0u32, 0u32);
+        let after = meta_get(ws, META_PROG);
+        if greedy {
+            patch_a(mut ws, split_pc, body.to_u32());
+            patch_b(mut ws, split_pc, after.to_u32());
+        } else {
+            patch_a(mut ws, split_pc, after.to_u32());
+            patch_b(mut ws, split_pc, body.to_u32());
+        }
+        return
+    }
+    if kind == NK_PLUS {
+        let body = meta_get(ws, META_PROG);
+        emit_node(mut ws, child);
+        let split_pc = emit_instr(mut ws, OP_SPLIT, 0u32, 0u32, 0u32);
+        let after = meta_get(ws, META_PROG);
+        if greedy {
+            patch_a(mut ws, split_pc, body.to_u32());
+            patch_b(mut ws, split_pc, after.to_u32());
+        } else {
+            patch_a(mut ws, split_pc, after.to_u32());
+            patch_b(mut ws, split_pc, body.to_u32());
+        }
+        return
+    }
+    if kind == NK_OPT {
+        let split_pc = emit_instr(mut ws, OP_SPLIT, 0u32, 0u32, 0u32);
+        let body = meta_get(ws, META_PROG);
+        emit_node(mut ws, child);
+        let after = meta_get(ws, META_PROG);
+        if greedy {
+            patch_a(mut ws, split_pc, body.to_u32());
+            patch_b(mut ws, split_pc, after.to_u32());
+        } else {
+            patch_a(mut ws, split_pc, after.to_u32());
+            patch_b(mut ws, split_pc, body.to_u32());
+        }
+        return
+    }
+    if kind == NK_REPEAT {
+        let min = ast_b(ws, node);
+        let max = ast_c(ws, node);
+        let g = ast_d(ws, node) != 0u64;
+        let k = 0u64;
+        while k < min && meta_get(ws, META_ERROR) == 0u64 {
+            emit_node(mut ws, child);
+            k = k + 1u64
+        }
+        if max == REPEAT_UNBOUNDED {
+            let split_pc = emit_instr(mut ws, OP_SPLIT, 0u32, 0u32, 0u32);
+            let body = meta_get(ws, META_PROG);
+            emit_node(mut ws, child);
+            emit_instr(mut ws, OP_JMP, split_pc.to_u32(), 0u32, 0u32);
+            let after = meta_get(ws, META_PROG);
+            if g {
+                patch_a(mut ws, split_pc, body.to_u32());
+                patch_b(mut ws, split_pc, after.to_u32());
+            } else {
+                patch_a(mut ws, split_pc, after.to_u32());
+                patch_b(mut ws, split_pc, body.to_u32());
+            }
+        } else if max > min {
+            let opt = max - min;
+            let j = 0u64;
+            while j < opt && meta_get(ws, META_ERROR) == 0u64 {
+                let split_pc = emit_instr(mut ws, OP_SPLIT, 0u32, 0u32, 0u32);
+                let body = meta_get(ws, META_PROG);
+                emit_node(mut ws, child);
+                let after = meta_get(ws, META_PROG);
+                if g {
+                    patch_a(mut ws, split_pc, body.to_u32());
+                    patch_b(mut ws, split_pc, after.to_u32());
+                } else {
+                    patch_a(mut ws, split_pc, after.to_u32());
+                    patch_b(mut ws, split_pc, body.to_u32());
+                }
+                j = j + 1u64
+            }
+        }
+        return
+    }
+}
+
+fn emit_alt_chain(mut ws: [u8], cell: u64) {
+    if meta_get(ws, META_ERROR) != 0u64 { return }
+    let child = ast_a(ws, cell);
+    let next_raw = ast_b(ws, cell);
+    if next_raw == 0u64 {
+        emit_node(mut ws, child);
+        return
+    }
+    let split_pc = emit_instr(mut ws, OP_SPLIT, 0u32, 0u32, 0u32);
+    let body = meta_get(ws, META_PROG);
+    patch_a(mut ws, split_pc, body.to_u32());
+    emit_node(mut ws, child);
+    let jmp_pc = emit_instr(mut ws, OP_JMP, 0u32, 0u32, 0u32);
+    let next_start = meta_get(ws, META_PROG);
+    patch_b(mut ws, split_pc, next_start.to_u32());
+    emit_alt_chain(mut ws, next_raw - 1u64);
+    let after = meta_get(ws, META_PROG);
+    patch_a(mut ws, jmp_pc, after.to_u32());
+}
+
+fn compile_pattern(mut ws: [u8], pat: [u8]) -> bool {
+    meta_reset(mut ws);
+    let r = parse_alt(mut ws, pat, 0u64);
+    if meta_get(ws, META_ERROR) != 0u64 { return false }
+    if r.1 != pat.len() { return false }
+    emit_instr(mut ws, OP_SAVE, 0u32, 0u32, 0u32);
+    emit_node(mut ws, r.0);
+    emit_instr(mut ws, OP_SAVE, 1u32, 0u32, 0u32);
+    emit_instr(mut ws, OP_MATCH, 0u32, 0u32, 0u32);
+    meta_get(ws, META_ERROR) == 0u64
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || b == 95u8 || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn class_cp_match(ws: [u8], range_start: u64, count: u64, negate: bool, cp: u32, icase: bool) -> bool {
+    let hit = false;
+    let l = simple_lower(cp);
+    let u = simple_upper(cp);
+    let k = 0u64;
+    while k < count {
+        let p = RANGE_BASE + (range_start + k) * RANGE_SIZE;
+        let lo = ws_get_u32(ws, p);
+        let hi = ws_get_u32(ws, p + 4u64);
+        if (cp >= lo && cp <= hi) {
+            hit = true;
+            break
+        }
+        if icase && ((l >= lo && l <= hi) || (u >= lo && u <= hi)) {
+            hit = true;
+            break
+        }
+        k = k + 1u64
+    }
+    if negate { !hit } else { hit }
+}
+
+fn vm_run(mut ws: [u8], text: [u8], flags: u64, start: u64, full: bool) -> bool {
+    let caps = [0u32; 34];
+    for k in 0..34u64 { caps[k] = 0xFFFFFFFFu32 };
+    let icase = (flags & 1u64) != 0u64;
+    let multiline = (flags & 2u64) != 0u64;
+    let dotall = (flags & 4u64) != 0u64;
+    let pc = 0u64;
+    let pos = start;
+    let sp = 0u64;
+    let steps = 0u64;
+    let running = true;
+    let matched = false;
+    while running && steps < 600000u64 {
+        steps = steps + 1u64;
+        let failed = false;
+        let done = false;
+        let next_pc = pc + 1u64;
+        let next_pos = pos;
+        if pc >= meta_get(ws, META_PROG) {
+            failed = true
+        } else {
+            let ip = PROG_BASE + pc * PROG_SIZE;
+            let op = ws_get_u32(ws, ip);
+            let a = ws_get_u32(ws, ip + 4u64);
+            let b = ws_get_u32(ws, ip + 8u64);
+            let c = ws_get_u32(ws, ip + 12u64);
+            if op == OP_CHAR {
+                if pos >= text.len() {
+                    failed = true
+                } else {
+                    let r = utf8_next(text, pos);
+                    let target = a;
+                    let ok = r.0 == target || (icase && simple_lower(r.0) == simple_lower(target));
+                    if ok { next_pos = pos + r.1 } else { failed = true }
+                }
+            } else if op == OP_ANY {
+                if pos >= text.len() {
+                    failed = true
+                } else {
+                    let r = utf8_next(text, pos);
+                    if !dotall && r.0 == 10u32 {
+                        failed = true
+                    } else {
+                        next_pos = pos + r.1
+                    }
+                }
+            } else if op == OP_CLASS {
+                if pos >= text.len() {
+                    failed = true
+                } else {
+                    let r = utf8_next(text, pos);
+                    if class_cp_match(ws, a.to_u64(), b.to_u64(), c != 0u32, r.0, icase) {
+                        next_pos = pos + r.1
+                    } else {
+                        failed = true
+                    }
+                }
+            } else if op == OP_BOL {
+                let ok = pos == 0u64 || (multiline && pos > 0u64 && text[pos - 1u64] == 10u8);
+                if !ok { failed = true }
+            } else if op == OP_EOL {
+                let ok = pos == text.len() || (multiline && pos < text.len() && text[pos] == 10u8);
+                if !ok { failed = true }
+            } else if op == OP_BOUNDARY {
+                let prev = pos > 0u64 && is_ascii_word_byte(text[pos - 1u64]);
+                let nxt = pos < text.len() && is_ascii_word_byte(text[pos]);
+                let boundary = prev != nxt;
+                let want = a != 0u32;
+                if boundary != want { failed = true }
+            } else if op == OP_SPLIT {
+                if sp >= CHOICE_CAP {
+                    failed = true
+                } else {
+                    let fp = CHOICE_BASE + sp * FRAME_SIZE;
+                    ws_put_u32(mut ws, fp, b);
+                    ws_put_u32(mut ws, fp + 4u64, pos.to_u32());
+                    for k in 0..34u64 {
+                        ws_put_u32(mut ws, fp + 8u64 + k * 4u64, caps[k]);
+                    }
+                    sp = sp + 1u64;
+                    next_pc = a.to_u64()
+                }
+            } else if op == OP_JMP {
+                next_pc = a.to_u64()
+            } else if op == OP_SAVE {
+                if a < 34u32 { caps[a] = pos.to_u32() }
+            } else if op == OP_MATCH {
+                if full && pos != text.len() {
+                    failed = true
+                } else {
+                    done = true
+                }
+            } else {
+                failed = true
+            }
+        }
+        if failed {
+            if sp == 0u64 {
+                running = false;
+                matched = false
+            } else {
+                sp = sp - 1u64;
+                let fp = CHOICE_BASE + sp * FRAME_SIZE;
+                // Rebind pc/pos from the alternative frame.
+                let fpc = ws_get_u32(ws, fp).to_u64();
+                let fpos = ws_get_u32(ws, fp + 4u64).to_u64();
+                for k in 0..34u64 {
+                    caps[k] = ws_get_u32(ws, fp + 8u64 + k * 4u64);
+                }
+                // Assign through a stateful trick: consume next loop iteration.
+                if fpc == U64_MAX { running = false; matched = false } else {
+                    // Store backtracked state into workspace result area temporarily
+                    // is unnecessary: use forward-progress marker by setting locals.
+                    // Blood allows reassignment to let variables, so assign directly.
+                    pc = fpc;
+                    pos = fpos;
+                }
+            }
+        } else if done {
+            running = false;
+            matched = true
+        } else {
+            pc = next_pc;
+            pos = next_pos
+        }
+    }
+    if matched {
+        for k in 0..34u64 {
+            ws_put_u32(mut ws, RESULT_CAP_BASE + k * 4u64, caps[k]);
+        }
+    }
+    matched
+}
+
+fn vm_search(mut ws: [u8], text: [u8], flags: u64, from: u64) -> bool {
+    let start = from;
+    while start <= text.len() {
+        if vm_run(mut ws, text, flags, start, false) { return true }
+        if start >= text.len() { break }
+        let r = utf8_next(text, start);
+        start = start + (if r.1 == 0u64 { 1u64 } else { r.1 });
+    }
+    false
+}
+
+fn caps_value(ws: [u8], slot: u64) -> u64 {
+    ws_get_u32(ws, RESULT_CAP_BASE + slot * 4u64).to_u64()
+}
+
+fn out_group(mut ws: [u8], text: [u8], group: u64, mut out: [u8]) -> u32 {
+    if group > MAX_GROUPS { return 0u32 }
+    let s = caps_value(ws, group * 2u64);
+    let e = caps_value(ws, group * 2u64 + 1u64);
+    if s == 0xFFFFFFFFu64 || e == 0xFFFFFFFFu64 || e < s || e > text.len() { return 0u32 }
+    out_put_range(mut out, 0u64, text, s, e).to_u32()
+}
+
+fn append_group(mut ws: [u8], text: [u8], group: u64, mut out: [u8], pos: u64) -> u64 {
+    if group > MAX_GROUPS { return pos }
+    let s = caps_value(ws, group * 2u64);
+    let e = caps_value(ws, group * 2u64 + 1u64);
+    if s == 0xFFFFFFFFu64 || e == 0xFFFFFFFFu64 || e < s || e > text.len() { return pos }
+    out_put_range(mut out, pos, text, s, e)
+}
+
+fn append_replacement(mut ws: [u8], text: [u8], repl: [u8], mut out: [u8], start_pos: u64) -> u64 {
+    let p = start_pos;
+    let i = 0u64;
+    while i < repl.len() {
+        let c = repl[i];
+        if c == 36u8 && i + 1u64 < repl.len() {
+            let n = repl[i + 1u64];
+            if n == 36u8 {
+                p = out_put_byte(mut out, p, 36u8);
+                i = i + 2u64;
+                continue
+            }
+            if n == 38u8 {
+                p = append_group(mut ws, text, 0u64, mut out, p);
+                i = i + 2u64;
+                continue
+            }
+            if n >= 48u8 && n <= 57u8 {
+                let g = (n - 48u8).to_u64();
+                p = append_group(mut ws, text, g, mut out, p);
+                i = i + 2u64;
+                continue
+            }
+            p = out_put_byte(mut out, p, 36u8);
+            i = i + 1u64;
+            continue
+        }
+        if c == 92u8 && i + 1u64 < repl.len() {
+            let n = repl[i + 1u64];
+            if n == 110u8 { p = out_put_byte(mut out, p, 10u8); i = i + 2u64; continue }
+            if n == 114u8 { p = out_put_byte(mut out, p, 13u8); i = i + 2u64; continue }
+            if n == 116u8 { p = out_put_byte(mut out, p, 9u8); i = i + 2u64; continue }
+            if n == 92u8 || n == 36u8 { p = out_put_byte(mut out, p, n); i = i + 2u64; continue }
+        }
+        p = out_put_byte(mut out, p, c);
+        i = i + 1u64
+    }
+    p
+}
+
+fn regex_match_impl(mut ws: [u8], pattern: [u8], text: [u8], flags: u64) -> bool {
+    if !compile_pattern(mut ws, pattern) { return false }
+    vm_run(mut ws, text, flags, 0u64, true)
+}
+
+fn regex_search_impl(mut ws: [u8], pattern: [u8], text: [u8], flags: u64) -> bool {
+    if !compile_pattern(mut ws, pattern) { return false }
+    vm_search(mut ws, text, flags, 0u64)
+}
+
+fn regex_find_impl(mut ws: [u8], pattern: [u8], text: [u8], flags: u64, mut out: [u8]) -> u32 {
+    if !compile_pattern(mut ws, pattern) { return 0u32 }
+    if !vm_search(mut ws, text, flags, 0u64) { return 0u32 }
+    out_group(mut ws, text, 0u64, mut out)
+}
+
+fn regex_capture_impl(mut ws: [u8], pattern: [u8], text: [u8], group: u64, flags: u64, mut out: [u8]) -> u32 {
+    if group > MAX_GROUPS { return 0u32 }
+    if !compile_pattern(mut ws, pattern) { return 0u32 }
+    if !vm_search(mut ws, text, flags, 0u64) { return 0u32 }
+    out_group(mut ws, text, group, mut out)
+}
+
+fn regex_count_impl(mut ws: [u8], pattern: [u8], text: [u8], flags: u64) -> u64 {
+    if !compile_pattern(mut ws, pattern) { return 0u64 }
+    let count = 0u64;
+    let from = 0u64;
+    let guard = 0u64;
+    while from <= text.len() && guard <= text.len() + 2u64 {
+        guard = guard + 1u64;
+        if !vm_search(mut ws, text, flags, from) { break }
+        let s = caps_value(ws, 0u64);
+        let e = caps_value(ws, 1u64);
+        if s == 0xFFFFFFFFu64 || e == 0xFFFFFFFFu64 { break }
+        count = count + 1u64;
+        if e == s {
+            if e >= text.len() { break }
+            let r = utf8_next(text, e);
+            from = e + (if r.1 == 0u64 { 1u64 } else { r.1 });
+        } else {
+            from = e
+        }
+    }
+    count
+}
+
+fn regex_replace_impl(mut ws: [u8], pattern: [u8], text: [u8], replacement: [u8], flags: u64, all: bool, mut out: [u8]) -> u32 {
+    if !compile_pattern(mut ws, pattern) { return 0u32 }
+    let pos = 0u64;
+    let last = 0u64;
+    let search = 0u64;
+    let replaced = 0u64;
+    let guard = 0u64;
+    while search <= text.len() && guard <= text.len() + 2u64 {
+        if !all && replaced > 0u64 { break }
+        guard = guard + 1u64;
+        if !vm_search(mut ws, text, flags, search) { break }
+        let ms = caps_value(ws, 0u64);
+        let me = caps_value(ws, 1u64);
+        if ms == 0xFFFFFFFFu64 || me == 0xFFFFFFFFu64 || ms < last || me < ms { break }
+        pos = out_put_range(mut out, pos, text, last, ms);
+        pos = append_replacement(mut ws, text, replacement, mut out, pos);
+        replaced = replaced + 1u64;
+        last = me;
+        if ms == me {
+            if me >= text.len() {
+                search = me;
+                break
+            }
+            let r = utf8_next(text, me);
+            search = me + (if r.1 == 0u64 { 1u64 } else { r.1 });
+        } else {
+            search = me
+        }
+        if !all { break }
+    }
+    pos = out_put_range(mut out, pos, text, last, text.len());
+    pos.to_u32()
+}
+
+@export("regex_match")
+pub fn regex_match(mut ws: [u8], pattern: [u8], text: [u8]) -> bool {
+    regex_match_impl(mut ws, pattern, text, 0u64)
+}
+
+@export("regex_match_flags")
+pub fn regex_match_flags(mut ws: [u8], pattern: [u8], text: [u8], flags: u64) -> bool {
+    regex_match_impl(mut ws, pattern, text, flags)
+}
+
+@export("regex_search")
+pub fn regex_search(mut ws: [u8], pattern: [u8], text: [u8]) -> bool {
+    regex_search_impl(mut ws, pattern, text, 0u64)
+}
+
+@export("regex_search_flags")
+pub fn regex_search_flags(mut ws: [u8], pattern: [u8], text: [u8], flags: u64) -> bool {
+    regex_search_impl(mut ws, pattern, text, flags)
+}
+
+@export("regex_find")
+pub fn regex_find(mut ws: [u8], pattern: [u8], text: [u8], mut out: [u8]) -> u32 {
+    regex_find_impl(mut ws, pattern, text, 0u64, mut out)
+}
+
+@export("regex_find_flags")
+pub fn regex_find_flags(mut ws: [u8], pattern: [u8], text: [u8], flags: u64, mut out: [u8]) -> u32 {
+    regex_find_impl(mut ws, pattern, text, flags, mut out)
+}
+
+@export("regex_capture")
+pub fn regex_capture(mut ws: [u8], pattern: [u8], text: [u8], group: u64, mut out: [u8]) -> u32 {
+    regex_capture_impl(mut ws, pattern, text, group, 0u64, mut out)
+}
+
+@export("regex_capture_flags")
+pub fn regex_capture_flags(mut ws: [u8], pattern: [u8], text: [u8], group: u64, flags: u64, mut out: [u8]) -> u32 {
+    regex_capture_impl(mut ws, pattern, text, group, flags, mut out)
+}
+
+@export("regex_count")
+pub fn regex_count(mut ws: [u8], pattern: [u8], text: [u8]) -> u64 {
+    regex_count_impl(mut ws, pattern, text, 0u64)
+}
+
+@export("regex_count_flags")
+pub fn regex_count_flags(mut ws: [u8], pattern: [u8], text: [u8], flags: u64) -> u64 {
+    regex_count_impl(mut ws, pattern, text, flags)
+}
+
+@export("regex_replace")
+pub fn regex_replace(mut ws: [u8], pattern: [u8], text: [u8], replacement: [u8], mut out: [u8]) -> u32 {
+    regex_replace_impl(mut ws, pattern, text, replacement, 0u64, true, mut out)
+}
+
+@export("regex_replace_first")
+pub fn regex_replace_first(mut ws: [u8], pattern: [u8], text: [u8], replacement: [u8], mut out: [u8]) -> u32 {
+    regex_replace_impl(mut ws, pattern, text, replacement, 0u64, false, mut out)
+}
+
+@export("regex_replace_flags")
+pub fn regex_replace_flags(mut ws: [u8], pattern: [u8], text: [u8], replacement: [u8], flags: u64, mut out: [u8]) -> u32 {
+    regex_replace_impl(mut ws, pattern, text, replacement, flags, (flags & 8u64) != 0u64, mut out)
+}

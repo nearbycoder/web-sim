@@ -1,0 +1,2124 @@
+// Native Blood HTTP & control server replacement for runtime/server.mjs,
+// runtime/control.mjs, runtime/http.mjs and studio/server.mjs.
+namespace server;
+
+const SERVER_VERSION: str = "0.1.2";
+const LISTENER_TOKEN: u64 = 4611686018427387904u64;
+const DEFAULT_PORT: u16 = 4173u16;
+const MAX_HEADER: u64 = 65536u64;
+const MAX_BATCH_STEPS: u64 = 200u64;
+const EVENT_LIMIT: u64 = 2000u64;
+
+struct Config {
+    host: str
+    port: u16
+    token: str
+    studio: bool
+    root: str
+    root_set: bool
+    valid: bool
+    help: bool
+    message: str
+}
+
+struct Command {
+    id: str
+    name: str
+    args: str
+    created_ms: u64
+}
+
+struct Session {
+    id: str
+    name: str
+    url: str
+    created_ms: u64
+    last_seen_ms: u64
+    heartbeats: u64
+    queue: Vec<Command>
+}
+
+struct Reply {
+    id: str
+    ok: bool
+    result: str
+    error: str
+    consumed: bool
+}
+
+struct MockRule {
+    id: str
+    url: str
+    match_mode: str
+    status: u64
+    headers: str
+    body: str
+    delay_ms: u64
+    created_ms: u64
+}
+
+struct MockStore {
+    session: str
+    rules: Vec<MockRule>
+    sync_pending: bool
+    version: u64
+}
+
+struct Event {
+    seq: u64
+    type_name: str
+    ts_ms: u64
+    json: str
+}
+
+struct StepSpec {
+    command: str
+    args: str
+}
+
+struct StepResult {
+    index: u64
+    command: str
+    ok: bool
+    latency_ms: u64
+    has_result: bool
+    result: str
+    error: str
+}
+
+struct BatchState {
+    steps: Vec<StepSpec>
+    results: Vec<StepResult>
+    index: u64
+    failed: u64
+    session: str
+    stop_on_error: bool
+    started_ms: u64
+    waiting_reply: bool
+    current_cmd_id: str
+    current_cmd: str
+    current_started_ms: u64
+    current_deadline_ms: u64
+}
+
+struct Conn {
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    close_after: bool
+    dead: bool
+    poll_writable: bool
+    waiting: u8
+    wait_session: str
+    wait_cmd_id: str
+    wait_deadline_ms: u64
+    wait_keep_alive: bool
+    batch: BatchState
+    sse_cursor: u64
+}
+
+struct Server {
+    host: str
+    display_host: str
+    port: u16
+    token: str
+    studio: bool
+    root: str
+    started_ms: u64
+    sessions: Vec<Session>
+    replies: Vec<Reply>
+    mocks: Vec<MockStore>
+    events: Vec<Event>
+    conns: Map<i32, Conn>
+    next_id: u64
+    next_seq: u64
+    next_mock: u64
+    active_session: str
+}
+
+fn now_ms() -> u64 {
+    std.perf.now_ns() / 1000000u64
+}
+
+fn write_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () };
+}
+
+fn write_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text);
+}
+
+fn empty_batch() -> BatchState {
+    BatchState {
+        steps: Vec.new<StepSpec>(),
+        results: Vec.new<StepResult>(),
+        index: 0u64,
+        failed: 0u64,
+        session: "".clone(),
+        stop_on_error: true,
+        started_ms: 0u64,
+        waiting_reply: false,
+        current_cmd_id: "".clone(),
+        current_cmd: "".clone(),
+        current_started_ms: 0u64,
+        current_deadline_ms: 0u64,
+    }
+}
+
+fn new_conn(fd: i32) -> Conn {
+    Conn {
+        fd,
+        inbox: std.bytes.Bytes.with_capacity(8192u64),
+        outbox: std.bytes.Bytes.with_capacity(8192u64),
+        close_after: false,
+        dead: false,
+        poll_writable: false,
+        waiting: 0u8,
+        wait_session: "".clone(),
+        wait_cmd_id: "".clone(),
+        wait_deadline_ms: 0u64,
+        wait_keep_alive: false,
+        batch: empty_batch(),
+        sse_cursor: 0u64,
+    }
+}
+
+fn default_batch() -> BatchState {
+    empty_batch()
+}
+
+// ---- JSON helpers ---------------------------------------------------------
+
+fn parse_json(text: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    };
+    parsed
+}
+
+fn j_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(field) {
+        match field {
+            .Str { value } => return value.clone(),
+            _ => (),
+        }
+    };
+    ""
+}
+
+fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(field) {
+        match field {
+            .Bool { value } => return value,
+            _ => (),
+        }
+    };
+    fallback
+}
+
+fn j_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(field) {
+        match field {
+            .Number { value } => {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(value.text.clone())?) } catch { _ => .None };
+                if parsed is .Some(n) { return n }
+            }
+            _ => (),
+        }
+    };
+    fallback
+}
+
+fn j_has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+fn j_raw(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(field) {
+        return .Some(std.json.encode(field.to_owned()))
+    };
+    .None
+}
+
+fn j_object_or_empty(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(field) {
+        if field.is_object() { return std.json.encode(field.to_owned()) }
+    };
+    "{}".clone()
+}
+
+fn j_array_count(v: view std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(field) {
+        if field is .List { let items = match field { .List { items } => items, _ => return 0u64 }; return std.buf.len(items) }
+    };
+    0u64
+}
+
+fn j_array_item(v: view std.json.Value, key: str, index: u64) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(field) {
+        if field is .List {
+            let items = match field { .List { items } => items, _ => return .None };
+            if index < std.buf.len(items) { return .Some(std.buf.get(items, index).clone()) }
+        }
+    };
+    .None
+}
+
+fn object_without(v: view std.json.Value, skip: [str]) -> std.json.Value {
+    let out = std.json.object();
+    if v is .Object {
+        let keys = match v { .Object { keys, values } => keys, _ => return out.finish() };
+        let values = match v { .Object { keys, values } => values, _ => return out.finish() };
+        let i = 0u64;
+        while i < std.buf.len(keys) {
+            let key = std.buf.get(keys, i);
+            let omitted = false;
+            let j = 0u64;
+            while j < skip.len() {
+                if key == skip[j] { omitted = true }
+                j = j + 1u64;
+            };
+            if !omitted { out.push(key.clone(), std.buf.get(values, i).clone()) };
+            i = i + 1u64;
+        }
+    };
+    out.finish()
+}
+
+fn object_set(obj: std.json.Value, key: str, new_value: std.json.Value) -> std.json.Value {
+    let out = std.json.object();
+    let replaced = false;
+    if obj is .Object {
+        let keys = match obj { .Object { keys, values } => keys, _ => return obj.clone() };
+        let values = match obj { .Object { keys, values } => values, _ => return obj.clone() };
+        let i = 0u64;
+        while i < std.buf.len(keys) {
+            let k = std.buf.get(keys, i);
+            if k == key {
+                out.push(k.clone(), new_value.clone());
+                replaced = true;
+            } else {
+                out.push(k.clone(), std.buf.get(values, i).clone());
+            };
+            i = i + 1u64;
+        }
+    };
+    if !replaced { out.push(key.clone(), new_value) };
+    out.finish()
+}
+
+fn v_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn v_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn v_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+// ---- Events ---------------------------------------------------------------
+
+fn emit_event(mut srv: Server, type_name: str, data_json: str) {
+    srv.next_seq = srv.next_seq + 1u64;
+    let ts = now_ms();
+    let json = "{\"id\":${srv.next_seq},\"seq\":${srv.next_seq},\"type\":${server.http.quoted(type_name)},\"event\":${server.http.quoted(type_name)},\"timestamp\":${ts},\"time\":${ts},\"data\":${data_json}}";
+    srv.events.push(Event { seq: srv.next_seq, type_name: type_name.clone(), ts_ms: ts, json });
+    if srv.events.len() > EVENT_LIMIT {
+        std.Vec.drop_front(mut srv.events, srv.events.len() - EVENT_LIMIT);
+    };
+}
+
+// ---- Session helpers ------------------------------------------------------
+
+fn find_session_index(srv: Server, id: str) -> Option<u64> {
+    let i = 0u64;
+    while i < srv.sessions.len() {
+        if srv.sessions[i].id == id { return .Some(i) }
+        i = i + 1u64;
+    };
+    .None
+}
+
+fn active_session_id(srv: Server) -> str {
+    if !srv.active_session.is_empty() {
+        if find_session_index(srv, srv.active_session.clone()) is .Some(_) { return srv.active_session.clone() }
+    };
+    if srv.sessions.len() > 0u64 { return srv.sessions[srv.sessions.len() - 1u64].id.clone() };
+    ""
+}
+
+fn session_json(session: Session) -> str {
+    let mock_count = 0u64;
+    let q = session.queue.len();
+    "{\"session\":${server.http.quoted(session.id)},\"id\":${server.http.quoted(session.id)},\"name\":${server.http.quoted(session.name)},\"url\":${server.http.quoted(session.url)},\"createdAt\":${session.created_ms},\"lastSeen\":${session.last_seen_ms},\"lastSeenAt\":${session.last_seen_ms},\"heartbeats\":${session.heartbeats},\"heartbeatCount\":${session.heartbeats},\"pending\":${q},\"queue\":${q},\"connected\":true,\"active\":true,\"mockRules\":${mock_count}}"
+}
+
+fn sessions_array_json(srv: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64);
+    out.push_byte(91u8);
+    let i = 0u64;
+    while i < srv.sessions.len() {
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str(session_json(srv.sessions[i]));
+        i = i + 1u64;
+    };
+    out.push_byte(93u8);
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+@overflow(wrap)
+fn make_id(mut srv: Server) -> str {
+    srv.next_id = srv.next_id + 1u64;
+    server.http.uuid_hex(srv.next_id, srv.next_id * 2654435761u64 + 17u64)
+}
+
+// ---- Mock helpers ---------------------------------------------------------
+
+fn find_mock_index(srv: Server, session: str) -> Option<u64> {
+    let i = 0u64;
+    while i < srv.mocks.len() {
+        if srv.mocks[i].session == session { return .Some(i) }
+        i = i + 1u64;
+    };
+    .None
+}
+
+fn ensure_mock_index(mut srv: Server, session: str) -> u64 {
+    if find_mock_index(srv, session.clone()) is .Some(idx) { return idx }
+    srv.mocks.push(MockStore {
+        session: session.clone(),
+        rules: Vec.new<MockRule>(),
+        sync_pending: false,
+        version: 0u64,
+    });
+    srv.mocks.len() - 1u64
+}
+
+fn rule_json(rule: MockRule) -> str {
+    "{\"id\":${server.http.quoted(rule.id)},\"url\":${server.http.quoted(rule.url)},\"match\":${server.http.quoted(rule.match_mode)},\"status\":${rule.status},\"headers\":${rule.headers},\"body\":${server.http.quoted(rule.body)},\"delayMs\":${rule.delay_ms},\"createdAt\":${rule.created_ms}}"
+}
+
+fn rules_array_json(mut srv: Server, store_index: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64);
+    out.push_byte(91u8);
+    let i = 0u64;
+    let count = srv.mocks[store_index].rules.len();
+    while i < count {
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str(rule_json(srv.mocks[store_index].rules[i]));
+        i = i + 1u64;
+    };
+    out.push_byte(93u8);
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+fn valid_regex_pattern(pattern: str) -> bool {
+    if pattern.is_empty() { return false }
+    let parens = 0i64;
+    let brackets = 0i64;
+    let escaped = false;
+    let i = 0u64;
+    while i < pattern.len() {
+        let c = pattern.byte(i);
+        if escaped {
+            escaped = false;
+        } else if c == 92u8 {
+            escaped = true;
+        } else if c == 40u8 {
+            parens = parens + 1i64;
+        } else if c == 41u8 {
+            parens = parens - 1i64;
+            if parens < 0i64 { return false }
+        } else if c == 91u8 {
+            brackets = brackets + 1i64;
+        } else if c == 93u8 {
+            brackets = brackets - 1i64;
+            if brackets < 0i64 { return false }
+        };
+        i = i + 1u64;
+    };
+    if escaped || parens != 0i64 || brackets != 0i64 { return false }
+    let first = pattern.byte(0u64);
+    if first == 42u8 || first == 43u8 || first == 63u8 { return false }
+    true
+}
+
+fn mock_rule_from_value(v: std.json.Value, mut srv: Server, fallback_index: u64) -> Result<MockRule, str> {
+    if !v.is_object() { return .Err("network_mock rule must be an object.") }
+    let url = j_str(v, "url");
+    if url.is_empty() { return .Err("network_mock add requires url.") }
+    let match_mode = if j_str(v, "matchMode") == "regex" || j_bool(v, "regex", false) { "regex" } else { "substring" };
+    if match_mode == "regex" && !valid_regex_pattern(url.clone()) {
+        return .Err("network_mock url is not a valid regular expression.")
+    };
+    let mut_id = j_str(v, "id");
+    if mut_id.is_empty() {
+        srv.next_mock = srv.next_mock + 1u64;
+        mut_id = "mock-${srv.next_mock}";
+    };
+    let status = j_u64(v, "status", 200u64);
+    let delay_ms = j_u64(v, "delayMs", 0u64);
+    let headers = j_object_or_empty(v, "headers");
+    let body = j_str(v, "body");
+    let created = if j_has(v, "createdAt") { j_u64(v, "createdAt", now_ms()) } else { now_ms() };
+    .Ok(MockRule { id: mut_id, url, match_mode, status, headers, body, delay_ms, created_ms: created })
+}
+
+fn handle_network_mock(mut srv: Server, args: std.json.Value, session_hint: str) -> Result<str, str> {
+    if !args.is_object() { return .Err("network_mock args must be an object.") }
+    let action = j_str(args, "action");
+    if action.is_empty() { return .Err("network_mock requires action.") }
+    let mut_session = j_str(args, "session");
+    if mut_session.is_empty() { mut_session = session_hint.clone() }
+    if mut_session.is_empty() { mut_session = active_session_id(srv) }
+    if mut_session.is_empty() { mut_session = "default".clone() }
+    let store_index = ensure_mock_index(mut srv, mut_session.clone());
+    if action == "add" || action == "register" || action == "update" || action == "upsert" {
+        let rule = match mock_rule_from_value(args.clone(), mut srv, 0u64) {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        };
+        let replace_at = 999999u64;
+        let i = 0u64;
+        let count = srv.mocks[store_index].rules.len();
+        while i < count {
+            if srv.mocks[store_index].rules[i].id == rule.id.clone() { replace_at = i }
+            i = i + 1u64;
+        };
+        if replace_at < count {
+            srv.mocks[store_index].rules[replace_at] = rule.clone();
+        } else {
+            srv.mocks[store_index].rules.push(rule.clone());
+        };
+        srv.mocks[store_index].sync_pending = true;
+        srv.mocks[store_index].version = srv.mocks[store_index].version + 1u64;
+        let rules_json = rules_array_json(mut srv, store_index);
+        let count_now = srv.mocks[store_index].rules.len();
+        let result = "{\"ok\":true,\"action\":${server.http.quoted(action.clone())},\"session\":${server.http.quoted(mut_session.clone())},\"rule\":${rule_json(rule)},\"rules\":${rules_json},\"count\":${count_now},\"synced\":true}";
+        emit_event(mut srv, "network_mock.updated", "{\"session\":${server.http.quoted(mut_session)},\"action\":${server.http.quoted(action)},\"count\":${count_now}}");
+        return .Ok(result)
+    };
+    if action == "clear" || action == "remove" || action == "delete" {
+        let target_id = j_str(args, "id");
+        let before = srv.mocks[store_index].rules.len();
+        let kept = Vec.new<MockRule>();
+        let i = 0u64;
+        while i < before {
+            let rule = srv.mocks[store_index].rules[i].clone();
+            if !target_id.is_empty() && rule.id != target_id {
+                kept.push(rule);
+            };
+            i = i + 1u64;
+        };
+        srv.mocks[store_index].rules = kept;
+        srv.mocks[store_index].sync_pending = true;
+        srv.mocks[store_index].version = srv.mocks[store_index].version + 1u64;
+        let removed = before - srv.mocks[store_index].rules.len();
+        let rules_json = rules_array_json(mut srv, store_index);
+        let count_now = srv.mocks[store_index].rules.len();
+        let result = "{\"ok\":true,\"action\":${server.http.quoted(action.clone())},\"session\":${server.http.quoted(mut_session.clone())},\"removed\":${removed},\"rules\":${rules_json},\"count\":${count_now},\"synced\":true}";
+        emit_event(mut srv, "network_mock.updated", "{\"session\":${server.http.quoted(mut_session)},\"action\":${server.http.quoted(action)},\"count\":${count_now}}");
+        return .Ok(result)
+    };
+    if action == "replace" || action == "sync" || action == "set" {
+        if j_has(args, "rules") {
+            let count = j_array_count(args, "rules");
+            let new_rules = Vec.new<MockRule>();
+            let i = 0u64;
+            while i < count {
+                if j_array_item(args, "rules", i) is .Some(item) {
+                    match mock_rule_from_value(item, mut srv, i) {
+                        .Ok(rule) => new_rules.push(rule),
+                        .Err(message) => return .Err(message),
+                    }
+                };
+                i = i + 1u64;
+            };
+            srv.mocks[store_index].rules = new_rules;
+        };
+        srv.mocks[store_index].sync_pending = true;
+        srv.mocks[store_index].version = srv.mocks[store_index].version + 1u64;
+        let rules_json = rules_array_json(mut srv, store_index);
+        let count_now = srv.mocks[store_index].rules.len();
+        let result = "{\"ok\":true,\"action\":${server.http.quoted(action.clone())},\"session\":${server.http.quoted(mut_session.clone())},\"rules\":${rules_json},\"count\":${count_now},\"synced\":true}";
+        emit_event(mut srv, "network_mock.updated", "{\"session\":${server.http.quoted(mut_session)},\"action\":${server.http.quoted(action)},\"count\":${count_now}}");
+        return .Ok(result)
+    };
+    // list / default
+    let rules_json = rules_array_json(mut srv, store_index);
+    let count_now = srv.mocks[store_index].rules.len();
+    .Ok("{\"ok\":true,\"action\":\"list\",\"session\":${server.http.quoted(mut_session)},\"rules\":${rules_json},\"count\":${count_now}}")
+}
+
+// ---- Status / local command helpers --------------------------------------
+
+fn status_object(srv: Server) -> str {
+    let sessions = sessions_array_json(srv);
+    let active = active_session_id(srv);
+    let active_json = if active.is_empty() { "null".clone() } else { server.http.quoted(active) };
+    let uptime = now_ms() - srv.started_ms;
+    let studio = if srv.studio { "true" } else { "false" };
+    let token_required = if srv.token.is_empty() { "false" } else { "true" };
+    let count = srv.sessions.len();
+    let waiting = srv.conns.len();
+    "{\"ok\":true,\"status\":\"ok\",\"name\":\"web-sim\",\"version\":${server.http.quoted(SERVER_VERSION)},\"host\":${server.http.quoted(srv.display_host)},\"port\":${srv.port},\"url\":\"http://${srv.display_host}:${srv.port}\",\"root\":${server.http.quoted(srv.root)},\"uptimeMs\":${uptime},\"startedAt\":${srv.started_ms},\"sessions\":${sessions},\"tabs\":${sessions},\"sessionCount\":${count},\"count\":${count},\"activeSession\":${active_json},\"activeSessionId\":${active_json},\"activeTab\":${active_json},\"session\":${active_json},\"connected\":${count},\"connections\":${waiting},\"events\":${srv.next_seq},\"eventCount\":${srv.events.len()},\"studio\":${studio},\"tokenRequired\":${token_required},\"devices\":122}"
+}
+
+fn events_json_since(srv: Server, since: u64, limit: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64);
+    out.push_str("{\"ok\":true,\"events\":[");
+    let count = 0u64;
+    let i = 0u64;
+    while i < srv.events.len() && count < limit {
+        let ev = srv.events[i];
+        if ev.seq > since {
+            if count > 0u64 { out.push_byte(44u8) };
+            out.push_str(ev.json.clone());
+            count = count + 1u64;
+        };
+        i = i + 1u64;
+    };
+    out.push_str("],\"count\":${count},\"next\":${srv.next_seq},\"nextSeq\":${srv.next_seq},\"lastEventId\":${srv.next_seq}}");
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true,\"events\":[],\"count\":0}" }
+}
+
+fn reply_get(mut srv: Server, id: str) -> Option<Reply> {
+    let i = 0u64;
+    while i < srv.replies.len() {
+        if srv.replies[i].id == id && !srv.replies[i].consumed {
+            srv.replies[i].consumed = true;
+            return .Some(Reply {
+                id: srv.replies[i].id.clone(),
+                ok: srv.replies[i].ok,
+                result: srv.replies[i].result.clone(),
+                error: srv.replies[i].error.clone(),
+                consumed: true,
+            })
+        };
+        i = i + 1u64;
+    };
+    .None
+}
+
+fn reply_store(mut srv: Server, id: str, ok: bool, result: str, error: str) {
+    let i = 0u64;
+    while i < srv.replies.len() {
+        if srv.replies[i].id == id {
+            srv.replies[i].ok = ok;
+            srv.replies[i].result = result.clone();
+            srv.replies[i].error = error.clone();
+            srv.replies[i].consumed = false;
+            return
+        };
+        i = i + 1u64;
+    };
+    srv.replies.push(Reply { id: id.clone(), ok, result: result.clone(), error: error.clone(), consumed: false });
+    if srv.replies.len() > 512u64 {
+        let kept = Vec.new<Reply>();
+        let from = srv.replies.len() - 256u64;
+        let j = from;
+        while j < srv.replies.len() {
+            let r = srv.replies[j].clone();
+            kept.push(r);
+            j = j + 1u64;
+        };
+        srv.replies = kept;
+    };
+}
+
+fn enqueue_command(mut srv: Server, session: str, name: str, args: str) -> str {
+    let id = make_id(mut srv);
+    let cmd = Command { id: id.clone(), name: name.clone(), args: args.clone(), created_ms: now_ms() };
+    if find_session_index(srv, session.clone()) is .Some(idx) {
+        srv.sessions[idx].queue.push(cmd);
+    };
+    id
+}
+
+fn command_json(cmd: Command) -> str {
+    "{\"id\":${server.http.quoted(cmd.id)},\"commandId\":${server.http.quoted(cmd.id)},\"command\":${server.http.quoted(cmd.name)},\"name\":${server.http.quoted(cmd.name)},\"args\":${cmd.args},\"hasCommand\":true}"
+}
+
+// ---- Batch execution ------------------------------------------------------
+
+fn step_from_value(v: std.json.Value) -> Result<StepSpec, str> {
+    if !v.is_object() { return .Err("batch step must be an object with a command.") }
+    let mut_command = j_str(v, "command");
+    if mut_command.is_empty() { mut_command = j_str(v, "name") }
+    if mut_command.is_empty() { mut_command = j_str(v, "cmd") }
+    if mut_command.is_empty() { return .Err("batch step is missing a command.") }
+    // Build merged args: top-level fields except command/name/cmd/args, then nested args overrides.
+    let skip = ["command", "name", "cmd", "args"];
+    let base = object_without(v, skip);
+    let mut_merged = base;
+    if v.get_view("args") is .Some(field) {
+        if field.is_object() {
+            let nkeys = field.to_owned();
+            let nvals = field.to_owned();
+            let keys = match nkeys { .Object { keys, values } => keys, _ => return .Err("Invalid batch step args.") };
+            let values = match nvals { .Object { keys, values } => values, _ => return .Err("Invalid batch step args.") };
+            let i = 0u64;
+            while i < std.buf.len(keys) {
+                let k = std.buf.get(keys, i);
+                mut_merged = object_set(mut_merged, k.clone(), std.buf.get(values, i).clone());
+                i = i + 1u64;
+            };
+        } else if !j_has(v, "args") {
+        } else {
+            return .Err("batch step args must be an object.");
+        }
+    };
+    .Ok(StepSpec { command: mut_command, args: std.json.encode(mut_merged) })
+}
+
+fn build_batch_json(b: BatchState, now: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64);
+    let ok = b.failed == 0u64;
+    let stopped = b.failed > 0u64 && b.stop_on_error;
+    let total_ms = if now >= b.started_ms { now - b.started_ms } else { 0u64 };
+    out.push_str("{\"ok\":${ok},\"stopOnError\":${b.stop_on_error},\"completed\":${b.results.len()},\"total\":${b.steps.len()},\"failed\":${b.failed},\"stopped\":${stopped},\"totalMs\":${total_ms},\"steps\":[");
+    let i = 0u64;
+    while i < b.results.len() {
+        let r = b.results[i];
+        if i > 0u64 { out.push_byte(44u8) };
+        out.push_str("{\"step\":${r.index + 1u64},\"command\":${server.http.quoted(r.command)},\"ok\":${r.ok},\"latencyMs\":${r.latency_ms}");
+        if r.has_result { out.push_str(",\"result\":${r.result}") };
+        if !r.ok { out.push_str(",\"error\":${server.http.quoted(r.error)}") };
+        out.push_byte(125u8);
+        i = i + 1u64;
+    };
+    out.push_str("]}");
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"steps\":[]}" }
+}
+
+fn is_local_command(name: str) -> bool {
+    name == "status" || name == "sessions" || name == "devices" || name == "network_mock" || name == "ping" || name == "server_status"
+}
+
+fn local_command_result(mut srv: Server, name: str, args: std.json.Value, session_hint: str) -> Result<str, str> {
+    if name == "status" || name == "server_status" { return .Ok(status_object(srv)) }
+    if name == "sessions" { return .Ok(sessions_array_json(srv)) }
+    if name == "devices" { return .Ok(server.devices.devices_json()) }
+    if name == "ping" { return .Ok("{\"ok\":true,\"pong\":true}".clone()) }
+    if name == "network_mock" { return handle_network_mock(mut srv, args, session_hint) }
+    .Err("Unknown local command.")
+}
+
+fn push_batch_result(mut srv: Server, mut b: BatchState, command: str, ok: bool, result: str, has_result: bool, error: str, start_ms: u64, now: u64) {
+    let latency = if now >= start_ms { now - start_ms } else { 0u64 };
+    b.results.push(StepResult {
+        index: b.index,
+        command: command.clone(),
+        ok,
+        latency_ms: latency,
+        has_result,
+        result: result.clone(),
+        error: error.clone(),
+    });
+    if !ok { b.failed = b.failed + 1u64 }
+}
+
+fn batch_advance(mut srv: Server, mut b: BatchState, now: u64) -> str {
+    loop {
+        if b.waiting_reply {
+            if reply_get(mut srv, b.current_cmd_id.clone()) is .Some(reply) {
+                let start_ms = b.current_started_ms;
+                let cmd = b.current_cmd.clone();
+                b.waiting_reply = false;
+                if reply.ok {
+                    let mut_ok = true;
+                    let mut_error = "";
+                    let mut_result = reply.result.clone();
+                    if cmd == "assert" {
+                        if parse_json(reply.result.clone()) is .Some(parsed_assert) {
+                            if parsed_assert.is_object() && j_bool(parsed_assert, "ok", true) == false {
+                                mut_ok = false;
+                                mut_error = j_str(parsed_assert, "error");
+                                if mut_error.is_empty() { mut_error = "Assertion failed.".clone() }
+                            }
+                        }
+                    };
+                    push_batch_result(mut srv, mut b, cmd.clone(), mut_ok, mut_result, true, mut_error, start_ms, now);
+                    if !mut_ok {
+                        b.index = b.index + 1u64;
+                        if b.stop_on_error { return build_batch_json(b, now) };
+                        continue
+                    };
+                    if parse_json(reply.result.clone()) is .Some(parsed_session) {
+                        if parsed_session.is_object() {
+                            let next_sess = j_str(parsed_session, "session");
+                            if !next_sess.is_empty() { b.session = next_sess }
+                        }
+                    };
+                    b.index = b.index + 1u64;
+                    continue
+                } else {
+                    push_batch_result(mut srv, mut b, cmd, false, "null".clone(), false, reply.error, start_ms, now);
+                    b.index = b.index + 1u64;
+                    if b.stop_on_error {
+                        return build_batch_json(b, now)
+                    };
+                    continue
+                }
+            };
+            if now >= b.current_deadline_ms {
+                let start_ms = b.current_started_ms;
+                let cmd = b.current_cmd.clone();
+                b.waiting_reply = false;
+                push_batch_result(mut srv, mut b, cmd, false, "null".clone(), false, "Tab command timed out.".clone(), start_ms, now);
+                b.index = b.index + 1u64;
+                if b.stop_on_error { return build_batch_json(b, now) };
+                continue
+            };
+            return ""
+        };
+        if b.index >= b.steps.len() {
+            return build_batch_json(b, now)
+        };
+        let command = b.steps[b.index].command.clone();
+        let args_text = b.steps[b.index].args.clone();
+        let step_started = now;
+        if command == "batch" {
+            push_batch_result(mut srv, mut b, command, false, "null".clone(), false, "Nested batch is not supported.".clone(), step_started, now);
+            b.index = b.index + 1u64;
+            if b.stop_on_error { return build_batch_json(b, now) };
+            continue
+        };
+        let args_val = parse_json(args_text.clone()) ?? std.json.object().finish();
+        if is_local_command(command) {
+            match local_command_result(mut srv, command.clone(), args_val, b.session.clone()) {
+                .Ok(result) => {
+                    push_batch_result(mut srv, mut b, command, true, result.clone(), true, "", step_started, now);
+                    // status / others may not return a session; network_mock doesn't.
+                    b.index = b.index + 1u64;
+                    continue
+                }
+                .Err(message) => {
+                    push_batch_result(mut srv, mut b, command, false, "null".clone(), false, message, step_started, now);
+                    b.index = b.index + 1u64;
+                    if b.stop_on_error { return build_batch_json(b, now) };
+                    continue
+                }
+            }
+        };
+        // Tab-dispatched step.
+        let mut_target = j_str(args_val, "session");
+        if mut_target.is_empty() { mut_target = b.session.clone() }
+        if mut_target.is_empty() { mut_target = active_session_id(srv) }
+        if mut_target.is_empty() {
+            push_batch_result(mut srv, mut b, command, false, "null".clone(), false, "No connected tabs. Open Web Sim or start a tab.".clone(), step_started, now);
+            b.index = b.index + 1u64;
+            if b.stop_on_error { return build_batch_json(b, now) };
+            continue
+        };
+        if find_session_index(srv, mut_target.clone()) is .None {
+            push_batch_result(mut srv, mut b, command, false, "null".clone(), false, "Unknown session.".clone(), step_started, now);
+            b.index = b.index + 1u64;
+            if b.stop_on_error { return build_batch_json(b, now) };
+            continue
+        };
+        if j_str(args_val, "session").is_empty() {
+            args_val = object_set(args_val, "session", v_str(mut_target.clone()));
+            args_text = std.json.encode(args_val.clone());
+        };
+        let timeout_ms = j_u64(args_val, "timeout", 15000u64);
+        let timeout = if timeout_ms < 1u64 { 1u64 } else if timeout_ms > 120000u64 { 120000u64 } else { timeout_ms };
+        let cmd_id = enqueue_command(mut srv, mut_target.clone(), command.clone(), std.json.encode(args_val));
+        emit_event(mut srv, "command.dispatched", "{\"id\":${server.http.quoted(cmd_id.clone())},\"name\":${server.http.quoted(command.clone())},\"session\":${server.http.quoted(mut_target.clone())},\"batch\":true}");
+        b.waiting_reply = true;
+        b.current_cmd_id = cmd_id;
+        b.current_cmd = command;
+        b.current_started_ms = now;
+        b.current_deadline_ms = now + timeout;
+        // Runtime advances the session if a step returned one; keep current session otherwise.
+        b.session = mut_target;
+        return ""
+    }
+}
+
+// ---- Request routing ------------------------------------------------------
+
+fn send_http(mut c: Conn, keep_alive: bool, resp: std.bytes.Bytes) {
+    c.outbox.push_bytes(resp.view_of());
+    if !keep_alive { c.close_after = true }
+}
+
+fn response_for_error(mut c: Conn, keep_alive: bool, status: u64, message: str) {
+    let body = "{\"error\":${server.http.quoted(message)}}";
+    let resp = server.http.json_response(status, body, keep_alive);
+    send_http(mut c, keep_alive, resp);
+}
+
+fn response_text(mut c: Conn, req: server.http.Request, status: u64, text: str) {
+    let resp = server.http.build_response(status, "text/plain; charset=utf-8", std.bytes.of_str(text), "Cache-Control: no-store\r\n", req.keep_alive, req.method == "HEAD");
+    send_http(mut c, req.keep_alive, resp);
+}
+
+fn response_json_raw(mut c: Conn, req: server.http.Request, status: u64, body: str) {
+    let resp = server.http.json_response(status, body, req.keep_alive);
+    send_http(mut c, req.keep_alive, resp);
+}
+
+fn authorized(srv: Server, req: server.http.Request) -> bool {
+    if srv.token.is_empty() { return true }
+    let auth = server.http.header_value(req.headers, "authorization");
+    auth == "Bearer ${srv.token}"
+}
+
+fn body_value(req: server.http.Request) -> Result<std.json.Value, str> {
+    if req.body.len() == 0u64 {
+        return .Ok(try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.object().finish() })
+    };
+    let text = try {
+        std.bytes.to_str(req.body.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("Invalid JSON request body.")
+    };
+    match parse_json(text) {
+        .Some(value) => if value.is_object() { .Ok(value) } else { .Err("JSON request body must be an object.") },
+        .None => .Err("Invalid JSON request body."),
+    }
+}
+
+fn json_body_result(req: server.http.Request) -> Result<std.json.Value, str> {
+    body_value(req)
+}
+
+fn control_endpoint(path: str) -> Option<str> {
+    let p = path.clone();
+    if p.len() > 1u64 && p.ends_with("/") { p = p[0..p.len() - 1u64].clone() }
+    if p == "/control/status" || p == "/status" { return .Some("status".clone()) }
+    if p == "/control/session" || p == "/session" { return .Some("session".clone()) }
+    if p == "/control/sessions" || p == "/sessions" { return .Some("sessions".clone()) }
+    if p == "/control/next" || p == "/next" { return .Some("next".clone()) }
+    if p == "/control/reply" || p == "/reply" { return .Some("reply".clone()) }
+    if p == "/control/command" || p == "/command" { return .Some("command".clone()) }
+    if p == "/control/events" || p == "/events" { return .Some("events".clone()) }
+    if p == "/control/devices" || p == "/devices" { return .Some("devices".clone()) }
+    if p == "/control" || p == "/control/" { return .Some("status".clone()) }
+    .None
+}
+
+fn join_fs(root: str, rel: str) -> str {
+    let base = if root.ends_with("/") && root.len() > 1u64 { root[0..root.len() - 1u64].clone() } else { root.clone() };
+    if base == "/" { return "/${rel}" }
+    if rel.is_empty() { return base }
+    "${base}/${rel}"
+}
+
+fn rel_for_path(path: str) -> str {
+    if path.is_empty() || path == "/" { return "index.html" }
+    let rel = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() };
+    if rel.is_empty() { return "index.html" }
+    if rel.ends_with("/") { return "${rel}index.html" }
+    rel
+}
+
+fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    match st {
+        .Some(stat) => match stat.kind {
+            std.sys.FileKind.File => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    data
+}
+
+fn existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    match st {
+        .Some(stat) => match stat.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn pick_root(cfg: Config) -> str needs { std.sys.Fs } {
+    if !cfg.root.is_empty() { return cfg.root.clone() }
+    if cfg.studio {
+        if regular_file("dist/pages/index.html") { return "dist/pages" }
+        if existing_dir("dist/pages") { return "dist/pages" }
+        if regular_file("dist/index.html") { return "dist" }
+        if existing_dir("dist") { return "dist" }
+    } else {
+        if regular_file("dist/index.html") { return "dist" }
+        if regular_file("dist/pages/index.html") { return "dist/pages" }
+        if existing_dir("dist/pages") { return "dist/pages" }
+        if existing_dir("dist") { return "dist" }
+    };
+    if regular_file("public/index.html") { return "public" }
+    "dist/pages".clone()
+}
+
+fn route_static(mut c: Conn, req: server.http.Request, root: str, studio: bool) needs { std.sys.Fs } {
+    if req.method != "GET" && req.method != "HEAD" {
+        if req.method == "OPTIONS" {
+            let resp = server.http.build_response(204u64, "", std.bytes.of_str(""), "Allow: GET, HEAD, OPTIONS\r\nCache-Control: no-store\r\n", req.keep_alive, false);
+            send_http(mut c, req.keep_alive, resp);
+        } else {
+            response_text(mut c, req, 405u64, "Method Not Allowed\n");
+        };
+        return
+    };
+    if !server.http.path_is_safe(req.path_raw, req.path) {
+        response_text(mut c, req, 403u64, "Forbidden\n");
+        return
+    };
+    let rel = rel_for_path(req.path.clone());
+    let candidates = Vec.new<str>();
+    let studio_root = join_fs(root, "studio");
+    if studio && (req.path.is_empty() || req.path == "/") {
+        if regular_file(join_fs(root, "studio/index.html")) {
+            candidates.push(join_fs(root, "studio/index.html"));
+        };
+    };
+    candidates.push(join_fs(root, rel.clone()));
+    if !rel.ends_with("/") {
+        candidates.push(join_fs(root, "${rel}/index.html"));
+    };
+    if studio && existing_dir(studio_root) {
+        if !rel.starts_with("studio/") {
+            candidates.push(join_fs(root, "studio/${rel}"));
+            if !rel.ends_with("/") {
+                candidates.push(join_fs(root, "studio/${rel}/index.html"));
+            };
+        };
+    };
+    let found = "";
+    let i = 0u64;
+    let mut_found = false;
+    while i < candidates.len() && !mut_found {
+        let cand = candidates[i].clone();
+        if regular_file(cand.clone()) {
+            found = cand.clone();
+            mut_found = true;
+        };
+        i = i + 1u64;
+    };
+    if !mut_found {
+        response_text(mut c, req, 404u64, "Not Found\n");
+        return
+    };
+    let data = match read_file(found.clone()) {
+        .Some(bytes) => bytes,
+        .None => {
+            response_text(mut c, req, 404u64, "Not Found\n");
+            return
+        }
+    };
+    let etag = server.http.etag_for(data.view_of());
+    let ctype = server.http.content_type_for(found.clone());
+    let cache = if ctype.starts_with("text/html") { "no-cache" } else { "public, max-age=3600" };
+    let inm = server.http.header_value(req.headers, "if-none-match");
+    if !inm.is_empty() && (inm == etag || inm == "*" || inm.contains(etag.clone())) {
+        let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\n";
+        let resp = server.http.build_response(304u64, "", std.bytes.of_str(""), extra, req.keep_alive, req.method == "HEAD");
+        send_http(mut c, req.keep_alive, resp);
+        return
+    };
+    let extra = "ETag: ${etag}\r\nCache-Control: ${cache}\r\nAccept-Ranges: bytes\r\n";
+    let resp = server.http.build_response(200u64, ctype, data.view_of(), extra, req.keep_alive, req.method == "HEAD");
+    send_http(mut c, req.keep_alive, resp);
+}
+
+// ---- Control endpoint handlers -------------------------------------------
+
+fn handle_session_post(mut srv: Server, mut c: Conn, req: server.http.Request) {
+    let body = match json_body_result(req) {
+        .Ok(v) => v,
+        .Err(message) => {
+            response_for_error(mut c, req.keep_alive, 400u64, message);
+            return
+        }
+    };
+    let mut_requested = j_str(body, "session");
+    if mut_requested.is_empty() { mut_requested = j_str(body, "sessionId") }
+    if mut_requested.is_empty() { mut_requested = j_str(body, "id") }
+    if mut_requested.is_empty() { mut_requested = j_str(body, "tab") }
+    if mut_requested.is_empty() { mut_requested = j_str(body, "tabId") }
+    let action = j_str(body, "action");
+    if action == "close" || action == "unregister" || action == "delete" {
+        if mut_requested.is_empty() {
+            response_for_error(mut c, req.keep_alive, 400u64, "Missing session id.");
+            return
+        };
+        let removed = if find_session_index(srv, mut_requested.clone()) is .Some(idx) {
+            let did_remove: bool = try { let _old = srv.sessions.remove(idx)?; true } catch { std.NotFound { .. } => false };
+            if did_remove && srv.active_session == mut_requested { srv.active_session = active_session_id(srv) };
+            if did_remove { emit_event(mut srv, "session.closed", "{\"session\":${server.http.quoted(mut_requested.clone())}}") };
+            did_remove
+        } else { false };
+        let body_json = "{\"ok\":true,\"action\":\"close\",\"session\":${server.http.quoted(mut_requested)},\"closed\":true,\"removed\":${removed}}";
+        response_json_raw(mut c, req, 200u64, body_json);
+        return
+    };
+    let name = j_str(body, "name");
+    let url = j_str(body, "url");
+    let now = now_ms();
+    let existed: Option<u64> = if !mut_requested.is_empty() { find_session_index(srv, mut_requested.clone()) } else { .None };
+    if existed is .Some(idx) {
+        srv.sessions[idx].last_seen_ms = now;
+        srv.sessions[idx].heartbeats = srv.sessions[idx].heartbeats + 1u64;
+        if !name.is_empty() { srv.sessions[idx].name = name.clone() }
+        if !url.is_empty() { srv.sessions[idx].url = url.clone() }
+        srv.active_session = srv.sessions[idx].id.clone();
+        emit_event(mut srv, "session.heartbeat", "{\"session\":${server.http.quoted(srv.sessions[idx].id.clone())},\"heartbeats\":${srv.sessions[idx].heartbeats}}");
+        let tab = session_json(srv.sessions[idx]);
+        let id = srv.sessions[idx].id.clone();
+        let body_json = "{\"ok\":true,\"registered\":true,\"heartbeat\":true,\"created\":false,\"session\":${server.http.quoted(id.clone())},\"id\":${server.http.quoted(id)},\"tab\":${tab}}";
+        response_json_raw(mut c, req, 200u64, body_json);
+        return
+    };
+    let id = if mut_requested.is_empty() { make_id(mut srv) } else { mut_requested.clone() };
+    let mut_name = if name.is_empty() { "tab".clone() } else { name.clone() };
+    srv.sessions.push(Session {
+        id: id.clone(),
+        name: mut_name,
+        url,
+        created_ms: now,
+        last_seen_ms: now,
+        heartbeats: 1u64,
+        queue: Vec.new<Command>(),
+    });
+    srv.active_session = id.clone();
+    emit_event(mut srv, "session.registered", "{\"session\":${server.http.quoted(id.clone())}}");
+    let idx = srv.sessions.len() - 1u64;
+    let tab = session_json(srv.sessions[idx]);
+    let body_json = "{\"ok\":true,\"registered\":true,\"heartbeat\":false,\"created\":true,\"session\":${server.http.quoted(id.clone())},\"id\":${server.http.quoted(id)},\"tab\":${tab}}";
+    response_json_raw(mut c, req, 200u64, body_json);
+}
+
+fn handle_session_get(srv: Server, mut c: Conn, req: server.http.Request) {
+    let body = sessions_array_json(srv);
+    response_json_raw(mut c, req, 200u64, body);
+}
+
+fn handle_next(mut srv: Server, mut c: Conn, req: server.http.Request, now: u64) {
+    if req.method != "GET" {
+        response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        return
+    };
+    let mut_session = server.http.query_value(req.query.clone(), "session") ?? "";
+    if mut_session.is_empty() { mut_session = server.http.query_value(req.query.clone(), "sessionId") ?? "" }
+    if mut_session.is_empty() { mut_session = server.http.query_value(req.query.clone(), "id") ?? "" }
+    if mut_session.is_empty() { mut_session = active_session_id(srv) }
+    if mut_session.is_empty() {
+        response_for_error(mut c, req.keep_alive, 400u64, "No connected tabs.");
+        return
+    };
+    let idx = match find_session_index(srv, mut_session.clone()) {
+        .Some(i) => i,
+        .None => {
+            response_for_error(mut c, req.keep_alive, 400u64, "Unknown session.");
+            return
+        }
+    };
+    srv.sessions[idx].last_seen_ms = now;
+    if srv.sessions[idx].queue.len() > 0u64 {
+        let cmd = try {
+            srv.sessions[idx].queue.remove(0u64)?
+        } catch {
+            std.NotFound { .. } => Command { id: "".clone(), name: "".clone(), args: "{}".clone(), created_ms: now }
+        };
+        let body = command_json(cmd);
+        response_json_raw(mut c, req, 200u64, body);
+        return
+    };
+    // Deliver a pending network_mock sync if no queued command exists.
+    if find_mock_index(srv, mut_session.clone()) is .Some(midx) {
+        if srv.mocks[midx].sync_pending {
+            srv.mocks[midx].sync_pending = false;
+            let rules_json = rules_array_json(mut srv, midx);
+            let sync_args = "{\"action\":\"replace\",\"rules\":${rules_json}}";
+            let sid = enqueue_command(mut srv, mut_session.clone(), "network_mock".clone(), sync_args);
+            if srv.sessions[idx].queue.len() > 0u64 {
+                let cmd = try {
+                    srv.sessions[idx].queue.remove(0u64)?
+                } catch {
+                    std.NotFound { .. } => Command { id: sid.clone(), name: "network_mock".clone(), args: "{\"action\":\"replace\",\"rules\":[]}".clone(), created_ms: now }
+                };
+                let body = command_json(cmd);
+                response_json_raw(mut c, req, 200u64, body);
+                return
+            }
+        }
+    };
+    let mut_timeout = server.http.query_u64(req.query.clone(), "timeout", 0u64);
+    if !server.http.query_value(req.query.clone(), "timeout").is_some() {
+        if server.http.query_value(req.query.clone(), "wait") is .Some(wait) {
+            if wait == "1" || wait == "true" { mut_timeout = 25000u64 }
+        }
+    };
+    if mut_timeout == 0u64 || mut_timeout > 120000u64 {
+        if mut_timeout > 120000u64 { mut_timeout = 120000u64 }
+    };
+    if mut_timeout == 0u64 {
+        let resp = server.http.build_response(204u64, "", std.bytes.of_str(""), "Cache-Control: no-store\r\n", req.keep_alive, false);
+        send_http(mut c, req.keep_alive, resp);
+        return
+    };
+    c.waiting = 1u8;
+    c.wait_session = mut_session;
+    c.wait_deadline_ms = now + mut_timeout;
+    c.wait_keep_alive = req.keep_alive;
+}
+
+fn handle_reply(mut srv: Server, mut c: Conn, req: server.http.Request) {
+    if req.method != "POST" {
+        response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        return
+    };
+    let body = match json_body_result(req) {
+        .Ok(v) => v,
+        .Err(message) => {
+            response_for_error(mut c, req.keep_alive, 400u64, message);
+            return
+        }
+    };
+    let mut_id = j_str(body, "id");
+    if mut_id.is_empty() { mut_id = j_str(body, "commandId") }
+    if mut_id.is_empty() { mut_id = j_str(body, "requestId") }
+    if mut_id.is_empty() { mut_id = j_str(body, "replyTo") }
+    if mut_id.is_empty() { mut_id = j_str(body, "cmdId") }
+    if mut_id.is_empty() {
+        response_for_error(mut c, req.keep_alive, 400u64, "Missing command id.");
+        return
+    };
+    let mut_ok = true;
+    let mut_error = "";
+    if j_has(body, "error") {
+        let err_text = j_str(body, "error");
+        if !err_text.is_empty() {
+            mut_ok = false;
+            mut_error = err_text;
+        } else if j_has(body, "ok") {
+            if !j_bool(body, "ok", true) {
+                mut_ok = false;
+                mut_error = "Command failed.".clone();
+            }
+        }
+    } else if j_has(body, "ok") {
+        if !j_bool(body, "ok", true) {
+            mut_ok = false;
+            mut_error = "Command failed.".clone();
+        }
+    };
+    let mut_result = "null".clone();
+    if mut_ok {
+        if j_raw(body, "result") is .Some(raw) {
+            mut_result = raw;
+        } else if j_raw(body, "value") is .Some(raw) {
+            mut_result = raw;
+        }
+    };
+    reply_store(mut srv, mut_id.clone(), mut_ok, mut_result, mut_error);
+    emit_event(mut srv, "command.replied", "{\"id\":${server.http.quoted(mut_id.clone())},\"ok\":${mut_ok}}");
+    let resp_body = "{\"ok\":true,\"id\":${server.http.quoted(mut_id)},\"delivered\":true}";
+    response_json_raw(mut c, req, 200u64, resp_body);
+}
+
+fn handle_events(mut srv: Server, mut c: Conn, req: server.http.Request) {
+    if req.method != "GET" {
+        response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        return
+    };
+    let since = server.http.query_u64(req.query.clone(), "since", 0u64);
+    let after = server.http.query_u64(req.query.clone(), "after", 0u64);
+    let cursor = if after > since { after } else { since };
+    let accept = server.http.header_value(req.headers, "accept");
+    let stream_q = server.http.query_value(req.query.clone(), "stream") ?? "";
+    let sse_q = server.http.query_value(req.query.clone(), "sse") ?? "";
+    let fmt_q = server.http.query_value(req.query.clone(), "format") ?? "";
+    let streaming = accept.contains("text/event-stream") || stream_q == "1" || stream_q == "true" || sse_q == "1" || fmt_q == "sse";
+    if streaming {
+        let headers = server.http.sse_headers();
+        c.outbox.push_bytes(headers.view_of());
+        let mut_cursor = cursor;
+        let i = 0u64;
+        while i < srv.events.len() {
+            let ev = srv.events[i];
+            if ev.seq > mut_cursor {
+                let chunk = "id: ${ev.seq}\nevent: ${ev.type_name}\ndata: ${ev.json}\n\n";
+                c.outbox.push_str(chunk);
+                mut_cursor = ev.seq;
+            };
+            i = i + 1u64;
+        };
+        c.sse_cursor = mut_cursor;
+        c.waiting = 4u8;
+        c.wait_keep_alive = true;
+        return
+    };
+    let limit = server.http.query_u64(req.query.clone(), "limit", 1000u64);
+    let lim = if limit == 0u64 { 1000u64 } else if limit > 5000u64 { 5000u64 } else { limit };
+    let body = events_json_since(srv, cursor, lim);
+    response_json_raw(mut c, req, 200u64, body);
+}
+
+fn handle_status(srv: Server, mut c: Conn, req: server.http.Request) {
+    if req.method != "GET" && req.method != "HEAD" {
+        response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        return
+    };
+    let body = status_object(srv);
+    let resp = server.http.build_response(200u64, "application/json; charset=utf-8", std.bytes.of_str(body), "Cache-Control: no-store\r\n", req.keep_alive, req.method == "HEAD");
+    send_http(mut c, req.keep_alive, resp);
+}
+
+fn respond_local_result(mut c: Conn, req: server.http.Request, result: str) {
+    let body = "{\"result\":${result}}";
+    response_json_raw(mut c, req, 200u64, body);
+}
+
+fn start_batch(mut srv: Server, mut c: Conn, req: server.http.Request, args: std.json.Value, now: u64) {
+    let steps_count = j_array_count(args, "steps");
+    if steps_count == 0u64 {
+        response_for_error(mut c, req.keep_alive, 400u64, "batch requires a nonempty steps array.");
+        return
+    };
+    if steps_count > MAX_BATCH_STEPS {
+        response_for_error(mut c, req.keep_alive, 400u64, "batch supports at most 200 steps.");
+        return
+    };
+    let specs = Vec.new<StepSpec>();
+    let i = 0u64;
+    while i < steps_count {
+        let item = match j_array_item(args, "steps", i) {
+            .Some(v) => v,
+            .None => std.json.object().finish(),
+        };
+        match step_from_value(item) {
+            .Ok(spec) => specs.push(spec),
+            .Err(message) => {
+                response_for_error(mut c, req.keep_alive, 400u64, message);
+                return
+            }
+        };
+        i = i + 1u64;
+    };
+    let mut_session = j_str(args, "session");
+    if mut_session.is_empty() { mut_session = active_session_id(srv) }
+    let stop_on_error = j_bool(args, "stopOnError", true);
+    let b = empty_batch();
+    b.steps = specs;
+    b.session = mut_session;
+    b.stop_on_error = stop_on_error;
+    b.started_ms = now;
+    let output = batch_advance(mut srv, mut b, now);
+    if !output.is_empty() {
+        respond_local_result(mut c, req, output);
+        return
+    };
+    c.batch = b;
+    c.waiting = 3u8;
+    c.wait_keep_alive = req.keep_alive;
+}
+
+fn handle_command(mut srv: Server, mut c: Conn, req: server.http.Request, now: u64) {
+    if req.method != "POST" {
+        if req.method == "GET" {
+            let body = "{\"error\":\"Use POST /control/command with a JSON command.\"}";
+            response_json_raw(mut c, req, 405u64, body);
+        } else {
+            response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        };
+        return
+    };
+    let body = match json_body_result(req) {
+        .Ok(v) => v,
+        .Err(message) => {
+            response_for_error(mut c, req.keep_alive, 400u64, message);
+            return
+        }
+    };
+    let mut_name = j_str(body, "name");
+    if mut_name.is_empty() { mut_name = j_str(body, "command") }
+    if mut_name.is_empty() { mut_name = j_str(body, "cmd") }
+    let has_args = j_has(body, "args");
+    let mut_args = if has_args {
+        match body.get_view("args") {
+            .Some(field) => if field.is_object() { field.to_owned() } else {
+                response_for_error(mut c, req.keep_alive, 400u64, "Command args must be an object.");
+                return
+            },
+            .None => std.json.object().finish(),
+        }
+    } else {
+        object_without(body, ["name", "command", "cmd", "args"])
+    };
+    if mut_name.is_empty() {
+        if j_has(body, "steps") {
+            mut_name = "batch".clone();
+            mut_args = object_without(body, ["name", "command", "cmd", "args", "steps"]);
+            mut_args = object_set(mut_args, "steps", match body.get_view("steps") { .Some(f) => f.to_owned(), .None => std.json.Value.Null });
+        } else {
+            response_for_error(mut c, req.keep_alive, 400u64, "Missing command name.");
+            return
+        }
+    };
+    let session_hint = if j_str(mut_args, "session").is_empty() { j_str(body, "session") } else { j_str(mut_args, "session") };
+    if mut_name == "batch" {
+        start_batch(mut srv, mut c, req, mut_args, now);
+        return
+    };
+    if is_local_command(mut_name.clone()) {
+        match local_command_result(mut srv, mut_name.clone(), mut_args, session_hint.clone()) {
+            .Ok(result) => respond_local_result(mut c, req, result),
+            .Err(message) => response_for_error(mut c, req.keep_alive, 400u64, message),
+        };
+        return
+    };
+    // Dispatch to the active tab.
+    let mut_target = session_hint.clone();
+    if mut_target.is_empty() { mut_target = active_session_id(srv) }
+    if mut_target.is_empty() {
+        response_for_error(mut c, req.keep_alive, 400u64, "No connected tabs. Open Web Sim or start a tab.");
+        return
+    };
+    if find_session_index(srv, mut_target.clone()) is .None {
+        response_for_error(mut c, req.keep_alive, 400u64, "Unknown session.");
+        return
+    };
+    let timeout_ms = j_u64(mut_args, "timeout", 15000u64);
+    let timeout = if timeout_ms < 1u64 { 1u64 } else if timeout_ms > 120000u64 { 120000u64 } else { timeout_ms };
+    let args_text = std.json.encode(mut_args);
+    let cmd_id = enqueue_command(mut srv, mut_target.clone(), mut_name.clone(), args_text);
+    emit_event(mut srv, "command.dispatched", "{\"id\":${server.http.quoted(cmd_id.clone())},\"name\":${server.http.quoted(mut_name.clone())},\"session\":${server.http.quoted(mut_target.clone())}}");
+    c.waiting = 2u8;
+    c.wait_cmd_id = cmd_id;
+    c.wait_deadline_ms = now + timeout;
+    c.wait_keep_alive = req.keep_alive;
+}
+
+fn route_control(mut srv: Server, mut c: Conn, req: server.http.Request, endpoint: str, now: u64) needs { std.sys.Fs } {
+    if !authorized(srv, req) {
+        let resp = server.http.json_response(403u64, "{\"error\":\"Web Sim control authorization failed.\"}", false);
+        send_http(mut c, false, resp);
+        return
+    };
+    if endpoint == "status" {
+        handle_status(srv, mut c, req);
+    } else if endpoint == "session" {
+        if req.method == "POST" {
+            handle_session_post(mut srv, mut c, req);
+        } else if req.method == "GET" || req.method == "HEAD" {
+            handle_session_get(srv, mut c, req);
+        } else {
+            response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        }
+    } else if endpoint == "sessions" {
+        if req.method == "GET" || req.method == "HEAD" {
+            handle_session_get(srv, mut c, req);
+        } else {
+            response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        }
+    } else if endpoint == "next" {
+        handle_next(mut srv, mut c, req, now);
+    } else if endpoint == "reply" {
+        handle_reply(mut srv, mut c, req);
+    } else if endpoint == "command" {
+        handle_command(mut srv, mut c, req, now);
+    } else if endpoint == "events" {
+        handle_events(mut srv, mut c, req);
+    } else if endpoint == "devices" {
+        if req.method == "GET" || req.method == "HEAD" {
+            let body = server.devices.devices_json();
+            let resp = server.http.build_response(200u64, "application/json; charset=utf-8", std.bytes.of_str(body), "Cache-Control: no-store\r\n", req.keep_alive, req.method == "HEAD");
+            send_http(mut c, req.keep_alive, resp);
+        } else {
+            response_for_error(mut c, req.keep_alive, 405u64, "Method not allowed.");
+        }
+    } else {
+        response_for_error(mut c, req.keep_alive, 404u64, "Not found.");
+    };
+}
+
+fn route_request(mut srv: Server, mut c: Conn, req: server.http.Request, now: u64) needs { std.sys.Fs } {
+    if control_endpoint(req.path.clone()) is .Some(endpoint) {
+        route_control(mut srv, mut c, req, endpoint, now);
+        return
+    };
+    if req.path.starts_with("/control/") || req.path == "/control" {
+        if !authorized(srv, req) {
+            let resp = server.http.json_response(403u64, "{\"error\":\"Web Sim control authorization failed.\"}", false);
+            send_http(mut c, false, resp);
+        } else {
+            response_for_error(mut c, req.keep_alive, 404u64, "Not found.");
+        };
+        return
+    };
+    route_static(mut c, req, srv.root.clone(), srv.studio);
+}
+
+// ---- Connection I/O -------------------------------------------------------
+
+enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Failed
+}
+
+fn io_step(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn read_step(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd);
+    let step: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536u64)?;
+        if n == 0u64 { .Failed } else { .Moved { n } }
+    } catch {
+        err => io_step(err),
+    };
+    let _ = std.os.into_raw(move f);
+    step
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd);
+    let step: IoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, 0u64)? }
+    } catch {
+        err => io_step(err),
+    };
+    let _ = std.os.into_raw(move f);
+    step
+}
+
+fn flush_conn(mut c: Conn) needs { std.sys.Net } {
+    loop {
+        if c.outbox.len() == 0u64 { break }
+        match write_some(c.fd, c.outbox) {
+            .Moved { n } => if n == 0u64 { break } else { c.outbox.consume(n) },
+            .Blocked => break,
+            .Failed => {
+                c.dead = true;
+                break
+            }
+        }
+    };
+    if c.close_after && c.outbox.len() == 0u64 { c.dead = true }
+}
+
+fn process_input(mut srv: Server, mut c: Conn, now: u64) needs { std.sys.Fs } {
+    loop {
+        if c.dead || c.waiting != 0u8 || c.close_after { break }
+        match server.http.read_request(mut c.inbox) {
+            .NeedMore => break,
+            .Bad => {
+                response_text(mut c, server.http.Request { method: "GET".clone(), target: "".clone(), path_raw: "".clone(), path: "".clone(), query: "".clone(), version: "HTTP/1.1".clone(), headers: "".clone(), body: Vec.new<u8>(), keep_alive: false }, 400u64, "Bad Request\n");
+                break
+            }
+            .TooLarge => {
+                response_text(mut c, server.http.Request { method: "GET".clone(), target: "".clone(), path_raw: "".clone(), path: "".clone(), query: "".clone(), version: "HTTP/1.1".clone(), headers: "".clone(), body: Vec.new<u8>(), keep_alive: false }, 413u64, "Payload Too Large\n");
+                break
+            }
+            .Done { request, consumed: _ } => {
+                route_request(mut srv, mut c, request, now);
+            }
+        }
+    }
+}
+
+fn read_conn(mut srv: Server, mut c: Conn, now: u64) needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        let before = c.inbox.len();
+        match read_step(c.fd, mut c.inbox) {
+            .Moved { n: _ } => {
+                let grew = c.inbox.len() > before;
+                if !grew { break }
+                // For body-less requests, a single recv often has the full request; continue until block/EOF.
+                if c.inbox.len() > 16777216u64 { c.dead = true; break }
+            }
+            .Blocked => break,
+            .Failed => {
+                // Peer closed after sending a request; process what arrived before closing.
+                process_input(mut srv, mut c, now);
+                c.close_after = true;
+                break
+            }
+        }
+    };
+    if !c.dead && !c.close_after { process_input(mut srv, mut c, now) }
+}
+
+fn sync_interest(mut poll: std.sys.Poller, fd: i32, mut c: Conn) needs { std.sys.Poll } {
+    let want = c.outbox.len() > 0u64;
+    if want != c.poll_writable {
+        let interest = if want {
+            std.sys.Interest.union(std.sys.Interest.of(.Readable), std.sys.Interest.of(.Writable))
+        } else {
+            std.sys.Interest.of(.Readable)
+        };
+        let token = std.sys.Token { raw: c.fd.to_u64() + 1u64 };
+        try {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?;
+            c.poll_writable = want;
+        } catch {
+            std.sys.IoError { .. } => (),
+        };
+    };
+}
+
+// ---- Waiter servicing -----------------------------------------------------
+
+fn send_wait_response(mut c: Conn, keep_alive: bool, resp: std.bytes.Bytes) {
+    c.outbox.push_bytes(resp.view_of());
+    c.waiting = 0u8;
+    c.wait_session = "".clone();
+    c.wait_cmd_id = "".clone();
+    c.wait_deadline_ms = 0u64;
+    if !keep_alive { c.close_after = true }
+}
+
+fn service_one_conn(mut srv: Server, mut c: Conn, now: u64) {
+    if c.waiting == 1u8 {
+        if find_session_index(srv, c.wait_session.clone()) is .Some(idx) {
+            srv.sessions[idx].last_seen_ms = now;
+            if srv.sessions[idx].queue.len() > 0u64 {
+                let cmd = try {
+                    srv.sessions[idx].queue.remove(0u64)?
+                } catch {
+                    std.NotFound { .. } => Command { id: "".clone(), name: "".clone(), args: "{}".clone(), created_ms: now }
+                };
+                let body = command_json(cmd);
+                let ka = c.wait_keep_alive;
+                let resp = server.http.json_response(200u64, body, ka);
+                send_wait_response(mut c, ka, resp);
+                return
+            };
+        } else {
+            let ka = c.wait_keep_alive;
+            let resp = server.http.json_response(400u64, "{\"error\":\"Session closed.\"}", ka);
+            send_wait_response(mut c, ka, resp);
+            return
+        };
+        // Pending network mock sync.
+        if find_mock_index(srv, c.wait_session.clone()) is .Some(midx) {
+            if srv.mocks[midx].sync_pending {
+                srv.mocks[midx].sync_pending = false;
+                let rules_json = rules_array_json(mut srv, midx);
+                let sync_args = "{\"action\":\"replace\",\"rules\":${rules_json}}";
+                let cmd_id = enqueue_command(mut srv, c.wait_session.clone(), "network_mock".clone(), sync_args);
+                if find_session_index(srv, c.wait_session.clone()) is .Some(sidx) {
+                    if srv.sessions[sidx].queue.len() > 0u64 {
+                        let cmd = try {
+                            srv.sessions[sidx].queue.remove(0u64)?
+                        } catch {
+                            std.NotFound { .. } => Command { id: cmd_id, name: "network_mock".clone(), args: "{\"action\":\"replace\",\"rules\":[]}".clone(), created_ms: now }
+                        };
+                        let body = command_json(cmd);
+                        let ka = c.wait_keep_alive;
+                        let resp = server.http.json_response(200u64, body, ka);
+                        send_wait_response(mut c, ka, resp);
+                        return
+                    }
+                }
+            }
+        };
+        if now >= c.wait_deadline_ms {
+            let ka = c.wait_keep_alive;
+            let resp = server.http.build_response(204u64, "", std.bytes.of_str(""), "Cache-Control: no-store\r\n", ka, false);
+            send_wait_response(mut c, ka, resp);
+        };
+        return
+    };
+    if c.waiting == 2u8 {
+        if reply_get(mut srv, c.wait_cmd_id.clone()) is .Some(reply) {
+            let ka = c.wait_keep_alive;
+            let resp = if reply.ok {
+                server.http.json_response(200u64, "{\"result\":${reply.result}}", ka)
+            } else {
+                server.http.json_response(400u64, "{\"error\":${server.http.quoted(reply.error)}}", ka)
+            };
+            send_wait_response(mut c, ka, resp);
+            return
+        };
+        if now >= c.wait_deadline_ms {
+            let ka = c.wait_keep_alive;
+            let resp = server.http.json_response(400u64, "{\"error\":\"Tab command timed out.\"}", ka);
+            send_wait_response(mut c, ka, resp);
+        };
+        return
+    };
+    if c.waiting == 3u8 {
+        let output = batch_advance(mut srv, mut c.batch, now);
+        if !output.is_empty() {
+            let ka = c.wait_keep_alive;
+            let resp = server.http.json_response(200u64, "{\"result\":${output}}", ka);
+            send_wait_response(mut c, ka, resp);
+        };
+        return
+    };
+    if c.waiting == 4u8 {
+        let i = 0u64;
+        while i < srv.events.len() {
+            let ev = srv.events[i];
+            if ev.seq > c.sse_cursor {
+                let chunk = "id: ${ev.seq}\nevent: ${ev.type_name}\ndata: ${ev.json}\n\n";
+                c.outbox.push_str(chunk);
+                c.sse_cursor = ev.seq;
+            };
+            i = i + 1u64;
+        };
+    };
+}
+
+fn service_waiters(mut srv: Server, now: u64) {
+    let fds = Vec.new<i32>();
+    let keys = srv.conns.keys_view();
+    let i = 0u64;
+    while i < keys.len() {
+        fds.push(keys[i]);
+        i = i + 1u64;
+    };
+    let j = 0u64;
+    while j < fds.len() {
+        let fd = fds[j];
+        if srv.conns.remove(fd) is .Some(c0) {
+            let c = c0;
+            service_one_conn(mut srv, mut c, now);
+            if c.close_after && c.outbox.len() == 0u64 { c.dead = true }
+            if !c.dead { srv.conns.insert(fd, move c) }
+        };
+        j = j + 1u64;
+    };
+}
+
+fn flush_all(mut srv: Server) needs { std.sys.Net } {
+    let fds = Vec.new<i32>();
+    let keys = srv.conns.keys_view();
+    let i = 0u64;
+    while i < keys.len() {
+        fds.push(keys[i]);
+        i = i + 1u64;
+    };
+    let j = 0u64;
+    while j < fds.len() {
+        let fd = fds[j];
+        if srv.conns.remove(fd) is .Some(c0) {
+            let c = c0;
+            flush_conn(mut c);
+            if c.close_after && c.outbox.len() == 0u64 { c.dead = true }
+            if !c.dead {
+                srv.conns.insert(fd, move c);
+            } else {
+                std.sys.Net.close_quiet(std.os.from_raw(fd));
+            }
+        };
+        j = j + 1u64;
+    };
+}
+
+fn check_shutdown(mut watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let stop = false;
+    loop {
+        let next: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(watcher)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        };
+        match next {
+            .Some(sig) => match sig {
+                .Int => { stop = true },
+                .Term => { stop = true },
+                _ => (),
+            },
+            .None => break,
+        }
+    };
+    stop
+}
+
+// ---- CLI configuration ----------------------------------------------------
+
+fn parse_args() -> Config needs { std.sys.Env } {
+    let args = std.os.args();
+    let mut_host = std.sys.Env.var("WEB_SIM_HOST") ?? "127.0.0.1";
+    let mut_port_text = std.sys.Env.var("PORT") ?? "4173";
+    let mut_token = std.sys.Env.var("WEB_SIM_TOKEN") ?? "";
+    let mut_studio = false;
+    let mut_root = "";
+    let mut_root_set = false;
+    let mut_help = false;
+    let mut_valid = true;
+    let mut_message = "";
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--host" && i + 1u64 < args.len() {
+            mut_host = args[i + 1u64].clone();
+            i = i + 2u64;
+        } else if arg.starts_with("--host=") {
+            mut_host = arg[7..arg.len()].clone();
+            i = i + 1u64;
+        } else if arg == "--port" && i + 1u64 < args.len() {
+            mut_port_text = args[i + 1u64].clone();
+            i = i + 2u64;
+        } else if arg.starts_with("--port=") {
+            mut_port_text = arg[7..arg.len()].clone();
+            i = i + 1u64;
+        } else if arg == "-p" && i + 1u64 < args.len() {
+            mut_port_text = args[i + 1u64].clone();
+            i = i + 2u64;
+        } else if arg == "--token" && i + 1u64 < args.len() {
+            mut_token = args[i + 1u64].clone();
+            i = i + 2u64;
+        } else if arg.starts_with("--token=") {
+            mut_token = arg[8..arg.len()].clone();
+            i = i + 1u64;
+        } else if arg == "--studio" {
+            mut_studio = true;
+            i = i + 1u64;
+        } else if arg == "--root" || arg == "--dir" || arg == "--dist" || arg == "--static" {
+            if i + 1u64 < args.len() {
+                mut_root = args[i + 1u64].clone();
+                mut_root_set = true;
+                i = i + 2u64;
+            } else {
+                mut_valid = false;
+                mut_message = "${arg} requires a directory.";
+                i = i + 1u64;
+            }
+        } else if arg.starts_with("--root=") || arg.starts_with("--dir=") || arg.starts_with("--dist=") || arg.starts_with("--static=") {
+            let eq = arg.find("=") ?? arg.len();
+            mut_root = arg[eq + 1u64..arg.len()].clone();
+            mut_root_set = true;
+            i = i + 1u64;
+        } else if arg == "--help" || arg == "-h" {
+            mut_help = true;
+            i = i + 1u64;
+        } else if arg == "--version" {
+            mut_help = true;
+            i = i + 1u64;
+        } else if arg == "--no-open" || arg == "--native" || arg == "--release" {
+            i = i + 1u64;
+        } else if arg == "--host" || arg == "--port" || arg == "--token" {
+            mut_valid = false;
+            mut_message = "${arg} requires a value.";
+            i = i + 1u64;
+        } else {
+            // Ignore unknown optional flags, reject unknown values.
+            if arg.starts_with("-") {
+                i = i + 1u64;
+            } else {
+                i = i + 1u64;
+            }
+        }
+    };
+    let mut_port = DEFAULT_PORT;
+    if mut_valid {
+        let parsed_port = try { std.num.parse_u64(mut_port_text.trim())? } catch { _ => 99999u64 };
+        if parsed_port > 65535u64 {
+            mut_valid = false;
+            mut_message = "Choose a port from 0 to 65535.";
+        } else {
+            mut_port = parsed_port.to_u16();
+        }
+    };
+    if mut_host.is_empty() {
+        mut_valid = false;
+        mut_message = "Host must not be empty.";
+    };
+    let cfg = Config {
+        host: mut_host,
+        port: mut_port,
+        token: mut_token,
+        studio: mut_studio,
+        root: mut_root,
+        root_set: mut_root_set,
+        valid: mut_valid,
+        help: mut_help,
+        message: mut_message,
+    };
+    cfg
+}
+
+fn usage() -> str {
+    "Web Sim native server\n\nUsage: server [options]\n  --host ADDRESS   Bind address (default 127.0.0.1)\n  --port PORT      Listen port (default 4173, 0 chooses a free port)\n  --token TOKEN    Bearer token for /control (default WEB_SIM_TOKEN)\n  --studio         Serve Browser Studio assets when available\n  --root DIR       Static asset directory (default dist/pages or dist)\n  --help           Show this help\n"
+}
+
+fn resolve_bind(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    if host == "localhost" { return .Ok(std.sys.SocketAddr.localhost(port)) }
+    let v4: Option<std.sys.Ipv4Addr> = try { .Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => .None };
+    if v4 is .Some(ip) { return .Ok(std.sys.SocketAddr.v4(ip, port)) };
+    let v6: Option<std.sys.Ipv6Addr> = try { .Some(std.sys.Ipv6Addr.parse(host)?) } catch { std.Malformed { .. } => .None };
+    if v6 is .Some(ip) { return .Ok(std.sys.SocketAddr.v6(ip, port)) };
+    .Err("Invalid bind host: ${host}")
+}
+
+fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(listener);
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        };
+        let _ = std.os.into_raw(move l);
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client);
+                let cfd = std.os.from_raw(fd);
+                let nonblocked: bool = try {
+                    std.sys.Net.set_nonblocking(cfd, true)?;
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                };
+                let _ = std.os.into_raw(move cfd);
+                if !nonblocked {
+                    std.sys.Net.close_quiet(std.os.from_raw(fd));
+                    continue
+                };
+                let token = std.sys.Token { raw: fd.to_u64() + 1u64 };
+                let watched: bool = try {
+                    std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))?;
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                };
+                if !watched {
+                    std.sys.Net.close_quiet(std.os.from_raw(fd));
+                    continue
+                };
+                srv.conns.insert(fd, new_conn(fd));
+                let _ = now;
+            }
+        }
+    }
+}
+
+fn next_poll_timeout_ns(srv: Server, now: u64) -> u64 {
+    let mut_next = now + 25u64;
+    let keys = srv.conns.keys_view();
+    let i = 0u64;
+    while i < keys.len() {
+        let fd = keys[i];
+        if srv.conns.get_view(fd) is .Some(c) {
+            if c.waiting == 1u8 || c.waiting == 2u8 {
+                if c.wait_deadline_ms > 0u64 && c.wait_deadline_ms < mut_next { mut_next = c.wait_deadline_ms }
+            };
+            if c.waiting == 3u8 && c.batch.waiting_reply {
+                if c.batch.current_deadline_ms > 0u64 && c.batch.current_deadline_ms < mut_next { mut_next = c.batch.current_deadline_ms }
+            };
+        };
+        i = i + 1u64;
+    };
+    if mut_next <= now { return 1000000u64 }
+    let delta = mut_next - now;
+    if delta > 100u64 { 100000000u64 } else { delta * 1000000u64 }
+}
+
+// ---- Main -----------------------------------------------------------------
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let cfg = parse_args();
+    if cfg.help {
+        write_out(usage());
+        return 0u8
+    };
+    if !cfg.valid {
+        write_err("server: ${cfg.message}");
+        return 1u8
+    };
+    let root = pick_root(cfg);
+    let addr = match resolve_bind(cfg.host.clone(), cfg.port) {
+        .Ok(value) => value,
+        .Err(message) => {
+            write_err("server: ${message}");
+            return 1u8
+        }
+    };
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            write_err("server: cannot listen on ${cfg.host}:${cfg.port}");
+            return 1u8
+        }
+    };
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => cfg.port,
+    };
+    let nonblock_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !nonblock_ok {
+        std.sys.Net.close_quiet(move listener);
+        write_err("server: cannot configure listener.");
+        return 1u8
+    };
+    std.sys.Process.ignore_sigpipe();
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener);
+            write_err("server: cannot open poller.");
+            return 1u8
+        }
+    };
+    let sigs = Vec.new<std.sys.Signal>();
+    sigs.push(std.sys.Signal.Int);
+    sigs.push(std.sys.Signal.Term);
+    let watcher = try {
+        std.sys.Signals.open(sigs)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener);
+            try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { .. } => () };
+            write_err("server: cannot watch signals.");
+            return 1u8
+        }
+    };
+    let listener_raw = std.os.into_raw(move listener);
+    let registered = try {
+        std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !registered {
+        std.sys.Net.close_quiet(std.os.from_raw(listener_raw));
+        try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { .. } => () };
+        try { std.sys.Signals.close(move watcher)? } catch { std.sys.IoError { .. } => () };
+        write_err("server: cannot register listener.");
+        return 1u8
+    };
+    let display = if cfg.host == "localhost" { "127.0.0.1".clone() } else { cfg.host.clone() };
+    let started = now_ms();
+    let srv = Server {
+        host: cfg.host.clone(),
+        display_host: display.clone(),
+        port: bound_port,
+        token: cfg.token.clone(),
+        studio: cfg.studio,
+        root,
+        started_ms: started,
+        sessions: Vec.new<Session>(),
+        replies: Vec.new<Reply>(),
+        mocks: Vec.new<MockStore>(),
+        events: Vec.new<Event>(),
+        conns: Map.new<i32, Conn>(),
+        next_id: 0u64,
+        next_seq: 0u64,
+        next_mock: 0u64,
+        active_session: "".clone(),
+    };
+    emit_event(mut srv, "server.started", "{\"port\":${bound_port},\"host\":${server.http.quoted(display.clone())},\"version\":${server.http.quoted(SERVER_VERSION)}}");
+    let url_host = if display.contains(":") { "[${display}]" } else { display.clone() };
+    let studio_label = if cfg.studio { "Web Sim Studio is listening on http://${url_host}:${bound_port}\n" } else { "Web Sim is listening on http://${url_host}:${bound_port}\n" };
+    write_out(studio_label);
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH);
+    let running = true;
+    let mut_watcher = watcher;
+    while running {
+        let now = now_ms();
+        service_waiters(mut srv, now);
+        flush_all(mut srv);
+        if check_shutdown(mut mut_watcher) { break };
+        let timeout_ns = next_poll_timeout_ns(srv, now_ms());
+        ready.clear();
+        let waited: bool = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?;
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        };
+        if !waited { continue }
+        let event_now = now_ms();
+        let i = 0u64;
+        while i < ready.len() {
+            let ev = ready[i];
+            if ev.token.raw == LISTENER_TOKEN {
+                accept_all(mut srv, mut poll, listener_raw, event_now);
+                i = i + 1u64;
+                continue
+            };
+            let fd = (ev.token.raw - 1u64).to_i32();
+            if srv.conns.remove(fd) is .Some(c0) {
+                let c = c0;
+                if ev.readable || ev.hangup || ev.error {
+                    if c.waiting == 4u8 {
+                        if ev.hangup || ev.error {
+                            c.dead = true;
+                        } else {
+                            match read_step(c.fd, mut c.inbox) {
+                                .Failed => { c.dead = true },
+                                _ => (),
+                            }
+                        }
+                    } else {
+                        read_conn(mut srv, mut c, event_now);
+                    }
+                };
+                if ev.writable && !c.dead { flush_conn(mut c) }
+                if !c.dead { flush_conn(mut c) }
+                if c.close_after && c.outbox.len() == 0u64 { c.dead = true }
+                if !c.dead {
+                    sync_interest(mut poll, fd, mut c);
+                    srv.conns.insert(fd, move c);
+                } else {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ();
+                    std.sys.Net.close_quiet(std.os.from_raw(fd));
+                }
+            };
+            i = i + 1u64;
+        }
+    };
+    // Cleanup.
+    std.sys.Poll.deregister(mut poll, listener_raw) ?? ();
+    std.sys.Net.close_quiet(std.os.from_raw(listener_raw));
+    let close_fds = Vec.new<i32>();
+    let keys = srv.conns.keys_view();
+    let ci = 0u64;
+    while ci < keys.len() {
+        close_fds.push(keys[ci]);
+        ci = ci + 1u64;
+    };
+    let cj = 0u64;
+    while cj < close_fds.len() {
+        let fd = close_fds[cj];
+        std.sys.Net.close_quiet(std.os.from_raw(fd));
+        cj = cj + 1u64;
+    };
+    try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { .. } => () };
+    try { std.sys.Signals.close(move mut_watcher)? } catch { std.sys.IoError { .. } => () };
+    0u8
+}

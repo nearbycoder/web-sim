@@ -1,0 +1,323 @@
+// Scale is log2(element bytes). A pair always validates the entire access
+// first, even for Q registers and across separate 1 MiB heap allocations.
+@derive(Copy)
+struct Store { vector: bool, scale: u64, rt: u64, rt2: u64, paired: bool }
+@derive(Copy)
+struct Atomic { w: u64, size: u64, cas: bool, width: u64, flush: u64 }
+
+fn unsigned_load(scale: u64) -> u64 {
+    if scale == 0u64 { I64_LOAD8_U } else { if scale == 1u64 { I64_LOAD16_U } else {
+    if scale == 2u64 { I64_LOAD32_U } else { I64_LOAD }}}
+}
+
+fn narrow_store(scale: u64) -> u64 {
+    if scale == 0u64 { I64_STORE8 } else { if scale == 1u64 { I64_STORE16 } else {
+    if scale == 2u64 { I64_STORE32 } else { I64_STORE }}}
+}
+
+@overflow(wrap)
+fn vector_at(reg: u64) -> u64 { OFF_V + (reg & 31u64) * 16u64 }
+
+@overflow(wrap)
+fn clear_high(mut ws: [u64], dest: u64) {
+    get(mut ws, L_STATE); i64c(mut ws, 0u64); mem(mut ws, I64_STORE, 3u64, wrap_add(dest, 8u64))
+}
+
+fn splat(mut ws: [u64], scale: u64) {
+    if scale != 3u64 {
+        let rep = if scale == 0u64 { REPEAT_BYTE } else { if scale == 1u64 { REPEAT_HALF } else { REPEAT_WORD } };
+        i64c(mut ws, rep);
+        op(mut ws, I64_MUL)
+    }
+}
+
+@overflow(wrap)
+fn store_splat(mut ws: [u64], dest: u64, full: bool) {
+    set(mut ws, L_T1); get(mut ws, L_STATE); get(mut ws, L_T1); mem(mut ws, I64_STORE, 3u64, dest);
+    get(mut ws, L_STATE); if full { get(mut ws, L_T1) } else { i64c(mut ws, 0u64) };
+    mem(mut ws, I64_STORE, 3u64, wrap_add(dest, 8u64))
+}
+
+fn write_index(mut ws: [u64]) -> u64 { bit((ws[EFFECTS] & READ_MEMORY) != 0u64) }
+
+@overflow(wrap)
+fn store_value(mut ws: [u64], base: u64, offset: u64, rt: u64, vector: bool, scale: u64) {
+    if vector {
+        let src = vector_at(rt);
+        get(mut ws, base); get(mut ws, L_STATE);
+        if scale == 4u64 && has_simd(mut ws) {
+            simd_mem(mut ws, V128_LOAD, 3u64, src); simd_mem(mut ws, V128_STORE, 0u64, offset)
+        } else {
+            mem(mut ws, I64_LOAD, 3u64, src); mem(mut ws, narrow_store(scale), 0u64, offset);
+            if scale == 4u64 {
+                get(mut ws, base); get(mut ws, L_STATE); mem(mut ws, I64_LOAD, 3u64, src + 8u64);
+                mem(mut ws, I64_STORE, 0u64, wrap_add(offset, 8u64))
+            }
+        }
+    } else {
+        get(mut ws, base); x_get(mut ws, rt); mem(mut ws, narrow_store(scale), 0u64, offset)
+    }
+}
+
+@overflow(wrap)
+fn store_at(mut ws: [u64], st: Store, base: u64, offset: u64) {
+    store_value(mut ws, base, offset, st.rt, st.vector, st.scale);
+    if st.paired {
+        let next = wrap_add(offset, pow2(mut ws, st.scale));
+        store_value(mut ws, base, next, st.rt2, st.vector, st.scale)
+    }
+}
+
+@overflow(wrap)
+fn store_memory(mut ws: [u64], st: Store, point: Restart) {
+    let write = write_index(mut ws);
+    let width = pow2(mut ws, wrap_add(st.scale, bit(st.paired)));
+    if width == 1u64 {
+        translate(mut ws, write, 1u64, point); store_at(mut ws, st, L_TI0, 0u64)
+    } else {
+        // A direct write has no follow-up guard. Only the cold branch
+        // writes staging bytes and asks f to validate and commit them.
+        address_call(mut ws, write, width); tee(mut ws, L_TI0); op(mut ws, I32_EQZ);
+        pair(mut ws, IF, VOID);
+            store_at(mut ws, st, L_STATE, OFF_STRADDLE);
+            address_call(mut ws, write + 1u64, width); op(mut ws, I32_EQZ);
+            pair(mut ws, IF, VOID); bailout(mut ws, point, 2u64); op(mut ws, END);
+        op(mut ws, ELSE); store_at(mut ws, st, L_TI0, 0u64);
+        op(mut ws, END)
+    }
+}
+
+@overflow(wrap)
+fn modify_at(mut ws: [u64], a: Atomic, staged: bool) {
+    let base = if staged { L_STATE } else { L_TI0 };
+    let offset = if staged { OFF_STRADDLE } else { 0u64 };
+    let rs = rm(a.w);
+    let code = a.w / 4096u64 & 15u64;
+    get(mut ws, base); mem(mut ws, unsigned_load(a.size), 0u64, offset);
+    if a.cas {
+        tee(mut ws, L_T1); x_get(mut ws, rs);
+        if a.size < 3u64 {
+            let m = low_bits(mut ws, wrap_mul(a.width, 8u64));
+            i64c(mut ws, m); op(mut ws, I64_AND)
+        };
+        op(mut ws, I64_EQ); pair(mut ws, IF, VOID);
+        get(mut ws, base); x_get(mut ws, a.w & 31u64)
+    } else {
+        set(mut ws, L_T1); get(mut ws, base);
+        if code == 8u64 {
+            x_get(mut ws, rs)
+        } else { // SWP
+            get(mut ws, L_T1); x_get(mut ws, rs);
+            if code == 0u64 {
+                op(mut ws, I64_ADD)
+            } else {
+                if code == 1u64 {
+                    i64c(mut ws, ALL); op(mut ws, I64_XOR); op(mut ws, I64_AND)
+                } else {
+                    if code == 2u64 {
+                        op(mut ws, I64_XOR)
+                    } else {
+                        op(mut ws, I64_OR)
+                    }
+                }
+            }
+        }
+    };
+    mem(mut ws, narrow_store(a.size), 0u64, offset);
+    if staged { address_call(mut ws, a.flush, a.width); op(mut ws, DROP) };
+    if a.cas { op(mut ws, END) }
+}
+
+@overflow(wrap)
+fn atomic_memory(mut ws: [u64], w: u64, cas: bool, point: Restart) {
+    let size = w / 1073741824u64 & 3u64;
+    let width = pow2(mut ws, size);
+    let write = write_index(mut ws);
+    let a = Atomic { w: w, size: size, cas: cas, width: width, flush: write + 1u64 };
+    gp_get(mut ws, true, rn(w), true); set(mut ws, L_T0);
+    if size == 0u64 {
+        translate(mut ws, write, width, point);
+        modify_at(mut ws, a, false)
+    } else {
+        address_call(mut ws, write, width); tee(mut ws, L_TI0); op(mut ws, I32_EQZ);
+        pair(mut ws, IF, VOID);
+            // A failed write to read-only memory can still have a valid
+            // read pointer. Only a staged cross-chunk read permits RMW.
+            address_call(mut ws, 0u64, width); get(mut ws, L_STATE); i32c(mut ws, OFF_STRADDLE); op(mut ws, I32_ADD);
+            op(mut ws, I32_NE); pair(mut ws, IF, VOID); bailout(mut ws, point, 2u64); op(mut ws, END);
+            modify_at(mut ws, a, true);
+        op(mut ws, ELSE); modify_at(mut ws, a, false);
+        op(mut ws, END)
+    };
+    get(mut ws, L_T1); x_set(mut ws, if cas { rm(w) } else { w & 31u64 })
+}
+
+@overflow(wrap)
+fn load_vector(mut ws: [u64], scale: u64, dest: u64, offset: u64) {
+    get(mut ws, L_STATE); get(mut ws, L_TI0);
+    if scale == 4u64 && has_simd(mut ws) {
+        simd_mem(mut ws, V128_LOAD, 0u64, offset); simd_mem(mut ws, V128_STORE, 3u64, dest)
+    } else {
+        mem(mut ws, unsigned_load(scale), 0u64, offset); mem(mut ws, I64_STORE, 3u64, dest);
+        if scale == 4u64 {
+            get(mut ws, L_STATE); get(mut ws, L_TI0); mem(mut ws, I64_LOAD, 0u64, wrap_add(offset, 8u64));
+            mem(mut ws, I64_STORE, 3u64, wrap_add(dest, 8u64))
+        } else {
+            clear_high(mut ws, dest)
+        }
+    }
+}
+
+fn load_integer(mut ws: [u64], scale: u64, opc: u64, rt: u64, offset: u64) {
+    get(mut ws, L_TI0);
+    if opc == 1u64 {
+        mem(mut ws, unsigned_load(scale), 0u64, offset)
+    } else {
+        if opc == 3u64 {
+            mem(mut ws, if scale == 0u64 { I32_LOAD8_S } else { I32_LOAD16_S }, 0u64, offset);
+            op(mut ws, I64_EXTEND_I32_U)
+        } else {
+            let load = if scale == 0u64 { I64_LOAD8_S } else { if scale == 1u64 { I64_LOAD16_S } else { I64_LOAD32_S } };
+            mem(mut ws, load, 0u64, offset)
+        }
+    };
+    x_set(mut ws, rt)
+}
+
+fn load_value(mut ws: [u64], vector: bool, scale: u64, opc: u64, rt: u64, offset: u64) {
+    if vector { load_vector(mut ws, scale, vector_at(rt), offset) } else { load_integer(mut ws, scale, opc, rt, offset) }
+}
+
+@overflow(wrap)
+fn lane_load(mut ws: [u64], w: u64, duplicate: bool, point: Restart) {
+    let dest = vector_at(w & 31u64);
+    gp_get(mut ws, true, rn(w), true); set(mut ws, L_T0);
+    if duplicate {
+        let scale = w / 1024u64 & 3u64;
+        translate(mut ws, 0u64, pow2(mut ws, scale), point);
+        get(mut ws, L_TI0); mem(mut ws, unsigned_load(scale), 0u64, 0u64); splat(mut ws, scale);
+        store_splat(mut ws, dest, q_bit(w))
+    } else {
+        translate(mut ws, 0u64, 8u64, point);
+        get(mut ws, L_STATE); get(mut ws, L_TI0); mem(mut ws, I64_LOAD, 0u64, 0u64);
+        mem(mut ws, I64_STORE, 3u64, dest + bit(q_bit(w)) * 8u64)
+    }
+}
+
+@overflow(wrap)
+fn literal_load(mut ws: [u64], w: u64, point: Restart) {
+    let size = w / 1073741824u64 & 3u64;
+    let vector = (w & 67108864u64) != 0u64;
+    let scale = if vector { 2u64 + size } else { if size == 1u64 { 3u64 } else { 2u64 } };
+    i64c(mut ws, literal_address(w, point.pc)); set(mut ws, L_T0);
+    translate(mut ws, 0u64, pow2(mut ws, scale), point);
+    load_value(mut ws, vector, scale, if size == 2u64 { 2u64 } else { 1u64 }, w & 31u64, 0u64)
+}
+
+@overflow(wrap)
+fn exclusive(mut ws: [u64], w: u64, paired: bool, point: Restart) {
+    let scale = w / 1073741824u64 & 3u64;
+    let rt = w & 31u64;
+    gp_get(mut ws, true, rn(w), true); set(mut ws, L_T0);
+    if (w & 4194304u64) != 0u64 {
+        translate(mut ws, 0u64, pow2(mut ws, scale + bit(paired)), point);
+        load_integer(mut ws, scale, 1u64, rt, 0u64);
+        if paired { load_integer(mut ws, scale, 1u64, ra(w), pow2(mut ws, scale)) }
+    } else {
+        store_memory(mut ws, Store { vector: false, scale: scale, rt: rt, rt2: ra(w), paired: paired }, point);
+        if (w & 8388608u64) == 0u64 { i32c(mut ws, 0u64); w_set(mut ws, rm(w)) }
+    }
+}
+
+fn writeback(mut ws: [u64], base: u64, mode: u64, delta: u64) {
+    if mode == 1u64 || mode == 3u64 {
+        get(mut ws, L_T0);
+        if mode == 1u64 && delta != 0u64 { i64c(mut ws, delta); op(mut ws, I64_ADD) };
+        gp_set(mut ws, true, base, true)
+    }
+}
+
+@overflow(wrap)
+fn pair_access(mut ws: [u64], w: u64, point: Restart) {
+    let size = w / 1073741824u64 & 3u64;
+    let vector = (w & 67108864u64) != 0u64;
+    let mode = w / 8388608u64 & 3u64;
+    let scale = if vector { 2u64 + size } else { if size == 2u64 { 3u64 } else { 2u64 } };
+    let bytes = pow2(mut ws, scale);
+    let delta = wrap_mul(sext(w / 32768u64 & 127u64, 64u64), bytes);
+    let base = rn(w);
+    let rt = w & 31u64;
+    gp_get(mut ws, true, base, true);
+    if mode != 1u64 && delta != 0u64 { i64c(mut ws, delta); op(mut ws, I64_ADD) };
+    set(mut ws, L_T0);
+    if (w & 4194304u64) != 0u64 {
+        translate(mut ws, 0u64, wrap_mul(bytes, 2u64), point);
+        writeback(mut ws, base, mode, delta);
+        let opc = if size == 1u64 { 2u64 } else { 1u64 }; // LDPSW
+        load_value(mut ws, vector, scale, opc, rt, 0u64);
+        load_value(mut ws, vector, scale, opc, ra(w), bytes)
+    } else {
+        store_memory(mut ws, Store { vector: vector, scale: scale, rt: rt, rt2: ra(w), paired: true }, point);
+        writeback(mut ws, base, mode, delta)
+    }
+}
+
+@overflow(wrap)
+fn single_access(mut ws: [u64], w: u64, point: Restart) {
+    let size = w / 1073741824u64 & 3u64;
+    let vector = (w & 67108864u64) != 0u64;
+    let opc = w / 4194304u64 & 3u64;
+    let scale = if vector && opc >= 2u64 { 4u64 } else { size };
+    let base = rn(w);
+    let rt = w & 31u64;
+    let immediate = (w & 16777216u64) != 0u64;
+    let indexed = !immediate && (w & 2097152u64) != 0u64;
+    let mode = if immediate || indexed { 0u64 } else { w / 1024u64 & 3u64 };
+    let delta = if immediate {
+        wrap_mul(w / 1024u64 & 4095u64, pow2(mut ws, scale))
+    } else {
+        sext(w / 4096u64 & 511u64, 256u64)
+    };
+    gp_get(mut ws, true, base, true);
+    if indexed {
+        extended(mut ws, true, rm(w), w / 8192u64 & 7u64, if (w & 4096u64) != 0u64 { scale } else { 0u64 });
+        op(mut ws, I64_ADD)
+    } else {
+        if mode != 1u64 && delta != 0u64 { i64c(mut ws, delta); op(mut ws, I64_ADD) }
+    };
+    set(mut ws, L_T0);
+    let load = if vector { (opc & 1u64) != 0u64 } else { opc != 0u64 };
+    if load {
+        translate(mut ws, 0u64, pow2(mut ws, scale), point);
+        writeback(mut ws, base, mode, delta);
+        load_value(mut ws, vector, scale, opc, rt, 0u64)
+    } else {
+        store_memory(mut ws, Store { vector: vector, scale: scale, rt: rt, rt2: 0u64, paired: false }, point);
+        writeback(mut ws, base, mode, delta)
+    }
+}
+
+@overflow(wrap)
+fn emit_memory(mut ws: [u64], kind: u64, w: u64, point: Restart) {
+    if kind == SINGLE {
+        single_access(mut ws, w, point)
+    } else {
+        if kind == PAIR {
+            pair_access(mut ws, w, point)
+        } else {
+            if kind == EXCLUSIVE || kind == EXCLUSIVE_PAIR {
+                exclusive(mut ws, w, kind == EXCLUSIVE_PAIR, point)
+            } else {
+                if kind == ATOMIC || kind == CAS {
+                    atomic_memory(mut ws, w, kind == CAS, point)
+                } else {
+                    if kind == LITERAL {
+                        literal_load(mut ws, w, point)
+                    } else {
+                        lane_load(mut ws, w, kind == LD1R, point)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,291 @@
+// Java string heap, modified UTF-8 decoding and text interning helpers.
+// Translated from oil/dex/01-strings.oil.
+
+namespace dex
+
+pub fn string_index(id: u64) -> u64 {
+    if id < STRING_BANK {
+        sat_add(STRINGS, id)
+    } else {
+        sat_sub(IMAGE / 8u64 - 1u64, sat_sub(id, STRING_BANK))
+    }
+}
+
+pub fn text_ceiling(count: u64) -> u64 {
+    sat_sub(IMAGE, wrap_mul(sat_sub(count, STRING_BANK), 8u64))
+}
+
+pub fn next_text_ceiling(mut ws: [u8]) -> u64 {
+    text_ceiling(if cell(ws, FREE_STRINGS) == 0u64 { sat_add(cell(ws, NSTRINGS), 1u64) } else { cell(ws, NSTRINGS) })
+}
+
+pub fn string_slot(mut ws: [u8], ref: u64) -> u64 needs { Host } {
+    check(ref >= STRING && sat_sub(ref, STRING) < cell(ws, NSTRINGS), b"Invalid Java string reference", ref)
+    let slot = string_index(sat_sub(ref, STRING))
+    check((cell(ws, slot) & WORD) >= CHARS, b"Retired Java string reference", ref)
+    slot
+}
+
+pub fn span(mut ws: [u8], ref: u64) -> u64 needs { Host } {
+    if ref == 0u64 { 0u64 } else {
+        let slot = string_slot(mut ws, ref)
+        cell(ws, slot)
+    }
+}
+
+pub fn length(mut ws: [u8], ref: u64) -> u64 needs { Host } {
+    span(mut ws, ref) / 4294967296u64
+}
+
+pub fn address(mut ws: [u8], ref: u64) -> u64 needs { Host } {
+    span(mut ws, ref) & WORD
+}
+
+pub fn allocate_text(mut ws: [u8], count: u64) -> u64 needs { Host } {
+    allocate_units(mut ws, count, 65535u64)
+}
+
+pub fn allocate_java_text(mut ws: [u8], count: u64) -> u64 needs { Host } {
+    allocate_units(mut ws, count, BYTE_ARRAY_LIMIT)
+}
+
+fn allocate_units(mut ws: [u8], count: u64, limit: u64) -> u64 needs { Host } {
+    let free = cell(ws, FREE_STRINGS)
+    let id = if free != 0u64 { sat_sub(free, 1u64) } else { cell(ws, NSTRINGS) }
+    let prefix = cell(ws, NCHARS)
+    let start = sat_add(prefix, 4u64)
+    let end = sat_add(start, wrap_mul(count, 2u64))
+    check(id < STRING_LIMIT && count <= limit && end <= next_text_ceiling(mut ws), b"DEX string heap limit exceeded", count)
+    charge(mut ws, sat_add(1u64, count))
+    if free != 0u64 {
+        save(mut ws, FREE_STRINGS, cell(ws, string_index(id)))
+    } else {
+        bump(mut ws, NSTRINGS, 1u64)
+    }
+    write_unit(mut ws, prefix, 0u64, id)
+    write_unit(mut ws, prefix, 1u64, id / 65536u64)
+    save(mut ws, string_index(id), start | wrap_mul(count, 4294967296u64))
+    bump(mut ws, NEW_STRINGS, 1u64)
+    save(mut ws, NCHARS, end)
+    sat_add(STRING, id)
+}
+
+pub fn unit_at(mut ws: [u8], start: u64, i: u64) -> u64 {
+    packed_word(ws, sat_add(start, wrap_mul(i, 2u64))) & 65535u64
+}
+
+pub fn write_unit(mut ws: [u8], start: u64, i: u64, c: u64) {
+    let at = sat_add(start, wrap_mul(i, 2u64))
+    let a = packed_set(mut ws, at, c & 255u64)
+    let b = packed_set(mut ws, sat_add(at, 1u64), (c / 256u64) & 255u64)
+}
+
+fn continuation(mut ws: [u8]) -> u64 needs { Host } {
+    let b = next_byte(mut ws)
+    check((b & 192u64) == 128u64, b"Invalid DEX modified UTF-8", cell(ws, CURSOR))
+    b & 63u64
+}
+
+fn decode_unit(mut ws: [u8], offset: u64) -> u64 needs { Host } {
+    let a = next_byte(mut ws)
+    check(a != 0u64 && a < 240u64, b"Invalid DEX modified UTF-8", offset)
+    if a < 128u64 { a } else {
+        if a < 224u64 {
+            let v = (a & 31u64) * 64u64 + continuation(mut ws)
+            check(a >= 192u64 && (v == 0u64 || v >= 128u64), b"Invalid DEX modified UTF-8", offset)
+            v
+        } else {
+            let v = (a & 15u64) * 4096u64 + continuation(mut ws) * 64u64 + continuation(mut ws)
+            check(v >= 2048u64, b"Invalid DEX modified UTF-8", offset)
+            v
+        }
+    }
+}
+
+pub fn decode_text(mut ws: [u8], offset: u64) needs { Host } {
+    data_at(mut ws, offset, 2u64, 1u64)
+    begin_cursor(mut ws, offset)
+    let n = uleb(mut ws)
+    let start = address(mut ws, allocate_text(mut ws, n))
+    for i in 0..n {
+        write_unit(mut ws, start, i, decode_unit(mut ws, offset))
+    }
+    check(next_byte(mut ws) == 0u64, b"Invalid DEX string length", offset)
+}
+
+pub fn verify_text(mut ws: [u8], offset: u64) needs { Host } {
+    data_at(mut ws, offset, 2u64, 1u64)
+    begin_cursor(mut ws, offset)
+    let n = uleb(mut ws)
+    charge(mut ws, sat_add(n, 1u64))
+    check(sat_add(cell(ws, CURSOR), n) < cell(ws, CURSOR_LIMIT), b"Invalid DEX string length", offset)
+    save(mut ws, 40u64, n)
+    while cell(ws, 40u64) >= 8u64 {
+        let cursor = cell(ws, CURSOR)
+        let addr = image_address(mut ws, cursor)
+        let chunk = packed_word(ws, addr)
+        if ((chunk | wrap_sub(chunk, 72340172838076673u64)) & 9259542123273814144u64) == 0u64 {
+            bump(mut ws, CURSOR, 8u64)
+            save(mut ws, 40u64, sat_sub(cell(ws, 40u64), 8u64))
+        } else {
+            let valid = decode_unit(mut ws, offset)
+            save(mut ws, 40u64, sat_sub(cell(ws, 40u64), 1u64))
+        }
+    }
+    for i in 0..cell(ws, 40u64) {
+        let valid = decode_unit(mut ws, offset)
+    }
+    check(next_byte(mut ws) == 0u64, b"Invalid DEX string length", offset)
+}
+
+pub fn literal(mut ws: [u8], id: u64) -> u64 needs { Host } {
+    check(id < (if cell(ws, DEX_FILES) == 0u64 { cell(ws, HDR_STRINGS) } else { cell(ws, NSTRINGS) }),
+        b"Invalid DEX string index", id)
+    sat_add(STRING, id)
+}
+
+pub fn matches_at(mut ws: [u8], ref: u64, other: [u8], offset: u64) -> bool needs { Host } {
+    let sp = span(mut ws, ref)
+    let n = sp / 4294967296u64
+    if sat_add(offset, n) > other.len() {
+        false
+    } else {
+        let start = sp & WORD
+        let pivot = sat_sub(n, 2u64)
+        if n >= 3u64 && unit_at(mut ws, start, pivot) != byte_or(other, sat_add(offset, pivot), 0u64) {
+            charge(mut ws, 1u64)
+            false
+        } else {
+            save(mut ws, 853212u64, 0u64)
+            while cell(ws, 853212u64) < n {
+                let i = cell(ws, 853212u64)
+                if unit_at(mut ws, start, i) != byte_or(other, sat_add(offset, i), 0u64) {
+                    break
+                }
+                save(mut ws, 853212u64, sat_add(i, 1u64))
+            }
+            let checked = cell(ws, 853212u64)
+            charge(mut ws, max(1u64, checked))
+            checked == n
+        }
+    }
+}
+
+pub fn matches(mut ws: [u8], ref: u64, other: [u8]) -> bool needs { Host } {
+    length(mut ws, ref) == other.len() && matches_at(mut ws, ref, other, 0u64)
+}
+
+pub fn equals(mut ws: [u8], a: u64, b: u64) -> bool needs { Host } {
+    if a == b { true } else {
+        if a == 0u64 || b == 0u64 { false } else {
+            let sa = span(mut ws, a)
+            let sb = span(mut ws, b)
+            let n = sa / 4294967296u64
+            if n != sb / 4294967296u64 { false } else {
+                let x = sa & WORD
+                let y = sb & WORD
+                save(mut ws, 853212u64, 0u64)
+                while cell(ws, 853212u64) < n {
+                    let i = cell(ws, 853212u64)
+                    if unit_at(mut ws, x, i) != unit_at(mut ws, y, i) { break }
+                    save(mut ws, 853212u64, sat_add(i, 1u64))
+                }
+                let checked = cell(ws, 853212u64)
+                charge(mut ws, max(1u64, checked))
+                checked == n
+            }
+        }
+    }
+}
+
+pub fn text(mut ws: [u8], value: [u8]) -> u64 needs { Host } {
+    let ref_ = allocate_text(mut ws, value.len())
+    let start = address(mut ws, ref_)
+    for i in 0..value.len() {
+        write_unit(mut ws, start, i, byte_or(value, i, 0u64))
+    }
+    ref_
+}
+
+pub fn manifest_text(mut ws: [u8], value: [u8]) -> u64 needs { Host } {
+    let units = 0u64
+    for i in 0..value.len() {
+        let b = byte_or(value, i, 0u64)
+        units = sat_add(units, if b >= 240u64 { 2u64 } else { bit((b & 192u64) != 128u64) })
+    }
+    let ref_ = allocate_text(mut ws, units)
+    let start = address(mut ws, ref_)
+    save(mut ws, 203u64, 0u64)
+    save(mut ws, 204u64, 0u64)
+    while cell(ws, 203u64) < value.len() {
+        let first = byte_or(value, cell(ws, 203u64), 0u64)
+        bump(mut ws, 203u64, 1u64)
+        let extra = if first < 128u64 { 0u64 } else {
+            if first < 224u64 { 1u64 } else { if first < 240u64 { 2u64 } else { 3u64 } }
+        }
+        let base = if extra == 0u64 { first } else {
+            first & (if extra == 1u64 { 31u64 } else { if extra == 2u64 { 15u64 } else { 7u64 } })
+        }
+        let point = base
+        for j in 0..extra {
+            let b = byte_or(value, cell(ws, 203u64), 0u64)
+            bump(mut ws, 203u64, 1u64)
+            check((b & 192u64) == 128u64, b"Invalid UTF-8 in Android metadata", 0u64)
+            point = wrap_mul(point, 64u64) | (b & 63u64)
+        }
+        check(first < 128u64 || first >= 194u64 && first <= 244u64, b"Invalid UTF-8 in Android metadata", 0u64)
+        if extra == 3u64 {
+            check(point >= 65536u64 && point <= 1114111u64, b"Invalid Unicode in Android metadata", point)
+            write_unit(mut ws, start, cell(ws, 204u64), sat_add(55296u64, sat_sub(point, 65536u64) / 1024u64))
+            bump(mut ws, 204u64, 1u64)
+        }
+        write_unit(mut ws, start, cell(ws, 204u64), if extra == 3u64 { 56320u64 + (point & 1023u64) } else { point })
+        bump(mut ws, 204u64, 1u64)
+    }
+    ref_
+}
+
+pub fn join(mut ws: [u8], a: u64, b: u64) -> u64 needs { Host } {
+    let n = length(mut ws, a)
+    let m = length(mut ws, b)
+    let ref_ = allocate_java_text(mut ws, sat_add(n, m))
+    let start = address(mut ws, ref_)
+    let x = packed_copy(mut ws, start, address(mut ws, a), wrap_mul(n, 2u64))
+    let y = packed_copy(mut ws, sat_add(start, wrap_mul(n, 2u64)), address(mut ws, b), wrap_mul(m, 2u64))
+    ref_
+}
+
+pub fn decimal(mut ws: [u8], value: u64) -> u64 needs { Host } {
+    digits(mut ws, magnitude(word(value)), bit(negative(value)))
+}
+
+pub fn long_decimal(mut ws: [u8], value: u64) -> u64 needs { Host } {
+    digits(mut ws, long_magnitude(value), bit(value >= LONG_SIGN))
+}
+
+fn digits(mut ws: [u8], n: u64, sign: u64) -> u64 needs { Host } {
+    save(mut ws, 64u64, n)
+    save(mut ws, 65u64, 0u64)
+    for i in 0..19u64 {
+        let v = cell(ws, 64u64)
+        save(mut ws, sat_add(128u64, i), 48u64 + v % 10u64)
+        bump(mut ws, 65u64, 1u64)
+        if v < 10u64 { break }
+        save(mut ws, 64u64, v / 10u64)
+    }
+    let size = cell(ws, 65u64)
+    let ref_ = allocate_text(mut ws, sat_add(size, sign))
+    let start = address(mut ws, ref_)
+    if sign == 1u64 {
+        write_unit(mut ws, start, 0u64, 45u64)
+    }
+    for i in 0..size {
+        write_unit(mut ws, start, sat_sub(sat_add(size, sign), sat_add(i, 1u64)), get(ws, 128u64, i))
+    }
+    ref_
+}
+
+pub fn unhandled(mut ws: [u8], kind: [u8], owner: u64, name: u64) needs { Host } {
+    unsupported(kind, span(mut ws, owner), span(mut ws, name))
+    stop(kind, owner)
+}

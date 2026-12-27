@@ -1,0 +1,499 @@
+// Native Blood static build validator. Replaces the verification and
+// budget-checking half of scripts/build-site.mjs:
+//   - recursively collects files and total sizes by category
+//   - verifies per-chunk/total budgets
+//   - validates local href/src/poster references in every HTML file
+// Usage: site-validator [dir] (default: dist/pages)
+namespace site_validator;
+
+const BUDGET_HTML: u64 = 131072u64;
+const BUDGET_CSS: u64 = 131072u64;
+const BUDGET_JS_CHUNK: u64 = 8388608u64;
+const BUDGET_JS_TOTAL: u64 = 41943040u64;
+const BUDGET_TOTAL: u64 = 54525952u64;
+
+struct FileInfo {
+    path: str,
+    bytes: u64,
+    category: str,
+}
+
+fn pad_left(s: str, width: u64, fill: str) -> str {
+    let out = s.clone();
+    while out.len() < width { out = "${fill}${out}" };
+    out
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone();
+    while out.len() < width { out.push(" ") };
+    out
+}
+
+fn fixed1(value: u64) -> str {
+    let scaled = (value * 10u64 + 512u64) / 1024u64;
+    let whole = scaled / 10u64;
+    let frac = scaled % 10u64;
+    "${whole}.${frac}"
+}
+
+fn fixed2_mib(value: u64) -> str {
+    let scaled = (value * 100u64 + 524288u64) / 1048576u64;
+    let whole = scaled / 100u64;
+    let frac = scaled % 100u64;
+    let frac_str = pad_left("${frac}", 2u64, "0");
+    "${whole}.${frac_str}"
+}
+
+fn bytes_label(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" }
+    if value < 1048576u64 { return "${fixed1(value)} KiB" }
+    "${fixed2_mib(value)} MiB"
+}
+
+fn ext_of(path: str) -> str {
+    let last_slash = 0u64;
+    let has_slash = false;
+    let dot = 0u64;
+    let has_dot = false;
+    for i in 0..path.len() {
+        let c = path.byte(i);
+        if c == 47u8 {
+            last_slash = i;
+            has_slash = true;
+            has_dot = false;
+        } else if c == 46u8 {
+            dot = i;
+            has_dot = true;
+        }
+    };
+    if !has_dot { return "" }
+    if has_slash && dot < last_slash { return "" }
+    let out = std.bytes.Bytes.new();
+    for i in dot..path.len() {
+        let c = path.byte(i);
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) };
+    };
+    out.to_str() ?? ""
+}
+
+fn category_for(path: str) -> str {
+    let ext = ext_of(path);
+    if ext == ".html" || ext == ".htm" { return "html".clone() }
+    if ext == ".css" { return "css".clone() }
+    if ext == ".js" || ext == ".mjs" { return "js".clone() }
+    if ext == ".woff2" || ext == ".woff" || ext == ".ttf" { return "fonts".clone() }
+    if ext == ".webp" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".svg" || ext == ".ico" {
+        return "images".clone()
+    }
+    if ext == ".zip" || ext == ".apk" || ext == ".ipa" || ext == ".wasm" { return "archives".clone() }
+    "other".clone()
+}
+
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let ca = a.byte(i);
+        let cb = b.byte(i);
+        if ca < cb { return true }
+        if ca > cb { return false }
+    };
+    a.len() < b.len()
+}
+
+fn insert_file(mut files: Vec<FileInfo>, file: FileInfo) {
+    let pos = files.len();
+    files.push(FileInfo { path: file.path.clone(), bytes: file.bytes, category: file.category.clone() });
+    let at = pos;
+    while at > 0u64 {
+        let prev = files[at - 1u64].clone();
+        let cur = files[at].clone();
+        let swap = cur.bytes > prev.bytes || (cur.bytes == prev.bytes && str_less(cur.path.clone(), prev.path.clone()));
+        if !swap { break };
+        files[at] = FileInfo { path: prev.path.clone(), bytes: prev.bytes, category: prev.category.clone() };
+        files[at - 1u64] = FileInfo { path: cur.path.clone(), bytes: cur.bytes, category: cur.category.clone() };
+        at = at - 1u64;
+    }
+}
+
+fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "${dir}/${name}" }
+}
+
+fn full_path(base: str, rel: str) -> str {
+    if rel.is_empty() { base.clone() }
+    else if base.ends_with("/") { "${base}${rel}" }
+    else { "${base}/${rel}" }
+}
+
+fn walk_collect(
+    base: str,
+    mut files: Vec<FileInfo>,
+    mut dirs: Vec<str>,
+) needs { std.sys.Fs } {
+    dirs.push("");
+    let pending = Vec.new<str>();
+    pending.push("");
+    while pending.len() > 0u64 {
+        let rel_dir = pending.pop() ?? "";
+        let current = full_path(base, rel_dir.clone());
+        let entries = std.sys.Fs.list(current) ?? Vec.new<std.sys.DirEntry>();
+        for entry in entries {
+            let name = entry.name.clone();
+            if entry.kind is .Dir {
+                let child_rel = join_rel(rel_dir.clone(), name);
+                dirs.push(child_rel.clone());
+                pending.push(child_rel);
+            } else if entry.kind is .File {
+                let file_rel = join_rel(rel_dir.clone(), name);
+                let absolute = full_path(base, file_rel.clone());
+                let data = std.sys.Fs.read(absolute) ?? Vec.new<u8>();
+                let size = data.len();
+                insert_file(mut files, FileInfo { path: file_rel.clone(), bytes: size, category: category_for(file_rel) });
+            }
+        }
+    };
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn starts_ci(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0..word.len() {
+        if lower_byte(s.byte(at + i)) != lower_byte(word.byte(i)) { return false }
+    };
+    true
+}
+
+fn trim_ws(s: str) -> str {
+    let start = 0u64;
+    let end = s.len();
+    while start < end && is_space_byte(s.byte(start)) { start = start + 1u64 };
+    while end > start && is_space_byte(s.byte(end - 1u64)) { end = end - 1u64 };
+    s[start..end].clone()
+}
+
+fn has_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0u64);
+    let alpha = (first >= 97u8 && first <= 122u8) || (first >= 65u8 && first <= 90u8);
+    if !alpha { return false }
+    let i = 1u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8;
+        if !ok { return c == 58u8 }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn contains_sub(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > s.len() { return false }
+    let i = 0u64;
+    while i + needle.len() <= s.len() {
+        let same = true;
+        for k in 0..needle.len() {
+            if s.byte(i + k) != needle.byte(k) { same = false };
+        };
+        if same { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+fn strip_query_hash(value: str) -> str {
+    let end = value.len();
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if (c == 63u8 || c == 35u8) && i < end { end = i };
+    };
+    trim_ws(value[0..end].clone())
+}
+
+fn attr_match_at(html: str, at: u64) -> u64 {
+    // Returns the name length when href/src/poster is followed by \s*=.
+    let names = ["href", "src", "poster"];
+    for name in names {
+        if starts_ci(html, at, name) {
+            let j = at + name.len();
+            while j < html.len() && is_space_byte(html.byte(j)) { j = j + 1u64 };
+            if j < html.len() && html.byte(j) == 61u8 { return name.len() }
+        }
+    };
+    0u64
+}
+
+fn extract_local_references(html: str) -> Vec<str> {
+    let references = Vec.new<str>();
+    let i = 0u64;
+    while i < html.len() {
+        let boundary = i == 0u64 || !is_word_byte(html.byte(i - 1u64));
+        let mut_advance = 1u64;
+        if boundary {
+            let matched = attr_match_at(html, i);
+            if matched > 0u64 {
+                let mut_j = i + matched;
+                while mut_j < html.len() && is_space_byte(html.byte(mut_j)) { mut_j = mut_j + 1u64 };
+                if mut_j < html.len() && html.byte(mut_j) == 61u8 {
+                    mut_j = mut_j + 1u64;
+                    while mut_j < html.len() && is_space_byte(html.byte(mut_j)) { mut_j = mut_j + 1u64 };
+                    if mut_j < html.len() && (html.byte(mut_j) == 34u8 || html.byte(mut_j) == 39u8) {
+                        let quote = html.byte(mut_j);
+                        let value_start = mut_j + 1u64;
+                        // Find the closing quote byte by byte.
+                        let close = value_start;
+                        while close < html.len() && html.byte(close) != quote { close = close + 1u64 };
+                        if close <= html.len() {
+                            let raw_value = trim_ws(html[value_start..close].clone());
+                            let value = strip_query_hash(raw_value.clone());
+                            let skip = raw_value.is_empty() ||
+                                raw_value.starts_with("#") || raw_value.starts_with("?") || raw_value.starts_with("//") ||
+                                has_scheme(raw_value.clone()) || contains_sub(raw_value.clone(), "{{") ||
+                                value.is_empty();
+                            if !skip {
+                                let found_dup = false;
+                                for existing in references {
+                                    if existing == value { found_dup = true };
+                                };
+                                if !found_dup { references.push(value) };
+                            };
+                            mut_advance = close + 1u64 - i;
+                        }
+                    }
+                }
+            }
+        };
+        i = i + mut_advance;
+    };
+    references
+}
+
+fn normalize_rel(path: str) -> str {
+    let parts = Vec.new<str>();
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." { }
+        else if segment == ".." {
+            if parts.len() > 0u64 { let _ = parts.pop() ?? "" };
+        } else {
+            parts.push(segment.clone());
+        }
+    };
+    let out = "";
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push("/") };
+        out.push(parts[i]);
+    };
+    out
+}
+
+fn dirname_rel(path: str) -> str {
+    let last = path.len();
+    let has = false;
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last = i; has = true };
+    };
+    if !has { "" } else { path[0..last].clone() }
+}
+
+fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items { if item == needle { return true } };
+    false
+}
+
+fn resolve_ref(file: str, ref: str) -> str {
+    if ref.starts_with("/") {
+        return normalize_rel(ref[1..ref.len()].clone());
+    };
+    let dir = dirname_rel(file);
+    if dir.is_empty() { normalize_rel(ref.clone()) }
+    else { normalize_rel("${dir}/${ref}") }
+}
+
+struct Validation {
+    checked: u64,
+    broken: str,
+}
+
+fn verify_links(base: str, files: Vec<FileInfo>, dirs: Vec<str>) -> Validation needs { std.sys.Fs } {
+    let html_files = Vec.new<str>();
+    for file in files {
+        if category_for(file.path.clone()) == "html" {
+            html_files.push(file.path.clone());
+        }
+    };
+    // Sort HTML files lexicographically for deterministic traversal.
+    for i in 1..html_files.len() {
+        let cur = html_files[i].clone();
+        let j = i;
+        while j > 0u64 && str_less(cur.clone(), html_files[j - 1u64].clone()) {
+            html_files[j] = html_files[j - 1u64].clone();
+            j = j - 1u64;
+        };
+        html_files[j] = cur;
+    };
+    let checked = 0u64;
+    let broken_items = Vec.new<str>();
+    for rel in html_files {
+        let absolute = full_path(base, rel.clone());
+        let html = std.sys.Fs.read_text(absolute) ?? "";
+        for reference in extract_local_references(html) {
+            let target = resolve_ref(rel.clone(), reference.clone());
+            let mut_final = target.clone();
+            if vec_contains_str(dirs.clone(), target.clone()) {
+                if target.is_empty() { mut_final = "index.html".clone() }
+                else { mut_final = "${target}/index.html" }
+            };
+            let mut_exists = false;
+            for file in files {
+                if file.path == mut_final {
+                    mut_exists = true;
+                    break;
+                }
+            };
+            if mut_exists {
+                checked = checked + 1u64;
+            } else {
+                broken_items.push("${rel} -> ${reference}");
+            }
+        }
+    };
+    let broken = "";
+    for i in 0..broken_items.len() {
+        if i > 0u64 { broken.push(", ") };
+        broken.push(broken_items[i]);
+    };
+    Validation { checked, broken }
+}
+
+struct Summary {
+    categories_html: u64,
+    categories_css: u64,
+    categories_js: u64,
+    categories_fonts: u64,
+    categories_images: u64,
+    categories_archives: u64,
+    categories_other: u64,
+    total: u64,
+    js_total: u64,
+    violations: Vec<str>,
+}
+
+fn summarize(files: Vec<FileInfo>) -> Summary {
+    let c_html = 0u64;
+    let c_css = 0u64;
+    let c_js = 0u64;
+    let c_fonts = 0u64;
+    let c_images = 0u64;
+    let c_archives = 0u64;
+    let c_other = 0u64;
+    let total = 0u64;
+    let js_total = 0u64;
+    let violations = Vec.new<str>();
+    for file in files {
+        let cat = category_for(file.path.clone());
+        if cat == "html" { c_html = c_html + file.bytes }
+        else if cat == "css" { c_css = c_css + file.bytes }
+        else if cat == "js" {
+            c_js = c_js + file.bytes;
+            js_total = js_total + file.bytes;
+            if file.bytes > BUDGET_JS_CHUNK {
+                violations.push("${file.path} is ${bytes_label(file.bytes)}, over the ${bytes_label(BUDGET_JS_CHUNK)} per-chunk budget");
+            }
+        } else if cat == "fonts" { c_fonts = c_fonts + file.bytes }
+        else if cat == "images" { c_images = c_images + file.bytes }
+        else if cat == "archives" { c_archives = c_archives + file.bytes }
+        else { c_other = c_other + file.bytes };
+        total = total + file.bytes;
+        if cat == "html" && file.bytes > BUDGET_HTML {
+            violations.push("${file.path} is ${bytes_label(file.bytes)}, over the ${bytes_label(BUDGET_HTML)} HTML budget");
+        };
+        if cat == "css" && file.bytes > BUDGET_CSS {
+            violations.push("${file.path} is ${bytes_label(file.bytes)}, over the ${bytes_label(BUDGET_CSS)} CSS budget");
+        };
+    };
+    if js_total > BUDGET_JS_TOTAL {
+        violations.push("JavaScript total is ${bytes_label(js_total)}, over the ${bytes_label(BUDGET_JS_TOTAL)} budget");
+    };
+    if total > BUDGET_TOTAL {
+        violations.push("Static artifact total is ${bytes_label(total)}, over the ${bytes_label(BUDGET_TOTAL)} budget");
+    };
+    Summary {
+        categories_html: c_html,
+        categories_css: c_css,
+        categories_js: c_js,
+        categories_fonts: c_fonts,
+        categories_images: c_images,
+        categories_archives: c_archives,
+        categories_other: c_other,
+        total,
+        js_total,
+        violations,
+    }
+}
+
+fn format_report(files: Vec<FileInfo>, summary: Summary) -> str {
+    let lines = Vec.new<str>();
+    lines.push("Static build size summary:".clone());
+    for file in files {
+        if file.category == "html" || file.category == "css" || file.category == "js" {
+            lines.push("  ${pad_right(file.path.clone(), 52u64)} ${pad_left(bytes_label(file.bytes), 10u64, " ")}");
+        }
+    };
+    lines.push("  ${pad_right("HTML".clone(), 52u64)} ${pad_left(bytes_label(summary.categories_html), 10u64, " ")}");
+    lines.push("  ${pad_right("CSS".clone(), 52u64)} ${pad_left(bytes_label(summary.categories_css), 10u64, " ")}");
+    lines.push("  ${pad_right("JavaScript".clone(), 52u64)} ${pad_left(bytes_label(summary.categories_js), 10u64, " ")}");
+    let assets = summary.categories_fonts + summary.categories_images + summary.categories_archives + summary.categories_other;
+    lines.push("  ${pad_right("Fonts / images / archives / other".clone(), 52u64)} ${pad_left(bytes_label(assets), 10u64, " ")}");
+    lines.push("  ${pad_right("Total".clone(), 52u64)} ${pad_left(bytes_label(summary.total), 10u64, " ")}");
+    if summary.violations.len() > 0u64 {
+        lines.push("Size budget violations:".clone());
+        for violation in summary.violations {
+            lines.push("  - ${violation}");
+        }
+    };
+    let out = "";
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") };
+        out.push(lines[i]);
+    };
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args();
+    let base = if args.len() > 0u64 { args[0].clone() } else { "dist/pages".clone() };
+    let files = Vec.new<FileInfo>();
+    let dirs = Vec.new<str>();
+    walk_collect(base.clone(), mut files, mut dirs);
+    let summary = summarize(files.clone());
+    let report = format_report(files.clone(), summary.clone());
+    let validation = verify_links(base.clone(), files.clone(), dirs.clone());
+    let out_bytes = std.bytes.of_str("${report}\n");
+    try { std.sys.Stdio.write_out(out_bytes)? } catch { std.sys.IoError { .. } => () };
+    let failed = false;
+    if validation.broken.len() > 0u64 {
+        std.sys.Stdio.eprintln("Broken local references in generated HTML: ${validation.broken}");
+        failed = true;
+    };
+    if summary.violations.len() > 0u64 {
+        std.sys.Stdio.eprintln("Static build size budget exceeded:");
+        for violation in summary.violations {
+            std.sys.Stdio.eprintln(violation);
+        };
+        failed = true;
+    };
+    if failed { 1u8 } else { 0u8 }
+}

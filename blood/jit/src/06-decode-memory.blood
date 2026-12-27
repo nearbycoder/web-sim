@@ -1,0 +1,104 @@
+// All memory instructions read an address register including SP. Data
+// register 31 is XZR. SIMD registers stay in the CPU buffer throughout.
+@overflow(wrap)
+fn transfer(kind: u64, load: bool, base: u64, data: u64, writeback: u64) -> Decoded {
+    if load {
+        Decoded { kind: kind, reads: base, writes: writeback | data, effects: READ_MEMORY }
+    } else {
+        Decoded { kind: kind, reads: base | data, writes: writeback, effects: WRITE_MEMORY }
+    }
+}
+
+@overflow(wrap)
+fn atomic_transfer(kind: u64, size: u64, inputs: u64, dest: u64) -> Decoded {
+    // Byte operations cannot cross a chunk. Wider atomics also import r
+    // for the staged read-modify-write path.
+    let effects = WRITE_MEMORY | (if size == 0u64 { 0u64 } else { READ_MEMORY });
+    Decoded { kind: kind, reads: inputs, writes: dest, effects: effects }
+}
+
+@overflow(wrap)
+fn decode_exclusive(mut ws: [u64], w: u64, size: u64, base: u64, data: u64) -> Decoded {
+    let acquire = (w & 8388608u64) != 0u64;
+    let load = (w & 4194304u64) != 0u64;
+    let rs = register(mut ws, rm(w));
+    if (w & 2097152u64) == 0u64 {
+        if acquire && (w & 32768u64) == 0u64 { return simple(INVALID) };
+        let writeback = if !load && !acquire { rs } else { 0u64 };
+        return transfer(EXCLUSIVE, load, base, data, writeback)
+    };
+    if !acquire && size >= 2u64 {
+        let writeback = if load { 0u64 } else { rs };
+        return transfer(EXCLUSIVE_PAIR, load, base, data | register(mut ws, ra(w)), writeback)
+    };
+    if acquire && ra(w) == 31u64 {
+        return atomic_transfer(CAS, size, base | rs | data, rs)
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_single(mut ws: [u64], w: u64, size: u64, vector: bool, base: u64, data: u64) -> Decoded {
+    let opc = w / 4194304u64 & 3u64;
+    let unsigned_offset = (w & 16777216u64) != 0u64;
+    let indexed = (w & 2097152u64) != 0u64;
+    let mode = w / 1024u64 & 3u64;
+    if !vector && !unsigned_offset && indexed && mode == 0u64 {
+        let atomic_op = w / 4096u64 & 15u64;
+        if atomic_op <= 3u64 || atomic_op == 8u64 {
+            return atomic_transfer(ATOMIC, size, base | register(mut ws, rm(w)), data)
+        };
+        return simple(INVALID)
+    };
+    if (vector && opc >= 2u64 && size != 0u64) || (!vector && size == 2u64 && opc == 3u64) {
+        return simple(INVALID)
+    };
+    if !vector && size == 3u64 && opc >= 2u64 {
+        return accepted(opc == 2u64, IGNORE) // PRFM
+    };
+    let load = if vector { (opc & 1u64) != 0u64 } else { opc != 0u64 };
+    if unsigned_offset { return transfer(SINGLE, load, base, data, 0u64) };
+    if indexed && mode == 2u64 && (w & 16384u64) != 0u64 {
+        return transfer(SINGLE, load, base | register(mut ws, rm(w)), data, 0u64)
+    };
+    if !indexed && mode != 2u64 {
+        let writeback = if mode == 0u64 { 0u64 } else { base };
+        return transfer(SINGLE, load, base, data, writeback)
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_memory(mut ws: [u64], w: u64) -> Decoded {
+    let group = w / 268435456u64 & 3u64;
+    let vector = (w & 67108864u64) != 0u64;
+    let sub = w / 16777216u64 & 3u64;
+    let size = w / 1073741824u64 & 3u64;
+    let base = pow2(mut ws, rn(w));
+    let data = if vector { 0u64 } else { register(mut ws, w & 31u64) };
+    if group == 0u64 && !vector && sub == 0u64 {
+        return decode_exclusive(mut ws, w, size, base, data)
+    };
+    if group == 0u64 && vector && sub == 1u64 {
+        if (w & 3221224448u64) == 222331904u64 {
+            return Decoded { kind: LD1, reads: base, writes: 0u64, effects: READ_MEMORY }
+        };
+        if (w & 3221221376u64) == 222347264u64 {
+            return Decoded { kind: LD1R, reads: base, writes: 0u64, effects: READ_MEMORY }
+        };
+        return simple(INVALID)
+    };
+    if group == 1u64 && sub == 0u64 {
+        if size == 3u64 { return accepted(!vector, IGNORE) };
+        return Decoded { kind: LITERAL, reads: 0u64, writes: data, effects: READ_MEMORY }
+    };
+    if group == 2u64 {
+        let load = (w & 4194304u64) != 0u64;
+        if size == 3u64 || (!vector && size == 1u64 && !load) { return simple(INVALID) };
+        let both = if vector { 0u64 } else { data | register(mut ws, ra(w)) };
+        let writeback = if (w & 8388608u64) != 0u64 { base } else { 0u64 };
+        return transfer(PAIR, load, base, both, writeback)
+    };
+    if group == 3u64 { return decode_single(mut ws, w, size, vector, base, data) };
+    simple(INVALID)
+}

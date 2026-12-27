@@ -1,0 +1,300 @@
+namespace views;
+
+// Menu controls occupy a separate, monotonic ID range. A late tap can
+// never become a tap on a body action or on the next menu's first item.
+const MENU_BASE:u64 = 4294967296u64;
+fn input_string(ws:[u8],address:u64) needs { Host } { Host.write_string(address,Host.get_ref(Host.scope_ref(),"text")) }
+
+@export("menu_origin")
+pub fn menu_origin(ws:[u8],previous:u64) -> u64 needs { Host } { larger(ws, previous,MENU_BASE) }
+
+fn action_count(ws:[u8]) -> u64 needs { Host } {
+    sat_add(ref_number(ws, guest_field(ws, "actions"),"size"),ref_number(ws, guest_field(ws, "menu"),"offset"))
+}
+fn action_value(ws:[u8],key:[u8]) -> u64 needs { Host } {
+    ref_number(ws, child_ref(ws, Host.scope_ref(),"action"),key)
+}
+
+fn menu_body(ws:[u8],index:u64,menu:u64) needs { Host } {
+    let view = view_at(ws, index);
+    write_ref(ws, runtime_ref(ws),"building",view);
+    Host.inject_view(view);
+    let label = child_ref(ws, view,"label");
+    let page = if label == 0u64 { menu } else { page_with(ws, "Label",child_ref(ws, label,"children")) };
+    write_ref(ws, runtime_ref(ws),"page",page);
+    Host.call_body(view,Host.result_buffer())
+}
+
+// A menu builder can either construct controls immediately or return a
+// custom View. Mount its labels and any additional child bodies in order,
+// without appending them to the navigation stack.
+fn build_menu(ws:[u8],first:u64,action:u64,capture:u64,content:u64) needs { Host } {
+    let menu = guest_field(ws, "page");
+    let out = Host.result_buffer();
+    Host.invoke_builder(action,0u64,out,capture,6u64);
+    if content != 0u64 && view_count(ws) == first { let captured = Host.capture_view(content,out); };
+    for i in 0u64..(128u64) {
+        let index = sat_add(first,i);
+        if index >= view_count(ws) { break };
+        menu_body(ws, index,menu)
+    };
+    if sat_sub(view_count(ws),first) > 128u64 { reject(ws, "Menu nesting limit reached") }
+}
+
+@export("close_menu")
+pub fn close_menu(ws:[u8]) needs { Host } {
+    let menu = guest_field(ws, "menu");
+    if menu != 0u64 {
+        retire_actions(ws, ref_number(ws, menu,"start"),ref_number(ws, runtime_ref(ws),"menuEnd"));
+        write_ref(ws, runtime_ref(ws),"menu",0u64)
+    }
+}
+
+// Capture host values, never the numeric handles, on the call scope. A
+// builder can throw or synchronously enter another guest. The matching
+// finally block always restores this frame and retires partial commands.
+fn menu_context(ws:[u8],to:u64,from:u64) needs { Host } {
+    copy_field(ws, to,from,"page");
+    copy_field(ws, to,from,"building");
+    copy_field(ws, to,from,"activeView");
+    copy_field(ws, to,from,"navigation")
+}
+
+fn save_menu_context(ws:[u8],scope:u64,first:u64) needs { Host } {
+    menu_context(ws, scope,runtime_ref(ws));
+    write_number(ws, scope,"first",first);
+    write_number(ws, scope,"modifiers",modifier_count(ws))
+}
+fn restore_menu_context(ws:[u8],scope:u64) needs { Host } {
+    write_number(ws, guest_field(ws, "views"),"length",ref_number(ws, scope,"first"));
+    write_number(ws, guest_field(ws, "modifiers"),"length",ref_number(ws, scope,"modifiers"));
+    menu_context(ws, runtime_ref(ws),scope)
+}
+// Row commands belong to the current redraw. A custom View used as the
+// menu content still needs its body evaluated, but neither that temporary
+// View nor its labels belong in the list's pending body queue.
+fn build_row_actions(ws:[u8],action:u64,capture:u64,content:u64) needs { Host } {
+    let scope = Host.scope_ref();
+    let first = view_count(ws);
+    save_menu_context(ws, scope,first);
+    write_number(ws, scope,"start",action_count(ws));
+    write_flag(ws, scope,"buildingRowActions",true);
+    build_menu(ws, first,action,capture,content);
+    restore_menu_context(ws, scope)
+}
+fn commit_row_actions(ws:[u8]) needs { Host } {
+    let scope = Host.scope_ref();
+    write_ref(ws, last_ref(ws, guest_field(ws, "views")),"rowActions",child_ref(ws, scope,"pendingActions"));
+    write_flag(ws, scope,"buildingRowActions",false)
+}
+@export("abort_row_actions")
+pub fn abort_row_actions(ws:[u8]) needs { Host } {
+    let scope = Host.scope_ref();
+    restore_menu_context(ws, scope);
+    retire_actions(ws, ref_number(ws, scope,"start"),action_count(ws))
+}
+
+// Strip leading, trailing, and consecutive duplicate dividers from a menu
+// item list so Section boundaries and explicit Dividers stay native-clean.
+fn normalize_menu_list(ws:[u8],items:u64) needs { Host } {
+    let count = Host.ref_length(items);
+    if count != 0u64 {
+        let kept = new_list(ws);
+        let last_was_divider = ({ let prev = true; for i in 0u64..(count) { prev = ({ let node = Host.ref_item(items,i);
+            let divider = ref_named(ws, node,"kind","divider");
+            if divider {
+                if !prev { ref_push(ws, kept,node) };
+                true
+            } else {
+                ref_push(ws, kept,node);
+                false
+            } }); }; prev });
+        let n = Host.ref_length(kept);
+        let final_len = if n != 0u64 && ref_named(ws, Host.ref_item(kept,sat_sub(n,1u64)),"kind","divider") { sat_sub(n,1u64) } else { n };
+        if final_len != 0u64 {
+            write_number(ws, items,"length",0u64);
+            for i in 0u64..(final_len) { ref_push(ws, items,Host.ref_item(kept,i)) }
+        }
+    }
+}
+
+@export("open_menu")
+pub fn open_menu(ws:[u8]) needs { Host } {
+    close_menu(ws);
+    let root = runtime_ref(ws);
+    let scope = Host.scope_ref();
+    let first = view_count(ws);
+    save_menu_context(ws, scope,first);
+    let menu = page_with(ws, "Menu",new_list(ws));
+    let start = menu_origin(ws, ref_number(ws, root,"menuEnd"));
+    write_number(ws, menu,"start",start);
+    write_number(ws, menu,"offset",sat_sub(start,action_count(ws)));
+    write_ref(ws, root,"page",menu);
+    write_ref(ws, root,"menu",menu);
+    let action = child_ref(ws, scope,"action");
+    if Host.present(action,"owner") { write_ref(ws, root,"activeView",child_ref(ws, action,"owner")) };
+    let choices = child_ref(ws, action,"pickerChoices");
+    if choices != 0u64 { open_picker_choices(ws, choices,child_ref(ws, menu,"elements")) }
+    else { if ref_flag(ws, action,"colorPicker") { open_color_swatches(ws, action,child_ref(ws, menu,"elements")) }
+    else { build_menu(ws, first,action_value(ws, "action"),action_value(ws, "context"),action_value(ws, "content")) } };
+    normalize_menu_list(ws, child_ref(ws, menu,"elements"));
+    write_flag(ws, scope,"complete",true)
+}
+@export("finish_menu")
+pub fn finish_menu(ws:[u8]) needs { Host } {
+    let scope = Host.scope_ref();
+    if Host.present(scope,"first") {
+        restore_menu_context(ws, scope);
+        write_number(ws, runtime_ref(ws),"menuEnd",action_count(ws));
+        if !ref_flag(ws, scope,"complete") { close_menu(ws) }
+    }
+}
+
+// Selection values are borrowed from the builder. Copy through Swift so
+// an in-place mutation sees the option's owner, even for collection tags.
+fn add_option(ws:[u8],node:u64,source:u64) needs { Host } {
+    let page = guest_field(ws, "page");
+    let binding = child_ref(ws, page,"binding");
+    // A reference-writable key path supplies accessors without metadata.
+    // Keep the inferred type on the current picker, never on its shared root.
+    let stored = ref_number(ws, binding,"type");
+    let meta = if stored == 0u64 && ref_flag(ws, binding,"set") { ref_number(ws, page,"selectionType") } else { stored };
+    let id = if Host.present(page,"bindingID") { ref_number(ws, page,"bindingID") } else { ref_number(ws, binding,"id") };
+    if node != 0u64 && !ref_flag(ws, node,"action") && meta != 0u64 && id != 0u64 {
+        let size = Host.type_size(meta);
+        if size <= 256u64 {
+            let key = sat_add(action_count(ws),1u64);
+            let item = allocate(ws, size);
+            copy_inline(ws, item,source,size);
+            write_flag(ws, node,"selected",Host.same_payload(item,ref_number(ws, page,"selection"),size));
+            write_number(ws, node,"action",key);
+            let command = Host.new_record();
+            write_number(ws, command,"selection",id);
+            write_number(ws, command,"size",size);
+            write_number(ws, command,"item",item);
+            register_command(ws, key,command)
+        }
+    }
+}
+@export("picker_option")
+pub fn picker_option(ws:[u8],source:u64) needs { Host } {
+    add_option(ws, child_ref(ws, Host.scope_ref(),"node"),source)
+}
+@export("copy_picker_tag")
+pub fn copy_picker_tag(ws:[u8],meta:u64,source:u64,target:u64,offset:u64) needs { Host } {
+    let node = Host.property_ref(pointer_at(ws, source));
+    if node != 0u64 && list_position(ws, current_nodes(ws),node,0u64) != 0u64 {
+        // A whole tagged value carries its tag (including nil). When
+        // only the Label moves, the tag is already at the destination.
+        add_option(ws, node,if offset != 0u64 { sat_add(source,offset) } else { sat_add(target,Host.type_size(meta)) })
+    }
+}
+
+fn edit_control(ws:[u8]) needs { Host } {
+    let value = allocate(ws, 16u64);
+    input_string(ws, value);
+    write_binding(ws, action_value(ws, "binding"),value,16u64)
+}
+fn toggle_control(ws:[u8],checked:bool) needs { Host } {
+    let value = allocate(ws, 1u64);
+    write_byte(ws, value,if checked { 0u64 } else { 1u64 });
+    write_binding(ws, action_value(ws, "binding"),value,1u64)
+}
+
+fn invoke_control(ws:[u8],selection:bool,toggle:bool,checked:bool) needs { Host } {
+    if ref_flag(ws, child_ref(ws, Host.scope_ref(),"action"),"hostedButton") { press_hosted_button(ws, child_ref(ws, Host.scope_ref(),"action")) }
+    else { if selection {
+        write_binding(ws, action_value(ws, "selection"),action_value(ws, "item"),action_value(ws, "size"));
+        select_column(ws, child_ref(ws, Host.scope_ref(),"action"))
+    }
+    else { if toggle { toggle_control(ws, checked) }
+    else {
+        Host.control_effect("log");
+        Host.invoke_builder(action_value(ws, "action"),action_value(ws, "item"),allocate(ws, 256u64),action_value(ws, "context"),7u64)
+    } } }
+}
+
+// A field inside the current alert may be edited. Other controls must
+// belong to the frontmost sheet or menu and a visible column.
+fn action_target(ws:[u8],root:u64,id:u64,action:u64,editing:bool) -> u64 needs { Host } {
+    let alert = child_ref(ws, root,"alert");
+    let sheet = child_ref(ws, root,"activeSheet");
+    let menu = child_ref(ws, root,"menu");
+    let inside = alert != 0u64 && editing && alert_element(ws, alert,id,false,false) != 0u64;
+    control_target(ws, ref_flag(ws, root,"activePicker"),!editing && ref_flag(ws, root,"uiKit"),alert != 0u64,inside,
+        sheet != 0u64,ref_number(ws, sheet,"actionStart"),id,ref_number(ws, menu,"start"),ref_number(ws, root,"menuEnd"),
+        ref_flag(ws, action,"collapsed"))
+}
+
+// An input stroke updates the published node in place. Keep the action
+// identity so subsequent queued strokes can land on the same canvas.
+@export("commit_canvas")
+pub fn commit_canvas(ws:[u8],id:u64) -> bool needs { Host } {
+    let action=command_at(ws, id);
+    ref_flag(ws, action,"canvasView") && action_target(ws, runtime_ref(ws),id,action,true)==1u64 && edit_canvas(ws, action)
+}
+
+@export("select_text")
+pub fn select_text(ws:[u8],id:u64) -> bool needs { Host } {
+    let action=command_at(ws, id);
+    let view=ref_number(ws, action,"textView");
+    let record=object_at(ws, view);
+    view!=0u64 && record!=0u64 && ref_flag(ws, action,"input") && !ref_flag(ws, record,"readOnly") &&
+        action_target(ws, runtime_ref(ws),id,action,true)==1u64 && accepts_touch(ws, view) &&
+        set_hosted_range(ws, record,child_ref(ws, Host.scope_ref(),"selectedRange"))
+}
+
+// Only guest mutations require the task scheduler to settle again. System
+// presentations, URL handoff and clipboard operations leave the tree live.
+@export("dispatch_control")
+pub fn dispatch_control(ws:[u8],id:u64,editing:bool) -> bool needs { Host } {
+    let root = runtime_ref(ws);
+    let action = child_ref(ws, Host.scope_ref(),"action");
+    if child_ref(ws, Host.scope_ref(),"inputAccessory") != 0u64 && !ref_flag(ws, action,"inputAccessory") {
+        reject(ws, "The input accessory is no longer active")
+    };
+    let target = action_target(ws, root,id,action,editing);
+    if target != 1u64 {
+        if target == 2u64 { Host.control_effect("uikit") };
+        target == 3u64 && !editing && dismiss_alert(ws, root,id,false)
+    } else {
+        if ref_flag(ws, action,"custom") {
+            Host.control_effect("begin");
+            custom_control(ws, editing)
+        } else {
+        let field = ref_flag(ws, action,"input");
+        if editing && (!field || ref_flag(ws, action,"canvasView")) { reject(ws, "The selected field is no longer active") };
+        if !editing && action == 0u64 { reject(ws, "The selected control is no longer visible") };
+        if !editing && field { false } else {
+            Host.control_effect("begin");
+            let share = child_ref(ws, action,"share") != 0u64;
+            let url = ref_flag(ws, action,"url");
+            if share || child_ref(ws, action,"copySelection") != 0u64 {
+                Host.control_effect(if share { "share" } else { "copy" }); false
+            } else { if url || ref_flag(ws, action,"menu") {
+                Host.control_effect(if url { "url" } else { "menu" }); false
+            } else {
+                if editing { if ref_flag(ws, action,"textView") { edit_representable(ws, action) } else { edit_control(ws) } }
+                else { if ref_flag(ws, action,"shortcutsLink") { activate_shortcuts_link(ws, action) }
+                else { if ref_flag(ws, action,"direct") { push_direct(ws, action_value(ws, "direct"),action_value(ws, "value")) }
+                else { if ref_flag(ws, action,"route") { change_path(ws, action_value(ws, "route"),action_value(ws, "value")) }
+                else { invoke_control(ws, ref_flag(ws, action,"selection"),child_ref(ws, action,"toggle") != 0u64,ref_flag(ws, action,"toggle")) } } } };
+                true
+            } }
+        }
+        }
+    }
+}
+
+@export("dispatch_back")
+pub fn dispatch_back(ws:[u8],target:u64) -> bool needs { Host } {
+    if target == 2u64 { dismiss_alert(ws, runtime_ref(ws),0u64,true) } else {
+        if target == 1u64 { Host.control_effect("cancelPicker") };
+        if target == 3u64 { Host.control_effect("dismissMenu") };
+        if target >= 4u64 {
+            Host.control_effect("begin");
+            dismiss_destination(ws, target)
+        };
+        target == 1u64 || target >= 4u64
+    }
+}

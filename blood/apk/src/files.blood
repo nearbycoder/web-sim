@@ -1,0 +1,114 @@
+// Resolve only compiled resource references. A string which happens to
+// look like an archive path never grants access to an arbitrary ZIP file.
+const RESOLVING: u64 = 49u64
+const CLASS_FILE: u64 = 8u64
+
+// Only normalized classpath names. The archive index compares exact ZIP
+// names and never resolves a guest path against a host file system.
+fn class_path(path: u64) -> bool needs { Host } {
+    if !Host.is_string(path) { return false }
+    let n = Host.size(path)
+    if n == 0u64 || n > 1024u64 || Host.code_unit(path, sat_sub(n, 1u64)) == 47u64 { return false }
+    let ok = true
+    for i in 0..n {
+        let c = Host.code_unit(path, i)
+        let first = i == 0u64 || Host.code_unit(path, sat_sub(i, 1u64)) == 47u64
+        let next = sat_add(i, 1u64)
+        let dot = c == 46u64 && first && (next == n || Host.code_unit(path, next) == 47u64 ||
+            Host.code_unit(path, next) == 46u64 &&
+            (sat_add(next, 1u64) == n || Host.code_unit(path, sat_add(next, 1u64)) == 47u64))
+        ok = ok && c >= 32u64 && c < 127u64 && c != 92u64 && c != 58u64 && !(first && c == 47u64) && !dot
+    }
+    ok
+}
+
+fn resource_target(mut ws: [u8], values: u64, id: u64) -> u64 needs { Host } {
+    save(mut ws, RESOLVING, id)
+    for i in 0..33u64 {
+        let current = cell(ws, RESOLVING)
+        if current == 0u64 || current > NO_INDEX {
+            save(mut ws, RESOLVING, 0u64)
+            break
+        }
+        let mark = Host.scope_mark()
+        let entry = Host.map_get_n(values, current)
+        let kind = if entry != 0u64 { Host.number(entry, b"type") } else { 0u64 }
+        let data = if entry != 0u64 { Host.u32_prop(entry, b"data") } else { 0u64 }
+        Host.scope_release(mark)
+        if kind == 3u64 { break }
+        if (kind != 1u64 && kind != 7u64) || i == 32u64 {
+            save(mut ws, RESOLVING, 0u64)
+            break
+        }
+        save(mut ws, RESOLVING, data)
+    }
+    cell(ws, RESOLVING)
+}
+
+fn ends_ref(s: u64, word: [u8]) -> bool needs { Host } {
+    let n = Host.size(s)
+    let m = word.len()
+    let start = sat_sub(n, m)
+    if n < m { return false }
+    let ok = true
+    for i in 0..m {
+        ok = ok && Host.code_unit(s, sat_add(start, i)) == byte_or(word, i, 0)
+    }
+    ok
+}
+
+fn resource_path(path: u64) -> bool needs { Host } {
+    if !Host.is_string(path) { return false }
+    let n = Host.size(path)
+    if n <= 8u64 || n > 1024u64 || !Host.has_prefix(path, b"res/") { return false }
+    let ok = true
+    for i in 0..n {
+        let c = Host.code_unit(path, i)
+        let prev = if i == 0u64 { 0u64 } else { Host.code_unit(path, sat_sub(i, 1u64)) }
+        ok = ok && (c >= 65u64 && c <= 90u64 || c >= 97u64 && c <= 122u64 || c >= 48u64 && c <= 57u64 ||
+            c == 95u64 || c == 45u64 || c == 36u64 || c == 43u64 ||
+            (c == 47u64 || c == 46u64) && prev != 47u64 && prev != 46u64)
+    }
+    ok
+}
+
+fn resource_format(kind: u64, path: u64, drawing: bool, xml: bool, requested: u64, font: bool) -> u64 needs { Host } {
+    let image = Host.is_text(kind, b"drawable") || Host.is_text(kind, b"mipmap")
+    let document = image || Host.is_text(kind, b"xml") || Host.is_text(kind, b"layout") ||
+        Host.is_text(kind, b"menu") || Host.is_text(kind, b"color") || Host.is_text(kind, b"anim") ||
+        Host.is_text(kind, b"animator") || Host.is_text(kind, b"navigation") ||
+        Host.is_text(kind, b"transition") || Host.is_text(kind, b"interpolator") || Host.is_text(kind, b"font")
+    if !document || (drawing && !image) || !resource_path(path) { return 0u64 }
+    let face = Host.is_text(kind, b"font")
+    if !xml && face && Host.is_text(requested, b"font") && !ends_ref(path, b".xml") {
+        if ends_ref(path, b".ttf") { return FONT_TTF }
+        if ends_ref(path, b".otf") { return FONT_OTF }
+        if ends_ref(path, b".ttc") { return FONT_TTC }
+        return 0u64
+    }
+    if font { return 0u64 }
+    if ends_ref(path, b".xml") { return 1u64 }
+    if xml || !image { return 0u64 }
+    if ends_ref(path, b".png") { return 2u64 }
+    if ends_ref(path, b".jpg") || ends_ref(path, b".jpeg") { return 3u64 }
+    if ends_ref(path, b".webp") { return 4u64 }
+    0u64
+}
+
+fn file_info(mut ws: [u8], n: u64, format: u64, crc: u64, index: u64) -> u64 needs { Host } {
+    save(mut ws, LIMIT, sat_add(BASE, n))
+    if n != cell(ws, EXTRACTED) || n > 8388608u64 || crc32(mut ws, n) != crc { return 0u64 }
+    if format == CLASS_FILE { return 1u64 }
+    if n < 8u64 { return 0u64 }
+    if format >= FONT_TTF && format <= FONT_TTC {
+        return font_style(mut ws, format, index)
+    }
+    if format == 1u64 && rd16(mut ws, BASE) == 3u64 && rd32(mut ws, BASE + 4u64) == n ||
+        format == 2u64 && rd32(mut ws, BASE) == 1196314761u64 && rd32(mut ws, BASE + 4u64) == 169478669u64 ||
+        format == 3u64 && rd16(mut ws, BASE) == 55551u64 && rd8(mut ws, BASE + 2u64) == 255u64 ||
+        format == 4u64 && n >= 12u64 && rd32(mut ws, BASE) == 1179011410u64 && rd32(mut ws, BASE + 8u64) == 1346520407u64 {
+        1u64
+    } else {
+        0u64
+    }
+}

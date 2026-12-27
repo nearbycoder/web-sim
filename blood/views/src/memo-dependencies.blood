@@ -1,0 +1,111 @@
+namespace views;
+
+// Some ARM64 accessors read embedded state slots without entering a trap.
+// Check aligned, exactly representable handles, then record the generation
+// for each slot and registrar separately.
+fn scan_state_slots(ws:[u8],flags:u64,data:u64) needs { Host } {
+    let states = guest_field(ws, "states");
+    let focus = guest_field(ws, "focusStates");
+    if ref_flag(ws, states,"size") || ref_flag(ws, focus,"size") {
+        for i in 0u64..(Host.ref_length(data)/8u64) {
+            let id = Host.data_word(data,wrap_mul(i,8u64),8u64);
+            if id != 0u64 && id <= 9007199254740991u64 && (has_number(ws, states,id) || has_number(ws, focus,id)) {
+                write_flag(ws, flags,"dynamic",true);
+                add_number(ws, ensure_set(ws, flags,"states"),id)
+            }
+        }
+    }
+}
+fn versions(ws:[u8],keys:u64,generations:u64) -> u64 needs { Host } {
+    let result = new_list(ws);
+    for i in 0u64..(Host.ref_length(keys)) {
+        let key = Host.ref_item(keys,i);
+        let pair = single_item(ws, key);
+        ref_push(ws, pair,supplied(ws, Host.map_get(generations,key),Host.numeric_ref(0u64)));
+        ref_push(ws, result,pair)
+    };
+    result
+}
+fn valid_versions(ws:[u8],pairs:u64,generations:u64) -> bool needs { Host } {
+    ({ let valid = true; for i in 0u64..(Host.ref_length(pairs)) { valid = ({ let pair = Host.ref_item(pairs,i);
+        valid && number_value(ws, Host.map_get(generations,Host.ref_item(pair,0u64))) == Host.number_item(pair,1u64) }); }; valid })
+}
+fn unchanged_navigation(ws:[u8],entry:u64) -> bool needs { Host } {
+    let nav = child_ref(ws, entry,"navigation");
+    if nav == 0u64 { true } else { if guest_field(ws, "navigation") != 0u64 { false }
+    else { if ref_flag(ws, nav,"isPath") {
+        let binding = ref_number(ws, nav,"binding");
+        !has_state(ws, binding) || pointer_at(ws, state_value(ws, binding)) == ref_number(ws, nav,"pathHandle")
+    } else { word_at(ws, sat_add(ref_number(ws, nav,"array"),16u64)) == ref_number(ws, entry,"navCount") } } }
+}
+fn dependencies_current(ws:[u8],memo:u64,entry:u64,view:u64,appearance:bool) -> bool needs { Host } {
+    (!ref_flag(ws, entry,"pinned") || ref_number(ws, entry,"index") == active_index(ws)) &&
+        (!ref_flag(ws, entry,"opaque") || ref_number(ws, entry,"mutation") == ref_number(ws, runtime_ref(ws),"_mutationGen")) &&
+        (!appearance || ref_flag(ws, entry,"verifiedNoAppear")) && (!ref_flag(ws, entry,"appeared") || ref_flag(ws, view,"appeared")) &&
+        valid_versions(ws, child_ref(ws, entry,"states"),guest_field(ws, "_slotGen")) &&
+        valid_versions(ws, child_ref(ws, entry,"registrars"),child_ref(ws, memo,"observations")) && unchanged_navigation(ws, entry)
+}
+fn stateful_view(ws:[u8],view:u64) -> bool needs { Host } {
+    ref_flag(ws, child_ref(ws, view,"changes"),"size") || Host.ref_length(child_ref(ws, view,"pendingChanges")) != 0u64 ||
+        Host.any_field(view,"appeared disappear")
+}
+fn record_dependencies(ws:[u8],entry:u64,scope:u64,view:u64,flags:u64) needs { Host } {
+    let memo = child_ref(ws, scope,"memo");
+    let nav = guest_field(ws, "navigation");
+    let changed = nav != 0u64 && !Host.same_ref(nav,child_ref(ws, scope,"navigation"));
+    if changed {
+        write_ref(ws, entry,"navigation",copy_record(ws, nav));
+        if !ref_flag(ws, nav,"isPath") { write_number(ws, entry,"navCount",word_at(ws, sat_add(ref_number(ws, nav,"array"),16u64))) }
+    };
+    let slots = child_ref(ws, flags,"states");
+    if slots != 0u64 { write_ref(ws, entry,"states",versions(ws, Host.map_values(slots),guest_field(ws, "_slotGen"))) };
+    write_ref(ws, entry,"registrars",versions(ws, child_ref(ws, entry,"observed"),child_ref(ws, memo,"observations")));
+    write_flag(ws, entry,"opaque",ref_flag(ws, flags,"opaque"));
+    write_number(ws, entry,"mutation",ref_number(ws, runtime_ref(ws),"_mutationGen"));
+    write_flag(ws, entry,"pinned",ref_flag(ws, flags,"newState") || Host.present(view,"taskSlot") || changed || stateful_view(ws, view));
+    write_flag(ws, entry,"appeared",ref_flag(ws, view,"appeared"));
+    copy_field(ws, entry,view,"taskSlot");
+    copy_field(ws, entry,view,"disappear");
+    write_ref(ws, memo,"lastView",view);
+    write_ref(ws, memo,"lastEntry",entry)
+}
+fn inherit_flag(ws:[u8],parent:u64,flags:u64,key:[u8]) needs { Host } {
+    if ref_flag(ws, flags,key) { write_flag(ws, parent,key,true) }
+}
+@export("inherit_body")
+pub fn inherit_body(ws:[u8]) needs { Host } {
+    let scope = Host.scope_ref();
+    let parent = child_ref(ws, scope,"parent");
+    let flags = child_ref(ws, scope,"flags");
+    inherit_flag(ws, parent,flags,"dynamic");
+    inherit_flag(ws, parent,flags,"opaque");
+    inherit_flag(ws, parent,flags,"time");
+    inherit_flag(ws, parent,flags,"newState");
+    inherit_flag(ws, parent,flags,"readsDark");
+    if ref_flag(ws, flags,"states") {
+        let slots = Host.map_values(child_ref(ws, flags,"states"));
+        let target = ensure_set(ws, parent,"states");
+        for i in 0u64..(Host.ref_length(slots)) { Host.set_member(target,Host.ref_item(slots,i)) }
+    }
+}
+fn replay_dependencies(ws:[u8],entry:u64,view:u64,parent:u64) needs { Host } {
+    let observed = child_ref(ws, entry,"observed");
+    if Host.ref_length(observed) != 0u64 {
+        let set = Host.new_set();
+        for i in 0u64..(Host.ref_length(observed)) { Host.set_member(set,Host.ref_item(observed,i)) };
+        write_ref(ws, view,"observed",set)
+    } else { if ref_flag(ws, view,"observed") { clear_refs(ws, child_ref(ws, view,"observed")) } };
+    if parent != 0u64 {
+        inherit_flag(ws, parent,entry,"readsDark");
+        inherit_flag(ws, parent,entry,"opaque");
+        let states = child_ref(ws, entry,"states");
+        if ref_flag(ws, entry,"opaque") || Host.ref_length(states) != 0u64 { write_flag(ws, parent,"dynamic",true) };
+        if Host.ref_length(states) != 0u64 {
+            let slots = ensure_set(ws, parent,"states");
+            for i in 0u64..(Host.ref_length(states)) { Host.set_member(slots,Host.ref_item(Host.ref_item(states,i),0u64)) }
+        };
+        if ref_flag(ws, entry,"pinned") { write_flag(ws, parent,"newState",true) }
+    };
+    if Host.present(entry,"taskSlot") { copy_field(ws, view,entry,"taskSlot") };
+    if ref_flag(ws, entry,"disappear") && !ref_flag(ws, view,"disappear") { copy_field(ws, view,entry,"disappear") }
+}

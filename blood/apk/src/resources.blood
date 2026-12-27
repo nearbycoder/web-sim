@@ -1,0 +1,125 @@
+// ResTable_type chunks can contain regular offsets, compact 16-bit
+// offsets or sorted sparse pairs. Installation reads just the requested
+// labels. The optional icon reader uses the same checked entry offsets.
+const TABLE_POOL: u64 = 15u64
+const TABLE_CURSOR: u64 = 16u64
+const VERSION_SCORE: u64 = 17u64
+const LABEL_SCORE: u64 = 19u64
+
+fn find_entry(mut ws: [u8], data: u64, count: u64, tag: u64, flags: u64, end: u64) -> u64 needs { Host } {
+    let base = off(mut ws, data)
+    let size = if (flags & 2u64) != 0u64 && (flags & 1u64) == 0u64 { 2u64 } else { 4u64 }
+    expect(count <= 65536u64 && range_ok(ws, base, (count & 131071u64) * size, end))
+    if (flags & 1u64) != 0u64 {
+        let result = NO_INDEX
+        for i in 0..(count & 131071u64) {
+            let at = base + (i & 65535u64) * 4u64
+            if rd16(mut ws, at) == tag { result = rd16(mut ws, at + 2u64) * 4u64 }
+        }
+        return result
+    }
+    if tag >= count { return NO_INDEX }
+    let index = tag & 65535u64
+    if size == 2u64 {
+        let scaled = rd16(mut ws, base + index * 2u64)
+        if scaled == 65535u64 { NO_INDEX } else { scaled * 4u64 }
+    } else {
+        rd32(mut ws, base + index * 4u64)
+    }
+}
+
+fn scalar_at(mut ws: [u8], at: u64, end: u64) -> u64 needs { Host } {
+    let entry = off(mut ws, at)
+    expect(range_ok(ws, entry, 8u64, end))
+    let flags = rd16(mut ws, entry + 2u64)
+    if (flags & 1u64) != 0u64 { return 0u64 }
+    let compact = (flags & 8u64) != 0u64
+    let value = if compact { entry } else { entry + rd16(mut ws, entry) }
+    expect(range_ok(ws, value, 8u64, end))
+    if !compact {
+        let offset_size = rd16(mut ws, entry)
+        let value_size = rd16(mut ws, value)
+        expect(offset_size >= 8u64 && value_size >= 8u64 && range_ok(ws, value, value_size, end))
+    }
+    value
+}
+
+fn entry_value(mut ws: [u8], at: u64, end: u64) -> u64 needs { Host } {
+    let value = scalar_at(mut ws, at, end)
+    if value == 0u64 { return NO_INDEX }
+    if rd8(mut ws, value + 3u64) == 3u64 { rd32(mut ws, value + 4u64) } else { NO_INDEX }
+}
+
+fn resolve_id(mut ws: [u8], id: u64, prefix: u64, pos: u64, end: u64, slot: u64, key: [u8]) needs { Host } {
+    if id != 0u64 && id / 65536u64 == prefix && cell(ws, TABLE_POOL) != 0u64 {
+        let p = off(mut ws, pos)
+        let data = p + rd16(mut ws, p + 2u64)
+        let entries = p + rd32(mut ws, p + 16u64)
+        let header = rd16(mut ws, p + 2u64)
+        let config_size = rd32(mut ws, p + 20u64)
+        expect(entries <= end && header >= 24u64 && config_size <= sat_sub(header, 20u64))
+        let count = rd32(mut ws, p + 12u64)
+        let flags = rd8(mut ws, p + 9u64)
+        let offset = find_entry(mut ws, data, count, id & 65535u64, flags, entries)
+        if offset != NO_INDEX {
+            let index = entry_value(mut ws, entries + (offset & 4294967295u64), end)
+            if index != NO_INDEX {
+                let rank = if config_size >= 12u64 && rd32(mut ws, p + 28u64) != 0u64 { 1u64 } else { 100000u64 }
+                if rank > cell(ws, slot) {
+                    save(mut ws, slot, rank)
+                    emit(mut ws, key, cell(ws, TABLE_POOL), index)
+                }
+            }
+        }
+    }
+}
+
+fn package_items(mut ws: [u8], start: u64, end: u64) needs { Host } {
+    let at = off(mut ws, start)
+    let header = rd16(mut ws, at + 2u64)
+    expect(header >= 284u64)
+    let app = rd32(mut ws, at + 8u64)
+    let extra = if header >= 288u64 { rd32(mut ws, at + 284u64) } else { 0u64 }
+    if reading_strings(ws) { begin_strings(mut ws, at, header, end) }
+    save(mut ws, TABLE_CURSOR, at + header)
+    while cell(ws, TABLE_CURSOR) < end {
+        let p = off(mut ws, cell(ws, TABLE_CURSOR))
+        let next = chunk_end(mut ws, p, end)
+        if rd16(mut ws, p) == 513u64 {
+            let prefix = app * 256u64 + rd8(mut ws, p + 8u64) + extra
+            if reading_strings(ws) {
+                expect(app <= 255u64 && rd8(mut ws, p + 8u64) + extra <= 255u64)
+                if cell(ws, READ_STRINGS) == ICON_TYPES {
+                    icon_chunk(mut ws, prefix, p, next)
+                } else {
+                    string_chunk(mut ws, prefix, p, next)
+                }
+            } else {
+                resolve_id(mut ws, cell(ws, LABEL_REF), prefix, p, next, LABEL_SCORE, b"title")
+                resolve_id(mut ws, cell(ws, VERSION_REF), prefix, p, next, VERSION_SCORE, b"version")
+            }
+        }
+        save(mut ws, TABLE_CURSOR, next)
+    }
+    if reading_strings(ws) { finish_strings(mut ws) }
+}
+
+fn resources(mut ws: [u8], n: u64) needs { Host } {
+    let end = input_chunk(mut ws, n, 2u64)
+    expect(rd16(mut ws, BASE + 2u64) >= 12u64)
+    // Offline resource selection still works with multiple packages. Only
+    // a complete, single-package table can prove the launch network policy.
+    save(mut ws, POLICY_PACKAGES, 0u64)
+    if end != cell(ws, LIMIT) || rd32(mut ws, BASE + 8u64) != 1u64 { save(mut ws, POLICY_ID, 0u64) }
+    while cell(ws, CURSOR) < end {
+        let p = off(mut ws, cell(ws, CURSOR))
+        let next = chunk_end(mut ws, p, end)
+        if rd16(mut ws, p) == 1u64 && cell(ws, TABLE_POOL) == 0u64 { save(mut ws, TABLE_POOL, p) }
+        if rd16(mut ws, p) == 512u64 {
+            if cell(ws, POLICY_PACKAGES) != 0u64 { save(mut ws, POLICY_ID, 0u64) }
+            save(mut ws, POLICY_PACKAGES, 1u64)
+            package_items(mut ws, p, next)
+        }
+        save(mut ws, CURSOR, next)
+    }
+}

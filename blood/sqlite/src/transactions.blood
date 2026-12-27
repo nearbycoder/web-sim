@@ -1,0 +1,204 @@
+// Ported from oil/sqlite/transactions.
+namespace sqlite
+
+const BUSY: u64 = 5u64
+
+fn reserve_write(mut ws: [u64], db: u64) -> () needs { Host } {
+    ws[0] = ws[0];
+    if Host.truth(Host.prop(db, "readOnly")) {
+            Host.fail(READONLY)
+        };
+    let shared = Host.prop(db, "shared");
+    check_file(mut ws, Host.prop(shared, "file"));
+    let writer = Host.prop(shared, "writer");
+    if ((writer != 0u64) && (!Host.same(writer, db))) {
+            Host.fail(BUSY)
+        };
+    if (Host.size(Host.prop(db, "txStack")) != 0u64) {
+            if (Host.number(db, "generation") != Host.number(shared, "generation")) {
+                        Host.fail(BUSY)
+                    };
+            Host.put(shared, "writer", db)
+        }
+}
+
+fn begin(mut ws: [u64], db: u64, stmt: u64, savepoint: bool) -> () needs { Host } {
+    ws[0] = ws[0];
+    let stack = Host.prop(db, "txStack");
+    if (Host.size(stack) == 0u64) {
+            let shared = Host.prop(db, "shared");
+            let immediate = ((!savepoint) && (!Host.is_text(Host.prop(stmt, "mode"), "DEFERRED")));
+            if immediate {
+                        reserve_write(mut ws, db)
+                    };
+            Host.put_number(db, "generation", Host.number(shared, "generation"));
+            Host.put(db, "working", store_view(mut ws, db_store(mut ws, db)));
+            if immediate {
+                        Host.put(shared, "writer", db)
+                    }
+        } else {
+            if (!savepoint) {
+                        Host.sql_error("cannot start a transaction within a transaction", 0u64)
+                    }
+        };
+    let frame = Host.object();
+    Host.put(frame, "lastInsertRowid", Host.prop(db, "lastInsertRowid"));
+    if savepoint {
+            Host.put(frame, "name", Host.prop(stmt, "name"));
+            Host.put(frame, "dirty", Host.prop(db, "dirty"));
+            Host.put(frame, "tempDirty", Host.prop(db, "tempDirty"));
+            Host.put(frame, "snap", Host.prop(db, "working"))
+        };
+    Host.append(stack, frame)
+}
+
+fn finish(mut ws: [u64], db: u64, commit: bool) -> () needs { Host } {
+    ws[0] = ws[0];
+    let stack = Host.prop(db, "txStack");
+    if (Host.size(stack) != 0u64) {
+            let shared = Host.prop(db, "shared");
+            if commit {
+                        publish_changes(mut ws, db, Host.truth(Host.prop(db, "dirty")), Host.truth(Host.prop(db, "tempDirty")))
+                    };
+            if (!commit) {
+                        Host.put(db, "lastInsertRowid", Host.prop(Host.item(stack, 0u64), "lastInsertRowid"))
+                    };
+            if Host.same(Host.prop(shared, "writer"), db) {
+                        Host.put(shared, "writer", 0u64)
+                    };
+            Host.put(db, "working", 0u64);
+            Host.put_bool(db, "tempDirty", false);
+            Host.put_number(stack, "length", 0u64);
+            Host.put_bool(db, "dirty", false)
+        }
+}
+
+@export("sqlite_close")
+pub fn close(mut ws: [u64], db: u64) -> () needs { Host } {
+    ws[0] = ws[0];
+    finish(mut ws, db, false);
+    Host.put_bool(db, "closed", true)
+}
+
+fn end_savepoint(mut ws: [u64], db: u64, name: u64, release: bool) -> () needs { Host } {
+    ws[0] = ws[0];
+    let stack = Host.prop(db, "txStack");
+    let slot = (loop (__count_43: u64 = Host.size(stack), i: u64 = 0u64, found = 0u64) {
+            if i >= __count_43 { break found };
+            let __fold_43 = if Host.same(Host.prop(Host.item(stack, i), "name"), name) {
+                sat_add(i, 1u64)
+            } else {
+                found
+            };
+            continue(__count_43, i + 1u64, __fold_43)
+        });
+    if (slot == 0u64) {
+            Host.sql_error("no such savepoint: ", name)
+        };
+    let index = sat_sub(slot, 1u64);
+    if release {
+            if (index == 0u64) {
+                        finish(mut ws, db, true)
+                    } else {
+                        Host.put_number(stack, "length", index)
+                    }
+        } else {
+            let frame = Host.item(stack, index);
+            Host.put(db, "working", Host.prop(frame, "snap"));
+            Host.put(db, "tempDirty", Host.prop(frame, "tempDirty"));
+            Host.put(db, "lastInsertRowid", Host.prop(frame, "lastInsertRowid"));
+            Host.put(db, "dirty", Host.prop(frame, "dirty"));
+            Host.put_number(stack, "length", slot)
+        }
+}
+
+fn schema_count(mut ws: [u64], store: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    sat_add(Host.map_size(Host.prop(store, "tables")), sat_add(Host.map_size(Host.prop(store, "indexes")), Host.map_size(Host.prop(store, "views"))))
+}
+
+fn change_schema_or_rows(mut ws: [u64], db: u64, stmt: u64, kind: u64, bindings: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let store = db_store(mut ws, db);
+    let dml = row_change(mut ws, kind);
+    let before = if dml {
+            0u64
+        } else {
+            schema_count(mut ws, store)
+        };
+    let temporary = temp_target(mut ws, store, stmt, kind);
+    if (!temporary) {
+            reserve_write(mut ws, db)
+        };
+    let stage = stage_statement(mut ws, db, stmt, kind, dml);
+    let result = if dml {
+            change_rows(mut ws, db, stage, stmt, kind, bindings)
+        } else {
+            change_schema(mut ws, db, stage, stmt, kind, bindings)
+        };
+    let updated = if dml {
+            (Host.number(db, "changes") != 0u64)
+        } else {
+            (Host.has_prefix(kind, "ALTER_") || (schema_count(mut ws, stage) != before))
+        };
+    complete_statement(mut ws, db, updated, temporary);
+    result
+}
+
+fn pragma(mut ws: [u64], db: u64, stmt: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let key = Host.prop(stmt, "name");
+    let durable = ((Host.is_text(key, "user_version") || Host.is_text(key, "application_id")) || Host.is_text(key, "journal_mode"));
+    let setting = (durable && Host.truth(Host.prop(stmt, "hasValue")));
+    if setting {
+            reserve_write(mut ws, db)
+        };
+    let settings = if setting {
+            Host.prop(stage_statement(mut ws, db, stmt, Host.text("PRAGMA"), false), "pragmas")
+        } else {
+            if durable {
+                        Host.prop(db_store(mut ws, db), "pragmas")
+                    } else {
+                        Host.prop(db, "settings")
+                    }
+        };
+    let before = if setting {
+            Host.by_key(settings, key)
+        } else {
+            0u64
+        };
+    let result = execute_pragma(mut ws, db, stmt, settings);
+    if setting {
+            complete_statement(mut ws, db, (!Host.same(before, Host.by_key(settings, key))), false)
+        };
+    result
+}
+
+fn execute(mut ws: [u64], db: u64, stmt: u64, bindings: u64) -> u64 needs { Host } {
+    ws[0] = ws[0];
+    let kind = Host.prop(stmt, "kind");
+    if Host.is_text(kind, "PRAGMA") {
+            pragma(mut ws, db, stmt)
+        } else {
+            if (Host.is_text(kind, "BEGIN") || Host.is_text(kind, "SAVEPOINT")) {
+                        begin(mut ws, db, stmt, Host.is_text(kind, "SAVEPOINT"));
+                        0u64
+                    } else {
+                        if (Host.is_text(kind, "COMMIT") || Host.is_text(kind, "ROLLBACK")) {
+                                        if (Host.size(Host.prop(db, "txStack")) == 0u64) {
+                                                            Host.sql_error("no transaction is active", 0u64)
+                                                        };
+                                        finish(mut ws, db, Host.is_text(kind, "COMMIT"));
+                                        0u64
+                                    } else {
+                                        if (Host.is_text(kind, "RELEASE") || Host.is_text(kind, "ROLLBACK_TO")) {
+                                                            end_savepoint(mut ws, db, Host.prop(stmt, "name"), Host.is_text(kind, "RELEASE"));
+                                                            0u64
+                                                        } else {
+                                                            change_schema_or_rows(mut ws, db, stmt, kind, bindings)
+                                                        }
+                                    }
+                    }
+        }
+}
+

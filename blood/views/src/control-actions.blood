@@ -1,0 +1,141 @@
+namespace views;
+
+// Keep IEEE-754 arithmetic in Wasm. The host only parses user input and
+// formats dates, with the same conversion rules as the browser controls.
+
+fn field_bits(ws:[u8],record:u64,key:[u8]) -> u64 needs { Host } { Host.real_bits(child_ref(ws, record,key)) }
+fn clamp_control(ws:[u8],value:u64,low:u64,high:u64) -> u64 needs { Host } {
+    f64_max_bits(low,f64_min_bits(high,value))
+}
+// SwiftUI sliders snap relative to the lower bound. Round ties toward
+// positive infinity without losing values one ULP below a half step.
+fn nearest_step(ws:[u8],x:u64) -> u64 needs { Host } {
+    let lower = f64_floor_bits(x);
+    let delta = f64_sub_bits(x,lower);
+    if f64_ge_bits(delta,4602678819172646912u64) {
+        f64_copysign_bits(f64_add_bits(lower,f64_from_i64_bits(1u64)),x)
+    } else { lower }
+}
+fn slider_value(ws:[u8],action:u64,low:u64,high:u64,input:u64) -> u64 needs { Host } {
+    let step = field_bits(ws, action,"step");
+    let stepped = f64_gt_bits(step,0u64);
+    let value = if input != 0u64 { Host.real_bits(input) } else {
+        let delta = if stepped { step } else { f64_div_bits(f64_sub_bits(high,low),f64_from_i64_bits(10u64)) };
+        f64_add_bits(field_bits(ws, action,"value"),delta)
+    };
+    if stepped {
+        let snaps = nearest_step(ws, f64_div_bits(f64_sub_bits(value,low),step));
+        f64_add_bits(low,f64_mul_bits(snaps,step))
+    } else { value }
+}
+fn commit_adjustment(ws:[u8],action:u64,value:u64,slider:bool) needs { Host } {
+    let buffer = allocate(ws, 8u64);
+    let size = ref_number(ws, action,"size");
+    if slider || ref_flag(ws, action,"isFloat") {
+        if size == 4u64 { Host.put_u32(buffer,f32_demote_f64_bits(value)) } else { assign(ws, buffer,value) }
+    } else { assign(ws, buffer,i64_trunc_sat_f64_bits(value)) };
+    write_binding(ws, ref_number(ws, action,"binding"),buffer,size);
+    let on_edit = ref_number(ws, action,"onEditFn");
+    if on_edit != 0u64 {
+        let capture = ref_number(ws, action,"onEditCtx");
+        Host.invoke_builder(on_edit,1u64,0u64,capture,5u64);
+        Host.invoke_builder(on_edit,0u64,0u64,capture,5u64)
+    }
+}
+fn adjust_control(ws:[u8],action:u64,editing:bool,value:u64) -> bool needs { Host } {
+    let slider = ref_flag(ws, action,"slider");
+    let input = if slider && editing { Host.number_input(value) } else { 0u64 };
+    if input != 0u64 && !finite_real(ws, input) { false }
+    else {
+        let low = field_bits(ws, action,"min");
+        let high = field_bits(ws, action,"max");
+        let next = if slider { slider_value(ws, action,low,high,input) }
+            else { f64_add_bits(field_bits(ws, action,"value"),field_bits(ws, action,"delta")) };
+        commit_adjustment(ws, action,clamp_control(ws, next,low,high),slider);
+        true
+    }
+}
+fn write_control_word(ws:[u8],binding:u64,word:u64) needs { Host } {
+    let p = allocate(ws, 8u64);
+    assign(ws, p,word);
+    write_binding(ws, binding,p,8u64)
+}
+fn date_change(ws:[u8],action:u64,editing:bool,input:u64) -> bool needs { Host } {
+    let seconds = if !editing {
+        let current = child_ref(ws, action,"seconds");
+        Host.next_day(if finite_real(ws, current) { current } else { Host.numeric_ref(0u64) })
+    } else {
+        let value = Host.number_input(input);
+        if Host.is_number(input) || Host.is_string(input) && !Host.blank_input(input) && finite_real(ws, value) {
+            let bits = Host.real_bits(value);
+            if f64_gt_bits(f64_abs_bits(bits),f64_from_i64_bits(100000000000u64)) { from_double(ws, swift_seconds(ws, bits)) }
+            else { value }
+        } else {
+            let ms = Host.date_input(input);
+            if finite_real(ws, ms) { from_double(ws, swift_seconds(ws, Host.real_bits(ms))) } else { 0u64 }
+        }
+    };
+    let minimum = child_ref(ws, action,"minimum");
+    let maximum = child_ref(ws, action,"maximum");
+    if !finite_real(ws, seconds) || (minimum != 0u64 && less_real(ws, seconds,minimum)) ||
+        (maximum != 0u64 && less_real(ws, maximum,seconds)) { false } else {
+        write_control_word(ws, ref_number(ws, action,"binding"),Host.real_bits(seconds));
+        true
+    }
+}
+fn close_quicklook(ws:[u8],action:u64) -> bool needs { Host } {
+    let binding = ref_number(ws, action,"binding");
+    let controller = ref_number(ws, action,"controller");
+    if binding != 0u64 { write_control_word(ws, binding,0u64); true }
+    else { if controller != 0u64 {
+        dismiss_preview(ws, controller);
+        Host.note_mutation();
+        Host.dirty_from(ref_number(ws, action,"owner"));
+        true
+    } else { false } }
+}
+@export("custom_control")
+pub fn custom_control(ws:[u8],editing:bool) -> bool needs { Host } {
+    let scope = Host.scope_ref();
+    let action = child_ref(ws, scope,"action");
+    let input = child_ref(ws, scope,"text");
+    if ref_flag(ws, action,"tabSelect") { select_tab(ws, action); true }
+    else { if ref_flag(ws, action,"slider") || ref_flag(ws, action,"stepper") { adjust_control(ws, action,editing,input) }
+    else { if ref_flag(ws, action,"stepperCallback") {
+        let fnptr = ref_number(ws, action,"fn");
+        if fnptr == 0u64 { false } else {
+            Host.note_mutation();
+            Host.invoke_builder(fnptr,0u64,0u64,ref_number(ws, action,"ctx"),4u64);
+            let on_edit = ref_number(ws, action,"onEditFn");
+            if on_edit != 0u64 {
+                let capture = ref_number(ws, action,"onEditCtx");
+                Host.invoke_builder(on_edit,1u64,0u64,capture,5u64);
+                Host.invoke_builder(on_edit,0u64,0u64,capture,5u64)
+            };
+            true
+        }
+    } else { if ref_flag(ws, action,"disclosureToggle") {
+        let key = child_ref(ws, action,"discKey");
+        Host.map_set(guest_field(ws, "disclosureStates"),key,Host.bool_ref(!ref_flag(ws, action,"selected")));
+        Host.invalidate_key(ref_number(ws, action,"owner"),key);
+        true
+    } else { if ref_flag(ws, action,"datePicker") { date_change(ws, action,editing,input) }
+    else { if ref_flag(ws, action,"colorPicker") {
+        if editing {
+            write_control_word(ws, ref_number(ws, action,"binding"),Host.color_ref(Host.stringify(input)));
+            true
+        } else { if ref_flag(ws, action,"colorSwatch") {
+            write_control_word(ws, ref_number(ws, action,"binding"),Host.color_ref(child_ref(ws, action,"color")));
+            true
+        } else {
+            Host.control_effect("menu");
+            false
+        } }
+    } else { if ref_flag(ws, action,"quickLookDismiss") { close_quicklook(ws, action) }
+    else { if ref_flag(ws, action,"searchClear") || ref_flag(ws, action,"searchCancel") {
+        let p = allocate(ws, 16u64);
+        Host.write_string(p,Host.text(""));
+        write_binding(ws, ref_number(ws, action,"binding"),p,16u64);
+        true
+    } else { false } } } } } } } }
+}

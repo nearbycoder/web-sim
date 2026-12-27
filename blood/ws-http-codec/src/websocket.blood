@@ -1,0 +1,267 @@
+// RFC 6455 WebSocket frame encoder/decoder, masking and handshake support.
+// Supports FIN/RSV/opcode flags, 7/16/64-bit payload lengths, and 4-byte XOR
+// masking over the shared byte workspace.
+
+@overflow(wrap)
+priv fn wsh_ws_read_be_u16(ws: [u8], at: u64) -> u64 {
+    (ws[at].to_u64() << 8u64) | ws[at + 1u64].to_u64()
+}
+
+@overflow(wrap)
+priv fn wsh_ws_read_be_u32(ws: [u8], at: u64) -> u64 {
+    (ws[at].to_u64() << 24u64)
+        | (ws[at + 1u64].to_u64() << 16u64)
+        | (ws[at + 2u64].to_u64() << 8u64)
+        | ws[at + 3u64].to_u64()
+}
+
+@overflow(wrap)
+priv fn wsh_ws_read_be_u64(ws: [u8], at: u64) -> u64 {
+    (ws[at].to_u64() << 56u64)
+        | (ws[at + 1u64].to_u64() << 48u64)
+        | (ws[at + 2u64].to_u64() << 40u64)
+        | (ws[at + 3u64].to_u64() << 32u64)
+        | (ws[at + 4u64].to_u64() << 24u64)
+        | (ws[at + 5u64].to_u64() << 16u64)
+        | (ws[at + 6u64].to_u64() << 8u64)
+        | ws[at + 7u64].to_u64()
+}
+
+@overflow(wrap)
+priv fn wsh_ws_write_be_u16(mut ws: [u8], at: u64, value: u64) {
+    ws[at] = ((value >> 8u64) & 255u64).to_u8();
+    ws[at + 1u64] = (value & 255u64).to_u8();
+}
+
+@overflow(wrap)
+priv fn wsh_ws_write_be_u32(mut ws: [u8], at: u64, value: u64) {
+    ws[at] = ((value >> 24u64) & 255u64).to_u8();
+    ws[at + 1u64] = ((value >> 16u64) & 255u64).to_u8();
+    ws[at + 2u64] = ((value >> 8u64) & 255u64).to_u8();
+    ws[at + 3u64] = (value & 255u64).to_u8();
+}
+
+@overflow(wrap)
+priv fn wsh_ws_write_be_u64(mut ws: [u8], at: u64, value: u64) {
+    ws[at] = ((value >> 56u64) & 255u64).to_u8();
+    ws[at + 1u64] = ((value >> 48u64) & 255u64).to_u8();
+    ws[at + 2u64] = ((value >> 40u64) & 255u64).to_u8();
+    ws[at + 3u64] = ((value >> 32u64) & 255u64).to_u8();
+    ws[at + 4u64] = ((value >> 24u64) & 255u64).to_u8();
+    ws[at + 5u64] = ((value >> 16u64) & 255u64).to_u8();
+    ws[at + 6u64] = ((value >> 8u64) & 255u64).to_u8();
+    ws[at + 7u64] = (value & 255u64).to_u8();
+}
+
+@overflow(wrap)
+priv fn wsh_mask_byte(mask_key: u64, index: u64) -> u8 {
+    let shift = (3u64 - (index % 4u64)) * 8u64;
+    ((mask_key >> shift) & 255u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn wsh_xor_mask_ws(mut ws: [u8], off: u64, len: u64, mask_key: u64) {
+    let i = 0u64;
+    while i < len {
+        ws[off + i] = ws[off + i] ^ wsh_mask_byte(mask_key, i);
+        i = i + 1u64;
+    };
+}
+
+priv fn wsh_ws_valid_opcode(opcode: u64) -> bool {
+    opcode == 0u64 || opcode == 1u64 || opcode == 2u64 ||
+        opcode == 8u64 || opcode == 9u64 || opcode == 10u64
+}
+
+@export("ws_mask")
+pub fn export_ws_mask(mut ws: [u8], off: u64, len: u64, mask_key: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, off, len) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    wsh_xor_mask_ws(mut ws, off, len, mask_key);
+    wsh_set_cell(mut ws, CELL_LENGTH, len);
+    wsh_set_cell(mut ws, CELL_CONSUMED, len);
+    len
+}
+
+@export("ws_frame_decode")
+pub fn export_ws_frame_decode(mut ws: [u8], in_off: u64, in_len: u64, unmask_in_place: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    if in_len < 2u64 {
+        return wsh_fail(mut ws, ERR_TRUNCATED);
+    }
+    let b0 = ws[in_off];
+    let b1 = ws[in_off + 1u64];
+    let fin = (b0 >> 7u8) & 1u8;
+    let rsv1 = (b0 >> 6u8) & 1u8;
+    let rsv2 = (b0 >> 5u8) & 1u8;
+    let rsv3 = (b0 >> 4u8) & 1u8;
+    let opcode = (b0 & 15u8).to_u64();
+    let masked = (b1 >> 7u8) & 1u8;
+    let len7 = (b1 & 127u8).to_u64();
+    let header = 2u64;
+    let payload_len = len7;
+    if len7 == 126u64 {
+        if in_len < 4u64 { return wsh_fail(mut ws, ERR_TRUNCATED); }
+        payload_len = wsh_ws_read_be_u16(ws, in_off + 2u64);
+        header = 4u64;
+    } else if len7 == 127u64 {
+        if in_len < 10u64 { return wsh_fail(mut ws, ERR_TRUNCATED); }
+        payload_len = wsh_ws_read_be_u64(ws, in_off + 2u64);
+        if payload_len >= 9223372036854775808u64 {
+            return wsh_fail(mut ws, ERR_WS);
+        };
+        header = 10u64;
+    };
+    if !wsh_ws_valid_opcode(opcode) {
+        return wsh_fail(mut ws, ERR_WS);
+    };
+    let mask_key = 0u64;
+    if masked != 0u8 {
+        if in_len < header + 4u64 { return wsh_fail(mut ws, ERR_TRUNCATED); }
+        mask_key = wsh_ws_read_be_u32(ws, in_off + header);
+        header = header + 4u64;
+    };
+    if payload_len > in_len - header {
+        return wsh_fail(mut ws, ERR_TRUNCATED);
+    };
+    let frame_len = header + payload_len;
+    let payload_off = in_off + header;
+    wsh_set_cell(mut ws, CELL_WS_FIN, fin.to_u64());
+    wsh_set_cell(mut ws, CELL_WS_RSV1, rsv1.to_u64());
+    wsh_set_cell(mut ws, CELL_WS_RSV2, rsv2.to_u64());
+    wsh_set_cell(mut ws, CELL_WS_RSV3, rsv3.to_u64());
+    wsh_set_cell(mut ws, CELL_WS_OPCODE, opcode);
+    wsh_set_cell(mut ws, CELL_WS_MASKED, masked.to_u64());
+    wsh_set_cell(mut ws, CELL_WS_MASK_KEY, mask_key);
+    wsh_set_cell(mut ws, CELL_WS_PAYLOAD_LEN, payload_len);
+    wsh_set_cell(mut ws, CELL_WS_HEADER_LEN, header);
+    wsh_set_cell(mut ws, CELL_WS_PAYLOAD_OFF, payload_off);
+    wsh_set_cell(mut ws, CELL_WS_FRAME_LEN, frame_len);
+    wsh_set_cell(mut ws, CELL_LENGTH, payload_len);
+    wsh_set_cell(mut ws, CELL_CONSUMED, frame_len);
+    if unmask_in_place != 0u64 && masked != 0u8 && payload_len > 0u64 {
+        wsh_xor_mask_ws(mut ws, payload_off, payload_len, mask_key);
+    };
+    frame_len
+}
+
+@export("ws_frame_decode_copy")
+pub fn export_ws_frame_decode_copy(mut ws: [u8], in_off: u64, in_len: u64,
+    out_off: u64, out_cap: u64, unmask: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let frame_len = export_ws_frame_decode(mut ws, in_off, in_len, 0u64);
+    if frame_len == U64_MAX { return U64_MAX; }
+    let payload_len = wsh_cell(ws, CELL_WS_PAYLOAD_LEN);
+    let payload_off = wsh_cell(ws, CELL_WS_PAYLOAD_OFF);
+    let masked = wsh_cell(ws, CELL_WS_MASKED);
+    let mask_key = wsh_cell(ws, CELL_WS_MASK_KEY);
+    if payload_len > out_cap {
+        return wsh_fail(mut ws, ERR_OUTPUT);
+    }
+    let i = 0u64;
+    while i < payload_len {
+        let b = ws[payload_off + i];
+        if unmask != 0u64 && masked != 0u64 {
+            b = b ^ wsh_mask_byte(mask_key, i);
+        };
+        ws[out_off + i] = b;
+        i = i + 1u64;
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, payload_len);
+    wsh_set_cell(mut ws, CELL_CONSUMED, frame_len);
+    payload_len
+}
+
+priv fn wsh_ws_encode_impl(mut ws: [u8], payload_off: u64, payload_len: u64,
+    b0: u64, masked: u64, mask_key: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, payload_off, payload_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let opcode = b0 & 15u64;
+    if !wsh_ws_valid_opcode(opcode) {
+        return wsh_fail(mut ws, ERR_WS);
+    };
+    let len_code = payload_len;
+    let ext = 0u64;
+    if payload_len <= 125u64 {
+        len_code = payload_len;
+        ext = 0u64;
+    } else if payload_len <= 65535u64 {
+        len_code = 126u64;
+        ext = 2u64;
+    } else {
+        if payload_len >= 9223372036854775808u64 {
+            return wsh_fail(mut ws, ERR_WS);
+        };
+        len_code = 127u64;
+        ext = 8u64;
+    };
+    let is_masked = if masked != 0u64 { 1u64 } else { 0u64 };
+    let header_len = 2u64 + ext + if is_masked != 0u64 { 4u64 } else { 0u64 };
+    let frame_len = wsh_sat_add(header_len, payload_len);
+    if frame_len == U64_MAX || frame_len > out_cap {
+        return wsh_fail(mut ws, ERR_OUTPUT);
+    };
+    ws[out_off] = (b0 & 255u64).to_u8();
+    let b1 = (if is_masked != 0u64 { 128u64 } else { 0u64 }) | len_code;
+    ws[out_off + 1u64] = (b1 & 255u64).to_u8();
+    let at = out_off + 2u64;
+    if ext == 2u64 {
+        wsh_ws_write_be_u16(mut ws, at, payload_len);
+        at = at + 2u64;
+    } else if ext == 8u64 {
+        wsh_ws_write_be_u64(mut ws, at, payload_len);
+        at = at + 8u64;
+    };
+    if is_masked != 0u64 {
+        wsh_ws_write_be_u32(mut ws, at, mask_key & 4294967295u64);
+        at = at + 4u64;
+    };
+    let i = 0u64;
+    while i < payload_len {
+        let b = ws[payload_off + i];
+        if is_masked != 0u64 {
+            b = b ^ wsh_mask_byte(mask_key, i);
+        };
+        ws[out_off + header_len + i] = b;
+        i = i + 1u64;
+    };
+    wsh_set_cell(mut ws, CELL_WS_FIN, (b0 >> 7u64) & 1u64);
+    wsh_set_cell(mut ws, CELL_WS_RSV1, (b0 >> 6u64) & 1u64);
+    wsh_set_cell(mut ws, CELL_WS_RSV2, (b0 >> 5u64) & 1u64);
+    wsh_set_cell(mut ws, CELL_WS_RSV3, (b0 >> 4u64) & 1u64);
+    wsh_set_cell(mut ws, CELL_WS_OPCODE, opcode);
+    wsh_set_cell(mut ws, CELL_WS_MASKED, is_masked);
+    wsh_set_cell(mut ws, CELL_WS_MASK_KEY, mask_key & 4294967295u64);
+    wsh_set_cell(mut ws, CELL_WS_PAYLOAD_LEN, payload_len);
+    wsh_set_cell(mut ws, CELL_WS_HEADER_LEN, header_len);
+    wsh_set_cell(mut ws, CELL_WS_PAYLOAD_OFF, out_off + header_len);
+    wsh_set_cell(mut ws, CELL_WS_FRAME_LEN, frame_len);
+    wsh_set_cell(mut ws, CELL_LENGTH, frame_len);
+    wsh_set_cell(mut ws, CELL_CONSUMED, payload_len);
+    frame_len
+}
+
+@export("ws_frame_encode")
+pub fn export_ws_frame_encode(mut ws: [u8], payload_off: u64, payload_len: u64,
+    fin: u64, opcode: u64, masked: u64, mask_key: u64, out_off: u64, out_cap: u64) -> u64 {
+    let b0 = (if fin != 0u64 { 128u64 } else { 0u64 }) | (opcode & 15u64);
+    wsh_ws_encode_impl(mut ws, payload_off, payload_len, b0, masked, mask_key, out_off, out_cap)
+}
+
+@export("ws_frame_encode_raw")
+pub fn export_ws_frame_encode_raw(mut ws: [u8], payload_off: u64, payload_len: u64,
+    first_byte: u64, masked: u64, mask_key: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_ws_encode_impl(mut ws, payload_off, payload_len, first_byte & 255u64, masked, mask_key, out_off, out_cap)
+}
+
+

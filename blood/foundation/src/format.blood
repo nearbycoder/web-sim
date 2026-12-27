@@ -1,0 +1,1998 @@
+// Formatting, decimal rendering and number formatters.
+
+// ---- format ----
+
+// The format is UTF-8 in the packed workspace. It can contain 65,536
+// UTF-16 code units, so passing it through the small span ABI would lose
+// non-ASCII formats near the limit. Field widths count UTF-16 code units.
+const FORMAT: u64 = 65536
+
+const CURSOR: u64 = 336
+
+const LIMIT: u64 = 337
+
+const NEXT_ARG: u64 = 338
+
+const TOTAL: u64 = 339
+
+const LEFT: u64 = 1
+
+const PLUS: u64 = 2
+
+const SPACE: u64 = 4
+
+const ZERO: u64 = 8
+
+const DEFAULT_PRECISION: u64 = 1000
+
+@derive(Copy)
+struct Field {
+    flags: u64
+    width: u64
+    precision: u64
+    mask: u64
+    kind: u64
+}
+
+fn peek(mut ws: [u64]) -> u64 needs { Host } {
+    if cell(mut ws, CURSOR) >= cell(mut ws, LIMIT) {
+        0
+    }
+    else {
+        packed_get(mut ws, cell(mut ws, CURSOR))
+    }
+}
+
+fn consume(mut ws: [u64]) -> () needs { Host } {
+    save(mut ws, CURSOR, sat_add(cell(mut ws, CURSOR), 1))
+}
+
+fn read_digits(mut ws: [u64], max: u64) -> u64 needs { Host } {
+    {
+        let n: u64 = 0
+        for i in 0u64..(max) {
+            let c = peek(mut ws)
+            n = if digit(mut ws, c) {
+                consume(mut ws);
+                wrap_add(wrap_mul(n, 10), sat_sub(c, 48))
+            }
+            else {
+                n
+            }
+        }
+    n
+    }
+}
+
+fn argument_index(mut ws: [u64]) -> u64 needs { Host } {
+    let start = cell(mut ws, CURSOR)
+    let index = read_digits(mut ws, 4)
+    if cell(mut ws, CURSOR) != start && peek(mut ws) == 36 {
+        consume(mut ws);
+        wrap_sub(index, 1)
+    }
+    else {
+        save(mut ws, CURSOR, start);
+        let i = cell(mut ws, NEXT_ARG)
+        save(mut ws, NEXT_ARG, sat_add(i, 1));
+        i
+    }
+}
+
+fn flag(mut ws: [u64], c: u64) -> u64 needs { Host } {
+    if c == 45 {
+        LEFT
+    }
+    else if c == 43 {
+        PLUS
+    }
+    else if c == 32 {
+        SPACE
+    }
+    else if c == 48 {
+        ZERO
+    }
+    else {
+        0
+    }
+}
+
+fn word_mask(mut ws: [u64]) -> u64 needs { Host } {
+    let c = peek(mut ws)
+    if c == 104 {
+        consume(mut ws);
+        if peek(mut ws) == 104 {
+            consume(mut ws);
+            255
+        }
+        else {
+            65535
+        }
+    }
+    else if c == 108 || c == 122 {
+        consume(mut ws);
+        if c == 108 && peek(mut ws) == 108 {
+            consume(mut ws)
+        };
+        18446744073709551615
+    }
+    else {
+        4294967295
+    }
+}
+
+fn read_field(mut ws: [u64]) -> Field needs { Host } {
+    let flags = {
+        let bits: u64 = 0
+        for i in 0u64..(4) {
+            let value = flag(mut ws, peek(mut ws))
+            if value != 0 {
+                consume(mut ws)
+            };
+            bits = bits | value
+        }
+    bits
+    }
+    let width = read_digits(mut ws, 5)
+    let precision = if peek(mut ws) == 46 {
+        consume(mut ws);
+        if !digit(mut ws, peek(mut ws)) {
+            Host.fail("Unsupported format conversion")
+        };
+        read_digits(mut ws, 3)
+    }
+    else {
+        DEFAULT_PRECISION
+    }
+    let mask = word_mask(mut ws)
+    let kind = peek(mut ws)
+    let lower = kind | 32
+    if kind != 100 && kind != 105 && kind != 117 && kind != 111 && lower != 120 && lower != 102 && lower != 101 && lower != 103 && kind != 64 {
+        Host.fail("Unsupported format conversion")
+    };
+    consume(mut ws);
+    if width > 4096 || precision != DEFAULT_PRECISION && precision > 100 {
+        Host.fail("Invalid format argument")
+    };
+    Field { flags: flags, width: width, precision: precision, mask: mask, kind: kind }
+}
+
+fn value_sign(mut ws: [u64], negative: bool, flags: u64) -> u64 needs { Host } {
+    if negative {
+        45
+    }
+    else if (flags & PLUS) != 0 {
+        43
+    }
+    else if (flags & SPACE) != 0 {
+        32
+    }
+    else {
+        0
+    }
+}
+
+fn format_value(mut ws: [u64], p: u64, f: Field) -> u64 needs { Host } {
+    let k = f.kind
+    let type_id = sat_add(p, 24)
+    if k == 64 {
+        let count = argument_text(mut ws, p, argument_type(mut ws, type_id, "String", "SS"), cell(mut ws, OUT))
+        save(mut ws, OUT, sat_add(cell(mut ws, OUT), count));
+        0
+    }
+    else if (k | 32) == 102 || (k | 32) == 101 || (k | 32) == 103 {
+        let single = argument_type(mut ws, type_id, "Float", "Sf")
+        let bits = if single {
+            Host.load_u32(p)
+        }
+        else {
+            Host.load_word(p)
+        }
+        let sign = if single {
+            2147483648
+        }
+        else {
+            SIGN
+        }
+        let abs = bits & sat_sub(sign, 1)
+        let places = if f.precision == DEFAULT_PRECISION {
+            6
+        }
+        else {
+            f.precision
+        }
+        emit_float(mut ws, abs, single, k, places);
+        value_sign(mut ws, bits >= sign && abs <= (if single {
+            2139095040
+        }
+        else {
+            INFINITY
+        }), f.flags)
+    }
+    else {
+        let signed = k == 100 || k == 105
+        let n = Host.load_word(p) & f.mask
+        let negative = signed && n > f.mask / 2
+        let abs = if negative {
+            wrap_sub(0, n) & f.mask
+        }
+        else {
+            n
+        }
+        let places = if f.precision == DEFAULT_PRECISION {
+            0
+        }
+        else {
+            f.precision
+        }
+        emit_number(mut ws, abs, if k == 111 {
+            8
+        }
+        else if (k | 32) == 120 {
+            16
+        }
+        else {
+            10
+        }, k == 88, places);
+        if signed {
+            value_sign(mut ws, negative, f.flags)
+        }
+        else {
+            0
+        }
+    }
+}
+
+fn utf16_length(mut ws: [u64], start: u64, n: u64) -> u64 needs { Host } {
+    {
+        let size: u64 = 0
+        for i in 0u64..(n) {
+            let c = packed_get(mut ws, sat_add(start, i))
+            size = sat_add(size, if c >= 240 {
+                2
+            }
+            else if (c & 192) == 128 {
+                0
+            }
+            else {
+                1
+            })
+        }
+    size
+    }
+}
+
+fn format_field(mut ws: [u64], args: u64, count: u64) -> () needs { Host } {
+    let index = argument_index(mut ws)
+    let f = read_field(mut ws)
+    if index >= count {
+        Host.fail("Invalid format argument")
+    };
+    let start = cell(mut ws, OUT)
+    let p = sat_add(args, sat_add(32, wrap_mul(index, 40)))
+    let sign = format_value(mut ws, p, f)
+    let bytes = sat_sub(cell(mut ws, OUT), start)
+    let sign_width: u64 = if sign != 0 {
+        1
+    }
+    else {
+        0
+    }
+    let length = sat_add(sign_width, if f.kind == 64 {
+        utf16_length(mut ws, start, bytes)
+    }
+    else {
+        bytes
+    })
+    let padding = sat_sub(f.width, length)
+    let total = sat_add(cell(mut ws, TOTAL), larger(mut ws, length, f.width))
+    if total > 1048576 {
+        Host.fail("Formatted string exceeds limit")
+    };
+    save(mut ws, TOTAL, total);
+    let left = (f.flags & LEFT) != 0
+    let zero = !left && (f.flags & ZERO) != 0
+    let indent = if left {
+        0
+    }
+    else {
+        padding
+    }
+    let dest = sat_add(start, sat_add(indent, sign_width))
+    if dest != start {
+        let copied = packed_copy(mut ws, dest, start, bytes)
+    };
+    if sign != 0 {
+        store(mut ws, if left || zero {
+            start
+        }
+        else {
+            sat_add(start, padding)
+        }, sign)
+    };
+    let gap = if left {
+        sat_add(dest, bytes)
+    }
+    else if zero {
+        sat_add(start, sign_width)
+    }
+    else {
+        start
+    }
+    for i in 0u64..(padding) {
+        store(mut ws, sat_add(gap, i), if zero {
+            48
+        }
+        else {
+            32
+        })
+    }
+    save(mut ws, OUT, sat_add(cell(mut ws, OUT), sat_add(padding, sign_width)))
+}
+
+@export("format_start")
+pub fn format_start(mut ws: [u64], units: u64, count: u64) -> u64 needs { Host } {
+    if count > 1024 || units > 65536 {
+        Host.fail("Formatting input exceeds limit")
+    };
+    FORMAT
+}
+
+@export("output_start")
+pub fn output_start(mut ws: [u64]) -> u64 needs { Host } {
+    OUTPUT
+}
+
+@export("format_string")
+pub fn format_string(mut ws: [u64], bytes: u64, args: u64, count: u64) -> u64 needs { Host } {
+    save(mut ws, CURSOR, FORMAT);
+    save(mut ws, LIMIT, sat_add(FORMAT, bytes));
+    save(mut ws, OUT, OUTPUT);
+    save(mut ws, NEXT_ARG, 0);
+    save(mut ws, TOTAL, 0);
+    while cell(mut ws, CURSOR) < cell(mut ws, LIMIT) {
+        let start = cell(mut ws, CURSOR)
+        let end = packed_find(mut ws, start, sat_sub(cell(mut ws, LIMIT), start), 37)
+        let copied = packed_copy(mut ws, cell(mut ws, OUT), start, sat_sub(end, start))
+        save(mut ws, OUT, sat_add(cell(mut ws, OUT), copied));
+        if end == cell(mut ws, LIMIT) {
+            break
+        };
+        save(mut ws, CURSOR, sat_add(end, 1));
+        if peek(mut ws) == 37 {
+            emit(mut ws, 37);
+            consume(mut ws)
+        }
+        else {
+            format_field(mut ws, args, count)
+        }
+    }
+    sat_sub(cell(mut ws, OUT), OUTPUT)
+}
+
+// ---- render ----
+
+// Point is the position of the decimal point, biased by POINT. Decimal
+// digits are normalized, with no trailing zeroes or implicit leading zero.
+const POINT: u64 = 4096
+
+const DIGITS: u64 = 8192
+
+const LOW: u64 = 9216
+
+const HIGH: u64 = 10240
+
+const ROUNDED: u64 = 11264
+
+const OUTPUT: u64 = 262144
+
+const OUT: u64 = 8
+
+@derive(Copy)
+struct Decimal {
+    start: u64
+    size: u64
+    point: u64
+}
+
+@derive(Copy)
+struct Binary {
+    mantissa: u64
+    exponent: u64
+    narrow_low: bool
+}
+
+fn emit(mut ws: [u64], c: u64) -> () needs { Host } {
+    let dest = cell(mut ws, OUT)
+    store(mut ws, dest, c);
+    save(mut ws, OUT, sat_add(dest, 1))
+}
+
+fn emit_literal(mut ws: [u64], s: [u8]) -> () needs { Host } {
+    for i in 0u64..((s).len()) {
+        emit(mut ws, byte_or(s, i, 0))
+    }
+}
+
+fn emit_number(mut ws: [u64], n: u64, base: u64, uppercase: bool, minimum: u64) -> () needs { Host } {
+    save(mut ws, 9, n);
+    save(mut ws, 10, 0);
+    while cell(mut ws, 9) > 0 || cell(mut ws, 10) == 0 {
+        let digit = cell(mut ws, 9) % base
+        let code = if digit < 10 {
+            digit + 48
+        }
+        else {
+            digit + (if uppercase {
+                55
+            }
+            else {
+                87
+            })
+        }
+        store(mut ws, sat_add(12544, cell(mut ws, 10)), code);
+        save(mut ws, 9, cell(mut ws, 9) / base);
+        save(mut ws, 10, sat_add(cell(mut ws, 10), 1))
+    }
+    let length = cell(mut ws, 10)
+    for i in 0u64..(sat_sub(minimum, length)) {
+        emit(mut ws, 48)
+    }
+    for i in 0u64..(length) {
+        emit(mut ws, packed_get(mut ws, sat_sub(sat_add(12543, length), i)))
+    }
+}
+
+fn normalize(mut ws: [u64], start: u64, n: u64, point: u64) -> Decimal needs { Host } {
+    save(mut ws, 11, n);
+    while cell(mut ws, 11) > 0 && packed_get(mut ws, sat_sub(sat_add(start, cell(mut ws, 11)), 1)) == 0 {
+        save(mut ws, 11, sat_sub(cell(mut ws, 11), 1))
+    }
+    if cell(mut ws, 11) == 0 {
+        Decimal { start: start, size: 0, point: POINT + 1 }
+    }
+    else {
+        Decimal { start: start, size: cell(mut ws, 11), point: point }
+    }
+}
+
+fn decimal_digit(mut ws: [u64], d: Decimal, i: u64) -> u64 needs { Host } {
+    if i >= d.size {
+        0
+    }
+    else {
+        packed_get(mut ws, sat_add(d.start, i))
+    }
+}
+
+// Binary exponent is biased by 2048. Multiplying by 5^k and moving
+// the point k places to the left expresses negative powers of two exactly.
+fn decimal(mut ws: [u64], dest: u64, mantissa: u64, exponent: u64) -> Decimal needs { Host } {
+    if mantissa == 0 {
+        Decimal { start: dest, size: 0, point: POINT + 1 }
+    }
+    else {
+        let fractional = sat_sub(2048, exponent)
+        init_natural(mut ws, NUM, mantissa);
+        if fractional != 0 {
+            scale_natural(mut ws, NUM, 5, fractional)
+        }
+        else {
+            scale_natural(mut ws, NUM, 2, sat_sub(exponent, 2048))
+        };
+        let length = wrap_mul(cell(mut ws, NUM), 9)
+        for i in 0u64..(cell(mut ws, NUM)) {
+            let offset = sat_sub(sat_add(dest, length), wrap_add(1, wrap_mul(i, 9)))
+            let remaining = {
+                let digits = limb(mut ws, NUM, i)
+                for j in 0u64..(9) {
+                    store(mut ws, sat_sub(offset, j), digits % 10);
+                    digits = digits / 10
+                }
+            digits
+            }
+        }
+        save(mut ws, 11, dest);
+        while packed_get(mut ws, cell(mut ws, 11)) == 0 {
+            save(mut ws, 11, sat_add(cell(mut ws, 11), 1))
+        }
+        let n = sat_sub(sat_add(dest, length), cell(mut ws, 11))
+        normalize(mut ws, cell(mut ws, 11), n, sat_sub(sat_add(POINT, n), fractional))
+    }
+}
+
+fn prefix(mut ws: [u64], d: Decimal, n: u64) -> Decimal needs { Host } {
+    normalize(mut ws, d.start, smaller(mut ws, n, d.size), d.point)
+}
+
+fn increment(mut ws: [u64], d: Decimal, n: u64) -> Decimal needs { Host } {
+    let copied = packed_copy(mut ws, ROUNDED, d.start, n)
+    save(mut ws, 11, n);
+    while cell(mut ws, 11) > 0 && packed_get(mut ws, sat_add(ROUNDED - 1, cell(mut ws, 11))) == 9 {
+        save(mut ws, 11, sat_sub(cell(mut ws, 11), 1))
+    }
+    if cell(mut ws, 11) == 0 {
+        store(mut ws, ROUNDED, 1);
+        Decimal { start: ROUNDED, size: 1, point: sat_add(d.point, 1) }
+    }
+    else {
+        let pos = sat_add(ROUNDED - 1, cell(mut ws, 11))
+        store(mut ws, pos, packed_get(mut ws, pos) + 1);
+        Decimal { start: ROUNDED, size: cell(mut ws, 11), point: d.point }
+    }
+}
+
+fn round_half_up(mut ws: [u64], d: Decimal, keep: u64) -> Decimal needs { Host } {
+    if keep < POINT {
+        Decimal { start: ROUNDED, size: 0, point: POINT + 1 }
+    }
+    else {
+        let n = sat_sub(keep, POINT)
+        if decimal_digit(mut ws, d, n) >= 5 {
+            increment(mut ws, d, n)
+        }
+        else {
+            prefix(mut ws, d, n)
+        }
+    }
+}
+
+fn less(mut ws: [u64], a: Decimal, b: Decimal, tie: bool) -> bool needs { Host } {
+    if a.point != b.point {
+        a.point < b.point
+    }
+    else {
+        let count = smaller(mut ws, a.size, b.size)
+        {
+            let yes = if a.size == b.size {
+                tie
+            }
+            else {
+                a.size < b.size
+            }
+            for i in 0u64..(count) {
+                let j = sat_sub(sat_sub(count, 1), i)
+                let x = decimal_digit(mut ws, a, j)
+                let y = decimal_digit(mut ws, b, j)
+                yes = if x == y {
+                    yes
+                }
+                else {
+                    x < y
+                }
+            }
+        yes
+        }
+    }
+}
+
+// A printed decimal must round back to the original double. Test the two
+// neighboring decimals at each precision against the exact half-ULPs. At
+// powers of two the predecessor is one binade closer (except at min normal).
+fn shortest(mut ws: [u64], d: Decimal, b: Binary) -> Decimal needs { Host } {
+    if d.size < 2 {
+        d
+    }
+    else {
+        let m = wrap_mul(b.mantissa, 4)
+        let e = sat_sub(b.exponent, 2)
+        let lower = decimal(mut ws, LOW, sat_sub(m, if b.narrow_low {
+            1
+        }
+        else {
+            2
+        }), e)
+        let upper = decimal(mut ws, HIGH, sat_add(m, 2), e)
+        let inclusive = (b.mantissa & 1) == 0
+        let limit = smaller(mut ws, d.size, 18)
+        save(mut ws, 12, 1);
+        save(mut ws, 13, 0);
+        while cell(mut ws, 12) < limit {
+            let n = cell(mut ws, 12)
+            let down = prefix(mut ws, d, n)
+            let up = increment(mut ws, d, n)
+            let floor_ok = less(mut ws, lower, down, inclusive)
+            let ceil_ok = less(mut ws, up, upper, inclusive)
+            if floor_ok || ceil_ok {
+                let next = decimal_digit(mut ws, d, n)
+                let above = next > 5 || next == 5 && (d.size > sat_add(n, 1) || (decimal_digit(mut ws, d, sat_sub(n, 1)) & 1) != 0)
+                if !floor_ok || ceil_ok && above {
+                    save(mut ws, 13, 1)
+                };
+                break
+            };
+            save(mut ws, 12, sat_add(n, 1))
+        }
+        if cell(mut ws, 13) == 1 {
+            increment(mut ws, d, cell(mut ws, 12))
+        }
+        else {
+            prefix(mut ws, d, cell(mut ws, 12))
+        }
+    }
+}
+
+fn emit_fixed(mut ws: [u64], d: Decimal, places: u64) -> () needs { Host } {
+    let whole = sat_sub(d.point, POINT)
+    if whole == 0 {
+        emit(mut ws, 48)
+    };
+    for i in 0u64..(whole) {
+        emit(mut ws, wrap_add(48, decimal_digit(mut ws, d, i)))
+    }
+    if places > 0 {
+        emit(mut ws, 46);
+        for i in 0u64..(places) {
+            let index = sat_add(d.point, i)
+            if index < POINT {
+                emit(mut ws, 48)
+            }
+            else {
+                emit(mut ws, wrap_add(48, decimal_digit(mut ws, d, sat_sub(index, POINT))))
+            }
+        }
+    }
+}
+
+fn emit_exponential(mut ws: [u64], d: Decimal, places: u64, uppercase: bool) -> () needs { Host } {
+    emit(mut ws, wrap_add(48, decimal_digit(mut ws, d, 0)));
+    if places > 0 {
+        emit(mut ws, 46);
+        for i in 0u64..(places) {
+            emit(mut ws, wrap_add(48, decimal_digit(mut ws, d, sat_add(i, 1))))
+        }
+    };
+    emit(mut ws, if uppercase {
+        69
+    }
+    else {
+        101
+    });
+    let negative = d.point < POINT + 1
+    emit(mut ws, if negative {
+        45
+    }
+    else {
+        43
+    });
+    let exponent = if negative {
+        sat_sub(POINT + 1, d.point)
+    }
+    else {
+        sat_sub(d.point, POINT + 1)
+    }
+    emit_number(mut ws, exponent, 10, false, 2)
+}
+
+fn float_parts(mut ws: [u64], abs: u64, single: bool) -> Binary needs { Host } {
+    let unit = if single {
+        8388608
+    }
+    else {
+        BIT52
+    }
+    let exponent = abs / unit
+    let fraction = abs % unit
+    let mantissa = if exponent == 0 {
+        fraction
+    }
+    else {
+        sat_add(fraction, unit)
+    }
+    Binary { mantissa: mantissa, exponent: sat_add(larger(mut ws, 1, exponent), if single {
+        1898
+    }
+    else {
+        973
+    }), narrow_low: fraction == 0 && exponent > 1 }
+}
+
+fn emit_float(mut ws: [u64], abs: u64, single: bool, kind: u64, places: u64) -> () needs { Host } {
+    let infinity = if single {
+        2139095040
+    }
+    else {
+        INFINITY
+    }
+    let uppercase = kind == 69 || kind == 70 || kind == 71
+            // A Float promotes to Double before the shortest spelling is
+            // chosen for a fixed conversion of magnitude at least 10^21.
+    if abs > infinity {
+        emit_literal(mut ws, if uppercase {
+            "NAN"
+        }
+        else {
+            "nan"
+        })
+    }
+    else if abs == infinity {
+        emit_literal(mut ws, if uppercase {
+            "INF"
+        }
+        else {
+            "inf"
+        })
+    }
+    else {
+        let b = float_parts(mut ws, abs, single)
+        let d = decimal(mut ws, DIGITS, b.mantissa, b.exponent)
+        if (kind | 32) == 101 {
+            emit_exponential(mut ws, round_half_up(mut ws, d, sat_add(POINT + 1, places)), places, uppercase)
+        }
+        else if (kind | 32) == 103 {
+            let sig = larger(mut ws, 1, places)
+            let r = round_half_up(mut ws, d, sat_add(POINT, sig))
+            if r.size == 0 {
+                emit(mut ws, 48)
+            }
+            else if r.point < POINT - 3 || r.point > sat_add(POINT, sig) {
+                emit_exponential(mut ws, r, sat_sub(r.size, 1), uppercase)
+            }
+            else {
+                emit_fixed(mut ws, r, sat_sub(sat_add(POINT, r.size), r.point))
+            }
+        }
+        else if kind == 0 || d.point > POINT + 21 {
+            let promoted = if single {
+                Binary { mantissa: wrap_mul(b.mantissa, 536870912), exponent: sat_sub(b.exponent, 29), narrow_low: b.narrow_low }
+            }
+            else {
+                b
+            }
+            let value = shortest(mut ws, d, promoted)
+            if value.point > POINT + 16 || value.point < POINT - 3 {
+                emit_exponential(mut ws, value, sat_sub(value.size, 1), uppercase)
+            }
+            else {
+                let fraction = sat_sub(sat_add(POINT, value.size), value.point)
+                emit_fixed(mut ws, value, larger(mut ws, 1, fraction))
+            }
+        }
+        else {
+            emit_fixed(mut ws, round_half_up(mut ws, d, sat_add(d.point, places)), places)
+        }
+    }
+}
+
+@export("describe_double")
+pub fn describe_double(mut ws: [u64], bits: u64) -> u64 needs { Host } {
+    let abs = bits & (SIGN - 1)
+    save(mut ws, OUT, OUTPUT);
+    if bits >= SIGN && abs <= INFINITY {
+        emit(mut ws, 45)
+    };
+    emit_float(mut ws, abs, false, 0, 0);
+    sat_sub(cell(mut ws, OUT), OUTPUT)
+}
+
+// ---- decimal ----
+
+// Exact decimal arithmetic for binary32 / binary64. A natural number is a
+// limb count followed by little-endian base-10^9 limbs. One extra limb is
+// enough for each small multiplication. The longest input we need is an
+// 800-digit significand scaled by 10^-1123, well inside 160 limbs.
+const RADIX: u64 = 1000000000
+
+const NUM: u64 = 16
+
+const DEN: u64 = 176
+
+const SIGN: u64 = 9223372036854775808
+
+const BIT52: u64 = 4503599627370496
+
+const INFINITY: u64 = 9218868437227405312
+
+const NAN: u64 = 9221120237041090560
+
+fn limb(mut ws: [u64], n: u64, i: u64) -> u64 needs { Host } {
+    cell(mut ws, sat_add(n, sat_add(1, i)))
+}
+
+fn set_limb(mut ws: [u64], n: u64, i: u64, v: u64) -> () needs { Host } {
+    save(mut ws, sat_add(n, sat_add(1, i)), v)
+}
+
+fn init_natural(mut ws: [u64], n: u64, v: u64) -> () needs { Host } {
+    save(mut ws, n, if v >= RADIX {
+        2
+    }
+    else if v > 0 {
+        1
+    }
+    else {
+        0
+    });
+    set_limb(mut ws, n, 0, v % RADIX);
+    set_limb(mut ws, n, 1, v / RADIX)
+}
+
+fn multiply_add(mut ws: [u64], n: u64, factor: u64, addend: u64) -> () needs { Host } {
+    let count = cell(mut ws, n)
+    let carry = {
+        let c = addend
+        for i in 0u64..(count) {
+            let v = wrap_add(wrap_mul(limb(mut ws, n, i), factor), c)
+            set_limb(mut ws, n, i, v % RADIX);
+            c = v / RADIX
+        }
+    c
+    }
+    if carry != 0 {
+        set_limb(mut ws, n, count, carry);
+        save(mut ws, n, sat_add(count, 1))
+    }
+}
+
+fn scale_natural(mut ws: [u64], n: u64, base: u64, exponent: u64) -> () needs { Host } {
+    let group: u64 = if base == 2 {
+        29
+    }
+    else if base == 5 {
+        12
+    }
+    else {
+        9
+    }
+    let factor = power(mut ws, base, group)
+    for i in 0u64..(exponent / group) {
+        multiply_add(mut ws, n, factor, 0)
+    }
+    if exponent % group != 0 {
+        multiply_add(mut ws, n, power(mut ws, base, exponent % group), 0)
+    }
+}
+
+fn at_least(mut ws: [u64], n: u64, d: u64) -> bool needs { Host } {
+    let count = cell(mut ws, n)
+    if count != cell(mut ws, d) {
+        count > cell(mut ws, d)
+    }
+    else {
+        {
+            let yes: bool = true
+            for i in 0u64..(count) {
+                let a = limb(mut ws, n, i)
+                let b = limb(mut ws, d, i)
+                yes = if a == b {
+                    yes
+                }
+                else {
+                    a > b
+                }
+            }
+        yes
+        }
+    }
+}
+
+fn subtract(mut ws: [u64], n: u64, d: u64) -> () needs { Host } {
+    let size = cell(mut ws, d)
+    let borrow = {
+        let b: u64 = 0
+        for i in 0u64..(cell(mut ws, n)) {
+            let x = wrap_add(limb(mut ws, n, i), RADIX)
+            let y = wrap_add(if i < size {
+                limb(mut ws, d, i)
+            }
+            else {
+                0
+            }, b)
+            let v = sat_sub(x, y)
+            set_limb(mut ws, n, i, v % RADIX);
+            b = if v < RADIX {
+                1
+            }
+            else {
+                0
+            }
+        }
+    b
+    }
+    while cell(mut ws, n) > 0 && limb(mut ws, n, sat_sub(cell(mut ws, n), 1)) == 0 {
+        save(mut ws, n, sat_sub(cell(mut ws, n), 1))
+    }
+}
+
+// Normalize NUM / DEN, keeping the exponent biased. Stopping at the
+// smallest normal exponent naturally leaves room for subnormal values.
+fn binary64(mut ws: [u64], sticky: bool) -> u64 needs { Host } {
+    save(mut ws, 1, 1023);
+    while at_least(mut ws, NUM, DEN) {
+        multiply_add(mut ws, DEN, 2, 0);
+        save(mut ws, 1, sat_add(cell(mut ws, 1), 1))
+    }
+    while cell(mut ws, 1) > 1 && !at_least(mut ws, NUM, DEN) {
+        multiply_add(mut ws, NUM, 2, 0);
+        save(mut ws, 1, sat_sub(cell(mut ws, 1), 1))
+    }
+        // The numerator is twice the remainder. At an exact midpoint,
+        // select the even significand unless a discarded digit was nonzero.
+    if cell(mut ws, 1) > 2046 {
+        INFINITY
+    }
+    else {
+        let mantissa = {
+            let m: u64 = 0
+            for i in 0u64..(53) {
+                let bit = at_least(mut ws, NUM, DEN)
+                if bit {
+                    subtract(mut ws, NUM, DEN)
+                };
+                multiply_add(mut ws, NUM, 2, 0);
+                m = wrap_add(wrap_mul(m, 2), if bit {
+                    1
+                }
+                else {
+                    0
+                })
+            }
+        m
+        }
+        let up = at_least(mut ws, NUM, DEN) && (sticky || (mantissa & 1) != 0 || !at_least(mut ws, DEN, NUM))
+        wrap_add(wrap_mul(sat_sub(cell(mut ws, 1), 1), BIT52), wrap_add(mantissa, if up {
+            1
+        }
+        else {
+            0
+        }))
+    }
+}
+
+// ---- number-adapters ----
+
+
+
+
+
+
+// Resolve variadic arguments through the guest's metadata. The formatter
+// can consume a boxed scalar or a native Swift String, never an arbitrary
+// host object's string representation.
+fn double_word(mut ws: [u64], index: u64) -> u64 needs { Host } {
+    Host.double_bits(index)
+}
+
+fn argument_type(mut ws: [u64], address: u64, full: [u8], short: [u8]) -> bool needs { Host } {
+    let name = Host.get_ref(type_info(mut ws, Host.load_word(address)), "name")
+    Host.text_matches(name, full) || Host.text_matches(name, short)
+}
+
+fn argument_text(mut ws: [u64], p: u64, swift: bool, dest: u64) -> u64 needs { Host } {
+    let value = if swift {
+        Host.string_at(p)
+    }
+    else {
+        value_in(mut ws, p)
+    }
+    if !scalar_value(mut ws, value) {
+        Host.fail("Unsupported object format")
+    };
+    Host.format_utf8(Host.stringify(value), dest, 4194304)
+}
+
+@export("parse_number")
+pub fn parse_number(mut ws: [u64], source: u64, dest: u64) -> u64 needs { Host } {
+    let consumed = Host.parse_text_at(source)
+    if consumed == 0 {
+        0
+    }
+    else {
+        write_raw(mut ws, dest, cell(mut ws, 0));
+        sat_add(source, consumed)
+    }
+}
+
+fn formatted(mut ws: [u64], format: u64, args: u64) -> u64 needs { Host } {
+    let count = at(mut ws, args, 16)
+    let start = format_start(mut ws, Host.ref_length(format), count)
+    let bytes = Host.format_utf8(format, start, OUTPUT)
+    Host.format_result(OUTPUT, format_string(mut ws, bytes, args, count))
+}
+
+@export("formatted_argument")
+pub fn formatted_argument(mut ws: [u64], request: u64, args: u64) -> u64 needs { Host } {
+    formatted(mut ws, Host.get_ref(request, "format"), args)
+}
+
+@export("describe_numeric")
+pub fn describe_numeric(mut ws: [u64]) -> u64 needs { Host } {
+    Host.format_result(OUTPUT, describe_double(mut ws, double_word(mut ws, 0)))
+}
+
+@export("invoke_adapter")
+pub fn invoke_adapter(mut ws: [u64], op: u64) -> () needs { Host } {
+    if op == 3 || op == 4 {
+        Host.virtual_message(op == 4)
+    }
+    else if op == 5 {
+        Host.result(parse_number(mut ws, Host.reg(0), Host.reg(1)))
+    }
+    else if op == 6 {
+        Host.return_string(formatted(mut ws, Host.string_reg(0), Host.reg(2)))
+    }
+    else if op == 7 {
+        Host.return_string(describe_numeric(mut ws))
+    }
+    else {
+        hot_operation(mut ws, op)
+    }
+}
+
+// ---- number-messages ----
+
+
+// Keep the same Objective-C selectors and observable formatter records.
+// Setters own their values, which may be empty strings, zero or false.
+fn number_defaults(mut ws: [u64], bytes_mode: bool) -> u64 needs { Host } {
+    let cfg = Host.new_record()
+    if bytes_mode {
+        Host.set_number(cfg, "countStyle", 0);
+        Host.set_number(cfg, "allowedUnits", 0);
+        Host.set_bool(cfg, "allowsNonnumericFormatting", true);
+        Host.set_bool(cfg, "includesUnit", true);
+        Host.set_bool(cfg, "includesCount", true);
+        Host.set_bool(cfg, "includesActualByteCount", false);
+        Host.set_bool(cfg, "zeroPadsFractionDigits", false)
+    }
+    else {
+        Host.set_number(cfg, "numberStyle", 0)
+    };
+    cfg
+}
+
+fn formatter_config(mut ws: [u64], obj: u64, bytes_mode: bool, reset: bool) -> u64 needs { Host } {
+    let record = Host.record_of(obj)
+    let value = Host.get_ref(record, "value")
+    if !reset && Host.is_object(value) {
+        value
+    }
+    else {
+        let cfg = number_defaults(mut ws, bytes_mode)
+        if record != 0 {
+            Host.set_ref(record, "value", cfg)
+        };
+        cfg
+    }
+}
+
+fn integer_property(mut ws: [u64], cfg: u64, s: [u8], key: [u8], setter: [u8], fallback: u64) -> bool needs { Host } {
+    if equal(s, key) {
+        Host.result(if Host.present(cfg, key) {
+            Host.number(cfg, key)
+        }
+        else {
+            fallback
+        });
+        true
+    }
+    else if equal(s, setter) {
+        Host.set_number(cfg, key, Host.reg(2));
+        true
+    }
+    else {
+        false
+    }
+}
+
+fn flag_property(mut ws: [u64], cfg: u64, s: [u8], key: [u8], setter: [u8], fallback: bool) -> bool needs { Host } {
+    if equal(s, key) {
+        Host.result(found(mut ws, formatter_flag(mut ws, cfg, key, fallback)));
+        true
+    }
+    else if equal(s, setter) {
+        Host.set_bool(cfg, key, Host.reg(2) != 0);
+        true
+    }
+    else {
+        false
+    }
+}
+
+fn string_property(mut ws: [u64], cfg: u64, s: [u8], key: [u8], setter: [u8], fallback: [u8]) -> bool needs { Host } {
+    if equal(s, key) {
+        let value = if Host.present(cfg, key) {
+            Host.get_ref(cfg, key)
+        }
+        else {
+            Host.text(fallback)
+        }
+        Host.result(make_object(mut ws, "NSString", value));
+        true
+    }
+    else if equal(s, setter) {
+        Host.set_ref(cfg, key, arg(mut ws, 2));
+        true
+    }
+    else {
+        false
+    }
+}
+
+fn currency_property(mut ws: [u64], cfg: u64, s: [u8], key: [u8], setter: [u8]) -> bool needs { Host } {
+    if equal(s, key) {
+        Host.result(if Host.truth(cfg, key) {
+            make_object(mut ws, "NSString", Host.get_ref(cfg, key))
+        }
+        else {
+            0
+        });
+        true
+    }
+    else if equal(s, setter) {
+        Host.set_ref(cfg, key, arg(mut ws, 2));
+        true
+    }
+    else {
+        false
+    }
+}
+
+fn number_object_property(mut ws: [u64], cfg: u64, s: [u8]) -> bool needs { Host } {
+    if equal(s, "locale") {
+        let selected = if Host.truth(cfg, "locale") {
+            Host.get_ref(cfg, "locale")
+        }
+        else {
+            Host.get_ref(options(mut ws), "locale")
+        }
+        Host.result(make_object(mut ws, "NSLocale", if Host.truthy(selected) {
+            selected
+        }
+        else {
+            Host.text("en-US")
+        }));
+        true
+    }
+    else if equal(s, "setLocale:") {
+        let locale = arg(mut ws, 2)
+        Host.set_ref(cfg, "locale", if locale != 0 {
+            locale
+        }
+        else {
+            Host.null_value()
+        });
+        true
+    }
+    else if equal(s, "multiplier") {
+        let multiple = Host.member(cfg, Host.text("multiplier"))
+        Host.result(if multiple != 0 {
+            make_object(mut ws, "NSNumber", multiple)
+        }
+        else {
+            0
+        });
+        true
+    }
+    else if equal(s, "setMultiplier:") {
+        Host.set_ref(cfg, "multiplier", Host.member(Host.record_of(Host.reg(2)), Host.text("value")));
+        true
+    }
+    else {
+        false
+    }
+}
+
+fn formatter_property(mut ws: [u64], cfg: u64, s: [u8]) -> bool needs { Host } {
+    let style = Host.get_ref(cfg, "numberStyle")
+    integer_property(mut ws, cfg, s, "numberStyle", "setNumberStyle:", 0) || integer_property(mut ws, cfg, s, "groupingSize", "setGroupingSize:", 3) || integer_property(mut ws, cfg, s, "minimumFractionDigits", "setMinimumFractionDigits:", 0) || integer_property(mut ws, cfg, s, "maximumFractionDigits", "setMaximumFractionDigits:", 0) || integer_property(mut ws, cfg, s, "minimumIntegerDigits", "setMinimumIntegerDigits:", 1) || integer_property(mut ws, cfg, s, "maximumIntegerDigits", "setMaximumIntegerDigits:", 42) || integer_property(mut ws, cfg, s, "roundingMode", "setRoundingMode:", 4) || flag_property(mut ws, cfg, s, "usesGroupingSeparator", "setUsesGroupingSeparator:", Host.real_le(Host.real_integer(1), style) && Host.real_le(style, Host.real_integer(3))) || string_property(mut ws, cfg, s, "groupingSeparator", "setGroupingSeparator:", ",") || string_property(mut ws, cfg, s, "decimalSeparator", "setDecimalSeparator:", ".") || string_property(mut ws, cfg, s, "positivePrefix", "setPositivePrefix:", "") || string_property(mut ws, cfg, s, "negativePrefix", "setNegativePrefix:", "-") || string_property(mut ws, cfg, s, "positiveSuffix", "setPositiveSuffix:", "") || string_property(mut ws, cfg, s, "negativeSuffix", "setNegativeSuffix:", "") || currency_property(mut ws, cfg, s, "currencyCode", "setCurrencyCode:") || currency_property(mut ws, cfg, s, "currencySymbol", "setCurrencySymbol:") || number_object_property(mut ws, cfg, s)
+}
+
+fn byte_property(mut ws: [u64], cfg: u64, s: [u8]) -> bool needs { Host } {
+    integer_property(mut ws, cfg, s, "countStyle", "setCountStyle:", 0) || integer_property(mut ws, cfg, s, "allowedUnits", "setAllowedUnits:", 0) || flag_property(mut ws, cfg, s, "allowsNonnumericFormatting", "setAllowsNonnumericFormatting:", false) || flag_property(mut ws, cfg, s, "includesUnit", "setIncludesUnit:", false) || flag_property(mut ws, cfg, s, "includesCount", "setIncludesCount:", false) || flag_property(mut ws, cfg, s, "includesActualByteCount", "setIncludesActualByteCount:", false) || flag_property(mut ws, cfg, s, "zeroPadsFractionDigits", "setZeroPadsFractionDigits:", false)
+}
+
+fn formatter_message(mut ws: [u64], obj: u64, s: [u8], bytes_mode: bool) -> bool needs { Host } {
+    if bytes_mode && equal(s, "stringFromByteCount:countStyle:") {
+        let cfg = Host.new_record()
+        Host.set_number(cfg, "countStyle", Host.reg(3));
+        Host.result(make_object(mut ws, "NSString", formatter_bytes(mut ws, cfg, Host.reg(2))));
+        true
+    }
+    else if !bytes_mode && equal(s, "localizedStringFromNumber:numberStyle:") {
+        let cfg = Host.new_record()
+        Host.set_number(cfg, "numberStyle", Host.reg(3));
+        let value = arg(mut ws, 2)
+        Host.result(make_object(mut ws, "NSString", if Host.is_number(value) {
+            formatter_string(mut ws, cfg, value)
+        }
+        else {
+            Host.text("")
+        }));
+        true
+    }
+    else {
+        let init = equal(s, "init")
+        let cfg = formatter_config(mut ws, obj, bytes_mode, init)
+        if init {
+            Host.result(obj);
+            true
+        }
+        else if bytes_mode {
+            if equal(s, "stringFromByteCount:") {
+                Host.result(make_object(mut ws, "NSString", formatter_bytes(mut ws, cfg, Host.reg(2))));
+                true
+            }
+            else {
+                byte_property(mut ws, cfg, s)
+            }
+        }
+        else if equal(s, "stringFromNumber:") {
+            let value = arg(mut ws, 2)
+            Host.result(if value == 0 {
+                0
+            }
+            else {
+                make_object(mut ws, "NSString", formatter_string(mut ws, cfg, Host.number_ref(value)))
+            });
+            true
+        }
+        else if equal(s, "numberFromString:") {
+            let value = formatter_parse(mut ws, cfg, arg(mut ws, 2))
+            Host.result(if value == 0 {
+                0
+            }
+            else {
+                make_object(mut ws, "NSNumber", value)
+            });
+            true
+        }
+        else {
+            formatter_property(mut ws, cfg, s)
+        }
+    }
+}
+
+fn extended_number(mut ws: [u64], obj: u64, s: [u8]) -> bool needs { Host } {
+    if equal(s, "numberWithDouble:") {
+        Host.result(make_object(mut ws, "NSNumber", Host.double_reg(0)));
+        true
+    }
+    else if equal(s, "numberWithFloat:") {
+        Host.result(make_object(mut ws, "NSNumber", Host.float_reg(0)));
+        true
+    }
+    else if equal(s, "numberWithBool:") {
+        Host.result(make_object(mut ws, "NSNumber", Host.numeric_ref(found(mut ws, Host.reg(2) != 0))));
+        true
+    }
+    else if equal(s, "numberWithUnsignedInt:") {
+        Host.result(make_object(mut ws, "NSNumber", Host.numeric_ref(Host.reg(2) & 4294967295)));
+        true
+    }
+    else if equal(s, "numberWithUnsignedInteger:") || equal(s, "numberWithUnsignedLong:") || equal(s, "numberWithUnsignedLongLong:") {
+        Host.result(make_object(mut ws, "NSNumber", Host.numeric_ref(Host.reg(2))));
+        true
+    }
+    else {
+        let value = value_of(mut ws, obj)
+        if equal(s, "doubleValue") {
+            Host.return_double(value);
+            true
+        }
+        else if equal(s, "floatValue") {
+            let num = if Host.truthy(value) {
+                Host.number_ref(value)
+            }
+            else {
+                Host.real_integer(0)
+            }
+            Host.set_single(f32_demote_f64_bits(Host.real_bits(num)));
+            true
+        }
+        else if equal(s, "boolValue") {
+            Host.result(found(mut ws, Host.truthy(value)));
+            true
+        }
+        else if equal(s, "longValue") || equal(s, "longLongValue") || equal(s, "unsignedIntValue") || equal(s, "unsignedIntegerValue") || equal(s, "unsignedLongValue") || equal(s, "unsignedLongLongValue") {
+            return_raw(mut ws, if Host.truthy(value) {
+                Host.integer_bits(Host.number_ref(value))
+            }
+            else {
+                0
+            });
+            true
+        }
+        else if equal(s, "stringValue") {
+            Host.result(make_object(mut ws, "NSString", if value == 0 {
+                Host.text("0")
+            }
+            else {
+                Host.stringify(value)
+            }));
+            true
+        }
+        else {
+            false
+        }
+    }
+}
+
+@export("number_message")
+pub fn number_message(mut ws: [u64], obj: u64, name: [u8], s: [u8]) -> bool needs { Host } {
+    equal(name, "NSNumberFormatter") && formatter_message(mut ws, obj, s, false) || equal(name, "NSByteCountFormatter") && formatter_message(mut ws, obj, s, true) || equal(name, "NSNumber") && extended_number(mut ws, obj, s)
+}
+
+// ---- number-formatter ----
+
+
+
+
+
+// Localized digits, punctuation and ordering come from Intl. The formatter
+// owns the style defaults, custom symbols and prefixes, and parsing rules.
+// Keep arbitrary guest strings as scoped UTF-16 handles throughout.
+fn formatter_flag(mut ws: [u64], cfg: u64, key: [u8], fallback: bool) -> bool needs { Host } {
+    if Host.present(cfg, key) {
+        Host.truth(cfg, key)
+    }
+    else {
+        fallback
+    }
+}
+
+fn formatter_style(mut ws: [u64], cfg: u64, key: [u8]) -> u64 needs { Host } {
+    let style = Host.get_ref(cfg, key)
+    if Host.is_integer(style) {
+        Host.as_number(style)
+    }
+    else {
+        0
+    }
+}
+
+fn formatter_locale(mut ws: [u64], cfg: u64) -> u64 needs { Host } {
+    let raw = if Host.truth(cfg, "locale") {
+        Host.get_ref(cfg, "locale")
+    }
+    else {
+        Host.get_ref(options(mut ws), "locale")
+    }
+    let tag = if Host.is_string(raw) {
+        Host.replace_literal(raw, "_", "-")
+    }
+    else {
+        Host.text("")
+    }
+    let lower = Host.lowercase(tag)
+    let locale = if !Host.truthy(tag) || Host.text_matches(lower, "en-us-posix") || Host.text_matches(lower, "posix") || Host.text_matches(lower, "c") {
+        0
+    }
+    else {
+        Host.intl_number_locale(tag)
+    }
+    if locale == 0 {
+        Host.text("en-US")
+    }
+    else {
+        locale
+    }
+}
+
+fn number_currency(mut ws: [u64], cfg: u64, locale: u64) -> u64 needs { Host } {
+    if Host.truth(cfg, "currencyCode") {
+        Host.get_ref(cfg, "currencyCode")
+    }
+    else {
+        let parts = Host.split_text(locale, Host.text("-"))
+        let region_value = {
+            let found: u64 = 0
+            for i in 0u64..(Host.ref_length(parts)) {
+                found = if i == 0 || found != 0 {
+                    found
+                }
+                else {
+                    let p = Host.ref_item(parts, i)
+                    if Host.ref_length(p) == 2 && letter(mut ws, Host.code_unit(p, 0)) && letter(mut ws, Host.code_unit(p, 1)) {
+                        Host.uppercase(p)
+                    }
+                    else {
+                        0
+                    }
+                }
+            }
+        found
+        }
+        let codes = "US:USD GB:GBP UK:GBP EU:EUR DE:EUR FR:EUR IT:EUR ES:EUR NL:EUR JP:JPY CN:CNY KR:KRW CA:CAD AU:AUD CH:CHF IN:INR BR:BRL MX:MXN SE:SEK NO:NOK DK:DKK PL:PLN RU:RUB TR:TRY ZA:ZAR SG:SGD HK:HKD"
+        let pairs = Host.split_text(Host.text(codes), Host.text(" "))
+        let code = {
+            let found: u64 = 0
+            for i in 0u64..(Host.ref_length(pairs)) {
+                found = if region_value == 0 || found != 0 {
+                    found
+                }
+                else {
+                    let pair = Host.ref_item(pairs, i)
+                    if Host.starts_with_ref(pair, region_value) {
+                        Host.substring(pair, 3, 6)
+                    }
+                    else {
+                        0
+                    }
+                }
+            }
+        found
+        }
+        if code == 0 {
+            Host.text("USD")
+        }
+        else {
+            code
+        }
+    }
+}
+
+fn ordinal_text(mut ws: [u64], value: u64) -> u64 needs { Host } {
+    let rounded = Host.real_round(value)
+    let last = if f64_abs_bits(Host.real_bits(rounded)) < INFINITY {
+        magnitude(mut ws, Host.real_remainder(rounded, 100))
+    }
+    else {
+        0
+    }
+    let suffix = if last >= 11 && last <= 13 {
+        "th"
+    }
+    else if last % 10 == 1 {
+        "st"
+    }
+    else if last % 10 == 2 {
+        "nd"
+    }
+    else if last % 10 == 3 {
+        "rd"
+    }
+    else {
+        "th"
+    }
+    Host.concat_text(Host.stringify(rounded), Host.text(suffix))
+}
+
+fn spell_group(mut ws: [u64], words: u64, ones: u64, tens: u64, n: u64) -> () needs { Host } {
+    if n >= 100 {
+        Host.append(words, Host.ref_item(ones, n / 100));
+        Host.append(words, Host.text("hundred"))
+    };
+    let rest = n % 100
+    if rest >= 20 {
+        let name = Host.ref_item(tens, sat_sub(rest / 10, 2))
+        Host.append(words, if rest % 10 == 0 {
+            name
+        }
+        else {
+            Host.concat_text(Host.concat_text(name, Host.text("-")), Host.ref_item(ones, rest % 10))
+        })
+    }
+    else if rest != 0 {
+        Host.append(words, Host.ref_item(ones, rest))
+    }
+}
+
+fn spell_integer(mut ws: [u64], value: u64) -> u64 needs { Host } {
+    let n = magnitude(mut ws, value)
+    if n == 0 {
+        Host.text("zero")
+    }
+    else {
+        let words = Host.new_array()
+        let ones = Host.split_text(Host.text("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"), Host.text(" "))
+        let tens = Host.split_text(Host.text("twenty thirty forty fifty sixty seventy eighty ninety"), Host.text(" "))
+        if Host.real_bits(value) >= SIGN {
+            Host.append(words, Host.text("minus"))
+        };
+        if n >= 1000000 {
+            spell_group(mut ws, words, ones, tens, n / 1000000);
+            Host.append(words, Host.text("million"))
+        };
+        if n / 1000 % 1000 != 0 {
+            spell_group(mut ws, words, ones, tens, n / 1000 % 1000);
+            Host.append(words, Host.text("thousand"))
+        };
+        spell_group(mut ws, words, ones, tens, n % 1000);
+        Host.join_text(words, " ")
+    }
+}
+
+fn rounding_name(mut ws: [u64], mode: u64) -> [u8] needs { Host } {
+    if mode == 0 {
+        "ceil"
+    }
+    else if mode == 1 {
+        "floor"
+    }
+    else if mode == 2 {
+        "trunc"
+    }
+    else if mode == 3 {
+        "expand"
+    }
+    else if mode == 4 {
+        "halfEven"
+    }
+    else if mode == 5 {
+        "halfTrunc"
+    }
+    else {
+        "halfExpand"
+    }
+}
+
+fn digit_option(mut ws: [u64], opts: u64, cfg: u64, key: [u8], integer: bool) -> () needs { Host } {
+    let value = Host.member(cfg, Host.text(key))
+    if value != 0 {
+        let low = Host.real_integer(if integer {
+            1
+        }
+        else {
+            0
+        })
+        let high = Host.real_integer(if integer {
+            21
+        }
+        else {
+            20
+        })
+        Host.set_ref(opts, key, Host.real_max(low, Host.real_min(high, value)))
+    }
+}
+
+fn currency_options(mut ws: [u64], cfg: u64, locale: u64) -> u64 needs { Host } {
+    let opts = Host.new_record()
+    Host.set_text(opts, "style", "currency");
+    Host.set_ref(opts, "currency", number_currency(mut ws, cfg, locale));
+    opts
+}
+
+fn formatter_options(mut ws: [u64], cfg: u64, locale: u64, style: u64) -> u64 needs { Host } {
+    let opts = if style == 2 {
+        currency_options(mut ws, cfg, locale)
+    }
+    else {
+        Host.new_record()
+    }
+    if style == 4 {
+        Host.set_text(opts, "notation", "scientific");
+        Host.set_bool(opts, "useGrouping", false)
+    }
+    else {
+        Host.set_bool(opts, "useGrouping", formatter_flag(mut ws, cfg, "usesGroupingSeparator", style >= 1 && style <= 3));
+        if style != 2 {
+            Host.set_text(opts, "style", if style == 3 {
+                "percent"
+            }
+            else {
+                "decimal"
+            });
+            Host.set_number(opts, "maximumFractionDigits", if style == 1 {
+                3
+            }
+            else {
+                0
+            })
+        }
+    };
+    digit_option(mut ws, opts, cfg, "minimumFractionDigits", false);
+    digit_option(mut ws, opts, cfg, "maximumFractionDigits", false);
+    let min = Host.get_ref(opts, "minimumFractionDigits")
+    let max = Host.get_ref(opts, "maximumFractionDigits")
+    if min != 0 && max != 0 && Host.real_le(max, min) && !Host.same_ref(min, max) {
+        Host.set_ref(opts, "maximumFractionDigits", min)
+    };
+    digit_option(mut ws, opts, cfg, "minimumIntegerDigits", true);
+    // Retain numeric and string indices from existing formatter records.
+    let mode = string_value(mut ws, Host.get_ref(cfg, "roundingMode"))
+    if Host.ref_length(mode) == 1 && Host.code_unit(mode, 0) >= 48 && Host.code_unit(mode, 0) <= 54 {
+        Host.set_text(opts, "roundingMode", rounding_name(mut ws, sat_sub(Host.code_unit(mode, 0), 48)))
+    };
+    opts
+}
+
+fn custom_number_part(mut ws: [u64], cfg: u64, part: u64) -> u64 needs { Host } {
+    let kind = Host.get_ref(part, "type")
+    let custom = if Host.text_matches(kind, "group") {
+        Host.member(cfg, Host.text("groupingSeparator"))
+    }
+    else if Host.text_matches(kind, "decimal") {
+        Host.member(cfg, Host.text("decimalSeparator"))
+    }
+    else if Host.text_matches(kind, "currency") {
+        Host.member(cfg, Host.text("currencySymbol"))
+    }
+    else {
+        0
+    }
+    if custom != 0 {
+        Host.stringify(custom)
+    }
+    else {
+        Host.get_ref(part, "value")
+    }
+}
+
+fn number_affixes(mut ws: [u64], cfg: u64, body: u64, negative: bool) -> u64 needs { Host } {
+    let prefix = Host.member(cfg, Host.text(if negative {
+        "negativePrefix"
+    }
+    else {
+        "positivePrefix"
+    }))
+    let suffix = Host.member(cfg, Host.text(if negative {
+        "negativeSuffix"
+    }
+    else {
+        "positiveSuffix"
+    }))
+    let inner = if negative && prefix != 0 {
+        Host.replace_matches(body, Host.make_regex(Host.text("^-|\\u2212"), Host.text(""), false), Host.text(""), 1)
+    }
+    else {
+        body
+    }
+    let start = if prefix != 0 {
+        Host.concat_text(prefix, inner)
+    }
+    else {
+        inner
+    }
+    if suffix != 0 {
+        Host.concat_text(start, suffix)
+    }
+    else {
+        start
+    }
+}
+
+fn formatter_string(mut ws: [u64], cfg: u64, num: u64) -> u64 needs { Host } {
+    if f64_abs_bits(Host.real_bits(num)) >= INFINITY {
+        Host.stringify(num)
+    }
+    else {
+        let style = formatter_style(mut ws, cfg, "numberStyle")
+        let locale = formatter_locale(mut ws, cfg)
+        let value = if Host.present(cfg, "multiplier") {
+            Host.real_product(num, Host.get_ref(cfg, "multiplier"))
+        }
+        else {
+            num
+        }
+        if style == 6 {
+            ordinal_text(mut ws, value)
+        }
+        else if style == 5 && Host.is_integer(value) && magnitude(mut ws, value) < 1000000000 {
+            spell_integer(mut ws, value)
+        }
+        else {
+            let parts = Host.intl_number(locale, formatter_options(mut ws, cfg, locale, style), value, true)
+            let output = Host.new_array()
+            for i in 0u64..(Host.ref_length(parts)) {
+                Host.append(output, custom_number_part(mut ws, cfg, Host.ref_item(parts, i)))
+            }
+            let zero = Host.real_integer(0)
+            let negative = Host.real_le(value, zero) && !Host.real_le(zero, value)
+            number_affixes(mut ws, cfg, Host.join_text(output, ""), negative)
+        }
+    }
+}
+
+fn number_trim(mut ws: [u64], s: u64) -> u64 needs { Host } {
+    let n = Host.ref_length(s)
+    let first = {
+        let pos: u64 = 0
+        for i in 0u64..(n) {
+            pos = if pos == i && whitespace(mut ws, Host.code_unit(s, i)) {
+                sat_add(i, 1)
+            }
+            else {
+                pos
+            }
+        }
+    pos
+    }
+    let last = {
+        let pos = n
+        for i in 0u64..(sat_sub(n, first)) {
+            pos = if pos == sat_sub(n, i) && whitespace(mut ws, Host.code_unit(s, sat_sub(pos, 1))) {
+                sat_sub(pos, 1)
+            }
+            else {
+                pos
+            }
+        }
+    pos
+    }
+    if first == 0 && last == n {
+        s
+    }
+    else {
+        Host.substring(s, first, last)
+    }
+}
+
+fn number_part(mut ws: [u64], parts: u64, kind: [u8], fallback: [u8]) -> u64 needs { Host } {
+    let found = {
+        let value: u64 = 0
+        for i in 0u64..(Host.ref_length(parts)) {
+            let item = Host.ref_item(parts, i)
+            value = if value == 0 && Host.text_matches(Host.get_ref(item, "type"), kind) {
+                Host.get_ref(item, "value")
+            }
+            else {
+                value
+            }
+        }
+    value
+    }
+    if found == 0 {
+        Host.text(fallback)
+    }
+    else {
+        found
+    }
+}
+
+fn without_affix(mut ws: [u64], s: u64, affix: u64, prefix: bool) -> u64 needs { Host } {
+    let n = Host.ref_length(s)
+    let size = Host.ref_length(affix)
+    if !Host.truthy(affix) || size > n {
+        s
+    }
+    else if prefix {
+        if Host.starts_with_ref(s, affix) {
+            Host.substring(s, size, n)
+        }
+        else {
+            s
+        }
+    }
+    else {
+        let start = sat_sub(n, size)
+        if Host.same_ref(Host.substring(s, start, n), affix) {
+            Host.substring(s, 0, start)
+        }
+        else {
+            s
+        }
+    }
+}
+
+fn without_currency(mut ws: [u64], cfg: u64, locale: u64, s: u64) -> u64 needs { Host } {
+    let symbol = if Host.truth(cfg, "currencySymbol") {
+        Host.get_ref(cfg, "currencySymbol")
+    }
+    else {
+        number_part(mut ws, Host.intl_number(locale, currency_options(mut ws, cfg, locale), Host.real_integer(1), true), "currency", "$$")
+    }
+    number_trim(mut ws, Host.replace_all(s, symbol, Host.text("")))
+}
+
+fn normalize_digits(mut ws: [u64], cfg: u64, locale: u64, s: u64) -> u64 needs { Host } {
+    let opts = Host.new_record()
+    Host.set_bool(opts, "useGrouping", true);
+    let sample = Host.intl_number(locale, opts, Host.real_scale(Host.real_integer(12345), 1, 10), true)
+    let dec = if Host.present(cfg, "decimalSeparator") {
+        Host.get_ref(cfg, "decimalSeparator")
+    }
+    else {
+        number_part(mut ws, sample, "decimal", ".")
+    }
+    let group = if Host.present(cfg, "groupingSeparator") {
+        Host.get_ref(cfg, "groupingSeparator")
+    }
+    else {
+        number_part(mut ws, sample, "group", ",")
+    }
+    let signed = Host.replace_all(s, Host.make_regex(Host.text("\\u2212"), Host.text("g"), false), Host.text("-"))
+    let spaces = Host.replace_all(signed, Host.make_regex(Host.text("[\\u00a0\\u202f]"), Host.text("g"), false), Host.text(" "))
+    let plain = if Host.truthy(group) {
+        Host.replace_all(spaces, group, Host.text(""))
+    }
+    else {
+        spaces
+    }
+    let decimal = if Host.truthy(dec) && !Host.text_matches(dec, ".") {
+        Host.replace_all(plain, dec, Host.text("."))
+    }
+    else {
+        plain
+    }
+    Host.replace_all(decimal, Host.make_regex(Host.text("\\s+"), Host.text("g"), false), Host.text(""))
+}
+
+fn parsed_decimal(mut ws: [u64], cfg: u64, s: u64, negative: bool, percent: bool) -> u64 needs { Host } {
+    // Require a full match. A prefix parse would accept malformed exponents
+    // and Number alone would accept empty strings and hexadecimal input.
+    let pattern = "^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$$"
+    let hit = Host.regex_exec(Host.make_regex(Host.text(pattern), Host.text(""), false), s)
+    if hit == 0 {
+        0
+    }
+    else {
+        let value = Host.number_ref(s)
+        if f64_abs_bits(Host.real_bits(value)) >= INFINITY {
+            0
+        }
+        else {
+            let sign = if negative && !Host.real_le(value, Host.real_integer(0)) {
+                Host.real_sub(Host.real_integer(0), value)
+            }
+            else {
+                value
+            }
+            let scaled = if percent {
+                Host.real_scale(sign, 1, 100)
+            }
+            else {
+                sign
+            }
+            if Host.truth(cfg, "multiplier") {
+                Host.real_divide(scaled, Host.get_ref(cfg, "multiplier"))
+            }
+            else {
+                scaled
+            }
+        }
+    }
+}
+
+fn formatter_parse(mut ws: [u64], cfg: u64, input: u64) -> u64 needs { Host } {
+    let initial = if Host.is_string(input) {
+        number_trim(mut ws, input)
+    }
+    else {
+        0
+    }
+    if !Host.truthy(initial) {
+        0
+    }
+    else {
+        let locale = formatter_locale(mut ws, cfg)
+        let style = formatter_style(mut ws, cfg, "numberStyle")
+        let start = without_affix(mut ws, initial, Host.get_ref(cfg, "positivePrefix"), true)
+        let positive = without_affix(mut ws, start, Host.get_ref(cfg, "positiveSuffix"), false)
+        let rest = without_affix(mut ws, positive, Host.get_ref(cfg, "negativePrefix"), true)
+        let plain = without_affix(mut ws, rest, Host.get_ref(cfg, "negativeSuffix"), false)
+        let negative = Host.ref_length(plain) < Host.ref_length(positive)
+        let bare = if style == 2 {
+            without_currency(mut ws, cfg, locale, plain)
+        }
+        else {
+            plain
+        }
+        let percent = style == 3 && Host.ends_with(bare, "%")
+        let amount = if percent {
+            number_trim(mut ws, without_last(mut ws, bare))
+        }
+        else {
+            bare
+        }
+        parsed_decimal(mut ws, cfg, normalize_digits(mut ws, cfg, locale, amount), negative, percent)
+    }
+}
+
+// ---- byte-count ----
+
+
+// Select a unit with integer comparisons. Both 1024^6 and 1000^6 fit
+// exactly in a u64, as does the magnitude of the smallest signed Int64.
+fn byte_unit_index(mut ws: [u64], abs: u64, base: u64, mask: u64) -> u64 needs { Host } {
+    // Zero uses the first allowed unit. A nonzero count below every
+    // allowed threshold uses the highest allowed unit.
+    let fit = {
+        let unit: u64 = 7
+        for i in 0u64..(7) {
+            unit = if (mask & power(mut ws, 2, i)) != 0 && (abs >= power(mut ws, base, i) || abs == 0 && unit == 7) {
+                i
+            }
+            else {
+                unit
+            }
+        }
+    unit
+    }
+    if fit < 7 {
+        fit
+    }
+    else {
+        {
+            let unit: u64 = 0
+            for i in 0u64..(7) {
+                unit = if (mask & power(mut ws, 2, i)) != 0 {
+                    i
+                }
+                else {
+                    unit
+                }
+            }
+        unit
+        }
+    }
+}
+
+fn byte_amount(mut ws: [u64], count: u64, abs: u64, scale: u64) -> u64 needs { Host } {
+    // Convert the quotient and remainder separately, matching NSNumber's
+    // rounding even when converting the original count would lose bits.
+    if scale == 0 {
+        Host.fail("Invalid byte scale");
+        0
+    }
+    else {
+        let whole = Host.numeric_ref(abs / scale)
+        let fraction = Host.real_scale(Host.numeric_ref(abs % scale), 1, scale)
+        let value = Host.real_add(whole, fraction)
+        if count >= SIGN {
+            Host.real_sub(Host.real_integer(0), value)
+        }
+        else {
+            value
+        }
+    }
+}
+
+fn byte_text(mut ws: [u64], cfg: u64, locale: u64, count: u64, abs: u64, base: u64, unit: u64) -> u64 needs { Host } {
+    if count == 0 {
+        Host.text("0")
+    }
+    else {
+        let places = smaller(mut ws, 2, sat_sub(unit, 1))
+        let opts = Host.new_record()
+        Host.set_number(opts, "maximumFractionDigits", places);
+        if places > 0 && Host.truth(cfg, "zeroPadsFractionDigits") {
+            Host.set_number(opts, "minimumFractionDigits", places)
+        };
+        Host.intl_number(locale, opts, byte_amount(mut ws, count, abs, power(mut ws, base, unit)), false)
+    }
+}
+
+fn formatter_bytes(mut ws: [u64], cfg: u64, count: u64) -> u64 needs { Host } {
+    let label = formatter_flag(mut ws, cfg, "includesUnit", true)
+    let show = formatter_flag(mut ws, cfg, "includesCount", true)
+    let unrestricted = !Host.truth(cfg, "allowedUnits")
+    if count == 0 && label && show && unrestricted && formatter_flag(mut ws, cfg, "allowsNonnumericFormatting", true) {
+        Host.text("Zero bytes")
+    }
+    else {
+        let style = formatter_style(mut ws, cfg, "countStyle")
+        let base: u64 = if style == 1 || style == 3 {
+            1024
+        }
+        else {
+            1000
+        }
+        let abs = if count >= SIGN {
+            wrap_sub(0, count)
+        }
+        else {
+            count
+        }
+        let mask = if unrestricted {
+            127
+        }
+        else {
+            trunc_real_u64(mut ws, Host.number_ref(Host.get_ref(cfg, "allowedUnits")))
+        }
+        let unit = byte_unit_index(mut ws, abs, base, mask)
+        let locale = formatter_locale(mut ws, 0)
+        let parts = Host.new_array()
+        if show {
+            Host.append(parts, byte_text(mut ws, cfg, locale, count, abs, base, unit))
+        };
+        if label {
+            Host.append(parts, Host.text(if unit == 0 && abs == 1 {
+                "byte"
+            }
+            else {
+                byte_unit(mut ws, unit)
+            }))
+        };
+        let formatted = Host.join_text(parts, " ")
+        if count != 0 && unit > 0 && Host.truth(cfg, "includesActualByteCount") {
+            save(mut ws, WORDS, count);
+            let actual = Host.intl_number(locale, 0, Host.signed_word(WORDS), false)
+            Host.concat_text(Host.concat_text(formatted, Host.text(" (")), Host.concat_text(actual, Host.text(" bytes)")))
+        }
+        else {
+            formatted
+        }
+    }
+}
+

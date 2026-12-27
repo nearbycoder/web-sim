@@ -1,0 +1,265 @@
+// Classify once, before touching the region plan. The top half of each
+// planned instruction holds its kind and the low half its original word.
+// Keeping the masks in an immutable value also makes leaf probes atomic.
+const INVALID: u64 = 0u64
+const IGNORE: u64 = 1u64
+const ADR: u64 = 2u64
+const ADD_IMM: u64 = 3u64
+const LOG_IMM: u64 = 4u64
+const MOVE_IMM: u64 = 5u64
+const BITFIELD: u64 = 6u64
+const EXTRACT: u64 = 7u64
+const LOG_REG: u64 = 8u64
+const ADD_SHIFT: u64 = 9u64
+const ADD_EXTEND: u64 = 10u64
+const CARRY: u64 = 11u64
+const CCMP: u64 = 12u64
+const CSEL: u64 = 13u64
+const DIV_SHIFT: u64 = 14u64
+const UNARY: u64 = 15u64
+const MULTIPLY: u64 = 16u64
+const READ_TPIDRRO: u64 = 17u64
+const READ_TPIDR: u64 = 18u64
+const WRITE_TPIDR: u64 = 19u64
+
+const SINGLE: u64 = 20u64
+const PAIR: u64 = 21u64
+const EXCLUSIVE: u64 = 22u64
+const EXCLUSIVE_PAIR: u64 = 23u64
+const ATOMIC: u64 = 24u64
+const CAS: u64 = 25u64
+const LITERAL: u64 = 26u64
+const LD1: u64 = 27u64
+const LD1R: u64 = 28u64
+
+const SCALAR_FROM_INT: u64 = 30u64
+const SCALAR_TO_INT: u64 = 31u64
+const SCALAR_DUP: u64 = 32u64
+const SCALAR_ADD: u64 = 33u64
+const VECTOR_BITS: u64 = 34u64
+const VECTOR_NOT: u64 = 35u64
+const VECTOR_EXT: u64 = 36u64
+const DUP_ELEMENT: u64 = 37u64
+const DUP_GENERAL: u64 = 38u64
+const INS_GENERAL: u64 = 39u64
+const INS_ELEMENT: u64 = 40u64
+const UMOV: u64 = 41u64
+const SMOV: u64 = 42u64
+const VECTOR_IMM: u64 = 43u64
+const WIDEN: u64 = 44u64
+const VECTOR_SHIFT: u64 = 45u64
+const VECTOR_ADD: u64 = 46u64
+const VECTOR_TEST: u64 = 47u64
+const VECTOR_ZERO: u64 = 48u64
+const PERMUTE: u64 = 49u64
+const FP_MULTIPLY_ADD: u64 = 50u64
+const FP_CONVERT: u64 = 51u64
+const FP_UNARY: u64 = 52u64
+const FP_IMM: u64 = 53u64
+const FP_COMPARE: u64 = 54u64
+const FP_CCMP: u64 = 55u64
+const FP_BINARY: u64 = 56u64
+const FP_SELECT: u64 = 57u64
+
+// All branch kinds terminate the block. The last two are synthetic
+// terminators for a split block and an unsupported instruction.
+const JUMP: u64 = 64u64
+const LINK: u64 = 65u64
+const COMPARE_BRANCH: u64 = 66u64
+const TEST_BRANCH: u64 = 67u64
+const CONDITIONAL: u64 = 68u64
+const INDIRECT: u64 = 69u64
+const INDIRECT_LINK: u64 = 70u64
+const FALL: u64 = 71u64
+const BAIL: u64 = 72u64
+
+const READ_FLAGS: u64 = 1u64
+const WRITE_FLAGS: u64 = 2u64
+const READ_MEMORY: u64 = 4u64
+const WRITE_MEMORY: u64 = 8u64
+const FLOAT_LOCALS: u64 = 16u64
+const LINK_BIT: u64 = 1073741824u64
+
+@derive(Copy)
+struct Decoded { kind: u64, reads: u64, writes: u64, effects: u64 }
+
+@overflow(wrap)
+fn simple(kind: u64) -> Decoded {
+    Decoded { kind: kind, reads: 0u64, writes: 0u64, effects: 0u64 }
+}
+
+@overflow(wrap)
+fn accepted(ok: bool, kind: u64) -> Decoded {
+    simple(if ok { kind } else { INVALID })
+}
+
+@overflow(wrap)
+fn register(mut ws: [u64], r: u64) -> u64 { pow2(mut ws, r) & 2147483647u64 }
+
+@overflow(wrap)
+fn rn(w: u64) -> u64 { w / 32u64 & 31u64 }
+
+@overflow(wrap)
+fn rm(w: u64) -> u64 { w / 65536u64 & 31u64 }
+
+@overflow(wrap)
+fn ra(w: u64) -> u64 { w / 1024u64 & 31u64 }
+
+fn wide(w: u64) -> bool { (w & SIGN32) != 0u64 }
+
+@overflow(wrap)
+fn sets_flags(w: u64) -> bool { (w & 536870912u64) != 0u64 }
+
+@overflow(wrap)
+fn subtract(w: u64) -> bool { (w & 1073741824u64) != 0u64 }
+
+@overflow(wrap)
+fn decode_immediate(mut ws: [u64], w: u64) -> Decoded {
+    let group = w / 8388608u64 & 7u64;
+    let dest = w & 31u64;
+    let rd = register(mut ws, dest);
+    let opc = w / 536870912u64 & 3u64;
+    let n = w / 4194304u64 & 1u64;
+    let s = w / 1024u64 & 63u64;
+    let r = w / 65536u64 & 63u64;
+    if group <= 1u64 {
+        return Decoded { kind: ADR, reads: 0u64, writes: rd, effects: 0u64 }
+    };
+    if group == 2u64 {
+        let flags = sets_flags(w);
+        let wdest = if flags { rd } else { pow2(mut ws, dest) };
+        return Decoded { kind: ADD_IMM, reads: pow2(mut ws, rn(w)), writes: wdest, effects: bit(flags) * WRITE_FLAGS }
+    };
+    if group == 4u64 {
+        if mask_width(mut ws, n, s, true, wide(w)) == 0u64 { return simple(INVALID) };
+        let flags = opc == 3u64;
+        let wdest = if flags { rd } else { pow2(mut ws, dest) };
+        return Decoded { kind: LOG_IMM, reads: register(mut ws, rn(w)), writes: wdest, effects: bit(flags) * WRITE_FLAGS }
+    };
+    if group == 5u64 {
+        if opc == 1u64 || (!wide(w) && n != 0u64) { return simple(INVALID) };
+        let reads = if opc == 3u64 { rd } else { 0u64 };
+        return Decoded { kind: MOVE_IMM, reads: reads, writes: rd, effects: 0u64 }
+    };
+    if group == 6u64 {
+        if opc == 3u64 || n != bit(wide(w)) || (!wide(w) && (r >= 32u64 || s >= 32u64)) { return simple(INVALID) };
+        let reads = register(mut ws, rn(w)) | (if opc == 1u64 { rd } else { 0u64 });
+        return Decoded { kind: BITFIELD, reads: reads, writes: rd, effects: 0u64 }
+    };
+    if group == 7u64 && opc == 0u64 && (w & 2097152u64) == 0u64 && n == bit(wide(w)) && (wide(w) || s < 32u64) {
+        return Decoded { kind: EXTRACT, reads: register(mut ws, rn(w)) | register(mut ws, rm(w)), writes: rd, effects: 0u64 }
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_system(mut ws: [u64], w: u64) -> Decoded {
+    if (w / 16777216u64 & 3u64) == 2u64 {
+        // BR, BLR, RET. Unallocated register branch variants fall back.
+        let opc = w / 2097152u64 & 15u64;
+        if rm(w) != 31u64 || (w / 1024u64 & 63u64) != 0u64 || (w & 31u64) != 0u64 || opc > 2u64 {
+            return simple(INVALID)
+        };
+        let source = register(mut ws, rn(w));
+        if opc == 1u64 {
+            return Decoded { kind: INDIRECT_LINK, reads: source, writes: LINK_BIT, effects: 0u64 }
+        };
+        return Decoded { kind: INDIRECT, reads: source, writes: 0u64, effects: 0u64 }
+    };
+    // HINT, DMB, DSB, ISB and CLREX have no effect on this single
+    // guest thread. The other supported system operations access TLS.
+    let hint = w & 4294963231u64;
+    let barrier = w & 4294963455u64;
+    let sys = w & 4294967264u64;
+    let rt = register(mut ws, w & 31u64);
+    if hint == 3573751839u64 || barrier == 3573756095u64 || barrier == 3573756063u64 ||
+       barrier == 3573756127u64 || barrier == 3573755999u64 {
+        return simple(IGNORE)
+    };
+    if sys == 3577466976u64 { return Decoded { kind: READ_TPIDRRO, reads: 0u64, writes: rt, effects: 0u64 } };
+    if sys == 3577466944u64 { return Decoded { kind: READ_TPIDR, reads: 0u64, writes: rt, effects: 0u64 } };
+    if sys == 3575369792u64 { return Decoded { kind: WRITE_TPIDR, reads: rt, writes: 0u64, effects: 0u64 } };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_branch(mut ws: [u64], w: u64) -> Decoded {
+    let group = w / 536870912u64 & 7u64;
+    if group == 0u64 { return simple(JUMP) };
+    if group == 4u64 { return Decoded { kind: LINK, reads: 0u64, writes: LINK_BIT, effects: 0u64 } };
+    if group == 1u64 || group == 5u64 {
+        let kind = if (w & 33554432u64) == 0u64 { COMPARE_BRANCH } else { TEST_BRANCH };
+        return Decoded { kind: kind, reads: register(mut ws, w & 31u64), writes: 0u64, effects: 0u64 }
+    };
+    if group == 2u64 && (w & 50331664u64) == 0u64 {
+        return Decoded { kind: CONDITIONAL, reads: 0u64, writes: 0u64, effects: READ_FLAGS }
+    };
+    if group == 6u64 { return decode_system(mut ws, w) };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_register(mut ws: [u64], w: u64) -> Decoded {
+    let group = w / 2097152u64 & 15u64;
+    let opc = w / 1024u64 & 63u64;
+    let n = register(mut ws, rn(w));
+    let m = register(mut ws, rm(w));
+    let d = register(mut ws, w & 31u64);
+    let both = n | m;
+    let flags = bit(sets_flags(w)) * WRITE_FLAGS;
+    if (w & 268435456u64) == 0u64 {
+        if group < 8u64 {
+            if !wide(w) && opc >= 32u64 { return simple(INVALID) };
+            let effects = bit((w / 536870912u64 & 3u64) == 3u64) * WRITE_FLAGS;
+            return Decoded { kind: LOG_REG, reads: both, writes: d, effects: effects }
+        };
+        if (group & 1u64) == 0u64 {
+            if group == 14u64 || (!wide(w) && opc >= 32u64) { return simple(INVALID) };
+            return Decoded { kind: ADD_SHIFT, reads: both, writes: d, effects: flags }
+        };
+        if group != 9u64 || (opc & 7u64) > 4u64 { return simple(INVALID) };
+        let wdest = if flags == 0u64 { pow2(mut ws, w & 31u64) } else { d };
+        return Decoded { kind: ADD_EXTEND, reads: pow2(mut ws, rn(w)) | m, writes: wdest, effects: flags }
+    };
+    if group == 0u64 && opc == 0u64 {
+        return Decoded { kind: CARRY, reads: both, writes: d, effects: READ_FLAGS | flags }
+    };
+    if group == 2u64 && sets_flags(w) && (w & 1040u64) == 0u64 {
+        let reads = if (w & 2048u64) == 0u64 { both } else { n };
+        return Decoded { kind: CCMP, reads: reads, writes: 0u64, effects: READ_FLAGS | WRITE_FLAGS }
+    };
+    if group == 4u64 && !sets_flags(w) && (w & 2048u64) == 0u64 {
+        return Decoded { kind: CSEL, reads: both, writes: d, effects: READ_FLAGS }
+    };
+    if group == 6u64 && !sets_flags(w) {
+        if !subtract(w) && (opc == 2u64 || opc == 3u64 || (opc >= 8u64 && opc <= 11u64)) {
+            return Decoded { kind: DIV_SHIFT, reads: both, writes: d, effects: 0u64 }
+        };
+        if subtract(w) && rm(w) == 0u64 && opc <= 5u64 && (opc != 3u64 || wide(w)) {
+            return Decoded { kind: UNARY, reads: n, writes: d, effects: 0u64 }
+        };
+        return simple(INVALID)
+    };
+    if group >= 8u64 && (w / 536870912u64 & 3u64) == 0u64 {
+        let code = group & 7u64;
+        if code == 0u64 || (wide(w) && (code == 1u64 || code == 5u64)) {
+            return Decoded { kind: MULTIPLY, reads: both | register(mut ws, ra(w)), writes: d, effects: 0u64 }
+        };
+        if wide(w) && (w & 32768u64) == 0u64 && (code == 2u64 || code == 6u64) {
+            return Decoded { kind: MULTIPLY, reads: both, writes: d, effects: 0u64 }
+        };
+        return simple(INVALID)
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode(mut ws: [u64], w: u64) -> Decoded {
+    let group = (w / 33554432u64) & 15u64;
+    if (group & 14u64) == 8u64 { return decode_immediate(mut ws, w) };
+    if (group & 14u64) == 10u64 { return decode_branch(mut ws, w) };
+    if (group & 5u64) == 4u64 { return decode_memory(mut ws, w) };
+    if (group & 7u64) == 5u64 { return decode_register(mut ws, w) };
+    if (group & 7u64) == 7u64 { return decode_vector(mut ws, w) };
+    simple(INVALID)
+}

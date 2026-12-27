@@ -1,0 +1,288 @@
+// PNG baseline comparison for screenshot --compare / --diff-out.
+// Decodes 8-bit non-interlaced PNGs into RGBA and encodes visual diffs.
+namespace mcp;
+
+struct PngImage {
+    width: u64
+    height: u64
+    rgba: Vec<u8>
+}
+
+struct CompareResult {
+    width: u64
+    height: u64
+    baseline_width: u64
+    baseline_height: u64
+    total_pixels: u64
+    diff_pixels: u64
+    diff_percentage: f64
+    dimension_mismatch: bool
+    min_x: u64
+    min_y: u64
+    max_x: u64
+    max_y: u64
+    diff_png: Vec<u8>
+}
+
+fn bytes_eq_slice(data: [u8], at: u64, word: [u8]) -> bool {
+    if at + word.len() > data.len() { return false }
+    for i in 0..word.len() {
+        if data[at + i] != word[i] { return false }
+    };
+    true
+}
+
+fn read_be32(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() * 16777216u64) + (data[at + 1u64].to_u64() * 65536u64) +
+        (data[at + 2u64].to_u64() * 256u64) + data[at + 3u64].to_u64()
+}
+
+fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64();
+    let pa = if p >= a.to_i64() { p - a.to_i64() } else { a.to_i64() - p };
+    let pb = if p >= b.to_i64() { p - b.to_i64() } else { b.to_i64() - p };
+    let pc = if p >= c.to_i64() { p - c.to_i64() } else { c.to_i64() - p };
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+fn png_decode(bytes: [u8]) -> Result<PngImage, str> {
+    if bytes.len() < 33u64 || bytes[0u64] != 137u8 || bytes[1u64] != 80u8 ||
+        bytes[2u64] != 78u8 || bytes[3u64] != 71u8 || bytes[4u64] != 13u8 ||
+        bytes[5u64] != 10u8 || bytes[6u64] != 26u8 || bytes[7u64] != 10u8 {
+        return .Err("Invalid PNG image.")
+    };
+    let width = 0u64;
+    let height = 0u64;
+    let bit_depth = 0u64;
+    let color_type = 0u64;
+    let interlace = 0u64;
+    let seen_header = false;
+    let idat = std.bytes.Bytes.with_capacity(4096);
+    let off = 8u64;
+    while off + 12u64 <= bytes.len() {
+        let len = read_be32(bytes, off);
+        if off + 12u64 + len > bytes.len() { return .Err("Truncated PNG image.") }
+        let data_at = off + 8u64;
+        if bytes_eq_slice(bytes, off + 4u64, b"IHDR") {
+            if len < 13u64 { return .Err("Invalid PNG header.") }
+            width = read_be32(bytes, data_at);
+            height = read_be32(bytes, data_at + 4u64);
+            bit_depth = bytes[data_at + 8u64].to_u64();
+            color_type = bytes[data_at + 9u64].to_u64();
+            interlace = bytes[data_at + 12u64].to_u64();
+            seen_header = true;
+        } else if bytes_eq_slice(bytes, off + 4u64, b"IDAT") {
+            idat.push_bytes(bytes[data_at..data_at + len]);
+        } else if bytes_eq_slice(bytes, off + 4u64, b"IEND") {
+            off = bytes.len();
+        };
+        off = off + 12u64 + len;
+    };
+    if !seen_header || width == 0u64 || height == 0u64 { return .Err("Invalid PNG image.") }
+    if bit_depth != 8u64 || interlace != 0u64 { return .Err("Only 8-bit PNG baselines are supported.") }
+    let channels = if color_type == 0u64 { 1u64 }
+        else if color_type == 2u64 { 3u64 }
+        else if color_type == 4u64 { 2u64 }
+        else if color_type == 6u64 { 4u64 }
+        else { return .Err("Unsupported PNG channel layout.") };
+    let stride = width * channels;
+    let expected = height * (stride + 1u64);
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())?
+    } catch {
+        _ => return .Err("Invalid PNG image data.")
+    };
+    if raw.len() < expected { return .Err("Truncated PNG image data.") }
+    let prev = Vec.with_capacity(stride);
+    let cur = Vec.with_capacity(stride);
+    for i in 0..stride {
+        prev.push(0u8);
+        cur.push(0u8);
+    };
+    let rgba = Vec.with_capacity(width * height * 4u64);
+    for y in 0..height {
+        let row = y * (stride + 1u64);
+        let filter = raw[row].to_u64();
+        for x in 0..stride {
+            let a = if x >= channels { cur[x - channels].to_u64() } else { 0u64 };
+            let b = prev[x].to_u64();
+            let c = if x >= channels { prev[x - channels].to_u64() } else { 0u64 };
+            let predictor = if filter == 1u64 { a }
+                else if filter == 2u64 { b }
+                else if filter == 3u64 { (a + b) / 2u64 }
+                else if filter == 4u64 { paeth(a, b, c) }
+                else { 0u64 };
+            let value = (raw[row + 1u64 + x].to_u64() + predictor) & 255u64;
+            cur[x] = value.to_u8();
+        };
+        for x in 0..width {
+            let base = x * channels;
+            if channels == 1u64 {
+                let g = cur[base];
+                rgba.push(g);
+                rgba.push(g);
+                rgba.push(g);
+                rgba.push(255u8);
+            } else if channels == 2u64 {
+                let g = cur[base];
+                rgba.push(g);
+                rgba.push(g);
+                rgba.push(g);
+                rgba.push(cur[base + 1u64]);
+            } else if channels == 3u64 {
+                rgba.push(cur[base]);
+                rgba.push(cur[base + 1u64]);
+                rgba.push(cur[base + 2u64]);
+                rgba.push(255u8);
+            } else {
+                rgba.push(cur[base]);
+                rgba.push(cur[base + 1u64]);
+                rgba.push(cur[base + 2u64]);
+                rgba.push(cur[base + 3u64]);
+            }
+        };
+        for x in 0..stride { prev[x] = cur[x] }
+    };
+    .Ok(PngImage { width, height, rgba })
+}
+
+fn append_png_chunk(mut out: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32());
+    out.push_bytes(kind);
+    out.push_bytes(data);
+    let crc = std.hash.crc32_from(std.hash.crc32(kind), data);
+    out.push_u32_be(crc);
+}
+
+fn png_encode_rgba(width: u64, height: u64, rgba: [u8]) -> Result<Vec<u8>, str> {
+    let raw = std.bytes.Bytes.with_capacity(height * (width * 4u64 + 1u64));
+    for y in 0..height {
+        raw.push_byte(0u8);
+        raw.push_bytes(rgba[y * width * 4u64..(y + 1u64) * width * 4u64]);
+    };
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of());
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 64u64);
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]);
+    let ihdr = std.bytes.Bytes.with_capacity(13u64);
+    ihdr.push_u32_be(width.to_u32());
+    ihdr.push_u32_be(height.to_u32());
+    ihdr.push_bytes([8u8, 6u8, 0u8, 0u8, 0u8]);
+    append_png_chunk(mut out, b"IHDR", ihdr.view_of());
+    append_png_chunk(mut out, b"IDAT", compressed);
+    append_png_chunk(mut out, b"IEND", b"");
+    .Ok(out.into_vec())
+}
+
+fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+fn compare_png(actual_bytes: [u8], baseline_bytes: [u8], need_diff: bool) -> Result<CompareResult, str> {
+    let actual = match png_decode(actual_bytes) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    };
+    let baseline = match png_decode(baseline_bytes) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    };
+    let width = std.num.max(actual.width, baseline.width);
+    let height = std.num.max(actual.height, baseline.height);
+    let total = width * height;
+    let mismatch = actual.width != baseline.width || actual.height != baseline.height;
+    let diff_data = Vec.with_capacity(if need_diff { total * 4u64 } else { 0u64 });
+    let diff_pixels = 0u64;
+    let min_x = width;
+    let min_y = height;
+    let max_x = 0u64;
+    let max_y = 0u64;
+    for y in 0..height {
+        for x in 0..width {
+            let in_actual = x < actual.width && y < actual.height;
+            let in_baseline = x < baseline.width && y < baseline.height;
+            let changed = !in_actual || !in_baseline;
+            let ar = 0u64;
+            let ag = 0u64;
+            let ab = 0u64;
+            let aa = 0u64;
+            let br = 0u64;
+            let bg = 0u64;
+            let bb = 0u64;
+            let ba = 0u64;
+            if in_actual {
+                let ai = (y * actual.width + x) * 4u64;
+                ar = actual.rgba[ai].to_u64();
+                ag = actual.rgba[ai + 1u64].to_u64();
+                ab = actual.rgba[ai + 2u64].to_u64();
+                aa = actual.rgba[ai + 3u64].to_u64();
+            };
+            if in_baseline {
+                let bi = (y * baseline.width + x) * 4u64;
+                br = baseline.rgba[bi].to_u64();
+                bg = baseline.rgba[bi + 1u64].to_u64();
+                bb = baseline.rgba[bi + 2u64].to_u64();
+                ba = baseline.rgba[bi + 3u64].to_u64();
+                if ar != br || ag != bg || ab != bb || aa != ba { changed = true }
+            };
+            let fr = ar;
+            let fg = ag;
+            let fb = ab;
+            if !in_actual && in_baseline {
+                fr = br;
+                fg = bg;
+                fb = bb;
+            };
+            if changed {
+                diff_pixels = diff_pixels + 1u64;
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+                if need_diff {
+                    diff_data.push(255u8);
+                    diff_data.push(48u8);
+                    diff_data.push(48u8);
+                    diff_data.push(255u8);
+                }
+            } else if need_diff {
+                let luma = (fr.to_f64() * 0.299) + (fg.to_f64() * 0.587) + (fb.to_f64() * 0.114);
+                let gray = round_i64(luma * 0.35 + 150.0);
+                let g = if gray < 0 { 0u8 } else if gray > 255 { 255u8 } else { gray.to_u8() };
+                diff_data.push(g);
+                diff_data.push(g);
+                diff_data.push(g);
+                diff_data.push(255u8);
+            }
+        }
+    };
+    let percentage = if total == 0u64 {
+        0.0
+    } else {
+        let scaled = (diff_pixels.to_f64() / total.to_f64()) * 1000000.0;
+        round_i64(scaled).to_f64() / 10000.0
+    };
+    let diff_png = Vec.new<u8>();
+    if need_diff {
+        diff_png = match png_encode_rgba(width, height, diff_data) {
+            .Ok(bytes) => bytes,
+            .Err(message) => return .Err(message),
+        };
+    };
+    .Ok(CompareResult {
+        width: actual.width,
+        height: actual.height,
+        baseline_width: baseline.width,
+        baseline_height: baseline.height,
+        total_pixels: total,
+        diff_pixels,
+        diff_percentage: percentage,
+        dimension_mismatch: mismatch,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        diff_png,
+    })
+}

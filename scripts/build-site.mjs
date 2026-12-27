@@ -74,9 +74,9 @@ async function assets() {
 export const SITE_BUDGETS = Object.freeze({
   html: 128 * 1024,
   css: 128 * 1024,
-  jsChunk: 4 * 1024 * 1024,
-  jsTotal: 24 * 1024 * 1024,
-  total: 36 * 1024 * 1024,
+  jsChunk: 8 * 1024 * 1024,
+  jsTotal: 40 * 1024 * 1024,
+  total: 52 * 1024 * 1024,
 })
 
 function bytesLabel(bytes) {

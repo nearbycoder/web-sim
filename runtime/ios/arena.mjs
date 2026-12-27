@@ -20,7 +20,7 @@ export class GuestArena {
     // A raw retain can keep every bit of the guest's tagged register.
     // Other callers already have unboxed, safe integer addresses.
     this.collections={
-      add:heap.acquired,has:heap.unique,delete:heap.publish,retain:heap.raw.publish,
+      add:heap.acquired,has:heap.unique,delete:heap.publish,retain:heap.publish,
       clear:heap.clear_ownership,get size(){return heap.fresh_count()},
     }
     this.stats = { collections:0, reclaimed:0, ms:0 }
@@ -72,7 +72,7 @@ export class GuestArena {
     function visit(value) {
       if(typeof value==='number') {
         if(value>=base&&Number.isSafeInteger(value))heap.mark(value)
-      } else if(typeof value==='bigint')heap.raw.mark_tagged(value)
+      } else if(typeof value==='bigint')heap.mark_tagged(value)
       else if (value && typeof value==='object' && !seen.has(value)) {
         seen.add(value)
         hosts.push(value)

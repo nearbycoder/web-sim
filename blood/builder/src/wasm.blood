@@ -1,0 +1,162 @@
+// Pure Blood WebAssembly binary section parser for the native build driver.
+// Validates the module header and extracts env imports and function exports
+// from the Import (section 2) and Export (section 7) sections.
+namespace builder;
+
+pub struct WasmImport {
+    pub module: str,
+    pub name: str,
+}
+
+pub struct WasmModule {
+    pub imports: Vec<WasmImport>,
+    pub function_exports: Vec<str>,
+}
+
+fn read_leb_u64(bytes: [u8], at: u64, end: u64) -> (u64, u64) fails { BuildError } {
+    let pos = at;
+    let result = 0u64;
+    let shift = 0u64;
+    let index = 0u64;
+    while index < 10u64 {
+        if pos >= end {
+            fail BuildError { message: "Truncated LEB128 value in WebAssembly binary" }
+        };
+        let value = bytes[pos].to_u64();
+        pos = pos + 1u64;
+        result = result | ((value & 127u64) << shift);
+        if (value & 128u64) == 0u64 {
+            return (result, pos)
+        };
+        shift = shift + 7u64;
+        index = index + 1u64;
+    };
+    fail BuildError { message: "Oversized LEB128 value in WebAssembly binary" }
+}
+
+fn read_name(bytes: [u8], at: u64, end: u64) -> (str, u64) fails { BuildError } {
+    let (length, start) = read_leb_u64(bytes, at, end)?;
+    if length > end - start {
+        fail BuildError { message: "Truncated name in WebAssembly binary" }
+    };
+    let finish = start + length;
+    let text = try {
+        std.text.from_utf8_slice(bytes[start..finish])?
+    } catch {
+        std.Malformed { .. } => fail BuildError { message: "Invalid UTF-8 name in WebAssembly binary" }
+    };
+    (text, finish)
+}
+
+fn read_limits(bytes: [u8], at: u64, end: u64) -> u64 fails { BuildError } {
+    let (flags, after_flags) = read_leb_u64(bytes, at, end)?;
+    let (_min, after_min) = read_leb_u64(bytes, after_flags, end)?;
+    let pos = after_min;
+    if (flags & 1u64) != 0u64 {
+        let (_max, after_max) = read_leb_u64(bytes, pos, end)?;
+        pos = after_max;
+    };
+    if (flags & 8u64) != 0u64 {
+        let (_page_log2, after_page) = read_leb_u64(bytes, pos, end)?;
+        pos = after_page;
+    };
+    pos
+}
+
+fn skip_import_desc(bytes: [u8], at: u64, end: u64, kind: u8) -> u64 fails { BuildError } {
+    if kind == 0u8 {
+        let (_type_index, pos) = read_leb_u64(bytes, at, end)?;
+        return pos
+    } else if kind == 1u8 {
+        if at >= end {
+            fail BuildError { message: "Truncated table import in WebAssembly binary" }
+        };
+        return read_limits(bytes, at + 1u64, end)?
+    } else if kind == 2u8 {
+        return read_limits(bytes, at, end)?
+    } else if kind == 3u8 {
+        if at + 2u64 > end {
+            fail BuildError { message: "Truncated global import in WebAssembly binary" }
+        };
+        return at + 2u64
+    } else if kind == 4u8 {
+        if at >= end {
+            fail BuildError { message: "Truncated tag import in WebAssembly binary" }
+        };
+        let (_type_index, pos) = read_leb_u64(bytes, at + 1u64, end)?;
+        return pos
+    };
+    fail BuildError { message: "Unknown WebAssembly import kind ${kind.to_u64()}" }
+}
+
+fn parse_import_section(bytes: [u8], start: u64, end: u64, mut imports: Vec<WasmImport>) fails { BuildError } {
+    let (count, first) = read_leb_u64(bytes, start, end)?;
+    let pos = first;
+    for _i in 0..count {
+        let (module_name, after_module) = read_name(bytes, pos, end)?;
+        let (field_name, after_field) = read_name(bytes, after_module, end)?;
+        if after_field >= end {
+            fail BuildError { message: "Truncated import descriptor in WebAssembly binary" }
+        };
+        let kind = bytes[after_field];
+        let next = skip_import_desc(bytes, after_field + 1u64, end, kind)?;
+        imports.push(WasmImport { module: module_name, name: field_name });
+        pos = next;
+    };
+    if pos != end {
+        fail BuildError { message: "Trailing bytes in WebAssembly import section" }
+    }
+}
+
+fn parse_export_section(bytes: [u8], start: u64, end: u64, mut exports: Vec<str>) fails { BuildError } {
+    let (count, first) = read_leb_u64(bytes, start, end)?;
+    let pos = first;
+    for _i in 0..count {
+        let (name, after_name) = read_name(bytes, pos, end)?;
+        if after_name >= end {
+            fail BuildError { message: "Truncated export descriptor in WebAssembly binary" }
+        };
+        let kind = bytes[after_name];
+        let (_index, after_index) = read_leb_u64(bytes, after_name + 1u64, end)?;
+        if kind == 0u8 {
+            exports.push(name)
+        };
+        pos = after_index;
+    };
+    if pos != end {
+        fail BuildError { message: "Trailing bytes in WebAssembly export section" }
+    }
+}
+
+pub fn parse_wasm(bytes: [u8]) -> WasmModule fails { BuildError } {
+    if bytes.len() < 8u64 {
+        fail BuildError { message: "Invalid WebAssembly binary: truncated header" }
+    };
+    if bytes[0] != 0u8 || bytes[1] != 97u8 || bytes[2] != 115u8 || bytes[3] != 109u8 {
+        fail BuildError { message: "Invalid WebAssembly binary: bad magic" }
+    };
+    if bytes[4] != 1u8 || bytes[5] != 0u8 || bytes[6] != 0u8 || bytes[7] != 0u8 {
+        fail BuildError { message: "Unsupported WebAssembly binary version" }
+    };
+    let imports = Vec.new<WasmImport>();
+    let exports = Vec.new<str>();
+    let total = bytes.len();
+    let at = 8u64;
+    while at < total {
+        let id = bytes[at];
+        at = at + 1u64;
+        let (size, payload_start) = read_leb_u64(bytes, at, total)?;
+        at = payload_start;
+        if size > total - at {
+            fail BuildError { message: "WebAssembly section extends past end of module" }
+        };
+        let end = at + size;
+        if id == 2u8 {
+            parse_import_section(bytes, at, end, mut imports)?
+        } else if id == 7u8 {
+            parse_export_section(bytes, at, end, mut exports)?
+        };
+        at = end;
+    };
+    WasmModule { imports: imports, function_exports: exports }
+}

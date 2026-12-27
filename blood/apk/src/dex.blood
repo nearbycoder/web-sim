@@ -1,0 +1,155 @@
+// Inspect the ZIP32 directory once, retaining only the (at most 32)
+// class-path members. Validate the complete index before any allocation
+// of large output buffers. Local headers and descriptors must agree.
+const DEX_FILE: u64 = 9u64
+const DEX_CRC_CHUNK: u64 = 1048576u64
+
+fn dex_ordinal(mut ws: [u8], start: u64, n: u64) -> u64 needs { Host } {
+    // Literal "classes" and ".dex" in the central directory. A resource
+    // in a subdirectory, even with the same basename, is not executable.
+    let at = off(mut ws, start)
+    if n < 11u64 || rd32(mut ws, at) != 1935764579u64 || rd32(mut ws, at + 3u64) != 1936028531u64 ||
+        rd32(mut ws, sat_add(at, sat_sub(n, 4u64))) != 2019910702u64 {
+        return 0u64
+    }
+    let digits = sat_sub(n, 11u64)
+    let numeric = true
+    for i in 0..digits {
+        let c = rd8(mut ws, at + 7u64 + (i & 4095u64))
+        numeric = numeric && c >= 48u64 && c <= 57u64
+    }
+    if !numeric { return 0u64 }
+    if digits == 0u64 { return 1u64 }
+    if digits > 2u64 || rd8(mut ws, at + 7u64) == 48u64 {
+        Host.invalid(b"Invalid or excessive APK DEX numbering.")
+    }
+    let index = 0u64
+    for i in 0..digits {
+        let c = rd8(mut ws, at + 7u64 + (i & 4095u64))
+        index = sat_add(wrap_mul(index, 10u64), sat_sub(c, 48u64))
+    }
+    if index < 2u64 || index > 32u64 { Host.invalid(b"Invalid or excessive APK DEX numbering.") }
+    index
+}
+
+fn index_dex_entry(mut ws: [u8], entries: u64, header: u64) needs { Host } {
+    let p = off(mut ws, header)
+    let name_len = rd16(mut ws, p + 28u64)
+    let ordinal = dex_ordinal(mut ws, p + 46u64, name_len)
+    if ordinal != 0u64 {
+        if Host.map_get_n(entries, ordinal) != 0u64 { Host.invalid(b"Duplicate DEX file in the APK.") }
+        let size = rd32(mut ws, p + 24u64)
+        let packed = rd32(mut ws, p + 20u64)
+        let method = rd16(mut ws, p + 10u64)
+        let flags = rd16(mut ws, p + 8u64)
+        let total = sat_add(cell(ws, EXTRACTED), size)
+        if size == 0u64 || size > 67108864u64 || total > 134217728u64 {
+            Host.invalid(b"APK DEX data exceeds the browser limit (64 MiB per file, 128 MiB total).")
+        }
+        let supported = valid_payload_value(size, packed, method)
+        // Only UTF-8 names, data descriptors and DEFLATE options.
+        expect((flags & 63473u64) == 0u64 && (method == 8u64 || (flags & 6u64) == 0u64))
+        let entry = Host.object()
+        Host.put(entry, b"path", Host.decode(p + 46u64, name_len, false))
+        Host.put_number(entry, b"header", rd32(mut ws, p + 42u64))
+        Host.put_number(entry, b"method", method)
+        Host.put_number(entry, b"packed", packed)
+        Host.put_number(entry, b"size", size)
+        Host.put_number(entry, b"flags", flags)
+        Host.put_number(entry, b"crc", rd32(mut ws, p + 16u64))
+        Host.map_set_n(entries, ordinal, entry)
+        save(mut ws, EXTRACTED, total)
+        if ordinal > cell(ws, COUNT_DEX) { save(mut ws, COUNT_DEX, ordinal) }
+    }
+}
+
+fn descriptor_end(mut ws: [u8], bytes: u64, start: u64, bound: u64, packed: u64, raw: u64, crc: u64) -> u64 needs { Host } {
+    let n = Host.stage_slice(bytes, start, sat_add(start, 16u64))
+    expect(n >= 12u64)
+    save(mut ws, LIMIT, sat_add(BASE, n))
+    let first = rd32(mut ws, BASE)
+    let at = if first == 134695760u64 && n == 16u64 && rd32(mut ws, BASE + 4u64) == crc {
+        BASE + 4u64
+    } else {
+        BASE
+    }
+    expect(rd32(mut ws, at) == crc && rd32(mut ws, at + 4u64) == packed && rd32(mut ws, at + 8u64) == raw)
+    let end = sat_add(start, sat_sub(at + 12u64, BASE))
+    expect(end <= bound)
+    end
+}
+
+fn locate_member(mut ws: [u8], bytes: u64, path: u64, entry: u64, bound: u64, format: u64) needs { Host } {
+    let header = Host.number(entry, b"header")
+    let flags = Host.number(entry, b"flags")
+    let method = Host.number(entry, b"method")
+    let packed = Host.number(entry, b"packed")
+    let raw = Host.number(entry, b"size")
+    let crc = Host.number(entry, b"crc")
+    let n = Host.stage_slice(bytes, header, sat_add(sat_add(header, 30u64), Host.size(path)))
+    expect((flags & 63473u64) == 0u64 && (method == 8u64 || (flags & 6u64) == 0u64))
+    let start = member_start(mut ws, n, path, format, bound, header, method, packed, raw, crc)
+    expect(rd16(mut ws, BASE + 6u64) == flags)
+    let end = sat_add(start, packed)
+    let stop = if (flags & 8u64) == 0u64 {
+        end
+    } else {
+        let c14 = rd32(mut ws, BASE + 14u64)
+        let c18 = rd32(mut ws, BASE + 18u64)
+        let c22 = rd32(mut ws, BASE + 22u64)
+        expect((c14 == 0u64 || c14 == crc) && (c18 == 0u64 || c18 == packed) && (c22 == 0u64 || c22 == raw))
+        descriptor_end(mut ws, bytes, end, bound, packed, raw, crc)
+    }
+    Host.put_number(entry, b"start", start)
+    Host.put_number(entry, b"end", stop)
+}
+
+fn archive_crc(mut ws: [u8], image: u64, n: u64) -> u64 needs { Host } {
+    let value = 0u64
+    let rounds = sat_add(n, DEX_CRC_CHUNK - 1u64) / DEX_CRC_CHUNK
+    for i in 0..rounds {
+        let at = wrap_mul(i, DEX_CRC_CHUNK)
+        let count = Host.stage_slice(image, at, sat_add(at, DEX_CRC_CHUNK))
+        value = crc32_part(mut ws, count, value)
+    }
+    value
+}
+
+fn extract_dex_files(mut ws: [u8], bytes: u64) -> u64 needs { Host } {
+    reset_pass(mut ws)
+    save(mut ws, COUNT_DEX, 0u64)
+    let total = Host.size(bytes)
+    let tail = Host.stage_slice(bytes, sat_sub(total, 65557u64), total)
+    let start = directory_offset(mut ws, tail, total)
+    let entries = Host.new_map()
+    let n = Host.stage_slice(bytes, start, sat_add(start, directory_size(ws)))
+    directory_entries(mut ws, entries, n, true)
+    if Host.map_get_n(entries, 1u64) == 0u64 {
+        Host.invalid(b"The APK does not contain a primary classes.dex.")
+    }
+    let count = cell(ws, COUNT_DEX)
+    for i in 0..count {
+        let entry = Host.map_get_n(entries, sat_add(i, 1u64))
+        if entry == 0u64 { Host.invalid(b"Missing intermediate DEX file in the APK.") }
+        locate_member(mut ws, bytes, Host.prop(entry, b"path"), entry, start, DEX_FILE)
+        for j in 0..i {
+            let other = Host.map_get_n(entries, sat_add(j, 1u64))
+            if Host.number(entry, b"header") < Host.number(other, b"end") &&
+                Host.number(other, b"header") < Host.number(entry, b"end") {
+                Host.invalid(b"Overlapping APK DEX members.")
+            }
+        }
+    }
+    let images = Host.array()
+    for i in 0..count {
+        let entry = Host.map_get_n(entries, sat_add(i, 1u64))
+        let raw = Host.number(entry, b"size")
+        let image = Host.inflate_slice(bytes, Host.number(entry, b"start"), Host.number(entry, b"packed"),
+            Host.number(entry, b"method"), raw, true)
+        if Host.size(image) != raw || archive_crc(mut ws, image, raw) != Host.number(entry, b"crc") {
+            Host.invalid(b"Inconsistent APK DEX size or CRC.")
+        }
+        Host.append(images, image)
+    }
+    images
+}

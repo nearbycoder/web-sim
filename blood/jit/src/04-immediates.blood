@@ -1,0 +1,123 @@
+const REPEAT_BYTE: u64 = 72340172838076673u64
+const REPEAT_HALF: u64 = 281479271743489u64
+const REPEAT_WORD: u64 = 4294967297u64
+
+// ARMv8 DecodeBitMasks. Logical immediates reserve an all-ones element.
+// Bitfields allow it. Both use the same element rotation and replication.
+@derive(Copy)
+struct Masks { w: u64, t: u64 }
+
+@overflow(wrap)
+fn right(mut ws: [u64], value: u64, n: u64) -> u64 {
+    let divisor = pow2(mut ws, n);
+    if divisor == 0u64 { 0u64 } else { value / divisor }
+}
+
+@overflow(wrap)
+fn mask_width(mut ws: [u64], n: u64, s: u64, immediate: bool, wide: bool) -> u64 {
+    let combined = ((n & 1u64) * 64u64) | (63u64 ^ (s & 63u64));
+    if (!wide && n != 0u64) || combined < 2u64 {
+        0u64
+    } else {
+        let lz = std.u64.leading_zeros(combined);
+        let size = pow2(mut ws, wrap_sub(63u64, lz));
+        let levels = wrap_sub(size, 1u64);
+        if immediate && (s & levels) == levels { 0u64 } else { size }
+    }
+}
+
+@overflow(wrap)
+fn masks(mut ws: [u64], size: u64, s: u64, r: u64, wide: bool) -> Masks {
+    let levels = wrap_sub(size, 1u64);
+    let shift = r & levels;
+    let ones = low_bits(mut ws, wrap_add(s & levels, 1u64));
+    let top = low_bits(mut ws, wrap_add(wrap_sub(s, r) & levels, 1u64));
+    let element = low_bits(mut ws, size) | 1u64;
+    let p = pow2(mut ws, wrap_sub(size, shift));
+    let rotate = right(mut ws, ones, shift) | (wrap_mul(ones, p) & element);
+    let repeat = if element == 0u64 { 0u64 } else { (if wide { ALL } else { WORD }) / element };
+    Masks { w: wrap_mul(rotate, repeat), t: wrap_mul(top, repeat) }
+}
+
+@overflow(wrap)
+@export("decode_masks")
+pub fn decode_masks(mut ws: [u64], n: u32, s: u32, r: u32, immediate: bool, wide: bool) -> bool {
+    let size = mask_width(mut ws, n.to_u64(), s.to_u64(), immediate, wide);
+    if size == 0u64 {
+        false
+    } else {
+        let result = masks(mut ws, size, s.to_u64(), r.to_u64(), wide);
+        save(mut ws, 2u64, result.w); save(mut ws, 3u64, result.t);
+        true
+    }
+}
+
+@overflow(wrap)
+fn pc_relative(w: u64, pc: u64) -> u64 {
+    let delta = sext(((w / 32u64 & 524287u64) * 4u64) | (w / 536870912u64 & 3u64), 1048576u64);
+    if (w & SIGN32) == 0u64 {
+        wrap_add(pc, delta)
+    } else {
+        wrap_add(pc / 4096u64 * 4096u64, wrap_mul(delta, 4096u64))
+    }
+}
+
+@overflow(wrap)
+fn literal_address(w: u64, pc: u64) -> u64 {
+    wrap_add(pc, wrap_mul(sext(w / 32u64 & 524287u64, 262144u64), 4u64))
+}
+
+// VFPExpandImm returns the exact register bits. No host floating-point
+// conversion or endianness-dependent byte views are involved.
+@overflow(wrap)
+fn fp_pattern(imm: u64, double: bool) -> u64 {
+    let sign = (imm / 128u64) & 1u64;
+    let exponent = (imm / 16u64) & 3u64;
+    let fraction = imm & 15u64;
+    let small = (imm & 64u64) != 0u64;
+    if double {
+        let e = (if small { 1020u64 } else { 1024u64 }) + exponent;
+        sign * SIGN | e * 4503599627370496u64 | fraction * 281474976710656u64
+    } else {
+        let e = (if small { 124u64 } else { 128u64 }) + exponent;
+        sign * SIGN32 | e * 8388608u64 | fraction * 524288u64
+    }
+}
+
+@overflow(wrap)
+fn vector_pattern(mut ws: [u64], cmode: u64, invert: bool, imm: u64) -> u64 {
+    if cmode == 14u64 {
+        if !invert {
+            wrap_mul(imm, REPEAT_BYTE)
+        } else {
+            let result = 0u64;
+            for i in 0u64..8u64 {
+                let bitv = pow2(mut ws, i);
+                if (imm & bitv) != 0u64 {
+                    result = result | wrap_mul(255u64, pow2(mut ws, i * 8u64))
+                }
+            };
+            result
+        }
+    } else {
+        if cmode == 15u64 {
+            if invert {
+                fp_pattern(imm, true)
+            } else {
+                wrap_mul(fp_pattern(imm, false), REPEAT_WORD)
+            }
+        } else {
+            let p = if cmode < 8u64 {
+                wrap_mul(wrap_mul(imm, pow2(mut ws, (cmode & 6u64) * 4u64)), REPEAT_WORD)
+            } else {
+                if cmode < 12u64 {
+                    wrap_mul(wrap_mul(imm, pow2(mut ws, (cmode & 2u64) * 4u64)), REPEAT_HALF)
+                } else {
+                    let shift = if cmode == 12u64 { 8u64 } else { 16u64 };
+                    wrap_mul(wrap_mul(imm, pow2(mut ws, shift)) | low_bits(mut ws, shift), REPEAT_WORD)
+                }
+            };
+            if invert { p ^ ALL } else { p }
+        }
+    }
+}

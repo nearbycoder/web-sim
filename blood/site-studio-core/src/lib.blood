@@ -1,0 +1,3764 @@
+// Minimal JSON value model, parser and serializer used by the pure
+// site-studio-core Wasm package. Objects preserve insertion order.
+namespace site_studio_core;
+
+struct Pair {
+    key: str,
+    val: Json,
+}
+
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Json>),
+    Obj(Vec<Pair>),
+}
+
+struct JParser {
+    src: str,
+    pos: u64,
+    bad: bool,
+}
+
+fn hex_digit(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+    else { 0u64 }
+}
+
+fn is_hex_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+fn push_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        out.push_byte(cp.to_u8());
+    } else if cp < 2048u64 {
+        out.push_byte((192u64 + (cp / 64u64)).to_u8());
+        out.push_byte((128u64 + (cp % 64u64)).to_u8());
+    } else if cp < 65536u64 {
+        out.push_byte((224u64 + (cp / 4096u64)).to_u8());
+        out.push_byte((128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        out.push_byte((128u64 + (cp % 64u64)).to_u8());
+    } else {
+        out.push_byte((240u64 + (cp / 262144u64)).to_u8());
+        out.push_byte((128u64 + ((cp / 4096u64) % 64u64)).to_u8());
+        out.push_byte((128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        out.push_byte((128u64 + (cp % 64u64)).to_u8());
+    }
+}
+
+fn skip_ws(mut p: JParser) {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos);
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos = p.pos + 1u64;
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_hex4(s: str, at: u64) -> u64 {
+    let v = 0u64;
+    for k in 0..4u64 {
+        let i = at + k;
+        if i >= s.len() || !is_hex_byte(s.byte(i)) { return 0u64 }
+        v = v * 16u64 + hex_digit(s.byte(i));
+    };
+    v
+}
+
+fn parse_string(mut p: JParser) -> str {
+    let out = std.bytes.Bytes.new();
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
+        p.bad = true;
+        return "";
+    }
+    p.pos = p.pos + 1u64;
+    let start = p.pos;
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos);
+        if c == 34u8 {
+            if p.pos > start { out.push_str(p.src[start..p.pos]) };
+            p.pos = p.pos + 1u64;
+            return out.to_str() ?? "";
+        } else if c == 92u8 {
+            if p.pos > start { out.push_str(p.src[start..p.pos]) };
+            p.pos = p.pos + 1u64;
+            if p.pos >= p.src.len() {
+                p.bad = true;
+                return "";
+            }
+            let esc = p.src.byte(p.pos);
+            p.pos = p.pos + 1u64;
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let cp = parse_hex4(p.src, p.pos);
+                p.pos = p.pos + 4u64;
+                if cp >= 55296u64 && cp <= 56319u64 && p.pos + 6u64 <= p.src.len() &&
+                    p.src.byte(p.pos) == 92u8 && p.src.byte(p.pos + 1u64) == 117u8 {
+                    let lo = parse_hex4(p.src, p.pos + 2u64);
+                    if lo >= 56320u64 && lo <= 57343u64 {
+                        p.pos = p.pos + 6u64;
+                        let full = 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64);
+                        push_codepoint(mut out, full);
+                    } else {
+                        push_codepoint(mut out, cp);
+                    }
+                } else {
+                    push_codepoint(mut out, cp);
+                }
+            } else {
+                out.push_byte(esc);
+            };
+            if p.pos > p.src.len() { p.bad = true; return "" };
+            // Update segment start by using a marker in p.pos; the loop
+            // pushes segments with a local start variable below.
+            return parse_string_tail(mut p, mut out);
+        } else {
+            p.pos = p.pos + 1u64;
+        }
+    };
+    p.bad = true;
+    out.to_str() ?? ""
+}
+
+// Continue string parsing after an escape sequence.
+fn parse_string_tail(mut p: JParser, mut out: std.bytes.Bytes) -> str {
+    let start = p.pos;
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos);
+        if c == 34u8 {
+            if p.pos > start { out.push_str(p.src[start..p.pos]) };
+            p.pos = p.pos + 1u64;
+            return out.to_str() ?? "";
+        } else if c == 92u8 {
+            if p.pos > start { out.push_str(p.src[start..p.pos]) };
+            p.pos = p.pos + 1u64;
+            if p.pos >= p.src.len() {
+                p.bad = true;
+                return "";
+            }
+            let esc = p.src.byte(p.pos);
+            p.pos = p.pos + 1u64;
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 47u8 { out.push_byte(47u8) }
+            else if esc == 98u8 { out.push_byte(8u8) }
+            else if esc == 102u8 { out.push_byte(12u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else if esc == 117u8 {
+                let cp = parse_hex4(p.src, p.pos);
+                p.pos = p.pos + 4u64;
+                if cp >= 55296u64 && cp <= 56319u64 && p.pos + 6u64 <= p.src.len() &&
+                    p.src.byte(p.pos) == 92u8 && p.src.byte(p.pos + 1u64) == 117u8 {
+                    let lo = parse_hex4(p.src, p.pos + 2u64);
+                    if lo >= 56320u64 && lo <= 57343u64 {
+                        p.pos = p.pos + 6u64;
+                        let full = 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64);
+                        push_codepoint(mut out, full);
+                    } else {
+                        push_codepoint(mut out, cp);
+                    }
+                } else {
+                    push_codepoint(mut out, cp);
+                }
+            } else { out.push_byte(esc) };
+            // Return through the shared recursion to keep the tail logic in
+            // one place; JSON strings rarely contain many escapes.
+            return parse_string_tail(mut p, mut out);
+        } else {
+            p.pos = p.pos + 1u64;
+        }
+    };
+    p.bad = true;
+    out.to_str() ?? ""
+}
+
+fn parse_number(mut p: JParser) -> Json {
+    let start = p.pos;
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos);
+        let ok = (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8;
+        if ok { p.pos = p.pos + 1u64 } else { break }
+    };
+    if p.pos == start {
+        p.bad = true;
+        return Json.Null;
+    }
+    let token = p.src[start..p.pos].clone();
+    let value = std.num.parse_f64(token) ?? 0.0;
+    Json.Num(value)
+}
+
+fn parse_array(mut p: JParser) -> Json {
+    let items = Vec.new<Json>();
+    p.pos = p.pos + 1u64;
+    skip_ws(mut p);
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
+        p.pos = p.pos + 1u64;
+        return Json.Arr(items);
+    }
+    let done = false;
+    while !done && p.pos < p.src.len() {
+        let value = parse_value(mut p);
+        items.push(value);
+        skip_ws(mut p);
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 44u8 {
+            p.pos = p.pos + 1u64;
+        } else if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
+            p.pos = p.pos + 1u64;
+            done = true;
+        } else {
+            p.bad = true;
+            done = true;
+        }
+    };
+    if !done { p.bad = true };
+    Json.Arr(items)
+}
+
+fn parse_object(mut p: JParser) -> Json {
+    let pairs = Vec.new<Pair>();
+    p.pos = p.pos + 1u64;
+    skip_ws(mut p);
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
+        p.pos = p.pos + 1u64;
+        return Json.Obj(pairs);
+    }
+    let done = false;
+    while !done && p.pos < p.src.len() {
+        skip_ws(mut p);
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
+            p.bad = true;
+            done = true;
+        } else {
+            let key = parse_string(mut p);
+            skip_ws(mut p);
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != 58u8 {
+                p.bad = true;
+                done = true;
+            } else {
+                p.pos = p.pos + 1u64;
+                let value = parse_value(mut p);
+                pairs.push(Pair { key, val: value });
+                skip_ws(mut p);
+                if p.pos < p.src.len() && p.src.byte(p.pos) == 44u8 {
+                    p.pos = p.pos + 1u64;
+                } else if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
+                    p.pos = p.pos + 1u64;
+                    done = true;
+                } else {
+                    p.bad = true;
+                    done = true;
+                }
+            }
+        }
+    };
+    if !done { p.bad = true };
+    Json.Obj(pairs)
+}
+
+fn parse_value(mut p: JParser) -> Json {
+    skip_ws(mut p);
+    if p.pos >= p.src.len() {
+        p.bad = true;
+        return Json.Null;
+    }
+    let c = p.src.byte(p.pos);
+    if c == 123u8 { return parse_object(mut p) }
+    else if c == 91u8 { return parse_array(mut p) }
+    else if c == 34u8 { return Json.Str(parse_string(mut p)) }
+    else if c == 116u8 {
+        if p.pos + 4u64 <= p.src.len() && p.src[p.pos..p.pos + 4u64] == "true" {
+            p.pos = p.pos + 4u64;
+            return Json.Bool(true);
+        }
+        p.bad = true;
+        return Json.Null;
+    } else if c == 102u8 {
+        if p.pos + 5u64 <= p.src.len() && p.src[p.pos..p.pos + 5u64] == "false" {
+            p.pos = p.pos + 5u64;
+            return Json.Bool(false);
+        }
+        p.bad = true;
+        return Json.Null;
+    } else if c == 110u8 {
+        if p.pos + 4u64 <= p.src.len() && p.src[p.pos..p.pos + 4u64] == "null" {
+            p.pos = p.pos + 4u64;
+            return Json.Null;
+        }
+        p.bad = true;
+        return Json.Null;
+    } else {
+        return parse_number(mut p);
+    }
+}
+
+fn parse_json_bytes(data: [u8]) -> Json {
+    let text = std.text.from_utf8_slice(data) ?? "";
+    let parser = JParser { src: text, pos: 0u64, bad: false };
+    let value = parse_value(mut parser);
+    skip_ws(mut parser);
+    if parser.bad || parser.pos != parser.src.len() {
+        // Callers treat a malformed payload as an empty object where the JS
+        // helper would have caught JSON.parse and fallen back to defaults.
+        return Json.Obj(Vec.new<Pair>());
+    }
+    value
+}
+
+fn json_fail() -> bool {
+    false
+}
+
+fn json_parse_valid(data: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(data) ?? "";
+    let parser = JParser { src: text, pos: 0u64, bad: false };
+    let _ = parse_value(mut parser);
+    skip_ws(mut parser);
+    !parser.bad && parser.pos == parser.src.len()
+}
+
+fn jget(obj: Json, key: str) -> Json {
+    if obj is .Obj(pairs) {
+        let i = pairs.len();
+        while i > 0u64 {
+            i = i - 1u64;
+            if pairs[i].key == key { return pairs[i].val.clone() }
+        }
+    }
+    Json.Null
+}
+
+fn jhas(obj: Json, key: str) -> bool {
+    if obj is .Obj(pairs) {
+        for pair in pairs {
+            if pair.key == key { return true }
+        }
+    }
+    false
+}
+
+fn jis_null(value: Json) -> bool {
+    if value is .Null { true } else { false }
+}
+
+fn jbool(value: Json) -> bool {
+    if value is .Bool(v) { v }
+    else if value is .Num(n) { n != 0.0 && n == n }
+    else if value is .Str(s) { !s.is_empty() }
+    else if value is .Arr(items) { true }
+    else if value is .Obj(pairs) { true }
+    else { false }
+}
+
+fn jnum(value: Json) -> f64 {
+    if value is .Num(n) { n }
+    else if value is .Bool(b) { if b { 1.0 } else { 0.0 } }
+    else if value is .Str(s) {
+        if s.is_empty() { 0.0 } else { std.num.parse_f64(s.clone()) ?? 0.0 }
+    } else { 0.0 }
+}
+
+fn jstr(value: Json) -> str {
+    if value is .Str(s) { s.clone() }
+    else if value is .Bool(b) { if b { "true" } else { "false" } }
+    else if value is .Num(n) { js_num_to_str(n) }
+    else if value is .Null { "" }
+    else { "" }
+}
+
+fn jarr_items(value: Json) -> Vec<Json> {
+    if value is .Arr(items) { items.clone() } else { Vec.new<Json>() }
+}
+
+fn json_strencode(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8);
+    let n = s.len();
+    let i = 0u64;
+    while i < n {
+        let c = s.byte(i);
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c < 32u8 {
+            out.push_str("\\u00");
+            let hi = (c / 16u8).to_u64();
+            let lo = (c % 16u8).to_u64();
+            let hi_c = if hi < 10u64 { (48u64 + hi).to_u8() } else { (87u64 + hi).to_u8() };
+            let lo_c = if lo < 10u64 { (48u64 + lo).to_u8() } else { (87u64 + lo).to_u8() };
+            out.push_byte(hi_c);
+            out.push_byte(lo_c);
+        } else {
+            out.push_byte(c);
+        };
+        i = i + 1u64;
+    };
+    out.push_byte(34u8);
+}
+
+fn write_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+fn json_write_value(value: Json, pretty: bool, depth: u64, mut out: std.bytes.Bytes) {
+    if value is .Null { out.push_str("null") }
+    else if value is .Bool(b) { if b { out.push_str("true") } else { out.push_str("false") } }
+    else if value is .Num(n) { out.push_str(js_num_to_str(n)) }
+    else if value is .Str(s) { json_strencode(s, mut out) }
+    else if value is .Arr(items) {
+        if items.len() == 0u64 { out.push_str("[]") }
+        else {
+            out.push_str("[");
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_str(if pretty { "," } else { "," }) };
+                if pretty {
+                    out.push_byte(10u8);
+                    write_indent(mut out, depth + 1u64);
+                };
+                json_write_value(items[i].clone(), pretty, depth + 1u64, mut out);
+            };
+            if pretty {
+                out.push_byte(10u8);
+                write_indent(mut out, depth);
+            };
+            out.push_str("]");
+        }
+    } else if value is .Obj(pairs) {
+        if pairs.len() == 0u64 { out.push_str("{}") }
+        else {
+            out.push_str("{");
+            for i in 0..pairs.len() {
+                if i > 0u64 { out.push_str(",") };
+                if pretty {
+                    out.push_byte(10u8);
+                    write_indent(mut out, depth + 1u64);
+                };
+                json_strencode(pairs[i].key, mut out);
+                out.push_str(if pretty { ": " } else { ":" });
+                json_write_value(pairs[i].val.clone(), pretty, depth + 1u64, mut out);
+            };
+            if pretty {
+                out.push_byte(10u8);
+                write_indent(mut out, depth);
+            };
+            out.push_str("}");
+        }
+    }
+}
+
+fn json_compact(value: Json) -> str {
+    let out = std.bytes.Bytes.new();
+    json_write_value(value, false, 0u64, mut out);
+    out.to_str() ?? ""
+}
+
+fn json_pretty(value: Json) -> str {
+    let out = std.bytes.Bytes.new();
+    json_write_value(value, true, 0u64, mut out);
+    out.to_str() ?? ""
+}
+
+fn jnum_json(n: f64) -> Json { Json.Num(n) }
+fn jstr_json(s: str) -> Json { Json.Str(s.clone()) }
+fn jbool_json(b: bool) -> Json { Json.Bool(b) }
+
+fn jobj_new() -> Vec<Pair> { Vec.new<Pair>() }
+
+fn jput(mut pairs: Vec<Pair>, key: str, value: Json) {
+    pairs.push(Pair { key: key.clone(), val: value.clone() });
+}
+
+fn jobj_set(mut pairs: Vec<Pair>, key: str, value: Json) {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key {
+            pairs[i] = Pair { key: key.clone(), val: value.clone() };
+            return;
+        }
+    };
+    pairs.push(Pair { key: key.clone(), val: value.clone() });
+}
+
+fn jobj_get(pairs: Vec<Pair>, key: str) -> Json {
+    let i = pairs.len();
+    while i > 0u64 {
+        i = i - 1u64;
+        if pairs[i].key == key { return pairs[i].val.clone() }
+    };
+    Json.Null
+}
+
+fn jobj_has(pairs: Vec<Pair>, key: str) -> bool {
+    for pair in pairs {
+        if pair.key == key { return true }
+    };
+    false
+}
+
+fn jarr_new() -> Vec<Json> { Vec.new<Json>() }
+// Text, number formatting and URL/date helpers shared by the pure
+// site-studio-core exports. Formats mirror the JS helpers in studio-kit.mjs,
+// web/dom.ts, web/performance.ts and scripts/build-site.mjs.
+namespace site_studio_core;
+
+fn write_str(mut out: [u8], text: str) -> u32 {
+    let n = text.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count {
+        out[i] = text.byte(i);
+    };
+    count.to_u32()
+}
+
+fn write_vec(mut out: [u8], data: Vec<u8>) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+fn bytes_eq(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn data_str(data: [u8]) -> str {
+    std.text.from_utf8_slice(data) ?? ""
+}
+
+fn js_floor(x: f64) -> f64 { x.floor() }
+
+fn js_round(x: f64) -> f64 {
+    if x != x { return x }
+    std.f64.floor(x + 0.5)
+}
+
+fn js_round2(x: f64) -> f64 {
+    js_round(x * 100.0) / 100.0
+}
+
+fn pow10_u64(n: u64) -> u64 {
+    let result = 1u64;
+    for _ in 0..n { result = result * 10u64 };
+    result
+}
+
+fn format_fixed(value: f64, digits: u64) -> str {
+    if value != value { return "NaN" }
+    let neg = value < 0.0;
+    let av = std.f64.abs(value);
+    if av > 1.0e18 {
+        let outv = js_num_to_str(value);
+        return outv;
+    };
+    let scale = pow10_u64(digits).to_f64();
+    let scaled = js_round(av * scale);
+    let total = scaled.to_u64();
+    let iscale = pow10_u64(digits);
+    let whole = total / iscale;
+    let frac = total % iscale;
+    let s = if neg && total > 0u64 { "-" } else { "" };
+    std.text.push_u64(mut s, whole);
+    if digits > 0u64 {
+        s.push(".");
+        let divisor = iscale / 10u64;
+        let at = 0u64;
+        while at < digits {
+            let digit = (frac / divisor) % 10u64;
+            std.text.push_u64(mut s, digit);
+            divisor = if divisor > 1u64 { divisor / 10u64 } else { 1u64 };
+            at = at + 1u64;
+        };
+    };
+    s
+}
+
+fn pad_left(s: str, width: u64, fill: str) -> str {
+    let out = s.clone();
+    while out.len() < width {
+        out = "${fill}${out}";
+    };
+    out
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone();
+    while out.len() < width { out.push(" ") };
+    out
+}
+
+fn js_num_to_str(value: f64) -> str {
+    if value != value { return "null" }
+    if value == 0.0 { return "0" }
+    if value > 1.0e21 || value < -1.0e21 {
+        // Very large magnitudes use scientific notation in JS. This helper
+        // keeps a stable decimal fallback for the UI-sized reports.
+        let out = format_fixed(value, 0u64);
+        return out;
+    };
+    let rounded = js_round(value);
+    if rounded == value {
+        // Integer-valued doubles print without a trailing .0 in JS.
+        if value < 0.0 {
+            let s = "-";
+            std.text.push_u64(mut s, (-value).to_u64());
+            return s;
+        };
+        return std.text.show(value.to_u64());
+    };
+    let shown = std.text.show(value);
+    shown
+}
+
+fn to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let b = s.byte(i);
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) };
+    };
+    out.to_str() ?? ""
+}
+
+fn to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let b = s.byte(i);
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) };
+    };
+    out.to_str() ?? ""
+}
+
+fn is_alpha_num(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn format_bytes(value: f64) -> str {
+    if value != value || value < 0.0 { return "—" };
+    if value > 1.0e308 { return "—" };
+    if value < 1024.0 {
+        let rounded = js_round(value);
+        return "${std.text.show(rounded.to_u64())} B";
+    };
+    let units = ["KiB", "MiB", "GiB"];
+    let v = value / 1024.0;
+    let index = 0u64;
+    while v >= 1024.0 && index < 2u64 {
+        v = v / 1024.0;
+        index = index + 1u64;
+    };
+    let rounded = if v >= 10.0 { format_fixed(v, 0u64) } else { format_fixed(v, 1u64) };
+    // format_fixed(10+,0) may include ".0"? no, digits=0.
+    "${rounded} ${units[index]}"
+}
+
+fn bytes_label(value: u64) -> str {
+    if value < 1024u64 { return "${value} B" };
+    if value < 1048576u64 {
+        return "${format_fixed(value.to_f64() / 1024.0, 1u64)} KiB";
+    };
+    "${format_fixed(value.to_f64() / 1048576.0, 2u64)} MiB"
+}
+
+// ---- URL query helpers -------------------------------------------------//
+
+fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        if c == 43u8 {
+            out.push_byte(32u8);
+            i = i + 1u64;
+        } else if c == 37u8 && i + 2u64 < s.len() {
+            let a = s.byte(i + 1u64);
+            let b = s.byte(i + 2u64);
+            let ha = hex_digit(a);
+            let hb = hex_digit(b);
+            let oka = is_hex_byte(a);
+            let okb = is_hex_byte(b);
+            if oka && okb {
+                out.push_byte((ha * 16u64 + hb).to_u8());
+                i = i + 3u64;
+            } else {
+                out.push_byte(c);
+                i = i + 1u64;
+            }
+        } else {
+            out.push_byte(c);
+            i = i + 1u64;
+        }
+    };
+    out.to_str() ?? ""
+}
+
+fn percent_encode_form(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < s.len() {
+        let c = s.byte(i);
+        let safe = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 42u8 || c == 45u8 || c == 46u8 || c == 95u8;
+        if safe {
+            out.push_byte(c);
+        } else if c == 32u8 {
+            out.push_byte(43u8);
+        } else {
+            out.push_byte(37u8);
+            let hi = (c / 16u8).to_u64();
+            let lo = (c % 16u8).to_u64();
+            out.push_byte(if hi < 10u64 { (48u64 + hi).to_u8() } else { (55u64 + hi).to_u8() });
+            out.push_byte(if lo < 10u64 { (48u64 + lo).to_u8() } else { (55u64 + lo).to_u8() });
+        };
+        i = i + 1u64;
+    };
+    out.to_str() ?? ""
+}
+
+struct QParam { key: str, val: str }
+
+fn parse_query_pairs(search: str) -> Vec<QParam> {
+    let out = Vec.new<QParam>();
+    let raw = search.clone();
+    if raw.len() > 0u64 && raw.byte(0u64) == 63u8 {
+        raw = raw[1..raw.len()].clone();
+    };
+    if raw.is_empty() { return out }
+    for part in raw.split("&") {
+        if !part.is_empty() {
+            let eq = part.find("=") ?? part.len();
+            let key = percent_decode(part[0..eq].clone());
+            let val = if eq < part.len() { percent_decode(part[eq + 1u64..part.len()].clone()) } else { "" };
+            out.push(QParam { key, val });
+        }
+    };
+    out
+}
+
+fn query_param(search: str, key: str) -> Option<str> {
+    for pair in parse_query_pairs(search) {
+        if pair.key == key { return Option.Some(pair.val.clone()) }
+    };
+    Option.None
+}
+
+fn query_param_or_empty(search: str, key: str) -> str {
+    query_param(search, key) ?? ""
+}
+
+fn query_has(search: str, key: str) -> bool {
+    query_param(search, key).is_some()
+}
+
+fn build_query(params: Vec<QParam>) -> str {
+    let out = "";
+    for i in 0..params.len() {
+        if i > 0u64 { out.push("&") };
+        out.push(percent_encode_form(params[i].key));
+        out.push("=");
+        out.push(percent_encode_form(params[i].val));
+    };
+    out
+}
+
+fn replace_query_param(params: Vec<QParam>, key: str, value: Option<str>) -> Vec<QParam> {
+    // Implement set/delete with URLSearchParams semantics: first occurrence
+    // is updated in place; remaining duplicates are removed; missing is
+    // appended at the end.
+    let result = Vec.new<QParam>();
+    let replaced = false;
+    let found = false;
+    for pair in params {
+        if pair.key == key {
+            found = true;
+            if !replaced && value is .Some(v) {
+                result.push(QParam { key: key.clone(), val: v.clone() });
+                replaced = true;
+            }
+        } else {
+            result.push(QParam { key: pair.key.clone(), val: pair.val.clone() });
+        }
+    };
+    if value is .Some(v) && !found {
+        result.push(QParam { key: key.clone(), val: v.clone() });
+    };
+    result
+}
+
+fn iso_timestamp(ms: f64) -> str {
+    let total = std.f64.floor(ms);
+    if total != total { return "" };
+    let days = std.f64.floor(total / 86400000.0).to_i64();
+    let rem_ms = (total - days.to_f64() * 86400000.0).to_i64();
+    let hour = rem_ms / 3600000;
+    let rem_h = rem_ms - hour * 3600000;
+    let minute = rem_h / 60000;
+    let rem_m = rem_h - minute * 60000;
+    let second = rem_m / 1000;
+    let milli = rem_m - second * 1000;
+    let z = days + 719468i64;
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 };
+    let doe = z - era * 146097i64;
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y = yoe + era * 400i64;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp = (5i64 * doy + 2i64) / 153i64;
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 });
+    let year = if m <= 2i64 { y + 1i64 } else { y };
+    let ys = std.text.show(year);
+    if year >= 0i64 && year < 1000i64 { ys = pad_left(ys.clone(), 4u64, "0") };
+    let ms_str = pad_left(std.text.show(milli), 3u64, "0");
+    "${ys}-${pad_left(std.text.show(m), 2u64, "0")}-${pad_left(std.text.show(d), 2u64, "0")}T${pad_left(std.text.show(hour), 2u64, "0")}:${pad_left(std.text.show(minute), 2u64, "0")}:${pad_left(std.text.show(second), 2u64, "0")}.${ms_str}Z"
+}
+
+fn replace_stamp_chars(s: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if c == 58u8 || c == 46u8 { out.push_byte(45u8) } else { out.push_byte(c) };
+    };
+    out.to_str() ?? ""
+}
+
+// Parse a comma/space-delimited or JSON-array list of frame samples.
+fn parse_number_list(data: [u8]) -> Vec<f64> {
+    let out = Vec.new<f64>();
+    let text = data_str(data).trim().clone();
+    if text.is_empty() { return out }
+    if text.byte(0u64) == 91u8 {
+        let parsed = parse_json_bytes(std.bytes.of_str(text.clone()));
+        if parsed is .Arr(items) {
+            for item in items {
+                if item is .Str(s) {
+                    let n = std.num.parse_f64(s.clone()) ?? 0.0;
+                    if s.is_empty() { out.push(0.0) } else { out.push(n) };
+                } else if item is .Obj(_) || item is .Arr(_) {
+                    // Number(object) is NaN; skip it like the JS loop.
+                } else {
+                    let n = jnum(item);
+                    if n == n { out.push(n) };
+                }
+            };
+        };
+        return out;
+    };
+    let current = std.bytes.Bytes.new();
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8 {
+            current.push_byte(c);
+        } else {
+            if current.len() > 0u64 {
+                out.push(std.num.parse_f64(current.to_str() ?? "") ?? 0.0);
+                current.clear();
+            }
+        }
+    };
+    if current.len() > 0u64 {
+        out.push(std.num.parse_f64(current.to_str() ?? "") ?? 0.0);
+    };
+    out
+}
+
+// Parse a compact string list separated by "|" or newlines.
+fn split_list(s: str) -> Vec<str> {
+    let out = Vec.new<str>();
+    let text = s.clone();
+    for part in text.split("|") {
+        if !part.is_empty() { out.push(part.clone()) };
+    };
+    out
+}
+// Pure Web Sim DOM inspector helpers: vision filters, coordinate mapping,
+// network inspection/cURL and console helpers ported from web/dom.ts.
+namespace site_studio_core;
+
+const PROTANOPIA_MATRIX: str = "0.567 0.433 0 0 0 0.558 0.442 0 0 0 0 0.242 0.758 0 0 0 0 0 1 0";
+const DEUTERANOPIA_MATRIX: str = "0.625 0.375 0 0 0 0.7 0.3 0 0 0 0 0.3 0.7 0 0 0 0 0 1 0";
+const TRITANOPIA_MATRIX: str = "0.95 0.05 0 0 0 0 0.433 0.567 0 0 0 0.475 0.525 0 0 0 0 0 1 0";
+const ACHROMATOPSIA_MATRIX: str = "0.299 0.587 0.114 0 0 0.299 0.587 0.114 0 0 0.299 0.587 0.114 0 0 0 0 0 1 0";
+
+fn vision_mode_ids() -> Vec<str> {
+    let ids = Vec.new<str>();
+    ids.push("none"); ids.push("protanopia"); ids.push("deuteranopia");
+    ids.push("tritanopia"); ids.push("achromatopsia"); ids.push("high-contrast");
+    ids
+}
+
+fn vision_filter_spec(id: str) -> Json {
+    let pairs = jobj_new();
+    jput(mut pairs, "id", jstr_json(id));
+    if id == "none" {
+        jput(mut pairs, "label", jstr_json("None"));
+        jput(mut pairs, "description", jstr_json("Default simulator rendering"));
+        jput(mut pairs, "css", jstr_json("none"));
+    } else if id == "protanopia" {
+        jput(mut pairs, "label", jstr_json("Protanopia"));
+        jput(mut pairs, "description", jstr_json("Red-blind color vision simulation"));
+        jput(mut pairs, "matrix", jstr_json(PROTANOPIA_MATRIX));
+        jput(mut pairs, "css", jstr_json("url(#vision-protanopia)"));
+    } else if id == "deuteranopia" {
+        jput(mut pairs, "label", jstr_json("Deuteranopia"));
+        jput(mut pairs, "description", jstr_json("Green-blind color vision simulation"));
+        jput(mut pairs, "matrix", jstr_json(DEUTERANOPIA_MATRIX));
+        jput(mut pairs, "css", jstr_json("url(#vision-deuteranopia)"));
+    } else if id == "tritanopia" {
+        jput(mut pairs, "label", jstr_json("Tritanopia"));
+        jput(mut pairs, "description", jstr_json("Blue-blind color vision simulation"));
+        jput(mut pairs, "matrix", jstr_json(TRITANOPIA_MATRIX));
+        jput(mut pairs, "css", jstr_json("url(#vision-tritanopia)"));
+    } else if id == "achromatopsia" {
+        jput(mut pairs, "label", jstr_json("Achromatopsia"));
+        jput(mut pairs, "description", jstr_json("Monochrome color vision simulation"));
+        jput(mut pairs, "matrix", jstr_json(ACHROMATOPSIA_MATRIX));
+        jput(mut pairs, "css", jstr_json("url(#vision-achromatopsia)"));
+    } else {
+        jput(mut pairs, "label", jstr_json("High Contrast"));
+        jput(mut pairs, "description", jstr_json("Boosted contrast with reduced saturation"));
+        jput(mut pairs, "css", jstr_json("url(#vision-high-contrast)"));
+    };
+    Json.Obj(pairs)
+}
+
+fn vision_filter_modes_json() -> Json {
+    let arr = Vec.new<Json>();
+    for id in vision_mode_ids() { arr.push(vision_filter_spec(id)) };
+    Json.Arr(arr)
+}
+
+fn normalize_vision_filter(value: str) -> str {
+    let raw = to_lower(value.trim());
+    for id in vision_mode_ids() {
+        if id == raw { return id.clone() }
+    };
+    "none"
+}
+
+fn vision_filter_matrix_text(mode: str) -> str {
+    let id = normalize_vision_filter(mode);
+    if id == "protanopia" { return PROTANOPIA_MATRIX.clone() }
+    if id == "deuteranopia" { return DEUTERANOPIA_MATRIX.clone() }
+    if id == "tritanopia" { return TRITANOPIA_MATRIX.clone() }
+    if id == "achromatopsia" { return ACHROMATOPSIA_MATRIX.clone() }
+    ""
+}
+
+fn vision_filter_css_text(mode: str) -> str {
+    let id = normalize_vision_filter(mode);
+    if id == "none" { "none" } else { "url(#vision-${id})" }
+}
+
+fn render_vision_filter_defs_text() -> str {
+    let out = "<svg id=\"vision-filter-defs\" aria-hidden=\"true\" width=\"0\" height=\"0\" focusable=\"false\" style=\"position:absolute;width:0;height:0;overflow:hidden;pointer-events:none\"><defs>";
+    for id in vision_mode_ids() {
+        if id != "none" {
+            out.push("<filter id=\"vision-${id}\" color-interpolation-filters=\"sRGB\">");
+            if id == "high-contrast" {
+                out.push("<feColorMatrix type=\"saturate\" values=\"0.18\"/><feComponentTransfer>");
+                out.push("<feFuncR type=\"linear\" slope=\"1.55\" intercept=\"-0.24\"/>");
+                out.push("<feFuncG type=\"linear\" slope=\"1.55\" intercept=\"-0.24\"/>");
+                out.push("<feFuncB type=\"linear\" slope=\"1.55\" intercept=\"-0.24\"/>");
+                out.push("</feComponentTransfer>");
+            } else {
+                out.push("<feColorMatrix type=\"matrix\" values=\"${vision_filter_matrix_text(id)}\"/>");
+            };
+            out.push("</filter>");
+        }
+    };
+    out.push("</defs></svg>");
+    out
+}
+
+// ---- Layout inspector hit-testing -------------------------------------- //
+
+fn finite_number(value: Json) -> bool {
+    if value is .Num(n) { return is_finite_f64(n) }
+    false
+}
+
+fn num_field(obj: Json, key: str) -> f64 {
+    let value = jget(obj, key);
+    if value is .Num(n) { n } else { 0.0 }
+}
+
+fn is_finite_json(value: Json) -> bool {
+    if value is .Num(n) { is_finite_f64(n) } else { false }
+}
+
+fn hit_test_control_json(controls_json: [u8], x: f64, y: f64) -> i64 {
+    if !is_finite_f64(x) || !is_finite_f64(y) { return -1i64 }
+    let controls = parse_json_bytes(controls_json);
+    if !(controls is .Arr(_)) { return -1i64 }
+    let items = jarr_items(controls);
+    let i = items.len();
+    while i > 0u64 {
+        i = i - 1u64;
+        let c = items[i].clone();
+        if c is .Obj(_) {
+            let cx = jget(c.clone(), "x");
+            let cy = jget(c.clone(), "y");
+            let cw = jget(c.clone(), "width");
+            let ch = jget(c.clone(), "height");
+            let valid = is_finite_json(cx.clone()) && is_finite_json(cy.clone()) &&
+                jnum(cw.clone()) > 0.0 && jnum(ch.clone()) > 0.0;
+            if valid {
+                let x0 = jnum(cx);
+                let y0 = jnum(cy);
+                let w = jnum(cw);
+                let h = jnum(ch);
+                if x >= x0 && y >= y0 && x <= x0 + w && y <= y0 + h {
+                    return i.to_i64();
+                }
+            }
+        }
+    };
+    -1i64
+}
+
+fn device_point_from_client_json(client_x: f64, client_y: f64, rect: Json, display: Json) -> Option<(f64, f64)> {
+    if !(rect is .Obj(_)) || !(display is .Obj(_)) { return Option.None }
+    let rw = jnum(jget(rect.clone(), "width"));
+    let rh = jnum(jget(rect.clone(), "height"));
+    if !(rw > 0.0) || !(rh > 0.0) { return Option.None }
+    if !is_finite_f64(client_x) || !is_finite_f64(client_y) { return Option.None }
+    let disp_px = jget(display.clone(), "px");
+    let disp_py = jget(display.clone(), "py");
+    let px = if jnum(disp_px) > 0.0 { jnum(jget(display.clone(), "px")) } else { jnum(jget(display.clone(), "width")) };
+    let py = if jnum(disp_py) > 0.0 { jnum(jget(display.clone(), "py")) } else { jnum(jget(display.clone(), "height")) };
+    if !(px > 0.0) || !(py > 0.0) { return Option.None }
+    let left = jnum(jget(rect.clone(), "left"));
+    let top = jnum(jget(rect.clone(), "top"));
+    let x = (client_x - left) * px / rw;
+    let y = (client_y - top) * py / rh;
+    Option.Some((x, y))
+}
+
+fn point_json(point: Option<(f64, f64)>) -> Json {
+    if point is .Some(pair) {
+        let pairs = jobj_new();
+        jput(mut pairs, "x", Json.Num(pair.0));
+        jput(mut pairs, "y", Json.Num(pair.1));
+        Json.Obj(pairs)
+    } else {
+        Json.Null
+    }
+}
+
+fn control_at_client_point_json(controls_json: [u8], client_x: f64, client_y: f64, rect_json: [u8], display_json: [u8]) -> i64 {
+    let point = device_point_from_client_json(client_x, client_y, parse_json_bytes(rect_json), parse_json_bytes(display_json));
+    if point is .None { return -1i64 }
+    let coords = point.unwrap_or((0.0, 0.0));
+    hit_test_control_json(controls_json, coords.0, coords.1)
+}
+
+// ---- Network inspector ------------------------------------------------- //
+
+fn network_entry_url_text(entry: Json) -> str {
+    let origin = jget(entry.clone(), "origin");
+    let path = jget(entry, "path");
+    let a = if origin is .Null { "" } else { jstr(origin) };
+    let b = if path is .Null { "" } else { jstr(path) };
+    "${a}${b}"
+}
+
+fn normalize_header_map(raw: Json) -> Vec<Pair> {
+    let out = Vec.new<Pair>();
+    if raw is .Arr(items) {
+        for pair in items {
+            if pair is .Arr(vals) {
+                if vals.len() >= 2u64 {
+                    let k = jstr(vals[0].clone());
+                    let v = jstr(vals[1].clone());
+                    jobj_set(mut out, k, Json.Str(v));
+                }
+            }
+        };
+        return out;
+    };
+    if raw is .Obj(pairs) {
+        for pair in pairs {
+            let value = pair.val.clone();
+            if !(value is .Null) {
+                let text = if value is .Str(s) { s.clone() } else { json_compact(value) };
+                jobj_set(mut out, pair.key.clone(), Json.Str(text));
+            }
+        };
+    };
+    out
+}
+
+fn request_body_raw(entry: Json) -> Option<Json> {
+    let raw = if jhas(entry.clone(), "requestBody") { jget(entry.clone(), "requestBody") } else { jget(entry.clone(), "body") };
+    if raw is .Null { return Option.None }
+    if raw is .Str(s) { return Option.Some(Json.Str(s.clone())) }
+    Option.Some(Json.Str(json_compact(raw)))
+}
+
+fn header_entry(pairs: Vec<Pair>, name: str) -> Option<str> {
+    let target = to_lower(name);
+    for pair in pairs {
+        if to_lower(pair.key.clone()) == target {
+            return Option.Some(jstr(pair.val.clone()));
+        }
+    };
+    Option.None
+}
+
+fn network_request_headers_json(entry: Json) -> Vec<Pair> {
+    let raw_headers = jget(entry.clone(), "requestHeaders");
+    let selected = if raw_headers is .Null { jget(entry.clone(), "headers") } else { raw_headers };
+    let headers = normalize_header_map(selected);
+    if header_entry(headers.clone(), "accept") is .None {
+        jobj_set(mut headers, "Accept", Json.Str("*/*".clone()));
+    };
+    if request_body_raw(entry.clone()) is .Some(_) && header_entry(headers.clone(), "content-type") is .None {
+        jobj_set(mut headers, "Content-Type", Json.Str("application/json".clone()));
+    };
+    headers
+}
+
+struct ParsedBody {
+    value: Json,
+    is_json: bool,
+}
+
+fn parse_maybe_json_value(raw: Json) -> ParsedBody {
+    if raw is .Null { return ParsedBody { value: Json.Null, is_json: false } }
+    if raw is .Obj(_) || raw is .Arr(_) { return ParsedBody { value: raw.clone(), is_json: true } }
+    if raw is .Str(s) {
+        let original = s.clone();
+        let text = original.trim();
+        if text.is_empty() { return ParsedBody { value: Json.Str("".clone()), is_json: false } }
+        let first = text.byte(0u64);
+        if first == 91u8 || first == 123u8 {
+            let bytes = std.bytes.of_str(text.clone());
+            if json_parse_valid(bytes) {
+                return ParsedBody { value: parse_json_bytes(bytes), is_json: true };
+            };
+        } else if text == "true" || text == "false" || text == "null" ||
+            (first == 45u8 || (first >= 48u8 && first <= 57u8)) {
+            let bytes = std.bytes.of_str(text.clone());
+            if is_json_number_text(text) || text == "true" || text == "false" || text == "null" {
+                if json_parse_valid(bytes) {
+                    return ParsedBody { value: parse_json_bytes(bytes), is_json: true };
+                };
+            };
+        };
+        return ParsedBody { value: Json.Str(original), is_json: false };
+    };
+    ParsedBody { value: raw.clone(), is_json: false }
+}
+
+fn parse_maybe_json_opt(raw: Option<Json>) -> ParsedBody {
+    if raw is .Some(value) { parse_maybe_json_value(value) }
+    else { ParsedBody { value: Json.Null, is_json: false } }
+}
+
+fn is_json_number_text(text: str) -> bool {
+    let i = 0u64;
+    if i < text.len() && text.byte(i) == 45u8 { i = i + 1u64 };
+    let start = i;
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i = i + 1u64 };
+    if i == start { return false }
+    if i < text.len() && text.byte(i) == 46u8 {
+        i = i + 1u64;
+        let frac_start = i;
+        while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i = i + 1u64 };
+        if i == frac_start { return false }
+    };
+    i == text.len()
+}
+
+fn response_body_raw(entry: Json) -> Option<Json> {
+    let keys = ["responseBody", "responseText", "response", "body"];
+    for key in keys {
+        let value = jget(entry.clone(), key);
+        if !(value is .Null) {
+            if key == "response" && value is .Obj(_) {
+                let record = value.clone();
+                if !(jget(record.clone(), "body") is .Null) || !(jget(record.clone(), "text") is .Null) ||
+                    !(jget(record.clone(), "data") is .Null) {
+                    let body_val = jget(record.clone(), "body");
+                    if !(body_val is .Null) { return Option.Some(body_val) };
+                    let text_val = jget(record.clone(), "text");
+                    if !(text_val is .Null) { return Option.Some(text_val) };
+                    let data_val = jget(record.clone(), "data");
+                    if !(data_val is .Null) { return Option.Some(data_val) };
+                    return Option.Some(Json.Null);
+                };
+            };
+            return Option.Some(value);
+        }
+    };
+    Option.None
+}
+
+fn network_response_headers_json(entry: Json) -> Vec<Pair> {
+    let headers = normalize_header_map(jget(entry.clone(), "responseHeaders"));
+    let body = response_body_raw(entry.clone());
+    let parsed = parse_maybe_json_opt(body.clone());
+    let has_body = body is .Some(_);
+    if header_entry(headers.clone(), "content-type") is .None {
+        let declared_ct = jget(entry.clone(), "contentType");
+        let declared_mt = jget(entry.clone(), "mimeType");
+        let declared = if js_truthy(declared_ct.clone()) { jstr(declared_ct) }
+            else if js_truthy(declared_mt.clone()) { jstr(declared_mt) } else { "" };
+        let value = if !declared.is_empty() { declared }
+            else if parsed.is_json { "application/json".clone() }
+            else if has_body { "text/plain; charset=utf-8".clone() }
+            else { "application/octet-stream".clone() };
+        jobj_set(mut headers, "Content-Type", Json.Str(value));
+    };
+    let bytes_val = jget(entry.clone(), "bytes");
+    if header_entry(headers.clone(), "content-length") is .None && js_truthy(bytes_val.clone()) {
+        jobj_set(mut headers, "Content-Length", Json.Str(jstr(bytes_val)));
+    };
+    let profile_val = jget(entry.clone(), "profile");
+    if header_entry(headers.clone(), "x-web-sim-profile") is .None && js_truthy(profile_val.clone()) {
+        jobj_set(mut headers, "X-Web-Sim-Profile", Json.Str(jstr(profile_val)));
+    };
+    headers
+}
+
+fn status_text_for(status: f64) -> str {
+    if status == 200.0 { "OK" }
+    else if status == 201.0 { "Created" }
+    else if status == 202.0 { "Accepted" }
+    else if status == 204.0 { "No Content" }
+    else if status == 301.0 { "Moved Permanently" }
+    else if status == 302.0 { "Found" }
+    else if status == 304.0 { "Not Modified" }
+    else if status == 400.0 { "Bad Request" }
+    else if status == 401.0 { "Unauthorized" }
+    else if status == 403.0 { "Forbidden" }
+    else if status == 404.0 { "Not Found" }
+    else if status == 405.0 { "Method Not Allowed" }
+    else if status == 408.0 { "Request Timeout" }
+    else if status == 409.0 { "Conflict" }
+    else if status == 429.0 { "Too Many Requests" }
+    else if status == 500.0 { "Internal Server Error" }
+    else if status == 502.0 { "Bad Gateway" }
+    else if status == 503.0 { "Service Unavailable" }
+    else if status == 504.0 { "Gateway Timeout" }
+    else if status >= 500.0 { "Server Error" }
+    else if status >= 400.0 { "Client Error" }
+    else if status >= 300.0 { "Redirect" }
+    else { "" }
+}
+
+fn network_status_text_value(entry: Json) -> str {
+    let error_val = jget(entry.clone(), "error");
+    if !(error_val is .Null) { return "Network Error".clone() }
+    let status_val = jget(entry, "status");
+    if status_val is .Num(n) { return status_text_for(n) }
+    "Pending".clone()
+}
+
+fn shell_quote(value: str) -> str {
+    let out = std.bytes.Bytes.new();
+    out.push_byte(39u8);
+    for i in 0..value.len() {
+        let c = value.byte(i);
+        if c == 39u8 {
+            out.push_str("'\\''");
+        } else {
+            out.push_byte(c);
+        }
+    };
+    out.push_byte(39u8);
+    out.to_str() ?? ""
+}
+
+fn format_curl_command_text(entry: Json) -> str {
+    let method_val = jget(entry.clone(), "method");
+    let method = if js_truthy(method_val.clone()) { to_upper(jstr(method_val)) } else { "GET".clone() };
+    let url = network_entry_url_text(entry.clone());
+    let out = "curl -X ${method} ${shell_quote(url)}";
+    let headers = network_request_headers_json(entry.clone());
+    for pair in headers {
+        let key = pair.key.clone();
+        let value = jstr(pair.val.clone());
+        if !(to_lower(key.clone()) == "accept" && value == "*/*") {
+            out.push(" -H ${shell_quote("${key}: ${value}")}");
+        }
+    };
+    let body = request_body_raw(entry.clone());
+    if body is .Some(value) {
+        let text = if value is .Str(s) { s.clone() } else { jstr(value) };
+        out.push(" -d ${shell_quote(text)}");
+    };
+    out
+}
+
+fn format_network_response_preview_text(entry: Json) -> str {
+    let body = response_body_raw(entry.clone());
+    let empty = body is .None || (body is .Some(v) && v is .Str(s) && s.is_empty());
+    if empty {
+        let error_val = jget(entry.clone(), "error");
+        if !(error_val is .Null) {
+            return "Request failed with network error ${jstr(error_val)}.";
+        };
+        let status_val = jget(entry.clone(), "status");
+        if status_val is .Num(n) && n == 204.0 {
+            return "(empty response body)".clone();
+        };
+        return "No response body captured.".clone();
+    };
+    let raw = body.unwrap_or(Json.Null);
+    let parsed = parse_maybe_json_value(raw.clone());
+    if parsed.is_json {
+        return json_pretty(parsed.value);
+    };
+    if raw is .Str(s) { s.clone() } else { jstr(raw) }
+}
+
+fn network_response_details_json(entry: Json) -> Json {
+    let url = network_entry_url_text(entry.clone());
+    let method_val = jget(entry.clone(), "method");
+    let method = if js_truthy(method_val.clone()) { to_upper(jstr(method_val)) } else { "GET".clone() };
+    let response_headers = network_response_headers_json(entry.clone());
+    let request_headers = network_request_headers_json(entry.clone());
+    let content_type = match header_entry(response_headers.clone(), "content-type") {
+        .Some(v) => v,
+        .None => "application/octet-stream".clone(),
+    };
+    let body = response_body_raw(entry.clone());
+    let parsed = parse_maybe_json_opt(body.clone());
+    let body_text = if body is .None { "" }
+        else {
+            let raw = body.clone().unwrap_or(Json.Null);
+            if raw is .Null { "" }
+            else if raw is .Str(s) { s.clone() }
+            else { json_compact(raw) }
+        };
+    let id_val = jget(entry.clone(), "id");
+    let status_val = jget(entry.clone(), "status");
+    let error_val = jget(entry.clone(), "error");
+    let time_val = jget(entry.clone(), "ms");
+    let bytes_val = jget(entry.clone(), "bytes");
+    let profile_val = jget(entry.clone(), "profile");
+    let pairs = jobj_new();
+    jput(mut pairs, "id", if id_val is .Num(n) { Json.Num(n) } else { Json.Null });
+    jput(mut pairs, "method", jstr_json(method));
+    jput(mut pairs, "url", jstr_json(url));
+    jput(mut pairs, "status", if status_val is .Num(n) { Json.Num(n) } else { Json.Null });
+    jput(mut pairs, "statusText", jstr_json(network_status_text_value(entry.clone())));
+    jput(mut pairs, "ok", jbool_json(js_truthy(jget(entry.clone(), "ok"))));
+    jput(mut pairs, "error", if error_val is .Num(n) { Json.Num(n) } else { Json.Null });
+    jput(mut pairs, "timeMs", if time_val is .Num(n) { Json.Num(n) } else { Json.Num(0.0) });
+    jput(mut pairs, "bytes", if bytes_val is .Num(n) { Json.Num(n) } else { Json.Num(0.0) });
+    let profile = if js_truthy(profile_val.clone()) { jstr(profile_val) } else { "normal".clone() };
+    jput(mut pairs, "profile", jstr_json(profile));
+    jput(mut pairs, "requestHeaders", Json.Obj(request_headers));
+    jput(mut pairs, "responseHeaders", Json.Obj(response_headers));
+    jput(mut pairs, "contentType", jstr_json(content_type));
+    jput(mut pairs, "bodyText", jstr_json(body_text));
+    jput(mut pairs, "formattedBody", jstr_json(format_network_response_preview_text(entry.clone())));
+    jput(mut pairs, "isJson", jbool_json(parsed.is_json));
+    jput(mut pairs, "curl", jstr_json(format_curl_command_text(entry)));
+    Json.Obj(pairs)
+}
+
+fn method_like(value: str) -> bool {
+    let upper = to_upper(value.trim());
+    upper == "ALL" || upper == "GET" || upper == "POST" || upper == "PUT" || upper == "DELETE" || upper == "PATCH"
+}
+
+fn filter_network_entries_json(entries_json: [u8], filters_data: [u8], status_data: [u8]) -> Json {
+    let entries = jarr_items(parse_json_bytes(entries_json));
+    let raw_filters = data_str(filters_data).trim().clone();
+    let status_arg = data_str(status_data).trim().clone();
+    let query = "";
+    let method = "ALL";
+    let status_filter = "ALL";
+    if raw_filters.len() > 0u64 && raw_filters.byte(0u64) == 123u8 {
+        let obj = parse_json_bytes(std.bytes.of_str(raw_filters.clone()));
+        query = to_lower(jstr(jget(obj.clone(), "query")).trim());
+        let m = jstr(jget(obj.clone(), "method"));
+        method = if m.trim().is_empty() { "ALL" } else { to_upper(m.trim()) };
+        let s = jstr(jget(obj.clone(), "status"));
+        status_filter = if s.trim().is_empty() { "ALL" } else { to_upper(s.trim()) };
+    } else {
+        let text = if raw_filters.len() >= 2u64 && raw_filters.byte(0u64) == 34u8 {
+            let parsed = parse_json_bytes(std.bytes.of_str(raw_filters.clone()));
+            jstr(parsed)
+        } else {
+            raw_filters.clone()
+        };
+        if method_like(text) {
+            method = to_upper(text.trim());
+        } else {
+            query = to_lower(text.trim());
+        };
+    };
+    if !status_arg.is_empty() && status_filter == "ALL" {
+        status_filter = to_upper(status_arg.clone());
+    };
+    let out = Vec.new<Json>();
+    for entry in entries {
+        let mut_ok = true;
+        let entry_method = to_upper(jstr(jget(entry.clone(), "method")));
+        if !method.is_empty() && method != "ALL" && entry_method != method { mut_ok = false };
+        if mut_ok && !status_filter.is_empty() && status_filter != "ALL" {
+            let status_val = jget(entry.clone(), "status");
+            let has_status = status_val is .Num(_);
+            let status_num = if status_val is .Num(n) { n } else { 0.0 };
+            let has_error = !(jget(entry.clone(), "error") is .Null);
+            if status_filter == "ERR" || status_filter == "ERROR" {
+                if !has_error && has_status && status_num < 400.0 { mut_ok = false };
+                if !has_error {
+                    if !has_status || status_num < 400.0 { mut_ok = false };
+                };
+            } else if status_filter.len() == 3u64 &&
+                (status_filter.byte(1u64) == 120u8 || status_filter.byte(1u64) == 88u8) &&
+                (status_filter.byte(2u64) == 120u8 || status_filter.byte(2u64) == 88u8) &&
+                status_filter.byte(0u64) >= 49u8 && status_filter.byte(0u64) <= 53u8 {
+                let bucket = (status_filter.byte(0u64) - 48u8).to_f64() * 100.0;
+                if !has_status || status_num < bucket || status_num >= bucket + 100.0 { mut_ok = false };
+            } else if status_filter.len() == 3u64 &&
+                status_filter.byte(0u64) >= 48u8 && status_filter.byte(0u64) <= 57u8 &&
+                status_filter.byte(1u64) >= 48u8 && status_filter.byte(1u64) <= 57u8 &&
+                status_filter.byte(2u64) >= 48u8 && status_filter.byte(2u64) <= 57u8 {
+                let target = std.num.parse_f64(status_filter.clone()) ?? 0.0;
+                if !has_status || status_num != target { mut_ok = false };
+            };
+        };
+        if mut_ok && !query.is_empty() {
+            let url = to_lower(network_entry_url_text(entry.clone()));
+            let status_val = jget(entry.clone(), "status");
+            let error_val = jget(entry.clone(), "error");
+            let chosen = if status_val is .Null { error_val } else { status_val };
+            let status_text = to_lower(if chosen is .Null { "" } else { jstr(chosen) });
+            if !url.contains(query.clone()) && !status_text.contains(query.clone()) { mut_ok = false };
+        };
+        if mut_ok { out.push(entry.clone()) };
+    };
+    Json.Arr(out)
+}
+
+// ---- Exported DOM Wasm ABI --------------------------------------------- //
+
+@export("vision_filter_modes")
+pub fn vision_filter_modes_export(mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(vision_filter_modes_json()))
+}
+
+@export("default_vision_filter")
+pub fn default_vision_filter(mut out: [u8]) -> u32 { write_str(mut out, "none") }
+
+@export("normalize_vision_filter")
+pub fn normalize_vision_filter_export(value: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, normalize_vision_filter(data_str(value)))
+}
+
+@export("vision_filter_matrix")
+pub fn vision_filter_matrix_export(mode: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, vision_filter_matrix_text(data_str(mode)))
+}
+
+@export("vision_filter_css")
+pub fn vision_filter_css_export(mode: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, vision_filter_css_text(data_str(mode)))
+}
+
+@export("render_vision_filter_defs")
+pub fn render_vision_filter_defs_export(mut out: [u8]) -> u32 {
+    write_str(mut out, render_vision_filter_defs_text())
+}
+
+@export("hit_test_control")
+pub fn hit_test_control(controls: [u8], x: f64, y: f64) -> i64 {
+    hit_test_control_json(controls, x, y)
+}
+
+@export("device_point_from_client")
+pub fn device_point_from_client(client_x: f64, client_y: f64, rect: [u8], display: [u8], mut out: [u8]) -> u32 {
+    let point = device_point_from_client_json(client_x, client_y, parse_json_bytes(rect), parse_json_bytes(display));
+    write_str(mut out, json_compact(point_json(point)))
+}
+
+@export("control_at_client_point")
+pub fn control_at_client_point(controls: [u8], client_x: f64, client_y: f64, rect: [u8], display: [u8]) -> i64 {
+    control_at_client_point_json(controls, client_x, client_y, rect, display)
+}
+
+@export("network_method_filters")
+pub fn network_method_filters(mut out: [u8]) -> u32 { write_str(mut out, "ALL|GET|POST|PUT|DELETE") }
+
+@export("network_status_filters")
+pub fn network_status_filters(mut out: [u8]) -> u32 { write_str(mut out, "ALL|2xx|3xx|4xx|5xx|ERR") }
+
+@export("network_entry_url")
+pub fn network_entry_url(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, network_entry_url_text(parse_json_bytes(entry)))
+}
+
+@export("network_request_headers")
+pub fn network_request_headers(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(Json.Obj(network_request_headers_json(parse_json_bytes(entry)))))
+}
+
+@export("network_response_headers")
+pub fn network_response_headers(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(Json.Obj(network_response_headers_json(parse_json_bytes(entry)))))
+}
+
+@export("network_status_text")
+pub fn network_status_text(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, network_status_text_value(parse_json_bytes(entry)))
+}
+
+@export("format_curl_command")
+pub fn format_curl_command(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, format_curl_command_text(parse_json_bytes(entry)))
+}
+
+@export("format_network_response_preview")
+pub fn format_network_response_preview(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, format_network_response_preview_text(parse_json_bytes(entry)))
+}
+
+@export("network_response_details")
+pub fn network_response_details(entry: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(network_response_details_json(parse_json_bytes(entry))))
+}
+
+@export("filter_network_entries")
+pub fn filter_network_entries(entries: [u8], filters: [u8], status: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(filter_network_entries_json(entries, filters, status)))
+}
+// Pure console inspector helpers: categories, severities, chip filtering,
+// log/JSON formatting and export descriptors ported from web/dom.ts.
+namespace site_studio_core;
+
+fn console_filter_chips_json() -> Json {
+    let arr = Vec.new<Json>();
+    let ids = ["all", "errors", "warnings", "input", "network", "system"];
+    let labels = ["All", "Errors", "Warnings", "Input", "Network", "System"];
+    for i in 0..ids.len() {
+        let pairs = jobj_new();
+        jput(mut pairs, "id", jstr_json(ids[i]));
+        jput(mut pairs, "label", jstr_json(labels[i]));
+        arr.push(Json.Obj(pairs));
+    };
+    Json.Arr(arr)
+}
+
+fn parse_event_input(data: [u8]) -> Json {
+    if json_parse_valid(data) {
+        return parse_json_bytes(data);
+    };
+    Json.Str(data_str(data).trim().clone())
+}
+
+fn event_type_text(event: Json) -> str {
+    if event is .Str(s) { return s.clone() }
+    let value = jget(event, "type");
+    if value is .Null { "" } else { jstr(value) }
+}
+
+fn event_detail_text(event: Json) -> str {
+    if !(event is .Obj(_)) { return "" }
+    let detail = jget(event, "detail");
+    if detail is .Null { return "" }
+    if detail is .Str(s) { return s.clone() }
+    json_compact(detail)
+}
+
+fn console_event_category_text(event: Json) -> str {
+    let event_type = event_type_text(event.clone());
+    let explicit = if event is .Obj(_) {
+        let value = jget(event.clone(), "category");
+        if value is .Null { "" } else { jstr(value) }
+    } else { "" };
+    if explicit == "input" || explicit == "network" || explicit == "system" || explicit == "device" {
+        return explicit;
+    };
+    if event_type == "gesture" || event_type == "pinch" || event_type.starts_with("gesture") ||
+        event_type.starts_with("pinch") || event_type.starts_with("input") || event_type.starts_with("touch") {
+        return "input".clone();
+    };
+    if event_type == "motion" || event_type == "location" || event_type.starts_with("device.") ||
+        event_type.starts_with("biometrics") {
+        return "device".clone();
+    };
+    if event_type.starts_with("network") || event_type.starts_with("push") ||
+        event_type.starts_with("notification") || event_type.starts_with("websocket") {
+        return "network".clone();
+    };
+    "system".clone()
+}
+
+fn is_word_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn slice_equals_word(text: str, at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for k in 0..word.len() {
+        if text.byte(at + k) != word.byte(k) { return false }
+    };
+    true
+}
+
+fn has_word(text: str, word: str) -> bool {
+    let wl = word.len();
+    if wl == 0u64 || text.len() < wl { return false }
+    let i = 0u64;
+    while i + wl <= text.len() {
+        if slice_equals_word(text, i, word) {
+            let before = i == 0u64 || !is_word_char(text.byte(i - 1u64));
+            let after = i + wl == text.len() || !is_word_char(text.byte(i + wl));
+            if before && after { return true };
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+fn has_low_memory(text: str) -> bool {
+    let i = 0u64;
+    while i + 3u64 <= text.len() {
+        if slice_equals_word(text, i, "low") {
+            let before = i == 0u64 || !is_word_char(text.byte(i - 1u64));
+            if before {
+                let after_low = i + 3u64;
+                // "lowmemory"
+                if after_low + 6u64 <= text.len() && slice_equals_word(text, after_low, "memory") {
+                    let end = after_low + 6u64;
+                    if end == text.len() || !is_word_char(text.byte(end)) { return true };
+                };
+                // "low" + any char + "memory" (covers "low memory" / "low-memory")
+                if after_low + 7u64 <= text.len() && slice_equals_word(text, after_low + 1u64, "memory") {
+                    let end = after_low + 7u64;
+                    if end == text.len() || !is_word_char(text.byte(end)) { return true };
+                };
+            }
+        };
+        i = i + 1u64;
+    };
+    false
+}
+
+fn any_has_word(text: str, words: [str]) -> bool {
+    for word in words {
+        if has_word(text, word) { return true };
+    };
+    false
+}
+
+fn console_event_severity_text(event: Json) -> str {
+    let declared_val = jget(event.clone(), "severity");
+    if declared_val is .Null { declared_val = jget(event.clone(), "level") };
+    let declared = to_lower(if declared_val is .Null { "" } else { jstr(declared_val) });
+    if declared == "error" || declared == "fatal" || declared == "critical" { return "error".clone() };
+    if declared == "warn" || declared == "warning" { return "warning".clone() };
+    let type_text = event_type_text(event.clone());
+    let detail = event_detail_text(event.clone());
+    let text = to_lower("${type_text} ${detail}");
+    let type_lower = to_lower(type_text.clone());
+    let error_words = ["error", "failed", "failure", "fault", "crash", "exception", "denied", "rejected", "unhandled"];
+    if any_has_word(text.clone(), error_words) ||
+        type_lower.ends_with(".error") || type_lower.ends_with(".fail") || type_lower.ends_with(".failed") {
+        return "error".clone();
+    };
+    let warn_words = ["warn", "warning", "deprecated", "timeout", "timed out", "retry", "retrying", "slow"];
+    if any_has_word(text.clone(), warn_words) || has_low_memory(text.clone()) ||
+        type_lower.ends_with(".warn") || type_lower.ends_with(".warning") {
+        return "warning".clone();
+    };
+    "info".clone()
+}
+
+fn filter_console_events_json(events_json: [u8], filters_json: [u8]) -> Json {
+    let events = jarr_items(parse_json_bytes(events_json));
+    let filters = parse_json_bytes(filters_json);
+    let query = to_lower(jstr(jget(filters.clone(), "query")).trim());
+    let chip = to_lower(jstr(jget(filters.clone(), "chip")).trim());
+    if chip.is_empty() { chip = "all".clone() };
+    let category = to_lower(jstr(jget(filters.clone(), "category")).trim());
+    if category.is_empty() { category = "all".clone() };
+    let out = Vec.new<Json>();
+    for event in events {
+        let ok = true;
+        if chip == "errors" && console_event_severity_text(event.clone()) != "error" { ok = false }
+        else if chip == "warnings" && console_event_severity_text(event.clone()) != "warning" { ok = false }
+        else if chip == "input" || chip == "network" || chip == "system" {
+            let event_category = console_event_category_text(event.clone());
+            if chip == "system" {
+                if event_category != "system" && event_category != "device" { ok = false };
+            } else if event_category != chip { ok = false };
+        } else if category != "all" {
+            if category == "input" || category == "network" || category == "system" || category == "device" {
+                if console_event_category_text(event.clone()) != category { ok = false };
+            }
+        };
+        if ok && !query.is_empty() {
+            let app = to_lower(jstr(jget(event.clone(), "app")));
+            let event_type = to_lower(jstr(jget(event.clone(), "type")));
+            let detail = to_lower(event_detail_text(event.clone()));
+            if !app.contains(query.clone()) && !event_type.contains(query.clone()) && !detail.contains(query.clone()) {
+                ok = false;
+            }
+        };
+        if ok { out.push(event.clone()) };
+    };
+    Json.Arr(out)
+}
+
+fn truthy_or(value: Json, fallback: str) -> str {
+    if js_truthy(value.clone()) { jstr(value) } else { fallback.clone() }
+}
+
+fn format_console_event_log_line_text(event: Json) -> str {
+    let time_val = jget(event.clone(), "time");
+    let ts = if time_val is .Num(n) && is_finite_f64(n) { iso_timestamp(n) } else { "" };
+    let detail = event_detail_text(event.clone());
+    let severity = console_event_severity_text(event.clone());
+    let parts = Vec.new<str>();
+    if !ts.is_empty() { parts.push(ts) };
+    if severity != "info" { parts.push(to_upper(severity)) };
+    let app_part = truthy_or(jget(event.clone(), "app"), "system");
+    if !app_part.is_empty() { parts.push(app_part) };
+    let type_part = truthy_or(jget(event.clone(), "type"), "event");
+    if !type_part.is_empty() { parts.push(type_part) };
+    let prefix = join_strings(parts, " ");
+    if !detail.is_empty() { "${prefix} ${detail}" } else { prefix }
+}
+
+fn format_console_events_log_text(events_json: [u8]) -> str {
+    let events = jarr_items(parse_json_bytes(events_json));
+    let out = "";
+    for i in 0..events.len() {
+        if i > 0u64 { out.push("\n") };
+        out.push(format_console_event_log_line_text(events[i].clone()));
+    };
+    if events.len() > 0u64 { out.push("\n") };
+    out
+}
+
+fn format_console_events_json_text(events_json: [u8]) -> str {
+    json_pretty(parse_json_bytes(events_json))
+}
+
+fn build_console_export_json(events_json: [u8], format: str, now_ms: f64) -> Json {
+    let normalized = if to_lower(format) == "log" { "log" } else { "json" };
+    let stamp = replace_stamp_chars(iso_timestamp(now_ms));
+    let filename = "console-events-${stamp}.${normalized}";
+    let mime = if normalized == "log" { "text/plain" } else { "application/json" };
+    let content = if normalized == "log" { format_console_events_log_text(events_json) } else { format_console_events_json_text(events_json) };
+    let pairs = jobj_new();
+    jput(mut pairs, "format", jstr_json(normalized));
+    jput(mut pairs, "filename", jstr_json(filename));
+    jput(mut pairs, "mimeType", jstr_json(mime));
+    jput(mut pairs, "content", jstr_json(content));
+    Json.Obj(pairs)
+}
+
+@export("console_filter_chips")
+pub fn console_filter_chips_export(mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(console_filter_chips_json()))
+}
+
+@export("console_event_category")
+pub fn console_event_category(event: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_event_input(event);
+    write_str(mut out, console_event_category_text(parsed))
+}
+
+@export("console_event_severity")
+pub fn console_event_severity(event: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_event_input(event);
+    write_str(mut out, console_event_severity_text(parsed))
+}
+
+@export("filter_console_events")
+pub fn filter_console_events(events: [u8], filters: [u8], mut out: [u8]) -> u32 {
+    let result = filter_console_events_json(events, filters);
+    write_str(mut out, json_compact(result))
+}
+
+@export("format_console_event_log_line")
+pub fn format_console_event_log_line(event: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, format_console_event_log_line_text(parse_event_input(event)))
+}
+
+@export("format_console_events_log")
+pub fn format_console_events_log(events: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, format_console_events_log_text(events))
+}
+
+@export("format_console_events_json")
+pub fn format_console_events_json(events: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, format_console_events_json_text(events))
+}
+
+@export("build_console_export")
+pub fn build_console_export(events: [u8], format: [u8], now_ms: f64, mut out: [u8]) -> u32 {
+    let result = build_console_export_json(events, data_str(format), now_ms);
+    write_str(mut out, json_compact(result))
+}
+// Pure device preset comparison, workspace preferences and persistent
+// preference normalization ported from web/dom.ts.
+namespace site_studio_core;
+
+const DEVICE_ROWS: str = "iphone-18-pro~iPhone 18 Pro~ios|iphone-17-pro~iPhone 17 Pro~ios|iphone-17~iPhone 17~ios|iphone-16-pro~iPhone 16 Pro~ios|iphone-18-pro-max~iPhone 18 Pro Max~ios|iphone-17-pro-max~iPhone 17 Pro Max~ios|iphone-16-pro-max~iPhone 16 Pro Max~ios|iphone-duo~iPhone Duo~ios|iphone-air~iPhone Air~ios|iphone-16~iPhone 16~ios|iphone-15-pro~iPhone 15 Pro~ios|iphone-15~iPhone 15~ios|iphone-14-pro~iPhone 14 Pro~ios|iphone-16-plus~iPhone 16 Plus~ios|iphone-15-pro-max~iPhone 15 Pro Max~ios|iphone-15-plus~iPhone 15 Plus~ios|iphone-14-pro-max~iPhone 14 Pro Max~ios|iphone-17e~iPhone 17e~ios|iphone-16e~iPhone 16e~ios|iphone-14~iPhone 14~ios|iphone-13-pro~iPhone 13 Pro~ios|iphone-13~iPhone 13~ios|iphone-12-pro~iPhone 12 Pro~ios|iphone-12~iPhone 12~ios|iphone-14-plus~iPhone 14 Plus~ios|iphone-13-pro-max~iPhone 13 Pro Max~ios|iphone-12-pro-max~iPhone 12 Pro Max~ios|iphone-13-mini~iPhone 13 mini~ios|iphone-12-mini~iPhone 12 mini~ios|iphone-11-pro-max~iPhone 11 Pro Max~ios|iphone-xs-max~iPhone XS Max~ios|iphone-11~iPhone 11~ios|iphone-xr~iPhone XR~ios|iphone-11-pro~iPhone 11 Pro~ios|iphone-xs~iPhone XS~ios|iphone-x~iPhone X~ios|iphone-se-3~iPhone SE 3~ios|iphone-se-2~iPhone SE 2~ios|iphone-8~iPhone 8~ios|iphone-7~iPhone 7~ios|iphone-6s~iPhone 6s~ios|iphone-6~iPhone 6~ios|iphone-8-plus~iPhone 8 Plus~ios|iphone-7-plus~iPhone 7 Plus~ios|iphone-6s-plus~iPhone 6s Plus~ios|iphone-6-plus~iPhone 6 Plus~ios|iphone-se-1~iPhone SE 1~ios|iphone-5s~iPhone 5s~ios|iphone-5c~iPhone 5c~ios|iphone-5~iPhone 5~ios|iphone-4s~iPhone 4s~ios|iphone-4~iPhone 4~ios|iphone-3gs~iPhone 3GS~ios|iphone-3g~iPhone 3G~ios|iphone-1~iPhone 1~ios|ipad-pro-13-m5~iPad Pro 13″ (M5)~ios|ipad-pro-13-m4~iPad Pro 13″ (M4)~ios|ipad-pro-11-m5~iPad Pro 11″ (M5)~ios|ipad-pro-11-m4~iPad Pro 11″ (M4)~ios|ipad-air-13~iPad Air 13″~ios|ipad-pro-12-9~iPad Pro 12.9″~ios|ipad-air-11~iPad Air 11″~ios|ipad-a16~iPad (A16)~ios|ipad-10~iPad 10~ios|ipad-pro-11-m2~iPad Pro 11″ (M2)~ios|ipad-mini-a20-pro~iPad mini (A20 Pro)~ios|ipad-mini-a17-pro~iPad mini (A17 Pro)~ios|ipad-mini-6~iPad mini 6~ios|ipad-9~iPad 9~ios|ipad-8~iPad 8~ios|ipad-7~iPad 7~ios|ipad-pro-10-5~iPad Pro 10.5″~ios|ipad-air-3~iPad Air 3~ios|ipad-pro-9-7~iPad Pro 9.7″~ios|ipad-mini-5~iPad mini 5~ios|ipad-air-2~iPad Air 2~ios|ipad-6~iPad 6~ios|ipad-2~iPad 2~ios|ipad-mini-1~iPad mini 1~ios|pixel-10-pro-xl~Pixel 10 Pro XL~android|pixel-9-pro-xl~Pixel 9 Pro XL~android|pixel-8-pro~Pixel 8 Pro~android|pixel-10-pro~Pixel 10 Pro~android|pixel-9-pro~Pixel 9 Pro~android|pixel-10~Pixel 10~android|pixel-10a~Pixel 10a~android|pixel-9~Pixel 9~android|pixel-9a~Pixel 9a~android|pixel-8~Pixel 8~android|pixel-8a~Pixel 8a~android|pixel-7~Pixel 7~android|pixel-7a~Pixel 7a~android|pixel-6~Pixel 6~android|pixel-6a~Pixel 6a~android|pixel-7-pro~Pixel 7 Pro~android|pixel-6-pro~Pixel 6 Pro~android|pixel-5~Pixel 5~android|pixel-4a~Pixel 4a~android|pixel-4-xl~Pixel 4 XL~android|pixel-4~Pixel 4~android|pixel-3a-xl~Pixel 3a XL~android|pixel-3a~Pixel 3a~android|pixel-3-xl~Pixel 3 XL~android|pixel-3~Pixel 3~android|pixel-2-xl~Pixel 2 XL~android|pixel-2~Pixel 2~android|pixel~Pixel~android|pixel-xl~Pixel XL~android|galaxy-s24~Galaxy S24~android|galaxy-s24-ultra~Galaxy S24 Ultra~android|pixel-10-pro-fold~Pixel 10 Pro Fold~android|pixel-9-pro-fold~Pixel 9 Pro Fold~android|pixel-fold~Pixel Fold~android|pixel-tablet~Pixel Tablet~android|pixel-c~Pixel C~android|medium-tablet~Medium Tablet~android|small-tablet~Small Tablet~android|galaxy-z-fold8-ultra~Galaxy Z Fold8 Ultra~android|galaxy-z-fold8~Galaxy Z Fold8~android|galaxy-z-trifold~Galaxy Z TriFold~android|galaxy-z-fold7~Galaxy Z Fold7~android|galaxy-z-fold6~Galaxy Z Fold6~android";
+
+fn lookup_device(id: str) -> Option<Json> {
+    for row in DEVICE_ROWS.split("|") {
+        let parts = row.split("~");
+        if parts.len() >= 3u64 && parts[0] == id {
+            let pairs = jobj_new();
+            jput(mut pairs, "id", jstr_json(parts[0].clone()));
+            jput(mut pairs, "name", jstr_json(parts[1].clone()));
+            jput(mut pairs, "os", jstr_json(parts[2].clone()));
+            return Option.Some(Json.Obj(pairs));
+        }
+    };
+    Option.None
+}
+
+fn is_known_device(id: str) -> bool {
+    for row in DEVICE_ROWS.split("|") {
+        let at = row.find("~") ?? row.len();
+        if at < row.len() && row[0..at] == id { return true }
+    };
+    false
+}
+
+fn preset_ids() -> Vec<str> {
+    let ids = Vec.new<str>();
+    ids.push("compact-phone"); ids.push("large-phone"); ids.push("tablet"); ids.push("android");
+    ids
+}
+
+fn preset_spec(id: str) -> Json {
+    let pairs = jobj_new();
+    if id == "compact-phone" {
+        jput(mut pairs, "id", jstr_json("compact-phone"));
+        jput(mut pairs, "label", jstr_json("Compact Phone"));
+        jput(mut pairs, "deviceId", jstr_json("iphone-se-3"));
+        jput(mut pairs, "description", jstr_json("375×667pt 4.7″ iPhone"));
+    } else if id == "large-phone" {
+        jput(mut pairs, "id", jstr_json("large-phone"));
+        jput(mut pairs, "label", jstr_json("Large Phone"));
+        jput(mut pairs, "deviceId", jstr_json("iphone-15-pro-max"));
+        jput(mut pairs, "description", jstr_json("430×932pt 6.7″ iPhone"));
+    } else if id == "tablet" {
+        jput(mut pairs, "id", jstr_json("tablet"));
+        jput(mut pairs, "label", jstr_json("Tablet"));
+        jput(mut pairs, "deviceId", jstr_json("ipad-air-11"));
+        jput(mut pairs, "description", jstr_json("820×1180pt iPad Air"));
+    } else {
+        jput(mut pairs, "id", jstr_json("android"));
+        jput(mut pairs, "label", jstr_json("Android"));
+        jput(mut pairs, "deviceId", jstr_json("pixel-7"));
+        jput(mut pairs, "description", jstr_json("412×914dp Pixel 7"));
+    };
+    Json.Obj(pairs)
+}
+
+fn device_presets_json() -> Json {
+    let arr = Vec.new<Json>();
+    for id in preset_ids() { arr.push(preset_spec(id)) };
+    Json.Arr(arr)
+}
+
+fn preset_has_id(id: str) -> bool {
+    for existing in preset_ids() { if existing == id { return true } };
+    false
+}
+
+fn normalize_preset_id(value: str) -> Option<str> {
+    let raw = to_lower(value.trim());
+    if preset_has_id(raw.clone()) { return Option.Some(raw) }
+    if raw == "compact" || raw == "small" || raw == "phone" { return Option.Some("compact-phone".clone()) }
+    if raw == "large" || raw == "max" || raw == "large-phone" { return Option.Some("large-phone".clone()) }
+    if raw == "ipad" || raw == "tablet" { return Option.Some("tablet".clone()) }
+    if raw == "pixel" || raw == "android" { return Option.Some("android".clone()) }
+    for id in preset_ids() {
+        if jstr(jget(preset_spec(id.clone()), "deviceId")) == raw { return Option.Some(id.clone()) }
+    };
+    Option.None
+}
+
+fn preset_for_device_id(device_id: str) -> Option<Json> {
+    for id in preset_ids() {
+        let spec = preset_spec(id);
+        if jstr(jget(spec.clone(), "deviceId")) == device_id { return Option.Some(spec) }
+    };
+    Option.None
+}
+
+fn preset_device_of(id: str) -> str {
+    jstr(jget(preset_spec(id), "deviceId"))
+}
+
+fn device_input_id(input: [u8]) -> str {
+    let raw = data_str(input).trim().clone();
+    if raw.len() > 0u64 && raw.byte(0u64) == 123u8 {
+        let obj = parse_json_bytes(std.bytes.of_str(raw.clone()));
+        let id = jget(obj, "id");
+        if !(id is .Null) { return jstr(id) }
+        return "";
+    };
+    if raw.len() >= 2u64 && raw.byte(0u64) == 34u8 {
+        let parsed = parse_json_bytes(std.bytes.of_str(raw.clone()));
+        return jstr(parsed);
+    };
+    raw
+}
+
+fn resolve_device_preset_json(input: [u8]) -> Json {
+    let raw = data_str(input).trim().clone();
+    let preset_id = normalize_preset_id(raw.clone());
+    let preset = if preset_id is .Some(id) {
+        Option.Some(preset_spec(id))
+    } else {
+        preset_for_device_id(device_input_id(input))
+    };
+    if preset is .None { return Json.Null }
+    let spec = preset.unwrap_or(preset_spec("compact-phone"));
+    let device_id = jstr(jget(spec.clone(), "deviceId"));
+    let device = lookup_device(device_id);
+    if device is .None { return Json.Null }
+    let pairs = jobj_new();
+    jput(mut pairs, "preset", spec);
+    jput(mut pairs, "device", device.unwrap_or(Json.Null));
+    Json.Obj(pairs)
+}
+
+fn device_num(obj: Json, key: str) -> f64 {
+    jnum(jget(obj, key))
+}
+
+fn signed_delta(value: f64) -> str {
+    let rounded = js_round(value * 10.0) / 10.0;
+    let prefix = if rounded > 0.0 { "+" } else { "" };
+    "${prefix}${js_num_to_str(rounded)}"
+}
+
+fn safe_obj_from_display(display: Json) -> Json {
+    let pairs = jobj_new();
+    jput(mut pairs, "top", Json.Num(device_num(display.clone(), "top")));
+    jput(mut pairs, "right", Json.Num(device_num(display.clone(), "right")));
+    jput(mut pairs, "bottom", Json.Num(device_num(display.clone(), "bottom")));
+    jput(mut pairs, "left", Json.Num(device_num(display, "left")));
+    Json.Obj(pairs)
+}
+
+fn endpoint_from_device(device: Json, display: Json) -> Json {
+    let pairs = jobj_new();
+    jput(mut pairs, "id", jget(device.clone(), "id"));
+    jput(mut pairs, "name", jget(device.clone(), "name"));
+    jput(mut pairs, "os", jget(device.clone(), "os"));
+    jput(mut pairs, "width", Json.Num(device_num(display.clone(), "width")));
+    jput(mut pairs, "height", Json.Num(device_num(display.clone(), "height")));
+    jput(mut pairs, "px", Json.Num(device_num(display.clone(), "px")));
+    jput(mut pairs, "py", Json.Num(device_num(display.clone(), "py")));
+    jput(mut pairs, "safe", safe_obj_from_display(display));
+    Json.Obj(pairs)
+}
+
+fn compute_device_preset_delta_json(from_json: [u8], from_display_json: [u8], to_json: [u8], to_display_json: [u8]) -> Json {
+    let from_device = parse_json_bytes(from_json);
+    let from_display = parse_json_bytes(from_display_json);
+    let to_device = parse_json_bytes(to_json);
+    let to_display = parse_json_bytes(to_display_json);
+    let vw = device_num(to_display.clone(), "width") - device_num(from_display.clone(), "width");
+    let vh = device_num(to_display.clone(), "height") - device_num(from_display.clone(), "height");
+    let vpx = device_num(to_display.clone(), "px") - device_num(from_display.clone(), "px");
+    let vpy = device_num(to_display.clone(), "py") - device_num(from_display.clone(), "py");
+    let st = device_num(to_display.clone(), "top") - device_num(from_display.clone(), "top");
+    let sr = device_num(to_display.clone(), "right") - device_num(from_display.clone(), "right");
+    let sb = device_num(to_display.clone(), "bottom") - device_num(from_display.clone(), "bottom");
+    let sl = device_num(to_display.clone(), "left") - device_num(from_display.clone(), "left");
+    let unit = if jstr(jget(to_device.clone(), "os")) == "ios" { "pt" } else { "dp" };
+    let safe_parts = Vec.new<str>();
+    let sides = ["top", "right", "bottom", "left"];
+    let svalues = [st, sr, sb, sl];
+    for i in 0..4u64 {
+        let value = svalues[i];
+        if std.f64.abs(value) > 0.001 {
+            safe_parts.push("${sides[i]} ${signed_delta(value)}${unit}");
+        }
+    };
+    let summary = "${jstr(jget(from_device.clone(), "name"))} → ${jstr(jget(to_device.clone(), "name"))} · viewport ${signed_delta(vw)}×${signed_delta(vh)}${unit}";
+    if safe_parts.len() > 0u64 {
+        summary.push(" · safe area ");
+        summary.push(join_strings(safe_parts, ", "));
+    } else {
+        summary.push(" · safe area unchanged");
+    };
+    let viewport = jobj_new();
+    jput(mut viewport, "width", Json.Num(vw));
+    jput(mut viewport, "height", Json.Num(vh));
+    jput(mut viewport, "px", Json.Num(vpx));
+    jput(mut viewport, "py", Json.Num(vpy));
+    jput(mut viewport, "widthDelta", Json.Num(vw));
+    jput(mut viewport, "heightDelta", Json.Num(vh));
+    jput(mut viewport, "pxDelta", Json.Num(vpx));
+    jput(mut viewport, "pyDelta", Json.Num(vpy));
+    let safe_area = jobj_new();
+    jput(mut safe_area, "top", Json.Num(st));
+    jput(mut safe_area, "right", Json.Num(sr));
+    jput(mut safe_area, "bottom", Json.Num(sb));
+    jput(mut safe_area, "left", Json.Num(sl));
+    jput(mut safe_area, "topDelta", Json.Num(st));
+    jput(mut safe_area, "rightDelta", Json.Num(sr));
+    jput(mut safe_area, "bottomDelta", Json.Num(sb));
+    jput(mut safe_area, "leftDelta", Json.Num(sl));
+    let vp_delta = jobj_new();
+    jput(mut vp_delta, "width", Json.Num(vw));
+    jput(mut vp_delta, "height", Json.Num(vh));
+    jput(mut vp_delta, "px", Json.Num(vpx));
+    jput(mut vp_delta, "py", Json.Num(vpy));
+    let sa_delta = jobj_new();
+    jput(mut sa_delta, "top", Json.Num(st));
+    jput(mut sa_delta, "right", Json.Num(sr));
+    jput(mut sa_delta, "bottom", Json.Num(sb));
+    jput(mut sa_delta, "left", Json.Num(sl));
+    let result = jobj_new();
+    jput(mut result, "from", endpoint_from_device(from_device, from_display));
+    jput(mut result, "to", endpoint_from_device(to_device, to_display));
+    jput(mut result, "viewport", Json.Obj(viewport));
+    jput(mut result, "safeArea", Json.Obj(safe_area));
+    jput(mut result, "viewportDelta", Json.Obj(vp_delta));
+    jput(mut result, "safeAreaDelta", Json.Obj(sa_delta));
+    jput(mut result, "unit", jstr_json(unit));
+    jput(mut result, "summary", jstr_json(summary));
+    Json.Obj(result)
+}
+
+fn preset_display_json(input: [u8]) -> Json {
+    let id = device_input_id(input);
+    let pairs = jobj_new();
+    if id == "iphone-se-3" {
+        jput(mut pairs, "width", Json.Num(375.0)); jput(mut pairs, "height", Json.Num(667.0));
+        jput(mut pairs, "px", Json.Num(750.0)); jput(mut pairs, "py", Json.Num(1334.0));
+        jput(mut pairs, "panelWidth", Json.Num(750.0)); jput(mut pairs, "panelHeight", Json.Num(1334.0));
+        jput(mut pairs, "scale", Json.Num(2.0)); jput(mut pairs, "top", Json.Num(20.0));
+        jput(mut pairs, "right", Json.Num(0.0)); jput(mut pairs, "bottom", Json.Num(0.0));
+        jput(mut pairs, "left", Json.Num(0.0)); jput(mut pairs, "radius", Json.Num(0.0));
+        jput(mut pairs, "pad", jbool_json(false)); jput(mut pairs, "landscape", jbool_json(false));
+        jput(mut pairs, "open", jbool_json(false)); jput(mut pairs, "rotated", jbool_json(false));
+        jput(mut pairs, "hinges", Json.Num(0.0)); jput(mut pairs, "angle", Json.Num(0.0));
+        return Json.Obj(pairs);
+    } else if id == "iphone-15-pro-max" {
+        jput(mut pairs, "width", Json.Num(430.0)); jput(mut pairs, "height", Json.Num(932.0));
+        jput(mut pairs, "px", Json.Num(1290.0)); jput(mut pairs, "py", Json.Num(2796.0));
+        jput(mut pairs, "panelWidth", Json.Num(1290.0)); jput(mut pairs, "panelHeight", Json.Num(2796.0));
+        jput(mut pairs, "scale", Json.Num(3.0)); jput(mut pairs, "top", Json.Num(59.0));
+        jput(mut pairs, "right", Json.Num(0.0)); jput(mut pairs, "bottom", Json.Num(34.0));
+        jput(mut pairs, "left", Json.Num(0.0)); jput(mut pairs, "radius", Json.Num(55.0));
+        jput(mut pairs, "pad", jbool_json(false)); jput(mut pairs, "landscape", jbool_json(false));
+        jput(mut pairs, "open", jbool_json(false)); jput(mut pairs, "rotated", jbool_json(false));
+        jput(mut pairs, "hinges", Json.Num(0.0)); jput(mut pairs, "angle", Json.Num(0.0));
+        return Json.Obj(pairs);
+    } else if id == "ipad-air-11" {
+        jput(mut pairs, "width", Json.Num(820.0)); jput(mut pairs, "height", Json.Num(1180.0));
+        jput(mut pairs, "px", Json.Num(1640.0)); jput(mut pairs, "py", Json.Num(2360.0));
+        jput(mut pairs, "panelWidth", Json.Num(1640.0)); jput(mut pairs, "panelHeight", Json.Num(2360.0));
+        jput(mut pairs, "scale", Json.Num(2.0)); jput(mut pairs, "top", Json.Num(24.0));
+        jput(mut pairs, "right", Json.Num(0.0)); jput(mut pairs, "bottom", Json.Num(20.0));
+        jput(mut pairs, "left", Json.Num(0.0)); jput(mut pairs, "radius", Json.Num(18.0));
+        jput(mut pairs, "pad", jbool_json(true)); jput(mut pairs, "landscape", jbool_json(false));
+        jput(mut pairs, "open", jbool_json(false)); jput(mut pairs, "rotated", jbool_json(false));
+        jput(mut pairs, "hinges", Json.Num(0.0)); jput(mut pairs, "angle", Json.Num(0.0));
+        return Json.Obj(pairs);
+    } else if id == "pixel-7" {
+        jput(mut pairs, "width", Json.Num(411.0)); jput(mut pairs, "height", Json.Num(914.0));
+        jput(mut pairs, "px", Json.Num(1080.0)); jput(mut pairs, "py", Json.Num(2400.0));
+        jput(mut pairs, "panelWidth", Json.Num(1080.0)); jput(mut pairs, "panelHeight", Json.Num(2400.0));
+        jput(mut pairs, "scale", Json.Num(2.625)); jput(mut pairs, "dpi", Json.Num(420.0));
+        jput(mut pairs, "top", Json.Num(32.0)); jput(mut pairs, "right", Json.Num(0.0));
+        jput(mut pairs, "bottom", Json.Num(24.0)); jput(mut pairs, "left", Json.Num(0.0));
+        jput(mut pairs, "radius", Json.Num(32.0)); jput(mut pairs, "pad", jbool_json(false));
+        jput(mut pairs, "landscape", jbool_json(false)); jput(mut pairs, "open", jbool_json(false));
+        jput(mut pairs, "rotated", jbool_json(false)); jput(mut pairs, "hinges", Json.Num(0.0));
+        jput(mut pairs, "angle", Json.Num(0.0));
+        return Json.Obj(pairs);
+    };
+    Json.Null
+}
+
+fn default_prefs_json() -> Json {
+    let pairs = jobj_new();
+    jput(mut pairs, "theme", jstr_json("system"));
+    jput(mut pairs, "appearance", jstr_json("system"));
+    jput(mut pairs, "device", jstr_json(""));
+    jput(mut pairs, "devicePreset", jstr_json(""));
+    jput(mut pairs, "inspectorOpen", jbool_json(false));
+    jput(mut pairs, "inspectorTab", jstr_json("console"));
+    jput(mut pairs, "safeAreaOverlay", jbool_json(false));
+    jput(mut pairs, "visionFilter", jstr_json("none"));
+    Json.Obj(pairs)
+}
+
+fn normalize_workspace_preferences_json(input: Json) -> Json {
+    let source = if input is .Obj(_) { input } else { Json.Obj(jobj_new()) };
+    let raw_appearance_val = jget(source.clone(), "appearance");
+    let raw_appearance = if raw_appearance_val is .Null { jget(source.clone(), "theme") } else { raw_appearance_val };
+    let appearance = if raw_appearance is .Str(s) && (s == "light" || s == "dark" || s == "system") { s.clone() } else { "system".clone() };
+    let raw_tab_val = jget(source.clone(), "inspectorTab");
+    let raw_tab = to_lower(if raw_tab_val is .Null { "" } else { jstr(raw_tab_val) });
+    let inspector_tab = if raw_tab == "console" || raw_tab == "network" || raw_tab == "layout" || raw_tab == "performance" {
+        raw_tab.clone()
+    } else { "console".clone() };
+    let device_val = jget(source.clone(), "device");
+    let raw_device = if device_val is .Str(s) { s.trim().clone() } else { "" };
+    let valid_device = if !raw_device.is_empty() && is_known_device(raw_device.clone()) { raw_device.clone() } else { "".clone() };
+    let preset_val = jget(source.clone(), "devicePreset");
+    let raw_preset = if preset_val is .Null { "" } else { jstr(preset_val).trim().clone() };
+    let normalized_preset = normalize_preset_id(raw_preset);
+    let preset_id = if normalized_preset is .Some(id) {
+        id.clone()
+    } else if !valid_device.is_empty() {
+        let found = preset_for_device_id(valid_device.clone());
+        if found is .Some(spec) { jstr(jget(spec, "id")) } else { "".clone() }
+    } else { "".clone() };
+    let device = if !valid_device.is_empty() { valid_device }
+        else if !preset_id.is_empty() { preset_device_of(preset_id.clone()) }
+        else { "".clone() };
+    let inspector_open = if jget(source.clone(), "inspectorOpen") is .Bool(b) { b } else { false };
+    let safe_overlay = if jget(source.clone(), "safeAreaOverlay") is .Bool(b) { b } else { false };
+    let vis_val = jget(source.clone(), "visionFilter");
+    let vision = normalize_vision_filter(if vis_val is .Null { "" } else { jstr(vis_val) });
+    let pairs = jobj_new();
+    jput(mut pairs, "theme", jstr_json(appearance.clone()));
+    jput(mut pairs, "appearance", jstr_json(appearance));
+    jput(mut pairs, "device", jstr_json(device));
+    jput(mut pairs, "devicePreset", jstr_json(preset_id));
+    jput(mut pairs, "inspectorOpen", jbool_json(inspector_open));
+    jput(mut pairs, "inspectorTab", jstr_json(inspector_tab));
+    jput(mut pairs, "safeAreaOverlay", jbool_json(safe_overlay));
+    jput(mut pairs, "visionFilter", jstr_json(vision));
+    Json.Obj(pairs)
+}
+
+fn load_workspace_preferences_json(raw: [u8]) -> Json {
+    let text = data_str(raw).trim().clone();
+    if text.is_empty() { return default_prefs_json() }
+    let bytes = std.bytes.of_str(text.clone());
+    if !json_parse_valid(bytes) { return default_prefs_json() }
+    normalize_workspace_preferences_json(parse_json_bytes(bytes))
+}
+
+fn set_obj_field(obj: Json, key: str, value: Json) -> Json {
+    let pairs = if obj is .Obj(existing) { existing.clone() } else { jobj_new() };
+    jobj_set(mut pairs, key, value);
+    Json.Obj(pairs)
+}
+
+fn save_workspace_preferences_json(current_raw: [u8], patch_bytes: [u8]) -> Json {
+    let current = load_workspace_preferences_json(current_raw);
+    let patch = parse_json_bytes(patch_bytes);
+    let merged_raw_pairs = jobj_new();
+    if current is .Obj(pairs) {
+        for pair in pairs { jobj_set(mut merged_raw_pairs, pair.key.clone(), pair.val.clone()) };
+    };
+    if patch is .Obj(pairs) {
+        for pair in pairs { jobj_set(mut merged_raw_pairs, pair.key.clone(), pair.val.clone()) };
+    };
+    let merged = normalize_workspace_preferences_json(Json.Obj(merged_raw_pairs));
+    let patch_device = jget(patch.clone(), "device");
+    let patch_preset = jget(patch.clone(), "devicePreset");
+    let mut_merged = merged;
+    if js_truthy(patch_device.clone()) && !js_truthy(patch_preset.clone()) {
+        let preset_of = preset_for_device_id(jstr(jget(mut_merged.clone(), "device")));
+        let preset_id = if preset_of is .Some(spec) { jstr(jget(spec, "id")) } else { "".clone() };
+        mut_merged = set_obj_field(mut_merged, "devicePreset", jstr_json(preset_id));
+    };
+    if js_truthy(patch_preset.clone()) && !js_truthy(patch_device.clone()) {
+        let preset_opt = normalize_preset_id(jstr(jget(mut_merged.clone(), "devicePreset")));
+        if preset_opt is .Some(id) {
+            let device_id = preset_device_of(id);
+            mut_merged = set_obj_field(mut_merged, "device", jstr_json(device_id));
+        }
+    };
+    let merged_device = jget(mut_merged.clone(), "device");
+    let merged_preset = jget(mut_merged.clone(), "devicePreset");
+    if !js_truthy(merged_device) && js_truthy(merged_preset.clone()) {
+        let preset_opt = normalize_preset_id(jstr(merged_preset));
+        if preset_opt is .Some(id) {
+            let device_id = preset_device_of(id);
+            mut_merged = set_obj_field(mut_merged, "device", jstr_json(device_id));
+        }
+    };
+    mut_merged
+}
+
+fn has_workspace_preferences_bytes(raw: [u8]) -> bool {
+    let text = data_str(raw).trim().clone();
+    if text.is_empty() { return false }
+    let bytes = std.bytes.of_str(text.clone());
+    if !json_parse_valid(bytes) { return false }
+    let parsed = parse_json_bytes(bytes);
+    parsed is .Obj(_) || parsed is .Arr(_)
+}
+
+@export("device_presets")
+pub fn device_presets_export(mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(device_presets_json()))
+}
+
+@export("normalize_device_preset_id")
+pub fn normalize_device_preset_id(value: [u8], mut out: [u8]) -> u32 {
+    let result = normalize_preset_id(data_str(value));
+    if result is .Some(id) { write_str(mut out, id) } else { write_str(mut out, "") }
+}
+
+@export("device_preset_for_device")
+pub fn device_preset_for_device(device: [u8], mut out: [u8]) -> u32 {
+    let found = preset_for_device_id(device_input_id(device));
+    if found is .Some(spec) { write_str(mut out, json_compact(spec)) }
+    else { write_str(mut out, "null") }
+}
+
+@export("device_for_preset")
+pub fn device_for_preset(preset_or_device: [u8], mut out: [u8]) -> u32 {
+    let raw = data_str(preset_or_device).trim().clone();
+    let normalized = normalize_preset_id(raw.clone());
+    let device_id = if normalized is .Some(id) { preset_device_of(id) } else { raw };
+    let device = lookup_device(device_id);
+    if device is .Some(d) { write_str(mut out, jstr(jget(d, "id"))) }
+    else { write_str(mut out, "") }
+}
+
+@export("resolve_device_preset")
+pub fn resolve_device_preset(preset_or_device: [u8], mut out: [u8]) -> u32 {
+    let result = resolve_device_preset_json(preset_or_device);
+    write_str(mut out, json_compact(result))
+}
+
+@export("compute_device_preset_delta")
+pub fn compute_device_preset_delta(from_device: [u8], from_display: [u8], to_device: [u8], to_display: [u8], mut out: [u8]) -> u32 {
+    let result = compute_device_preset_delta_json(from_device, from_display, to_device, to_display);
+    write_str(mut out, json_compact(result))
+}
+
+@export("format_device_preset_delta")
+pub fn format_device_preset_delta(delta: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_json_bytes(delta);
+    write_str(mut out, jstr(jget(parsed, "summary")))
+}
+
+@export("preset_display")
+pub fn preset_display(device: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(preset_display_json(device)))
+}
+
+@export("workspace_preferences_key")
+pub fn workspace_preferences_key(mut out: [u8]) -> u32 {
+    write_str(mut out, "web-sim.workspace.v1")
+}
+
+@export("default_workspace_preferences")
+pub fn default_workspace_preferences(mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(default_prefs_json()))
+}
+
+@export("normalize_workspace_preferences")
+pub fn normalize_workspace_preferences(input: [u8], mut out: [u8]) -> u32 {
+    let result = normalize_workspace_preferences_json(parse_json_bytes(input));
+    write_str(mut out, json_compact(result))
+}
+
+@export("load_workspace_preferences")
+pub fn load_workspace_preferences(raw: [u8], mut out: [u8]) -> u32 {
+    let result = load_workspace_preferences_json(raw);
+    write_str(mut out, json_compact(result))
+}
+
+@export("save_workspace_preferences")
+pub fn save_workspace_preferences(current_raw: [u8], patch: [u8], mut out: [u8]) -> u32 {
+    let result = save_workspace_preferences_json(current_raw, patch);
+    write_str(mut out, json_compact(result))
+}
+
+@export("has_workspace_preferences")
+pub fn has_workspace_preferences(raw: [u8]) -> bool {
+    has_workspace_preferences_bytes(raw)
+}
+
+@export("clear_workspace_preferences")
+pub fn clear_workspace_preferences(mut out: [u8]) -> u32 {
+    write_str(mut out, "web-sim.workspace.v1")
+}
+// Pure marketing playground and capability matrix helpers ported from
+// site/site-tools.js.
+namespace site_studio_core;
+
+fn playground_device(key: str) -> Json {
+    let pairs = jobj_new();
+    if key == "duo" {
+        jput(mut pairs, "key", jstr_json("duo"));
+        jput(mut pairs, "label", jstr_json("iPhone Duo"));
+        jput(mut pairs, "fullLabel", jstr_json("iPhone Duo"));
+        jput(mut pairs, "sample", jstr_json("ios"));
+        jput(mut pairs, "frame", jstr_json("duo"));
+        jput(mut pairs, "poster", jstr_json("duo"));
+        jput(mut pairs, "posterAlt", jstr_json("Daylight weather forecast on unfolded iPhone Duo"));
+        jput(mut pairs, "engine", jstr_json("iOS · ARM64"));
+        jput(mut pairs, "foldable", jbool_json(true));
+    } else if key == "ipad" {
+        jput(mut pairs, "key", jstr_json("ipad"));
+        jput(mut pairs, "label", jstr_json("iPad"));
+        jput(mut pairs, "fullLabel", jstr_json("iPad Pro 11″"));
+        jput(mut pairs, "sample", jstr_json("ios"));
+        jput(mut pairs, "frame", jstr_json("ipad"));
+        jput(mut pairs, "poster", jstr_json("ipad"));
+        jput(mut pairs, "posterAlt", jstr_json("Daylight weather forecast on iPad"));
+        jput(mut pairs, "engine", jstr_json("iOS · ARM64"));
+        jput(mut pairs, "foldable", jbool_json(false));
+    } else if key == "pixel" {
+        jput(mut pairs, "key", jstr_json("pixel"));
+        jput(mut pairs, "label", jstr_json("Android Pixel"));
+        jput(mut pairs, "fullLabel", jstr_json("Pixel 10 Pro"));
+        jput(mut pairs, "sample", jstr_json("android"));
+        jput(mut pairs, "frame", jstr_json("dial"));
+        jput(mut pairs, "poster", jstr_json("dial"));
+        jput(mut pairs, "posterAlt", jstr_json("Focus Dial timer on Android Pixel"));
+        jput(mut pairs, "engine", jstr_json("Android · DEX"));
+        jput(mut pairs, "foldable", jbool_json(false));
+    } else {
+        jput(mut pairs, "key", jstr_json("iphone"));
+        jput(mut pairs, "label", jstr_json("iPhone"));
+        jput(mut pairs, "fullLabel", jstr_json("iPhone 18 Pro"));
+        jput(mut pairs, "sample", jstr_json("ios"));
+        jput(mut pairs, "frame", jstr_json("iphone"));
+        jput(mut pairs, "poster", jstr_json("iphone"));
+        jput(mut pairs, "posterAlt", jstr_json("Daylight weather forecast on iPhone"));
+        jput(mut pairs, "engine", jstr_json("iOS · ARM64"));
+        jput(mut pairs, "foldable", jbool_json(false));
+    };
+    Json.Obj(pairs)
+}
+
+fn playground_devices_json() -> Json {
+    let arr = Vec.new<Json>();
+    arr.push(playground_device("iphone"));
+    arr.push(playground_device("duo"));
+    arr.push(playground_device("ipad"));
+    arr.push(playground_device("pixel"));
+    Json.Arr(arr)
+}
+
+fn resolve_playground_device(value: str) -> str {
+    let key = to_lower(value.trim());
+    if key == "iphone" || key == "duo" || key == "ipad" || key == "pixel" { return key }
+    if key == "ios" || key == "apple" { return "iphone" }
+    if key == "fold" || key == "foldable" { return "duo" }
+    if key == "tablet" { return "ipad" }
+    if key == "android" || key == "dial" { return "pixel" }
+    "iphone"
+}
+
+fn playground_view_json(device_key: str, options_json: [u8]) -> Json {
+    let key = resolve_playground_device(device_key);
+    let device = playground_device(key);
+    let options = parse_json_bytes(options_json);
+    let foldable = jbool(jget(device.clone(), "foldable"));
+    let folded = if foldable { jbool(jget(options.clone(), "folded")) } else { false };
+    let rotated = jbool(jget(options.clone(), "rotated"));
+    let dark = jbool(jget(options.clone(), "dark"));
+    let frame = jstr(jget(device.clone(), "frame"));
+    let classes = "live-device phone ${frame}";
+    if rotated { classes.push(" is-rotated") };
+    if folded { classes.push(" is-folded") };
+    if dark { classes.push(" is-dark") };
+    let poster = jstr(jget(device.clone(), "poster"));
+    let engine = jstr(jget(device.clone(), "engine"));
+    let pairs = jobj_new();
+    jput(mut pairs, "key", jget(device.clone(), "key"));
+    jput(mut pairs, "label", jget(device.clone(), "label"));
+    jput(mut pairs, "fullLabel", jget(device.clone(), "fullLabel"));
+    jput(mut pairs, "sample", jget(device.clone(), "sample"));
+    jput(mut pairs, "frame", jget(device.clone(), "frame"));
+    jput(mut pairs, "poster", jget(device.clone(), "poster"));
+    jput(mut pairs, "posterAlt", jget(device.clone(), "posterAlt"));
+    jput(mut pairs, "engine", jget(device.clone(), "engine"));
+    jput(mut pairs, "foldable", jget(device.clone(), "foldable"));
+    jput(mut pairs, "folded", jbool_json(folded));
+    jput(mut pairs, "rotated", jbool_json(rotated));
+    jput(mut pairs, "frameClass", jstr_json(classes));
+    jput(mut pairs, "posterSrc", jstr_json("./art/${poster}.webp"));
+    jput(mut pairs, "posterAlt", jstr_json(jstr(jget(device.clone(), "posterAlt"))));
+    jput(mut pairs, "engineLabel", jstr_json("${engine}${if folded { " · Folded" } else { "" }}"));
+    jput(mut pairs, "foldButtonLabel", jstr_json(if folded { "Unfold" } else { "Fold" }));
+    jput(mut pairs, "showFold", jbool_json(foldable));
+    Json.Obj(pairs)
+}
+
+fn parse_playground_query_json(search: str) -> Json {
+    let params = parse_query_pairs(search);
+    let explicit = query_param_or_first(params.clone(), "device");
+    let app_param = query_param_or_first(params.clone(), "app");
+    let is_android_app = match app_param.clone() { .Some(v) if v == "android" => true, _ => false };
+    let device_input = if explicit is .Some(v) { v } else if is_android_app { "pixel".clone() } else { "iphone".clone() };
+    let key = resolve_playground_device(device_input);
+    let device = playground_device(key);
+    let fold_value = query_param_or_first(params.clone(), "fold");
+    let fold_lower = if fold_value is .Some(v) { to_lower(v.trim()) } else { "" };
+    let foldable = jbool(jget(device.clone(), "foldable"));
+    let folded = foldable && (fold_lower == "1" || fold_lower == "true" || fold_lower == "folded");
+    let profile_raw = query_param_or_first(params.clone(), "profile");
+    let profile = if profile_raw is .Some(v) {
+        if v == "iphone" || v == "duo" || v == "ipad" { Json.Str(v.clone()) } else { Json.Null }
+    } else { Json.Null };
+    let format_val = query_param_or_first(params.clone(), "format");
+    let format = if format_val is .Some(v) && v == "mcp" { "mcp" } else { "cli" };
+    let explicit_truthy = explicit is .Some(v) && !v.is_empty();
+    let app = if explicit_truthy { jstr(jget(device.clone(), "sample")) }
+        else if is_android_app { "android".clone() } else { "ios".clone() };
+    let pairs = jobj_new();
+    jput(mut pairs, "device", jstr_json(key));
+    jput(mut pairs, "folded", jbool_json(folded));
+    jput(mut pairs, "profile", profile);
+    jput(mut pairs, "format", jstr_json(format));
+    jput(mut pairs, "app", jstr_json(app));
+    Json.Obj(pairs)
+}
+
+fn has_whitespace_split(s: str) -> Vec<str> {
+    let out = Vec.new<str>();
+    let current = std.bytes.Bytes.new();
+    for i in 0..s.len() {
+        let c = s.byte(i);
+        if is_space_byte(c) {
+            if current.len() > 0u64 {
+                out.push(current.to_str() ?? "");
+                current.clear();
+            }
+        } else {
+            current.push_byte(c);
+        }
+    };
+    if current.len() > 0u64 { out.push(current.to_str() ?? "") };
+    out
+}
+
+fn array_contains_str(items: [str], needle: str) -> bool {
+    for item in items { if item == needle { return true } };
+    false
+}
+
+fn capability_matches_json(item: Json, options_json: Json) -> bool {
+    if item is .Null { return false }
+    let filter = to_lower(jstr(jget(options_json.clone(), "filter")));
+    if filter.is_empty() { filter = "all" };
+    let query = to_lower(jstr(jget(options_json.clone(), "query")).trim());
+    let filters = ["all", "ios", "android", "frameworks", "apps", "parity"];
+    if filter != "all" && array_contains_str(filters, filter) {
+        if filter == "ios" && !jbool(jget(item.clone(), "ios")) { return false }
+        else if filter == "android" && !jbool(jget(item.clone(), "android")) { return false }
+        else if filter == "frameworks" && jstr(jget(item.clone(), "category")) != "framework" { return false }
+        else if filter == "apps" && jstr(jget(item.clone(), "category")) != "real-app" { return false }
+        else if filter == "parity" && !(jbool(jget(item.clone(), "ios")) && jbool(jget(item.clone(), "android"))) { return false }
+    };
+    if query.is_empty() { return true }
+    let hay = std.bytes.Bytes.new();
+    let simple_fields = ["name", "category", "summary", "coverage"];
+    for field in simple_fields {
+        let value = jget(item.clone(), field);
+        if js_truthy(value.clone()) {
+            if hay.len() > 0u64 { hay.push_byte(32u8) };
+            hay.push_str(jstr(value));
+        }
+    };
+    let tags = jget(item.clone(), "tags");
+    if tags is .Arr(entries) {
+        for tag in entries {
+            if js_truthy(tag) {
+                if hay.len() > 0u64 { hay.push_byte(32u8) };
+                hay.push_str(jstr(tag));
+            }
+        };
+    };
+    let hay_lower = to_lower(hay.to_str() ?? "");
+    for term in has_whitespace_split(query) {
+        if !hay_lower.contains(term) { return false }
+    };
+    true
+}
+
+fn filter_capabilities_json(items_json: [u8], options_json: [u8]) -> Json {
+    let items = jarr_items(parse_json_bytes(items_json));
+    let options = parse_json_bytes(options_json);
+    let out = Vec.new<Json>();
+    for item in items {
+        if capability_matches_json(item.clone(), options.clone()) { out.push(item.clone()) };
+    };
+    Json.Arr(out)
+}
+
+@export("playground_devices")
+pub fn playground_devices_export(mut out: [u8]) -> u32 {
+    write_str(mut out, json_compact(playground_devices_json()))
+}
+
+@export("capability_filters")
+pub fn capability_filters_export(mut out: [u8]) -> u32 {
+    write_str(mut out, "all|ios|android|frameworks|apps|parity")
+}
+
+@export("resolve_playground_device")
+pub fn resolve_playground_device_export(value: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, resolve_playground_device(data_str(value)))
+}
+
+@export("toggle_fold")
+pub fn toggle_fold(folded: bool) -> bool { !folded }
+
+@export("playground_view")
+pub fn playground_view_export(device_key: [u8], options: [u8], mut out: [u8]) -> u32 {
+    let result = playground_view_json(data_str(device_key), options);
+    write_str(mut out, json_compact(result))
+}
+
+@export("parse_playground_query")
+pub fn parse_playground_query(search: [u8], mut out: [u8]) -> u32 {
+    let result = parse_playground_query_json(data_str(search));
+    write_str(mut out, json_compact(result))
+}
+
+@export("capability_matches")
+pub fn capability_matches(item: [u8], options: [u8]) -> bool {
+    capability_matches_json(parse_json_bytes(item), parse_json_bytes(options))
+}
+
+@export("filter_capabilities")
+pub fn filter_capabilities(items: [u8], options: [u8], mut out: [u8]) -> u32 {
+    let result = filter_capabilities_json(items, options);
+    write_str(mut out, json_compact(result))
+}
+// Pure Studio build preflight, query parsing, command palette, safe-area
+// inset, log entry and app metadata helpers ported from
+// studio/pages/studio-kit.mjs.
+namespace site_studio_core;
+
+struct BuildClass {
+    platform: str,
+    platform_label: str,
+    format: str,
+    format_label: str,
+}
+
+fn classify_build(name: str) -> Option<BuildClass> {
+    let lower = to_lower(name.trim());
+    if lower.is_empty() { return Option.None }
+    if lower.ends_with(".apk") {
+        return Option.Some(BuildClass { platform: "android", platform_label: "Android", format: "apk", format_label: "Android APK" })
+    }
+    if lower.ends_with(".ipa") {
+        return Option.Some(BuildClass { platform: "ios", platform_label: "iOS", format: "ipa", format_label: "iOS IPA" })
+    }
+    if lower.ends_with(".app.zip") {
+        return Option.Some(BuildClass { platform: "ios", platform_label: "iOS", format: "app.zip", format_label: ".app.zip" })
+    }
+    if lower.ends_with("-ios-unsigned.zip") {
+        return Option.Some(BuildClass { platform: "ios", platform_label: "iOS", format: "ios-unsigned", format_label: "-iOS-unsigned.zip" })
+    }
+    Option.None
+}
+
+fn classify_json(name: str) -> Json {
+    let found = classify_build(name);
+    if found is .Some(info) {
+        let pairs = jobj_new();
+        jput(mut pairs, "platform", jstr_json(info.platform));
+        jput(mut pairs, "platformLabel", jstr_json(info.platform_label));
+        jput(mut pairs, "format", jstr_json(info.format));
+        jput(mut pairs, "formatLabel", jstr_json(info.format_label));
+        return Json.Obj(pairs);
+    };
+    Json.Null
+}
+
+fn is_finite_f64(x: f64) -> bool {
+    x == x && x < 1.0e308 && x > -1.0e308
+}
+
+fn json_str_or_null(value: Json) -> Json {
+    if value is .Null { Json.Null } else { Json.Str(jstr(value)) }
+}
+
+fn inspect_build_json(name: str, size: f64) -> Json {
+    let valid_size = is_finite_f64(size) && size >= 0.0;
+    let size_num = if valid_size { Json.Num(size) } else { Json.Num(0.0) };
+    let human = if valid_size { format_bytes(size) } else { "—" };
+    let info = classify_build(name);
+    if info is .None {
+        let pairs = jobj_new();
+        jput(mut pairs, "ok", jbool_json(false));
+        jput(mut pairs, "name", jstr_json(name));
+        jput(mut pairs, "size", size_num);
+        jput(mut pairs, "validSize", jbool_json(valid_size));
+        jput(mut pairs, "humanSize", jstr_json(human));
+        jput(mut pairs, "platform", Json.Null);
+        jput(mut pairs, "platformLabel", jstr_json("Unknown"));
+        jput(mut pairs, "format", Json.Null);
+        jput(mut pairs, "formatLabel", jstr_json("Unsupported"));
+        jput(mut pairs, "limit", Json.Null);
+        jput(mut pairs, "limitLabel", jstr_json(""));
+        jput(mut pairs, "error", jstr_json("Choose an APK, IPA, .app.zip or -iOS-unsigned.zip build."));
+        return Json.Obj(pairs);
+    };
+    let cls = info.unwrap_or(BuildClass { platform: "", platform_label: "", format: "", format_label: "" });
+    let limit = if cls.platform == "android" { 536870912.0 } else { 134217728.0 };
+    let pairs = jobj_new();
+    let base_ok = valid_size && size > 0.0 && size <= limit;
+    let error = if !valid_size || size <= 0.0 {
+        "This file is empty or its size could not be read."
+    } else if size > limit {
+        "${cls.platform_label} builds must be ${format_bytes(limit)} or smaller; this file is ${format_bytes(size)}."
+    } else { "" };
+    jput(mut pairs, "ok", jbool_json(base_ok));
+    jput(mut pairs, "name", jstr_json(name));
+    jput(mut pairs, "size", size_num);
+    jput(mut pairs, "validSize", jbool_json(valid_size));
+    jput(mut pairs, "humanSize", jstr_json(human));
+    jput(mut pairs, "platform", jstr_json(cls.platform));
+    jput(mut pairs, "platformLabel", jstr_json(cls.platform_label));
+    jput(mut pairs, "format", jstr_json(cls.format));
+    jput(mut pairs, "formatLabel", jstr_json(cls.format_label));
+    jput(mut pairs, "limit", Json.Num(limit));
+    jput(mut pairs, "limitLabel", jstr_json(format_bytes(limit)));
+    if base_ok { jput(mut pairs, "error", Json.Null) } else { jput(mut pairs, "error", jstr_json(error)) };
+    Json.Obj(pairs)
+}
+
+fn device_list(devices_json: [u8]) -> Vec<Json> {
+    let parsed = parse_json_bytes(devices_json);
+    if parsed is .Arr(items) { return items.clone() }
+    Vec.new<Json>()
+}
+
+fn find_device_by_field(devices: Vec<Json>, field: str, raw: str) -> Option<str> {
+    for device in devices {
+        let value = jget(device.clone(), field);
+        if value is .Str(s) {
+            if to_lower(s) == raw { return Option.Some(jstr(jget(device.clone(), "id"))) }
+        } else if value is .Num(n) {
+            if js_num_to_str(n) == raw { return Option.Some(jstr(jget(device.clone(), "id"))) }
+        }
+    };
+    Option.None
+}
+
+fn resolve_device_value(value: str, devices: Vec<Json>) -> Option<str> {
+    let raw = to_lower(value.trim());
+    if raw.is_empty() { return Option.None }
+    let direct = find_device_by_field(devices.clone(), "id", raw);
+    if direct is .Some(id) { return Option.Some(id) };
+    let by_name = find_device_by_field(devices.clone(), "name", raw);
+    if by_name is .Some(id) { return Option.Some(id) };
+    let target = if raw == "iphone" || raw == "ios" || raw == "phone" { "iphone-18-pro" }
+        else if raw == "duo" || raw == "fold" || raw == "foldable" { "iphone-duo" }
+        else if raw == "android" || raw == "pixel" { "pixel-7" }
+        else { "" };
+    let is_alias = raw == "iphone" || raw == "ios" || raw == "phone" || raw == "duo" ||
+        raw == "fold" || raw == "foldable" || raw == "ipad" || raw == "tablet" ||
+        raw == "android" || raw == "pixel";
+    if !is_alias { return Option.None }
+    if !target.is_empty() {
+        for device in devices {
+            if jstr(jget(device, "id")) == target {
+                return Option.Some(target);
+            }
+        };
+    };
+    if raw == "ipad" || raw == "tablet" {
+        for device in devices {
+            let os = jstr(jget(device, "os"));
+            let name = jstr(jget(device, "name"));
+            if os == "ios" && to_lower(name).contains("ipad") {
+                return Option.Some(jstr(jget(device, "id")));
+            }
+        };
+        return Option.None;
+    };
+    if raw == "android" || raw == "pixel" {
+        for device in devices {
+            if jstr(jget(device, "os")) == "android" {
+                return Option.Some(jstr(jget(device, "id")));
+            }
+        };
+        return Option.None;
+    };
+    Option.None
+}
+
+fn pick_valid(params: Vec<QParam>, key: str, valid: [str]) -> Json {
+    let raw = query_param_or_first(params, key);
+    if raw is .Some(text) {
+        let value = to_lower(text.trim().clone());
+        if value.is_empty() { return Json.Null }
+        for item in valid {
+            if item == value { return Json.Str(value) };
+        };
+    };
+    Json.Null
+}
+
+fn query_param_or_first(params: Vec<QParam>, key: str) -> Option<str> {
+    for pair in params {
+        if pair.key == key { return Option.Some(pair.val.clone()) }
+    };
+    Option.None
+}
+
+fn valid_app_name(value: str) -> bool {
+    let n = value.len();
+    if n == 0u64 || n > 80u64 { return false }
+    for i in 0..n {
+        let c = value.byte(i);
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8;
+        if !ok { return false }
+    };
+    true
+}
+
+fn parse_studio_query_json(search: str, devices_json: [u8]) -> Json {
+    let params = parse_query_pairs(search);
+    let devices = device_list(devices_json);
+    let themes = ["light", "dark", "system"];
+    let orientations = ["portrait", "landscape"];
+    let tabs = ["tests", "inspect", "data", "info"];
+    let app_value = query_param_or_first(params.clone(), "app");
+    let app = if app_value is .Some(v) {
+        let trimmed = v.trim().clone();
+        if valid_app_name(trimmed) { Json.Str(trimmed) } else { Json.Null }
+    } else { Json.Null };
+    let device_raw = query_param_or_first(params.clone(), "device");
+    let device = if device_raw is .Some(v) {
+        let resolved = resolve_device_value(v, devices);
+        if resolved is .Some(id) { Json.Str(id) } else { Json.Null }
+    } else { Json.Null };
+    let device_param = if device_raw is .Some(v) {
+        let trimmed = v.trim().clone();
+        if trimmed.is_empty() { Json.Null } else { Json.Str(trimmed) }
+    } else { Json.Null };
+    let inspector_raw = query_param_or_first(params.clone(), "inspector");
+    let inspector = if inspector_raw is .Some(v) {
+        let raw = to_lower(v.trim());
+        if raw == "1" || raw == "true" || raw == "open" { Json.Bool(true) }
+        else if raw == "0" || raw == "false" || raw == "closed" { Json.Bool(false) }
+        else { Json.Null }
+    } else { Json.Null };
+    let pairs = jobj_new();
+    jput(mut pairs, "app", app);
+    jput(mut pairs, "device", device);
+    jput(mut pairs, "deviceParam", device_param);
+    jput(mut pairs, "theme", pick_valid(params.clone(), "theme", themes));
+    jput(mut pairs, "orientation", pick_valid(params.clone(), "orientation", orientations));
+    jput(mut pairs, "tab", pick_valid(params.clone(), "tab", tabs));
+    jput(mut pairs, "inspector", inspector);
+    Json.Obj(pairs)
+}
+
+fn state_to_param(state: Json, key: str) -> Option<str> {
+    let value = jget(state, key);
+    if value is .Str(s) {
+        if s.is_empty() { return Option.None }
+        return Option.Some(s.clone());
+    } else if value is .Bool(b) {
+        return Option.Some(if b { "true" } else { "false" });
+    } else if value is .Num(n) {
+        let text = js_num_to_str(n);
+        if text.is_empty() { return Option.None }
+        return Option.Some(text);
+    };
+    Option.None
+}
+
+fn shareable_studio_url_text(href: str, state_json: [u8]) -> str {
+    let state = parse_json_bytes(state_json);
+    let hash_at = href.find("#") ?? href.len();
+    let no_hash = if hash_at < href.len() { href[0..hash_at].clone() } else { href.clone() };
+    let q_at = no_hash.find("?") ?? no_hash.len();
+    let base = no_hash[0..q_at].clone();
+    let search = if q_at < no_hash.len() { no_hash[q_at..no_hash.len()].clone() } else { "" };
+    let params = parse_query_pairs(search);
+    let keys = ["device", "theme", "orientation", "tab", "app"];
+    for key in keys {
+        let value = state_to_param(state.clone(), key);
+        let updated = replace_query_param(params, key, value);
+        params = updated;
+    };
+    let inspector_on = jbool(jget(state.clone(), "inspector"));
+    let updated_inspector = if inspector_on {
+        replace_query_param(params, "inspector", Option.Some("open"))
+    } else {
+        replace_query_param(params, "inspector", Option.None)
+    };
+    let query = build_query(updated_inspector);
+    if query.is_empty() { base } else { "${base}?${query}" }
+}
+
+fn is_fuzzy_boundary(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 || c == 46u8 || c == 95u8 || c == 58u8 || c == 45u8
+}
+
+fn fuzzy_score(query: str, text: str) -> f64 {
+    let q = to_lower(query.trim());
+    let t = to_lower(text);
+    if q.is_empty() { return 0.0 }
+    if t.is_empty() { return -1.0 }
+    let direct = t.find(q) ?? t.len();
+    if direct < t.len() {
+        let boundary: f64 = if direct == 0u64 || is_fuzzy_boundary(t.byte(direct - 1u64)) { 8.0 } else { 0.0 };
+        return 1000.0 + boundary - direct.to_f64() * 2.0 - (t.len().to_f64() - q.len().to_f64()) * 0.1;
+    };
+    let score: f64 = 0.0;
+    let cursor = 0u64;
+    let previous: i64 = -2i64;
+    for qi in 0..q.len() {
+        let ch = q.byte(qi);
+        let found = find_byte_in(t, ch, cursor);
+        if found < 0i64 { return -1.0 };
+        let pos = found.to_u64();
+        score = score + 10.0;
+        if found == previous + 1i64 { score = score + 8.0 };
+        if pos == 0u64 || is_fuzzy_boundary(t.byte(pos - 1u64)) { score = score + 6.0 };
+        score = score - pos.to_f64() * 0.05;
+        previous = found;
+        cursor = pos + 1u64;
+    };
+    score
+}
+
+fn find_byte_in(text: str, ch: u8, from: u64) -> i64 {
+    let i = from;
+    while i < text.len() {
+        if text.byte(i) == ch { return i.to_i64() };
+        i = i + 1u64;
+    };
+    -1i64
+}
+
+fn js_truthy(value: Json) -> bool {
+    if value is .Null { false }
+    else if value is .Bool(b) { b }
+    else if value is .Num(n) { n != 0.0 && n == n }
+    else if value is .Str(s) { !s.is_empty() }
+    else { true }
+}
+
+fn command_score(command: Json, q: str) -> f64 {
+    let best: f64 = 0.0 - 1.0;
+    let fields = ["label", "detail", "group"];
+    for field in fields {
+        let value = jget(command.clone(), field);
+        if js_truthy(value.clone()) {
+            let s = fuzzy_score(q, jstr(value));
+            if s > best { best = s };
+        }
+    };
+    let keywords = jget(command, "keywords");
+    if keywords is .Arr(items) {
+        for item in items {
+            if js_truthy(item) {
+                let s = fuzzy_score(q, jstr(item));
+                if s > best { best = s };
+            }
+        };
+    };
+    best
+}
+
+struct ScoredCommand {
+    command: Json,
+    index: u64,
+    score: f64,
+}
+
+fn filter_commands_json(commands_json: [u8], query: str) -> Json {
+    let parsed = parse_json_bytes(commands_json);
+    let commands = jarr_items(parsed);
+    let q = query.trim().clone();
+    if q.is_empty() { return Json.Arr(commands) };
+    let scored = Vec.new<ScoredCommand>();
+    for i in 0..commands.len() {
+        let score = command_score(commands[i].clone(), q.clone());
+        if score >= 0.0 {
+            scored.push(ScoredCommand { command: commands[i].clone(), index: i, score });
+        }
+    };
+    // Stable insertion sort by score descending, original index ascending.
+    for i in 1..scored.len() {
+        let current = ScoredCommand { command: scored[i].command.clone(), index: scored[i].index, score: scored[i].score };
+        let j = i;
+        while j > 0u64 {
+            let prev = scored[j - 1u64].clone();
+            let swap = prev.score < current.score || (prev.score == current.score && prev.index > current.index);
+            if !swap { break };
+            scored[j] = ScoredCommand { command: prev.command.clone(), index: prev.index, score: prev.score };
+            j = j - 1u64;
+        };
+        scored[j] = current;
+    };
+    let out = Vec.new<Json>();
+    for entry in scored { out.push(entry.command.clone()) };
+    Json.Arr(out)
+}
+
+fn json_keywords(items: Vec<str>) -> Json {
+    let arr = Vec.new<Json>();
+    for item in items { if !item.is_empty() { arr.push(Json.Str(item.clone())) } };
+    Json.Arr(arr)
+}
+
+fn command_obj(id: str, group: str, label: str, detail: str, keywords: Vec<str>, action: str) -> Vec<Pair> {
+    let pairs = jobj_new();
+    jput(mut pairs, "id", jstr_json(id));
+    jput(mut pairs, "group", jstr_json(group));
+    jput(mut pairs, "label", jstr_json(label));
+    jput(mut pairs, "detail", jstr_json(detail));
+    jput(mut pairs, "keywords", json_keywords(keywords));
+    jput(mut pairs, "action", jstr_json(action));
+    pairs
+}
+
+fn build_palette_commands_json(options_json: [u8]) -> Json {
+    let options = parse_json_bytes(options_json);
+    let devices = jarr_items(jget(options.clone(), "devices"));
+    let appearance = jget(options.clone(), "appearance");
+    let rotated = js_truthy(jget(options.clone(), "rotated"));
+    let safe_grid = js_truthy(jget(options.clone(), "safeGrid"));
+    let layout_bounds = js_truthy(jget(options.clone(), "layoutBounds"));
+    let console_open = js_truthy(jget(options.clone(), "consoleOpen"));
+    let samples = jarr_items(jget(options.clone(), "samples"));
+    let has_app_false = jget(options.clone(), "hasApp") is .Bool(b) && !b;
+    let current_device = jstr(jget(options.clone(), "currentDeviceId"));
+    let list = Vec.new<Json>();
+
+    // rotate command
+    let rotate_label = if rotated { "Rotate to portrait" } else { "Rotate to landscape" };
+    let rotate_kw = Vec.new<str>();
+    rotate_kw.push("rotate"); rotate_kw.push("orientation"); rotate_kw.push("portrait"); rotate_kw.push("landscape");
+    list.push(Json.Obj(command_obj("rotate", "Device", rotate_label, "Orientation", rotate_kw, "rotate")));
+
+    let light_kw = Vec.new<str>();
+    light_kw.push("theme"); light_kw.push("light"); light_kw.push("appearance");
+    list.push(Json.Obj(command_obj("appearance:light", "Appearance", "App appearance: Light", "Appearance", light_kw, "appearance:light")));
+    let dark_kw = Vec.new<str>();
+    dark_kw.push("theme"); dark_kw.push("dark"); dark_kw.push("appearance");
+    list.push(Json.Obj(command_obj("appearance:dark", "Appearance", "App appearance: Dark", "Appearance", dark_kw, "appearance:dark")));
+    let sys_kw = Vec.new<str>();
+    sys_kw.push("theme"); sys_kw.push("system"); sys_kw.push("appearance");
+    list.push(Json.Obj(command_obj("appearance:system", "Appearance", "App appearance: System", "Appearance", sys_kw, "appearance:system")));
+
+    let grid_label = if safe_grid { "Hide safe-area grid" } else { "Show safe-area grid" };
+    let grid_kw = Vec.new<str>();
+    grid_kw.push("safe area"); grid_kw.push("grid"); grid_kw.push("inset"); grid_kw.push("notch");
+    list.push(Json.Obj(command_obj("safe-grid", "Inspector", grid_label, "Overlay", grid_kw, "safe-grid")));
+
+    let bounds_label = if layout_bounds { "Hide layout bounds" } else { "Show layout bounds" };
+    let bounds_kw = Vec.new<str>();
+    bounds_kw.push("bounds"); bounds_kw.push("layout"); bounds_kw.push("overlay");
+    list.push(Json.Obj(command_obj("layout-bounds", "Inspector", bounds_label, "Overlay", bounds_kw, "layout-bounds")));
+
+    let info_kw = Vec.new<str>();
+    info_kw.push("info"); info_kw.push("metadata"); info_kw.push("entitlements"); info_kw.push("bundle"); info_kw.push("sha");
+    list.push(Json.Obj(command_obj("panel:info", "Panels", "Open App Info drawer", "Bundle, SHA-256, ABI, entitlements", info_kw, "panel:info")));
+
+    let inspect_kw = Vec.new<str>();
+    inspect_kw.push("inspect"); inspect_kw.push("controls"); inspect_kw.push("elements"); inspect_kw.push("drawer");
+    list.push(Json.Obj(command_obj("panel:inspect", "Panels", "Open Inspector drawer", "Controls and text", inspect_kw, "panel:inspect")));
+
+    let data_kw = Vec.new<str>();
+    data_kw.push("data"); data_kw.push("storage"); data_kw.push("indexeddb");
+    list.push(Json.Obj(command_obj("panel:data", "Panels", "Open saved data panel", "Local storage", data_kw, "panel:data")));
+
+    let console_label = if console_open { "Hide console and network log" } else { "Show console and network log" };
+    let console_kw = Vec.new<str>();
+    console_kw.push("console"); console_kw.push("network"); console_kw.push("log"); console_kw.push("requests");
+    list.push(Json.Obj(command_obj("console", "Panels", console_label, "Mini drawer", console_kw, "console")));
+
+    let export_kw = Vec.new<str>();
+    export_kw.push("export"); export_kw.push("snapshot"); export_kw.push("save"); export_kw.push("json");
+    let export_pairs = command_obj("snapshot:export", "Data", "Export state snapshot", "Download JSON", export_kw, "snapshot:export");
+    jput(mut export_pairs, "requiresApp", jbool_json(true));
+    list.push(Json.Obj(export_pairs));
+
+    let import_kw = Vec.new<str>();
+    import_kw.push("import"); import_kw.push("snapshot"); import_kw.push("restore"); import_kw.push("json");
+    let import_pairs = command_obj("snapshot:import", "Data", "Import state snapshot", "Restore JSON", import_kw, "snapshot:import");
+    jput(mut import_pairs, "requiresApp", jbool_json(true));
+    list.push(Json.Obj(import_pairs));
+
+    let clear_kw = Vec.new<str>();
+    clear_kw.push("clear"); clear_kw.push("reset"); clear_kw.push("delete"); clear_kw.push("data");
+    let clear_pairs = command_obj("data:clear", "Data", "Clear app data", "Reset saved state", clear_kw, "data:clear");
+    jput(mut clear_pairs, "requiresApp", jbool_json(true));
+    list.push(Json.Obj(clear_pairs));
+
+    let share_kw = Vec.new<str>();
+    share_kw.push("copy"); share_kw.push("url"); share_kw.push("link"); share_kw.push("share");
+    list.push(Json.Obj(command_obj("share", "Share", "Copy shareable state link", "Device, theme, orientation, tab", share_kw, "share")));
+
+    for sample in samples {
+        let key = jstr(jget(sample.clone(), "key"));
+        let label_value = jget(sample.clone(), "label");
+        let label = if label_value is .Null { key.clone() } else { jstr(label_value) };
+        let file_value = jget(sample.clone(), "file");
+        let detail = if file_value is .Null { "Example build" } else { jstr(file_value) };
+        let kw = Vec.new<str>();
+        kw.push("app"); kw.push("example"); kw.push(key.clone());
+        if !detail.is_empty() && detail != "Example build" { kw.push(detail.clone()) };
+        // The JS filter removes missing/null file values, but includes an
+        // explicit empty string? filter(Boolean) removes empty strings too.
+        let file_kw = jget(sample.clone(), "file");
+        if js_truthy(file_kw) { if !kw.contains(jstr(jget(sample.clone(), "file"))) { kw.push(jstr(jget(sample.clone(), "file"))) } };
+        list.push(Json.Obj(command_obj("app:${key}", "Examples", "Open ${label}", detail, kw, "app:${key}")));
+    };
+
+    for device in devices {
+        let id = jstr(jget(device.clone(), "id"));
+        let name = jstr(jget(device.clone(), "name"));
+        let raw_os = jstr(jget(device.clone(), "os"));
+        let os_label = if raw_os == "android" { "Android" } else { "iOS" };
+        let family = jstr(jget(device.clone(), "family"));
+        let detail = if !family.is_empty() { "${os_label} · ${family}" } else { os_label.clone() };
+        let kw = Vec.new<str>();
+        kw.push("device"); kw.push(id.clone()); kw.push(name.clone());
+        if !family.is_empty() { kw.push(family.clone()) };
+        if !raw_os.is_empty() { kw.push(raw_os.clone()) };
+        kw.push(os_label);
+        let pairs = command_obj("device:${id}", "Devices", "Switch to ${name}", detail, kw, "device:${id}");
+        jput(mut pairs, "current", jbool_json(id == current_device));
+        list.push(Json.Obj(pairs));
+    };
+
+    if has_app_false {
+        let filtered = Vec.new<Json>();
+        for item in list {
+            let requires_app = jget(item.clone(), "requiresApp");
+            if !(requires_app is .Bool(b) && b) { filtered.push(item.clone()) };
+        };
+        return Json.Arr(filtered);
+    };
+    Json.Arr(list)
+}
+
+fn clamp_inset(value: Json) -> f64 {
+    let n = jnum(value);
+    if is_finite_f64(n) && n > 0.0 { n } else { 0.0 }
+}
+
+fn inset_pct(value: f64, span: f64) -> f64 {
+    if span != 0.0 {
+        let ratio = value / span * 100.0;
+        if ratio < 100.0 { ratio } else { 100.0 }
+    } else { 0.0 }
+}
+
+fn safe_area_insets_json(display_json: [u8]) -> Json {
+    let display = parse_json_bytes(display_json);
+    let width_num = jnum(jget(display.clone(), "width"));
+    let height_num = jnum(jget(display.clone(), "height"));
+    let width = if width_num != 0.0 && width_num == width_num { width_num } else { 0.0 };
+    let height = if height_num != 0.0 && height_num == height_num { height_num } else { 0.0 };
+    let top = clamp_inset(jget(display.clone(), "top"));
+    let right = clamp_inset(jget(display.clone(), "right"));
+    let bottom = clamp_inset(jget(display.clone(), "bottom"));
+    let left = clamp_inset(jget(display.clone(), "left"));
+    let gesture_top = clamp_inset(jget(display.clone(), "gestureTop"));
+    let gesture_bottom = clamp_inset(jget(display.clone(), "gestureBottom"));
+    let percentages = jobj_new();
+    jput(mut percentages, "top", Json.Num(inset_pct(top, height)));
+    jput(mut percentages, "bottom", Json.Num(inset_pct(bottom, height)));
+    jput(mut percentages, "left", Json.Num(inset_pct(left, width)));
+    jput(mut percentages, "right", Json.Num(inset_pct(right, width)));
+    let pairs = jobj_new();
+    jput(mut pairs, "width", Json.Num(width));
+    jput(mut pairs, "height", Json.Num(height));
+    jput(mut pairs, "top", Json.Num(top));
+    jput(mut pairs, "right", Json.Num(right));
+    jput(mut pairs, "bottom", Json.Num(bottom));
+    jput(mut pairs, "left", Json.Num(left));
+    jput(mut pairs, "gestureTop", Json.Num(gesture_top));
+    jput(mut pairs, "gestureBottom", Json.Num(gesture_bottom));
+    jput(mut pairs, "percentages", Json.Obj(percentages));
+    Json.Obj(pairs)
+}
+
+fn network_kind(raw: str) -> bool {
+    let lower = to_lower(raw);
+    lower == "network" || lower == "request" || lower == "http" || lower == "fetch" ||
+        lower == "xhr" || lower == "openurl" || lower == "websocket" || lower == "resource"
+}
+
+fn describe_data(data: Json) -> str {
+    if data is .Str(s) { return s.clone() }
+    if data is .Obj(pairs) {
+        let message = jget(data.clone(), "message");
+        if message is .Str(s) { return s.clone() }
+        let url_value = jget(data.clone(), "url");
+        if url_value is .Str(url) {
+            let method_value = jget(data.clone(), "method");
+            let method = if method_value is .Str(m) { to_upper(m) } else { "GET" };
+            let status_value = jget(data.clone(), "status");
+            let status = if status_value is .Null { "" } else { " · ${jstr(status_value)}" };
+            return "${method} ${url}${status}";
+        };
+        return json_compact(data);
+    };
+    if data is .Null { return "" }
+    if data is .Bool(b) { return if b { "true" } else { "false" } }
+    if data is .Num(n) { return js_num_to_str(n) }
+    ""
+}
+
+fn make_log_entry_json(kind: str, data_json: [u8], time: f64) -> Json {
+    let raw_kind = if kind.is_empty() { "log".clone() } else { kind.clone() };
+    let data = parse_json_bytes(data_json);
+    let data_is_obj = data is .Obj(_);
+    let data_url_is_str = jget(data.clone(), "url") is .Str(_);
+    let network = network_kind(raw_kind) || (data_is_obj && data_url_is_str);
+    let channel = if network { "network" } else { "console" };
+    let title = raw_kind.clone();
+    let detail = "";
+    let lower_kind = to_lower(raw_kind);
+    if lower_kind == "openurl" {
+        if data_is_obj && data_url_is_str {
+            let url = jstr(jget(data.clone(), "url"));
+            let handled = jget(data.clone(), "handled");
+            let blocked = handled is .Bool(b) && !b;
+            detail = "${url}${if blocked { " · blocked" } else { "" }}";
+        } else {
+            detail = describe_data(data.clone());
+        };
+        title = "openURL";
+    } else if network && data_is_obj && data_url_is_str {
+        let method_value = jget(data.clone(), "method");
+        let method = if js_truthy(method_value.clone()) { to_upper(jstr(method_value)) } else { "GET" };
+        let status_value = jget(data.clone(), "status");
+        let status = if status_value is .Null { "" } else { " ${jstr(status_value)}" };
+        title = "${method}${status}";
+        let url = jstr(jget(data.clone(), "url"));
+        let source_value = jget(data.clone(), "source");
+        let source = if js_truthy(source_value) { " · ${jstr(source_value)}" } else { "" };
+        detail = "${url}${source}";
+    } else {
+        let level = jget(data.clone(), "level");
+        if level is .Str(s) { title = s.clone() };
+        detail = describe_data(data.clone());
+    };
+    if detail.len() > 240u64 {
+        detail = detail[0..239u64].clone();
+        detail.push("…");
+    };
+    let title_cut = if title.len() > 60u64 { title[0..60u64].clone() } else { title };
+    let time_val = if time == time && time != 0.0 { time } else { 0.0 };
+    let pairs = jobj_new();
+    jput(mut pairs, "channel", jstr_json(channel));
+    jput(mut pairs, "kind", jstr_json(raw_kind));
+    jput(mut pairs, "title", jstr_json(title_cut));
+    jput(mut pairs, "detail", jstr_json(detail));
+    jput(mut pairs, "time", Json.Num(time_val));
+    Json.Obj(pairs)
+}
+
+fn filter_log_entries_json(entries_json: [u8], filter: str) -> Json {
+    let entries = jarr_items(parse_json_bytes(entries_json));
+    if filter == "console" || filter == "network" {
+        let out = Vec.new<Json>();
+        for entry in entries {
+            if jstr(jget(entry.clone(), "channel")) == filter { out.push(entry.clone()) };
+        };
+        return Json.Arr(out);
+    };
+    Json.Arr(entries)
+}
+
+fn truthy_str(value: Json) -> str {
+    if js_truthy(value.clone()) { jstr(value) } else { "" }
+}
+
+fn json_string_array(items: Vec<Json>) -> Vec<str> {
+    let out = Vec.new<str>();
+    for item in items { out.push(jstr(item)) };
+    out
+}
+
+fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out = "";
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sep) };
+        out.push(items[i]);
+    };
+    out
+}
+
+fn row_json(key: str, value: str) -> Json {
+    let pairs = jobj_new();
+    jput(mut pairs, "key", jstr_json(key));
+    jput(mut pairs, "value", jstr_json(value));
+    Json.Obj(pairs)
+}
+
+fn format_version(app: Json) -> str {
+    let version = if js_truthy(jget(app.clone(), "version")) { jstr(jget(app.clone(), "version")) } else { "" };
+    let build = if js_truthy(jget(app.clone(), "build")) { jstr(jget(app.clone(), "build")) } else { "" };
+    if !version.is_empty() && !build.is_empty() {
+        "${version} (${build})"
+    } else if !version.is_empty() {
+        version
+    } else if !build.is_empty() {
+        build
+    } else {
+        "Unknown"
+    }
+}
+
+fn build_app_metadata_json(app_json: [u8], context_json: [u8]) -> Json {
+    let app = parse_json_bytes(app_json);
+    let context = parse_json_bytes(context_json);
+    let raw_info = jget(app.clone(), "android");
+    let info = if raw_info is .Obj(_) { raw_info } else { Json.Obj(jobj_new()) };
+    let targets = jarr_items(jget(app.clone(), "targets"));
+    let ctx_platform = jget(context.clone(), "platform");
+    let ctx_device = jget(context.clone(), "device");
+    let device_os = jget(ctx_device.clone(), "os");
+    let engine_value = jget(app.clone(), "engine");
+    let platform = if js_truthy(ctx_platform.clone()) {
+        jstr(ctx_platform)
+    } else if js_truthy(device_os.clone()) {
+        jstr(device_os)
+    } else if jstr(engine_value.clone()) == "APK" {
+        "android"
+    } else {
+        "ios"
+    };
+    let platform_label = if platform == "android" { "Android" } else { "iOS" };
+    let raw_archive = jget(context.clone(), "archive");
+    let archive = if raw_archive is .Obj(_) { raw_archive } else { Json.Obj(jobj_new()) };
+    let archive_name_val = jget(archive.clone(), "name");
+    let app_title = jget(app.clone(), "title");
+    let album_name = if js_truthy(archive_name_val.clone()) { jstr(archive_name_val) }
+        else if js_truthy(app_title.clone()) { jstr(app_title) }
+        else { "Unknown" };
+    let archive_size_json = jget(archive.clone(), "size");
+    let archive_size = if archive_size_json is .Num(n) && is_finite_f64(n) { format_bytes(n) } else { "Unknown" };
+    let hashes = jget(app.clone(), "hashes");
+    let digest_raw = jget(archive.clone(), "sha256");
+    let digest = if js_truthy(digest_raw.clone()) { jstr(digest_raw) }
+        else if js_truthy(jget(app.clone(), "revision")) { jstr(jget(app.clone(), "revision")) }
+        else if js_truthy(jget(hashes.clone(), "ipa")) { jstr(jget(hashes.clone(), "ipa")) }
+        else if js_truthy(jget(hashes.clone(), "appZip")) { jstr(jget(hashes.clone(), "appZip")) }
+        else if js_truthy(jget(hashes.clone(), "apk")) { jstr(jget(hashes.clone(), "apk")) }
+        else { "" };
+    let bundle_raw = jget(app.clone(), "bundle");
+    let bundle = if js_truthy(bundle_raw.clone()) { jstr(bundle_raw) }
+        else if js_truthy(jget(app.clone(), "id")) { jstr(jget(app.clone(), "id")) }
+        else { "Unknown" };
+    let binary = if platform == "android" {
+        let dex_raw = jget(info.clone(), "dexCount");
+        let dex = if dex_raw is .Null { "1" } else { jstr(dex_raw) };
+        let natives_raw = jget(info.clone(), "nativeLibraries");
+        let natives = if js_truthy(natives_raw.clone()) {
+            let n = jnum(natives_raw.clone());
+            let word = if natives_raw is .Num(v) && v == 1.0 { "native lib" } else { "native libs" };
+            "${jstr(natives_raw)} ${word}"
+        } else { "No native libraries" };
+        "DEX ×${dex} · ${natives}"
+    } else {
+        let parts = Vec.new<str>();
+        for target in targets.clone() {
+            let name = jstr(target);
+            if name != "ios" && name != "wasm" {
+                parts.push(if name == "arm64" { "ARM64" } else { name });
+            }
+        };
+        let joined = join_strings(parts, ", ");
+        let base = if joined.is_empty() { "ARM64" } else { joined };
+        let wasm = false;
+        for target in targets.clone() {
+            if jstr(target) == "wasm" { wasm = true };
+        };
+        "${base}${if wasm { " · WebAssembly" } else { "" }}"
+    };
+    let files_value = jget(app.clone(), "files");
+    let has_files = files_value is .Arr(_);
+    let file_count = if has_files {
+        let items = jarr_items(files_value);
+        items.len()
+    } else { 0u64 };
+    let asset_parts = Vec.new<str>();
+    if has_files {
+        asset_parts.push("${file_count} file${if file_count == 1u64 { "" } else { "s" }}");
+    };
+    if platform == "android" {
+        let dex_raw = jget(info.clone(), "dexCount");
+        let dex = if dex_raw is .Null { "1" } else { jstr(dex_raw) };
+        asset_parts.push("${dex} DEX");
+        let natives_raw = jget(info.clone(), "nativeLibraries");
+        if !(natives_raw is .Null) {
+            asset_parts.push("${jstr(natives_raw)} native libraries");
+        };
+        let perms_raw = jget(info.clone(), "permissions");
+        if js_truthy(perms_raw.clone()) {
+            let count = if perms_raw is .Arr(items) { items.len() }
+                else if perms_raw is .Str(s) { s.len() }
+                else { 0u64 };
+            asset_parts.push("${count} permissions");
+        };
+    } else {
+        if !(jget(app.clone(), "libraries") is .Null) {
+            asset_parts.push("${jstr(jget(app.clone(), "libraries"))} linked libraries");
+        };
+        if !(jget(app.clone(), "imports") is .Null) {
+            asset_parts.push("${jstr(jget(app.clone(), "imports"))} imports");
+        };
+        if js_truthy(jget(hashes.clone(), "resources")) {
+            asset_parts.push("resource catalog");
+        };
+    };
+    if asset_parts.len() == 0u64 { asset_parts.push("No extracted assets reported") };
+    let assets_joined = join_strings(asset_parts, " · ");
+
+    let rows = Vec.new<Json>();
+    rows.push(row_json("Bundle / package ID", bundle));
+    rows.push(row_json("Version", format_version(app.clone())));
+    let engine_str = truthy_str(engine_value.clone());
+    rows.push(row_json("Platform", "${platform_label}${if !engine_str.is_empty() { " · ${engine_str}" } else { "" }}"));
+    rows.push(row_json("Archive", album_name.clone()));
+    rows.push(row_json("Archive size", archive_size.clone()));
+    rows.push(row_json("SHA-256", if digest.is_empty() { "Unknown" } else { digest.clone() }));
+    rows.push(row_json("Binary slice / ABI", binary.clone()));
+    rows.push(row_json("Extracted assets", assets_joined));
+
+    let entitlements = Vec.new<Json>();
+    let declared = if jget(app.clone(), "entitlements") is .Null { jget(info.clone(), "entitlements") } else { jget(app.clone(), "entitlements") };
+    if declared is .Arr(items) && items.len() > 0u64 {
+        for item in items {
+            if item is .Str(s) {
+                entitlements.push(row_json(s.clone(), "Declared"));
+            } else if item is .Obj(_) {
+                let key_val = jget(item.clone(), "key");
+                let name_val = jget(item.clone(), "name");
+                let key = if !(key_val is .Null) { jstr(key_val) }
+                    else if !(name_val is .Null) { jstr(name_val) }
+                    else { "Entitlement" };
+                let value_val = jget(item.clone(), "value");
+                let desc_val = jget(item.clone(), "description");
+                let value = if !(value_val is .Null) { jstr(value_val) }
+                    else if !(desc_val is .Null) { jstr(desc_val) }
+                    else { "Declared" };
+                entitlements.push(row_json(key, value));
+            }
+        };
+    } else if declared is .Obj(pairs) {
+        for pair in pairs {
+            entitlements.push(row_json(pair.key.clone(), jstr(pair.val.clone())));
+        };
+    };
+
+    if platform == "android" {
+        let perms_raw = jget(info.clone(), "permissions");
+        let perms = if perms_raw is .Arr(items) { json_string_array(items) } else { Vec.new<str>() };
+        let perm_value = if perms.len() > 0u64 { join_strings(perms, ", ") } else { "None declared" };
+        entitlements.push(row_json("Permissions", perm_value));
+        entitlements.push(row_json("Internet access", if js_truthy(jget(info.clone(), "internet")) { "Declared (disabled offline in Studio)" } else { "Not declared" }));
+        entitlements.push(row_json("Cleartext / network security", if js_truthy(jget(info.clone(), "networkSecurityConfig")) { "Custom policy" } else { "Default" }));
+        let target_val = jget(info.clone(), "target");
+        let target_sdk = if target_val is .Null { "Unknown" } else { "API ${jstr(target_val)}" };
+        entitlements.push(row_json("Target SDK", target_sdk));
+        if js_truthy(jget(info.clone(), "activity")) {
+            entitlements.push(row_json("Launch activity", jstr(jget(info.clone(), "activity"))));
+        };
+        let compose = js_truthy(jget(info.clone(), "compose"));
+        let unity = js_truthy(jget(info.clone(), "unity"));
+        let splits = js_truthy(jget(info.clone(), "requiresSplits"));
+        if compose || unity || splits {
+            let traits = Vec.new<str>();
+            if compose { traits.push("Compose") };
+            if unity { traits.push("Unity") };
+            if splits { traits.push("Split APK") };
+            entitlements.push(row_json("Build traits", join_strings(traits, " · ")));
+        };
+    } else {
+        let declared_keys = Vec.new<str>();
+        if declared is .Arr(items) {
+            for item in items { declared_keys.push(jstr(item)) };
+        } else if declared is .Obj(pairs) {
+            for pair in pairs { declared_keys.push(pair.key.clone()) };
+        };
+        let declared_value = if declared_keys.len() > 0u64 { join_strings(declared_keys, ", ") } else { "None declared in archive manifest" };
+        entitlements.push(row_json("Entitlements", declared_value));
+        let target_names = json_string_array(targets.clone());
+        entitlements.push(row_json("Targets", if target_names.len() > 0u64 { join_strings(target_names, ", ") } else { "ios" }));
+        let minimum = jget(app.clone(), "minimum");
+        if !(minimum is .Null) { entitlements.push(row_json("Minimum iOS", jstr(minimum))) };
+        let build = jget(app.clone(), "build");
+        if !(build is .Null) { entitlements.push(row_json("Build number", jstr(build))) };
+        if js_truthy(jget(app.clone(), "landscapeOnly")) {
+            entitlements.push(row_json("Orientation", "Landscape only"));
+        };
+    };
+
+    let summary = jobj_new();
+    jput(mut summary, "bundle", jstr_json(bundle));
+    jput(mut summary, "platform", jstr_json(platform));
+    jput(mut summary, "platformLabel", jstr_json(platform_label));
+    jput(mut summary, "archiveName", jstr_json(album_name));
+    jput(mut summary, "archiveSize", jstr_json(archive_size));
+    jput(mut summary, "digest", jstr_json(digest));
+    jput(mut summary, "binary", jstr_json(binary));
+    if has_files { jput(mut summary, "assetCount", Json.Num(file_count.to_f64())) }
+    else { jput(mut summary, "assetCount", Json.Null) };
+
+    let result = jobj_new();
+    jput(mut result, "rows", Json.Arr(rows));
+    jput(mut result, "entitlements", Json.Arr(entitlements));
+    jput(mut result, "summary", Json.Obj(summary));
+    Json.Obj(result)
+}
+
+// ---- Exported Wasm ABI ------------------------------------------------ //
+
+@export("classify_build_name")
+pub fn classify_build_name(name: [u8], mut out: [u8]) -> u32 {
+    let result = classify_json(data_str(name));
+    write_str(mut out, json_compact(result))
+}
+
+@export("inspect_build_file")
+pub fn inspect_build_file(name: [u8], size: f64, mut out: [u8]) -> u32 {
+    let result = inspect_build_json(data_str(name), size);
+    write_str(mut out, json_compact(result))
+}
+
+@export("parse_studio_query")
+pub fn parse_studio_query(search: [u8], devices: [u8], mut out: [u8]) -> u32 {
+    let result = parse_studio_query_json(data_str(search), devices);
+    write_str(mut out, json_compact(result))
+}
+
+@export("shareable_studio_url")
+pub fn shareable_studio_url(href: [u8], state: [u8], mut out: [u8]) -> u32 {
+    let result = shareable_studio_url_text(data_str(href), state);
+    write_str(mut out, result)
+}
+
+@export("fuzzy_score")
+pub fn fuzzy_score_export(query: [u8], text: [u8]) -> f64 {
+    fuzzy_score(data_str(query), data_str(text))
+}
+
+@export("filter_commands")
+pub fn filter_commands(commands: [u8], query: [u8], mut out: [u8]) -> u32 {
+    let result = filter_commands_json(commands, data_str(query));
+    write_str(mut out, json_compact(result))
+}
+
+@export("build_palette_commands")
+pub fn build_palette_commands(options: [u8], mut out: [u8]) -> u32 {
+    let result = build_palette_commands_json(options);
+    write_str(mut out, json_compact(result))
+}
+
+@export("safe_area_insets")
+pub fn safe_area_insets(display: [u8], mut out: [u8]) -> u32 {
+    let result = safe_area_insets_json(display);
+    write_str(mut out, json_compact(result))
+}
+
+@export("make_log_entry")
+pub fn make_log_entry(kind: [u8], data: [u8], time: f64, mut out: [u8]) -> u32 {
+    let result = make_log_entry_json(data_str(kind), data, time);
+    write_str(mut out, json_compact(result))
+}
+
+@export("filter_log_entries")
+pub fn filter_log_entries(entries: [u8], filter: [u8], mut out: [u8]) -> u32 {
+    let result = filter_log_entries_json(entries, data_str(filter));
+    write_str(mut out, json_compact(result))
+}
+
+@export("build_app_metadata")
+pub fn build_app_metadata(app: [u8], context: [u8], mut out: [u8]) -> u32 {
+    let result = build_app_metadata_json(app, context);
+    write_str(mut out, json_compact(result))
+}
+
+@export("build_limit_ios")
+pub fn build_limit_ios() -> u64 { 134217728u64 }
+
+@export("build_limit_android")
+pub fn build_limit_android() -> u64 { 536870912u64 }
+
+@export("studio_tabs")
+pub fn studio_tabs(mut out: [u8]) -> u32 { write_str(mut out, "tests|inspect|data|info") }
+
+@export("studio_themes")
+pub fn studio_themes(mut out: [u8]) -> u32 { write_str(mut out, "light|dark|system") }
+
+@export("studio_orientations")
+pub fn studio_orientations(mut out: [u8]) -> u32 { write_str(mut out, "portrait|landscape") }
+
+@export("format_bytes")
+pub fn format_bytes_export(bytes: f64, mut out: [u8]) -> u32 {
+    write_str(mut out, format_bytes(bytes))
+}
+// Pure frame-jank math, breakdown and CSV/JSON export helpers ported from
+// web/performance.ts.
+namespace site_studio_core;
+
+const JANK16_MS: f64 = 16.7;
+const JANK33_MS: f64 = 33.3;
+const BUDGET_MS: f64 = 1000.0 / 60.0;
+
+fn jank_counts_for(samples: Vec<f64>) -> (u64, u64) {
+    let over16 = 0u64;
+    let over33 = 0u64;
+    for raw in samples {
+        if is_finite_f64(raw) && raw >= 0.0 {
+            if raw > JANK16_MS { over16 = over16 + 1u64 };
+            if raw > JANK33_MS { over33 = over33 + 1u64 };
+        }
+    };
+    (over16, over33)
+}
+
+fn jank_counts_json(samples: Vec<f64>) -> Json {
+    let counts = jank_counts_for(samples);
+    let pairs = jobj_new();
+    jput(mut pairs, "jank16Frames", Json.Num(counts.0.to_f64()));
+    jput(mut pairs, "jank33Frames", Json.Num(counts.1.to_f64()));
+    jput(mut pairs, "over16Frames", Json.Num(counts.0.to_f64()));
+    jput(mut pairs, "over33Frames", Json.Num(counts.1.to_f64()));
+    Json.Obj(pairs)
+}
+
+fn pct_of_total(value: f64, total: f64) -> f64 {
+    if total > 0.0 { js_round2((value / total) * 100.0) } else { 0.0 }
+}
+
+fn frame_breakdown_json(samples: Vec<f64>, budget_ms: f64) -> Json {
+    let budget = if is_finite_f64(budget_ms) && budget_ms > 0.0 { budget_ms } else { BUDGET_MS };
+    let total_ms = 0.0;
+    let guest_ms = 0.0;
+    let paint_ms = 0.0;
+    let idle_ms = 0.0;
+    let frames = 0u64;
+    for raw in samples.clone() {
+        let dt = raw;
+        if is_finite_f64(dt) && dt >= 0.0 {
+            frames = frames + 1u64;
+            let paint_f = dt * 0.25;
+            let paint = if paint_f < 4.0 { paint_f } else { 4.0 };
+            let guest = if dt - paint > 0.0 { dt - paint } else { 0.0 };
+            let idle = if budget - dt > 0.0 { budget - dt } else { 0.0 };
+            guest_ms = guest_ms + guest;
+            paint_ms = paint_ms + paint;
+            idle_ms = idle_ms + idle;
+            let active = if dt > budget { dt } else { budget };
+            total_ms = total_ms + active;
+        }
+    };
+    let guest_pct = if frames > 0u64 { pct_of_total(guest_ms, total_ms) } else { 0.0 };
+    let paint_pct = if frames > 0u64 { pct_of_total(paint_ms, total_ms) } else { 0.0 };
+    let idle_pct = if frames > 0u64 {
+        let remainder = 100.0 - guest_pct - paint_pct;
+        if remainder > 0.0 { js_round2(remainder) } else { 0.0 }
+    } else { 100.0 };
+    let jank = jank_counts_for(samples);
+    let pairs = jobj_new();
+    jput(mut pairs, "frames", Json.Num(frames.to_f64()));
+    jput(mut pairs, "budgetMs", Json.Num(js_round2(budget)));
+    jput(mut pairs, "totalMs", Json.Num(js_round2(total_ms)));
+    jput(mut pairs, "guestMs", Json.Num(js_round2(guest_ms)));
+    jput(mut pairs, "paintMs", Json.Num(js_round2(paint_ms)));
+    jput(mut pairs, "idleMs", Json.Num(js_round2(idle_ms)));
+    jput(mut pairs, "guestPct", Json.Num(guest_pct));
+    jput(mut pairs, "paintPct", Json.Num(paint_pct));
+    jput(mut pairs, "idlePct", Json.Num(idle_pct));
+    jput(mut pairs, "guest", Json.Num(guest_pct));
+    jput(mut pairs, "paint", Json.Num(paint_pct));
+    jput(mut pairs, "idle", Json.Num(idle_pct));
+    jput(mut pairs, "jank16Frames", Json.Num(jank.0.to_f64()));
+    jput(mut pairs, "jank33Frames", Json.Num(jank.1.to_f64()));
+    Json.Obj(pairs)
+}
+
+fn csv_escape(text: str) -> str {
+    let needs_quote = false;
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 || c == 44u8 || c == 13u8 || c == 10u8 { needs_quote = true };
+    };
+    if !needs_quote { return text.clone() }
+    let out = std.bytes.Bytes.new();
+    out.push_byte(34u8);
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { out.push_str("\"\"") } else { out.push_byte(c) };
+    };
+    out.push_byte(34u8);
+    out.to_str() ?? ""
+}
+
+fn csv_cell(value: Json) -> str {
+    if value is .Null { return "" }
+    if value is .Arr(items) {
+        let joined = "";
+        for i in 0..items.len() {
+            if i > 0u64 { joined.push("|") };
+            let item = items[i].clone();
+            if !(item is .Null) {
+                if item is .Str(s) { joined.push(s) } else { joined.push(jstr(item)) };
+            }
+        };
+        return csv_escape(joined);
+    };
+    if value is .Obj(_) { return csv_escape(json_compact(value)) }
+    if value is .Str(s) { return csv_escape(s.clone()) }
+    if value is .Bool(b) { return csv_escape(if b { "true" } else { "false" }) }
+    if value is .Num(n) { return csv_escape(js_num_to_str(n)) }
+    ""
+}
+
+fn performance_csv_text(report_json: [u8]) -> str {
+    let report = parse_json_bytes(report_json);
+    let columns = [
+        "timestamp", "app", "device", "runtime", "fps", "avgFrameMs", "p50FrameMs",
+        "p95FrameMs", "maxFrameMs", "jankFrames", "jank16Frames", "jank33Frames",
+        "longFrames", "droppedFrames", "totalFrames", "guestBytes", "jsHeapBytes", "history",
+    ];
+    let header = "";
+    for i in 0..columns.len() {
+        if i > 0u64 { header.push(",") };
+        header.push(columns[i]);
+    };
+    let row = "";
+    for i in 0..columns.len() {
+        if i > 0u64 { row.push(",") };
+        row.push(csv_cell(jget(report.clone(), columns[i])));
+    };
+    "${header}\r\n${row}\r\n"
+}
+
+fn build_performance_export_json(report_json: [u8], format: str, now_ms: f64) -> Json {
+    let normalized = if format == "csv" { "csv" } else { "json" };
+    let report = parse_json_bytes(report_json);
+    let timestamp_val = jget(report.clone(), "timestamp");
+    let stamp_source = if js_truthy(timestamp_val.clone()) { jstr(timestamp_val) } else { iso_timestamp(now_ms) };
+    let stamp = replace_stamp_chars(stamp_source);
+    let filename = "performance-${stamp}.${normalized}";
+    let mime = if normalized == "csv" { "text/csv" } else { "application/json" };
+    let content = if normalized == "csv" { performance_csv_text(report_json) } else { json_pretty(report) };
+    let pairs = jobj_new();
+    jput(mut pairs, "format", jstr_json(normalized));
+    jput(mut pairs, "filename", jstr_json(filename));
+    jput(mut pairs, "mimeType", jstr_json(mime));
+    jput(mut pairs, "content", jstr_json(content));
+    Json.Obj(pairs)
+}
+
+@export("frame_history_limit")
+pub fn frame_history_limit() -> u64 { 60u64 }
+
+@export("jank_frame_ms")
+pub fn jank_frame_ms() -> f64 { 20.0 }
+
+@export("long_frame_ms")
+pub fn long_frame_ms() -> f64 { 33.0 }
+
+@export("target_60fps_ms")
+pub fn target_60fps_ms() -> f64 { 16.6 }
+
+@export("target_30fps_ms")
+pub fn target_30fps_ms() -> f64 { 33.3 }
+
+@export("jank_16_7_ms")
+pub fn jank_16_7_ms() -> f64 { 16.7 }
+
+@export("jank_33_3_ms")
+pub fn jank_33_3_ms() -> f64 { 33.3 }
+
+@export("frame_budget_ms")
+pub fn frame_budget_ms() -> f64 { BUDGET_MS }
+
+@export("compute_jank_counts")
+pub fn compute_jank_counts(samples: [u8], mut out: [u8]) -> u32 {
+    let result = jank_counts_json(parse_number_list(samples));
+    write_str(mut out, json_compact(result))
+}
+
+@export("count_jank_frames")
+pub fn count_jank_frames(samples: [u8], mut out: [u8]) -> u32 {
+    let result = jank_counts_json(parse_number_list(samples));
+    write_str(mut out, json_compact(result))
+}
+
+@export("jank16_count")
+pub fn jank16_count(samples: [u8]) -> u64 {
+    jank_counts_for(parse_number_list(samples)).0
+}
+
+@export("jank33_count")
+pub fn jank33_count(samples: [u8]) -> u64 {
+    jank_counts_for(parse_number_list(samples)).1
+}
+
+@export("compute_frame_breakdown")
+pub fn compute_frame_breakdown(samples: [u8], budget_ms: f64, mut out: [u8]) -> u32 {
+    let result = frame_breakdown_json(parse_number_list(samples), budget_ms);
+    write_str(mut out, json_compact(result))
+}
+
+@export("frame_breakdown")
+pub fn frame_breakdown(samples: [u8], budget_ms: f64, mut out: [u8]) -> u32 {
+    let result = frame_breakdown_json(parse_number_list(samples), budget_ms);
+    write_str(mut out, json_compact(result))
+}
+
+@export("performance_csv")
+pub fn performance_csv(report: [u8], mut out: [u8]) -> u32 {
+    write_str(mut out, performance_csv_text(report))
+}
+
+@export("performance_json")
+pub fn performance_json(report: [u8], mut out: [u8]) -> u32 {
+    let parsed = parse_json_bytes(report);
+    write_str(mut out, json_pretty(parsed))
+}
+
+@export("build_performance_export")
+pub fn build_performance_export(report: [u8], format: [u8], now_ms: f64, mut out: [u8]) -> u32 {
+    let result = build_performance_export_json(report, data_str(format), now_ms);
+    write_str(mut out, json_compact(result))
+}

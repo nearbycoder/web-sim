@@ -1,0 +1,436 @@
+// Native Blood build driver replacing scripts/compile-blood.mjs.
+// Discovers Blood packages under blood/, compiles Wasm cdylib packages into
+// runtime/wasm/<name>.mjs wrappers, and native packages into dist/blood/<name>.
+namespace builder;
+
+pub struct BuildError {
+    pub message: str,
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        error => fail BuildError { message: "Cannot stat ${path}: ${error}" }
+    }
+}
+
+fn fs_read_text(path: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail BuildError { message: "Cannot read ${path}" },
+        std.Malformed { .. } => fail BuildError { message: "Invalid UTF-8 in ${path}" }
+    }
+}
+
+fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        error => fail BuildError { message: "Cannot read ${path}: ${error}" }
+    }
+}
+
+fn fs_write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        error => fail BuildError { message: "Cannot write ${path}: ${error}" }
+    }
+}
+
+fn fs_make_dir_all(path: str) -> () needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        error => fail BuildError { message: "Cannot create directory ${path}: ${error}" }
+    }
+}
+
+fn fs_remove_if_exists(path: str) -> () needs { std.sys.Fs } fails { BuildError } {
+    if fs_exists(path)? {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            error => fail BuildError { message: "Cannot remove ${path}: ${error}" }
+        }
+    }
+}
+
+fn fs_rename(from: str, to: str) -> () needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        error => fail BuildError { message: "Cannot rename ${from} to ${to}: ${error}" }
+    }
+}
+
+fn fs_resolve(path: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        error => fail BuildError { message: "Cannot resolve ${path}: ${error}" }
+    }
+}
+
+fn stdout_bytes(bytes: [u8]) -> () needs { std.sys.Stdio } fails { BuildError } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        error => fail BuildError { message: "Cannot write stdout: ${error}" }
+    }
+}
+
+fn stderr_bytes(bytes: [u8]) -> () needs { std.sys.Stdio } fails { BuildError } {
+    try {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    } catch {
+        error => fail BuildError { message: "Cannot write stderr: ${error}" }
+    }
+}
+
+fn stdout_line(text: str) -> () needs { std.sys.Stdio } fails { BuildError } {
+    stdout_bytes(std.bytes.of_str("${text}\n"))?
+}
+
+fn print_output(output: std.sys.Output) -> () needs { std.sys.Stdio } fails { BuildError } {
+    if !output.stdout.is_empty() {
+        stdout_bytes(std.bytes.of_str(output.stdout))?
+    };
+    if !output.stderr.is_empty() {
+        stderr_bytes(std.bytes.of_str(output.stderr))?
+    }
+}
+
+fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn run_command(program: str, args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { BuildError } {
+    let cmd = std.sys.command(program);
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    };
+    std.sys.in_dir(mut cmd, cwd);
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        error => fail BuildError { message: "Cannot run ${program}: ${error}" }
+    }
+}
+
+fn find_blood_binary() -> str needs { std.sys.Env, std.sys.Fs } fails { BuildError } {
+    if std.sys.Env.var("BLOOD_BIN") is .Some(value) {
+        if !value.is_empty() {
+            if value == "blood" || fs_exists(value)? {
+                return value.clone()
+            }
+        }
+    };
+    if std.sys.home_dir() is .Some(home) {
+        let candidate = "${home}/.blood/bin/blood";
+        if fs_exists(candidate)? {
+            return candidate
+        }
+    };
+    "blood"
+}
+
+fn package_name(manifest: str, fallback: str) -> str {
+    let cursor = 0u64;
+    while cursor < manifest.len() {
+        let found = manifest.find_from("name:", cursor) ?? manifest.len();
+        if found >= manifest.len() {
+            return fallback.clone()
+        };
+        let start = found + 5u64;
+        while start < manifest.len() {
+            let c = manifest.byte(start);
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                start = start + 1u64;
+            } else {
+                break
+            }
+        };
+        if start < manifest.len() && manifest.byte(start) == 34u8 {
+            let finish = start + 1u64;
+            while finish < manifest.len() && manifest.byte(finish) != 34u8 {
+                finish = finish + 1u64;
+            };
+            if finish < manifest.len() && finish > start + 1u64 {
+                return manifest[start + 1u64..finish].clone()
+            }
+        };
+        cursor = found + 5u64
+    };
+    fallback.clone()
+}
+
+fn count_newlines(text: str) -> u64 {
+    let count = 0u64;
+    for index in 0..text.len() {
+        if text.byte(index) == 10u8 {
+            count = count + 1u64
+        }
+    };
+    count
+}
+
+fn count_blood_lines_in(dir: str) -> u64 needs { std.sys.Fs } fails { BuildError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        error => fail BuildError { message: "Cannot list ${dir}: ${error}" }
+    };
+    let total = 0u64;
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            // Skip store metadata such as .blood/
+        } else {
+            match entry.kind {
+                .Dir => {
+                    total = total + count_blood_lines_in("${dir}/${entry.name}")?
+                },
+                .File => {
+                    if entry.name.ends_with(".blood") {
+                        let text = fs_read_text("${dir}/${entry.name}")?;
+                        total = total + count_newlines(text)
+                    }
+                },
+                _ => (),
+            }
+        }
+    };
+    total
+}
+
+fn list_package_names() -> Vec<str> needs { std.sys.Fs } fails { BuildError } {
+    let entries = try {
+        std.sys.Fs.list("blood")?
+    } catch {
+        error => fail BuildError { message: "Cannot list blood/: ${error}" }
+    };
+    let names = Vec.new<str>();
+    for entry in entries {
+        match entry.kind {
+            .Dir => {
+                if fs_exists("blood/${entry.name}/package.blood")? {
+                    names.push(entry.name.clone())
+                }
+            },
+            _ => (),
+        }
+    };
+    names.sort();
+    names
+}
+
+fn valid_package_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    };
+    let first = name.byte(0u64);
+    if !(first >= 97u8 && first <= 122u8) {
+        return false
+    };
+    for index in 1..name.len() {
+        let c = name.byte(index);
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8;
+        if !ok {
+            return false
+        }
+    };
+    true
+}
+
+fn contains_string(items: Vec<str>, wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    };
+    false
+}
+
+fn build_native(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+    let manifest = fs_read_text("${pkg_dir}/package.blood")?;
+    let pkg_name = package_name(manifest, name);
+    let out_path = "${root}/dist/blood/${name}";
+    if check {
+        let args = Vec.new<str>();
+        args.push("check");
+        let output = run_command(blood_bin, args, pkg_dir)?;
+        print_output(output)?;
+        if !exit_ok(output.status) {
+            fail BuildError { message: "blood check failed for ${name}" }
+        };
+        stdout_line("blood(native) ${name} · checked")?
+    } else {
+        let args = Vec.new<str>();
+        args.push("build");
+        args.push(pkg_name);
+        args.push("--release");
+        args.push("-o");
+        args.push(out_path);
+        let output = run_command(blood_bin, args, pkg_dir)?;
+        print_output(output)?;
+        if !exit_ok(output.status) {
+            fail BuildError { message: "blood build failed for ${name}" }
+        };
+        stdout_line("blood(native) ${name} · built -> dist/blood/${name}")?
+    }
+}
+
+fn build_wasm(blood_bin: str, root: str, check: bool, name: str, pkg_dir: str, abi_path: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+    let abi_text = fs_read_text(abi_path)?;
+    let abi = parse_abi(abi_text)?;
+    let manifest = fs_read_text("${pkg_dir}/package.blood")?;
+    let pkg_name = package_name(manifest, name);
+    let pid = std.sys.Process.pid();
+    let temp_wasm = "${root}/.work/blood-${name}.${pid}.wasm";
+    fs_make_dir_all("${root}/.work")?;
+    let args = Vec.new<str>();
+    args.push("build");
+    args.push(pkg_name);
+    args.push("--target");
+    args.push("wasm32-unknown-unknown");
+    args.push("--emit");
+    args.push("cdylib");
+    args.push("--release");
+    args.push("-o");
+    args.push(temp_wasm.clone());
+    let output = run_command(blood_bin, args, pkg_dir)?;
+    if !output.stderr.is_empty() {
+        stderr_bytes(std.bytes.of_str(output.stderr))?
+    };
+    if !exit_ok(output.status) {
+        fs_remove_if_exists(temp_wasm)?;
+        fail BuildError { message: "blood build failed for ${name}" }
+    };
+    let wasm_bytes = fs_read(temp_wasm)?;
+    fs_remove_if_exists(temp_wasm)?;
+    let wasm = parse_wasm(wasm_bytes)?;
+    for imported in wasm.imports {
+        if imported.module != "env" {
+            fail BuildError { message: "Blood module ${name} may only import from \"env\"" }
+        }
+    };
+    for imported in wasm.imports {
+        if !contains_string(abi.imports, imported.name) {
+            fail BuildError { message: "Blood module ${name} imports undeclared host symbol \"${imported.name}\"" }
+        }
+    };
+    for exported in abi.exports {
+        let wasm_name = if exported.has_wasm_name {
+            exported.wasm_name.clone()
+        } else {
+            exported.name.clone()
+        };
+        if !contains_string(wasm.function_exports, wasm_name) {
+            fail BuildError { message: "Blood module ${name} is missing declared export \"${wasm_name}\"" }
+        }
+    };
+    let out_name = if abi.output is .Some(value) {
+        value.clone()
+    } else {
+        name.clone()
+    };
+    let file = "runtime/wasm/${out_name}.mjs";
+    let encoded = std.enc.base64_str(wasm_bytes, std.enc.Base64.Standard);
+    let result = "// Generated from blood/${name}/ by scripts/compile-blood.mjs.\nimport { bloodModule } from '../blood-host.mjs'\nexport default bloodModule('${encoded}', ${abi.json})\n";
+    if check {
+        if !(fs_exists(file)?) {
+            fail BuildError { message: "Stale Blood Wasm module ${name}" }
+        };
+        let existing = fs_read_text(file)?;
+        if existing != result {
+            fail BuildError { message: "Stale Blood Wasm module ${name}" }
+        }
+    } else {
+        let temp_file = "${file}.${pid}";
+        fs_write_text(temp_file, result)?;
+        fs_rename(temp_file, file)?
+    };
+    stdout_line("blood(wasm) ${name} · ${wasm_bytes.len()} Wasm bytes, ${wasm.imports.len()} host imports")?
+}
+
+priv fn build_package(blood_bin: str, root: str, check: bool, native_only: bool, name: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+    if !valid_package_name(name) {
+        fail BuildError { message: "Invalid Blood package name: ${name}" }
+    };
+    let pkg_dir = "${root}/blood/${name}";
+    let abi_path = "${pkg_dir}/abi.json";
+    let has_abi = fs_exists(abi_path)?;
+    if has_abi && native_only {
+        return
+    };
+    if has_abi {
+        build_wasm(blood_bin, root, check, name, pkg_dir, abi_path)?
+    } else {
+        build_native(blood_bin, root, check, name, pkg_dir)?
+    }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BuildError } {
+    let args = std.os.args();
+    let check = false;
+    let native_only = false;
+    let list = false;
+    let requested = Vec.new<str>();
+    for arg in args {
+        if arg == "--check" {
+            check = true
+        } else if arg == "--native" {
+            native_only = true
+        } else if arg == "--list" {
+            list = true
+        } else if !arg.starts_with("--") {
+            requested.push(arg.clone())
+        }
+    };
+    if !(fs_exists("blood")?) {
+        stdout_line("No blood/ directory yet.")?;
+        return 0u8
+    };
+    let all_dirs = list_package_names()?;
+    if list {
+        if requested.len() > 0u64 {
+            for name in requested {
+                let kind = if fs_exists("blood/${name}/abi.json")? { "wasm" } else { "native" };
+                let lines = count_blood_lines_in("blood/${name}")?;
+                stdout_line("${kind} ${name} ${lines} lines")?
+            }
+        } else {
+            for name in all_dirs {
+                let kind = if fs_exists("blood/${name}/abi.json")? { "wasm" } else { "native" };
+                let lines = count_blood_lines_in("blood/${name}")?;
+                stdout_line("${kind} ${name} ${lines} lines")?
+            }
+        };
+        return 0u8
+    };
+    let dirs = if requested.len() > 0u64 { requested.clone() } else { all_dirs.clone() };
+    let root = fs_resolve(".")?;
+    let blood_bin = find_blood_binary()?;
+    fs_make_dir_all("${root}/runtime/wasm")?;
+    fs_make_dir_all("${root}/dist/blood")?;
+    for name in dirs {
+        build_package(blood_bin, root, check, native_only, name)?
+    };
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        run()?
+    } catch {
+        BuildError { message } => {
+            std.sys.Stdio.eprintln(message);
+            1u8
+        }
+    }
+}

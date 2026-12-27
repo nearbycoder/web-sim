@@ -1,0 +1,372 @@
+// Native Blood MCP server for Web Sim. Drop-in parity with agent/mcp.mjs:
+// line-delimited JSON-RPC 2.0 over stdio, 44 sim_* tools and 3 resources.
+namespace mcp;
+
+const SERVER_VERSION: str = "0.1.2";
+const DEFAULT_PORT: u16 = 4173u16;
+const INSTRUCTIONS: str = "Use sessions to find the running Web Sim tab. Use install with a local development IPA or Android APK path to add a build. If no tab is open, use open with a build and device. Call wait before inspecting the first frame. Coordinates exclude the bezel and start at the top left. Use inspect for accessible views or screenshot for Unity games. MCP resources web-sim://sessions, web-sim://devices and web-sim://active/tree expose live state.";
+
+fn vstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn vbool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn vnum(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+fn send_value(value: std.json.Value) needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.with_capacity(value.encode().len() + 1u64);
+    bytes.push_str(value.encode());
+    bytes.push_byte(10u8);
+    let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => () };
+}
+
+fn rpc_result(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let out = std.json.object();
+    out.push("jsonrpc", vstr("2.0"));
+    out.push("id", id);
+    out.push("result", result);
+    out.finish()
+}
+
+fn rpc_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let error = std.json.object();
+    error.push("code", std.json.Value.from_i64(code));
+    error.push("message", vstr(message));
+    let out = std.json.object();
+    out.push("jsonrpc", vstr("2.0"));
+    out.push("id", id);
+    out.push("error", error.finish());
+    out.finish()
+}
+
+fn text_block(text: str) -> std.json.Value {
+    let block = std.json.object();
+    block.push("type", vstr("text"));
+    block.push("text", vstr(text));
+    block.finish()
+}
+
+fn image_block(data: str) -> std.json.Value {
+    let block = std.json.object();
+    block.push("type", vstr("image"));
+    block.push("data", vstr(data));
+    block.push("mimeType", vstr("image/png"));
+    block.finish()
+}
+
+fn tool_error(text: str) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>();
+    std.buf.push(mut items, text_block(text));
+    let result = std.json.object();
+    result.push("content", std.json.Value.List { items });
+    result.push("isError", vbool(true));
+    result.finish()
+}
+
+fn tool_success(payload: std.json.Value, image: Option<str>, failed: bool) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>();
+    std.buf.push(mut items, text_block(payload.encode()));
+    if image is .Some(data) {
+        std.buf.push(mut items, image_block(data));
+    };
+    let result = std.json.object();
+    result.push("content", std.json.Value.List { items });
+    if failed {
+        result.push("isError", vbool(true));
+    };
+    result.finish()
+}
+
+fn remote_call(command: str, args: std.json.Value, url: str, token: str, port: u16) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
+    let body = std.json.object();
+    body.push("name", vstr(command));
+    body.push("args", args);
+    request_control(url, token, port, body.finish().encode())
+}
+
+fn call_tool(tool: str, arguments: std.json.Value, url: str, token: str, port: u16) -> std.json.Value needs { std.sys.Host, std.sys.Process } {
+    if !tool.starts_with("sim_") || tool_schema_json(tool).is_empty() {
+        return tool_error("MCP error -32602: Tool ${tool} not found")
+    };
+    let validated = match validate_tool_args(tool, arguments) {
+        .Ok(value) => value,
+        .Err(message) => return tool_error("MCP error -32602: Input validation error: Invalid arguments for tool ${tool}: ${message}"),
+    };
+    let raw_command = tool[4u64..tool.len()].clone();
+    let command = if raw_command == "accessibility_audit" { "audit".clone() } else { raw_command };
+    let prepared = match prepare_args(command, validated) {
+        .Ok(value) => value,
+        .Err(message) => return tool_error(message),
+    };
+    if semantic_check(command, prepared) is .Some(message) {
+        return tool_error(message)
+    };
+    let result = match remote_call(command, prepared.clone(), url, token, port) {
+        .Ok(value) => value,
+        .Err(message) => return tool_error(message),
+    };
+    let payload = result.clone();
+    let png = if command == "screenshot" { screenshot_png(result) } else { "" };
+    if command == "screenshot" {
+        payload = match split_image_result(result) {
+            .Ok(value) => value,
+            .Err(message) => return tool_error(message),
+        };
+        if json_has_field(prepared, "compare") {
+            payload = match attach_comparison(prepared, payload, png) {
+                .Ok(value) => value,
+                .Err(message) => return tool_error(message),
+            };
+        };
+    };
+    if command == "record" {
+        payload = transform_record_result(payload);
+    };
+    let failed = (command == "assert" || command == "batch") && result_is_failure(payload);
+    let image: Option<str> = if command == "screenshot" { Option.Some(png) } else { Option.None };
+    tool_success(payload, image, failed)
+}
+
+fn resource_contents(uri: str, payload: std.json.Value) -> std.json.Value {
+    let content = std.json.object();
+    content.push("uri", vstr(uri));
+    content.push("mimeType", vstr("application/json"));
+    content.push("text", vstr(payload.encode()));
+    let items = std.buf.new<std.json.Value>();
+    std.buf.push(mut items, content.finish());
+    let result = std.json.object();
+    result.push("contents", std.json.Value.List { items });
+    result.finish()
+}
+
+fn read_resource(uri: str, url: str, token: str, port: u16) -> Result<std.json.Value, str> needs { std.sys.Host, std.sys.Process } {
+    if uri == "web-sim://sessions" {
+        let result = remote_call("sessions", empty_object(), url, token, port)?;
+        return .Ok(resource_contents(uri, result))
+    };
+    if uri == "web-sim://devices" {
+        let result = remote_call("devices", empty_object(), url, token, port)?;
+        return .Ok(resource_contents(uri, result))
+    };
+    if uri == "web-sim://active/tree" {
+        let session = std.sys.Env.var("WEB_SIM_SESSION") ?? "";
+        if session.is_empty() {
+            let sessions = remote_call("sessions", empty_object(), url, token, port)?;
+            if !sessions.is_array() {
+                return .Err("No connected tabs. Open Web Sim or use open.")
+            };
+            let items = match sessions { .List { items } => items, _ => return .Err("No connected tabs. Open Web Sim or use open.") };
+            let count = std.buf.len(items);
+            if count == 0u64 {
+                return .Err("No connected tabs. Open Web Sim or use open.")
+            };
+            if count > 1u64 {
+                return .Err("Specify WEB_SIM_SESSION to choose a tab for web-sim://active/tree.")
+            };
+            let first = std.buf.get(items, 0u64);
+            session = json_str_field(first, "session") ?? "";
+        };
+        let args = std.json.object();
+        args.push("session", vstr(session));
+        args.push("tree", vbool(true));
+        args.push("bounds", vbool(true));
+        let inspected = remote_call("inspect", args.finish(), url, token, port)?;
+        let payload = prepend_session(session, inspected);
+        return .Ok(resource_contents(uri, payload))
+    };
+    .Err("__NOT_FOUND__")
+}
+
+fn initialize_result(params: view std.json.Value) -> std.json.Value {
+    let version = match params.get_view("protocolVersion") {
+        .Some(field) => match field {
+            .Str { value } => value.clone(),
+            _ => "2025-06-18".clone(),
+        },
+        .None => "2025-06-18".clone(),
+    };
+    let tools_cap = std.json.object();
+    tools_cap.push("listChanged", vbool(true));
+    let resource_cap = std.json.object();
+    resource_cap.push("listChanged", vbool(true));
+    let capabilities = std.json.object();
+    capabilities.push("tools", tools_cap.finish());
+    capabilities.push("resources", resource_cap.finish());
+    let server_info = std.json.object();
+    server_info.push("name", vstr("web-sim"));
+    server_info.push("version", vstr(SERVER_VERSION));
+    let result = std.json.object();
+    result.push("protocolVersion", vstr(version));
+    result.push("capabilities", capabilities.finish());
+    result.push("serverInfo", server_info.finish());
+    result.push("instructions", vstr(INSTRUCTIONS));
+    result.finish()
+}
+
+fn tools_list_result() -> std.json.Value {
+    let text = "{\"tools\":${tools_json()}}";
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => empty_object()
+    }
+}
+
+fn resources_list_result() -> std.json.Value {
+    let text = "{\"resources\":${resources_list_json()}}";
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => empty_object()
+    }
+}
+
+fn handle_request(request: view std.json.Value, url: str, token: str, port: u16) needs { std.sys.Host, std.sys.Process } {
+    let id_view = request.get_view("id");
+    if id_view is .None { return };
+    let id = match id_view {
+        .Some(value) => value.to_owned(),
+        .None => std.json.Value.Null,
+    };
+    let method = match request.get_view("method") {
+        .Some(field) => match field {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    };
+    let params = request.get_view("params") ?? request;
+    if method == "initialize" {
+        let result = initialize_result(params);
+        send_value(rpc_result(id, result));
+        return
+    };
+    if method == "ping" {
+        send_value(rpc_result(id, empty_object()));
+        return
+    };
+    if method == "tools/list" {
+        send_value(rpc_result(id, tools_list_result()));
+        return
+    };
+    if method == "resources/list" {
+        send_value(rpc_result(id, resources_list_result()));
+        return
+    };
+    if method == "tools/call" {
+        let name = json_str_field(params, "name") ?? "";
+        let arguments = match params.get_view("arguments") {
+            .Some(value) => value.to_owned(),
+            .None => empty_object(),
+        };
+        let result = call_tool(name, arguments, url, token, port);
+        send_value(rpc_result(id, result));
+        return
+    };
+    if method == "resources/read" {
+        let uri = json_str_field(params, "uri") ?? "";
+        match read_resource(uri, url, token, port) {
+            .Ok(result) => send_value(rpc_result(id, result)),
+            .Err(message) => {
+                if message == "__NOT_FOUND__" {
+                    send_value(rpc_error(id, -32602, "MCP error -32602: Resource ${uri} not found"));
+                } else {
+                    send_value(rpc_error(id, -32603, message));
+                }
+            },
+        };
+        return
+    };
+    send_value(rpc_error(id, -32601, "Method not found"))
+}
+
+fn handle_line(line: str, url: str, token: str, port: u16) needs { std.sys.Host, std.sys.Process } {
+    let trimmed = line.trim();
+    if trimmed.is_empty() { return }
+    let request = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => {
+            send_value(rpc_error(std.json.Value.Null, -32700, "Parse error"));
+            return
+        },
+    };
+    handle_request(request, url, token, port)
+}
+
+fn parse_config() -> (str, str, u16) needs { std.sys.Host } {
+    let url = std.sys.Env.var("WEB_SIM_URL") ?? "";
+    let token = std.sys.Env.var("WEB_SIM_TOKEN") ?? "";
+    let port: u16 = DEFAULT_PORT;
+    let port_text = std.sys.Env.var("PORT") ?? "";
+    if !port_text.is_empty() {
+        port = try { std.num.parse_u16(port_text)? } catch { _ => DEFAULT_PORT };
+    };
+    let args = std.os.args();
+    let i = 0u64;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--url" && i + 1u64 < args.len() {
+            url = args[i + 1u64].clone();
+            i = i + 2u64;
+        } else if arg == "--token" && i + 1u64 < args.len() {
+            token = args[i + 1u64].clone();
+            i = i + 2u64;
+        } else if arg.starts_with("--url=") {
+            url = arg[6u64..arg.len()].clone();
+            i = i + 1u64;
+        } else if arg.starts_with("--token=") {
+            token = arg[8u64..arg.len()].clone();
+            i = i + 1u64;
+        } else {
+            i = i + 1u64;
+        }
+    };
+    (url, token, port)
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Process } {
+    let config = parse_config();
+    let url = config.0;
+    let token = config.1;
+    let port = config.2;
+    let inbox = std.bytes.Bytes.with_capacity(65536);
+    let running = true;
+    while running {
+        let got = try {
+            std.sys.Stdio.read_in(mut inbox)?
+        } catch {
+            _ => 0u64
+        };
+        if got == 0u64 {
+            running = false;
+        } else {
+            let at = 0u64;
+            let len = inbox.len();
+            let scanning = true;
+            while scanning && at < len {
+                let nl = std.bytes.find_byte(inbox, at, len, 10u8);
+                if nl >= len {
+                    scanning = false;
+                } else {
+                    let line = try { inbox.to_str_range(at, nl)? } catch { _ => "" };
+                    handle_line(line, url, token, port);
+                    at = nl + 1u64;
+                }
+            };
+            if at > 0u64 {
+                inbox.consume(at);
+            }
+        }
+    };
+    0u8
+}

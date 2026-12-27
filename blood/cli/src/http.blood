@@ -1,0 +1,341 @@
+// Minimal HTTP/1.1 client over TCP using Blood's std.sys.Net.
+namespace cli;
+
+pub struct HttpBad {
+    pub message: str,
+}
+
+pub struct Url {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub base_path: str,
+}
+
+pub struct HttpResponse {
+    pub status: u64,
+    pub body: Vec<u8>,
+}
+
+fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.new();
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8);
+        } else {
+            out.push_byte(c);
+        };
+    };
+    try { out.to_str()? } catch { _ => text.clone() }
+}
+
+pub fn url_encode(text: str) -> str {
+    let out = "";
+    let hex = "0123456789ABCDEF";
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        let safe = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8;
+        if safe {
+            out.push(text[i..i + 1u64].clone());
+        } else {
+            let hi = (c >> 4u8) & 15u8;
+            let lo = c & 15u8;
+            out.push("%");
+            out.push(hex[hi.to_u64()..hi.to_u64() + 1u64].clone());
+            out.push(hex[lo.to_u64()..lo.to_u64() + 1u64].clone());
+        };
+    };
+    out
+}
+
+pub fn parse_url(raw_in: str) -> Url fails { HttpBad } {
+    let raw = raw_in.trim();
+    if raw.starts_with("https://") {
+        fail HttpBad { message: "HTTPS control URLs are not supported by the native HTTP/1.1 client." }
+    };
+    if !raw.starts_with("http://") {
+        fail HttpBad { message: "Invalid Web Sim URL: $raw" }
+    };
+    let rest = raw[7..raw.len()].clone();
+    let slash = rest.find("/") ?? rest.len();
+    let authority = rest[0..slash].clone();
+    let path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" };
+    let norm_path = path;
+    while norm_path.ends_with("/") && norm_path.len() > 0u64 {
+        norm_path = norm_path[0..norm_path.len() - 1u64].clone();
+    };
+    if authority.is_empty() { fail HttpBad { message: "Invalid Web Sim URL: missing host." } }
+    let host_part = authority.clone();
+    let port_part = "";
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? authority.len();
+        if close >= authority.len() { fail HttpBad { message: "Invalid Web Sim URL: malformed IPv6 host." } }
+        host_part = authority[1..close].clone();
+        if close + 1u64 < authority.len() && authority.byte(close + 1u64) == 58u8 {
+            port_part = authority[close + 2u64..authority.len()].clone();
+        };
+    } else {
+        let colon = authority.find(":") ?? authority.len();
+        if colon < authority.len() {
+            host_part = authority[0..colon].clone();
+            port_part = authority[colon + 1u64..authority.len()].clone();
+        };
+    };
+    if host_part.is_empty() { fail HttpBad { message: "Invalid Web Sim URL: missing host." } }
+    let port = 80u16;
+    if !port_part.is_empty() {
+        let n = try { std.num.parse_u64(port_part)? } catch { _ => fail HttpBad { message: "Invalid Web Sim URL port: $port_part" } };
+        if n == 0u64 || n > 65535u64 { fail HttpBad { message: "Invalid Web Sim URL port: $port_part" } }
+        port = n.to_u16();
+    };
+    Url { scheme: "http", host: host_part.clone(), port, base_path: norm_path.clone() }
+}
+
+fn parse_ip_addr(host: str) -> Option<std.sys.SocketAddr> {
+    let v4: Option<std.sys.SocketAddr> = try {
+        let ip = std.sys.Ipv4Addr.parse(host)?;
+        .Some(std.sys.SocketAddr.v4(ip, 80u16))
+    } catch { _ => .None };
+    if v4 is .Some(a) { return .Some(a) }
+    let v6: Option<std.sys.SocketAddr> = try {
+        let ip = std.sys.Ipv6Addr.parse(host)?;
+        .Some(std.sys.SocketAddr.v6(ip, 80u16))
+    } catch { _ => .None };
+    v6
+}
+
+fn connect_host(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { HttpBad } {
+    if host == "localhost" {
+        let local = std.sys.SocketAddr.localhost(port);
+        return try {
+            std.sys.Net.connect(local, Option.None)?
+        } catch { _ => fail HttpBad { message: "Web Sim is offline. Could not connect to localhost:$port." } }
+    };
+    let direct = parse_ip_addr(host);
+    if direct is .Some(addr0) {
+        let addr = std.sys.SocketAddr.from_ip(addr0.ip(), port);
+        return try {
+            std.sys.Net.connect(addr, Option.None)?
+        } catch { _ => fail HttpBad { message: "Web Sim is offline. Could not connect to $host:$port." } }
+    };
+    let addresses: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch { _ => fail HttpBad { message: "Web Sim is offline. Could not resolve host $host." } };
+    let last_message = "Web Sim is offline. Could not connect to $host:$port.";
+    for address in addresses {
+        let parsed = parse_ip_addr(address);
+        if parsed is .Some(base) {
+            let addr = std.sys.SocketAddr.from_ip(base.ip(), port);
+            let linked: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(addr, Option.None)?)
+            } catch { _ => .None };
+            match linked {
+                .Some(fd) => return fd,
+                .None => (),
+            }
+        };
+    };
+    fail HttpBad { message: last_message }
+}
+
+fn find_bytes(hay: [u8], from: u64, needle: [u8]) -> u64 {
+    if needle.len() == 0u64 || from > hay.len() { return hay.len() }
+    if needle.len() > hay.len() { return hay.len() }
+    let limit = hay.len() - needle.len();
+    let i = from;
+    while i <= limit {
+        let same = true;
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { same = false }
+        };
+        if same { return i }
+        i = i + 1u64;
+    };
+    hay.len()
+}
+
+fn starts_with_at(hay: [u8], at: u64, end: u64, needle: str) -> bool {
+    if at + needle.len() > end { return false }
+    for i in 0..needle.len() {
+        if hay[at + i] != needle.byte(i) { return false }
+    };
+    true
+}
+
+fn parse_hex_size(text: str) -> u64 {
+    let v = 0u64;
+    for i in 0..text.len() {
+        let c = text.byte(i);
+        let d = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else { 0u64 };
+        v = v * 16u64 + d;
+    };
+    v
+}
+
+fn decode_chunked(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new();
+    let at = 0u64;
+    let done = false;
+    while at < raw.len() && !done {
+        let line_end = find_bytes(raw, at, "\r\n");
+        if line_end >= raw.len() { break }
+        let line_str = try { std.bytes.to_str(raw[at..line_end])? } catch { _ => "" };
+        let semi = line_str.find(";") ?? line_str.len();
+        let size = parse_hex_size(line_str[0..semi].trim());
+        at = line_end + 2u64;
+        if size == 0u64 {
+            done = true;
+        } else {
+            if at + size > raw.len() { break }
+            out.push_bytes(raw[at..at + size]);
+            at = at + size + 2u64;
+        };
+    };
+    out.into_vec()
+}
+
+fn parse_status_line(line: str) -> u64 {
+    let first = line.find(" ") ?? line.len();
+    if first >= line.len() { return 0u64 }
+    let rest = line[first + 1u64..line.len()].clone();
+    let second = rest.find(" ") ?? rest.len();
+    let code = rest[0..second].trim();
+    try { std.num.parse_u64(code)? } catch { _ => 0u64 }
+}
+
+fn chunked_complete(raw: [u8], at: u64, end: u64) -> bool {
+    let pos = at;
+    while pos < end {
+        let line_end = find_bytes(raw, pos, "\r\n");
+        if line_end >= end { return false }
+        let line = try { std.bytes.to_str(raw[pos..line_end])? } catch { _ => return false };
+        let semi = line.find(";") ?? line.len();
+        let size = parse_hex_size(line[0..semi].trim());
+        pos = line_end + 2u64;
+        if size == 0u64 { return true }
+        if pos + size + 2u64 > end { return false }
+        pos = pos + size + 2u64;
+    };
+    false
+}
+
+fn response_complete(raw: [u8]) -> bool {
+    let header_end = find_bytes(raw, 0u64, "\r\n\r\n");
+    if header_end >= raw.len() { return false }
+    let line_end = find_bytes(raw, 0u64, "\r\n");
+    if line_end >= raw.len() { return false }
+    let content_length = -1i64;
+    let chunked = false;
+    let at = line_end + 2u64;
+    while at < header_end {
+        let next = find_bytes(raw, at, "\r\n");
+        let stop = if next < header_end { next } else { header_end };
+        let line = try { std.bytes.to_str(raw[at..stop])? } catch { _ => "" };
+        let colon = line.find(":") ?? line.len();
+        if colon < line.len() {
+            let name = ascii_lower(line[0..colon].trim());
+            let value = line[colon + 1u64..line.len()].trim();
+            if name == "content-length" {
+                content_length = (try { std.num.parse_u64(value)? } catch { _ => 0u64 }).to_i64();
+            } else if name == "transfer-encoding" {
+                if ascii_lower(value).contains("chunked") { chunked = true }
+            };
+        };
+        at = stop + 2u64;
+    };
+    let body_at = header_end + 4u64;
+    if content_length >= 0i64 {
+        return raw.len() - body_at >= content_length.to_u64()
+    };
+    if chunked {
+        return chunked_complete(raw, body_at, raw.len())
+    };
+    false
+}
+
+pub fn http_request(method: str, url: Url, target: str, body: Option<str>, token: str) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { HttpBad } {
+    let fd = connect_host(url.host, url.port)?;
+    defer std.sys.Net.close_quiet(move fd);
+    let req_path = "${url.base_path}${target}";
+    let host_header = if url.port == 80u16 { url.host.clone() } else { "${url.host}:${url.port}" };
+    let req = std.bytes.Bytes.new();
+    req.push_str("${method} ${req_path} HTTP/1.1\r\n");
+    req.push_str("Host: ${host_header}\r\n");
+    req.push_str("Connection: close\r\n");
+    req.push_str("Accept: application/json\r\n");
+    if !token.is_empty() {
+        req.push_str("Authorization: Bearer ${token}\r\n");
+    };
+    if body is .Some(text) {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str("Content-Length: ${text.len()}\r\n\r\n");
+        req.push_str(text);
+    } else {
+        req.push_str("\r\n");
+    };
+    try {
+        std.sys.Net.send(fd, req.view_of())?
+    } catch { _ => fail HttpBad { message: "Web Sim request failed while sending." } };
+    let data = std.bytes.Bytes.with_capacity(65536u64);
+    let eof = false;
+    while !eof && data.len() < 67_108_864u64 {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut data, 65536u64)?
+        } catch { _ => fail HttpBad { message: "Web Sim request failed while reading response." } };
+        if got == 0u64 { eof = true }
+        else if response_complete(data.view_of()) { eof = true };
+    };
+    let raw = data.view_of();
+    let header_end = find_bytes(raw, 0u64, "\r\n\r\n");
+    if header_end >= raw.len() {
+        fail HttpBad { message: "Invalid Web Sim response" }
+    };
+    let line_end = find_bytes(raw, 0u64, "\r\n");
+    if line_end > raw.len() { fail HttpBad { message: "Invalid Web Sim response" } }
+    let status_line = try { std.bytes.to_str(raw[0..line_end])? } catch { _ => "" };
+    let status = parse_status_line(status_line);
+    if status == 0u64 { fail HttpBad { message: "Invalid Web Sim response" } };
+    let content_length = -1i64;
+    let chunked = false;
+    let at = line_end + 2u64;
+    let header_done = false;
+    while at < header_end && !header_done {
+        let next = find_bytes(raw, at, "\r\n");
+        let stop = if next < header_end { next } else { header_end };
+        let line = try { std.bytes.to_str(raw[at..stop])? } catch { _ => "" };
+        let colon = line.find(":") ?? line.len();
+        if colon < line.len() {
+            let name = ascii_lower(line[0..colon].trim());
+            let value = line[colon + 1u64..line.len()].trim();
+            if name == "content-length" {
+                let n = try { std.num.parse_u64(value)? } catch { _ => 0u64 };
+                content_length = n.to_i64();
+            } else if name == "transfer-encoding" {
+                let lower = ascii_lower(value);
+                if lower.contains("chunked") { chunked = true }
+            };
+        };
+        at = stop + 2u64;
+    };
+    let body_at = header_end + 4u64;
+    let body_bytes: Vec<u8> = if chunked {
+        decode_chunked(raw[body_at..raw.len()])
+    } else if content_length >= 0i64 {
+        let want = content_length.to_u64();
+        let avail = raw.len() - body_at;
+        let take = if want < avail { want } else { avail };
+        let out = std.bytes.Bytes.new();
+        out.push_bytes(raw[body_at..body_at + take]);
+        out.into_vec()
+    } else {
+        let out = std.bytes.Bytes.new();
+        out.push_bytes(raw[body_at..raw.len()]);
+        out.into_vec()
+    };
+    HttpResponse { status, body: body_bytes }
+}

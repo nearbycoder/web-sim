@@ -1,0 +1,814 @@
+// WebAudio host policy, decode cache, players, tones, haptics and speech.
+// Rewritten from oil/audiohost/ in pure zero-unsafe Blood.
+
+extern service Host {
+    fn mark() -> u64 = "mark"
+    fn reset(saved: u64) = "reset"
+    fn object() -> u64 = "object"
+    fn array() -> u64 = "array"
+    fn append(ref: u64, v: u64) = "append"
+    fn size(ref: u64) -> u64 = "size"
+    fn item(ref: u64, i: u64) -> u64 = "item"
+    fn prop(ref: u64, key: [u8]) -> u64 = "prop"
+    fn number(ref: u64, key: [u8]) -> u64 = "number"
+    fn put(ref: u64, key: [u8], v: u64) = "put"
+    fn put_bool(ref: u64, key: [u8], v: bool) = "put_bool"
+    fn put_number(ref: u64, key: [u8], v: u64) = "put_number"
+    fn put_null(ref: u64, key: [u8]) = "put_null"
+    fn same(a: u64, b: u64) -> bool = "same"
+    fn truth(ref: u64) -> bool = "truth"
+    fn is_text(ref: u64, literal: [u8]) -> bool = "is_text"
+    fn is_number(ref: u64) -> bool = "is_number"
+    fn is_string(ref: u64) -> bool = "is_string"
+    fn is_function(ref: u64) -> bool = "is_function"
+    fn is_bytes(ref: u64) -> bool = "is_bytes"
+    fn text(literal: [u8]) -> u64 = "text"
+    fn stringify(ref: u64) -> u64 = "stringify"
+    fn concat(a: u64, b: u64) -> u64 = "concat"
+    fn has_prefix(ref: u64, prefix: [u8]) -> bool = "has_prefix"
+    fn integer(n: u64) -> u64 = "integer"
+    fn boolean_ref(v: bool) -> u64 = "boolean_ref"
+    fn new_map() -> u64 = "new_map"
+    fn map_get(m: u64, key: u64) -> u64 = "map_get"
+    fn map_set(m: u64, key: u64, v: u64) = "map_set"
+    fn map_size(m: u64) -> u64 = "map_size"
+    fn map_delete(m: u64, key: u64) = "map_delete"
+    fn map_clear(m: u64) = "map_clear"
+    fn map_keys(m: u64) -> u64 = "map_keys"
+    fn oldest(m: u64) -> u64 = "oldest"
+    fn invoke0(owner: u64, method: [u8]) -> u64 = "invoke0"
+    fn invoke1(owner: u64, method: [u8], a: u64) -> u64 = "invoke1"
+    fn invoke2(owner: u64, method: [u8], a: u64, b: u64) -> u64 = "invoke2"
+    fn quiet(owner: u64, method: [u8]) = "quiet"
+    fn create_context(options: u64) -> u64 = "create_context"
+    fn float_bits(ref: u64) -> u64 = "float_bits"
+    fn float_ref() -> u64 = "float_ref"
+    fn base64(s: u64) -> u64 = "base64"
+    fn byte_at(data: u64, i: u64) -> u64 = "byte_at"
+    fn decode(ctx: u64, data: u64) -> u64 = "decode"
+    fn ended_callback(st: u64, player: u64, source: u64) -> u64 = "ended_callback"
+    fn create_audio_buffer(ctx: u64, channels: u64, sample_rate: u64, frame_length: u64) -> u64 = "create_audio_buffer"
+    fn tone_ended(osc: u64, envelope: u64) -> u64 = "tone_ended"
+    fn vibrate(options: u64, pattern: u64) = "vibrate"
+    fn speech_control(action: [u8]) = "speech_control"
+    fn speak(options: u64, synth_id: u64, s: u64, rate: u64, pitch: u64, volume: u64, language: u64) = "speak"
+}
+
+const ONE: f64 = 1.0
+const TWO: f64 = 2.0
+const HALF: f64 = 0.5
+const INF_BITS: u64 = 9218868437227405312u64
+const SIGN_BIT: u64 = 9223372036854775808u64
+const MAG_BITS: u64 = 9223372036854775807u64
+const U64_MAX: u64 = 18446744073709551615u64
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn eq_bytes(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn inf() -> f64 { std.f64.from_bits(INF_BITS) }
+
+fn nan_value() -> f64 { std.f64.from_bits(9221120237041090560u64) }
+
+fn neg_zero() -> f64 { std.f64.from_bits(SIGN_BIT) }
+
+fn fmax(a: f64, b: f64) -> f64 {
+    if a != a || b != b { return nan_value() }
+    if a == 0.0 && b == 0.0 {
+        let neg_a = (std.f64.to_bits(a) & SIGN_BIT) != 0u64
+        let neg_b = (std.f64.to_bits(b) & SIGN_BIT) != 0u64
+        if neg_a && neg_b { a } else { 0.0 }
+    } else if a > b { a } else { b }
+}
+
+fn fmin(a: f64, b: f64) -> f64 {
+    if a != a || b != b { return nan_value() }
+    if a == 0.0 && b == 0.0 {
+        let neg_a = (std.f64.to_bits(a) & SIGN_BIT) != 0u64
+        let neg_b = (std.f64.to_bits(b) & SIGN_BIT) != 0u64
+        if neg_a || neg_b { neg_zero() } else { a }
+    } else if a < b { a } else { b }
+}
+
+fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    let mag = std.f64.to_bits(v) & MAG_BITS
+    if mag >= INF_BITS || v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn real(n: u64) -> f64 { n.to_f64() }
+
+fn ratio(n: u64, d: u64) -> f64 { real(n) / real(d) }
+
+fn seconds(ms: u64) -> f64 { ratio(ms, 1000u64) }
+
+fn num_value(ref: u64) -> f64 needs { Host } {
+    std.f64.from_bits(Host.float_bits(ref))
+}
+
+fn field(ref: u64, key: [u8]) -> f64 needs { Host } {
+    num_value(Host.prop(ref, key))
+}
+
+fn opt_field(ref: u64, key: [u8], default_value: f64) -> f64 needs { Host } {
+    let value = Host.prop(ref, key)
+    if value == 0u64 { default_value } else { num_value(value) }
+}
+
+fn box_f(mut ws: [u64], value: f64) -> u64 needs { Host } {
+    ws[0] = std.f64.to_bits(value)
+    Host.float_ref()
+}
+
+fn flag(ref: u64, key: [u8]) -> bool needs { Host } {
+    Host.truth(Host.prop(ref, key))
+}
+
+fn fallback(ref: u64, other: u64) -> u64 {
+    if ref == 0u64 { other } else { ref }
+}
+
+fn method(owner: u64, key: [u8]) -> bool needs { Host } {
+    Host.is_function(Host.prop(owner, key))
+}
+
+fn send1(owner: u64, key: [u8], a: u64) needs { Host } {
+    let _ = Host.invoke1(owner, key, a)
+}
+
+fn send2(owner: u64, key: [u8], a: u64, b: u64) needs { Host } {
+    let _ = Host.invoke2(owner, key, a, b)
+}
+
+fn parameter(mut ws: [u64], key: [u8], value: u64) -> u64 needs { Host } {
+    let v = if Host.is_number(value) { num_value(value) } else { inf() }
+    let clamped = if eq_bytes(key, "rate") {
+        clamp(v, HALF, TWO)
+    } else {
+        let lo = if eq_bytes(key, "pan") { -ONE } else { 0.0 }
+        clamp(v, lo, ONE)
+    }
+    box_f(mut ws, clamped)
+}
+
+// ---------------------------------------------------------------------------
+// Context and cache
+// ---------------------------------------------------------------------------
+
+@export("create")
+pub fn create(mut ws: [u64], options: u64) -> u64 needs { Host } {
+    let st = Host.object()
+    Host.put(st, "options", options)
+    Host.put_bool(st, "muted", flag(options, "muted"))
+    Host.put_bool(st, "disposed", false)
+    Host.put_number(st, "mixerVolume", 1u64)
+    let limit = opt_field(options, "maxCacheEntries", real(64u64))
+    let capped = fmax(ONE, limit)
+    Host.put(st, "limit", box_f(mut ws, capped))
+    Host.put(st, "cache", Host.new_map())
+    Host.put(st, "pending", Host.new_map())
+    Host.put(st, "players", Host.new_map())
+    st
+}
+
+fn master_level(st: u64) -> u64 needs { Host } {
+    if flag(st, "muted") { Host.integer(0u64) } else { Host.prop(st, "mixerVolume") }
+}
+
+@export("context")
+pub fn context(st: u64) -> u64 needs { Host } {
+    if flag(st, "disposed") { 0u64 } else {
+        let prior = Host.prop(st, "ctx")
+        if prior != 0u64 { prior } else {
+            let ctx = Host.create_context(Host.prop(st, "options"))
+            if ctx != 0u64 {
+                Host.put(st, "ctx", ctx)
+                let master = Host.invoke0(ctx, "createGain")
+                Host.put(Host.prop(master, "gain"), "value", master_level(st))
+                send1(master, "connect", Host.prop(ctx, "destination"))
+                Host.put(st, "master", master)
+            }
+            ctx
+        }
+    }
+}
+
+fn sync_master(st: u64) needs { Host } {
+    let master = Host.prop(st, "master")
+    if master != 0u64 {
+        let gain = Host.prop(master, "gain")
+        let target = master_level(st)
+        if method(gain, "setValueAtTime") {
+            send2(gain, "setValueAtTime", target, Host.prop(Host.prop(st, "ctx"), "currentTime"))
+        }
+        Host.put(gain, "value", target)
+    }
+}
+
+@export("mute")
+pub fn mute(st: u64, muted: u64) needs { Host } {
+    Host.put_bool(st, "muted", Host.truth(muted))
+    sync_master(st)
+}
+
+@export("dispose")
+pub fn dispose(st: u64) -> u64 needs { Host } {
+    if flag(st, "disposed") { 0u64 } else {
+        Host.put_bool(st, "disposed", true)
+        stop_all(st)
+        Host.map_clear(Host.prop(st, "players"))
+        Host.map_clear(Host.prop(st, "cache"))
+        Host.map_clear(Host.prop(st, "pending"))
+        Host.quiet(Host.prop(st, "master"), "disconnect")
+        let ctx = Host.prop(st, "ctx")
+        Host.put_null(st, "ctx")
+        Host.put_null(st, "master")
+        ctx
+    }
+}
+
+fn to_bytes(mut ws: [u64], data: u64) -> u64 needs { Host } {
+    if Host.is_bytes(data) { data } else {
+        if Host.is_string(data) && Host.size(data) > 0u64 {
+            let raw = if Host.has_prefix(data, "data:") {
+                let comma = Host.invoke1(data, "indexOf", Host.text(","))
+                let start = num_value(comma) + ONE
+                Host.invoke1(data, "slice", box_f(mut ws, start))
+            } else { data }
+            Host.base64(Host.invoke0(raw, "trim"))
+        } else { 0u64 }
+    }
+}
+
+// FNV-1a over all small buffers or a stable sample of larger buffers. Keep
+// URL and explicit cache keys independent from the sampled fallback.
+fn fingerprint(data: u64) -> u64 needs { Host } {
+    let n = Host.size(data)
+    let stride = if n > 4096u64 { n / 512u64 } else { 1u64 }
+    let step = if stride == 0u64 { 1u64 } else { stride }
+    let count = sat_add(1u64, sat_sub(n, 1u64) / step)
+    let hash = 2166136261u64
+    for i in 0..count {
+        let byte = Host.byte_at(data, i * step)
+        hash = ((hash ^ byte) * 16777619u64) & 4294967295u64
+    }
+    let prefix = Host.concat(Host.text("buf:"), Host.stringify(Host.integer(n)))
+    Host.concat(Host.concat(prefix, Host.text(":")),
+        Host.invoke1(Host.integer(hash), "toString", Host.integer(16u64)))
+}
+
+fn lookup(st: u64, ctx: u64, request: u64, data: u64, key: u64) -> u64 needs { Host } {
+    let cache = Host.prop(st, "cache")
+    let cached = Host.map_get(cache, key)
+    if cached != 0u64 {
+        Host.map_delete(cache, key)
+        Host.map_set(cache, key, cached)
+        cached
+    } else {
+        let pending = Host.prop(st, "pending")
+        let shared = Host.map_get(pending, key)
+        if shared != 0u64 { shared } else {
+            let job = Host.decode(ctx, data)
+            Host.map_set(pending, key, job)
+            Host.put(request, "key", key)
+            job
+        }
+    }
+}
+
+// Concurrent requests share one promise. Only its creator may populate the
+// cache or retire the pending entry, including after teardown.
+fn begin_decode(mut ws: [u64], st: u64, ctx: u64, request: u64, cmd: u64, preferred: u64) needs { Host } {
+    let data = to_bytes(mut ws, Host.prop(cmd, "data"))
+    if Host.size(data) > 0u64 {
+        let key = if Host.truth(preferred) { preferred } else { fingerprint(data) }
+        Host.put(request, "result", lookup(st, ctx, request, data, key))
+    }
+}
+
+fn finish_decode(st: u64, request: u64, buffer: u64) needs { Host } {
+    let key = Host.prop(request, "key")
+    if key != 0u64 {
+        let pending = Host.prop(st, "pending")
+        if Host.same(Host.map_get(pending, key), Host.prop(request, "result")) {
+            if !flag(st, "disposed") && buffer != 0u64 {
+                let cache = Host.prop(st, "cache")
+                if Host.map_size(cache).to_f64() >= field(st, "limit") {
+                    let first = Host.oldest(cache)
+                    if first != 0u64 { Host.map_delete(cache, first) }
+                }
+                Host.map_set(cache, key, buffer)
+            }
+            Host.map_delete(pending, key)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Players
+// ---------------------------------------------------------------------------
+
+fn detach_source(player: u64) needs { Host } {
+    let source = Host.prop(player, "source")
+    if source != 0u64 {
+        Host.put_null(player, "source")
+        Host.put_null(source, "onended")
+        Host.quiet(source, "stop")
+        Host.quiet(source, "disconnect")
+    }
+}
+
+fn teardown(player: u64) needs { Host } {
+    detach_source(player)
+    Host.quiet(Host.prop(player, "panner"), "disconnect")
+    Host.quiet(Host.prop(player, "gain"), "disconnect")
+}
+
+fn stop(st: u64, id: u64) needs { Host } {
+    let players = Host.prop(st, "players")
+    let player = Host.map_get(players, id)
+    if player != 0u64 {
+        Host.put_bool(player, "stopped", true)
+        teardown(player)
+        Host.map_delete(players, id)
+    }
+}
+
+fn stop_all(st: u64) needs { Host } {
+    let ids = Host.map_keys(Host.prop(st, "players"))
+    let count = Host.size(ids)
+    for i in 0..count {
+        let saved = Host.mark()
+        stop(st, Host.item(ids, i))
+        Host.reset(saved)
+    }
+}
+
+// Floating remainder for nonnegative playback positions. Scale by powers of
+// two so the duration's low bits survive even at a loop boundary.
+fn position(offset: f64, duration: f64) -> f64 {
+    if !(duration > 0.0) || offset < duration { offset } else {
+        let magnitude = std.f64.to_bits(offset) & MAG_BITS
+        if magnitude >= INF_BITS { offset - offset } else {
+            let value = offset
+            let span = duration
+            while span * TWO <= value { span = span * TWO }
+            while value >= duration {
+                if value >= span { value = value - span }
+                span = span * HALF
+            }
+            value
+        }
+    }
+}
+
+fn pause(mut ws: [u64], st: u64, id: u64) needs { Host } {
+    let player = Host.map_get(Host.prop(st, "players"), id)
+    if player != 0u64 && !flag(player, "paused") {
+        let delta = field(Host.prop(st, "ctx"), "currentTime") - field(player, "startedAt")
+        let elapsed = fmax(0.0, delta) * field(player, "rate")
+        let offset = field(player, "pausedOffset") + elapsed
+        let duration = field(Host.prop(player, "buffer"), "duration")
+        let wrapped = position(offset, duration)
+        Host.put(player, "pausedOffset", box_f(mut ws, wrapped))
+        Host.put_bool(player, "paused", true)
+        detach_source(player)
+    }
+}
+
+fn set_volume(mut ws: [u64], st: u64, player: u64, cmd: u64, target: u64) needs { Host } {
+    let now_ref = Host.prop(Host.prop(st, "ctx"), "currentTime")
+    let gain = Host.prop(Host.prop(player, "gain"), "gain")
+    let duration = opt_field(cmd, "fadeDuration", 0.0)
+    if duration > 0.0 && method(gain, "linearRampToValueAtTime") {
+        if method(gain, "setValueAtTime") {
+            send2(gain, "setValueAtTime", Host.prop(gain, "value"), now_ref)
+        }
+        let end = num_value(now_ref) + duration
+        send2(gain, "linearRampToValueAtTime", target, box_f(mut ws, end))
+    } else { Host.put(gain, "value", target) }
+}
+
+fn change(mut ws: [u64], st: u64, cmd: u64, key: [u8]) needs { Host } {
+    let player = Host.map_get(Host.prop(st, "players"), Host.prop(cmd, "playerId"))
+    if player != 0u64 {
+        let value = parameter(mut ws, key, Host.prop(cmd, key))
+        Host.put(player, key, value)
+        if eq_bytes(key, "volume") {
+            set_volume(mut ws, st, player, cmd, value)
+        } else {
+            let pan = eq_bytes(key, "pan")
+            let node_key = if pan { "panner" } else { "source" }
+            let node = Host.prop(player, node_key)
+            if node != 0u64 {
+                let param_key = if pan { "pan" } else { "playbackRate" }
+                Host.put(Host.prop(node, param_key), "value", value)
+            }
+        }
+    }
+}
+
+fn start_source(mut ws: [u64], st: u64, player: u64, when: f64, offset: f64) needs { Host } {
+    let ctx = Host.prop(st, "ctx")
+    let source = Host.invoke0(ctx, "createBufferSource")
+    let buffer = Host.prop(player, "buffer")
+    Host.put(source, "buffer", buffer)
+    Host.put(Host.prop(source, "playbackRate"), "value", Host.prop(player, "rate"))
+    Host.put_bool(source, "loop", field(player, "loops") < 0.0)
+    send1(source, "connect", fallback(Host.prop(player, "panner"), Host.prop(player, "gain")))
+    Host.put(player, "source", source)
+    Host.put(player, "startedAt", Host.prop(ctx, "currentTime"))
+    Host.put(source, "onended", Host.ended_callback(st, player, source))
+    let duration = field(buffer, "duration")
+    let safe = if duration > 0.0 {
+        clamp(offset, 0.0, fmax(0.0, duration - seconds(1u64)))
+    } else { fmax(0.0, offset) }
+    let when_ref = box_f(mut ws, when)
+    let safe_ref = box_f(mut ws, safe)
+    send2(source, "start", when_ref, safe_ref)
+}
+
+// A source can complete after a pause, replacement or disposal. Only the
+// still-current source may consume a repeat or finish its owning player.
+@export("ended")
+pub fn ended(mut ws: [u64], st: u64, player: u64, source: u64) needs { Host } {
+    if Host.same(Host.prop(player, "source"), source) && !flag(player, "stopped") &&
+        !flag(player, "paused") && !flag(st, "disposed") {
+        let loops = field(player, "loops")
+        let remaining = field(player, "remainingLoops")
+        if loops > 0.0 && remaining > 0.0 {
+            let next = remaining - ONE
+            Host.put(player, "remainingLoops", box_f(mut ws, next))
+            start_source(mut ws, st, player, 0.0, 0.0)
+        } else {
+            if loops >= 0.0 {
+                teardown(player)
+                let id = Host.prop(player, "playerId")
+                Host.map_delete(Host.prop(st, "players"), id)
+                let options = Host.prop(st, "options")
+                if method(options, "onEnded") {
+                    send2(options, "onEnded", id, Host.boolean_ref(true))
+                }
+            }
+        }
+    }
+}
+
+fn begin_play(mut ws: [u64], st: u64, request: u64, cmd: u64) needs { Host } {
+    let existing = Host.map_get(Host.prop(st, "players"), Host.prop(cmd, "playerId"))
+    let offset = Host.prop(cmd, "offset")
+    let resume = if flag(existing, "paused") && offset == 0u64 {
+        Host.prop(existing, "pausedOffset")
+    } else {
+        let value = fmax(0.0, opt_field(cmd, "offset", 0.0))
+        box_f(mut ws, value)
+    }
+    if existing != 0u64 { teardown(existing) }
+    Host.put(request, "existing", existing)
+    Host.put(request, "offset", resume)
+}
+
+fn setting(mut ws: [u64], cmd: u64, existing: u64, key: [u8], default_value: u64) -> u64 needs { Host } {
+    let fallback_value = fallback(Host.prop(cmd, key),
+        fallback(Host.prop(existing, key), Host.integer(default_value)))
+    parameter(mut ws, key, fallback_value)
+}
+
+fn create_player(mut ws: [u64], st: u64, cmd: u64, request: u64, buffer: u64) -> u64 needs { Host } {
+    let ctx = Host.prop(st, "ctx")
+    let existing = Host.prop(request, "existing")
+    let volume = setting(mut ws, cmd, existing, "volume", 1u64)
+    let pan = setting(mut ws, cmd, existing, "pan", 0u64)
+    let rate = setting(mut ws, cmd, existing, "rate", 1u64)
+    let loops_ref = Host.prop(cmd, "loops")
+    let loops = if Host.is_number(loops_ref) { field(cmd, "loops").trunc() } else { 0.0 }
+    let gain = Host.invoke0(ctx, "createGain")
+    Host.put(Host.prop(gain, "gain"), "value", volume)
+    send1(gain, "connect", Host.prop(st, "master"))
+    let player = Host.object()
+    Host.put(player, "playerId", Host.prop(cmd, "playerId"))
+    Host.put(player, "buffer", buffer)
+    Host.put_null(player, "source")
+    if method(ctx, "createStereoPanner") {
+        let panner = Host.invoke0(ctx, "createStereoPanner")
+        Host.put(Host.prop(panner, "pan"), "value", pan)
+        send1(panner, "connect", gain)
+        Host.put(player, "panner", panner)
+    }
+    Host.put(player, "gain", gain)
+    Host.put(player, "volume", volume)
+    Host.put(player, "pan", pan)
+    Host.put(player, "rate", rate)
+    Host.put(player, "loops", box_f(mut ws, loops))
+    Host.put(player, "remainingLoops",
+        if loops > 0.0 { box_f(mut ws, loops) } else { Host.integer(0u64) })
+    Host.put(player, "pausedOffset", Host.prop(request, "offset"))
+    Host.put_bool(player, "paused", false)
+    Host.put_bool(player, "stopped", false)
+    player
+}
+
+fn finish_play(mut ws: [u64], st: u64, request: u64, decoded: u64) needs { Host } {
+    let buffer = fallback(decoded, Host.prop(Host.prop(request, "existing"), "buffer"))
+    if buffer != 0u64 && Host.prop(st, "master") != 0u64 {
+        let cmd = Host.prop(request, "cmd")
+        let player = create_player(mut ws, st, cmd, request, buffer)
+        Host.map_set(Host.prop(st, "players"), Host.prop(cmd, "playerId"), player)
+        let at = Host.prop(cmd, "atTime")
+        let when = if Host.is_number(at) {
+            let at_value = num_value(at)
+            if at_value > field(Host.prop(st, "ctx"), "currentTime") { at_value } else { 0.0 }
+        } else { 0.0 }
+        start_source(mut ws, st, player, when, field(request, "offset"))
+    }
+}
+
+fn play_pcm_buffer(mut ws: [u64], st: u64, cmd: u64) needs { Host } {
+    let ctx = context(st)
+    if ctx != 0u64 && Host.prop(st, "master") != 0u64 {
+        let buffer = Host.create_audio_buffer(ctx, Host.prop(cmd, "channels"),
+            Host.prop(cmd, "sampleRate"), Host.prop(cmd, "frameLength"))
+        if buffer != 0u64 {
+            let request = Host.object()
+            Host.put(request, "cmd", cmd)
+            begin_play(mut ws, st, request, cmd)
+            finish_play(mut ws, st, request, buffer)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tones
+// ---------------------------------------------------------------------------
+
+// Frequencies in Hz, times in milliseconds and peak gain in percent. Schedule
+// every oscillator in a sound against the same AudioContext clock reading.
+fn tone(mut ws: [u64], st: u64, now: f64, wave: str, hz: f64, end_hz: u64,
+        delay: u64, duration: u64, peak: u64) needs { Host } {
+    let ctx = Host.prop(st, "ctx")
+    let osc = Host.invoke0(ctx, "createOscillator")
+    let env = Host.invoke0(ctx, "createGain")
+    Host.put(osc, "type", Host.text(wave))
+    let start = now + seconds(delay)
+    let length = seconds(duration)
+    let end = start + length
+    let frequency = Host.prop(osc, "frequency")
+    if method(frequency, "setValueAtTime") {
+        let hz_ref = box_f(mut ws, hz)
+        let start_ref = box_f(mut ws, start)
+        send2(frequency, "setValueAtTime", hz_ref, start_ref)
+    } else {
+        Host.put(frequency, "value", box_f(mut ws, hz))
+    }
+    if end_hz != 0u64 && method(frequency, "exponentialRampToValueAtTime") {
+        let end_ref = box_f(mut ws, end)
+        send2(frequency, "exponentialRampToValueAtTime", Host.integer(end_hz), end_ref)
+    }
+    let gain = Host.prop(env, "gain")
+    let floor_level = box_f(mut ws, ratio(1u64, 10000u64))
+    if method(gain, "setValueAtTime") {
+        let start_ref = box_f(mut ws, start)
+        send2(gain, "setValueAtTime", floor_level, start_ref)
+    }
+    let level = box_f(mut ws, ratio(peak, 100u64))
+    if method(gain, "linearRampToValueAtTime") {
+        let attack = fmin(seconds(4u64), length * ratio(1u64, 4u64))
+        let peak_time = start + attack
+        let peak_ref = box_f(mut ws, peak_time)
+        send2(gain, "linearRampToValueAtTime", level, peak_ref)
+    } else { Host.put(gain, "value", level) }
+    if method(gain, "exponentialRampToValueAtTime") {
+        let end_ref = box_f(mut ws, end)
+        send2(gain, "exponentialRampToValueAtTime", floor_level, end_ref)
+    }
+    send1(osc, "connect", env)
+    send1(env, "connect", Host.prop(st, "master"))
+    Host.put(osc, "onended", Host.tone_ended(osc, env))
+    let start_ref = box_f(mut ws, start)
+    send1(osc, "start", start_ref)
+    let stop_time = end + seconds(2u64)
+    let stop_ref = box_f(mut ws, stop_time)
+    send1(osc, "stop", stop_ref)
+}
+
+fn tones(mut ws: [u64], st: u64, cmd: u64) needs { Host } {
+    let id = Host.number(cmd, "soundId")
+    let kind = Host.prop(cmd, "kind")
+    let now = field(Host.prop(st, "ctx"), "currentTime")
+    if id == 1104u64 || Host.is_text(kind, "keyboardClick") {
+        tone(mut ws, st, now, "triangle", real(1220u64), 760u64, 0u64, 18u64, 14u64)
+    } else if id == 1105u64 || Host.is_text(kind, "keyboardDelete") {
+        tone(mut ws, st, now, "triangle", real(940u64), 560u64, 0u64, 20u64, 14u64)
+    } else if id == 1106u64 || Host.is_text(kind, "keyboardModifier") {
+        tone(mut ws, st, now, "triangle", real(1060u64), 680u64, 0u64, 18u64, 12u64)
+    } else if id == 1306u64 || Host.is_text(kind, "lock") {
+        tone(mut ws, st, now, "sine", real(1650u64), 1100u64, 0u64, 14u64, 16u64)
+        tone(mut ws, st, now, "triangle", real(920u64), 640u64, 16u64, 18u64, 14u64)
+    } else if id == 1007u64 || Host.is_text(kind, "triTone") {
+        tone(mut ws, st, now, "sine", ratio(2093u64, 2u64), 0u64, 0u64, 85u64, 18u64)
+        tone(mut ws, st, now, "sine", ratio(2637u64, 2u64), 0u64, 90u64, 85u64, 18u64)
+        tone(mut ws, st, now, "sine", real(1568u64), 0u64, 180u64, 140u64, 18u64)
+    } else if id == 1008u64 || id == 1009u64 || Host.is_text(kind, "chime") || Host.is_text(kind, "glass") {
+        tone(mut ws, st, now, "sine", real(880u64), 0u64, 0u64, 90u64, 16u64)
+        tone(mut ws, st, now, "sine", ratio(2637u64, 2u64), 0u64, 85u64, 160u64, 15u64)
+    } else if id == 1108u64 || Host.is_text(kind, "photoShutter") {
+        tone(mut ws, st, now, "sawtooth", real(1800u64), 700u64, 0u64, 16u64, 18u64)
+        tone(mut ws, st, now, "triangle", real(1100u64), 420u64, 32u64, 22u64, 14u64)
+    } else if id >= 1000u64 && id <= 1004u64 {
+        tone(mut ws, st, now, "sine", real(784u64), 0u64, 0u64, 75u64, 15u64)
+        tone(mut ws, st, now, "sine", ratio(2093u64, 2u64), 0u64, 80u64, 120u64, 15u64)
+    } else {
+        tone(mut ws, st, now, "sine", real(880u64), 660u64, 0u64, 35u64, 12u64)
+    }
+}
+
+fn custom_sound(mut ws: [u64], st: u64, cmd: u64, buffer: u64) needs { Host } {
+    if buffer == 0u64 { tones(mut ws, st, cmd) } else {
+        let source = Host.invoke0(Host.prop(st, "ctx"), "createBufferSource")
+        Host.put(source, "buffer", buffer)
+        send1(source, "connect", Host.prop(st, "master"))
+        send1(source, "start", Host.integer(0u64))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Haptics and speech
+// ---------------------------------------------------------------------------
+
+fn buzz_duration(cmd: u64) -> u64 needs { Host } {
+    if Host.size(Host.prop(cmd, "events")) == 0u64 { 18u64 } else {
+        let duration = opt_field(cmd, "duration", seconds(20u64))
+        let ms = clamp(duration * real(1000u64), real(10u64), real(250u64))
+        let floored = ms.floor()
+        let carry = if ms - floored >= HALF { 1u64 } else { 0u64 }
+        sat_add(floored.to_u64(), carry)
+    }
+}
+
+fn vibration(cmd: u64) -> u64 needs { Host } {
+    let style = Host.prop(cmd, "style")
+    if Host.is_text(style, "peek") || Host.is_text(style, "light") {
+        Host.integer(10u64)
+    } else if Host.is_text(style, "pop") || Host.is_text(style, "medium") {
+        Host.integer(20u64)
+    } else if Host.is_text(style, "heavy") {
+        Host.integer(30u64)
+    } else if Host.is_text(style, "nope") || Host.is_text(style, "error") {
+        let pattern = Host.array()
+        Host.append(pattern, Host.integer(15u64))
+        Host.append(pattern, Host.integer(35u64))
+        Host.append(pattern, Host.integer(15u64))
+        Host.append(pattern, Host.integer(35u64))
+        Host.append(pattern, Host.integer(20u64))
+        pattern
+    } else if Host.is_text(style, "vibrate") {
+        Host.integer(200u64)
+    } else if Host.is_text(style, "pattern") {
+        Host.integer(buzz_duration(cmd))
+    } else {
+        Host.integer(15u64)
+    }
+}
+
+fn haptic(st: u64, cmd: u64) needs { Host } {
+    let options = Host.prop(st, "options")
+    if method(options, "onHaptic") { send1(options, "onHaptic", cmd) }
+    Host.vibrate(options, vibration(cmd))
+}
+
+fn haptic_sound(st: u64, id: u64) -> bool needs { Host } {
+    let style = if id == 1519u64 { "peek" } else if id == 1520u64 { "pop" } else if id == 1521u64 { "nope" } else if id == 4095u64 { "vibrate" } else { "" }
+    if style.len() == 0u64 { false } else {
+        let cmd = Host.object()
+        Host.put(cmd, "type", Host.text("haptic"))
+        Host.put(cmd, "style", Host.text(style))
+        Host.put_number(cmd, "soundId", id)
+        haptic(st, cmd)
+        true
+    }
+}
+
+fn speech(mut ws: [u64], st: u64, cmd: u64) needs { Host } {
+    let action = Host.prop(cmd, "action")
+    if Host.is_text(action, "stop") {
+        Host.speech_control("cancel")
+    } else if Host.is_text(action, "pause") {
+        Host.speech_control("pause")
+    } else if Host.is_text(action, "continue") {
+        Host.speech_control("resume")
+    } else if Host.is_text(action, "speak") {
+        let str = fallback(Host.prop(cmd, "text"), Host.text(""))
+        let rate = clamp(opt_field(cmd, "rate", HALF) * TWO, ratio(1u64, 10u64), TWO)
+        let pitch = clamp(opt_field(cmd, "pitch", ONE), HALF, TWO)
+        let volume = if flag(st, "muted") { 0.0 } else { clamp(opt_field(cmd, "volume", ONE), 0.0, ONE) }
+        let rate_ref = box_f(mut ws, rate)
+        let pitch_ref = box_f(mut ws, pitch)
+        let volume_ref = box_f(mut ws, volume)
+        Host.speak(Host.prop(st, "options"), Host.prop(cmd, "synthesizerId"), str,
+            rate_ref, pitch_ref, volume_ref, Host.prop(cmd, "language"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+// Only requests that may await a decoder leave the synchronous dispatch path.
+// Each request carries ordinary values, including the optional shared promise.
+fn begin_media(mut ws: [u64], st: u64, cmd: u64, play: bool) -> u64 needs { Host } {
+    let ctx = context(st)
+    if ctx == 0u64 { 0u64 } else {
+        let request = Host.object()
+        if play {
+            Host.put(request, "cmd", cmd)
+            begin_play(mut ws, st, request, cmd)
+        }
+        let preferred = fallback(Host.prop(cmd, "cacheKey"), Host.prop(cmd, "url"))
+        begin_decode(mut ws, st, ctx, request, cmd, preferred)
+        request
+    }
+}
+
+fn begin_sound(mut ws: [u64], st: u64, cmd: u64) -> u64 needs { Host } {
+    if haptic_sound(st, Host.number(cmd, "soundId")) { 0u64 } else {
+        let ctx = context(st)
+        if ctx == 0u64 { 0u64 } else {
+            if !flag(cmd, "data") {
+                tones(mut ws, st, cmd)
+                0u64
+            } else {
+                let request = Host.object()
+                Host.put(request, "sound", cmd)
+                let key = fallback(Host.prop(cmd, "url"),
+                    Host.concat(Host.text("sys:"), Host.stringify(Host.prop(cmd, "soundId"))))
+                begin_decode(mut ws, st, ctx, request, cmd, key)
+                request
+            }
+        }
+    }
+}
+
+@export("decoded")
+pub fn decoded(mut ws: [u64], st: u64, request: u64, buffer: u64) needs { Host } {
+    finish_decode(st, request, buffer)
+    if !flag(st, "disposed") {
+        if Host.prop(request, "cmd") != 0u64 {
+            finish_play(mut ws, st, request, buffer)
+        } else {
+            let sound = Host.prop(request, "sound")
+            if sound != 0u64 { custom_sound(mut ws, st, sound, buffer) }
+        }
+    }
+}
+
+fn control(mut ws: [u64], st: u64, cmd: u64, kind: u64) needs { Host } {
+    if Host.is_text(kind, "pause") {
+        pause(mut ws, st, Host.prop(cmd, "playerId"))
+    } else if Host.is_text(kind, "stop") {
+        stop(st, Host.prop(cmd, "playerId"))
+    } else if Host.is_text(kind, "volume") {
+        change(mut ws, st, cmd, "volume")
+    } else if Host.is_text(kind, "pan") {
+        change(mut ws, st, cmd, "pan")
+    } else if Host.is_text(kind, "rate") {
+        change(mut ws, st, cmd, "rate")
+    } else if Host.is_text(kind, "mixerVolume") {
+        let value = parameter(mut ws, "volume", Host.prop(cmd, "volume"))
+        Host.put(st, "mixerVolume", value)
+        sync_master(st)
+    } else if Host.is_text(kind, "engineStop") {
+        stop_all(st)
+    } else if Host.is_text(kind, "haptic") {
+        haptic(st, cmd)
+    } else if Host.is_text(kind, "playBuffer") {
+        play_pcm_buffer(mut ws, st, cmd)
+    } else if Host.is_text(kind, "speech") {
+        speech(mut ws, st, cmd)
+    }
+}
+
+@export("handle")
+pub fn handle(mut ws: [u64], st: u64, cmd: u64) -> u64 needs { Host } {
+    let kind = Host.prop(cmd, "type")
+    if flag(st, "disposed") {
+        0u64
+    } else if Host.is_text(kind, "prepare") || Host.is_text(kind, "play") {
+        begin_media(mut ws, st, cmd, Host.is_text(kind, "play"))
+    } else if Host.is_text(kind, "systemSound") {
+        begin_sound(mut ws, st, cmd)
+    } else {
+        control(mut ws, st, cmd, kind)
+        0u64
+    }
+}

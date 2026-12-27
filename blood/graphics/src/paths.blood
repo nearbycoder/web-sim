@@ -1,0 +1,891 @@
+// Path representation, flattening, clipping and stroked-path expansion.
+
+// ---- Path construction (paths.oil) ----------------------------------------
+fn vertex(mut ws: [u8], list: u64, is_move: bool, x: u64, y: u64) needs { Host } {
+    let point = new_array()
+    append(point, make_text(if is_move { "M" } else { "L" }))
+    add_real(mut ws, point, x)
+    add_real(mut ws, point, y)
+    append(list, point)
+}
+
+fn close_path(mut ws: [u8], list: u64) needs { Host } {
+    let close = new_array()
+    append(close, make_text("Z"))
+    append(list, close)
+}
+
+fn curve(mut ws: [u8], list: u64, x1: u64, y1: u64, x2: u64, y2: u64, x: u64, y: u64) needs { Host } {
+    let segment = new_array()
+    append(segment, make_text("C"))
+    add_real(mut ws, segment, x1)
+    add_real(mut ws, segment, y1)
+    add_real(mut ws, segment, x2)
+    add_real(mut ws, segment, y2)
+    add_real(mut ws, segment, x)
+    add_real(mut ws, segment, y)
+    append(list, segment)
+}
+
+fn input_curve(mut ws: [u8], list: u64, cubic: bool, endpoint_first: bool) needs { Host } {
+    let segment = new_array()
+    let end = if cubic { 6u64 } else { 4u64 }
+    append(segment, make_text(if cubic { "C" } else { "Q" }))
+    for i in 0..end {
+        let j = if endpoint_first { sat_add(i, 2u64) % end } else { i }
+        append(segment, double_reg(j))
+    }
+    append(list, segment)
+}
+
+fn rounded_rect(mut ws: [u8], out: u64, left: u64, top: u64, right: u64, bottom: u64,
+    rx: u64, ry: u64) needs { Host } {
+    let lx = plus(left, rx)
+    let rx0 = minus(right, rx)
+    let ty = plus(top, ry)
+    let by = minus(bottom, ry)
+    let dx = times(rx, KAPPA)
+    let dy = times(ry, KAPPA)
+    vertex(mut ws, out, true, lx, top)
+    vertex(mut ws, out, false, rx0, top)
+    curve(mut ws, out, plus(rx0, dx), top, right, minus(ty, dy), right, ty)
+    vertex(mut ws, out, false, right, by)
+    curve(mut ws, out, right, plus(by, dy), plus(rx0, dx), bottom, rx0, bottom)
+    vertex(mut ws, out, false, lx, bottom)
+    curve(mut ws, out, minus(lx, dx), bottom, left, plus(by, dy), left, by)
+    vertex(mut ws, out, false, left, ty)
+    curve(mut ws, out, left, minus(ty, dy), minus(lx, dx), top, lx, top)
+}
+
+fn ellipse(mut ws: [u8], out: u64, cx: u64, cy: u64, rx: u64, ry: u64) needs { Host } {
+    let left = minus(cx, rx)
+    let right = plus(cx, rx)
+    let top = minus(cy, ry)
+    let bottom = plus(cy, ry)
+    let dx = times(rx, KAPPA)
+    let dy = times(ry, KAPPA)
+    vertex(mut ws, out, true, right, cy)
+    curve(mut ws, out, right, plus(cy, dy), plus(cx, dx), bottom, cx, bottom)
+    curve(mut ws, out, minus(cx, dx), bottom, left, plus(cy, dy), left, cy)
+    curve(mut ws, out, left, minus(cy, dy), minus(cx, dx), top, cx, top)
+    curve(mut ws, out, plus(cx, dx), top, right, minus(cy, dy), right, cy)
+}
+
+fn shape(mut ws: [u8], out: u64, rect: u64, oval: bool, radius_x: u64, radius_y: u64) needs { Host } {
+    let x = component_bits(rect, 0u64)
+    let y = component_bits(rect, 1u64)
+    let w = component_bits(rect, 2u64)
+    let h = component_bits(rect, 3u64)
+    let left = if f64_lt_bits(w, 0u64) { plus(x, w) } else { x }
+    let top = if f64_lt_bits(h, 0u64) { plus(y, h) } else { y }
+    let width = f64_abs_bits(w)
+    let height = f64_abs_bits(h)
+    let a = times(width, HALF)
+    let b = times(height, HALF)
+    let right = plus(left, width)
+    let bottom = plus(top, height)
+    if oval {
+        ellipse(mut ws, out, plus(left, a), plus(top, b), a, b)
+    } else {
+        let rx = minimum(radius_x, a)
+        let ry = minimum(radius_y, b)
+        if positive(rx) && positive(ry) {
+            rounded_rect(mut ws, out, left, top, right, bottom, rx, ry)
+        } else {
+            vertex(mut ws, out, true, left, top)
+            vertex(mut ws, out, false, right, top)
+            vertex(mut ws, out, false, right, bottom)
+            vertex(mut ws, out, false, left, bottom)
+        }
+    }
+    close_path(mut ws, out)
+}
+
+fn input_shape(mut ws: [u8], out: u64, oval: bool, rounded: bool) needs { Host } {
+    shape(mut ws, out, scalars(mut ws, 4u64), oval,
+        if rounded { double_bits(4u64) } else { 0u64 },
+        if rounded { double_bits(5u64) } else { 0u64 })
+}
+
+fn sweep_angle(start: u64, end: u64, clockwise: bool) -> u64 needs { Host } {
+    let angle = if clockwise { minus(start, end) } else { minus(end, start) }
+    let turns = f64_floor_bits(divide(neg(angle), TURN))
+    let adjusted = if positive(angle) { angle } else { plus(angle, times(TURN, plus(turns, DOUBLE_ONE))) }
+    let size = minimum(adjusted, TURN)
+    if clockwise { neg(size) } else { size }
+}
+
+fn arc(mut ws: [u8], out: u64, clockwise: bool) needs { Host } {
+    let x = double_bits(0u64)
+    let y = double_bits(1u64)
+    let radius = double_bits(2u64)
+    let start = double_bits(3u64)
+    let end = double_bits(4u64)
+    if positive(radius) && finite(start) && finite(end) {
+        let sweep = sweep_angle(start, end, clockwise)
+        let n = larger(1u64, smaller(4u64,
+            i64_trunc_sat_f64_bits(f64_ceil_bits(divide(f64_abs_bits(sweep), QUARTER_TURN)))))
+        let delta = divide(sweep, quantity(n))
+        let k = times(divide(FOUR, THREE), tangent(box_bits(mut ws, divide(delta, FOUR))))
+        vertex(mut ws, out, ref_length(out) == 0u64,
+            plus(x, times(radius, cosine(box_bits(mut ws, start)))),
+            plus(y, times(radius, sine(box_bits(mut ws, start)))))
+        for i in 0..n {
+            let a = plus(start, times(quantity(i), delta))
+            let b = plus(a, delta)
+            let c1 = cosine(box_bits(mut ws, a))
+            let s1 = sine(box_bits(mut ws, a))
+            let c2 = cosine(box_bits(mut ws, b))
+            let s2 = sine(box_bits(mut ws, b))
+            curve(mut ws, out,
+                plus(x, times(radius, minus(c1, times(k, s1)))),
+                plus(y, times(radius, plus(s1, times(k, c1)))),
+                plus(x, times(radius, plus(c2, times(k, s2)))),
+                plus(y, times(radius, minus(s2, times(k, c2)))),
+                plus(x, times(radius, c2)),
+                plus(y, times(radius, s2)))
+        }
+    }
+}
+
+fn append_segments(mut ws: [u8], out: u64, source: u64) needs { Host } {
+    let segments = get_ref(source, "segments")
+    let n = ref_length(segments)
+    let mark = scope_mark()
+    if n > 0u64 {
+        for i in 0..n {
+            append(out, copy_list(ref_item(segments, i)))
+            scope_release(mark)
+        }
+    } else {
+        if truth(source, "oval") {
+            shape(mut ws, out, get_ref(source, "oval"), true, 0u64, 0u64)
+        } else if truth(source, "rect") {
+            let rx = bits_field(source, "radius")
+            let ry = if present(source, "radiusY") { bits_field(source, "radiusY") } else { rx }
+            shape(mut ws, out, get_ref(source, "rect"), false, rx, ry)
+        }
+        let points = get_ref(source, "points")
+        let point_mark = scope_mark()
+        for i in 0..ref_length(points) {
+            let pt = ref_item(points, i)
+            vertex(mut ws, out, truthy(ref_item(pt, 0u64)), component_bits(pt, 1u64), component_bits(pt, 2u64))
+            scope_release(point_mark)
+        }
+        if ref_length(points) != 0u64 && truth(source, "closed") { close_path(mut ws, out) }
+    }
+    scope_release(mark)
+}
+
+fn segments_of(mut ws: [u8], source: u64) -> u64 needs { Host } {
+    let out = new_array()
+    append_segments(mut ws, out, source)
+    out
+}
+
+fn path_object(list: u64) -> u64 needs { Host } {
+    let rec = new_record()
+    set_ref(rec, "segments", list)
+    rec
+}
+
+fn path_bounds(mut ws: [u8], list: u64) -> bool needs { Host } {
+    let bounds = components(mut ws, INFINITY, INFINITY, neg(INFINITY), neg(INFINITY))
+    let mark = scope_mark()
+    for i in 0..ref_length(list) {
+        let segment = ref_item(list, i)
+        let n = smaller(3u64, sat_sub(ref_length(segment), 1u64) / 2u64)
+        for j in 0..n {
+            let start = wrap_add(wrap_mul(j, 2u64), 1u64)
+            for axis in 0..2u64 {
+                let x = component_bits(segment, sat_add(start, axis))
+                let upper = sat_add(axis, 2u64)
+                if f64_lt_bits(x, component_bits(bounds, axis)) { replace(bounds, axis, box_bits(mut ws, x)) }
+                if f64_gt_bits(x, component_bits(bounds, upper)) { replace(bounds, upper, box_bits(mut ws, x)) }
+            }
+        }
+        scope_release(mark)
+    }
+    if !finite(component_bits(bounds, 0u64)) {
+        write_scalars(components(mut ws, 0u64, 0u64, 0u64, 0u64), 4u64)
+    } else {
+        for axis in 0..2u64 {
+            let upper = sat_add(axis, 2u64)
+            replace(bounds, upper, box_bits(mut ws,
+                minus(component_bits(bounds, upper), component_bits(bounds, axis))))
+        }
+        write_scalars(bounds, 4u64)
+    }
+    true
+}
+
+// ---- UIBezierPath objects (bezier.oil) ------------------------------------
+fn empty_path() -> u64 needs { Host } {
+    let path = path_object(new_array())
+    set_ref(path, "points", new_array())
+    path
+}
+
+fn mutable_path() -> u64 needs { Host } {
+    let value = receiver_value()
+    if value != 0u64 {
+        value
+    } else {
+        let path = empty_path()
+        assign_value(path)
+        path
+    }
+}
+
+fn mutable_segments(mut ws: [u8], path: u64) -> u64 needs { Host } {
+    let segments = get_ref(path, "segments")
+    if ref_length(segments) > 0u64 {
+        segments
+    } else {
+        let out = segments_of(mut ws, path)
+        set_ref(path, "segments", out)
+        set_ref(path, "points", new_array())
+        out
+    }
+}
+
+fn bezier_shape(mut ws: [u8], oval: bool) -> bool needs { Host } {
+    let rect = scalars(mut ws, 4u64)
+    let list = new_array()
+    let path = path_object(list)
+    let rx = if oval { 0u64 } else { maximum(0u64, double_bits(4u64)) }
+    let ry = if oval { 0u64 } else { maximum(0u64, double_bits(5u64)) }
+    set_ref(path, if oval { "oval" } else { "rect" }, rect)
+    if !oval {
+        set_ref(path, "radius", box_bits(mut ws, rx))
+        set_ref(path, "radiusY", box_bits(mut ws, ry))
+    }
+    shape(mut ws, list, rect, oval, rx, ry)
+    answer(new_object("UIBezierPath", path))
+}
+
+fn append_curve(mut ws: [u8], s: [u8]) -> bool needs { Host } {
+    let cubic = equal(s, "addCurveToPoint:controlPoint1:controlPoint2:")
+    let quad = equal(s, "addQuadCurveToPoint:controlPoint:")
+    if cubic || quad || equal(s, "addArcWithCenter:radius:startAngle:endAngle:clockwise:") ||
+        equal(s, "appendPath:") {
+        let path = mutable_path()
+        let segments = mutable_segments(mut ws, path)
+        if quad || cubic {
+            input_curve(mut ws, segments, cubic, true)
+        } else if equal(s, "appendPath:") {
+            append_segments(mut ws, segments, get_ref(argument_object(), "value"))
+        } else {
+            arc(mut ws, segments, reg(2u64) != 0u64)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn paint_bezier(mut ws: [u8], path: u64, stroke: bool) -> bool needs { Host } {
+    let ctx = current_context()
+    let has_style = ref_length(get_ref(path, "lineDash")) > 0u64 || present(path, "lineCap") ||
+        present(path, "lineJoin") || present(path, "miterLimit")
+    let complex = ref_length(get_ref(path, "segments")) > 0u64 || truth(path, "oval") ||
+        truth(path, "closed") || truth(path, "usesEvenOddFillRule") ||
+        (!truth(ctx, "_isPDF") && positive(bits_field(path, "radius"))) ||
+        (!stroke && ref_length(get_ref(path, "points")) > 0u64) || (stroke && has_style)
+    if !complex && !complex_state(ctx) {
+        false
+    } else {
+        if ctx != 0u64 {
+            let state = context_state(mut ws, ctx)
+            let width = if stroke {
+                first(get_ref(path, "lineWidth"), stroke_width(state))
+            } else {
+                0u64
+            }
+            paint_path_styled(mut ws, state, segments_of(mut ws, path), !stroke,
+                truth(path, "usesEvenOddFillRule"), width, if stroke { path } else { 0u64 })
+        }
+        true
+    }
+}
+
+fn bezier_message(mut ws: [u8], s: [u8]) -> bool needs { Host } {
+    let value = receiver_value()
+    let segments = get_ref(value, "segments")
+    if equal(s, "closePath") {
+        if ref_length(segments) > 0u64 { close_path(mut ws, segments) } else {
+            set_bool(mutable_path(), "closed", true)
+        }
+        true
+    } else if equal(s, "setUsesEvenOddFillRule:") {
+        set_bool(mutable_path(), "usesEvenOddFillRule", reg(2u64) != 0u64)
+        true
+    } else if equal(s, "setLineDash:count:phase:") {
+        set_line_dash(mut ws, mutable_path(), reg(2u64), reg(3u64), double_bits(0u64))
+        true
+    } else if equal(s, "setLineCapStyle:") {
+        set_number(mutable_path(), "lineCap", reg(2u64))
+        true
+    } else if equal(s, "setLineJoinStyle:") {
+        set_number(mutable_path(), "lineJoin", reg(2u64))
+        true
+    } else if equal(s, "setMiterLimit:") {
+        set_ref(mutable_path(), "miterLimit", box_bits(mut ws, double_bits(0u64)))
+        true
+    } else if equal(s, "addClip") {
+        let ctx = context_state(mut ws, current_context())
+        if ctx != 0u64 && value != 0u64 {
+            clip_path(mut ws, ctx, segments_of(mut ws, value), truth(value, "usesEvenOddFillRule"))
+        }
+        true
+    } else if (equal(s, "moveToPoint:") || equal(s, "addLineToPoint:")) &&
+        (ref_length(segments) > 0u64 || truth(value, "rect") || truth(value, "closed")) {
+        let list = mutable_segments(mut ws, value)
+        check_points(sat_add(ref_length(list), 1u64))
+        vertex(mut ws, list, equal(s, "moveToPoint:"), double_bits(0u64), double_bits(1u64))
+        true
+    } else {
+        (equal(s, "bezierPath") && answer(new_object("UIBezierPath", empty_path()))) ||
+        (equal(s, "bezierPathWithOvalInRect:") && bezier_shape(mut ws, true)) ||
+        (equal(s, "bezierPathWithRoundedRect:byRoundingCorners:cornerRadii:") && bezier_shape(mut ws, false)) ||
+        (equal(s, "lineWidth") && answer_real(fallback(value, "lineWidth", 1u64))) ||
+        (equal(s, "lineCapStyle") && answer(number(value, "lineCap"))) ||
+        (equal(s, "lineJoinStyle") && answer(number(value, "lineJoin"))) ||
+        (equal(s, "miterLimit") && answer_real(fallback(value, "miterLimit", 10u64))) ||
+        (equal(s, "usesEvenOddFillRule") && answer_bool(truth(value, "usesEvenOddFillRule"))) ||
+        (equal(s, "CGPath") && answer(new_object("CGPath", path_object(segments_of(mut ws, value))))) ||
+        (equal(s, "bounds") && path_bounds(mut ws, segments_of(mut ws, value))) ||
+        (equal(s, "isEmpty") && answer_bool(ref_length(segments_of(mut ws, value)) == 0u64)) ||
+        ((equal(s, "fill") || equal(s, "stroke")) && paint_bezier(mut ws, value, equal(s, "stroke"))) ||
+        append_curve(mut ws, s)
+    }
+}
+
+// ---- Clipping and flattening (clip.oil) ------------------------------------
+fn clip_point(mut ws: [u8], poly: u64, m: u64, x: u64, y: u64) needs { Host } {
+    let pt = new_array()
+    add_real(mut ws, pt, transform(m, x, y, 0u64))
+    add_real(mut ws, pt, transform(m, x, y, 1u64))
+    append(get_ref(poly, "points"), pt)
+}
+
+fn quadratic(t: u64, a: u64, b: u64, c: u64) -> u64 needs { Host } {
+    let v = minus(DOUBLE_ONE, t)
+    plus(plus(times(times(v, v), a), times(times(times(TWO, v), t), b)), times(times(t, t), c))
+}
+
+fn cubic(t: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Host } {
+    let v = minus(DOUBLE_ONE, t)
+    let v2 = times(v, v)
+    let t2 = times(t, t)
+    let first = plus(times(times(v2, v), a), times(times(times(THREE, v2), t), b))
+    plus(plus(first, times(times(times(THREE, v), t2), c)), times(times(t2, t), d))
+}
+
+fn interpolate_curve(mut ws: [u8], poly: u64, m: u64, segment: u64,
+    x0: u64, y0: u64, quad: bool) needs { Host } {
+    let x1 = component_bits(segment, 1u64)
+    let y1 = component_bits(segment, 2u64)
+    let x2 = component_bits(segment, 3u64)
+    let y2 = component_bits(segment, 4u64)
+    let x3 = component_bits(segment, 5u64)
+    let y3 = component_bits(segment, 6u64)
+    let steps = if quad { 16u64 } else { 20u64 }
+    let mark = scope_mark()
+    for i in 0..steps {
+        let t = divide(quantity(sat_add(i, 1u64)), quantity(steps))
+        let x = if quad { quadratic(t, x0, x1, x2) } else { cubic(t, x0, x1, x2, x3) }
+        let y = if quad { quadratic(t, y0, y1, y2) } else { cubic(t, y0, y1, y2, y3) }
+        clip_point(mut ws, poly, m, x, y)
+        scope_release(mark)
+    }
+}
+
+fn set_xy(state: u64, x: u64, y: u64) needs { Host } {
+    set_ref(state, "x", x)
+    set_ref(state, "y", y)
+}
+
+fn flatten_segment(mut ws: [u8], polys: u64, state: u64, m: u64, segment: u64) needs { Host } {
+    let kind = ref_item(segment, 0u64)
+    let is_move = text_matches(kind, "M")
+    let line = text_matches(kind, "L")
+    let quad = text_matches(kind, "Q")
+    if is_move || line || quad || text_matches(kind, "C") {
+        if is_move || !present(state, "current") {
+            let poly = new_record()
+            set_ref(poly, "points", new_array())
+            set_bool(poly, "closed", false)
+            append(polys, poly)
+            set_ref(state, "current", poly)
+            if is_move || line {
+                set_ref(state, "startX", ref_item(segment, 1u64))
+                set_ref(state, "startY", ref_item(segment, 2u64))
+            } else {
+                clip_point(mut ws, poly, m, bits_field(state, "x"), bits_field(state, "y"))
+            }
+        }
+        let poly = get_ref(state, "current")
+        if is_move || line {
+            set_xy(state, ref_item(segment, 1u64), ref_item(segment, 2u64))
+            clip_point(mut ws, poly, m, bits_field(state, "x"), bits_field(state, "y"))
+        } else {
+            interpolate_curve(mut ws, poly, m, segment, bits_field(state, "x"), bits_field(state, "y"), quad)
+            set_xy(state, ref_item(segment, if quad { 3u64 } else { 5u64 }),
+                ref_item(segment, if quad { 4u64 } else { 6u64 }))
+        }
+    } else if text_matches(kind, "Z") && truth(state, "current") {
+        set_bool(get_ref(state, "current"), "closed", true)
+        set_xy(state, get_ref(state, "startX"), get_ref(state, "startY"))
+    }
+}
+
+fn flatten(mut ws: [u8], path: u64, ctm: u64) -> u64 needs { Host } {
+    let m = if is_identity(ctm) { 0u64 } else { ctm }
+    let polys = new_array()
+    let state = new_record()
+    let mark = scope_mark()
+    for i in 0..ref_length(path) {
+        flatten_segment(mut ws, polys, state, m, ref_item(path, i))
+        scope_release(mark)
+    }
+    polys
+}
+
+fn clip_path(mut ws: [u8], ctx: u64, path: u64, even: bool) needs { Host } {
+    let clip = new_record()
+    set_ref(clip, "polygons", flatten(mut ws, path, get_ref(ctx, "ctm")))
+    set_text(clip, "fillRule", if even { "evenodd" } else { "nonzero" })
+    append(get_ref(ctx, "clipPaths"), clip)
+}
+
+fn clip_rect(mut ws: [u8], ctx: u64) needs { Host } {
+    let m = get_ref(ctx, "ctm")
+    if axis_aligned(m) {
+        let x = double_bits(0u64)
+        let y = double_bits(1u64)
+        let right = plus(x, double_bits(2u64))
+        let bottom = plus(y, double_bits(3u64))
+        let x0 = transform(m, x, y, 0u64)
+        let y0 = transform(m, x, y, 1u64)
+        let x1 = transform(m, right, bottom, 0u64)
+        let y1 = transform(m, right, bottom, 1u64)
+        let r = components(mut ws, minimum(x0, x1), minimum(y0, y1),
+            f64_abs_bits(minus(x1, x0)), f64_abs_bits(minus(y1, y0)))
+        append(get_ref(ctx, "clipRects"), r)
+    } else {
+        let path = new_array()
+        input_shape(mut ws, path, false, false)
+        clip_path(mut ws, ctx, path, false)
+    }
+}
+
+fn clip_rects(mut ws: [u8], ctx: u64, p: u64, n: u64) needs { Host } {
+    if ctx != 0u64 && p != 0u64 && n > 0u64 {
+        let path = new_array()
+        let mark = scope_mark()
+        for i in 0..smaller(n, 1024u64) {
+            let rect = new_array()
+            let addr = sat_add(p, wrap_mul(i, 32u64))
+            for j in 0..4u64 { append(rect, real_at(sat_add(addr, wrap_mul(j, 8u64)))) }
+            shape(mut ws, path, rect, false, 0u64, 0u64)
+            scope_release(mark)
+        }
+        clip_path(mut ws, ctx, path, false)
+    }
+}
+
+fn clip_bounds(mut ws: [u8], ctx: u64) -> bool needs { Host } {
+    let rects = get_ref(ctx, "clipRects")
+    let n = ref_length(rects)
+    for axis in 0..2u64 {
+        let size = sat_add(axis, 2u64)
+        let start = neg(INFINITY)
+        for i in 0..n {
+            start = maximum(start, component_bits(ref_item(rects, i), axis))
+        }
+        let end = INFINITY
+        for i in 0..n {
+            let rect = ref_item(rects, i)
+            end = minimum(end, plus(component_bits(rect, axis), component_bits(rect, size)))
+        }
+        double_result(axis, box_bits(mut ws, if n == 0u64 { 0u64 } else { start }))
+        double_result(size, box_bits(mut ws,
+            if n == 0u64 { 0u64 } else { maximum(0u64, minus(end, start)) }))
+    }
+    true
+}
+
+fn clip_import(mut ws: [u8], ctx: u64, s: [u8]) -> bool needs { Host } {
+    if equal(s, "_CGContextClipToRect") {
+        if ctx != 0u64 { clip_rect(mut ws, ctx) }
+        answer(0u64)
+    } else if equal(s, "_CGContextClipToRects") {
+        clip_rects(mut ws, ctx, reg(1u64), reg(2u64))
+        answer(0u64)
+    } else if equal(s, "_CGContextClip") || equal(s, "_CGContextEOClip") {
+        let path = get_ref(ctx, "path")
+        if ref_length(path) > 0u64 {
+            clip_path(mut ws, ctx, path, equal(s, "_CGContextEOClip"))
+            set_ref(ctx, "path", new_array())
+        }
+        answer(0u64)
+    } else {
+        equal(s, "_CGContextGetClipBoundingBox") && clip_bounds(mut ws, ctx)
+    }
+}
+
+// ---- Path imports and context path commands (path-imports.oil) -------------
+fn path_operation(s: [u8]) -> u64 needs { Host } {
+    if equal(s, "_CGContextMoveToPoint") || equal(s, "_CGPathMoveToPoint") { 1u64 }
+    else if equal(s, "_CGContextAddLineToPoint") || equal(s, "_CGPathAddLineToPoint") { 2u64 }
+    else if equal(s, "_CGContextAddCurveToPoint") || equal(s, "_CGPathAddCurveToPoint") { 3u64 }
+    else if equal(s, "_CGContextAddQuadCurveToPoint") || equal(s, "_CGPathAddQuadCurveToPoint") { 4u64 }
+    else if equal(s, "_CGContextAddArc") || equal(s, "_CGPathAddArc") { 5u64 }
+    else if equal(s, "_CGContextAddRect") || equal(s, "_CGPathAddRect") { 6u64 }
+    else if equal(s, "_CGContextAddEllipseInRect") || equal(s, "_CGPathAddEllipseInRect") { 7u64 }
+    else if equal(s, "_CGPathAddRoundedRect") { 8u64 }
+    else if equal(s, "_CGContextClosePath") || equal(s, "_CGPathCloseSubpath") { 9u64 }
+    else { 0u64 }
+}
+
+fn extend(mut ws: [u8], path: u64, op: u64, ctx: bool) needs { Host } {
+    if op == 1u64 || op == 2u64 {
+        vertex(mut ws, path, op == 1u64, double_bits(0u64), double_bits(1u64))
+    } else if op == 3u64 || op == 4u64 {
+        input_curve(mut ws, path, op == 3u64, false)
+    } else if op == 5u64 {
+        arc(mut ws, path, reg(if ctx { 1u64 } else { 2u64 }) != 0u64)
+    } else if op == 9u64 {
+        close_path(mut ws, path)
+    } else {
+        input_shape(mut ws, path, op == 7u64, op == 8u64)
+    }
+}
+
+fn path_import(mut ws: [u8], s: [u8]) -> bool needs { Host } {
+    let op = path_operation(s)
+    if op != 0u64 {
+        let value = property(reg(0u64))
+        if value != 0u64 {
+            if !present(value, "segments") { set_ref(value, "segments", new_array()) }
+            extend(mut ws, get_ref(value, "segments"), op, false)
+        }
+        answer(0u64)
+    } else if equal(s, "_CGPathCreateWithRect") || equal(s, "_CGPathCreateWithRoundedRect") ||
+        equal(s, "_CGPathCreateWithEllipseInRect") {
+        let list = new_array()
+        input_shape(mut ws, list, equal(s, "_CGPathCreateWithEllipseInRect"),
+            equal(s, "_CGPathCreateWithRoundedRect"))
+        answer(new_object("CGPath", path_object(list)))
+    } else {
+        (equal(s, "_CGPathCreateMutable") && answer(new_object("CGPath", path_object(new_array())))) ||
+        ((equal(s, "_CGPathCreateCopy") || equal(s, "_CGPathCreateMutableCopy")) &&
+            answer(new_object("CGPath", path_object(segments_of(mut ws, property(reg(0u64))))))) ||
+        (equal(s, "_CGPathGetBoundingBox") &&
+            path_bounds(mut ws, segments_of(mut ws, property(reg(0u64))))) ||
+        (equal(s, "_CGPathIsEmpty") &&
+            answer_bool(ref_length(segments_of(mut ws, property(reg(0u64)))) == 0u64)) ||
+        (equal(s, "_CGPathCreateCopyByStrokingPath") && stroking_path_import(mut ws)) ||
+        (equal(s, "_CGPathRelease") && answer(0u64)) ||
+        (equal(s, "_CGPathRetain") && answer(reg(0u64)))
+    }
+}
+
+fn path_context(mut ws: [u8], ctx: u64, s: [u8]) -> bool needs { Host } {
+    let op = path_operation(s)
+    if op != 0u64 {
+        if ctx != 0u64 { extend(mut ws, get_ref(ctx, "path"), op, true) }
+        answer(0u64)
+    } else if equal(s, "_CGContextBeginPath") {
+        if ctx != 0u64 { set_ref(ctx, "path", new_array()) }
+        answer(0u64)
+    } else if equal(s, "_CGContextAddPath") {
+        if ctx != 0u64 { append_segments(mut ws, get_ref(ctx, "path"), property(reg(1u64))) }
+        answer(0u64)
+    } else {
+        false
+    }
+}
+
+fn paint_context(mut ws: [u8], ctx: u64, s: [u8]) -> bool needs { Host } {
+    let fill = equal(s, "_CGContextFillRect") || equal(s, "_CGContextFillEllipseInRect")
+    let stroke = equal(s, "_CGContextStrokeRect") || equal(s, "_CGContextStrokeEllipseInRect")
+    if fill || stroke || equal(s, "_CGContextStrokeRectWithWidth") {
+        if ctx != 0u64 {
+            let oval = equal(s, "_CGContextFillEllipseInRect") || equal(s, "_CGContextStrokeEllipseInRect")
+            let width = if fill { 0u64 } else if stroke { stroke_width(ctx) } else { double_reg(4u64) }
+            paint_shape(mut ws, ctx, oval, width)
+        }
+        answer(0u64)
+    } else if equal(s, "_CGContextFillPath") || equal(s, "_CGContextEOFillPath") ||
+        equal(s, "_CGContextStrokePath") || equal(s, "_CGContextDrawPath") {
+        let mode = if equal(s, "_CGContextDrawPath") { reg(1u64) } else if equal(s, "_CGContextFillPath") {
+            0u64
+        } else if equal(s, "_CGContextEOFillPath") { 1u64 } else { 2u64 }
+        consume_path(mut ws, ctx, mode)
+        answer(0u64)
+    } else if equal(s, "_CGContextClearRect") {
+        if ctx != 0u64 {
+            let op = snapshot(mut ws, ctx, false)
+            set_ref(op, "clearRect", scalars(mut ws, 4u64))
+            command(ctx, op)
+        }
+        answer(0u64)
+    } else if equal(s, "_CGContextDrawImage") || equal(s, "_CGContextDrawRadialGradient") ||
+        equal(s, "_CGContextDrawLinearGradient") {
+        let image = equal(s, "_CGContextDrawImage")
+        let radial = equal(s, "_CGContextDrawRadialGradient")
+        if image {
+            paint_object(mut ws, ctx, property(reg(1u64)), true, false)
+        } else {
+            paint_gradient(mut ws, ctx, property(reg(1u64)), radial, reg(2u64))
+        }
+        answer(0u64)
+    } else {
+        false
+    }
+}
+
+fn swift_context(mut ws: [u8], s: [u8]) -> bool needs { Host } {
+    let is_move = equal(s, "_$$sSo12CGContextRefa12CoreGraphicsE4move2toySo7CGPointV_tF")
+    if is_move || equal(s, "_$$sSo12CGContextRefa12CoreGraphicsE7addLine2toySo7CGPointV_tF") {
+        let ctx = context(mut ws, 20u64)
+        if ctx != 0u64 {
+            vertex(mut ws, get_ref(ctx, "path"), is_move, double_bits(0u64), double_bits(1u64))
+        }
+        true
+    } else if equal(s, "_$$sSo12CGContextRefa12CoreGraphicsE8fillPath5usingyAC14CGPathFillRuleO_tF") {
+        consume_path(mut ws, context(mut ws, 20u64), if reg(0u64) == 1u64 { 1u64 } else { 0u64 })
+        true
+    } else if equal(s, "_$$sSo12CGContextRefa12CoreGraphicsE4draw_2in8byTilingySo07CGImageB0a_So6CGRectVSbtF") {
+        paint_object(mut ws, context(mut ws, 20u64), property(reg(0u64)), true, false)
+        true
+    } else {
+        false
+    }
+}
+
+// ---- CGPathCreateCopyByStrokingPath (stroked-path.oil) ---------------------
+fn stroke_point(mut ws: [u8], x: u64, y: u64) -> u64 needs { Host } {
+    let p = new_array()
+    add_real(mut ws, p, x)
+    add_real(mut ws, p, y)
+    p
+}
+
+fn stroke_add_polygon(mut ws: [u8], out: u64, pts: u64) needs { Host } {
+    let n = ref_length(pts)
+    if n >= 3u64 {
+        let area = 0u64
+        for i in 0..n {
+            let p = ref_item(pts, i)
+            let q = ref_item(pts, if sat_add(i, 1u64) == n { 0u64 } else { sat_add(i, 1u64) })
+            area = plus(area, minus(times(component_bits(p, 0u64), component_bits(q, 1u64)),
+                times(component_bits(p, 1u64), component_bits(q, 0u64))))
+        }
+        let reverse = positive(area)
+        for i in 0..n {
+            let index = if reverse { sat_sub(sat_sub(n, 1u64), i) } else { i }
+            let p = ref_item(pts, index)
+            if i == 0u64 {
+                vertex(mut ws, out, true, component_bits(p, 0u64), component_bits(p, 1u64))
+            } else {
+                vertex(mut ws, out, false, component_bits(p, 0u64), component_bits(p, 1u64))
+            }
+        }
+        close_path(mut ws, out)
+    }
+}
+
+fn stroke_disk(mut ws: [u8], out: u64, cx: u64, cy: u64, radius: u64) needs { Host } {
+    if positive(radius) {
+        let pts = new_array()
+        let step = divide(TURN, quantity(12u64))
+        for i in 0..12u64 {
+            let angle = times(step, quantity(i))
+            append(pts, stroke_point(mut ws,
+                plus(cx, times(radius, cosine(box_bits(mut ws, angle)))),
+                plus(cy, times(radius, sine(box_bits(mut ws, angle))))))
+        }
+        stroke_add_polygon(mut ws, out, pts)
+    }
+}
+
+fn stroke_square(mut ws: [u8], out: u64, cx: u64, cy: u64, half: u64) needs { Host } {
+    let pts = new_array()
+    append(pts, stroke_point(mut ws, minus(cx, half), minus(cy, half)))
+    append(pts, stroke_point(mut ws, plus(cx, half), minus(cy, half)))
+    append(pts, stroke_point(mut ws, plus(cx, half), plus(cy, half)))
+    append(pts, stroke_point(mut ws, minus(cx, half), plus(cy, half)))
+    stroke_add_polygon(mut ws, out, pts)
+}
+
+fn stroke_outline_join(mut ws: [u8], out: u64, ax: u64, ay: u64, bx: u64, by: u64,
+    cx: u64, cy: u64, half: u64, join: u64, miter: u64) needs { Host } {
+    let d1x = minus(bx, ax)
+    let d1y = minus(by, ay)
+    let d2x = minus(cx, bx)
+    let d2y = minus(cy, by)
+    let l1 = f64_sqrt_bits(magnitude2(d1x, d1y))
+    let l2 = f64_sqrt_bits(magnitude2(d2x, d2y))
+    if positive(l1) && positive(l2) {
+        if join == 1u64 {
+            stroke_disk(mut ws, out, bx, by, half)
+        } else {
+            let t1x = divide(d1x, l1)
+            let t1y = divide(d1y, l1)
+            let t2x = divide(d2x, l2)
+            let t2y = divide(d2y, l2)
+            let cross = minus(times(t1x, t2y), times(t1y, t2x))
+            if f64_abs_bits(cross) >= EPSILON {
+                let neg_turn = positive(cross)
+                let o1x = if neg_turn { t1y } else { neg(t1y) }
+                let o1y = if neg_turn { neg(t1x) } else { t1x }
+                let o2x = if neg_turn { t2y } else { neg(t2y) }
+                let o2y = if neg_turn { neg(t2x) } else { t2x }
+                let p1 = stroke_point(mut ws, plus(bx, times(half, o1x)), plus(by, times(half, o1y)))
+                let p2 = stroke_point(mut ws, plus(bx, times(half, o2x)), plus(by, times(half, o2y)))
+                if join == 0u64 {
+                    let denom = plus(DOUBLE_ONE, dot(o1x, o1y, o2x, o2y))
+                    if f64_gt_bits(denom, EPSILON) && f64_le_bits(TWO, times(times(miter, miter), denom)) {
+                        let k = divide(half, denom)
+                        let m = stroke_point(mut ws, plus(bx, times(k, plus(o1x, o2x))),
+                            plus(by, times(k, plus(o1y, o2y))))
+                        let pts = new_array()
+                        append(pts, stroke_point(mut ws, bx, by))
+                        append(pts, p1)
+                        append(pts, m)
+                        append(pts, p2)
+                        stroke_add_polygon(mut ws, out, pts)
+                    } else {
+                        let pts = new_array()
+                        append(pts, stroke_point(mut ws, bx, by))
+                        append(pts, p1)
+                        append(pts, p2)
+                        stroke_add_polygon(mut ws, out, pts)
+                    }
+                } else {
+                    let pts = new_array()
+                    append(pts, stroke_point(mut ws, bx, by))
+                    append(pts, p1)
+                    append(pts, p2)
+                    stroke_add_polygon(mut ws, out, pts)
+                }
+            }
+        }
+    }
+}
+
+fn stroke_segment_contour(mut ws: [u8], out: u64, ax: u64, ay: u64, bx: u64, by: u64,
+    half: u64, start_ext: u64, end_ext: u64) needs { Host } {
+    let dx = minus(bx, ax)
+    let dy = minus(by, ay)
+    let len2 = magnitude2(dx, dy)
+    if positive(len2) {
+        let len = f64_sqrt_bits(len2)
+        let tx = divide(dx, len)
+        let ty = divide(dy, len)
+        let nx = neg(ty)
+        let ny = tx
+        let sx = minus(ax, times(start_ext, tx))
+        let sy = minus(ay, times(start_ext, ty))
+        let ex = plus(bx, times(end_ext, tx))
+        let ey = plus(by, times(end_ext, ty))
+        let pts = new_array()
+        append(pts, stroke_point(mut ws, plus(sx, times(half, nx)), plus(sy, times(half, ny))))
+        append(pts, stroke_point(mut ws, plus(ex, times(half, nx)), plus(ey, times(half, ny))))
+        append(pts, stroke_point(mut ws, minus(ex, times(half, nx)), minus(ey, times(half, ny))))
+        append(pts, stroke_point(mut ws, minus(sx, times(half, nx)), minus(sy, times(half, ny))))
+        stroke_add_polygon(mut ws, out, pts)
+    }
+}
+
+fn stroke_polyline(mut ws: [u8], out: u64, poly: u64, half: u64, cap: u64, join: u64,
+    miter: u64) needs { Host } {
+    let points = get_ref(poly, "points")
+    let n = ref_length(points)
+    let closed = truth(poly, "closed")
+    if n == 1u64 {
+        let p = ref_item(points, 0u64)
+        let px = component_bits(p, 0u64)
+        let py = component_bits(p, 1u64)
+        if cap == 1u64 { stroke_disk(mut ws, out, px, py, half) }
+        else if cap == 2u64 { stroke_square(mut ws, out, px, py, half) }
+    } else if n >= 2u64 {
+        let edges = if closed { n } else { sat_sub(n, 1u64) }
+        for e in 0..edges {
+            let a = ref_item(points, e)
+            let b = ref_item(points, if sat_add(e, 1u64) == n { 0u64 } else { sat_add(e, 1u64) })
+            let ax = component_bits(a, 0u64)
+            let ay = component_bits(a, 1u64)
+            let bx = component_bits(b, 0u64)
+            let by = component_bits(b, 1u64)
+            let start_ext = if !closed && e == 0u64 && cap == 2u64 { half } else { 0u64 }
+            let end_ext = if !closed && sat_add(e, 1u64) == edges && cap == 2u64 { half } else { 0u64 }
+            stroke_segment_contour(mut ws, out, ax, ay, bx, by, half, start_ext, end_ext)
+        }
+        if !closed && cap == 1u64 {
+            let first_pt = ref_item(points, 0u64)
+            let last_pt = ref_item(points, sat_sub(n, 1u64))
+            stroke_disk(mut ws, out, component_bits(first_pt, 0u64), component_bits(first_pt, 1u64), half)
+            stroke_disk(mut ws, out, component_bits(last_pt, 0u64), component_bits(last_pt, 1u64), half)
+        }
+        if closed {
+            for v in 0..n {
+                let prev_pt = ref_item(points, if v == 0u64 { sat_sub(n, 1u64) } else { sat_sub(v, 1u64) })
+                let cur = ref_item(points, v)
+                let next_pt = ref_item(points, if sat_add(v, 1u64) == n { 0u64 } else { sat_add(v, 1u64) })
+                stroke_outline_join(mut ws, out, component_bits(prev_pt, 0u64), component_bits(prev_pt, 1u64),
+                    component_bits(cur, 0u64), component_bits(cur, 1u64),
+                    component_bits(next_pt, 0u64), component_bits(next_pt, 1u64), half, join, miter)
+            }
+        } else {
+            for v in 0..sat_sub(n, 2u64) {
+                let index = sat_add(v, 1u64)
+                let prev_pt = ref_item(points, v)
+                let cur = ref_item(points, index)
+                let next_pt = ref_item(points, sat_add(index, 1u64))
+                stroke_outline_join(mut ws, out, component_bits(prev_pt, 0u64), component_bits(prev_pt, 1u64),
+                    component_bits(cur, 0u64), component_bits(cur, 1u64),
+                    component_bits(next_pt, 0u64), component_bits(next_pt, 1u64), half, join, miter)
+            }
+        }
+    }
+}
+
+fn stroke_transform(mut ws: [u8], ptr: u64) -> u64 needs { Host } {
+    if ptr == 0u64 {
+        identity(mut ws)
+    } else {
+        let list = new_array()
+        for i in 0..6u64 { append(list, real_at(sat_add(ptr, wrap_mul(i, 8u64)))) }
+        list
+    }
+}
+
+fn stroked_path(mut ws: [u8], path: u64, transform_ptr: u64, width: u64, cap: u64,
+    join: u64, miter_limit: u64) -> u64 needs { Host } {
+    let out = new_array()
+    if path != 0u64 && finite(width) && positive(width) {
+        let half = times(width, HALF)
+        let m = stroke_transform(mut ws, transform_ptr)
+        let polys = flatten(mut ws, segments_of(mut ws, path), m)
+        let mark = scope_mark()
+        let join_style = join & 3u64
+        let cap_style = cap & 3u64
+        let limit = if finite(miter_limit) && f64_gt_bits(miter_limit, EPSILON) { miter_limit } else { TEN }
+        for i in 0..ref_length(polys) {
+            stroke_polyline(mut ws, out, ref_item(polys, i), half, cap_style, join_style, limit)
+            scope_release(mark)
+        }
+    }
+    out
+}
+
+fn stroking_path_import(mut ws: [u8]) -> bool needs { Host } {
+    let source = property(reg(0u64))
+    let path = stroked_path(mut ws, source, reg(1u64), real_bits(double_reg(0u64)),
+        reg(2u64), reg(3u64), real_bits(double_reg(1u64)))
+    answer(new_object("CGPath", path_object(path)))
+}

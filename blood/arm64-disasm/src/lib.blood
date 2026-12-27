@@ -1,0 +1,1582 @@
+// Pure zero-unsafe ARM64 disassembly, dyld LEB128, Mach-O scanning and
+// lightweight Swift symbol demangling for the iOS diagnostics surface.
+// Rewritten from the pure-logic portions of runtime/ios/{cpu,swift,hosted}.mjs
+// and the Mach-O / Swift ABI helpers in oil/{macho,swift}.
+
+const ALL: u64 = 0xffffffffffffffffu64;
+const SIGN_BIT: u64 = 0x8000000000000000u64;
+const BIT31: u64 = 0x80000000u64;
+
+struct MaskInfo { valid: bool, value: u64 }
+struct Ident { valid: bool, next: u64, text: str }
+struct SwiftInfo { module: str, type_name: str, function: str, kind: u64 }
+
+@overflow(wrap)
+fn wrap_add(a: u64, b: u64) -> u64 { a.wrapping_add(b) }
+@overflow(wrap)
+fn wrap_sub(a: u64, b: u64) -> u64 { a.wrapping_sub(b) }
+@overflow(wrap)
+fn wrap_mul(a: u64, b: u64) -> u64 { a.wrapping_mul(b) }
+
+// Instruction classes returned by insn_class().
+const CLASS_INVALID: u64 = 0u64;
+const CLASS_BRANCH: u64 = 1u64;
+const CLASS_BRANCH_REG: u64 = 2u64;
+const CLASS_BRANCH_COND: u64 = 3u64;
+const CLASS_DATA_IMM: u64 = 4u64;
+const CLASS_DATA_REG: u64 = 5u64;
+const CLASS_CSEL: u64 = 6u64;
+const CLASS_LOAD: u64 = 7u64;
+const CLASS_STORE: u64 = 8u64;
+const CLASS_LOAD_PAIR: u64 = 9u64;
+const CLASS_STORE_PAIR: u64 = 10u64;
+const CLASS_SYSTEM: u64 = 11u64;
+
+const MH_MAGIC: u64 = 0xfeedfaceu64;
+const MH_MAGIC_64: u64 = 0xfeedfacfu64;
+const FAT_MAGIC: u64 = 0xcafebabeu64;
+const FAT_MAGIC_64: u64 = 0xcafebabfu64;
+const CPU_ARM64: u64 = 0x0100000cu64;
+const LC_SEGMENT_64: u64 = 25u64;
+const LC_LOAD_DYLIB: u64 = 12u64;
+const LC_MAIN: u64 = 0x80000028u64;
+const LC_DYLD_CHAINED_FIXUPS: u64 = 0x80000034u64;
+
+fn write_str(text: str, mut out: [u8]) -> u32 {
+    let n = text.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = text.byte(i) };
+    count.to_u32()
+}
+
+fn push_digit(mut s: str, digit: u64) {
+    let table = "0123456789abcdef";
+    s.push(table[digit..digit + 1u64].clone())
+}
+
+@overflow(wrap)
+fn append_hex(mut s: str, value: u64) {
+    if value == 0u64 { s.push("0"); return };
+    let started = false;
+    let shift = 60u64;
+    while true {
+        let digit = (value >> shift) & 15u64;
+        if digit != 0u64 || started {
+            push_digit(mut s, digit);
+            started = true
+        };
+        if shift == 0u64 { break };
+        shift = shift - 4u64
+    }
+}
+
+@overflow(wrap)
+fn append_hex_width(mut s: str, value: u64, width: u64) {
+    let remaining = width;
+    while remaining > 0u64 {
+        remaining = remaining - 1u64;
+        push_digit(mut s, (value >> (remaining * 4u64)) & 15u64)
+    }
+}
+
+@overflow(wrap)
+fn append_hex_addr(mut s: str, value: u64) {
+    s.push("0x");
+    append_hex(mut s, value)
+}
+
+@overflow(wrap)
+fn append_signed_hex(mut s: str, value: u64) {
+    if (value & SIGN_BIT) != 0u64 {
+        s.push("-");
+        append_hex(mut s, wrap_sub(0u64, value))
+    } else {
+        append_hex(mut s, value)
+    }
+}
+
+@overflow(wrap)
+fn append_offset(mut s: str, value: u64) {
+    if (value & SIGN_BIT) != 0u64 {
+        s.push("#-0x");
+        append_hex(mut s, wrap_sub(0u64, value))
+    } else {
+        s.push("#0x");
+        append_hex(mut s, value)
+    }
+}
+
+fn append_dec(mut s: str, value: u64) {
+    std.text.push_u64(mut s, value)
+}
+
+@overflow(wrap)
+fn sext(value: u64, sign: u64) -> u64 {
+    wrap_sub(value ^ sign, sign)
+}
+
+// ---------------------------------------------------------------------------
+// ARM64 instruction predicates and field helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn clz64(value: u64) -> u64 {
+    if value == 0u64 { return 64u64 };
+    let x = value;
+    let n = 0u64;
+    while (x & SIGN_BIT) == 0u64 {
+        x = x << 1u64;
+        n = n + 1u64
+    };
+    n
+}
+
+@overflow(wrap)
+fn decode_bitmask(n: u64, imms: u64, immr: u64, sf: bool) -> MaskInfo {
+    let combined = ((n & 1u64) << 6u64) | ((ALL ^ (imms & 63u64)) & 63u64);
+    let msb = 63u64 - clz64(combined);
+    if msb < 1u64 { return MaskInfo { valid: false, value: 0u64 } };
+    if !sf && n != 0u64 { return MaskInfo { valid: false, value: 0u64 } };
+    if msb > 6u64 { return MaskInfo { valid: false, value: 0u64 } };
+    let width = if sf { 64u64 } else { 32u64 };
+    let esize = 1u64 << msb;
+    if esize > width { return MaskInfo { valid: false, value: 0u64 } };
+    let levels = esize - 1u64;
+    if (imms & levels) == levels { return MaskInfo { valid: false, value: 0u64 } };
+    let s = imms & levels;
+    let r = immr & levels;
+    let ones = s + 1u64;
+    let welem = if ones >= 64u64 { ALL } else { (1u64 << ones) - 1u64 };
+    let emask = if esize == 64u64 { ALL } else { (1u64 << esize) - 1u64 };
+    let rotated = if r == 0u64 {
+        welem & emask
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & emask
+    };
+    let result = rotated;
+    let shift = esize;
+    while shift < width {
+        result = result | (rotated << shift);
+        shift = shift + esize
+    };
+    let final = if sf { result } else { result & 0xffffffffu64 };
+    MaskInfo { valid: true, value: final }
+}
+
+@overflow(wrap)
+fn is_b(word: u64) -> bool { (word & 0xfc000000u64) == 0x14000000u64 }
+@overflow(wrap)
+fn is_bl(word: u64) -> bool { (word & 0xfc000000u64) == 0x94000000u64 }
+@overflow(wrap)
+fn is_bcond(word: u64) -> bool { (word & 0xff000010u64) == 0x54000000u64 }
+@overflow(wrap)
+fn is_cbz(word: u64) -> bool { (word & 0x7e000000u64) == 0x34000000u64 }
+@overflow(wrap)
+fn is_tbz(word: u64) -> bool { (word & 0x7e000000u64) == 0x36000000u64 }
+@overflow(wrap)
+fn is_br(word: u64) -> bool { (word & 0xfffffc1fu64) == 0xd61f0000u64 }
+@overflow(wrap)
+fn is_blr(word: u64) -> bool { (word & 0xfffffc1fu64) == 0xd63f0000u64 }
+@overflow(wrap)
+fn is_ret(word: u64) -> bool { (word & 0xfffffc1fu64) == 0xd65f0000u64 }
+@overflow(wrap)
+fn is_nop(word: u64) -> bool { word == 0xd503201fu64 }
+@overflow(wrap)
+fn is_svc(word: u64) -> bool { (word & 0xffe0001fu64) == 0xd4000001u64 }
+@overflow(wrap)
+fn is_brk(word: u64) -> bool { (word & 0xffe0001fu64) == 0xd4200000u64 }
+
+@overflow(wrap)
+fn is_addsub_imm(word: u64) -> bool { (word & 0x1f800000u64) == 0x11000000u64 }
+@overflow(wrap)
+fn is_move_imm(word: u64) -> bool { (word & 0x1f800000u64) == 0x12800000u64 }
+@overflow(wrap)
+fn is_adr(word: u64) -> bool { (word & 0x1f000000u64) == 0x10000000u64 }
+@overflow(wrap)
+fn is_logical_imm(word: u64) -> bool { (word & 0x1f800000u64) == 0x12000000u64 }
+@overflow(wrap)
+fn is_bitfield(word: u64) -> bool { (word & 0x1f800000u64) == 0x13000000u64 }
+@overflow(wrap)
+fn is_addsub_shifted(word: u64) -> bool { (word & 0x1f200000u64) == 0x0b000000u64 }
+@overflow(wrap)
+fn is_addsub_extended(word: u64) -> bool { (word & 0x1f200000u64) == 0x0b200000u64 }
+@overflow(wrap)
+fn is_logical_shifted(word: u64) -> bool { (word & 0x1f000000u64) == 0x0a000000u64 }
+@overflow(wrap)
+fn is_csel(word: u64) -> bool { (word & 0x7fe00c00u64) == 0x1a800000u64 }
+@overflow(wrap)
+fn is_dp2(word: u64) -> bool { (word & 0x7fe00000u64) == 0x1ac00000u64 }
+@overflow(wrap)
+fn is_dp3(word: u64) -> bool { (word & 0x7fe00000u64) == 0x1b000000u64 }
+@overflow(wrap)
+fn is_pair(word: u64) -> bool { (word & 0x3e000000u64) == 0x28000000u64 }
+@overflow(wrap)
+fn is_ldst_unsigned(word: u64) -> bool { (word & 0x3f000000u64) == 0x39000000u64 }
+@overflow(wrap)
+fn is_ldst_unscaled(word: u64) -> bool { (word & 0x3f000000u64) == 0x38000000u64 }
+
+// Condition code names used by B.cond and CSEL.
+fn cond_name(cond: u64) -> str {
+    if cond == 0u64 { "eq" }
+    else if cond == 1u64 { "ne" }
+    else if cond == 2u64 { "cs" }
+    else if cond == 3u64 { "cc" }
+    else if cond == 4u64 { "mi" }
+    else if cond == 5u64 { "pl" }
+    else if cond == 6u64 { "vs" }
+    else if cond == 7u64 { "vc" }
+    else if cond == 8u64 { "hi" }
+    else if cond == 9u64 { "ls" }
+    else if cond == 10u64 { "ge" }
+    else if cond == 11u64 { "lt" }
+    else if cond == 12u64 { "gt" }
+    else if cond == 13u64 { "le" }
+    else if cond == 14u64 { "al" }
+    else { "nv" }
+}
+
+fn shift_name(shift: u64) -> str {
+    if shift == 0u64 { "lsl" } else if shift == 1u64 { "lsr" } else if shift == 2u64 { "asr" } else { "ror" }
+}
+
+fn extend_name(option: u64) -> str {
+    if option == 0u64 { "uxtb" }
+    else if option == 1u64 { "uxth" }
+    else if option == 2u64 { "uxtw" }
+    else if option == 3u64 { "uxtx" }
+    else if option == 4u64 { "sxtb" }
+    else if option == 5u64 { "sxth" }
+    else if option == 6u64 { "sxtw" }
+    else { "sxtx" }
+}
+
+@overflow(wrap)
+fn append_gpr(mut s: str, r: u64, sf: bool, sp_ok: bool) {
+    if r == 31u64 {
+        if sp_ok {
+            if sf { s.push("sp") } else { s.push("wsp") }
+        } else {
+            if sf { s.push("xzr") } else { s.push("wzr") }
+        }
+    } else {
+        if sf { s.push("x") } else { s.push("w") };
+        append_dec(mut s, r)
+    }
+}
+
+@overflow(wrap)
+fn b_target(word: u64, pc: u64) -> u64 {
+    wrap_add(pc, wrap_mul(sext(word & 67108863u64, 33554432u64), 4u64))
+}
+
+@overflow(wrap)
+fn bcond_target(word: u64, pc: u64) -> u64 {
+    let imm = (word >> 5u64) & 524287u64;
+    wrap_add(pc, wrap_mul(sext(imm, 262144u64), 4u64))
+}
+
+@overflow(wrap)
+fn tbz_target(word: u64, pc: u64) -> u64 {
+    let imm = (word >> 5u64) & 16383u64;
+    wrap_add(pc, wrap_mul(sext(imm, 8192u64), 4u64))
+}
+
+@overflow(wrap)
+fn adr_target(word: u64, pc: u64) -> u64 {
+    let raw = (((word >> 5u64) & 524287u64) << 2u64) | ((word >> 29u64) & 3u64);
+    let delta = sext(raw, 1048576u64);
+    if (word & BIT31) != 0u64 {
+        wrap_add(pc & 0xfffffffffffff000u64, wrap_mul(delta, 4096u64))
+    } else {
+        wrap_add(pc, delta)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM64 disassembler
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn disasm_text(word: u64, pc: u64) -> str {
+    let s = "";
+    if is_nop(word) { return "nop" };
+    if is_svc(word) {
+        s.push("svc #0x");
+        append_hex(mut s, (word >> 5u64) & 65535u64);
+        return s
+    };
+    if is_brk(word) {
+        s.push("brk #0x");
+        append_hex(mut s, (word >> 5u64) & 65535u64);
+        return s
+    };
+    if is_b(word) {
+        s.push("b ");
+        append_hex_addr(mut s, b_target(word, pc));
+        return s
+    };
+    if is_bl(word) {
+        s.push("bl ");
+        append_hex_addr(mut s, b_target(word, pc));
+        return s
+    };
+    if is_ret(word) {
+        let rn = (word >> 5u64) & 31u64;
+        if rn == 30u64 { return "ret" };
+        s.push("ret x");
+        append_dec(mut s, rn);
+        return s
+    };
+    if is_br(word) {
+        s.push("br ");
+        append_gpr(mut s, (word >> 5u64) & 31u64, true, false);
+        return s
+    };
+    if is_blr(word) {
+        s.push("blr ");
+        append_gpr(mut s, (word >> 5u64) & 31u64, true, false);
+        return s
+    };
+    if is_bcond(word) {
+        s.push("b.");
+        s.push(cond_name(word & 15u64));
+        s.push(" ");
+        append_hex_addr(mut s, bcond_target(word, pc));
+        return s
+    };
+    if is_cbz(word) {
+        let sf = (word & BIT31) != 0u64;
+        let nonzero = (word & 16777216u64) != 0u64;
+        if nonzero { s.push("cbnz ") } else { s.push("cbz ") };
+        append_gpr(mut s, word & 31u64, sf, false);
+        s.push(", ");
+        append_hex_addr(mut s, bcond_target(word, pc));
+        return s
+    };
+    if is_tbz(word) {
+        let bit5 = (word >> 31u64) & 1u64;
+        let op = (word >> 24u64) & 1u64;
+        let bitpos = (bit5 << 5u64) | ((word >> 19u64) & 31u64);
+        if op != 0u64 { s.push("tbnz ") } else { s.push("tbz ") };
+        append_gpr(mut s, word & 31u64, bit5 != 0u64, false);
+        s.push(", #");
+        append_dec(mut s, bitpos);
+        s.push(", ");
+        append_hex_addr(mut s, tbz_target(word, pc));
+        return s
+    };
+
+    // Load/store pairs.
+    if is_pair(word) {
+        let opc = (word >> 30u64) & 3u64;
+        let is_load = (word & 4194304u64) != 0u64;
+        let mode = (word >> 23u64) & 3u64;
+        let valid = opc == 0u64 || opc == 2u64 || (opc == 1u64 && is_load);
+        if valid {
+            let sf = opc == 2u64;
+            let scale = if sf { 8u64 } else { 4u64 };
+            let imm7 = (word >> 15u64) & 127u64;
+            let offset = wrap_mul(sext(imm7, 64u64), scale);
+            let rt2 = (word >> 10u64) & 31u64;
+            let rn = (word >> 5u64) & 31u64;
+            let rt = word & 31u64;
+            if is_load {
+                if opc == 1u64 { s.push("ldpsw ") }
+                else if mode == 0u64 { s.push("ldnp ") }
+                else { s.push("ldp ") }
+            } else {
+                if mode == 0u64 { s.push("stnp ") } else { s.push("stp ") }
+            };
+            append_gpr(mut s, rt, sf, false);
+            s.push(", ");
+            append_gpr(mut s, rt2, sf, false);
+            s.push(", [");
+            append_gpr(mut s, rn, true, true);
+            if mode == 3u64 {
+                if offset != 0u64 { s.push(", "); append_offset(mut s, offset) };
+                s.push("]!");
+            } else if mode == 1u64 {
+                s.push("], ");
+                append_offset(mut s, offset);
+            } else {
+                if offset != 0u64 { s.push(", "); append_offset(mut s, offset) };
+                s.push("]");
+            };
+            return s
+        }
+    };
+
+    // Single-register load/store.
+    let unsigned_ldst = is_ldst_unsigned(word);
+    if unsigned_ldst || is_ldst_unscaled(word) {
+        let size = (word >> 30u64) & 3u64;
+        let opc = (word >> 22u64) & 3u64;
+        if !(unsigned_ldst && opc == 2u64 && size == 3u64) && !(opc == 3u64 && size >= 2u64) {
+            let sf = if opc == 0u64 || opc == 1u64 { size == 3u64 } else { opc == 2u64 };
+            let valid = opc <= 3u64;
+            if valid {
+                let load = opc != 0u64;
+                let signed_load = opc >= 2u64;
+                if !unsigned_ldst {
+                    if opc == 0u64 {
+                        if size == 0u64 { s.push("sturb ") }
+                        else if size == 1u64 { s.push("sturh ") }
+                        else { s.push("stur ") }
+                    } else if opc == 1u64 {
+                        if size == 0u64 { s.push("ldurb ") }
+                        else if size == 1u64 { s.push("ldurh ") }
+                        else { s.push("ldur ") }
+                    } else if size == 0u64 { s.push("ldursb ") }
+                    else if size == 1u64 { s.push("ldursh ") }
+                    else { s.push("ldursw ") }
+                } else if !signed_load {
+                    if load {
+                        if size == 0u64 { s.push("ldrb ") }
+                        else if size == 1u64 { s.push("ldrh ") }
+                        else { s.push("ldr ") }
+                    } else {
+                        if size == 0u64 { s.push("strb ") }
+                        else if size == 1u64 { s.push("strh ") }
+                        else { s.push("str ") }
+                    }
+                } else if size == 0u64 { s.push("ldrsb ") }
+                else if size == 1u64 { s.push("ldrsh ") }
+                else { s.push("ldrsw ") };
+                let rt = word & 31u64;
+                let rn = (word >> 5u64) & 31u64;
+                append_gpr(mut s, rt, sf, false);
+                s.push(", [");
+                append_gpr(mut s, rn, true, true);
+                let offset = if unsigned_ldst {
+                    ((word >> 10u64) & 4095u64) << size
+                } else {
+                    sext((word >> 12u64) & 511u64, 256u64)
+                };
+                if offset != 0u64 {
+                    s.push(", ");
+                    append_offset(mut s, offset)
+                };
+                s.push("]");
+                return s
+            }
+        }
+    };
+
+    // ADR / ADRP.
+    if is_adr(word) {
+        let rd = word & 31u64;
+        if (word & BIT31) != 0u64 { s.push("adrp ") } else { s.push("adr ") };
+        append_gpr(mut s, rd, true, false);
+        s.push(", ");
+        append_hex_addr(mut s, adr_target(word, pc));
+        return s
+    };
+
+    // ADD/SUB immediate.
+    if is_addsub_imm(word) {
+        let sf = (word & BIT31) != 0u64;
+        let sub = (word & 1073741824u64) != 0u64;
+        let sets = (word & 536870912u64) != 0u64;
+        if sub {
+            if sets { s.push("subs ") } else { s.push("sub ") }
+        } else {
+            if sets { s.push("adds ") } else { s.push("add ") }
+        };
+        let rd = word & 31u64;
+        let rn = (word >> 5u64) & 31u64;
+        let imm12 = (word >> 10u64) & 4095u64;
+        let shifted = (word & 4194304u64) != 0u64;
+        let value = if shifted { imm12 << 12u64 } else { imm12 };
+        append_gpr(mut s, rd, sf, !sets);
+        s.push(", ");
+        append_gpr(mut s, rn, sf, true);
+        s.push(", #0x");
+        append_hex(mut s, value);
+        return s
+    };
+
+    // MOVZ / MOVK / MOVN.
+    if is_move_imm(word) {
+        let opc = (word >> 29u64) & 3u64;
+        if opc == 0u64 || opc == 2u64 || opc == 3u64 {
+            if opc == 0u64 { s.push("movn ") }
+            else if opc == 2u64 { s.push("movz ") }
+            else { s.push("movk ") };
+            let sf = (word & BIT31) != 0u64;
+            let hw = (word >> 21u64) & 3u64;
+            let imm16 = (word >> 5u64) & 65535u64;
+            append_gpr(mut s, word & 31u64, sf, false);
+            s.push(", #0x");
+            append_hex(mut s, imm16);
+            if hw != 0u64 {
+                s.push(", lsl #0x");
+                append_hex(mut s, hw * 16u64)
+            };
+            return s
+        }
+    };
+
+    // Logical immediate.
+    if is_logical_imm(word) {
+        let sf = (word & BIT31) != 0u64;
+        let opc = (word >> 29u64) & 3u64;
+        let n = (word >> 22u64) & 1u64;
+        let immr = (word >> 16u64) & 63u64;
+        let imms = (word >> 10u64) & 63u64;
+        let mask = decode_bitmask(n, imms, immr, sf);
+        if mask.valid {
+            if opc == 0u64 { s.push("and ") }
+            else if opc == 1u64 { s.push("orr ") }
+            else if opc == 2u64 { s.push("eor ") }
+            else { s.push("ands ") };
+            append_gpr(mut s, word & 31u64, sf, false);
+            s.push(", ");
+            append_gpr(mut s, (word >> 5u64) & 31u64, sf, false);
+            s.push(", #0x");
+            append_hex(mut s, mask.value);
+            return s
+        }
+    };
+
+    // Bitfield / shifts (LSL, LSR, ASR).
+    if is_bitfield(word) {
+        let sf = (word & BIT31) != 0u64;
+        let opc = (word >> 29u64) & 3u64;
+        let n = (word >> 22u64) & 1u64;
+        let width = if sf { 64u64 } else { 32u64 };
+        let valid_n = if sf { n == 1u64 } else { n == 0u64 };
+        if valid_n && opc <= 2u64 {
+            let immr = (word >> 16u64) & 63u64;
+            let imms = (word >> 10u64) & 63u64;
+            let rd = word & 31u64;
+            let rn = (word >> 5u64) & 31u64;
+            if opc == 2u64 {
+                let shift = width - 1u64 - imms;
+                let lsl = imms < width && immr == (wrap_sub(width, shift) & (width - 1u64));
+                if lsl {
+                    s.push("lsl ");
+                    append_gpr(mut s, rd, sf, false);
+                    s.push(", ");
+                    append_gpr(mut s, rn, sf, false);
+                    s.push(", #");
+                    append_dec(mut s, shift);
+                    return s
+                };
+                if imms == width - 1u64 && immr < width {
+                    s.push("lsr ");
+                    append_gpr(mut s, rd, sf, false);
+                    s.push(", ");
+                    append_gpr(mut s, rn, sf, false);
+                    s.push(", #");
+                    append_dec(mut s, immr);
+                    return s
+                };
+                s.push("ubfm ");
+                append_gpr(mut s, rd, sf, false);
+                s.push(", ");
+                append_gpr(mut s, rn, sf, false);
+                s.push(", #0x");
+                append_hex(mut s, immr);
+                s.push(", #0x");
+                append_hex(mut s, imms);
+                return s
+            };
+            if opc == 0u64 && imms == width - 1u64 && immr < width {
+                s.push("asr ");
+                append_gpr(mut s, rd, sf, false);
+                s.push(", ");
+                append_gpr(mut s, rn, sf, false);
+                s.push(", #");
+                append_dec(mut s, immr);
+                return s
+            };
+            if opc == 0u64 { s.push("sbfm ") } else { s.push("bfm ") };
+            append_gpr(mut s, rd, sf, false);
+            s.push(", ");
+            append_gpr(mut s, rn, sf, false);
+            s.push(", #0x");
+            append_hex(mut s, immr);
+            s.push(", #0x");
+            append_hex(mut s, imms);
+            return s
+        }
+    };
+
+    // CSEL / CSINC / CSINV / CSNEG.
+    if is_csel(word) {
+        let sf = (word & BIT31) != 0u64;
+        let inv = (word & 1073741824u64) != 0u64;
+        let inc = (word & 1024u64) != 0u64;
+        if !inv && !inc { s.push("csel ") }
+        else if !inv && inc { s.push("csinc ") }
+        else if inv && !inc { s.push("csinv ") }
+        else { s.push("csneg ") };
+        append_gpr(mut s, word & 31u64, sf, false);
+        s.push(", ");
+        append_gpr(mut s, (word >> 5u64) & 31u64, sf, false);
+        s.push(", ");
+        append_gpr(mut s, (word >> 16u64) & 31u64, sf, false);
+        s.push(", ");
+        s.push(cond_name((word >> 12u64) & 15u64));
+        return s
+    };
+
+    // ADD/SUB shifted or extended register.
+    if is_addsub_shifted(word) {
+        let sf = (word & BIT31) != 0u64;
+        let sub = (word & 1073741824u64) != 0u64;
+        let sets = (word & 536870912u64) != 0u64;
+        let shift = (word >> 22u64) & 3u64;
+        if shift < 3u64 {
+            if sub {
+                if sets { s.push("subs ") } else { s.push("sub ") }
+            } else {
+                if sets { s.push("adds ") } else { s.push("add ") }
+            };
+            append_gpr(mut s, word & 31u64, sf, false);
+            s.push(", ");
+            append_gpr(mut s, (word >> 5u64) & 31u64, sf, false);
+            s.push(", ");
+            append_gpr(mut s, (word >> 16u64) & 31u64, sf, false);
+            let imm6 = (word >> 10u64) & 63u64;
+            if imm6 != 0u64 {
+                s.push(", ");
+                s.push(shift_name(shift));
+                s.push(" #0x");
+                append_hex(mut s, imm6)
+            };
+            return s
+        }
+    };
+    if is_addsub_extended(word) {
+        let sf = (word & BIT31) != 0u64;
+        let sub = (word & 1073741824u64) != 0u64;
+        let sets = (word & 536870912u64) != 0u64;
+        if sub {
+            if sets { s.push("subs ") } else { s.push("sub ") }
+        } else {
+            if sets { s.push("adds ") } else { s.push("add ") }
+        };
+        append_gpr(mut s, word & 31u64, sf, !sets);
+        s.push(", ");
+        append_gpr(mut s, (word >> 5u64) & 31u64, sf, true);
+        s.push(", ");
+        let option = (word >> 13u64) & 7u64;
+        let imm3 = (word >> 10u64) & 7u64;
+        let rm_sf = sf && (option == 3u64 || option == 7u64);
+        append_gpr(mut s, (word >> 16u64) & 31u64, rm_sf, false);
+        if option != 3u64 || imm3 != 0u64 {
+            s.push(", ");
+            s.push(extend_name(option));
+            if imm3 != 0u64 {
+                s.push(" #0x");
+                append_hex(mut s, imm3)
+            }
+        };
+        return s
+    };
+
+    // Logical shifted register.
+    if is_logical_shifted(word) {
+        let sf = (word & BIT31) != 0u64;
+        let opc = (word >> 29u64) & 3u64;
+        let n = (word >> 21u64) & 1u64;
+        let shift = (word >> 22u64) & 3u64;
+        let imm6 = (word >> 10u64) & 63u64;
+        if n == 0u64 {
+            if opc == 0u64 { s.push("and ") }
+            else if opc == 1u64 { s.push("orr ") }
+            else if opc == 2u64 { s.push("eor ") }
+            else { s.push("ands ") }
+        } else {
+            if opc == 0u64 { s.push("bic ") }
+            else if opc == 1u64 { s.push("orn ") }
+            else if opc == 2u64 { s.push("eon ") }
+            else { s.push("bics ") }
+        };
+        append_gpr(mut s, word & 31u64, sf, false);
+        s.push(", ");
+        append_gpr(mut s, (word >> 5u64) & 31u64, sf, false);
+        s.push(", ");
+        append_gpr(mut s, (word >> 16u64) & 31u64, sf, false);
+        if imm6 != 0u64 {
+            s.push(", ");
+            s.push(shift_name(shift));
+            s.push(" #0x");
+            append_hex(mut s, imm6)
+        };
+        return s
+    };
+
+    // Two-source data processing: UDIV, SDIV, LSLV, LSRV, ASRV, RORV.
+    if is_dp2(word) {
+        let opcode = (word >> 10u64) & 63u64;
+        let recognized = opcode == 2u64 || opcode == 3u64 || (opcode >= 8u64 && opcode <= 11u64);
+        if recognized {
+            let sf = (word & BIT31) != 0u64;
+            if opcode == 2u64 { s.push("udiv ") }
+            else if opcode == 3u64 { s.push("sdiv ") }
+            else if opcode == 8u64 { s.push("lsl ") }
+            else if opcode == 9u64 { s.push("lsr ") }
+            else if opcode == 10u64 { s.push("asr ") }
+            else { s.push("ror ") };
+            append_gpr(mut s, word & 31u64, sf, false);
+            s.push(", ");
+            append_gpr(mut s, (word >> 5u64) & 31u64, sf, false);
+            s.push(", ");
+            append_gpr(mut s, (word >> 16u64) & 31u64, sf, false);
+            return s
+        }
+    };
+
+    // Three-source data processing: MUL / MADD / MSUB / MNEG.
+    if is_dp3(word) {
+        let sf = (word & BIT31) != 0u64;
+        let o0 = (word & 32768u64) != 0u64;
+        let ra = (word >> 10u64) & 31u64;
+        let rn = (word >> 5u64) & 31u64;
+        let rm = (word >> 16u64) & 31u64;
+        let rd = word & 31u64;
+        if ra == 31u64 {
+            if o0 { s.push("mneg ") } else { s.push("mul ") };
+            append_gpr(mut s, rd, sf, false);
+            s.push(", ");
+            append_gpr(mut s, rn, sf, false);
+            s.push(", ");
+            append_gpr(mut s, rm, sf, false);
+            return s
+        };
+        if o0 { s.push("msub ") } else { s.push("madd ") };
+        append_gpr(mut s, rd, sf, false);
+        s.push(", ");
+        append_gpr(mut s, rn, sf, false);
+        s.push(", ");
+        append_gpr(mut s, rm, sf, false);
+        s.push(", ");
+        append_gpr(mut s, ra, sf, false);
+        return s
+    };
+
+    s.push(".word 0x");
+    append_hex_width(mut s, word & 0xffffffffu64, 8u64);
+    s
+}
+
+@overflow(wrap)
+@export("disasm_insn")
+pub fn disasm_insn(word: u64, pc: u64, mut out: [u8]) -> u32 {
+    let text = disasm_text(word, pc);
+    write_str(text, mut out)
+}
+
+@overflow(wrap)
+@export("insn_class")
+pub fn insn_class(word: u64) -> u64 {
+    if is_nop(word) || is_svc(word) || is_brk(word) { return CLASS_SYSTEM };
+    if is_b(word) || is_bl(word) { return CLASS_BRANCH };
+    if is_br(word) || is_blr(word) || is_ret(word) { return CLASS_BRANCH_REG };
+    if is_bcond(word) || is_cbz(word) || is_tbz(word) { return CLASS_BRANCH_COND };
+    if is_pair(word) {
+        let opc = (word >> 30u64) & 3u64;
+        let is_load = (word & 4194304u64) != 0u64;
+        if opc == 0u64 || opc == 2u64 || (opc == 1u64 && is_load) {
+            if is_load { return CLASS_LOAD_PAIR } else { return CLASS_STORE_PAIR }
+        }
+    };
+    if is_ldst_unsigned(word) || is_ldst_unscaled(word) {
+        let size = (word >> 30u64) & 3u64;
+        let opc = (word >> 22u64) & 3u64;
+        if !(is_ldst_unsigned(word) && opc == 2u64 && size == 3u64) && !(opc == 3u64 && size >= 2u64) {
+            if opc == 0u64 { return CLASS_STORE } else { return CLASS_LOAD }
+        }
+    };
+    if is_adr(word) { return CLASS_DATA_IMM };
+    if is_addsub_imm(word) { return CLASS_DATA_IMM };
+    if is_move_imm(word) {
+        let opc = (word >> 29u64) & 3u64;
+        if opc == 0u64 || opc == 2u64 || opc == 3u64 { return CLASS_DATA_IMM }
+    };
+    if is_logical_imm(word) {
+        let sf = (word & BIT31) != 0u64;
+        let n = (word >> 22u64) & 1u64;
+        let immr = (word >> 16u64) & 63u64;
+        let imms = (word >> 10u64) & 63u64;
+        if decode_bitmask(n, imms, immr, sf).valid { return CLASS_DATA_IMM }
+    };
+    if is_bitfield(word) {
+        let sf = (word & BIT31) != 0u64;
+        let opc = (word >> 29u64) & 3u64;
+        let n = (word >> 22u64) & 1u64;
+        let valid_n = if sf { n == 1u64 } else { n == 0u64 };
+        if valid_n && opc <= 2u64 { return CLASS_DATA_IMM }
+    };
+    if is_csel(word) { return CLASS_CSEL };
+    if is_addsub_shifted(word) {
+        if ((word >> 22u64) & 3u64) < 3u64 { return CLASS_DATA_REG }
+    };
+    if is_addsub_extended(word) { return CLASS_DATA_REG };
+    if is_logical_shifted(word) { return CLASS_DATA_REG };
+    if is_dp2(word) {
+        let opcode = (word >> 10u64) & 63u64;
+        if opcode == 2u64 || opcode == 3u64 || (opcode >= 8u64 && opcode <= 11u64) { return CLASS_DATA_REG }
+    };
+    if is_dp3(word) { return CLASS_DATA_REG };
+    CLASS_INVALID
+}
+
+fn class_text(cls: u64) -> str {
+    if cls == CLASS_BRANCH { "branch" }
+    else if cls == CLASS_BRANCH_REG { "branch_reg" }
+    else if cls == CLASS_BRANCH_COND { "branch_cond" }
+    else if cls == CLASS_DATA_IMM { "data_imm" }
+    else if cls == CLASS_DATA_REG { "data_reg" }
+    else if cls == CLASS_CSEL { "csel" }
+    else if cls == CLASS_LOAD { "load" }
+    else if cls == CLASS_STORE { "store" }
+    else if cls == CLASS_LOAD_PAIR { "load_pair" }
+    else if cls == CLASS_STORE_PAIR { "store_pair" }
+    else if cls == CLASS_SYSTEM { "system" }
+    else { "invalid" }
+}
+
+@export("class_name")
+pub fn class_name(cls: u64, mut out: [u8]) -> u32 {
+    write_str(class_text(cls), mut out)
+}
+
+@overflow(wrap)
+@export("branch_target")
+pub fn branch_target(word: u64, pc: u64) -> u64 {
+    if is_b(word) || is_bl(word) { return b_target(word, pc) };
+    if is_bcond(word) || is_cbz(word) { return bcond_target(word, pc) };
+    if is_tbz(word) { return tbz_target(word, pc) };
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// LEB128 decoders (dyld rebase / bind / export trie opcodes)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn uleb_bits(data: [u8], offset: u64) -> u64 {
+    let n = data.len();
+    if offset >= n { return 0u64 };
+    let result = 0u64;
+    let shift = 0u64;
+    let i = 0u64;
+    while i < 10u64 && offset + i < n {
+        let b = data[offset + i].to_u64();
+        result = result | ((b & 127u64) << shift);
+        if (b & 128u64) == 0u64 { break };
+        i = i + 1u64;
+        shift = shift + 7u64
+    };
+    result
+}
+
+@overflow(wrap)
+fn uleb_bytes(data: [u8], offset: u64) -> u64 {
+    let n = data.len();
+    if offset >= n { return 0u64 };
+    let i = 0u64;
+    while i < 10u64 && offset + i < n {
+        let b = data[offset + i].to_u64();
+        i = i + 1u64;
+        if (b & 128u64) == 0u64 { return i }
+    };
+    0u64
+}
+
+@overflow(wrap)
+fn sleb_bits(data: [u8], offset: u64) -> u64 {
+    let n = data.len();
+    if offset >= n { return 0u64 };
+    let result = 0u64;
+    let shift = 0u64;
+    let i = 0u64;
+    let last = 0u64;
+    let done = false;
+    while i < 10u64 && offset + i < n && !done {
+        let b = data[offset + i].to_u64();
+        last = b;
+        result = result | ((b & 127u64) << shift);
+        shift = shift + 7u64;
+        i = i + 1u64;
+        if (b & 128u64) == 0u64 { done = true }
+    };
+    if !done || (last & 64u64) == 0u64 || shift >= 64u64 { return result };
+    result | (wrap_sub(0u64, 1u64) << shift)
+}
+
+@overflow(wrap)
+fn sleb_bytes(data: [u8], offset: u64) -> u64 {
+    let n = data.len();
+    if offset >= n { return 0u64 };
+    let i = 0u64;
+    while i < 10u64 && offset + i < n {
+        let b = data[offset + i].to_u64();
+        i = i + 1u64;
+        if (b & 128u64) == 0u64 { return i }
+    };
+    0u64
+}
+
+@export("uleb128")
+pub fn uleb128(data: [u8], offset: u64) -> u64 {
+    uleb_bits(data, offset)
+}
+
+@export("uleb128_decode")
+pub fn uleb128_decode(data: [u8], offset: u64) -> u64 {
+    uleb_bits(data, offset)
+}
+
+@export("uleb128_len")
+pub fn uleb128_len(data: [u8], offset: u64) -> u64 {
+    uleb_bytes(data, offset)
+}
+
+@export("sleb128_bits")
+pub fn sleb128_bits(data: [u8], offset: u64) -> u64 {
+    sleb_bits(data, offset)
+}
+
+@export("sleb128")
+pub fn sleb128(data: [u8], offset: u64) -> i64 {
+    sleb_bits(data, offset).to_i64()
+}
+
+@export("sleb128_decode")
+pub fn sleb128_decode(data: [u8], offset: u64) -> i64 {
+    sleb_bits(data, offset).to_i64()
+}
+
+@export("sleb128_len")
+pub fn sleb128_len(data: [u8], offset: u64) -> u64 {
+    sleb_bytes(data, offset)
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O magic, header and load command scanner
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn u32le(data: [u8], offset: u64) -> u64 {
+    if offset + 4u64 > data.len() { return 0u64 };
+    data[offset].to_u64()
+        | (data[offset + 1u64].to_u64() << 8u64)
+        | (data[offset + 2u64].to_u64() << 16u64)
+        | (data[offset + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+fn u32be(data: [u8], offset: u64) -> u64 {
+    if offset + 4u64 > data.len() { return 0u64 };
+    (data[offset].to_u64() << 24u64)
+        | (data[offset + 1u64].to_u64() << 16u64)
+        | (data[offset + 2u64].to_u64() << 8u64)
+        | data[offset + 3u64].to_u64()
+}
+
+@overflow(wrap)
+fn u64be(data: [u8], offset: u64) -> u64 {
+    if offset + 8u64 > data.len() { return 0u64 };
+    (u32be(data, offset) << 32u64) | u32be(data, offset + 4u64)
+}
+
+@overflow(wrap)
+fn macho_magic_value(data: [u8]) -> u64 {
+    if data.len() < 4u64 { return 0u64 };
+    let be = u32be(data, 0u64);
+    if be == FAT_MAGIC || be == FAT_MAGIC_64 { return be };
+    let le = u32le(data, 0u64);
+    if le == MH_MAGIC || le == MH_MAGIC_64 { return le };
+    if be == MH_MAGIC || be == MH_MAGIC_64 { return be };
+    0u64
+}
+
+fn is_thin64(data: [u8]) -> bool {
+    macho_magic_value(data) == MH_MAGIC_64
+}
+
+fn is_thin32(data: [u8]) -> bool {
+    macho_magic_value(data) == MH_MAGIC
+}
+
+fn is_fat(data: [u8]) -> bool {
+    let magic = macho_magic_value(data);
+    magic == FAT_MAGIC || magic == FAT_MAGIC_64
+}
+
+@export("macho_magic")
+pub fn macho_magic(data: [u8]) -> u64 {
+    macho_magic_value(data)
+}
+
+@export("macho_header_size")
+pub fn macho_header_size(data: [u8]) -> u64 {
+    let magic = macho_magic_value(data);
+    if magic == MH_MAGIC_64 { 32u64 }
+    else if magic == MH_MAGIC { 28u64 }
+    else if magic == FAT_MAGIC || magic == FAT_MAGIC_64 { 8u64 }
+    else { 0u64 }
+}
+
+@export("macho_cpu_type")
+pub fn macho_cpu_type(data: [u8]) -> u64 {
+    if is_thin64(data) || is_thin32(data) { u32le(data, 4u64) } else { 0u64 }
+}
+
+@export("macho_file_type")
+pub fn macho_file_type(data: [u8]) -> u64 {
+    if is_thin64(data) || is_thin32(data) { u32le(data, 12u64) } else { 0u64 }
+}
+
+@export("macho_ncmds")
+pub fn macho_ncmds(data: [u8]) -> u64 {
+    if is_thin64(data) || is_thin32(data) { u32le(data, 16u64) } else { 0u64 }
+}
+
+@export("macho_sizeofcmds")
+pub fn macho_sizeofcmds(data: [u8]) -> u64 {
+    if is_thin64(data) || is_thin32(data) { u32le(data, 20u64) } else { 0u64 }
+}
+
+@overflow(wrap)
+fn command_table_end(data: [u8]) -> u64 {
+    if !(is_thin64(data) || is_thin32(data)) { return 0u64 };
+    let header = if is_thin64(data) { 32u64 } else { 28u64 };
+    if data.len() < header { return 0u64 };
+    let count = u32le(data, 16u64);
+    let size = u32le(data, 20u64);
+    let end = header + size;
+    if count > 4096u64 || end > data.len() || end < header { return 0u64 };
+    end
+}
+
+@overflow(wrap)
+fn command_offset(data: [u8], index: u64) -> u64 {
+    let end = command_table_end(data);
+    if end == 0u64 { return 0u64 };
+    let header = if is_thin64(data) { 32u64 } else { 28u64 };
+    let count = u32le(data, 16u64);
+    if index >= count { return 0u64 };
+    let pos = header;
+    let i = 0u64;
+    while i <= index && pos < end {
+        let cmd = u32le(data, pos);
+        let size = u32le(data, pos + 4u64);
+        if size < 8u64 || pos + size > end { return 0u64 };
+        if i == index {
+            if cmd == 0u64 { return 0u64 };
+            return pos
+        };
+        pos = pos + size;
+        i = i + 1u64
+    };
+    0u64
+}
+
+@export("macho_load_command_offset")
+pub fn macho_load_command_offset(data: [u8], index: u64) -> u64 {
+    command_offset(data, index)
+}
+
+@export("macho_load_command")
+pub fn macho_load_command(data: [u8], index: u64) -> u64 {
+    let at = command_offset(data, index);
+    if at == 0u64 { 0u64 } else { u32le(data, at) }
+}
+
+@overflow(wrap)
+fn find_command(data: [u8], command: u64) -> u64 {
+    let end = command_table_end(data);
+    if end == 0u64 { return 0u64 };
+    let header = if is_thin64(data) { 32u64 } else { 28u64 };
+    let count = u32le(data, 16u64);
+    let pos = header;
+    let i = 0u64;
+    while i < count && pos + 8u64 <= end {
+        let cmd = u32le(data, pos);
+        let size = u32le(data, pos + 4u64);
+        if size < 8u64 || pos + size > end { return 0u64 };
+        if cmd == command { return pos };
+        pos = pos + size;
+        i = i + 1u64
+    };
+    0u64
+}
+
+@export("macho_find_command")
+pub fn macho_find_command(data: [u8], command: u64) -> u64 {
+    find_command(data, command)
+}
+
+@export("macho_has_command")
+pub fn macho_has_command(data: [u8], command: u64) -> bool {
+    find_command(data, command) != 0u64
+}
+
+@overflow(wrap)
+fn command_count_value(data: [u8], command: u64) -> u64 {
+    let end = command_table_end(data);
+    if end == 0u64 { return 0u64 };
+    let header = if is_thin64(data) { 32u64 } else { 28u64 };
+    let count = u32le(data, 16u64);
+    let pos = header;
+    let i = 0u64;
+    let found = 0u64;
+    while i < count && pos + 8u64 <= end {
+        let cmd = u32le(data, pos);
+        let size = u32le(data, pos + 4u64);
+        if size < 8u64 || pos + size > end { return found };
+        if cmd == command { found = found + 1u64 };
+        pos = pos + size;
+        i = i + 1u64
+    };
+    found
+}
+
+@export("macho_command_count")
+pub fn macho_command_count(data: [u8], command: u64) -> u64 {
+    command_count_value(data, command)
+}
+
+fn command_name_text(command: u64) -> str {
+    if command == 1u64 { "LC_SEGMENT" }
+    else if command == 2u64 { "LC_SYMTAB" }
+    else if command == 11u64 { "LC_DYSYMTAB" }
+    else if command == 12u64 { "LC_LOAD_DYLIB" }
+    else if command == 13u64 { "LC_ID_DYLIB" }
+    else if command == 25u64 { "LC_SEGMENT_64" }
+    else if command == 29u64 { "LC_CODE_SIGNATURE" }
+    else if command == 38u64 { "LC_FUNCTION_STARTS" }
+    else if command == 50u64 { "LC_BUILD_VERSION" }
+    else if command == 0x80000018u64 { "LC_LOAD_WEAK_DYLIB" }
+    else if command == 0x80000028u64 { "LC_MAIN" }
+    else if command == 0x80000033u64 { "LC_DYLD_EXPORTS_TRIE" }
+    else if command == 0x80000034u64 { "LC_DYLD_CHAINED_FIXUPS" }
+    else if command == 0x80000022u64 { "LC_DYLD_INFO_ONLY" }
+    else if command == 0x80000023u64 { "LC_LOAD_UPWARD_DYLIB" }
+    else if command == 0x8000001fu64 { "LC_REEXPORT_DYLIB" }
+    else if command == 27u64 { "LC_UUID" }
+    else if command == 33u64 { "LC_ENCRYPTION_INFO" }
+    else if command == 44u64 { "LC_ENCRYPTION_INFO_64" }
+    else { "LC_UNKNOWN" }
+}
+
+@export("macho_command_name")
+pub fn macho_command_name(command: u64, mut out: [u8]) -> u32 {
+    write_str(command_name_text(command), mut out)
+}
+
+@export("macho_command_kind")
+pub fn macho_command_kind(command: u64) -> u64 {
+    if command == LC_SEGMENT_64 { 1u64 }
+    else if command == LC_MAIN { 2u64 }
+    else if command == LC_LOAD_DYLIB { 3u64 }
+    else if command == LC_DYLD_CHAINED_FIXUPS { 4u64 }
+    else if command == 29u64 { 5u64 }
+    else if command == 38u64 { 6u64 }
+    else if command == 50u64 { 7u64 }
+    else if command == 27u64 { 8u64 }
+    else if command == 2u64 { 9u64 }
+    else if command == 11u64 { 10u64 }
+    else if command == 33u64 || command == 44u64 { 11u64 }
+    else if command == 0x80000018u64 || command == 0x80000022u64 || command == 0x8000001fu64 || command == 0x80000023u64 { 12u64 }
+    else if command == 25u64 || command == 1u64 { 1u64 }
+    else { 0u64 }
+}
+
+fn command_table_valid_value(data: [u8]) -> bool {
+    let end = command_table_end(data);
+    if end == 0u64 { return false };
+    let header = if is_thin64(data) { 32u64 } else { 28u64 };
+    let count = u32le(data, 16u64);
+    let pos = header;
+    let i = 0u64;
+    while i < count && pos < end {
+        if pos + 8u64 > end { return false };
+        let size = u32le(data, pos + 4u64);
+        if size < 8u64 || pos + size > end { return false };
+        pos = pos + size;
+        i = i + 1u64
+    };
+    pos == end && i == count
+}
+
+@export("macho_command_table_valid")
+pub fn macho_command_table_valid(data: [u8]) -> bool {
+    command_table_valid_value(data)
+}
+
+@overflow(wrap)
+fn fat_arch_count_value(data: [u8]) -> u64 {
+    if !is_fat(data) { return 0u64 };
+    u32be(data, 4u64)
+}
+
+@export("macho_fat_arch_count")
+pub fn macho_fat_arch_count(data: [u8]) -> u64 {
+    fat_arch_count_value(data)
+}
+
+@overflow(wrap)
+fn fat_stride(data: [u8]) -> u64 {
+    if macho_magic_value(data) == FAT_MAGIC_64 { 32u64 } else { 20u64 }
+}
+
+@overflow(wrap)
+fn fat_arch_at(data: [u8], index: u64) -> u64 {
+    let count = fat_arch_count_value(data);
+    if index >= count || count > 128u64 { return 0u64 };
+    let stride = fat_stride(data);
+    let at = 8u64 + index * stride;
+    if at + stride > data.len() { return 0u64 };
+    at
+}
+
+@export("macho_fat_arch_cpu")
+pub fn macho_fat_arch_cpu(data: [u8], index: u64) -> u64 {
+    let at = fat_arch_at(data, index);
+    if at == 0u64 { 0u64 } else { u32be(data, at) }
+}
+
+@overflow(wrap)
+fn fat_arch_offset_value(data: [u8], index: u64) -> u64 {
+    let at = fat_arch_at(data, index);
+    if at == 0u64 { return 0u64 };
+    if macho_magic_value(data) == FAT_MAGIC_64 {
+        u64be(data, at + 8u64)
+    } else {
+        u32be(data, at + 8u64)
+    }
+}
+
+@export("macho_fat_arch_offset")
+pub fn macho_fat_arch_offset(data: [u8], index: u64) -> u64 {
+    fat_arch_offset_value(data, index)
+}
+
+@overflow(wrap)
+fn fat_arch_size_value(data: [u8], index: u64) -> u64 {
+    let at = fat_arch_at(data, index);
+    if at == 0u64 { return 0u64 };
+    if macho_magic_value(data) == FAT_MAGIC_64 {
+        u64be(data, at + 16u64)
+    } else {
+        u32be(data, at + 12u64)
+    }
+}
+
+@export("macho_fat_arch_size")
+pub fn macho_fat_arch_size(data: [u8], index: u64) -> u64 {
+    fat_arch_size_value(data, index)
+}
+
+@overflow(wrap)
+fn fat_arm64_index(data: [u8]) -> u64 {
+    let count = fat_arch_count_value(data);
+    if count > 128u64 { return 0u64 };
+    let i = 0u64;
+    while i < count {
+        let at = fat_arch_at(data, i);
+        if at == 0u64 { return 0u64 };
+        if u32be(data, at) == CPU_ARM64 { return i + 1u64 };
+        i = i + 1u64
+    };
+    0u64
+}
+
+fn fat_arm64_offset_value(data: [u8]) -> u64 {
+    let found = fat_arm64_index(data);
+    if found == 0u64 { 0u64 } else { fat_arch_offset_value(data, found - 1u64) }
+}
+
+@overflow(wrap)
+@export("macho_fat_arm64_offset")
+pub fn macho_fat_arm64_offset(data: [u8]) -> u64 {
+    fat_arm64_offset_value(data)
+}
+
+fn fat_arm64_size_value(data: [u8]) -> u64 {
+    let found = fat_arm64_index(data);
+    if found == 0u64 { 0u64 } else { fat_arch_size_value(data, found - 1u64) }
+}
+
+@overflow(wrap)
+@export("macho_fat_arm64_size")
+pub fn macho_fat_arm64_size(data: [u8]) -> u64 {
+    fat_arm64_size_value(data)
+}
+
+fn cpu_name(cpu: u64) -> str {
+    if cpu == CPU_ARM64 { "arm64" }
+    else if cpu == 16777223u64 { "x86_64" }
+    else if cpu == 16777222u64 { "x86_64h" }
+    else if cpu == 7u64 { "x86" }
+    else if cpu == 12u64 { "arm" }
+    else { "unknown" }
+}
+
+@overflow(wrap)
+fn macho_summary_value(data: [u8], mut out: [u8]) -> u32 {
+    let s = "";
+    let magic = macho_magic_value(data);
+    if magic == FAT_MAGIC || magic == FAT_MAGIC_64 {
+        s.push(if magic == FAT_MAGIC_64 { "FAT64" } else { "FAT" });
+        s.push(" arches=");
+        append_dec(mut s, fat_arch_count_value(data));
+        let found = fat_arm64_index(data);
+        if found == 0u64 {
+            s.push(" arm64=none")
+        } else {
+            s.push(" arm64=0x");
+            append_hex(mut s, fat_arch_offset_value(data, found - 1u64));
+            s.push(":0x");
+            append_hex(mut s, fat_arch_size_value(data, found - 1u64))
+        };
+        return write_str(s, mut out)
+    };
+    if magic == MH_MAGIC_64 || magic == MH_MAGIC {
+        s.push(if magic == MH_MAGIC_64 { "Mach-O64 " } else { "Mach-O32 " });
+        s.push(cpu_name(u32le(data, 4u64)));
+        s.push(" ncmds=");
+        append_dec(mut s, u32le(data, 16u64));
+        s.push(" segments=");
+        append_dec(mut s, command_count_value(data, LC_SEGMENT_64));
+        s.push(" main=");
+        append_dec(mut s, command_count_value(data, LC_MAIN));
+        s.push(" dylibs=");
+        append_dec(mut s, command_count_value(data, LC_LOAD_DYLIB));
+        s.push(" fixups=");
+        append_dec(mut s, command_count_value(data, LC_DYLD_CHAINED_FIXUPS));
+        s.push(" valid=");
+        s.push(if command_table_valid_value(data) { "1" } else { "0" });
+        return write_str(s, mut out)
+    };
+    write_str("unknown", mut out)
+}
+
+@export("macho_summary")
+pub fn macho_summary(data: [u8], mut out: [u8]) -> u32 {
+    macho_summary_value(data, mut out)
+}
+
+@overflow(wrap)
+@export("macho_scan")
+pub fn macho_scan(data: [u8], mut out: [u8]) -> u32 {
+    macho_summary_value(data, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Swift mangled symbol classifier and lightweight demangler
+// ---------------------------------------------------------------------------
+
+fn starts_with_bytes(data: [u8], target: str) -> bool {
+    if data.len() < target.len() { return false }
+    for i in 0..target.len() {
+        if data[i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn ends_with_bytes(data: [u8], target: str) -> bool {
+    if data.len() < target.len() { return false }
+    let start = data.len() - target.len();
+    for i in 0..target.len() {
+        if data[start + i] != target.byte(i) { return false }
+    };
+    true
+}
+
+fn is_digit_byte(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn is_alpha_byte(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+@overflow(wrap)
+fn read_ident(symbol: [u8], pos: u64) -> Ident {
+    let n = symbol.len();
+    if pos >= n || !is_digit_byte(symbol[pos]) {
+        return Ident { valid: false, next: pos, text: "" }
+    };
+    let length = 0u64;
+    let i = pos;
+    while i < n && is_digit_byte(symbol[i]) {
+        let digit = symbol[i].to_u64() - 48u64;
+        if length > 65535u64 { return Ident { valid: false, next: pos, text: "" } };
+        length = length * 10u64 + digit;
+        i = i + 1u64
+    };
+    if length == 0u64 || i + length > n {
+        return Ident { valid: false, next: pos, text: "" }
+    };
+    let text = std.text.from_utf8_slice(symbol[i..i + length]) ?? "";
+    Ident { valid: true, next: i + length, text: text }
+}
+
+// Built-in Swift standard library nominal substitutions.
+fn stdlib_substitution(c2: u8) -> str {
+    if c2 == 83u8 { "String" }        // SS
+    else if c2 == 105u8 { "Int" }     // Si
+    else if c2 == 117u8 { "UInt" }    // Su
+    else if c2 == 98u8 { "Bool" }     // Sb
+    else if c2 == 100u8 { "Double" }  // Sd
+    else if c2 == 102u8 { "Float" }   // Sf
+    else if c2 == 115u8 { "Substring" } // Ss
+    else if c2 == 113u8 || c2 == 103u8 { "Optional" } // Sq/Sg
+    else if c2 == 97u8 { "Array" }    // Sa
+    else if c2 == 68u8 { "Dictionary" } // SD
+    else if c2 == 104u8 { "Set" }     // Sh
+    else if c2 == 74u8 { "Character" } // SJ
+    else if c2 == 72u8 { "Hashable" } // SH
+    else if c2 == 69u8 { "Equatable" } // SE
+    else if c2 == 76u8 { "Comparable" } // SL
+    else if c2 == 99u8 { "AnyObject" } // Sc
+    else if c2 == 121u8 { "Any" }     // Sy
+    else if c2 == 80u8 { "P" }        // SP?
+    else { "" }
+}
+
+@overflow(wrap)
+fn swift_info(symbol: [u8]) -> SwiftInfo {
+    let n = symbol.len();
+    let pos = 0u64;
+    if starts_with_bytes(symbol, "_$$s") || starts_with_bytes(symbol, "_$$S") {
+        pos = 3u64
+    } else if starts_with_bytes(symbol, "$$s") || starts_with_bytes(symbol, "$$S") {
+        pos = 2u64
+    } else {
+        return SwiftInfo { module: "", type_name: "", function: "", kind: 0u64 }
+    };
+    if pos >= n {
+        return SwiftInfo { module: "", type_name: "", function: "", kind: 1u64 }
+    };
+    let module = "";
+    let type_name = "";
+    let function = "";
+    let ext_module = "";
+    let have_type = false;
+    let done = false;
+
+    if symbol[pos] == 83u8 && pos + 1u64 < n && symbol[pos + 1u64] == 111u8 {
+        // So<length><ObjC class name>C: Objective-C class reference.
+        let id = read_ident(symbol, pos + 2u64);
+        if id.valid {
+            type_name = id.text;
+            pos = id.next;
+            if pos < n && symbol[pos] == 67u8 { pos = pos + 1u64 };
+            have_type = true
+        } else {
+            pos = pos + 2u64
+        }
+    } else if symbol[pos] == 83u8 && pos + 1u64 < n {
+        let mapped = stdlib_substitution(symbol[pos + 1u64]);
+        if mapped.len() > 0u64 {
+            module = "Swift";
+            type_name = mapped;
+            have_type = true;
+            pos = pos + 2u64
+        }
+    };
+    if !have_type && module.len() == 0u64 && pos < n && symbol[pos] == 115u8 {
+        // Lowercase s is the Swift module substitution.
+        module = "Swift";
+        pos = pos + 1u64
+    } else if !have_type && module.len() == 0u64 {
+        let mod_id = read_ident(symbol, pos);
+        if mod_id.valid {
+            module = mod_id.text;
+            pos = mod_id.next
+        } else {
+            return SwiftInfo { module: "", type_name: "", function: "", kind: 1u64 }
+        }
+    };
+
+    let guard = 0u64;
+    while !done && pos < n && guard < 48u64 {
+        guard = guard + 1u64;
+        if !is_digit_byte(symbol[pos]) { break };
+        let id = read_ident(symbol, pos);
+        if !id.valid { break };
+        let after = id.next;
+        let marker = if after < n { symbol[after] } else { 0u8 };
+        if marker == 86u8 || marker == 67u8 || marker == 79u8 || marker == 80u8 || marker == 97u8 {
+            // V struct, C class, O enum, P protocol, a typealias.
+            if type_name.len() > 0u64 {
+                type_name = "${type_name}.${id.text}"
+            } else {
+                type_name = id.text
+            };
+            have_type = true;
+            pos = after + 1u64
+        } else if marker == 69u8 {
+            // E extension context: module owning this extension.
+            ext_module = id.text;
+            pos = after + 1u64
+        } else {
+            function = id.text;
+            pos = after;
+            done = true
+        }
+    };
+    if function.len() == 0u64 && ends_with_bytes(symbol, "fC") {
+        function = "init"
+    };
+    if ext_module.len() > 0u64 {
+        if module.len() == 0u64 || module == "Swift" {
+            module = ext_module
+        }
+    } else if module.len() == 0u64 {
+        module = "ObjectiveC"
+    };
+    let kind = if function.len() > 0u64 { 2u64 } else { 1u64 };
+    SwiftInfo { module: module, type_name: type_name, function: function, kind: kind }
+}
+
+@export("swift_is_symbol")
+pub fn swift_is_symbol(symbol: [u8]) -> bool {
+    starts_with_bytes(symbol, "_$$s") || starts_with_bytes(symbol, "_$$S") ||
+        starts_with_bytes(symbol, "$$s") || starts_with_bytes(symbol, "$$S")
+}
+
+@export("swift_symbol_kind")
+pub fn swift_symbol_kind(symbol: [u8]) -> u64 {
+    swift_info(symbol).kind
+}
+
+@export("swift_classify")
+pub fn swift_classify(symbol: [u8]) -> u64 {
+    swift_info(symbol).kind
+}
+
+@export("swift_module")
+pub fn swift_module(symbol: [u8], mut out: [u8]) -> u32 {
+    write_str(swift_info(symbol).module, mut out)
+}
+
+@export("swift_type")
+pub fn swift_type(symbol: [u8], mut out: [u8]) -> u32 {
+    write_str(swift_info(symbol).type_name, mut out)
+}
+
+@export("swift_function")
+pub fn swift_function(symbol: [u8], mut out: [u8]) -> u32 {
+    write_str(swift_info(symbol).function, mut out)
+}
+
+@export("swift_demangle")
+pub fn swift_demangle(symbol: [u8], mut out: [u8]) -> u32 {
+    let info = swift_info(symbol);
+    let s = "";
+    if info.module.len() > 0u64 { s.push(info.module) };
+    if info.type_name.len() > 0u64 {
+        if s.len() > 0u64 { s.push(".") };
+        s.push(info.type_name)
+    };
+    if info.function.len() > 0u64 {
+        if s.len() > 0u64 { s.push(".") };
+        s.push(info.function)
+    };
+    write_str(s, mut out)
+}

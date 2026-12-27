@@ -1,0 +1,322 @@
+// The first 64 KiB page holds the planner (cell addresses). Two packed
+// pages hold the negative lookup filter and the saturating hot counters.
+// The rest is one reusable binary buffer, independent of the guest heap.
+const CURSOR: u64 = 0u64
+const MODULE_AT: u64 = 1u64
+const POWERS: u64 = 64u64
+const BLOOM: u64 = 65536u64
+const HOT: u64 = 131072u64
+const HEADER: u64 = 196608u64
+const BODY: u64 = HEADER + 128u64
+const SIGN: u64 = 9223372036854775808u64
+const SIGN32: u64 = 2147483648u64
+
+@overflow(wrap)
+fn save(mut ws: [u64], at: u64, value: u64) { ws[at] = value }
+
+@overflow(wrap)
+fn byte_get(ws: [u64], addr: u64) -> u64 {
+    let idx = addr >> 3u64;
+    let shift = (addr & 7u64) * 8u64;
+    (ws[idx] >> shift) & 255u64
+}
+
+@overflow(wrap)
+fn byte_set(mut ws: [u64], addr: u64, value: u64) {
+    let idx = addr >> 3u64;
+    let shift = (addr & 7u64) * 8u64;
+    let old = ws[idx];
+    ws[idx] = (old & (ALL ^ (255u64 << shift))) | ((value & 255u64) << shift)
+}
+
+@overflow(wrap)
+fn write_bytes(mut ws: [u64], at: u64, bits: u64, count: u64) {
+    let idx = at >> 3u64;
+    let shift = (at & 7u64) * 8u64;
+    let wid = count * 8u64;
+    let mask = if count >= 8u64 { ALL } else { (1u64 << wid) - 1u64 };
+    let old = ws[idx];
+    ws[idx] = (old & (ALL ^ (mask << shift))) | ((bits & mask) << shift);
+    if shift + wid > 64u64 {
+        let spill = 64u64 - shift;
+        let smask = mask >> spill;
+        let old2 = ws[idx + 1u64];
+        ws[idx + 1u64] = (old2 & (ALL ^ smask)) | ((bits & mask) >> spill)
+    }
+}
+
+@overflow(wrap)
+fn packed_copy(mut ws: [u64], dest: u64, src: u64, count: u64) -> u64 {
+    if dest > src {
+        let i = count;
+        while i > 0u64 {
+            i = i - 1u64;
+            let v = byte_get(ws, wrap_add(src, i));
+            byte_set(mut ws, wrap_add(dest, i), v)
+        }
+    } else {
+        let i = 0u64;
+        while i < count {
+            let v = byte_get(ws, wrap_add(src, i));
+            byte_set(mut ws, wrap_add(dest, i), v);
+            i = i + 1u64
+        }
+    };
+    count
+}
+
+@overflow(wrap)
+fn pow2(mut ws: [u64], n: u64) -> u64 { ws[POWERS + (n & 127u64)] }
+
+@overflow(wrap)
+fn low_bits(mut ws: [u64], n: u64) -> u64 { wrap_sub(pow2(mut ws, n), 1u64) }
+
+@overflow(wrap)
+fn sext(value: u64, sign: u64) -> u64 { wrap_sub(value ^ sign, sign) }
+
+@overflow(wrap)
+@export("initialize")
+pub fn initialize(ws_ptr: u32, ws_len: u32) {
+    // Anchor the workspace pointer for the raw layout export, then build
+    // the power-of-two table. The final zero at index 64 makes low_bits(64) exact.
+    provide { std.Unsafe } {
+        let base = ws_ptr.to_u64();
+        let anchor = std.ffi.MutPtr.from_raw<u64>(ANCHOR);
+        anchor.write(base);
+        let value = 1u64;
+        for i in 0u64..64u64 {
+            let p = std.ffi.MutPtr.from_raw<u64>(base + (POWERS + i) * 8u64);
+            p.write(value);
+            value = wrap_mul(value, 2u64)
+        };
+        let last = std.ffi.MutPtr.from_raw<u64>(base + (POWERS + 64u64) * 8u64);
+        last.write(value)
+    }
+}
+
+@export("bloom_offset")
+pub fn bloom_offset() -> u64 { BLOOM }
+
+@export("hot_offset")
+pub fn hot_offset() -> u64 { HOT }
+
+@export("module_offset")
+pub fn module_offset(mut ws: [u64]) -> u64 { ws[MODULE_AT] }
+
+// Each append may write up to seven trailing bytes. They are overwritten
+// by the next append and never included in the returned module.
+@overflow(wrap)
+fn append(mut ws: [u64], bits: u64, count: u64) {
+    let at = ws[CURSOR];
+    write_bytes(mut ws, at, bits, count);
+    ws[CURSOR] = wrap_add(at, count)
+}
+
+@overflow(wrap)
+fn op(mut ws: [u64], code: u64) {
+    let at = ws[CURSOR];
+    byte_set(mut ws, at, code & 255u64);
+    ws[CURSOR] = wrap_add(at, 1u64)
+}
+
+@overflow(wrap)
+fn pair(mut ws: [u64], a: u64, b: u64) {
+    append(mut ws, a | wrap_mul(b, 256u64), 2u64)
+}
+
+@overflow(wrap)
+fn triple(mut ws: [u64], a: u64, b: u64, c: u64) {
+    append(mut ws, a | wrap_mul(b, 256u64) | wrap_mul(c, 65536u64), 3u64)
+}
+
+@overflow(wrap)
+fn four(mut ws: [u64], a: u64, b: u64, c: u64, d: u64) {
+    append(mut ws, a | wrap_mul(b, 256u64) | wrap_mul(c, 65536u64) | wrap_mul(d, 16777216u64), 4u64)
+}
+
+// Region counts, helpers, section and body lengths all fit in 21 bits.
+fn width(n: u64) -> u64 {
+    if n < 128u64 { 1u64 } else { if n < 16384u64 { 2u64 } else { 3u64 } }
+}
+
+@overflow(wrap)
+fn uleb(mut ws: [u64], n: u64) {
+    if n < 128u64 {
+        op(mut ws, n)
+    } else {
+        if n < 16384u64 {
+            pair(mut ws, 128u64 | (n & 127u64), n / 128u64)
+        } else {
+            triple(mut ws, 128u64 | (n & 127u64), 128u64 | ((n / 128u64) & 127u64), n / 16384u64)
+        }
+    }
+}
+
+// Signed LEB128 ends as soon as the remaining magnitude fits in six bits.
+// For negative values, encode the complemented magnitude and flip the
+// seven payload bits of each byte. This includes the final sign padding.
+@overflow(wrap)
+fn constant(mut ws: [u64], code: u64, value: u64) {
+    if wrap_add(value, 64u64) < 128u64 {
+        pair(mut ws, code, value & 127u64)
+    } else {
+        let negative = value >= SIGN;
+        let m = if negative { value ^ ALL } else { value };
+        let flip = if negative { 127u64 } else { 0u64 };
+        let prefix = if negative { 255u64 } else { 128u64 };
+        let a = (m & 127u64) ^ prefix;
+        let b = m / 128u64;
+        if b < 64u64 {
+            triple(mut ws, code, a, b ^ flip)
+        } else {
+            let c = m / 16384u64;
+            if c < 64u64 {
+                four(mut ws, code, a, (b & 127u64) ^ prefix, c ^ flip)
+            } else {
+                four(mut ws, code, a, (b & 127u64) ^ prefix, (c & 127u64) ^ prefix);
+                let d = m / 2097152u64;
+                if d < 64u64 {
+                    op(mut ws, d ^ flip)
+                } else {
+                    let e = m / 268435456u64;
+                    if e < 64u64 {
+                        pair(mut ws, (d & 127u64) ^ prefix, e ^ flip)
+                    } else {
+                        pair(mut ws, (d & 127u64) ^ prefix, (e & 127u64) ^ prefix);
+                        let f = m / 34359738368u64;
+                        if f < 64u64 {
+                            op(mut ws, f ^ flip)
+                        } else {
+                            let g = m / 4398046511104u64;
+                            if g < 64u64 {
+                                pair(mut ws, (f & 127u64) ^ prefix, g ^ flip)
+                            } else {
+                                pair(mut ws, (f & 127u64) ^ prefix, (g & 127u64) ^ prefix);
+                                let h = m / 562949953421312u64;
+                                if h < 64u64 {
+                                    op(mut ws, h ^ flip)
+                                } else {
+                                    let i = m / 72057594037927936u64;
+                                    if i < 64u64 {
+                                        pair(mut ws, (h & 127u64) ^ prefix, i ^ flip)
+                                    } else {
+                                        triple(mut ws, (h & 127u64) ^ prefix, i ^ prefix, flip)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn i32c(mut ws: [u64], value: u64) { constant(mut ws, I32_CONST, sext(value & WORD, SIGN32)) }
+
+@overflow(wrap)
+fn i64c(mut ws: [u64], value: u64) { constant(mut ws, I64_CONST, value) }
+
+fn get(mut ws: [u64], local: u64) { pair(mut ws, LOCAL_GET, local) }
+fn set(mut ws: [u64], local: u64) { pair(mut ws, LOCAL_SET, local) }
+fn tee(mut ws: [u64], local: u64) { pair(mut ws, LOCAL_TEE, local) }
+fn br(mut ws: [u64], depth: u64) { pair(mut ws, BR, depth) }
+fn br_if(mut ws: [u64], depth: u64) { pair(mut ws, BR_IF, depth) }
+fn call(mut ws: [u64], index: u64) { pair(mut ws, CALL, index) }
+
+@overflow(wrap)
+fn mem(mut ws: [u64], code: u64, align: u64, offset: u64) {
+    // All static displacements are offsets into the CPU state or a single
+    // translated guest access. Only the guest address itself is dynamic.
+    if offset < 128u64 {
+        triple(mut ws, code, align, offset)
+    } else {
+        four(mut ws, code, align, (offset & 127u64) | 128u64, offset / 128u64)
+    }
+}
+
+fn start_header(mut ws: [u64]) {
+    save(mut ws, CURSOR, HEADER);
+    four(mut ws, 0u64, 97u64, 115u64, 109u64);
+    four(mut ws, 1u64, 0u64, 0u64, 0u64)
+}
+
+fn import_memory(mut ws: [u64]) {
+    four(mut ws, 1u64, 101u64, 1u64, 109u64);
+    triple(mut ws, 2u64, 0u64, 1u64) // e.m, minimum one page
+}
+
+fn import_function(mut ws: [u64], name: u64) {
+    four(mut ws, 1u64, 101u64, 1u64, name);
+    pair(mut ws, 0u64, 1u64)
+}
+
+@overflow(wrap)
+fn export_function(mut ws: [u64], name: u64, index: u64) {
+    four(mut ws, 1u64, name, 0u64, index)
+}
+
+fn region_type(mut ws: [u64]) {
+    four(mut ws, 96u64, 2u64, I32, I32);
+    pair(mut ws, 1u64, I32)
+}
+
+fn address_type(mut ws: [u64]) {
+    four(mut ws, 96u64, 3u64, I32, I64);
+    triple(mut ws, I32, 1u64, I32)
+}
+
+// Body bytes stay in place. Only the small prefix containing lengths is
+// moved into its final position, directly before the first instruction.
+@overflow(wrap)
+fn finish_module(mut ws: [u64], body_bytes: u64) -> u64 {
+    let prefix = wrap_sub(ws[CURSOR], HEADER);
+    let start = wrap_sub(BODY, prefix);
+    let moved = packed_copy(mut ws, start, HEADER, prefix);
+    save(mut ws, MODULE_AT, start);
+    wrap_add(moved, body_bytes)
+}
+
+@overflow(wrap)
+fn region_module(mut ws: [u64], body_bytes: u64, read: bool, write: bool) -> u64 {
+    start_header(mut ws);
+    let functions = bit(read) + 2u64 * bit(write);
+    if functions == 0u64 {
+        triple(mut ws, 1u64, 7u64, 1u64);
+        region_type(mut ws)
+    } else {
+        triple(mut ws, 1u64, 14u64, 2u64);
+        region_type(mut ws);
+        address_type(mut ws)
+    };
+    triple(mut ws, 2u64, 8u64 + functions * 6u64, 1u64 + functions);
+    import_memory(mut ws);
+    if read { import_function(mut ws, 114u64) }; // e.r
+    if write { import_function(mut ws, 119u64); import_function(mut ws, 102u64) }; // e.w and e.f
+    four(mut ws, 3u64, 2u64, 1u64, 0u64);
+    triple(mut ws, 7u64, 5u64, 1u64);
+    export_function(mut ws, 102u64, functions);
+    op(mut ws, 10u64);
+    uleb(mut ws, wrap_add(body_bytes, 1u64 + width(body_bytes)));
+    op(mut ws, 1u64);
+    uleb(mut ws, body_bytes);
+    finish_module(mut ws, body_bytes)
+}
+
+// Shared helper bodies have a two-byte size field. Backpatching is safe
+// here because the code cannot vary with guest instructions.
+@overflow(wrap)
+fn begin_function(mut ws: [u64]) -> u64 {
+    let at = ws[CURSOR];
+    pair(mut ws, 0u64, 0u64);
+    at
+}
+
+@overflow(wrap)
+fn end_function(mut ws: [u64], at: u64) {
+    op(mut ws, END);
+    let n = wrap_sub(ws[CURSOR], wrap_add(at, 2u64));
+    byte_set(mut ws, at, 128u64 | (n & 127u64));
+    byte_set(mut ws, wrap_add(at, 1u64), n / 128u64)
+}

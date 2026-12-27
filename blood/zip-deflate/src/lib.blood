@@ -1,0 +1,1540 @@
+// Pure zero-unsafe Blood compression and archive codecs.
+// Implements CRC-32 (IEEE), Adler-32, RFC 1951 raw inflate, RFC 1950 zlib,
+// RFC 1952 gzip, and ZIP archive reading/building (stored and deflated)
+// entirely over a single caller-supplied 64 MiB byte workspace.
+//
+// Workspace layout:
+//   [0, 1 MiB)          metadata, Huffman tables, ZIP and builder entry tables
+//   [1 MiB, 33 MiB)     INPUT_BASE region (32 MiB), caller loads compressed data
+//   [33 MiB, 64 MiB)    OUTPUT_BASE region (31 MiB), decoded/built archives
+//
+// All offset/length arguments are absolute byte offsets in the workspace.
+// Functions returning u64 return U64_MAX on failure; last_error() reports the
+// detailed error code (0 after a successful call).
+
+const U64_MAX: u64 = 18446744073709551615u64
+const WS_SIZE: u64 = 67108864u64
+const META_LIMIT: u64 = 1048576u64
+const INPUT_BASE: u64 = 1048576u64
+const INPUT_SIZE: u64 = 33554432u64
+const OUTPUT_BASE: u64 = 34603008u64
+const OUTPUT_SIZE: u64 = 32505856u64
+
+// Error codes
+const ERR_ARGS: u64 = 1u64
+const ERR_TRUNCATED: u64 = 2u64
+const ERR_BLOCK: u64 = 3u64
+const ERR_HUFFMAN: u64 = 4u64
+const ERR_DISTANCE: u64 = 5u64
+const ERR_OUTPUT: u64 = 6u64
+const ERR_ADLER: u64 = 7u64
+const ERR_CRC: u64 = 8u64
+const ERR_GZIP: u64 = 9u64
+const ERR_ZIP: u64 = 10u64
+const ERR_METHOD: u64 = 11u64
+const ERR_SIZE: u64 = 12u64
+const ERR_STATE: u64 = 13u64
+
+// Metadata cells (index * 8 bytes at the start of the workspace)
+const CELL_ERROR: u64 = 0u64
+const CELL_IN_POS: u64 = 1u64
+const CELL_IN_END: u64 = 2u64
+const CELL_BITBUF: u64 = 3u64
+const CELL_BITCNT: u64 = 4u64
+const CELL_OUT_START: u64 = 5u64
+const CELL_OUT_POS: u64 = 6u64
+const CELL_OUT_END: u64 = 7u64
+
+const CELL_ZIP_BASE: u64 = 16u64
+const CELL_ZIP_LEN: u64 = 17u64
+const CELL_ZIP_COUNT: u64 = 18u64
+const CELL_ZIP_CD: u64 = 19u64
+const CELL_ZIP_CD_SIZE: u64 = 20u64
+const CELL_ZIP_EOCD: u64 = 21u64
+
+const CELL_BUILD_BASE: u64 = 24u64
+const CELL_BUILD_CAP: u64 = 25u64
+const CELL_BUILD_POS: u64 = 26u64
+const CELL_BUILD_COUNT: u64 = 27u64
+const CELL_BUILD_DONE: u64 = 28u64
+const CELL_BUILD_LEN: u64 = 29u64
+
+// Byte offsets in the metadata region
+const HUFF_LIT_COUNTS: u64 = 4096u64
+const HUFF_LIT_SYMBOLS: u64 = 4128u64
+const HUFF_DIST_COUNTS: u64 = 4704u64
+const HUFF_DIST_SYMBOLS: u64 = 4736u64
+const HUFF_CODE_COUNTS: u64 = 4800u64
+const HUFF_CODE_SYMBOLS: u64 = 4832u64
+const HUFF_OFFS: u64 = 4864u64
+const INFLATE_LENGTHS: u64 = 5120u64
+const CRC_TABLE: u64 = 8192u64
+
+const ZIP_ENTRY_TABLE: u64 = 65536u64
+const ZIP_MAX_ENTRIES: u64 = 8192u64
+const BUILDER_TABLE: u64 = 589824u64
+const BUILDER_MAX_ENTRIES: u64 = 4096u64
+
+// ZIP entry record fields (8 u64 words each, 64 bytes per entry)
+const ENTRY_NAME_PTR: u64 = 0u64
+const ENTRY_NAME_LEN: u64 = 1u64
+const ENTRY_METHOD: u64 = 2u64
+const ENTRY_FLAGS: u64 = 3u64
+const ENTRY_CRC: u64 = 4u64
+const ENTRY_COMP: u64 = 5u64
+const ENTRY_UNCOMP: u64 = 6u64
+const ENTRY_LOCAL: u64 = 7u64
+
+// Builder record fields (8 u64 words each, 64 bytes per entry)
+const BUILD_LOCAL: u64 = 0u64
+const BUILD_NAME_LEN: u64 = 1u64
+const BUILD_CRC: u64 = 2u64
+const BUILD_SIZE: u64 = 3u64
+const BUILD_FLAGS: u64 = 4u64
+const BUILD_METHOD: u64 = 5u64
+
+// ---- Workspace primitives -------------------------------------------------
+
+@overflow(wrap)
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+@overflow(wrap)
+fn read_u16(ws: [u8], p: u64) -> u64 {
+    ws[p].to_u64() | (ws[p + 1u64].to_u64() << 8u64)
+}
+
+@overflow(wrap)
+fn read_u32(ws: [u8], p: u64) -> u64 {
+    ws[p].to_u64()
+        | (ws[p + 1u64].to_u64() << 8u64)
+        | (ws[p + 2u64].to_u64() << 16u64)
+        | (ws[p + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+fn read_u32_be(ws: [u8], p: u64) -> u64 {
+    (ws[p].to_u64() << 24u64)
+        | (ws[p + 1u64].to_u64() << 16u64)
+        | (ws[p + 2u64].to_u64() << 8u64)
+        | ws[p + 3u64].to_u64()
+}
+
+@overflow(wrap)
+fn read_u64(ws: [u8], p: u64) -> u64 {
+    ws[p].to_u64()
+        | (ws[p + 1u64].to_u64() << 8u64)
+        | (ws[p + 2u64].to_u64() << 16u64)
+        | (ws[p + 3u64].to_u64() << 24u64)
+        | (ws[p + 4u64].to_u64() << 32u64)
+        | (ws[p + 5u64].to_u64() << 40u64)
+        | (ws[p + 6u64].to_u64() << 48u64)
+        | (ws[p + 7u64].to_u64() << 56u64)
+}
+
+@overflow(wrap)
+fn write_u16(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = (value & 255u64).to_u8()
+    ws[p + 1u64] = ((value >> 8u64) & 255u64).to_u8()
+}
+
+@overflow(wrap)
+fn write_u32(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = (value & 255u64).to_u8()
+    ws[p + 1u64] = ((value >> 8u64) & 255u64).to_u8()
+    ws[p + 2u64] = ((value >> 16u64) & 255u64).to_u8()
+    ws[p + 3u64] = ((value >> 24u64) & 255u64).to_u8()
+}
+
+@overflow(wrap)
+fn write_u32_be(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = ((value >> 24u64) & 255u64).to_u8()
+    ws[p + 1u64] = ((value >> 16u64) & 255u64).to_u8()
+    ws[p + 2u64] = ((value >> 8u64) & 255u64).to_u8()
+    ws[p + 3u64] = (value & 255u64).to_u8()
+}
+
+@overflow(wrap)
+fn write_u64(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = (value & 255u64).to_u8()
+    ws[p + 1u64] = ((value >> 8u64) & 255u64).to_u8()
+    ws[p + 2u64] = ((value >> 16u64) & 255u64).to_u8()
+    ws[p + 3u64] = ((value >> 24u64) & 255u64).to_u8()
+    ws[p + 4u64] = ((value >> 32u64) & 255u64).to_u8()
+    ws[p + 5u64] = ((value >> 40u64) & 255u64).to_u8()
+    ws[p + 6u64] = ((value >> 48u64) & 255u64).to_u8()
+    ws[p + 7u64] = ((value >> 56u64) & 255u64).to_u8()
+}
+
+@overflow(wrap)
+fn cell_get(ws: [u8], index: u64) -> u64 {
+    read_u64(ws, index * 8u64)
+}
+
+@overflow(wrap)
+fn save(mut ws: [u8], index: u64, value: u64) {
+    write_u64(mut ws, index * 8u64, value)
+}
+
+@overflow(wrap)
+fn range_ok(ws: [u8], offset: u64, length: u64) -> bool {
+    let size = ws.len()
+    offset <= size && length <= size - offset
+}
+
+@overflow(wrap)
+fn copy_range(mut ws: [u8], src: u64, dst: u64, length: u64) {
+    if dst > src && dst < src + length {
+        let i = length
+        while i > 0u64 {
+            i = i - 1u64
+            ws[dst + i] = ws[src + i]
+        }
+    } else if dst != src {
+        let i = 0u64
+        while i < length {
+            ws[dst + i] = ws[src + i]
+            i = i + 1u64
+        }
+    }
+}
+
+fn set_error(mut ws: [u8], code: u64) {
+    save(mut ws, CELL_ERROR, code)
+}
+
+fn fail_err(mut ws: [u8], code: u64) -> u64 {
+    save(mut ws, CELL_ERROR, code)
+    U64_MAX
+}
+
+// ---- Checksums ------------------------------------------------------------
+
+@overflow(wrap)
+fn crc_table_init(mut ws: [u8]) {
+    let i = 0u64
+    while i < 256u64 {
+        let c = i
+        let k = 0u64
+        while k < 8u64 {
+            if (c & 1u64) != 0u64 {
+                c = 3988292384u64 ^ (c >> 1u64)
+            } else {
+                c = c >> 1u64
+            }
+            k = k + 1u64
+        }
+        write_u32(mut ws, CRC_TABLE + i * 4u64, c & 4294967295u64)
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+fn crc32_state(ws: [u8], state: u64, start: u64, length: u64) -> u64 {
+    let c = (state ^ 4294967295u64) & 4294967295u64
+    let i = 0u64
+    while i < length {
+        let b = ws[start + i].to_u64()
+        let idx = (c ^ b) & 255u64
+        c = ((c >> 8u64) ^ read_u32(ws, CRC_TABLE + idx * 4u64)) & 4294967295u64
+        i = i + 1u64
+    }
+    (c ^ 4294967295u64) & 4294967295u64
+}
+
+@overflow(wrap)
+fn crc32_slice(ws: [u8], state: u64, data: [u8], start: u64, length: u64) -> u64 {
+    let c = (state ^ 4294967295u64) & 4294967295u64
+    let i = 0u64
+    while i < length {
+        let b = data[start + i].to_u64()
+        let idx = (c ^ b) & 255u64
+        c = ((c >> 8u64) ^ read_u32(ws, CRC_TABLE + idx * 4u64)) & 4294967295u64
+        i = i + 1u64
+    }
+    (c ^ 4294967295u64) & 4294967295u64
+}
+
+@overflow(wrap)
+fn adler32_state(ws: [u8], start: u64, length: u64) -> u64 {
+    let a = 1u64
+    let b = 0u64
+    let since = 0u64
+    let i = 0u64
+    while i < length {
+        a = a + ws[start + i].to_u64()
+        b = b + a
+        i = i + 1u64
+        since = since + 1u64
+        if since == 5552u64 {
+            a = a % 65521u64
+            b = b % 65521u64
+            since = 0u64
+        }
+    }
+    a = a % 65521u64
+    b = b % 65521u64
+    (b << 16u64) | a
+}
+
+@overflow(wrap)
+fn adler32_slice(data: [u8]) -> u64 {
+    let a = 1u64
+    let b = 0u64
+    let since = 0u64
+    let i = 0u64
+    while i < data.len() {
+        a = a + data[i].to_u64()
+        b = b + a
+        i = i + 1u64
+        since = since + 1u64
+        if since == 5552u64 {
+            a = a % 65521u64
+            b = b % 65521u64
+            since = 0u64
+        }
+    }
+    a = a % 65521u64
+    b = b % 65521u64
+    (b << 16u64) | a
+}
+
+@export("crc32")
+pub fn export_crc32(mut ws: [u8], offset: u64, length: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, offset, length) { return fail_err(mut ws, ERR_ARGS) }
+    crc_table_init(mut ws)
+    crc32_state(ws, 0u64, offset, length)
+}
+
+@export("crc32_update")
+pub fn export_crc32_update(mut ws: [u8], state: u64, offset: u64, length: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, offset, length) { return fail_err(mut ws, ERR_ARGS) }
+    crc_table_init(mut ws)
+    crc32_state(ws, state, offset, length)
+}
+
+@export("crc32_bytes")
+pub fn export_crc32_bytes(mut ws: [u8], data: [u8]) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    crc_table_init(mut ws)
+    crc32_slice(ws, 0u64, data, 0u64, data.len())
+}
+
+@export("adler32")
+pub fn export_adler32(mut ws: [u8], offset: u64, length: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, offset, length) { return fail_err(mut ws, ERR_ARGS) }
+    adler32_state(ws, offset, length)
+}
+
+@export("adler32_bytes")
+pub fn export_adler32_bytes(data: [u8]) -> u64 {
+    adler32_slice(data)
+}
+
+// ---- Inflate bitstream and Huffman tables ---------------------------------
+
+@overflow(wrap)
+fn bit_take(mut ws: [u8], n: u64) -> u64 {
+    let count = cell_get(ws, CELL_BITCNT)
+    let buf = cell_get(ws, CELL_BITBUF)
+    let pos = cell_get(ws, CELL_IN_POS)
+    let end = cell_get(ws, CELL_IN_END)
+    while count < n {
+        if pos >= end {
+            save(mut ws, CELL_BITCNT, count)
+            save(mut ws, CELL_BITBUF, buf)
+            save(mut ws, CELL_IN_POS, pos)
+            save(mut ws, CELL_ERROR, ERR_TRUNCATED)
+            return U64_MAX
+        }
+        let b = ws[pos].to_u64()
+        pos = pos + 1u64
+        buf = buf | (b << count)
+        count = count + 8u64
+    }
+    let value = if n == 0u64 { 0u64 } else { buf & ((1u64 << n) - 1u64) }
+    buf = if n == 0u64 { buf } else { buf >> n }
+    count = count - n
+    save(mut ws, CELL_BITCNT, count)
+    save(mut ws, CELL_BITBUF, buf)
+    save(mut ws, CELL_IN_POS, pos)
+    value
+}
+
+@overflow(wrap)
+fn bit_align(mut ws: [u8]) {
+    // With minimal one-byte refill, bitcount is always below 8; the buffered
+    // bits are the remaining padding of the already-consumed current byte.
+    save(mut ws, CELL_BITBUF, 0u64)
+    save(mut ws, CELL_BITCNT, 0u64)
+}
+
+@overflow(wrap)
+fn huff_build(mut ws: [u8], lengths_at: u64, num_symbols: u64,
+    counts_at: u64, symbols_at: u64) -> bool {
+    let len = 0u64
+    while len < 16u64 {
+        write_u16(mut ws, counts_at + len * 2u64, 0u64)
+        len = len + 1u64
+    }
+    let max_len = 0u64
+    let total = 0u64
+    let i = 0u64
+    while i < num_symbols {
+        let l = read_u16(ws, lengths_at + i * 2u64)
+        if l > 15u64 { return false }
+        if l != 0u64 {
+            let c = read_u16(ws, counts_at + l * 2u64)
+            write_u16(mut ws, counts_at + l * 2u64, c + 1u64)
+            total = total + 1u64
+            if l > max_len { max_len = l }
+        }
+        i = i + 1u64
+    }
+    if total == 0u64 { return false }
+    let left = 1u64
+    len = 1u64
+    while len <= 15u64 {
+        left = left << 1u64
+        let c = read_u16(ws, counts_at + len * 2u64)
+        if c > left { return false }
+        left = left - c
+        len = len + 1u64
+    }
+    if left > 0u64 && max_len != 1u64 { return false }
+    let off = 0u64
+    len = 1u64
+    while len <= 15u64 {
+        write_u16(mut ws, HUFF_OFFS + len * 2u64, off)
+        off = off + read_u16(ws, counts_at + len * 2u64)
+        len = len + 1u64
+    }
+    i = 0u64
+    while i < num_symbols {
+        let l = read_u16(ws, lengths_at + i * 2u64)
+        if l != 0u64 {
+            let p = read_u16(ws, HUFF_OFFS + l * 2u64)
+            write_u16(mut ws, symbols_at + p * 2u64, i)
+            write_u16(mut ws, HUFF_OFFS + l * 2u64, p + 1u64)
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+fn huff_decode(mut ws: [u8], counts_at: u64, symbols_at: u64) -> u64 {
+    let code = 0u64
+    let first = 0u64
+    let index = 0u64
+    let len = 1u64
+    while len <= 15u64 {
+        let bit = bit_take(mut ws, 1u64)
+        if bit == U64_MAX { return U64_MAX }
+        code = code | bit
+        let count = read_u16(ws, counts_at + len * 2u64)
+        if code >= first {
+            let delta = code - first
+            if delta < count {
+                return read_u16(ws, symbols_at + (index + delta) * 2u64)
+            }
+        }
+        index = index + count
+        first = (first + count) << 1u64
+        code = code << 1u64
+        len = len + 1u64
+    }
+    U64_MAX
+}
+
+fn length_extra(sym: u64) -> u64 {
+    if sym <= 264u64 {
+        0u64
+    } else if sym <= 268u64 {
+        1u64
+    } else if sym <= 272u64 {
+        2u64
+    } else if sym <= 276u64 {
+        3u64
+    } else if sym <= 280u64 {
+        4u64
+    } else if sym <= 284u64 {
+        5u64
+    } else {
+        0u64
+    }
+}
+
+fn length_base(sym: u64) -> u64 {
+    if sym == 257u64 { 3u64 }
+    else if sym == 258u64 { 4u64 }
+    else if sym == 259u64 { 5u64 }
+    else if sym == 260u64 { 6u64 }
+    else if sym == 261u64 { 7u64 }
+    else if sym == 262u64 { 8u64 }
+    else if sym == 263u64 { 9u64 }
+    else if sym == 264u64 { 10u64 }
+    else if sym == 265u64 { 11u64 }
+    else if sym == 266u64 { 13u64 }
+    else if sym == 267u64 { 15u64 }
+    else if sym == 268u64 { 17u64 }
+    else if sym == 269u64 { 19u64 }
+    else if sym == 270u64 { 23u64 }
+    else if sym == 271u64 { 27u64 }
+    else if sym == 272u64 { 31u64 }
+    else if sym == 273u64 { 35u64 }
+    else if sym == 274u64 { 43u64 }
+    else if sym == 275u64 { 51u64 }
+    else if sym == 276u64 { 59u64 }
+    else if sym == 277u64 { 67u64 }
+    else if sym == 278u64 { 83u64 }
+    else if sym == 279u64 { 99u64 }
+    else if sym == 280u64 { 115u64 }
+    else if sym == 281u64 { 131u64 }
+    else if sym == 282u64 { 163u64 }
+    else if sym == 283u64 { 195u64 }
+    else if sym == 284u64 { 227u64 }
+    else if sym == 285u64 { 258u64 }
+    else { 0u64 }
+}
+
+fn dist_extra(sym: u64) -> u64 {
+    if sym <= 3u64 {
+        0u64
+    } else if sym <= 5u64 {
+        1u64
+    } else if sym <= 7u64 {
+        2u64
+    } else if sym <= 9u64 {
+        3u64
+    } else if sym <= 11u64 {
+        4u64
+    } else if sym <= 13u64 {
+        5u64
+    } else if sym <= 15u64 {
+        6u64
+    } else if sym <= 17u64 {
+        7u64
+    } else if sym <= 19u64 {
+        8u64
+    } else if sym <= 21u64 {
+        9u64
+    } else if sym <= 23u64 {
+        10u64
+    } else if sym <= 25u64 {
+        11u64
+    } else if sym <= 27u64 {
+        12u64
+    } else {
+        13u64
+    }
+}
+
+fn dist_base(sym: u64) -> u64 {
+    if sym == 0u64 { 1u64 }
+    else if sym == 1u64 { 2u64 }
+    else if sym == 2u64 { 3u64 }
+    else if sym == 3u64 { 4u64 }
+    else if sym == 4u64 { 5u64 }
+    else if sym == 5u64 { 7u64 }
+    else if sym == 6u64 { 9u64 }
+    else if sym == 7u64 { 13u64 }
+    else if sym == 8u64 { 17u64 }
+    else if sym == 9u64 { 25u64 }
+    else if sym == 10u64 { 33u64 }
+    else if sym == 11u64 { 49u64 }
+    else if sym == 12u64 { 65u64 }
+    else if sym == 13u64 { 97u64 }
+    else if sym == 14u64 { 129u64 }
+    else if sym == 15u64 { 193u64 }
+    else if sym == 16u64 { 257u64 }
+    else if sym == 17u64 { 385u64 }
+    else if sym == 18u64 { 513u64 }
+    else if sym == 19u64 { 769u64 }
+    else if sym == 20u64 { 1025u64 }
+    else if sym == 21u64 { 1537u64 }
+    else if sym == 22u64 { 2049u64 }
+    else if sym == 23u64 { 3073u64 }
+    else if sym == 24u64 { 4097u64 }
+    else if sym == 25u64 { 6145u64 }
+    else if sym == 26u64 { 8193u64 }
+    else if sym == 27u64 { 12289u64 }
+    else if sym == 28u64 { 16385u64 }
+    else if sym == 29u64 { 24577u64 }
+    else { 0u64 }
+}
+
+fn code_length_order(i: u64) -> u64 {
+    if i == 0u64 { 16u64 }
+    else if i == 1u64 { 17u64 }
+    else if i == 2u64 { 18u64 }
+    else if i == 3u64 { 0u64 }
+    else if i == 4u64 { 8u64 }
+    else if i == 5u64 { 7u64 }
+    else if i == 6u64 { 9u64 }
+    else if i == 7u64 { 6u64 }
+    else if i == 8u64 { 10u64 }
+    else if i == 9u64 { 5u64 }
+    else if i == 10u64 { 11u64 }
+    else if i == 11u64 { 4u64 }
+    else if i == 12u64 { 12u64 }
+    else if i == 13u64 { 3u64 }
+    else if i == 14u64 { 13u64 }
+    else if i == 15u64 { 2u64 }
+    else if i == 16u64 { 14u64 }
+    else if i == 17u64 { 1u64 }
+    else { 15u64 }
+}
+
+@overflow(wrap)
+fn build_fixed(mut ws: [u8]) -> bool {
+    let i = 0u64
+    while i < 288u64 {
+        let l = if i < 144u64 { 8u64 }
+            else if i < 256u64 { 9u64 }
+            else if i < 280u64 { 7u64 }
+            else { 8u64 }
+        write_u16(mut ws, INFLATE_LENGTHS + i * 2u64, l)
+        i = i + 1u64
+    }
+    if !huff_build(mut ws, INFLATE_LENGTHS, 288u64, HUFF_LIT_COUNTS, HUFF_LIT_SYMBOLS) {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    i = 0u64
+    while i < 32u64 {
+        write_u16(mut ws, INFLATE_LENGTHS + i * 2u64, 5u64)
+        i = i + 1u64
+    }
+    if !huff_build(mut ws, INFLATE_LENGTHS, 32u64, HUFF_DIST_COUNTS, HUFF_DIST_SYMBOLS) {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+fn build_dynamic(mut ws: [u8]) -> bool {
+    let hlit = bit_take(mut ws, 5u64)
+    if hlit == U64_MAX { return false }
+    hlit = hlit + 257u64
+    let hdist = bit_take(mut ws, 5u64)
+    if hdist == U64_MAX { return false }
+    hdist = hdist + 1u64
+    let hclen = bit_take(mut ws, 4u64)
+    if hclen == U64_MAX { return false }
+    hclen = hclen + 4u64
+    if hlit > 286u64 || hdist > 32u64 {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    let i = 0u64
+    while i < 19u64 {
+        write_u16(mut ws, INFLATE_LENGTHS + i * 2u64, 0u64)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < hclen {
+        let l = bit_take(mut ws, 3u64)
+        if l == U64_MAX { return false }
+        write_u16(mut ws, INFLATE_LENGTHS + code_length_order(i) * 2u64, l)
+        i = i + 1u64
+    }
+    if !huff_build(mut ws, INFLATE_LENGTHS, 19u64, HUFF_CODE_COUNTS, HUFF_CODE_SYMBOLS) {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    let total = hlit + hdist
+    let index = 0u64
+    while index < total {
+        let sym = huff_decode(mut ws, HUFF_CODE_COUNTS, HUFF_CODE_SYMBOLS)
+        if sym == U64_MAX {
+            if cell_get(ws, CELL_ERROR) == 0u64 { set_error(mut ws, ERR_HUFFMAN) }
+            return false
+        }
+        if sym < 16u64 {
+            write_u16(mut ws, INFLATE_LENGTHS + index * 2u64, sym)
+            index = index + 1u64
+        } else if sym == 16u64 {
+            if index == 0u64 {
+                set_error(mut ws, ERR_HUFFMAN)
+                return false
+            }
+            let rep = bit_take(mut ws, 2u64)
+            if rep == U64_MAX { return false }
+            rep = rep + 3u64
+            if rep > total - index {
+                set_error(mut ws, ERR_HUFFMAN)
+                return false
+            }
+            let prev = read_u16(ws, INFLATE_LENGTHS + (index - 1u64) * 2u64)
+            let k = 0u64
+            while k < rep {
+                write_u16(mut ws, INFLATE_LENGTHS + (index + k) * 2u64, prev)
+                k = k + 1u64
+            }
+            index = index + rep
+        } else if sym == 17u64 {
+            let rep = bit_take(mut ws, 3u64)
+            if rep == U64_MAX { return false }
+            rep = rep + 3u64
+            if rep > total - index {
+                set_error(mut ws, ERR_HUFFMAN)
+                return false
+            }
+            let k = 0u64
+            while k < rep {
+                write_u16(mut ws, INFLATE_LENGTHS + (index + k) * 2u64, 0u64)
+                k = k + 1u64
+            }
+            index = index + rep
+        } else if sym == 18u64 {
+            let rep = bit_take(mut ws, 7u64)
+            if rep == U64_MAX { return false }
+            rep = rep + 11u64
+            if rep > total - index {
+                set_error(mut ws, ERR_HUFFMAN)
+                return false
+            }
+            let k = 0u64
+            while k < rep {
+                write_u16(mut ws, INFLATE_LENGTHS + (index + k) * 2u64, 0u64)
+                k = k + 1u64
+            }
+            index = index + rep
+        } else {
+            set_error(mut ws, ERR_HUFFMAN)
+            return false
+        }
+    }
+    if read_u16(ws, INFLATE_LENGTHS + 256u64 * 2u64) == 0u64 {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    if !huff_build(mut ws, INFLATE_LENGTHS, hlit, HUFF_LIT_COUNTS, HUFF_LIT_SYMBOLS) {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    let dist_lengths = INFLATE_LENGTHS + hlit * 2u64
+    if !huff_build(mut ws, dist_lengths, hdist, HUFF_DIST_COUNTS, HUFF_DIST_SYMBOLS) {
+        set_error(mut ws, ERR_HUFFMAN)
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+fn inflate_huffman(mut ws: [u8]) -> bool {
+    let out_start = cell_get(ws, CELL_OUT_START)
+    let out_end = cell_get(ws, CELL_OUT_END)
+    let out_pos = cell_get(ws, CELL_OUT_POS)
+    let done = false
+    let ok = true
+    while !done && ok {
+        let sym = huff_decode(mut ws, HUFF_LIT_COUNTS, HUFF_LIT_SYMBOLS)
+        if sym == U64_MAX {
+            if cell_get(ws, CELL_ERROR) == 0u64 { set_error(mut ws, ERR_HUFFMAN) }
+            ok = false
+        } else if sym < 256u64 {
+            if out_pos >= out_end {
+                set_error(mut ws, ERR_OUTPUT)
+                ok = false
+            } else {
+                ws[out_pos] = sym.to_u8()
+                out_pos = out_pos + 1u64
+            }
+        } else if sym == 256u64 {
+            done = true
+        } else if sym <= 285u64 {
+            let eb = bit_take(mut ws, length_extra(sym))
+            if eb == U64_MAX {
+                ok = false
+            } else {
+                let length = length_base(sym) + eb
+                let dsym = huff_decode(mut ws, HUFF_DIST_COUNTS, HUFF_DIST_SYMBOLS)
+                if dsym == U64_MAX {
+                    if cell_get(ws, CELL_ERROR) == 0u64 { set_error(mut ws, ERR_HUFFMAN) }
+                    ok = false
+                } else if dsym > 29u64 {
+                    set_error(mut ws, ERR_HUFFMAN)
+                    ok = false
+                } else {
+                    let db = bit_take(mut ws, dist_extra(dsym))
+                    if db == U64_MAX {
+                        ok = false
+                    } else {
+                        let dist = dist_base(dsym) + db
+                        if dist == 0u64 || dist > out_pos - out_start {
+                            set_error(mut ws, ERR_DISTANCE)
+                            ok = false
+                        } else if length > out_end - out_pos {
+                            set_error(mut ws, ERR_OUTPUT)
+                            ok = false
+                        } else {
+                            let from = out_pos - dist
+                            let i = 0u64
+                            while i < length {
+                                ws[out_pos] = ws[from + i]
+                                out_pos = out_pos + 1u64
+                                i = i + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            set_error(mut ws, ERR_HUFFMAN)
+            ok = false
+        }
+    }
+    save(mut ws, CELL_OUT_POS, out_pos)
+    ok && done
+}
+
+@overflow(wrap)
+fn inflate_core(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
+        set_error(mut ws, ERR_ARGS)
+        return U64_MAX
+    }
+    save(mut ws, CELL_IN_POS, in_offset)
+    save(mut ws, CELL_IN_END, in_offset + in_length)
+    save(mut ws, CELL_BITBUF, 0u64)
+    save(mut ws, CELL_BITCNT, 0u64)
+    save(mut ws, CELL_OUT_START, out_offset)
+    save(mut ws, CELL_OUT_POS, out_offset)
+    save(mut ws, CELL_OUT_END, out_offset + out_capacity)
+    let final = false
+    while !final {
+        let header = bit_take(mut ws, 3u64)
+        if header == U64_MAX { return U64_MAX }
+        final = (header & 1u64) != 0u64
+        let btype = (header >> 1u64) & 3u64
+        if btype == 0u64 {
+            bit_align(mut ws)
+            let len = bit_take(mut ws, 16u64)
+            if len == U64_MAX { return U64_MAX }
+            let nlen = bit_take(mut ws, 16u64)
+            if nlen == U64_MAX { return U64_MAX }
+            if ((len ^ 65535u64) & 65535u64) != (nlen & 65535u64) {
+                set_error(mut ws, ERR_BLOCK)
+                return U64_MAX
+            }
+            let src = cell_get(ws, CELL_IN_POS)
+            let in_end = cell_get(ws, CELL_IN_END)
+            if src > in_end || len > in_end - src {
+                set_error(mut ws, ERR_TRUNCATED)
+                return U64_MAX
+            }
+            let out_pos = cell_get(ws, CELL_OUT_POS)
+            let out_end = cell_get(ws, CELL_OUT_END)
+            if out_pos > out_end || len > out_end - out_pos {
+                set_error(mut ws, ERR_OUTPUT)
+                return U64_MAX
+            }
+            let i = 0u64
+            while i < len {
+                ws[out_pos + i] = ws[src + i]
+                i = i + 1u64
+            }
+            save(mut ws, CELL_IN_POS, src + len)
+            save(mut ws, CELL_OUT_POS, out_pos + len)
+        } else if btype == 1u64 {
+            if !build_fixed(mut ws) { return U64_MAX }
+            if !inflate_huffman(mut ws) { return U64_MAX }
+        } else if btype == 2u64 {
+            if !build_dynamic(mut ws) { return U64_MAX }
+            if !inflate_huffman(mut ws) { return U64_MAX }
+        } else {
+            set_error(mut ws, ERR_BLOCK)
+            return U64_MAX
+        }
+    }
+    cell_get(ws, CELL_OUT_POS) - out_offset
+}
+
+@export("inflate")
+pub fn export_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    inflate_core(mut ws, in_offset, in_length, out_offset, out_capacity)
+}
+
+// ---- Zlib and Gzip wrappers -----------------------------------------------
+
+@export("zlib_inflate")
+pub fn export_zlib_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) ||
+        in_length < 2u64 {
+        set_error(mut ws, ERR_ARGS)
+        return U64_MAX
+    }
+    let cmf = ws[in_offset].to_u64()
+    let flg = ws[in_offset + 1u64].to_u64()
+    if (cmf & 15u64) != 8u64 || (cmf >> 4u64) > 7u64 ||
+        ((cmf * 256u64 + flg) % 31u64) != 0u64 || (flg & 32u64) != 0u64 {
+        set_error(mut ws, ERR_ARGS)
+        return U64_MAX
+    }
+    let written = inflate_core(mut ws, in_offset + 2u64, in_length - 2u64, out_offset, out_capacity)
+    if written == U64_MAX { return U64_MAX }
+    let pos = cell_get(ws, CELL_IN_POS)
+    let in_end = in_offset + in_length
+    if pos > in_end || in_end - pos < 4u64 {
+        set_error(mut ws, ERR_TRUNCATED)
+        return U64_MAX
+    }
+    let expected = read_u32_be(ws, pos)
+    let actual = adler32_state(ws, out_offset, written)
+    if actual != expected {
+        set_error(mut ws, ERR_ADLER)
+        return U64_MAX
+    }
+    written
+}
+
+@overflow(wrap)
+fn stored_block_count(length: u64) -> u64 {
+    if length == 0u64 { 1u64 } else { (length - 1u64) / 65535u64 + 1u64 }
+}
+
+@export("deflate_stored")
+pub fn export_deflate_stored(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let blocks = stored_block_count(in_length)
+    let out_len = in_length + blocks * 5u64
+    if out_len > out_capacity { return fail_err(mut ws, ERR_OUTPUT) }
+    if in_length != 0u64 && in_offset < out_offset + out_len &&
+        out_offset < in_offset + in_length {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let src_pos = in_offset
+    let dst_pos = out_offset
+    let remaining = in_length
+    let done = false
+    while !done {
+        let chunk = if remaining > 65535u64 { 65535u64 } else { remaining }
+        let final = chunk == remaining
+        ws[dst_pos] = if final { 1u8 } else { 0u8 }
+        write_u16(mut ws, dst_pos + 1u64, chunk)
+        write_u16(mut ws, dst_pos + 3u64, (chunk ^ 65535u64) & 65535u64)
+        let i = 0u64
+        while i < chunk {
+            ws[dst_pos + 5u64 + i] = ws[src_pos + i]
+            i = i + 1u64
+        }
+        src_pos = src_pos + chunk
+        dst_pos = dst_pos + 5u64 + chunk
+        remaining = remaining - chunk
+        if final { done = true }
+    }
+    out_len
+}
+
+@export("zlib_deflate_stored")
+pub fn export_zlib_deflate_stored(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let blocks = stored_block_count(in_length)
+    let raw_len = in_length + blocks * 5u64
+    let total = raw_len + 6u64
+    if total > out_capacity { return fail_err(mut ws, ERR_OUTPUT) }
+    if in_length != 0u64 && in_offset < out_offset + total &&
+        out_offset < in_offset + in_length {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    ws[out_offset] = 120u8
+    ws[out_offset + 1u64] = 1u8
+    let written = export_deflate_stored(mut ws, in_offset, in_length,
+        out_offset + 2u64, out_capacity - 2u64)
+    if written == U64_MAX { return U64_MAX }
+    let adler = adler32_state(ws, in_offset, in_length)
+    write_u32_be(mut ws, out_offset + 2u64 + written, adler)
+    written + 6u64
+}
+
+@export("gzip_inflate")
+pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let end = in_offset + in_length
+    let out_end = out_offset + out_capacity
+    let cursor = in_offset
+    let out_cursor = out_offset
+    let produced_total = 0u64
+    let ok = true
+    while cursor < end && ok {
+        if end - cursor < 10u64 {
+            set_error(mut ws, ERR_GZIP)
+            ok = false
+        } else if ws[cursor].to_u64() != 31u64 || ws[cursor + 1u64].to_u64() != 139u64 ||
+            ws[cursor + 2u64].to_u64() != 8u64 {
+            set_error(mut ws, ERR_GZIP)
+            ok = false
+        } else {
+            let member_start = cursor
+            let flags = ws[cursor + 3u64].to_u64()
+            cursor = cursor + 10u64
+            if (flags & 224u64) != 0u64 {
+                set_error(mut ws, ERR_GZIP)
+                ok = false
+            } else {
+                if (flags & 4u64) != 0u64 && ok {
+                    if end - cursor < 2u64 {
+                        set_error(mut ws, ERR_GZIP)
+                        ok = false
+                    } else {
+                        let xlen = read_u16(ws, cursor)
+                        cursor = cursor + 2u64
+                        if xlen > end - cursor {
+                            set_error(mut ws, ERR_GZIP)
+                            ok = false
+                        } else {
+                            cursor = cursor + xlen
+                        }
+                    }
+                }
+                if (flags & 8u64) != 0u64 && ok {
+                    let found = false
+                    while cursor < end && !found {
+                        if ws[cursor] == 0u8 {
+                            found = true
+                        } else {
+                            cursor = cursor + 1u64
+                        }
+                    }
+                    if !found {
+                        set_error(mut ws, ERR_GZIP)
+                        ok = false
+                    } else {
+                        cursor = cursor + 1u64
+                    }
+                }
+                if (flags & 16u64) != 0u64 && ok {
+                    let found = false
+                    while cursor < end && !found {
+                        if ws[cursor] == 0u8 {
+                            found = true
+                        } else {
+                            cursor = cursor + 1u64
+                        }
+                    }
+                    if !found {
+                        set_error(mut ws, ERR_GZIP)
+                        ok = false
+                    } else {
+                        cursor = cursor + 1u64
+                    }
+                }
+                if (flags & 2u64) != 0u64 && ok {
+                    if end - cursor < 2u64 {
+                        set_error(mut ws, ERR_GZIP)
+                        ok = false
+                    } else {
+                        let header_crc = read_u16(ws, cursor)
+                        crc_table_init(mut ws)
+                        let actual_header_crc = crc32_state(ws, 0u64, member_start, cursor - member_start) & 65535u64
+                        if actual_header_crc != header_crc {
+                            set_error(mut ws, ERR_GZIP)
+                            ok = false
+                        } else {
+                            cursor = cursor + 2u64
+                        }
+                    }
+                }
+                if ok {
+                    let room = out_end - out_cursor
+                    let written = inflate_core(mut ws, cursor, end - cursor, out_cursor, room)
+                    if written == U64_MAX {
+                        ok = false
+                    } else {
+                        let after = cell_get(ws, CELL_IN_POS)
+                        if after > end || end - after < 8u64 {
+                            set_error(mut ws, ERR_TRUNCATED)
+                            ok = false
+                        } else {
+                            let expected_crc = read_u32(ws, after)
+                            let expected_size = read_u32(ws, after + 4u64)
+                            crc_table_init(mut ws)
+                            let actual_crc = crc32_state(ws, 0u64, out_cursor, written)
+                            if actual_crc != expected_crc {
+                                set_error(mut ws, ERR_CRC)
+                                ok = false
+                            } else if (written & 4294967295u64) != expected_size {
+                                set_error(mut ws, ERR_SIZE)
+                                ok = false
+                            } else {
+                                out_cursor = out_cursor + written
+                                produced_total = produced_total + written
+                                cursor = after + 8u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ok { return U64_MAX }
+    produced_total
+}
+
+// ---- ZIP archive reader ---------------------------------------------------
+
+fn zip_entry_at(index: u64) -> u64 {
+    ZIP_ENTRY_TABLE + index * 64u64
+}
+
+fn zip_entry_read(ws: [u8], index: u64, field: u64) -> u64 {
+    read_u64(ws, zip_entry_at(index) + field * 8u64)
+}
+
+@export("zip_open")
+pub fn export_zip_open(mut ws: [u8], in_offset: u64, in_length: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    save(mut ws, CELL_ZIP_COUNT, 0u64)
+    if !range_ok(ws, in_offset, in_length) || in_length < 22u64 {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    let end = in_offset + in_length
+    let floor = if in_length > 65557u64 { end - 65557u64 } else { in_offset }
+    let pos = end - 22u64
+    let eocd = U64_MAX
+    let searching = true
+    while searching {
+        if read_u32(ws, pos) == 101010256u64 {
+            let comment = read_u16(ws, pos + 20u64)
+            if pos + 22u64 + comment == end {
+                eocd = pos
+                searching = false
+            }
+        }
+        if searching {
+            if pos <= floor {
+                searching = false
+            } else {
+                pos = pos - 1u64
+            }
+        }
+    }
+    if eocd == U64_MAX { return fail_err(mut ws, ERR_ZIP) }
+    let disk_no = read_u16(ws, eocd + 4u64)
+    let cd_disk = read_u16(ws, eocd + 6u64)
+    let entries_disk = read_u16(ws, eocd + 8u64)
+    let entries_total = read_u16(ws, eocd + 10u64)
+    let cd_size = read_u32(ws, eocd + 12u64)
+    let cd_offset = read_u32(ws, eocd + 16u64)
+    if disk_no != 0u64 || cd_disk != 0u64 || entries_disk != entries_total ||
+        entries_total > ZIP_MAX_ENTRIES {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    if cd_offset > in_length || cd_size > in_length - cd_offset {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    let cd_start = in_offset + cd_offset
+    let cd_end = cd_start + cd_size
+    let cursor = cd_start
+    let i = 0u64
+    while i < entries_total {
+        if cursor > cd_end || cd_end - cursor < 46u64 {
+            return fail_err(mut ws, ERR_ZIP)
+        }
+        if read_u32(ws, cursor) != 33639248u64 {
+            return fail_err(mut ws, ERR_ZIP)
+        }
+        let flags = read_u16(ws, cursor + 8u64)
+        let method = read_u16(ws, cursor + 10u64)
+        let crc = read_u32(ws, cursor + 16u64)
+        let comp = read_u32(ws, cursor + 20u64)
+        let uncomp = read_u32(ws, cursor + 24u64)
+        let name_len = read_u16(ws, cursor + 28u64)
+        let extra_len = read_u16(ws, cursor + 30u64)
+        let comment_len = read_u16(ws, cursor + 32u64)
+        let local = read_u32(ws, cursor + 42u64)
+        let record_len = 46u64 + name_len + extra_len + comment_len
+        if record_len > cd_end - cursor {
+            return fail_err(mut ws, ERR_ZIP)
+        }
+        let base = zip_entry_at(i)
+        write_u64(mut ws, base + ENTRY_NAME_PTR * 8u64, cursor + 46u64)
+        write_u64(mut ws, base + ENTRY_NAME_LEN * 8u64, name_len)
+        write_u64(mut ws, base + ENTRY_METHOD * 8u64, method)
+        write_u64(mut ws, base + ENTRY_FLAGS * 8u64, flags)
+        write_u64(mut ws, base + ENTRY_CRC * 8u64, crc)
+        write_u64(mut ws, base + ENTRY_COMP * 8u64, comp)
+        write_u64(mut ws, base + ENTRY_UNCOMP * 8u64, uncomp)
+        write_u64(mut ws, base + ENTRY_LOCAL * 8u64, local)
+        cursor = cursor + record_len
+        i = i + 1u64
+    }
+    save(mut ws, CELL_ZIP_BASE, in_offset)
+    save(mut ws, CELL_ZIP_LEN, in_length)
+    save(mut ws, CELL_ZIP_COUNT, entries_total)
+    save(mut ws, CELL_ZIP_CD, cd_start)
+    save(mut ws, CELL_ZIP_CD_SIZE, cd_size)
+    save(mut ws, CELL_ZIP_EOCD, eocd)
+    entries_total
+}
+
+fn zip_field(mut ws: [u8], index: u64, field: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if index >= cell_get(ws, CELL_ZIP_COUNT) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    zip_entry_read(ws, index, field)
+}
+
+@export("zip_entry_count")
+pub fn export_zip_entry_count(ws: [u8]) -> u64 {
+    cell_get(ws, CELL_ZIP_COUNT)
+}
+
+@export("zip_entry_name_length")
+pub fn export_zip_entry_name_length(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_NAME_LEN)
+}
+
+@export("zip_entry_method")
+pub fn export_zip_entry_method(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_METHOD)
+}
+
+@export("zip_entry_flags")
+pub fn export_zip_entry_flags(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_FLAGS)
+}
+
+@export("zip_entry_crc32")
+pub fn export_zip_entry_crc32(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_CRC)
+}
+
+@export("zip_entry_compressed_size")
+pub fn export_zip_entry_compressed_size(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_COMP)
+}
+
+@export("zip_entry_uncompressed_size")
+pub fn export_zip_entry_uncompressed_size(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_UNCOMP)
+}
+
+@export("zip_entry_local_offset")
+pub fn export_zip_entry_local_offset(mut ws: [u8], index: u64) -> u64 {
+    zip_field(mut ws, index, ENTRY_LOCAL)
+}
+
+@export("zip_entry_name")
+pub fn export_zip_entry_name(mut ws: [u8], index: u64, dest_offset: u64,
+    dest_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if index >= cell_get(ws, CELL_ZIP_COUNT) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    if !range_ok(ws, dest_offset, dest_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let name_ptr = zip_entry_read(ws, index, ENTRY_NAME_PTR)
+    let name_len = zip_entry_read(ws, index, ENTRY_NAME_LEN)
+    if name_len > dest_capacity {
+        return fail_err(mut ws, ERR_OUTPUT)
+    }
+    copy_range(mut ws, name_ptr, dest_offset, name_len)
+    name_len
+}
+
+@export("zip_find")
+pub fn export_zip_find(mut ws: [u8], name_offset: u64, name_length: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, name_offset, name_length) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let count = cell_get(ws, CELL_ZIP_COUNT)
+    let i = 0u64
+    while i < count {
+        let name_ptr = zip_entry_read(ws, i, ENTRY_NAME_PTR)
+        let name_len = zip_entry_read(ws, i, ENTRY_NAME_LEN)
+        if name_len == name_length {
+            let same = true
+            let k = 0u64
+            while k < name_length && same {
+                if ws[name_ptr + k] != ws[name_offset + k] { same = false }
+                k = k + 1u64
+            }
+            if same { return i }
+        }
+        i = i + 1u64
+    }
+    U64_MAX
+}
+
+@overflow(wrap)
+fn zip_extract_impl(mut ws: [u8], index: u64, out_offset: u64,
+    out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    let count = cell_get(ws, CELL_ZIP_COUNT)
+    if index >= count {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    if !range_ok(ws, out_offset, out_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    let zip_base = cell_get(ws, CELL_ZIP_BASE)
+    let zip_len = cell_get(ws, CELL_ZIP_LEN)
+    if !range_ok(ws, zip_base, zip_len) {
+        return fail_err(mut ws, ERR_STATE)
+    }
+    let flags = zip_entry_read(ws, index, ENTRY_FLAGS)
+    if (flags & 1u64) != 0u64 {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    let method = zip_entry_read(ws, index, ENTRY_METHOD)
+    let expected_crc = zip_entry_read(ws, index, ENTRY_CRC)
+    let comp_size = zip_entry_read(ws, index, ENTRY_COMP)
+    let uncomp_size = zip_entry_read(ws, index, ENTRY_UNCOMP)
+    let local = zip_entry_read(ws, index, ENTRY_LOCAL)
+    if local > zip_len || zip_len - local < 30u64 {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    let local_abs = zip_base + local
+    if read_u32(ws, local_abs) != 67324752u64 {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    let name_len = read_u16(ws, local_abs + 26u64)
+    let extra_len = read_u16(ws, local_abs + 28u64)
+    let data_rel = local + 30u64 + name_len + extra_len
+    if data_rel > zip_len || comp_size > zip_len - data_rel {
+        return fail_err(mut ws, ERR_ZIP)
+    }
+    let data_abs = zip_base + data_rel
+    if uncomp_size > out_capacity {
+        return fail_err(mut ws, ERR_OUTPUT)
+    }
+    if method == 0u64 {
+        if comp_size != uncomp_size {
+            return fail_err(mut ws, ERR_SIZE)
+        }
+        copy_range(mut ws, data_abs, out_offset, comp_size)
+        crc_table_init(mut ws)
+        let actual_crc = crc32_state(ws, 0u64, out_offset, comp_size)
+        if actual_crc != expected_crc {
+            return fail_err(mut ws, ERR_CRC)
+        }
+        comp_size
+    } else if method == 8u64 {
+        let written = inflate_core(mut ws, data_abs, comp_size, out_offset, out_capacity)
+        if written == U64_MAX { return U64_MAX }
+        if written != uncomp_size {
+            return fail_err(mut ws, ERR_SIZE)
+        }
+        crc_table_init(mut ws)
+        let actual_crc = crc32_state(ws, 0u64, out_offset, written)
+        if actual_crc != expected_crc {
+            return fail_err(mut ws, ERR_CRC)
+        }
+        written
+    } else {
+        fail_err(mut ws, ERR_METHOD)
+    }
+}
+
+@export("zip_extract")
+pub fn export_zip_extract(mut ws: [u8], index: u64, out_offset: u64,
+    out_capacity: u64) -> u64 {
+    zip_extract_impl(mut ws, index, out_offset, out_capacity)
+}
+
+@export("zip_extract_name")
+pub fn export_zip_extract_name(mut ws: [u8], name_offset: u64, name_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    let index = export_zip_find(mut ws, name_offset, name_length)
+    if index == U64_MAX { return U64_MAX }
+    zip_extract_impl(mut ws, index, out_offset, out_capacity)
+}
+
+// ---- ZIP archive builder (stored entries) ---------------------------------
+
+@export("zip_builder_reset")
+pub fn export_zip_builder_reset(mut ws: [u8], out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if out_offset < META_LIMIT || !range_ok(ws, out_offset, out_capacity) ||
+        out_capacity < 22u64 {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    save(mut ws, CELL_BUILD_BASE, out_offset)
+    save(mut ws, CELL_BUILD_CAP, out_capacity)
+    save(mut ws, CELL_BUILD_POS, 0u64)
+    save(mut ws, CELL_BUILD_COUNT, 0u64)
+    save(mut ws, CELL_BUILD_DONE, 0u64)
+    save(mut ws, CELL_BUILD_LEN, 0u64)
+    0u64
+}
+
+@export("zip_builder_add")
+pub fn export_zip_builder_add(mut ws: [u8], name_offset: u64, name_length: u64,
+    data_offset: u64, data_length: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    let base = cell_get(ws, CELL_BUILD_BASE)
+    let cap = cell_get(ws, CELL_BUILD_CAP)
+    let pos = cell_get(ws, CELL_BUILD_POS)
+    let count = cell_get(ws, CELL_BUILD_COUNT)
+    if cap == 0u64 || cell_get(ws, CELL_BUILD_DONE) != 0u64 {
+        return fail_err(mut ws, ERR_STATE)
+    }
+    if !range_ok(ws, name_offset, name_length) || !range_ok(ws, data_offset, data_length) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    if name_length > 65535u64 || data_length > 4294967295u64 ||
+        count >= BUILDER_MAX_ENTRIES || pos > 4294967295u64 {
+        return fail_err(mut ws, ERR_OUTPUT)
+    }
+    let total = 30u64 + name_length + data_length
+    if pos > cap || total > cap - pos {
+        return fail_err(mut ws, ERR_OUTPUT)
+    }
+    crc_table_init(mut ws)
+    let crc = crc32_state(ws, 0u64, data_offset, data_length)
+    let header = base + pos
+    write_u32(mut ws, header, 67324752u64)
+    write_u16(mut ws, header + 4u64, 20u64)
+    write_u16(mut ws, header + 6u64, 2048u64)
+    write_u16(mut ws, header + 8u64, 0u64)
+    write_u16(mut ws, header + 10u64, 0u64)
+    write_u16(mut ws, header + 12u64, 0u64)
+    write_u32(mut ws, header + 14u64, crc)
+    write_u32(mut ws, header + 18u64, data_length)
+    write_u32(mut ws, header + 22u64, data_length)
+    write_u16(mut ws, header + 26u64, name_length)
+    write_u16(mut ws, header + 28u64, 0u64)
+    copy_range(mut ws, name_offset, header + 30u64, name_length)
+    copy_range(mut ws, data_offset, header + 30u64 + name_length, data_length)
+    let rec = BUILDER_TABLE + count * 64u64
+    write_u64(mut ws, rec + BUILD_LOCAL * 8u64, pos)
+    write_u64(mut ws, rec + BUILD_NAME_LEN * 8u64, name_length)
+    write_u64(mut ws, rec + BUILD_CRC * 8u64, crc)
+    write_u64(mut ws, rec + BUILD_SIZE * 8u64, data_length)
+    write_u64(mut ws, rec + BUILD_FLAGS * 8u64, 2048u64)
+    write_u64(mut ws, rec + BUILD_METHOD * 8u64, 0u64)
+    save(mut ws, CELL_BUILD_POS, pos + total)
+    save(mut ws, CELL_BUILD_COUNT, count + 1u64)
+    count
+}
+
+@overflow(wrap)
+@export("zip_builder_finish")
+pub fn export_zip_builder_finish(mut ws: [u8]) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    let base = cell_get(ws, CELL_BUILD_BASE)
+    let cap = cell_get(ws, CELL_BUILD_CAP)
+    let pos = cell_get(ws, CELL_BUILD_POS)
+    let count = cell_get(ws, CELL_BUILD_COUNT)
+    if cap == 0u64 || cell_get(ws, CELL_BUILD_DONE) != 0u64 {
+        return fail_err(mut ws, ERR_STATE)
+    }
+    let cd_start = pos
+    let i = 0u64
+    while i < count {
+        let rec = BUILDER_TABLE + i * 64u64
+        let local = read_u64(ws, rec + BUILD_LOCAL * 8u64)
+        let name_len = read_u64(ws, rec + BUILD_NAME_LEN * 8u64)
+        let crc = read_u64(ws, rec + BUILD_CRC * 8u64)
+        let size = read_u64(ws, rec + BUILD_SIZE * 8u64)
+        let flags = read_u64(ws, rec + BUILD_FLAGS * 8u64)
+        let method = read_u64(ws, rec + BUILD_METHOD * 8u64)
+        let total = 46u64 + name_len
+        if pos > cap || total > cap - pos {
+            return fail_err(mut ws, ERR_OUTPUT)
+        }
+        let hdr = base + pos
+        write_u32(mut ws, hdr, 33639248u64)
+        write_u16(mut ws, hdr + 4u64, 20u64)
+        write_u16(mut ws, hdr + 6u64, 20u64)
+        write_u16(mut ws, hdr + 8u64, flags)
+        write_u16(mut ws, hdr + 10u64, method)
+        write_u16(mut ws, hdr + 12u64, 0u64)
+        write_u16(mut ws, hdr + 14u64, 0u64)
+        write_u32(mut ws, hdr + 16u64, crc)
+        write_u32(mut ws, hdr + 20u64, size)
+        write_u32(mut ws, hdr + 24u64, size)
+        write_u16(mut ws, hdr + 28u64, name_len)
+        write_u16(mut ws, hdr + 30u64, 0u64)
+        write_u16(mut ws, hdr + 32u64, 0u64)
+        write_u16(mut ws, hdr + 34u64, 0u64)
+        write_u16(mut ws, hdr + 36u64, 0u64)
+        write_u32(mut ws, hdr + 38u64, 0u64)
+        write_u32(mut ws, hdr + 42u64, local)
+        copy_range(mut ws, base + local + 30u64, hdr + 46u64, name_len)
+        pos = pos + total
+        i = i + 1u64
+    }
+    let cd_size = pos - cd_start
+    if pos > cap || 22u64 > cap - pos || cd_start > 4294967295u64 ||
+        cd_size > 4294967295u64 {
+        return fail_err(mut ws, ERR_OUTPUT)
+    }
+    let eocd = base + pos
+    write_u32(mut ws, eocd, 101010256u64)
+    write_u16(mut ws, eocd + 4u64, 0u64)
+    write_u16(mut ws, eocd + 6u64, 0u64)
+    write_u16(mut ws, eocd + 8u64, count)
+    write_u16(mut ws, eocd + 10u64, count)
+    write_u32(mut ws, eocd + 12u64, cd_size)
+    write_u32(mut ws, eocd + 16u64, cd_start)
+    write_u16(mut ws, eocd + 20u64, 0u64)
+    pos = pos + 22u64
+    save(mut ws, CELL_BUILD_POS, pos)
+    save(mut ws, CELL_BUILD_DONE, 1u64)
+    save(mut ws, CELL_BUILD_LEN, pos)
+    pos
+}
+
+@export("zip_builder_length")
+pub fn export_zip_builder_length(ws: [u8]) -> u64 {
+    cell_get(ws, CELL_BUILD_LEN)
+}
+
+@export("zip_builder_count")
+pub fn export_zip_builder_count(ws: [u8]) -> u64 {
+    cell_get(ws, CELL_BUILD_COUNT)
+}
+
+// ---- Reporting and workspace geometry -------------------------------------
+
+@export("last_error")
+pub fn export_last_error(ws: [u8]) -> u64 {
+    cell_get(ws, CELL_ERROR)
+}
+
+@export("workspace_size")
+pub fn export_workspace_size() -> u64 { WS_SIZE }
+
+@export("input_base")
+pub fn export_input_base() -> u64 { INPUT_BASE }
+
+@export("input_size")
+pub fn export_input_size() -> u64 { INPUT_SIZE }
+
+@export("output_base")
+pub fn export_output_base() -> u64 { OUTPUT_BASE }
+
+@export("output_size")
+pub fn export_output_size() -> u64 { OUTPUT_SIZE }
+
+@export("meta_limit")
+pub fn export_meta_limit() -> u64 { META_LIMIT }

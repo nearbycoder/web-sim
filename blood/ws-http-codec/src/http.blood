@@ -1,0 +1,712 @@
+// HTTP/1.1 request and response parser/serializer and chunked body codec.
+// Headers are stored as zero-copy slices in a metadata table; names are
+// matched ASCII case-insensitively.
+
+priv fn wsh_http_reset_common(mut ws: [u8], kind: u64) {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    wsh_set_cell(mut ws, CELL_CONSUMED, 0u64);
+    wsh_set_cell(mut ws, CELL_LENGTH, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_STATUS, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_METHOD_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_METHOD_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_TARGET_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_TARGET_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_PATH_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_PATH_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_QUERY_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_QUERY_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_MAJOR, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_MINOR, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_REASON_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_REASON_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_HEADER_COUNT, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_BODY_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_BODY_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_HTTP_CONTENT_LENGTH, U64_MAX);
+    wsh_set_cell(mut ws, CELL_HTTP_KIND, kind);
+    wsh_set_cell(mut ws, CELL_HTTP_FLAGS, 0u64);
+}
+
+// Parse "HTTP/x.y" from ws[start..end]; returns (valid, major, minor).
+priv fn wsh_http_parse_version(ws: [u8], start: u64, end: u64) -> (bool, u64, u64) {
+    if end - start < 8u64 { return (false, 0u64, 0u64); }
+    if ws[start] != 'H' || ws[start + 1u64] != 'T' ||
+        ws[start + 2u64] != 'T' || ws[start + 3u64] != 'P' ||
+        ws[start + 4u64] != '/' {
+        return (false, 0u64, 0u64);
+    };
+    let i = start + 5u64;
+    let major = 0u64;
+    let mdigits = 0u64;
+    while i < end && ws[i] >= 48u8 && ws[i] <= 57u8 {
+        if major > 1000u64 { return (false, 0u64, 0u64); }
+        major = major * 10u64 + (ws[i] - 48u8).to_u64();
+        mdigits = mdigits + 1u64;
+        i = i + 1u64;
+    };
+    if mdigits == 0u64 || i >= end || ws[i] != '.' { return (false, 0u64, 0u64); }
+    i = i + 1u64;
+    let minor = 0u64;
+    let ndigits = 0u64;
+    while i < end && ws[i] >= 48u8 && ws[i] <= 57u8 {
+        if minor > 1000u64 { return (false, 0u64, 0u64); }
+        minor = minor * 10u64 + (ws[i] - 48u8).to_u64();
+        ndigits = ndigits + 1u64;
+        i = i + 1u64;
+    };
+    if ndigits == 0u64 || i != end { return (false, 0u64, 0u64); }
+    (true, major, minor)
+}
+
+priv fn wsh_http_header_entry(ws: [u8], index: u64, field: u64) -> u64 {
+    wsh_read_u64(ws, HEADER_TABLE + index * TABLE_ENTRY + field * 8u64)
+}
+
+// Parse header lines from hdr_start to the start of the blank terminator line.
+priv fn wsh_http_parse_headers(mut ws: [u8], hdr_start: u64, hdr_end: u64) -> u64 {
+    let count = 0u64;
+    let flags = wsh_cell(ws, CELL_HTTP_FLAGS);
+    let content_length = wsh_cell(ws, CELL_HTTP_CONTENT_LENGTH);
+    let pos = hdr_start;
+    while pos < hdr_end {
+        let eol = wsh_find_eol(ws, pos, hdr_end);
+        let next = wsh_after_eol(ws, eol, hdr_end);
+        if eol == pos {
+            pos = next;
+            continue;
+        };
+        let colon = wsh_find_byte(ws, pos, eol, ':');
+        if colon >= eol || colon == pos {
+            return wsh_fail(mut ws, ERR_HTTP);
+        };
+        let ni = pos;
+        while ni < colon {
+            if !wsh_is_token_char(ws[ni]) {
+                return wsh_fail(mut ws, ERR_HTTP);
+            };
+            ni = ni + 1u64;
+        };
+        let trimmed = wsh_trim_ows(ws, colon + 1u64, eol);
+        let vstart = trimmed.0;
+        let vend = trimmed.1;
+        if count >= MAX_HEADERS {
+            return wsh_fail(mut ws, ERR_LIMIT);
+        };
+        let at = HEADER_TABLE + count * TABLE_ENTRY;
+        wsh_write_u64(mut ws, at, pos);
+        wsh_write_u64(mut ws, at + 8u64, colon - pos);
+        wsh_write_u64(mut ws, at + 16u64, vstart);
+        wsh_write_u64(mut ws, at + 24u64, vend - vstart);
+        let name_len = colon - pos;
+        if wsh_eq_str_ci(ws, pos, name_len, "content-length") {
+            let parsed = wsh_parse_u64_digits(ws, vstart, vend);
+            if !parsed.0 {
+                return wsh_fail(mut ws, ERR_HTTP);
+            };
+            if flags & HTTP_FLAG_CONTENT_LENGTH != 0u64 && content_length != parsed.1 {
+                return wsh_fail(mut ws, ERR_HTTP);
+            };
+            content_length = parsed.1;
+            flags = flags | HTTP_FLAG_CONTENT_LENGTH;
+        } else if wsh_eq_str_ci(ws, pos, name_len, "transfer-encoding") {
+            if wsh_contains_str_ci(ws, vstart, vend - vstart, "chunked") {
+                flags = flags | HTTP_FLAG_CHUNKED;
+            };
+        } else if wsh_eq_str_ci(ws, pos, name_len, "connection") {
+            if wsh_contains_str_ci(ws, vstart, vend - vstart, "close") {
+                flags = flags | HTTP_FLAG_CLOSE;
+            };
+            if wsh_contains_str_ci(ws, vstart, vend - vstart, "keep-alive") {
+                flags = flags | HTTP_FLAG_KEEPALIVE;
+            };
+            if wsh_contains_str_ci(ws, vstart, vend - vstart, "upgrade") {
+                flags = flags | HTTP_FLAG_UPGRADE;
+            };
+        } else if wsh_eq_str_ci(ws, pos, name_len, "upgrade") {
+            if wsh_contains_str_ci(ws, vstart, vend - vstart, "websocket") {
+                flags = flags | HTTP_FLAG_UPGRADE;
+            };
+        };
+        count = count + 1u64;
+        pos = next;
+    };
+    wsh_set_cell(mut ws, CELL_HTTP_HEADER_COUNT, count);
+    wsh_set_cell(mut ws, CELL_HTTP_FLAGS, flags);
+    wsh_set_cell(mut ws, CELL_HTTP_CONTENT_LENGTH, content_length);
+    count
+}
+
+// Locate the blank line terminating headers; returns (ok, blank_line_start, body_start).
+priv fn wsh_http_find_blank(mut ws: [u8], start: u64, end: u64) -> (bool, u64, u64) {
+    let pos = start;
+    while pos < end {
+        let eol = wsh_find_eol(ws, pos, end);
+        if eol >= end {
+            return (false, 0u64, 0u64);
+        };
+        let next = wsh_after_eol(ws, eol, end);
+        if eol == pos {
+            return (true, pos, next);
+        };
+        pos = next;
+    };
+    (false, 0u64, 0u64)
+}
+
+@export("http_parse_request")
+pub fn export_http_parse_request(mut ws: [u8], in_off: u64, in_len: u64) -> u64 {
+    wsh_http_reset_common(mut ws, 1u64);
+    if !wsh_in_range(ws, in_off, in_len) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let end = in_off + in_len;
+    let line_end = wsh_find_eol(ws, in_off, end);
+    if line_end >= end {
+        return wsh_fail(mut ws, ERR_TRUNCATED);
+    };
+    if line_end == in_off {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    // METHOD SP target SP HTTP/version
+    let sp1 = wsh_find_byte(ws, in_off, line_end, ' ');
+    if sp1 >= line_end || sp1 == in_off {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let mi = in_off;
+    while mi < sp1 {
+        if !wsh_is_token_char(ws[mi]) {
+            return wsh_fail(mut ws, ERR_HTTP);
+        };
+        mi = mi + 1u64;
+    };
+    let target_start = sp1 + 1u64;
+    let sp2 = wsh_find_byte(ws, target_start, line_end, ' ');
+    if sp2 >= line_end || sp2 == target_start {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let ver_start = sp2 + 1u64;
+    let ver = wsh_http_parse_version(ws, ver_start, line_end);
+    if !ver.0 {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    wsh_set_cell(mut ws, CELL_HTTP_METHOD_OFF, in_off);
+    wsh_set_cell(mut ws, CELL_HTTP_METHOD_LEN, sp1 - in_off);
+    wsh_set_cell(mut ws, CELL_HTTP_TARGET_OFF, target_start);
+    wsh_set_cell(mut ws, CELL_HTTP_TARGET_LEN, sp2 - target_start);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_OFF, ver_start);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_LEN, line_end - ver_start);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_MAJOR, ver.1);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_MINOR, ver.2);
+    let q = wsh_find_byte(ws, target_start, sp2, '?');
+    if q < sp2 {
+        wsh_set_cell(mut ws, CELL_HTTP_PATH_OFF, target_start);
+        wsh_set_cell(mut ws, CELL_HTTP_PATH_LEN, q - target_start);
+        wsh_set_cell(mut ws, CELL_HTTP_QUERY_OFF, q + 1u64);
+        wsh_set_cell(mut ws, CELL_HTTP_QUERY_LEN, sp2 - (q + 1u64));
+    } else {
+        wsh_set_cell(mut ws, CELL_HTTP_PATH_OFF, target_start);
+        wsh_set_cell(mut ws, CELL_HTTP_PATH_LEN, sp2 - target_start);
+    };
+    let hdr_start = wsh_after_eol(ws, line_end, end);
+    let blank = wsh_http_find_blank(mut ws, hdr_start, end);
+    if !blank.0 {
+        return wsh_fail(mut ws, ERR_TRUNCATED);
+    };
+    let header_count = wsh_http_parse_headers(mut ws, hdr_start, blank.1);
+    if header_count == U64_MAX { return U64_MAX; }
+    wsh_set_cell(mut ws, CELL_HTTP_BODY_OFF, blank.2);
+    wsh_set_cell(mut ws, CELL_HTTP_BODY_LEN, end - blank.2);
+    let consumed = blank.2 - in_off;
+    wsh_set_cell(mut ws, CELL_CONSUMED, consumed);
+    wsh_set_cell(mut ws, CELL_HTTP_HEADER_COUNT, header_count);
+    consumed
+}
+
+@export("http_parse_response")
+pub fn export_http_parse_response(mut ws: [u8], in_off: u64, in_len: u64) -> u64 {
+    wsh_http_reset_common(mut ws, 2u64);
+    if !wsh_in_range(ws, in_off, in_len) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let end = in_off + in_len;
+    let line_end = wsh_find_eol(ws, in_off, end);
+    if line_end >= end {
+        return wsh_fail(mut ws, ERR_TRUNCATED);
+    };
+    if line_end == in_off {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let sp1 = wsh_find_byte(ws, in_off, line_end, ' ');
+    if sp1 >= line_end || sp1 == in_off {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let ver = wsh_http_parse_version(ws, in_off, sp1);
+    if !ver.0 {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let code_start = sp1 + 1u64;
+    let code_end = code_start + 3u64;
+    if code_end > line_end {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let code = 0u64;
+    for i in 0..3u64 {
+        let c = ws[code_start + i];
+        if c < 48u8 || c > 57u8 {
+            return wsh_fail(mut ws, ERR_HTTP);
+        };
+        code = code * 10u64 + (c - 48u8).to_u64();
+    };
+    if code < 100u64 || code > 999u64 {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    if code_end < line_end && ws[code_end] != ' ' {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    let reason_start = if code_end < line_end { code_end + 1u64 } else { line_end };
+    wsh_set_cell(mut ws, CELL_HTTP_STATUS, code);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_OFF, in_off);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_LEN, sp1 - in_off);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_MAJOR, ver.1);
+    wsh_set_cell(mut ws, CELL_HTTP_VERSION_MINOR, ver.2);
+    wsh_set_cell(mut ws, CELL_HTTP_REASON_OFF, reason_start);
+    wsh_set_cell(mut ws, CELL_HTTP_REASON_LEN, line_end - reason_start);
+    let hdr_start = wsh_after_eol(ws, line_end, end);
+    let blank = wsh_http_find_blank(mut ws, hdr_start, end);
+    if !blank.0 {
+        return wsh_fail(mut ws, ERR_TRUNCATED);
+    };
+    let header_count = wsh_http_parse_headers(mut ws, hdr_start, blank.1);
+    if header_count == U64_MAX { return U64_MAX; }
+    wsh_set_cell(mut ws, CELL_HTTP_BODY_OFF, blank.2);
+    wsh_set_cell(mut ws, CELL_HTTP_BODY_LEN, end - blank.2);
+    let consumed = blank.2 - in_off;
+    wsh_set_cell(mut ws, CELL_CONSUMED, consumed);
+    wsh_set_cell(mut ws, CELL_HTTP_HEADER_COUNT, header_count);
+    consumed
+}
+
+@export("http_header_count")
+pub fn export_http_header_count(ws: [u8]) -> u64 {
+    wsh_cell(ws, CELL_HTTP_HEADER_COUNT)
+}
+
+priv fn wsh_http_copy_header_field(mut ws: [u8], index: u64, field: u64,
+    out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    let count = wsh_cell(ws, CELL_HTTP_HEADER_COUNT);
+    if index >= count { return wsh_fail(mut ws, ERR_NOTFOUND); }
+    if !wsh_out_range(ws, out_off, out_cap) { return wsh_fail(mut ws, ERR_RANGE); }
+    let off = wsh_http_header_entry(ws, index, field);
+    let len = wsh_http_header_entry(ws, index, field + 1u64);
+    if len > out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+    for i in 0..len {
+        ws[out_off + i] = ws[off + i];
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, len);
+    len
+}
+
+@export("http_header_name")
+pub fn export_http_header_name(mut ws: [u8], index: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_http_copy_header_field(mut ws, index, 0u64, out_off, out_cap)
+}
+
+@export("http_header_value")
+pub fn export_http_header_value(mut ws: [u8], index: u64, out_off: u64, out_cap: u64) -> u64 {
+    let count = wsh_cell(ws, CELL_HTTP_HEADER_COUNT);
+    if index >= count {
+        wsh_set_error(mut ws, ERR_NOTFOUND);
+        return U64_MAX;
+    };
+    wsh_http_copy_header_field(mut ws, index, 2u64, out_off, out_cap)
+}
+
+@export("http_header_get")
+pub fn export_http_header_get(mut ws: [u8], name_off: u64, name_len: u64,
+    out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, name_off, name_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let count = wsh_cell(ws, CELL_HTTP_HEADER_COUNT);
+    let i = 0u64;
+    while i < count {
+        let noff = wsh_http_header_entry(ws, i, 0u64);
+        let nlen = wsh_http_header_entry(ws, i, 1u64);
+        if nlen == name_len && wsh_eq_slice_ci(ws, noff, name_off, name_len) {
+            let voff = wsh_http_header_entry(ws, i, 2u64);
+            let vlen = wsh_http_header_entry(ws, i, 3u64);
+            if vlen > out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+            for j in 0..vlen {
+                ws[out_off + j] = ws[voff + j];
+            };
+            wsh_set_cell(mut ws, CELL_LENGTH, vlen);
+            return vlen;
+        };
+        i = i + 1u64;
+    };
+    wsh_fail(mut ws, ERR_NOTFOUND)
+}
+
+// ---- Chunked transfer coding ------------------------------------------------
+
+@export("http_chunked_decode")
+pub fn export_http_chunked_decode(mut ws: [u8], in_off: u64, in_len: u64,
+    out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let end = in_off + in_len;
+    let pos = in_off;
+    let w = 0u64;
+    while pos < end {
+        let line_end = wsh_find_eol(ws, pos, end);
+        if line_end >= end {
+            return wsh_fail(mut ws, ERR_TRUNCATED);
+        };
+        let semi = wsh_find_byte(ws, pos, line_end, ';');
+        let size_end = wsh_trim_ows(ws, pos, semi).1;
+        let size_start = wsh_trim_ows(ws, pos, semi).0;
+        if size_start >= size_end {
+            return wsh_fail(mut ws, ERR_HTTP);
+        };
+        let chunk = 0u64;
+        let digits = 0u64;
+        let hi = size_start;
+        while hi < size_end {
+            let d = wsh_hex_val(ws[hi]);
+            if d > 15u64 { return wsh_fail(mut ws, ERR_HTTP); }
+            if chunk > (U64_MAX - d) / 16u64 {
+                return wsh_fail(mut ws, ERR_OVERFLOW);
+            };
+            chunk = chunk * 16u64 + d;
+            digits = digits + 1u64;
+            hi = hi + 1u64;
+        };
+        if digits == 0u64 { return wsh_fail(mut ws, ERR_HTTP); }
+        pos = wsh_after_eol(ws, line_end, end);
+        if chunk == 0u64 {
+            // Trailer section ends with an empty line.
+            let done = false;
+            while !done {
+                if pos >= end { return wsh_fail(mut ws, ERR_TRUNCATED); }
+                let teol = wsh_find_eol(ws, pos, end);
+                if teol >= end { return wsh_fail(mut ws, ERR_TRUNCATED); }
+                let tnext = wsh_after_eol(ws, teol, end);
+                if teol == pos {
+                    pos = tnext;
+                    done = true;
+                } else {
+                    pos = tnext;
+                };
+            };
+            let consumed = pos - in_off;
+            wsh_set_cell(mut ws, CELL_LENGTH, w);
+            wsh_set_cell(mut ws, CELL_CONSUMED, consumed);
+            return w;
+        };
+        if w > out_cap || chunk > out_cap - w {
+            return wsh_fail(mut ws, ERR_OUTPUT);
+        };
+        if chunk > end - pos || pos + chunk + 2u64 > end {
+            return wsh_fail(mut ws, ERR_TRUNCATED);
+        };
+        let i = 0u64;
+        while i < chunk {
+            ws[out_off + w + i] = ws[pos + i];
+            i = i + 1u64;
+        };
+        pos = pos + chunk;
+        if ws[pos] != '\r' || ws[pos + 1u64] != '\n' {
+            return wsh_fail(mut ws, ERR_HTTP);
+        };
+        pos = pos + 2u64;
+        w = w + chunk;
+    };
+    wsh_fail(mut ws, ERR_TRUNCATED)
+}
+
+@overflow(wrap)
+priv fn wsh_http_write_hex(mut ws: [u8], at: u64, value: u64) -> u64 {
+    let tmp = [0u8; 16];
+    let digits = "0123456789abcdef";
+    let n = 0u64;
+    let v = value;
+    if v == 0u64 {
+        tmp[0] = '0';
+        n = 1u64;
+    } else {
+        while v > 0u64 {
+            tmp[n] = digits.byte(v % 16u64);
+            n = n + 1u64;
+            v = v / 16u64;
+        };
+    };
+    let i = 0u64;
+    while i < n {
+        ws[at + i] = tmp[n - 1u64 - i];
+        i = i + 1u64;
+    };
+    n
+}
+
+@export("http_chunked_encode")
+pub fn export_http_chunked_encode(mut ws: [u8], in_off: u64, in_len: u64,
+    chunk_size: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let step = if chunk_size == 0u64 || chunk_size > in_len { in_len } else { chunk_size };
+    let pos = 0u64;
+    let w = 0u64;
+    while pos < in_len {
+        let n = if step == 0u64 { in_len - pos } else if in_len - pos < step { in_len - pos } else { step };
+        let need = 18u64 + n + 2u64;
+        if w > out_cap || need > out_cap - w {
+            return wsh_fail(mut ws, ERR_OUTPUT);
+        };
+        let hl = wsh_http_write_hex(mut ws, out_off + w, n);
+        w = w + hl;
+        ws[out_off + w] = '\r';
+        ws[out_off + w + 1u64] = '\n';
+        w = w + 2u64;
+        let i = 0u64;
+        while i < n {
+            ws[out_off + w + i] = ws[in_off + pos + i];
+            i = i + 1u64;
+        };
+        w = w + n;
+        ws[out_off + w] = '\r';
+        ws[out_off + w + 1u64] = '\n';
+        w = w + 2u64;
+        pos = pos + n;
+    };
+    if w > out_cap || 5u64 > out_cap - w {
+        return wsh_fail(mut ws, ERR_OUTPUT);
+    };
+    ws[out_off + w] = '0';
+    ws[out_off + w + 1u64] = '\r';
+    ws[out_off + w + 2u64] = '\n';
+    ws[out_off + w + 3u64] = '\r';
+    ws[out_off + w + 4u64] = '\n';
+    w = w + 5u64;
+    wsh_set_cell(mut ws, CELL_LENGTH, w);
+    wsh_set_cell(mut ws, CELL_CONSUMED, in_len);
+    w
+}
+
+@export("http_body_decode")
+pub fn export_http_body_decode(mut ws: [u8], in_off: u64, in_len: u64,
+    out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let flags = wsh_cell(ws, CELL_HTTP_FLAGS);
+    if flags & HTTP_FLAG_CHUNKED != 0u64 {
+        return export_http_chunked_decode(mut ws, in_off, in_len, out_off, out_cap);
+    };
+    let n = in_len;
+    if flags & HTTP_FLAG_CONTENT_LENGTH != 0u64 {
+        let cl = wsh_cell(ws, CELL_HTTP_CONTENT_LENGTH);
+        if cl > out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+        if cl > in_len { return wsh_fail(mut ws, ERR_TRUNCATED); }
+        n = cl;
+    };
+    if n > out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+    for i in 0..n {
+        ws[out_off + i] = ws[in_off + i];
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, n);
+    wsh_set_cell(mut ws, CELL_CONSUMED, n);
+    n
+}
+
+// ---- Serializers ------------------------------------------------------------
+
+priv fn wsh_http_put_range(mut ws: [u8], at: u64, cap: u64, w_start: u64,
+    src: u64, len: u64) -> u64 {
+    if w_start > cap || len > cap - w_start { return U64_MAX; }
+    let i = 0u64;
+    while i < len {
+        ws[at + w_start + i] = ws[src + i];
+        i = i + 1u64;
+    };
+    w_start + len
+}
+
+priv fn wsh_http_put_str(mut ws: [u8], at: u64, cap: u64, w_start: u64, s: str) -> u64 {
+    if w_start > cap || s.len() > cap - w_start { return U64_MAX; }
+    for i in 0..s.len() {
+        ws[at + w_start + i] = s.byte(i);
+    };
+    w_start + s.len()
+}
+
+priv fn wsh_http_put_dec(mut ws: [u8], at: u64, cap: u64, w_start: u64, value: u64) -> u64 {
+    if w_start > cap || 3u64 > cap - w_start { return U64_MAX; }
+    let n = wsh_write_decimal(mut ws, at + w_start, value);
+    w_start + n
+}
+
+priv fn wsh_http_put_headers(mut ws: [u8], at: u64, cap: u64, w_start: u64,
+    headers_off: u64, headers_len: u64) -> u64 {
+    let w = w_start;
+    let hend = headers_off + headers_len;
+    let pos = headers_off;
+    while pos < hend {
+        let eol = wsh_find_eol(ws, pos, hend);
+        let line_len = eol - pos;
+        if line_len > 0u64 {
+            if w > cap || line_len + 2u64 > cap - w { return U64_MAX; }
+            let i = 0u64;
+            while i < line_len {
+                ws[at + w + i] = ws[pos + i];
+                i = i + 1u64;
+            };
+            w = w + line_len;
+            ws[at + w] = '\r';
+            ws[at + w + 1u64] = '\n';
+            w = w + 2u64;
+        };
+        if eol >= hend { break; };
+        let next = wsh_after_eol(ws, eol, hend);
+        if next <= pos { break; };
+        pos = next;
+    };
+    if w > cap || 2u64 > cap - w { return U64_MAX; }
+    ws[at + w] = '\r';
+    ws[at + w + 1u64] = '\n';
+    w + 2u64
+}
+
+@export("http_serialize_request")
+pub fn export_http_serialize_request(mut ws: [u8], method_off: u64, method_len: u64,
+    target_off: u64, target_len: u64, headers_off: u64, headers_len: u64,
+    body_off: u64, body_len: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, method_off, method_len) ||
+        !wsh_in_range(ws, target_off, target_len) ||
+        !wsh_in_range(ws, headers_off, headers_len) ||
+        !wsh_in_range(ws, body_off, body_len) ||
+        !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let w = 0u64;
+    let w = wsh_http_put_range(mut ws, out_off, out_cap, w, method_off, method_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_str(mut ws, out_off, out_cap, w, " ");
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_range(mut ws, out_off, out_cap, w, target_off, target_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_str(mut ws, out_off, out_cap, w, " HTTP/1.1\r\n");
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_headers(mut ws, out_off, out_cap, w, headers_off, headers_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_range(mut ws, out_off, out_cap, w, body_off, body_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    wsh_set_cell(mut ws, CELL_LENGTH, w);
+    w
+}
+
+@export("http_serialize_response")
+pub fn export_http_serialize_response(mut ws: [u8], status: u64,
+    reason_off: u64, reason_len: u64, headers_off: u64, headers_len: u64,
+    body_off: u64, body_len: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if status < 100u64 || status > 999u64 {
+        return wsh_fail(mut ws, ERR_HTTP);
+    };
+    if !wsh_in_range(ws, reason_off, reason_len) ||
+        !wsh_in_range(ws, headers_off, headers_len) ||
+        !wsh_in_range(ws, body_off, body_len) ||
+        !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let w = 0u64;
+    let w = wsh_http_put_str(mut ws, out_off, out_cap, w, "HTTP/1.1 ");
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_dec(mut ws, out_off, out_cap, w, status);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_str(mut ws, out_off, out_cap, w, " ");
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_range(mut ws, out_off, out_cap, w, reason_off, reason_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_str(mut ws, out_off, out_cap, w, "\r\n");
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_headers(mut ws, out_off, out_cap, w, headers_off, headers_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    let w = wsh_http_put_range(mut ws, out_off, out_cap, w, body_off, body_len);
+    if w == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    wsh_set_cell(mut ws, CELL_LENGTH, w);
+    w
+}
+
+// ---- Byte-slice convenience wrappers ---------------------------------------
+
+priv fn wsh_stage_4(mut ws: [u8], a: [u8], b: [u8], c: [u8], d: [u8]) -> (bool, u64, u64, u64, u64) {
+    let total = wsh_sat_add(wsh_sat_add(a.len(), b.len()), wsh_sat_add(c.len(), d.len()));
+    if total > INPUT_SIZE { return (false, 0u64, 0u64, 0u64, 0u64); }
+    let oa = INPUT_BASE;
+    let i = 0u64;
+    while i < a.len() { ws[oa + i] = a[i]; i = i + 1u64; };
+    let ob = oa + a.len();
+    i = 0u64;
+    while i < b.len() { ws[ob + i] = b[i]; i = i + 1u64; };
+    let oc = ob + b.len();
+    i = 0u64;
+    while i < c.len() { ws[oc + i] = c[i]; i = i + 1u64; };
+    let od = oc + c.len();
+    i = 0u64;
+    while i < d.len() { ws[od + i] = d[i]; i = i + 1u64; };
+    (true, oa, ob, oc, od)
+}
+
+@export("http_serialize_request_bytes")
+pub fn export_http_serialize_request_bytes(mut ws: [u8], method: [u8], target: [u8],
+    headers: [u8], body: [u8], mut out: [u8]) -> u32 {
+    let staged = wsh_stage_4(mut ws, method, target, headers, body);
+    if !staged.0 { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let n = export_http_serialize_request(mut ws, staged.1, method.len(), staged.2, target.len(),
+        staged.3, headers.len(), staged.4, body.len(), OUTPUT_BASE, OUTPUT_SIZE);
+    if n == U64_MAX || n > out.len() { return 0u32; }
+    wsh_copy_ws_to_out(ws, OUTPUT_BASE, n, mut out)
+}
+
+@export("http_serialize_response_bytes")
+pub fn export_http_serialize_response_bytes(mut ws: [u8], status: u64, reason: [u8],
+    headers: [u8], body: [u8], mut out: [u8]) -> u32 {
+    let staged = wsh_stage_4(mut ws, reason, headers, body, b"");
+    if !staged.0 { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let n = export_http_serialize_response(mut ws, status, staged.1, reason.len(),
+        staged.2, headers.len(), staged.3, body.len(), OUTPUT_BASE, OUTPUT_SIZE);
+    if n == U64_MAX || n > out.len() { return 0u32; }
+    wsh_copy_ws_to_out(ws, OUTPUT_BASE, n, mut out)
+}
+
+@export("http_chunked_encode_bytes")
+pub fn export_http_chunked_encode_bytes(mut ws: [u8], data: [u8], chunk_size: u64,
+    mut out: [u8]) -> u32 {
+    if data.len() > INPUT_SIZE { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let i = 0u64;
+    while i < data.len() { ws[INPUT_BASE + i] = data[i]; i = i + 1u64; };
+    let n = export_http_chunked_encode(mut ws, INPUT_BASE, data.len(), chunk_size,
+        OUTPUT_BASE, OUTPUT_SIZE);
+    if n == U64_MAX || n > out.len() { return 0u32; }
+    wsh_copy_ws_to_out(ws, OUTPUT_BASE, n, mut out)
+}
+
+@export("http_chunked_decode_bytes")
+pub fn export_http_chunked_decode_bytes(mut ws: [u8], data: [u8], mut out: [u8]) -> u32 {
+    if data.len() > INPUT_SIZE { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let i = 0u64;
+    while i < data.len() { ws[INPUT_BASE + i] = data[i]; i = i + 1u64; };
+    let n = export_http_chunked_decode(mut ws, INPUT_BASE, data.len(), OUTPUT_BASE, OUTPUT_SIZE);
+    if n == U64_MAX || n > out.len() { return 0u32; }
+    wsh_copy_ws_to_out(ws, OUTPUT_BASE, n, mut out)
+}

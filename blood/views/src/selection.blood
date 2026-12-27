@@ -1,0 +1,175 @@
+namespace views;
+
+// Host-selected bytes are retained as opaque references. The guest receives
+// only a sandbox URL or PickerItem and its corresponding Swift ABI payload.
+
+fn file_types(ws:[u8],array:u64) needs { Host } {
+    let count = word_at(ws, sat_add(array,16u64));
+    if count > 128u64 { reject(ws, "Too many file picker types") };
+    let witness = word_at(ws, sat_sub(Host.picker_type("UTType"),8u64));
+    let stride = word_at(ws, sat_add(witness,72u64));
+    for i in 0u64..(count) {
+        let ref = word_at(ws, sat_add(array,wrap_add(32u64,wrap_mul(i,stride))));
+        if !accepted_type(ws, ref) { break }
+    }
+}
+
+fn picker_request(ws:[u8],op:u64) needs { Host } {
+    let photo = op == PICK_PHOTO || op == PICK_PHOTOS;
+    let many = op == PICK_FILES || op == PICK_PHOTOS;
+    let shown = (arg(ws, 2u64) & 1u64) != 0u64;
+    let moved = picker_record(ws, photo,arg(ws, 1u64),arg(ws, 30u64));
+    if !shown && moved != 0u64 { write_byte(ws, moved,1u64) };
+    if shown || moved != 0u64 {
+        if photo {
+            let selection = if many { arg(ws, 4u64) } else { word_at(ws, sat_add(arg(ws, 3u64),8u64)) };
+            let limit = picker_limit(ws, many,(arg(ws, 7u64) & 1u64) != 0u64,arg(ws, 6u64));
+            picker_publish(ws, many,limit,many,selection,0u64,0u64)
+        } else {
+            file_types(ws, arg(ws, 3u64));
+            let multiple = many && (arg(ws, 4u64) & 1u64) != 0u64;
+            let slot = if many { 5u64 } else { 4u64 };
+            picker_publish(ws, multiple,picker_limit(ws, multiple,true,0u64),many,0u64,arg(ws, slot),Host.retained_capture(arg(ws, slot+1u64)))
+        }
+    };
+    assign(ws, arg(ws, 8u64),word_at(ws, arg(ws, 20u64)))
+}
+
+fn reference_array(ws:[u8],name:[u8],count:u64) -> u64 needs { Host } {
+    let array = allocate(ws, sat_add(32u64,wrap_mul(count,8u64)));
+    assign(ws, array,Host.picker_type(name)); assign(ws, sat_add(array,8u64),3u64);
+    assign(ws, sat_add(array,16u64),count); assign(ws, sat_add(array,24u64),wrap_add(wrap_mul(count,2u64),1u64));
+    array
+}
+
+@export("selection_result")
+pub fn selection_result(ws:[u8],binding:u64,count:u64,photo:bool,array:bool,selection:u64,callback:u64,capture:u64) needs { Host } {
+    if count > 32u64 { reject(ws, "Invalid picker selection count") };
+    let closed = allocate(ws, 8u64);
+    assign(ws, closed,0u64); write_binding(ws, binding,closed,1u64);
+    if count > 0u64 {
+        let result = allocate(ws, 32u64);
+        let item = if array {
+            let name = if photo { "Array<PickerItem>" } else { "Array<URL>" };
+            let references = reference_array(ws, name,count);
+            for i in 0u64..(count) {
+                assign(ws, sat_add(references,wrap_add(32u64,wrap_mul(i,8u64))),selection_ref(ws, i,photo))
+            };
+            references
+        } else { selection_ref(ws, 0u64,photo) };
+        assign(ws, result,item); assign(ws, sat_add(result,8u64),0u64); assign(ws, sat_add(result,16u64),0u64); assign(ws, sat_add(result,24u64),0u64);
+        // Array<URL> travels in registers. A resilient URL uses an indirect
+        // Result, while a photo picker writes its bound selection directly.
+        if photo { write_binding(ws, selection,result,8u64) }
+        else { Host.deliver_selection(callback,capture,if array { item } else { result }) }
+    }
+}
+
+fn transfer_picker_item(ws:[u8]) needs { Host } {
+    if !metadata_matches(ws, arg(ws, 1u64),"Data") { reject(ws, "Only Data is available for this picker selection") };
+    if !transfer_file(ws, word_at(ws, arg(ws, 20u64)),arg(ws, 0u64)) {
+        assign(ws, arg(ws, 0u64),0u64); assign(ws, sat_add(arg(ws, 0u64),8u64),17293822569102704640u64)
+    };
+    result_word(ws, 20u64,0u64); result_word(ws, 21u64,0u64);
+    write_number(ws, runtime_ref(ws),"continuation",word_at(ws, sat_add(arg(ws, 22u64),8u64)))
+}
+
+fn scoped_access(ws:[u8],url:u64,open:bool) needs { Host } {
+    let file = object_at(ws, url);
+    let granted = Host.present(file,"selection");
+    if granted {
+        let count = ref_number(ws, file,"accessCount");
+        write_number(ws, file,"accessCount",if open { sat_add(count,1u64) } else { sat_sub(count,1u64) })
+    };
+    result_word(ws, 0u64,if granted && open { 1u64 } else { 0u64 })
+}
+
+fn file_operation(ws:[u8],op:u64) -> bool needs { Host } {
+    if op == PICK_READ || op == PICK_INFO {
+        let data = op == PICK_READ;
+        file_contents(ws, word_at(ws, arg(ws, if data { 0u64 } else { 20u64 })),data,arg(ws, 8u64))
+    } else {
+        if op == PICK_OPEN || op == PICK_CLOSE { scoped_access(ws, word_at(ws, arg(ws, 20u64)),op == PICK_OPEN) };
+        if op == PICK_SUFFIX { Host.return_string(file_suffix(ws, Host.decoded_component(word_at(ws, arg(ws, 20u64))),false)) };
+        if op >= PICK_FILE { picker_request(ws, op) };
+        true
+    }
+}
+
+fn apply_picker(ws:[u8],op:u64) -> bool needs { Host } {
+    if op >= PICK_GETTER {
+        let type = Host.picker_getter(sat_sub(op,PICK_GETTER));
+        if type != 0u64 { assign(ws, arg(ws, 8u64),type) };
+        type != 0u64
+    } else { if op >= PICK_OPEN { file_operation(ws, op) } else {
+        let out = arg(ws, 8u64);
+        if op == PICK_IMAGE { result_word(ws, 0u64,Host.picker_image(arg(ws, 0u64))) };
+        if op == PICK_FULL {
+            Host.add_sheet(false);
+            let last = last_ref(ws, guest_field(ws, "modifiers"));
+            if last != 0u64 { write_text(ws, last,"presentation","fullScreen") };
+            copy_inline(ws, out,arg(ws, 20u64),8u64)
+        };
+        if op == PICK_FILTER { assign(ws, out,make_object(ws, "PHPickerFilter",literal_ref(ws, "image/*"))) };
+        if op == PICK_AUTO || op == PICK_DEFAULT { assign(ws, out,0u64) };
+        if op == PICK_COMPATIBLE { assign(ws, out,1u64) };
+        if op == PICK_ITEM_TYPE || op == PICK_UT_TYPE {
+            let name = if op == PICK_ITEM_TYPE { "PickerItem" } else { "UTType" };
+            result_word(ws, 0u64,Host.picker_type(name)); result_word(ws, 1u64,0u64)
+        };
+        if op == PICK_EXTENSION {
+            let type = Host.extension_type(word_at(ws, arg(ws, 2u64)));
+            assign(ws, out,type); write_byte(ws, sat_add(out,8u64),if type == 0u64 { 1u64 } else { 0u64 })
+        };
+        if op == PICK_BRIDGE { result_word(ws, 0u64,word_at(ws, arg(ws, 20u64))) };
+        if op == PICK_MIME || op == PICK_PREFERENCE { preferred_type(ws, word_at(ws, arg(ws, 20u64)),op == PICK_MIME) };
+        if op == PICK_CONFORMS { result_word(ws, 0u64,if Host.same_type(Host.property_ref(word_at(ws, arg(ws, 20u64))),Host.property_ref(word_at(ws, arg(ws, 0u64)))) { 1u64 } else { 0u64 }) };
+        if op == PICK_SUPPORTED {
+            let array = reference_array(ws, "Array<UTType>",1u64);
+            assign(ws, sat_add(array,32u64),make_object(ws, "UTType",child_ref(ws, Host.property_ref(word_at(ws, arg(ws, 20u64))),"type")));
+            result_word(ws, 0u64,array)
+        };
+        if op == PICK_TRANSFER { transfer_picker_item(ws) };
+        true
+    } }
+}
+
+fn accepted_type(ws:[u8],ref:u64) -> bool needs { Host } {
+    let mime = child_ref(ws, Host.property_ref(ref),"mime");
+    let accept = child_ref(ws, child_ref(ws, Host.scope_ref(),"picker"),"accept");
+    if !Host.truthy(mime) { write_number(ws, accept,"length",0u64); false } else {
+        if list_position(ws, accept,mime,0u64) == 0u64 { ref_push(ws, accept,mime) };
+        true
+    }
+}
+fn preferred_type(ws:[u8],ref:u64,mime:bool) needs { Host } {
+    Host.return_string(child_ref(ws, Host.property_ref(ref),if mime { "mime" } else { "ext" }))
+}
+fn transfer_file(ws:[u8],item:u64,result:u64) -> bool needs { Host } {
+    let file = object_at(ws, item);
+    if !ref_named(ws, file,"name","PickerItem") { false } else {
+        Host.store_data(result,child_ref(ws, child_ref(ws, file,"value"),"bytes"));
+        true
+    }
+}
+fn file_contents(ws:[u8],url:u64,data:bool,out:u64) -> bool needs { Host } {
+    let selection = child_ref(ws, object_at(ws, url),"selection");
+    if selection == 0u64 { false } else {
+        let bytes = child_ref(ws, selection,"bytes");
+        if data { Host.return_data(bytes) } else {
+            let values = Host.new_record();
+            write_number(ws, values,"size",Host.ref_length(bytes));
+            assign(ws, out,make_object(ws, "URLResourceValues",values))
+        };
+        true
+    }
+}
+fn selection_ref(ws:[u8],index:u64,photo:bool) -> u64 needs { Host } {
+    let file = Host.ref_item(child_ref(ws, Host.scope_ref(),"selected"),index);
+    if photo { make_object(ws, "PickerItem",file) } else {
+        let url = Host.selection_url(index,child_ref(ws, file,"name"));
+        let ref = make_object(ws, "NSURL",url);
+        write_ref(ws, object_at(ws, ref),"selection",file);
+        ref
+    }
+}

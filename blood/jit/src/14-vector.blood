@@ -1,0 +1,186 @@
+// Shared Advanced SIMD decoding and register transfers. Both vector
+// backends use the same lane numbering, shift semantics and byte shuffle.
+@derive(Copy)
+struct LaneShift { scale: u64, kind: u64, amount: u64, zero: bool }
+
+fn lane_bytes(scale: u64) -> u64 {
+    if scale == 0u64 { 1u64 } else { if scale == 1u64 { 2u64 } else { if scale == 2u64 { 4u64 } else { 8u64 } } }
+}
+
+fn vector_bytes(w: u64) -> u64 { if q_bit(w) { 16u64 } else { 8u64 } }
+
+@overflow(wrap)
+fn shift_plan(mut ws: [u64], w: u64, widen: bool) -> LaneShift {
+    let imm = w / 65536u64 & 127u64;
+    let scale = if imm >= 64u64 { 3u64 } else { if imm >= 32u64 { 2u64 } else { if imm >= 16u64 { 1u64 } else { 0u64 } } };
+    let bits = lane_bytes(scale) * 8u64;
+    let raw = imm & wrap_sub(bits, 1u64);
+    let left = widen || (w / 1024u64 & 63u64) == 21u64;
+    // Wasm masks the shift count. ARM shifts by the full lane width
+    // produce zero for USHR and replicate the sign bit for SSHR.
+    if left {
+        LaneShift { scale: scale, kind: 0u64, amount: raw, zero: false }
+    } else {
+        let amount = if raw == 0u64 { wrap_sub(bits, 1u64) } else { wrap_sub(bits, raw) };
+        LaneShift {
+            scale: scale,
+            kind: if u_bit(w) { 1u64 } else { 2u64 },
+            amount: amount,
+            zero: raw == 0u64 && u_bit(w)
+        }
+    }
+}
+
+@overflow(wrap)
+fn shuffle_byte(w: u64, ext: bool, index: u64) -> u64 {
+    let width = vector_bytes(w);
+    let i = index & 15u64;
+    if i >= width {
+        0u64
+    } else {
+        if ext {
+            let source = i + (w / 2048u64 & 15u64);
+            if source < width { source } else { wrap_sub(16u64 + source, width) }
+        } else {
+            let bytes = lane_bytes(w / 4194304u64 & 3u64);
+            let lane = i / bytes;
+            let half = (width / 2u64 - 1u64) / bytes + 1u64;
+            let second = w / 16384u64 & 1u64;
+            let kind = w / 4096u64 & 3u64;
+            // ZIP alternates sources from the selected half. UZP groups
+            // even/odd lanes by source. TRN alternates those lanes.
+            let m = if kind == 1u64 { lane >= half } else { (lane & 1u64) != 0u64 };
+            let source = if kind == 3u64 {
+                second * half + lane / 2u64
+            } else {
+                if kind == 1u64 {
+                    (lane % half) * 2u64 + second
+                } else {
+                    lane / 2u64 * 2u64 + second
+                }
+            };
+            bit(m) * 16u64 + source * bytes + i % bytes
+        }
+    }
+}
+
+fn read_half(mut ws: [u64], offset: u64) {
+    get(mut ws, L_STATE); mem(mut ws, I64_LOAD, 3u64, offset)
+}
+
+@overflow(wrap)
+fn bit_operation(w: u64) -> u64 { bit(u_bit(w)) * 4u64 + (w / 4194304u64 & 3u64) }
+
+@overflow(wrap)
+fn scalar(mut ws: [u64], kind: u64, w: u64, n: u64, dest: u64) {
+    let d = (w & 4194304u64) != 0u64;
+    get(mut ws, L_STATE);
+    if kind == SCALAR_FROM_INT {
+        get(mut ws, L_STATE); mem(mut ws, if d { I64_LOAD } else { I32_LOAD }, 2u64 + bit(d), n);
+        from_integer(mut ws, d, d, u_bit(w)); fp_store(mut ws, d, dest)
+    } else {
+        if kind == SCALAR_TO_INT {
+            fp_load(mut ws, d, n); saturate(mut ws, d, d, u_bit(w));
+            if !d { op(mut ws, I64_EXTEND_I32_U) }
+        } else {
+            if kind == SCALAR_ADD {
+                read_half(mut ws, n); read_half(mut ws, vector_at(rm(w)));
+                op(mut ws, if u_bit(w) { I64_SUB } else { I64_ADD })
+            } else {
+                let scale = lane_size(w) & 3u64;
+                let keep = ALL ^ wrap_sub(lane_bytes(scale), 1u64);
+                let offset = rm(w) / 2u64 & keep;
+                get(mut ws, L_STATE); mem(mut ws, unsigned_load(scale), 0u64, wrap_add(n, offset))
+            }
+        };
+        mem(mut ws, I64_STORE, 3u64, dest); clear_high(mut ws, dest)
+    }
+}
+
+@overflow(wrap)
+fn copy_lane(mut ws: [u64], kind: u64, w: u64, n: u64, dest: u64) {
+    let scale = lane_size(w) & 3u64;
+    let align_mask = ALL ^ wrap_sub(lane_bytes(scale), 1u64);
+    let offset = rm(w) / 2u64 & align_mask;
+    let at = wrap_add(n, offset);
+    if kind == DUP_GENERAL || kind == DUP_ELEMENT {
+        if kind == DUP_GENERAL {
+            x_get(mut ws, rn(w));
+            if scale < 3u64 {
+                let m = low_bits(mut ws, lane_bytes(scale) * 8u64);
+                i64c(mut ws, m); op(mut ws, I64_AND)
+            }
+        } else {
+            get(mut ws, L_STATE); mem(mut ws, unsigned_load(scale), 0u64, at)
+        };
+        splat(mut ws, scale); store_splat(mut ws, dest, q_bit(w))
+    } else {
+        if kind == INS_GENERAL || kind == INS_ELEMENT {
+            get(mut ws, L_STATE);
+            if kind == INS_GENERAL {
+                x_get(mut ws, rn(w))
+            } else {
+                let src = (w / 2048u64 & 15u64) & align_mask;
+                get(mut ws, L_STATE); mem(mut ws, unsigned_load(scale), 0u64, wrap_add(n, src))
+            };
+            mem(mut ws, narrow_store(scale), 0u64, wrap_add(dest, offset))
+        } else {
+            get(mut ws, L_STATE);
+            if kind == UMOV {
+                mem(mut ws, unsigned_load(scale), 0u64, at); x_set(mut ws, w & 31u64)
+            } else {
+                if q_bit(w) {
+                    let load = if scale == 0u64 { I64_LOAD8_S } else { if scale == 1u64 { I64_LOAD16_S } else { I64_LOAD32_S } };
+                    mem(mut ws, load, 0u64, at); x_set(mut ws, w & 31u64)
+                } else {
+                    mem(mut ws, if scale == 0u64 { I32_LOAD8_S } else { I32_LOAD16_S }, 0u64, at); w_set(mut ws, w & 31u64)
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn modified_immediate(mut ws: [u64], w: u64, dest: u64) {
+    let mode = w / 4096u64 & 15u64;
+    let imm = (rm(w) & 7u64) * 32u64 + rn(w);
+    let pattern = vector_pattern(mut ws, mode, u_bit(w), imm);
+    if mode < 12u64 && (mode & 1u64) != 0u64 {
+        let count = 1u64 + bit(q_bit(w));
+        let i = 0u64;
+        while i < count {
+            let at = wrap_add(dest, i * 8u64);
+            get(mut ws, L_STATE); read_half(mut ws, at);
+            i64c(mut ws, pattern); op(mut ws, if u_bit(w) { I64_AND } else { I64_OR });
+            mem(mut ws, I64_STORE, 3u64, at);
+            i = i + 1u64
+        };
+        if !q_bit(w) { clear_high(mut ws, dest) }
+    } else {
+        i64c(mut ws, pattern); store_splat(mut ws, dest, q_bit(w))
+    }
+}
+
+@overflow(wrap)
+fn emit_vector(mut ws: [u64], kind: u64, w: u64) {
+    let n = vector_at(rn(w));
+    let m = vector_at(rm(w));
+    let dest = vector_at(w & 31u64);
+    if kind <= SCALAR_ADD {
+        scalar(mut ws, kind, w, n, dest)
+    } else {
+        if kind >= DUP_ELEMENT && kind <= SMOV {
+            copy_lane(mut ws, kind, w, n, dest)
+        } else {
+            if kind == VECTOR_IMM {
+                modified_immediate(mut ws, w, dest)
+            } else {
+                if has_simd(mut ws) {
+                    simd_vector(mut ws, kind, w, n, m, dest)
+                } else {
+                    scalar_vector(mut ws, kind, w, n, m, dest)
+                }
+            }
+        }
+    }
+}

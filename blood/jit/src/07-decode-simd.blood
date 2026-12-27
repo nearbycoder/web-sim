@@ -1,0 +1,118 @@
+// Decode the permitted size and operand combinations before choosing
+// scalar FP or Advanced SIMD emission. Reserved lane indices go to Unicorn.
+fn q_bit(w: u64) -> bool { (w & 1073741824u64) != 0u64 }
+fn u_bit(w: u64) -> bool { (w & 536870912u64) != 0u64 }
+
+@overflow(wrap)
+fn lane_size(w: u64) -> u64 { std.u64.trailing_zeros(rm(w)) }
+
+@overflow(wrap)
+fn fp_convert(mut ws: [u64], w: u64, precision: u64) -> Decoded {
+    let mode = w / 524288u64 & 3u64;
+    let code = rm(w) & 7u64;
+    let same_width = bit(wide(w)) == precision;
+    if mode == 0u64 && (code == 2u64 || code == 3u64 || (code == 7u64 && same_width)) {
+        return Decoded { kind: FP_CONVERT, reads: register(mut ws, rn(w)), writes: 0u64, effects: 0u64 }
+    };
+    if code <= 1u64 || (mode == 0u64 && (code == 4u64 || code == 5u64 || (code == 6u64 && same_width))) {
+        return Decoded { kind: FP_CONVERT, reads: 0u64, writes: register(mut ws, w & 31u64), effects: 0u64 }
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_float(mut ws: [u64], w: u64) -> Decoded {
+    let precision = w / 4194304u64 & 3u64;
+    let code = w / 1024u64 & 63u64;
+    if (w & 1342177280u64) != 268435456u64 || precision > 1u64 { return simple(INVALID) };
+    if (w & 16777216u64) != 0u64 { return accepted(!wide(w), FP_MULTIPLY_ADD) };
+    if (w & 2097152u64) == 0u64 { return simple(INVALID) };
+    if code == 0u64 { return fp_convert(mut ws, w, precision) };
+    if wide(w) { return simple(INVALID) };
+    if (code & 3u64) == 1u64 {
+        return Decoded { kind: FP_CCMP, reads: 0u64, writes: 0u64, effects: READ_FLAGS | WRITE_FLAGS }
+    };
+    if (code & 3u64) == 2u64 {
+        return accepted((w / 4096u64 & 15u64) <= 8u64, FP_BINARY)
+    };
+    if (code & 3u64) == 3u64 {
+        return Decoded { kind: FP_SELECT, reads: 0u64, writes: 0u64, effects: READ_FLAGS }
+    };
+    if (code & 31u64) == 16u64 {
+        let opc = w / 32768u64 & 63u64;
+        let ok = opc <= 3u64 || (opc == 4u64 && precision == 1u64) || (opc == 5u64 && precision == 0u64) ||
+                 (opc >= 8u64 && opc <= 12u64) || opc == 14u64 || opc == 15u64;
+        return accepted(ok, FP_UNARY)
+    };
+    if (code & 7u64) == 4u64 && rn(w) == 0u64 { return simple(FP_IMM) };
+    if code == 8u64 && (w & 7u64) == 0u64 {
+        return Decoded { kind: FP_COMPARE, reads: 0u64, writes: 0u64, effects: WRITE_FLAGS }
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_copy(mut ws: [u64], w: u64, q: bool, code: u64) -> Decoded {
+    let size = lane_size(w);
+    let full_lane = size < 3u64 || (size == 3u64 && q);
+    if code == 234882048u64 {
+        return accepted(full_lane, DUP_ELEMENT)
+    };
+    if code == 234884096u64 && full_lane {
+        return Decoded { kind: DUP_GENERAL, reads: register(mut ws, rn(w)), writes: 0u64, effects: 0u64 }
+    };
+    if code == 234888192u64 && q && size < 4u64 {
+        return Decoded { kind: INS_GENERAL, reads: register(mut ws, rn(w)), writes: 0u64, effects: 0u64 }
+    };
+    if code == 234896384u64 && (if q { size == 3u64 } else { size <= 2u64 }) {
+        return Decoded { kind: UMOV, reads: 0u64, writes: register(mut ws, w & 31u64), effects: 0u64 }
+    };
+    if code == 234892288u64 && size <= (if q { 2u64 } else { 1u64 }) {
+        return Decoded { kind: SMOV, reads: 0u64, writes: register(mut ws, w & 31u64), effects: 0u64 }
+    };
+    simple(INVALID)
+}
+
+@overflow(wrap)
+fn decode_vector_immediate(mut ws: [u64], w: u64, q: bool) -> Decoded {
+    let high = w / 524288u64 & 15u64;
+    let code = w / 1024u64 & 63u64;
+    if high == 0u64 {
+        let cmode = w / 4096u64 & 15u64;
+        let ok = (w & 2683833344u64) == 251659264u64 && (cmode != 15u64 || !u_bit(w) || q);
+        return accepted(ok, VECTOR_IMM)
+    };
+    if code == 41u64 { return accepted(high < 8u64, WIDEN) };
+    let ok = (code == 1u64 || (code == 21u64 && !u_bit(w))) && (high < 8u64 || q);
+    accepted(ok, VECTOR_SHIFT)
+}
+
+@overflow(wrap)
+fn decode_vector(mut ws: [u64], w: u64) -> Decoded {
+    let q = q_bit(w);
+    let scalar = w & 3753901056u64; // 0xdfbffc00 omits U, precision and registers
+    let vector = w & 2669739008u64; // 0x9f20fc00 omits Q, U, size and registers
+    let valid_size = (w / 4194304u64 & 3u64) != 3u64 || q;
+    if scalar == 1579276288u64 { return simple(SCALAR_FROM_INT) };
+    if scalar == 1587656704u64 { return simple(SCALAR_TO_INT) };
+    if (w & 4292934656u64) == 1577059328u64 { return accepted(lane_size(w) < 4u64, SCALAR_DUP) };
+    if (w & 3756063744u64) == 1591772160u64 { return simple(SCALAR_ADD) };
+    if vector == 236985344u64 { return simple(VECTOR_BITS) };
+    if (w & 3221224448u64) == 773871616u64 { return simple(VECTOR_NOT) };
+    if (w & 3206579200u64) == 771751936u64 { return accepted(q || (w & 16384u64) == 0u64, VECTOR_EXT) };
+    if (w & 4292903936u64) == 1845494784u64 { return accepted(lane_size(w) < 4u64, INS_ELEMENT) };
+    if (w & 3219162112u64) == 234882048u64 { return decode_copy(mut ws, w, q, w & 3219192832u64) };
+    if (w & 2675965952u64) == 251658240u64 { return decode_vector_immediate(mut ws, w, q) };
+    if vector == 237011968u64 { return accepted(valid_size, VECTOR_ADD) };
+    if vector == 237014016u64 { return accepted(valid_size, VECTOR_TEST) };
+    if (w & 3208641536u64) == 237017088u64 { return accepted(valid_size, VECTOR_ZERO) };
+    if (w & 3206581248u64) == 234883072u64 {
+        return accepted(valid_size && (w / 4096u64 & 3u64) != 0u64, PERMUTE)
+    };
+    let fp = decode_float(mut ws, w);
+    if fp.kind == INVALID {
+        fp
+    } else {
+        Decoded { kind: fp.kind, reads: fp.reads, writes: fp.writes, effects: fp.effects | FLOAT_LOCALS }
+    }
+}

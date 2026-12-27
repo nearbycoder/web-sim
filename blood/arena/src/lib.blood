@@ -1,0 +1,741 @@
+// 64 MiB guest heap bookkeeping, ownership proofs, exact allocation lengths,
+// tagged-pointer scanning, and chunked sweep. Pure zero-unsafe Blood rewrite
+// of oil/arena/, operating on the packed guest workspace byte slice.
+
+const THRESHOLD: u64 = 1u64
+const MASKS: u64 = 2097184u64
+const BITMAP: u64 = 2097248u64
+const WORDS: u64 = 65536u64
+const BASE: u64 = 29u64
+const LIMIT: u64 = 30u64
+const COUNT: u64 = 31u64
+const INVALID: u64 = 67108864u64
+
+const TOP: u64 = 2162784u64
+const BLOCK_COUNT: u64 = 2162785u64
+const CURSOR: u64 = 2162786u64
+const GAP_BASE: u64 = 2162787u64
+const GAP_SIZE: u64 = 2162788u64
+const NEXT_TOP: u64 = 2162789u64
+const SCAN: u64 = 2162790u64
+const SWEEPING: u64 = 2162791u64
+const RECLAIMED: u64 = 2162792u64
+const QUEUE: u64 = 2162793u64
+const SCANNING: u64 = 2162794u64
+const CLEAR_START: u64 = 2162795u64
+const CLEAR_NEXT: u64 = 2162796u64
+const CLEAR_END: u64 = 2162797u64
+
+const LENGTHS: u64 = 2162816u64
+const LARGE: u64 = 3211392u64
+const STARTS: u64 = 3212416u64
+const EXTENDS: u64 = 3277952u64
+const MARKS: u64 = 3343489u64
+const PENDING: u64 = MARKS + WORDS
+const LINKS: u64 = PENDING + WORDS
+const TRANSFER: u64 = (LINKS + WORDS) * 8u64
+
+const U64_MAX: u64 = 18446744073709551615u64
+const MASK48: u64 = 281474976710655u64
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+@overflow(wrap)
+fn wrap_mul(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+@overflow(wrap)
+fn wrap_sub(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+fn read_u64(ws: [u8], p: u64) -> u64 {
+    ws[p].to_u64()
+        | (ws[p + 1u64].to_u64() << 8u64)
+        | (ws[p + 2u64].to_u64() << 16u64)
+        | (ws[p + 3u64].to_u64() << 24u64)
+        | (ws[p + 4u64].to_u64() << 32u64)
+        | (ws[p + 5u64].to_u64() << 40u64)
+        | (ws[p + 6u64].to_u64() << 48u64)
+        | (ws[p + 7u64].to_u64() << 56u64)
+}
+
+fn write_u64(mut ws: [u8], p: u64, value: u64) {
+    ws[p] = (value & 255u64).to_u8()
+    ws[p + 1u64] = ((value >> 8u64) & 255u64).to_u8()
+    ws[p + 2u64] = ((value >> 16u64) & 255u64).to_u8()
+    ws[p + 3u64] = ((value >> 24u64) & 255u64).to_u8()
+    ws[p + 4u64] = ((value >> 32u64) & 255u64).to_u8()
+    ws[p + 5u64] = ((value >> 40u64) & 255u64).to_u8()
+    ws[p + 6u64] = ((value >> 48u64) & 255u64).to_u8()
+    ws[p + 7u64] = ((value >> 56u64) & 255u64).to_u8()
+}
+
+fn cell_get(ws: [u8], index: u64) -> u64 {
+    read_u64(ws, index * 8u64)
+}
+
+fn save(mut ws: [u8], index: u64, value: u64) {
+    write_u64(mut ws, index * 8u64, value)
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false }
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false }
+    }
+    true
+}
+
+fn excluded_root(name: [u8]) -> bool {
+    if bytes_eq_str(name, "objects") { return true }
+    if bytes_eq_str(name, "states") { return true }
+    if bytes_eq_str(name, "uc") { return true }
+    if bytes_eq_str(name, "cpu") { return true }
+    if bytes_eq_str(name, "image") { return true }
+    if bytes_eq_str(name, "oil") { return true }
+    if bytes_eq_str(name, "options") { return true }
+    if bytes_eq_str(name, "arena") { return true }
+    if bytes_eq_str(name, "allocations") { return true }
+    if bytes_eq_str(name, "next") { return true }
+    if bytes_eq_str(name, "heapEnd") { return true }
+    if bytes_eq_str(name, "names") { return true }
+    if bytes_eq_str(name, "symbols") { return true }
+    if bytes_eq_str(name, "hooks") { return true }
+    if bytes_eq_str(name, "contexts") { return true }
+    if bytes_eq_str(name, "traceFrames") { return true }
+    if bytes_eq_str(name, "clearBuffer") { return true }
+    if bytes_eq_str(name, "viewOperations") { return true }
+    if bytes_eq_str(name, "swiftOperations") { return true }
+    if bytes_eq_str(name, "freshCollections") { return true }
+    false
+}
+
+// Free lists: bins 4..26 hold offset + 1 links. The low word of a node is
+// the next link, the high word the free span length.
+
+fn node(start: u64) -> u64 {
+    sat_add(32u64, start / 32u64)
+}
+
+fn bin(size: u64) -> u64 {
+    sat_sub(63u64, std.u64.leading_zeros(size))
+}
+
+fn rounded(n: u64) -> u64 {
+    if n == 0u64 { 16u64 } else { sat_add(n, 15u64) & 18446744073709551600u64 }
+}
+
+fn reset_state(mut ws: [u8]) {
+    for i in 0..29u64 {
+        save(mut ws, i, 0u64)
+    }
+    save(mut ws, THRESHOLD, 20971520u64)
+}
+
+@export("reset")
+pub fn reset(mut ws: [u8]) {
+    reset_state(mut ws)
+}
+
+@export("due")
+pub fn due(ws: [u8]) -> bool {
+    cell_get(ws, 0u64) >= cell_get(ws, THRESHOLD)
+}
+
+fn finish_state(mut ws: [u8], capacity: u64, used_bytes: u64) {
+    let slack = sat_add(sat_sub(capacity, used_bytes), cell_get(ws, 2u64)) / 2u64
+    let threshold: u64 = 1048576u64
+    if slack > 16777216u64 {
+        threshold = 16777216u64
+    } else if slack >= 1048576u64 {
+        threshold = slack
+    }
+    save(mut ws, THRESHOLD, threshold)
+}
+
+@export("finish")
+pub fn finish(mut ws: [u8], capacity: u64, used_bytes: u64) {
+    finish_state(mut ws, capacity, used_bytes)
+}
+
+fn release_span(mut ws: [u8], start: u64, size: u64) {
+    if size >= 16u64 {
+        let bucket = bin(size)
+        let at = node(start)
+        let old = cell_get(ws, bucket)
+        let entry = wrap_mul(size, 4294967296u64) | old
+        save(mut ws, at, entry)
+        save(mut ws, bucket, sat_add(start, 1u64))
+        let available = cell_get(ws, 2u64)
+        save(mut ws, 2u64, sat_add(available, size))
+    }
+}
+
+@export("release")
+pub fn release(mut ws: [u8], start: u64, size: u64) {
+    release_span(mut ws, start, size)
+}
+
+fn take_from(mut ws: [u8], bucket: u64, size: u64) -> u64 {
+    save(mut ws, 27u64, bucket)
+    let head = cell_get(ws, bucket)
+    save(mut ws, 28u64, head)
+    while cell_get(ws, 28u64) != 0u64 {
+        let link = cell_get(ws, 28u64)
+        let start = sat_sub(link, 1u64)
+        let index = node(start)
+        let entry = cell_get(ws, index)
+        let span = entry / 4294967296u64
+        let next = entry & 4294967295u64
+        if span >= size {
+            let previous = cell_get(ws, 27u64)
+            let previous_entry = cell_get(ws, previous)
+            let updated = (previous_entry & 18446744069414584320u64) | next
+            save(mut ws, previous, updated)
+            let available = cell_get(ws, 2u64)
+            save(mut ws, 2u64, sat_sub(available, span))
+            release_span(mut ws, sat_add(start, size), sat_sub(span, size))
+            break
+        }
+        save(mut ws, 27u64, index)
+        save(mut ws, 28u64, next)
+    }
+    cell_get(ws, 28u64)
+}
+
+fn take_link(mut ws: [u8], bytes: u64, alignment: u64) -> u64 {
+    let size = rounded(bytes)
+    let debt = cell_get(ws, 0u64)
+    save(mut ws, 0u64, sat_add(debt, size))
+    if size > cell_get(ws, 2u64) || alignment != 16u64 {
+        return 0u64
+    }
+    let first = bin(size)
+    let slot = first
+    let address: u64 = 0u64
+    while slot < 27u64 && address == 0u64 {
+        if cell_get(ws, slot) != 0u64 {
+            address = take_from(mut ws, slot, size)
+        }
+        slot = slot + 1u64
+    }
+    address
+}
+
+@export("take")
+pub fn take(mut ws: [u8], bytes: u64, alignment: u64) -> u64 {
+    take_link(mut ws, bytes, alignment)
+}
+
+// Per-guest ownership proof and bitmap.
+
+@export("initialize")
+pub fn initialize(mut ws: [u8], base: u64, capacity: u64) {
+    if cell_get(ws, LIMIT) != 0u64 {
+        let count = sat_sub(LINKS + WORDS, BITMAP)
+        for i in 0..count {
+            save(mut ws, sat_add(BITMAP, i), 0u64)
+        }
+    }
+    reset_state(mut ws)
+    save(mut ws, BASE, base)
+    let capped: u64 = if capacity > INVALID { INVALID } else { capacity }
+    save(mut ws, LIMIT, sat_add(base, capped))
+    save(mut ws, COUNT, 0u64)
+    save(mut ws, MASKS, 1u64)
+    for i in 0..63u64 {
+        let previous = sat_add(MASKS, i)
+        let value = cell_get(ws, previous)
+        save(mut ws, sat_add(previous, 1u64), wrap_mul(value, 2u64))
+    }
+}
+
+@export("clear_ownership")
+pub fn clear_ownership(mut ws: [u8]) {
+    if cell_get(ws, COUNT) != 0u64 {
+        for i in 0..WORDS {
+            save(mut ws, sat_add(BITMAP, i), 0u64)
+        }
+        save(mut ws, COUNT, 0u64)
+    }
+}
+
+@export("fresh_count")
+pub fn fresh_count(ws: [u8]) -> u64 {
+    cell_get(ws, COUNT)
+}
+
+fn offset(ws: [u8], pointer: u64) -> u64 {
+    let base = cell_get(ws, BASE)
+    let limit = cell_get(ws, LIMIT)
+    if pointer < base || pointer >= limit || (pointer & 15u64) != 0u64 {
+        INVALID
+    } else {
+        sat_sub(pointer, base)
+    }
+}
+
+fn bitmap_index(p: u64) -> u64 {
+    sat_add(BITMAP, p / 1024u64)
+}
+
+fn bit(ws: [u8], p: u64) -> u64 {
+    cell_get(ws, sat_add(MASKS, (p / 16u64) & 63u64))
+}
+
+@export("acquired")
+pub fn acquired(mut ws: [u8], pointer: u64) {
+    let p = offset(ws, pointer)
+    if p != INVALID {
+        let slot = bitmap_index(p)
+        let mask = bit(ws, p)
+        let owners = cell_get(ws, slot)
+        if (owners & mask) == 0u64 {
+            save(mut ws, slot, owners | mask)
+            save(mut ws, COUNT, sat_add(cell_get(ws, COUNT), 1u64))
+        }
+    }
+}
+
+@export("unique")
+pub fn unique(ws: [u8], pointer: u64) -> bool {
+    let p = offset(ws, pointer)
+    p != INVALID && (cell_get(ws, bitmap_index(p)) & bit(ws, p)) != 0u64
+}
+
+fn publish_address(mut ws: [u8], value: u64) -> bool {
+    let p = offset(ws, value & MASK48)
+    if p == INVALID {
+        return false
+    }
+    let slot = bitmap_index(p)
+    let owners = cell_get(ws, slot)
+    let mask = bit(ws, p)
+    if (owners & mask) == 0u64 {
+        return false
+    }
+    save(mut ws, slot, owners ^ mask)
+    save(mut ws, COUNT, sat_sub(cell_get(ws, COUNT), 1u64))
+    true
+}
+
+@export("publish")
+pub fn publish(mut ws: [u8], value: u64) -> bool {
+    publish_address(mut ws, value)
+}
+
+// Exact allocation lengths and per-1KiB boundary indexes.
+
+fn factor(p: u64) -> u64 {
+    let index = p & 48u64
+    if index == 0u64 { return 1u64 }
+    if index == 16u64 { return 65536u64 }
+    if index == 32u64 { return 4294967296u64 }
+    281474976710656u64
+}
+
+fn size_link(ws: [u8], p: u64) -> u64 {
+    let slot = sat_add(LENGTHS, p / 64u64)
+    let code = (cell_get(ws, slot) / factor(p)) & 65535u64
+    if code == 65535u64 {
+        cell_get(ws, sat_add(LARGE, p / 65536u64))
+    } else {
+        code
+    }
+}
+
+fn record_length(mut ws: [u8], p: u64, link: u64) {
+    let slot = sat_add(LENGTHS, p / 64u64)
+    let multiple = factor(p)
+    let old = cell_get(ws, slot)
+    let code: u64 = if link >= 65535u64 {
+        save(mut ws, sat_add(LARGE, p / 65536u64), link)
+        65535u64
+    } else {
+        link
+    }
+    let clear = old ^ (old & wrap_mul(65535u64, multiple))
+    save(mut ws, slot, clear | wrap_mul(code, multiple))
+}
+
+fn used_bytes(ws: [u8]) -> u64 {
+    cell_get(ws, TOP)
+}
+
+@export("used")
+pub fn used(ws: [u8]) -> u64 {
+    used_bytes(ws)
+}
+
+fn block_count_value(ws: [u8]) -> u64 {
+    cell_get(ws, BLOCK_COUNT)
+}
+
+@export("block_count")
+pub fn block_count(ws: [u8]) -> u64 {
+    block_count_value(ws)
+}
+
+@export("allocation")
+pub fn allocation(ws: [u8], pointer: u64) -> u64 {
+    let base = cell_get(ws, BASE)
+    if pointer < base || (pointer & 15u64) != 0u64 { return 0u64 }
+    let p = sat_sub(pointer, base)
+    if p >= used_bytes(ws) { return 0u64 }
+    size_link(ws, p)
+}
+
+@export("allocate")
+pub fn allocate(mut ws: [u8], bytes: u64, alignment: u64) -> u64 {
+    let capacity = sat_sub(cell_get(ws, LIMIT), cell_get(ws, BASE))
+    if bytes > capacity { return 0u64 }
+    if alignment == 0u64 || alignment > capacity || (alignment & sat_sub(alignment, 1u64)) != 0u64 {
+        return 1u64
+    }
+    let free = take_link(mut ws, bytes, alignment)
+    let mask: u64 = if alignment <= 16u64 { 15u64 } else { sat_sub(alignment, 1u64) }
+    let next = sat_add(used_bytes(ws), mask)
+    let start: u64 = if free == 0u64 {
+        next ^ (next & mask)
+    } else {
+        sat_sub(free, 1u64)
+    }
+    let size: u64 = if bytes == 0u64 { 1u64 } else { bytes }
+    let end = sat_add(start, size)
+    if end > capacity { return 0u64 }
+    if end > used_bytes(ws) {
+        save(mut ws, TOP, end)
+    }
+    save(mut ws, BLOCK_COUNT, sat_add(block_count_value(ws), 1u64))
+    record_length(mut ws, start, sat_add(bytes, 1u64))
+    let word = start / 1024u64
+    let at = sat_add(STARTS, word)
+    save(mut ws, at, cell_get(ws, at) | bit(ws, start))
+    let end_word = end / 1024u64
+    let count = sat_sub(end_word, word)
+    let link = sat_add(start, 1u64)
+    for i in 0..count {
+        let slot = sat_add(EXTENDS + 1u64, sat_add(word, i))
+        save(mut ws, slot, link)
+    }
+    sat_add(cell_get(ws, BASE), start)
+}
+
+fn owning_link(ws: [u8], p: u64) -> u64 {
+    let word = p / 1024u64
+    let mask = bit(ws, p)
+    let bits: u64 = 0u64
+    if p != INVALID {
+        bits = cell_get(ws, sat_add(STARTS, word)) & (mask | sat_sub(mask, 1u64))
+    }
+    let link: u64 = if bits == 0u64 {
+        cell_get(ws, sat_add(EXTENDS, word))
+    } else {
+        let bucket_start = wrap_mul(word, 1024u64)
+        let within = wrap_mul(16u64, sat_sub(63u64, std.u64.leading_zeros(bits)))
+        sat_add(bucket_start, sat_add(within, 1u64))
+    }
+    if link == 0u64 { return 0u64 }
+    let start = sat_sub(link, 1u64)
+    let size = size_link(ws, start)
+    if size == 0u64 || p >= sat_add(start, size) { return 0u64 }
+    link
+}
+
+fn owner_address(ws: [u8], pointer: u64) -> u64 {
+    let base = cell_get(ws, BASE)
+    let p = sat_sub(pointer, base)
+    if pointer < base || p > used_bytes(ws) { return 0u64 }
+    let link = owning_link(ws, p)
+    if link == 0u64 { return 0u64 }
+    sat_add(base, sat_sub(link, 1u64))
+}
+
+@export("owner")
+pub fn owner(ws: [u8], pointer: u64) -> u64 {
+    owner_address(ws, pointer)
+}
+
+fn mark_address(mut ws: [u8], pointer: u64) -> u64 {
+    let address = owner_address(ws, pointer)
+    if address == 0u64 { return 0u64 }
+    let p = sat_sub(address, cell_get(ws, BASE))
+    let word = p / 1024u64
+    let at = sat_add(MARKS, word)
+    let bits = cell_get(ws, at)
+    let mask = bit(ws, p)
+    if (bits & mask) != 0u64 { return 0u64 }
+    save(mut ws, at, bits | mask)
+    enqueue(mut ws, word, mask)
+    address
+}
+
+@export("mark")
+pub fn mark(mut ws: [u8], pointer: u64) -> u64 {
+    mark_address(mut ws, pointer)
+}
+
+// Pending bucket stack and transfer-buffer pointer scan.
+
+fn enqueue(mut ws: [u8], word: u64, mask: u64) {
+    let slot = sat_add(PENDING, word)
+    let waiting = cell_get(ws, slot)
+    if waiting == 0u64 {
+        save(mut ws, sat_add(LINKS, word), cell_get(ws, QUEUE))
+        save(mut ws, QUEUE, sat_add(word, 1u64))
+    }
+    save(mut ws, slot, waiting | mask)
+}
+
+fn drop_pending(mut ws: [u8]) {
+    while cell_get(ws, QUEUE) != 0u64 {
+        let word = sat_sub(cell_get(ws, QUEUE), 1u64)
+        save(mut ws, sat_add(PENDING, word), 0u64)
+        save(mut ws, QUEUE, cell_get(ws, sat_add(LINKS, word)))
+    }
+}
+
+fn low_bit(bits: u64) -> u64 {
+    bits & wrap_sub(0u64, bits)
+}
+
+fn first_address(word: u64, bits: u64) -> u64 {
+    sat_add(
+        wrap_mul(word, 1024u64),
+        wrap_mul(sat_sub(63u64, std.u64.leading_zeros(low_bit(bits))), 16u64)
+    )
+}
+
+@export("next_object")
+pub fn next_object(mut ws: [u8]) -> u64 {
+    let head = cell_get(ws, QUEUE)
+    if head == 0u64 { return 0u64 }
+    let word = sat_sub(head, 1u64)
+    let slot = sat_add(PENDING, word)
+    let bits = cell_get(ws, slot)
+    let p = first_address(word, bits)
+    let remaining = bits ^ low_bit(bits)
+    save(mut ws, slot, remaining)
+    if remaining == 0u64 {
+        save(mut ws, QUEUE, cell_get(ws, sat_add(LINKS, word)))
+    }
+    save(mut ws, SCANNING, sat_sub(size_link(ws, p), 1u64))
+    sat_add(cell_get(ws, BASE), p)
+}
+
+@export("object_size")
+pub fn object_size(ws: [u8]) -> u64 {
+    cell_get(ws, SCANNING)
+}
+
+@export("scan_buffer")
+pub fn scan_buffer() -> u64 {
+    TRANSFER
+}
+
+// packed_find_pair over the transfer window for the little-endian pair 0x0002.
+fn find_pair(ws: [u8], start: u64, count: u64) -> u64 {
+    let end = sat_add(start, count)
+    let at = start
+    while at < end {
+        if ws[at] == 2u8 && ws[at + 1u64] == 0u8 {
+            return at
+        }
+        at = at + 1u64
+    }
+    end
+}
+
+@export("scan_pointers")
+pub fn scan_pointers(mut ws: [u8], size: u64, copy: bool) {
+    if size < 6u64 || size > 65536u64 { return }
+    let last = sat_add(TRANSFER, sat_sub(size, 1u64))
+    save(mut ws, SCAN, TRANSFER + 4u64)
+    while cell_get(ws, SCAN) < last {
+        let cursor = cell_get(ws, SCAN)
+        let found = find_pair(ws, cursor, sat_sub(last, cursor))
+        if found >= last { break }
+        let off = read_u64(ws, sat_sub(found, 4u64)) & 4294967295u64
+        if off <= INVALID {
+            let pointer = sat_add(cell_get(ws, BASE), off)
+            if copy {
+                let _shared = publish_address(mut ws, pointer)
+            } else {
+                let _live = mark_address(mut ws, pointer)
+            }
+        }
+        save(mut ws, SCAN, sat_add(found, 2u64))
+    }
+}
+
+// Trace sweep state, gap enumeration and chunked clearing.
+
+fn word_count(ws: [u8]) -> u64 {
+    sat_add(used_bytes(ws), 1023u64) / 1024u64
+}
+
+@export("discard_trace")
+pub fn discard_trace(mut ws: [u8]) {
+    drop_pending(mut ws)
+    if cell_get(ws, SWEEPING) != 0u64 {
+        reset_state(mut ws)
+        save(mut ws, THRESHOLD, 0u64)
+        save(mut ws, SWEEPING, 0u64)
+    }
+    let count = word_count(ws)
+    for i in 0..count {
+        save(mut ws, sat_add(MARKS, i), 0u64)
+    }
+}
+
+@export("begin_sweep")
+pub fn begin_sweep(mut ws: [u8]) {
+    drop_pending(mut ws)
+    reset_state(mut ws)
+    save(mut ws, SWEEPING, 1u64)
+    save(mut ws, CLEAR_NEXT, 0u64)
+    save(mut ws, CLEAR_END, 0u64)
+    save(mut ws, CURSOR, 0u64)
+    save(mut ws, NEXT_TOP, used_bytes(ws))
+}
+
+fn next_survivor(mut ws: [u8], start: u64) -> u64 {
+    let word = start / 1024u64
+    let marks = cell_get(ws, sat_add(MARKS, word))
+    let earlier = sat_sub(bit(ws, start), 1u64)
+    let bits = marks ^ (marks & earlier)
+    if bits != 0u64 {
+        return first_address(word, bits)
+    }
+    let limit = word_count(ws)
+    save(mut ws, SCAN, sat_add(word, 1u64))
+    while cell_get(ws, SCAN) < limit {
+        let scan = cell_get(ws, SCAN)
+        if cell_get(ws, sat_add(MARKS, scan)) != 0u64 { break }
+        save(mut ws, SCAN, sat_add(scan, 1u64))
+    }
+    let found = cell_get(ws, SCAN)
+    if found == limit { return used_bytes(ws) }
+    first_address(found, cell_get(ws, sat_add(MARKS, found)))
+}
+
+fn gap_start_address(ws: [u8]) -> u64 {
+    sat_add(cell_get(ws, BASE), cell_get(ws, GAP_BASE))
+}
+
+@export("gap_start")
+pub fn gap_start(ws: [u8]) -> u64 {
+    gap_start_address(ws)
+}
+
+fn next_gap_size(mut ws: [u8]) -> u64 {
+    save(mut ws, GAP_SIZE, 0u64)
+    while cell_get(ws, CURSOR) < used_bytes(ws) {
+        let p = cell_get(ws, CURSOR)
+        let next = next_survivor(mut ws, p)
+        if next > p {
+            let length = sat_sub(next, p)
+            save(mut ws, GAP_BASE, p)
+            save(mut ws, GAP_SIZE, length)
+            save(mut ws, CURSOR, next)
+            if next == used_bytes(ws) {
+                save(mut ws, NEXT_TOP, p)
+            } else {
+                release_span(mut ws, p, length)
+            }
+            break
+        }
+        let advance = rounded(sat_sub(size_link(ws, p), 1u64))
+        save(mut ws, CURSOR, sat_add(p, advance))
+    }
+    cell_get(ws, GAP_SIZE)
+}
+
+@export("next_gap")
+pub fn next_gap(mut ws: [u8]) -> u64 {
+    next_gap_size(mut ws)
+}
+
+@export("next_clear")
+pub fn next_clear(mut ws: [u8], limit: u64) -> u64 {
+    if cell_get(ws, CLEAR_NEXT) == cell_get(ws, CLEAR_END) {
+        let size = next_gap_size(mut ws)
+        let start = gap_start_address(ws)
+        save(mut ws, CLEAR_NEXT, start)
+        save(mut ws, CLEAR_END, sat_add(start, size))
+    }
+    let p = cell_get(ws, CLEAR_NEXT)
+    let left = sat_sub(cell_get(ws, CLEAR_END), p)
+    let n: u64 = if left < limit { left } else { limit }
+    save(mut ws, CLEAR_START, p)
+    save(mut ws, CLEAR_NEXT, sat_add(p, n))
+    n
+}
+
+@export("clear_start")
+pub fn clear_start(ws: [u8]) -> u64 {
+    cell_get(ws, CLEAR_START)
+}
+
+@export("finish_sweep")
+pub fn finish_sweep(mut ws: [u8]) -> u64 {
+    save(mut ws, RECLAIMED, 0u64)
+    let count = word_count(ws)
+    for i in 0..count {
+        let slot = sat_add(STARTS, i)
+        let live = cell_get(ws, sat_add(MARKS, i))
+        let dead = cell_get(ws, slot) ^ live
+        if dead != 0u64 {
+            save(mut ws, SCAN, dead)
+            while cell_get(ws, SCAN) != 0u64 {
+                let bits = cell_get(ws, SCAN)
+                let p = first_address(i, bits)
+                let link = size_link(ws, p)
+                let reclaimed = cell_get(ws, RECLAIMED)
+                save(mut ws, RECLAIMED, sat_add(reclaimed, sat_sub(link, 1u64)))
+                save(mut ws, BLOCK_COUNT, sat_sub(block_count_value(ws), 1u64))
+                record_length(mut ws, p, 0u64)
+                save(mut ws, SCAN, bits ^ low_bit(bits))
+            }
+            save(mut ws, slot, live)
+        }
+        save(mut ws, sat_add(MARKS, i), 0u64)
+    }
+    save(mut ws, SWEEPING, 0u64)
+    save(mut ws, TOP, cell_get(ws, NEXT_TOP))
+    finish_state(
+        mut ws,
+        sat_sub(cell_get(ws, LIMIT), cell_get(ws, BASE)),
+        used_bytes(ws)
+    )
+    cell_get(ws, RECLAIMED)
+}
+
+// Runtime root filtering and tagged pointer marks.
+
+@export("strong_root")
+pub fn strong_root(name: [u8]) -> bool {
+    !excluded_root(name)
+}
+
+@export("side_owner")
+pub fn side_owner(ws: [u8], pointer: u64) -> u64 {
+    if pointer >= sat_add(cell_get(ws, BASE), used_bytes(ws)) {
+        0u64
+    } else {
+        owner_address(ws, pointer)
+    }
+}
+
+@export("mark_tagged")
+pub fn mark_tagged(mut ws: [u8], word: u64) {
+    let _address = mark_address(mut ws, word & MASK48)
+}

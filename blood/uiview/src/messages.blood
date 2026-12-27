@@ -1,0 +1,312 @@
+namespace uiview
+
+
+fn format_error(mut ws: [u64], item:u64) -> () needs { Host } {
+    Host.fail_ref(Host.concat_text(Host.text("Unsupported NSString format "),item))
+}
+
+fn is_digit(mut ws: [u64], c:u64) -> bool needs { Host } { c>=48 && c<=57 }
+
+fn parse_uint(mut ws: [u64], input:u64,size:u64,cursor:u64,key:[u8]) -> u64 needs { Host } {
+    let acc=Host.new_record();
+    Host.set_number(acc,"val",0);
+    while Host.number(cursor,key)<size {
+        let p=Host.number(cursor,key);
+        let c=Host.code_unit(input,p);
+        if !is_digit(mut ws, c) { break };
+        let next=sat_add(wrap_mul(Host.number(acc,"val"),10),sat_sub(c,48));
+        Host.set_number(acc,"val",if next>1024 { 1024 } else { next });
+        Host.set_number(cursor,key,sat_add(p,1))
+    };
+    Host.number(acc,"val")
+}
+
+fn format_spec_valid(mut ws: [u64], kind:u64) -> bool needs { Host } {
+    kind==64 || kind==100 || kind==105 || kind==117 || kind==120 || kind==88 ||
+    kind==111 || kind==112 || kind==99 || kind==115 ||
+    kind==102 || kind==70 || kind==101 || kind==69 || kind==103 || kind==71
+}
+
+// Darwin ARM64 puts variadic arguments (including promoted doubles) on the
+// stack in eight-byte slots. Pass the raw 64-bit word through cell 7 so the
+// host can format both exact 64-bit BigInts and IEEE-754 doubles losslessly.
+fn format_argument(mut ws: [u64], index:u64,kind:u64,flags:u64,width:u64,prec:u64,has_prec:bool,wide:u64) -> u64 needs { Host } {
+    let word=Host.argument_word(index);
+    if kind==64 {
+        literal(mut ws, word);
+        let value=if word==0 { 0 } else { Host.get_ref(Host.record_of(word),"value") };
+        let txt=if value==0 { Host.text("(null)") } else { Host.stringify(value) };
+        Host.format_text(txt,flags,width,prec,has_prec,false)
+    } else { if kind==115 {
+        let txt=if word==0 { Host.text("(null)") } else { Host.c_string(word) };
+        Host.format_text(txt,flags,width,prec,has_prec,true)
+    } else {
+        save(mut ws, 7,word);
+        let result=Host.format_scalar(7,kind,flags,width,prec,has_prec,wide);
+        save(mut ws, 7,0);
+        result
+    }}
+}
+
+// Keep the cursor and fragments in this call's frame. Converting a
+// boxed object to text can synchronously invoke another formatter.
+@export("format")
+pub fn format(mut ws: [u64], value:[u8]) -> u64 needs { Host } {
+    let input=Host.text(value);
+    let size=Host.ref_length(input);
+    let parts=Host.new_array();
+    let cursor=Host.new_record();
+    let mark=Host.scope_mark();
+    while Host.number(cursor,"position")<size {
+        let position=Host.number(cursor,"position");
+        let start=Host.text_index(input,"%",position);
+        if start>position { Host.append(parts,Host.substring(input,position,start)) };
+        if start==size { break };
+        let after=sat_add(start,1);
+        if after>=size { Host.append(parts,Host.text("%")); Host.set_number(cursor,"position",size); break };
+        if Host.code_unit(input,after)==37 {
+            Host.append(parts,Host.text("%"));
+            Host.set_number(cursor,"position",sat_add(after,1));
+            Host.scope_release(mark);
+            continue
+        };
+        Host.set_number(cursor,"scan",after);
+        Host.set_number(cursor,"positional",0);
+        // Optional N$ positional argument selector.
+        if is_digit(mut ws, Host.code_unit(input,after)) && Host.code_unit(input,after)!=48 {
+            let saved=after;
+            let n=parse_uint(mut ws, input,size,cursor,"scan");
+            if Host.number(cursor,"scan")<size && Host.code_unit(input,Host.number(cursor,"scan"))==36 {
+                Host.set_number(cursor,"positional",n);
+                Host.set_number(cursor,"scan",sat_add(Host.number(cursor,"scan"),1))
+            } else {
+                Host.set_number(cursor,"scan",saved)
+            }
+        };
+        // Flags: '-', '+', ' ', '0', '#'
+        Host.set_number(cursor,"flags",0);
+        while Host.number(cursor,"scan")<size {
+            let p=Host.number(cursor,"scan");
+            let fc=Host.code_unit(input,p);
+            let bit: u64 = if fc==45 { 1 } else { if fc==43 { 2 } else { if fc==32 { 4 } else {
+                if fc==48 { 8 } else { if fc==35 { 16 } else { 0 } } } } };
+            if bit==0 { break };
+            Host.set_number(cursor,"flags",Host.number(cursor,"flags") | bit);
+            Host.set_number(cursor,"scan",sat_add(p,1))
+        };
+        // Width: '*' or decimal digits
+        Host.set_number(cursor,"width",0);
+        if Host.number(cursor,"scan")<size && Host.code_unit(input,Host.number(cursor,"scan"))==42 {
+            let slot=Host.number(cursor,"argument");
+            let w_word=Host.argument_word(slot);
+            Host.set_number(cursor,"argument",sat_add(slot,1));
+            Host.set_number(cursor,"scan",sat_add(Host.number(cursor,"scan"),1));
+            let neg=(w_word & 2147483648)!=0;
+            let w_abs=(if neg { wrap_sub(0,w_word) } else { w_word }) & 4294967295;
+            if neg { Host.set_number(cursor,"flags",Host.number(cursor,"flags") | 1) };
+            Host.set_number(cursor,"width",if w_abs>1024 { 1024 } else { w_abs })
+        } else {
+            Host.set_number(cursor,"width",parse_uint(mut ws, input,size,cursor,"scan"))
+        };
+        // Precision: '.' followed by '*' or decimal digits
+        Host.set_bool(cursor,"hasPrec",false);
+        Host.set_number(cursor,"prec",0);
+        if Host.number(cursor,"scan")<size && Host.code_unit(input,Host.number(cursor,"scan"))==46 {
+            Host.set_bool(cursor,"hasPrec",true);
+            Host.set_number(cursor,"scan",sat_add(Host.number(cursor,"scan"),1));
+            if Host.number(cursor,"scan")<size && Host.code_unit(input,Host.number(cursor,"scan"))==42 {
+                let slot=Host.number(cursor,"argument");
+                let p_word=Host.argument_word(slot);
+                Host.set_number(cursor,"argument",sat_add(slot,1));
+                Host.set_number(cursor,"scan",sat_add(Host.number(cursor,"scan"),1));
+                if (p_word & 2147483648)!=0 {
+                    Host.set_bool(cursor,"hasPrec",false);
+                    Host.set_number(cursor,"prec",0)
+                } else {
+                    let pv=p_word & 4294967295;
+                    Host.set_number(cursor,"prec",if pv>1024 { 1024 } else { pv })
+                }
+            } else {
+                Host.set_number(cursor,"prec",parse_uint(mut ws, input,size,cursor,"scan"))
+            }
+        };
+        // Length modifier: hh(1), h(2), l/ll/q/z/j/t/L(3)
+        Host.set_number(cursor,"wide",0);
+        if Host.number(cursor,"scan")<size {
+            let lp=Host.number(cursor,"scan");
+            let lc=Host.code_unit(input,lp);
+            let lc2=if sat_add(lp,1)<size { Host.code_unit(input,sat_add(lp,1)) } else { 0 };
+            if lc==104 {
+                if lc2==104 { Host.set_number(cursor,"wide",1); Host.set_number(cursor,"scan",sat_add(lp,2)) }
+                else { Host.set_number(cursor,"wide",2); Host.set_number(cursor,"scan",sat_add(lp,1)) }
+            } else { if lc==108 {
+                Host.set_number(cursor,"wide",3);
+                Host.set_number(cursor,"scan",sat_add(lp,if lc2==108 { 2 } else { 1 }))
+            } else { if lc==122 || lc==106 || lc==116 || lc==113 || lc==76 {
+                Host.set_number(cursor,"wide",3);
+                Host.set_number(cursor,"scan",sat_add(lp,1))
+            }}}
+        };
+        let index=Host.number(cursor,"scan");
+        let kind=if index<size { Host.code_unit(input,index) } else { 0 };
+        let end=if index<size { sat_add(index,1) } else { size };
+        if kind==37 {
+            Host.append(parts,Host.text("%"))
+        } else {
+            if !format_spec_valid(mut ws, kind) { format_error(mut ws, Host.substring(input,start,end)) };
+            let pos_arg=Host.number(cursor,"positional");
+            let slot=if pos_arg>0 { sat_sub(pos_arg,1) } else {
+                let s=Host.number(cursor,"argument");
+                Host.set_number(cursor,"argument",sat_add(s,1));
+                s
+            };
+            Host.append(parts,format_argument(mut ws, slot,kind,Host.number(cursor,"flags"),Host.number(cursor,"width"),
+                Host.number(cursor,"prec"),Host.truth(cursor,"hasPrec"),Host.number(cursor,"wide")))
+        };
+        Host.set_number(cursor,"position",end);
+        Host.scope_release(mark)
+    };
+    Host.new_object("NSString",Host.join_text(parts,""))
+}
+
+fn item(mut ws: [u64], obj:u64,key:[u8],type:[u8]) -> u64 needs { Host } {
+    let previous=field(mut ws, obj,key);
+    if previous!=0 { previous } else {
+        let ref=make(mut ws, type);
+        store(mut ws, obj,key,ref);
+        ref
+    }
+}
+fn read_value(mut ws: [u64], obj:u64,selector:[u8]) -> bool needs { Host } {
+    if equal(selector,"new") || equal(selector,"alloc") { reply(mut ws, allocate(mut ws, obj,equal(selector,"new"))); true }
+    else { if equal(selector,"stringWithFormat:") || equal(selector,"initWithFormat:") { reply(mut ws, Host.format_string(Host.reg(2))); true }
+    else { if equal(selector,"delegate") { reply(mut ws, field(mut ws, obj,"delegate")); true }
+    else { if equal(selector,"keyWindow") { reply(mut ws, view_window(mut ws)); true }
+    else { if equal(selector,"rootViewController") { reply(mut ws, field(mut ws, obj,"controller")); true }
+    else { if equal(selector,"view") { reply(mut ws, view(mut ws, active_controller(mut ws, obj))); true }
+    else { if equal(selector,"superview") { reply(mut ws, field(mut ws, obj,"parent")); true }
+    else { if equal(selector,"layer") { reply(mut ws, item(mut ws, obj,"layer","CALayer")); true }
+    else { if equal(selector,"text") && !Host.text_matches(view_name(mut ws, obj,Host.record_of(obj)),"UITextView") { reply(mut ws, field(mut ws, obj,"textRef")); true }
+    else { if equal(selector,"titleLabel") { reply(mut ws, item(mut ws, obj,"titleLabel","UILabel")); true }
+    else { if equal(selector,"buttonWithType:") { reply(mut ws, allocate(mut ws, obj,false)); true }
+    else { if equal(selector,"systemFontOfSize:") { reply(mut ws, make_font(mut ws, "Inter")); true }
+    else { if equal(selector,"boldSystemFontOfSize:") { reply(mut ws, make_font(mut ws, "Inter-Bold")); true }
+    else { false }}}}}}}}}}}}}
+}
+fn assign(mut ws: [u64], obj:u64,s:[u8],arg:u64) -> bool needs { Host } {
+    if equal(s,"setRootViewController:") { store(mut ws, obj,"controller",arg); true }
+    else { if equal(s,"setView:") { store(mut ws, obj,"view",arg); true }
+    else { if equal(s,"setHidden:") { set_flag(mut ws, obj,"hidden",arg!=0); true }
+    else { if equal(s,"setEnabled:") { set_flag(mut ws, obj,"disabled",arg==0); true }
+    else { if equal(s,"setUserInteractionEnabled:") { set_flag(mut ws, obj,"ignoresTouches",arg==0); true }
+    else { if equal(s,"setCornerRadius:") { Host.set_ref(Host.record_of(obj),"radius",Host.double_reg(0)); true }
+    else { if equal(s,"setAccessibilityLabel:") { text_value(mut ws, obj,"accessibility",arg); true }
+    else { if equal(s,"setAccessibilityIdentifier:") { text_value(mut ws, obj,"identifier",arg); true }
+    else { if equal(s,"setBackgroundColor:") { Host.set_ref(Host.record_of(obj),"background",Host.record_of(arg)); true }
+    else { if equal(s,"setTextColor:") { Host.set_ref(Host.record_of(obj),"color",Host.record_of(arg)); true }
+    else { if equal(s,"setTextAlignment:") {
+        Host.set_bool(Host.record_of(obj),"alignExplicit",true);
+        Host.set_text(Host.record_of(obj),"align",if arg==1 { "center" } else { if arg==2 { "right" } else { "left" } });
+        true
+    } else { if equal(s,"setText:") && !Host.text_matches(view_name(mut ws, obj,Host.record_of(obj)),"UITextView") { text_value(mut ws, obj,"text",arg); store(mut ws, obj,"textRef",arg); true }
+    else { if equal(s,"setFont:") { text_value(mut ws, obj,"font",arg); true }
+    else { if equal(s,"setTitle:forState:") { if Host.reg(3)==0 { text_value(mut ws, obj,"title",arg) }; true }
+    else { if equal(s,"setTitleColor:forState:") { if Host.reg(3)==0 { Host.set_ref(Host.record_of(obj),"color",Host.record_of(arg)) }; true }
+    else { false }}}}}}}}}}}}}}}
+}
+
+fn uikit_message(mut ws: [u64], obj:u64,s:[u8]) -> bool needs { Host } {
+    let rec=Host.record_of(obj);
+    let kind=view_name(mut ws, obj,rec);
+    if Host.text_matches(kind,"PHPickerViewController") && Host.picker_message(obj,s) { true }
+    else { if animate(mut ws, s) ||
+        (Host.text_matches(kind,"NSIndexPath") && index_message(mut ws, rec,s)) ||
+        (Host.text_matches(kind,"NSDate") && date_message(mut ws, obj,rec,s)) ||
+        ((Host.text_matches(kind,"NSArray") || Host.text_matches(kind,"NSMutableArray")) && array_message(mut ws, obj,rec,Host.text_matches(kind,"NSMutableArray"),s)) ||
+        (Host.text_matches(kind,"UIAlertAction") && alert_action_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIAlertController") && alert_controller_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIActivityViewController") && activity_controller_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIContextualAction") && contextual_action_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UISwipeActionsConfiguration") && swipe_config_message(mut ws, obj,rec,s)) ||
+        ((Host.text_matches(kind,"UIBlurEffect") || Host.text_matches(kind,"UIVibrancyEffect")) && blur_effect_message(mut ws, obj,rec,kind,s)) ||
+        (equal(s,"userInterfaceLayoutDirectionForSemanticContentAttribute:") && answer_signed(mut ws, if Host.reg(2)==2 { 1 } else { 0 })) ||
+        (context_menu_type(mut ws, kind) && context_menu_dispatch(mut ws, obj,rec,kind,s)) ||
+        (feedback_type(mut ws, kind) && feedback_message(mut ws, obj,rec,s)) { true }
+    else { if layer_type(mut ws, kind) { layer_message(mut ws, obj,rec,kind,s) }
+    else { if gesture_type(mut ws, kind) { gesture_message(mut ws, obj,rec,s) }
+    else { rec!=0 && (control_message(mut ws, obj,rec,kind,s) ||
+        ((Host.text_matches(kind,"UICollectionViewFlowLayout") || Host.text_matches(kind,"UICollectionViewLayout")) && flow_layout_message(mut ws, obj,rec,s)) ||
+        ((Host.text_matches(kind,"UICollectionViewCell") || Host.text_matches(kind,"UICollectionReusableView")) && collection_cell_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UICollectionView") && collection_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIStackView") && stack_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UITableViewCell") && cell_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UITableView") && table_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UITextView") && text_view_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIPickerView") && uipicker_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIColorWell") && well_message(mut ws, obj,rec,s)) ||
+        (Host.text_matches(kind,"UIColorPickerViewController") && color_picker_message(mut ws, obj,rec,s)) ||
+        ((Host.text_matches(kind,"UIScrollView") || Host.text_matches(kind,"UITableView") || Host.text_matches(kind,"UICollectionView") || Host.text_matches(kind,"UITextView")) && scroll_message(mut ws, obj,rec,s)) ||
+        common_message(mut ws, obj,rec,kind,s))
+    }}}}
+}
+
+fn builtin_message(mut ws: [u64], obj:u64,s:[u8]) -> bool needs { Host } {
+    if uikit_message(mut ws, obj,s) { true }
+    else { if equal(s,"viewDidLoad") || equal(s,"viewWillAppear:") || equal(s,"viewDidAppear:") ||
+        equal(s,"viewWillDisappear:") || equal(s,"viewDidDisappear:") ||
+        equal(s,"viewWillLayoutSubviews") || equal(s,"viewDidLayoutSubviews") || equal(s,"layoutSubviews") { true }
+    else { if equal(s,"setNeedsLayout") {
+        if kit(mut ws)!=0 { Host.set_bool(kit(mut ws),"needsLayout",true) };
+        invalidate(mut ws);
+        true
+    }
+    else { if equal(s,"makeKeyAndVisible") { set_window(mut ws, obj); true }
+    else { if equal(s,"bounds") || equal(s,"frame") {
+        return_frame(mut ws, obj,equal(s,"bounds"),view_type(mut ws, obj,"UIScreen"));
+        true
+    } else { if equal(s,"safeAreaInsets") {
+        display_scalar(mut ws, 0,"top");
+        display_scalar(mut ws, 1,"left");
+        display_scalar(mut ws, 2,"bottom");
+        display_scalar(mut ws, 3,"right");
+        true
+    } else { if equal(s,"scale") { display_scalar(mut ws, 0,"scale"); true }
+    else { if equal(s,"initWithFrame:") || equal(s,"setFrame:") {
+        check(mut ws, input_frame(mut ws, obj),"Invalid UIKit frame");
+        reply(mut ws, obj);
+        true
+    } else { if equal(s,"addSubview:") { add(mut ws, obj,Host.reg(2)); true }
+    else { if equal(s,"removeFromSuperview") { remove(mut ws, obj); true }
+    else { if equal(s,"addTarget:action:forControlEvents:") { add_target(mut ws, obj,Host.reg(2),Host.reg(3),Host.reg(4)); true }
+    else { read_value(mut ws, obj,s) || assign(mut ws, obj,s,Host.reg(2)) }}}}}}}}}}}
+}
+
+@export("message")
+pub fn message(mut ws: [u64], obj:u64,s:[u8]) -> bool needs { Host } {
+    // These frameworks share selectors such as view, setBackgroundColor:,
+    // setDelegate: and removeAllAnimations with generic UIKit objects.
+    let record=Host.record_of(obj);
+    let name=if Host.truth(record,"base") { Host.get_ref(record,"base") } else { Host.get_ref(record,"name") };
+    let sprite=Host.truth(record,"skKind") || (Host.is_string(name) && Host.has_prefix(name,"SK"));
+    // TextKit's image and bounds belong to an inline attachment, not a view.
+    let handled=if Host.text_matches(name,"NSTextAttachment") { false }
+    else { if (sprite && !Host.text_matches(name,"SKView")) || Host.truth(record,"isSKTouchSet") ||
+        Host.text_matches(name,"PKCanvasView") || Host.text_matches(name,"PKDrawing") ||
+        Host.text_matches(name,"UITextView") ||
+        Host.text_matches(name,"UITouch") || (Host.is_string(name) && Host.has_prefix(name,"CA") &&
+            (equal(s,"delegate") || equal(s,"setDelegate:") || equal(s,"removeAllAnimations"))) {
+        Host.hosted_message(obj,s) || builtin_message(mut ws, obj,s)
+    } else { builtin_message(mut ws, obj,s) || Host.hosted_message(obj,s) } };
+    // A timer or network callback can change the need for frames without
+    // changing a single visible pixel. Rebuild the affected view markers.
+    if handled && Host.truth(Host.runtime_state(),"_skViews") && changes_scene(mut ws, sprite,s) { invalidate(mut ws) };
+    handled
+}
+
+// Native UIKit apps look up every receiver. In SwiftUI apps only hosted
+// objects may enter this path. Guest overrides precede platform methods.
+@export("send")
+pub fn send(mut ws: [u64], obj:u64,s:[u8],superclass:bool,application:bool) -> bool needs { Host } {
+    (application || flag(mut ws, obj,"hosted") || Host.hosted_receiver(obj)) &&
+        (method(mut ws, obj,s,superclass) || message(mut ws, obj,s))
+}

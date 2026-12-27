@@ -1,0 +1,185 @@
+namespace uiview
+
+// UIKit and SwiftUI-hosted Objective-C classes use one per-guest class map.
+// The host retains object/string identities and the CPU's full register set.
+
+fn failure(mut ws: [u64], message:[u8]) -> () needs { Host } { Host.fail(message) }
+fn reply(mut ws: [u64], word:u64) -> () needs { Host } { Host.result(word) }
+fn ptr(mut ws: [u64], address:u64) -> u64 needs { Host } { Host.load_word(address) }
+fn word32(mut ws: [u64], address:u64) -> u64 needs { Host } { Host.load_u32(address) }
+fn known(mut ws: [u64], obj:u64) -> bool needs { Host } { Host.record_of(obj)!=0 }
+fn make(mut ws: [u64], name:[u8]) -> u64 needs { Host } { Host.new_object(name,0) }
+fn property(mut ws: [u64], obj:u64) -> u64 needs { Host } { Host.get_ref(Host.record_of(obj),"value") }
+
+fn check(mut ws: [u64], ok:bool,message:[u8]) -> () needs { Host } {
+    if !ok { failure(mut ws, message) }
+}
+
+// class_t.data is a tagged pointer to the unregistered class_ro_t.
+@export("class_info")
+pub fn class_info(mut ws: [u64], cls:u64) -> u64 needs { Host } {
+    let data = ptr(mut ws, sat_add(cls,32));
+    let ro = sat_sub(data,data%8);
+    check(mut ws, ro!=0,"Missing Objective-C class metadata");
+    let info=Host.new_record();
+    Host.set_ref(info,"name",Host.c_string(ptr(mut ws, sat_add(ro,24))));
+    Host.set_number(info,"size",word32(mut ws, sat_add(ro,8)));
+    Host.set_number(info,"parent",ptr(mut ws, sat_add(cls,8)));
+    Host.set_ref(info,"methods",Host.new_map());
+    info
+}
+
+fn literal(mut ws: [u64], p:u64) -> () needs { Host } {
+    if p!=0 && !known(mut ws, p) {
+        let strings=section(mut ws, "__cfstring");
+        let base=Host.number(strings,"addr");
+        let relative=sat_sub(p,base);
+        if base!=0 && p>=base && relative%32==0 && sat_add(relative,32)<=Host.number(strings,"size") {
+            let count=ptr(mut ws, sat_add(p,24));
+            check(mut ws, count<=1048576,"Oversized Objective-C string");
+            load_literal(mut ws, p,ptr(mut ws, sat_add(p,16)),count,(word32(mut ws, sat_add(p,8)) & 16)!=0)
+        }
+    }
+}
+
+// A single inheritance walk covers normal sends, sends to super, meta-class
+// methods, responder actions and base-class discovery for new instances.
+fn lookup(mut ws: [u64], cls:u64,selector:[u8]) -> u64 needs { Host } {
+    let base=(selector).len()==0;
+    save(mut ws, 0,cls);
+    for i in 0u64..65  {
+        let current=cell(ws, 0);
+        if current==0 || !has_class(mut ws, current) { break };
+        check(mut ws, i<64,"Invalid Objective-C class hierarchy");
+        if !base && method_record(mut ws, current,selector)!=0 { break };
+        save(mut ws, 0,parent(mut ws, current))
+    };
+    if base || has_class(mut ws, cell(ws, 0)) { cell(ws, 0) } else { 0 }
+}
+fn receiver_class(mut ws: [u64], obj:u64) -> u64 needs { Host } {
+    let cls=field(mut ws, obj,"cls");
+    if cls==0 && has_class(mut ws, obj) { ptr(mut ws, obj) } else { cls }
+}
+fn invoke(mut ws: [u64], receiver:u64,selector:[u8],n:u64,a:u64,b:u64) -> bool needs { Host } {
+    let owner=lookup(mut ws, receiver_class(mut ws, receiver),selector);
+    if owner!=0 { let ignored=enter(mut ws, owner,receiver,selector,n,a,b); };
+    owner!=0
+}
+fn allocate(mut ws: [u64], cls:u64,init:bool) -> u64 needs { Host } {
+    if !has_class(mut ws, cls) { Host.system_object(cls) } else {
+        // App ivars start immediately after isa. A synthetic Swift retain
+        // count here would overwrite the first ivar.
+        let bytes=size(mut ws, cls);
+        let obj=guest_object(mut ws, cls,lookup(mut ws, parent(mut ws, cls),""),if bytes<8 { 8 } else { bytes });
+        let owner=if init { lookup(mut ws, cls,"init") } else { 0 };
+        if owner==0 { obj } else { enter(mut ws, owner,obj,"init",0,0,0) }
+    }
+}
+
+fn method(mut ws: [u64], obj:u64,selector:[u8],superclass:bool) -> bool needs { Host } {
+    let cls=if superclass { ptr(mut ws, sat_add(ptr(mut ws, sat_add(Host.reg(0),8)),8)) } else { receiver_class(mut ws, obj) };
+    let owner=lookup(mut ws, cls,selector);
+    if owner!=0 {
+        // Tail-dispatch. This must leave the stack, vectors, x8 and all
+        // other ABI arguments untouched.
+        let entry=method_record(mut ws, owner,selector);
+        Host.register(0,obj);
+        Host.set_number(Host.runtime_state(),"continuation",Host.number(entry,"imp"))
+    } else {
+        literal(mut ws, obj);
+        literal(mut ws, Host.reg(2));
+        literal(mut ws, Host.reg(3))
+    };
+    owner!=0
+}
+
+fn view(mut ws: [u64], controller:u64) -> u64 needs { Host } {
+    if !flag(mut ws, controller,"loaded") {
+        set_flag(mut ws, controller,"loaded",true);
+        if field(mut ws, controller,"view")==0 { let called=invoke(mut ws, controller,"loadView",0,0,0); };
+        if field(mut ws, controller,"view")==0 { store(mut ws, controller,"view",make(mut ws, "UIView")) };
+        new_view_frame(mut ws, field(mut ws, controller,"view"));
+        let called=invoke(mut ws, controller,"viewDidLoad",0,0,0);
+    };
+    field(mut ws, controller,"view")
+}
+
+@export("refresh")
+pub fn refresh(mut ws: [u64], presenting:bool) -> () needs { Host } {
+    let window=view_window(mut ws);
+    let outer=field(mut ws, window,"controller");
+    check(mut ws, outer!=0,"No supported UIKit window and root view controller were presented");
+    new_view_frame(mut ws, window);
+    let ignored_outer=view(mut ws, outer);
+    let controller=active_controller(mut ws, outer);
+    let first=Host.number(kit(mut ws),"controller")!=controller;
+    Host.set_number(kit(mut ws),"controller",controller);
+    let root=view(mut ws, controller);
+    new_view_frame(mut ws, root);
+    // Sampling a presentation layer does not invalidate UIKit layout.
+    // Running layout every tick can reset animated frames or add actions.
+    if !presenting || first || Host.truth(kit(mut ws),"needsLayout") {
+        Host.set_bool(kit(mut ws),"needsLayout",false);
+        if first { let called=invoke(mut ws, controller,"viewWillAppear:",1,0,0); };
+        let will=invoke(mut ws, controller,"viewWillLayoutSubviews",0,0,0);
+        Host.solve_layout(root);
+        let layout=invoke(mut ws, root,"layoutSubviews",0,0,0);
+        Host.solve_layout(root);
+        let did=invoke(mut ws, controller,"viewDidLayoutSubviews",0,0,0);
+        if first { let called=invoke(mut ws, controller,"viewDidAppear:",1,0,0); }
+    };
+    collect(mut ws, controller,root)
+}
+
+fn preload_cfstring_literals(mut ws: [u64]) -> () needs { Host } {
+    let strings=section(mut ws, "__cfstring");
+    if strings!=0 {
+        let base=Host.number(strings,"addr");
+        let size=Host.number(strings,"size");
+        if base!=0 && size<=1048576 && size%32==0 {
+            for i in 0u64..size/32  {
+                literal(mut ws, sat_add(base,wrap_mul(i,32)))
+            }
+        }
+    }
+}
+fn main_window(mut ws: [u64]) -> () needs { Host } {
+    let principal=Host.reg(2);
+    let delegate_name=Host.reg(3);
+    begin_app(mut ws);
+    preload_cfstring_literals(mut ws);
+    literal(mut ws, principal);
+    literal(mut ws, delegate_name);
+    let list=section(mut ws, "__objc_classlist");
+    let base=Host.number(list,"addr");
+    let n=Host.number(list,"size");
+    check(mut ws, base!=0 && n%8==0 && n<=131072,"Unsupported Objective-C class list");
+    for i in 0u64..n/8  {
+        let cls=ptr(mut ws, sat_add(base,wrap_mul(i,8)));
+        let mark=Host.scope_mark();
+        let meta=ptr(mut ws, cls);
+        let classes=class_map(mut ws);
+        let info=class_info(mut ws, cls);
+        Host.map_set(classes,Host.numeric_ref(cls),info);
+        Host.map_set(classes,Host.numeric_ref(meta),class_info(mut ws, meta));
+        Host.map_set(Host.get_ref(kit(mut ws),"named"),Host.get_ref(info,"name"),Host.numeric_ref(cls));
+        Host.scope_release(mark)
+    };
+    let cls=named_class(mut ws, delegate_name);
+    check(mut ws, cls!=0,"UIApplicationMain needs a programmatic application delegate");
+    app_event(mut ws, cls,true);
+    let type=named_class(mut ws, principal);
+    let app=if type!=0 { allocate(mut ws, type,true) } else { Host.shared("UIApplication") };
+    Host.map_set(Host.get_ref(Host.runtime_state(),"shared"),Host.text("UIApplication"),Host.numeric_ref(app));
+    let delegate=allocate(mut ws, cls,true);
+    install_app(mut ws, cls,app,delegate);
+    let early=invoke(mut ws, delegate,"application:willFinishLaunchingWithOptions:",2,app,0);
+    if !invoke(mut ws, delegate,"application:didFinishLaunchingWithOptions:",2,app,0) {
+        let legacy=invoke(mut ws, delegate,"applicationDidFinishLaunching:",1,app,0);
+    };
+    app_event(mut ws, cls,false);
+    refresh(mut ws, false);
+    let active=invoke(mut ws, delegate,"applicationDidBecomeActive:",1,app,0);
+    reply(mut ws, 0)
+}
+

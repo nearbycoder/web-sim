@@ -1,0 +1,196 @@
+// Screen-recording lifecycle and MediaRecorder policy state machine.
+// Rewritten from oil/capture/ in pure zero-unsafe Blood.
+
+const PHASE: u64 = 0u64
+const WIDTH: u64 = 1u64
+const HEIGHT: u64 = 2u64
+const START: u64 = 3u64
+const SHOWN: u64 = 4u64
+const LIVE: u64 = 1u64
+const DRAINING: u64 = 2u64
+const CLOSED: u64 = 3u64
+const U32_MASK: u64 = 4294967295u64
+
+extern service Host {
+    fn supported(mime: [u8]) -> bool = "supported";
+    fn open_video(mime: [u8], fps: u64, bits: u64, slice: u64) = "open_video";
+    fn paint(x: u64, y: u64, w: u64, h: u64, divisor: u64) = "paint";
+    fn now_ms() -> u64 = "now_ms";
+    fn elapsed(minutes: u64, seconds: u64) = "elapsed";
+    fn release(stop: bool) = "release";
+    fn notice(text: [u8]) = "notice";
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn byte_at(data: [u8], at: u64) -> u8 {
+    if at < data.len() { data[at] } else { 0u8 }
+}
+
+fn copy_text(s: str, mut out: [u8]) -> u32 {
+    let n = s.len()
+    let limit = if n < out.len() { n } else { out.len() }
+    for i in 0..limit {
+        out[i] = s.byte(i)
+    }
+    limit.to_u32()
+}
+
+fn codec() -> str needs { Host } {
+    if Host.supported("video/webm;codecs=vp8") { "video/webm;codecs=vp8" } else {
+        if Host.supported("video/mp4") { "video/mp4" } else {
+            if Host.supported("video/webm") { "video/webm" } else { "" }
+        }
+    }
+}
+
+@overflow(wrap)
+fn fit(mut ws: [u64], w: u64, h: u64) needs { Host } {
+    let width = ws[WIDTH] & U32_MASK
+    let height = ws[HEIGHT] & U32_MASK
+    if w != 0u64 && h != 0u64 {
+        let across = width * h
+        let down = height * w
+        if across > down {
+            Host.paint(sat_sub(across, down), 0u64, down, height * h, h)
+        } else {
+            Host.paint(0u64, sat_sub(down, across), width * w, across, w)
+        }
+    }
+}
+
+fn live(ws: [u64]) -> bool {
+    ws[PHASE] == LIVE
+}
+
+@export("record_title")
+pub fn record_title(on: bool, mut out: [u8]) -> u32 {
+    if on {
+        copy_text("Stop recording", mut out)
+    } else {
+        copy_text("Start recording", mut out)
+    }
+}
+
+@export("screenshot_notice")
+pub fn screenshot_notice(has_canvas: bool, has_blob: bool, mut out: [u8]) -> u32 {
+    if !has_canvas {
+        copy_text("Wait for the first frame.", mut out)
+    } else {
+        if !has_blob {
+            copy_text("Screenshot unavailable.", mut out)
+        } else {
+            copy_text("", mut out)
+        }
+    }
+}
+
+@export("begin")
+pub fn begin(mut ws: [u64], w: u64, h: u64, has_recorder: bool) -> u64 needs { Host } {
+    if ws[PHASE] != 0u64 { return 0u64 }
+    if w == 0u64 || h == 0u64 {
+        Host.notice("Wait for the first frame.")
+        return 0u64
+    }
+    if !has_recorder {
+        Host.notice("This browser does not support recording.")
+        return 0u64
+    }
+    ws[WIDTH] = w
+    ws[HEIGHT] = h
+    fit(mut ws, w & U32_MASK, h & U32_MASK)
+    Host.open_video(codec(), 30u64, 8000000u64, 1000u64)
+    // A host can synchronously fail or finish inside start().
+    if ws[PHASE] != 0u64 { return 0u64 }
+    ws[START] = Host.now_ms()
+    ws[PHASE] = LIVE
+    500u64
+}
+
+@export("live")
+pub fn live_export(ws: [u64]) -> bool {
+    live(ws)
+}
+
+@export("frame")
+pub fn frame(mut ws: [u64], w: u64, h: u64) -> bool needs { Host } {
+    if live(ws) {
+        fit(mut ws, w & U32_MASK, h & U32_MASK)
+    }
+    live(ws)
+}
+
+@export("stop")
+pub fn stop(mut ws: [u64]) needs { Host } {
+    if live(ws) {
+        ws[PHASE] = DRAINING
+        Host.release(true)
+    }
+}
+
+@export("tick")
+pub fn tick(mut ws: [u64]) needs { Host } {
+    if live(ws) {
+        let seconds = sat_sub(Host.now_ms(), ws[START]) / 1000u64
+        if seconds >= 300u64 {
+            stop(mut ws)
+        } else {
+            if seconds > ws[SHOWN] {
+                ws[SHOWN] = seconds
+                Host.elapsed(seconds / 60u64, seconds % 60u64)
+            }
+        }
+    }
+}
+
+@export("failed")
+pub fn failed(mut ws: [u64]) needs { Host } {
+    if ws[PHASE] < DRAINING {
+        let running = live(ws)
+        ws[PHASE] = CLOSED
+        Host.release(true)
+        if running {
+            Host.notice("Recording failed on this display.")
+        } else {
+            Host.notice("Video recording is unavailable for this display.")
+        }
+    }
+}
+
+@export("chunk")
+pub fn chunk(ws: [u64], size: u64) -> bool {
+    size != 0u64 && ws[PHASE] != CLOSED
+}
+
+fn container(mime: [u8], name: [u8]) -> bool {
+    let next = byte_at(mime, name.len())
+    let same = true
+    for i in 0..name.len() {
+        if (byte_at(mime, i) | 32u8) != byte_at(name, i) {
+            same = false
+        }
+    }
+    same && (next == 0u8 || next == 59u8 || next == 32u8)
+}
+
+@export("finish")
+pub fn finish(mut ws: [u64], data: bool, mime: [u8], mut out: [u8]) -> u32 needs { Host } {
+    let phase = ws[PHASE]
+    if phase == CLOSED {
+        return copy_text("", mut out)
+    }
+    ws[PHASE] = CLOSED
+    if phase != DRAINING { Host.release(false) }
+    if !data {
+        Host.notice("No video frames were recorded.")
+        return copy_text("", mut out)
+    }
+    Host.notice("Screen recording saved")
+    if container(mime, "video/mp4") {
+        copy_text(".mp4", mut out)
+    } else {
+        copy_text(".webm", mut out)
+    }
+}

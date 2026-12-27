@@ -1,0 +1,657 @@
+// URL authority/path/query/fragment parser, query-string parser,
+// percent encoder/decoder and traversal-safe path sanitizer.
+// All parsed components are stored as zero-copy slices into the workspace.
+
+priv fn wsh_url_clear(mut ws: [u8]) {
+    wsh_set_cell(mut ws, CELL_URL_SCHEME_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_SCHEME_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_USERINFO_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_USERINFO_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_HOST_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_HOST_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_PORT, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_PATH_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_PATH_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_QUERY_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_QUERY_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_FRAGMENT_OFF, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_FRAGMENT_LEN, 0u64);
+    wsh_set_cell(mut ws, CELL_URL_FLAGS, 0u64);
+}
+
+priv fn wsh_url_has_control(ws: [u8], start: u64, end: u64) -> bool {
+    let i = start;
+    while i < end {
+        let c = ws[i];
+        if c <= 32u8 || c == 127u8 { return true; }
+        i = i + 1u64;
+    };
+    false
+}
+
+@overflow(wrap)
+priv fn wsh_url_parse_port(ws: [u8], start: u64, end: u64) -> (bool, u64) {
+    if start >= end { return (false, 0u64); }
+    let i = start;
+    let v = 0u64;
+    while i < end {
+        let c = ws[i];
+        if c < 48u8 || c > 57u8 { return (false, 0u64); }
+        v = v * 10u64 + (c - 48u8).to_u64();
+        if v > 65535u64 { return (false, 0u64); }
+        i = i + 1u64;
+    };
+    if v == 0u64 { return (false, 0u64); }
+    (true, v)
+}
+
+priv fn wsh_url_default_port(ws: [u8], scheme_off: u64, scheme_len: u64) -> u64 {
+    if wsh_eq_str_ci(ws, scheme_off, scheme_len, "http") ||
+        wsh_eq_str_ci(ws, scheme_off, scheme_len, "ws") {
+        return 80u64;
+    };
+    if wsh_eq_str_ci(ws, scheme_off, scheme_len, "https") ||
+        wsh_eq_str_ci(ws, scheme_off, scheme_len, "wss") {
+        return 443u64;
+    };
+    0u64
+}
+
+@export("url_parse")
+pub fn export_url_parse(mut ws: [u8], in_off: u64, in_len: u64) -> u64 {
+    wsh_url_clear(mut ws);
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) {
+        wsh_set_error(mut ws, ERR_RANGE);
+        return 0u64;
+    }
+    if in_len == 0u64 {
+        wsh_set_error(mut ws, ERR_URL);
+        return 0u64;
+    }
+    let end = in_off + in_len;
+    if wsh_url_has_control(ws, in_off, end) {
+        wsh_set_error(mut ws, ERR_URL);
+        return 0u64;
+    }
+    let pos = in_off;
+    let flags = 0u64;
+    // Scheme detection: ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")
+    let colon = wsh_find_byte(ws, in_off, end, ':');
+    let slash = wsh_find_byte(ws, in_off, end, '/');
+    let qmark = wsh_find_byte(ws, in_off, end, '?');
+    let hash = wsh_find_byte(ws, in_off, end, '#');
+    let first_delim = slash;
+    if qmark < first_delim { first_delim = qmark; }
+    if hash < first_delim { first_delim = hash; }
+    let has_scheme = colon < first_delim && colon > in_off;
+    if has_scheme {
+        let c0 = ws[in_off];
+        let ok0 = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8);
+        if !ok0 {
+            wsh_set_error(mut ws, ERR_URL);
+            return 0u64;
+        };
+        let i = in_off + 1u64;
+        while i < colon {
+            let c = ws[i];
+            let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                (c >= 48u8 && c <= 57u8) || c == '+' || c == '-' || c == '.';
+            if !ok {
+                wsh_set_error(mut ws, ERR_URL);
+                return 0u64;
+            };
+            i = i + 1u64;
+        };
+        wsh_set_cell(mut ws, CELL_URL_SCHEME_OFF, in_off);
+        wsh_set_cell(mut ws, CELL_URL_SCHEME_LEN, colon - in_off);
+        pos = colon + 1u64;
+        if pos + 1u64 < end && ws[pos] == '/' && ws[pos + 1u64] == '/' {
+            flags = flags | URL_FLAG_AUTHORITY;
+            pos = pos + 2u64;
+            let auth_end = pos;
+            while auth_end < end {
+                let c = ws[auth_end];
+                if c == '/' || c == '?' || c == '#' { break; }
+                auth_end = auth_end + 1u64;
+            };
+            if auth_end == pos {
+                wsh_set_error(mut ws, ERR_URL);
+                return 0u64;
+            };
+            let host_start = pos;
+            let at = pos;
+            let last_at = end;
+            while at < auth_end {
+                if ws[at] == '@' { last_at = at; }
+                at = at + 1u64;
+            };
+            if last_at < auth_end {
+                wsh_set_cell(mut ws, CELL_URL_USERINFO_OFF, host_start);
+                wsh_set_cell(mut ws, CELL_URL_USERINFO_LEN, last_at - host_start);
+                host_start = last_at + 1u64;
+            };
+            if host_start >= auth_end {
+                wsh_set_error(mut ws, ERR_URL);
+                return 0u64;
+            };
+            let host_end = auth_end;
+            let port_start = 0u64;
+            let port_end = 0u64;
+            if ws[host_start] == '[' {
+                flags = flags | URL_FLAG_IPV6;
+                let close = wsh_find_byte(ws, host_start, auth_end, ']');
+                if close >= auth_end || close == host_start + 1u64 {
+                    wsh_set_error(mut ws, ERR_URL);
+                    return 0u64;
+                };
+                host_end = close + 1u64;
+                if host_end < auth_end {
+                    if ws[host_end] != ':' {
+                        wsh_set_error(mut ws, ERR_URL);
+                        return 0u64;
+                    };
+                    port_start = host_end + 1u64;
+                    port_end = auth_end;
+                };
+            } else {
+                let cpos = wsh_find_byte(ws, host_start, auth_end, ':');
+                if cpos < auth_end {
+                    let second = cpos + 1u64;
+                    if wsh_find_byte(ws, second, auth_end, ':') < auth_end {
+                        wsh_set_error(mut ws, ERR_URL);
+                        return 0u64;
+                    };
+                    host_end = cpos;
+                    port_start = cpos + 1u64;
+                    port_end = auth_end;
+                };
+            };
+            if host_end == host_start {
+                wsh_set_error(mut ws, ERR_URL);
+                return 0u64;
+            };
+            let hp = 0u64;
+            for j in 0..host_end - host_start {
+                let c = ws[host_start + j];
+                if c == ' ' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '[' ||
+                    c == ']' || c == ':' {
+                    if !(flags & URL_FLAG_IPV6 != 0u64 && (c == '[' || c == ']' || c == ':')) {
+                        wsh_set_error(mut ws, ERR_URL);
+                        return 0u64;
+                    };
+                };
+                if flags & URL_FLAG_IPV6 != 0u64 && (c == '[' || c == ']') { hp = hp + 1u64; };
+            };
+            wsh_set_cell(mut ws, CELL_URL_HOST_OFF, host_start);
+            wsh_set_cell(mut ws, CELL_URL_HOST_LEN, host_end - host_start);
+            let port = wsh_url_default_port(ws, in_off, colon - in_off);
+            if port_end > port_start {
+                let parsed = wsh_url_parse_port(ws, port_start, port_end);
+                if !parsed.0 {
+                    wsh_set_error(mut ws, ERR_URL);
+                    return 0u64;
+                };
+                port = parsed.1;
+                flags = flags | URL_FLAG_EXPLICIT_PORT;
+            } else if wsh_find_byte(ws, host_end, auth_end, ':') < auth_end {
+                wsh_set_error(mut ws, ERR_URL);
+                return 0u64;
+            };
+            wsh_set_cell(mut ws, CELL_URL_PORT, port);
+            pos = auth_end;
+        };
+    };
+    // Path, query and fragment.
+    let path_start = pos;
+    let path_end = pos;
+    while path_end < end {
+        let c = ws[path_end];
+        if c == '?' || c == '#' { break; }
+        path_end = path_end + 1u64;
+    };
+    wsh_set_cell(mut ws, CELL_URL_PATH_OFF, path_start);
+    wsh_set_cell(mut ws, CELL_URL_PATH_LEN, path_end - path_start);
+    pos = path_end;
+    if pos < end && ws[pos] == '?' {
+        let q_start = pos + 1u64;
+        let q_end = q_start;
+        while q_end < end && ws[q_end] != '#' { q_end = q_end + 1u64; };
+        wsh_set_cell(mut ws, CELL_URL_QUERY_OFF, q_start);
+        wsh_set_cell(mut ws, CELL_URL_QUERY_LEN, q_end - q_start);
+        pos = q_end;
+    };
+    if pos < end && ws[pos] == '#' {
+        wsh_set_cell(mut ws, CELL_URL_FRAGMENT_OFF, pos + 1u64);
+        wsh_set_cell(mut ws, CELL_URL_FRAGMENT_LEN, end - (pos + 1u64));
+    };
+    wsh_set_cell(mut ws, CELL_URL_FLAGS, flags);
+    1u64
+}
+
+priv fn wsh_copy_cell_pair(mut ws: [u8], off_cell: u64, len_cell: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    let off = wsh_cell(ws, off_cell);
+    let len = wsh_cell(ws, len_cell);
+    if !wsh_out_range(ws, out_off, out_cap) || !wsh_in_range(ws, off, len) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    if len > out_cap {
+        return wsh_fail(mut ws, ERR_OUTPUT);
+    }
+    for i in 0..len {
+        ws[out_off + i] = ws[off + i];
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, len);
+    len
+}
+
+@export("url_scheme")
+pub fn export_url_scheme(mut ws: [u8], out_off: u64, out_cap: u64) -> u64 {
+    wsh_copy_cell_pair(mut ws, CELL_URL_SCHEME_OFF, CELL_URL_SCHEME_LEN, out_off, out_cap)
+}
+
+@export("url_userinfo")
+pub fn export_url_userinfo(mut ws: [u8], out_off: u64, out_cap: u64) -> u64 {
+    wsh_copy_cell_pair(mut ws, CELL_URL_USERINFO_OFF, CELL_URL_USERINFO_LEN, out_off, out_cap)
+}
+
+@export("url_host")
+pub fn export_url_host(mut ws: [u8], out_off: u64, out_cap: u64) -> u64 {
+    wsh_copy_cell_pair(mut ws, CELL_URL_HOST_OFF, CELL_URL_HOST_LEN, out_off, out_cap)
+}
+
+@export("url_path")
+pub fn export_url_path(mut ws: [u8], out_off: u64, out_cap: u64) -> u64 {
+    wsh_copy_cell_pair(mut ws, CELL_URL_PATH_OFF, CELL_URL_PATH_LEN, out_off, out_cap)
+}
+
+@export("url_query")
+pub fn export_url_query(mut ws: [u8], out_off: u64, out_cap: u64) -> u64 {
+    wsh_copy_cell_pair(mut ws, CELL_URL_QUERY_OFF, CELL_URL_QUERY_LEN, out_off, out_cap)
+}
+
+@export("url_fragment")
+pub fn export_url_fragment(mut ws: [u8], out_off: u64, out_cap: u64) -> u64 {
+    wsh_copy_cell_pair(mut ws, CELL_URL_FRAGMENT_OFF, CELL_URL_FRAGMENT_LEN, out_off, out_cap)
+}
+
+@export("url_port")
+pub fn export_url_port(ws: [u8]) -> u64 {
+    wsh_cell(ws, CELL_URL_PORT)
+}
+
+@export("url_flags")
+pub fn export_url_flags(ws: [u8]) -> u64 {
+    wsh_cell(ws, CELL_URL_FLAGS)
+}
+
+priv fn wsh_is_unreserved(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+        (c >= 48u8 && c <= 57u8) || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+@export("url_percent_encode_ws")
+pub fn export_url_percent_encode_ws(mut ws: [u8], in_off: u64, in_len: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let hex = "0123456789ABCDEF";
+    let w = 0u64;
+    let i = 0u64;
+    while i < in_len {
+        let c = ws[in_off + i];
+        if wsh_is_unreserved(c) {
+            if w >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+            ws[out_off + w] = c;
+            w = w + 1u64;
+        } else {
+            if w + 3u64 > out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+            ws[out_off + w] = '%';
+            ws[out_off + w + 1u64] = hex.byte(((c >> 4u8) & 15u8).to_u64());
+            ws[out_off + w + 2u64] = hex.byte((c & 15u8).to_u64());
+            w = w + 3u64;
+        };
+        i = i + 1u64;
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, w);
+    wsh_set_cell(mut ws, CELL_CONSUMED, in_len);
+    w
+}
+
+@export("url_percent_decode_ws")
+pub fn export_url_percent_decode_ws(mut ws: [u8], in_off: u64, in_len: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let w = 0u64;
+    let i = 0u64;
+    while i < in_len {
+        let c = ws[in_off + i];
+        if c == '%' {
+            if i + 2u64 >= in_len { return wsh_fail(mut ws, ERR_PERCENT); }
+            let hi = wsh_hex_val(ws[in_off + i + 1u64]);
+            let lo = wsh_hex_val(ws[in_off + i + 2u64]);
+            if hi > 15u64 || lo > 15u64 { return wsh_fail(mut ws, ERR_PERCENT); }
+            if w >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+            ws[out_off + w] = (hi * 16u64 + lo).to_u8();
+            w = w + 1u64;
+            i = i + 3u64;
+        } else {
+            if w >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+            ws[out_off + w] = c;
+            w = w + 1u64;
+            i = i + 1u64;
+        };
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, w);
+    wsh_set_cell(mut ws, CELL_CONSUMED, in_len);
+    w
+}
+
+// Lenient form decoder: '+' becomes space; invalid % escapes stay literal.
+priv fn wsh_decode_form_ws(mut ws: [u8], in_off: u64, in_len: u64, out_off: u64, out_cap: u64) -> u64 {
+    let w = 0u64;
+    let i = 0u64;
+    while i < in_len {
+        let c = ws[in_off + i];
+        if c == '%' && i + 2u64 < in_len {
+            let hi = wsh_hex_val(ws[in_off + i + 1u64]);
+            let lo = wsh_hex_val(ws[in_off + i + 2u64]);
+            if hi <= 15u64 && lo <= 15u64 {
+                if w >= out_cap { return U64_MAX; }
+                ws[out_off + w] = (hi * 16u64 + lo).to_u8();
+                w = w + 1u64;
+                i = i + 3u64;
+            } else {
+                if w >= out_cap { return U64_MAX; }
+                ws[out_off + w] = c;
+                w = w + 1u64;
+                i = i + 1u64;
+            };
+        } else if c == '+' {
+            if w >= out_cap { return U64_MAX; }
+            ws[out_off + w] = ' ';
+            w = w + 1u64;
+            i = i + 1u64;
+        } else {
+            if w >= out_cap { return U64_MAX; }
+            ws[out_off + w] = c;
+            w = w + 1u64;
+            i = i + 1u64;
+        };
+    };
+    w
+}
+
+@export("path_sanitize_ws")
+pub fn export_path_sanitize_ws(mut ws: [u8], in_off: u64, in_len: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    if out_cap == 0u64 { return wsh_fail(mut ws, ERR_OUTPUT); }
+    // Decode percent escapes and unify separators into the output buffer.
+    let decoded = 0u64;
+    let i = 0u64;
+    while i < in_len {
+        let c = ws[in_off + i];
+        if c == 0u8 { return wsh_fail(mut ws, ERR_PATH); }
+        if c == '%' && i + 2u64 < in_len {
+            let hi = wsh_hex_val(ws[in_off + i + 1u64]);
+            let lo = wsh_hex_val(ws[in_off + i + 2u64]);
+            if hi <= 15u64 && lo <= 15u64 {
+                let v = (hi * 16u64 + lo).to_u8();
+                if v == 0u8 { return wsh_fail(mut ws, ERR_PATH); }
+                if decoded >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+                ws[out_off + decoded] = if v == '\\' { '/' } else { v };
+                decoded = decoded + 1u64;
+                i = i + 3u64;
+            } else {
+                if decoded >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+                ws[out_off + decoded] = c;
+                decoded = decoded + 1u64;
+                i = i + 1u64;
+            };
+        } else {
+            if decoded >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+            ws[out_off + decoded] = if c == '\\' { '/' } else { c };
+            decoded = decoded + 1u64;
+            i = i + 1u64;
+        };
+    };
+    if decoded == 0u64 {
+        ws[out_off] = '/';
+        wsh_set_cell(mut ws, CELL_LENGTH, 1u64);
+        wsh_set_cell(mut ws, CELL_CONSUMED, in_len);
+        return 1u64;
+    };
+    // Prepend a root slash when absent.
+    if ws[out_off] != '/' {
+        if decoded + 1u64 > out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+        let j = decoded;
+        while j > 0u64 {
+            j = j - 1u64;
+            ws[out_off + j + 1u64] = ws[out_off + j];
+        };
+        ws[out_off] = '/';
+        decoded = decoded + 1u64;
+    };
+    let had_trailing = ws[out_off + decoded - 1u64] == '/';
+    // Normalize segments in place. Output is always rooted at '/'.
+    let out_len = 1u64;
+    let r = 1u64;
+    while r <= decoded {
+        // Find segment bounds [r, seg_end).
+        let seg_end = r;
+        while seg_end < decoded && ws[out_off + seg_end] != '/' {
+            seg_end = seg_end + 1u64;
+        };
+        let seg_len = seg_end - r;
+        if seg_len > 0u64 {
+            let is_dot = seg_len == 1u64 && ws[out_off + r] == '.';
+            let is_dotdot = seg_len == 2u64 && ws[out_off + r] == '.' && ws[out_off + r + 1u64] == '.';
+            if is_dotdot {
+                while out_len > 0u64 && ws[out_off + out_len - 1u64] != '/' {
+                    out_len = out_len - 1u64;
+                };
+                if out_len > 1u64 { out_len = out_len - 1u64; };
+            } else if !is_dot {
+                if out_len > 1u64 {
+                    if out_len >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+                    ws[out_off + out_len] = '/';
+                    out_len = out_len + 1u64;
+                };
+                let k = 0u64;
+                while k < seg_len {
+                    if out_len >= out_cap { return wsh_fail(mut ws, ERR_OUTPUT); }
+                    let b = ws[out_off + r + k];
+                    ws[out_off + out_len] = b;
+                    out_len = out_len + 1u64;
+                    k = k + 1u64;
+                };
+            };
+        };
+        // Advance past the segment and its following slashes.
+        r = seg_end;
+        while r < decoded && ws[out_off + r] == '/' {
+            r = r + 1u64;
+        };
+        if seg_end >= decoded { break; };
+    };
+    if had_trailing && out_len > 1u64 {
+        if out_len < out_cap {
+            ws[out_off + out_len] = '/';
+            out_len = out_len + 1u64;
+        };
+    };
+    wsh_set_cell(mut ws, CELL_LENGTH, out_len);
+    wsh_set_cell(mut ws, CELL_CONSUMED, in_len);
+    out_len
+}
+
+priv fn wsh_query_store(mut ws: [u8], count: u64, key_off: u64, key_len: u64, val_off: u64, val_len: u64) {
+    let at = QUERY_TABLE + count * TABLE_ENTRY;
+    wsh_write_u64(mut ws, at, key_off);
+    wsh_write_u64(mut ws, at + 8u64, key_len);
+    wsh_write_u64(mut ws, at + 16u64, val_off);
+    wsh_write_u64(mut ws, at + 24u64, val_len);
+}
+
+@export("query_parse")
+pub fn export_query_parse(mut ws: [u8], in_off: u64, in_len: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    wsh_set_cell(mut ws, CELL_QUERY_COUNT, 0u64);
+    wsh_set_cell(mut ws, CELL_QUERY_INPUT_OFF, in_off);
+    wsh_set_cell(mut ws, CELL_QUERY_INPUT_LEN, in_len);
+    if !wsh_in_range(ws, in_off, in_len) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let start = in_off;
+    let end = in_off + in_len;
+    if start < end && ws[start] == '?' { start = start + 1u64; };
+    let count = 0u64;
+    let pos = start;
+    while pos <= end {
+        let seg_end = wsh_find_byte(ws, pos, end, '&');
+        if seg_end > pos {
+            let eq = wsh_find_byte(ws, pos, seg_end, '=');
+            let key_end = if eq < seg_end { eq } else { seg_end };
+            let val_start = if eq < seg_end { eq + 1u64 } else { seg_end };
+            if count >= MAX_QUERY_PAIRS {
+                return wsh_fail(mut ws, ERR_LIMIT);
+            };
+            wsh_query_store(mut ws, count, pos, key_end - pos, val_start, seg_end - val_start);
+            count = count + 1u64;
+        };
+        if seg_end >= end { break; };
+        pos = seg_end + 1u64;
+    };
+    wsh_set_cell(mut ws, CELL_QUERY_COUNT, count);
+    count
+}
+
+@export("query_count")
+pub fn export_query_count(ws: [u8]) -> u64 {
+    wsh_cell(ws, CELL_QUERY_COUNT)
+}
+
+@export("query_key")
+pub fn export_query_key(mut ws: [u8], index: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    let count = wsh_cell(ws, CELL_QUERY_COUNT);
+    if index >= count { return wsh_fail(mut ws, ERR_NOTFOUND); }
+    if !wsh_out_range(ws, out_off, out_cap) { return wsh_fail(mut ws, ERR_RANGE); }
+    let at = QUERY_TABLE + index * TABLE_ENTRY;
+    let off = wsh_read_u64(ws, at);
+    let len = wsh_read_u64(ws, at + 8u64);
+    let n = wsh_decode_form_ws(mut ws, off, len, out_off, out_cap);
+    if n == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    wsh_set_cell(mut ws, CELL_LENGTH, n);
+    n
+}
+
+@export("query_value")
+pub fn export_query_value(mut ws: [u8], index: u64, out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    let count = wsh_cell(ws, CELL_QUERY_COUNT);
+    if index >= count { return wsh_fail(mut ws, ERR_NOTFOUND); }
+    if !wsh_out_range(ws, out_off, out_cap) { return wsh_fail(mut ws, ERR_RANGE); }
+    let at = QUERY_TABLE + index * TABLE_ENTRY;
+    let off = wsh_read_u64(ws, at + 16u64);
+    let len = wsh_read_u64(ws, at + 24u64);
+    let n = wsh_decode_form_ws(mut ws, off, len, out_off, out_cap);
+    if n == U64_MAX { return wsh_fail(mut ws, ERR_OUTPUT); }
+    wsh_set_cell(mut ws, CELL_LENGTH, n);
+    n
+}
+
+priv fn wsh_form_key_eq(ws: [u8], raw_off: u64, raw_len: u64, key_off: u64, key_len: u64) -> bool {
+    let ri = 0u64;
+    let ki = 0u64;
+    while ri < raw_len {
+        let c = ws[raw_off + ri];
+        let b: u8 = if c == '%' && ri + 2u64 < raw_len {
+            let hi = wsh_hex_val(ws[raw_off + ri + 1u64]);
+            let lo = wsh_hex_val(ws[raw_off + ri + 2u64]);
+            if hi <= 15u64 && lo <= 15u64 {
+                ri = ri + 2u64;
+                (hi * 16u64 + lo).to_u8()
+            } else if c == '+' {
+                ' '
+            } else {
+                c
+            };
+        } else if c == '+' {
+            ' '
+        } else {
+            c
+        };
+        if ki >= key_len || ws[key_off + ki] != b { return false; }
+        ri = ri + 1u64;
+        ki = ki + 1u64;
+    };
+    ki == key_len
+}
+
+@export("query_get")
+pub fn export_query_get(mut ws: [u8], in_off: u64, in_len: u64, key_off: u64, key_len: u64,
+    out_off: u64, out_cap: u64) -> u64 {
+    wsh_set_cell(mut ws, CELL_ERROR, ERR_OK);
+    if !wsh_in_range(ws, in_off, in_len) || !wsh_in_range(ws, key_off, key_len) ||
+        !wsh_out_range(ws, out_off, out_cap) {
+        return wsh_fail(mut ws, ERR_RANGE);
+    }
+    let count = export_query_parse(mut ws, in_off, in_len);
+    if count == U64_MAX { return U64_MAX; }
+    let i = 0u64;
+    while i < count {
+        let at = QUERY_TABLE + i * TABLE_ENTRY;
+        let koff = wsh_read_u64(ws, at);
+        let klen = wsh_read_u64(ws, at + 8u64);
+        if wsh_form_key_eq(ws, koff, klen, key_off, key_len) {
+            return export_query_value(mut ws, i, out_off, out_cap);
+        };
+        i = i + 1u64;
+    };
+    wsh_fail(mut ws, ERR_NOTFOUND)
+}
+
+// Bytes-returning wrappers stage through the workspace input/output regions.
+priv fn wsh_wrap_stage(data: [u8], mut ws: [u8]) -> bool {
+    if data.len() > INPUT_SIZE { return false; }
+    let i = 0u64;
+    while i < data.len() {
+        ws[INPUT_BASE + i] = data[i];
+        i = i + 1u64;
+    };
+    true
+}
+
+priv fn wsh_wrap_finish(ws: [u8], n: u64, mut out: [u8]) -> u32 {
+    if n == U64_MAX || n > out.len() { return 0u32; }
+    wsh_copy_ws_to_out(ws, OUTPUT_BASE, n, mut out)
+}
+
+@export("url_percent_encode")
+pub fn export_url_percent_encode(mut ws: [u8], data: [u8], mut out: [u8]) -> u32 {
+    if !wsh_wrap_stage(data, mut ws) { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let n = export_url_percent_encode_ws(mut ws, INPUT_BASE, data.len(), OUTPUT_BASE, OUTPUT_SIZE);
+    wsh_wrap_finish(ws, n, mut out)
+}
+
+@export("url_percent_decode")
+pub fn export_url_percent_decode(mut ws: [u8], data: [u8], mut out: [u8]) -> u32 {
+    if !wsh_wrap_stage(data, mut ws) { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let n = export_url_percent_decode_ws(mut ws, INPUT_BASE, data.len(), OUTPUT_BASE, OUTPUT_SIZE);
+    wsh_wrap_finish(ws, n, mut out)
+}
+
+@export("path_sanitize")
+pub fn export_path_sanitize(mut ws: [u8], data: [u8], mut out: [u8]) -> u32 {
+    if !wsh_wrap_stage(data, mut ws) { wsh_set_error(mut ws, ERR_OUTPUT); return 0u32; }
+    let n = export_path_sanitize_ws(mut ws, INPUT_BASE, data.len(), OUTPUT_BASE, OUTPUT_SIZE);
+    wsh_wrap_finish(ws, n, mut out)
+}

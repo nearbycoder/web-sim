@@ -1,0 +1,604 @@
+// Multi-DEX class-path linker and canonical type/member interning tables.
+// Translated from oil/dex/02-linker.oil.
+
+namespace dex
+
+pub const LINK: u64 = IMAGE / 8u64
+pub const LINK_SEALED: u64 = LINK
+pub const LINK_TYPE_COUNT: u64 = LINK + 1u64
+pub const LINK_NAMES_COUNT: u64 = LINK + 2u64
+pub const LINK_LAST_FILE: u64 = LINK + 3u64
+pub const LINK_SEARCH: u64 = LINK + 4u64
+pub const LINK_PROTO_SEARCH: u64 = LINK + 5u64
+pub const LINK_MEMBER_SEARCH: u64 = LINK + 6u64
+pub const LINK_CLASS_MEMBER: u64 = LINK + 7u64
+pub const LINK_PREVIOUS_ID: u64 = LINK + 8u64
+pub const LINK_PLAN: u64 = LINK + 9u64
+pub const LINK_FILE: u64 = LINK + 64u64
+pub const LINK_CALL_SITES: u64 = LINK + 192u64
+pub const LINK_HANDLES: u64 = LINK + 224u64
+pub const LINK_NAMES: u64 = LINK + 1024u64
+pub const LINK_LOCAL: u64 = LINK + 263168u64
+pub const LINK_TYPES: u64 = LINK + 394240u64
+pub const LINK_METHOD_LIMIT: u64 = 81920u64
+pub const LINK_METHODS: u64 = LINK + 410624u64
+pub const LINK_FIELDS: u64 = LINK + 492544u64
+pub const LINK_PROTOS: u64 = LINK + 525312u64
+pub const LINK_MEMBERS: u64 = LINK + 640000u64
+pub const LINK_EXTRA_METHODS: u64 = LINK + 705536u64
+pub const LINK_SIGNATURES: u64 = LINK + 771072u64
+pub const LINK_TEXT: u64 = LINK + 836608u64
+pub const LINK_CACHE: u64 = LINK + 967680u64
+
+@export("plan_dex")
+pub fn plan_dex(mut ws: [u8], total: u64, files: u64) -> u64 needs { Host } {
+    check(cell(ws, LENGTH) == 0u64 && cell(ws, LINK_PLAN) == 0u64, b"DEX image already loaded", 0u64)
+    check(files > 0u64, b"Invalid DEX class path", files)
+    check(files <= 32u64, b"Invalid or oversized DEX file count", files)
+    check(total <= 134217728u64, b"DEX class path exceeds 128 MiB", total)
+    save(mut ws, LINK_PLAN, sat_add(LINK_BYTES, total))
+    if total > DIRECT_BYTES { RESIDENT_BYTES } else { total }
+}
+
+@export("reserve_dex")
+pub fn reserve_dex(mut ws: [u8], size: u64) -> u64 needs { Host } {
+    let count = cell(ws, DEX_FILES)
+    check((cell(ws, LENGTH) == 0u64 || count != 0u64) && cell(ws, LINK_SEALED) == 0u64,
+        b"DEX image already loaded", 0u64)
+    check(count < 32u64 && size >= 112u64 && (size & 3u64) == 0u64 && size <= 67108864u64,
+        b"Invalid or oversized DEX file", size)
+    let at = if count == 0u64 { LINK_BYTES } else { cell(ws, LENGTH) }
+    let end = sat_add(at, size)
+    let limit = if cell(ws, LINK_PLAN) != 0u64 { cell(ws, LINK_PLAN) } else { LINK_BYTES + DIRECT_BYTES }
+    check(end <= limit, b"DEX class path exceeds reserved size", size)
+    let file = LINK_FILE + (count & 31u64) * 4u64
+    save(mut ws, file, at)
+    save(mut ws, file + 1u64, end)
+    save(mut ws, LENGTH, end)
+    bump(mut ws, DEX_FILES, 1u64)
+    sat_add(IMAGE, at)
+}
+
+fn find_dex_file(mut ws: [u8], at: u64) -> u64 needs { Host } {
+    check(at >= LINK_BYTES && at < cell(ws, LENGTH), b"Invalid DEX file offset", at)
+    for i in 0..cell(ws, DEX_FILES) {
+        let file = LINK_FILE + (i & 31u64) * 4u64
+        if at < cell(ws, file + 1u64) {
+            save(mut ws, LINK_LAST_FILE, file)
+            break
+        }
+    }
+    cell(ws, LINK_LAST_FILE)
+}
+
+pub fn dex_file(mut ws: [u8], at: u64) -> u64 needs { Host } {
+    let last = cell(ws, LINK_LAST_FILE)
+    if last != 0u64 && at >= cell(ws, last) && at < get(ws, last, 1u64) {
+        last
+    } else {
+        find_dex_file(mut ws, at)
+    }
+}
+
+fn file_word(mut ws: [u8], file: u64, offset: u64) -> u64 needs { Host } {
+    dword(mut ws, sat_add(cell(ws, file), offset))
+}
+
+fn dex_data(mut ws: [u8], file: u64, offset: u64, count: u64, alignment: u64) -> u64 needs { Host } {
+    let at = sat_add(cell(ws, file), offset)
+    check(offset >= file_word(mut ws, file, 108u64) && (offset & sat_sub(alignment, 1u64)) == 0u64 &&
+        sat_add(at, count) <= get(ws, file, 1u64), b"Invalid DEX data offset", offset)
+    at
+}
+
+pub fn referenced_data(mut ws: [u8], pos: u64) -> u64 needs { Host } {
+    let offset = dword(mut ws, pos)
+    if offset == 0u64 || cell(ws, DEX_FILES) == 0u64 { offset } else {
+        dex_data(mut ws, dex_file(mut ws, pos), offset, 1u64, 1u64)
+    }
+}
+
+fn local_entry(mut ws: [u8], file: u64, header: u64, index: u64, stride: u64) -> u64 needs { Host } {
+    let base = cell(ws, file)
+    let at = sat_add(base, header)
+    if (at & 4095u64) <= 4088u64 && sat_add(at, 8u64) <= cell(ws, LENGTH) {
+        let addr = image_address(mut ws, at)
+        let pair = packed_word(ws, addr)
+        check(index < (pair & WORD), b"Invalid file-local DEX index", index)
+        sat_add(base, sat_add(pair / 4294967296u64, wrap_mul(index, stride)))
+    } else {
+        let n = file_word(mut ws, file, header)
+        check(index < n, b"Invalid file-local DEX index", index)
+        sat_add(cell(ws, file), sat_add(file_word(mut ws, file, sat_add(header, 4u64)), wrap_mul(index, stride)))
+    }
+}
+
+fn text_at(mut ws: [u8], file: u64, index: u64) -> u64 needs { Host } {
+    dex_data(mut ws, file, dword(mut ws, local_entry(mut ws, file, 56u64, index, 4u64)), 2u64, 1u64)
+}
+
+fn write_id(mut ws: [u8], offset: u64, id: u64) {
+    write_unit(mut ws, sat_add(IMAGE, offset), 0u64, id)
+    write_unit(mut ws, sat_add(IMAGE, offset), 1u64, id / 65536u64)
+}
+
+fn cache_slot(at: u64) -> u64 {
+    LINK_CACHE + ((at ^ (at / 8u64) ^ (at / 65536u64)) & 65535u64)
+}
+
+fn discard_text(mut ws: [u8], previous: u64, head: u64) {
+    save(mut ws, NCHARS, previous)
+    save(mut ws, NEW_STRINGS, sat_sub(cell(ws, NEW_STRINGS), 1u64))
+    if head != 0u64 {
+        save(mut ws, string_index(sat_sub(head, 1u64)), cell(ws, FREE_STRINGS))
+        save(mut ws, FREE_STRINGS, head)
+    } else {
+        save(mut ws, NSTRINGS, sat_sub(cell(ws, NSTRINGS), 1u64))
+        save(mut ws, string_index(cell(ws, NSTRINGS)), 0u64)
+    }
+}
+
+fn read_link_text(mut ws: [u8], at: u64) -> u64 needs { Host } {
+    let cursor = cell(ws, CURSOR)
+    let limit = cell(ws, CURSOR_LIMIT)
+    let id = if cell(ws, FREE_STRINGS) == 0u64 { cell(ws, NSTRINGS) } else { sat_sub(cell(ws, FREE_STRINGS), 1u64) }
+    decode_text(mut ws, at)
+    save(mut ws, CURSOR, cursor)
+    save(mut ws, CURSOR_LIMIT, limit)
+    sat_add(STRING, id)
+}
+
+fn text_matches_offset(mut ws: [u8], name: u64, at: u64) -> bool needs { Host } {
+    let previous = cell(ws, NCHARS)
+    let head = cell(ws, FREE_STRINGS)
+    let equal = equals(mut ws, name, read_link_text(mut ws, at))
+    discard_text(mut ws, previous, head)
+    equal
+}
+
+fn intern_dex_text(mut ws: [u8], at: u64) -> u64 needs { Host } {
+    let cache = cache_slot(at)
+    let hit = cell(ws, cache)
+    if hit / 4294967296u64 == at {
+        sat_add(STRING, sat_sub(hit & WORD, 1u64))
+    } else {
+        let previous = cell(ws, NCHARS)
+        let head = cell(ws, FREE_STRINGS)
+        let ref_ = read_link_text(mut ws, at)
+        let hash = hash_units(mut ws, ref_)
+        save(mut ws, LINK_SEARCH, hash)
+        while true {
+            charge(mut ws, 1u64)
+            let slot = LINK_TEXT + (cell(ws, LINK_SEARCH) & 131071u64)
+            let entry = cell(ws, slot)
+            if entry == 0u64 {
+                save(mut ws, slot, wrap_mul(hash, 4294967296u64) | sat_add(sat_sub(ref_, STRING), 1u64))
+                break
+            }
+            if entry / 4294967296u64 == hash && equals(mut ws, ref_, sat_add(STRING, sat_sub(entry & WORD, 1u64))) {
+                discard_text(mut ws, previous, head)
+                break
+            }
+            bump(mut ws, LINK_SEARCH, 1u64)
+            check(sat_sub(cell(ws, LINK_SEARCH), hash) < 131072u64, b"DEX literal table full", 0u64)
+        }
+        let found = cell(ws, LINK_TEXT + (cell(ws, LINK_SEARCH) & 131071u64)) & WORD
+        save(mut ws, cache, wrap_mul(at, 4294967296u64) | found)
+        sat_add(STRING, sat_sub(found, 1u64))
+    }
+}
+
+pub fn referenced_text(mut ws: [u8], position: u64, index: u64) -> u64 needs { Host } {
+    if cell(ws, DEX_FILES) == 0u64 { literal(mut ws, index) } else {
+        intern_dex_text(mut ws, text_at(mut ws, dex_file(mut ws, position), index))
+    }
+}
+
+fn descriptor_bucket(mut ws: [u8], name: u64, hash: u64) -> u64 needs { Host } {
+    save(mut ws, LINK_SEARCH, hash)
+    while true {
+        charge(mut ws, 1u64)
+        let slot = LINK_NAMES + (cell(ws, LINK_SEARCH) & 131071u64) * 2u64
+        let pair = cell(ws, slot + 1u64)
+        if pair == 0u64 || cell(ws, slot) / 4294967296u64 == hash && text_matches_offset(mut ws, name, pair & WORD) {
+            break
+        }
+        bump(mut ws, LINK_SEARCH, 1u64)
+    }
+    LINK_NAMES + (cell(ws, LINK_SEARCH) & 131071u64) * 2u64
+}
+
+fn catalog_type(mut ws: [u8], file: u64, id: u64) needs { Host } {
+    let at = text_at(mut ws, file, dword(mut ws, local_entry(mut ws, file, 64u64, id, 4u64)))
+    let previous = cell(ws, NCHARS)
+    let name = read_link_text(mut ws, at)
+    verify_descriptor(mut ws, id, name)
+    let hash = hash_units(mut ws, name)
+    let slot = descriptor_bucket(mut ws, name, hash)
+    if get(ws, slot, 1u64) == 0u64 {
+        check(cell(ws, LINK_NAMES_COUNT) < 98304u64, b"Too many distinct DEX types", id)
+        bump(mut ws, LINK_NAMES_COUNT, 1u64)
+        save(mut ws, slot, wrap_mul(hash, 4294967296u64))
+        put(mut ws, slot, 1u64, at)
+    }
+    put(mut ws, get(ws, file, 2u64), id, slot | wrap_mul(unit_at(mut ws, address(mut ws, name), 0u64), 4294967296u64))
+    discard_text(mut ws, previous, 0u64)
+}
+
+fn type_record(mut ws: [u8], file: u64, id: u64) -> u64 needs { Host } {
+    if id >= file_word(mut ws, file, 64u64) { stop(b"Invalid DEX type index", id) }
+    get(ws, get(ws, file, 2u64), id)
+}
+
+fn activate_type(mut ws: [u8], slot: u64) -> u64 needs { Host } {
+    let item = cell(ws, slot)
+    if (item & WORD) != 0u64 {
+        sat_sub(item & WORD, 1u64)
+    } else {
+        let t = cell(ws, HDR_TYPES)
+        check(t < 32768u64, b"Active DEX type limit exceeded", t)
+        let pair = get(ws, slot, 1u64)
+        let label = intern_dex_text(mut ws, pair & WORD)
+        write_id(mut ws, sat_add(cell(ws, HDR_TYPE_OFF), wrap_mul(t, 4u64)), sat_sub(label, STRING))
+        bump(mut ws, HDR_TYPES, 1u64)
+        save(mut ws, slot, item | sat_add(t, 1u64))
+        let def = pair / 4294967296u64
+        if def != 0u64 {
+            save(mut ws, class_slot(mut ws, t), def | 4294967296u64)
+            bind_boot_class(mut ws, t)
+        }
+        t
+    }
+}
+
+fn local_type(mut ws: [u8], file: u64, id: u64) -> u64 needs { Host } {
+    activate_type(mut ws, type_record(mut ws, file, id) & WORD)
+}
+
+pub fn referenced_type(mut ws: [u8], position: u64, id: u64) -> u64 needs { Host } {
+    if cell(ws, DEX_FILES) == 0u64 { id } else { local_type(mut ws, dex_file(mut ws, position), id) }
+}
+
+pub fn linked_type_named(mut ws: [u8], name: u64) -> u64 needs { Host } {
+    let hash = hash_units(mut ws, name)
+    let slot = descriptor_bucket(mut ws, name, hash)
+    if get(ws, slot, 1u64) == 0u64 { WORD } else { activate_type(mut ws, slot) }
+}
+
+fn same_prototype(mut ws: [u8], p: u64, result: u64, list: u64) -> bool needs { Host } {
+    let params = parameters(mut ws, p)
+    let n = count_types(mut ws, list)
+    charge(mut ws, n)
+    let same = true
+    for i in 0..n {
+        same = same && type_at(mut ws, params, i) == type_at(mut ws, list, i)
+    }
+    return_type(mut ws, p) == result && count_types(mut ws, params) == n && same
+}
+
+fn link_prototype(mut ws: [u8], file: u64, index: u64) -> u64 needs { Host } {
+    let at = local_entry(mut ws, file, 72u64, index, 12u64)
+    let cache = cache_slot(at)
+    let hit = cell(ws, cache)
+    if hit / 4294967296u64 == at {
+        sat_sub(hit & WORD, 1u64)
+    } else {
+        let result = local_type(mut ws, file, dword(mut ws, sat_add(at, 4u64)))
+        let list = referenced_data(mut ws, sat_add(at, 8u64))
+        let n = count_types(mut ws, list)
+        charge(mut ws, n)
+        let hash = result
+        for i in 0..n {
+            hash = wrap_add(wrap_mul(hash, 16777619u64), type_at(mut ws, list, i)) & WORD
+        }
+        save(mut ws, LINK_PROTO_SEARCH, hash)
+        while true {
+            charge(mut ws, 1u64)
+            let slot = LINK_SIGNATURES + (cell(ws, LINK_PROTO_SEARCH) & 65535u64)
+            let prior = cell(ws, slot)
+            if prior == 0u64 {
+                let p = cell(ws, HDR_PROTOS)
+                check(p < 65535u64, b"Active DEX prototype limit exceeded", p)
+                bump(mut ws, HDR_PROTOS, 1u64)
+                let dest = proto_at(mut ws, p)
+                write_id(mut ws, dest + 4u64, result)
+                write_id(mut ws, dest + 8u64, list)
+                save(mut ws, slot, wrap_mul(hash, 4294967296u64) | sat_add(p, 1u64))
+                break
+            }
+            if prior / 4294967296u64 == hash && same_prototype(mut ws, sat_sub(prior & WORD, 1u64), result, list) {
+                break
+            }
+            bump(mut ws, LINK_PROTO_SEARCH, 1u64)
+        }
+        let found = cell(ws, LINK_SIGNATURES + (cell(ws, LINK_PROTO_SEARCH) & 65535u64)) & WORD
+        save(mut ws, cache, wrap_mul(at, 4294967296u64) | found)
+        sat_sub(found, 1u64)
+    }
+}
+
+fn member_entry_at(ws: [u8], bucket: u64) -> u64 {
+    let pair = cell(ws, LINK_MEMBERS + ((bucket / 2u64) & 65535u64))
+    if (bucket & 1u64) == 0u64 { pair & WORD } else { pair / 4294967296u64 }
+}
+
+fn resolve_linked_member(mut ws: [u8], file: u64, at: u64, method: bool, cache: u64) -> u64 needs { Host } {
+    let owner = local_type(mut ws, file, half(mut ws, at))
+    let other = half(mut ws, sat_add(at, 2u64))
+    let kind = if method { link_prototype(mut ws, file, other) } else { local_type(mut ws, file, other) }
+    let name = intern_dex_text(mut ws, text_at(mut ws, file, dword(mut ws, sat_add(at, 4u64))))
+    let key = owner | wrap_mul(kind, 65536u64) | wrap_mul(sat_sub(name, STRING), 4294967296u64)
+    let base = if method { LINK_METHODS } else { LINK_FIELDS }
+    let hash = wrap_mul(owner, 2654435761u64) ^ wrap_mul(kind, 16777619u64) ^ wrap_mul(name, 65537u64) ^ bit(method)
+    save(mut ws, LINK_MEMBER_SEARCH, hash)
+    while true {
+        charge(mut ws, 1u64)
+        let bucket = cell(ws, LINK_MEMBER_SEARCH)
+        let entry = member_entry_at(ws, bucket)
+        if entry == 0u64 {
+            let counter = if method { HDR_METHODS } else { HDR_FIELDS }
+            let next = cell(ws, counter)
+            check(next < (if method { LINK_METHOD_LIMIT } else { 32768u64 }), b"Active DEX member limit exceeded", next)
+            let slot = LINK_MEMBERS + ((bucket / 2u64) & 65535u64)
+            let index = sat_add(base, next)
+            save(mut ws, slot, cell(ws, slot) | (if (bucket & 1u64) == 0u64 { index } else { wrap_mul(index, 4294967296u64) }))
+            put(mut ws, base, next, key)
+            bump(mut ws, counter, 1u64)
+            break
+        }
+        if (entry < LINK_FIELDS) == method && cell(ws, entry) == key { break }
+        bump(mut ws, LINK_MEMBER_SEARCH, 1u64)
+    }
+    let entry = member_entry_at(ws, cell(ws, LINK_MEMBER_SEARCH))
+    let found = sat_sub(entry, base)
+    save(mut ws, cache, wrap_mul(at, 4294967296u64) | sat_add(found, 1u64))
+    found
+}
+
+fn member_id(mut ws: [u8], file: u64, id: u64, method: bool) -> u64 needs { Host } {
+    let at = local_entry(mut ws, file, if method { 88u64 } else { 80u64 }, id, 8u64)
+    let cache = cache_slot(at)
+    let hit = cell(ws, cache)
+    if hit / 4294967296u64 == at {
+        sat_sub(hit & WORD, 1u64)
+    } else {
+        resolve_linked_member(mut ws, file, at, method, cache)
+    }
+}
+
+pub fn referenced_member(mut ws: [u8], position: u64, id: u64, method: bool) -> u64 needs { Host } {
+    if cell(ws, DEX_FILES) == 0u64 { id } else {
+        let active = member_id(mut ws, dex_file(mut ws, position), id, method)
+        let owner = if method { method_type(mut ws, active) } else { half(mut ws, field_at(mut ws, active)) }
+        let loaded = definition(mut ws, owner)
+        active
+    }
+}
+
+pub fn referenced_proto(mut ws: [u8], position: u64, index: u64) -> u64 needs { Host } {
+    if cell(ws, DEX_FILES) == 0u64 {
+        let valid = proto_at(mut ws, index)
+        index
+    } else {
+        link_prototype(mut ws, dex_file(mut ws, position), index)
+    }
+}
+
+pub fn linked_operand(mut ws: [u8], at: u64, op: u64, id: u64) -> u64 needs { Host } {
+    if op >= 82u64 && op <= 120u64 || op == 250u64 || op == 251u64 {
+        referenced_member(mut ws, at, id, op >= 110u64)
+    } else {
+        if op == 28u64 || op == 31u64 || op == 32u64 || op >= 34u64 && op <= 37u64 {
+            referenced_type(mut ws, at, id)
+        } else {
+            if op == 255u64 { referenced_proto(mut ws, at, id) } else { id }
+        }
+    }
+}
+
+fn install_member(mut ws: [u8], file: u64, owner: u64, local: u64, flags: u64, code: u64, method: bool) needs { Host } {
+    let id = member_id(mut ws, file, local, method)
+    if method {
+        let slot = method_slot(mut ws, id)
+        let head = class_slot(mut ws, owner) + 1u64
+        check(cell(ws, slot + 1u64) == 0u64, b"Duplicate DEX method", local)
+        save(mut ws, slot, code)
+        save(mut ws, slot + 1u64, sat_add(flags, 1u64))
+        save(mut ws, slot + 2u64, cell(ws, head))
+        save(mut ws, head, sat_add(id, 1u64))
+    } else {
+        let slot = field_slot(mut ws, id)
+        let shared = (flags & 8u64) != 0u64
+        check(cell(ws, slot) == 0u64, b"Duplicate DEX field", local)
+        save(mut ws, slot, if shared { 2u64 } else { 1u64 })
+        if shared && object_type(mut ws, half(mut ws, field_at(mut ws, id) + 2u64)) {
+            let n = cell(ws, STATIC_REF_COUNT)
+            if n < 8192u64 { put(mut ws, STATIC_REFS, n, slot + 1u64) }
+            bump(mut ws, STATIC_REF_COUNT, 1u64)
+        }
+        put(mut ws, FIELD_LINK, id, get(ws, CLASS_FIELDS, owner) | wrap_mul(flags, 65536u64))
+        put(mut ws, CLASS_FIELDS, owner, sat_add(id, 1u64))
+    }
+}
+
+fn declaration_group(mut ws: [u8], file: u64, owner: u64, active: u64, n: u64, method: bool, shared: bool) needs { Host } {
+    let header = if method { 88u64 } else { 80u64 }
+    check(n <= file_word(mut ws, file, header), b"Invalid DEX declaration count", n)
+    charge(mut ws, n)
+    save(mut ws, LINK_CLASS_MEMBER, 0u64)
+    for i in 0..n {
+        let delta = uleb(mut ws)
+        check(i == 0u64 || delta != 0u64, b"Repeated DEX declaration", i)
+        bump(mut ws, LINK_CLASS_MEMBER, delta)
+        let id = cell(ws, LINK_CLASS_MEMBER)
+        let flags = uleb(mut ws)
+        let entry = local_entry(mut ws, file, header, id, 8u64)
+        check(half(mut ws, entry) == owner, b"Invalid DEX declaration owner", id)
+        let code = if method {
+            let off = uleb(mut ws)
+            check((off == 0u64) == ((flags & 1280u64) != 0u64), b"Invalid DEX method code", id)
+            if off == 0u64 { 0u64 } else {
+                let start = dex_data(mut ws, file, off, 16u64, 4u64)
+                dex_data(mut ws, file, off, 16u64 + dword(mut ws, sat_add(start, 12u64)) * 2u64, 4u64)
+            }
+        } else {
+            check(((flags & 8u64) != 0u64) == shared, b"Invalid static or instance DEX field", id)
+            0u64
+        }
+        if active != WORD {
+            install_member(mut ws, file, active, id, flags, code, method)
+        } else {
+            let slot = LINK_CACHE + (id & 65535u64)
+            let tag = wrap_mul(file, 4u64)
+            let prior = if (cell(ws, slot) & 4294967292u64) == tag { cell(ws, slot) } else { tag }
+            let flag = if method { 2u64 } else { 1u64 }
+            check((prior & flag) == 0u64, b"Repeated DEX declaration", id)
+            save(mut ws, slot, prior | flag)
+        }
+    }
+}
+
+pub fn link_declarations(mut ws: [u8], active: u64, def: u64) needs { Host } {
+    let data = referenced_data(mut ws, sat_add(def, 24u64))
+    if data != 0u64 {
+        let saved = cell(ws, CURSOR)
+        let limit = cell(ws, CURSOR_LIMIT)
+        let file = dex_file(mut ws, def)
+        let local = dword(mut ws, def)
+        begin_cursor(mut ws, data)
+        let statics = uleb(mut ws)
+        let instances = uleb(mut ws)
+        let direct = uleb(mut ws)
+        let virtual = uleb(mut ws)
+        declaration_group(mut ws, file, local, active, statics, false, true)
+        declaration_group(mut ws, file, local, active, instances, false, false)
+        declaration_group(mut ws, file, local, active, direct, true, true)
+        declaration_group(mut ws, file, local, active, virtual, true, false)
+        save(mut ws, CURSOR, saved)
+        save(mut ws, CURSOR_LIMIT, limit)
+    }
+}
+
+fn check_local_list(mut ws: [u8], file: u64, offset: u64) needs { Host } {
+    if offset != 0u64 {
+        let at = dex_data(mut ws, file, offset, 4u64, 4u64)
+        let count = dword(mut ws, at)
+        check(count <= 256u64, b"DEX type list exceeds the supported limit", count)
+        let valid = dex_data(mut ws, file, offset, 4u64 + count * 2u64, 4u64)
+        charge(mut ws, count)
+        for i in 0..count {
+            let t = type_record(mut ws, file, half(mut ws, sat_add(at, sat_add(4u64, wrap_mul(i, 2u64)))))
+        }
+    }
+}
+
+fn catalog_file(mut ws: [u8], file: u64) needs { Host } {
+    let base = cell(ws, file)
+    let size = sat_sub(get(ws, file, 1u64), base)
+    validate_header(mut ws, base, size, true)
+    read_map_sections(mut ws, base, size, sat_sub(file, LINK_FILE) / 4u64, true)
+    let strings = file_word(mut ws, file, 56u64)
+    let types = file_word(mut ws, file, 64u64)
+    let protos = file_word(mut ws, file, 72u64)
+    let total = cell(ws, LINK_TYPE_COUNT)
+    check(sat_add(total, types) <= 131072u64, b"Too many DEX type references", types)
+    put(mut ws, file, 2u64, sat_add(LINK_LOCAL, total))
+    bump(mut ws, LINK_TYPE_COUNT, types)
+    for i in 0..strings { verify_text(mut ws, text_at(mut ws, file, i)) }
+    for i in 0..types {
+        let id = dword(mut ws, local_entry(mut ws, file, 64u64, i, 4u64))
+        check(i == 0u64 || id > cell(ws, LINK_PREVIOUS_ID), b"Unsorted or duplicate DEX type ID", i)
+        save(mut ws, LINK_PREVIOUS_ID, id)
+        catalog_type(mut ws, file, i)
+    }
+    for i in 0..protos {
+        let at = local_entry(mut ws, file, 72u64, i, 12u64)
+        check(dword(mut ws, at) < strings && dword(mut ws, sat_add(at, 4u64)) < types,
+            b"Invalid DEX prototype", i)
+        check_local_list(mut ws, file, dword(mut ws, sat_add(at, 8u64)))
+    }
+    for h in 0..2u64 {
+        let header = 80u64 + (h & 1u64) * 8u64
+        let bound = if h == 0u64 { types } else { protos }
+        for i in 0..file_word(mut ws, file, header) {
+            let at = local_entry(mut ws, file, header, i, 8u64)
+            let owner = half(mut ws, at)
+            let kind = half(mut ws, sat_add(at, 2u64))
+            let name = dword(mut ws, sat_add(at, 4u64))
+            check(owner < types && kind < bound && name < strings, b"Invalid DEX member reference", i)
+            let key = wrap_mul(owner, 281474976710656u64) | wrap_mul(name, 65536u64) | kind
+            check(i == 0u64 || key > cell(ws, LINK_PREVIOUS_ID), b"Unsorted or duplicate DEX member ID", i)
+            save(mut ws, LINK_PREVIOUS_ID, key)
+        }
+    }
+    for i in 0..file_word(mut ws, file, 96u64) {
+        let def = local_entry(mut ws, file, 96u64, i, 32u64)
+        let t = dword(mut ws, def)
+        let record = type_record(mut ws, file, t)
+        let slot = (record & WORD) + 1u64
+        let original = cell(ws, slot)
+        check(record / 4294967296u64 == 76u64, b"Invalid DEX class definition", t)
+        check(original <= WORD, b"Duplicate class in DEX class path", t)
+        save(mut ws, slot, original | wrap_mul(def, 4294967296u64))
+        let parent = dword(mut ws, sat_add(def, 8u64))
+        check(parent == WORD || parent < types && parent != t, b"Invalid DEX superclass", parent)
+        check_local_list(mut ws, file, dword(mut ws, sat_add(def, 12u64)))
+        let annotations = referenced_data(mut ws, sat_add(def, 20u64))
+        let values = referenced_data(mut ws, sat_add(def, 28u64))
+        link_declarations(mut ws, WORD, def)
+    }
+}
+
+@export("link_dex")
+pub fn link_dex(mut ws: [u8], launcher: [u8]) needs { Host } {
+    check(cell(ws, DEX_FILES) != 0u64 && cell(ws, LINK_SEALED) == 0u64, b"Invalid DEX class path", 0u64)
+    check(cell(ws, LINK_PLAN) == 0u64 || cell(ws, LINK_PLAN) == cell(ws, LENGTH), b"Incomplete DEX class path", 0u64)
+    save(mut ws, LINK_SEALED, 1u64)
+    size_heap(mut ws, physical_image_size(mut ws))
+    save(mut ws, WORK, 125829120u64)
+    save(mut ws, NCHARS, CHARS)
+    save(mut ws, HDR_TYPE_OFF, (LINK_TYPES - LINK) * 8u64)
+    save(mut ws, HDR_METHOD_OFF, (LINK_METHODS - LINK) * 8u64)
+    save(mut ws, HDR_FIELD_OFF, (LINK_FIELDS - LINK) * 8u64)
+    save(mut ws, HDR_PROTO_OFF, (LINK_PROTOS - LINK) * 8u64)
+    for i in 0..cell(ws, DEX_FILES) { catalog_file(mut ws, LINK_FILE + (i & 31u64) * 4u64) }
+    save(mut ws, LITERAL_END, CHARS)
+    save(mut ws, PREVIOUS_CHARS, CHARS)
+    save(mut ws, WORK, 8000000u64)
+    let t = linked_type_named(mut ws, manifest_text(mut ws, launcher))
+    check(t != WORD && definition(mut ws, t) != 0u64,
+        b"Launcher activity is missing from the DEX class path", 0u64)
+    save(mut ws, LAUNCHER, t)
+}
+
+pub fn link_sdk_methods(mut ws: [u8], t: u64) needs { Host } {
+    for i in 0..cell(ws, DEX_FILES) {
+        let file = LINK_FILE + (i & 31u64) * 4u64
+        let types = file_word(mut ws, file, 64u64)
+        let methods = file_word(mut ws, file, 88u64)
+        charge(mut ws, types)
+        for j in 0..types {
+            let record = type_record(mut ws, file, j) & WORD
+            if (cell(ws, record) & WORD) == sat_add(t, 1u64) {
+                save(mut ws, LOOKUP_LO, 0u64)
+                save(mut ws, LOOKUP_HI, methods)
+                while cell(ws, LOOKUP_LO) < cell(ws, LOOKUP_HI) {
+                    let mid = sat_add(cell(ws, LOOKUP_LO), cell(ws, LOOKUP_HI)) / 2u64
+                    if half(mut ws, local_entry(mut ws, file, 88u64, mid, 8u64)) < j {
+                        save(mut ws, LOOKUP_LO, sat_add(mid, 1u64))
+                    } else {
+                        save(mut ws, LOOKUP_HI, mid)
+                    }
+                }
+                while cell(ws, LOOKUP_LO) < methods {
+                    charge(mut ws, 1u64)
+                    let id = cell(ws, LOOKUP_LO)
+                    if half(mut ws, local_entry(mut ws, file, 88u64, id, 8u64)) != j { break }
+                    let m = member_id(mut ws, file, id, true)
+                    bump(mut ws, LOOKUP_LO, 1u64)
+                }
+                break
+            }
+        }
+    }
+}

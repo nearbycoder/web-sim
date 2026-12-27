@@ -1,0 +1,185 @@
+namespace views;
+
+// A request may move to another sheet depth while a split layout is being
+// rebuilt. It can follow only an unambiguous owner and its live model.
+fn live_allocation(ws:[u8],p:u64) -> bool needs { Host } { Host.set_has(guest_field(ws, "allocations"),p) }
+
+@export("moving_picker")
+pub fn moving_picker(ws:[u8]) needs { Host } {
+    let root = runtime_ref(ws);
+    let picker = child_ref(ws, root,"activePicker");
+    if picker != 0u64 && !Host.same_ref(child_ref(ws, picker,"display"),child_ref(ws, child_ref(ws, root,"options"),"display")) {
+        let owner = ref_number(ws, picker,"owner");
+        let count = ({ let n = 0u64; for i in 0u64..(view_count(ws)) { n = ({ if n < 2u64 && view_field(ws, i,1u64) == owner { sat_add(n,1u64) } else { n } }); }; n });
+        if count == 1u64 { write_ref(ws, root,"movingPicker",picker) }
+    }
+}
+
+fn picker_record(ws:[u8],photo:bool,binding:u64,caller:u64) -> u64 needs { Host } {
+    let root = runtime_ref(ws);
+    let scope = Host.scope_ref();
+    let previous = child_ref(ws, root,"lastPicker");
+    let picker = new_picker(ws, photo,binding,caller);
+    let owner = ref_number(ws, picker,"owner");
+    let same = ref_flag(ws, previous,"shown") && ref_number(ws, previous,"caller") == caller &&
+        ref_number(ws, previous,"owner") == owner && ref_named(ws, previous,"kind",if photo { "photo" } else { "file" });
+    let model = ref_number(ws, previous,"model");
+    let moved = same && Host.same_ref(previous,child_ref(ws, root,"movingPicker")) &&
+        ref_number(ws, previous,"level") != sheet_depth(ws) && live_allocation(ws, model) &&
+        owner != 0u64 && model == word_at(ws, ref_number(ws, child_ref(ws, root,"building"),"value"));
+    write_flag(ws, scope,"same",same);
+    write_flag(ws, scope,"moved",moved);
+    if moved {
+        let states = child_ref(ws, root,"states");
+        let current = Host.mapped_number(states,binding);
+        let old = Host.mapped_number(states,ref_number(ws, previous,"binding"));
+        if current != 0u64 && Host.same_ref(child_ref(ws, current,"view"),child_ref(ws, root,"activeView")) &&
+            Host.same_ref(child_ref(ws, current,"type"),child_ref(ws, old,"type")) { ref_number(ws, current,"value") } else { 0u64 }
+    } else { 0u64 }
+}
+
+fn same_filters(ws:[u8],left:u64,right:u64) -> bool needs { Host } {
+    let count = Host.ref_length(left);
+    count == Host.ref_length(right) && (({ let ok = true; for i in 0u64..(count) { ok = ({ ok && Host.same_ref(Host.ref_item(left,i),Host.ref_item(right,i)) }); }; ok }))
+}
+
+fn picker_publish(ws:[u8],multiple:bool,limit:u64,array:bool,selection:u64,callback:u64,capture:u64) needs { Host } {
+    let root = runtime_ref(ws);
+    let scope = Host.scope_ref();
+    let previous = child_ref(ws, root,"lastPicker");
+    let picker = child_ref(ws, scope,"picker");
+    let owner = ref_number(ws, picker,"owner");
+    let binding = ref_number(ws, picker,"binding");
+    let setter = binding_info(ws, binding,"set");
+    let model = if owner != 0u64 && Host.type_size(owner) >= 8u64 {
+        word_at(ws, ref_number(ws, child_ref(ws, root,"building"),"value"))
+    } else { 0u64 };
+    write_flag(ws, picker,"multiple",multiple);
+    write_number(ws, picker,"limit",limit);
+    write_number(ws, picker,"setter",setter);
+    write_number(ws, picker,"model",model);
+    if ref_named(ws, picker,"kind","photo") { write_number(ws, picker,"selection",selection) } else {
+        write_flag(ws, picker,"array",array);
+        write_number(ws, picker,"callback",callback);
+        write_number(ws, picker,"context",capture)
+    };
+    let computed = setter != 0u64 && ref_number(ws, previous,"setter") == setter &&
+        Host.same_ref(child_ref(ws, previous,"route"),child_ref(ws, picker,"route")) && ref_number(ws, previous,"level") == sheet_depth(ws);
+    let options = previous != 0u64 && ref_flag(ws, previous,"multiple") == multiple && ref_number(ws, previous,"limit") == limit &&
+        same_filters(ws, child_ref(ws, previous,"accept"),child_ref(ws, picker,"accept"));
+    let keep = same_picker(ws, ref_flag(ws, scope,"same"),ref_number(ws, previous,"binding") == binding,
+        ref_flag(ws, scope,"moved"),computed,options);
+    if !keep { write_number(ws, root,"pickerSequence",sat_add(ref_number(ws, root,"pickerSequence"),1u64)) };
+    write_number(ws, picker,"id",if keep { ref_number(ws, previous,"id") } else { ref_number(ws, root,"pickerSequence") });
+    ref_push(ws, child_ref(ws, root,"modifiers"),picker);
+    write_ref(ws, root,"lastPicker",picker)
+}
+
+// Only a snapshot of the public request reaches the host. Mutating its
+// MIME list must never change validation of a subsequent reply.
+@export("picker_snapshot")
+pub fn picker_snapshot(ws:[u8]) -> u64 needs { Host } {
+    let active = child_ref(ws, Host.scope_ref(),"picker");
+    let snapshot = Host.new_record();
+    copy_field(ws, snapshot,active,"id");
+    copy_field(ws, snapshot,active,"kind");
+    write_ref(ws, snapshot,"accept",list_slice(ws, child_ref(ws, active,"accept"),0u64));
+    copy_field(ws, snapshot,active,"multiple");
+    copy_field(ws, snapshot,active,"limit");
+    snapshot
+}
+@export("complete_picker")
+pub fn complete_picker(ws:[u8]) -> bool needs { Host } {
+    let scope = Host.scope_ref();
+    let picker = child_ref(ws, scope,"picker");
+    if picker == 0u64 || !Host.same_ref(child_ref(ws, picker,"id"),child_ref(ws, scope,"id")) { false }
+    else { apply_selection(ws, scope,picker); true }
+}
+
+// Validate the entire selection before closing the presentation, writing
+// the binding, or exposing even one byte to the guest.
+fn apply_selection(ws:[u8],scope:u64,picker:u64) needs { Host } {
+    let files = child_ref(ws, scope,"files");
+    let count = if Host.is_array(files) { Host.ref_length(files) } else { 0u64 };
+    if !Host.is_array(files) || count > 32u64 || count > ref_number(ws, picker,"limit") { reject(ws, "Invalid picker selection count") };
+    write_ref(ws, scope,"selected",new_list(ws));
+    let accept = child_ref(ws, picker,"accept");
+    let filters = Host.ref_length(accept);
+    let total = ({ let used = 0u64; for i in 0u64..(count) { used = ({ let file = selected_file(ws, i);
+        let bytes = Host.ref_length(child_ref(ws, file,"bytes"));
+        if file == 0u64 || !picker_bytes(ws, used,bytes) { reject(ws, "Selected files exceed the 8 MiB limit") };
+        if Host.ref_length(child_ref(ws, file,"name")) > 255u64 || !Host.selected_name(file) { reject(ws, "Invalid selected filename") };
+        let ok = ({ let matched = false; for j in 0u64..(filters) { matched = ({ matched || Host.selected_mime(file,Host.ref_item(accept,j)) }); }; matched });
+        if filters != 0u64 && !ok { reject(ws, "This file type is not accepted by the picker") };
+        sat_add(used,bytes) }); }; used });
+    freeze_selection(ws);
+    Host.begin_guest();
+    write_flag(ws, picker,"shown",false);
+    write_ref(ws, runtime_ref(ws),"lastPicker",0u64);
+    let photo = ref_named(ws, picker,"kind","photo");
+    let array = if photo { ref_flag(ws, picker,"multiple") } else { ref_flag(ws, picker,"array") };
+    selection_result(ws, ref_number(ws, picker,"binding"),count,photo,array,ref_number(ws, picker,"selection"),
+        ref_number(ws, picker,"callback"),ref_number(ws, picker,"context"))
+}
+
+fn new_picker(ws:[u8],photo:bool,binding:u64,caller:u64) -> u64 needs { Host } {
+    let owner = guest_field(ws, "building");
+    let picker = tagged(ws, "name","picker");
+    write_number(ws, picker,"binding",binding);
+    write_number(ws, picker,"caller",caller);
+    write_flag(ws, picker,"shown",true);
+    write_text(ws, picker,"kind",if photo { "photo" } else { "file" });
+    write_number(ws, picker,"level",sheet_depth(ws));
+    write_ref(ws, picker,"owner",child_ref(ws, owner,"meta"));
+    copy_field(ws, picker,owner,"route");
+    copy_field(ws, picker,guest_field(ws, "options"),"display");
+    write_ref(ws, picker,"accept",if photo { single_item(ws, literal_ref(ws, "image/*")) } else { new_list(ws) });
+    write_ref(ws, Host.scope_ref(),"picker",picker);
+    picker
+}
+
+// A host file may have path components. Only its basename and the owned
+// byte snapshot enter the guest. Resolve the extension in lowercase but
+// preserve the original spelling for the guest's URL.
+fn base_name(ws:[u8],s:u64) -> u64 needs { Host } {
+    if !Host.is_string(s) { Host.text("") } else {
+        let n = Host.ref_length(s);
+        let start = ({ let at = 0u64; for i in 0u64..(n) { at = ({ let c = Host.code_unit(s,i);
+            if c == 47u64 || c == 92u64 { sat_add(i,1u64) } else { at } }); }; at });
+        Host.substring(s,start,n)
+    }
+}
+fn last_dot(ws:[u8],s:u64) -> u64 needs { Host } {
+    ({ let at = 0u64; for i in 0u64..(Host.ref_length(s)) { at = ({ if Host.code_unit(s,i) == 46u64 { sat_add(i,1u64) } else { at } }); }; at })
+}
+
+fn file_suffix(ws:[u8],name:u64,dotfile:bool) -> u64 needs { Host } {
+    let first = last_dot(ws, name);
+    if first == 0u64 || (!dotfile && first == 1u64) { literal_ref(ws, "") }
+    else { Host.substring(name,first,Host.ref_length(name)) }
+}
+fn selected_file(ws:[u8],index:u64) -> u64 needs { Host } {
+    let scope = Host.scope_ref();
+    let input = Host.ref_item(child_ref(ws, scope,"files"),index);
+    let bytes = child_ref(ws, input,"bytes");
+    if !Host.is_data(bytes) { 0u64 } else {
+        let name = base_name(ws, child_ref(ws, input,"name"));
+        let suffix = Host.lowercase(file_suffix(ws, name,true));
+        let file = Host.new_record();
+        write_ref(ws, file,"name",name);
+        write_ref(ws, file,"type",Host.uniform_type(suffix,child_ref(ws, input,"type")));
+        write_ref(ws, file,"bytes",bytes);
+        ref_push(ws, child_ref(ws, scope,"selected"),file);
+        file
+    }
+}
+fn freeze_selection(ws:[u8]) needs { Host } {
+    let selected = child_ref(ws, Host.scope_ref(),"selected");
+    for i in 0u64..(Host.ref_length(selected)) {
+        let file = Host.ref_item(selected,i);
+        let bytes = child_ref(ws, file,"bytes");
+        let owned = Host.new_bytes(Host.ref_length(bytes));
+        Host.write_bytes(owned,bytes,0u64);
+        write_ref(ws, file,"bytes",owned)
+    }
+}

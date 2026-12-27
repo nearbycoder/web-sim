@@ -1,0 +1,589 @@
+// Guest record codec, storage scope metadata, and FIFO scope queue.
+// Rewritten from oil/records/ in pure zero-unsafe Blood.
+
+extern service Host {
+    fn record_size(header: u64, payload: u64) -> u64 = "record_size";
+    fn payload_offset(header: u64) -> u64 = "payload_offset";
+    fn json_text(value: u64) -> u64 = "json_text";
+    fn utf8_encode(value: u64) -> u64 = "utf8_encode";
+    fn read_header(buffer: u64, length: u64) -> u64 = "read_header";
+    fn read_length(buffer: u64) -> u64 = "read_length";
+    fn allocate(length: u64, header: u64) -> u64 = "allocate";
+    fn write_bytes(target: u64, offset: u64, source: u64) -> () = "write_bytes";
+    fn payload_view(buffer: u64, offset: u64) -> u64 = "payload_view";
+
+    fn reuse_profile(saved: bool, has_opener: bool, navigation: [u8]) -> bool = "reuse_profile";
+    fn valid_scope(profile: u64, bundle: u64, revision: u64) -> bool = "valid_scope";
+    fn enqueue(state: u64) -> u64 = "enqueue";
+    fn queued_ticket(state: u64) -> u64 = "queued_ticket";
+    fn complete(state: u64) -> u64 = "complete";
+    fn first_ticket(state: u64) -> u64 = "first_ticket";
+    fn code_unit(value: u64, index: u64) -> u64 = "code_unit";
+    fn concat(left: u64, right: u64) -> u64 = "concat";
+    fn same_field(left: u64, right: u64, key: [u8]) -> bool = "same_field";
+    fn map_get(table: u64, key: u64) -> u64 = "map_get";
+    fn session_get(key: [u8]) -> u64 = "session_get";
+    fn session_set(key: [u8], value: u64) -> () = "session_set";
+    fn has_opener() -> bool = "has_opener";
+    fn navigation_type() -> u64 = "navigation_type";
+    fn random_uuid() -> u64 = "random_uuid";
+
+    fn text(value: [u8]) -> u64 = "text";
+    fn is_text(value: u64, name: [u8]) -> bool = "is_text";
+    fn truth(value: u64) -> bool = "truth";
+    fn is_array(value: u64) -> bool = "is_array";
+    fn is_string(value: u64) -> bool = "is_string";
+    fn is_boolean(value: u64) -> bool = "is_boolean";
+    fn is_integer(value: u64) -> bool = "is_integer";
+    fn is_date(value: u64) -> bool = "is_date";
+    fn integer(value: u64) -> u64 = "integer";
+    fn stringify(value: u64) -> u64 = "stringify";
+    fn array() -> u64 = "array";
+    fn object() -> u64 = "object";
+    fn new_map() -> u64 = "new_map";
+    fn map_has(table: u64, key: u64) -> bool = "map_has";
+    fn map_set(table: u64, key: u64, value: u64) -> () = "map_set";
+    fn map_delete(table: u64, key: u64) -> () = "map_delete";
+    fn entries(list: u64) -> u64 = "entries";
+    fn prop(ref: u64, key: [u8]) -> u64 = "prop";
+    fn put(ref: u64, key: [u8], value: u64) -> () = "put";
+    fn number(ref: u64, key: [u8]) -> u64 = "number";
+    fn put_number(ref: u64, key: [u8], n: u64) -> () = "put_number";
+    fn append(list: u64, value: u64) -> () = "append";
+    fn replace(list: u64, index: u64, value: u64) -> () = "replace";
+    fn item(list: u64, index: u64) -> u64 = "item";
+    fn size(list: u64) -> u64 = "size";
+    fn slice(bytes: u64, start: u64, end: u64) -> u64 = "slice";
+    fn invoke0(owner: u64, method: [u8]) -> u64 = "invoke0";
+    fn valid_slice(start: u64, end: u64, total: u64) -> bool = "valid_slice";
+    fn is_null(value: u64) -> bool = "is_null";
+    fn is_finite(value: u64) -> bool = "is_finite";
+    fn negative_zero(value: u64) -> bool = "negative_zero";
+    fn is_object(value: u64) -> bool = "is_object";
+    fn is_map(value: u64) -> bool = "is_map";
+    fn is_bytes(value: u64) -> bool = "is_bytes";
+    fn is_buffer(value: u64) -> bool = "is_buffer";
+    fn is_number(value: u64) -> bool = "is_number";
+    fn is_bigint(value: u64) -> bool = "is_bigint";
+    fn has_slot(list: u64, index: u64) -> bool = "has_slot";
+    fn null_ref() -> u64 = "null_ref";
+    fn numeric(value: u64) -> u64 = "numeric";
+    fn date_value(value: u64) -> u64 = "date_value";
+    fn bigint_value(value: u64) -> u64 = "bigint_value";
+    fn number_value(value: u64) -> u64 = "number_value";
+    fn bytes_view(buffer: u64) -> u64 = "bytes_view";
+    fn object_entries(value: u64) -> u64 = "object_entries";
+    fn mark() -> u64 = "mark";
+    fn reset(pos: u64) -> () = "reset";
+    fn fail(kind: u64, message: [u8]) -> () = "fail";
+}
+
+const U64_MAX: u64 = 18446744073709551615u64
+const MAX_SAFE_INT: u64 = 9007199254740991u64
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+fn pair(a: u64, b: u64) -> u64 needs { Host } {
+    let list = Host.array();
+    Host.append(list, a);
+    Host.append(list, b);
+    list
+}
+
+fn is_plain(v: u64) -> bool needs { Host } {
+    Host.is_null(v) || Host.is_string(v) || Host.is_boolean(v) ||
+        (Host.is_finite(v) && !Host.negative_zero(v))
+}
+
+fn is_pair(v: u64) -> bool needs { Host } {
+    Host.is_array(v) && Host.size(v) == 2u64
+}
+
+fn is_index(v: u64) -> bool needs { Host } {
+    Host.is_integer(v) && Host.numeric(v) <= MAX_SAFE_INT
+}
+
+fn tagged(v: u64, name: [u8]) -> bool needs { Host } {
+    Host.is_text(Host.item(v, 0u64), name)
+}
+
+fn assign(state: u64, value: u64) needs { Host } {
+    Host.replace(Host.prop(state, "target"), Host.number(state, "slot"), value)
+}
+
+fn build_map(list: u64) -> u64 needs { Host } {
+    let result = Host.new_map();
+    let saved = Host.mark();
+    let n = Host.size(list);
+    for i in 0..n {
+        Host.reset(saved);
+        let row = Host.item(list, i);
+        Host.map_set(result, Host.item(row, 0u64), Host.item(row, 1u64));
+    }
+    Host.reset(saved);
+    result
+}
+
+fn binary(value: u64, state: u64, buffer: bool) -> u64 needs { Host } {
+    let data = if buffer { Host.bytes_view(value) } else { value };
+    let start = Host.number(state, "length");
+    let end = sat_add(start, Host.size(data));
+    Host.append(Host.prop(state, "chunks"), data);
+    Host.put_number(state, "length", end);
+    let result = pair(Host.text(if buffer { "buffer" } else { "bytes" }), Host.integer(start));
+    Host.append(result, Host.integer(end));
+    result
+}
+
+fn special(value: u64, state: u64) -> u64 needs { Host } {
+    if Host.is_bytes(value) || Host.is_buffer(value) {
+        binary(value, state, Host.is_buffer(value))
+    } else {
+        if Host.is_number(value) {
+            pair(Host.text("number"),
+                if Host.negative_zero(value) { Host.text("-0") } else { Host.stringify(value) })
+        } else {
+            if Host.is_bigint(value) {
+                pair(Host.text("integer"), Host.stringify(value))
+            } else {
+                if Host.is_date(value) {
+                    pair(Host.text("date"), Host.invoke0(value, "toISOString"))
+                } else {
+                    Host.fail(1u64, "Unsupported guest storage value.");
+                    0u64
+                }
+            }
+        }
+    }
+}
+
+// Kind 0 is an array or root wrapper, 1 is an object, 2 is a Map.
+// Decoding may reuse the private JSON tree. Encoding never writes
+// into an input collection, even when the same value appears twice.
+fn visit(owner: u64, state: u64, pending: u64, active: u64, tag: [u8], kind: u64, writing: bool) needs { Host } {
+    if writing {
+        if Host.map_has(active, owner) { Host.fail(1u64, "Cyclic guest storage value.") }
+        let list = if kind == 1u64 { Host.object_entries(owner) } else { Host.array() };
+        let end: u64 = if kind == 0u64 {
+            Host.size(owner)
+        } else {
+            if kind == 1u64 { Host.size(list) } else { 0u64 }
+        };
+        let iter = if kind == 2u64 { Host.invoke0(owner, "entries") } else { 0u64 };
+        assign(state, pair(Host.text(tag), list));
+        Host.map_set(active, owner, owner);
+        let frame = Host.object();
+        Host.put(frame, "owner", owner);
+        Host.put(frame, "list", list);
+        if iter != 0u64 { Host.put(frame, "entries", iter) }
+        Host.put_number(frame, "kind", kind);
+        Host.put(frame, "target", Host.prop(state, "target"));
+        Host.put_number(frame, "slot", Host.number(state, "slot"));
+        Host.put_number(frame, "next", 0u64);
+        Host.put_number(frame, "end", end);
+        Host.append(pending, frame)
+    } else {
+        let list = Host.item(owner, 1u64);
+        if !Host.is_array(list) { Host.fail(0u64, "Unknown guest storage format.") }
+        assign(state, list);
+        if Host.map_has(active, owner) { Host.fail(1u64, "Cyclic guest storage value.") }
+        Host.map_set(active, owner, owner);
+        let n = Host.size(list);
+        let frame = Host.object();
+        Host.put(frame, "owner", owner);
+        Host.put(frame, "list", list);
+        Host.put_number(frame, "kind", kind);
+        Host.put(frame, "target", Host.prop(state, "target"));
+        Host.put_number(frame, "slot", Host.number(state, "slot"));
+        Host.put_number(frame, "next", 0u64);
+        Host.put_number(frame, "end", if kind == 2u64 { sat_add(n, n) } else { n });
+        Host.append(pending, frame)
+    }
+}
+
+fn write_child(value: u64, state: u64, pending: u64, active: u64) needs { Host } {
+    if value == 0u64 {
+        let tag = Host.array();
+        Host.append(tag, Host.text("undefined"));
+        assign(state, tag)
+    } else {
+        if Host.is_array(value) {
+            visit(value, state, pending, active, "array", 0u64, true)
+        } else {
+            if Host.is_map(value) {
+                visit(value, state, pending, active, "map", 2u64, true)
+            } else {
+                if Host.is_object(value) {
+                    visit(value, state, pending, active, "object", 1u64, true)
+                } else {
+                    assign(state, special(value, state))
+                }
+            }
+        }
+    }
+}
+
+fn read_binary(tuple: u64, payload: u64, buffer: bool) -> u64 needs { Host } {
+    let start = Host.item(tuple, 1u64);
+    let end = Host.item(tuple, 2u64);
+    if !is_index(start) || !is_index(end) ||
+        !Host.valid_slice(Host.numeric(start), Host.numeric(end), Host.size(payload)) {
+        Host.fail(0u64, "Invalid guest storage slice.")
+    }
+    let data = Host.slice(payload, Host.numeric(start), Host.numeric(end));
+    if buffer { Host.prop(data, "buffer") } else { data }
+}
+
+fn read_child(value: u64, state: u64, pending: u64, active: u64) needs { Host } {
+    let list = tagged(value, "array");
+    let dict = !list && tagged(value, "object");
+    let map = !list && !dict && tagged(value, "map");
+    if list || dict || map {
+        visit(value, state, pending, active, "",
+            if list { 0u64 } else { if dict { 1u64 } else { 2u64 } }, false)
+    } else {
+        let first = Host.item(value, 1u64);
+        let result: u64 = if tagged(value, "undefined") {
+            0u64
+        } else {
+            if tagged(value, "number") {
+                Host.number_value(first)
+            } else {
+                if tagged(value, "integer") {
+                    Host.bigint_value(first)
+                } else {
+                    if tagged(value, "date") {
+                        Host.date_value(first)
+                    } else {
+                        if tagged(value, "bytes") || tagged(value, "buffer") {
+                            read_binary(value, Host.prop(state, "data"), tagged(value, "buffer"))
+                        } else {
+                            Host.fail(0u64, "Unknown guest storage format.");
+                            0u64
+                        }
+                    }
+                }
+            }
+        };
+        assign(state, result)
+    }
+}
+
+// Keep references on the per-call stack, recycling temporary handles
+// between children. Read each array slot only when traversal reaches it.
+// Returns 0 to keep scanning this frame, 1 after dispatching a child,
+// and 2 after finalizing and popping the current frame.
+fn step_slot(state: u64, pending: u64, active: u64, frame: u64, list: u64, owner: u64,
+    iter: u64, kind: u64, inner: u64, writing: bool) -> u64 needs { Host } {
+    Host.reset(inner);
+    let cur = Host.number(frame, "next");
+    let end = Host.number(frame, "end");
+    let paired = kind != 0u64;
+    let is_map_frame = kind == 2u64;
+    let ready: bool = if cur < end {
+        true
+    } else {
+        if iter == 0u64 {
+            false
+        } else {
+            let row = Host.invoke0(iter, "next");
+            if Host.truth(Host.prop(row, "done")) {
+                false
+            } else {
+                let entry = Host.prop(row, "value");
+                if !is_pair(entry) { Host.fail(0u64, "Invalid guest storage entry.") }
+                Host.append(list, pair(Host.item(entry, 0u64), Host.item(entry, 1u64)));
+                Host.put_number(frame, "end", sat_add(end, 2u64));
+                true
+            }
+        }
+    };
+    if !ready {
+        if !writing && paired {
+            let built = if is_map_frame { build_map(list) } else { Host.entries(list) };
+            Host.replace(Host.prop(frame, "target"), Host.number(frame, "slot"), built)
+        }
+        if owner != 0u64 { Host.map_delete(active, owner) }
+        let popped = Host.invoke0(pending, "pop");
+        2u64
+    } else {
+        Host.put_number(frame, "next", sat_add(cur, 1u64));
+        let target = if paired {
+            Host.item(list, if is_map_frame { cur / 2u64 } else { cur })
+        } else {
+            list
+        };
+        if paired && !is_pair(target) { Host.fail(0u64, "Invalid guest storage entry.") }
+        let slot = if paired {
+            if is_map_frame { cur & 1u64 } else { 1u64 }
+        } else {
+            cur
+        };
+        if writing && !paired && owner != 0u64 && !Host.has_slot(owner, cur) {
+            Host.append(list, Host.null_ref());
+            0u64
+        } else {
+            let child: u64 = if writing && !paired && owner != 0u64 {
+                let v = Host.item(owner, cur);
+                Host.append(list, v);
+                v
+            } else {
+                Host.item(target, slot)
+            };
+            if if writing { is_plain(child) } else { !Host.is_array(child) } {
+                0u64
+            } else {
+                Host.put(state, "target", target);
+                Host.put_number(state, "slot", slot);
+                if writing {
+                    write_child(child, state, pending, active)
+                } else {
+                    read_child(child, state, pending, active)
+                };
+                1u64
+            }
+        }
+    }
+}
+
+fn step(state: u64, pending: u64, active: u64, saved: u64, writing: bool) -> bool needs { Host } {
+    Host.reset(saved);
+    let depth = Host.size(pending);
+    if depth == 0u64 {
+        false
+    } else {
+        let frame = Host.item(pending, sat_sub(depth, 1u64));
+        let list = Host.prop(frame, "list");
+        let owner = Host.prop(frame, "owner");
+        let iter = Host.prop(frame, "entries");
+        let kind = Host.number(frame, "kind");
+        let inner = Host.mark();
+        while step_slot(state, pending, active, frame, list, owner, iter, kind, inner, writing) == 0u64 { }
+        true
+    }
+}
+
+fn transform(value: u64, state: u64, writing: bool) -> u64 needs { Host } {
+    let pending = Host.array();
+    let active = Host.new_map();
+    let root = Host.array();
+    Host.append(root, value);
+    let frame = Host.object();
+    Host.put(frame, "list", root);
+    Host.put_number(frame, "kind", 0u64);
+    Host.put_number(frame, "next", 0u64);
+    Host.put_number(frame, "end", 1u64);
+    Host.append(pending, frame);
+    let saved = Host.mark();
+    while step(state, pending, active, saved, writing) { }
+    Host.reset(saved);
+    Host.item(root, 0u64)
+}
+
+// Prefix and header use the original little-endian length and UTF-8 JSON.
+// Leave raw chunks in the host and copy only the bytes of each visible view.
+@export("encode")
+pub fn encode(input: u64) -> u64 needs { Host } {
+    let state = Host.object();
+    let chunks = Host.array();
+    Host.put(state, "chunks", chunks);
+    Host.put_number(state, "length", 0u64);
+    let root = transform(input, state, true);
+    let header = Host.utf8_encode(Host.json_text(root));
+    let n = Host.size(header);
+    let total = Host.record_size(n, Host.number(state, "length"));
+    if total == 0u64 { Host.fail(2u64, "Invalid guest storage record size.") }
+    let result = Host.allocate(total, n);
+    Host.write_bytes(result, 4u64, header);
+    let saved = Host.mark();
+    let offset = Host.payload_offset(n);
+    let count = Host.size(chunks);
+    for i in 0..count {
+        Host.reset(saved);
+        let bytes = Host.item(chunks, i);
+        Host.write_bytes(result, offset, bytes);
+        offset = sat_add(offset, Host.size(bytes));
+    }
+    Host.reset(saved);
+    if offset != total { Host.fail(2u64, "Invalid guest storage record size.") }
+    result
+}
+
+@export("decode")
+pub fn decode(buffer: u64) -> u64 needs { Host } {
+    let length = Host.number(buffer, "byteLength");
+    if length < 4u64 { Host.fail(0u64, "Invalid guest storage header.") }
+    let header_len = Host.read_length(buffer);
+    let offset = Host.payload_offset(header_len);
+    if offset == 0u64 || offset > length { Host.fail(0u64, "Invalid guest storage header.") }
+    let state = Host.object();
+    Host.put(state, "data", Host.payload_view(buffer, offset));
+    transform(Host.read_header(buffer, header_len), state, false)
+}
+
+// Tab profile reuse, scope identity, field validation, AES-GCM parameters
+// and per-scope FIFO scheduling for encrypted guest storage.
+fn valid_field_ref(name: u64) -> bool needs { Host } {
+    let n: u64 = if Host.is_string(name) { Host.size(name) } else { 0u64 };
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0..n {
+        let c = Host.code_unit(name, i);
+        let lower = c >= 97u64 && c <= 122u64;
+        let rest = i > 0u64 && ((c >= 65u64 && c <= 90u64) ||
+            (c >= 48u64 && c <= 57u64) || c == 95u64);
+        if !(lower || rest) { return false }
+    }
+    true
+}
+
+fn check_field(name: u64) needs { Host } {
+    if !valid_field_ref(name) { Host.fail(1u64, "Invalid guest storage field.") }
+}
+
+@export("profile_id")
+pub fn profile_id(cached: u64) -> u64 needs { Host } {
+    if cached != 0u64 {
+        cached
+    } else {
+        let saved = Host.session_get("web-sim.profile");
+        let opener = Host.has_opener();
+        let nav = if opener && Host.is_text(Host.navigation_type(), "navigate") {
+            "navigate"
+        } else {
+            ""
+        };
+        if Host.reuse_profile(Host.truth(saved), opener, nav) {
+            saved
+        } else {
+            let id = Host.random_uuid();
+            Host.session_set("web-sim.profile", id);
+            id
+        }
+    }
+}
+
+@export("scope_identity")
+pub fn scope_identity(profile: u64, app: u64) -> u64 needs { Host } {
+    let bundle = Host.prop(app, "bundle");
+    let revision = Host.prop(app, "revision");
+    let p: u64 = if Host.is_string(profile) { Host.size(profile) } else { 0u64 };
+    let b: u64 = if Host.is_string(bundle) { Host.size(bundle) } else { 0u64 };
+    let r: u64 = if Host.is_string(revision) { Host.size(revision) } else { 0u64 };
+    if !Host.valid_scope(p, b, r) {
+        Host.fail(1u64, "Guest storage needs a profile, bundle and build revision.")
+    }
+    let parts = Host.array();
+    Host.append(parts, profile);
+    Host.append(parts, bundle);
+    Host.append(parts, revision);
+    Host.json_text(parts)
+}
+
+@export("default_fields")
+pub fn default_fields() -> u64 needs { Host } {
+    let list = Host.array();
+    Host.append(list, Host.text("preferences"));
+    Host.append(list, Host.text("files"));
+    Host.append(list, Host.text("keychain"));
+    list
+}
+
+@export("validate_fields")
+pub fn validate_fields(names: u64) -> () needs { Host } {
+    let saved = Host.mark();
+    let count = Host.size(names);
+    for i in 0..count {
+        Host.reset(saved);
+        check_field(Host.item(names, i));
+    }
+    Host.reset(saved)
+}
+
+@export("prepare_save")
+pub fn prepare_save(patch: u64) -> u64 needs { Host } {
+    let rows = Host.object_entries(patch);
+    let updates = Host.array();
+    let saved = Host.mark();
+    let count = Host.size(rows);
+    for i in 0..count {
+        Host.reset(saved);
+        let row = Host.item(rows, i);
+        let field = Host.item(row, 0u64);
+        check_field(field);
+        let bytes = encode(Host.item(row, 1u64));
+        Host.append(updates, pair(field, bytes));
+    }
+    Host.reset(saved);
+    updates
+}
+
+@export("check_generation")
+pub fn check_generation(record: u64, active: u64) -> () needs { Host } {
+    if !Host.same_field(record, active, "generation") {
+        Host.fail(0u64, "Guest storage was reset. Reopen the app.")
+    }
+}
+
+@export("cipher_params")
+pub fn cipher_params(identity: u64, field: u64, iv: u64) -> u64 needs { Host } {
+    let params = Host.object();
+    Host.put(params, "name", Host.text("AES-GCM"));
+    Host.put(params, "iv", iv);
+    Host.put(params, "additionalData",
+        Host.utf8_encode(Host.concat(Host.concat(identity, Host.text("/")), field)));
+    params
+}
+
+@export("queue_enter")
+pub fn queue_enter(queues: u64, scope: u64) -> u64 needs { Host } {
+    let existing = Host.map_get(queues, scope);
+    let queue = if existing != 0u64 {
+        existing
+    } else {
+        let created = Host.object();
+        Host.put_number(created, "state", 0u64);
+        Host.map_set(queues, scope, created);
+        created
+    };
+    let next = Host.enqueue(Host.number(queue, "state"));
+    if next == 0u64 { Host.fail(2u64, "Guest storage queue full.") }
+    Host.put_number(queue, "state", next);
+    Host.queued_ticket(next)
+}
+
+@export("queue_wait")
+pub fn queue_wait(queues: u64, scope: u64, ticket: u64, resolve: u64) -> () needs { Host } {
+    let queue = Host.map_get(queues, scope);
+    let existing = Host.prop(queue, "waiting");
+    let waiting = if existing != 0u64 {
+        existing
+    } else {
+        let created = Host.new_map();
+        Host.put(queue, "waiting", created);
+        created
+    };
+    Host.map_set(waiting, ticket, resolve)
+}
+
+@export("queue_leave")
+pub fn queue_leave(queues: u64, scope: u64) -> u64 needs { Host } {
+    let queue = Host.map_get(queues, scope);
+    let next = Host.complete(Host.number(queue, "state"));
+    Host.put_number(queue, "state", next);
+    if next == 0u64 {
+        Host.map_delete(queues, scope);
+        0u64
+    } else {
+        let waiting = Host.prop(queue, "waiting");
+        let ticket = Host.integer(Host.first_ticket(next));
+        let wake = Host.map_get(waiting, ticket);
+        Host.map_delete(waiting, ticket);
+        wake
+    }
+}

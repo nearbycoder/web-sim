@@ -1,0 +1,543 @@
+// Minimal HTTP/1.1 parsing and response helpers for the native Blood server.
+namespace server.http;
+
+pub struct Request {
+    pub method: str
+    pub target: str
+    pub path_raw: str
+    pub path: str
+    pub query: str
+    pub version: str
+    pub headers: str
+    pub body: Vec<u8>
+    pub keep_alive: bool
+}
+
+pub enum Parsed {
+    NeedMore
+    Done { request: Request, consumed: u64 }
+    Bad
+    TooLarge
+}
+
+fn find_header_end(data: [u8]) -> u64 {
+    let n = data.len();
+    if n < 4u64 { return n }
+    let limit = n - 4u64;
+    let i = 0u64;
+    while i <= limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return i
+        };
+        i = i + 1u64;
+    };
+    n
+}
+
+fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { (c - 65u8) + 97u8 } else { c }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len());
+    let i = 0u64;
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)));
+        i = i + 1u64;
+    };
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn bytes_to_str(bytes: [u8]) -> str {
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+fn hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i32() }
+    else if c >= 65u8 && c <= 70u8 { ((c - 65u8) + 10u8).to_i32() }
+    else if c >= 97u8 && c <= 102u8 { ((c - 97u8) + 10u8).to_i32() }
+    else { -1i32 }
+}
+
+pub fn decode_component(input: str, plus_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len());
+    let i = 0u64;
+    while i < input.len() {
+        let c = input.byte(i);
+        if plus_space && c == 43u8 {
+            out.push_byte(32u8);
+            i = i + 1u64;
+        } else if c == 37u8 && i + 2u64 < input.len() {
+            let hi = hex_nibble(input.byte(i + 1u64));
+            let lo = hex_nibble(input.byte(i + 2u64));
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push_byte((hi * 16 + lo).to_u8());
+                i = i + 3u64;
+            } else {
+                out.push_byte(c);
+                i = i + 1u64;
+            }
+        } else {
+            out.push_byte(c);
+            i = i + 1u64;
+        }
+    };
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+fn eq_ci(a: str, lower_b: str) -> bool {
+    if a.len() != lower_b.len() { return false }
+    let i = 0u64;
+    while i < a.len() {
+        if ascii_lower_byte(a.byte(i)) != lower_b.byte(i) { return false }
+        i = i + 1u64;
+    };
+    true
+}
+
+fn contains_ci_lower(hay: str, lower_needle: str) -> bool {
+    if lower_needle.is_empty() { return true }
+    if lower_needle.len() > hay.len() { return false }
+    let limit = hay.len() - lower_needle.len();
+    let i = 0u64;
+    while i <= limit {
+        let same = true;
+        let j = 0u64;
+        while j < lower_needle.len() {
+            if ascii_lower_byte(hay.byte(i + j)) != lower_needle.byte(j) {
+                same = false;
+                j = lower_needle.len();
+            } else {
+                j = j + 1u64;
+            }
+        };
+        if same { return true }
+        i = i + 1u64;
+    };
+    false
+}
+
+pub fn header_value(headers: str, lower_name: str) -> str {
+    let lines = headers.split("\r\n");
+    let i = 1u64;
+    while i < lines.len() {
+        let line = lines[i];
+        let colon = line.find(":") ?? line.len();
+        if colon < line.len() {
+            let name = line[0..colon].trim();
+            if eq_ci(name, lower_name) {
+                return line[colon + 1u64..line.len()].trim().clone()
+            }
+        };
+        i = i + 1u64;
+    };
+    ""
+}
+
+pub fn query_value(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts = query.split("&");
+    let i = 0u64;
+    while i < parts.len() {
+        let part = parts[i];
+        let eq = part.find("=") ?? part.len();
+        let name = decode_component(part[0..eq].clone(), true);
+        if name == key {
+            if eq < part.len() {
+                return .Some(decode_component(part[eq + 1u64..part.len()].clone(), true))
+            };
+            return .Some("".clone())
+        };
+        i = i + 1u64;
+    };
+    .None
+}
+
+pub fn query_u64(query: str, key: str, fallback: u64) -> u64 {
+    if query_value(query, key) is .Some(text) {
+        try { std.num.parse_u64(text.trim())? } catch { _ => fallback }
+    } else {
+        fallback
+    }
+}
+
+fn strip_origin(target: str) -> str {
+    if target.starts_with("http://") {
+        let rest = target[7..target.len()].clone();
+        let slash = rest.find("/") ?? rest.len();
+        if slash < rest.len() { return rest[slash..rest.len()].clone() }
+        return "/".clone()
+    };
+    if target.starts_with("https://") {
+        let rest = target[8..target.len()].clone();
+        let slash = rest.find("/") ?? rest.len();
+        if slash < rest.len() { return rest[slash..rest.len()].clone() }
+        return "/".clone()
+    };
+    target.clone()
+}
+
+fn path_segments_safe(path: str) -> bool {
+    let i = 0u64;
+    while i < path.len() {
+        if path.byte(i) == 0u8 || path.byte(i) == 92u8 { return false }
+        i = i + 1u64;
+    };
+    let segments = path.split("/");
+    let j = 0u64;
+    while j < segments.len() {
+        let seg = segments[j];
+        if seg == ".." || seg == "." { return false }
+        j = j + 1u64;
+    };
+    true
+}
+
+pub fn path_is_safe(raw: str, decoded: str) -> bool {
+    if raw.contains("\\") { return false }
+    if !path_segments_safe(decoded) { return false }
+    let twice = decode_component(decoded.clone(), false);
+    if twice != decoded && !path_segments_safe(twice) { return false }
+    true
+}
+
+
+enum ChunkedResult {
+    NeedMore
+    Bad
+    Done { body: Vec<u8>, consumed: u64 }
+}
+
+fn find_crlf(data: [u8], from: u64) -> u64 {
+    let n = data.len();
+    if from + 1u64 >= n { return n }
+    let limit = n - 2u64;
+    let pos = from;
+    while pos <= limit {
+        if data[pos] == 13u8 && data[pos + 1u64] == 10u8 { return pos }
+        pos = pos + 1u64;
+    };
+    n
+}
+
+fn parse_hex_text(text: str) -> Option<u64> {
+    let value = 0u64;
+    if text.is_empty() { return .None }
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        let d = hex_nibble(c);
+        if d < 0i32 { return .None }
+        value = value * 16u64 + d.to_u64();
+        if value > 16777216u64 { return .None }
+        i = i + 1u64;
+    };
+    .Some(value)
+}
+
+fn decode_chunked_body(data: [u8], body_at: u64) -> ChunkedResult {
+    let out = Vec.new<u8>();
+    let pos = body_at;
+    loop {
+        let line_end = find_crlf(data, pos);
+        if line_end + 1u64 >= data.len() {
+            if data.len() - body_at > 16777216u64 { return .Bad }
+            return .NeedMore
+        };
+        let raw_line = bytes_to_str(data[pos..line_end]);
+        let semi = raw_line.find(";") ?? raw_line.len();
+        let size_text = raw_line[0..semi].trim();
+        let chunk_size = match parse_hex_text(size_text.clone()) {
+            .Some(n) => n,
+            .None => return .Bad,
+        };
+        pos = line_end + 2u64;
+        if chunk_size == 0u64 {
+            // Consume optional trailer headers until an empty line.
+            if pos + 1u64 < data.len() && data[pos] == 13u8 && data[pos + 1u64] == 10u8 {
+                return .Done { body: out, consumed: pos + 2u64 }
+            };
+            // Trailer headers: scan for CRLFCRLF from pos.
+            let mut_end = data.len();
+            let scan = pos;
+            while scan + 3u64 < data.len() {
+                if data[scan] == 13u8 && data[scan + 1u64] == 10u8 && data[scan + 2u64] == 13u8 && data[scan + 3u64] == 10u8 {
+                    mut_end = scan + 4u64;
+                    break;
+                };
+                scan = scan + 1u64;
+            };
+            if mut_end == data.len() { return .NeedMore }
+            return .Done { body: out, consumed: mut_end }
+        };
+        if chunk_size > 16777216u64 { return .Bad }
+        if pos + chunk_size + 2u64 > data.len() { return .NeedMore }
+        out.push_bytes(data[pos..pos + chunk_size]);
+        if data[pos + chunk_size] != 13u8 || data[pos + chunk_size + 1u64] != 10u8 { return .Bad }
+        pos = pos + chunk_size + 2u64;
+    }
+}
+
+fn parse_request_slice(data: [u8]) -> Parsed {
+    let header_end = find_header_end(data);
+    if header_end >= data.len() {
+        if data.len() > 65536u64 { return .TooLarge }
+        return .NeedMore
+    };
+    if header_end > 65536u64 { return .TooLarge }
+    let headers = bytes_to_str(data[0..header_end]);
+    if headers.is_empty() { return .Bad }
+    let lines = headers.split("\r\n");
+    if lines.len() == 0u64 { return .Bad }
+    let parts = lines[0].split(" ");
+    if parts.len() < 3u64 { return .Bad }
+    let method = parts[0].trim().clone();
+    let target = parts[1].trim().clone();
+    let version = parts[2].trim().clone();
+    if method.is_empty() || target.is_empty() { return .Bad }
+    let body_at = header_end + 4u64;
+    let transfer = header_value(headers, "transfer-encoding");
+    let chunked = contains_ci_lower(transfer, "chunked");
+    let body = Vec.new<u8>();
+    let total = 0u64;
+    if chunked {
+        match decode_chunked_body(data, body_at) {
+            .NeedMore => return .NeedMore,
+            .Bad => return .Bad,
+            .Done { body: decoded, consumed } => {
+                body = decoded;
+                total = consumed;
+            }
+        }
+    } else {
+        let cl_text = header_value(headers, "content-length");
+        let content_length = if cl_text.is_empty() {
+            0u64
+        } else {
+            try { std.num.parse_u64(cl_text.trim())? } catch { _ => return .Bad }
+        };
+        if content_length > 16777216u64 { return .TooLarge }
+        total = body_at + content_length;
+        if total > data.len() { return .NeedMore }
+        if content_length > 0u64 { body.push_bytes(data[body_at..total]) }
+    };
+    let origin_form = strip_origin(target);
+    let hash_at = origin_form.find("#") ?? origin_form.len();
+    let without_fragment = origin_form[0..hash_at].clone();
+    let qpos = without_fragment.find("?") ?? without_fragment.len();
+    let path_raw = without_fragment[0..qpos].clone();
+    let query = if qpos < without_fragment.len() {
+        without_fragment[qpos + 1u64..without_fragment.len()].clone()
+    } else { "" };
+    let path = decode_component(path_raw.clone(), false);
+    let connection = header_value(headers, "connection");
+    let is_11 = version.contains("1.1");
+    let keep_alive = if is_11 {
+        !contains_ci_lower(connection, "close")
+    } else {
+        contains_ci_lower(connection, "keep-alive")
+    };
+    .Done {
+        request: Request {
+            method,
+            target,
+            path_raw,
+            path,
+            query,
+            version,
+            headers,
+            body,
+            keep_alive,
+        },
+        consumed: total,
+    }
+}
+
+pub fn read_request(mut inbox: std.bytes.Bytes) -> Parsed {
+    let result = parse_request_slice(inbox.view_of());
+    match result {
+        .Done { request, consumed } => {
+            inbox.consume(consumed);
+            .Done { request, consumed }
+        }
+        .NeedMore => .NeedMore,
+        .Bad => .Bad,
+        .TooLarge => .TooLarge,
+    }
+}
+
+pub fn status_reason(status: u64) -> str {
+    if status == 200u64 { return "OK" }
+    if status == 201u64 { return "Created" }
+    if status == 202u64 { return "Accepted" }
+    if status == 204u64 { return "No Content" }
+    if status == 301u64 { return "Moved Permanently" }
+    if status == 302u64 { return "Found" }
+    if status == 304u64 { return "Not Modified" }
+    if status == 400u64 { return "Bad Request" }
+    if status == 401u64 { return "Unauthorized" }
+    if status == 403u64 { return "Forbidden" }
+    if status == 404u64 { return "Not Found" }
+    if status == 405u64 { return "Method Not Allowed" }
+    if status == 408u64 { return "Request Timeout" }
+    if status == 409u64 { return "Conflict" }
+    if status == 413u64 { return "Payload Too Large" }
+    if status == 414u64 { return "URI Too Long" }
+    if status == 415u64 { return "Unsupported Media Type" }
+    if status == 431u64 { return "Request Header Fields Too Large" }
+    if status == 500u64 { return "Internal Server Error" }
+    if status == 502u64 { return "Bad Gateway" }
+    if status == 503u64 { return "Service Unavailable" }
+    if status == 504u64 { return "Gateway Timeout" }
+    "OK"
+}
+
+pub fn extension_of(path: str) -> str {
+    let segments = path.split("/");
+    if segments.len() == 0u64 { return "" }
+    let leaf = segments[segments.len() - 1u64];
+    let dot = leaf.find(".") ?? leaf.len();
+    if dot < leaf.len() {
+        ascii_lower(leaf[dot + 1u64..leaf.len()].clone())
+    } else { "" }
+}
+
+pub fn content_type_for(path: str) -> str {
+    let ext = extension_of(path);
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "js" || ext == "mjs" { return "text/javascript; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "json" || ext == "map" { return "application/json; charset=utf-8" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "woff" { return "font/woff" }
+    if ext == "ttf" { return "font/ttf" }
+    if ext == "otf" { return "font/otf" }
+    if ext == "txt" { return "text/plain; charset=utf-8" }
+    if ext == "xml" { return "application/xml" }
+    if ext == "mp4" { return "video/mp4" }
+    if ext == "webm" { return "video/webm" }
+    if ext == "wav" { return "audio/wav" }
+    if ext == "mp3" { return "audio/mpeg" }
+    if ext == "zip" { return "application/zip" }
+    if ext == "apk" { return "application/vnd.android.package-archive" }
+    if ext == "pdf" { return "application/pdf" }
+    "application/octet-stream"
+}
+
+pub fn etag_for(body: [u8]) -> str {
+    let h = std.hash.fnv1a(body);
+    let hex = "0123456789abcdef";
+    let out = std.bytes.Bytes.new();
+    out.push_str("\"");
+    let shift = 60i64;
+    while shift >= 0i64 {
+        let nib = (h >> shift.to_u64()) & 15u64;
+        out.push_byte(hex.byte(nib));
+        shift = shift - 4i64;
+    };
+    out.push_str("\"");
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+@overflow(wrap)
+pub fn uuid_hex(seed: u64, salt: u64) -> str {
+    let h1 = std.hash.mix64(seed ^ (salt * 1099511628211u64));
+    let h2 = std.hash.mix64((seed + 1469598103934665603u64) ^ h1);
+    let hex = "0123456789abcdef";
+    let out = std.bytes.Bytes.new();
+    let i = 0u64;
+    while i < 12u64 {
+        let v = if i < 8u64 {
+            (h1 >> ((7u64 - i) * 8u64)) & 255u64
+        } else {
+            (h2 >> ((11u64 - i) * 8u64)) & 255u64
+        };
+        let hi = (v >> 4u64) & 15u64;
+        let lo = v & 15u64;
+        out.push_byte(hex.byte(hi));
+        out.push_byte(hex.byte(lo));
+        i = i + 2u64;
+    };
+    try { out.to_str()? } catch { std.Malformed { .. } => "000000000000" }
+}
+
+pub fn json_escape_into(mut out: std.bytes.Bytes, text: str) {
+    let i = 0u64;
+    while i < text.len() {
+        let c = text.byte(i);
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else if c < 32u8 {
+            let hex = "0123456789abcdef";
+            out.push_str("\\u00");
+            out.push_byte(hex.byte(((c >> 4u8) & 15u8).to_u64()));
+            out.push_byte(hex.byte((c & 15u8).to_u64()));
+        } else { out.push_byte(c) };
+        i = i + 1u64;
+    };
+}
+
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64);
+    out.push_str("\"");
+    json_escape_into(mut out, text);
+    out.push_str("\"");
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+fn append_standard_headers(mut out: std.bytes.Bytes) {
+    out.push_str("Cross-Origin-Opener-Policy: same-origin\r\n");
+    out.push_str("Cross-Origin-Embedder-Policy: require-corp\r\n");
+    out.push_str("X-Content-Type-Options: nosniff\r\n");
+    out.push_str("Referrer-Policy: no-referrer\r\n");
+}
+
+pub fn build_response(status: u64, content_type: str, body: [u8], extra_headers: str, keep_alive: bool, head_only: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 512u64);
+    out.push_str("HTTP/1.1 ${status} ${status_reason(status)}\r\n");
+    if !content_type.is_empty() {
+        out.push_str("Content-Type: ${content_type}\r\n");
+    };
+    if status != 204u64 && status != 304u64 {
+        out.push_str("Content-Length: ${body.len()}\r\n");
+    };
+    if keep_alive {
+        out.push_str("Connection: keep-alive\r\n");
+    } else {
+        out.push_str("Connection: close\r\n");
+    };
+    append_standard_headers(mut out);
+    if !extra_headers.is_empty() { out.push_str(extra_headers) }
+    out.push_str("\r\n");
+    if !head_only && status != 204u64 && status != 304u64 && body.len() > 0u64 {
+        out.push_bytes(body);
+    };
+    out
+}
+
+pub fn json_response(status: u64, body: str, keep_alive: bool) -> std.bytes.Bytes {
+    build_response(status, "application/json; charset=utf-8", std.bytes.of_str(body), "Cache-Control: no-store\r\n", keep_alive, false)
+}
+
+pub fn sse_headers() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64);
+    out.push_str("HTTP/1.1 200 OK\r\n");
+    out.push_str("Content-Type: text/event-stream\r\n");
+    out.push_str("Cache-Control: no-cache\r\n");
+    out.push_str("Connection: keep-alive\r\n");
+    append_standard_headers(mut out);
+    out.push_str("\r\n");
+    out
+}

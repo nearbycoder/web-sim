@@ -1,0 +1,2239 @@
+// Pure zero-unsafe Blood ports of the non-Oil iOS runtime utility logic:
+// image codecs/metadata/pixel transforms, Gregorian calendar and date math,
+// Codable key/base64/date encoding helpers, and pasteboard UTI/MIME storage.
+// Zero host imports. Binary outputs are written to the shared byte workspace
+// at offset 0 and their byte length is returned; clipboard slots live in the
+// upper half of the workspace, so they never overlap output buffers.
+namespace ios_codecs;
+
+const WS_BYTES: u64 = 8388608
+const CLIP_BASE: u64 = 4194304
+const CLIP_MAGIC: u64 = 0x50494c43
+const CLIP_HEADER: u64 = 32
+const CLIP_MAX_ITEMS: u64 = 32
+const CLIP_SLOT_SIZE: u64 = 4096
+const CLIP_UTI_CAP: u64 = 128
+const CLIP_DATA_OFFSET: u64 = 144
+const CLIP_DATA_CAP: u64 = 3952
+
+const FMT_UNKNOWN: u64 = 0
+const FMT_PNG: u64 = 1
+const FMT_JPEG: u64 = 2
+const FMT_BMP: u64 = 3
+const FMT_GIF: u64 = 4
+const FMT_WEBP: u64 = 5
+
+const CAT_NONE: u64 = 0
+const CAT_DATA: u64 = 1
+const CAT_TEXT: u64 = 2
+const CAT_IMAGE: u64 = 3
+const CAT_URL: u64 = 4
+const CAT_MOVIE: u64 = 5
+const CAT_AUDIO: u64 = 6
+const CAT_OTHER: u64 = 7
+
+const MS_SECOND: i64 = 1000i64
+const MS_MINUTE: i64 = 60000i64
+const MS_HOUR: i64 = 3600000i64
+const MS_DAY: i64 = 86400000i64
+const REFERENCE_UNIX_SECONDS: f64 = 978307200.0
+
+@derive(Copy)
+struct ImageMeta {
+    valid: bool,
+    format: u64,
+    width: u64,
+    height: u64,
+    channels: u64,
+    bpc: u64,
+    bpp: u64,
+    alpha: u64,
+}
+
+@derive(Copy)
+struct Civil {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+@derive(Copy)
+struct CivilDateTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    millis: i64,
+}
+
+@overflow(wrap)
+fn be16(data: [u8], at: u64) -> u64 {
+    if at + 1u64 >= data.len() { return 0u64 };
+    (data[at].to_u64() << 8u64) | data[at + 1u64].to_u64()
+}
+
+@overflow(wrap)
+fn le16(data: [u8], at: u64) -> u64 {
+    if at + 1u64 >= data.len() { return 0u64 };
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+@overflow(wrap)
+fn be32(data: [u8], at: u64) -> u64 {
+    if at + 3u64 >= data.len() { return 0u64 };
+    (data[at].to_u64() << 24u64) | (data[at + 1u64].to_u64() << 16u64) |
+        (data[at + 2u64].to_u64() << 8u64) | data[at + 3u64].to_u64()
+}
+
+@overflow(wrap)
+fn le24(data: [u8], at: u64) -> u64 {
+    if at + 2u64 >= data.len() { return 0u64 };
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64)
+}
+
+@overflow(wrap)
+fn le32(data: [u8], at: u64) -> u64 {
+    if at + 3u64 >= data.len() { return 0u64 };
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) |
+        (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+fn le32_signed(data: [u8], at: u64) -> i64 {
+    let u = le32(data, at);
+    if u >= 2147483648u64 { u.to_i64() - 4294967296i64 } else { u.to_i64() }
+}
+
+@overflow(wrap)
+fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+fn bytes_eq_str(data: [u8], target: str) -> bool {
+    if data.len() != target.len() { return false };
+    for i in 0..data.len() {
+        if data[i] != target.byte(i) { return false };
+    };
+    true
+}
+
+fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false };
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false };
+    };
+    true
+}
+
+fn slice_starts(a: [u8], prefix: [u8]) -> bool {
+    if a.len() < prefix.len() { return false };
+    for i in 0..prefix.len() {
+        if a[i] != prefix[i] { return false };
+    };
+    true
+}
+
+fn chunk_is(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if off + 3u64 >= data.len() { return false };
+    data[off] == a && data[off + 1u64] == b && data[off + 2u64] == c && data[off + 3u64] == d
+}
+
+fn write_str(s: str, mut out: [u8]) -> u32 {
+    let n = s.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = s.byte(i) };
+    count.to_u32()
+}
+
+@overflow(wrap)
+fn write_vec(data: Vec<u8>, mut out: [u8]) -> u32 {
+    let n = data.len();
+    let cap = out.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { out[i] = data[i] };
+    count.to_u32()
+}
+
+@overflow(wrap)
+fn copy_vec_to_ws(data: Vec<u8>, mut ws: [u8]) -> u64 {
+    let n = data.len();
+    let cap = ws.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { ws[i] = data[i] };
+    count
+}
+
+@overflow(wrap)
+fn copy_slice_to_ws(data: [u8], mut ws: [u8]) -> u64 {
+    let n = data.len();
+    let cap = ws.len();
+    let count = if n < cap { n } else { cap };
+    for i in 0..count { ws[i] = data[i] };
+    count
+}
+
+fn invalid_meta() -> ImageMeta {
+    ImageMeta {
+        valid: false, format: FMT_UNKNOWN, width: 0u64, height: 0u64,
+        channels: 0u64, bpc: 0u64, bpp: 0u64, alpha: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image format sniffing and header metadata
+
+fn has_png_signature(data: [u8]) -> bool {
+    if data.len() < 8u64 { return false };
+    data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 &&
+        data[4] == 13u8 && data[5] == 10u8 && data[6] == 26u8 && data[7] == 10u8
+}
+
+fn has_gif_signature(data: [u8]) -> bool {
+    if data.len() < 6u64 { return false };
+    data[0] == 71u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 56u8 &&
+        (data[4] == 55u8 || data[4] == 57u8) && data[5] == 97u8
+}
+
+fn has_bmp_signature(data: [u8]) -> bool {
+    data.len() >= 2u64 && data[0] == 66u8 && data[1] == 77u8
+}
+
+fn has_jpeg_signature(data: [u8]) -> bool {
+    data.len() >= 3u64 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8
+}
+
+fn has_webp_signature(data: [u8]) -> bool {
+    data.len() >= 12u64 && chunk_is(data, 0u64, 82u8, 73u8, 70u8, 70u8) &&
+        chunk_is(data, 8u64, 87u8, 69u8, 66u8, 80u8)
+}
+
+@overflow(wrap)
+fn png_channels(color_type: u64) -> u64 {
+    if color_type == 2u64 { 3u64 }
+    else if color_type == 4u64 { 2u64 }
+    else if color_type == 6u64 { 4u64 }
+    else { 1u64 }
+}
+
+@overflow(wrap)
+fn png_meta(data: [u8]) -> ImageMeta {
+    if !has_png_signature(data) || data.len() < 26u64 { return invalid_meta() };
+    if !chunk_is(data, 12u64, 73u8, 72u8, 68u8, 82u8) { return invalid_meta() };
+    let width = be32(data, 16u64);
+    let height = be32(data, 20u64);
+    if width == 0u64 || height == 0u64 { return invalid_meta() };
+    let depth = data[24u64].to_u64();
+    let color = data[25u64].to_u64();
+    if !(color == 0u64 || color == 2u64 || color == 3u64 || color == 4u64 || color == 6u64) {
+        return invalid_meta()
+    };
+    let bpc = if depth == 0u64 { 8u64 } else { depth };
+    let channels = png_channels(color);
+    let alpha = if color == 4u64 || color == 6u64 { 1u64 } else { 0u64 };
+    ImageMeta {
+        valid: true, format: FMT_PNG, width, height, channels, bpc,
+        bpp: channels * bpc, alpha,
+    }
+}
+
+@overflow(wrap)
+fn jpeg_meta(data: [u8]) -> ImageMeta {
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 { return invalid_meta() };
+    let offset = 2u64;
+    while offset + 1u64 < data.len() {
+        if data[offset] != 255u8 { break };
+        while offset < data.len() && data[offset] == 255u8 { offset = offset + 1u64 };
+        if offset >= data.len() { break };
+        let marker = data[offset].to_u64();
+        offset = offset + 1u64;
+        if marker == 217u64 || marker == 218u64 { break };
+        if marker == 216u64 { continue };
+        if (marker >= 208u64 && marker <= 215u64) || marker == 1u64 { continue };
+        if offset + 2u64 > data.len() { break };
+        let seg_len = be16(data, offset);
+        if seg_len < 2u64 || offset + seg_len > data.len() { break };
+        let is_sof = marker == 192u64 || marker == 193u64 || marker == 194u64 ||
+            marker == 195u64 || marker == 197u64 || marker == 198u64 ||
+            marker == 199u64 || marker == 201u64 || marker == 202u64 ||
+            marker == 203u64 || marker == 205u64 || marker == 206u64 ||
+            marker == 207u64;
+        if is_sof && seg_len >= 8u64 {
+            let precision = data[offset + 2u64].to_u64();
+            let height = be16(data, offset + 3u64);
+            let width = be16(data, offset + 5u64);
+            let components = data[offset + 7u64].to_u64();
+            if width > 0u64 && height > 0u64 && components > 0u64 {
+                let bpc = if precision == 0u64 { 8u64 } else { precision };
+                let channels = if components > 4u64 { 4u64 } else { components };
+                return ImageMeta {
+                    valid: true, format: FMT_JPEG, width, height, channels,
+                    bpc, bpp: components * bpc, alpha: 0u64,
+                }
+            }
+        };
+        offset = offset + seg_len;
+    };
+    invalid_meta()
+}
+
+@overflow(wrap)
+fn bmp_meta(data: [u8]) -> ImageMeta {
+    if data.len() < 26u64 || data[0] != 66u8 || data[1] != 77u8 { return invalid_meta() };
+    let dib_size = le32(data, 14u64);
+    let width = 0u64;
+    let height = 0u64;
+    let bpp = 0u64;
+    let compression = 0u64;
+    if dib_size == 12u64 {
+        width = le16(data, 18u64);
+        height = le16(data, 20u64);
+        bpp = le16(data, 24u64);
+    } else {
+        if data.len() < 34u64 || dib_size < 40u64 { return invalid_meta() };
+        let w = le32_signed(data, 18u64);
+        let h = le32_signed(data, 22u64);
+        if w <= 0i64 || h == 0i64 { return invalid_meta() };
+        width = w.to_u64();
+        height = abs_i64(h).to_u64();
+        bpp = le16(data, 28u64);
+        compression = le32(data, 30u64);
+    };
+    if width == 0u64 || height == 0u64 || bpp == 0u64 { return invalid_meta() };
+    let channels = if bpp == 32u64 { 4u64 } else if bpp >= 24u64 { 3u64 }
+        else if bpp >= 16u64 { 3u64 } else { 1u64 };
+    let alpha = if bpp == 32u64 && (compression == 0u64 || compression == 3u64 || compression == 6u64) {
+        1u64
+    } else { 0u64 };
+    ImageMeta {
+        valid: true, format: FMT_BMP, width, height, channels,
+        bpc: 8u64, bpp, alpha,
+    }
+}
+
+@overflow(wrap)
+fn gif_meta(data: [u8]) -> ImageMeta {
+    if !has_gif_signature(data) || data.len() < 13u64 { return invalid_meta() };
+    let width = le16(data, 6u64);
+    let height = le16(data, 8u64);
+    if width == 0u64 || height == 0u64 { return invalid_meta() };
+    ImageMeta {
+        valid: true, format: FMT_GIF, width, height, channels: 1u64,
+        bpc: 8u64, bpp: 8u64, alpha: 0u64,
+    }
+}
+
+@overflow(wrap)
+fn webp_meta(data: [u8]) -> ImageMeta {
+    if !has_webp_signature(data) { return invalid_meta() };
+    let pos = 12u64;
+    let has_vp8x = false;
+    let vx_w = 0u64;
+    let vx_h = 0u64;
+    let vx_alpha = false;
+    let frame_w = 0u64;
+    let frame_h = 0u64;
+    let frame_alpha = false;
+    let have_frame = false;
+    while pos + 8u64 <= data.len() {
+        let size = le32(data, pos + 4u64);
+        let body = pos + 8u64;
+        if body + size > data.len() { break };
+        if chunk_is(data, pos, 86u8, 80u8, 56u8, 88u8) && size >= 10u64 {
+            vx_w = le24(data, body + 4u64) + 1u64;
+            vx_h = le24(data, body + 7u64) + 1u64;
+            vx_alpha = (data[body] & 16u8) != 0u8;
+            has_vp8x = true;
+        } else if !have_frame && chunk_is(data, pos, 86u8, 80u8, 56u8, 76u8) && size >= 5u64 {
+            if data[body] == 47u8 {
+                let bits = le32(data, body + 1u64);
+                frame_w = (bits & 16383u64) + 1u64;
+                frame_h = ((bits >> 14u64) & 16383u64) + 1u64;
+                frame_alpha = ((bits >> 28u64) & 1u64) != 0u64;
+                have_frame = true;
+            }
+        } else if !have_frame && chunk_is(data, pos, 86u8, 80u8, 56u8, 32u8) && size >= 10u64 {
+            if data[body + 3u64] == 157u8 && data[body + 4u64] == 1u8 &&
+                data[body + 5u64] == 42u8 {
+                frame_w = le16(data, body + 6u64) & 16383u64;
+                frame_h = le16(data, body + 8u64) & 16383u64;
+                frame_alpha = false;
+                have_frame = true;
+            }
+        };
+        pos = body + size + (size & 1u64);
+    };
+    let width = if has_vp8x && vx_w > 0u64 && vx_h > 0u64 { vx_w }
+        else if have_frame { frame_w } else { 0u64 };
+    let height = if has_vp8x && vx_w > 0u64 && vx_h > 0u64 { vx_h }
+        else if have_frame { frame_h } else { 0u64 };
+    if width == 0u64 || height == 0u64 { return invalid_meta() };
+    let alpha = if has_vp8x { vx_alpha } else { frame_alpha };
+    ImageMeta {
+        valid: true, format: FMT_WEBP, width, height, channels: 4u64,
+        bpc: 8u64, bpp: 32u64, alpha: if alpha { 1u64 } else { 0u64 },
+    }
+}
+
+fn image_meta(data: [u8]) -> ImageMeta {
+    if has_png_signature(data) { return png_meta(data) };
+    if has_webp_signature(data) { return webp_meta(data) };
+    if has_gif_signature(data) { return gif_meta(data) };
+    if has_bmp_signature(data) { return bmp_meta(data) };
+    if has_jpeg_signature(data) { return jpeg_meta(data) };
+    invalid_meta()
+}
+
+@export("image_format")
+pub fn image_format(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.format } else { FMT_UNKNOWN }
+}
+
+@export("format_label")
+pub fn format_label(kind: u64, mut out: [u8]) -> u32 {
+    if kind == FMT_PNG { write_str("png", mut out) }
+    else if kind == FMT_JPEG { write_str("jpeg", mut out) }
+    else if kind == FMT_BMP { write_str("bmp", mut out) }
+    else if kind == FMT_GIF { write_str("gif", mut out) }
+    else if kind == FMT_WEBP { write_str("webp", mut out) }
+    else { write_str("unknown", mut out) }
+}
+
+@export("image_format_name")
+pub fn image_format_name(data: [u8], mut out: [u8]) -> u32 {
+    format_label(image_format(data), mut out)
+}
+
+@export("image_dimensions")
+pub fn image_dimensions(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if !meta.valid { return 0u64 };
+    ((meta.width & 4294967295u64) << 32u64) | (meta.height & 4294967295u64)
+}
+
+@export("image_width")
+pub fn image_width(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.width } else { 0u64 }
+}
+
+@export("image_height")
+pub fn image_height(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.height } else { 0u64 }
+}
+
+@export("image_channels")
+pub fn image_channels(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.channels } else { 0u64 }
+}
+
+@export("image_bits_per_component")
+pub fn image_bits_per_component(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.bpc } else { 0u64 }
+}
+
+@export("image_bits_per_pixel")
+pub fn image_bits_per_pixel(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.bpp } else { 0u64 }
+}
+
+@export("image_alpha_info")
+pub fn image_alpha_info(data: [u8]) -> u64 {
+    let meta = image_meta(data);
+    if meta.valid { meta.alpha } else { 0u64 }
+}
+
+@export("image_valid")
+pub fn image_valid(data: [u8]) -> bool {
+    let meta = image_meta(data);
+    meta.valid
+}
+
+@export("png_valid")
+pub fn png_valid(data: [u8]) -> bool {
+    if !has_png_signature(data) || data.len() < 29u64 { return false };
+    if be32(data, 8u64) != 13u64 || !chunk_is(data, 12u64, 73u8, 72u8, 68u8, 82u8) {
+        return false
+    };
+    let width = be32(data, 16u64);
+    let height = be32(data, 20u64);
+    let depth = data[24u64].to_u64();
+    let color = data[25u64].to_u64();
+    if width == 0u64 || height == 0u64 { return false };
+    if !(color == 0u64 || color == 2u64 || color == 3u64 || color == 4u64 || color == 6u64) {
+        return false
+    };
+    if !(depth == 1u64 || depth == 2u64 || depth == 4u64 || depth == 8u64 || depth == 16u64) {
+        return false
+    };
+    data[26u64] == 0u8 && data[27u64] == 0u8 && data[28u64] == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// JPEG EXIF orientation
+
+@overflow(wrap)
+fn jpeg_u16(data: [u8], at: u64, little: bool) -> u64 {
+    if at + 1u64 >= data.len() { return 0u64 };
+    if little { le16(data, at) } else { be16(data, at) }
+}
+
+@overflow(wrap)
+fn jpeg_u32(data: [u8], at: u64, little: bool) -> u64 {
+    if at + 3u64 >= data.len() { return 0u64 };
+    if !little { return be32(data, at) };
+    le32(data, at)
+}
+
+@overflow(wrap)
+@export("parse_jpeg_exif_orientation")
+pub fn parse_jpeg_exif_orientation(data: [u8]) -> u64 {
+    if data.len() < 4u64 { return 1u64 };
+    if data[0] != 255u8 || data[1] != 216u8 { return 1u64 };
+    let offset = 2u64;
+    while offset + 1u64 < data.len() {
+        if data[offset] != 255u8 { break };
+        while offset < data.len() && data[offset] == 255u8 { offset = offset + 1u64 };
+        if offset >= data.len() { break };
+        let marker = data[offset].to_u64();
+        offset = offset + 1u64;
+        if marker == 217u64 || marker == 218u64 { break };
+        if (marker >= 208u64 && marker <= 215u64) || marker == 1u64 { continue };
+        if offset + 2u64 > data.len() { break };
+        let seg_len = be16(data, offset);
+        if seg_len < 2u64 || offset + seg_len > data.len() { break };
+        let payload_start = offset + 2u64;
+        let payload_end = offset + seg_len;
+        if marker == 225u64 && payload_end - payload_start >= 14u64 &&
+            data[payload_start] == 69u8 && data[payload_start + 1u64] == 120u8 &&
+            data[payload_start + 2u64] == 105u8 && data[payload_start + 3u64] == 102u8 &&
+            data[payload_start + 4u64] == 0u8 && data[payload_start + 5u64] == 0u8 {
+            let tiff_start = payload_start + 6u64;
+            if tiff_start + 8u64 <= payload_end {
+                let b0 = data[tiff_start];
+                let b1 = data[tiff_start + 1u64];
+                let mode = if b0 == 73u8 && b1 == 73u8 { 1u64 }
+                    else if b0 == 77u8 && b1 == 77u8 { 2u64 } else { 0u64 };
+                if mode != 0u64 {
+                    let little = mode == 1u64;
+                    if jpeg_u16(data, tiff_start + 2u64, little) == 42u64 {
+                        let ifd_rel = jpeg_u32(data, tiff_start + 4u64, little);
+                        let ifd = tiff_start + ifd_rel;
+                        if ifd >= tiff_start && ifd + 2u64 <= payload_end {
+                            let count = jpeg_u16(data, ifd, little);
+                            let i = 0u64;
+                            while i < count {
+                                let entry = ifd + 2u64 + i * 12u64;
+                                if entry + 12u64 > payload_end { break };
+                                if jpeg_u16(data, entry, little) == 274u64 {
+                                    let typ = jpeg_u16(data, entry + 2u64, little);
+                                    let val = if typ == 3u64 {
+                                        jpeg_u16(data, entry + 8u64, little)
+                                    } else if typ == 4u64 {
+                                        jpeg_u32(data, entry + 8u64, little)
+                                    } else { 0u64 };
+                                    if val >= 1u64 && val <= 8u64 { return val };
+                                };
+                                i = i + 1u64;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        offset = payload_end;
+    };
+    1u64
+}
+
+@overflow(wrap)
+@export("orientation_dimensions")
+pub fn orientation_dimensions(width: u64, height: u64, orientation: u64) -> u64 {
+    let swap = orientation >= 5u64 && orientation <= 8u64;
+    let w = if swap { height } else { width };
+    let h = if swap { width } else { height };
+    ((w & 4294967295u64) << 32u64) | (h & 4294967295u64)
+}
+
+@overflow(wrap)
+@export("apply_exif_orientation")
+pub fn apply_exif_orientation(mut ws: [u8], rgba: [u8], width: u64, height: u64, orientation: u64) -> u64 {
+    if width == 0u64 || height == 0u64 || width > 100000u64 || height > 100000u64 {
+        return 0u64
+    };
+    if orientation < 1u64 || orientation > 8u64 { return 0u64 };
+    let pixels = width * height;
+    if pixels > 16777216u64 || rgba.len() < pixels * 4u64 { return 0u64 };
+    let swap = orientation >= 5u64;
+    let out_w = if swap { height } else { width };
+    let out_h = if swap { width } else { height };
+    let total = out_w * out_h * 4u64;
+    if total > ws.len() { return 0u64 };
+    for sy in 0..height {
+        for sx in 0..width {
+            let dx = sx;
+            let dy = sy;
+            if orientation == 2u64 { dx = width - 1u64 - sx; dy = sy }
+            else if orientation == 3u64 { dx = width - 1u64 - sx; dy = height - 1u64 - sy }
+            else if orientation == 4u64 { dx = sx; dy = height - 1u64 - sy }
+            else if orientation == 5u64 { dx = sy; dy = sx }
+            else if orientation == 6u64 { dx = height - 1u64 - sy; dy = sx }
+            else if orientation == 7u64 { dx = height - 1u64 - sy; dy = width - 1u64 - sx }
+            else if orientation == 8u64 { dx = sy; dy = width - 1u64 - sx };
+            let s = (sy * width + sx) * 4u64;
+            let d = (dy * out_w + dx) * 4u64;
+            ws[d] = rgba[s];
+            ws[d + 1u64] = rgba[s + 1u64];
+            ws[d + 2u64] = rgba[s + 2u64];
+            ws[d + 3u64] = rgba[s + 3u64];
+        };
+    };
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Pixel conversion, premultiplication and row-stride packing
+
+@overflow(wrap)
+@export("premultiply_rgba")
+pub fn premultiply_rgba(mut ws: [u8], rgba: [u8]) -> u64 {
+    let len = rgba.len();
+    if len > ws.len() || (len & 3u64) != 0u64 { return 0u64 };
+    let i = 0u64;
+    while i < len {
+        let a = rgba[i + 3u64].to_u64();
+        ws[i] = ((rgba[i].to_u64() * a + 127u64) / 255u64).to_u8();
+        ws[i + 1u64] = ((rgba[i + 1u64].to_u64() * a + 127u64) / 255u64).to_u8();
+        ws[i + 2u64] = ((rgba[i + 2u64].to_u64() * a + 127u64) / 255u64).to_u8();
+        ws[i + 3u64] = rgba[i + 3u64];
+        i = i + 4u64;
+    };
+    len
+}
+
+@overflow(wrap)
+@export("unpremultiply_rgba")
+pub fn unpremultiply_rgba(mut ws: [u8], rgba: [u8]) -> u64 {
+    let len = rgba.len();
+    if len > ws.len() || (len & 3u64) != 0u64 { return 0u64 };
+    let i = 0u64;
+    while i < len {
+        let a = rgba[i + 3u64].to_u64();
+        if a == 0u64 {
+            ws[i] = 0u8;
+            ws[i + 1u64] = 0u8;
+            ws[i + 2u64] = 0u8;
+        } else {
+            for c in 0..3u64 {
+                let v = (rgba[i + c].to_u64() * 255u64 + a / 2u64) / a;
+                ws[i + c] = (if v > 255u64 { 255u64 } else { v }).to_u8();
+            };
+        };
+        ws[i + 3u64] = rgba[i + 3u64];
+        i = i + 4u64;
+    };
+    len
+}
+
+@overflow(wrap)
+@export("rgba_to_bgra")
+pub fn rgba_to_bgra(mut ws: [u8], rgba: [u8]) -> u64 {
+    let len = rgba.len();
+    if len > ws.len() || (len & 3u64) != 0u64 { return 0u64 };
+    let i = 0u64;
+    while i < len {
+        ws[i] = rgba[i + 2u64];
+        ws[i + 1u64] = rgba[i + 1u64];
+        ws[i + 2u64] = rgba[i];
+        ws[i + 3u64] = rgba[i + 3u64];
+        i = i + 4u64;
+    };
+    len
+}
+
+@overflow(wrap)
+@export("bgra_to_rgba")
+pub fn bgra_to_rgba(mut ws: [u8], bgra: [u8]) -> u64 {
+    let len = bgra.len();
+    if len > ws.len() || (len & 3u64) != 0u64 { return 0u64 };
+    let i = 0u64;
+    while i < len {
+        ws[i] = bgra[i + 2u64];
+        ws[i + 1u64] = bgra[i + 1u64];
+        ws[i + 2u64] = bgra[i];
+        ws[i + 3u64] = bgra[i + 3u64];
+        i = i + 4u64;
+    };
+    len
+}
+
+@overflow(wrap)
+@export("row_bytes")
+pub fn row_bytes(width: u64, channels: u64) -> u64 {
+    width * channels
+}
+
+@overflow(wrap)
+@export("bytes_per_row")
+pub fn bytes_per_row(width: u64, bits_per_pixel: u64) -> u64 {
+    width * (bits_per_pixel >> 3u64)
+}
+
+@overflow(wrap)
+@export("pack_rows")
+pub fn pack_rows(mut ws: [u8], src: [u8], width: u64, height: u64, channels: u64, stride: u64) -> u64 {
+    if channels == 0u64 || width == 0u64 || height == 0u64 || width > 100000u64 || height > 100000u64 {
+        return 0u64
+    };
+    let row = width * channels;
+    if stride < row { return 0u64 };
+    let pixels_bytes = row * height;
+    if src.len() < pixels_bytes { return 0u64 };
+    let out_len = stride * height;
+    if out_len > ws.len() { return 0u64 };
+    for y in 0..height {
+        let s = y * row;
+        let d = y * stride;
+        for x in 0..row { ws[d + x] = src[s + x] };
+        let x = row;
+        while x < stride {
+            ws[d + x] = 0u8;
+            x = x + 1u64;
+        };
+    };
+    out_len
+}
+
+@overflow(wrap)
+@export("unpack_rows")
+pub fn unpack_rows(mut ws: [u8], src: [u8], width: u64, height: u64, channels: u64, stride: u64) -> u64 {
+    if channels == 0u64 || width == 0u64 || height == 0u64 || width > 100000u64 || height > 100000u64 {
+        return 0u64
+    };
+    let row = width * channels;
+    if stride < row { return 0u64 };
+    let src_len = stride * height;
+    if src.len() < src_len { return 0u64 };
+    let out_len = row * height;
+    if out_len > ws.len() { return 0u64 };
+    for y in 0..height {
+        let s = y * stride;
+        let d = y * row;
+        for x in 0..row { ws[d + x] = src[s + x] };
+    };
+    out_len
+}
+
+// ---------------------------------------------------------------------------
+// PNG codec (8-bit RGBA encode; filters 0-4 decode with palette + transparency)
+
+@overflow(wrap)
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i64();
+    let bi = b.to_i64();
+    let ci = c.to_i64();
+    let p = ai + bi - ci;
+    let pa = abs_i64(p - ai);
+    let pb = abs_i64(p - bi);
+    let pc = abs_i64(p - ci);
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+fn png_crc(data: [u8]) -> u32 {
+    let crc = 0xffffffffu32;
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32();
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32;
+            } else {
+                crc = crc >> 1u32;
+            };
+        };
+    };
+    crc ^ 0xffffffffu32
+}
+
+fn append_png_chunk(mut out: std.bytes.Bytes, tag: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32());
+    let start = out.len();
+    out.push_str(tag);
+    out.push_bytes(body);
+    let crc = png_crc(out.view_range(start, out.len()));
+    out.push_u32_be(crc);
+}
+
+@overflow(wrap)
+fn unfilter_png(raw: [u8], height: u64, stride: u64, bpp: u64) -> std.bytes.Bytes {
+    let lines = std.bytes.Bytes.with_capacity(height * stride);
+    for y in 0..height {
+        let base = y * (stride + 1u64);
+        let filter = raw[base];
+        for x in 0..stride {
+            let value = raw[base + 1u64 + x].to_u32();
+            let left = if x >= bpp { lines.byte(y * stride + x - bpp).to_u32() } else { 0u32 };
+            let up = if y > 0u64 { lines.byte((y - 1u64) * stride + x).to_u32() } else { 0u32 };
+            let upleft = if y > 0u64 && x >= bpp {
+                lines.byte((y - 1u64) * stride + x - bpp).to_u32()
+            } else { 0u32 };
+            let recon = if filter == 0u8 { value }
+                else if filter == 1u8 { value + left }
+                else if filter == 2u8 { value + up }
+                else if filter == 3u8 { value + ((left + up) >> 1u32) }
+                else if filter == 4u8 {
+                    value + paeth(left.to_u8(), up.to_u8(), upleft.to_u8()).to_u32()
+                } else { 0u32 };
+            lines.push_byte((recon & 255u32).to_u8());
+        };
+    };
+    lines
+}
+
+@overflow(wrap)
+fn decode_png_rgba(data: [u8]) -> Vec<u8> {
+    if !has_png_signature(data) || data.len() < 33u64 { return Vec.new<u8>() };
+    let width = be32(data, 16u64);
+    let height = be32(data, 20u64);
+    let depth = data[24u64].to_u64();
+    let color_type = data[25u64].to_u64();
+    if width == 0u64 || height == 0u64 || depth != 8u64 { return Vec.new<u8>() };
+    if !(color_type == 0u64 || color_type == 2u64 || color_type == 3u64 ||
+        color_type == 4u64 || color_type == 6u64) { return Vec.new<u8>() };
+    if data[26u64] != 0u8 || data[27u64] != 0u8 || data[28u64] != 0u8 {
+        return Vec.new<u8>()
+    };
+    if width > 100000u64 || height > 100000u64 { return Vec.new<u8>() };
+    let pixels = width * height;
+    if pixels > 16777216u64 { return Vec.new<u8>() };
+    let channels = png_channels(color_type);
+    let stride = width * channels;
+    let expected = height * (stride + 1u64);
+    let idat = std.bytes.Bytes.new();
+    let palette = std.bytes.Bytes.new();
+    let trans = std.bytes.Bytes.new();
+    let pos = 8u64;
+    let done = false;
+    while pos + 12u64 <= data.len() && !done {
+        let length = be32(data, pos);
+        if length > data.len() - pos - 12u64 { break };
+        let body = pos + 8u64;
+        if chunk_is(data, pos + 4u64, 73u8, 68u8, 65u8, 84u8) {
+            idat.push_bytes(data[body..body + length]);
+        } else if chunk_is(data, pos + 4u64, 80u8, 76u8, 84u8, 69u8) {
+            palette.push_bytes(data[body..body + length]);
+        } else if chunk_is(data, pos + 4u64, 116u8, 82u8, 78u8, 83u8) {
+            trans.push_bytes(data[body..body + length]);
+        } else if chunk_is(data, pos + 4u64, 73u8, 69u8, 78u8, 68u8) {
+            done = true;
+        };
+        pos = body + length + 4u64;
+    };
+    if idat.is_empty() { return Vec.new<u8>() };
+    let options = std.compress.deflate.Options {
+        max_out: expected + 64u64,
+        max_blocks: 1000000u64,
+        size_hint: expected,
+    };
+    let inflated = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), options)?
+    } catch { _ => return Vec.new<u8>() };
+    if inflated.len() < expected { return Vec.new<u8>() };
+    let lines = unfilter_png(inflated[0..expected], height, stride, channels);
+    let rgba = std.bytes.Bytes.with_capacity(pixels * 4u64);
+    for i in 0..pixels {
+        if color_type == 0u64 {
+            let v = lines.byte(i);
+            rgba.push_byte(v);
+            rgba.push_byte(v);
+            rgba.push_byte(v);
+            rgba.push_byte(255u8);
+        } else if color_type == 4u64 {
+            let v = lines.byte(i * 2u64);
+            rgba.push_byte(v);
+            rgba.push_byte(v);
+            rgba.push_byte(v);
+            rgba.push_byte(lines.byte(i * 2u64 + 1u64));
+        } else if color_type == 2u64 {
+            rgba.push_byte(lines.byte(i * 3u64));
+            rgba.push_byte(lines.byte(i * 3u64 + 1u64));
+            rgba.push_byte(lines.byte(i * 3u64 + 2u64));
+            rgba.push_byte(255u8);
+        } else if color_type == 6u64 {
+            rgba.push_byte(lines.byte(i * 4u64));
+            rgba.push_byte(lines.byte(i * 4u64 + 1u64));
+            rgba.push_byte(lines.byte(i * 4u64 + 2u64));
+            rgba.push_byte(lines.byte(i * 4u64 + 3u64));
+        } else {
+            let idx = lines.byte(i).to_u64();
+            let p = idx * 3u64;
+            if p + 2u64 < palette.len() {
+                rgba.push_byte(palette.byte(p));
+                rgba.push_byte(palette.byte(p + 1u64));
+                rgba.push_byte(palette.byte(p + 2u64));
+            } else {
+                rgba.push_byte(0u8);
+                rgba.push_byte(0u8);
+                rgba.push_byte(0u8);
+            };
+            let a = if idx < trans.len() { trans.byte(idx) } else { 255u8 };
+            rgba.push_byte(a);
+        };
+    };
+    rgba.into_vec()
+}
+
+@overflow(wrap)
+fn encode_png_rgba(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
+    if width == 0u64 || height == 0u64 || width > 100000u64 || height > 100000u64 {
+        return Vec.new<u8>()
+    };
+    let pixels = width * height;
+    if pixels > 16777216u64 || rgba.len() < pixels * 4u64 { return Vec.new<u8>() };
+    let row = width * 4u64;
+    let raw = std.bytes.Bytes.with_capacity(height * (row + 1u64));
+    for y in 0..height {
+        raw.push_byte(0u8);
+        raw.push_bytes(rgba[y * row..y * row + row]);
+    };
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of());
+    let ihdr = std.bytes.Bytes.with_capacity(13u64);
+    ihdr.push_u32_be(width.to_u32());
+    ihdr.push_u32_be(height.to_u32());
+    ihdr.push_byte(8u8);
+    ihdr.push_byte(6u8);
+    ihdr.push_byte(0u8);
+    ihdr.push_byte(0u8);
+    ihdr.push_byte(0u8);
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 96u64);
+    out.push_byte(137u8);
+    out.push_byte(80u8);
+    out.push_byte(78u8);
+    out.push_byte(71u8);
+    out.push_byte(13u8);
+    out.push_byte(10u8);
+    out.push_byte(26u8);
+    out.push_byte(10u8);
+    append_png_chunk(mut out, "IHDR", ihdr.view_of());
+    append_png_chunk(mut out, "IDAT", compressed);
+    append_png_chunk(mut out, "IEND", b"");
+    out.into_vec()
+}
+
+@export("png_encode")
+pub fn png_encode(mut ws: [u8], width: u64, height: u64, rgba: [u8]) -> u64 {
+    let png = encode_png_rgba(width, height, rgba);
+    if png.len() == 0u64 { return 0u64 };
+    copy_vec_to_ws(png, mut ws)
+}
+
+@export("png_decode")
+pub fn png_decode(mut ws: [u8], png: [u8]) -> u64 {
+    let rgba = decode_png_rgba(png);
+    if rgba.len() == 0u64 { return 0u64 };
+    copy_vec_to_ws(rgba, mut ws)
+}
+
+// ---------------------------------------------------------------------------
+// Gregorian calendar and date arithmetic
+
+@overflow(wrap)
+fn floor_div(a: i64, b: i64) -> i64 {
+    if b == 0i64 { return 0i64 };
+    let q = a / b;
+    let r = a % b;
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+@overflow(wrap)
+fn floor_mod(a: i64, b: i64) -> i64 {
+    if b == 0i64 { return 0i64 };
+    let r = a % b;
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { r + b } else { r }
+}
+
+@overflow(wrap)
+fn is_leap_year_i64(year: i64) -> bool {
+    let y = abs_i64(year);
+    (floor_mod(y, 4i64) == 0i64 && floor_mod(y, 100i64) != 0i64) ||
+        floor_mod(y, 400i64) == 0i64
+}
+
+@overflow(wrap)
+fn days_in_month_i64(year: i64, month: i64) -> i64 {
+    if month == 2i64 {
+        if is_leap_year_i64(year) { 29i64 } else { 28i64 }
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else if month >= 1i64 && month <= 12i64 {
+        31i64
+    } else {
+        0i64
+    }
+}
+
+@overflow(wrap)
+fn valid_date_i64(year: i64, month: i64, day: i64) -> bool {
+    if year < 1i64 || year > 9999i64 { return false };
+    if month < 1i64 || month > 12i64 { return false };
+    if day < 1i64 || day > days_in_month_i64(year, month) { return false };
+    true
+}
+
+@overflow(wrap)
+@export("is_leap_year")
+pub fn is_leap_year(year: i64) -> bool {
+    is_leap_year_i64(year)
+}
+
+@overflow(wrap)
+@export("days_in_month")
+pub fn days_in_month(year: i64, month: i64) -> u64 {
+    if month < 1i64 || month > 12i64 { return 0u64 };
+    days_in_month_i64(year, month).to_u64()
+}
+
+@overflow(wrap)
+@export("days_in_year")
+pub fn days_in_year(year: i64) -> u64 {
+    if is_leap_year_i64(year) { 366u64 } else { 365u64 }
+}
+
+@export("valid_date")
+pub fn valid_date(year: i64, month: i64, day: i64) -> bool {
+    valid_date_i64(year, month, day)
+}
+
+@overflow(wrap)
+fn civil_from_days_i64(days: i64) -> Civil {
+    let z = days + 719468i64;
+    let era = floor_div(z, 146097i64);
+    let doe = z - era * 146097i64;
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y = yoe + era * 400i64;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp = (5i64 * doy + 2i64) / 153i64;
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 };
+    let year = if m <= 2i64 { y + 1i64 } else { y };
+    Civil { year, month: m, day: d }
+}
+
+@overflow(wrap)
+fn days_from_civil_i64(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year };
+    let era = floor_div(y, 400i64);
+    let yoe = y - era * 400i64;
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 };
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64;
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy;
+    era * 146097i64 + doe - 719468i64
+}
+
+@export("days_from_civil")
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    days_from_civil_i64(year, month, day)
+}
+
+@export("civil_year")
+pub fn civil_year(days: i64) -> i64 {
+    let c = civil_from_days_i64(days);
+    c.year
+}
+
+@export("civil_month")
+pub fn civil_month(days: i64) -> i64 {
+    let c = civil_from_days_i64(days);
+    c.month
+}
+
+@export("civil_day")
+pub fn civil_day(days: i64) -> i64 {
+    let c = civil_from_days_i64(days);
+    c.day
+}
+
+@export("civil_packed")
+pub fn civil_packed(days: i64) -> u64 {
+    let c = civil_from_days_i64(days);
+    if c.year < 0i64 || c.year > 999999i64 { return 0u64 };
+    (c.year.to_u64() * 10000u64) + (c.month.to_u64() * 100u64) + c.day.to_u64()
+}
+
+@overflow(wrap)
+fn push_padded_digits(mut out: std.bytes.Bytes, value: i64, width: u64) {
+    let div = 1u64;
+    let k = 1u64;
+    while k < width {
+        div = div * 10u64;
+        k = k + 1u64;
+    };
+    let v = if value < 0i64 { 0u64 } else { value.to_u64() };
+    let pos = 0u64;
+    while pos < width {
+        let d = (v / div) % 10u64;
+        out.push_byte((48u64 + d).to_u8());
+        if div > 1u64 { div = div / 10u64 };
+        pos = pos + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn format_civil_vec(year: i64, month: i64, day: i64) -> Vec<u8> {
+    if year < 0i64 || year > 9999i64 || month < 1i64 || month > 12i64 || day < 1i64 ||
+        day > days_in_month_i64(year, month) { return Vec.new<u8>() };
+    let out = std.bytes.Bytes.with_capacity(10u64);
+    push_padded_digits(mut out, year, 4u64);
+    out.push_byte(45u8);
+    push_padded_digits(mut out, month, 2u64);
+    out.push_byte(45u8);
+    push_padded_digits(mut out, day, 2u64);
+    out.into_vec()
+}
+
+@export("format_civil_from_days")
+pub fn format_civil_from_days(days: i64, mut out: [u8]) -> u32 {
+    let c = civil_from_days_i64(days);
+    let data = format_civil_vec(c.year, c.month, c.day);
+    write_vec(data, mut out)
+}
+
+@export("format_civil")
+pub fn format_civil(year: i64, month: i64, day: i64, mut out: [u8]) -> u32 {
+    let data = format_civil_vec(year, month, day);
+    write_vec(data, mut out)
+}
+
+@export("weekday_from_days")
+pub fn weekday_from_days(days: i64) -> u64 {
+    floor_mod(days + 4i64, 7i64).to_u64() + 1u64
+}
+
+@export("weekday_of")
+pub fn weekday_of(year: i64, month: i64, day: i64) -> u64 {
+    if !valid_date_i64(year, month, day) { return 0u64 };
+    weekday_from_days(days_from_civil_i64(year, month, day))
+}
+
+@export("day_of_year")
+pub fn day_of_year(year: i64, month: i64, day: i64) -> u64 {
+    if !valid_date_i64(year, month, day) { return 0u64 };
+    let days = days_from_civil_i64(year, month, day);
+    (days - days_from_civil_i64(year, 1i64, 1i64)).to_u64() + 1u64
+}
+
+@export("iso_week_number")
+pub fn iso_week_number(year: i64, month: i64, day: i64) -> u64 {
+    if !valid_date_i64(year, month, day) { return 0u64 };
+    let days = days_from_civil_i64(year, month, day);
+    let sun = weekday_from_days(days);
+    let iso_wd = ((sun + 5u64) % 7u64) + 1u64;
+    let thursday = days + (4i64 - iso_wd.to_i64());
+    let c = civil_from_days_i64(thursday);
+    let doy = thursday - days_from_civil_i64(c.year, 1i64, 1i64) + 1i64;
+    ((doy - 1i64) / 7i64).to_u64() + 1u64
+}
+
+@export("iso_week_year")
+pub fn iso_week_year(year: i64, month: i64, day: i64) -> i64 {
+    if !valid_date_i64(year, month, day) { return 0i64 };
+    let days = days_from_civil_i64(year, month, day);
+    let sun = weekday_from_days(days);
+    let iso_wd = ((sun + 5u64) % 7u64) + 1u64;
+    let thursday = days + (4i64 - iso_wd.to_i64());
+    let c = civil_from_days_i64(thursday);
+    c.year
+}
+
+@overflow(wrap)
+fn add_months_civil(year: i64, month: i64, day: i64, delta: i64) -> Civil {
+    let total = year * 12i64 + (month - 1i64) + delta;
+    let ny = floor_div(total, 12i64);
+    let nm = floor_mod(total, 12i64) + 1i64;
+    let maxd = days_in_month_i64(ny, nm);
+    let nd = if day > maxd { maxd } else { day };
+    Civil { year: ny, month: nm, day: nd }
+}
+
+@overflow(wrap)
+@export("add_days_packed")
+pub fn add_days_packed(year: i64, month: i64, day: i64, delta: i64) -> u64 {
+    if !valid_date_i64(year, month, day) { return 0u64 };
+    let days = days_from_civil_i64(year, month, day) + delta;
+    let c = civil_from_days_i64(days);
+    if c.year < 1i64 || c.year > 9999i64 { return 0u64 };
+    c.year.to_u64() * 10000u64 + c.month.to_u64() * 100u64 + c.day.to_u64()
+}
+
+@overflow(wrap)
+@export("add_months_packed")
+pub fn add_months_packed(year: i64, month: i64, day: i64, delta: i64) -> u64 {
+    if !valid_date_i64(year, month, day) { return 0u64 };
+    let c = add_months_civil(year, month, day, delta);
+    if c.year < 1i64 || c.year > 9999i64 { return 0u64 };
+    c.year.to_u64() * 10000u64 + c.month.to_u64() * 100u64 + c.day.to_u64()
+}
+
+@overflow(wrap)
+@export("add_years_packed")
+pub fn add_years_packed(year: i64, month: i64, day: i64, delta: i64) -> u64 {
+    if !valid_date_i64(year, month, day) { return 0u64 };
+    let c = add_months_civil(year, month, day, delta * 12i64);
+    if c.year < 1i64 || c.year > 9999i64 { return 0u64 };
+    c.year.to_u64() * 10000u64 + c.month.to_u64() * 100u64 + c.day.to_u64()
+}
+
+@overflow(wrap)
+fn ms_to_civil(ms: i64) -> CivilDateTime {
+    let days = floor_div(ms, MS_DAY);
+    let tod = ms - days * MS_DAY;
+    let c = civil_from_days_i64(days);
+    let hour = tod / MS_HOUR;
+    let minute = (tod % MS_HOUR) / MS_MINUTE;
+    let second = (tod % MS_MINUTE) / MS_SECOND;
+    let millis = tod % MS_SECOND;
+    CivilDateTime {
+        year: c.year, month: c.month, day: c.day,
+        hour, minute, second, millis,
+    }
+}
+
+@overflow(wrap)
+@export("date_to_epoch_ms")
+pub fn date_to_epoch_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64,
+    second: i64, millis: i64) -> i64 {
+    if !valid_date_i64(year, month, day) { return -9223372036854775808i64 };
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 ||
+        second < 0i64 || second > 59i64 || millis < 0i64 || millis > 999i64 {
+        return -9223372036854775808i64
+    };
+    let days = days_from_civil_i64(year, month, day);
+    days * MS_DAY + hour * MS_HOUR + minute * MS_MINUTE + second * MS_SECOND + millis
+}
+
+@export("add_seconds_ms")
+pub fn add_seconds_ms(ms: i64, delta: i64) -> i64 {
+    ms + delta * MS_SECOND
+}
+
+@export("add_minutes_ms")
+pub fn add_minutes_ms(ms: i64, delta: i64) -> i64 {
+    ms + delta * MS_MINUTE
+}
+
+@export("add_hours_ms")
+pub fn add_hours_ms(ms: i64, delta: i64) -> i64 {
+    ms + delta * MS_HOUR
+}
+
+@export("add_days_ms")
+pub fn add_days_ms(ms: i64, delta: i64) -> i64 {
+    ms + delta * MS_DAY
+}
+
+@overflow(wrap)
+@export("add_months_ms")
+pub fn add_months_ms(ms: i64, delta: i64) -> i64 {
+    let days = floor_div(ms, MS_DAY);
+    let tod = ms - days * MS_DAY;
+    let c = civil_from_days_i64(days);
+    let n = add_months_civil(c.year, c.month, c.day, delta);
+    days_from_civil_i64(n.year, n.month, n.day) * MS_DAY + tod
+}
+
+@overflow(wrap)
+@export("add_years_ms")
+pub fn add_years_ms(ms: i64, delta: i64) -> i64 {
+    add_months_ms(ms, delta * 12i64)
+}
+
+@export("date_diff_ms")
+pub fn date_diff_ms(from_ms: i64, to_ms: i64) -> i64 {
+    to_ms - from_ms
+}
+
+@export("date_diff_seconds")
+pub fn date_diff_seconds(from_ms: i64, to_ms: i64) -> i64 {
+    (to_ms - from_ms) / MS_SECOND
+}
+
+@export("date_diff_minutes")
+pub fn date_diff_minutes(from_ms: i64, to_ms: i64) -> i64 {
+    (to_ms - from_ms) / MS_MINUTE
+}
+
+@export("date_diff_hours")
+pub fn date_diff_hours(from_ms: i64, to_ms: i64) -> i64 {
+    (to_ms - from_ms) / MS_HOUR
+}
+
+@overflow(wrap)
+@export("date_diff_days")
+pub fn date_diff_days(from_ms: i64, to_ms: i64) -> i64 {
+    let a = floor_div(from_ms, MS_DAY);
+    let b = floor_div(to_ms, MS_DAY);
+    b - a
+}
+
+@overflow(wrap)
+@export("date_diff_months")
+pub fn date_diff_months(from_ms: i64, to_ms: i64) -> i64 {
+    let a = ms_to_civil(from_ms);
+    let b = ms_to_civil(to_ms);
+    let total = (b.year - a.year) * 12i64 + (b.month - a.month);
+    let anchor = add_months_ms(from_ms, total);
+    if total > 0i64 && to_ms < anchor { total - 1i64 }
+    else if total < 0i64 && to_ms > anchor { total + 1i64 }
+    else { total }
+}
+
+@export("date_diff_years")
+pub fn date_diff_years(from_ms: i64, to_ms: i64) -> i64 {
+    date_diff_months(from_ms, to_ms) / 12i64
+}
+
+@overflow(wrap)
+fn format_timestamp_vec(ms: i64, with_millis: bool) -> Vec<u8> {
+    let t = ms_to_civil(ms);
+    if t.year < 0i64 || t.year > 9999i64 { return Vec.new<u8>() };
+    let out = std.bytes.Bytes.with_capacity(24u64);
+    push_padded_digits(mut out, t.year, 4u64);
+    out.push_byte(45u8);
+    push_padded_digits(mut out, t.month, 2u64);
+    out.push_byte(45u8);
+    push_padded_digits(mut out, t.day, 2u64);
+    out.push_byte(84u8);
+    push_padded_digits(mut out, t.hour, 2u64);
+    out.push_byte(58u8);
+    push_padded_digits(mut out, t.minute, 2u64);
+    out.push_byte(58u8);
+    push_padded_digits(mut out, t.second, 2u64);
+    if with_millis {
+        out.push_byte(46u8);
+        push_padded_digits(mut out, t.millis, 3u64);
+    };
+    out.push_byte(90u8);
+    out.into_vec()
+}
+
+@export("format_rfc3339")
+pub fn format_rfc3339(ms: i64, mut out: [u8]) -> u32 {
+    let data = format_timestamp_vec(ms, false);
+    write_vec(data, mut out)
+}
+
+@export("format_iso8601")
+pub fn format_iso8601(ms: i64, mut out: [u8]) -> u32 {
+    let data = format_timestamp_vec(ms, true);
+    write_vec(data, mut out)
+}
+
+@export("invalid_timestamp")
+pub fn invalid_timestamp() -> i64 {
+    -9223372036854775808i64
+}
+
+@overflow(wrap)
+fn parse_digits_at(text: [u8], at: u64, count: u64) -> i64 {
+    if at + count > text.len() { return -1i64 };
+    let value = 0i64;
+    let i = 0u64;
+    while i < count {
+        let b = text[at + i];
+        if b < 48u8 || b > 57u8 { return -1i64 };
+        value = value * 10i64 + (b - 48u8).to_i64();
+        i = i + 1u64;
+    };
+    value
+}
+
+@overflow(wrap)
+@export("parse_rfc3339")
+pub fn parse_rfc3339(text: [u8]) -> i64 {
+    let len = text.len();
+    if len < 20u64 { return -9223372036854775808i64 };
+    if text[4] != 45u8 || text[7] != 45u8 { return -9223372036854775808i64 };
+    let sep = text[10];
+    if !(sep == 84u8 || sep == 116u8 || sep == 32u8) { return -9223372036854775808i64 };
+    if text[13] != 58u8 || text[16] != 58u8 { return -9223372036854775808i64 };
+    let year = parse_digits_at(text, 0u64, 4u64);
+    let month = parse_digits_at(text, 5u64, 2u64);
+    let day = parse_digits_at(text, 8u64, 2u64);
+    let hour = parse_digits_at(text, 11u64, 2u64);
+    let minute = parse_digits_at(text, 14u64, 2u64);
+    let second = parse_digits_at(text, 17u64, 2u64);
+    if year < 1i64 || month < 1i64 || day < 1i64 || hour < 0i64 || minute < 0i64 ||
+        second < 0i64 { return -9223372036854775808i64 };
+    if !valid_date_i64(year, month, day) || hour > 23i64 || minute > 59i64 || second > 59i64 {
+        return -9223372036854775808i64
+    };
+    let pos = 19u64;
+    let frac_ms = 0i64;
+    if pos < len && text[pos] == 46u8 {
+        pos = pos + 1u64;
+        let digits = 0u64;
+        let val = 0i64;
+        while pos < len && text[pos] >= 48u8 && text[pos] <= 57u8 {
+            if digits < 3u64 {
+                val = val * 10i64 + (text[pos] - 48u8).to_i64();
+            };
+            digits = digits + 1u64;
+            pos = pos + 1u64;
+        };
+        if digits == 0u64 { return -9223372036854775808i64 };
+        if digits == 1u64 { frac_ms = val * 100i64 }
+        else if digits == 2u64 { frac_ms = val * 10i64 }
+        else { frac_ms = val };
+    };
+    if pos >= len { return -9223372036854775808i64 };
+    let offset_minutes = 0i64;
+    let tz = text[pos];
+    if tz == 90u8 || tz == 122u8 {
+        pos = pos + 1u64;
+        if pos != len { return -9223372036854775808i64 };
+    } else if tz == 43u8 || tz == 45u8 {
+        if pos + 6u64 != len { return -9223372036854775808i64 };
+        if text[pos + 3u64] != 58u8 { return -9223372036854775808i64 };
+        let oh = parse_digits_at(text, pos + 1u64, 2u64);
+        let om = parse_digits_at(text, pos + 4u64, 2u64);
+        if oh < 0i64 || om < 0i64 || oh > 23i64 || om > 59i64 {
+            return -9223372036854775808i64
+        };
+        offset_minutes = oh * 60i64 + om;
+        if tz == 45u8 { offset_minutes = 0i64 - offset_minutes };
+    } else {
+        return -9223372036854775808i64
+    };
+    let days = days_from_civil_i64(year, month, day);
+    let local_ms = days * MS_DAY + hour * MS_HOUR + minute * MS_MINUTE +
+        second * MS_SECOND + frac_ms;
+    local_ms - offset_minutes * MS_MINUTE
+}
+
+@export("parse_iso8601")
+pub fn parse_iso8601(text: [u8]) -> i64 {
+    parse_rfc3339(text)
+}
+
+@export("valid_rfc3339")
+pub fn valid_rfc3339(text: [u8]) -> bool {
+    parse_rfc3339(text) != -9223372036854775808i64
+}
+
+// ---------------------------------------------------------------------------
+// Codable helpers: snake/camel keys, base64, date encoding
+
+@overflow(wrap)
+@export("convert_from_snake_case")
+pub fn convert_from_snake_case(key: [u8], mut out: [u8]) -> u32 {
+    let n = key.len();
+    let result = std.bytes.Bytes.with_capacity(n);
+    let i = 0u64;
+    while i < n {
+        let b = key[i];
+        if b == 95u8 && i + 1u64 < n && key[i + 1u64] >= 97u8 && key[i + 1u64] <= 122u8 {
+            result.push_byte(key[i + 1u64] - 32u8);
+            i = i + 2u64;
+        } else {
+            result.push_byte(b);
+            i = i + 1u64;
+        };
+    };
+    write_vec(result.into_vec(), mut out)
+}
+
+fn is_lower_ascii(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+fn is_upper_ascii(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+fn is_digit_ascii(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+@overflow(wrap)
+@export("convert_to_snake_case")
+pub fn convert_to_snake_case(key: [u8], mut out: [u8]) -> u32 {
+    let n = key.len();
+    let result = std.bytes.Bytes.with_capacity(n + n / 2u64 + 1u64);
+    let i = 0u64;
+    while i < n {
+        let b = key[i];
+        if is_upper_ascii(b) {
+            let need_underscore = if i > 0u64 {
+                let prev = key[i - 1u64];
+                if is_lower_ascii(prev) || is_digit_ascii(prev) {
+                    true
+                } else if is_upper_ascii(prev) && i + 1u64 < n && is_lower_ascii(key[i + 1u64]) {
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if need_underscore { result.push_byte(95u8) };
+            result.push_byte(b + 32u8);
+        } else {
+            result.push_byte(b);
+        };
+        i = i + 1u64;
+    };
+    write_vec(result.into_vec(), mut out)
+}
+
+@overflow(wrap)
+@export("base64_encode")
+pub fn base64_encode(data: [u8], mut out: [u8]) -> u32 {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let result = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64);
+    let i = 0u64;
+    let n = data.len();
+    while i + 3u64 <= n {
+        let v = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64) |
+            data[i + 2u64].to_u64();
+        result.push_byte(alphabet.byte((v >> 18u64) & 63u64));
+        result.push_byte(alphabet.byte((v >> 12u64) & 63u64));
+        result.push_byte(alphabet.byte((v >> 6u64) & 63u64));
+        result.push_byte(alphabet.byte(v & 63u64));
+        i = i + 3u64;
+    };
+    let rem = n - i;
+    if rem == 1u64 {
+        let v = data[i].to_u64() << 16u64;
+        result.push_byte(alphabet.byte((v >> 18u64) & 63u64));
+        result.push_byte(alphabet.byte((v >> 12u64) & 63u64));
+        result.push_byte(61u8);
+        result.push_byte(61u8);
+    } else if rem == 2u64 {
+        let v = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64);
+        result.push_byte(alphabet.byte((v >> 18u64) & 63u64));
+        result.push_byte(alphabet.byte((v >> 12u64) & 63u64));
+        result.push_byte(alphabet.byte((v >> 6u64) & 63u64));
+        result.push_byte(61u8);
+    };
+    write_vec(result.into_vec(), mut out)
+}
+
+fn b64_value(c: u8) -> i64 {
+    if c >= 65u8 && c <= 90u8 { (c - 65u8).to_i64() }
+    else if c >= 97u8 && c <= 122u8 { (c - 97u8).to_i64() + 26i64 }
+    else if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i64() + 52i64 }
+    else if c == 43u8 { 62i64 }
+    else if c == 47u8 { 63i64 }
+    else { -1i64 }
+}
+
+@overflow(wrap)
+fn base64_decode_bytes(text: [u8]) -> Vec<u8> {
+    let result = std.bytes.Bytes.with_capacity((text.len() / 4u64) * 3u64 + 3u64);
+    let acc = 0u64;
+    let bits = 0u64;
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        i = i + 1u64;
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { continue };
+        if c == 61u8 { break };
+        let v = b64_value(c);
+        if v < 0i64 { return Vec.new<u8>() };
+        acc = (acc << 6u64) | v.to_u64();
+        bits = bits + 6u64;
+        if bits >= 8u64 {
+            bits = bits - 8u64;
+            result.push_byte(((acc >> bits) & 255u64).to_u8());
+            if bits == 0u64 { acc = 0u64 } else { acc = acc & ((1u64 << bits) - 1u64) };
+        };
+    };
+    result.into_vec()
+}
+
+@export("base64_decode")
+pub fn base64_decode(mut ws: [u8], text: [u8]) -> u64 {
+    let data = base64_decode_bytes(text);
+    if data.len() == 0u64 { return 0u64 };
+    copy_vec_to_ws(data, mut ws)
+}
+
+@export("base64_valid")
+pub fn base64_valid(text: [u8]) -> bool {
+    let data = base64_decode_bytes(text);
+    if text.len() == 0u64 { return true };
+    data.len() > 0u64 || base64_validate_empty(text)
+}
+
+fn base64_validate_empty(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        let c = text[i];
+        if !(c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 61u8) { return false };
+    };
+    true
+}
+
+@export("codable_date_number")
+pub fn codable_date_number(ms: i64, strategy: u64) -> f64 {
+    if strategy == 1u64 { ms.to_f64() / 1000.0 }
+    else if strategy == 2u64 { ms.to_f64() }
+    else { ms.to_f64() / 1000.0 - REFERENCE_UNIX_SECONDS }
+}
+
+@export("codable_date_from_number")
+pub fn codable_date_from_number(value: f64, strategy: u64) -> i64 {
+    if strategy == 1u64 { (value * 1000.0).to_i64() }
+    else if strategy == 2u64 { value.to_i64() }
+    else { ((value + REFERENCE_UNIX_SECONDS) * 1000.0).to_i64() }
+}
+
+@export("codable_date_iso8601")
+pub fn codable_date_iso8601(ms: i64, mut out: [u8]) -> u32 {
+    format_rfc3339(ms, mut out)
+}
+
+@export("codable_date_parse_iso8601")
+pub fn codable_date_parse_iso8601(text: [u8]) -> i64 {
+    parse_rfc3339(text)
+}
+
+// ---------------------------------------------------------------------------
+// UTI / MIME normalization and conformance
+
+fn normalize_uti_vec(raw: [u8]) -> Vec<u8> {
+    let start = 0u64;
+    let end = raw.len();
+    while start < end && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 10u8 ||
+        raw[start] == 13u8) { start = start + 1u64 };
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 ||
+        raw[end - 1u64] == 10u8 || raw[end - 1u64] == 13u8) { end = end - 1u64 };
+    let out = std.bytes.Bytes.with_capacity(end - start);
+    let i = start;
+    while i < end {
+        let b = raw[i];
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) };
+        i = i + 1u64;
+    };
+    out.into_vec()
+}
+
+fn normalize_mime_vec(raw: [u8]) -> Vec<u8> {
+    let start = 0u64;
+    let end = raw.len();
+    while start < end && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 10u8 ||
+        raw[start] == 13u8) { start = start + 1u64 };
+    let stop = end;
+    let i = start;
+    while i < end {
+        if raw[i] == 59u8 { end = i; break };
+        i = i + 1u64;
+    };
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 ||
+        raw[end - 1u64] == 10u8 || raw[end - 1u64] == 13u8) { end = end - 1u64 };
+    let _ = stop;
+    let out = std.bytes.Bytes.with_capacity(end - start);
+    let j = start;
+    while j < end {
+        let b = raw[j];
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) };
+        j = j + 1u64;
+    };
+    out.into_vec()
+}
+
+fn str_vec(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len());
+    for i in 0..s.len() { out.push_byte(s.byte(i)) };
+    out.into_vec()
+}
+
+fn uti_category(norm: [u8]) -> u64 {
+    if norm.len() == 0u64 { return CAT_NONE };
+    if bytes_eq_str(norm, "public.data") || bytes_eq_str(norm, "public.item") ||
+        bytes_eq_str(norm, "public.content") || bytes_eq_str(norm, "public.directory") ||
+        bytes_eq_str(norm, "public.folder") {
+        return CAT_DATA
+    };
+    if bytes_eq_str(norm, "public.text") || bytes_eq_str(norm, "public.plain-text") ||
+        bytes_eq_str(norm, "public.utf8-plain-text") ||
+        bytes_eq_str(norm, "public.utf8-external-plain-text") ||
+        bytes_eq_str(norm, "public.utf16-plain-text") ||
+        bytes_eq_str(norm, "public.html") || bytes_eq_str(norm, "public.rtf") ||
+        bytes_eq_str(norm, "public.xml") || bytes_eq_str(norm, "public.json") ||
+        bytes_eq_str(norm, "public.csv") || bytes_eq_str(norm, "public.yaml") ||
+        bytes_eq_str(norm, "public.css") || bytes_eq_str(norm, "public.javascript") ||
+        bytes_eq_str(norm, "public.source-code") || bytes_eq_str(norm, "public.vcard") ||
+        bytes_eq_str(norm, "public.calendar-event") {
+        return CAT_TEXT
+    };
+    if bytes_eq_str(norm, "public.image") || bytes_eq_str(norm, "public.png") ||
+        bytes_eq_str(norm, "public.jpeg") || bytes_eq_str(norm, "public.jpg") ||
+        bytes_eq_str(norm, "public.tiff") || bytes_eq_str(norm, "public.gif") ||
+        bytes_eq_str(norm, "com.compuserve.gif") || bytes_eq_str(norm, "public.bmp") ||
+        bytes_eq_str(norm, "public.webp") || bytes_eq_str(norm, "public.heic") ||
+        bytes_eq_str(norm, "public.heif") || bytes_eq_str(norm, "public.heif-standard") ||
+        bytes_eq_str(norm, "public.svg-image") ||
+        bytes_eq_str(norm, "public.camera-raw-image") || bytes_eq_str(norm, "public.raw-image") {
+        return CAT_IMAGE
+    };
+    if bytes_eq_str(norm, "public.url") || bytes_eq_str(norm, "public.file-url") {
+        return CAT_URL
+    };
+    if bytes_eq_str(norm, "public.movie") || bytes_eq_str(norm, "public.mpeg-4") ||
+        bytes_eq_str(norm, "public.video") || bytes_eq_str(norm, "public.quicktime-movie") {
+        return CAT_MOVIE
+    };
+    if bytes_eq_str(norm, "public.audio") || bytes_eq_str(norm, "public.mp3") ||
+        bytes_eq_str(norm, "public.mpeg-4-audio") || bytes_eq_str(norm, "com.apple.m4a-audio") {
+        return CAT_AUDIO
+    };
+    CAT_OTHER
+}
+
+fn uti_conforms_to(a: [u8], b: [u8]) -> bool {
+    if slice_eq(a, b) { return true };
+    if a.len() == 0u64 || b.len() == 0u64 { return false };
+    let ac = uti_category(a);
+    if ac == CAT_NONE { return false };
+    if bytes_eq_str(b, "public.data") || bytes_eq_str(b, "public.item") ||
+        bytes_eq_str(b, "public.content") { return true };
+    if bytes_eq_str(b, "public.text") { return ac == CAT_TEXT };
+    if bytes_eq_str(b, "public.plain-text") {
+        return bytes_eq_str(a, "public.utf8-plain-text") ||
+            bytes_eq_str(a, "public.utf16-plain-text") ||
+            bytes_eq_str(a, "public.utf8-external-plain-text") ||
+            bytes_eq_str(a, "public.plain-text")
+    };
+    if bytes_eq_str(b, "public.image") { return ac == CAT_IMAGE };
+    if bytes_eq_str(b, "public.url") { return ac == CAT_URL };
+    if bytes_eq_str(b, "public.movie") { return ac == CAT_MOVIE };
+    if bytes_eq_str(b, "public.audio") { return ac == CAT_AUDIO };
+    if bytes_eq_str(b, "public.utf8-plain-text") {
+        return bytes_eq_str(a, "public.plain-text") ||
+            bytes_eq_str(a, "public.utf8-external-plain-text")
+    };
+    false
+}
+
+fn uti_to_mime_vec(norm: [u8]) -> Vec<u8> {
+    if bytes_eq_str(norm, "public.utf8-plain-text") ||
+        bytes_eq_str(norm, "public.plain-text") ||
+        bytes_eq_str(norm, "public.utf8-external-plain-text") ||
+        bytes_eq_str(norm, "public.utf16-plain-text") ||
+        bytes_eq_str(norm, "public.text") { return str_vec("text/plain") };
+    if bytes_eq_str(norm, "public.html") { return str_vec("text/html") };
+    if bytes_eq_str(norm, "public.rtf") { return str_vec("text/rtf") };
+    if bytes_eq_str(norm, "public.url") || bytes_eq_str(norm, "public.file-url") {
+        return str_vec("text/uri-list")
+    };
+    if bytes_eq_str(norm, "public.png") { return str_vec("image/png") };
+    if bytes_eq_str(norm, "public.jpeg") || bytes_eq_str(norm, "public.jpg") {
+        return str_vec("image/jpeg")
+    };
+    if bytes_eq_str(norm, "public.gif") || bytes_eq_str(norm, "com.compuserve.gif") {
+        return str_vec("image/gif")
+    };
+    if bytes_eq_str(norm, "public.tiff") { return str_vec("image/tiff") };
+    if bytes_eq_str(norm, "public.bmp") { return str_vec("image/bmp") };
+    if bytes_eq_str(norm, "public.webp") { return str_vec("image/webp") };
+    if bytes_eq_str(norm, "public.heic") { return str_vec("image/heic") };
+    if bytes_eq_str(norm, "public.heif") || bytes_eq_str(norm, "public.heif-standard") {
+        return str_vec("image/heif")
+    };
+    if bytes_eq_str(norm, "public.svg-image") { return str_vec("image/svg+xml") };
+    if bytes_eq_str(norm, "public.image") { return str_vec("image/*") };
+    if bytes_eq_str(norm, "public.data") { return str_vec("application/octet-stream") };
+    if bytes_eq_str(norm, "public.json") { return str_vec("application/json") };
+    if bytes_eq_str(norm, "public.xml") { return str_vec("application/xml") };
+    if bytes_eq_str(norm, "public.pdf") { return str_vec("application/pdf") };
+    if bytes_eq_str(norm, "public.zip-archive") { return str_vec("application/zip") };
+    if bytes_eq_str(norm, "public.mpeg-4") { return str_vec("video/mp4") };
+    if bytes_eq_str(norm, "public.movie") { return str_vec("video/*") };
+    if bytes_eq_str(norm, "public.quicktime-movie") { return str_vec("video/quicktime") };
+    if bytes_eq_str(norm, "public.mp3") { return str_vec("audio/mpeg") };
+    if bytes_eq_str(norm, "public.audio") { return str_vec("audio/*") };
+    if bytes_eq_str(norm, "public.vcard") { return str_vec("text/vcard") };
+    if bytes_eq_str(norm, "public.calendar-event") { return str_vec("text/calendar") };
+    if bytes_eq_str(norm, "public.css") { return str_vec("text/css") };
+    if bytes_eq_str(norm, "public.javascript") { return str_vec("text/javascript") };
+    if bytes_eq_str(norm, "public.csv") { return str_vec("text/csv") };
+    Vec.new<u8>()
+}
+
+fn mime_to_uti_vec(norm: [u8]) -> Vec<u8> {
+    if bytes_eq_str(norm, "text/plain") { return str_vec("public.utf8-plain-text") };
+    if bytes_eq_str(norm, "text/html") { return str_vec("public.html") };
+    if bytes_eq_str(norm, "text/rtf") || bytes_eq_str(norm, "application/rtf") {
+        return str_vec("public.rtf")
+    };
+    if bytes_eq_str(norm, "text/uri-list") { return str_vec("public.url") };
+    if bytes_eq_str(norm, "image/png") { return str_vec("public.png") };
+    if bytes_eq_str(norm, "image/jpeg") || bytes_eq_str(norm, "image/jpg") {
+        return str_vec("public.jpeg")
+    };
+    if bytes_eq_str(norm, "image/gif") { return str_vec("public.gif") };
+    if bytes_eq_str(norm, "image/tiff") { return str_vec("public.tiff") };
+    if bytes_eq_str(norm, "image/bmp") || bytes_eq_str(norm, "image/x-ms-bmp") {
+        return str_vec("public.bmp")
+    };
+    if bytes_eq_str(norm, "image/webp") { return str_vec("public.webp") };
+    if bytes_eq_str(norm, "image/heic") { return str_vec("public.heic") };
+    if bytes_eq_str(norm, "image/heif") { return str_vec("public.heif") };
+    if bytes_eq_str(norm, "image/svg+xml") { return str_vec("public.svg-image") };
+    if bytes_eq_str(norm, "application/json") { return str_vec("public.json") };
+    if bytes_eq_str(norm, "application/xml") || bytes_eq_str(norm, "text/xml") {
+        return str_vec("public.xml")
+    };
+    if bytes_eq_str(norm, "application/pdf") { return str_vec("public.pdf") };
+    if bytes_eq_str(norm, "application/zip") { return str_vec("public.zip-archive") };
+    if bytes_eq_str(norm, "application/octet-stream") { return str_vec("public.data") };
+    if bytes_eq_str(norm, "text/vcard") { return str_vec("public.vcard") };
+    if bytes_eq_str(norm, "text/calendar") { return str_vec("public.calendar-event") };
+    if bytes_eq_str(norm, "video/mp4") { return str_vec("public.mpeg-4") };
+    if bytes_eq_str(norm, "video/quicktime") { return str_vec("public.quicktime-movie") };
+    if bytes_eq_str(norm, "audio/mpeg") { return str_vec("public.mp3") };
+    if bytes_eq_str(norm, "text/css") { return str_vec("public.css") };
+    if bytes_eq_str(norm, "text/javascript") { return str_vec("public.javascript") };
+    if bytes_eq_str(norm, "text/csv") { return str_vec("public.csv") };
+    Vec.new<u8>()
+}
+
+@export("normalize_uti")
+pub fn normalize_uti(uti: [u8], mut out: [u8]) -> u32 {
+    let v = normalize_uti_vec(uti);
+    write_vec(v, mut out)
+}
+
+@export("normalize_mime")
+pub fn normalize_mime(mime: [u8], mut out: [u8]) -> u32 {
+    let v = normalize_mime_vec(mime);
+    write_vec(v, mut out)
+}
+
+@export("uti_to_mime")
+pub fn uti_to_mime(uti: [u8], mut out: [u8]) -> u32 {
+    let norm = normalize_uti_vec(uti);
+    let n = norm.len();
+    let v = uti_to_mime_vec(norm[0..n]);
+    write_vec(v, mut out)
+}
+
+@export("mime_to_uti")
+pub fn mime_to_uti(mime: [u8], mut out: [u8]) -> u32 {
+    let norm = normalize_mime_vec(mime);
+    let n = norm.len();
+    let v = mime_to_uti_vec(norm[0..n]);
+    write_vec(v, mut out)
+}
+
+@export("uti_equal")
+pub fn uti_equal(a: [u8], b: [u8]) -> bool {
+    let na = normalize_uti_vec(a);
+    let nb = normalize_uti_vec(b);
+    let la = na.len();
+    let lb = nb.len();
+    slice_eq(na[0..la], nb[0..lb])
+}
+
+@export("mime_equal")
+pub fn mime_equal(a: [u8], b: [u8]) -> bool {
+    let na = normalize_mime_vec(a);
+    let nb = normalize_mime_vec(b);
+    let la = na.len();
+    let lb = nb.len();
+    slice_eq(na[0..la], nb[0..lb])
+}
+
+@export("uti_conforms")
+pub fn uti_conforms(uti: [u8], target: [u8]) -> bool {
+    let na = normalize_uti_vec(uti);
+    let nb = normalize_uti_vec(target);
+    let la = na.len();
+    let lb = nb.len();
+    uti_conforms_to(na[0..la], nb[0..lb])
+}
+
+@export("clipboard_uti_category")
+pub fn clipboard_uti_category(uti: [u8]) -> u64 {
+    let norm = normalize_uti_vec(uti);
+    let n = norm.len();
+    uti_category(norm[0..n])
+}
+
+// ---------------------------------------------------------------------------
+// Pasteboard workspace storage
+
+@overflow(wrap)
+fn ws_read_u64(ws: [u8], at: u64) -> u64 {
+    let value = 0u64;
+    let i = 0u64;
+    while i < 8u64 {
+        value = value | (ws[at + i].to_u64() << (i * 8u64));
+        i = i + 1u64;
+    };
+    value
+}
+
+@overflow(wrap)
+fn ws_write_u64(mut ws: [u8], at: u64, value: u64) {
+    let i = 0u64;
+    while i < 8u64 {
+        ws[at + i] = ((value >> (i * 8u64)) & 255u64).to_u8();
+        i = i + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn ws_copy_bytes(mut ws: [u8], dst: u64, src: u64, count: u64) {
+    let i = 0u64;
+    while i < count {
+        ws[dst + i] = ws[src + i];
+        i = i + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn ws_write_slice(mut ws: [u8], at: u64, data: [u8], cap: u64) -> u64 {
+    let count = if data.len() < cap { data.len() } else { cap };
+    let i = 0u64;
+    while i < count {
+        ws[at + i] = data[i];
+        i = i + 1u64;
+    };
+    count
+}
+
+@overflow(wrap)
+fn ws_read_vec(ws: [u8], at: u64, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count);
+    let i = 0u64;
+    while i < count {
+        out.push_byte(ws[at + i]);
+        i = i + 1u64;
+    };
+    out.into_vec()
+}
+
+@overflow(wrap)
+fn slot_base(index: u64) -> u64 {
+    CLIP_BASE + CLIP_HEADER + index * CLIP_SLOT_SIZE
+}
+
+fn slot_uti_len(ws: [u8], index: u64) -> u64 {
+    let len = ws_read_u64(ws, slot_base(index));
+    if len > CLIP_UTI_CAP { CLIP_UTI_CAP } else { len }
+}
+
+fn slot_data_len(ws: [u8], index: u64) -> u64 {
+    let len = ws_read_u64(ws, slot_base(index) + 8u64);
+    if len > CLIP_DATA_CAP { CLIP_DATA_CAP } else { len }
+}
+
+@overflow(wrap)
+fn slot_store(mut ws: [u8], index: u64, uti: [u8], data: [u8]) -> bool {
+    if index >= CLIP_MAX_ITEMS { return false };
+    if uti.len() == 0u64 || uti.len() > CLIP_UTI_CAP || data.len() > CLIP_DATA_CAP {
+        return false
+    };
+    let base = slot_base(index);
+    ws_write_u64(mut ws, base, uti.len());
+    ws_write_u64(mut ws, base + 8u64, data.len());
+    let _ = ws_write_slice(mut ws, base + 16u64, uti, CLIP_UTI_CAP);
+    let _ = ws_write_slice(mut ws, base + CLIP_DATA_OFFSET, data, CLIP_DATA_CAP);
+    true
+}
+
+fn slot_uti_vec(ws: [u8], index: u64) -> Vec<u8> {
+    if index >= CLIP_MAX_ITEMS { return Vec.new<u8>() };
+    let len = slot_uti_len(ws, index);
+    ws_read_vec(ws, slot_base(index) + 16u64, len)
+}
+
+@overflow(wrap)
+fn slot_data_to_output(mut ws: [u8], index: u64) -> u64 {
+    if index >= CLIP_MAX_ITEMS { return 0u64 };
+    let len = slot_data_len(ws, index);
+    let cap = ws.len();
+    let count = if len < cap { len } else { cap };
+    let src = slot_base(index) + CLIP_DATA_OFFSET;
+    let i = 0u64;
+    while i < count {
+        ws[i] = ws[src + i];
+        i = i + 1u64;
+    };
+    count
+}
+
+fn slot_data_vec(ws: [u8], index: u64) -> Vec<u8> {
+    if index >= CLIP_MAX_ITEMS { return Vec.new<u8>() };
+    let len = slot_data_len(ws, index);
+    ws_read_vec(ws, slot_base(index) + CLIP_DATA_OFFSET, len)
+}
+
+fn clipboard_items(ws: [u8]) -> u64 {
+    let n = ws_read_u64(ws, CLIP_BASE + 8u64);
+    if n > CLIP_MAX_ITEMS { CLIP_MAX_ITEMS } else { n }
+}
+
+fn clipboard_primary(ws: [u8]) -> u64 {
+    let p = ws_read_u64(ws, CLIP_BASE + 16u64);
+    if p > clipboard_items(ws) { 0u64 } else { p }
+}
+
+@overflow(wrap)
+fn increment_change(mut ws: [u8]) -> u64 {
+    let count = ws_read_u64(ws, CLIP_BASE) + 1u64;
+    ws_write_u64(mut ws, CLIP_BASE, count);
+    count
+}
+
+fn slot_matches_category(ws: [u8], index: u64, category: u64) -> bool {
+    let uti = slot_uti_vec(ws, index);
+    let n = uti.len();
+    if n == 0u64 { return false };
+    if uti_category(uti[0..n]) == category { return true };
+    if category == CAT_TEXT {
+        let mime = uti_to_mime_vec(uti[0..n]);
+        return slice_starts(mime[0..mime.len()], b"text/plain")
+    };
+    false
+}
+
+@export("clipboard_reset")
+pub fn clipboard_reset(mut ws: [u8]) {
+    let header = std.bytes.Bytes.with_capacity(CLIP_HEADER);
+    for _ in 0..CLIP_HEADER { header.push_byte(0u8) };
+    let _ = ws_write_slice(mut ws, CLIP_BASE, header.view_of(), CLIP_HEADER);
+    ws_write_u64(mut ws, CLIP_BASE, 0u64);
+    ws_write_u64(mut ws, CLIP_BASE + 8u64, 0u64);
+    ws_write_u64(mut ws, CLIP_BASE + 16u64, 0u64);
+    let _ = ws_write_u64(mut ws, CLIP_BASE + 24u64, CLIP_MAGIC);
+    for i in 0..CLIP_MAX_ITEMS {
+        let base = slot_base(i);
+        ws_write_u64(mut ws, base, 0u64);
+        ws_write_u64(mut ws, base + 8u64, 0u64);
+    };
+}
+
+@export("clipboard_clear")
+pub fn clipboard_clear(mut ws: [u8]) -> u64 {
+    ws_write_u64(mut ws, CLIP_BASE + 8u64, 0u64);
+    ws_write_u64(mut ws, CLIP_BASE + 16u64, 0u64);
+    for i in 0..CLIP_MAX_ITEMS {
+        let base = slot_base(i);
+        if i < CLIP_MAX_ITEMS {
+            if ws_read_u64(ws, base) == 0u64 && ws_read_u64(ws, base + 8u64) == 0u64 { continue };
+        };
+        ws_write_u64(mut ws, base, 0u64);
+        ws_write_u64(mut ws, base + 8u64, 0u64);
+    };
+    increment_change(mut ws)
+}
+
+@export("clipboard_change_count")
+pub fn clipboard_change_count(ws: [u8]) -> u64 {
+    ws_read_u64(ws, CLIP_BASE)
+}
+
+@export("clipboard_set_change_count")
+pub fn clipboard_set_change_count(mut ws: [u8], count: u64) -> u64 {
+    ws_write_u64(mut ws, CLIP_BASE, count);
+    count
+}
+
+@export("clipboard_item_count")
+pub fn clipboard_item_count(ws: [u8]) -> u64 {
+    clipboard_items(ws)
+}
+
+@export("clipboard_primary_index")
+pub fn clipboard_primary_index(ws: [u8]) -> u64 {
+    clipboard_primary(ws)
+}
+
+@export("clipboard_add_item")
+pub fn clipboard_add_item(mut ws: [u8], uti: [u8], data: [u8]) -> u64 {
+    let count = clipboard_items(ws);
+    if count >= CLIP_MAX_ITEMS { return 0u64 };
+    let norm = normalize_uti_vec(uti);
+    let n = norm.len();
+    if n == 0u64 || n > CLIP_UTI_CAP || data.len() > CLIP_DATA_CAP { return 0u64 };
+    if !slot_store(mut ws, count, norm[0..n], data) { return 0u64 };
+    ws_write_u64(mut ws, CLIP_BASE + 8u64, count + 1u64);
+    if clipboard_primary(ws) == 0u64 { ws_write_u64(mut ws, CLIP_BASE + 16u64, count + 1u64) };
+    let _ = increment_change(mut ws);
+    count + 1u64
+}
+
+@overflow(wrap)
+fn replace_single_item(mut ws: [u8], uti: str, uti_slice: [u8], data: [u8]) -> u64 {
+    let _ = uti;
+    ws_write_u64(mut ws, CLIP_BASE + 8u64, 0u64);
+    ws_write_u64(mut ws, CLIP_BASE + 16u64, 0u64);
+    if data.len() > 0u64 && data.len() <= CLIP_DATA_CAP {
+        let norm = normalize_uti_vec(uti_slice);
+        let n = norm.len();
+        if slot_store(mut ws, 0u64, norm[0..n], data) {
+            ws_write_u64(mut ws, CLIP_BASE + 8u64, 1u64);
+            ws_write_u64(mut ws, CLIP_BASE + 16u64, 1u64);
+        };
+    };
+    increment_change(mut ws)
+}
+
+@export("clipboard_set_text")
+pub fn clipboard_set_text(mut ws: [u8], text: [u8]) -> u64 {
+    replace_single_item(mut ws, "public.utf8-plain-text", b"public.utf8-plain-text", text)
+}
+
+@export("clipboard_set_url")
+pub fn clipboard_set_url(mut ws: [u8], url: [u8]) -> u64 {
+    replace_single_item(mut ws, "public.url", b"public.url", url)
+}
+
+@export("clipboard_set_image")
+pub fn clipboard_set_image(mut ws: [u8], png: [u8]) -> u64 {
+    replace_single_item(mut ws, "public.png", b"public.png", png)
+}
+
+@overflow(wrap)
+@export("clipboard_remove_item")
+pub fn clipboard_remove_item(mut ws: [u8], index: u64) -> bool {
+    let count = clipboard_items(ws);
+    if index >= count { return false };
+    let i = index;
+    while i + 1u64 < count {
+        ws_copy_bytes(mut ws, slot_base(i), slot_base(i + 1u64), CLIP_SLOT_SIZE);
+        i = i + 1u64;
+    };
+    let last = slot_base(count - 1u64);
+    ws_write_u64(mut ws, last, 0u64);
+    ws_write_u64(mut ws, last + 8u64, 0u64);
+    ws_write_u64(mut ws, CLIP_BASE + 8u64, count - 1u64);
+    let primary = clipboard_primary(ws);
+    if primary > 0u64 {
+        if primary - 1u64 == index {
+            ws_write_u64(mut ws, CLIP_BASE + 16u64, 0u64);
+        } else if primary - 1u64 > index {
+            ws_write_u64(mut ws, CLIP_BASE + 16u64, primary - 1u64);
+        };
+    };
+    let _ = increment_change(mut ws);
+    true
+}
+
+@export("clipboard_item_uti")
+pub fn clipboard_item_uti(ws: [u8], index: u64, mut out: [u8]) -> u32 {
+    if index >= clipboard_items(ws) { return write_str("", mut out) };
+    let v = slot_uti_vec(ws, index);
+    write_vec(v, mut out)
+}
+
+@export("clipboard_item_mime")
+pub fn clipboard_item_mime(ws: [u8], index: u64, mut out: [u8]) -> u32 {
+    if index >= clipboard_items(ws) { return write_str("", mut out) };
+    let uti = slot_uti_vec(ws, index);
+    let n = uti.len();
+    let v = uti_to_mime_vec(uti[0..n]);
+    write_vec(v, mut out)
+}
+
+@export("clipboard_item_data")
+pub fn clipboard_item_data(mut ws: [u8], index: u64) -> u64 {
+    if index >= clipboard_items(ws) { return 0u64 };
+    slot_data_to_output(mut ws, index)
+}
+
+@export("clipboard_primary_uti")
+pub fn clipboard_primary_uti(ws: [u8], mut out: [u8]) -> u32 {
+    let primary = clipboard_primary(ws);
+    if primary == 0u64 { return write_str("", mut out) };
+    let v = slot_uti_vec(ws, primary - 1u64);
+    write_vec(v, mut out)
+}
+
+@export("clipboard_primary_data")
+pub fn clipboard_primary_data(mut ws: [u8]) -> u64 {
+    let primary = clipboard_primary(ws);
+    if primary == 0u64 { return 0u64 };
+    slot_data_to_output(mut ws, primary - 1u64)
+}
+
+@export("clipboard_string")
+pub fn clipboard_string(ws: [u8], mut out: [u8]) -> u32 {
+    let count = clipboard_items(ws);
+    let i = 0u64;
+    while i < count {
+        if slot_data_len(ws, i) > 0u64 && slot_matches_category(ws, i, CAT_TEXT) {
+            let v = slot_data_vec(ws, i);
+            return write_vec(v, mut out);
+        };
+        i = i + 1u64;
+    };
+    write_str("", mut out)
+}
+
+@export("clipboard_url")
+pub fn clipboard_url(ws: [u8], mut out: [u8]) -> u32 {
+    let count = clipboard_items(ws);
+    let i = 0u64;
+    while i < count {
+        if slot_matches_category(ws, i, CAT_URL) {
+            let v = slot_data_vec(ws, i);
+            return write_vec(v, mut out);
+        };
+        i = i + 1u64;
+    };
+    write_str("", mut out)
+}
+
+@export("clipboard_image")
+pub fn clipboard_image(mut ws: [u8]) -> u64 {
+    let count = clipboard_items(ws);
+    let i = 0u64;
+    while i < count {
+        if slot_matches_category(ws, i, CAT_IMAGE) {
+            return slot_data_to_output(mut ws, i);
+        };
+        i = i + 1u64;
+    };
+    0u64
+}
+
+@export("clipboard_has_type")
+pub fn clipboard_has_type(ws: [u8], uti: [u8]) -> bool {
+    let target = normalize_uti_vec(uti);
+    let tn = target.len();
+    if tn == 0u64 { return false };
+    let count = clipboard_items(ws);
+    let i = 0u64;
+    while i < count {
+        let item = slot_uti_vec(ws, i);
+        let n = item.len();
+        if uti_conforms_to(item[0..n], target[0..tn]) { return true };
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("clipboard_has_strings")
+pub fn clipboard_has_strings(ws: [u8]) -> bool {
+    let count = clipboard_items(ws);
+    let i = 0u64;
+    while i < count {
+        if slot_data_len(ws, i) > 0u64 && slot_matches_category(ws, i, CAT_TEXT) { return true };
+        i = i + 1u64;
+    };
+    false
+}
+
+@export("clipboard_has_urls")
+pub fn clipboard_has_urls(ws: [u8]) -> bool {
+    clipboard_has_type(ws, b"public.url")
+}
+
+@export("clipboard_has_images")
+pub fn clipboard_has_images(ws: [u8]) -> bool {
+    clipboard_has_type(ws, b"public.image")
+}
