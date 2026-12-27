@@ -2,7 +2,7 @@ import makeUI from '../runtime/wasm/iosui.mjs'
 import {fixed,points} from './ios-oil'
 import type {Hit,Rect} from './paint'
 import type {Element,Scene} from './ios-scene'
-import type {Point,Touch} from './types'
+import type {PinchEvent,Point,Touch} from './types'
 
 export const DECELERATION_RATE_NORMAL=0.998
 export const FLING_MIN_VELOCITY=60
@@ -87,10 +87,12 @@ export type Menu={items:Element[],anchor?:Rect,bounds?:Rect,worker:boolean,scrol
 type Host={
   controls:()=>Hit[],scroll:()=>number,pan:(offset:number,options?:{bounce?:boolean})=>void,repaint:()=>void,
   activate:(id:number)=>void,refresh:(id:number)=>void,back:()=>void,resizeSheet?:(expanded:boolean)=>void,
+  scrubSlider?:(id:number,ratio:number,phase:'start'|'move'|'end')=>void,
   onTouchDown?:()=>void,onPanEnd?:(velocity:number,editor?:boolean)=>void,
   onSheetRelease?:(action:SheetReleaseAction,offset:number,velocityY:number)=>void,
   canEdgeBack?:()=>boolean,viewportWidth?:()=>number,
   onEdgeBackStart?:()=>void,onEdgeBackEnd?:(commit:boolean,progress:number,velocityX:number)=>void,
+  onPinch?:(event:PinchEvent)=>void,
 }
 
 // The device recognizer owns system edges. Oil recognizes application
@@ -103,8 +105,11 @@ export class IOSGestures {
   private touchStartX=0; private touchStartY=0
   private sheetAdjustable=false; private sheetExpanded=false
   private sceneCanGoBack=false; private sceneBlocked=false
+  private activeSlider?:{id:number,left:number,width:number,reversed:boolean,lastRatio:number}
   edgeBackActive=false
   edgeBackProgress=0
+  // The painter reports the resolved SwiftUI layout direction every frame.
+  rtl=false
   constructor(private host:Host,private ui=makeUI()) {}
   get overscroll(){return points(this.ui.overscroll())}
   get progress(){return points(this.ui.pull_progress())}
@@ -123,6 +128,7 @@ export class IOSGestures {
   refreshArea=(id:number,x:number,y:number,w:number,bottom:number)=>this.ui.list_region(id,x,y,w,bottom)
   private inRect(x:number,y:number,r:Rect){return this.ui.in_rect(x,y,fixed(r.x),fixed(r.y),fixed(r.width),fixed(r.height))}
   private hit(p:Point){const x=fixed(p.x),y=fixed(p.y);return this.host.controls().find(c=>!c.disabled&&this.inRect(x,y,c))}
+  private get width(){return Math.max(1,this.host.viewportWidth?.()??390)}
   private allowEdgeBack():boolean {
     if(this.menu)return false
     return this.host.canEdgeBack?this.host.canEdgeBack():(this.sceneCanGoBack&&!this.sceneBlocked)
@@ -137,13 +143,15 @@ export class IOSGestures {
        ((this.edgeBackActive&&scene.canGoBack===previous.canGoBack)||this.ui.retain_contact(!!this.menu,scene.canGoBack===previous.canGoBack))&&
        JSON.stringify([scene.tree,scene.menu,scene.alert])===JSON.stringify([previous.tree,previous.menu,previous.alert]))return
     const anchor=this.anchor
+    const preservedSlider=!scene.alert&&!scene.menu?.length?this.activeSlider:undefined
     this.cancel();this.refreshing=false;this.beginPaint()
+    if(preservedSlider)this.activeSlider=preservedSlider
     const items=scene.menu?.filter(n=>!n.hidden).flatMap(n=>n.kind==='picker'?[n,...(n.children||[]).filter(c=>!c.hidden)]:[n])
     if(items?.length)this.menu={items,anchor,worker:true,scroll:0,limit:0}
   }
   cancel(){
     clearTimeout(this.timer);this.ui.cancel_finger();this.tracker.reset()
-    this.pressed=this.menu=this.anchor=undefined
+    this.pressed=this.menu=this.anchor=this.activeSlider=undefined
     this.edgeArmed=this.edgeBackActive=false;this.edgeBackProgress=0
     this.sheetAdjustable=this.sheetExpanded=false
   }
@@ -153,6 +161,13 @@ export class IOSGestures {
     this.cancel();if(route===2)this.host.back();this.host.repaint()
     return true
   }
+  pinch(event:PinchEvent) {
+    if(event.phase==='start') {
+      this.host.onTouchDown?.()
+      this.cancel()
+    }
+    this.host.onPinch?.(event)
+  }
   wheel(dy:number,dx=0,x?:number,y?:number) {
     if(this.menu){this.menu.scroll=points(this.ui.wheel(fixed(this.menu.scroll),fixed(dy),fixed(this.menu.limit)));this.host.repaint()}
     else if(x!==undefined&&y!==undefined&&(this.ui.accessory_wheel(x,y,fixed(dx),fixed(dy))||
@@ -161,15 +176,33 @@ export class IOSGestures {
     }
     else{this.host.onTouchDown?.();this.cancel();this.host.pan(this.host.scroll()+dy)}
   }
+  private sliderRatio(x:number,left:number,width:number,reversed:boolean) {
+    const inset=Math.min(14,width*0.15)
+    const span=Math.max(1,width-inset*2)
+    const ratio=Math.max(0,Math.min(1,(x-(left+inset))/span))
+    return reversed?1-ratio:ratio
+  }
   private down(start:Point) {
     clearTimeout(this.timer)
     this.host.onTouchDown?.()
     this.tracker.reset();this.tracker.add(start.x,start.y)
     this.touchStartX=start.x;this.touchStartY=start.y
     this.edgeBackActive=false;this.edgeBackProgress=0
+    this.activeSlider=undefined
     this.edgeStartX=start.x;this.edgeStartY=start.y
     const ui=this.ui,hit=this.hit(start),row=hit&&this.rows.get(hit),x=fixed(start.x),y=fixed(start.y),id=ui.swipe_id()
-    this.edgeArmed=start.x<=EDGE_BACK_WIDTH&&this.allowEdgeBack()&&!ui.over_accessory(x,y)
+    if(!this.menu&&row?.kind==='slider'&&row.action&&!row.disabled&&hit&&this.host.scrubSlider) {
+      const b=row.bounds
+      const left=typeof b?.x==='number'?b.x:hit.x
+      const width=typeof b?.width==='number'&&b.width>0?b.width:hit.width
+      const reversed=!!b?.reversed,ratio=this.sliderRatio(start.x,left,width,reversed)
+      this.activeSlider={id:row.action,left,width,reversed,lastRatio:ratio}
+      this.edgeArmed=false;this.pressed=undefined
+      this.host.scrubSlider(row.action,ratio,'start')
+      this.host.repaint()
+      return
+    }
+    this.edgeArmed=(this.rtl?this.width-start.x:start.x)<=EDGE_BACK_WIDTH&&this.allowEdgeBack()&&!ui.over_accessory(x,y)
     this.sheetAdjustable=row?.kind==='grabber'&&row?.style==='adjustable'&&!!this.host.resizeSheet
     this.sheetExpanded=!!row?.selected
     let over=false
@@ -181,7 +214,8 @@ export class IOSGestures {
     if(!press){this.edgeArmed=false;this.dismiss();return}
     for(const leading of [true,false]){
       const visible=(leading?row?.leading:row?.trailing)?.filter(n=>!n.hidden),first=visible?.[0]
-      ui.row_actions(leading,visible?.length||0,leading?row?.leadingFullSwipe:row?.trailingFullSwipe,first?.action||0,first?.disabled)
+      // Oil tracks the left and right edges. Leading is the right one in RTL.
+      ui.row_actions(leading!==this.rtl,visible?.length||0,leading?row?.leadingFullSwipe:row?.trailingFullSwipe,first?.action||0,first?.disabled)
     }
     this.pressed=press===3?undefined:hit
     if(press===2&&items&&hit)this.timer=window.setTimeout(()=>{
@@ -193,11 +227,24 @@ export class IOSGestures {
     if(action==='down')return this.down(p)
     const ui=this.ui,up=action==='up',x=fixed(p.x),y=fixed(p.y)
     this.tracker.add(p.x,p.y)
-    if(this.edgeBackActive) {
-      const width=Math.max(1,this.host.viewportWidth?.()??390)
-      this.edgeBackProgress=Math.max(0,Math.min(1,(p.x-this.edgeStartX)/width))
+    if(this.activeSlider) {
+      const s=this.activeSlider
+      const ratio=this.sliderRatio(p.x,s.left,s.width,s.reversed)
       if(up) {
-        const {vx}=this.tracker.velocity()
+        this.activeSlider=undefined
+        this.host.scrubSlider?.(s.id,ratio,'end')
+      } else if(Math.abs(ratio-s.lastRatio)>=0.002) {
+        s.lastRatio=ratio
+        this.host.scrubSlider?.(s.id,ratio,'move')
+      }
+      this.host.repaint()
+      return
+    }
+    if(this.edgeBackActive) {
+      const inward=this.rtl?-1:1
+      this.edgeBackProgress=Math.max(0,Math.min(1,(p.x-this.edgeStartX)*inward/this.width))
+      if(up) {
+        const vx=this.tracker.velocity().vx*inward
         const progress=this.edgeBackProgress
         const commit=progress>EDGE_BACK_COMMIT_PROGRESS||vx>EDGE_BACK_COMMIT_VELOCITY
         this.edgeBackActive=false;this.edgeArmed=false;this.edgeBackProgress=0
@@ -208,15 +255,14 @@ export class IOSGestures {
       return
     }
     if(this.edgeArmed) {
-      const dx=p.x-this.edgeStartX,dy=p.y-this.edgeStartY
+      const dx=(p.x-this.edgeStartX)*(this.rtl?-1:1),dy=p.y-this.edgeStartY
       if(up) {
         this.edgeArmed=false
       } else if(dx>8&&dx>Math.abs(dy)*1.2) {
         this.edgeArmed=false;this.edgeBackActive=true
         clearTimeout(this.timer);this.pressed=undefined;ui.cancel_finger()
         this.host.onEdgeBackStart?.()
-        const width=Math.max(1,this.host.viewportWidth?.()??390)
-        this.edgeBackProgress=Math.max(0,Math.min(1,dx/width))
+        this.edgeBackProgress=Math.max(0,Math.min(1,dx/this.width))
         this.host.repaint()
         return
       } else if(Math.abs(dy)>9||dx<-6) {

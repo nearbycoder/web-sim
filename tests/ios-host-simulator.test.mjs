@@ -225,6 +225,11 @@ function tapKey(kbd, keyId) {
     preventDefault() { prevented = true },
     stopPropagation() { stopped = true },
   })
+  btn.dispatchEvent({
+    type: 'pointerup',
+    preventDefault() {},
+    stopPropagation() {},
+  })
   assert.equal(prevented, true, `Key "${keyId}" pointerdown must call preventDefault() to preserve input focus`)
   assert.equal(stopped, true, `Key "${keyId}" pointerdown must stopPropagation()`)
   return btn

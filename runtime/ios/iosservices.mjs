@@ -101,7 +101,7 @@ export const services = makeServices({
   fixed: (i, places) => pin(refs[i].toFixed(places)),
   utf8: s => pin(new TextEncoder().encode(s)),
   range_error: i => { throw new RangeError(refs[i]) },
-  now_ms: () => Date.now(),
+  now_ms: () => guestNowMs(guest),
   system_setting: key => pin(Intl.DateTimeFormat().resolvedOptions()[key]),
   locale_tag: i => resolved(() => Intl.DateTimeFormat.supportedLocalesOf([refs[i]])[0] || refs[i]),
   locale_week: i => {
@@ -171,6 +171,149 @@ export function serviceFamily(register, message, dispatch) {
 
 export const serviceValue = (g, fn, ...args) => enter(g, value, fn, ...args)
 export const serviceCall = (g, fn, ...args) => enter(g, call, fn, ...args)
+
+export function guestNowMs(g) {
+  const override = g?.options?.clockMs
+  if (typeof override === 'function') {
+    const val = override()
+    if (typeof val === 'number' && Number.isFinite(val)) return val
+  } else if (typeof override === 'number' && Number.isFinite(override)) {
+    return override
+  }
+  return Date.now()
+}
+
+function ensureOptions(g) {
+  if (!g || typeof g !== 'object') throw new RangeError('Expected guest instance')
+  g.options ??= {}
+  return g.options
+}
+
+export function setLocale(g, locale) {
+  const opts = ensureOptions(g)
+  if (locale == null || locale === '') delete opts.locale
+  else opts.locale = String(locale)
+  return opts.locale
+}
+
+export function setTimeZone(g, timeZone) {
+  const opts = ensureOptions(g)
+  if (timeZone == null || timeZone === '') delete opts.timeZone
+  else opts.timeZone = String(timeZone)
+  return opts.timeZone
+}
+
+export function setClockMs(g, clockMs) {
+  const opts = ensureOptions(g)
+  if (clockMs == null) {
+    delete opts.clockMs
+    return undefined
+  }
+  if (typeof clockMs === 'function') {
+    opts.clockMs = clockMs
+    return clockMs
+  }
+  const n = Number(clockMs)
+  if (!Number.isFinite(n)) throw new RangeError('Invalid clockMs value')
+  opts.clockMs = n
+  return n
+}
+
+export function setLowPower(g, enabled) {
+  const opts = ensureOptions(g)
+  opts.lowPower = !!enabled
+  return opts.lowPower
+}
+
+export function setEnvironment(g, overrides = {}) {
+  if (!overrides || typeof overrides !== 'object') return getEnvironment(g)
+  if ('locale' in overrides) setLocale(g, overrides.locale)
+  if ('timeZone' in overrides) setTimeZone(g, overrides.timeZone)
+  if ('clockMs' in overrides) setClockMs(g, overrides.clockMs)
+  if ('lowPower' in overrides) setLowPower(g, overrides.lowPower)
+  if (g?.options) {
+    if (typeof overrides.biometricsEnrolled === 'boolean') g.options.biometricsEnrolled = overrides.biometricsEnrolled
+    if (typeof overrides.biometricsKind === 'string') g.options.biometricsKind = overrides.biometricsKind
+  }
+  return getEnvironment(g)
+}
+
+export function getEnvironment(g) {
+  const opts = g?.options || {}
+  const resolved = Intl.DateTimeFormat().resolvedOptions()
+  return {
+    locale: opts.locale || resolved.locale,
+    timeZone: opts.timeZone || resolved.timeZone,
+    clockMs: opts.clockMs,
+    nowMs: guestNowMs(g),
+    lowPower: !!opts.lowPower,
+  }
+}
+
+function finiteNumber(value, name) {
+  if (value === undefined) return undefined
+  const n = Number(value)
+  if (!Number.isFinite(n)) throw new RangeError(`Invalid motion ${name}`)
+  return n
+}
+
+function normalizeVector(raw, flatX, flatY, flatZ, prefix) {
+  const out = {}
+  const x = raw && raw.x !== undefined ? finiteNumber(raw.x, `${prefix}.x`) : finiteNumber(flatX, `${prefix}x`)
+  const y = raw && raw.y !== undefined ? finiteNumber(raw.y, `${prefix}.y`) : finiteNumber(flatY, `${prefix}y`)
+  const z = raw && raw.z !== undefined ? finiteNumber(raw.z, `${prefix}.z`) : finiteNumber(flatZ, `${prefix}z`)
+  if (x !== undefined) out.x = x
+  if (y !== undefined) out.y = y
+  if (z !== undefined) out.z = z
+  return Object.keys(out).length ? out : undefined
+}
+
+export function setMotion(g, input = {}) {
+  if (!g || typeof g !== 'object') throw new RangeError('Expected guest instance')
+  if (!input || typeof input !== 'object') throw new RangeError('Expected motion update object')
+  const acceleration = normalizeVector(input.acceleration, input.ax, input.ay, input.az, 'a')
+  const rotationRate = normalizeVector(input.rotationRate, input.gx, input.gy, input.gz, 'g')
+  const magneticField = normalizeVector(input.magneticField, input.mx, input.my, input.mz, 'm')
+  const gravity = normalizeVector(input.gravity, input.ax, input.ay, input.az, 'gravity')
+  const userAcceleration = normalizeVector(input.userAcceleration, undefined, undefined, undefined, 'userAcceleration')
+  const attRaw = input.attitude
+  const attitude = {}
+  const roll = attRaw?.roll !== undefined ? finiteNumber(attRaw.roll, 'roll') : finiteNumber(input.roll, 'roll')
+  const pitch = attRaw?.pitch !== undefined ? finiteNumber(attRaw.pitch, 'pitch') : finiteNumber(input.pitch, 'pitch')
+  const yaw = attRaw?.yaw !== undefined ? finiteNumber(attRaw.yaw, 'yaw') : finiteNumber(input.yaw, 'yaw')
+  if (roll !== undefined) attitude.roll = roll
+  if (pitch !== undefined) attitude.pitch = pitch
+  if (yaw !== undefined) attitude.yaw = yaw
+  const update = {}
+  if (acceleration) update.acceleration = acceleration
+  if (rotationRate) update.rotationRate = rotationRate
+  if (gravity) update.gravity = gravity
+  if (userAcceleration) update.userAcceleration = userAcceleration
+  if (Object.keys(attitude).length) update.attitude = attitude
+  if (magneticField) update.magneticField = magneticField
+  const state = serviceValue(g, services.push_motion, update)
+  return {
+    acceleration: { ...state.acceleration },
+    rotationRate: { ...state.rotationRate },
+    gravity: { ...state.gravity },
+    userAcceleration: { ...state.userAcceleration },
+    attitude: { ...state.attitude },
+    magneticField: { ...state.magneticField },
+  }
+}
+
+export function getMotion(g) {
+  const state = g?._motionState
+  if (!state) return null
+  return {
+    acceleration: { ...state.acceleration },
+    rotationRate: { ...state.rotationRate },
+    gravity: { ...state.gravity },
+    userAcceleration: { ...state.userAcceleration },
+    attitude: { ...state.attitude },
+    magneticField: { ...state.magneticField },
+  }
+}
 
 export const locationPresets = Object.freeze(value(services.location_presets))
 for (const preset of Object.values(locationPresets)) Object.freeze(preset)

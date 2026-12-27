@@ -1,38 +1,100 @@
 record Interval(low:u64,high:u64);
 // Preserve the guest's CGRect origin: a drawing typically requests a crop
 // around its strokes, including negative coordinates for leading margins.
-private fn ink() -> u64 needs {native} {
+private fn stroke_rgba(stroke:u64,eraser:bool) -> u64 needs {native} {
     let color=new_array();
-    for i in range(3) { append_number(color,INK_RGB) };
-    append_number(color,1);
-    color
+    if eraser {
+        append_number(color,0); append_number(color,0); append_number(color,0); append_number(color,1);
+        color
+    } else {
+        let parsed=rgba(get_ref(stroke,"color"));
+        for i in range(3) { append(color,ref_item(parsed,i)) };
+        let base_a=real_bits(ref_item(parsed,3));
+        let eff_a=f64_mul_bits(base_a,stroke_alpha_bits(stroke));
+        append(color,box(eff_a));
+        color
+    }
 }
-private fn stroke_command(stroke:u64,color:u64) -> u64 needs {native} {
+// Catmull-Rom subdivision through every control point. Collinear samples
+// remain exactly on the line while curved gestures round smoothly.
+private fn catmull_axis(p0:u64,p1:u64,p2:u64,p3:u64,t:u64) -> u64 needs {native} {
+    let t2=f64_mul_bits(t,t);
+    let t3=f64_mul_bits(t2,t);
+    let term1=f64_mul_bits(DOUBLE_TWO,p1);
+    let term2=f64_mul_bits(f64_sub_bits(p2,p0),t);
+    let q=f64_sub_bits(f64_add_bits(f64_sub_bits(f64_mul_bits(DOUBLE_TWO,p0),f64_mul_bits(real(5),p1)),
+        f64_mul_bits(real(4),p2)),p3);
+    let r=f64_add_bits(f64_sub_bits(p3,p0),f64_mul_bits(real(3),f64_sub_bits(p1,p2)));
+    let sum=f64_add_bits(f64_add_bits(term1,term2),f64_add_bits(f64_mul_bits(q,t2),f64_mul_bits(r,t3)));
+    f64_mul_bits(DOUBLE_HALF,sum)
+}
+private fn smooth_catmull(points:u64) -> u64 needs {native} {
+    let n=ref_length(points)/2;
+    if n<=2 || n>1024 { points } else {
+        let out=new_array();
+        let mark=scope_mark();
+        let steps=6;
+        for seg in range(sat_sub(n,1)) {
+            let i0=if seg==0 { 0 } else { sat_sub(seg,1) };
+            let i1=seg; let i2=sat_add(seg,1);
+            let i3=if sat_add(seg,2)<n { sat_add(seg,2) } else { sat_sub(n,1) };
+            let p0=real_bits(ref_item(points,wrap_mul(i0,2)));
+            let q0=real_bits(ref_item(points,sat_add(wrap_mul(i0,2),1)));
+            let p1=real_bits(ref_item(points,wrap_mul(i1,2)));
+            let q1=real_bits(ref_item(points,sat_add(wrap_mul(i1,2),1)));
+            let p2=real_bits(ref_item(points,wrap_mul(i2,2)));
+            let q2=real_bits(ref_item(points,sat_add(wrap_mul(i2,2),1)));
+            let p3=real_bits(ref_item(points,wrap_mul(i3,2)));
+            let q3=real_bits(ref_item(points,sat_add(wrap_mul(i3,2),1)));
+            for s in range(steps) {
+                let t=f64_div_bits(real(s),real(steps));
+                append(out,box(catmull_axis(p0,p1,p2,p3,t)));
+                append(out,box(catmull_axis(q0,q1,q2,q3,t)))
+            };
+            scope_release(mark)
+        };
+        let last=wrap_mul(sat_sub(n,1),2);
+        append(out,box(real_bits(ref_item(points,last))));
+        append(out,box(real_bits(ref_item(points,sat_add(last,1)))));
+        out
+    }
+}
+private fn stroke_command(stroke:u64) -> u64 needs {native} {
     let points=get_ref(stroke,"points");
+    let smoothed=smooth_catmull(points);
+    let width=stroke_width_bits(stroke);
+    let ink_type=get_ref(stroke,"inkType");
+    let eraser=truth(stroke,"eraser") || text_matches(ink_type,"eraser");
+    let square=!eraser && text_matches(get_ref(stroke,"cap"),"square");
     let op=new_record();
-    set_ref(op,"color",color);
-    // Use the round-cap software stroke on both browser and headless paths.
+    set_ref(op,"color",stroke_rgba(stroke,eraser));
     set_bool(op,"extended",true);
+    set_number(op,"lineCap",if square { 2 } else { 1 });
+    set_number(op,"lineJoin",if square { 2 } else { 1 });
+    set_ref(op,"inkType",ink_type);
+    if text_matches(ink_type,"pencil") { set_text(op,"texture","grain") }
+    else { if text_matches(ink_type,"marker") { set_text(op,"texture","highlighter") } };
+    if eraser { set_number(op,"blendMode",23) };
     if ref_length(points)==2 {
-        let box=point_box(real_bits(ref_item(points,0)),real_bits(ref_item(points,1)));
-        let oval=new_array();
-        append(oval,box(box.x)); append(oval,box(box.y));
-        append_number(oval,INK_WIDTH); append_number(oval,INK_WIDTH);
-        set_ref(op,"oval",oval)
+        let extent=point_box_width(real_bits(ref_item(points,0)),real_bits(ref_item(points,1)),width);
+        let box_arr=new_array();
+        append(box_arr,box(extent.x)); append(box_arr,box(extent.y));
+        append(box_arr,box(width)); append(box_arr,box(width));
+        set_ref(op,if square { "rect" } else { "oval" },box_arr)
     } else {
         let path=new_array();
         let mark=scope_mark();
-        for i in range(ref_length(points)/2) {
+        for i in range(ref_length(smoothed)/2) {
             let pair=new_array();
             let k=wrap_mul(i,2);
             append(pair,bool_ref(i==0));
-            append(pair,ref_item(points,k));
-            append(pair,ref_item(points,sat_add(k,1)));
+            append(pair,ref_item(smoothed,k));
+            append(pair,ref_item(smoothed,sat_add(k,1)));
             append(path,pair);
             scope_release(mark)
         };
         set_ref(op,"points",path);
-        set_number(op,"stroke",number(stroke,"width"))
+        set_ref(op,"stroke",box(width))
     };
     op
 }
@@ -54,7 +116,7 @@ private fn raster_scale(value:u64,w:u64,h:u64,scale:u64) -> u64 needs {native} {
     let edges=real(wrap_mul(6,number(value,"edges")));
     if fits(w,h,scale,area,edges) { scale } else {
         let limits=fold i in range(32) with r=Interval(0,scale) {
-            let mid=f64_div_bits(f64_add_bits(r.low,r.high),real(2));
+            let mid=f64_div_bits(f64_add_bits(r.low,r.high),DOUBLE_TWO);
             if fits(w,h,mid,area,edges) { Interval(mid,r.high) } else { Interval(r.low,mid) }
         };
         limits.low
@@ -80,10 +142,9 @@ fn drawing_image(value:u64) -> u64 needs {native} {
         set_ref(renderer,"scale",box(scale));
         let commands=new_array();
         let strokes=get_ref(value,"strokes");
-        let color=ink();
         let mark=scope_mark();
         for i in range(ref_length(strokes)) {
-            append(commands,stroke_command(ref_item(strokes,i),color));
+            append(commands,stroke_command(ref_item(strokes,i)));
             scope_release(mark)
         };
         let image=new_record();

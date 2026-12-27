@@ -1,5 +1,6 @@
 import makeViews from '../wasm/views.mjs'
 import { pencilCanvas } from './pencilkit.mjs'
+import { createWebPage, ensureWebView, webPageInfo, webPageLoadHTML, webPageLoadRequest, webPageReload } from './webview.mjs'
 import { hex } from './image.mjs'
 import { calendarInput, calendarNextDay, calendarWallValue } from './calendar.mjs'
 import { invokeGuestBlock, retainGuestBlock } from './services.mjs'
@@ -133,7 +134,7 @@ export const views=makeViews({
     float.setUint32(4,hi,true)
     return pin(float.getFloat64(0,true))
   },
-  clock_milliseconds:()=>Date.now(),
+  clock_milliseconds:()=>typeof guest.options?.clock==='function'?guest.options.clock():Date.now(),
   iso_date:i=>pin(new Date(refs[i]).toISOString()),
   number_input:i=>pin(Number(refs[i])),
   wall_date:i=>pin(calendarWallValue(guest,refs[i])),
@@ -197,6 +198,12 @@ export const views=makeViews({
   picker_image:ref=>guest.pickerImage(ref),
   attachment_preview:(ref,limit)=>pin(guest.pickerThumbnail(ref,limit)),
   canvas_sync:(p,node,points)=>pencilCanvas(guest,p,refs[node],refs[points]),
+  ensure_webview:p=>pin(ensureWebView(guest,p)),
+  webpage_init:()=>createWebPage(guest),
+  webpage_info:p=>pin(webPageInfo(guest,p)),
+  webpage_load_html:(p,html,base)=>webPageLoadHTML(guest,p,refs[html],base),
+  webpage_load_request:(p,req)=>webPageLoadRequest(guest,p,req),
+  webpage_reload:(p,fromOrigin)=>webPageReload(guest,p,fromOrigin),
   picker_getter:start=>views.named_type(context.name.slice(start,-5),0,true),
   extension_type:parent=>{
     const ext=guest.str().toLowerCase()
@@ -216,11 +223,19 @@ export const views=makeViews({
 
   // Reader closures, geometry, coordinates and animation transactions.
   mutate_view:fn=>{
+    const animArg=Number(guest.reg(0))
+    const animRec=animArg?guest.objects.get(animArg):null
+    let durationMs=220
+    if(animRec?.name==='Animation'&&typeof animRec.value?.duration==='number'&&Number.isFinite(animRec.value.duration)&&animRec.value.duration>0) {
+      durationMs=Math.max(80,Math.min(1000,Math.round(animRec.value.duration*1000)))
+    }
+    guest._animSeq=(guest._animSeq|0)+1
+    guest._pendingAnimation={seq:guest._animSeq,durationMs}
     const [value,,,,,,,,error]=guest.call(fn,{8:guest.reg(8),20:guest.reg(2),21:0})
     guest.reg(21,error)
     guest.ret(value)
   },
-  animation_value:standard=>guest.object('Animation',{duration:standard?0.35:guest.double(0)}),
+  animation_value:standard=>guest.object('Animation',{duration:standard?0.22:guest.double(0)}),
 
   // Modal presentation records and transient builders.
   retained_capture:p=>guest.savedContext(p),
@@ -416,7 +431,11 @@ export const views=makeViews({
   note_mutation:()=>guest.bumpMutation?.(),
   inline_appearance:(meta,source,single)=>guest.captureAppearances(meta,source,single),
   // Application, scene and window lifetimes.
-  app_delegate:type=>guest.object(guest.objName(type),undefined,type),
+  app_delegate:type=>{
+    const ptr=guest.object(guest.objName(type),undefined,type)
+    guest._appDelegate=ptr
+    return ptr
+  },
 
   // Selector results and labels on the current element.
   describe_word:(p,size,signed)=>{
@@ -486,6 +505,12 @@ export const views=makeViews({
   // Environment keys and the current parent chain.
   env_real_result:i=>guest.double(0,refs[i]),
   env_real_bits:i=>pin(doubleBits(refs[i])),
+  env_word_ref:(lo,hi)=>pin((BigInt(hi>>>0)<<32n)|BigInt(lo>>>0)),
+  write_env_word:(p,i)=>{
+    const v=refs[i]
+    guest.put(p,typeof v==='bigint'?v:BigInt(Math.trunc(Number(v)||0)))
+  },
+  write_env_string:(p,i)=>guest.put(p,...guest.pair(refs[i]==null?'':String(refs[i]))),
   boolean_key:path=>pin(guest.booleanKey(path)),
   env_spelling:(address,name)=>guest.typeName(address).key===name,
   env_evaluate:(path,input,output,boolean,i)=>{
@@ -494,7 +519,11 @@ export const views=makeViews({
     guest.readingEnvironment=key
     try {
       guest.call(guest.symbol('_swift_getAtKeyPath'),{0:input,1:path,8:output,21:0})
-      key.fallback=boolean?!!guest.byte(output):guest.word(output)
+      const sp=key?.spelling
+      if(boolean||sp==='Sb')key.fallback=!!guest.byte(output)
+      else if(sp==='SS')key.fallback=guest.strAt(output)
+      else if(sp==='[ColorScheme]'||sp==='[DynamicTypeSize]'||sp==='[ScenePhase]'||sp==='[UserInterfaceSizeClass]'||sp==='[LayoutDirection]')key.fallback=guest.byte(output)
+      else key.fallback=guest.word(output)
     } finally {guest.readingEnvironment=previous}
   },
   env_default:(fn,meta,witness,out)=>{guest.noteBodyDynamic?.();return guest.call(fn,{0:meta,1:witness,8:out,20:meta,21:0})},

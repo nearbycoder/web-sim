@@ -195,12 +195,87 @@ export function serviceHost(g,pin,get) {
     null_record:()=>pin(Object.create(null)),
     random_bytes:(start,n)=>crypto.getRandomValues(g.foundation.bytes.subarray(start,start+n)),
     data_pair:i=>pin(g.dataPair(get(i))),
+    string_pair:i=>pin(g.pair(get(i))),
     request_url:i=>pin(new URL(get(i))),
     request_controller:()=>pin(new AbortController()),
     transport_request:i=>pin(g.options.request?.(get(i))),
     request_completion:(task,i)=>{
       const value=get(i)
       return pin(reply=>g.foundation.run('deliver_reply',task,value,reply))
+    },
+    bytes_completion:(bytesObj,i)=>{
+      const stream=get(i)
+      return pin(reply=>{
+        const wakeup=g.foundation.value('deliver_bytes_reply',bytesObj,stream,reply)
+        if(wakeup?.waiter)g.resume(wakeup.waiter,wakeup.regs)
+      })
+    },
+    download_async_completion:i=>{
+      const waiter=get(i)
+      return pin(reply=>{
+        const regs=g.foundation.value('download_async_args',reply)
+        g.resume(waiter,regs)
+      })
+    },
+    stream_push_bytes:(i,dataRef)=>{
+      const stream=get(i),bytes=get(dataRef)
+      if(bytes?.length)stream.chunks.push(bytes)
+    },
+    stream_take_byte:i=>{
+      const stream=get(i)
+      while(stream.chunks.length) {
+        const chunk=stream.chunks[0]
+        if(stream.offset<chunk.length) {
+          const b=chunk[stream.offset++]
+          if(stream.offset>=chunk.length){stream.chunks.shift();stream.offset=0}
+          return b
+        }
+        stream.chunks.shift();stream.offset=0
+      }
+      return 256
+    },
+    stream_take_chunk:i=>{
+      const stream=get(i)
+      while(stream.chunks.length) {
+        const chunk=stream.chunks.shift(),off=stream.offset
+        stream.offset=0
+        if(off<chunk.length)return pin(off===0?chunk:chunk.subarray(off))
+      }
+      return 0
+    },
+    stream_take_line:(i,eof)=>{
+      const stream=get(i)
+      let buf=stream.lineBytes
+      if(stream.chunks.length) {
+        let total=buf?buf.length:0
+        for(let c=0;c<stream.chunks.length;c++)total+=stream.chunks[c].length-(c===0?stream.offset:0)
+        const merged=new Uint8Array(total)
+        let pos=0
+        if(buf){merged.set(buf,0);pos=buf.length}
+        while(stream.chunks.length) {
+          const chunk=stream.chunks.shift(),off=stream.offset
+          stream.offset=0
+          const slice=off?chunk.subarray(off):chunk
+          merged.set(slice,pos);pos+=slice.length
+        }
+        buf=stream.lineBytes=merged
+      }
+      if(!buf||!buf.length)return 0
+      for(let idx=0;idx<buf.length;idx++) {
+        if(buf[idx]===10) {
+          const end=idx>0&&buf[idx-1]===13?idx-1:idx
+          const line=wsDecoder.decode(buf.subarray(0,end))
+          stream.lineBytes=idx+1<buf.length?buf.subarray(idx+1):null
+          return pin(line)
+        }
+      }
+      if(eof) {
+        const end=buf.length>0&&buf[buf.length-1]===13?buf.length-1:buf.length
+        const line=wsDecoder.decode(buf.subarray(0,end))
+        stream.lineBytes=null
+        return pin(line)
+      }
+      return 0
     },
     active_tasks:()=>pin([...g.activeDataTasks]),
     task_active:(task,active)=>active?g.activeDataTasks.add(task):g.activeDataTasks.delete(task),

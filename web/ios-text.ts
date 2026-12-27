@@ -51,11 +51,12 @@ export function measureText(p:Paint,node:Element,width:number,base=15):Paragraph
   return layout
 }
 
-export function drawText(p:Paint,node:Element,layout:Paragraph,x:number,y:number,ink:string,dark:boolean,repaint?:()=>void) {
+export function drawText(p:Paint,node:Element,layout:Paragraph,x:number,y:number,ink:string,dark:boolean,repaint?:()=>void,align=0) {
   if (p.setTextAlign) p.setTextAlign('left'); else p.ctx.textAlign = 'left'
   if(node.text)p.text.push(node.text)
   drawing(p,a=>{
     a.cells.set(layout.geometry,a.text_start())
+    if(align)a.text_align(layout.spans.length,fixed(layout.width),align)
     a.text_draw(layout.spans.length,fixed(x),fixed(y),fixed(layout.leading),fixed(p.m.height),ink,dark,!!node.strikethrough)
   },{spans:layout.spans,repaint})
 }

@@ -70,12 +70,14 @@ class Scheduling extends Constraints {
         try { manager.forNamespace("  "); return "empty"; } catch (IllegalArgumentException expected) {}
         JobInfo info=new JobInfo.Builder(6,new ComponentName(this,"example.probe.LocalJob"))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build();
-        if (namespace.schedule(info)!=JobScheduler.RESULT_FAILURE) return "unexpected scheduling";
-        if (namespace.getPendingJob(6)!=null || !namespace.getAllPendingJobs().isEmpty() ||
-            !manager.getPendingJobsInAllNamespaces().isEmpty()) return "phantom job";
+        if (namespace.schedule(info)!=JobScheduler.RESULT_SUCCESS) return "unexpected failure";
+        if (namespace.getPendingJob(6)==null || namespace.getAllPendingJobs().size()!=1 ||
+            manager.getPendingJobsInAllNamespaces().size()!=1) return "missing job";
         namespace.cancel(6);
+        if (namespace.getPendingJob(6)!=null || !namespace.getAllPendingJobs().isEmpty() ||
+            !manager.getPendingJobsInAllNamespaces().isEmpty()) return "not cancelled";
         namespace.cancelAll();
-        return "declined";
+        return "scheduled";
     }
 }
 class LazyType extends Constraints {
@@ -91,7 +93,7 @@ class LazyType extends Constraints {
 let image
 for (const [activity,expected] of [
   ['Constraints','snapshots'],
-  ['Scheduling','declined'],
+  ['Scheduling','scheduled'],
   ['LazyType','android.net.ConnectivityManager'],
 ]) test('Android job APIs · ' + activity, sdkTest, t => {
   image ??= compileJava(source,26)

@@ -24,6 +24,188 @@ function notify(delegate, selector, a, b, deferred) {
   else invoke()
 }
 
+function notifyRange(delegate, selector, synthObj, location, length, utterancePtr) {
+  const g = guest
+  let method
+  try { method = g.method(g.ptr(delegate), selector) } catch { return }
+  if (method?.imp) {
+    g.call(method.imp, { 0: delegate, 1: method.sel, 2: synthObj, 3: location, 4: length, 5: utterancePtr, 21: 0 })
+  }
+}
+
+function parseWavLayout(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 44) return null
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (dv.getUint32(0, true) !== 0x46464952 || dv.getUint32(8, true) !== 0x45564157) return null
+  let offset = 12, fmtPos = 0, dataPos = 0, dataSize = 0
+  while (offset + 8 <= bytes.length) {
+    const id = dv.getUint32(offset, true)
+    const count = dv.getUint32(offset + 4, true)
+    const payload = offset + 8
+    const available = bytes.length - payload
+    if (id === 0x20746d66 && count >= 16 && available >= 16) {
+      fmtPos = payload
+    } else if (id === 0x61746164) {
+      dataPos = payload
+      dataSize = count === 0 ? available : Math.min(available, count)
+      if (fmtPos) break
+    }
+    if (count === 0) break
+    offset = payload + count + (count & 1)
+  }
+  if (!fmtPos || !dataPos) return null
+  const audioFormat = dv.getUint16(fmtPos, true)
+  const numChannels = dv.getUint16(fmtPos + 2, true)
+  const sampleRate = dv.getUint32(fmtPos + 4, true)
+  const blockAlign = dv.getUint16(fmtPos + 12, true)
+  const bitsPerSample = dv.getUint16(fmtPos + 14, true) || 16
+  if (!numChannels || !sampleRate) return null
+  const sampleBytes = Math.max(1, bitsPerSample >> 3)
+  const stride = blockAlign || numChannels * sampleBytes
+  return { dv, audioFormat, numChannels, sampleRate, blockAlign: stride, bitsPerSample, dataPos, dataSize, frameLength: Math.floor(dataSize / stride) }
+}
+
+function readWavSample(layout, frame, ch) {
+  const { dv, audioFormat, bitsPerSample, blockAlign, dataPos } = layout
+  const sampleBytes = Math.max(1, bitsPerSample >> 3)
+  const off = dataPos + frame * blockAlign + ch * sampleBytes
+  if (off + sampleBytes > dv.byteLength) return 0
+  if (audioFormat === 3) {
+    if (bitsPerSample === 64) return dv.getFloat64(off, true)
+    return dv.getFloat32(off, true)
+  }
+  if (bitsPerSample === 8) return (dv.getUint8(off) - 128) / 128
+  if (bitsPerSample === 16) return dv.getInt16(off, true) / 32768
+  if (bitsPerSample === 24) {
+    let v = dv.getUint8(off) | (dv.getUint8(off + 1) << 8) | (dv.getUint8(off + 2) << 16)
+    if (v & 0x800000) v |= ~0xffffff
+    return v / 8388608
+  }
+  if (bitsPerSample === 32) return dv.getInt32(off, true) / 2147483648
+  return 0
+}
+
+function toDb(amplitude) {
+  if (!(amplitude > 1e-8)) return -160
+  return Math.max(-160, Math.min(0, 20 * Math.log10(amplitude)))
+}
+
+function computeMeters(data, curTime, volume, channels, avgOut, peakOut) {
+  const n = Math.max(1, Math.min(8, Number(channels) || 2))
+  const gain = Math.max(0, Math.min(1, Number(volume) || 0))
+  avgOut.length = 0
+  peakOut.length = 0
+  const layout = parseWavLayout(data)
+  if (layout && layout.frameLength > 0) {
+    const startFrame = Math.min(layout.frameLength - 1, Math.max(0, Math.floor((Number(curTime) || 0) * layout.sampleRate)))
+    const windowFrames = Math.min(512, layout.frameLength - startFrame)
+    for (let ch = 0; ch < n; ch++) {
+      const srcCh = ch < layout.numChannels ? ch : 0
+      let sumSq = 0, peak = 0
+      for (let f = 0; f < windowFrames; f++) {
+        const s = Math.abs(readWavSample(layout, startFrame + f, srcCh)) * gain
+        sumSq += s * s
+        if (s > peak) peak = s
+      }
+      const rms = windowFrames > 0 ? Math.sqrt(sumSq / windowFrames) : 0
+      avgOut.push(toDb(rms))
+      peakOut.push(toDb(peak))
+    }
+    return
+  }
+  for (let ch = 0; ch < n; ch++) {
+    avgOut.push(toDb(gain * 0.5))
+    peakOut.push(toDb(gain))
+  }
+}
+
+function readPcmChannels(tablePtr, channelCount, frameLength, interleaved) {
+  const channels = []
+  if (interleaved) {
+    const basePtr = tablePtr ? guest.ptr(tablePtr) : 0
+    let dv = null
+    if (basePtr && frameLength > 0) {
+      const bytes = guest.read(basePtr, frameLength * channelCount * 4)
+      dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    }
+    for (let ch = 0; ch < channelCount; ch++) {
+      const out = new Float32Array(frameLength)
+      if (dv) {
+        for (let f = 0; f < frameLength; f++) out[f] = dv.getFloat32((f * channelCount + ch) * 4, true)
+      }
+      channels.push(out)
+    }
+    return channels
+  }
+  for (let ch = 0; ch < channelCount; ch++) {
+    const out = new Float32Array(frameLength)
+    if (tablePtr) {
+      const chPtr = guest.ptr(tablePtr + ch * 8)
+      if (chPtr && frameLength > 0) {
+        const bytes = guest.read(chPtr, frameLength * 4)
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        for (let f = 0; f < frameLength; f++) out[f] = dv.getFloat32(f * 4, true)
+      }
+    }
+    channels.push(out)
+  }
+  return channels
+}
+
+function readWavIntoBuffer(data, framePos, frameCount, tablePtr, bufChannels, interleaved) {
+  const layout = parseWavLayout(data)
+  if (!layout || (layout.audioFormat !== 1 && layout.audioFormat !== 3)) return -1
+  const available = Math.max(0, layout.frameLength - framePos)
+  const count = Math.min(available, frameCount)
+  if (count <= 0 || !tablePtr) return 0
+  if (interleaved) {
+    const basePtr = guest.ptr(tablePtr)
+    if (!basePtr) return 0
+    const tmp = new Float32Array(count * bufChannels)
+    for (let f = 0; f < count; f++) {
+      for (let ch = 0; ch < bufChannels; ch++) {
+        const srcCh = ch < layout.numChannels ? ch : 0
+        tmp[f * bufChannels + ch] = readWavSample(layout, framePos + f, srcCh)
+      }
+    }
+    guest.write(basePtr, new Uint8Array(tmp.buffer))
+    return count
+  }
+  for (let ch = 0; ch < bufChannels; ch++) {
+    const chPtr = guest.ptr(tablePtr + ch * 8)
+    if (!chPtr) continue
+    const srcCh = ch < layout.numChannels ? ch : 0
+    const tmp = new Float32Array(count)
+    for (let f = 0; f < count; f++) tmp[f] = readWavSample(layout, framePos + f, srcCh)
+    guest.write(chPtr, new Uint8Array(tmp.buffer))
+  }
+  return count
+}
+
+const DEFAULT_SPEECH_VOICES = [
+  { identifier: 'com.apple.voice.compact.en-US.Samantha', language: 'en-US', name: 'Samantha', quality: 1 },
+  { identifier: 'com.apple.voice.compact.en-GB.Daniel', language: 'en-GB', name: 'Daniel', quality: 1 },
+  { identifier: 'com.apple.voice.compact.es-ES.Monica', language: 'es-ES', name: 'Monica', quality: 1 },
+  { identifier: 'com.apple.voice.compact.fr-FR.Thomas', language: 'fr-FR', name: 'Thomas', quality: 1 },
+  { identifier: 'com.apple.voice.compact.de-DE.Anna', language: 'de-DE', name: 'Anna', quality: 1 },
+  { identifier: 'com.apple.voice.compact.ja-JP.Kyoko', language: 'ja-JP', name: 'Kyoko', quality: 1 },
+]
+
+function availableSpeechVoices() {
+  try {
+    const nativeVoices = globalThis.speechSynthesis?.getVoices?.()
+    if (Array.isArray(nativeVoices) && nativeVoices.length > 0) {
+      return nativeVoices.map(v => ({
+        identifier: String(v.voiceURI || v.name || v.lang || 'default'),
+        language: String(v.lang || 'en-US'),
+        name: String(v.name || v.lang || 'Default'),
+        quality: 1,
+      }))
+    }
+  } catch { /* SpeechSynthesis may be unavailable. */ }
+  return DEFAULT_SPEECH_VOICES.map(v => ({ ...v }))
+}
+
 function bits(number) {
   floats[0] = number
   return oil.cells[0]
@@ -68,7 +250,22 @@ const oil = makeAudio({
     const g = guest
     g.workQueue.push(() => withError ? invokeGuestBlock(g, ptr, 0) : invokeGuestBlock(g, ptr))
   },
+  invoke_block(ptr, withError) {
+    if (withError) invokeGuestBlock(guest, ptr, 0)
+    else invokeGuestBlock(guest, ptr)
+  },
   notify,
+  notify_range: notifyRange,
+  clock_seconds: () => bits(typeof guest?.audioClock === 'function' ? guest.audioClock() : performance.now() / 1000),
+  meter_levels: (data, time, volume, channels, avg, peak) =>
+    computeMeters(refs[data], refs[time], refs[volume], channels, refs[avg], refs[peak]),
+  read_pcm_channels: (table, channels, frames, interleaved) =>
+    pin(readPcmChannels(table, channels, frames, interleaved)),
+  read_wav_into_buffer: (data, framePos, frameCount, table, channels, interleaved) => {
+    const n = readWavIntoBuffer(refs[data], framePos, frameCount, table, channels, interleaved)
+    return n < 0 ? 0 : n + 1
+  },
+  speech_voices: () => pin(availableSpeechVoices()),
   info: (kind, fields) => guest.info?.(kind, refs[fields]),
   emit(i) {
     if (typeof guest.options?.audio === 'function') guest.options.audio(refs[i])
@@ -95,6 +292,19 @@ export function audioMessage(g, obj, nameOrSelector, maybeSelector) {
 }
 export function finishPlayback(g, playerId, success = true) {
   return enter(g, call, oil.finish, playerId, success)
+}
+export function finishSpeech(g, synthesizerId, cancelled = false) {
+  return enter(g, call, oil.finish_speech, synthesizerId, cancelled)
+}
+export function speechBoundary(g, synthesizerId, location, length) {
+  return enter(g, call, oil.speech_boundary, synthesizerId, location, length)
+}
+export function handleSpeechEvent(g, event) {
+  if (!event || event.synthesizerId == null) return false
+  if (event.type === 'boundary') return speechBoundary(g, event.synthesizerId, event.charIndex || 0, event.charLength || 0)
+  if (event.type === 'cancel') return finishSpeech(g, event.synthesizerId, true)
+  if (event.type === 'end') return finishSpeech(g, event.synthesizerId, false)
+  return false
 }
 export function cleanupAudio(g) {
   enter(g, oil.cleanup)

@@ -14,13 +14,13 @@ Foundation adapters handle Data base64 decoding, including the ignore-unknown-ch
 
 ## Selecting documents and photos
 
-An app can present SwiftUI fileImporter or PhotosPicker, directly or through a supported ViewModifier. The browser asks for an explicit selection and sends the selected bytes, MIME type and filename to the iOS worker. A selection can include up to 32 files totaling 8 MiB, subject to a smaller guest limit. Cancel or Back clears the guest presentation binding. The runtime rejects a stale picker ID and ignores input to controls behind the active picker.
+An app can present SwiftUI fileImporter or PhotosPicker, directly or through a supported ViewModifier. The browser prompt offers a computer file input alongside five **Simulated Camera / Sample Photos** presets (`sunset`, `receipt`, `qr`, `diagram`, `portrait`), and can also be driven by CLI/MCP `picker_respond`. It sends the selected bytes, MIME type and filename to the iOS worker. A selection can include up to 32 files totaling 8 MiB, subject to a smaller guest limit. Cancel or Back clears the guest presentation binding. The runtime rejects a stale picker ID and ignores input to controls behind the active picker.
 
 A redraw can construct a new Swift Binding for the same visible request. The browser keeps its selection when the presenter, callback and accepted types still match. When a unique presenter moves from a sheet to a split column on the same model, the worker restores its pending presentation and uses the newly mounted view’s callbacks. The tests unfold and refold a Duo with the dialog open before importing the selection.
 
 The runtime exposes the active request as `guest.picker` with `id`, `kind`, `accept`, `multiple` and `limit`. The browser adapter returns `guest.pickerResult(id, [{name, type, bytes}])`, followed by `guest.advance()`. An empty array cancels. The picker creates in-memory URLs scoped to that guest and implements Swift URL access, file size, Data reads, uniform type identifiers and PhotosPickerItem data transfer. An app can subsequently upload a selected file using its own network code. Choose synthetic files when testing a live service.
 
-The worker can decode JPEG and noninterlaced 8-bit grayscale or RGB PNG images, with or without alpha. Image import accepts up to 1,048,576 pixels, at most 4,096 pixels on either side, and 8 MiB of encoded input. The JPEG decoder has an additional 32 MiB allocation cap. Larger images, HEIC, camera capture and EXIF orientation transforms are unsupported. The display receives a re-encoded PNG thumbnail at most 96 pixels on either side, with source metadata removed.
+The worker can decode JPEG (including EXIF orientations 1–8) and noninterlaced 8-bit grayscale or RGB PNG images, with or without alpha. Image import accepts up to 1,048,576 pixels, at most 4,096 pixels on either side, and 8 MiB of encoded input. The JPEG decoder has an additional 32 MiB allocation cap. Larger images and HEIC/camera hardware capture are unsupported. The display receives a re-encoded PNG thumbnail at most 96 pixels on either side, with source metadata removed.
 
 ## Reproduce the checks
 

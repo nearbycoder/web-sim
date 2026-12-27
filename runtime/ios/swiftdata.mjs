@@ -21,6 +21,7 @@ const oil = makeSwiftData({
   signed_reg: (g, i) => pin(Number(BigInt.asIntN(64, refs[g].reg(i)))),
   low_bit: i => (refs[i] & 1) !== 0,
   clear_error: g => refs[g].reg(21, 0n),
+  set_error: (g, err) => refs[g].reg(21, BigInt(refs[err] || 0)),
   contains: (s, term) => refs[s].includes(term),
   ends: (s, term) => refs[s].endsWith(term),
   compare_result: (g, order) => refs[g].ret(BigInt.asUintN(64, BigInt(order - 2))),
@@ -157,6 +158,7 @@ export function isSwiftDataClass(name) {
 
 export function createModelConfiguration(g, opts = {}) { return value(oil.configuration, g, opts) }
 export function createModelContainer(g, opts = {}) { return value(oil.container, g, opts) }
+export function registerSwiftDataSchema(g, containerOrCtx, schema) { call(oil.register_container_schema, g, containerOrCtx, schema) }
 export function createModelContext(g, owner) { return value(oil.model_context, g, owner) }
 export function createSwiftDataModel(g, name, fields = {}) { return value(oil.model, g, name, fields) }
 export function createFetchDescriptor(g, opts = {}) { return value(oil.descriptor, g, opts) }

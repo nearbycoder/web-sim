@@ -43,7 +43,13 @@ fn delete_object(ctx:u64, obj:u64) -> unit needs {native} {
     }
 }
 export fn delete_model(g:u64, ctx:u64, raw:u64) -> unit needs {native} {
-    delete_object(ctx,resolve_model(g,raw))
+    let obj = resolve_model(g,raw);
+    if truth(ctx) && truth(obj) {
+        let to_delete = expand_cascades(g,ctx,single(obj));
+        let list = map_values(to_delete);
+        for i in range(size(list)) { delete_object(ctx,item(list,i)) };
+        apply_nullify_rules(g,ctx,to_delete)
+    }
 }
 fn changed(obj:u64) -> unit needs {native} {
     let ctx = prop(obj,"context");
@@ -58,21 +64,45 @@ export fn set_field(obj:u64, key:u64, value:u64) -> unit needs {native} {
 }
 
 // Permanent identities must exist before copying any relationship fields.
+// For entities with @Attribute(.unique) keys, matching existing rows upsert
+// in-place (reusing the persisted ID) instead of inserting duplicates.
 // Phase two updates existing rows only. A stale object in another context
 // must not recreate a row that has already been deleted.
-private fn identify(g:u64, ctx:u64, store:u64, list:u64) -> unit needs {native} {
+private fn identify(g:u64, ctx:u64, store:u64, list:u64, to_delete:u64) -> unit needs {native} {
     let core = is_managed(ctx);
+    let registered = prop(ctx,"registered");
     let saved = mark();
     for i in range(size(list)) {
         reset(saved);
         let obj = item(list,i);
-        let id = next_id(store,"nextId");
+        let entity = prop(obj,"entityName");
+        let schema = entity_schema(store,entity);
+        let unique_keys = if schema == 0 { 0 } else { prop(schema,"uniqueKeys") };
+        let existing = find_unique_match(store,entity,prop(obj,"fields"),null_ref(),to_delete);
+        let batch_match = if existing != 0 || unique_keys == 0 || size(unique_keys) == 0 { 0 } else {
+            fold j in range(i) with hit = 0 {
+                if hit != 0 { hit } else {
+                    let prev = item(list,j);
+                    if same(prop(prev,"entityName"),entity) && matches_any_unique(unique_keys,prop(obj,"fields"),prop(prev,"fields")) {
+                        prev
+                    } else { 0 }
+                }
+            }
+        };
+        let id = if existing != 0 { prop(existing,"id") } else {
+            if batch_match != 0 { prop(batch_match,"id") } else { next_id(store,"nextId") }
+        };
+        let prev_live = map_get(registered,record_key(entity,id));
+        if prev_live != 0 && !same(prev_live,obj) {
+            put(prev_live,"fields",copy_fields(prop(obj,"fields")));
+            put_bool(prev_live,"isUpdated",false)
+        };
         put(obj,"id",id);
         put_bool(obj,"temporary",false);
         put_bool(obj,"isInserted",false);
         put_bool(obj,"isUpdated",false);
         if core {
-            put(obj,"objectIDRef",object_id(g,prop(store,"name"),prop(obj,"entityName"),id,false))
+            put(obj,"objectIDRef",object_id(g,prop(store,"name"),entity,id,false))
         };
         remember(ctx,obj)
     };
@@ -93,9 +123,9 @@ private fn persist(store:u64, list:u64, updating:bool) -> unit needs {native} {
     };
     reset(saved)
 }
-private fn erase_rows(ctx:u64, store:u64) -> unit needs {native} {
+private fn erase_rows(ctx:u64, store:u64, to_delete:u64) -> unit needs {native} {
     let deleted = prop(ctx,"deleted");
-    let list = map_values(deleted);
+    let list = map_values(to_delete);
     let registered = prop(ctx,"registered");
     let saved = mark();
     for i in range(size(list)) {
@@ -110,23 +140,37 @@ private fn erase_rows(ctx:u64, store:u64) -> unit needs {native} {
     map_clear(deleted)
 }
 export fn save(g:u64, ctx:u64) -> bool needs {native} {
+    put(ctx,"lastError",null_ref());
     let store = context_store(ctx);
     let writable = if is_managed(ctx) { !flag(prop(ctx,"coordinator"),"readOnly") } else { flag(ctx,"allowsSave") };
     if !truth(store) { true } else {
     if !writable { false } else {
-        let durable = method(g,"_swiftDataDidSave") && !flag(store,"inMemoryOnly") && has_changes(ctx);
-        let inserted = prop(ctx,"inserted");
-        let list = map_values(inserted);
-        identify(g,ctx,store,list);
-        persist(store,list,false);
-        map_clear(inserted);
-        let updated = prop(ctx,"updated");
-        persist(store,map_values(updated),true);
-        map_clear(updated);
-        erase_rows(ctx,store);
-        if durable { let notified = invoke0(g,"_swiftDataDidSave"); };
-        if method(g,"bumpMutation") { let ignored = invoke0(g,"bumpMutation"); };
-        true
+        let deleted_seed = map_values(prop(ctx,"deleted"));
+        let to_delete = expand_cascades(g,ctx,deleted_seed);
+        if !check_deny_rules(g,ctx,to_delete) { false } else {
+            let updated = prop(ctx,"updated");
+            let updated_list = map_values(updated);
+            if !check_unique_updates(ctx,store,updated_list,to_delete) { false } else {
+                let durable = method(g,"_swiftDataDidSave") && !flag(store,"inMemoryOnly") && has_changes(ctx);
+                let del_list = map_values(to_delete);
+                for i in range(size(del_list)) {
+                    let d = item(del_list,i);
+                    if !flag(d,"isDeleted") { delete_object(ctx,d) }
+                };
+                apply_nullify_rules(g,ctx,to_delete);
+                let inserted = prop(ctx,"inserted");
+                let list = map_values(inserted);
+                identify(g,ctx,store,list,to_delete);
+                persist(store,list,false);
+                map_clear(inserted);
+                persist(store,map_values(updated),true);
+                map_clear(updated);
+                erase_rows(ctx,store,to_delete);
+                if durable { let notified = invoke0(g,"_swiftDataDidSave"); };
+                if method(g,"bumpMutation") { let ignored = invoke0(g,"bumpMutation"); };
+                true
+            }
+        }
     }}
 }
 

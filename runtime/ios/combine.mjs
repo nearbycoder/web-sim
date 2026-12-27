@@ -103,6 +103,13 @@ const oil = makeCombine({
     timer.connect = () => value(oil.connect, guest, timer)
     timer.autoconnect = () => value(oil.autoconnect, guest, timer)
   },
+  future_promise(g, s) {
+    const guest = refs[g], state = refs[s]
+    const promise = result => call(oil.resolve_future, guest, state, 0, result)
+    promise.success = v => call(oil.resolve_future, guest, state, 0, { type: 'success', value: v })
+    promise.failure = err => call(oil.resolve_future, guest, state, 0, { type: 'failure', error: err })
+    return pin(promise)
+  },
   write_words: (g, ptr, values) => refs[g].put(refs[ptr], ...refs[values]),
   read_word: (g, ptr) => pin(Number(refs[g].word(refs[ptr]))),
   deref(g, ref) {
@@ -168,6 +175,8 @@ export function createPublished(g, initial, hook = null) { return value(oil.publ
 export function createJust(g, v) { return value(oil.just, g, v) }
 export function createEmpty(g, immediate = true) { return value(oil.empty, g, immediate) }
 export function createFail(g, error) { return value(oil.failure, g, error) }
+export function createFuture(g, executor) { return value(oil.future, g, executor) }
+export function createDeferred(g, factory) { return value(oil.deferred, g, factory) }
 export function postCombineNotification(g, name, object = 0, info = null) { return value(oil.post, g, name, object, info) }
 export function createNotificationPublisher(g, name, object = 0, center = 0) { return value(oil.notification, g, name, object, center) }
 export function createTimerPublisher(g, interval, options = {}) { return value(oil.timer, g, interval, options.tolerance) }
@@ -190,6 +199,18 @@ export function combineLatestPublishers(g, ...pubs) { return value(oil.multiple,
 export function mergePublishers(g, ...pubs) { return value(oil.multiple, g, 'merge', pubs) }
 export function zipPublishers(g, ...pubs) { return value(oil.multiple, g, 'zip', pubs) }
 export function debouncePublisher(g, pub, due, scheduler = null) { return value(oil.operate, g, pub, 'debounce', due, scheduler) }
+export function throttlePublisher(g, pub, interval, scheduler = null, latest = true) { return value(oil.throttle_op, g, pub, interval, scheduler, latest) }
+export function flatMapPublisher(g, pub, transformOrMax, maybeTransform = null) {
+  const isMaxFirst = typeof transformOrMax === 'number'
+  const fn = isMaxFirst ? maybeTransform : transformOrMax
+  const max = isMaxFirst ? transformOrMax : maybeTransform
+  return value(oil.flat_map, g, pub, fn, max)
+}
+export function switchToLatestPublisher(g, pub) { return value(oil.operate, g, pub, 'switchToLatest', undefined, undefined) }
+export function catchPublisher(g, pub, handler) { return value(oil.operate, g, pub, 'catch', handler, undefined) }
+export function replaceErrorPublisher(g, pub, output) { return value(oil.operate, g, pub, 'replaceError', output, undefined) }
+export function mapErrorPublisher(g, pub, transform) { return value(oil.operate, g, pub, 'mapError', transform, undefined) }
+export function handleEventsPublisher(g, pub, handlers = {}) { return value(oil.handle_events, g, pub, handlers) }
 export function receiveOnPublisher(g, pub, scheduler = 'main') { return value(oil.operate, g, pub, 'receiveOn', scheduler, undefined) }
 
 // Most imports belong to another framework. Avoid allocating a reference

@@ -135,6 +135,18 @@ fn network_error(reply:u64) -> u64 needs {native} {
     else { set_signed(error,"code",-1009) };
     make_object("NSError",error)
 }
+fn save_download_temp(reply:u64) -> u64 needs {native} {
+    let state=runtime_state();
+    increment_field(state,"downloadSeq",1);
+    let seq=number(state,"downloadSeq");
+    let path=concat_text(concat_text(text("file:///guest/tmp/CFNetworkDownload_"),stringify(numeric_ref(seq))),text(".tmp"));
+    let body=get_ref(reply,"body");
+    let bytes=if is_data(body) { copy_bytes(body) } else {
+        if present(reply,"body") { encode_text(stringify(body)) } else { new_bytes(0) }
+    };
+    store_file(path,bytes);
+    make_object("NSURL",path)
+}
 fn finish_task(task:u64,value:u64,reply:u64,error_ref:u64) -> unit needs {native} {
     let state=number(value,"state");
     let cancelled=state==CANCELLING && same_ref(get_ref(reply,"error"),real_integer(-999));
@@ -146,17 +158,28 @@ fn finish_task(task:u64,value:u64,reply:u64,error_ref:u64) -> unit needs {native
         let response=if prior!=0 || error!=0 { prior } else { http_response(reply) };
         set_number(value,"response",response);
         let completion=number(value,"completion");
-        if completion!=0 || error!=0 || accept_response(task,value,reply) {
-            let data=if error!=0 || !present(reply,"body") { 0 } else { make_object("NSData",get_ref(reply,"body")) };
+        let is_download=text_matches(get_ref(value,"kind"),"download");
+        if completion!=0 || error!=0 || is_download || accept_response(task,value,reply) {
             set_number(value,"error",error);
             set_number(value,"state",COMPLETE);
             remove_field(value,"controller");
             task_active(task,false);
-            if completion!=0 {
-                let ignored=call_guest(at(completion,16),completion,data,2,response,error,0,0);
+            if is_download {
+                let location=if error!=0 { 0 } else { save_download_temp(reply) };
+                if completion!=0 {
+                    let ignored=call_guest(at(completion,16),completion,location,2,response,error,0,0);
+                } else {
+                    if location!=0 { notify_delegate(task,value,"URLSession:downloadTask:didFinishDownloadingToURL:",location) };
+                    notify_delegate(task,value,"URLSession:task:didCompleteWithError:",error)
+                }
             } else {
-                if data!=0 { notify_delegate(task,value,"URLSession:dataTask:didReceiveData:",data) };
-                notify_delegate(task,value,"URLSession:task:didCompleteWithError:",error)
+                let data=if error!=0 || !present(reply,"body") { 0 } else { make_object("NSData",get_ref(reply,"body")) };
+                if completion!=0 {
+                    let ignored=call_guest(at(completion,16),completion,data,2,response,error,0,0);
+                } else {
+                    if data!=0 { notify_delegate(task,value,"URLSession:dataTask:didReceiveData:",data) };
+                    notify_delegate(task,value,"URLSession:task:didCompleteWithError:",error)
+                }
             }
         }
     }
@@ -181,12 +204,12 @@ export fn flush_protocol(stream:u64) -> unit needs {native} {
         let value=value_of(task);
         let response=number(stream,"responseRef");
         if response!=0 { set_number(value,"response",response) };
-        let completion=truth(value,"completion");
-        if completion || !truth(value,"response") || accept_response(task,value,0) {
-            if !completion { drain_chunks(task,value,stream) };
+        let buffered=truth(value,"completion") || text_matches(get_ref(value,"kind"),"download");
+        if buffered || !truth(value,"response") || accept_response(task,value,0) {
+            if !buffered { drain_chunks(task,value,stream) };
             if truth(stream,"done") && number(value,"state")==RUNNING {
                 set_stream(task,0);
-                let reply=if completion { protocol_reply(stream) } else { protocol_failure(stream) };
+                let reply=if buffered { protocol_reply(stream) } else { protocol_failure(stream) };
                 reset_chunks(stream);
                 finish_task(task,value,reply,number(stream,"errorRef"))
             }
@@ -200,12 +223,14 @@ export fn deliver_reply(task:u64,value:u64,reply:u64) -> unit needs {native} {
     if number(value,"state")==RUNNING {
         let prior=get_stream(task);
         let partial=truth(reply,"partial");
+        let is_download=text_matches(get_ref(value,"kind"),"download");
         if prior==0 && !partial { finish_task(task,value,reply,0) } else {
             let stream=if prior!=0 { prior } else {
-                if !truth(reply,"status") || truth(value,"completion") { fail("Invalid data task response") };
+                if !truth(reply,"status") || (truth(value,"completion") && !is_download) { fail("Invalid data task response") };
                 let created=new_stream();
                 set_number(created,"task",task);
                 set_number(created,"responseRef",http_response(reply));
+                set_ref(created,"response",reply);
                 set_stream(task,created);
                 created
             };
@@ -223,7 +248,8 @@ export fn start_task(task:u64,value:u64) -> unit needs {native} {
     if number(value,"state")==RUNNING {
         let request=get_ref(value,"request");
         let local=call_protocol(request,number(value,"session"),true);
-        let stream=!truth(value,"completion") && delegate_for(task,value)!=0;
+        let is_download=text_matches(get_ref(value,"kind"),"download");
+        let stream=!is_download && !truth(value,"completion") && delegate_for(task,value)!=0;
         let reply=transport(value,request,local,stream);
         let protocol=get_ref(local,"pendingProtocol");
         if protocol!=0 {

@@ -2,6 +2,7 @@
 // transforms, action scheduling and delegate order in oil/spritekit.
 import createSpriteKit from '../wasm/spritekit.mjs'
 import { motionBridge } from './animation.mjs'
+import { doubleBits } from './oil.mjs'
 
 function resolveColor(g, ref) {
   if (!ref) return undefined
@@ -26,8 +27,8 @@ function allocateSKObject(g, clsOrClassPtr, baseName) {
 // The same rows feed drawing, picking, conversion and physics. All values
 // are copied synchronously. The branch stack stores the actual JS arrays,
 // never reference handles, while Oil descends into the next subtree.
-const kinds = { SKSpriteNode: 1, SKLabelNode: 2, SKShapeNode: 3, SKScene: 4 }
-const nodeKinds = ['', 'sprite', 'label', 'shape']
+const kinds = { SKSpriteNode: 1, SKLabelNode: 2, SKShapeNode: 3, SKScene: 4, SKEmitterNode: 5 }
+const nodeKinds = ['', 'sprite', 'label', 'shape', 'scene', 'emitter']
 const align = ['center', 'left', 'right']
 const NODE_START = 128, NODE_STRIDE = 32
 function transform(c, i, r) {
@@ -40,6 +41,42 @@ function transform(c, i, r) {
   c[i + 6] = r?.zPosition ?? 0
   c[i + 7] = !!r?.hidden
 }
+function measureLabel(r) {
+  const fontSize = Number.isFinite(r?.fontSize) && r.fontSize > 0 ? r.fontSize : 32
+  const charW = fontSize * 0.6
+  const raw = typeof r?.text === 'string' ? r.text : ''
+  const paragraphs = raw.split('\n')
+  const preferred = Number.isFinite(r?.preferredMaxLayoutWidth) ? r.preferredMaxLayoutWidth : 0
+  const maxChars = preferred > 0 ? Math.max(1, Math.floor(preferred / charW)) : 0
+  let lines = []
+  for (const para of paragraphs) {
+    if (!maxChars || para.length <= maxChars) {
+      lines.push(para)
+      continue
+    }
+    const words = para.split(' ')
+    let current = ''
+    for (const word of words) {
+      if (word.length > maxChars) {
+        if (current) { lines.push(current); current = '' }
+        for (let at = 0; at < word.length; at += maxChars) lines.push(word.slice(at, at + maxChars))
+        continue
+      }
+      const next = current ? current + ' ' + word : word
+      if (next.length <= maxChars) current = next
+      else { if (current) lines.push(current); current = word }
+    }
+    if (current || !words.length) lines.push(current)
+  }
+  const limit = Number.isFinite(r?.numberOfLines) ? r.numberOfLines : 1
+  if (limit > 0 && lines.length > limit) lines = lines.slice(0, limit)
+  const lineCount = Math.max(1, lines.length)
+  const longest = lines.reduce((n, line) => Math.max(n, line.length), 0)
+  const natural = Math.max(fontSize, longest * charW)
+  const width = preferred > 0 ? Math.min(preferred, natural) : natural
+  const height = lineCount * fontSize * 1.2
+  return { width, height, lines, lineCount, fontSize, lineHeight: fontSize * 1.2 }
+}
 function localBounds(c, i, r) {
   const kind = kinds[r?.skKind] || 0
   c[i] = kind
@@ -50,8 +87,12 @@ function localBounds(c, i, r) {
     c[i + 4] = r.anchorPoint?.y
     c[i + 5] = r.anchorPoint?.x != null
     c[i + 6] = r.anchorPoint?.y != null
+    if (kind === 1) c[i + 7] = r.colorBlendFactor ?? 0
   } else if (kind === 2) {
-    c[i + 7] = r.fontSize
+    const label = measureLabel(r)
+    c[i + 1] = label.width
+    c[i + 2] = label.height
+    c[i + 7] = label.fontSize
     c[i + 8] = r.text?.length || 0
     c[i + 9] = r.horizontalAlignmentMode
     c[i + 10] = r.verticalAlignmentMode
@@ -62,6 +103,9 @@ function localBounds(c, i, r) {
     c[i + 6] = r.rect?.y || 0
     c[i + 11] = r.radius || 0
     c[i + 12] = r.cornerRadius || 0
+  } else if (kind === 5) {
+    c[i + 1] = 0
+    c[i + 2] = 0
   }
 }
 function stageNodes(g, c, list, start, count) {
@@ -92,24 +136,77 @@ function flushNodes(g, c, out, count, testing) {
       opacity: c[i + 8], zPosition,
     }
     if (r.name) el.name = r.name
-    if (c[i + 4]) el.rotation = c[i + 4]
+    if (c[i + 9]) el.rotation = c[i + 9]
     if (kind === 1) {
       const color = resolveColor(g, r.colorRef)
       if (color) el.background = color
       const image = r.textureRef && g.objects.get(r.textureRef)?.value?.imageNamed
       if (image) el.texture = image
+      el.colorBlendFactor = c[i + 29]
     } else if (kind === 2) {
+      const label = measureLabel(r)
       el.text = r.text || ''
       el.color = resolveColor(g, r.fontColorRef) || '#ffffff'
-      el.font = { name: r.fontName || 'HelveticaNeue', size: c[i + 29] }
+      const fontName = r.fontName || 'HelveticaNeue'
+      el.font = { name: fontName, family: fontName, size: c[i + 29] }
       el.align = align[c[i + 30]]
-    } else {
+      el.horizontalAlignmentMode = r.horizontalAlignmentMode ?? 0
+      el.verticalAlignmentMode = r.verticalAlignmentMode ?? 0
+      el.numberOfLines = r.numberOfLines ?? 1
+      el.preferredMaxLayoutWidth = r.preferredMaxLayoutWidth ?? 0
+      el.multiline = label.lineCount > 1
+      el.lines = label.lines
+      el.lineHeight = label.lineHeight
+      el.glowWidth = r.glowWidth || 0
+    } else if (kind === 3) {
       el.shape = r.shapeKind || 'rect'
       const fill = resolveColor(g, r.fillColorRef), stroke = resolveColor(g, r.strokeColorRef)
-      if (fill) el.background = fill
-      if (stroke) el.borderColor = stroke
-      if (r.lineWidth > 0) el.borderWidth = r.lineWidth
+      if (fill) { el.background = fill; el.fillColor = fill }
+      if (stroke) { el.borderColor = stroke; el.strokeColor = stroke }
+      const lineWidth = Number(r.lineWidth) || 0
+      const glowWidth = Number(r.glowWidth) || 0
+      if (lineWidth > 0) el.borderWidth = lineWidth
+      el.lineWidth = lineWidth
+      el.glowWidth = glowWidth
       if (c[i + 31]) el.cornerRadius = c[i + 29]
+    } else if (kind === 5) {
+      const particles = Array.isArray(r.particles) ? r.particles : []
+      const pose = nodeWorldPose(g, node)
+      const angle = pose.angle || 0, cos = Math.cos(angle), sin = Math.sin(angle)
+      const sx = Number.isFinite(r.xScale) ? r.xScale : 1
+      const sy = Number.isFinite(r.yScale) ? r.yScale : 1
+      const size = r.particleSize || { width: 8, height: 8 }
+      const pw = Number.isFinite(size.width) ? size.width : 8
+      const ph = Number.isFinite(size.height) ? size.height : 8
+      const color = resolveColor(g, r.particleColorRef) || '#ffffff'
+      const originX = c[i + 25], originY = c[i + 26]
+      const summary = []
+      el.nodeKind = 'emitter'
+      el.particleCount = particles.length
+      for (let pi = 0; pi < particles.length; pi++) {
+        const p = particles[pi]
+        if (!p) continue
+        const lx = (Number(p.x) || 0) * sx
+        const ly = (Number(p.y) || 0) * sy
+        const dx = lx * cos - ly * sin
+        const dy = lx * sin + ly * cos
+        const scale = Math.max(0, Number.isFinite(p.scale) ? p.scale : 1)
+        const pOpacity = Math.max(0, Math.min(1, (Number.isFinite(p.alpha) ? p.alpha : 1) * (c[i + 8] ?? 1)))
+        const w = pw * scale, h = ph * scale
+        const cx = originX + dx, cy = originY - dy
+        const particle = {
+          kind: 'uikit', nodeKind: 'particle', node,
+          name: r.name ? r.name + ':particle' : undefined,
+          background: color,
+          bounds: { x: cx - w / 2, y: cy - h / 2, width: w, height: h },
+          opacity: pOpacity, zPosition,
+          particleIndex: pi, age: Number(p.age) || 0, life: Number(p.life) || 0,
+          scale, velocity: { dx: Number(p.vx) || 0, dy: Number(p.vy) || 0 },
+        }
+        out.push(particle)
+        summary.push({ x: cx, y: cy, width: w, height: h, opacity: pOpacity, age: particle.age, life: particle.life, scale })
+      }
+      el.particles = summary
     }
     out.push(el)
   }
@@ -376,6 +473,234 @@ function commitBodies(v, batch) {
   }
 }
 
+function parseImageDimensions(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16 and 20
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const width = dv.getUint32(16, false)
+    const height = dv.getUint32(20, false)
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // JPEG: FF D8 followed by marker segments; SOF0..SOF15 (except DHT/DAC/JPG) carry height/width
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let pos = 2
+    while (pos + 1 < bytes.length) {
+      while (pos < bytes.length && bytes[pos] !== 0xff) pos++
+      while (pos < bytes.length && bytes[pos] === 0xff) pos++
+      if (pos >= bytes.length) break
+      const marker = bytes[pos++]
+      if (marker === 0xd9 || marker === 0xda) break
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+      if (pos + 2 > bytes.length) break
+      const segLen = dv.getUint16(pos, false)
+      if (segLen < 2 || pos + segLen > bytes.length) break
+      const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)
+      if (isSof && segLen >= 7) {
+        const height = dv.getUint16(pos + 3, false)
+        const width = dv.getUint16(pos + 5, false)
+        return width > 0 && height > 0 ? { width, height } : null
+      }
+      pos += segLen
+    }
+  }
+  return null
+}
+
+function readImageBytes(g, name) {
+  if (!name || typeof name !== 'string') return null
+  const tryRead = key => {
+    try {
+      const fromBundle = g.bundleResources?.read?.(key)
+      if (fromBundle instanceof Uint8Array) return fromBundle
+    } catch {}
+    try {
+      const fromFiles = g.files?.get?.(key)
+      if (fromFiles instanceof Uint8Array) return fromFiles
+    } catch {}
+    return null
+  }
+  const direct = tryRead(name)
+  if (direct) return direct
+  if (!/\.[a-z0-9]+$/i.test(name)) {
+    for (const ext of ['.png', '@2x.png', '@3x.png', '.jpg', '.jpeg']) {
+      const found = tryRead(name + ext)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function parseColorRGBA(css) {
+  if (typeof css !== 'string') return null
+  const s = css.trim()
+  if ((s.length === 7 || s.length === 9) && s[0] === '#') {
+    const r = parseInt(s.slice(1, 3), 16)
+    const gr = parseInt(s.slice(3, 5), 16)
+    const b = parseInt(s.slice(5, 7), 16)
+    const a = s.length === 9 ? parseInt(s.slice(7, 9), 16) / 255 : 1
+    return Number.isFinite(r) && Number.isFinite(gr) && Number.isFinite(b) ? [r, gr, b, a] : null
+  }
+  const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s)
+  if (!m) return null
+  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]
+}
+
+function blendColorRef(g, startRef, targetRef, t) {
+  if (!targetRef) return startRef
+  if (t >= 1 || !startRef || startRef === targetRef) return targetRef
+  if (t <= 0) return startRef
+  const from = parseColorRGBA(resolveColor(g, startRef))
+  const to = parseColorRGBA(resolveColor(g, targetRef))
+  if (!from || !to) return targetRef
+  const r = Math.round(from[0] + (to[0] - from[0]) * t)
+  const gr = Math.round(from[1] + (to[1] - from[1]) * t)
+  const b = Math.round(from[2] + (to[2] - from[2]) * t)
+  const a = from[3] + (to[3] - from[3]) * t
+  const css = a >= 0.9999
+    ? `#${r.toString(16).padStart(2, '0')}${gr.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`
+    : `rgba(${r},${gr},${b},${Number(a.toFixed(4))})`
+  return g.object('UIColor', css)
+}
+
+function nodeWorldPose(g, nodePtr) {
+  const chain = []
+  let cur = nodePtr
+  for (let i = 0; i < 256 && cur; i++) {
+    const rec = g.objects?.get(cur)
+    if (!rec) break
+    chain.push(rec)
+    cur = rec.parent || 0
+  }
+  let x = 0, y = 0, sx = 1, sy = 1, angle = 0
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const rec = chain[i]
+    const c = Math.cos(angle), s = Math.sin(angle)
+    const dx = (rec.position?.x || 0) * sx
+    const dy = (rec.position?.y || 0) * sy
+    x += dx * c - dy * s
+    y += dx * s + dy * c
+    sx *= rec.xScale ?? 1
+    sy *= rec.yScale ?? 1
+    angle += rec.zRotation ?? 0
+  }
+  return { x, y, angle }
+}
+
+function toBodyLocalAnchor(pose, worldPt) {
+  const dx = (worldPt?.x || 0) - pose.x
+  const dy = (worldPt?.y || 0) - pose.y
+  const c = Math.cos(-pose.angle), s = Math.sin(-pose.angle)
+  return { x: dx * c - dy * s, y: dx * s + dy * c }
+}
+
+function bindJointAnchors(g, joint) {
+  if (!joint) return
+  const bA = joint.bodyA && g.objects?.get(joint.bodyA)?.value
+  const bB = joint.bodyB && g.objects?.get(joint.bodyB)?.value
+  const aA = joint.anchorA || { x: 0, y: 0 }
+  const aB = joint.anchorB || aA
+  if (joint.kind === 'spring' && joint.restLength == null) {
+    joint.restLength = Math.hypot((aB.x || 0) - (aA.x || 0), (aB.y || 0) - (aA.y || 0))
+  }
+  if (!bA?.node || !bB?.node) return
+  joint.localAnchorA = toBodyLocalAnchor(nodeWorldPose(g, bA.node), aA)
+  joint.localAnchorB = toBodyLocalAnchor(nodeWorldPose(g, bB.node), aB)
+  joint.anchorsBound = true
+}
+
+const JOINT_BODIES = 16, JOINT_BODY_SIZE = 12, JOINTS_START = 6400, JOINT_SIZE = 16
+
+function bodyMomentOfInertia(body) {
+  const m = Math.max(1e-4, body.mass || 1)
+  if (body.shape === 'circle') {
+    const r = Math.max(1, body.radius || 1)
+    return 0.5 * m * r * r
+  }
+  const w = Math.max(1, body.size?.width || 1)
+  const h = Math.max(1, body.size?.height || 1)
+  return (m * (w * w + h * h)) / 12
+}
+
+function solveJointsBatch(g, motion, v, entries, jointPtrs, dt) {
+  if (!entries.length || !jointPtrs.length) return
+  const bodyIndex = new Map()
+  const count = Math.min(entries.length, 512)
+  for (let i = 0; i < count; i++) bodyIndex.set(entries[i].bodyPtr, i)
+  const active = []
+  for (const jp of jointPtrs) {
+    if (active.length >= 256) break
+    const j = g.objects?.get(jp)?.value
+    if (!j) continue
+    if (!j.anchorsBound) bindJointAnchors(g, j)
+    const idxA = bodyIndex.get(j.bodyA)
+    const idxB = bodyIndex.get(j.bodyB)
+    if (idxA === undefined || idxB === undefined) continue
+    active.push({ j, idxA, idxB })
+  }
+  if (!active.length) return
+  v[0] = dt
+  v[1] = count
+  v[2] = active.length
+  v[3] = 6
+  for (let i = 0, p = JOINT_BODIES; i < count; i++, p += JOINT_BODY_SIZE) {
+    const { node, body: b } = entries[i]
+    const movable = b.dynamic && !b.pinned && b.shape !== 'edgeLoop'
+    const invMass = movable ? 1 / Math.max(1e-4, b.mass || 1) : 0
+    const invInertia = movable && b.allowsRotation ? 1 / Math.max(1e-4, bodyMomentOfInertia(b)) : 0
+    const angle = node.zRotation || 0
+    v[p] = node.position.x || 0
+    v[p + 1] = node.position.y || 0
+    v[p + 2] = b.velocity.dx || 0
+    v[p + 3] = b.velocity.dy || 0
+    v[p + 4] = angle
+    v[p + 5] = b.angularVelocity || 0
+    v[p + 6] = invMass
+    v[p + 7] = invInertia
+    v[p + 8] = Math.cos(angle)
+    v[p + 9] = Math.sin(angle)
+    v[p + 10] = 0
+    v[p + 11] = 0
+  }
+  for (let i = 0, p = JOINTS_START; i < active.length; i++, p += JOINT_SIZE) {
+    const { j, idxA, idxB } = active[i]
+    const isPin = j.kind === 'pin'
+    const lA = j.localAnchorA || { x: 0, y: 0 }
+    const lB = j.localAnchorB || { x: 0, y: 0 }
+    v[p] = isPin ? 1 : 2
+    v[p + 1] = idxA
+    v[p + 2] = idxB
+    v[p + 3] = lA.x || 0
+    v[p + 4] = lA.y || 0
+    v[p + 5] = lB.x || 0
+    v[p + 6] = lB.y || 0
+    if (isPin) {
+      v[p + 7] = j.shouldEnableLimits ? 1 : 0
+      v[p + 8] = j.lowerAngleLimit || 0
+      v[p + 9] = j.upperAngleLimit || 0
+      v[p + 10] = j.frictionTorque || 0
+      v[p + 11] = j.rotationSpeed || 0
+    } else {
+      v[p + 7] = j.restLength || 0
+      v[p + 8] = j.frequency || 0
+      v[p + 9] = j.damping || 0
+      v[p + 10] = 0
+      v[p + 11] = 0
+    }
+  }
+  motion.solve_joints()
+  for (let i = 0, p = JOINT_BODIES; i < count; i++, p += JOINT_BODY_SIZE) {
+    const { node, body: b } = entries[i]
+    node.position.x = v[p]
+    node.position.y = v[p + 1]
+    b.velocity.dx = v[p + 2]
+    b.velocity.dy = v[p + 3]
+    node.zRotation = v[p + 4]
+    b.angularVelocity = v[p + 5]
+  }
+}
+
 function sceneAdapter({ get, pin, current, send, invokeBlock, motion, values, cells }) {
   // Keep large guest records in a stable shape. Define each field once,
   // without replacing VM records that subclasses may already reference.
@@ -417,16 +742,88 @@ function sceneAdapter({ get, pin, current, send, invokeBlock, motion, values, ce
       invokeBlock(g, get(h), p, stop)
       return !!(stop && g.read && g.read(stop, 1)[0])
     },
-    read_resource: h => {
-      try {
-        const bytes = current().bundleResources?.read?.(get(h))
-        return bytes instanceof Uint8Array ? pin(bytes) : 0
-      } catch { return 0 }
+    enumerate_ray_block: (h, hitH, stop) => {
+      const g = current(), blk = get(h), hit = get(hitH)
+      if (!blk || !hit) return false
+      if (typeof blk === 'function') {
+        blk(hit.bodyPtr, { x: hit.x, y: hit.y }, { dx: hit.nx, dy: hit.ny }, stop)
+      } else if (typeof g.ptr === 'function' && typeof g.call === 'function') {
+        const imp = g.ptr(blk + 16)
+        if (imp) {
+          g.call(imp, {
+            0: blk, 1: hit.bodyPtr, 2: stop,
+            D0: doubleBits(hit.x), D1: doubleBits(hit.y), D2: doubleBits(hit.nx), D3: doubleBits(hit.ny),
+            21: 0,
+          })
+        }
+      }
+      return !!(stop && g.read && g.read(stop, 1)[0])
     },
-    u32_be: (h, offset) => {
-      const b = get(h)
-      return new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(offset)
+    custom_action_block: (h, nodePtr) => {
+      const g = current(), blk = get(h), elapsed = cells()[0]
+      if (!blk) return
+      if (typeof blk === 'function') { blk(nodePtr, elapsed); return }
+      if (typeof g.ptr !== 'function' || typeof g.call !== 'function') return
+      const imp = g.ptr(blk + 16)
+      if (imp) g.call(imp, { 0: blk, 1: nodePtr, D0: doubleBits(elapsed), 21: 0 })
     },
+    blend_color: (startRef, targetRef) => blendColorRef(current(), startRef, targetRef, cells()[0]),
+    image_size: h => {
+      const dims = parseImageDimensions(readImageBytes(current(), get(h)))
+      if (!dims) return false
+      const c = cells()
+      c[1] = dims.width
+      c[2] = dims.height
+      return true
+    },
+    bind_joint_anchors: h => bindJointAnchors(current(), get(h)),
+    query_point_batch: batchH => {
+      const m = motion(), v = values(), c = cells(), batch = get(batchH)
+      v[0] = batch.length
+      v[1] = c[0]
+      v[2] = c[1]
+      const count = m.query_point()
+      const hits = []
+      for (let i = 0; i < count; i++) hits.push(batch[v[CONTACT_START + i]].bodyPtr)
+      return pin(hits)
+    },
+    query_rect_batch: batchH => {
+      const m = motion(), v = values(), c = cells(), batch = get(batchH)
+      v[0] = batch.length
+      v[1] = c[0]
+      v[2] = c[1]
+      v[3] = c[2]
+      v[4] = c[3]
+      const count = m.query_rect()
+      const hits = []
+      for (let i = 0; i < count; i++) hits.push(batch[v[CONTACT_START + i]].bodyPtr)
+      return pin(hits)
+    },
+    query_ray_batch: batchH => {
+      const m = motion(), v = values(), c = cells(), batch = get(batchH)
+      v[0] = batch.length
+      v[1] = c[0]
+      v[2] = c[1]
+      v[3] = c[2]
+      v[4] = c[3]
+      const count = m.query_ray()
+      const hits = []
+      for (let i = 0; i < count; i++) {
+        const slot = CONTACT_START + i * 6
+        hits.push({
+          bodyPtr: batch[v[slot]].bodyPtr,
+          t: v[slot + 1],
+          x: v[slot + 2],
+          y: v[slot + 3],
+          nx: v[slot + 4],
+          ny: v[slot + 5],
+        })
+      }
+      hits.sort((a, b) => a.t - b.t)
+      return pin(hits)
+    },
+    solve_joints_batch: (entriesH, jointsH) =>
+      solveJointsBatch(current(), motion(), values(), get(entriesH), get(jointsH), cells()[0]),
     timed_leaf: (node, r) => {
       const m = motion(), v = values(), c = cells(), runner = get(r)
       stepTimedAction(m, v, get(node), runner, c[0], c[1], c[2])
@@ -453,7 +850,10 @@ function sceneAdapter({ get, pin, current, send, invokeBlock, motion, values, ce
     },
     stage_bodies: (entries, list, i, n) => stageBodies(current(), cells(), get(entries), get(list), i, n),
     integrate: (entries, world, n) => integrateBodies(motion(), values(), get(entries), get(world), cells()[0], n),
-    upload_bodies: (batch, i, end) => uploadBodies(values(), cells(), get(batch), i, end),
+    upload_bodies: (batch, i, end) => {
+      motion()
+      return uploadBodies(values(), cells(), get(batch), i, end)
+    },
     contacts_page: (batch, mode, more) => contactsPage(motion(), values(), cells(), get(batch), mode, more),
     contact_row: (batch, i) => pin(contactRow(values(), get(batch), i)),
     commit_bodies: batch => commitBodies(values(), get(batch)),

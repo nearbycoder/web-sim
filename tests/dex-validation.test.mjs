@@ -97,10 +97,10 @@ test('generated DEX module imports only approved display, runtime and app-scoped
   const requested = []
   const vm = makeDex(new Proxy({}, {get(_target,key){requested.push(key);return ()=>0}}))
   assert.deepEqual(requested.sort(),[
-    'accessibility_node','bitmap_resource','cache_read','cache_resize','cache_write','cancel_https','cancel_notification','canvas_op','class_resource','decode_raster','dex_page','double_extra','draw_box','draw_control','draw_text','failure','float_extra','font_metric','font_resource',
-    'https_url','issuer_bytes','keystore_entry','keystore_gcm','keystore_init','measure_paint','measure_text','monotonic_ms','offer_url','picker_read','picker_status','prompt_permission','publish_notification','random_word','raster_io','refresh_rate','request_certificate','request_digest','request_https','request_key',
+    'accessibility_node','asset_file','asset_list','bitmap_resource','cache_read','cache_resize','cache_write','cancel_https','cancel_notification','canvas_op','class_resource','decode_raster','dex_page','double_extra','draw_box','draw_control','draw_text','failure','float_extra','font_metric','font_resource',
+    'host_clipboard_changed','host_share','https_url','issuer_bytes','keystore_entry','keystore_gcm','keystore_init','measure_paint','measure_text','media_audio','media_vibrate','monotonic_ms','offer_url','picker_read','picker_status','prompt_permission','publish_notification','random_word','raster_io','refresh_rate','request_certificate','request_digest','request_https','request_key',
     'resource_component','resource_id','resource_text','resource_value','resource_xml','restore_file','save_file','save_preferences','segment_units','select_resources',
-    'sqlite_bind','sqlite_column','sqlite_control','sqlite_open','sqlite_prepare','unicode_compare','unicode_property','unicode_transform','unsupported','view_feedback','wall_time_ms','webkit_cookie',
+    'sqlite_bind','sqlite_column','sqlite_control','sqlite_open','sqlite_prepare','tz_offset_ms','unicode_compare','unicode_property','unicode_transform','unsupported','view_feedback','wall_time_ms','webkit_cookie','webview_eval','webview_js_iface','webview_load','ws_close','ws_open','ws_send',
   ])
   assert.equal(vm.bytes.length,128*1024*1024)
   assert.ok(vm.image_start()+vm.image_limit()+8 <= vm.bytes.length)
@@ -138,7 +138,7 @@ test('DEX rejects bad instructions, operands, forged references and branches int
     units.forEach((unit,i)=>data.setUint16(pc+i*2,unit,true))
     assert.throws(()=>run(dex),expected)
   }
-  bad([0x00ff],/Unsupported DEX opcode.*0xff/)
+  bad([0x00f9],/Unsupported DEX opcode.*0xf9/)
   for (const gap of [62,67,115,121,122,227]) bad([gap],/Unsupported DEX opcode/)
   bad([0x0322],/Invalid DEX register/)
   bad([0x0022,0xffff],/Invalid DEX type index/)

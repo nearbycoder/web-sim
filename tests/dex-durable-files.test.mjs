@@ -107,7 +107,7 @@ class Reload extends Probe {
                 in.read()!=2 || in.skip(3)!=3 || in.read()!=6 || in.read()!=-1) return "payload";
         }
         SQLiteDatabase db = openOrCreateDatabase("state.db",0,null);
-        if (db.getMaximumSize()>262144 || db.compileStatement("SELECT n FROM demo").simpleQueryForLong()!=42) return "database";
+        if (db.getMaximumSize()>4194304 || db.compileStatement("SELECT n FROM demo").simpleQueryForLong()!=42) return "database";
         db.close();
         return "ok";
     }

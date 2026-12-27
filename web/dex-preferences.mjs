@@ -108,6 +108,15 @@ export async function openDexPreferences(app,notice,profile) {
       schedule()
     },
     flush,
+    async clear() {
+      if (disposed) return
+      clearKeys()
+      snapshot = undefined
+      dirty = keyDirty = false
+      if (disk) {
+        try { await disk.save({ dexPreferences: undefined, dexKeystore: undefined }) } catch {}
+      }
+    },
     async dispose() {
       disposed=true
       try { await flush() }

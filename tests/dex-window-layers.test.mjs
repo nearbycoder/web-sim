@@ -22,6 +22,13 @@ import android.view.*;
 import android.view.WindowManager.LayoutParams;
 import android.widget.*;
 class Layers extends Activity {
+    // Back drives each fixture's next step. A dialog receives the key
+    // first on Android, so these pass it on to their Activity.
+    class Front extends Dialog {
+        Front(android.content.Context c) { super(c); }
+        Front(android.content.Context c, int style) { super(c,style); }
+        public void onBackPressed() { Layers.this.onBackPressed(); }
+    }
     Dialog sheet, alert;
     int step;
     View panel(int color) {
@@ -35,11 +42,11 @@ class Layers extends Activity {
         setup();
     }
     void setup() {
-        sheet = new Dialog(this);
+        sheet = new Front(this);
         sheet.getWindow().setDimAmount(.25f);
         sheet.setContentView(panel(0xff112233),new FrameLayout.LayoutParams(600,400));
         sheet.show();
-        alert = new Dialog(this);
+        alert = new Front(this);
         alert.setContentView(panel(0xff445566));
         alert.getWindow().setLayout(200,120);
         alert.show();
@@ -113,7 +120,7 @@ class ImmediateFailure extends Immediate {
 }
 class Copied extends Layers {
     void setup() {
-        alert = new Dialog(this);
+        alert = new Front(this);
         alert.setContentView(panel(0xff445566));
         Window w = alert.getWindow();
         w.setLayout(180,130);
@@ -145,10 +152,10 @@ class Modal extends Layers implements View.OnClickListener, DialogInterface.OnCa
         status=new TextView(this);
         status.setText("blocked");
         status.setOnClickListener(this);
-        sheet=new Dialog(this);
+        sheet=new Front(this);
         sheet.setContentView(status,new FrameLayout.LayoutParams(600,400));
         sheet.show();
-        alert=new Dialog(this);
+        alert=new Front(this);
         alert.setOnCancelListener(this);
         alert.setOnDismissListener(this);
         alert.setCanceledOnTouchOutside(false);
@@ -215,10 +222,10 @@ class Keys extends Layers implements View.OnClickListener {
     public void onClick(View v) { ((Button)v).setText("clicked"); }
     void setup() {
         setContentView(button("activity"));
-        sheet=new Dialog(this);
+        sheet=new Front(this);
         sheet.setContentView(button("sheet"));
         sheet.getWindow().setLayout(600,400);
-        alert=new Dialog(this);
+        alert=new Front(this);
         alert.setContentView(button("alert"));
         alert.getWindow().setLayout(240,144);
     }
@@ -415,17 +422,17 @@ test('inherited dialogTheme, floating policy, explicit dim flags and a night ove
   const program=compileJava(base+`
     class Styled extends Layers {
         void setup() {
-            sheet=new Dialog(new ContextThemeWrapper(this,${ids.get('Indirect')}));
+            sheet=new Front(new ContextThemeWrapper(this,${ids.get('Indirect')}));
             sheet.setContentView(panel(0xff112233));
             sheet.show();
-            alert=new Dialog(this,${ids.get('Nested')});
+            alert=new Front(this,${ids.get('Nested')});
             alert.setContentView(panel(0xff445566));
             alert.getWindow().setLayout(200,120);
             alert.show();
         }
         public void onBackPressed(){
             alert.dismiss();
-            alert=new Dialog(this,${ids.get('NoDim')});
+            alert=new Front(this,${ids.get('NoDim')});
             alert.setContentView(panel(0xff445566));
             alert.getWindow().setLayout(200,120);
             alert.show();

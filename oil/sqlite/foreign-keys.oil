@@ -1,0 +1,372 @@
+// CHECK constraint evaluation and FOREIGN KEY validation / referential actions.
+// Uses an explicit worklist queue so multi-level cascades stay bounded without
+// recursion, and stages every touched child table so failures roll back cleanly.
+
+fn foreign_keys_enabled(db:u64) -> bool needs {native} {
+    truth(prop(prop(db, "settings"), "foreign_keys"))
+}
+
+fn validate_check_constraints(db:u64, table:u64, candidate:u64, ignore:bool) -> bool needs {native} {
+    let checks = prop(table, "checks");
+    if checks == 0 || size(checks) == 0 { true } else {
+        let ctx = single_row(table, prop(table, "name"), candidate);
+        let bindings = new_map();
+        let saved = mark();
+        let ok = fold i in range(size(checks)) with valid = true {
+            reset(saved);
+            if !valid { false } else {
+                let check = item(checks, i);
+                let value = eval_node(db, prop(check, "expr"), ctx, bindings, 0);
+                // SQLite CHECK passes on NULL or any non-zero value; only numeric 0 fails.
+                if value != 0 && !sql_true(value) {
+                    if !ignore {
+                        let label = prop(check, "name");
+                        let target = if truth(label) { label } else { prop(table, "name") };
+                        raise(CONSTRAINT_CHECK, concat(text("CHECK constraint failed: "), target))
+                    };
+                    false
+                } else { true }
+            }
+        };
+        reset(saved);
+        ok
+    }
+}
+
+private fn resolve_parent_cols(parent:u64, fk:u64) -> u64 needs {native} {
+    let to_cols = prop(fk, "toCols");
+    if to_cols == 0 { prop(parent, "pkIdx") } else {
+        let lookup = prop(parent, "colIndex");
+        let positions = array();
+        let ok = fold i in range(size(to_cols)) with valid = true {
+            if !valid { false } else {
+                let idx = map_get(lookup, lower(item(to_cols, i)));
+                if idx == 0 { false } else { append(positions, idx); true }
+            }
+        };
+        if ok { positions } else { 0 }
+    }
+}
+
+private fn extract_tuple(vals:u64, idxs:u64) -> u64 needs {native} {
+    let out = array();
+    for i in range(size(idxs)) { append(out, by_key(vals, item(idxs, i))) };
+    out
+}
+
+private fn tuple_has_null(tuple:u64) -> bool needs {native} {
+    fold i in range(size(tuple)) with found = false {
+        found || item(tuple, i) == 0
+    }
+}
+
+private fn fk_value_equals(a:u64, b:u64, parent_col:u64) -> bool needs {native} {
+    if a == 0 || b == 0 { false } else {
+        let coerced = apply_affinity(copy_scalar(a), prop(parent_col, "affinity"));
+        let target = apply_affinity(copy_scalar(b), prop(parent_col, "affinity"));
+        compare_values(coerced, target, prop(parent_col, "collate")) == EQUAL
+    }
+}
+
+private fn fk_tuples_match(child_vals:u64, parent_vals:u64, parent_cols:u64, parent_idxs:u64) -> bool needs {native} {
+    if size(child_vals) != size(parent_vals) { false } else {
+        fold i in range(size(child_vals)) with matched = true {
+            if !matched { false } else {
+                let pcol = by_key(parent_cols, item(parent_idxs, i));
+                fk_value_equals(item(child_vals, i), item(parent_vals, i), pcol)
+            }
+        }
+    }
+}
+
+private fn row_matches_parent_key(row_vals:u64, row_idxs:u64, key_vals:u64, parent_cols:u64, parent_idxs:u64) -> bool needs {native} {
+    if size(row_idxs) != size(key_vals) { false } else {
+        fold i in range(size(row_idxs)) with matched = true {
+            if !matched { false } else {
+                let rv = by_key(row_vals, item(row_idxs, i));
+                let kv = item(key_vals, i);
+                let pcol = by_key(parent_cols, item(parent_idxs, i));
+                fk_value_equals(rv, kv, pcol)
+            }
+        }
+    }
+}
+
+private fn parent_has_key(parent:u64, to_idxs:u64, key_vals:u64) -> bool needs {native} {
+    let rows = prop(parent, "rows");
+    let pcols = prop(parent, "columns");
+    let saved = mark();
+    let hit = fold i in range(size(rows)) with found = false {
+        reset(saved);
+        if found { true } else {
+            row_matches_parent_key(prop(item(rows, i), "vals"), to_idxs, key_vals, pcols, to_idxs)
+        }
+    };
+    reset(saved);
+    hit
+}
+
+fn validate_row_fks(db:u64, store:u64, table:u64, row:u64, ignore:bool, skip_self:bool) -> bool needs {native} {
+    if !foreign_keys_enabled(db) { true } else {
+        let fks = prop(table, "foreignKeys");
+        if fks == 0 || size(fks) == 0 { true } else {
+            let vals = prop(row, "vals");
+            let tables = prop(store, "tables");
+            let self_lower = prop(table, "lower");
+            let saved = mark();
+            let ok = fold i in range(size(fks)) with valid = true {
+                reset(saved);
+                if !valid { false } else {
+                    let fk = item(fks, i);
+                    let target_lower = prop(fk, "tableLower");
+                    let is_self = same(target_lower, self_lower);
+                    if skip_self && is_self { true } else {
+                        let child_key = extract_tuple(vals, prop(fk, "fromIdxs"));
+                        // MATCH SIMPLE: any NULL in a composite FK satisfies the constraint.
+                        if tuple_has_null(child_key) { true } else {
+                            let parent = map_get(tables, target_lower);
+                            if parent == 0 {
+                                if !ignore { sql_error("no such table: ", prop(fk, "table")) };
+                                false
+                            } else {
+                                let to_idxs = resolve_parent_cols(parent, fk);
+                                if to_idxs == 0 || size(to_idxs) != size(child_key) {
+                                    if !ignore { sql_error("foreign key mismatch - ", prop(table, "name")) };
+                                    false
+                                } else {
+                                    let pcols = prop(parent, "columns");
+                                    let self_match = is_self && row_matches_parent_key(vals, to_idxs, child_key, pcols, to_idxs);
+                                    if self_match || parent_has_key(parent, to_idxs, child_key) { true } else {
+                                        if !ignore { raise(CONSTRAINT_FOREIGNKEY, text("FOREIGN KEY constraint failed")) };
+                                        false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            reset(saved);
+            ok
+        }
+    }
+}
+
+private fn stage_fk_table(store:u64, key:u64, staged:u64) -> u64 needs {native} {
+    let tables = prop(store, "tables");
+    let current = map_get(tables, key);
+    if current == 0 || map_has(staged, key) { current } else {
+        let target = copy(current);
+        let rows = prop(current, "rows");
+        put(target, "rows", slice(rows, 0, size(rows)));
+        map_set(tables, key, target);
+        map_set(staged, key, target);
+        target
+    }
+}
+
+private fn validate_cascaded_row(db:u64, store:u64, child_table:u64, child_indexes:u64,
+                                 orig_row:u64, detached:u64) -> unit needs {native} {
+    let ok_nn = valid_values(child_table, prop(detached, "vals"), false);
+    let ok_chk = validate_check_constraints(db, child_table, detached, false);
+    let conflicts = conflicting_rows(db, child_table, child_indexes, detached, orig_row, 0);
+    if size(conflicts) != 0 { constraint_error(child_table, item(conflicts, 0), false) };
+    let ok_fk = validate_row_fks(db, store, child_table, detached, false, false);
+}
+
+private fn apply_fk_row_action(db:u64, store:u64, child_key:u64, fk:u64, matched_idxs:u64,
+                               mode:u64, new_key:u64, staged:u64, queue:u64) -> unit needs {native} {
+    let child_table = stage_fk_table(store, child_key, staged);
+    let rows = prop(child_table, "rows");
+    let from_idxs = prop(fk, "fromIdxs");
+    let child_cols = prop(child_table, "columns");
+    let child_indexes = unique_indexes(store, child_table);
+    let rowid_idx = index_arg(prop(child_table, "rowidAliasIdx"));
+    let changes = array();
+    let saved = mark();
+    for m in range(size(matched_idxs)) {
+        reset(saved);
+        let ridx = index_arg(item(matched_idxs, m));
+        let orig_row = item(rows, ridx);
+        let old_vals = prop(orig_row, "vals");
+        let new_vals = array();
+        append_values(new_vals, old_vals);
+        for k in range(size(from_idxs)) {
+            let pos = item(from_idxs, k);
+            let value = if mode == 1 { item(new_key, k) } else {
+                if mode == 2 { default_value(db, by_key(child_cols, pos), new_map()) } else { 0 }
+            };
+            assign_value(child_table, new_vals, pos, value)
+        };
+        let new_id = if negative_int(rowid_idx) { prop(orig_row, "_rowid") } else {
+            as_integer(item(new_vals, rowid_idx))
+        };
+        let detached = row_record(new_id, new_vals);
+        validate_cascaded_row(db, store, child_table, child_indexes, orig_row, detached);
+        replace(rows, ridx, detached);
+        map_delete(prop(db, "constraintKeys"), rows);
+        let pair = object();
+        put(pair, "oldVals", old_vals);
+        put(pair, "newVals", new_vals);
+        append(changes, pair)
+    };
+    reset(saved);
+    if size(changes) != 0 {
+        let next = object();
+        put(next, "kind", text("UPDATE"));
+        put(next, "tableLower", child_key);
+        put(next, "changes", changes);
+        append(queue, next)
+    }
+}
+
+private fn handle_delete_fk(db:u64, store:u64, parent_table:u64, child_key:u64, child_table:u64,
+                            fk:u64, to_idxs:u64, old_rows:u64, staged:u64, queue:u64) -> unit needs {native} {
+    let pcols = prop(parent_table, "columns");
+    let from_idxs = prop(fk, "fromIdxs");
+    let child_rows = prop(child_table, "rows");
+    // Collect distinct orphaned parent keys from old_rows.
+    let orphaned = array();
+    for i in range(size(old_rows)) {
+        let key = extract_tuple(prop(item(old_rows, i), "vals"), to_idxs);
+        if !tuple_has_null(key) && !parent_has_key(parent_table, to_idxs, key) {
+            append(orphaned, key)
+        }
+    };
+    if size(orphaned) != 0 {
+        let matched_idxs = array();
+        let saved = mark();
+        for r in range(size(child_rows)) {
+            reset(saved);
+            let cvals = prop(item(child_rows, r), "vals");
+            let hit = fold k in range(size(orphaned)) with found = false {
+                found || row_matches_parent_key(cvals, from_idxs, item(orphaned, k), pcols, to_idxs)
+            };
+            if hit { append(matched_idxs, integer(r)) }
+        };
+        reset(saved);
+        if size(matched_idxs) != 0 {
+            let action = prop(fk, "onDelete");
+            if is_text(action, "RESTRICT") || is_text(action, "NO ACTION") {
+                raise(CONSTRAINT_FOREIGNKEY, text("FOREIGN KEY constraint failed"))
+            } else {
+            if is_text(action, "CASCADE") {
+                let target = stage_fk_table(store, child_key, staged);
+                let trows = prop(target, "rows");
+                let removed = new_map();
+                let deleted = array();
+                for m in range(size(matched_idxs)) {
+                    let row = item(trows, index_arg(item(matched_idxs, m)));
+                    map_set(removed, row, row);
+                    append(deleted, row)
+                };
+                remove_rows(target, removed);
+                let next = object();
+                put(next, "kind", text("DELETE"));
+                put(next, "tableLower", child_key);
+                put(next, "oldRows", deleted);
+                append(queue, next)
+            } else {
+                let mode = if is_text(action, "SET DEFAULT") { 2 } else { 0 };
+                apply_fk_row_action(db, store, child_key, fk, matched_idxs, mode, 0, staged, queue)
+            }}
+        }
+    }
+}
+
+private fn handle_update_fk(db:u64, store:u64, parent_table:u64, child_key:u64, child_table:u64,
+                            fk:u64, to_idxs:u64, changes:u64, staged:u64, queue:u64) -> unit needs {native} {
+    let pcols = prop(parent_table, "columns");
+    let from_idxs = prop(fk, "fromIdxs");
+    let action = prop(fk, "onUpdate");
+    let saved = mark();
+    for i in range(size(changes)) {
+        reset(saved);
+        let pair = item(changes, i);
+        let old_key = extract_tuple(prop(pair, "oldVals"), to_idxs);
+        let new_key = extract_tuple(prop(pair, "newVals"), to_idxs);
+        if tuple_has_null(old_key) { continue };
+        if fk_tuples_match(old_key, new_key, pcols, to_idxs) { continue };
+        if parent_has_key(parent_table, to_idxs, old_key) { continue };
+        let current_child = map_get(prop(store, "tables"), child_key);
+        let child_rows = prop(current_child, "rows");
+        let matched_idxs = array();
+        for r in range(size(child_rows)) {
+            let cvals = prop(item(child_rows, r), "vals");
+            if row_matches_parent_key(cvals, from_idxs, old_key, pcols, to_idxs) {
+                append(matched_idxs, integer(r))
+            }
+        };
+        if size(matched_idxs) == 0 { continue };
+        if is_text(action, "RESTRICT") || is_text(action, "NO ACTION") {
+            raise(CONSTRAINT_FOREIGNKEY, text("FOREIGN KEY constraint failed"))
+        } else {
+            let mode = if is_text(action, "CASCADE") { 1 } else {
+                if is_text(action, "SET DEFAULT") { 2 } else { 0 }
+            };
+            apply_fk_row_action(db, store, child_key, fk, matched_idxs, mode, new_key, staged, queue)
+        }
+    };
+    reset(saved)
+}
+
+private fn run_fk_worklist(db:u64, store:u64, initial_table:u64, queue:u64) -> unit needs {native} {
+    let staged = new_map();
+    let root_key = prop(initial_table, "lower");
+    map_set(staged, root_key, initial_table);
+    let cursor = object();
+    put_number(cursor, "pos", 0);
+    let saved = mark();
+    while number(cursor, "pos") < size(queue) {
+        reset(saved);
+        let pos = number(cursor, "pos");
+        if pos >= 2048 { raise(CONSTRAINT_FOREIGNKEY, text("FOREIGN KEY constraint failed")) };
+        put_number(cursor, "pos", sat_add(pos, 1));
+        let event = item(queue, pos);
+        let parent_key = prop(event, "tableLower");
+        let tables = prop(store, "tables");
+        let parent_table = map_get(tables, parent_key);
+        if parent_table == 0 { continue };
+        let table_keys = map_keys(tables);
+        for t in range(size(table_keys)) {
+            let child_key = item(table_keys, t);
+            let child_table = map_get(tables, child_key);
+            let fks = prop(child_table, "foreignKeys");
+            if fks == 0 || size(fks) == 0 { continue };
+            for f in range(size(fks)) {
+                let fk = item(fks, f);
+                if !same(prop(fk, "tableLower"), parent_key) { continue };
+                let to_idxs = resolve_parent_cols(parent_table, fk);
+                if to_idxs == 0 || size(to_idxs) != size(prop(fk, "fromIdxs")) {
+                    sql_error("foreign key mismatch - ", prop(child_table, "name"))
+                };
+                if is_text(prop(event, "kind"), "DELETE") {
+                    handle_delete_fk(db, store, parent_table, child_key, child_table, fk, to_idxs, prop(event, "oldRows"), staged, queue)
+                } else {
+                    handle_update_fk(db, store, parent_table, child_key, child_table, fk, to_idxs, prop(event, "changes"), staged, queue)
+                }
+            }
+        }
+    };
+    reset(saved)
+}
+
+fn propagate_fk_delete(db:u64, store:u64, parent_table:u64, old_rows:u64) -> unit needs {native} {
+    if foreign_keys_enabled(db) && size(old_rows) != 0 {
+        let event = object();
+        put(event, "kind", text("DELETE"));
+        put(event, "tableLower", prop(parent_table, "lower"));
+        put(event, "oldRows", old_rows);
+        run_fk_worklist(db, store, parent_table, single(event))
+    }
+}
+
+fn propagate_fk_update(db:u64, store:u64, parent_table:u64, changes:u64) -> unit needs {native} {
+    if foreign_keys_enabled(db) && size(changes) != 0 {
+        let event = object();
+        put(event, "kind", text("UPDATE"));
+        put(event, "tableLower", prop(parent_table, "lower"));
+        put(event, "changes", changes);
+        run_fk_worklist(db, store, parent_table, single(event))
+    }
+}

@@ -55,6 +55,20 @@ export type Control = Point & {
 }
 export type Inspection = { text: string[], controls: Control[], description?: string }
 export type Touch = (action: 'down' | 'move' | 'up', point: Point) => void
+export type PinchEvent = {
+  phase: 'start' | 'move' | 'end' | 'cancel'
+  scale: number
+  rotation: number
+  center: Point
+  points: [Point, Point]
+}
+export type GuestMemorySnapshot = {
+  guestBytes?: number
+  usedBytes?: number
+  heapBytes?: number
+  limitBytes?: number
+  runtime?: string
+}
 export type Session = {
   dispose: () => void
   sound: (muted: boolean) => void
@@ -63,6 +77,7 @@ export type Session = {
   darkMode?: () => boolean
   /** Frame dimensions without compositing, pixel copies or a GPU readback. */
   framebuffer?: () => {width:number,height:number} | null
+  memory?: () => GuestMemorySnapshot | number | null | undefined
   capture: () => HTMLCanvasElement | null
   snapshot?: (maxWidth?:number) => Promise<HTMLCanvasElement>
   quality?: (mode?:Quality)=>{mode:Quality,renderer:string}
@@ -72,11 +87,17 @@ export type Session = {
   inspect?: () => Inspection
   accessibilityAction?: (label:string, action:AccessibilityAction) => boolean
   touch: Touch
+  pointer?: (action:'down'|'move'|'up'|'cancel', point:Point, finger:1|2) => void
+  pinch?: (event:PinchEvent) => void
   multiTouch?: () => boolean
   secondTouch?: (action:'down'|'move'|'up'|'cancel',point:Point) => void
   cancelFirst?: () => void
   scroll?: (dy:number,dx:number,at?:Point)=>void
   cancel?: ()=>void
   event?: (type:string, value?:string)=>void
+  openURL?: (url:string) => boolean | void | Promise<boolean | void>
+  clipboard?: (action:'get'|'set', text?:string) => string | void | Promise<string | void>
+  shake?: () => void
+  clearData?: () => void | Promise<void>
   options?: () => HTMLElement
 }

@@ -156,6 +156,7 @@ test('full search scratch does not overwrite a held finger in the compact worksp
 })
 
 test('Oil dispatch covers each protocol tool and rejects absent tabs and manual close requests',()=>{
+  const hostHandled = new Set(['shake','biometrics','open_url','clipboard','clear_data','pinch','motion','logs','picker_respond','record'])
   for (const [name,command] of Object.entries(commands)) {
     const count=agent.syntax(name).split(' ').filter(Boolean).length
     assert.equal(agent.invocation(name,false,count),'command',name)
@@ -168,7 +169,7 @@ test('Oil dispatch covers each protocol tool and rejects absent tabs and manual 
       if (name==='close') {
         assert.equal(op,'close')
         assert.equal(agent.server_op(name,1,true,true,false,false),'manual')
-      } else {
+      } else if (!hostHandled.has(name)) {
         const action=agent.tab_op(name,true,true,true,true,'home','','down',true,false)
         assert.match(action,/^[a-z_]+$/,name)
       }

@@ -35,6 +35,18 @@ export type AudioCommand =
       atTime?: number
       duration?: number
     }
+  | {
+      type: 'playBuffer'
+      playerId: number
+      sampleRate: number
+      channels: ReadonlyArray<Float32Array | ArrayLike<number>>
+      frameLength?: number
+      volume?: number
+      pan?: number
+      loops?: number
+      atTime?: number
+      options?: number
+    }
   | { type: 'pause'; playerId: number }
   | { type: 'stop'; playerId: number }
   | { type: 'volume'; playerId: number; volume: number; fadeDuration?: number }
@@ -73,14 +85,21 @@ export type AudioCommand =
       pitch?: number
       volume?: number
       boundary?: number
+      language?: string
     }
 
 export type HapticAudioCommand = Extract<AudioCommand, { type: 'haptic' }>
+
+export type SpeechEvent =
+  | { type: 'end'; synthesizerId: number }
+  | { type: 'cancel'; synthesizerId: number }
+  | { type: 'boundary'; synthesizerId: number; charIndex: number; charLength: number }
 
 export interface IOSAudioHostOptions {
   createAudioContext?: () => AudioContext | null
   onEnded?: (playerId: number, success: boolean) => void
   onHaptic?: (event: HapticAudioCommand) => void
+  onSpeechEvent?: (event: SpeechEvent) => void
   vibrate?: (pattern: number | number[]) => boolean | void
   muted?: boolean
   maxCacheEntries?: number
@@ -136,6 +155,26 @@ const oil = makeAudioHost({
   float_ref: (): number => pin(floats[0]),
   create_context: (i: number) => pin(createContext(refs[i])),
   decode: (ctx: number, data: number) => pin(decode(refs[ctx], refs[data])),
+  create_audio_buffer(ctxRef: number, channelsRef: number, rateRef: number, lengthRef: number) {
+    const ctx: AudioContext | undefined = refs[ctxRef]
+    const channels: ReadonlyArray<ArrayLike<number>> | undefined = refs[channelsRef]
+    const sampleRate = Number(refs[rateRef]) || 44100
+    const numChannels = Array.isArray(channels) ? channels.length : 0
+    const frameLength = Number(refs[lengthRef]) || (numChannels > 0 ? channels![0]?.length || 0 : 0)
+    if (!ctx || typeof ctx.createBuffer !== 'function' || numChannels <= 0 || frameLength <= 0) return 0
+    const audioBuf = ctx.createBuffer(numChannels, frameLength, sampleRate)
+    for (let c = 0; c < numChannels; c++) {
+      const src = channels![c]
+      const samples = new Float32Array(frameLength)
+      if (src) {
+        const n = Math.min(frameLength, src.length)
+        for (let f = 0; f < n; f++) samples[f] = src[f]
+      }
+      if (typeof audioBuf.copyToChannel === 'function') audioBuf.copyToChannel(samples, c)
+      else if (typeof audioBuf.getChannelData === 'function') audioBuf.getChannelData(c).set(samples)
+    }
+    return pin(audioBuf)
+  },
   base64(i: number) {
     try { return pin(Uint8Array.from(atob(refs[i]), ch => ch.charCodeAt(0))) } catch { return 0 }
   },
@@ -161,13 +200,55 @@ const oil = makeAudioHost({
   speech_control(action: 'cancel' | 'pause' | 'resume') {
     try { globalThis.speechSynthesis?.[action]() } catch { /* Speech is optional. */ }
   },
-  speak(text: number, rate: number, pitch: number, volume: number) {
+  speak(optionsRef: number, synthIdRef: number, text: number, rate: number, pitch: number, volume: number, languageRef: number) {
     try {
       if (!globalThis.speechSynthesis || typeof globalThis.SpeechSynthesisUtterance !== 'function') return
+      const options: IOSAudioHostOptions = refs[optionsRef] ?? {}
+      const synthesizerId = Number(refs[synthIdRef]) || 0
       const utterance = new globalThis.SpeechSynthesisUtterance(refs[text])
       utterance.rate = refs[rate]
       utterance.pitch = refs[pitch]
       utterance.volume = refs[volume]
+      const language = refs[languageRef]
+      if (typeof language === 'string' && language.length > 0) {
+        utterance.lang = language
+        const voices = globalThis.speechSynthesis.getVoices?.()
+        if (Array.isArray(voices)) {
+          const match = voices.find(v => v.lang?.toLowerCase() === language.toLowerCase())
+          if (match) utterance.voice = match
+        }
+      }
+      const onSpeechEvent = options.onSpeechEvent
+      let done = false
+      const attach = (prop: string, fn: (...args: any[]) => void) => {
+        if (prop in utterance) (utterance as unknown as Record<string, unknown>)[prop] = fn
+        else Object.defineProperty(utterance, prop, { value: fn, writable: true, configurable: true, enumerable: false })
+      }
+      attach('onend', () => {
+        if (done) return
+        done = true
+        onSpeechEvent?.({ type: 'end', synthesizerId })
+      })
+      attach('oncancel', () => {
+        if (done) return
+        done = true
+        onSpeechEvent?.({ type: 'cancel', synthesizerId })
+      })
+      attach('onerror', (ev?: { error?: string }) => {
+        if (done) return
+        done = true
+        const cancelled = ev?.error === 'canceled' || ev?.error === 'interrupted'
+        onSpeechEvent?.({ type: cancelled ? 'cancel' : 'end', synthesizerId })
+      })
+      attach('onboundary', (ev?: { charIndex?: number; charLength?: number }) => {
+        if (done) return
+        onSpeechEvent?.({
+          type: 'boundary',
+          synthesizerId,
+          charIndex: Number(ev?.charIndex) || 0,
+          charLength: Number(ev?.charLength) || 0,
+        })
+      })
       globalThis.speechSynthesis.speak(utterance)
     } catch { /* Some sandboxed browsers expose a disabled speech API. */ }
   },

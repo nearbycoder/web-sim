@@ -4,8 +4,124 @@ import {assetRules as oil,imageInput,pixelBuffer} from '../assets.mjs'
 import {encodedResource} from './resources.mjs'
 import {doubleBits} from './oil.mjs'
 
-import {decodeImage,valid} from '../bitmap.mjs'
-export {decodeImage,imageFromData,valid} from '../bitmap.mjs'
+import {decodeImage as bitmapDecodeImage,imageFromData as bitmapImageFromData,valid} from '../bitmap.mjs'
+export {valid} from '../bitmap.mjs'
+
+export function parseJpegExifOrientation(bytes) {
+  if(!(bytes instanceof Uint8Array)||bytes.length<4)return 1
+  if(bytes[0]!==0xff||bytes[1]!==0xd8)return 1
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+  let offset=2
+  while(offset+1<bytes.length) {
+    if(bytes[offset]!==0xff)break
+    while(offset<bytes.length&&bytes[offset]===0xff)offset++
+    if(offset>=bytes.length)break
+    const marker=bytes[offset++]
+    if(marker===0xd9||marker===0xda)break
+    if((marker>=0xd0&&marker<=0xd7)||marker===0x01)continue
+    if(offset+2>bytes.length)break
+    const segLen=view.getUint16(offset,false)
+    if(segLen<2||offset+segLen>bytes.length)break
+    const payloadStart=offset+2
+    const payloadEnd=offset+segLen
+    if(marker===0xe1&&payloadEnd-payloadStart>=14&&
+       bytes[payloadStart]===0x45&&bytes[payloadStart+1]===0x78&&
+       bytes[payloadStart+2]===0x69&&bytes[payloadStart+3]===0x66&&
+       bytes[payloadStart+4]===0x00&&bytes[payloadStart+5]===0x00) {
+      const tiffStart=payloadStart+6
+      if(tiffStart+8<=payloadEnd) {
+        const b0=bytes[tiffStart],b1=bytes[tiffStart+1]
+        const little=b0===0x49&&b1===0x49?true:(b0===0x4d&&b1===0x4d?false:null)
+        if(little!==null&&view.getUint16(tiffStart+2,little)===0x002a) {
+          const ifdRel=view.getUint32(tiffStart+4,little)
+          const ifd=tiffStart+ifdRel
+          if(ifd>=tiffStart&&ifd+2<=payloadEnd) {
+            const count=view.getUint16(ifd,little)
+            for(let i=0;i<count;i++) {
+              const entry=ifd+2+i*12
+              if(entry+12>payloadEnd)break
+              if(view.getUint16(entry,little)===0x0112) {
+                const type=view.getUint16(entry+2,little)
+                const val=type===3?view.getUint16(entry+8,little)
+                  :(type===4?view.getUint32(entry+8,little):0)
+                if(val>=1&&val<=8)return val
+              }
+            }
+          }
+        }
+      }
+    }
+    offset=payloadEnd
+  }
+  return 1
+}
+
+export function applyExifOrientation(decoded,orientation) {
+  if(!decoded||!decoded.data||!decoded.width||!decoded.height)return decoded
+  if(!orientation||orientation===1||orientation<1||orientation>8)return decoded
+  const w=decoded.width,h=decoded.height,src=decoded.data
+  const swap=orientation>=5
+  const outW=swap?h:w,outH=swap?w:h
+  const out=new Uint8Array(outW*outH*4)
+  for(let sy=0;sy<h;sy++) {
+    for(let sx=0;sx<w;sx++) {
+      let dx,dy
+      switch(orientation) {
+        case 2: dx=w-1-sx; dy=sy; break
+        case 3: dx=w-1-sx; dy=h-1-sy; break
+        case 4: dx=sx; dy=h-1-sy; break
+        case 5: dx=sy; dy=sx; break
+        case 6: dx=h-1-sy; dy=sx; break
+        case 7: dx=h-1-sy; dy=w-1-sx; break
+        case 8: dx=sy; dy=w-1-sx; break
+        default: dx=sx; dy=sy; break
+      }
+      const sOff=(sy*w+sx)*4,dOff=(dy*outW+dx)*4
+      out[dOff]=src[sOff]
+      out[dOff+1]=src[sOff+1]
+      out[dOff+2]=src[sOff+2]
+      out[dOff+3]=src[sOff+3]
+    }
+  }
+  return {width:outW,height:outH,channels:decoded.channels??4,data:out}
+}
+
+export function imageFromData(bytes) {
+  const result=bitmapImageFromData(bytes)
+  if(!result||!result.jpeg)return result
+  const orientation=parseJpegExifOrientation(bytes)
+  if(orientation===1)return result
+  if(orientation>=5) {
+    return {
+      jpeg:result.jpeg,
+      width:result.height,
+      height:result.width,
+      rawWidth:result.width,
+      rawHeight:result.height,
+      exifOrientation:orientation,
+    }
+  }
+  return {...result,exifOrientation:orientation}
+}
+
+export function decodeImage(image) {
+  if(!image||typeof image!=='object')return
+  if(!image.jpeg)return bitmapDecodeImage(image)
+  try {
+    if(image.jpeg.length>oil.max_bytes())return
+    const raw=jpeg.decode(image.jpeg,{
+      useTArray:true,maxMemoryUsageInMB:32,maxResolutionInMP:oil.max_pixels()/1e6,tolerantDecoding:false,
+    })
+    if(!raw)return
+    const orientation=image.exifOrientation??parseJpegExifOrientation(image.jpeg)
+    const oriented=applyExifOrientation(raw,orientation)
+    const dimsMatch=(oriented.width===image.width&&oriented.height===image.height)||
+      (orientation>=5&&raw.width===image.width&&raw.height===image.height)
+    if(dimsMatch)return oriented
+  } catch {
+    // A malformed or unsupported image has no decoded representation.
+  }
+}
 
 export function imagePixelDimensions(image) {
   if(!image||typeof image!=='object')return {width:0,height:0}
@@ -146,8 +262,8 @@ export function imageThumbnail(image,limit=4096,reencode=false) {
   if(!decoded)return
   if(!image.png)oil.bytes.set(decoded.data,oil.rgba_offset())
   const scaled=large
-    ?imageInput(decoded.data,oil.display_thumbnail,image.width,image.height,doubleBits(limit),reencode)
-    :oil.thumbnail(image.width,image.height,doubleBits(limit),reencode)
+    ?imageInput(decoded.data,oil.display_thumbnail,decoded.width,decoded.height,doubleBits(limit),reencode)
+    :oil.thumbnail(decoded.width,decoded.height,doubleBits(limit),reencode)
   if(!scaled)return image
   const pixels=pixelBuffer()
   const result={width:pixels.width,height:pixels.height,png:encode({...pixels,depth:8})}

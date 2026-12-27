@@ -4,6 +4,7 @@ import {iosDetail,iosList} from './ios-list'
 import {iosAlert,iosSheet} from './ios-modal'
 import {iosUIKit} from './ios-uikit'
 import type {Paint} from './paint'
+import type {AsyncPicture} from './ios-async-image'
 import {fixed,points} from './ios-oil'
 import {canvas,oilValue} from './ios-draw'
 import {type Frame,project} from './ios-handles'
@@ -55,17 +56,17 @@ export type Element={
   attachments?:Attachment[],
   scrollTarget?:ScrollTarget,
   strokes?:import('./ios-pencil').InkStroke[],lineWidth?:number,
-  bounds?:{x:number,y:number,width:number,height:number},align?:'left'|'center'|'right',background?:string,radius?:number
+  bounds?:{x:number,y:number,width:number,height:number,reversed?:boolean},align?:'left'|'center'|'right',background?:string,radius?:number
 }
 export type Scene={canGoBack?:boolean,menu?:Element[],alert?:{kind:string,title:string,message?:string,elements:Element[]},tree:{type:string,direct?:boolean,parent?:number,axis?:number,sheet?:number,detents?:string[],dismissDisabled?:boolean,column?:string,columnWidth?:number,refreshable?:boolean,refreshID?:number,owner?:number,framework?:string,leading?:string,background?:string,collection?:string,stackPair?:1|2|3,scrollTarget?:ScrollTarget,scrollChild?:number,elements:Element[]}[],colors:string[]}
-export type SceneArgs={paint:Paint,scene:Scene,layout?:Map<object|number,unknown>,images:Record<string,string>,scroll:number,scrolls?:IOSScroll,left?:number,panelWidth?:number,sheetOffset?:number,sheetProgress?:number,alertProgress?:number,dark:boolean,pressed?:string,
+export type SceneArgs={paint:Paint,scene:Scene,layout?:Map<object|number,unknown>,images:Record<string,string>,asyncImage?:(url:string)=>AsyncPicture,scroll:number,scrolls?:IOSScroll,left?:number,panelWidth?:number,sheetOffset?:number,sheetProgress?:number,alertProgress?:number,dark:boolean,pressed?:string,
   bundleImage?:(key:string)=>HTMLImageElement|undefined,
   pencil?:import('./ios-pencil').PencilInput,keyboardHeight?:number,revealFocus?:(offset:number)=>void,
   selectionStart?:number|null,selectionEnd?:number|null,
   repaint:()=>void,animate?:()=>void,activate:(id:number)=>void,focus?:(field:Element)=>void,focused?:number,query?:string,
   refreshArea?:(id:number,left:number,top:number,width:number,bottom:number)=>void,
   accessory?:Pick<import('./ios-gestures').IOSGestures,'accessoryRegion'|'editorRegion'|'sourceOffset'|'sourceRegion'>,
-  row?:(node:Element)=>void,swipe?:{id:number,offset:number},back?:()=>void}
+  row?:(node:Element)=>void,direction?:(rtl:boolean)=>void,swipe?:{id:number,offset:number},tableRow?:{id:number,offset:number},back?:()=>void}
 export const iconFor=(n:Element):string|undefined=>oilValue(canvas.icon_for,n)
 export function title(node:Element):string {return oilValue(canvas.view_title,node)}
 

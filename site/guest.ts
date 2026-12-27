@@ -5,13 +5,17 @@ type Options = {
   onFrame?: () => void
   onError?: (message: string) => void
   signal?: AbortSignal
+  dark?: boolean
+  rotated?: boolean
 }
 type Player = {
-  width: number
-  height: number
+  readonly width: number
+  readonly height: number
   inspect(): Inspection
   capture(): HTMLCanvasElement | null
   touch(action: 'down' | 'move' | 'up' | 'cancel', point: Point): void
+  setDark(dark: boolean): void
+  setRotated(rotated: boolean): void
   dispose(): void
 }
 
@@ -31,10 +35,11 @@ export async function start(kind: 'ios' | 'android', mount: HTMLDivElement, opti
     options.signal?.throwIfAborted()
     if (kind !== 'ios' && kind !== 'android') throw new Error('Unknown demo platform.')
     const device = byId.get(kind === 'ios' ? 'iphone-18-pro' : 'pixel-10-pro')!
-    const display = metrics(device)
+    let currentDisplay = metrics(device, false, !!options.rotated)
+    let currentDark = !!options.dark
     const engine = kind === 'ios' ? await import('./guest-ios') : await import('./guest-android')
     options.signal?.throwIfAborted()
-    const { app, open } = await engine.prepare(display)
+    const { app, open } = await engine.prepare(currentDisplay)
     options.signal?.throwIfAborted()
     await new Promise<void>((resolve, reject) => {
       abort = () => { dispose(); reject(options.signal!.reason) }
@@ -46,7 +51,7 @@ export async function start(kind: 'ios' | 'android', mount: HTMLDivElement, opti
         resolve()
       }
       const launch: Launch = {
-        app, device, display, mount, muted: true, dark: false, permissions: {},
+        app, device, display: currentDisplay, mount, muted: true, dark: currentDark, permissions: {},
         isActive: () => !disposed,
         ready() { ready = true; present() },
         frame() {
@@ -68,17 +73,32 @@ export async function start(kind: 'ios' | 'android', mount: HTMLDivElement, opti
       // Supply the simulated status indicators before the iOS worker's
       // first frame. Android initializes its own display configuration.
       if (kind === 'ios') session.event?.('configuration', JSON.stringify({
-        battery: 87, charging: false, wifi: true, online: true, airplane: false,
+        battery: 87, charging: false, wifi: true, online: true, airplane: false, dark: currentDark,
       }))
     })
     return {
-      width: display.px, height: display.py,
+      get width() { return currentDisplay.px },
+      get height() { return currentDisplay.py },
       inspect: () => !disposed && session?.inspect?.() || { text: [], controls: [] },
       capture: () => !disposed && session?.capture() || null,
       touch(action, point) {
         if (disposed) return
         if (action === 'cancel') session?.cancel?.()
         else session?.touch(action, point)
+      },
+      setDark(dark: boolean) {
+        if (disposed) return
+        currentDark = !!dark
+        session?.event?.('configuration', JSON.stringify({
+          battery: 87, charging: false, wifi: true, online: true, airplane: false, dark: currentDark,
+        }))
+      },
+      setRotated(rotated: boolean) {
+        if (disposed) return
+        const next = metrics(device, false, !!rotated)
+        if (next.px === currentDisplay.px && next.py === currentDisplay.py) return
+        currentDisplay = next
+        session?.resize?.(device, next)
       },
       dispose,
     }

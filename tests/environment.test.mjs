@@ -23,7 +23,7 @@ test('Oil reserves a navigation environment slot only for a known layout and rew
     viewCall(vm, views.environment_layout, 100, key, inline)
     return [entry.environmentSlot, fields.get(136)]
   }
-  const stack = { offset: 104, stack: true, navigation: true }
+  const stack = { offset: 104, spelling: 'Sb', stack: true, navigation: true }
   for (const name of ['HStack','VStack','ZStack']) {
     const prefix = '[ModifiedContent]yAAy[' + name + ']y[NavigationStack]y[Body]'
     assert.deepEqual(layout(prefix + writer + 'G'), [stack, 104])
@@ -31,12 +31,12 @@ test('Oil reserves a navigation environment slot only for a known layout and rew
     assert.deepEqual(layout(prefix + writer + 'GAEG'), [stack, 72])
     assert.deepEqual(layout(prefix + 'G' + writer + 'GAFG'), [stack, 72])
     assert.deepEqual(layout(prefix + writer + 'G', false, 31), [undefined, 72])
-    assert.deepEqual(layout(prefix + writer + 'G', true), [{ offset: 72 }, 72])
+    assert.deepEqual(layout(prefix + writer + 'G', true), [{ offset: 72, spelling: 'Sb' }, 72])
   }
-  assert.deepEqual(layout('[ModifiedContent]y[Body]' + writer + 'G'), [undefined, 72])
+  assert.deepEqual(layout('[ModifiedContent]y[Body]' + writer + 'G'), [{ offset: 72, spelling: 'Sb' }, 72])
   assert.deepEqual(layout('[NavigationStack]y[Body]' + writer + 'G'), [undefined, 72])
   assert.deepEqual(layout('[ModifiedContent]y[NavigationStack]y[Body]' + writer + 'G'),
-    [{ offset: 104, stack: false, navigation: true }, 104])
+    [{ offset: 104, spelling: 'Sb', stack: false, navigation: true }, 104])
 })
 
 test('stack and pane writes stay on their own builder and ignore invalid Boolean values', () => {

@@ -1,3 +1,4 @@
+import { parse as parsePlist } from '@plist/parse'
 import { oilRefs } from '../oil-refs.mjs'
 import makeIPA from '../wasm/ipa.mjs'
 
@@ -57,7 +58,7 @@ export function decodedResource(text) {
 }
 
 const IMAGE_EXTENSIONS=new Set(['png','jpg','jpeg','gif','webp','heic','pdf','tiff','tif','bmp','svg'])
-const SAFE_EXTRA_EXTENSIONS=new Set([...IMAGE_EXTENSIONS,'plist','wav','mp3','m4a','ttf','otf','html','css'])
+const SAFE_EXTRA_EXTENSIONS=new Set([...IMAGE_EXTENSIONS,'plist','wav','mp3','m4a','ttf','otf','html','css','js'])
 const BLOCKED_SEGMENTS=new Set(['frameworks','plugins','_codesignature'])
 
 function isSafeRelativePath(rel) {
@@ -271,13 +272,256 @@ export class BundleResources {
     if(!this._imageBytes.has(key))this._imageBytes.set(key,decodedResource(this.files[key]))
     return this._imageBytes.get(key)
   }
+  _bundleRelDir(path) {
+    if(typeof path!=='string'||!path)return null
+    let rel
+    if(path.startsWith('file:///app')) {
+      try {rel=decodeURIComponent(path.slice('file:///app'.length))}
+      catch {return null}
+    } else if(path==='/app'||path.startsWith('/app/')) {
+      rel=path.slice('/app'.length)
+    } else return null
+    rel=rel.replace(/^\/+|\/+$/g,'')
+    return rel
+  }
+  hasDirectory(path) {
+    const rel=this._bundleRelDir(path)
+    if(rel===null)return false
+    if(rel==='')return true
+    const prefix=rel+'/'
+    for(const key of Object.keys(this.files)) {
+      if(key.startsWith(prefix))return true
+    }
+    return false
+  }
+  listDirectory(path,asURL=false,skipHidden=false) {
+    const rel=this._bundleRelDir(path)
+    if(rel===null)return null
+    const prefix=rel?rel+'/':''
+    let exists=rel===''
+    const seen=new Set()
+    const out=[]
+    for(const key of Object.keys(this.files)) {
+      if(prefix&&!key.startsWith(prefix))continue
+      exists=true
+      const rest=key.slice(prefix.length)
+      if(!rest)continue
+      const slash=rest.indexOf('/')
+      const name=slash<0?rest:rest.slice(0,slash)
+      if(!name||(skipHidden&&name.startsWith('.')))continue
+      if(seen.has(name))continue
+      seen.add(name)
+      const full=prefix+name+(slash>=0?'/':'')
+      out.push(asURL?encodeEntryURL(full):name)
+    }
+    return exists?out:null
+  }
+  subBundleResource(subdir,name,ext='',folder='',locale='en',scale=1) {
+    if(typeof subdir!=='string'||!subdir||typeof name!=='string'||!name)return
+    if(name.includes('..')||name.includes('\0')||name.startsWith('/'))return
+    const extStr=typeof ext==='string'?ext:''
+    const folderStr=typeof folder==='string'?folder:''
+    if(extStr.includes('/')||extStr.includes('\0')||folderStr.includes('..')||folderStr.includes('\0'))return
+    const cleanSub=subdir.replace(/^\/+|\/+$/g,'')
+    const cleanFolder=folderStr.replace(/^\/+|\/+$/g,'')
+    const baseSub=cleanFolder?cleanSub+'/'+cleanFolder:cleanSub
+    // Try standard resource lookup first when subdir is a regular directory.
+    const std=this.resource(name,extStr,baseSub,locale,scale)
+    if(std)return std
+    // Also allow direct lookup inside sub-bundle directories (e.g. Frameworks/*.framework, *.bundle).
+    const lowerExt=extStr.toLowerCase()
+    const isImage=IMAGE_EXTENSIONS.has(lowerExt)
+    const explicitScale=/@([123])x$/i.exec(name)
+    const variants=isImage&&!explicitScale?scaleOrder(scale):[[Number(explicitScale?.[1]??1),'']]
+    const relBase=cleanFolder?cleanFolder+'/'+name:name
+    for(const prefix of localePrefixes(locale,false)) {
+      for(const [matchedScale,suffix] of variants) {
+        const candidate=cleanSub+'/'+prefix+relBase+suffix+(extStr?'.'+extStr:'')
+        if(Object.hasOwn(this.files,candidate)) {
+          return {path:pathRoot+candidate,url:encodeEntryURL(candidate),scale:matchedScale}
+        }
+      }
+    }
+  }
+}
+
+function normalizeBundlePath(raw) {
+  if(typeof raw!=='string'||!raw||raw.includes('\0'))return null
+  let p=raw
+  if(p.startsWith('file://')) {
+    try {p=decodeURIComponent(p.slice(7))}
+    catch {return null}
+  }
+  p=p.replace(/\/{2,}/g,'/')
+  if(p.length>1)p=p.replace(/\/+$/,'')
+  return p||null
+}
+
+function toBundleFileURL(path,trailingSlash=true) {
+  const encoded=path.split('/').map((seg,i)=>i===0&&seg===''?'':encodeURIComponent(seg)).join('/')
+  const url='file://'+encoded
+  return trailingSlash&&!url.endsWith('/')?url+'/':url
+}
+
+function bundleNameFromPath(path) {
+  const base=path.split('/').filter(Boolean).pop()||'Bundle'
+  return base.replace(/\.(framework|bundle|app|appex)$/i,'')||base
+}
+
+function readSubBundleInfo(g,normPath,subdir) {
+  let bytes=null
+  if(subdir&&g.bundleResources?.files) {
+    const key=subdir+'/Info.plist'
+    if(Object.hasOwn(g.bundleResources.files,key)) {
+      try {bytes=decodedResource(g.bundleResources.files[key])} catch {}
+    }
+  }
+  if(!bytes&&g.files) {
+    const candidates=[normPath+'/Info.plist',toBundleFileURL(normPath+'/Info.plist',false)]
+    for(const c of candidates) {
+      const hit=g.files.get(c)
+      if(hit instanceof Uint8Array){bytes=hit;break}
+    }
+  }
+  let parsed=null
+  if(bytes&&bytes.length) {
+    try {
+      const text=decoder.decode(bytes)
+      if(text.trimStart().startsWith('{'))parsed=JSON.parse(text)
+      else parsed=parsePlist(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength))
+    } catch {}
+  }
+  const name=bundleNameFromPath(normPath)
+  const lower=normPath.toLowerCase()
+  const pkgType=lower.endsWith('.framework')?'FMWK':(lower.endsWith('.app')?'APPL':'BNDL')
+  const mainId=g.bundleInfo?.CFBundleIdentifier||g.options?.bundle||g.options?.app?.bundle||'local.app'
+  const info=(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))?{...parsed}:{}
+  if(!info.CFBundleName)info.CFBundleName=name
+  if(!info.CFBundleExecutable)info.CFBundleExecutable=name
+  if(!info.CFBundlePackageType)info.CFBundlePackageType=pkgType
+  if(!info.CFBundleIdentifier)info.CFBundleIdentifier=`${mainId}.${name}`
+  return info
+}
+
+function createSubBundleState(g,normPath) {
+  const subdir=normPath.startsWith('/app/')?normPath.slice(5):null
+  const infoDictionary=readSubBundleInfo(g,normPath,subdir)
+  return {
+    bundlePath:normPath,
+    resourcePath:normPath,
+    bundleURL:toBundleFileURL(normPath,true),
+    subdir,
+    loaded:false,
+    infoDictionary,
+  }
+}
+
+function resolveVfsSubBundleResource(g,bundlePath,resName,ext,folder,locale) {
+  if(!g.files||typeof resName!=='string'||!resName)return null
+  if(resName.includes('..')||resName.includes('\0')||resName.startsWith('/'))return null
+  const extStr=typeof ext==='string'?ext:''
+  const folderStr=typeof folder==='string'?folder:''
+  if(extStr.includes('/')||extStr.includes('\0')||folderStr.includes('..')||folderStr.includes('\0'))return null
+  const cleanFolder=folderStr.replace(/^\/+|\/+$/g,'')
+  const rel=cleanFolder?cleanFolder+'/'+resName:resName
+  const fileRel=extStr?rel+'.'+extStr:rel
+  for(const prefix of localePrefixes(locale,false)) {
+    const fullPath=bundlePath+'/'+prefix+fileRel
+    const fullURL=toBundleFileURL(fullPath,false)
+    if(g.files.has(fullPath)||g.files.has(fullURL)) {
+      return {path:fullPath,url:fullURL,scale:1}
+    }
+  }
+  return null
+}
+
+function boxFoundationValue(g,val) {
+  if(val===undefined||val===null)return 0
+  if(typeof val==='string')return g.object('NSString',val)
+  if(val instanceof Uint8Array)return g.object('NSData',new Uint8Array(val))
+  if(Array.isArray(val))return g.object('NSArray',val)
+  if(typeof val==='object')return g.object('NSDictionary',val)
+  return g.object('NSNumber',val)
+}
+
+function isSubBundleState(val) {
+  return !!(val&&typeof val==='object'&&typeof val.bundlePath==='string')
 }
 
 export function bundleMessage(g,obj,name,selector) {
   if(name!=='NSBundle')return false
   const scale=g.options.scale||g.options.display?.scale||1
   const locale=g.options.locale||'en'
+  const rec=g.objects.get(obj)
+  const state=rec?.value
+  const isSub=isSubBundleState(state)
   switch(selector) {
+    case 'bundleWithPath:':
+    case 'bundleWithURL:': {
+      const raw=g.objects.get(g.x(2))?.value
+      const normPath=normalizeBundlePath(raw)
+      if(!normPath){g.ret(0);return true}
+      if(normPath==='/app'){g.ret(g.sharedObject('NSBundle'));return true}
+      g._bundles??=new Map()
+      if(g._bundles.has(normPath)){g.ret(g._bundles.get(normPath));return true}
+      const ptr=g.object('NSBundle',createSubBundleState(g,normPath))
+      g._bundles.set(normPath,ptr)
+      g.ret(ptr)
+      return true
+    }
+    case 'initWithPath:':
+    case 'initWithURL:': {
+      const raw=g.objects.get(g.x(2))?.value
+      const normPath=normalizeBundlePath(raw)
+      if(!normPath){g.ret(0);return true}
+      if(normPath==='/app'){g.ret(g.sharedObject('NSBundle'));return true}
+      g._bundles??=new Map()
+      if(g._bundles.has(normPath)){g.ret(g._bundles.get(normPath));return true}
+      const created=createSubBundleState(g,normPath)
+      if(rec)rec.value=created
+      g._bundles.set(normPath,obj)
+      g.ret(obj)
+      return true
+    }
+    case 'load': {
+      if(isSub)state.loaded=true
+      g.ret(1)
+      return true
+    }
+    case 'loadAndReturnError:': {
+      if(isSub)state.loaded=true
+      const errPtr=g.x(2)
+      if(errPtr)g.put(errPtr,0)
+      g.ret(1)
+      return true
+    }
+    case 'unload': {
+      if(isSub)state.loaded=false
+      g.ret(1)
+      return true
+    }
+    case 'isLoaded': {
+      g.ret(isSub?(state.loaded?1:0):1)
+      return true
+    }
+    case 'infoDictionary': {
+      const info=isSub?{...state.infoDictionary}:{...(g.bundleInfo||{})}
+      g.ret(g.object('NSDictionary',info))
+      return true
+    }
+    case 'objectForInfoDictionaryKey:': {
+      const key=g.objects.get(g.x(2))?.value
+      const info=isSub?state.infoDictionary:(g.bundleInfo||{})
+      const val=(typeof key==='string'&&Object.hasOwn(info,key))?info[key]:undefined
+      g.ret(boxFoundationValue(g,val))
+      return true
+    }
+    case 'bundleIdentifier': {
+      const info=isSub?state.infoDictionary:(g.bundleInfo||{})
+      const id=info?.CFBundleIdentifier
+      g.ret(typeof id==='string'&&id?g.object('NSString',id):0)
+      return true
+    }
     case 'pathForResource:ofType:':
     case 'pathForResource:ofType:inDirectory:':
     case 'URLForResource:withExtension:':
@@ -285,7 +529,13 @@ export function bundleMessage(g,obj,name,selector) {
       const resName=g.objects.get(g.x(2))?.value
       const ext=g.objects.get(g.x(3))?.value??''
       const folder=(selector.endsWith('inDirectory:')||selector.endsWith('subdirectory:'))?(g.objects.get(g.x(4))?.value??''):''
-      const file=g.bundleResources?.resource(resName,ext,folder,locale,scale)
+      let file
+      if(isSub) {
+        if(state.subdir)file=g.bundleResources?.subBundleResource(state.subdir,resName,ext,folder,locale,scale)
+        if(!file)file=resolveVfsSubBundleResource(g,state.bundlePath,resName,ext,folder,locale)
+      } else {
+        file=g.bundleResources?.resource(resName,ext,folder,locale,scale)
+      }
       if(!file){g.ret(0);return true}
       if(selector.startsWith('URL'))g.ret(g.object('NSURL',file.url))
       else g.ret(g.object('NSString',file.path))
@@ -301,11 +551,32 @@ export function bundleMessage(g,obj,name,selector) {
     }
     case 'bundlePath':
     case 'resourcePath':
-      g.ret(g.object('NSString','/app'))
+      g.ret(g.object('NSString',isSub?state.bundlePath:'/app'))
       return true
     case 'bundleURL':
     case 'resourceURL':
-      g.ret(g.object('NSURL','file:///app/'))
+      g.ret(g.object('NSURL',isSub?state.bundleURL:'file:///app/'))
+      return true
+    case 'executablePath': {
+      const base=isSub?state.bundlePath:'/app'
+      const info=isSub?state.infoDictionary:(g.bundleInfo||{})
+      const execName=info?.CFBundleExecutable||info?.CFBundleName||'App'
+      g.ret(g.object('NSString',base+'/'+execName))
+      return true
+    }
+    case 'executableURL': {
+      const base=isSub?state.bundlePath:'/app'
+      const info=isSub?state.infoDictionary:(g.bundleInfo||{})
+      const execName=info?.CFBundleExecutable||info?.CFBundleName||'App'
+      g.ret(g.object('NSURL',toBundleFileURL(base+'/'+execName,false)))
+      return true
+    }
+    case 'privateFrameworksPath':
+    case 'sharedFrameworksPath':
+      g.ret(g.object('NSString',(isSub?state.bundlePath:'/app')+'/Frameworks'))
+      return true
+    case 'builtInPlugInsPath':
+      g.ret(g.object('NSString',(isSub?state.bundlePath:'/app')+'/PlugIns'))
       return true
     case 'localizations':
       g.ret(g.object('NSArray',g.bundleResources?.localizations()||[]))
@@ -323,7 +594,43 @@ export function bundleMessage(g,obj,name,selector) {
     case 'bundleWithIdentifier:': {
       const id=g.objects.get(g.x(2))?.value
       const own=g.bundleInfo?.CFBundleIdentifier||g.options.bundle||g.options.app?.bundle
-      g.ret(id&&id===own?g.sharedObject('NSBundle'):0)
+      if(id&&id===own){g.ret(g.sharedObject('NSBundle'));return true}
+      if(id&&g._bundles) {
+        for(const ptr of g._bundles.values()) {
+          if(g.objects.get(ptr)?.value?.infoDictionary?.CFBundleIdentifier===id) {
+            g.ret(ptr);return true
+          }
+        }
+      }
+      g.ret(0)
+      return true
+    }
+    case 'allBundles': {
+      const list=[g.sharedObject('NSBundle')]
+      if(g._bundles) {
+        for(const [p,ptr] of g._bundles) {
+          if(!p.toLowerCase().endsWith('.framework'))list.push(ptr)
+        }
+      }
+      g.ret(g.object('NSArray',list))
+      return true
+    }
+    case 'allFrameworks': {
+      const list=[]
+      if(g._bundles) {
+        for(const [p,ptr] of g._bundles) {
+          if(p.toLowerCase().endsWith('.framework'))list.push(ptr)
+        }
+      }
+      g.ret(g.object('NSArray',list))
+      return true
+    }
+    case 'principalClass': {
+      const info=isSub?state.infoDictionary:(g.bundleInfo||{})
+      const clsName=info?.NSPrincipalClass||(isSub&&state.bundlePath.toLowerCase().endsWith('.framework')?info?.CFBundleExecutable:null)
+      const symName=clsName?'_OBJC_CLASS_$_'+clsName:null
+      const hit=symName&&g.symbols?.has(symName)?g.symbols.get(symName):0
+      g.ret(hit)
       return true
     }
     default:

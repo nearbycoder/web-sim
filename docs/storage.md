@@ -24,7 +24,7 @@ An agent connection ID can change on refresh. Run `node agent/cli.mjs sessions` 
 | iOS development IPA | Preferences, simulated keychain entries, supported guest files, saved SwiftData and Core Data models, and [guest HTTP cookies](transport.md). |
 | Swift source | Files in the virtual `/data` directory. The build supplies `/bundle`. |
 | Compose source or companion | Adapter preferences and guest HTTP cookies. |
-| Android APK using DEX | Named `SharedPreferences` and [app-private files](android-files.md) restored before `Application.onCreate()`, guest HTTPS cookies and guest-local software keys. A saved volume allows 8 MiB of file contents plus 1 MiB of preferences and metadata. The separate 16 MiB `getCacheDir()` volume starts empty on cold launch. |
+| Android APK using DEX | Named `SharedPreferences` and [app-private files](android-files.md) restored before `Application.onCreate()`, guest HTTPS cookies, SQLite databases (up to 4 MiB each, 256 KiB max blob, 32,768 max cells/VM opcodes), and guest-local software keys. A saved volume allows 8 MiB of file contents plus 1 MiB of preferences and metadata. The separate 16 MiB `getCacheDir()` volume starts empty on cold launch. |
 | Unity web build | The game's own storage rules apply. Per-tab save isolation depends on the game. |
 | Android reference | The [dedicated emulator](android-reference.md) keeps its own app data. |
 
@@ -34,8 +34,9 @@ The [iOS worker](../web/ios-state.mjs) restores durable model stores before gues
 
 The Android file tree and preferences share a single encrypted `dexPreferences` record. The software AndroidKeyStore uses an independent encrypted `dexKeystore` field. Its previous in-memory key bytes are wiped on record replacement or task disposal.
 
-## Reset and privacy
+## Reset, state snapshots and privacy
 
-For a running IPA, choose **Device settings → WebAssembly → Clear app data**. Confirm to erase this profile's saved data for that build, including cookies, and restart it. The package stays installed.
+- **Clear app data** works for both iOS and Android builds. In desktop Web Sim, use **Device settings → Hardware & Actions → Clear App Data** (or CLI `clear_data` / MCP `sim_clear_data`) to erase the active build's persisted storage and cookies for this profile and restart it. In Browser Studio, use **Data → Clear app data**. The package stays installed.
+- **State snapshots** let you export and restore an app's encrypted storage fields as a portable, SHA-256-verified JSON file. Current exports use the `web-sim-snapshot` v2 envelope (`schemaVersion: 2`) with `platform`, `bundleId`, `createdAt`, a canonical `digest` and matching legacy `sha256` field; legacy v1 snapshots remain importable. In desktop Web Sim, use **Device settings → Hardware & Actions → Export Snapshot** and **Import Snapshot** (or Browser Studio **Data → Export/Import snapshot**) to move saved app state across tabs or profiles. Snapshot validation checks the JSON schema, bundle/platform metadata, field names, canonical SHA-256 digest and decodable fields atomically before overwriting storage. See the [troubleshooting playbook](troubleshooting.md#encrypted-indexeddb-quota-and-snapshot-v2-recovery) for quota diagnostics and recovery steps.
 
 Closing a regular tab can leave records on disk. Clearing site data can erase all profiles and browser imports for that origin and partition. Web Sim encrypts guest fields with Web Crypto AES-GCM. Same-origin code can use the key stored in IndexedDB. Browser packages and tab settings, including notification text, are outside that protection. Use a trusted origin and test accounts.

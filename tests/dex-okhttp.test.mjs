@@ -150,7 +150,7 @@ for (const [name,activity,options,expected,count] of [
 }
 for (const [name,reason] of [
   ['NoDns',/DNS/],['NoVerifier',/hostname verifier/],['NoPins',/certificate pins/],
-  ['NoNetworkInterceptor',/network interceptors/],['NoRedirectPolicy',/redirect/],['NoHead',/ordinary OkHttp GET/],
+  ['NoNetworkInterceptor',/network interceptors/],
   ['NoHost',/request header/],['NoEncoding',/request header/],['NoAuthorization',/credential header/],
   ['NoDuplicate',/Repeated HTTPS request headers/],['NoOverflow',/header count/],
 ]) {

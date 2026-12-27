@@ -204,7 +204,7 @@ class OversizedBytes extends Activity {
     byte[] bytes = new byte[1048577];
 }
 class OversizedInts extends Activity {
-    int[] ints = new int[32769];
+    int[] ints = new int[131073];
 }
 class Wide extends Activity {
     final int[][] banks = new int[6][];
@@ -345,9 +345,9 @@ test('an allocation beyond both reserved banks is rejected before it can overwri
   assert.throws(()=>runtime(get(),'Oversize'),/heap limit exceeded/)
 })
 
-test('only byte arrays admit more than 32768 elements and the cap remains one MiB',sdkTest,()=>{
+test('only byte arrays admit more than 131072 elements and the cap remains one MiB',sdkTest,()=>{
   assert.throws(()=>runtime(get(),'OversizedBytes'),/oversized DEX array \(1048577\)/)
-  assert.throws(()=>runtime(get(),'OversizedInts'),/oversized DEX array \(32769\)/)
+  assert.throws(()=>runtime(get(),'OversizedInts'),/oversized DEX array \(131073\)/)
 })
 
 test('weak map drops keys after reachability, retains null keys and honors value-to-key links',sdkTest,t=>{

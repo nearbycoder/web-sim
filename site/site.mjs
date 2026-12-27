@@ -1,3 +1,5 @@
+import { PLAYGROUND_DEVICES, resolvePlaygroundDevice, playgroundView, toggleFold, parsePlaygroundQuery, capabilityMatches } from './site-tools.js'
+
 const one = selector => document.querySelector(selector)
 const all = selector => [...document.querySelectorAll(selector)]
 const nav=one('#nav'), toggle=one('.nav-toggle')
@@ -55,12 +57,39 @@ for (const button of all('[data-profile]')) {
 
 const stage=one('.stage'), phone=one('#demo-device'), poster=one('#poster'), mount=one('#guest')
 const trigger=one('#start-guest'), response=one('#response'), reset=one('#reset'), photo=one('#capture')
+const appearanceBtn=one('#demo-appearance'), rotateBtn=one('#demo-rotate')
+const foldBtn=one('#demo-fold'), deviceButtons=all('[data-playground-device]')
 const touch=one('.touch-zone'), marker=one('.feedback'), list=one('#commands'), clipboard=one('#copy')
 const modes={
   ios:{image:'iphone',file:'Daylight',platform:'iOS · ARM64',labels:['Switch to Celsius','Alpine Lake, next location']},
   android:{image:'dial',file:'FocusDial',platform:'Android · DEX',labels:['Start','Reset']},
 }
-let active, player, pending, commands=[], kind, format, pointer, redraw, flash
+let active, player, pending, commands=[], kind, format, pointer, redraw, flash, dark=false, rotated=false
+let deviceKey='iphone', folded=false
+
+function currentView() {
+  return playgroundView(deviceKey,{folded,rotated,dark})
+}
+function refreshDeviceChrome() {
+  const view=currentView()
+  choose('playground-device',deviceKey)
+  phone.className=view.frameClass
+  one('#engine').textContent=view.engineLabel
+  if (foldBtn) {
+    foldBtn.hidden=!view.showFold
+    foldBtn.setAttribute('aria-pressed',String(view.folded))
+    foldBtn.setAttribute('aria-label',view.foldButtonLabel+' iPhone Duo')
+    const label=foldBtn.querySelector('span')
+    if (label) label.textContent=view.foldButtonLabel
+  }
+}
+function syncPoster() {
+  const view=currentView()
+  if (!player) {
+    poster.src=view.posterSrc
+    poster.alt=view.posterAlt
+  }
+}
 const respond=value=>{ response.textContent=value }
 function describe() {
   const words=player.inspect().text
@@ -119,27 +148,42 @@ for (const b of all('[data-format]')) b.onclick=()=>{
 }
 clipboard.onclick=()=>copy(commands.join('\n'))
 
+function syncDemoControls() {
+  appearanceBtn.setAttribute('aria-pressed',String(dark))
+  const appLabel=dark?'Switch app to light mode':'Switch app to dark mode'
+  appearanceBtn.setAttribute('aria-label',appLabel)
+  appearanceBtn.title=appLabel
+  rotateBtn.setAttribute('aria-pressed',String(rotated))
+  const rotLabel=rotated?'Rotate to portrait':'Rotate to landscape'
+  rotateBtn.setAttribute('aria-label',rotLabel)
+  rotateBtn.title=rotLabel
+  refreshDeviceChrome()
+}
 function dispose() {
   active?.abort()
   player?.dispose()
   player=pending=active=pointer=undefined
   cancelAnimationFrame(redraw)
   redraw=0
+  rotated=false
   marker.hidden=true
   stage.classList.remove('is-ready')
   mount.replaceChildren()
-  photo.disabled=reset.disabled=true
+  photo.disabled=reset.disabled=rotateBtn.disabled=true
   poster.hidden=false
+  syncDemoControls()
 }
 function idle(next) {
   dispose()
   kind=next
-  const {image,file,platform}=modes[kind]
+  const {file}=modes[kind]
+  if (PLAYGROUND_DEVICES[deviceKey]?.sample!==kind) {
+    deviceKey=kind==='android'?'pixel':'iphone'
+    folded=false
+  }
   choose('sample',kind)
-  phone.className='live-device phone '+image
-  poster.src='./art/'+image+'.webp'
-  poster.alt=file+' example screen'
-  one('#engine').textContent=platform
+  syncDemoControls()
+  syncPoster()
   trigger.hidden=trigger.disabled=false
   trigger.querySelector('span').textContent='Run demo'
   respond(kind==='ios'?'Run Daylight to change the forecast.':'Run Focus Dial to set the timer.')
@@ -166,7 +210,7 @@ function load() {
     try {
       const [{start}]=await Promise.all([import('./guest/player.js'),document.fonts.load('500 16px Inter')])
       if (signal.aborted) return
-      const live=await start(id,frame,{signal,onError:fail,onFrame(){
+      const live=await start(id,frame,{signal,dark,rotated:false,onError:fail,onFrame(){
         if (!player || signal.aborted || redraw) return
         redraw=requestAnimationFrame(()=>{
           redraw=0
@@ -177,7 +221,8 @@ function load() {
       player=live
       stage.classList.add('is-ready')
       poster.hidden=trigger.hidden=true
-      photo.disabled=reset.disabled=false
+      photo.disabled=reset.disabled=rotateBtn.disabled=false
+      syncDemoControls()
       refresh()
       respond(id==='ios'?'Running. Tap the location or °F to change the forecast.':'Running. Drag the dial to set a duration, then press Start.')
       return live
@@ -190,6 +235,13 @@ function load() {
   return pending
 }
 function run(next) {
+  if (PLAYGROUND_DEVICES[deviceKey]?.sample!==next) {
+    deviceKey=next==='android'?'pixel':'iphone'
+    folded=false
+    refreshDeviceChrome()
+    syncPoster()
+    updateLink('device',deviceKey)
+  }
   if (kind!==next) idle(next)
   updateLink('app',next)
   return load()
@@ -201,9 +253,55 @@ for (const link of all('[data-try]')) link.onclick=e=>{
   location.hash='playground'
 }
 for (const button of all('[data-sample]')) button.onclick=()=>{ run(button.dataset.sample) }
+for (const button of deviceButtons) button.onclick=()=>{
+  const key=resolvePlaygroundDevice(button.dataset.playgroundDevice)
+  const info=PLAYGROUND_DEVICES[key]
+  deviceKey=key
+  if (!info.foldable) folded=false
+  updateLink('device',deviceKey)
+  if (info.foldable) updateLink('fold',folded?'folded':'unfolded')
+  else {
+    const url=new URL(location.href)
+    url.searchParams.delete('fold')
+    history.replaceState(null,'',url)
+  }
+  refreshDeviceChrome()
+  syncPoster()
+  if (kind!==info.sample) {
+    run(info.sample)
+  } else {
+    refresh()
+    respond('Previewing on '+info.fullLabel+(info.foldable?(folded?' (folded)':''):'')+'.')
+  }
+}
+if (foldBtn) foldBtn.onclick=()=>{
+  if (deviceKey!=='duo') return
+  folded=toggleFold(folded)
+  updateLink('fold',folded?'folded':'unfolded')
+  refreshDeviceChrome()
+  if (!player) syncPoster()
+  respond(folded?'iPhone Duo folded. Choose Unfold to open it again.':'iPhone Duo unfolded.')
+}
 one('nav a[href="#playground"]').addEventListener('click',()=>run(kind))
 trigger.onclick=()=>run(kind)
 reset.onclick=()=>{ idle(kind); load() }
+appearanceBtn.onclick=()=>{
+  dark=!dark
+  syncDemoControls()
+  if (player) {
+    player.setDark(dark)
+    respond(dark?'Switched app to dark appearance.':'Switched app to light appearance.')
+  } else {
+    respond(dark?'Dark appearance selected. Choose Run demo to start.':'Light appearance selected. Choose Run demo to start.')
+  }
+}
+rotateBtn.onclick=()=>{
+  if (!player) return
+  rotated=!rotated
+  player.setRotated(rotated)
+  syncDemoControls()
+  respond(rotated?'Rotated to landscape.':'Rotated to portrait.')
+}
 photo.onclick=()=>{
   const frame=player?.capture()
   if (!frame) return
@@ -257,12 +355,49 @@ touch.onpointerup=touch.onpointercancel=touch.onlostpointercapture=e=>{
   pointer=undefined
   player.touch(e.type==='pointerup'?'up':'cancel',point(e,player))
 }
+const capabilityRows=all('[data-capability]')
+const capabilitySearch=one('#capability-search')
+const capabilityStatus=one('#capability-status')
+const capabilityEmpty=one('#capability-empty')
+let capabilityFilter='all'
+function capabilityItem(row) {
+  const cells=[...row.querySelectorAll('td')]
+  return {
+    name:row.querySelector('th')?.textContent?.trim()??'',
+    category:row.dataset.category??'',
+    ios:row.dataset.ios==='true',
+    android:row.dataset.android==='true',
+    tags:(row.dataset.tags??'').split(/\s+/).filter(Boolean),
+    summary:[cells[1]?.textContent,cells[4]?.textContent].filter(Boolean).join(' '),
+    coverage:[cells[2]?.textContent,cells[3]?.textContent].filter(Boolean).join(' '),
+  }
+}
+function applyCapabilities() {
+  if (!capabilityRows.length) return
+  let shown=0
+  for (const row of capabilityRows) {
+    const match=capabilityMatches(capabilityItem(row),{query:capabilitySearch?.value??'',filter:capabilityFilter})
+    row.hidden=!match
+    if (match) shown++
+  }
+  if (capabilityStatus) capabilityStatus.textContent='Showing '+shown+' of '+capabilityRows.length+' capabilities'
+  if (capabilityEmpty) capabilityEmpty.hidden=shown>0
+}
+if (capabilitySearch) capabilitySearch.addEventListener('input',applyCapabilities)
+for (const button of all('[data-cap-filter]')) button.onclick=()=>{
+  capabilityFilter=button.dataset.capFilter
+  choose('cap-filter',capabilityFilter)
+  applyCapabilities()
+}
+applyCapabilities()
+
 function setup() {
-  const query=new URLSearchParams(location.search)
-  const key=query.get('profile')
-  profile(Object.hasOwn(profiles,key)?key:'duo')
-  format=query.get('format')==='mcp'?'mcp':'cli'
-  idle(query.get('app')==='android'?'android':'ios')
+  const query=parsePlaygroundQuery(location.search)
+  profile(query.profile??'duo')
+  format=query.format
+  deviceKey=resolvePlaygroundDevice(query.device)
+  folded=!!PLAYGROUND_DEVICES[deviceKey].foldable && !!query.folded
+  idle(PLAYGROUND_DEVICES[deviceKey].sample)
   showFormat(format)
   if (location.hash==='#playground') load()
 }

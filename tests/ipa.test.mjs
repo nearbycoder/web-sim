@@ -211,7 +211,7 @@ test('optional resources skip excess data and reject duplicates without consumin
 })
 
 test('resource policy checks UTF-16 length, file type and every case-insensitive directory component',()=>{
-  for(const ext of ['json','GEOJSON','txt','Csv','xml','strings','StringsDict','md']) {
+  for(const ext of ['json','GEOJSON','txt','Csv','xml','strings','StringsDict','md','js','CSS']) {
     assert.equal(resourcePath('fr.lproj/Sample.'+ext),true)
   }
   for(const start of ['','/','../','.invisible/','Directory//','fRaMeWorks/','pLuGiNs/','_CodeSIGNATURE/',

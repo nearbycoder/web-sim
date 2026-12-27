@@ -306,7 +306,9 @@ class Encoding extends Probe {
             !Arrays.equals(data,Base64.decode(s,Base64.NO_WRAP))) return "invalid NO_WRAP";
         try { Base64.decode("A",Base64.NO_WRAP); return "bad encoding"; }
         catch (IllegalArgumentException expected) {}
-        try { Base64.encodeToString(data,Base64.URL_SAFE); return "ignored flags"; }
+        String u = Base64.encodeToString(data,Base64.URL_SAFE | Base64.NO_WRAP);
+        if (!Arrays.equals(data,Base64.decode(u,Base64.URL_SAFE | Base64.NO_WRAP))) return "invalid URL_SAFE";
+        try { Base64.encodeToString(data,0x10); return "ignored flags"; }
         catch (IllegalArgumentException expected) {}
         return "ok";
     }

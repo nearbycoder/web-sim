@@ -30,7 +30,13 @@ function node(tag) {
     appendChild(n){this.append(n)},insertBefore(n,at){n.parent=this;this.children.splice(this.children.indexOf(at),0,n)},
     replaceChildren(...nodes){this.children=[];this.append(...nodes)},
     remove(){if(this.parent)this.parent.children=this.parent.children.filter(n=>n!==this)},
-    querySelector(k){return this.children.find(n=>n.tag===k)},
+    querySelector(k){
+      for(const n of this.children){
+        if(n.tag===k)return n
+        const hit=n.querySelector?.(k)
+        if(hit)return hit
+      }
+    },
     showModal(){this.open=true},close(){this.open=false;this.listeners.close?.()},
     focus(){this.focused=true},blur(){this.focused=false},click(){if(!this.disabled)return this.onclick?.()},
   }

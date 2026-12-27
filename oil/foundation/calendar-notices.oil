@@ -1,25 +1,26 @@
-// One-time calendar triggers run in the guest's worker. The calendar is
-// resolved at registration. Reject repeats, partial date patterns and
-// nonexistent local times during DST gaps.
-private fn notice_calendar_time(parts:u64) -> u64 needs {native} {
-    let year=number(parts,"year");
-    let month=number(parts,"month");
-    let day=number(parts,"day");
-    if year<1 || year>9999 || month<1 || month>12 || day<1 || day>31 ||
-        number(parts,"hour")>23 || number(parts,"minute")>59 || number(parts,"second")>59 ||
-        truth(parts,"nanosecond") || truth(parts,"weekdayOrdinal") || truth(parts,"quarter") ||
-        truth(parts,"weekOfMonth") || truth(parts,"weekOfYear") || truth(parts,"yearForWeekOfYear") ||
-        (present(parts,"era") && number(parts,"era")!=1) { 0 }
-    else {
-        let zone=if truth(parts,"timeZone") { get_ref(parts,"timeZone") } else { local_setting("timeZone") };
-        let when=calendar_from_parts(parts,zone);
-        let observed=calendar_components(0,when,zone);
-        if number(observed,"year")!=year || number(observed,"month")!=month || number(observed,"day")!=day ||
-            number(observed,"hour")!=number(parts,"hour") || number(observed,"minute")!=number(parts,"minute") ||
-            number(observed,"second")!=number(parts,"second") ||
-            (present(parts,"weekday") && number(parts,"weekday")!=number(observed,"weekday")) { 0 }
-        else { when }
-    }
+// Calendar and time-interval notification triggers run in the guest's worker.
+// Supports one-shot and repeating triggers as well as partial DateComponents
+// (daily, weekly, monthly, etc.), validating ranges and DST gaps.
+extern fn next_calendar_match(parts:u64,zone:u64,after_ms:u64) -> u64 needs {native};
+
+private fn trigger_zone(parts:u64) -> u64 needs {native} {
+    if truth(parts,"timeZone") { get_ref(parts,"timeZone") } else { local_setting("timeZone") }
+}
+fn next_trigger_ms(trigger:u64,after_ms:u64) -> u64 needs {native} {
+    let name=get_ref(record_of(trigger),"name");
+    let value=value_of(trigger);
+    if value==0 { 0 }
+    else { if text_matches(name,"UNCalendarNotificationTrigger") {
+        let parts=get_ref(value,"dateComponents");
+        if parts==0 { 0 } else { next_calendar_match(parts,trigger_zone(parts),after_ms) }
+    } else { if text_matches(name,"UNTimeIntervalNotificationTrigger") {
+        if !truth(value,"valid") { 0 } else {
+            let interval_ms=real_scale(get_ref(value,"timeInterval"),1000,1);
+            let fire_at=get_ref(value,"fireAt");
+            if fire_at!=0 && !real_le(fire_at,after_ms) { fire_at }
+            else { if truth(value,"repeats") { real_add(after_ms,interval_ms) } else { 0 } }
+        }
+    } else { 0 } } }
 }
 fn calendar_trigger_message(obj:u64,s:bytes) -> bool needs {native} {
     if equal(s,"triggerWithDateMatchingComponents:repeats:") {
@@ -27,8 +28,7 @@ fn calendar_trigger_message(obj:u64,s:bytes) -> bool needs {native} {
         set_bool(value,"repeats",reg(3)!=0);
         if text_matches(get_ref(record_of(reg(2)),"name"),"NSDateComponents") && arg(2)!=0 {
             let parts=clone_record(arg(2));
-            set_ref(value,"dateComponents",parts);
-            if reg(3)==0 { set_ref(value,"when",notice_calendar_time(parts)) }
+            set_ref(value,"dateComponents",parts)
         };
         result(make_object("UNCalendarNotificationTrigger",value)); true
     } else { if equal(s,"repeats") { result(found(truth(value_of(obj),"repeats"))); true }
@@ -36,15 +36,37 @@ fn calendar_trigger_message(obj:u64,s:bytes) -> bool needs {native} {
         let parts=get_ref(value_of(obj),"dateComponents");
         result(if parts==0 { 0 } else { make_object("NSDateComponents",clone_record(parts)) }); true
     } else { if equal(s,"nextTriggerDate") {
-        let when=notice_due(obj);
+        let when=next_trigger_ms(obj,now_ms());
+        result(if when==0 { 0 } else { make_object("NSDate",reference_seconds(when)) }); true
+    } else { false } } } }
+}
+fn time_interval_trigger_message(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"triggerWithTimeInterval:repeats:") {
+        let interval=double_reg(0);
+        let repeats=reg(2)!=0;
+        let bits=real_bits(interval);
+        let finite=f64_abs_bits(bits)<INFINITY;
+        let positive=finite && bits!=0 && bits<SIGN;
+        let valid=positive && (!repeats || !real_le(interval,real_integer(59)) && real_le(real_integer(60),interval));
+        let value=new_record();
+        set_ref(value,"timeInterval",interval);
+        set_bool(value,"repeats",repeats);
+        set_bool(value,"valid",valid);
+        if valid {
+            set_ref(value,"fireAt",real_add(now_ms(),real_scale(interval,1000,1)))
+        };
+        result(make_object("UNTimeIntervalNotificationTrigger",value)); true
+    } else { if equal(s,"timeInterval") {
+        let interval=get_ref(value_of(obj),"timeInterval");
+        return_real(if interval!=0 { interval } else { real_integer(0) }); true
+    } else { if equal(s,"repeats") { result(found(truth(value_of(obj),"repeats"))); true }
+    else { if equal(s,"nextTriggerDate") {
+        let when=next_trigger_ms(obj,now_ms());
         result(if when==0 { 0 } else { make_object("NSDate",reference_seconds(when)) }); true
     } else { false } } } }
 }
 fn notice_due(trigger:u64) -> u64 needs {native} {
-    if !text_matches(get_ref(record_of(trigger),"name"),"UNCalendarNotificationTrigger") { 0 } else {
-        let when=get_ref(value_of(trigger),"when");
-        if when==0 || real_le(when,now_ms()) { 0 } else { when }
-    }
+    next_trigger_ms(trigger,now_ms())
 }
 private fn schedules() -> u64 needs {native} { get_ref(runtime_state(),"scheduledNotices") }
 fn notice_capacity(id:u64) -> bool needs {native} {
@@ -114,8 +136,26 @@ fn resume_notice(waiter:u64) -> bool needs {native} {
     else {
         let deleted=map_delete(schedules(),id);
         if notification_status()==2 && truth(options(),"post") {
-            if real_le(when,now_ms()) { let reply=post_local(notice,false); }
-            else { arm_notice(number(waiter,"notificationRequest"),notice,when) }
+            let now=now_ms();
+            let req=number(waiter,"notificationRequest");
+            if real_le(when,now) {
+                let reply=post_local(notice,false);
+                let trigger=number(value_of(req),"trigger");
+                if trigger!=0 {
+                    let tval=value_of(trigger);
+                    let is_ti=text_matches(get_ref(record_of(trigger),"name"),"UNTimeIntervalNotificationTrigger");
+                    if truth(tval,"repeats") {
+                        let next=next_trigger_ms(trigger,now);
+                        if next!=0 {
+                            if is_ti { set_ref(tval,"fireAt",next) };
+                            arm_notice(req,notice,next)
+                        }
+                    } else {
+                        if is_ti { remove_field(tval,"fireAt") }
+                    }
+                }
+            }
+            else { arm_notice(req,notice,when) }
         };
         true
     }

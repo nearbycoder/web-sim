@@ -360,7 +360,7 @@ class Limits extends Probe {
         CancellationSignal cancel=new CancellationSignal();
         cancel.cancel();
         try { db.rawQuery("SELECT 1",null,cancel); return "canceled"; } catch(OperationCanceledException expected) {}
-        try { db.rawQuery("SELECT zeroblob(32769)",null).getCount(); return "blob"; } catch(SQLiteBlobTooBigException expected) {}
+        try { db.rawQuery("SELECT zeroblob(262145)",null).getCount(); return "blob"; } catch(SQLiteBlobTooBigException expected) {}
         try { db.rawQuery("WITH RECURSIVE a(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM a) SELECT SUM(i) FROM a",null); return "runaway"; }
         catch(OperationCanceledException expected) {}
         try { db.rawQuery("WITH RECURSIVE a(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM a WHERE i<40) SELECT zeroblob(32768) FROM a",null); return "cursor limit"; }

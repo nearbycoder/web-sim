@@ -54,6 +54,23 @@ Web Sim opens a regular browser tab. For an isolated test, start Web Sim in a se
 
 The browser posts each hop to same-origin `/api/http` without browser credentials. The gateway checks destinations, rejects HTTPS downgrades and strips sensitive guest headers on cross-origin redirects. Limits are ten redirects, 4 MiB per body before and after decompression, and 64 KiB of metadata. Requests default to 60 seconds and cap at 120 seconds.
 
-Supported iOS data-task delegates receive incremental chunks that may split characters or messages. Completion handlers, Swift `data(for:)` and Kotlin receive buffered responses. The gateway provides no arbitrary sockets or WebSockets.
+Supported iOS data-task delegates receive incremental chunks that may split characters or messages. Completion handlers, Swift `data(for:)` and Kotlin receive buffered responses.
+
+Guest WebSockets (`ws:` and `wss:`) are supported directly by the browser transport (`NSURLSessionWebSocketTask` via `createWebSocket`). Target URLs are validated to require `ws:` or `wss:` without embedded credentials, and honor the simulator's offline and airplane state. Arbitrary raw TCP/UDP sockets remain unsupported.
+
+## Network Link Conditioner
+
+Web Sim enforces connectivity and simulated link conditions consistently across all runtimes inside [`web/transport.mjs`](../web/transport.mjs) before traffic reaches `/api/http` (with optional server-side shaping in [`runtime/http.mjs`](../runtime/http.mjs)):
+
+| Profile | Latency | Bandwidth | Packet Loss | Offline |
+| --- | --- | --- | --- | --- |
+| `normal` | 0 ms | Unlimited | 0% | No |
+| `lte` | 50 ms | 12,000 kbps | 0% | No |
+| `3g` | 150 ms | 780 kbps | 0% | No |
+| `edge` | 400 ms | 240 kbps | 0% | No |
+| `lossy` | 200 ms | 1,500 kbps | 25% (deterministic) | No |
+| `offline` | — | — | 100% | Yes (`-1009`) |
+
+Whenever `online === false`, `airplane === true`, or `networkProfile === 'offline'`, HTTP and WebSocket requests fail immediately with an offline network error (`-1009`) without contacting `/api/http`. Custom `latencyMs` (0–10,000 ms) and `kbps` (0 = unlimited) overrides can be applied via Device Settings or the `configure` command.
 
 Transport events omit URLs, headers and bodies. Local developer tools may still expose requests.

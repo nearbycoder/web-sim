@@ -1,0 +1,179 @@
+// NIST P-384 (secp384r1) and P-521 (secp521r1) ECDSA signing and ECDH
+// key agreement mirror the P-256 ABI. Curve names are supplied by dispatch
+// and only used to select host primitives; no curve state lives in Wasm.
+extern fn nist_key_pair(curve:u64, data:u64) -> u64 needs {native};
+extern fn nist_public_key(curve:u64, data:u64) -> u64 needs {native};
+extern fn nist_shared_secret(curve:u64, priv:u64, peer:u64) -> u64 needs {native};
+extern fn nist_sign(curve:u64, data:u64, priv:u64, prehash:bool) -> u64 needs {native};
+extern fn nist_verify(curve:u64, sig:u64, data:u64, pub:u64, prehash:bool) -> bool needs {native};
+extern fn nist_sig_raw(curve:u64, raw:u64) -> u64 needs {native};
+extern fn nist_sig_der(curve:u64, der:u64) -> u64 needs {native};
+
+private fn nist_named_object(g:u64, name:u64, v:u64) -> u64 needs {native} {
+    invoke2(g,"object",name,v)
+}
+private fn nist_public_record(g:u64, curve:u64, signing:bool, raw:u64, x963:u64, compressed:u64) -> u64 needs {native} {
+    if !is_bytes(raw) { 0 } else {
+        let suffix = if signing { text("SigningPublicKey") } else { text("KeyAgreementPublicKey") };
+        let name = concat(curve,suffix);
+        let v = object();
+        put(v,"kind",name);
+        put(v,"rawRepresentation",copy_bytes(raw));
+        if is_bytes(x963) { put(v,"x963Representation",copy_bytes(x963)) };
+        if is_bytes(compressed) { put(v,"compressedRepresentation",copy_bytes(compressed)) };
+        nist_named_object(g,name,v)
+    }
+}
+private fn nist_signature_record(g:u64, curve:u64, raw:u64, der:u64) -> u64 needs {native} {
+    let name = concat(curve,text("SigningECDSASignature"));
+    let v = object();
+    put(v,"kind",name);
+    put(v,"rawRepresentation",copy_bytes(raw));
+    put(v,"derRepresentation",copy_bytes(der));
+    nist_named_object(g,name,v)
+}
+private fn nist_private_key(g:u64, curve:u64, signing:bool, supplied:bool) -> bool needs {native} {
+    if supplied { set_word(g,21,0) };
+    let pair = nist_key_pair(curve,if supplied { arg_bytes(g,0) } else { 0 });
+    if is_error(pair) { swift_error(g,1,prop(pair,"message")) } else {
+        let suffix = if signing { text("SigningPrivateKey") } else { text("KeyAgreementPrivateKey") };
+        let name = concat(curve,suffix);
+        let v = object();
+        put(v,"kind",name);
+        put(v,"rawRepresentation",prop(pair,"privateKey"));
+        put(v,"x963Representation",prop(pair,"x963PrivateKey"));
+        put(v,"publicKey",prop(pair,"publicKey"));
+        put(v,"x963PublicKey",prop(pair,"x963PublicKey"));
+        put(v,"compressedPublicKey",prop(pair,"compressedPublicKey"));
+        output(g,nist_named_object(g,name,v))
+    }
+}
+private fn nist_import_public(g:u64, curve:u64, signing:bool) -> bool needs {native} {
+    set_word(g,21,0);
+    let parsed = nist_public_key(curve,arg_bytes(g,0));
+    if is_error(parsed) { swift_error(g,1,prop(parsed,"message")) } else {
+        output(g,nist_public_record(g,curve,signing,prop(parsed,"rawRepresentation"),
+            prop(parsed,"x963Representation"),prop(parsed,"compressedRepresentation")))
+    }
+}
+private fn nist_import_signature(g:u64, curve:u64, der:bool) -> bool needs {native} {
+    set_word(g,21,0);
+    let parsed = if der { nist_sig_der(curve,arg_bytes(g,0)) } else { nist_sig_raw(curve,arg_bytes(g,0)) };
+    if is_error(parsed) { swift_error(g,2,prop(parsed,"message")) } else {
+        output(g,nist_signature_record(g,curve,prop(parsed,"rawRepresentation"),prop(parsed,"derRepresentation")))
+    }
+}
+private fn nist_is_digest_arg(g:u64, index:u64) -> bool needs {native} {
+    let v = value_of(g,reg(g,index));
+    is_text(prop(v,"kind"),"digest")
+}
+private fn nist_private_operation(g:u64, curve:u64, v:u64, index:u64, signing:bool, prehash:bool, swift:bool) -> bool needs {native} {
+    if swift { set_word(g,21,0) };
+    let priv = byte_field(v,"rawRepresentation");
+    let input = arg_bytes(g,index);
+    let result = if signing { nist_sign(curve,input,priv,prehash) } else { nist_shared_secret(curve,priv,input) };
+    if is_error(result) {
+        if swift { swift_error(g,if signing { 3 } else { 4 },prop(result,"message")) } else { reply(g,0) }
+    } else {
+        let handle = if signing {
+            nist_signature_record(g,curve,prop(result,"rawRepresentation"),prop(result,"derRepresentation"))
+        } else {
+            let secret = object();
+            put(secret,"kind",text("sharedSecret"));
+            put(secret,"bytes",result);
+            nist_named_object(g,text("SharedSecret"),secret)
+        };
+        if swift { output(g,handle) } else { reply(g,handle) }
+    }
+}
+private fn nist_verify_signature(g:u64, curve:u64, v:u64, index:u64, prehash:bool) -> bool needs {native} {
+    let pub = or_field(byte_field(v,"x963Representation"),v,"rawRepresentation");
+    let sig_arg = value_of(g,reg(g,index));
+    let sig_bytes = if is_bytes(sig_arg) { sig_arg } else {
+        or_field(byte_field(sig_arg,"rawRepresentation"),sig_arg,"derRepresentation")
+    };
+    let valid = pub != 0 && sig_bytes != 0 && nist_verify(curve,sig_bytes,arg_bytes(g,sat_add(index,1)),pub,prehash);
+    reply(g,integer(bit(valid)))
+}
+private fn nist_signature_import(g:u64, name:u64, curve:u64) -> bool needs {native} {
+    let raw = contains(name,"17rawRepresentation");
+    let der = contains(name,"17derRepresentation");
+    if (raw || der) && data_init(name) { nist_import_signature(g,curve,der) } else {
+        let v = value_of(g,self_ptr(g));
+        if raw && ends(name,"vg") { output(g,data_copy(g,prop(v,"rawRepresentation"))) } else {
+        if der && ends(name,"vg") { output(g,data_copy(g,prop(v,"derRepresentation"))) } else { false }}
+    }
+}
+
+export fn nist_import(g:u64, name:u64, curve:u64) -> bool needs {native} {
+    let signing = contains(name,"7SigningO");
+    if signing && has_prefix(name,"4P384O7SigningO14ECDSASignatureV") {
+        nist_signature_import(g,name,curve)
+    } else {
+    if signing && has_prefix(name,"4P521O7SigningO14ECDSASignatureV") {
+        nist_signature_import(g,name,curve)
+    } else {
+    let priv = contains(name,"10PrivateKeyV");
+    let pub = contains(name,"9PublicKeyV");
+    let raw = contains(name,"17rawRepresentation");
+    let x963 = contains(name,"18x963Representation");
+    let compressed = contains(name,"24compressedRepresentation");
+    if !priv && !pub { false } else {
+    if priv && (empty_init(name) || (contains(name,"20compactRepresentable") && init_suffix(name))) {
+        nist_private_key(g,curve,signing,false)
+    } else {
+    if (raw || x963 || compressed) && data_init(name) {
+        if priv { nist_private_key(g,curve,signing,true) } else { nist_import_public(g,curve,signing) }
+    } else {
+        let receiver = self_ptr(g);
+        let v = value_of(g,receiver);
+        if raw && ends(name,"vg") { output(g,data_copy(g,prop(v,"rawRepresentation"))) } else {
+        if x963 && ends(name,"vg") { output(g,data_copy(g,prop(v,"x963Representation"))) } else {
+        if compressed && ends(name,"vg") { output(g,data_copy(g,prop(v,"compressedRepresentation"))) } else {
+        if priv && contains(name,"9publicKey") && ends(name,"vg") {
+            output(g,nist_public_record(g,curve,signing,prop(v,"publicKey"),prop(v,"x963PublicKey"),prop(v,"compressedPublicKey")))
+        } else {
+        if priv && (if signing { contains(name,"9signature3for") } else { contains(name,"sharedSecretFrom") }) {
+            let base = arg_base(g,receiver);
+            let prehash = !contains(name,"6Digest") && !nist_is_digest_arg(g,base);
+            nist_private_operation(g,curve,v,base,signing,prehash,true)
+        } else {
+            if !priv && signing && contains(name,"16isValidSignature") {
+                let base = arg_base(g,receiver);
+                let prehash = !contains(name,"6Digest") && !nist_is_digest_arg(g,sat_add(base,1));
+                nist_verify_signature(g,curve,v,base,prehash)
+            } else { false }
+        }}}}}}
+    }}}}
+}
+
+export fn nist_message(g:u64, v:u64, sel:bytes) -> bool needs {native} {
+    let kind = prop(v,"kind");
+    let curve = if contains(kind,"P384") { text("P384") } else {
+        if contains(kind,"P521") { text("P521") } else { 0 }
+    };
+    if curve == 0 { false } else {
+        let signing = contains(kind,"Signing");
+        let agreement = contains(kind,"KeyAgreement");
+        let pub_signing = contains(kind,"SigningPublicKey");
+        let sig = contains(kind,"ECDSASignature");
+        if !(signing || agreement || sig) { false } else {
+        if equal(sel,"publicKey") {
+            reply(g,if signing || agreement {
+                nist_public_record(g,curve,signing,prop(v,"publicKey"),prop(v,"x963PublicKey"),prop(v,"compressedPublicKey"))
+            } else { 0 })
+        } else {
+        if equal(sel,"x963Representation") { reply(g,data_copy(g,prop(v,"x963Representation"))) } else {
+        if equal(sel,"compressedRepresentation") { reply(g,data_copy(g,prop(v,"compressedRepresentation"))) } else {
+        if equal(sel,"derRepresentation") { reply(g,data_copy(g,prop(v,"derRepresentation"))) } else {
+        if equal(sel,"signatureFor:") {
+            if signing { nist_private_operation(g,curve,v,2,true,!nist_is_digest_arg(g,2),false) } else { reply(g,0) }
+        } else {
+        if equal(sel,"isValidSignature:for:") {
+            if pub_signing { nist_verify_signature(g,curve,v,2,!nist_is_digest_arg(g,3)) } else { reply(g,0) }
+        } else {
+        if equal(sel,"sharedSecretFromKeyAgreementWith:") {
+            if agreement { nist_private_operation(g,curve,v,2,false,false,false) } else { reply(g,0) }
+        } else { false }}}}}}}}
+    }
+}

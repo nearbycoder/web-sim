@@ -308,12 +308,16 @@ class Database extends Probe {
         db.execSQL("INSERT INTO t VALUES(77)");
         db.close();
         db = SQLiteDatabase.openOrCreateDatabase(file,null);
-        if (db.getMaximumSize()>262144L || db.compileStatement("SELECT n FROM t").simpleQueryForLong()!=77) return "database";
+        if (db.getMaximumSize()>4194304L || db.compileStatement("SELECT n FROM t").simpleQueryForLong()!=77) return "database";
         db.close();
-        write(file,new byte[262145]);
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            byte[] chunk = new byte[1048576];
+            for (int i=0; i<4; i++) out.write(chunk);
+            out.write(1);
+        }
         try { SQLiteDatabase.openOrCreateDatabase(file,null); return "oversize"; }
         catch (SQLiteException expected) {}
-        return file.length()==262145 && file.delete() ? "ok" : "changed";
+        return file.length()==4194305L && file.delete() ? "ok" : "changed";
     }
 }
 `

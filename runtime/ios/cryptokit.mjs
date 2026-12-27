@@ -2,6 +2,7 @@ import { gcm } from '@noble/ciphers/aes.js'
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js'
 import { bytesToHex, concatBytes, equalBytes, randomBytes } from '@noble/ciphers/utils.js'
 import { ed25519, x25519 } from '@noble/curves/ed25519.js'
+import { p256, p384, p521 } from '@noble/curves/nist.js'
 import { sha256 as nobleSha256, sha384 as nobleSha384, sha512 as nobleSha512 } from '@noble/hashes/sha2.js'
 import { sha1 as nobleSha1, md5 as nobleMd5 } from '@noble/hashes/legacy.js'
 import { hmac as nobleHmac } from '@noble/hashes/hmac.js'
@@ -240,6 +241,321 @@ export function ed25519Verify(signature, message, publicKey) {
 }
 
 // ============================================================================
+// 6. NIST P-256 (ECDSA Signing & ECDH KeyAgreement)
+// ============================================================================
+
+function p256SecretScalar(key) {
+  const bytes = toBytes(key)
+  if (bytes.length === 32) {
+    if (!p256.utils.isValidSecretKey(bytes)) {
+      throw new Error('CryptoKitError.invalidParameter: invalid P256 private key scalar')
+    }
+    return Uint8Array.from(bytes)
+  }
+  if (bytes.length === 97 && bytes[0] === 4) {
+    const scalar = bytes.subarray(65, 97)
+    if (!p256.utils.isValidSecretKey(scalar)) {
+      throw new Error('CryptoKitError.invalidParameter: invalid P256 x963 private key scalar')
+    }
+    const expectedPub = p256.getPublicKey(scalar, false)
+    if (!equalBytes(expectedPub, bytes.subarray(0, 65))) {
+      throw new Error('CryptoKitError.invalidParameter: P256 x963 public key does not match private scalar')
+    }
+    return Uint8Array.from(scalar)
+  }
+  throw new Error(`CryptoKitError.incorrectKeySize: P256 private key must be 32 or 97 bytes (got ${bytes.length})`)
+}
+
+function p256NormalizePublicKey(input) {
+  const bytes = toBytes(input)
+  let candidate
+  if (bytes.length === 64) {
+    candidate = new Uint8Array(65)
+    candidate[0] = 4
+    candidate.set(bytes, 1)
+  } else if (bytes.length === 65 && bytes[0] === 4) {
+    candidate = bytes
+  } else if (bytes.length === 33 && (bytes[0] === 2 || bytes[0] === 3)) {
+    candidate = bytes
+  } else if (bytes.length === 32) {
+    candidate = new Uint8Array(33)
+    candidate[0] = 2
+    candidate.set(bytes, 1)
+  } else {
+    throw new Error(`CryptoKitError.incorrectKeySize: invalid P256 public key length (${bytes.length})`)
+  }
+  let point
+  try {
+    point = p256.Point.fromBytes(candidate)
+    point.assertValidity()
+  } catch (cause) {
+    throw new Error('CryptoKitError.invalidParameter: invalid P256 public key point', { cause })
+  }
+  const x963 = point.toBytes(false)
+  const compressed = point.toBytes(true)
+  return {
+    rawRepresentation: x963.slice(1),
+    x963Representation: x963,
+    compressedRepresentation: compressed,
+  }
+}
+
+export function p256Keypair(privateKey = null) {
+  const priv = privateKey == null ? p256.utils.randomSecretKey() : p256SecretScalar(privateKey)
+  const x963PublicKey = p256.getPublicKey(priv, false)
+  const compressedPublicKey = p256.getPublicKey(priv, true)
+  const publicKey = x963PublicKey.slice(1)
+  const x963PrivateKey = concatBytes(x963PublicKey, priv)
+  return { privateKey: priv, publicKey, x963PublicKey, compressedPublicKey, x963PrivateKey }
+}
+
+export function p256PublicKey(publicKey) {
+  return p256NormalizePublicKey(publicKey)
+}
+
+export function p256SignatureToDer(rawSignature) {
+  const raw = toBytes(rawSignature)
+  if (raw.length !== 64) {
+    throw new Error(`CryptoKitError.incorrectParameterSize: P256 raw signature must be 64 bytes (got ${raw.length})`)
+  }
+  try {
+    return p256.Signature.fromBytes(raw, 'compact').toBytes('der')
+  } catch (cause) {
+    throw new Error('CryptoKitError.invalidParameter: invalid P256 raw ECDSA signature', { cause })
+  }
+}
+
+export function p256SignatureFromDer(derSignature) {
+  const der = toBytes(derSignature)
+  if (der.length < 8) {
+    throw new Error('CryptoKitError.incorrectParameterSize: P256 DER signature too short')
+  }
+  try {
+    return p256.Signature.fromBytes(der, 'der').toBytes('compact')
+  } catch (cause) {
+    throw new Error('CryptoKitError.invalidParameter: invalid P256 DER ECDSA signature', { cause })
+  }
+}
+
+export function p256Sign(message, privateKey, options = {}) {
+  const priv = p256SecretScalar(privateKey)
+  const prehash = options?.prehash !== false
+  const format = options?.format === 'der' ? 'der' : 'compact'
+  return p256.sign(toBytes(message), priv, { prehash, format })
+}
+
+export function p256Verify(signature, message, publicKey, options = {}) {
+  try {
+    const rawSig = signature && typeof signature === 'object' && !(signature instanceof Uint8Array) && !ArrayBuffer.isView(signature)
+      ? (signature.rawRepresentation ?? signature.derRepresentation)
+      : signature
+    const sigBytes = toBytes(rawSig)
+    const pub = p256NormalizePublicKey(publicKey).x963Representation
+    const prehash = options?.prehash !== false
+    if (sigBytes.length === 64) {
+      return p256.verify(sigBytes, toBytes(message), pub, { prehash, lowS: false, format: 'compact' })
+    }
+    if (sigBytes.length >= 8 && sigBytes[0] === 0x30) {
+      return p256.verify(sigBytes, toBytes(message), pub, { prehash, lowS: false, format: 'der' })
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function p256SharedSecret(privateKey, publicKey) {
+  const priv = p256SecretScalar(privateKey)
+  const pub = p256NormalizePublicKey(publicKey).x963Representation
+  try {
+    // NIST SP 800-56A / Apple CryptoKit returns the 32-byte X coordinate.
+    return p256.getSharedSecret(priv, pub).slice(1)
+  } catch (cause) {
+    throw new Error('CryptoKitError.authenticationFailure: P256 ECDH key agreement failed', { cause })
+  }
+}
+
+// ============================================================================
+// 6b. NIST P-384 (secp384r1) & P-521 (secp521r1) (ECDSA Signing & ECDH)
+// ============================================================================
+
+const NIST_CONFIG = {
+  P384: {
+    name: 'P384', curve: p384, fieldBytes: 48, rawPub: 96, x963Pub: 97,
+    compressed: 49, x963Priv: 145, rawSig: 96,
+  },
+  P521: {
+    name: 'P521', curve: p521, fieldBytes: 66, rawPub: 132, x963Pub: 133,
+    compressed: 67, x963Priv: 199, rawSig: 132,
+  },
+}
+
+function nistConfig(curveName) {
+  const key = String(curveName).toUpperCase().replace(/[^A-Z0-9]/g, '')
+  if (key === 'P384' || key === 'SECP384R1') return NIST_CONFIG.P384
+  if (key === 'P521' || key === 'SECP521R1') return NIST_CONFIG.P521
+  throw new Error(`CryptoKitError.invalidParameter: unsupported NIST curve ${curveName}`)
+}
+
+function nistSecretScalar(cfg, key) {
+  const bytes = toBytes(key)
+  if (bytes.length === cfg.fieldBytes) {
+    if (!cfg.curve.utils.isValidSecretKey(bytes)) {
+      throw new Error(`CryptoKitError.invalidParameter: invalid ${cfg.name} private key scalar`)
+    }
+    return Uint8Array.from(bytes)
+  }
+  if (bytes.length === cfg.x963Priv && bytes[0] === 4) {
+    const scalar = bytes.subarray(cfg.x963Pub, cfg.x963Priv)
+    if (!cfg.curve.utils.isValidSecretKey(scalar)) {
+      throw new Error(`CryptoKitError.invalidParameter: invalid ${cfg.name} x963 private key scalar`)
+    }
+    const expectedPub = cfg.curve.getPublicKey(scalar, false)
+    if (!equalBytes(expectedPub, bytes.subarray(0, cfg.x963Pub))) {
+      throw new Error(`CryptoKitError.invalidParameter: ${cfg.name} x963 public key does not match private scalar`)
+    }
+    return Uint8Array.from(scalar)
+  }
+  throw new Error(`CryptoKitError.incorrectKeySize: ${cfg.name} private key must be ${cfg.fieldBytes} or ${cfg.x963Priv} bytes (got ${bytes.length})`)
+}
+
+function nistNormalizePublicKey(cfg, input) {
+  const bytes = toBytes(input)
+  let candidate
+  if (bytes.length === cfg.rawPub) {
+    candidate = new Uint8Array(cfg.x963Pub)
+    candidate[0] = 4
+    candidate.set(bytes, 1)
+  } else if (bytes.length === cfg.x963Pub && bytes[0] === 4) {
+    candidate = bytes
+  } else if (bytes.length === cfg.compressed && (bytes[0] === 2 || bytes[0] === 3)) {
+    candidate = bytes
+  } else if (bytes.length === cfg.fieldBytes) {
+    candidate = new Uint8Array(cfg.compressed)
+    candidate[0] = 2
+    candidate.set(bytes, 1)
+  } else {
+    throw new Error(`CryptoKitError.incorrectKeySize: invalid ${cfg.name} public key length (${bytes.length})`)
+  }
+  let point
+  try {
+    point = cfg.curve.Point.fromBytes(candidate)
+    point.assertValidity()
+  } catch (cause) {
+    throw new Error(`CryptoKitError.invalidParameter: invalid ${cfg.name} public key point`, { cause })
+  }
+  const x963 = point.toBytes(false)
+  const compressed = point.toBytes(true)
+  return {
+    rawRepresentation: x963.slice(1),
+    x963Representation: x963,
+    compressedRepresentation: compressed,
+  }
+}
+
+export function nistKeypair(curveName, privateKey = null) {
+  const cfg = nistConfig(curveName)
+  const priv = privateKey == null ? cfg.curve.utils.randomSecretKey() : nistSecretScalar(cfg, privateKey)
+  const x963PublicKey = cfg.curve.getPublicKey(priv, false)
+  const compressedPublicKey = cfg.curve.getPublicKey(priv, true)
+  const publicKey = x963PublicKey.slice(1)
+  const x963PrivateKey = concatBytes(x963PublicKey, priv)
+  return { privateKey: priv, publicKey, x963PublicKey, compressedPublicKey, x963PrivateKey }
+}
+
+export function nistPublicKey(curveName, publicKey) {
+  return nistNormalizePublicKey(nistConfig(curveName), publicKey)
+}
+
+function nistSignatureToDerCfg(cfg, rawSignature) {
+  const raw = toBytes(rawSignature)
+  if (raw.length !== cfg.rawSig) {
+    throw new Error(`CryptoKitError.incorrectParameterSize: ${cfg.name} raw signature must be ${cfg.rawSig} bytes (got ${raw.length})`)
+  }
+  try {
+    return cfg.curve.Signature.fromBytes(raw, 'compact').toBytes('der')
+  } catch (cause) {
+    throw new Error(`CryptoKitError.invalidParameter: invalid ${cfg.name} raw ECDSA signature`, { cause })
+  }
+}
+
+function nistSignatureFromDerCfg(cfg, derSignature) {
+  const der = toBytes(derSignature)
+  if (der.length < 8) {
+    throw new Error(`CryptoKitError.incorrectParameterSize: ${cfg.name} DER signature too short`)
+  }
+  try {
+    return cfg.curve.Signature.fromBytes(der, 'der').toBytes('compact')
+  } catch (cause) {
+    throw new Error(`CryptoKitError.invalidParameter: invalid ${cfg.name} DER ECDSA signature`, { cause })
+  }
+}
+
+export function nistSignatureToDer(curveName, rawSignature) {
+  return nistSignatureToDerCfg(nistConfig(curveName), rawSignature)
+}
+
+export function nistSignatureFromDer(curveName, derSignature) {
+  return nistSignatureFromDerCfg(nistConfig(curveName), derSignature)
+}
+
+export function nistSign(curveName, message, privateKey, options = {}) {
+  const cfg = nistConfig(curveName)
+  const priv = nistSecretScalar(cfg, privateKey)
+  const prehash = options?.prehash !== false
+  const format = options?.format === 'der' ? 'der' : 'compact'
+  return cfg.curve.sign(toBytes(message), priv, { prehash, format })
+}
+
+export function nistVerify(curveName, signature, message, publicKey, options = {}) {
+  const cfg = nistConfig(curveName)
+  try {
+    const rawSig = signature && typeof signature === 'object' && !(signature instanceof Uint8Array) && !ArrayBuffer.isView(signature)
+      ? (signature.rawRepresentation ?? signature.derRepresentation)
+      : signature
+    const sigBytes = toBytes(rawSig)
+    const pub = nistNormalizePublicKey(cfg, publicKey).x963Representation
+    const prehash = options?.prehash !== false
+    if (sigBytes.length === cfg.rawSig) {
+      return cfg.curve.verify(sigBytes, toBytes(message), pub, { prehash, lowS: false, format: 'compact' })
+    }
+    if (sigBytes.length >= 8 && sigBytes[0] === 0x30) {
+      return cfg.curve.verify(sigBytes, toBytes(message), pub, { prehash, lowS: false, format: 'der' })
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function nistSharedSecret(curveName, privateKey, publicKey) {
+  const cfg = nistConfig(curveName)
+  const priv = nistSecretScalar(cfg, privateKey)
+  const pub = nistNormalizePublicKey(cfg, publicKey).x963Representation
+  try {
+    return cfg.curve.getSharedSecret(priv, pub).slice(1, 1 + cfg.fieldBytes)
+  } catch (cause) {
+    throw new Error(`CryptoKitError.authenticationFailure: ${cfg.name} ECDH key agreement failed`, { cause })
+  }
+}
+
+export function p384Keypair(privateKey = null) { return nistKeypair('P384', privateKey) }
+export function p384PublicKey(publicKey) { return nistPublicKey('P384', publicKey) }
+export function p384SharedSecret(privateKey, publicKey) { return nistSharedSecret('P384', privateKey, publicKey) }
+export function p384Sign(message, privateKey, options = {}) { return nistSign('P384', message, privateKey, options) }
+export function p384Verify(signature, message, publicKey, options = {}) { return nistVerify('P384', signature, message, publicKey, options) }
+export function p384SignatureToDer(rawSignature) { return nistSignatureToDer('P384', rawSignature) }
+export function p384SignatureFromDer(derSignature) { return nistSignatureFromDer('P384', derSignature) }
+
+export function p521Keypair(privateKey = null) { return nistKeypair('P521', privateKey) }
+export function p521PublicKey(publicKey) { return nistPublicKey('P521', publicKey) }
+export function p521SharedSecret(privateKey, publicKey) { return nistSharedSecret('P521', privateKey, publicKey) }
+export function p521Sign(message, privateKey, options = {}) { return nistSign('P521', message, privateKey, options) }
+export function p521Verify(signature, message, publicKey, options = {}) { return nistVerify('P521', signature, message, publicKey, options) }
+export function p521SignatureToDer(rawSignature) { return nistSignatureToDer('P521', rawSignature) }
+export function p521SignatureFromDer(derSignature) { return nistSignatureFromDer('P521', derSignature) }
+
+// ============================================================================
 // 7. CryptoKit Guest Object Model & ABI Helpers
 // ============================================================================
 
@@ -261,8 +577,8 @@ function attempt(operation) {
 
 const kit = makeCryptoKit({
   ...access, ...methods,
-  contains: (i, term) => refs[i].includes(term),
-  ends: (i, term) => refs[i].endsWith(term),
+  contains: (i, term) => typeof refs[i] === 'string' && refs[i].includes(term),
+  ends: (i, term) => typeof refs[i] === 'string' && refs[i].endsWith(term),
   method: (i, name) => typeof refs[i]?.[name] === 'function',
   reg: (g, i) => pin(refs[g].x(i)),
   set_word: (g, i, word) => refs[g].reg(i, BigInt(refs[word] ?? 0)),
@@ -303,6 +619,40 @@ const kit = makeCryptoKit({
   shared_secret: attempt((priv, pub) => x25519SharedSecret(refs[priv], refs[pub])),
   sign: attempt((data, priv) => ed25519Sign(refs[data], refs[priv])),
   verify: (sig, data, pub) => ed25519Verify(refs[sig], refs[data], refs[pub]),
+  p256_key_pair: attempt(raw => p256Keypair(refs[raw])),
+  p256_public_key: attempt(raw => p256PublicKey(refs[raw])),
+  p256_shared_secret: attempt((priv, pub) => p256SharedSecret(refs[priv], refs[pub])),
+  p256_sign: attempt((data, priv, prehash) => {
+    const raw = p256Sign(refs[data], refs[priv], { prehash })
+    return { rawRepresentation: raw, derRepresentation: p256SignatureToDer(raw) }
+  }),
+  p256_verify: (sig, data, pub, prehash) => p256Verify(refs[sig], refs[data], refs[pub], { prehash }),
+  p256_sig_raw: attempt(raw => {
+    const bytes = toBytes(refs[raw])
+    const der = p256SignatureToDer(bytes)
+    return { rawRepresentation: Uint8Array.from(bytes), derRepresentation: der }
+  }),
+  p256_sig_der: attempt(der => {
+    const raw = p256SignatureFromDer(refs[der])
+    return { rawRepresentation: raw, derRepresentation: p256SignatureToDer(raw) }
+  }),
+  nist_key_pair: attempt((curve, raw) => nistKeypair(refs[curve], refs[raw])),
+  nist_public_key: attempt((curve, raw) => nistPublicKey(refs[curve], refs[raw])),
+  nist_shared_secret: attempt((curve, priv, pub) => nistSharedSecret(refs[curve], refs[priv], refs[pub])),
+  nist_sign: attempt((curve, data, priv, prehash) => {
+    const raw = nistSign(refs[curve], refs[data], refs[priv], { prehash: refs[prehash] })
+    return { rawRepresentation: raw, derRepresentation: nistSignatureToDer(refs[curve], raw) }
+  }),
+  nist_verify: (curve, sig, data, pub, prehash) => nistVerify(refs[curve], refs[sig], refs[data], refs[pub], { prehash: refs[prehash] }),
+  nist_sig_raw: attempt((curve, raw) => {
+    const bytes = toBytes(refs[raw])
+    const der = nistSignatureToDer(refs[curve], bytes)
+    return { rawRepresentation: Uint8Array.from(bytes), derRepresentation: der }
+  }),
+  nist_sig_der: attempt((curve, der) => {
+    const raw = nistSignatureFromDer(refs[curve], refs[der])
+    return { rawRepresentation: raw, derRepresentation: nistSignatureToDer(refs[curve], raw) }
+  }),
 })
 
 const cryptoKitPrefix = '_$s9CryptoKit'

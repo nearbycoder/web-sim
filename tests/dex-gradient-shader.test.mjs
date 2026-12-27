@@ -76,7 +76,9 @@ function dex() {
         boolean active = !edge.isFinished() && Math.abs(edge.getDistance() - 1.0f) < 0.001f &&
           Math.abs(c1 - 0.4f) < 0.001f && Math.abs(c2 - 0.6f) < 0.001f;
         edge.onRelease();
-        out.append(':').append(active && edge.isFinished() && edge.getDistance() == 0f);
+        boolean decaying = !edge.isFinished() && edge.getDistance() > 0f;
+        edge.finish();
+        out.append(':').append(active && decaying && edge.isFinished() && edge.getDistance() == 0f);
 
         // Private in-VM ClipboardManager
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);

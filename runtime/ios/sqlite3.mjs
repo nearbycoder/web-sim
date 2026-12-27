@@ -26,6 +26,11 @@ export const SQLITE_CANTOPEN = 14
 export const SQLITE_SCHEMA = 17
 export const SQLITE_TOOBIG = 18
 export const SQLITE_CONSTRAINT = 19
+export const SQLITE_CONSTRAINT_CHECK = 275
+export const SQLITE_CONSTRAINT_FOREIGNKEY = 787
+export const SQLITE_CONSTRAINT_NOTNULL = 1299
+export const SQLITE_CONSTRAINT_PRIMARYKEY = 1555
+export const SQLITE_CONSTRAINT_UNIQUE = 2067
 export const SQLITE_MISMATCH = 20
 export const SQLITE_MISUSE = 21
 export const SQLITE_RANGE = 25
@@ -46,10 +51,11 @@ export const SQLITE_OPEN_URI = 0x00000040
 export const SQLITE_OPEN_MEMORY = 0x00000080
 
 export class SqliteError extends Error {
-  constructor(code, message) {
-    super(message || sqlValue(() => sqlite.error_text(code)) || 'SQLite error')
+  constructor(code, message, extendedCode = code) {
+    super(message || sqlValue(() => sqlite.error_text(code & 0xff)) || 'SQLite error')
     this.name = 'SqliteError'
-    this.code = code
+    this.code = code & 0xff
+    this.extendedCode = extendedCode
   }
 }
 

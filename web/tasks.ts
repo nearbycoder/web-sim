@@ -7,7 +7,7 @@ import { FrameMeter } from './performance'
 import { el, notice } from './dom'
 import { Paint } from './paint'
 import { status } from './launcher'
-import type { Services } from './services'
+import type { BiometricRequest, Services } from './services'
 import type { App, Device, Display, Launch, Session } from './types'
 
 const {refs,pin,access,methods,value,call}=oilRefs()
@@ -108,6 +108,8 @@ export class TaskList {
       get foreground() { return oil.foreground(token) },get state() { return oil.task_state(token) },
       message:oil.task_message(token)}
     this.tasks.set(token,slot)
+    // A replacement session starts without the old one's prompt.
+    this.services.onBiometricRequest?.(app.id)
     const attempt={token,ticket},current=()=>oil.task_matches(token,ticket)
     const indicators=oil.needs_indicators(token),identity=oil.notice_identity(token)
     const launch:Launch={
@@ -118,7 +120,12 @@ export class TaskList {
       post:(title,body,data,badge,identifier)=>current() && this.services.deliver(app,
         {title,body,data,badge},identity==='tag',identity==='identifier'?identifier:undefined).delivered,
       cancelNotification:(id,tag)=>{ if (identity && current()) this.services.cancel(app,id,tag) },
-      log:(kind,data)=>{ if (current()) this.services.log(app.id,kind,data) },
+      log:(kind,data)=>{
+        if (!current()) return
+        this.services.log(app.id,kind,data)
+        if (kind.endsWith('.biometrics.prompt')) this.services.onBiometricRequest?.(app.id,data as BiometricRequest)
+        else if (kind.endsWith('.biometrics.dismiss')) this.services.onBiometricRequest?.(app.id)
+      },
       source:()=>slot.meter.source(),
       frame:()=>{ if (!current()) return; if (indicators) oil.invalidate_capture(token); slot.meter.frame() },
       ready:()=>call(this.rules.signal,attempt,undefined),

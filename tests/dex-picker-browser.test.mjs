@@ -34,7 +34,9 @@ function start(initial=request) {
     assert.ok(picker.sync())
     const dialog=dialogs.at(-1)
     assert.ok(dialog.open)
-    const [,heading,summary,field,status,footer]=dialog.children
+    const [,heading,summary,computerSection,sampleSection,status,footer]=dialog.children
+    const field=computerSection.children.find(c=>c.tag==='input')
+    assert.ok(sampleSection&&field)
     const [cancel,open]=footer.children
     const select=(...files)=>{field.files=files;field.onchange();return status.textContent}
     return {dialog,heading,summary,field,status,open,cancel,select}

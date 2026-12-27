@@ -14,6 +14,79 @@ import { assetRules, imageInput, pixelBuffer } from '../assets.mjs'
 const dexHost = makeDexHost()
 const utf16 = new TextDecoder('utf-16le')
 
+const tzFormatters = new Map()
+function resolveTimeZoneOffset(name, epochMs) {
+  if (typeof name !== 'string' || !name || name.length > 64) return 0
+  if (name === 'UTC' || name === 'GMT' || name === 'Etc/UTC' || name === 'Etc/GMT' || name === 'Z') {
+    return 0x100000000
+  }
+  const fixed = /^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(name)
+  if (fixed) {
+    const hh = Number(fixed[2]), mm = Number(fixed[3] ?? '0')
+    if (hh > 23 || mm > 59) return 0
+    const offset = (fixed[1] === '-' ? -1 : 1) * ((hh * 60 + mm) * 60000)
+    return 0x100000000 + (offset >>> 0)
+  }
+  try {
+    let fmt = tzFormatters.get(name)
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone: name, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+      })
+      if (tzFormatters.size >= 64) tzFormatters.clear()
+      tzFormatters.set(name, fmt)
+    }
+    const ms = Number.isFinite(epochMs) ? epochMs : Date.now()
+    const parts = fmt.formatToParts(new Date(ms))
+    let y = 0, mo = 1, d = 1, h = 0, mi = 0, s = 0
+    for (const p of parts) {
+      if (p.type === 'year') y = Number(p.value)
+      else if (p.type === 'month') mo = Number(p.value)
+      else if (p.type === 'day') d = Number(p.value)
+      else if (p.type === 'hour') h = Number(p.value) % 24
+      else if (p.type === 'minute') mi = Number(p.value)
+      else if (p.type === 'second') s = Number(p.value)
+    }
+    const localUtc = Date.UTC(y, mo - 1, d, h, mi, s)
+    const refUtc = Math.floor(ms / 1000) * 1000
+    const offset = Math.round((localUtc - refUtc) / 60000) * 60000
+    return 0x100000000 + (offset >>> 0)
+  } catch {
+    return 0
+  }
+}
+
+export function parseWebPHeader(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 30) return undefined
+  if (bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46 ||
+      bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50) return undefined
+  const c0 = bytes[12], c1 = bytes[13], c2 = bytes[14], c3 = bytes[15]
+  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
+    const flags = bytes[20]
+    const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16))
+    const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16))
+    if (width > 0 && height > 0 && width <= 65535 && height <= 65535) {
+      return { width, height, hasAlpha: !!(flags & 0x10) }
+    }
+    return undefined
+  }
+  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4c) {
+    if (bytes[20] !== 0x2f) return undefined
+    const bits = (bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)) >>> 0
+    const width = (bits & 0x3fff) + 1
+    const height = ((bits >>> 14) & 0x3fff) + 1
+    return { width, height, hasAlpha: !!((bits >>> 28) & 1) }
+  }
+  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x20) {
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return undefined
+    const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff
+    const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff
+    if (width > 0 && height > 0) return { width, height, hasAlpha: false }
+  }
+  return undefined
+}
+
 // Keep only immutable file spans and a copy of the small Oil header alive
 // across a deferred save, even if the task closes before encryption starts.
 function fileSnapshot(metadata, files, payload) {
@@ -118,6 +191,8 @@ function doubles() {
  *   resourceFont?:(id:number,index:number)=>{bytes:Uint8Array,weight:number,slant:number}|undefined,
  *   resourceFile?:(id:number)=>Uint8Array|undefined,
  *   classResource?:(path:string)=>Uint8Array|undefined,
+ *   assetFile?:(path:string)=>Uint8Array|undefined,
+ *   assetList?:(path:string)=>string[],
  *   resourceValues?:ReadonlyMap<number,{type:number,data:number,string?:string,density?:number,window?:ReadonlyMap<number,number>}>,
  *   refreshRate?:()=>number,
  *   feedback?:(haptic:boolean,effect:number)=>boolean,
@@ -127,6 +202,18 @@ function doubles() {
  *   cancelNotification?:(id?:number,tag?:string)=>void,
  *   offerURL?:(request:{type:"external"|"authentication",url:string,callback?:{scheme:string,host:string,path:string}},reply:(value?:string)=>void)=>void,
  *   pickerUnavailable?:(reason:'directory'|'capacity'|'busy'|'unsupported')=>void,
+ *   webview?:{
+ *     load?:(id:number,op:number,url:string,html:string,baseUrl:string)=>boolean,
+ *     eval?:(id:number,evalId:number,script:string)=>boolean,
+ *     jsInterface?:(id:number,add:boolean,name:string)=>void,
+ *   },
+ *   media?:{
+ *     vibrate?:(durationMs:number,amplitude:number)=>void,
+ *     audio?:(op:number,id:number,a:number,b:number,data:string)=>number|void,
+ *   },
+ *   onClipboard?:(text:string)=>void,
+ *   onShare?:(payload:{mime:string,title:string,text:string})=>void,
+ *   decodeWebP?:(id:number,bytes:Uint8Array,w:number,h:number)=>Uint8Array|boolean|undefined,
  *   isActive?:()=>boolean, update?:(action:()=>unknown)=>void, cooperativeIO?:boolean,
  * }} [services]
  */
@@ -154,6 +241,10 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
   const symbol = span => string(span).slice(0, 128).replace(/[\x00-\x1f\x7f]/g, '')
   const displayText = (span, caps) => caps ? string(span).toUpperCase() : string(span)
   let closed=false, paused=false, pendingURL
+  /** @type {number|null} */
+  let clockOverride = null
+  const rpcF32Buf = new ArrayBuffer(8)
+  const rpcU32 = new Uint32Array(rpcF32Buf), rpcF32 = new Float32Array(rpcF32Buf), rpcF64 = new Float64Array(rpcF32Buf)
 
   const deferred=[]
   const active = () => !closed && !paused && !oil.finished() && (services?.isActive?.() ?? true)
@@ -227,7 +318,8 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       },
       refresh_rate: () => services?.refreshRate?.() ?? 0,
       monotonic_ms: () => Math.floor(performance.now()),
-      wall_time_ms: () => Date.now(),
+      wall_time_ms: () => clockOverride !== null ? clockOverride : Date.now(),
+      tz_offset_ms: (nameSpan, epochMs) => resolveTimeZoneOffset(decode(nameSpan), Number(epochMs)),
       resource_xml(id, parser) {
         const tree = services?.resourceXML?.(id)
         if (!tree) return false
@@ -237,7 +329,7 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         function append(node) {
           instance().xml_begin(parser,ref(node.name),ref(node.namespace),ref(node.text),node.line ?? 0)
           const attribute = (name,a) => instance().xml_attribute(parser,ref(name),ref(a.namespace),a.resourceId ?? 0,
-            a.type,a.data,ref(a.string),ref(a.raw))
+            a.type,a.data ?? 0,ref(a.string),ref(a.raw))
           if (node.attributeList) for (const a of node.attributeList) attribute(a.name,a)
           else for (const [name,a] of Object.entries(node.attributes ?? {})) attribute(name,a)
           for (const child of node.children ?? []) append(child)
@@ -348,6 +440,30 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       data.set(oil.bytes.subarray(src, src + count), at)
     },
     accessibility_node() {},
+    webview_load(id, op, urlSpan, htmlSpan, baseSpan) {
+      if (!services?.webview?.load) return false
+      return !!services.webview.load(id, op,
+        urlSpan ? string(urlSpan, oil, true) : '',
+        htmlSpan ? string(htmlSpan, oil, true) : '',
+        baseSpan ? string(baseSpan, oil, true) : '')
+    },
+    webview_eval(id, evalId, scriptSpan) {
+      if (!services?.webview?.eval) return false
+      return !!services.webview.eval(id, evalId, scriptSpan ? string(scriptSpan, oil, true) : '')
+    },
+    webview_js_iface(id, add, nameSpan) {
+      services?.webview?.jsInterface?.(id, !!add, nameSpan ? string(nameSpan, oil, true) : '')
+    },
+    host_clipboard_changed(valueSpan) {
+      services?.onClipboard?.(valueSpan ? string(valueSpan, oil, true) : '')
+    },
+    host_share(mimeSpan, titleSpan, textSpan) {
+      services?.onShare?.({
+        mime: mimeSpan ? string(mimeSpan, oil, true) : '',
+        title: titleSpan ? string(titleSpan, oil, true) : '',
+        text: textSpan ? string(textSpan, oil, true) : '',
+      })
+    },
     webkit_cookie(op,urlSpan,lineSpan) {
       const jar=webKitCookies??=new GuestCookies()
       if (op===1) {
@@ -380,6 +496,14 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       throw new Error('Unsupported Android ' + kind + ' ' + owner + (name ? '.' + symbol(name) : '') + '.')
     },
     view_feedback: (haptic,effect) => active() && (services?.feedback?.(haptic,effect) ?? false),
+    media_vibrate(durationMs, amplitude) {
+      if (active()) services?.media?.vibrate?.(durationMs, amplitude)
+    },
+    media_audio(op, id, a, b, data) {
+      if (!active()) return 0
+      const res = services?.media?.audio?.(op, id, a, b, data ? string(data) : '')
+      return typeof res === 'number' && Number.isFinite(res) && res > 0 ? Math.min(600000, Math.round(res)) : 0
+    },
     random_word: () => crypto.getRandomValues(random)[0],
     select_resources(dpi,dark) {
       const changed = services?.selectResources?.(dpi,dark) ?? false
@@ -403,6 +527,21 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       if (ref && data.byteLength) oil.bytes.set(data, oil.class_stream_start(ref))
       return ref
     },
+    asset_file(name) {
+      const data = services?.assetFile?.(string(name))
+      if (!(data instanceof Uint8Array)) return 0
+      const ref = oil.asset_stream(data.byteLength)
+      if (ref && data.byteLength) oil.bytes.set(data, oil.asset_stream_start(ref))
+      return ref
+    },
+    asset_list(path, arrayType) {
+      const names = services?.assetList?.(string(path))
+      const list = Array.isArray(names) ? names : []
+      const count = Math.min(list.length, 4096)
+      const arr = oil.asset_list_new(arrayType, count)
+      for (let i = 0; i < count; i++) oil.asset_list_set(arr, i, String(list[i]))
+      return arr
+    },
     // ImageDecoder passes only a bounded span of private VM bytes. Probe
     // dimensions first, then decode into an already budgeted raster after
     // the guest's onHeaderDecoded callback has selected its output size.
@@ -412,7 +551,22 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       const kind = imageInput(bytes,bitmap ? assetRules.bitmap_factory_kind : assetRules.image_decoder_kind)
       const sampled = kind === 'sampled-jpeg'
       const largePNG = kind === 'bitmap-png'
-      if (!largePNG && !sampled && kind !== 'jpeg' && kind !== 'png') return 0
+      if (!largePNG && !sampled && kind !== 'jpeg' && kind !== 'png') {
+        if (!services?.decodeWebP) return 0
+        const webp = parseWebPHeader(bytes)
+        if (!webp) return 0
+        const maxPx = assetRules.max_pixels()
+        const header = dexHost.pack_bitmap_resource(webp.width, webp.height, maxPx, true, webp.hasAlpha ? 6 : 2)
+        if (!id || !header) return header
+        if (!rasterIds.has(id) || !w || !h || w * h > maxPx) return 0
+        const decoded = services.decodeWebP(id, bytes.slice(), w, h)
+        if (decoded instanceof Uint8Array && decoded.length === w * h * 4) {
+          if (canvas.raster) canvas.raster(5, id, 0, 0, w, h, decoded)
+          else cpuPixels.get(id).data.set(decoded)
+          return header
+        }
+        return decoded === true ? header : 0
+      }
       const width = assetRules.width(), height = assetRules.height()
       const outputLimit = largePNG ? assetRules.bitmap_png_limit() : assetRules.max_pixels()
       const limit = sampled ? assetRules.jpeg_source_limit() : outputLimit
@@ -451,7 +605,21 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       if (!bytes) return 0
       try {
         const image = imageFromData(bytes)
-        if (!valid(image)) return 0
+        if (!valid(image)) {
+          if (!services?.decodeWebP) return 0
+          const webp = parseWebPHeader(bytes)
+          if (!webp) return 0
+          const packed = dexHost.pack_bitmap_resource(webp.width, webp.height, remaining, true, webp.hasAlpha ? 6 : 2)
+          if (!packed) return 0
+          const decoded = services.decodeWebP(slot, bytes.slice(), webp.width, webp.height)
+          const rgba = decoded instanceof Uint8Array && decoded.length === webp.width * webp.height * 4
+            ? decoded
+            : (decoded === true ? new Uint8Array(webp.width * webp.height * 4) : undefined)
+          if (!rgba) return 0
+          canvas.bitmap?.(slot, webp.width, webp.height, rgba)
+          if (!canvas.raster) cpuPixels.set(slot, { width: webp.width, data: new Uint8Array(rgba) })
+          return packed
+        }
         const packed = dexHost.pack_bitmap_resource(image.width, image.height, remaining, !!image.png, image.png ? bytes[25] : 2)
         if (!packed) return 0
         const decoded = decodeImage(image)
@@ -502,6 +670,9 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     issuer_bytes:(i,t)=>oil.import_der(t,network?.issuers?.[i]),
     https_url: (spec, base) => https.url(spec, base),
     request_https: (...args) => https.request(...args),
+    ws_open: (id, url, protos) => https.wsOpen(id, url, protos),
+    ws_send: (id, binary, ptr, size) => https.wsSend(id, binary, ptr, size),
+    ws_close: (id, code, reason, cancel) => https.wsClose(id, code, reason, cancel),
     keystore_entry: (alias,operation) => keystore.entry(string(alias,oil,true),operation),
     keystore_init: (id,mode,iv) => keystore.init(id,mode,iv),
     keystore_gcm: (...args) => keystore.finish(...args),
@@ -778,6 +949,19 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     return { id, kind, limit, multiple:limit > 1, accept,
       maxBytes:oil.picker_field(4), maxTotalBytes:oil.picker_field(3) }
   }
+  function pendingBiometric() {
+    const id = active() && !oil.response_pending() && oil.biometric_field(0)
+    if (!id) return undefined
+    const part = i => { const span = oil.biometric_field(i); return span ? string(span,oil,true) : '' }
+    return { id, title:part(1), subtitle:part(2), description:part(3), negative:part(4) }
+  }
+  /** A mismatch keeps the prompt open. Other outcomes end it.
+   * @param {number} id
+   * @param {'matched'|'failed'|'cancelled'} result */
+  function biometricResult(id, result) {
+    if (!active() || oil.response_pending() || oil.biometric_field(0) !== id) return false
+    return oil.biometric_result(id, result === 'matched' ? 1 : result === 'failed' ? 2 : 3)
+  }
   /** @param {number} id
    * @param {Array<{name:string,type:string,bytes:Uint8Array}>} files */
   function pickerResult(id, files) {
@@ -850,8 +1034,162 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       oil.connectivity(online, wifi)
     },
     pointer: (action, x, y) => oil.pointer(action, Math.round(x), Math.round(y)),
+    pointer2: (action, x1, y1, x2, y2) => oil.pointer2(action, Math.round(x1), Math.round(y1), Math.round(x2), Math.round(y2)),
+    heapUsed: () => closed ? 0 : oil.heap_used(),
+    heapCapacity: () => closed ? 0 : oil.heap_capacity(),
+    memory: () => closed ? { runtime: 'apk', guestBytes: 0, guestCapacityBytes: 0 }
+      : { runtime: 'apk', guestBytes: oil.heap_used(), guestCapacityBytes: oil.heap_capacity() },
+    keyEvent: (action, code, meta = 0) => !closed && !paused && oil.key_event(action, code, meta),
+    openURL: url => !closed && !paused && typeof url === 'string' && url.length > 0 && oil.open_url(url),
+    clipboardGet: () => closed ? '' : string(oil.clipboard_get(), oil, true),
+    clipboardSet(text) {
+      if (closed) return
+      oil.clipboard_set(String(text ?? ''))
+    },
+    setLocale(tag) {
+      if (closed) return
+      oil.set_host_locale(typeof tag === 'string' ? tag.trim() : '')
+    },
+    setTimeZone(id) {
+      if (closed) return
+      const clean = typeof id === 'string' ? id.trim() : ''
+      if (!clean || clean.toLowerCase() === 'system') {
+        const sysTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+        const r = resolveTimeZoneOffset(sysTz, clockOverride !== null ? clockOverride : Date.now())
+        if (r) oil.set_host_timezone(sysTz, r >>> 0)
+        else oil.set_host_timezone('', 0)
+        return
+      }
+      const r = resolveTimeZoneOffset(clean, clockOverride !== null ? clockOverride : Date.now())
+      if (r) oil.set_host_timezone(clean, r >>> 0)
+    },
+    setHour24(hour24) {
+      if (closed) return
+      oil.set_host_hour24(hour24 === true ? 2 : hour24 === false ? 1 : 0)
+    },
+    setClock(ms) {
+      clockOverride = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : null
+    },
+    setLowPower(enabled) {
+      if (closed) return
+      oil.set_host_low_power(!!enabled)
+    },
+    setLocation(latitude, longitude) {
+      if (closed) return
+      if (typeof latitude === 'number' && Number.isFinite(latitude) && typeof longitude === 'number' && Number.isFinite(longitude)) {
+        rpcF64[0] = latitude
+        const latLo = rpcU32[0], latHi = rpcU32[1]
+        rpcF64[0] = longitude
+        const lngLo = rpcU32[0], lngHi = rpcU32[1]
+        oil.set_host_location(latLo, latHi, lngLo, lngHi, true)
+      } else {
+        oil.set_host_location(0, 0, 0, 0, false)
+      }
+    },
+    setBiometrics(enrolled, result) {
+      if (closed) return
+      const code = result === 'matched' ? 1 : result === 'failed' ? 2 : result === 'cancelled' ? 3 : 0
+      oil.set_host_biometrics(!!enrolled, code)
+    },
+    webviews() {
+      if (closed) return []
+      const count = oil.webview_count()
+      const list = []
+      for (let i = 0; i < count; i++) {
+        const id = oil.webview_info(i, 0)
+        if (!id) continue
+        const ifaceCount = oil.webview_info(i, 15)
+        const interfaces = []
+        for (let j = 0; j < ifaceCount; j++) {
+          const s = oil.webview_iface_name(i, j)
+          if (s) interfaces.push(string(s, oil, true))
+        }
+        const urlSpan = oil.webview_info(i, 10)
+        const htmlSpan = oil.webview_info(i, 11)
+        const baseSpan = oil.webview_info(i, 12)
+        list.push({
+          id,
+          attached: !!oil.webview_info(i, 1),
+          visible: !!oil.webview_info(i, 2),
+          x: oil.webview_info(i, 3) | 0,
+          y: oil.webview_info(i, 4) | 0,
+          width: oil.webview_info(i, 5) >>> 0,
+          height: oil.webview_info(i, 6) >>> 0,
+          background: oil.webview_info(i, 7) >>> 0,
+          jsEnabled: !!oil.webview_info(i, 8),
+          revision: oil.webview_info(i, 9) >>> 0,
+          url: urlSpan ? string(urlSpan, oil, true) : '',
+          html: htmlSpan ? string(htmlSpan, oil, true) : '',
+          baseUrl: baseSpan ? string(baseSpan, oil, true) : '',
+          canGoBack: !!oil.webview_info(i, 13),
+          canGoForward: !!oil.webview_info(i, 14),
+          interfaces,
+        })
+      }
+      return list
+    },
+    webviewPageFinished(id, url = '') {
+      if (closed || paused) return false
+      return oil.webview_page_finished(id, String(url ?? ''))
+    },
+    webviewMeta(id, title = '', progress = 100) {
+      if (closed || paused) return false
+      return oil.webview_meta(id, String(title ?? ''), Math.max(0, Math.min(100, progress | 0)))
+    },
+    webviewEvalResult(evalId, value) {
+      if (closed || paused) return false
+      const text = value === undefined ? 'null' : String(value)
+      const ref = oil.webview_alloc_text(text.length)
+      if (text.length) {
+        const units = new Uint16Array(oil.bytes.buffer, oil.bytes.byteOffset + oil.utf16_start(ref), text.length)
+        for (let i = 0; i < text.length; i++) units[i] = text.charCodeAt(i)
+      }
+      return oil.webview_eval_result(evalId, ref)
+    },
+    webviewInvokeInterface(id, iface, method, args = []) {
+      if (closed || paused || !Array.isArray(args)) return false
+      const m = oil.webview_rpc_begin(id, String(iface ?? ''), String(method ?? ''), args.length)
+      if (!m) return false
+      let slot = 1
+      for (let i = 0; i < args.length; i++) {
+        const kind = oil.webview_rpc_param(i)
+        const v = args[i]
+        if (kind === 76) { // 'L' (String / Object)
+          if (v === null || v === undefined) {
+            oil.webview_rpc_arg(slot++, 0, 0, false)
+          } else {
+            const s = String(v)
+            const ref = oil.webview_alloc_text(s.length)
+            if (s.length) {
+              const units = new Uint16Array(oil.bytes.buffer, oil.bytes.byteOffset + oil.utf16_start(ref), s.length)
+              for (let k = 0; k < s.length; k++) units[k] = s.charCodeAt(k)
+            }
+            oil.webview_rpc_arg(slot++, ref, 0, false)
+          }
+        } else if (kind === 90) { // 'Z'
+          oil.webview_rpc_arg(slot++, v ? 1 : 0, 0, false)
+        } else if (kind === 70) { // 'F'
+          rpcF32[0] = Number(v ?? 0)
+          oil.webview_rpc_arg(slot++, rpcU32[0], 0, false)
+        } else if (kind === 68) { // 'D'
+          rpcF64[0] = Number(v ?? 0)
+          oil.webview_rpc_arg(slot, rpcU32[0], rpcU32[1], true)
+          slot += 2
+        } else if (kind === 74) { // 'J'
+          const n = BigInt(Math.trunc(Number(v ?? 0)))
+          oil.webview_rpc_arg(slot, Number(n & 0xffffffffn), Number((n >> 32n) & 0xffffffffn), true)
+          slot += 2
+        } else { // 'I', 'S', 'B', 'C'
+          const n = kind === 67 && typeof v === 'string' ? (v.charCodeAt(0) || 0) : (Number(v ?? 0) | 0)
+          oil.webview_rpc_arg(slot++, n >>> 0, 0, false)
+        }
+      }
+      return oil.webview_rpc_call(slot)
+    },
     pendingPicker,
     pickerResult,
+    pendingBiometric,
+    biometricResult,
     editor() {
       const id = active() && oil.editor_id()
       if (!id) return undefined

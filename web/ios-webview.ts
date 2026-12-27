@@ -17,6 +17,12 @@ export type WebViewDescriptor = {
   title?: string
   canGoBack?: boolean
   canGoForward?: boolean
+  isOpaque?: boolean
+  background?: string | null
+  dark?: boolean
+  hidden?: boolean
+  swiftUI?: boolean
+  offscreen?: boolean
   userScripts?: WebViewUserScript[]
   handlers?: string[]
 }
@@ -79,15 +85,28 @@ function buildBridgeScript(webViewId: number, safeNonce: string, safeHandlers: s
     `}` +
     `window.webkit=window.webkit||{};` +
     `window.webkit.messageHandlers=mh;` +
+    `function postEval(evalId,val,err){` +
+      `if(err!==undefined){window.parent.postMessage({__webSimWebView:true,kind:'evalResult',webViewId:ID,nonce:NONCE,evalId:evalId,error:String(err&&err.message?err.message:err)},'*');return;}` +
+      `try{window.parent.postMessage({__webSimWebView:true,kind:'evalResult',webViewId:ID,nonce:NONCE,evalId:evalId,value:val},'*');}` +
+      `catch(_){try{window.parent.postMessage({__webSimWebView:true,kind:'evalResult',webViewId:ID,nonce:NONCE,evalId:evalId,value:val===undefined?undefined:JSON.parse(JSON.stringify(val))},'*');}` +
+      `catch(e2){window.parent.postMessage({__webSimWebView:true,kind:'evalResult',webViewId:ID,nonce:NONCE,evalId:evalId,error:String(e2&&e2.message?e2.message:e2)},'*');}}` +
+    `}` +
     `window.addEventListener('message',function(ev){` +
       `var d=ev&&ev.data;` +
       `if(!d||d.__webSimWebViewEval!==true||d.nonce!==NONCE||d.webViewId!==ID)return;` +
       `try{` +
         `var res=(0,eval)(String(d.script));` +
-        `window.parent.postMessage({__webSimWebView:true,kind:'evalResult',webViewId:ID,nonce:NONCE,evalId:d.evalId,value:res},'*');` +
+        `if(res&&typeof res.then==='function'){` +
+          `res.then(function(v){postEval(d.evalId,v,undefined);},function(err){postEval(d.evalId,undefined,err);});` +
+        `}else{` +
+          `postEval(d.evalId,res,undefined);` +
+        `}` +
       `}catch(err){` +
-        `window.parent.postMessage({__webSimWebView:true,kind:'evalResult',webViewId:ID,nonce:NONCE,evalId:d.evalId,error:String(err&&err.message?err.message:err)},'*');` +
+        `postEval(d.evalId,undefined,err);` +
       `}` +
+    `});` +
+    `window.addEventListener('DOMContentLoaded',function(){` +
+      `window.parent.postMessage({__webSimWebView:true,kind:'navigation',webViewId:ID,nonce:NONCE,eventType:'commit',title:document.title||''},'*');` +
     `});` +
     `window.addEventListener('load',function(){` +
       `window.parent.postMessage({__webSimWebView:true,kind:'navigation',webViewId:ID,nonce:NONCE,eventType:'finish',title:document.title||''},'*');` +
@@ -101,6 +120,7 @@ const documentHost = {
   },
   json: (input: unknown) => JSON.stringify(input),
   match: (html: string, pattern: string) => html.match(new RegExp(pattern, 'i')),
+  escapeScript: (source: string) => String(source).replace(/<\/(script)/gi, '<\\/$1'),
   bridgeScript: buildBridgeScript,
 }
 
@@ -125,7 +145,7 @@ function removeElement(el: HTMLElement): void {
   }
 }
 
-type FrameEntry = { iframe: HTMLIFrameElement }
+type FrameEntry = { iframe: HTMLIFrameElement; pendingLoad?: boolean; pendingEvals?: unknown[] }
 type ScriptMessage = { webViewId: number; handler: string; body: unknown }
 type EvalResult = { evalId: number; value: unknown }
 
@@ -136,6 +156,15 @@ function createHost(options: IOSWebViewHostOptions) {
   const target = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined)
   const doc = options.targetDocument ?? mount.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined)
   const listener = (event: Event) => { call(wk.wk_dom_message, host, event) }
+  const flushPendingEvals = (entry: FrameEntry) => {
+    entry.pendingLoad = false
+    const queue = entry.pendingEvals
+    if (!queue?.length) return
+    entry.pendingEvals = undefined
+    const win = entry.iframe.contentWindow
+    if (!win || typeof win.postMessage !== 'function') return
+    for (const packet of queue) win.postMessage(packet, '*')
+  }
   const host = {
     ...documentHost,
     frames: new Map<number, FrameEntry>(),
@@ -151,7 +180,53 @@ function createHost(options: IOSWebViewHostOptions) {
       Object.assign(iframe.style, {
         position: 'absolute', border: '0', background: '#ffffff', boxSizing: 'border-box', zIndex: '2',
       })
+      if (typeof iframe.addEventListener === 'function') {
+        iframe.addEventListener('load', () => {
+          const entry = host.frames.get(id)
+          if (entry && entry.iframe === iframe) flushPendingEvals(entry)
+        })
+      }
       return iframe
+    },
+    applyAppearance(iframe: HTMLIFrameElement, node: WebViewDescriptor) {
+      if (node.offscreen) {
+        const w = node.bounds?.width && node.bounds.width > 0 ? Math.round(node.bounds.width) : 800
+        const h = node.bounds?.height && node.bounds.height > 0 ? Math.round(node.bounds.height) : 600
+        Object.assign(iframe.style, {
+          position: 'fixed',
+          left: '-9999px',
+          top: '0px',
+          width: `${w}px`,
+          height: `${h}px`,
+          opacity: '0',
+          pointerEvents: 'none',
+          visibility: 'visible',
+          background: 'transparent',
+          border: '0',
+          boxSizing: 'border-box',
+          zIndex: '-1',
+        })
+        iframe.setAttribute?.('aria-hidden', 'true')
+        iframe.setAttribute?.('data-webview-offscreen', 'true')
+        iframe.style.colorScheme = node.dark ? 'dark' : 'light'
+        return
+      }
+      iframe.removeAttribute?.('data-webview-offscreen')
+      iframe.style.position = 'absolute'
+      iframe.style.opacity = ''
+      iframe.style.zIndex = '2'
+      const b = node.bounds
+      const hidden = !!node.hidden || !b || !(b.width > 0 && b.height > 0)
+      iframe.style.visibility = hidden ? 'hidden' : 'visible'
+      iframe.style.pointerEvents = hidden ? 'none' : 'auto'
+      iframe.setAttribute?.('aria-hidden', hidden ? 'true' : 'false')
+      const bg = node.isOpaque === false
+        ? 'transparent'
+        : (typeof node.background === 'string' && node.background
+            ? node.background
+            : (node.dark ? '#1c1c1e' : '#ffffff'))
+      iframe.style.background = bg
+      iframe.style.colorScheme = node.isOpaque === false ? '' : (node.dark ? 'dark' : 'light')
     },
     mount(iframe: HTMLIFrameElement) {
       if (typeof mount.appendChild === 'function') mount.appendChild(iframe)
@@ -159,19 +234,43 @@ function createHost(options: IOSWebViewHostOptions) {
     },
     remove: removeElement,
     setDocument(iframe: HTMLIFrameElement, html: string) {
+      if (typeof iframe.addEventListener === 'function') {
+        for (const entry of host.frames.values()) {
+          if (entry.iframe === iframe) { entry.pendingLoad = true; entry.pendingEvals = undefined; break }
+        }
+      }
       iframe.removeAttribute?.('src')
       iframe.srcdoc = html
     },
     setURL(iframe: HTMLIFrameElement, url: string) {
+      if (typeof iframe.addEventListener === 'function') {
+        for (const entry of host.frames.values()) {
+          if (entry.iframe === iframe) { entry.pendingLoad = true; entry.pendingEvals = undefined; break }
+        }
+      }
       iframe.removeAttribute?.('srcdoc')
       iframe.src = url
     },
     canPost: (win: Window) => typeof win.postMessage === 'function',
-    post: (win: Window, packet: unknown) => win.postMessage(packet, '*'),
+    post(win: Window, packet: { webViewId?: number }) {
+      const entry = typeof packet?.webViewId === 'number' ? host.frames.get(packet.webViewId) : undefined
+      if (entry?.pendingLoad) {
+        entry.pendingEvals ??= []
+        entry.pendingEvals.push(packet)
+        return
+      }
+      win.postMessage(packet, '*')
+    },
     scriptMessage: (d: ScriptMessage) => onScriptMessage?.(d.webViewId, d.handler, d.body),
     evalResult: (d: EvalResult, error?: string) => onEvalResult?.(d.evalId, d.value, error),
     unavailable: (evalId: number, error: string) => onEvalResult?.(evalId, undefined, error),
-    navigation: (id: number, event: WebViewNavigationEvent) => onNavigation?.(id, event),
+    navigation(id: number, event: WebViewNavigationEvent) {
+      if (event?.type === 'finish') {
+        const entry = host.frames.get(id)
+        if (entry?.pendingLoad) flushPendingEvals(entry)
+      }
+      onNavigation?.(id, event)
+    },
     unlisten: () => target?.removeEventListener?.('message', listener),
   }
   target?.addEventListener?.('message', listener)

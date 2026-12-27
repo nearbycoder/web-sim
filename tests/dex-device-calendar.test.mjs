@@ -67,7 +67,7 @@ class Registered extends Device {
 let dex
 for (const [activity,expected] of [
   ['CalendarFormat','UTC/Thursday, February 29, 2024/Thu, Feb 29/February 2024/M/d/y'],
-  ['ClockSettings','false/false/12'],
+  ['ClockSettings','true/false/12'],
   ['Registered','idle'],
 ]) {
   test('Android calendar controls use local services for ' + activity, sdkTest, t => {

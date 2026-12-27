@@ -3,7 +3,7 @@ import { dexPicker } from './dex-picker'
 import { webRequest } from './ios-auth'
 import makeDexHost from '../runtime/wasm/dexhost.mjs'
 import type { apkProgram } from './packages'
-import { readClassResource, readResourceFile, readResourceFont, readResourceXML, refreshResources } from '../runtime/android/package.mjs'
+import { listAssets, readAsset, readClassResource, readResourceFile, readResourceFont, readResourceXML, refreshResources } from '../runtime/android/package.mjs'
 import { openDex } from '../runtime/android/dex.mjs'
 import { deviceRules } from '../runtime/devices.mjs'
 import { status } from './launcher'
@@ -11,7 +11,187 @@ import { Paint } from './paint'
 import { performanceRules } from './performance'
 import { profileId } from './storage.mjs'
 import type { Hardware } from './services'
-import type { AccessibilityAction, Inspection, Launch, Session } from './types'
+import type { AccessibilityAction, Inspection, Launch, PinchEvent, Session } from './types'
+
+const MAX_WEBVIEW_ASSET_BYTES = 4 * 1024 * 1024
+const MAX_WEBVIEW_TOTAL_INLINED = 6 * 1024 * 1024
+const utf8Decoder = new TextDecoder('utf-8')
+
+function assetMime(path: string): string {
+  const dot = path.lastIndexOf('.')
+  const ext = dot >= 0 ? path.slice(dot + 1).toLowerCase() : ''
+  switch (ext) {
+    case 'svg': return 'image/svg+xml'
+    case 'png': return 'image/png'
+    case 'jpg': case 'jpeg': return 'image/jpeg'
+    case 'webp': return 'image/webp'
+    case 'gif': return 'image/gif'
+    case 'css': return 'text/css'
+    case 'js': case 'mjs': return 'application/javascript'
+    case 'json': return 'application/json'
+    case 'html': case 'htm': return 'text/html'
+    default: return 'application/octet-stream'
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 12288) {
+    out += btoa(String.fromCharCode(...bytes.subarray(i, i + 12288)))
+  }
+  return out
+}
+
+function resolveAndroidAssetPath(ref: string, baseUrl: string): string | undefined {
+  const clean = ref.trim().split(/[?#]/)[0]
+  if (!clean) return undefined
+  const prefix = 'file:///android_asset/'
+  let rel: string | undefined
+  if (clean.startsWith(prefix)) {
+    rel = clean.slice(prefix.length)
+  } else if (baseUrl.startsWith(prefix) && !/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(clean)) {
+    const baseTail = baseUrl.slice(prefix.length).split(/[?#]/)[0]
+    const slash = baseTail.lastIndexOf('/')
+    const dir = slash >= 0 ? baseTail.slice(0, slash + 1) : ''
+    rel = dir + clean
+  }
+  if (!rel) return undefined
+  const parts: string[] = []
+  for (const seg of rel.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (!parts.length) return undefined
+      parts.pop()
+    } else parts.push(seg)
+  }
+  return parts.length ? parts.join('/') : undefined
+}
+
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value).replace(/<\//g, '<\\/')
+}
+
+export function buildAndroidWebViewBridge(id: number, nonce: string, interfaces: readonly string[], url: string): string {
+  const safeNonce = safeJsonForScript(nonce)
+  const safeIfaces = safeJsonForScript([...interfaces])
+  const safeUrl = safeJsonForScript(url || 'about:blank')
+  return `(function(){` +
+    `var ID=${Number(id)},NONCE=${safeNonce},URL=${safeUrl};` +
+    `function makeIface(name){` +
+      `return new Proxy(Object.create(null),{` +
+        `get:function(_t,prop){` +
+          `if(typeof prop!=='string'||prop==='then'||prop==='toJSON')return undefined;` +
+          `return function(){` +
+            `var args=[];` +
+            `for(var i=0;i<arguments.length;i++){` +
+              `var a=arguments[i];` +
+              `if(a===null||a===undefined)args.push(null);` +
+              `else if(typeof a==='string'||typeof a==='number'||typeof a==='boolean')args.push(a);` +
+              `else args.push(String(a));` +
+            `}` +
+            `window.parent.postMessage({__webSimAndroidWV:true,kind:'rpc',id:ID,nonce:NONCE,iface:name,method:prop,args:args},'*');` +
+          `};` +
+        `}` +
+      `});` +
+    `}` +
+    `function install(names){` +
+      `for(var i=0;i<names.length;i++){try{window[names[i]]=makeIface(names[i]);}catch(_){}}` +
+    `}` +
+    `install(${safeIfaces});` +
+    `window.addEventListener('message',function(ev){` +
+      `var d=ev&&ev.data;` +
+      `if(!d||d.nonce!==NONCE||d.id!==ID)return;` +
+      `if(d.__webSimAndroidWVIfaces===true){` +
+        `if(d.add&&d.name){try{window[d.name]=makeIface(d.name);}catch(_){}}` +
+        `else if(!d.add&&d.name){try{delete window[d.name];}catch(_){}}` +
+        `return;` +
+      `}` +
+      `if(d.__webSimAndroidWVEval!==true)return;` +
+      `var json='null';` +
+      `try{` +
+        `var res=(0,eval)(String(d.script));` +
+        `if(res!==undefined){try{var s=JSON.stringify(res);json=s===undefined?'null':s;}catch(_){json='null';}}` +
+      `}catch(_){json='null';}` +
+      `window.parent.postMessage({__webSimAndroidWV:true,kind:'evalResult',id:ID,nonce:NONCE,evalId:d.evalId,value:json},'*');` +
+    `});` +
+    `window.addEventListener('DOMContentLoaded',function(){` +
+      `window.parent.postMessage({__webSimAndroidWV:true,kind:'meta',id:ID,nonce:NONCE,title:document.title||'',progress:50},'*');` +
+    `});` +
+    `window.addEventListener('load',function(){` +
+      `window.parent.postMessage({__webSimAndroidWV:true,kind:'finish',id:ID,nonce:NONCE,title:document.title||'',url:URL},'*');` +
+    `});` +
+  `})();`
+}
+
+export function resolveAndroidWebViewDocument(
+  html: string,
+  baseUrl: string,
+  readAssetFn: ((path: string) => Uint8Array | undefined) | undefined,
+  options: { id: number; nonce: string; interfaces: readonly string[]; url?: string },
+): string {
+  let remaining = MAX_WEBVIEW_TOTAL_INLINED
+  let out = html
+  if (readAssetFn) {
+    out = out.replace(
+      /<script\b([^>]*?)\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))([^>]*)>\s*<\/script>/gi,
+      (full, pre, q1, q2, q3, post) => {
+        const src = q1 ?? q2 ?? q3 ?? ''
+        const path = resolveAndroidAssetPath(src, baseUrl)
+        if (!path) return full
+        const bytes = readAssetFn(path)
+        if (!bytes || bytes.byteLength > MAX_WEBVIEW_ASSET_BYTES || bytes.byteLength > remaining) return full
+        remaining -= bytes.byteLength
+        const code = utf8Decoder.decode(bytes).replace(/<\/script/gi, '<\\/script')
+        const attrs = (pre + post).trim()
+        return `<script${attrs ? ' ' + attrs : ''}>${code}</script>`
+      },
+    )
+    out = out.replace(/<link\b([^>]*?)>/gi, (full, attrs) => {
+      if (!/\brel\s*=\s*(?:"stylesheet"|'stylesheet'|stylesheet\b)/i.test(attrs)) return full
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs)
+      if (!hrefMatch) return full
+      const href = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? ''
+      const path = resolveAndroidAssetPath(href, baseUrl)
+      if (!path) return full
+      const bytes = readAssetFn(path)
+      if (!bytes || bytes.byteLength > MAX_WEBVIEW_ASSET_BYTES || bytes.byteLength > remaining) return full
+      remaining -= bytes.byteLength
+      const cssText = utf8Decoder.decode(bytes).replace(/<\/style/gi, '<\\/style')
+      return `<style>${cssText}</style>`
+    })
+    out = out.replace(
+      /<img\b([^>]*?)\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))([^>]*)>/gi,
+      (full, pre, q1, q2, q3, post) => {
+        const src = q1 ?? q2 ?? q3 ?? ''
+        const path = resolveAndroidAssetPath(src, baseUrl)
+        if (!path) return full
+        const bytes = readAssetFn(path)
+        if (!bytes || bytes.byteLength > 1048576 || bytes.byteLength > remaining) return full
+        remaining -= bytes.byteLength
+        const dataUri = `data:${assetMime(path)};base64,${bytesToBase64(bytes)}`
+        return `<img${pre} src="${dataUri}"${post}>`
+      },
+    )
+  }
+  const bridge = `<script>${buildAndroidWebViewBridge(options.id, options.nonce, options.interfaces, options.url || baseUrl || 'about:blank')}</script>`
+  if (/<head\b[^>]*>/i.test(out)) {
+    return out.replace(/<head\b[^>]*>/i, m => m + bridge)
+  }
+  if (/<html\b[^>]*>/i.test(out)) {
+    return out.replace(/<html\b[^>]*>/i, m => m + `<head>${bridge}</head>`)
+  }
+  return `<!doctype html><html><head>${bridge}</head><body>${out}</body></html>`
+}
+
+function webViewNonce(): string {
+  const bytes = new Uint8Array(12)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
 
 let nextFontSet = 0
 const dexHost = makeDexHost()
@@ -34,8 +214,8 @@ function css(argb:number) {
 const sharedRadii = { x: 0, y: 0 }
 class CanvasTracker {
   font:string|undefined
-  fillStyle:string|CanvasGradient|undefined
-  strokeStyle:string|CanvasGradient|undefined
+  fillStyle:string|CanvasGradient|CanvasPattern|undefined
+  strokeStyle:string|CanvasGradient|CanvasPattern|undefined
   lineWidth:number|undefined
   miterLimit:number|undefined
   lineCap:CanvasLineCap|undefined
@@ -53,8 +233,8 @@ class CanvasTracker {
   private sp = 0
   private sNative:boolean[] = []
   private sFont:(string|undefined)[] = []
-  private sFill:(string|CanvasGradient|undefined)[] = []
-  private sStroke:(string|CanvasGradient|undefined)[] = []
+  private sFill:(string|CanvasGradient|CanvasPattern|undefined)[] = []
+  private sStroke:(string|CanvasGradient|CanvasPattern|undefined)[] = []
   private sLw:(number|undefined)[] = []
   private sMl:(number|undefined)[] = []
   private sLc:(CanvasLineCap|undefined)[] = []
@@ -218,8 +398,8 @@ class CanvasTracker {
     this.appValid = this.txValid = this.txPending = false
   }
   setFont(v:string) { if (this.font !== v) { this.ctx.font = v; this.font = v } }
-  setFill(v:string|CanvasGradient) { if (this.fillStyle !== v) { this.ctx.fillStyle = v; this.fillStyle = v } }
-  setStroke(v:string|CanvasGradient) { if (this.strokeStyle !== v) { this.ctx.strokeStyle = v; this.strokeStyle = v } }
+  setFill(v:string|CanvasGradient|CanvasPattern) { if (this.fillStyle !== v) { this.ctx.fillStyle = v; this.fillStyle = v } }
+  setStroke(v:string|CanvasGradient|CanvasPattern) { if (this.strokeStyle !== v) { this.ctx.strokeStyle = v; this.strokeStyle = v } }
   setLineWidth(v:number) { if (this.lineWidth !== v) { this.ctx.lineWidth = v; this.lineWidth = v } }
   setMiterLimit(v:number) { if (this.miterLimit !== v) { this.ctx.miterLimit = v; this.miterLimit = v } }
   setLineCap(v:CanvasLineCap) { if (this.lineCap !== v) { this.ctx.lineCap = v; this.lineCap = v } }
@@ -239,7 +419,7 @@ const cleanCanvases = new WeakSet<HTMLCanvasElement>()
 // A task runs its own bounded Oil/Wasm VM. Paint uses logical points,
 // while the Android view hierarchy and the Session API use native pixels.
 export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resources?:Awaited<ReturnType<typeof apkProgram>>['resources'],
-  preferences?:Parameters<typeof openDex>[5] & {dispose?:()=>Promise<void>}): Session {
+  preferences?:Parameters<typeof openDex>[5] & {clear?:()=>Promise<void>, dispose?:()=>Promise<void>}): Session {
   const surface = document.createElement('canvas')
   surface.setAttribute('aria-label', launch.app.title + ' on Android')
   let display = launch.display
@@ -339,7 +519,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
   const images = new Map<number,HTMLCanvasElement>()
   const rasterDepth = new Map<number,number>()
   const offscreenPool: HTMLCanvasElement[] = []
-  const layerStack: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, state: CanvasTracker, parent: CanvasRenderingContext2D, parentState: CanvasTracker, bx: number, by: number, bw: number, bh: number, full: boolean, sigma: number, clamp: boolean }[] = []
+  type LayerEntry = {
+    canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, state: CanvasTracker,
+    parent: CanvasRenderingContext2D, parentState: CanvasTracker,
+    bx: number, by: number, bw: number, bh: number, full: boolean,
+    sigma: number, clamp: boolean, layerAlpha: number, layerBlend: number,
+  }
+  const layerStack: LayerEntry[] = []
+  const bitmapLayers = new Map<number, LayerEntry[]>()
   let blurSource:HTMLCanvasElement | undefined
   let blurPixels = 0
   // CSS blur takes a standard deviation in panel pixels. For CLAMP, extend
@@ -379,9 +566,12 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     for (const layer of offscreenPool) layer.width = layer.height = 0
     offscreenPool.length = 0
     layerStack.length = 0
+    bitmapLayers.clear()
   }
   let tintLayer:HTMLCanvasElement | undefined
   let tintedSource:HTMLCanvasElement | undefined, tintMode = 0, tintColor = 0
+  type PixelColorFilter = { kind:'lighting', mul:number, add:number } | { kind:'matrix', m:Float32Array }
+  let activeColorFilter: PixelColorFilter | undefined
   function tinted(image:HTMLCanvasElement,mode:number,color:number,immutable:boolean) {
     if (mode === 2) return image
     const op = dexHost.compositor(mode) as GlobalCompositeOperation | ''
@@ -401,33 +591,166 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     tintColor = color
     return layer
   }
+  function filteredBitmap(image:HTMLCanvasElement, filter:PixelColorFilter) {
+    const layer = tintLayer ??= document.createElement('canvas')
+    if (layer.width !== image.width) layer.width = image.width
+    if (layer.height !== image.height) layer.height = image.height
+    const ctx = layer.getContext('2d')!
+    ctx.globalCompositeOperation = 'copy'
+    ctx.drawImage(image, 0, 0)
+    if (typeof ctx.getImageData === 'function' && typeof ctx.putImageData === 'function') {
+      const frame = ctx.getImageData(0, 0, layer.width, layer.height)
+      const d = frame.data
+      if (filter.kind === 'lighting') {
+        const mr = (filter.mul >>> 16) & 255, mg = (filter.mul >>> 8) & 255, mb = filter.mul & 255
+        const ar = (filter.add >>> 16) & 255, ag = (filter.add >>> 8) & 255, ab = filter.add & 255
+        for (let i = 0; i < d.length; i += 4) {
+          d[i] = Math.min(255, ((d[i] * mr + 127) / 255 | 0) + ar)
+          d[i + 1] = Math.min(255, ((d[i + 1] * mg + 127) / 255 | 0) + ag)
+          d[i + 2] = Math.min(255, ((d[i + 2] * mb + 127) / 255 | 0) + ab)
+        }
+      } else {
+        const m = filter.m
+        for (let i = 0; i < d.length; i += 4) {
+          const r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3]
+          d[i] = Math.max(0, Math.min(255, Math.round(m[0]*r + m[1]*g + m[2]*b + m[3]*a + m[4])))
+          d[i + 1] = Math.max(0, Math.min(255, Math.round(m[5]*r + m[6]*g + m[7]*b + m[8]*a + m[9])))
+          d[i + 2] = Math.max(0, Math.min(255, Math.round(m[10]*r + m[11]*g + m[12]*b + m[13]*a + m[14])))
+          d[i + 3] = Math.max(0, Math.min(255, Math.round(m[15]*r + m[16]*g + m[17]*b + m[18]*a + m[19])))
+        }
+      }
+      ctx.putImageData(frame, 0, 0)
+    }
+    tintedSource = undefined
+    return layer
+  }
   let activeBlend = 0
-  let activeGradient: CanvasGradient | undefined
+  let activeBrush: CanvasGradient | CanvasPattern | undefined
+  let activeBrushAlpha = 1
+  let activeShaderMatrix: number[] | undefined
+  let activeDash: { intervals: number[], offset: number } | undefined
+  function pushOffscreenLayer(output: HTMLCanvasElement, ctx: CanvasRenderingContext2D, st: CanvasTracker,
+    stack: LayerEntry[], bx: number, by: number, bw: number, bh: number, full: boolean,
+    sigma: number, clamp: boolean, layerAlpha: number, layerBlend: number) {
+    const lc = offscreenPool.pop() ?? document.createElement('canvas')
+    const resized = lc.width !== output.width || lc.height !== output.height
+    if (lc.width !== output.width) lc.width = output.width
+    if (lc.height !== output.height) lc.height = output.height
+    const lctx = lc.getContext('2d')!
+    const lst = trackerFor(lctx)
+    lst.reset()
+    if (resized) cleanCanvases.add(lc)
+    const m = ctx.getTransform()
+    lctx.setTransform(1,0,0,1,0,0)
+    lctx.globalCompositeOperation = 'source-over'
+    lctx.globalAlpha = 1
+    if (!cleanCanvases.has(lc)) {
+      lctx.clearRect(0,0,lc.width,lc.height)
+      cleanCanvases.add(lc)
+    }
+    lst.saveNative()
+    if (!full) {
+      lctx.beginPath()
+      lctx.rect(bx, by, bw, bh)
+      lctx.clip()
+    }
+    lctx.setTransform(m)
+    lst.markTransformUnknown()
+    stack.push({ canvas: lc, ctx: lctx, state: lst, parent: ctx, parentState: st, bx, by, bw, bh, full, sigma, clamp, layerAlpha, layerBlend })
+  }
+  function popOffscreenLayer(stack: LayerEntry[]) {
+    const layer = stack.pop()
+    if (!layer) return
+    layer.state.restore()
+    const needsNative = !!layer.sigma || layer.layerBlend !== 3 || layer.layerAlpha < 1
+    if (needsNative) layer.parentState.saveNative()
+    else layer.parentState.save()
+    try {
+      layer.parentState.setTransformImmediate(1,0,0,1,0,0)
+      if (layer.layerBlend !== 2 && layer.layerAlpha > 0) {
+        if (layer.layerAlpha < 1) layer.parentState.mulAlpha(layer.layerAlpha)
+        if (layer.layerBlend === 0) {
+          layer.parent.globalCompositeOperation = 'destination-out'
+          layer.parentState.setAlpha(1)
+        } else if (layer.layerBlend !== 3) {
+          const op = dexHost.compositor(layer.layerBlend) as GlobalCompositeOperation | ''
+          if (op) layer.parent.globalCompositeOperation = op
+        }
+        if (layer.sigma) drawBlur(layer)
+        else if (layer.full) layer.parent.drawImage(layer.canvas,0,0)
+        else if (layer.bw > 0 && layer.bh > 0) {
+          layer.parent.drawImage(layer.canvas,layer.bx,layer.by,layer.bw,layer.bh,layer.bx,layer.by,layer.bw,layer.bh)
+        }
+      }
+    } finally {
+      layer.ctx.setTransform(1,0,0,1,0,0)
+      layer.ctx.clearRect(layer.bx,layer.by,layer.bw,layer.bh)
+      cleanCanvases.add(layer.canvas)
+      layer.parentState.restore()
+      offscreenPool.push(layer.canvas)
+    }
+  }
   function runOp(code:number,w:Uint32Array,f:Float32Array,p:number,text:string,target:number) {
     const output = target ? images.get(target) : surface
     if (!output) throw new Error('Android drawing target is unavailable.')
-    const topLayer = !target && layerStack.length ? layerStack[layerStack.length - 1] : undefined
-    const ctx = target ? output.getContext('2d')! : (topLayer ? topLayer.ctx : paint.ctx)
-    const st = target ? trackerFor(ctx) : (topLayer ? topLayer.state : mainState)
+    const stack = target ? bitmapLayers.get(target) : layerStack
+    const topLayer = stack?.length ? stack[stack.length - 1] : undefined
+    const ctx = topLayer ? topLayer.ctx : (target ? output.getContext('2d')! : paint.ctx)
+    const st = topLayer ? topLayer.state : (target ? trackerFor(ctx) : mainState)
+    if (code === 64) {
+      if (typeof document !== 'undefined') {
+        st.flushTx()
+        const flags = w[p+4] >>> 0
+        const alpha = (flags & 255) / 255
+        const blend = (flags >>> 8) & 255
+        const hasBounds = (flags & 65536) !== 0
+        let bx = 0, by = 0, bw = output.width, bh = output.height, full = true
+        if (hasBounds && output.width > 0 && output.height > 0) {
+          const m = ctx.getTransform()
+          const l = f[p], t = f[p+1], r = f[p+2], b = f[p+3]
+          const x0 = m.a * l + m.c * t + m.e, y0 = m.b * l + m.d * t + m.f
+          const x1 = m.a * r + m.c * t + m.e, y1 = m.b * r + m.d * t + m.f
+          const x2 = m.a * l + m.c * b + m.e, y2 = m.b * l + m.d * b + m.f
+          const x3 = m.a * r + m.c * b + m.e, y3 = m.b * r + m.d * b + m.f
+          const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)))
+          const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)))
+          const maxX = Math.min(output.width, Math.ceil(Math.max(x0, x1, x2, x3)))
+          const maxY = Math.min(output.height, Math.ceil(Math.max(y0, y1, y2, y3)))
+          bx = minX; by = minY
+          bw = Math.max(0, maxX - minX); bh = Math.max(0, maxY - minY)
+          full = false
+        }
+        let targetStack = stack
+        if (!targetStack) { targetStack = []; bitmapLayers.set(target, targetStack) }
+        pushOffscreenLayer(output, ctx, st, targetStack, bx, by, bw, bh, full, 0, false, alpha, blend)
+      }
+      return
+    }
+    if (code === 65) {
+      if (stack?.length) popOffscreenLayer(stack)
+      return
+    }
+    if (code === 66) {
+      activeColorFilter = { kind: 'lighting', mul: w[p] >>> 0, add: w[p + 1] >>> 0 }
+      return
+    }
+    if (code === 67) {
+      const m = new Float32Array(20)
+      for (let i = 0; i < 20; i++) m[i] = f[p + i]
+      activeColorFilter = { kind: 'matrix', m }
+      return
+    }
     if (!target && code === 28) {
       if (typeof document !== 'undefined') {
         st.flushTx()
-        const lc = offscreenPool.pop() ?? document.createElement('canvas')
-        const resized = lc.width !== surface.width || lc.height !== surface.height
-        if (lc.width !== surface.width) lc.width = surface.width
-        if (lc.height !== surface.height) lc.height = surface.height
-        const lctx = lc.getContext('2d')!
-        const lst = trackerFor(lctx)
-        lst.reset()
-        if (resized) cleanCanvases.add(lc)
         const m = ctx.getTransform()
         const lw = f[p], lh = f[p+1], clipped = !!(w[p+2]&1), clamp = !!(w[p+2]&2)
         const radius = f[p+3]
         const scale = Math.max(Math.hypot(m.a,m.b),Math.hypot(m.c,m.d))
         const sigma = radius > 0 ? (radius / Math.sqrt(3) + 0.5) * scale : 0
         if (!Number.isFinite(sigma) || sigma > 192) throw new Error('Unsupported Android blur transform.')
-        let bx = 0, by = 0, bw = lc.width, bh = lc.height, full = true
-        if ((clipped || clamp) && lw > 0 && lh > 0 && lc.width > 0 && lc.height > 0) {
+        let bx = 0, by = 0, bw = output.width, bh = output.height, full = true
+        if ((clipped || clamp) && lw > 0 && lh > 0 && output.width > 0 && output.height > 0) {
           const x0 = m.e, y0 = m.f
           const x1 = m.a * lw + m.e, y1 = m.b * lw + m.f
           const x2 = m.c * lh + m.e, y2 = m.d * lh + m.f
@@ -435,64 +758,72 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
           const margin = clamp ? 0 : 2
           const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2, x3)) - margin)
           const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2, y3)) - margin)
-          const maxX = Math.min(lc.width, Math.ceil(Math.max(x0, x1, x2, x3)) + margin)
-          const maxY = Math.min(lc.height, Math.ceil(Math.max(y0, y1, y2, y3)) + margin)
+          const maxX = Math.min(output.width, Math.ceil(Math.max(x0, x1, x2, x3)) + margin)
+          const maxY = Math.min(output.height, Math.ceil(Math.max(y0, y1, y2, y3)) + margin)
           bx = minX; by = minY
           bw = Math.max(0, maxX - minX); bh = Math.max(0, maxY - minY)
           full = false
         }
-        lctx.setTransform(1,0,0,1,0,0)
-        lctx.globalCompositeOperation = 'source-over'
-        lctx.globalAlpha = 1
-        if (!cleanCanvases.has(lc)) {
-          lctx.clearRect(0,0,lc.width,lc.height)
-          cleanCanvases.add(lc)
-        }
-        lst.saveNative()
-        if (!full) {
-          lctx.beginPath()
-          lctx.rect(bx, by, bw, bh)
-          lctx.clip()
-        }
-        lctx.setTransform(m)
-        lst.markTransformUnknown()
-        layerStack.push({ canvas: lc, ctx: lctx, state: lst, parent: ctx, parentState: st, bx, by, bw, bh, full, sigma, clamp })
+        pushOffscreenLayer(output, ctx, st, layerStack, bx, by, bw, bh, full, sigma, clamp, 1, 3)
       }
       return
     }
     if (!target && code === 29) {
-      const layer = layerStack.pop()
-      if (layer) {
-        layer.state.restore()
-        if (layer.sigma) layer.parentState.saveNative()
-        else layer.parentState.save()
-        try {
-          layer.parentState.setTransformImmediate(1,0,0,1,0,0)
-          if (layer.sigma) drawBlur(layer)
-          else if (layer.full) layer.parent.drawImage(layer.canvas,0,0)
-          else if (layer.bw > 0 && layer.bh > 0) {
-            layer.parent.drawImage(layer.canvas,layer.bx,layer.by,layer.bw,layer.bh,layer.bx,layer.by,layer.bw,layer.bh)
-          }
-        } finally {
-          layer.ctx.setTransform(1,0,0,1,0,0)
-          layer.ctx.clearRect(layer.bx,layer.by,layer.bw,layer.bh)
-          cleanCanvases.add(layer.canvas)
-          layer.parentState.restore()
-          offscreenPool.push(layer.canvas)
-        }
-      }
+      popOffscreenLayer(layerStack)
+      return
+    }
+    if (code === 62) {
+      const count = w[p] & 255
+      const append = (w[p] & 256) !== 0
+      if (!append || !activeDash) activeDash = { intervals: [], offset: f[p+1] }
+      for (let i = 0; i < count; i++) activeDash.intervals.push(f[p+2+i])
+      return
+    }
+    if (code === 63) {
+      activeShaderMatrix = [f[p], f[p+1], f[p+2], f[p+3], f[p+4], f[p+5]]
       return
     }
     if (code === 27) {
-      activeGradient = undefined
+      activeBrush = undefined
+      activeBrushAlpha = 1
+      const lm = activeShaderMatrix
+      activeShaderMatrix = undefined
       const kind = w[p+4] & 255
       const count = (w[p+4] >>> 8) & 15
       const alpha = w[p+5] & 255
-      if (count >= 2 && ((kind === 1 && typeof ctx.createLinearGradient === 'function') ||
-          (kind === 2 && typeof ctx.createRadialGradient === 'function'))) {
-        const g = kind === 1
-          ? ctx.createLinearGradient(f[p],f[p+1],f[p+2],f[p+3])
-          : ctx.createRadialGradient(f[p],f[p+1],0,f[p],f[p+1],Math.max(0.001,f[p+2]))
+      const tx = (px:number, py:number) => lm ? lm[0]*px + lm[2]*py + lm[4] : px
+      const ty = (px:number, py:number) => lm ? lm[1]*px + lm[3]*py + lm[5] : py
+      if (kind === 4) {
+        const source = images.get(w[p])
+        if (source && typeof ctx.createPattern === 'function') {
+          const tileX = w[p+2], tileY = w[p+3]
+          const rep = tileX && tileY ? 'repeat' : tileX ? 'repeat-x' : tileY ? 'repeat-y' : 'no-repeat'
+          const pat = ctx.createPattern(source, rep)
+          if (pat) {
+            if (lm && typeof pat.setTransform === 'function' && typeof DOMMatrix !== 'undefined') {
+              pat.setTransform(new DOMMatrix(lm))
+            }
+            activeBrush = pat
+            activeBrushAlpha = alpha / 255
+          }
+        }
+        return
+      }
+      if (count >= 2 && (
+          (kind === 1 && typeof ctx.createLinearGradient === 'function') ||
+          (kind === 2 && typeof ctx.createRadialGradient === 'function') ||
+          (kind === 3 && typeof ctx.createConicGradient === 'function'))) {
+        let g: CanvasGradient
+        if (kind === 1) {
+          g = ctx.createLinearGradient(tx(f[p],f[p+1]),ty(f[p],f[p+1]),tx(f[p+2],f[p+3]),ty(f[p+2],f[p+3]))
+        } else if (kind === 2) {
+          const scale = lm ? Math.max(0.001, Math.hypot(lm[0], lm[1])) : 1
+          const cx = tx(f[p],f[p+1]), cy = ty(f[p],f[p+1])
+          g = ctx.createRadialGradient(cx,cy,0,cx,cy,Math.max(0.001,f[p+2]*scale))
+        } else {
+          const angle = lm ? Math.atan2(lm[1], lm[0]) : 0
+          g = ctx.createConicGradient(angle,tx(f[p],f[p+1]),ty(f[p],f[p+1]))
+        }
         for (let i = 0; i < count; i++) {
           const pos = Math.min(1,Math.max(0,Number.isFinite(f[p+6+i*2]) ? f[p+6+i*2] : i/(count-1)))
           const argb = w[p+7+i*2] >>> 0
@@ -500,7 +831,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
           const ma = ((sa * alpha + 127) / 255) | 0
           g.addColorStop(pos,css(((ma << 24) | (argb & 0xffffff)) >>> 0))
         }
-        activeGradient = g
+        activeBrush = g
       }
       return
     }
@@ -630,11 +961,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     if (code === 24) { st.ensureNativeSave(); st.flushTx(); finishPath(ctx,w[p],true,!!w[p+1],0); return }
     const x=f[p], y=f[p+1], width=f[p+2]-x, height=f[p+3]-y
     if (code === 20) {
+      const cf = activeColorFilter
+      activeColorFilter = undefined
       const source = images.get(w[p+8])
       if (!source) throw new Error('Android bitmap is unavailable.')
       if (w[p+13] === 1) return
       st.flushTx()
-      const image = w[p+13] ? tinted(source,w[p+13]-1,w[p+12],w[p+8] <= 256) : source
+      const image = w[p+13] ? tinted(source,w[p+13]-1,w[p+12],w[p+8] <= 256)
+        : (cf ? filteredBitmap(source, cf) : source)
       const prevSmooth = ctx.imageSmoothingEnabled
       const wantSmooth = !!w[p+10]
       const prevAlpha = st.alpha
@@ -675,8 +1009,12 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       st.shadowOn = false
     }
     const color = css(w[p+8])
-    const brush:string|CanvasGradient = activeGradient ?? color
-    activeGradient = undefined
+    const brush:string|CanvasGradient|CanvasPattern = activeBrush ?? color
+    const brushAlpha = activeBrush ? activeBrushAlpha : 1
+    activeBrush = undefined
+    activeBrushAlpha = 1
+    const dash = activeDash
+    activeDash = undefined
     if (code === 6) {
       st.setFill(color)
       st.saveNative()
@@ -686,10 +1024,13 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       return
     }
     const style = w[p+9]
+    const prevBrushAlpha = st.alpha
+    if (brushAlpha !== 1) st.mulAlpha(brushAlpha)
+    try {
     if (code === 7 && style === 0 && !target) {
       if (width>0 && height>0) {
         st.flushTx()
-        if (activeBlend === 38 || activeBlend === 37 || activeBlend === 39 || activeBlend === 42) {
+        if (!topLayer && (activeBlend === 38 || activeBlend === 37 || activeBlend === 39 || activeBlend === 42)) {
           st.saveNative()
           ctx.beginPath()
           ctx.rect(x,y,width,height)
@@ -707,6 +1048,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     st.flushTx()
     const fills = style !== 1 || code === 13 || (code === 12 && (w[p+19] & 24) !== 0)
     const strokes = style !== 0 || code === 10
+    const dashed = !!(dash && strokes && typeof ctx.setLineDash === 'function')
     if (fills) st.setFill(brush)
     if (strokes) {
       st.setStroke(brush)
@@ -714,7 +1056,9 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       st.setMiterLimit(f[p+11]>0 ? f[p+11] : 1)
       st.setLineCap(caps[w[p+12]])
       st.setLineJoin(joins[w[p+13]])
+      if (dashed) { ctx.setLineDash(dash!.intervals); ctx.lineDashOffset = dash!.offset }
     }
+    try {
     if (code === 23) { finishPath(ctx,w[p],false,false,style); return }
     if (code === 12) {
       const fontSize = f[p+14]
@@ -792,6 +1136,12 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     }
     if (style !== 1) ctx.fill()
     if (style !== 0) ctx.stroke()
+    } finally {
+      if (dashed) { ctx.setLineDash([]); ctx.lineDashOffset = 0 }
+    }
+    } finally {
+      if (brushAlpha !== 1) st.setAlpha(prevBrushAlpha)
+    }
   }
   const canvas:Parameters<typeof openDex>[2] = {
     font(id,bytes,w,slant) {
@@ -944,12 +1294,174 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     prompt?.dispatchEvent(new Event('cancel',{cancelable:true}))
     prompt=undefined
   }
+  const hasWebViewHost = typeof window !== 'undefined' && typeof window.addEventListener === 'function' &&
+    typeof document !== 'undefined' && typeof document.createElement === 'function'
+  type WebViewFrame = {
+    iframe: HTMLIFrameElement
+    nonce: string
+    loaded: boolean
+    url: string
+    docKey: string
+  }
+  const webViewFrames = new Map<number, WebViewFrame>()
+  const pendingWebViewEvals = new Map<number, Array<{ evalId: number, script: string }>>()
+  const readApkAsset = (path: string) => resources ? readAsset(resources.source, path) : undefined
+  function postToWebView(entry: WebViewFrame, packet: unknown) {
+    const win = entry.iframe.contentWindow
+    if (win && typeof win.postMessage === 'function') win.postMessage(packet, '*')
+  }
+  function flushWebViewEvals(id: number, entry: WebViewFrame) {
+    if (!entry.loaded) return
+    const list = pendingWebViewEvals.get(id)
+    if (!list?.length) return
+    pendingWebViewEvals.delete(id)
+    for (const item of list) {
+      postToWebView(entry, {
+        __webSimAndroidWVEval: true, id, nonce: entry.nonce, evalId: item.evalId, script: item.script,
+      })
+    }
+  }
+  function removeWebViewFrame(id: number) {
+    const entry = webViewFrames.get(id)
+    if (!entry) return
+    webViewFrames.delete(id)
+    pendingWebViewEvals.delete(id)
+    if (typeof entry.iframe.remove === 'function') entry.iframe.remove()
+    else entry.iframe.parentNode?.removeChild?.(entry.iframe)
+  }
+  function clearWebViews() {
+    for (const id of [...webViewFrames.keys()]) removeWebViewFrame(id)
+    pendingWebViewEvals.clear()
+  }
+  const onWebViewMessage = (me: MessageEvent) => {
+    if (disposed || failed) return
+    const d = me?.data
+    if (!d || d.__webSimAndroidWV !== true || typeof d.id !== 'number') return
+    const entry = webViewFrames.get(d.id)
+    if (!entry || d.nonce !== entry.nonce) return
+    if (entry.iframe.contentWindow && me.source && me.source !== entry.iframe.contentWindow) return
+    if (d.kind === 'finish') {
+      entry.loaded = true
+      flushWebViewEvals(d.id, entry)
+      if (typeof d.title === 'string' && d.title) {
+        update(() => guest.webviewMeta(d.id, d.title, 100))
+      }
+      update(() => guest.webviewPageFinished(d.id, typeof d.url === 'string' ? d.url : entry.url))
+    } else if (d.kind === 'meta') {
+      update(() => guest.webviewMeta(d.id, typeof d.title === 'string' ? d.title : '', typeof d.progress === 'number' ? d.progress : 50))
+    } else if (d.kind === 'evalResult' && typeof d.evalId === 'number') {
+      update(() => guest.webviewEvalResult(d.evalId, typeof d.value === 'string' ? d.value : 'null'))
+    } else if (d.kind === 'rpc' && typeof d.iface === 'string' && typeof d.method === 'string') {
+      const args = Array.isArray(d.args) ? d.args : []
+      update(() => guest.webviewInvokeInterface(d.id, d.iface, d.method, args))
+    }
+  }
+  if (hasWebViewHost) window.addEventListener('message', onWebViewMessage)
+  function syncWebViews() {
+    if (!hasWebViewHost || disposed || failed) return
+    const list = guest.webviews()
+    const liveIds = new Set<number>()
+    const overlayBlocking = paused || !!prompt || picker.visible()
+    for (const wv of list) {
+      liveIds.add(wv.id)
+      let entry = webViewFrames.get(wv.id)
+      if (!entry) {
+        const iframe = document.createElement('iframe')
+        iframe.setAttribute('sandbox', 'allow-scripts')
+        iframe.setAttribute('data-webview-id', String(wv.id))
+        iframe.className = 'android-webview-frame'
+        Object.assign(iframe.style, {
+          position: 'absolute', border: '0', boxSizing: 'border-box',
+        })
+        if (typeof launch.mount.appendChild === 'function') launch.mount.appendChild(iframe)
+        else launch.mount.append?.(iframe)
+        entry = { iframe, nonce: webViewNonce(), loaded: false, url: wv.url || 'about:blank', docKey: '' }
+        webViewFrames.set(wv.id, entry)
+      }
+      const visible = wv.visible && wv.width > 0 && wv.height > 0 && !overlayBlocking
+      if (visible) {
+        const px = Math.max(1, display.px), py = Math.max(1, display.py)
+        Object.assign(entry.iframe.style, {
+          left: (wv.x / px * 100) + '%',
+          top: (wv.y / py * 100) + '%',
+          width: (wv.width / px * 100) + '%',
+          height: (wv.height / py * 100) + '%',
+          visibility: 'visible',
+          pointerEvents: 'auto',
+          opacity: '1',
+          zIndex: '2',
+        })
+        entry.iframe.setAttribute?.('aria-hidden', 'false')
+      } else {
+        Object.assign(entry.iframe.style, {
+          left: '0',
+          top: '0',
+          width: '360px',
+          height: '240px',
+          visibility: 'hidden',
+          pointerEvents: 'none',
+          opacity: '0',
+          zIndex: '-1',
+        })
+        entry.iframe.setAttribute?.('aria-hidden', 'true')
+      }
+      entry.iframe.style.background = wv.background ? css(wv.background) : (hardware.dark ? '#121212' : '#ffffff')
+      const docKey = `${wv.revision}\0${wv.url}\0${wv.baseUrl}\0${wv.html.length}`
+      if (docKey !== entry.docKey && (wv.html || wv.url)) {
+        entry.docKey = docKey
+        entry.url = wv.url || 'about:blank'
+        entry.loaded = false
+        let html = wv.html
+        let baseUrl = wv.baseUrl
+        if (!html && wv.url.startsWith('file:///android_asset/')) {
+          const assetPath = resolveAndroidAssetPath(wv.url, '')
+          const bytes = assetPath ? readApkAsset(assetPath) : undefined
+          if (bytes) {
+            html = utf8Decoder.decode(bytes)
+            baseUrl = wv.url
+          }
+        }
+        if (html || wv.url === 'about:blank' || wv.url.startsWith('file:///android_asset/')) {
+          const doc = resolveAndroidWebViewDocument(html || '', baseUrl, readApkAsset, {
+            id: wv.id, nonce: entry.nonce, interfaces: wv.interfaces, url: entry.url,
+          })
+          entry.iframe.removeAttribute?.('src')
+          entry.iframe.srcdoc = doc
+        } else if (/^https?:\/\//i.test(wv.url)) {
+          entry.iframe.removeAttribute?.('srcdoc')
+          entry.iframe.src = wv.url
+        }
+      }
+    }
+    for (const id of [...webViewFrames.keys()]) {
+      if (!liveIds.has(id)) removeWebViewFrame(id)
+    }
+  }
+  const canDecodeWebP = typeof createImageBitmap === 'function' && typeof Blob === 'function'
+  function decodeWebP(id: number, bytes: Uint8Array, w: number, h: number): boolean {
+    if (!canDecodeWebP) return false
+    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'image/webp' })
+    void createImageBitmap(blob).then(bitmap => {
+      try {
+        if (disposed || failed) return
+        const layer = images.get(id)
+        if (!layer) return
+        const ctx = layer.getContext('2d')
+        if (!ctx) return
+        ctx.clearRect(0, 0, w, h)
+        ctx.drawImage(bitmap, 0, 0, w, h)
+        if (!paused) update(() => true)
+      } finally { bitmap.close() }
+    }, () => {})
+    return true
+  }
   function open() {
     // Oil applies the verified manifest and transport policy in one place.
     const network = typeof fetch === 'function' ? {
       profile:profileId(), log:launch.log, update:deliver, issuers:launch.androidIssuers,
       verifiedBaseConfig:resources?.verifiedBaseConfig, localHttp:resources?.localHttp,
     } : undefined
+    clearWebViews()
     releaseImages()
     tintLayer = tintedSource = undefined
     releaseFonts()
@@ -960,7 +1472,58 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       resourceFont:(id,index)=>resources && readResourceFont(resources.source,resources,id,index),
       resourceFile:id=>resources && readResourceFile(resources.source,resources,id),
       classResource:path=>resources && readClassResource(resources.source,path),
+      assetFile:path=>resources && readAsset(resources.source,path),
+      assetList:path=>resources ? listAssets(resources.source,path) : [],
       resourceXML:id=>resources && readResourceXML(resources.source,resources,id),
+      decodeWebP: canDecodeWebP ? decodeWebP : undefined,
+      media: {
+        vibrate(durationMs: number) {
+          if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return
+          try { navigator.vibrate(durationMs > 0 ? Math.min(5000, durationMs) : 0) } catch {}
+        },
+        audio(op: number, id: number, a: number, b: number) {
+          if (typeof AudioContext === 'undefined') return 0
+          if (op === 1 && id !== 0xffffffff && a > 0) {
+            try {
+              const ctx = new AudioContext()
+              const osc = ctx.createOscillator()
+              const gain = ctx.createGain()
+              osc.frequency.value = 440 + (id % 12) * 55
+              gain.gain.value = Math.max(0.01, Math.min(0.2, (b / 100) * 0.15))
+              osc.connect(gain).connect(ctx.destination)
+              const dur = Math.min(2, Math.max(0.02, a / 1000))
+              osc.start()
+              osc.stop(ctx.currentTime + dur)
+              osc.onended = () => { ctx.close().catch(() => {}) }
+            } catch {}
+          }
+          return 0
+        },
+      },
+      webview: hasWebViewHost ? {
+        load(id: number, op: number) {
+          if (op === 5) { removeWebViewFrame(id); return true }
+          if (op === 4) return true
+          return true
+        },
+        eval(id: number, evalId: number, script: string) {
+          const entry = webViewFrames.get(id)
+          if (entry?.loaded) {
+            postToWebView(entry, { __webSimAndroidWVEval: true, id, nonce: entry.nonce, evalId, script })
+          } else {
+            let q = pendingWebViewEvals.get(id)
+            if (!q) pendingWebViewEvals.set(id, q = [])
+            q.push({ evalId, script })
+          }
+          return true
+        },
+        jsInterface(id: number, add: boolean, name: string) {
+          const entry = webViewFrames.get(id)
+          if (entry?.loaded) {
+            postToWebView(entry, { __webSimAndroidWVIfaces: true, id, nonce: entry.nonce, add, name })
+          }
+        },
+      } : undefined,
       request:launch.request, post:launch.post,
       offerURL:(request,reply)=>{
         prompt=webRequest(launch.app.title,request,value=>{
@@ -969,6 +1532,12 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         })
       },
       pickerUnavailable:(reason:string)=>launch.notice(dexHost.picker_notice(reason)),
+      onClipboard(text:string) {
+        launch.log('android.clipboard.write', { text, length: text.length })
+      },
+      onShare(payload:{mime:string,title:string,text:string}) {
+        launch.log('android.share', payload)
+      },
       cancelNotification:launch.cancelNotification, update,
       isActive:()=>!disposed && !failed && !paused && (launch.isActive?.() ?? true),
     })
@@ -976,6 +1545,43 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
   let guest = open()
   const editor = dexEditor(launch.mount,dexHost,()=>guest,()=>display,update)
   const picker = dexPicker(launch.app.title,()=>guest,update,()=>launch.notice(dexHost.picker_notice('invalid')))
+  // The shell owns the authentication sheet. Announce each guest request
+  // once, and again after a mismatch because Android leaves it open.
+  let promptedAuth = 0
+  let authRetry:ReturnType<typeof setTimeout>|undefined
+  function stopAuthRetry() {
+    if (authRetry !== undefined) clearTimeout(authRetry)
+    authRetry = undefined
+  }
+  function syncAuth() {
+    const request = guest.pendingBiometric()
+    if ((request?.id ?? 0) === promptedAuth) return
+    stopAuthRetry()
+    if (promptedAuth && !request) launch.log('android.biometrics.dismiss',{id:promptedAuth})
+    promptedAuth = request?.id ?? 0
+    if (request) launch.log('android.biometrics.prompt',
+      {...request,reason:request.subtitle || request.description})
+  }
+  function closeAuth() {
+    stopAuthRetry()
+    if (promptedAuth) launch.log('android.biometrics.dismiss',{id:promptedAuth})
+    promptedAuth = 0
+  }
+  function authenticate(value?:string) {
+    let outcome:{ok?:boolean,matched?:boolean,cancelled?:boolean}
+    try { outcome = JSON.parse(value ?? '') } catch { return }
+    const result = outcome?.cancelled ? 'cancelled' : outcome?.matched ?? outcome?.ok ? 'matched' : 'failed'
+    update(()=>{
+      const id = guest.pendingBiometric()?.id
+      if (!id || !guest.biometricResult(id,result)) return false
+      if (result === 'failed' && guest.pendingBiometric()?.id === id) {
+        // Leave the shell time to show that the attempt failed.
+        stopAuthRetry()
+        authRetry = setTimeout(()=>{ if (!disposed && !failed && promptedAuth === id) { promptedAuth = 0; if (!paused && !busy()) syncAuth() } },1800)
+      } else promptedAuth = 0
+      return true
+    })
+  }
   let timer:ReturnType<typeof setTimeout>|undefined
   let frame:number|undefined, wakeAt = 0
   let channel:MessageChannel|undefined
@@ -1062,7 +1668,11 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     mainState = trackerFor(paint.ctx)
     mainState.reset()
     activeBlend = 0
-    activeGradient = undefined
+    activeBrush = undefined
+    activeBrushAlpha = 1
+    activeShaderMatrix = undefined
+    activeDash = undefined
+    activeColorFilter = undefined
     let statusInk:number
     try { statusInk = guest.render() }
     finally {
@@ -1072,6 +1682,15 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         cleanCanvases.delete(layer.canvas)
         offscreenPool.push(layer.canvas)
       }
+      for (const stack of bitmapLayers.values()) {
+        while (stack.length) {
+          const layer = stack.pop()!
+          layer.state.restore()
+          cleanCanvases.delete(layer.canvas)
+          offscreenPool.push(layer.canvas)
+        }
+      }
+      bitmapLayers.clear()
       while (scopes>0) { mainState.restore(); scopes-- }
       parentTransforms.length = 0
       paint.invalidate()
@@ -1080,12 +1699,22 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     inspection = paint.inspect()
     paint.controls.forEach((item,i)=>{ if (item.disabled) inspection.controls[i].disabled = true })
     status(paint,display,false,hardware,css(statusInk))
+    syncWebViews()
     launch.source()
     launch.frame()
   }
   function configure() {
+    guest.setLocale(hardware.locale)
+    guest.setTimeZone(hardware.timeZone)
+    guest.setHour24(hardware.hour24)
+    guest.setClock(hardware.clockMs)
+    guest.setLowPower(!!hardware.lowPower)
+    if (Number.isFinite(hardware.latitude) && Number.isFinite(hardware.longitude)) {
+      guest.setLocation(hardware.latitude, hardware.longitude)
+    }
+    guest.setBiometrics(!!hardware.biometricsEnrolled, hardware.biometricsResult)
     guest.reduceMotion(hardware.reduceMotion)
-    guest.connectivity(hardware.online && !hardware.airplane,hardware.wifi)
+    guest.connectivity(hardware.online && !hardware.airplane && hardware.networkProfile !== 'offline',hardware.wifi)
     guest.configure(display,hardware.dark,hardware.fontScale)
   }
   function update(action:()=>unknown,refocus=false) {
@@ -1118,9 +1747,11 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       }
     } catch (error) {
       failed = true
+      closeAuth()
       closeBrowser()
       picker.close()
       editor.close()
+      clearWebViews()
       guest.close()
       releaseFonts()
       launch.error(error instanceof Error ? error.message : String(error))
@@ -1133,14 +1764,16 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     const changed = action()
     held = guest.responsePending()
     if (held) return
-    if (guest.finished()) { closeBrowser(); picker.close(); editor.close(); if (!paused) launch.home(); return }
-    if (paused) { picker.close(); editor.close() }
+    if (guest.finished()) { closeAuth(); closeBrowser(); picker.close(); editor.close(); clearWebViews(); if (!paused) launch.home(); return }
+    if (paused) { picker.close(); editor.close(); syncWebViews() }
     else if (!inputs.length) {
       if (picker.sync()) editor.close()
       else editor.sync(refocus)
+      syncAuth()
     }
     else if (refocus) inputs[inputs.length-1].refocus = true
     if (changed !== false) draw()
+    else syncWebViews()
   }
   function configuration(value:string) {
     if (executing && !inputs.length) { pendingConfiguration = value; return }
@@ -1152,6 +1785,10 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       permissions = next.permissions
       guest.permissions(permissions)
     }
+    if (next.location && typeof next.location === 'object') {
+      next.latitude = next.location.latitude
+      next.longitude = next.location.longitude
+    }
     hardware = {...hardware,...next}
     configure()
   }
@@ -1161,9 +1798,11 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     held = false
     pendingConfiguration = undefined
     inputs.length = replies.length = 0
+    closeAuth()
     closeBrowser()
     picker.close()
     editor.close()
+    clearWebViews()
     if (!failed) {
       try { guest.destroy() }
       catch (error) { launch.log('activity.destroy',String(error)) }
@@ -1182,7 +1821,10 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     if (disposed || failed) return
     launch.ready()
     if (guest.finished()) launch.home()
-    else if (!paused && !busy() && picker.sync()) editor.close()
+    else if (!paused && !busy()) {
+      if (picker.sync()) editor.close()
+      syncAuth()
+    }
   })
   try {
     configure()
@@ -1195,6 +1837,7 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     closeBrowser()
     picker.close()
     editor.close()
+    clearWebViews()
     guest.close()
     releaseFonts()
     throw error
@@ -1237,6 +1880,17 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     update(()=>handled = guest.accessibilityAction(host,id,mask,label))
     return handled
   }
+  let lastMemory: { runtime: string, guestBytes: number, guestCapacityBytes: number, limitBytes: number } | null = null
+  let wheel: { x: number, y: number, timer: ReturnType<typeof setTimeout> | undefined } | undefined
+  function endWheel(release:boolean) {
+    if (!wheel) return
+    const current = wheel
+    wheel = undefined
+    if (current.timer !== undefined) clearTimeout(current.timer)
+    if (release && !disposed && !failed && !paused) {
+      update(()=>guest.pointer(1,current.x,current.y) || guest.motionPending())
+    }
+  }
   return {
     resize(_device,next) {
       display = next
@@ -1248,6 +1902,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     },
     capture() { flushMotion(); return framebuffer() },
     framebuffer,
+    memory() {
+      if (disposed || failed) return null
+      if (executing) return lastMemory
+      const guestBytes = guest.heapUsed()
+      const guestCapacityBytes = guest.heapCapacity()
+      lastMemory = { runtime: 'apk', guestBytes, guestCapacityBytes, limitBytes: guestCapacityBytes }
+      return lastMemory
+    },
     inspect, accessibilityAction,
     text(value) {
       // The external command reports a synchronous result. Never enqueue
@@ -1255,13 +1917,14 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       if (busy() || disposed || failed || paused || prompt || picker.visible()) throw new Error(dexHost.editor_error(false))
       editor.text(value)
     },
-    restart,
+    restart() { endWheel(false); restart() },
     sound(value) {
       muted=value
       if (value && audio) { void audio.close().catch(()=>{}); audio=undefined }
     },
     touch(action,point) {
       if (paused || prompt || picker.visible()) return
+      endWheel(false)
       const code = deviceRules.touch_action(action)
       const {x,y} = point
       update(()=>{
@@ -1270,14 +1933,102 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
         return changed || guest.motionPending()
       },code === 1)
     },
-    cancel() { update(()=>guest.pointer(3,0,0)) },
+    multiTouch() { return !disposed && !failed && !paused },
+    pinch(event:PinchEvent) {
+      if (paused || disposed || failed || prompt || picker.visible()) return
+      endWheel(false)
+      const [p1, p2] = event.points
+      if (!p1 || !p2) return
+      const x1 = p1.x, y1 = p1.y, x2 = p2.x, y2 = p2.y
+      if (event.phase === 'start') {
+        update(() => {
+          const c1 = guest.pointer(0, x1, y1)
+          const c2 = guest.pointer2(5 | (1 << 8), x1, y1, x2, y2)
+          return c1 || c2 || guest.motionPending()
+        })
+      } else if (event.phase === 'move') {
+        update(() => {
+          const changed = guest.pointer2(2, x1, y1, x2, y2)
+          if (typeof requestAnimationFrame === 'function' && !guest.finished()) return false
+          return changed || guest.motionPending()
+        })
+      } else if (event.phase === 'end') {
+        update(() => {
+          const c1 = guest.pointer2(6 | (1 << 8), x1, y1, x2, y2)
+          const c2 = guest.pointer(1, x1, y1)
+          return c1 || c2 || guest.motionPending()
+        }, true)
+      } else {
+        update(() => guest.pointer2(3, x1, y1, x2, y2) || guest.motionPending())
+      }
+    },
+    scroll(dy,dx,at) {
+      if (paused || disposed || failed || prompt || picker.visible()) return
+      if (!Number.isFinite(dy) || !Number.isFinite(dx) || (!dy && !dx)) return
+      const scaleX = display.px / Math.max(1, display.width)
+      const scaleY = display.py / Math.max(1, display.height)
+      const capX = display.px * 0.45, capY = display.py * 0.45
+      const moveX = Math.max(-capX, Math.min(capX, -dx * scaleX))
+      const moveY = Math.max(-capY, Math.min(capY, -dy * scaleY))
+      if (!wheel) {
+        const startX = at ? at.x : display.px / 2
+        const startY = at ? at.y : display.py / 2
+        const mag = Math.hypot(moveX, moveY)
+        const slop = Math.ceil(8 * display.dpi / 160) + 2
+        const slopX = mag > 0 ? (moveX / mag) * slop : 0
+        const slopY = mag > 0 ? (moveY / mag) * slop : 0
+        const nextX = startX + slopX + moveX
+        const nextY = startY + slopY + moveY
+        wheel = { x: nextX, y: nextY, timer: undefined }
+        update(()=>{
+          guest.pointer(0, startX, startY)
+          guest.pointer(2, startX + slopX, startY + slopY)
+          const changed = guest.pointer(2, nextX, nextY)
+          return changed || guest.motionPending()
+        })
+      } else {
+        if (wheel.timer !== undefined) clearTimeout(wheel.timer)
+        wheel.x += moveX
+        wheel.y += moveY
+        const nx = wheel.x, ny = wheel.y
+        update(()=>{
+          const changed = guest.pointer(2, nx, ny)
+          return changed || guest.motionPending()
+        })
+      }
+      if (wheel) wheel.timer = setTimeout(()=>endWheel(true), 120)
+    },
+    cancel() { endWheel(false); update(()=>guest.pointer(3,0,0)) },
+    openURL(url) {
+      if (disposed || failed || paused || typeof url !== 'string' || !url) return false
+      let handled = false
+      update(() => { handled = guest.openURL(url); return true })
+      return handled
+    },
+    clipboard(action, text) {
+      if (disposed || failed) return action === 'get' ? '' : undefined
+      if (action === 'get') return guest.clipboardGet()
+      guest.clipboardSet(String(text ?? ''))
+    },
+    shake() {
+      if (disposed || failed || paused) return
+      launch.log('android.shake', { time: Date.now() })
+    },
+    async clearData() {
+      if (disposed) return
+      endWheel(false)
+      await preferences?.clear?.()
+      restart()
+    },
     event(type,value) {
       if (type === 'configuration' && value) {
         configuration(value)
+      } else if (type === 'biometrics') {
+        if (!disposed && !failed && !paused) authenticate(value)
       } else if (type === 'pause' || type === 'resume') {
         const value = type === 'pause'
         paused = value
-        if (value) { stopClock(); closeBrowser(); picker.close(); editor.close() }
+        if (value) { endWheel(false); stopClock(); closeBrowser(); picker.close(); editor.close(); syncWebViews() }
         // A host can pause synchronously in home() while Back is still
         // dispatching. A finished guest has no wakeup to drain that queue.
         if (!held && guest.finished()) {
@@ -1286,16 +2037,31 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
       }
     },
     key(code,up) {
-      if (up || disposed || failed || paused) return
+      if (disposed || failed || paused) return
       if (prompt) {
-        if (dexHost.key_action(code,false)===1) closeBrowser()
+        if (!up && dexHost.key_action(code,false)===1) closeBrowser()
         return
       }
       if (picker.visible()) {
-        if (dexHost.key_action(code,false)===1) picker.cancel()
+        if (!up && dexHost.key_action(code,false)===1) picker.cancel()
         return
       }
-      if (editor.command(code)) return
+      if (!up && editor.command(code)) return
+      const keycode = dexHost.android_keycode(code)
+      if (keycode) {
+        update(()=>{
+          const handled = guest.keyEvent(up ? 1 : 0, keycode, 0)
+          if (handled) return true
+          if (up) return false
+          const action = dexHost.key_action(code,!held && guest.finished())
+          if (action === 1) { guest.back(); return true }
+          if (action === 2) return guest.activate(0)
+          if (action === 3 || action === 4) return guest.focusNext(action === 4)
+          return false
+        })
+        return
+      }
+      if (up) return
       const action = dexHost.key_action(code,!held && guest.finished())
       if (action === 1) update(guest.back)
       else if (action === 2) update(()=>guest.activate(0))
@@ -1305,12 +2071,16 @@ export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resource
     dispose() {
       if (disposed) return
       disposed = true
+      endWheel(false)
       stopClock()
       pendingConfiguration = undefined
       inputs.length = replies.length = 0
+      closeAuth()
       closeBrowser()
       picker.close()
       editor.close()
+      clearWebViews()
+      if (hasWebViewHost) window.removeEventListener('message', onWebViewMessage)
       surface.remove()
       if (audio) { void audio.close().catch(()=>{}); audio=undefined }
       if (measureContext?.canvas && measureContext.canvas !== surface) {

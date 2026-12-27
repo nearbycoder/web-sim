@@ -9,7 +9,8 @@ fn ensure_player_node(obj:u64) -> u64 needs {native} {
         put_number(node,"volume",1);
         put_number(node,"pan",0);
         put(node,"scheduled",array());
-        track(st,"playerNodes",node)
+        put(node,"pendingHandlers",array());
+        track_map(st,"playerNodes",node)
     }}
 }
 private fn mixer_volume(node:u64) -> u64 needs {native} {
@@ -32,15 +33,60 @@ private fn play_file(node:u64,job:u64,volume:u64) -> unit needs {native} {
         emit(cmd)
     }
 }
-private fn play_buffer(node:u64,job:u64) -> unit needs {native} {
+private fn play_buffer(node:u64,job:u64,volume:u64) -> bool needs {native} {
     let address = number(job,"buffer");
     let buffer = if address != 0 { value_of(address) } else { 0 };
+    let frames = number(buffer,"frameLength");
+    let options = number(job,"options");
     let log = details(node);
-    put_number(log,"frames",number(buffer,"frameLength"));
-    put_number(log,"options",number(job,"options"));
-    info("audio.node.scheduleBuffer",log)
+    put_number(log,"frames",frames);
+    put_number(log,"options",options);
+    info("audio.node.scheduleBuffer",log);
+    if frames == 0 { false } else {
+        let fmt_ptr = number(buffer,"format");
+        let fmt = if fmt_ptr != 0 { value_of(fmt_ptr) } else { 0 };
+        let sample_rate = fallback(prop(fmt,"sampleRate"),integer(44100));
+        let channel_count = smaller(8,larger(1,as_number(fallback(prop(fmt,"channelCount"),integer(2)))));
+        let interleaved = flag(fmt,"interleaved");
+        let channels = read_pcm_channels(number(buffer,"floatChannelDataPtr"),channel_count,frames,interleaved);
+        let cmd = player_command("playBuffer",node);
+        put(cmd,"sampleRate",sample_rate);
+        put(cmd,"channels",channels);
+        put_number(cmd,"frameLength",frames);
+        let gain = f64_mul_bits(float_bits(prop(node,"volume")),volume);
+        put(cmd,"volume",boxed(clamped(gain,0,ONE)));
+        put(cmd,"pan",prop(node,"pan"));
+        put(cmd,"loops",if (options & 1) != 0 { signed_ref(-1) } else { integer(0) });
+        put_number(cmd,"options",options);
+        emit(cmd);
+        let block = number(job,"handler");
+        if block != 0 { append(prop(node,"pendingHandlers"),integer(block)) };
+        true
+    }
+}
+fn finish_node_buffer(node:u64) -> bool needs {native} {
+    let pending = prop(node,"pendingHandlers");
+    if size(pending) == 0 { true } else {
+        let block = as_number(item(pending,0));
+        let rest = slice(pending,1,size(pending));
+        put(node,"pendingHandlers",rest);
+        if block != 0 { invoke_block(block,false) };
+        true
+    }
 }
 fn flush(node:u64,cancelled:bool) -> unit needs {native} {
+    if cancelled {
+        let pending = prop(node,"pendingHandlers");
+        if size(pending) != 0 {
+            let drained = invoke1(pending,"splice",integer(0));
+            for i in range(size(drained)) {
+                let saved = mark();
+                let block = as_number(item(drained,i));
+                if block != 0 { enqueue_block(block,false) };
+                reset(saved)
+            }
+        }
+    };
     let queue = prop(node,"scheduled");
     if size(queue) != 0 {
         let volume = mixer_volume(node);
@@ -49,14 +95,16 @@ fn flush(node:u64,cancelled:bool) -> unit needs {native} {
         for i in range(size(jobs)) {
             let saved = mark();
             let job = item(jobs,i);
-            if !cancelled {
+            let deferred = if !cancelled {
                 let kind = prop(job,"kind");
-                if is_text(kind,"file") { play_file(node,job,volume) } else {
-                    if is_text(kind,"buffer") { play_buffer(node,job) }
+                if is_text(kind,"file") { play_file(node,job,volume); false } else {
+                    if is_text(kind,"buffer") { play_buffer(node,job,volume) } else { false }
                 }
+            } else { false };
+            if !deferred {
+                let block = number(job,"handler");
+                if block != 0 { enqueue_block(block,false) }
             };
-            let block = number(job,"handler");
-            if block != 0 { enqueue_block(block,false) };
             reset(saved)
         }
     }

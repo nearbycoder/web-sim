@@ -69,10 +69,12 @@ export class Arm64 {
   #memU8 = null
   #memDV = null
   #jit = null
+  #jitStatsView = null
   #jitRegsLive = false
   #jitSyncBuf = 0
   #jitSavePtr = 0
   #jitContexts = []
+  budgetDiagnostic = null
   #execRanges = []
   #readCodeU32 = null
   constructor(uc, input, options={}) {
@@ -227,13 +229,22 @@ export class Arm64 {
       },
       compile: pc => {
         const bounds = this.#codeBounds(pc)
-        return !!bounds && this.#jit.ensureCompiled(pc, this.#readCodeU32, bounds[0], bounds[1])
+        // Top-level adaptive gating happens in #emulate where a cold entry
+        // runs in Unicorn as one safe tier-0 function. Mid-burst blocks stay
+        // compiled so branch instructions are never single-stepped.
+        return !!bounds && this.#jit.ensureCompiled(pc, this.#readCodeU32, bounds[0], bounds[1], false)
       },
       step: (cells, slot) => {
         // Limit the translator itself to one instruction even at the
         // beginning of a very long straight-line SIMD transfer.
         const pc = cells[slot]
-        this.#jit.stats.bailouts++
+        const at = Number(pc)
+        const adaptive = this.#jit.consumeAdaptiveDefer(at)
+        let opcode = 0
+        try {
+          if (Number.isSafeInteger(at)) opcode = this.#readCodeU32?.(at) ?? 0
+        } catch {}
+        if (!adaptive) this.#jit.recordBailout(opcode)
         this.#syncToUnicorn()
         const status = uc._uc_emu_start(this.handle, pc, pc + 4n, 0n, 1)
         this.#syncFromUnicorn()
@@ -314,7 +325,35 @@ export class Arm64 {
     wrapped._uc_emu_start = (_h, begin, until, timeout, count) => this.#emulate(begin, until, timeout, count)
     this.uc = wrapped
   }
-  get jitStats() { return this.#jit?.stats ?? null }
+  // Callable summary for new callers plus live enumerable properties for
+  // existing tools that read cpu.jitStats.bailouts.
+  get jitStats() {
+    const jit = this.#jit
+    if (!jit) return null
+    if (!this.#jitStatsView) {
+      const view = () => this.jitSummary()
+      Object.defineProperty(view, 'toJSON', { value: () => this.jitSummary() })
+      for (const key of ['regionsCompiled', 'blocksCompiled', 'wasmBytes', 'jitInstructions', 'jitBlocks',
+        'dispatchHits', 'cacheEvictions', 'adaptiveDefers', 'bailouts', 'tier0Runs', 'compileMs']) {
+        Object.defineProperty(view, key, {
+          enumerable: true,
+          get: () => this.#jit ? this.#jit.stats[key] : undefined,
+        })
+      }
+      Object.defineProperty(view, 'compiledBlocks', {
+        enumerable: true, get: () => this.#jit ? this.#jit.stats.blocksCompiled : undefined,
+      })
+      for (const key of ['bailoutOpcodes', 'bailoutHistogram']) {
+        Object.defineProperty(view, key, {
+          enumerable: true, get: () => this.#jit ? { ...this.#jit.stats.bailoutOpcodes } : {},
+        })
+      }
+      this.#jitStatsView = view
+    }
+    return this.#jitStatsView
+  }
+
+  jitSummary() { return this.#jit?.jitStats() ?? null }
   #syncToUnicorn() {
     if (!this.#jit) return
     const uc = this.#rawUc, sb = this.#jitSyncBuf, dv = this.#dv(), sp = this.#jit.statePtr
@@ -353,7 +392,7 @@ export class Arm64 {
       if (this.#jitRegsLive) this.#syncFromUnicorn()
       return st
     }
-    const threshold = this.options.jitThreshold ?? 1
+    const threshold = Math.max(this.options.jitThreshold ?? 1, jit.hotnessThreshold())
     // Optional Tier-0 entry: run cold __TEXT entries in Unicorn when jitThreshold > 1
     const startNum = Number(begin)
     if (threshold > 1 && Number.isSafeInteger(startNum) && !jit.isCompiled(startNum) &&
@@ -1273,19 +1312,62 @@ export class Arm64 {
       depth:machine.trace_field(i,2),
     }))
   }
+  #diagnostic(message, code, reason) {
+    let pc = '0x0'
+    try { pc = hex(BigInt.asUintN(64, this.reg('PC'))) } catch {}
+    return {
+      code,
+      reason,
+      message,
+      pc,
+      instructions: this.#machine?.instructions?.() ?? 0,
+      limit: this.#machine?.limit?.() ?? 0,
+      blocks: this.#machine?.blocks?.() ?? 0,
+      calls: this.#machine?.calls?.() ?? 0,
+      exhausted: this.#machine?.exhausted?.() ?? false,
+    }
+  }
   run(address) {
     this.fault = null
+    this.budgetDiagnostic = null
     const direct = !this.options.trace && this.beforeStubDispatch === beforeStubDispatch &&
       this.cacheStubResult === cacheStubResult
     const status = this.#machine.execute(address, !!this.options.block, direct)
-    if (status===3) throw new Error('Framework call budget reached')
+    const fail = (message, code, reason, atPc = true) => {
+      const diagnostic = this.#diagnostic(message, code, reason)
+      this.budgetDiagnostic = diagnostic
+      const error = new Error(atPc ? `${message} at ${hex(this.reg('PC'))}` : message)
+      error.code = code
+      error.diagnostic = diagnostic
+      throw error
+    }
+    if (status===3) {
+      fail('Framework call budget reached', 'FRAMEWORK_CALL_BUDGET', 'framework-call-budget', false)
+    }
     if (status) {
       let reason
-      if (status===1) reason = 'ARM64 execution budget reached'
-      else if (status===2) reason = 'ARM64 translation stack full'
+      if (status===1) {
+        const nowUs = Math.floor(performance.now() * 1000)
+        const timedOut = this.#machine.deadline() <= nowUs
+        const instructionExhausted = this.#machine.instructions() > this.#machine.limit()
+        reason = timedOut ? 'time-budget-exceeded'
+          : (instructionExhausted ? 'instruction-budget-exceeded' : 'deadline-exceeded')
+        const diagnostic = this.#diagnostic('ARM64 execution budget reached', 'EXECUTION_BUDGET', reason)
+        this.budgetDiagnostic = diagnostic
+        const error = new Error('ARM64 execution budget reached at '+hex(this.reg('PC')))
+        error.code = diagnostic.code
+        error.diagnostic = diagnostic
+        throw error
+      }
+      if (status===2) reason = 'ARM64 translation stack full'
       else if (this.fault) reason = 'Memory access to '+this.fault.address
       else reason = status===4 ? 'CPU halted' : this.uc.strerror(status-4)
-      throw new Error(reason+' at '+hex(this.reg('PC')))
+      const diagnostic = this.#diagnostic(reason, 'CPU_FAULT', 'cpu-fault')
+      this.budgetDiagnostic = diagnostic
+      const error = new Error(reason+' at '+hex(this.reg('PC')))
+      error.code = diagnostic.code
+      error.diagnostic = diagnostic
+      throw error
     }
     if (this.#jitRegsLive) {
       const dv = this.#dv(), sp = this.#jit.statePtr
@@ -1323,9 +1405,11 @@ export class Arm64 {
     return this.call(this.image.entry,{0:1,1:args,2:args+16,3:args+24})
   }
   stats() {
+    const jit = this.jitSummary()
     return { entry:hex(this.image.entry), blocks:this.blocks, translatedInstructions:this.instructions,
       calls:this.calls,heapBytes:this.arena.heap.used(), bindings:this.image.bindCount,rebases:this.image.rebaseCount,
-      ...(this.arena.stats.collections ? {heapCollection:{...this.arena.stats}} : {}) }
+      ...(this.arena.stats.collections ? {heapCollection:{...this.arena.stats}} : {}),
+      ...(jit ? {jitStats: jit} : {}) }
   }
 }
 

@@ -1,5 +1,6 @@
-// CoreMotion supplies deterministic simulated samples. No physical sensor
-// or OS subscription is involved. Timestamps use the host monotonic clock.
+// CoreMotion supplies deterministic simulated samples and accepts live host
+// sensor updates. No physical sensor or OS subscription is involved.
+// Timestamps use the host monotonic clock.
 const ACCEL:u64 = 1;
 const GYRO:u64 = 2;
 const DEVICE:u64 = 3;
@@ -27,15 +28,36 @@ private fn handler_key(sensor:u64) -> bytes {
     if sensor == ACCEL { "accelerometerHandler" } else { if sensor == GYRO { "gyroHandler" } else {
     if sensor == DEVICE { "deviceMotionHandler" } else { "magnetometerHandler" }}}
 }
+private fn token_key(sensor:u64) -> bytes {
+    if sensor == ACCEL { "accelerometerToken" } else { if sensor == GYRO { "gyroToken" } else {
+    if sensor == DEVICE { "deviceMotionToken" } else { "magnetometerToken" }}}
+}
 private fn available(sensor:u64) -> bool needs {native} {
     enabled(if sensor == ACCEL { "accelerometerAvailable" } else { if sensor == GYRO { "gyroAvailable" } else {
     if sensor == DEVICE { "deviceMotionAvailable" } else { "magnetometerAvailable" }}})
 }
+private fn motion_state() -> u64 needs {native} {
+    let g = guest();
+    let prior = prop(g,"_motionState");
+    if is_object(prior) { prior } else {
+        let state = object();
+        let defaults = option("motion");
+        put(state,"managers",array());
+        put(state,"acceleration",vector(prop(defaults,"acceleration"),true));
+        put(state,"rotationRate",vector(prop(defaults,"rotationRate"),false));
+        put(state,"gravity",vector(prop(defaults,"gravity"),true));
+        put(state,"userAcceleration",vector(prop(defaults,"userAcceleration"),false));
+        put(state,"attitude",attitude(prop(defaults,"attitude")));
+        put(state,"magneticField",vector(prop(defaults,"magneticField"),false));
+        put(g,"_motionState",state);
+        state
+    }
+}
 private fn motion_manager(obj:u64) -> u64 needs {native} {
     let prior = value_of(obj);
     if flag(prior,"_cm") { prior } else {
+        let state = motion_state();
         let mgr = object();
-        let defaults = option("motion");
         put_bool(mgr,"_cm",true);
         put_number(mgr,"obj",obj);
         let interval = boxed(divide(ONE,real(10)));
@@ -46,67 +68,109 @@ private fn motion_manager(obj:u64) -> u64 needs {native} {
         for i in range(4) {
             let sensor = sat_add(i,1);
             put_bool(mgr,active_key(sensor),false);
-            put_number(mgr,handler_key(sensor),0)
+            put_number(mgr,handler_key(sensor),0);
+            put_number(mgr,token_key(sensor),0)
         };
-        put(mgr,"acceleration",vector(prop(defaults,"acceleration"),true));
-        put(mgr,"rotationRate",vector(prop(defaults,"rotationRate"),false));
-        put(mgr,"gravity",vector(prop(defaults,"gravity"),true));
-        put(mgr,"userAcceleration",vector(prop(defaults,"userAcceleration"),false));
-        put(mgr,"attitude",attitude(prop(defaults,"attitude")));
-        put(mgr,"magneticField",vector(prop(defaults,"magneticField"),false));
         assign(obj,mgr);
+        append(prop(state,"managers"),mgr);
         mgr
     }
 }
-private fn sample(mgr:u64,sensor:u64) -> u64 needs {native} {
+private fn sample_value(state:u64,sensor:u64) -> u64 needs {native} {
     let value = if sensor == DEVICE {
         let motion = object();
-        put(motion,"gravity",copy(prop(mgr,"gravity")));
-        put(motion,"userAcceleration",copy(prop(mgr,"userAcceleration")));
-        put(motion,"rotationRate",copy(prop(mgr,"rotationRate")));
-        put(motion,"attitude",copy(prop(mgr,"attitude")));
+        put(motion,"gravity",copy(prop(state,"gravity")));
+        put(motion,"userAcceleration",copy(prop(state,"userAcceleration")));
+        put(motion,"rotationRate",copy(prop(state,"rotationRate")));
+        put(motion,"attitude",copy(prop(state,"attitude")));
         motion
     } else {
         let key = if sensor == ACCEL { "acceleration" } else { if sensor == GYRO { "rotationRate" } else { "magneticField" }};
-        copy(prop(mgr,key))
+        copy(prop(state,key))
     };
     put(value,"timestamp",boxed(divide(monotonic_ms(),real(1000))));
+    value
+}
+private fn sample_object(sensor:u64,value:u64) -> u64 needs {native} {
     let cls = if sensor == ACCEL { "CMAccelerometerData" } else { if sensor == GYRO { "CMGyroData" } else {
         if sensor == DEVICE { "CMDeviceMotion" } else { "CMMagnetometerData" }}};
     new_obj(cls,value)
+}
+private fn sample(sensor:u64) -> u64 needs {native} {
+    sample_object(sensor,sample_value(motion_state(),sensor))
+}
+private fn queue_motion(mgr:u64,sensor:u64,block:u64,snapshot:u64) -> unit needs {native} {
+    let job = object();
+    put(job,"manager",mgr);
+    put_number(job,"sensor",sensor);
+    put_number(job,"block",block);
+    put_number(job,"token",number(mgr,token_key(sensor)));
+    put(job,"snapshot",snapshot);
+    enqueue("deliver_motion",job)
 }
 export fn deliver_motion(job:u64) -> unit needs {native} {
     let mgr = prop(job,"manager");
     let sensor = number(job,"sensor");
     let block = number(job,"block");
-    let record = guest_record(number(mgr,"obj"));
-    let key = handler_key(sensor);
-    if same(prop(record,key),job) {
-        drop_key(record,text(key));
-        if available(sensor) { invoke_block(block,sample(mgr,sensor),0) }
+    let token = number(job,"token");
+    if flag(mgr,active_key(sensor)) && number(mgr,token_key(sensor)) == token && available(sensor) {
+        let snap = prop(job,"snapshot");
+        let obj = if is_object(snap) { sample_object(sensor,snap) } else { sample(sensor) };
+        invoke_block(block,obj,0)
     }
+}
+private fn update_vector(target:u64,source:u64) -> unit needs {native} {
+    if is_object(source) {
+        if is_number(prop(source,"x")) { put(target,"x",prop(source,"x")) };
+        if is_number(prop(source,"y")) { put(target,"y",prop(source,"y")) };
+        if is_number(prop(source,"z")) { put(target,"z",prop(source,"z")) }
+    }
+}
+private fn update_attitude(target:u64,source:u64) -> unit needs {native} {
+    if is_object(source) {
+        if is_number(prop(source,"roll")) { put(target,"roll",prop(source,"roll")) };
+        if is_number(prop(source,"pitch")) { put(target,"pitch",prop(source,"pitch")) };
+        if is_number(prop(source,"yaw")) { put(target,"yaw",prop(source,"yaw")) }
+    }
+}
+export fn push_motion(update:u64) -> u64 needs {native} {
+    let state = motion_state();
+    update_vector(prop(state,"acceleration"),prop(update,"acceleration"));
+    update_vector(prop(state,"rotationRate"),prop(update,"rotationRate"));
+    update_vector(prop(state,"gravity"),prop(update,"gravity"));
+    update_vector(prop(state,"userAcceleration"),prop(update,"userAcceleration"));
+    update_attitude(prop(state,"attitude"),prop(update,"attitude"));
+    update_vector(prop(state,"magneticField"),prop(update,"magneticField"));
+    let managers = prop(state,"managers");
+    for i in range(size(managers)) {
+        let mgr = item(managers,i);
+        for s in range(4) {
+            let sensor = sat_add(s,1);
+            let block = number(mgr,handler_key(sensor));
+            if flag(mgr,active_key(sensor)) && block != 0 && available(sensor) {
+                queue_motion(mgr,sensor,block,sample_value(state,sensor))
+            }
+        }
+    };
+    state
 }
 private fn start(mgr:u64,sensor:u64,index:u64) -> bool needs {native} {
     let active = available(sensor);
-    let record = guest_record(number(mgr,"obj"));
     let key = handler_key(sensor);
+    let tkey = token_key(sensor);
+    let next_token = sat_add(number(mgr,tkey),1);
     let block = if index != 0 && active { retain_block(reg(index)) } else { 0 };
     put_bool(mgr,active_key(sensor),active);
     put_number(mgr,key,block);
-    if block != 0 {
-        let job = object();
-        put(job,"manager",mgr);
-        put_number(job,"sensor",sensor);
-        put_number(job,"block",block);
-        put(record,key,job);
-        enqueue("deliver_motion",job)
-    } else { drop_key(record,text(key)) };
+    put_number(mgr,tkey,next_token);
+    if block != 0 { queue_motion(mgr,sensor,block,0) };
     true
 }
 private fn stop(mgr:u64,sensor:u64) -> bool needs {native} {
+    let tkey = token_key(sensor);
     put_bool(mgr,active_key(sensor),false);
     put_number(mgr,handler_key(sensor),0);
-    drop_key(guest_record(number(mgr,"obj")),text(handler_key(sensor)));
+    put_number(mgr,tkey,sat_add(number(mgr,tkey),1));
     true
 }
 private fn intervals(mgr:u64,s:bytes) -> bool needs {native} {
@@ -143,7 +207,7 @@ private fn updates(mgr:u64,s:bytes) -> bool needs {native} {
     if equal(s,"stopMagnetometerUpdates") { stop(mgr,MAGNET) } else { false }}}}}}}}}}}}}
 }
 private fn current_sample(mgr:u64,sensor:u64) -> bool needs {native} {
-    ret(if available(sensor) { sample(mgr,sensor) } else { 0 })
+    ret(if available(sensor) { sample(sensor) } else { 0 })
 }
 fn motion_manager_message(obj:u64,s:bytes) -> bool needs {native} {
     let inst = if equal(s,"new") { make_object("CMMotionManager",0,obj) } else { obj };

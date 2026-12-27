@@ -69,7 +69,10 @@ private fn insert_candidate(write:Mutation, positions:u64, specified:u64, input:
     };
     let rowid = assigned_rowid(write, values);
     let ignore = is_text(prop(write.stmt, "conflictAction"), "IGNORE");
-    if valid_values(write.table, values, ignore) { row_record(rowid, values) } else { 0 }
+    if !valid_values(write.table, values, ignore) { 0 } else {
+        let candidate = row_record(rowid, values);
+        if validate_check_constraints(write.db, write.table, candidate, ignore) { candidate } else { 0 }
+    }
 }
 
 private fn matching_constraint(target:u64, columns:u64) -> bool needs {native} {
@@ -81,18 +84,29 @@ private fn matching_constraint(target:u64, columns:u64) -> bool needs {native} {
     }}
 }
 
-private fn upsert_clause(clauses:u64, conflicts:u64) -> Upsert needs {native} {
+private fn upsert_target_matches(write:Mutation, clause:u64, candidate:u64) -> bool needs {native} {
+    let predicate = prop(clause, "targetWhere");
+    if predicate == 0 { true } else {
+        let table = write.table;
+        let ctx = single_row(table, prop(table, "name"), candidate);
+        sql_true(eval_node(write.db, predicate, ctx, new_map(), 0))
+    }
+}
+
+private fn upsert_clause(write:Mutation, clauses:u64, candidate:u64, conflicts:u64) -> Upsert needs {native} {
     fold i in range(size(clauses)) with selected = Upsert(0, 0) {
         if selected.clause != 0 { selected } else {
             let clause = item(clauses, i);
             let names = prop(clause, "targetCols");
             let target = if names == 0 { 0 } else { array() };
             for j in range(size(names)) { append(target, lower(item(names, j))) };
-            fold k in range(size(conflicts)) with found = selected {
-                let conflict = item(conflicts, k);
-                if found.clause == 0 && matching_constraint(target, prop(conflict, "cols")) {
-                    Upsert(clause, conflict)
-                } else { found }
+            if !upsert_target_matches(write, clause, candidate) { selected } else {
+                fold k in range(size(conflicts)) with found = selected {
+                    let conflict = item(conflicts, k);
+                    if found.clause == 0 && matching_constraint(target, prop(conflict, "cols")) {
+                        Upsert(clause, conflict)
+                    } else { found }
+                }
             }
         }
     }
@@ -102,11 +116,19 @@ private fn update_existing(write:Mutation, candidate:u64, upsert:Upsert) -> u64 
     let clause = upsert.clause;
     if is_text(prop(clause, "action"), "NOTHING") { 0 } else {
         let existing = writable_row(write, number(upsert.conflict, "rowIdx"));
+        let old_vals = prop(existing, "vals");
         let ctx = upsert_context(write.table, write.alias, existing, candidate);
         let predicate = prop(clause, "where");
         if predicate != 0 && !sql_true(eval_node(write.db, predicate, ctx, write.bindings, 0)) { 0 } else {
             let updated = update_row(write, existing, ctx, prop(clause, "sets"), 0);
-            existing
+            if updated {
+                let pair = object();
+                put(pair, "oldVals", old_vals);
+                put(pair, "newVals", prop(existing, "vals"));
+                propagate_fk_update(write.db, db_store(write.db), write.table, single(pair));
+                let ok_self = validate_row_fks(write.db, db_store(write.db), write.table, existing, false, false);
+                existing
+            } else { 0 }
         }
     }
 }
@@ -120,16 +142,25 @@ private fn append_candidate(write:Mutation, candidate:u64) -> u64 needs {native}
 
 private fn insert_one(write:Mutation, candidate:u64) -> u64 needs {native} {
     let conflicts = conflicting_rows(write.db, write.table, write.indexes, candidate, 0, 0);
-    if size(conflicts) == 0 { append_candidate(write, candidate) } else {
-        let upsert = upsert_clause(prop(write.stmt, "upserts"), conflicts);
-        let action = prop(write.stmt, "conflictAction");
+    let action = prop(write.stmt, "conflictAction");
+    let ignore = is_text(action, "IGNORE");
+    let store = db_store(write.db);
+    if size(conflicts) == 0 {
+        if !validate_row_fks(write.db, store, write.table, candidate, ignore, false) { 0 }
+        else { append_candidate(write, candidate) }
+    } else {
+        let upsert = upsert_clause(write, prop(write.stmt, "upserts"), candidate, conflicts);
         if upsert.clause != 0 { update_existing(write, candidate, upsert) } else {
-        if is_text(action, "IGNORE") { 0 } else {
+        if ignore { 0 } else {
         if is_text(action, "REPLACE") {
+            let ok_fk = validate_row_fks(write.db, store, write.table, candidate, false, false);
             let removed = new_map();
             mark_conflicts(write.table, removed, conflicts);
+            let replaced = map_values(removed);
             remove_rows(write.table, removed);
-            append_candidate(write, candidate)
+            let added = append_candidate(write, candidate);
+            propagate_fk_delete(write.db, store, write.table, replaced);
+            added
         } else {
             constraint_error(write.table, item(conflicts, 0), true);
             0

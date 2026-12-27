@@ -90,12 +90,19 @@ export function androidSQLite(instance) {
     const rc = c.sqlite3_open(scratch+8,scratch)
     const db = view.getUint32(scratch,true)
     if (rc) { if (db) c.sqlite3_close_v2(db); return rc }
-    const p = c.sqlite3_malloc(capacity)
+    const initial = Math.max(size,4096)
+    const p = c.sqlite3_malloc(initial)
     if (!p) { c.sqlite3_close_v2(db); return 7 }
-    bytes.set(instance().bytes.subarray(start,start+size),p)
-    // FREEONCLOSE without RESIZEABLE gives memdb a hard byte ceiling.
-    const loaded = c.sqlite3_deserialize(db,0,p,BigInt(size),BigInt(capacity),1)
+    if (!start && size > 262144) {
+      connections.set(id,{db,stmt:0,cache:new Map(),pending:{p,size,capacity,loaded:0,interval}})
+      return 0
+    }
+    if (size) bytes.set(instance().bytes.subarray(start,start+size),p)
+    // FREEONCLOSE | RESIZEABLE grows on demand up to SQLITE_FCNTL_SIZE_LIMIT.
+    const loaded = c.sqlite3_deserialize(db,0,p,BigInt(size),BigInt(initial),3)
     if (loaded) { c.sqlite3_close_v2(db); return loaded }
+    view.setBigInt64(scratch,BigInt(capacity),true)
+    c.sqlite3_file_control(db,0,36,scratch)
     c.sqlite3_progress_handler(db,interval,callback,0)
     connections.set(id,{db,stmt:0,cache:new Map()})
     return 0
@@ -104,6 +111,7 @@ export function androidSQLite(instance) {
     const item = connections.get(id)
     if (!item) return
     const {c} = runtime
+    if (item.pending) { c.sqlite3_free(item.pending.p); item.pending = undefined }
     if (item.stmt) c.sqlite3_finalize(item.stmt)
     for (const stmt of item.cache.values()) c.sqlite3_finalize(stmt)
     c.sqlite3_close_v2(item.db)
@@ -223,12 +231,38 @@ export function androidSQLite(instance) {
         }
         return rc
       }
+      case 'load_chunk': {
+        const pend = item.pending
+        if (!pend || pend.loaded + b > pend.size) return 1
+        bytes.set(instance().bytes.subarray(a,a+b),pend.p+pend.loaded)
+        pend.loaded += b
+        return 0
+      }
+      case 'finish_load': {
+        const pend = item.pending
+        item.pending = undefined
+        if (!pend || pend.loaded !== pend.size) { if (pend) c.sqlite3_free(pend.p); close(id); return 1 }
+        const loaded = c.sqlite3_deserialize(db,0,pend.p,BigInt(pend.size),BigInt(Math.max(pend.size,4096)),3)
+        if (loaded) { c.sqlite3_close_v2(db); connections.delete(id); return loaded }
+        view.setBigInt64(scratch,BigInt(pend.capacity),true)
+        c.sqlite3_file_control(db,0,36,scratch)
+        c.sqlite3_progress_handler(db,pend.interval,runtime.callback,0)
+        return 0
+      }
       case 'serialize': {
         const p=c.sqlite3_serialize(db,0,scratch,1) // SQLITE_SERIALIZE_NOCOPY
         if (!p) throw new Error('SQLite memdb is unavailable.')
         const size=Number(view.getBigInt64(scratch,true))
         if (a && size<=b) instance().bytes.set(bytes.subarray(p,p+size),a)
         return size
+      }
+      case 'serialize_chunk': {
+        const p=c.sqlite3_serialize(db,0,scratch,1)
+        if (!p) throw new Error('SQLite memdb is unavailable.')
+        const size=Number(view.getBigInt64(scratch,true))
+        const count=Math.min(262144,Math.max(0,size-a))
+        if (count) instance().bytes.set(bytes.subarray(p+a,p+a+count),b)
+        return count
       }
       default: throw new Error('Unknown SQLite operation.')
     }

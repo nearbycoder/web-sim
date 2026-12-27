@@ -1,0 +1,171 @@
+import { randomBytes } from 'node:crypto'
+import { WebSocketServer } from 'ws'
+import { androidDevices, debugAndroid, deployAndroid } from '../device/android.mjs'
+import { appleStatus, buildApple } from '../device/apple.mjs'
+import { checkedProject, Problem } from './project.mjs'
+import { exportProjects } from '../export/projects.mjs'
+
+const grantLifetime=30*60*1000
+
+export function deviceRoutes(store,{
+  deploy=deployAndroid, attach=debugAndroid,
+  debug=new WebSocketServer({noServer:true,maxPayload:16384,perMessageDeflate:false}),
+}={}) {
+  const installs=new Map()
+  const actions=new Set()
+  const managed=new Map()
+  let closed=false
+  // Retain the teardown promise while a debugger is disconnecting, even
+  // if the socket has gone away. An install must wait for that process.
+  const expire=()=>{for(const [id,grant] of installs)if(!grant.detach&&grant.expires<=Date.now())installs.delete(id)}
+  const clean=setInterval(expire,60000)
+  clean.unref()
+
+  function checkOpen(signal){
+    signal?.throwIfAborted()
+    if(closed)throw new Problem('Studio has stopped.',503)
+  }
+
+  async function execute(path,data,signal,owner) {
+    checkOpen(signal)
+    const device=data.device
+    if(path==='/studio/devices'){
+      const [android,apple]=await Promise.all([
+        androidDevices().then(devices=>({devices,detail:''}),e=>({devices:[],detail:e.message})),
+        appleStatus().catch(e=>({available:false,detail:e.message,devices:[]})),
+      ])
+      android.devices=android.devices.filter(d=>!managed.has(d.id))
+      return {android,apple}
+    }
+    if(device!=null&&(typeof device!=='string'||!device||device.length>180))throw new Problem('Select a connected device.')
+    if(data.confirm!==true)throw new Problem('Device builds must be started explicitly.',403)
+    if(managed.get(device)!==owner)throw new Problem('This emulator is reserved for its Studio session.',409)
+    const task=device??'xcode'
+    if(actions.has(task))throw new Problem('That device already has a pending task.',409)
+    actions.add(task)
+    try {
+      if(path==='/studio/install'){
+        const build=store.get(data.id)
+        if(build.platform!=='android'||build.format!=='apk'||!device)throw new Problem('Build a debug APK and select an Android device.')
+        // Revoke before touching Android. Installation can succeed even
+        // when launching the activity subsequently fails or is cancelled.
+        for(const [id,previous] of installs){
+          if(previous.device!==device||previous.app.id!==build.app.id)continue
+          installs.delete(id)
+          await previous.detach?.('Android build replaced')
+        }
+        checkOpen(signal)
+        if(owner)await owner.check()
+        const {detail}=await deploy({device,bytes:build.bytes,app:build.app,signal})
+        checkOpen(signal)
+        // Only binaries built and installed in this process qualify for debugging.
+        const grant=randomBytes(24).toString('hex')
+        installs.set(grant,{device,app:build.app,owner,expires:Date.now()+grantLifetime})
+        return {detail,grant}
+      }
+      if(path==='/studio/xcode'){
+        const project=checkedProject(data.project)
+        if(!project.ios)throw new Problem('Choose an iOS project.')
+        const start=performance.now()
+        const archive=await exportProjects({...project,android:null})
+        const {detail,bytes,filename}=await buildApple({archive,app:project.app,device,signal})
+        const build=bytes && store.save({filename,format:'ipa',bytes},project.app,'ios',Math.round(performance.now()-start))
+        return {detail,build}
+      }
+      throw new Problem('Unsupported device operation.',404)
+    }finally{actions.delete(task)}
+  }
+
+  function connect(socket) {
+    const controller=new AbortController()
+    let session,attaching,owner,closing
+    const send = event=>{if(!closing&&socket.readyState===1)socket.send(JSON.stringify(event))}
+    let deadline=setTimeout(timeout,grantLifetime)
+    function detach(reason) {
+      if(closing)return closing
+      clearTimeout(deadline)
+      // Android's close() signals its bridge. command('stop') additionally
+      // waits for it to exit. A late successful attach needs the same drain.
+      closing=Promise.resolve().then(async()=>{
+        const link=await attaching?.catch(()=>undefined)
+        if(link)await link.command('stop')
+      }).finally(()=>{
+        if(owner)delete owner.detach
+        if(socket.readyState===1){
+          if(session)socket.send(JSON.stringify({type:'end',message:reason}))
+          socket.close(1000,reason)
+        }
+      })
+      controller.abort()
+      return closing
+    }
+    function timeout(){void detach('Debugger time limit').catch(()=>{})}
+    const close=()=>{void detach('Debugger disconnected').catch(()=>{})}
+    socket.on('error',close)
+    socket.on('close',close)
+    socket.on('message',async (body,binary)=>{
+      if(closing)return
+      try{
+        if(binary)throw new Error('Unexpected debugger input.')
+        const {action,grant,breakpoints}=JSON.parse(body.toString())
+        if(action==='attach'&&!session&&!attaching) {
+          expire()
+          const installed=installs.get(grant)
+          if(!installed||installed.expires<=Date.now())throw new Error('Install the current Android build before debugging.')
+          if(actions.has(installed.device))throw new Error('Wait for device installation to finish before debugging.')
+          if(installed.detach)throw new Error('Another debugger is already using this build.')
+          if(!Array.isArray(breakpoints)||breakpoints.length>64)throw new Error('Choose at most 64 breakpoints.')
+          clearTimeout(deadline)
+          deadline=setTimeout(timeout,installed.expires-Date.now())
+          owner=installed
+          owner.detach=detach
+          attaching=Promise.resolve().then(async()=>{
+            if(installed.owner)await installed.owner.check()
+            controller.signal.throwIfAborted()
+            return attach({app:installed.app,device:installed.device,breakpoints,
+              signal:controller.signal,onEvent:send})
+          })
+          session=await attaching
+        }else if(session&&['resume','pause','step','stop'].includes(action)) {
+          if(action==='stop')await detach('Debugger stopped')
+          else await session.command(action)
+        }else throw new Error('The debugger is not attached.')
+      }catch(e){
+        send({type:'error',message:e.message})
+        close()
+      }
+    })
+  }
+  return {execute,
+    manage(emulator){
+      const {id}=emulator
+      if(closed||managed.has(id)||actions.has(id))throw new Error('The emulator is unavailable.')
+      managed.set(id,emulator)
+      return {
+        install:(build,signal)=>execute('/studio/install',{device:id,id:build,confirm:true},signal,emulator),
+        async release(){
+          if(managed.get(id)!==emulator)return
+          for(const [key,record] of installs){
+            if(record.owner!==emulator)continue
+            installs.delete(key)
+            await record.detach?.('Emulator stopped').catch(()=>{})
+          }
+          managed.delete(id)
+        },
+      }
+    },
+    upgrade(req,socket,head) {
+      if(closed||debug.clients.size>=4)return socket.destroy()
+      debug.handleUpgrade(req,socket,head,connect)
+    },
+    close(){
+      if(closed)return
+      closed=true
+      clearInterval(clean)
+      for(const grant of installs.values())void grant.detach?.('Studio stopped').catch(()=>{})
+      installs.clear()
+      for(const ws of debug.clients)ws.terminate()
+      debug.close()
+    }
+  }
+}

@@ -594,7 +594,7 @@ test('bounded guest failures are explicit, including unsupported operations firs
   for (const [name,expected] of [
     ['GuestLoop',/instruction limit/], ['Recursion',/call depth limit/],
     ['LargeArray',/oversized DEX array/], ['Allocations',/DEX work limit/],
-    ['Unsupported',/XML layout inflation/], ['Absent',/missing from classes.dex/],
+    ['Unsupported',/Resources\.NotFoundException/], ['Absent',/missing from classes.dex/],
   ]) assert.throws(()=>start(name),expected,name)
   const {draw,click} = start('UnsupportedClick')
   assert.deepEqual(draw(),['GO'])

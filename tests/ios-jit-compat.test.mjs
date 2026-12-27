@@ -499,6 +499,7 @@ test('Real Tally.ipa: repeated boot + tap "+ Add one" has 0 bailouts and bit-ide
 const demoPath = process.env.WEB_SIM_TEST_DEMO_IPA || (existsSync('.work/side-render/demo.ipa') ? '.work/side-render/demo.ipa' : '')
 test('Real Cosmos demo.ipa: boot, demo, dirty redraw, open session, follow-up send match Unicorn with 0 opcode bailouts',
   { skip: !demoPath, timeout: 90000 }, async t => {
+    t.mock.method(Date, 'now', () => 1700000000000)
     const { app, binary } = await unpackIPA(await readFile(demoPath))
     const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex')
     const allNodes = g => {

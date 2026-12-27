@@ -1,0 +1,735 @@
+// Future, Deferred, flatMap, switchToLatest, catch, replaceError, mapError,
+// and handleEvents publishers and operators.
+extern fn future_promise(g:u64, state:u64) -> u64 needs {native};
+
+// --- Future ---
+export fn resolve_future(g:u64, s:u64, unused:u64, result:u64) -> unit needs {native} {
+    if !flag(s,"resolved") {
+        let is_fail = is_object(result) && (
+            is_text(prop(result,"type"),"failure") ||
+            has(result,"failure") ||
+            (has(result,"error") && !has(result,"value") && !has(result,"success") && !is_text(prop(result,"type"),"success"))
+        );
+        let value = if is_fail { 0 } else {
+            if is_object(result) && (is_text(prop(result,"type"),"success") || has(result,"value")) {
+                prop(result,"value")
+            } else { if is_object(result) && has(result,"success") {
+                prop(result,"success")
+            } else { result }}
+        };
+        let err = if !is_fail { 0 } else {
+            if has(result,"failure") { prop(result,"failure") } else { prop(result,"error") }
+        };
+        put_bool(s,"resolved",true);
+        put_bool(s,"failed",is_fail);
+        put(s,"value",value);
+        put(s,"error",err);
+        let audience = drain(prop(s,"subscribers"));
+        let comp = if is_fail { completion(true,err) } else { finished() };
+        let saved = mark();
+        for i in range(size(audience)) {
+            reset(saved);
+            let sub = item(audience,i);
+            if !flag(sub,"cancelled") {
+                if !is_fail { emit(sub,value) };
+                finish(sub,comp)
+            }
+        }
+    }
+}
+
+export fn future(g:u64, executor:u64) -> u64 needs {native} {
+    let s = state("future");
+    put_bool(s,"resolved",false);
+    put_bool(s,"failed",false);
+    put(s,"value",0);
+    put(s,"error",0);
+    put(s,"subscribers",array());
+    let promise = future_promise(g,s);
+    put(s,"promise",promise);
+    let ref = register_publisher(g,"Future",s,s);
+    let cb = capture_if_set(g,executor);
+    if cb != 0 {
+        if is_function(cb) { let ignored = call1(cb,promise); }
+        else { send_value(g,cb,promise) }
+    };
+    ref
+}
+
+fn subscribe_future(g:u64, s:u64, sub:u64) -> u64 needs {native} {
+    if flag(s,"resolved") {
+        if flag(s,"failed") {
+            finish(sub,completion(true,prop(s,"error")))
+        } else {
+            emit(sub,prop(s,"value"));
+            finish(sub,finished())
+        };
+        inactive(g)
+    } else {
+        let list = prop(s,"subscribers");
+        append(list,sub);
+        callback(g,"unsubscribe",list,sub)
+    }
+}
+
+// --- Deferred ---
+export fn deferred(g:u64, factory:u64) -> u64 needs {native} {
+    let s = state("deferred");
+    put(s,"factory",capture_if_set(g,factory));
+    register_publisher(g,"Deferred",s,s)
+}
+
+fn subscribe_deferred(g:u64, s:u64, sub:u64) -> u64 needs {native} {
+    let factory = prop(s,"factory");
+    let raw = if factory == 0 { 0 } else {
+        if is_function(factory) { call1(factory,0) } else { unary(g,factory,0,false,false) }
+    };
+    let pub = publisher(g,raw);
+    if pub == 0 { inactive(g) } else { invoke1(pub,"subscribe",sub) }
+}
+
+// --- flatMap ---
+export fn cancel_flatmap(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    let pending = prop(link,"pending");
+    if is_array(pending) { let dropped = drain(pending); };
+    stop(link);
+    let inners = prop(link,"inners");
+    if is_array(inners) {
+        let active_list = drain(inners);
+        let saved = mark();
+        for i in range(size(active_list)) {
+            reset(saved);
+            let slot = item(active_list,i);
+            put_bool(slot,"cancelled",true);
+            stop(slot)
+        }
+    }
+}
+
+private fn flatmap_inner_receiver(g:u64, link:u64, slot:u64) -> u64 needs {native} {
+    let sub = object();
+    observe_cancel(g,sub,link,prop(link,"down"));
+    put(sub,"receiveValue",callback(g,"flatmap_inner_value",link,slot));
+    put(sub,"receiveCompletion",callback(g,"flatmap_inner_completion",link,slot));
+    sub
+}
+
+private fn spawn_flatmap_inner(g:u64, link:u64, v:u64) -> unit needs {native} {
+    if active(link) {
+        let plan = prop(link,"plan");
+        let raw = unary(g,prop(plan,"fn"),v,false,false);
+        let pub = publisher(g,raw);
+        if pub != 0 && active(link) {
+            let slot = object();
+            put_bool(slot,"cancelled",false);
+            append(prop(link,"inners"),slot);
+            start(pub,flatmap_inner_receiver(g,link,slot),slot);
+            if flag(slot,"cancelled") { stop(slot) }
+        }
+    }
+}
+
+export fn flatmap_outer_value(g:u64, link:u64, unused:u64, v:u64) -> unit needs {native} {
+    if active(link) {
+        let max_pub = number(prop(link,"plan"),"maxPublishers");
+        let inners = prop(link,"inners");
+        if max_pub > 0 && size(inners) >= max_pub {
+            append(prop(link,"pending"),v)
+        } else {
+            spawn_flatmap_inner(g,link,v)
+        }
+    }
+}
+
+export fn flatmap_outer_completion(g:u64, link:u64, unused:u64, c:u64) -> unit needs {native} {
+    if active(link) {
+        if failed(c) {
+            cancel_flatmap(g,link);
+            finish(prop(link,"down"),c)
+        } else {
+            put_bool(link,"outerFinished",true);
+            put(link,"unsubscribe",0);
+            if size(prop(link,"inners")) == 0 && size(prop(link,"pending")) == 0 {
+                cancel_flatmap(g,link);
+                finish(prop(link,"down"),finished())
+            }
+        }
+    }
+}
+
+export fn flatmap_inner_value(g:u64, link:u64, slot:u64, v:u64) -> unit needs {native} {
+    if active(link) && !flag(slot,"cancelled") {
+        deliver(prop(link,"down"),v)
+    }
+}
+
+export fn flatmap_inner_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) && !flag(slot,"cancelled") {
+        put_bool(slot,"cancelled",true);
+        put(slot,"unsubscribe",0);
+        remove(prop(link,"inners"),slot);
+        if failed(c) {
+            cancel_flatmap(g,link);
+            finish(prop(link,"down"),c)
+        } else {
+            let pending = prop(link,"pending");
+            if size(pending) != 0 && active(link) {
+                let next_val = invoke0(pending,"shift");
+                spawn_flatmap_inner(g,link,next_val)
+            };
+            if active(link) && flag(link,"outerFinished") && size(prop(link,"inners")) == 0 && size(pending) == 0 {
+                cancel_flatmap(g,link);
+                finish(prop(link,"down"),finished())
+            }
+        }
+    }
+}
+
+fn subscribe_flatmap(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let source = prop(plan,"upstream");
+    if source == 0 { inactive(g) } else {
+        let link = link_state(plan,down);
+        put(link,"inners",array());
+        put(link,"pending",array());
+        put_bool(link,"outerFinished",false);
+        let sub = object();
+        observe_cancel(g,sub,link,down);
+        put(sub,"receiveValue",callback(g,"flatmap_outer_value",link,0));
+        put(sub,"receiveCompletion",callback(g,"flatmap_outer_completion",link,0));
+        start(source,sub,link);
+        callback(g,"cancel_flatmap",link,0)
+    }
+}
+
+// --- switchToLatest ---
+private fn stop_current_inner(link:u64) -> unit needs {native} {
+    let current = prop(link,"currentInner");
+    put(link,"currentInner",0);
+    if current != 0 {
+        put_bool(current,"cancelled",true);
+        stop(current)
+    }
+}
+
+export fn cancel_switch(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    stop_current_inner(link);
+    stop(link)
+}
+
+export fn switch_inner_value(g:u64, link:u64, slot:u64, v:u64) -> unit needs {native} {
+    if active(link) && same(prop(link,"currentInner"),slot) && !flag(slot,"cancelled") {
+        deliver(prop(link,"down"),v)
+    }
+}
+
+export fn switch_inner_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) && same(prop(link,"currentInner"),slot) && !flag(slot,"cancelled") {
+        put_bool(slot,"cancelled",true);
+        put(slot,"unsubscribe",0);
+        put(link,"currentInner",0);
+        if failed(c) {
+            cancel_switch(g,link);
+            finish(prop(link,"down"),c)
+        } else {
+            if flag(link,"outerFinished") {
+                cancel_switch(g,link);
+                finish(prop(link,"down"),finished())
+            }
+        }
+    }
+}
+
+export fn switch_outer_value(g:u64, link:u64, unused:u64, raw:u64) -> unit needs {native} {
+    if active(link) {
+        stop_current_inner(link);
+        let pub = publisher(g,raw);
+        if pub != 0 && active(link) {
+            let slot = object();
+            put_bool(slot,"cancelled",false);
+            put(link,"currentInner",slot);
+            let sub = object();
+            observe_cancel(g,sub,link,prop(link,"down"));
+            put(sub,"receiveValue",callback(g,"switch_inner_value",link,slot));
+            put(sub,"receiveCompletion",callback(g,"switch_inner_completion",link,slot));
+            start(pub,sub,slot);
+            if flag(slot,"cancelled") { stop(slot) }
+        }
+    }
+}
+
+export fn switch_outer_completion(g:u64, link:u64, unused:u64, c:u64) -> unit needs {native} {
+    if active(link) {
+        if failed(c) {
+            cancel_switch(g,link);
+            finish(prop(link,"down"),c)
+        } else {
+            put_bool(link,"outerFinished",true);
+            put(link,"unsubscribe",0);
+            if prop(link,"currentInner") == 0 {
+                cancel_switch(g,link);
+                finish(prop(link,"down"),finished())
+            }
+        }
+    }
+}
+
+fn subscribe_switch(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let source = prop(plan,"upstream");
+    if source == 0 { inactive(g) } else {
+        let link = link_state(plan,down);
+        put(link,"currentInner",0);
+        put_bool(link,"outerFinished",false);
+        let sub = object();
+        observe_cancel(g,sub,link,down);
+        put(sub,"receiveValue",callback(g,"switch_outer_value",link,0));
+        put(sub,"receiveCompletion",callback(g,"switch_outer_completion",link,0));
+        start(source,sub,link);
+        callback(g,"cancel_switch",link,0)
+    }
+}
+
+// --- catch ---
+export fn cancel_catch(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    let rec = prop(link,"recovery");
+    put(link,"recovery",0);
+    if rec != 0 {
+        put_bool(rec,"cancelled",true);
+        stop(rec)
+    };
+    stop(link)
+}
+
+export fn catch_recovery_value(g:u64, link:u64, rec:u64, v:u64) -> unit needs {native} {
+    if active(link) && !flag(rec,"cancelled") {
+        deliver(prop(link,"down"),v)
+    }
+}
+
+export fn catch_recovery_completion(g:u64, link:u64, rec:u64, c:u64) -> unit needs {native} {
+    if active(link) && !flag(rec,"cancelled") {
+        put_bool(rec,"cancelled",true);
+        put(rec,"unsubscribe",0);
+        put(link,"recovery",0);
+        put_bool(link,"cancelled",true);
+        finish(prop(link,"down"),c)
+    }
+}
+
+fn handle_catch_completion(g:u64, link:u64, c:u64) -> unit needs {native} {
+    if !failed(c) {
+        cancel_catch(g,link);
+        finish(prop(link,"down"),c)
+    } else {
+        stop(link);
+        let plan = prop(link,"plan");
+        let raw = unary(g,prop(plan,"fn"),prop(c,"error"),false,false);
+        let pub = publisher(g,raw);
+        if pub != 0 && active(link) {
+            let rec = object();
+            put_bool(rec,"cancelled",false);
+            put(link,"recovery",rec);
+            let sub = object();
+            observe_cancel(g,sub,link,prop(link,"down"));
+            put(sub,"receiveValue",callback(g,"catch_recovery_value",link,rec));
+            put(sub,"receiveCompletion",callback(g,"catch_recovery_completion",link,rec));
+            start(pub,sub,rec);
+            if flag(rec,"cancelled") { stop(rec) }
+        } else {
+            if active(link) {
+                cancel_catch(g,link);
+                finish(prop(link,"down"),c)
+            }
+        }
+    }
+}
+
+// --- handleEvents ---
+export fn stop_handle_events(g:u64, link:u64) -> unit needs {native} {
+    let fire = !flag(link,"cancelled") && !flag(link,"completed");
+    put_bool(link,"cancelled",true);
+    if fire {
+        let on_cancel = prop(prop(link,"plan"),"onCancel");
+        if on_cancel != 0 { cancel_callback(g,on_cancel) }
+    };
+    stop(link)
+}
+
+fn subscribe_handle_events(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let source = prop(plan,"upstream");
+    if source == 0 { inactive(g) } else {
+        let link = link_state(plan,down);
+        put_bool(link,"completed",false);
+        let on_sub = prop(plan,"onSubscription");
+        if on_sub != 0 { send_value(g,on_sub,link) };
+        let on_req = prop(plan,"onRequest");
+        if on_req != 0 { send_value(g,on_req,text("unlimited")) };
+        start(source,receiver(g,link,0,false),link);
+        callback(g,"stop_handle_events",link,0)
+    }
+}
+
+export fn handle_events(g:u64, source:u64, handlers:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put(plan,"onSubscription",capture_if_set(g,prop(handlers,"receiveSubscription")));
+    put(plan,"onOutput",capture_if_set(g,prop(handlers,"receiveOutput")));
+    put(plan,"onCompletion",capture_if_set(g,prop(handlers,"receiveCompletion")));
+    put(plan,"onCancel",capture_if_set(g,prop(handlers,"receiveCancel")));
+    put(plan,"onRequest",capture_if_set(g,prop(handlers,"receiveRequest")));
+    operator_publisher(g,text("handleEvents"),plan,HANDLE_EVENTS)
+}
+
+export fn flat_map(g:u64, source:u64, fn_cb:u64, max_publishers:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put(plan,"fn",capture(g,fn_cb));
+    put_number(plan,"maxPublishers",if is_nil(max_publishers) { 0 } else { count_arg(max_publishers) });
+    operator_publisher(g,text("flatMap"),plan,FLAT_MAP)
+}
+
+export fn throttle_op(g:u64, source:u64, interval:u64, scheduler:u64, latest:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put(plan,"delay",delay_ms(interval));
+    put(plan,"scheduler",scheduler);
+    put_bool(plan,"latest",if is_nil(latest) { true } else { truth(latest) });
+    operator_publisher(g,text("throttle"),plan,THROTTLE)
+}
+
+// --- delay / retry / timeout ---
+export fn delay_op(g:u64, source:u64, due:u64, scheduler:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put(plan,"delay",delay_ms(due));
+    put(plan,"scheduler",scheduler);
+    operator_publisher(g,text("delay"),plan,DELAY)
+}
+export fn retry_op(g:u64, source:u64, retries:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put_number(plan,"retries",count_arg(retries));
+    operator_publisher(g,text("retry"),plan,RETRY)
+}
+export fn timeout_op(g:u64, source:u64, interval:u64, scheduler:u64, custom_error:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put(plan,"delay",delay_ms(interval));
+    put(plan,"scheduler",scheduler);
+    put(plan,"customError",or_zero(custom_error));
+    operator_publisher(g,text("timeout"),plan,TIMEOUT)
+}
+
+// --- prepend / append ---
+private fn value_part(value:u64) -> u64 needs {native} {
+    let part = object();
+    put(part,"kind",text("value"));
+    put(part,"value",value);
+    part
+}
+private fn publisher_part(pub:u64) -> u64 needs {native} {
+    let part = object();
+    put(part,"kind",text("publisher"));
+    put(part,"publisher",pub);
+    part
+}
+private fn add_value_parts(parts:u64, values:u64, multiple:bool) -> unit needs {native} {
+    if multiple && is_array(values) {
+        for i in range(size(values)) { append(parts,value_part(item(values,i))) }
+    } else { append(parts,value_part(values)) }
+}
+private fn add_publisher_parts(g:u64, parts:u64, sources:u64, multiple:bool) -> unit needs {native} {
+    if multiple && is_array(sources) {
+        for i in range(size(sources)) {
+            let pub = publisher(g,item(sources,i));
+            if pub != 0 { append(parts,publisher_part(pub)) }
+        }
+    } else {
+        let pub = publisher(g,sources);
+        if pub != 0 { append(parts,publisher_part(pub)) }
+    }
+}
+fn parts_from_arg(g:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    let parts = array();
+    if is_object(arg) && (has(arg,"values") || has(arg,"publishers") || has(arg,"publisher")) {
+        let values = prop(arg,"values");
+        if values != 0 {
+            if is_array(values) { add_value_parts(parts,values,true) }
+            else { add_value_parts(parts,values,false) }
+        };
+        let publishers = prop(arg,"publishers");
+        if publishers != 0 { add_publisher_parts(g,parts,publishers,true) };
+        let single = prop(arg,"publisher");
+        if single != 0 { add_publisher_parts(g,parts,single,false) }
+    } else {
+        let as_publisher = is_text(extra,"publisher") || is_text(extra,"publishers") ||
+            (is_object(extra) && truth(prop(extra,"publishers")));
+        if as_publisher { add_publisher_parts(g,parts,arg,is_array(arg)) }
+        else {
+            if is_array(arg) { add_value_parts(parts,arg,true) }
+            else { add_value_parts(parts,arg,false) }
+        }
+    };
+    parts
+}
+private fn concat_publisher(g:u64, source:u64, parts:u64, mode:u64, name:u64) -> u64 needs {native} {
+    let plan = state("operator");
+    put(plan,"upstream",publisher(g,source));
+    put(plan,"parts",parts);
+    operator_publisher(g,name,plan,mode)
+}
+export fn prepend_op(g:u64, source:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    concat_publisher(g,source,parts_from_arg(g,arg,extra),PREPEND,text("prepend"))
+}
+export fn prepend(g:u64, source:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    prepend_op(g,source,arg,extra)
+}
+export fn append_op(g:u64, source:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    concat_publisher(g,source,parts_from_arg(g,arg,extra),APPEND,text("append"))
+}
+export fn concat_prepend(g:u64, source:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    prepend_op(g,source,arg,extra)
+}
+export fn concat_append(g:u64, source:u64, arg:u64, extra:u64) -> u64 needs {native} {
+    append_op(g,source,arg,extra)
+}
+export fn prepend_publisher(g:u64, source:u64, other:u64) -> u64 needs {native} {
+    let parts = array();
+    add_publisher_parts(g,parts,other,is_array(other));
+    concat_publisher(g,source,parts,PREPEND,text("prepend"))
+}
+export fn append_publisher(g:u64, source:u64, other:u64) -> u64 needs {native} {
+    let parts = array();
+    add_publisher_parts(g,parts,other,is_array(other));
+    concat_publisher(g,source,parts,APPEND,text("append"))
+}
+
+export fn cancel_chain(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    let slots = prop(link,"slots");
+    if is_array(slots) {
+        for i in range(size(slots)) {
+            let slot = item(slots,i);
+            put_bool(slot,"cancelled",true);
+            stop(slot)
+        }
+    }
+}
+export fn chain_value(g:u64, link:u64, slot:u64, v:u64) -> unit needs {native} {
+    if active(link) && !flag(slot,"cancelled") {
+        deliver(prop(link,"down"),v)
+    }
+}
+fn run_chain(g:u64, link:u64, start_index:u64) -> unit needs {native} {
+    let steps = prop(link,"steps");
+    let cursor = object();
+    put_number(cursor,"index",start_index);
+    let finished_publishers = object();
+    put_bool(finished_publishers,"done",false);
+    while number(cursor,"index") < size(steps) && active(link) && !truth(prop(finished_publishers,"done")) {
+        let i = number(cursor,"index");
+        let step = item(steps,i);
+        if is_text(prop(step,"kind"),"value") {
+            deliver(prop(link,"down"),prop(step,"value"));
+            put_number(cursor,"index",sat_add(i,1));
+            if flag(prop(link,"down"),"cancelled") {
+                put_bool(link,"cancelled",true)
+            }
+        } else {
+            let pub = prop(step,"publisher");
+            if pub == 0 {
+                put_number(cursor,"index",sat_add(i,1))
+            } else {
+                let slot = object();
+                put_bool(slot,"cancelled",false);
+                put_number(slot,"index",i);
+                let slots = prop(link,"slots");
+                if is_array(slots) { append(slots,slot) } else {
+                    let created = array();
+                    append(created,slot);
+                    put(link,"slots",created)
+                };
+                put(link,"current",slot);
+                let sub = object();
+                observe_cancel(g,sub,link,prop(link,"down"));
+                put(sub,"receiveValue",callback(g,"chain_value",link,slot));
+                put(sub,"receiveCompletion",callback(g,"chain_completion",link,slot));
+                start(pub,sub,slot);
+                if flag(slot,"cancelled") { stop(slot) };
+                put_bool(finished_publishers,"done",true)
+            }
+        }
+    };
+    if !truth(prop(finished_publishers,"done")) && active(link) {
+        let down = prop(link,"down");
+        if !flag(down,"cancelled") { finish(down,finished()) }
+    }
+}
+export fn chain_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) && !flag(slot,"cancelled") {
+        put_bool(slot,"cancelled",true);
+        if failed(c) {
+            cancel_chain(g,link);
+            let down = prop(link,"down");
+            if !flag(down,"cancelled") { finish(down,c) }
+        } else {
+            run_chain(g,link,sat_add(number(slot,"index"),1))
+        }
+    }
+}
+fn subscribe_chain(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let link = link_state(plan,down);
+    put_bool(link,"cancelled",false);
+    let steps = array();
+    let upstream = object();
+    put(upstream,"kind",text("publisher"));
+    put(upstream,"publisher",prop(plan,"upstream"));
+    let parts = prop(plan,"parts");
+    if number(plan,"mode") == PREPEND {
+        if is_array(parts) { for i in range(size(parts)) { append(steps,item(parts,i)) } };
+        append(steps,upstream)
+    } else {
+        append(steps,upstream);
+        if is_array(parts) { for i in range(size(parts)) { append(steps,item(parts,i)) } }
+    };
+    put(link,"steps",steps);
+    put(link,"slots",array());
+    let cleanup = callback(g,"stop_chain",link,0);
+    put(link,"unsubscribe",cleanup);
+    run_chain(g,link,0);
+    cleanup
+}
+export fn stop_chain(g:u64, link:u64) -> unit needs {native} {
+    cancel_chain(g,link)
+}
+
+export fn cancel_retry(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    let slot = prop(link,"slot");
+    if slot != 0 {
+        put_bool(slot,"cancelled",true);
+        stop(slot)
+    }
+}
+private fn retry_start(g:u64, link:u64) -> unit needs {native} {
+    let plan = prop(link,"plan");
+    let source = prop(plan,"upstream");
+    let slot = object();
+    put_bool(slot,"cancelled",false);
+    put(link,"slot",slot);
+    let sub = object();
+    observe_cancel(g,sub,link,prop(link,"down"));
+    put(sub,"receiveValue",callback(g,"retry_value",link,0));
+    put(sub,"receiveCompletion",callback(g,"retry_completion",link,0));
+    put_number(link,"attempts",sat_add(number(link,"attempts"),1));
+    start(source,sub,slot);
+    if flag(slot,"cancelled") { stop(slot) }
+}
+export fn retry_value(g:u64, link:u64, slot:u64, v:u64) -> unit needs {native} {
+    if active(link) {
+        deliver(prop(link,"down"),v)
+    }
+}
+export fn retry_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) {
+        let plan = prop(link,"plan");
+        let attempts = number(link,"attempts");
+        let retries = number(plan,"retries");
+        let down = prop(link,"down");
+        if !failed(c) {
+            put_bool(link,"cancelled",true);
+            let current = prop(link,"slot");
+            if current != 0 {
+                put_bool(current,"cancelled",true);
+                stop(current)
+            };
+            if !flag(down,"cancelled") { finish(down,c) }
+        } else {
+            if attempts <= retries {
+                let current = prop(link,"slot");
+                if current != 0 {
+                    put_bool(current,"cancelled",true);
+                    stop(current)
+                };
+                retry_start(g,link)
+            } else {
+                put_bool(link,"cancelled",true);
+                let current = prop(link,"slot");
+                if current != 0 {
+                    put_bool(current,"cancelled",true);
+                    stop(current)
+                };
+                if !flag(down,"cancelled") { finish(down,c) }
+            }
+        }
+    }
+}
+fn subscribe_retry(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let source = prop(plan,"upstream");
+    if source == 0 { inactive(g) } else {
+        let link = link_state(plan,down);
+        put_number(link,"attempts",0);
+        let cleanup = callback(g,"cancel_retry",link,0);
+        put(link,"unsubscribe",cleanup);
+        retry_start(g,link);
+        cleanup
+    }
+}
+
+export fn cancel_timeout(g:u64, link:u64) -> unit needs {native} {
+    put_bool(link,"cancelled",true);
+    clear_pending(g,link);
+    let slot = prop(link,"slot");
+    if slot != 0 {
+        put_bool(slot,"cancelled",true);
+        stop(slot)
+    }
+}
+export fn receive_timeout(g:u64, w:u64, link:u64) -> unit needs {native} {
+    if same(prop(link,"waiter"),w) {
+        put(link,"waiter",null_ref());
+        if active(link) {
+            cancel_timeout(g,link);
+            let down = prop(link,"down");
+            let custom = prop(prop(link,"plan"),"customError");
+            let error = if truth(custom) { custom } else { text("Took too long") };
+            if !flag(down,"cancelled") { finish(down,completion(true,error)) }
+        }
+    }
+}
+export fn timeout_value(g:u64, link:u64, slot:u64, v:u64) -> unit needs {native} {
+    if active(link) {
+        arm_timeout(g,link);
+        deliver(prop(link,"down"),v)
+    }
+}
+export fn timeout_completion(g:u64, link:u64, slot:u64, c:u64) -> unit needs {native} {
+    if active(link) {
+        put_bool(link,"cancelled",true);
+        clear_pending(g,link);
+        let down = prop(link,"down");
+        if !flag(down,"cancelled") { finish(down,c) }
+    }
+}
+fn subscribe_timeout(g:u64, plan:u64, down:u64) -> u64 needs {native} {
+    let source = prop(plan,"upstream");
+    if source == 0 { inactive(g) } else {
+        let link = link_state(plan,down);
+        put_bool(link,"timedOut",false);
+        let slot = object();
+        put_bool(slot,"cancelled",false);
+        put(link,"slot",slot);
+        let sub = object();
+        observe_cancel(g,sub,link,down);
+        put(sub,"receiveValue",callback(g,"timeout_value",link,0));
+        put(sub,"receiveCompletion",callback(g,"timeout_completion",link,0));
+        let cleanup = callback(g,"cancel_timeout",link,0);
+        put(link,"unsubscribe",cleanup);
+        arm_timeout(g,link);
+        start(source,sub,slot);
+        if flag(slot,"cancelled") { stop(slot) };
+        cleanup
+    }
+}

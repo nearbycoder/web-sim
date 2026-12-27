@@ -52,7 +52,7 @@ node --test tests/ios-axolotl-navigation.test.mjs tests/ios-axolotl-attachments.
 
 The [interaction tests](../tests/ios-dabble-interactions.test.mjs) create, find and edit to-dos with multiline notes and checklists. They exercise swipe and context actions after redraws, undo completion, duplicate a task and trash only the edited copy. Further checks move a task under a project heading, rename a nested project, convert a scheduled task to a project and verify the Logbook. On iPad, switching columns commits the project's title and notes. Dates and tags survive a cold launch.
 
-The reminder tests grant or deny simulated notification permission, edit a reminder's time, relaunch the app and complete a task to cancel its pending reminder. With permission denied, the scheduled task remains in Upcoming. Completing a daily task creates its next occurrence through Dabble's own logic. Web Sim schedules [one-time calendar notifications](ios-runtime.md#local-reminders). It rejects repeating triggers.
+The reminder tests grant or deny simulated notification permission, edit a reminder's time, relaunch the app and complete a task to cancel its pending reminder. With permission denied, the scheduled task remains in Upcoming. Completing a daily task creates its next occurrence through Dabble's own logic. Web Sim supports [calendar (one-shot, repeating, and partial `NSDateComponents`) and time-interval notification triggers](ios-runtime.md#local-reminders).
 
 The [date test](../tests/ios-services-oil-dabble.test.mjs) advances through a 23-hour local day in Los Angeles. The [worker test](../tests/ios-dabble-worker-reminders.test.mjs) moves a simulated clock across that transition, restarts before the reminder is due and suspends the guest through the due time. Dabble restores the task and resubmits the reminder. The worker posts it once on resume, with no external request.
 
@@ -68,7 +68,7 @@ The persistence checks use encrypted app storage with an isolated IndexedDB impl
 
 ## Try a build in the browser
 
-Preparation leaves the simulator library and browser data alone. To try either latest build, start Web Sim with `npm run dev`, then drag its cached IPA onto the page or use **Apps → +**. This stores the import in the browser's IndexedDB. For a server installation, run the corresponding command and refresh the tab.
+Preparation leaves the simulator library and browser data alone. To try either latest build, start Web Sim with `npm run dev`, then drag its cached IPA (or `.app.zip` / `-iOS-unsigned.zip`) onto the page or use **Apps → +**. This stores the import in the browser's IndexedDB. For a server installation, run the corresponding command and refresh the tab.
 
 ```sh
 npm run ipa -- .work/github-ipas/Dabble-iOS-unsigned.ipa

@@ -16,7 +16,7 @@ function readString(g, ptr) {
     return ''
   }
 }
-function retainBlock(g, block) {
+export function retainBlock(g, block) {
   if (!block) return 0
   if (typeof block === 'function') return block
   if (typeof g.symbol === 'function' && typeof g.ptr === 'function' && typeof g.copy === 'function') {
@@ -33,7 +33,7 @@ function retainBlock(g, block) {
   }
   return block
 }
-function invokeBlock(g, block, ...args) {
+export function invokeBlock(g, block, ...args) {
   if (!block) return 0n
   if (typeof block === 'function') return block(...args)
   if (typeof g.ptr !== 'function' || typeof g.call !== 'function') return 0n
@@ -140,6 +140,7 @@ export function motionBridge(create, adapters) {
     reg: i => guest.reg?.(i) ?? guest.x(i),
     retain: i => pin(retainBlock(guest, get(i))),
     block: i => { invokeBlock(guest, get(i)) },
+    block_finished: (i, finished) => { invokeBlock(guest, get(i), finished ? 1 : 0) },
     take_last: a => pin(get(a).pop()),
     snapshot: a => pin([...get(a)]),
     map_size: a => get(a)?.size ?? 0,
@@ -359,7 +360,9 @@ function publishScalars(c, get, count) {
     layer.presentationValues ??= Object.create(null)
     layer.presentationValues[key] = value
     if (tag <= 4) {
-      layer[key] = model
+      if (!(tag === 1 && key === 'opacity' && layer._uiViewAlphaAnim)) {
+        layer[key] = model
+      }
       if (tag === 3) layer.radius = model
     } else {
       const frame = layer.frame ?? { x: 0, y: 0, width: 0, height: 0 }
@@ -370,6 +373,118 @@ function publishScalars(c, get, count) {
       if (owner) owner.frame = { ...layer.frame }
     }
   }
+}
+
+export function decomposeAffine(m) {
+  const [a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0] = Array.isArray(m) ? m : [1, 0, 0, 1, 0, 0]
+  const sx = Math.hypot(a, b)
+  const det = a * d - b * c
+  const sy = (det < 0 ? -1 : 1) * Math.hypot(c, d)
+  const rot = Math.atan2(b, a)
+  return {
+    sx: Number.isFinite(sx) ? sx : 1,
+    sy: Number.isFinite(sy) ? sy : 1,
+    rot: Number.isFinite(rot) ? rot : 0,
+    tx: Number.isFinite(tx) ? tx : 0,
+    ty: Number.isFinite(ty) ? ty : 0,
+  }
+}
+
+export function composeAffine({ sx = 1, sy = 1, rot = 0, tx = 0, ty = 0 }) {
+  const cos = Math.cos(rot), sin = Math.sin(rot)
+  return [cos * sx, sin * sx, -sin * sy, cos * sy, tx, ty]
+}
+
+function syncLayerTransform(g, layer) {
+  if (!layer?.transformProps) return
+  const tp = layer.transformProps
+  const sx = tp['transform.scale.x'] ?? tp['transform.scale'] ?? 1
+  const sy = tp['transform.scale.y'] ?? tp['transform.scale'] ?? 1
+  const rot = tp['transform.rotation.z'] ?? tp['transform.rotation'] ?? 0
+  const tx = tp['transform.translation.x'] ?? 0
+  const ty = tp['transform.translation.y'] ?? 0
+  const m = composeAffine({ sx, sy, rot, tx, ty })
+  layer.transform = m
+  if (layer.ownerView) {
+    const owner = g.objects?.get(layer.ownerView)
+    if (owner) owner.transform = [...m]
+  }
+}
+
+function clearLayerAlphaAnim(layer) {
+  if (!layer?._uiViewAlphaAnim) return
+  let hasOpacity = false
+  if (layer.animations) {
+    for (const entry of layer.animations.values()) {
+      if (entry?.anim?.keyPath === 'opacity' && !entry.completed) { hasOpacity = true; break }
+    }
+  }
+  if (!hasOpacity) {
+    layer._uiViewAlphaAnim = false
+    if (layer.presentationValues) delete layer.presentationValues.opacity
+  }
+}
+
+const f64View = new DataView(new ArrayBuffer(8))
+function writeDoubleMem(g, addr, val) {
+  f64View.setFloat64(0, Number.isFinite(val) ? val : 0, true)
+  g.put(addr, f64View.getBigUint64(0, true))
+}
+function readDoubleMem(g, addr) {
+  f64View.setBigUint64(0, BigInt.asUintN(64, g.word(addr)), true)
+  return f64View.getFloat64(0, true)
+}
+
+function handleTransform3DImport(g, name) {
+  if (!name.startsWith('_CATransform3D')) return false
+  const write16 = vals => {
+    const dst = g.x(8)
+    if (dst) for (let i = 0; i < 16; i++) writeDoubleMem(g, dst + i * 8, vals[i])
+    return true
+  }
+  if (name === '_CATransform3DMakeScale') {
+    const sx = g.double(0), sy = g.double(1), sz = g.double(2)
+    return write16([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, 0, 0, 0, 1])
+  }
+  if (name === '_CATransform3DMakeTranslation') {
+    const tx = g.double(0), ty = g.double(1), tz = g.double(2)
+    return write16([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1])
+  }
+  if (name === '_CATransform3DMakeRotation') {
+    const angle = g.double(0), ax = g.double(1), ay = g.double(2), az = g.double(3)
+    const len = Math.hypot(ax, ay, az)
+    if (len < 1e-12) return write16([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+    const x = ax / len, y = ay / len, z = az / len
+    const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c
+    return write16([
+      t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
+      t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+      t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0,
+      0, 0, 0, 1,
+    ])
+  }
+  if (name === '_CATransform3DMakeAffineTransform') {
+    const src = g.x(0)
+    const m = src ? Array.from({ length: 6 }, (_, i) => readDoubleMem(g, src + i * 8)) : [1, 0, 0, 1, 0, 0]
+    return write16([m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1])
+  }
+  if (name === '_CATransform3DGetAffineTransform') {
+    const src = g.x(0), dst = g.x(8)
+    const m = src ? Array.from({ length: 16 }, (_, i) => readDoubleMem(g, src + i * 8)) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    const out = [m[0], m[1], m[4], m[5], m[12], m[13]]
+    if (dst) for (let i = 0; i < 6; i++) writeDoubleMem(g, dst + i * 8, out[i])
+    return true
+  }
+  if (name === '_CATransform3DIsIdentity') {
+    const src = g.x(0)
+    if (!src) { g.ret(1); return true }
+    const id = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    let ok = true
+    for (let i = 0; i < 16; i++) if (Math.abs(readDoubleMem(g, src + i * 8) - id[i]) > 1e-9) { ok = false; break }
+    g.ret(ok ? 1 : 0)
+    return true
+  }
+  return false
 }
 
 const quartz = motionBridge(createQuartz, ({ get, pin, current, send, motion, values, cells }) => ({
@@ -426,7 +541,299 @@ const quartz = motionBridge(createQuartz, ({ get, pin, current, send, motion, va
   stage_scalars: (a, i, n) => stageScalars(current(), motion(), values(), cells(), pin, get(a), i, n),
   publish_scalars: n => publishScalars(cells(), get, n),
   sample: e => sampleTrack(current(), motion(), values(), get(e), cells(), pin),
+  sync_transform: l => syncLayerTransform(current(), get(l)),
+  clear_alpha_anim: l => clearLayerAlphaAnim(get(l)),
+  transform3d_import: name => handleTransform3DImport(current(), name),
 }))
+
+function parseColorRGBA(css) {
+  if (typeof css !== 'string') return null
+  const s = css.trim()
+  if ((s.length === 7 || s.length === 9) && s[0] === '#') {
+    const r = parseInt(s.slice(1, 3), 16)
+    const g = parseInt(s.slice(3, 5), 16)
+    const b = parseInt(s.slice(5, 7), 16)
+    const a = s.length === 9 ? parseInt(s.slice(7, 9), 16) / 255 : 1
+    return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b, a] : null
+  }
+  const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s)
+  if (!m) return null
+  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1]
+}
+
+function resolveRecColor(g, rec, key) {
+  const src = rec?.[key]
+  if (!src) return null
+  const target = typeof src === 'number' ? g.objects?.get(src) : src
+  const val = target?.value
+  return typeof val === 'string' ? val : null
+}
+
+function isLayerRec(rec) {
+  const n = rec?.base || rec?.name || ''
+  return n === 'CALayer' || n === 'CAGradientLayer' || n === 'CAShapeLayer' || n === 'CATextLayer'
+}
+
+function isViewOrLayerRec(rec) {
+  if (!rec) return false
+  if (isLayerRec(rec)) return true
+  if (rec.frame || rec.layer || rec.alpha !== undefined || rec.transform || rec.background) return true
+  const n = rec.base || rec.name || ''
+  return n.startsWith('UI') && n !== 'UIColor' && n !== 'UIFont' && n !== 'UIImage' && n !== 'UIScreen' &&
+    n !== 'UIApplication' && n !== 'UILayoutGuide' && !n.endsWith('Controller') && !n.endsWith('Item') && !n.endsWith('Action')
+}
+
+function snapshotAnimatedState(g) {
+  const snap = new Map()
+  if (!g.objects) return snap
+  for (const [ptr, rec] of g.objects) {
+    if (!isViewOrLayerRec(rec)) continue
+    const layerPtr = isLayerRec(rec) ? ptr : (rec.layer || 0)
+    const layerRec = layerPtr ? g.objects.get(layerPtr) : null
+    const bg = isLayerRec(rec)
+      ? resolveRecColor(g, rec, 'backgroundColor')
+      : (resolveRecColor(g, rec, 'background') || resolveRecColor(g, layerRec, 'backgroundColor'))
+    const cornerRadius = layerRec ? (layerRec.cornerRadius ?? layerRec.radius ?? 0) : (rec.radius ?? 0)
+    snap.set(ptr, {
+      isLayer: isLayerRec(rec),
+      alpha: typeof rec.alpha === 'number' ? rec.alpha : 1,
+      opacity: typeof rec.opacity === 'number' ? rec.opacity : 1,
+      frame: rec.frame ? { x: rec.frame.x || 0, y: rec.frame.y || 0, width: rec.frame.width || 0, height: rec.frame.height || 0 } : null,
+      bg,
+      cornerRadius: typeof cornerRadius === 'number' ? cornerRadius : 0,
+      transform: Array.isArray(rec.transform) ? [...rec.transform] : (Array.isArray(layerRec?.transform) ? [...layerRec.transform] : [1, 0, 0, 1, 0, 0]),
+    })
+  }
+  return snap
+}
+
+const UIVIEW_CURVES = [
+  { name: 'easeInEaseOut', c1x: 0.42, c1y: 0, c2x: 0.58, c2y: 1 },
+  { name: 'easeIn', c1x: 0.42, c1y: 0, c2x: 1, c2y: 1 },
+  { name: 'easeOut', c1x: 0, c1y: 0, c2x: 0.58, c2y: 1 },
+  { name: 'linear', c1x: 0, c1y: 0, c2x: 1, c2y: 1 },
+]
+
+export function recordUIViewAnimation(g, opts, animationsBlock, completionBlock) {
+  const { duration = 0, delay = 0, damping = 1, velocity = 0, options = 0, spring = false, withoutAnimation = false, transition = false } = opts || {}
+  g._uiViewAnimStack ??= []
+
+  if (withoutAnimation) {
+    const outer = g._uiViewAnimStack.at(-1)
+    const preNoAnim = outer && !outer.disable ? snapshotAnimatedState(g) : null
+    g._uiViewAnimStack.push({ disable: true })
+    try { invokeBlock(g, animationsBlock) } finally { g._uiViewAnimStack.pop() }
+    if (preNoAnim && outer && !outer.disable) {
+      const postNoAnim = snapshotAnimatedState(g)
+      for (const [ptr, post] of postNoAnim) {
+        const pre = preNoAnim.get(ptr)
+        const base = outer.snapshot.get(ptr)
+        if (!pre || !base) continue
+        if (Math.abs(post.alpha - pre.alpha) > 1e-6) base.alpha = post.alpha
+        if (Math.abs(post.opacity - pre.opacity) > 1e-6) base.opacity = post.opacity
+        if (post.frame && pre.frame && (Math.abs(post.frame.x - pre.frame.x) > 1e-4 ||
+            Math.abs(post.frame.y - pre.frame.y) > 1e-4 ||
+            Math.abs(post.frame.width - pre.frame.width) > 1e-4 ||
+            Math.abs(post.frame.height - pre.frame.height) > 1e-4)) {
+          base.frame = { ...post.frame }
+        }
+        if (post.bg !== pre.bg) base.bg = post.bg
+        if (Math.abs(post.cornerRadius - pre.cornerRadius) > 1e-4) base.cornerRadius = post.cornerRadius
+        if (post.transform.some((v, i) => Math.abs(v - pre.transform[i]) > 1e-5)) {
+          base.transform = [...post.transform]
+        }
+      }
+    }
+    return
+  }
+
+  if (transition || !(duration > 0) || g._uiViewAnimStack.some(s => s.disable)) {
+    invokeBlock(g, animationsBlock)
+    if (completionBlock) invokeBlock(g, completionBlock, 1)
+    return
+  }
+
+  const before = snapshotAnimatedState(g)
+  const frameCtx = { disable: false, snapshot: before }
+  g._uiViewAnimStack.push(frameCtx)
+  try { invokeBlock(g, animationsBlock) } finally { g._uiViewAnimStack.pop() }
+
+  const baseline = frameCtx.snapshot
+  const now = typeof g._mediaTimeSec === 'number' && Number.isFinite(g._mediaTimeSec)
+    ? g._mediaTimeSec : (performance.now() / 1000)
+  const curve = UIVIEW_CURVES[(Number(options) >>> 16) & 3] || UIVIEW_CURVES[0]
+  const timingFnPtr = g.object('CAMediaTimingFunction', { ...curve })
+  const d = Math.max(0.001, Number(duration))
+  const del = Math.max(0, Number(delay) || 0)
+  const dampRatio = Math.max(0.05, Math.min(2, Number(damping) || 1))
+  const omega = 4 / Math.max(0.05, d)
+  const stiffness = omega * omega
+  const springDamping = 2 * dampRatio * omega
+
+  const tracker = completionBlock ? {
+    block: retainBlock(g, completionBlock),
+    pending: 0,
+    committed: false,
+    fired: false,
+    withFinished: true,
+    allFinished: true,
+  } : null
+
+  let tracksAdded = 0
+  const ensureBackingLayer = (viewPtr, viewRec) => {
+    if (viewRec.layer && g.objects.has(viewRec.layer)) return viewRec.layer
+    const lp = g.object('CALayer', undefined)
+    const lr = g.objects.get(lp)
+    lr.ownerView = viewPtr
+    if (viewRec.frame) {
+      lr.frame = { ...viewRec.frame }
+      lr.bounds = { x: 0, y: 0, width: viewRec.frame.width || 0, height: viewRec.frame.height || 0 }
+    }
+    if (viewRec.clipsToBounds !== undefined) lr.masksToBounds = !!viewRec.clipsToBounds
+    viewRec.layer = lp
+    return lp
+  }
+
+  const attachTrack = (layerPtr, keyPath, fromWrapped, toWrapped) => {
+    const cls = spring ? 'CASpringAnimation' : 'CABasicAnimation'
+    const animState = {
+      kind: spring ? 'spring' : 'basic',
+      keyPath,
+      duration: d,
+      explicitDuration: true,
+      beginTime: del > 0 ? now + del : 0,
+      speed: 1,
+      timeOffset: 0,
+      repeatCount: 0,
+      repeatDuration: 0,
+      autoreverses: false,
+      fillMode: del > 0 ? 'backwards' : 'removed',
+      removedOnCompletion: true,
+      timingFunction: spring ? 0 : timingFnPtr,
+      delegate: 0,
+      fromValue: fromWrapped,
+      toValue: toWrapped,
+      byValue: 0,
+      mass: 1,
+      stiffness,
+      damping: springDamping,
+      initialVelocity: Number(velocity) || 0,
+      values: null,
+      keyTimes: null,
+      calculationMode: 'linear',
+      animations: null,
+    }
+    const animPtr = g.object(cls, animState)
+    g._uiAnimSeq = (g._uiAnimSeq || 0) + 1
+    const key = 'uiview.' + keyPath + '.' + g._uiAnimSeq
+    if (addLayerAnimation(g, layerPtr, animPtr, key)) {
+      const layerRec = g.objects.get(layerPtr)
+      const entry = layerRec?.animations?.get(key)
+      if (entry && tracker) {
+        entry.tracker = tracker
+        tracker.pending++
+      }
+      tracksAdded++
+    }
+  }
+
+  for (const [ptr, old] of baseline) {
+    const rec = g.objects.get(ptr)
+    if (!rec) continue
+    if (old.isLayer && rec.ownerView) continue // handled via ownerView to avoid duplicates
+
+    const layerPtr = old.isLayer ? ptr : (rec.layer || 0)
+    const layerRec = layerPtr ? g.objects.get(layerPtr) : null
+    const getLayerPtr = () => old.isLayer ? ptr : ensureBackingLayer(ptr, rec)
+
+    // 1. Alpha / Opacity
+    if (!old.isLayer) {
+      const newAlpha = typeof rec.alpha === 'number' ? rec.alpha : 1
+      if (Math.abs(newAlpha - old.alpha) > 1e-6) {
+        const lp = getLayerPtr()
+        const lr = g.objects.get(lp)
+        lr._uiViewAlphaAnim = true
+        attachTrack(lp, 'opacity', { kind: 'number', value: old.alpha }, { kind: 'number', value: newAlpha })
+      }
+    } else {
+      const newOpacity = typeof rec.opacity === 'number' ? rec.opacity : 1
+      if (Math.abs(newOpacity - old.opacity) > 1e-6) {
+        attachTrack(ptr, 'opacity', { kind: 'number', value: old.opacity }, { kind: 'number', value: newOpacity })
+      }
+    }
+
+    // 2. Frame (position + bounds.size)
+    if (old.frame && rec.frame) {
+      const nf = { x: rec.frame.x || 0, y: rec.frame.y || 0, width: rec.frame.width || 0, height: rec.frame.height || 0 }
+      const of = old.frame
+      const oldCx = of.x + of.width / 2, oldCy = of.y + of.height / 2
+      const newCx = nf.x + nf.width / 2, newCy = nf.y + nf.height / 2
+      const posChanged = Math.abs(newCx - oldCx) > 1e-4 || Math.abs(newCy - oldCy) > 1e-4
+      const sizeChanged = Math.abs(nf.width - of.width) > 1e-4 || Math.abs(nf.height - of.height) > 1e-4
+      if (posChanged || sizeChanged) {
+        const lp = getLayerPtr()
+        const lr = g.objects.get(lp)
+        lr.frame = { ...nf }
+        lr.bounds = { x: 0, y: 0, width: nf.width, height: nf.height }
+        if (posChanged) {
+          attachTrack(lp, 'position', { kind: 'point', value: { x: oldCx, y: oldCy } }, { kind: 'point', value: { x: newCx, y: newCy } })
+        }
+        if (sizeChanged) {
+          attachTrack(lp, 'bounds.size', { kind: 'size', value: { width: of.width, height: of.height } }, { kind: 'size', value: { width: nf.width, height: nf.height } })
+        }
+      }
+    }
+
+    // 3. Background Color
+    const newBg = old.isLayer
+      ? resolveRecColor(g, rec, 'backgroundColor')
+      : (resolveRecColor(g, rec, 'background') || resolveRecColor(g, layerRec, 'backgroundColor'))
+    if (newBg && newBg !== old.bg) {
+      const toRGBA = parseColorRGBA(newBg)
+      const fromRGBA = parseColorRGBA(old.bg) || (toRGBA ? [toRGBA[0], toRGBA[1], toRGBA[2], 0] : null)
+      if (fromRGBA && toRGBA) {
+        attachTrack(getLayerPtr(), 'backgroundColor', { kind: 'color', value: fromRGBA }, { kind: 'color', value: toRGBA })
+      }
+    }
+
+    // 4. Corner Radius
+    const curLayer = old.isLayer ? rec : (rec.layer ? g.objects.get(rec.layer) : null)
+    const newRadius = curLayer ? (curLayer.cornerRadius ?? curLayer.radius ?? 0) : (rec.radius ?? 0)
+    if (Math.abs(newRadius - old.cornerRadius) > 1e-4) {
+      attachTrack(getLayerPtr(), 'cornerRadius', { kind: 'number', value: old.cornerRadius }, { kind: 'number', value: newRadius })
+    }
+
+    // 5. Transform (scale, rotation, translation)
+    const newT = Array.isArray(rec.transform) ? rec.transform : (Array.isArray(curLayer?.transform) ? curLayer.transform : [1, 0, 0, 1, 0, 0])
+    const tChanged = newT.some((v, i) => Math.abs(v - (old.transform[i] ?? (i === 0 || i === 3 ? 1 : 0))) > 1e-5)
+    if (tChanged) {
+      const lp = getLayerPtr()
+      const lr = g.objects.get(lp)
+      const d0 = decomposeAffine(old.transform)
+      const d1 = decomposeAffine(newT)
+      lr.transformProps = {
+        'transform.scale.x': d1.sx,
+        'transform.scale.y': d1.sy,
+        'transform.rotation.z': d1.rot,
+        'transform.translation.x': d1.tx,
+        'transform.translation.y': d1.ty,
+      }
+      if (Math.abs(d1.sx - d0.sx) > 1e-5) attachTrack(lp, 'transform.scale.x', { kind: 'number', value: d0.sx }, { kind: 'number', value: d1.sx })
+      if (Math.abs(d1.sy - d0.sy) > 1e-5) attachTrack(lp, 'transform.scale.y', { kind: 'number', value: d0.sy }, { kind: 'number', value: d1.sy })
+      if (Math.abs(d1.rot - d0.rot) > 1e-5) attachTrack(lp, 'transform.rotation.z', { kind: 'number', value: d0.rot }, { kind: 'number', value: d1.rot })
+      if (Math.abs(d1.tx - d0.tx) > 1e-4) attachTrack(lp, 'transform.translation.x', { kind: 'number', value: d0.tx }, { kind: 'number', value: d1.tx })
+      if (Math.abs(d1.ty - d0.ty) > 1e-4) attachTrack(lp, 'transform.translation.y', { kind: 'number', value: d0.ty }, { kind: 'number', value: d1.ty })
+    }
+  }
+
+  if (tracker) {
+    tracker.committed = true
+    if (tracksAdded === 0) {
+      tracker.fired = true
+      invokeBlock(g, tracker.block, 1)
+    }
+  }
+}
 
 export const animationHostNames = quartz.names
 export const isAnimationClass = name => animationHostNames.has(name)

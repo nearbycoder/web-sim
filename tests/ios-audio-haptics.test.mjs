@@ -467,6 +467,11 @@ test('AVAudioEngine graph manages nodes, connections, formats, PCM buffers, file
   send(playerNode, 'play')
   assert.equal(send(playerNode, 'isPlaying'), 1)
   drainWork()
+  const bufPlayCmd = commands.find(c => c.type === 'playBuffer')
+  assert.ok(bufPlayCmd)
+  assert.equal(bufPlayCmd.frameLength, 1024)
+  assert.equal(bufDone.count(), 0)
+  assert.equal(finishPlayback(g, bufPlayCmd.playerId, true), true)
   assert.equal(bufDone.count(), 1)
   assert.equal(fileDone.count(), 1)
   const filePlayCmd = commands.find(c => c.type === 'play' && c.url === 'file:///guest/Documents/fx.wav')
@@ -476,7 +481,7 @@ test('AVAudioEngine graph manages nodes, connections, formats, PCM buffers, file
   // scheduleBuffer:atTime:options:completionHandler: while already playing
   const bufDone2 = makeBlock()
   send(playerNode, 'scheduleBuffer:atTime:options:completionHandler:', pcm, 0, 1, bufDone2.block)
-  drainWork()
+  assert.equal(finishPlayback(g, bufPlayCmd.playerId, true), true)
   assert.equal(bufDone2.count(), 1)
 
   // Pause & stop node, pause & stop engine, detach node

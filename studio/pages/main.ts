@@ -1,9 +1,13 @@
 import { BrowserSimulator, examples, type Sample } from './packages'
-import { models } from '../ui/simulator'
+import { models, STUDIO_LOCATIONS, type AppearanceMode, type LocationRouteId } from '../ui/simulator'
 import { inspectStorage } from '../ui/inspector'
 import { button, byId, download, icon, message, nodes, tag, titled } from './dom'
 import { stepFor } from './steps.mjs'
 import { testEditor } from './editor'
+import {
+  buildAppMetadata, buildPaletteCommands, filterCommands, filterLogEntries, inspectBuildFile,
+  makeLogEntry, parseStudioQuery, safeAreaInsets, shareableStudioUrl,
+} from './studio-kit.mjs'
 import type { Control } from '../../web/types'
 
 type Entry={key:string,source:Sample|File,title:string,icon?:string}
@@ -12,12 +16,31 @@ const files:Entry[]=[]
 const file=byId<HTMLInputElement>('file'), device=byId<HTMLSelectElement>('device')
 const dialog=byId<HTMLDialogElement>('confirm'), guide=byId<HTMLDialogElement>('guide-sheet')
 const wide=matchMedia('(min-width: 1041px)'), small=matchMedia('(max-width: 749px)')
+const systemColorScheme=matchMedia('(prefers-color-scheme: dark)')
 const filter=byId<HTMLInputElement>('filter'),items=byId('items')
 const active=button('active-app')
+const controlsPopover=byId('device-controls')
+const controlsToggle=button('controls-toggle')
+const locationPreset=byId<HTMLSelectElement>('ctrl-location-preset')
+const latInput=byId<HTMLInputElement>('ctrl-lat')
+const lonInput=byId<HTMLInputElement>('ctrl-lon')
+const localeSelect=byId<HTMLSelectElement>('ctrl-locale')
 let current:Entry=samples[0]
 let loading:AbortController|undefined
-let tab='tests', drawer='', timer=0, refreshTimer=0, failed=false
+let tab='tests', drawer='', timer=0, refreshTimer=0, failed=false, controlsOpen=false
 let previousScan='', sequence=0, pendingSave:Promise<void>=Promise.resolve()
+let safeGrid=false, miniOpen=false, logFilter='all', logSequence=0
+let logEntries:ReturnType<typeof makeLogEntry>[]=[]
+let paletteItems:ReturnType<typeof buildPaletteCommands>=[]
+let paletteIndex=0
+
+const bootQuery=parseStudioQuery(location.search,{devices:models})
+if(bootQuery.device){
+  const requestedModel=models.find(m=>m.id===bootQuery.device)
+  if(requestedModel){
+    try{localStorage.setItem('studio-device-'+requestedModel.os,requestedModel.id)}catch{}
+  }
+}
 
 function notice(text:string) {
   const el=byId('toast')
@@ -52,11 +75,76 @@ guide.onclick=e=>{if(e.target===guide){
 }}
 
 const sim=new BrowserSimulator(byId('stage'),byId('shell'),byId('mount'),byId('plane'),{
-  offline:true,notice,error:problem,changed:sync,event:()=>{},
+  offline:true,notice,error:problem,changed:sync,event:(kind,data)=>logEvent(kind,data),
   permission:name=>ask('Simulate permission?',current.title+' requested '+name+'. This only changes the simulated device.','Allow'),
 })
 const editor=testEditor(sim,action,notice,()=>ask('Restore steps?',
   'Replace the current test with the original steps for this app.','Restore'))
+
+function logEvent(kind:string,data:unknown) {
+  const entry=makeLogEntry(kind,data,Date.now())
+  entry.time=Date.now()+logSequence++
+  logEntries.unshift(entry)
+  if(logEntries.length>150)logEntries.length=150
+  renderLog()
+}
+function renderLog() {
+  const list=byId('log-list'), empty=byId('mini-empty')
+  if(!list)return
+  const visible=filterLogEntries(logEntries,logFilter)
+  const fragment=document.createDocumentFragment()
+  for(const entry of visible){
+    const li=tag('li',undefined,'log-entry')
+    li.dataset.channel=entry.channel
+    const stamp=entry.time?new Date(entry.time).toLocaleTimeString([], {hour12:false, hour:'2-digit', minute:'2-digit', second:'2-digit'}):''
+    li.append(
+      tag('span',stamp,'log-time'),
+      tag('span',entry.channel==='network'?'NET':'LOG','log-channel'),
+      tag('strong',entry.title,'log-title'),
+      tag('code',entry.detail,'log-detail'),
+    )
+    fragment.append(li)
+  }
+  list.replaceChildren(fragment)
+  empty.hidden=visible.length>0
+  byId('log-count').textContent=logEntries.length+' event'+(logEntries.length===1?'':'s')
+}
+function setMini(open:boolean) {
+  miniOpen=open
+  byId('mini-drawer').hidden=!open
+  const toggle=button('quick-console')
+  toggle.setAttribute('aria-expanded',String(open))
+  toggle.setAttribute('aria-pressed',String(open))
+  renderLog()
+}
+function renderSafeArea() {
+  const overlay=byId('safe-area-grid')
+  if(!overlay)return
+  const live=sim.running&&!loading&&!failed
+  overlay.hidden=!safeGrid||!live
+  if(overlay.hidden){overlay.replaceChildren();return}
+  const insets=safeAreaInsets(sim.display)
+  const fragment=document.createDocumentFragment()
+  for(const edge of ['top','bottom','left','right'] as const){
+    const band=tag('i')
+    band.dataset.edge=edge
+    const value=insets.percentages[edge]
+    if(edge==='top'||edge==='bottom')band.style.height=value+'%'
+    else band.style.width=value+'%'
+    fragment.append(band)
+  }
+  overlay.replaceChildren(fragment)
+}
+function toggleSafeGrid(force?:boolean) {
+  if(!sim.running||loading||failed){
+    notice('Run a build to show the safe-area grid.')
+    return
+  }
+  safeGrid=typeof force==='boolean'?force:!safeGrid
+  renderSafeArea()
+  sync()
+  logEvent('console',{level:'info',message:safeGrid?'Safe-area grid shown':'Safe-area grid hidden'})
+}
 
 function action(command:string) {
   if(!sim.running)return
@@ -65,7 +153,7 @@ function action(command:string) {
     if(!sim.device.inner)throw Error('Select a foldable device first.')
     sim.unfolded=!sim.unfolded;sim.resize()
   }
-  if(command==='appearance'){sim.dark=!sim.dark;sim.configure()}
+  if(command==='appearance'){sim.setAppearance(sim.dark?'light':'dark')}
   if(command==='sound'){sim.muted=!sim.muted;sim.syncAudio()}
   if(command==='back'){
     if(sim.device.os!=='android')throw Error('Back requires an Android device.')
@@ -74,6 +162,120 @@ function action(command:string) {
   if(command==='pause')sim.pause(!sim.paused)
   if(command==='restart')sim.restart()
   sync()
+}
+function showControls(open:boolean) {
+  controlsOpen=open
+  controlsPopover.hidden=!open
+  controlsToggle.setAttribute('aria-expanded',String(open))
+  if(open)syncControls()
+}
+function syncControls() {
+  const live=sim.running&&!loading&&!failed
+  const mode=sim.appearanceMode
+  for(const b of nodes<HTMLButtonElement>('#ctrl-appearance [data-appearance]')){
+    b.setAttribute('aria-pressed',String(b.dataset.appearance===mode))
+  }
+  const scale=sim.fontScale
+  const scaleButtons=Array.from(nodes<HTMLButtonElement>('#ctrl-font-scale [data-scale]'))
+  const closest=scaleButtons.reduce((best,b)=>
+    Math.abs(Number(b.dataset.scale)-scale)<Math.abs(Number(best.dataset.scale)-scale)?b:best,scaleButtons[1]??scaleButtons[0])
+  for(const b of scaleButtons)b.setAttribute('aria-pressed',String(b===closest))
+  button('ctrl-reduce-motion').setAttribute('aria-checked',String(sim.reduceMotion))
+  button('ctrl-layout-bounds').setAttribute('aria-checked',String(sim.layoutBounds))
+  button('ctrl-soft-keyboard').setAttribute('aria-checked',String(sim.softKeyboard))
+  const loc=sim.location
+  const presetKnown=STUDIO_LOCATIONS.some(item=>item.preset===loc.preset)
+  locationPreset.value=presetKnown?loc.preset:'custom'
+  if(document.activeElement!==latInput&&document.activeElement!==lonInput){
+    latInput.value=String(Number(loc.latitude.toFixed(4)))
+    lonInput.value=String(Number(loc.longitude.toFixed(4)))
+  }
+  if(Array.from(localeSelect.options).some(opt=>opt.value===sim.locale)){
+    localeSelect.value=sim.locale
+  }
+  const hourMode=sim.hour24===true?'24':sim.hour24===false?'12':'auto'
+  for(const b of nodes<HTMLButtonElement>('#ctrl-hour24 [data-hour24]')){
+    b.setAttribute('aria-pressed',String(b.dataset.hour24===hourMode))
+  }
+  const activeRoute=sim.route
+  for(const b of nodes<HTMLButtonElement>('#ctrl-location-route [data-route]')){
+    b.setAttribute('aria-pressed',String(b.dataset.route===activeRoute))
+  }
+  const activeOverrides=sim.layoutBounds||sim.softKeyboard||sim.reduceMotion||Math.abs(sim.fontScale-1)>0.01||
+    sim.locale!=='en-US'||sim.hour24!==null||sim.appearanceMode==='system'||activeRoute!=='off'
+  controlsToggle.dataset.active=String(activeOverrides)
+  for(const id of ['ctrl-shake','ctrl-bio-match','ctrl-bio-fail','ctrl-soft-keyboard']){
+    button(id).disabled=!live||sim.paused
+  }
+  button('ctrl-layout-bounds').disabled=!live
+}
+controlsToggle.onclick=e=>{e.stopPropagation();showControls(!controlsOpen)}
+button('close-controls').onclick=()=>showControls(false)
+document.addEventListener('pointerdown',e=>{
+  if(!controlsOpen)return
+  const target=e.target as Node|null
+  if(target&&(controlsPopover.contains(target)||controlsToggle.contains(target)))return
+  showControls(false)
+})
+for(const b of nodes<HTMLButtonElement>('#ctrl-appearance [data-appearance]'))b.onclick=()=>{
+  const mode=b.dataset.appearance as AppearanceMode
+  sim.setAppearance(mode,systemColorScheme.matches)
+}
+systemColorScheme.addEventListener?.('change',e=>sim.applySystemDark(e.matches))
+for(const b of nodes<HTMLButtonElement>('#ctrl-font-scale [data-scale]'))b.onclick=()=>{
+  try{sim.setFontScale(Number(b.dataset.scale))}catch(error){notice(message(error))}
+}
+button('ctrl-reduce-motion').onclick=()=>sim.setReduceMotion(!sim.reduceMotion)
+button('ctrl-layout-bounds').onclick=()=>sim.setLayoutBounds(!sim.layoutBounds)
+button('ctrl-soft-keyboard').onclick=()=>sim.toggleSoftKeyboard()
+locationPreset.onchange=()=>{
+  const id=locationPreset.value
+  if(id==='custom')return
+  try{
+    const loc=sim.setLocation(id)
+    notice('Location set to '+loc.name)
+  }catch(error){notice(message(error))}
+}
+function applyCustomLocation() {
+  const lat=Number(latInput.value.trim()), lon=Number(lonInput.value.trim())
+  if(!Number.isFinite(lat)||!Number.isFinite(lon)||lat<-90||lat>90||lon<-180||lon>180){
+    notice('Enter latitude (-90 to 90) and longitude (-180 to 180).')
+    return
+  }
+  try{
+    const loc=sim.setLocation({latitude:lat,longitude:lon,name:'Custom',preset:'custom'})
+    notice('Location set to '+loc.latitude.toFixed(4)+', '+loc.longitude.toFixed(4))
+  }catch(error){notice(message(error))}
+}
+button('ctrl-location-apply').onclick=applyCustomLocation
+for(const field of [latInput,lonInput])field.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();applyCustomLocation()}}
+for(const b of nodes<HTMLButtonElement>('#ctrl-location-route [data-route]'))b.onclick=()=>{
+  try{
+    const route=sim.setRoute(b.dataset.route as LocationRouteId)
+    notice(route==='off'?'GPX route stopped':'GPX route: '+(b.textContent||route))
+  }catch(error){notice(message(error))}
+}
+localeSelect.onchange=()=>{
+  sim.setLocale(localeSelect.value)
+}
+for(const b of nodes<HTMLButtonElement>('#ctrl-hour24 [data-hour24]'))b.onclick=()=>{
+  const mode=b.dataset.hour24
+  sim.setHour24(mode==='24'?true:mode==='12'?false:null)
+}
+button('ctrl-shake').onclick=()=>{
+  if(!sim.running||sim.paused)return
+  sim.shake('ui')
+  notice('Shake gesture sent')
+}
+button('ctrl-bio-match').onclick=()=>{
+  if(!sim.running||sim.paused)return
+  const outcome=sim.biometrics(true)
+  notice((outcome.kind==='faceId'?'Face ID':'Touch ID')+' matched')
+}
+button('ctrl-bio-fail').onclick=()=>{
+  if(!sim.running||sim.paused)return
+  const outcome=sim.biometrics(false)
+  notice((outcome.kind==='faceId'?'Face ID':'Touch ID')+' failed')
 }
 for(const name of ['rotate','fold','appearance','sound','pause','back','restart']) {
   button(name).onclick=()=>{
@@ -89,9 +291,203 @@ button('screenshot').onclick=async()=>{
     if(app && app===sim.app)download('web-sim-'+sim.device.id+'.png',image)
   }catch(e){notice(message(e))}
 }
+button('copy-screenshot').onclick=async()=>{
+  try{
+    const app=sim.app
+    const blob=await sim.snapshotBlob()
+    if(!app || app!==sim.app)return
+    if(typeof ClipboardItem==='undefined'||!navigator.clipboard?.write){
+      throw new Error('Clipboard image copy is unavailable in this browser.')
+    }
+    await navigator.clipboard.write([new ClipboardItem({'image/png':blob})])
+    notice('Copied screenshot PNG')
+    logEvent('console',{level:'info',message:'Copied screenshot PNG'})
+  }catch(e){notice(message(e))}
+}
+
+function renderAppInfo() {
+  const meta=byId('app-meta'), entitlements=byId('app-entitlements')
+  if(!meta||!entitlements)return
+  meta.replaceChildren()
+  entitlements.replaceChildren()
+  const app=sim.app
+  if(!app||!sim.running){
+    meta.append(tag('p','Open a build to inspect its metadata and entitlements.','hint'))
+    return
+  }
+  const source=current.source
+  const archive=sim.archive ?? (source instanceof File
+    ? {name:source.name,size:source.size,sha256:app.revision??''}
+    : {name:source.file,size:Number.NaN,sha256:source.sha256??''})
+  const metadata=buildAppMetadata(app,{archive,platform:sim.device.os,device:sim.device})
+  for(const row of metadata.rows)meta.append(entry(row.key,row.value))
+  for(const row of metadata.entitlements)entitlements.append(entry(row.key,row.value))
+}
+button('refresh-info').onclick=()=>renderAppInfo()
+
+async function copyShareableLink() {
+  const target=shareableStudioUrl(location.href,{
+    device:sim.device.id,
+    theme:document.documentElement.dataset.theme==='dark'?'dark':'light',
+    orientation:sim.display.landscape?'landscape':'portrait',
+    tab,
+    app:current.source instanceof File?null:current.source.key,
+    inspector:drawer==='tools',
+  })
+  try{
+    if(!navigator.clipboard?.writeText)throw new Error('Clipboard unavailable')
+    await navigator.clipboard.writeText(target)
+    notice('Copied shareable state link')
+    logEvent('console',{level:'info',message:'Copied shareable state link'})
+  }catch{
+    notice(target)
+    logEvent('console',{level:'warn',message:'Shareable link: '+target})
+  }
+}
+button('share-link').onclick=()=>void copyShareableLink()
+
+button('quick-rotate').onclick=()=>button('rotate').click()
+button('quick-appearance').onclick=()=>button('appearance').click()
+button('quick-bounds').onclick=()=>{
+  if(!sim.running||loading||failed)return
+  sim.setLayoutBounds(!sim.layoutBounds)
+}
+button('quick-safe-grid').onclick=()=>toggleSafeGrid()
+button('quick-console').onclick=()=>setMini(!miniOpen)
+button('mini-close').onclick=()=>setMini(false)
+button('mini-clear').onclick=()=>{
+  logEntries=[]
+  renderLog()
+  logEvent('console',{level:'info',message:'Console cleared'})
+}
+for(const b of nodes<HTMLButtonElement>('#mini-tabs [data-log-channel]'))b.onclick=()=>{
+  logFilter=b.dataset.logChannel??'all'
+  for(const tabButton of nodes<HTMLButtonElement>('#mini-tabs [data-log-channel]')){
+    tabButton.setAttribute('aria-pressed',String(tabButton.dataset.logChannel===logFilter))
+  }
+  renderLog()
+}
+
+const palette=byId<HTMLDialogElement>('palette')
+const paletteInput=byId<HTMLInputElement>('palette-input')
+const paletteList=byId('palette-list')
+const paletteEmpty=byId('palette-empty')
+function paletteCommands() {
+  return buildPaletteCommands({
+    devices:models,currentDeviceId:sim.device.id,rotated:sim.rotated,appearance:sim.appearanceMode,
+    layoutBounds:sim.layoutBounds,safeGrid,consoleOpen:miniOpen,hasApp:!!sim.app,samples,
+  })
+}
+function syncPaletteSelection() {
+  const buttons=Array.from(paletteList.querySelectorAll<HTMLButtonElement>('.palette-item'))
+  buttons.forEach((item,index)=>{
+    item.setAttribute('aria-selected',String(index===paletteIndex))
+    if(index===paletteIndex)item.scrollIntoView?.({block:'nearest'})
+  })
+}
+function renderPalette() {
+  paletteItems=filterCommands(paletteCommands(),paletteInput.value).slice(0,80)
+  paletteIndex=Math.max(0,Math.min(paletteIndex,paletteItems.length-1))
+  const fragment=document.createDocumentFragment()
+  paletteItems.forEach((item,index)=>{
+    const row=tag('li')
+    row.setAttribute('role','presentation')
+    const option=tag('button',undefined,'palette-item')
+    option.type='button'
+    option.setAttribute('role','option')
+    option.setAttribute('aria-selected',String(index===paletteIndex))
+    option.append(
+      tag('span',item.label,'palette-label'),
+      tag('span',item.detail??item.group??'','palette-detail'),
+    )
+    option.onpointermove=()=>{
+      if(paletteIndex===index)return
+      paletteIndex=index
+      syncPaletteSelection()
+    }
+    option.onclick=()=>runPaletteItem(item)
+    row.append(option)
+    fragment.append(row)
+  })
+  paletteList.replaceChildren(fragment)
+  paletteEmpty.hidden=paletteItems.length>0
+  syncPaletteSelection()
+}
+function openPalette() {
+  if(palette.open)return
+  paletteInput.value=''
+  paletteIndex=0
+  renderPalette()
+  palette.showModal()
+  paletteInput.focus({preventScroll:true})
+}
+function runPaletteItem(item:ReturnType<typeof buildPaletteCommands>[number]) {
+  palette.close()
+  const action=item.action
+  if(action==='rotate')button('rotate').click()
+  else if(action.startsWith('appearance:')){
+    try{sim.setAppearance(action.split(':')[1] as AppearanceMode,systemColorScheme.matches)}
+    catch(error){notice(message(error))}
+  }else if(action==='safe-grid')toggleSafeGrid()
+  else if(action==='layout-bounds'){
+    if(sim.running&&!loading&&!failed)sim.setLayoutBounds(!sim.layoutBounds)
+  }else if(action==='panel:info'){
+    if(!wide.matches){expand(false);showDrawer('tools')}
+    selectTab('info')
+  }else if(action==='panel:inspect'){
+    if(!wide.matches){expand(false);showDrawer('tools')}
+    selectTab('inspect')
+  }else if(action==='panel:data'){
+    if(!wide.matches){expand(false);showDrawer('tools')}
+    selectTab('data')
+  }else if(action==='console')setMini(!miniOpen)
+  else if(action==='snapshot:export')button('export-data').click()
+  else if(action==='snapshot:import')button('import-data').click()
+  else if(action==='data:clear')button('clear-data').click()
+  else if(action==='share')void copyShareableLink()
+  else if(action.startsWith('app:')){
+    const sample=samples.find(entry=>entry.key===action.slice(4))
+    if(sample){
+      showDrawer()
+      void launch(sample)
+    }
+  }else if(action.startsWith('device:')){
+    const model=models.find(entry=>entry.id===action.slice(7))
+    if(model){
+      editor.cancel()
+      if(model.os!==sim.device.os)sim.setOS(model.os)
+      sim.choose(model)
+      notice('Switched to '+model.name)
+      logEvent('console',{level:'info',message:'Device switched to '+model.name})
+    }
+  }
+}
+button('quick-palette').onclick=openPalette
+paletteInput.oninput=()=>{paletteIndex=0;renderPalette()}
+palette.onkeydown=e=>{
+  if(e.key==='ArrowDown'){
+    e.preventDefault()
+    if(paletteItems.length){paletteIndex=(paletteIndex+1)%paletteItems.length;syncPaletteSelection()}
+  }else if(e.key==='ArrowUp'){
+    e.preventDefault()
+    if(paletteItems.length){paletteIndex=(paletteIndex-1+paletteItems.length)%paletteItems.length;syncPaletteSelection()}
+  }else if(e.key==='Enter'&&paletteItems.length){
+    e.preventDefault()
+    runPaletteItem(paletteItems[paletteIndex])
+  }else if(e.key==='Escape'){
+    e.preventDefault()
+    palette.close()
+  }
+}
+palette.addEventListener('close',()=>{
+  paletteInput.value=''
+  paletteList.replaceChildren()
+})
+palette.addEventListener('click',e=>{if(e.target===palette)palette.close()})
 
 let opener:HTMLElement|undefined
 function showDrawer(which='') {
+  if(which&&controlsOpen)showControls(false)
   if(which&&!drawer && document.activeElement instanceof HTMLElement)opener=document.activeElement
   drawer=which
   document.body.dataset.drawer=drawer
@@ -132,9 +528,59 @@ for(const b of nodes<HTMLButtonElement>('.mobile button'))b.onclick=()=>{
 }
 for(const size of [wide,small])size.onchange=()=>showDrawer()
 window.addEventListener('keydown',e=>{
-  if(e.key!=='Escape'||dialog.open||guide.open)return
-  if(drawer)showDrawer()
-  else if(document.body.classList.contains('expanded'))expand(false)
+  const mod=e.ctrlKey||e.metaKey
+  if(mod&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='k'){
+    e.preventDefault()
+    if(palette.open)palette.close()
+    else if(!dialog.open&&!guide.open)openPalette()
+    return
+  }
+  if(dialog.open||palette.open)return
+  if(guide.open){
+    if(e.key==='?'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();guide.close()}
+    return
+  }
+  if(e.key==='Escape'){
+    if(miniOpen)setMini(false)
+    else if(controlsOpen)showControls(false)
+    else if(drawer)showDrawer()
+    else if(document.body.classList.contains('expanded'))expand(false)
+    return
+  }
+  if(mod&&!e.altKey&&e.shiftKey&&e.key.toLowerCase()==='k'){
+    e.preventDefault()
+    if(sim.running&&!loading&&!failed&&!sim.paused)sim.toggleSoftKeyboard()
+    return
+  }
+  if(mod&&!e.altKey&&e.key==='Enter'&&!e.defaultPrevented){
+    const runBtn=button('run')
+    if(!runBtn.disabled&&!runBtn.hidden){e.preventDefault();runBtn.click()}
+    return
+  }
+  if(mod||e.altKey||e.isComposing)return
+  const target=e.target as HTMLElement|null
+  const plane=byId('plane')
+  if(target&&(target===plane||plane.contains(target)||target.isContentEditable||
+    /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName)))return
+  const key=e.key.toLowerCase()
+  if(e.key==='?'){e.preventDefault();showGuide()}
+  else if(key==='o'){e.preventDefault();button('rotate').click()}
+  else if(key==='u'){
+    e.preventDefault()
+    const foldBtn=button('fold')
+    if(!foldBtn.hidden)foldBtn.click()
+    else notice('Select a foldable device first.')
+  }else if(key==='i'){e.preventDefault();showControls(!controlsOpen)}
+  else if(key==='b'){
+    e.preventDefault()
+    if(sim.running&&!loading&&!failed){
+      sim.setLayoutBounds(!sim.layoutBounds)
+      notice(sim.layoutBounds?'Layout bounds shown':'Layout bounds hidden')
+    }
+  }else if(key==='k'){
+    e.preventDefault()
+    if(sim.running&&!loading&&!failed&&!sim.paused)sim.toggleSoftKeyboard()
+  }
 })
 function drawLibrary() {
   function row(item:Entry) {
@@ -188,6 +634,7 @@ function problem(text:string) {
   failed=true
   editor.cancel()
   byId('failure').textContent=text.slice(0,1024)
+  logEvent('console',{level:'error',message:text})
   if(sim.session)pendingSave=sim.stop().catch(e=>notice(message(e)))
   sync()
 }
@@ -209,6 +656,11 @@ async function launch(item:Entry) {
     if(sim.session || sim.app)pendingSave=sim.stop()
     await pendingSave
     job.signal.throwIfAborted()
+    if(item.source instanceof File){
+      logEvent('network',{method:'OPEN',url:item.source.name,status:200,source:'local file'})
+    }else{
+      logEvent('network',{method:'GET',url:'./examples/'+item.source.file,status:200,source:'bundled example'})
+    }
     const app=await sim.run(item.source,job.signal)
     job.signal.throwIfAborted()
     if(item.source instanceof File){
@@ -216,7 +668,9 @@ async function launch(item:Entry) {
       item.icon=app.icon
       drawLibrary()
     }
+    logEvent('console',{level:'info',message:'Launched '+current.title+' · '+(sim.device.os==='ios'?'iOS':'Android')})
     if(tab==='data')void showData()
+    if(tab==='info')renderAppInfo()
   } catch(e){
     if(!job.signal.aborted)problem(message(e))
   } finally {
@@ -230,8 +684,9 @@ button('retry').onclick=()=>void launch(current)
 button('sample').onclick=()=>void launch(samples[0])
 function importBuild(selected:File) {
   showDrawer()
-  if(!/\.(apk|ipa|zip)$/i.test(selected.name))return notice('Choose an APK, IPA or iOS app ZIP.')
-  const item={key:crypto.randomUUID(),source:selected,title:selected.name.replace(/\.(apk|ipa|zip)$/i,'')}
+  const check=inspectBuildFile(selected)
+  if(!check.ok)return notice(check.error??'Unsupported build.')
+  const item={key:crypto.randomUUID(),source:selected,title:selected.name.replace(/(?:\.app)?\.(?:apk|ipa|zip)$/i,'')}
   files.unshift(item)
   void launch(item)
 }
@@ -241,17 +696,67 @@ file.onchange=()=>{
   file.value=''
   if(build)importBuild(build)
 }
-let dragging=0
+let dragging=0, dropTimer=0
 const drop=byId('drop')
-function clearDrag(){dragging=0;drop.hidden=true}
+function setDropCard(selected?:File|null) {
+  const preflight=byId('drop-preflight')
+  if(!selected){
+    preflight.hidden=true
+    drop.dataset.state='idle'
+    return
+  }
+  const check=inspectBuildFile(selected)
+  preflight.hidden=false
+  const platform=byId('drop-platform')
+  platform.textContent=check.platformLabel
+  platform.dataset.platform=check.platform??'unknown'
+  byId('drop-file').textContent=check.name
+  byId('drop-size').textContent=check.humanSize
+  const status=byId('drop-status')
+  status.textContent=check.ok
+    ?check.formatLabel+' · '+check.humanSize+' of '+check.limitLabel+' limit'
+    :check.error??'Unsupported build.'
+  drop.dataset.state=check.ok?'valid':'invalid'
+}
+function fileFromDropEvent(e:DragEvent):File|null {
+  try{
+    const item=e.dataTransfer?.items?.[0]
+    if(item?.kind==='file'&&typeof item.getAsFile==='function')return item.getAsFile()
+  }catch{}
+  return null
+}
+function clearDrag(){dragging=0;clearTimeout(dropTimer);drop.hidden=true;setDropCard(null)}
 window.addEventListener('dragenter',e=>{
-  if(e.dataTransfer?.types.includes('Files')){e.preventDefault();dragging++;drop.hidden=false}
+  if(e.dataTransfer?.types.includes('Files')){
+    e.preventDefault();dragging++;drop.hidden=false
+    setDropCard(fileFromDropEvent(e))
+  }
 })
-window.addEventListener('dragover',e=>{if(e.dataTransfer?.types.includes('Files'))e.preventDefault()})
+window.addEventListener('dragover',e=>{
+  if(e.dataTransfer?.types.includes('Files')){
+    e.preventDefault()
+    const candidate=fileFromDropEvent(e)
+    if(candidate)setDropCard(candidate)
+  }
+})
 window.addEventListener('dragleave',()=>{if(--dragging<=0)clearDrag()})
 window.addEventListener('drop',e=>{
-  e.preventDefault();clearDrag()
+  e.preventDefault()
   const list=e.dataTransfer?.files
+  if(list?.length===1){
+    const check=inspectBuildFile(list[0])
+    if(!check.ok){
+      dragging=0
+      clearTimeout(dropTimer)
+      drop.hidden=false
+      setDropCard(list[0])
+      notice(check.error??'Unsupported build.')
+      if(guide.open)guide.close()
+      dropTimer=window.setTimeout(clearDrag,2600)
+      return
+    }
+  }
+  clearDrag()
   if(!list?.length)return
   if(list.length!==1)return notice('Open one build at a time.')
   if(guide.open)guide.close()
@@ -294,9 +799,20 @@ function sync(){
     titled(b,value?off:on)
     b.setAttribute('aria-pressed',String(value))
   }
-  for(const b of nodes<HTMLButtonElement>('.dock button'))b.disabled=!live || (sim.paused&&b.id==='back')
+  for(const b of nodes<HTMLButtonElement>('.dock button'))b.disabled=b.id==='controls-toggle'?false:(!live || (sim.paused&&b.id==='back'))
+  syncControls()
   button('rescan').disabled=!live
-  button('clear-data').disabled=button('refresh-data').disabled=!live
+  button('refresh-info').disabled=!live
+  button('clear-data').disabled=button('refresh-data').disabled=
+    button('export-data').disabled=button('import-data').disabled=!live
+  button('quick-rotate').disabled=button('quick-appearance').disabled=!live
+  button('quick-bounds').disabled=button('quick-safe-grid').disabled=!live
+  button('quick-rotate').setAttribute('aria-pressed',String(sim.rotated))
+  button('quick-appearance').setAttribute('aria-pressed',String(sim.dark))
+  button('quick-bounds').setAttribute('aria-pressed',String(sim.layoutBounds))
+  button('quick-safe-grid').setAttribute('aria-pressed',String(safeGrid))
+  renderSafeArea()
+  if(tab==='info')renderAppInfo()
   byId('live').hidden=!live||sim.paused
   if(!live)items.replaceChildren()
   editor.sync()
@@ -308,25 +824,28 @@ function selectTab(name:string) {
   tab=name
   for(const item of nodes<HTMLButtonElement>('[data-tab]'))item.setAttribute('aria-pressed',String(item.dataset.tab===name))
   byId('tests').hidden=name!=='tests'
-  byId('elements').hidden=name==='data'
+  byId('elements').hidden=name==='data'||name==='info'
   byId('data').hidden=name!=='data'
+  byId('info').hidden=name!=='info'
   byId('tools').dataset.view=name
   document.querySelector<HTMLElement>('.filter')!.hidden=name!=='inspect'
   document.querySelector<HTMLElement>('.tool-body')!.scrollTop=0
   sim.highlight()
   if(name==='data')void showData()
+  else if(name==='info')renderAppInfo()
   else scan(true)
 }
 for(const b of nodes<HTMLButtonElement>('[data-tab]'))b.onclick=()=>selectTab(b.dataset.tab!)
 
 function scan(force:boolean) {
-  if(!sim.running||failed||loading||tab==='data'||document.hidden)return
+  if(!sim.running||failed||loading||tab==='data'||tab==='info'||document.hidden)return
   // Don't replace a target while a pointer is down. Hovering an inspector
   // row must not freeze the list when the guest changes screens.
   if(!force&&items.querySelector('button:active'))return
   const {px,py}=sim.display
   let inspection
   try{inspection=sim.inspect()}catch{items.replaceChildren(tag('p','Inspection is unavailable for this screen.','hint'));return}
+  if(sim.layoutBounds)sim.renderLayoutBounds(inspection.controls)
   const controls=inspection.controls.filter(c=>c.label?.trim()&&c.width>0&&c.height>0&&c.x<px&&c.y<py&&c.x+c.width>0&&c.y+c.height>0)
   const labels=new Set(controls.map(c=>c.label))
   const texts=[...new Set(inspection.text)].filter(s=>s?.trim()&&!labels.has(s))
@@ -390,8 +909,10 @@ function scan(force:boolean) {
 filter.oninput=()=>scan(true)
 button('rescan').onclick=()=>scan(true)
 window.setInterval(()=>{
-  if(sim.running&&!sim.paused&&!document.hidden&&!byId('tools').inert&&(!small.matches||drawer==='tools')&&
-     !document.body.classList.contains('expanded'))scan(false)
+  if(sim.running&&!sim.paused&&!document.hidden){
+    if(sim.layoutBounds)sim.renderLayoutBounds()
+    if(!byId('tools').inert&&(!small.matches||drawer==='tools')&&!document.body.classList.contains('expanded'))scan(false)
+  }
 },900)
 
 function entry(key:string,value:string) {
@@ -419,6 +940,42 @@ async function showData(){
   }catch{if(id===sequence)saved.replaceChildren(tag('p','Browser storage is unavailable.','hint'))}
 }
 button('refresh-data').onclick=()=>void showData()
+const snapshotFile=byId<HTMLInputElement>('snapshot-file')
+button('export-data').onclick=async()=>{
+  const app=sim.app
+  if(!app)return
+  try{
+    const snapshot=await sim.exportStorageSnapshot()
+    if(app!==sim.app)return
+    const url=URL.createObjectURL(new Blob([JSON.stringify(snapshot,null,2)],{type:'application/json'}))
+    const slug=(app.bundle||'app').replace(/[^a-z0-9._-]+/gi,'-')
+    download(slug+'-snapshot.json',url)
+    setTimeout(()=>URL.revokeObjectURL(url),30000)
+    notice('Exported state snapshot for '+current.title)
+    logEvent('console',{level:'info',message:'Exported state snapshot for '+current.title})
+  }catch(e){notice(message(e))}
+}
+button('import-data').onclick=()=>{if(sim.app)snapshotFile.click()}
+snapshotFile.onchange=async()=>{
+  const selected=snapshotFile.files?.[0]
+  snapshotFile.value=''
+  const app=sim.app, item=current
+  if(!selected||!app)return
+  try{
+    if(selected.size>32*1024*1024)throw new Error('State snapshot file is too large.')
+    const raw=await selected.text()
+    editor.cancel()
+    const job=sim.importStorageSnapshot(raw)
+    pendingSave=job.then(()=>{},()=>{})
+    const res=await job
+    notice('Restored '+res.fieldCount+' storage field'+(res.fieldCount===1?'':'s')+' for '+current.title)
+    logEvent('console',{level:'info',message:'Imported state snapshot ('+res.fieldCount+' fields)'})
+    if(current===item)await launch(item)
+  }catch(e){
+    pendingSave=Promise.resolve()
+    notice('Snapshot import failed: '+message(e))
+  }
+}
 button('clear-data').onclick=async()=>{
   const app=sim.app
   if(!app||!await ask('Clear app data?','Delete saved state for this build of '+current.title+' in this tab and restart it. Your original file will stay unchanged.','Clear and restart')||app!==sim.app)return
@@ -428,9 +985,27 @@ button('clear-data').onclick=async()=>{
     pendingSave=sim.clearStorage()
     sync()
     await pendingSave
+    logEvent('console',{level:'warn',message:'Cleared saved app data'})
     if(current===item)await launch(item)
   }catch(e){pendingSave=Promise.resolve();if(current===item)problem(message(e))}
 }
-selectTab('tests')
-const requested=new URL(location.href).searchParams.get('app')
+if(bootQuery.theme){
+  const dark=bootQuery.theme==='dark'||(bootQuery.theme==='system'&&systemColorScheme.matches)
+  document.documentElement.dataset.theme=dark?'dark':'light'
+}
+if(bootQuery.device){
+  const requestedModel=models.find(item=>item.id===bootQuery.device)
+  if(requestedModel&&sim.device.id!==requestedModel.id){
+    if(requestedModel.os!==sim.device.os)sim.setOS(requestedModel.os)
+    sim.choose(requestedModel)
+  }
+}
+if(bootQuery.orientation)sim.setOrientation(bootQuery.orientation as 'portrait'|'landscape')
+if(bootQuery.inspector===true){
+  selectTab('inspect')
+  if(!wide.matches)showDrawer('tools')
+}else{
+  selectTab(bootQuery.tab??'tests')
+}
+const requested=bootQuery.app
 void launch(samples.find(item=>item.key===requested)??samples[0])

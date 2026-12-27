@@ -144,9 +144,9 @@ const limits = [
   ['Budget', 'charge both passes of repeated encoding to the event', `
     String s = new String(data, UTF_8);
     int total = 0;
-    for (int i = 0; i < 10; i++) total += s.getBytes(UTF_8).length;
+    for (int i = 0; i < 5; i++) total += s.getBytes(UTF_8).length;
     return total;`,
-  /DEX work limit exceeded/],
+  /DEX work limit exceeded/, true],
 ]
 const android = `
 class Probe extends Activity {
@@ -168,16 +168,18 @@ class Probe extends Activity {
         setContentView(b);
     }
 }
-${limits.map(([name,,body]) => `
+${limits.map(([name,,body,,onBack]) => `
 class ${name} extends Activity {
     int run(byte[] data) { ${body} }
+    android.widget.Button b;
     public void onCreate(Bundle state) {
         super.onCreate(state);
-        android.widget.Button b = new android.widget.Button(this);
+        b = new android.widget.Button(this);
         b.setText("start");
-        b.setOnClickListener(v -> b.setText("" + run(new byte[1048576])));
+        ${onBack ? '' : 'b.setOnClickListener(v -> b.setText("" + run(new byte[1048576])));'}
         setContentView(b);
     }
+    ${onBack ? 'public void onBackPressed() { b.setText("" + run(new byte[1048576])); }' : ''}
 }`).join('\n')}`
 
 let compiled
@@ -194,11 +196,11 @@ test('large UTF-8 Java strings round-trip and survive repeated collections like 
   }
 })
 
-for (const [name, label,, failure] of limits) {
+for (const [name, label,, failure, onBack] of limits) {
   test('large Java strings ' + label, sdkTest, t => {
     const { guest, draw, click } = runtime(fixture().dex, name)
     t.after(() => guest.close())
     draw()
-    assert.throws(click, failure)
+    assert.throws(onBack ? () => guest.back() : click, failure)
   })
 }

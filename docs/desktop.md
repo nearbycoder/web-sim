@@ -24,13 +24,15 @@ The Windows executables are unsigned. The Mac executables have ad hoc signatures
 4. Extract the example pack separately. Drag **Daylight.ipa** onto the simulator and tap the place name to change the landscape. Drop **FocusDial.apk** and drag the dial, then tap **Start**. Try the two **Tally** builds to compare iPhone and Pixel layouts.
 5. Press `Ctrl+C` in the first terminal to stop Web Sim.
 
-You can also start directly with a build. From here on, `web-sim` means the executable on your PATH. Substitute `./web-sim` or `.\web-sim.exe` when running from the extracted folder.
+You can also start directly with a build (`.apk`, `.ipa`, `.app.zip`, or `-iOS-unsigned.zip`). From here on, `web-sim` means the executable on your PATH. Substitute `./web-sim` or `.\web-sim.exe` when running from the extracted folder.
 
 ```sh
 web-sim "/path/to/My App.apk"
 ```
 
-Use trusted test builds and test accounts. A supported app can issue [network requests](transport.md). A successful import confirms that Web Sim read the package. Some builds will still stop at an unsupported framework call. [Check compatibility](../README.md#what-runs) before depending on an app for automated testing.
+Use trusted test builds and test accounts. A supported app can issue [network requests](transport.md) and render embedded WebViews (`WKWebView`, SwiftUI `WebView(page)`, or Android `WebView` with `@JavascriptInterface`). A successful import confirms that Web Sim read the package. Some builds will still stop at an unsupported framework call. [Check compatibility](../README.md#what-runs) before depending on an app for automated testing.
+
+Desktop Web Sim includes a collapsible **Developer Inspector** drawer (**Console**, **Network**, **Layout**, and **Performance** tabs — featuring a live 60-frame SVG sparkline, FPS/Avg/P95/Jank KPIs, JS/guest memory telemetry, Reset, and JSON report export), **Dynamic Island** Live Activities, a **`?` Keyboard Shortcuts** modal, a **Network Link Conditioner** (`Normal`, `LTE`, `3G`, `Edge`, `Lossy`, `Offline`), native multi-touch pinch and rotate (`Alt+drag` / `Alt+Shift+drag`) delivered to iOS and Android guests, motion sensors, **Simulated Camera / Sample Photos** in file pickers, bezel-framed screenshots (`screenshot --framed`), detailed profiling (`performance --detailed`), screen recording (`record`), **Clear App Data** for both iOS and Android, and portable **Export Snapshot** / **Import Snapshot** [storage controls](storage.md#reset-state-snapshots-and-privacy).
 
 **APK execution is built in.** A normal desktop launch needs no Android SDK, emulator or second process. If an app stops, Web Sim keeps its original error visible and offers **Retry**. Only an explicitly configured, matching [reference device](android-reference.md) offers a separate launch target. [Browser sign-in](transport.md#browser-sign-in) asks for confirmation before opening a provider.
 
@@ -89,7 +91,7 @@ Set `WEB_SIM_HOME` to an absolute local directory to isolate a library. Use a di
 ## Build a new version of your app
 
 - **Android** — In a standard Gradle project, run `./gradlew :app:assembleDebug` or `.\gradlew.bat :app:assembleDebug` on Windows. Look for a standalone APK under `app/build/outputs/apk/debug/`. Use the appropriate module and variant if they differ. [Android's command-line build guide](https://developer.android.com/build/building-cmdline) covers other configurations.
-- **iOS** — In Xcode, choose an iOS device destination and archive your app. Export an unencrypted development IPA from Organizer. A device build contains an ARM64 Mach-O for iOS. A Simulator build uses a different target even on an Apple silicon Mac. See [Apple's distribution guide](https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases).
+- **iOS** — In Xcode, choose an iOS device destination and archive your app. Export an unencrypted development IPA, `.app.zip`, or `-iOS-unsigned.zip` from Organizer or your build output. A device build contains an ARM64 Mach-O for iOS. A Simulator build uses a different target even on an Apple silicon Mac. See [Apple's distribution guide](https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases).
 - **Examples** — With the [example toolchains](#package-and-test-a-desktop-release) installed, use `npm run build:apk` or `npm run build:ipa` for Tally. Use `npm run build:apk -- --dial` for Focus Dial and `npm run build:daylight` for Daylight. Look in `.work/`.
 
 Drop the rebuilt file into your tab or run `web-sim install PATH --launch` again. Use `web-sim status` to check the active runtime and `web-sim wait --screen app` to wait for a live screen.

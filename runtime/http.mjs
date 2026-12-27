@@ -17,6 +17,46 @@ const headerHost = { check(name, value) { validateHeaderName(name); validateHead
 const errorCode = error => error.guestCode || network.server_error(String(error.code || ''), error instanceof RangeError,
   error instanceof TypeError || error instanceof SyntaxError)
 
+const gatewayProfiles = {
+  normal: { latencyMs: 0, kbps: 0, offline: false },
+  lte: { latencyMs: 50, kbps: 12000, offline: false },
+  '3g': { latencyMs: 150, kbps: 780, offline: false },
+  edge: { latencyMs: 400, kbps: 240, offline: false },
+  lossy: { latencyMs: 200, kbps: 1500, offline: false },
+  offline: { latencyMs: 0, kbps: 0, offline: true },
+}
+
+function resolveShaping(req, condition) {
+  const base = typeof condition === 'function' ? condition(req) : (condition || {})
+  const headerProfile = typeof req.headers['x-web-sim-network-profile'] === 'string'
+    ? req.headers['x-web-sim-network-profile'].toLowerCase() : undefined
+  const profileName = headerProfile && Object.hasOwn(gatewayProfiles, headerProfile)
+    ? headerProfile : (typeof base.networkProfile === 'string' && Object.hasOwn(gatewayProfiles, base.networkProfile) ? base.networkProfile : 'normal')
+  const profile = gatewayProfiles[profileName]
+  const rawLatency = Number(req.headers['x-web-sim-latency-ms'] ?? base.latencyMs)
+  const rawKbps = Number(req.headers['x-web-sim-kbps'] ?? base.kbps)
+  const latencyMs = Number.isFinite(rawLatency) && rawLatency > 0 ? Math.min(10000, Math.round(rawLatency)) : profile.latencyMs
+  const kbps = Number.isFinite(rawKbps) && rawKbps > 0 ? Math.min(1000000, Math.round(rawKbps)) : profile.kbps
+  const offline = base.online === false || base.airplane === true || profile.offline
+  return { latencyMs, kbps, offline }
+}
+
+function waitAbortable(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve()
+  if (signal?.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { guestCode: -999 }))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(Object.assign(new Error('Aborted'), { guestCode: -999 }))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 // Resolve once per hop. The socket uses this checked address, while the URL's
 // actual hostname remains in Host, SNI and TLS certificate validation.
 async function destination(url, origins, port) {
@@ -101,7 +141,7 @@ async function send({ url: value, method, headers, body, stream }, origins, port
   return pack({ status, headers: fields, cookies }, bytes)
 }
 
-export function httpGateway({ port, allow = process.env.WEB_SIM_HTTP_ORIGINS ?? '' }) {
+export function httpGateway({ port, allow = process.env.WEB_SIM_HTTP_ORIGINS ?? '', condition } = {}) {
   const origins = networkValue(network.allowed_origins, allow)
   const gateway = {}
   return async (req, res) => {
@@ -114,7 +154,15 @@ export function httpGateway({ port, allow = process.env.WEB_SIM_HTTP_ORIGINS ?? 
     res.once('close', () => controller.abort())
     const timeout = setTimeout(() => controller.abort(), network.gateway_timeout())
     try {
-      res.end(await send(unpack(await readBounded(req, maxPacket)), origins, port, controller.signal, res))
+      const shaping = resolveShaping(req, condition)
+      if (shaping.offline) fail(-1009)
+      if (shaping.latencyMs > 0) await waitAbortable(shaping.latencyMs, controller.signal)
+      const result = await send(unpack(await readBounded(req, maxPacket)), origins, port, controller.signal, res)
+      if (shaping.kbps > 0 && result?.byteLength) {
+        const delayMs = Math.min(10000, Math.round((result.byteLength * 8) / shaping.kbps))
+        await waitAbortable(delayMs, controller.signal)
+      }
+      res.end(result)
     } catch (error) {
       // Error messages can contain URLs, header values or other guest data.
       if (!res.destroyed) res.end(res.headersSent ? partLength(errorCode(error)) : pack({ error: errorCode(error) }))

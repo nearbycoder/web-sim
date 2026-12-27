@@ -6,7 +6,9 @@ import { presentSprites } from '../runtime/ios/hosted.mjs'
 import { finishPlayback } from '../runtime/ios/audio.mjs'
 import { deliverBiometricsResult } from '../runtime/ios/storekit.mjs'
 import { setSimulatedLocation } from '../runtime/ios/location.mjs'
-import { deliverEvalResult, deliverWebViewMessage, drainWebViewEvals, emitWebViewNodes } from '../runtime/ios/webview.mjs'
+import { setEnvironment, setMotion } from '../runtime/ios/iosservices.mjs'
+import { getHostPasteboardText, setHostPasteboardText } from '../runtime/ios/clipboard.mjs'
+import { deliverEvalResult, deliverWebViewMessage, deliverWebViewNavigation, drainWebViewEvals, emitWebViewNodes } from '../runtime/ios/webview.mjs'
 import { loadOil } from '../runtime/ios/oil.mjs'
 import { loadUnicorn } from '../runtime/ios/unicorn.mjs'
 import { network as protocol } from '../runtime/http-protocol.mjs'
@@ -19,11 +21,15 @@ import { createTransport } from './transport.mjs'
 importScripts('/ui/unicorn_aarch64.js')
 const provider=loadUnicorn(MUnicorn),core=fetch('/ios.wasm').then(r=>r.arrayBuffer()).then(loadOil)
 const clock=()=>performance.now(),network=Symbol('network reply'),wake=Symbol('short delay'),channel=Symbol('guest worker')
-const motion=Symbol('media frame')
+const motion=Symbol('media frame'),timelineTick=Symbol('timeline tick')
 const micros=(value,scale=1000)=>Math.min(Number.MAX_SAFE_INTEGER,Math.max(0,Math.round(value*scale)||0))
 const timers=new Map(),pending=[],viewIds=new Map(),prompts=new Map()
 let runtime,settings,bytes,elapsed,start,store,transport,state,lastTree,lastPage,active,waiter,candidate,targetId=0,priorCmd
-let frameTimer,contact,scenes=new Map(),inputAccessoryID,strokeAck
+let frameTimer,timelineTimer,contact,scenes=new Map(),inputAccessoryID,strokeAck
+let watchdog=null,pendingFrame=null,pendingMessages=0,currentMeta
+const coalescableKinds=new Set(['input','scrollGeometry','slider','rowSwipe','pinch','rotation',
+  'environment','motion','touch','audio','biometrics','location','selection','webViewMessage',
+  'webViewNavigation','webViewEvalResult','webview','shake','openURL'])
 
 // The event is available only while the synchronous guest is executing.
 // Oil sequences the framework calls, including refreshes and resumptions.
@@ -50,9 +56,10 @@ const policy=workerPolicy({
   edit:()=>edit(active),useCandidate:()=>{targetId=candidate},fallbackSubmit:()=>{targetId=0},
   applyInput(){
     priorCmd=runtime.actions.get(targetId)
-    // A date picker owns a custom binding. Only an exact visible picker
-    // match in edit_control can edit it, never a fallback text field.
-    if(!priorCmd?.input&&!(priorCmd?.datePicker&&active.kind==='datepicker'&&typeof active.text==='string'))return false
+    // A date or color picker owns a custom binding. Only an exact visible
+    // picker match in edit_control can edit it, never a fallback text field.
+    if(!priorCmd?.input&&!(priorCmd?.datePicker&&active.kind==='datepicker'&&typeof active.text==='string')&&
+       !(priorCmd?.colorPicker&&active.kind==='colorpicker'&&typeof active.text==='string'))return false
     runtime.input(targetId,active.text);targetId=active.id;return true
   },
   applySubmit(){
@@ -72,8 +79,8 @@ const policy=workerPolicy({
   stepLayers:()=>stepAnimations(runtime,runtime._mediaTimeSec),
   stepLinks(){if(stepDisplayLinks(runtime,runtime._mediaTimeSec)&&runtime.uiKit)runtime.dirty=true},
   stepScenes,presentMotion,touch:()=>touch(active),cancelContact:()=>contact&&touch({...contact,action:'cancel'}),
-  pauseMedia(){settings.paused=true;cancelFrame()},
-  resumeMedia(){settings.paused=false},
+  pauseMedia(){settings.paused=true;cancelFrame();cancelTimeline()},
+  resumeMedia(){settings.paused=false;armTimelines()},
   appearance(){
     if(active.permissions)runtime.options.permissions=settings.permissions=active.permissions
     if(!policy.set_theme(active.dark!==undefined,!!active.dark))return false
@@ -107,30 +114,82 @@ async function openStore() {
   }
 }
 
+function mergeEvents(first,second) {
+  return first.length?first.concat(second):second
+}
+function postFrame(frame) {
+  postMessage(frame)
+  const evals=drainWebViewEvals(runtime)
+  if(evals.length)postMessage({type:'webViewEval',evals})
+  policy.frame_sent()
+}
+function flushPendingFrame() {
+  if(!pendingFrame)return
+  const frame=pendingFrame
+  pendingFrame=null
+  postFrame(frame)
+}
+function framePaceMs() {
+  try { return Number(policy.frame_pace_ms?.())||16 } catch { return 16 }
+}
+function canCoalesce(meta) {
+  if(!meta)return false
+  return meta.internal===1||meta.internal===2||coalescableKinds.has(meta.kind)
+}
 function publish(phase,background) {
   const page=runtime.tree.at(-1),canGoBack=!!runtime.canGoBack
   const out=policy.publish(background,lastTree===runtime.tree,lastPage===page,runtime.tree.length,
     !!(runtime.menu||runtime.alert||runtime.picker),canGoBack)
   if(!out)return
-  if(out==='events')return postMessage({type:'events',events:events()})
+  if(out==='events') {
+    const batch=events()
+    if(pendingFrame){pendingFrame.events=mergeEvents(pendingFrame.events,batch);return}
+    return postMessage({type:'events',events:batch})
+  }
   lastTree=runtime.tree;lastPage=page
-  const diagnostics={...runtime.stats(),oil:{...runtime.oil.operations},ms:Math.round((clock()-start)*10)/10,
-    startupMs:elapsed,phase,views:[...new Set(runtime.tree.map(v=>v.type))],
+  const stats=runtime.stats()
+  const guestBytes=stats.heapBytes??runtime.arena?.heap?.used?.()??0
+  const guestCapacityBytes=runtime.arena?.capacity??0
+  const jit=runtime.jitSummary?.()??null
+  const diagnostics={...stats,...(jit?{jit,jitStats:jit}:{}),guestBytes,guestCapacityBytes,oil:{...runtime.oil.operations},
+    ms:Math.round((clock()-start)*10)/10,startupMs:elapsed,phase,framePacingMs:framePaceMs(),
+    views:[...new Set(runtime.tree.map(v=>v.type))],
     windows:runtime.windows.map(windowName),guest:runtime.app?.type,services:runtime.objcCalls.size}
   const webViews=emitWebViewNodes(runtime)
   presentSprites(runtime)
-  postMessage({type:'frame',epoch:settings.epoch,tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
+  const frame={type:'frame',epoch:settings.epoch,tree:runtime.tree,colors:runtime.colors.slice(0,40),diagnostics,
     ...(inputAccessoryID?{inputAccessoryID}:{}),
     ...(strokeAck?{strokeAck}:{}),
     canGoBack,menu:runtime.menu?.elements,alert:runtime.alert,picker:runtime.picker,
-    ...(webViews.length?{webViews}:{}),events:events()})
-  const evals=drainWebViewEvals(runtime)
-  if(evals.length)postMessage({type:'webViewEval',evals})
-  policy.frame_sent()
+    ...(webViews.length?{webViews}:{}),events:events()}
+  // Coalesce updates that arrive while other queued invalidations are still
+  // being processed. The latest payload wins, while all events in the frame
+  // tick are merged into one frame below.
+  if(canCoalesce(currentMeta)&&(pendingMessages>1||pendingFrame)) {
+    if(pendingFrame)frame.events=mergeEvents(pendingFrame.events,frame.events)
+    pendingFrame=frame
+    return
+  }
+  if(pendingFrame){frame.events=mergeEvents(pendingFrame.events,frame.events);pendingFrame=null}
+  postFrame(frame)
 }
 function cancelFrame() {
   if(frameTimer)clearTimeout(frameTimer.timer)
   frameTimer=undefined
+}
+function cancelTimeline() {
+  if(timelineTimer)clearTimeout(timelineTimer.timer)
+  timelineTimer=undefined
+}
+function armTimelines() {
+  if(!runtime||settings?.paused){cancelTimeline();return}
+  const ms=runtime.timelineIntervalMs?.()||0
+  if(!ms){cancelTimeline();return}
+  const bounded=Math.max(100,Math.min(3600000,Math.round(ms)))
+  if(timelineTimer?.ms===bounded)return
+  cancelTimeline()
+  const epoch=policy.launch_id(),entry=timelineTimer={ms:bounded}
+  entry.timer=setTimeout(()=>{if(timelineTimer===entry)return enqueue({type:timelineTick,entry,epoch})},bounded)
 }
 // Arm the earliest live source once. A fired timer stays claimed until
 // its FIFO turn, so slow storage cannot queue an unbounded frame backlog.
@@ -191,6 +250,7 @@ function touch({id,action,x,y,epoch}) {
 }
 function armDelays() {
   armFrames()
+  armTimelines()
   if(timers.size){
     const live=new Set(runtime.waiters)
     for(const [w,t] of timers)if(!live.has(w)){if(t)clearTimeout(t.id);timers.delete(w)}
@@ -233,7 +293,8 @@ const postNotification=({title,body,data,badge,identifier},reply)=>{const id=pol
 const cancelNotification=identifiers=>postMessage({type:'cancelNotification',id:policy.request_id(),epoch:settings.epoch,identifiers})
 function shutdown() {
   policy.shutdown();lastPage=lastTree=undefined
-  cancelFrame();scenes.clear();contact=undefined
+  watchdog=null;pendingFrame=null
+  cancelFrame();cancelTimeline();scenes.clear();contact=undefined
   for(const t of timers.values())if(t)clearTimeout(t.id)
   timers.clear();const old=transport;transport=undefined;old?.close();runtime?.close();state=runtime=undefined;prompts.clear()
 }
@@ -281,6 +342,30 @@ function messageMeta(data) {
 }
 async function handle(data,ticket,meta,seq) {
   if(runtime)runtime._mediaTimeSec=policy.sample_media(micros(clock()))/1e6
+  if(watchdog&&!runtime&&data?.type!==timelineTick&&meta.internal===0&&
+      !['stop','start','clear','restart','pause','resume','permission','authentication'].includes(meta.kind)) {
+    watchdog=null
+    try { await run(policy.begin_work('recover')) }
+    catch(error) {
+      shutdown()
+      const issue=workerIssue(error,policy)
+      postMessage({type:'error',...issue,call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable:false})
+      return
+    }
+  }
+  if(data?.type===timelineTick) {
+    if(data.entry!==timelineTimer)return
+    timelineTimer=undefined
+    if(runtime&&!settings?.paused&&policy.current(data.epoch)&&!runtime.alert&&!runtime.menu&&!runtime.picker) {
+      start=clock()
+      try {
+        if(runtime.tickTimelines?.()){publish('timeline',false);armDelays()}
+      } catch {}
+    } else if(runtime&&!settings?.paused&&policy.current(data.epoch)) {
+      armTimelines()
+    }
+    return
+  }
   if(data?.type==='selection') {
     if(runtime&&data.epoch===settings.epoch&&!runtime.alert&&!runtime.picker)
       runtime.selectText(data.id,data.selectedRange)
@@ -291,19 +376,121 @@ async function handle(data,ticket,meta,seq) {
     return
   }
   if(data?.type==='webViewMessage') {
-    if(runtime){try{deliverWebViewMessage(runtime,data.webViewId,data.handler,data.body);publish('webview',false);armDelays()}catch{}}
+    if(runtime){try{deliverWebViewMessage(runtime,data.webViewId,data.handler,data.body);runtime.advance?.();publish('webview',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='webViewNavigation') {
+    if(runtime&&data.event){try{deliverWebViewNavigation(runtime,data.webViewId,data.event);runtime.advance?.();publish('webview',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='slider') {
+    if(runtime&&data.epoch===settings.epoch&&!runtime.alert&&!runtime.menu&&!runtime.picker&&
+      Number.isSafeInteger(data.id)&&data.id>0&&typeof data.ratio==='number'&&Number.isFinite(data.ratio)) {
+      start=clock()
+      try {
+        if(runtime.setSlider(data.id,data.ratio)){publish('action',false);armDelays();if(state)await state.flush()}
+      } catch {}
+    }
+    return
+  }
+  if(data?.type==='rowSwipe') {
+    if(runtime&&data.epoch===settings.epoch&&!runtime.alert&&!runtime.menu&&!runtime.picker&&Number.isSafeInteger(data.id)) {
+      start=clock()
+      try {
+        if(runtime.revealUIKitSwipeActions?.(data.id,!!data.revealed)){publish('action',false);armDelays()}
+      } catch {}
+    }
+    return
+  }
+  if(data?.type==='pinch'||data?.type==='rotation') {
+    if(runtime&&(data.epoch===undefined||data.epoch===settings?.epoch)&&!runtime.alert&&!runtime.menu&&!runtime.picker) {
+      start=clock()
+      try {
+        const opts=data.type==='rotation'?{...data,kind:'rotation'}:data
+        if(runtime.dispatchUIKitGesture?.(opts)){publish('action',false);armDelays();if(state)await state.flush()}
+      } catch {}
+    }
     return
   }
   if(data?.type==='webViewEvalResult') {
-    if(runtime){try{deliverEvalResult(runtime,data.evalId,data.value,data.error);publish('webview',false);armDelays()}catch{}}
+    if(runtime){try{deliverEvalResult(runtime,data.evalId,data.value,data.error);runtime.advance?.();publish('webview',false);armDelays()}catch{}}
     return
   }
   if(data?.type==='biometrics') {
-    if(runtime){try{deliverBiometricsResult(runtime,!!data.matched);publish('biometrics',false);armDelays()}catch{}}
+    if(runtime){try{deliverBiometricsResult(runtime,data.cancelled?'cancelled':!!data.matched);publish('biometrics',false);armDelays()}catch{}}
     return
   }
   if(data?.type==='location') {
     if(runtime&&data.location){try{setSimulatedLocation(runtime,data.location);publish('location',false);armDelays()}catch{}}
+    return
+  }
+  if(data?.type==='environment') {
+    if(runtime&&data.environment) {
+      start=clock()
+      try {
+        const env={...data.environment}
+        if(env.timeZone==='system')env.timeZone=undefined
+        setEnvironment(runtime,env)
+        runtime.invalidateView?.(0)
+        runtime.advance?.()
+        publish('environment',false);armDelays()
+      } catch {}
+    }
+    return
+  }
+  if(data?.type==='motion') {
+    if(runtime&&data.motion) {
+      start=clock()
+      try {
+        setMotion(runtime,data.motion)
+        runtime.advance?.()
+        publish('motion',false);armDelays()
+      } catch {}
+    }
+    return
+  }
+  if(data?.type==='shake') {
+    if(runtime) {
+      start=clock()
+      try {
+        runtime.deliverShake?.()
+        publish('shake',false);armDelays()
+      } catch {}
+    }
+    return
+  }
+  if(data?.type==='openURL') {
+    let handled=false
+    if(runtime&&typeof data.url==='string') {
+      start=clock()
+      try {
+        handled=!!runtime.deliverOpenURL?.(data.url)
+        publish('openURL',false);armDelays()
+        if(state)await state.flush()
+      } catch {}
+    }
+    if(data?.id!=null)postMessage({type:'hostReply',id:data.id,handled})
+    return
+  }
+  if(data?.type==='asyncImage') {
+    // Do not hold the guest's message queue while a picture downloads.
+    const reply=(body,mime)=>postMessage({type:'hostReply',id:data.id,body,mime},body?[body]:[])
+    if(!transport||typeof data.url!=='string')reply()
+    else transport({url:data.url,headers:{accept:'image/*,*/*;q=0.8'},timeout:30}).then(answer=>{
+      const ok=!answer.error&&answer.status>=200&&answer.status<300&&answer.body?.byteLength
+      reply(ok?new Uint8Array(answer.body).slice().buffer:undefined,answer.headers?.['content-type'])
+    },()=>reply())
+    return
+  }
+  if(data?.type==='clipboard') {
+    let text=''
+    if(runtime) {
+      try {
+        if(data.action==='set')setHostPasteboardText(runtime,data.text??'')
+        text=getHostPasteboardText(runtime)
+      } catch {}
+    }
+    if(data?.id!=null)postMessage({type:'hostReply',id:data.id,text})
     return
   }
   if(data?.type==='scrollGeometry') {
@@ -328,14 +515,31 @@ async function handle(data,ticket,meta,seq) {
     await run(step)
   } catch(error) {
     const issue=workerIssue(error,policy),recoverable=policy.recoverable(issue.category,meta.kind)
-    postMessage({type:'error',...issue,call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable})
+    const diagnostic=error?.diagnostic??runtime?.budgetDiagnostic??null
+    const budget=diagnostic?.code==='EXECUTION_BUDGET'||diagnostic?.reason?.includes?.('budget')
+    pendingFrame=null
+    postMessage({type:'error',...issue,...(diagnostic?{diagnostic}:{}),call:runtime?.trace.at(-1),stats:runtime?.stats(),events:events(),recoverable})
     if(recoverable){try{await run(policy.begin_work('recover'))}catch(e){shutdown();postMessage({type:'error',...workerIssue(e,policy),recoverable:false})}}
+    else if(budget) {
+      // Automatic frame/timer work must not auto-restart in a loop, but keep
+      // a one-shot watchdog so the next user interaction reinstalls cleanly.
+      shutdown()
+      watchdog={diagnostic,kind:meta.kind,at:clock()}
+    }
     else shutdown()
   } finally {inputAccessoryID=strokeAck=undefined}
 }
 function enqueue(data) {
   const ticket=data?.token??prompts.get(data?.permission)??0,meta=messageMeta(data)
   const seq=policy.queue_push(meta.kind,meta.internal,meta.id,meta.fieldKey,meta.submit)
-  return schedule(channel,()=>handle(data,ticket,meta,seq))
+  pendingMessages++
+  return schedule(channel,async()=>{
+    currentMeta=meta
+    try { return await handle(data,ticket,meta,seq) }
+    finally { currentMeta=undefined }
+  }).finally(()=>{
+    pendingMessages--
+    if(pendingMessages===0)flushPendingFrame()
+  })
 }
 globalThis.onmessage=({data})=>enqueue(data)

@@ -4,7 +4,7 @@
 
 [Open Studio](https://nearbycoder.github.io/web-sim/studio/) in a recent Chromium browser. Choose a trusted standalone APK (up to 512 MiB), an unencrypted device IPA or a device build named `.app.zip` or `-iOS-unsigned.zip` (up to 128 MiB). Studio reads the file in a browser worker. It does not upload your archive or save a copy of it. Choose the file again after a reload.
 
-Try [Daylight](https://nearbycoder.github.io/web-sim/studio/?app=daylight), [Focus Dial](https://nearbycoder.github.io/web-sim/studio/?app=focus), [iOS Tally](https://nearbycoder.github.io/web-sim/studio/?app=ios-tally), [Android Tally](https://nearbycoder.github.io/web-sim/studio/?app=android-tally), [Touch Lab](https://nearbycoder.github.io/web-sim/studio/?app=touch) or [Local alerts](https://nearbycoder.github.io/web-sim/studio/?app=alerts). Pick a device for the current platform, rotate it, change its appearance, or capture the display. **Inspect** shows the controls and visible text that the guest exposes. Select a control to tap it, or use **+** to append a step. In **Tests**, press **Run test** or Ctrl/Command + Enter. Here is a short test for either Tally app.
+Try [Daylight](https://nearbycoder.github.io/web-sim/studio/?app=daylight), [Focus Dial](https://nearbycoder.github.io/web-sim/studio/?app=focus), [iOS Tally](https://nearbycoder.github.io/web-sim/studio/?app=ios-tally), [Android Tally](https://nearbycoder.github.io/web-sim/studio/?app=android-tally), [Touch Lab](https://nearbycoder.github.io/web-sim/studio/?app=touch) or [Local alerts](https://nearbycoder.github.io/web-sim/studio/?app=alerts). Pick a device for the current platform, rotate it, unfold foldables, scroll with the mouse wheel, or open **Device controls** from the dock to adjust appearance (`Light`/`Dark`/`System`), Dynamic Type, Reduce Motion, Layout Bounds Overlay, Soft Keyboard, simulated location presets or custom coordinates, locale, 24-hour clock, shake, and biometric match/fail. **Inspect** shows the controls and visible text that the guest exposes. Select a control to tap it, or use **+** to append a step. In **Tests**, type with step autocomplete hints and press **Run test** or Ctrl/Command + Enter. Here is a short test for either Tally app.
 
 ```text
 tap "Reset"
@@ -12,11 +12,11 @@ tap "Add one"
 expect "Tap recorded"
 ```
 
-Tests are plain text with one command per line. Use the book button to see the available commands. The editor supports at most 80 steps and 16,384 characters. Save tests as files to reuse them. Studio never executes a test as JavaScript.
+Tests are plain text with one command per line across 15 commands (`tap`, `longpress`, `expect`, `expect-absent`, `type`, `swipe`, `wait`, `rotate`, `fold`, `appearance`, `shake`, `location`, `key` with `Back`, `Enter`, `Escape`, `VolumeUp`, `VolumeDown`, `Mute`, `Home`, `Recents`, `Lock`, plus `back` and `restart`). Use the book button to see the available commands. The editor supports at most 80 steps and 16,384 characters. Save tests as files to reuse them. Studio never executes a test as JavaScript.
 
 The Local alerts example asks you to allow notifications on the simulated device. Choose **Allow** to exercise posting, updating and removing an alert. Studio waits for your choice within the test's one-minute limit. It never requests permission to show notifications on your computer.
 
-The hosted guest runs offline. The browser fetches the site, runtimes and selected examples from GitHub Pages. Sign-in, an app web gateway, external pickers, CLI and MCP require the desktop version. The **Data** panel reads selected settings and file metadata. The browser keeps app state in IndexedDB under a tab profile and build digest. Use **Clear app data** to reset the running build. Use test data on this shared GitHub Pages origin. Browser storage policies may remove saved state.
+The hosted guest runs offline. The browser fetches the site, runtimes and selected examples from GitHub Pages. Embedded WebViews (`WKWebView` / Android `WebView`), sign-in, an app web gateway, external pickers, CLI and MCP require the desktop version. The **Data** panel reads selected settings and file metadata. The browser keeps app state in IndexedDB under a tab profile and build digest. Use **Clear app data** to reset the running build. Use test data on this shared GitHub Pages origin. Browser storage policies may remove saved state.
 
 ## Try the home page playground
 

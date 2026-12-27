@@ -126,7 +126,8 @@ async function appFixture(t) {
   })
   guest.launch(app.bundle)
   guest.advance()
-  const controls=()=>guest.tree.filter(p=>!p.owner&&(p.sheet||0)===guest.sheets.length).flatMap(p=>p.elements)
+  const flatten=list=>list.flatMap(e=>e.kind==='container'&&Array.isArray(e.children)?flatten(e.children):[e])
+  const controls=()=>flatten(guest.tree.filter(p=>!p.owner&&(p.sheet||0)===guest.sheets.length).flatMap(p=>p.elements))
   const button=pattern=>controls().find(e=>e.kind==='button'&&e.action&&
     (pattern.test(title(e))||e.children?.some(child=>pattern.test(child.text))))
   const click=pattern=>{

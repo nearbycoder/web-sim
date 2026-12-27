@@ -1,4 +1,4 @@
-import type { Device, Display, Point, Session, Touch } from './types'
+import type { Device, Display, PinchEvent, Point, Session, Touch } from './types'
 import type { SystemPage } from './launcher'
 import { project } from './display'
 import { deviceRules as oil } from '../runtime/devices.mjs'
@@ -6,8 +6,54 @@ import makeDevice from '../runtime/wasm/device.mjs'
 
 export type Edge = 'top'|'bottom'|'left'|'right'
 type Mode = 'app'|'home'|'recents'|'next'|'previous'|'back'|'notifications'|'quick'|'cancel'
+type PinchDispatchMode = 'pointer'|'multiTouch'|'pinch'|'scroll'
 const milli = (value:number) => Math.round(value*1000)
 const stamp = (e:PointerEvent) => milli(e.timeStamp||0)
+const clamp = (value:number, low:number, high:number) => Math.min(high, Math.max(low, value))
+
+export function mirrorPoint(p:Point, center:Point, display:Pick<Display,'px'|'py'>):Point {
+  return {
+    x: oil.mirror_axis(milli(p.x), milli(center.x), milli(display.px)) / 1000,
+    y: oil.mirror_axis(milli(p.y), milli(center.y), milli(display.py)) / 1000,
+  }
+}
+
+export function pinchPoints(center:Point, radius:number, angleRad:number, display:Pick<Display,'px'|'py'>):[Point,Point] {
+  const dx = Math.cos(angleRad) * radius
+  const dy = Math.sin(angleRad) * radius
+  const p1:Point = { x: clamp(center.x + dx, 0, display.px), y: clamp(center.y + dy, 0, display.py) }
+  const p2:Point = { x: clamp(center.x - dx, 0, display.px), y: clamp(center.y - dy, 0, display.py) }
+  return [p1, p2]
+}
+
+export type PinchStep = { t:number, scale:number, rotation:number, p1:Point, p2:Point }
+
+export function computePinchSequence(opts:{
+  scale:number, center:Point, display:Pick<Display,'px'|'py'>, steps?:number, rotationDeg?:number
+}):PinchStep[] {
+  const scale = clamp(Number.isFinite(opts.scale) ? opts.scale : 1, 0.1, 10)
+  const steps = Math.max(2, Math.min(60, Math.round(opts.steps ?? 12)))
+  const rotationRad = ((Number.isFinite(opts.rotationDeg) ? opts.rotationDeg! : 0) * Math.PI) / 180
+  const minDim = Math.max(40, Math.min(opts.display.px, opts.display.py))
+  const edgeRoom = Math.min(opts.center.x, opts.display.px - opts.center.x, opts.center.y, opts.display.py - opts.center.y)
+  const maxR = Math.max(24, Math.min(minDim * 0.44, edgeRoom > 20 ? edgeRoom - 2 : minDim * 0.38))
+  const startRadius = scale >= 1
+    ? Math.max(14, Math.min(minDim * 0.16, maxR / Math.min(scale, 3.5)))
+    : Math.max(24, Math.min(minDim * 0.30, maxR))
+  const endRadius = clamp(startRadius * scale, 10, maxR)
+  const baseAngle = -Math.PI / 4
+  const out:PinchStep[] = []
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps
+    const r = startRadius + (endRadius - startRadius) * t
+    const curScale = 1 + (scale - 1) * t
+    const curRot = rotationRad * t
+    const [p1, p2] = pinchPoints(opts.center, r, baseAngle + curRot, opts.display)
+    out.push({ t, scale: curScale, rotation: curRot, p1, p2 })
+  }
+  return out
+}
+
 export function navigationEdge(p:Point,d:Display,apple:boolean,legacy:boolean):Edge|undefined {
   const b=d.exact
   return (b
@@ -21,18 +67,42 @@ export function recognize(edge:Edge,start:Point,end:Point,m:Display,apple:boolea
     milli(m.width),milli(m.height),apple,milli(pauseMs))
 }
 
+function selectPinchMode(session:Session):PinchDispatchMode {
+  if (typeof session.pointer === 'function') return 'pointer'
+  if (session.multiTouch?.() && typeof session.secondTouch === 'function') return 'multiTouch'
+  if (typeof session.pinch === 'function') return 'pinch'
+  return 'scroll'
+}
+
 type Host = {
   get:()=>{device:Device,display:Display,session?:Session,app:boolean,active:boolean,reduce:boolean}
   go:(mode:SystemPage)=>void, cycle:(reverse:boolean)=>void, back:()=>void, input?:()=>void
   log:(name:string,value:unknown)=>void
 }
 type Finger = {edge?:Edge,session:Session,display:Display}
+type AltPinch = {
+  pointerId:number
+  session:Session
+  display:Display
+  mode:PinchDispatchMode
+  center:Point
+  lastPointer:Point
+  startDist:number
+  startAngle:number
+  lastScale:number
+  scale:number
+  rotation:number
+  p1:Point
+  p2:Point
+}
 export class Gestures {
   private input=document.createElement('div')
   private ring=document.createElement('div')
   private finger?:Finger
   private second?:Finger & {point:Point}
   private secondRing?:HTMLDivElement
+  private altPinch?:AltPinch
+  private altHover?:{ center:Point, lastPointer:Point, p1:Point, p2:Point }
   private motion=makeDevice({})
   private preview=new BigInt64Array(this.motion.cells.buffer,this.motion.cells.byteOffset+8*this.motion.motion_output(),3)
   private fade=0
@@ -47,7 +117,16 @@ export class Gestures {
     root.append(pad)
     pad.onpointerdown=e=>this.pointer('down',e)
     pad.onpointermove=e=>{
-      const slot=Number(this.motion.raw.pointer_motion(BigInt(e.pointerId),BigInt(stamp(e)),+!!this.finger,+(e.pointerType==='mouse'),+!!e.buttons,+pad.hidden))
+      if (this.altPinch) {
+        if (e.pointerId === this.altPinch.pointerId) this.moveAltPinch(e)
+        return
+      }
+      if (e.altKey && !this.finger && !this.second && !pad.hidden) {
+        this.previewAltReticles(e)
+        return
+      }
+      if (this.altHover) this.clearAltPreview()
+      const slot=Number(this.motion.pointer_motion(BigInt(e.pointerId),BigInt(stamp(e)),+!!this.finger,+(e.pointerType==='mouse'),+!!e.buttons,+pad.hidden))
       if (!slot) return
       if (slot===2) return this.secondTouch('move',this.position(e))
       if (this.finger) this.touch('move',this.position(e))
@@ -64,13 +143,249 @@ export class Gestures {
       if (!active) host.input?.()
       session.scroll(e.deltaY,e.deltaX,this.position(e))
     }
+    window.addEventListener('keyup',e=>{
+      if (e.key === 'Alt' && !this.altPinch && this.altHover) this.clearAltPreview()
+    })
     window.addEventListener('blur',()=>this.pointer('blur'))
+  }
+  private ensureSecondRing():HTMLDivElement {
+    if (!this.secondRing) {
+      this.secondRing=document.createElement('div')
+      this.secondRing.id='finger-2'
+      this.input.append(this.secondRing)
+    }
+    return this.secondRing
+  }
+  private positionRing(el:HTMLElement, p:Point, m:Display, pressed:boolean, reticle=false) {
+    el.classList.add('visible')
+    el.classList.toggle('pressed', pressed)
+    el.classList.toggle('alt-reticle', reticle)
+    el.style.transform='translate3d('+p.x*m.width/m.px+'px,'+p.y*m.height/m.py+'px,0)'
+  }
+  private showDualReticles(p1:Point, p2:Point, m:Display, pressed:boolean) {
+    clearTimeout(this.fade)
+    this.positionRing(this.ring, p1, m, pressed, true)
+    this.positionRing(this.ensureSecondRing(), p2, m, pressed, true)
+  }
+  private clearDualReticles() {
+    this.ring.classList.remove('visible','pressed','alt-reticle')
+    this.secondRing?.classList.remove('visible','pressed','alt-reticle')
+  }
+  private clearAltPreview() {
+    this.altHover=undefined
+    if (!this.finger && !this.second && !this.altPinch) this.clearDualReticles()
+  }
+  private previewAltReticles(e:PointerEvent) {
+    const {display:m}=this.host.get()
+    const p=this.position(e)
+    let center:Point
+    let p1:Point
+    let p2:Point
+    if (e.shiftKey && this.altHover) {
+      const dx=p.x - this.altHover.lastPointer.x
+      const dy=p.y - this.altHover.lastPointer.y
+      center={ x:clamp(this.altHover.center.x + dx, 0, m.px), y:clamp(this.altHover.center.y + dy, 0, m.py) }
+      p1={ x:clamp(this.altHover.p1.x + dx, 0, m.px), y:clamp(this.altHover.p1.y + dy, 0, m.py) }
+      p2={ x:clamp(this.altHover.p2.x + dx, 0, m.px), y:clamp(this.altHover.p2.y + dy, 0, m.py) }
+    } else {
+      center=this.altHover?.center ?? { x:m.px/2, y:m.py/2 }
+      p1=p
+      p2=mirrorPoint(p, center, m)
+    }
+    this.altHover={ center, lastPointer:p, p1, p2 }
+    this.showDualReticles(p1, p2, m, false)
+  }
+  private dispatchPinch(
+    session:Session,
+    mode:PinchDispatchMode,
+    phase:'start'|'move'|'end'|'cancel',
+    p1:Point,
+    p2:Point,
+    center:Point,
+    scale:number,
+    rotation:number,
+    deltaScale:number,
+  ) {
+    const {app,active}=this.host.get()
+    if (app && !active) this.host.input?.()
+    const action = phase==='start' ? 'down' : phase==='move' ? 'move' : phase==='end' ? 'up' : 'cancel'
+    if (mode === 'pointer') {
+      session.pointer?.(action, p1, 1)
+      session.pointer?.(action, p2, 2)
+      return
+    }
+    if (mode === 'multiTouch') {
+      if (action === 'cancel') {
+        session.cancel ? session.cancel() : (session.touch('up', p1), session.secondTouch?.('cancel', p2))
+      } else {
+        session.touch(action, p1)
+        session.secondTouch?.(action, p2)
+      }
+      return
+    }
+    const payload:PinchEvent = { phase, scale, rotation, center, points:[p1, p2] }
+    if (mode === 'pinch') {
+      session.pinch?.(payload)
+      return
+    }
+    session.event?.('pinch', JSON.stringify(payload))
+    if (phase === 'move' && Math.abs(deltaScale) > 1e-4 && session.scroll) {
+      // Negative deltaY zooms in (wheel up), positive deltaY zooms out (wheel down).
+      session.scroll(-deltaScale * 240, 0, center)
+    }
+  }
+  private startAltPinch(e:PointerEvent) {
+    const {session,display:m}=this.host.get()
+    if (!session) return
+    e.preventDefault()
+    if (this.finger || this.second) this.cancel()
+    const p=this.position(e)
+    const center=this.altHover?.center ?? { x:m.px/2, y:m.py/2 }
+    const p1=this.altHover && e.shiftKey ? this.altHover.p1 : p
+    const p2=this.altHover && e.shiftKey ? this.altHover.p2 : mirrorPoint(p, center, m)
+    const startDist=Math.max(1, Math.hypot(p1.x - p2.x, p1.y - p2.y))
+    const startAngle=Math.atan2(p1.y - p2.y, p1.x - p2.x)
+    const mode=selectPinchMode(session)
+    this.input.setPointerCapture?.(e.pointerId)
+    this.altHover=undefined
+    this.altPinch={
+      pointerId:e.pointerId, session, display:m, mode, center, lastPointer:p,
+      startDist, startAngle, lastScale:1, scale:1, rotation:0, p1, p2,
+    }
+    this.showDualReticles(p1, p2, m, true)
+    try {
+      this.dispatchPinch(session, mode, 'start', p1, p2, center, 1, 0, 0)
+    } catch (error) {
+      this.endAltPinch('cancel')
+      throw error
+    }
+  }
+  private moveAltPinch(e:PointerEvent) {
+    const active=this.altPinch
+    if (!active) return
+    const {session,display:m}=this.host.get()
+    if (session !== active.session || m !== active.display) return this.endAltPinch('cancel')
+    const p=this.position(e)
+    if (e.shiftKey) {
+      const dx=p.x - active.lastPointer.x
+      const dy=p.y - active.lastPointer.y
+      active.center={ x:clamp(active.center.x + dx, 0, m.px), y:clamp(active.center.y + dy, 0, m.py) }
+      active.p1={ x:clamp(active.p1.x + dx, 0, m.px), y:clamp(active.p1.y + dy, 0, m.py) }
+      active.p2={ x:clamp(active.p2.x + dx, 0, m.px), y:clamp(active.p2.y + dy, 0, m.py) }
+    } else {
+      active.p1=p
+      active.p2=mirrorPoint(p, active.center, m)
+    }
+    active.lastPointer=p
+    const dist=Math.hypot(active.p1.x - active.p2.x, active.p1.y - active.p2.y)
+    const nextScale=Math.max(0.05, dist / active.startDist)
+    const deltaScale=nextScale - active.lastScale
+    active.lastScale=nextScale
+    active.scale=nextScale
+    active.rotation=Math.atan2(active.p1.y - active.p2.y, active.p1.x - active.p2.x) - active.startAngle
+    this.showDualReticles(active.p1, active.p2, m, true)
+    try {
+      this.dispatchPinch(active.session, active.mode, 'move', active.p1, active.p2, active.center, active.scale, active.rotation, deltaScale)
+    } catch (error) {
+      this.endAltPinch('cancel')
+      throw error
+    }
+  }
+  private endAltPinch(phase:'end'|'cancel') {
+    const active=this.altPinch
+    if (!active) return
+    this.altPinch=undefined
+    this.altHover=undefined
+    if (this.input.hasPointerCapture?.(active.pointerId)) {
+      this.input.releasePointerCapture?.(active.pointerId)
+    }
+    this.clearDualReticles()
+    try {
+      this.dispatchPinch(active.session, active.mode, phase, active.p1, active.p2, active.center, active.scale, active.rotation, 0)
+    } finally {
+      this.host.log('pinch', {
+        phase,
+        scale: Math.round(active.scale * 1000) / 1000,
+        rotation: Math.round((active.rotation * 180 / Math.PI) * 100) / 100,
+        center: { x: Math.round(active.center.x), y: Math.round(active.center.y) },
+        mode: active.mode,
+      })
+    }
+  }
+  async pinch(opts:{ scale:number, center?:Point, duration?:number, rotation?:number }) {
+    const {session,display:m}=this.host.get()
+    if (!session) throw new Error('No active session for pinch.')
+    if (this.finger || this.second || this.altPinch) this.cancel()
+    const center:Point = opts.center
+      ? { x: clamp(opts.center.x, 0, m.px), y: clamp(opts.center.y, 0, m.py) }
+      : { x: m.px / 2, y: m.py / 2 }
+    const duration = Math.max(0, Math.min(10000, Math.round(opts.duration ?? 320)))
+    const steps = duration === 0 ? 4 : Math.max(4, Math.min(24, Math.round(duration / 20)))
+    const seq = computePinchSequence({
+      scale: opts.scale,
+      center,
+      display: m,
+      steps,
+      rotationDeg: opts.rotation ?? 0,
+    })
+    const mode = selectPinchMode(session)
+    const stepMs = duration > 0 ? duration / (seq.length - 1) : 0
+    let prevScale = 1
+    try {
+      const first = seq[0]
+      this.showDualReticles(first.p1, first.p2, m, true)
+      this.dispatchPinch(session, mode, 'start', first.p1, first.p2, center, first.scale, first.rotation, 0)
+      for (let i = 1; i < seq.length; i++) {
+        if (stepMs > 0) await new Promise<void>(resolve => setTimeout(resolve, stepMs))
+        const live = this.host.get()
+        if (live.session !== session || live.display !== m) {
+          this.dispatchPinch(session, mode, 'cancel', seq[i - 1].p1, seq[i - 1].p2, center, prevScale, seq[i - 1].rotation, 0)
+          throw new Error('Pinch interrupted by screen change.')
+        }
+        const cur = seq[i]
+        const delta = cur.scale - prevScale
+        prevScale = cur.scale
+        this.showDualReticles(cur.p1, cur.p2, m, true)
+        this.dispatchPinch(session, mode, 'move', cur.p1, cur.p2, center, cur.scale, cur.rotation, delta)
+      }
+      const last = seq[seq.length - 1]
+      this.dispatchPinch(session, mode, 'end', last.p1, last.p2, center, last.scale, last.rotation, 0)
+      this.host.log('pinch', {
+        phase: 'end',
+        scale: Math.round(last.scale * 1000) / 1000,
+        rotation: Math.round((last.rotation * 180 / Math.PI) * 100) / 100,
+        center: { x: Math.round(center.x), y: Math.round(center.y) },
+        mode,
+      })
+      return {
+        scale: last.scale,
+        rotation: opts.rotation ?? 0,
+        center,
+        from: [first.p1, first.p2] as [Point, Point],
+        to: [last.p1, last.p2] as [Point, Point],
+        mode,
+      }
+    } finally {
+      this.clearDualReticles()
+    }
   }
   private position(e:MouseEvent) {
     const r=this.input.getBoundingClientRect(),{display:m}=this.host.get()
     return {x:project(e.clientX-r.left,r.width,m.px),y:project(e.clientY-r.top,r.height,m.py)}
   }
   private pointer(kind:'down'|'up'|'cancel'|'leave'|'blur'|'disable',e?:PointerEvent) {
+    if (this.altPinch) {
+      if (kind === 'up' && e && e.pointerId === this.altPinch.pointerId) return this.endAltPinch('end')
+      if (kind === 'cancel' && e && e.pointerId === this.altPinch.pointerId) return this.endAltPinch('cancel')
+      if (kind === 'blur' || kind === 'disable') return this.endAltPinch('cancel')
+      return
+    }
+    if (kind === 'down' && e?.altKey && e.button === 0 && !this.input.hidden) {
+      return this.startAltPinch(e)
+    }
+    if ((kind === 'leave' || kind === 'blur' || kind === 'disable') && this.altHover) {
+      this.clearAltPreview()
+    }
     const dual=kind==='down' && e?.pointerType==='touch' && !this.finger?.edge &&
       !!(this.finger ?? this.second)?.session.multiTouch?.()
     const action=this.motion.pointer_event(kind,e?.pointerId??0,e?stamp(e):0,e?.button===0,e?.isPrimary!==false,!!this.finger,this.input.hidden,dual)
@@ -115,10 +430,11 @@ export class Gestures {
     clearTimeout(this.fade)
     this.ring.classList.add('visible')
     this.ring.classList.toggle('pressed',down)
+    this.ring.classList.remove('alt-reticle')
     this.ring.style.transform='translate3d('+p.x*m.width/m.px+'px,'+p.y*m.height/m.py+'px,0)'
     if (!down) this.fade=window.setTimeout(()=>this.hide(),1250)
   }
-  private hide() { this.ring.classList.remove('visible','pressed') }
+  private hide() { this.ring.classList.remove('visible','pressed','alt-reticle') }
   private reset(end=true) {
     for (const k of ['transform','border-radius','opacity']) this.surface.style.removeProperty(k)
     if (end) this.input.removeAttribute('data-edge')
@@ -131,7 +447,7 @@ export class Gestures {
   }
   private releaseSecond() {
     this.second=undefined
-    this.secondRing?.classList.remove('visible','pressed')
+    this.secondRing?.classList.remove('visible','pressed','alt-reticle')
     if (!this.motion.detach_second()) return
     const id=this.motion.second_pointer()
     if (this.input.hasPointerCapture?.(id)) this.input.releasePointerCapture(id)
@@ -150,6 +466,8 @@ export class Gestures {
     if (f && !f.edge) f.session.cancelFirst?.()
   }
   cancel() {
+    if (this.altPinch) this.endAltPinch('cancel')
+    if (this.altHover) this.clearAltPreview()
     const f=this.finger,second=this.second
     this.finger=undefined
     this.releaseSecond()
@@ -177,13 +495,10 @@ export class Gestures {
     f.point=p
     if (action==='up') this.releaseSecond()
     else {
-      if (!this.secondRing) {
-        this.secondRing=document.createElement('div')
-        this.secondRing.id='finger-2'
-        this.input.append(this.secondRing)
-      }
-      this.secondRing.classList.add('visible','pressed')
-      this.secondRing.style.transform='translate3d('+p.x*display.width/display.px+'px,'+p.y*display.height/display.py+'px,0)'
+      const ring=this.ensureSecondRing()
+      ring.classList.add('visible','pressed')
+      ring.classList.remove('alt-reticle')
+      ring.style.transform='translate3d('+p.x*display.width/display.px+'px,'+p.y*display.height/display.py+'px,0)'
     }
     try {
       if (app && !active) this.host.input?.()
@@ -223,7 +538,7 @@ export class Gestures {
     if (f.session!==session || f.display!==m) return this.cancel()
     this.show(p,action!=='up',m)
     if (action==='move') {
-      const step=Number(this.motion.raw.move_step(BigInt(px),BigInt(py),BigInt(now),+reduce))
+      const step=Number(this.motion.move_step(BigInt(px),BigInt(py),BigInt(now),+reduce))
       if (step===1) return deliver('move',p)
       if (!step) return this.reset(false)
       const style=this.surface.style,v=(i:number)=>Number(this.preview[i])/1e6

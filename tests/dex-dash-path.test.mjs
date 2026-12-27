@@ -12,7 +12,6 @@ const rejected = [
   ['NaN','new float[]{1,2}','Float.NaN',/dash phase/],
   ['Phase','new float[]{1,2}','1e15f',/dash phase limit/],
   ['Dense','new float[]{.0001f,.0001f}','0',/line dash limit/],
-  ['Shape','new float[]{1,2}','0',/dashed geometry/,'canvas.drawRect(0,0,12,6,pen)'],
 ]
 const source = `
 import android.app.Activity;

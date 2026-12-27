@@ -235,7 +235,7 @@ test('PencilKit retains the hosted view and calls its guest delegate once per ac
   const node=()=>g.tree[1].elements[0]
   const path=[0,0,15.5,30.25]
   const action=node().action
-  assert.deepEqual(node(),{kind:'canvas',action:1,strokes:[],lineWidth:3,color:'#111111'})
+  assert.deepEqual(node(),{kind:'canvas',action:1,strokes:[],lineWidth:3,color:'#111111',inkType:'pen',alpha:1,cap:'round',eraser:false})
   assert.equal(g.canvasStroke(action,path),true)
   path.fill(900)
   assert.equal(count(),1)

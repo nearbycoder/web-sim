@@ -23,7 +23,7 @@ test('hosted layout constraints accept mixed NSArray storage without coercing bo
   assert.equal(send(view,'widthAnchor'),first)
   const constraint=send(first,'constraintEqualToAnchor:',second)
   const boxed=g.property(constraint)
-  assert.deepEqual(boxed,{first,second,constant:0})
+  assert.deepEqual(boxed,{first,second,relation:0,multiplier:1,constant:0,priority:1000})
   const cls=g.symbol('_OBJC_CLASS_$_NSLayoutConstraint')
   send(cls,'activateConstraints:',g.object('NSArray',[boxed,null,view,String(constraint)]))
   assert.equal(g.objects.get(constraint).active,undefined)
@@ -66,7 +66,7 @@ test('Swift String preserves inline and heap discriminators, UTF-8 offsets and s
       assert.equal(g.word(ptr+24),a)
     }
   }
-  assert.throws(()=>g.swiftString(1048577n,1n),/Unsupported Swift string storage/)
+  assert.throws(()=>g.swiftString(4194305n,1n),/Unsupported Swift string storage/)
   const s='a\r\n👩‍💻e\u0301z',pair=g.pair(s),tape=g.stringIndices(s)
   assert.deepEqual(tape.chars,['a','\r\n','👩‍💻','e\u0301','z'])
   const index=i=>tape.at(i)

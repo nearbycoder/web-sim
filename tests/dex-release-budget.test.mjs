@@ -34,6 +34,7 @@ class Release extends Activity implements View.OnTouchListener {
 }
 class Press extends Release {
     int phase() { return MotionEvent.ACTION_DOWN; }
+    int count() { return 4500000; }
 }
 class Drag extends Release {
     int phase() { return MotionEvent.ACTION_MOVE; }
@@ -62,7 +63,7 @@ class EndlessRelease extends Release {
 class CopyRelease extends Release {
     void work() {
         int[] data = new int[4096];
-        for (int i=0; i<4500; i++) System.arraycopy(data,0,data,0,data.length);
+        for (int i=0; i<9500; i++) System.arraycopy(data,0,data,0,data.length);
     }
 }
 `

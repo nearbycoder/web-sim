@@ -26,7 +26,7 @@ function sample() {
     'Payload/Sample.app/Base.lproj/Label.txt':encode('Greetings'),
     'Payload/Sample.app/PlugIns/Other.appex/ignored.json':encode('unrelated'),
     'Payload/Sample.app/.hidden.json':encode('hidden'),
-    'Payload/Sample.app/ignored.js':encode('ignored'),
+    'Payload/Sample.app/ignored.dylib':encode('ignored'),
     'Payload/Sample.app/too-big.json':new Uint8Array(4*1024*1024+1),
   },{level:1})
 }

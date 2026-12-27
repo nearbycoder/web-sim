@@ -133,8 +133,110 @@ export async function listenControl(port, handler, location=controlLocation(port
 // channel can announce its own state and answer a pending request for its own tab.
 export function control(port, manifest, installBuild) {
   const sessions = new Map(), children = new Map(), waiting = new Map();
+  const networkMocks = new Map();
+  let mockCounter = 0;
   const web = new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:agent.response_bytes()});
   let stopping = false, installing = Promise.resolve();
+
+  const copyRule = rule => ({...rule, headers: {...(rule.headers || {})}});
+  const sendMocks = (target, rules) => target.send('network_mock', {action:'replace', rules: rules.map(copyRule)});
+
+  async function networkMock(args) {
+    const {tab} = observations.command('server_route', {sessions,children,port}, args, 'network_mock');
+    const session = tab.session;
+    let rules = networkMocks.get(session);
+    if (!rules) { rules = []; networkMocks.set(session, rules); }
+    if (args.action === 'add' || args.action === 'register') {
+      const id = args.id || `mock-${++mockCounter}`;
+      const rule = {
+        id,
+        url: args.url,
+        match: args.matchMode === 'regex' || args.regex === true ? 'regex' : 'substring',
+        status: args.status ?? 200,
+        headers: {...(args.headers || {})},
+        body: args.body ?? '',
+        delayMs: args.delayMs ?? 0,
+        createdAt: Date.now(),
+      };
+      if (rule.match === 'regex') {
+        try { new RegExp(rule.url); }
+        catch { throw new Error('network_mock url is not a valid regular expression.'); }
+      }
+      const existing = rules.findIndex(item => item.id === id);
+      if (existing >= 0) rules.splice(existing, 1, rule);
+      else rules.push(rule);
+      await sendMocks(tab, rules);
+      return {ok:true, action:args.action, session, rule:copyRule(rule), rules:rules.map(copyRule), count:rules.length};
+    }
+    if (args.action === 'clear') {
+      const before = rules.length;
+      if (args.id) {
+        const kept = rules.filter(item => item.id !== args.id);
+        rules.length = 0;
+        rules.push(...kept);
+      } else {
+        rules.length = 0;
+      }
+      networkMocks.set(session, rules);
+      await sendMocks(tab, rules);
+      return {ok:true, action:'clear', session, removed:before - rules.length, rules:rules.map(copyRule), count:rules.length};
+    }
+    return {ok:true, action:'list', session, rules:rules.map(copyRule), count:rules.length};
+  }
+
+  async function runBatch(args) {
+    const stopOnError = args.stopOnError !== false;
+    const started = performance.now();
+    const results = [];
+    let session = args.session || '';
+    let failed = 0;
+    for (const [index, step] of args.steps.entries()) {
+      const command = step.command;
+      const nested = step.args && typeof step.args === 'object' && !Array.isArray(step.args) ? step.args : null;
+      const rest = nested ? {...step, ...nested} : {...step};
+      delete rest.command;
+      delete rest.args;
+      if (!rest.session && session && agent.uses_session(command)) rest.session = session;
+      const requested = rest.session || '';
+      const stepStarted = performance.now();
+      let ok = true, result, error;
+      try {
+        if (command === 'batch') throw new Error('Nested batch is not supported.');
+        result = await dispatch(command, rest);
+        if (command === 'assert' && result && typeof result === 'object' && result.ok === false) {
+          ok = false;
+          error = result.error || 'Assertion failed.';
+        }
+      } catch (caught) {
+        ok = false;
+        error = caught?.message || String(caught);
+      }
+      const latencyMs = Math.round((performance.now() - stepStarted) * 100) / 100;
+      const row = {step:index + 1, command, ok, latencyMs};
+      if (ok) row.result = result;
+      else {
+        row.error = error;
+        if (result !== undefined) row.result = result;
+      }
+      results.push(row);
+      if (!ok) {
+        failed++;
+        if (stopOnError) break;
+      } else {
+        session = agent.next_session(command, session, requested, result?.session || '');
+      }
+    }
+    return {
+      ok: failed === 0,
+      stopOnError,
+      completed: results.length,
+      total: args.steps.length,
+      failed,
+      stopped: failed > 0 && stopOnError,
+      totalMs: Math.round((performance.now() - started) * 100) / 100,
+      steps: results,
+    };
+  }
 
   function connect(client) {
     const session = uid(), pending = new Map();
@@ -204,6 +306,8 @@ export function control(port, manifest, installBuild) {
 
   async function dispatch(name,input) {
     const args = parseCommand(name,input);
+    if (name === 'batch') return runBatch(args);
+    if (name === 'network_mock') return networkMock(args);
     const {route,tab,value} = observations.command('server_route',{sessions,children,port},args,name);
     if (value !== undefined) return value;
     if (route === 'devices') return observations.devices(args,(await selection(name,args)).app);

@@ -5,9 +5,9 @@ import {filePrompt,type Picker} from './file-picker'
 import {webRequest,type WebRequest} from './ios-auth'
 import { iosStatus,type StatusHardware } from './ios-status'
 import { Paint } from './paint'
-import { editorIndex } from './ios-draw'
+import { beginWebViewPass, collectWebViewBounds, editorIndex } from './ios-draw'
 import { iosScene,Spring,type Scene,type SceneArgs,type Element } from './ios-scene'
-import { bundlePictures, spriteTarget } from './ios-uikit'
+import { bundlePictures, scrollViewTarget, sliderTarget, spriteTarget, swipeRowTarget, type SwipeRow, type UIKitScrollView } from './ios-uikit'
 import { PencilInput } from './ios-pencil'
 import { IOSScroll } from './ios-scroll'
 import {fixed,points} from './ios-oil'
@@ -17,7 +17,8 @@ import { DatePanel } from './ios-date'
 import { iosSheet } from './ios-modal'
 import { IOSAudioHost, type AudioCommand } from './ios-audio'
 import { IOSWebViewHost, type WebViewDescriptor } from './ios-webview'
-import type { Device,Display,Launch,Point,Session } from './types'
+import { asyncPictures } from './ios-async-image'
+import type { Device,Display,Launch,PinchEvent,Point,Session } from './types'
 
 const utf8=new TextEncoder()
 const NAV_STACK_LIMIT=4
@@ -56,13 +57,17 @@ function cacheCanvas(ctx:CanvasRenderingContext2D) {
   return ()=>{cur.fill(undefined);fontCan=undefined;stack.length=0}
 }
 type Report={entry:string,guest:string,translatedInstructions:number,blocks:number,calls:number,views:string[],
-  services:number,windows:string[],startupMs:number,ms:number,bindings:number,rebases:number,oil:{layout:number,hash:number},phase:string}
+  services:number,windows:string[],startupMs:number,ms:number,bindings:number,rebases:number,oil:{layout:number,hash:number},phase:string,
+  heapBytes?:number,guestBytes?:number,guestCapacityBytes?:number}
 type LocalNotice={type:'notification',id:number,epoch:number,title:string,body:string,data?:Record<string,unknown>,
   badge?:number,identifier:string,reply:boolean}|{type:'cancelNotification',id:number,epoch:number,identifiers?:string[]}
 type Message=WebRequest|LocalNotice|{type:'permission',permission:string,epoch?:number,token?:number}|
   {type:'audio',command:AudioCommand}|{type:'webViewEval',evals:{evalId:number,webViewId:number,script:string}[]}|
+  {type:'hostReply',id:number,handled?:boolean,text?:string,body?:ArrayBuffer,mime?:string}|
   {type:'events',events:{kind:string}[]}|{type:'error',reason?:string,category?:string,events?:{kind:string}[],recoverable?:boolean}|
   (Scene & {type:'frame',epoch?:number,inputAccessoryID?:number,strokeAck?:number,picker?:Picker,webViews?:WebViewDescriptor[],diagnostics:Report,events:{kind:string}[]})
+
+type HostReply={handled?:boolean,text?:string,body?:ArrayBuffer,mime?:string}
 
 export function ios(launch:Launch):Session {
   const {app}=launch,canvas=document.createElement('canvas')
@@ -71,11 +76,40 @@ export function ios(launch:Launch):Session {
   ui.session_begin(launch.dark)
   let display=launch.display,scene:(Scene & {epoch?:number})|undefined,ink:Paint|undefined,details:Report|undefined
   let appPaused=false,suspended=false,started=false,spriteContact:{id:number,point:Point}|undefined
+  let sliderContact:{id:number,bounds:{x:number,y:number,width:number,height:number}}|undefined
+  // A finger moving a table row, then where the row rests until the worker's next frame.
+  let rowContact:{row:SwipeRow,start:Point,offset:number,dragging:boolean,closing:boolean}|undefined
+  let rowRest:{id:number,offset:number}|undefined
+  let uikitScrollContact:{sv:UIKitScrollView,startX:number,startY:number,lastX:number,lastY:number,dragging:boolean}|undefined
   let anim=0,waiting=0,inputTimer=0,spinnerTimer=0,scrollGeoTimer=0,lastScrollZone='',issue='',images:Record<string,string>={}
   let bundleImage:SceneArgs['bundleImage']
-  let hardware:(StatusHardware & {reduceMotion?:boolean})|undefined,permissions:Record<string,string>=launch.permissions??{}
+  let hardware:(StatusHardware & {reduceMotion?:boolean,locale?:string,timeZone?:string,clockMs?:number|null,lowPower?:boolean,biometricsEnrolled?:boolean,biometricsKind?:string})|undefined,permissions:Record<string,string>=launch.permissions??{}
   let browser:HTMLDialogElement|undefined,picker:HTMLDialogElement|undefined,focus:Element|undefined
   let audioHost:IOSAudioHost|undefined,webViewHost:IOSWebViewHost|undefined,lastWebViews:WebViewDescriptor[]=[]
+  let nextHostReqId=1
+  const pendingHostReplies=new Map<number,(reply:HostReply)=>void>()
+  const pendingClears:Array<()=>void>=[]
+  function flushPendingClears(){while(pendingClears.length)pendingClears.shift()?.()}
+  function flushHostReplies(){
+    for(const resolve of pendingHostReplies.values())resolve({})
+    pendingHostReplies.clear()
+    flushPendingClears()
+  }
+  function requestWorker(msg:Record<string,unknown>,wait=3000):Promise<HostReply> {
+    if(!ui.alive())return Promise.resolve({})
+    const id=nextHostReqId++
+    return new Promise(resolve=>{
+      const timer=window.setTimeout(()=>{
+        if(pendingHostReplies.delete(id))resolve({})
+      },wait)
+      pendingHostReplies.set(id,reply=>{
+        clearTimeout(timer)
+        resolve(reply)
+      })
+      worker.postMessage({...msg,id})
+    })
+  }
+  const remoteImages=asyncPictures(url=>requestWorker({type:'asyncImage',url},35000),()=>repaint())
   let lastAria:string|undefined,lastReport='',resetCanvas:(()=>void)|undefined
   const menuSpring=new Spring(1,520,32),sheetSpring=new Spring(1,380,36)
   const alertSpring=new Spring(1,540,34),navSpring=new Spring(1,360,38)
@@ -271,6 +305,7 @@ export function ios(launch:Launch):Session {
       scheduleScrollGeometry();repaint()
     },
     resizeSheet:expanded=>{scrolls.expanded=expanded;revealFocus=!!focus;repaint()},refresh:id=>post({type:'refresh',id}),
+    scrubSlider:(id,ratio)=>{worker.postMessage({type:'slider',id,ratio,epoch:ui.session_epoch()})},
     onTouchDown:()=>{
       scrollVelocity=0
       if(bounceSpring.active||scrolls.bounce!==0){bounceSpring.snap(0);scrolls.bounce=0}
@@ -368,13 +403,153 @@ export function ios(launch:Launch):Session {
     if(action==='up'||action==='cancel')spriteContact=undefined
     return true
   }
+  function sendSliderTouch(action:'down'|'move'|'up'|'cancel',point:Point) {
+    if(action==='down') {
+      sliderContact=undefined
+      if(!scene||gesture.menu||scene.alert||picker||scene.tree.at(-1)?.framework!=='UIKit'||scene.epoch!==ui.session_epoch())return false
+      const hit=sliderTarget(scene,point)
+      if(!hit)return false
+      gesture.cancel()
+      sliderContact=hit
+    }
+    if(!sliderContact)return false
+    const b=sliderContact.bounds
+    const inset=Math.min(14,b.width*0.15)
+    const span=Math.max(1,b.width-inset*2)
+    const ratio=Math.max(0,Math.min(1,(point.x-(b.x+inset))/span))
+    if(action!=='cancel') {
+      worker.postMessage({type:'slider',id:sliderContact.id,ratio,epoch:ui.session_epoch()})
+    }
+    if(action==='up'||action==='cancel')sliderContact=undefined
+    return true
+  }
+  function syncWebViews() {
+    if(!lastWebViews.length&&!webViewHost)return
+    webViewHost??=new IOSWebViewHost({
+      mount:launch.mount,
+      onScriptMessage:(webViewId,handler,body)=>worker.postMessage({type:'webViewMessage',webViewId,handler,body}),
+      onNavigation:(webViewId,event)=>worker.postMessage({type:'webViewNavigation',webViewId,event}),
+      onEvalResult:(evalId,value,error)=>worker.postMessage({type:'webViewEvalResult',evalId,value,error}),
+    })
+    const layoutBounds=collectWebViewBounds()
+    const dark=ui.session_dark()
+    const sheetDepth=maxSheet(scene)
+    const modalCovered=!!(scene?.alert||gesture.menu||closingMenu||date.active||picker||browser||closingSheet||navDir||edgeBackMode!=='none')
+    const resolved=lastWebViews.map(d=>{
+      if(d.offscreen) {
+        const bw=d.bounds?.width>0?d.bounds.width:800,bh=d.bounds?.height>0?d.bounds.height:600
+        return {...d,bounds:{x:0,y:0,width:bw,height:bh},hidden:false,offscreen:true,dark}
+      }
+      if(d.swiftUI||layoutBounds.has(d.id)) {
+        const r=layoutBounds.get(d.id)
+        const bounds=r??{x:0,y:0,width:0,height:0}
+        const hidden=modalCovered||!r||r.width<=0||r.height<=0
+        return {...d,bounds,hidden,dark}
+      }
+      const x1=Math.max(0,d.bounds.x),y1=Math.max(0,d.bounds.y)
+      const x2=Math.min(display.width,d.bounds.x+d.bounds.width),y2=Math.min(display.height,d.bounds.y+d.bounds.height)
+      const bounds={x:x1,y:y1,width:Math.max(0,x2-x1),height:Math.max(0,y2-y1)}
+      const hidden=modalCovered||sheetDepth>0||bounds.width<=0||bounds.height<=0
+      return {...d,bounds,hidden,dark}
+    })
+    webViewHost.sync(resolved,display)
+  }
+  function postUIKitScroll(sv:UIKitScrollView,dx:number,dy:number,at?:Point,phase:'interacting'|'idle'='interacting') {
+    const maxX=Math.max(0,(sv.contentSize?.width||0)-(sv.bounds?.width||0))
+    const maxY=Math.max(0,(sv.contentSize?.height||0)-(sv.bounds?.height||0))
+    const curX=sv.contentOffset?.x||0,curY=sv.contentOffset?.y||0
+    const nextX=Math.max(0,Math.min(maxX,curX+dx))
+    const nextY=Math.max(0,Math.min(maxY,curY+dy))
+    if(sv.contentOffset){sv.contentOffset.x=nextX;sv.contentOffset.y=nextY}
+    worker.postMessage({
+      type:'scrollGeometry',
+      geometry:{
+        viewId:sv.id,deltaX:dx,deltaY:dy,offsetX:nextX,offsetY:nextY,
+        contentWidth:sv.contentSize?.width||0,contentHeight:sv.contentSize?.height||0,
+        containerWidth:sv.bounds?.width||0,containerHeight:sv.bounds?.height||0,
+        ...(at?{x:at.x,y:at.y}:{}),phase,
+      },
+    })
+  }
+  function sendRowSwipeTouch(action:'down'|'move'|'up'|'cancel',point:Point):boolean {
+    if(action==='down') {
+      rowContact=undefined
+      if(!scene||gesture.menu||scene.alert||picker||scene.tree.at(-1)?.framework!=='UIKit'||scene.epoch!==ui.session_epoch())return false
+      const row=swipeRowTarget(scene,point)
+      if(!row)return false
+      const b=row.bounds,onActions=point.y>=b.y&&point.y<=b.y+b.height&&point.x>=b.x+b.width-row.total&&point.x<=b.x+b.width
+      // A touch anywhere else closes the open row and does nothing more.
+      const closing=row.open&&!onActions
+      rowContact={row,start:point,offset:row.open?row.total:0,dragging:false,closing}
+      if(closing){gesture.cancel();settleRow(row,false)}
+      return closing
+    }
+    const contact=rowContact
+    if(!contact)return false
+    const {row,start}=contact,ended=action==='up'||action==='cancel'
+    if(ended)rowContact=undefined
+    if(contact.closing)return true
+    if(!contact.dragging) {
+      if(ended)return false
+      const dx=point.x-start.x,dy=point.y-start.y
+      if(Math.hypot(dx,dy)<6)return false
+      if(Math.abs(dx)<=Math.abs(dy)||(!row.open&&dx>0)){rowContact=undefined;return false}
+      contact.dragging=true;uikitScrollContact=undefined;gesture.cancel()
+    }
+    contact.offset=Math.max(0,Math.min(row.bounds.width,(row.open?row.total:0)+start.x-point.x))
+    if(action==='cancel')settleRow(row,row.open)
+    else if(action==='up') {
+      if(row.full&&contact.offset>row.bounds.width*0.6){settleRow(row,false);activate(row.full)}
+      else settleRow(row,contact.offset>row.total/2)
+    }
+    repaint()
+    return true
+  }
+  function settleRow(row:SwipeRow,open:boolean) {
+    rowRest={id:row.id,offset:open?row.total:0}
+    if(open!==row.open)worker.postMessage({type:'rowSwipe',id:row.id,revealed:open,epoch:ui.session_epoch()})
+    repaint()
+  }
+  function sendUIKitScrollTouch(action:'down'|'move'|'up'|'cancel',point:Point):boolean {
+    if(action==='down') {
+      uikitScrollContact=undefined
+      if(!scene||gesture.menu||scene.alert||picker||scene.tree.at(-1)?.framework!=='UIKit'||scene.epoch!==ui.session_epoch())return false
+      const sv=scrollViewTarget(scene,point)
+      if(!sv)return false
+      uikitScrollContact={sv,startX:point.x,startY:point.y,lastX:point.x,lastY:point.y,dragging:false}
+      return false
+    }
+    if(!uikitScrollContact)return false
+    if(action==='move') {
+      const dist=Math.hypot(point.x-uikitScrollContact.startX,point.y-uikitScrollContact.startY)
+      if(!uikitScrollContact.dragging&&dist>=6) {
+        uikitScrollContact.dragging=true
+        gesture.cancel()
+      }
+      if(uikitScrollContact.dragging) {
+        const dx=uikitScrollContact.lastX-point.x,dy=uikitScrollContact.lastY-point.y
+        uikitScrollContact.lastX=point.x;uikitScrollContact.lastY=point.y
+        postUIKitScroll(uikitScrollContact.sv,dx,dy,point,'interacting')
+        return true
+      }
+      return false
+    }
+    const wasDragging=uikitScrollContact.dragging
+    const sv=uikitScrollContact.sv
+    uikitScrollContact=undefined
+    if(wasDragging) {
+      postUIKitScroll(sv,0,0,point,'idle')
+      return true
+    }
+    return false
+  }
   function visibility() {
     const pause=appPaused||!!document.hidden
     if(!ui.alive()||pause===suspended)return
     suspended=pause
     const type=pause?'pause':'resume'
     ui.session_event(type,false,false,false)
-    if(pause){gesture.cancel();pencil.cancel();date.cancel();spriteContact=undefined;stopKeyboardObservation()}
+    if(pause){gesture.cancel();pencil.cancel();date.cancel();spriteContact=undefined;sliderContact=undefined;uikitScrollContact=rowContact=rowRest=undefined;stopKeyboardObservation()}
     else observeKeyboard()
     if(started)worker.postMessage({type})
     if(!pause)repaint()
@@ -382,7 +557,7 @@ export function ios(launch:Launch):Session {
   document.addEventListener?.('visibilitychange',visibility)
   visibility()
   const clear=()=>{
-    pencil.cancel();date.cancel()
+    pencil.cancel();date.cancel();sliderContact=undefined;uikitScrollContact=rowContact=rowRest=undefined
     if(spriteContact)sendSpriteTouch('cancel',spriteContact.point)
     stopScrollPhysics();if(edgeBackMode==='drag'){edgeBackMode='none';edgeBackCommittedFrame=false}gesture.cancel();repaint()
   }
@@ -444,15 +619,16 @@ export function ios(launch:Launch):Session {
     const paint=ink,dark=ui.session_dark()
     const sheetDepth=maxSheet(scene)
     let revealScroll:number|undefined
-    const args:SceneArgs={paint,scene,layout,images,bundleImage,dark,pressed:gesture.pressed?.label,repaint,pencil,
+    const args:SceneArgs={paint,scene,layout,images,bundleImage,asyncImage:remoteImages.get,dark,pressed:gesture.pressed?.label,repaint,pencil,
       keyboardHeight,revealFocus:revealFocus?offset=>{revealScroll=offset}:undefined,
       selectionStart:area.selectionStart,selectionEnd:area.selectionEnd,
       animate:()=>{if(!reduced)spinnerActive=true},activate,back,
       scrolls,scroll:points(ui.frame_scroll(false))+scrolls.bounce,sheetOffset:gesture.sheetOffset||sheetOffsetSpring.value,
       sheetProgress:sheetDepth>0&&!closingSheet?sheetSpring.value:1,
-      alertProgress:scene.alert?alertSpring.value:1,swipe:gesture.swipe,
-      row:node=>gesture.rows.set(paint.controls.at(-1)!,node),refreshArea:gesture.refreshArea,accessory:gesture,focus:focusField,focused:focus?.action,query:fieldEl.value}
+      alertProgress:scene.alert?alertSpring.value:1,swipe:gesture.swipe,tableRow:rowContact?.dragging?{id:rowContact.row.id,offset:rowContact.offset}:rowRest,
+      row:node=>gesture.rows.set(paint.controls.at(-1)!,node),direction:rtl=>{gesture.rtl=rtl&&args.scene.tree.at(-1)?.framework!=='UIKit'},refreshArea:gesture.refreshArea,accessory:gesture,focus:focusField,focused:focus?.action,query:fieldEl.value}
     const paintCurrentScene=()=>{
+      beginWebViewPass()
       gesture.beginPaint();pencil.begin();scrolls.rangeChanged=false
       const previousTarget=scrolls.targetSequence
       iosScene(args)
@@ -465,33 +641,35 @@ export function ios(launch:Launch):Session {
       revealFocus=false
       args.revealFocus=undefined
       if(revealScroll!==undefined){scrolls.pan(revealScroll);scrolls.rangeChanged=true}
-      if(scrolls.rangeChanged){args.scroll=points(ui.frame_scroll(true))+scrolls.bounce;gesture.beginPaint();pencil.begin();paint.controls=[];paint.text=[];iosScene(args)}
+      if(scrolls.rangeChanged){beginWebViewPass();args.scroll=points(ui.frame_scroll(true))+scrolls.bounce;gesture.beginPaint();pencil.begin();paint.controls=[];paint.text=[];iosScene(args)}
     }
+    // Pages arrive from the trailing edge: the left one in a right-to-left scene.
+    const side=gesture.rtl?-1:1
     const renderInteractiveBack=(progress:number,popped:boolean)=>{
       const p=Math.max(0,Math.min(1,progress)),W=display.width,H=display.height,c=paint.ctx
-      const sx=p*W,dimAlpha=(0.16*(1-p)).toFixed(3),shadowAlpha=(0.28*(1-p*0.5)).toFixed(3)
+      const sx=p*W*side,dimAlpha=(0.16*(1-p)).toFixed(3),shadowAlpha=(0.28*(1-p*0.5)).toFixed(3)
       if(popped){
         paint.save()
-        c.translate(-(1-p)*W*0.28,0)
+        c.translate(-(1-p)*W*0.28*side,0)
         paintCurrentScene()
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+dimAlpha+')')
         paint.restore()
         if(edgeOutgoingCanvas){
           paint.save()
-          c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,'+shadowAlpha+')'
+          c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*side*display.scale;c.shadowColor='rgba(0,0,0,'+shadowAlpha+')'
           c.drawImage(edgeOutgoingCanvas,sx,0,W,H)
           paint.restore()
         }
       }else{
         const prevSnap=navStack.at(-1)
         paint.save()
-        c.translate(-(1-p)*W*0.28,0)
+        c.translate(-(1-p)*W*0.28*side,0)
         if(prevSnap)c.drawImage(prevSnap,0,0,W,H)
         else paint.box(0,0,W,H,0,dark?'#000000':'#f2f2f7')
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+dimAlpha+')')
         paint.restore()
         paint.save()
-        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,'+shadowAlpha+')'
+        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*side*display.scale;c.shadowColor='rgba(0,0,0,'+shadowAlpha+')'
         paint.box(sx,0,W,H,0,dark?'#121212':'#fcfcfd')
         paint.restore()
         paint.save()
@@ -509,13 +687,13 @@ export function ios(launch:Launch):Session {
       const t=Math.max(0,Math.min(1,navSpring.value)),W=display.width,H=display.height,c=paint.ctx
       if(navDir>0){
         paint.save()
-        c.translate(-t*W*0.28,0)
+        c.translate(-t*W*0.28*side,0)
         c.drawImage(navCanvas,0,0,W,H)
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+(0.16*t).toFixed(3)+')')
         paint.restore()
-        const sx=(1-t)*W
+        const sx=(1-t)*W*side
         paint.save()
-        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,0.28)'
+        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*side*display.scale;c.shadowColor='rgba(0,0,0,0.28)'
         paint.box(sx,0,W,H,0,dark?'#121212':'#fcfcfd')
         paint.restore()
         paint.save()
@@ -525,13 +703,13 @@ export function ios(launch:Launch):Session {
         paint.restore()
       }else{
         paint.save()
-        c.translate(-(1-t)*W*0.28,0)
+        c.translate(-(1-t)*W*0.28*side,0)
         paintCurrentScene()
         paint.box(0,0,W,H,0,'rgba(0,0,0,'+(0.16*(1-t)).toFixed(3)+')')
         paint.restore()
-        const sx=t*W
+        const sx=t*W*side
         paint.save()
-        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*display.scale;c.shadowColor='rgba(0,0,0,0.28)'
+        c.shadowBlur=18*display.scale;c.shadowOffsetX=-4*side*display.scale;c.shadowColor='rgba(0,0,0,0.28)'
         c.drawImage(navCanvas,sx,0,W,H)
         paint.restore()
       }
@@ -549,6 +727,7 @@ export function ios(launch:Launch):Session {
     date.draw(args)
     pencil.end(paint)
     iosStatus(paint,dark,hardware)
+    syncWebViews()
     let aria=app.title
     for(const t of paint.text){if(aria.length>=800)break;aria+=' · '+t}
     aria=aria.slice(0,800)
@@ -563,9 +742,10 @@ export function ios(launch:Launch):Session {
     pencil.reset()
     document.removeEventListener?.('visibilitychange',visibility)
     stopKeyboardObservation()
-    started=false;spriteContact=undefined
+    started=false;spriteContact=undefined;sliderContact=undefined;uikitScrollContact=rowContact=rowRest=undefined
     clearInterval(clock);clearTimeout(waiting);clearTimeout(inputTimer);clearTimeout(spinnerTimer);clearTimeout(scrollGeoTimer);cancelAnimationFrame(anim)
     spinnerTimer=scrollGeoTimer=0;gesture.cancel();void audioHost?.dispose();audioHost=undefined;webViewHost?.dispose();webViewHost=undefined;lastWebViews=[]
+    remoteImages.clear();flushHostReplies()
     worker.terminate();input.value=area.value='';closePrompts()
   }
   function failed(reason:string){if(ui.session_fail()){stop();launch.error(reason.slice(0,200))}}
@@ -576,16 +756,21 @@ export function ios(launch:Launch):Session {
     waiting=window.setTimeout(()=>failed(ui.session_message('timeout')),delay)
     worker.postMessage(msg,transfer)
   }
+  let authPending=false
   function eventMessage(event:{kind:string}) {
+    if(event.kind==='biometrics.prompt')authPending=true
+    else if(event.kind==='biometrics.result'||event.kind==='biometrics.dismiss')authPending=false
     launch.log('ios.'+event.kind,event)
     if(ui.record_storage(event.kind,'full' in event&&!!event.full)){report();launch.notice(ui.storage_warning()||ui.session_message('saved'))}
   }
-  function reset(clearData=false) {
+  function reset(clearData=false):boolean {
     const type=ui.session_reset(clearData)
-    if(!type)return
+    if(!type)return false
+    remoteImages.clear();if(authPending){authPending=false;launch.log('ios.biometrics.dismiss',null)}
     scrolls.reset()
-    pencil.reset();spriteContact=undefined;clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=''
+    pencil.reset();spriteContact=undefined;sliderContact=undefined;uikitScrollContact=rowContact=rowRest=undefined;clearTimeout(scrollGeoTimer);scrollGeoTimer=0;lastScrollZone=''
     issue='';resetTransitions();unfocus(true);gesture.cancel();lastMenu=undefined;closePrompts();post({type,epoch:ui.session_epoch()})
+    return true
   }
   worker.onerror=e=>failed(e.message||ui.session_message('worker'))
   worker.onmessage=({data}:MessageEvent<Message>)=>{
@@ -596,6 +781,11 @@ export function ios(launch:Launch):Session {
     }
     if(data.type==='webViewEval') {
       for(const item of data.evals)webViewHost?.evaluateJavaScript(item.webViewId,item.evalId,item.script)
+      return
+    }
+    if(data.type==='hostReply') {
+      const resolve=pendingHostReplies.get(data.id)
+      if(resolve){pendingHostReplies.delete(data.id);resolve(data)}
       return
     }
     const supplied='epoch' in data?data.epoch:undefined
@@ -623,6 +813,7 @@ export function ios(launch:Launch):Session {
       return
     }
     if(route===8&&data.type==='error') {
+      flushPendingClears()
       const cat=data.category||'runtime';issue=data.reason||ui.session_message('action')
       launch.log('ios.'+cat,issue);report()
       if(!data.recoverable)return failed(issue)
@@ -690,7 +881,7 @@ export function ios(launch:Launch):Session {
       }
       if(prevDepth!==nextDepth||prevNav!==nextNav||!!previous.alert!==!!data.alert)stopScrollPhysics()
     }
-    scene=data;layout.clear()
+    scene=data;layout.clear();rowRest=undefined
     date.frame(scene,motion)
     scrolls.update(scene,display)
     // A moving sprite behind a pressed UIKit button must not cancel its
@@ -703,16 +894,9 @@ export function ios(launch:Launch):Session {
     if(!keep||keep!==control(scene))gesture.frame(scene,previous)
     restoreFocus(scene,data.inputAccessoryID)
     lastWebViews=data.webViews||[]
-    if(lastWebViews.length||webViewHost) {
-      webViewHost??=new IOSWebViewHost({
-        mount:launch.mount,
-        onScriptMessage:(webViewId,handler,body)=>worker.postMessage({type:'webViewMessage',webViewId,handler,body}),
-        onEvalResult:(evalId,value,error)=>worker.postMessage({type:'webViewEvalResult',evalId,value,error}),
-      })
-      webViewHost.sync(lastWebViews,display)
-    }
     details=data.diagnostics
     if(step&3)launch.log('ios.frame',details)
+    flushPendingClears()
     launch.source();if(!motion)report();draw()
     if((step&3)===2)launch.ready()
   }
@@ -738,7 +922,13 @@ export function ios(launch:Launch):Session {
     bundleImage=resources&&bundlePictures(resources,repaint)
     started=true
     post({type:'start',program,options:{app,profile:profileId(),bundle:app.bundle,resources,display,tablet:display.pad,paused:suspended,
-      dark:ui.session_dark(),permissions,epoch:ui.session_epoch()}},[program])
+      dark:ui.session_dark(),permissions,epoch:ui.session_epoch(),
+      ...(hardware?.locale?{locale:hardware.locale}:{}),
+      ...(hardware?.timeZone&&hardware.timeZone!=='system'?{timeZone:hardware.timeZone}:{}),
+      ...(typeof hardware?.clockMs==='number'?{clockMs:hardware.clockMs}:{}),
+      ...(typeof hardware?.lowPower==='boolean'?{lowPower:hardware.lowPower}:{}),
+      ...(typeof hardware?.biometricsEnrolled==='boolean'?{biometricsEnrolled:hardware.biometricsEnrolled}:{}),
+      ...(hardware?.biometricsKind?{biometricsKind:hardware.biometricsKind}:{})}},[program])
   }
   load().catch(e=>failed(String(e)))
   const capture=()=>ink?canvas:null
@@ -748,13 +938,20 @@ export function ios(launch:Launch):Session {
   }
   return {
     capture,framebuffer:capture,options:()=>card,restart:()=>reset(),cancel:clear,sound(on?:boolean){audioHost?.setMuted(on===false)},
+    memory() {
+      if(!ui.alive()||!details)return null
+      const guestBytes=typeof details.guestBytes==='number'?details.guestBytes:(typeof details.heapBytes==='number'?details.heapBytes:0)
+      const guestCapacityBytes=typeof details.guestCapacityBytes==='number'?details.guestCapacityBytes:0
+      const snap={runtime:'ios',guestBytes,guestCapacityBytes,limitBytes:guestCapacityBytes}
+      return snap
+    },
     inspect:()=>({...ink?.inspect()||{text:[],controls:[]},description:ui.session_message('desc'),execution:details,issue:issue||undefined}),
     dispose(){if(ui.session_dispose()){stop();canvas.remove();input.remove();area.remove()}},
     resize(_device:Device,next:Display) {
       const mode=geometry(next);display=next
       if(!mode)return
       revealFocus=!!focus
-      resetTransitions();layout.clear();if(scene)scrolls.update(scene,next);if(webViewHost)webViewHost.sync(lastWebViews,next);clear();draw()
+      resetTransitions();layout.clear();if(scene)scrolls.update(scene,next);clear();draw()
       if(mode===2){date.reconfigure();post({type:'resize',display})}
     },
     touch(action,p){
@@ -766,13 +963,29 @@ export function ios(launch:Launch):Session {
         if(action==='down'){stopScrollPhysics();gesture.cancel()}
         return
       }
-      if(!sendSpriteTouch(action,point))gesture.touch(action,point)
+      if(!sendSpriteTouch(action,point)&&!sendSliderTouch(action,point)&&!sendRowSwipeTouch(action,point)&&!sendUIKitScrollTouch(action,point))gesture.touch(action,point)
+    },
+    pinch(event:PinchEvent){
+      if(suspended||!ui.alive())return
+      gesture.pinch(event)
+      if(!scene||gesture.menu||scene.alert||picker||date.active||scene.epoch!==ui.session_epoch())return
+      const cx=points(ui.touch_x(fixed(event.center.x),event.phase==='start',false))
+      const cy=points(ui.touch_y(fixed(event.center.y)))
+      worker.postMessage({
+        type:'pinch',epoch:ui.session_epoch(),phase:event.phase,
+        scale:event.scale,rotation:event.rotation,cx,cy,
+      })
     },
     scroll(dy,dx,at){
       const x=at&&ui.touch_x(fixed(at.x),true,!!gesture.menu||date.active),y=at&&ui.touch_y(fixed(at.y))
       if(date.active){
         if(!suspended)date.scroll(dy,x,y)
         return
+      }
+      if(!suspended&&scene&&!scene.alert&&!gesture.menu&&scene.tree.at(-1)?.framework==='UIKit') {
+        const pt=x!==undefined&&y!==undefined?{x:points(x),y:points(y)}:undefined
+        const sv=scrollViewTarget(scene,pt)
+        if(sv){postUIKitScroll(sv,dx||0,dy||0,pt,'interacting');return}
       }
       gesture.wheel(dy,dx,x,y)
     },
@@ -786,14 +999,66 @@ export function ios(launch:Launch):Session {
     },
     event(type,value) {
       if(type==='pause'||type==='resume'){appPaused=type==='pause';visibility();return}
-      if(type==='biometrics'&&value){try{const parsed=JSON.parse(value);worker.postMessage({type:'biometrics',matched:!!parsed.matched})}catch{}return}
+      if(type==='biometrics'&&value){try{const parsed=JSON.parse(value);worker.postMessage({type:'biometrics',matched:!!(parsed.matched??parsed.ok),cancelled:!!parsed.cancelled})}catch{}return}
       if(type==='location'&&value){try{worker.postMessage({type:'location',location:JSON.parse(value)})}catch{}return}
+      if(type==='motion'&&value){try{worker.postMessage({type:'motion',motion:JSON.parse(value)})}catch{}return}
+      if(type==='device.shake'||type==='shake'){worker.postMessage({type:'shake'});return}
+      if(type==='open_url'&&value){
+        try{const parsed=JSON.parse(value);const url=typeof parsed==='string'?parsed:parsed?.url;if(url)worker.postMessage({type:'openURL',url})}
+        catch{if(value)worker.postMessage({type:'openURL',url:value})}
+        return
+      }
+      if(type==='clipboard'&&value){
+        try{const parsed=JSON.parse(value);worker.postMessage({type:'clipboard',action:parsed?.action||'set',text:parsed?.text})}catch{}
+        return
+      }
+      if(type==='environment'&&value){try{worker.postMessage({type:'environment',environment:JSON.parse(value)})}catch{}return}
+      if(type==='locale'||type==='timeZone'||type==='clockMs'||type==='lowPower'){
+        let parsed:unknown=value
+        if(typeof value==='string'){try{parsed=JSON.parse(value)}catch{}}
+        worker.postMessage({type:'environment',environment:{[type]:parsed}})
+        return
+      }
       const next=type==='configuration'&&value?JSON.parse(value):undefined
+      if(next) {
+        const envPatch:Record<string,unknown>={}
+        let hasEnv=false
+        if('locale' in next&&next.locale!==hardware?.locale){envPatch.locale=next.locale;hasEnv=true}
+        if('timeZone' in next&&next.timeZone!==hardware?.timeZone){envPatch.timeZone=next.timeZone==='system'?undefined:next.timeZone;hasEnv=true}
+        if('clockMs' in next&&next.clockMs!==hardware?.clockMs){envPatch.clockMs=next.clockMs;hasEnv=true}
+        if('lowPower' in next&&next.lowPower!==hardware?.lowPower){envPatch.lowPower=!!next.lowPower;hasEnv=true}
+        for(const key of ['biometricsEnrolled','biometricsKind'] as const)
+          if(key in next&&next[key]!==hardware?.[key]){envPatch[key]=next[key];hasEnv=true}
+        if(hasEnv)worker.postMessage({type:'environment',environment:envPatch})
+      }
       const route=ui.session_event(type,!!next,next?.dark!=null,next?.dark)
       if(!route)return
       if(next){permissions=next.permissions||permissions;hardware=next}
       repaint()
       if(route==='configure'){date.reconfigure();post({type:'configuration',dark:ui.session_dark(),permissions})}
+    },
+    async openURL(url:string) {
+      if(typeof url!=='string'||!url.trim())return false
+      const reply=await requestWorker({type:'openURL',url:url.trim()})
+      return !!reply.handled
+    },
+    async clipboard(action:'get'|'set',text?:string) {
+      const reply=await requestWorker({type:'clipboard',action,text})
+      return action==='get'?(typeof reply.text==='string'?reply.text:''):undefined
+    },
+    shake() {
+      if(ui.alive())worker.postMessage({type:'shake'})
+    },
+    clearData() {
+      if(!ui.alive())return Promise.resolve()
+      return new Promise<void>(resolve=>{
+        pendingClears.push(resolve)
+        if(!reset(true)) {
+          const idx=pendingClears.indexOf(resolve)
+          if(idx>=0)pendingClears.splice(idx,1)
+          resolve()
+        }
+      })
     },
   }
 }

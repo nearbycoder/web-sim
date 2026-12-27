@@ -66,7 +66,7 @@ class Large extends Screen {
     }
 }
 class RegisterOverflow extends Screen {
-    void begin() { label.setText("result "+wide(190,new int[112],false)); }
+    void begin() { label.setText("result "+wide(300,new int[112],false)); }
 }
 class SuspendedOverflow extends Screen {
     void begin() { new Thread(() -> wide(32,new int[112],true)).start(); }

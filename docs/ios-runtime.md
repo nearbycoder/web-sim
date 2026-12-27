@@ -37,7 +37,11 @@ For repeatable tests with public IPAs, follow the [Dabble and Axolotl release gu
 
 ## Callbacks and saved state
 
-- **Networking.** Supported URLSession tasks consult registered guest URLProtocol handlers first. A data delegate can receive a response, choose a disposition and receive chunks followed by completion. Completion-handler requests and Swift `data(for:)` receive buffered data. Public network requests use the [local gateway](transport.md).
+- **Networking.** Supported `URLSession` tasks consult registered guest `URLProtocol` handlers first. Data, upload (`uploadTask` / `upload(for:from:)`), and download (`downloadTask` / `download(for:)`) tasks support delegate callbacks, completion handlers, and Swift `async` methods including `bytes(for:)` / `bytes(from:)` streaming (`AsyncBytes` and `AsyncLineSequence`). Public network requests use the [local gateway](transport.md) and respect simulated Network Link Conditioner profiles.
+- **WebViews.** Desktop Web Sim hosts sandboxed `WKWebView` instances, SwiftUI `WebView(page)` (`WebPage`), offscreen WebViews, `callAsyncJavaScript`, and `webkit.messageHandlers` script bridges.
+- **Remote images.** `AsyncImage` loads through the guest transport, so offline mode, the network profile and the request log apply. It shows the guest's placeholder or a spinner, then fits or fills the picture. A failed image loads again when it returns to the screen. The phase-based `AsyncImage(url:transaction:content:)` form runs its empty, success and failure closures, records the transaction, and fades in the success content over the transaction duration when animation is present.
+- **Face ID and Touch ID.** `LAContext` opens the simulator's sheet over the running app. Match, fail and cancel reach the reply block as success, `LAError.authenticationFailed` and `LAError.userCancel`.
+- **Right-to-left layouts.** An Arabic, Hebrew, Persian or Urdu locale, or an explicit `layoutDirection`, mirrors SwiftUI rows, forms, lists, bars, sliders, switches, swipe actions, disclosure groups, segmented pickers, steppers (minus stays before plus in reading order), directional SF symbols and the columns of a `NavigationSplitView` (sidebar, detail and supplementary), and moves the back gesture to the right edge. Multiline editor text keeps its reading order. UIKit mirrors horizontal `UIStackView`s, table cells and navigation-bar buttons when `semanticContentAttribute` or the effective layout direction is right-to-left. The [SwiftUI control tests](../tests/ios-swiftui-controls-wave7.test.mjs), [Wave 8 SwiftUI tests](../tests/ios-swiftui-wave8.test.mjs) and [UIKit tests](../tests/ios-uikit-wave8.test.mjs) compare both directions point by point.
 - **Sign-in.** A supported browser sign-in request opens a confirmation prompt. A matching return link or cancellation resumes the guest callback. Automatic return depends on provider registration, the simulator origin and browser storage partition. Follow the [sign-in instructions](transport.md#browser-sign-in) and keep credentials and return links out of agent logs.
 - **Notifications.** Simulated authorization and settings requests invoke guest completion blocks asynchronously. Authorized immediate requests with a nil trigger can post a title, body, badge and supported user data to the simulated inbox. Reusing an identifier replaces the delivered notice. Removal is scoped to that app. The agent's `push` command also exercises this inbox. APNs registration, real push tokens and automatic remote delegate delivery are unavailable.
 - **Reload.** The [worker](../web/ios-worker.mjs) restores supported preferences, simulated keychain items, guest files, HTTP cookies and durable model stores from [encrypted browser storage](storage.md) before launching the guest. Reopen the same origin, profile, bundle and archive revision. Reload starts a new process and discards in-flight callbacks. A service can still expire a session.
@@ -49,11 +53,91 @@ WEB_SIM_TEST_IPA=/path/to/Example.ipa WEB_SIM_MATRIX=1 node --test tests/runtime
 
 The optional matrix check uses a supported development IPA. It checks for view elements on each iOS model in both orientations and on both Duo panels. It verifies the original archive and executable bytes after execution. Pixel rendering still needs a browser check.
 
+## Wave 7–8 UI, frameworks and JIT additions
+
+- **SwiftUI layout and controls.** Supported additions include `Grid` and
+  `GridRow` with column spans and per-column alignment, `ViewThatFits`
+  choosing the first fitting candidate along its axes, count `.badge` pills
+  (hidden for zero), `.searchable` clear/cancel commands that write an empty
+  string binding, `.redacted` skeleton boxes for text/symbols/thumbnails
+  without drawing the underlying content, `.overlay`/`.background` builders
+  with nine-point alignment and background-before-content/overlay-after paint
+  order, grouped `.confirmationDialog` action sheets with the cancel group in
+  its own bottom card, and `DismissAction` routing (active alert, then
+  full-screen cover, then sheet Back). RTL behavior is summarized under
+  [callbacks and saved state](#callbacks-and-saved-state).
+- **UIKit additions.** `UITableView` editing draws the red minus control,
+  reveals a confirmation delete action (honoring the title delete
+  confirmation button), commits through the data source, and draws a reorder
+  handle whose drag dispatches `moveRowAtIndexPath:toIndexPath:`. Other
+  additions are `UITextView` (`text`, `attributedText`, placeholder, editing
+  delegates and content offset), multi-component `UIPickerView` with wheel
+  drag, `UIContextMenuInteraction` with `UIMenu`/`UIAction` handlers,
+  `UIColorWell` and `UIColorPickerViewController` (12 presets plus RGB
+  channels), `UINavigationBar.prefersLargeTitles` (34pt title collapsing to
+  17pt on scroll and restoring at the top), `UIStackView` custom spacing
+  (`setCustomSpacing:afterView:`) and margin-relative layout,
+  `UITabBarItem` `badgeValue`/`badgeColor` rounded pills with live updates,
+  and RTL mirroring for horizontal stacks, table cells and navigation items.
+- **SQLite.** The [SQL engine](../oil/sqlite) adds `INSERT … ON CONFLICT` /
+  `UPSERT` with conflict targets, `excluded.*` and `DO UPDATE … WHERE`
+  guards, `ALTER TABLE RENAME COLUMN` / `DROP COLUMN` keeping rows, indexes,
+  checks and foreign-key references coherent, `CREATE [UNIQUE] INDEX` /
+  `DROP INDEX` (including partial and expression indexes), and `CASE`,
+  `COALESCE`, `IFNULL`, `NULLIF`, `IIF`. `UNIQUE` violations report
+  `SQLITE_CONSTRAINT_UNIQUE`.
+- **Combine.** `debounce` and `delay` deliver timer-backed output; `merge`,
+  `merge(with:)`, `MergeMany`, `zip`, `prepend` and `append` compose
+  publishers; `retry` resubscribes after failures; `timeout` fails with its
+  supplied error after silence. Existing operators and scheduler behavior
+  continue to work.
+- **CryptoKit.** P-384 and P-521 ECDSA/ECDH (raw and DER signatures) plus
+  SHA-384/SHA-512 HMAC and HKDF are available alongside P-256, Ed25519,
+  X25519, AES-GCM and ChaCha20-Poly1305, with Swift and Objective-C ABI entry
+  points.
+- **Foundation.** `NSRegularExpression` exposes capture groups and expands
+  `$n`/`\n` replacement templates. `NSISO8601DateFormatter` supports
+  fractional seconds and `DateComponentsFormatter` formats positional and
+  abbreviated durations.
+- **Graphics, animation, SpriteKit, PencilKit and audio.** CoreGraphics adds
+  multi-stop `CGGradient` locations, before/after gradient draw options
+  (including PDF `/Extend`), shadows preserved across gstate save/restore, and
+  `CGPathCreateCopyByStrokingPath` outlines with caps, joins and miter limits.
+  QuartzCore adds `CAKeyframeAnimation` values/keyTimes/calculation modes,
+  `CAAnimationGroup`, `CASpringAnimation` and `CAReplicatorLayer`. SpriteKit
+  adds `SKShapeNode`, `SKLabelNode`, `SKEmitterNode` particle simulation and
+  `SKPhysicsContactDelegate` with contact-test bit masks. PencilKit supports
+  pen/marker/pencil ink styles, Catmull-Rom smoothing, translucent square
+  marker and pencil grain metadata. Audio adds `AVAudioPlayer.pan` routed to
+  `StereoPannerNode` and `AVAudioSession` route/output-volume/hint queries.
+- **ARM64 JIT and diagnostics.** The Wasm JIT lowers scalar bit operations
+  (`CLZ`, `CLS`, `RBIT`, `REV`, `REV16`, `REV32`, `EXTR`), `CSEL`/`CSINC`/
+  `CSINV`/`CSNEG` for every condition, and unscaled signed-offset `LDUR`/`STUR`
+  loads/stores (byte/half/word/double) with zero bailouts. Telemetry reports
+  dispatch hits, cache evictions, adaptive hotness gating above 80% dispatch
+  occupancy and a bailout opcode histogram; execution budget errors carry a
+  structured `EXECUTION_BUDGET` diagnostic (`pc`, instructions, reason) and
+  recover on the next `begin`. The worker coalesces invalidation bursts into a
+  single 16 ms frame tick and recovers from budget diagnostics on the next
+  input.
+
+Run the focused Wave 7–8 checks:
+
+```sh
+node --test tests/ios-swiftui-controls-wave7.test.mjs tests/ios-uikit-table-wave7.test.mjs
+node --test tests/ios-swiftui-wave8.test.mjs tests/ios-uikit-wave8.test.mjs \
+  tests/ios-frameworks-wave8.test.mjs tests/ios-media-graphics-wave8.test.mjs \
+  tests/ios-jit-perf-wave8.test.mjs
+```
+
 ### Local reminders
 
-With notification permission, a guest can schedule up to 64 pending [one-time calendar requests](../oil/foundation/calendar-notices.oil). A `UNCalendarNotificationTrigger` must include year, month and day and resolve to a future time. Omitted clock fields default to zero. Web Sim uses the supplied time zone or the simulated device's time zone. It rejects invalid dates, nonexistent local times during a daylight-saving jump, partial dates, repeats and time-interval triggers. A valid replacement with the same identifier supersedes the earlier request.
+With notification permission, a guest can schedule up to 64 pending [calendar and time-interval requests](../oil/foundation/calendar-notices.oil):
 
-The guest worker checks the clock and permission again at delivery. A reminder that falls due during suspension can appear once when the guest resumes. Closing or restarting the guest discards its pending timers. An app can restore its own saved data and schedule a new request, as [Dabble does after launch](../tests/ios-dabble-worker-reminders.test.mjs). No system service delivers reminders while the simulator is closed.
+- **`UNCalendarNotificationTrigger`** supports one-shot, repeating, and partial `NSDateComponents` schedules (such as daily, weekly, or monthly triggers). Web Sim uses the supplied time zone or the simulated device's time zone and rejects invalid dates or nonexistent local times during a daylight-saving jump.
+- **`UNTimeIntervalNotificationTrigger`** supports positive finite time intervals, and repeating intervals of at least 60 seconds.
+
+A valid replacement with the same identifier supersedes the earlier request. The guest worker checks the clock and permission again at delivery. A reminder that falls due during suspension can appear once when the guest resumes, and repeating triggers reschedule their next occurrence automatically. Closing or restarting the guest discards its pending timers. An app can restore its own saved data and schedule a new request, as [Dabble does after launch](../tests/ios-dabble-worker-reminders.test.mjs). No system service delivers reminders while the simulator is closed.
 
 ### Records and model stores
 
@@ -82,7 +166,7 @@ The supported main-bundle file types are JSON, GeoJSON, XML, CSV, plain text, Ma
 
 ## Attachments and sketches
 
-Supported SwiftUI photo and file pickers accept files you explicitly select in the [browser dialog](../web/file-picker.ts). A selection can contain up to 32 items and 8 MiB total, subject to the app's type and count limits. **Cancel** closes the prompt without adding files. The app receives guest-local copies and can save them in its own files. Use test data, especially when the app has network access.
+Supported SwiftUI photo and file pickers accept files you select or choose from the built-in **Simulated Camera / Sample Photos** presets (`sunset`, `receipt`, `qr`, `diagram`, `portrait`) in the [browser dialog](../web/file-picker.ts), or supply via `picker_respond`. A selection can contain up to 32 items and 8 MiB total, subject to the app's type and count limits. **Cancel** closes the prompt without adding files. JPEG decoding applies EXIF orientations 1–8. The app receives guest-local copies and can save them in its own files. Use test data, especially when the app has network access.
 
 Supported text views can display inline image attachments. Each occupies one UTF-16 position in the editor. A tap on either side places the caret before or after it. The worker generates previews up to 384 pixels per edge, with a combined limit of 1 MiB of encoded previews per field. Axolotl stores the attachment bytes separately and keeps the link in the note's Markdown. The [attachment tests](../tests/ios-axolotl-attachments.test.mjs) check both representations across edits, history restores and fresh launches.
 
@@ -158,7 +242,7 @@ The output reports medians after one warmup pair. The timer starts at the Send g
 
 ## ARM64-to-WebAssembly JIT
 
-[`loadUnicorn`](../runtime/ios/unicorn.mjs) captures the provider’s live `WebAssembly.Memory`. When that memory is available and the JIT is enabled, [Oil](../oil/jit) decodes ARM64 instructions, plans regions, emits Wasm and generates the dispatcher and address helpers. The [JIT adapter](../runtime/ios/arm64-jit.mjs) allocates CPU state, instantiates modules and maps program counters to Wasm table entries. Compiled regions share guest memory and use a 131,072-slot, two-way dispatch table. Both scalar and SIMD lowerings are available. Floating-point multiply-add still rounds twice, which can differ from a fused device instruction.
+[`loadUnicorn`](../runtime/ios/unicorn.mjs) captures the provider’s live `WebAssembly.Memory`. When that memory is available and the JIT is enabled, [Oil](../oil/jit) decodes ARM64 instructions, plans regions, emits Wasm and generates the dispatcher and address helpers. The [JIT adapter](../runtime/ios/arm64-jit.mjs) allocates CPU state, instantiates modules and maps program counters to Wasm table entries. Compiled regions share guest memory and use a 131,072-slot, two-way dispatch table. Both scalar and SIMD lowerings are available. Scalar bit operations (`CLZ`, `CLS`, `RBIT`, `REV`, `REV16`, `REV32`, `EXTR`), the `CSEL`/`CSINC`/`CSINV`/`CSNEG` family and unscaled `LDUR`/`STUR` loads/stores lower directly to Wasm with zero bailouts. `jitStats()` reports dispatch hits, compiled blocks, cache evictions, adaptive hotness gating and a bailout opcode histogram; adaptive gating defers cold blocks when dispatch occupancy exceeds 80%. Floating-point multiply-add still rounds twice, which can differ from a fused device instruction.
 
 The [Oil scheduler](../oil/machine/bursts.oil) charges instructions and checks deadlines across compiled regions. An unsupported instruction can run as a single Unicorn step. Framework traps return control to the guest runtime. Invalid memory accesses and exhausted budgets can end the operation. Unrestricted Unicorn execution also uses a block counter so a branch to itself cannot run forever between framework calls.
 
@@ -166,7 +250,8 @@ The [SwiftUI adapter](../runtime/ios/swiftui.mjs) defaults to 30 million instruc
 
 ```sh
 node --test tests/ios-cpu-oil.test.mjs tests/ios-jit-oil.test.mjs \
-  tests/ios-jit-oil-differential.test.mjs tests/ios-swiftui-oil.test.mjs
+  tests/ios-jit-oil-differential.test.mjs tests/ios-swiftui-oil.test.mjs \
+  tests/ios-jit-perf-wave8.test.mjs
 ```
 
 ## Native ARM64 stubs, memoization and text caching

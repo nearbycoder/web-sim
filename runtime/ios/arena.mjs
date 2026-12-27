@@ -25,6 +25,8 @@ export class GuestArena {
     }
     this.stats = { collections:0, reclaimed:0, ms:0 }
   }
+  get usedBytes() { return this.heap.used() }
+  memory() { return { usedBytes: this.heap.used(), capacityBytes: this.capacity } }
   scan(length,copy=false) {
     try { this.heap.scan_pointers(length,copy) }
     finally { this.pointerBytes.fill(0,0,length) }

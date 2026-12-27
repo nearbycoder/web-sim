@@ -117,7 +117,8 @@ test('offline session details load the VM, render a diff, and return to the conv
       return reply
     }
     const pages=type=>guest.tree.filter(p=>p.type===type)
-    const items=type=>(type?pages(type):guest.tree).flatMap(p=>p.elements)
+    const flatten=list=>list.flatMap(e=>e.kind==='container'&&Array.isArray(e.children)?flatten(e.children):[e])
+    const items=type=>flatten((type?pages(type):guest.tree).flatMap(p=>p.elements))
     const tap=control=>{assert.ok(control?.action);guest.activate(control.action)}
     const open=()=>tap(items().find(e=>e.children?.some(c=>c.system==='info.circle')))
     const tab=name=>tap(items('DetailsTabBar').find(e=>e.children?.some(c=>c.text===name)))

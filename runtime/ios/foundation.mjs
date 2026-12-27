@@ -4,14 +4,14 @@ import { hmac } from '@noble/hashes/hmac.js'
 import { pbkdf2 } from '@noble/hashes/pbkdf2.js'
 import { GuestCookies } from '../guest-cookies.mjs'
 import { cookieMessage } from './cookies.mjs'
-import { Clipboard } from './clipboard.mjs'
+import { Clipboard, pasteboardMessage } from './clipboard.mjs'
 import { hostedHost, motionMessage } from './hosted.mjs'
 import { calendarDispatch, calendarHost, calendarMessage } from './calendar.mjs'
 import { numberHost } from './numbers.mjs'
 import makeFoundation from '../wasm/foundation.mjs'
 import { authHost } from './auth.mjs'
 import { closeWebSockets, serviceHost, webSocketMessage } from './services.mjs'
-import { BundleResources,decodedResource } from './resources.mjs'
+import { BundleResources,bundleMessage,decodedResource } from './resources.mjs'
 import { graphicsMessage,traits } from './graphics.mjs'
 import { recordScope } from './oil.mjs'
 import { hex } from './image.mjs'
@@ -29,6 +29,125 @@ import { cryptoKitImport, cryptoKitMessage, isCryptoKitClass } from './cryptokit
 import { cleanupNetwork, isNetworkClass, networkImport, networkMessage } from './network.mjs'
 import { cleanupSqlite, sqlite3Import } from './sqlite3.mjs'
 const encoder = new TextEncoder(), decoder = new TextDecoder()
+function expandReplacement(template, match, captures, input, offset) {
+  let out = ''
+  for (let i = 0; i < template.length; i++) {
+    const c = template[i]
+    if (c === '\\') {
+      const next = template[++i]
+      if (next === undefined) { out += '\\'; break }
+      if (next >= '0' && next <= '9') {
+        const index = Number(next)
+        out += index === 0 ? match : (captures[index - 1] ?? '')
+      } else if (next === '\\') out += '\\'
+      else if (next === 'n') out += '\n'
+      else if (next === 't') out += '\t'
+      else out += next
+    } else if (c === '$') {
+      const next = template[++i]
+      if (next === undefined) { out += '$'; break }
+      if (next === '$') out += '$'
+      else if (next === '&') out += match
+      else if (next === '`') out += input.slice(0, offset)
+      else if (next === "'") out += input.slice(offset + match.length)
+      else if (next >= '0' && next <= '9') {
+        let digits = next
+        while (i + 1 < template.length && template[i + 1] >= '0' && template[i + 1] <= '9') {
+          digits += template[++i]
+        }
+        const index = Number(digits)
+        out += index === 0 ? match : (captures[index - 1] ?? '')
+      } else out += '$' + next
+    } else out += c
+  }
+  return out
+}
+
+const DURATION_UNITS = [
+  { key: 'year', bit: 4, seconds: 31557600, abbr: 'y', short: 'yr', full: 'year' },
+  { key: 'month', bit: 8, seconds: 2629800, abbr: 'mo', short: 'mo', full: 'month' },
+  { key: 'week', bit: 8192, seconds: 604800, abbr: 'w', short: 'wk', full: 'week' },
+  { key: 'day', bit: 16, seconds: 86400, abbr: 'd', short: 'day', full: 'day' },
+  { key: 'hour', bit: 32, seconds: 3600, abbr: 'h', short: 'hr', full: 'hour' },
+  { key: 'minute', bit: 64, seconds: 60, abbr: 'm', short: 'min', full: 'minute' },
+  { key: 'second', bit: 128, seconds: 1, abbr: 's', short: 'sec', full: 'second' },
+]
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+  'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen']
+const TENS_WORDS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety']
+function spellNumber(n) {
+  if (n < 20) return NUMBER_WORDS[n]
+  if (n < 100) return TENS_WORDS[Math.floor(n / 10)] + (n % 10 ? '-' + NUMBER_WORDS[n % 10] : '')
+  return String(n)
+}
+function formatDuration(seconds, cfg = {}) {
+  if (!Number.isFinite(seconds)) return ''
+  const negative = seconds < 0
+  const total = Math.round(Math.abs(seconds))
+  const style = Number(cfg.unitsStyle) || 0
+  const rawMask = Number(cfg.allowedUnits) || 0
+  const mask = rawMask || (4 | 8 | 16 | 32 | 64 | 128)
+  const zeroBehavior = cfg.zeroFormattingBehavior === undefined ? 2 : Number(cfg.zeroFormattingBehavior)
+  if (total === 0 && (zeroBehavior & 8) !== 0) return ''
+  const selected = DURATION_UNITS.filter(unit => (mask & unit.bit) !== 0)
+  if (!selected.length) return ''
+  let remaining = total
+  const values = selected.map(unit => {
+    const value = Math.floor(remaining / unit.seconds)
+    remaining -= value * unit.seconds
+    return { unit, value }
+  })
+  const maxUnits = Number(cfg.maximumUnitCount) || 0
+  if (style === 0) {
+    // Positional: express the value from the largest applicable allowed unit
+    // through the smallest allowed unit, padding every component after the first.
+    const allowedKeys = selected.map(u => u.key)
+    let firstKey = null
+    if (total >= 3600 && allowedKeys.includes('hour')) firstKey = 'hour'
+    else if (allowedKeys.includes('minute')) firstKey = 'minute'
+    else firstKey = allowedKeys[allowedKeys.length - 1]
+    const order = ['hour', 'minute', 'second']
+    let start = order.indexOf(firstKey)
+    if (start < 0) start = order.length - 1
+    const chosen = []
+    for (let i = start; i < order.length; i++) {
+      const unit = DURATION_UNITS.find(u => u.key === order[i])
+      if (allowedKeys.includes(order[i])) chosen.push(unit)
+    }
+    if (!chosen.length) chosen.push(selected[selected.length - 1])
+    const parts = chosen.map(unit => {
+      let v = Math.floor(total / unit.seconds)
+      if (unit.key === 'hour') v = Math.floor(total / 3600)
+      else if (unit.key === 'minute') v = Math.floor((total % 3600) / 60)
+      else v = total % 60
+      return v
+    })
+    let text = parts.map((v, i) => i === 0 ? String(v) : String(v).padStart(2, '0')).join(':')
+    if (maxUnits > 0 && parts.length > maxUnits) {
+      text = parts.slice(0, maxUnits).map((v, i) => i === 0 ? String(v) : String(v).padStart(2, '0')).join(':')
+    }
+    return (negative ? '-' : '') + text
+  }
+  // Non-positional: omit zero-valued components and separate labels.
+  let terms = values.filter(entry => entry.value !== 0)
+  if (maxUnits > 0 && terms.length > maxUnits) terms = terms.slice(0, maxUnits)
+  if (!terms.length) {
+    const smallest = selected[selected.length - 1]
+    terms = [{ unit: smallest, value: 0 }]
+  }
+  const spell = style === 4
+  const labels = terms.map(({ unit, value }, i) => {
+    if (spell) {
+      const words = spellNumber(value)
+      return `${words} ${unit.full}${value === 1 ? '' : 's'}`
+    }
+    if (style === 1) return `${value}${unit.abbr}`
+    if (style === 2) return `${value} ${unit.short}`
+    return `${value} ${unit.full}${value === 1 ? '' : 's'}`
+  })
+  const separator = style === 1 ? ' ' : ', '
+  return (negative ? '-' : '') + labels.join(separator)
+}
 // A Swift sequence of code units may start with a literal U+FEFF.
 const unitDecoders=['utf-8','utf-16le'].map(encoding=>
   [true,false].map(fatal=>new TextDecoder(encoding,{fatal,ignoreBOM:true})))
@@ -86,6 +205,7 @@ function foundationRuntime(g) {
     try_c_string:p=>{try{return p?pin(g.string(p)):0}catch{return 0}},
     try_method:(cls,i)=>{try{return pin(g.method(cls,get(i)))}catch{return 0}},
     number_ref:i=>pin(Number(get(i))),set_single:n=>g.reg('D0',n),
+    format_duration:(seconds,cfg)=>pin(formatDuration(Number(get(seconds)),get(cfg)||{})),
     date_ms:i=>pin(get(i).getTime()),date_value:i=>pin(new Date(get(i))),
     try_word:(p,fallback)=>{try{return g.word(p)}catch{return fallback}},
     byte_slice:(i,start)=>pin(get(i).slice(start)),
@@ -144,9 +264,28 @@ function foundationRuntime(g) {
       try{return pin(new RegExp(get(i),get(flags)))}
       catch(error){if(!recover)throw error;return 0}
     },
-    regex_iterator:(i,pattern)=>pin(get(i).matchAll(get(pattern))),
+    regex_iterator:(i,pattern)=>{
+      const input=get(i)
+      const p=get(pattern)
+      let flags=p.flags
+      if(!p.global)flags+='g'
+      if(!p.hasIndices)flags+='d'
+      const compiled=flags===p.flags?p:new RegExp(p.source,flags)
+      return pin(input.matchAll(compiled))
+    },
     regex_next:i=>pin(get(i).next().value),regex_exec:(pattern,i)=>pin(get(pattern).exec(get(i))),
     replace_all:(i,pattern,value)=>pin(get(i).replaceAll(get(pattern),get(value))),
+    replace_template:(i,pattern,value)=>{
+      const template=get(value)
+      return pin(get(i).replace(get(pattern),(...args)=>{
+        const match=args[0]
+        const rest=args.slice(1)
+        if(rest.length && typeof rest[rest.length-1]==='object')rest.pop()
+        const input=rest.pop()
+        const offset=rest.pop()
+        return expandReplacement(template,match,rest,input,offset)
+      }))
+    },
     replace_matches:(i,pattern,value,n)=>pin(get(i).replace(get(pattern),m=>n-->0?get(value):m)),
     set_register:(i,key,index)=>{get(i)[key]=g.reg(index)},
     get_register:(i,key)=>get(i)[key]??0n,
@@ -157,6 +296,8 @@ function foundationRuntime(g) {
     text_less:(a,b)=>get(a)<get(b),contains_text:(i,v)=>get(i).includes(get(v)),
     any_value:(p,t)=>pin(g.anyValue(p,t||undefined)),
     bundle_has:i=>!!g.bundleResources.key(get(i)),bundle_contains:i=>g.bundleResources.contains(get(i)),
+    bundle_dir:i=>g.bundleResources.hasDirectory(get(i)),
+    bundle_list:(i,urls,skip)=>pin(g.bundleResources.listDirectory(get(i),urls,skip)),
     null_value:()=>refs.push(null)-1,
     copy_bytes:i=>pin(new Uint8Array(get(i))),json_string:i=>pin(JSON.stringify(get(i))),
     bundle_read:i=>pin(g.bundleResources.read(get(i))),
@@ -265,6 +406,8 @@ export class Foundation extends Clipboard {
     const name=this.objName(obj)
     if(this.foundation.run('observe_message',obj,name,selector,false))return
     if(calendarMessage(this,obj,name,selector))return
+    if(bundleMessage(this,obj,name,selector))return
+    if(pasteboardMessage(this,obj,name,selector))return
     if(webSocketMessage(this,obj,name,selector))return
     if(motionMessage(this,obj,name,selector))return
     if(isAudioClass(name)&&audioMessage(this,obj,selector))return
@@ -299,6 +442,38 @@ export class Foundation extends Clipboard {
     cleanupSqlite(this)
     this.foundation?.run('clear_foundation')
     super.close()
+  }
+  snapshotKeychain() {
+    const out=[]
+    if(!this.keychain)return out
+    for(const [key,val] of this.keychain.entries()) {
+      if(val instanceof Uint8Array) {
+        out.push([key,new Uint8Array(val)])
+      } else if(val&&typeof val==='object'&&val.data instanceof Uint8Array) {
+        const attrs=val.attrs&&typeof val.attrs==='object'?structuredClone(val.attrs):undefined
+        out.push([key,attrs?{data:new Uint8Array(val.data),attrs}:{data:new Uint8Array(val.data)}])
+      } else {
+        out.push([key,structuredClone(val)])
+      }
+    }
+    return out
+  }
+  restoreKeychain(entries) {
+    if(!this.keychain)this.keychain=new Map()
+    else this.keychain.clear()
+    if(!Array.isArray(entries))return
+    for(const row of entries) {
+      if(!Array.isArray(row)||row.length<2)continue
+      const [key,val]=row
+      if(val instanceof Uint8Array) {
+        this.keychain.set(key,new Uint8Array(val))
+      } else if(val&&typeof val==='object'&&val.data instanceof Uint8Array) {
+        const attrs=val.attrs&&typeof val.attrs==='object'?structuredClone(val.attrs):undefined
+        this.keychain.set(key,attrs?{data:new Uint8Array(val.data),attrs}:{data:new Uint8Array(val.data)})
+      } else {
+        this.keychain.set(key,structuredClone(val))
+      }
+    }
   }
   allocateTable(dict,capacity=this.x(0),original=0) {
     const obj=this.foundation.run('allocate_table',dict,capacity,original,this.x(20))

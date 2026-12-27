@@ -33,6 +33,7 @@ export const OFF_HASH_TABLE = 904     // hashTablePtr (HASH_SLOTS * 16): i32
 export const OFF_EXIT_INFO = 908      // i32
 export const OFF_STUB_DATA_SIZE = 912 // i64
 export const OFF_STUB_CODE_SIZE = 920 // i64
+export const OFF_EVICTIONS = 932      // monotonic dispatch-cache eviction counter: i32
 export const OFF_STRADDLE = 960       // 32-byte staging buffer for 1 MiB chunk-straddling loads/stores (960..991)
 
 // Exit codes returned by run_loop / compiled regions
@@ -76,6 +77,7 @@ export class Arm64Jit {
   #buffer
   #dv
   #u8
+  #deferredPc = null
   nextFnIdx = 1
   compiled = new Map()
   blacklisted = new Set()
@@ -88,7 +90,11 @@ export class Arm64Jit {
     wasmBytes: 0,
     jitInstructions: 0,
     jitBlocks: 0,
+    dispatchHits: 0,
+    cacheEvictions: 0,
+    adaptiveDefers: 0,
     bailouts: 0,
+    bailoutOpcodes: {},
     tier0Runs: 0,
     compileMs: 0,
   }
@@ -192,15 +198,87 @@ export class Arm64Jit {
     return this.#compiler.bump_hot(pc)
   }
 
-  ensureCompiled(pc, readU32, codeMin, codeMax) {
+  // Occupancy of the WebAssembly dispatch table. The JS table starts at
+  // 4096 entries and grows up to MAX_TABLE_SIZE; also consider the fixed
+  // maximum so a near-full table triggers gating before growth is attempted.
+  dispatchOccupancy() {
+    if (!this.table?.length) return 0
+    // A completely full JS table is about to grow (4096 -> 8192 -> ...), so
+    // only count occupancy after growth against the fixed maximum capacity.
+    const current = this.nextFnIdx < this.table.length
+      ? this.nextFnIdx / this.table.length
+      : this.nextFnIdx / MAX_TABLE_SIZE
+    return Math.max(current, this.nextFnIdx / MAX_TABLE_SIZE)
+  }
+
+  // Once the dispatch table is over 80% occupied, cold one-shot init blocks
+  // must be seen twice before they can evict hot UI/layout blocks.
+  hotnessThreshold() {
+    return this.dispatchOccupancy() > 0.8 ? 2 : 1
+  }
+
+  #syncEvictions() {
+    if (!this.statePtr) return
+    const count = this.dv().getUint32(this.statePtr + OFF_EVICTIONS, true)
+    if (count !== this.stats.cacheEvictions) this.stats.cacheEvictions = count
+  }
+
+  recordBailout(opcode) {
+    this.stats.bailouts++
+    const word = Number(opcode) >>> 0
+    const key = '0x' + word.toString(16).padStart(8, '0')
+    this.stats.bailoutOpcodes[key] = (this.stats.bailoutOpcodes[key] ?? 0) + 1
+  }
+
+  // Adaptive deferral is a deliberate cold tier-0 step, not an unsupported
+  // opcode bailout; keep it out of the opcode histogram and bailout count.
+  consumeAdaptiveDefer(pc) {
+    if (this.#deferredPc === null || this.#deferredPc !== pc) return false
+    this.#deferredPc = null
+    return true
+  }
+
+  jitStats() {
+    this.#syncEvictions()
+    const opcodes = { ...this.stats.bailoutOpcodes }
+    return {
+      regionsCompiled: this.stats.regionsCompiled,
+      compiledRegions: this.stats.regionsCompiled,
+      blocksCompiled: this.stats.blocksCompiled,
+      compiledBlocks: this.stats.blocksCompiled,
+      wasmBytes: this.stats.wasmBytes,
+      jitInstructions: this.stats.jitInstructions,
+      jitBlocks: this.stats.jitBlocks,
+      dispatchHits: this.stats.dispatchHits,
+      cacheEvictions: this.stats.cacheEvictions,
+      adaptiveDefers: this.stats.adaptiveDefers,
+      bailouts: this.stats.bailouts,
+      bailoutOpcodes: opcodes,
+      bailoutHistogram: { ...opcodes },
+      tier0Runs: this.stats.tier0Runs,
+      compileMs: this.stats.compileMs,
+      tableOccupancy: this.dispatchOccupancy(),
+      hotnessThreshold: this.hotnessThreshold(),
+    }
+  }
+
+  ensureCompiled(pc, readU32, codeMin, codeMax, allowAdaptiveGate = true) {
     const existing = this.compiled.get(pc)
     if (existing !== undefined) {
       this.#link(this.statePtr, BigInt(pc), existing >>> 16, existing & 0xffff)
+      this.#syncEvictions()
       return true
     }
     if (this.blacklisted.has(pc) || this.nextFnIdx >= MAX_TABLE_SIZE || this.#reader) return false
     if (!Number.isSafeInteger(pc) || !Number.isSafeInteger(codeMin) || !Number.isSafeInteger(codeMax) ||
         codeMin < 0 || pc < codeMin || pc + 4 > codeMax || (pc & 3) !== 0) return false
+    if (allowAdaptiveGate && this.hotnessThreshold() > 1 && this.bumpHot(pc) < this.hotnessThreshold()) {
+      this.stats.adaptiveDefers++
+      this.#deferredPc = pc
+      this.#syncEvictions()
+      return false
+    }
+    this.#deferredPc = null
 
     const compiler = this.#compiler
     const t0 = performance.now()
@@ -220,8 +298,9 @@ export class Arm64Jit {
     const { f } = new WebAssembly.Instance(module, this.regionImports).exports
     this.stats.compileMs += performance.now() - t0
 
-    if (this.nextFnIdx === this.table.length) {
-      this.table.grow(Math.min(this.table.length, MAX_TABLE_SIZE - this.table.length))
+    if (this.nextFnIdx >= this.table.length) {
+      const target = Math.min(MAX_TABLE_SIZE, Math.max(this.table.length * 2, this.nextFnIdx + 1))
+      this.table.grow(target - this.table.length)
     }
     this.table.set(this.nextFnIdx, f)
     this.stats.blocksCompiled += compiler.publish()
@@ -229,6 +308,7 @@ export class Arm64Jit {
     this.#link(this.statePtr, BigInt(pc), this.nextFnIdx++, 0)
     this.stats.regionsCompiled++
     this.stats.wasmBytes += size
+    this.#syncEvictions()
     return true
   }
 
@@ -245,6 +325,8 @@ export class Arm64Jit {
     this.lastNextPc = nextPc
     this.stats.jitInstructions += executed
     this.stats.jitBlocks += blocks
+    this.stats.dispatchHits += blocks
+    this.#syncEvictions()
     return exit
   }
 

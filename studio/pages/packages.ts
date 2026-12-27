@@ -51,7 +51,10 @@ export async function apkProgram(app:App,signal:AbortSignal,density:number,dark:
   return {...launch,issuers}
 }
 
+export type ArchiveInfo={name:string,size:number,sha256:string}
+
 export class BrowserSimulator extends Simulator {
+  archive?:ArchiveInfo
   async run(source:Sample|File,signal:AbortSignal) {
     const file=source instanceof File ? source : await exampleFile(source,signal)
     const pack=await unpackFile(file,signal)
@@ -59,6 +62,7 @@ export class BrowserSimulator extends Simulator {
     const {app}=pack
     const android=app.engine==='APK'
     if(!android && app.engine!=='IPA')throw new Error('Choose an Android APK or an iOS device build.')
+    this.archive={name:file.name,size:file.size,sha256:source instanceof File?(app.revision||''):source.sha256}
     const build:PreviewBuild={ app:{id:app.bundle,name:app.title},
       platform:android?'android':'ios',format:android?'apk':'ipa' }
     const identity=android ? app.hashes?.apk : app.hashes?.ipa ?? app.hashes?.appZip

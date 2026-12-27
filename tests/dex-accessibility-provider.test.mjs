@@ -131,10 +131,17 @@ class Board extends Activity {
     public void onBackPressed(){ status.setText("read "+queries+" performed "+presses); }
 }
 class Windows extends Board {
+    // Back drives each fixture's next step. A dialog receives the key
+    // first on Android, so these pass it on to their Activity.
+    class Front extends Dialog {
+        Front(android.content.Context c) { super(c); }
+        Front(android.content.Context c, int style) { super(c,style); }
+        public void onBackPressed() { Windows.this.onBackPressed(); }
+    }
     Dialog first, second;
     int stage;
     Dialog window(String title) {
-        Dialog dialog = new Dialog(this);
+        Dialog dialog = new Front(this);
         View child = new View(this) {
             public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo n) {
                 super.onInitializeAccessibilityNodeInfo(n);

@@ -1,0 +1,186 @@
+// Per-guest NSURLCache and NSCachedURLResponse storage.
+// Requests are keyed by normalized HTTP method + URL string so distinct
+// NSURLRequest objects for the same resource hit the same cache entry.
+const DEFAULT_URL_CACHE_MEMORY:u64=4194304;
+const DEFAULT_URL_CACHE_DISK:u64=20971520;
+
+fn make_url_cache_state(memory:u64,disk:u64) -> u64 needs {native} {
+    let cache=new_record();
+    set_ref(cache,"entries",new_map());
+    set_number(cache,"memoryCapacity",memory);
+    set_number(cache,"diskCapacity",disk);
+    set_number(cache,"currentMemoryUsage",0);
+    set_number(cache,"currentDiskUsage",0);
+    cache
+}
+fn make_url_cache(memory:u64,disk:u64) -> u64 needs {native} {
+    make_object("NSURLCache",make_url_cache_state(memory,disk))
+}
+private fn ensure_url_cache(obj:u64) -> u64 needs {native} {
+    let current=value_of(obj);
+    if current!=0 && is_object(current) && present(current,"entries") { current } else {
+        let created=make_url_cache_state(DEFAULT_URL_CACHE_MEMORY,DEFAULT_URL_CACHE_DISK);
+        if record_of(obj)!=0 { set_value(obj,created) };
+        created
+    }
+}
+private fn shared_url_cache() -> u64 needs {native} {
+    let state=runtime_state();
+    let existing=number(state,"sharedURLCache");
+    if existing!=0 { existing } else {
+        let created=make_url_cache(DEFAULT_URL_CACHE_MEMORY,DEFAULT_URL_CACHE_DISK);
+        set_number(state,"sharedURLCache",created);
+        created
+    }
+}
+private fn cache_request_key(req_ptr:u64) -> u64 needs {native} {
+    if req_ptr==0 { 0 } else {
+        let val=value_of(req_ptr);
+        if is_string(val) && ref_length(val)>0 {
+            concat_text(text("GET "),val)
+        } else { if val!=0 && is_object(val) {
+            let url_ptr=number(val,"url");
+            let url_val=if url_ptr!=0 { value_of(url_ptr) } else { get_ref(val,"url") };
+            if !is_string(url_val) || ref_length(url_val)==0 { 0 } else {
+                let m=get_ref(val,"method");
+                let method=if is_string(m) && ref_length(m)>0 { uppercase(m) } else { text("GET") };
+                concat_text(concat_text(method,text(" ")),url_val)
+            }
+        } else { 0 } }
+    }
+}
+private fn task_request_key(task_ptr:u64) -> u64 needs {native} {
+    if task_ptr==0 { 0 } else { cache_request_key(number(value_of(task_ptr),"originalRequest")) }
+}
+private fn url_cache_recompute(cache:u64,entries:u64) -> u64 needs {native} {
+    let keys=map_keys(entries);
+    let total=fold i in range(ref_length(keys)) with sum=0 {
+        sat_add(sum,number(map_get(entries,ref_item(keys,i)),"size"))
+    };
+    set_number(cache,"currentMemoryUsage",total);
+    total
+}
+private fn url_cache_evict(cache:u64,entries:u64) -> unit needs {native} {
+    let limit=larger(number(cache,"memoryCapacity"),number(cache,"diskCapacity"));
+    let total=url_cache_recompute(cache,entries);
+    if total>limit {
+        let keys=map_keys(entries);
+        save(352,total);
+        for i in range(ref_length(keys)) {
+            if cell(352)<=limit { break };
+            let k=ref_item(keys,i);
+            let sz=number(map_get(entries,k),"size");
+            let removed=map_delete(entries,k);
+            save(352,sat_sub(cell(352),sz))
+        };
+        set_number(cache,"currentMemoryUsage",cell(352))
+    }
+}
+private fn store_cached_entry(cache:u64,cached_ptr:u64,key:u64) -> unit needs {native} {
+    if cached_ptr!=0 && key!=0 {
+        let cached=value_of(cached_ptr);
+        let policy=if cached!=0 { number(cached,"storagePolicy") } else { 0 };
+        if policy!=2 {
+            let entries=get_ref(cache,"entries");
+            let data=if cached!=0 { get_ref(cached,"data") } else { 0 };
+            let size=if is_data(data) { ref_length(data) } else { 0 };
+            let limit=larger(number(cache,"memoryCapacity"),number(cache,"diskCapacity"));
+            let removed=map_delete(entries,key);
+            if limit>0 && size<=limit {
+                let item=new_record();
+                set_number(item,"cached",cached_ptr);
+                set_number(item,"size",size);
+                map_set(entries,key,item)
+            };
+            url_cache_evict(cache,entries)
+        }
+    }
+}
+private fn cached_url_response_message(obj:u64,s:bytes) -> bool needs {native} {
+    if equal(s,"initWithResponse:data:") || equal(s,"initWithResponse:data:userInfo:storagePolicy:") {
+        let cached=new_record();
+        set_number(cached,"response",reg(2));
+        let raw=arg(3);
+        set_ref(cached,"data",if is_data(raw) { copy_bytes(raw) } else { new_bytes(0) });
+        if equal(s,"initWithResponse:data:userInfo:storagePolicy:") {
+            set_number(cached,"userInfo",reg(4));
+            set_number(cached,"storagePolicy",reg(5))
+        } else {
+            set_number(cached,"userInfo",0);
+            set_number(cached,"storagePolicy",0)
+        };
+        if record_of(obj)!=0 { set_value(obj,cached) };
+        result(obj); true
+    } else { if equal(s,"response") {
+        result(number(value_of(obj),"response")); true
+    } else { if equal(s,"data") {
+        let data=get_ref(value_of(obj),"data");
+        result(make_object("NSData",if is_data(data) { copy_bytes(data) } else { new_bytes(0) })); true
+    } else { if equal(s,"userInfo") {
+        result(number(value_of(obj),"userInfo")); true
+    } else { if equal(s,"storagePolicy") {
+        result(number(value_of(obj),"storagePolicy")); true
+    } else { false } } } } }
+}
+fn url_cache_message(obj:u64,name:bytes,s:bytes) -> bool needs {native} {
+    if equal(name,"NSCachedURLResponse") { cached_url_response_message(obj,s) }
+    else { if !equal(name,"NSURLCache") { false }
+    else { if equal(s,"sharedURLCache") {
+        result(shared_url_cache()); true
+    } else { if equal(s,"setSharedURLCache:") {
+        set_number(runtime_state(),"sharedURLCache",reg(2)); true
+    } else { if equal(s,"initWithMemoryCapacity:diskCapacity:diskPath:") ||
+        equal(s,"initWithMemoryCapacity:diskCapacity:directoryURL:") {
+        if record_of(obj)!=0 { set_value(obj,make_url_cache_state(reg(2),reg(3))) };
+        result(obj); true
+    } else { if equal(s,"cachedResponseForRequest:") {
+        let cache=ensure_url_cache(obj);
+        let key=cache_request_key(reg(2));
+        let item=if key!=0 { map_get(get_ref(cache,"entries"),key) } else { 0 };
+        result(if item!=0 { number(item,"cached") } else { 0 }); true
+    } else { if equal(s,"storeCachedResponse:forRequest:") {
+        let cache=ensure_url_cache(obj);
+        store_cached_entry(cache,reg(2),cache_request_key(reg(3))); true
+    } else { if equal(s,"storeCachedResponse:forDataTask:") {
+        let cache=ensure_url_cache(obj);
+        store_cached_entry(cache,reg(2),task_request_key(reg(3))); true
+    } else { if equal(s,"getCachedResponseForDataTask:completionHandler:") {
+        let cache=ensure_url_cache(obj);
+        let key=task_request_key(reg(2));
+        let item=if key!=0 { map_get(get_ref(cache,"entries"),key) } else { 0 };
+        let hit=if item!=0 { number(item,"cached") } else { 0 };
+        if reg(3)!=0 { queue_notice_block(retained_block(reg(3)),hit) };
+        true
+    } else { if equal(s,"removeCachedResponseForRequest:") || equal(s,"removeCachedResponseForDataTask:") {
+        let cache=ensure_url_cache(obj);
+        let key=if equal(s,"removeCachedResponseForRequest:") { cache_request_key(reg(2)) } else { task_request_key(reg(2)) };
+        if key!=0 {
+            let entries=get_ref(cache,"entries");
+            let removed=map_delete(entries,key);
+            let updated=url_cache_recompute(cache,entries);
+        };
+        true
+    } else { if equal(s,"removeAllCachedResponses") || equal(s,"removeCachedResponsesSinceDate:") {
+        let cache=ensure_url_cache(obj);
+        map_clear(get_ref(cache,"entries"));
+        set_number(cache,"currentMemoryUsage",0);
+        set_number(cache,"currentDiskUsage",0);
+        true
+    } else { if equal(s,"memoryCapacity") {
+        result(number(ensure_url_cache(obj),"memoryCapacity")); true
+    } else { if equal(s,"setMemoryCapacity:") {
+        let cache=ensure_url_cache(obj);
+        set_number(cache,"memoryCapacity",reg(2));
+        url_cache_evict(cache,get_ref(cache,"entries")); true
+    } else { if equal(s,"diskCapacity") {
+        result(number(ensure_url_cache(obj),"diskCapacity")); true
+    } else { if equal(s,"setDiskCapacity:") {
+        let cache=ensure_url_cache(obj);
+        set_number(cache,"diskCapacity",reg(2));
+        url_cache_evict(cache,get_ref(cache,"entries")); true
+    } else { if equal(s,"currentMemoryUsage") {
+        result(number(ensure_url_cache(obj),"currentMemoryUsage")); true
+    } else { if equal(s,"currentDiskUsage") {
+        result(number(ensure_url_cache(obj),"currentDiskUsage")); true
+    } else { false } } } } } } } } } } } } } } } } }
+}

@@ -519,6 +519,14 @@ test('LAContext supports Face ID, Touch ID, deferred deliverBiometricsResult and
   assert.equal(authErr.code, -1)
   assert.equal(f1.prop(f1.send(failBlock.arg2(), 'domain')), 'LAErrorDomain')
 
+  // The user closes the sheet -> LAErrorUserCancel (-2)
+  const dismissBlock = f1.makeBlock(false)
+  f1.send(ctx, 'evaluatePolicy:localizedReason:reply:', 1, f1.str('Confirm Transfer'), dismissBlock.block)
+  assert.equal(deliverBiometricsResult(f1.guest, 'cancelled'), true)
+  assert.equal(dismissBlock.count(), 1)
+  assert.equal(dismissBlock.arg1(), 0)
+  assert.equal(f1.prop(dismissBlock.arg2()).code, -2)
+
   // Pending prompt cancelled when context is invalidated -> LAErrorAppCancel (-9)
   const cancelBlock = f1.makeBlock(false)
   f1.send(ctx, 'evaluatePolicy:localizedReason:reply:', 1, f1.str('Pending Prompt'), cancelBlock.block)

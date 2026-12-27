@@ -132,6 +132,85 @@ export function renderLibrary(model:Selection & {
   apps:App[],rows:Map<string,HTMLButtonElement>,revised:boolean,select:(app:App)=>void
 }) { call(browser.library,model) }
 
+export type ShortcutEntry = { label: string, keys: string }
+export type ShortcutGroup = { title: string, items: readonly ShortcutEntry[] }
+
+export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = Object.freeze([
+  Object.freeze({
+    title: 'Device & Display',
+    items: Object.freeze([
+      { label: 'Choose a device', keys: 'D' },
+      { label: 'Rotate device', keys: 'O' },
+      { label: 'Fold or unfold', keys: 'U' },
+      { label: 'Device settings', keys: 'I' },
+      { label: 'Full screen', keys: 'F' },
+      { label: 'Zoom in / out', keys: '+ / −' },
+      { label: 'Fit to window', keys: '0' },
+    ]),
+  }),
+  Object.freeze({
+    title: 'Developer & Input',
+    items: Object.freeze([
+      { label: 'Developer Inspector', keys: 'Ctrl+Shift+I' },
+      { label: 'Soft Keyboard', keys: 'Ctrl+Shift+K' },
+      { label: 'Shake device', keys: 'Ctrl+Shift+Z' },
+      { label: 'Save screenshot', keys: 'S / ⌘S' },
+      { label: 'Restart app', keys: 'R' },
+      { label: 'Toggle sound', keys: 'M' },
+    ]),
+  }),
+  Object.freeze({
+    title: 'Multi-Touch & Gestures',
+    items: Object.freeze([
+      { label: 'Two-finger Pinch / Rotate', keys: 'Alt+drag' },
+      { label: 'Two-finger Pan', keys: 'Alt+Shift+drag' },
+    ]),
+  }),
+  Object.freeze({
+    title: 'System & Bezel Buttons',
+    items: Object.freeze([
+      { label: 'Home / Back / Recents', keys: 'Dock / Esc' },
+      { label: 'Lock or unlock', keys: 'L / Power' },
+      { label: 'Notifications', keys: 'N' },
+      { label: 'Volume / Silent / Home', keys: 'Bezel buttons' },
+      { label: 'Keyboard shortcuts', keys: '?' },
+    ]),
+  }),
+])
+
+export function renderShortcutsSheet(container: HTMLElement) {
+  const sections = SHORTCUT_GROUPS.map(group => {
+    const sec = el('section', undefined, 'shortcut-group')
+    sec.append(el('h2', group.title))
+    const dl = el('dl')
+    for (const item of group.items) {
+      const row = el('div')
+      const dd = el('dd')
+      dd.append(el('kbd', item.keys))
+      row.append(el('dt', item.label), dd)
+      dl.append(row)
+    }
+    sec.append(dl)
+    return sec
+  })
+  container.replaceChildren(...sections)
+}
+
+function showHelpDialog(shortcuts: boolean) {
+  const dialog = $<HTMLDialogElement>('help')
+  const copy = $('help-copy')
+  if (!shortcuts || !dialog || !copy) {
+    dialog?.setAttribute?.('data-mode', 'about')
+    call(browser.help, shortcuts)
+    return
+  }
+  const heading = dialog.querySelector?.('h1')
+  if (heading) heading.textContent = 'Keyboard shortcuts'
+  dialog.setAttribute('data-mode', 'shortcuts')
+  renderShortcutsSheet(copy)
+  if (!dialog.open) dialog.showModal?.()
+}
+
 type KeyActions={settings:Toggle,collapse:Toggle,key:(code:string,up:boolean)=>void}
 export const windowView={
   key:(phone:Phone,session:Session|undefined,meter:FrameMeter,runtime:string,code:string,up:boolean)=>
@@ -150,7 +229,7 @@ export const windowView={
   location:(query:URLSearchParams,device:Device,app?:App)=>call(browser.location,query,device,app),
   loading:(app:App,runtime:string,active:boolean,state:string,message?:string,installed:string[]=[])=>call(browser.loading,app,runtime,active,state,message,installed),
   status:(device:Device,d:Display,runtime:string,active:boolean,title:string,state:string)=>call(browser.status,device,d,runtime,active,title,state),
-  help:(shortcuts:boolean)=>call(browser.help,shortcuts),
+  help:showHelpDialog,
   importError:(message:string)=>call(browser.import_error,message),
   bootError:(message:string)=>call(browser.boot_error,message),
   catalogQueryKey:(e:KeyboardEvent)=>call(browser.catalog_query_key,e),

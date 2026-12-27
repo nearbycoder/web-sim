@@ -160,3 +160,90 @@ export const readClassResource = (archive, path) =>
 export const readResourceFont = (bytes, launch, id, ttcIndex = 0) => resource(bytes, launch, id, false, false, true, ttcIndex)
 export const readResourceXML = (bytes, launch, id) => resource(bytes, launch, id, false, true, false)
 export const readDrawableXML = (bytes, launch, id) => resource(bytes, launch, id, true, true, false)
+
+const ASSET_LIMIT = 4 * 1024 * 1024
+
+function validAssetPath(path, allowEmpty) {
+  if (typeof path !== 'string' || path.length > 1024) return undefined
+  const clean = allowEmpty && path.endsWith('/') ? path.slice(0, -1) : path
+  if (!clean.length) return allowEmpty ? '' : undefined
+  if (clean.startsWith('/') || clean.endsWith('/')) return undefined
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean.charCodeAt(i)
+    if (c < 32 || c >= 127 || c === 92 || c === 58) return undefined
+    const first = i === 0 || clean.charCodeAt(i - 1) === 47
+    if (first && c === 47) return undefined
+    if (first && c === 46) {
+      const next = i + 1
+      if (next === clean.length || clean.charCodeAt(next) === 47) return undefined
+      if (clean.charCodeAt(next) === 46 && (next + 1 === clean.length || clean.charCodeAt(next + 1) === 47)) return undefined
+    }
+  }
+  return clean
+}
+
+function assetDirectory(archive) {
+  const bytes = archiveBytes(archive)
+  if (!bytes) return undefined
+  let index = directories.get(archive)
+  if (!index) {
+    optional(() => value(apk.read_class_resource, archive, bytes, 'assets'))
+    index = directories.get(archive)
+  }
+  return index?.entries ? { bytes, index } : undefined
+}
+
+export function readAsset(archive, path) {
+  const clean = validAssetPath(path, false)
+  if (!clean) return undefined
+  const full = 'assets/' + clean
+  const dir = assetDirectory(archive)
+  if (!dir) return undefined
+  const entry = dir.index.entries.get(full)
+  if (!entry) return undefined
+  if (entry.size <= 262144) return readClassResource(archive, full)
+  if (entry.size > ASSET_LIMIT) return undefined
+  return optional(() => {
+    apk.pass()
+    if (!apk.valid_payload(entry.size, entry.packed, entry.method)) return undefined
+    const { bytes, index } = dir
+    const h = entry.header
+    if (h + 30 + full.length > index.start) return undefined
+    const view = new DataView(bytes.buffer, bytes.byteOffset + h, 30)
+    if (view.getUint32(0, true) !== 0x04034b50) return undefined
+    if ((view.getUint16(6, true) & 1) !== 0 || view.getUint16(8, true) !== entry.method) return undefined
+    const nameLen = view.getUint16(26, true), extraLen = view.getUint16(28, true)
+    if (nameLen !== full.length) return undefined
+    for (let i = 0; i < nameLen; i++) {
+      if (bytes[h + 30 + i] !== full.charCodeAt(i)) return undefined
+    }
+    const start = h + 30 + nameLen + extraLen
+    if (start + entry.packed > index.start) return undefined
+    if (entry.method === 0) {
+      return entry.packed === entry.size ? bytes.slice(start, start + entry.size) : undefined
+    }
+    if (entry.method === 8) {
+      const out = inflateSync(bytes.subarray(start, start + entry.packed), { out: new Uint8Array(entry.size + 1) })
+      return out.length === entry.size ? out : undefined
+    }
+    return undefined
+  })
+}
+
+export function listAssets(archive, path = '') {
+  const clean = validAssetPath(path, true)
+  if (clean === undefined) return []
+  const dir = assetDirectory(archive)
+  if (!dir) return []
+  const prefix = clean ? 'assets/' + clean + '/' : 'assets/'
+  const children = new Set()
+  for (const [name, entry] of dir.index.entries) {
+    if (!entry || !name.startsWith(prefix)) continue
+    const rest = name.slice(prefix.length)
+    if (!rest) continue
+    const slash = rest.indexOf('/')
+    const child = slash >= 0 ? rest.slice(0, slash) : rest
+    if (child) children.add(child)
+  }
+  return [...children].sort()
+}

@@ -138,15 +138,39 @@ export function pasteboardMessage(g,obj,name,selector) {
   }
 }
 
+export function getHostPasteboardText(g) {
+  if(!g||typeof g!=='object')return ''
+  const pb=ensurePasteboard(g)
+  if(pb.strings.length>0&&typeof pb.strings[0]==='string')return pb.strings[0]
+  return typeof g.clipboard==='string'?g.clipboard:''
+}
+
+export function setHostPasteboardText(g,text) {
+  if(!g||typeof g!=='object')return ''
+  const s=text==null?'':String(text)
+  if(typeof g.writeClipboard==='function') {
+    g.writeClipboard(s)
+  } else {
+    g.clipboard=s
+    const pb=ensurePasteboard(g)
+    pb.strings=s?[s]:[]
+    pb.urls=[]
+    pb.images=[]
+    pb.items=s?[{'public.utf8-plain-text':s}]:[]
+    pb.lastSynced=s
+  }
+  return s
+}
+
 // This private string belongs to one simulated process. Neither persistent
 // app storage nor browser clipboard APIs participate in pasteboard access.
 export class Clipboard extends Auth {
   clipboard=''
   get clipboardChanges() {return this.foundation.clipboard_count()}
   writeClipboard(text) {
-    this.foundation.run('write_clipboard',{text})
+    const s=text==null?'':String(text)
+    this.foundation.run('write_clipboard',{text:s})
     if(this._pasteboard) {
-      const s=typeof text==='string'?text:''
       this._pasteboard.strings=s?[s]:[]
       this._pasteboard.urls=[]
       this._pasteboard.images=[]
@@ -154,4 +178,6 @@ export class Clipboard extends Auth {
       this._pasteboard.lastSynced=this.clipboard
     }
   }
+  getHostPasteboardText() {return getHostPasteboardText(this)}
+  setHostPasteboardText(text) {return setHostPasteboardText(this,text)}
 }

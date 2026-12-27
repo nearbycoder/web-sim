@@ -25,6 +25,77 @@ export function workerPolicy(operations) {
 // is a restore, so seed via Map.set before tracking subsequent guest writes.
 const fields=['prefs','keychain','files']
 export const savedFields=['preferences','keychain','files','cookies','swiftData']
+const hashView=new DataView(new ArrayBuffer(8))
+// Deterministic synchronous content hash used to skip re-encrypting buckets
+// whose serialized value did not actually change (for example set same value
+// or a model save with no durable mutation).
+export function bucketHash(value) {
+  let a=0x811c9dc5>>>0,b=0x85ebca6b>>>0
+  const byte=n=>{
+    n&=255
+    a=Math.imul(a^n,0x01000193)>>>0
+    b=Math.imul(b^((n+0x9e)&255),0x9e3779b1)>>>0
+    b=(b^(b>>>15))>>>0
+  }
+  const u32=n=>{
+    n>>>=0
+    byte(n);byte(n>>>8);byte(n>>>16);byte(n>>>24)
+  }
+  const text=s=>{
+    byte(255)
+    for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);byte(c&255);byte(c>>>8)}
+    byte(254)
+  }
+  const bytes=view=>{
+    byte(250);text(String(view.byteLength))
+    for(let i=0;i<view.byteLength;i++)byte(view[i])
+    byte(249)
+  }
+  const walk=(v,seen,depth)=>{
+    if(depth>512){text('depth');return}
+    if(v===null){text('null');return}
+    switch(typeof v){
+      case 'undefined':text('undefined');return
+      case 'boolean':text(v?'true':'false');return
+      case 'string':text('str:'+v);return
+      case 'number':
+        hashView.setFloat64(0,Object.is(v,-0)?-0:v,true)
+        byte(251);u32(hashView.getUint32(0,true));u32(hashView.getUint32(4,true));return
+      case 'bigint':text('big:'+v.toString());return
+      case 'symbol':text('sym:'+String(v.description??''));return
+      case 'function':text('fn');return
+    }
+    if(v instanceof Date){text('date:'+v.getTime());return}
+    if(v instanceof ArrayBuffer){bytes(new Uint8Array(v));return}
+    if(ArrayBuffer.isView(v)){bytes(new Uint8Array(v.buffer,v.byteOffset,v.byteLength));return}
+    if(seen.has(v)){text('cycle');return}
+    seen.add(v)
+    if(Array.isArray(v)){
+      byte(252);text(String(v.length))
+      for(let i=0;i<v.length;i++){
+        if(!(i in v)){text('hole')}else walk(v[i],seen,depth+1)
+      }
+      seen.delete(v);return
+    }
+    if(v instanceof Map){
+      byte(253);text(String(v.size))
+      for(const [k,val] of v){walk(k,seen,depth+1);walk(val,seen,depth+1)}
+      seen.delete(v);return
+    }
+    if(v instanceof Set){
+      byte(247);text(String(v.size))
+      for(const item of v)walk(item,seen,depth+1)
+      seen.delete(v);return
+    }
+    byte(248)
+    const keys=Object.keys(v).sort()
+    text(String(keys.length))
+    for(const key of keys){text(key);walk(v[key],seen,depth+1)}
+    seen.delete(v)
+  }
+  walk(value,new Set(),0)
+  return a.toString(16).padStart(8,'0')+b.toString(16).padStart(8,'0')
+}
 class GuestMap extends Map {
   #owner;#policy;#index
   constructor(entries,policy,owner,index) {
@@ -41,6 +112,7 @@ class GuestMap extends Map {
 
 export class IOSState {
   #modelSnapshot
+  #bucketHashes=new Map()
   constructor(guest,store,emit,policy=workerPolicy(),models=guest.options?.storage?.swiftData) {
     this.guest=guest;this.store=store;this.emit=emit;this.policy=policy
     this.owner=policy.bind_storage(guest.cookies.version)
@@ -51,19 +123,34 @@ export class IOSState {
   async flush() {
     const {guest,policy,owner}=this,version=guest.cookies.version,mask=policy.save_fields(owner,version)
     if(!mask)return
-    const through=policy.watermark(),patch={}
+    const through=policy.watermark(),patch={},hashes=new Map()
     for(const [i,field] of fields.entries()) {
       if(!(mask&(1<<i)))continue
       const rows=[...guest[field]]
       if(field==='files')for(const row of rows)row.push(guest.fileDates.get(row[0])??null)
-      patch[savedFields[i]]=rows
+      const key=savedFields[i],hash=bucketHash(rows)
+      hashes.set(key,hash)
+      if(this.#bucketHashes.get(key)!==hash)patch[key]=rows
     }
-    if(mask&8)patch.cookies=guest.cookies.save()
+    if(mask&8) {
+      const cookies=guest.cookies.save(),hash=bucketHash(cookies)
+      hashes.set('cookies',hash)
+      if(this.#bucketHashes.get('cookies')!==hash)patch.cookies=cookies
+    }
     // Retain the detached value across transient failures. Only a newer
     // durable commit invalidates it while encryption is in progress.
     if(mask&16) {
       this.#modelSnapshot??=snapshotSwiftData(guest)
-      patch.swiftData=this.#modelSnapshot
+      const hash=bucketHash(this.#modelSnapshot)
+      hashes.set('swiftData',hash)
+      if(this.#bucketHashes.get('swiftData')!==hash)patch.swiftData=this.#modelSnapshot
+    }
+    const keys=Object.keys(patch)
+    if(!keys.length) {
+      const recovered=policy.committed(owner,through,version)
+      if(mask&16)this.#modelSnapshot=undefined
+      if(recovered)this.emit({kind:'storage.saved'})
+      return
     }
     try { await this.store.save(patch) }
     catch(e) {
@@ -73,6 +160,7 @@ export class IOSState {
       return
     }
     const recovered=policy.committed(owner,through,version)
+    for(const key of keys)this.#bucketHashes.set(key,hashes.get(key))
     if((mask&16)&&this.#modelSnapshot===patch.swiftData)this.#modelSnapshot=undefined
     if(recovered)this.emit({kind:'storage.saved'})
   }

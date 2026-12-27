@@ -5,7 +5,8 @@ extern fn code_unit(value:u64,index:u64) -> u64 needs {native};
 extern fn join_text(values:u64,separator:bytes) -> u64 needs {native};
 extern fn stringify(value:u64) -> u64 needs {native};
 extern fn argument_word(index:u64) -> u64 needs { native };
-extern fn format_number(slot:u64,negative:bool) -> u64 needs { native };
+extern fn format_scalar(slot:u64,kind:u64,flags:u64,width:u64,prec:u64,has_prec:bool,wide:u64) -> u64 needs { native };
+extern fn format_text(value:u64,flags:u64,width:u64,prec:u64,has_prec:bool,is_cstr:bool) -> u64 needs { native };
 extern fn concat_text(a:u64,b:u64) -> u64 needs { native };
 extern fn hosted_receiver(obj:u64) -> bool needs { native };
 extern fn hosted_message(obj:u64,selector:bytes) -> bool needs { native };
@@ -16,25 +17,49 @@ fn format_error(item:u64) -> unit needs { native } {
     fail_ref(concat_text(text("Unsupported NSString format "),item))
 }
 
-// Darwin ARM64 puts variadic arguments on the stack in eight-byte slots.
-// Preserve the low 32 bits for int, including signed minima. Materialize
-// the absolute value in a cell so the host can use a lossless BigInt.
-fn format_argument(index:u64,kind:u64,wide:bool) -> u64 needs { native } {
+private fn is_digit(c:u64) -> bool { c>=48 && c<=57 }
+
+private fn parse_uint(input:u64,size:u64,cursor:u64,key:bytes) -> u64 needs { native } {
+    let acc=new_record();
+    set_number(acc,"val",0);
+    while number(cursor,key)<size {
+        let p=number(cursor,key);
+        let c=code_unit(input,p);
+        if !is_digit(c) { break };
+        let next=sat_add(wrap_mul(number(acc,"val"),10),sat_sub(c,48));
+        set_number(acc,"val",if next>1024 { 1024 } else { next });
+        set_number(cursor,key,sat_add(p,1))
+    };
+    number(acc,"val")
+}
+
+private fn format_spec_valid(kind:u64) -> bool {
+    kind==64 || kind==100 || kind==105 || kind==117 || kind==120 || kind==88 ||
+    kind==111 || kind==112 || kind==99 || kind==115 ||
+    kind==102 || kind==70 || kind==101 || kind==69 || kind==103 || kind==71
+}
+
+// Darwin ARM64 puts variadic arguments (including promoted doubles) on the
+// stack in eight-byte slots. Pass the raw 64-bit word through cell 7 so the
+// host can format both exact 64-bit BigInts and IEEE-754 doubles losslessly.
+fn format_argument(index:u64,kind:u64,flags:u64,width:u64,prec:u64,has_prec:bool,wide:u64) -> u64 needs { native } {
     let word=argument_word(index);
     if kind==64 {
         literal(word);
-        let value=get_ref(record_of(word),"value");
-        if value==0 { text("(null)") } else { stringify(value) }
+        let value=if word==0 { 0 } else { get_ref(record_of(word),"value") };
+        let txt=if value==0 { text("(null)") } else { stringify(value) };
+        format_text(txt,flags,width,prec,has_prec,false)
+    } else { if kind==115 {
+        let txt=if word==0 { text("(null)") } else { c_string(word) };
+        format_text(txt,flags,width,prec,has_prec,true)
     } else {
-        let mask=if wide { 18446744073709551615 } else { 4294967295 };
-        let sign=if wide { 9223372036854775808 } else { 2147483648 };
-        let negative=kind!=117 && (word & sign)!=0;
-        save(7,(if negative { wrap_sub(0,word) } else { word }) & mask);
-        let result=format_number(7,negative);
+        save(7,word);
+        let result=format_scalar(7,kind,flags,width,prec,has_prec,wide);
         save(7,0);
         result
-    }
+    }}
 }
+
 // Keep the cursor and fragments in this call's frame. Converting a
 // boxed object to text can synchronously invoke another formatter.
 export fn format(value:bytes) -> u64 needs { native } {
@@ -48,18 +73,106 @@ export fn format(value:bytes) -> u64 needs { native } {
         let start=text_index(input,"%",position);
         if start>position { append(parts,substring(input,position,start)) };
         if start==size { break };
-        let next=sat_add(start,1);
-        let c=code_unit(input,next);
-        let wide=c==108 || c==122;
-        let prefix=if c==108 && code_unit(input,sat_add(next,1))==108 { 2 } else { if wide { 1 } else { 0 } };
-        let index=sat_add(next,prefix);
-        let kind=code_unit(input,index);
-        let end=sat_add(index,1);
-        if !wide && c==37 { append(parts,text("%")) } else {
-            if kind!=64 && kind!=100 && kind!=105 && kind!=117 { format_error(substring(input,start,end)) };
+        let after=sat_add(start,1);
+        if after>=size { append(parts,text("%")); set_number(cursor,"position",size); break };
+        if code_unit(input,after)==37 {
+            append(parts,text("%"));
+            set_number(cursor,"position",sat_add(after,1));
+            scope_release(mark);
+            continue
+        };
+        set_number(cursor,"scan",after);
+        set_number(cursor,"positional",0);
+        // Optional N$ positional argument selector.
+        if is_digit(code_unit(input,after)) && code_unit(input,after)!=48 {
+            let saved=after;
+            let n=parse_uint(input,size,cursor,"scan");
+            if number(cursor,"scan")<size && code_unit(input,number(cursor,"scan"))==36 {
+                set_number(cursor,"positional",n);
+                set_number(cursor,"scan",sat_add(number(cursor,"scan"),1))
+            } else {
+                set_number(cursor,"scan",saved)
+            }
+        };
+        // Flags: '-', '+', ' ', '0', '#'
+        set_number(cursor,"flags",0);
+        while number(cursor,"scan")<size {
+            let p=number(cursor,"scan");
+            let fc=code_unit(input,p);
+            let bit=if fc==45 { 1 } else { if fc==43 { 2 } else { if fc==32 { 4 } else {
+                if fc==48 { 8 } else { if fc==35 { 16 } else { 0 } } } } };
+            if bit==0 { break };
+            set_number(cursor,"flags",number(cursor,"flags") | bit);
+            set_number(cursor,"scan",sat_add(p,1))
+        };
+        // Width: '*' or decimal digits
+        set_number(cursor,"width",0);
+        if number(cursor,"scan")<size && code_unit(input,number(cursor,"scan"))==42 {
             let slot=number(cursor,"argument");
-            append(parts,format_argument(slot,kind,wide));
-            set_number(cursor,"argument",sat_add(slot,1))
+            let w_word=argument_word(slot);
+            set_number(cursor,"argument",sat_add(slot,1));
+            set_number(cursor,"scan",sat_add(number(cursor,"scan"),1));
+            let neg=(w_word & 2147483648)!=0;
+            let w_abs=(if neg { wrap_sub(0,w_word) } else { w_word }) & 4294967295;
+            if neg { set_number(cursor,"flags",number(cursor,"flags") | 1) };
+            set_number(cursor,"width",if w_abs>1024 { 1024 } else { w_abs })
+        } else {
+            set_number(cursor,"width",parse_uint(input,size,cursor,"scan"))
+        };
+        // Precision: '.' followed by '*' or decimal digits
+        set_bool(cursor,"hasPrec",false);
+        set_number(cursor,"prec",0);
+        if number(cursor,"scan")<size && code_unit(input,number(cursor,"scan"))==46 {
+            set_bool(cursor,"hasPrec",true);
+            set_number(cursor,"scan",sat_add(number(cursor,"scan"),1));
+            if number(cursor,"scan")<size && code_unit(input,number(cursor,"scan"))==42 {
+                let slot=number(cursor,"argument");
+                let p_word=argument_word(slot);
+                set_number(cursor,"argument",sat_add(slot,1));
+                set_number(cursor,"scan",sat_add(number(cursor,"scan"),1));
+                if (p_word & 2147483648)!=0 {
+                    set_bool(cursor,"hasPrec",false);
+                    set_number(cursor,"prec",0)
+                } else {
+                    let pv=p_word & 4294967295;
+                    set_number(cursor,"prec",if pv>1024 { 1024 } else { pv })
+                }
+            } else {
+                set_number(cursor,"prec",parse_uint(input,size,cursor,"scan"))
+            }
+        };
+        // Length modifier: hh(1), h(2), l/ll/q/z/j/t/L(3)
+        set_number(cursor,"wide",0);
+        if number(cursor,"scan")<size {
+            let lp=number(cursor,"scan");
+            let lc=code_unit(input,lp);
+            let lc2=if sat_add(lp,1)<size { code_unit(input,sat_add(lp,1)) } else { 0 };
+            if lc==104 {
+                if lc2==104 { set_number(cursor,"wide",1); set_number(cursor,"scan",sat_add(lp,2)) }
+                else { set_number(cursor,"wide",2); set_number(cursor,"scan",sat_add(lp,1)) }
+            } else { if lc==108 {
+                set_number(cursor,"wide",3);
+                set_number(cursor,"scan",sat_add(lp,if lc2==108 { 2 } else { 1 }))
+            } else { if lc==122 || lc==106 || lc==116 || lc==113 || lc==76 {
+                set_number(cursor,"wide",3);
+                set_number(cursor,"scan",sat_add(lp,1))
+            }}}
+        };
+        let index=number(cursor,"scan");
+        let kind=if index<size { code_unit(input,index) } else { 0 };
+        let end=if index<size { sat_add(index,1) } else { size };
+        if kind==37 {
+            append(parts,text("%"))
+        } else {
+            if !format_spec_valid(kind) { format_error(substring(input,start,end)) };
+            let pos_arg=number(cursor,"positional");
+            let slot=if pos_arg>0 { sat_sub(pos_arg,1) } else {
+                let s=number(cursor,"argument");
+                set_number(cursor,"argument",sat_add(s,1));
+                s
+            };
+            append(parts,format_argument(slot,kind,number(cursor,"flags"),number(cursor,"width"),
+                number(cursor,"prec"),truth(cursor,"hasPrec"),number(cursor,"wide")))
         };
         set_number(cursor,"position",end);
         scope_release(mark)
@@ -77,14 +190,14 @@ fn item(obj:u64,key:bytes,type:bytes) -> u64 needs { native } {
 }
 fn read_value(obj:u64,selector:bytes) -> bool needs { native } {
     if equal(selector,"new") || equal(selector,"alloc") { reply(allocate(obj,equal(selector,"new"))); true }
-    else { if equal(selector,"stringWithFormat:") { reply(format_string(reg(2))); true }
+    else { if equal(selector,"stringWithFormat:") || equal(selector,"initWithFormat:") { reply(format_string(reg(2))); true }
     else { if equal(selector,"delegate") { reply(field(obj,"delegate")); true }
     else { if equal(selector,"keyWindow") { reply(view_window()); true }
     else { if equal(selector,"rootViewController") { reply(field(obj,"controller")); true }
     else { if equal(selector,"view") { reply(view(active_controller(obj))); true }
     else { if equal(selector,"superview") { reply(field(obj,"parent")); true }
     else { if equal(selector,"layer") { reply(item(obj,"layer","CALayer")); true }
-    else { if equal(selector,"text") { reply(field(obj,"textRef")); true }
+    else { if equal(selector,"text") && !text_matches(view_name(obj,record_of(obj)),"UITextView") { reply(field(obj,"textRef")); true }
     else { if equal(selector,"titleLabel") { reply(item(obj,"titleLabel","UILabel")); true }
     else { if equal(selector,"buttonWithType:") { reply(allocate(obj,false)); true }
     else { if equal(selector,"systemFontOfSize:") { reply(make_font("Inter")); true }
@@ -103,9 +216,10 @@ fn assign(obj:u64,s:bytes,arg:u64) -> bool needs { native } {
     else { if equal(s,"setBackgroundColor:") { set_ref(record_of(obj),"background",record_of(arg)); true }
     else { if equal(s,"setTextColor:") { set_ref(record_of(obj),"color",record_of(arg)); true }
     else { if equal(s,"setTextAlignment:") {
+        set_bool(record_of(obj),"alignExplicit",true);
         set_text(record_of(obj),"align",if arg==1 { "center" } else { if arg==2 { "right" } else { "left" } });
         true
-    } else { if equal(s,"setText:") { text_value(obj,"text",arg); store(obj,"textRef",arg); true }
+    } else { if equal(s,"setText:") && !text_matches(view_name(obj,record_of(obj)),"UITextView") { text_value(obj,"text",arg); store(obj,"textRef",arg); true }
     else { if equal(s,"setFont:") { text_value(obj,"font",arg); true }
     else { if equal(s,"setTitle:forState:") { if reg(3)==0 { text_value(obj,"title",arg) }; true }
     else { if equal(s,"setTitleColor:forState:") { if reg(3)==0 { set_ref(record_of(obj),"color",record_of(arg)) }; true }
@@ -118,16 +232,33 @@ private fn uikit_message(obj:u64,s:bytes) -> bool needs {native} {
     if text_matches(kind,"PHPickerViewController") && picker_message(obj,s) { true }
     else { if animate(s) ||
         (text_matches(kind,"NSIndexPath") && index_message(rec,s)) ||
+        (text_matches(kind,"NSDate") && date_message(obj,rec,s)) ||
         ((text_matches(kind,"NSArray") || text_matches(kind,"NSMutableArray")) && array_message(obj,rec,text_matches(kind,"NSMutableArray"),s)) ||
+        (text_matches(kind,"UIAlertAction") && alert_action_message(obj,rec,s)) ||
+        (text_matches(kind,"UIAlertController") && alert_controller_message(obj,rec,s)) ||
+        (text_matches(kind,"UIActivityViewController") && activity_controller_message(obj,rec,s)) ||
+        (text_matches(kind,"UIContextualAction") && contextual_action_message(obj,rec,s)) ||
+        (text_matches(kind,"UISwipeActionsConfiguration") && swipe_config_message(obj,rec,s)) ||
+        ((text_matches(kind,"UIBlurEffect") || text_matches(kind,"UIVibrancyEffect")) && blur_effect_message(obj,rec,kind,s)) ||
+        (equal(s,"userInterfaceLayoutDirectionForSemanticContentAttribute:") && answer_signed(if reg(2)==2 { 1 } else { 0 })) ||
+        (context_menu_type(kind) && context_menu_dispatch(obj,rec,kind,s)) ||
         (feedback_type(kind) && feedback_message(obj,rec,s)) { true }
     else { if layer_type(kind) { layer_message(obj,rec,kind,s) }
+    else { if gesture_type(kind) { gesture_message(obj,rec,s) }
     else { rec!=0 && (control_message(obj,rec,kind,s) ||
+        ((text_matches(kind,"UICollectionViewFlowLayout") || text_matches(kind,"UICollectionViewLayout")) && flow_layout_message(obj,rec,s)) ||
+        ((text_matches(kind,"UICollectionViewCell") || text_matches(kind,"UICollectionReusableView")) && collection_cell_message(obj,rec,s)) ||
+        (text_matches(kind,"UICollectionView") && collection_message(obj,rec,s)) ||
         (text_matches(kind,"UIStackView") && stack_message(obj,rec,s)) ||
         (text_matches(kind,"UITableViewCell") && cell_message(obj,rec,s)) ||
         (text_matches(kind,"UITableView") && table_message(obj,rec,s)) ||
-        ((text_matches(kind,"UIScrollView") || text_matches(kind,"UITableView") || text_matches(kind,"UITextView")) && scroll_message(rec,s)) ||
+        (text_matches(kind,"UITextView") && text_view_message(obj,rec,s)) ||
+        (text_matches(kind,"UIPickerView") && uipicker_message(obj,rec,s)) ||
+        (text_matches(kind,"UIColorWell") && well_message(obj,rec,s)) ||
+        (text_matches(kind,"UIColorPickerViewController") && color_picker_message(obj,rec,s)) ||
+        ((text_matches(kind,"UIScrollView") || text_matches(kind,"UITableView") || text_matches(kind,"UICollectionView") || text_matches(kind,"UITextView")) && scroll_message(obj,rec,s)) ||
         common_message(obj,rec,kind,s))
-    }}}
+    }}}}
 }
 
 fn builtin_message(obj:u64,s:bytes) -> bool needs { native } {
@@ -171,7 +302,7 @@ export fn message(obj:u64,s:bytes) -> bool needs { native } {
     let handled=if text_matches(name,"NSTextAttachment") { false }
     else { if (sprite && !text_matches(name,"SKView")) || truth(record,"isSKTouchSet") ||
         text_matches(name,"PKCanvasView") || text_matches(name,"PKDrawing") ||
-        (text_matches(name,"UITextView") && (equal(s,"text") || equal(s,"setText:"))) ||
+        text_matches(name,"UITextView") ||
         text_matches(name,"UITouch") || (is_string(name) && has_prefix(name,"CA") &&
             (equal(s,"delegate") || equal(s,"setDelegate:") || equal(s,"removeAllAnimations"))) {
         hosted_message(obj,s) || builtin_message(obj,s)

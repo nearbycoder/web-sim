@@ -51,6 +51,7 @@ function fixture(){
     assert.ok(node,'key '+id)
     let prevented=false,stopped=false
     node.dispatchEvent({type:'pointerdown',preventDefault(){prevented=true},stopPropagation(){stopped=true}})
+    node.dispatchEvent({type:'pointerup',preventDefault(){},stopPropagation(){}})
     assert.ok(prevented&&stopped)
     return node
   }

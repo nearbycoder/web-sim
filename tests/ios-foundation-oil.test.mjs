@@ -68,7 +68,7 @@ test('Swift inline and indirect strings preserve discriminator bits and UTF-8 bo
     assert.equal(call('_$sSS5countSivg', [lo, hi])[0], BigInt([...s].length))
   }
   assert.equal(g.swiftString(7n, BigInt(str('bridged'))), 'bridged')
-  assert.throws(() => g.swiftString(1048577n, 1n), /Unsupported Swift string storage 0x1/)
+  assert.throws(() => g.swiftString(4194305n, 1n), /Unsupported Swift string storage 0x1/)
   assert.throws(() => g.swiftString(7n, 0n), /Unsupported Swift string storage 0x0/)
 })
 

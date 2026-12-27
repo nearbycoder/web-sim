@@ -224,15 +224,23 @@ for(const decision of ['ask','denied'])test('immediate posting with permission '
   assert.equal(prompts,0)
 })
 
-test('unsupported time interval triggers stay unscheduled and an optional completion can be omitted',t=>{
+test('invalid time interval triggers stay unscheduled and an optional completion can be omitted',t=>{
   const posts=[]
   const {guest,run,cls,send,completion}=setup(t,{permissions:{notifications:'granted'},post:n=>{posts.push(n);return true}})
+  guest.double(0,0)
   const trigger=send(cls('UNTimeIntervalNotificationTrigger'),'triggerWithTimeInterval:repeats:',0)
   const reply=completion()
   run(reply.p,trigger)
   guest.advance()
   assert.equal(reply.error().domain,'WebSimNotificationErrorDomain')
   assert.match(reply.error().description,/immediate/)
+  // Repeating time interval triggers require timeInterval >= 60.
+  guest.double(0,30)
+  const tooShortRepeat=send(cls('UNTimeIntervalNotificationTrigger'),'triggerWithTimeInterval:repeats:',1)
+  const reply2=completion()
+  run(reply2.p,tooShortRepeat)
+  guest.advance()
+  assert.equal(reply2.error().domain,'WebSimNotificationErrorDomain')
   assert.equal(posts.length,0)
   run(0)
   assert.equal(posts.length,1)
@@ -314,7 +322,7 @@ test('calendar notices copy their components, recheck long delays and fire only 
   assert.equal(guest.scheduledNotices.size,0)
 })
 
-test('invalid, past, partial and repeating dates fail without replacing a pending notice',t=>{
+test('invalid and past dates fail without replacing a pending notice',t=>{
   t.mock.method(Date,'now',()=>Date.parse('2032-03-01T00:00:00Z'))
   const app=setup(t,{permissions:{notifications:'granted'},timeZone:'America/Los_Angeles',
     post:()=>assert.fail('unexpected post')})
@@ -324,7 +332,7 @@ test('invalid, past, partial and repeating dates fail without replacing a pendin
   const first=guest.waiters[0]
   assert.ok(first.notificationRequest)
   for(const [parts,repeats] of [[{...valid,hour:2}],[{...valid,minute:60}],[{...valid,day:32}],
-    [{...valid,month:2,day:30}],[{...valid,year:2030}],[{minute:15}],[valid,1]]) {
+    [{...valid,month:2,day:30}],[{...valid,year:2030}],[{}],[{...valid,year:2030},1]]) {
     const reply=completion()
     const trigger=calendar(app,parts,repeats)
     assert.equal(send(trigger,'nextTriggerDate'),0)

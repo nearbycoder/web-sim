@@ -176,7 +176,7 @@ type Panel={
 }
 type BoundPanel=Pick<Panel,'apple'|'preview'|'refresh'>&{rows:object,handle:number}
 type LoadPanel=(page:string)=>{rows:object,preview:Panel['preview']}
-type Surface={p:Paint,now:Date,model?:Launcher,panel?:Panel|BoundPanel,go?:Launcher['go'],load?:LoadPanel}
+type Surface={p:Paint,now:Date,hw?:Partial<Hardware>,model?:Launcher,panel?:Panel|BoundPanel,go?:Launcher['go'],load?:LoadPanel}
 let current:Surface
 const milli=(value:number)=>Math.round(value*1000), pt=(n:number)=>n/1000
 const dateFormatters:Record<string,Intl.DateTimeFormat>={}
@@ -184,13 +184,46 @@ const dates:Record<string,Intl.DateTimeFormatOptions>={
   '@weekday':{weekday:'long'}, '@month':{month:'long',year:'numeric'}, '@date':{weekday:'short',month:'short',day:'numeric'},
   '@lockdate':{weekday:'long',month:'long',day:'numeric'}, '@full':{dateStyle:'full'},
 }
+export function simulatedDate(hw?:Partial<Hardware>):Date {
+  return typeof hw?.clockMs === 'number' && Number.isFinite(hw.clockMs) ? new Date(hw.clockMs) : new Date()
+}
+function activeHardware():Partial<Hardware>|undefined {
+  return current?.hw ?? current?.model?.hw
+}
+function clockParts(now:Date,hw?:Partial<Hardware>):{hour:number,minute:number,second:number} {
+  const tz = hw?.timeZone && hw.timeZone !== 'system' ? hw.timeZone : undefined
+  if (!tz) return { hour:now.getHours(), minute:now.getMinutes(), second:now.getSeconds() }
+  try {
+    const parts = new Intl.DateTimeFormat('en-US',{
+      hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:tz,
+    }).formatToParts(now)
+    const get = (t:string) => Number(parts.find(p=>p.type===t)?.value ?? 0)
+    return { hour:get('hour')%24, minute:get('minute'), second:get('second') }
+  } catch {
+    return { hour:now.getHours(), minute:now.getMinutes(), second:now.getSeconds() }
+  }
+}
 function label(value:string,index=0):string {
   const {now,model,panel}=current
-  if (value==='@time') return time(now)
-  if (value==='@day') return String(now.getDate())
+  const hw = activeHardware()
+  if (value==='@time') return time(now,hw)
+  if (value==='@day') {
+    const tz = hw?.timeZone && hw.timeZone !== 'system' ? hw.timeZone : undefined
+    if (tz) {
+      try { return new Intl.DateTimeFormat(hw?.locale || 'en-US',{day:'numeric',timeZone:tz}).format(now) } catch {}
+    }
+    return String(now.getDate())
+  }
   if (value==='@battery') return read(()=>layout.battery_label(model!.hw.charging,model!.hw.battery))
   if (dates[value]) {
-    const format=dateFormatters[value]??=new Intl.DateTimeFormat('en-US',dates[value])
+    const locale = hw?.locale || 'en-US'
+    const tz = hw?.timeZone && hw.timeZone !== 'system' ? hw.timeZone : undefined
+    const key = value+'|'+locale+'|'+(tz ?? 'system')
+    let format = dateFormatters[key]
+    if (!format) {
+      try { format = dateFormatters[key] = new Intl.DateTimeFormat(locale,{...dates[value],...(tz?{timeZone:tz}:{})}) }
+      catch { format = dateFormatters[key] = new Intl.DateTimeFormat('en-US',dates[value]) }
+    }
     const s=format.format(now)
     return value==='@weekday'?s.toUpperCase():s
   }
@@ -240,7 +273,7 @@ const launcherHost={
   draw_image:(i:number,x:number,y:number,w:number,h:number,r:number)=>current.p.image(refs[i],pt(x),pt(y),pt(w),pt(h),pt(r)),
   clip_banner:(height:number)=>{current.p.canvas.style.clipPath='inset(0 0 calc(100% - '+pt(height)+'px) 0)'},
   monotonic_time:()=>milli(performance.now()),
-  pretty_time:(i:number)=>{const d=new Date(refs[i]);return layout.format_time(d.getHours(),d.getMinutes())},
+  pretty_time:(i:number)=>pin(time(new Date(refs[i]),activeHardware())),
   digits:(n:number)=>pin(String(n).padStart(2,'0')),
   visible_ids:(i:number)=>pin(new Set(refs[i].keys())),
   fail:(message:string)=>{throw new Error(message)},
@@ -278,7 +311,7 @@ const launcherHost={
   text:(value:string,x:number,y:number,size:number,weight:number,ink:string,center:boolean)=>
     current.p.label(label(value),pt(x),pt(y),pt(size),weight,ink,center?'center':'left'),
   symbol:(name:Symbol,x:number,y:number,size:number,ink:string)=>glyph(current.p,name,pt(x),pt(y),pt(size),ink,(current.model||current.panel)!.refresh),
-  local_seconds:()=>{const {now}=current;return now.getHours()*3600+now.getMinutes()*60+now.getSeconds()},
+  local_seconds:()=>{const p=clockParts(current.now,activeHardware());return p.hour*3600+p.minute*60+p.second},
   radial_line(x:number,y:number,angle:number,start:number,end:number,ink:string,weight:number) {
     const a=angle*Math.PI/360,dx=Math.sin(a),dy=-Math.cos(a)
     current.p.line(pt(x+dx*start),pt(y+dy*start),pt(x+dx*end),pt(y+dy*end),ink,pt(weight))
@@ -343,25 +376,49 @@ const layout=newShell()
 const backdropArea=new Float64Array(layout.cells.buffer,layout.cells.byteOffset+64*8,11)
 export const GLASS_SPECS:Record<GlassStyle,GlassSpec>=read(layout.glass_materials)
 export const pageNames = Object.fromEntries(layout.page_ids().split('|').map((k:SystemPage)=>[k,layout.page_name(k)])) as Record<SystemPage,string>
-export function time(now=new Date()):string { return read(()=>layout.format_time(now.getHours(),now.getMinutes())) }
+export function time(now?:Date,hw?:Partial<Hardware>):string {
+  const d = now ?? simulatedDate(hw)
+  const locale = hw?.locale || 'en-US'
+  const tz = hw?.timeZone && hw.timeZone !== 'system' ? hw.timeZone : undefined
+  const h24 = hw?.hour24
+  if (!hw || (locale === 'en-US' && !tz && h24 == null)) {
+    return read(()=>layout.format_time(d.getHours(),d.getMinutes()))
+  }
+  try {
+    const opts:Intl.DateTimeFormatOptions = {
+      hour: h24 === true ? '2-digit' : 'numeric',
+      minute: '2-digit',
+      ...(h24 === true ? { hourCycle: 'h23' } : h24 === false ? { hourCycle: 'h12' } : {}),
+      ...(tz ? { timeZone: tz } : {}),
+    }
+    const parts = new Intl.DateTimeFormat(locale, opts).formatToParts(d)
+    const formatted = parts
+      .filter(p => p.type === 'hour' || p.type === 'minute' || (p.type === 'literal' && p.value.trim() === ':'))
+      .map(p => p.value)
+      .join('')
+    if (formatted) return formatted
+  } catch {}
+  return read(()=>layout.format_time(d.getHours(),d.getMinutes()))
+}
 function draw<T>(surface:Omit<Surface,'now'>,paint:()=>T):T {
-  const previous=current; current={...surface,now:new Date()}
+  const previous=current; current={...surface,now:simulatedDate(surface.hw ?? surface.model?.hw)}
   try { return paint() } finally { current=previous }
 }
 export function compose(p:Paint,phone:Phone,cache:object,model:Launcher,load:LoadPanel) {
   const oil=phone.services.oil
-  draw({p,model,go:model.go,load},()=>call((owner:number,m:number,hw:number,bg:number)=>
+  draw({p,model,hw:model.hw,go:model.go,load},()=>call((owner:number,m:number,hw:number,bg:number)=>
     layout.compose(owner,m,hw,bg,model.apple,model.apps.length,phone.page,oil.overlay(),phone.services.prompt?.permission??'',oil.shell_ink()),
     phone,p.m,model.hw,cache))
 }
 export function launcher(p:Paint,model:Launcher,offset:number):number {
   const m=p.m
-  return draw({p,model,go:model.go},()=>layout.home(milli(m.width),milli(m.height),milli(m.left),milli(m.right),milli(m.top),milli(m.bottom),
+  return draw({p,model,hw:model.hw,go:model.go},()=>layout.home(milli(m.width),milli(m.height),milli(m.left),milli(m.right),milli(m.top),milli(m.bottom),
     model.apple,model.apps.length,milli(offset))/1000)
 }
 export function status(p:Paint,m:Display,apple:boolean,hw:Hardware,ink:string,page:SystemPage='app',go?:Launcher['go']) {
-  draw({p,go},()=>layout.status(milli(m.width),milli(m.height),milli(m.top),milli(m.bottom),m.pad,m.right===84,m.open,apple,
-    page,hw.battery,hw.charging,hw.online,hw.wifi,hw.airplane,ink))
+  const effectiveOnline = hw.online && !hw.airplane && hw.networkProfile !== 'offline'
+  draw({p,hw,go},()=>layout.status(milli(m.width),milli(m.height),milli(m.top),milli(m.bottom),m.pad,m.right===84,m.open,apple,
+    page,hw.battery,hw.charging,effectiveOnline,hw.wifi,hw.airplane,!!hw.lowPower,ink))
 }
 type Layout = {
   page:SystemPage|'permission'|'banner', dark:boolean, scroll:number, apps:number, offers:number, notes:number,

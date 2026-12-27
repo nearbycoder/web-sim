@@ -30,6 +30,8 @@ test('the Pages site has a complete release, working fragments and local assets 
   for (const name of ['SHA256SUMS','web-sim-examples.zip']) assert.ok(urls.includes(base+name))
   assert.match(html, /web-sim\.css\?v=[0-9a-f]{12}/)
   assert.match(html, /web-sim\.js\?v=[0-9a-f]{12}/)
+  assert.ok(html.includes('id="demo-appearance"'))
+  assert.ok(html.includes('id="demo-rotate"'))
 })
 
 test('the saved theme is applied before the stylesheet with a matching CSP hash', () => {

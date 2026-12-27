@@ -13,6 +13,7 @@ import { parseArgs, promisify } from 'node:util'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { unzipSync } from 'fflate'
+import { commands } from '../../agent/protocol.mjs'
 
 const {version} = JSON.parse(await readFile(new URL('../../package.json',import.meta.url),'utf8'))
 const {values} = parseArgs({options:{
@@ -131,7 +132,12 @@ async function exercise(cli, command, args, options) {
   try {
     await client.connect(new StdioClientTransport({...options,command,args:[...args,'mcp']}))
     const tools = new Set((await client.listTools()).tools.map(t => t.name))
-    assert.equal(tools.size,29)
+    assert.equal(tools.size,Object.keys(commands).length)
+    for (const expected of [
+      'sim_shake','sim_biometrics','sim_open_url','sim_clipboard',
+      'sim_clear_data','sim_pinch','sim_motion','sim_logs',
+      'sim_picker_respond','sim_record',
+    ]) assert.ok(tools.has(expected),'Missing MCP tool '+expected)
     async function tool(name,params) {
       assert.ok(tools.has(name),name)
       const response = await client.callTool({name,arguments:params})
