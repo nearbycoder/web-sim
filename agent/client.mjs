@@ -46,8 +46,9 @@ export function controlLocation(port=Number(process.env.PORT||rules.default_port
 
 export function checkControlDirectory({directory,short}) {
   const stat = lstatSync(directory);
+  const isWin = process.platform === 'win32';
   const ok = rules.control_directory_ok(
-    stat.isDirectory(), stat.uid === process.getuid(), stat.mode, !!short, process.platform === 'win32');
+    stat.isDirectory(), isWin || stat.uid === process.getuid(), stat.mode, !!short, isWin);
   if (!ok) throw new Error('Web Sim needs a private control directory owned by the current user.');
 }
 
@@ -60,18 +61,19 @@ export function localEndpoint(location, secret) {
 
 function connection(location) {
   checkControlDirectory(location);
+  const isWin = process.platform === 'win32';
   let secret;
   if (location.credentials) {
     const stat = lstatSync(location.credentials);
     const valid = rules.credential_file_ok(
-      stat.isFile(), stat.size, stat.uid === process.getuid(), stat.mode, process.platform === 'win32');
+      stat.isFile(), stat.size, isWin || stat.uid === process.getuid(), stat.mode, isWin);
     if (!valid) throw new Error('Invalid Web Sim credentials.');
     secret = readFileSync(location.credentials,'utf8');
     if (!rules.valid_secret(secret)) throw new Error('Invalid Web Sim credentials.');
   }
   if (location.path) {
     const stat = lstatSync(location.path);
-    if (!rules.socket_ok(stat.isSocket(), stat.uid === process.getuid(), stat.mode))
+    if (!rules.socket_ok(stat.isSocket(), isWin || stat.uid === process.getuid(), stat.mode))
       throw new Error('Unsafe Web Sim socket.');
   }
   return {socketPath:localEndpoint(location,secret),
