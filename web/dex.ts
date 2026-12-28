@@ -1,5 +1,7 @@
 import { dexEditor } from './dex-editor'
 import { dexPicker } from './dex-picker'
+import { androidNativeActivity } from './android-native'
+import { detectSdl3Arm64Apk } from '../runtime/android/elf64.mjs'
 import { webRequest } from './ios-auth'
 import makeDexHost from '../runtime/wasm/dexhost.mjs'
 import makeWebDexCanvasCore from '../runtime/wasm/web-dex-canvas-core.mjs'
@@ -408,6 +410,9 @@ const cleanCanvases = new WeakSet<HTMLCanvasElement>()
 // while the Android view hierarchy and the Session API use native pixels.
 export function dexActivity(launch:Launch, dex:Uint8Array|Uint8Array[], resources?:Awaited<ReturnType<typeof apkProgram>>['resources'],
   preferences?:Parameters<typeof openDex>[5] & {clear?:()=>Promise<void>, dispose?:()=>Promise<void>}): Session {
+  if (resources?.source && detectSdl3Arm64Apk(resources.source)) {
+    return androidNativeActivity(launch, resources.source)
+  }
   const surface = document.createElement('canvas')
   surface.setAttribute('aria-label', launch.app.title + ' on Android')
   let display = launch.display

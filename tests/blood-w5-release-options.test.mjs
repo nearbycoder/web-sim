@@ -198,7 +198,7 @@ test('browser build options and headless Chrome flags come from the Blood engine
   })
   assert.deepEqual(workers, {
     bundle:true, target:'es2022', outdir:'public/ui', minify:true, legalComments:'eof',
-    entryPoints:['web/ios-worker.mjs','web/import-worker.mjs'], format:'iife',
+    entryPoints:['web/ios-worker.mjs','web/import-worker.mjs','web/android-native-worker.mjs'], format:'iife',
     plugins:[workers.plugins[0]],
   })
   assert.equal(workers.plugins.length, 1)

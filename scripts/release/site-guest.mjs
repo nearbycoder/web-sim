@@ -75,6 +75,18 @@ export const staticHost = (studio) => ({
       contents = once(contents, "fetch('/ios.wasm')", "fetch('./ios.wasm',{mode:'same-origin',credentials:'omit',redirect:'error'})")
       return { contents, loader: 'js' }
     })
+    builder.onLoad({ filter: /[\\/]android-native\.ts$/ }, async ({ path }) => {
+      if (path !== web('android-native.ts')) return
+      let contents = await readFile(path, 'utf8')
+      contents = once(contents, "new Worker('/ui/android-native-worker.js',", "new Worker(new URL('./android-native-worker.js',import.meta.url),")
+      return { contents, loader: 'ts' }
+    })
+    builder.onLoad({ filter: /[\\/]android-native-worker\.mjs$/ }, async ({ path }) => {
+      if (path !== web('android-native-worker.mjs')) return
+      let contents = await readFile(path, 'utf8')
+      contents = once(contents, "importScripts('/ui/unicorn_aarch64.js')", "importScripts('./unicorn_aarch64.js')")
+      return { contents, loader: 'js' }
+    })
   },
 })
 
@@ -96,7 +108,7 @@ export async function buildGuest(out, examples) {
   await Promise.all([
     build({ ...common, entryPoints: { player: site('guest.ts') }, format: 'esm', splitting: true,
       chunkNames: '[name]-[hash]', define: { DAYLIGHT_APP: JSON.stringify(daylight), FOCUS_APP: JSON.stringify(focus) } }),
-    build({ ...common, entryPoints: [web('ios-worker.mjs')] }),
+    build({ ...common, entryPoints: [web('ios-worker.mjs'), web('android-native-worker.mjs')] }),
     writeFile(join(out, 'Daylight.ipa'), ios),
     writeFile(join(out, 'FocusDial.apk'), android),
     copyFile(join(root, 'public/ios.wasm'), join(out, 'ios.wasm')),

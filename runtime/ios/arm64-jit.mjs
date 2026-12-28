@@ -319,14 +319,14 @@ export class Arm64Jit {
     this.memory = memory
     try {
       this.statePtr = uc._malloc(STATE_BYTES)
-      this.heapTablePtr = uc._malloc(256)
+      this.heapTablePtr = uc._malloc(1024)
       this.hashTablePtr = uc._malloc(HASH_BYTES)
       if (!this.statePtr || !this.heapTablePtr || !this.hashTablePtr) {
         throw new Error('Could not allocate ARM64 JIT state buffers')
       }
       this.#refresh()
       this.#u8.fill(0, this.statePtr, this.statePtr + STATE_BYTES)
-      this.#u8.fill(0, this.heapTablePtr, this.heapTablePtr + 256)
+      this.#u8.fill(0, this.heapTablePtr, this.heapTablePtr + 1024)
       this.#u8.fill(0, this.hashTablePtr, this.hashTablePtr + HASH_BYTES)
       this.#dv.setInt32(this.statePtr + OFF_HEAP_TABLE, this.heapTablePtr, true)
       this.#dv.setInt32(this.statePtr + OFF_HASH_TABLE, this.hashTablePtr, true)
