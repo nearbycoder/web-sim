@@ -32,10 +32,10 @@ export async function prepareBundle(directory, {source=false, offline=false}={})
     entryPoints:['scripts/release/launcher.mjs'], bundle:true, outfile:main,
     platform:'node', target:'node26', format:'esm', legalComments:'eof',
     minify:true, logLevel:'warning',
-    banner:{js:`import { createRequire, isBuiltin } from 'node:module';
+    banner:{js:`import { isBuiltin } from 'node:module';
 const require = name => {
   if (!isBuiltin(name)) throw new Error('External modules are unavailable in Web Sim');
-  return createRequire(import.meta.url)(name)
+  return process.getBuiltinModule(name)
 };`},
   })
   const assets = await browserAssets(join(directory, 'public'))
