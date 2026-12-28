@@ -99,6 +99,7 @@ fn push_percentage(mut out: std.bytes.Bytes, scaled: u64) {
 
 // ---- Pixel-level comparison ----------------------------------------------
 
+@overflow(wrap)
 fn abs_diff(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { b - a }
 }
@@ -113,11 +114,15 @@ pub fn pixel_diff_exact(r1: u64, g1: u64, b1: u64, a1: u64,
 }
 
 @export("pixel_diff_tolerance")
+@overflow(wrap)
 pub fn pixel_diff_tolerance(r1: u64, g1: u64, b1: u64, a1: u64,
                             r2: u64, g2: u64, b2: u64, a2: u64,
                             tolerance: u64) -> bool {
-    abs_diff(r1, r2) > tolerance || abs_diff(g1, g2) > tolerance ||
-        abs_diff(b1, b2) > tolerance || abs_diff(a1, a2) > tolerance
+    let dr = if r1 >= r2 { r1 - r2 } else { r2 - r1 };
+    let dg = if g1 >= g2 { g1 - g2 } else { g2 - g1 };
+    let db = if b1 >= b2 { b1 - b2 } else { b2 - b1 };
+    let da = if a1 >= a2 { a1 - a2 } else { a2 - a1 };
+    dr > tolerance || dg > tolerance || db > tolerance || da > tolerance
 }
 
 fn yiq_delta_impl(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
@@ -156,10 +161,12 @@ pub fn luminance_delta(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> 
     luminance_delta_impl(r1, g1, b1, r2, g2, b2)
 }
 
+@overflow(wrap)
 fn pixel_diff_perceptual_impl(r1: u64, g1: u64, b1: u64, a1: u64,
                               r2: u64, g2: u64, b2: u64, a2: u64,
                               yiq_threshold: f64, luma_threshold: f64) -> bool {
-    if a1 != a2 { return true }
+    let da = if a1 >= a2 { a1 - a2 } else { a2 - a1 };
+    if da != 0u64 { return true }
     let yiq_changed = if yiq_threshold < 0.0f64 {
         false
     } else {
@@ -247,6 +254,171 @@ fn empty_result(aw: u64, ah: u64, bw: u64, bh: u64) -> Result {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn compare_finish(aw: u64, ah: u64, bw: u64, bh: u64,
+                       width: u64, height: u64, total: u64,
+                       ignored_pixels: u64, diff_pixels: u64, sum_squared: u64,
+                       found: bool, min_x: u64, min_y: u64, max_x: u64, max_y: u64) -> Result {
+    let evaluated = total - ignored_pixels;
+    let scaled = if evaluated == 0u64 {
+        0u64
+    } else {
+        std.f64.round((diff_pixels.to_f64() / evaluated.to_f64()) * 1000000.0f64).to_u64()
+    };
+    Result {
+        width: aw, height: ah, baseline_width: bw, baseline_height: bh,
+        union_width: width, union_height: height,
+        total_pixels: total, ignored_pixels, evaluated_pixels: evaluated,
+        diff_pixels, percentage_scaled: scaled, sum_squared,
+        has_bbox: found, min_x, min_y, max_x, max_y,
+        dimension_mismatch: aw != bw || ah != bh,
+        matches: diff_pixels == 0u64,
+    }
+}
+
+// Full-canvas metric scan: skips 4-pixel (16-byte) identical blocks with one
+// u32x4 comparison, then evaluates only differing pixels.
+@overflow(wrap)
+priv fn compare_fast_metrics(actual: [u8], aw: u64, ah: u64,
+                             baseline: [u8], bw: u64, bh: u64,
+                             opts: Options) -> Result {
+    let width = aw;
+    let height = ah;
+    let total = width * height;
+    let diff_pixels = 0u64;
+    let sum_squared = 0u64;
+    let min_x = width;
+    let min_y = height;
+    let max_x = 0u64;
+    let max_y = 0u64;
+    let found = false;
+    let y = 0u64;
+    while y < height {
+        let row_bytes = y * width * 4u64;
+        let x = 0u64;
+        while x < width {
+            if (x & 3u64) == 0u64 && x + 4u64 <= width {
+                let at = row_bytes + x * 4u64;
+                let av = std.simd.u32x4.load(actual, at);
+                let bv = std.simd.u32x4.load(baseline, at);
+                if std.simd.boolx4.all(av == bv) {
+                    x = x + 4u64;
+                    continue
+                };
+            };
+            let ai = row_bytes + x * 4u64;
+            let r = actual[ai];
+            let g = actual[ai + 1u64];
+            let b = actual[ai + 2u64];
+            let a = actual[ai + 3u64];
+            let br = baseline[ai];
+            let bg = baseline[ai + 1u64];
+            let bb = baseline[ai + 2u64];
+            let ba = baseline[ai + 3u64];
+            let dr = abs_diff(r.to_u64(), br.to_u64());
+            let dg = abs_diff(g.to_u64(), bg.to_u64());
+            let db = abs_diff(b.to_u64(), bb.to_u64());
+            let da = abs_diff(a.to_u64(), ba.to_u64());
+            sum_squared = sum_squared + dr * dr + dg * dg + db * db + da * da;
+            if pixel_changed(r.to_u64(), g.to_u64(), b.to_u64(), a.to_u64(),
+                br.to_u64(), bg.to_u64(), bb.to_u64(), ba.to_u64(), opts) {
+                diff_pixels = diff_pixels + 1u64;
+                if x < min_x { min_x = x };
+                if y < min_y { min_y = y };
+                if x > max_x { max_x = x };
+                if y > max_y { max_y = y };
+                found = true;
+            };
+            x = x + 1u64;
+        };
+        y = y + 1u64;
+    };
+    compare_finish(aw, ah, bw, bh, width, height, total, 0u64,
+        diff_pixels, sum_squared, found, min_x, min_y, max_x, max_y)
+}
+
+// Full-canvas visual diff: skips repeated comparison work on identical 4-pixel
+// blocks while still writing their dimmed grayscale output.
+@overflow(wrap)
+priv fn compare_fast_diff(actual: [u8], aw: u64, ah: u64,
+                          baseline: [u8], bw: u64, bh: u64,
+                          opts: Options, mut out: [u8]) -> Result {
+    let width = aw;
+    let height = ah;
+    let total = width * height;
+    let diff_pixels = 0u64;
+    let sum_squared = 0u64;
+    let min_x = width;
+    let min_y = height;
+    let max_x = 0u64;
+    let max_y = 0u64;
+    let found = false;
+    let y = 0u64;
+    while y < height {
+        let row_bytes = y * width * 4u64;
+        let x = 0u64;
+        while x < width {
+            if (x & 3u64) == 0u64 && x + 4u64 <= width {
+                let at = row_bytes + x * 4u64;
+                let av = std.simd.u32x4.load(actual, at);
+                let bv = std.simd.u32x4.load(baseline, at);
+                if std.simd.boolx4.all(av == bv) {
+                    let stop = x + 4u64;
+                    while x < stop {
+                        let gi = row_bytes + x * 4u64;
+                        let gray = gray_byte(actual[gi], actual[gi + 1u64], actual[gi + 2u64]);
+                        out[gi] = gray;
+                        out[gi + 1u64] = gray;
+                        out[gi + 2u64] = gray;
+                        out[gi + 3u64] = 255u8;
+                        x = x + 1u64;
+                    };
+                    continue
+                };
+            };
+            let ai = row_bytes + x * 4u64;
+            let r = actual[ai];
+            let g = actual[ai + 1u64];
+            let b = actual[ai + 2u64];
+            let a = actual[ai + 3u64];
+            let br = baseline[ai];
+            let bg = baseline[ai + 1u64];
+            let bb = baseline[ai + 2u64];
+            let ba = baseline[ai + 3u64];
+            let dr = abs_diff(r.to_u64(), br.to_u64());
+            let dg = abs_diff(g.to_u64(), bg.to_u64());
+            let db = abs_diff(b.to_u64(), bb.to_u64());
+            let da = abs_diff(a.to_u64(), ba.to_u64());
+            sum_squared = sum_squared + dr * dr + dg * dg + db * db + da * da;
+            if pixel_changed(r.to_u64(), g.to_u64(), b.to_u64(), a.to_u64(),
+                br.to_u64(), bg.to_u64(), bb.to_u64(), ba.to_u64(), opts) {
+                diff_pixels = diff_pixels + 1u64;
+                if x < min_x { min_x = x };
+                if y < min_y { min_y = y };
+                if x > max_x { max_x = x };
+                if y > max_y { max_y = y };
+                found = true;
+                out[ai] = 255u8;
+                out[ai + 1u64] = DIFF_RED;
+                out[ai + 2u64] = DIFF_RED;
+                out[ai + 3u64] = 255u8;
+            } else {
+                let gray = gray_byte(r, g, b);
+                out[ai] = gray;
+                out[ai + 1u64] = gray;
+                out[ai + 2u64] = gray;
+                out[ai + 3u64] = 255u8;
+            };
+            x = x + 1u64;
+        };
+        y = y + 1u64;
+    };
+    compare_finish(aw, ah, bw, bh, width, height, total, 0u64,
+        diff_pixels, sum_squared, found, min_x, min_y, max_x, max_y)
+}
+
+@overflow(wrap)
 fn compare_core(actual: [u8], aw: u64, ah: u64,
                 baseline: [u8], bw: u64, bh: u64,
                 opts: Options, rects: [u8], write_diff: bool,
@@ -256,6 +428,17 @@ fn compare_core(actual: [u8], aw: u64, ah: u64,
     let total = width * height;
     if unit_guard(width, height) {
         return empty_result(aw, ah, bw, bh)
+    };
+    let full_size = total * 4u64;
+    if rects.len() == 0u64 &&
+        aw == width && bw == width && ah == height && bh == height &&
+        full_size <= actual.len() && full_size <= baseline.len() {
+        if !write_diff {
+            return compare_fast_metrics(actual, aw, ah, baseline, bw, bh, opts)
+        };
+        if full_size <= out.len() {
+            return compare_fast_diff(actual, aw, ah, baseline, bw, bh, opts, mut out)
+        };
     };
     let diff_pixels = 0u64;
     let ignored_pixels = 0u64;
@@ -346,21 +529,8 @@ fn compare_core(actual: [u8], aw: u64, ah: u64,
             }
         }
     };
-    let evaluated = total - ignored_pixels;
-    let scaled = if evaluated == 0u64 {
-        0u64
-    } else {
-        std.f64.round((diff_pixels.to_f64() / evaluated.to_f64()) * 1000000.0f64).to_u64()
-    };
-    Result {
-        width: aw, height: ah, baseline_width: bw, baseline_height: bh,
-        union_width: width, union_height: height,
-        total_pixels: total, ignored_pixels, evaluated_pixels: evaluated,
-        diff_pixels, percentage_scaled: scaled, sum_squared,
-        has_bbox: found, min_x, min_y, max_x, max_y,
-        dimension_mismatch: aw != bw || ah != bh,
-        matches: diff_pixels == 0u64,
-    }
+    compare_finish(aw, ah, bw, bh, width, height, total, ignored_pixels,
+        diff_pixels, sum_squared, found, min_x, min_y, max_x, max_y)
 }
 
 fn unit_guard(width: u64, height: u64) -> bool {

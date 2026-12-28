@@ -1,14 +1,12 @@
-// Accessibility tree auditor and WCAG contrast calculations.
-// Ported from web/control.ts auditScene (Wave 8) plus duplicate-label and
-// contrast findings.
+// Accessibility tree auditor and WCAG contrast calculations (byte-oriented).
 namespace sim_ui_core.audit;
 
 @derive(Copy)
-struct Rgb { has: bool, r: f64, g: f64, b: f64 }
+priv struct Rgb { has: bool, r: f64, g: f64, b: f64 }
 
 struct Control {
-    label: str,
-    role: str,
+    label: Vec<u8>,
+    role: Vec<u8>,
     x: f64,
     y: f64,
     w: f64,
@@ -20,202 +18,315 @@ struct Control {
 }
 
 @derive(Copy)
-struct AP {
-    src: [u8],
-    at: u64,
+priv struct ASpan { start: u64, end: u64 }
+
+@derive(Copy)
+priv struct AObjSpan { start: u64, end: u64 }
+
+@inline(never)
+priv fn av_ws(src: [u8], i: u64, end: u64) -> u64 {
+    let p = i;
+    while p < end {
+        let c = src[p];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p = p + 1u64 } else { break }
+    };
+    p
 }
 
-fn ap_ws(mut p: AP) {
-    while p.at < p.src.len() && sim_ui_core.is_space_byte(p.src[p.at]) {
-        p.at = p.at + 1u64
-    }
+@inline(never)
+priv fn av_skip_str(src: [u8], i: u64, end: u64) -> u64 {
+    let p = i + 1u64;
+    while p < end {
+        let c = src[p];
+        if c == 92u8 { p = p + 2u64 } else if c == 34u8 { return p + 1u64 } else { p = p + 1u64 }
+    };
+    end
 }
 
-fn ap_utf8(mut out: Vec<u8>, cp: u64) {
-    if cp < 128u64 {
-        sim_ui_core.vp_u8(mut out, cp.to_u8())
-    } else if cp < 2048u64 {
-        sim_ui_core.vp_u8(mut out, (192u64 + cp / 64u64).to_u8());
-        sim_ui_core.vp_u8(mut out, (128u64 + cp % 64u64).to_u8())
-    } else if cp < 65536u64 {
-        sim_ui_core.vp_u8(mut out, (224u64 + cp / 4096u64).to_u8());
-        sim_ui_core.vp_u8(mut out, (128u64 + (cp / 64u64) % 64u64).to_u8());
-        sim_ui_core.vp_u8(mut out, (128u64 + cp % 64u64).to_u8())
-    } else {
-        sim_ui_core.vp_u8(mut out, (240u64 + cp / 262144u64).to_u8());
-        sim_ui_core.vp_u8(mut out, (128u64 + (cp / 4096u64) % 64u64).to_u8());
-        sim_ui_core.vp_u8(mut out, (128u64 + (cp / 64u64) % 64u64).to_u8());
-        sim_ui_core.vp_u8(mut out, (128u64 + cp % 64u64).to_u8())
-    }
+@inline(never)
+priv fn av_skip_val(src: [u8], i: u64, end: u64) -> u64 {
+    let p = av_ws(src, i, end);
+    if p >= end { return p };
+    let c = src[p];
+    if c == 34u8 { return av_skip_str(src, p, end) };
+    if c == 123u8 || c == 91u8 {
+        let close: u8 = if c == 123u8 { 125u8 } else { 93u8 };
+        p = p + 1u64;
+        while p < end {
+            p = av_ws(src, p, end);
+            if p >= end { return p };
+            if src[p] == close { return p + 1u64 };
+            if c == 123u8 {
+                if src[p] != 34u8 { return p };
+                p = av_skip_str(src, p, end);
+                p = av_ws(src, p, end);
+                if p < end && src[p] == 58u8 { p = p + 1u64 } else { return p };
+            };
+            p = av_skip_val(src, p, end);
+            p = av_ws(src, p, end);
+            if p < end && src[p] == 44u8 { p = p + 1u64 }
+            else if p < end && src[p] == close { return p + 1u64 }
+            else { return p }
+        };
+        return p
+    };
+    while p < end {
+        let d = src[p];
+        if d == 44u8 || d == 125u8 || d == 93u8 || d == 32u8 || d == 9u8 || d == 10u8 || d == 13u8 { break };
+        p = p + 1u64
+    };
+    p
 }
 
-fn ap_hex(c: u8) -> u64 {
-    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
-    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
-    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
-    else { 256u64 }
+@inline(never)
+priv fn a_root(src: [u8]) -> Option<ASpan> {
+    let s = av_ws(src, 0u64, src.len());
+    if s >= src.len() { return Option.None };
+    let e = av_skip_val(src, s, src.len());
+    if e <= s { return Option.None };
+    Option.Some(ASpan { start: s, end: e })
 }
 
-fn ap_quoted(mut p: AP) -> str {
-    if p.at >= p.src.len() || p.src[p.at] != 34u8 { return "" };
-    p.at = p.at + 1u64;
-    let out = Vec.new<u8>();
-    while p.at < p.src.len() {
-        let c = p.src[p.at];
-        p.at = p.at + 1u64;
-        if c == 34u8 { return std.text.from_utf8_slice(out.view_of()) ?? "" };
-        if c == 92u8 {
-            if p.at >= p.src.len() { break };
-            let e = p.src[p.at];
-            p.at = p.at + 1u64;
-            if e == 34u8 { sim_ui_core.vp_u8(mut out, 34u8) }
-            else if e == 92u8 { sim_ui_core.vp_u8(mut out, 92u8) }
-            else if e == 47u8 { sim_ui_core.vp_u8(mut out, 47u8) }
-            else if e == 98u8 { sim_ui_core.vp_u8(mut out, 8u8) }
-            else if e == 102u8 { sim_ui_core.vp_u8(mut out, 12u8) }
-            else if e == 110u8 { sim_ui_core.vp_u8(mut out, 10u8) }
-            else if e == 114u8 { sim_ui_core.vp_u8(mut out, 13u8) }
-            else if e == 116u8 { sim_ui_core.vp_u8(mut out, 9u8) }
-            else if e == 117u8 {
+@inline(never)
+priv fn a_is_obj(src: [u8], v: ASpan) -> bool { v.start < v.end && src[v.start] == 123u8 }
+
+@inline(never)
+priv fn a_is_arr(src: [u8], v: ASpan) -> bool { v.start < v.end && src[v.start] == 91u8 }
+
+@inline(never)
+priv fn a_is_str(src: [u8], v: ASpan) -> bool { v.start < v.end && src[v.start] == 34u8 }
+
+@inline(never)
+priv fn a_is_num(src: [u8], v: ASpan) -> bool {
+    if v.start >= v.end { return false };
+    let c = src[v.start];
+    c == 45u8 || (c >= 48u8 && c <= 57u8)
+}
+
+@inline(never)
+priv fn a_true(src: [u8], v: ASpan) -> bool {
+    v.end - v.start == 4u64 && src[v.start] == 116u8 && src[v.start + 1u64] == 114u8 && src[v.start + 2u64] == 117u8 && src[v.start + 3u64] == 101u8
+}
+
+@inline(never)
+priv fn a_false(src: [u8], v: ASpan) -> bool {
+    v.end - v.start == 5u64 && v.start < v.end && src[v.start] == 102u8
+}
+
+@inline(never)
+priv fn a_number(src: [u8], v: ASpan) -> Option<f64> {
+    if !a_is_num(src, v) { return Option.None };
+    sim_ui_core.parse_dec_bytes(src, v.start, v.end)
+}
+
+@inline(never)
+priv fn a_hex(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_i64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_i64() }
+    else { -1i64 }
+}
+
+@inline(never)
+priv fn a_decode_range(src: [u8], start: u64, end: u64, mut out: Vec<u8>) {
+    out.clear();
+    let p = start;
+    while p < end {
+        let c = src[p];
+        if c == 92u8 && p + 1u64 < end {
+            p = p + 1u64;
+            let e = src[p];
+            p = p + 1u64;
+            if e == 117u8 {
                 let cp = 0u64;
+                let mut_p = p;
                 for _ in 0..4u64 {
-                    if p.at >= p.src.len() { break };
-                    let h = ap_hex(p.src[p.at]);
-                    p.at = p.at + 1u64;
-                    if h > 15u64 { break };
-                    cp = cp * 16u64 + h
+                    if mut_p < end { cp = cp * 16u64 + a_hex(src[mut_p]).to_u64() };
+                    mut_p = mut_p + 1u64;
                 };
-                ap_utf8(mut out, cp)
-            }
-        } else {
-            sim_ui_core.vp_u8(mut out, c)
-        }
-    };
-    std.text.from_utf8_slice(out.view_of()) ?? ""
-}
-
-fn ap_skip(mut p: AP) {
-    ap_ws(mut p);
-    if p.at >= p.src.len() { return };
-    let c = p.src[p.at];
-    if c == 34u8 {
-        let _ = ap_quoted(mut p);
-    } else if c == 123u8 {
-        p.at = p.at + 1u64;
-        ap_ws(mut p);
-        if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return };
-        while p.at < p.src.len() {
-            ap_ws(mut p);
-            if p.at >= p.src.len() || p.src[p.at] != 34u8 { return };
-            let _ = ap_quoted(mut p);
-            ap_ws(mut p);
-            if p.at >= p.src.len() || p.src[p.at] != 58u8 { return };
-            p.at = p.at + 1u64;
-            ap_skip(mut p);
-            ap_ws(mut p);
-            if p.at >= p.src.len() { return };
-            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
-            else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return }
-            else { return }
-        }
-    } else if c == 91u8 {
-        p.at = p.at + 1u64;
-        ap_ws(mut p);
-        if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; return };
-        while p.at < p.src.len() {
-            ap_skip(mut p);
-            ap_ws(mut p);
-            if p.at >= p.src.len() { return };
-            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
-            else if p.src[p.at] == 93u8 { p.at = p.at + 1u64; return }
-            else { return }
-        }
-    } else if c == 110u8 {
-        while p.at < p.src.len() && p.src[p.at] != 44u8 && p.src[p.at] != 125u8 && p.src[p.at] != 93u8 && !sim_ui_core.is_space_byte(p.src[p.at]) { p.at = p.at + 1u64 }
-    } else if c == 116u8 || c == 102u8 {
-        while p.at < p.src.len() && p.src[p.at] != 44u8 && p.src[p.at] != 125u8 && p.src[p.at] != 93u8 && !sim_ui_core.is_space_byte(p.src[p.at]) { p.at = p.at + 1u64 }
-    } else if c == 45u8 || (c >= 48u8 && c <= 57u8) {
-        while p.at < p.src.len() {
-            let b = p.src[p.at];
-            if (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 43u8 || b == 46u8 || b == 101u8 || b == 69u8 {
-                p.at = p.at + 1u64
-            } else { break }
-        }
-    } else {
-        p.at = p.at + 1u64
+                p = mut_p;
+                if cp < 128u64 { out.push(cp.to_u8()) }
+                else if cp < 2048u64 { out.push((192u64 + cp / 64u64).to_u8()); out.push((128u64 + cp % 64u64).to_u8()) }
+                else { out.push((224u64 + cp / 4096u64).to_u8()); out.push((128u64 + (cp / 64u64) % 64u64).to_u8()); out.push((128u64 + cp % 64u64).to_u8()) };
+            } else if e == 110u8 { out.push(10u8) }
+            else if e == 116u8 { out.push(9u8) }
+            else if e == 114u8 { out.push(13u8) }
+            else if e == 98u8 { out.push(8u8) }
+            else if e == 102u8 { out.push(12u8) }
+            else { out.push(e) };
+        } else { out.push(c); p = p + 1u64 }
     }
 }
 
-fn ap_number(mut p: AP) -> Option<f64> {
-    ap_ws(mut p);
-    let start = p.at;
-    if p.at < p.src.len() && p.src[p.at] == 45u8 { p.at = p.at + 1u64 };
-    while p.at < p.src.len() && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 { p.at = p.at + 1u64 };
-    if p.at < p.src.len() && p.src[p.at] == 46u8 {
-        p.at = p.at + 1u64;
-        while p.at < p.src.len() && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 { p.at = p.at + 1u64 }
-    };
-    if p.at < p.src.len() && (p.src[p.at] == 101u8 || p.src[p.at] == 69u8) {
-        p.at = p.at + 1u64;
-        if p.at < p.src.len() && (p.src[p.at] == 43u8 || p.src[p.at] == 45u8) { p.at = p.at + 1u64 };
-        while p.at < p.src.len() && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 { p.at = p.at + 1u64 }
-    };
-    if p.at == start { return Option.None };
-    sim_ui_core.parse_decimal(p.src, start, p.at)
+@inline(never)
+priv fn a_key_eq(src: [u8], start: u64, end: u64, key: [u8]) -> bool {
+    if end - start != key.len() { return false };
+    for i in 0..key.len() { if src[start + i] != key[i] { return false } };
+    true
 }
 
-fn ap_bool(mut p: AP) -> Option<bool> {
-    ap_ws(mut p);
-    let start = p.at;
-    while p.at < p.src.len() && p.src[p.at] >= 97u8 && p.src[p.at] <= 122u8 { p.at = p.at + 1u64 };
-    if p.at - start == 4u64 && p.at <= p.src.len() && p.src[start] == 116u8 { return Option.Some(true) };
-    if p.at - start == 5u64 && p.at <= p.src.len() && p.src[start] == 102u8 { return Option.Some(false) };
+@inline(never)
+priv fn a_field(src: [u8], obj: ASpan, key: [u8]) -> Option<ASpan> {
+    if !a_is_obj(src, obj) { return Option.None };
+    let p = av_ws(src, obj.start + 1u64, obj.end);
+    let mut_p = p;
+    while mut_p < obj.end {
+        mut_p = av_ws(src, mut_p, obj.end);
+        if mut_p >= obj.end || src[mut_p] == 125u8 || src[mut_p] != 34u8 { break };
+        let ks = mut_p + 1u64;
+        let ke = av_skip_str(src, mut_p, obj.end) - 1u64;
+        mut_p = av_ws(src, ke + 1u64, obj.end);
+        if mut_p >= obj.end || src[mut_p] != 58u8 { break };
+        let vs = av_ws(src, mut_p + 1u64, obj.end);
+        let ve = av_skip_val(src, vs, obj.end);
+        if a_key_eq(src, ks, ke, key) { return Option.Some(ASpan { start: vs, end: ve }) };
+        mut_p = av_ws(src, ve, obj.end);
+        if mut_p < obj.end && src[mut_p] == 44u8 { mut_p = mut_p + 1u64 } else { break }
+    };
     Option.None
 }
 
-fn ap_color(mut p: AP) -> Rgb {
-    ap_ws(mut p);
-    if p.at >= p.src.len() { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } };
-    let c = p.src[p.at];
-    if c == 34u8 {
-        let text = ap_quoted(mut p);
-        return parse_hex_rgb(text)
+@inline(never)
+priv fn a_get(src: [u8], obj: ASpan, key: [u8]) -> ASpan {
+    let f = a_field(src, obj, key);
+    if f is .Some(v) { return v };
+    ASpan { start: 0u64, end: 0u64 }
+}
+
+@inline(never)
+priv fn a_arr_item(src: [u8], arr: ASpan, index: u64) -> Option<ASpan> {
+    if !a_is_arr(src, arr) { return Option.None };
+    let p = av_ws(src, arr.start + 1u64, arr.end);
+    let k = 0u64;
+    let mut_p = p;
+    while mut_p < arr.end {
+        if src[mut_p] == 93u8 { break };
+        let vs = mut_p;
+        let ve = av_skip_val(src, vs, arr.end);
+        if k == index { return Option.Some(ASpan { start: vs, end: ve }) };
+        k = k + 1u64;
+        mut_p = av_ws(src, ve, arr.end);
+        if mut_p < arr.end && src[mut_p] == 44u8 { mut_p = av_ws(src, mut_p + 1u64, arr.end) } else { break }
     };
-    if c == 91u8 {
-        p.at = p.at + 1u64;
+    Option.None
+}
+
+@inline(never)
+priv fn a_arr_len(src: [u8], arr: ASpan) -> u64 {
+    if !a_is_arr(src, arr) { return 0u64 };
+    let p = av_ws(src, arr.start + 1u64, arr.end);
+    let mut_p = p;
+    let k = 0u64;
+    while mut_p < arr.end {
+        if src[mut_p] == 93u8 { break };
+        mut_p = av_skip_val(src, mut_p, arr.end);
+        k = k + 1u64;
+        mut_p = av_ws(src, mut_p, arr.end);
+        if mut_p < arr.end && src[mut_p] == 44u8 { mut_p = av_ws(src, mut_p + 1u64, arr.end) } else { break }
+    };
+    k
+}
+
+@inline(never)
+priv fn a_collect_pairs(src: [u8], obj: ASpan, i: u64) -> (ASpan, ASpan, bool) {
+    if !a_is_obj(src, obj) { return (ASpan { start: 0u64, end: 0u64 }, ASpan { start: 0u64, end: 0u64 }, false) };
+    let p = av_ws(src, obj.start + 1u64, obj.end);
+    let mut_p = p;
+    let k = 0u64;
+    while mut_p < obj.end {
+        if src[mut_p] == 125u8 { break };
+        if src[mut_p] != 34u8 { break };
+        let ks = mut_p + 1u64;
+        let ke = av_skip_str(src, mut_p, obj.end) - 1u64;
+        mut_p = av_ws(src, ke + 1u64, obj.end);
+        if mut_p >= obj.end || src[mut_p] != 58u8 { break };
+        let vs = av_ws(src, mut_p + 1u64, obj.end);
+        let ve = av_skip_val(src, vs, obj.end);
+        if k == i { return (ASpan { start: ks, end: ke }, ASpan { start: vs, end: ve }, true) };
+        k = k + 1u64;
+        mut_p = av_ws(src, ve, obj.end);
+        if mut_p < obj.end && src[mut_p] == 44u8 { mut_p = av_ws(src, mut_p + 1u64, obj.end) } else { break }
+    };
+    (ASpan { start: 0u64, end: 0u64 }, ASpan { start: 0u64, end: 0u64 }, false)
+}
+
+@inline(never)
+priv fn parse_hex_bytes(text: [u8]) -> Rgb {
+    let s = 0u64;
+    let e = text.len();
+    let mut_s = s;
+    let mut_e = e;
+    while mut_s < mut_e && sim_ui_core.is_space_byte(text[mut_s]) { mut_s = mut_s + 1u64 };
+    while mut_e > mut_s && sim_ui_core.is_space_byte(text[mut_e - 1u64]) { mut_e = mut_e - 1u64 };
+    if mut_s < mut_e && text[mut_s] == 35u8 { mut_s = mut_s + 1u64 };
+    let len = mut_e - mut_s;
+    if len == 3u64 {
+        let r1 = a_hex(text[mut_s]);
+        let g1 = a_hex(text[mut_s + 1u64]);
+        let b1 = a_hex(text[mut_s + 2u64]);
+        if r1 < 0i64 || g1 < 0i64 || b1 < 0i64 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } };
+        return Rgb { has: true, r: (r1 * 17i64).to_f64(), g: (g1 * 17i64).to_f64(), b: (b1 * 17i64).to_f64() };
+    };
+    if len != 6u64 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } };
+    let rhi = a_hex(text[mut_s]);
+    let rlo = a_hex(text[mut_s + 1u64]);
+    let ghi = a_hex(text[mut_s + 2u64]);
+    let glo = a_hex(text[mut_s + 3u64]);
+    let bhi = a_hex(text[mut_s + 4u64]);
+    let blo = a_hex(text[mut_s + 5u64]);
+    if rhi < 0i64 || rlo < 0i64 || ghi < 0i64 || glo < 0i64 || bhi < 0i64 || blo < 0i64 {
+        return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 }
+    };
+    Rgb { has: true, r: (rhi * 16i64 + rlo).to_f64(), g: (ghi * 16i64 + glo).to_f64(), b: (bhi * 16i64 + blo).to_f64() }
+}
+
+@inline(never)
+priv fn a_color(src: [u8], v: ASpan) -> Rgb {
+    if a_is_str(src, v) {
+        let tmp = Vec.new<u8>();
+        a_decode_range(src, v.start + 1u64, v.end - 1u64, mut tmp);
+        return parse_hex_bytes(tmp.view_of());
+    };
+    if a_is_arr(src, v) {
         let r = -1.0;
         let g = -1.0;
         let b = -1.0;
-        let idx = 0u64;
-        ap_ws(mut p);
-        if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } };
-        while p.at < p.src.len() {
-            ap_ws(mut p);
-            let val = ap_number(mut p);
-            if val is .Some(n) {
-                if idx == 0u64 { r = n }
-                else if idx == 1u64 { g = n }
-                else if idx == 2u64 { b = n }
-            } else {
-                ap_skip(mut p)
-            };
-            idx = idx + 1u64;
-            ap_ws(mut p);
-            if p.at >= p.src.len() { break };
-            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
-            else if p.src[p.at] == 93u8 { p.at = p.at + 1u64; break }
-            else { break }
+        let n = a_arr_len(src, v);
+        let lim = if n > 3u64 { 3u64 } else { n };
+        for i in 0..lim {
+            let it = a_arr_item(src, v, i);
+            if it is .Some(iv) {
+                if a_is_num(src, iv) {
+                    let nv = sim_ui_core.parse_dec_bytes(src, iv.start, iv.end) ?? 0.0;
+                    if i == 0u64 { r = nv } else if i == 1u64 { g = nv } else { b = nv };
+                }
+            }
         };
         if r < 0.0 || g < 0.0 || b < 0.0 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } };
-        return Rgb { has: true, r: r, g: g, b: b }
+        return Rgb { has: true, r: r, g: g, b: b };
     };
-    ap_skip(mut p);
     Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 }
 }
 
-fn ap_control(mut p: AP) -> Control {
-    let label = "";
-    let role = "";
+@inline(never)
+priv fn a_str_into(src: [u8], v: ASpan, mut out: Vec<u8>) {
+    out.clear();
+    if a_is_str(src, v) { a_decode_range(src, v.start + 1u64, v.end - 1u64, mut out) }
+}
+
+@inline(never)
+priv fn a_opt_num(src: [u8], v: ASpan, cur: f64) -> f64 {
+    if a_is_num(src, v) {
+        let n = sim_ui_core.parse_dec_bytes(src, v.start, v.end);
+        if n is .Some(x) { return x }
+    };
+    cur
+}
+
+@inline(never)
+priv fn a_control(src: [u8], v: ASpan) -> Control {
+    let label = Vec.new<u8>();
+    let role = Vec.new<u8>();
     let x = 0.0;
     let y = 0.0;
     let w = 0.0;
@@ -223,78 +334,55 @@ fn ap_control(mut p: AP) -> Control {
     let disabled = false;
     let fg = Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 };
     let bg = Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 };
-    ap_ws(mut p);
-    if p.at >= p.src.len() || p.src[p.at] != 123u8 {
-        ap_skip(mut p);
-        return Control { label: label, role: role, x: x, y: y, w: w, h: h,
-            disabled: disabled, has_contrast: false, fg: fg, bg: bg }
+    if a_is_obj(src, v) {
+        let mut_v = av_ws(src, v.start + 1u64, v.end);
+        while mut_v < v.end {
+            mut_v = av_ws(src, mut_v, v.end);
+            if mut_v >= v.end || src[mut_v] == 125u8 { break };
+            if src[mut_v] != 34u8 { break };
+            let ks = mut_v + 1u64;
+            let ke = av_skip_str(src, mut_v, v.end) - 1u64;
+            mut_v = av_ws(src, ke + 1u64, v.end);
+            if mut_v >= v.end || src[mut_v] != 58u8 { break };
+            let vs = av_ws(src, mut_v + 1u64, v.end);
+            let ve = av_skip_val(src, vs, v.end);
+            let fv = ASpan { start: vs, end: ve };
+            if a_key_eq(src, ks, ke, "label") {
+                if a_is_str(src, fv) { a_str_into(src, fv, mut label) }
+            } else if a_key_eq(src, ks, ke, "role") {
+                if a_is_str(src, fv) { a_str_into(src, fv, mut role) }
+            } else if a_key_eq(src, ks, ke, "x") {
+                if a_is_num(src, fv) { x = sim_ui_core.parse_dec_bytes(src, vs, ve) ?? x }
+            } else if a_key_eq(src, ks, ke, "y") {
+                if a_is_num(src, fv) { y = sim_ui_core.parse_dec_bytes(src, vs, ve) ?? y }
+            } else if a_key_eq(src, ks, ke, "width") {
+                if a_is_num(src, fv) { w = sim_ui_core.parse_dec_bytes(src, vs, ve) ?? w }
+            } else if a_key_eq(src, ks, ke, "height") {
+                if a_is_num(src, fv) { h = sim_ui_core.parse_dec_bytes(src, vs, ve) ?? h }
+            } else if a_key_eq(src, ks, ke, "disabled") {
+                if a_true(src, fv) { disabled = true } else if a_false(src, fv) { disabled = false };
+            } else if a_key_eq(src, ks, ke, "foreground") || a_key_eq(src, ks, ke, "fg") {
+                let c = a_color(src, fv);
+                if c.has { fg = c };
+            } else if a_key_eq(src, ks, ke, "background") || a_key_eq(src, ks, ke, "bg") {
+                let c = a_color(src, fv);
+                if c.has { bg = c };
+            };
+            mut_v = av_ws(src, ve, v.end);
+            if mut_v < v.end && src[mut_v] == 44u8 { mut_v = mut_v + 1u64 }
+        }
     };
-    p.at = p.at + 1u64;
-    ap_ws(mut p);
-    if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64 };
-    while p.at < p.src.len() {
-        ap_ws(mut p);
-        if p.at >= p.src.len() { break };
-        if p.src[p.at] == 125u8 { p.at = p.at + 1u64; break };
-        if p.src[p.at] != 34u8 { break };
-        let key = ap_quoted(mut p);
-        ap_ws(mut p);
-        if p.at >= p.src.len() || p.src[p.at] != 58u8 { break };
-        p.at = p.at + 1u64;
-        ap_ws(mut p);
-        if p.at >= p.src.len() { break };
-        let c = p.src[p.at];
-        if key == "label" {
-            if c == 34u8 { label = ap_quoted(mut p) } else { ap_skip(mut p) }
-        } else if key == "role" {
-            if c == 34u8 { role = ap_quoted(mut p) } else { ap_skip(mut p) }
-        } else if key == "x" {
-            let v = ap_number(mut p);
-            if v is .Some(n) { x = n }
-        } else if key == "y" {
-            let v = ap_number(mut p);
-            if v is .Some(n) { y = n }
-        } else if key == "width" {
-            let v = ap_number(mut p);
-            if v is .Some(n) { w = n }
-        } else if key == "height" {
-            let v = ap_number(mut p);
-            if v is .Some(n) { h = n }
-        } else if key == "disabled" {
-            let v = ap_bool(mut p);
-            if v is .Some(b) { disabled = b } else { ap_skip(mut p) }
-        } else if key == "foreground" || key == "fg" {
-            let fg_parsed = ap_color(mut p);
-            if fg_parsed.has { fg = fg_parsed }
-        } else if key == "background" || key == "bg" {
-            let bg_parsed = ap_color(mut p);
-            if bg_parsed.has { bg = bg_parsed }
-        } else {
-            ap_skip(mut p)
-        };
-        ap_ws(mut p);
-        if p.at < p.src.len() && p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
-    };
-    Control { label: label, role: role, x: x, y: y, w: w, h: h,
-        disabled: disabled, has_contrast: fg.has && bg.has, fg: fg, bg: bg }
+    Control { label: label, role: role, x: x, y: y, w: w, h: h, disabled: disabled,
+        has_contrast: fg.has && bg.has, fg: fg, bg: bg }
 }
 
-fn ap_controls(mut p: AP, mut list: Vec<Control>) {
-    ap_ws(mut p);
-    if p.at >= p.src.len() || p.src[p.at] != 91u8 { ap_skip(mut p); return };
-    p.at = p.at + 1u64;
-    ap_ws(mut p);
-    if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; return };
-    while p.at < p.src.len() {
-        ap_ws(mut p);
-        if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; break };
-        if p.at >= p.src.len() { break };
-        let item = ap_control(mut p);
-        list.push(item);
-        ap_ws(mut p);
-        if p.at < p.src.len() && p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
-        else if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; break }
-        else { break }
+@inline(never)
+priv fn a_controls(src: [u8], v: ASpan, mut list: Vec<Control>) {
+    if !a_is_arr(src, v) { return };
+    let n = a_arr_len(src, v);
+    for i in 0..n {
+        let it = a_arr_item(src, v, i);
+        if it is .Some(iv) { list.push(a_control(src, iv)) }
     }
 }
 
@@ -303,165 +391,95 @@ struct AuditDoc {
     width: f64,
     height: f64,
     scale: f64,
-    platform: str,
-    os: str,
-    runtime: str,
+    platform: Vec<u8>,
+    os: Vec<u8>,
+    runtime: Vec<u8>,
     android: bool,
 }
 
-fn parse_audit_doc(json: [u8]) -> AuditDoc {
-    let doc = AuditDoc {
-        controls: Vec.new<Control>(),
-        width: 0.0,
-        height: 0.0,
-        scale: 1.0,
-        platform: "",
-        os: "",
-        runtime: "",
-        android: false,
-    };
-    let p = AP { src: json, at: 0u64 };
-    ap_ws(mut p);
-    if p.at >= json.len() { return doc };
-    if json[p.at] == 91u8 {
-        ap_controls(mut p, mut doc.controls);
-        return doc
-    };
-    if json[p.at] != 123u8 { ap_skip(mut p); return doc };
-    p.at = p.at + 1u64;
-    ap_ws(mut p);
-    if p.at < json.len() && json[p.at] == 125u8 { p.at = p.at + 1u64; return doc };
+@inline(never)
+priv fn parse_viewport(src: [u8], v: ASpan, mut doc: AuditDoc) {
+    doc.width = 0.0; doc.height = 0.0; doc.scale = 1.0;
+    let mut_p = av_ws(src, v.start + 1u64, v.end);
+    while mut_p < v.end {
+        mut_p = av_ws(src, mut_p, v.end);
+        if mut_p >= v.end || src[mut_p] == 125u8 { break };
+        if src[mut_p] != 34u8 { break };
+        let ks = mut_p + 1u64;
+        let ke = av_skip_str(src, mut_p, v.end) - 1u64;
+        mut_p = av_ws(src, ke + 1u64, v.end);
+        if mut_p >= v.end || src[mut_p] != 58u8 { break };
+        let vs = av_ws(src, mut_p + 1u64, v.end);
+        let ve = av_skip_val(src, vs, v.end);
+        if a_key_eq(src, ks, ke, "width") { doc.width = a_opt_num(src, ASpan { start: vs, end: ve }, doc.width) }
+        else if a_key_eq(src, ks, ke, "height") { doc.height = a_opt_num(src, ASpan { start: vs, end: ve }, doc.height) }
+        else if a_key_eq(src, ks, ke, "scale") { doc.scale = a_opt_num(src, ASpan { start: vs, end: ve }, doc.scale) };
+        mut_p = av_ws(src, ve, v.end);
+        if mut_p < v.end && src[mut_p] == 44u8 { mut_p = mut_p + 1u64 }
+    }
+}
+
+@inline(never)
+priv fn parse_audit_doc(json: [u8]) -> AuditDoc {
+    let doc = AuditDoc { controls: Vec.new<Control>(), width: 0.0, height: 0.0, scale: 1.0,
+        platform: Vec.new<u8>(), os: Vec.new<u8>(), runtime: Vec.new<u8>(), android: false };
+    let rr = a_root(json);
+    if rr is .None { return doc };
+    let root = rr.unwrap_or(ASpan { start: 0u64, end: 0u64 });
+    if a_is_arr(json, root) { a_controls(json, root, mut doc.controls); return doc };
+    if !a_is_obj(json, root) { return doc };
     let has_viewport = false;
-    while p.at < json.len() {
-        ap_ws(mut p);
-        if p.at >= json.len() { break };
-        if json[p.at] == 125u8 { p.at = p.at + 1u64; break };
-        if json[p.at] != 34u8 { break };
-        let key = ap_quoted(mut p);
-        ap_ws(mut p);
-        if p.at >= json.len() || json[p.at] != 58u8 { break };
-        p.at = p.at + 1u64;
-        ap_ws(mut p);
-        if p.at >= json.len() { break };
-        if key == "controls" {
-            ap_controls(mut p, mut doc.controls)
-        } else if key == "viewport" {
-            if json[p.at] == 123u8 {
+    let mut_p = av_ws(json, root.start + 1u64, root.end);
+    while mut_p < root.end {
+        mut_p = av_ws(json, mut_p, root.end);
+        if mut_p >= root.end || json[mut_p] == 125u8 { break };
+        if json[mut_p] != 34u8 { break };
+        let ks = mut_p + 1u64;
+        let ke = av_skip_str(json, mut_p, root.end) - 1u64;
+        mut_p = av_ws(json, ke + 1u64, root.end);
+        if mut_p >= root.end || json[mut_p] != 58u8 { break };
+        let vs = av_ws(json, mut_p + 1u64, root.end);
+        let ve = av_skip_val(json, vs, root.end);
+        let fv = ASpan { start: vs, end: ve };
+        if a_key_eq(json, ks, ke, "controls") { a_controls(json, fv, mut doc.controls) }
+        else if a_key_eq(json, ks, ke, "viewport") {
+            if a_is_obj(json, fv) {
                 has_viewport = true;
-                doc.width = 0.0;
-                doc.height = 0.0;
-                doc.scale = 1.0;
-                p.at = p.at + 1u64;
-                ap_ws(mut p);
-                if p.at < json.len() && json[p.at] == 125u8 { p.at = p.at + 1u64 }
-                else {
-                    while p.at < json.len() {
-                        ap_ws(mut p);
-                        if p.at >= json.len() { break };
-                        if json[p.at] == 125u8 { p.at = p.at + 1u64; break };
-                        if json[p.at] != 34u8 { break };
-                        let vkey = ap_quoted(mut p);
-                        ap_ws(mut p);
-                        if p.at >= json.len() || json[p.at] != 58u8 { break };
-                        p.at = p.at + 1u64;
-                        if vkey == "width" {
-                            let v = ap_number(mut p);
-                            if v is .Some(n) { doc.width = n }
-                        } else if vkey == "height" {
-                            let v = ap_number(mut p);
-                            if v is .Some(n) { doc.height = n }
-                        } else if vkey == "scale" {
-                            let v = ap_number(mut p);
-                            if v is .Some(n) { doc.scale = n }
-                        } else { ap_skip(mut p) };
-                        ap_ws(mut p);
-                        if p.at < json.len() && json[p.at] == 44u8 { p.at = p.at + 1u64 }
-                    }
-                }
-            } else { ap_skip(mut p) }
-        } else if key == "width" {
-            let v = ap_number(mut p);
-            if !has_viewport && v is .Some(n) { doc.width = n }
-        } else if key == "height" {
-            let v = ap_number(mut p);
-            if !has_viewport && v is .Some(n) { doc.height = n }
-        } else if key == "scale" {
-            let v = ap_number(mut p);
-            if !has_viewport && v is .Some(n) { doc.scale = n }
-        } else if key == "platform" {
-            if json[p.at] == 34u8 { doc.platform = ap_quoted(mut p) } else { ap_skip(mut p) }
-        } else if key == "os" {
-            if json[p.at] == 34u8 { doc.os = ap_quoted(mut p) } else { ap_skip(mut p) }
-        } else if key == "runtime" {
-            if json[p.at] == 34u8 { doc.runtime = ap_quoted(mut p) } else { ap_skip(mut p) }
-        } else if key == "android" {
-            let v = ap_bool(mut p);
-            if v is .Some(b) { doc.android = b } else { ap_skip(mut p) }
-        } else {
-            ap_skip(mut p)
-        };
-        ap_ws(mut p);
-        if p.at < json.len() && json[p.at] == 44u8 { p.at = p.at + 1u64 }
+                parse_viewport(json, fv, mut doc)
+            }
+        } else if a_key_eq(json, ks, ke, "width") { if !has_viewport { doc.width = a_opt_num(json, fv, doc.width) } }
+        else if a_key_eq(json, ks, ke, "height") { if !has_viewport { doc.height = a_opt_num(json, fv, doc.height) } }
+        else if a_key_eq(json, ks, ke, "scale") { if !has_viewport { doc.scale = a_opt_num(json, fv, doc.scale) } }
+        else if a_key_eq(json, ks, ke, "platform") { a_str_into(json, fv, mut doc.platform) }
+        else if a_key_eq(json, ks, ke, "os") { a_str_into(json, fv, mut doc.os) }
+        else if a_key_eq(json, ks, ke, "runtime") { a_str_into(json, fv, mut doc.runtime) }
+        else if a_key_eq(json, ks, ke, "android") { if a_true(json, fv) { doc.android = true } else if a_false(json, fv) { doc.android = false } };
+        mut_p = av_ws(json, ve, root.end);
+        if mut_p < root.end && json[mut_p] == 44u8 { mut_p = mut_p + 1u64 }
     };
     doc
 }
 
-fn hex_nibble(b: u8) -> i64 {
-    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i64() }
-    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i64() }
-    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i64() }
-    else { -1i64 }
-}
-
-fn parse_hex_rgb(text: str) -> Rgb {
-    let start = 0u64;
-    let end = text.len();
-    while start < end && sim_ui_core.is_space_byte(text.byte(start)) { start = start + 1u64 };
-    while end > start && sim_ui_core.is_space_byte(text.byte(end - 1u64)) { end = end - 1u64 };
-    if start < end && text.byte(start) == 35u8 { start = start + 1u64 };
-    let len = end - start;
-    if len == 3u64 {
-        let r1 = hex_nibble(text.byte(start));
-        let g1 = hex_nibble(text.byte(start + 1u64));
-        let b1 = hex_nibble(text.byte(start + 2u64));
-        if r1 < 0i64 || g1 < 0i64 || b1 < 0i64 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } }
-        return Rgb {
-            has: true,
-            r: (r1 * 17i64).to_f64(),
-            g: (g1 * 17i64).to_f64(),
-            b: (b1 * 17i64).to_f64(),
-        }
-    }
-    if len != 6u64 { return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 } }
-    let rhi = hex_nibble(text.byte(start));
-    let rlo = hex_nibble(text.byte(start + 1u64));
-    let ghi = hex_nibble(text.byte(start + 2u64));
-    let glo = hex_nibble(text.byte(start + 3u64));
-    let bhi = hex_nibble(text.byte(start + 4u64));
-    let blo = hex_nibble(text.byte(start + 5u64));
-    if rhi < 0i64 || rlo < 0i64 || ghi < 0i64 || glo < 0i64 || bhi < 0i64 || blo < 0i64 {
-        return Rgb { has: false, r: 0.0, g: 0.0, b: 0.0 }
-    }
-    Rgb {
-        has: true,
-        r: (rhi * 16i64 + rlo).to_f64(),
-        g: (ghi * 16i64 + glo).to_f64(),
-        b: (bhi * 16i64 + blo).to_f64(),
-    }
-}
-
 // ---- WCAG relative luminance and contrast --------------------------------
-
-fn srgb_linear(channel: f64) -> f64 {
+@inline(never)
+priv fn srgb_linear(channel: f64) -> f64 {
     let c = sim_ui_core.clamp_f(channel / 255.0, 0.0, 1.0);
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
 }
 
-fn luminance_impl(r: f64, g: f64, b: f64) -> f64 {
+@inline(never)
+priv fn srgb_linear_norm(channel: f64) -> f64 {
+    let c = sim_ui_core.clamp_f(channel, 0.0, 1.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+@inline(never)
+priv fn luminance_impl(r: f64, g: f64, b: f64) -> f64 {
     0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
 }
 
-fn contrast_impl(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+@inline(never)
+priv fn contrast_impl(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
     let l1 = luminance_impl(r1, g1, b1);
     let l2 = luminance_impl(r2, g2, b2);
     let hi = sim_ui_core.max_f(l1, l2);
@@ -469,7 +487,8 @@ fn contrast_impl(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn level_text(ratio: f64) -> str {
+@inline(never)
+priv fn level_text(ratio: f64) -> str {
     if ratio >= 7.0 { "AAA" }
     else if ratio >= 4.5 { "AA" }
     else if ratio >= 3.0 { "AA-large" }
@@ -477,176 +496,114 @@ fn level_text(ratio: f64) -> str {
 }
 
 @export("relative_luminance")
-pub fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
-    luminance_impl(r, g, b)
-}
-
+pub fn relative_luminance(r: f64, g: f64, b: f64) -> f64 { luminance_impl(r, g, b) }
 @export("relative_luminance_u8")
-pub fn relative_luminance_u8(r: u64, g: u64, b: u64) -> f64 {
-    luminance_impl(r.to_f64(), g.to_f64(), b.to_f64())
-}
-
+pub fn relative_luminance_u8(r: u64, g: u64, b: u64) -> f64 { luminance_impl(r.to_f64(), g.to_f64(), b.to_f64()) }
 @export("luminance")
-pub fn luminance(r: f64, g: f64, b: f64) -> f64 {
-    luminance_impl(r, g, b)
-}
-
+pub fn luminance(r: f64, g: f64, b: f64) -> f64 { luminance_impl(r, g, b) }
 @export("contrast_ratio")
-pub fn contrast_ratio(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
-    contrast_impl(r1, g1, b1, r2, g2, b2)
-}
-
+pub fn contrast_ratio(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 { contrast_impl(r1, g1, b1, r2, g2, b2) }
 @export("contrast_ratio_u8")
 pub fn contrast_ratio_u8(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
     contrast_impl(r1.to_f64(), g1.to_f64(), b1.to_f64(), r2.to_f64(), g2.to_f64(), b2.to_f64())
 }
-
 @export("wcag_contrast")
-pub fn wcag_contrast(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
-    contrast_impl(r1, g1, b1, r2, g2, b2)
-}
-
+pub fn wcag_contrast(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 { contrast_impl(r1, g1, b1, r2, g2, b2) }
 @export("contrast_level")
-pub fn contrast_level(ratio: f64, mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(level_text(ratio), mut out)
-}
-
+pub fn contrast_level(ratio: f64, mut out: [u8]) -> u32 { sim_ui_core.bm_write_vec(mut out, level_text(ratio)) }
 @export("wcag_level")
-pub fn wcag_level(ratio: f64, mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(level_text(ratio), mut out)
-}
-
+pub fn wcag_level(ratio: f64, mut out: [u8]) -> u32 { sim_ui_core.bm_write_vec(mut out, level_text(ratio)) }
 @export("contrast_aa")
 pub fn contrast_aa(ratio: f64) -> bool { ratio >= 4.5 }
-
 @export("contrast_aaa")
 pub fn contrast_aaa(ratio: f64) -> bool { ratio >= 7.0 }
 
-fn contrast_json(ratio: f64) -> str {
-    let s = "{\"ratio\":";
-    sim_ui_core.append_f64(mut s, sim_ui_core.round_places(ratio, 4u64));
-    sim_ui_core.s_push(mut s, ",\"aa\":");
-    sim_ui_core.append_bool(mut s, ratio >= 4.5);
-    sim_ui_core.s_push(mut s, ",\"aaa\":");
-    sim_ui_core.append_bool(mut s, ratio >= 7.0);
-    sim_ui_core.s_push(mut s, ",\"level\":");
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(level_text(ratio)));
-    sim_ui_core.s_push(mut s, "}");
-    s
+@inline(never)
+priv fn emit_contrast_fields(mut b: std.bytes.Bytes, ratio: f64) {
+    sim_ui_core.bm_bytes(mut b, ",\"aa\":"); sim_ui_core.bm_bool(mut b, ratio >= 4.5);
+    sim_ui_core.bm_bytes(mut b, ",\"aaa\":"); sim_ui_core.bm_bool(mut b, ratio >= 7.0);
+    sim_ui_core.bm_bytes(mut b, ",\"level\":"); sim_ui_core.bm_json_str(mut b, level_text(ratio));
 }
 
 @export("contrast_check")
 pub fn contrast_check(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64, mut out: [u8]) -> u32 {
     let ratio = contrast_impl(r1, g1, b1, r2, g2, b2);
-    sim_ui_core.write_str(contrast_json(ratio), mut out)
-}
-
-fn bytes_str(data: [u8]) -> str {
-    std.text.from_utf8_slice(data) ?? ""
+    let b = std.bytes.Bytes.new();
+    sim_ui_core.bm_bytes(mut b, "{\"ratio\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round_places(ratio, 4u64));
+    emit_contrast_fields(mut b, ratio);
+    sim_ui_core.bm_push(mut b, 125u8);
+    sim_ui_core.bm_write(mut out, b)
 }
 
 @export("contrast_hex")
 pub fn contrast_hex(fg: [u8], bg: [u8], mut out: [u8]) -> u32 {
-    let a = parse_hex_rgb(bytes_str(fg));
-    let b = parse_hex_rgb(bytes_str(bg));
-    if !a.has || !b.has {
-        return sim_ui_core.write_str("{\"valid\":false,\"ratio\":0,\"aa\":false,\"aaa\":false,\"level\":\"fail\"}", mut out)
-    }
-    let ratio = contrast_impl(a.r, a.g, a.b, b.r, b.g, b.b);
-    let s = "{\"valid\":true,\"ratio\":";
-    sim_ui_core.append_f64(mut s, sim_ui_core.round_places(ratio, 4u64));
-    sim_ui_core.s_push(mut s, ",\"aa\":");
-    sim_ui_core.append_bool(mut s, ratio >= 4.5);
-    sim_ui_core.s_push(mut s, ",\"aaa\":");
-    sim_ui_core.append_bool(mut s, ratio >= 7.0);
-    sim_ui_core.s_push(mut s, ",\"level\":");
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(level_text(ratio)));
-    sim_ui_core.s_push(mut s, "}");
-    sim_ui_core.write_str(s, mut out)
+    let a = parse_hex_bytes(fg);
+    let c = parse_hex_bytes(bg);
+    if !a.has || !c.has {
+        return sim_ui_core.bm_write_vec(mut out, "{\"valid\":false,\"ratio\":0,\"aa\":false,\"aaa\":false,\"level\":\"fail\"}")
+    };
+    let ratio = contrast_impl(a.r, a.g, a.b, c.r, c.g, c.b);
+    let b = std.bytes.Bytes.new();
+    sim_ui_core.bm_bytes(mut b, "{\"valid\":true,\"ratio\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round_places(ratio, 4u64));
+    emit_contrast_fields(mut b, ratio);
+    sim_ui_core.bm_push(mut b, 125u8);
+    sim_ui_core.bm_write(mut out, b)
 }
 
 @export("hex_to_rgb")
 pub fn hex_to_rgb(hex: [u8], mut out: [u8]) -> u32 {
-    let c = parse_hex_rgb(bytes_str(hex));
-    if !c.has { return sim_ui_core.write_str("null", mut out) }
-    let s = "[";
-    sim_ui_core.append_f64(mut s, c.r);
-    sim_ui_core.s_push(mut s, ",");
-    sim_ui_core.append_f64(mut s, c.g);
-    sim_ui_core.s_push(mut s, ",");
-    sim_ui_core.append_f64(mut s, c.b);
-    sim_ui_core.s_push(mut s, "]");
-    sim_ui_core.write_str(s, mut out)
+    let c = parse_hex_bytes(hex);
+    if !c.has { return sim_ui_core.bm_write_vec(mut out, "null") };
+    let b = std.bytes.Bytes.new();
+    sim_ui_core.bm_push(mut b, 91u8);
+    sim_ui_core.bm_f64(mut b, c.r); sim_ui_core.bm_push(mut b, 44u8);
+    sim_ui_core.bm_f64(mut b, c.g); sim_ui_core.bm_push(mut b, 44u8);
+    sim_ui_core.bm_f64(mut b, c.b); sim_ui_core.bm_push(mut b, 93u8);
+    sim_ui_core.bm_write(mut out, b)
 }
 
 // ---- Accessibility tree audit ---------------------------------------------
-
-fn bounds_json(x: f64, y: f64, w: f64, h: f64) -> str {
-    let s = "{\"x\":";
-    sim_ui_core.append_f64(mut s, sim_ui_core.round2(x));
-    sim_ui_core.s_push(mut s, ",\"y\":");
-    sim_ui_core.append_f64(mut s, sim_ui_core.round2(y));
-    sim_ui_core.s_push(mut s, ",\"width\":");
-    sim_ui_core.append_f64(mut s, sim_ui_core.round2(w));
-    sim_ui_core.s_push(mut s, ",\"height\":");
-    sim_ui_core.append_f64(mut s, sim_ui_core.round2(h));
-    sim_ui_core.s_push(mut s, "}");
-    s
+@inline(never)
+priv fn bounds_into(mut b: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64) {
+    sim_ui_core.bm_bytes(mut b, "{\"x\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round2(x));
+    sim_ui_core.bm_bytes(mut b, ",\"y\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round2(y));
+    sim_ui_core.bm_bytes(mut b, ",\"width\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round2(w));
+    sim_ui_core.bm_bytes(mut b, ",\"height\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round2(h));
+    sim_ui_core.bm_push(mut b, 125u8);
 }
 
-fn issue_open(kind: str, index: u64, label: str, role: str,
-              x: f64, y: f64, w: f64, h: f64) -> str {
-    let s = "{\"type\":";
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(kind));
-    sim_ui_core.s_push(mut s, ",\"index\":");
-    sim_ui_core.append_u64(mut s, index);
-    sim_ui_core.s_push(mut s, ",\"label\":");
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(label));
+@inline(never)
+priv fn label_blank(data: [u8]) -> bool {
+    for i in 0..data.len() {
+        if !sim_ui_core.is_space_byte(data[i]) { return false }
+    };
+    true
+}
+
+@inline(never)
+priv fn issue_open(mut iss: std.bytes.Bytes, count: u64, kind: str, index: u64, label: [u8], role: [u8], x: f64, y: f64, w: f64, h: f64) {
+    if count > 0u64 { sim_ui_core.bm_push(mut iss, 44u8) };
+    sim_ui_core.bm_bytes(mut iss, "{\"type\":"); sim_ui_core.bm_json_str(mut iss, kind);
+    sim_ui_core.bm_bytes(mut iss, ",\"index\":"); sim_ui_core.bm_u64(mut iss, index);
+    sim_ui_core.bm_bytes(mut iss, ",\"label\":"); sim_ui_core.bm_json_bytes(mut iss, label);
     if role.len() > 0u64 {
-        sim_ui_core.s_push(mut s, ",\"role\":");
-        sim_ui_core.s_push(mut s, sim_ui_core.json_escape(role));
-    }
-    sim_ui_core.s_push(mut s, ",\"bounds\":");
-    sim_ui_core.s_push(mut s, bounds_json(x, y, w, h));
-    s
+        sim_ui_core.bm_bytes(mut iss, ",\"role\":"); sim_ui_core.bm_json_bytes(mut iss, role);
+    };
+    sim_ui_core.bm_bytes(mut iss, ",\"bounds\":");
+    bounds_into(mut iss, x, y, w, h);
 }
 
-fn push_issue(mut list: str, issue: str, count: u64) -> u64 {
-    if count > 0u64 { sim_ui_core.s_push(mut list, ",") };
-    sim_ui_core.s_push(mut list, issue);
-    count + 1u64
-}
-
-fn str_contains(hay: str, needle: str) -> bool {
-    if needle.len() == 0u64 { return true }
-    if needle.len() > hay.len() { return false }
-    let i = 0u64;
-    while i + needle.len() <= hay.len() {
-        let matched = for j in 0..needle.len() {
-            if hay.byte(i + j) != needle.byte(j) { break false }
-        } else { true };
-        if matched { return true }
-        i = i + 1u64;
-    }
-    false
-}
-
-fn lower_copy(input: str) -> str {
-    let v = Vec.new<u8>();
-    for i in 0..input.len() { sim_ui_core.vp_u8(mut v, sim_ui_core.ascii_lower_byte(input.byte(i))) };
-    std.text.from_utf8_slice(v.view_of()) ?? ""
-}
-
-fn audit_build(controls: Vec<Control>, width_in: f64, height_in: f64, scale_in: f64, android: bool) -> str {
+@inline(never)
+priv fn audit_build(controls: Vec<Control>, width_in: f64, height_in: f64, scale_in: f64, android: bool, mut out: [u8]) -> u32 {
     let width = if sim_ui_core.is_finite(width_in) { width_in } else { 0.0 };
     let height = if sim_ui_core.is_finite(height_in) { height_in } else { 0.0 };
     let scale = if sim_ui_core.is_finite(scale_in) && scale_in != 0.0 { scale_in } else { 1.0 };
-    let threshold = if android { 48.0 } else { 44.0 };
-    let threshold_u64 = if android { 48u64 } else { 44u64 };
-    let unit = if android { "dp" } else { "pt" };
-    let platform = if android { "android" } else { "ios" };
+    let threshold: f64 = if android { 48.0 } else { 44.0 };
+    let threshold_u64: u64 = if android { 48u64 } else { 44u64 };
+    let unit: [u8] = if android { "dp" } else { "pt" };
+    let platform: [u8] = if android { "android" } else { "ios" };
     let min_pixels = sim_ui_core.round2(threshold * scale);
-    let issues = "";
+    let iss = std.bytes.Bytes.new();
     let issue_count = 0u64;
     let missing_labels = 0u64;
     let undersized = 0u64;
@@ -657,242 +614,181 @@ fn audit_build(controls: Vec<Control>, width_in: f64, height_in: f64, scale_in: 
     let duplicates = 0u64;
     let low_contrast = 0u64;
     let n = controls.len();
-
     for i in 0..n {
-        let label = controls[i].label;
-        let role = controls[i].role;
-        let x = controls[i].x;
-        let y = controls[i].y;
-        let w = controls[i].w;
-        let h = controls[i].h;
-        let disabled = controls[i].disabled;
-        if sim_ui_core.str_trim_empty(label) {
-            let issue = issue_open("missing-label", i, label, role, x, y, w, h);
-            sim_ui_core.s_push(mut issue, "}");
-            issue_count = push_issue(mut issues, issue, issue_count);
+        let c = controls[i];
+        if label_blank(c.label.view_of()) {
+            issue_open(mut iss, issue_count, "missing-label", i, c.label.view_of(), c.role.view_of(), c.x, c.y, c.w, c.h);
+            sim_ui_core.bm_push(mut iss, 125u8);
+            issue_count = issue_count + 1u64;
             missing_labels = missing_labels + 1u64;
-        }
-        if w <= 0.0 || h <= 0.0 {
-            let issue = issue_open("zero-size", i, label, role, x, y, w, h);
-            sim_ui_core.s_push(mut issue, "}");
-            issue_count = push_issue(mut issues, issue, issue_count);
+        };
+        if c.w <= 0.0 || c.h <= 0.0 {
+            issue_open(mut iss, issue_count, "zero-size", i, c.label.view_of(), c.role.view_of(), c.x, c.y, c.w, c.h);
+            sim_ui_core.bm_push(mut iss, 125u8);
+            issue_count = issue_count + 1u64;
             zero_size = zero_size + 1u64;
-        }
-        if !disabled && (w + 0.01 < min_pixels || h + 0.01 < min_pixels) {
-            let issue = issue_open("undersized", i, label, role, x, y, w, h);
-            sim_ui_core.s_push(mut issue, ",\"width\":");
-            sim_ui_core.append_f64(mut issue, sim_ui_core.round2(w));
-            sim_ui_core.s_push(mut issue, ",\"height\":");
-            sim_ui_core.append_f64(mut issue, sim_ui_core.round2(h));
-            sim_ui_core.s_push(mut issue, ",\"requiredPixels\":");
-            sim_ui_core.append_f64(mut issue, min_pixels);
-            sim_ui_core.s_push(mut issue, ",\"threshold\":");
-            sim_ui_core.append_u64(mut issue, threshold_u64);
-            sim_ui_core.s_push(mut issue, ",\"unit\":");
-            sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(unit));
-            sim_ui_core.s_push(mut issue, "}");
-            issue_count = push_issue(mut issues, issue, issue_count);
+        };
+        if !c.disabled && (c.w + 0.01 < min_pixels || c.h + 0.01 < min_pixels) {
+            issue_open(mut iss, issue_count, "undersized", i, c.label.view_of(), c.role.view_of(), c.x, c.y, c.w, c.h);
+            sim_ui_core.bm_bytes(mut iss, ",\"width\":"); sim_ui_core.bm_f64(mut iss, sim_ui_core.round2(c.w));
+            sim_ui_core.bm_bytes(mut iss, ",\"height\":"); sim_ui_core.bm_f64(mut iss, sim_ui_core.round2(c.h));
+            sim_ui_core.bm_bytes(mut iss, ",\"requiredPixels\":"); sim_ui_core.bm_f64(mut iss, min_pixels);
+            sim_ui_core.bm_bytes(mut iss, ",\"threshold\":"); sim_ui_core.bm_u64(mut iss, threshold_u64);
+            sim_ui_core.bm_bytes(mut iss, ",\"unit\":"); sim_ui_core.bm_json_bytes(mut iss, unit);
+            sim_ui_core.bm_push(mut iss, 125u8);
+            issue_count = issue_count + 1u64;
             undersized = undersized + 1u64;
-        }
+        };
         if width > 0.0 && height > 0.0 {
-            let right = x + w;
-            let bottom = y + h;
-            if right <= 0.0 || bottom <= 0.0 || x >= width || y >= height {
-                let issue = issue_open("offscreen", i, label, role, x, y, w, h);
-                sim_ui_core.s_push(mut issue, ",\"reason\":\"viewport\"}");
-                issue_count = push_issue(mut issues, issue, issue_count);
+            let right = c.x + c.w;
+            let bottom = c.y + c.h;
+            if right <= 0.0 || bottom <= 0.0 || c.x >= width || c.y >= height {
+                issue_open(mut iss, issue_count, "offscreen", i, c.label.view_of(), c.role.view_of(), c.x, c.y, c.w, c.h);
+                sim_ui_core.bm_bytes(mut iss, ",\"reason\":\"viewport\"}");
+                issue_count = issue_count + 1u64;
                 offscreen = offscreen + 1u64;
-            } else if x < 0.0 || y < 0.0 || right > width || bottom > height {
-                let issue = issue_open("offscreen", i, label, role, x, y, w, h);
-                sim_ui_core.s_push(mut issue, ",\"reason\":\"clipped\",\"partial\":true}");
-                issue_count = push_issue(mut issues, issue, issue_count);
+            } else if c.x < 0.0 || c.y < 0.0 || right > width || bottom > height {
+                issue_open(mut iss, issue_count, "offscreen", i, c.label.view_of(), c.role.view_of(), c.x, c.y, c.w, c.h);
+                sim_ui_core.bm_bytes(mut iss, ",\"reason\":\"clipped\",\"partial\":true}");
+                issue_count = issue_count + 1u64;
                 offscreen = offscreen + 1u64;
                 clipped = clipped + 1u64;
             }
-        }
-        if controls[i].has_contrast {
-            let ratio = contrast_impl(
-                controls[i].fg.r, controls[i].fg.g, controls[i].fg.b,
-                controls[i].bg.r, controls[i].bg.g, controls[i].bg.b,
-            );
+        };
+        if c.has_contrast {
+            let ratio = contrast_impl(c.fg.r, c.fg.g, c.fg.b, c.bg.r, c.bg.g, c.bg.b);
             if ratio < 4.5 {
-                let issue = issue_open("low-contrast", i, label, role, x, y, w, h);
-                sim_ui_core.s_push(mut issue, ",\"category\":\"contrast\",\"ratio\":");
-                sim_ui_core.append_f64(mut issue, sim_ui_core.round_places(ratio, 4u64));
-                sim_ui_core.s_push(mut issue, ",\"requiredAA\":4.5,\"requiredAAA\":7,\"level\":");
-                sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(level_text(ratio)));
-                sim_ui_core.s_push(mut issue, ",\"passesAA\":false,\"passesAAA\":false}");
-                issue_count = push_issue(mut issues, issue, issue_count);
+                issue_open(mut iss, issue_count, "low-contrast", i, c.label.view_of(), c.role.view_of(), c.x, c.y, c.w, c.h);
+                sim_ui_core.bm_bytes(mut iss, ",\"category\":\"contrast\",\"ratio\":");
+                sim_ui_core.bm_f64(mut iss, sim_ui_core.round_places(ratio, 4u64));
+                sim_ui_core.bm_bytes(mut iss, ",\"requiredAA\":4.5,\"requiredAAA\":7,\"level\":");
+                sim_ui_core.bm_json_str(mut iss, level_text(ratio));
+                sim_ui_core.bm_bytes(mut iss, ",\"passesAA\":false,\"passesAAA\":false}");
+                issue_count = issue_count + 1u64;
                 low_contrast = low_contrast + 1u64;
             }
         }
     };
-
     for i in 0..n {
-        if controls[i].disabled || controls[i].w <= 0.0 || controls[i].h <= 0.0 { continue };
+        let ci = controls[i];
+        if ci.disabled || ci.w <= 0.0 || ci.h <= 0.0 { continue };
         for j in i + 1u64..n {
-            if controls[j].disabled || controls[j].w <= 0.0 || controls[j].h <= 0.0 { continue };
-            let x1 = sim_ui_core.max_f(controls[i].x, controls[j].x);
-            let y1 = sim_ui_core.max_f(controls[i].y, controls[j].y);
-            let x2 = sim_ui_core.min_f(controls[i].x + controls[i].w, controls[j].x + controls[j].w);
-            let y2 = sim_ui_core.min_f(controls[i].y + controls[i].h, controls[j].y + controls[j].h);
+            let cj = controls[j];
+            if cj.disabled || cj.w <= 0.0 || cj.h <= 0.0 { continue };
+            let x1 = sim_ui_core.max_f(ci.x, cj.x);
+            let y1 = sim_ui_core.max_f(ci.y, cj.y);
+            let x2 = sim_ui_core.min_f(ci.x + ci.w, cj.x + cj.w);
+            let y2 = sim_ui_core.min_f(ci.y + ci.h, cj.y + cj.h);
             if x2 > x1 && y2 > y1 {
                 let area = (x2 - x1) * (y2 - y1);
-                let smaller = sim_ui_core.min_f(controls[i].w * controls[i].h, controls[j].w * controls[j].h);
+                let smaller = sim_ui_core.min_f(ci.w * ci.h, cj.w * cj.h);
                 let ratio = if smaller > 0.0 { sim_ui_core.round_places(area / smaller, 4u64) } else { 1.0 };
-                let issue = "{\"type\":\"overlap\",\"index\":";
-                sim_ui_core.append_u64(mut issue, i);
-                sim_ui_core.s_push(mut issue, ",\"otherIndex\":");
-                sim_ui_core.append_u64(mut issue, j);
-                sim_ui_core.s_push(mut issue, ",\"labels\":[");
-                sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(controls[i].label));
-                sim_ui_core.s_push(mut issue, ",");
-                sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(controls[j].label));
-                sim_ui_core.s_push(mut issue, "],\"bounds\":[");
-                sim_ui_core.s_push(mut issue, bounds_json(controls[i].x, controls[i].y, controls[i].w, controls[i].h));
-                sim_ui_core.s_push(mut issue, ",");
-                sim_ui_core.s_push(mut issue, bounds_json(controls[j].x, controls[j].y, controls[j].w, controls[j].h));
-                sim_ui_core.s_push(mut issue, "],\"overlap\":");
-                sim_ui_core.s_push(mut issue, bounds_json(x1, y1, x2 - x1, y2 - y1));
-                sim_ui_core.s_push(mut issue, ",\"overlapRatio\":");
-                sim_ui_core.append_f64(mut issue, ratio);
-                sim_ui_core.s_push(mut issue, "}");
-                issue_count = push_issue(mut issues, issue, issue_count);
+                if issue_count > 0u64 { sim_ui_core.bm_push(mut iss, 44u8) };
+                sim_ui_core.bm_bytes(mut iss, "{\"type\":\"overlap\",\"index\":"); sim_ui_core.bm_u64(mut iss, i);
+                sim_ui_core.bm_bytes(mut iss, ",\"otherIndex\":"); sim_ui_core.bm_u64(mut iss, j);
+                sim_ui_core.bm_bytes(mut iss, ",\"labels\":["); sim_ui_core.bm_json_bytes(mut iss, ci.label.view_of());
+                sim_ui_core.bm_push(mut iss, 44u8); sim_ui_core.bm_json_bytes(mut iss, cj.label.view_of());
+                sim_ui_core.bm_bytes(mut iss, "],\"bounds\":[");
+                bounds_into(mut iss, ci.x, ci.y, ci.w, ci.h);
+                sim_ui_core.bm_push(mut iss, 44u8);
+                bounds_into(mut iss, cj.x, cj.y, cj.w, cj.h);
+                sim_ui_core.bm_bytes(mut iss, "],\"overlap\":");
+                bounds_into(mut iss, x1, y1, x2 - x1, y2 - y1);
+                sim_ui_core.bm_bytes(mut iss, ",\"overlapRatio\":"); sim_ui_core.bm_f64(mut iss, ratio);
+                sim_ui_core.bm_push(mut iss, 125u8);
+                issue_count = issue_count + 1u64;
                 overlaps = overlaps + 1u64;
             }
         }
     };
-
     for i in 0..n {
-        let ti = sim_ui_core.str_trim(controls[i].label);
-        if ti.len() == 0u64 { continue };
+        let ci = controls[i];
+        let ti_sp = sim_ui_core.trim_span_b(ci.label.view_of());
+        if ti_sp.end <= ti_sp.start { continue };
+        let ti = ci.label.view_of()[ti_sp.start..ti_sp.end];
         for j in i + 1u64..n {
-            let tj = sim_ui_core.str_trim(controls[j].label);
-            if tj.len() > 0u64 && sim_ui_core.str_eq(ti, tj) {
-                let issue = "{\"type\":\"duplicate-label\",\"index\":";
-                sim_ui_core.append_u64(mut issue, i);
-                sim_ui_core.s_push(mut issue, ",\"otherIndex\":");
-                sim_ui_core.append_u64(mut issue, j);
-                sim_ui_core.s_push(mut issue, ",\"label\":");
-                sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(ti));
-                sim_ui_core.s_push(mut issue, ",\"labels\":[");
-                sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(controls[i].label));
-                sim_ui_core.s_push(mut issue, ",");
-                sim_ui_core.s_push(mut issue, sim_ui_core.json_escape(controls[j].label));
-                sim_ui_core.s_push(mut issue, "],\"bounds\":[");
-                sim_ui_core.s_push(mut issue, bounds_json(controls[i].x, controls[i].y, controls[i].w, controls[i].h));
-                sim_ui_core.s_push(mut issue, ",");
-                sim_ui_core.s_push(mut issue, bounds_json(controls[j].x, controls[j].y, controls[j].w, controls[j].h));
-                sim_ui_core.s_push(mut issue, "]}");
-                issue_count = push_issue(mut issues, issue, issue_count);
-                duplicates = duplicates + 1u64;
+            let cj = controls[j];
+            let tj_sp = sim_ui_core.trim_span_b(cj.label.view_of());
+            if tj_sp.end > tj_sp.start {
+                let tj = cj.label.view_of()[tj_sp.start..tj_sp.end];
+                if sim_ui_core.eqb(ti, tj) {
+                    if issue_count > 0u64 { sim_ui_core.bm_push(mut iss, 44u8) };
+                    sim_ui_core.bm_bytes(mut iss, "{\"type\":\"duplicate-label\",\"index\":"); sim_ui_core.bm_u64(mut iss, i);
+                    sim_ui_core.bm_bytes(mut iss, ",\"otherIndex\":"); sim_ui_core.bm_u64(mut iss, j);
+                    sim_ui_core.bm_bytes(mut iss, ",\"label\":"); sim_ui_core.bm_json_bytes(mut iss, ti);
+                    sim_ui_core.bm_bytes(mut iss, ",\"labels\":["); sim_ui_core.bm_json_bytes(mut iss, ci.label.view_of());
+                    sim_ui_core.bm_push(mut iss, 44u8); sim_ui_core.bm_json_bytes(mut iss, cj.label.view_of());
+                    sim_ui_core.bm_bytes(mut iss, "],\"bounds\":[");
+                    bounds_into(mut iss, ci.x, ci.y, ci.w, ci.h);
+                    sim_ui_core.bm_push(mut iss, 44u8);
+                    bounds_into(mut iss, cj.x, cj.y, cj.w, cj.h);
+                    sim_ui_core.bm_bytes(mut iss, "]}");
+                    issue_count = issue_count + 1u64;
+                    duplicates = duplicates + 1u64;
+                }
             }
         }
     };
-
     let total = issue_count;
     let ok = total == 0u64;
-    let s = "{\"ok\":";
-    sim_ui_core.append_bool(mut s, ok);
-    sim_ui_core.s_push(mut s, ",\"passed\":");
-    sim_ui_core.append_bool(mut s, ok);
-    sim_ui_core.s_push(mut s, ",\"issues\":[");
-    sim_ui_core.s_push(mut s, issues);
-    sim_ui_core.s_push(mut s, "],\"summary\":{\"missingLabels\":");
-    sim_ui_core.append_u64(mut s, missing_labels);
-    sim_ui_core.s_push(mut s, ",\"undersized\":");
-    sim_ui_core.append_u64(mut s, undersized);
-    sim_ui_core.s_push(mut s, ",\"overlaps\":");
-    sim_ui_core.append_u64(mut s, overlaps);
-    sim_ui_core.s_push(mut s, ",\"offscreen\":");
-    sim_ui_core.append_u64(mut s, offscreen);
-    sim_ui_core.s_push(mut s, ",\"clipped\":");
-    sim_ui_core.append_u64(mut s, clipped);
-    sim_ui_core.s_push(mut s, ",\"zeroSize\":");
-    sim_ui_core.append_u64(mut s, zero_size);
-    sim_ui_core.s_push(mut s, ",\"duplicates\":");
-    sim_ui_core.append_u64(mut s, duplicates);
-    sim_ui_core.s_push(mut s, ",\"duplicateLabels\":");
-    sim_ui_core.append_u64(mut s, duplicates);
-    sim_ui_core.s_push(mut s, ",\"lowContrast\":");
-    sim_ui_core.append_u64(mut s, low_contrast);
-    sim_ui_core.s_push(mut s, ",\"contrastIssues\":");
-    sim_ui_core.append_u64(mut s, low_contrast);
-    sim_ui_core.s_push(mut s, ",\"total\":");
-    sim_ui_core.append_u64(mut s, total);
-    sim_ui_core.s_push(mut s, "},\"platform\":");
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(platform));
-    sim_ui_core.s_push(mut s, ",\"unit\":");
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(unit));
-    sim_ui_core.s_push(mut s, ",\"minTouchTarget\":{\"unit\":");
-    sim_ui_core.s_push(mut s, sim_ui_core.json_escape(unit));
-    sim_ui_core.s_push(mut s, ",\"value\":");
-    sim_ui_core.append_u64(mut s, threshold_u64);
-    sim_ui_core.s_push(mut s, ",\"pixels\":");
-    sim_ui_core.append_f64(mut s, min_pixels);
-    sim_ui_core.s_push(mut s, "},\"viewport\":{\"width\":");
-    sim_ui_core.append_f64(mut s, sim_ui_core.round2(width));
-    sim_ui_core.s_push(mut s, ",\"height\":");
-    sim_ui_core.append_f64(mut s, sim_ui_core.round2(height));
-    sim_ui_core.s_push(mut s, ",\"scale\":");
-    sim_ui_core.append_f64(mut s, scale);
-    sim_ui_core.s_push(mut s, "},\"controlCount\":");
-    sim_ui_core.append_u64(mut s, n);
-    sim_ui_core.s_push(mut s, "}");
-    s
+    let b = std.bytes.Bytes.new();
+    sim_ui_core.bm_bytes(mut b, "{\"ok\":"); sim_ui_core.bm_bool(mut b, ok);
+    sim_ui_core.bm_bytes(mut b, ",\"passed\":"); sim_ui_core.bm_bool(mut b, ok);
+    sim_ui_core.bm_bytes(mut b, ",\"issues\":["); sim_ui_core.bm_bytes(mut b, iss.view_of());
+    sim_ui_core.bm_bytes(mut b, "],\"summary\":{\"missingLabels\":"); sim_ui_core.bm_u64(mut b, missing_labels);
+    sim_ui_core.bm_bytes(mut b, ",\"undersized\":"); sim_ui_core.bm_u64(mut b, undersized);
+    sim_ui_core.bm_bytes(mut b, ",\"overlaps\":"); sim_ui_core.bm_u64(mut b, overlaps);
+    sim_ui_core.bm_bytes(mut b, ",\"offscreen\":"); sim_ui_core.bm_u64(mut b, offscreen);
+    sim_ui_core.bm_bytes(mut b, ",\"clipped\":"); sim_ui_core.bm_u64(mut b, clipped);
+    sim_ui_core.bm_bytes(mut b, ",\"zeroSize\":"); sim_ui_core.bm_u64(mut b, zero_size);
+    sim_ui_core.bm_bytes(mut b, ",\"duplicates\":"); sim_ui_core.bm_u64(mut b, duplicates);
+    sim_ui_core.bm_bytes(mut b, ",\"duplicateLabels\":"); sim_ui_core.bm_u64(mut b, duplicates);
+    sim_ui_core.bm_bytes(mut b, ",\"lowContrast\":"); sim_ui_core.bm_u64(mut b, low_contrast);
+    sim_ui_core.bm_bytes(mut b, ",\"contrastIssues\":"); sim_ui_core.bm_u64(mut b, low_contrast);
+    sim_ui_core.bm_bytes(mut b, ",\"total\":"); sim_ui_core.bm_u64(mut b, total);
+    sim_ui_core.bm_bytes(mut b, "},\"platform\":"); sim_ui_core.bm_json_bytes(mut b, platform);
+    sim_ui_core.bm_bytes(mut b, ",\"unit\":"); sim_ui_core.bm_json_bytes(mut b, unit);
+    sim_ui_core.bm_bytes(mut b, ",\"minTouchTarget\":{\"unit\":"); sim_ui_core.bm_json_bytes(mut b, unit);
+    sim_ui_core.bm_bytes(mut b, ",\"value\":"); sim_ui_core.bm_u64(mut b, threshold_u64);
+    sim_ui_core.bm_bytes(mut b, ",\"pixels\":"); sim_ui_core.bm_f64(mut b, min_pixels);
+    sim_ui_core.bm_bytes(mut b, "},\"viewport\":{\"width\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round2(width));
+    sim_ui_core.bm_bytes(mut b, ",\"height\":"); sim_ui_core.bm_f64(mut b, sim_ui_core.round2(height));
+    sim_ui_core.bm_bytes(mut b, ",\"scale\":"); sim_ui_core.bm_f64(mut b, scale);
+    sim_ui_core.bm_bytes(mut b, "},\"controlCount\":"); sim_ui_core.bm_u64(mut b, n);
+    sim_ui_core.bm_push(mut b, 125u8);
+    sim_ui_core.bm_write(mut out, b)
 }
 
 @export("audit_controls")
 pub fn audit_controls(controls_json: [u8], width: f64, height: f64, scale: f64, android: bool, mut out: [u8]) -> u32 {
     let doc = parse_audit_doc(controls_json);
-    sim_ui_core.write_str(audit_build(doc.controls, width, height, scale, android), mut out)
+    audit_build(doc.controls, width, height, scale, android, mut out)
 }
 
-fn audit_scene_impl(json: [u8]) -> str {
+@inline(never)
+priv fn audit_scene_into(json: [u8], mut out: [u8]) -> u32 {
     let doc = parse_audit_doc(json);
-    let probe_text = lower_copy(doc.platform);
-    let probe_os = lower_copy(doc.os);
-    let probe_runtime = lower_copy(doc.runtime);
-    let android = doc.android || sim_ui_core.str_eq(probe_text, "android") ||
-        sim_ui_core.str_eq(probe_os, "android") || str_contains(probe_runtime, "android") ||
-        sim_ui_core.str_eq(probe_runtime, "apk") || str_contains(probe_text, "android");
-    audit_build(doc.controls, doc.width, doc.height, doc.scale, android)
+    let pt = Vec.new<u8>(); sim_ui_core.lower_copy_b(doc.platform.view_of(), mut pt);
+    let po = Vec.new<u8>(); sim_ui_core.lower_copy_b(doc.os.view_of(), mut po);
+    let pr = Vec.new<u8>(); sim_ui_core.lower_copy_b(doc.runtime.view_of(), mut pr);
+    let android = doc.android || sim_ui_core.eqb(pt.view_of(), "android") || sim_ui_core.eqb(po.view_of(), "android") ||
+        sim_ui_core.contains_b(pr.view_of(), "android") || sim_ui_core.eqb(pr.view_of(), "apk") ||
+        sim_ui_core.contains_b(pt.view_of(), "android");
+    audit_build(doc.controls, doc.width, doc.height, doc.scale, android, mut out)
 }
 
 @export("audit_scene")
-pub fn audit_scene(json: [u8], mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(audit_scene_impl(json), mut out)
-}
-
+pub fn audit_scene(json: [u8], mut out: [u8]) -> u32 { audit_scene_into(json, mut out) }
 @export("audit_tree")
-pub fn audit_tree(json: [u8], mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(audit_scene_impl(json), mut out)
-}
-
+pub fn audit_tree(json: [u8], mut out: [u8]) -> u32 { audit_scene_into(json, mut out) }
 @export("audit")
-pub fn audit(json: [u8], mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(audit_scene_impl(json), mut out)
-}
-
+pub fn audit(json: [u8], mut out: [u8]) -> u32 { audit_scene_into(json, mut out) }
 @export("audit_json")
-pub fn audit_json(json: [u8], mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(audit_scene_impl(json), mut out)
-}
-
+pub fn audit_json(json: [u8], mut out: [u8]) -> u32 { audit_scene_into(json, mut out) }
 @export("accessibility_audit")
-pub fn accessibility_audit(json: [u8], mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(audit_scene_impl(json), mut out)
-}
-
+pub fn accessibility_audit(json: [u8], mut out: [u8]) -> u32 { audit_scene_into(json, mut out) }
 @export("audit_accessibility")
-pub fn audit_accessibility(json: [u8], mut out: [u8]) -> u32 {
-    sim_ui_core.write_str(audit_scene_impl(json), mut out)
-}
-
-fn srgb_linear_norm(channel: f64) -> f64 {
-    let c = sim_ui_core.clamp_f(channel, 0.0, 1.0);
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
-}
+pub fn audit_accessibility(json: [u8], mut out: [u8]) -> u32 { audit_scene_into(json, mut out) }
 
 @export("relative_luminance_norm")
 pub fn relative_luminance_norm(r: f64, g: f64, b: f64) -> f64 {
@@ -907,11 +803,6 @@ pub fn contrast_ratio_norm(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64)
 }
 
 @export("wcag_relative_luminance")
-pub fn wcag_relative_luminance(r: f64, g: f64, b: f64) -> f64 {
-    luminance_impl(r, g, b)
-}
-
+pub fn wcag_relative_luminance(r: f64, g: f64, b: f64) -> f64 { luminance_impl(r, g, b) }
 @export("wcag_contrast_ratio")
-pub fn wcag_contrast_ratio(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
-    contrast_impl(r1, g1, b1, r2, g2, b2)
-}
+pub fn wcag_contrast_ratio(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 { contrast_impl(r1, g1, b1, r2, g2, b2) }

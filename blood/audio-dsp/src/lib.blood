@@ -69,6 +69,7 @@ fn in_bounds(data: [u8], off: u64, len: u64) -> bool {
     off <= data.len() && len <= data.len() - off
 }
 
+@overflow(wrap)
 fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
     if a_len == 0u64 || b_len == 0u64 { return false }
     a_off < b_off + b_len && b_off < a_off + a_len
@@ -143,6 +144,144 @@ fn read_f32(data: [u8], off: u64) -> f64 requires off <= data.len() && 4u64 <= d
 
 @overflow(wrap)
 @inline(always)
+fn load_f32_bits(data: [u8], off: u64) -> f32 requires off <= data.len() && 4u64 <= data.len() - off {
+    std.f32.from_bits(std.bytes.load_u32_le(data, off))
+}
+
+@inline(always)
+fn load4(ws: [u8], at: u64) -> simd<f32, 4>
+    requires at <= ws.len() && 16u64 <= ws.len() - at {
+    std.simd.f32x4.load(ws, at)
+}
+
+@inline(always)
+fn store4(v: simd<f32, 4>, mut ws: [u8], at: u64)
+    requires at <= ws.len() && 16u64 <= ws.len() - at {
+    std.simd.f32x4.store(v, mut ws, at)
+}
+
+@inline(always)
+fn load8(ws: [u8], at: u64) -> simd<f32, 8>
+    requires at <= ws.len() && 32u64 <= ws.len() - at {
+    std.simd.f32x8.load(ws, at)
+}
+
+@inline(always)
+fn store8(v: simd<f32, 8>, mut ws: [u8], at: u64)
+    requires at <= ws.len() && 32u64 <= ws.len() - at {
+    std.simd.f32x8.store(v, mut ws, at)
+}
+
+@inline(always)
+fn load_i16x8(ws: [u8], at: u64) -> simd<i16, 8>
+    requires at <= ws.len() && 16u64 <= ws.len() - at {
+    std.simd.i16x8.load(ws, at)
+}
+
+@inline(always)
+fn store_i16x8(v: simd<i16, 8>, mut ws: [u8], at: u64)
+    requires at <= ws.len() && 16u64 <= ws.len() - at {
+    std.simd.i16x8.store(v, mut ws, at)
+}
+
+@inline(always)
+fn finish_hard4(v: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.clamp(v, -1.0, 1.0)
+}
+
+@inline(always)
+fn finish_soft4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let c = std.simd.f32x4.clamp(v, -1000000.0, 1000000.0);
+    let sq = std.simd.f32x4.add(
+        std.simd.f32x4.splat(1.0),
+        std.simd.f32x4.mul(c, c),
+    );
+    std.simd.f32x4.div(c, std.simd.f32x4.sqrt(sq))
+}
+
+@inline(always)
+fn pcm16_round4(v: simd<f32, 4>) -> simd<i32, 4> {
+    let zero = std.simd.f32x4.splat(0.0);
+    let bias = std.simd.f32x4.select(
+        v < zero,
+        std.simd.f32x4.splat(-0.5),
+        std.simd.f32x4.splat(0.5),
+    );
+    let scaled = std.simd.f32x4.mul(v, std.simd.f32x4.splat(32768.0));
+    let clamped = std.simd.f32x4.clamp(scaled, -32768.0, 32767.0);
+    std.simd.f32x4.to_i32(std.simd.f32x4.add(clamped, bias))
+}
+
+@inline(always)
+fn pcm16_pack8(lo: simd<i32, 4>, hi: simd<i32, 4>) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([
+        std.simd.i32x4.lane(lo, 0u64).to_i16(),
+        std.simd.i32x4.lane(lo, 1u64).to_i16(),
+        std.simd.i32x4.lane(lo, 2u64).to_i16(),
+        std.simd.i32x4.lane(lo, 3u64).to_i16(),
+        std.simd.i32x4.lane(hi, 0u64).to_i16(),
+        std.simd.i32x4.lane(hi, 1u64).to_i16(),
+        std.simd.i32x4.lane(hi, 2u64).to_i16(),
+        std.simd.i32x4.lane(hi, 3u64).to_i16(),
+    ])
+}
+
+// Vector PCM16 -> interleaved float32 decode, 8 samples per vector block.
+@overflow(wrap)
+fn pcm16_decode_span(
+    mut ws: [u8],
+    src: u64,
+    dst: u64,
+    samples: u64,
+) requires src <= ws.len() && samples <= (ws.len() - src) / 2u64 &&
+           dst <= ws.len() && samples <= (ws.len() - dst) / 4u64 {
+    let scale = std.simd.f32x8.splat(0.000030517578125);
+    let done = 0u64;
+    while done + 8u64 <= samples {
+        let p = src + done * 2u64;
+        let q = dst + done * 4u64;
+        let raw = load_i16x8(ws, p);
+        let wide = std.simd.i32x8.widen_i16(raw);
+        let floats = std.simd.i32x8.to_f32(wide);
+        store8(std.simd.f32x8.mul(floats, scale), mut ws, q);
+        done = done + 8u64;
+    };
+    while done < samples {
+        let p = src + done * 2u64;
+        let q = dst + done * 4u64;
+        write_f32(mut ws, q, pcm16_to_f64(read_u16(ws, p)));
+        done = done + 1u64;
+    };
+}
+
+// Interleaved float32 -> PCM16 encode, 8 samples per vector block.
+@overflow(wrap)
+fn pcm16_encode_span(
+    mut ws: [u8],
+    src: u64,
+    dst: u64,
+    samples: u64,
+) requires src <= ws.len() && samples <= (ws.len() - src) / 4u64 &&
+           dst <= ws.len() && samples <= (ws.len() - dst) / 2u64 {
+    let done = 0u64;
+    while done + 8u64 <= samples {
+        let p = src + done * 4u64;
+        let q = dst + done * 2u64;
+        let lo = pcm16_round4(load4(ws, p));
+        let hi = pcm16_round4(load4(ws, p + 16u64));
+        store_i16x8(pcm16_pack8(lo, hi), mut ws, q);
+        done = done + 8u64;
+    };
+    while done < samples {
+        let p = src + done * 4u64;
+        let q = dst + done * 2u64;
+        write_u16(mut ws, q, pcm16_from_f64(read_f32(ws, p)));
+        done = done + 1u64;
+    };
+}
+
+@overflow(wrap)
+@inline(always)
 fn write_f32(mut data: [u8], off: u64, v: f64) requires off <= data.len() && 4u64 <= data.len() - off {
     let bits = std.f32.to_bits(v.to_f32()).to_u64().to_u32();
     std.bytes.store_u32_le_slice(mut data, off, bits)
@@ -197,7 +336,7 @@ fn empty_wav() -> WavLayout {
 }
 
 fn parse_wav(data: [u8], base: u64, len: u64) -> WavLayout {
-    if len < 44u64 || !in_bounds(data, base, len) { return empty_wav() }
+    if len < 44u64 || base > data.len() || len > data.len() - base { return empty_wav() }
     if read_u32(data, base) != RIFF || read_u32(data, base + 8u64) != WAVE {
         return empty_wav()
     }
@@ -313,11 +452,8 @@ fn wav_sample(data: [u8], layout: WavLayout, frame: u64, channel: u64) -> f64 {
 //   4 block_align                        10 data_offset relative to WAV start
 //   5 data_offset absolute workspace      11 valid marker (1)
 // Returns 0 without writing when the container is invalid.
-@export("wav_parse")
-pub fn wav_parse(mut ws: [u8], wav_off: u64, wav_len: u64, info_off: u64) -> u64 {
-    if !in_bounds(ws, info_off, WAV_INFO_SIZE) { return 0u64 }
-    let layout = parse_wav(ws, wav_off, wav_len);
-    if !layout.valid { return 0u64 }
+@overflow(wrap)
+fn store_wav_info(mut ws: [u8], info_off: u64, layout: WavLayout) {
     write_u64(mut ws, info_off, layout.audio_format);
     write_u64(mut ws, info_off + 8u64, layout.channels);
     write_u64(mut ws, info_off + 16u64, layout.sample_rate);
@@ -330,6 +466,14 @@ pub fn wav_parse(mut ws: [u8], wav_off: u64, wav_len: u64, info_off: u64) -> u64
     write_u64(mut ws, info_off + 72u64, layout.byte_rate);
     write_u64(mut ws, info_off + 80u64, layout.data_rel);
     write_u64(mut ws, info_off + 88u64, 1u64);
+}
+
+@export("wav_parse")
+pub fn wav_parse(mut ws: [u8], wav_off: u64, wav_len: u64, info_off: u64) -> u64 {
+    if info_off > ws.len() || 96u64 > ws.len() - info_off { return 0u64 }
+    let layout = parse_wav(ws, wav_off, wav_len);
+    if !layout.valid { return 0u64 }
+    store_wav_info(mut ws, info_off, layout);
     1u64
 }
 
@@ -351,43 +495,12 @@ pub fn wav_decode(mut ws: [u8], wav_off: u64, wav_len: u64, pcm_off: u64, max_fr
     if layout.channels > 8u64 { return 0u64 }
     if frames > ws.len() / 4u64 / layout.channels { return 0u64 }
     let out_bytes = frames * layout.channels * 4u64;
-    if !in_bounds(ws, pcm_off, out_bytes) { return 0u64 }
+    if pcm_off > ws.len() || out_bytes > ws.len() - pcm_off { return 0u64 }
     if ranges_overlap(layout.data_pos, layout.data_size, pcm_off, out_bytes) { return 0u64 }
     if layout.audio_format == PCM_FORMAT && layout.bits == 16u64 &&
-        layout.channels == 2u64 && layout.block_align == 4u64 {
-        let src = layout.data_pos;
-        let dst = pcm_off;
-        let done = 0u64;
-        while done + 4u64 <= frames {
-            let p0 = src + done * 4u64;
-            let q0 = dst + done * 8u64;
-            let s0 = pcm16_to_f64(read_u16(ws, p0));
-            let s1 = pcm16_to_f64(read_u16(ws, p0 + 2u64));
-            let s2 = pcm16_to_f64(read_u16(ws, p0 + 4u64));
-            let s3 = pcm16_to_f64(read_u16(ws, p0 + 6u64));
-            write_f32(mut ws, q0, s0);
-            write_f32(mut ws, q0 + 4u64, s1);
-            write_f32(mut ws, q0 + 8u64, s2);
-            write_f32(mut ws, q0 + 12u64, s3);
-            let s4 = pcm16_to_f64(read_u16(ws, p0 + 8u64));
-            let s5 = pcm16_to_f64(read_u16(ws, p0 + 10u64));
-            let s6 = pcm16_to_f64(read_u16(ws, p0 + 12u64));
-            let s7 = pcm16_to_f64(read_u16(ws, p0 + 14u64));
-            write_f32(mut ws, q0 + 16u64, s4);
-            write_f32(mut ws, q0 + 20u64, s5);
-            write_f32(mut ws, q0 + 24u64, s6);
-            write_f32(mut ws, q0 + 28u64, s7);
-            done = done + 4u64;
-        };
-        while done < frames {
-            let p0 = src + done * 4u64;
-            let q0 = dst + done * 8u64;
-            let s0 = pcm16_to_f64(read_u16(ws, p0));
-            let s1 = pcm16_to_f64(read_u16(ws, p0 + 2u64));
-            write_f32(mut ws, q0, s0);
-            write_f32(mut ws, q0 + 4u64, s1);
-            done = done + 1u64;
-        };
+        layout.block_align == layout.channels * 2u64 {
+        let samples = frames * layout.channels;
+        pcm16_decode_span(mut ws, layout.data_pos, pcm_off, samples);
         return frames
     };
     for f in 0..frames {
@@ -454,13 +567,15 @@ pub fn wav_encode(
     if !wav_format_valid(format, bits) { return 0u64 }
     if frames > ws.len() / 4u64 / channels { return 0u64 }
     let pcm_bytes = frames * channels * 4u64;
-    if !in_bounds(ws, pcm_off, pcm_bytes) { return 0u64 }
+    if pcm_off > ws.len() || pcm_bytes > ws.len() - pcm_off { return 0u64 }
     let sample_bytes = bits / 8u64;
     let block_align = channels * sample_bytes;
     let data_size = frames * block_align;
     let pad = data_size & 1u64;
     let total = 44u64 + data_size + pad;
-    if total > wav_cap || !in_bounds(ws, wav_off, total) { return 0u64 }
+    if total > wav_cap || wav_off > ws.len() || 44u64 > ws.len() - wav_off || total > ws.len() - wav_off {
+        return 0u64
+    }
     if ranges_overlap(pcm_off, pcm_bytes, wav_off, total) { return 0u64 }
 
     let byte_rate = sample_rate * block_align;
@@ -478,30 +593,8 @@ pub fn wav_encode(
     write_u32(mut ws, wav_off + 36u64, DATA_ID);
     write_u32(mut ws, wav_off + 40u64, data_size);
 
-    if format == PCM_FORMAT && bits == 16u64 && channels == 2u64 {
-        let src = pcm_off;
-        let dst = wav_off + 44u64;
-        let done = 0u64;
-        while done + 4u64 <= frames {
-            let p0 = src + done * 8u64;
-            let q0 = dst + done * 4u64;
-            write_u16(mut ws, q0, pcm16_from_f64(read_f32(ws, p0)));
-            write_u16(mut ws, q0 + 2u64, pcm16_from_f64(read_f32(ws, p0 + 4u64)));
-            write_u16(mut ws, q0 + 4u64, pcm16_from_f64(read_f32(ws, p0 + 8u64)));
-            write_u16(mut ws, q0 + 6u64, pcm16_from_f64(read_f32(ws, p0 + 12u64)));
-            write_u16(mut ws, q0 + 8u64, pcm16_from_f64(read_f32(ws, p0 + 16u64)));
-            write_u16(mut ws, q0 + 10u64, pcm16_from_f64(read_f32(ws, p0 + 20u64)));
-            write_u16(mut ws, q0 + 12u64, pcm16_from_f64(read_f32(ws, p0 + 24u64)));
-            write_u16(mut ws, q0 + 14u64, pcm16_from_f64(read_f32(ws, p0 + 28u64)));
-            done = done + 4u64;
-        };
-        while done < frames {
-            let p0 = src + done * 8u64;
-            let q0 = dst + done * 4u64;
-            write_u16(mut ws, q0, pcm16_from_f64(read_f32(ws, p0)));
-            write_u16(mut ws, q0 + 2u64, pcm16_from_f64(read_f32(ws, p0 + 4u64)));
-            done = done + 1u64;
-        };
+    if format == PCM_FORMAT && bits == 16u64 {
+        pcm16_encode_span(mut ws, pcm_off, wav_off + 44u64, frames * channels);
     } else {
         for f in 0..frames {
             for ch in 0..channels {
@@ -554,6 +647,73 @@ fn finish_sample(x: f64, soft: bool) -> f64 {
     if soft { soft_clip_impl(x) } else { clamp_f64(x, -1.0, 1.0) }
 }
 
+@overflow(wrap)
+fn pan_mono_span(
+    mut ws: [u8],
+    src_off: u64,
+    dst_off: u64,
+    frames: u64,
+    g: f64,
+    gl: f64,
+    gr: f64,
+    soft: bool,
+) requires src_off <= ws.len() && frames <= (ws.len() - src_off) / 4u64 &&
+           dst_off <= ws.len() && frames <= (ws.len() - dst_off) / 8u64 {
+    let g4 = std.simd.f32x4.splat(g.to_f32());
+    let gl4 = std.simd.f32x4.splat(gl.to_f32());
+    let gr4 = std.simd.f32x4.splat(gr.to_f32());
+    let blocks = frames / 4u64;
+    if soft {
+        for b in 0..blocks {
+            let p = src_off + b * 16u64;
+            let q = dst_off + b * 32u64;
+            let s = std.simd.f32x4.mul(load4(ws, p), g4);
+            let lvin = std.simd.f32x4.mul(s, gl4);
+            let lc = std.simd.f32x4.clamp(lvin, -1000000.0, 1000000.0);
+            let lv = std.simd.f32x4.div(lc, std.simd.f32x4.sqrt(std.simd.f32x4.add(std.simd.f32x4.splat(1.0), std.simd.f32x4.mul(lc, lc))));
+            let rvin = std.simd.f32x4.mul(s, gr4);
+            let rc = std.simd.f32x4.clamp(rvin, -1000000.0, 1000000.0);
+            let rv = std.simd.f32x4.div(rc, std.simd.f32x4.sqrt(std.simd.f32x4.add(std.simd.f32x4.splat(1.0), std.simd.f32x4.mul(rc, rc))));
+            let o0 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 0u64), std.simd.f32x4.lane(rv, 0u64),
+                std.simd.f32x4.lane(lv, 1u64), std.simd.f32x4.lane(rv, 1u64),
+            ]);
+            let o1 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 2u64), std.simd.f32x4.lane(rv, 2u64),
+                std.simd.f32x4.lane(lv, 3u64), std.simd.f32x4.lane(rv, 3u64),
+            ]);
+            store4(o0, mut ws, q);
+            store4(o1, mut ws, q + 16u64);
+        };
+    } else {
+        for b in 0..blocks {
+            let p = src_off + b * 16u64;
+            let q = dst_off + b * 32u64;
+            let s = std.simd.f32x4.mul(load4(ws, p), g4);
+            let lv = std.simd.f32x4.clamp(std.simd.f32x4.mul(s, gl4), -1.0, 1.0);
+            let rv = std.simd.f32x4.clamp(std.simd.f32x4.mul(s, gr4), -1.0, 1.0);
+            let o0 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 0u64), std.simd.f32x4.lane(rv, 0u64),
+                std.simd.f32x4.lane(lv, 1u64), std.simd.f32x4.lane(rv, 1u64),
+            ]);
+            let o1 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 2u64), std.simd.f32x4.lane(rv, 2u64),
+                std.simd.f32x4.lane(lv, 3u64), std.simd.f32x4.lane(rv, 3u64),
+            ]);
+            store4(o0, mut ws, q);
+            store4(o1, mut ws, q + 16u64);
+        };
+    };
+    let done = blocks * 4u64;
+    while done < frames {
+        let s = read_f32(ws, src_off + done * 4u64) * g;
+        let q = dst_off + done * 8u64;
+        write_f32(mut ws, q, finish_sample(s * gl, soft));
+        write_f32(mut ws, q + 4u64, finish_sample(s * gr, soft));
+        done = done + 1u64;
+    };
+}
+
 // Pans one mono float32 buffer into a separate stereo float32 buffer.
 @export("pan_mono")
 pub fn pan_mono(
@@ -574,14 +734,25 @@ pub fn pan_mono(
     let gl = pan_gain_l_impl(pan);
     let gr = pan_gain_r_impl(pan);
     let g = finite_or_zero(gain);
-    for f in 0..frames {
-        let s = read_f32(ws, src_off + f * 4u64) * g;
-        let l = finish_sample(s * gl, soft);
-        let r = finish_sample(s * gr, soft);
-        write_f32(mut ws, dst_off + f * 8u64, l);
-        write_f32(mut ws, dst_off + f * 8u64 + 4u64, r);
-    }
+    pan_mono_span(mut ws, src_off, dst_off, frames, g, gl, gr, soft);
     frames
+}
+
+@overflow(wrap)
+fn zero_stereo_span(
+    mut ws: [u8],
+    dst_off: u64,
+    frames: u64,
+) requires dst_off <= ws.len() && frames <= (ws.len() - dst_off) / 8u64 {
+    let zero = std.simd.u8x16.splat(0u8);
+    let done = 0u64;
+    while done + 2u64 <= frames {
+        std.simd.u8x16.store(zero, mut ws, dst_off + done * 8u64);
+        done = done + 2u64;
+    };
+    if done < frames {
+        write_u64(mut ws, dst_off + done * 8u64, 0u64);
+    };
 }
 
 // Zeros a stereo float32 buffer (frames * 2 samples) in the workspace.
@@ -590,8 +761,163 @@ pub fn mixer_clear(mut ws: [u8], dst_off: u64, frames: u64) -> u64 {
     if frames > ws.len() / 8u64 { return 0u64 }
     let bytes = frames * 8u64;
     if !in_bounds(ws, dst_off, bytes) { return 0u64 }
-    for i in 0..bytes { ws[dst_off + i] = 0u8 }
+    zero_stereo_span(mut ws, dst_off, frames);
     frames
+}
+
+@overflow(wrap)
+fn mixer_add_mono_span(
+    mut ws: [u8],
+    dst_off: u64,
+    src_off: u64,
+    frames: u64,
+    g: f64,
+    gl: f64,
+    gr: f64,
+    soft: bool,
+) requires src_off <= ws.len() && frames <= (ws.len() - src_off) / 4u64 &&
+           dst_off <= ws.len() && frames <= (ws.len() - dst_off) / 8u64 {
+    let g4 = std.simd.f32x4.splat(g.to_f32());
+    let gl4 = std.simd.f32x4.splat(gl.to_f32());
+    let gr4 = std.simd.f32x4.splat(gr.to_f32());
+    let blocks = frames / 4u64;
+    if soft {
+        for b in 0..blocks {
+            let sp = src_off + b * 16u64;
+            let dq = dst_off + b * 32u64;
+            let s = std.simd.f32x4.mul(load4(ws, sp), g4);
+            let lv = std.simd.f32x4.mul(s, gl4);
+            let rv = std.simd.f32x4.mul(s, gr4);
+            let d0 = std.simd.f32x4.add(load4(ws, dq), std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 0u64), std.simd.f32x4.lane(rv, 0u64),
+                std.simd.f32x4.lane(lv, 1u64), std.simd.f32x4.lane(rv, 1u64),
+            ]));
+            let d1 = std.simd.f32x4.add(load4(ws, dq + 16u64), std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 2u64), std.simd.f32x4.lane(rv, 2u64),
+                std.simd.f32x4.lane(lv, 3u64), std.simd.f32x4.lane(rv, 3u64),
+            ]));
+            store4(finish_soft4(d0), mut ws, dq);
+            store4(finish_soft4(d1), mut ws, dq + 16u64);
+        };
+    } else {
+        for b in 0..blocks {
+            let sp = src_off + b * 16u64;
+            let dq = dst_off + b * 32u64;
+            let s = std.simd.f32x4.mul(load4(ws, sp), g4);
+            let lv = std.simd.f32x4.mul(s, gl4);
+            let rv = std.simd.f32x4.mul(s, gr4);
+            let d0 = std.simd.f32x4.add(load4(ws, dq), std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 0u64), std.simd.f32x4.lane(rv, 0u64),
+                std.simd.f32x4.lane(lv, 1u64), std.simd.f32x4.lane(rv, 1u64),
+            ]));
+            let d1 = std.simd.f32x4.add(load4(ws, dq + 16u64), std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(lv, 2u64), std.simd.f32x4.lane(rv, 2u64),
+                std.simd.f32x4.lane(lv, 3u64), std.simd.f32x4.lane(rv, 3u64),
+            ]));
+            store4(finish_hard4(d0), mut ws, dq);
+            store4(finish_hard4(d1), mut ws, dq + 16u64);
+        };
+    };
+    let done = blocks * 4u64;
+    while done < frames {
+        let sp = src_off + done * 4u64;
+        let dq = dst_off + done * 8u64;
+        let s = read_f32(ws, sp) * g;
+        write_f32(mut ws, dq, finish_sample(read_f32(ws, dq) + s * gl, soft));
+        write_f32(mut ws, dq + 4u64, finish_sample(read_f32(ws, dq + 4u64) + s * gr, soft));
+        done = done + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn mixer_add_stereo_span(
+    mut ws: [u8],
+    dst_off: u64,
+    src_off: u64,
+    frames: u64,
+    gl: f64,
+    gr: f64,
+    soft: bool,
+) requires src_off <= ws.len() && frames <= (ws.len() - src_off) / 8u64 &&
+           dst_off <= ws.len() && frames <= (ws.len() - dst_off) / 8u64 {
+    let gains = std.simd.f32x4.from_array([
+        gl.to_f32(), gr.to_f32(), gl.to_f32(), gr.to_f32(),
+    ]);
+    let blocks = frames / 4u64;
+    if soft {
+        for b in 0..blocks {
+            let sp = src_off + b * 32u64;
+            let dq = dst_off + b * 32u64;
+            let a = std.simd.f32x4.add(
+                load4(ws, dq),
+                std.simd.f32x4.mul(load4(ws, sp), gains),
+            );
+            let b2 = std.simd.f32x4.add(
+                load4(ws, dq + 16u64),
+                std.simd.f32x4.mul(load4(ws, sp + 16u64), gains),
+            );
+            store4(finish_soft4(a), mut ws, dq);
+            store4(finish_soft4(b2), mut ws, dq + 16u64);
+        };
+    } else {
+        for b in 0..blocks {
+            let sp = src_off + b * 32u64;
+            let dq = dst_off + b * 32u64;
+            let a = std.simd.f32x4.add(
+                load4(ws, dq),
+                std.simd.f32x4.mul(load4(ws, sp), gains),
+            );
+            let b2 = std.simd.f32x4.add(
+                load4(ws, dq + 16u64),
+                std.simd.f32x4.mul(load4(ws, sp + 16u64), gains),
+            );
+            store4(finish_hard4(a), mut ws, dq);
+            store4(finish_hard4(b2), mut ws, dq + 16u64);
+        };
+    };
+    let done = blocks * 4u64;
+    while done < frames {
+        let sp = src_off + done * 8u64;
+        let dq = dst_off + done * 8u64;
+        write_f32(mut ws, dq, finish_sample(read_f32(ws, dq) + read_f32(ws, sp) * gl, soft));
+        write_f32(mut ws, dq + 4u64, finish_sample(read_f32(ws, dq + 4u64) + read_f32(ws, sp + 4u64) * gr, soft));
+        done = done + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn mixer_add_multi_span(
+    mut ws: [u8],
+    dst_off: u64,
+    src_off: u64,
+    frames: u64,
+    src_channels: u64,
+    g: f64,
+    bl: f64,
+    br: f64,
+    soft: bool,
+) requires src_channels > 2u64 && src_channels <= 8u64 && src_off <= ws.len() &&
+           frames <= (ws.len() - src_off) / 4u64 / src_channels &&
+           dst_off <= ws.len() && frames <= (ws.len() - dst_off) / 8u64 {
+    for f in 0..frames {
+        let l = 0.0;
+        let r = 0.0;
+        for ch in 0..src_channels {
+            let s = read_f32(ws, src_off + (f * src_channels + ch) * 4u64) * g;
+            if ch == 0u64 {
+                l = l + s * bl;
+            } else if ch == 1u64 {
+                r = r + s * br;
+            } else {
+                let mid = s * INV_SQRT2;
+                l = l + mid;
+                r = r + mid;
+            };
+        };
+        let dq = dst_off + f * 8u64;
+        write_f32(mut ws, dq, finish_sample(read_f32(ws, dq) + l, soft));
+        write_f32(mut ws, dq + 4u64, finish_sample(read_f32(ws, dq + 4u64) + r, soft));
+    };
 }
 
 // Adds an interleaved float32 source with 1..8 channels into a stereo float32
@@ -630,30 +956,46 @@ pub fn mixer_add(
         (-p * HALF_PI).cos()
     } else { 1.0 };
 
-    for f in 0..frames {
-        let l: f64 = 0.0;
-        let r: f64 = 0.0;
-        for ch in 0..src_channels {
-            let s = read_f32(ws, src_off + (f * src_channels + ch) * 4u64) * g;
-            if src_channels == 1u64 {
-                l = l + s * gl;
-                r = r + s * gr;
-            } else if ch == 0u64 {
-                l = l + s * bl;
-            } else if ch == 1u64 {
-                r = r + s * br;
-            } else {
-                let mid = s * INV_SQRT2;
-                l = l + mid;
-                r = r + mid;
-            }
-        }
-        let dl = read_f32(ws, dst_off + f * 8u64);
-        let dr = read_f32(ws, dst_off + f * 8u64 + 4u64);
-        write_f32(mut ws, dst_off + f * 8u64, finish_sample(dl + l, soft));
-        write_f32(mut ws, dst_off + f * 8u64 + 4u64, finish_sample(dr + r, soft));
-    }
+    if src_channels == 1u64 {
+        mixer_add_mono_span(mut ws, dst_off, src_off, frames, g, gl, gr, soft);
+    } else if src_channels == 2u64 {
+        mixer_add_stereo_span(mut ws, dst_off, src_off, frames, g * bl, g * br, soft);
+    } else {
+        mixer_add_multi_span(mut ws, dst_off, src_off, frames, src_channels, g, bl, br, soft);
+    };
     frames
+}
+
+@overflow(wrap)
+fn mixer_gain_span(
+    mut ws: [u8],
+    dst_off: u64,
+    frames: u64,
+    g: f64,
+    soft: bool,
+) requires dst_off <= ws.len() && frames <= (ws.len() - dst_off) / 8u64 {
+    let samples = frames * 2u64;
+    let g4 = std.simd.f32x4.splat(g.to_f32());
+    let blocks = samples / 4u64;
+    if soft {
+        for b in 0..blocks {
+            let p = dst_off + b * 16u64;
+            let v = std.simd.f32x4.mul(load4(ws, p), g4);
+            store4(finish_soft4(v), mut ws, p);
+        };
+    } else {
+        for b in 0..blocks {
+            let p = dst_off + b * 16u64;
+            let v = std.simd.f32x4.mul(load4(ws, p), g4);
+            store4(finish_hard4(v), mut ws, p);
+        };
+    };
+    let done = blocks * 4u64;
+    while done < samples {
+        let p = dst_off + done * 4u64;
+        write_f32(mut ws, p, finish_sample(read_f32(ws, p) * g, soft));
+        done = done + 1u64;
+    };
 }
 
 // Applies a linear gain to a stereo float32 buffer in place with clipping.
@@ -663,11 +1005,7 @@ pub fn mixer_gain(mut ws: [u8], dst_off: u64, frames: u64, gain: f64, soft: bool
     let bytes = frames * 8u64;
     if !in_bounds(ws, dst_off, bytes) { return 0u64 }
     let g = finite_or_zero(gain);
-    let samples = frames * 2u64;
-    for i in 0..samples {
-        let v = read_f32(ws, dst_off + i * 4u64) * g;
-        write_f32(mut ws, dst_off + i * 4u64, finish_sample(v, soft));
-    }
+    mixer_gain_span(mut ws, dst_off, frames, g, soft);
     frames
 }
 
@@ -681,6 +1019,182 @@ pub fn resample_length(src_frames: u64, src_rate: u64, dst_rate: u64) -> u64 {
     if !(target > 0.0) { return 0u64 }
     if target > 1000000000000.0 { return 0u64 }
     target.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+fn resample_term(i: u64, ratio: f64, last_src: f64, src_frames: u64) -> (u64, u64, f64) {
+    let pos = i.to_f64() * ratio;
+    let base_f = pos.floor();
+    let frac = if pos >= last_src { 0.0 } else { pos - base_f };
+    let i0 = if pos >= last_src { src_frames - 1u64 } else { base_f.to_u64() };
+    let i1 = if i0 + 1u64 < src_frames { i0 + 1u64 } else { i0 };
+    (i0, i1, frac)
+}
+
+@overflow(wrap)
+fn copy_f32_span(
+    mut ws: [u8],
+    src_off: u64,
+    dst_off: u64,
+    samples: u64,
+) requires src_off <= ws.len() && samples <= (ws.len() - src_off) / 4u64 &&
+           dst_off <= ws.len() && samples <= (ws.len() - dst_off) / 4u64 {
+    let done = 0u64;
+    while done + 8u64 <= samples {
+        let v = load8(ws, src_off + done * 4u64);
+        store8(v, mut ws, dst_off + done * 4u64);
+        done = done + 8u64;
+    };
+    while done < samples {
+        write_f32(mut ws, dst_off + done * 4u64, read_f32(ws, src_off + done * 4u64));
+        done = done + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn resample_mono_span(
+    mut ws: [u8],
+    src_off: u64,
+    src_frames: u64,
+    ratio: f64,
+    dst_off: u64,
+    out_frames: u64,
+    last_src: f64,
+) requires src_off <= ws.len() && src_frames <= (ws.len() - src_off) / 4u64 &&
+           dst_off <= ws.len() && out_frames <= (ws.len() - dst_off) / 4u64 {
+    let done = 0u64;
+    while done + 4u64 <= out_frames {
+        let t0 = resample_term(done, ratio, last_src, src_frames);
+        let t1 = resample_term(done + 1u64, ratio, last_src, src_frames);
+        let t2 = resample_term(done + 2u64, ratio, last_src, src_frames);
+        let t3 = resample_term(done + 3u64, ratio, last_src, src_frames);
+        let a = std.simd.f32x4.from_array([
+            load_f32_bits(ws, src_off + t0.0 * 4u64),
+            load_f32_bits(ws, src_off + t1.0 * 4u64),
+            load_f32_bits(ws, src_off + t2.0 * 4u64),
+            load_f32_bits(ws, src_off + t3.0 * 4u64),
+        ]);
+        let b = std.simd.f32x4.from_array([
+            load_f32_bits(ws, src_off + t0.1 * 4u64),
+            load_f32_bits(ws, src_off + t1.1 * 4u64),
+            load_f32_bits(ws, src_off + t2.1 * 4u64),
+            load_f32_bits(ws, src_off + t3.1 * 4u64),
+        ]);
+        let fr = std.simd.f32x4.from_array([
+            t0.2.to_f32(), t1.2.to_f32(), t2.2.to_f32(), t3.2.to_f32(),
+        ]);
+        let v = std.simd.f32x4.add(a, std.simd.f32x4.mul(std.simd.f32x4.sub(b, a), fr));
+        store4(v, mut ws, dst_off + done * 4u64);
+        done = done + 4u64;
+    };
+    while done < out_frames {
+        let t = resample_term(done, ratio, last_src, src_frames);
+        let a = read_f32(ws, src_off + t.0 * 4u64);
+        let b = read_f32(ws, src_off + t.1 * 4u64);
+        write_f32(mut ws, dst_off + done * 4u64, a + (b - a) * t.2);
+        done = done + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn resample_stereo_span(
+    mut ws: [u8],
+    src_off: u64,
+    src_frames: u64,
+    ratio: f64,
+    dst_off: u64,
+    out_frames: u64,
+    last_src: f64,
+) requires src_off <= ws.len() && src_frames <= (ws.len() - src_off) / 8u64 &&
+           dst_off <= ws.len() && out_frames <= (ws.len() - dst_off) / 8u64 {
+    let done = 0u64;
+    while done + 4u64 <= out_frames {
+        let t0 = resample_term(done, ratio, last_src, src_frames);
+        let t1 = resample_term(done + 1u64, ratio, last_src, src_frames);
+        let t2 = resample_term(done + 2u64, ratio, last_src, src_frames);
+        let t3 = resample_term(done + 3u64, ratio, last_src, src_frames);
+        let a0 = src_off + t0.0 * 8u64;
+        let a1 = src_off + t1.0 * 8u64;
+        let a2 = src_off + t2.0 * 8u64;
+        let a3 = src_off + t3.0 * 8u64;
+        let b0 = src_off + t0.1 * 8u64;
+        let b1 = src_off + t1.1 * 8u64;
+        let b2 = src_off + t2.1 * 8u64;
+        let b3 = src_off + t3.1 * 8u64;
+        let al = std.simd.f32x4.from_array([
+            load_f32_bits(ws, a0), load_f32_bits(ws, a1),
+            load_f32_bits(ws, a2), load_f32_bits(ws, a3),
+        ]);
+        let ar = std.simd.f32x4.from_array([
+            load_f32_bits(ws, a0 + 4u64), load_f32_bits(ws, a1 + 4u64),
+            load_f32_bits(ws, a2 + 4u64), load_f32_bits(ws, a3 + 4u64),
+        ]);
+        let bl = std.simd.f32x4.from_array([
+            load_f32_bits(ws, b0), load_f32_bits(ws, b1),
+            load_f32_bits(ws, b2), load_f32_bits(ws, b3),
+        ]);
+        let br = std.simd.f32x4.from_array([
+            load_f32_bits(ws, b0 + 4u64), load_f32_bits(ws, b1 + 4u64),
+            load_f32_bits(ws, b2 + 4u64), load_f32_bits(ws, b3 + 4u64),
+        ]);
+        let fr = std.simd.f32x4.from_array([
+            t0.2.to_f32(), t1.2.to_f32(), t2.2.to_f32(), t3.2.to_f32(),
+        ]);
+        let rl = std.simd.f32x4.add(al, std.simd.f32x4.mul(std.simd.f32x4.sub(bl, al), fr));
+        let rr = std.simd.f32x4.add(ar, std.simd.f32x4.mul(std.simd.f32x4.sub(br, ar), fr));
+        let o0 = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(rl, 0u64), std.simd.f32x4.lane(rr, 0u64),
+            std.simd.f32x4.lane(rl, 1u64), std.simd.f32x4.lane(rr, 1u64),
+        ]);
+        let o1 = std.simd.f32x4.from_array([
+            std.simd.f32x4.lane(rl, 2u64), std.simd.f32x4.lane(rr, 2u64),
+            std.simd.f32x4.lane(rl, 3u64), std.simd.f32x4.lane(rr, 3u64),
+        ]);
+        let q = dst_off + done * 8u64;
+        store4(o0, mut ws, q);
+        store4(o1, mut ws, q + 16u64);
+        done = done + 4u64;
+    };
+    while done < out_frames {
+        let t = resample_term(done, ratio, last_src, src_frames);
+        let sp = src_off + t.0 * 8u64;
+        let tp = src_off + t.1 * 8u64;
+        let q = dst_off + done * 8u64;
+        let al = read_f32(ws, sp);
+        let bl = read_f32(ws, tp);
+        let ar = read_f32(ws, sp + 4u64);
+        let br = read_f32(ws, tp + 4u64);
+        write_f32(mut ws, q, al + (bl - al) * t.2);
+        write_f32(mut ws, q + 4u64, ar + (br - ar) * t.2);
+        done = done + 1u64;
+    };
+}
+
+@overflow(wrap)
+fn resample_generic_span(
+    mut ws: [u8],
+    src_off: u64,
+    src_frames: u64,
+    channels: u64,
+    ratio: f64,
+    dst_off: u64,
+    out_frames: u64,
+    last_src: f64,
+) requires channels >= 1u64 && channels <= 8u64 &&
+           src_off <= ws.len() && src_frames <= (ws.len() - src_off) / 4u64 / channels &&
+           dst_off <= ws.len() && out_frames <= (ws.len() - dst_off) / 4u64 / channels {
+    for i in 0..out_frames {
+        let t = resample_term(i, ratio, last_src, src_frames);
+        let s0 = src_off + t.0 * channels * 4u64;
+        let s1 = src_off + t.1 * channels * 4u64;
+        let q = dst_off + i * channels * 4u64;
+        for ch in 0..channels {
+            let a = read_f32(ws, s0 + ch * 4u64);
+            let b = read_f32(ws, s1 + ch * 4u64);
+            write_f32(mut ws, q + ch * 4u64, a + (b - a) * t.2);
+        };
+    };
 }
 
 // Resamples interleaved float32 PCM from src_rate to dst_rate with linear
@@ -711,90 +1225,19 @@ pub fn resample_linear(
     if !in_bounds(ws, dst_off, dst_bytes) { return 0u64 }
     if ranges_overlap(src_off, src_bytes, dst_off, dst_bytes) { return 0u64 }
 
-    let ratio = src_rate.to_f64() / dst_rate.to_f64();
-    let last_src = (src_frames - 1u64).to_f64();
-    if channels == 2u64 {
-        let done = 0u64;
-        while done + 4u64 <= out_frames {
-            let p0 = done;
-            let p1 = done + 1u64;
-            let p2 = done + 2u64;
-            let p3 = done + 3u64;
-            let pos0 = p0.to_f64() * ratio;
-            let bf0 = pos0.floor();
-            let fr0 = if pos0 >= last_src { 0.0 } else { pos0 - bf0 };
-            let i00 = if pos0 >= last_src { src_frames - 1u64 } else { bf0.to_u64() };
-            let i10 = if i00 + 1u64 < src_frames { i00 + 1u64 } else { i00 };
-            let a00 = read_f32(ws, src_off + i00 * 8u64);
-            let b00 = read_f32(ws, src_off + i10 * 8u64);
-            let a01 = read_f32(ws, src_off + i00 * 8u64 + 4u64);
-            let b01 = read_f32(ws, src_off + i10 * 8u64 + 4u64);
-            write_f32(mut ws, dst_off + p0 * 8u64, a00 + (b00 - a00) * fr0);
-            write_f32(mut ws, dst_off + p0 * 8u64 + 4u64, a01 + (b01 - a01) * fr0);
-            let pos1 = p1.to_f64() * ratio;
-            let bf1 = pos1.floor();
-            let fr1 = if pos1 >= last_src { 0.0 } else { pos1 - bf1 };
-            let i01 = if pos1 >= last_src { src_frames - 1u64 } else { bf1.to_u64() };
-            let i11 = if i01 + 1u64 < src_frames { i01 + 1u64 } else { i01 };
-            let a10 = read_f32(ws, src_off + i01 * 8u64);
-            let b10 = read_f32(ws, src_off + i11 * 8u64);
-            let a11 = read_f32(ws, src_off + i01 * 8u64 + 4u64);
-            let b11 = read_f32(ws, src_off + i11 * 8u64 + 4u64);
-            write_f32(mut ws, dst_off + p1 * 8u64, a10 + (b10 - a10) * fr1);
-            write_f32(mut ws, dst_off + p1 * 8u64 + 4u64, a11 + (b11 - a11) * fr1);
-            let pos2 = p2.to_f64() * ratio;
-            let bf2 = pos2.floor();
-            let fr2 = if pos2 >= last_src { 0.0 } else { pos2 - bf2 };
-            let i02 = if pos2 >= last_src { src_frames - 1u64 } else { bf2.to_u64() };
-            let i12 = if i02 + 1u64 < src_frames { i02 + 1u64 } else { i02 };
-            let a20 = read_f32(ws, src_off + i02 * 8u64);
-            let b20 = read_f32(ws, src_off + i12 * 8u64);
-            let a21 = read_f32(ws, src_off + i02 * 8u64 + 4u64);
-            let b21 = read_f32(ws, src_off + i12 * 8u64 + 4u64);
-            write_f32(mut ws, dst_off + p2 * 8u64, a20 + (b20 - a20) * fr2);
-            write_f32(mut ws, dst_off + p2 * 8u64 + 4u64, a21 + (b21 - a21) * fr2);
-            let pos3 = p3.to_f64() * ratio;
-            let bf3 = pos3.floor();
-            let fr3 = if pos3 >= last_src { 0.0 } else { pos3 - bf3 };
-            let i03 = if pos3 >= last_src { src_frames - 1u64 } else { bf3.to_u64() };
-            let i13 = if i03 + 1u64 < src_frames { i03 + 1u64 } else { i03 };
-            let a30 = read_f32(ws, src_off + i03 * 8u64);
-            let b30 = read_f32(ws, src_off + i13 * 8u64);
-            let a31 = read_f32(ws, src_off + i03 * 8u64 + 4u64);
-            let b31 = read_f32(ws, src_off + i13 * 8u64 + 4u64);
-            write_f32(mut ws, dst_off + p3 * 8u64, a30 + (b30 - a30) * fr3);
-            write_f32(mut ws, dst_off + p3 * 8u64 + 4u64, a31 + (b31 - a31) * fr3);
-            done = done + 4u64;
-        };
-        while done < out_frames {
-            let pos = done.to_f64() * ratio;
-            let base_f = pos.floor();
-            let frac = if pos >= last_src { 0.0 } else { pos - base_f };
-            let i0 = if pos >= last_src { src_frames - 1u64 } else { base_f.to_u64() };
-            let i1 = if i0 + 1u64 < src_frames { i0 + 1u64 } else { i0 };
-            let a0 = read_f32(ws, src_off + i0 * 8u64);
-            let b0 = read_f32(ws, src_off + i1 * 8u64);
-            let a1 = read_f32(ws, src_off + i0 * 8u64 + 4u64);
-            let b1 = read_f32(ws, src_off + i1 * 8u64 + 4u64);
-            write_f32(mut ws, dst_off + done * 8u64, a0 + (b0 - a0) * frac);
-            write_f32(mut ws, dst_off + done * 8u64 + 4u64, a1 + (b1 - a1) * frac);
-            done = done + 1u64;
-        };
+    if src_rate == dst_rate {
+        copy_f32_span(mut ws, src_off, dst_off, out_frames * channels);
         return out_frames
     };
-    for i in 0..out_frames {
-        let pos = i.to_f64() * ratio;
-        let base_f = pos.floor();
-        let frac = if pos >= last_src { 0.0 } else { pos - base_f };
-        let i0 = if pos >= last_src { src_frames - 1u64 } else { base_f.to_u64() };
-        let i1 = if i0 + 1u64 < src_frames { i0 + 1u64 } else { i0 };
-        for ch in 0..channels {
-            let a = read_f32(ws, src_off + (i0 * channels + ch) * 4u64);
-            let b = read_f32(ws, src_off + (i1 * channels + ch) * 4u64);
-            let v = a + (b - a) * frac;
-            write_f32(mut ws, dst_off + (i * channels + ch) * 4u64, v);
-        }
-    }
+    let ratio = src_rate.to_f64() / dst_rate.to_f64();
+    let last_src = (src_frames - 1u64).to_f64();
+    if channels == 1u64 {
+        resample_mono_span(mut ws, src_off, src_frames, ratio, dst_off, out_frames, last_src);
+    } else if channels == 2u64 {
+        resample_stereo_span(mut ws, src_off, src_frames, ratio, dst_off, out_frames, last_src);
+    } else {
+        resample_generic_span(mut ws, src_off, src_frames, channels, ratio, dst_off, out_frames, last_src);
+    };
     out_frames
 }
 
@@ -811,6 +1254,7 @@ fn to_db_impl(amplitude: f64) -> f64 {
 @export("to_db")
 pub fn to_db(amplitude: f64) -> f64 { to_db_impl(amplitude) }
 
+@overflow(wrap)
 fn compute_meter(
     data: [u8],
     pcm_off: u64,
@@ -819,35 +1263,97 @@ fn compute_meter(
     start_frame: u64,
     window: u64,
     gain: f64,
-) -> MeterLevels {
+) -> MeterLevels requires buf_channels >= 1u64 && buf_channels <= 8u64 &&
+    pcm_off <= data.len() &&
+    start_frame <= (data.len() - pcm_off) / 4u64 / buf_channels &&
+    window <= (data.len() - pcm_off) / 4u64 / buf_channels - start_frame {
     if window == 0u64 { return MeterLevels { avg: DB_FLOOR, peak: DB_FLOOR } }
     let src_ch = if channel < buf_channels { channel } else { 0u64 };
+    let stride = buf_channels * 4u64;
+    let pos = pcm_off + ((start_frame * buf_channels + src_ch) * 4u64);
+    let g4 = std.simd.f32x4.splat(gain.to_f32());
+    let zero4 = std.simd.f32x4.splat(0.0);
+    let acc0 = zero4;
+    let acc1 = zero4;
+    let pk = zero4;
     let sum_sq = 0.0;
     let peak = 0.0;
-    let stride = buf_channels * 4u64;
-    let off = pcm_off + ((start_frame * buf_channels + src_ch) * 4u64);
     let left = window;
-    while left >= 4u64 {
-        let v0 = abs_f64(read_f32(data, off)) * gain;
-        let v1 = abs_f64(read_f32(data, off + stride)) * gain;
-        let v2 = abs_f64(read_f32(data, off + stride * 2u64)) * gain;
-        let v3 = abs_f64(read_f32(data, off + stride * 3u64)) * gain;
-        sum_sq = sum_sq + v0 * v0;
-        if v0 > peak { peak = v0 }
-        sum_sq = sum_sq + v1 * v1;
-        if v1 > peak { peak = v1 }
-        sum_sq = sum_sq + v2 * v2;
-        if v2 > peak { peak = v2 }
-        sum_sq = sum_sq + v3 * v3;
-        if v3 > peak { peak = v3 }
-        off = off + stride * 4u64;
-        left = left - 4u64;
+    let steps_left = window / 4u64;
+    if buf_channels == 2u64 {
+        let even = std.simd.boolx4.from_array([true, false, true, false]);
+        let odd = std.simd.boolx4.from_array([false, true, false, true]);
+        let mask = if src_ch == 0u64 { even } else { odd };
+        let vec_pos = pcm_off + start_frame * 8u64;
+        while steps_left > 0u64 {
+            let chunk = if steps_left >= 256u64 { 256u64 } else { steps_left };
+            let s = 0u64;
+            while s < chunk {
+                let v0 = std.simd.f32x4.mul(load4(data, vec_pos), g4);
+                let v1 = std.simd.f32x4.mul(load4(data, vec_pos + 16u64), g4);
+                let a0 = std.simd.f32x4.abs(std.simd.f32x4.select(mask, v0, zero4));
+                let a1 = std.simd.f32x4.abs(std.simd.f32x4.select(mask, v1, zero4));
+                pk = std.simd.f32x4.max(pk, std.simd.f32x4.max(a0, a1));
+                acc0 = std.simd.f32x4.add(acc0, std.simd.f32x4.mul(a0, a0));
+                acc1 = std.simd.f32x4.add(acc1, std.simd.f32x4.mul(a1, a1));
+                vec_pos = vec_pos + 32u64;
+                s = s + 1u64;
+            };
+            steps_left = steps_left - chunk;
+            left = left - chunk * 4u64;
+            sum_sq = sum_sq + std.simd.f32x4.reduce_add(std.simd.f32x4.add(acc0, acc1)).to_f64();
+            acc0 = zero4;
+            acc1 = zero4;
+        };
+    } else if buf_channels == 1u64 {
+        while steps_left > 0u64 {
+            let chunk = if steps_left >= 256u64 { 256u64 } else { steps_left };
+            let s = 0u64;
+            while s < chunk {
+                let v = std.simd.f32x4.mul(load4(data, pos), g4);
+                let a = std.simd.f32x4.abs(v);
+                pk = std.simd.f32x4.max(pk, a);
+                acc0 = std.simd.f32x4.add(acc0, std.simd.f32x4.mul(a, a));
+                pos = pos + 16u64;
+                s = s + 1u64;
+            };
+            steps_left = steps_left - chunk;
+            left = left - chunk * 4u64;
+            sum_sq = sum_sq + std.simd.f32x4.reduce_add(acc0).to_f64();
+            acc0 = zero4;
+        };
+    } else {
+        while steps_left > 0u64 {
+            let chunk = if steps_left >= 256u64 { 256u64 } else { steps_left };
+            let s = 0u64;
+            while s < chunk {
+                let v = std.simd.f32x4.from_array([
+                    load_f32_bits(data, pos),
+                    load_f32_bits(data, pos + stride),
+                    load_f32_bits(data, pos + stride * 2u64),
+                    load_f32_bits(data, pos + stride * 3u64),
+                ]);
+                let a = std.simd.f32x4.abs(std.simd.f32x4.mul(v, g4));
+                pk = std.simd.f32x4.max(pk, a);
+                acc0 = std.simd.f32x4.add(acc0, std.simd.f32x4.mul(a, a));
+                pos = pos + stride * 4u64;
+                s = s + 1u64;
+            };
+            steps_left = steps_left - chunk;
+            left = left - chunk * 4u64;
+            sum_sq = sum_sq + std.simd.f32x4.reduce_add(acc0).to_f64();
+            acc0 = zero4;
+        };
     };
+    let vpeak = std.simd.f32x4.reduce_max(pk);
+    if vpeak.to_f64() > peak { peak = vpeak.to_f64() };
+    let done_frames = window - left;
+    let tail_pos = pcm_off + ((start_frame + done_frames) * buf_channels + src_ch) * 4u64;
     while left > 0u64 {
-        let v = abs_f64(read_f32(data, off)) * gain;
+        let v = abs_f64(read_f32(data, tail_pos)) * gain;
         sum_sq = sum_sq + v * v;
-        if v > peak { peak = v }
-        off = off + stride;
+        if v > peak { peak = v };
+        tail_pos = tail_pos + stride;
         left = left - 1u64;
     };
     let rms = (sum_sq / window.to_f64()).sqrt();
@@ -870,7 +1376,7 @@ pub fn meter_channel(
     out_off: u64,
 ) -> u64 {
     if channels == 0u64 || channels > 8u64 || channel >= channels { return 0u64 }
-    if !in_bounds(ws, out_off, 16u64) { return 0u64 }
+    if out_off > ws.len() || 16u64 > ws.len() - out_off { return 0u64 }
     if frame_length > ws.len() / 4u64 / channels { return 0u64 }
     let total_bytes = frame_length * channels * 4u64;
     if !in_bounds(ws, pcm_off, total_bytes) { return 0u64 }
@@ -903,7 +1409,7 @@ pub fn meter_levels(
 ) -> u64 {
     if buf_channels == 0u64 || buf_channels > 8u64 { return 0u64 }
     if sample_rate == 0u64 { return 0u64 }
-    if !in_bounds(ws, out_off, METER_OUTPUT_SIZE) { return 0u64 }
+    if out_off > ws.len() || 128u64 > ws.len() - out_off { return 0u64 }
     if frame_length > ws.len() / 4u64 / buf_channels { return 0u64 }
     let total_bytes = frame_length * buf_channels * 4u64;
     if !in_bounds(ws, pcm_off, total_bytes) { return 0u64 }
@@ -924,9 +1430,11 @@ pub fn meter_levels(
     };
     let window = if frame_length == 0u64 {
         0u64
-    } else {
+    } else if start < frame_length {
         let avail = frame_length - start;
         if METER_WINDOW < avail { METER_WINDOW } else { avail }
+    } else {
+        0u64
     };
 
     let floor_bits = std.f64.to_bits(DB_FLOOR);
@@ -934,10 +1442,23 @@ pub fn meter_levels(
         write_u64(mut ws, out_off + ch * 8u64, floor_bits);
         write_u64(mut ws, out_off + 64u64 + ch * 8u64, floor_bits);
     }
-    for ch in 0..n {
+    let limit = if n < buf_channels { n } else { buf_channels };
+    let first_avg = floor_bits;
+    let first_peak = floor_bits;
+    for ch in 0..limit {
         let levels = compute_meter(ws, pcm_off, buf_channels, ch, start, window, gain);
-        write_u64(mut ws, out_off + ch * 8u64, std.f64.to_bits(levels.avg));
-        write_u64(mut ws, out_off + 64u64 + ch * 8u64, std.f64.to_bits(levels.peak));
+        let avg_bits = std.f64.to_bits(levels.avg);
+        let peak_bits = std.f64.to_bits(levels.peak);
+        if ch == 0u64 {
+            first_avg = avg_bits;
+            first_peak = peak_bits;
+        };
+        write_u64(mut ws, out_off + ch * 8u64, avg_bits);
+        write_u64(mut ws, out_off + 64u64 + ch * 8u64, peak_bits);
+    }
+    for ch in limit..n {
+        write_u64(mut ws, out_off + ch * 8u64, first_avg);
+        write_u64(mut ws, out_off + 64u64 + ch * 8u64, first_peak);
     }
     n
 }
@@ -984,6 +1505,13 @@ fn adsr_at(t: f64, attack: f64, decay: f64, sustain: f64) -> f64 {
         return 1.0 + (sustain - 1.0) * progress;
     }
     sustain
+}
+
+@overflow(wrap)
+@inline(always)
+fn write_stereo_frame(mut ws: [u8], dst_off: u64, f: u64, l: f64, r: f64) {
+    write_f32(mut ws, dst_off + f * 8u64, l);
+    write_f32(mut ws, dst_off + f * 8u64 + 4u64, r);
 }
 
 // Synthesizes a stereo float32 ADSR tone into the workspace.
@@ -1063,8 +1591,7 @@ pub fn synth_tone(
         let mono = wave * g * env;
         let l = finish_sample(mono * gl, false);
         let r = finish_sample(mono * gr, false);
-        write_f32(mut ws, dst_off + f * 8u64, l);
-        write_f32(mut ws, dst_off + f * 8u64 + 4u64, r);
+        write_stereo_frame(mut ws, dst_off, f, l, r);
     }
     frames
 }
@@ -1130,8 +1657,7 @@ pub fn synth_haptic(
             rem * rem
         };
         let value = finish_sample(mixed * env * level, false);
-        write_f32(mut ws, dst_off + f * 8u64, value);
-        write_f32(mut ws, dst_off + f * 8u64 + 4u64, value);
+        write_stereo_frame(mut ws, dst_off, f, value, value);
     }
     frames
 }

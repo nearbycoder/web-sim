@@ -1,0 +1,1338 @@
+// Fast, allocation-free snapshot canonicalization and validation. Works over
+// byte spans in the input JSON so no string or buffer heap is required.
+namespace state_codec;
+
+const FS_MAX_FIELDS: u64 = 256u64;
+const FS_FNV_OFF: u64 = 14695981039346656037u64;
+const FS_FNV_PRIME: u64 = 1099511628211u64;
+
+const FS_K_FORMAT: u64 = 29796293746u64;
+const FS_K_VERSION: u64 = 32615492151u64;
+const FS_K_SCHEMA: u64 = 60020354170u64;
+const FS_K_APP: u64 = 12975768460u64;
+const FS_K_FIELDS: u64 = 26382466780u64;
+const FS_K_PLATFORM: u64 = 34835544786u64;
+const FS_K_BUNDLE_ID: u64 = 37285315168u64;
+const FS_K_CREATED: u64 = 41085308750u64;
+const FS_K_DIGEST: u64 = 28385667837u64;
+const FS_K_SHA256: u64 = 26328570970u64;
+
+const FS_T_NULL: u64 = 1u64;
+const FS_T_STRING: u64 = 2u64;
+const FS_T_NUMBER: u64 = 3u64;
+const FS_T_OTHER: u64 = 4u64;
+
+@derive(Copy)
+struct FParser {
+    src: [u8],
+    at: u64,
+    bad: bool,
+}
+
+@derive(Copy)
+struct FTaken {
+    kind: u64,
+    span: u64,
+}
+
+@derive(Copy)
+struct DecStr {
+    src: [u8],
+    pos: u64,
+    end: u64,
+    pend: [u8; 4],
+    pidx: u64,
+    plen: u64,
+}
+
+struct FastSink {
+    dst: [u8],
+    pos: u64,
+    state: [u32; 8],
+    block: [u8; 64],
+    blen: u64,
+    tlen: u64,
+}
+
+struct FDoc {
+    raw: [u8],
+    parsed_ok: bool,
+    is_object: bool,
+    format_span: u64,
+    format_ok: bool,
+    version_type: u64,
+    version_num: u64,
+    schema_present: bool,
+    schema_type: u64,
+    schema_num: u64,
+    app_ok: bool,
+    bundle_span: u64,
+    revision_span: u64,
+    fields_present: bool,
+    fields_is_object: bool,
+    fields_count: u64,
+    table: [u64; 768],
+    platform_present: bool,
+    platform_type: u64,
+    platform_span: u64,
+    bundle_id_present: bool,
+    bundle_id_type: u64,
+    bundle_id_span: u64,
+    created_present: bool,
+    created_type: u64,
+    created_span: u64,
+    digest_present: bool,
+    digest_type: u64,
+    digest_span: u64,
+    sha_present: bool,
+    sha_type: u64,
+    sha_span: u64,
+}
+
+@overflow(wrap)
+fn fs_pack(s: u64, e: u64) -> u64 { (s << 32u64) | (e & 4294967295u64) }
+fn fs_s(p: u64) -> u64 { p >> 32u64 }
+fn fs_e(p: u64) -> u64 { p & 4294967295u64 }
+
+fn fs_empty_doc(raw: [u8]) -> FDoc {
+    FDoc {
+        raw: raw,
+        parsed_ok: false,
+        is_object: false,
+        format_span: 0u64,
+        format_ok: false,
+        version_type: 0u64,
+        version_num: 0u64,
+        schema_present: false,
+        schema_type: 0u64,
+        schema_num: 0u64,
+        app_ok: false,
+        bundle_span: 0u64,
+        revision_span: 0u64,
+        fields_present: false,
+        fields_is_object: false,
+        fields_count: 0u64,
+        table: [0u64; 768],
+        platform_present: false,
+        platform_type: 0u64,
+        platform_span: 0u64,
+        bundle_id_present: false,
+        bundle_id_type: 0u64,
+        bundle_id_span: 0u64,
+        created_present: false,
+        created_type: 0u64,
+        created_span: 0u64,
+        digest_present: false,
+        digest_type: 0u64,
+        digest_span: 0u64,
+        sha_present: false,
+        sha_type: 0u64,
+        sha_span: 0u64,
+    }
+}
+
+@overflow(wrap)
+fn fs_ws(mut p: FParser) {
+    while p.at < p.src.len() {
+        let c = p.src[p.at];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.at = p.at + 1u64 } else { break }
+    }
+}
+
+@overflow(wrap)
+fn fs_hex(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+    else { 256u64 }
+}
+
+@overflow(wrap)
+fn fs_scan_string(mut p: FParser) -> u64 {
+    let n = p.src.len();
+    if p.at >= n || p.src[p.at] != 34u8 { p.bad = true; return 0u64 };
+    p.at = p.at + 1u64;
+    let start = p.at;
+    while p.at < n {
+        let c = p.src[p.at];
+        if c == 34u8 {
+            let end = p.at;
+            p.at = p.at + 1u64;
+            return fs_pack(start, end)
+        };
+        if c < 32u8 { p.bad = true; return 0u64 };
+        if c == 92u8 {
+            p.at = p.at + 1u64;
+            if p.at >= n { p.bad = true; return 0u64 };
+            let e = p.src[p.at];
+            if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 || e == 102u8 ||
+               e == 110u8 || e == 114u8 || e == 116u8 {
+                p.at = p.at + 1u64
+            } else if e == 117u8 {
+                if p.at + 4u64 >= n { p.bad = true; return 0u64 };
+                for k in 1..=4u64 {
+                    if fs_hex(p.src[p.at + k]) > 15u64 { p.bad = true; return 0u64 };
+                };
+                p.at = p.at + 5u64
+            } else {
+                p.bad = true;
+                return 0u64
+            }
+        } else {
+            p.at = p.at + 1u64
+        }
+    };
+    p.bad = true;
+    0u64
+}
+
+@overflow(wrap)
+fn fs_skip_number(mut p: FParser) {
+    let n = p.src.len();
+    if p.at < n && p.src[p.at] == 45u8 { p.at = p.at + 1u64 };
+    let digits = 0u64;
+    while p.at < n && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 {
+        p.at = p.at + 1u64;
+        digits = digits + 1u64
+    };
+    if digits == 0u64 { p.bad = true; return };
+    if p.at < n && p.src[p.at] == 46u8 {
+        p.at = p.at + 1u64;
+        let frac = 0u64;
+        while p.at < n && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 {
+            p.at = p.at + 1u64;
+            frac = frac + 1u64
+        };
+        if frac == 0u64 { p.bad = true; return }
+    };
+    if p.at < n && (p.src[p.at] == 101u8 || p.src[p.at] == 69u8) {
+        p.at = p.at + 1u64;
+        if p.at < n && (p.src[p.at] == 43u8 || p.src[p.at] == 45u8) { p.at = p.at + 1u64 };
+        let exp = 0u64;
+        while p.at < n && p.src[p.at] >= 48u8 && p.src[p.at] <= 57u8 {
+            p.at = p.at + 1u64;
+            exp = exp + 1u64
+        };
+        if exp == 0u64 { p.bad = true }
+    };
+}
+
+@overflow(wrap)
+fn fs_match(mut p: FParser, target: [u8]) -> bool {
+    if p.at + target.len() > p.src.len() { p.bad = true; return false };
+    for i in 0..target.len() {
+        if p.src[p.at + i] != target[i] { p.bad = true; return false }
+    };
+    p.at = p.at + target.len();
+    true
+}
+
+@overflow(wrap)
+fn fs_skip_value(mut p: FParser) {
+    fs_ws(mut p);
+    if p.at >= p.src.len() { p.bad = true; return };
+    let c = p.src[p.at];
+    if c == 34u8 {
+        let _ = fs_scan_string(mut p);
+    } else if c == 123u8 {
+        p.at = p.at + 1u64;
+        fs_ws(mut p);
+        if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return };
+        while p.at < p.src.len() && !p.bad {
+            fs_ws(mut p);
+            if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return };
+            let _ = fs_scan_string(mut p);
+            if p.bad { return };
+            fs_ws(mut p);
+            if p.at >= p.src.len() || p.src[p.at] != 58u8 { p.bad = true; return };
+            p.at = p.at + 1u64;
+            fs_skip_value(mut p);
+            if p.bad { return };
+            fs_ws(mut p);
+            if p.at >= p.src.len() { p.bad = true; return };
+            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+            else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return }
+            else { p.bad = true; return }
+        }
+    } else if c == 91u8 {
+        p.at = p.at + 1u64;
+        fs_ws(mut p);
+        if p.at < p.src.len() && p.src[p.at] == 93u8 { p.at = p.at + 1u64; return };
+        while p.at < p.src.len() && !p.bad {
+            fs_skip_value(mut p);
+            if p.bad { return };
+            fs_ws(mut p);
+            if p.at >= p.src.len() { p.bad = true; return };
+            if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+            else if p.src[p.at] == 93u8 { p.at = p.at + 1u64; return }
+            else { p.bad = true; return }
+        }
+    } else if c == 110u8 {
+        let _ = fs_match(mut p, b"null");
+    } else if c == 116u8 {
+        let _ = fs_match(mut p, b"true");
+    } else if c == 102u8 {
+        let _ = fs_match(mut p, b"false");
+    } else if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        fs_skip_number(mut p);
+    } else {
+        p.bad = true
+    }
+}
+
+fn fs_take(mut p: FParser) -> FTaken {
+    fs_ws(mut p);
+    if p.at >= p.src.len() { p.bad = true; return FTaken { kind: FS_T_OTHER, span: 0u64 } };
+    let c = p.src[p.at];
+    if c == 34u8 {
+        let sp = fs_scan_string(mut p);
+        if p.bad { return FTaken { kind: FS_T_OTHER, span: 0u64 } };
+        return FTaken { kind: FS_T_STRING, span: sp }
+    };
+    if c == 110u8 {
+        let _ = fs_match(mut p, b"null");
+        return FTaken { kind: FS_T_NULL, span: 0u64 }
+    };
+    if c == 116u8 {
+        let _ = fs_match(mut p, b"true");
+        return FTaken { kind: FS_T_OTHER, span: 0u64 }
+    };
+    if c == 102u8 {
+        let _ = fs_match(mut p, b"false");
+        return FTaken { kind: FS_T_OTHER, span: 0u64 }
+    };
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let start = p.at;
+        fs_skip_number(mut p);
+        return FTaken { kind: FS_T_NUMBER, span: fs_pack(start, p.at) }
+    };
+    if c == 123u8 || c == 91u8 {
+        fs_skip_value(mut p);
+        return FTaken { kind: FS_T_OTHER, span: 0u64 }
+    };
+    p.bad = true;
+    FTaken { kind: FS_T_OTHER, span: 0u64 }
+}
+
+// ---- Decoded byte iterator for JSON string spans -------------------------
+
+fn ds_new(src: [u8], span: u64) -> DecStr {
+    DecStr {
+        src: src,
+        pos: fs_s(span),
+        end: fs_e(span),
+        pend: [0u8; 4],
+        pidx: 0u64,
+        plen: 0u64,
+    }
+}
+
+@overflow(wrap)
+fn ds_put_cp(mut d: DecStr, cp: u64) -> u8 {
+    if cp < 128u64 {
+        d.pend[0] = cp.to_u8();
+        d.plen = 1u64
+    } else if cp < 2048u64 {
+        d.pend[0] = (192u64 + cp / 64u64).to_u8();
+        d.pend[1] = (128u64 + cp % 64u64).to_u8();
+        d.plen = 2u64
+    } else if cp < 65536u64 {
+        d.pend[0] = (224u64 + cp / 4096u64).to_u8();
+        d.pend[1] = (128u64 + (cp / 64u64) % 64u64).to_u8();
+        d.pend[2] = (128u64 + cp % 64u64).to_u8();
+        d.plen = 3u64
+    } else {
+        d.pend[0] = (240u64 + cp / 262144u64).to_u8();
+        d.pend[1] = (128u64 + (cp / 4096u64) % 64u64).to_u8();
+        d.pend[2] = (128u64 + (cp / 64u64) % 64u64).to_u8();
+        d.pend[3] = (128u64 + cp % 64u64).to_u8();
+        d.plen = 4u64
+    };
+    d.pidx = 1u64;
+    d.pend[0]
+}
+
+@overflow(wrap)
+fn ds_hex4(src: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    for i in 0..4u64 { v = v * 16u64 + fs_hex(src[at + i]) };
+    v
+}
+
+@overflow(wrap)
+fn ds_next(mut d: DecStr) -> i64 {
+    if d.pidx < d.plen {
+        let b = d.pend[d.pidx];
+        d.pidx = d.pidx + 1u64;
+        return b.to_i64()
+    };
+    if d.pos >= d.end { return -1i64 };
+    let c = d.src[d.pos];
+    d.pos = d.pos + 1u64;
+    if c != 92u8 { return c.to_i64() };
+    if d.pos >= d.end { return -1i64 };
+    let e = d.src[d.pos];
+    d.pos = d.pos + 1u64;
+    if e == 34u8 || e == 92u8 || e == 47u8 { return e.to_i64() };
+    if e == 98u8 { return 8i64 };
+    if e == 102u8 { return 12i64 };
+    if e == 110u8 { return 10i64 };
+    if e == 114u8 { return 13i64 };
+    if e == 116u8 { return 9i64 };
+    if e != 117u8 { return -1i64 };
+    if d.pos + 4u64 > d.end { return -1i64 };
+    let cp = ds_hex4(d.src, d.pos);
+    d.pos = d.pos + 4u64;
+    if cp >= 55296u64 && cp <= 56319u64 {
+        if d.pos + 6u64 <= d.end && d.src[d.pos] == 92u8 && d.src[d.pos + 1u64] == 117u8 {
+            let lo = ds_hex4(d.src, d.pos + 2u64);
+            if lo >= 56320u64 && lo <= 57343u64 {
+                d.pos = d.pos + 6u64;
+                cp = 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64)
+            } else {
+                cp = 65533u64
+            }
+        } else {
+            cp = 65533u64
+        }
+    } else if cp >= 56320u64 && cp <= 57343u64 {
+        cp = 65533u64
+    };
+    ds_put_cp(mut d, cp).to_i64()
+}
+
+@overflow(wrap)
+fn ds_len(src: [u8], span: u64) -> u64 {
+    let d = ds_new(src, span);
+    let n = 0u64;
+    while ds_next(mut d) >= 0i64 { n = n + 1u64 };
+    n
+}
+
+@overflow(wrap)
+fn ds_code(src: [u8], span: u64) -> u64 {
+    let d = ds_new(src, span);
+    let h = FS_FNV_OFF;
+    let n = 0u64;
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        h = (h ^ b.to_u64()) * FS_FNV_PRIME;
+        n = n + 1u64;
+        b = ds_next(mut d)
+    };
+    (n << 32u64) | (h & 4294967295u64)
+}
+
+@overflow(wrap)
+fn ds_eq_bytes(src: [u8], span: u64, target: [u8]) -> bool {
+    let d = ds_new(src, span);
+    let i = 0u64;
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        if i >= target.len() { return false };
+        if b.to_u64() != target[i].to_u64() { return false };
+        i = i + 1u64;
+        b = ds_next(mut d)
+    };
+    i == target.len()
+}
+
+fn ds_eq(src: [u8], a: u64, b: u64) -> bool {
+    if a == b { return true };
+    let da = ds_new(src, a);
+    let db = ds_new(src, b);
+    let x = ds_next(mut da);
+    let y = ds_next(mut db);
+    while x >= 0i64 && y >= 0i64 {
+        if x != y { return false };
+        x = ds_next(mut da);
+        y = ds_next(mut db)
+    };
+    x == y
+}
+
+fn ds_cmp(src: [u8], a: u64, b: u64) -> i64 {
+    let da = ds_new(src, a);
+    let db = ds_new(src, b);
+    let x = ds_next(mut da);
+    let y = ds_next(mut db);
+    while x >= 0i64 && y >= 0i64 {
+        if x < y { return -1i64 };
+        if x > y { return 1i64 };
+        x = ds_next(mut da);
+        y = ds_next(mut db)
+    };
+    if x < 0i64 && y < 0i64 { 0i64 } else if x < 0i64 { -1i64 } else { 1i64 }
+}
+
+// ---- Sink: bounded output + streaming SHA-256 -----------------------------
+
+fn sink_new(mut dst: [u8]) -> FastSink {
+    FastSink {
+        dst: dst,
+        pos: 0u64,
+        state: [
+            0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+            0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+        ],
+        block: [0u8; 64],
+        blen: 0u64,
+        tlen: 0u64,
+    }
+}
+
+@overflow(wrap)
+fn sink_put(mut s: FastSink, b: u8) {
+    if s.pos < s.dst.len() { s.dst[s.pos] = b };
+    s.pos = s.pos + 1u64;
+    s.block[s.blen] = b;
+    s.blen = s.blen + 1u64;
+    s.tlen = s.tlen + 1u64;
+    if s.blen == 64u64 {
+        let blk = s.block;
+        sha_compress(mut s.state, blk);
+        s.blen = 0u64
+    }
+}
+
+@overflow(wrap)
+fn sink_bytes(mut s: FastSink, data: [u8]) {
+    for i in 0..data.len() { sink_put(mut s, data[i]) }
+}
+
+@overflow(wrap)
+fn sink_escaped(mut s: FastSink, b: u8) {
+    if b == 34u8 { sink_put(mut s, 92u8); sink_put(mut s, 34u8) }
+    else if b == 92u8 { sink_put(mut s, 92u8); sink_put(mut s, 92u8) }
+    else if b == 8u8 { sink_put(mut s, 92u8); sink_put(mut s, 98u8) }
+    else if b == 12u8 { sink_put(mut s, 92u8); sink_put(mut s, 102u8) }
+    else if b == 10u8 { sink_put(mut s, 92u8); sink_put(mut s, 110u8) }
+    else if b == 13u8 { sink_put(mut s, 92u8); sink_put(mut s, 114u8) }
+    else if b == 9u8 { sink_put(mut s, 92u8); sink_put(mut s, 116u8) }
+    else if b < 32u8 {
+        sink_put(mut s, 92u8);
+        sink_put(mut s, 117u8);
+        sink_put(mut s, 48u8);
+        sink_put(mut s, 48u8);
+        sink_put(mut s, hex_digit((b >> 4u8).to_u64()));
+        sink_put(mut s, hex_digit((b & 15u8).to_u64()))
+    } else {
+        sink_put(mut s, b)
+    }
+}
+
+fn ds_emit_json(src: [u8], span: u64, mut s: FastSink) {
+    sink_put(mut s, 34u8);
+    let d = ds_new(src, span);
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        sink_escaped(mut s, b.to_u8());
+        b = ds_next(mut d)
+    };
+    sink_put(mut s, 34u8)
+}
+
+@overflow(wrap)
+fn text_emit_json(src: [u8], start: u64, end: u64, mut s: FastSink) {
+    sink_put(mut s, 34u8);
+    for i in start..end { sink_escaped(mut s, src[i]) };
+    sink_put(mut s, 34u8)
+}
+
+@overflow(wrap)
+fn sink_digest(mut s: FastSink) -> [u8; 32] {
+    let bits = s.tlen * 8u64;
+    s.block[s.blen] = 0x80u8;
+    s.blen = s.blen + 1u64;
+    if s.blen > 56u64 {
+        for i in s.blen..64u64 { s.block[i] = 0u8 };
+        let blk = s.block;
+        sha_compress(mut s.state, blk);
+        for i in 0..64u64 { s.block[i] = 0u8 }
+    } else {
+        for i in s.blen..64u64 { s.block[i] = 0u8 }
+    };
+    for i in 0..8u64 {
+        s.block[56u64 + i] = ((bits >> ((7u64 - i) * 8u64)) & 255u64).to_u8()
+    };
+    let blk = s.block;
+    sha_compress(mut s.state, blk);
+    let digest = [0u8; 32];
+    for i in 0..8u64 { sha_put_be32(mut digest, i * 4u64, s.state[i]) };
+    digest
+}
+
+@overflow(wrap)
+fn sink_hex_equal(mut s: FastSink, target_raw: [u8], target_span: u64) -> bool {
+    let digest = sink_digest(mut s);
+    let hex = [0u8; 64];
+    for i in 0..64u64 {
+        hex[i] = hex_digit(if (i & 1u64) == 0u64 {
+            digest[i / 2u64].to_u64() >> 4u64
+        } else {
+            digest[i / 2u64].to_u64() & 15u64
+        })
+    };
+    ds_eq_bytes(target_raw, target_span, hex)
+}
+
+// ---- Fields table ---------------------------------------------------------
+
+@overflow(wrap)
+fn fs_find_field(doc: FDoc, kspan: u64) -> u64 {
+    let i = 0u64;
+    while i < doc.fields_count {
+        if ds_eq(doc.raw, doc.table[i * 3u64], kspan) { return i };
+        i = i + 1u64
+    };
+    18446744073709551615u64
+}
+
+@overflow(wrap)
+fn fs_add_field(mut doc: FDoc, kspan: u64, t: FTaken) -> bool {
+    let found = fs_find_field(doc, kspan);
+    let vspan = if t.kind == FS_T_STRING { t.span } else { 0u64 };
+    let flags = if t.kind == FS_T_STRING { 1u64 } else { 0u64 };
+    if found != 18446744073709551615u64 {
+        doc.table[found * 3u64 + 1u64] = vspan;
+        doc.table[found * 3u64 + 2u64] = flags;
+        return true
+    };
+    if doc.fields_count >= FS_MAX_FIELDS { return false };
+    let at = doc.fields_count * 3u64;
+    doc.table[at] = kspan;
+    doc.table[at + 1u64] = vspan;
+    doc.table[at + 2u64] = flags;
+    doc.fields_count = doc.fields_count + 1u64;
+    true
+}
+
+@overflow(wrap)
+fn fs_fields_object(mut p: FParser, mut doc: FDoc) -> bool {
+    p.at = p.at + 1u64;
+    fs_ws(mut p);
+    if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return true };
+    while p.at < p.src.len() && !p.bad {
+        fs_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return false };
+        let kspan = fs_scan_string(mut p);
+        if p.bad { return false };
+        fs_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 58u8 { p.bad = true; return false };
+        p.at = p.at + 1u64;
+        let t = fs_take(mut p);
+        if p.bad { return false };
+        if !fs_add_field(mut doc, kspan, t) { p.bad = true; return false };
+        fs_ws(mut p);
+        if p.at >= p.src.len() { p.bad = true; return false };
+        if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+        else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return true }
+        else { p.bad = true; return false }
+    };
+    false
+}
+
+@overflow(wrap)
+fn fs_app_object(mut p: FParser, mut doc: FDoc) {
+    doc.bundle_span = 0u64;
+    doc.revision_span = 0u64;
+    doc.app_ok = false;
+    p.at = p.at + 1u64;
+    fs_ws(mut p);
+    if p.at < p.src.len() && p.src[p.at] == 125u8 { p.at = p.at + 1u64; return };
+    while p.at < p.src.len() && !p.bad {
+        fs_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 34u8 { p.bad = true; return };
+        let kspan = fs_scan_string(mut p);
+        if p.bad { return };
+        fs_ws(mut p);
+        if p.at >= p.src.len() || p.src[p.at] != 58u8 { p.bad = true; return };
+        p.at = p.at + 1u64;
+        if ds_eq_bytes(doc.raw, kspan, b"bundle") {
+            let t = fs_take(mut p);
+            if t.kind == FS_T_STRING && ds_len(doc.raw, t.span) > 0u64 {
+                doc.bundle_span = t.span;
+                doc.app_ok = true
+            } else {
+                doc.bundle_span = 0u64;
+                doc.app_ok = false
+            }
+        } else if ds_eq_bytes(doc.raw, kspan, b"revision") {
+            let t = fs_take(mut p);
+            doc.revision_span = if t.kind == FS_T_STRING { t.span } else { 0u64 }
+        } else {
+            fs_skip_value(mut p)
+        };
+        if p.bad { return };
+        fs_ws(mut p);
+        if p.at >= p.src.len() { p.bad = true; return };
+        if p.src[p.at] == 44u8 { p.at = p.at + 1u64 }
+        else if p.src[p.at] == 125u8 { p.at = p.at + 1u64; return }
+        else { p.bad = true; return }
+    }
+}
+
+@overflow(wrap)
+fn fs_version_num(raw: [u8], span: u64) -> u64 {
+    if fs_e(span) - fs_s(span) != 1u64 { return 0u64 };
+    let b = raw[fs_s(span)];
+    if b == 49u8 { 1u64 } else if b == 50u8 { 2u64 } else { 0u64 }
+}
+
+@overflow(wrap)
+fn fs_snapshot_doc(raw: [u8], mut doc: FDoc) {
+    let p = FParser { src: raw, at: 0u64, bad: false };
+    fs_ws(mut p);
+    if p.at >= raw.len() { return };
+    if raw[p.at] != 123u8 {
+        fs_skip_value(mut p);
+        fs_ws(mut p);
+        if !p.bad && p.at == raw.len() { doc.parsed_ok = true };
+        return
+    };
+    p.at = p.at + 1u64;
+    fs_ws(mut p);
+    if p.at < raw.len() && raw[p.at] == 125u8 {
+        p.at = p.at + 1u64;
+        fs_ws(mut p);
+        if !p.bad && p.at == raw.len() { doc.parsed_ok = true; doc.is_object = true };
+        return
+    };
+    while p.at < raw.len() && !p.bad {
+        fs_ws(mut p);
+        if p.at >= raw.len() || raw[p.at] != 34u8 { p.bad = true; break };
+        let kspan = fs_scan_string(mut p);
+        if p.bad { break };
+        fs_ws(mut p);
+        if p.at >= raw.len() || raw[p.at] != 58u8 { p.bad = true; break };
+        p.at = p.at + 1u64;
+        fs_ws(mut p);
+        if p.at >= raw.len() { p.bad = true; break };
+        let kc = ds_code(raw, kspan);
+        if kc == FS_K_APP {
+            if raw[p.at] == 123u8 {
+                fs_app_object(mut p, mut doc);
+                if p.bad { break }
+            } else {
+                let _ = fs_take(mut p);
+                doc.bundle_span = 0u64;
+                doc.revision_span = 0u64;
+                doc.app_ok = false;
+                if p.bad { break }
+            }
+        } else if kc == FS_K_FIELDS {
+            doc.fields_present = true;
+            if raw[p.at] == 123u8 {
+                if !fs_fields_object(mut p, mut doc) { p.bad = true; break };
+                doc.fields_is_object = true
+            } else {
+                let _ = fs_take(mut p);
+                doc.fields_is_object = false;
+                doc.fields_count = 0u64;
+                if p.bad { break }
+            }
+        } else {
+            let t = fs_take(mut p);
+            if p.bad { break };
+            if kc == FS_K_FORMAT {
+                doc.format_ok = t.kind == FS_T_STRING;
+                doc.format_span = if doc.format_ok { t.span } else { 0u64 }
+            } else if kc == FS_K_VERSION {
+                doc.version_type = t.kind;
+                doc.version_num = if t.kind == FS_T_NUMBER { fs_version_num(raw, t.span) } else { 0u64 }
+            } else if kc == FS_K_SCHEMA {
+                doc.schema_present = true;
+                doc.schema_type = t.kind;
+                doc.schema_num = if t.kind == FS_T_NUMBER { fs_version_num(raw, t.span) } else { 0u64 }
+            } else if kc == FS_K_PLATFORM {
+                doc.platform_present = true;
+                doc.platform_type = t.kind;
+                doc.platform_span = if t.kind == FS_T_STRING { t.span } else { 0u64 }
+            } else if kc == FS_K_BUNDLE_ID {
+                doc.bundle_id_present = true;
+                doc.bundle_id_type = t.kind;
+                doc.bundle_id_span = if t.kind == FS_T_STRING { t.span } else { 0u64 }
+            } else if kc == FS_K_CREATED {
+                doc.created_present = true;
+                doc.created_type = t.kind;
+                doc.created_span = if t.kind == FS_T_STRING { t.span } else { 0u64 }
+            } else if kc == FS_K_DIGEST {
+                doc.digest_present = true;
+                doc.digest_type = t.kind;
+                doc.digest_span = if t.kind == FS_T_STRING { t.span } else { 0u64 }
+            } else if kc == FS_K_SHA256 {
+                doc.sha_present = true;
+                doc.sha_type = t.kind;
+                doc.sha_span = if t.kind == FS_T_STRING { t.span } else { 0u64 }
+            }
+        };
+        fs_ws(mut p);
+        if p.at >= raw.len() { p.bad = true; break };
+        if raw[p.at] == 44u8 { p.at = p.at + 1u64 }
+        else if raw[p.at] == 125u8 { p.at = p.at + 1u64; break }
+        else { p.bad = true; break }
+    };
+    fs_ws(mut p);
+    if p.bad || p.at != raw.len() { return };
+    doc.parsed_ok = true;
+    doc.is_object = true
+}
+
+// ---- Validators -----------------------------------------------------------
+
+@overflow(wrap)
+fn fs_hex64_valid(raw: [u8], span: u64) -> bool {
+    let d = ds_new(raw, span);
+    let n = 0u64;
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        if n >= 64u64 { return false };
+        let c = b.to_u64();
+        if !((c >= 48u64 && c <= 57u64) || (c >= 97u64 && c <= 102u64)) { return false };
+        n = n + 1u64;
+        b = ds_next(mut d)
+    };
+    n == 64u64
+}
+
+@overflow(wrap)
+fn fs_base64_valid(raw: [u8], span: u64) -> bool {
+    let d = ds_new(raw, span);
+    let n = 0u64;
+    let pad = 0u64;
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        n = n + 1u64;
+        let c = b.to_u64();
+        if c == 61u64 {
+            pad = pad + 1u64;
+            if pad > 2u64 { return false }
+        } else {
+            if pad > 0u64 { return false };
+            if !((c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64) ||
+                (c >= 48u64 && c <= 57u64) || c == 43u64 || c == 47u64) { return false }
+        };
+        b = ds_next(mut d)
+    };
+    if (n % 4u64) != 0u64 { return false };
+    true
+}
+
+@overflow(wrap)
+fn fs_digits_at(s: [u8], n: u64, at: u64, count: u64) -> u64 {
+    if at + count > n { return 18446744073709551615u64 };
+    let v = 0u64;
+    for i in 0..count {
+        let c = swget(s, at + i);
+        if c < 48u8 || c > 57u8 { return 18446744073709551615u64 };
+        v = v * 10u64 + (c - 48u8).to_u64()
+    };
+    v
+}
+
+@overflow(wrap)
+fn fs_iso_date_valid_raw(s: [u8], n: u64) -> bool {
+    if n < 10u64 { return false };
+    if swget(s, 4u64) != 45u8 || swget(s, 7u64) != 45u8 { return false };
+    let year = fs_digits_at(s, n, 0u64, 4u64);
+    let month = fs_digits_at(s, n, 5u64, 2u64);
+    let day = fs_digits_at(s, n, 8u64, 2u64);
+    if year == 18446744073709551615u64 || month == 18446744073709551615u64 ||
+       day == 18446744073709551615u64 { return false };
+    if month < 1u64 || month > 12u64 { return false };
+    let dim = if month == 2u64 {
+        if (year % 4u64 == 0u64 && year % 100u64 != 0u64) || year % 400u64 == 0u64 { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { 30u64 } else { 31u64 };
+    if day < 1u64 || day > dim { return false };
+    if n == 10u64 { return true };
+    let sep = swget(s, 10u64);
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { return false };
+    if n < 16u64 || swget(s, 13u64) != 58u8 { return false };
+    let hour = fs_digits_at(s, n, 11u64, 2u64);
+    let minute = fs_digits_at(s, n, 14u64, 2u64);
+    if hour == 18446744073709551615u64 || minute == 18446744073709551615u64 { return false };
+    if hour > 23u64 || minute > 59u64 { return false };
+    let pos = 16u64;
+    if pos < n && swget(s, pos) == 58u8 {
+        let second = fs_digits_at(s, n, pos + 1u64, 2u64);
+        if second == 18446744073709551615u64 || second > 60u64 { return false };
+        pos = pos + 3u64
+    };
+    if pos < n && swget(s, pos) == 46u8 {
+        let start = pos + 1u64;
+        pos = start;
+        while pos < n {
+            let c = swget(s, pos);
+            if c < 48u8 || c > 57u8 { break };
+            pos = pos + 1u64
+        };
+        if pos == start { return false }
+    };
+    if pos == n { return true };
+    let zone = swget(s, pos);
+    if zone == 90u8 || zone == 122u8 { return pos + 1u64 == n };
+    if zone == 43u8 || zone == 45u8 {
+        if n == pos + 6u64 && swget(s, pos + 3u64) == 58u8 {
+            let zh = fs_digits_at(s, n, pos + 1u64, 2u64);
+            let zm = fs_digits_at(s, n, pos + 4u64, 2u64);
+            return zh != 18446744073709551615u64 && zm != 18446744073709551615u64 &&
+                zh <= 23u64 && zm <= 59u64
+        };
+        if n == pos + 5u64 {
+            let zh = fs_digits_at(s, n, pos + 1u64, 2u64);
+            let zm = fs_digits_at(s, n, pos + 3u64, 2u64);
+            return zh != 18446744073709551615u64 && zm != 18446744073709551615u64 &&
+                zh <= 23u64 && zm <= 59u64
+        }
+    };
+    false
+}
+
+@overflow(wrap)
+fn fs_iso_date_valid(raw: [u8], span: u64) -> bool {
+    let buf = [0u8; 96];
+    let d = ds_new(raw, span);
+    let n = 0u64;
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        if n >= 96u64 { return false };
+        buf[n] = b.to_u8();
+        n = n + 1u64;
+        b = ds_next(mut d)
+    };
+    fs_iso_date_valid_raw(buf, n)
+}
+
+@overflow(wrap)
+fn fs_fields_valid(doc: FDoc) -> bool {
+    let i = 0u64;
+    while i < doc.fields_count {
+        if doc.table[i * 3u64 + 2u64] == 0u64 { return false };
+        i = i + 1u64
+    };
+    true
+}
+
+@overflow(wrap)
+fn fs_fields_names_valid(doc: FDoc) -> bool {
+    let i = 0u64;
+    while i < doc.fields_count {
+        let span = doc.table[i * 3u64];
+        let d = ds_new(doc.raw, span);
+        let n = 0u64;
+        let b = ds_next(mut d);
+        while b >= 0i64 {
+            let c = b.to_u64();
+            let lower = c >= 97u64 && c <= 122u64;
+            let rest = n > 0u64 && ((c >= 65u64 && c <= 90u64) ||
+                (c >= 48u64 && c <= 57u64) || c == 95u64);
+            if !(lower || rest) { return false };
+            n = n + 1u64;
+            if n > 64u64 { return false };
+            b = ds_next(mut d)
+        };
+        if n == 0u64 { return false };
+        i = i + 1u64
+    };
+    true
+}
+
+@overflow(wrap)
+fn fs_first_invalid_field(doc: FDoc) -> u64 {
+    let i = 0u64;
+    while i < doc.fields_count {
+        if doc.table[i * 3u64 + 2u64] == 0u64 { return doc.table[i * 3u64] };
+        i = i + 1u64
+    };
+    0u64
+}
+
+// ---- Canonical emission ---------------------------------------------------
+
+@overflow(wrap)
+fn fs_sort_fields(mut doc: FDoc) {
+    let count = doc.fields_count;
+    let i = 0u64;
+    while i < count {
+        let best = i;
+        let j = i + 1u64;
+        while j < count {
+            let a = doc.table[j * 3u64];
+            let b = doc.table[best * 3u64];
+            if ds_cmp(doc.raw, a, b) < 0i64 { best = j };
+            j = j + 1u64
+        };
+        if best != i {
+            let ba = i * 3u64;
+            let bb = best * 3u64;
+            for k in 0..3u64 {
+                let tmp = doc.table[ba + k];
+                doc.table[ba + k] = doc.table[bb + k];
+                doc.table[bb + k] = tmp
+            }
+        };
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+fn fs_emit_fields(mut s: FastSink, doc: FDoc) -> bool {
+    if !fs_fields_valid(doc) { return false };
+    sink_put(mut s, 123u8);
+    let i = 0u64;
+    while i < doc.fields_count {
+        if i > 0u64 { sink_put(mut s, 44u8) };
+        let base = i * 3u64;
+        ds_emit_json(doc.raw, doc.table[base], mut s);
+        sink_put(mut s, 58u8);
+        ds_emit_json(doc.raw, doc.table[base + 1u64], mut s);
+        i = i + 1u64
+    };
+    sink_put(mut s, 125u8);
+    true
+}
+
+fn fs_emit_v1_doc(mut s: FastSink, mut doc: FDoc) -> bool {
+    if !fs_fields_valid(doc) { return false };
+    sink_bytes(mut s, b"{\"format\":");
+    ds_emit_json(doc.raw, doc.format_span, mut s);
+    sink_bytes(mut s, b",\"version\":");
+    sink_bytes(mut s, if doc.version_num == 1u64 { b"1" } else { b"2" });
+    sink_bytes(mut s, b",\"app\":{\"bundle\":");
+    ds_emit_json(doc.raw, doc.bundle_span, mut s);
+    sink_bytes(mut s, b",\"revision\":");
+    ds_emit_json(doc.raw, doc.revision_span, mut s);
+    sink_bytes(mut s, b"},\"fields\":");
+    fs_sort_fields(mut doc);
+    if !fs_emit_fields(mut s, doc) { return false };
+    sink_put(mut s, 125u8);
+    true
+}
+
+fn fs_emit_v2_doc(mut s: FastSink, mut doc: FDoc) -> bool {
+    if !fs_fields_valid(doc) { return false };
+    sink_bytes(mut s, b"{\"format\":");
+    ds_emit_json(doc.raw, doc.format_span, mut s);
+    sink_bytes(mut s, b",\"version\":2,\"schemaVersion\":2,\"platform\":");
+    ds_emit_json(doc.raw, doc.platform_span, mut s);
+    sink_bytes(mut s, b",\"bundleId\":");
+    ds_emit_json(doc.raw, doc.bundle_id_span, mut s);
+    sink_bytes(mut s, b",\"createdAt\":");
+    ds_emit_json(doc.raw, doc.created_span, mut s);
+    sink_bytes(mut s, b",\"app\":{\"bundle\":");
+    ds_emit_json(doc.raw, doc.bundle_span, mut s);
+    sink_bytes(mut s, b",\"revision\":");
+    ds_emit_json(doc.raw, doc.revision_span, mut s);
+    sink_bytes(mut s, b"},\"fields\":");
+    fs_sort_fields(mut doc);
+    if !fs_emit_fields(mut s, doc) { return false };
+    sink_put(mut s, 125u8);
+    true
+}
+
+fn fs_emit_v1_text(mut s: FastSink, version: u64, fmt: [u8], bundle: [u8],
+    revision: [u8], mut doc: FDoc) -> bool {
+    if !fs_fields_valid(doc) { return false };
+    sink_bytes(mut s, b"{\"format\":");
+    text_emit_json(fmt, 0u64, fmt.len(), mut s);
+    sink_bytes(mut s, b",\"version\":");
+    sink_bytes(mut s, if version == 1u64 { b"1" } else { b"2" });
+    sink_bytes(mut s, b",\"app\":{\"bundle\":");
+    text_emit_json(bundle, 0u64, bundle.len(), mut s);
+    sink_bytes(mut s, b",\"revision\":");
+    text_emit_json(revision, 0u64, revision.len(), mut s);
+    sink_bytes(mut s, b"},\"fields\":");
+    fs_sort_fields(mut doc);
+    if !fs_emit_fields(mut s, doc) { return false };
+    sink_put(mut s, 125u8);
+    true
+}
+
+fn fs_emit_v2_text(mut s: FastSink, fmt: [u8], platform: [u8], bundle_id: [u8],
+    created: [u8], bundle: [u8], revision: [u8], mut doc: FDoc) -> bool {
+    if !fs_fields_valid(doc) { return false };
+    sink_bytes(mut s, b"{\"format\":");
+    text_emit_json(fmt, 0u64, fmt.len(), mut s);
+    sink_bytes(mut s, b",\"version\":2,\"schemaVersion\":2,\"platform\":");
+    text_emit_json(platform, 0u64, platform.len(), mut s);
+    sink_bytes(mut s, b",\"bundleId\":");
+    text_emit_json(bundle_id, 0u64, bundle_id.len(), mut s);
+    sink_bytes(mut s, b",\"createdAt\":");
+    text_emit_json(created, 0u64, created.len(), mut s);
+    sink_bytes(mut s, b",\"app\":{\"bundle\":");
+    text_emit_json(bundle, 0u64, bundle.len(), mut s);
+    sink_bytes(mut s, b",\"revision\":");
+    text_emit_json(revision, 0u64, revision.len(), mut s);
+    sink_bytes(mut s, b"},\"fields\":");
+    fs_sort_fields(mut doc);
+    if !fs_emit_fields(mut s, doc) { return false };
+    sink_put(mut s, 125u8);
+    true
+}
+
+fn fs_canonical_for_doc(mut s: FastSink, mut doc: FDoc) -> bool {
+    if !doc.parsed_ok || !doc.is_object { return false };
+    if !doc.format_ok { return false };
+    let version = if doc.version_type != 0u64 && doc.version_type != FS_T_NULL {
+        doc.version_num
+    } else if doc.schema_present && doc.schema_type != FS_T_NULL {
+        doc.schema_num
+    } else { 0u64 };
+    if version != 1u64 && version != 2u64 { return false };
+    if !doc.app_ok { return false };
+    if !doc.fields_present || !doc.fields_is_object { return false };
+    let v2shape = doc.schema_present || doc.digest_present;
+    if v2shape && version == 2u64 {
+        if doc.schema_type != FS_T_NUMBER || doc.schema_num != 2u64 { return false };
+        if doc.platform_type != FS_T_STRING { return false };
+        let plen = ds_len(doc.raw, doc.platform_span);
+        if plen == 0u64 || plen > 32u64 { return false };
+        if doc.bundle_id_type != FS_T_STRING { return false };
+        if ds_len(doc.raw, doc.bundle_id_span) == 0u64 { return false };
+        if !ds_eq(doc.raw, doc.bundle_id_span, doc.bundle_span) { return false };
+        if doc.created_type != FS_T_STRING || ds_len(doc.raw, doc.created_span) == 0u64 { return false };
+        fs_emit_v2_doc(mut s, mut doc)
+    } else {
+        doc.version_num = version;
+        fs_emit_v1_doc(mut s, mut doc)
+    }
+}
+
+// ---- Validation messages --------------------------------------------------
+
+@overflow(wrap)
+fn msg_put(mut dst: [u8], pos: u64, b: u8) -> u64 {
+    if pos < dst.len() { dst[pos] = b };
+    pos + 1u64
+}
+
+@overflow(wrap)
+fn msg_bytes(mut dst: [u8], pos: u64, data: [u8]) -> u64 {
+    let p = pos;
+    for i in 0..data.len() { p = msg_put(mut dst, p, data[i]) };
+    p
+}
+
+fn msg_decoded(mut dst: [u8], pos: u64, raw: [u8], span: u64) -> u64 {
+    let p = pos;
+    let d = ds_new(raw, span);
+    let b = ds_next(mut d);
+    while b >= 0i64 {
+        p = msg_put(mut dst, p, b.to_u8());
+        b = ds_next(mut d)
+    };
+    p
+}
+
+fn fs_validate(raw: [u8], expected_bundle: [u8], force: bool, mut out: [u8]) -> u64 {
+    let doc = fs_empty_doc(raw);
+    fs_snapshot_doc(raw, mut doc);
+    let version = if doc.version_type != 0u64 && doc.version_type != FS_T_NULL {
+        doc.version_num
+    } else if doc.schema_present && doc.schema_type != FS_T_NULL {
+        doc.schema_num
+    } else { 0u64 };
+    if !doc.parsed_ok {
+        return msg_bytes(mut out, 0u64, b"Invalid state snapshot JSON.")
+    };
+    if !doc.is_object {
+        return msg_bytes(mut out, 0u64, b"Invalid state snapshot structure.")
+    };
+    if !doc.format_ok || !ds_eq_bytes(raw, doc.format_span, b"web-sim-snapshot") {
+        return msg_bytes(mut out, 0u64, b"Unsupported state snapshot format.")
+    };
+    if version != 1u64 && version != 2u64 {
+        return msg_bytes(mut out, 0u64, b"Unsupported state snapshot version.")
+    };
+    if !doc.app_ok {
+        return msg_bytes(mut out, 0u64, b"State snapshot is missing app bundle metadata.")
+    };
+    if !doc.fields_present || !doc.fields_is_object {
+        return msg_bytes(mut out, 0u64, b"State snapshot is missing fields map.")
+    };
+    let v2 = doc.schema_present || doc.digest_present;
+    let digest_span = 0u64;
+    if v2 && version == 2u64 {
+        if doc.schema_type != FS_T_NUMBER || doc.schema_num != 2u64 {
+            return msg_bytes(mut out, 0u64, b"Unsupported state snapshot schema version.")
+        };
+        if doc.platform_type != FS_T_STRING {
+            return msg_bytes(mut out, 0u64, b"State snapshot is missing platform metadata.")
+        };
+        let plen = ds_len(raw, doc.platform_span);
+        if plen == 0u64 || plen > 32u64 {
+            return msg_bytes(mut out, 0u64, b"State snapshot is missing platform metadata.")
+        };
+        if doc.bundle_id_type != FS_T_STRING || ds_len(raw, doc.bundle_id_span) == 0u64 {
+            return msg_bytes(mut out, 0u64, b"State snapshot is missing bundleId metadata.")
+        };
+        if !ds_eq(raw, doc.bundle_id_span, doc.bundle_span) {
+            return msg_bytes(mut out, 0u64, b"State snapshot bundle metadata does not match bundleId.")
+        };
+        if doc.created_type != FS_T_STRING || !fs_iso_date_valid(raw, doc.created_span) {
+            return msg_bytes(mut out, 0u64, b"State snapshot is missing a valid createdAt timestamp.")
+        };
+        if doc.digest_type != FS_T_STRING || !fs_hex64_valid(raw, doc.digest_span) {
+            return msg_bytes(mut out, 0u64, b"State snapshot is missing a valid SHA-256 integrity digest.")
+        };
+        if doc.sha_present && (doc.sha_type != FS_T_STRING ||
+            !ds_eq(raw, doc.sha_span, doc.digest_span)) {
+            return msg_bytes(mut out, 0u64, b"State snapshot SHA-256 integrity digests do not match.")
+        };
+        digest_span = doc.digest_span
+    } else {
+        if doc.schema_present && (doc.schema_type != FS_T_NUMBER || doc.schema_num != 1u64) {
+            return msg_bytes(mut out, 0u64, b"Unsupported state snapshot schema version.")
+        };
+        if doc.sha_type != FS_T_STRING || !fs_hex64_valid(raw, doc.sha_span) {
+            return msg_bytes(mut out, 0u64, b"State snapshot is missing a valid SHA-256 integrity digest.")
+        };
+        digest_span = doc.sha_span
+    };
+    if expected_bundle.len() > 0u64 && !force {
+        if !ds_eq_bytes(raw, doc.bundle_span, expected_bundle) {
+            let pos = 0u64;
+            pos = msg_bytes(mut out, pos, b"State snapshot bundle \"");
+            pos = msg_decoded(mut out, pos, raw, doc.bundle_span);
+            pos = msg_bytes(mut out, pos, b"\" does not match target app \"");
+            pos = msg_bytes(mut out, pos, expected_bundle);
+            return msg_bytes(mut out, pos, b"\".")
+        }
+    };
+    if !fs_fields_names_valid(doc) {
+        return msg_bytes(mut out, 0u64, b"Invalid guest storage field.")
+    };
+    let bad = fs_first_invalid_field(doc);
+    if bad != 0u64 {
+        let pos = 0u64;
+        pos = msg_bytes(mut out, pos, b"Corrupted snapshot field \"");
+        pos = msg_decoded(mut out, pos, raw, bad);
+        return msg_bytes(mut out, pos, b"\".")
+    };
+    return fs_validate_canonical(raw, digest_span, doc, mut out);
+}
+
+@overflow(wrap)
+fn fs_validate_canonical(raw: [u8], digest_span: u64, doc_in: FDoc, mut out: [u8]) -> u64 {
+    let buf = [0u8; 1];
+    let sink = sink_new(mut buf);
+    let doc = doc_in;
+    let version = if doc.version_type != 0u64 && doc.version_type != FS_T_NULL {
+        doc.version_num
+    } else if doc.schema_present && doc.schema_type != FS_T_NULL {
+        doc.schema_num
+    } else { 0u64 };
+    let v2shape = doc.schema_present || doc.digest_present;
+    let emitted = if v2shape && version == 2u64 {
+        fs_emit_v2_doc(mut sink, mut doc)
+    } else {
+        doc.version_num = version;
+        fs_emit_v1_doc(mut sink, mut doc)
+    };
+    if !emitted {
+        return msg_bytes(mut out, 0u64, b"Corrupted snapshot field.")
+    };
+    if !sink_hex_equal(mut sink, raw, digest_span) {
+        return msg_bytes(mut out, 0u64, b"State snapshot integrity check failed (SHA-256 mismatch).")
+    };
+    let i = 0u64;
+    while i < doc.fields_count {
+        if !fs_base64_valid(raw, doc.table[i * 3u64 + 1u64]) {
+            return msg_bytes(mut out, 0u64, b"Corrupted snapshot field encoding.")
+        };
+        i = i + 1u64
+    };
+    0u64
+}
+
+fn fs_finish_out(mut out: [u8], total: u64) -> u32 {
+    if total < out.len() { total.to_u32() } else { out.len().to_u32() }
+}
+
+fn fs_snapshot_validate(raw: [u8], expected_bundle: [u8], force: bool, mut out: [u8]) -> u32 {
+    let total = fs_validate(raw, expected_bundle, force, mut out);
+    fs_finish_out(mut out, total)
+}
+
+fn fs_snapshot_valid(raw: [u8], expected_bundle: [u8], force: bool) -> bool {
+    let empty = [0u8; 1];
+    fs_validate(raw, expected_bundle, force, mut empty) == 0u64
+}
+
+fn fs_snapshot_canonical(raw: [u8], mut out: [u8]) -> u32 {
+    let doc = fs_empty_doc(raw);
+    fs_snapshot_doc(raw, mut doc);
+    let sink = sink_new(mut out);
+    if !fs_canonical_for_doc(mut sink, mut doc) { return 0u32 };
+    let total = sink.pos;
+    if total < out.len() { total.to_u32() } else { out.len().to_u32() }
+}
+
+fn fs_snapshot_digest(raw: [u8], mut out: [u8]) -> u32 {
+    let doc = fs_empty_doc(raw);
+    fs_snapshot_doc(raw, mut doc);
+    let buf = [0u8; 1];
+    let sink = sink_new(mut buf);
+    if !fs_canonical_for_doc(mut sink, mut doc) { return 0u32 };
+    if sink.pos == 0u64 { return 0u32 };
+    let digest = sink_digest(mut sink);
+    write_hex64(mut out, digest, out.len())
+}
+
+fn fs_parse_fields_only(raw: [u8], mut doc: FDoc) -> bool {
+    let p = FParser { src: raw, at: 0u64, bad: false };
+    fs_ws(mut p);
+    if p.at >= raw.len() || raw[p.at] != 123u8 { return false };
+    doc.fields_count = 0u64;
+    if !fs_fields_object(mut p, mut doc) { return false };
+    fs_ws(mut p);
+    !p.bad && p.at == raw.len()
+}
+
+fn fs_canonical_snapshot_v1(format: [u8], version: u64, bundle: [u8],
+    revision: [u8], fields_json: [u8], mut out: [u8]) -> u32 {
+    if version != 1u64 && version != 2u64 { return 0u32 };
+    let doc = fs_empty_doc(fields_json);
+    if !fs_parse_fields_only(fields_json, mut doc) { return 0u32 };
+    let sink = sink_new(mut out);
+    if !fs_emit_v1_text(mut sink, version, format, bundle, revision, mut doc) { return 0u32 };
+    if sink.pos < out.len() { sink.pos.to_u32() } else { out.len().to_u32() }
+}
+
+fn fs_canonical_snapshot_v2(format: [u8], platform: [u8], bundle_id: [u8],
+    created_at: [u8], bundle: [u8], revision: [u8], fields_json: [u8],
+    mut out: [u8]) -> u32 {
+    let doc = fs_empty_doc(fields_json);
+    if !fs_parse_fields_only(fields_json, mut doc) { return 0u32 };
+    let sink = sink_new(mut out);
+    if !fs_emit_v2_text(mut sink, format, platform, bundle_id, created_at,
+        bundle, revision, mut doc) { return 0u32 };
+    if sink.pos < out.len() { sink.pos.to_u32() } else { out.len().to_u32() }
+}
+
+fn fs_snapshot_v1_digest(format: [u8], version: u64, bundle: [u8],
+    revision: [u8], fields_json: [u8], mut out: [u8]) -> u32 {
+    if version != 1u64 && version != 2u64 { return 0u32 };
+    let doc = fs_empty_doc(fields_json);
+    if !fs_parse_fields_only(fields_json, mut doc) { return 0u32 };
+    let buf = [0u8; 1];
+    let sink = sink_new(mut buf);
+    if !fs_emit_v1_text(mut sink, version, format, bundle, revision, mut doc) { return 0u32 };
+    if sink.pos == 0u64 { return 0u32 };
+    let digest = sink_digest(mut sink);
+    write_hex64(mut out, digest, out.len())
+}
+
+fn fs_snapshot_v2_digest(format: [u8], platform: [u8], bundle_id: [u8],
+    created_at: [u8], bundle: [u8], revision: [u8], fields_json: [u8],
+    mut out: [u8]) -> u32 {
+    let doc = fs_empty_doc(fields_json);
+    if !fs_parse_fields_only(fields_json, mut doc) { return 0u32 };
+    let buf = [0u8; 1];
+    let sink = sink_new(mut buf);
+    if !fs_emit_v2_text(mut sink, format, platform, bundle_id, created_at,
+        bundle, revision, mut doc) { return 0u32 };
+    if sink.pos == 0u64 { return 0u32 };
+    let digest = sink_digest(mut sink);
+    write_hex64(mut out, digest, out.len())
+}

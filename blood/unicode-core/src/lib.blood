@@ -203,11 +203,67 @@ fn utf8_size(b: u8) -> u64 {
     else { 1u64 }
 }
 
+// ---- SIMD ASCII fast-path helpers -----------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn uc_is_ascii16(v: simd<u8, 16>) -> bool {
+    (v < std.simd.u8x16.splat(0x80u8)).bitmask() == 0xffffu32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn uc_ascii_lower16(v: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.to_ascii_lower(v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn uc_ascii_upper16(v: simd<u8, 16>) -> simd<u8, 16> {
+    let lower = std.simd.u8x16.in_range(v, 97u8, 122u8);
+    v - std.simd.boolx16.select_u8(lower, 32u8, 0u8)
+}
+
+// Vectorised ASCII prefix of a UTF-8 decode loop. Returns the number of bytes
+// consumed from `at` when 16 (or 64) ASCII bytes start there, else 0.
+@inline(always)
+@overflow(wrap)
+priv fn uc_ascii_advance(data: [u8], at: u64) -> u64 requires at <= data.len() {
+    if at + 64u64 <= data.len() {
+        let v0 = std.simd.u8x16.load(data, at);
+        let v1 = std.simd.u8x16.load(data, at + 16u64);
+        let v2 = std.simd.u8x16.load(data, at + 32u64);
+        let v3 = std.simd.u8x16.load(data, at + 48u64);
+        if uc_is_ascii16(v0 | v1 | v2 | v3) { return 64u64 }
+    };
+    if at + 16u64 <= data.len() {
+        let v = std.simd.u8x16.load(data, at);
+        if uc_is_ascii16(v) { return 16u64 }
+    };
+    0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn uc_ascii_map16(v: simd<u8, 16>, mode: u64) -> simd<u8, 16> {
+    if mode == 1u64 { uc_ascii_upper16(v) } else { uc_ascii_lower16(v) }
+}
+
 @export("utf8_codepoints")
 pub fn utf8_codepoints(data: [u8]) -> u64 {
     let at = 0u64;
     let count = 0u64;
+    let retry = 0u64;
     while at < data.len() {
+        if at >= retry {
+            let step = uc_ascii_advance(data, at);
+            if step != 0u64 {
+                at = at + step;
+                count = count + step;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;
@@ -221,7 +277,17 @@ pub fn utf8_codepoints(data: [u8]) -> u64 {
 pub fn utf16_units(data: [u8]) -> u64 {
     let at = 0u64;
     let units = 0u64;
+    let retry = 0u64;
     while at < data.len() {
+        if at >= retry {
+            let step = uc_ascii_advance(data, at);
+            if step != 0u64 {
+                at = at + step;
+                units = units + step;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;
@@ -236,7 +302,20 @@ pub fn utf16_units(data: [u8]) -> u64 {
 pub fn utf16_unit_at(data: [u8], index: u64) -> u64 {
     let at = 0u64;
     let units = 0u64;
+    let retry = 0u64;
     while at < data.len() {
+        if at >= retry {
+            let step = uc_ascii_advance(data, at);
+            if step == 64u64 || step == 16u64 {
+                if index >= units && index < units + step {
+                    return data[at + (index - units)].to_u64()
+                };
+                at = at + step;
+                units = units + step;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;
@@ -265,7 +344,17 @@ pub fn utf16_index_from_byte(data: [u8], byte_offset: u64) -> u64 {
     let at = 0u64;
     let units = 0u64;
     let limit = if byte_offset > data.len() { data.len() } else { byte_offset };
+    let retry = 0u64;
     while at < limit {
+        if at >= retry && at + 16u64 <= limit {
+            let v = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v) {
+                at = at + 16u64;
+                units = units + 16u64;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         if at + r.1 > limit { break }
@@ -281,8 +370,19 @@ pub fn utf16_index_from_byte(data: [u8], byte_offset: u64) -> u64 {
 pub fn utf8_index_from_utf16(data: [u8], unit_offset: u64) -> u64 {
     let at = 0u64;
     let units = 0u64;
+    let retry = 0u64;
     while at < data.len() {
         if units >= unit_offset { return at }
+        if at >= retry && at + 16u64 <= data.len() {
+            let v = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v) {
+                if unit_offset <= units + 16u64 { return at + (unit_offset - units) }
+                at = at + 16u64;
+                units = units + 16u64;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         let w = if r.0 >= 0x10000u32 { 2u64 } else { 1u64 };
@@ -302,6 +402,25 @@ pub fn utf16_slice(data: [u8], start_unit: u64, end_unit: u64, mut out: [u8]) ->
     let units = 0u64;
     let pos = 0u64;
     while at < data.len() && units < end_unit {
+        if at + 16u64 <= data.len() && units + 16u64 <= start_unit {
+            let v = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v) {
+                at = at + 16u64;
+                units = units + 16u64;
+                continue
+            }
+        };
+        if at + 16u64 <= data.len() && units >= start_unit &&
+            units + 16u64 <= end_unit && pos + 16u64 <= out.len() {
+            let v = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v) {
+                std.simd.u8x16.store(v, mut out, pos);
+                at = at + 16u64;
+                units = units + 16u64;
+                pos = pos + 16u64;
+                continue
+            }
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;
@@ -332,10 +451,28 @@ fn ws_put_u16(mut ws: [u8], pos: u64, unit: u32, big_endian: bool) -> u64 {
 }
 
 // Encode UTF-8 to UTF-16 into the workspace, returning the byte length written.
+@overflow(wrap)
 fn encode_utf16_impl(mut ws: [u8], data: [u8], big_endian: bool) -> u64 {
     let at = 0u64;
     let pos = 0u64;
+    let retry = 0u64;
+    let sh8 = std.simd.i16x16.splat(8i16);
     while at < data.len() {
+        if at >= retry && at + 16u64 <= data.len() && pos + 32u64 <= ws.len() {
+            let v = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v) {
+                let w = std.simd.i16x16.widen_u8(v);
+                if big_endian {
+                    std.simd.i16x16.store(w << sh8, mut ws, pos);
+                } else {
+                    std.simd.i16x16.store(w, mut ws, pos);
+                };
+                at = at + 16u64;
+                pos = pos + 32u64;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;
@@ -374,10 +511,52 @@ fn read_u16(data: [u8], pos: u64, big_endian: bool) -> u32 {
     }
 }
 
+@overflow(wrap)
 fn decode_utf16_impl(data: [u8], big_endian: bool, mut out: [u8]) -> u32 {
     let at = 0u64;
     let pos = 0u64;
+    let retry = 0u64;
+    let zero = std.simd.u8x16.splat(0u8);
+    let mask_arr: [u8; 16] = if big_endian {
+        [0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8,
+         0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8]
+    } else {
+        [0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8,
+         0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8, 0x80u8, 0xFFu8]
+    };
+    let lo_arr: [u8; 16] = if big_endian {
+        [1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8,
+         16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8]
+    } else {
+        [0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8,
+         16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8]
+    };
+    let hi_arr: [u8; 16] = if big_endian {
+        [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+         1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8]
+    } else {
+        [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+         0u8, 2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8]
+    };
+    let mask = std.simd.u8x16.from_array(mask_arr);
+    let idx_lo = std.simd.u8x16.from_array(lo_arr);
+    let idx_hi = std.simd.u8x16.from_array(hi_arr);
     while at + 1u64 < data.len() {
+        if at >= retry && at + 32u64 <= data.len() && pos + 16u64 <= out.len() {
+            let v0 = std.simd.u8x16.load(data, at);
+            let v1 = std.simd.u8x16.load(data, at + 16u64);
+            if ((v0 & mask) == zero).bitmask() == 0xffffu32 &&
+                ((v1 & mask) == zero).bitmask() == 0xffffu32 {
+                let s0 = std.simd.u8x16.swizzle(v0, idx_hi);
+                let s1 = std.simd.u8x16.swizzle(v1, idx_lo);
+                let packed = std.simd.u8x16.alignr(s0, s1, 8u32);
+                std.simd.u8x16.store(packed, mut out, pos);
+                at = at + 32u64;
+                pos = pos + 16u64;
+                continue
+            };
+            retry = at + 32u64;
+        };
         let u = read_u16(data, at, big_endian);
         at = at + 2u64;
         if u >= 0xD800u32 && u <= 0xDBFFu32 {
@@ -741,52 +920,67 @@ fn fold_map(cp: u32) -> (u64, u64) {
     (pack_slots(simple_lower(cp), 0u32, 0u32), 1u64)
 }
 
-@export("to_upper")
-pub fn to_upper(data: [u8], mut out: [u8]) -> u32 {
+// mode: 0 = to_lower, 1 = to_upper, 2 = case_fold.
+@overflow(wrap)
+priv fn uc_map_ascii(data: [u8], mut out: [u8], mode: u64) -> u32 {
     let at = 0u64;
     let pos = 0u64;
+    let retry = 0u64;
     while at < data.len() {
+        if at >= retry && at + 16u64 <= data.len() && pos + 16u64 <= out.len() {
+            let v0 = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v0) {
+                if at + 64u64 <= data.len() && pos + 64u64 <= out.len() {
+                    let v1 = std.simd.u8x16.load(data, at + 16u64);
+                    let v2 = std.simd.u8x16.load(data, at + 32u64);
+                    let v3 = std.simd.u8x16.load(data, at + 48u64);
+                    if uc_is_ascii16(v0 | v1 | v2 | v3) {
+                        std.simd.u8x16.store(uc_ascii_map16(v0, mode), mut out, pos);
+                        std.simd.u8x16.store(uc_ascii_map16(v1, mode), mut out, pos + 16u64);
+                        std.simd.u8x16.store(uc_ascii_map16(v2, mode), mut out, pos + 32u64);
+                        std.simd.u8x16.store(uc_ascii_map16(v3, mode), mut out, pos + 48u64);
+                        at = at + 64u64;
+                        pos = pos + 64u64;
+                        continue
+                    };
+                };
+                std.simd.u8x16.store(uc_ascii_map16(v0, mode), mut out, pos);
+                at = at + 16u64;
+                pos = pos + 16u64;
+                continue
+            };
+            retry = at + 16u64;
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;
-        let m = upper_map(r.0);
+        let m = if mode == 1u64 {
+            upper_map(r.0)
+        } else if mode == 0u64 {
+            lower_map(r.0)
+        } else {
+            fold_map(r.0)
+        };
         for k in 0..m.1 {
             pos = out_put_cp(mut out, pos, slot_at(m.0, k));
         }
     }
     pos.to_u32()
+}
+
+@export("to_upper")
+pub fn to_upper(data: [u8], mut out: [u8]) -> u32 {
+    uc_map_ascii(data, mut out, 1u64)
 }
 
 @export("to_lower")
 pub fn to_lower(data: [u8], mut out: [u8]) -> u32 {
-    let at = 0u64;
-    let pos = 0u64;
-    while at < data.len() {
-        let r = utf8_next(data, at);
-        if r.1 == 0u64 { break }
-        at = at + r.1;
-        let m = lower_map(r.0);
-        for k in 0..m.1 {
-            pos = out_put_cp(mut out, pos, slot_at(m.0, k));
-        }
-    }
-    pos.to_u32()
+    uc_map_ascii(data, mut out, 0u64)
 }
 
 @export("case_fold")
 pub fn case_fold(data: [u8], mut out: [u8]) -> u32 {
-    let at = 0u64;
-    let pos = 0u64;
-    while at < data.len() {
-        let r = utf8_next(data, at);
-        if r.1 == 0u64 { break }
-        at = at + r.1;
-        let m = fold_map(r.0);
-        for k in 0..m.1 {
-            pos = out_put_cp(mut out, pos, slot_at(m.0, k));
-        }
-    }
-    pos.to_u32()
+    uc_map_ascii(data, mut out, 2u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +1215,15 @@ pub fn strip_diacritics(data: [u8], mut out: [u8]) -> u32 {
     let at = 0u64;
     let pos = 0u64;
     while at < data.len() {
+        if at + 16u64 <= data.len() && pos + 16u64 <= out.len() {
+            let v = std.simd.u8x16.load(data, at);
+            if uc_is_ascii16(v) {
+                std.simd.u8x16.store(v, mut out, pos);
+                at = at + 16u64;
+                pos = pos + 16u64;
+                continue
+            }
+        };
         let r = utf8_next(data, at);
         if r.1 == 0u64 { break }
         at = at + r.1;

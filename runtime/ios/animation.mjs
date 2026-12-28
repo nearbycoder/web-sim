@@ -242,6 +242,227 @@ function unpackValue(wrapped, v, p) {
 }
 
 const channel = Symbol('channel')
+const trackMeta = Symbol('trackMeta')
+const oneEntry = Symbol('oneEntry')
+
+// Track-kind codes mirror the packed workspace layout used by motion.
+const KIND_KEYFRAME = 2
+const KIND_SPRING = 3
+const KIND_GROUP = 4
+const ROW_LIMIT = 2728
+const TIME_EPSILON = 1e-9
+const TIMING_EPSILON = 1e-6
+const TIMING_TOLERANCE = 1e-5
+
+let sample0 = 0, sample1 = 0, sample2 = 0, sample3 = 0, sampleIndex = 0
+
+function cubicAt(a, b, t) {
+  const m = 1.0 - t
+  const p = 3.0 * m
+  const first = ((p * m) * t) * a
+  const second = ((p * t) * t) * b
+  return (first + second) + ((t * t) * t)
+}
+
+function cubicSlopeAt(a, b, t) {
+  const m = 1.0 - t
+  const first = ((3.0 * m) * m) * a
+  const second = ((6.0 * m) * t) * (b - a)
+  const third = ((3.0 * t) * t) * (1.0 - b)
+  return (first + second) + third
+}
+
+function solveTiming(x, c1x, c1y, c2x, c2y) {
+  if (x <= 0.0 || x >= 1.0 ||
+      (c1x === 0.0 && c1y === 0.0 && c2x === 1.0 && c2y === 1.0)) return x
+  let t = x
+  for (let i = 0; i < 8; i++) {
+    const m = 1.0 - t
+    const p = 3.0 * m
+    const c = ((((p * m) * t) * c1x) + (((p * t) * t) * c2x)) + ((t * t) * t)
+    const err = c - x
+    if (Math.abs(err) < TIMING_EPSILON) break
+    const d = cubicSlopeAt(c1x, c2x, t)
+    if (Math.abs(d) < TIMING_EPSILON) break
+    const nt = t - err / d
+    t = nt < 0.0 ? 0.0 : (nt > 1.0 ? 1.0 : nt)
+  }
+  const root = t
+  if (Math.abs(cubicAt(c1x, c2x, root) - x) >= TIMING_TOLERANCE) {
+    let lo = 0.0
+    let hi = 1.0
+    let mid = x
+    for (let i = 0; i < 16; i++) {
+      if (cubicAt(c1x, c2x, mid) < x) lo = mid
+      else hi = mid
+      mid = (lo + hi) * 0.5
+    }
+    return cubicAt(c1y, c2y, mid)
+  }
+  return cubicAt(c1y, c2y, root)
+}
+
+function phaseOf(x, period) {
+  if (!(x >= period)) return x
+  if (Math.abs(x) >= Infinity || !(period > 0.0)) return x - x
+  if (x < period * 2.0) return x - period
+  let rem = x
+  let step = period
+  while (step * 2.0 <= x) step = step * 2.0
+  while (rem >= period) {
+    if (rem >= step) rem = rem - step
+    step = step * 0.5
+  }
+  return rem
+}
+
+function interpolateAt(track, index, t) {
+  const row = 16 + 6 * index
+  const kind = track[row + 1]
+  const nextKind = track[row + 7]
+  if (kind === 0 || kind !== nextKind) {
+    const left = kind !== nextKind && t < 0.5
+    const p = left ? row : row + 6
+    sampleIndex = left ? index : index + 1
+    sample0 = track[p + 2]
+    sample1 = track[p + 3]
+    sample2 = track[p + 4]
+    sample3 = track[p + 5]
+  } else {
+    sampleIndex = index
+    if (kind === 1) {
+      const av = track[row + 2]
+      const bv = track[row + 8]
+      sample0 = av + ((bv - av) * t)
+    } else if (kind === 2 || kind === 3) {
+      const a0 = track[row + 2]
+      const b0 = track[row + 8]
+      const a1 = track[row + 3]
+      const b1 = track[row + 9]
+      sample0 = a0 + ((b0 - a0) * t)
+      sample1 = a1 + ((b1 - a1) * t)
+    } else {
+      for (let i = 0; i < 4; i++) {
+        const av = track[row + 2 + i]
+        const bv = track[row + 8 + i]
+        const mix = av + ((bv - av) * t)
+        if (i === 0) sample0 = mix
+        else if (i === 1) sample1 = mix
+        else if (i === 2) sample2 = mix
+        else sample3 = mix
+      }
+    }
+  }
+}
+
+// Evaluate one packed track without crossing the JS/Wasm boundary. The input
+// layout and floating-point operation order match blood/motion's sample_track
+// so results stay bit-identical while avoiding per-layer temporary buffers.
+function samplePacked(g, entry, now) {
+  const meta = entry[trackMeta]
+  const track = meta.track
+  const elapsed = ((now - meta.start) * meta.speed) + meta.offset
+  const duration = meta.duration
+  const kind = meta.kind
+  const reverse = meta.reverse
+  const before = elapsed < 0.0
+  const instant = duration === 0.0
+  const done = !before && ((instant && kind !== KIND_GROUP) || elapsed >= meta.totalEps)
+  let state = 0
+  if (!(before && (kind === KIND_GROUP || !meta.backwards))) {
+    let pos
+    if (before) pos = 0.0
+    else if (done) pos = duration
+    else if (!(elapsed >= meta.span)) pos = elapsed
+    else pos = phaseOf(elapsed, meta.span)
+    const local = reverse && pos > duration ? duration - (pos - duration) : pos
+    let t
+    if (before) t = 0.0
+    else if (instant) t = 1.0
+    else if (done && reverse) t = 0.0
+    else {
+      const r = local / duration
+      t = r < 0.0 ? 0.0 : (r > 1.0 ? 1.0 : r)
+    }
+    let sampleBits = 0
+    if (!(kind === KIND_GROUP || meta.rows < 2)) {
+      if (kind === KIND_KEYFRAME) {
+        let c1x = meta.c1x, c1y = meta.c1y, c2x = meta.c2x, c2y = meta.c2y
+        if (meta.tfPtr) {
+          const tf = g.objects?.get(meta.tfPtr)?.value
+          if (tf) { c1x = tf.c1x; c1y = tf.c1y; c2x = tf.c2x; c2y = tf.c2y }
+        }
+        const pf = solveTiming(t, c1x, c1y, c2x, c2y)
+        const n = meta.rows
+        const stop = n - 1
+        let lo = 0
+        let hi = stop
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1
+          const row = 16 + 6 * mid
+          const ef = track[row + 6]
+          if (mid + 2 < n && pf > ef) lo = mid + 1
+          else hi = mid
+        }
+        if (lo < stop) {
+          const row = 16 + 6 * lo
+          const sf = track[row]
+          const ef = track[row + 6]
+          let tf = 1.0
+          if (ef > sf) {
+            const r = (pf - sf) / (ef - sf)
+            tf = r < 0.0 ? 0.0 : (r > 1.0 ? 1.0 : r)
+          }
+          interpolateAt(track, lo, tf)
+        } else sampleIndex = -1
+      } else if (kind === KIND_SPRING) {
+        if (t >= 1.0 || local <= 0.0) {
+          interpolateAt(track, 0, t >= 1.0 ? 1.0 : 0.0)
+        } else {
+          const branch = meta.springBranch
+          const envelope = Math.exp(meta.springR1 * local)
+          const arg = meta.springR2 * local
+          let trig = arg
+          let cos = 0.0
+          if (branch === 0) {
+            cos = Math.cos(arg)
+            trig = Math.sin(arg)
+          } else if (branch === 2) {
+            trig = Math.exp(arg)
+          }
+          let y
+          if (branch === 2) {
+            y = (meta.springA * envelope) + (meta.springB * trig)
+          } else {
+            y = envelope * ((branch === 1 ? -1.0 : -cos) + (meta.springA * trig))
+          }
+          interpolateAt(track, 0, 1.0 + y)
+          sampleBits = 4
+        }
+      } else {
+        let c1x = meta.c1x, c1y = meta.c1y, c2x = meta.c2x, c2y = meta.c2y
+        if (meta.tfPtr) {
+          const tf = g.objects?.get(meta.tfPtr)?.value
+          if (tf) { c1x = tf.c1x; c1y = tf.c1y; c2x = tf.c2x; c2y = tf.c2y }
+        }
+        interpolateAt(track, 0, solveTiming(t, c1x, c1y, c2x, c2y))
+      }
+    }
+    state = 2 | sampleBits
+  }
+  return done ? (state | 1) : state
+}
+
+function valueFromKind(kind, fallback) {
+  switch (kind) {
+    case 'number': return sample0
+    case 'point': return { x: sample0, y: sample1 }
+    case 'size': return { width: sample0, height: sample1 }
+    case 'rect': return { x: sample0, y: sample1, width: sample2, height: sample3 }
+    case 'color': return [sample0, sample1, sample2, sample3]
+    default: return fallback
+  }
+}
 
 function prepareTrack(motion, v, entry, relative, spring, path) {
   const { anim, fromResolved, toResolved, keyframeValues, keyframeTimes } = entry
@@ -273,6 +494,30 @@ function prepareTrack(motion, v, entry, relative, spring, path) {
   }
   if (path) Object.defineProperty(track, channel, { value: path })
   entry.track = track
+  Object.defineProperty(entry, trackMeta, { configurable: true, value: {
+    track,
+    rows: rows.length,
+    start: track[1],
+    duration: track[2],
+    speed: track[3],
+    offset: track[4],
+    span: track[5],
+    totalEps: track[6],
+    reverse: track[7] !== 0,
+    kind: track[8],
+    backwards: track[9] !== 0,
+    tfPtr: anim.timingFunction && anim.kind !== 'spring' ? anim.timingFunction : 0,
+    c1x: track[10],
+    c1y: track[11],
+    c2x: track[12],
+    c2y: track[13],
+    springBranch: track[10],
+    springR1: track[11],
+    springR2: track[12],
+    springA: track[13],
+    springB: track[14],
+    channel: path || 0,
+  } })
 }
 
 // A track larger than the engine's two pages is read through overlapping
@@ -294,10 +539,9 @@ function upload(g, motion, v, entry, now) {
   return v[0]
 }
 
-function sampleTrack(g, motion, v, entry, cells, pin) {
+function sampleTrackSlow(g, motion, v, entry, cells, pin) {
   const { track, keyframeValues } = entry
   const flags = upload(g, motion, v, entry, cells[0])
-  cells[4] = cells[5] = 0
   if (!(flags & 2) || !track[15]) return flags
   if (track[15] === 1) {
     cells[4] = pin(keyframeValues[0].kind)
@@ -327,27 +571,192 @@ function sampleTrack(g, motion, v, entry, cells, pin) {
   return flags
 }
 
+function sampleTrack(g, motion, v, entry, cells, pin) {
+  cells[4] = cells[5] = 0
+  const meta = entry[trackMeta]
+  if (!meta || meta.rows > ROW_LIMIT) return sampleTrackSlow(g, motion, v, entry, cells, pin)
+  const flags = samplePacked(g, entry, cells[0])
+  if (!(flags & 2) || !meta.rows) return flags
+  if (meta.rows === 1) {
+    const frame = entry.keyframeValues[0]
+    cells[4] = pin(frame.kind)
+    cells[5] = pin(frame.value)
+    return flags
+  }
+  const source = entry.keyframeValues ? entry.keyframeValues[sampleIndex] : (sampleIndex ? entry.toResolved : entry.fromResolved)
+  cells[4] = pin(source.kind)
+  cells[5] = pin(valueFromKind(source.kind, source.value))
+  return flags
+}
+
+const FAST_PATHS = new Set([
+  'opacity', 'shadowOpacity', 'borderWidth', 'shadowRadius',
+  'cornerRadius', 'zPosition', 'position',
+])
+const fastLayers = []
+
+function cacheOneEntry(layer, entry) {
+  Object.defineProperty(layer, oneEntry, { configurable: true, value: entry })
+  return entry
+}
+
+function validTime(value) {
+  return typeof value === 'number' && Math.abs(value) < Infinity
+}
+
+function fieldReal(owner, key, fallback) {
+  if (owner == null) return fallback
+  const value = owner[key]
+  if (value == null) return fallback
+  return Number(value)
+}
+
+function positiveValue(value) {
+  if (Number.isNaN(value)) return NaN
+  return value > 0 ? value : 0
+}
+
+function clampUnit(value) {
+  if (Number.isNaN(value)) return NaN
+  return value > 1 ? 1 : (value > 0 ? value : 0)
+}
+
+// Mirrors quartz write_path for the common scalar and position channels.
+function applySimplePath(layer, key, value) {
+  let pv = layer.presentationValues
+  if (!pv) pv = layer.presentationValues = Object.create(null)
+  pv[key] = value
+  if (key === 'position') {
+    const frame = layer.frame
+    const width = fieldReal(frame, 'width', 0)
+    const height = fieldReal(frame, 'height', 0)
+    const x = fieldReal(value, 'x', 0)
+    const y = fieldReal(value, 'y', 0)
+    layer.position = { x, y }
+    const next = { width, height }
+    next.x = x - (width * 0.5)
+    next.y = y - (height * 0.5)
+    layer.frame = next
+    return
+  }
+  let channel
+  if (key === 'opacity' || key === 'shadowOpacity') channel = 1
+  else if (key === 'borderWidth' || key === 'shadowRadius') channel = 2
+  else if (key === 'cornerRadius') channel = 3
+  else if (key === 'zPosition') channel = 4
+  else channel = 0
+  const raw = Number(value)
+  let model
+  if (channel === 1) model = clampUnit(raw)
+  else if (channel >= 2 && channel <= 3) model = positiveValue(raw)
+  else model = raw
+  if (!(channel === 1 && key === 'opacity' && layer._uiViewAlphaAnim)) layer[key] = model
+  if (channel === 3) layer.radius = model
+}
+
+// Step simple layers in one JS pass. Complex layers (callbacks, groups,
+// transactions, colour/transform paths) fall back to the Quartz engine.
+function fastStep(g, request) {
+  const live = g._animatedLayers
+  if (!live || live.size === 0) {
+    const t = validTime(request) ? request
+      : (validTime(g._mediaTimeSec) ? g._mediaTimeSec : performance.now() / 1000)
+    g._mediaTimeSec = t
+    return 0
+  }
+  if (!g.objects || typeof live[Symbol.iterator] !== 'function') return -1
+  fastLayers.length = 0
+  for (const ptr of live) {
+    const layer = g.objects.get(ptr)
+    if (!layer) return -1
+    const entries = layer.animations
+    if (!entries || entries.size !== 1) return -1
+    let entry = layer[oneEntry]
+    if (!entry || entries.get(entry.key) !== entry) {
+      entry = cacheOneEntry(layer, entries.values().next().value)
+    }
+    if (!entry) return -1
+    const meta = entry[trackMeta]
+    const anim = entry.anim
+    const key = anim?.keyPath
+    if (!meta || meta.rows < 2 || meta.rows > ROW_LIMIT || meta.kind === KIND_GROUP ||
+        entry.completed || entry.children != null || entry.tracker != null ||
+        anim?.delegate || layer.ownerView || layer._uiViewAlphaAnim ||
+        !FAST_PATHS.has(key)) return -1
+    fastLayers.push(ptr, layer, entry)
+  }
+  const t = validTime(request) ? request
+    : (validTime(g._mediaTimeSec) ? g._mediaTimeSec : performance.now() / 1000)
+  g._mediaTimeSec = t
+  const count = fastLayers.length / 3
+  for (let i = 0; i < fastLayers.length; i += 3) {
+    const ptr = fastLayers[i]
+    const layer = fastLayers[i + 1]
+    const entry = fastLayers[i + 2]
+    const meta = entry[trackMeta]
+    const anim = entry.anim
+    const flags = samplePacked(g, entry, t)
+    if (flags & 2) {
+      let value
+      if (entry.keyframeValues) {
+        const frame = entry.keyframeValues[sampleIndex]
+        value = valueFromKind(frame.kind, frame.value)
+      } else {
+        const source = sampleIndex ? entry.toResolved : entry.fromResolved
+        value = valueFromKind(source.kind, source.value)
+      }
+      applySimplePath(layer, anim.keyPath, value)
+    }
+    if (flags & 1) {
+      const removes = typeof anim.removedOnCompletion !== 'boolean' || anim.removedOnCompletion
+      if (removes) {
+        const entries = layer.animations
+        entries.delete(entry.key)
+        if (anim.keyPath === 'opacity') clearLayerAlphaAnim(layer)
+        if (entries.size === 0) live.delete(ptr)
+      }
+      entry.completed = true
+    }
+  }
+  if (count) g.dirty = true
+  return count
+}
+
 // A scalar row carries the channel, guest handles, sampled value and
 // optional frame/position inputs. Oil writes the model value in slot 4.
 // Stop before reading an owner's frame. An earlier write may change it.
 function stageScalars(g, m, v, c, pin, list, start, count) {
+  const objects = g.objects
+  const now = c[0]
   for (let i = 0, at = 16; i < count; i++, at += 12) {
-    const layer = g.objects?.get(list[start + i])
+    const layer = objects?.get(list[start + i])
     const entries = layer?.animations
     if (entries?.size !== 1) return i
-    const entry = entries.values().next().value
-    const tag = entry?.track?.[channel]
+    let entry = layer[oneEntry]
+    if (!entry || entries.get(entry.key) !== entry) {
+      entry = entries.values().next().value
+      cacheOneEntry(layer, entry)
+    }
+    const meta = entry?.[trackMeta]
+    const tag = meta ? meta.channel : entry?.track?.[channel]
     if (!tag || entry.completed) return i
     if (tag > 4) {
-      const owner = layer.ownerView && g.objects.get(layer.ownerView)
+      const owner = layer.ownerView && objects.get(layer.ownerView)
       if (owner && (!layer.frame || owner.animations?.size)) return i
       c[at + 10] = owner ? pin(owner) : 0
     }
-    if (upload(g, m, v, entry, c[0]) !== 2) return i
+    let value
+    if (meta && meta.rows <= ROW_LIMIT) {
+      if (samplePacked(g, entry, now) !== 2) return i
+      value = sample0
+    } else {
+      if (upload(g, m, v, entry, now) !== 2) return i
+      value = v[2]
+    }
     c[at] = tag
     c[at + 1] = pin(layer)
     c[at + 2] = pin(entry.anim.keyPath)
-    c[at + 3] = v[2]
+    c[at + 3] = value
     if (tag > 4) {
       const frame = layer.frame
       const other = tag === 5 ? 'y' : 'x'
@@ -364,8 +773,9 @@ function publishScalars(c, get, count) {
   for (let i = 0, at = 16; i < count; i++, at += 12) {
     const tag = c[at], layer = get(c[at + 1]), key = get(c[at + 2])
     const value = c[at + 3], model = c[at + 4]
-    layer.presentationValues ??= Object.create(null)
-    layer.presentationValues[key] = value
+    let pv = layer.presentationValues
+    if (!pv) pv = layer.presentationValues = Object.create(null)
+    pv[key] = value
     if (tag <= 4) {
       if (!(tag === 1 && key === 'opacity' && layer._uiViewAlphaAnim)) {
         layer[key] = model
@@ -828,7 +1238,10 @@ export const isAnimationClass = name => animationHostNames.has(name)
 export const animationMessage = quartz.message
 export const animationImport = quartz.imported
 export const stepDisplayLinks = (g, now) => quartz.run(g, 'step_links', [], [now])
-export const stepAnimations = (g, now) => quartz.run(g, 'step_layers', [], [now])
+export const stepAnimations = (g, now) => {
+  const fast = fastStep(g, now)
+  return fast >= 0 ? fast : quartz.run(g, 'step_layers', [], [now])
+}
 export const addLayerAnimation = (g, layer, anim, key) => quartz.run(g, 'add', [layer ?? 0, anim ?? 0], [key])
 export const removeLayerAnimation = (g, layer, key) => quartz.run(g, 'remove', [layer ?? 0], [key])
 export const removeAllLayerAnimations = (g, layer) => quartz.run(g, 'remove_all', [layer ?? 0])

@@ -1,501 +1,199 @@
 // Pure zero-unsafe, zero-host-import Apple device/Studio helpers.
-// Owns devicectl/simctl device list parsing, Xcode build diagnostics
-// (error/warning filtering and path scrubbing), Xcode destination/signing/SSH
-// flag formatting, runner response validation and bundle/project path checks.
+// Byte-oriented engine: all parsing and formatting works directly on [u8].
 namespace studio_device_xcode;
 
-// Size-crushing helpers: keep repetitive Bytes appends out-of-line.
 @inline(never)
-priv fn sz_add_str(mut out: std.bytes.Bytes, s: str) {
-    out.push_str(s);
-}
-
-@inline(never)
-priv fn sz_add_byte(mut out: std.bytes.Bytes, c: u8) {
-    out.push_byte(c);
-}
-
-@inline(never)
-priv fn sz_add_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+priv fn add(mut out: std.bytes.Bytes, data: [u8]) {
     out.push_bytes(data);
 }
 
 @inline(never)
-priv fn sz_push_str(mut items: Vec<str>, move s: str) {
-    items.push(s);
-}
-
-const MAX_REQUEST: u64 = 4194304u64;
-const MAX_HEADER: u64 = 65536u64;
-const MAX_IPA: u64 = 134217728u64;
-const MAX_BUNDLE_ENTRIES: u64 = 4096u64;
-const MAX_BUNDLE_KEY: u64 = 1024u64;
-const MAX_DEVICE_NAME: u64 = 128u64;
-const MAX_DEVICES: u64 = 64u64;
-const MAX_DIAGNOSTIC: u64 = 4096u64;
-const U64_MAX: u64 = 18446744073709551615u64;
-
-// ---------------------------------------------------------------------------
-// Byte, text and JSON helpers
-
-@inline(never)
-priv fn as_str(data: [u8]) -> str {
-    std.bytes.to_str(data) ?? ""
+priv fn addb(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c);
 }
 
 @inline(never)
-priv fn write_str(value: str, mut out: [u8]) -> u32 {
-    let n = value.len();
+priv fn emit(buf: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    let v = buf.view_of();
     let cap = out.len();
-    let count = if n < cap { n } else { cap };
-    for i in 0..count { out[i] = value.byte(i) };
-    count.to_u32()
-}
-
-@inline(never)
-priv fn write_str_limit(value: str, limit: u64, mut out: [u8]) -> u32 {
-    let n = value.len();
-    let cap = out.len();
-    let max_n = if n < limit { n } else { limit };
-    let count = if max_n < cap { max_n } else { cap };
-    for i in 0..count { out[i] = value.byte(i) };
-    count.to_u32()
+    let n = if v.len() < cap { v.len() } else { cap };
+    for i in 0..n { out[i] = v[i] };
+    n.to_u32()
 }
 
 @inline(never)
 priv fn write_bytes(data: [u8], mut out: [u8]) -> u32 {
-    let n = data.len();
     let cap = out.len();
-    let count = if n < cap { n } else { cap };
-    for i in 0..count { out[i] = data[i] };
-    count.to_u32()
+    let n = if data.len() < cap { data.len() } else { cap };
+    for i in 0..n { out[i] = data[i] };
+    n.to_u32()
 }
 
 @inline(never)
-priv fn write_str_range(value: str, start: u64, end: u64, mut out: [u8]) -> u32 {
-    if start >= end || start >= value.len() { return 0u32 }
-    let stop = if end > value.len() { value.len() } else { end };
-    let n = stop - start;
+priv fn write_limit(data: [u8], limit: u64, mut out: [u8]) -> u32 {
     let cap = out.len();
-    let count = if n < cap { n } else { cap };
-    for i in 0..count { out[i] = value.byte(start + i) };
-    count.to_u32()
-}
-
-// Minimal JSON parser/value model (objects preserve insertion order).
-struct JPair {
-    key: str,
-    val: JVal,
-}
-
-enum JVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(str),
-    Arr(Vec<JVal>),
-    Obj(Vec<JPair>),
-}
-
-struct JParse {
-    src: str,
-    pos: u64,
-    bad: bool,
+    let max_n = if data.len() < limit { data.len() } else { limit };
+    let n = if max_n < cap { max_n } else { cap };
+    for i in 0..n { out[i] = data[i] };
+    n.to_u32()
 }
 
 @inline(never)
-priv fn jp_skip(mut p: JParse) {
-    while p.pos < p.src.len() {
-        let c = p.src.byte(p.pos);
-        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
-            p.pos = p.pos + 1u64;
-        } else {
-            break;
-        };
-    }
-}
-
-@inline(never)
-priv fn jp_is_hex(c: u8) -> bool {
-    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
-}
-
-@inline(never)
-priv fn jp_hex4(s: str, at: u64) -> u64 {
-    let v = 0u64;
-    for k in 0..4u64 {
-        let i = at + k;
-        if i >= s.len() { return 0u64 }
-        let c = s.byte(i);
-        let d = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
-            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
-            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
-            else { return 0u64 };
-        v = v * 16u64 + d;
-    };
-    v
-}
-
-@inline(never)
-priv fn jp_push_cp(mut out: std.bytes.Bytes, cp: u64) {
-    if cp < 128u64 {
-        sz_add_byte(mut out, cp.to_u8());
-    } else if cp < 2048u64 {
-        sz_add_byte(mut out, (192u64 + (cp / 64u64)).to_u8());
-        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
-    } else if cp < 65536u64 {
-        sz_add_byte(mut out, (224u64 + (cp / 4096u64)).to_u8());
-        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
-        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
-    } else {
-        sz_add_byte(mut out, (240u64 + (cp / 262144u64)).to_u8());
-        sz_add_byte(mut out, (128u64 + ((cp / 4096u64) % 64u64)).to_u8());
-        sz_add_byte(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
-        sz_add_byte(mut out, (128u64 + (cp % 64u64)).to_u8());
-    };
-}
-
-@inline(never)
-priv fn jp_string(mut p: JParse) -> str {
-    let out = std.bytes.Bytes.new();
-    if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
-        p.bad = true;
-        return "";
-    };
-    p.pos = p.pos + 1u64;
-    while p.pos < p.src.len() {
-        let c = p.src.byte(p.pos);
-        if c == 34u8 {
-            p.pos = p.pos + 1u64;
-            return out.to_str() ?? "";
-        };
-        if c == 92u8 {
-            p.pos = p.pos + 1u64;
-            if p.pos >= p.src.len() {
-                p.bad = true;
-                return "";
-            };
-            let esc = p.src.byte(p.pos);
-            p.pos = p.pos + 1u64;
-            if esc == 34u8 { sz_add_byte(mut out, 34u8) }
-            else if esc == 92u8 { sz_add_byte(mut out, 92u8) }
-            else if esc == 47u8 { sz_add_byte(mut out, 47u8) }
-            else if esc == 98u8 { sz_add_byte(mut out, 8u8) }
-            else if esc == 102u8 { sz_add_byte(mut out, 12u8) }
-            else if esc == 110u8 { sz_add_byte(mut out, 10u8) }
-            else if esc == 114u8 { sz_add_byte(mut out, 13u8) }
-            else if esc == 116u8 { sz_add_byte(mut out, 9u8) }
-            else if esc == 117u8 {
-                if !(p.pos + 4u64 <= p.src.len() && jp_is_hex(p.src.byte(p.pos)) &&
-                    jp_is_hex(p.src.byte(p.pos + 1u64)) && jp_is_hex(p.src.byte(p.pos + 2u64)) &&
-                    jp_is_hex(p.src.byte(p.pos + 3u64))) {
-                    p.bad = true;
-                    return "";
-                };
-                let cp = jp_hex4(p.src, p.pos);
-                p.pos = p.pos + 4u64;
-                if cp >= 55296u64 && cp <= 56319u64 {
-                    if p.pos + 6u64 <= p.src.len() && p.src.byte(p.pos) == 92u8 &&
-                        p.src.byte(p.pos + 1u64) == 117u8 && jp_is_hex(p.src.byte(p.pos + 2u64)) &&
-                        jp_is_hex(p.src.byte(p.pos + 3u64)) && jp_is_hex(p.src.byte(p.pos + 4u64)) &&
-                        jp_is_hex(p.src.byte(p.pos + 5u64)) {
-                        let lo = jp_hex4(p.src, p.pos + 2u64);
-                        if lo >= 56320u64 && lo <= 57343u64 {
-                            p.pos = p.pos + 6u64;
-                            jp_push_cp(mut out, 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64));
-                        } else {
-                            jp_push_cp(mut out, 65533u64);
-                        };
-                    } else {
-                        jp_push_cp(mut out, 65533u64);
-                    };
-                } else if cp >= 56320u64 && cp <= 57343u64 {
-                    jp_push_cp(mut out, 65533u64);
-                } else {
-                    jp_push_cp(mut out, cp);
-                };
-            } else {
-                p.bad = true;
-                return "";
-            };
-        } else {
-            if c < 32u8 {
-                p.bad = true;
-                return "";
-            };
-            sz_add_byte(mut out, c);
-            p.pos = p.pos + 1u64;
-        };
-    };
-    p.bad = true;
-    ""
-}
-
-@inline(never)
-priv fn jp_number(mut p: JParse) -> f64 {
-    let start = p.pos;
-    if p.pos < p.src.len() && p.src.byte(p.pos) == 45u8 { p.pos = p.pos + 1u64 };
-    if p.pos >= p.src.len() { p.bad = true; return 0.0f64 };
-    if p.src.byte(p.pos) == 48u8 {
-        p.pos = p.pos + 1u64;
-    } else if p.src.byte(p.pos) >= 49u8 && p.src.byte(p.pos) <= 57u8 {
-        while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
-            p.pos = p.pos + 1u64;
-        };
-    } else {
-        p.bad = true;
-        return 0.0f64;
-    };
-    if p.pos < p.src.len() && p.src.byte(p.pos) == 46u8 {
-        p.pos = p.pos + 1u64;
-        let frac = p.pos;
-        while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
-            p.pos = p.pos + 1u64;
-        };
-        if p.pos == frac { p.bad = true; return 0.0f64 };
-    };
-    if p.pos < p.src.len() && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
-        p.pos = p.pos + 1u64;
-        if p.pos < p.src.len() && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
-            p.pos = p.pos + 1u64;
-        };
-        let exp = p.pos;
-        while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
-            p.pos = p.pos + 1u64;
-        };
-        if p.pos == exp { p.bad = true; return 0.0f64 };
-    };
-    jp_parse_decimal(p.src[start..p.pos].clone())
-}
-
-@inline(never)
-priv fn jp_parse_decimal(text: str) -> f64 {
-    let n = text.len();
+priv fn eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
     let i = 0u64;
-    let neg = false;
-    if i < n && text.byte(i) == 45u8 {
-        neg = true;
-        i = i + 1u64;
-    } else if i < n && text.byte(i) == 43u8 {
-        i = i + 1u64;
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64;
     };
-    let mant = 0.0f64;
-    let scale = 0u64;
-    while i < n {
-        let c = text.byte(i);
-        if c >= 48u8 && c <= 57u8 {
-            mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
-            i = i + 1u64;
-        } else {
-            break;
-        };
-    };
-    if i < n && text.byte(i) == 46u8 {
-        i = i + 1u64;
-        while i < n {
-            let c = text.byte(i);
-            if c >= 48u8 && c <= 57u8 {
-                mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
-                scale = scale + 1u64;
-                i = i + 1u64;
-            } else {
-                break;
-            };
-        };
-    };
-    let exp_neg = false;
-    let exp_abs = 0u64;
-    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
-        i = i + 1u64;
-        if i < n && text.byte(i) == 45u8 {
-            exp_neg = true;
-            i = i + 1u64;
-        } else if i < n && text.byte(i) == 43u8 {
-            i = i + 1u64;
-        };
-        while i < n {
-            let c = text.byte(i);
-            if c >= 48u8 && c <= 57u8 {
-                if exp_abs < 10000u64 { exp_abs = exp_abs * 10u64 + (c - 48u8).to_u64() };
-                i = i + 1u64;
-            } else {
-                break;
-            };
-        };
-    };
-    let net = 0i64;
-    if exp_neg { net = 0i64 - exp_abs.to_i64() } else { net = exp_abs.to_i64() };
-    net = net - scale.to_i64();
-    let result = mant;
-    if net > 0i64 {
-        let k = 0i64;
-        while k < net && k < 400i64 {
-            result = result * 10.0f64;
-            k = k + 1i64;
-        };
-    } else {
-        let k = 0i64;
-        while k > net && k > -400i64 {
-            result = result / 10.0f64;
-            k = k - 1i64;
-        };
-    };
-    if neg { 0.0f64 - result } else { result }
+    true
 }
 
 @inline(never)
-priv fn jp_value(mut p: JParse) -> JVal {
-    jp_skip(mut p);
-    if p.pos >= p.src.len() {
-        p.bad = true;
-        return .Null;
+priv fn starts(text: [u8], prefix: [u8]) -> bool {
+    if text.len() < prefix.len() { return false }
+    let i = 0u64;
+    while i < prefix.len() {
+        if text[i] != prefix[i] { return false }
+        i += 1u64;
     };
-    let c = p.src.byte(p.pos);
-    if c == 123u8 {
-        let pairs = Vec.new<JPair>();
-        p.pos = p.pos + 1u64;
-        jp_skip(mut p);
-        if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
-            p.pos = p.pos + 1u64;
-            return .Obj(pairs);
-        };
-        let done = false;
-        while !done && p.pos < p.src.len() {
-            jp_skip(mut p);
-            if p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8 {
-                p.bad = true;
-                done = true;
-            } else {
-                let key = jp_string(mut p);
-                jp_skip(mut p);
-                if p.pos >= p.src.len() || p.src.byte(p.pos) != 58u8 {
-                    p.bad = true;
-                    done = true;
-                } else {
-                    p.pos = p.pos + 1u64;
-                    let val = jp_value(mut p);
-                    pairs.push(JPair { key, val });
-                    jp_skip(mut p);
-                    if p.pos < p.src.len() && p.src.byte(p.pos) == 44u8 {
-                        p.pos = p.pos + 1u64;
-                    } else if p.pos < p.src.len() && p.src.byte(p.pos) == 125u8 {
-                        p.pos = p.pos + 1u64;
-                        done = true;
-                    } else {
-                        p.bad = true;
-                        done = true;
-                    };
-                };
-            };
-        };
-        if !done { p.bad = true };
-        return .Obj(pairs);
-    };
-    if c == 91u8 {
-        let items = Vec.new<JVal>();
-        p.pos = p.pos + 1u64;
-        jp_skip(mut p);
-        if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
-            p.pos = p.pos + 1u64;
-            return .Arr(items);
-        };
-        let done = false;
-        while !done && p.pos < p.src.len() {
-            let item = jp_value(mut p);
-            items.push(item);
-            jp_skip(mut p);
-            if p.pos < p.src.len() && p.src.byte(p.pos) == 44u8 {
-                p.pos = p.pos + 1u64;
-            } else if p.pos < p.src.len() && p.src.byte(p.pos) == 93u8 {
-                p.pos = p.pos + 1u64;
-                done = true;
-            } else {
-                p.bad = true;
-                done = true;
-            };
-        };
-        if !done { p.bad = true };
-        return .Arr(items);
-    };
-    if c == 34u8 { return .Str(jp_string(mut p)) };
-    if c == 116u8 {
-        if p.pos + 4u64 <= p.src.len() && p.src[p.pos..p.pos + 4u64] == "true" {
-            p.pos = p.pos + 4u64;
-            return .Bool(true);
-        };
-        p.bad = true;
-        return .Null;
-    };
-    if c == 102u8 {
-        if p.pos + 5u64 <= p.src.len() && p.src[p.pos..p.pos + 5u64] == "false" {
-            p.pos = p.pos + 5u64;
-            return .Bool(false);
-        };
-        p.bad = true;
-        return .Null;
-    };
-    if c == 110u8 {
-        if p.pos + 4u64 <= p.src.len() && p.src[p.pos..p.pos + 4u64] == "null" {
-            p.pos = p.pos + 4u64;
-            return .Null;
-        };
-        p.bad = true;
-        return .Null;
-    };
-    .Num(jp_number(mut p))
+    true
 }
 
 @inline(never)
-priv fn parse_json(data: [u8]) -> Option<JVal> {
-    let text = as_str(data);
-    let parser = JParse { src: text, pos: 0u64, bad: false };
-    let value = jp_value(mut parser);
-    jp_skip(mut parser);
-    if parser.bad || parser.pos != parser.src.len() { return .None }
-    .Some(value)
+priv fn ends(text: [u8], suffix: [u8]) -> bool {
+    if text.len() < suffix.len() { return false }
+    let base = text.len() - suffix.len();
+    let i = 0u64;
+    while i < suffix.len() {
+        if text[base + i] != suffix[i] { return false }
+        i += 1u64;
+    };
+    true
 }
 
 @inline(never)
-priv fn json_escape_into(text: str, mut out: std.bytes.Bytes) {
-    sz_add_byte(mut out, 34u8);
-    for i in 0..text.len() {
-        let c = text.byte(i);
-        if c == 34u8 { sz_add_str(mut out, "\\\"") }
-        else if c == 92u8 { sz_add_str(mut out, "\\\\") }
-        else if c == 8u8 { sz_add_str(mut out, "\\b") }
-        else if c == 12u8 { sz_add_str(mut out, "\\f") }
-        else if c == 10u8 { sz_add_str(mut out, "\\n") }
-        else if c == 13u8 { sz_add_str(mut out, "\\r") }
-        else if c == 9u8 { sz_add_str(mut out, "\\t") }
+priv fn find_from(text: [u8], needle: [u8], from: u64) -> u64 {
+    let n = needle.len();
+    let len = text.len();
+    if n == 0u64 { return from }
+    if n > len || from > len - n { return 18446744073709551615u64 }
+    let i = from;
+    while i <= len - n {
+        let ok = true;
+        let j = 0u64;
+        while j < n {
+            if text[i + j] != needle[j] { ok = false; break }
+            j += 1u64;
+        };
+        if ok { return i }
+        i += 1u64;
+    };
+    18446744073709551615u64
+}
+
+@inline(never)
+priv fn replace_all(text: [u8], needle: [u8], repl: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len());
+    let n = needle.len();
+    if n == 0u64 {
+        add(mut out, text);
+        return out;
+    };
+    let i = 0u64;
+    while i < text.len() {
+        if i + n <= text.len() {
+            let ok = true;
+            let j = 0u64;
+            while j < n {
+                if text[i + j] != needle[j] { ok = false; break }
+                j += 1u64;
+            };
+            if ok {
+                add(mut out, repl);
+                i += n;
+                continue;
+            };
+        };
+        addb(mut out, text[i]);
+        i += 1u64;
+    };
+    out
+}
+
+@inline(never)
+priv fn concat2(a: [u8], b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len());
+    add(mut out, a);
+    add(mut out, b);
+    out
+}
+
+@inline(never)
+priv fn add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { addb(mut out, 48u8); return }
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 {
+        digits[n] = (48u64 + (v % 10u64)).to_u8();
+        v = v / 10u64;
+        n += 1u64;
+    };
+    while n > 0u64 {
+        n -= 1u64;
+        addb(mut out, digits[n]);
+    };
+}
+
+@inline(never)
+priv fn json_escape_into(text: [u8], mut out: std.bytes.Bytes) {
+    addb(mut out, 34u8);
+    let i = 0u64;
+    while i < text.len() {
+        let c = text[i];
+        if c == 34u8 { add(mut out, b"\\\"") }
+        else if c == 92u8 { add(mut out, b"\\\\") }
+        else if c == 8u8 { add(mut out, b"\\b") }
+        else if c == 12u8 { add(mut out, b"\\f") }
+        else if c == 10u8 { add(mut out, b"\\n") }
+        else if c == 13u8 { add(mut out, b"\\r") }
+        else if c == 9u8 { add(mut out, b"\\t") }
         else if c < 32u8 {
-            sz_add_str(mut out, "\\u00");
-            let hi = (c / 16u8).to_u64();
-            let lo = (c % 16u8).to_u64();
-            sz_add_byte(mut out, (if hi < 10u64 { 48u64 + hi } else { 87u64 + hi }).to_u8());
-            sz_add_byte(mut out, (if lo < 10u64 { 48u64 + lo } else { 87u64 + lo }).to_u8());
+            add(mut out, b"\\u00");
+            let hi = c / 16u8;
+            let lo = c % 16u8;
+            addb(mut out, if hi < 10u8 { 48u8 + hi } else { 87u8 + hi });
+            addb(mut out, if lo < 10u8 { 48u8 + lo } else { 87u8 + lo });
         } else {
-            sz_add_byte(mut out, c);
+            addb(mut out, c);
         };
+        i += 1u64;
     };
-    sz_add_byte(mut out, 34u8);
+    addb(mut out, 34u8);
 }
 
 @inline(never)
-priv fn json_str_list_into(items: Vec<str>, mut out: std.bytes.Bytes) {
-    sz_add_byte(mut out, 91u8);
-    for i in 0..items.len() {
-        if i > 0u64 { sz_add_byte(mut out, 44u8) };
-        json_escape_into(items[i], mut out);
-    };
-    sz_add_byte(mut out, 93u8);
+priv fn jopen() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(160u64);
+    addb(mut b, 91u8);
+    b
 }
 
 @inline(never)
-priv fn write_str_list(items: Vec<str>, mut out: [u8]) -> u32 {
-    let buf = std.bytes.Bytes.with_capacity(64u64);
-    json_str_list_into(items, mut buf);
-    write_str(buf.to_str() ?? "[]", mut out)
+priv fn jarg(mut b: std.bytes.Bytes, v: [u8]) {
+    if b.len() > 1u64 { addb(mut b, 44u8) };
+    json_escape_into(v, mut b);
 }
+
+@inline(never)
+priv fn jclose(mut b: std.bytes.Bytes, mut out: [u8]) -> u32 {
+    addb(mut b, 93u8);
+    emit(b, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Small byte helpers
 
 @inline(never)
 priv fn is_space_byte(c: u8) -> bool {
@@ -503,20 +201,7 @@ priv fn is_space_byte(c: u8) -> bool {
 }
 
 @inline(never)
-priv fn trim_str(text: str) -> str {
-    let start = 0u64;
-    let end = text.len();
-    while start < end && is_space_byte(text.byte(start)) {
-        start = start + 1u64;
-    };
-    while end > start && is_space_byte(text.byte(end - 1u64)) {
-        end = end - 1u64;
-    };
-    text[start..end].clone()
-}
-
-@inline(never)
-priv fn ascii_lower(c: u8) -> u8 {
+priv fn lower(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
 }
 
@@ -541,186 +226,559 @@ priv fn is_word_byte(c: u8) -> bool {
 }
 
 @inline(never)
-priv fn starts_with_str(text: str, prefix: str) -> bool {
-    let n = prefix.len();
-    if n > text.len() { return false }
-    for i in 0..n {
-        if text.byte(i) != prefix.byte(i) { return false }
-    };
-    true
+priv fn trim_bounds(data: [u8]) -> (u64, u64) {
+    let start = 0u64;
+    let end = data.len();
+    while start < end && is_space_byte(data[start]) { start += 1u64 };
+    while end > start && is_space_byte(data[end - 1u64]) { end -= 1u64 };
+    (start, end)
 }
 
 @inline(never)
-priv fn ends_with_str(text: str, suffix: str) -> bool {
-    let n = suffix.len();
-    if n > text.len() { return false }
-    let base = text.len() - n;
-    for i in 0..n {
-        if text.byte(base + i) != suffix.byte(i) { return false }
-    };
-    true
-}
-
-@inline(never)
-priv fn find_str_from(text: str, needle: str, from: u64) -> u64 {
-    let n = needle.len();
-    let len = text.len();
-    if n == 0u64 { return from }
-    if n > len || from > len - n { return U64_MAX }
-    let i = from;
-    while i <= len - n {
-        let ok = true;
-        for j in 0..n {
-            if text.byte(i + j) != needle.byte(j) { ok = false }
-        };
-        if ok { return i }
-        i = i + 1u64;
-    };
-    U64_MAX
-}
-
-@inline(never)
-priv fn concat_str(a: str, b: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(a.len() + b.len());
-    sz_add_str(mut out, a);
-    sz_add_str(mut out, b);
-    out.to_str() ?? ""
-}
-
-@inline(never)
-priv fn replace_all_str(text: str, needle: str, replacement: str) -> str {
-    let n = needle.len();
-    if n == 0u64 { return text.clone() }
-    let out = std.bytes.Bytes.with_capacity(text.len());
-    let len = text.len();
+priv fn utf8_valid(d: [u8]) -> bool {
     let i = 0u64;
-    while i < len {
-        if i + n <= len {
-            let ok = true;
-            for j in 0..n {
-                if text.byte(i + j) != needle.byte(j) { ok = false }
+    let n = d.len();
+    while i < n {
+        let c = d[i];
+        if c < 128u8 { i += 1u64 }
+        else if c >= 194u8 && c <= 223u8 {
+            if i + 1u64 >= n || (d[i + 1u64] & 192u8) != 128u8 { return false }
+            i += 2u64;
+        } else if c >= 224u8 && c <= 239u8 {
+            if i + 2u64 >= n || (d[i + 1u64] & 192u8) != 128u8 ||
+                (d[i + 2u64] & 192u8) != 128u8 { return false }
+            if c == 224u8 && d[i + 1u64] < 160u8 { return false }
+            if c == 237u8 && d[i + 1u64] >= 160u8 { return false }
+            i += 3u64;
+        } else if c >= 240u8 && c <= 244u8 {
+            if i + 3u64 >= n || (d[i + 1u64] & 192u8) != 128u8 ||
+                (d[i + 2u64] & 192u8) != 128u8 || (d[i + 3u64] & 192u8) != 128u8 {
+                return false
+            }
+            if c == 240u8 && d[i + 1u64] < 144u8 { return false }
+            if c == 244u8 && d[i + 1u64] >= 144u8 { return false }
+            i += 4u64;
+        } else {
+            return false
+        };
+    };
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Minimal JSON parser/value model (objects preserve insertion order)
+
+struct JPair {
+    key: std.bytes.Bytes,
+    val: JVal,
+}
+
+enum JVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(std.bytes.Bytes),
+    Arr(Vec<JVal>),
+    Obj(Vec<JPair>),
+}
+
+@derive(Copy)
+struct JParse {
+    src: [u8],
+    pos: u64,
+    bad: bool,
+}
+
+@inline(never)
+priv fn jp_skip(mut p: JParse) {
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos += 1u64;
+        } else {
+            break;
+        };
+    };
+}
+
+@inline(never)
+priv fn jp_is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+@inline(never)
+priv fn jp_hex4(s: [u8], at: u64) -> u64 {
+    let v = 0u64;
+    let k = 0u64;
+    while k < 4u64 {
+        let i = at + k;
+        if i >= s.len() { return 0u64 }
+        let c = s[i];
+        let d = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else { return 0u64 };
+        v = v * 16u64 + d;
+        k += 1u64;
+    };
+    v
+}
+
+@inline(never)
+priv fn jp_push_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128u64 {
+        addb(mut out, cp.to_u8());
+    } else if cp < 2048u64 {
+        addb(mut out, (192u64 + (cp / 64u64)).to_u8());
+        addb(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else if cp < 65536u64 {
+        addb(mut out, (224u64 + (cp / 4096u64)).to_u8());
+        addb(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        addb(mut out, (128u64 + (cp % 64u64)).to_u8());
+    } else {
+        addb(mut out, (240u64 + (cp / 262144u64)).to_u8());
+        addb(mut out, (128u64 + ((cp / 4096u64) % 64u64)).to_u8());
+        addb(mut out, (128u64 + ((cp / 64u64) % 64u64)).to_u8());
+        addb(mut out, (128u64 + (cp % 64u64)).to_u8());
+    };
+}
+
+@inline(never)
+priv fn jp_string(mut p: JParse) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new();
+    if p.pos >= p.src.len() || p.src[p.pos] != 34u8 {
+        p.bad = true;
+        return out;
+    };
+    p.pos += 1u64;
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos];
+        if c == 34u8 {
+            p.pos += 1u64;
+            return out;
+        };
+        if c == 92u8 {
+            p.pos += 1u64;
+            if p.pos >= p.src.len() {
+                p.bad = true;
+                return out;
             };
-            if ok {
-                sz_add_str(mut out, replacement);
-                i = i + n;
+            let esc = p.src[p.pos];
+            p.pos += 1u64;
+            if esc == 34u8 { addb(mut out, 34u8) }
+            else if esc == 92u8 { addb(mut out, 92u8) }
+            else if esc == 47u8 { addb(mut out, 47u8) }
+            else if esc == 98u8 { addb(mut out, 8u8) }
+            else if esc == 102u8 { addb(mut out, 12u8) }
+            else if esc == 110u8 { addb(mut out, 10u8) }
+            else if esc == 114u8 { addb(mut out, 13u8) }
+            else if esc == 116u8 { addb(mut out, 9u8) }
+            else if esc == 117u8 {
+                if p.pos + 4u64 > p.src.len() { p.bad = true; return out }
+                let k = 0u64;
+                while k < 4u64 {
+                    if !jp_is_hex(p.src[p.pos + k]) { p.bad = true; return out }
+                    k += 1u64;
+                };
+                let cp = jp_hex4(p.src, p.pos);
+                p.pos += 4u64;
+                if cp >= 55296u64 && cp <= 56319u64 {
+                    if p.pos + 6u64 <= p.src.len() && p.src[p.pos] == 92u8 &&
+                        p.src[p.pos + 1u64] == 117u8 &&
+                        jp_is_hex(p.src[p.pos + 2u64]) &&
+                        jp_is_hex(p.src[p.pos + 3u64]) &&
+                        jp_is_hex(p.src[p.pos + 4u64]) &&
+                        jp_is_hex(p.src[p.pos + 5u64]) {
+                        let lo = jp_hex4(p.src, p.pos + 2u64);
+                        if lo >= 56320u64 && lo <= 57343u64 {
+                            p.pos += 6u64;
+                            jp_push_cp(mut out, 65536u64 + (cp - 55296u64) * 1024u64 + (lo - 56320u64));
+                        } else {
+                            jp_push_cp(mut out, 65533u64);
+                        };
+                    } else {
+                        jp_push_cp(mut out, 65533u64);
+                    };
+                } else if cp >= 56320u64 && cp <= 57343u64 {
+                    jp_push_cp(mut out, 65533u64);
+                } else {
+                    jp_push_cp(mut out, cp);
+                };
             } else {
-                sz_add_byte(mut out, text.byte(i));
-                i = i + 1u64;
+                p.bad = true;
+                return out;
             };
         } else {
-            sz_add_byte(mut out, text.byte(i));
-            i = i + 1u64;
+            if c < 32u8 {
+                p.bad = true;
+                return out;
+            };
+            addb(mut out, c);
+            p.pos += 1u64;
         };
     };
-    out.to_str() ?? ""
+    p.bad = true;
+    out
 }
 
 @inline(never)
-priv fn contains_str(items: Vec<str>, target: str) -> bool {
-    for i in 0..items.len() {
-        if items[i] == target { return true }
+priv fn jp_parse_decimal(text: [u8]) -> f64 {
+    let n = text.len();
+    let i = 0u64;
+    let neg = false;
+    if i < n && text[i] == 45u8 {
+        neg = true;
+        i += 1u64;
+    } else if i < n && text[i] == 43u8 {
+        i += 1u64;
     };
-    false
+    let mant = 0.0f64;
+    let scale = 0u64;
+    while i < n {
+        let c = text[i];
+        if c >= 48u8 && c <= 57u8 {
+            mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+            i += 1u64;
+        } else { break }
+    };
+    if i < n && text[i] == 46u8 {
+        i += 1u64;
+        while i < n {
+            let c = text[i];
+            if c >= 48u8 && c <= 57u8 {
+                mant = mant * 10.0f64 + (c - 48u8).to_u64().to_f64();
+                scale += 1u64;
+                i += 1u64;
+            } else { break }
+        };
+    };
+    let exp_neg = false;
+    let exp_abs = 0u64;
+    if i < n && (text[i] == 101u8 || text[i] == 69u8) {
+        i += 1u64;
+        if i < n && text[i] == 45u8 {
+            exp_neg = true;
+            i += 1u64;
+        } else if i < n && text[i] == 43u8 {
+            i += 1u64;
+        };
+        while i < n {
+            let c = text[i];
+            if c >= 48u8 && c <= 57u8 {
+                if exp_abs < 10000u64 { exp_abs = exp_abs * 10u64 + (c - 48u8).to_u64() };
+                i += 1u64;
+            } else { break }
+        };
+    };
+    let net = 0i64;
+    if exp_neg { net = 0i64 - exp_abs.to_i64() } else { net = exp_abs.to_i64() };
+    net = net - scale.to_i64();
+    let result = mant;
+    if net > 0i64 {
+        let k = 0i64;
+        while k < net && k < 400i64 {
+            result = result * 10.0f64;
+            k += 1i64;
+        };
+    } else {
+        let k = 0i64;
+        while k > net && k > -400i64 {
+            result = result / 10.0f64;
+            k -= 1i64;
+        };
+    };
+    if neg { 0.0f64 - result } else { result }
 }
 
 @inline(never)
-priv fn sz_add_u64(mut out: std.bytes.Bytes, value: u64) {
-    if value == 0u64 {
-        sz_add_byte(mut out, 48u8);
-        return;
+priv fn jp_number(mut p: JParse) -> f64 {
+    let start = p.pos;
+    if p.pos < p.src.len() && p.src[p.pos] == 45u8 { p.pos += 1u64 };
+    if p.pos >= p.src.len() { p.bad = true; return 0.0f64 };
+    if p.src[p.pos] == 48u8 {
+        p.pos += 1u64;
+    } else if p.src[p.pos] >= 49u8 && p.src[p.pos] <= 57u8 {
+        while p.pos < p.src.len() && is_digit(p.src[p.pos]) { p.pos += 1u64 };
+    } else {
+        p.bad = true;
+        return 0.0f64;
     };
-    let digits = [0u8; 20];
-    let n = 0u64;
-    let v = value;
-    while v > 0u64 {
-        digits[n] = (48u64 + (v % 10u64)).to_u8();
-        v = v / 10u64;
-        n = n + 1u64;
+    if p.pos < p.src.len() && p.src[p.pos] == 46u8 {
+        p.pos += 1u64;
+        let frac = p.pos;
+        while p.pos < p.src.len() && is_digit(p.src[p.pos]) { p.pos += 1u64 };
+        if p.pos == frac { p.bad = true; return 0.0f64 };
     };
-    while n > 0u64 {
-        n = n - 1u64;
-        sz_add_byte(mut out, digits[n]);
+    if p.pos < p.src.len() && (p.src[p.pos] == 101u8 || p.src[p.pos] == 69u8) {
+        p.pos += 1u64;
+        if p.pos < p.src.len() && (p.src[p.pos] == 43u8 || p.src[p.pos] == 45u8) {
+            p.pos += 1u64;
+        };
+        let exp = p.pos;
+        while p.pos < p.src.len() && is_digit(p.src[p.pos]) { p.pos += 1u64 };
+        if p.pos == exp { p.bad = true; return 0.0f64 };
     };
+    jp_parse_decimal(p.src[start..p.pos])
 }
 
 @inline(never)
-priv fn sz_u64_text(value: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(20u64);
-    sz_add_u64(mut out, value);
-    out.to_str() ?? "0"
+priv fn jp_value(mut p: JParse) -> JVal {
+    jp_skip(mut p);
+    if p.pos >= p.src.len() {
+        p.bad = true;
+        return .Null;
+    };
+    let c = p.src[p.pos];
+    if c == 123u8 {
+        let pairs = Vec.new<JPair>();
+        p.pos += 1u64;
+        jp_skip(mut p);
+        if p.pos < p.src.len() && p.src[p.pos] == 125u8 {
+            p.pos += 1u64;
+            return .Obj(pairs);
+        };
+        let done = false;
+        while !done && p.pos < p.src.len() {
+            jp_skip(mut p);
+            if p.pos >= p.src.len() || p.src[p.pos] != 34u8 {
+                p.bad = true;
+                done = true;
+            } else {
+                let key = jp_string(mut p);
+                jp_skip(mut p);
+                if p.pos >= p.src.len() || p.src[p.pos] != 58u8 {
+                    p.bad = true;
+                    done = true;
+                } else {
+                    p.pos += 1u64;
+                    let val = jp_value(mut p);
+                    pairs.push(JPair { key: key, val: val });
+                    jp_skip(mut p);
+                    if p.pos < p.src.len() && p.src[p.pos] == 44u8 {
+                        p.pos += 1u64;
+                    } else if p.pos < p.src.len() && p.src[p.pos] == 125u8 {
+                        p.pos += 1u64;
+                        done = true;
+                    } else {
+                        p.bad = true;
+                        done = true;
+                    };
+                };
+            };
+        };
+        if !done { p.bad = true };
+        return .Obj(pairs);
+    };
+    if c == 91u8 {
+        let items = Vec.new<JVal>();
+        p.pos += 1u64;
+        jp_skip(mut p);
+        if p.pos < p.src.len() && p.src[p.pos] == 93u8 {
+            p.pos += 1u64;
+            return .Arr(items);
+        };
+        let done = false;
+        while !done && p.pos < p.src.len() {
+            let item = jp_value(mut p);
+            items.push(item);
+            jp_skip(mut p);
+            if p.pos < p.src.len() && p.src[p.pos] == 44u8 {
+                p.pos += 1u64;
+            } else if p.pos < p.src.len() && p.src[p.pos] == 93u8 {
+                p.pos += 1u64;
+                done = true;
+            } else {
+                p.bad = true;
+                done = true;
+            };
+        };
+        if !done { p.bad = true };
+        return .Arr(items);
+    };
+    if c == 34u8 { return .Str(jp_string(mut p)) };
+    if c == 116u8 {
+        if p.pos + 4u64 <= p.src.len() && eq(p.src[p.pos..p.pos + 4u64], b"true") {
+            p.pos += 4u64;
+            return .Bool(true);
+        };
+        p.bad = true;
+        return .Null;
+    };
+    if c == 102u8 {
+        if p.pos + 5u64 <= p.src.len() && eq(p.src[p.pos..p.pos + 5u64], b"false") {
+            p.pos += 5u64;
+            return .Bool(false);
+        };
+        p.bad = true;
+        return .Null;
+    };
+    if c == 110u8 {
+        if p.pos + 4u64 <= p.src.len() && eq(p.src[p.pos..p.pos + 4u64], b"null") {
+            p.pos += 4u64;
+            return .Null;
+        };
+        p.bad = true;
+        return .Null;
+    };
+    .Num(jp_number(mut p))
 }
 
 @inline(never)
-priv fn push_u64_str(mut out: std.bytes.Bytes, value: u64) {
-    sz_add_u64(mut out, value);
+priv fn parse_json(data: [u8]) -> Option<JVal> {
+    if !utf8_valid(data) { return .None }
+    let parser = JParse { src: data, pos: 0u64, bad: false };
+    let value = jp_value(mut parser);
+    jp_skip(mut parser);
+    if parser.bad || parser.pos != data.len() { return .None }
+    .Some(value)
+}
+
+@inline(never)
+priv fn jval_clone(v: JVal) -> JVal {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(n) => .Num(n),
+        .Str(s) => .Str(s.clone()),
+        .Arr(items) => {
+            let out = Vec.new<JVal>();
+            for i in 0..items.len() { out.push(jval_clone(items[i])) };
+            .Arr(out)
+        },
+        .Obj(pairs) => {
+            let out = Vec.new<JPair>();
+            for i in 0..pairs.len() { out.push(JPair { key: pairs[i].key.clone(), val: jval_clone(pairs[i].val) }) };
+            .Obj(out)
+        },
+    }
+}
+
+@inline(never)
+priv fn jfield(value: view JVal, key: [u8]) -> Option<JVal> {
+    match value {
+        .Obj(pairs) => {
+            let i = 0u64;
+            while i < pairs.len() {
+                if eq(pairs[i].key.view_of(), key) { return .Some(jval_clone(pairs[i].val)) }
+                i += 1u64;
+            };
+            .None
+        },
+        _ => .None,
+    }
+}
+
+@inline(never)
+priv fn field_str(value: view JVal, key: [u8]) -> std.bytes.Bytes {
+    let found = jfield(value, key);
+    if found is .Some(field) {
+        if field is .Str(s) { return s }
+    };
+    std.bytes.Bytes.new()
+}
+
+@inline(never)
+priv fn field_bool_or(value: view JVal, key: [u8], fallback: bool) -> bool {
+    let found = jfield(value, key);
+    if found is .Some(field) {
+        if field is .Bool(b) { return b }
+    };
+    fallback
+}
+
+@inline(never)
+priv fn field_u64_opt(value: view JVal, key: [u8]) -> Option<u64> {
+    let found = jfield(value, key);
+    if found is .Some(field) {
+        if field is .Num(n) {
+            if n >= 0.0f64 && n.floor() == n { return .Some(n.to_u64()) }
+        };
+    };
+    .None
+}
+
+@inline(never)
+priv fn field_is_list(value: view JVal, key: [u8]) -> Option<JVal> {
+    let found = jfield(value, key);
+    if found is .Some(field) {
+        if field is .Arr(_) { return .Some(field) }
+    };
+    .None
 }
 
 // ---------------------------------------------------------------------------
 // Bundle, project and device identifier validation
 
 @inline(never)
-priv fn valid_device_id_s(id: str) -> bool {
+priv fn valid_device_id_s(id: [u8]) -> bool {
     let n = id.len();
     if n == 0u64 || n > 128u64 { return false }
-    let first = id.byte(0u64);
-    if !is_alnum(first) { return false }
-    for i in 1..n {
-        let c = id.byte(i);
+    if !is_alnum(id[0]) { return false }
+    let i = 1u64;
+    while i < n {
+        let c = id[i];
         if !is_alnum(c) && c != 45u8 { return false }
+        i += 1u64;
     };
     true
 }
 
 @inline(never)
-priv fn valid_team_id_s(team: str) -> bool {
+priv fn valid_team_id_s(team: [u8]) -> bool {
     if team.len() != 10u64 { return false }
-    for i in 0..10u64 {
-        let c = team.byte(i);
+    let i = 0u64;
+    while i < 10u64 {
+        let c = team[i];
         if !is_digit(c) && !(c >= 65u8 && c <= 90u8) { return false }
+        i += 1u64;
     };
     true
 }
 
 @inline(never)
-priv fn valid_host_s(host: str) -> bool {
+priv fn valid_host_s(host: [u8]) -> bool {
     let n = host.len();
     if n == 0u64 || n > 63u64 { return false }
-    if !is_alnum(host.byte(0u64)) { return false }
-    for i in 1..n {
-        let c = host.byte(i);
+    if !is_alnum(host[0]) { return false }
+    let i = 1u64;
+    while i < n {
+        let c = host[i];
         if !is_alnum(c) && c != 95u8 && c != 45u8 { return false }
+        i += 1u64;
     };
     true
 }
 
 @inline(never)
-priv fn valid_xcode_name_s(name: str) -> bool {
+priv fn valid_xcode_name_s(name: [u8]) -> bool {
     let n = name.len();
     if n == 0u64 || n > 67u64 { return false }
-    if !is_alpha(name.byte(0u64)) { return false }
-    for i in 1..n {
-        let c = name.byte(i);
+    if !is_alpha(name[0]) { return false }
+    let i = 1u64;
+    while i < n {
+        let c = name[i];
         if !is_alnum(c) && c != 95u8 { return false }
+        i += 1u64;
     };
     true
 }
 
 @inline(never)
-priv fn valid_bundle_id_s(id: str) -> bool {
+priv fn valid_bundle_id_s(id: [u8]) -> bool {
     let n = id.len();
     if n == 0u64 || n > 150u64 { return false }
     let segments = 0u64;
     let i = 0u64;
     while i < n {
-        if !is_alpha(id.byte(i)) { return false }
-        i = i + 1u64;
-        while i < n && id.byte(i) != 46u8 {
-            if !is_alnum(id.byte(i)) { return false }
-            i = i + 1u64;
+        if !is_alpha(id[i]) { return false }
+        i += 1u64;
+        while i < n && id[i] != 46u8 {
+            if !is_alnum(id[i]) { return false }
+            i += 1u64;
         };
-        segments = segments + 1u64;
+        segments += 1u64;
         if i < n {
-            i = i + 1u64;
+            i += 1u64;
             if i >= n { return false }
         };
     };
@@ -728,16 +786,16 @@ priv fn valid_bundle_id_s(id: str) -> bool {
 }
 
 @inline(never)
-priv fn valid_executable_name_s(name: str) -> bool {
+priv fn valid_executable_name_s(name: [u8]) -> bool {
     let n = name.len();
     if n == 0u64 { return false }
-    let first = name.byte(0u64);
+    let first = name[0];
     if !is_alnum(first) && first != 95u8 { return false }
-    for i in 1..n {
-        let c = name.byte(i);
-        if !is_alnum(c) && c != 95u8 && c != 46u8 && c != 32u8 && c != 45u8 {
-            return false
-        };
+    let i = 1u64;
+    while i < n {
+        let c = name[i];
+        if !is_alnum(c) && c != 95u8 && c != 46u8 && c != 32u8 && c != 45u8 { return false }
+        i += 1u64;
     };
     true
 }
@@ -753,219 +811,137 @@ priv fn is_path_control(c: u8) -> bool {
 }
 
 @inline(never)
-priv fn valid_bundle_entry_key_s(key: str) -> bool {
+priv fn valid_segments(data: [u8], start_at: u64) -> bool {
+    let n = data.len();
+    let seg_start = start_at;
+    let i = start_at;
+    while i <= n {
+        if i == n || data[i] == 47u8 {
+            if i == seg_start { return false }
+            let len = i - seg_start;
+            if len == 1u64 && data[seg_start] == 46u8 { return false }
+            if len == 2u64 && data[seg_start] == 46u8 &&
+                data[seg_start + 1u64] == 46u8 { return false }
+            seg_start = i + 1u64;
+        };
+        i += 1u64;
+    };
+    true
+}
+
+@inline(never)
+priv fn valid_bundle_entry_key_s(key: [u8]) -> bool {
     let n = key.len();
-    if n > MAX_BUNDLE_KEY { return false }
+    if n > 1024u64 { return false }
     if n == 0u64 { return true }
-    for i in 0..n {
-        if is_control_or_backslash(key.byte(i)) { return false }
-    };
-    let seg_start = 0u64;
     let i = 0u64;
-    while i <= n {
-        if i == n || key.byte(i) == 47u8 {
-            if i == seg_start { return false }
-            let len = i - seg_start;
-            if len == 1u64 && key.byte(seg_start) == 46u8 { return false }
-            if len == 2u64 && key.byte(seg_start) == 46u8 &&
-                key.byte(seg_start + 1u64) == 46u8 { return false }
-            seg_start = i + 1u64;
-        };
-        i = i + 1u64;
+    while i < n {
+        if is_control_or_backslash(key[i]) { return false }
+        i += 1u64;
     };
-    true
+    valid_segments(key, 0u64)
 }
 
 @inline(never)
-priv fn valid_ios_archive_entry_s(path: str) -> bool {
+priv fn valid_ios_archive_entry_s(path: [u8]) -> bool {
     let n = path.len();
-    if n <= 4u64 || n > MAX_BUNDLE_KEY { return false }
-    if !starts_with_str(path, "ios/") { return false }
-    for i in 0..n {
-        if is_path_control(path.byte(i)) { return false }
+    if n <= 4u64 || n > 1024u64 { return false }
+    if !starts(path, b"ios/") { return false }
+    let i = 0u64;
+    while i < n {
+        if is_path_control(path[i]) { return false }
+        i += 1u64;
     };
-    let seg_start = 4u64;
-    let i = 4u64;
-    while i <= n {
-        if i == n || path.byte(i) == 47u8 {
-            if i == seg_start { return false }
-            let len = i - seg_start;
-            if len == 1u64 && path.byte(seg_start) == 46u8 { return false }
-            if len == 2u64 && path.byte(seg_start) == 46u8 &&
-                path.byte(seg_start + 1u64) == 46u8 { return false }
-            seg_start = i + 1u64;
-        };
-        i = i + 1u64;
-    };
-    true
+    valid_segments(path, 4u64)
 }
 
 @inline(never)
-priv fn valid_ios_project_entry_s(path: str) -> bool {
+priv fn valid_ios_project_entry_s(path: [u8]) -> bool {
     if !valid_ios_archive_entry_s(path) { return false }
-    let suffix = ".xcodeproj/project.pbxproj";
-    if !ends_with_str(path, suffix) { return false }
+    let suffix = b".xcodeproj/project.pbxproj";
+    if !ends(path, suffix) { return false }
     let stem_end = path.len() - suffix.len();
     if stem_end <= 4u64 { return false }
-    for i in 4..stem_end {
-        if path.byte(i) == 47u8 { return false }
+    let i = 4u64;
+    while i < stem_end {
+        if path[i] == 47u8 { return false }
+        i += 1u64;
     };
     valid_xcode_name_s(path[4..stem_end])
 }
 
 @inline(never)
-priv fn valid_ios_scheme_entry_s(path: str) -> bool {
+priv fn valid_ios_scheme_entry_s(path: [u8]) -> bool {
     if !valid_ios_archive_entry_s(path) { return false }
-    let suffix = ".xcscheme";
-    if !ends_with_str(path, suffix) { return false }
-    let scheme_end = path.len() - suffix.len();
-    let marker = ".xcodeproj/xcshareddata/xcschemes/";
-    let at = find_str_from(path, marker, 4u64);
-    if at == U64_MAX { return false }
-    if at <= 4u64 { return false }
-    for i in 4..at {
-        if path.byte(i) == 47u8 { return false }
+    if !ends(path, b".xcscheme") { return false }
+    let scheme_end = path.len() - 9u64;
+    let marker = b".xcodeproj/xcshareddata/xcschemes/";
+    let at = find_from(path, marker, 4u64);
+    if at == 18446744073709551615u64 || at <= 4u64 { return false }
+    let i = 4u64;
+    while i < at {
+        if path[i] == 47u8 { return false }
+        i += 1u64;
     };
     let scheme_start = at + marker.len();
     if scheme_start >= scheme_end { return false }
-    for i in scheme_start..scheme_end {
-        if path.byte(i) == 47u8 { return false }
+    i = scheme_start;
+    while i < scheme_end {
+        if path[i] == 47u8 { return false }
+        i += 1u64;
     };
     valid_xcode_name_s(path[4..at]) && valid_xcode_name_s(path[scheme_start..scheme_end])
 }
 
 @inline(never)
-priv fn project_stem_str(path: str) -> str {
-    if !valid_ios_project_entry_s(path) { return "" }
-    let suffix = ".xcodeproj/project.pbxproj";
-    let stem_end = path.len() - suffix.len();
-    path[4..stem_end].clone()
+priv fn is_signing_artifact_s(name: [u8]) -> bool {
+    if eq(name, b"_CodeSignature") { return true }
+    ends(name, b".mobileprovision")
 }
 
 @inline(never)
-priv fn scheme_name_str(path: str) -> str {
-    if !valid_ios_scheme_entry_s(path) { return "" }
-    let marker = ".xcodeproj/xcshareddata/xcschemes/";
-    let at = find_str_from(path, marker, 4u64);
-    if at == U64_MAX { return "" }
-    let start = at + marker.len();
-    let end = path.len() - 9u64;
-    path[start..end].clone()
-}
-
-@inline(never)
-priv fn scheme_path_str(stem: str, scheme: str) -> str {
-    if !valid_xcode_name_s(stem) || !valid_xcode_name_s(scheme) { return "" }
-    let out = std.bytes.Bytes.with_capacity(128u64);
-    sz_add_str(mut out, "ios/");
-    sz_add_str(mut out, stem);
-    sz_add_str(mut out, ".xcodeproj/xcshareddata/xcschemes/");
-    sz_add_str(mut out, scheme);
-    sz_add_str(mut out, ".xcscheme");
-    out.to_str() ?? ""
-}
-
-@inline(never)
-priv fn is_signing_artifact_s(name: str) -> bool {
-    if name == "_CodeSignature" { return true }
-    ends_with_str(name, ".mobileprovision")
-}
-
-@inline(never)
-priv fn app_bundle_name_s(name: str) -> bool {
-    ends_with_str(name, ".app")
-}
-
-@inline(never)
-priv fn device_name_str(raw: str) -> str {
+priv fn device_name_b(raw: [u8]) -> std.bytes.Bytes {
     let clean = std.bytes.Bytes.with_capacity(raw.len());
-    for i in 0..raw.len() {
-        let c = raw.byte(i);
-        if c >= 32u8 && c != 127u8 { sz_add_byte(mut clean, c) }
+    let i = 0u64;
+    while i < raw.len() {
+        let c = raw[i];
+        if c >= 32u8 && c != 127u8 { addb(mut clean, c) };
+        i += 1u64;
     };
-    let text = trim_str(clean.to_str() ?? "");
-    if text.len() == 0u64 { return "iPhone" }
-    if text.len() <= MAX_DEVICE_NAME { return text }
-    // Truncate to the first 128 bytes without cutting a UTF-8 code point.
-    let cut = MAX_DEVICE_NAME;
-    while cut > 0u64 && (text.byte(cut) & 192u8) == 128u8 {
-        cut = cut - 1u64;
+    let cv = clean.view_of();
+    let (s, e) = trim_bounds(cv);
+    let text = cv[s..e];
+    if text.len() == 0u64 {
+        let fb = std.bytes.Bytes.new();
+        add(mut fb, b"iPhone");
+        return fb;
     };
-    if cut == 0u64 { return "iPhone" }
-    let out = std.bytes.Bytes.with_capacity(cut);
-    for i in 0..cut {
-        sz_add_byte(mut out, text.byte(i))
+    let limit = if text.len() <= 128u64 { text.len() } else { 128u64 };
+    let out = std.bytes.Bytes.with_capacity(limit);
+    let k = 0u64;
+    if text.len() <= 128u64 {
+        while k < text.len() {
+            addb(mut out, text[k]);
+            k += 1u64;
+        };
+        return out;
     };
-    out.to_str() ?? "iPhone"
-}
-
-// ---------------------------------------------------------------------------
-// JSON field helpers
-
-@inline(never)
-priv fn jfield(value: view JVal, key: str) -> Option<JVal> {
-    match value {
-        .Obj(pairs) => {
-            for i in 0..pairs.len() {
-                if pairs[i].key == key { return .Some(pairs[i].val.clone()) }
-            };
-            .None
-        },
-        _ => .None,
-    }
-}
-
-@inline(never)
-priv fn field_str_opt(value: view JVal, key: str) -> Option<str> {
-    let .Some(field) = jfield(value, key) else { return .None };
-    match field {
-        .Str(s) => .Some(s),
-        _ => .None,
-    }
-}
-
-@inline(never)
-priv fn field_str_or(value: view JVal, key: str, fallback: str) -> str {
-    match field_str_opt(value, key) {
-        .Some(s) => s,
-        .None => fallback,
-    }
-}
-
-@inline(never)
-priv fn field_bool_opt(value: view JVal, key: str) -> Option<bool> {
-    let .Some(field) = jfield(value, key) else { return .None };
-    match field {
-        .Bool(b) => .Some(b),
-        _ => .None,
-    }
-}
-
-@inline(never)
-priv fn field_bool_or(value: view JVal, key: str, fallback: bool) -> bool {
-    let .Some(field) = jfield(value, key) else { return fallback };
-    match field {
-        .Bool(b) => b,
-        _ => fallback,
-    }
-}
-
-@inline(never)
-priv fn field_u64_opt(value: view JVal, key: str) -> Option<u64> {
-    let .Some(field) = jfield(value, key) else { return .None };
-    match field {
-        .Num(n) => if n >= 0.0f64 && n.floor() == n { .Some(n.to_u64()) } else { .None },
-        _ => .None,
-    }
-}
-
-@inline(never)
-priv fn field_is_list(value: view JVal, key: str) -> Option<JVal> {
-    let .Some(field) = jfield(value, key) else { return .None };
-    match field {
-        .Arr(_) => .Some(field),
-        _ => .None,
-    }
+    let cut = 128u64;
+    if cut < text.len() {
+        while cut > 0u64 && (text[cut] & 192u8) == 128u8 {
+            cut -= 1u64;
+        };
+    };
+    if cut == 0u64 {
+        let fb = std.bytes.Bytes.new();
+        add(mut fb, b"iPhone");
+        return fb;
+    };
+    while k < cut {
+        addb(mut out, text[k]);
+        k += 1u64;
+    };
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -975,16 +951,24 @@ priv fn field_is_list(value: view JVal, key: str) -> Option<JVal> {
 priv fn parse_devicectl_impl(data: [u8]) -> Option<JVal> {
     let parsed = parse_json(data);
     let .Some(root) = parsed else { return .None };
-    let direct = field_is_list(root, "devices");
+    let direct = field_is_list(root, b"devices");
     if direct is .Some(v) { return .Some(v) }
-    match jfield(root, "result") {
-        .Some(result) => {
-            let nested = field_is_list(result, "devices");
-            if nested is .Some(v) { return .Some(v) }
-            .None
-        },
-        .None => .None,
-    }
+    let result = jfield(root, b"result");
+    if result is .Some(found) {
+        let nested = field_is_list(found, b"devices");
+        if nested is .Some(v) { return .Some(v) }
+    };
+    .None
+}
+
+@inline(never)
+priv fn contains_bytes(items: Vec<std.bytes.Bytes>, target: [u8]) -> bool {
+    let i = 0u64;
+    while i < items.len() {
+        if eq(items[i].view_of(), target) { return true }
+        i += 1u64;
+    };
+    false
 }
 
 @export("parse_devicectl_devices")
@@ -995,308 +979,317 @@ pub fn parse_devicectl_devices(data: [u8], mut out: [u8]) -> u32 {
         .Arr(items) => items,
         _ => return 0u32,
     };
-    let ids = Vec.new<str>();
-    let names = Vec.new<str>();
-    let dup_ids = Vec.new<str>();
-    for i in 0..items.len() {
-        let item = items[i].clone();
-        let id = field_str_or(item, "identifier", "");
-        let device_type_raw = "";
-        let platform_raw = "";
-        let reality_raw = "";
-        match jfield(item, "hardwareProperties") {
-            .Some(hardware) => {
-                device_type_raw = field_str_or(hardware, "deviceType", "");
-                platform_raw = field_str_or(hardware, "platform", "");
-                reality_raw = field_str_or(hardware, "reality", "");
-            },
-            .None => (),
+    let ids = Vec.new<std.bytes.Bytes>();
+    let names = Vec.new<std.bytes.Bytes>();
+    let dup_ids = Vec.new<std.bytes.Bytes>();
+    let i = 0u64;
+    while i < items.len() {
+        let item = jval_clone(items[i]);
+        let id = field_str(item, b"identifier");
+        let idv = id.view_of();
+        let device_type_raw = std.bytes.Bytes.new();
+        let platform_raw = std.bytes.Bytes.new();
+        let reality_raw = std.bytes.Bytes.new();
+        let hw = jfield(item, b"hardwareProperties");
+        if hw is .Some(hardware) {
+            device_type_raw = field_str(hardware, b"deviceType");
+            platform_raw = field_str(hardware, b"platform");
+            reality_raw = field_str(hardware, b"reality");
         };
-        let pairing_raw = "";
-        let tunnel_raw = "";
-        match jfield(item, "connectionProperties") {
-            .Some(connection) => {
-                pairing_raw = field_str_or(connection, "pairingState", "");
-                tunnel_raw = field_str_or(connection, "tunnelState", "");
-            },
-            .None => (),
+        let pairing_raw = std.bytes.Bytes.new();
+        let tunnel_raw = std.bytes.Bytes.new();
+        let conn = jfield(item, b"connectionProperties");
+        if conn is .Some(connection) {
+            pairing_raw = field_str(connection, b"pairingState");
+            tunnel_raw = field_str(connection, b"tunnelState");
         };
-        if !valid_device_id_s(id) || device_type_raw != "iPhone" ||
-            platform_raw != "iOS" || reality_raw != "physical" ||
-            pairing_raw != "paired" || tunnel_raw != "connected" {
-            continue
+        let ok = valid_device_id_s(idv) &&
+            eq(device_type_raw.view_of(), b"iPhone") &&
+            eq(platform_raw.view_of(), b"iOS") &&
+            eq(reality_raw.view_of(), b"physical") &&
+            eq(pairing_raw.view_of(), b"paired") &&
+            eq(tunnel_raw.view_of(), b"connected");
+        if ok {
+            let raw_name = std.bytes.Bytes.new();
+            let props = jfield(item, b"deviceProperties");
+            if props is .Some(properties) {
+                raw_name = field_str(properties, b"name");
+            };
+            let name = device_name_b(raw_name.view_of());
+            let seen_at = -1i64;
+            let j = 0u64;
+            while j < ids.len() {
+                if eq(ids[j].view_of(), idv) { seen_at = j.to_i64() }
+                j += 1u64;
+            };
+            if seen_at >= 0i64 {
+                if !contains_bytes(dup_ids, idv) { dup_ids.push(id) };
+            } else {
+                ids.push(id);
+                names.push(name);
+            };
         };
-        let raw_name = match jfield(item, "deviceProperties") {
-            .Some(properties) => field_str_or(properties, "name", ""),
-            .None => "",
-        };
-        let name = device_name_str(raw_name);
-        let seen_at = -1i64;
-        for j in 0..ids.len() {
-            if ids[j] == id { seen_at = j.to_i64() }
-        };
-        if seen_at >= 0i64 {
-            if !contains_str(dup_ids, id) { sz_push_str(mut dup_ids, id.clone()) }
-        } else {
-            sz_push_str(mut ids, id.clone());
-            sz_push_str(mut names, name);
-        };
+        i += 1u64;
     };
     let buf = std.bytes.Bytes.with_capacity(256u64);
-    sz_add_byte(mut buf, 91u8);
+    addb(mut buf, 91u8);
     let index = 0u64;
     let emitted = 0u64;
-    while index < ids.len() && emitted < MAX_DEVICES {
-        if !contains_str(dup_ids, ids[index]) {
-            if emitted > 0u64 { sz_add_byte(mut buf, 44u8) };
-            sz_add_str(mut buf, "{\"id\":");
-            json_escape_into(ids[index], mut buf);
-            sz_add_str(mut buf, ",\"name\":");
-            json_escape_into(names[index], mut buf);
-            sz_add_str(mut buf, ",\"emulator\":false}");
-            emitted = emitted + 1u64;
+    while index < ids.len() && emitted < 64u64 {
+        if !contains_bytes(dup_ids, ids[index].view_of()) {
+            if emitted > 0u64 { addb(mut buf, 44u8) };
+            add(mut buf, b"{\"id\":");
+            json_escape_into(ids[index].view_of(), mut buf);
+            add(mut buf, b",\"name\":");
+            json_escape_into(names[index].view_of(), mut buf);
+            add(mut buf, b",\"emulator\":false}");
+            emitted += 1u64;
         };
-        index = index + 1u64;
+        index += 1u64;
     };
-    sz_add_byte(mut buf, 93u8);
-    write_str(buf.to_str() ?? "[]", mut out)
+    addb(mut buf, 93u8);
+    emit(buf, mut out)
 }
 
 @export("parse_simctl_devices")
 pub fn parse_simctl_devices(data: [u8], mut out: [u8]) -> u32 {
     let parsed = parse_json(data);
     let .Some(root) = parsed else { return 0u32 };
-    let .Some(devices_value) = jfield(root, "devices") else { return 0u32 };
+    let found_devices = jfield(root, b"devices");
+    let .Some(devices_value) = found_devices else { return 0u32 };
     let runtime_pairs = match devices_value {
         .Obj(pairs) => pairs,
         _ => return 0u32,
     };
     let buf = std.bytes.Bytes.with_capacity(256u64);
-    sz_add_byte(mut buf, 91u8);
-    let ids = Vec.new<str>();
+    addb(mut buf, 91u8);
+    let ids = Vec.new<std.bytes.Bytes>();
     let emitted = 0u64;
-    for r in 0..runtime_pairs.len() {
-        let items = match runtime_pairs[r].val {
+    let r = 0u64;
+    while r < runtime_pairs.len() {
+        let pair_val = jval_clone(runtime_pairs[r].val);
+        let items = match pair_val {
             .Arr(items) => items,
-            _ => continue,
+            _ => { r += 1u64; continue },
         };
-        for i in 0..items.len() {
-            if emitted >= MAX_DEVICES { continue }
-            let item = items[i].clone();
-            let udid = field_str_or(item, "udid", "");
-            if !valid_device_id_s(udid) || contains_str(ids, udid) { continue }
-            if !field_bool_or(item, "isAvailable", true) { continue }
-            let device_type = field_str_or(item, "deviceTypeIdentifier", "");
-            if device_type.len() != 0u64 &&
-                find_str_from(device_type, "iPhone", 0u64) == U64_MAX {
-                continue
+        let i = 0u64;
+        while i < items.len() {
+            if emitted >= 64u64 { i += 1u64; continue };
+            let item = jval_clone(items[i]);
+            let udid = field_str(item, b"udid");
+            let udidv = udid.view_of();
+            let skip = !valid_device_id_s(udidv) || contains_bytes(ids, udidv) ||
+                !field_bool_or(item, b"isAvailable", true);
+            if skip { i += 1u64; continue };
+            let device_type = field_str(item, b"deviceTypeIdentifier");
+            let dtv = device_type.view_of();
+            if dtv.len() != 0u64 && find_from(dtv, b"iPhone", 0u64) == 18446744073709551615u64 {
+                i += 1u64;
+                continue;
             };
-            let name = device_name_str(field_str_or(item, "name", ""));
-            let state = field_str_or(item, "state", "");
-            let booted = state == "Booted";
-            if emitted > 0u64 { sz_add_byte(mut buf, 44u8) };
-            sz_add_str(mut buf, "{\"id\":");
-            json_escape_into(udid, mut buf);
-            sz_add_str(mut buf, ",\"name\":");
-            json_escape_into(name, mut buf);
-            sz_add_str(mut buf, ",\"emulator\":true,\"state\":");
-            json_escape_into(state, mut buf);
-            sz_add_str(mut buf, ",\"booted\":");
-            if booted { sz_add_str(mut buf, "true") } else { sz_add_str(mut buf, "false") };
-            sz_add_byte(mut buf, 125u8);
-            sz_push_str(mut ids, udid);
-            emitted = emitted + 1u64;
+            let name = device_name_b(field_str(item, b"name").view_of());
+            let state = field_str(item, b"state");
+            let booted = eq(state.view_of(), b"Booted");
+            if emitted > 0u64 { addb(mut buf, 44u8) };
+            add(mut buf, b"{\"id\":");
+            json_escape_into(udidv, mut buf);
+            add(mut buf, b",\"name\":");
+            json_escape_into(name.view_of(), mut buf);
+            add(mut buf, b",\"emulator\":true,\"state\":");
+            json_escape_into(state.view_of(), mut buf);
+            add(mut buf, b",\"booted\":");
+            if booted { add(mut buf, b"true") } else { add(mut buf, b"false") };
+            addb(mut buf, 125u8);
+            ids.push(udid);
+            emitted += 1u64;
+            i += 1u64;
         };
+        r += 1u64;
     };
-    sz_add_byte(mut buf, 93u8);
-    write_str(buf.to_str() ?? "[]", mut out)
+    addb(mut buf, 93u8);
+    emit(buf, mut out)
 }
 
 // ---------------------------------------------------------------------------
 // Xcode diagnostics
 
 @inline(never)
-priv fn starts_keyword_word(line: str, keyword: str) -> bool {
+priv fn starts_keyword_word(line: [u8], keyword: [u8]) -> bool {
     let k = keyword.len();
     if line.len() < k { return false }
-    for i in 0..k {
-        if ascii_lower(line.byte(i)) != ascii_lower(keyword.byte(i)) { return false }
+    let i = 0u64;
+    while i < k {
+        if lower(line[i]) != lower(keyword[i]) { return false }
+        i += 1u64;
     };
     if line.len() == k { return true }
-    !is_word_byte(line.byte(k))
+    !is_word_byte(line[k])
 }
 
 @inline(never)
-priv fn contains_keyword_colon(line: str, keyword: str) -> bool {
+priv fn contains_keyword_colon(line: [u8], keyword: [u8]) -> bool {
     let k = keyword.len();
     if line.len() < k + 1u64 { return false }
     let limit = line.len() - (k + 1u64);
     let i = 0u64;
     while i <= limit {
         let ok = true;
-        for j in 0..k {
-            if ascii_lower(line.byte(i + j)) != ascii_lower(keyword.byte(j)) {
-                ok = false
-            }
+        let j = 0u64;
+        while j < k {
+            if lower(line[i + j]) != lower(keyword[j]) { ok = false; break }
+            j += 1u64;
         };
-        if ok && line.byte(i + k) == 58u8 {
-            if i == 0u64 || !is_word_byte(line.byte(i - 1u64)) { return true }
+        if ok && line[i + k] == 58u8 {
+            if i == 0u64 || !is_word_byte(line[i - 1u64]) { return true }
         };
-        i = i + 1u64;
+        i += 1u64;
     };
     false
 }
 
 @inline(never)
-priv fn line_is_error_s(line: str) -> bool {
-    contains_keyword_colon(line, "error") || starts_keyword_word(line, "error")
+priv fn line_kind(line: [u8]) -> u64 {
+    if contains_keyword_colon(line, b"error") || starts_keyword_word(line, b"error") { return 1u64 }
+    if contains_keyword_colon(line, b"warning") || starts_keyword_word(line, b"warning") { return 2u64 }
+    0u64
 }
 
 @inline(never)
-priv fn line_is_warning_s(line: str) -> bool {
-    contains_keyword_colon(line, "warning") || starts_keyword_word(line, "warning")
-}
-
-@inline(never)
-priv fn line_kind(line: str) -> u64 {
-    if line_is_error_s(line) { 1u64 }
-    else if line_is_warning_s(line) { 2u64 }
-    else { 0u64 }
-}
-
-@inline(never)
-priv fn scrub_paths_s(text: str, cwd: str, home: str) -> str {
-    let result = text.clone();
+priv fn scrub_paths_b(text: [u8], cwd: [u8], home: [u8]) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.with_capacity(text.len());
+    add(mut result, text);
     if cwd.len() != 0u64 {
-        let sources = concat_str(cwd, "/ios/Sources/");
-        result = replace_all_str(result, sources, "");
-        result = replace_all_str(result, concat_str(cwd, "/"), "");
+        let sources = concat2(cwd, b"/ios/Sources/");
+        let r1 = replace_all(result.view_of(), sources.view_of(), b"");
+        let slash = concat2(cwd, b"/");
+        let r2 = replace_all(r1.view_of(), slash.view_of(), b"");
+        result = r2;
     };
     if home.len() != 0u64 {
-        result = replace_all_str(result, concat_str(home, "/"), "~/");
+        let home_slash = concat2(home, b"/");
+        let r3 = replace_all(result.view_of(), home_slash.view_of(), b"~/");
+        result = r3;
     };
     result
 }
 
 @inline(never)
-priv fn collect_lines(text: str, kind: u64) -> str {
+priv fn collect_lines(text: [u8], kind: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(text.len());
     let n = text.len();
     let line_start = 0u64;
     let count = 0u64;
     let i = 0u64;
     while i <= n {
-        if i == n || text.byte(i) == 10u8 {
-            let line_end = i;
-            let trim_end = if line_end > line_start && text.byte(line_end - 1u64) == 13u8 {
-                line_end - 1u64
-            } else {
-                line_end
-            };
-            let line = text[line_start..trim_end].clone();
-            let wanted = if kind == 1u64 {
-                line_kind(line) == 1u64
-            } else if kind == 2u64 {
-                line_kind(line) == 2u64
-            } else {
-                line_kind(line) != 0u64
-            };
+        if i == n || text[i] == 10u8 {
+            let trim_end = if i > line_start && text[i - 1u64] == 13u8 { i - 1u64 } else { i };
+            let line = text[line_start..trim_end];
+            let lk = line_kind(line);
+            let wanted = if kind == 1u64 { lk == 1u64 }
+                else if kind == 2u64 { lk == 2u64 }
+                else { lk != 0u64 };
             if wanted {
-                if count > 0u64 { sz_add_byte(mut out, 10u8) };
-                sz_add_str(mut out, line);
-                count = count + 1u64;
+                if count > 0u64 { addb(mut out, 10u8) };
+                add(mut out, line);
+                count += 1u64;
             };
             line_start = i + 1u64;
         };
-        i = i + 1u64;
+        i += 1u64;
     };
-    out.to_str() ?? ""
+    out
 }
 
 @inline(never)
-priv fn collect_lines_vec(text: str, kind: u64) -> Vec<str> {
-    let result = Vec.new<str>();
+priv fn append_lines_json(text: [u8], kind: u64, mut out: std.bytes.Bytes) {
+    addb(mut out, 91u8);
     let n = text.len();
     let line_start = 0u64;
+    let count = 0u64;
     let i = 0u64;
     while i <= n {
-        if i == n || text.byte(i) == 10u8 {
-            let line_end = i;
-            let trim_end = if line_end > line_start && text.byte(line_end - 1u64) == 13u8 {
-                line_end - 1u64
-            } else {
-                line_end
+        if i == n || text[i] == 10u8 {
+            let trim_end = if i > line_start && text[i - 1u64] == 13u8 { i - 1u64 } else { i };
+            let line = text[line_start..trim_end];
+            let lk = line_kind(line);
+            let wanted = if kind == 1u64 { lk == 1u64 }
+                else if kind == 2u64 { lk == 2u64 }
+                else { lk != 0u64 };
+            if wanted {
+                if count > 0u64 { addb(mut out, 44u8) };
+                json_escape_into(line, mut out);
+                count += 1u64;
             };
-            let line = text[line_start..trim_end].clone();
-            let wanted = if kind == 1u64 {
-                line_kind(line) == 1u64
-            } else if kind == 2u64 {
-                line_kind(line) == 2u64
-            } else {
-                line_kind(line) != 0u64
-            };
-            if wanted { sz_push_str(mut result, line) };
             line_start = i + 1u64;
         };
-        i = i + 1u64;
+        i += 1u64;
     };
-    result
+    addb(mut out, 93u8);
 }
 
 @export("line_is_error")
 pub fn line_is_error(line: [u8]) -> bool {
-    line_is_error_s(as_str(line))
+    contains_keyword_colon(line, b"error") || starts_keyword_word(line, b"error")
 }
 
 @export("line_is_warning")
 pub fn line_is_warning(line: [u8]) -> bool {
-    line_is_warning_s(as_str(line))
+    contains_keyword_colon(line, b"warning") || starts_keyword_word(line, b"warning")
 }
 
 @export("diagnostic_kind")
 pub fn diagnostic_kind(line: [u8]) -> u64 {
-    line_kind(as_str(line))
+    line_kind(line)
 }
 
 @export("scrub_paths")
 pub fn scrub_paths(text: [u8], cwd: [u8], home: [u8], mut out: [u8]) -> u32 {
-    let scrubbed = scrub_paths_s(as_str(text), as_str(cwd), as_str(home));
-    write_str(scrubbed, mut out)
+    emit(scrub_paths_b(text, cwd, home), mut out)
 }
 
 @export("xcode_error_lines")
 pub fn xcode_error_lines(text: [u8], cwd: [u8], home: [u8], mut out: [u8]) -> u32 {
-    let scrubbed = scrub_paths_s(as_str(text), as_str(cwd), as_str(home));
-    write_str(trim_str(collect_lines(scrubbed, 1u64)), mut out)
+    let scrubbed = scrub_paths_b(text, cwd, home);
+    let lines = collect_lines(scrubbed.view_of(), 1u64);
+    let lv = lines.view_of();
+    let (s, e) = trim_bounds(lv);
+    write_bytes(lv[s..e], mut out)
 }
 
 @export("xcode_warning_lines")
 pub fn xcode_warning_lines(text: [u8], cwd: [u8], home: [u8], mut out: [u8]) -> u32 {
-    let scrubbed = scrub_paths_s(as_str(text), as_str(cwd), as_str(home));
-    write_str(trim_str(collect_lines(scrubbed, 2u64)), mut out)
+    let scrubbed = scrub_paths_b(text, cwd, home);
+    let lines = collect_lines(scrubbed.view_of(), 2u64);
+    let lv = lines.view_of();
+    let (s, e) = trim_bounds(lv);
+    write_bytes(lv[s..e], mut out)
 }
 
 @export("xcode_error_detail")
 pub fn xcode_error_detail(text: [u8], cwd: [u8], home: [u8], mut out: [u8]) -> u32 {
-    let scrubbed = scrub_paths_s(as_str(text), as_str(cwd), as_str(home));
-    let filtered = collect_lines(scrubbed, 1u64);
-    let detail = if filtered.len() != 0u64 { filtered } else { scrubbed };
-    let trimmed = trim_str(detail);
-    write_str_limit(trimmed, MAX_DIAGNOSTIC, mut out)
+    let scrubbed = scrub_paths_b(text, cwd, home);
+    let filtered = collect_lines(scrubbed.view_of(), 1u64);
+    let fv = filtered.view_of();
+    if fv.len() != 0u64 {
+        let (s, e) = trim_bounds(fv);
+        return write_limit(fv[s..e], 4096u64, mut out);
+    };
+    let sv = scrubbed.view_of();
+    let (s, e) = trim_bounds(sv);
+    write_limit(sv[s..e], 4096u64, mut out)
 }
 
 @export("xcode_diagnostics_json")
 pub fn xcode_diagnostics_json(text: [u8], cwd: [u8], home: [u8], mut out: [u8]) -> u32 {
-    let scrubbed = scrub_paths_s(as_str(text), as_str(cwd), as_str(home));
-    let errors = collect_lines_vec(scrubbed, 1u64);
-    let warnings = collect_lines_vec(scrubbed, 2u64);
+    let scrubbed = scrub_paths_b(text, cwd, home);
+    let sv = scrubbed.view_of();
     let buf = std.bytes.Bytes.with_capacity(128u64);
-    sz_add_str(mut buf, "{\"errors\":");
-    json_str_list_into(errors, mut buf);
-    sz_add_str(mut buf, ",\"warnings\":");
-    json_str_list_into(warnings, mut buf);
-    sz_add_byte(mut buf, 125u8);
-    write_str(buf.to_str() ?? "{}", mut out)
+    add(mut buf, b"{\"errors\":");
+    append_lines_json(sv, 1u64, mut buf);
+    add(mut buf, b",\"warnings\":");
+    append_lines_json(sv, 2u64, mut buf);
+    addb(mut buf, 125u8);
+    emit(buf, mut out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,220 +1297,224 @@ pub fn xcode_diagnostics_json(text: [u8], cwd: [u8], home: [u8], mut out: [u8]) 
 
 @export("first_line_trimmed")
 pub fn first_line_trimmed(text: [u8], mut out: [u8]) -> u32 {
-    let raw = as_str(text);
-    let end = find_str_from(raw, "\n", 0u64);
-    let line = if end == U64_MAX { raw } else { raw[0..end].clone() };
-    write_str(trim_str(line), mut out)
+    let end = find_from(text, b"\n", 0u64);
+    let line = if end == 18446744073709551615u64 { text } else { text[0..end] };
+    let (s, e) = trim_bounds(line);
+    write_bytes(line[s..e], mut out)
 }
 
 @export("trimmed_text")
 pub fn trimmed_text(text: [u8], mut out: [u8]) -> u32 {
-    write_str(trim_str(as_str(text)), mut out)
+    let (s, e) = trim_bounds(text);
+    write_bytes(text[s..e], mut out)
 }
 
 @export("valid_xcode_version")
 pub fn valid_xcode_version(line: [u8]) -> bool {
-    let text = trim_str(as_str(line));
-    if !starts_with_str(text, "Xcode ") { return false }
+    let (s, e) = trim_bounds(line);
+    let text = line[s..e];
+    if !starts(text, b"Xcode ") { return false }
     if text.len() <= 6u64 { return false }
-    if !is_digit(text.byte(6u64)) { return false }
-    for i in 7..text.len() {
-        let c = text.byte(i);
+    if !is_digit(text[6u64]) { return false }
+    let i = 7u64;
+    while i < text.len() {
+        let c = text[i];
         if !is_digit(c) && c != 46u8 { return false }
+        i += 1u64;
     };
     true
 }
 
 @export("valid_ios_sdk")
 pub fn valid_ios_sdk(line: [u8]) -> bool {
-    let text = trim_str(as_str(line));
+    let (s, e) = trim_bounds(line);
+    let text = line[s..e];
     if text.len() == 0u64 { return false }
-    if !is_digit(text.byte(0u64)) { return false }
-    for i in 1..text.len() {
-        let c = text.byte(i);
+    if !is_digit(text[0]) { return false }
+    let i = 1u64;
+    while i < text.len() {
+        let c = text[i];
         if !is_digit(c) && c != 46u8 { return false }
+        i += 1u64;
     };
     true
 }
 
 @export("status_detail")
 pub fn status_detail(version: [u8], sdk: [u8], mut out: [u8]) -> u32 {
-    let builder = std.bytes.Bytes.with_capacity(128u64);
-    sz_add_str(mut builder, as_str(version));
-    sz_add_str(mut builder, " · iOS ");
-    sz_add_str(mut builder, as_str(sdk));
-    write_str(builder.to_str() ?? "", mut out)
+    let b = std.bytes.Bytes.with_capacity(128u64);
+    add(mut b, version);
+    add(mut b, b" \xc2\xb7 iOS ");
+    add(mut b, sdk);
+    emit(b, mut out)
 }
 
 @export("status_unavailable_detail")
 pub fn status_unavailable_detail(detail: [u8], mut out: [u8]) -> u32 {
-    let builder = std.bytes.Bytes.with_capacity(160u64);
-    sz_add_str(mut builder, as_str(detail));
-    sz_add_str(mut builder, " · iPhone discovery unavailable");
-    write_str(builder.to_str() ?? "", mut out)
+    let b = std.bytes.Bytes.with_capacity(160u64);
+    add(mut b, detail);
+    add(mut b, b" \xc2\xb7 iPhone discovery unavailable");
+    emit(b, mut out)
 }
 
 @export("xcode_destination")
 pub fn xcode_destination(mut out: [u8]) -> u32 {
-    write_str("generic/platform=iOS", mut out)
+    write_bytes(b"generic/platform=iOS", mut out)
 }
 
 @inline(never)
-priv fn push_signing_flags(mut items: Vec<str>, install: bool, team: str) {
+priv fn push_signing_flags(mut b: std.bytes.Bytes, install: bool, team: [u8]) {
     if install {
-        sz_push_str(mut items, "CODE_SIGNING_ALLOWED=YES");
-        sz_push_str(mut items, "CODE_SIGNING_REQUIRED=YES");
-        sz_push_str(mut items, "CODE_SIGN_STYLE=Automatic");
-        sz_push_str(mut items, "CODE_SIGN_IDENTITY=Apple Development");
+        jarg(mut b, b"CODE_SIGNING_ALLOWED=YES");
+        jarg(mut b, b"CODE_SIGNING_REQUIRED=YES");
+        jarg(mut b, b"CODE_SIGN_STYLE=Automatic");
+        jarg(mut b, b"CODE_SIGN_IDENTITY=Apple Development");
     } else {
-        sz_push_str(mut items, "CODE_SIGNING_ALLOWED=NO");
-        sz_push_str(mut items, "CODE_SIGNING_REQUIRED=NO");
-        sz_push_str(mut items, "CODE_SIGN_IDENTITY=");
+        jarg(mut b, b"CODE_SIGNING_ALLOWED=NO");
+        jarg(mut b, b"CODE_SIGNING_REQUIRED=NO");
+        jarg(mut b, b"CODE_SIGN_IDENTITY=");
     };
     if team.len() != 0u64 {
-        sz_push_str(mut items, concat_str("DEVELOPMENT_TEAM=", team));
+        let t = std.bytes.Bytes.with_capacity(team.len() + 17u64);
+        add(mut t, b"DEVELOPMENT_TEAM=");
+        add(mut t, team);
+        jarg(mut b, t.view_of());
     };
 }
 
 @export("signing_flags")
 pub fn signing_flags(install: bool, team: [u8], mut out: [u8]) -> u32 {
-    let items = Vec.new<str>();
-    push_signing_flags(mut items, install, as_str(team));
-    write_str_list(items, mut out)
+    let b = jopen();
+    push_signing_flags(mut b, install, team);
+    jclose(mut b, mut out)
 }
 
 @export("xcode_build_args")
 pub fn xcode_build_args(project: [u8], scheme: [u8], install: bool, team: [u8],
                         derived: [u8], products: [u8], mut out: [u8]) -> u32 {
-    let items = Vec.new<str>();
-    sz_push_str(mut items, "-quiet");
-    sz_push_str(mut items, "-project");
-    sz_push_str(mut items, as_str(project));
-    sz_push_str(mut items, "-scheme");
-    sz_push_str(mut items, as_str(scheme));
-    sz_push_str(mut items, "-configuration");
-    sz_push_str(mut items, if install { "Debug" } else { "Release" });
-    sz_push_str(mut items, "-sdk");
-    sz_push_str(mut items, "iphoneos");
-    sz_push_str(mut items, "-destination");
-    sz_push_str(mut items, "generic/platform=iOS");
-    sz_push_str(mut items, "-derivedDataPath");
-    sz_push_str(mut items, as_str(derived));
-    sz_push_str(mut items, "-disableAutomaticPackageResolution");
-    sz_push_str(mut items, "-skipPackageUpdates");
-    sz_push_str(mut items, concat_str("CONFIGURATION_BUILD_DIR=", as_str(products)));
-    sz_push_str(mut items, "ARCHS=arm64");
-    sz_push_str(mut items, "ONLY_ACTIVE_ARCH=NO");
-    sz_push_str(mut items, "ENABLE_DEBUG_DYLIB=NO");
-    push_signing_flags(mut items, install, as_str(team));
-    sz_push_str(mut items, "build");
-    write_str_list(items, mut out)
+    let b = jopen();
+    jarg(mut b, b"-quiet");
+    jarg(mut b, b"-project");
+    jarg(mut b, project);
+    jarg(mut b, b"-scheme");
+    jarg(mut b, scheme);
+    jarg(mut b, b"-configuration");
+    if install { jarg(mut b, b"Debug") } else { jarg(mut b, b"Release") };
+    jarg(mut b, b"-sdk");
+    jarg(mut b, b"iphoneos");
+    jarg(mut b, b"-destination");
+    jarg(mut b, b"generic/platform=iOS");
+    jarg(mut b, b"-derivedDataPath");
+    jarg(mut b, derived);
+    jarg(mut b, b"-disableAutomaticPackageResolution");
+    jarg(mut b, b"-skipPackageUpdates");
+    let cfg = std.bytes.Bytes.with_capacity(products.len() + 26u64);
+    add(mut cfg, b"CONFIGURATION_BUILD_DIR=");
+    add(mut cfg, products);
+    jarg(mut b, cfg.view_of());
+    jarg(mut b, b"ARCHS=arm64");
+    jarg(mut b, b"ONLY_ACTIVE_ARCH=NO");
+    jarg(mut b, b"ENABLE_DEBUG_DYLIB=NO");
+    push_signing_flags(mut b, install, team);
+    jarg(mut b, b"build");
+    jclose(mut b, mut out)
 }
 
 @export("devicectl_timeout_args")
 pub fn devicectl_timeout_args(timeout: u64, json_path: [u8], mut out: [u8]) -> u32 {
-    let items = Vec.new<str>();
-    sz_push_str(mut items, "--timeout");
-    sz_push_str(mut items, sz_u64_text(timeout));
-    sz_push_str(mut items, "--json-output");
-    sz_push_str(mut items, as_str(json_path));
-    write_str_list(items, mut out)
+    let b = jopen();
+    jarg(mut b, b"--timeout");
+    let t = std.bytes.Bytes.with_capacity(20u64);
+    add_u64(mut t, timeout);
+    jarg(mut b, t.view_of());
+    jarg(mut b, b"--json-output");
+    jarg(mut b, json_path);
+    jclose(mut b, mut out)
 }
 
 @export("devicectl_install_args")
 pub fn devicectl_install_args(device: [u8], app_path: [u8], mut out: [u8]) -> u32 {
-    let items = Vec.new<str>();
-    sz_push_str(mut items, "device");
-    sz_push_str(mut items, "install");
-    sz_push_str(mut items, "app");
-    sz_push_str(mut items, "--device");
-    sz_push_str(mut items, as_str(device));
-    sz_push_str(mut items, as_str(app_path));
-    write_str_list(items, mut out)
+    let b = jopen();
+    jarg(mut b, b"device");
+    jarg(mut b, b"install");
+    jarg(mut b, b"app");
+    jarg(mut b, b"--device");
+    jarg(mut b, device);
+    jarg(mut b, app_path);
+    jclose(mut b, mut out)
 }
 
 @export("ssh_transport_args")
 pub fn ssh_transport_args(host: [u8], remote: [u8], mut out: [u8]) -> u32 {
-    let items = Vec.new<str>();
-    sz_push_str(mut items, "-T");
-    sz_push_str(mut items, "-a");
-    sz_push_str(mut items, "-x");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "BatchMode=yes");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "PreferredAuthentications=publickey");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "PasswordAuthentication=no");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "KbdInteractiveAuthentication=no");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "StrictHostKeyChecking=yes");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "VerifyHostKeyDNS=no");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "UpdateHostKeys=no");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "ClearAllForwardings=yes");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "ControlPath=none");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "ConnectTimeout=8");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "ServerAliveInterval=15");
-    sz_push_str(mut items, "-o");
-    sz_push_str(mut items, "ServerAliveCountMax=2");
-    sz_push_str(mut items, "--");
-    sz_push_str(mut items, as_str(host));
-    sz_push_str(mut items, as_str(remote));
-    write_str_list(items, mut out)
+    let b = jopen();
+    jarg(mut b, b"-T");
+    jarg(mut b, b"-a");
+    jarg(mut b, b"-x");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"BatchMode=yes");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"PreferredAuthentications=publickey");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"PasswordAuthentication=no");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"KbdInteractiveAuthentication=no");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"StrictHostKeyChecking=yes");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"VerifyHostKeyDNS=no");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"UpdateHostKeys=no");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"ClearAllForwardings=yes");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"ControlPath=none");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"ConnectTimeout=8");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"ServerAliveInterval=15");
+    jarg(mut b, b"-o");
+    jarg(mut b, b"ServerAliveCountMax=2");
+    jarg(mut b, b"--");
+    jarg(mut b, host);
+    jarg(mut b, remote);
+    jclose(mut b, mut out)
 }
 
 @export("runner_remote")
 pub fn runner_remote(mut out: [u8]) -> u32 {
-    write_str("exec node \"$$HOME/.web-sim-studio/apple-runner.mjs\"", mut out)
+    write_bytes(b"exec node \"$HOME/.web-sim-studio/apple-runner.mjs\"", mut out)
 }
 
 // ---------------------------------------------------------------------------
 // Runner protocol validation
 
 @inline(never)
-priv fn valid_status_device_s(id: str, name: str, emulator: bool) -> bool {
-    valid_device_id_s(id) && name.len() >= 1u64 && name.len() <= MAX_DEVICE_NAME && !emulator
+priv fn valid_status_device_s(id: [u8], name: [u8], emulator: bool) -> bool {
+    valid_device_id_s(id) && name.len() >= 1u64 && name.len() <= 128u64 && !emulator
 }
 
 @export("runner_header_valid")
 pub fn runner_header_valid(header_json: [u8], action: [u8], body_length: u64) -> bool {
     let parsed = parse_json(header_json);
-    if parsed is .None { return false }
-    let header = match parsed {
-        .Some(v) => v,
-        .None => return false,
+    let .Some(header) = parsed else { return false };
+    let version = field_u64_opt(header, b"version");
+    let .Some(ver) = version else { return false };
+    if ver != 1u64 { return false }
+    let size = field_u64_opt(header, b"size");
+    let .Some(sz) = size else { return false };
+    if sz != body_length { return false }
+    let action_value = field_str(header, b"action");
+    if !eq(action_value.view_of(), action) { return false }
+    let has_error = false;
+    let error_field = jfield(header, b"error");
+    if error_field is .Some(found) {
+        if found is .Str(_) { has_error = true }
     };
-    match field_u64_opt(header, "version") {
-        .Some(version) => if version != 1u64 { return false },
-        .None => return false,
-    };
-    match field_u64_opt(header, "size") {
-        .Some(size) => if size != body_length { return false },
-        .None => return false,
-    };
-    let action_text = as_str(action);
-    match field_str_opt(header, "action") {
-        .Some(value) => if value != action_text { return false },
-        .None => return false,
-    };
-    let error_string = match field_str_opt(header, "error") {
-        .Some(_) => true,
-        .None => false,
-    };
-    if error_string { return true }
-    let detail = match field_str_opt(header, "detail") {
-        .Some(value) => value,
-        .None => return false,
-    };
-    if detail.len() == 0u64 || detail.len() > MAX_DIAGNOSTIC { return false }
-    if action_text == "package" || action_text == "install" { return true }
-    let devices_opt = field_is_list(header, "devices");
+    if has_error { return true }
+    let detail = field_str(header, b"detail");
+    if detail.len() == 0u64 || detail.len() > 4096u64 { return false }
+    if eq(action, b"package") || eq(action, b"install") { return true }
+    let devices_opt = field_is_list(header, b"devices");
     if devices_opt is .None { return false }
     let devices = match devices_opt {
         .Some(v) => v,
@@ -1527,32 +1524,37 @@ pub fn runner_header_valid(header_json: [u8], action: [u8], body_length: u64) ->
         .Arr(items) => items,
         _ => return false,
     };
-    if items.len() > MAX_DEVICES { return false }
-    let seen = Vec.new<str>();
-    for i in 0..items.len() {
-        let item = items[i].clone();
-        let id = match field_str_opt(item, "id") {
-            .Some(value) => value,
-            .None => return false,
+    if items.len() > 64u64 { return false }
+    let seen = Vec.new<std.bytes.Bytes>();
+    let i = 0u64;
+    while i < items.len() {
+        let item = jval_clone(items[i]);
+        let id = field_str(item, b"id");
+        if id.len() == 0u64 { return false }
+        let name = field_str(item, b"name");
+        let name_len = name.len();
+        if name_len == 0u64 { return false }
+        let has_emulator = false;
+        let emulator = true;
+        let emu_found = jfield(item, b"emulator");
+        if emu_found is .Some(fv) {
+            if fv is .Bool(b) {
+                has_emulator = true;
+                emulator = b;
+            };
         };
-        let name = match field_str_opt(item, "name") {
-            .Some(value) => value,
-            .None => return false,
-        };
-        let emulator = match field_bool_opt(item, "emulator") {
-            .Some(value) => value,
-            .None => return false,
-        };
-        if !valid_status_device_s(id, name, emulator) { return false }
-        if contains_str(seen, id) { return false }
-        sz_push_str(mut seen, id);
+        if !has_emulator { return false }
+        if !valid_status_device_s(id.view_of(), name.view_of(), emulator) { return false }
+        if contains_bytes(seen, id.view_of()) { return false }
+        seen.push(id);
+        i += 1u64;
     };
     true
 }
 
 @export("valid_status_device")
 pub fn valid_status_device(id: [u8], name: [u8], emulator: bool) -> bool {
-    valid_status_device_s(as_str(id), as_str(name), emulator)
+    valid_status_device_s(id, name, emulator)
 }
 
 @export("valid_runner_request_chunk")
@@ -1576,139 +1578,141 @@ pub fn valid_runner_response_header_size(bytes: u64, max_header: u64) -> bool {
 
 @export("valid_device_id")
 pub fn valid_device_id(id: [u8]) -> bool {
-    valid_device_id_s(as_str(id))
+    valid_device_id_s(id)
 }
 
 @export("valid_team_id")
 pub fn valid_team_id(team: [u8]) -> bool {
-    valid_team_id_s(as_str(team))
+    valid_team_id_s(team)
 }
 
 @export("valid_host")
 pub fn valid_host(host: [u8]) -> bool {
-    valid_host_s(as_str(host))
+    valid_host_s(host)
 }
 
 @export("valid_xcode_name")
 pub fn valid_xcode_name(name: [u8]) -> bool {
-    valid_xcode_name_s(as_str(name))
+    valid_xcode_name_s(name)
 }
 
 @export("valid_bundle_id")
 pub fn valid_bundle_id(id: [u8]) -> bool {
-    valid_bundle_id_s(as_str(id))
+    valid_bundle_id_s(id)
 }
 
 @export("valid_executable_name")
 pub fn valid_executable_name(name: [u8]) -> bool {
-    valid_executable_name_s(as_str(name))
+    valid_executable_name_s(name)
 }
 
 @export("valid_bundle_entry_key")
 pub fn valid_bundle_entry_key(key: [u8]) -> bool {
-    valid_bundle_entry_key_s(as_str(key))
+    valid_bundle_entry_key_s(key)
 }
 
 @export("valid_bundle_entry_count")
 pub fn valid_bundle_entry_count(count: u64) -> bool {
-    count <= MAX_BUNDLE_ENTRIES
+    count <= 4096u64
 }
 
 @export("valid_bundle_file_size")
 pub fn valid_bundle_file_size(size: u64) -> bool {
-    size > 0u64 && size <= MAX_IPA
+    size > 0u64 && size <= 134217728u64
 }
 
 @export("valid_ipa_size")
 pub fn valid_ipa_size(size: u64) -> bool {
-    size <= MAX_IPA
+    size <= 134217728u64
 }
 
 @export("valid_ios_archive_entry")
 pub fn valid_ios_archive_entry(path: [u8]) -> bool {
-    valid_ios_archive_entry_s(as_str(path))
+    valid_ios_archive_entry_s(path)
 }
 
 @export("xcode_project_entry")
 pub fn xcode_project_entry(path: [u8]) -> bool {
-    valid_ios_project_entry_s(as_str(path))
+    valid_ios_project_entry_s(path)
 }
 
 @export("xcode_scheme_entry")
 pub fn xcode_scheme_entry(path: [u8]) -> bool {
-    valid_ios_scheme_entry_s(as_str(path))
+    valid_ios_scheme_entry_s(path)
 }
 
 @export("project_stem")
 pub fn project_stem(path: [u8], mut out: [u8]) -> u32 {
-    write_str(project_stem_str(as_str(path)), mut out)
+    if !valid_ios_project_entry_s(path) { return 0u32 }
+    let suffix = b".xcodeproj/project.pbxproj";
+    let stem_end = path.len() - suffix.len();
+    write_bytes(path[4..stem_end], mut out)
 }
 
 @export("scheme_name")
 pub fn scheme_name(path: [u8], mut out: [u8]) -> u32 {
-    write_str(scheme_name_str(as_str(path)), mut out)
+    if !valid_ios_scheme_entry_s(path) { return 0u32 }
+    let marker = b".xcodeproj/xcshareddata/xcschemes/";
+    let at = find_from(path, marker, 4u64);
+    if at == 18446744073709551615u64 { return 0u32 }
+    let start = at + marker.len();
+    let end = path.len() - 9u64;
+    write_bytes(path[start..end], mut out)
 }
 
 @export("expected_scheme_path")
 pub fn expected_scheme_path(stem: [u8], scheme: [u8], mut out: [u8]) -> u32 {
-    write_str(scheme_path_str(as_str(stem), as_str(scheme)), mut out)
+    if !valid_xcode_name_s(stem) || !valid_xcode_name_s(scheme) { return 0u32 }
+    let outb = std.bytes.Bytes.with_capacity(128u64);
+    add(mut outb, b"ios/");
+    add(mut outb, stem);
+    add(mut outb, b".xcodeproj/xcshareddata/xcschemes/");
+    add(mut outb, scheme);
+    add(mut outb, b".xcscheme");
+    emit(outb, mut out)
 }
 
 @export("is_signing_artifact")
 pub fn is_signing_artifact(name: [u8]) -> bool {
-    is_signing_artifact_s(as_str(name))
+    is_signing_artifact_s(name)
 }
 
 @export("app_bundle_name")
 pub fn app_bundle_name(name: [u8]) -> bool {
-    app_bundle_name_s(as_str(name))
+    ends(name, b".app")
 }
 
 @export("device_name")
 pub fn device_name(raw: [u8], mut out: [u8]) -> u32 {
-    let safe = std.text.from_utf8_slice(raw) ?? "";
-    write_str(device_name_str(safe), mut out)
+    let safe = if utf8_valid(raw) { raw } else { b"" };
+    emit(device_name_b(safe), mut out)
 }
 
 @export("device_eligible")
 pub fn device_eligible(id: [u8], device_type: [u8], platform: [u8], reality: [u8],
                        pairing: [u8], tunnel: [u8]) -> bool {
-    valid_device_id_s(as_str(id)) && as_str(device_type) == "iPhone" &&
-        as_str(platform) == "iOS" && as_str(reality) == "physical" &&
-        as_str(pairing) == "paired" && as_str(tunnel) == "connected"
+    valid_device_id_s(id) && eq(device_type, b"iPhone") &&
+        eq(platform, b"iOS") && eq(reality, b"physical") &&
+        eq(pairing, b"paired") && eq(tunnel, b"connected")
 }
 
 @export("max_request_bytes")
-pub fn max_request_bytes() -> u64 {
-    MAX_REQUEST
-}
+pub fn max_request_bytes() -> u64 { 4194304u64 }
 
 @export("max_header_bytes")
-pub fn max_header_bytes() -> u64 {
-    MAX_HEADER
-}
+pub fn max_header_bytes() -> u64 { 65536u64 }
 
 @export("max_ipa_bytes")
-pub fn max_ipa_bytes() -> u64 {
-    MAX_IPA
-}
+pub fn max_ipa_bytes() -> u64 { 134217728u64 }
 
 @export("max_bundle_entries")
-pub fn max_bundle_entries() -> u64 {
-    MAX_BUNDLE_ENTRIES
-}
+pub fn max_bundle_entries() -> u64 { 4096u64 }
 
 @export("max_bundle_key_bytes")
-pub fn max_bundle_key_bytes() -> u64 {
-    MAX_BUNDLE_KEY
-}
+pub fn max_bundle_key_bytes() -> u64 { 1024u64 }
 
 @export("max_device_name_bytes")
-pub fn max_device_name_bytes() -> u64 {
-    MAX_DEVICE_NAME
-}
+pub fn max_device_name_bytes() -> u64 { 128u64 }
 
 @export("max_devices")
-pub fn max_devices() -> u64 {
-    MAX_DEVICES
-}
+pub fn max_devices() -> u64 { 64u64 }

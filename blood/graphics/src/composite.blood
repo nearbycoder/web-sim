@@ -958,6 +958,196 @@ fn shade_at(mut ws: [u8], at: u64, position: u64, last: u64, end: u64, alpha: u6
     }
 }
 
+// ---- Fast software linear gradients (exact scalar + SIMD blend) ------------
+@inline(always)
+priv fn fast_round_byte(x: f64) -> u64 {
+    let fl = x.floor()
+    let rounded = if x - fl >= 0.5 { fl + 1.0 } else { fl }
+    rounded.to_i64().to_u64() & 255u64
+}
+
+@inline(always)
+priv fn fast_mix_byte(c: f64, d: f64, w: f64, over: f64, under: f64, total: f64) -> u64 {
+    let x = c + (d - c) * w
+    let fl = x.floor()
+    let delta = (x - fl) - 0.5
+    if delta > 0.000000001 || delta < -0.000000001 {
+        (fl + if delta >= 0.0 { 1.0 } else { 0.0 }).to_i64().to_u64() & 255u64
+    } else {
+        fast_round_byte((c * over + d * under) / total)
+    }
+}
+
+@inline(always)
+priv fn fast_composite(mut ws: [u8], at: u64, rgb: u64, a: f64) needs { Host }
+    requires at <= ws.len && ws.len - at >= 4u64 {
+    if a >= 1.0 {
+        std.bytes.store_u32_le_slice(mut ws, at,
+            (((rgb & 16777215u64) | 4278190080u64) & 4294967295u64).to_u32())
+    } else if a > 0.0 {
+        let px = std.bytes.load_u32_le(ws, at).to_u64()
+        let da = (px >> 24u64) & 255u64
+        let over = a * 255.0
+        if da == 0u64 {
+            let alpha = fast_round_byte(over)
+            let out = (rgb & 16777215u64) | (alpha << 24u64)
+            std.bytes.store_u32_le_slice(mut ws, at, (out & 4294967295u64).to_u32())
+        } else {
+            let under = da.to_f64() * (1.0 - a)
+            let total = over + under
+            let w = under / total
+            let r = fast_mix_byte((rgb & 255u64).to_f64(), (px & 255u64).to_f64(),
+                w, over, under, total)
+            let g = fast_mix_byte(((rgb / 256u64) & 255u64).to_f64(),
+                ((px >> 8u64) & 255u64).to_f64(), w, over, under, total)
+            let b = fast_mix_byte(((rgb / 65536u64) & 255u64).to_f64(),
+                ((px >> 16u64) & 255u64).to_f64(), w, over, under, total)
+            let alpha = fast_round_byte(total)
+            let out = r | (g << 8u64) | (b << 16u64) | (alpha << 24u64)
+            std.bytes.store_u32_le_slice(mut ws, at, (out & 4294967295u64).to_u32())
+        }
+    }
+}
+
+@inline
+priv fn fast_segment(mut ws: [u8], value: u64, last: u64) -> u64 needs { Host } {
+    if last == 1u64 {
+        0u64
+    } else {
+        let left = 0u64
+        for i in 0..6u64 {
+            let step = if i == 0u64 { 32u64 }
+                else if i == 1u64 { 16u64 }
+                else if i == 2u64 { 8u64 }
+                else if i == 3u64 { 4u64 }
+                else if i == 4u64 { 2u64 }
+                else { 1u64 }
+            let candidate = wrap_add(left, step)
+            if candidate < last && cell(mut ws, stop(candidate)) < value { left = candidate }
+        }
+        left
+    }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn shade_linear_fast(mut ws: [u8], n: u64, x0: u64, y0: u64, dx: u64, dy: u64,
+    length: u64, draws_before: bool, draws_after: bool, masked: bool) needs { Host }
+    requires ws.len >= 33554432u64 {
+    let width = draw_width(mut ws)
+    let height = draw_height(mut ws)
+    let left = cell(mut ws, LEFT)
+    let top = cell(mut ws, TOP)
+    let columns = cell(mut ws, COLUMNS)
+    let fscale = cell(mut ws, FLOAT_SCALE)
+    let fx = cell(mut ws, FLOAT_X)
+    let fy = cell(mut ws, FLOAT_Y)
+    let fscalef = real(fscale)
+    let fxf = real(fx)
+    let fyf = real(fy)
+    let last = sat_sub(n, 1u64) & 63u64
+    let end = stop(last)
+    let x0f = real(x0)
+    let y0f = real(y0)
+    let dxf = real(dx)
+    let dyf = real(dy)
+    let lengthf = real(length)
+    let first_t = real(cell(mut ws, PAYLOAD))
+    let end_t = real(cell(mut ws, end))
+    let has_length = f64_gt_bits(length, 0u64)
+    let infinity = real(INFINITY)
+    let uniform2 = last == 1u64 && cell(mut ws, PAYLOAD) == 0u64 &&
+        cell(mut ws, sat_add(PAYLOAD, 3u64)) == DOUBLE_ONE
+    let simple_x = fscale == DOUBLE_ONE && fx == 0u64 && x0 == 0u64
+    let simple_y = fscale == DOUBLE_ONE && fy == 0u64
+    let start = wrap_add(wrap_mul(top, columns), left)
+    if uniform2 && simple_x && simple_y && has_length {
+        let c0 = cell(mut ws, PAYLOAD + 1u64)
+        let c1 = cell(mut ws, sat_add(end, 1u64))
+        let r0 = (c0 & 255u64).to_f64()
+        let g0 = ((c0 / 256u64) & 255u64).to_f64()
+        let b0 = ((c0 / 65536u64) & 255u64).to_f64()
+        let r1 = (c1 & 255u64).to_f64()
+        let g1 = ((c1 / 256u64) & 255u64).to_f64()
+        let b1 = ((c1 / 65536u64) & 255u64).to_f64()
+        let a0 = real(cell(mut ws, PAYLOAD + 2u64))
+        let a1 = real(cell(mut ws, sat_add(end, 2u64)))
+        for j in 0..height {
+            let py = wrap_add(top, j)
+            let y = (real(quantity(py)) + 0.5) - y0f
+            let ydy = y * dyf
+            let mask_row = mask_at(start)
+            let out = output_at(start)
+            let x = real(quantity(left)) + 0.5
+            for k in 0..width {
+                if !masked || (packed_get(mut ws, wrap_add(mask_row, k)) & CLIPPED) == 0u64 {
+                    let t = (x * dxf + ydy) / lengthf
+                    let magnitude = if t < 0.0 { -t } else { t }
+                    if magnitude < infinity && (t >= 0.0 || draws_before) && (t <= 1.0 || draws_after) {
+                        let tc = if t > 1.0 { 1.0 } else if t < 0.0 { 0.0 } else { t }
+                        let u = 1.0 - tc
+                        let r = fast_round_byte(r0 * u + r1 * tc)
+                        let g = fast_round_byte(g0 * u + g1 * tc)
+                        let b = fast_round_byte(b0 * u + b1 * tc)
+                        let opacity = a0 * u + a1 * tc
+                        fast_composite(mut ws, out, r | (g << 8u64) | (b << 16u64), opacity)
+                    }
+                }
+                x = x + 1.0
+                out = wrap_add(out, 4u64)
+            }
+            start = wrap_add(start, columns)
+        }
+    } else {
+        for j in 0..height {
+            let py = wrap_add(top, j)
+            let y = ((real(quantity(py)) + 0.5) / fscalef + fyf) - y0f
+            let ydy = y * dyf
+            let mask_row = mask_at(start)
+            let out = output_at(start)
+            for k in 0..width {
+                if !masked || (packed_get(mut ws, wrap_add(mask_row, k)) & CLIPPED) == 0u64 {
+                    let x = ((real(quantity(wrap_add(left, k))) + 0.5) / fscalef + fxf) - x0f
+                    let t = if has_length { (x * dxf + ydy) / lengthf } else { 0.0 }
+                    let magnitude = if t < 0.0 { -t } else { t }
+                    if magnitude < infinity {
+                        if (t >= 0.0 || draws_before) && (t <= 1.0 || draws_after) {
+                            let tc = if t > 1.0 { 1.0 } else if t < 0.0 { 0.0 } else { t }
+                            if last == 0u64 || tc <= first_t {
+                                fast_composite(mut ws, out, cell(mut ws, PAYLOAD + 1u64),
+                                    real(cell(mut ws, PAYLOAD + 2u64)))
+                            } else if tc >= end_t {
+                                fast_composite(mut ws, out, cell(mut ws, sat_add(end, 1u64)),
+                                    real(cell(mut ws, sat_add(end, 2u64))))
+                            } else {
+                                let slot = (PAYLOAD + 3u64 *
+                                    (fast_segment(mut ws, bitsf(tc), last) & 63u64)) & 2047u64
+                                let s0 = real(cell(mut ws, slot))
+                                let span = real(cell(mut ws, slot + 3u64)) - s0
+                                let v = if span > 0.0 { (tc - s0) / span } else { 1.0 }
+                                let u = 1.0 - v
+                                let c = cell(mut ws, slot + 1u64)
+                                let d = cell(mut ws, slot + 4u64)
+                                let r = fast_round_byte((c & 255u64).to_f64() * u +
+                                    (d & 255u64).to_f64() * v)
+                                let g = fast_round_byte(((c / 256u64) & 255u64).to_f64() * u +
+                                    ((d / 256u64) & 255u64).to_f64() * v)
+                                let b = fast_round_byte(((c / 65536u64) & 255u64).to_f64() * u +
+                                    ((d / 65536u64) & 255u64).to_f64() * v)
+                                let opacity = real(cell(mut ws, slot + 2u64)) * u +
+                                    real(cell(mut ws, slot + 5u64)) * v
+                                fast_composite(mut ws, out, r | (g << 8u64) | (b << 16u64), opacity)
+                            }
+                        }
+                    }
+                }
+                out = wrap_add(out, 4u64)
+            }
+            start = wrap_add(start, columns)
+        }
+    }
+}
+
 fn radial_distance(x: u64, y: u64, dx: u64, dy: u64, r: u64, dr: u64, a: u64) -> u64 needs { Host } {
     if f64_abs_bits(dx) < EPSILON && f64_abs_bits(dy) < EPSILON {
         if f64_abs_bits(dr) > EPSILON {
@@ -1009,7 +1199,12 @@ fn shade_gradient(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
     let r = if radial { times(component_bits(line, 2u64), scale) } else { 0u64 }
     let dr = if radial { minus(times(component_bits(line, 5u64), scale), r) } else { 0u64 }
     let length = minus(magnitude2(dx, dy), times(dr, dr))
-    if n > 0u64 {
+    if n > 0u64 && !radial && cell(mut ws, BLEND_MODE) == 0u64 && alpha == DOUBLE_ONE &&
+        ws.len >= 33554432u64 {
+        let masked = ref_length(get_ref(op, "clipRects")) != 0u64 ||
+            ref_length(get_ref(op, "clipPaths")) != 0u64
+        shade_linear_fast(mut ws, n, x0, y0, dx, dy, length, draws_before, draws_after, masked)
+    } else if n > 0u64 {
         let width = draw_width(mut ws)
         let height = draw_height(mut ws)
         let left = cell(mut ws, LEFT)

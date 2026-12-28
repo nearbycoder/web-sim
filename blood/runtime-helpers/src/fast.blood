@@ -1,0 +1,2453 @@
+// Fast byte-oriented ABI implementations for runtime-helpers. All strings are
+// handled as byte spans/buffers so no UTF-8 validation or string heap is needed.
+namespace runtime_helpers;
+
+// ---- Small shared helpers -------------------------------------------------
+
+@overflow(wrap)
+fn fx_emit(mut ws: [u8], data: [u8]) -> u64 {
+    let n = if data.len() < ws.len() { data.len() } else { ws.len() };
+    for i in 0..n { ws[i] = data[i] };
+    n
+}
+
+@inline(never)
+fn fx_pb(mut out: std.bytes.Bytes, b: u8) { out.push_byte(b) }
+
+@inline(never)
+fn fx_pbs(mut out: std.bytes.Bytes, data: [u8]) { out.push_bytes(data) }
+
+fn fx_bytes(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(data.len());
+    fx_pbs(mut b, data);
+    b
+}
+
+fn fx_copy(data: std.bytes.Bytes) -> std.bytes.Bytes {
+    fx_bytes(data.view_of())
+}
+
+fn fx_lower(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(data.len());
+    for i in 0..data.len() {
+        let c = data[i];
+        fx_pb(mut b, if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    };
+    b
+}
+
+@overflow(wrap)
+fn fx_trim_span(data: [u8]) -> u64 {
+    let a = 0u64;
+    let b = data.len();
+    while a < b {
+        let c = data[a];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { a = a + 1u64 } else { break }
+    };
+    while b > a {
+        let c = data[b - 1u64];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { b = b - 1u64 } else { break }
+    };
+    (a << 32u64) | (b & 4294967295u64)
+}
+
+fn fx_s(p: u64) -> u64 { p >> 32u64 }
+fn fx_e(p: u64) -> u64 { p & 4294967295u64 }
+
+fn fx_trim(data: [u8]) -> std.bytes.Bytes {
+    let sp = fx_trim_span(data);
+    let a = fx_s(sp);
+    let b = fx_e(sp);
+    fx_bytes(data[a..b])
+}
+
+@overflow(wrap)
+fn fx_find_byte(data: [u8], from: u64, target: u8) -> u64 {
+    let i = from;
+    while i < data.len() {
+        if data[i] == target { return i };
+        i = i + 1u64
+    };
+    data.len()
+}
+
+@overflow(wrap)
+fn fx_last_byte(data: [u8], target: u8) -> u64 {
+    let i = data.len();
+    while i > 0u64 {
+        i = i - 1u64;
+        if data[i] == target { return i }
+    };
+    data.len()
+}
+
+fn fx_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false };
+    for i in 0..a.len() { if a[i] != b[i] { return false } };
+    true
+}
+
+fn fx_starts(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false };
+    for i in 0..b.len() { if a[i] != b[i] { return false } };
+    true
+}
+
+fn fx_ends(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false };
+    let off = a.len() - b.len();
+    for i in 0..b.len() { if a[i + off] != b[i] { return false } };
+    true
+}
+
+fn fx_starts_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() < b.len() { return false };
+    for i in 0..b.len() {
+        let x = a[i];
+        let y = b[i];
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x };
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y };
+        if lx != ly { return false }
+    };
+    true
+}
+
+fn fx_add_lit(mut out: std.bytes.Bytes, lit: [u8]) {
+    fx_pbs(mut out, lit)
+}
+
+fn fx_add_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { fx_add_lit(mut out, b"true") } else { fx_add_lit(mut out, b"false") }
+}
+
+@overflow(wrap)
+fn fx_add_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 { fx_pb(mut out, 48u8); return };
+    let digits = [0u8; 20];
+    let n = 0u64;
+    let v = value;
+    while v > 0u64 && n < 20u64 {
+        digits[n] = (48u64 + v % 10u64).to_u8();
+        v = v / 10u64;
+        n = n + 1u64
+    };
+    let i = n;
+    while i > 0u64 {
+        i = i - 1u64;
+        fx_pb(mut out, digits[i])
+    }
+}
+
+@overflow(wrap)
+fn fx_add_i64(mut out: std.bytes.Bytes, value: i64) {
+    if value < 0i64 {
+        fx_pb(mut out, 45u8);
+        if value == -9223372036854775808i64 {
+            fx_add_u64(mut out, 9223372036854775808u64)
+        } else {
+            fx_add_u64(mut out, (0i64 - value).to_u64())
+        }
+    } else {
+        fx_add_u64(mut out, value.to_u64())
+    }
+}
+
+@overflow(wrap)
+fn fx_escape(mut out: std.bytes.Bytes, data: [u8]) {
+    fx_pb(mut out, 34u8);
+    let i = 0u64;
+    while i < data.len() {
+        let c = data[i];
+        if c == 34u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 34u8) }
+        else if c == 92u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 92u8) }
+        else if c == 8u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 98u8) }
+        else if c == 12u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 102u8) }
+        else if c == 10u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 110u8) }
+        else if c == 13u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 114u8) }
+        else if c == 9u8 { fx_pb(mut out, 92u8); fx_pb(mut out, 116u8) }
+        else if c < 32u8 {
+            fx_pb(mut out, 92u8);
+            fx_pb(mut out, 117u8);
+            fx_pb(mut out, 48u8);
+            fx_pb(mut out, 48u8);
+            fx_pb(mut out, fx_hex_digit((c >> 4u8).to_u64()));
+            fx_pb(mut out, fx_hex_digit((c & 15u8).to_u64()))
+        } else { fx_pb(mut out, c) };
+        i = i + 1u64
+    };
+    fx_pb(mut out, 34u8)
+}
+
+fn fx_hex_digit(v: u64) -> u8 {
+    if v < 10u64 { (48u64 + v).to_u8() } else { (87u64 + v).to_u8() }
+}
+
+@overflow(wrap)
+fn fx_add_base64(mut out: std.bytes.Bytes, data: [u8]) {
+    let alphabet: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let i = 0u64;
+    while i + 3u64 <= data.len() {
+        let v = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64) |
+            data[i + 2u64].to_u64();
+        fx_pb(mut out, alphabet[(v >> 18u64) & 63u64]);
+        fx_pb(mut out, alphabet[(v >> 12u64) & 63u64]);
+        fx_pb(mut out, alphabet[(v >> 6u64) & 63u64]);
+        fx_pb(mut out, alphabet[v & 63u64]);
+        i = i + 3u64
+    };
+    let rem = data.len() - i;
+    if rem == 1u64 {
+        let v = data[i].to_u64() << 16u64;
+        fx_pb(mut out, alphabet[(v >> 18u64) & 63u64]);
+        fx_pb(mut out, alphabet[(v >> 12u64) & 63u64]);
+        fx_pb(mut out, 61u8);
+        fx_pb(mut out, 61u8)
+    } else if rem == 2u64 {
+        let v = (data[i].to_u64() << 16u64) | (data[i + 1u64].to_u64() << 8u64);
+        fx_pb(mut out, alphabet[(v >> 18u64) & 63u64]);
+        fx_pb(mut out, alphabet[(v >> 12u64) & 63u64]);
+        fx_pb(mut out, alphabet[(v >> 6u64) & 63u64]);
+        fx_pb(mut out, 61u8)
+    }
+}
+
+fn fx_base64(data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64);
+    fx_add_base64(mut b, data);
+    b
+}
+
+fn fx_hex_value(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else { 255u8 }
+}
+
+@overflow(wrap)
+fn fx_pdecode_form(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len());
+    let i = 0u64;
+    while i < data.len() {
+        let c = data[i];
+        if c == 43u8 {
+            fx_pb(mut out, 32u8);
+            i = i + 1u64
+        } else if c == 37u8 && i + 2u64 < data.len() {
+            let hi = fx_hex_value(data[i + 1u64]);
+            let lo = fx_hex_value(data[i + 2u64]);
+            if hi < 16u8 && lo < 16u8 {
+                fx_pb(mut out, hi * 16u8 + lo);
+                i = i + 3u64
+            } else {
+                fx_pb(mut out, c);
+                i = i + 1u64
+            }
+        } else {
+            fx_pb(mut out, c);
+            i = i + 1u64
+        }
+    };
+    out
+}
+
+@overflow(wrap)
+fn fx_decode_component(data: [u8], mut out: std.bytes.Bytes) -> bool {
+    let i = 0u64;
+    while i < data.len() {
+        let c = data[i];
+        if c == 37u8 {
+            if i + 2u64 >= data.len() { return false };
+            let hi = fx_hex_value(data[i + 1u64]);
+            let lo = fx_hex_value(data[i + 2u64]);
+            if hi >= 16u8 || lo >= 16u8 { return false };
+            fx_pb(mut out, hi * 16u8 + lo);
+            i = i + 3u64
+        } else {
+            fx_pb(mut out, c);
+            i = i + 1u64
+        }
+    };
+    true
+}
+
+fn fx_reserved_byte(c: u8) -> bool {
+    c == 59u8 || c == 47u8 || c == 63u8 || c == 58u8 || c == 64u8 || c == 38u8 ||
+        c == 61u8 || c == 43u8 || c == 36u8 || c == 44u8 || c == 35u8
+}
+
+@overflow(wrap)
+fn fx_decode_uri(data: [u8], mut out: std.bytes.Bytes) -> bool {
+    let i = 0u64;
+    while i < data.len() {
+        let c = data[i];
+        if c == 37u8 {
+            if i + 2u64 >= data.len() { return false };
+            let hi = fx_hex_value(data[i + 1u64]);
+            let lo = fx_hex_value(data[i + 2u64]);
+            if hi >= 16u8 || lo >= 16u8 { return false };
+            let b = hi * 16u8 + lo;
+            if fx_reserved_byte(b) {
+                fx_pb(mut out, 37u8);
+                fx_pb(mut out, data[i + 1u64]);
+                fx_pb(mut out, data[i + 2u64])
+            } else { fx_pb(mut out, b) };
+            i = i + 3u64
+        } else {
+            fx_pb(mut out, c);
+            i = i + 1u64
+        }
+    };
+    true
+}
+
+// ---- PNG / RGBA exports (reuse byte-only PNG and diff internals) ----------
+
+@export("png_valid")
+pub fn fx_export_png_valid(data: [u8]) -> bool {
+    runtime_helpers.png.parse_header(data).valid
+}
+
+@export("png_width")
+pub fn fx_export_png_width(data: [u8]) -> u64 {
+    let info = runtime_helpers.png.parse_header(data);
+    if info.valid { info.width } else { 0u64 }
+}
+
+@export("png_height")
+pub fn fx_export_png_height(data: [u8]) -> u64 {
+    let info = runtime_helpers.png.parse_header(data);
+    if info.valid { info.height } else { 0u64 }
+}
+
+@export("png_crc32")
+pub fn fx_export_png_crc32(data: [u8]) -> u64 {
+    runtime_helpers.png.crc32(data).to_u64()
+}
+
+@export("png_adler32")
+pub fn fx_export_png_adler32(data: [u8]) -> u64 {
+    runtime_helpers.png.adler32(data).to_u64()
+}
+
+@export("png_info")
+pub fn fx_export_png_info(mut ws: [u8], data: [u8]) -> u64 {
+    let info = runtime_helpers.png.parse_header(data);
+    let out = std.bytes.Bytes.new();
+    if !info.valid {
+        fx_add_lit(mut out, b"{\"valid\":false}");
+        return fx_emit(mut ws, out.view_of())
+    };
+    fx_add_lit(mut out, b"{\"valid\":true,\"width\":");
+    fx_add_u64(mut out, info.width);
+    fx_add_lit(mut out, b",\"height\":");
+    fx_add_u64(mut out, info.height);
+    fx_add_lit(mut out, b",\"bitDepth\":");
+    fx_add_u64(mut out, info.bit_depth);
+    fx_add_lit(mut out, b",\"colorType\":");
+    fx_add_u64(mut out, info.color_type);
+    fx_add_lit(mut out, b",\"interlace\":");
+    fx_add_u64(mut out, info.interlace);
+    fx_pb(mut out, 125u8);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("png_decode")
+pub fn fx_export_png_decode(mut ws: [u8], data: [u8]) -> u64 {
+    let image = runtime_helpers.png.decode(data);
+    if !image.valid { return 0u64 };
+    fx_emit(mut ws, image.rgba.view_of())
+}
+
+@export("png_to_rgba")
+pub fn fx_export_png_to_rgba(mut ws: [u8], data: [u8]) -> u64 {
+    fx_export_png_decode(mut ws, data)
+}
+
+@export("png_encode")
+pub fn fx_export_png_encode(mut ws: [u8], width: u64, height: u64, rgba: [u8]) -> u64 {
+    let png = runtime_helpers.png.encode(rgba, width, height);
+    if png.len() == 0u64 { return 0u64 };
+    fx_emit(mut ws, png.view_of())
+}
+
+@export("png_from_rgba")
+pub fn fx_export_png_from_rgba(mut ws: [u8], width: u64, height: u64, rgba: [u8]) -> u64 {
+    fx_export_png_encode(mut ws, width, height, rgba)
+}
+
+@export("png_thumbnail")
+pub fn fx_export_png_thumbnail(mut ws: [u8], data: [u8], limit: u64) -> u64 {
+    let png = runtime_helpers.png.thumbnail(data, limit);
+    if png.len() == 0u64 { return 0u64 };
+    fx_emit(mut ws, png.view_of())
+}
+
+@export("png_thumbnail_data_url")
+pub fn fx_export_png_thumbnail_data_url(mut ws: [u8], data: [u8], limit: u64) -> u64 {
+    let png = runtime_helpers.png.thumbnail(data, limit);
+    if png.len() == 0u64 { return 0u64 };
+    let out = std.bytes.Bytes.with_capacity(((png.len() + 2u64) / 3u64) * 4u64 + 24u64);
+    fx_add_lit(mut out, b"data:image/png;base64,");
+    fx_add_base64(mut out, png.view_of());
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("png_scaled_size")
+pub fn fx_export_png_scaled_size(data: [u8], limit: u64) -> u64 {
+    let info = runtime_helpers.png.parse_header(data);
+    if !info.valid { return 0u64 };
+    let size = runtime_helpers.png.thumbnail_size(info.width, info.height, limit);
+    (size.0 << 32u64) | (size.1 & 4294967295u64)
+}
+
+@export("rgba_scale")
+pub fn fx_export_rgba_scale(mut ws: [u8], rgba: [u8], width: u64, height: u64, tw: u64, th: u64) -> u64 {
+    let scaled = runtime_helpers.png.scale(rgba, width, height, tw, th);
+    if scaled.len() == 0u64 { return 0u64 };
+    fx_emit(mut ws, scaled.view_of())
+}
+
+@export("rgba_blend_over")
+pub fn fx_export_rgba_blend_over(mut ws: [u8], dst: [u8], src: [u8], width: u64, height: u64, opacity: u64) -> u64 {
+    let blended = runtime_helpers.png.blend_over(dst, src, width, height, opacity);
+    fx_emit(mut ws, blended.view_of())
+}
+
+@export("rgba_blend_pixel")
+pub fn fx_export_rgba_blend_pixel(mut ws: [u8], rgba: [u8], index: u64, r: u64, g: u64, b: u64, a: u64) -> u64 {
+    let blended = runtime_helpers.png.blend_at(rgba, index, r.to_u8(), g.to_u8(), b.to_u8(), a.to_u8());
+    fx_emit(mut ws, blended.view_of())
+}
+
+@export("base64_encode")
+pub fn fx_export_base64_encode(mut ws: [u8], data: [u8]) -> u64 {
+    let out = fx_base64(data);
+    fx_emit(mut ws, out.view_of())
+}
+
+// ---- Diff exports ---------------------------------------------------------
+
+@overflow(wrap)
+fn fx_push_percentage(mut out: std.bytes.Bytes, scaled: u64) {
+    let whole = scaled / 10000u64;
+    let frac = scaled % 10000u64;
+    fx_add_u64(mut out, whole);
+    if frac != 0u64 {
+        fx_pb(mut out, 46u8);
+        let digits = [0u8; 4];
+        digits[0] = (48u64 + frac / 1000u64).to_u8();
+        digits[1] = (48u64 + (frac / 100u64) % 10u64).to_u8();
+        digits[2] = (48u64 + (frac / 10u64) % 10u64).to_u8();
+        digits[3] = (48u64 + frac % 10u64).to_u8();
+        let end = 4u64;
+        while end > 0u64 && digits[end - 1u64] == 48u8 { end = end - 1u64 };
+        for i in 0..end { fx_pb(mut out, digits[i]) }
+    }
+}
+
+@overflow(wrap)
+fn fx_diff_result_json(r: runtime_helpers.diff.Result) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new();
+    fx_add_lit(mut out, b"{\"width\":");
+    fx_add_u64(mut out, r.width);
+    fx_add_lit(mut out, b",\"height\":");
+    fx_add_u64(mut out, r.height);
+    fx_add_lit(mut out, b",\"baselineWidth\":");
+    fx_add_u64(mut out, r.baseline_width);
+    fx_add_lit(mut out, b",\"baselineHeight\":");
+    fx_add_u64(mut out, r.baseline_height);
+    fx_add_lit(mut out, b",\"totalPixels\":");
+    fx_add_u64(mut out, r.total_pixels);
+    fx_add_lit(mut out, b",\"diffPixels\":");
+    fx_add_u64(mut out, r.diff_pixels);
+    fx_add_lit(mut out, b",\"diffPercentage\":");
+    fx_push_percentage(mut out, r.percentage_scaled);
+    fx_add_lit(mut out, b",\"changedBBox\":");
+    if r.has_bbox {
+        fx_add_lit(mut out, b"{\"x\":");
+        fx_add_u64(mut out, r.min_x);
+        fx_add_lit(mut out, b",\"y\":");
+        fx_add_u64(mut out, r.min_y);
+        fx_add_lit(mut out, b",\"width\":");
+        fx_add_u64(mut out, r.max_x - r.min_x + 1u64);
+        fx_add_lit(mut out, b",\"height\":");
+        fx_add_u64(mut out, r.max_y - r.min_y + 1u64);
+        fx_pb(mut out, 125u8)
+    } else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"dimensionMismatch\":");
+    fx_add_bool(mut out, r.dimension_mismatch);
+    fx_add_lit(mut out, b",\"match\":");
+    fx_add_bool(mut out, r.matches);
+    fx_pb(mut out, 125u8);
+    out
+}
+
+@export("png_diff")
+pub fn fx_export_png_diff(mut ws: [u8], actual: [u8], baseline: [u8]) -> u64 {
+    let r = runtime_helpers.diff.compare_png(actual, baseline, false);
+    let out = fx_diff_result_json(r);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("png_diff_image")
+pub fn fx_export_png_diff_image(mut ws: [u8], actual: [u8], baseline: [u8]) -> u64 {
+    let image = runtime_helpers.diff.diff_image(actual, baseline);
+    if image.len() == 0u64 { return 0u64 };
+    fx_emit(mut ws, image.view_of())
+}
+
+@export("rgba_diff")
+pub fn fx_export_rgba_diff(mut ws: [u8], actual: [u8], aw: u64, ah: u64,
+    baseline: [u8], bw: u64, bh: u64) -> u64 {
+    let r = runtime_helpers.diff.compare_rgba(actual, aw, ah, baseline, bw, bh, false);
+    let out = fx_diff_result_json(r);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("rgba_diff_image")
+pub fn fx_export_rgba_diff_image(mut ws: [u8], actual: [u8], aw: u64, ah: u64,
+    baseline: [u8], bw: u64, bh: u64) -> u64 {
+    let r = runtime_helpers.diff.compare_rgba(actual, aw, ah, baseline, bw, bh, true);
+    if r.union_width == 0u64 || r.union_height == 0u64 { return 0u64 };
+    let image = runtime_helpers.png.encode(r.diff_rgba.view_of(), r.union_width, r.union_height);
+    if image.len() == 0u64 { return 0u64 };
+    fx_emit(mut ws, image.view_of())
+}
+
+// ---- URL ------------------------------------------------------------------
+
+struct FU {
+    valid: bool,
+    scheme: std.bytes.Bytes,
+    protocol: std.bytes.Bytes,
+    host: std.bytes.Bytes,
+    hostname: std.bytes.Bytes,
+    port: std.bytes.Bytes,
+    pathname: std.bytes.Bytes,
+    query: std.bytes.Bytes,
+    fragment: std.bytes.Bytes,
+    origin: std.bytes.Bytes,
+    username: std.bytes.Bytes,
+    password: std.bytes.Bytes,
+    href: std.bytes.Bytes,
+    has_authority: bool,
+    has_query: bool,
+    has_fragment: bool,
+}
+
+fn fx_url_empty() -> FU {
+    FU {
+        valid: false,
+        scheme: std.bytes.Bytes.new(),
+        protocol: std.bytes.Bytes.new(),
+        host: std.bytes.Bytes.new(),
+        hostname: std.bytes.Bytes.new(),
+        port: std.bytes.Bytes.new(),
+        pathname: std.bytes.Bytes.new(),
+        query: std.bytes.Bytes.new(),
+        fragment: std.bytes.Bytes.new(),
+        origin: fx_bytes(b"null"),
+        username: std.bytes.Bytes.new(),
+        password: std.bytes.Bytes.new(),
+        href: std.bytes.Bytes.new(),
+        has_authority: false,
+        has_query: false,
+        has_fragment: false,
+    }
+}
+
+fn fx_is_scheme_byte(c: u8, first: bool) -> bool {
+    let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+    if first { alpha }
+    else { alpha || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8 }
+}
+
+fn fx_is_special(scheme: [u8]) -> bool {
+    fx_eq(scheme, b"http") || fx_eq(scheme, b"https") || fx_eq(scheme, b"ws") ||
+        fx_eq(scheme, b"wss") || fx_eq(scheme, b"ftp") || fx_eq(scheme, b"file")
+}
+
+fn fx_url_href(u: FU) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new();
+    fx_pbs(mut out, u.protocol.view_of());
+    if u.has_authority {
+        fx_pbs(mut out, b"//");
+        if !u.username.is_empty() || !u.password.is_empty() {
+            fx_pbs(mut out, u.username.view_of());
+            if !u.password.is_empty() {
+                fx_pb(mut out, 58u8);
+                fx_pbs(mut out, u.password.view_of())
+            };
+            fx_pb(mut out, 64u8)
+        };
+        fx_pbs(mut out, u.host.view_of())
+    };
+    fx_pbs(mut out, u.pathname.view_of());
+    if u.has_query {
+        fx_pb(mut out, 63u8);
+        fx_pbs(mut out, u.query.view_of())
+    };
+    if u.has_fragment {
+        fx_pb(mut out, 35u8);
+        fx_pbs(mut out, u.fragment.view_of())
+    };
+    out
+}
+
+@overflow(wrap)
+fn fx_url_parse(input: [u8]) -> FU {
+    let sp = fx_trim_span(input);
+    let s = input[fx_s(sp)..fx_e(sp)];
+    if s.len() == 0u64 { return fx_url_empty() };
+    let colon = fx_find_byte(s, 0u64, 58u8);
+    if colon == 0u64 || colon >= s.len() { return fx_url_empty() };
+    if !fx_is_scheme_byte(s[0], true) { return fx_url_empty() };
+    for i in 1..colon { if !fx_is_scheme_byte(s[i], false) { return fx_url_empty() } };
+    let scheme = fx_lower(s[0..colon]);
+    let protocol = std.bytes.Bytes.with_capacity(scheme.len() + 1u64);
+    fx_pbs(mut protocol, scheme.view_of());
+    fx_pb(mut protocol, 58u8);
+    let rest = colon + 1u64;
+    let has_authority = rest + 1u64 < s.len() && s[rest] == 47u8 && s[rest + 1u64] == 47u8;
+    let hostname = std.bytes.Bytes.new();
+    let port = std.bytes.Bytes.new();
+    let username = std.bytes.Bytes.new();
+    let password = std.bytes.Bytes.new();
+    let host = std.bytes.Bytes.new();
+    let after_host = rest;
+    if has_authority {
+        let auth_start = rest + 2u64;
+        let auth_stop = auth_start;
+        while auth_stop < s.len() {
+            let c = s[auth_stop];
+            if c == 47u8 || c == 63u8 || c == 35u8 { break };
+            auth_stop = auth_stop + 1u64
+        };
+        let raw = s[auth_start..auth_stop];
+        let at = fx_last_byte(raw, 64u8);
+        let host_start = if at < raw.len() {
+            let userinfo = raw[0..at];
+            let sep = fx_last_byte(userinfo, 58u8);
+            if sep < userinfo.len() {
+                let u = fx_pdecode_form(userinfo[0..sep]);
+                username = u;
+                let p = fx_pdecode_form(userinfo[sep + 1u64..userinfo.len()]);
+                password = p
+            } else {
+                let u = fx_pdecode_form(userinfo);
+                username = u
+            };
+            at + 1u64
+        } else { 0u64 };
+        let hostraw = raw[host_start..raw.len()];
+        if hostraw.len() > 0u64 && hostraw[0] == 91u8 {
+            let close = fx_find_byte(hostraw, 0u64, 93u8);
+            if close < hostraw.len() {
+                hostname = fx_bytes(hostraw[0..close + 1u64]);
+                if close + 1u64 < hostraw.len() && hostraw[close + 1u64] == 58u8 {
+                    port = fx_bytes(hostraw[close + 2u64..hostraw.len()])
+                }
+            } else {
+                hostname = fx_bytes(hostraw)
+            }
+        } else {
+            let c2 = fx_last_byte(hostraw, 58u8);
+            if c2 < hostraw.len() {
+                hostname = fx_bytes(hostraw[0..c2]);
+                port = fx_bytes(hostraw[c2 + 1u64..hostraw.len()])
+            } else {
+                hostname = fx_bytes(hostraw)
+            }
+        };
+        if fx_is_special(scheme.view_of()) {
+            hostname = fx_lower(hostname.view_of());
+            if (fx_eq(scheme.view_of(), b"http") || fx_eq(scheme.view_of(), b"ws")) &&
+               fx_eq(port.view_of(), b"80") {
+                port = std.bytes.Bytes.new()
+            } else if (fx_eq(scheme.view_of(), b"https") || fx_eq(scheme.view_of(), b"wss")) &&
+               fx_eq(port.view_of(), b"443") {
+                port = std.bytes.Bytes.new()
+            } else if fx_eq(scheme.view_of(), b"ftp") && fx_eq(port.view_of(), b"21") {
+                port = std.bytes.Bytes.new()
+            }
+        };
+        fx_pbs(mut host, hostname.view_of());
+        if !port.is_empty() {
+            fx_pb(mut host, 58u8);
+            fx_pbs(mut host, port.view_of())
+        };
+        after_host = auth_stop
+    };
+    let query_at = fx_find_byte(s, after_host, 63u8);
+    let hash_at = fx_find_byte(s, after_host, 35u8);
+    let path_end = if query_at < hash_at { query_at } else { hash_at };
+    let path = s[after_host..path_end];
+    let pathname = if has_authority && path.len() == 0u64 && fx_is_special(scheme.view_of()) {
+        fx_bytes(b"/")
+    } else { fx_bytes(path) };
+    let query = std.bytes.Bytes.new();
+    let fragment = std.bytes.Bytes.new();
+    let has_query = query_at < s.len() && query_at < hash_at;
+    if has_query {
+        let qend = if hash_at < s.len() { hash_at } else { s.len() };
+        fx_pbs(mut query, s[query_at + 1u64..qend])
+    };
+    let has_fragment = hash_at < s.len();
+    if has_fragment {
+        fx_pbs(mut fragment, s[hash_at + 1u64..s.len()])
+    };
+    let origin = std.bytes.Bytes.new();
+    if (fx_eq(scheme.view_of(), b"http") || fx_eq(scheme.view_of(), b"https") ||
+        fx_eq(scheme.view_of(), b"ws") || fx_eq(scheme.view_of(), b"wss") ||
+        fx_eq(scheme.view_of(), b"ftp")) && !host.is_empty() {
+        fx_pbs(mut origin, protocol.view_of());
+        fx_pbs(mut origin, b"//");
+        fx_pbs(mut origin, host.view_of())
+    } else { fx_pbs(mut origin, b"null") };
+    let u = FU {
+        valid: true,
+        scheme: scheme,
+        protocol: protocol,
+        host: host,
+        hostname: hostname,
+        port: port,
+        pathname: pathname,
+        query: query,
+        fragment: fragment,
+        origin: origin,
+        username: username,
+        password: password,
+        href: std.bytes.Bytes.new(),
+        has_authority: has_authority,
+        has_query: has_query,
+        has_fragment: has_fragment,
+    };
+    let h = fx_url_href(u);
+    u.href = h;
+    u
+}
+
+// ---- URL query params -----------------------------------------------------
+
+struct FPair { k: std.bytes.Bytes, v: std.bytes.Bytes }
+
+@overflow(wrap)
+fn fx_params_count(raw: [u8], key: [u8]) -> u64 {
+    if raw.len() == 0u64 { return 0u64 };
+    let count = 0u64;
+    let start = 0u64;
+    while start <= raw.len() {
+        let end = start;
+        while end < raw.len() && raw[end] != 38u8 { end = end + 1u64 };
+        if end > start {
+            let part = raw[start..end];
+            let eq = fx_find_byte(part, 0u64, 61u8);
+            let rk = if eq < part.len() { part[0..eq] } else { part };
+            let dk = fx_pdecode_form(rk);
+            if fx_eq(dk.view_of(), key) { count = count + 1u64 }
+        };
+        if end >= raw.len() { break };
+        start = end + 1u64
+    };
+    count
+}
+
+@overflow(wrap)
+fn fx_params_first(raw: [u8], key: [u8], mut ok: bool) -> std.bytes.Bytes {
+    ok = false;
+    let val = std.bytes.Bytes.new();
+    if raw.len() == 0u64 { return val };
+    let start = 0u64;
+    while start <= raw.len() {
+        let end = start;
+        while end < raw.len() && raw[end] != 38u8 { end = end + 1u64 };
+        if end > start {
+            let part = raw[start..end];
+            let eq = fx_find_byte(part, 0u64, 61u8);
+            let rk = if eq < part.len() { part[0..eq] } else { part };
+            let rv = if eq < part.len() { part[eq + 1u64..part.len()] } else { b"" };
+            let dk = fx_pdecode_form(rk);
+            if fx_eq(dk.view_of(), key) {
+                let dv = fx_pdecode_form(rv);
+                fx_pbs(mut val, dv.view_of());
+                ok = true;
+                return val
+            }
+        };
+        if end >= raw.len() { break };
+        start = end + 1u64
+    };
+    val
+}
+
+fn fx_url_count(u: FU, key: [u8]) -> u64 {
+    let n = fx_params_count(u.query.view_of(), key);
+    if u.has_fragment { n + fx_params_count(u.fragment.view_of(), key) } else { n }
+}
+
+@overflow(wrap)
+fn fx_url_first(u: FU, key: [u8], mut ok: bool) -> std.bytes.Bytes {
+    let ok1 = false;
+    let v = fx_params_first(u.query.view_of(), key, mut ok1);
+    if ok1 { ok = true; return v };
+    if u.has_fragment {
+        let ok2 = false;
+        let v2 = fx_params_first(u.fragment.view_of(), key, mut ok2);
+        ok = ok2;
+        return v2
+    };
+    ok = false;
+    v
+}
+
+@overflow(wrap)
+fn fx_parse_params(raw: [u8]) -> Vec<FPair> {
+    let result = Vec.new<FPair>();
+    if raw.len() == 0u64 { return result };
+    let start = 0u64;
+    while start <= raw.len() {
+        let end = start;
+        while end < raw.len() && raw[end] != 38u8 { end = end + 1u64 };
+        if end > start {
+            let part = raw[start..end];
+            let eq = fx_find_byte(part, 0u64, 61u8);
+            let rk = if eq < part.len() { part[0..eq] } else { part };
+            let rv = if eq < part.len() { part[eq + 1u64..part.len()] } else { b"" };
+            let k = fx_pdecode_form(rk);
+            let v = fx_pdecode_form(rv);
+            result.push(FPair { k: k, v: v })
+        };
+        if end >= raw.len() { break };
+        start = end + 1u64
+    };
+    result
+}
+
+fn fx_form_encode_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+        c == 42u8 || c == 45u8 || c == 46u8 || c == 95u8
+}
+
+@overflow(wrap)
+fn fx_form_encode(data: [u8], mut out: std.bytes.Bytes) {
+    let digits: [u8] = b"0123456789ABCDEF";
+    for i in 0..data.len() {
+        let c = data[i];
+        if c == 32u8 { fx_pb(mut out, 43u8) }
+        else if fx_form_encode_byte(c) { fx_pb(mut out, c) }
+        else {
+            fx_pb(mut out, 37u8);
+            fx_pb(mut out, digits[(c >> 4u8).to_u64()]);
+            fx_pb(mut out, digits[(c & 15u8).to_u64()])
+        }
+    }
+}
+
+@overflow(wrap)
+fn fx_serialize_params(params: Vec<FPair>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new();
+    let first = true;
+    for pair in params {
+        if !first { fx_pb(mut out, 38u8) };
+        fx_form_encode(pair.k.view_of(), mut out);
+        fx_pb(mut out, 61u8);
+        fx_form_encode(pair.v.view_of(), mut out);
+        first = false
+    };
+    out
+}
+
+@overflow(wrap)
+fn fx_url_with_query(u: FU, params: Vec<FPair>) -> FU {
+    let q = fx_serialize_params(params);
+    let nu = FU {
+        valid: u.valid,
+        scheme: fx_copy(u.scheme),
+        protocol: fx_copy(u.protocol),
+        host: fx_copy(u.host),
+        hostname: fx_copy(u.hostname),
+        port: fx_copy(u.port),
+        pathname: fx_copy(u.pathname),
+        query: q,
+        fragment: fx_copy(u.fragment),
+        origin: fx_copy(u.origin),
+        username: fx_copy(u.username),
+        password: fx_copy(u.password),
+        href: std.bytes.Bytes.new(),
+        has_authority: u.has_authority,
+        has_query: !q.is_empty(),
+        has_fragment: u.has_fragment,
+    };
+    let h = fx_url_href(nu);
+    nu.href = h;
+    nu
+}
+
+// ---- Cookies --------------------------------------------------------------
+
+const FX_MAX_LINE: u64 = 4096u64;
+
+struct FCookie {
+    key: std.bytes.Bytes,
+    value: std.bytes.Bytes,
+    domain: std.bytes.Bytes,
+    path: std.bytes.Bytes,
+    same_site: std.bytes.Bytes,
+    extensions: Vec<std.bytes.Bytes>,
+    secure: bool,
+    http_only: bool,
+    host_only: bool,
+    path_is_default: bool,
+    has_max_age: bool,
+    max_age: i64,
+    has_expires: bool,
+    expires_ms: i64,
+    stored_at: i64,
+}
+
+fn fx_empty_cookie() -> FCookie {
+    FCookie {
+        key: std.bytes.Bytes.new(),
+        value: std.bytes.Bytes.new(),
+        domain: std.bytes.Bytes.new(),
+        path: std.bytes.Bytes.new(),
+        same_site: std.bytes.Bytes.new(),
+        extensions: Vec.new<std.bytes.Bytes>(),
+        secure: false,
+        http_only: false,
+        host_only: false,
+        path_is_default: false,
+        has_max_age: false,
+        max_age: 0i64,
+        has_expires: false,
+        expires_ms: 0i64,
+        stored_at: 0i64,
+    }
+}
+
+fn fx_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn fx_has_control(s: [u8]) -> bool {
+    for i in 0..s.len() { if s[i] < 0x20u8 { return true } };
+    false
+}
+
+fn fx_trim_terminator(s: [u8]) -> std.bytes.Bytes {
+    let cut = s.len();
+    for i in 0..s.len() {
+        let c = s[i];
+        if c == 10u8 || c == 13u8 || c == 0u8 { cut = i; break }
+    };
+    fx_bytes(s[0..cut])
+}
+
+fn fx_is_date_delim(c: u8) -> bool {
+    c == 9u8 || (c >= 0x20u8 && c <= 0x2fu8) || (c >= 0x3bu8 && c <= 0x40u8) ||
+        (c >= 0x5bu8 && c <= 0x60u8) || (c >= 0x7bu8 && c <= 0x7eu8)
+}
+
+@overflow(wrap)
+fn fx_parse_small_uint(s: [u8], start: u64, end: u64) -> i64 {
+    let v = 0i64;
+    for i in start..end { v = v * 10i64 + (s[i] - 48u8).to_i64() };
+    v
+}
+
+fn fx_lower_u8(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn fx_month_index(s: [u8]) -> i64 {
+    if s.len() < 3u64 { return -1i64 };
+    let a = fx_lower_u8(s[0]);
+    let b = fx_lower_u8(s[1]);
+    let c = fx_lower_u8(s[2]);
+    if a == 106u8 && b == 97u8 && c == 110u8 { 0i64 }
+    else if a == 102u8 && b == 101u8 && c == 98u8 { 1i64 }
+    else if a == 109u8 && b == 97u8 && c == 114u8 { 2i64 }
+    else if a == 97u8 && b == 112u8 && c == 114u8 { 3i64 }
+    else if a == 109u8 && b == 97u8 && c == 121u8 { 4i64 }
+    else if a == 106u8 && b == 117u8 && c == 110u8 { 5i64 }
+    else if a == 106u8 && b == 117u8 && c == 108u8 { 6i64 }
+    else if a == 97u8 && b == 117u8 && c == 103u8 { 7i64 }
+    else if a == 115u8 && b == 101u8 && c == 112u8 { 8i64 }
+    else if a == 111u8 && b == 99u8 && c == 116u8 { 9i64 }
+    else if a == 110u8 && b == 111u8 && c == 118u8 { 10i64 }
+    else if a == 100u8 && b == 101u8 && c == 99u8 { 11i64 }
+    else { -1i64 }
+}
+
+// Returns 0xffffffffffffffff on failure, otherwise (h<<16)|(mi<<8)|se.
+@overflow(wrap)
+fn fx_parse_time_token(token: [u8]) -> u64 {
+    let c1 = fx_find_byte(token, 0u64, 58u8);
+    if c1 == 0u64 || c1 > 2u64 || c1 >= token.len() { return 18446744073709551615u64 };
+    let rest = c1 + 1u64;
+    let tail = token[rest..token.len()];
+    let c2rel = fx_find_byte(tail, 0u64, 58u8);
+    if c2rel >= tail.len() { return 18446744073709551615u64 };
+    let c2 = rest + c2rel;
+    if c2rel == 0u64 || c2rel > 2u64 { return 18446744073709551615u64 };
+    let sec_start = c2 + 1u64;
+    let sec_end = sec_start;
+    while sec_end < token.len() && sec_end - sec_start < 2u64 && fx_is_digit(token[sec_end]) {
+        sec_end = sec_end + 1u64
+    };
+    if sec_end == sec_start { return 18446744073709551615u64 };
+    if sec_end < token.len() {
+        let next = token[sec_end];
+        if fx_is_digit(next) || next == 58u8 { return 18446744073709551615u64 }
+    };
+    for i in 0..c1 { if !fx_is_digit(token[i]) { return 18446744073709551615u64 } };
+    for i in rest..c2 { if !fx_is_digit(token[i]) { return 18446744073709551615u64 } };
+    let h = fx_parse_small_uint(token, 0u64, c1).to_u64();
+    let mi = fx_parse_small_uint(token, rest, c2).to_u64();
+    let se = fx_parse_small_uint(token, sec_start, sec_end).to_u64();
+    (h << 16u64) | (mi << 8u64) | se
+}
+
+fn fx_parse_day_token(token: [u8]) -> i64 {
+    if token.len() == 0u64 || !fx_is_digit(token[0]) { return -1i64 };
+    let count = if token.len() > 1u64 && fx_is_digit(token[1]) { 2u64 } else { 1u64 };
+    if count < token.len() {
+        let next = token[count];
+        if fx_is_digit(next) || next == 58u8 { return -1i64 }
+    };
+    fx_parse_small_uint(token, 0u64, count)
+}
+
+fn fx_parse_year_token(token: [u8]) -> i64 {
+    let count = 0u64;
+    while count < token.len() && count < 4u64 && fx_is_digit(token[count]) {
+        count = count + 1u64
+    };
+    if count < 2u64 { return -1i64 };
+    if count < token.len() {
+        let next = token[count];
+        if fx_is_digit(next) || next == 58u8 { return -1i64 }
+    };
+    fx_parse_small_uint(token, 0u64, count)
+}
+
+fn fx_is_leap(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+fn fx_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1i64 { if fx_is_leap(year) { 29i64 } else { 28i64 } }
+    else if month == 3i64 || month == 5i64 || month == 8i64 || month == 10i64 { 30i64 }
+    else { 31i64 }
+}
+
+@overflow(wrap)
+fn fx_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - (if month <= 2i64 { 1i64 } else { 0i64 });
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 };
+    let yoe = y - era * 400i64;
+    let mp = month + (if month > 2i64 { -3i64 } else { 9i64 });
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64;
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy;
+    era * 146097i64 + doe - 719468i64
+}
+
+@overflow(wrap)
+fn fx_civil_parts(days: i64, mut py: i64, mut pm: i64, mut pd: i64) {
+    let z = days + 719468i64;
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 };
+    let doe = z - era * 146097i64;
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y_plus = yoe + era * 400i64;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp = (5i64 * doy + 2i64) / 153i64;
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 });
+    py = y_plus + (if m <= 2i64 { 1i64 } else { 0i64 });
+    pm = m;
+    pd = d
+}
+
+@overflow(wrap)
+fn fx_parse_date(input: [u8], mut ok: bool) -> i64 {
+    ok = false;
+    if input.len() == 0u64 { return 0i64 };
+    let f_time = false;
+    let f_day = false;
+    let f_month = false;
+    let f_year = false;
+    let h = 0i64;
+    let mi = 0i64;
+    let se = 0i64;
+    let dd = 0i64;
+    let mm = -1i64;
+    let yy = 0i64;
+    let i = 0u64;
+    while i < input.len() {
+        let start = i;
+        while i < input.len() && !fx_is_date_delim(input[i]) { i = i + 1u64 };
+        if i > start {
+            let token = input[start..i];
+            let matched = false;
+            if !f_time {
+                let packed = fx_parse_time_token(token);
+                if packed != 18446744073709551615u64 {
+                    h = (packed >> 16u64).to_i64();
+                    mi = ((packed >> 8u64) & 255u64).to_i64();
+                    se = (packed & 255u64).to_i64();
+                    f_time = true;
+                    matched = true
+                }
+            };
+            if !matched && !f_day {
+                let d = fx_parse_day_token(token);
+                if d >= 0i64 { dd = d; f_day = true; matched = true }
+            };
+            if !matched && !f_month {
+                let mon = fx_month_index(token);
+                if mon >= 0i64 { mm = mon; f_month = true; matched = true }
+            };
+            if !matched && !f_year {
+                let y = fx_parse_year_token(token);
+                if y >= 0i64 { yy = y; f_year = true }
+            }
+        };
+        if i >= input.len() { break };
+        i = i + 1u64
+    };
+    if !(f_time && f_day && f_month && f_year) { return 0i64 };
+    let yr = if yy >= 70i64 && yy <= 99i64 { yy + 1900i64 }
+        else if yy >= 0i64 && yy <= 69i64 { yy + 2000i64 } else { yy };
+    if dd < 1i64 || dd > 31i64 || yr < 1601i64 || h > 23i64 || mi > 59i64 || se > 59i64 {
+        return 0i64
+    };
+    if mm < 0i64 || mm > 11i64 { return 0i64 };
+    if dd > fx_days_in_month(yr, mm + 1i64) { return 0i64 };
+    let days = fx_days_from_civil(yr, mm + 1i64, dd);
+    ok = true;
+    (days * 86400i64 + h * 3600i64 + mi * 60i64 + se) * 1000i64
+}
+
+@overflow(wrap)
+fn fx_pad4(mut out: std.bytes.Bytes, v: i64) {
+    let div = 1000i64;
+    while div > 0i64 {
+        fx_pb(mut out, (48u8 + ((v / div) % 10i64).to_u8()));
+        div = div / 10i64
+    }
+}
+
+fn fx_pad2(mut out: std.bytes.Bytes, v: i64) {
+    if v < 10i64 { fx_pb(mut out, 48u8) };
+    fx_add_u64(mut out, v.to_u64())
+}
+
+fn fx_weekday_name(mut out: std.bytes.Bytes, idx: u64) {
+    if idx == 0u64 { fx_pbs(mut out, b"Sun") }
+    else if idx == 1u64 { fx_pbs(mut out, b"Mon") }
+    else if idx == 2u64 { fx_pbs(mut out, b"Tue") }
+    else if idx == 3u64 { fx_pbs(mut out, b"Wed") }
+    else if idx == 4u64 { fx_pbs(mut out, b"Thu") }
+    else if idx == 5u64 { fx_pbs(mut out, b"Fri") }
+    else { fx_pbs(mut out, b"Sat") }
+}
+
+fn fx_month_name(mut out: std.bytes.Bytes, idx: u64) {
+    if idx == 0u64 { fx_pbs(mut out, b"Jan") }
+    else if idx == 1u64 { fx_pbs(mut out, b"Feb") }
+    else if idx == 2u64 { fx_pbs(mut out, b"Mar") }
+    else if idx == 3u64 { fx_pbs(mut out, b"Apr") }
+    else if idx == 4u64 { fx_pbs(mut out, b"May") }
+    else if idx == 5u64 { fx_pbs(mut out, b"Jun") }
+    else if idx == 6u64 { fx_pbs(mut out, b"Jul") }
+    else if idx == 7u64 { fx_pbs(mut out, b"Aug") }
+    else if idx == 8u64 { fx_pbs(mut out, b"Sep") }
+    else if idx == 9u64 { fx_pbs(mut out, b"Oct") }
+    else if idx == 10u64 { fx_pbs(mut out, b"Nov") }
+    else { fx_pbs(mut out, b"Dec") }
+}
+
+@overflow(wrap)
+fn fx_format_date(ms: i64) -> std.bytes.Bytes {
+    let days = ms / 86400000i64;
+    let rem = ms - days * 86400000i64;
+    let hour = rem / 3600000i64;
+    let minute = (rem % 3600000i64) / 60000i64;
+    let second = (rem % 60000i64) / 1000i64;
+    let year = 0i64;
+    let month = 0i64;
+    let day = 0i64;
+    fx_civil_parts(days, mut year, mut month, mut day);
+    let out = std.bytes.Bytes.with_capacity(32u64);
+    let wd_raw = (days + 4i64) % 7i64;
+    let wd = if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw };
+    fx_weekday_name(mut out, wd.to_u64());
+    fx_pbs(mut out, b", ");
+    fx_pad2(mut out, day);
+    fx_pb(mut out, 32u8);
+    fx_month_name(mut out, (month - 1i64).to_u64());
+    fx_pb(mut out, 32u8);
+    fx_pad4(mut out, year);
+    fx_pb(mut out, 32u8);
+    fx_pad2(mut out, hour);
+    fx_pb(mut out, 58u8);
+    fx_pad2(mut out, minute);
+    fx_pb(mut out, 58u8);
+    fx_pad2(mut out, second);
+    fx_pbs(mut out, b" GMT");
+    out
+}
+
+@overflow(wrap)
+fn fx_format_iso(ms: i64) -> std.bytes.Bytes {
+    let days = ms / 86400000i64;
+    let rem = ms - days * 86400000i64;
+    let year = 0i64;
+    let month = 0i64;
+    let day = 0i64;
+    fx_civil_parts(days, mut year, mut month, mut day);
+    let hour = rem / 3600000i64;
+    let minute = (rem % 3600000i64) / 60000i64;
+    let second = (rem % 60000i64) / 1000i64;
+    let out = std.bytes.Bytes.with_capacity(24u64);
+    fx_pad4(mut out, year);
+    fx_pb(mut out, 45u8);
+    fx_pad2(mut out, month);
+    fx_pb(mut out, 45u8);
+    fx_pad2(mut out, day);
+    fx_pb(mut out, 84u8);
+    fx_pad2(mut out, hour);
+    fx_pb(mut out, 58u8);
+    fx_pad2(mut out, minute);
+    fx_pb(mut out, 58u8);
+    fx_pad2(mut out, second);
+    fx_pbs(mut out, b".000Z");
+    out
+}
+
+@overflow(wrap)
+fn fx_parse_max_age(raw: [u8], mut ok: bool) -> i64 {
+    ok = false;
+    if raw.len() == 0u64 { return 0i64 };
+    let neg = raw[0] == 45u8;
+    let start = if neg { 1u64 } else { 0u64 };
+    if start >= raw.len() { return 0i64 };
+    for i in start..raw.len() { if !fx_is_digit(raw[i]) { return 0i64 } };
+    let value = 0i64;
+    for i in start..raw.len() {
+        let d = (raw[i] - 48u8).to_i64();
+        if value > 92233720368547757i64 {
+            ok = true;
+            return if neg { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }
+        };
+        value = value * 10i64 + d
+    };
+    ok = true;
+    if neg { 0i64 - value } else { value }
+}
+
+@overflow(wrap)
+fn fx_cookie_parse(text: [u8], mut c: FCookie) -> bool {
+    if text.len() == 0u64 { return false };
+    let trimmed = fx_trim(text);
+    if trimmed.is_empty() { return false };
+    let tv = trimmed.view_of();
+    let first_semi = fx_find_byte(tv, 0u64, 59u8);
+    let pair = if first_semi < tv.len() { tv[0..first_semi] } else { tv };
+    let pair_clean = fx_trim_terminator(pair);
+    let pc = pair_clean.view_of();
+    let first_eq = fx_find_byte(pc, 0u64, 61u8);
+    if first_eq == 0u64 || first_eq >= pc.len() { return false };
+    let k = fx_trim(pc[0..first_eq]);
+    let v = fx_trim(pc[first_eq + 1u64..pc.len()]);
+    if fx_has_control(k.view_of()) || fx_has_control(v.view_of()) { return false };
+    c.key = k;
+    c.value = v;
+    if first_semi >= tv.len() { return true };
+    let rest = fx_trim(tv[first_semi + 1u64..tv.len()]);
+    if rest.is_empty() { return true };
+    let rv = rest.view_of();
+    let start = 0u64;
+    while start <= rv.len() {
+        let end = start;
+        while end < rv.len() && rv[end] != 59u8 { end = end + 1u64 };
+        if end > start {
+            let raw_part = rv[start..end];
+            let av = fx_trim(raw_part);
+            let avv = av.view_of();
+            if !avv.is_empty() {
+                let sep = fx_find_byte(avv, 0u64, 61u8);
+                let raw_key = if sep < avv.len() { avv[0..sep] } else { avv };
+                let raw_val = if sep < avv.len() { avv[sep + 1u64..avv.len()] } else { b"" };
+                let av_key = fx_lower(fx_trim(raw_key).view_of());
+                let av_val = if raw_val.len() == 0u64 { std.bytes.Bytes.new() } else { fx_trim(raw_val) };
+                let ak = av_key.view_of();
+                if fx_eq(ak, b"expires") {
+                    if !av_val.is_empty() {
+                        let ok = false;
+                        let ms = fx_parse_date(av_val.view_of(), mut ok);
+                        if ok { c.has_expires = true; c.expires_ms = ms }
+                    }
+                } else if fx_eq(ak, b"max-age") {
+                    if !av_val.is_empty() {
+                        let ok = false;
+                        let age = fx_parse_max_age(av_val.view_of(), mut ok);
+                        if ok { c.has_max_age = true; c.max_age = age }
+                    }
+                } else if fx_eq(ak, b"domain") {
+                    if !av_val.is_empty() {
+                        let clean_dom = fx_trim(av_val.view_of());
+                        let cdv = clean_dom.view_of();
+                        let stripped = if !cdv.is_empty() && cdv[0] == 46u8 { cdv[1u64..cdv.len()] } else { cdv };
+                        if !stripped.is_empty() { c.domain = fx_lower(stripped) }
+                    }
+                } else if fx_eq(ak, b"path") {
+                    if !av_val.is_empty() && av_val.view_of()[0] == 47u8 { c.path = fx_copy(av_val) }
+                    else { c.path = std.bytes.Bytes.new() }
+                } else if fx_eq(ak, b"secure") {
+                    c.secure = true
+                } else if fx_eq(ak, b"httponly") {
+                    c.http_only = true
+                } else if fx_eq(ak, b"samesite") {
+                    let lv = fx_lower(av_val.view_of());
+                    if fx_eq(lv.view_of(), b"strict") || fx_eq(lv.view_of(), b"lax") ||
+                       fx_eq(lv.view_of(), b"none") { c.same_site = lv }
+                    else { c.same_site = std.bytes.Bytes.new() }
+                } else {
+                    c.extensions.push(fx_copy(av))
+                }
+            }
+        };
+        if end >= rv.len() { break };
+        start = end + 1u64
+    };
+    true
+}
+
+fn fx_canonical_domain(text: [u8]) -> std.bytes.Bytes {
+    let s = fx_trim(text);
+    let v = s.view_of();
+    let stripped = if !v.is_empty() && v[0] == 46u8 { v[1u64..v.len()] } else { v };
+    fx_lower(stripped)
+}
+
+fn fx_is_ipv4(host: [u8]) -> bool {
+    if host.len() == 0u64 { return false };
+    let parts = 0u64;
+    let digits = 0u64;
+    let ok = true;
+    for i in 0..host.len() {
+        let c = host[i];
+        if c == 46u8 {
+            if digits == 0u64 || digits > 3u64 { ok = false };
+            digits = 0u64;
+            parts = parts + 1u64
+        } else if fx_is_digit(c) {
+            digits = digits + 1u64
+        } else { ok = false }
+    };
+    ok && parts == 3u64 && digits > 0u64 && digits <= 3u64
+}
+
+fn fx_domain_match(host: [u8], cookie_domain: [u8]) -> bool {
+    if host.len() == 0u64 || cookie_domain.len() == 0u64 { return false };
+    let h = fx_canonical_domain(host);
+    let d = fx_canonical_domain(cookie_domain);
+    let hv = h.view_of();
+    let dv = d.view_of();
+    if fx_eq(hv, dv) { return true };
+    if hv.len() <= dv.len() { return false };
+    if !fx_ends(hv, dv) { return false };
+    let off = hv.len() - dv.len();
+    if off == 0u64 || hv[off - 1u64] != 46u8 { return false };
+    !fx_is_ipv4(hv)
+}
+
+fn fx_path_match(req_path: [u8], cookie_path: [u8]) -> bool {
+    if fx_eq(req_path, cookie_path) { return true };
+    if !fx_starts(req_path, cookie_path) { return false };
+    if cookie_path.len() == 0u64 { return false };
+    if cookie_path[cookie_path.len() - 1u64] == 47u8 { return true };
+    if req_path.len() > cookie_path.len() && req_path[cookie_path.len()] == 47u8 { return true };
+    false
+}
+
+fn fx_default_path(path: [u8]) -> std.bytes.Bytes {
+    if path.len() == 0u64 || path[0] != 47u8 { return fx_bytes(b"/") };
+    if fx_eq(path, b"/") { return fx_bytes(b"/") };
+    let last = 0u64;
+    let found = false;
+    for i in 0..path.len() {
+        if path[i] == 47u8 { last = i; found = true }
+    };
+    if !found || last == 0u64 { fx_bytes(b"/") } else { fx_bytes(path[0..last]) }
+}
+
+fn fx_secure_url(u: FU) -> bool {
+    u.valid && (fx_eq(u.scheme.view_of(), b"https") || fx_eq(u.scheme.view_of(), b"wss"))
+}
+
+fn fx_is_web_url(u: FU) -> bool {
+    u.valid && (fx_eq(u.scheme.view_of(), b"http") || fx_eq(u.scheme.view_of(), b"https"))
+}
+
+fn fx_has_credentials(u: FU) -> bool {
+    !u.username.is_empty() || !u.password.is_empty()
+}
+
+@overflow(wrap)
+fn fx_store_cookie(line: [u8], url: FU, now_ms: u64, mut out: FCookie) -> bool {
+    if !url.valid || (!fx_eq(url.scheme.view_of(), b"http") && !fx_eq(url.scheme.view_of(), b"https")) ||
+       url.hostname.is_empty() { return false };
+    if line.len() > FX_MAX_LINE { return false };
+    let c = fx_empty_cookie();
+    if !fx_cookie_parse(line, mut c) { return false };
+    let host = fx_canonical_domain(url.hostname.view_of());
+    if !c.domain.is_empty() {
+        if !fx_domain_match(host.view_of(), c.domain.view_of()) { return false };
+        c.host_only = false
+    } else {
+        c.host_only = true;
+        c.domain = fx_copy(host)
+    };
+    if c.path.is_empty() || c.path.view_of()[0] != 47u8 {
+        c.path = fx_default_path(url.pathname.view_of());
+        c.path_is_default = true
+    };
+    if c.secure && !fx_secure_url(url) { return false };
+    let is_secure = fx_starts_ci(c.key.view_of(), b"__secure-");
+    let is_host = fx_starts_ci(c.key.view_of(), b"__host-");
+    if is_secure || is_host {
+        if !c.secure { return false };
+        if is_host && (c.host_only == false || !fx_eq(c.path.view_of(), b"/") || c.path_is_default) {
+            return false
+        }
+    };
+    if fx_find_byte(c.domain.view_of(), 0u64, 46u8) >= c.domain.len() &&
+       !fx_eq(c.domain.view_of(), b"localhost") &&
+       !fx_eq(c.domain.view_of(), host.view_of()) { return false };
+    c.stored_at = now_ms.to_i64();
+    out = c;
+    true
+}
+
+fn fx_expired(c: FCookie, now_ms: u64) -> bool {
+    let now = now_ms.to_i64();
+    if c.has_max_age {
+        if c.max_age <= 0i64 { return true };
+        return now >= c.stored_at + c.max_age * 1000i64
+    };
+    if c.has_expires { return c.expires_ms <= now };
+    false
+}
+
+fn fx_request_matches(c: FCookie, url: FU, now_ms: u64) -> bool {
+    if !url.valid || (!fx_eq(url.scheme.view_of(), b"http") && !fx_eq(url.scheme.view_of(), b"https")) {
+        return false
+    };
+    let host = fx_canonical_domain(url.hostname.view_of());
+    if c.host_only {
+        if !fx_eq(host.view_of(), c.domain.view_of()) { return false }
+    } else if !fx_domain_match(host.view_of(), c.domain.view_of()) { return false };
+    let path = std.bytes.Bytes.new();
+    let ok = fx_decode_uri(url.pathname.view_of(), mut path);
+    let use_path = if ok { path.view_of() } else { url.pathname.view_of() };
+    if !fx_path_match(use_path, c.path.view_of()) { return false };
+    if c.secure && !fx_secure_url(url) { return false };
+    if fx_expired(c, now_ms) { return false };
+    true
+}
+
+fn fx_cookie_string(c: FCookie) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new();
+    if !c.key.is_empty() {
+        fx_pbs(mut out, c.key.view_of());
+        fx_pb(mut out, 61u8);
+        fx_pbs(mut out, c.value.view_of())
+    } else { fx_pbs(mut out, c.value.view_of()) };
+    out
+}
+
+fn fx_cookie_to_string(c: FCookie) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new();
+    let cs = fx_cookie_string(c);
+    fx_pbs(mut out, cs.view_of());
+    if c.has_expires {
+        fx_pbs(mut out, b"; Expires=");
+        fx_pbs(mut out, fx_format_date(c.expires_ms).view_of())
+    };
+    if c.has_max_age {
+        fx_pbs(mut out, b"; Max-Age=");
+        fx_add_i64(mut out, c.max_age)
+    };
+    if !c.domain.is_empty() && !c.host_only {
+        fx_pbs(mut out, b"; Domain=");
+        fx_pbs(mut out, c.domain.view_of())
+    };
+    if !c.path.is_empty() {
+        fx_pbs(mut out, b"; Path=");
+        fx_pbs(mut out, c.path.view_of())
+    };
+    if c.secure { fx_pbs(mut out, b"; Secure") };
+    if c.http_only { fx_pbs(mut out, b"; HttpOnly") };
+    if !c.same_site.is_empty() {
+        fx_pbs(mut out, b"; SameSite=");
+        if fx_eq(c.same_site.view_of(), b"lax") { fx_pbs(mut out, b"Lax") }
+        else if fx_eq(c.same_site.view_of(), b"strict") { fx_pbs(mut out, b"Strict") }
+        else if fx_eq(c.same_site.view_of(), b"none") { fx_pbs(mut out, b"None") }
+        else { fx_pbs(mut out, c.same_site.view_of()) }
+    };
+    for ext in c.extensions { fx_pbs(mut out, b"; "); fx_pbs(mut out, ext.view_of()) };
+    out
+}
+
+@overflow(wrap)
+fn fx_append_cookie_json(mut out: std.bytes.Bytes, c: FCookie, raw: bool) {
+    fx_pb(mut out, 123u8);
+    fx_add_lit(mut out, b"\"key\":");
+    fx_escape(mut out, c.key.view_of());
+    fx_add_lit(mut out, b",\"value\":");
+    fx_escape(mut out, c.value.view_of());
+    fx_add_lit(mut out, b",\"domain\":");
+    if c.domain.is_empty() { fx_add_lit(mut out, b"null") } else { fx_escape(mut out, c.domain.view_of()) };
+    fx_add_lit(mut out, b",\"path\":");
+    if c.path.is_empty() { fx_add_lit(mut out, b"null") } else { fx_escape(mut out, c.path.view_of()) };
+    fx_add_lit(mut out, b",\"secure\":");
+    fx_add_bool(mut out, c.secure);
+    fx_add_lit(mut out, b",\"httpOnly\":");
+    fx_add_bool(mut out, c.http_only);
+    fx_add_lit(mut out, b",\"hostOnly\":");
+    fx_add_bool(mut out, c.host_only);
+    fx_add_lit(mut out, b",\"pathIsDefault\":");
+    fx_add_bool(mut out, c.path_is_default);
+    fx_add_lit(mut out, b",\"sameSite\":");
+    if c.same_site.is_empty() { fx_add_lit(mut out, b"null") } else { fx_escape(mut out, c.same_site.view_of()) };
+    fx_add_lit(mut out, b",\"maxAge\":");
+    if c.has_max_age { fx_add_i64(mut out, c.max_age) } else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"expires\":");
+    if c.has_expires {
+        fx_escape(mut out, fx_format_iso(c.expires_ms).view_of());
+        fx_add_lit(mut out, b",\"expiresMs\":");
+        fx_add_i64(mut out, c.expires_ms);
+        fx_add_lit(mut out, b",\"expiresHttp\":");
+        fx_escape(mut out, fx_format_date(c.expires_ms).view_of())
+    } else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"extensions\":");
+    if c.extensions.len() == 0u64 { fx_add_lit(mut out, b"null") }
+    else {
+        fx_pb(mut out, 91u8);
+        let first = true;
+        for ext in c.extensions {
+            if !first { fx_pb(mut out, 44u8) };
+            fx_escape(mut out, ext.view_of());
+            first = false
+        };
+        fx_pb(mut out, 93u8)
+    };
+    fx_add_lit(mut out, b",\"cookieString\":");
+    fx_escape(mut out, fx_cookie_string(c).view_of());
+    if !raw {
+        fx_add_lit(mut out, b",\"toString\":");
+        fx_escape(mut out, fx_cookie_to_string(c).view_of())
+    };
+    fx_pb(mut out, 125u8)
+}
+
+@overflow(wrap)
+fn fx_split_lines(text: [u8]) -> Vec<std.bytes.Bytes> {
+    let result = Vec.new<std.bytes.Bytes>();
+    let start = 0u64;
+    let i = 0u64;
+    while i <= text.len() {
+        if i == text.len() || text[i] == 10u8 || text[i] == 13u8 {
+            if i > start { result.push(fx_bytes(text[start..i])) };
+            if i >= text.len() { break };
+            while i < text.len() && (text[i] == 10u8 || text[i] == 13u8) { i = i + 1u64 };
+            start = i
+        } else { i = i + 1u64 }
+    };
+    result
+}
+
+@overflow(wrap)
+fn fx_store_lines(lines_text: [u8], set_url: FU, now_ms: u64) -> Vec<FCookie> {
+    let jar = Vec.new<FCookie>();
+    let lines = fx_split_lines(lines_text);
+    for line in lines {
+        let c = fx_empty_cookie();
+        if fx_store_cookie(line.view_of(), set_url, now_ms, mut c) {
+            let found = jar.len();
+            let idx = 0u64;
+            while idx < jar.len() {
+                if fx_eq(jar[idx].domain.view_of(), c.domain.view_of()) &&
+                   fx_eq(jar[idx].path.view_of(), c.path.view_of()) &&
+                   fx_eq(jar[idx].key.view_of(), c.key.view_of()) {
+                    found = idx;
+                    break
+                };
+                idx = idx + 1u64
+            };
+            if found < jar.len() {
+                std.mem.replace(mut jar[found], move c)
+            } else {
+                jar.push(move c)
+            }
+        }
+    };
+    jar
+}
+
+@export("cookie_parse")
+pub fn fx_export_cookie_parse(mut ws: [u8], line: [u8]) -> u64 {
+    let c = fx_empty_cookie();
+    if !fx_cookie_parse(line, mut c) { return 0u64 };
+    let out = std.bytes.Bytes.new();
+    fx_append_cookie_json(mut out, c, true);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_store")
+pub fn fx_export_cookie_store(mut ws: [u8], line: [u8], url_text: [u8], now_ms: u64) -> u64 {
+    let u = fx_url_parse(url_text);
+    let c = fx_empty_cookie();
+    if !fx_store_cookie(line, u, now_ms, mut c) { return 0u64 };
+    let out = std.bytes.Bytes.new();
+    fx_append_cookie_json(mut out, c, false);
+    fx_emit(mut ws, out.view_of())
+}
+
+@overflow(wrap)
+fn fx_header(lines_text: [u8], set_url: FU, request_url: FU, now_ms: u64) -> std.bytes.Bytes {
+    let jar = fx_store_lines(lines_text, set_url, now_ms);
+    let picked = Vec.new<u64>();
+    for i in 0..jar.len() {
+        if fx_request_matches(jar[i], request_url, now_ms) { picked.push(i) }
+    };
+    let n = picked.len();
+    let idx = 0u64;
+    while idx < n {
+        let j = idx + 1u64;
+        while j < n {
+            let a = picked[idx];
+            let b = picked[j];
+            if jar[b].path.len() > jar[a].path.len() {
+                std.mem.replace(mut picked[idx], move b);
+                std.mem.replace(mut picked[j], move a)
+            };
+            j = j + 1u64
+        };
+        idx = idx + 1u64
+    };
+    let out = std.bytes.Bytes.new();
+    let first = true;
+    for i in picked {
+        if !first { fx_pbs(mut out, b"; ") };
+        fx_pbs(mut out, fx_cookie_string(jar[i]).view_of());
+        first = false
+    };
+    out
+}
+
+@export("cookie_header")
+pub fn fx_export_cookie_header(mut ws: [u8], lines: [u8], set_url: [u8],
+    request_url: [u8], now_ms: u64) -> u64 {
+    let su = fx_url_parse(set_url);
+    let ru = fx_url_parse(request_url);
+    let out = fx_header(lines, su, ru, now_ms);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_header_single")
+pub fn fx_export_cookie_header_single(mut ws: [u8], lines: [u8], url_text: [u8], now_ms: u64) -> u64 {
+    let u = fx_url_parse(url_text);
+    let out = fx_header(lines, u, u, now_ms);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_all")
+pub fn fx_export_cookie_all(mut ws: [u8], lines: [u8], set_url: [u8], now_ms: u64) -> u64 {
+    let su = fx_url_parse(set_url);
+    let jar = fx_store_lines(lines, su, now_ms);
+    let out = std.bytes.Bytes.new();
+    fx_pb(mut out, 91u8);
+    let first = true;
+    for c in jar {
+        let alive = if c.has_max_age { c.max_age > 0i64 }
+            else if c.has_expires { c.expires_ms > now_ms.to_i64() } else { true };
+        if alive {
+            if !first { fx_pb(mut out, 44u8) };
+            fx_append_cookie_json(mut out, c, false);
+            first = false
+        }
+    };
+    fx_pb(mut out, 93u8);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_domain_match")
+pub fn fx_export_cookie_domain_match(host: [u8], domain: [u8]) -> bool {
+    fx_domain_match(host, domain)
+}
+
+@export("cookie_path_match")
+pub fn fx_export_cookie_path_match(request_path: [u8], cookie_path: [u8]) -> bool {
+    fx_path_match(request_path, cookie_path)
+}
+
+@export("cookie_cookie_string")
+pub fn fx_export_cookie_cookie_string(mut ws: [u8], line: [u8]) -> u64 {
+    let c = fx_empty_cookie();
+    if !fx_cookie_parse(line, mut c) { return 0u64 };
+    let out = fx_cookie_string(c);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_to_string")
+pub fn fx_export_cookie_to_string(mut ws: [u8], line: [u8], url_text: [u8], now_ms: u64) -> u64 {
+    let u = fx_url_parse(url_text);
+    let c = fx_empty_cookie();
+    if !fx_store_cookie(line, u, now_ms, mut c) { return 0u64 };
+    let out = fx_cookie_to_string(c);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_secure_url")
+pub fn fx_export_cookie_secure_url(url_text: [u8]) -> bool {
+    let u = fx_url_parse(url_text);
+    fx_secure_url(u)
+}
+
+@overflow(wrap)
+fn fx_next_cp(s: [u8], i: u64) -> (u64, u64) {
+    let b = s[i].to_u64();
+    if b < 128u64 { return (b, 1u64) };
+    if b >= 194u64 && b <= 223u64 && i + 1u64 < s.len() {
+        let cp = ((b - 192u64) << 6u64) + (s[i + 1u64].to_u64() - 128u64);
+        return (cp, 2u64)
+    };
+    if b >= 224u64 && b <= 239u64 && i + 2u64 < s.len() {
+        let cp = ((b - 224u64) << 12u64) + ((s[i + 1u64].to_u64() - 128u64) << 6u64) +
+            (s[i + 2u64].to_u64() - 128u64);
+        return (cp, 3u64)
+    };
+    if b >= 240u64 && b <= 247u64 && i + 3u64 < s.len() {
+        let cp = ((b - 240u64) << 18u64) + ((s[i + 1u64].to_u64() - 128u64) << 12u64) +
+            ((s[i + 2u64].to_u64() - 128u64) << 6u64) + (s[i + 3u64].to_u64() - 128u64);
+        return (cp, 4u64)
+    };
+    (b, 1u64)
+}
+
+fn fx_space_cp(c: u64) -> bool {
+    (c >= 9u64 && c <= 13u64) || c == 32u64 || c == 160u64 || c == 5760u64 ||
+        (c >= 8192u64 && c <= 8202u64) || c == 8232u64 || c == 8233u64 || c == 8239u64 ||
+        c == 8287u64 || c == 12288u64 || c == 65279u64
+}
+
+fn fx_token_byte(c: u64) -> bool {
+    (c >= 48u64 && c <= 57u64) || (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64) ||
+        c == 33u64 || (c >= 35u64 && c <= 39u64) || c == 42u64 || c == 43u64 || c == 45u64 ||
+        c == 46u64 || (c >= 94u64 && c <= 96u64) || c == 124u64 || c == 126u64
+}
+
+fn fx_find_comma(s: [u8], from: u64) -> u64 {
+    let i = from;
+    while i < s.len() {
+        if s[i] == 44u8 { return i };
+        i = i + 1u64
+    };
+    s.len()
+}
+
+@export("cookie_split_combined")
+pub fn fx_export_cookie_split_combined(mut ws: [u8], field: [u8]) -> u64 {
+    let out = std.bytes.Bytes.new();
+    let n = field.len();
+    let first = 0u64;
+    let comma = fx_find_comma(field, 0u64);
+    let name = 0u64;
+    let i = 0u64;
+    let emitted = false;
+    while i < n {
+        if i <= comma { i = i + 1u64; continue };
+        let cpw = fx_next_cp(field, i);
+        let cp = cpw.0;
+        let width = cpw.1;
+        if cp == 44u64 {
+            comma = i; name = 0u64; i = i + width
+        } else if name == 0u64 && fx_space_cp(cp) {
+            i = i + width
+        } else if fx_token_byte(cp) {
+            if name == 0u64 { name = i };
+            i = i + width
+        } else {
+            let split = cp == 61u64 && name != 0u64;
+            if split && comma > first && comma - first <= FX_MAX_LINE {
+                if emitted { fx_pb(mut out, 10u8) };
+                fx_pbs(mut out, field[first..comma]);
+                emitted = true
+            };
+            let next = fx_find_comma(field, i + width);
+            if split { first = name };
+            comma = next; name = 0u64; i = i + width
+        }
+    };
+    if n > first && n - first <= FX_MAX_LINE {
+        if emitted { fx_pb(mut out, 10u8) };
+        fx_pbs(mut out, field[first..n])
+    };
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_default_path")
+pub fn fx_export_cookie_default_path(mut ws: [u8], path: [u8]) -> u64 {
+    let out = fx_default_path(path);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_canonical_domain")
+pub fn fx_export_cookie_canonical_domain(mut ws: [u8], domain: [u8]) -> u64 {
+    let out = fx_canonical_domain(domain);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("cookie_date_ms")
+pub fn fx_export_cookie_date_ms(date: [u8]) -> i64 {
+    let ok = false;
+    let ms = fx_parse_date(date, mut ok);
+    if ok { ms } else { -1i64 }
+}
+
+@export("cookie_format_date")
+pub fn fx_export_cookie_format_date(mut ws: [u8], ms: i64) -> u64 {
+    let out = fx_format_date(ms);
+    fx_emit(mut ws, out.view_of())
+}
+
+// ---- Auth / OAuth return --------------------------------------------------
+
+@derive(Copy)
+struct FTarget {
+    request: [u8],
+    scheme: [u8],
+    host: [u8],
+    path: [u8],
+}
+
+struct FExpected {
+    scheme: std.bytes.Bytes,
+    callback_host: std.bytes.Bytes,
+    callback_path: std.bytes.Bytes,
+    provider: std.bytes.Bytes,
+    redirect: std.bytes.Bytes,
+    has_redirect: bool,
+    state: std.bytes.Bytes,
+    has_state: bool,
+    client: std.bytes.Bytes,
+    has_client: bool,
+    challenge: std.bytes.Bytes,
+    has_challenge: bool,
+    needs_code: bool,
+}
+
+struct FEval {
+    value: std.bytes.Bytes,
+    formatted: bool,
+    problem: std.bytes.Bytes,
+}
+
+fn fx_has_word(s: [u8], word: [u8]) -> bool {
+    let n = s.len();
+    let start = 0u64;
+    let i = 0u64;
+    while i <= n {
+        let sep = i == n;
+        if !sep {
+            let cpw = fx_next_cp(s, i);
+            if fx_space_cp(cpw.0) { sep = true } else { i = i + cpw.1; continue }
+        };
+        if sep {
+            if i > start && fx_eq(s[start..i], word) { return true };
+            if i == n { break };
+            let cpw2 = fx_next_cp(s, i);
+            start = i + cpw2.1;
+            i = start
+        }
+    };
+    false
+}
+
+@overflow(wrap)
+fn fx_trim_space_span(s: [u8]) -> u64 {
+    let n = s.len();
+    let first = n;
+    let last = 0u64;
+    let i = 0u64;
+    while i < n {
+        let cpw = fx_next_cp(s, i);
+        if !fx_space_cp(cpw.0) {
+            if first == n { first = i };
+            last = i + cpw.1
+        };
+        i = i + cpw.1
+    };
+    if first >= last { (0u64 << 32u64) | 0u64 } else { (first << 32u64) | (last & 4294967295u64) }
+}
+
+fn fx_make_expected(t: FTarget) -> FExpected {
+    let req = fx_url_parse(t.request);
+    let provider = if req.valid { fx_copy(req.origin) } else { fx_bytes(b"null") };
+    let redirect = std.bytes.Bytes.new();
+    let state = std.bytes.Bytes.new();
+    let client = std.bytes.Bytes.new();
+    let challenge = std.bytes.Bytes.new();
+    let response_type = std.bytes.Bytes.new();
+    let has_redirect = false;
+    let has_state = false;
+    let has_client = false;
+    let has_challenge = false;
+    if req.valid {
+        has_redirect = fx_url_count(req, b"redirect_uri") != 0u64;
+        let ok = false;
+        let v = fx_url_first(req, b"redirect_uri", mut ok);
+        if ok { redirect = v };
+        has_state = fx_url_count(req, b"state") != 0u64;
+        let ok2 = false;
+        let v2 = fx_url_first(req, b"state", mut ok2);
+        if ok2 { state = v2 };
+        has_client = fx_url_count(req, b"client_id") != 0u64;
+        let ok3 = false;
+        let v3 = fx_url_first(req, b"client_id", mut ok3);
+        if ok3 { client = v3 };
+        has_challenge = fx_url_count(req, b"code_challenge") != 0u64;
+        let ok4 = false;
+        let v4 = fx_url_first(req, b"code_challenge", mut ok4);
+        if ok4 { challenge = v4 };
+        let ok5 = false;
+        let v5 = fx_url_first(req, b"response_type", mut ok5);
+        if ok5 { response_type = v5 }
+    };
+    FExpected {
+        scheme: fx_bytes(t.scheme),
+        callback_host: fx_bytes(t.host),
+        callback_path: fx_bytes(t.path),
+        provider: provider,
+        redirect: redirect,
+        has_redirect: has_redirect,
+        state: state,
+        has_state: has_state,
+        client: client,
+        has_client: has_client,
+        challenge: challenge,
+        has_challenge: has_challenge,
+        needs_code: fx_has_word(response_type.view_of(), b"code"),
+    }
+}
+
+fn fx_same_field(u: FU, key: [u8], expected_value: [u8], expected_present: bool) -> bool {
+    let ok = false;
+    let v = fx_url_first(u, key, mut ok);
+    if ok { expected_present && fx_eq(v.view_of(), expected_value) }
+    else { !expected_present }
+}
+
+fn fx_field_nonempty(u: FU, key: [u8]) -> bool {
+    let ok = false;
+    let v = fx_url_first(u, key, mut ok);
+    if !ok { return false };
+    let sp = fx_trim_space_span(v.view_of());
+    fx_s(sp) < fx_e(sp)
+}
+
+fn fx_response_field_name(i: u64) -> [u8] {
+    if i == 0u64 { b"code" }
+    else if i == 1u64 { b"state" }
+    else if i == 2u64 { b"error" }
+    else if i == 3u64 { b"error_description" }
+    else if i == 4u64 { b"error_uri" }
+    else if i == 5u64 { b"iss" }
+    else { b"session_state" }
+}
+
+fn fx_registered_route(redirect: std.bytes.Bytes, u: FU) -> bool {
+    if redirect.is_empty() { return true };
+    let expected = fx_url_parse(redirect.view_of());
+    if !expected.valid { return false };
+    if !fx_eq(expected.protocol.view_of(), u.protocol.view_of()) ||
+       !fx_eq(expected.host.view_of(), u.host.view_of()) ||
+       !fx_eq(expected.pathname.view_of(), u.pathname.view_of()) { return false };
+    let ep = fx_parse_params(expected.query.view_of());
+    let up = fx_parse_params(u.query.view_of());
+    let i = 0u64;
+    while i < ep.len() {
+        let name = ep[i].k.view_of();
+        let seen = false;
+        let s = 0u64;
+        while s < i {
+            if fx_eq(ep[s].k.view_of(), name) { seen = true; break };
+            s = s + 1u64
+        };
+        if !seen {
+            let want_count = 0u64;
+            for p in ep { if fx_eq(p.k.view_of(), name) { want_count = want_count + 1u64 } };
+            let got_count = 0u64;
+            for p in up { if fx_eq(p.k.view_of(), name) { got_count = got_count + 1u64 } };
+            if want_count != got_count { return false };
+            let pi = 0u64;
+            let qi = 0u64;
+            while pi < ep.len() {
+                while pi < ep.len() && !fx_eq(ep[pi].k.view_of(), name) { pi = pi + 1u64 };
+                if pi >= ep.len() { break };
+                while qi < up.len() && !fx_eq(up[qi].k.view_of(), name) { qi = qi + 1u64 };
+                if qi >= up.len() { return false };
+                if !fx_eq(ep[pi].v.view_of(), up[qi].v.view_of()) { return false };
+                pi = pi + 1u64;
+                qi = qi + 1u64
+            }
+        };
+        i = i + 1u64
+    };
+    true
+}
+
+fn fx_matches_route(expected: FExpected, u: FU) -> bool {
+    let scheme_ok = false;
+    if u.valid && u.protocol.len() == expected.scheme.len() + 1u64 {
+        if u.protocol.view_of()[expected.scheme.len()] == 58u8 {
+            scheme_ok = true;
+            for i in 0..expected.scheme.len() {
+                let c = expected.scheme.view_of()[i];
+                let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c };
+                if u.protocol.view_of()[i] != lc { scheme_ok = false; break }
+            }
+        }
+    };
+    let host_ok = if expected.callback_host.is_empty() { true }
+        else {
+            let lh = fx_lower(expected.callback_host.view_of());
+            fx_eq(u.host.view_of(), lh.view_of()) &&
+                fx_eq(u.pathname.view_of(), expected.callback_path.view_of())
+        };
+    scheme_ok && host_ok && fx_registered_route(expected.redirect, u)
+}
+
+fn fx_response_problem(expected: FExpected, u: FU) -> [u8] {
+    let states = fx_url_count(u, b"state");
+    let codes = fx_url_count(u, b"code");
+    let errors = fx_url_count(u, b"error");
+    if states > 1u64 || codes > 1u64 || errors > 1u64 || (codes != 0u64 && errors != 0u64) {
+        b"ambiguous"
+    } else if expected.has_state && states == 0u64 {
+        b"incomplete"
+    } else if expected.has_state && !fx_same_field(u, b"state", expected.state.view_of(), true) {
+        b"stale"
+    } else if expected.needs_code && !fx_field_nonempty(u, b"code") && !fx_field_nonempty(u, b"error") {
+        b"incomplete"
+    } else { b"" }
+}
+
+fn fx_check_problem(expected: FExpected, u: FU) -> [u8] {
+    if expected.scheme.is_empty() || !u.valid || fx_has_credentials(u) {
+        b"format"
+    } else if fx_is_web_url(u) && fx_url_count(u, b"code") == 0u64 &&
+        fx_url_count(u, b"error") == 0u64 &&
+        (fx_url_count(u, b"redirect_uri") != 0u64 || fx_url_count(u, b"code_challenge") != 0u64) {
+        b"page"
+    } else if !fx_matches_route(expected, u) {
+        b"route"
+    } else { fx_response_problem(expected, u) }
+}
+
+fn fx_repeated(u: FU) -> bool {
+    if fx_url_count(u, b"redirect_uri") > 1u64 || fx_url_count(u, b"client_id") > 1u64 ||
+       fx_url_count(u, b"code_challenge") > 1u64 { return true };
+    for i in 0..7u64 {
+        if fx_url_count(u, fx_response_field_name(i)) > 1u64 { return true }
+    };
+    false
+}
+
+fn fx_conflicts(u: FU, field: [u8], expected_value: [u8], expected_present: bool) -> bool {
+    fx_url_count(u, field) != 0u64 && !fx_same_field(u, field, expected_value, expected_present)
+}
+
+fn fx_eval_result(value: std.bytes.Bytes, formatted: bool, problem: [u8]) -> FEval {
+    FEval { value: fx_copy(value), formatted: formatted, problem: fx_bytes(problem) }
+}
+
+fn fx_eval(expected: FExpected, input: [u8], format_mode: bool) -> FEval {
+    let result_value = fx_bytes(input);
+    let ok_text = input.len() > 0u64 && (!format_mode || fx_valid_formatted_text(input));
+    let parsed = if ok_text { fx_url_parse(input) } else { fx_url_empty() };
+    if !format_mode {
+        let p = fx_check_problem(expected, parsed);
+        let value = if parsed.valid { fx_copy(parsed.href) } else { fx_copy(result_value) };
+        return fx_eval_result(value, false, p)
+    };
+    if !parsed.valid || fx_has_credentials(parsed) {
+        return fx_eval_result(result_value, false, b"format")
+    };
+    let origin_ok = fx_eq(parsed.origin.view_of(), expected.provider.view_of());
+    if !origin_ok || !expected.needs_code || !expected.has_redirect || !expected.has_state ||
+       fx_url_count(parsed, b"redirect_uri") == 0u64 || !fx_is_web_url(parsed) {
+        let p = fx_check_problem(expected, parsed);
+        let value = fx_copy(parsed.href);
+        return fx_eval_result(value, false, p)
+    };
+    if fx_repeated(parsed) { return fx_eval_result(result_value, false, b"ambiguous") };
+    if fx_conflicts(parsed, b"client_id", expected.client.view_of(), expected.has_client) {
+        return fx_eval_result(result_value, false, b"route")
+    };
+    if fx_conflicts(parsed, b"state", expected.state.view_of(), expected.has_state) ||
+       fx_conflicts(parsed, b"code_challenge", expected.challenge.view_of(), expected.has_challenge) {
+        return fx_eval_result(result_value, false, b"stale")
+    };
+    let has_result = fx_url_count(parsed, b"code") != 0u64 || fx_url_count(parsed, b"error") != 0u64;
+    let page = !has_result && fx_url_count(parsed, b"state") != 0u64;
+    let nested = !fx_same_field(parsed, b"redirect_uri", expected.redirect.view_of(), expected.has_redirect);
+    if nested && has_result { return fx_eval_result(result_value, false, b"ambiguous") };
+    let ok_redirect = false;
+    let redirect_val = fx_url_first(parsed, b"redirect_uri", mut ok_redirect);
+    let target = fx_url_parse(redirect_val.view_of());
+    if !target.valid {
+        if nested { return fx_eval_result(result_value, false, b"format") }
+        else { return fx_eval_result(result_value, false, b"route") }
+    };
+    let resolved = if !nested {
+        let target_params = fx_parse_params(target.query.view_of());
+        for i in 0..7u64 {
+            let field = fx_response_field_name(i);
+            if (has_result || fx_eq(field, b"state")) && fx_url_count(parsed, field) != 0u64 {
+                let okf = false;
+                let fv = fx_url_first(parsed, field, mut okf);
+                let k = fx_bytes(field);
+                target_params.push(FPair { k: k, v: fv })
+            }
+        };
+        fx_url_with_query(target, target_params)
+    } else { target };
+    let p = fx_check_problem(expected, resolved);
+    if p.len() == 0u64 || (!nested && fx_eq(p, b"incomplete")) {
+        let value = fx_copy(resolved.href);
+        if !nested && page { return fx_eval_result(value, true, b"page") };
+        return fx_eval_result(value, true, p)
+    } else {
+        fx_eval_result(result_value, false, p)
+    }
+}
+
+fn fx_encoded_scheme_prefix(s: [u8]) -> bool {
+    let n = s.len();
+    if n < 4u64 { return false };
+    let c0 = fx_lower_u8(s[0]);
+    if !(c0 >= 97u8 && c0 <= 122u8) { return false };
+    let pct = fx_find_byte(s, 1u64, 37u8);
+    if pct + 2u64 >= n { return false };
+    let i = 1u64;
+    while i < pct {
+        let c = s[i];
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 43u8 || c == 46u8 || c == 45u8;
+        if !ok { return false };
+        i = i + 1u64
+    };
+    s[pct + 1u64] == 51u8 && fx_lower_u8(s[pct + 2u64]) == 97u8
+}
+
+@overflow(wrap)
+fn fx_find_sub(data: [u8], from: u64, needle: [u8]) -> u64 {
+    let n = needle.len();
+    if n == 0u64 { return if from <= data.len() { from } else { data.len() } };
+    let i = from;
+    while i + n <= data.len() {
+        if fx_eq(data[i..i + n], needle) { return i };
+        i = i + 1u64
+    };
+    data.len()
+}
+
+@overflow(wrap)
+fn fx_clean_return_link(input: [u8]) -> std.bytes.Bytes {
+    let sp = fx_trim_space_span(input);
+    let t0 = fx_bytes(input[fx_s(sp)..fx_e(sp)]);
+    let tv0 = t0.view_of();
+    let trimmed = if tv0.len() >= 3u64 {
+        let angle_ok = tv0[0] == 60u8 && tv0[tv0.len() - 1u64] == 62u8 &&
+            fx_find_byte(tv0[1..tv0.len() - 1u64], 0u64, 60u8) >= tv0.len() - 2u64 &&
+            fx_find_byte(tv0[1..tv0.len() - 1u64], 0u64, 62u8) >= tv0.len() - 2u64;
+        let quote_ok = tv0[0] == 34u8 && tv0[tv0.len() - 1u64] == 34u8 &&
+            fx_find_byte(tv0[1..tv0.len() - 1u64], 0u64, 34u8) >= tv0.len() - 2u64;
+        if angle_ok || quote_ok { fx_bytes(tv0[1u64..tv0.len() - 1u64]) } else { fx_copy(t0) }
+    } else { fx_copy(t0) };
+    let enc = fx_encoded_scheme_prefix(trimmed.view_of());
+    let decoded = if enc {
+        let out = std.bytes.Bytes.new();
+        if fx_decode_component(trimmed.view_of(), mut out) { out } else { fx_copy(trimmed) }
+    } else { fx_copy(trimmed) };
+    let n = decoded.len();
+    let dv = decoded.view_of();
+    let hash = fx_find_byte(dv, 0u64, 35u8);
+    if hash >= n { return decoded };
+    let directive = fx_find_sub(dv, hash + 1u64, b":~:text=");
+    if directive >= n { return decoded };
+    let end = if directive == hash + 1u64 { hash } else { directive };
+    fx_bytes(dv[0..end])
+}
+
+fn fx_valid_formatted_text(s: [u8]) -> bool {
+    let i = 0u64;
+    while i < s.len() {
+        let cpw = fx_next_cp(s, i);
+        if cpw.0 <= 31u64 || fx_space_cp(cpw.0) { return false };
+        if cpw.0 == 37u64 {
+            if !(i + 2u64 < s.len() && fx_hex_value(s[i + 1u64]) < 16u8 &&
+                 fx_hex_value(s[i + 2u64]) < 16u8) { return false }
+        };
+        i = i + cpw.1
+    };
+    true
+}
+
+@export("auth_parse_url")
+pub fn fx_export_auth_parse_url(mut ws: [u8], url_text: [u8]) -> u64 {
+    let u = fx_url_parse(url_text);
+    let out = std.bytes.Bytes.new();
+    if !u.valid {
+        fx_add_lit(mut out, b"{\"valid\":false}");
+        return fx_emit(mut ws, out.view_of())
+    };
+    fx_add_lit(mut out, b"{\"valid\":true,\"protocol\":");
+    fx_escape(mut out, u.protocol.view_of());
+    fx_add_lit(mut out, b",\"scheme\":");
+    fx_escape(mut out, u.scheme.view_of());
+    fx_add_lit(mut out, b",\"host\":");
+    fx_escape(mut out, u.host.view_of());
+    fx_add_lit(mut out, b",\"hostname\":");
+    fx_escape(mut out, u.hostname.view_of());
+    fx_add_lit(mut out, b",\"port\":");
+    fx_escape(mut out, u.port.view_of());
+    fx_add_lit(mut out, b",\"pathname\":");
+    fx_escape(mut out, u.pathname.view_of());
+    fx_add_lit(mut out, b",\"query\":");
+    fx_escape(mut out, u.query.view_of());
+    fx_add_lit(mut out, b",\"fragment\":");
+    fx_escape(mut out, u.fragment.view_of());
+    fx_add_lit(mut out, b",\"origin\":");
+    fx_escape(mut out, u.origin.view_of());
+    fx_add_lit(mut out, b",\"username\":");
+    fx_escape(mut out, u.username.view_of());
+    fx_add_lit(mut out, b",\"password\":");
+    fx_escape(mut out, u.password.view_of());
+    fx_add_lit(mut out, b",\"href\":");
+    fx_escape(mut out, u.href.view_of());
+    fx_pb(mut out, 125u8);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("auth_scheme_matches")
+pub fn fx_export_auth_scheme_matches(url_text: [u8], scheme: [u8]) -> bool {
+    let u = fx_url_parse(url_text);
+    if !u.valid { return false };
+    let expected = fx_lower(scheme);
+    let ev = expected.view_of();
+    let trimmed_len = if ev.len() > 0u64 && ev[ev.len() - 1u64] == 58u8 {
+        ev.len() - 1u64
+    } else { ev.len() };
+    if u.scheme.len() != trimmed_len { return false };
+    for i in 0..trimmed_len { if u.scheme.view_of()[i] != ev[i] { return false } };
+    true
+}
+
+@export("auth_host_matches")
+pub fn fx_export_auth_host_matches(url_text: [u8], host: [u8]) -> bool {
+    let u = fx_url_parse(url_text);
+    if !u.valid { return false };
+    let lh = fx_lower(host);
+    fx_eq(u.host.view_of(), lh.view_of())
+}
+
+@export("auth_param")
+pub fn fx_export_auth_param(mut ws: [u8], url_text: [u8], key: [u8]) -> u64 {
+    let u = fx_url_parse(url_text);
+    if !u.valid { return 0u64 };
+    let ok = false;
+    let v = fx_url_first(u, key, mut ok);
+    if !ok { return 0u64 };
+    fx_emit(mut ws, v.view_of())
+}
+
+@export("auth_param_count")
+pub fn fx_export_auth_param_count(url_text: [u8], key: [u8]) -> u64 {
+    let u = fx_url_parse(url_text);
+    if !u.valid { return 0u64 };
+    fx_url_count(u, key)
+}
+
+@export("auth_state")
+pub fn fx_export_auth_state(mut ws: [u8], url_text: [u8]) -> u64 {
+    fx_export_auth_param(mut ws, url_text, b"state")
+}
+
+@export("auth_code")
+pub fn fx_export_auth_code(mut ws: [u8], url_text: [u8]) -> u64 {
+    fx_export_auth_param(mut ws, url_text, b"code")
+}
+
+@export("auth_error")
+pub fn fx_export_auth_error(mut ws: [u8], url_text: [u8]) -> u64 {
+    fx_export_auth_param(mut ws, url_text, b"error")
+}
+
+@export("auth_expectation")
+pub fn fx_export_auth_expectation(mut ws: [u8], request: [u8], scheme: [u8],
+    host: [u8], path: [u8]) -> u64 {
+    let t = FTarget { request: request, scheme: scheme, host: host, path: path };
+    let e = fx_make_expected(t);
+    let out = std.bytes.Bytes.new();
+    fx_add_lit(mut out, b"{\"callback\":{\"scheme\":");
+    fx_escape(mut out, e.scheme.view_of());
+    if !e.callback_host.is_empty() {
+        fx_add_lit(mut out, b",\"host\":");
+        fx_escape(mut out, e.callback_host.view_of())
+    };
+    if !e.callback_path.is_empty() {
+        fx_add_lit(mut out, b",\"path\":");
+        fx_escape(mut out, e.callback_path.view_of())
+    };
+    fx_add_lit(mut out, b"},\"provider\":");
+    fx_escape(mut out, e.provider.view_of());
+    fx_add_lit(mut out, b",\"redirect\":");
+    if e.has_redirect { fx_escape(mut out, e.redirect.view_of()) }
+    else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"state\":");
+    if e.has_state { fx_escape(mut out, e.state.view_of()) }
+    else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"client\":");
+    if e.has_client { fx_escape(mut out, e.client.view_of()) }
+    else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"challenge\":");
+    if e.has_challenge { fx_escape(mut out, e.challenge.view_of()) }
+    else { fx_add_lit(mut out, b"null") };
+    fx_add_lit(mut out, b",\"needsCode\":");
+    fx_add_bool(mut out, e.needs_code);
+    fx_pb(mut out, 125u8);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("auth_return_address")
+pub fn fx_export_auth_return_address(mut ws: [u8], request: [u8], scheme: [u8],
+    host: [u8], path: [u8]) -> u64 {
+    let t = FTarget { request: request, scheme: scheme, host: host, path: path };
+    let e = fx_make_expected(t);
+    let scheme_lower = fx_lower(e.scheme.view_of());
+    if !e.redirect.is_empty() {
+        let parsed = fx_url_parse(e.redirect.view_of());
+        if parsed.valid && parsed.protocol.len() == scheme_lower.len() + 1u64 {
+            let matchp = parsed.protocol.view_of()[scheme_lower.len()] == 58u8;
+            if matchp {
+                for i in 0..scheme_lower.len() {
+                    if parsed.protocol.view_of()[i] != scheme_lower.view_of()[i] { matchp = false }
+                }
+            };
+            if matchp {
+                let out = std.bytes.Bytes.new();
+                fx_pbs(mut out, parsed.protocol.view_of());
+                if !parsed.host.is_empty() {
+                    fx_pbs(mut out, b"//");
+                    fx_pbs(mut out, parsed.host.view_of())
+                };
+                fx_pbs(mut out, parsed.pathname.view_of());
+                return fx_emit(mut ws, out.view_of())
+            }
+        }
+    };
+    let out2 = std.bytes.Bytes.new();
+    fx_pbs(mut out2, e.scheme.view_of());
+    fx_pb(mut out2, 58u8);
+    if !e.callback_host.is_empty() {
+        fx_pbs(mut out2, b"//");
+        fx_pbs(mut out2, e.callback_host.view_of());
+        if !e.callback_path.is_empty() { fx_pbs(mut out2, e.callback_path.view_of()) }
+    };
+    fx_emit(mut ws, out2.view_of())
+}
+
+@export("auth_clean_return_link")
+pub fn fx_export_auth_clean_return_link(mut ws: [u8], text: [u8]) -> u64 {
+    let out = fx_clean_return_link(text);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("auth_read_auth_return")
+pub fn fx_export_auth_read_auth_return(mut ws: [u8], request: [u8], scheme: [u8],
+    host: [u8], path: [u8], text: [u8]) -> u64 {
+    let t = FTarget { request: request, scheme: scheme, host: host, path: path };
+    let e = fx_make_expected(t);
+    let cleaned = fx_clean_return_link(text);
+    let r = fx_eval(e, cleaned.view_of(), true);
+    let out = std.bytes.Bytes.new();
+    if r.problem.is_empty() {
+        fx_add_lit(mut out, b"{\"url\":");
+        fx_escape(mut out, r.value.view_of());
+        fx_pb(mut out, 125u8)
+    } else {
+        fx_add_lit(mut out, b"{\"problem\":");
+        fx_escape(mut out, r.problem.view_of());
+        fx_pb(mut out, 125u8)
+    };
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("auth_format_return_link")
+pub fn fx_export_auth_format_return_link(mut ws: [u8], request: [u8], scheme: [u8],
+    host: [u8], path: [u8], text: [u8]) -> u64 {
+    let t = FTarget { request: request, scheme: scheme, host: host, path: path };
+    let e = fx_make_expected(t);
+    let cleaned = fx_clean_return_link(text);
+    let r = fx_eval(e, cleaned.view_of(), true);
+    let out = std.bytes.Bytes.new();
+    fx_add_lit(mut out, b"{\"value\":");
+    fx_escape(mut out, r.value.view_of());
+    fx_add_lit(mut out, b",\"formatted\":");
+    fx_add_bool(mut out, r.formatted);
+    if !r.problem.is_empty() {
+        fx_add_lit(mut out, b",\"problem\":");
+        fx_escape(mut out, r.problem.view_of())
+    };
+    fx_pb(mut out, 125u8);
+    fx_emit(mut ws, out.view_of())
+}
+
+@export("auth_matches_callback")
+pub fn fx_export_auth_matches_callback(request: [u8], scheme: [u8], host: [u8],
+    path: [u8], value: [u8]) -> bool {
+    let t = FTarget { request: request, scheme: scheme, host: host, path: path };
+    let e = fx_make_expected(t);
+    let r = fx_eval(e, value, false);
+    r.problem.is_empty()
+}
+
+@export("auth_can_open")
+pub fn fx_export_auth_can_open(destination: [u8], auth: bool, scheme: [u8]) -> bool {
+    let u = fx_url_parse(destination);
+    fx_is_web_url(u) && !fx_has_credentials(u) && (!auth || scheme.len() > 0u64)
+}
+
+@export("auth_correction")
+pub fn fx_export_auth_correction(mut ws: [u8], problem: [u8], formatted: bool) -> u64 {
+    if fx_eq(problem, b"page") {
+        if formatted {
+            return fx_emit(mut ws, "This matches your sign-in, but the provider hasn’t included the authorization code. A link to the sign-in page cannot complete the return.")
+        } else {
+            return fx_emit(mut ws, "This is the sign-in page. It has no authorization result to give the app.")
+        }
+    } else if fx_eq(problem, b"stale") {
+        return fx_emit(mut ws, "This link belongs to a different sign-in attempt. Use the tab opened by this prompt, or choose Open again.")
+    } else if fx_eq(problem, b"route") {
+        return fx_emit(mut ws, "This link has a different destination. Check that you copied the link back to this app.")
+    } else if fx_eq(problem, b"incomplete") {
+        return fx_emit(mut ws, "The link is incomplete. Finish signing in and copy the entire return link.")
+    } else if fx_eq(problem, b"ambiguous") {
+        return fx_emit(mut ws, "This link contains conflicting sign-in results. Copy a single return link.")
+    };
+    fx_emit(mut ws, "Paste the complete link from the return button.")
+}

@@ -54,8 +54,18 @@ fn pixel(mut ws: [u8], at: u64, rgba: u64) needs { Host } {
 fn solid_row(mut ws: [u8], start: u64, count: u64, rgba: u64) needs { Host }
     requires start <= ws.len && ws.len - start >= count * 4u64 {
     let value = (rgba & 4294967295u64).to_u32()
-    for i in 0..count {
-        std.bytes.store_u32_le_slice(mut ws, start + i * 4u64, value)
+    let lanes = std.simd.u32x4.from_array([value, value, value, value])
+    let at = start
+    let left = count
+    while left >= 4u64 {
+        std.simd.u32x4.store(lanes, mut ws, at)
+        at = at + 16u64
+        left = left - 4u64
+    }
+    while left > 0u64 {
+        std.bytes.store_u32_le_slice(mut ws, at, value)
+        at = at + 4u64
+        left = left - 1u64
     }
 }
 
@@ -63,18 +73,17 @@ fn clear_surface(mut ws: [u8], width: u64, height: u64) needs { Host } {
     solid_row(mut ws, OUTPUT, wrap_mul(width, height), 0u64)
 }
 
+@inline(always)
 @overflow(wrap)
-fn blend_row(mut ws: [u8], start: u64, count: u64, rgb: u64, a: u64) needs { Host }
-    requires start <= ws.len && ws.len - start >= count * 4u64 {
-    let over = a * 255u64
-    let inv = 1000000u64 - a
-    let r = (rgb & 255u64) * over
-    let g = (rgb / 256u64 & 255u64) * over
-    let b = (rgb / 65536u64 & 255u64) * over
-    for i in 0..count {
-        let p = start + i * 4u64
-        let px = std.bytes.load_u32_le(ws, p).to_u64()
-        let under = ((px >> 24u64) & 255u64) * inv
+priv fn blend_one(mut ws: [u8], p: u64, over: u64, inv: u64, r: u64, g: u64, b: u64,
+    empty: u64) needs { Host }
+    requires p <= ws.len && ws.len - p >= 4u64 {
+    let px = std.bytes.load_u32_le(ws, p).to_u64()
+    let da = (px >> 24u64) & 255u64
+    if da == 0u64 {
+        std.bytes.store_u32_le_slice(mut ws, p, (empty & 4294967295u64).to_u32())
+    } else {
+        let under = da * inv
         let alpha = over + under
         let half = alpha / 2u64
         let ro = (r + (px & 255u64) * under + half) / alpha
@@ -84,6 +93,37 @@ fn blend_row(mut ws: [u8], start: u64, count: u64, rgb: u64, a: u64) needs { Hos
         let out = ro & 255u64 | (go & 255u64) << 8u64 | (bo & 255u64) << 16u64 |
             (ao & 255u64) << 24u64
         std.bytes.store_u32_le_slice(mut ws, p, (out & 4294967295u64).to_u32())
+    }
+}
+
+@overflow(wrap)
+fn blend_row(mut ws: [u8], start: u64, count: u64, rgb: u64, a: u64) needs { Host }
+    requires start <= ws.len && ws.len - start >= count * 4u64 {
+    if a == 1000000u64 {
+        solid_row(mut ws, start, count, (rgb & 16777215u64) | 4278190080u64)
+    } else {
+        let over = a * 255u64
+        let inv = 1000000u64 - a
+        let r = (rgb & 255u64) * over
+        let g = (rgb / 256u64 & 255u64) * over
+        let b = (rgb / 65536u64 & 255u64) * over
+        let empty = (((over + 500000u64) / 1000000u64) & 255u64) << 24u64 |
+            (rgb & 16777215u64)
+        let at = start
+        let left = count
+        while left >= 4u64 {
+            blend_one(mut ws, at, over, inv, r, g, b, empty)
+            blend_one(mut ws, at + 4u64, over, inv, r, g, b, empty)
+            blend_one(mut ws, at + 8u64, over, inv, r, g, b, empty)
+            blend_one(mut ws, at + 12u64, over, inv, r, g, b, empty)
+            at = at + 16u64
+            left = left - 4u64
+        }
+        while left > 0u64 {
+            blend_one(mut ws, at, over, inv, r, g, b, empty)
+            at = at + 4u64
+            left = left - 1u64
+        }
     }
 }
 
@@ -607,44 +647,106 @@ fn paint_text(mut ws: [u8], op: u64, alpha: u64) needs { Host } {
 }
 
 // ---- Shadows (shadows.oil) -------------------------------------------------
+const SHADOW_PREFIX: u64 = 25436160u64
+
 fn single(value: u64) -> u64 needs { Host } {
     f64_promote_f32_bits(f32_demote_f64_bits(value))
 }
 
+@inline(always)
 @overflow(wrap)
-fn horizontal_row(mut ws: [u8], mask_row: u64, work_row: u64, width: u64,
-    radius: u64, count: u64) needs { Host }
-    requires ws.len >= 33554432u64 && width <= 8192u64 &&
+priv fn shadow_row_sum(mut ws: [u8], mask_row: u64, work_row: u64, x: u64,
+    radius: u64, last: u64, first: u64, tail: u64) needs { Host }
+    requires ws.len >= 33554432u64 && x <= 8192u64 && radius <= 8192u64 &&
         mask_row <= 21233664u64 && work_row <= 25427968u64 {
-    let last = sat_sub(width, 1u64)
-    let initial = 0u64
-    for j in 0..count {
-        let at = wrap_add(mask_row, smaller(last, sat_sub(j, radius)))
-        let bit = (std.bytes.load_u32_le(ws, at).to_u64() & FILLED) >> 1u64
-        initial = wrap_add(initial, bit)
-    }
-    let sum = initial
-    let out = work_row
-    for x in 0..width {
-        std.bytes.store_u32_le_slice(mut ws, out, sum.to_u32() & 255u32)
-        let head = smaller(last, sat_add(sat_add(x, radius), 1u64))
-        let prev_at = wrap_add(mask_row, sat_sub(x, radius))
-        let head_at = wrap_add(mask_row, head)
-        let prev = (std.bytes.load_u32_le(ws, prev_at).to_u64() & FILLED) >> 1u64
-        let next = (std.bytes.load_u32_le(ws, head_at).to_u64() & FILLED) >> 1u64
-        sum = wrap_add(wrap_sub(sum, prev), next)
-        out = wrap_add(out, 1u64)
-    }
+    let a = if x > radius { x - radius } else { 0u64 }
+    let b = smaller(last, wrap_add(x, radius))
+    let hi = packed_get(mut ws, wrap_add(SHADOW_PREFIX, sat_add(b, 1u64)))
+    let lo = packed_get(mut ws, wrap_add(SHADOW_PREFIX, a))
+    let total = (hi + 256u64 - lo) & 255u64
+    if x < radius { total = total + (radius - x) * first }
+    if x + radius > last { total = total + (x + radius - last) * tail }
+    let _ = packed_set(mut ws, wrap_add(work_row, x), total & 255u64)
 }
 
 @overflow(wrap)
-fn horizontal(mut ws: [u8], radius: u64, count: u64) needs { Host } {
+priv fn horizontal_row(mut ws: [u8], mask_row: u64, work_row: u64, width: u64,
+    radius: u64, count: u64) -> u64 needs { Host }
+    requires ws.len >= 33554432u64 && width <= 8192u64 &&
+        mask_row <= 21233664u64 && work_row <= 25427968u64 {
+    let last = sat_sub(width, 1u64)
+    let prefix = SHADOW_PREFIX
+    let _ = packed_set(mut ws, prefix, 0u64)
+    let running = 0u64
+    let first = (packed_get(mut ws, mask_row) & FILLED) >> 1u64
+    let lo_x = 65535u64
+    let hi_x = 0u64
+    for i in 0..width {
+        let bit = (packed_get(mut ws, wrap_add(mask_row, i)) & FILLED) >> 1u64
+        if bit != 0u64 {
+            if lo_x == 65535u64 { lo_x = i }
+            hi_x = i
+        }
+        running = (running + bit) & 255u64
+        let _ = packed_set(mut ws, wrap_add(prefix, i + 1u64), running)
+    }
+    let tail = (packed_get(mut ws, wrap_add(mask_row, last)) & FILLED) >> 1u64
+    let vec_lo = radius
+    let vec_hi = if width > radius { width - radius } else { 0u64 }
+    if vec_lo < vec_hi {
+        for x in 0..vec_lo {
+            shadow_row_sum(mut ws, mask_row, work_row, x, radius, last, first, tail)
+        }
+        let cursor = vec_lo
+        while cursor + 16u64 <= vec_hi {
+            let hi = std.simd.u8x16.load(ws,
+                wrap_add(prefix, wrap_add(cursor, radius + 1u64)))
+            let lo = std.simd.u8x16.load(ws,
+                wrap_add(prefix, wrap_sub(cursor, radius)))
+            let diff = std.simd.u8x16.wrapping_sub(hi, lo)
+            std.simd.u8x16.store(diff, mut ws, wrap_add(work_row, cursor))
+            cursor = cursor + 16u64
+        }
+        while cursor < vec_hi {
+            shadow_row_sum(mut ws, mask_row, work_row, cursor, radius, last, first, tail)
+            cursor = cursor + 1u64
+        }
+        for x in vec_hi..width {
+            shadow_row_sum(mut ws, mask_row, work_row, x, radius, last, first, tail)
+        }
+    } else {
+        for x in 0..width {
+            shadow_row_sum(mut ws, mask_row, work_row, x, radius, last, first, tail)
+        }
+    }
+    (lo_x << 16u64) | (hi_x & 65535u64)
+}
+
+@overflow(wrap)
+priv fn horizontal(mut ws: [u8], radius: u64, count: u64) -> u64 needs { Host } {
     let width = cell(mut ws, COLUMNS)
     let rows = cell(mut ws, ROWS)
     let row = 0u64
+    let min_x = 65535u64
+    let max_x = 0u64
+    let min_y = 65535u64
+    let max_y = 0u64
     for y in 0..rows {
-        horizontal_row(mut ws, mask_at(row), wrap_add(WORK, row), width, radius, count)
+        let span = horizontal_row(mut ws, mask_at(row), wrap_add(WORK, row), width, radius, count)
+        let lo = span >> 16u64
+        if lo != 65535u64 {
+            let hi = span & 65535u64
+            if lo < min_x { min_x = lo }
+            if hi > max_x { max_x = hi }
+            if min_y == 65535u64 { min_y = y }
+            max_y = y
+        }
         row = wrap_add(row, width)
+    }
+    if min_x == 65535u64 {
+        0u64
+    } else {
+        (1u64 << 63u64) | min_x | (max_x << 16u64) | (min_y << 32u64) | (max_y << 48u64)
     }
 }
 
@@ -655,7 +757,8 @@ fn shadow_weight_at(mut ws: [u8], index: u64) -> u64 needs { Host }
 }
 
 @overflow(wrap)
-fn vertical(mut ws: [u8], radius: u64, count: u64, rgb: u64, opacity: u64) needs { Host }
+priv fn vertical(mut ws: [u8], radius: u64, count: u64, rgb: u64, opacity: u64,
+    box: u64) needs { Host }
     requires ws.len >= 33554432u64 {
     let last = sat_sub(cell(mut ws, ROWS), 1u64)
     let size = quantity(count)
@@ -663,24 +766,32 @@ fn vertical(mut ws: [u8], radius: u64, count: u64, rgb: u64, opacity: u64) needs
         save(mut ws, sat_add(320u64, i), single(divide(quantity(i), size)))
     }
     let top = cell(mut ws, TOP)
+    let left = cell(mut ws, LEFT)
     let width_px = draw_width(mut ws)
     let height_px = draw_height(mut ws)
-    let left = cell(mut ws, LEFT)
     let columns = cell(mut ws, COLUMNS)
     let mode = cell(mut ws, BLEND_MODE)
     let radius_stride = wrap_mul(radius, columns)
-    let top_row = wrap_mul(top, columns)
-    for dx in 0..width_px {
+    let min_x = box & 65535u64
+    let max_x = (box >> 16u64) & 65535u64
+    let min_y = (box >> 32u64) & 65535u64
+    let max_y = (box >> 48u64) & 65535u64
+    let x_lo = if min_x > left { min_x - left } else { 0u64 }
+    let x_hi = smaller(width_px, sat_sub(sat_add(max_x, 1u64), left))
+    let y_lo = if min_y > top { min_y - top } else { 0u64 }
+    let y_hi = smaller(height_px, sat_sub(sat_add(max_y, 1u64), top))
+    for dx in x_lo..x_hi {
         let x = sat_add(left, dx)
+        let first_y = sat_add(top, y_lo)
         let initial = 0u64
         for j in 0..count {
-            let y_init = smaller(last, sat_sub(sat_add(top, j), radius))
+            let y_init = smaller(last, sat_sub(sat_add(first_y, j), radius))
             initial = plus(initial, shadow_weight_at(mut ws, wrap_add(wrap_mul(y_init, columns), x)))
         }
         let sum = initial
-        let i = wrap_add(top_row, x)
-        for dy in 0..height_px {
-            let y = sat_add(top, dy)
+        let y = first_y
+        let i = wrap_add(wrap_mul(first_y, columns), x)
+        for dy in y_lo..y_hi {
             if positive(sum) {
                 let at = mask_at(i)
                 if (ws[at].to_u64() & CLIPPED) == 0u64 {
@@ -693,6 +804,7 @@ fn vertical(mut ws: [u8], radius: u64, count: u64, rgb: u64, opacity: u64) needs
             sum = plus(minus(sum, shadow_weight_at(mut ws, prev_index)),
                 shadow_weight_at(mut ws, head_index))
             i = wrap_add(i, columns)
+            y = sat_add(y, 1u64)
         }
     }
 }
@@ -708,8 +820,22 @@ fn paint_shadow(mut ws: [u8], shadow: u64, polys: u64, even: bool) needs { Host 
             apply_ink(mut ws, color, DOUBLE_ONE, FILLED, false)
         } else {
             let count = wrap_add(wrap_mul(radius, 2u64), 1u64)
-            horizontal(mut ws, radius, count)
-            vertical(mut ws, radius, count, color_rgb(color), opacity)
+            let box = horizontal(mut ws, radius, count)
+            if (box & (1u64 << 63u64)) != 0u64 {
+                let columns = cell(mut ws, COLUMNS)
+                let rows = cell(mut ws, ROWS)
+                let mx = box & 65535u64
+                let mx2 = (box >> 16u64) & 65535u64
+                let my = (box >> 32u64) & 65535u64
+                let my2 = (box >> 48u64) & 32767u64
+                let x_lo = if mx > radius { mx - radius } else { 0u64 }
+                let x_hi = smaller(sat_sub(columns, 1u64), sat_add(mx2, radius))
+                let y_lo = if my > radius { my - radius } else { 0u64 }
+                let y_hi = smaller(sat_sub(rows, 1u64), sat_add(my2, radius))
+                let bounds = (1u64 << 63u64) | x_lo | (x_hi << 16u64) |
+                    (y_lo << 32u64) | (y_hi << 48u64)
+                vertical(mut ws, radius, count, color_rgb(color), opacity, bounds)
+            }
         }
     }
 }

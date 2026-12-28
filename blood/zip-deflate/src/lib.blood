@@ -108,6 +108,18 @@ fn sat_add(a: u64, b: u64) -> u64 {
 
 @overflow(wrap)
 @inline(always)
+fn read_u8(ws: [u8], p: u64) -> u8 requires p <= ws.len() && 1u64 <= ws.len() - p {
+    ws[p]
+}
+
+@overflow(wrap)
+@inline(always)
+fn write_u8(mut ws: [u8], p: u64, value: u8) requires p <= ws.len() && 1u64 <= ws.len() - p {
+    ws[p] = value
+}
+
+@overflow(wrap)
+@inline(always)
 fn read_u16(ws: [u8], p: u64) -> u64 requires p <= ws.len() && 2u64 <= ws.len() - p {
     std.bytes.load_u16_le(ws, p).to_u64()
 }
@@ -174,7 +186,9 @@ fn range_ok(ws: [u8], offset: u64, length: u64) -> bool {
 }
 
 @overflow(wrap)
-fn copy_range(mut ws: [u8], src: u64, dst: u64, length: u64) {
+fn copy_range(mut ws: [u8], src: u64, dst: u64, length: u64)
+        requires src <= ws.len() && length <= ws.len() - src &&
+                 dst <= ws.len() && length <= ws.len() - dst {
     if dst > src && dst < src + length {
         let i = length
         while i > 0u64 {
@@ -188,6 +202,66 @@ fn copy_range(mut ws: [u8], src: u64, dst: u64, length: u64) {
             i = i + 1u64
         }
     }
+}
+
+@overflow(wrap)
+fn copy_forward(mut ws: [u8], src: u64, dst: u64, length: u64)
+        requires src <= ws.len() && length <= ws.len() - src &&
+                 dst <= ws.len() && length <= ws.len() - dst {
+    let i = 0u64
+    while i + 16u64 <= length {
+        let v = std.simd.u8x16.load(ws, src + i)
+        std.simd.u8x16.store(v, mut ws, dst + i)
+        i = i + 16u64
+    }
+    while i < length {
+        ws[dst + i] = ws[src + i]
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn load16(data: [u8], at: u64) -> simd<u8, 16>
+        requires at <= data.len() && 16u64 <= data.len() - at {
+    std.simd.u8x16.load(data, at)
+}
+
+@overflow(wrap)
+fn copy_match(mut ws: [u8], out_pos: u64, dist: u64, length: u64)
+        requires out_pos <= ws.len() && length <= ws.len() - out_pos &&
+                 dist > 0u64 && dist <= out_pos {
+    let from = out_pos - dist
+    if dist >= 16u64 {
+        let i = 0u64
+        while i + 16u64 <= length {
+            let v = std.simd.u8x16.load(ws, from + i)
+            std.simd.u8x16.store(v, mut ws, out_pos + i)
+            i = i + 16u64
+        }
+        while i < length {
+            ws[out_pos + i] = ws[from + i]
+            i = i + 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < length {
+            ws[out_pos + i] = ws[from + i]
+            i = i + 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+fn bytes_equal_at(ws: [u8], a: u64, b: u64, length: u64) -> bool
+        requires a <= ws.len() && length <= ws.len() - a &&
+                 b <= ws.len() && length <= ws.len() - b {
+    let k = 0u64
+    while k < length {
+        if ws[a + k] != ws[b + k] { return false }
+        k = k + 1u64
+    }
+    true
 }
 
 fn set_error(mut ws: [u8], code: u64) {
@@ -292,21 +366,42 @@ fn crc32_slice(ws: [u8], state: u64, data: [u8], start: u64, length: u64) -> u64
 }
 
 @overflow(wrap)
-fn adler32_state(ws: [u8], start: u64, length: u64) -> u64 {
+fn adler32_core(data: [u8], start: u64, length: u64) -> u64
+        requires start <= data.len() && length <= data.len() - start {
     let a = 1u64
     let b = 0u64
-    let since = 0u64
     let i = 0u64
+    let ones = std.simd.u8x16.splat(1u8)
+    let weights = std.simd.u8x16.from_array([
+        16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8,
+        8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
+    ])
+    while length - i >= 16u64 {
+        let chunks = (length - i) >> 4u64
+        let take = if chunks > 1024u64 { 1024u64 } else { chunks }
+        let va = std.simd.u32x4.splat(0u32)
+        let vb = std.simd.u32x4.splat(0u32)
+        let vw = std.simd.u32x4.splat(0u32)
+        let p = start + i
+        let k = 0u64
+        while k < take {
+            let v = load16(data, p + k * 16u64)
+            vb = std.simd.u32x4.wrapping_add(vb, va)
+            va = std.simd.u8x16.udot(va, v, ones)
+            vw = std.simd.u8x16.udot(vw, v, weights)
+            k = k + 1u64
+        }
+        let total = std.simd.u32x4.reduce_add(va).to_u64()
+        let prev = std.simd.u32x4.reduce_add(vb).to_u64()
+        let weighted = std.simd.u32x4.reduce_add(vw).to_u64()
+        b = (b + take * 16u64 * a + 16u64 * prev + weighted) % 65521u64
+        a = (a + total) % 65521u64
+        i = i + take * 16u64
+    }
     while i < length {
-        a = a + ws[start + i].to_u64()
+        a = a + data[start + i].to_u64()
         b = b + a
         i = i + 1u64
-        since = since + 1u64
-        if since == 5552u64 {
-            a = a % 65521u64
-            b = b % 65521u64
-            since = 0u64
-        }
     }
     a = a % 65521u64
     b = b % 65521u64
@@ -314,25 +409,13 @@ fn adler32_state(ws: [u8], start: u64, length: u64) -> u64 {
 }
 
 @overflow(wrap)
+fn adler32_state(ws: [u8], start: u64, length: u64) -> u64
+        requires start <= ws.len() && length <= ws.len() - start {
+    adler32_core(ws, start, length)
+}
+
 fn adler32_slice(data: [u8]) -> u64 {
-    let a = 1u64
-    let b = 0u64
-    let since = 0u64
-    let i = 0u64
-    while i < data.len() {
-        a = a + data[i].to_u64()
-        b = b + a
-        i = i + 1u64
-        since = since + 1u64
-        if since == 5552u64 {
-            a = a % 65521u64
-            b = b % 65521u64
-            since = 0u64
-        }
-    }
-    a = a % 65521u64
-    b = b % 65521u64
-    (b << 16u64) | a
+    adler32_core(data, 0u64, data.len())
 }
 
 @export("crc32")
@@ -377,7 +460,8 @@ fn bit_take(mut ws: [u8], n: u64) -> u64 requires ws.len() >= META_MIN {
     let count = cell_get(ws, CELL_BITCNT)
     let buf = cell_get(ws, CELL_BITBUF)
     let pos = cell_get(ws, CELL_IN_POS)
-    let end = cell_get(ws, CELL_IN_END)
+    let raw_end = cell_get(ws, CELL_IN_END)
+    let end = if raw_end > ws.len() { ws.len() } else { raw_end }
     while count < n {
         if pos >= end {
             save(mut ws, CELL_BITCNT, count)
@@ -541,7 +625,8 @@ fn huff_decode_lut(mut ws: [u8], counts_at: u64, symbols_at: u64, lut_at: u64) -
     let count = cell_get(ws, CELL_BITCNT)
     let buf = cell_get(ws, CELL_BITBUF)
     let pos = cell_get(ws, CELL_IN_POS)
-    let end = cell_get(ws, CELL_IN_END)
+    let raw_end = cell_get(ws, CELL_IN_END)
+    let end = if raw_end > ws.len() { ws.len() } else { raw_end }
     while count < 9u64 && pos < end {
         let b = ws[pos].to_u64();
         pos = pos + 1u64;
@@ -843,8 +928,10 @@ fn build_dynamic(mut ws: [u8]) -> bool requires ws.len() >= META_MIN {
 
 @overflow(wrap)
 fn inflate_huffman(mut ws: [u8]) -> bool requires ws.len() >= META_MIN {
-    let out_start = cell_get(ws, CELL_OUT_START)
-    let out_end = cell_get(ws, CELL_OUT_END)
+    let out_start_raw = cell_get(ws, CELL_OUT_START)
+    let out_start = if out_start_raw > ws.len() { ws.len() } else { out_start_raw }
+    let out_end_raw = cell_get(ws, CELL_OUT_END)
+    let out_end = if out_end_raw > ws.len() { ws.len() } else { out_end_raw }
     let out_pos = cell_get(ws, CELL_OUT_POS)
     let done = false
     let ok = true
@@ -858,7 +945,7 @@ fn inflate_huffman(mut ws: [u8]) -> bool requires ws.len() >= META_MIN {
                 set_error(mut ws, ERR_OUTPUT)
                 ok = false
             } else {
-                ws[out_pos] = sym.to_u8()
+                write_u8(mut ws, out_pos, sym.to_u8())
                 out_pos = out_pos + 1u64
             }
         } else if sym == 256u64 {
@@ -882,20 +969,15 @@ fn inflate_huffman(mut ws: [u8]) -> bool requires ws.len() >= META_MIN {
                         ok = false
                     } else {
                         let dist = dist_base(dsym) + db
-                        if dist == 0u64 || dist > out_pos - out_start {
+                        if dist == 0u64 || out_start > out_pos || dist > out_pos - out_start {
                             set_error(mut ws, ERR_DISTANCE)
                             ok = false
-                        } else if length > out_end - out_pos {
+                        } else if out_pos > out_end || length > out_end - out_pos {
                             set_error(mut ws, ERR_OUTPUT)
                             ok = false
                         } else {
-                            let from = out_pos - dist
-                            let i = 0u64
-                            while i < length {
-                                ws[out_pos] = ws[from + i]
-                                out_pos = out_pos + 1u64
-                                i = i + 1u64
-                            }
+                            copy_match(mut ws, out_pos, dist, length)
+                            out_pos = out_pos + length
                         }
                     }
                 }
@@ -956,21 +1038,17 @@ fn inflate_core(mut ws: [u8], in_offset: u64, in_length: u64,
             }
             let src = cell_get(ws, CELL_IN_POS)
             let in_end = cell_get(ws, CELL_IN_END)
-            if src > in_end || len > in_end - src {
+            if in_end > ws.len() || src > in_end || len > in_end - src {
                 set_error(mut ws, ERR_TRUNCATED)
                 return U64_MAX
             }
             let out_pos = cell_get(ws, CELL_OUT_POS)
             let out_end = cell_get(ws, CELL_OUT_END)
-            if out_pos > out_end || len > out_end - out_pos {
+            if out_end > ws.len() || out_pos > out_end || len > out_end - out_pos {
                 set_error(mut ws, ERR_OUTPUT)
                 return U64_MAX
             }
-            let i = 0u64
-            while i < len {
-                ws[out_pos + i] = ws[src + i]
-                i = i + 1u64
-            }
+            copy_forward(mut ws, src, out_pos, len)
             save(mut ws, CELL_IN_POS, src + len)
             save(mut ws, CELL_OUT_POS, out_pos + len)
         } else if btype == 1u64 {
@@ -996,15 +1074,11 @@ pub fn export_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
 
 // ---- Zlib and Gzip wrappers -----------------------------------------------
 
-@export("zlib_inflate")
-pub fn export_zlib_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
-    out_offset: u64, out_capacity: u64) -> u64 {
-    save(mut ws, CELL_ERROR, 0u64)
-    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) ||
-        in_length < 2u64 {
-        set_error(mut ws, ERR_ARGS)
-        return U64_MAX
-    }
+@overflow(wrap)
+fn zlib_inflate_impl(mut ws: [u8], in_offset: u64, in_length: u64,
+        out_offset: u64, out_capacity: u64) -> u64
+        requires in_offset <= ws.len() && 2u64 <= in_length && in_length <= ws.len() - in_offset &&
+                 out_offset <= ws.len() && out_capacity <= ws.len() - out_offset {
     let cmf = ws[in_offset].to_u64()
     let flg = ws[in_offset + 1u64].to_u64()
     if (cmf & 15u64) != 8u64 || (cmf >> 4u64) > 7u64 ||
@@ -1029,18 +1103,28 @@ pub fn export_zlib_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
     written
 }
 
+@export("zlib_inflate")
+pub fn export_zlib_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) ||
+        in_length < 2u64 {
+        set_error(mut ws, ERR_ARGS)
+        return U64_MAX
+    }
+    zlib_inflate_impl(mut ws, in_offset, in_length, out_offset, out_capacity)
+}
+
 @overflow(wrap)
 fn stored_block_count(length: u64) -> u64 {
     if length == 0u64 { 1u64 } else { (length - 1u64) / 65535u64 + 1u64 }
 }
 
-@export("deflate_stored")
-pub fn export_deflate_stored(mut ws: [u8], in_offset: u64, in_length: u64,
-    out_offset: u64, out_capacity: u64) -> u64 {
-    save(mut ws, CELL_ERROR, 0u64)
-    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
-        return fail_err(mut ws, ERR_ARGS)
-    }
+@overflow(wrap)
+fn deflate_stored_impl(mut ws: [u8], in_offset: u64, in_length: u64,
+        out_offset: u64, out_capacity: u64) -> u64
+        requires in_offset <= ws.len() && in_length <= ws.len() - in_offset &&
+                 out_offset <= ws.len() && out_capacity <= ws.len() - out_offset {
     let blocks = stored_block_count(in_length)
     let out_len = in_length + blocks * 5u64
     if out_len > out_capacity { return fail_err(mut ws, ERR_OUTPUT) }
@@ -1055,20 +1139,49 @@ pub fn export_deflate_stored(mut ws: [u8], in_offset: u64, in_length: u64,
     while !done {
         let chunk = if remaining > 65535u64 { 65535u64 } else { remaining }
         let final = chunk == remaining
-        ws[dst_pos] = if final { 1u8 } else { 0u8 }
+        write_u8(mut ws, dst_pos, if final { 1u8 } else { 0u8 })
         write_u16(mut ws, dst_pos + 1u64, chunk)
         write_u16(mut ws, dst_pos + 3u64, (chunk ^ 65535u64) & 65535u64)
-        let i = 0u64
-        while i < chunk {
-            ws[dst_pos + 5u64 + i] = ws[src_pos + i]
-            i = i + 1u64
-        }
+        copy_forward(mut ws, src_pos, dst_pos + 5u64, chunk)
         src_pos = src_pos + chunk
         dst_pos = dst_pos + 5u64 + chunk
         remaining = remaining - chunk
         if final { done = true }
     }
     out_len
+}
+
+@export("deflate_stored")
+pub fn export_deflate_stored(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    deflate_stored_impl(mut ws, in_offset, in_length, out_offset, out_capacity)
+}
+
+@overflow(wrap)
+fn zlib_deflate_stored_impl(mut ws: [u8], in_offset: u64, in_length: u64,
+        out_offset: u64, out_capacity: u64) -> u64
+        requires in_offset <= ws.len() && in_length <= ws.len() - in_offset &&
+                 out_offset <= ws.len() && out_capacity <= ws.len() - out_offset {
+    let blocks = stored_block_count(in_length)
+    let raw_len = in_length + blocks * 5u64
+    let total = raw_len + 6u64
+    if total > out_capacity { return fail_err(mut ws, ERR_OUTPUT) }
+    if in_length != 0u64 && in_offset < out_offset + total &&
+        out_offset < in_offset + in_length {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    write_u8(mut ws, out_offset, 120u8)
+    write_u8(mut ws, out_offset + 1u64, 1u8)
+    let written = deflate_stored_impl(mut ws, in_offset, in_length,
+        out_offset + 2u64, out_capacity - 2u64)
+    if written == U64_MAX { return U64_MAX }
+    let adler = adler32_state(ws, in_offset, in_length)
+    write_u32_be(mut ws, out_offset + 2u64 + written, adler)
+    written + 6u64
 }
 
 @export("zlib_deflate_stored")
@@ -1078,31 +1191,14 @@ pub fn export_zlib_deflate_stored(mut ws: [u8], in_offset: u64, in_length: u64,
     if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
         return fail_err(mut ws, ERR_ARGS)
     }
-    let blocks = stored_block_count(in_length)
-    let raw_len = in_length + blocks * 5u64
-    let total = raw_len + 6u64
-    if total > out_capacity { return fail_err(mut ws, ERR_OUTPUT) }
-    if in_length != 0u64 && in_offset < out_offset + total &&
-        out_offset < in_offset + in_length {
-        return fail_err(mut ws, ERR_ARGS)
-    }
-    ws[out_offset] = 120u8
-    ws[out_offset + 1u64] = 1u8
-    let written = export_deflate_stored(mut ws, in_offset, in_length,
-        out_offset + 2u64, out_capacity - 2u64)
-    if written == U64_MAX { return U64_MAX }
-    let adler = adler32_state(ws, in_offset, in_length)
-    write_u32_be(mut ws, out_offset + 2u64 + written, adler)
-    written + 6u64
+    zlib_deflate_stored_impl(mut ws, in_offset, in_length, out_offset, out_capacity)
 }
 
-@export("gzip_inflate")
-pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
-    out_offset: u64, out_capacity: u64) -> u64 {
-    save(mut ws, CELL_ERROR, 0u64)
-    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
-        return fail_err(mut ws, ERR_ARGS)
-    }
+@overflow(wrap)
+fn gzip_inflate_impl(mut ws: [u8], in_offset: u64, in_length: u64,
+        out_offset: u64, out_capacity: u64) -> u64
+        requires in_offset <= ws.len() && in_length <= ws.len() - in_offset &&
+                 out_offset <= ws.len() && out_capacity <= ws.len() - out_offset {
     let end = in_offset + in_length
     let out_end = out_offset + out_capacity
     let cursor = in_offset
@@ -1113,13 +1209,13 @@ pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
         if end - cursor < 10u64 {
             set_error(mut ws, ERR_GZIP)
             ok = false
-        } else if ws[cursor].to_u64() != 31u64 || ws[cursor + 1u64].to_u64() != 139u64 ||
-            ws[cursor + 2u64].to_u64() != 8u64 {
+        } else if read_u8(ws, cursor).to_u64() != 31u64 || read_u8(ws, cursor + 1u64).to_u64() != 139u64 ||
+            read_u8(ws, cursor + 2u64).to_u64() != 8u64 {
             set_error(mut ws, ERR_GZIP)
             ok = false
         } else {
             let member_start = cursor
-            let flags = ws[cursor + 3u64].to_u64()
+            let flags = read_u8(ws, cursor + 3u64).to_u64()
             cursor = cursor + 10u64
             if (flags & 224u64) != 0u64 {
                 set_error(mut ws, ERR_GZIP)
@@ -1143,7 +1239,7 @@ pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
                 if (flags & 8u64) != 0u64 && ok {
                     let found = false
                     while cursor < end && !found {
-                        if ws[cursor] == 0u8 {
+                        if read_u8(ws, cursor) == 0u8 {
                             found = true
                         } else {
                             cursor = cursor + 1u64
@@ -1159,7 +1255,7 @@ pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
                 if (flags & 16u64) != 0u64 && ok {
                     let found = false
                     while cursor < end && !found {
-                        if ws[cursor] == 0u8 {
+                        if read_u8(ws, cursor) == 0u8 {
                             found = true
                         } else {
                             cursor = cursor + 1u64
@@ -1224,17 +1320,30 @@ pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
     produced_total
 }
 
+@export("gzip_inflate")
+pub fn export_gzip_inflate(mut ws: [u8], in_offset: u64, in_length: u64,
+    out_offset: u64, out_capacity: u64) -> u64 {
+    save(mut ws, CELL_ERROR, 0u64)
+    if !range_ok(ws, in_offset, in_length) || !range_ok(ws, out_offset, out_capacity) {
+        return fail_err(mut ws, ERR_ARGS)
+    }
+    gzip_inflate_impl(mut ws, in_offset, in_length, out_offset, out_capacity)
+}
+
 // ---- ZIP archive reader ---------------------------------------------------
 
+@overflow(wrap)
 fn zip_entry_at(index: u64) -> u64 {
     ZIP_ENTRY_TABLE + index * 64u64
 }
 
+@overflow(wrap)
 fn zip_entry_read(ws: [u8], index: u64, field: u64) -> u64 {
     read_u64(ws, zip_entry_at(index) + field * 8u64)
 }
 
 @export("zip_open")
+@overflow(wrap)
 pub fn export_zip_open(mut ws: [u8], in_offset: u64, in_length: u64) -> u64 {
     save(mut ws, CELL_ERROR, 0u64)
     save(mut ws, CELL_ZIP_COUNT, 0u64)
@@ -1389,6 +1498,7 @@ pub fn export_zip_entry_name(mut ws: [u8], index: u64, dest_offset: u64,
 }
 
 @export("zip_find")
+@overflow(wrap)
 pub fn export_zip_find(mut ws: [u8], name_offset: u64, name_length: u64) -> u64 {
     save(mut ws, CELL_ERROR, 0u64)
     if !range_ok(ws, name_offset, name_length) {
@@ -1399,14 +1509,9 @@ pub fn export_zip_find(mut ws: [u8], name_offset: u64, name_length: u64) -> u64 
     while i < count {
         let name_ptr = zip_entry_read(ws, i, ENTRY_NAME_PTR)
         let name_len = zip_entry_read(ws, i, ENTRY_NAME_LEN)
-        if name_len == name_length {
-            let same = true
-            let k = 0u64
-            while k < name_length && same {
-                if ws[name_ptr + k] != ws[name_offset + k] { same = false }
-                k = k + 1u64
-            }
-            if same { return i }
+        if name_len == name_length && name_ptr <= ws.len() && name_length <= ws.len() - name_ptr &&
+            bytes_equal_at(ws, name_ptr, name_offset, name_length) {
+            return i
         }
         i = i + 1u64
     }
@@ -1516,6 +1621,7 @@ pub fn export_zip_builder_reset(mut ws: [u8], out_offset: u64, out_capacity: u64
 }
 
 @export("zip_builder_add")
+@overflow(wrap)
 pub fn export_zip_builder_add(mut ws: [u8], name_offset: u64, name_length: u64,
     data_offset: u64, data_length: u64) -> u64 {
     save(mut ws, CELL_ERROR, 0u64)

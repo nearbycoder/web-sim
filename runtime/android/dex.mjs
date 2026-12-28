@@ -92,50 +92,57 @@ function unicodeProperty(value) {
 // WebAssembly has no floating remainder or trigonometric instructions.
 // All other float operations stay inside the Oil module.
 function floats() {
-  const bits = new Uint32Array(1), f32 = new Float32Array(bits.buffer)
-  const encode = n => { f32[0] = n; return bits[0] }
-  const decode = n => { bits[0] = n; return f32[0] }
+  const words = new Uint32Array(2), scalar = new Float32Array(words.buffer)
   return (operation, left, right) => {
-    const x = decode(left), y = decode(right)
+    words[0] = left
+    const x = scalar[0]
+    words[0] = right
+    const y = scalar[0]
+    let result
     switch (operation) {
-      case 7: return encode(x % y)
-      case 13: return encode(Math.sin(x))
-      case 14: return encode(Math.cos(x))
+      case 7: result = x % y; break
+      case 13: result = Math.sin(x); break
+      case 14: result = Math.cos(x); break
       default: throw new Error('Invalid DEX floating-point operation.')
     }
+    scalar[0] = result
+    return words[0]
   }
 }
 
 // Remainder and transcendentals still use two raw words per argument.
 function doubles() {
-  const bits = new BigUint64Array(1), f64 = new Float64Array(bits.buffer)
-  const encode = n => { f64[0] = n; return bits[0] }
-  const decode = n => { bits[0] = n; return f64[0] }
+  const words = new Uint32Array(2), bits = new BigUint64Array(words.buffer), f64 = new Float64Array(words.buffer)
   return (operation,a,b,c,d) => {
-    const left = BigInt(a) | BigInt(b) << 32n
-    const x = decode(left), y = decode(BigInt(c) | BigInt(d) << 32n)
+    words[0] = a; words[1] = b
+    const x = f64[0]
+    words[0] = c; words[1] = d
+    const y = f64[0]
+    let result
     switch (operation) {
-      case 4: return encode(x % y)
-      case 13: return encode(Math.sin(x))
-      case 14: return encode(Math.cos(x))
-      case 17: return encode(Math.pow(x,y))
-      case 18: return encode(Math.acos(x))
-      case 19: return encode(Math.atan2(x,y))
-      case 20: return encode(Math.cbrt(x))
-      case 21: return encode(Math.exp(x))
-      case 22: return encode(Math.hypot(x,y))
-      case 23: return encode(Math.log(x))
-      case 24: return encode(Math.log10(x))
-      case 25: return encode(Math.tan(x))
-      case 26: return encode(Math.asin(x))
-      case 27: return encode(Math.atan(x))
-      case 28: return encode(Math.expm1(x))
-      case 29: return encode(Math.log1p(x))
-      case 30: return encode(Math.sinh(x))
-      case 31: return encode(Math.cosh(x))
-      case 32: return encode(Math.tanh(x))
+      case 4: result = x % y; break
+      case 13: result = Math.sin(x); break
+      case 14: result = Math.cos(x); break
+      case 17: result = Math.pow(x,y); break
+      case 18: result = Math.acos(x); break
+      case 19: result = Math.atan2(x,y); break
+      case 20: result = Math.cbrt(x); break
+      case 21: result = Math.exp(x); break
+      case 22: result = Math.hypot(x,y); break
+      case 23: result = Math.log(x); break
+      case 24: result = Math.log10(x); break
+      case 25: result = Math.tan(x); break
+      case 26: result = Math.asin(x); break
+      case 27: result = Math.atan(x); break
+      case 28: result = Math.expm1(x); break
+      case 29: result = Math.log1p(x); break
+      case 30: result = Math.sinh(x); break
+      case 31: result = Math.cosh(x); break
+      case 32: result = Math.tanh(x); break
       default: throw new Error('Invalid DEX wide floating-point operation.')
     }
+    f64[0] = result
+    return bits[0]
   }
 }
 
@@ -200,17 +207,20 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     if (!count) return ''
     // Editor offsets count every Java char, including a leading BOM and
     // unpaired surrogates that TextDecoder would strip or replace.
+    const b = vm.bytes
     if (count <= 32 || exact) {
-      const b = vm.bytes
+      if (count === 1) return String.fromCharCode(b[offset] | (b[offset + 1] << 8))
       let value = ''
-      for (let i = 0; i < count; i++) value += String.fromCharCode(b[offset + i * 2] | (b[offset + i * 2 + 1] << 8))
+      for (let i = 0, o = offset; i < count; i++, o += 2) {
+        value += String.fromCharCode(b[o] | (b[o + 1] << 8))
+      }
       return value
     }
-    return utf16.decode(vm.bytes.subarray(offset, offset + count * 2))
+    return utf16.decode(b.subarray(offset, offset + count * 2))
   }
   const string = (span,vm=oil,exact=false) => {
     if (!span) return ''
-    return readUtf16(span >>> 0, Math.floor(span / 0x100000000), vm, exact)
+    return readUtf16(span >>> 0, (span / 0x100000000) | 0, vm, exact)
   }
   const displayText = (span, caps) => caps ? string(span).toUpperCase() : string(span)
   let closed=false, paused=false, pendingURL
@@ -286,11 +296,14 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         instance().bytes.set(data.subarray(at, at + count), dest)
       },
       dex_page(offset,dest,n) {
-        if (!dexTail || offset+n > dexTail.length) throw new Error('Truncated DEX page.')
-        instance().bytes.set(dexTail.subarray(offset,offset+n),dest)
+        const tail = dexTail
+        if (!tail || offset+n > tail.length) throw new Error('Truncated DEX page.')
+        const bytes = instance().bytes
+        if (offset === 0 && n === tail.length) bytes.set(tail,dest)
+        else bytes.set(tail.subarray(offset,offset+n),dest)
       },
       refresh_rate: () => services?.refreshRate?.() ?? 0,
-      monotonic_ms: () => Math.floor(performance.now()),
+      monotonic_ms: () => performance.now(),
       wall_time_ms: () => clockOverride !== null ? clockOverride : Date.now(),
       tz_offset_ms: (nameSpan, epochMs) => resolveTimeZoneOffset(decode(nameSpan), Number(epochMs)),
       resource_xml(id, parser) {
@@ -298,15 +311,16 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         if (!tree) return false
         // Copy only this resource. The VM bounds depth and stores the cursor,
         // node relationships, attributes and parser state in its own heap.
-        const ref = value => value == null ? 0 : instance().import_text(value)
+        const vm = instance()
+        const ref = value => value == null ? 0 : vm.import_text(value)
         function append(node) {
-          instance().xml_begin(parser,ref(node.name),ref(node.namespace),ref(node.text),node.line ?? 0)
-          const attribute = (name,a) => instance().xml_attribute(parser,ref(name),ref(a.namespace),a.resourceId ?? 0,
+          vm.xml_begin(parser,ref(node.name),ref(node.namespace),ref(node.text),node.line ?? 0)
+          const attribute = (name,a) => vm.xml_attribute(parser,ref(name),ref(a.namespace),a.resourceId ?? 0,
             a.type,a.data ?? 0,ref(a.string),ref(a.raw))
           if (node.attributeList) for (const a of node.attributeList) attribute(a.name,a)
           else for (const [name,a] of Object.entries(node.attributes ?? {})) attribute(name,a)
           for (const child of node.children ?? []) append(child)
-          instance().xml_end(parser)
+          vm.xml_end(parser)
         }
         append(tree)
         return true
@@ -349,9 +363,12 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         return instance().import_text(value)
       },
       segment_units(span,mode,out) {
-        const value = decode(span)
-        const flags = new Uint16Array(instance().bytes.buffer,instance().bytes.byteOffset + out,value.length)
+        const vm = instance()
+        const value = string(span,vm)
+        const bytes = vm.bytes
+        const flags = new Uint16Array(bytes.buffer,bytes.byteOffset + out,value.length)
         flags.fill(0)
+        if (!value) return
         const iterator = segmenters[mode] ??= new Intl.Segmenter('en-US',{granularity:['grapheme','word','sentence'][mode]})
         for (const part of iterator.segment(value)) flags[part.index + part.segment.length - 1] = 1
       },
@@ -364,29 +381,33 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       },
       unicode_property: unicodeProperty,
       unicode_transform(span, mode) {
-        const src = decode(span)
+        const vm = instance()
+        const src = string(span,vm)
         const out = mode === 0 ? src.toLowerCase() : mode === 1 ? src.toUpperCase()
           : src.normalize(['NFD','NFC','NFKD','NFKC'][mode-2])
-        const ref = instance().allocate_utf16(out.length)
-        const view = new Uint16Array(instance().bytes.buffer,instance().bytes.byteOffset + instance().utf16_start(ref),out.length)
+        const ref = vm.allocate_utf16(out.length)
+        const bytes = vm.bytes
+        const view = new Uint16Array(bytes.buffer,bytes.byteOffset + vm.utf16_start(ref),out.length)
         for (let i=0; i<out.length; i++) view[i] = out.charCodeAt(i)
         return ref
       },
       float_extra: floats(),
       double_extra: doubles(),
       font_metric(size, bold, slot, face) {
-        if (!canvas.fontMetric) return 0
+        const measure = canvas.fontMetric
+        if (!measure) return 0
         words[0] = size
-        scalar[0] = canvas.fontMetric(scalar[0],bold,slot,face) || 0
+        scalar[0] = measure(scalar[0],bold,slot,face) || 0
         return words[0]
       },
       measure_paint(value, size, bold, face) {
         words[0] = size
-        scalar[0] = canvas.measure(decode(value),scalar[0],bold,face)
+        scalar[0] = canvas.measure(string(value,instance()),scalar[0],bold,face)
         return words[0]
       },
       measure_text(value, size, bold, caps, face) {
-        return Math.ceil(canvas.measure(caps ? decode(value).toUpperCase() : decode(value), size, bold, face))
+        const text = string(value,instance())
+        return Math.ceil(canvas.measure(caps ? text.toUpperCase() : text, size, bold, face))
       },
     }
   }
@@ -730,11 +751,12 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     },
     canvas_op(code,offset,label,target) {
       if (code === 255) {
-        if (!memU32 || memU32.buffer !== oil.bytes.buffer) {
-          memU32 = new Uint32Array(oil.bytes.buffer)
-          memF32 = new Float32Array(oil.bytes.buffer)
+        const bytes = oil.bytes
+        if (!memU32 || memU32.buffer !== bytes.buffer) {
+          memU32 = new Uint32Array(bytes.buffer)
+          memF32 = new Float32Array(bytes.buffer)
         }
-        const start = (oil.bytes.byteOffset + offset) >>> 2
+        const start = (bytes.byteOffset + offset) >>> 2
         const end = start + label * 2
         if (canvas.batch) {
           canvas.batch(memU32, memF32, start, end, readUtf16)
@@ -761,8 +783,9 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
         if (hostCore.needs_canvas_host(code)) throw new Error('Custom Android drawing needs a Canvas host.')
         return
       }
-      if (!command || command.buffer !== oil.bytes.buffer || command.byteOffset !== oil.bytes.byteOffset+offset) {
-        command = new Uint32Array(oil.bytes.buffer,oil.bytes.byteOffset+offset,26)
+      const bytes = oil.bytes
+      if (!command || command.buffer !== bytes.buffer || command.byteOffset !== bytes.byteOffset+offset) {
+        command = new Uint32Array(bytes.buffer,bytes.byteOffset+offset,26)
         geometry = new Float32Array(command.buffer,command.byteOffset,26)
       }
       canvas.operation(code,command,geometry,code===12 ? string(label) : '',target)
@@ -771,8 +794,10 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
       canvas.box(x|0, y|0, width, height, radius, color)
     },
     draw_text(value, x, y, width, size, bold, caps, color, align, face) {
-      if (face) canvas.label(displayText(value, caps), x|0, y|0, width, size, bold, color, align, face)
-      else canvas.label(displayText(value, caps), x|0, y|0, width, size, bold, color, align)
+      const text = caps ? string(value).toUpperCase() : string(value)
+      const left = x|0, top = y|0
+      if (face) canvas.label(text, left, top, width, size, bold, color, align, face)
+      else canvas.label(text, left, top, width, size, bold, color, align)
     },
     draw_control(id, label, x, y, width, height, disabled) {
       canvas.control(id, string(label), x, y, width, height, disabled)
@@ -882,17 +907,22 @@ export function openDex(dex, app, canvas, strings, network, preferences, service
     // Clear the previous scan's excess before overwriting the bounds in
     // the VM header. A collection can also switch the active value bank.
     const heap=inspector.bytes
+    const source=oil.bytes
     const textEnd=oil.snapshot_edge(1), start=oil.snapshot_edge(2), end=oil.snapshot_edge(3)
     const objects=oil.snapshot_edge(4), oldStart=inspector.snapshot_edge(2)
     const spans=oil.snapshot_edge(5)
-    heap.fill(0,textEnd,inspector.snapshot_edge(1))
-    heap.fill(0,inspector.snapshot_edge(5),spans)
-    heap.fill(0,start===oldStart ? end : oldStart,inspector.snapshot_edge(3))
-    heap.fill(0,inspector.snapshot_edge(4),objects)
-    heap.set(oil.bytes.subarray(0,textEnd))
-    heap.set(oil.bytes.subarray(spans,oil.index_end()),spans)
-    heap.set(oil.bytes.subarray(start,end),start)
-    heap.set(oil.bytes.subarray(objects),objects)
+    const oldTextEnd=inspector.snapshot_edge(1), oldSpans=inspector.snapshot_edge(5)
+    const oldEnd=inspector.snapshot_edge(3), oldObjects=inspector.snapshot_edge(4)
+    if (textEnd < oldTextEnd) heap.fill(0,textEnd,oldTextEnd)
+    if (oldSpans < spans) heap.fill(0,oldSpans,spans)
+    const clearFrom=start===oldStart ? end : oldStart
+    if (clearFrom < oldEnd) heap.fill(0,clearFrom,oldEnd)
+    if (oldObjects < objects) heap.fill(0,oldObjects,objects)
+    if (textEnd > 0) heap.set(source.subarray(0,textEnd))
+    const indexEnd=oil.index_end()
+    if (spans < indexEnd) heap.set(source.subarray(spans,indexEnd),spans)
+    if (start < end) heap.set(source.subarray(start,end),start)
+    heap.set(source.subarray(objects),objects)
     nodes=[]
     try {
       inspector.accessibility()

@@ -37,36 +37,17 @@ function decodeUtf8(view) {
   return decodeURIComponent(Array.from(view, v => '%' + v.toString(16).padStart(2, '0')).join(''))
 }
 
-function utf8ByteLength(s) {
-  let n = 0
-  for (let i = 0, len = s.length; i < len; i++) {
-    const c = s.charCodeAt(i)
-    if (c < 0x80) n += 1
-    else if (c < 0x800) n += 2
-    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-      const d = s.charCodeAt(i + 1)
-      if (d >= 0xDC00 && d <= 0xDFFF) { n += 4; i++ }
-      else n += 3
-    } else n += 3
-  }
-  return n
-}
-
 function encodeUtf8StringInto(s, dest, p, maxBytes) {
   let w = 0
   for (let i = 0, len = s.length; i < len; i++) {
     const c = s.charCodeAt(i)
     if (c < 0x80) {
-      if (w >= maxBytes) break
+      if (w >= maxBytes) return -1
       dest[p + w++] = c
     } else if (c < 0x800) {
-      if (w + 2 <= maxBytes) {
-        dest[p + w++] = 0xC0 | (c >> 6)
-        dest[p + w++] = 0x80 | (c & 0x3F)
-      } else {
-        if (w < maxBytes) dest[p + w++] = 0xC0 | (c >> 6)
-        break
-      }
+      if (w + 2 > maxBytes) return -1
+      dest[p + w++] = 0xC0 | (c >> 6)
+      dest[p + w++] = 0x80 | (c & 0x3F)
     } else {
       let cp = c
       if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
@@ -79,36 +60,16 @@ function encodeUtf8StringInto(s, dest, p, maxBytes) {
         cp = 0xFFFD
       }
       if (cp >= 0x10000) {
-        const b0 = 0xF0 | (cp >> 18)
-        const b1 = 0x80 | ((cp >> 12) & 0x3F)
-        const b2 = 0x80 | ((cp >> 6) & 0x3F)
-        const b3 = 0x80 | (cp & 0x3F)
-        if (w + 4 <= maxBytes) {
-          dest[p + w++] = b0
-          dest[p + w++] = b1
-          dest[p + w++] = b2
-          dest[p + w++] = b3
-        } else {
-          if (w < maxBytes) dest[p + w++] = b0
-          if (w < maxBytes) dest[p + w++] = b1
-          if (w < maxBytes) dest[p + w++] = b2
-          if (w < maxBytes) dest[p + w++] = b3
-          break
-        }
+        if (w + 4 > maxBytes) return -1
+        dest[p + w++] = 0xF0 | (cp >> 18)
+        dest[p + w++] = 0x80 | ((cp >> 12) & 0x3F)
+        dest[p + w++] = 0x80 | ((cp >> 6) & 0x3F)
+        dest[p + w++] = 0x80 | (cp & 0x3F)
       } else {
-        const b0 = 0xE0 | (cp >> 12)
-        const b1 = 0x80 | ((cp >> 6) & 0x3F)
-        const b2 = 0x80 | (cp & 0x3F)
-        if (w + 3 <= maxBytes) {
-          dest[p + w++] = b0
-          dest[p + w++] = b1
-          dest[p + w++] = b2
-        } else {
-          if (w < maxBytes) dest[p + w++] = b0
-          if (w < maxBytes) dest[p + w++] = b1
-          if (w < maxBytes) dest[p + w++] = b2
-          break
-        }
+        if (w + 3 > maxBytes) return -1
+        dest[p + w++] = 0xE0 | (cp >> 12)
+        dest[p + w++] = 0x80 | ((cp >> 6) & 0x3F)
+        dest[p + w++] = 0x80 | (cp & 0x3F)
       }
     }
   }
@@ -178,7 +139,9 @@ function makeImportFallback(params, ret, hasOut, invoke, readSlice, writeOutSlic
 }
 
 function toUnsignedJs(n) {
-  return n < 0n ? Number(BigInt.asUintN(64, n)) : Number(n)
+  const value = Number(n)
+  if (value >= 0) return value
+  return Number(BigInt.asUintN(64, n))
 }
 
 function toBigIntArg(v) {
@@ -253,6 +216,7 @@ function compileWrapper(args, body) {
 }
 
 function exportFactory(passWs, returnsBytes, params, ret) {
+  if (!factoriesEnabled) return null
   for (let i = 0; i < params.length; i++) {
     const t = params[i]
     if (t !== 'bytes' && !VALUE_TYPES.has(t)) return null
@@ -288,24 +252,74 @@ function exportFactory(passWs, returnsBytes, params, ret) {
   }
   if (returnsBytes) callArgs.push('outPtr', 'outCap')
   const call = `fn(${callArgs.join(', ')})`
-  if (returnsBytes) {
-    lines.push(`${indent}const written = ${call} >>> 0`)
-    lines.push(`${indent}return R(outPtr, written)`)
-  } else if (ret === 'unit') {
-    lines.push(`${indent}${call}`)
-    lines.push(`${indent}return undefined`)
-  } else {
-    lines.push(`${indent}return ${fromWasmResultExpr(ret, call)}`)
+  const resultLines = inIndent => {
+    if (returnsBytes) return [
+      `${inIndent}const written = ${call} >>> 0`,
+      `${inIndent}return R(outPtr, written)`,
+    ]
+    if (ret === 'unit') return [`${inIndent}${call}`, `${inIndent}return undefined`]
+    return [`${inIndent}return ${fromWasmResultExpr(ret, call)}`]
   }
+  lines.push(...resultLines(indent))
   if (hasBytes) {
     lines.push('} finally {')
     lines.push('  S.pos = mark')
     lines.push('}')
   }
+
+  // Specialized fast path for exports whose only bytes parameter is first:
+  // short ASCII strings are copied straight into scratch without a call to W.
+  const byteCount = params.reduce((n, t) => n + (t === 'bytes' ? 1 : 0), 0)
+  let fast
+  if (byteCount === 1 && params[0] === 'bytes') {
+    const fastArgs = []
+    if (passWs) fastArgs.push('wsPtr', 'wsLen')
+    fastArgs.push('fp0', 'fl0')
+    for (let i = 1; i < params.length; i++) fastArgs.push(toWasmArgExpr(params[i], `a${i}`))
+    if (returnsBytes) fastArgs.push('outPtr', 'outCap')
+    const fastCall = `fn(${fastArgs.join(', ')})`
+    const fastResult = returnsBytes
+      ? [
+          `const written = ${fastCall} >>> 0`,
+          `return R(outPtr, written)`,
+        ]
+      : ret === 'unit'
+        ? [`${fastCall}`, `return undefined`]
+        : [`return ${fromWasmResultExpr(ret, fastCall)}`]
+    fast = [
+      'const fs0 = a0',
+      'if (typeof fs0 === \'string\') {',
+      '  const fl0 = fs0.length',
+      '  const fm = S.pos',
+      '  if (fl0 > 0 && fl0 <= 256 && fm + fl0 <= S.cap) {',
+      '    const fbuf = M.buffer',
+      '    if (fbuf !== S.buf) S.sync(fbuf)',
+      '    const fp0 = S.ptr + fm',
+      '    const fu8 = S.view',
+      '    let fi = 0',
+      '    for (; fi < fl0; fi++) {',
+      '      const fc = fs0.charCodeAt(fi)',
+      '      if (fc >= 0x80) break',
+      '      fu8[fp0 + fi] = fc',
+      '    }',
+      '    if (fi === fl0) {',
+      '      S.pos = fm + fl0',
+      '      try {',
+      ...fastResult.map(l => '        ' + l),
+      '      } finally {',
+      '        S.pos = fm',
+      '      }',
+      '    }',
+      '  }',
+      '}',
+    ]
+  }
+
+  const allLines = fast ? [...fast, ...lines] : lines
   const argList = params.map((_, i) => `a${i}`).join(', ')
-  const body = `return function(${argList}) {\n${lines.join('\n')}\n}`
+  const body = `return function(${argList}) {\n${allLines.join('\n')}\n}`
   const factory = compileWrapper(
-    ['fn', 'wsPtr', 'wsLen', 'outPtr', 'outCap', 'W', 'R', 'S', 'B', 'U'],
+    ['fn', 'wsPtr', 'wsLen', 'outPtr', 'outCap', 'W', 'R', 'S', 'B', 'U', 'M'],
     body
   )
   exportFactoryCache.set(key, factory)
@@ -313,6 +327,7 @@ function exportFactory(passWs, returnsBytes, params, ret) {
 }
 
 function importFactory(params, ret, hasOut) {
+  if (!factoriesEnabled) return null
   for (let i = 0; i < params.length; i++) {
     const t = params[i]
     if (t !== 'bytes' && !VALUE_TYPES.has(t)) return null
@@ -393,7 +408,7 @@ export function bloodModule(encoded, abi = {}) {
     let wsCells = undefined
     let wsBytes = undefined
     let scratchPtr = 0
-    const scratchState = { pos: 0, p: 0 }
+    const scratchState = { pos: 0, p: 0, ptr: 0, cap: scratchCap, buf: null, view: null, sync: refreshMemory }
     let outPtr = 0
     const asciiCodes = new Array(64)
 
@@ -401,6 +416,8 @@ export function bloodModule(encoded, abi = {}) {
       if (!buf || buf === cachedBuf) return
       cachedBuf = buf
       memU8 = new Uint8Array(buf)
+      scratchState.buf = buf
+      scratchState.view = memU8
       if (wsSpec && wsPtr) {
         wsBytes = new Uint8Array(buf, wsPtr, wsByteLen)
         wsCells = new BigUint64Array(buf, wsPtr, wsByteLen >>> 3)
@@ -438,14 +455,15 @@ export function bloodModule(encoded, abi = {}) {
           return 0
         }
         const pos = scratchState.pos
-        if (slen <= 256) {
-          if (pos + slen > scratchCap) {
-            throw new RangeError('Blood input scratch exceeded ' + scratchCap + ' bytes')
-          }
+        const remaining = scratchCap - pos
+        if (remaining <= 0) {
+          throw new RangeError('Blood input scratch exceeded ' + scratchCap + ' bytes')
+        }
+        if (encoder) {
           const buf = memory?.buffer
           if (buf !== cachedBuf) refreshMemory(buf)
           const p = scratchPtr + pos
-          if (p + slen <= memU8.length) {
+          if (slen <= 256 && slen <= remaining) {
             let i = 0
             for (; i < slen; i++) {
               const c = s.charCodeAt(i)
@@ -458,24 +476,32 @@ export function bloodModule(encoded, abi = {}) {
               return slen
             }
           }
-          if (encoder) {
-            const len = utf8ByteLength(s)
-            if (pos + len > scratchCap) {
-              throw new RangeError('Blood input scratch exceeded ' + scratchCap + ' bytes')
-            }
-            if (p + len > memU8.length) {
-              const data = encodeUtf8(s)
-              memU8.set(data, p)
-              scratchState.pos = pos + len
-              scratchState.p = p
-              return len
-            }
-            encodeUtf8StringInto(s, memU8, p, len)
-            scratchState.pos = pos + len
-            scratchState.p = p
-            return len
+          const len = encodeUtf8StringInto(s, memU8, p, remaining)
+          if (len < 0) {
+            throw new RangeError('Blood input scratch exceeded ' + scratchCap + ' bytes')
           }
+          scratchState.pos = pos + len
+          scratchState.p = p
+          return len
         }
+      }
+      if (ArrayBuffer.isView(value) && value.BYTES_PER_ELEMENT === 1) {
+        const len = value.byteLength
+        if (len === 0) {
+          scratchState.p = scratchPtr
+          return 0
+        }
+        const pos = scratchState.pos
+        if (pos + len > scratchCap) {
+          throw new RangeError('Blood input scratch exceeded ' + scratchCap + ' bytes')
+        }
+        const buf = memory?.buffer
+        if (buf !== cachedBuf) refreshMemory(buf)
+        const p = scratchPtr + pos
+        memU8.set(value, p)
+        scratchState.pos = pos + len
+        scratchState.p = p
+        return len
       }
       const data = encodeUtf8(value)
       const len = data.length
@@ -497,17 +523,18 @@ export function bloodModule(encoded, abi = {}) {
     }
 
     function writeOutSlice(ptr, cap, value) {
+      let synced = false
       if (typeof value === 'string' && value.length <= 256) {
         const s = value
         const slen = s.length
         const limit = cap >>> 0
         const p = ptr >>> 0
         const need = slen < limit ? slen : limit
+        if (need === 0) return 0
         const buf = memory?.buffer
         if (buf !== cachedBuf) refreshMemory(buf)
-        if (need === 0) {
-          if (p <= memU8.length) return 0
-        } else if (p + need <= memU8.length) {
+        synced = true
+        if (p + need <= memU8.length) {
           let i = 0
           for (; i < need; i++) {
             const c = s.charCodeAt(i)
@@ -519,9 +546,12 @@ export function bloodModule(encoded, abi = {}) {
       }
       const data = encodeUtf8(value ?? '')
       const limit = cap >>> 0
+      if (limit === 0 || data.length === 0) return 0
       const p = ptr >>> 0
-      const buf = memory?.buffer
-      if (buf !== cachedBuf) refreshMemory(buf)
+      if (!synced) {
+        const buf = memory?.buffer
+        if (buf !== cachedBuf) refreshMemory(buf)
+      }
       if (data.length > limit) {
         memU8.set(data.subarray(0, limit), p)
         return limit | 0
@@ -600,7 +630,7 @@ export function bloodModule(encoded, abi = {}) {
       if (factory) {
         return factory(
           fn, wsPtr, wsSpec ? wsSpec.count : 0, outPtr, outCap,
-          writeScratch, readSlice, scratchState, toBigIntArg, toUnsignedJs
+          writeScratch, readSlice, scratchState, toBigIntArg, toUnsignedJs, memory
         )
       }
       const hasBytesParam = params.includes('bytes')
@@ -662,6 +692,7 @@ export function bloodModule(encoded, abi = {}) {
     if (needsScratch && scratchCap > 0) {
       scratchPtr = raw.blood_alloc(scratchCap, 16) >>> 0
       if (!scratchPtr) throw new Error('Failed to allocate Blood input scratch')
+      scratchState.ptr = scratchPtr
     }
 
     const needsOut = exportSpecs.some(s => s.ret === 'bytes')
@@ -671,6 +702,9 @@ export function bloodModule(encoded, abi = {}) {
     }
 
     refreshMemory()
+    scratchState.ptr = scratchPtr
+    scratchState.buf = cachedBuf
+    scratchState.view = memU8
 
     const api = {
       raw,
