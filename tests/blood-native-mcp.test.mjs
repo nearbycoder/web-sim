@@ -182,7 +182,7 @@ test('native Blood MCP initializes, lists exact tools/resources and serves resou
     tools: { listChanged: true },
     resources: { listChanged: true },
   })
-  assert.deepEqual(initialized.result.serverInfo, { name: 'web-sim', version: '0.1.2' })
+  assert.deepEqual(initialized.result.serverInfo, { name: 'web-sim', version: '0.2.0' })
   assert.match(initialized.result.instructions, /web-sim:\/\/sessions/)
 
   const ping = await client.request('ping')

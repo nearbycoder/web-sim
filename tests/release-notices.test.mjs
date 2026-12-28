@@ -80,7 +80,7 @@ if (process.env.WEB_SIM_VERIFY_NOTICES === '1') test('release files reproduce of
   assert.equal(generateFiles('executable', '--offline'), text)
   assert.deepEqual(readdirSync(join(dir, 'executable')), ['THIRD-PARTY-NOTICES.txt'])
   for (const value of ['Node.js v26.15.1', 'Copyright Node.js contributors', 'Apple Inc.',
-    'Oil contributors', 'Evan Wallace', '2022-2024, Mat Sz', '2022-2025, Mat Sz', 'Mozilla Public License Version 2.0',
+    'Evan Wallace', '2022-2024, Mat Sz', '2022-2025, Mat Sz', 'Mozilla Public License Version 2.0',
     'SoftFloat', 'GNU LESSER GENERAL PUBLIC LICENSE', 'GNU GENERAL PUBLIC LICENSE', sourceName]) {
     assert.ok(text.includes(value), value)
   }

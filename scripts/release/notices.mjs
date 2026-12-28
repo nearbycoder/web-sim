@@ -188,9 +188,6 @@ export async function generate({ out, nodeVersion = process.version, offline, so
     provider.notices,
     'Apple LZFSE decoder from node-lzfse@1.0.2 (BSD-3-Clause)\n\n' +
     localTerms('docs/lzfse-license.txt', 'd7ca50feb21e9cae41dc2b24db5efaa06c59d345b432de7bab533e2b659fa4f4'),
-    'Oil v0.4.2 compiler patch (scripts/oil/host-abi.patch)\n' +
-    'https://github.com/nearbycoder/oil/tree/19422db59d8602dc89de0fc9cdcff7ef168e0325\n\n' +
-    localTerms('scripts/oil/LICENSE', '55def053419b8311fe66fcc6dcd70aa88109b642d242f2f1d46936c7609e8c06'),
     ...terms, ...npm,
   ]
   const text = sections.map(section => section.replaceAll('\r\n', '\n').trimEnd())

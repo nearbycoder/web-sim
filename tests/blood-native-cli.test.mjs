@@ -661,7 +661,7 @@ test('error handling: validation, server errors, offline server and auth', async
 test('version output and powershell completion expose native runtime metadata', async () => {
   const version = await run(['--version'])
   assert.equal(version.status, 0, version.stderr)
-  assert.equal(version.stdout, 'web-sim 0.1.2 (blood native runtime)\n')
+  assert.equal(version.stdout, 'web-sim 0.2.0 (blood native runtime)\n')
   assert.equal(version.stderr, '')
 
   const shortVersion = await run(['-V'])
@@ -670,7 +670,7 @@ test('version output and powershell completion expose native runtime metadata', 
 
   const versionJson = await run(['--version', '--json'])
   assert.equal(versionJson.status, 0, versionJson.stderr)
-  assert.deepEqual(JSON.parse(versionJson.stdout), { name: 'web-sim', version: '0.1.2', runtime: 'blood-native' })
+  assert.deepEqual(JSON.parse(versionJson.stdout), { name: 'web-sim', version: '0.2.0', runtime: 'blood-native' })
 
   const ps = await run(['completion', 'powershell'])
   assert.equal(ps.status, 0, ps.stderr)
@@ -780,7 +780,7 @@ test('doctor checks control server reachability, Blood native binary and environ
     assert.equal(healthy.status, 0, healthy.stderr)
     const report = JSON.parse(healthy.stdout)
     assert.equal(report.ok, true)
-    assert.equal(report.version, '0.1.2')
+    assert.equal(report.version, '0.2.0')
     assert.equal(report.runtime, 'blood-native')
     assert.equal(report.checks.controlServer.ok, true)
     assert.equal(report.checks.controlServer.reachable, true)
@@ -802,7 +802,7 @@ test('doctor checks control server reachability, Blood native binary and environ
 
     const pretty = await run(['doctor', '--url', srv.url, '--token', 'doctor-token'])
     assert.equal(pretty.status, 0, pretty.stderr)
-    assert.match(pretty.stdout, /^web-sim 0\.1\.2 \(blood native runtime\) doctor/)
+    assert.match(pretty.stdout, /^web-sim 0\.2\.0 \(blood native runtime\) doctor/)
     assert.match(pretty.stdout, /\[ok\] control server: http:\/\/127\.0\.0\.1:\d+ \(reachable\)/)
     assert.match(pretty.stdout, /\[ok\] blood native binary: /)
     assert.match(pretty.stdout, /\[ok\] environment: /)
