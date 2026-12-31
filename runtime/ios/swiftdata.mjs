@@ -61,8 +61,8 @@ const oil = makeSwiftData({
   unbox_item: (g, v) => oil.unbox(g, v),
   box_item: (g, v) => oil.box(g, v),
   nested_path: (g, v, path) => oil.path(g, v, path),
-  stage_number: i => { numbers[0] = Number(refs[i]) },
-  read_number: () => pin(numbers[0]),
+  stage_number: i => { oil.floats[0] = Number(refs[i]) },
+  read_number: () => pin(oil.floats[0]),
   predicate_cache: () => pin(cache),
   node_code: (i, k) => codes.get(refs[i]?.[k]) ?? 0,
   predicate_fn: (fn, record) => !!(0, refs[fn])(refs[record]),
@@ -146,7 +146,6 @@ const oil = makeSwiftData({
   },
 })
 
-const numbers = new Float64Array(oil.cells.buffer, oil.cells.byteOffset, 1)
 const codes = value(oil.predicate_codes)
 const reserved = value(oil.reserved_keys)
 const classes = new Set(value(oil.classes))

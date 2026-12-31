@@ -59,10 +59,9 @@ const wk = makeWebView({
   is_object: (i: number) => refs[i] != null && typeof refs[i] === 'object',
   is_number: (i: number) => typeof refs[i] === 'number',
   as_number: (i: number) => Number.isSafeInteger(refs[i]) ? refs[i] : 0,
-  float_bits: (i: number) => { floats[0] = Number(refs[i]); return wk.cells[0] },
-  float_ref: () => pin(floats[0]),
+  float_bits: (i: number) => { wk.floats[0] = Number(refs[i]); return wk.cells[0] },
+  float_ref: () => pin(wk.floats[0]),
 })
-const floats = new Float64Array(wk.cells.buffer, wk.cells.byteOffset, 1)
 
 function generateNonce(): string {
   const bytes = new Uint8Array(16)

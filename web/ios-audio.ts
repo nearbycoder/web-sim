@@ -212,10 +212,10 @@ const oil = makeAudioHost({
   byte_at: (i: number, offset: number) => refs[i][offset],
   oldest: (i: number) => pin(refs[i].keys().next().value),
   float_bits(i: number): bigint {
-    floats[0] = Number(refs[i])
+    oil.floats[0] = Number(refs[i])
     return oil.cells[0]
   },
-  float_ref: (): number => pin(floats[0]),
+  float_ref: (): number => pin(oil.floats[0]),
   create_context: (i: number) => pin(createContext(refs[i])),
   decode: (ctx: number, data: number) => pin(decode(refs[ctx], refs[data])),
   create_audio_buffer(ctxRef: number, channelsRef: number, rateRef: number, lengthRef: number) {
@@ -316,7 +316,6 @@ const oil = makeAudioHost({
     } catch { /* Some sandboxed browsers expose a disabled speech API. */ }
   },
 })
-const floats = new Float64Array(oil.cells.buffer, oil.cells.byteOffset, 1)
 
 export class IOSAudioHost {
   private readonly state: HostState

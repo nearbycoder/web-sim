@@ -13,7 +13,8 @@ const engine = makeEngineBridges({})
 
 // Guest callbacks can synchronously re-enter a builder. Scope references to
 // the current call and restore the previous guest even on a CPU exception.
-let guest,context
+let guest,context,markdownSpan=null
+export function setMarkdownSpan(start,length) { markdownSpan=length?[start,length]:null }
 const {refs,pin,host}=recordScope(()=>guest)
 export function fileType(key,mime='') {
   return viewValue({key,mime},views.describe_file,typeof key==='string'&&key.length<=128&&engine.view_type_key_valid(key)?key:'')
@@ -530,7 +531,7 @@ export const views=makeViews({
     } finally {guest.readingEnvironment=previous}
   },
   env_default:(fn,meta,witness,out)=>{guest.noteBodyDynamic?.();return guest.call(fn,{0:meta,1:witness,8:out,20:meta,21:0})},
-})
+},{reentrantWsBytes:32768,reentrantExtra:()=>markdownSpan})
 
 export function equalBytes(left,right) {
   if(left.length!==right.length)return false

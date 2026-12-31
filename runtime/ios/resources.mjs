@@ -42,12 +42,11 @@ export const ipaRules=makeIPA({
 
 // A ZIP file name can occupy the entire 64 KiB Oil argument area before
 // UTF-8 conversion. Stage names directly in the larger packed workspace.
-const start=ipaRules.input_start()
-const input=ipaRules.bytes.subarray(start,start+ipaRules.input_limit())
+const start=ipaRules.input_start(),inputLimit=ipaRules.input_limit()
 export function stageName(text) {
   if(typeof text!=='string')return 0
-  const {read,written}=encoder.encodeInto(text,input)
-  return read===text.length?written:input.length+1
+  const {read,written}=encoder.encodeInto(text,ipaRules.bytes.subarray(start,start+inputLimit))
+  return read===text.length?written:inputLimit+1
 }
 
 const fileRoot=ipaRules.file_root(),pathRoot=ipaRules.root(),limit=ipaRules.path_limit()

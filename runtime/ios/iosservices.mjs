@@ -9,12 +9,12 @@ let guest
 
 function enter(g, fn, ...args) {
   const previous = guest, mark = refs.length
-  const saved = previous && scratch.slice()
+  const saved = previous && services.cells.slice(0, 4)
   guest = g
   try { return fn(...args) }
   finally {
-    if (saved) scratch.set(saved)
-    else scratch.fill(0n)
+    if (saved) services.cells.set(saved, 0)
+    else services.cells.fill(0n, 0, 4)
     refs.length = mark
     guest = previous
   }
@@ -42,7 +42,7 @@ function notify(delegate, selector, ...args) {
 // Pass 64-bit words through the shared cell intact. The binding converts
 // ordinary integer parameters to Number, losing low bits of an IEEE payload.
 function bits(v) {
-  floats[0] = v
+  services.floats[0] = v
   return services.cells[0]
 }
 
@@ -116,7 +116,7 @@ export const services = makeServices({
   location_presets_ref: () => pin(locationPresets),
   monotonic_ms: () => bits(performance.now()),
   float_bits: i => bits(Number(refs[i])),
-  float_ref: () => pin(floats[0]),
+  float_ref: () => pin(services.floats[0]),
   sine: i => bits(Math.sin(refs[i])),
   cosine: i => bits(Math.cos(refs[i])),
   atan: i => bits(Math.atan(refs[i])),
@@ -146,9 +146,6 @@ export const services = makeServices({
   invoke_block: (block, first, second) => invokeGuestBlock(guest, block, first, second),
   notify_one: notify, notify_two: notify, enqueue,
 })
-const floats = new Float64Array(services.cells.buffer, services.cells.byteOffset, 1)
-// ABI word, pattern cursor and the two calendar difference accumulators.
-const scratch = services.cells.subarray(0, 4)
 
 export function serviceFamily(register, message, dispatch) {
   const classes = new Map(), symbols = new Map()

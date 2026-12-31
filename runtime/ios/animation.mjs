@@ -126,7 +126,7 @@ function doubles(api) {
 const REAL_IO = 8191
 
 export function motionBridge(create, adapters) {
-  let guest, cells, engine, workspace
+  let guest, engine, workspace
   const current = () => guest
   const { refs, get, pin, host } = recordScope(current)
   const motion = () => {
@@ -159,15 +159,14 @@ export function motionBridge(create, adapters) {
     read_real: (h, key) => {
       const value = get(h)?.[key]
       if (value == null) return false
-      cells[REAL_IO] = value
+      api.floats[REAL_IO] = value
       return true
     },
-    write_real: (h, key) => { get(h)[key] = cells[REAL_IO] },
-    box_cell: () => pin(cells[0]),
-    write_double: i => guest.double(i, cells[0]),
-    ...adapters({ get, pin, current, send, invokeBlock, motion, values: () => workspace, cells: () => cells }),
+    write_real: (h, key) => { get(h)[key] = api.floats[REAL_IO] },
+    box_cell: () => pin(api.floats[0]),
+    write_double: i => guest.double(i, api.floats[0]),
+    ...adapters({ get, pin, current, send, invokeBlock, motion, values: () => workspace, cells: () => api.floats }),
   })
-  cells = doubles(api)
   const names = new Set(api.class_names().split(' '))
   function run(g, name, args, objects, unbox = false) {
     const prev = guest, mark = refs.length

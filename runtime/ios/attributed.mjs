@@ -1,5 +1,5 @@
 import makeUnicodeCore from '../wasm/unicode-core.mjs'
-import { views, viewCall } from './views-wasm.mjs'
+import { views, viewCall, setMarkdownSpan } from './views-wasm.mjs'
 import { InlineContent } from './inline-content.mjs'
 import { calendarMessage } from './calendar.mjs'
 import { numberMessage } from './numbers.mjs'
@@ -41,8 +41,9 @@ export function inlineMarkdown(input) {
   const result={},source=encoder.encode(input),start=2097152
   if(source.length>views.bytes.length-start)throw new Error('Attributed text exceeds the guest buffer')
   views.bytes.set(source,start)
+  setMarkdownSpan(start,source.length)
   try {viewCall({result},views.inline_markdown,source.length)}
-  finally {views.bytes.fill(0,start,start+source.length)}
+  finally {setMarkdownSpan(0,0);views.bytes.fill(0,start,start+source.length)}
   return result
 }
 

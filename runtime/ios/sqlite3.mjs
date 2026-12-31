@@ -109,7 +109,7 @@ const sqlite = makeSqlite({
     return realBits.getBigUint64(0)
   },
   signed_cell: slot => pin(BigInt.asIntN(64, sqlite.cells[slot])),
-  real_cell: slot => pin(realCells[slot]),
+  real_cell: slot => pin(sqlite.floats[slot]),
   is_integer64: i => typeof refs[i] === 'bigint',
   is_number: i => typeof refs[i] === 'number',
   is_whole: i => Number.isInteger(refs[i]),
@@ -205,8 +205,6 @@ const sqlite = makeSqlite({
   fail: code => { throw new SqliteError(code) },
   sql_error: (message, detail) => { throw new SqliteError(SQLITE_ERROR, message + (refs[detail] ?? '')) },
 })
-
-const realCells = new Float64Array(sqlite.cells.buffer, sqlite.cells.byteOffset, sqlite.cells.length)
 
 // Errors unwind Wasm before the host can retire a staged statement.
 function execute(db, fn, ...args) {

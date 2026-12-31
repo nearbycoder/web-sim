@@ -13,10 +13,9 @@ const wk = makeWebView({
   is_object: i => refs[i] != null && typeof refs[i] === 'object',
   is_number: i => typeof refs[i] === 'number',
   as_number: i => Number.isSafeInteger(refs[i]) ? refs[i] : 0,
-  float_bits: i => { floats[0] = Number(refs[i]); return wk.cells[0] },
-  float_ref: () => pin(floats[0]),
+  float_bits: i => { wk.floats[0] = Number(refs[i]); return wk.cells[0] },
+  float_ref: () => pin(wk.floats[0]),
 })
-const floats = new Float64Array(wk.cells.buffer, wk.cells.byteOffset, 1)
 const decisionSymbol = '__wkwebview_decision_handler'
 export const {
   WKNavigationActionPolicyCancel, WKNavigationActionPolicyAllow,

@@ -136,7 +136,7 @@ export function arm64Machine(guest,io) {
   const micros=()=>Math.floor(performance.now()*1000)
   // Each synchronous operation returns one full-width register. Deliver its
   // second scalar in a machine-owned slot after any nested calls finish.
-  let scanner,intervals
+  let scanner,intervals,pendingError=null
   const machine=makeMachine({
     // Only addresses relative to the mapped data page cross this bridge.
     // Each complete row is copied before any further guest work can run.
@@ -229,21 +229,39 @@ export function arm64Machine(guest,io) {
       return cells[linkSlot]
     },
     stop_cpu:()=>guest.cpu.emu_stop(),
-    trace_block:(address,size)=>guest.options.block?.(address,size),
-    framework:(pc,hostHooks)=>{
-      guest.fault=null
-      const name=guest.names.get(pc)
-      if(guest.options.trace)guest.options.trace({name,from:hex(cells[linkSlot]),depth:guest.depth},guest)
-      if(hostHooks) {
-        const pre=guest.beforeStubDispatch?.(pc)
-        guest.dispatch(name)
-        guest.cacheStubResult?.(pc,pre)
-      } else guest.dispatch(name)
-      const tracing=!!guest.options.block
-      if(tracing)guest.ensureBlockHook?.()
-      cells[observerSlot]=tracing?1n:0n
+    trace_block:(address,size)=>{
+      try { guest.options.block?.(address,size) }
+      catch(err) { pendingError=err; cells[6]=99n; guest.cpu.emu_stop() }
     },
-  })
+    framework:(pc,hostHooks)=>{
+      try {
+        guest.fault=null
+        const name=guest.names.get(pc)
+        if(guest.options.trace)guest.options.trace({name,from:hex(cells[linkSlot]),depth:guest.depth},guest)
+        if(hostHooks) {
+          const pre=guest.beforeStubDispatch?.(pc)
+          guest.dispatch(name)
+          guest.cacheStubResult?.(pc,pre)
+        } else guest.dispatch(name)
+        const tracing=!!guest.options.block
+        if(tracing)guest.ensureBlockHook?.()
+        cells[observerSlot]=tracing?1n:0n
+      } catch(err) {
+        pendingError=err
+        cells[6]=99n
+      }
+    },
+  },{reentrant:false,recoverOnThrow:false})
+  const rawExecute=machine.execute
+  machine.execute=(address,trace,direct)=>{
+    const status=rawExecute(address,trace,direct)
+    if(status===99&&pendingError!==null) {
+      const err=pendingError
+      pendingError=null
+      throw err
+    }
+    return status
+  }
   const {cells}=machine
   const statusSlot=machine.status_slot(),timeSlot=machine.time_slot(),observerSlot=machine.observer_slot(),linkSlot=machine.link_slot()
   const offset=machine.string_offset(),chars=machine.bytes.subarray(offset,offset+machine.string_capacity())

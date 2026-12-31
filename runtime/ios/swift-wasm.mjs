@@ -71,8 +71,8 @@ export const swift=makeSwift({
   nested_map:i=>active.bridgeDictionary(scope.entries[i][1],scope.nested,scope.nestedKey),
   is_view:i=>ArrayBuffer.isView(get(i)),
   date_bits:i=>doubleBits(get(i).getTime()),
-  date_from_bits:i=>pin(new Date(Math.round(reals[i]))),
-  scalar_from_bits:i=>pin(reals[i]),signed_ref:pin,
+  date_from_bits:i=>pin(new Date(Math.round(swift.floats[i]))),
+  scalar_from_bits:i=>pin(swift.floats[i]),signed_ref:pin,
   boxed_object:name=>active.object(name,scope.value),
   object_value:p=>pinExact(active.objects.get(p)?.value),
   pair_at:(slot,i)=>swift.cells.set(active.pair(get(i)),slot),
@@ -214,9 +214,8 @@ export const swift=makeSwift({
       active.call(address,{0:waiter.out??0,20:error,21:0,...(grouped?null:scope.registers),22:waiter.frame})
     })
   },
-})
+},{reentrantWsBytes:65536})
 
-const reals=new Float64Array(swift.cells.buffer,swift.cells.byteOffset,swift.cells.length)
 const faults=['','Random buffer exceeds guest limit','Too many static string cases',
   'Array exceeds guest limit','Array exceeds capacity','Array copy exceeds guest limit',
   'Invalid Swift continuation','Unknown async let','Unknown async task']

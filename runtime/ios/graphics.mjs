@@ -83,7 +83,7 @@ const graphics=makeGraphics({
   assign_value:i=>{request.g.objects.get(request.obj).value=get(i)},
   reply,reply_self:()=>reply(request.obj),
   double_result:(i,v)=>request.g.double(i,get(v)),
-  stored_double:slot=>pin(doubles[slot]),
+  stored_double:slot=>pin(graphics.floats[slot]),
   device_rgb:()=>request.g.sharedObject('CGColorSpace','DeviceRGB'),
   cg_image:i=>pin(createCGImage(get(i))),
   decode_pixels:i=>pin(decodePixels(get(i))),
@@ -149,7 +149,6 @@ const graphics=makeGraphics({
   },
   canvas_text:(start,count,x,y)=>job.ctx.fillText(canvasString(start,count),x/1e6,y/1e6),
 })
-const doubles=new Float64Array(graphics.bytes.buffer,graphics.bytes.byteOffset,payload+8192*3)
 
 function replay(renderer,pages,pdf,raw=false) {
   const {x=0,y=0}=renderer,scale=renderer.scale||1

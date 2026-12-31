@@ -354,10 +354,10 @@ function bind(g) {
     read_text:(p,n,wide)=>pin(wide?utf16.decode(g.read(p,n*2)):g.string(p,n)),
     find_method:(cls,s)=>pin(g.method(cls,s)),
     put_double:(i,n)=>g.double(i,get(n)),
-    real_at:i=>pin(reals[i]),
+    real_at:i=>pin(ui.floats[i]),
     format_string:p=>ui.format(object(p).value),
     argument_word:index=>g.word(g.x('SP')+index*8),
-    format_scalar:(slot,kind,flags,width,prec,hasPrec,wide)=>pin(formatScalarValue(ui.cells[slot],reals[slot],kind,flags,width,prec,hasPrec,wide)),
+    format_scalar:(slot,kind,flags,width,prec,hasPrec,wide)=>pin(formatScalarValue(ui.cells[slot],ui.floats[slot],kind,flags,width,prec,hasPrec,wide)),
     format_text:(value,flags,width,prec,hasPrec,isCStr)=>pin(formatTextValue(get(value),flags,width,prec,hasPrec,isCStr)),
     hosted_receiver:p=>hostedReceiver(g.objName(p)),
     hosted_message:(p,s)=>hostedMessage(g,p,s)!==false,
@@ -588,11 +588,10 @@ function bind(g) {
     register_view:cls=>registerHostedView(g,cls),
     solve_layout:root=>solveAutoLayout(g,root),
   })
-  const reals=new Float64Array(ui.cells.buffer,ui.cells.byteOffset,9)
   const scoped=(fn,unbox=false)=>(...args)=>invoke(fn,args,unbox)
   for(const name of ['dispatch','send','message','perform','refresh','activate','format','populate_table','populate_collection','set_slider','fire_gesture'])ui[name]=scoped(ui[name])
   ui.setSlider=(id,ratio)=>{
-    reals[6]=iosHelpers.clamp_unit(ratio)
+    ui.floats[6]=iosHelpers.clamp_unit(ratio)
     return ui.set_slider(id)
   }
   ui.classInfo=ui.class_info=scoped(ui.class_info,true)

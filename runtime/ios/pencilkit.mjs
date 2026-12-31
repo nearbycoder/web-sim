@@ -71,7 +71,7 @@ let guest
 const { host, refs, pin, get } = recordScope(() => guest)
 const pencil = makePencilKit({
   ...host,
-  box_cell: () => pin(floats[0]),
+  box_cell: () => pin(pencil.floats[0]),
   double_result: (index, ref) => guest.double(index, get(ref)),
   rgba: color => pin(parseColor(get(color))),
   encode_drawing: value => pin(encodeDrawing(get(value))),
@@ -94,7 +94,6 @@ const pencil = makePencilKit({
     if (m?.imp) guest.call(m.imp, { 0: observer, 1: m.sel, 2: picker, 21: 0 })
   },
 })
-const floats = new Float64Array(pencil.cells.buffer, pencil.cells.byteOffset, 1)
 
 function enter(g, fn, ...args) {
   const previous = guest, mark = refs.length

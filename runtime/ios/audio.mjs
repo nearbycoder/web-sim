@@ -305,7 +305,7 @@ function availableSpeechVoices() {
 }
 
 function bits(number) {
-  floats[0] = number
+  oil.floats[0] = number
   return oil.cells[0]
 }
 const oil = makeAudio({
@@ -326,7 +326,7 @@ const oil = makeAudio({
   le16: (i, offset) => refs[i].getUint16(offset, true),
   le32: (i, offset) => refs[i].getUint32(offset, true),
   float_bits: i => bits(Number(refs[i])),
-  float_ref: () => pin(floats[0]),
+  float_ref: () => pin(oil.floats[0]),
   reg: i => guest.x(i),
   reg_ref: i => pin(guest.x(i)),
   raw_reg: i => guest.reg(i),
@@ -369,7 +369,6 @@ const oil = makeAudio({
     if (typeof guest.options?.audio === 'function') guest.options.audio(refs[i])
   },
 })
-const floats = new Float64Array(oil.cells.buffer, oil.cells.byteOffset, 1)
 
 // Keep other frameworks' selectors and imports off the Wasm path.
 const classes = new Map(), symbols = new Map()

@@ -269,6 +269,7 @@ function extract(archive, select) {
 
 // The ZIP adapter never extracts paths onto disk. Oil chooses entries,
 // accounts for inflated sizes and validates all binary resource offsets.
+let base = 65536
 const apk = makeAPK({
   ...access,
   invalid: reason => { throw new Error(reason) },
@@ -318,8 +319,9 @@ const apk = makeAPK({
     try { return apk.check_base_config(b, xml, table, launch) }
     catch { return false }
   },
-})
-const base = apk.start_offset(), limit = apk.input_limit()
+}, { reentrantWsBytes: () => base + used })
+base = apk.start_offset()
+const limit = apk.input_limit()
 
 function clear() {
   if (used) { apk.bytes.fill(0, base, base + used); used = 0 }
