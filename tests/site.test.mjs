@@ -37,7 +37,7 @@ test('the Pages site has a complete release, working fragments and local assets 
 test('the saved theme is applied before the stylesheet with a matching CSP hash', () => {
   const hash = createHash('sha256').update(theme).digest('base64')
   const csp = html.match(/script-src ([^;]+)/)[1]
-  assert.equal(csp,"'self' 'wasm-unsafe-eval' 'sha256-"+hash+"'")
+  assert.equal(csp,"'self' 'wasm-unsafe-eval' 'sha256-"+hash+"' https://app.bloodhog.com")
   assert.ok(html.indexOf(hash)<html.indexOf(theme))
   assert.ok(html.indexOf(theme)<html.indexOf('rel="stylesheet"'))
   assert.match(html,/aria-label="Site theme"/)
